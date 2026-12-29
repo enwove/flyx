@@ -210,8 +210,6 @@ struct RuntimeStateSnapshot {
   // True during initial cold load when weights reside on Tier::Disk before first materialization (zero move-in bias).
   bool weights_on_disk = false;
   KeySet fixed_host_pageable_keys;
-  // Session-permanent resident weight keys (no host copy): must remain Keep::resident across every phase.
-  KeySet session_resident_keys;
   // Resident weight keys of the previous steady decode layout (already valid in shared-pool high_zone or
   // tail_preload), used for physics-derived swap hysteresis when prompt expert heat refreshes decode residency.
   KeySet prev_decode_resident_keys;
@@ -686,8 +684,7 @@ class UnifiedPlanner {
     const interfaces::ModuleNode* tree = nullptr;
     DecodeLayoutCacheKey key;  // settled_key of its request
     uint64_t device_budget = 0;
-    KeySet session_resident;   // RuntimeStateSnapshot::session_resident_keys and fixed_host_pageable_keys it was
-    KeySet host_pageable;      // solved under
+    KeySet host_pageable;      // RuntimeStateSnapshot::fixed_host_pageable_keys it was solved under
     std::shared_ptr<const UnifiedPlan> plan;
     std::vector<int> session_objects;  // the objects of its manifest a session names
     std::vector<int> native_kv;        // of those, the exact K/V its visits read through a native indexer

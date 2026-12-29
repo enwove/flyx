@@ -344,12 +344,6 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
     const size_t n = first.objects.size();
     move_in_source_ = in.move_in_source(first);
     if (move_in_source_.size() != n) return (void)refuse("move-in source codes not sized for the first pass");
-    if (in.must_be_resident) {
-      must_be_resident_ = in.must_be_resident(first);
-      if (!must_be_resident_.empty() && must_be_resident_.size() != n) {
-        return (void)refuse("must-be-resident mask not sized for the first pass");
-      }
-    }
     if (in.move_in_outside) move_in_outside_ = in.move_in_outside(first);
     price_move_in_ = true;
   }
@@ -466,8 +460,8 @@ PrefillPricing::PassQuote PrefillPricing::quote_pass(size_t k, const WalkSource&
         price_walk_pass(m, r.proj.wp, wr, pf.basis->speeds, last && !decode_resident_.empty() ? &home : nullptr);
     if (r.timing.valid && k == 0 && price_move_in_) {
       stage = PassQuote::Stage::move_in;
-      r.move_in = count_move_in(m, r.proj.wp, move_in_source_, must_be_resident_, move_in_outside_,
-                                move_in_granule_bytes_, wopt_.pack_resident_weights_in_pool);
+      r.move_in = count_move_in(m, r.proj.wp, move_in_source_, move_in_outside_, move_in_granule_bytes_,
+                                wopt_.pack_resident_weights_in_pool);
       r.move_in.stage_ring_alloc_bytes = walk_stage_ring_alloc_bytes(wr);  // as the one-walk eval prices it, bit for bit
       r.move_in.ms = price_move_in_ms(r.move_in, pf.basis->speeds);
     }

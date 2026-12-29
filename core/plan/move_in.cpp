@@ -16,15 +16,13 @@ uint64_t move_in_granule_bytes(const std::optional<VmmCostModel>& vmm, uint64_t 
 }
 
 MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const std::vector<uint8_t>& source,
-                         const std::vector<uint8_t>& must_be_resident, const MoveInCost& outside,
-                         uint64_t granule_bytes, bool packed) {
+                         const MoveInCost& outside, uint64_t granule_bytes, bool packed) {
   MoveInCost c = outside;  // residents outside the manifest leave under every candidate
   c.ms = 0.0;
   const bool source_known = source.size() == m.objects.size();
   for (const ResourceObject& o : m.objects) {
     if (!is_weight_object_kind(o.kind) || o.bytes == 0 || o.id < 0) continue;
     const size_t id = size_t(o.id);
-    if (id < must_be_resident.size() && must_be_resident[id] != 0) continue;  // session-permanent: never moves
     const uint8_t src = source_known ? source[id] : kMoveInUnknown;
     if (src == kMoveInUnpriced || src == kMoveInDisk) continue;
     if (src == kMoveInUnknown) {

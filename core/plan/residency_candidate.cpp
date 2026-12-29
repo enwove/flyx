@@ -58,7 +58,6 @@ class Candidate {
     if (!input_.moves_off_device_in_other_phase.empty()) {
       plan_.moves_off_device_in_other_phase = input_.moves_off_device_in_other_phase;
     }
-    place_permanent();
     place_decode_states();
     for (const int id : weights_) {
       if (choice_.resident[size_t(id)]) place_resident_weight(size_t(id));
@@ -79,16 +78,6 @@ class Candidate {
   void keep_only_on_device(WalkPlan* plan, size_t id) const {
     plan->keep[id] = Keep::resident;
     plan->ownership[id] = OwnershipPolicy::single_copy;
-  }
-
-  // What the session keeps on the device for good has no host copy to go back to.
-  void place_permanent() {
-    if (input_.must_be_resident.empty()) return;
-    for (size_t id = 0; id < m_.objects.size(); ++id) {
-      if (!input_.must_be_resident[id]) continue;
-      keep_only_on_device(&plan_, id);
-      if (!plan_.moves_off_device_in_other_phase.empty()) plan_.moves_off_device_in_other_phase[id] = 0;
-    }
   }
 
   // The K/V and recurrent state decode keeps on the device stay there for the pass too where the bytes they commit
@@ -178,7 +167,7 @@ class Candidate {
                                    input_.decode_resident_in_other_phase.empty() ? nullptr : &decode);
     // The move from the bound layout, before anything compares the candidate.  A pricing quotes its own.
     if (t.valid && input_.price_move_in && !pricer_.pricing) {
-      t.move_in = count_move_in(m_, plan, input_.move_in_source, input_.must_be_resident, input_.move_in_outside,
+      t.move_in = count_move_in(m_, plan, input_.move_in_source, input_.move_in_outside,
                                 move_in_granule_bytes(input_.speeds.vmm, input_.held_granule_bytes),
                                 input_.pack_resident_weights_in_pool);
       t.move_in.stage_ring_alloc_bytes = walk_stage_ring_alloc_bytes(walked);

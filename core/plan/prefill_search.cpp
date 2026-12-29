@@ -107,10 +107,6 @@ ResidencySolverInput PrefillSearch::solver_input(int min_rows, int max_rows) {
         return is_weight_object_kind(o.kind) && t_.req.state.pageable_weight(object_key_of(o));
       });
     };
-  if (!st.session_resident_keys.empty())
-    in.build_must_be_resident_mask = [this](const ResourceManifest& m) {
-      return build_key_mask(m, t_.req.state.session_resident_keys);
-    };
   return in;
 }
 

@@ -113,7 +113,6 @@ ResidencySolverInput shape_input(const ResidencySolverInput& input, const HandPl
   sub.pinned_in_other_phase = mask(input.build_pinned_in_other_phase_mask);
   sub.decode_resident_in_other_phase = mask(input.build_decode_resident_mask);
   sub.fixed_host_pageable = mask(input.build_fixed_host_pageable_mask);
-  sub.must_be_resident = mask(input.build_must_be_resident_mask);
   sub.move_in_source = mask(input.build_move_in_source_mask);
   if (input.build_move_in_outside) sub.move_in_outside = input.build_move_in_outside(m);
   sub.build_manifest = {};
@@ -123,7 +122,6 @@ ResidencySolverInput shape_input(const ResidencySolverInput& input, const HandPl
   sub.build_pinned_in_other_phase_mask = {};
   sub.build_decode_resident_mask = {};
   sub.build_fixed_host_pageable_mask = {};
-  sub.build_must_be_resident_mask = {};
   sub.build_move_in_source_mask = {};
   sub.build_move_in_outside = {};
   sub.budget_for_shape = {};

@@ -58,7 +58,6 @@ HomePool::HomePool(const PrefillTask& t) : t_(t), manifest_(t.home.manifest.get(
     PoolLayoutRequest residents;
     for (const ResourceObject& o : manifest_->objects) {
       if (keep[size_t(o.id)] != Keep::resident || o.bytes == 0 || !is_weight_object_kind(o.kind)) continue;
-      if (t.session_resident(o)) continue;
       residents.objects.push_back(o.id);
       end_bytes_ += align_pool_slot(o.bytes);
     }
@@ -96,7 +95,7 @@ HomePool::Residents HomePool::residents_of(const ResourceManifest& m, const Walk
   if (by_key_.empty()) by_key_ = weight_index_by_key(*manifest_);
   for (const ResourceObject& o : m.objects) {
     if (!is_weight_object_kind(o.kind) || o.bytes == 0 || size_t(o.id) >= wp.keep.size() ||
-        wp.keep[size_t(o.id)] != Keep::resident || t_.session_resident(o))
+        wp.keep[size_t(o.id)] != Keep::resident)
       continue;
     const auto it = by_key_.find(object_key_of(o));
     if (it == by_key_.end() || it->second >= offset_.size() || offset_[it->second] != UINT64_MAX) continue;
@@ -164,13 +163,13 @@ std::vector<size_t> HomePool::eviction_order(const ResourceManifest& m, const Wa
   for (const PoolSlotLayout& s : slots_.slots)
     if (const ResourceObject* o = weight_in(s)) held.insert(object_key_of(*o));
   for (const ResourceObject& o : m.objects)
-    if (is_weight_object_kind(o.kind) && o.bytes && !t_.session_resident(o) && !held.count(object_key_of(o)))
+    if (is_weight_object_kind(o.kind) && o.bytes && !held.count(object_key_of(o)))
       queue(size_t(o.id));
 
   const std::unordered_map<uint64_t, size_t> by_key = weight_index_by_key(m);
   const auto queue_slot = [&](const PoolSlotLayout& s, bool top_only) {
     const ResourceObject* o = weight_in(s);
-    if (!o || t_.session_resident(*o)) return;
+    if (!o) return;
     if (top_only && s.offset + align_pool_slot(s.bytes) <= ceiling && o->kind != ObjectKind::expert_group) return;
     if (const auto it = by_key.find(object_key_of(*o)); it != by_key.end()) queue(it->second);
   };

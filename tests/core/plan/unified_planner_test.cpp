@@ -2418,8 +2418,8 @@ void test_settled_decode_layout_guards() {
               later.total_cost_ms == first.total_cost_ms && solved.exec_ms != first.exec_ms,
           "settled decode layout: another position of its context bucket, at the price of the one that solved it");
   }
-  for (const bool fixed_pageable : {false, true}) {
-    // A weight the session holds, or a fixed tier's pageable host copy, changes the host copies decode keeps.
+  {
+    // A fixed tier's pageable host copy changes the host copies decode keeps.
     SettledCase c;
     c.rig.req.state.host_tiers_fixed = true;
     UnifiedPlanner planner;
@@ -2427,16 +2427,13 @@ void test_settled_decode_layout_guards() {
     uint64_t dense = 0;
     for (const interfaces::ResourceObject& o : first.manifest->objects)
       if (o.kind == ObjectKind::dense_weights && dense == 0) dense = o.key;
-    const auto change = [&](PlanRequest& r) {
-      (fixed_pageable ? r.state.fixed_host_pageable_keys : r.state.session_resident_keys).insert(dense);
-    };
+    const auto change = [&](PlanRequest& r) { r.state.fixed_host_pageable_keys.insert(dense); };
     const UnifiedPlan changed = c.solve(planner, 4, 1, change);
     const UnifiedPlan solved = c.solve_fresh(4, 1, change);
     check(first.ok && holds_every_weight(first) && dense != 0 &&
               settled_digest(solved) != settled_digest(c.solve_fresh(4, 1)) &&
               settled_digest(changed) == settled_digest(solved),
-          fixed_pageable ? "settled decode layout: another fixed pageable host copy is solved"
-                         : "settled decode layout: another weight the session holds is solved");
+          "settled decode layout: another fixed pageable host copy is solved");
   }
   {
     SettledCase c(Kv::low_bit_copy);
@@ -2480,7 +2477,8 @@ void test_settled_decode_layout_guards() {
     // Over a link faster than device memory the K/V read whole in place costs less late in a bucket, where the
     // device's reads have grown: a layout whose K/V stays on the device by one position's prices is solved at another.
     // The device reads the K/V the position sees (as the engine's step work model prices it), the previous layout
-    // hosted the K/V, and every weight is the session's to hold (over such a link none saves a round anything).
+    // hosted the K/V, and every weight's host copy is pageable (over such a link one read in place saves a round
+    // nothing).
     SettledCase c(Kv::native_indexer, /*native_read_share=*/1);
     c.rig.hw.host_read_bytes_per_ms = 5.0 * c.rig.hw.gpu_hbm_bytes_per_ms;
     c.rig.req.estimate_step_work = [](const ResourceManifest& m, int s, int, int64_t ctx) {
@@ -2494,7 +2492,8 @@ void test_settled_decode_layout_guards() {
     for (const interfaces::ResourceObject& o : plain.manifest->objects)
       if (is_weight_object_kind(o.kind)) weights.insert(o.key);
     const auto held = [&](PlanRequest& r) {
-      r.state.session_resident_keys = weights;
+      r.state.host_tiers_fixed = true;
+      r.state.fixed_host_pageable_keys = weights;
       r.state.prev_decode_resident_keys = weights;
     };
     UnifiedPlanner planner;

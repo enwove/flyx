@@ -95,7 +95,6 @@ std::shared_ptr<const PrefillPricing> PrefillPricer::make(const HandPlanShape& s
     in.decode_placement_session = decode_plan_.manifest_req.session_id;
   in.decode_held_peak_bytes = decode_plan_.held_peak_bytes;
   in.move_in_source = [this](const ResourceManifest& m) { return move_src_.codes(m); };
-  in.must_be_resident = [this](const ResourceManifest& m) { return move_src_.must_be_resident(m); };
   in.move_in_outside = [this](const ResourceManifest& m) { return move_src_.outside(m); };
   // The request's own geometry, for its hosted fetch quote (the wide cache keys that price apart, kv_price).
   in.kv_geometry = request_kv_geometry(req_);

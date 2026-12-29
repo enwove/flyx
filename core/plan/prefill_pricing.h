@@ -90,10 +90,9 @@ struct PrefillPricingInputs {
   const KeySet* decode_resident_keys = nullptr;
   std::optional<uint64_t> decode_placement_session;
   uint64_t decode_held_peak_bytes = 0;
-  // The move from the bound layout (ResidencySolverInput's build_move_in_source_mask, build_must_be_resident_mask
-  // and build_move_in_outside), each read once on the first pass's manifest.  move_in_source unset: no move priced.
+  // The move from the bound layout (ResidencySolverInput's build_move_in_source_mask and
+  // build_move_in_outside), each read once on the first pass's manifest.  move_in_source unset: no move priced.
   OtherPhaseMaskFn move_in_source;
-  OtherPhaseMaskFn must_be_resident;
   std::function<MoveInCost(const interfaces::ResourceManifest&)> move_in_outside;
   // The request's own session geometry, read here only for its price: its hosted caches' prompt-row fetch quote
   // (SessionKvGeometry::hosted_prompt_row_bytes, all of them once) billed per pass for the rows past each pass
@@ -403,8 +402,7 @@ class PrefillPricing {
   std::vector<uint8_t> decode_resident_;  // per object of the last pass's manifest; empty: no return home
   uint64_t decode_held_peak_bytes_ = 0;
   bool price_move_in_ = false;
-  std::vector<uint8_t> move_in_source_;    // per object of the first pass's manifest
-  std::vector<uint8_t> must_be_resident_;  // idem (empty: none)
+  std::vector<uint8_t> move_in_source_;  // per object of the first pass's manifest
   MoveInCost move_in_outside_;
   uint64_t move_in_granule_bytes_ = 0;
 };

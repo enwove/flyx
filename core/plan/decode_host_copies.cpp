@@ -148,7 +148,7 @@ std::unordered_set<int> pin_slot_copies(const DecodeTask& t, DecodeDraft* d) {
         continue;
       }
       const uint64_t key = object_key_of(t.object(id));
-      if (t.session_resident(t.object(id)) || t.state().pageable_weight(key) || is_slot(t, *d, id)) continue;
+      if (t.state().pageable_weight(key) || is_slot(t, *d, id)) continue;
       need.copies += bytes;
       need.ids.push_back(id);
     }
@@ -281,14 +281,14 @@ bool keeps_cache(const DecodeTask& t, const DecodeDraft& d, int layer, int top_k
   const RuntimeStateSnapshot::ExpertCacheLayer* bounds = t.problem.cache_bounds(layer);
   const auto experts = t.facts.experts.find(layer);
   if (!bounds || experts == t.facts.experts.end()) return false;
-  int64_t residents = 0, replaceable = 0;  // (a session's own residents keep no host copy: no slot's)
+  int64_t residents = 0, replaceable = 0;
   for (int id : experts->second) {
     if (!d.resident(id)) {
       if (d.location(id) != ObjectLocation::host_read || !d.pinned(id)) return false;
       continue;
     }
     ++residents;
-    if (!t.session_resident(t.object(id)) && is_slot(t, d, id)) ++replaceable;
+    if (is_slot(t, d, id)) ++replaceable;
   }
   const int64_t slots = std::min<int64_t>(
       std::max<int64_t>(0, replaceable - residents * bounds->fixed_percent / 100), bounds->most_slots);

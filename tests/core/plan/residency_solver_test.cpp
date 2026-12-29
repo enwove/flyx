@@ -384,7 +384,6 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
         {"pinned_in_other_phase", &ResidencySolverInput::pinned_in_other_phase},
         {"decode_resident_in_other_phase", &ResidencySolverInput::decode_resident_in_other_phase},
         {"fixed_host_pageable", &ResidencySolverInput::fixed_host_pageable},
-        {"must_be_resident", &ResidencySolverInput::must_be_resident},
         {"move_in_source", &ResidencySolverInput::move_in_source},
     };
     for (const auto& [name, mask] : masks) {
@@ -1280,8 +1279,8 @@ void test_decode_transition_ttft_formula(bool tier_only) {
   check(with_packed.transition_vmm_ms < with_trans.transition_vmm_ms,
         "packed transition VMM is strictly smaller than unpacked per-object VMM");
   const std::vector<uint8_t> all_dev_copy(m.objects.size(), plan::kMoveInDeviceCopy);
-  const plan::MoveInCost mi_packed = plan::count_move_in(m, wp, all_dev_copy, {}, {}, 2 * MiB, /*packed=*/true);
-  const plan::MoveInCost mi_unpacked = plan::count_move_in(m, wp, all_dev_copy, {}, {}, 2 * MiB, /*packed=*/false);
+  const plan::MoveInCost mi_packed = plan::count_move_in(m, wp, all_dev_copy, {}, 2 * MiB, /*packed=*/true);
+  const plan::MoveInCost mi_unpacked = plan::count_move_in(m, wp, all_dev_copy, {}, 2 * MiB, /*packed=*/false);
   check(mi_packed.leave_bytes == 50 * MiB && mi_packed.unmap_granules == 0 && mi_packed.map_granules == 0,
         "packed move_in leaving weights into shared arena pays 0 VMM unmap/map granules");
   check(mi_unpacked.unmap_granules > 0, "unpacked move_in still charges unmap granules");

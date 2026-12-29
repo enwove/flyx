@@ -1039,9 +1039,6 @@ void test_stay_trim_pinned_limit() {
   const ResourceManifest probe4 = make_4l(ManifestRequest{});
   for (const ResourceObject& o : probe4.objects) {
     if (o.kind == ObjectKind::expert_group) pg_req.state.fixed_host_pageable_keys.insert(o.key);
-    else if (o.kind == ObjectKind::dense_weights || o.kind == ObjectKind::embed_weights ||
-             o.kind == ObjectKind::head_weights)
-      pg_req.state.session_resident_keys.insert(o.key);
   }
   const auto pg = UnifiedPlanner().plan(pg_req);
   check(pg.ok && pg.manifest != nullptr, "pageable stay-trim plans cleanly: " + pg.error);

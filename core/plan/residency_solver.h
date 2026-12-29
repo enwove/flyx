@@ -107,9 +107,6 @@ struct ResidencySolverInput {
   // 1 if the object's host slab is pageable, 0 if pinned. When set, the solver respects the exact live host slab
   // tiers (never emitting tier mismatches) and evaluates one exact walk instead of searching host-tier splits.
   std::vector<uint8_t> fixed_host_pageable;
-  // Optional per-object flag: 1 if the object is session-permanent resident on GPU with no host copy
-  // (session_resident_no_host); solver must always keep it Keep::resident with 0 host backing.
-  std::vector<uint8_t> must_be_resident;
   // Optional per-object code for where the object's valid copy starts this pass (empty = unknown, every object alike):
   // 0 = no valid device copy, 1 = a valid device copy is already resident (RuntimeStateSnapshot::active_weights);
   // Other codes are kMoveIn* constants. Only price_move_in enables the migration term.
@@ -132,7 +129,6 @@ struct ResidencySolverInput {
   OtherPhaseMaskFn build_pinned_in_other_phase_mask;
   OtherPhaseMaskFn build_decode_resident_mask;
   OtherPhaseMaskFn build_fixed_host_pageable_mask;
-  OtherPhaseMaskFn build_must_be_resident_mask;
   OtherPhaseMaskFn build_move_in_source_mask;
   std::function<MoveInCost(const interfaces::ResourceManifest&)> build_move_in_outside;
   BudgetForShapeFn budget_for_shape;

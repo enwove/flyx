@@ -50,7 +50,6 @@ std::optional<Refusal> check_input(const ResidencySolverInput& in) {
       {"pinned_in_other_phase", &in.pinned_in_other_phase},
       {"decode_resident_in_other_phase", &in.decode_resident_in_other_phase},
       {"fixed_host_pageable", &in.fixed_host_pageable},
-      {"must_be_resident", &in.must_be_resident},
       {"move_in_source", &in.move_in_source},
   };
   for (const auto& [name, mask] : masks) {
@@ -149,8 +148,7 @@ class ShapeSearch {
   ShapeSearch(const ResidencySolverInput& in, const PrefillPricing* pricing, PrefillWalkBudget* budget)
       : in_(in), m_(*in.manifest), pricing_(pricing), budget_(*budget), index_(m_), uses_(index_.timeline()) {
     for (const auto& o : m_.objects) {
-      if (!is_weight_object_kind(o.kind) || o.bytes == 0 || uses_[size_t(o.id)].pulls.empty()) continue;
-      if (!permanent(size_t(o.id))) weights_.push_back(o.id);
+      if (is_weight_object_kind(o.kind) && o.bytes > 0 && !uses_[size_t(o.id)].pulls.empty()) weights_.push_back(o.id);
     }
     if (in.optimize_row_result_hold) rows_ = row_hold_candidates(m_);
     certify_ = in.certify_small_domain && small_domain();
@@ -203,8 +201,6 @@ class ShapeSearch {
   }
 
  private:
-  bool permanent(size_t id) const { return !in_.must_be_resident.empty() && in_.must_be_resident[id] != 0; }
-
   // Whether every subset of the decisions may be walked, not only contiguous ones: adjacent experts coalesce, and arena
   // packing and FIFO stalls do not add up.
   bool small_domain() const {
@@ -214,13 +210,9 @@ class ShapeSearch {
   }
 
   // The device room beside each step's workspace, over every pass, a narrower tail included: for all residents
-  // together, and for K/V beside the larger of the permanent weights and the step's own.  The two can overlap; the
-  // walk charges their union, the prefetch buffers and their packing.
+  // together, and for K/V beside the weights the step reads.  The two can overlap; the walk charges their union, the
+  // prefetch buffers and their packing.
   void set_limits() {
-    uint64_t permanent_bytes = 0;
-    for (const auto& o : m_.objects) {
-      if (permanent(size_t(o.id)) && is_weight_object_kind(o.kind)) permanent_bytes += o.bytes;
-    }
     for (int k = 0; k < passes(); ++k) {
       const PrefillBudgets& budgets = pricing_ ? pricing_->budgets(k) : in_.budgets;
       if (!budgets.device_bytes) continue;
@@ -234,7 +226,7 @@ class ShapeSearch {
           if (is_weight_object_kind(pass.objects[size_t(u.object)].kind)) read += u.bytes;
         }
         resident_limit_ = std::min(resident_limit_, room);
-        pricer_.kv_limit = std::min(pricer_.kv_limit, room - std::min(room, std::max(permanent_bytes, read)));
+        pricer_.kv_limit = std::min(pricer_.kv_limit, room - std::min(room, read));
       }
     }
   }

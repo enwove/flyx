@@ -62,7 +62,7 @@ void read_objects(const PrefillTask& t, const ResourceManifest& m, ShapeGeometry
     } else if (is_weight_object_kind(o.kind)) {
       g->weight_bytes += o.bytes;
       // Where the tiers are not fixed yet, what spills to pageable memory follows from the shape (ShapeEstimator).
-      if (t.session_resident(o) || !st.weight_tiers_fixed()) continue;
+      if (!st.weight_tiers_fixed()) continue;
       (st.pageable_weight(key) ? g->pageable_bytes : g->pinned_bytes) += o.bytes;
     }
   }
@@ -80,7 +80,7 @@ void read_steps(const PrefillTask& t, const ResourceManifest& m, ShapeGeometry* 
       const ResourceObject& o = m.objects[size_t(u.object)];
       if (is_weight_object_kind(o.kind)) {
         weights += u.bytes;
-        if (st.weight_tiers_fixed() && !t.session_resident(o) && st.pageable_weight(object_key_of(o)))
+        if (st.weight_tiers_fixed() && st.pageable_weight(object_key_of(o)))
           pageable += u.bytes;
       } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) {
         kv += u.bytes;
