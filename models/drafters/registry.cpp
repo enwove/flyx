@@ -90,7 +90,9 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
       sources_.block = kind;
       if (sources_.block == Drafter::kDSpark && sources_.dspark_gguf)
         throw std::runtime_error(what + "the model has a DSpark drafter already");
-      sources_.block_beside = true;
+      // A converted model's own drafter (python/convert --draft) is the model file's, whatever holds it there; one
+      // packed with a GGUF stands for the file that was beside it.
+      sources_.block_beside = target.gguf || i >= file.bundled();
       block_companion_ = i;
     } else if (mtp && GgufMeta::is_header(h) &&
                canonical_architecture(h.value("arch", "")) == canonical_architecture(target.arch)) {
