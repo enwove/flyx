@@ -24,8 +24,8 @@
 //      costs no less, so no quote makes it pay.  Past a setup that holds everything without the block drafter, the
 //      lossier caches are opened for its room alone: one that leaves it out too is not taken;
 //   4. the setup taken rounds its prompt passes' attention inputs to e4m3 where that is allowed over its K/V
-//      (prompt_e4m3_precision), and beside them its routed experts' inputs to MXFP8 where the two together are
-//      (prompt_mxfp8_precision): they change neither what fits nor a round's cost, so no quote weighs them.
+//      and beside them its routed experts' inputs to MXFP8 where the two together are (prompt_precision).
+//      They change neither what fits nor a round's cost, so no quote weighs them.
 // The table here holds measurements alone (a setup's loss), never an answer for a card: the same card holds less under
 // a desktop, under WSL2 or beside another program, which the quotes see and a table would not.
 //
@@ -89,6 +89,9 @@ struct KvSetup {
   bool operator==(const KvSetup&) const = default;
 };
 
+// The measured input roundings of a prompt pass. The MXFP8 records all have e4m3 attention.
+enum class PromptInputs { kOwn, kE4m3, kE4m3Mxfp8 };
+
 // A K/V setup's KL against exact reads of binary16 K/V on a model and a text, all else equal (docs/design/numerics.md
 // has the runs).  The model's own format read exactly has records of its own, from the same runs: what a loss counts
 // from, text by text.
@@ -102,11 +105,7 @@ struct PrecisionRecord {
   // exact binary16; 0: not checked.
   int verified_ctx = 0;
   std::string_view text;  // what it was measured on ("code", "prose")
-  // Prompt passes' attention took q and the probabilities in e4m3 (FLYX_PROMPT_ATTENTION_E4M3) over these K/V; false:
-  // the backend's own rounding.
-  bool prompt_e4m3 = false;
-  // ... and the routed experts' inputs in MXFP8 beside them (FLYX_PROMPT_EXPERTS_MXFP8)
-  bool prompt_mxfp8 = false;
+  PromptInputs prompt = PromptInputs::kOwn;
 };
 std::span<const PrecisionRecord> precision_records();
 
@@ -149,14 +148,19 @@ struct PrecisionVerdict {
 // counts the setup's whole KL.
 PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base, int ctx,
                               std::span<const PrecisionRecord> records = precision_records());
-// Prompt passes' attention with q and the probabilities in e4m3 over the K/V setup `kv`: by the records of the two
-// together, their loss counted from `base` as kv_precision counts it.
-PrecisionVerdict prompt_e4m3_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base,
-                                       int ctx, std::span<const PrecisionRecord> records = precision_records());
-// The same with the routed experts' inputs in MXFP8 beside the attention's in e4m3, by the records of all of it.
-PrecisionVerdict prompt_mxfp8_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv,
-                                        const KvSetup& base, int ctx,
-                                        std::span<const PrecisionRecord> records = precision_records());
+
+// A named rounding wins. Otherwise the attention and then the experts must each have a measurement
+// over the K/V taken, including the attention's rounding for the experts.
+struct PromptOverrides {
+  std::optional<bool> e4m3, mxfp8;
+};
+struct PromptPrecision {
+  bool e4m3 = false, mxfp8 = false;
+  std::string why;  // the selected combination's record, empty where --auto chose nothing
+};
+PromptPrecision prompt_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base,
+                                 int ctx, PromptOverrides named = {},
+                                 std::span<const PrecisionRecord> records = precision_records());
 
 struct LoadSetup {
   KvSetup kv;
