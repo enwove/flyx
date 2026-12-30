@@ -60,14 +60,14 @@ bool swappable(const ExpertLayer& el) {
 // Whether decode rounds read this matrix's experts (inputs of K) through the layer's group tables (moe_layer): the
 // blocks' rounds on 8-bit inputs, MXFP4's on bf16 ones, NVFP4's, and bf16 rows' rounds.  Any other round reads each
 // group at its own address (paged_groups), where a cached layer's experts are not.
-bool rounds_read_tables(const ExpertMat& w, int K, bool biased, const Launch& round) {
-  if (w.bf16_rows()) return true;
-  if (!w.packed()) {
-    if (!w.q) return false;
-    return moe_nvfp4_rounds_kind(round, 1) == kNvfp4RoundsQ8 ? K % 32 == 0 : !biased && K % 64 == 0;
+bool rounds_read_tables(const ExpertMatFormat& w, int K, bool biased, const Launch& round) {
+  if (w.planes.blk_data) {
+    if (w.mat.blk.mxfp8) return false;
+    return w.mat.blk.bf16 ? w.mat.blk.dtype == FLYX_DT_GGML_MXFP4 : w.mat.blk.q8;
   }
-  if (w.blk.mxfp8) return false;
-  return w.blk.bf16 ? w.blk.dtype == FLYX_DT_GGML_MXFP4 : w.blk.q8;
+  if (w.planes.w) return true;
+  if (!w.planes.q) return false;
+  return moe_nvfp4_rounds_kind(round, 1) == kNvfp4RoundsQ8 ? K % 32 == 0 : !biased && K % 64 == 0;
 }
 
 bool rounds_read_tables(const flyx_bmodel* m, const MoeBlock& moe) {
@@ -75,9 +75,10 @@ bool rounds_read_tables(const flyx_bmodel* m, const MoeBlock& moe) {
   round.opt = &m->opt.kernels;
   round.round_rows = true;
   const bool biased = moe.act.bias || moe.down_b;
-  return !moe.lora && round.opt->moe_tables && rounds_read_tables(moe.gate_up, moe.expert_in(), biased, round) &&
-         rounds_read_tables(moe.down, moe.inter, biased, round) &&
-         (!moe.separate_gate_up || rounds_read_tables(moe.up, moe.expert_in(), biased, round));
+  const std::vector<ExpertMatFormat> mats = expert_formats(moe);  // gate|up (or the gate), down, the up stored apart
+  for (size_t i = 0; i < mats.size(); ++i)
+    if (!rounds_read_tables(mats[i], i == 1 ? moe.inter : moe.expert_in(), biased, round)) return false;
+  return !moe.lora && round.opt->moe_tables;
 }
 
 bool layer_takes_cache(const flyx_bmodel* m, const ExpertLayer& el) {

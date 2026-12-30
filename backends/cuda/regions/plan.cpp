@@ -768,38 +768,19 @@ int node_rows(const PagedTapWindow& taps, const flyx_node& nd, const Block* blk,
   return tap_slice_rows(taps, first, rows, 0).rows;
 }
 
-// The weight layers of the blocks `p` runs: weight_layers() (loader/weight_layout.h) over the target's blocks (a
-// drafter's left out as drafter_blocks() leaves them).  They must be the layers the load built, else a step would bind
-// one layer's weights for another's nodes: checked here, once a pass.
+// The weight layers of the blocks `p` runs: weight_layers() (loader/weight_layout.h) over the target's blocks.  They must
+// be the layers the load built, else a step would bind one layer's weights for another's nodes: checked here, once a
+// pass.
 WeightLayers program_weight_layers(const flyx_bmodel* m, const flyx_plan* p) {
   const size_t nb = m->blocks.size();
-  std::vector<char> draft(nb, 0), runs(nb, 0);
-  auto drafter = [&](int j) {
-    if (j >= 0 && size_t(j) < nb) draft[size_t(j)] = 1;
-  };
-  for (const Block& b : m->blocks) {
-    if (const auto* t = std::get_if<MtpBlock>(&b)) {
-      drafter(t->attn);
-      drafter(t->mlp);
-      if (t->has_hc) {
-        drafter(t->hc_attn);
-        drafter(t->hc_ffn);
-        drafter(t->hc_head);
-      }
-    } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&b)) {
-      for (int j = 0; j < g->layers; ++j) {
-        drafter(g->first_layer + 2 * j);
-        drafter(g->first_layer + 2 * j + 1);
-      }
-    }
-  }
+  std::vector<char> runs(nb, 0);
   for (const flyx_node& nd : p->nodes)
     if (nd.kind == FLYX_NODE_RUN && nd.block >= 0 && size_t(nd.block) < nb) runs[size_t(nd.block)] = 1;
   std::vector<LayerBlock> lb(nb);
   for (size_t i = 0; i < nb; ++i) {
     const Block& b = m->blocks[i];
     LayerBlock& o = lb[i];
-    o.target = runs[i] && !draft[i];
+    o.target = runs[i] && !m->of_drafter(i);
     if (std::holds_alternative<AttnBlock>(b) || std::holds_alternative<GdnBlock>(b) ||
         std::holds_alternative<RelAttnBlock>(b)) {
       o.part = LayerPart::mixer;

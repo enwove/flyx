@@ -24,8 +24,7 @@ struct AllocationProblem {
 
 struct Allocation {
   bool changed = false;
-  bool relieved_spill = false;  // a weight is kept only because its pinned bytes then serve a spilled one
-  std::vector<int> promoted;    // the weights kept, in the order they were chosen
+  std::vector<int> promoted;  // the weights kept, in the order they were chosen
 };
 
 // Sets the chosen rows and weights in `choice`.  The floor's own FIFO schedule gives the uncovered milliseconds at each

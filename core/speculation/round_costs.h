@@ -35,6 +35,12 @@ namespace flyx {
 // dearer each by a prior where they cost 1, and never chosen to be read).  Where the narrower round grew dearer than
 // its load's line (past the GPU's part of the K/V), the wider one costs at least that much more again: never cheaper
 // than the narrower at a long context. A round no session has read is priced by its (scaled) prior.
+// Only a price that was read holds up one that was read: a narrower round nobody ran keeps the load's guess, and a
+// wider one read hundreds of times is not lifted to it. The guess gives way instead: a round not read at a context
+// costs no more there than the next wider one that was, and lies between it and the narrower one where the load's
+// prices place it. (The load guessed 2 ms a draft where one costs 0.7: chains of 7 and 15 drafts, read at 9.7 and
+// 14.4 ms, both stood at the 18.8 guessed for the chain of 6, and 15 drafts were chosen as if they cost no more
+// than 7.)
 // A layout change restores the load's short-context cost but keeps measured growth within the range it came
 // from. A tree read at 60 ms at 12K tokens should not fall back to the 33 ms the load timed at 64 and be
 // chosen and paid for again until read.
@@ -64,7 +70,7 @@ class RoundCosts final : public RoundCostModel {
   struct Line {
     double a0 = 0, b0 = 0;                          // prior: ms at `at`, ms per 1000 tokens past it
     double prior_reach = 0, reach = 0;              // farthest recent x in the previous and current layouts
-    int narrower = -1;                              // reset()'s
+    int narrower = -1, wider = -1;                  // reset()'s, and the cheapest round it is the narrower one of
     double s1 = 0, sx = 0, sxx = 0, sy = 0, sxy = 0;  // the observations' sums, each kept kKeep a later one
   };
   double x_of(int context) const;
@@ -77,7 +83,8 @@ class RoundCosts final : public RoundCostModel {
   static double prior_growth(const Line& l, double x) { return l.b0 * std::min(x, l.prior_reach); }
   static double prior(const Line& l, double x) { return l.a0 + prior_growth(l, x); }
   static double fit(const Line& l, double x, double scale = 1.0);
-  double priced(size_t round, double x) const;  // fit(), no lower than the narrower round's (mu_ held)
+  static bool read_at(const Line& l, double x);  // its readings say more of its cost at x than the load does
+  double priced(size_t round, double x) const;   // fit(), held between the rounds beside it (mu_ held)
 
   mutable std::mutex mu_;
   std::vector<Line> lines_;

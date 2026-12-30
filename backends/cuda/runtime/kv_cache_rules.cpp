@@ -124,7 +124,6 @@ int64_t live_manifest_ring(const flyx_bmodel* m, const flyx_seq* s, size_t i, in
 
 TargetKvVisits target_kv_visits(const flyx_bmodel* m) {
   TargetKvVisits out{std::vector<int>(m->states.kv.size(), -1), std::vector<std::vector<int>>(m->states.kv.size())};
-  const std::vector<char> drafter = drafter_owned_blocks(m);
   int visit_ord = 0;
   auto target_cache = [&](int kv) {
     return kv >= 0 && size_t(kv) < out.owner.size() && !m->states.kv[size_t(kv)].draft;
@@ -134,7 +133,7 @@ TargetKvVisits target_kv_visits(const flyx_bmodel* m) {
     if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       if (target_cache(r->kv)) out.owner[size_t(r->kv)] = visit_ord++;
     } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
-      if (drafter[i] || !target_cache(a->kv)) continue;
+      if (m->of_drafter(i) || !target_cache(a->kv)) continue;
       if (a->kv_shared) out.readers[size_t(a->kv)].push_back(visit_ord++);
       else out.owner[size_t(a->kv)] = visit_ord++;
     } else if (std::holds_alternative<GdnBlock>(blk)) {

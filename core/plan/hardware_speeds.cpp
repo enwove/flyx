@@ -260,7 +260,6 @@ HardwareSpeeds HardwareSpeeds::conservative_defaults() {
   sp.stage_bytes_per_ms = 20.0e6;
   sp.decode_copy_bytes_per_ms = 25.0e6;
   sp.host_read_bytes_per_ms = 50.0e6;
-  sp.pcie_mapped_bytes_per_ms = 50.0e6;
   sp.gpu_hbm_bytes_per_ms = 600.0e6;
   sp.gpu_compute_flops_per_ms = 120.0e9;
   sp.gpu_launch_overhead_ms = 0.015;
@@ -351,8 +350,16 @@ PrefillStepSpeeds::StepParts HardwareSpeeds::step_compute_parts(const StepWorkEs
 
 double HardwareSpeeds::mapped_read_bytes_per_ms() const {
   if (host_read_bytes_per_ms > 0.0) return host_read_bytes_per_ms;
-  if (pcie_mapped_bytes_per_ms > 0.0) return pcie_mapped_bytes_per_ms;
   return pcie_h2d_bytes_per_ms > 0.0 ? pcie_h2d_bytes_per_ms * 0.95 : 0.0;
+}
+
+double HardwareSpeeds::staging_bytes_per_ms() const {
+  if (stage_bytes_per_ms > 0.0) return stage_bytes_per_ms;
+  return decode_copy_bytes_per_ms > 0.0 ? decode_copy_bytes_per_ms : conservative_defaults().stage_bytes_per_ms;
+}
+
+double HardwareSpeeds::copy_back_bytes_per_ms() const {
+  return decode_copy_bytes_per_ms > 0.0 ? decode_copy_bytes_per_ms : staging_bytes_per_ms();
 }
 
 double HardwareSpeeds::price_host_read_ms(uint64_t read_in_place_bytes) const {
@@ -863,7 +870,6 @@ bool HardwareSpeeds::commit_version_if_drifted() {
   bool repriced = false;
   if (fitted_host_read_bytes_per_ms > 0.0 && fitted_host_read_bytes_per_ms != host_read_bytes_per_ms) {
     host_read_bytes_per_ms = fitted_host_read_bytes_per_ms;
-    pcie_mapped_bytes_per_ms = host_read_bytes_per_ms;
     repriced = true;
   }
   if (fitted_cpu_cold_bytes_per_ms > 0.0 && fitted_cpu_cold_bytes_per_ms != cpu_cold_bytes_per_ms) {
@@ -1147,7 +1153,7 @@ bool build_step_speeds_from_hardware(const interfaces::ResourceManifest& manifes
   out->decode_pageable_copy_bytes_per_ms =
       (speeds.decode_copy_bytes_per_ms > 0.0) ? speeds.decode_copy_bytes_per_ms : out->stage_bytes_per_ms;
   out->host_ddr_bytes_per_ms = speeds.effective_host_ddr_bytes_per_ms();
-  out->pcie_mapped_bytes_per_ms = speeds.mapped_read_bytes_per_ms();  // price_host_read_ms's rate (H2D when unmeasured)
+  out->host_read_bytes_per_ms = speeds.mapped_read_bytes_per_ms();  // price_host_read_ms's rate (H2D when unmeasured)
   out->host_pin_alloc_bytes_per_ms = speeds.host_pin_alloc_bytes_per_ms;
   out->vmm = speeds.vmm;
   out->step_compute_ms.resize(manifest.steps.size(), 0.0);

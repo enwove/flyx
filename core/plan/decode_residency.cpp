@@ -41,13 +41,9 @@ std::map<int, std::vector<int>> strata_kv(const DecodeTask& t) {
 class RoundReads {
  public:
   explicit RoundReads(const DecodeTask& t) : t_(t), sp_(t.problem.rates), dense_rates_(DenseRates::of(sp_)) {
-    const double mapped = std::max(sp_.host_read_bytes_per_ms > 0.0     ? sp_.host_read_bytes_per_ms
-                                   : sp_.pcie_mapped_bytes_per_ms > 0.0 ? sp_.pcie_mapped_bytes_per_ms
-                                                                        : sp_.pcie_h2d_bytes_per_ms,
-                                   1.0);
     const double hbm = std::max(sp_.gpu_hbm_bytes_per_ms, 1.0);
-    save_per_byte = std::max(0.0, 1.0 / mapped - 1.0 / hbm);
     search_save_per_byte = 1.0 / std::max(sp_.mapped_read_bytes_per_ms(), 1.0) - 1.0 / hbm;
+    save_per_byte = std::max(0.0, search_save_per_byte);
     // The output head has no path off the device but its read in place, which a round's GEMV reads at the backend's
     // measured dense rate where it gave one (the rate price_layout_round charges it at).
     head_save_per_byte = save_per_byte;
@@ -414,10 +410,6 @@ void hold_exact_kv_too(const DecodeTask& t, DecodeDraft* d) {
 
 }  // namespace
 
-bool DecodeTask::session_resident(const ResourceObject& o) const {
-  return state().session_resident_keys.count(object_key_of(o)) != 0;
-}
-
 ObjectLocation DecodeDraft::location(int id) const {
   switch (walk.keep[size_t(id)]) {
     case Keep::resident: return ObjectLocation::resident;
@@ -483,12 +475,12 @@ DecodeDraft base_layout(const DecodeTask& t) {
       case ObjectKind::staging: return Keep::lent;
       // Only routed experts have a stage on the device: where the caller rules out reads in place, every other weight
       // needs a home there before the experts compete for the rest.
-      case ObjectKind::expert_group: return t.session_resident(o) ? Keep::resident : Keep::host_read;
+      case ObjectKind::expert_group: return Keep::host_read;
       case ObjectKind::dense_weights:
       case ObjectKind::embed_weights:
       case ObjectKind::head_weights:
       case ObjectKind::drafter_weights:
-        return t.state().pageable_weights_only || t.session_resident(o) ? Keep::resident : Keep::host_read;
+        return t.state().pageable_weights_only ? Keep::resident : Keep::host_read;
     }
     return Keep::host_read;
   };

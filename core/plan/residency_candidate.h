@@ -28,22 +28,22 @@ struct ResidencyChoice {
 struct EvaluatedPlan {
   WalkPlan plan;
   WalkResult walk;    // plan walked over the solved manifest: what an allocator projects from
-  PassTiming timing;  // walk priced alone: what is compared without a pricing; with one, only the uncovered waits
+  PassTiming timing;  // walk priced alone, for its uncovered waits (CandidatePricer::source_timing)
   bool feasible = false;
   // The walk budget refused a walk this candidate needed (its own, a repair's, or a pass walk of its quote): it was
   // not fully evaluated, so it is neither feasible nor proven infeasible, and the search stops instead of going on.
   // A complete candidate evaluated before the cap keeps its values.
   bool budget_truncated = false;
   CandidateMeasure measure;
-  std::shared_ptr<const PrefillQuote> quote;  // with a pricing: the candidate's quote (`first` cleared)
+  std::shared_ptr<const PrefillQuote> quote;  // what the candidate costs (`first` cleared); null where nothing walked
 };
 
 // How one solved shape walks and measures its candidates (built once per shape).
 struct CandidatePricer {
-  WalkOptions options;                      // the pricing's walk_options() when set, else the solver's own
-  PrefillWalkBudget* budget = nullptr;      // the solve's one shared walk budget
-  const PrefillPricing* pricing = nullptr;  // nullptr: the one walk against input.budgets
-  bool source_timing = true;                // price the one walk too (the allocation reads its exposed waits)
+  const PrefillPricing& pricing;
+  PrefillWalkBudget& budget;  // the solve's one shared walk budget
+  WalkOptions options;        // pricing.walk_options()
+  bool source_timing = true;  // time the source walk too (the allocation reads its exposed waits)
   uint64_t kv_limit = UINT64_MAX;  // the most K/V and recurrent state that may stay resident beside a step's weights
 };
 

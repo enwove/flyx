@@ -127,7 +127,7 @@ PassLifetimes read_lifetimes(const ResourceManifest& m, const WalkPlan& wp, cons
 // ---- Expert slabs
 
 uint8_t expert_host_tier(const WalkPlan& wp, int object) {
-  return (object >= 0 && size_t(object) < wp.host_pageable.size() && wp.host_pageable[size_t(object)] != 0) ? 1u : 0u;
+  return object >= 0 && host_copy_pageable(wp, size_t(object)) ? 1u : 0u;
 }
 
 // Prefer ResourceObject::expert_first / expert_count when populated; fall back to `part` for manifests that predate

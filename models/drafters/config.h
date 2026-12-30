@@ -24,9 +24,9 @@ inline Drafter block_drafter_kind(const nlohmann::json& draft) {
 
 inline int config_int(const nlohmann::json& j, const char* key, const std::string& drafter) {
   const auto& v = j.at(key);
-  if (!v.is_number_integer()) throw std::runtime_error("invalid " + drafter + " drafter config");
-  const int64_t n = v.get<int64_t>();
-  if (n < INT_MIN || n > INT_MAX) throw std::runtime_error("invalid " + drafter + " drafter config");
+  const int64_t n = v.is_number_integer() ? v.get<int64_t>() : INT64_MAX;
+  if (n < INT_MIN || n > INT_MAX)
+    throw std::runtime_error("invalid " + drafter + " drafter config: " + key + " " + v.dump());
   return int(n);
 }
 
@@ -64,11 +64,13 @@ inline Qwen3BlockConfig parse_qwen3_block(const nlohmann::json& j, const TargetS
 inline void check_config_target(const nlohmann::json& j, const TargetSpec& target) {
   if (block_drafter_kind(j) == Drafter::kNone) throw std::runtime_error(mismatch_msg(target));
   if (!j.contains("target") || !j["target"].is_object()) return;
-  const nlohmann::json& t = j["target"];
-  const int tv = t.value("vocab", target.vocab);
-  const bool vocab_ok = tv == target.vocab || tv == target.padded_vocab();
-  const bool layers_ok = !t.contains("layers") || t["layers"].is_null() || t["layers"].get<int>() == target.layers;
-  if (t.value("hidden", target.hidden) != target.hidden || !vocab_ok || !layers_ok)
+  // What the drafter says of its target, where it says it.
+  auto is = [&](const char* key, int want) {
+    const nlohmann::json v = j["target"].value(key, nlohmann::json());
+    return v.is_null() || v == want;
+  };
+  if (!is("hidden", target.hidden) || !is("layers", target.layers) ||
+      !(is("vocab", target.vocab) || is("vocab", target.padded_vocab())))
     throw std::runtime_error(mismatch_msg(target));
 }
 

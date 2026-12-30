@@ -286,7 +286,7 @@ bool gemm_tuning_selector_pairs(int tuning);
 // selector.  The same pool either way.  It is for the GPUs the table names (take_table_counts), unless option
 // select_loads16 says.
 bool gemm_tuning_select_loads16(int tuning);
-// Whether a target's Q8_0 head is held as planes, a drafted round's greedy choice screening it (BackendOptions::
+// Whether a target's Q8_0 head is held as planes, a drafted round's choice screening it (BackendOptions::
 // head_screen, head_planes.cuh), on the GPUs tuning table `tuning` names (the table's own head_screen, which no table
 // inherits); false without a table or where it says none: the head as the file lays it out.  It is for the GPUs the
 // table names (take_table_counts).

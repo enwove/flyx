@@ -149,9 +149,9 @@ void bench_sample(int argc, char** argv) {
 }
 
 // A drafted round's choice on a Q8_0 head held as planes, the round graph's (up to kHeadScreenRows rows
-// head_screen_pick with the request and choose_rows told so; past them the planes' GEMM and choose_rows), against the
-// head's GEMM and choose_rows it stands for, for a greedy request (the screen chooses) and a sampled one (the planes'
-// GEMM and choose_rows); the planes' GEMM against the file layout's, and the candidates' dots of a draft pick on each;
+// head_screen_logits with the request; past them the planes' GEMM; then choose_rows), against the head's GEMM and
+// choose_rows it stands for, for a greedy request and one sampled among its top_k (both screened); the planes' GEMM
+// against the file layout's, and the candidates' dots of a draft pick on each;
 // us a graph replay by row count.  Then a wide round's GEMM (Launch::round_rows, up to FLYX_MAX_WIDE_ROWS rows): the
 // file layout's kRoundWideRows rows a launch against the planes' 16 and kRoundWideRows, and whether all three gave
 // the same bits.  The head: random codes and scales but row r's token r N / 16 + 7, its inputs' own codes (126 x /
@@ -168,7 +168,7 @@ void bench_screen(int argc, char** argv) {
   header();
   blocks_init();  // the block tables, before a capture
   const int most = FLYX_MAX_ROWS, wide = FLYX_MAX_WIDE_ROWS, units = K / 32;
-  const int chunks = (N + kHeadPickChunk - 1) / kHeadPickChunk;
+  const int chunks = (N + 4095) / 4096;
   Buffers mem;
   const Scratch scratch = round_scratch(mem, size_t(wide) * K, K);
   cudaStream_t st = nullptr;
@@ -210,17 +210,15 @@ void bench_screen(int argc, char** argv) {
   float* sv = mem.alloc<float>(size_t(most) * chunks);
   int* si = mem.alloc<int>(size_t(most) * chunks);
   int* want = mem.alloc<int>(most);
-  HeadPick pick;
-  pick.bounds = mem.alloc<float>(size_t(most) * head_screen_parts(N));
-  pick.part_v = mem.alloc<float>(size_t(most) * chunks);
-  pick.part_i = mem.alloc<int>(size_t(most) * chunks);
-  pick.choice = mem.alloc<int>(most);
+  float* bounds = mem.alloc<float>(size_t(kHeadScreenRows) * 2 * head_screen_parts(N));
+  int* choice = mem.alloc<int>(most);
   int* sampled_want = mem.alloc<int>(most);
   DevParams* dP = mem.zeroed<DevParams>(1);
   DevGen* dG = mem.zeroed<DevGen>(1);  // temperature 0: greedy
   std::vector<DevGen> sampling(1, DevGen{});
   sampling[0].temperature = 0.8f;
   sampling[0].top_p = 0.9f;
+  sampling[0].top_k = 20;
   sampling[0].seed = 4242;
   DevGen* dS = mem.copy(sampling);
   const int cap = kDraftCandCap;
@@ -231,28 +229,21 @@ void bench_screen(int argc, char** argv) {
     buf[size_t(r) * ld + 2 * cap] = cap;
   }
   int* dbuf = mem.copy(buf);
-  std::printf("Q8_0 head %d x %d, us a graph: greedy GEMM + choose_rows | the planes' round graph (head_screen_pick "
-              "up to %d rows); sampled (temperature 0.8, top_p 0.9) the same two | GEMM | GEMM on the planes | "
+  std::printf("Q8_0 head %d x %d, us a graph: greedy GEMM + choose_rows | the planes' round graph (screened "
+              "up to %d rows); sampled (temperature 0.8, top_p 0.9, top_k 20) the same two | GEMM | GEMM on the planes | "
               "dots_blocks of %d candidates | on the planes; tokens greedy, sampled\n", N, K, kHeadScreenRows, cap);
   for (int rows : {1, 2, 3, 4, 6, 8, 12, 16}) {
     blocks_stage(x, K, K, rows, L, true);
     // The head as a round graph runs it for a request G: the file layout's, and the planes' (the engine's head():
-    // the screen with G and choose_rows told so up to kHeadScreenRows rows).
+    // the screen with G up to kHeadScreenRows rows).
     const auto file_round = [&](const DevGen* G, int* out) {
       gemm_blocks_staged(W, K, y, N, rows, false, L);
       choose_rows(y, N, N, rows, dP, 1, G, nullptr, cz, ci, sv, si, out, st);
     };
     const auto planes_round = [&](const DevGen* G) {
-      if (rows <= kHeadScreenRows) {
-        HeadPick with = pick;
-        with.G = G;
-        head_screen_pick(P, K, N, rows, y, N, with, L);
-        choose_rows(y, N, N, rows, dP, 1, G, nullptr, cz, ci, sv, si, pick.choice, st, nullptr, 0, ChooseBy::either,
-                    true);
-      } else {
-        gemm_blocks_staged(P, K, y, N, rows, false, L);
-        choose_rows(y, N, N, rows, dP, 1, G, nullptr, cz, ci, sv, si, pick.choice, st);
-      }
+      if (rows <= kHeadScreenRows) head_screen_logits(P, K, N, rows, y, N, {bounds, G}, L);
+      else gemm_blocks_staged(P, K, y, N, rows, false, L);
+      choose_rows(y, N, N, rows, dP, 1, G, nullptr, cz, ci, sv, si, choice, st);
     };
     const auto full_body = [&] { file_round(dG, want); };
     const auto screen_body = [&] { planes_round(dG); };
@@ -275,12 +266,12 @@ void bench_screen(int argc, char** argv) {
     std::vector<int> a(rows), b(rows), c(rows), d(rows);
     CK(cudaStreamSynchronize(st));
     CK(cudaMemcpy(a.data(), want, a.size() * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(b.data(), pick.choice, b.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(b.data(), choice, b.size() * 4, cudaMemcpyDeviceToHost));
     const double full_sampled = graph_us(st, full_sampled_body, 50);
     const double screen_sampled = graph_us(st, screen_sampled_body, 50);
     CK(cudaStreamSynchronize(st));
     CK(cudaMemcpy(c.data(), sampled_want, c.size() * 4, cudaMemcpyDeviceToHost));
-    CK(cudaMemcpy(d.data(), pick.choice, d.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(d.data(), choice, d.size() * 4, cudaMemcpyDeviceToHost));
     const double gemm = graph_us(st, gemm_body, 50);
     const double planes = graph_us(st, planes_body, 50);
     const double dots = graph_us(st, dots_body, 50);

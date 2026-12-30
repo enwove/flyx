@@ -35,7 +35,7 @@ struct PassRates {
     stage = std::max(speeds.stage_bytes_per_ms, 1e-6);
     h2d = rate(speeds.pcie_h2d_bytes_per_ms);
     d2h = rate(speeds.pcie_d2h_bytes_per_ms);
-    mapped = rate(speeds.pcie_mapped_bytes_per_ms);
+    mapped = rate(speeds.host_read_bytes_per_ms);
     hosted = rate(speeds.hosted_read_bytes_per_ms);
     any_hosted = std::any_of(speeds.hosted_read_bytes.begin(), speeds.hosted_read_bytes.end(),
                              [](uint64_t b) { return b > 0; });

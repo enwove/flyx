@@ -553,14 +553,12 @@ void test_single_snapshot_producer() {
     RuntimeStateSnapshot st;
     st.budgets.device_bytes = 123;
     st.active_phase = 7;  // an engine-side guess never survives
-    st.session_resident_keys = {42};
     return st;
   };
   WorkBatch work;
   work.is_decode_round = true;
   const RuntimeStateSnapshot st = snapshot_runtime_state(ctx, work);
   CHECK(st.budgets.device_bytes == 123);
-  CHECK(st.session_resident_keys.count(42) == 1);
   CHECK(st.active_phase == 1);
   CHECK(st.active_layout_hash == 0x77);
   CHECK(st.active_weights.get() == f.alloc.active_weights().get());

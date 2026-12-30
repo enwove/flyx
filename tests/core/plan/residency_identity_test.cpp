@@ -16,7 +16,9 @@
 #include "core/plan/hand_plan.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
+#include "core/plan/walk_projection.h"
 #include "tests/common/check.h"
+#include "tests/common/one_pass_prompt.h"
 
 using namespace flyx;
 using interfaces::Access;
@@ -29,9 +31,9 @@ using interfaces::StepKind;
 using plan::DecodeTransitionContext;
 using plan::Keep;
 using plan::OwnershipPolicy;
+using plan::PassWalkContract;
 using plan::PrefillBudgets;
 using plan::PrefillStepSpeeds;
-using plan::ResidencySolverInput;
 using plan::WalkOptions;
 using test::check;
 
@@ -129,13 +131,14 @@ Eval oracle_best(const ResourceManifest& m, uint64_t budget, const std::vector<u
   budgets.device_bytes = budget;
   budgets.pinned_bytes = kPinnedLoose;
   budgets.ram_bytes = kRamLoose;
-  WalkOptions wo;
-  wo.held_granule_bytes = kGranule;
-  wo.stage_bw_bytes_per_ms = double(kMiB);
+  PassWalkContract contract;
+  contract.held_granule_bytes = kGranule;
+  const WalkOptions wo = plan::pass_walk_options(contract);
   DecodeTransitionContext ctx;
   ctx.decode_resident_in_other_phase = decode;
   ctx.decode_held_peak_bytes = 0;
   ctx.held_granule_bytes = kGranule;
+  ctx.pack_resident_weights_in_pool = wo.pack_resident_weights_in_pool;
   Eval best;
   for (int mask = 0; mask < (1 << int(n)); ++mask) {
     plan::WalkPlan wp = plan::floor_plan(m);
@@ -186,7 +189,7 @@ void run_case(const Case& c) {
       check(best.held == c.want_held, std::string(c.name) + ": oracle optimum held is the expected value");
     }
 
-    ResidencySolverInput in;
+    test::OnePassPrompt in;
     in.manifest = &m;
     in.shape.rows = 512;
     in.budgets.device_bytes = c.budget;
@@ -198,9 +201,8 @@ void run_case(const Case& c) {
     in.speeds = sp;
     in.candidate_pull_ahead = {1};
     in.candidate_stage_ahead = {1};
-    in.emit_hand_plan_json = false;
-    in.held_granule_bytes = kGranule;
-    const auto res = plan::solve_prefill_residency(in);
+    in.contract.held_granule_bytes = kGranule;
+    const auto res = test::solve_one_pass(in);
     const std::string at = std::string(c.name) + " parts " + std::to_string(parts[0]) + std::to_string(parts[1]) +
                            std::to_string(parts[2]) + ": ";
     check(res.ok, at + "solver finds the feasible optimum (" + res.error + ")");

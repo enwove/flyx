@@ -20,16 +20,6 @@ using interfaces::ResourceObject;
 
 bool has(const KeySet* s, uint64_t k) { return s && s->count(k) != 0; }
 
-// The plan left this object's host tier to the session (no explicit tier for it).
-bool tier_open(const WalkPlan& wp, size_t id) {
-  return id >= wp.host_tier.size() || wp.host_tier[id] == int8_t(FLYX_RES_HOST_UNSPECIFIED);
-}
-
-bool host_copy_pageable(const WalkPlan& wp, size_t id) {
-  if (!tier_open(wp, id)) return wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
-  return id < wp.host_pageable.size() && wp.host_pageable[id] != 0;
-}
-
 struct RulePlace {
   Keep keep = Keep::streamed;
   uint8_t compute = FLYX_RES_COMPUTE_GPU;
@@ -230,7 +220,7 @@ bool apply_host_tier_facts(const ResourceManifest& target, const std::vector<uin
   // stays there: its write-backs stream through the pageable pool, decode re-tiers it when it reads it).
   if (f.session_pinned_keys && !f.session_pinned_keys->empty() && !wp->host_pageable.empty()) {
     for (size_t id = 0; id < N; ++id) {
-      if (!tier_open(*wp, id) || wp->host_pageable[id] == 0 || !has(f.session_pinned_keys, tkeys[id])) continue;
+      if (!host_tier_open(*wp, id) || wp->host_pageable[id] == 0 || !has(f.session_pinned_keys, tkeys[id])) continue;
       if (phase == 0 && target.objects[id].kind == ObjectKind::kv_exact) continue;
       set_pageable(id, 0);
     }
@@ -238,7 +228,7 @@ bool apply_host_tier_facts(const ResourceManifest& target, const std::vector<uin
   // Tiers fixed at load: every host copy (K/V aside, which each plan places) is where load put it; host_read: pinned.
   if (f.fixed) {
     for (size_t id = 0; id < N; ++id) {
-      if (!tier_open(*wp, id) || target.objects[id].kind == ObjectKind::kv_exact) continue;
+      if (!host_tier_open(*wp, id) || target.objects[id].kind == ObjectKind::kv_exact) continue;
       const bool pageable = id < wp->keep.size() && wp->keep[id] != Keep::host_read &&
                             has(f.fixed_pageable_keys, tkeys[id]);
       set_pageable(id, pageable ? 1 : 0);

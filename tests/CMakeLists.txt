@@ -14,8 +14,8 @@
 #   ops/gdn/             the gated delta product (u steps a token) vs its steps written out and gdn_row's pseudo-rows
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone
 #   models/              a model's description from a GGUF file means the one from its .flyx file
-#   models/drafters/     the DFlash2 drafter the architectures share: its config, the dense targets that take one
-#                        from a GGUF drafter file, drafter files that are refused
+#   models/drafters/     the drafters the architectures share: their published configs; DFlash2's config, the dense
+#                        targets that take one from a GGUF drafter file, drafter files that are refused
 #   models/vision/       Mistral's image preprocessing against OpenCV's resize and mistral_common; Pixtral's tower
 #                        from an mmproj's header
 #   core/exec/           telemetry (what the server reports to monitors), the request pipeline, a reply's text,
@@ -43,8 +43,8 @@
 #                        (same_runs.py)
 #   python/reference/    the Python reference vs transformers; NemoChonk's (no transformers model) against itself
 #   python/convert/      the converter: configs and tokenizer pipelines it refuses, a post-processor's prefix; a
-#                        V-LoRA's export and what is refused of it; a V-LoRA file's tensors are its sources'
-#                        (check_lora_convert.py)
+#                        drafter stored as published; a V-LoRA's export and what is refused of it; a V-LoRA file's
+#                        tensors are its sources' (check_lora_convert.py)
 #
 # Labels (docs/testing.md; the test presets in CMakePresets.json select by them).  Every test has one tier, what it
 # needs and so about what it costs:
@@ -98,6 +98,11 @@ function(flyx_finish_test_labels)
   set(tier_labels unit tiny golden tools)
   set(aspect_labels gpu gpu_serial smoke server)
   flyx_test_cleared_env(cleared_env)
+  # The rates and profiles a test measures, beside whatever tests run then, are not the ones the user's flyx plans with.
+  set(cache_var XDG_CACHE_HOME)
+  if(WIN32)
+    set(cache_var LOCALAPPDATA)
+  endif()
   get_property(tests DIRECTORY PROPERTY TESTS)
   set(errors "")
   foreach(t IN LISTS tests)
@@ -110,7 +115,8 @@ function(flyx_finish_test_labels)
         list(APPEND unset "${var}=unset:")
       endif()
     endforeach()
-    set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT_MODIFICATION ${unset})
+    set_property(TEST ${t} APPEND PROPERTY ENVIRONMENT_MODIFICATION ${unset}
+                 "${cache_var}=set:${CMAKE_BINARY_DIR}/test-cache")
     get_test_property(${t} LABELS labels)
     if(NOT labels)
       set(labels "")
@@ -241,6 +247,7 @@ flyx_add_unit_test(merge_test core/tokenizer/merge_test.cpp)
 flyx_add_unit_test(flyx_format_test core/modelfile/flyx_test.cpp)
 flyx_add_unit_test(flyx_pack_test core/modelfile/flyx_pack_test.cpp)
 flyx_add_unit_test(drafter_dir_test core/modelfile/drafter_dir_test.cpp)
+add_dependencies(drafter_dir_test flyx-cpu_ref)
 flyx_add_unit_test(peft_dir_test core/modelfile/peft_dir_test.cpp)
 flyx_add_unit_test(hub_test core/hub/hub_test.cpp Threads::Threads)
 flyx_add_unit_test(chat_test core/render/chat_test.cpp)
@@ -380,6 +387,9 @@ add_test(NAME packed_rows COMMAND packed_rows_test)
 # writer before routed_from_side.
 flyx_add_unit_test(abi_checks_test backends/common/abi_checks_test.cpp)
 add_test(NAME abi_checks COMMAND abi_checks_test)
+# The residual's precision in prefill passes and the form of a mixed stack, which both backends read from backends/common.
+flyx_add_unit_test(residual_rule_test backends/common/residual_rule_test.cpp)
+add_test(NAME residual_rule COMMAND residual_rule_test)
 flyx_add_unit_test(cpu_ref_open_test backends/cpu_ref/open_test.cpp)
 add_dependencies(cpu_ref_open_test flyx-cpu_ref)
 add_test(NAME cpu_ref_open COMMAND cpu_ref_open_test)
@@ -491,7 +501,8 @@ flyx_add_unit_test(ddr_envelope_test backends/cuda/ddr_envelope_test.cpp)
 flyx_register_test(ddr_envelope ddr_envelope_test)
 flyx_add_unit_test(tune_files_test bench/tune_files_test.cpp)
 target_sources(tune_files_test PRIVATE ${CMAKE_SOURCE_DIR}/bench/microbench/tune_files.cpp)
-flyx_register_test(tune_files tune_files_test)
+flyx_register_test(tune_files tune_files_test ${ASSETS})
+set_tests_properties(tune_files PROPERTIES FIXTURES_REQUIRED assets)
 flyx_add_unit_test(scratch_cover_test bench/scratch_cover_test.cpp)
 flyx_register_test(scratch_cover scratch_cover_test)
 # llama.cpp's KL base file (bench/quality/llama_kld_base.h) on files the test writes in its layout: the header, the
@@ -571,6 +582,9 @@ flyx_register_test(fence_program fence_program_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(gguf_models_test models/gguf_test.cpp)
 flyx_add_unit_test(dflash2_models_test models/drafters/dflash2_test.cpp)
+# Block drafters' published configs as the engine reads them, and what it refuses of one.
+flyx_add_unit_test(drafter_configs_test models/drafters/directory_test.cpp)
+flyx_register_test(drafter_configs drafter_configs_test)
 flyx_add_unit_test(drafter_stop_test models/drafter_stop_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp NO_PCH)
 flyx_add_unit_test(mistral_image_test models/vision/mistral_image_test.cpp)
@@ -824,12 +838,13 @@ add_test(NAME chat COMMAND chat_test ${ASSETS}/tiny.flyx ${ASSETS}/chat_cases.js
 # write themselves (no model, no Python).
 add_test(NAME bpe_merges COMMAND merge_test ${CMAKE_BINARY_DIR})
 add_test(NAME flyx_reader COMMAND flyx_format_test ${CMAKE_BINARY_DIR})
-# Models named as the Hugging Face Hub names them: fetching from a fake Hub on this machine, and a
-# DFlash2 drafter read from its authors' directory as python/convert writes it.
+# Models named as the Hugging Face Hub names them: fetching from a fake Hub on this machine.
 add_test(NAME hub COMMAND hub_test)
 set_tests_properties(hub PROPERTIES SKIP_RETURN_CODE 77)
 flyx_add_py_test(hub_concurrent ${CMAKE_CURRENT_SOURCE_DIR}/core/hub/check_concurrent_fetch.py
                  ARGS $<TARGET_FILE:hub_test> SKIP_RETURN_CODE 77 TIMEOUT 90)
+# Every tiny block drafter from its authors' directory, from python/convert's files of it, alone and with its model, and
+# as the engine describes it: one drafter.
 add_test(NAME drafter_dir COMMAND drafter_dir_test ${ASSETS})
 set_tests_properties(drafter_dir PROPERTIES FIXTURES_REQUIRED gguf_assets)
 add_test(NAME peft_dir COMMAND peft_dir_test)
@@ -1279,6 +1294,8 @@ flyx_add_unit_test(fixed_objects_test core/interfaces/fixed_objects_test.cpp)
 add_test(NAME fixed_objects COMMAND fixed_objects_test)
 flyx_add_unit_test(adapter_sizing_test core/interfaces/adapter_sizing_test.cpp)
 add_test(NAME adapter_sizing COMMAND adapter_sizing_test)
+flyx_add_unit_test(kept_rates_test core/interfaces/kept_rates_test.cpp)
+add_test(NAME kept_rates COMMAND kept_rates_test)
 
 # The committed sessions' budget (pure CPU, no CUDA).
 flyx_add_unit_test(committed_sessions_test core/exec/committed_sessions_test.cpp Threads::Threads)

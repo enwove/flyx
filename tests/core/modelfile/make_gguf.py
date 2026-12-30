@@ -45,6 +45,9 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "python" / "convert"))
 from flyx_convert.fileformat import Reader, Writer
 
+sys.path.insert(0, str(ROOT / "python" / "reference"))
+from flyx_ref.published import read_published  # noqa: E402
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "tests" / "common"))
 from fixture_cache import ensure_groups, inputs_digest  # noqa: E402
@@ -162,7 +165,7 @@ def _export_from_reader(r, tokenizer_dir, target, *, storage="f32", pre="qwen35"
     built = []
     for name, rec in h["tensors"].items():
         in_mtp = name in extra or name.startswith("mtp.")
-        if name.startswith("draft.") or (part == "target" and in_mtp) or \
+        if (part == "target" and in_mtp) or \
                 (part == "mtp" and not in_mtp and name not in {"target.embed", "target.lm_head", "target.norm"}):
             continue
         a = r.numpy(name)
@@ -450,11 +453,9 @@ def explicit_head_dim(core, out):
         config = dict(base.header["config"], n_heads=3, n_kv=1)
         original_heads, hd = base.header["config"]["n_heads"], config["head_dim"]
         writer = Writer()
-        writer.meta = {k: v for k, v in base.header.items() if k not in {"tensors", "blobs"}}
-        writer.meta.update(config=config, draft=None)
+        writer.meta = {k: v for k, v in base.header.items() if k not in {"tensors", "blobs", "bundled", "requires"}}
+        writer.meta.update(config=config)  # and without the drafter
         for name, rec in base.header["tensors"].items():
-            if name.startswith("draft."):
-                continue
             a = base.numpy(name).copy()
             if name.endswith("attn.q"):
                 a = np.concatenate((a[:3 * hd], a[original_heads * hd:(original_heads + 3) * hd]))
@@ -479,7 +480,7 @@ def _bf16(writer, name, a):
 
 
 def _dflash2_keys(w, d, *, causal=None, taps=None, pattern=None, extra=()):
-    """The metadata of a llama.cpp arch='dflash' GGUF, from a canonical "draft" config."""
+    """The metadata of a llama.cpp arch='dflash' GGUF, from a drafter's settings (flyx_ref/published.py)."""
     w.add_uint32("dflash.block_count", d["layers"])
     w.add_uint32("dflash.embedding_length", d["hidden"])
     w.add_uint32("dflash.feed_forward_length", d["inter"])
@@ -506,12 +507,18 @@ def _dflash2_keys(w, d, *, causal=None, taps=None, pattern=None, extra=()):
     w.add_uint32("tokenizer.ggml.mask_token_id", d["mask_token"])
 
 
+def _drafter(r: Reader):
+    """A drafter file's settings, and its tensors' own names by the reference's (flyx_ref/published.py)."""
+    part = r.drafter()
+    return read_published(part.header["directory_config"], {n: n for n in part.header["tensors"]})
+
+
 def export_dflash2_gguf(source: Path, target: Path, *, encode=None, **keys):
-    """Export a canonical DFlash2 drafter .flyx file as a llama.cpp arch='dflash' GGUF.  encode: a GGML block type
+    """Export a DFlash2 drafter .flyx file as a llama.cpp arch='dflash' GGUF.  encode: a GGML block type
     for a matrix whose rows are whole blocks of it (others stay BF16).  keys: what the metadata says other than the
     drafter's own config (_dflash2_keys: for the files the engine refuses)."""
     with Reader(str(source)) as r:
-        d = r.header["draft"]
+        d, own = _drafter(r)
         w = gguf.GGUFWriter(str(target), "dflash")
         if encode:
             w.add_uint32("general.quantization_version", 2)
@@ -542,7 +549,7 @@ def export_dflash2_gguf(source: Path, target: Path, *, encode=None, **keys):
             "mlp_conv.proj": "ffn_conv_proj.weight",
             "mlp_conv.base": "ffn_conv_base",
         }
-        for name, rec in r.header["tensors"].items():
+        for name in sorted(own):
             if name in top_map:
                 dest = top_map[name]
             else:
@@ -550,8 +557,8 @@ def export_dflash2_gguf(source: Path, target: Path, *, encode=None, **keys):
                 if not m:
                     continue
                 dest = f"blk.{m.group(1)}." + layer_map[m.group(2)]
-            a = r.numpy(name)
-            if rec["dtype"] == "bf16":
+            a = r.numpy(own[name])
+            if r.header["tensors"][own[name]]["dtype"] == "bf16":
                 a = (a.astype(np.uint32) << 16).view(np.float32)
             a = np.ascontiguousarray(a.astype(np.float32))
             if (encode and a.ndim == 2 and a.shape[1] % 32 == 0
@@ -639,7 +646,7 @@ def dflash2_ggufs(core: Path, out: Path):
     types = gguf.GGMLQuantizationType
     export_dflash2_gguf(core / "tiny_draft.flyx", out / "tiny_draft.gguf")
     with Reader(str(core / "tiny_draft_window.flyx")) as r:
-        sliding = r.header["draft"]["layers"]
+        sliding = _drafter(r)[0]["layers"]
     assert sliding >= 2, "a pattern that is not uniform needs two layers"
     export_dflash2_gguf(core / "tiny_draft_window.flyx", out / "tiny_draft_window.gguf", pattern=[True] * sliding)
     export_dflash2_gguf(core / "tiny_draft_causal.flyx", out / "tiny_draft_causal.gguf", pattern=[True] * sliding)
@@ -650,7 +657,7 @@ def dflash2_ggufs(core: Path, out: Path):
     random_dflash2_gguf(core / "tiny_llama.flyx", out / "tiny_llama_draft.gguf", 20261125)
 
     with Reader(str(core / "tiny_draft.flyx")) as r:
-        d = r.header["draft"]
+        d = _drafter(r)[0]
     refused = {
         "dspark": {"extra": [("dflash.has_markov_context", True)]},
         "anchor": {"extra": [("dflash.sample_from_anchor", True)]},
@@ -659,7 +666,7 @@ def dflash2_ggufs(core: Path, out: Path):
     export_dflash2_gguf(core / "tiny_draft.flyx", out / "tiny_draft_softcap.gguf",
                         extra=[("dflash.final_logit_softcapping", 30.0)])
     export_dflash2_gguf(core / "tiny_draft.flyx", out / "tiny_draft_last_layer.gguf",
-                        taps=d["taps"][:-1] + [d["target"]["layers"]])
+                        taps=d["taps"][:-1] + [d["target_layers"]])
     for name, keys in refused.items():
         export_dflash2_gguf(core / "tiny_draft.flyx", out / f"tiny_draft_refused_{name}.gguf", **keys)
     export_dflash2_gguf(core / "tiny_draft_window.flyx", out / "tiny_draft_refused_pattern.gguf",
@@ -704,7 +711,8 @@ def export_digest(core: Path):
               "tiny_draft_causal.flyx", "hf_qwen3/tokenizer.json", "hf_target/tokenizer.json", "golden_qwen3.json")
     return inputs_digest(__file__, ("gguf", "numpy", "safetensors", "tokenizers"),
                          files=(here / "fixture_fp8.py", here / "fixture_nvfp4.py",
-                                convert / "tokenizer_export.py", convert / "fileformat.py"), assets=(core, models))
+                                convert / "tokenizer_export.py", convert / "fileformat.py",
+                                ROOT / "python" / "reference" / "flyx_ref" / "published.py"), assets=(core, models))
 
 
 def write_exports(core: Path, out: Path):
