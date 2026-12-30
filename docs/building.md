@@ -52,8 +52,12 @@ cmake --build "$build" --target flyx-runtime
 cmake --build "$build" --target flyx-runtime golden_test cuda_op_test  # CUDA build
 # Finish the full build and verification in the same directory.
 cmake --build "$build"
-ctest --preset gpu --test-dir "$build"
+ctest --preset gpu --test-dir "$build" --overwrite BuildDirectory=.
 ```
+
+When combining a preset with `--test-dir`, keep `--overwrite BuildDirectory=.` on the command line. CTest
+changes into the selected directory before it resolves `.`. Without the override, it can write test logs,
+failure lists and timing history into the preset's default directory, shared by unrelated worktrees.
 
 On Windows, dot-source `tools/windows/vsenv.ps1` before both configuration and compilation. Use `dev-windows` and
 `gpu-windows` in place of `dev` and `gpu`. A change in console encoding can prevent Ninja from recognizing MSVC's

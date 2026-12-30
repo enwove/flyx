@@ -129,7 +129,8 @@ if want build || [[ "$STEP" == runtime ]]; then
   run "build" cmake --build "$BUILD" "${target[@]}"
 fi
 if want test; then CUR=test
-  run "all tests" ctest --preset gpu --test-dir "$BUILD" --no-tests=error
+  # CTest can otherwise put logs and test costs in the preset's default build tree.
+  run "all tests" ctest --preset gpu --test-dir "$BUILD" --overwrite BuildDirectory=. --no-tests=error
 fi
 if want fetch; then CUR=fetch
   run "Qwen3.5-4B" hf download Qwen/Qwen3.5-4B --local-dir "$MODELS/Qwen3.5-4B"

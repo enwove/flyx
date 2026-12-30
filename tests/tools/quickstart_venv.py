@@ -97,10 +97,22 @@ if [[ $1 == --preset && $2 == dev && $3 == -B && $4 == "$BUILD" ]]; then exit 0;
 [[ $1 == --build && $2 == "$BUILD" && $CMAKE_BUILD_PARALLEL_LEVEL == 3 ]] || exit 2
 printf '%s\\n' "$@" > "$VENV/build"
 """)
-        stub(tools / "ctest", 'printf "%s\\n" "$@" > "$VENV/ctest"')
         build = str(root / "build tree")
         for step, args in (("runtime", ["--target", "flyx-runtime"]), ("build", [])):
             run(venv, 0, STEP=step, BUILD=build, CMAKE_BUILD_PARALLEL_LEVEL="3")
             assert (venv / "build").read_text().splitlines() == ["--build", build, *args]
-        run(venv, 0, STEP="test", BUILD=build)
-        assert (venv / "ctest").read_text().splitlines() == ["--preset", "gpu", "--test-dir", build, "--no-tests=error"]
+
+        # A real CTest can run the correct tests but put their history in the preset's directory.
+        checkout = script.parents[1]
+        (checkout / "tests").mkdir()
+        for name in ("CMakePresets.json", "tests/gpu_resources.json"):
+            shutil.copyfile(source.parents[1] / name, checkout / name)
+        Path(build).mkdir()
+        (Path(build) / "CTestTestfile.cmake").write_text(
+            'add_test(private_tree "/bin/sh" "-c" "test x$CTEST_RESOURCE_GROUP_0_GPUS != x")\n'
+            'set_tests_properties(private_tree PROPERTIES RESOURCE_GROUPS "gpus:1")\n')
+        run(venv, 0, STEP="test", HOME=str(root), BUILD=build, CTEST_RESOURCE_GROUP_0_GPUS="")
+        history = Path(build) / "Testing/Temporary"
+        for name in ("LastTest.log", "CTestCostData.txt"):
+            assert b"private_tree" in (history / name).read_bytes()
+        assert not (root / "flyx-build/Testing").exists()
