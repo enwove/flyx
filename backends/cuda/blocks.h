@@ -340,8 +340,8 @@ struct HeadBlock {
   Norm norm;
   bf16* w = nullptr;           // [vocab, hidden]; the embedding table when tied; null when packed
   BlockMat wb;                 // the head as packed GGML blocks (data null: bf16); no copies below then
-  // wb held as planes (BlockMat::planes) with every scale finite: a greedy round's choice is the screen's
-  // (head_screen_pick), the logits left as upper bounds of them
+  // wb held as planes (BlockMat::planes) with every scale finite: a round computes the logits its request can choose
+  // alone (head_screen_logits)
   bool screen = false;
   Lin wn;                      // the head as the file's NVFP4 planes (q null: none; w null then; bind native_fp4_head)
   Lin draft;                   // NVFP4 rows draft logits read (wn's own where the head is NVFP4); empty: w
@@ -713,8 +713,6 @@ struct MoeBlock {
   // Paged hybrid cold-expert state preserved from MappedExpertPair/HybridPool before legacy plane release.
   const uint8_t* paged_cpu_ok_dev = nullptr;       // device [n_experts] 0/1: off-GPU & pinned host_ptr readable by CPU
   flyx_cold_split paged_split{};
-  HybridTake paged_hybrid_take[2]{};               // [0] narrow (< kHybridTakeWideRows), [1] wide
-  const std::atomic<bool>* paged_hybrid_pays = nullptr;
   bool paged_hybrid_down = false;
   bool paged_hybrid_ready = false;
   bool paged_any_cpu_compute = false;     // true iff >= 1 off-GPU expert_group declares FLYX_RES_COMPUTE_CPU

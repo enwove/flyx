@@ -6,7 +6,6 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
-#include <iomanip>
 #include <locale>
 #include <random>
 #include <sstream>
@@ -175,39 +174,19 @@ std::string profile_link(const cudaDeviceProp& gpu) {
   return std::to_string(stats.pcie_width);
 }
 
-DdrEnvelope cached(const std::filesystem::path& file, uint64_t key, const std::vector<int>& counts) {
-  const auto text = interfaces::read_small_file(file, 64u << 10);
-  if (!text) return {};
-  const std::string& body = *text;
-  const auto pos = body.rfind("sum ");
-  if (pos == std::string::npos) return {};
-  std::istringstream trailer(body.substr(pos + 4));
-  uint64_t sum = 0;
-  if (!(trailer >> std::hex >> sum) || !(trailer >> std::ws).eof() ||
-      sum != fingerprint_bytes(key, body.data(), pos)) return {};
-  std::istringstream rows(body.substr(0, pos));
-  rows.imbue(std::locale::classic());
-  DdrEnvelope envelope;
-  for (size_t i = 0; i <= counts.size(); ++i) {
-    DdrPoint p;
-    if (!(rows >> p.cpu_threads >> p.gpu_read >> p.cpu_read >> p.cpu_alone) ||
-        p.cpu_threads != (i ? counts[i - 1] : 0) || !std::isfinite(p.gpu_read) || !(p.gpu_read > 0) ||
-        !std::isfinite(p.cpu_read) || !std::isfinite(p.cpu_alone) ||
-        (i ? !(p.cpu_read > 0 && p.cpu_alone > 0) : (p.cpu_read != 0 || p.cpu_alone != 0))) return {};
-    envelope.points.push_back(p);
+// The readings' envelope: each point as the reading that moved the most bytes at it saw it.  The two sides share the
+// memory, so the best of each alone would pair the GPU's rate beside an idle CPU with the CPU's.
+DdrEnvelope envelope_of(const std::vector<interfaces::RateReading>& readings, const std::vector<int>& counts) {
+  DdrEnvelope e;
+  for (const auto& r : readings) {
+    e.points.resize(1 + counts.size());
+    for (size_t i = 0; i < e.points.size(); ++i) {
+      const double* at = &r.rates[3 * i];
+      if (at[0] + at[1] > e.points[i].gpu_read + e.points[i].cpu_read)
+        e.points[i] = {i ? counts[i - 1] : 0, at[0], at[1], at[2]};
+    }
   }
-  return (rows >> std::ws).eof() ? envelope : DdrEnvelope{};
-}
-
-void save(const std::filesystem::path& file, uint64_t key, const DdrEnvelope& envelope) {
-  std::ostringstream encoded;
-  encoded.imbue(std::locale::classic());
-  encoded << std::setprecision(12);
-  for (const auto& p : envelope.points)
-    encoded << p.cpu_threads << ' ' << p.gpu_read << ' ' << p.cpu_read << ' ' << p.cpu_alone << '\n';
-  const std::string body = encoded.str();
-  encoded << "sum " << std::hex << fingerprint_bytes(key, body.data(), body.size()) << '\n';
-  (void)interfaces::write_file_atomic(file, encoded.str());
+  return e;
 }
 }  // namespace
 
@@ -231,17 +210,25 @@ DdrEnvelope machine_ddr_envelope(const BackendOptions& o, bool verbose) {
     machine << p.pciDomainID << '/' << p.pciBusID << '/' << p.pciDeviceID << '|' << driver << '|'
             << profile_link(p) << '|' << o.cpu_brand << '|' << n << '|' << logical << '|' << quota;
     const auto id = machine.str();
-    const uint64_t key = fingerprint_bytes(kFingerprintSeed, id.data(), id.size());
-    const auto folder = expert_path_folder(o.expert_path_cache);
-    const auto file = folder.empty() ? folder : folder / ("ddr-v2-" + std::to_string(key) + ".txt");
-    auto envelope = file.empty() ? DdrEnvelope{} : cached(file, key, counts);
-    const bool hit = !envelope.points.empty();
-    if (!hit) {
-      envelope = measure(p.multiProcessorCount, counts);
-      if (!file.empty()) save(file, key, envelope);
-    }
+    const char* source = "";
+    const DdrEnvelope envelope = envelope_of(
+        machine_rate_readings(
+            o.expert_path_cache, "ddr", id, 3 * (1 + counts.size()),
+            [&] {
+              std::vector<double> rates;
+              try {
+                for (const DdrPoint& at : measure(p.multiProcessorCount, counts).points)
+                  rates.insert(rates.end(), {at.gpu_read, at.cpu_read, at.cpu_alone});
+              } catch (const std::exception& e) {  // the readings kept before still hold
+                cudaGetLastError();
+                if (verbose) std::fprintf(stderr, "flyx-cuda: DDR envelope not measured: %s\n", e.what());
+              }
+              return rates;
+            },
+            &source),
+        counts);
     if (verbose) {
-      std::fprintf(stderr, "flyx-cuda: DDR envelope %s in %.3f ms\n", hit ? "cached" : "measured",
+      std::fprintf(stderr, "flyx-cuda: DDR envelope %s in %.3f ms\n", source,
                    std::chrono::duration<double, std::milli>(Clock::now() - start).count());
       for (const auto& point : envelope.points)
         std::fprintf(stderr, "flyx-cuda: DDR threads=%d gpu=%.3f cpu=%.3f cpu_alone=%.3f GB/s\n",

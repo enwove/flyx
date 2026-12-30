@@ -72,8 +72,8 @@ struct LoopContext {
   std::function<std::optional<plan::PrefillBudgets>(const plan::HandPlanShape&)> budget_for_shape;
   // Optional O(1) epoch of engine-owned decode snapshot inputs (steady_decode_budgets_, session reservations/count,
   // generation epoch). Non-zero and unchanged lets steady decode launches reuse the last verified lightweight decode
-  // snapshot without calling snapshot_state() (avoiding session_resident_keys copies, kv_pool_usage(), and ledger
-  // locks). Unset or 0 disables snapshot reuse so dynamic callers always query snapshot_state().
+  // snapshot without calling snapshot_state() (avoiding kv_pool_usage() and ledger locks). Unset or 0 disables snapshot
+  // reuse so dynamic callers always query snapshot_state().
   std::function<uint64_t()> decode_state_epoch;
   // Optional per-solve budget scope toggle for prefill prepare_step(): called with true before snapshot_state +
   // UnifiedPlanner::plan() and false on exit so Engine captures shape-independent OS/driver memory queries once.

@@ -16,15 +16,13 @@ uint64_t move_in_granule_bytes(const std::optional<VmmCostModel>& vmm, uint64_t 
 }
 
 MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const std::vector<uint8_t>& source,
-                         const std::vector<uint8_t>& must_be_resident, const MoveInCost& outside,
-                         uint64_t granule_bytes, bool packed) {
+                         const MoveInCost& outside, uint64_t granule_bytes, bool packed) {
   MoveInCost c = outside;  // residents outside the manifest leave under every candidate
   c.ms = 0.0;
   const bool source_known = source.size() == m.objects.size();
   for (const ResourceObject& o : m.objects) {
     if (!is_weight_object_kind(o.kind) || o.bytes == 0 || o.id < 0) continue;
     const size_t id = size_t(o.id);
-    if (id < must_be_resident.size() && must_be_resident[id] != 0) continue;  // session-permanent: never moves
     const uint8_t src = source_known ? source[id] : kMoveInUnknown;
     if (src == kMoveInUnpriced || src == kMoveInDisk) continue;
     if (src == kMoveInUnknown) {
@@ -34,9 +32,7 @@ MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const st
     const bool resident = id < wp.keep.size() && wp.keep[id] == Keep::resident;
     const bool on_device = src == kMoveInDeviceCopy || src == kMoveInDeviceOnly;
     if (resident && !on_device) {
-      const bool pageable = (id < wp.host_pageable.size() && wp.host_pageable[id] != 0) ||
-                            (id < wp.host_tier.size() && wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE));
-      (pageable ? c.h2d_pageable_bytes : c.h2d_pinned_bytes) += o.bytes;
+      (host_copy_pageable(wp, id) ? c.h2d_pageable_bytes : c.h2d_pinned_bytes) += o.bytes;
       if (!packed) c.map_granules += ceil_granules(o.bytes, granule_bytes);
       ++c.entered_objects;
     } else if (!resident && on_device) {
@@ -44,9 +40,7 @@ MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const st
       if (!packed) c.unmap_granules += ceil_granules(o.bytes, granule_bytes);
       if (src == kMoveInDeviceOnly) {
         // paged_runtime saves a single-copy retiree whole to its host tier; it may move less (estimate)
-        const bool pageable = (id < wp.host_pageable.size() && wp.host_pageable[id] != 0) ||
-                              (id < wp.host_tier.size() && wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE));
-        (pageable ? c.d2h_pageable_bytes : c.d2h_bytes) += o.bytes;
+        (host_copy_pageable(wp, id) ? c.d2h_pageable_bytes : c.d2h_bytes) += o.bytes;
         c.estimated = true;
       }
       ++c.left_objects;

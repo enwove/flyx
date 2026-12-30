@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// EAGLE-4 from a "draft" config of kind "eagle4" and its draft.* tensors, the names python/convert writes
-// (python/convert/flyx_convert/eagle4.py): fc, fc_norm.<i> (one a tap), L0.{in_norm, hidden_norm, post_norm, attn.q,
+// EAGLE-4 from a "draft" config of kind "eagle4" and its draft.* tensors, as eagle4_directory reads them of a drafter as
+// published: fc, fc_norm.<i> (one a tap), L0.{in_norm, hidden_norm, post_norm, attn.q,
 // attn.k, attn.v, attn.o, mlp.gate, mlp.up, mlp.down}, norm, head, cand_down, cand_up.
 #include "models/drafters/eagle4.h"
 
@@ -29,9 +29,10 @@ void expect(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error("EAGLE-4 drafter: " + what);
 }
 
-// python/convert/flyx_convert/eagle4.py's canonical_eagle4_config(config, target=None): the variant the released
-// drafter is (one layer, per-tap norms, its normalised output carried on, the low-rank candidate head, the target's
-// vocabulary), anything else refused.
+// The canonical config of the variant the released drafter is (one layer, per-tap norms, its normalised output carried
+// on, the low-rank candidate head, the target's vocabulary), anything else refused.  taps: the residual stream after
+// that many target layers.  window: each position attends to the positions less than that far before it (0: all).
+// cand_rank, n_cands: the candidate head's rank and the candidates of a row the drafter's head scores exactly.
 json eagle4_config(const json& sc) {
   auto is_int = [&](const char* k) { return sc.contains(k) && sc[k].is_number_integer(); };
   auto positive = [&](const char* k) { return is_int(k) && sc[k].get<int64_t>() > 0; };
@@ -72,10 +73,11 @@ json eagle4_config(const json& sc) {
   expect(nt.is_null() || (nt.is_number_integer() && nt.get<int64_t>() > 0), "num_target_layers");
   const json rp = sc.value("rope_parameters", json());
   bool rope_ok = rp.is_object() && rp.value("rope_type", json("default")) == "default" &&
-                 rp.value("rope_theta", json()).is_number() && sc.value("rope_scaling", json()).is_null();
+                 rp.value("rope_theta", json()).is_number() && rp["rope_theta"].get<double>() > 0 &&
+                 sc.value("rope_scaling", json()).is_null();
   for (auto it = rope_ok ? rp.begin() : json::const_iterator(); rope_ok && it != rp.end(); ++it)
     rope_ok = it.key() == "rope_type" || it.key() == "rope_theta";
-  expect(rope_ok, "rope_parameters (default rotary, its theta)");
+  expect(rope_ok, "rope_parameters (default rotary, its theta above 0)");
   expect(sc.value("rope_is_neox_style", json(true)) == json(true), "rotary other than NeoX's halves");
   const json types = sc.value("layer_types", json());
   expect(types.is_array() && types.size() == 1, "layer_types (one)");
@@ -112,7 +114,7 @@ json eagle4_config(const json& sc) {
   return d;
 }
 
-// flyx_convert/eagle4.py's _RULES (the released checkpoint's names); "" for its copy of the target's embedding.
+// The released checkpoint's names as the engine knows them; "" for its copy of the target's embedding.
 bool canonical_eagle4(const std::string& name, std::string* out) {
   static constexpr std::array<std::pair<std::string_view, std::string_view>, 15> kExact = {{
       {"fc.weight", "fc"},
@@ -154,6 +156,8 @@ DirectoryDraft eagle4_directory(const ModelFile::Contents& raw) {
   for (const auto& v : raw.tensors) {
     std::string name;
     if (!canonical_eagle4(v.name, &name)) throw std::runtime_error("unknown draft tensor " + std::string(v.name));
+    if (v.dtype != FLYX_DT_BF16 && v.dtype != FLYX_DT_F16 && v.dtype != FLYX_DT_F32)
+      throw std::runtime_error("EAGLE-4 drafter: " + std::string(v.name) + " is not BF16, F16 or F32");
     if (!name.empty()) out.add(name, v);
   }
   std::vector<std::string> need = {"fc", "norm", "head", "cand_down", "cand_up"};
@@ -194,21 +198,24 @@ Eagle4Spec parse_eagle4_json(const json& d, const TargetSpec& t, int companion) 
   b.n_taps = int32_t(spec.taps.size());
   b.target_hidden = t.hidden;
   b.vocab = t.vocab;
-  // Its head's rows as its file has them (python/convert writes "target" for every EAGLE-4): the target's
-  // vocabulary, or the target's padded one.
+  // Its head's rows as its file has them (every EAGLE-4 config names its "target"): the target's vocabulary, or the
+  // target's padded one.
   spec.rows = d.at("target").at("vocab").get<int>();
   expect(spec.rows == t.vocab || spec.rows == t.padded_vocab(), "a vocabulary of its own");
   expect(layers == 1, "one layer (it has " + std::to_string(layers) + ")");
   expect(b.n_taps >= 1 && b.n_taps <= FLYX_EAGLE4_MAX_TAPS,
-         "1.." + std::to_string(FLYX_EAGLE4_MAX_TAPS) + " taps");
+         std::to_string(b.n_taps) + " taps (1.." + std::to_string(FLYX_EAGLE4_MAX_TAPS) + ")");
   expect(b.hidden == t.hidden, "hidden size " + std::to_string(b.hidden) + " is not the target's " +
                                    std::to_string(t.hidden));
   expect(b.hidden > 0 && b.hidden <= kMaxWidth && b.n_heads > 0 && b.n_heads <= kMaxHeads && b.n_kv > 0 &&
              b.n_heads % b.n_kv == 0 && b.head_dim > 0 && b.head_dim % 2 == 0 && b.head_dim <= kMaxHeadDim &&
-             b.inter > 0 && b.inter <= kMaxWidth && b.window >= 0 && spec.eps > 0 && std::isfinite(spec.eps) &&
-             b.theta > 0 && std::isfinite(b.theta) &&
+             b.inter > 0 && b.inter <= kMaxWidth &&
              int64_t(b.n_taps) * t.hidden <= INT_MAX && int64_t(b.n_heads + 2 * b.n_kv) * b.head_dim <= INT_MAX,
-         "invalid dimensions");
+         "invalid dimensions: hidden " + std::to_string(b.hidden) + ", intermediate " + std::to_string(b.inter) +
+             ", heads " + std::to_string(b.n_heads) + "/" + std::to_string(b.n_kv) + ", head_dim " +
+             std::to_string(b.head_dim));
+  expect(b.window >= 0 && spec.eps > 0 && std::isfinite(spec.eps) && b.theta > 0 && std::isfinite(b.theta),
+         "invalid window, rms_norm_eps or rope_theta");
   expect(b.cand_rank > 0 && b.cand_rank <= kMaxWidth && b.n_cands >= 1 && b.n_cands <= t.vocab,
          "candidate head outside rank 1.." + std::to_string(kMaxWidth) + ", 1..vocab candidates");
   return spec;

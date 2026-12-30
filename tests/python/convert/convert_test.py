@@ -2,8 +2,8 @@
 """python/convert: what the converter refuses rather than write a model the engine computes differently from
 transformers, and the tokens a tokenizer's post-processor puts before a text (the engine puts them before a raw
 prompt); a V-LoRA's (the target's own adapters: export_vlora.py's directory) and what is refused of it and of its
-checkpoints.  No model, no torch: configs written here, a tokenizer trained here, safetensors written here, checkpoints
-as numpy arrays.
+checkpoints; a drafter kept as published.  No model, no torch: configs written here, a tokenizer trained here,
+safetensors written here, checkpoints as numpy arrays.
 
     python tests/python/convert/convert_test.py
 
@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import struct
 import sys
 import tempfile
@@ -26,9 +25,8 @@ sys.path.insert(0, os.path.join(HERE, "..", "..", "common"))
 
 from check import check, finish  # noqa: E402
 import export_vlora  # noqa: E402
-from flyx_convert.convert import (canonical_dense_config, canonical_draft_config,  # noqa: E402
-                                  canonical_gemma4_config, canonical_target_config, convert)
-from flyx_convert import eagle4  # noqa: E402
+from flyx_convert.convert import (canonical_dense_config, canonical_gemma4_config,  # noqa: E402
+                                  canonical_target_config, convert, convert_draft)
 from flyx_convert.fileformat import MAGIC, Reader, Writer  # noqa: E402
 from flyx_convert.lora import add_lora  # noqa: E402
 from flyx_convert.tokenizer_export import GEMMA4_TEXT_MARKS, MINICPM5_NUMBERS, MINICPM5_SPLIT, export  # noqa: E402
@@ -452,153 +450,51 @@ def vlora_checkpoints():
     check(refused(export_vlora.check_vlora, {"cfg": {"r": 2}}, "no adapters"), "a checkpoint without adapters: refused")
 
 
-def draft_taps():
-    """A DFlash2 drafter's target_layer_ids as its taps (core/modelfile/drafter_dir.cpp reads a directory the same
-    way): the layers whose outputs it reads, or, where the list reaches num_target_layers, the hidden states."""
-    print("a DFlash2 drafter's config")
-    drafter = {"architectures": ["DFlash2DraftModel"], "hidden_size": 64, "intermediate_size": 128,
-               "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2, "rms_norm_eps": 1e-6,
-               "vocab_size": 100, "is_causal": False}
-    # z-lab's for Qwen3.8-27B: five of 64 layers.
-    zlab = dict(drafter, num_target_layers=64,
-                dflash_config={"block_size": 8, "mask_token_id": 3, "target_layer_ids": [5, 19, 33, 47, 61]})
-    d = canonical_draft_config(zlab, None)
-    check(d["taps"] == [6, 20, 34, 48, 62] and "softcap" not in d and "softcap_mode" not in d
-          and d["causal"] is False, "target_layer_ids below num_target_layers: the state after each layer, no soft "
-          "cap, the block attending both ways")
-    # RadixArk's for Qwen4-35B-A3B: causal sliding layers (is_causal true; without the key, sliding layers are causal,
-    # as z-lab's code has it).
-    sliding = {"layer_types": ["sliding_attention"] * 2, "sliding_window": 2048}
-    radix = dict(zlab, **sliding, is_causal=True)
-    d = canonical_draft_config(radix, None)
-    check(d["causal"] is True and d["window"] == 2048, "is_causal true: a causal block with its window")
-    d = canonical_draft_config({k: v for k, v in radix.items() if k != "is_causal"}, None)
-    check(d["causal"] is True, "no is_causal, sliding layers: causal")
-    check(canonical_draft_config(dict(radix, is_causal=False), None)["causal"] is False,
-          "is_causal false, sliding layers: both ways")
-    # Inco's for Inkling-2-Mini: four of 48 visits' hidden states, the last the final norm's output.
-    inco = dict(drafter, num_target_layers=48,
-                dflash_config={"block_size": 8, "mask_token_id": 3, "target_layer_ids": [5, 23, 41, 48],
-                               "final_logit_softcapping": 30.0, "selector_softcap_mode": "after_correction"})
-    d = canonical_draft_config(inco, None)
-    check(d["taps"] == [5, 23, 41, 48] and d["softcap"] == 30.0 and d["softcap_mode"] == "after_correction",
-          "target_layer_ids that reach num_target_layers: the hidden states as numbered, the soft cap and its mode")
-    check(refused(lambda c: canonical_draft_config(c, None),
-                  dict(inco, dflash_config=dict(inco["dflash_config"], selector_softcap_mode="sometimes")),
-                  "selector_softcap_mode"), "a soft cap mode the engine does not run is refused")
-    check(refused(lambda c: canonical_draft_config(c, None),
-                  dict(inco, dflash_config=dict(inco["dflash_config"], final_logit_softcapping=-1.0)),
-                  "final_logit_softcapping"), "a soft cap below zero is refused")
-
-
-def eagle4_config():
-    """EAGLE-Corp/Qwen3.8-27B-EAGLE4's config.json as published (core/modelfile/drafter_dir.cpp reads it the same way):
-    its taps the outputs of target layers 3, 31 and 59, a window of 4096, 128 candidates of a rank-128 head."""
-    print("an EAGLE-4 drafter's config")
-    published = {
-        "architectures": ["LlamaForCausalLMEagle4"], "attention_bias": False, "attention_dropout": 0.0,
-        "bos_token_id": 248044, "draft_vocab_size": 248320, "dtype": "bfloat16",
-        "eagle_config": {"eagle_aux_hidden_state_layer_ids": [3, 31, 59], "use_aux_hidden_state": True},
-        "efficient_lm_head_config": {"num_candidates": 128, "rank": 128, "type": "low_rank"},
-        "eos_token_id": 248044, "fc_norm": True, "head_dim": 128, "hidden_act": "silu", "hidden_size": 5120,
-        "initializer_range": 0.02, "intermediate_size": 16384, "layer_types": ["sliding_attention"],
-        "max_position_embeddings": 262144, "mlp_bias": False, "model_type": "llama", "norm_output": True,
-        "num_attention_heads": 40, "num_aux_hidden_states": 3, "num_hidden_layers": 1, "num_key_value_heads": 40,
-        "pad_token_id": 248044, "pretraining_tp": 1, "rms_norm_eps": 1e-06,
-        "rope_parameters": {"rope_theta": 10000000.0, "rope_type": "default"}, "sliding_window": 4096,
-        "target_hidden_size": 5120, "tie_word_embeddings": False, "transformers_version": "5.8.1",
-        "use_cache": True, "use_sliding_window": True, "vocab_size": 248320, "torch_dtype": "bfloat16"}
-    d = canonical_draft_config(published, {"hidden": 5120, "vocab": 248320, "layers": 64})
-    check(d == {"kind": "eagle4", "hidden": 5120, "layers": 1, "n_heads": 40, "n_kv": 40, "head_dim": 128,
-                "inter": 16384, "eps": 1e-06, "rope_theta": 10000000.0, "window": 4096, "taps": [4, 32, 60],
-                "cand_rank": 128, "n_cands": 128, "target": {"hidden": 5120, "vocab": 248320, "layers": None}},
-          f"the released drafter's canonical config: {d}")
-    check(refused(lambda c: canonical_draft_config(c, {"hidden": 5120, "vocab": 248320, "layers": 32}), published,
-                  "outside the target's layers"), "taps past the target's layers: refused")
-    check(refused(lambda c: canonical_draft_config(c, None), dict(published, norm_output=False), "norm_output"),
-          "a drafter that carries its unnormalised output on: refused")
-    # What the engine refuses to open (models/drafters/eagle4.cpp) is refused before a tensor is read: more taps than
-    # FLYX_EAGLE4_MAX_TAPS, a rotary base or a norm epsilon not finite and above zero.
-    def taps(n):
-        return dict(published, num_aux_hidden_states=n,
-                    eagle_config=dict(published["eagle_config"], eagle_aux_hidden_state_layer_ids=list(range(n))))
-    with open(os.path.join(HERE, "..", "..", "..", "include", "flyx", "backend_abi.h"), encoding="utf-8") as f:
-        abi = re.search(r"#define FLYX_EAGLE4_MAX_TAPS (\d+)", f.read())
-    check(abi and int(abi.group(1)) == eagle4.MAX_TAPS == 8, "the converter's tap limit is the ABI's")
-    d = canonical_draft_config(taps(8), {"hidden": 5120, "vocab": 248320, "layers": 64})
-    check(d["taps"] == list(range(1, 9)), f"eight taps, the most the engine takes: {d['taps']}")
-    check(refused(lambda c: canonical_draft_config(c, None), taps(9), "9 taps (the engine takes 1..8)"),
-          "nine taps: refused")
-    for theta in (0, 0.0, -1.0, float("inf"), float("nan"), True):
-        check(refused(lambda c: canonical_draft_config(c, None),
-                      dict(published, rope_parameters={"rope_theta": theta, "rope_type": "default"}), "rope_parameters"),
-              f"rope_theta {theta!r}: refused")
-    for eps in (0, -1e-6, float("inf"), float("nan"), 10**400):
-        check(refused(lambda c: canonical_draft_config(c, None), dict(published, rms_norm_eps=eps), "rms_norm_eps"),
-              f"rms_norm_eps {str(eps)[:12]}: refused")
-    check(refused(lambda c: canonical_draft_config(c, None),
-                  dict(published, rope_parameters={"rope_theta": 10**400, "rope_type": "default"}), "rope_parameters"),
-          "a rotary base past any float: refused as the field, not an OverflowError")
-    # With no target given, the taps against the layers its config says it was made for (strictly before the last).
-    def made_for(layers, ids):
-        return dict(published, num_target_layers=layers, num_aux_hidden_states=len(ids),
-                    eagle_config=dict(published["eagle_config"], eagle_aux_hidden_state_layer_ids=ids))
-    check(refused(lambda c: canonical_draft_config(c, None), made_for(4, [3]), "outside the 4 layers"),
-          "a tap after the last of the 4 layers it says it was made for: refused")
-    check(canonical_draft_config(made_for(4, [2]), None)["taps"] == [3], "a tap after its third layer of 4: taken")
-    # The loader's dimension bounds (models/model.h), before a tensor is read.
-    check(canonical_draft_config(dict(published, head_dim=16384), None)["head_dim"] == 16384,
-          "head_dim 16384, the loader's most: taken")
-    check(refused(lambda c: canonical_draft_config(c, None), dict(published, head_dim=16386), "past the loader's bounds"),
-          "head_dim 16386: refused")
-    check(canonical_draft_config(dict(published, sliding_window=2147483647), None)["window"] == 2147483647,
-          "a window of 2147483647, the most a 32-bit index takes: taken")
-    check(refused(lambda c: canonical_draft_config(c, None), dict(published, sliding_window=2147483648),
-                  "past a 32-bit index"), "a window of 2147483648: refused")
-    wide = (1 << 20) + 2
-    check(refused(lambda c: canonical_draft_config(c, None),
-                  dict(published, hidden_size=wide, target_hidden_size=wide), "past the loader's bounds"),
-          "a width past the loader's 1 << 20: refused")
-
-
-def dspark_config():
-    """DeepSpec's Qwen3DSparkModel (flat) and SpecForge's DSparkDraftModel (dflash_config-nested target_layer_ids /
-    mask_token_id / block_size / markov_*) produce identical canonical DSpark configs."""
-    print("a DSpark drafter's config")
-    base = {
-        "hidden_size": 4096, "num_hidden_layers": 5, "num_attention_heads": 32, "num_key_value_heads": 8,
-        "head_dim": 128, "intermediate_size": 12288, "vocab_size": 248320, "rms_norm_eps": 1e-6,
-        "rope_theta": 10000000.0, "num_target_layers": 48,
-    }
-    flat = {**base, "architectures": ["Qwen3DSparkModel"], "block_size": 16, "mask_token_id": 248070,
-            "target_layer_ids": [1, 12, 23, 34, 45], "markov_rank": 64, "markov_head_type": "vanilla"}
-    nested = {**base, "architectures": ["DSparkDraftModel"], "block_size": 16,
-              "markov_rank": 64, "markov_head_type": "vanilla",
-              "dflash_config": {"target_layer_ids": [1, 12, 23, 34, 45], "mask_token_id": 248070}}
-    nested_all = {**base, "architectures": ["DSparkDraftModel"],
-                  "dflash_config": {"target_layer_ids": [1, 12, 23, 34, 45], "mask_token_id": 248070,
-                                    "block_size": 16, "markov_rank": 64, "markov_head_type": "vanilla"}}
-    target = {"hidden": 4096, "vocab": 248320, "layers": 48}
-    df = canonical_draft_config(flat, target)
-    dn = canonical_draft_config(nested, target)
-    da = canonical_draft_config(nested_all, target)
-    check(df == dn == da and df["kind"] == "dspark" and df["taps"] == [2, 13, 24, 35, 46]
-          and df["mask_token"] == 248070 and df["block"] == 16 and df["sel_rank"] == 64 and df["sel_gate"] is False,
-          f"DSparkDraftModel matches Qwen3DSparkModel: {dn}")
-    check(refused(lambda c: canonical_draft_config(c, target),
-                  dict(nested, dflash_config={"target_layer_ids": [-1, 12], "mask_token_id": 248070}),
-                  "target layer -1"), "DSparkDraftModel embedding tap (-1): refused")
-    check(refused(lambda c: canonical_draft_config(c, target),
-                  dict(nested, markov_head_type="mlp"), "vanilla Markov head"),
-          "DSparkDraftModel non-vanilla markov_head_type: refused")
+def drafter_as_published(tmp: str):
+    """A block drafter converted alone: its config.json as it is and its tensors, of every shard, under their own names,
+    as stored; only the copies of its target's embedding and head left out, for the architectures known to have
+    them there (an EAGLE-4's lm_head is its own).  What the engine makes of it: drafter_dir, drafter_configs."""
+    print("a drafter as published")
+    copies = ("embed_tokens.weight", "model.embed_tokens.weight", "lm_head.weight", "verifier_lm_head.weight")
+    kept = {"fc.weight": ("BF16", np.arange(8, dtype=np.uint16).reshape(2, 4)),
+            "layers.0.norm": ("F32", np.array([1.5, -0.0], np.float32)),
+            "empty": ("F32", np.zeros((0, 3, 4), np.float32))}
+    for arch, own in (("DFlash2DraftModel", ()), ("DSpineDraftModel", ()), ("Qwen3DSparkModel", ()),
+                      ("LlamaForCausalLMEagle4", copies[2:]), ("LaterDraftModel", copies)):
+        d = os.path.join(tmp, arch)
+        os.makedirs(d)
+        config = {"architectures": [arch], "note": "\u00fcber", "rope_theta": 1e6, "nested": {"x": None, "y": [1, 2.5]}}
+        with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+            json.dump(config, f)
+        save_safetensors(os.path.join(d, "model-00001-of-00002.safetensors"), kept)
+        save_safetensors(os.path.join(d, "model-00002-of-00002.safetensors"),
+                         {n: ("BF16", np.full((3, 2), i, np.uint16)) for i, n in enumerate(copies)})
+        out = os.path.join(tmp, arch + ".flyx")
+        convert_draft(d, out, log=lambda *_: None)
+        with Reader(out) as r:
+            h, part = r.header, r.drafter()
+            check(r.requires == ["directory_config"] and part.header["directory_config"] == config
+                  and h["kind"] == "drafter" and "draft" not in h and h["source"]["draft"] == arch,
+                  f"{arch}: its config.json as it is, which a reader must not ignore")
+            recs = part.header["tensors"]
+            same = all((recs[n]["dtype"], recs[n]["shape"], bytes(part.raw(recs[n])))
+                       == (t.lower(), list(a.shape), a.tobytes()) for n, (t, a) in kept.items())
+            check(set(recs) == {*kept, *own} and same,
+                  f"{arch}: its tensors as stored, but {len(copies) - len(own)} copies of its target's: "
+                  f"{sorted(recs)}")
+    bad = os.path.join(tmp, "nan")
+    os.makedirs(bad)
+    with open(os.path.join(bad, "config.json"), "w", encoding="utf-8") as f:
+        f.write('{"architectures": ["DFlash2DraftModel"], "rope_theta": NaN}')
+    save_safetensors(os.path.join(bad, "model.safetensors"), kept)
+    out = os.path.join(tmp, "nan.flyx")
+    check(refused(lambda o: convert_draft(bad, o, log=lambda *_: None), out, "JSON") and not os.path.exists(out),
+          "a config.json with a NaN, which is no JSON: refused, no file left")
 
 
 def main():
     rotary()
     gemma4_rotary()
-    draft_taps()
-    dspark_config()
-    eagle4_config()
     with tempfile.TemporaryDirectory() as tmp:
         post_processor(tmp)
     with tempfile.TemporaryDirectory() as tmp:
@@ -607,6 +503,8 @@ def main():
         vlora_files(tmp)
     with tempfile.TemporaryDirectory() as tmp:
         file_format(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        drafter_as_published(tmp)
     vlora_checkpoints()
     sys.exit(finish("convert_test"))
 

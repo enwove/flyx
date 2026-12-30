@@ -11,31 +11,6 @@ uint64_t above(uint64_t need, uint64_t limit) { return need > limit ? need - lim
 
 }  // namespace
 
-CandidateMeasure measure_walk(const WalkResult& walk, const PassTiming& timing, const PrefillBudgets& budgets) {
-  CandidateMeasure c;
-  c.walked = walk.valid;
-  c.priced = timing.valid;
-  c.keys = keys_of(timing, walk);
-  c.held_vram_bytes = walk_held_vram(walk);
-  c.pinned_peak_bytes = walk.host_peak_bytes;
-  c.private_ram_bytes = private_ram_of(walk);
-  c.stage_ring_bytes = walk.stage_ring_bytes;
-  c.pageable_bytes = walk.pageable_bytes;
-  c.device_bounded = budgets.device_bytes > 0;
-  if (c.device_bounded) {
-    c.device_spare_bytes = above(budgets.device_bytes, c.held_vram_bytes);
-    c.device_deficit_bytes = above(c.held_vram_bytes, budgets.device_bytes);
-  }
-  if (!budgets.pinned_cap().holds(c.pinned_peak_bytes)) {
-    c.pinned_fits = false;
-    c.pinned_deficit_bytes = c.pinned_peak_bytes - budgets.pinned_bytes;
-  }
-  if (budgets.ram_bytes > 0) c.ram_deficit_bytes = above(c.private_ram_bytes, budgets.ram_bytes);
-  c.device_fits = c.device_deficit_bytes == 0;
-  c.ram_fits = c.ram_deficit_bytes == 0;
-  return c;
-}
-
 CandidateMeasure measure_quote(const PrefillQuote& quote, const PrefillPricing& pricing) {
   CandidateMeasure c;
   c.walked = quote.valid;

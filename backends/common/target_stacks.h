@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstdint>
 #include <initializer_list>
 
 #include "flyx/backend_abi.h"
@@ -46,6 +48,45 @@ void for_each_target_stack(const flyx_block& b, Fn&& fn) {
     default:
       break;
   }
+}
+
+// The form a stack of weights in several formats is held in (CUDA's WeightLoader::lin_stack, which quantizes the
+// others into it, and whatever sizes or mirrors the held weights): that of most of its values, packed GGML blocks
+// before NVFP4 before bf16 on a tie.  form_of(w): the form the backend's kernels take weight w in alone.
+enum class StackForm { dense, fp4, blocks };
+
+inline StackForm weight_form(const flyx_weight& w) {
+  if (w.t->dtype == FLYX_DT_NVFP4 || w.t->dtype == FLYX_DT_GGML_NVFP4) return StackForm::fp4;
+  return flyx_block_values(w.t->dtype) != 0 ? StackForm::blocks : StackForm::dense;
+}
+
+template <class Members, class FormOf>
+StackForm stack_form(const flyx_weight* weights, int n_weights, const Members& ws, FormOf&& form_of) {
+  uint64_t values_in[3] = {};
+  for (const int w : ws) {
+    if (w < 0 || w >= n_weights || !weights[w].t) continue;  // no member
+    uint64_t values = 1;
+    for (int i = 0; i < weights[w].t->ndim; ++i) values *= uint64_t(weights[w].t->shape[i]);
+    values_in[int(form_of(w))] += values;
+  }
+  const auto [dense, fp4, blocks] = values_in;
+  return blocks && blocks >= std::max(fp4, dense) ? StackForm::blocks
+         : fp4 && fp4 >= dense                    ? StackForm::fp4
+                                                  : StackForm::dense;
+}
+
+template <class Members>
+StackForm stack_form(const flyx_model_desc& d, const Members& ws) {
+  return stack_form(d.weights, d.n_weights, ws, [&](int w) { return weight_form(d.weights[w]); });
+}
+
+// Whether a stack (or a weight alone) takes NVFP4 inputs in prefill passes: held as NVFP4 planes, a member asking for
+// them (the others are quantized into its planes and take its inputs).
+template <class Members>
+bool takes_nvfp4_inputs(const flyx_model_desc& d, const Members& ws) {
+  return stack_form(d, ws) == StackForm::fp4 && std::any_of(std::begin(ws), std::end(ws), [&](int w) {
+           return w >= 0 && w < d.n_weights && d.weights[w].activations == FLYX_ACT_NVFP4_BF16;
+         });
 }
 
 }  // namespace flyx::backends

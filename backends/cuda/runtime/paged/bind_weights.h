@@ -216,12 +216,12 @@ struct DecodeDenseRoundGuard {
   ~DecodeDenseRoundGuard() noexcept;
 };
 
-// Tail-of-pass async decode-resident weight preload: overlaps mapping and H2D copy-back of decode-resident weights
-// whose layers have completed in the active prefill pass, strictly within idle VRAM headroom (dev_pool_.free_bytes()).
+// The tail of a prompt's last pass copies the decode plan's weights back into their slots of the shared phase pool as
+// the pass's steps leave them.  Without a shared pool there is nothing to do ahead: the decode plan copies them.
 void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists);
 void record_tail_step_event(flyx_bmodel* m, size_t step_idx, cudaStream_t compute_stream,
                             cudaStream_t exec_copy_stream = nullptr);
-void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, size_t total_steps, bool is_last_step);
+void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step);
 void cancel_tail_decode_preload(flyx_bmodel* m) noexcept;
 
 // Synthetic binding descriptors used by paged_test to drive PagedPassScope::begin_step ->

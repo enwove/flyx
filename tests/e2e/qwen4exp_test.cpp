@@ -1395,6 +1395,29 @@ void test_expert_publish(const std::string& dir) {
   }
 }
 
+// A prompt pass of thousands of rows whose dense weights stream: its steps' workspaces share the arena with the
+// weights, so a step may map no more than its manifest states.  The rows of the NVFP4 matrices' inputs, staged from
+// float32, are the most of it.
+void test_wide_nvfp4_pass(const std::string& dir) {
+  constexpr int kRows = 3000;
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < kRows; ++i) prompt.push_back((i * 37 + 11) % 250);
+  auto run = [&](const Json& rules) {
+    Engine e;
+    auto opt = base_opts("cuda", true);
+    opt.max_ctx = kRows + 64;
+    opt.prefill_chunk = kRows;
+    test::PlacementPlan plan(opt.prefill_chunk, rules);
+    opt.resource_plan_file = plan.path();
+    load_or_throw(e, dir + "/qwen4exp_nvfp4.gguf", opt, "wide NVFP4 pass " + rules.dump());
+    return fresh_generate(e, make_text_req(prompt, 8, false));
+  };
+  const auto resident = run(Json::array());
+  check(resident.size() == 8, "wide NVFP4 pass: a reply");
+  for (const auto& rules : {placement(true, false), placement(true, true)})
+    check(run(rules) == resident, "wide NVFP4 pass " + rules.dump() + ": the resident weights' tokens");
+}
+
 // Compare automatic placement with partial and full host reads for separate gate and up.
 void test_mapped_separate(const std::string& dir, bool fused) {
   const std::string path = dir + "/qwen4exp_wide.gguf";
@@ -4851,6 +4874,7 @@ int main(int argc, char** argv) {
     if (backend != "cuda") return 2;
     try {
       test_expert_publish(argv[1]);
+      test_wide_nvfp4_pass(argv[1]);
       return flyx::test::finish("qwen4exp expert publish");
     } catch (const std::exception& ex) {
       std::fprintf(stderr, "%s\n", ex.what());

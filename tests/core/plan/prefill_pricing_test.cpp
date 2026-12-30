@@ -388,7 +388,7 @@ void test_fence_against_hand_and_independent_passes() {
     if (k < 2) before_last += t.pass_ms;
     else last_total = t.total_ms;
     if (k == 0) {
-      mi = count_move_in(pm, wp, std::vector<uint8_t>(pm.objects.size(), kMoveInNoDeviceCopy), {}, {},
+      mi = count_move_in(pm, wp, std::vector<uint8_t>(pm.objects.size(), kMoveInNoDeviceCopy), {},
                          move_in_granule_bytes(sp.vmm, pricing.walk_options().held_granule_bytes), true);
       mi.ms = price_move_in_ms(mi, sp);
     }
@@ -435,12 +435,18 @@ void test_single_pass_equals_one_walk() {
   home.held_granule_bytes = opt.held_granule_bytes;
   home.pack_resident_weights_in_pool = opt.pack_resident_weights_in_pool;
   PassTiming t = price_walk_pass(m, wp, wr, sp, &home);
-  t.move_in = count_move_in(m, wp, std::vector<uint8_t>(m.objects.size(), kMoveInNoDeviceCopy), {}, {},
+  t.move_in = count_move_in(m, wp, std::vector<uint8_t>(m.objects.size(), kMoveInNoDeviceCopy), {},
                             move_in_granule_bytes(sp.vmm, opt.held_granule_bytes), opt.pack_resident_weights_in_pool);
   t.move_in.ms = price_move_in_ms(t.move_in, sp);
   t.total_ms += t.move_in.ms;
   const bool fits = check_hand_plan_fit(wr, m, PrefillBudgets{}, nullptr);
-  const PrefillQuoteKeys old = keys_of(t, wr);
+  PrefillQuoteKeys old;
+  old.total_ms = t.total_ms;
+  old.traffic_bytes = wr.h2d_total + wr.d2h_total + t.stage_bytes_total + t.move_in.h2d_pinned_bytes +
+                      t.move_in.h2d_pageable_bytes + t.move_in.d2h_bytes + t.move_in.d2h_pageable_bytes;
+  old.private_ram_bytes = wr.host_peak_bytes + wr.private_pageable_bytes;
+  old.held_vram_bytes = walk_held_vram(wr);
+  old.pinned_peak_bytes = wr.host_peak_bytes;
 
   for (int reuse = 0; reuse < 3; ++reuse) {
     WalkOptions other = opt;

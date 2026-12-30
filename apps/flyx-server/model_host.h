@@ -149,6 +149,8 @@ bool read_whole_file(const std::string& path, std::string* text);
 // POST /v1/load's body (and the settings file's "last"): {"model", "drafters", "ctx", "drafter", "speculative", "kv",
 // "name"} over `base`, the command line's engine options.
 bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* w, std::string* err);
+// The body that asks for `w` again, what GET /v1/load shows and the settings file keeps: want_from_json's inverse.
+ojson want_json(const ModelHost::Want& w);
 
 // A model's start-up report for the log: device, context, drafter, memory, chat template.
 void log_loaded(const Scheduler& sched, const std::string& name, double load_s);

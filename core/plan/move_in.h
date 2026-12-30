@@ -51,14 +51,13 @@ uint64_t move_in_granule_bytes(const std::optional<VmmCostModel>& vmm, uint64_t 
 
 // Counts the move from `source` (one kMoveIn* code per manifest object; empty: every object unknown) into `wp`, plus
 // `outside` (residents the source holds that the manifest does not name, which every candidate of it retires). Only
-// weight objects move; must_be_resident ones never do. A resident entering from an absent or unknown source pays a
+// weight objects move. A resident entering from an absent or unknown source pays a
 // whole H2D from its host tier (wp.host_pageable); one leaving unmaps, and under single_copy also saves itself whole.
 // Granules: with `packed` (shared pre-mapped phase pool), leaving weights do not unmap pool granules and entering
 // weights reuse them, so only net pool growth (`enter > leave`) maps granules; otherwise every object rounds up alone.
 // Prices nothing (ms stays 0).
 MoveInCost count_move_in(const interfaces::ResourceManifest& m, const WalkPlan& wp, const std::vector<uint8_t>& source,
-                         const std::vector<uint8_t>& must_be_resident, const MoveInCost& outside,
-                         uint64_t granule_bytes, bool packed);
+                         const MoveInCost& outside, uint64_t granule_bytes, bool packed);
 
 // Prices a counted move with the HardwareSpeeds transition pricer: entering H2D (pageable through the copy rate) runs
 // beside the leaving D2H (full duplex; pageable D2H through the copy rate, and both pageable directions share the one

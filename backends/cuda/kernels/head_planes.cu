@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A Q8_0 head held as high and low planes of its codes (launchers/head_planes.cuh), its kernels, and the greedy
-// choice that screens it.
+// A Q8_0 head held as high and low planes of its codes (launchers/head_planes.cuh), its kernels, and the screen
+// that scores few of its tokens exactly.
 //
 // The layout.  A row's K / 32 groups of 32 codes are the eight words c0 .. c7 a group (four codes a word, in order);
 // each quad q of them (c[4q] .. c[4q + 3]) becomes three high words and a low word:
@@ -30,10 +30,15 @@
 // hi >= the logit, as long as nothing overflows to an infinity (inf - inf would break the order): every head scale
 // finite (head_planes_pack's caller checks them: HeadBlock::screen) and every |dx_u| <= 2^56, so |c_u s_u| < 2^94
 // and K / 32 of them stay far below 2^127.  A row with a larger or non-finite dx_u is screened as if every token were
-// a candidate.  With T the largest lo of the row, the argmax token v* has hi(v*) >= logit(v*) >= the logit of the
-// token of that lo >= T, as has every token whose logit equals logit(v*): the tokens with hi >= T are the candidates,
-// and the largest exact logit among them, the lowest token of equal ones, is argmax_rows' choice over every logit.
+// a candidate.  Let a row's request choose among its k largest logits (greedy: 1; sampling: top_k, those equal to the
+// k-th too).  Any k tokens' logits have the row's k-th largest at or above their least, so T, the k-th largest of the
+// exact logits of the tokens the screen's blocks found best (one a block, by lo; -inf with fewer than k blocks), is at
+// or below it, and every token the request can choose has hi >= its logit >= T.  The tokens with hi >= T get their
+// exact logits, the others -inf: choose_rows chooses what it would over every logit.  Sampling compares z = (logit -
+// max) / temperature, where logits a > b can round to one z only if a - b is within 2^-22 (max - b) or a subnormal's
+// step (2^-149 temperature): T is taken lower by 2^-20 (top - T) + 2^-126 temperature, top the row's largest hi.
 #include <algorithm>
+#include <cfloat>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -57,6 +62,14 @@ namespace {
 constexpr uint32_t kHighBits = 0xFCFCFCFCu, kLowBits = 0x03030303u;
 constexpr int kThreads = 256, kWarps = kThreads / 32;
 constexpr float kDxMost = 0x1p56f;  // the largest input scale a screened row has
+constexpr int kScreenChunk = 4096;  // the tokens of a row a block of the screen's rescoring takes
+
+// Whether G's rows choose among their few largest logits: greedily or among the top_k, with no mask.  A drafted round
+// of such a request on a head held as planes scores only the tokens that can be among them (head_screen_logits).
+constexpr int kScreenTopK = 64;
+__device__ __forceinline__ bool screens(const DevGen* G) {
+  return !G->mask && (!(G->temperature > 0.f) || (G->top_k > 0 && G->top_k <= kScreenTopK));
+}
 
 // Group u's planes in a row of `units` groups: the high words, then the low words.
 struct High {
@@ -126,7 +139,7 @@ constexpr int kAhead = 2;
 // ---- the round kernels' sums --------------------------------------------------------------------------------------
 // Columns of W [N][K] held as planes, C a warp at a time, for up to R rows staged as a round's (A [rows][K] where
 // round_q8_at puts them, dA [rows][K / 32]): y [rows][ldy] (+)= what k_round_blocks_q8 writes.
-// G (a screened round's request, head_screen_pick): nothing where the screen chose (screens(G)).
+// G (a screened round's request, head_screen_logits): nothing where it screens (screens(G)).
 template <int R, int C>
 __global__ void __launch_bounds__(kThreads)
     k_planes_round(const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, int N, int K,
@@ -600,21 +613,40 @@ __global__ void __launch_bounds__(32 * kDotsWarps) k_planes_dots(const uint8_t* 
   if (lane == 0) out[size_t(r) * ld + c] = s;
 }
 
-// ---- the greedy choice --------------------------------------------------------------------------------------------
+// ---- the screen ---------------------------------------------------------------------------------------------------
+// Row r's exact logit of token n, k_round_blocks_q8's (every lane holds it).
+__device__ __forceinline__ float exact_logit(const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, int n,
+                                             int K, const int8_t* __restrict__ ar, const float* __restrict__ dr,
+                                             int lane) {
+  const int units = K / 32;
+  const uint8_t* row = W + size_t(n) * units * 32;
+  float acc = 0.f;
+  for (int u = lane; u < units; u += 32) {
+    uint32_t w[8];
+    code_words(high_plane(row, units, u), low_plane(row, units, u), w);
+    uint4 x0, x1;
+    round_inputs(ar, units, u, x0, x1);
+    acc = fmaf(sum_of(magic_sum(w, x0, x1)), dr[u] * scale_at(D, size_t(n) * units + u), acc);
+  }
+  return tree_sum(acc);
+}
+
 // The screen: every token's bounds lo <= logit <= hi on the high plane alone, the round kernels' chain with each
-// group's sum at an end of its interval.  hi into hi [rows][ld]; each block's largest lo of a row into
-// bounds[r * gridDim.x + block], -inf for a row whose input scales are out of the screen's range (every token a
-// candidate then).  Shared memory: each group's ends 3 N and 3 P of each row (int2 [rows][K / 32]).
+// group's sum at an end of its interval.  hi into hi [rows][ld].  Of the tokens a block screens, the exact logit of a
+// row's one with the largest lo into bounds[r * gridDim.x + block], -inf for a row whose input scales are out of the
+// screen's range (every token a candidate then), and the row's largest hi into bounds[(rows + r) * gridDim.x + block].
+// Shared memory: each group's ends 3 N and 3 P of each row (int2 [rows][K / 32]).
 template <int R, int C>
 __global__ void __launch_bounds__(kThreads) k_head_screen(const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
                                                           int N, int K, const int8_t* __restrict__ A,
                                                           const float* __restrict__ dA, int rows, float* hi, int ld,
                                                           float* bounds, const DevGen* G) {
   extern __shared__ int2 ends[];
-  __shared__ int in_range[R];
-  __shared__ float best_of[kWarps][R];
+  static_assert(R <= kWarps, "a warp scores a row's token");
+  __shared__ int in_range[R], at_of[kWarps][R];
+  __shared__ float best_of[kWarps][R], top_of[kWarps][R];
   pdl_trigger();
-  if (G && !screens(G)) {  // the request's choice is choose_rows' on the logits (head_screen_pick)
+  if (G && !screens(G)) {  // the logits are k_planes_round's
     pdl_wait();            // ending after the kernel before: its end says theirs
     return;
   }
@@ -643,9 +675,10 @@ __global__ void __launch_bounds__(kThreads) k_head_screen(const uint8_t* __restr
     if (!(fabsf(dA[size_t(r) * units + u]) <= kDxMost)) in_range[r] = 0;
   }
   __syncthreads();
-  float best[R];
+  float best[R], top[R];
+  int at[R];
 #pragma unroll
-  for (int r = 0; r < R; ++r) best[r] = -INFINITY;
+  for (int r = 0; r < R; ++r) best[r] = top[r] = -INFINITY, at[r] = first * C;
   for (int t = first; t < turns; t += warps) {
     const int n0 = t * C;
     const uint8_t* wc[C];
@@ -706,7 +739,8 @@ __global__ void __launch_bounds__(kThreads) k_head_screen(const uint8_t* __restr
       for (int c = 0; c < C; ++c) {
         const float l = tree_sum(lo[r][c]), h = tree_sum(up[r][c]);
         if (n0 + c < N) {
-          best[r] = fmaxf(best[r], l);
+          if (l > best[r]) best[r] = l, at[r] = n0 + c;
+          top[r] = fmaxf(top[r], h);
           if (lane == (r * C + c) % 32) hi[size_t(r) * ld + n0 + c] = h;
         }
       }
@@ -714,121 +748,70 @@ __global__ void __launch_bounds__(kThreads) k_head_screen(const uint8_t* __restr
   }
   if (lane == 0)
 #pragma unroll
-    for (int r = 0; r < R; ++r) best_of[warp][r] = best[r];
+    for (int r = 0; r < R; ++r) best_of[warp][r] = best[r], top_of[warp][r] = top[r], at_of[warp][r] = at[r];
   __syncthreads();
-  if (threadIdx.x < rows) {
-    const int r = threadIdx.x;
-    float b = -INFINITY;
+  if (warp >= rows) return;
+  int w = 0;
+  float t = top_of[0][warp];
 #pragma unroll
-    for (int w = 0; w < kWarps; ++w) b = fmaxf(b, best_of[w][r]);
-    bounds[size_t(r) * gridDim.x + blockIdx.x] = in_range[r] ? b : -INFINITY;
+  for (int i = 1; i < kWarps; ++i) {
+    if (best_of[i][warp] > best_of[w][warp]) w = i;
+    t = fmaxf(t, top_of[i][warp]);
+  }
+  const float v = exact_logit(W, D, at_of[w][warp], K, A + size_t(warp) * K, dA + size_t(warp) * units, lane);
+  if (lane == 0) {
+    bounds[size_t(warp) * gridDim.x + blockIdx.x] = in_range[warp] ? v : -INFINITY;
+    bounds[size_t(rows + warp) * gridDim.x + blockIdx.x] = t;
   }
 }
 
-// Row r's exact logit of token n, k_round_blocks_q8's (every lane holds it).
-__device__ __forceinline__ float exact_logit(const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, int n,
-                                             int K, const int8_t* __restrict__ ar, const float* __restrict__ dr,
-                                             int lane) {
-  const int units = K / 32;
-  const uint8_t* row = W + size_t(n) * units * 32;
-  float acc = 0.f;
-  for (int u = lane; u < units; u += 32) {
-    uint32_t w[8];
-    code_words(high_plane(row, units, u), low_plane(row, units, u), w);
-    uint4 x0, x1;
-    round_inputs(ar, units, u, x0, x1);
-    acc = fmaf(sum_of(magic_sum(w, x0, x1)), dr[u] * scale_at(D, size_t(n) * units + u), acc);
-  }
-  return tree_sum(acc);
-}
-
-// argmax_rows' order: the larger value, then the lower token; a NaN is never taken.
-__device__ __forceinline__ bool takes(float v, int i, float bv, int bi) { return v > bv || (v == bv && i < bi); }
-
-// The candidates of kHeadPickChunk tokens of a row (grid: rows x chunks): the tokens whose hi is not below the row's
-// largest lo, their exact logits a warp each, the best into part_v / part_i [rows][chunks] (-inf, INT_MAX: none).
-// The row's last block to finish (done[r], zero between launches: it leaves it zero) chooses the row from its chunks'
-// best, 0 where no logit is a number: takes() orders (value, token) totally, so any order of the chunks gives the
-// choice a pass over them in order gives (k_argmax_final's).
-__global__ void __launch_bounds__(kThreads) k_head_pick(const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
-                                                        int N, int K, const int8_t* __restrict__ A,
-                                                        const float* __restrict__ dA, const float* hi, int ld,
-                                                        const float* bounds, int parts, float* part_v, int* part_i,
-                                                        int* done, int* choice, const DevGen* G) {
-  __shared__ int cand[kHeadPickChunk];
+// The logits a row's request can choose from, over y's upper bounds (grid: rows x chunks): of the tokens whose hi is
+// not below the `want`-th largest of the row's bounds, -inf for the others.  A chunk's tokens are every chunks-th run
+// of 32: a vocabulary's common tokens lie side by side, and most of a row's candidates are of them.
+__global__ void __launch_bounds__(kThreads) k_head_rescore(const uint8_t* __restrict__ W,
+                                                           const uint16_t* __restrict__ D, int N, int K,
+                                                           const int8_t* __restrict__ A, const float* __restrict__ dA,
+                                                           float* y, int ld, const float* bounds, int parts,
+                                                           const DevGen* G) {
+  __shared__ int cand[kScreenChunk];
   __shared__ int n_cand;
-  __shared__ float sv[kWarps];
-  __shared__ int si[kWarps];
-  __shared__ bool last;
   pdl_trigger();
-  pdl_wait();  // hi and the bounds come from the screen, the rows from before it
-  if (G && !screens(G)) return;  // the request's choice is choose_rows'
-  const int r = blockIdx.x, chunk = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const int v0 = chunk * kHeadPickChunk, v1 = min(N, v0 + kHeadPickChunk);
-  // The thread's tokens' hi asked for with the bounds (both the screen's), before the largest lo is known.
-  constexpr int kPer = kHeadPickChunk / kThreads;
-  static_assert(kHeadPickChunk % kThreads == 0, "a chunk's tokens are the block's threads' kPer each");
+  pdl_wait();  // the bounds come from the screen, the rows from before it
+  if (G && !screens(G)) return;
+  const int r = blockIdx.x, chunk = blockIdx.y, chunks = gridDim.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int units = K / 32, want = G && G->temperature > 0.f ? G->top_k : 1;
+  float* row = y + size_t(r) * ld;
+  constexpr int kPer = kScreenChunk / kThreads;
+  const auto token = [&](int k) { return ((k * kWarps + warp) * chunks + chunk) * 32 + lane; };
   float up[kPer];
 #pragma unroll
-  for (int k = 0; k < kPer; ++k) {
-    const int v = v0 + int(threadIdx.x) + k * kThreads;
-    up[k] = v < v1 ? hi[size_t(r) * ld + v] : 0.f;
-  }
+  for (int k = 0; k < kPer; ++k) up[k] = token(k) < N ? row[token(k)] : 0.f;
   float t = -INFINITY;
-  for (int i = threadIdx.x; i < parts; i += blockDim.x) t = fmaxf(t, bounds[size_t(r) * parts + i]);
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, o));
-  if (lane == 0) sv[warp] = t;
+  if (want <= parts) {
+    for (int i = threadIdx.x; i < parts; i += blockDim.x)
+      cand[i] = int(float_order_u32(bounds[size_t(r) * parts + i]));
+    __syncthreads();
+    int ties;
+    const uint32_t key = block_radix_kth(parts, want, [&](int i, uint32_t* k) { return *k = cand[i], true; }, &ties);
+    t = __uint_as_float(key & 0x80000000u ? key ^ 0x80000000u : ~key);  // float_order_u32's inverse
+    float top = -INFINITY;
+    for (int i = threadIdx.x; i < parts; i += blockDim.x)
+      top = fmaxf(top, bounds[size_t(gridDim.x + r) * parts + i]);
+    t -= 0x1p-20f * (block_max(top) - t) + (G ? FLT_MIN * G->temperature : 0.f);  // logits whose z may tie
+  }
   if (threadIdx.x == 0) n_cand = 0;
   __syncthreads();
-  t = sv[0];
-#pragma unroll
-  for (int w = 1; w < kWarps; ++w) t = fmaxf(t, sv[w]);
 #pragma unroll
   for (int k = 0; k < kPer; ++k) {
-    const int v = v0 + int(threadIdx.x) + k * kThreads;
-    if (v < v1 && !(up[k] < t)) cand[atomicAdd(&n_cand, 1)] = v;
+    const int v = token(k);
+    if (v >= N) break;
+    if (up[k] < t) row[v] = -INFINITY;
+    else cand[atomicAdd(&n_cand, 1)] = v;
   }
   __syncthreads();
-  const int n = n_cand, units = K / 32;
-  float bv = -INFINITY;
-  int bi = INT_MAX;
-  for (int k = warp; k < n; k += kWarps) {
-    const int v = cand[k];
-    const float y = exact_logit(W, D, v, K, A + size_t(r) * K, dA + size_t(r) * units, lane);
-    if (takes(y, v, bv, bi)) bv = y, bi = v;
-  }
-  __syncthreads();  // sv is read above
-  if (lane == 0) sv[warp] = bv, si[warp] = bi;
-  __syncthreads();
-  const int chunks = int(gridDim.y);
-  if (threadIdx.x == 0) {
-    for (int w = 1; w < kWarps; ++w)
-      if (takes(sv[w], si[w], bv, bi)) bv = sv[w], bi = si[w];
-    part_v[size_t(r) * chunks + chunk] = bv;
-    part_i[size_t(r) * chunks + chunk] = bi;
-    __threadfence();  // the chunk's best out before the count that says so
-    last = atomicAdd(done + r, 1) == chunks - 1;
-  }
-  __syncthreads();
-  if (!last || warp != 0) return;
-  __threadfence();  // every chunk's best, as the counts said
-  bv = -INFINITY;
-  bi = INT_MAX;
-  for (int b = lane; b < chunks; b += 32) {
-    const float v = __ldcg(part_v + size_t(r) * chunks + b);
-    const int i = __ldcg(part_i + size_t(r) * chunks + b);
-    if (takes(v, i, bv, bi)) bv = v, bi = i;
-  }
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) {
-    const float v = __shfl_xor_sync(0xffffffffu, bv, o);
-    const int i = __shfl_xor_sync(0xffffffffu, bi, o);
-    if (takes(v, i, bv, bi)) bv = v, bi = i;
-  }
-  if (lane == 0) {
-    choice[r] = bi == INT_MAX ? 0 : bi;
-    done[r] = 0;
+  for (int k = warp; k < n_cand; k += kWarps) {
+    const float v = exact_logit(W, D, cand[k], K, A + size_t(r) * K, dA + size_t(r) * units, lane);
+    if (lane == 0) row[cand[k]] = v;
   }
 }
 
@@ -1013,38 +996,30 @@ void head_planes_dots(const BlockMat& W, int K, const int* idx, const int* count
   else k_planes_dots<<<grid, block, 0, st>>>(W.data, W.scales, K, idx, count, out, ld, x, ldx);
 }
 
-int head_screen_parts(int V) { return std::max(1, std::min(8 * device_sm_count(), ceil_div(V, 16))); }
+int head_screen_parts(int V) { return std::max(1, std::min({8 * device_sm_count(), ceil_div(V, 16), kScreenChunk})); }
 
-void head_screen_pick(const BlockMat& W, int K, int V, int rows, float* hi, int ld, const HeadPick& p,
-                      const Launch& L) {
+void head_screen_logits(const BlockMat& W, int K, int V, int rows, float* y, int ld, const HeadScreen& s,
+                        const Launch& L) {
   check_planes(W, K, "a head screen");
-  if (rows < 1 || rows > kHeadScreenRows || V > W.rows || ld < V || !p.bounds || !p.part_v || !p.part_i || !p.choice) {
+  if (rows < 1 || rows > kHeadScreenRows || V > W.rows || ld < V || !s.bounds) {
     std::fprintf(stderr, "flyx-cuda: a head screen of %d rows out of range\n", rows);
     std::abort();
   }
   const Scratch& sc = scratch(L);
   const int8_t* A = sc.q8;
   const float* dA = sc.q8_scale;
-  const DevGen* G = p.G;
-  if (G) {  // the logits of a request that does not screen, ahead of the screen (each returns at once where its
-            // request is the other's), as the round without the screen has them right after the rows
+  if (s.G) {  // every logit of a request that does not screen, ahead of the screen (each returns at once where its
+              // request is the other's), as the round without the screen has them right after the rows
     BlockMat head = W;
     head.rows = V;
-    planes_dp4a(head, K, A, dA, rows, hi, ld, false, L, G);
+    planes_dp4a(head, K, A, dA, rows, y, ld, false, L, s.G);
   }
-  const int grid = rows == 1   ? launch_screen<1, 4>(W, V, K, A, dA, rows, hi, ld, p.bounds, G, L)
-                   : rows == 2 ? launch_screen<2, 4>(W, V, K, A, dA, rows, hi, ld, p.bounds, G, L)
-                   : rows <= 4 ? launch_screen<4, 4>(W, V, K, A, dA, rows, hi, ld, p.bounds, G, L)
-                               : launch_screen<8, 2>(W, V, K, A, dA, rows, hi, ld, p.bounds, G, L);
-  // the rows' counts of chunks done: the scratch's counters, zero between launches (Scratch::round_count)
-  if (!sc.round_count || sc.round_count_cap < size_t(rows)) {
-    std::fprintf(stderr, "flyx-cuda: a head screen of %d rows without the scratch's counters\n", rows);
-    std::abort();
-  }
-  const int chunks = ceil_div(V, kHeadPickChunk);
-  launch_dependent(k_head_pick, dim3(rows, chunks), dim3(kThreads), L, W.data, W.scales, V, K, A, dA,
-                   static_cast<const float*>(hi), ld, static_cast<const float*>(p.bounds), grid, p.part_v, p.part_i,
-                   sc.round_count, p.choice, G);
+  const int grid = rows == 1   ? launch_screen<1, 4>(W, V, K, A, dA, rows, y, ld, s.bounds, s.G, L)
+                   : rows == 2 ? launch_screen<2, 4>(W, V, K, A, dA, rows, y, ld, s.bounds, s.G, L)
+                   : rows <= 4 ? launch_screen<4, 4>(W, V, K, A, dA, rows, y, ld, s.bounds, s.G, L)
+                               : launch_screen<8, 2>(W, V, K, A, dA, rows, y, ld, s.bounds, s.G, L);
+  launch_dependent(k_head_rescore, dim3(rows, ceil_div(V, kScreenChunk)), dim3(kThreads), L, W.data, W.scales, V, K,
+                   A, dA, y, ld, static_cast<const float*>(s.bounds), grid, s.G);
 }
 
 }  // namespace flyx::cuda

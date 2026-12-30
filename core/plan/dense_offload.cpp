@@ -29,8 +29,7 @@ DenseRates DenseRates::of(const HardwareSpeeds& speeds) {
   // A dense layer read in place: the GEMV's measured rate where the backend gave one, else the generic mapped read.
   r.mapped_bytes_per_ms = positive_or(speeds.dense_host_read_bytes_per_ms,
                                      positive_or(speeds.mapped_read_bytes_per_ms(), r.h2d_bytes_per_ms));
-  r.stage_bytes_per_ms =
-      positive_or(speeds.stage_bytes_per_ms, positive_or(speeds.decode_copy_bytes_per_ms, def.stage_bytes_per_ms));
+  r.stage_bytes_per_ms = speeds.staging_bytes_per_ms();
   r.hbm_bytes_per_ms = positive_or(speeds.gpu_hbm_bytes_per_ms, def.gpu_hbm_bytes_per_ms);
   return r;
 }

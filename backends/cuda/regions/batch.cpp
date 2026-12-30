@@ -592,15 +592,7 @@ bool batch_takes(const flyx_plan* p, bool check_residency) {
       // Reject per-sequence state (HC body, ShortConv, AttnRes, loop control) and, when check_residency is set,
       // CPU/hybrid/pageable cold paths.
       if (e->body_only || e->post_conv || e->sconv >= 0 || e->res_query || e->loop_rank > 0) return false;
-      if (check_residency) {
-        if (e->paged_any_cpu_compute || e->paged_any_pageable_cold) return false;
-        if (!e->paged_groups.empty() && !e->paged_all_resident && p->m) {
-          if (const auto* cpu = p->m->cpu_dispatch()) {
-            const ColdWorkPlan plan = cpu->plan_work(ColdWorkItem{CpuWorkKind::cold_expert, e, 1, false});
-            if (!plan.supported || plan.hand_to_hybrid) return false;
-          }
-        }
-      }
+      if (check_residency && (e->paged_any_cpu_compute || e->paged_any_pageable_cold)) return false;
     } else if (!std::holds_alternative<EmbedBlock>(*b) && !std::holds_alternative<PerLayerInputBlock>(*b) &&
                !std::holds_alternative<HeadBlock>(*b)) {
       return false;
