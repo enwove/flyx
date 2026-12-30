@@ -1007,9 +1007,8 @@ void test_latent_moe_family() {
   }
 }
 
-// The buffer of the routed pairs' raw gate|up rows and output rows (op_sizing::moe_pair_floats): for every way a block
-// may run, what its GEMMs write, a slice of any width at a time, fits what the manifest quotes and the layout carves
-// (both layouts), and a round's set.
+// The routed pairs' raw gate|up rows, output rows and activations: for every way a block may run, what its GEMMs
+// write, a slice of any width at a time, fits what the manifest quotes and both layouts carve.
 void test_moe_pair_widths() {
   struct Case {
     const char* name;
@@ -1033,26 +1032,46 @@ void test_moe_pair_widths() {
     s.moe_stage.hidden = c.hidden, s.moe_stage.moe_inter = c.inter, s.moe_stage.moe_topk = K;
     s.moe_stage.moe_pass = true;
     s.op_moe_experts = s.moe_experts;
-    for (int R : {1, 15, 16, 17, 40, 256, 257, 8192}) {
+    for (int R : {1, 15, 16, 17, 40, 56, 57, 256, 257, 8192, 16384, 16400}) {
       const std::string tag = std::string(c.name) + ", " + std::to_string(R) + " rows";
       check(os::moe_pair_floats(R, K, w, false) == uint64_t(R) * K * std::max(raw, out),
             tag + ": a round's set holds raw rows at any width");
       const uint64_t pass = os::moe_pair_floats(R, K, w, true);
       check(pass <= os::moe_pair_floats(R, K, w, false), tag + ": a pass's set within a round's");
-      uint64_t most = 0;
-      for (int rows = 1; rows <= R; ++rows)
-        most = std::max(most, uint64_t(rows) * K * (c.stages_up && rows > FLYX_MAX_ROWS ? out : std::max(raw, out)));
+      check(os::moe_activation_bytes(R, K, c.inter, w, false) == uint64_t(R) * K * c.inter * sizeof(float),
+            tag + ": a round keeps float32 activations at any width");
+      uint64_t most = 0, activations = 0;
+      for (int rows = 1; rows <= R; ++rows) {
+        const bool staged = c.stages_up && rows > FLYX_MAX_ROWS;
+        most = std::max(most, uint64_t(rows) * K * (staged ? out : std::max(raw, out)));
+        const uint64_t values = uint64_t(rows) * K * c.inter;
+        if (staged) {
+          activations = std::max(activations, values + values / 32 * sizeof(float));  // Q8
+          activations = std::max(activations, values + values / 32 + 20);             // MXFP8
+        } else {
+          activations = std::max(activations, values * sizeof(float));
+        }
+      }
       check(pass == most, tag + ": a pass's set is the most a slice of it writes");
+      check(os::moe_activation_bytes(R, K, c.inter, w, true) == activations,
+            tag + ": the larger of staged rows and a narrow float32 tail");
       for (const WorkspaceOpKind kind : {WorkspaceOpKind::generic, WorkspaceOpKind::moe}) {
         s.rows = R, s.kind = kind;
         const PrefillWorkspaceLayout lay = cuda::layout_prefill_workspace(s);
         check(lay.moe_gu.bytes >= os::moe_pair_floats(lay.moe_group_rows, K, w, true) * sizeof(float),
               tag + ": the carve holds its slice's pairs");
+        const uint64_t slice_bytes = os::moe_activation_bytes(lay.moe_group_rows, K, c.inter, w, true);
+        check(lay.moe_act.bytes == WorkspaceCursor::align256(slice_bytes),
+              tag + ": the carve holds the activations for one slice");
       }
-      s.kind = WorkspaceOpKind::generic, s.rel_q = 64;  // attention rows in moe_act: the sequential layout
+      // The attention rows sharing moe_act in the sequential layout are wider than staged activations, but
+      // narrower than float32 ones.
+      s.kind = WorkspaceOpKind::generic, s.rel_q = K * c.inter / 2;
       const PrefillWorkspaceLayout seq = cuda::layout_prefill_workspace(s);
-      check(!seq.moe_overlay_used && seq.moe_gu.bytes >= pass * sizeof(float),
-            tag + ": the sequential layout holds the pass's pairs");
+      const uint64_t attention = uint64_t(R) * s.rel_q * sizeof(float);
+      check(!seq.moe_overlay_used && seq.moe_gu.bytes >= pass * sizeof(float) &&
+                seq.moe_act.bytes == std::max(activations, attention) && seq.rel_q.offset == seq.moe_act.offset,
+            tag + ": the sequential layout holds both activations and attention rows");
       s.rel_q = 0;
     }
   }
@@ -1061,6 +1080,8 @@ void test_moe_pair_widths() {
   both.take(3072, 768, 4096, true, true);
   both.take(3072, 0, 704, false, false);
   check(both.out == 3072 && both.up == 4096 && both.pass_up == 1408, "a staged block beside a gated one");
+  check(os::moe_activation_bytes(256, K, 4096, both, true) == 256 * K * 4096 * sizeof(float),
+        "a mixed set of blocks keeps the full activation width");
   bool refused = false;
   try {
     os::moe_pair_floats(17, K, os::MoePairWidths{}, true);

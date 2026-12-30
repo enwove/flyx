@@ -527,6 +527,19 @@ inline uint64_t moe_pair_floats(int rows, int top_k, const MoePairWidths& w, boo
   return uint64_t(top_k) * std::max(r * uint64_t(w.out), up);
 }
 
+// Where every up projection stages the down input, wide slices write one byte a value and one scale per 32
+// values. Reserve the larger of Q8's float scales and MXFP8's byte scales with the down pass's 20-byte read
+// margin. A final slice of up to FLYX_MAX_ROWS can still write float32 activations into the same buffer.
+inline uint64_t moe_activation_bytes(int rows, int top_k, int inter, const MoePairWidths& w, bool prefill) {
+  if (rows <= 0 || top_k <= 0 || inter <= 0) return 0;
+  const uint64_t row = uint64_t(top_k) * uint64_t(inter);
+  const uint64_t values = uint64_t(rows) * row;
+  if (!prefill || w.pass_up || rows <= FLYX_MAX_ROWS) return values * sizeof(float);
+  const uint64_t groups = (values + 31) / 32;
+  const uint64_t staged = values + std::max(groups * sizeof(float), groups + 20);
+  return std::max(staged, FLYX_MAX_ROWS * row * sizeof(float));
+}
+
 // ---- Manifest workspace contracts (generic, head, & drafter context) ----------------------------
 
 // Model-level dimensions that size the shared generic/head/drafter-context workspaces.
@@ -611,10 +624,10 @@ struct GenericWorkspaceParts {
 
 inline uint64_t generic_moe_exec_bytes(int rows, const GenericWorkspaceDims& d, bool prefill) {
   if (rows <= 0 || d.moe_experts <= 0) return 0;
-  const uint64_t pairs = uint64_t(rows) * uint64_t(d.moe_topk), inter = uint64_t(d.moe_inter);
   const auto a = [](uint64_t bytes) { return align_up(bytes, kBufferAlignBytes); };
   return a(moe_pair_floats(rows, d.moe_topk, d.moe_pair, prefill) * sizeof(float)) +
-         a(pairs * inter * sizeof(float)) + moe_pairs_and_tasks_bytes(rows, d.moe_topk, d.moe_experts) +
+         a(moe_activation_bytes(rows, d.moe_topk, d.moe_inter, d.moe_pair, prefill)) +
+         moe_pairs_and_tasks_bytes(rows, d.moe_topk, d.moe_experts) +
          a(moe_stage_bytes(rows, d.hidden, d.moe_topk, d.moe_inter, d.moe_stage));
 }
 

@@ -383,7 +383,8 @@ inline MoeExecLayout compute_moe_exec_layout(const PrefillWorkspaceSpec& spec, i
                                : size_t(ws_sizing::moe_task_room_bound(int(pairs), spec.moe_experts));
   e.gu_bytes = WorkspaceCursor::align256(
       size_t(ws_sizing::moe_pair_floats(mr, spec.moe_topk, spec.moe_pair, /*prefill=*/true)) * sizeof(float));
-  e.act_bytes = WorkspaceCursor::align256(pairs * size_t(spec.moe_inter) * sizeof(float));
+  e.act_bytes = WorkspaceCursor::align256(
+      size_t(ws_sizing::moe_activation_bytes(mr, spec.moe_topk, spec.moe_inter, spec.moe_pair, /*prefill=*/true)));
   e.pairs_bytes = WorkspaceCursor::align256(pairs * sizeof(int));
   e.tasks_bytes = WorkspaceCursor::align256(task_room * size_t(ws_sizing::kMoeTaskBytes));
   e.ntasks_bytes = WorkspaceCursor::align256(size_t(ws_sizing::kMoeTaskClasses) * sizeof(int));
@@ -772,14 +773,15 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
       out.ctrl_gf = WorkspaceCursor::at_offset(gu, ctrl_rows * sizeof(float), ctrl_rows * sizeof(float));
     }
 
-    const size_t act_floats = size_t(R) * size_t(spec.moe_topk) * size_t(spec.moe_inter);
+    const size_t act_bytes =
+        size_t(ws_sizing::moe_activation_bytes(R, spec.moe_topk, spec.moe_inter, spec.moe_pair, /*prefill=*/true));
     const size_t rel_q_floats = WorkspaceCursor::align_f(size_t(R) * size_t(spec.rel_q));
     const size_t sink_floats = WorkspaceCursor::align_f(size_t(R) * size_t(spec.sink));
     const size_t kv_conv_floats = WorkspaceCursor::align_f(size_t(R) * 2 * size_t(spec.kv_dim));
     const size_t kv_dyn_floats = WorkspaceCursor::align_f(size_t(R) * 2 * size_t(spec.kv_dyn));
     const size_t attn_floats =
         (attn_in_moe_act && spec.rel_q > 0) ? (rel_q_floats + sink_floats + kv_conv_floats + kv_dyn_floats) : 0;
-    const BufferSpan act_buf = cur.take_floats(std::max(act_floats, attn_floats));
+    const BufferSpan act_buf = cur.take_bytes(std::max(act_bytes, attn_floats * sizeof(float)));
     out.moe_act = act_buf;
     if (attn_floats > 0) {
       out.rel_q = WorkspaceCursor::at_offset(act_buf, 0, rel_q_floats * sizeof(float));
