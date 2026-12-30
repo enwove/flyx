@@ -22,7 +22,8 @@ exec > >(tee "logs/ci/$PRESET.log") 2>&1
 echo "== flyx CI, $PRESET, $(git rev-parse --short HEAD), $(date -u +%Y-%m-%dT%H:%MZ)"
 SECONDS=0
 # Native Rust UI (apps/flyx-ui/) is tested separately in .github/workflows/ui.yml.
-cmake --preset "$PRESET" -DFLYX_BUILD_UI=OFF
+cmake --preset "$PRESET" ${FLYX_CI_CACHE_PROGRAM:+"-DFLYX_CACHE_PROGRAM=$FLYX_CI_CACHE_PROGRAM"} \
+  -DFLYX_BUILD_UI=OFF
 cmake --build --preset cpu
 echo "== $PRESET: configure and build ${SECONDS}s"
 SECONDS=0
