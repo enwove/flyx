@@ -5,9 +5,8 @@
 #include "backends/cuda/runtime/kv_cache_rules.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/sparse_kv_plan.h"
-#include "backends/cuda/variants/attention_rows.h"
-#include "flyx/gemm_tables.inc"
 #include "flyx/kv_storage.h"
+#include "flyx/strata_tables.inc"
 
 #include <algorithm>
 #include <climits>

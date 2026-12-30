@@ -13,13 +13,13 @@
 #   prompts/          the prompts the runs above share
 add_executable(tree_bench tree/tree_bench.cpp)
 target_link_libraries(tree_bench PRIVATE flyx_core)
-target_precompile_headers(tree_bench REUSE_FROM flyx_test_pch)
+flyx_precompile_headers(tree_bench REUSE_FROM flyx_test_pch)
 add_executable(kld quality/kld.cpp quality/llama_kld_base.cpp)  # next-token distributions against a reference
 target_link_libraries(kld PRIVATE flyx_app_support)
-target_precompile_headers(kld REUSE_FROM flyx_test_pch)
+flyx_precompile_headers(kld REUSE_FROM flyx_test_pch)
 add_executable(resource_report resource/resource_report.cpp)  # a model's resource manifest walked on the CPU (JSON)
 target_link_libraries(resource_report PRIVATE flyx_core)
-target_precompile_headers(resource_report REUSE_FROM flyx_test_pch)
+flyx_precompile_headers(resource_report REUSE_FROM flyx_test_pch)
 add_executable(q4k_panel_bench microbench/q4k_panel_bench.cpp)  # the CPU's Q4_K kernels
 target_link_libraries(q4k_panel_bench PRIVATE flyx_cuda_cold_cpu flyx_core)
 

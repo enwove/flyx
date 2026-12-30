@@ -23,7 +23,7 @@ from pathlib import Path
 import gguf
 import numpy as np
 
-from fixture_common import byte_tokens, inputs_digest
+from fixture_common import byte_tokens
 
 # Tekken's special tokens Mistral names, at their ids (its others, up to 1000, are <SPECIAL_n>); make_nemochonk.py's
 # vocabulary takes SPECIALS too
@@ -67,10 +67,11 @@ TEXTS = [
     "zqxj zqxjz qvkw qvkwx", "the " * 70, "x" * 300, "9" * 100,
 ]
 
+OUTPUTS = ("tekken_tok.gguf", "tekken_tok.json")
+
 
 def made_from() -> str:
-    """What the files are made from (their stamp): this script, the GPT-2 byte tokens it writes, and the packages that
-    make them."""
+    from fixture_cache import inputs_digest
     return inputs_digest(Path(__file__), ("tiktoken", "regex", "gguf", "numpy"),
                          files=[Path(__file__).with_name("fixture_common.py")])
 
@@ -108,11 +109,6 @@ def trained_ranks(merges: int) -> dict[bytes, int]:
 
 
 def write(out: Path):
-    stamp = out / "tekken_tok.stamp"
-    digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
-    made = [out / "tekken_tok.gguf", out / "tekken_tok.json"]
-    if stamp.exists() and stamp.read_text() == digest and all(p.exists() for p in made):
-        return
     import tiktoken
 
     ranks = trained_ranks(300)
@@ -168,4 +164,3 @@ def write(out: Path):
 
     cases = [{"text": s, "ids": ids(s), "prompt_ids": [BOS] + ids(s)} for s in TEXTS]
     (out / "tekken_tok.json").write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
-    stamp.write_text(digest)

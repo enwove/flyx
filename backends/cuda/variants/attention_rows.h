@@ -3,25 +3,13 @@
 
 #include <iterator>
 
-#include "flyx/gemm_tables.inc"
+#include "backends/cuda/variants/attention_rows_config.h"
+#include "flyx/arch_tables.inc"
+#include "flyx/attention_rows_tables.inc"
 #include "flyx/kv_storage.h"
 
 namespace flyx::cuda {
 
-// A launch of the rows kernel (kernels/attention_rows.cu): its warps a block at most, the blocks an SM its launch
-// bounds ask (zero: none, the single-argument bounds), the stages of key tiles its copies keep in flight, and its rows
-// a block at most where a KV head's query heads fit a warp's columns (as many as max_warps warps' columns hold; where
-// WR = ceil(G / 8) > 1, min(rows, max_warps / WR) rows a block).
-// Every configuration gives a row the same bits.
-struct AttentionRowsConfig {
-  int max_warps, min_blocks, stages, rows;
-};
-
-inline constexpr bool operator==(const AttentionRowsConfig& a, const AttentionRowsConfig& b) {
-  return a.max_warps == b.max_warps && a.min_blocks == b.min_blocks && a.stages == b.stages && a.rows == b.rows;
-}
-
-inline constexpr AttentionRowsConfig kAttentionRowsDefault{8, 0, 2, 8};
 // The configurations other than the default a GPU's table may name (tools/codegen/gen_gemm_tables.py:
 // ATTENTION_ROWS_CONFIGS).  Configurations with max_warps > 8 (512 threads/block, e.g. 8 rows/block at G = 16)
 // compile only for head dims <= 128 so the 128-register-per-thread cap fits without heavy spilling.

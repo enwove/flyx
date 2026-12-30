@@ -41,7 +41,6 @@ void RoundPrices::begin(const plan::Plans& plans, const std::vector<int>& block_
   const size_t n = plans.widths.size();
   ms.assign(n, 1.0);
   timed.assign(n, false);
-  ms_per_token.assign(n, 0.0);
   lookup_ms.clear();
   at = context;
   trunks.assign(n, 0);
@@ -63,8 +62,8 @@ void RoundPrices::finish(const plan::Plans& plans, bool strict) {
     make_strict(&ms, narrower);
     make_strict(&lookup_ms, lookup_narrower);
   }
-  round_costs.reset(ms, &ms_per_token, at, &narrower);
-  lookup_costs.reset(lookup_ms, nullptr, at, &lookup_narrower);
+  round_costs.reset(ms, at, &narrower);
+  lookup_costs.reset(lookup_ms, at, &lookup_narrower);
 }
 
 void RoundPrices::clear() {

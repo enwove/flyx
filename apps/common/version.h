@@ -5,18 +5,8 @@
 // `flyx --version` prints kVersion and the server's telemetry carries it, for a bug report to name.
 #pragma once
 
-#include "flyx_version.h"
-
-#ifndef FLYX_BUILD_VERSION
-#ifdef FLYX_VERSION
-#define FLYX_BUILD_VERSION FLYX_VERSION
-#else
-#define FLYX_BUILD_VERSION "unknown"
-#endif
-#endif
-
 namespace flyx::apps {
 
-inline constexpr const char* kVersion = FLYX_BUILD_VERSION;
+extern const char* const kVersion;
 
 }  // namespace flyx::apps

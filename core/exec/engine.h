@@ -306,9 +306,8 @@ class Engine {
   const EngineOptions& options() const { return opt_; }
   int width() const { return plans_.widest(); }  // the widest round
   // The rounds to choose from: round i verifies widths()[i] drafts of drafter round_drafters()[i] (-1: none), as a
-  // tree when round_trees()[i], and costs round_ms()[i] at a context of round_ms_at() tokens and
-  // round_ms_per_token()[i] more for every token past it (0 at load, a round costing the same at any context: RoundCosts
-  // learns more); round_name(i) says so ("mtp 3", "0", "dflash2 tree 11").  round_trunks()[i]: a tree's longest trunk,
+  // tree when round_trees()[i]. round_ms()[i] is its price at load; RoundCosts learns how it changes with context.
+  // round_name(i) names the plan ("mtp 3", "0", "dflash2 tree 11").  round_trunks()[i]: a tree's longest trunk,
   // the most of its first drafts that can be the drafter's chain (one pass of its block; EAGLE-4's static trunk of
   // FLYX_SEQUENTIAL_TRUNK); each round's own is tree_chain_rows of its result; 0 for a chain.
   const std::vector<int>& widths() const { return plans_.widths; }
@@ -322,8 +321,6 @@ class Engine {
     return false;
   }
   const std::vector<double>& round_ms() const { return prices_.ms; }
-  const std::vector<double>& round_ms_per_token() const { return prices_.ms_per_token; }
-  int round_ms_at() const { return prices_.at; }
   // What this engine's sessions' trees gave a round beyond their trunks, their drafters' acceptance by position and
   // their lookup rounds': the means a session's estimates of them start from (SharedTokens, SpecController).
   SharedTokens* round_tokens() const { return &prices_.tokens; }

@@ -5,7 +5,7 @@
 #
 #   bash packaging/smoke.sh dist/flyx-<v>-linux-x86_64-cuda13.tar.gz ASSET_DIR
 #
-# ASSET_DIR holds tiny.flyx (built by the test suite: <build>/assets).
+# ASSET_DIR holds tiny.flyx (built by the test suite: <build>/assets/core).
 # Checks: only system libraries are needed; the CLI generates with the
 # float64 backend and (when a GPU is present) the CUDA backend; the server
 # (flyx serve) starts, answers /health and a completion, and stops; the
