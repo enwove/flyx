@@ -617,6 +617,12 @@ and 4 out. In rounds of the model above with its drafter's widths held at 3 and 
 slower than 16, and more than 4 out slower than 2 to 4. The room holds three experts for every two layers of the cache:
 of 32, 48, 64 and 128 experts for that model's 40 layers, 32 was slower and the others alike, and each is a slot less.
 
+Neither number follows a measurement of the machine, because neither needs to. Half and twice the blocks (8 in and 2 out,
+32 and 8) decoded within 2% of 16 and 4 (278, 281 and 283 tok/s). With fewer experts on the device, as on a smaller card,
+a larger room decoded no faster though more experts came in: at most 100 of 256 a layer, 60 and 200 experts of room 231
+and 231 tok/s, with 0.45 and 0.04 experts a layer's round read in place; Inkling-2-Mini UD-IQ3_XXS with its DSpark
+drafter and 20 of 128, 72 and 400 experts 69 and 64 to 69.
+
 That the GEMMs start before the copies are done rests on the same model and GPU, against a round whose gate|up GEMMs
 waited for the first part of every copy, its down GEMMs for the rest, and whose experts that leave went last. Three runs
 of each, taken in turn, the same replies token for token, the drafter's width held at 1, 3 and 7: 7.03 to 7.55, 8.59 to
