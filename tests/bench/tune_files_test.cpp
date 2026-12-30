@@ -313,7 +313,8 @@ void test_flyx_published_drafter(const std::string& assets) {
   auto listed = [&](const char* name) {
     std::vector<FileMatrix> ms;
     std::string err, s;
-    check(file_matrices(assets + "/" + name, &ms, &err), std::string("file_matrices(") + name + "): " + err);
+    const bool ok = file_matrices(assets + "/" + name, &ms, &err);
+    check(ok, std::string("file_matrices(") + name + "): " + err);
     for (const FileMatrix& m : ms) s += m.name + " " + std::to_string(m.N) + "x" + std::to_string(m.K) + "\n";
     return s;
   };
