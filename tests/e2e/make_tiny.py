@@ -47,7 +47,7 @@ beside the NVFP4 copy; tiny_qwen3_eagle4.flyx the tiny Qwen3 with one of its own
 golden_qwen3_eagle4.json its rounds from transformers' own hidden states (write_hf_drafts).
 
 One group, core (its outputs OUTPUTS["core"], made by make_assets), with its digest and stamp: it is made again only
-when what it is made from changed (its digest in OUT_DIR/.inputs-core): this script, its reference and
+when its inputs or outputs change (OUT_DIR/.inputs-core). Inputs include this script, its reference and
 fixture imports, the converter, the chat cases and their templates and the versions of the packages that build them.
 """
 from __future__ import annotations
@@ -56,13 +56,14 @@ import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import shutil
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..", "..")
 MODELFILE = os.path.join(ROOT, "tests", "core", "modelfile")
-STAMP = ".inputs-"  # + the group
 GROUPS = ("core",)
 OUTPUTS = {
     "core": ("tiny_dspark.flyx", "golden_dspark.json", "tiny_dspark_qwen3.flyx", "tiny.flyx", "tiny_nvfp4.flyx", "tiny_qwen3.flyx", "tiny_gdn128.flyx", "tiny_w4a4.flyx",
@@ -111,15 +112,6 @@ def inputs_digest(group: str) -> str:
     return h.hexdigest()
 
 
-def up_to_date(out: str, group: str) -> bool:
-    try:
-        with open(os.path.join(out, STAMP + group), encoding="utf-8") as f:
-            made_from = f.read().strip()
-    except OSError:
-        return False
-    return made_from == inputs_digest(group) and all(os.path.exists(os.path.join(out, o)) for o in OUTPUTS[group])
-
-
 def arguments(argv: list) -> tuple:
     """OUT_DIR (or --digest) and the groups --group names (all, the default: every group)."""
     group = "all"
@@ -132,17 +124,24 @@ def arguments(argv: list) -> tuple:
     return (argv[0] if argv else "tiny_assets"), (GROUPS if group == "all" else (group,))
 
 
-if __name__ == "__main__":
-    ARG_OUT, ARG_GROUPS = arguments(sys.argv[1:])
-    # The CI cache uses the same digests as the local stamps.
-    if ARG_OUT == "--digest":
-        print("-".join(inputs_digest(g) for g in ARG_GROUPS))
-        sys.exit(0)
-    # Before the imports below (torch alone takes seconds): most test runs find the assets up to date.
-    ARG_GROUPS = tuple(g for g in ARG_GROUPS if not up_to_date(ARG_OUT, g))
-    if not ARG_GROUPS:
-        print("assets up to date: nothing they are made from changed")
-        sys.exit(0)
+def main(argv):
+    out, groups = arguments(argv)
+    if out == "--digest":
+        print("-".join(inputs_digest(g) for g in groups))
+        return
+
+    from fixture_cache import ensure
+    for group in groups:
+        def generate(stage):
+            # The worker alone imports torch. Give it an empty directory, away from later GGUF exports.
+            subprocess.run([sys.executable, __file__, "--generate", stage, "--group", group], check=True)
+
+        ensure(Path(out), group, inputs_digest, OUTPUTS[group], generate)
+
+
+if __name__ == "__main__" and sys.argv[1:2] != ["--generate"]:
+    main(sys.argv[1:])
+    sys.exit(0)
 
 import torch  # noqa: E402
 
@@ -714,19 +713,6 @@ def same_drafter(model_path: str, drafter_path: str):
 MORE = ((7, 3, 99, 12), (1, 2, 3), (300, 301, 302, 303, 304), (42,), (11, 500, 7), (64, 65, 66, 67, 68, 69))
 
 
-def main(out: str, groups: tuple):
-    os.makedirs(out, exist_ok=True)
-    # Each group's digest before anything is made: an input edited meanwhile makes them again next time.
-    made_from = {g: inputs_digest(g) for g in groups}
-    for g in groups:
-        if os.path.exists(os.path.join(out, STAMP + g)):
-            os.remove(os.path.join(out, STAMP + g))  # a run that fails leaves no stamp
-    for g in groups:
-        {"core": make_core}[g](out)
-        with open(os.path.join(out, STAMP + g), "w", encoding="utf-8") as f:
-            f.write(made_from[g] + "\n")
-
-
 def make_core(out: str):
     """Every asset (OUTPUTS["core"])."""
     gen = torch.Generator().manual_seed(1234)
@@ -1252,4 +1238,6 @@ if __name__ == "__main__":
     # torch's own threads too: as many as the host's processors by default, which a container's quota then throttles
     # (an RTX 5090 pod: 120 threads on a quota of 12, the assets not made in 35 minutes)
     torch.set_num_threads(usable_cpus())
-    main(ARG_OUT, ARG_GROUPS)
+    directory, selected = arguments(sys.argv[2:])
+    for selected_group in selected:
+        {"core": make_core}[selected_group](directory)

@@ -116,6 +116,28 @@ so that tests can set up their fixtures in parallel and CI can cache them separa
 Generators with stamps rebuild when an input changes or an expected file is missing, including after a CI cache hit.
 The [CI cache groups](../tools/ci/README.md#caches) separate models with independent stamps even within `core/`.
 
+**Reusing tiny models across worktrees.** `make_assets` checks its private copy first, including the hashes of
+the intermediate files used by later tests. A fresh build can restore the same generator inputs and package
+versions from another build on the same platform. The local cache lives in `%LOCALAPPDATA%/flyx/fixtures` on
+Windows or `$XDG_CACHE_HOME/flyx/fixtures` (default `~/.cache/flyx/fixtures`) elsewhere. Set `FLYX_FIXTURE_CACHE`
+to choose a local directory or to `off` to skip both caches. GitHub Actions uses its own cache by default.
+Each build gets separate files. Only one local process needs to generate a missing set at a time.
+
+To share across machines, pass `-DFLYX_FIXTURE_SHARE=/path/to/fixtures` when configuring or set
+`FLYX_FIXTURE_SHARE` in the test environment. The CMake setting takes precedence when set. Use an existing
+dedicated directory on a trusted mount. For example, on a RunPod Pod with a Global Volume on `/workspace-global`:
+
+```sh
+mountpoint -q /workspace-global && mkdir -p /workspace-global/flyx/fixtures &&
+  cmake --preset dev -DFLYX_FIXTURE_SHARE=/workspace-global/flyx/fixtures
+```
+
+Keep the build tree and local cache on local disk. On a local miss, a verified shared archive fills the local
+cache. Otherwise the generator runs in a clean directory and publishes its own files. Writers on different hosts
+can both generate during a cold start. Each writes a separate archive, so partial uploads can be ignored without
+shared locks or renames. Each cache keeps about 1 GiB per group and platform, trimming older archives on writes.
+Only grant write access to trusted producers. Checksums detect corruption but do not authenticate writers.
+
 **The GPU's slots.** Every test preset runs 8 tests at once and hands the GPU tests out over
 `tests/gpu_resources.json`: one GPU of 8 slots, a slot a test, the same as `-j 8` alone gave them. CPU tests take no
 slot, so `-j` can go higher than the slots. Without a preset (and without `--resource-spec-file`) ctest ignores the

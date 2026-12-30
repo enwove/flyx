@@ -674,11 +674,15 @@ target_compile_definitions(capi_test PRIVATE FLYX_BUILDING)
 target_link_libraries(capi_test PRIVATE flyx_core)
 
 # Tiny random model (BF16 and an NVFP4 copy) + golden outputs from the Python
-# reference (needs torch, transformers, tokenizers, safetensors).  Generated
-# once per build tree.
+# reference (needs torch, transformers, tokenizers, safetensors).
+flyx_add_py_test(fixture_cache ${CMAKE_CURRENT_SOURCE_DIR}/e2e/fixture_cache_test.py TIMEOUT 60)
 add_test(NAME make_assets
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_tiny.py ${ASSETS} --group core)
 set_tests_properties(make_assets PROPERTIES FIXTURES_SETUP assets)
+set(FLYX_FIXTURE_SHARE "" CACHE PATH "Existing trusted directory for sharing test fixtures across hosts")
+if(FLYX_FIXTURE_SHARE)
+  set_property(TEST make_assets APPEND PROPERTY ENVIRONMENT "FLYX_FIXTURE_SHARE=${FLYX_FIXTURE_SHARE}")
+endif()
 # The tiny models again as GGUF files, and random blocks of every GGML block
 # type with what the gguf package (a test dependency) decodes them to.
 add_test(NAME make_gguf_assets
