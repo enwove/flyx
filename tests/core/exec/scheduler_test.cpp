@@ -53,16 +53,15 @@ struct Reply {
   bool unavailable = false;
   int finish = 0;
   int new_tokens = 0;
-  double first_ms = 0, last_ms = 0;  // the first piece of text, the last event
+  double first_ms = 0;  // the first piece of text
   std::atomic<bool> started{false};  // text has arrived: the request is running
   std::thread reader;
 
   void read() {
     JobEvent ev;
     while (job->next(&ev, 120000)) {
-      last_ms = os::now_ms();
       if (ev.kind == JobEvent::kContent) {
-        if (first_ms == 0) first_ms = last_ms;
+        if (first_ms == 0) first_ms = os::now_ms();
         text += ev.text;
         started.store(true);
       } else if (ev.kind == JobEvent::kDone) {
@@ -149,9 +148,47 @@ Finished finished_as(const Scheduler& sched, const std::string& label) {
   return {};
 }
 
-void check_queue(Scheduler& sched) {
-  auto busy = send(sched, raw(sched, "busy", "Keep generating.", 1500));
-  busy->wait_started();
+// Stop the scheduler at up to two passes or rounds so the test thread can submit work between them.
+struct PassGate {
+  std::mutex mu;
+  std::condition_variable cv;
+  int seen = 0, released = 0;
+  void pass() {
+    std::unique_lock lock(mu);
+    if (seen >= 2) return;
+    int at = ++seen;
+    cv.notify_all();
+    cv.wait_for(lock, std::chrono::seconds(20), [&] { return released >= at; });
+  }
+  bool wait(int n) {
+    std::unique_lock lock(mu);
+    return cv.wait_for(lock, std::chrono::seconds(10), [&] { return seen >= n; });
+  }
+  void allow(int n) {
+    std::lock_guard lock(mu);
+    released = n;
+    cv.notify_all();
+  }
+};
+
+void check_queue(const char* model, const EngineOptions& eo, SchedulerOptions so) {
+  // A slow start must not time out the request meant to hold the only slot.
+  static std::atomic<double> now{1000.0};
+  const os::ScopedNowMsForTest clock([] { return now.load(); });
+  so.max_sessions = 1;
+  so.queue_timeout_ms = 100;
+  PassGate gate;
+  Scheduler sched(model, eo, so);
+  std::string err;
+  if (!sched.ok(&err)) return check(false, err);
+
+  Request hold = raw(sched, "busy", "Keep generating.", 64);
+  hold.gen.on_round_detail = [&, first = true](const auto&) mutable {
+    // A second round can finish before the scheduler has examined the queue again.
+    if (std::exchange(first, false) || sched.queued() == 1) gate.pass();
+  };
+  auto busy = send(sched, hold);
+  check(gate.wait(1), "the running request holds the only slot");
   Request again = raw(sched, "replaced", "Wait here.", 1);
   again.conversation_id = "queued client";  // a raw prompt is replaced only by its own conversation
   auto replaced = send(sched, again);
@@ -159,11 +196,15 @@ void check_queue(Scheduler& sched) {
   auto head = send(sched, again);
   auto cancelled = send(sched, raw(sched, "cancelled", "Cancel this.", 1));
   cancelled->job->cancel();
+  gate.allow(1);
+  check(gate.wait(2), "only the queue head remains after cancellation");
   cancelled->wait();
   replaced->wait();
   check(replaced->superseded && replaced->error == "cancelled", "a newer request replaced the queued original");
   check(!cancelled->superseded && cancelled->error == "cancelled" && !busy->job->finished() && !head->job->finished(),
         "a cancellation behind the queue head returns while the only slot remains busy");
+  now.store(now.load() + so.queue_timeout_ms + 1);
+  gate.allow(2);
   head->wait();
   busy->wait();
   check(head->error.rfind("timed out waiting in the queue", 0) == 0 && busy->done,
@@ -177,7 +218,7 @@ void check_queue(Scheduler& sched) {
     if (r.session || r.output_tokens) continue;
     if (r.label == "replaced") saw_replaced = r.status == "cancelled" && r.superseded;
     if (r.label == "cancelled") saw_cancel = r.status == "cancelled" && !r.superseded;
-    if (r.label == "front") saw_timeout = r.status == "error" && r.error == head->error && r.queue_ms >= 100;
+    if (r.label == "front") saw_timeout = r.status == "error" && r.error == head->error && r.queue_ms > so.queue_timeout_ms;
   }
   check(saw_replaced && saw_cancel && saw_timeout && t.totals.requests == 4 && t.totals.cancelled == 2 && t.totals.errors == 1,
         "recent requests and totals include a queue cancellation and timeout without a session");
@@ -579,29 +620,6 @@ int mixed_bill(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
   return 0;
 }
 
-// Pause at the first two passes of a marked prompt. Each release gives the scheduler an admission
-// opportunity before the next pass, so the queue assertions do not race token generation.
-struct PassGate {
-  std::mutex mu;
-  std::condition_variable cv;
-  int seen = 0, released = 0;
-  void pass() {
-    std::unique_lock lock(mu);
-    if (seen >= 2) return;
-    int at = ++seen;
-    cv.notify_all();
-    cv.wait_for(lock, std::chrono::seconds(20), [&] { return released >= at; });
-  }
-  bool wait(int n) {
-    std::unique_lock lock(mu);
-    return cv.wait_for(lock, std::chrono::seconds(10), [&] { return seen >= n; });
-  }
-  void allow(int n) {
-    std::lock_guard lock(mu);
-    released = n;
-    cv.notify_all();
-  }
-};
 PassGate eight_gate, short_gate, long_gate, foreground_gate;
 
 void check_byte_queue(const char* model, EngineOptions eo, flyx_backend_api mock) {
@@ -2586,13 +2604,12 @@ int main(int argc, char** argv) {
   SchedulerOptions so;
   so.max_sessions = 2;
   so.host_cache_bytes = SnapshotStore::kPieceBytes;  // enough for one tiny checkpoint
-  const bool queue_test = argc > 3 && std::string(argv[3]) == "queue";
-  if (queue_test) {
-    so.max_sessions = 1;
-    so.queue_timeout_ms = 100;
-  }
   so.verbose = std::getenv("FLYX_TEST_VERBOSE") ? 1 : 0;  // the scheduler's request log
   const std::string mode = argc > 3 ? argv[3] : "";
+  if (mode == "queue") {
+    check_queue(argv[1], eo, so);
+    return flyx::test::finish("scheduler_test");
+  }
   if (mode == "mixed-capacity") {
     check_mixed_capacity(argv[1], eo);
     return flyx::test::finish("mixed capacity");
@@ -2640,10 +2657,6 @@ int main(int argc, char** argv) {
   if (!sched.ok(&err)) {
     std::printf("load failed: %s\n", err.c_str());
     return 1;
-  }
-  if (queue_test) {
-    check_queue(sched);
-    return flyx::test::finish("scheduler_test");
   }
   if (argc > 3 && std::string(argv[3]) == "history") {
     check_prewarmed_history(sched);
@@ -2727,11 +2740,6 @@ int main(int argc, char** argv) {
     check(concurrent && another->done && working->done,
           "a title matching both resident conversations equally uses the idle slot while the main one runs");
   }
-  // Long enough that two requests sent one after the other run at once (they overlap in time, below): 40 tokens were
-  // 10 ms on cpu_ref, less than the test's thread may wait between the two sends on a loaded machine.  200 were 16 to
-  // 19 ms on CUDA (RTX 5070 Ti, the two batched), which a loaded machine outlasted too (scheduler_cuda in the gpu
-  // preset at -j 8; with every core busy a reader thread read one request's whole text after the other had ended):
-  // 1500 there, 62 to 65 ms alone.
   const int N = eo.backend == "cpu_ref" ? 200 : 1500;
   // A reply a conversation's history is made of: short enough that kLong more tokens still fit the context.
   const int kReply = 200;
@@ -2753,12 +2761,28 @@ int main(int argc, char** argv) {
   }
   // At once: both run, on a session each, and neither changes the other's reply.
   {
-    auto ra = send(sched, raw(sched, "a", a, N)), rb = send(sched, raw(sched, "b", b, N));
+    // Both callbacks run on the scheduler thread. A reader may not get CPU time until both replies have ended.
+    struct Rounds {
+      PassGate gate;
+      std::string order;
+    };
+    auto rounds = std::make_shared<Rounds>();
+    Request left = raw(sched, "a", a, N), right = raw(sched, "b", b, N);
+    left.gen.on_round_detail = [rounds](const auto&) {
+      rounds->order += 'a';
+      if (rounds->order.size() == 1) rounds->gate.pass();
+    };
+    right.gen.on_round_detail = [rounds](const auto&) { rounds->order += 'b'; };
+    auto ra = send(sched, left);
+    check(rounds->gate.wait(1), "first request reached its first round");
+    auto rb = send(sched, right);
+    rounds->gate.allow(1);
     ra->wait();
     rb->wait();
     check(ra->done && rb->done, "two requests at once: both end " + ra->error + rb->error);
     check(ra->text == alone_a && rb->text == alone_b, "two requests at once: each gives what it gives alone");
-    check(ra->first_ms < rb->last_ms && rb->first_ms < ra->last_ms, "two requests at once: they overlap in time");
+    check(ra->done && rb->done && rounds->order.find('b') < rounds->order.rfind('a'),
+          "two requests at once: b decodes between rounds of a");
   }
   // Sampled, with a seed: the same again beside another request.
   {
