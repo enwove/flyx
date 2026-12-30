@@ -510,7 +510,6 @@ struct HybridPublish {
   int rows = 0, top_k = 0, experts = 0;
   const uint8_t* cpu_ok = nullptr;  // [experts] by slot: the CPU can read the expert's gate|up pages
   flyx_cold_split split{};  // optional post-routing policy, by value for graph capture
-  HybridTake take;  // how many of a visit's candidates the CPU takes, by their count
   const int8_t* q8_a = nullptr;     // the round's staged 8-bit inputs and their groups' scales (MoeScratch)
   const float* q8_d = nullptr;
   const float* q8_s = nullptr;      // [rows][K / 16] sub-block sums, saved into box->ds() for late whole-expert Q4_K

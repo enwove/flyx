@@ -787,20 +787,6 @@ bool HybridPool::lead() {
   return false;
 }
 
-void HybridPool::set_mode(int rows, bool whole_pair) {
-  std::lock_guard lead(lead_mu_);
-  const int wide = rows >= kHybridTakeWideRows;
-  if (down_mode_[wide] == whole_pair) return;
-  down_mode_[wide] = whole_pair;
-  publish_arm(wide);
-}
-
-void HybridPool::publish_arm(int wide) {
-  const uint64_t prev = revision_[wide].load(std::memory_order_relaxed);
-  const uint64_t next = (((prev >> 2) + 1) << 2) | (uint64_t(down_mode_[wide]) << 1);
-  revision_[wide].store(next, std::memory_order_release);
-}
-
 bool HybridPool::start(Box& b, uint32_t bell) {
   HybridMailbox& m = *b.box;
   const int active_rows = m.active_rows;

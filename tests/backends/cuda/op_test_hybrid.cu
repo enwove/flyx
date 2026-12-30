@@ -573,6 +573,25 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
   free_experts(experts);
 }
 
+// Fix the eligible experts before publication so the mixed rounds and the sweep use the same routes.
+// The first k distinct experts with the fewest rows take part, ties in routing order.
+std::vector<int> experts_by_rows(const std::vector<int>& ids) {
+  std::vector<int> unique;
+  for (int e : ids)
+    if (std::find(unique.begin(), unique.end(), e) == unique.end()) unique.push_back(e);
+  const auto count = [&](int e) { return std::count(ids.begin(), ids.end(), e); };
+  std::stable_sort(unique.begin(), unique.end(), [&](int a, int b) { return count(a) < count(b); });
+  return unique;
+}
+
+void mark_cpu_experts(uint8_t* cpu_ok, int E, const std::vector<int>& ids, int k = -1) {
+  const auto unique = experts_by_rows(ids);
+  if (k < 0) k = (int(unique.size()) + 1) / 2;
+  std::vector<uint8_t> mask(size_t(E), 0);
+  for (int i = 0; i < std::min(k, int(unique.size())); ++i) mask[size_t(unique[i])] = 1;
+  CK(cuda_copy(cpu_ok, mask.data(), mask.size(), cudaMemcpyHostToDevice));
+}
+
 // A round's GPU side with the CPU's workers (hybrid.cu, hybrid_pool.cpp) against the round's own gate|up GEMM: the
 // experts' pages are host memory, hybrid_publish hands the workers half the candidates, the GEMM takes the other
 // pairs, and hybrid_wait and hybrid_finish land the CPU's; the activations (fused) or the raw rows bit for bit, for
@@ -581,7 +600,6 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
 // and two mailboxes on two streams the same workers serve at once.  Wrap and wrap refused: answered and refused at the
 // generation after 0x7fffffff (a sequence's 2^31st visit), which wraps to 1: unmasked it was 0x80000000, its own refusal
 // (gen | kHybridRefused), and a refused visit then read as answered and landed the mailbox's old sums.
-// Held: the online bias at -kHybridMaxJobs, so the CPU takes none of the visit (the GPU computes every pair).
 enum class HybridMode { in_time, refused, late, busy, two, wrap, wrap_refused };
 
 struct HybridBox {
@@ -670,7 +688,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
       pool.set_readable(base, p, mode != HybridMode::refused && mode != HybridMode::wrap_refused);
   }
   uint8_t* cpu_ok = dev<uint8_t>(E);
-  CK(cudaMemset(cpu_ok, 1, E));
+  mark_cpu_experts(cpu_ok, E, ids);
   HybridMailbox layout{};
   const size_t box_bytes = hybrid_mailbox_layout(K, N, &layout);
   const int boxes = mode == HybridMode::two ? 2 : 1;
@@ -726,7 +744,6 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     a.top_k = top_k;
     a.experts = E;
     a.cpu_ok = cpu_ok;
-    a.take = hybrid_share_take(500);
     a.q8_a = sc.q8_a;
     a.q8_d = sc.q8_d;
     a.K = K;
@@ -1039,7 +1056,6 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
     for (size_t p = 0; p < pages; ++p) pool.set_readable(base, p, true);
   }
   uint8_t* cpu_ok = dev<uint8_t>(E);
-  CK(cudaMemset(cpu_ok, 1, E));
   HybridMailbox layout{};
   const size_t box_bytes = hybrid_mailbox_layout(K, std::max(N, H), &layout);
   void* raw_box = nullptr;
@@ -1064,7 +1080,6 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   pub.top_k = top_k;
   pub.experts = E;
   pub.cpu_ok = cpu_ok;
-  pub.take = hybrid_share_take(500);
   pub.q8_a = sc.q8_a;
   pub.q8_d = sc.q8_d;
   if (moe_q8_mins(gate.w)) pub.q8_s = sc.q8_s;
@@ -1150,7 +1165,6 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   };
   const bool adaptive = !late && dtype == FLYX_DT_GGML_Q8_0;
   if (adaptive) {
-    pub.take = hybrid_share_take(1000);
     // Rounded Q8_0 replay fixture (ns), independent of live clocks. Exercise strong asymmetric DDR contention.
     pub.split = {158000, 180000, 495000, 181000, 11000, 2000, 71000, 45000, 170, 35000};
   }
@@ -1158,7 +1172,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
     const auto policy = pub.split;
     for (int k = 0; k <= kHybridMaxJobs + 1; ++k) {
       pub.split = k > kHybridMaxJobs ? policy : flyx_cold_split{};
-      for (int j = 0; j < kHybridTakeEntries; ++j) pub.take.k[j] = uint8_t(std::min({j, k, kHybridMaxJobs}));
+      mark_cpu_experts(cpu_ok, E, ids, k > kHybridMaxJobs ? E : k);
       std::vector<double> samples;
       for (int rep = -3; rep < 21; ++rep) {
         auto start = std::chrono::steady_clock::now();
@@ -1180,6 +1194,10 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
                   k > kHybridMaxJobs ? "adaptive" : "fixed", v.count ? box->jobs : 0, v.count, samples[10], v.landed_late);
     }
     moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
+  } else if (adaptive) {
+    CK(cudaMemset(cpu_ok, 1, E));
+  } else {
+    mark_cpu_experts(cpu_ok, E, ids);
   }
   run();
   CK(cudaDeviceSynchronize());
@@ -1189,11 +1207,8 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   const auto got_ids = fetch(ids_out, ids.size());
   const auto got_visit = fetch(visit, 1)[0];
   if (adaptive) {
-    std::vector<int> unique;
-    for (int e : ids)
-      if (std::find(unique.begin(), unique.end(), e) == unique.end()) unique.push_back(e);
+    const auto unique = experts_by_rows(ids);
     const auto count = [&](int e) { return int(std::count(ids.begin(), ids.end(), e)); };
-    std::stable_sort(unique.begin(), unique.end(), [&](int a, int b) { return count(a) < count(b); });
     int best_k = 0, best_pairs = 0, pairs = 0;
     const int n = int(unique.size());
     int best = n * 158000;
@@ -1283,7 +1298,7 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   free_experts(down);
 }
 
-// Separate gate/up hybrid round (expert_hybrid=1): matching (NVFP4 q8, Q8_0, Q4_K, IQ3_XXS) and mixed
+// Separate gate/up hybrid round: matching (NVFP4 q8, Q8_0, Q4_K, IQ3_XXS) and mixed
 // (Q8_0 gate + IQ3_XXS up) layouts, fused (matching q8) and unfused (col_off = 0 and I), in-time and late fallback.
 void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused, bool late) {
   const int E = 8, top_k = 4, K = 512, I = 128, N = 2 * I, M = R * top_k;
@@ -1352,7 +1367,7 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
     for (size_t p = 0; p < pages; ++p) pool.set_readable(base, p, true);
   }
   uint8_t* cpu_ok = dev<uint8_t>(E);
-  CK(cudaMemset(cpu_ok, 1, E));
+  mark_cpu_experts(cpu_ok, E, ids);
   HybridMailbox layout{};
   const size_t box_bytes = hybrid_mailbox_layout(K, N, &layout);
   void* raw_box = nullptr;
@@ -1375,7 +1390,6 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
   pub.top_k = top_k;
   pub.experts = E;
   pub.cpu_ok = cpu_ok;
-  pub.take = hybrid_share_take(500);
   pub.q8_a = sc.q8_a;
   pub.q8_d = sc.q8_d;
   pub.K = K;
@@ -1584,7 +1598,7 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
     for (size_t p = 0; p < pages; ++p) pool.set_readable(base, p, true);
   }
   uint8_t* cpu_ok = dev<uint8_t>(E);
-  CK(cudaMemset(cpu_ok, 1, E));
+  mark_cpu_experts(cpu_ok, E, ids);
   HybridMailbox layout{};
   const size_t box_bytes = hybrid_mailbox_layout(K, std::max(N, H), &layout);
   void* raw_box = nullptr;
@@ -1609,7 +1623,6 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   pub.top_k = top_k;
   pub.experts = E;
   pub.cpu_ok = cpu_ok;
-  pub.take = hybrid_share_take(500);
   pub.q8_a = sc.q8_a;
   pub.q8_d = sc.q8_d;
   if (moe_q8_mins(gate.w)) pub.q8_s = sc.q8_s;
@@ -1774,30 +1787,6 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   free_experts(down);
 }
 
-void hybrid_pool_mode_case() {
-  HybridPool pool(2, cold_fast_isa());
-  // Initially mode 1 on both row classes.
-  const uint64_t n0 = pool.revision(1), w0 = pool.revision(kHybridTakeWideRows);
-  bool ok = !pool.down_mode(1) && !pool.down_mode(kHybridTakeWideRows) && !HybridPool::down_arm(n0) &&
-            !HybridPool::down_arm(w0);
-  // Setting narrow to whole-pair bumps only narrow's revision; wide untouched.
-  pool.set_mode(1, true);
-  const uint64_t n1 = pool.revision(1), w1 = pool.revision(kHybridTakeWideRows);
-  ok &= n1 != n0 && (n1 >> 2) == (n0 >> 2) + 1 && HybridPool::down_arm(n1) && w1 == w0;
-  // Re-applying the same mode is a no-op (no spurious revision bump).
-  pool.set_mode(1, true);
-  ok &= pool.revision(1) == n1;
-  // Setting wide independently bumps only wide's revision.
-  pool.set_mode(kHybridTakeWideRows, true);
-  const uint64_t w2 = pool.revision(kHybridTakeWideRows);
-  ok &= w2 != w1 && (w2 >> 2) == (w1 >> 2) + 1 && HybridPool::down_arm(w2) && pool.revision(1) == n1;
-  // Flipping narrow back to mode 1 bumps narrow only and preserves wide=mode 2.
-  pool.set_mode(1, false);
-  const uint64_t n2 = pool.revision(1);
-  ok &= n2 != n1 && (n2 >> 2) == (n1 >> 2) + 1 && !HybridPool::down_arm(n2) && pool.down_mode(kHybridTakeWideRows);
-  check(ok, "HybridPool::set_mode: per-row-class mode in revision, no spurious bump");
-}
-
 void hybrid_mode_switch_case(int dtype, int R) {
   const int E = 8, top_k = 4, K = 512, I = 256, N = 2 * I, H = 512, M = R * top_k;
   seed("hybrid_mode_switch", dtype, R);
@@ -1901,14 +1890,11 @@ void hybrid_mode_switch_case(int dtype, int R) {
   int* ids_out = dev<int>(ids.size());
 
   bool all_ok = true;
-  bool saw_boundary_in_m1 = false, excluded_boundary_in_m2 = true;
+  bool saw_boundary_gate_up = false, excluded_boundary_whole = true;
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
   const int pairs = std::min(M, kHybridMaxJobs * R);
-  // Alternate gate|up-only (mode 1) and whole-pair (mode 2) on one HybridPool across 4 rounds.
-  for (bool whole_pair : {false, true, false, true}) {
-    pool.set_mode(R, whole_pair);
-    const bool use_down = HybridPool::down_arm(pool.revision(R));
-    all_ok &= (use_down == whole_pair);
+  // The same pool handles successive visits with and without a CPU down projection.
+  for (bool use_down : {false, true, false, true}) {
     pool.wake();
     CK(cudaMemset(act, 0xff, size_t(M) * I * sizeof(float)));
     CK(cudaMemset(sc.down_buf, 0xff, size_t(M) * H * sizeof(float)));
@@ -1919,7 +1905,6 @@ void hybrid_mode_switch_case(int dtype, int R) {
     pub.top_k = top_k;
     pub.experts = E;
     pub.cpu_ok = use_down ? cpu_ok_down : cpu_ok;
-    pub.take = hybrid_share_take(1000);
     pub.q8_a = sc.q8_a;
     pub.q8_d = sc.q8_d;
     if (use_down && moe_q8_mins(gate.w)) pub.q8_s = sc.q8_s;
@@ -2049,16 +2034,16 @@ void hybrid_mode_switch_case(int dtype, int R) {
               same == want_out.size();
     for (size_t p = 0; p < ids.size(); ++p) {
       if (ids[p] >= 4) {
-        if (!use_down && got_ids[p] < 0) saw_boundary_in_m1 = true;
-        if (use_down && got_ids[p] < 0) excluded_boundary_in_m2 = false;
+        if (!use_down && got_ids[p] < 0) saw_boundary_gate_up = true;
+        if (use_down && got_ids[p] < 0) excluded_boundary_whole = false;
       }
     }
   }
   pool.remove(box);
-  check(all_ok && saw_boundary_in_m1 && excluded_boundary_in_m2,
-        std::string("hybrid mode switching + split cpu_ok/cpu_ok_down ") + type_name(dtype) + " R=" +
-            std::to_string(R) + " boundary_m1=" + std::to_string(saw_boundary_in_m1) +
-            " boundary_excluded_m2=" + std::to_string(excluded_boundary_in_m2));
+  check(all_ok && saw_boundary_gate_up && excluded_boundary_whole,
+        std::string("hybrid alternating gate|up and whole experts ") + type_name(dtype) + " R=" +
+            std::to_string(R) + " boundary_gate_up=" + std::to_string(saw_boundary_gate_up) +
+            " boundary_excluded_whole=" + std::to_string(excluded_boundary_whole));
 
   CK(cudaFreeHost(raw_box));
   for (void* p : std::initializer_list<void*>{eidx, x, ew, rs_g, rs_d, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d,
@@ -2296,7 +2281,7 @@ void hybrid_gateless_case(int R, float limit) {
     pool.resume();
   };
   uint8_t* cpu_ok = dev<uint8_t>(E);
-  CK(cudaMemset(cpu_ok, 1, E));
+  mark_cpu_experts(cpu_ok, E, ids);
   HybridMailbox layout{};
   const size_t box_bytes = hybrid_mailbox_layout(K, std::max(I, H), &layout);
   void* raw_box = nullptr;
@@ -2315,7 +2300,6 @@ void hybrid_gateless_case(int R, float limit) {
   pub.top_k = top_k;
   pub.experts = E;
   pub.cpu_ok = cpu_ok;
-  pub.take = hybrid_share_take(500);
   pub.q8_a = sc.q8_a;
   pub.q8_d = sc.q8_d;
   pub.K = K;
@@ -2432,8 +2416,14 @@ void hybrid_gateless_case(int R, float limit) {
     check(state && same, name + ", " + what + ": the GPU round's bits (" + std::to_string(v.count) + " of " +
                              std::to_string(M) + " pairs handed over, late " + std::to_string(v.late) + ")");
   };
-  visits(in_time, "in time");
-  const int expected = repeated ? M / 2 : -1;
+  const int expected = R == 1 || repeated ? M / 2 : -1;
+  visits(in_time, "in time", expected);
+  if (R == 1) {
+    // Ten distinct candidates exceed the worker mailbox's capacity.
+    CK(cudaMemset(cpu_ok, 1, E));
+    visits(in_time, "full mailbox", kHybridMaxJobs);
+    mark_cpu_experts(cpu_ok, E, ids);
+  }
   down_readable(false);
   visits(refused, "refused", expected);
   down_readable(true);
@@ -2445,7 +2435,7 @@ void hybrid_gateless_case(int R, float limit) {
     CK(cudaMemset(cpu_ok, 0, E));
     CK(cudaMemset(cpu_ok + e, 1, 1));
     visits(in_time, "one repeated expert after a refusal", rows[e]);
-    CK(cudaMemset(cpu_ok, 1, E));
+    mark_cpu_experts(cpu_ok, E, ids);
   } else {
     visits(in_time, "in time after a refusal", expected);
   }
@@ -2490,18 +2480,6 @@ void test_hybrid_gate_up() {
   hybrid_act_interval_case();
   hybrid_awake_case();
   hybrid_long_round_case();
-  // The CPU's limit by candidate count, at most kHybridMaxJobs.
-  {
-    const HybridTake half = hybrid_share_take(500), none = hybrid_share_take(0), all = hybrid_share_take(1000);
-    check(hybrid_take(8, half) == 4 && hybrid_take(3, hybrid_share_take(250)) == 1 && hybrid_take(64, all) == kHybridMaxJobs &&
-              hybrid_take(8, none) == 0 && hybrid_take(1000, half) == kHybridMaxJobs && hybrid_take(-1, half) == 0,
-          "hybrid_take: a share of the candidates, at most kHybridMaxJobs");
-    HybridTake measured;
-    measured.k[6] = 1;
-    measured.k[12] = 2;
-    check(hybrid_take(6, measured) == 1 && hybrid_take(7, measured) == 0 && hybrid_take(12, measured) == 2,
-          "hybrid_take: the limit for this candidate count");
-  }
   // The fast path takes Q8_0 and NVFP4 gate|up in whole blocks (K=256: 8 groups; 2304: 72 groups, a last round
   // of 8; 4352: 136; NVFP4's 16-value groups: 16, 144 and 272). Other block types stay on the GPU (covered by the
   // refusal tests in cold_dot_test and the refused modes below).
@@ -2547,7 +2525,6 @@ void test_hybrid_gate_up() {
   for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS})
     for (int R : {1, 4})
       for (bool late : {false, true}) hybrid_separate_whole_expert_case(dtype, R, late);
-  hybrid_pool_mode_case();
   for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS})
     for (int R : {1, 4}) hybrid_mode_switch_case(dtype, R);
   // A worker the system cannot start: the pool's constructor throws after joining the workers it started (before, their
@@ -2652,7 +2629,6 @@ void test_hybrid_gate_up() {
     pub.top_k = top_k;
     pub.experts = E;
     pub.cpu_ok = cpu_ok;
-    pub.take = hybrid_share_take(1000);
     pub.q8_a = sc.q8_a;
     pub.q8_d = sc.q8_d;
     pub.K = K;

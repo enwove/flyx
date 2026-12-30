@@ -21,8 +21,8 @@ __device__ __forceinline__ unsigned long long global_ns() {
 }
 
 // One block.  The candidates are the round's host experts whose gate|up the CPU can read (cpu_ok), each by its first
-// pair; the CPU takes as many as HybridPublish says, those with the fewest rows (ties: first in the round), at most
-// kHybridMaxJobs, and none while the mailbox's last generation is unanswered.  Its pairs leave the GPU's ids (-1)
+// pair.  Offer up to kHybridMaxJobs to the split policy, fewest rows first (ties: first in the round), and none
+// while the mailbox's last generation is unanswered.  The CPU's pairs leave the GPU's ids (-1)
 // and take places in `out` job after job, each job's pairs in round order.
 __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPublish a) {
   __shared__ int s_slot[kHybridPublishPairs], s_first[kHybridPublishPairs], s_rows[kHybridPublishPairs];
@@ -52,7 +52,7 @@ __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPu
   const int n = __syncthreads_count(t < M && candidate(t));
   if (t == 0) {
     // Read the host ticket only if the visit has work for the CPU.
-    int take = min(n, hybrid_take(n, a.take));
+    int take = min(n, kHybridMaxJobs);
     if (take > 0 && (a.box->ticket & ~kHybridRefused) != a.visit->gen) take = 0;
     s_take = take;
   }

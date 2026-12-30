@@ -1258,7 +1258,6 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::HybridPool* cpu_workers() const {
     return cpu_execution ? cpu_execution->workers() : nullptr;
   }
-  bool hybrid_down() const { return cpu_execution && cpu_execution->has_down(); }
   // Declared before paged_weights so ~PagedWeightsState cancels its restores on the runtime's background lane before
   // ~PagedRuntime goes.
   std::unique_ptr<flyx::cuda::paged::PagedRuntime, flyx::cuda::paged::PagedRuntimeDeleter> paged;
@@ -1920,7 +1919,7 @@ struct flyx_seq {
 
   bool graphs = true;
   bool residency_request_open = false;
-  // A round's graph per plan and round flags (penalties, relaxed verification, strata phase, adaptive/hybrid mode, the
+  // A round's graph per plan and round flags (penalties, relaxed verification, strata phase, adaptive mode, the
   // head's choice).  Whole-round graphs store a single `exec` with `segs` empty; segmented decode-dense-ring rounds
   // store per-segment execs (and 1-node eager CPU-MLP cuts) in `segs` with `exec` null.
   struct RoundGraph {
@@ -2767,9 +2766,6 @@ struct Pass {
   // state runs for each of its sequences on its rows.  Null: a pass of one sequence, s, or run_batch's own pass of
   // every row (its branches for a block of per-layer inputs, an MLP and a MoE block).
   const BatchPass* batch = nullptr;
-  // Row classes (bit 0: narrow, bit 1: wide) running whole-pair hybrid visits (gate|up + exact SiTU + down;
-  // hybrid_down_round).
-  uint8_t hybrid_down = 0;
   // A layer-major pass's sub-pass (LayerMajor): its index and the pass's count; -1 and 0 for a pass of its own.
   int sub = -1, subs = 0;
   int enclosing_rows = 0, enclosing_position = 0;  // the pass's attention reduction, shared by its sub-passes

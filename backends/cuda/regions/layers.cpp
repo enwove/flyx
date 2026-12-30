@@ -4879,8 +4879,12 @@ static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* ms
 }
 
 // Never of a layer with down biases: the CPU's down pairs and moe_sum_slots add none.
-static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {  // of a hybrid_round
-  if (!f.paged_hybrid_down || f.down_b || !((ps.hybrid_down >> int(ps.rows >= kHybridTakeWideRows)) & 1)) return false;
+static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc,
+                              const ColdWorkPlan& cold_plan) {
+  const bool paged_down = cold_plan.hand_to_hybrid && !f.paged_groups.empty() && f.paged_any_cpu_compute &&
+                          f.paged_hybrid_ready && f.paged_hybrid_down && f.paged_group_experts > 0 &&
+                          f.paged_group_hosts_dev && f.paged_cpu_ok_dev;
+  if (!paged_down || f.down_b) return false;
   if (f.down.bf16_rows() || f.gate_up.bf16_rows())
     return f.down.bf16_rows() && f.gate_up.bf16_rows() && moe_round_bf16(f.down, ps.rows, f.top_k, msc);
   return msc && msc->down_buf && msc->q8_a &&
@@ -4903,7 +4907,6 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   a.top_k = f.top_k;
   a.experts = f.n_experts;
   // The cache already priced its misses. Only a direct visit prices the routed experts here.
-  a.take = hybrid_share_take(1000);
   a.cpu_ok = f.paged_cache_handed ? f.paged_cache_handed : f.paged_cpu_ok_dev;
   if (!f.paged_cache_handed) a.split = f.paged_split;
   if (cold_split_f32_input(dtype)) {

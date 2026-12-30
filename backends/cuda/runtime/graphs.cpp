@@ -474,7 +474,6 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
   const bool stops_on_device = may_stop_on_device(s);
   const bool envelope_subsumed = s.page_spill_auto || paged::paged_has_dense_weights(m);
   const bool batch_ok = model_supports_batch_graphs(m);
-  const bool hybrid_down = m->hybrid_down();
   constexpr size_t kSegForkSurcharge = kGraphForkBytes - kGraphForkMoreBytes;
   size_t room = 0, batch_most = 0, max_seg_solo = 0;
   std::unordered_map<int, size_t> auto_adaptive_room, auto_subsumed_flat_room;
@@ -539,25 +538,22 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     if (batch_plan) batch_most = std::max(batch_most, base_round);
     if (dblk_subsumed >= 0 && !envelope_subsumed) continue;
     // Invariant single-active-plan segmented envelope for flat plans on models with paged dense_weights: accumulate
-    // unsegmented base_solo across plans, and take max(room, max_seg_solo) so segmented overhead is reserved once for
+    // unsegmented base_round across plans, and take max(room, max_seg_solo) so segmented overhead is reserved once for
     // the largest active segmented plan instead of summed across every lowered flat plan, and stays strictly invariant
     // across K = 0..L even after plan_counted() recounts a segmented plan.
     const size_t max_extra = paged::paged_dense_max_extra_segments(m, plan);
     const size_t total_forks = (g.counted ? g.forks_at_count : (max_extra ? max_extra + 1 : 0)) + plan_forks;
     const size_t max_fork_extra = std::min(max_extra, total_forks > 1 ? total_forks - 1 : 0);
     const size_t max_seg = max_extra * kGraphBytes + max_fork_extra * kSegForkSurcharge;
-    // Keep room for both gate|up-only and whole-pair graphs (where the load can switch modes) beside each other
-    // without evicting during mode switches.
-    const size_t base_solo = (1 + size_t(hybrid_down)) * base_round;
-    const size_t seg_solo = (1 + size_t(hybrid_down)) * (base_round + max_seg);
-    max_seg_solo = std::max(max_seg_solo, seg_solo);
+    // The pool fixes each layer's capabilities at attach. Changes in CPU placement invalidate the old graph.
+    max_seg_solo = std::max(max_seg_solo, base_round + max_seg);
     if (envelope_subsumed && dblk_subsumed >= 0) {
-      auto_subsumed_flat_room[dblk_subsumed] += base_solo;
+      auto_subsumed_flat_room[dblk_subsumed] += base_round;
     } else if (envelope_subsumed && g.bytes && plan->adaptive() && plan->has_draft && !plan->tree &&
                !plan->nodes.empty() && plan->nodes[0].kind == FLYX_NODE_DRAFT) {
-      auto_adaptive_room[plan->nodes[0].block] += base_solo;
+      auto_adaptive_room[plan->nodes[0].block] += base_round;
     } else {
-      room += base_solo;
+      room += base_round;
     }
   }
   for (const auto& [dblk, adaptive_bytes] : auto_adaptive_room) {

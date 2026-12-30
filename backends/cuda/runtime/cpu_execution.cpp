@@ -12,17 +12,15 @@ namespace flyx::cuda {
 CpuExecution::CpuExecution() = default;
 CpuExecution::~CpuExecution() = default;
 
-void CpuExecution::attach(std::unique_ptr<HybridPool> ready, bool down, int k, int n) {
+void CpuExecution::attach(std::unique_ptr<HybridPool> ready, int k, int n) {
   if (!ready || pool_) throw std::logic_error("CPU workers must be attached exactly once");
   pool_ = std::move(ready);
-  down_ = down;
   k_ = k;
   n_ = n;
 }
 
 void CpuExecution::stop() {
   pool_.reset();
-  down_ = false;
   k_ = n_ = 0;
 }
 

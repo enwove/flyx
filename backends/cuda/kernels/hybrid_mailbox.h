@@ -68,26 +68,6 @@ struct HybridMailbox {
   FLYX_HYBRID_HD float* out() const { return reinterpret_cast<float*>(x() - x_at + out_at); }  // [pairs][ld_out]
 };
 
-// The CPU's limit by candidate count, before pricing the routed rows. The last entry covers larger counts.
-constexpr int kHybridTakeEntries = 129;
-constexpr int kHybridTakeWideRows = 4;  // first row count in the workers' wide class
-struct HybridTake {
-  uint8_t k[kHybridTakeEntries] = {};
-};
-FLYX_HYBRID_HD inline int hybrid_take(int n, const HybridTake& t) {
-  const int k = t.k[n < 0 ? 0 : n < kHybridTakeEntries ? n : kHybridTakeEntries - 1];
-  return k < kHybridMaxJobs ? k : kHybridMaxJobs;
-}
-// share_milli thousandths of n, rounded.
-inline HybridTake hybrid_share_take(int share_milli) {
-  HybridTake t;
-  for (int n = 0; n < kHybridTakeEntries; ++n) {
-    const int k = (n * share_milli + 500) / 1000;
-    t.k[n] = uint8_t(k < 0 ? 0 : k > n ? n : k > 255 ? 255 : k);
-  }
-  return t;
-}
-
 // Rows held as bfloat16 in the block-type fields here (HybridMailbox::dtype, up_dtype, down_dtype, HybridPublish's):
 // a number of its own, for 0 is none there and FLYX_DT_BF16 is 0.  No flyx_dtype has it.
 constexpr int kColdBf16Rows = 64;

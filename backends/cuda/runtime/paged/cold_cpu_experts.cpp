@@ -213,16 +213,19 @@ ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState
   return cold_cpu_projection_fit(m, moe, el.layout, scratch, max_K, max_N);
 }
 
+static bool cache_split_enabled(const flyx_bmodel* m) {
+  return m && m->opt.expert_cache_mb != 0 && m->opt.expert_overlap && m->opt.kernels.moe_tables;
+}
+
 bool cache_split_auto(const flyx_bmodel* m) {
-  return m && !m->opt.expert_hybrid_given && !m->opt.expert_hybrid &&
-         m->opt.expert_path == int(ExpertPath::automatic) && m->opt.expert_cache_cpu_share < 0 &&
-         m->opt.expert_cache_mb != 0 && m->opt.expert_overlap && m->opt.kernels.moe_tables;
+  return cache_split_enabled(m) && !m->opt.expert_hybrid_given && !m->opt.expert_hybrid &&
+         m->opt.expert_path == int(ExpertPath::automatic) && m->opt.expert_cache_cpu_share < 0;
 }
 
 bool cache_split_asked(const flyx_bmodel* m) {
-  return m && m->cpu_dispatch() &&
-         (cache_split_auto(m) || (m->opt.expert_hybrid > 0 && m->opt.expert_cache_cpu_share != 0 &&
-                                  m->opt.expert_cache_mb != 0 && m->opt.expert_overlap && m->opt.kernels.moe_tables));
+  if (!m || !m->cpu_dispatch()) return false;
+  if (m->opt.expert_hybrid > 0) return cache_split_enabled(m) && m->opt.expert_cache_cpu_share != 0;
+  return cache_split_auto(m);
 }
 
 static bool cache_split_dims(const MoeBlock& moe) {
@@ -250,8 +253,8 @@ bool cache_split_shape(const MoeBlock& moe) {
          cache_split_mat(moe.down, ExpertMatPlanes::of(moe.down), moe.latent);
 }
 
-bool cache_split_fit(const flyx_bmodel*, const MoeBlock& moe, const PagedGroupLayout& lo, HybridScratchShape* scratch,
-                     int* max_K, int* max_N) {
+bool cache_split_fit(const MoeBlock& moe, const PagedGroupLayout& lo, HybridScratchShape* scratch, int* max_K,
+                     int* max_N) {
   const int K = moe.latent, I = moe.inter;
   if (!cache_split_dims(moe) ||
       !cache_split_mat(lo.gu_template, lo.described ? lo.gu_planes : ExpertMatPlanes::of(lo.gu_template), I) ||
@@ -273,7 +276,7 @@ bool layer_splits_misses(const flyx_bmodel* m, const PagedWeightsState& st, size
   return !el.moe_blocks.empty() && el.group_experts == 1 &&
          (st.drafter_expert_layer < 0 || el.physical_layer != st.drafter_expert_layer) &&
          std::all_of(el.moe_blocks.begin(), el.moe_blocks.end(), [&](int b) {
-           return cache_split_fit(m, std::get<MoeBlock>(m->blocks[size_t(b)]), el.layout, nullptr, nullptr, nullptr);
+           return cache_split_fit(std::get<MoeBlock>(m->blocks[size_t(b)]), el.layout, nullptr, nullptr, nullptr);
          });
 }
 
@@ -296,7 +299,7 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
     if (layer_splits_misses(m, st, li)) {
       const ExpertLayer& el = st.expert_layers[li];
       for (int b : el.moe_blocks)
-        (void)cache_split_fit(m, std::get<MoeBlock>(m->blocks[size_t(b)]), el.layout, &scratch_shape, &max_K, &max_N);
+        (void)cache_split_fit(std::get<MoeBlock>(m->blocks[size_t(b)]), el.layout, &scratch_shape, &max_K, &max_N);
       ++splits;
       continue;
     }
@@ -346,13 +349,8 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
     any_down = false;
     std::fill(layer_down.begin(), layer_down.end(), uint8_t(0));
   }
-  // Both row classes can hand over whole experts where the layer has a matching down projection.
-  if (any_down) {
-    pool->set_mode(1, true);
-    pool->set_mode(kHybridTakeWideRows, true);
-  }
   if (!m->cpu_execution) m->cpu_execution = std::make_unique<CpuExecution>();
-  m->cpu_execution->attach(std::move(pool), any_down, max_K, max_N);
+  m->cpu_execution->attach(std::move(pool), max_K, max_N);
   if (m->paged) sync_hybrid_planes_quiesced(st, m->paged->objects());
 
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {

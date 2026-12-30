@@ -115,15 +115,6 @@ class HybridPool {
   int64_t awake_until_for_test() const { return awake_until_.load(std::memory_order_acquire); }
   int threads() const { return int(workers_.size()); }
   CpuIsa isa() const { return isa_; }
-  // Tag submissions with the current arm. An older in-flight round may span a change and is discarded.  Bit 1 says
-  // whether rounds of that row class run whole-pair visits (gate|up + exact SiTU + down): one value, read once a
-  // round, so a round's graph and wake agree.
-  uint64_t revision(int rows) const { return revision_[rows >= kHybridTakeWideRows].load(std::memory_order_acquire); }
-  static bool down_arm(uint64_t revision) { return (revision & 2) != 0; }
-  // Per-row-class visit mode (rows < kHybridTakeWideRows: narrow; >=: wide): false = gate|up-only (mode 1),
-  // true = whole-pair (mode 2).  Changes bump revision(rows) so the next round's graph agrees.
-  void set_mode(int rows, bool whole_pair);
-  bool down_mode(int rows) const { return down_arm(revision(rows)); }
 
   static constexpr int kAwakeMs = 50, kRoundMaxMs = 1000;
   // The pool's own ceiling (a visit's chunks and the job budget are sized for it), for a count given or the default.
@@ -241,9 +232,6 @@ class HybridPool {
   std::atomic<int> helpers_waiting_{0};
   std::mutex visit_mu_;
   std::condition_variable visit_cv_;
-  void publish_arm(int wide);  // under lead_mu_: the class's revision with its whole-pair bit
-  std::atomic<uint64_t> revision_[2]{};
-  bool down_mode_[2]{false, false};  // under lead_mu_: whole-pair mode per row class (narrow, wide)
 };
 
 }  // namespace flyx::cuda

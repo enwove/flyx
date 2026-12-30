@@ -17,19 +17,17 @@ class CpuExecution {
   CpuExecution();
   ~CpuExecution();
   HybridPool* workers() const { return pool_.get(); }
-  bool has_down() const { return down_; }
   int max_k() const { return k_; }
   int max_n() const { return n_; }
   void set_mailbox_shape(int k, int n) {
     k_ = k;
     n_ = n;
   }
-  void attach(std::unique_ptr<HybridPool> ready, bool down, int k, int n);
+  void attach(std::unique_ptr<HybridPool> ready, int k, int n);
   void stop();
 
  private:
   std::unique_ptr<HybridPool> pool_;
-  bool down_ = false;
   int k_ = 0, n_ = 0;
 };
 

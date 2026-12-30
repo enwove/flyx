@@ -37,7 +37,6 @@ __device__ __forceinline__ void split_misses(const ExpertCacheTables& t, const E
   const int p = threadIdx.x;
   for (int e = p; e < t.experts; e += kPlanThreads) split.handed[e] = 0;
   if (p == 0) {
-    // A round can miss more experts than the last entry of the hybrid workers' take table.
     int take = min(kHybridMaxJobs, automatic ? max(0, misses - 1) : (misses * split.share_milli + 500) / 1000);
     // The ticket is in host memory. Read it only when there is CPU work.
     if (take > 0 && (split.box->ticket & ~kHybridRefused) != split.visit->gen) take = 0;
