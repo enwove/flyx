@@ -39,9 +39,9 @@ Only `main` publishes Ubuntu pip downloads. On `main`, each build saves the modu
 the CUDA build after a matching push and the nightly build. A pull request only saves modules it could not restore.
 It may recompile its own changes on later pushes. A new push cancels an older run on the same pull request.
 
-[PR cache cleanup](../../.github/workflows/pr-cache-cleanup.yml) deletes a closed or merged pull request's private
-`refs/pull/<number>/merge` caches. A daily sweep catches late uploads. Both check that the pull request is still
-closed and leave branch caches alone.
+[PR cache cleanup](../../.github/workflows/pr-cache-cleanup.yml) deletes private `refs/pull/<number>/merge` caches
+when a pull request from this repository closes or merges. A daily sweep covers forks, Dependabot and late
+uploads. Both check that the pull request is still closed and leave branch caches alone.
 
 Ubuntu and Windows share [one fixture cache action](../../.github/actions/cache-test-fixtures/action.yml) with
 separate entries per OS under [the build's assets directory](../../docs/testing.md#2-tiers-labels-and-presets).
