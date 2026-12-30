@@ -10531,7 +10531,7 @@ void test_decode_moves_keep_dual_copy_weights() {
 
 // Rounds of several sequences run on streams of their own, and while an expert cache is live each may move the experts
 // the next one reads: what a stream launches inside an ExpertCacheTurn runs after all that the last stream launched in
-// its own, also when that stream is given up since.  The first stream's work here is a host function that waits.
+// its own, even after an eager round failed with work outstanding on either copy stream.
 void test_expert_cache_turns_follow_one_another() {
   flyx_bmodel bm;
   bm.paged_weights.reset(new PagedWeightsState);
@@ -10541,8 +10541,9 @@ void test_expert_cache_turns_follow_one_another() {
   CK(cudaMalloc(&word, sizeof(int)));
   cudaEvent_t second_done = nullptr;
   CK(cudaEventCreateWithFlags(&second_done, cudaEventDisableTiming));
+  enum class End { normal, gone, failed_in, failed_out };
   for (const bool live : {true, false})
-    for (const bool gone : {false, true}) {
+    for (const auto end : {End::normal, End::gone, End::failed_in, End::failed_out}) {
       cache.live_layers = live ? 3 : 0;
       cache.last = nullptr;
       cache.dirty = false;
@@ -10550,13 +10551,18 @@ void test_expert_cache_turns_follow_one_another() {
       cudaStream_t a = nullptr, b = nullptr;
       CK(cudaStreamCreateWithFlags(&a, cudaStreamNonBlocking));
       CK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking));
+      SideStream in, out;
+      if (end == End::failed_in) create_side(&in);
+      if (end == End::failed_out) create_side(&out);
+      const cudaStream_t stalled = in.st ? in.st : out.st ? out.st : a;
       {
         ExpertCacheTurn turn(&bm, a);
         CK(cudaLaunchHostFunc(
-            a, [](void* p) { while (!*static_cast<std::atomic<bool>*>(p)) std::this_thread::yield(); }, &open));
+            stalled, [](void* p) { while (!*static_cast<std::atomic<bool>*>(p)) std::this_thread::yield(); }, &open));
+        if (stalled != a) turn.recover(in, out);
       }
       EXPECT(cache.dirty == live && expert_cache_dirty(&bm) == live);
-      if (gone) leave_expert_cache(&bm, a);
+      if (end == End::gone) leave_expert_cache(&bm, a);
       {
         ExpertCacheTurn turn(&bm, b);
         CK(cudaMemsetAsync(word, 1, sizeof(int), b));
@@ -10565,17 +10571,24 @@ void test_expert_cache_turns_follow_one_another() {
       const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(live ? 100 : 5000);
       bool ran = false;
       while (!ran && std::chrono::steady_clock::now() < until) {
-        (void)cudaStreamQuery(a);  // (a query hands what is batched to the GPU)
+        (void)cudaStreamQuery(stalled);  // (a query hands what is batched to the GPU)
         ran = cudaEventQuery(second_done) == cudaSuccess;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
       EXPECT(ran == !live);  // no cache: the streams run on their own
       open = true;
       CK(cudaStreamSynchronize(b));
-      CK(cudaStreamSynchronize(a));
+      CK(cudaStreamSynchronize(stalled));
+      if (stalled != a) CK(cudaStreamSynchronize(a));
+      destroy_side(in);
+      destroy_side(out);
       CK(cudaStreamDestroy(a));
       CK(cudaStreamDestroy(b));
     }
+  cache.live_layers = 1;
+  cache.needs_sync = true;
+  EXPECT(throws_type<std::runtime_error>([&] { ExpertCacheTurn refused(&bm, nullptr); }));
+  cache.needs_sync = false;
   CK(cudaEventDestroy(second_done));
   CK(cudaFree(word));
   cache.live_layers = 0;

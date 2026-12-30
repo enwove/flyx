@@ -67,6 +67,7 @@ struct ExpertCacheState {
   cudaStream_t last = nullptr;  // the stream of the last turn (null: it is gone)
   cudaEvent_t turn = nullptr;   // recorded on its own stream at the end of every turn: the last one's end
   bool dirty = false;           // launched on since the last sync
+  bool needs_sync = false;      // a failed handoff: refuse new turns until the model's streams have drained
 
   std::vector<flyx_expert_move> moves;  // places experts exchanged that the core has not taken yet
   uint64_t rounds = 0, hits = 0, fills = 0, mapped = 0;  // since the model opened, as of the last sync
@@ -108,7 +109,7 @@ void read_expert_cache_layers(const flyx_bmodel* m, flyx_expert_cache_layer* out
 
 // Held around the launches of one round, batched round or pass that reads the expert tables while the cache is live:
 // they follow the last other stream's turn on the GPU, whose end that turn recorded on its own stream; this one's end
-// is recorded on `st`.  No call touches another stream, which may be in a capture of its own.  The cache's mutex comes
+// is recorded on `st`.  No turn touches another sequence's streams, which may be capturing.  The cache's mutex comes
 // after prefill_mu in the lock order (flyx_bmodel::prefill_mu): a turn holds no more than the launches, its holders
 // taking residency_mu shared, a batch's mutex, graph_mu and prefill_mu before it; sync_expert_cache takes it under
 // residency_mu exclusive and prefill_mu.
@@ -116,6 +117,8 @@ class ExpertCacheTurn {
  public:
   ExpertCacheTurn(flyx_bmodel* m, cudaStream_t st);
   ~ExpertCacheTurn();
+  // An eager round threw before joining its own copies and settling its moves.
+  void recover(const SideStream& in, const SideStream& out);
   ExpertCacheTurn(const ExpertCacheTurn&) = delete;
   ExpertCacheTurn& operator=(const ExpertCacheTurn&) = delete;
 

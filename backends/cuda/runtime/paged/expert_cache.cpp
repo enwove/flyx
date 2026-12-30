@@ -333,6 +333,12 @@ void take_host_places(ObjectTable& tbl, PagedWeightsState& st, const ExpertCache
   });
 }
 
+// A move whose outbound copy was never launched returns to its host place, a direct fill to a vacancy.
+void settle_moves(const ExpertCacheState& c, cudaStream_t st) {
+  for (const ExpertCache& cache : c.caches)
+    if (!cache.slots.empty()) expert_cache_settle(c.layers[size_t(cache.layers.front())].tables, st);
+}
+
 }  // namespace
 
 void sync_expert_cache(flyx_bmodel* m) {
@@ -344,8 +350,7 @@ void sync_expert_cache(flyx_bmodel* m) {
   rt.drain_evictions();  // (an eviction in flight names its object by id)
   (void)rt.lanes().d2h([&](cudaStream_t s) {
     CK(cudaStreamWaitEvent(s, c.turn, 0));  // (the last turn's end)
-    for (const ExpertCache& cache : c.caches)  // (what a round that failed on its way left in the room)
-      if (!cache.slots.empty()) expert_cache_settle(c.layers[size_t(cache.layers.front())].tables, s);
+    settle_moves(c, s);
     copy_on_stream(c.host, c.device, c.image_bytes, cudaMemcpyDeviceToHost, s);
     for (size_t li = 0; li < c.layers.size(); ++li)
       if (c.layers[li].live)
@@ -398,7 +403,7 @@ void sync_expert_cache(flyx_bmodel* m) {
       el.baseline_bases = el.last_bases;
     }
   }
-  c.dirty = false;
+  c.dirty = c.needs_sync = false;
 }
 
 int take_expert_moves(flyx_bmodel* m, flyx_expert_move* out, uint32_t capacity, uint32_t* n) {
@@ -467,6 +472,7 @@ ExpertCacheTurn::ExpertCacheTurn(flyx_bmodel* m, cudaStream_t st) {
   if (!m || !m->paged_weights || !m->paged_weights->expert_cache.live_layers) return;
   ExpertCacheState& c = m->paged_weights->expert_cache;
   lock_ = std::unique_lock<std::mutex>(c.mu);
+  if (c.needs_sync) throw std::runtime_error("expert cache: failed handoff requires a sync before reuse");
   // The last turn's end, on its own stream (a stream since gone, or none yet: nothing to wait for).
   if (c.last != st) CK(cudaStreamWaitEvent(st, c.turn, 0));
   c.last = st;
@@ -475,11 +481,26 @@ ExpertCacheTurn::ExpertCacheTurn(flyx_bmodel* m, cudaStream_t st) {
   st_ = st;
 }
 
+void ExpertCacheTurn::recover(const SideStream& in, const SideStream& out) {
+  if (!c_) return;
+  // Still under the turn's lock. Another sequence may take its turn before the exception reaches the caller.
+  c_->needs_sync = true;
+  for (const SideStream* side : {&in, &out}) {
+    if (!side->st) continue;
+    CK(cudaEventRecord(side->join, side->st));
+    CK(cudaStreamWaitEvent(st_, side->join, 0));
+  }
+  settle_moves(*c_, st_);
+  CK(cudaGetLastError());
+  c_->needs_sync = false;
+}
+
 ExpertCacheTurn::~ExpertCacheTurn() {
   if (!c_) return;
-  // This turn's end, for the next one.  (It fails only where the device did, which every later call reports; a
-  // destructor does not throw.)
-  if (cudaEventRecord(c_->turn, st_) != cudaSuccess) (void)cudaGetLastError();
+  if (cudaEventRecord(c_->turn, st_) != cudaSuccess) {
+    c_->needs_sync = true;
+    (void)cudaGetLastError();
+  }
 }
 
 void leave_expert_cache(flyx_bmodel* m, cudaStream_t st) noexcept {

@@ -2563,7 +2563,12 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         it->second.used = s->seq_no + 1;
         ++s->graph_stats.from_graph;
       } else {
-        record();
+        try {
+          record();
+        } catch (...) {
+          turn.recover(s->experts_in, s->experts_out);
+          throw;
+        }
         ++s->graph_stats.without_graph;
       }
     }
