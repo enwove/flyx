@@ -137,43 +137,6 @@ void staying_home_gives_up_the_coldest_experts() {
             "the hotter of two experts of a layer never leaves first");
 }
 
-void a_short_prompt_can_avoid_copying_weights_back() {
-  constexpr int rows = 2 * FLYX_MAX_ROWS;
-  const auto tight = [](Prompt& q) {
-    q.req.budget_for_shape = [](const HandPlanShape& s) {
-      plan::PrefillBudgets b;
-      if (s.pass_rows > FLYX_MAX_ROWS) b.device_bytes = 260 * kMiB;
-      return std::optional(b);
-    };
-  };
-  Prompt p(rows, 0, tight);
-  const plan::HomePool pool(*p.task);
-  plan::StayHome full(*p.task, pool), split(*p.task, pool);
-  check(full.try_width(rows, true) && full.answer.quote.decode_copy_back_ms > 0.0,
-        "one short pass fits by evicting weights");
-  check(split.try_width(FLYX_MAX_ROWS, false) && split.answer.quote.decode_copy_back_ms == 0.0 &&
-            plan::better_keys(split.answer.quote.keys, full.answer.quote.keys),
-        "two round-sized passes keep them and cost less together");
-  auto answer = plan::solve_prefill(*p.task);
-  check(answer.plan.ok && answer.plan.shape.pass_rows == FLYX_MAX_ROWS && answer.quote.passes.size() == 2 &&
-            answer.quote.decode_copy_back_ms == 0.0,
-        "a short prompt compares the whole split with evicting and reloading weights");
-  p.req.prefill_policy.max_stay_passes = 1;
-  answer = plan::solve_prefill(*p.task);
-  check(answer.plan.ok && answer.plan.shape.pass_rows == rows && answer.quote.decode_copy_back_ms > 0.0,
-        "the narrower width still has to satisfy the pass limit");
-  Prompt slow(rows, 0, [&](Prompt& q) {
-    tight(q);
-    q.speeds.gpu_launch_overhead_ms = 100.0;
-  });
-  const plan::HomePool slow_pool(*slow.task);
-  plan::StayHome extra(*slow.task, slow_pool);
-  answer = plan::solve_prefill(*slow.task);
-  check(extra.try_width(FLYX_MAX_ROWS, false) && answer.plan.ok && answer.plan.shape.pass_rows == rows &&
-            plan::better_keys(answer.quote.keys, extra.answer.quote.keys),
-        "keep one pass where another launch costs more than the return");
-}
-
 void a_width_needs_a_budget() {
   Prompt p(1024, 0, [](Prompt& q) {
     q.req.budget_for_shape = [](const HandPlanShape& s) -> std::optional<plan::PrefillBudgets> {
@@ -307,7 +270,6 @@ int main() {
   a_pass_reads_weights_where_the_decode_does();
   staying_home_moves_nothing_where_it_fits();
   staying_home_gives_up_the_coldest_experts();
-  a_short_prompt_can_avoid_copying_weights_back();
   a_width_needs_a_budget();
   two_manifests_give_every_width();
   a_shape_that_cannot_fit_comes_last();

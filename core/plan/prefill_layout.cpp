@@ -109,24 +109,8 @@ PrefillAnswer solve_prefill(const PrefillTask& t) {
   const WidthLimits w(t);
   HomePool pool(t);
   StayHome stay(t, pool);
-  const auto stay_price = [&](const PrefillAnswer& a) {
-    const UnifiedPlan& p = a.plan;
-    PrefillQuoteKeys keys = a.quote.keys;
-    keys.total_ms += pool.repack_ms(*p.manifest, p.walk_plan, p.walk_result, t.budgets_or_state(p.shape));
-    return keys;
-  };
-  if (t.automatic() && t.rows < w.wide_floor && t.rows <= w.kernel_cap && stay.try_width(t.rows, /*may_trim=*/true)) {
-    // At a round's width dense weights can be read in place. The smaller arena can leave the decode
-    // weights untouched, but each extra pass pays its own reads and launch.
-    if (t.rows > FLYX_MAX_ROWS && stay.answer.quote.decode_copy_back_ms > 0.0) {
-      StayHome split(t, pool);
-      if (split.try_width(FLYX_MAX_ROWS, /*may_trim=*/true) && split.answer.quote.decode_copy_back_ms == 0.0 &&
-          better_keys(stay_price(split.answer), stay_price(stay.answer))) {
-        return std::move(split.answer);
-      }
-    }
+  if (t.automatic() && t.rows < w.wide_floor && t.rows <= w.kernel_cap && stay.try_width(t.rows, /*may_trim=*/true))
     return std::move(stay.answer);
-  }
   if (t.borrowed_from) return {};  // another width needs the decode layout solved anew
 
   std::vector<HandPlanShape> shapes = shapes_to_try(t, w);
@@ -176,7 +160,11 @@ PrefillAnswer solve_prefill(const PrefillTask& t) {
   // layout with its repack loses whatever its own is, and no eviction makes its passes cheaper: neither is asked for.
   const ShapeInputs& won = search.inputs(solved.hand_plan.shape);
   const bool compared = t.automatic() && stay.ok();
-  const PrefillQuoteKeys stay_keys = compared ? stay_price(stay.answer) : PrefillQuoteKeys{};
+  PrefillQuoteKeys stay_keys = stay.answer.quote.keys;
+  if (compared) {
+    const UnifiedPlan& p = stay.answer.plan;
+    stay_keys.total_ms += pool.repack_ms(*p.manifest, p.walk_plan, p.walk_result, t.budgets_or_state(p.shape));
+  }
   const bool lost = compared && stay_keys.total_ms + 1e-6 < solved.prefill_quote->keys.total_ms;  // past the tie band
   if (t.automatic() && !lost) pool.spare_repack(won.manifest, won.request, &solved);
   if (compared) {
