@@ -157,6 +157,8 @@ struct MockBackend {
   uint64_t last_pinned_peak_bytes = 0;
   uint64_t pool_end = 0;
   uint64_t arena_offset = 0, arena_bytes = 0;  // the last plan's stream arena
+  uint32_t clobbers = 0;
+  int promotions = 0, pull_groups = 0;
   uint32_t round_graphs = 0;                     // the last plan's (flyx_res_pass_plan::round_graphs)
   uint64_t held_peak = 0;                        // the last plan's held_peak_bytes
   std::unordered_map<uint64_t, uint8_t> live_host_tiers;  // optional ABI 120 post-publish live host tier per key
@@ -187,6 +189,14 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   mock->pool_end = plan->stream_arena_offset + plan->stream_arena_bytes;
   mock->arena_offset = plan->stream_arena_offset;
   mock->arena_bytes = plan->stream_arena_bytes;
+  mock->clobbers = plan->n_clobbers;
+  mock->promotions = mock->pull_groups = 0;
+  auto note_piece = [&](const flyx_res_piece& p) {
+    mock->promotions += (p.flags & FLYX_RES_PIECE_PROMOTE) != 0;
+    mock->pull_groups = std::max(mock->pull_groups, p.copy_group + 1);
+  };
+  for (uint32_t i = 0; i < plan->n_pull_before_first; ++i) note_piece(plan->pull_before_first[i]);
+  for (uint32_t i = 0; i < plan->n_pieces; ++i) note_piece(plan->pieces[i]);
   mock->round_graphs = plan->round_graphs;
   mock->held_peak = plan->held_peak_bytes;
   mock->bound.clear();
@@ -491,6 +501,38 @@ void test_pos_invariance() {
   CHECK(moved.ok && !moved.already_active && !moved.cache_hit);
   CHECK(g.mock.calls == 2);
   CHECK(g.alloc.compile_cache_misses() == 2);
+}
+
+// A shared width can end the prompt or leave a tail. Even a position-invariant
+// bind must distinguish them: the decode slots split a contiguous pull only where the pass can return to decode.
+void test_shared_bind_promotions() {
+  Fixture f;
+  const UnifiedPlan pf = make_plan(0, 512, {}, true, 0x13);
+  const Ids ids = tiny_ids();
+  PoolLayout pool;
+  pool.slots = {{ids.exp[0], 0, 8 * kMiB, true}, {ids.exp[3], 8 * kMiB, 8 * kMiB, true}};
+  pool.end_bytes = 16 * kMiB;
+  f.alloc.seed_decode_pool_layout(*pf.manifest, pool);
+  auto req = [&](int pos, int end) {
+    auto r = f.req(&pf, pos);
+    r.prompt_end = end;
+    return r;
+  };
+  auto first = req(0, 1152);
+  first.build_manifest_ahead = first.build_manifest;
+  (void)f.alloc.compile_ahead(first);  // join before preparing
+  CHECK(f.alloc.prepare(first).ok && f.alloc.ahead_hits() == 1);
+  CHECK(f.mock.clobbers == 2 && f.mock.promotions == 0 && f.mock.pull_groups == 1);
+  CHECK(f.alloc.prepare(req(512, 1152)).already_active);
+
+  CHECK(f.alloc.prepare(req(0, 1024)).ok);
+  CHECK(f.mock.clobbers == 2 && f.mock.promotions == 2 && f.mock.pull_groups > 1);
+  CHECK(f.alloc.prepare(req(512, 1024)).already_active);
+  CHECK(f.alloc.prepare(req(0, 1152)).cache_hit && f.mock.promotions == 0);
+  // A cut at 640 shifts the grid. The full pass after the cut now reaches the same prompt's end.
+  CHECK(f.alloc.prepare(req(640, 1152)).cache_hit && f.mock.promotions == 2);
+  const UnifiedPlan tail = make_plan(0, 128, {}, true, 0x14);
+  CHECK(f.alloc.prepare(f.req(&tail, 1024)).ok && f.mock.promotions == 2);
 }
 
 // A pass projected from another shape's plan names its own layout and is re-checked against its pass budget before
@@ -1524,6 +1566,30 @@ void test_device_budget_bytes_forwarded_to_backend() {
   CHECK(r2.ok && f.mock.last_device_budget_bytes == 80 * kMiB);
 }
 
+// The shorter pass has its own 2 MiB arena. With room for the full pass, its weights stay above 4 MiB.
+// The gap counts against the live budget even on a fast-path or cache hit.
+void test_prefill_weights_stay_across_widths() {
+  Fixture f;
+  const UnifiedPlan pf = make_plan(0, 512, {0, 1, 2, 3}, true, 0xF001);
+  BudgetProbe probe;
+  probe.answer = device_budget(56 * kMiB);
+  AllocateRequest r = f.req(&pf);
+  r.budget_for_shape = probe.fn();
+  CHECK(f.alloc.prepare(r).ok && f.mock.arena_bytes == 4 * kMiB);
+  const auto wide = f.mock.bound;
+  r.work.pos_begin = 512;
+  r.work.rows = 256;
+  r.pass_shape = HandPlanShape{256, ManifestOrder::pass_by_pass, 0, 256};
+  CHECK(f.alloc.prepare(r).ok && f.mock.arena_bytes == 2 * kMiB);
+  for (const auto& [key, o] : wide)
+    if (o.pool_offset != FLYX_RES_FIXED_VA) CHECK(f.mock.bound.at(key).pool_offset == o.pool_offset);
+  CHECK(f.alloc.prepare(r).already_active);
+  probe.answer = device_budget(54 * kMiB);
+  const auto tight = f.alloc.prepare(r);
+  CHECK(tight.ok && !tight.already_active && !tight.cache_hit);
+  CHECK(f.mock.pool_end == 46 * kMiB);  // weights and the smaller arena beside 8 MiB of fixed K/V
+}
+
 // A previous decode kept one weight high in the pool. Its offset fits in the new device budget when viewed
 // alone, but retaining it alongside the bound session's fixed KV would exceed that budget.
 void test_pool_padding_obeys_live_budget() {
@@ -2177,6 +2243,7 @@ int main() {
   test_same_count_different_keys();
   test_fast_path_and_compile_key();
   test_pos_invariance();
+  test_shared_bind_promotions();
   test_projection_budget_recheck();
   test_single_snapshot_producer();
   test_prefill_facts_snapshot();
@@ -2195,6 +2262,7 @@ int main() {
   test_live_host_tier_feedback_prevents_tier_mismatch();
   test_live_host_tier_reconciles_single_copy();
   test_device_budget_bytes_forwarded_to_backend();
+  test_prefill_weights_stay_across_widths();
   test_pool_padding_obeys_live_budget();
   test_decode_pool_room_counts_against_padding();
   test_decode_pool_room_published_to_backend();

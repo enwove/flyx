@@ -192,8 +192,8 @@ uint64_t source_signature(const plan::UnifiedPlan& p, const plan::HandPlanShape&
   return h;
 }
 
-// A prefill pass's request is at its own position, or (shared) at the prompt's last pass of its rows on its grid (its
-// position plus a multiple of its rows): the same rows, and K/V spans from the prompt's first row on.
+// A shared bind sizes the pass at the prompt's end. With prompt_begin it maps the K/V of the entire prompt
+// once, including a narrower final pass. Each pass still runs at its own position and with its own row count.
 interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const plan::UnifiedPlan& p,
                                              bool shared = false) {
   const auto& shape = req.shape();
@@ -241,7 +241,7 @@ interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const p
                                       : std::max<int64_t>(ctx - dec_rows, 0);
     mr.context = ctx;
   } else {
-    mr.pos_begin = shared ? pos0 + ((req.prompt_end - pos0) / rows - 1) * rows : pos0;
+    mr.pos_begin = shared ? req.prompt_end - rows : pos0;
     mr.context = shared ? std::max(ctx, req.prompt_end) : ctx;
     if (shared) mr.prompt_begin = req.prompt_begin;
   }
@@ -253,7 +253,7 @@ interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const p
 bool shares_prompt_bind(const AllocateRequest& req, const plan::UnifiedPlan& p) {
   if (p.phase != 0 || req.prompt_end <= 0) return false;
   const interfaces::ManifestRequest own = manifest_request(req, p);
-  return req.prompt_begin <= own.pos_begin && own.pos_begin + own.rows <= req.prompt_end &&
+  return own.rows > 0 && req.prompt_begin <= own.pos_begin && own.pos_begin + own.rows <= req.prompt_end &&
          req.prompt_end - req.prompt_begin > own.rows;
 }
 
@@ -341,7 +341,8 @@ size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noex
   h = mix(h, uint64_t(k.phase) | (uint64_t(k.order) << 8) | (uint64_t(k.speculation) << 16) |
                  (uint64_t(k.kv_draft) << 17) | (uint64_t(k.kv_indexed) << 18) |
                  (uint64_t(k.kv_format == kv_storage::KvFormat::fp8) << 19) |
-                 (uint64_t(k.include_lent) << 20) | (uint64_t(k.has_vmm) << 21));
+                 (uint64_t(k.include_lent) << 20) | (uint64_t(k.has_vmm) << 21) |
+                 (uint64_t(k.promote_to_decode) << 22));
   h = mix(h, uint64_t(k.kv_format));
   h = mix(h, uint64_t(uint32_t(k.rows)) | (uint64_t(uint32_t(k.pass_rows)) << 32));
   h = mix(h, uint64_t(uint32_t(k.sub_rows)) | (uint64_t(uint32_t(k.round_rows)) << 32));
@@ -356,6 +357,7 @@ size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noex
   h = mix(h, k.vmm_unmap_bits);
   h = mix(h, k.vmm_access_bits);
   h = mix(h, k.carried_prefill_bytes);
+  h = mix(h, k.prefill_arena_floor);
   h = mix(h, k.stage_ring_floor_bytes);
   h = mix(h, k.inputs_version);
   h = mix(h, k.decode_pool_hash);
@@ -396,11 +398,18 @@ PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, co
     k.vmm_access_bits = std::bit_cast<uint64_t>(req.vmm_cost->access_ms_per_granule);
   }
   k.carried_prefill_bytes = carried_prefill_bytes;
+  if (p.phase == 0 && p.shape.rows > mr.rows && p.walk_result.valid)
+    k.prefill_arena_floor =
+        (p.walk_result.stream_arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
   k.stage_ring_floor_bytes = p.phase == 0 ? p.stage_ring_floor_bytes : 0;
   k.inputs_version = inputs_version_;
   // Only prefill passes emit clobbers[] / promotions against the live decode pool layout; decode plans key by their
   // own layout_hash so returning to a previously compiled decode layout hits the cache even across invalidations.
   k.decode_pool_hash = (p.phase == 0) ? decode_pool_hash() : 0;
+  // Only the final pass can leave pulls in decode slots. A shared bind can serve it only if the last full pass
+  // on its grid reaches the prompt's end. A cut can start another grid of the same width.
+  const int64_t left = req.prompt_end - std::max<int64_t>(req.work.pos_begin, 0);
+  k.promote_to_decode = k.decode_pool_hash != 0 && (mr.prompt_begin < 0 || (mr.rows > 0 && left % mr.rows == 0));
   return k;
 }
 
@@ -1234,9 +1243,7 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
   arena_opt.include_workspace = (p.phase == 0);
   arena_opt.include_lent = ckey.include_lent;
   arena_opt.carried_prefill_bytes = carried_bytes;
-  if (p.phase == 0 && !cur_decode_layout.slots.empty()) {
-    arena_opt.decode_layout = &cur_decode_layout;
-  }
+  if (ckey.promote_to_decode) arena_opt.decode_layout = &cur_decode_layout;
   plan::StreamArenaPlan arena_plan;
   if (p.phase == 1) {
     // A decode plan streams its dense layers through the dense ring, never through pieces of an arena: its arena is
@@ -1274,7 +1281,7 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
   plan::PoolLayout active_pool_layout;
   // The decode pool's end (its ring's where it has one), or its last known slot's.
   const uint64_t prev_end = decode_slots_taken.end_bytes;
-  const uint64_t floor_aligned =
+  uint64_t floor_aligned =
       (arena_plan.arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
   const uint64_t packed = round_up(floor_aligned + packable_sum);
   // The walk prices a dense pool plus the current session's active KV spans, workspace and staging.
@@ -1325,7 +1332,15 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
     std::optional<uint64_t> arena_at;
     // The slots of weights only the decode reads (a drafter's) are taken too, though this manifest lacks them.
     if (without_slot == 0) arena_at = plan::prefill_arena_offset(decode_slots_taken, kept, floor_aligned, hard_ceil);
-    if (arena_at) arena_plan.move_to(*arena_at);
+    if (arena_at) {
+      arena_plan.move_to(*arena_at);
+    } else if (ckey.prefill_arena_floor > floor_aligned && ckey.prefill_arena_floor <= hard_ceil - packable_sum) {
+      // Start the weights above the solved arena on every pass that can afford it. A shorter pass then keeps
+      // the wider one's offsets instead of shifting every displaced weight down by the space its rows gave back.
+      // Only the slots move. The actual arena and packed size above still charge the gap as optional padding.
+      floor_aligned = ckey.prefill_arena_floor;
+      soft_ceil = std::max(soft_ceil, round_up(floor_aligned + packable_sum));
+    }
     if (!arena_at && !cur_decode_layout.slots.empty() && hard_ceil > soft_ceil) {
       // When displaced decode slots (offset < floor_aligned) plus newly promoted prefill residents exceed the
       // interior bytes freed above floor_aligned, keeping stationary slots untouched requires appending the excess
@@ -1367,7 +1382,7 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
       }
     }
     active_pool_layout = plan::build_prefill_resident_slots(
-        manifest, lreq, arena_at ? 0 : arena_plan.arena_bytes,
+        manifest, lreq, arena_at ? 0 : floor_aligned,
         cur_decode_layout.slots.empty() ? nullptr : &cur_decode_layout, soft_ceil, hard_ceil);
   }
   if (!active_pool_layout.valid) {
@@ -1384,8 +1399,7 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
   }
   compiled.flat = plan::flatten_resource_plan(
       manifest, wr, mr, 0, nullptr, &wp, &arena_plan, &active_pool_layout,
-      (p.phase == 0 && !cur_decode_layout.slots.empty()) ? &cur_decode_layout : nullptr,
-      /*emit_promotions=*/(p.phase == 0 && !cur_decode_layout.slots.empty()));
+      (p.phase == 0 && !cur_decode_layout.slots.empty()) ? &cur_decode_layout : nullptr, ckey.promote_to_decode);
   if (p.phase == 1) {
     auto pool = std::make_shared<DecodePool>();
     pool->slots.reserve(active_pool_layout.slots.size());
