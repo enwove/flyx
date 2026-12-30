@@ -2028,7 +2028,9 @@ int LayoutTimes::rounds_to_tell() const {
 
 bool LayoutTimes::holds_move(int to) const {
   if (trial_) return true;
-  if (told()) return false;
+  // Session changes run before try_out. Once this visit has been rated, let a paid trial start
+  // before another solve can reset the visit. A return home still takes priority.
+  if (told() && (to >= 0 || here_ != home_)) return false;
   for (size_t i = 0; i < layouts_.size(); ++i)
     if (int(i) != to && trial_paid(layouts_[i])) return true;
   return false;

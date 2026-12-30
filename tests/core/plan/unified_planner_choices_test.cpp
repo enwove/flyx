@@ -1468,6 +1468,10 @@ void test_graph_room_after_a_trial() {
   carried.pay(1, 10000.0, 100.0);
   std::vector<LayoutRental> rentals(2);
   check(carried.holds_move(-1), "the trial is paid");
+  carried.note({{{1, RoundKind::first}, plain_rounds(32)}});
+  carried.rated(true);
+  check(carried.holds_move(-1) && carried.try_out(1, 1.0, {}) == MoveTiming::now,
+        "a trial ready to start takes precedence over preparing layouts for another session count");
   note_layout_times(load.layouts, 0, kSolveMs, untimed, load.rounds(), &carried, &rentals);
   check(!carried.holds_move(-1), "a trial that cannot be made holds no move");
 
@@ -2005,7 +2009,7 @@ struct ByRule {
     bool holds(int move_to) const {
       bool any = false;
       for (size_t i = 0; i < paid.size(); ++i) any = any || (int(i) != move_to && is_paid(i));
-      return trial || (any && !told());
+      return trial || (any && (!told() || (move_to < 0 && here == home)));
     }
     // The rounds of a kind timed in layout `i`, each counting e times less for each 16384 timed after it in any.
     DecodedMix known(size_t i, const TimedKind& kind) const {

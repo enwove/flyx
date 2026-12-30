@@ -923,7 +923,8 @@ class LayoutTimes {
   // In a trial, the rounds until this visit has told what it can.  0: in none.
   int rounds_to_tell() const;
   // No move to layout `to` (-1: to layouts prepared anew) is made now: a trial is under way, or one of another layout
-  // is paid and waits for this visit to tell.  Moves that keep coming would else keep a trial from being made.
+  // is paid and waits for this visit to tell or for its turn before a new solve. Otherwise repeated changes
+  // in the number of sessions could keep a trial from starting.
   bool holds_move(int to) const;
   // `weighed`, a copy of this one, was weighed and nothing of it is entered (LayoutRental::keep_wait).
   void keep_wait(const LayoutTimes& weighed);
