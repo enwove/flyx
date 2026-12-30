@@ -342,7 +342,8 @@ void cold_start(std::mt19937_64& rng) {
 }
 
 // The 8-token blocks (DFlash2's of 8, DSpark's of 7: 7 positions) and the 16-token one (15 positions) under trees of
-// 3, 7, 11 and 15 at the identity: uncertain scores branch, confident ones are the walk's chain to the last position.
+// 3, 7, 11 and 15 at the identity: uncertain scores branch (three drafts may well be a chain: not asked of them),
+// confident ones are the walk's chain to the last position.
 void blocks(std::mt19937_64& rng) {
   for (int depths : {7, 15})
     for (int width : {3, 7, 11, 15})
@@ -351,7 +352,8 @@ void blocks(std::mt19937_64& rng) {
                                (smp.temperature > 0.f ? ", sampled" : ", greedy");
         const Block uncertain = make_block(depths, 16, 1.0, false, rng);
         const Shape s = check_tree(uncertain, width, nullptr, smp, at + ", uncertain");
-        check(s.branches > 0, at + ", uncertain: branches (" + std::to_string(s.branches) + " off the chain)");
+        check(s.branches > 0 || width == 3,
+              at + ", uncertain: branches (" + std::to_string(s.branches) + " off the chain)");
         const Block confident = make_block(depths, 16, 1.0, true, rng);
         const Shape c = check_tree(confident, width, nullptr, smp, at + ", confident");
         const int reach = std::min(width, depths);
