@@ -437,9 +437,11 @@ size_t expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps) 
     const bool drafter = st.drafter_expert_layer >= 0 && el.physical_layer == st.drafter_expert_layer;
     const size_t launches = drafter ? size_t(std::max(mtp_steps, 0)) : 1;
     for (int b : el.moe_blocks) {
+      const auto& moe = std::get<MoeBlock>(m->blocks[size_t(b)]);
       n.blocks += launches;
-      if (std::get<MoeBlock>(m->blocks[size_t(b)]).latent > 0) n.beside += launches;
-      if (l.handed) n.split += launches;
+      if (moe.latent > 0) n.beside += launches;
+      // A reserved mask can outlive a decode policy. Only a published mask counts toward the captured graph.
+      if (live_only ? moe.paged_cache_handed : l.handed) n.split += launches;
     }
   }
   return n;

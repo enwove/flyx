@@ -321,7 +321,13 @@ void cached() {
     cache.live_layers = 2;
     m.gather_flips.fetch_add(1);
     plan_counted(&m, &round, next, m.gather_flips.load());
+    require(graph_keep(s, false) == next + heads + split, "cached: a mask without a split still needs room for it");
+    auto& moe = std::get<MoeBlock>(m.blocks[2]);
+    moe.paged_cache_handed = handed;
+    m.gather_flips.fetch_add(1);
+    plan_counted(&m, &round, next, m.gather_flips.load());
     require(count_of(m, &round) == next && graph_keep(s, false) == next + heads, "cached: the split counted");
+    moe.paged_cache_handed = nullptr;
     forget_graphs(&m, &round);
     for (auto& l : cache.layers) l.live = false;
     cache.live_layers = 0;
