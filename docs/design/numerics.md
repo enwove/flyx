@@ -339,12 +339,13 @@ float32 scale every 256 values of K:
   `M = 2 rint(128 m / d)`, so that one integer multiplication rounds two weights (`ops::round_i8_block`): off the exact
   quotient by at most `1/2 + (|q| + 1) / 256`.
 - A block's 256 products are exact in int32; an output is the sum over K's blocks, in order, of
-  `fma(float(sum), a_scale * w_scale, y)` (`ops::linear_i8_block`).
+  `fma(float(sum), a_scale * w_scale, y)` (`ops::linear_a8` of `ops::i8_block_weights`).
 
 A weight's choice is by its type, K and the options, never by a pass's rows, and a row's bits are the same in either
 shape of tile (256 x 64; 128 x 128 where a pass's last tile of rows would be mostly empty) and beside any other rows
 (`test_i8_block`: every type against float64, both shapes, a row by itself, K of 5, 9 and 26 blocks, onto y;
-`test_i8_row_q8w`: the producers).
+`test_i8_row_q8w`: the producers). `cpu_ref` rounds so too under its option `i8_block=1` (off by default): `gguf_e2e_test`
+holds the whole tiny models of every type to it, teacher forced.
 
 Against exact inputs (`--activations exact`), 256 positions each of `bench/quality/texts`' `design_en`, `models_en`,
 `code_cpp` and `zh` (`kld --tokens 256 --ctx 16384`, `--start 1200` for Muse Glimmer, 1000 for the others; RTX 5070 Ti):

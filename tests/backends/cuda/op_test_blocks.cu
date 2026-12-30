@@ -2309,7 +2309,7 @@ void test_blocks_decode_once() {
 }
 
 // The int8 GEMM on GGML's blocks as they are stored (gemm_i8_block_tma.cu), every type it takes: against float64 on
-// operands rounded as it rounds them (ops::linear_i8_block); and one set of bits, whatever the tiles' shape, the rows
+// operands rounded as it rounds them (ops::i8_block_weights, linear_a8); and one set of bits, whatever the tiles' shape, the rows
 // beside a row, or a K whose blocks leave a tile's scales half read (5, 9 and 26 of them, four to a load).  Rows and
 // columns that end inside a tile, past which it writes nothing; onto y; blocks of zero weights and of zero inputs.
 void test_i8_block() {
@@ -2343,9 +2343,7 @@ void test_i8_block() {
       const BlockType& bt = block_type(type);
       auto file = random_blocks(bt, size_t(N) * (K / 256));
       for (const int at : bt.scales_at) std::fill_n(file.begin() + 2 * flyx_block_bytes(type) + at, 2, uint8_t(0));
-      flyx_tensor_view view{};
-      view.dtype = type, view.ndim = 2, view.shape[0] = N, view.shape[1] = K;
-      view.data = file.data(), view.nbytes = file.size();
+      const Vec rounded = ops::i8_block_weights(type, file.data(), N, K);
       BlockMat W = up_blocks(type, file, N);
       const auto run = [&](int first, int rows, bool accumulate, int shape) {
         CK(cuda_copy(dy, y0.data(), y0.size() * sizeof(float), cudaMemcpyHostToDevice));
@@ -2357,7 +2355,8 @@ void test_i8_block() {
       const std::string tag = std::string(bt.name) + " K=" + std::to_string(K) + ": ";
       const std::vector<float> tall = run(0, R, false, 256);
       Vec want(size_t(R) * N), got(want.size());
-      ops::linear_i8_block(x.data(), R, K, &view, N, want.data());
+      const flyx_tensor_view view{"w", FLYX_DT_F64, 2, {N, K}, rounded.data(), rounded.size() * sizeof(double)};
+      ops::linear_a8(x.data(), R, K, &view, N, want.data(), 256);
       bool beside = true;
       for (int r = 0; r < R; ++r)
         for (int n = 0; n < kLdy; ++n) {
@@ -2365,7 +2364,7 @@ void test_i8_block() {
           if (n < N) got[size_t(r) * N + n] = tall[at];
           else beside = beside && tall[at] == y0[at];
         }
-      expect(tag + "vs float64 linear_i8_block", got, want, 1e-6);
+      expect(tag + "vs float64", got, want, 1e-6);
       check(beside, tag + "nothing written past W's rows");
       check(run(0, R, false, 128) == tall, tag + "square tiles the same bits");
       // the rows 40 to 56 by themselves, in tiles of either shape

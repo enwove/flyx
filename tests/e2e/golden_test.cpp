@@ -43,6 +43,7 @@
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 #include "tests/common/decode_home.h"
+#include "tests/common/gpu.h"
 #include "tests/common/wide_rounds.h"
 #include "tests/e2e/shared_preamble.h"
 
@@ -3694,31 +3695,37 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
   // ("own_through_passes": false: the tiny gpt-oss, whose 8-bit inputs on the pass kernels give other bits than a
   // round's, numerics.md), or where the model the engine opened gives a weight one rounding of its inputs in passes of
   // more than 16 rows and another in rounds (FLYX_ACT_NVFP4_BF16: on sm_120a, with --activations unset, every NVFP4
-  // matrix whose K is a multiple of 128, the tiny Llama's NVFP4 copy whatever its file declares; FLYX_ACT_MXFP8_Q8).
+  // matrix whose K is a multiple of 128, the tiny Llama's NVFP4 copy whatever its file declares; FLYX_ACT_MXFP8_Q8), or
+  // where the CUDA backend's int8 block GEMM takes the passes of its k- and i-quants (option i8_block).
   const flyx_model_desc& opened = plain->model().desc();
   bool inputs_round_apart = false;
   for (int i = 0; i < opened.n_weights; ++i)
     inputs_round_apart = inputs_round_apart || opened.weights[i].activations == FLYX_ACT_NVFP4_BF16 ||
                          opened.weights[i].activations == FLYX_ACT_MXFP8_Q8;
+  if (backend == "cuda" && test::i8_block_device(plain->device()))
+    for (int i = 0; i < opened.n_weights; ++i)
+      if (const flyx_weight& w = opened.weights[i]; w.t && w.t->ndim == 2 && w.activations == FLYX_ACT_Q8)
+        inputs_round_apart = inputs_round_apart || (flyx_block_values(w.t->dtype) == 256 && w.t->shape[1] % 256 == 0);
   const bool own_through_passes = g.value("own_through_passes", true) && !inputs_round_apart;
-  // There the same pass is held with bf16 inputs (--activations bf16) to that engine's own plain decoding, so the pass
-  // kernels and the prefill MLP's epilogue stay held on every GPU.
-  const auto bf16_inputs = [&](int prefill_chunk) {
+  // There the same pass is held with a round's inputs (--activations bf16, i8_block=0) to that engine's own plain
+  // decoding, so the pass kernels and the prefill MLP's epilogue stay held on every GPU.
+  const auto round_inputs = [&](int prefill_chunk) {
     EngineOptions o = plain->options();
     o.activations = "bf16";
+    if (backend == "cuda") o.backend_options += std::string(o.backend_options.empty() ? "" : ",") + "i8_block=0";
     o.prefill_chunk = prefill_chunk;
     auto e = std::make_unique<Engine>();
     std::string why;
     if (!e->load(model, o, &why)) {
-      std::printf("load failed (--activations bf16): %s\n", why.c_str());
+      std::printf("load failed (a round's inputs in passes): %s\n", why.c_str());
       std::exit(1);
     }
     return e;
   };
-  std::unique_ptr<Engine> plain_bf16, passes64_bf16;
+  std::unique_ptr<Engine> plain_alike, passes64_alike;
   if (inputs_round_apart && g.value("own_through_passes", true)) {
-    plain_bf16 = bf16_inputs(plain->options().prefill_chunk);
-    passes64_bf16 = bf16_inputs(64);
+    plain_alike = round_inputs(plain->options().prefill_chunk);
+    passes64_alike = round_inputs(64);
   }
   // The prompt and its first N - 8 tokens in one pass of more than 16 rows, then its last 8 tokens.
   const auto through_pass = [](Engine* passes, const std::vector<int32_t>& prompt, const std::vector<int32_t>& want,
@@ -3782,11 +3789,11 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     if (own && !own_through_passes) {
       std::printf("  --   a prompt in one pass of more than 16 rows: its own tokens not held (passes round apart%s)\n",
                   inputs_round_apart ? ": its inputs" : "");
-      if (passes64_bf16) {
-        Session sb(plain_bf16.get());
+      if (passes64_alike) {
+        Session sb(plain_alike.get());
         init_checked(sb);
-        through_pass(passes64_bf16.get(), prompt, gen(sb, prompt, N).tokens,
-                     ", bf16 inputs: its own tokens with bf16 inputs after it");
+        through_pass(passes64_alike.get(), prompt, gen(sb, prompt, N).tokens,
+                     ", inputs as a round's: its own tokens so after it");
       }
     } else {
       through_pass(passes64.get(), prompt, want, ": the reference's tokens after it");

@@ -288,6 +288,13 @@ int forced_agreement(Engine& e, const std::vector<int32_t>& prompt, const std::v
   return agree;
 }
 
+// The engine's own tokens so: each picked by a prompt pass over all the tokens before it, never by a round.
+std::vector<int32_t> forced_tokens(Engine& e, const std::vector<int32_t>& prompt, int n) {
+  std::vector<int32_t> p = prompt;
+  for (int i = 0; i < n; ++i) p.push_back(tokens_of(e, p, 1)[0]);
+  return {p.begin() + std::ptrdiff_t(prompt.size()), p.end()};
+}
+
 // golden()'s sequence in one session of e, against fresh sessions of `fresh` (e itself, or plain decoding's engine
 // beside a drafter's): 48 tokens; in the same session the prompt and their first 24 give the other 24, then the prompt
 // with its last token edited gives a fresh session's tokens (the session's state rolled back, restored at a checkpoint
@@ -374,12 +381,18 @@ void packed(const std::string& dir, const std::string& backend) {
     // group: where the reference's two best tokens nearly tie the backend may pick the other one, and from there
     // the replies part (Q5_K's, IQ3_XXS's and IQ4_XS's tiny models do, once each).  So the reply is compared
     // teacher forced: given the reference's tokens so far, the backend picks the reference's next one at all but at
-    // most two of 32 places, through short prefill passes (the rounds' kernels) and long ones.
+    // most two of 32 places, through short prefill passes (the rounds' kernels) and long ones.  Where long ones round
+    // k- and i-quants and their inputs by 256 values (i8_block), the reference does too, and picks its tokens by such
+    // passes: its rounds keep the rounding of 32.
     const std::string act = std::string(kind) == "NVFP4" ? fp4_inputs_here(path, backend, kind) : "";
-    const auto want = tokens_of(*engine(path, "cpu_ref", {.activations = act}), prompt, 32);
+    const auto rounds = tokens_of(*engine(path, "cpu_ref", {.activations = act}), prompt, 32);
     for (int chunk : {16, 64}) {
-      const int agree =
-          forced_agreement(*engine(path, backend, {.prefill_chunk = chunk, .activations = act}), prompt, want);
+      const auto e = engine(path, backend, {.prefill_chunk = chunk, .activations = act});
+      const bool by_256 = chunk > 16 && act.empty() && test::i8_block_device(e->device());
+      const auto want = !by_256 ? rounds
+                                : forced_tokens(*engine(path, "cpu_ref", {.prefill_chunk = chunk, .options = "i8_block=1"}),
+                                                prompt, 32);
+      const int agree = forced_agreement(*e, prompt, want);
       check(agree >= 30, std::string(kind) + ": teacher forced, the float64 backend's tokens at " + std::to_string(agree) +
                              " of 32 places, prefill in passes of up to " + std::to_string(chunk) + " rows");
     }

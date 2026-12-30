@@ -329,8 +329,8 @@ inline void round_q8_group(const T* x, int count, int8_t* p, float& scale) {
 }
 
 template <class T>
-inline void round_q8(const T* x, int K, int8_t* p, float* d) {
-  for (int i = 0; i < K; i += 32) round_q8_group(x + i, std::min(32, K - i), p + i, d[i / 32]);
+inline void round_q8(const T* x, int K, int8_t* p, float* d, int group = 32) {
+  for (int i = 0; i < K; i += group) round_q8_group(x + i, std::min(group, K - i), p + i, d[i / group]);
 }
 
 // Round the 256 weights of a GGML k- or i-quant's block to 8-bit integers with one scale, as the int8 GEMM of a prompt

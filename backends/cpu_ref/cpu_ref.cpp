@@ -72,6 +72,9 @@ struct RefModel {
   std::unordered_set<const flyx_tensor_view*> a4;    // NVFP4 weights whose inputs are NVFP4 in those passes
   std::unordered_set<const flyx_tensor_view*> amxfp8;  // MXFP4 weights whose inputs are MXFP8 (FLYX_ACT_MXFP8)
   std::unordered_set<const flyx_tensor_view*> amxfp8_q8;  // ... MXFP8 in passes of more rows, 8 bits in rounds
+  // Option i8_block=1: k- and i-quant weights a prompt pass's int8 GEMM of the CUDA backend takes, as it rounds them
+  // (ops::i8_block_weights), their inputs then in 8 bits with a scale per 256 values.
+  std::unordered_map<const flyx_tensor_view*, const flyx_tensor_view*> i8_block;
   std::unordered_set<int> packed_lora;  // weight indices decoded from FLYX_DT_LORA_Q4_64 / FLYX_DT_LORA_Q8_64 (B^T)
   mutable std::unordered_map<int, Vec> cache;
   // A clustered head's token order (flyx_kv_shared_mtp_block token_order) as int32, by weight: checked at open.
@@ -89,6 +92,8 @@ struct RefModel {
   // Option vision_room=N (tests): the encoder holds N patches of one image, as a GPU short of memory would, so a test
   // caps an image without one (vision_room).  -1: no bound, its buffers being host memory.
   int vision_room = -1;
+  // Option i8_block=1 (tests): GGML k- and i-quants in prompt passes round as the CUDA backend's option of that name.
+  bool i8_block_passes = false;
   bool resource_plan_active = false;
   uint32_t resource_plan_phase = 0;
   uint32_t resource_plan_objects = 0;
@@ -141,10 +146,12 @@ double residual_add(const RefModel* M, int rows, double x, double y) {
 // GEMM takes together (the pass's, for a layer it runs over the whole pass).  This backend lowers no wide rounds (a
 // round has at most FLYX_MAX_ROWS rows): more rows than that are a prefill pass's.  An F32 or BF16 weight held as
 // the file has it takes its inputs as they are in every pass: FLYX_ACT_F32's meaning (open refuses it on other
-// dtypes).
+// dtypes).  GGML's k- and i-quants round with their inputs in prefill passes under the option i8_block.
 void lin(const RefModel* M, int wi, const double* x, int rows, int K, int N, double* y, int gemm_rows) {
   const flyx_tensor_view* w = M->w(wi);
-  if (M->q8.count(w)) flyx::ops::linear_a8(x, rows, K, w, N, y);
+  if (const auto i8 = M->i8_block.find(w); i8 != M->i8_block.end() && gemm_rows > FLYX_MAX_ROWS)
+    flyx::ops::linear_a8(x, rows, K, i8->second, N, y, 256);
+  else if (M->q8.count(w)) flyx::ops::linear_a8(x, rows, K, w, N, y);
   else if (M->amxfp8.count(w)) flyx::ops::linear_amxfp8(x, rows, K, w, N, y);
   else if (M->amxfp8_q8.count(w) && gemm_rows > FLYX_MAX_ROWS) flyx::ops::linear_amxfp8(x, rows, K, w, N, y);
   else if (M->amxfp8_q8.count(w)) flyx::ops::linear_a8(x, rows, K, w, N, y);
@@ -2737,7 +2744,7 @@ int probe(flyx_device_info* out) {
   return 0;
 }
 
-// Backend options, "K=V,K=V": profile=0|1, vision_room=N
+// Backend options, "K=V,K=V": profile=0|1, vision_room=N, i8_block=0|1
 bool read_options(const char* options, RefModel* m) {
   const std::string all = options ? options : "";
   for (size_t at = 0; at < all.size();) {
@@ -2747,6 +2754,8 @@ bool read_options(const char* options, RefModel* m) {
     at = end + 1;
     if (kv == "profile=1" || kv == "profile=0") {
       m->profile = kv.back() == '1';
+    } else if (kv == "i8_block=1" || kv == "i8_block=0") {
+      m->i8_block_passes = kv.back() == '1';
     } else if (kv.rfind("vision_room=", 0) == 0) {
       const std::string n = kv.substr(12);
       if (n.empty() || n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos) {
@@ -2755,7 +2764,7 @@ bool read_options(const char* options, RefModel* m) {
       }
       m->vision_room = std::stoi(n);
     } else if (!kv.empty()) {
-      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1, vision_room=N)");
+      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1, vision_room=N, i8_block=0|1)");
       return false;
     }
   }
@@ -2848,6 +2857,19 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         const flyx_block& b = desc->blocks[i];
         if (!drafting[size_t(i)]) flyx::backends::for_each_target_stack(b, stack);
       }
+    }
+    // Option i8_block: the k- and i-quants whose prompt passes the CUDA backend's int8 GEMM takes, a stack whole or not.
+    std::unordered_set<int> i8_block;
+    if (m->i8_block_passes) {
+      for (int i = 0; i < desc->n_weights; ++i)
+        if (const flyx_weight& w = desc->weights[i]; w.t && w.t->ndim == 2 && w.activations == FLYX_ACT_Q8 &&
+                                                     flyx_block_values(w.t->dtype) == 256 && w.t->shape[1] % 256 == 0)
+          i8_block.insert(i);
+      for (int i = 0; i < desc->n_blocks; ++i)
+        flyx::backends::for_each_target_stack(desc->blocks[i], [&](std::initializer_list<int> members) {
+          if (!std::all_of(members.begin(), members.end(), [&](int w) { return w < 0 || i8_block.count(w); }))
+            for (int w : members) i8_block.erase(w);
+        });
     }
     // The vision stem's matrices the CUDA backend reads as float32 (patch embedding, position table), not bf16.
     std::unordered_set<int> vision_f32;
@@ -3010,6 +3032,15 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         if (mxfp8_q8_in) m->amxfp8_q8.insert(v.get());
         if ((blocks && w.activations == FLYX_ACT_Q8) || q_q8) m->q8.insert(v.get());
         if (nvfp4 && w.activations == FLYX_ACT_NVFP4_BF16) m->a4.insert(v.get());
+      }
+      if (i8_block.count(i)) {
+        auto rounded = std::make_unique<std::vector<double>>(flyx::ops::i8_block_weights(
+            dt, static_cast<const uint8_t*>(w.t->data), int(w.t->shape[0]), int(w.t->shape[1])));
+        auto rv = std::make_unique<flyx_tensor_view>(*v);
+        rv->data = rounded->data();
+        m->i8_block[v.get()] = rv.get();
+        m->owned.push_back(std::move(rounded));
+        m->owned_views.push_back(std::move(rv));
       }
       m->owned.push_back(std::move(data));
       m->owned_views.push_back(std::move(v));
