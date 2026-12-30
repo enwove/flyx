@@ -885,8 +885,8 @@ inline constexpr double kTrialReplies = 2.0;
 // Prices can rank two layouts wrongly, so none is ruled out for good: what is not known of a layout counts as a small
 // loss against it (kUntriedLead), and once that has paid for a trial (the move there, kColdRounds and kFirstTimesRounds
 // rounds, the move back) decoding enters it, whatever it is rated at and before any other move.  Each visit that timed
-// as many leaves less to know, so the n-th trial takes n * n times as long to pay: the trials of a load cost an ever
-// smaller share of it, and the wait for the next one grows slower than the load.
+// as many leaves less to know. The n-th trial earns credit at 1/n² of the initial rate and competes for the
+// same credit as every other candidate.
 class LayoutTimes {
  public:
   // What is known of a layout, which layouts prepared anew for the same class take over.
@@ -1119,6 +1119,7 @@ struct DecodeWeighing {
   RoundsTimed timed;     // of it, the rounds timed
   MixByKind recent;      // what the layouts are rated for: about the last kTimesRounds rounds, `mix` among them
   double ahead = 0.0;    // tokens_ahead
+  double reply_tokens = 0.0;  // a whole reply: learning a layout can take more than the current one's remainder
   int together = 0;      // the sessions that decoded together over about the last kSessionsRounds (0: none measured)
   MoveWaiters who = {};  // who a move made now holds up
 };

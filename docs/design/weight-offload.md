@@ -410,8 +410,9 @@ The planner sets aside 3% of timed decoding outside trials to learn about other 
 the same time. Starting one spends the credit for all of them, including layouts absent at the current session
 count. A trial pays for the moves there and back and the time lost over 64 rounds or two replies, whichever gives
 more tokens. Installing each set of prices resets what the chooser learned. For each direction the planner also
-reserves the cost of repeating recent speculative work for up to 32 rounds or the tokens ahead, whichever ends
-first. It caps that reserve at the price of decoding the same text using the layout's best available choices.
+reserves the cost of repeating recent speculative work for up to 32 rounds or one average reply, whichever ends
+first. A trial can span requests, so a short remaining token budget does not reduce its price. The reserve is
+capped at the price of decoding the same text using the layout's best available choices.
 Only the original layout gets credit for the return move. Comparing an untried layout's
 raw price with the time taken here would make the trial look free apart from the moves when both prices are optimistic.
 Instead the planner takes the relative slowdown from the two rates. For a layout with no timings it applies that

@@ -1502,11 +1502,27 @@ void test_first_trial_cost() {
 }
 
 void test_trial_budget() {
+  // A prompt that only scores, or a reply that is almost over, still leaves the next reply to finish the trial.
+  const auto first_trial = [](int remaining) {
+    const Load pair;
+    Home home{pair};
+    UnifiedPlanner planner;
+    planner.take_decode_layouts(pair.layouts, pair.rounds(), kSolveMs);
+    for (int n = 1; n <= 1000; ++n) {
+      feed(planner, timed_in(pair.layouts[0], {.tokens = 128, .round_tokens = 128, .rounds = {0, 32}}));
+      const auto c = home.weigh(planner, remaining);
+      if (c.moved()) return c.drafters->trial ? n : -1;
+    }
+    return -1;
+  };
+  const int full = first_trial(128);
+  check(full > 0 && first_trial(0) == full && first_trial(1) == full,
+        "a short request cannot buy a cheaper trial for the same history");
+
   const Load load = load_of_each_kind();
   const auto rounds = load.rounds(6.0);
   const DecodedMix chat{.tokens = 192, .round_tokens = 192, .ms = 32 * 135.1, .rounds = {0.0, 32.0}};
-  DecodeWeighing w{.mix = {chat}, .recent = {chat}};
-  w.ahead = chat.tokens;
+  DecodeWeighing w{.mix = {chat}, .recent = {chat}, .reply_tokens = chat.tokens};
   w.timed[{1, RoundKind::later}] = chat;
   LayoutTimes times = nothing_timed(3, 0);
   std::vector<LayoutRental> rentals(3);
@@ -2214,14 +2230,14 @@ void noted_by_rule(const std::vector<PreparedLayout>& layouts, double solve_ms, 
     const int sessions = layouts[i].round.sessions;
     const double ms = (ByRule::at_prices(work.rounds, price.ms) + ByRule::at_prices(work.stopped, price.stop_ms) +
                        ByRule::at_prices(work.lookup_rounds, price.lookup_ms)) / sessions;
-    const double n = std::min(32.0, w.ahead * ByRule::count(recent) / recent.tokens);
+    const double n = w.reply_tokens > 0 ? std::min(32.0, w.reply_tokens * ByRule::count(recent) / recent.tokens) : 32.0;
     return n * std::min(ms, ByRule::rounds_ms(r, price, recent, sessions)) / ByRule::count(recent);
   };
   for (size_t i = 0; i < layouts.size(); ++i) {
     if (i == here) continue;
     if (!(timed_ms > 0.0)) continue;
     // There and back, and 64 rounds or two replies, both layouts at the rates used to rank them.
-    const double tokens = std::max(2.0 * w.ahead, 64.0 * recent.tokens / ByRule::count(recent));
+    const double tokens = std::max(2.0 * w.reply_tokens, 64.0 * recent.tokens / ByRule::count(recent));
     double here_ms = tokens / rates[here];
     if (times->notes[i].empty())
       here_ms = std::min(here_ms, tokens / ByRule::rate(r, layouts[here].together, recent, layouts[here].round.sessions));
@@ -2306,6 +2322,7 @@ void test_weighings_by_the_rule() {
     std::vector<double> lost(layouts.size(), 0.0);
     // Again on what else was decoded, so that the later ones go by losses, times and trials.
     DecodeWeighing then = w;
+    then.reply_tokens = w.ahead;
     for (int step = 0; step < 12; ++step) {
       note_layout_times(layouts, here, solve_ms, then, r, &times, &rentals);
       noted_by_rule(layouts, solve_ms, then, r, &times_by_rule, &lost);
@@ -2443,7 +2460,8 @@ void test_planner_by_the_rule() {
       }
       ++weighings;
       DecodeWeighing w{.mix = std::exchange(decoded, {}), .timed = std::exchange(timed, {})};
-      w.ahead = std::min(generation_tokens / generations, std::max(budget, 0) * 1.0);
+      w.reply_tokens = generation_tokens / generations;
+      w.ahead = std::min(w.reply_tokens, std::max(budget, 0) * 1.0);
       // A round counts e times less for each 16384 decoded since, for the sessions for each 256.
       const double rounds = ByRule::count(whole_mix(w.mix)), share = std::exp(-rounds / 256.0);
       for (size_t k = 0; k < 2; ++k) recent[k].keep(std::exp(-rounds / 16384.0)), recent[k].add(w.mix[k]);
@@ -2454,6 +2472,7 @@ void test_planner_by_the_rule() {
       ms = session_ms = 0.0;
       asked += requests;
       wrong += !near(c.weighing.ahead, w.ahead, 1e-12);
+      wrong += !near(c.weighing.reply_tokens, w.reply_tokens, 1e-12);
       w.ahead = c.weighing.ahead;
       const bool was_tried = times.trial;
       noted_by_rule(layouts, kSolveMs, w, r, &times, &lost);

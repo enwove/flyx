@@ -2046,9 +2046,10 @@ double layout_rounds_ms(const PreparedLayout& l, const LayoutRounds& rounds, con
 // Installing new prices resets the chooser. Reserve one cold window of speculative work on each installation,
 // including the return. A plain round has no speculative work at risk. Never reserve more than the whole mix
 // would cost at this layout's rate: a tree whose price is out of reach must not rule out a visit forever.
-double cold_speculation_ms(const PreparedLayout& l, const LayoutRounds& rounds, const DecodedMix& mix, double ahead) {
+double cold_speculation_ms(const PreparedLayout& l, const LayoutRounds& rounds, const DecodedMix& mix,
+                           double reply_tokens) {
   const double count = round_count(mix);
-  if (!(count > 0.0 && mix.tokens > 0.0 && ahead > 0.0)) return 0.0;
+  if (!(count > 0.0 && mix.tokens > 0.0)) return 0.0;
   const auto& prices = l.together;
   const auto drafted = [&](const std::vector<double>& uses, const std::vector<double>& ms) {
     double cost = 0.0;
@@ -2058,7 +2059,7 @@ double cold_speculation_ms(const PreparedLayout& l, const LayoutRounds& rounds, 
   };
   const double speculative = lookup_rounds_ms(mix, prices, l.round.sessions) +
                              drafted(mix.rounds, prices.ms) + drafted(mix.stopped, prices.stop_ms);
-  const double share = std::min(kColdRounds / count, ahead / mix.tokens);
+  const double share = reply_tokens > 0.0 ? std::min(kColdRounds / count, reply_tokens / mix.tokens) : kColdRounds / count;
   return share * std::min(speculative, layout_rounds_ms(l, rounds, mix));
 }
 // How many times its prices a layout's rounds took.
@@ -2169,11 +2170,12 @@ void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, dou
   // a change in the number of sessions.
   const auto& home = layouts[size_t(times->home())].graphs;
   const bool paying = !tried && timed_ms > 0.0 && rates[size_t(here)] > 0.0;
-  const double cold = paying ? cold_speculation_ms(in, rounds, recent, w.ahead) : 0.0;
+  // The trial runs across requests, even when this request ends before its first cold round.
+  const double cold = paying ? cold_speculation_ms(in, rounds, recent, w.reply_tokens) : 0.0;
   double tried_tokens = 0.0, untried_scale = 1.0;
   if (paying) {
     tried_tokens =
-        std::max(kTrialReplies * w.ahead, recent.tokens * (kColdRounds + kFirstTimesRounds) / round_count(recent));
+        std::max(kTrialReplies * w.reply_tokens, recent.tokens * (kColdRounds + kFirstTimesRounds) / round_count(recent));
     // An untried layout's relative loss is uncertain. Apply it to at most the priced time here:
     // a slow layout must not make it prohibitively expensive to find a faster one.
     const double priced = layout_rate(rounds, in.together, recent, in.round.sessions);
@@ -2191,7 +2193,7 @@ void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, dou
     const double loss = std::max(0.0, 1.0 / rates[i] - 1.0 / rates[size_t(here)]);
     const double scale = times->known(int(i)).times.empty() ? untried_scale : 1.0;
     const double moves = in.move_ms[i] + layouts[i].move_ms[size_t(here)] + 2.0 * solve_ms;
-    const double relearn = cold + cold_speculation_ms(layouts[i], rounds, recent, w.ahead);
+    const double relearn = cold + cold_speculation_ms(layouts[i], rounds, recent, w.reply_tokens);
     times->pay(int(i), timed_ms, moves + tried_tokens * loss * scale + relearn);
   }
 }
@@ -2422,6 +2424,7 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
     if (!c.weighed()) return c;  // nothing decoded since the last weighing
     const ReplyEstimates replies = plan::reply_estimates(measured_);
     w.ahead = tokens_ahead(replies, home.budget);
+    w.reply_tokens = replies.reply_tokens;
     w.who = move_waiters(replies, home.objective, home.first_output_shown, home.given, w.ahead,
                          home.beside);
     concurrency = measured_.concurrency;

@@ -482,7 +482,7 @@ struct Replies {
   }
   // `n` rounds of a reply that has read `read`, weighed.
   LayoutChoice part(double read, double n, double ahead, double took) {
-    DecodeWeighing w{.ahead = ahead, .together = 1};
+    DecodeWeighing w{.ahead = ahead, .reply_tokens = ahead, .together = 1};
     const auto add = [&](RoundKind kind, double rounds) {
       if (!(rounds > 0.0)) return;
       const double left_out = std::min(untimed, rounds), timed = rounds - left_out;
