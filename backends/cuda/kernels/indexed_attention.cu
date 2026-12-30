@@ -2602,37 +2602,36 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
   const int loader_tid = (SPLIT_WARPS == 2) ? lane : int(threadIdx.x);
   const int loader_n = (SPLIT_WARPS == 2) ? 32 : int(blockDim.x);
 
-  auto resolve_tile_slots = [&](int tile, int (&slots)[KT]) {
-    // Lane 0..15 compute the 16 cells of this tile (resolve_qsa_cell: -1 - cell for far's) and broadcast via
-    // shuffle (0 smem).
-    const int k_me = tile * KT + (lane & 15);
+  // Lanes 0..15 each keep one cell for both K and V. A masked key keeps slot zero.
+  static_assert(HD == 32 || HD % 64 == 0, "a tile's chunk shuffles use whole warps");
+  auto resolve_tile_slot = [&](int tile) {
+    const int k_me = tile * KT + lane;
     int my_s = 0;
     if (lane < KT && k_me < count)
       my_s = resolve_qsa_cell<false>(ix, selected, group_to_slot, kv, local_r, r, base, store_lo, store_len, groups,
                                      complete, k_me, nullptr);
-#pragma unroll
-    for (int j = 0; j < KT; ++j) slots[j] = __shfl_sync(0xffffffffu, my_s, j);
+    return my_s;
   };
 
   // This pass's K or V cells (kv's, far's) and their FP8/NVFP4 row scales.
   auto kv_bytes = [&](bool is_v, bool near) {
     return static_cast<const uint8_t*>(is_v ? (near ? kv.v : far.v) : (near ? kv.k : far.k));
   };
-  auto issue_load_kv = [&](int tile, bool is_v, int dst_buf) {
-    int slots[KT];
-    resolve_tile_slots(tile, slots);
+  auto issue_load_kv = [&](int tile, int slot, bool is_v, int dst_buf) {
+    // The loader stride is a whole number of warps. With at least two chunks per key the 16 keys
+    // fill whole warps too. Single-chunk and per-key scale reads already have the cell in their lane.
     if constexpr (FP8) {
       constexpr int chunks_per_key = HD / 16;
       for (int i = loader_tid; i < KT * chunks_per_key; i += loader_n) {
         const int j = i / chunks_per_key, c = (i % chunks_per_key) * 16;
         const bool ok = tile * KT + j < count;
-        const int s = ok ? slots[j] : 0;
+        const int s = __shfl_sync(0xffffffffu, slot, j);
         const size_t at = (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + c;
         cp_async16(&Rb_fp8[dst_buf][j][c], kv_bytes(is_v, s >= 0) + at, ok);
       }
       if (loader_tid < KT) {
         const bool ok = tile * KT + loader_tid < count;
-        const int s = ok ? slots[loader_tid] : 0;
+        const int s = slot;
         const float* scales = s >= 0 ? (is_v ? kv.vs : kv.ks) : (is_v ? far.vs : far.ks);
         cp_async4(&Sc[dst_buf][loader_tid], scales + size_t(s >= 0 ? s : -1 - s) * nkv + kvh, ok);
       }
@@ -2643,14 +2642,14 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
       for (int i = loader_tid; i < KT * chunks_per_key; i += loader_n) {
         const int j = i / chunks_per_key, c = (i % chunks_per_key) * 16;
         const bool ok = tile * KT + j < count;
-        const int s = ok ? slots[j] : 0;
+        const int s = chunks_per_key == 1 ? slot : __shfl_sync(0xffffffffu, slot, j);
         const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
         cp_async16(&Rb_nv[dst_buf][j][c], rowp + size_t(kvh) * (HD / 2) + c, ok);
       }
       if constexpr (HD == 256) {
         if (loader_tid < KT) {
           const bool ok = tile * KT + loader_tid < count;
-          const int s = ok ? slots[loader_tid] : 0;
+          const int s = slot;
           const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
           cp_async16(&Rbs[dst_buf][loader_tid][0], rowp + code_bytes + size_t(kvh) * 16, ok);
         }
@@ -2658,21 +2657,21 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
         for (int i = loader_tid; i < KT * 2; i += loader_n) {
           const int j = i >> 1, w = i & 1;
           const bool ok = tile * KT + j < count;
-          const int s = ok ? slots[j] : 0;
+          const int s = __shfl_sync(0xffffffffu, slot, j);
           const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
           cp_async4(&Rbs[dst_buf][j][w * 4], rowp + code_bytes + size_t(kvh) * 8 + w * 4, ok);
         }
       } else if constexpr (HD == 64) {
         if (loader_tid < KT) {
           const bool ok = tile * KT + loader_tid < count;
-          const int s = ok ? slots[loader_tid] : 0;
+          const int s = slot;
           const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
           cp_async4(&Rbs[dst_buf][loader_tid][0], rowp + code_bytes + size_t(kvh) * 4, ok);
         }
       } else {  // HD == 32: 2 scale bytes per key; odd kvh starts at 2 mod 4, align down within align16 row
         if (loader_tid < KT) {
           const bool ok = tile * KT + loader_tid < count;
-          const int s = ok ? slots[loader_tid] : 0;
+          const int s = slot;
           const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
           const size_t off = size_t(kvh) * 2;
           cp_async4(&Rbs[dst_buf][loader_tid][0], rowp + code_bytes + (off & ~size_t(3)), ok);
@@ -2680,7 +2679,7 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
       }
       if (loader_tid < KT) {
         const bool ok = tile * KT + loader_tid < count;
-        const int s = ok ? slots[loader_tid] : 0;
+        const int s = slot;
         const float* scales = s >= 0 ? (is_v ? kv.vs : kv.ks) : (is_v ? far.vs : far.ks);
         cp_async4(&Sc[dst_buf][loader_tid], scales + size_t(s >= 0 ? s : -1 - s) * nkv + kvh, ok);
       }
@@ -2690,7 +2689,7 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
       for (int i = loader_tid; i < KT * chunks_per_key; i += loader_n) {
         const int j = i / chunks_per_key, c = (i % chunks_per_key) * 8;
         const bool ok = tile * KT + j < count;
-        const int s = ok ? slots[j] : 0;
+        const int s = __shfl_sync(0xffffffffu, slot, j);
         const size_t at = (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + c;
         cp_async16(&dst[j][c], reinterpret_cast<const kv16*>(kv_bytes(is_v, s >= 0)) + at, ok);
       }
@@ -2742,10 +2741,11 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
   const int tile_step = (SPLIT_WARPS == 2) ? 2 : 1;
 
   if (tile_start < n_tiles) {
-    issue_load_kv(tile_start, false, 0);  // prefetch K of first tile into buf 0
+    int slot = resolve_tile_slot(tile_start);
+    issue_load_kv(tile_start, slot, false, 0);  // prefetch K of first tile into buf 0
     for (int tile = tile_start; tile < n_tiles; tile += tile_step) {
       // Prefetch V of current tile into buf 1 while waiting for K in buf 0.
-      issue_load_kv(tile, true, 1);
+      issue_load_kv(tile, slot, true, 1);
       cp_async_wait<1>();
       sync_loader();
       if constexpr (SCALED) {
@@ -2774,7 +2774,8 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
       sync_loader();  // ensure K reads from Tile0 / Rb[0] finished before overwriting buf 0
       const int next_tile = tile + tile_step;
       if (next_tile < n_tiles) {
-        issue_load_kv(next_tile, false, 0);
+        slot = resolve_tile_slot(next_tile);
+        issue_load_kv(next_tile, slot, false, 0);
         cp_async_wait<1>();
       } else {
         cp_async_wait<0>();
