@@ -5816,8 +5816,8 @@ bool MoeRun::mmq_gate_up_q8(const Slice& x, Activations& a, const ExpertGroupTab
 }
 
 // Where a pass's gate|up GEMM on MXFP4 experts with MXFP8 or 8-bit inputs (gateless ones: FLYX_ACT_Q8's, in MXFP8 where
-// the scratch has mxfp8_passes) stages its activations for the down GEMM (moe_act; values and scales under a third of
-// it), else null: both GEMMs' experts so and in one of the two formats, else each GEMM stages its own, the same bits.
+// the scratch has mxfp8_passes) stages its activations for the down GEMM (values and scales in moe_act). Both
+// projections must use the same format, else each GEMM stages its own inputs with the same bits.
 // Gateless experts' by the rule moe_gu was sized by.
 uint8_t* MoeRun::act8_pass(const Slice& x) const {
   const auto mxfp8 = [](const ExpertMat& w) { return w.blk.mxfp8 || w.blk.mxfp8_q8; };

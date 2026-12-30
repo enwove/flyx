@@ -637,7 +637,8 @@ struct RowBufs {
   float* moe_guess = nullptr;  // rounds: the experts' scores moe_prefetch guesses from (n_experts floats), then
                               // the rows' mixed residual, the first of which moe_guess_scores reads (hidden floats
                               // a row, up to FLYX_MAX_ROWS rows)
-  // moe_act: the activations in float32, or in bf16 where a fused round's gate|up GEMM writes the down GEMM's input
+  // moe_act: float32 activations or staged inputs for down (bf16, Q8 or MXFP8). A pass reserves the space
+  // op_sizing::moe_activation_bytes gives them, including the float32 tail of a staged pass.
   // moe_gu: the pairs' raw gate|up rows, then the experts' output rows (MoeScratch::down_buf); moe_gu_floats its size
   // (op_sizing::moe_pair_floats), against which moe_layer checks what it is about to write
   float *moe_w = nullptr, *moe_gu = nullptr, *moe_act = nullptr;
