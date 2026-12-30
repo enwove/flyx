@@ -75,15 +75,10 @@ double RoundCosts::fit(const Line& l, double x, double scale) {
   return f.a + f.b * l.reach + scale * (prior_growth(l, x) - prior_growth(l, l.reach));
 }
 
-// A wider round of a drafter's chain verifies more drafts than the next narrower one, and a tree more rows than its
-// drafter's widest chain no wider than its trunk, its tree drafted beside: it costs no less, and at least what the load
-// timed between the two more.  An adaptive round that stopped early teaches the narrower round only;
-// without this a wider one kept its short context's cost and was chosen at a long context where neither pays.
-// The narrower round's price against its load's line says how far the load's start is off on this machine: below it
-// (scale = its price / its load's line, the narrower's own narrower's scale carried along the chain), the wider
-// round's line is held to its load's scaled by as much and its floor is the narrower's price plus the load's
-// difference scaled alike (a read wider round: the narrower's price alone, its own reads say the rest); at or above it
-// (a long context's knee), the wider round's floor is the narrower's price plus the load's whole difference.
+// A wider chain costs at least as much as the next narrower one, a tree at least as much as its trunk's
+// chain. An adaptive round stopped early teaches only the narrower width. Carry its price to the wider
+// one so the latter cannot stay cheap where neither pays. If the narrower round beats its prior, scale
+// the wider prior and the gap alike until the wider round's own readings tell us what it costs.
 double RoundCosts::priced(size_t round, double x) const {
   const Line& l = lines_[round];
   if (l.narrower < 0) return l.a0 > 0 ? fit(l, x) : untimed_;
@@ -93,7 +88,10 @@ double RoundCosts::priced(size_t round, double x) const {
   const bool faster = rn > 0 && pn <= rn;
   const double scale = faster ? pn / rn : 1.0;
   const double gap = rn > 0 ? std::max(0.0, prior(l, x) - rn) : std::max(0.0, l.a0 - n.a0);
-  const double floor_c = faster ? (l.s1 >= 1.0 ? pn : pn + scale * gap) : pn + gap;
+  // The priors can cover different contexts. Growth retained by the wider round alone already
+  // enters its own fit. Adding it to the narrower round's measured growth would count it twice.
+  const double load_gap = std::max(0.0, l.a0 - n.a0 + (l.load_slope - n.load_slope) * x);
+  const double floor_c = faster ? (l.s1 >= 1.0 ? pn : pn + scale * gap) : pn + std::min(gap, load_gap);
   return std::max(l.a0 > 0 ? fit(l, x, scale) : untimed_, floor_c);
 }
 
@@ -113,7 +111,6 @@ void RoundCosts::observe(size_t round, int context, double ms) {
   Line& l = lines_[round];
   if (!(l.a0 > 0)) l.a0 = ms;
   const double x = x_of(context), said = priced(round, x), y = std::clamp(ms, said / kClip, said * kClip);
-  l.prior_reach *= kKeep;
   l.reach = std::max(x, kKeep * l.reach);
   l.s1 = kKeep * l.s1 + 1;
   l.sx = kKeep * l.sx + x;
@@ -125,9 +122,11 @@ void RoundCosts::observe(size_t round, int context, double ms) {
 void RoundCosts::layout_changed() {
   std::lock_guard<std::mutex> lock(mu_);
   for (Line& l : lines_) {
-    // Keep the slope with the longer remaining span. A few short rounds between publishes neither
-    // erase growth measured at a long context nor extend their own slope to that context.
-    if (l.reach > 0 && l.reach >= l.prior_reach) {
+    // After eliminating the intercept in fit_line, this is the readings' weight against kSlopeRounds.
+    // Keep an older, longer prior through a few short readings, but let a well measured slope replace
+    // it even at a shorter context (a tree timed at 12K after a previous reply at 32K).
+    const double weight = l.sxx - l.sx * l.sx / (kPriorRounds + l.s1);
+    if (l.reach > 0 && (l.reach >= l.prior_reach || weight >= kSlopeRounds)) {
       l.b0 = fit_line(l).b;
       l.prior_reach = l.reach;
     }

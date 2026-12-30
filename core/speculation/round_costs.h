@@ -11,17 +11,18 @@
 namespace flyx {
 
 // The costs the speculation controller chooses by, one engine's, its sessions' rounds teaching them (any thread).
-// The load's timings start them (spec::time_rounds at a short context; some drafters' rounds again at a longer one),
-// but a round's cost moves with the context: its attention reads more K/V, past the GPU's part over the bus, past
-// auto's switch through a 2-bit copy, and more of it the more rows a round verifies. For each kind of round fit
-// a + b*x to the times a session reads alone (Generation::round), x = max(0, context - at) / 1000. The load's
-// cost at `at` counts as kPriorRounds readings there, the prior slope as kSlopeRounds readings of the slope.
+// The load estimates them at a short context. As the context grows, attention reads more K/V, past the GPU's
+// part over the bus, past auto's switch through a 2-bit copy, and more of it the more rows a round verifies.
+// For each kind of round fit a + b*x to the times a session reads alone (Generation::round), with
+// x = max(0, context - at) / 1000. The load's cost at `at` counts as kPriorRounds readings there,
+// the prior slope as kSlopeRounds readings of the slope.
 // A reading is clipped to within kClip times the current price so a stall moves it little.
 //
 // Apply the fit only through the longest recent context of this round. Beyond that, keep the price there
 // and add the prior's growth: the slope carried across a layout change up to its own reach, then the load's
-// original slope (zero if untimed). Each new reading discounts both reaches and the older readings by kKeep,
-// so a long prompt forgotten by the fit cannot extend a slope learned from short replies.
+// original slope (zero if untimed). Each new reading discounts the current fit's reach and older readings
+// by kKeep. The prior stays fixed between layout changes so the price gap between widths does not drift
+// when one runs more often than the other.
 //
 // A wider round of a drafter's chain is priced at no less than the next narrower one (reset's `narrower`;
 // an adaptive round that stops early teaches the narrower one only), and a tree at no
@@ -58,7 +59,7 @@ class RoundCosts final : public RoundCostModel {
   void observe(size_t round, int context, double ms);
   // A mid-decode layout change (an expert rebalance, a decode bucket's publish) moved what every round costs: the
   // observations are forgotten (learned() false: the controller reads the rounds again, a stale sample locks out no
-  // width). Keep the slope with the longer remaining reach as the next prior, the cost at `at` still the load's.
+  // width). Keep the measured growth unless a shorter fit still owes most of its slope to the prior.
   void layout_changed();
 
  private:

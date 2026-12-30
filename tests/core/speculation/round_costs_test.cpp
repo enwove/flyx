@@ -43,8 +43,8 @@ void learned_at_the_context() {
 }
 
 // #783: the load underpriced the drafted round. Two short replies teach its cost, then the next reply
-// starts far beyond the contexts the clock has seen. The first launch tries the drafter regardless of cost.
-void short_replies_before_a_long_prompt() {
+// starts far beyond the contexts the clock has seen. Only a fresh controller owes the drafter a first try.
+void short_replies_before_a_long_prompt(bool publish) {
   const std::vector<int> widths = {0, 7}, drafters = {-1, 0};
   const std::vector<double> load = {10.9, 12.7};
   RoundCosts costs;
@@ -52,8 +52,9 @@ void short_replies_before_a_long_prompt() {
   SharedTokens tokens;
   tokens.resize(widths.size());
   SpecController spec;
+  spec.reset(&widths, &drafters, &load, nullptr, nullptr, 64, &tokens, &costs);
   for (int reply = 0; reply < 2; ++reply) {
-    spec.reset(&widths, &drafters, &load, nullptr, nullptr, 64, &tokens, &costs);
+    spec.clear_in_flight();
     for (int k = 0; k < 100; ++k) {
       const int ctx = 168 + 5 * k;
       spec.commit(1, ctx);
@@ -61,20 +62,30 @@ void short_replies_before_a_long_prompt() {
       if (k) costs.observe(1, ctx, 18.3);
     }
   }
-  spec.reset(&widths, &drafters, &load, nullptr, nullptr, 64, &tokens, &costs);
   constexpr int start = 15633;
+  spec.clear_in_flight();
+  check(spec.preview(start) == 1, "the same session drafts from the start of a long reply");
+  if (publish) spec.reset(&widths, &drafters, &load, nullptr, nullptr, 64, &tokens, &costs);
   spec.commit(1, start);
   spec.observe(1, 4);
   check(near(costs.cost(1, start), 18.3, 0.1), "short replies correct the load's price at 16K (" +
                                                   ms(costs.cost(1, start)) + ")");
   check(spec.preview(start + 5) == 1, "after short replies the drafter still wins beyond its first try at 16K (" +
                                         ms(costs.cost(1, start)) + ")");
-  costs.layout_changed();
-  check(spec.preview(start + 5) == 1, "a layout change does not turn short timings into a long-context penalty (" +
-                                        ms(costs.cost(1, start)) + ")");
+  if (publish) {
+    costs.layout_changed();
+    check(spec.preview(start + 5) == 1, "a layout change does not turn short timings into a long-context penalty (" +
+                                          ms(costs.cost(1, start)) + ")");
+  }
   costs.observe(1, start, 18.8);
-  check(near(costs.cost(1, start), 18.8, 0.05), "the first long timing sets the price there (" +
-                                                   ms(costs.cost(1, start)) + ")");
+  if (publish)
+    check(near(costs.cost(1, start), 18.8, 0.05), "the first long timing sets the price after a publish (" +
+                                                     ms(costs.cost(1, start)) + ")");
+  else
+    check(near(costs.cost(1, start), 18.8, 0.1), "the first long timing with the short history still in the fit (" +
+                                                    ms(costs.cost(1, start)) + ")");
+  spec.clear_in_flight();
+  check(spec.preview(23378) == 1, "the drafter still wins at the next longer prompt");
 }
 
 // The load timed growth too. Outside the contexts the sessions have read, keep that growth and the
@@ -102,6 +113,33 @@ void beyond_the_contexts_read() {
   c.layout_changed();
   check(before > 8.0 && near(middle(), before, 1e-9),
         "  short timings and a second publish still keep the earlier growth at 10K (" + ms(middle()) + ")");
+}
+
+// Reading one width more often than another cannot change the difference between their priors.
+void widths_read_at_different_rates() {
+  RoundCosts c;
+  const std::vector<int> narrower = {-1, 0};
+  c.reset({10.0, 11.0}, nullptr, 64, &narrower);
+  for (int i = 0; i < 10; ++i) {
+    c.observe(0, 16064, 20.0);
+    c.observe(1, 16064, 21.0);
+  }
+  c.layout_changed();
+  for (int i = 0; i < 100; ++i) c.observe(0, 16064, 20.0);
+  check(near(c.cost(1, 16064), 21.0, 0.01), "the wider chain counts context growth once (" +
+                                                 ms(c.cost(1, 16064)) + ")");
+  c.observe(1, 16064, 21.0);
+  check(near(c.cost(1, 16064), 21.0, 0.01), "  also after the first wider reading (" + ms(c.cost(1, 16064)) + ")");
+
+  // Only the narrower width ran in the next layout, at 4K on the same cost curve. Its shorter
+  // retained range must not turn the wider width's 4K-to-16K growth into a surcharge.
+  c.layout_changed();
+  for (int i = 0; i < 8; ++i) c.observe(0, 4064, 12.5);
+  c.layout_changed();
+  c.observe(0, 16064, 20.0);
+  c.observe(1, 16064, 21.0);
+  check(near(c.cost(1, 16064), 21.0, 0.01), "  also across layouts with different ranges (" +
+                                                 ms(c.cost(1, 16064)) + ")");
 }
 
 // A long reading that has faded from the fit cannot keep extending a new short slope, even through
@@ -399,11 +437,18 @@ void a_tree_costs_no_less_than_its_chain() {
 // capture), tell no cost (Generation::read).  The tree gives way to the chain after its first readings and stays out
 // across the layout changes but for its probes (kTreeProbe), the throughput the chain's; at a short context, where it
 // costs what the load timed, the tree drafts again.
-void a_slow_tree_gives_way() {
+void a_slow_tree_gives_way(bool longer_history) {
   const std::vector<int> widths = {0, 7, 15}, drafters = {-1, 0, 0}, trunks = {0, 0, 7}, narrower = {-1, -1, 1};
   const std::vector<double> load = {20.0, 30.0, 33.0}, took = {25.0, 40.0, 62.0};
   RoundCosts costs;
   costs.reset(load, nullptr, 64, &narrower);
+  if (longer_history) {
+    // An earlier layout measured the same prices much farther out. The tree's 12K readings still
+    // need to carry across publishes, even while the older slope covers a longer range.
+    costs.observe(1, 32768, took[1]);
+    costs.observe(2, 32768, took[2]);
+    costs.layout_changed();
+  }
   SpecController spec;
   spec.reset(&widths, &drafters, &load, &trunks, nullptr, 0, nullptr, &costs);
   int ctx = 12000, trees = 0, trees_late = 0;
@@ -457,8 +502,10 @@ int main() {
   flyx::test::print_passes = true;
   the_load_first();
   learned_at_the_context();
-  short_replies_before_a_long_prompt();
+  short_replies_before_a_long_prompt(false);
+  short_replies_before_a_long_prompt(true);
   beyond_the_contexts_read();
+  widths_read_at_different_rates();
   an_old_long_reading_fades();
   a_stall_moves_it_little();
   the_controller_follows();
@@ -472,6 +519,7 @@ int main() {
   wider_probe_backs_off_while_unlearned();
   a_layout_change_keeps_the_context_growth();
   a_tree_costs_no_less_than_its_chain();
-  a_slow_tree_gives_way();
+  a_slow_tree_gives_way(false);
+  a_slow_tree_gives_way(true);
   return flyx::test::finish("round_costs_test");
 }
