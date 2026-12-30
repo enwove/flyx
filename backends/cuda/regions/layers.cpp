@@ -230,22 +230,25 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
   return na;
 }
 
+enum class Relu2Rows { f32, split, i8_row };
+
 // A squared-ReLU MLP (gateless: w_gu holds up alone): x += down(relu2(up(norm(x)))); a body's
 // x = down(relu2(up(x))), written, not added; beside experts down's rows into branch (x read alone, a body's too), not
-// added.  Fused: the norm's rows staged for the up GEMM (norm_staged: by the block before; a body's x_staged: x staged
-// by the MIX before), swiglu_split's RELU2 rows for the down GEMM (a body's where can_stage_lin takes them, as its
+// added.  Fused: the norm's rows staged for the up GEMM (norm_staged: by the block before; a body's x: the MIX
+// or READ before), swiglu_split's RELU2 rows for the down GEMM (a body's where can_stage_lin takes them, as its
 // SwiGLU's), the bits of the unfused calls.  A GEMM that gemm takes from float32 rows to per-row INT8
 // (lin_i8_row_f32_takes) gets them fused too: rows staged in 8 bits would reach it quantized otherwise.  Never the
 // GLU epilogue or the round GLU (SwiGLU's), nothing after down (open's rules).
 void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
-                const Launch& L, bool fused, float* branch, bool norm_staged, bool x_staged) {
+                const Launch& L, bool fused, float* branch, bool norm_staged, Relu2Rows input) {
   const int H = f.hidden, I = f.inter;
   float* const out = branch ? branch : x;
   const bool add = !f.body_only && !branch;
   const bool up_staged = fused && !lin_i8_row_f32_takes(f.w_gu, H, R, L);
   const bool down_staged = fused && !lin_i8_row_f32_takes(f.w_down, I, R, L);
   if (f.body_only) {
-    if (up_staged && x_staged) gemm_presplit(f.w_gu, I, H, proj, ld_proj, R, false, L);
+    if (input == Relu2Rows::i8_row) gemm_blocks_i8_row_staged(f.w_gu.blk[0], H, proj, ld_proj, R, false, L);
+    else if (input == Relu2Rows::split && up_staged) gemm_presplit(f.w_gu, I, H, proj, ld_proj, R, false, L);
     else gemm(x, H, f.w_gu, I, H, proj, ld_proj, R, false, L);
   } else if (up_staged) {
     if (!norm_staged) rmsnorm_split(x, H, f.norm.w, f.norm.offset, f.norm.eps, R, H, L, f.w_gu.q8_inputs());
@@ -272,7 +275,7 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
   const int H = f.hidden, I = f.inter;
   const Norm& n = f.norm;
   if (f.act == FLYX_MOE_RELU2)  // its own path; a bf16 residual's pass never runs one (residual16_model: plain())
-    return relu2_body(x, f, R, h, proj, ld_proj, act, ld_act, L, fused, branch, norm_staged, false);
+    return relu2_body(x, f, R, h, proj, ld_proj, act, ld_act, L, fused, branch, norm_staged, Relu2Rows::f32);
   if (f.body_only) {  // a hyper-connection's body (ABI 61): x mixed already, x = down(silu(gate(x)) * up(x)), no add
     gemm(x, H, f.w_gu, 2 * I, H, proj, ld_proj, R, false, L);
     swiglu(proj, ld_proj, I, act, ld_act, R, L.st);
@@ -2990,13 +2993,16 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
                         ps.res->x_staged_q8 == f.w_gu.q8_inputs() && can_stage_lin(f.w_gu, f.hidden, ps.rows, rv.L);
     const bool norm_staged =
         !f.body_only && fused && ps.res && ps.res->x_staged && ps.res->x_staged_q8 == f.w_gu.q8_inputs();
+    const bool staged_i8_row = ps.res && ps.res->x_staged_i8_row;
     if (ps.res) {
       ps.res->x_staged = false;
       ps.res->x_staged_moe_q8 = false;
+      ps.res->x_staged_i8_row = false;
     }
-    if (f.act == FLYX_MOE_RELU2) {  // a squared-ReLU MLP: a body's x staged by the MIX before, else the norm
+    if (f.act == FLYX_MOE_RELU2) {
+      const auto input = staged_i8_row ? Relu2Rows::i8_row : staged ? Relu2Rows::split : Relu2Rows::f32;
       relu2_body(rv.b.x, f, ps.rows, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, rv.L, fused, nullptr,
-                 norm_staged, staged);
+                 norm_staged, input);
       return;
     }
     if (f.body_only && fused) {
@@ -4149,10 +4155,10 @@ bool next_reads_pass_q8(const Pass& ps, int H, int R, const Launch& L) {
   return false;
 }
 
-// Whether the next block, where x is staged for its first GEMM on x (next_reads_pass_q8, or an HC READ's per-row INT8
-// rows: hc_read_stages_i8_row), reads x through L.scratch alone and then overwrites b.x (accumulate = false): a
+// Whether the next block, where x is staged by the MIX for its first GEMM on x (next_reads_pass_q8),
+// reads x through L.scratch alone and then overwrites b.x (accumulate = false): a
 // body_only GDN or attention layer with no adapters and (if QSA) 8-bit index_in (a DSA indexer reads x in float32:
-// dsa_inputs).  Then the producer (gemm_q8_0_tma_hc_mix_wide16, hc_read) may leave the float32 b.x rows unwritten.
+// dsa_inputs).  Then gemm_q8_0_tma_hc_mix_wide16 may leave the float32 b.x rows unwritten.
 bool next_skips_pass_x(const Pass& ps) {
   if (ps.capture) return false;
   if (!ps.next_block || residual16(ps)) return false;
@@ -4183,13 +4189,24 @@ bool hc_read_stages(const Pass& ps, int H, int R, const Launch& L, bool* q8) {
   return !std::holds_alternative<MlpBlock>(*ps.next_block) && next_reads_pass_q8(ps, H, R, L);
 }
 
-// Whether an HC READ of a fused prefill pass writes its rows in per-row INT8 for the in-projection right after it: a
-// GDN body's in the same step (nothing of L.scratch between them), whose gemm would quantize the float32 rows so
-// (lin_i8_row_f32_takes): the same bits.
+// A fused prefill READ can write per-row INT8 alone if the next body in this step consumes it before any
+// other use of L.scratch and overwrites x. Match gemm's single quantization from the float32 rows.
 bool hc_read_stages_i8_row(const Pass& ps, int H, int R, const Launch& L) {
-  if (ps.capture || ps.round || !ps.res || !ps.res->next_in_step || !ps.next_block || !ps.next_fused) return false;
-  const auto* g = std::get_if<GdnBlock>(ps.next_block);
-  return g && g->body_only && !g->lora && g->hidden == H && lin_i8_row_f32_takes(g->w_in, H, R, L);
+  if (ps.capture || ps.round || !ps.res || !ps.res->next_in_step || !ps.next_block || !ps.next_fused ||
+      residual16(ps) || (reinterpret_cast<uintptr_t>(ps.v.b.x) & 15u))
+    return false;
+  if (const auto* g = std::get_if<GdnBlock>(ps.next_block))
+    return g->body_only && !g->lora && g->hidden == H && lin_i8_row_f32_takes(g->w_in, H, R, L);
+  const auto* f = std::get_if<MlpBlock>(ps.next_block);
+  if (const auto* m = std::get_if<MoeBlock>(ps.next_block)) {
+    // The MLP can run first only when both the router and latent_down read the separate side rows.
+    if (!m->body_only || !m->from_side || m->latent <= 0 || m->mlp < 0 || m->lora || m->router_in ||
+        m->res_query || m->post_conv || m->loop_rank || (ps.res->x_cur && ps.res->x_cur != ps.v.b.x))
+      return false;
+    f = &block<MlpBlock>(ps.s->m, m->mlp);
+  }
+  return f && f->body_only && f->act == FLYX_MOE_RELU2 && !f->lora && f->hidden == H &&
+         lin_i8_row_f32_takes(f->w_gu, H, R, L);
 }
 
 // Whether a mixer's HC WRITE is left for its layer's FFN READ right after it (ResState::pending_hc_write), which
@@ -4369,7 +4386,7 @@ void hc_static_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   if (fused && !stage && hc_read_stages_i8_row(ps, H, R, L)) {
     HcRead row = x_read;
     row.i8_row = true;
-    if (next_skips_pass_x(ps)) row.out = nullptr;
+    row.out = nullptr;
     if (hc_read_i8_row_takes(b.hc_wide, write_read ? b.x : nullptr, H, H, row, side, L)) x_read = row;
   }
   if (write_read) {
@@ -5184,7 +5201,7 @@ struct MoeRun {
   bool router_presplit = false, staged_ok = false;
   // Gemma 4's MLP beside the experts: its normed output, in post_raw (free: no ShortConv after these experts).
   // Beside latent experts the same, down's rows as they are where the MLP has no norm after them; but where both are
-  // bodies the MLP's output is x itself (mlp_into_x), written after the router and latent_down read x (route),
+  // bodies the MLP's output is x itself (mlp_into_x), written once no other reader needs x (route),
   // latent_up adding the routed value to it.
   float* const mlp_y = f.mlp >= 0 ? rv.b.post_raw : nullptr;
   const bool mlp_into_x = latent && mlp_y && f.body_only && block<MlpBlock>(s->m, f.mlp).body_only;
@@ -5551,13 +5568,22 @@ void MoeRun::route() {
   // read, or an MTP's side norm, written before this block in its layer: open's rule), else the experts' rows
   if (f.from_side && !rv.b.side) throw std::logic_error("cuda: an MoE block routed from side rows the pass has not");
   const float* const r_rows = f.from_side ? rv.b.side : moe_in;
+  const bool staged_mlp = ps.res && ps.res->x_staged_i8_row;
+  if (staged_mlp) {
+    // Consume the READ's rows before routing or latent_down reuses the scratch. Both take r_rows from side.
+    if (!mlp_into_x || !f.from_side || cur != residual)
+      throw std::logic_error("cuda: staged MLP input requires latent experts on separate side rows");
+    ps.res->x_staged_i8_row = false;
+    relu2_body(residual, block<MlpBlock>(s->m, f.mlp), R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, L,
+               fused, nullptr, false, Relu2Rows::i8_row);
+  }
   if (ps.routed_ahead != &f) route_experts(r_rows);
   if (latent) {
     // latent_down's rows, the experts' input (latent_in, Hx wide), then the MLP body beside a body's latent experts
     // into x (mlp_into_x: the router and latent_down have read x)
     gemm(r_rows, H, f.latent_down, Hx, H, rv.b.latent_in, Hx, R, false, L);
     moe_in = rv.b.latent_in;
-    if (mlp_into_x) {
+    if (mlp_into_x && !staged_mlp) {
       if (cur != residual) throw std::logic_error("cuda: latent experts' MLP body beside rows other than x");
       mlp_body_impl(residual, block<MlpBlock>(s->m, f.mlp), R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, L,
                     fused, false, nullptr, nullptr, 0, false, nullptr, false);

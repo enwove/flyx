@@ -2625,8 +2625,8 @@ struct ResState {
   bool x_staged_q8 = false;     // true: 8-bit round layout in L.scratch; false: skinny/prefill split
   bool x_staged_moe_q8 = false; // rv.b.moe_sc holds rv.b.x staged in contiguous 8-bit expert layout
   bool x_staged_moe_mins = false;
-  // L.scratch's q8 and row_scale hold x in per-row INT8 for the in-projection of the GDN block right after an HC READ
-  // (gemm_blocks_i8_row_staged); rv.b.x may be left unwritten.
+  // L.scratch's q8 and row_scale hold x in per-row INT8 for the GDN or squared-ReLU MLP right after an HC READ
+  // (gemm_blocks_i8_row_staged). The body overwrites rv.b.x without reading it.
   bool x_staged_i8_row = false;
   const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
   void clear_staged() {
