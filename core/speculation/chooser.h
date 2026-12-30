@@ -423,7 +423,7 @@ class RoundChooser {
   // placement).  So the chooser prices the controller's rounds of each drafter's chains (Priced, given to it as its
   // cost model) at the engine's costs times that drafter's ratio: what the clock measured for its adaptive rounds over
   // what the plan of the drafts each verified costs at the context it ran at, a moving average like the acceptance's
-  // (SpecController::kAcceptKeep), 1 counting as SpecController::kPrior rounds, a reading clipped to within
+  // (SpecController::kAcceptKeep) that starts at 1 as SpecController::kPrior rounds, a reading clipped to within
   // RoundCosts::kClip of the ratio (a stall now and then).  Rounds the clock does not time (several sessions' rounds
   // together, the first after a prefill) teach nothing, nor do adaptive rounds whose time taught the engine's costs
   // their plan already (result's costs_learned: a sequential drafter's, or a parallel one's at its full width), which
@@ -447,10 +447,9 @@ class RoundChooser {
     const std::vector<int>* drafters = nullptr;
     const std::vector<int>* trunks = nullptr;
     const RoundChooser* owner = nullptr;
-    std::vector<double> scale;  // per drafter
+    std::vector<TimeRatio> scale;  // per drafter: its adaptive rounds' time over their price
   };
   Priced priced_;
-  std::vector<double> ratio_sum_, ratio_n_;  // per drafter: measured / priced, its adaptive rounds', kept kAcceptKeep
   std::vector<int32_t> proposal_;
   std::vector<size_t> cycle_;    // cycle()
   size_t cycled_ = 0;
