@@ -979,20 +979,20 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
   const int K = std::min(ops::kMtpCands, head.vocab);
   cudaStream_t st = L.st;
   if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
+  ResState mres{};
+  Pass mp{};
+  mp.s = s;
+  mp.rows = 1;
+  mp.round = true;
+  mp.v = rows_of(s);
+  mp.v.L = L;
+  mp.direct_expert_epoch = ps.direct_expert_epoch;  // a round graph's experts read at their groups' addresses
   if (b.has_hc) {
     const auto& hc_attn = block<HcBlock>(m, b.hc_attn);
     const auto& hc_ffn = block<HcBlock>(m, b.hc_ffn);
     const auto& hc_head = block<HcBlock>(m, b.hc_head);
     const int C = hc_attn.streams;
-    ResState mres{};
-    Pass mp{};
-    mp.s = s;
-    mp.rows = 1;
-    mp.round = true;
-    mp.v = rows_of(s);
-    mp.v.L = L;
     mp.res = &mres;
-    mp.direct_expert_epoch = ps.direct_expert_epoch;  // a round graph's experts read at their groups' addresses
     for (int i = start; i < width; ++i) {
       if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, own.h, 1, st);
       mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,
@@ -1067,14 +1067,10 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
   // adds to it; else from its own norm of the row after the attention.
   const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(b.mlp)]);
   const auto* f_moe = std::get_if<MoeBlock>(&m->blocks[size_t(b.mlp)]);
-  Pass mp{};
-  mp.s = s;
-  mp.rows = 1;
-  mp.round = true;
-  mp.v = rows_of(s);
-  mp.v.L = L;
   mp.v.b.x = own.mx;
-  mp.direct_expert_epoch = ps.direct_expert_epoch;  // a round graph's experts read at their groups' addresses
+  // The drafter's side read can start expert transfers before attention, just as a target layer's can.
+  // Its last transfers must finish here, before the verification pass uses the shared cache.
+  if (b.has_side && f_moe && !f_moe->post_conv && !ps.batch) mp.res = &mres;
   for (int i = start; i < width; ++i) {
     if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the layer's norm
     mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,
@@ -1105,6 +1101,7 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
     mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, head.vocab, i, sd.mtok, st);
     mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
   }
+  settle_experts(mp);
   copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
 }
 
