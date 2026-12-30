@@ -13,8 +13,9 @@
 //      the embedding table, with its block drafters, or without them where they held it too and their rounds were
 //      weighed or where no setup keeps them; else it takes the best of all quoted.  A block drafter nobody named stays
 //      where the model drafts nothing without it and it costs the model nothing on the GPU (the same caches are quoted
-//      without it), or where the rounds of both, as measured on the model (draft_records), give more tokens a second
-//      with it.  Beside the model's MTP layer a setup that holds everything with it is weighed by those rounds too, and
+//      without it), or where the rounds of both give more tokens a second with it: as measured on the model
+//      (draft_records), else, where it drafts nothing without them, as the quotes rate them by the acceptance a session
+//      starts from (what the engine itself weighs its decode layouts by until replies tell).  Beside the model's MTP layer a setup that holds everything with it is weighed by those rounds too, and
 //      where they were not measured no setup keeps it: none with it is opened, and the search runs as the load without
 //      it would.  Beside it, the model's MTP layer stays only where the rounds of the two, as measured, give more
 //      tokens a second than the block drafter's alone (the same caches are quoted without it): it costs every prompt
@@ -184,7 +185,7 @@ struct SetupOption {
   bool fallback = false;       // tried only where the format before it does not open: the next finer one
   bool needs_weights = false;  // taken only with every layer on the GPU: draft trees nobody asked for
   // its block drafters stay where the model drafts nothing without them and they cost it nothing (drafters_cost), or
-  // where the measured rounds of both pay for them
+  // where the rounds of both pay for them
   bool drafters_offered = false;
   std::string why;                // the measurement a lossier setup rests on; "" for the first
 };
@@ -203,6 +204,9 @@ struct SetupQuote {
   // Where the context ends, every weight but the embedding table and all of the K/V are on the GPU
   // (plan::holds_weights_and_kv)
   bool all_on_gpu = true;
+  // The tokens a millisecond of the best round where a conversation starts and where the context ends, by the
+  // acceptance a session starts from (Engine::layout_rate; 0: not rated)
+  double start_rate = 0, end_rate = 0;
 };
 
 // The walk over a load's setups.  next() is the setup to open; the engine then says what came of it: take() with its
@@ -245,7 +249,9 @@ class SetupSearch {
   };
   bool beats(const Tried& later, const Tried& best) const;
   double tokens(const Tried& t) const;       // a round's, as measured with the setup's drafters
-  double tokens_a_ms(const Tried& t) const;  // a round's tokens over its mean cost
+  // The tokens a millisecond: a round's as measured over its mean cost, else as the quote rates its rounds (0: neither).
+  double tokens_a_ms(const Tried& t) const;
+  bool rated(const Tried& a, const Tried& b) const;  // both have a tokens_a_ms
   bool more_to_try() const;
   // The quote holds the whole context with nothing off the GPU but the embedding table.
   bool holds_all(const SetupQuote& q) const { return q.all_on_gpu && q.ctx >= ctx_; }
@@ -264,7 +270,7 @@ class SetupSearch {
   // What came of a setup quoted (or of the twin kept): take()'s answer.
   bool settle(Tried tried);
   // Quoted: `tried`, or the setup with the block drafters (drafted_) where they stay: the model drafts nothing without
-  // them and they cost the same caches nothing, or the measured rounds of both pay for them.
+  // them and they cost the same caches nothing, or the rounds of both pay for them (tokens_a_ms).
   void enter(Tried tried);
   // The same caches without the block drafters are not quoted: the setup with them stands.
   void keep_drafted();
