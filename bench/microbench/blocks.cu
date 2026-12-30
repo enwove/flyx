@@ -258,7 +258,8 @@ Shape layer_arg(const char* arg) {
 // One round on one layer, for a profiler: cuda_bench round TYPE LAYER|NxK ROWS [KERNEL [CFG]]
 // LAYER an index into kBlockShapes.  KERNEL -1 the rules' (the default), 0 dp4a, 1 the rows in the MMA's first operand,
 // 2 the columns there, 3 as 1 with the streams split among blocks, 4 as 2 with the same (up to 8 rows), 5 the streams
-// split among a block's warps (the types it takes; others: 3).  CFG the dp4a configuration (-1 the rules').
+// split among a block's warps (the types it takes; others: 3), 6 as 3 with no weights loaded ahead, 7 as 5 with 8
+// warps.  CFG the dp4a configuration (-1 the rules').
 // us and GB/s of 20 launches after 23 to settle; then one more on the first copy of the weights, whose outputs' FNV-1a
 // hash it prints: a profiler that replaces that launch can check it gave the same bits.
 // ROWS 17 to 48: a wide round's rows (Launch::round_rows, no KERNEL or CFG), 16 rows a launch (option round_wide=16),
@@ -269,7 +270,7 @@ void bench_round(int argc, char** argv) {
   const int rows = argc > 4 ? std::atoi(argv[4]) : 0;
   const int kernel = argc > 5 ? std::atoi(argv[5]) : -1, cfg = argc > 6 ? std::atoi(argv[6]) : -1;
   const bool wide = rows > 16;  // a wide round's rows
-  if (!t || s.N < 1 || s.K < 256 || s.K % 256 || rows < 1 || rows > kWideBenchRows || kernel > 5 ||
+  if (!t || s.N < 1 || s.K < 256 || s.K % 256 || rows < 1 || rows > kWideBenchRows || kernel > 7 ||
       cfg >= kBlocksRoundConfigCount || (cfg >= 0 && rows > kBlocksRoundConfigs[cfg].rows) ||
       (wide && (kernel >= 0 || cfg >= 0))) {
     std::printf("usage: cuda_bench round TYPE LAYER|NxK ROWS [KERNEL [CFG]]  (ROWS 1..16, at most CFG's, or a wide "

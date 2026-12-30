@@ -558,6 +558,7 @@ void test_blocks_round_glu();
 void test_blocks_round_side();
 void test_blocks_round_group();
 void test_blocks_round_group_long_k();
+void test_blocks_round_split_shares();
 void test_blocks_round_wide();
 void test_rmsnorm_q8_inputs();
 void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool causal, double theta, int window = 0,

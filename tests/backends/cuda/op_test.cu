@@ -326,6 +326,7 @@ void run_shard_blocks() {
   test_blocks_round_side();
   test_blocks_round_group();
   test_blocks_round_group_long_k();
+  test_blocks_round_split_shares();
   test_blocks_round_wide();
   test_rmsnorm();
   test_rmsnorm_q8_inputs();
