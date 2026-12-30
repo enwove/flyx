@@ -1605,14 +1605,14 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     if (resolved.expert_hybrid > 2)
       return fail("CUDA expert_hybrid expects 0, 1 or 2. Remove it for automatic scheduling.");
     const auto path = interfaces::backend_opt_get(options, "expert_path");
-    if (resolved.expert_hybrid_given && ((path == "hybrid" && !resolved.expert_hybrid) ||
-                                        (path == "mapped" && resolved.expert_hybrid)))
-      return fail("CUDA expert_path and expert_hybrid conflict. Set only one.");
     // expert_path=exact, which names no processor, only the GPU's bits, is the mapped path on latent experts.  An
     // option that hands experts to the CPU is refused on a model whose experts it cannot compute.
     if (path == "exact" && latent_experts(*desc)) resolved.expert_path = int(ExpertPath::mapped);
+    const auto given = ExpertPath(resolved.expert_path);
+    if (resolved.expert_hybrid_given && ((given == ExpertPath::hybrid && !resolved.expert_hybrid) ||
+                                        (given == ExpertPath::mapped && resolved.expert_hybrid)))
+      return fail("CUDA expert_path and expert_hybrid conflict. Set only one.");
     if (const std::string why = cpu_path_refusal(*desc); !why.empty()) {
-      const auto given = ExpertPath(resolved.expert_path);
       if (given == ExpertPath::hybrid)
         return fail(why + ". Use expert_path=mapped instead of expert_path=" + expert_path_name(given) + ".");
       if (resolved.expert_hybrid)

@@ -3644,6 +3644,8 @@ void experts_without_cpu_path() {
       mx.weights[size_t(w)].activations = FLYX_ACT_Q8;
     }
     require(cpu_path_refusal(mx.desc).empty() && latent_experts(mx.desc), "both in MXFP4 on 8-bit inputs: taken");
+    for (const char* opt : {"expert_path=exact,expert_hybrid=1", "expert_hybrid=2,expert_path=exact"})
+      require(open_refusal(mx.desc, opt) == "CUDA expert_path and expert_hybrid conflict. Set only one.", opt);
     mx.weights[size_t(e.down)].activations = FLYX_ACT_FORMAT;
     require(cpu_path_refusal(mx.desc) == at + "(latent experts)", "MXFP4 on other inputs: refused");
   }
@@ -3671,7 +3673,8 @@ void experts_without_cpu_path() {
             (std::string("open refuses ") + option + " (" + error + ")").c_str());
   }
   for (const char* option : {"", "expert_path=auto", "expert_path=mapped", "expert_path=mapped,expert_hybrid=0",
-                             "expert_path=exact", "expert_path=exact,moe_nvfp4_rounds=mma"}) {
+                             "expert_path=exact", "expert_path=exact,expert_hybrid=0",
+                             "expert_path=exact,moe_nvfp4_rounds=mma"}) {
     const flyx_backend_api* api = flyx_backend_get_api();
     flyx_open_options opts{};
     opts.options = option;
