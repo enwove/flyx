@@ -974,14 +974,18 @@ struct Home {
                                          .move_waits = move_waits,
                                          .ended = ended,
                                          .budget = budget,
-                                         .request = [this] { return ++requests, PlanRequest{}; },
+                                         .request = [this] {
+                                           ++requests;
+                                           PlanRequest r;
+                                           r.state.graph_room = graph_room.value_or(load.layouts.front().graphs.room);
+                                           return r;
+                                         },
                                          .rounds = [this] { return ++round_asks, load.rounds(); },
                                          .prices_at = kLayoutPriceContext,
                                          .cache_layers = {},
                                          .objective = objective,
                                          .first_output_shown = shown,
-                                         .given = given,
-                                         .graph_room = graph_room});
+                                         .given = given});
   }
 };
 
@@ -1466,7 +1470,7 @@ void test_graph_room_after_a_trial() {
   // The loan still fits today, but capturing own graphs would leave only 25 of the 40 needed to return.
   home.graph_room = {.own = 80, .batch = 50, .own_taken = 40, .batch_taken = 25};
   UnifiedPlanner less;
-  check(!decode_until_a_trial(less, home) && less.entered_layout() == 0 && home.requests == 0,
+  check(!decode_until_a_trial(less, home) && less.entered_layout() == 0 && less.decode_layout_cache_misses() == 0,
         "a trial checks its way back against the graph room left now, without solving again");
 
   // A trial paid for under an earlier solve cannot hold up a move for more sessions.

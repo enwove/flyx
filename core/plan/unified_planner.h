@@ -1088,6 +1088,7 @@ struct PreparedLayout {
     uint64_t borrowed = 0;
     uint32_t captures = 0;
   } graphs{};
+  uint64_t device_need = 0;  // the walk's device bytes, including the part borrowed from graphs
 };
 // `layout`'s prices of decode layout `plan` at a context of `context` tokens on `cache_layers` (price_layout_rounds):
 // a session's (`one` where priced already), and those of layout->round.sessions decoding together.
@@ -1183,7 +1184,6 @@ struct DecodeHome {
   ReplyObjective objective = {};         // the reply's
   bool first_output_shown = true;        // its first output is shown
   int given = 0;                         // the tokens it has given
-  std::optional<RuntimeStateSnapshot::GraphRoom> graph_room;  // graph reservations at this decode home
 };
 // Decode layouts taken (UnifiedPlanner::take_decode_layouts), with what the load's lines print of them.
 struct LayoutsTaken {
@@ -1205,7 +1205,7 @@ struct LayoutsTaken {
 struct DecodeHomeChoice {
   DecodeWeighing weighing;                   // what was measured (no tokens: nothing weighed)
   std::optional<LayoutChoice> sessions;      // the layouts for two counts of sessions, where both were solved
-  std::optional<LayoutsTaken> taken;         // layouts prepared anew for a change in sessions or available graph room
+  std::optional<LayoutsTaken> taken;         // layouts prepared anew for a change in sessions or device room
   std::optional<LayoutChoice> drafters;      // the prepared layouts, where there are two or more
   std::optional<LayoutRoundPrices> install;  // a move: the entered layout's prices, the chooser's from now on
   // A move pays more once the reply's first output is shown: nothing is entered, and what was measured waits to be
@@ -2418,7 +2418,7 @@ class UnifiedPlanner {
   LayoutsTaken take_known_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds, double solve_ms);
   // weigh_decode_layouts' weighing of the sessions measured (choice->weighing.together) on their rental; now: moved,
   // what `times` has of each class's layout known of the new one. A refused solve leaves the rentals as they are.
-  MoveTiming weigh_sessions(const DecodeHome& home, const std::function<const LayoutRounds&()>& rounds,
+  MoveTiming weigh_sessions(const DecodeHome& home, PlanRequest here, const std::function<const LayoutRounds&()>& rounds,
                             const LayoutTimes& times, SessionRentals* rentals, DecodeHomeChoice* choice);
   std::shared_ptr<const interfaces::ResourceManifest> manifest_for(
       const PlanRequest& req, const interfaces::ManifestRequest& mr, size_t slot);

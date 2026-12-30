@@ -4353,6 +4353,28 @@ void test_sessions_weighing_with_drafter() {
   const std::vector<PreparedLayout> first = planner.prepared_layouts();
   const size_t in = size_t(planner.entered_layout());
 
+  // Extra session arenas and K/V can also displace weights, even where no graph room was lent.
+  {
+    UnifiedPlanner changed;
+    changed.start_workload(true, 7, lookups, 0.0);
+    changed.take_decode_layouts(first, rounds, kSolveMs);
+    const auto weigh = [&](uint64_t bytes) {
+      return changed.weigh_decode_layouts({.request = [&] {
+                                             PlanRequest req = base;
+                                             req.state.budgets.device_bytes = bytes;
+                                             return req;
+                                           },
+                                           .rounds = [&] { return rounds; },
+                                           .prices_at = kPricesAt,
+                                           .cache_layers = cache_layers});
+    };
+    check(!weigh(0).taken && !weigh(base.state.budgets.device_bytes).taken,
+          "unlimited or unchanged room keeps the prepared layouts");
+    const auto less = weigh(kGiB);
+    check(less.taken && less.install && !less.weighed() && !weigh(kGiB).taken,
+          "a smaller session budget displaces weights before decoding and refreshes prices only once");
+  }
+
   // A session's graphs can take back room a layout used for weights. Its prices and the room needed to
   // go back to it must both be those of the new solve. The other session counts have not changed.
   {
@@ -4373,21 +4395,22 @@ void test_sessions_weighing_with_drafter() {
                                            },
                                            .rounds = [&] { return rounds; },
                                            .prices_at = kPricesAt,
-                                           .cache_layers = cache_layers,
-                                           .graph_room = room});
+                                           .cache_layers = cache_layers});
     };
-    check(!weigh(64, true).taken && asked == 0, "graph room still covers the layout exactly");
+    check(!weigh(64, true).taken && asked == 1 && changed.decode_layout_cache_misses() == 0,
+          "graph room still covers the layout exactly");
     const auto fresh = weigh(128, false);  // another session captured graphs before the next round
     const auto& p = changed.prepared_layouts()[size_t(changed.entered_layout())];
     PlanRequest live = base;
     live.state.graph_room = {.batch = 128, .batch_taken = 128};
     p.round.stamp(&live);
     const UnifiedPlan expected = UnifiedPlanner{}.solve_decode_layout(live, post_ctx);
-    check(fresh.taken && fresh.install && asked == 1 && !p.graphs.borrowed && p.graphs.room.batch_taken == 128 &&
+    check(fresh.taken && fresh.install && asked == 2 && !p.graphs.borrowed && p.graphs.room.batch_taken == 128 &&
               same_prices(*fresh.install, p.prices) && expected.ok && expected.manifest &&
               same_prices(p.prices, price_layout_rounds(rounds, expected, *expected.manifest, kPricesAt, cache_layers)),
           "graphs displaced weights: reprice the layouts and their return paths");
-    check(!weigh(128, true).taken && asked == 1, "the updated layouts are reused");
+    const auto misses = changed.decode_layout_cache_misses();
+    check(!weigh(128, true).taken && changed.decode_layout_cache_misses() == misses, "the updated layouts are reused");
   }
 
   // Rounds of 7 drafts, all kept, decoded in `layout` in `factor` times their prices there.
@@ -4510,9 +4533,11 @@ void test_sessions_weighing_with_drafter() {
   const DecodedMix since = timed(want[here], 8.0, kSlower);
   const LayoutRoundPrices& together = want[here].together;
   const double by_itself = since.ms / rounds_ms(since, 2.0 * layout_chain(rounds, together), together, 2);
+  const auto before = planner.decode_layout_cache_misses();
   const DecodeHomeChoice next = weigh(since);
   const double slower = next.drafters ? next.drafters->priced / next.drafters->rate : 0.0;
-  check(next.drafters && !next.sessions && !next.moved() && requests == 0 && next.drafters->from == start &&
+  check(next.drafters && !next.sessions && !next.moved() && requests == 1 && next.drafters->from == start &&
+            planner.decode_layout_cache_misses() == before &&
             slower > kSlow && slower < 0.99 * by_itself,
         "  what is decoded since the move adds to the times known (" + std::to_string(slower) + " times its prices, " +
             std::to_string(by_itself) + " by it alone)");

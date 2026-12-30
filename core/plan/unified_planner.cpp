@@ -48,13 +48,17 @@ ManifestRequest bound_round_request(const PlanRequest& req, bool indexed) {
   return decode_request(req, width, cap, req.work.decode_bucket_end(end, cap), indexed);
 }
 
+bool fits_device(uint64_t need, uint64_t budget, uint64_t lent) {
+  return !budget || need <= budget || need - budget <= lent;
+}
+
 // Whether decode layout `d`'s walk fits the budgets `req` holds a decode layout to (its decode budgets, else its
 // budgets), the device's with the graph room it was lent as far as the sessions' room still lends it.
 bool fits_decode_budgets(const UnifiedPlan& d, const PlanRequest& req) {
   const auto b = req.state.decode_budgets.value_or(req.state.budgets);
   const auto& wr = d.walk_result;
   const uint64_t lent = std::min(d.lent_graph_bytes, req.state.graph_room.lent(round_graph_bits(d)));
-  return !(b.device_bytes && walk_device_need(wr) > b.device_bytes + lent) && b.pinned_cap().holds(wr.host_peak_bytes) &&
+  return fits_device(walk_device_need(wr), b.device_bytes, lent) && b.pinned_cap().holds(wr.host_peak_bytes) &&
          !(b.ram_bytes && wr.host_peak_bytes + wr.private_pageable_bytes > b.ram_bytes);
 }
 
@@ -1825,6 +1829,7 @@ void price_prepared_layout(PreparedLayout* layout, const LayoutRounds& rounds, c
                            const ResourceManifest& manifest, int context, const std::vector<int>& cache_layers,
                            const LayoutRoundPrices* one) {
   const int sessions = layout->round.sessions;
+  layout->device_need = walk_device_need(plan.walk_result);
   layout->prices = one ? *one : price_layout_rounds(rounds, plan, manifest, context, cache_layers);
   layout->together =
       sessions > 1 ? price_layout_rounds(rounds, plan, manifest, context, cache_layers, sessions) : layout->prices;
@@ -2417,13 +2422,23 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
     c.once_shown = true;
     return c;
   }
-  // Even if each layout still fits, capturing graphs in a trial may leave too little room to return.
+  // Session arenas and K/V can take space from the steady budget independently of graph capture.
+  // Read both from the same snapshot and reuse it if the session count needs weighing too.
   bool displaced = false;
-  if (home.graph_room) {
+  std::optional<PlanRequest> live;
+  if (std::any_of(choices_.prepared.begin(), choices_.prepared.end(), [&](const PreparedLayout& l) {
+        return l.graphs.borrowed || (choices_.prepared.size() > 1 && l.device_need);
+      })) {
+    live = home.request();
+    const auto& state = live->state;
+    const uint64_t budget = state.decode_budgets.value_or(state.budgets).device_bytes;
     for (PreparedLayout& layout : choices_.prepared) {
+      // Even if each layout still fits, a trial can leave too little room for the way back.
       auto& graphs = layout.graphs;
-      graphs.room = *home.graph_room;
-      if (graphs.borrowed > graphs.room.lent(graphs.captures)) displaced = true;
+      graphs.room = state.graph_room;
+      if (graphs.borrowed > graphs.room.lent(graphs.captures) ||
+          !fits_device(layout.device_need, budget, graphs.borrowed))
+        displaced = true;
     }
   }
   DecodeWeighing& w = c.weighing;
@@ -2477,17 +2492,16 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
     choices_.recent = w.recent;
     choices_.recent_time = recent_time;
   };
-  // Captured graphs can permanently take back space that the load lent to weights. The placement,
-  // its round prices and even the cost of returning to it are then obsolete. Solve the set again
+  // The placement, its round prices and even the cost of returning to it are obsolete. Solve the set again
   // before comparing layouts, keeping the workload but not timings of the displaced weights.
   if (displaced) {
-    PlanRequest live = home.request();
-    decode_round().stamp(&live);
-    const int64_t post_ctx = live.work.post_ctx();
-    UnifiedPlan from = solve_decode_layout(live, post_ctx);
+    PlanRequest& request = *live;
+    decode_round().stamp(&request);
+    const int64_t post_ctx = request.work.post_ctx();
+    UnifiedPlan from = solve_decode_layout(request, post_ctx);
     if (from.ok && from.manifest) {
       const LayoutRounds& r = rounds();
-      auto fresh = prepare_decode_layouts(live, post_ctx, std::move(from), choices_.workload, r, home.prices_at,
+      auto fresh = prepare_decode_layouts(request, post_ctx, std::move(from), choices_.workload, r, home.prices_at,
                                           &home.cache_layers);
       for (auto& layout : fresh) layout.plan = {};
       c.taken = take_decode_layouts(std::move(fresh), r, decode_solve_ms_);
@@ -2505,7 +2519,8 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
   if (w.together <= 0 || w.together == choices_.workload.sessions) {
     session_rentals.clear();  // the entered layout is the one for them
   } else if (!times.holds_move(-1)) {
-    const MoveTiming timing = weigh_sessions(home, rounds, times, &session_rentals, &c);
+    const MoveTiming timing = weigh_sessions(home, live ? std::move(*live) : home.request(), rounds, times,
+                                              &session_rentals, &c);
     if (timing == MoveTiming::now) return enter_weighed(), c;
     if (timing == MoveTiming::once_shown) return wait_until_shown();
   }
@@ -2534,13 +2549,14 @@ bool UnifiedPlanner::weighing_due(const WeighingAt& at) const {
   return (at.move_waits && at.first_output_shown) || (trial_at > 0 && rounds_read_ >= trial_at);
 }
 
-MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, const std::function<const LayoutRounds&()>& rounds,
+MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, PlanRequest here,
+                                          const std::function<const LayoutRounds&()>& rounds,
                                           const LayoutTimes& times, SessionRentals* rentals, DecodeHomeChoice* choice) {
   const int current = choices_.workload.sessions, together = choice->weighing.together;
   const DecodeLayoutRound in = decode_round();
   DecodeLayoutRound measured = in;
   measured.sessions = together;
-  PlanRequest here = home.request(), there = here;
+  PlanRequest there = here;
   in.stamp(&here);
   measured.stamp(&there);
   const int64_t post_ctx = here.work.post_ctx();

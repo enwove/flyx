@@ -403,9 +403,10 @@ would be now, so that the costs learned beside the installed prices still hold.
 Prices can rank two layouts wrongly, and so can times taken while the text changed. A trial needs a way back. A
 layout can borrow room for weights from the kinds of graphs it does not use. Trying another layout that captures
 those graphs can put the room in the driver's hands for the rest of the load. The planner skips a trial if the room
-left would no longer cover the loan of the layout it would return to. It checks the room left at each decode home.
-If another session's graphs have already displaced weights in a prepared layout, the planner solves and prices the
-layouts again, keeping the recent mix of rounds and sessions. Times and trial credit for the old set no longer apply.
+left would no longer cover the loan of the layout it would return to. At each decode home the planner checks both
+the graph room left and the device budget for the layouts it compares. Session arenas and K/V can displace weights
+even from a layout that borrowed nothing. If a placement no longer fits, the planner solves and prices the layouts
+again, keeping the recent mix of rounds and sessions. Times and trial credit for the old set no longer apply.
 A move earned by a layout's rate needs no way back.
 
 The planner sets aside 3% of timed decoding outside trials to learn about other layouts. Each trial competes for
