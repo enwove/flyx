@@ -1079,16 +1079,17 @@ struct ExpertRun {
 // float64 on rows rounded by ops::round_mxfp8; the bits of passes of 17 rows (and a last one of up to 33) over the same
 // rows; up staging relu2 itself (act8) the down rows' bits staged from the float32 ones; and through the tables of
 // groups in device and in mapped host memory the resident experts' bits.
-void relu2_mxfp8_pass_case(int E, int top_k, int H, int I, int rows, int tile) {
+void relu2_mxfp8_pass_case(int E, int top_k, int H, int I, int rows, int tile, float limit) {
   constexpr int G = 2;
   const int mx = FLYX_DT_GGML_MXFP4, M = rows * top_k;
   seed("relu2_mxfp8_pass", E, top_k, H, I, rows);
   const std::string tag = " (E " + std::to_string(E) + " top " + std::to_string(top_k) + ", H " + std::to_string(H) +
-                          ", I " + std::to_string(I) + ", rows " + std::to_string(rows) + ")";
+                          ", I " + std::to_string(I) + ", rows " + std::to_string(rows) +
+                          ", limit " + std::to_string(limit) + ")";
   expect_true("RELU2 experts with MXFP8 inputs: tasks of " + std::to_string(tile) + " rows" + tag,
               moe_mxfp4_mxfp8_pass_rows(M, E) == tile);
   const ExpertSet wu = expert_set(mx, E, I, H), wd = expert_set(mx, E, H, I);
-  const MoeAct act{FLYX_MOE_RELU2, 0.f, kLimit, nullptr};
+  const MoeAct act{FLYX_MOE_RELU2, 0.f, limit, nullptr};
   Vec x = randv(size_t(rows) * H, pow2_near(2 * kLimit / (std::sqrt(double(H)) * rms_of(wu.f64))));
   for (double& v : x) v = double(float(v));
   std::vector<int> eidx;
@@ -2105,10 +2106,11 @@ void test_relu2_experts() {
                           Types{FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0}})
       relu2_experts_case(t.up, t.down, H, H == 768 ? 1024 : 256);
   if (moe_mxfp4_mxfp8_supported()) {
-    relu2_mxfp8_pass_case(4, 2, 64, 128, 24, 16);
-    relu2_mxfp8_pass_case(4, 2, 768, 256, 96, 64);
-    relu2_mxfp8_pass_case(4, 2, 768, 4096, 200, 128);
-    relu2_mxfp8_pass_case(4, 2, 3072, 256, 200, 128);
+    // Plain square, a divisor with no exact reciprocal, and exact power-of-two scaling.
+    for (const float limit : {0.f, 10.f, kLimit}) relu2_mxfp8_pass_case(4, 2, 64, 128, 24, 16, limit);
+    relu2_mxfp8_pass_case(4, 2, 768, 256, 96, 64, kLimit);
+    relu2_mxfp8_pass_case(4, 2, 768, 4096, 200, 128, kLimit);
+    relu2_mxfp8_pass_case(4, 2, 3072, 256, 200, 128, kLimit);
   } else {
     std::printf("  skip MXFP8 inputs on RELU2 experts: this build or GPU has no such pass kernel\n");
   }
