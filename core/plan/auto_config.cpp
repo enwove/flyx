@@ -32,26 +32,36 @@ constexpr PrecisionRecord kRecords[] = {
     {kQwen38_27B, {KvFormat::fp8, true}, 0.00442, 0.00201, 244192, 262144, "prose"},
     {kQwen38_27B, {KvFormat::nvfp4, false}, 0.01493, 0.00777, 244192, 262144, "code"},
     {kQwen38_27B, {KvFormat::nvfp4, false}, 0.00487, 0.00201, 244192, 262144, "prose"},
-    {kQwen38_27B, {KvFormat::fp8, false}, 0.00887, 0.00777, 244192, 262144, "code", true},
-    {kQwen38_27B, {KvFormat::fp8, false}, 0.00246, 0.00201, 244192, 262144, "prose", true},
-    {kQwen38_27B, {KvFormat::fp8, true}, 0.01241, 0.00777, 244192, 0, "code", true},
-    {kQwen38_27B, {KvFormat::fp8, true}, 0.00446, 0.00201, 244192, 0, "prose", true},
-    {kQwen38_27B, {KvFormat::nvfp4, false}, 0.01488, 0.00777, 244192, 262144, "code", true},
-    {kQwen38_27B, {KvFormat::nvfp4, false}, 0.00496, 0.00201, 244192, 262144, "prose", true},
+    {kQwen38_27B, {KvFormat::fp8, false}, 0.00887, 0.00777, 244192, 262144, "code", PromptInputs::kE4m3},
+    {kQwen38_27B, {KvFormat::fp8, false}, 0.00246, 0.00201, 244192, 262144, "prose", PromptInputs::kE4m3},
+    {kQwen38_27B, {KvFormat::fp8, true}, 0.01241, 0.00777, 244192, 0, "code", PromptInputs::kE4m3},
+    {kQwen38_27B, {KvFormat::fp8, true}, 0.00446, 0.00201, 244192, 0, "prose", PromptInputs::kE4m3},
+    {kQwen38_27B, {KvFormat::nvfp4, false}, 0.01488, 0.00777, 244192, 262144, "code", PromptInputs::kE4m3},
+    {kQwen38_27B, {KvFormat::nvfp4, false}, 0.00496, 0.00201, 244192, 262144, "prose", PromptInputs::kE4m3},
     // Inkling-2-Mini: the same texts and positions.
     {kInkling2Mini, {KvFormat::fp8, false}, 0.01060, 0, 244192, 0, "code"},
     {kInkling2Mini, {KvFormat::fp8, false}, 0.00301, 0, 244192, 0, "prose"},
-    {kInkling2Mini, {KvFormat::fp8, false}, 0.01015, 0, 244192, 0, "code", true},
-    {kInkling2Mini, {KvFormat::fp8, false}, 0.00275, 0, 244192, 0, "prose", true},
+    {kInkling2Mini, {KvFormat::fp8, false}, 0.01015, 0, 244192, 0, "code", PromptInputs::kE4m3},
+    {kInkling2Mini, {KvFormat::fp8, false}, 0.00275, 0, 244192, 0, "prose", PromptInputs::kE4m3},
     // Muse-Glimmer-1.5-30B, whose own K/V are NVFP4: the same texts and positions.
     {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00946, 0, 244192, 0, "code"},
     {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00444, 0, 244192, 0, "prose"},
-    {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00972, 0, 244192, 0, "code", true},
-    {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00511, 0, 244192, 0, "prose", true},
+    {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00972, 0, 244192, 0, "code", PromptInputs::kE4m3},
+    {kMuseGlimmer30B, {KvFormat::nvfp4, false}, 0.00511, 0, 244192, 0, "prose", PromptInputs::kE4m3},
     // Mistral 5 Nano over its own binary16 K/V, the index scores of its prompt passes in e4m3: the same texts and
-    // positions, against the backend's own rounding (its experts take 8-bit inputs alone).
-    {kMistral5Nano, {KvFormat::binary16, false}, 0.00224, 0, 244192, 0, "code", true},
-    {kMistral5Nano, {KvFormat::binary16, false}, 0.00172, 0, 244192, 0, "prose", true},
+    // positions, against the backend's own rounding (its experts on 8-bit inputs).
+    {kMistral5Nano, {KvFormat::binary16, false}, 0.00224, 0, 244192, 0, "code", PromptInputs::kE4m3},
+    {kMistral5Nano, {KvFormat::binary16, false}, 0.00172, 0, 244192, 0, "prose", PromptInputs::kE4m3},
+    // ... and its prompt passes' experts on MXFP8 inputs beside them.
+    {kMistral5Nano, {KvFormat::binary16, false}, 0.00232, 0, 244192, 0, "code", PromptInputs::kE4m3Mxfp8},
+    {kMistral5Nano, {KvFormat::binary16, false}, 0.00179, 0, 244192, 0, "prose", PromptInputs::kE4m3Mxfp8},
+    // ... and over FP8 K/V, against the same reference.
+    {kMistral5Nano, {KvFormat::fp8, false}, 0.00280, 0, 244192, 0, "code"},
+    {kMistral5Nano, {KvFormat::fp8, false}, 0.00188, 0, 244192, 0, "prose"},
+    {kMistral5Nano, {KvFormat::fp8, false}, 0.00262, 0, 244192, 0, "code", PromptInputs::kE4m3},
+    {kMistral5Nano, {KvFormat::fp8, false}, 0.00186, 0, 244192, 0, "prose", PromptInputs::kE4m3},
+    {kMistral5Nano, {KvFormat::fp8, false}, 0.00299, 0, 244192, 0, "code", PromptInputs::kE4m3Mxfp8},
+    {kMistral5Nano, {KvFormat::fp8, false}, 0.00199, 0, 244192, 0, "prose", PromptInputs::kE4m3Mxfp8},
 };
 
 // The 256K coding prompt, 512 tokens, the least of the runs.  Muse-Glimmer-1.5-30B with its DFlash2 drafter: UD-IQ3_XXS
@@ -146,19 +156,21 @@ DraftTokens offered_draft_tokens(const ModelShape& model, std::string_view draft
 
 namespace {
 
-// The records of `kv` with the prompt passes' rounding `prompt_e4m3`: this model's largest loss, else the
-// architecture's, counted from `base` read with the backend's own rounding.
-PrecisionVerdict precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, bool prompt_e4m3,
+// The records of `kv` with the prompt passes' rounding `prompt`: this model's largest loss, else the architecture's,
+// counted from `base` read with the backend's own rounding.
+PrecisionVerdict precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, PromptInputs prompt,
                            const KvSetup& base, int ctx, std::span<const PrecisionRecord> records) {
-  const std::string name = kv_name(kv) + (prompt_e4m3 ? ", prompt attention in e4m3" : "");
+  const std::string name = kv_name(kv) + (prompt == PromptInputs::kOwn ? "" : ", prompt attention in e4m3") +
+                           (prompt == PromptInputs::kE4m3Mxfp8 ? ", prompt experts in MXFP8" : "");
   const auto loss = [&](const PrecisionRecord& x) {
     for (const PrecisionRecord& b : records)
-      if (b.kv == base && !b.prompt_e4m3 && b.model == x.model && b.text == x.text) return x.kl - b.kl;
+      if (b.kv == base && b.prompt == PromptInputs::kOwn && b.model == x.model && b.text == x.text)
+        return x.kl - b.kl;
     return x.kl;
   };
   const PrecisionRecord* r = nullptr;
   for (const PrecisionRecord& x : records) {
-    if (x.kv != kv || x.prompt_e4m3 != prompt_e4m3 || x.model.arch != model.arch) continue;
+    if (x.kv != kv || x.prompt != prompt || x.model.arch != model.arch) continue;
     const bool own = x.model == model, have_own = r && r->model == model;
     if (!r || (own && !have_own) || (own == have_own && loss(x) > loss(*r))) r = &x;
   }
@@ -183,12 +195,23 @@ PrecisionVerdict precision(AutoLevel level, const ModelShape& model, const KvSet
 
 PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base, int ctx,
                               std::span<const PrecisionRecord> records) {
-  return precision(level, model, kv, false, base, ctx, records);
+  return precision(level, model, kv, PromptInputs::kOwn, base, ctx, records);
 }
 
-PrecisionVerdict prompt_e4m3_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base,
-                                       int ctx, std::span<const PrecisionRecord> records) {
-  return precision(level, model, kv, true, base, ctx, records);
+PromptPrecision prompt_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base,
+                                 int ctx, PromptOverrides named, std::span<const PrecisionRecord> records) {
+  const auto attention = precision(level, model, kv, PromptInputs::kE4m3, base, ctx, records);
+  PromptPrecision p;
+  p.e4m3 = named.e4m3.value_or(attention.allowed);
+  // No measurement justifies MXFP8 alone. An explicit request for it still wins.
+  if (!p.e4m3) {
+    p.mxfp8 = named.mxfp8.value_or(false);
+    return p;
+  }
+  const auto both = precision(level, model, kv, PromptInputs::kE4m3Mxfp8, base, ctx, records);
+  p.mxfp8 = named.mxfp8.value_or(both.allowed);
+  if (!named.e4m3 || (p.mxfp8 && !named.mxfp8)) p.why = p.mxfp8 ? both.why : attention.why;
+  return p;
 }
 
 std::string setup_name(const LoadSetup& setup) {
@@ -229,12 +252,19 @@ std::vector<SetupOption> load_setups(const SetupFacts& facts, std::span<const Pr
   if (!facts.kv_given && facts.kv != KvFormat::binary16) add({KvFormat::binary16, false}, true, "");
   if (facts.copy_allowed) add_measured({facts.kv, true});
   if (!facts.kv_given && facts.kv != KvFormat::nvfp4 && !facts.copy_named) {
+    if (facts.kv == KvFormat::binary16) add_measured({KvFormat::fp8, false});
     add_measured({KvFormat::nvfp4, false});
     if (facts.copy_allowed) add_measured({KvFormat::nvfp4, true});
   }
   std::stable_sort(lossy.begin(), lossy.end(),
                    [](const auto& a, const auto& b) { return a.first.loss < b.first.loss; });
-  for (const auto& [verdict, kv] : lossy) add(kv, false, verdict.why);
+  for (const auto& [verdict, kv] : lossy) {
+    const size_t first = out.size();
+    add(kv, false, verdict.why);
+    const bool fp8_for_binary16 = facts.kv == KvFormat::binary16 && kv == KvSetup{KvFormat::fp8, false};
+    if (facts.level == AutoLevel::kAggressive && fp8_for_binary16 && verdict.loss <= kDefaultMostKl)
+      for (size_t i = first; i < out.size(); ++i) out[i].cheaper_prompts = true;
+  }
   return out;
 }
 
@@ -298,7 +328,7 @@ bool SetupSearch::beats(const Tried& later, const Tried& best) const {
   // one that leaves them out too is not taken for its rounds.
   if (!l.block_drafters && holds_all(best.quote)) return false;
   const double ms = mean_ms(later.quote), least = mean_ms(best.quote);
-  return ms > 0 && ms < least * (1 - kFasterRound);
+  return ms > 0 && (ms < least * (1 - kFasterRound) || (options_[later.option].cheaper_prompts && ms <= least));
 }
 
 bool SetupSearch::twin_next() const {

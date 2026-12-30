@@ -21,7 +21,8 @@
 // whose warps each hold their value columns' state over every key dim and so
 // compute a chunk's products without exchanging them (one barrier a chunk), and
 // which writes O in bf16 (each float32 value rounded once), half the bytes for
-// the gated norm to read.
+// the gated norm to read.  A gated delta product's fused pass (gdp_chunk) has
+// kernels of its own: an output a token, not a row.
 //
 // Precision (as vLLM's and SGLang's chunked kernels, FLA's chunk_gated_delta_rule):
 // every product's inputs rounded to bf16, the sums in float32; T is solved in
@@ -237,6 +238,54 @@ __device__ __forceinline__ void chunk_cumsum(float* g, int lane) {
 
 static_assert(kChunk == 32, "a chunk is a warp's lanes (chunk_cumsum) and two 16-row blocks (the inverse)");
 
+// L (strictly lower), its T, and the inverse's X = L10 T00.
+struct TriMats {
+  float l[kChunk][kLdF], t[kChunk][kLdF], x[16][17];
+};
+// m.t = (I + m.l)^-1 by a block's 128 threads: every thread's m.l is in place (a barrier behind it) at the call, and
+// m.t at the return.
+__device__ __forceinline__ void chunk_inverse(TriMats& m, int tid) {
+  const int warp = tid >> 5, lane = tid & 31;
+  // T = (I + L)^-1.  The diagonal blocks (warp b block b), by forward
+  // substitution, lane s building column s in registers:
+  // T[t][s] = -(L[t][s] + sum_{s < m < t} L[t][m] T[m][s]), m ascending.
+  if (warp < 2) {
+    const int b0 = 16 * warp, s = lane & 15;
+    float col[16];
+#pragma unroll
+    for (int t = 0; t < 16; ++t) {
+      float lrow[16];
+#pragma unroll
+      for (int j = 0; j < 16; ++j) lrow[j] = m.l[b0 + t][b0 + j];
+      float acc = m.l[b0 + t][b0 + s];
+#pragma unroll
+      for (int j = 1; j < 16; ++j)
+        if (j < t && j > s) acc = __fmaf_rn(lrow[j], col[j], acc);
+      col[t] = s < t ? -acc : (s == t ? 1.f : 0.f);
+      if (lane < 16) {
+        m.t[b0 + t][b0 + s] = col[t];
+        if (warp == 0) m.t[s][16 + t] = 0.f;  // the block above the diagonal: zero
+      }
+    }
+  }
+  __syncthreads();
+  // The block below: X = L10 T00, then T10 = -T11 X (float32, k ascending), two entries a thread.
+  for (int idx = tid; idx < 256; idx += 128) {
+    const int i = idx >> 4, j = idx & 15;
+    float x = 0.f;
+    for (int k = j; k < 16; ++k) x = __fmaf_rn(m.l[16 + i][k], m.t[k][j], x);
+    m.x[i][j] = x;
+  }
+  __syncthreads();
+  for (int idx = tid; idx < 256; idx += 128) {
+    const int i = idx >> 4, j = idx & 15;
+    float y = 0.f;
+    for (int k = 0; k <= i; ++k) y = __fmaf_rn(m.t[16 + i][16 + k], m.x[k][j], y);
+    m.t[16 + i][j] = -y;
+  }
+  __syncthreads();
+}
+
 // grid (chunks, nk); block 128: K K^T and Q K^T once per key head, then L, A
 // and T for each of its value heads in turn.  Warp w: the products' rows
 // 16 (w % 2) .. + 15, columns 16 (w / 2) .. + 15.
@@ -246,9 +295,7 @@ __global__ void __launch_bounds__(128) k_gdn_chunk_tri(GdnBufs bufs, int rows, i
     struct {
       Tile<kChunk, kLdK> k, q;
     } in;
-    struct {
-      float l[kChunk][kLdF], t[kChunk][kLdF], x[16][17];  // L, T, and X = L10 T00
-    } m;  // once K and Q are used
+    TriMats m;  // once K and Q are used
   } u;
   __shared__ float sg[kChunk], sb[kChunk];
   const GdnDims d = bufs.d;
@@ -292,44 +339,7 @@ __global__ void __launch_bounds__(128) k_gdn_chunk_tri(GdnBufs bufs, int rows, i
         *reinterpret_cast<uint32_t*>(A + t * kChunk + s) = pack_bf16(av[0], av[1]);
       }
     __syncthreads();
-    // T = (I + L)^-1.  The diagonal blocks (warp b block b), by forward
-    // substitution, lane s building column s in registers:
-    // T[t][s] = -(L[t][s] + sum_{s < m < t} L[t][m] T[m][s]), m ascending.
-    if (warp < 2) {
-      const int b0 = 16 * warp, s = lane & 15;
-      float col[16];
-#pragma unroll
-      for (int t = 0; t < 16; ++t) {
-        float lrow[16];
-#pragma unroll
-        for (int m = 0; m < 16; ++m) lrow[m] = u.m.l[b0 + t][b0 + m];
-        float acc = u.m.l[b0 + t][b0 + s];
-#pragma unroll
-        for (int m = 1; m < 16; ++m)
-          if (m < t && m > s) acc = __fmaf_rn(lrow[m], col[m], acc);
-        col[t] = s < t ? -acc : (s == t ? 1.f : 0.f);
-        if (lane < 16) {
-          u.m.t[b0 + t][b0 + s] = col[t];
-          if (warp == 0) u.m.t[s][16 + t] = 0.f;  // the block above the diagonal: zero
-        }
-      }
-    }
-    __syncthreads();
-    // The block below: X = L10 T00, then T10 = -T11 X (float32, k ascending), two entries a thread.
-    for (int idx = tid; idx < 256; idx += 128) {
-      const int i = idx >> 4, j = idx & 15;
-      float x = 0.f;
-      for (int k = j; k < 16; ++k) x = __fmaf_rn(u.m.l[16 + i][k], u.m.t[k][j], x);
-      u.m.x[i][j] = x;
-    }
-    __syncthreads();
-    for (int idx = tid; idx < 256; idx += 128) {
-      const int i = idx >> 4, j = idx & 15;
-      float y = 0.f;
-      for (int k = 0; k <= i; ++k) y = __fmaf_rn(u.m.t[16 + i][16 + k], u.m.x[k][j], y);
-      u.m.t[16 + i][j] = -y;
-    }
-    __syncthreads();
+    chunk_inverse(u.m, tid);
     bf16* T = cs.T + at * kChunk * kChunk;
     for (int idx = tid; idx < kChunk * kChunk / 2; idx += 128) {
       const int t = idx / (kChunk / 2), s2 = 2 * (idx % (kChunk / 2));
@@ -783,6 +793,288 @@ __global__ void __launch_bounds__(32 * kAllWarps, 2)
   store_state(Sh);
 }
 
+// ---- A gated delta product's chunks (gdp_chunk): kGdpUpdates rows a token, an output a token ----
+// gdn_chunk's products on gdp_conv_prep's rows.  Only a token's last row has a q and an output that is read, so Q, A
+// and O take a chunk's output rows alone: row i of them is the chunk's row t0 + u i (u = kGdpUpdates), at most 11 of
+// its 32, one 16-row tile.  The scan is k_gdn_chunk_scan_all16's (each warp its value columns' state) with v in
+// float32 and float32 outputs, so every sum adds k_gdn_chunk_scan's products in its order: its bits.
+constexpr int kOutRows = 16;                                       // rows of Q's and A's tile
+constexpr int kOutMost = (kChunk + kGdpUpdates - 1) / kGdpUpdates;  // output rows a chunk holds at most
+static_assert(kOutMost <= kOutRows, "a chunk's output rows are one tile");
+struct GdpChunkScratch {
+  bf16 *T, *A;  // per (chunk, value head): [32][32] and [16][32]
+  float *gam, *beta;
+};
+// The output rows of the chunk whose row 0 is the pass's row r0 (< 0: before it): the first in the chunk, and its token.
+__device__ __forceinline__ void out_rows(int r0, int& t0, int& token0) {
+  t0 = (kGdpUpdates - 1 + kChunk * kGdpUpdates - r0 % kGdpUpdates) % kGdpUpdates;
+  token0 = (r0 + t0 - (kGdpUpdates - 1)) / kGdpUpdates;  // exact
+}
+
+// k_gdn_chunk_tri with A's output rows alone.  grid (chunks, nk); block 128: warps 0, 1 and 3 K K^T's tiles (rows
+// 16 (w % 2) .., columns 16 (w / 2) ..; the fourth is above L's diagonal), warp 2 Q K^T's two.
+__global__ void __launch_bounds__(128) k_gdp_chunk_tri(GdnBufs bufs, int rows, int off, GdpChunkScratch cs) {
+  __shared__ __align__(16) union {
+    struct {
+      Tile<kChunk, kLdK> k;
+      Tile<kOutRows, kLdK> q;
+    } in;
+    TriMats m;  // once K and Q are used
+  } u;
+  __shared__ float sg[kChunk], sb[kChunk];
+  const GdnDims d = bufs.d;
+  const int c = blockIdx.x, kh = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int g = lane >> 2, tq = lane & 3, pr = 16 * (warp & 1), pc = 16 * (warp >> 1);
+  const int rep = d.rep(), r0 = c * kChunk - off, tokens = rows / kGdpUpdates;
+  int t0, token0;
+  out_rows(r0, t0, token0);
+  const float* B = bufs.base;
+  stage_rows<128>(u.in.k, qk_rows<true>(B, bufs.o_kn()), d.nk, kh, r0, rows, tid);
+  const bf16* qsrc = qk_rows<true>(B, bufs.o_qn());
+  for (int idx = tid; idx < kOutRows * kDK / 8; idx += 128) {
+    const int i = idx / (kDK / 8), e = (idx % (kDK / 8)) * 8, r = token0 + i;
+    const bool in = t0 + kGdpUpdates * i < kChunk && r >= 0 && r < tokens;
+    *reinterpret_cast<uint4*>(&u.in.q.v[i][e]) =
+        in ? *reinterpret_cast<const uint4*>(qsrc + (size_t(r) * d.nk + kh) * kDK + e) : make_uint4(0u, 0u, 0u, 0u);
+  }
+  __syncthreads();
+  float kk[2][4] = {}, qk[4][4] = {};
+  if (warp == 2) warp_mma<4>(qk, u.in.q, 0, u.in.k, 0, kDK, lane);
+  else warp_mma<2>(kk, u.in.k, pr, u.in.k, pc, kDK, lane);
+  for (int hv = 0; hv < rep; ++hv) {
+    const int h = d.value_head(kh, hv);
+    const size_t at = size_t(c) * d.nv + h;
+    __syncthreads();  // K and Q are read (their space becomes L and T); the last head's T is out
+    if (tid < kChunk) {
+      const int r = r0 + tid;
+      const bool in = r >= 0 && r < rows;
+      sg[tid] = in && r % kGdpUpdates == 0 ? B[bufs.o_g() + size_t(r / kGdpUpdates) * d.nv + h] : 0.f;
+      sb[tid] = in ? B[bufs.o_beta() + size_t(r) * d.nv + h] : 0.f;
+    }
+    __syncthreads();
+    if (warp == 0) chunk_cumsum(sg, lane);
+    __syncthreads();
+    if (warp == 2) {
+      bf16* A = cs.A + at * kOutRows * kChunk;
+#pragma unroll
+      for (int n = 0; n < 4; ++n)
+#pragma unroll
+        for (int e = 0; e < 4; e += 2) {  // (row i, s) and (i, s + 1), s even: one bf16 pair
+          const int i = g + 8 * (e >> 1), t = min(t0 + kGdpUpdates * i, kChunk - 1), s = 8 * n + 2 * tq;
+          *reinterpret_cast<uint32_t*>(A + i * kChunk + s) =
+              pack_bf16(s <= t ? expf(sg[t] - sg[s]) * qk[n][e] : 0.f,
+                        s + 1 <= t ? expf(sg[t] - sg[s + 1]) * qk[n][e + 1] : 0.f);
+        }
+    } else {
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int t = pr + g + 8 * (e >> 1), s = pc + 8 * n + 2 * tq + (e & 1);
+          u.m.l[t][s] = s < t ? sb[t] * expf(sg[t] - sg[s]) * kk[n][e] : 0.f;
+        }
+    }
+    __syncthreads();
+    chunk_inverse(u.m, tid);
+    bf16* T = cs.T + at * kChunk * kChunk;
+    for (int idx = tid; idx < kChunk * kChunk / 2; idx += 128) {
+      const int t = idx / (kChunk / 2), s2 = 2 * (idx % (kChunk / 2));
+      *reinterpret_cast<uint32_t*>(T + t * kChunk + s2) = pack_bf16(u.m.t[t][s2], u.m.t[t][s2 + 1]);
+    }
+    if (tid < kChunk) {
+      cs.gam[at * kChunk + tid] = sg[tid];
+      cs.beta[at * kChunk + tid] = sb[tid];
+    }
+  }
+}
+
+constexpr int kLdV32 = kBV + 8;  // V's float32 row stride: a warp's 8 rows of 8 columns on every bank twice
+struct GdpStage {
+  SwizTile<kChunk, kDK> k;
+  SwizTile<kOutRows, kDK> q;
+  SwizTile<kChunk, kChunk> t;
+  SwizTile<kOutRows, kChunk> a;
+  float v[kChunk][kLdV32];
+  float gam[kChunk], beta[kChunk];
+};
+static_assert(sizeof(GdpStage) == 20736, "each stage and member starts 16-byte aligned for the 16-byte copies");
+// Stages of the scan's ring: the inputs of the next STAGES - 1 chunks are on their way while one computes.  Four (one
+// block an SM) where the scan's blocks are no more than the SMs, else two (two blocks an SM): the same bits.
+constexpr int kDeepStages = 4, kWideStages = 2;
+
+// grid (nv, dv / kBV); block 32 kAllWarps.  O float32 [tokens][nv dv].
+template <int STAGES>
+__global__ void __launch_bounds__(32 * kAllWarps, STAGES == kDeepStages ? 1 : 2)
+    k_gdp_chunk_scan(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, float* out, int rows,
+                     int off, int chunks, GdpChunkScratch cs, int snap_sel, int snap_chunks) {
+  constexpr int NT = 32 * kAllWarps, U = kGdpUpdates;
+  extern __shared__ __align__(16) unsigned char smem_raw[];
+  GdpStage* const ring = reinterpret_cast<GdpStage*>(smem_raw);
+  const GdnDims d = bufs.d;
+  const int h = blockIdx.x, j0 = blockIdx.y * kBV, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int g = lane >> 2, tq = lane & 3, jw = kAllCols * warp;
+  const int kh = d.key_head(h), vd = d.nv * d.dv, tokens = rows / U;
+  const float* B = bufs.base;
+  float* Sh = S + size_t(slot_of(P, sel)) * s_stride + size_t(h) * d.dv * kDK;
+  float* Ssnap = snap_sel >= 0 ? S + size_t(slot_of(P, snap_sel)) * s_stride + size_t(h) * d.dv * kDK : nullptr;
+  const bf16* ksrc = qk_rows<true>(B, bufs.o_kn());
+  const bf16* qsrc = qk_rows<true>(B, bufs.o_qn());
+  const float* vsrc = B + bufs.o_v() + h * d.dv + j0;
+  constexpr int KC = kChunk * kDK / 8 / NT, VC = kChunk * kBV / 4 / NT, TC = kChunk * kChunk / 8 / NT;
+  static_assert(KC * NT * 8 == kChunk * kDK && VC * NT * 4 == kChunk * kBV && TC * NT * 8 == kChunk * kChunk,
+                "a chunk's copies spread evenly over the threads");
+  // Chunk c's inputs into its stage by cp.async (rows outside the pass zero), one commit group (an empty one past the
+  // last chunk, so that the groups behind chunk c's are always STAGES - 2).
+  auto fetch = [&](int c) {
+    if (c < chunks) {
+      GdpStage& sg = ring[c % STAGES];
+      const int r0 = c * kChunk - off;
+      const size_t at = size_t(c) * d.nv + h;
+#pragma unroll
+      for (int n = 0; n < KC; ++n) {
+        const int idx = tid + n * NT, t = idx / (kDK / 8), i = (idx % (kDK / 8)) * 8, r = r0 + t;
+        const bool in = r >= 0 && r < rows;
+        cp_async16(&sg.k.v[t][sg.k.sw(t, i)], ksrc + (in ? (size_t(r) * d.nk + kh) * kDK + i : 0), in);
+      }
+      int t0, token0;
+      out_rows(r0, t0, token0);
+      // ldmatrix reads the whole tile, including rows with no output in this chunk.
+      for (int idx = tid; idx < kOutRows * kDK / 8; idx += NT) {
+        const int i = idx / (kDK / 8), e = (idx % (kDK / 8)) * 8, r = token0 + i;
+        const bool in = t0 + U * i < kChunk && r >= 0 && r < tokens;
+        cp_async16(&sg.q.v[i][sg.q.sw(i, e)], qsrc + (in ? (size_t(r) * d.nk + kh) * kDK + e : 0), in);
+      }
+#pragma unroll
+      for (int n = 0; n < VC; ++n) {
+        const int idx = tid + n * NT, t = idx / (kBV / 4), j = (idx % (kBV / 4)) * 4, r = r0 + t;
+        const bool in = r >= 0 && r < rows;
+        cp_async16(&sg.v[t][j], vsrc + (in ? size_t(r) * vd + j : 0), in);
+      }
+#pragma unroll
+      for (int n = 0; n < TC; ++n) {
+        const int idx = tid + n * NT, t = idx / (kChunk / 8), s = (idx % (kChunk / 8)) * 8;
+        cp_async16(&sg.t.v[t][sg.t.sw(t, s)], cs.T + (at * kChunk + t) * kChunk + s);
+      }
+      if (tid < kOutRows * kChunk / 8) {
+        const int i = tid / (kChunk / 8), s = (tid % (kChunk / 8)) * 8;
+        cp_async16(&sg.a.v[i][sg.a.sw(i, s)], cs.A + (at * kOutRows + i) * kChunk + s);
+      } else if (tid >= NT - kChunk / 2) {  // gamma and beta: 8 copies each
+        const int w = tid - (NT - kChunk / 2), e = (w % (kChunk / 4)) * 4;
+        const bool gm = w < kChunk / 4;
+        cp_async16((gm ? sg.gam : sg.beta) + e, (gm ? cs.gam : cs.beta) + at * kChunk + e);
+      }
+    }
+    cp_async_commit();
+  };
+#pragma unroll
+  for (int c = 0; c < STAGES - 1; ++c) fetch(c);
+  // The state in global memory is [dv][dk]: st[m][e] is S[j0 + jw + 2 tq + e % 2][16 m + g + 8 (e / 2)].
+  auto state_at = [&](int m, int e) {
+    return size_t(j0 + jw + 2 * tq + (e & 1)) * kDK + 16 * m + g + 8 * (e >> 1);
+  };
+  float st[kDK / 16][4];
+#pragma unroll
+  for (int m = 0; m < kDK / 16; ++m)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) st[m][e] = Sh[state_at(m, e)];
+  auto store_state = [&](float* dst) {
+#pragma unroll
+    for (int m = 0; m < kDK / 16; ++m)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) dst[state_at(m, e)] = st[m][e];
+  };
+  if (Ssnap && snap_chunks == 0) store_state(Ssnap);  // the pass starts at the boundary
+  for (int c = 0; c < chunks; ++c) {
+    const GdpStage& sg = ring[c % STAGES];
+    cp_async_wait<STAGES - 2>();  // this thread's copies of chunk c
+    __syncthreads();  // every thread's, and every warp is past chunk c - 1 (whose stage the next copies fill)
+    fetch(c + STAGES - 1);
+    const int r0 = c * kChunk - off;
+    int t0, token0;
+    out_rows(r0, t0, token0);
+    // P = K S^T and Q S^T over the key dims (ascending), one B fragment of the state for both
+    float p[2][4] = {}, o[4] = {};
+#pragma unroll
+    for (int kt = 0; kt < kDK / 16; ++kt) {
+      uint32_t b[2], ka[2][4], qa[4];
+      acc_to_b(b, st[kt][0], st[kt][1], st[kt][2], st[kt][3]);
+      frag_a_sw(ka[0], sg.k, 0, 16 * kt, lane);
+      frag_a_sw(ka[1], sg.k, 16, 16 * kt, lane);
+      frag_a_sw(qa, sg.q, 0, 16 * kt, lane);
+      mma_bf16(p[0], ka[0], b);
+      mma_bf16(p[1], ka[1], b);
+      mma_bf16(o, qa, b);
+    }
+    // Y = beta (V - G P) as U's B operand
+    const float glast = sg.gam[kChunk - 1];
+    uint32_t yb[2][2];
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+      const int lo = 16 * m + g, hi = lo + 8;
+      const float2 vlo = *reinterpret_cast<const float2*>(&sg.v[lo][jw + 2 * tq]);
+      const float2 vhi = *reinterpret_cast<const float2*>(&sg.v[hi][jw + 2 * tq]);
+      const float ga = expf(sg.gam[lo]), gb = expf(sg.gam[hi]), ba = sg.beta[lo], bb = sg.beta[hi];
+      acc_to_b(yb[m], ba * (vlo.x - ga * p[m][0]), ba * (vlo.y - ga * p[m][1]), bb * (vhi.x - gb * p[m][2]),
+               bb * (vhi.y - gb * p[m][3]));
+    }
+    // U = T Y (T lower triangular: its block above the diagonal, zero, left out)
+    float u[2][4] = {};
+    {
+      uint32_t a[3][4];
+      frag_a_sw(a[0], sg.t, 0, 0, lane);
+      frag_a_sw(a[1], sg.t, 16, 0, lane);
+      frag_a_sw(a[2], sg.t, 16, 16, lane);
+      mma_bf16(u[0], a[0], yb[0]);
+      mma_bf16(u[1], a[1], yb[0]);
+      mma_bf16(u[1], a[2], yb[1]);
+    }
+    uint32_t ub[2][2], fb[2][2];
+#pragma unroll
+    for (int kt = 0; kt < 2; ++kt) {
+      const float fa = expf(glast - sg.gam[16 * kt + g]), fc = expf(glast - sg.gam[16 * kt + g + 8]);
+      acc_to_b(ub[kt], u[kt][0], u[kt][1], u[kt][2], u[kt][3]);
+      acc_to_b(fb[kt], fa * u[kt][0], fa * u[kt][1], fc * u[kt][2], fc * u[kt][3]);
+    }
+    // O = G (Q S^T) + A U on the output rows
+    {
+      const int t_lo = t0 + U * g, t_hi = t_lo + U * 8;
+      const bool in_lo = t_lo < kChunk && token0 + g >= 0 && token0 + g < tokens;
+      const bool in_hi = t_hi < kChunk && token0 + g + 8 >= 0 && token0 + g + 8 < tokens;
+      const float ga = expf(sg.gam[min(t_lo, kChunk - 1)]), gb = expf(sg.gam[min(t_hi, kChunk - 1)]);
+      o[0] *= ga, o[1] *= ga, o[2] *= gb, o[3] *= gb;
+      uint32_t a[2][4];
+      frag_a_sw(a[0], sg.a, 0, 0, lane);
+      frag_a_sw(a[1], sg.a, 0, 16, lane);
+      mma_bf16(o, a[0], ub[0]);
+      mma_bf16(o, a[1], ub[1]);
+      float* at = out + h * d.dv + j0 + jw + 2 * tq;
+      if (in_lo) *reinterpret_cast<float2*>(at + size_t(token0 + g) * vd) = make_float2(o[0], o[1]);
+      if (in_hi) *reinterpret_cast<float2*>(at + size_t(token0 + g + 8) * vd) = make_float2(o[2], o[3]);
+    }
+    // S^T' = G_last S^T + K^T (f U), the chunk's rows ascending (four key-dim tiles' products in turn, so that none
+    // waits for the one before it)
+    const float decay = expf(glast);
+#pragma unroll
+    for (int m = 0; m < kDK / 16; m += 4) {
+      uint32_t ka[2][4][4];
+#pragma unroll
+      for (int kt = 0; kt < 2; ++kt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) frag_a_t_sw(ka[kt][i], sg.k, 16 * (m + i), 16 * kt, lane);
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) st[m + i][e] *= decay;
+#pragma unroll
+      for (int kt = 0; kt < 2; ++kt)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) mma_bf16(st[m + i], ka[kt][i], fb[kt]);
+    }
+    if (Ssnap && c + 1 == snap_chunks) store_state(Ssnap);  // the state at the boundary
+  }
+  store_state(Sh);
+}
+
 // ---- Mamba-2 (FLYX_GDN_RULE_SSM) chunked Structured State Space Duality (SSD) on TF32 tensor cores ----
 // Mamba-2's B (K) and C (Q) are not L2-normalized, so naive bf16 MMA can drift on wide dynamic ranges; TF32 MMA
 // (mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32, 10-bit mantissa + full 8-bit FP32 exponent, sm_80+) needs no
@@ -1109,6 +1401,12 @@ bool scan_smem_ok() {
   return ok;
 }
 
+template <int STAGES>
+bool gdp_scan_smem_ok() {
+  static const bool ok = set_dynamic_smem(k_gdp_chunk_scan<STAGES>, STAGES * sizeof(GdpStage), true);
+  return ok;
+}
+
 // The intermediates go into [0, bufs.o_v()) (sized for max_chunks of this prefill buffer): T and A in bf16 (or
 // Mamba-2's float32 A), gamma and beta/dt in float32, the floats 16-byte aligned (1088 floats a chunk and head).
 bool chunk_fits(const float* S, size_t s_stride, const GdnBufs& bufs, const float* out, int rows) {
@@ -1218,6 +1516,38 @@ bool gdn_chunk_all16(float* S, size_t s_stride, int sel, GdnBufs bufs, const Dev
   // out16 aliases a float32 buffer of the same rows (chunk_fits' 8-byte alignment holds for the 4-byte pair stores).
   return launch_chunk<true, true>(S, s_stride, sel, bufs, P, pos0, reinterpret_cast<float*>(out16), rows, st, snap_sel,
                                   snap_row);
+}
+
+bool gdp_chunk_fits(const float* S, size_t s_stride, const GdnBufs& bufs, const float* out, int tokens) {
+  return !bufs.d.ssm && chunk_fits(S, s_stride, bufs, out, kGdpUpdates * tokens) && gdp_scan_smem_ok<kDeepStages>() &&
+         gdp_scan_smem_ok<kWideStages>();
+}
+
+bool gdp_chunk(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, int pos0, float* out, int tokens,
+               cudaStream_t st, int snap_sel, int snap_token) {
+  if (!gdp_chunk_fits(S, s_stride, bufs, out, tokens)) return false;
+  const GdnDims& d = bufs.d;
+  // Rows from position kGdpUpdates pos0, whose place in its chunk is that of (kGdpUpdates (pos0 % kChunk)).
+  const int rows = kGdpUpdates * tokens, first = kGdpUpdates * (pos0 % kChunk), off = first % kChunk;
+  const int chunks = (off + rows + kChunk - 1) / kChunk;
+  const int snap_row = kGdpUpdates * snap_token;
+  const bool snap = snap_sel >= 0 && snap_token >= 0 && snap_token < tokens && (off + snap_row) % kChunk == 0;
+  const int snap_slot = snap ? snap_sel : -1, snap_chunks = snap ? (off + snap_row) / kChunk : -1;
+  const size_t ph = size_t(chunks) * d.nv;
+  GdpChunkScratch cs;
+  cs.T = reinterpret_cast<bf16*>(bufs.base);
+  cs.A = cs.T + ph * kChunk * kChunk;
+  cs.gam = reinterpret_cast<float*>(cs.A + ph * kOutRows * kChunk);
+  cs.beta = cs.gam + ph * kChunk;
+  k_gdp_chunk_tri<<<dim3(chunks, d.nk), 128, 0, st>>>(bufs, rows, off, cs);
+  const dim3 grid(d.nv, d.dv / kBV);
+  if (int(grid.x * grid.y) <= device_sm_count())
+    k_gdp_chunk_scan<kDeepStages><<<grid, 32 * kAllWarps, kDeepStages * sizeof(GdpStage), st>>>(
+        S, s_stride, sel, bufs, P, out, rows, off, chunks, cs, snap_slot, snap_chunks);
+  else
+    k_gdp_chunk_scan<kWideStages><<<grid, 32 * kAllWarps, kWideStages * sizeof(GdpStage), st>>>(
+        S, s_stride, sel, bufs, P, out, rows, off, chunks, cs, snap_slot, snap_chunks);
+  return true;
 }
 
 }  // namespace flyx::cuda

@@ -11,7 +11,6 @@
 #include <memory>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <string>
 #include <variant>
@@ -32,8 +31,9 @@ struct Lin {
   float* rs = nullptr;
   // Control projections use these exact values with float32 inputs in rounds. Larger prefill passes use w.
   RoundWeight round{};
-  // FLYX_ACT_F32 (an F32 or BF16 weight) and a DSA indexer's float head weights (dsa_head_weights): round's values on
-  // float32 inputs in passes of every length too, never w's bf16 GEMM (gemm: linear_f32_pass past 16 rows).
+  // FLYX_ACT_F32 (an F32 or BF16 weight) and a DSA indexer's float head weights (dsa_head_weights): round's values in
+  // passes of every length too, never w's bf16 GEMM (gemm: past 16 rows router_f32_pass, each float32 input as two bf16
+  // parts, or linear_f32_pass, the float32 inputs as they are).
   bool f32_inputs = false;
   std::vector<BlockMat> blk{};
   bool packed() const { return !blk.empty(); }
@@ -692,7 +692,7 @@ struct MoeBlock {
   // moe_layer) and on the GPU (resident or read from their mapped pages), never on the CPU.
   Adapters lora;
   // Paged Class 4 (expert_group) state, populated by paged::bind_paged_weights:
-  // when non-empty, moe_layer executes exclusively through paged_groups (no MappedExpertPair / prefill_ring_).
+  // When non-empty, moe_layer executes exclusively through paged_groups.
   std::vector<PagedExpertGroup> paged_groups;
   const uint8_t* const* paged_group_bases_dev = nullptr;  // device [n_groups] base ptrs (dev or host_read)
   const uint8_t* const* paged_group_hosts_dev = nullptr;  // device [n_groups] GPU-mapped host ptrs (for gather)
@@ -710,7 +710,7 @@ struct MoeBlock {
   // Whether a prompt pass on the decode layout reads every expert off the device through the group table: pinned
   // pages, or pageable groups the pass stages first, the routed ones (MoeRun::paged_experts), none on the CPU.
   bool paged_cold_pass_readable = false;
-  // Paged hybrid cold-expert state preserved from MappedExpertPair/HybridPool before legacy plane release.
+  // The paged experts the CPU can read and the decode plan's split.
   const uint8_t* paged_cpu_ok_dev = nullptr;       // device [n_experts] 0/1: off-GPU & pinned host_ptr readable by CPU
   flyx_cold_split paged_split{};
   bool paged_hybrid_down = false;
@@ -719,6 +719,8 @@ struct MoeBlock {
   // Set while the decode plan's rounds run the layer's expert cache (paged/expert_cache.h): the tables a round plans
   // with once it has routed, ahead of the GEMMs that read them.
   const ExpertCacheTables* paged_cache = nullptr;
+  // Beside it, where those rounds may leave some of the experts they miss to the CPU (ExpertCacheSplit::handed).
+  uint8_t* paged_cache_handed = nullptr;
   bool paged_any_pageable_cold = false;   // true iff >= 1 off-GPU expert_group stays in PageablePool during decode
 };
 

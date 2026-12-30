@@ -5,6 +5,7 @@
 //   flyx chat     MODEL                                          interactive, multi-turn
 //   flyx bench    MODEL [-n N] [--json [FILE]]                   speed and draft acceptance
 //   flyx bench    MODEL --prompts FILE.jsonl [--suffix S] [--limit N] [--json [FILE]]   ... on a prompt set
+//   flyx bench    --url URL --prompts IDS.jsonl [--api API]         streamed server benchmark
 //   flyx tokenize MODEL "text"                                   print token ids
 //   flyx template MODEL MESSAGES.json [--no-think]               render the chat template
 //   flyx serve    MODEL [--port 8080] [options]                  OpenAI / Anthropic HTTP API (apps/flyx-server/)
@@ -38,6 +39,7 @@
 #include "apps/common/model_source.h"
 #include "apps/common/numbers.h"
 #include "apps/common/version.h"
+#include "apps/flyx-cli/bench_url.h"
 #include "apps/flyx-cli/monitor.h"
 #include "apps/flyx-cli/pack.h"
 #include "apps/flyx-server/ui_launch.h"
@@ -76,6 +78,7 @@ struct Args {
   bool n_given = false;     // -n was on the command line (a prompt set's default is its own)
   std::string json_file;    // --json FILE: the record goes there, not to stdout
   std::string prompts, suffix;  // bench --prompts FILE.jsonl, --suffix S
+  bench::Server remote;
   bool reuse_session = false;  // bench: preserve one session across the prompt set
   int limit = 0;                // bench --limit N: the first N prompts of the set (0: all)
   std::vector<std::string> images;   // run --image FILE (repeatable)
@@ -108,6 +111,10 @@ constexpr int kPromptSetMaxNew = 512;
 [[noreturn]] void usage(bool asked = false) {
   std::fprintf(asked ? stdout : stderr,
                "usage: flyx {run|chat|bench|capture|score|tokenize|template} MODEL [options]\n"
+               "       flyx bench --url http://HOST:PORT --prompts IDS.jsonl [-n N] [--json [FILE]]\n"
+               "                  [--api flyx|llamacpp|sglang|basalt] [--warmup N] [--repeat N]\n"
+               "                  Stream token IDs, greedy, fixed length (default 512), no prefix reuse.\n"
+               "                  Warm up with the first prompt (default 0), then repeat the set (default 1).\n"
                "       flyx capture MODEL [--lora PATH] (-p TEXT | --prompt-file F | --tokens 1,2,3 |\n"
                "                          --messages FILE [--tools FILE]) --layers 0,3\n"
                "                          --projections gdn.out,attn.o,mlp.down [--sides in,out]\n"
@@ -190,19 +197,35 @@ Args parse(int argc, char** argv) {
   if (std::none_of(std::begin(kCommands), std::end(kCommands), [&](const char* c) { return a.cmd == c; }))
     bad_usage("unknown command '" + a.cmd + "'");
   if (argc < 3) bad_usage(a.cmd + " needs a model: a .gguf or .flyx file, or a Hugging Face name");
-  a.model = argv[2];
+  const bool remote = a.cmd == "bench" && std::string_view(argv[2]) == "--url";
+  if (!remote) a.model = argv[2];
   if (asks_help(a.model)) usage(true);
   a.command.assign(argv, argv + argc);
   bool no_think = false;
   ojson chat_defaults = ojson::object();
-  for (int i = 3; i < argc; ++i) {
+  for (int i = remote ? 2 : 3; i < argc; ++i) {
     std::string s = argv[i];
     auto next = [&]() -> std::string {
       if (i + 1 >= argc) bad_usage(s + " needs a value");
       return argv[++i];
     };
     if (asks_help(s)) usage(true);
-    if (s == "-p") {
+    if (s == "-n") {
+      a.n = apps::whole_flag("-n", next(), 0, INT_MAX);
+      a.n_given = true;
+    } else if (s == "--ignore-eos") a.ignore_eos = true;
+    else if (s == "--prompts") a.prompts = next();
+    else if (s == "--limit") a.limit = apps::whole_flag("--limit", next(), 0, INT_MAX);
+    else if (s == "--json") {
+      a.json = true;
+      if (i + 1 < argc && argv[i + 1][0] != '-') a.json_file = next();
+    } else if (remote) {
+      if (s == "--url" && i == 2) a.remote.url = next();
+      else if (s == "--api") a.remote.api = next();
+      else if (s == "--warmup") a.remote.warmup = apps::whole_flag("--warmup", next(), 0, INT_MAX);
+      else if (s == "--repeat") a.remote.repeat = apps::whole_flag("--repeat", next(), 1, INT_MAX);
+      else bad_usage("unsupported option for bench --url: " + s);
+    } else if (s == "-p") {
       a.prompt = next();
       a.cap_prompt_given = true;
     } else if (s == "-f" || ((a.cmd == "capture" || a.cmd == "score") && s == "--prompt-file")) {
@@ -237,19 +260,12 @@ Args parse(int argc, char** argv) {
     else if (a.cmd == "capture" && s == "--sides") a.cap_sides = next();
     else if (a.cmd == "capture" && s == "--positions") a.cap_positions = next();
     else if (a.cmd == "capture" && (s == "-o" || s == "--out")) a.out_file = next();
-    else if (s == "-n") a.n = apps::whole_flag("-n", next(), 0, INT_MAX), a.n_given = true;
-    else if (s == "--ignore-eos") a.ignore_eos = true;
     else if (s == "--sampling-profile" && a.cmd == "chat")
       a.sampling_overrides.thinking_profile = apps::thinking_profile_flag(next());
     else if (apps::sampling_flag(s, next, &a.sampling_overrides, true)) continue;
     else if (s == "-v") a.verbose = 1;
-    else if (s == "--json") {
-      a.json = true;
-      if (i + 1 < argc && argv[i + 1][0] != '-') a.json_file = next();
-    } else if (s == "--prompts") a.prompts = next();
     else if (s == "--suffix") a.suffix = next();
     else if (s == "--reuse-session") a.reuse_session = true;
-    else if (s == "--limit") a.limit = apps::whole_flag("--limit", next(), 0, INT_MAX);
     else if (s == "--rounds") a.rounds = next();
     else if (a.cmd == "solve-plan" && s == "--out") a.out_file = next();
     else if (a.cmd == "solve-plan" && s == "--rows") a.solve_rows = apps::whole_flag("--rows", next(), 1, INT_MAX);
@@ -273,6 +289,11 @@ Args parse(int argc, char** argv) {
       continue;
     } else if (a.extra.empty() && !s.empty() && s[0] != '-') a.extra = s;
     else bad_usage(!s.empty() && s[0] == '-' ? "unknown option " + s : "unexpected argument '" + s + "'");
+  }
+  if (remote) {
+    if (a.remote.url.empty() || a.prompts.empty()) bad_usage("bench --url needs a server URL and --prompts IDS.jsonl");
+    if (a.n_given && a.n < 2) bad_usage("bench --url needs at least two output tokens");
+    return a;
   }
   a.sampling_overrides.apply(&a.sampling);
   if (no_think) chat_defaults["enable_thinking"] = false;
@@ -804,7 +825,13 @@ int cmd_bench_prompts(const Args& a) {
     std::string err;
     bool ok = false;
     try {
-      ok = prompt_set_request(ojson::parse(line), suffix, &rq, &err);
+      const auto j = ojson::parse(line);
+      ok = prompt_set_request(j, suffix, &rq, &err);
+      if (ok && !a.remote.url.empty() && (rq.tokens.empty() || j.contains("prefill_chunk") ||
+                                        j.contains("uniform_decode_experts") || j.value("prefix_reuse", false))) {
+        err = "bench --url requires pre-tokenized ids without engine overrides or prefix reuse";
+        ok = false;
+      }
     } catch (const std::exception& ex) {
       err = ex.what();
     }
@@ -816,8 +843,20 @@ int cmd_bench_prompts(const Args& a) {
   std::ofstream out;
   if (!open_record(a, &out)) return 1;
 
-  auto e = load(a);
   const int max_new = a.n_given ? a.n : kPromptSetMaxNew;
+  if (!a.remote.url.empty()) {
+    try {
+      auto report = bench::measure(a.remote, set, max_new);
+      if (!a.json) return 0;
+      report["client_version"] = apps::kVersion;
+      report["command"] = a.command;
+      return write_record(report.dump() + "\n", a, out) ? 0 : 1;
+    } catch (const std::exception& ex) {
+      std::fprintf(stderr, "error: bench --url: %s\n", ex.what());
+      return 1;
+    }
+  }
+  auto e = load(a);
   // The prompts as tokens (a fresh session's: no history to continue), each one the engine can run.  Each stays with
   // its PreparedRequest, which owns the reply grammar its GenerateRequest points to: a chat without thinking has one
   // where only a grammar keeps the thinking out (Inkling-2's format).
@@ -1606,6 +1645,7 @@ int run_command(int argc, char** argv) {
   if (argc >= 2 && std::strcmp(argv[1], "pack") == 0) return flyx::pack::run(argc, argv);
   Args a = parse(argc, argv);
   if (!writes_no_input(a)) return 1;  // the files named here, before a Hub model is fetched; again for what it adds
+  if (!a.remote.url.empty()) return cmd_bench_prompts(a);
   {  // a Hugging Face name: its files fetched; the drafters only for the commands that draft
     std::string err;
     const bool engine = a.cmd == "run" || a.cmd == "chat" || a.cmd == "bench" || a.cmd == "capture" ||

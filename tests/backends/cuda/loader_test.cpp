@@ -3625,9 +3625,9 @@ void backend_abilities_report() {
           "kept taps: their rows, a read of the drafter's context weights a FLYX_MAX_ROWS of them (settle_kept)");
 }
 
-// Experts the CPU computes none of and open refuses the CPU options for (cpu_path_refusal): latent ones, NemoChonk's
-// squared-ReLU experts on latent rows, and SwiGLU's on latent rows too; squared-ReLU experts on hidden rows are refused
-// nothing (Nemotron-H's).  open refuses each option that hands them to the CPU, naming the first such layer; the mapped
+// Experts the CPU computes none of and open refuses the CPU options for (cpu_path_refusal): latent ones but squared-ReLU
+// ones in MXFP4 on 8-bit inputs (NemoChonk's, whose expert cache leaves the CPU part of its misses), both projections
+// so; squared-ReLU experts on hidden rows are refused nothing (Nemotron-H's).  open refuses each option that hands them to the CPU, naming the first such layer; the mapped
 // path, exact (which names no processor) and no option are not refused for it.  An MTP layer's MoE is the drafter's: it
 // refuses nothing.  With no such option the planner has no CPU work for these layers either: their capability bits have
 // none (paged_test.cpp's latent and squared-ReLU layers, tests/core/plan/cold_layer_caps_test.cpp).
@@ -3635,14 +3635,29 @@ void experts_without_cpu_path() {
   using M = ::flyx::test::LatentExperts;
   const std::string at = "moe block " + std::to_string(M::kMoe) + ": its experts have no CPU path ";
   M model;
-  require(cpu_path_refusal(model.desc) == at + "(latent experts)", "NemoChonk's experts");
+  require(cpu_path_refusal(model.desc, true) == at + "(latent experts)", "NemoChonk's experts in float32");
+  {
+    M mx;
+    const flyx_moe_block& e = mx.blocks[M::kMoe].moe;
+    for (const int w : {e.gate_up, e.down}) {
+      require(!cpu_path_refusal(mx.desc, true).empty(), "one of the two projections in MXFP4 on 8-bit inputs: refused");
+      mx.views[size_t(w)].dtype = FLYX_DT_GGML_MXFP4;
+      mx.weights[size_t(w)].activations = FLYX_ACT_Q8;
+    }
+    require(cpu_path_refusal(mx.desc, true).empty() && latent_experts(mx.desc), "both in MXFP4 on 8-bit inputs: taken");
+    require(open_refusal(mx.desc, "blocks=bf16,expert_path=hybrid") ==
+                at + "(latent experts). Use expert_path=mapped instead of expert_path=hybrid.",
+            "expanding MXFP4 experts to bf16 removes the CPU path");
+    mx.weights[size_t(e.down)].activations = FLYX_ACT_FORMAT;
+    require(cpu_path_refusal(mx.desc, true) == at + "(latent experts)", "MXFP4 on other inputs: refused");
+  }
   {
     M wide;  // its latent layer dense: the squared-ReLU experts on hidden rows alone
     wide.blocks[M::kMoe] = wide.blocks[M::kSwiglu];
-    require(cpu_path_refusal(wide.desc).empty(), "squared-ReLU experts on the hidden rows: no option refused");
+    require(cpu_path_refusal(wide.desc, true).empty(), "squared-ReLU experts on the hidden rows: no option refused");
     wide.blocks[M::kWide].moe.act = FLYX_MOE_SWIGLU;
     wide.blocks[M::kWide].moe.latent = M::kLatent;
-    require(cpu_path_refusal(wide.desc) ==
+    require(cpu_path_refusal(wide.desc, true) ==
                 "moe block " + std::to_string(M::kWide) + ": its experts have no CPU path (latent experts)",
             "latent experts");
   }
@@ -3652,15 +3667,13 @@ void experts_without_cpu_path() {
     draft.blocks[M::kMlp] = flyx_block{};
     draft.blocks[M::kMlp].kind = FLYX_BLOCK_MTP;
     draft.blocks[M::kMlp].mtp.mlp = M::kMoe;
-    require(cpu_path_refusal(draft.desc).empty(), "an MTP layer's experts are the drafter's");
+    require(cpu_path_refusal(draft.desc, true).empty(), "an MTP layer's experts are the drafter's");
   }
-  for (const char* option : {"expert_path=hybrid", "expert_hybrid=1", "expert_hybrid=2"}) {
-    const std::string error = open_refusal(model.desc, option);
-    require(error == at + "(latent experts). Use expert_path=mapped instead of " + option + ".",
-            (std::string("open refuses ") + option + " (" + error + ")").c_str());
-  }
-  for (const char* option : {"", "expert_path=auto", "expert_path=mapped", "expert_path=mapped,expert_hybrid=0",
-                             "expert_path=exact", "expert_path=exact,moe_nvfp4_rounds=mma"}) {
+  require(open_refusal(model.desc, "expert_path=hybrid") ==
+              at + "(latent experts). Use expert_path=mapped instead of expert_path=hybrid.",
+          "open refuses hybrid computation on unsupported latent experts");
+  for (const char* option : {"", "expert_path=auto", "expert_path=mapped", "expert_path=exact",
+                             "expert_path=exact,moe_nvfp4_rounds=mma"}) {
     const flyx_backend_api* api = flyx_backend_get_api();
     flyx_open_options opts{};
     opts.options = option;
@@ -4248,6 +4261,66 @@ void mxfp4_pass_needs() {
   require(!q8_passes({gateless(mx, mx), block(FLYX_MOE_SWIGLU, true, mx, mx)}) &&
               !q8_passes({gateless(mx, mx), block(FLYX_MOE_SITU, false, mx, mx)}),
           "gateless MXFP4 experts beside gated ones that take the GGML blocks' kernels: not");
+  // those passes on MXFP8 inputs (RowNeeds::moe_mxfp4_mxfp8_passes): by the options, and where every MXFP4 expert
+  // matrix is a gateless block's up or down of a shape the kernel takes
+  auto mxfp8_passes = [](std::vector<Block> blocks, bool asked = true, bool mmq = true) {
+    BackendOptions o;
+    o.kernels.moe_pass_mxfp8 = asked;
+    o.kernels.moe_mmq = mmq;
+    flyx_bmodel m(o);
+    m.hidden = 64;
+    m.blocks = std::move(blocks);
+    const RowNeeds n = row_needs(&m);
+    require(!n.moe_mxfp4_mxfp8_passes || n.moe_mxfp4_q8_passes, "MXFP8 passes are the 8-bit pass kernel's alone");
+    return n.moe_mxfp4_mxfp8_passes;
+  };
+  require(mxfp8_passes({gateless(mx, mx)}) && mxfp8_passes({gateless(mx, mx), gateless(q8, q8)}) &&
+              mxfp8_passes({gateless(mx, mx), block(FLYX_MOE_SWIGLU, true, q8, q8)}),
+          "gateless MXFP4 experts asked for MXFP8 passes, alone or beside a layer without MXFP4 experts: they take them");
+  require(!mxfp8_passes({gateless(mx, mx)}, false), "... not asked for: 8-bit inputs");
+  require(!mxfp8_passes({gateless(mx, mx)}, true, false), "... with moe_mmq=0: the kernels with the rounds' bits");
+  require(!mxfp8_passes({gateless(q8, mx)}) && !mxfp8_passes({gateless(mx, q8)}) &&
+              !mxfp8_passes({gateless(mx, mx), gateless(q8, mx)}) && !mxfp8_passes({gateless(q8, q8)}),
+          "a gateless block with one projection MXFP4, or none: not");
+  require(!mxfp8_passes({block(FLYX_MOE_SWIGLU_OAI, false, mx, mx)}) &&
+              !mxfp8_passes({gateless(mx, mx), block(FLYX_MOE_SWIGLU, true, mx, mx)}) &&
+              !mxfp8_passes({gateless(mx, mx), block(FLYX_MOE_SWIGLU_OAI, false, mx, mx)}),
+          "gated MXFP4 experts, alone or beside gateless ones: not");
+  auto shaped = [&](int hidden, int latent, int inter, int n_experts) {
+    MoeBlock f = gateless(mx, mx);
+    f.hidden = hidden;
+    f.latent = latent;
+    f.inter = inter;
+    f.n_experts = f.gate_up.n_experts = f.down.n_experts = n_experts;
+    f.gate_up.N = inter;
+    f.down.N = f.expert_in();
+    return f;
+  };
+  require(mxfp8_passes({shaped(3072, 768, 4096, 512)}) && mxfp8_passes({shaped(5632, 1536, 7168, 512)}),
+          "NemoChonk Nano's and Flash's latent experts: they take them");
+  require(!mxfp8_passes({shaped(64, 0, 96, 8)}) && !mxfp8_passes({shaped(96, 0, 64, 8)}) &&
+              !mxfp8_passes({shaped(64, 96, 64, 8)}),
+          "a K off 64, down's, up's or the latent up's: not");
+  require(mxfp8_passes({shaped(1024, 0, 8192, 1023)}) && !mxfp8_passes({shaped(1024, 0, 8192, 1024)}),
+          "codes past 32-bit offsets (2^32 bytes a matrix): not");
+  // A paged layer before its first group is bound: by its description, its matrices without addresses.
+  auto described = [&](int up_dtype, int down_dtype) {
+    MoeBlock f = gateless(up_dtype, down_dtype);
+    auto l = std::make_shared<PagedExpertLayer>();
+    l->gate_up.dtype = up_dtype;
+    l->down.dtype = down_dtype;
+    l->gate_up.layout.format = l->down.layout.format = ExpertLayout::ggml_blocks;
+    l->gate_up.activations = l->down.activations = FLYX_ACT_Q8;
+    l->gate_up.experts = l->down.experts = f.n_experts;
+    l->gate_up.rows = f.gate_up.N;
+    l->down.rows = f.down.N;
+    f.described_experts = l;
+    f.gate_up.blk.data = f.down.blk.data = nullptr;
+    return f;
+  };
+  require(mxfp8_passes({described(mx, mx)}) && !mxfp8_passes({described(q8, mx)}) &&
+              !mxfp8_passes({described(mx, q8)}),
+          "a paged layer: by its description, as a resident one");
 }
 
 // A prefill pass's MoE stage (state.cpp's moe_stage_size).  Experts in bf16 take a pass's rows from its bf16 view
@@ -4415,7 +4488,8 @@ void latent_mxfp4_stage_bounded() {
       for (int64_t n : shape) t.shape[t.ndim++] = n;
       t.nbytes = bytes;
       tensors.push_back(t);
-      weights.push_back({&tensors.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+      weights.push_back({&tensors.back(), nullptr, nullptr,
+                         dtype == FLYX_DT_GGML_MXFP4 ? FLYX_ACT_Q8 : FLYX_ACT_FORMAT, 0});
       return int(weights.size()) - 1;
     };
     const uint64_t bank = uint64_t(kExperts) * s.inter * s.latent / 32 * 17;
@@ -4456,6 +4530,82 @@ void latent_mxfp4_stage_bounded() {
                                   " rows: the manifest's workspace bounds the carve")
                                      .c_str());
     }
+
+    // The pairs' buffer: the 8-bit pass kernel stages the activations, so a pass past a round's rows writes no raw up
+    // row; under options, formats and neighbours whose passes write them the carve holds them.  The manifest quotes
+    // them for the formats and the neighbours, and prefill_workspace_minimum names the carve for the options alone.
+    require(m.need.moe_pair.pass_up == 0 && !m.need.moe_raw_up && m.need.moe_pair.up == s.inter &&
+                m.need.moe_pair.out == s.latent,
+            "gateless MXFP4 experts: staged passes, up alone, latent output rows");
+    const auto pair_floats = [&](const flyx_bmodel& bm, int rows) {
+      RowBufs b{};
+      carve_prefill_workspace(&bm, rows, 0, WorkspaceOpKind::generic, true, false, kExperts, nullptr, &b);
+      return b.moe_gu_floats;
+    };
+    const auto floor_of = [](flyx_bmodel& bm, int rows) {
+      uint64_t bytes = 12345;
+      require(prefill_workspace_minimum(&bm, rows, 0, FLYX_RES_STEP_LAYER, &bytes) == 0, "the floor is quoted");
+      return bytes;
+    };
+    require(floor_of(m, 372) == 0, "staged passes: the manifest stands");
+    BackendOptions unfused, no_mmq, no_tables, decoded;
+    unfused.fusion = false;
+    no_mmq.kernels.moe_mmq = 0;
+    no_tables.kernels.moe_tables = 0;
+    decoded.packed_blocks = false;
+    MoeBlock paged = f, bf16_in = f, q8_down = f, gated = f, bf16_rows = f;
+    paged.paged_groups.resize(1);
+    bf16_in.gate_up.blk.bf16 = bf16_in.down.blk.bf16 = true;
+    q8_down.down.blk.dtype = FLYX_DT_GGML_Q8_0;
+    gated.act.kind = FLYX_MOE_SITU;
+    gated.gate_up.N = 2 * s.inter;
+    bf16_rows.gate_up.blk = bf16_rows.down.blk = {};
+    const auto raw_case = [&](const char* what, const BackendOptions& o, std::vector<Block> blocks, int cols,
+                              const flyx_model_desc* quoted) {
+      const interfaces::op_sizing::GenericWorkspaceDims raw_dims =
+          quoted ? models::common::target_workspace(*quoted) : dims;
+      flyx_bmodel r(o);
+      r.hidden = s.hidden;
+      r.blocks = std::move(blocks);
+      r.need = row_needs(&r);
+      for (const int rows : {16, 40, 372}) {
+        const size_t carve = prefill_max_workspace_bytes(&r, rows, 0);
+        const uint64_t manifest = interfaces::op_sizing::generic_workspace_bytes(rows, raw_dims, /*prefill=*/true);
+        require(pair_floats(r, rows) >= size_t(rows) * kTopK * size_t(cols),
+                (std::string(s.name) + ", " + what + ": the carve holds the raw up rows").c_str());
+        const bool floored = !quoted && rows > FLYX_MAX_ROWS;
+        require(floor_of(r, rows) == (floored ? carve : 0),
+                (std::string(s.name) + ", " + what + ": a floor past a round's rows for an option alone").c_str());
+        require(floored || manifest >= carve,
+                (std::string(s.name) + ", " + what + ": the manifest holds the raw rows").c_str());
+      }
+    };
+    raw_case("fusion=0", unfused, {f}, s.inter, nullptr);
+    raw_case("moe_mmq=0", no_mmq, {f}, s.inter, nullptr);
+    raw_case("blocks=bf16", decoded, {bf16_rows}, s.inter, nullptr);
+    const flyx_block two[] = {b, [&] {
+                                flyx_block g = b;
+                                g.moe.act = FLYX_MOE_SITU;
+                                g.moe.gate_up =
+                                    weight(FLYX_DT_GGML_MXFP4, {kExperts, 2 * s.inter, s.latent}, 2 * bank);
+                                return g;
+                              }()};
+    d.n_weights = int(weights.size());
+    d.weights = weights.data();
+    d.n_blocks = 2;
+    d.blocks = two;
+    raw_case("beside gated MXFP4 experts", BackendOptions{}, {f, gated}, 2 * s.inter, &d);
+    d.n_blocks = 1;
+    weights[size_t(e.gate_up)].activations = weights[size_t(e.down)].activations = FLYX_ACT_BF16;
+    raw_case("bf16 inputs", BackendOptions{}, {bf16_in}, s.inter, &d);
+    weights[size_t(e.gate_up)].activations = FLYX_ACT_Q8;
+    weights[size_t(e.down)].activations = FLYX_ACT_FORMAT;
+    tensors[size_t(e.down)].dtype = FLYX_DT_GGML_Q8_0;
+    raw_case("a Q8_0 down", BackendOptions{}, {q8_down}, s.inter, &d);
+    flyx_bmodel banks(no_tables);
+    banks.hidden = s.hidden;
+    banks.blocks = {paged};
+    require(row_needs(&banks).moe_pair.pass_up == 0, "paged groups without their tables stage their passes");
   }
 }
 
@@ -5735,13 +5885,24 @@ void env_aliases() {
   const KernelOptions given = resolved("sc_cluster=1,warm=0,side_companion=0", empty).kernels;
   require(given.sc_cluster == 1 && given.warm == 0 && !given.side_companion, "options beside empty variables");
 
-  // expert_hybrid is 0, 1 or 2 as docs/server.md documents.
-  for (const auto& [text, want] : {std::pair{"expert_hybrid=0", 0}, std::pair{"expert_hybrid=1", 1},
-                                   std::pair{"expert_hybrid=2", 2}}) {
+  // Only automatic placement with no explicit share may price a cache handoff.
+  for (const auto& [text, want] : {std::pair{"expert_path=auto", true}, std::pair{"expert_path=mapped", false},
+                                   std::pair{"expert_path=hybrid", false}, std::pair{"expert_cache_cpu_share=0", false},
+                                   std::pair{"expert_cache_cpu_share=500", false},
+                                   std::pair{"expert_cache=0", false}, std::pair{"moe_tables=0", false}}) {
     BackendOptions o;
-    o.expert_hybrid = want ? 0 : 1;
     std::string err;
-    require(parse_options(text, &o, &err) && o.expert_hybrid == want, text);
+    require(parse_options(text, &o, &err), text);
+    const flyx_bmodel m(o);
+    require(paged::cache_split_auto(&m) == want, text);
+  }
+  // expert_cache_cpu_share: thousandths.
+  for (const auto& [text, want] : {std::pair{"expert_cache_cpu_share=0", 0}, std::pair{"expert_cache_cpu_share=1000", 1000},
+                                   std::pair{"expert_cache_cpu_share=1001", -1},
+                                   std::pair{"expert_cache_cpu_share=-1", -1}}) {
+    BackendOptions o;
+    std::string err;
+    require(parse_options(text, &o, &err) == (want >= 0) && (want < 0 || o.expert_cache_cpu_share == want), text);
   }
   // ple_unpinned names what a PLE table placed in host memory becomes where it finds no page-locked room; unset, the
   // open's placement decides (bind.cpp: read from its file under FLYX_PLE_AUTO, a copy under FLYX_PLE_HOST).
@@ -5837,7 +5998,6 @@ void env_aliases() {
     require(is(load("moe_nvfp4_rounds=mma"), {kNvfp4RoundsMma, false, true}) &&
                 is(load("moe_situ=fast"), {kNvfp4RoundsQ8, false, true}) &&
                 is(load("expert_path=mapped"), q8exact) &&
-                is(load("expert_path=mapped,expert_hybrid=0"), q8exact) &&
                 is(load("expert_path=mapped,moe_situ=fast"), {kNvfp4RoundsQ8, false, true}) &&
                 is(load("moe_nvfp4_rounds=q8"), q8exact) &&
                 is(load("moe_pairs_f16=0"), {kNvfp4RoundsQ8, true, false}) && is(load("moe_pairs_f16=auto"), q8exact),
@@ -6721,15 +6881,15 @@ void plan_facts_static_key_and_cache() {
   o.cpu_cap = &live_cap;
   o.cpu_quota_milli = 8000;
   o.cpu_brand = "test-cpu";
-  const uint64_t k_before = expert_path_machine_key(o);
+  const auto k_before = expert_path_machine(o);
   live_cap = 1;  // simulate live CoreLedger leases reducing *cpu_cap
-  const uint64_t k_after = expert_path_machine_key(o);
-  require(k_before == k_after && k_before != 0,
-          "expert_path_machine_key must stay invariant when live *cpu_cap changes");
+  const auto k_after = expert_path_machine(o);
+  require(k_before == k_after && !k_before.empty(),
+          "expert_path_machine must stay invariant when live *cpu_cap changes");
   o.cpu_quota_milli = 1000;
-  const uint64_t k_quota = expert_path_machine_key(o);
+  const auto k_quota = expert_path_machine(o);
   require(cpu_static_threads(8000) == 1 || k_quota != k_before,
-          "expert_path_machine_key tracks static cpu_quota_milli");
+          "expert_path_machine tracks static cpu_quota_milli");
 }
 
 // An NVFP4 expert file's decode resolution (resolve_nvfp4_decode) beside a draft-only MTP MoE block of other blocks,
@@ -6877,9 +7037,14 @@ void nvfp4_experts_and_rates_keys() {
     const BackendOptions pool128 = resolved("expert_threads=128", {});
     const BackendOptions pool_huge = resolved("expert_threads=1000000", {});
     require(expert_path_rates_key_for_test(pool64) == expert_path_rates_key_for_test(pool_huge),
-            "expert_threads is capped to ColdPool's 64-thread limit in v4 rate probes");
-    require(expert_path_machine_key(pool64) != expert_path_machine_key(pool128),
-            "R2-L1: legacy v3 machine identity preserves explicit expert_threads > 64");
+            "expert_threads is capped to ColdPool's 64-thread limit in rate probes");
+    require(expert_path_machine(pool64) == expert_path_machine(pool128),
+            "rate measurements share one identity at the worker limit");
+    const auto mx = expert_path_rates_key_for_test(pool64, 256, 512);
+    require(mx && mx != expert_path_rates_key_for_test(pool64, 256) &&
+                mx != expert_path_rates_key_for_test(pool64, 256, 768) &&
+                mx != expert_path_rates_key_for_test(pool64, 512, 256),
+            "MXFP4 cache worker rates are separate from NVFP4 and keyed on both projections");
   }
 }
 

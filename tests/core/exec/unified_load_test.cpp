@@ -118,15 +118,6 @@ int main(int argc, char** argv) {
             "CUDA rejects expert_path=cpu: " + why);
       if (m) host->close(m);
     }
-    for (const char* options : {"expert_hybrid=3", "expert_hybrid=1,expert_path=mapped"}) {
-      flyx_open_options oo{};
-      oo.options = options;
-      flyx_bmodel* m = nullptr;
-      const int rc = host->open(&desc, &oo, &m);
-      check(rc != 0 && !m && std::string(host->last_error()).find("CUDA") != std::string::npos,
-            std::string("CUDA rejects ") + options);
-      if (m) host->close(m);
-    }
     return test::finish("cuda_unified_load");
   }
   probe = *host;
@@ -247,11 +238,10 @@ int main(int argc, char** argv) {
     check(!ok && !e->bmodel() && err.find(why) != std::string::npos, "expected " + why + ", got " + err);
   };
   if (without_tree) reject(argv[2], o, "ModelTree");
-  for (const char* opt : {"expert_profile=auto", "expert_hybrid=3", "expert_hybrid=0,expert_path=hybrid",
-                          "expert_path=mapped,expert_hybrid=2"}) {
+  {
     auto options = o;
-    options.backend_options = opt;
-    reject(argv[1], options, std::string(opt).substr(0, std::string(opt).find('=')));
+    options.backend_options = "expert_profile=auto";
+    reject(argv[1], options, "expert_profile");
   }
   {
     auto options = o;
@@ -801,25 +791,25 @@ int main(int argc, char** argv) {
             "two drafters: a round of 16 rows, the block drafter's 15 drafts, the sequential drafter's own 3");
     }
 
-    // Real load with opt.drafter = "none" and cached expert_hybrid option parsing on unified-probe.
-    EngineOptions eh0_opts = o;
-    eh0_opts.backend = "unified-probe";
-    eh0_opts.speculative = true;
-    eh0_opts.drafter = "none";
-    eh0_opts.backend_options = "expert_hybrid=0";
-    check(e->load(argv[1], eh0_opts, &err), "load tiny model with opt.drafter=none, expert_hybrid=0: " + err);
-    const plan::WorkBatch wb_eh0 = e->make_unified_work_batch(1, 0, true, 0);
-    check(!e->has_drafter() && !wb_eh0.speculation && wb_eh0.round_width == 0,
+    // Real load with opt.drafter = "none" and cached expert_path option parsing on unified-probe.
+    EngineOptions mapped_opts = o;
+    mapped_opts.backend = "unified-probe";
+    mapped_opts.speculative = true;
+    mapped_opts.drafter = "none";
+    mapped_opts.backend_options = "expert_path=mapped";
+    check(e->load(argv[1], mapped_opts, &err), "load tiny model with opt.drafter=none, expert_path=mapped: " + err);
+    const plan::WorkBatch wb_mapped = e->make_unified_work_batch(1, 0, true, 0);
+    check(!e->has_drafter() && !wb_mapped.speculation && wb_mapped.round_width == 0,
           "real load with opt.drafter=none yields speculation==false and round_width==0");
-    check(!wb_eh0.allow_host_compute && !wb_eh0.force_host_compute,
-          "cached expert_hybrid=0 sets allow_host_compute=false, force_host_compute=false");
+    check(!wb_mapped.allow_host_compute && !wb_mapped.force_host_compute,
+          "cached expert_path=mapped sets allow_host_compute=false, force_host_compute=false");
 
-    EngineOptions eh1_opts = eh0_opts;
-    eh1_opts.backend_options = "expert_hybrid=1";
-    check(e->load(argv[1], eh1_opts, &err), "load tiny model with expert_hybrid=1: " + err);
-    const plan::WorkBatch wb_eh1 = e->make_unified_work_batch(1, 0, true, 0);
-    check(wb_eh1.allow_host_compute && wb_eh1.force_host_compute,
-          "cached expert_hybrid=1 sets allow_host_compute=true, force_host_compute=true");
+    EngineOptions hybrid_opts = mapped_opts;
+    hybrid_opts.backend_options = "expert_path=hybrid";
+    check(e->load(argv[1], hybrid_opts, &err), "load tiny model with expert_path=hybrid: " + err);
+    const plan::WorkBatch wb_hybrid = e->make_unified_work_batch(1, 0, true, 0);
+    check(wb_hybrid.allow_host_compute && wb_hybrid.force_host_compute,
+          "cached expert_path=hybrid sets allow_host_compute=true, force_host_compute=true");
   }
 
   // The default's FP8 K/V caches are a preference (engine.cpp load_unified): where the backend refuses them for a

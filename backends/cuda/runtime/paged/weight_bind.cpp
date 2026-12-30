@@ -57,6 +57,7 @@ static void bind_stayed_weights(flyx_bmodel* m, PagedWeightsState& st) {
   }
   m->paged_any_cpu_dense_decode = false;
   m->paged_any_cpu_decode = false;
+  m->paged_cache_split_decode = false;
   if (st.from_test) return;
   m->pinned_weight_bytes.store(rt.objects().weight_pinned_host_bytes(), std::memory_order_relaxed);
   m->paged_any_pageable_decode = false;
@@ -217,7 +218,10 @@ class CacheRebind {
     if (bound_) return;
     retire_expert_cache(st_);
     for (Block& b : m_->blocks)
-      if (auto* moe = std::get_if<MoeBlock>(&b)) moe->paged_cache = nullptr;
+      if (auto* moe = std::get_if<MoeBlock>(&b)) {
+        moe->paged_cache = nullptr;
+        moe->paged_cache_handed = nullptr;
+      }
   }
   CacheRebind(const CacheRebind&) = delete;
   CacheRebind& operator=(const CacheRebind&) = delete;
@@ -307,6 +311,7 @@ void publish_facts(WeightPublish& pub, const ColdExperts& cold) {
   flyx_bmodel* const m = pub.m;
   PagedWeightsState& st = pub.st;
   m->paged_any_cpu_decode = pub.decode() && cold.any_cpu;
+  m->paged_cache_split_decode = pub.decode() && cold.cache_split;
   if (st.from_test) return;
   m->pinned_weight_bytes.store(pub.tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   m->paged_any_pageable_decode = pub.decode() && cold.any_pageable;
@@ -667,6 +672,7 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   m->paged_any_pageable_decode = false;
   m->paged_pass_unread = false;
   m->paged_any_cpu_decode = false;
+  m->paged_cache_split_decode = false;
   m->paged_streamed_dense_decode = false;
   m->paged_any_cpu_dense_decode = false;
   for (auto& obj : m->paged_weights->dense_objs) {

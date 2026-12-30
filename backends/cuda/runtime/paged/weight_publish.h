@@ -103,6 +103,7 @@ void lay_out_cpu_mlps(WeightPublish& pub, const CpuMlps& mlps);
 // What the bound plan's expert layers read from host memory.
 struct ColdExperts {
   bool any_cpu = false;           // a layer's cold experts are the CPU's
+  bool cache_split = false;       // a layer can hand cache misses to the CPU
   bool any_pageable = false;      // a group lies in pageable memory
   bool pass_unread = false;       // a pageable group, or the expert cache, where a layer's passes read no tables
   int pageable = 0, pinned = 0;   // experts, by tier

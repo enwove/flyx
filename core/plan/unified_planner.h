@@ -82,7 +82,7 @@ struct WorkBatch {
   int draft_steps = 1;
   int context_read_rows = 0;
   bool allow_host_compute = false; // true when backend supports CPU cold experts on paged host slabs
-  bool force_host_compute = false; // true when caller explicitly requested CPU cold experts (e.g. expert_hybrid=1)
+  bool force_host_compute = false; // true when caller explicitly requested CPU cold experts (e.g. expert_path=hybrid)
   int expert_group_size = 8;       // configurable leaf unit G (e.g. 8 or 16 experts/group)
   // A prompt's remaining rows [pos_begin, pos_begin + rows): where its passes end (prefill_passes.h).  Set: the loop
   // binds the solve's real first pass (PreparedStep::passes), never a wider one.  Owned values only.
@@ -617,6 +617,7 @@ class UnifiedPlanner {
     bool speeds_valid = false;
     bool cpu_backend = false;
     bool cpu_cold_bit_exact = false;
+    bool cache_split_measured = false;
     int cold_worker_threads = 0;
     uint64_t speeds_version = 0;
     std::array<int32_t, kRateCount> rates{};

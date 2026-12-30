@@ -110,20 +110,12 @@ int main() {
                               0xcd49682674cba3dfull,
                   "fingerprint_bytes: FNV-1a over zero-padded little-endian words at any address and length");
     }
-    // M7: plan calibration machine ID stays pinned to v3 hash seed independent of rates cache version bumps, and
-    // returns 0 on empty identity strings.
-    {
-      const std::string id = "RTX 5070 Ti|0000:01:00|58000|9800X3D|7|6";
-      const uint64_t want_v3 = cuda::fingerprint_bytes(cuda::kFingerprintSeed ^ 3u, id.data(), id.size());
-      const uint64_t got_v3 = cuda::expert_path_machine_id_from_string(id);
-      test::check(got_v3 == want_v3 && got_v3 != key && cuda::expert_path_machine_id_from_string("") == 0,
-                  "M7: machine ID hash stays pinned to v3 seed (decoupled from the rates' key) and maps empty to 0");
-    }
-    // Fast-path hybrid eligibility (Gate 4): all 8 hybrid block types (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q4_K,
-    // Q8_0, FLYX_DT_GGML_NVFP4) with exact split-plane layout alignment.
+    // Fast-path hybrid eligibility (Gate 4): all 9 hybrid block types (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q4_K,
+    // Q8_0, MXFP4, FLYX_DT_GGML_NVFP4) with exact split-plane layout alignment.
     {
       for (int dt : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
-                     FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4})
+                     FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_MXFP4,
+                     FLYX_DT_GGML_NVFP4})
         test::check(cuda::cold_split_dot_type(dt), "cold_split_dot_type accepts dtype " + std::to_string(dt));
       test::check(cuda::cold_split_block_align(FLYX_DT_GGML_Q8_0) == 32 &&
                       cuda::cold_split_block_align(FLYX_DT_GGML_NVFP4) == 64 &&
@@ -144,9 +136,13 @@ int main() {
                       cuda::cold_row_payload_bytes(FLYX_DT_GGML_NVFP4, 256) == 128 &&
                       cuda::cold_row_scale_bytes(FLYX_DT_GGML_NVFP4, 256) == 16 &&
                       !cuda::cold_split_dot_type(FLYX_DT_GGML_Q6_K) &&
-                      !cuda::cold_split_dot_type(FLYX_DT_GGML_MXFP4) &&
+                      cuda::cold_split_block_align(FLYX_DT_GGML_MXFP4) == 32 &&
+                      cuda::cold_hybrid_down_type(FLYX_DT_GGML_MXFP4) &&
+                      cuda::cold_row_payload_bytes(FLYX_DT_GGML_MXFP4, 256) == 128 &&
+                      cuda::cold_row_scale_bytes(FLYX_DT_GGML_MXFP4, 256) == 16 &&
+                      !cuda::cold_split_f32_input(FLYX_DT_GGML_MXFP4) &&
                       !cuda::cold_split_dot_type(FLYX_DT_NVFP4) && cuda::kColdSplitMaxK == 32768,
-                  "fast path: all 8 hybrid block types, split-plane bytes, non-hybrid refused, 32K bound");
+                  "fast path: all 9 hybrid block types, split-plane bytes, non-hybrid refused, 32K bound");
       test::check(cuda::cold_split_dot_type(cuda::kColdBf16Rows) && cuda::cold_split_f32_input(cuda::kColdBf16Rows) &&
                       cuda::cold_row_payload_bytes(cuda::kColdBf16Rows, 256) == 512 &&
                       cuda::cold_row_scale_bytes(cuda::kColdBf16Rows, 256) == 0 &&
@@ -1393,8 +1389,14 @@ int main() {
       }
 
       uint32_t gen = 0;
+      volatile uint32_t busy = 0;
+      auto mark_cache_visit = [&] {
+        busy = 1;
+        box->cache_busy = &busy;
+        gen = cuda::hybrid_next_gen(gen);
+      };
       // Mode 1: all 6 restored block types succeed (Q4_K, IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS)
-      // and unsupported dtypes (Q6_K, MXFP4) + work_kind != 0 are refused cleanly.  (Rows of bf16: hybrid_bf16_test.)
+      // and unsupported dtypes (Q6_K, Q5_0, BF16) + work_kind != 0 are refused cleanly.  (Rows of bf16: hybrid_bf16_test.)
       for (int ok_dt : {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS,
                         FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ3_XXS}) {
         constexpr int N = 128;
@@ -1449,11 +1451,12 @@ int main() {
         hj.down_gain = 1.f;
         hj.rows = R;
         for (int r = 0; r < R; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
-        gen = cuda::hybrid_next_gen(gen);
+        mark_cache_visit();
         const uint32_t ticket = run_visit(box, gen);
+        test::check(!busy && !box->cache_busy, "completed CPU reads release the layer before answering");
         test::check(ticket == gen, "HybridPool mode 2 whole-expert accepts down dtype " + std::to_string(dn_dt));
       }
-      for (int bad_dt : {FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_MXFP4}) {
+      for (int bad_dt : {FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_Q5_0, FLYX_DT_BF16}) {
         constexpr int N = 512;
         const auto [p, s] = make_weights(bad_dt, N, K);
         box->dtype = bad_dt;
@@ -1503,8 +1506,9 @@ int main() {
         hj.gain = 1.f;
         hj.rows = 1;
         hj.x_rows[0] = hj.out_rows[0] = 0;
-        gen = cuda::hybrid_next_gen(gen);
+        mark_cache_visit();
         const uint32_t ticket = run_visit(box, gen);
+        test::check(!busy && !box->cache_busy, "refusing a visit releases the cache layer");
         box->work_kind = 0;
         test::check(ticket == (gen | cuda::kHybridRefused), "HybridPool refuses non-cold_expert work_kind");
       }
@@ -1541,7 +1545,19 @@ int main() {
         test::check(ticket == (gen | cuda::kHybridRefused),
                     "HybridPool mode 2 refuses misaligned whole-expert down (I=" + std::to_string(bad_I) + ")");
       }
+      // The GPU can leave a visit waiting for a worker when the model rebinds or the sequence closes.
+      pool.quiesce();
+      mark_cache_visit();
+      box->doorbell = gen;
+      pool.quiesce();
+      test::check(!busy && !box->cache_busy && box->ticket == (gen | cuda::kHybridRefused),
+                  "a rebind releases a cache visit no worker picked up");
+      mark_cache_visit();
+      box->doorbell = gen;
       pool.remove(box);
+      test::check(!busy && !box->cache_busy && box->ticket == (gen | cuda::kHybridRefused),
+                  "removing a sequence releases its pending cache visit");
+      pool.resume();
 
       {
         // Unreserved pool: simulated std::bad_alloc during start() refuses the visit cleanly (no std::terminate).
@@ -1581,10 +1597,11 @@ int main() {
         hj.rows = 1;
         hj.x_rows[0] = hj.out_rows[0] = 0;
 
+        test::check(!fresh.reserve_scratch({.max_down_I = -1}) && !fresh.reserve_scratch({.max_down_I = 100}),
+                    "reserve_scratch rejects negative or unaligned intermediate widths");
+        const cuda::HybridScratchShape whole{.max_down_I = 256};
         cuda::HybridPool::fail_scratch_for_test.store(true, std::memory_order_relaxed);
-        test::check(!fresh.reserve_whole(256), "reserve_whole returns false cleanly on allocation failure");
-        test::check(!fresh.reserve_whole(0) && !fresh.reserve_whole(100),
-                    "reserve_whole rejects non-positive or unaligned intermediate widths");
+        test::check(!fresh.reserve_scratch(whole), "reserve_scratch returns false cleanly on allocation failure");
         gen = cuda::hybrid_next_gen(gen);
         fresh.wake();
         box->doorbell = gen;
@@ -1592,11 +1609,9 @@ int main() {
         test::check(box->ticket == (gen | cuda::kHybridRefused),
                     "unreserved HybridPool refuses whole-expert visit cleanly on allocation failure");
 
-        // Once reserve_whole(256) succeeds before dispatch, per-shape start() sizing happens on warmup visits
-        // (one per Visit slot); subsequent visits need no allocation and succeed even when fail_scratch_for_test
-        // is re-armed.
+        // Reserve the down rows, then warm up the remaining buffers in both visit slots.
         cuda::HybridPool::fail_scratch_for_test.store(false, std::memory_order_relaxed);
-        test::check(fresh.reserve_whole(256), "reserve_whole pre-sizes both Visit slots before dispatch");
+        test::check(fresh.reserve_scratch(whole), "reserve_scratch pre-sizes both Visit slots before dispatch");
         for (int w = 0; w < 2; ++w) {
           gen = cuda::hybrid_next_gen(gen);
           fresh.wake();

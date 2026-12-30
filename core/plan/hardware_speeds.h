@@ -234,6 +234,7 @@ class HardwareSpeeds final {
   double dense_host_read_bytes_per_ms = 0.0;
   double cpu_cold_bytes_per_ms = 0.0;       // CPU cold-expert R=1 effective bandwidth for active rounds mode (bytes/ms)
   double cpu_cold_flops_per_ms = 0.0;       // CPU cold-expert multi-row compute ceiling for active rounds mode (FLOP/ms)
+  bool cache_split_measured = false;        // Active rates measured for these cache misses, never generic fallback rates.
   // The dense MLP kernel the CPU runs, by round width (dense_cpu_widths_of); empty: unmeasured.
   std::vector<CpuWidthRate> dense_cpu_widths;
   // The bytes of an MLP's weights laid out for that kernel per ms when a layout puts it on the CPU
@@ -281,6 +282,9 @@ class HardwareSpeeds final {
   double pass_expert_read_bytes_per_ms(const interfaces::ResourceStep& st) const;
   // A forced choice (the user's) may hand `physical_layer`'s cold experts to the CPU: the CPU can run them there.
   bool cold_cpu_executable(int physical_layer) const;
+  // Whether the packed layers' capabilities are known and none gives a plan CPU work: a CPU path the user forced has
+  // then nothing to place (WorkBatch::force_host_compute), and the layers are planned as without it.
+  bool plans_no_cpu_work() const;
   // An automatic choice may: the CPU runs them as whole pairs (what cpu_overlap_ms prices), the layer's CPU arithmetic
   // is the GPU kernel's bit for bit, and the global Gate 4 evidence above holds.
   bool cold_cpu_auto_eligible(int physical_layer) const;

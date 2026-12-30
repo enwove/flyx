@@ -1,29 +1,31 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The one place a load's open settings are chosen (--auto): the K/V caches' format, whether a long context is read
 // through their low-bit copy, the draft trees, which of the drafters nobody named are loaded (the block drafters, and
-// the MTP layer beside them), and how prompt passes round their attention's inputs.  What the caller named is a
-// condition, not a choice.  The rest is computed from this machine and this model:
+// the MTP layer beside them), and how prompt passes round their attention's and experts' inputs.  What the caller named
+// is a condition, not a choice.  The rest is computed from this machine and this model:
 //   1. load_setups lists the setups allowed.  One that loses precision is allowed by what was measured of it
 //      (precision_records) at the level asked for (AutoLevel), and those come in order of that loss, the least first;
 //   2. the engine opens each setup without reading a weight (the model with its drafters: SetupModels), solves its
 //      decode layout and quotes it (SetupQuote: the context it holds, what a round costs there, whether anything is
 //      left off the GPU);
-//   3. SetupSearch weighs each setup against the best before it (a later, lossier one wins only for a longer context or
-//      faster rounds) and stops at one that is the best so far and holds the whole context with nothing off the GPU but
-//      the embedding table, with its block drafters, or without them where they held it too and their rounds were
-//      weighed or where no setup keeps them; else it takes the best of all quoted.  A block drafter nobody named stays
-//      where the model drafts nothing without it and it costs the model nothing on the GPU (the same caches are quoted
-//      without it), or where the rounds of both, as measured on the model (draft_records), give more tokens a second
-//      with it.  Beside the model's MTP layer a setup that holds everything with it is weighed by those rounds too, and
-//      where they were not measured no setup keeps it: none with it is opened, and the search runs as the load without
-//      it would.  Beside it, the model's MTP layer stays only where the rounds of the two, as measured, give more
-//      tokens a second than the block drafter's alone (the same caches are quoted without it): it costs every prompt
-//      its context pass and the prompt passes the room of its bytes, which no quote of a round sees.  Where the two's
-//      records give at most 5% more tokens a round than the block drafter's alone, the setup with both is not opened:
-//      a round with the MTP layer costs no less, so no quote makes it pay.  Past a setup that holds everything without
-//      the block drafter, the lossier caches are opened for its room alone: one that leaves it out too is not taken;
+//   3. SetupSearch weighs each setup against the best before it (a later, lossier one wins only for a longer context
+//      or faster rounds, or for cheaper prompts at rounds no slower: SetupOption::cheaper_prompts) and stops at one
+//      that is the best so far and holds the whole context with nothing off the GPU but the embedding table, with its
+//      block drafters, or without them where they held it too and their rounds were weighed or where no setup keeps
+//      them; else it takes the best of all quoted.  A block drafter nobody named stays where the model drafts nothing
+//      without it and it costs the model nothing on the GPU (the same caches are quoted without it), or where the
+//      rounds of both, as measured on the model (draft_records), give more tokens a second with it.  Beside the model's
+//      MTP layer a setup that holds everything with it is weighed by those rounds too, and where they were not measured
+//      no setup keeps it: none with it is opened, and the search runs as the load without it would.  Beside it, the
+//      model's MTP layer stays only where the rounds of the two, as measured, give more tokens a second than the block
+//      drafter's alone (the same caches are quoted without it): it costs every prompt its context pass and the prompt
+//      passes the room of its bytes, which no quote of a round sees.  Where the two's records give at most 5% more
+//      tokens a round than the block drafter's alone, the setup with both is not opened: a round with the MTP layer
+//      costs no less, so no quote makes it pay.  Past a setup that holds everything without the block drafter, the
+//      lossier caches are opened for its room alone: one that leaves it out too is not taken;
 //   4. the setup taken rounds its prompt passes' attention inputs to e4m3 where that is allowed over its K/V
-//      (prompt_e4m3_precision): it changes neither what fits nor a round's cost, so no quote weighs it.
+//      and beside them its routed experts' inputs to MXFP8 where the two together are (prompt_precision).
+//      They change neither what fits nor a round's cost, so no quote weighs them.
 // The table here holds measurements alone (a setup's loss), never an answer for a card: the same card holds less under
 // a desktop, under WSL2 or beside another program, which the quotes see and a table would not.
 //
@@ -87,6 +89,9 @@ struct KvSetup {
   bool operator==(const KvSetup&) const = default;
 };
 
+// The measured input roundings of a prompt pass. The MXFP8 records all have e4m3 attention.
+enum class PromptInputs { kOwn, kE4m3, kE4m3Mxfp8 };
+
 // A K/V setup's KL against exact reads of binary16 K/V on a model and a text, all else equal (docs/design/numerics.md
 // has the runs).  The model's own format read exactly has records of its own, from the same runs: what a loss counts
 // from, text by text.
@@ -100,9 +105,7 @@ struct PrecisionRecord {
   // exact binary16; 0: not checked.
   int verified_ctx = 0;
   std::string_view text;  // what it was measured on ("code", "prose")
-  // Prompt passes' attention took q and the probabilities in e4m3 (FLYX_PROMPT_ATTENTION_E4M3) over these K/V; false:
-  // the backend's own rounding.
-  bool prompt_e4m3 = false;
+  PromptInputs prompt = PromptInputs::kOwn;
 };
 std::span<const PrecisionRecord> precision_records();
 
@@ -145,10 +148,19 @@ struct PrecisionVerdict {
 // counts the setup's whole KL.
 PrecisionVerdict kv_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base, int ctx,
                               std::span<const PrecisionRecord> records = precision_records());
-// Prompt passes' attention with q and the probabilities in e4m3 over the K/V setup `kv`: by the records of the two
-// together, their loss counted from `base` as kv_precision counts it.
-PrecisionVerdict prompt_e4m3_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base,
-                                       int ctx, std::span<const PrecisionRecord> records = precision_records());
+
+// A named rounding wins. Otherwise the attention and then the experts must each have a measurement
+// over the K/V taken, including the attention's rounding for the experts.
+struct PromptOverrides {
+  std::optional<bool> e4m3, mxfp8;
+};
+struct PromptPrecision {
+  bool e4m3 = false, mxfp8 = false;
+  std::string why;  // the selected combination's record, empty where --auto chose nothing
+};
+PromptPrecision prompt_precision(AutoLevel level, const ModelShape& model, const KvSetup& kv, const KvSetup& base,
+                                 int ctx, PromptOverrides named = {},
+                                 std::span<const PrecisionRecord> records = precision_records());
 
 struct LoadSetup {
   KvSetup kv;
@@ -187,6 +199,9 @@ struct SetupOption {
   // where the measured rounds of both pay for them
   bool drafters_offered = false;
   std::string why;                // the measurement a lossier setup rests on; "" for the first
+  // aggressive's FP8 K/V in place of a model's own binary16, at a loss nobody notices (kDefaultMostKl): a prompt pass's
+  // attention reads half the bytes, which no quote prices, so rounds no slower are enough to take it
+  bool cheaper_prompts = false;
 };
 std::vector<SetupOption> load_setups(const SetupFacts& facts,
                                      std::span<const PrecisionRecord> records = precision_records());
@@ -209,7 +224,8 @@ struct SetupQuote {
 // quote (true: go on and load it; false: close it and ask next()), or refuse() with why it does not load.
 class SetupSearch {
  public:
-  // A later (lossier) setup is taken for a context longer by this share, or for rounds faster by this one.
+  // A later (lossier) setup is taken for a context longer by this share, or for rounds faster by this one (one with
+  // cheaper prompts for rounds no slower).
   static constexpr double kLongerCtx = 0.05, kFasterRound = 0.05;
   enum class Refusal {
     kFormat,  // the backend does not take the setup's K/V format for this model

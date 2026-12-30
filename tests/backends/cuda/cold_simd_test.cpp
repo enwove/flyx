@@ -1,10 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The cold dots' instruction-set kernels (backends/cuda/runtime/offload/cold_simd.h) against their scalar forms, bit for
-// bit: ggml's NVFP4 and Q8_0 dots and the GPU-ordered split-plane dots on every set this CPU has (scalar, AVX2, AVX-VNNI,
-// AVX-512 BW, AVX-512 VNNI), every tile of 1 to 16 input rows and past it (17, 32: tiles of 8, then the rest), weight-row
-// ranges of odd lengths, rows that end inside a kernel step, the L2 strips of a long range, and edge scales; ggml's Q8_0
-// input groups; the bfloat16 rows' sums against the GPU's order written out; and the AVX2 float dots' byte tables
-// (vpshufb) of the 4-bit types, weight by weight.
+// The cold dots' instruction-set kernels (backends/cuda/runtime/offload/cold_simd.h) against their scalar forms, bit
+// for bit: ggml's NVFP4 and Q8_0 dots and the GPU-ordered split-plane dots (MXFP4's too) on every set this CPU has
+// (scalar, AVX2, AVX-VNNI, AVX-512 BW, AVX-512 VNNI), every tile of 1 to 16 input rows and past it (17, 32: tiles of 8,
+// then the rest), weight-row ranges of odd lengths, rows that end inside a kernel step, the L2 strips of a long range,
+// and edge scales, ggml's Q8_0 input groups, the bfloat16 rows' sums against the GPU's order written out, and the
+// AVX2 float dots' byte tables (vpshufb) of the 4-bit types, weight by weight.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -89,6 +89,13 @@ Planes make_planes(std::mt19937& rng, int dtype, int rows, int cols) {
     const uint8_t edges[] = {0x00, 0x80, 0x7F, 0xFF, 0x01, 0x07, 0x08, 0x87, 0x38, 0xB8};
     for (size_t i = 0; i < p.scales.size(); ++i)
       p.scales[i] = rng() % 3 == 0 ? edges[rng() % std::size(edges)] : uint8_t(rng() % 3 ? 40 + rng() % 40 : rng());
+  } else if (dtype == FLYX_DT_GGML_MXFP4) {
+    // Half an E8M0 scale's leading 16 float32 bits: the two subnormal ones, small and ordinary exponents.
+    for (size_t i = 0; i < p.scales.size(); i += 2) {
+      const uint32_t e = rng() % 4 ? 100 + rng() % 40 : 1 + rng() % 150;
+      const uint16_t b = rng() % 8 == 0 ? uint16_t(0x20 << (rng() % 2)) : uint16_t(e << 7);
+      std::memcpy(p.scales.data() + i, &b, 2);
+    }
   } else {
     for (size_t i = 0; i < p.payload.size(); i += 32)
       if (rng() % 5 == 0) p.payload[i + rng() % 32] = 0x80;  // -128
@@ -127,8 +134,9 @@ constexpr Range kRanges[] = {{0, 1}, {3, 5}, {1, 4}, {2, 7}, {4, 9}, {1, 18}, {0
 
 void split_planes(std::mt19937& rng) {
   const std::vector<Kind> all = kinds();
-  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
+  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_MXFP4}) {
     const bool nv = dtype == FLYX_DT_GGML_NVFP4;
+    const std::string type = nv ? "NVFP4" : dtype == FLYX_DT_GGML_Q8_0 ? "Q8_0" : "MXFP4";
     const std::vector<int> cols_list = nv ? std::vector<int>{64, 128, 192, 256, 320, 448, 512, 1024, 2048, 2112, 4096}
                                           : std::vector<int>{32, 64, 96, 160, 224, 256, 288, 512, 992, 2048, 4096, 4128};
     for (int cols : cols_list) {
@@ -145,7 +153,7 @@ void split_planes(std::mt19937& rng) {
           want[size_t(r) * kWeights + w] = cuda::cold_split_q8_dot(
               dtype, p.payload.data() + size_t(w) * p.p_row, p.scales.data() + size_t(w) * p.s_row, in[size_t(r)],
               cols, CpuIsa::scalar);
-      const std::string name = std::string(nv ? "NVFP4" : "Q8_0") + " K=" + std::to_string(cols);
+      const std::string name = type + " K=" + std::to_string(cols);
       for (const Kind& kind : all) {
         bool dots = true;
         for (int r = 0; r < kInputs; ++r)
@@ -188,7 +196,7 @@ void split_planes(std::mt19937& rng) {
     }
     // A range long enough for several L2 strips (cold_simd.h l2_strip_rows: 512 KiB of weight rows) under 17 and 32
     // input rows.
-    const int cols = 4096, weights = nv ? 1200 : 300;
+    const int cols = 4096, weights = dtype == FLYX_DT_GGML_Q8_0 ? 300 : 1200;
     const Planes p = make_planes(rng, dtype, weights, cols);
     const std::vector<ColdQ8> q = make_inputs(rng, 32, cols);
     std::vector<const ColdQ8*> in(32);
@@ -213,7 +221,7 @@ void split_planes(std::mt19937& rng) {
                                        : same_bits(out[size_t(r) * weights + w], want[size_t(r) * weights + w]));
       }
       test::check(strips, std::string("split-plane L2 strips over ") + std::to_string(weights) +
-                              " weight rows = scalar bits (" + kind.name + ") " + (nv ? "NVFP4" : "Q8_0"));
+                              " weight rows = scalar bits (" + kind.name + ") " + type);
     }
   }
 }

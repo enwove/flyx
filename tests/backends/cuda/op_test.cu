@@ -424,6 +424,7 @@ void run_shard_gpt_oss() { test_gpt_oss(); }
 void run_shard_hybrid() {
   test_hybrid_gate_up();
   test_hybrid_bf16();
+  test_hybrid_gateless();
 }
 
 // NemoChonk's families: op_test_nemochonk_{wr,gdp,dsa,moe}.cu, a family a file.
@@ -449,6 +450,7 @@ void run_shard_nemochonk() {
   test_dsa_attention();
   test_dsa_context();
   test_linear_f32_act();
+  test_router_f32_pass();
   test_moe_route_logit_bias();
   test_relu2();
   test_mlp_relu2();
@@ -489,6 +491,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
     if (std::strcmp(argv[2], "hybrid_split") == 0) filtered_test = sweep_hybrid_split;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
+    if (std::strcmp(argv[2], "hybrid_gateless") == 0) filtered_test = test_hybrid_gateless;
     if (std::strcmp(argv[2], "dense_cpu_mlp_exact") == 0) filtered_test = test_dense_cpu_mlp_exact;
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
     if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks_family;
@@ -527,7 +530,8 @@ int main(int argc, char** argv) {
                  "[--filter inkling2_rounds|"
                  "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
+                 "separate_gate_up|hybrid_gate_up|hybrid_bf16|hybrid_gateless|hybrid_split|qsa|blocks|"
+                 "blocks_round_wide|hc|hc_prefill|gpt_oss|"
                  "gemma4|nemotron_h|lora_packed|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp|"
                  "expert_cache|bf16_experts|head_screen|swiglu_vec4|dsa_fp8|i8_row_q8w]\n");
     return 2;

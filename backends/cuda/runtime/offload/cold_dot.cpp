@@ -298,7 +298,7 @@ bool cold_split_project(int dtype, const uint8_t* payload, size_t payload_stride
   if (!cold_split_dot_type(dtype) || cols <= 0 || cols % cold_split_block_align(dtype) != 0) return false;
   if (dtype == kColdBf16Rows) return false;  // cold_bf16_project's, whose inputs are packed
   if (n_rows <= 0 || c1 <= c0) return true;
-  if (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4) {
+  if (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_MXFP4) {
     if (q8_in)
       return cold_split_q8_project(dtype, payload, payload_stride, scales, scale_stride, c0, c1, cols, q8_in, out_rows,
                                    n_rows, gain, out, ld_out, limit);

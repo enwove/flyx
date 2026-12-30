@@ -23,5 +23,12 @@ void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, 
 // linear_f32's.
 void linear_f32_pass(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, bool accumulate,
                      cudaStream_t st);
+// A prefill pass's float32 linear of more than 128 outputs whose weights are all bf16 values (NemoChonk's routers) on
+// bf16 tensor cores: each float32 input goes in as two bf16 parts, their sum within 2^-17 of it, into float32 sums, a
+// row's bits the same in a pass of any length (numerics.md K), not linear_f32_pass's.  router_f32_pass_takes:
+// whether it reads this weight and these rows (K a multiple of 32, aligned), whatever the pass's length.
+bool router_f32_pass_takes(const float* x, int ldx, RoundWeight W, int N, int K);
+void router_f32_pass(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows,
+                     const Launch& L);
 
 }  // namespace flyx::cuda

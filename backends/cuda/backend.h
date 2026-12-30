@@ -342,6 +342,11 @@ struct BackendOptions {
   bool expert_overlap = true;
   bool pass_gather = true;  // prompt passes copy their host-resident experts in waves beside the GEMMs
   bool expert_cache = true;  // rounds replace the experts on the device (runtime/paged/expert_cache.h)
+  // With expert_path=hybrid: the thousandths of a cached layer's missing experts that a sequence's own round leaves to the
+  // CPU (kernels/launchers/expert_cache.cuh ExpertCacheSplit) in the layers whose experts it computes to the GPU's bits
+  // (paged::cache_split_fit), while the others are copied.
+  // No share given: auto uses measured costs and an explicit hybrid path takes half.
+  int expert_cache_cpu_share = -1;
   // Local decode route cache: auto, 0 (disabled), or a directory.
   std::string expert_profile = "auto";
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots
@@ -358,17 +363,11 @@ struct BackendOptions {
   int expert_cpu_spin_us = 2000;
   // Dense Q4_K MLP CPU offload (-1: auto via planner when Gate 4 bit-exact, 0: off, 1: force CPU for overflow MLPs).
   int dense_cpu = -1;
-  // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
-  // off, 1 gate|up, 2 whole pairs).  threads: its workers (0: the cores but one; at most 64, and the dense CPU MLPs'
-  // too); wait_us: how long a round waits for them before computing those experts itself.
-  int expert_hybrid = 0, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
-  // The cold-expert path (runtime/offload/expert_path.h): 0 auto (the default: as expert_hybrid says), 1 mapped, 2
-  // hybrid (mapped with part of gate|up on the CPU); the option's exact is 1 or 2 once parsed (parse_options: the
-  // GPU's bits under the rounds the options name).  expert_path_cache: the machine's measured rates between loads
-  // (auto, 0 or a folder).
+  // Workers shared with dense CPU MLPs and the time a round waits before computing late experts itself.
+  int expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
+  // ExpertPath: automatic, mapped or hybrid. The exact option resolves to mapped or hybrid at open.
   int expert_path = 0;
   std::string expert_path_cache = "auto";
-  bool expert_hybrid_given = false;
   bool packed_blocks = true;     // blocks=bf16 clears it
   int hc_quant = 0;              // hc_quant=0 (off, default), 1 (force Q8_0), auto (-1: Q8_0 on quantized models)
   int embed = 0;                 // embed=auto (0: host memory unless the GPU has room, open_model), host (1), gpu (2)
@@ -441,8 +440,8 @@ bool resolve_options(const char* text, BackendOptions* o, std::string* err, EnvL
 // down MXFP4 weights of `desc`, kept packed (packed_blocks), with the clamped SwiGLU (FLYX_MOE_SWIGLU_OAI).  Experts
 // of another activation (SwiGLU, SiTU), gate and up run apart, experts of other types or decoded at load take the
 // GGML blocks' expert kernels, as every MoE layer of a model with one such layer does (RowNeeds::moe_mxfp4).  Gateless
-// MXFP4 experts (FLYX_MOE_RELU2) take the 8-bit pass kernel alone (RowNeeds::moe_mxfp4_q8_passes), no bf16 or MXFP8
-// inputs: not this.
+// MXFP4 experts (FLYX_MOE_RELU2) take no bf16 or MXFP8 weights' inputs, but 8-bit ones, whose passes the 8-bit pass
+// kernel computes, or the MXFP8 one (RowNeeds::moe_mxfp4_q8_passes, moe_mxfp4_mxfp8_passes): not this.
 bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool packed_blocks);
 // The weights that take bf16 or MXFP8 inputs (FLYX_ACT_BF16, FLYX_ACT_MXFP8, _MXFP8_Q8): the experts of MXFP4 pass
 // experts' MoE blocks alone (mxfp4_pass_moe: kept packed), which the bf16 tensor-core kernels (moe_mxfp4_bf16.cu) and
@@ -631,15 +630,18 @@ struct RowBufs {
   int* gather_ids = nullptr;
   int* gather_slot = nullptr;   // gather_plan's copy a pair makes
   // The hybrid cold experts (rounds): the sequence's mailbox (mapped host memory), its visits' record, and the GPU's
-  // gate|up ids and gather copies without the CPU's pairs.
+  // gate|up ids without the CPU's pairs.
   HybridMailbox* hybrid_box = nullptr;
   HybridVisit* hybrid_visit = nullptr;
-  int *hybrid_ids = nullptr, *hybrid_copy = nullptr;
+  int* hybrid_ids = nullptr;
   float* moe_guess = nullptr;  // rounds: the experts' scores moe_prefetch guesses from (n_experts floats), then
                               // the rows' mixed residual, the first of which moe_guess_scores reads (hidden floats
                               // a row, up to FLYX_MAX_ROWS rows)
   // moe_act: the activations in float32, or in bf16 where a fused round's gate|up GEMM writes the down GEMM's input
+  // moe_gu: the pairs' raw gate|up rows, then the experts' output rows (MoeScratch::down_buf); moe_gu_floats its size
+  // (op_sizing::moe_pair_floats), against which moe_layer checks what it is about to write
   float *moe_w = nullptr, *moe_gu = nullptr, *moe_act = nullptr;
+  size_t moe_gu_floats = 0;
   // A round's shared expert's gate|up rows where it runs beside the router, whose logits are in proj
   // (BackendOptions::side_ahead; RowNeeds::shared_proj floats a row, FLYX_MAX_ROWS rows at most)
   float* shared_proj = nullptr;
@@ -655,7 +657,8 @@ struct RowBufs {
   // latent_in, latent_out: a latent MoE's latent_down rows and routed sum [rows][latent] (RowNeeds::latent).
   float *latent_in = nullptr, *latent_out = nullptr;
   // gdp_pseudo, gdp_out: a gated delta product's prefill on gdn_chunk's pseudo-rows (RowNeeds::gdp; prefill set only):
-  // their GDN set (rows_cap >= 3 Rg, slot_stride 0) and outputs [3 Rg][nv dv], in slot a after the pseudo set.
+  // their GDN set (rows_cap >= 3 Rg, slot_stride 0) and outputs [3 Rg][nv dv] (a fused pass's: [Rg][nv dv]), in slot a
+  // after the pseudo set.
   GdnBufs gdp_pseudo{};
   float* gdp_out = nullptr;
 };
@@ -696,6 +699,10 @@ struct RowNeeds {
   int rel_q = 0, max_rel_nh = 0, max_rel_extent = 0, sink = 0, kv_dim = 0, kv_dyn = 0;
   size_t pending_post_conv_weights = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
+  flyx::interfaces::op_sizing::MoePairWidths moe_pair{};  // what a routed pair writes to RowBufs::moe_gu
+  // The options make passes on gateless MXFP4 experts write raw up rows (gateless_passes_stage_up), wider than the
+  // models' sizing quotes, which counts those the formats alone make
+  bool moe_raw_up = false;
   int shared_proj = 0;  // a shared expert's gate|up rows beside the router (RowBufs::shared_proj; side_ahead)
   // The sliding-window caches a pass ring takes (window_pass_ring_caches), in the state table's order.
   std::vector<PassRingCache> pass_rings;
@@ -708,6 +715,9 @@ struct RowNeeds {
   // moe_mxfp4's, or gateless experts (FLYX_MOE_RELU2) where no gated block has MXFP4 ones.  Gateless passes keep the
   // workspace and the slices of any GGML blocks' (the kernel gives a row the same bits in any slice).
   bool moe_mxfp4_q8_passes = false;
+  // ... those of a model whose MXFP4 experts are gateless blocks' up and down alike, with MXFP8 inputs in place of
+  // 8-bit ones (options moe_pass_mxfp8 and moe_mmq; MoeScratch::mxfp8_passes)
+  bool moe_mxfp4_mxfp8_passes = false;
   bool moe_bf16 = false;   // MXFP4 experts with bf16 inputs (FLYX_ACT_BF16): the MoE stage holds their rows in bf16
   // no MoE block with an NVFP4 expert (Gemma 4's GGML blocks or bf16 experts): a pass's rows through the experts at
   // once there too (moe_stage_chunk_rows)
@@ -837,6 +847,7 @@ struct PlanGraph {
   size_t bytes = 0;               // its counted graph's (graph_size); 0 where its round's capture failed
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
   size_t cached_at_count = 0;     // MoE block launches that ran the expert cache when bytes was counted
+  size_t split_at_count = 0;      // ... and that split its misses with the CPU
   size_t extra_segs_at_count = 0;       // extra graphed segments already priced inside bytes (0 if whole-round)
   size_t extra_fork_segs_at_count = 0;  // extra forked graphed segments already priced inside bytes
   size_t forks_at_count = 0;            // total forks (GraphSize::forks) when bytes was counted
@@ -1238,7 +1249,6 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::HybridPool* cpu_workers() const {
     return cpu_execution ? cpu_execution->workers() : nullptr;
   }
-  bool hybrid_down() const { return cpu_execution && cpu_execution->has_down(); }
   // Declared before paged_weights so ~PagedWeightsState cancels its restores on the runtime's background lane before
   // ~PagedRuntime goes.
   std::unique_ptr<flyx::cuda::paged::PagedRuntime, flyx::cuda::paged::PagedRuntimeDeleter> paged;
@@ -1251,6 +1261,9 @@ struct flyx_bmodel : ModelAllocations {
   // there.
   bool paged_pass_unread = false;
   bool paged_any_cpu_decode = false;       // true when active decode plan binds >= 1 CPU-computed cold expert layer
+  // True when the active decode plan's rounds may split a cached layer's misses with the CPU
+  // (MoeBlock::paged_cache_handed): the plan leaves the CPU nothing, and rounds of several sequences run as ever.
+  bool paged_cache_split_decode = false;
   // True when the active decode plan copies dense weights through the decode dense ring (streamed layers, the rests of
   // layers whose MLP the CPU runs): its rounds copy weights a layer ahead on the host's schedule, so they run eagerly
   // (no captured graph) and one sequence at a time.
@@ -1897,7 +1910,7 @@ struct flyx_seq {
 
   bool graphs = true;
   bool residency_request_open = false;
-  // A round's graph per plan and round flags (penalties, relaxed verification, strata phase, adaptive/hybrid mode, the
+  // A round's graph per plan and round flags (penalties, relaxed verification, strata phase, adaptive mode, the
   // head's choice).  Whole-round graphs store a single `exec` with `segs` empty; segmented decode-dense-ring rounds
   // store per-segment execs (and 1-node eager CPU-MLP cuts) in `segs` with `exec` null.
   struct RoundGraph {
@@ -2053,6 +2066,7 @@ struct flyx_seq {
   // capture_only: a sequence whose rounds are captured, never run (graphs.cpp count_round_graphs): its device arena
   // one piece of physical memory under all its addresses (device_alias), not zeroed.
   bool capture_only = false;
+  std::optional<flyx::cuda::CacheSplitStats> reported_visits{std::in_place};  // empty after a failed read
   // True when this sequence may bind its K/V and ShortConv planes to ObjectTable's paged objects, its session's own
   // (kv_slot_policy.h; decided once before dry-run + real allocation so both passes match).
   bool allow_paged_kv = true;
@@ -2610,12 +2624,16 @@ struct ResState {
   bool x_staged_q8 = false;     // true: 8-bit round layout in L.scratch; false: skinny/prefill split
   bool x_staged_moe_q8 = false; // rv.b.moe_sc holds rv.b.x staged in contiguous 8-bit expert layout
   bool x_staged_moe_mins = false;
+  // L.scratch's q8 and row_scale hold x in per-row INT8 for the in-projection of the GDN block right after an HC READ
+  // (gemm_blocks_i8_row_staged); rv.b.x may be left unwritten.
+  bool x_staged_i8_row = false;
   const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
   void clear_staged() {
     x_staged = false;
     x_staged_q8 = false;
     x_staged_moe_q8 = false;
     x_staged_moe_mins = false;
+    x_staged_i8_row = false;
     normed = nullptr;
   }
   // A prefill pass of more than FLYX_MAX_ROWS rows whose program reads its streams only through the bf16 launchers of
@@ -2739,9 +2757,6 @@ struct Pass {
   // state runs for each of its sequences on its rows.  Null: a pass of one sequence, s, or run_batch's own pass of
   // every row (its branches for a block of per-layer inputs, an MLP and a MoE block).
   const BatchPass* batch = nullptr;
-  // Row classes (bit 0: narrow, bit 1: wide) running whole-pair hybrid visits (gate|up + exact SiTU + down;
-  // hybrid_down_round).
-  uint8_t hybrid_down = 0;
   // A layer-major pass's sub-pass (LayerMajor): its index and the pass's count; -1 and 0 for a pass of its own.
   int sub = -1, subs = 0;
   int enclosing_rows = 0, enclosing_position = 0;  // the pass's attention reduction, shared by its sub-passes
@@ -2901,6 +2916,11 @@ bool batch_takes(const flyx_plan* p, bool check_residency = true);
 
 // runtime/state.cpp
 RowNeeds row_needs(const flyx_bmodel* m);
+// Whether every pass of more than FLYX_MAX_ROWS rows on a MoE block stages its experts' activations in 8 bits in the up
+// GEMM (moe_mxfp4_q8_pass), writing no raw up row: gateless experts, both projections MXFP4 blocks with 8-bit inputs,
+// under fusion and moe_mmq (q8_passes: RowNeeds::moe_mxfp4_q8_passes).  The rule row_needs sizes RowBufs::moe_gu by and
+// moe_layer runs by.
+bool gateless_passes_stage_up(const flyx_bmodel* m, const MoeBlock& f, bool q8_passes);
 int max_drafts(const Block& drafter);  // most drafts a round of this drafter can verify (0: not a drafter)
 // The shared prefill buffers for a plan of `rows` rows about to be lowered: the widest plan alive's, `rows` or wider.
 // Grown where they hold fewer; with VMM also shrunk where no plan alive is wider (their memory then the device's again,
@@ -2957,9 +2977,10 @@ int bound_pass_rows(const flyx_bmodel* m, int asked, int max_pass_rows);
 // the generic sizing the models quote: the forced split attention (partials over every row of the pass), 8-bit
 // staging the load made (RowNeeds::load_q8: hyper-connection projections made Q8_0, or a drafter's 8-bit inputs
 // beside a target without any), decode-once weight staging from the width the tuning table first takes it
-// (RowNeeds::decode_once_from), and NVFP4 experts' inputs staged as bf16 rows of the whole pass where moe_w4a4 does not
-// take them (nvfp4_pass_stage_bf16). Each step kind then names the carve of the ops it runs (runtime/state.cpp);
-// otherwise 0, the manifest stands.
+// (RowNeeds::decode_once_from), NVFP4 experts' inputs staged as bf16 rows of the whole pass where moe_w4a4 does not
+// take them (nvfp4_pass_stage_bf16), a gated delta product's fusion=0 token set, and gateless MXFP4 experts' raw up rows
+// where the options keep a pass from staging their activations in 8 bits (RowNeeds::moe_raw_up). Each step kind then
+// names the carve of the ops it runs (runtime/state.cpp); otherwise 0, the manifest stands.
 int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
                               uint64_t* out_bytes);
 void zero_workspace_counters(const Scratch& sc, cudaStream_t st);
