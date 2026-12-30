@@ -13,8 +13,8 @@ RoundLaunch launch_round_of(const flyx_backend_api& api, flyx_seq* const* seqs, 
                             const std::function<int()>& launch) {
   const auto captures = [&] {
     uint64_t made = 0;
-    for (size_t i = 0; api.graph_stats && i < n; ++i)
-      if (flyx_graph_stats gs{}; api.graph_stats(seqs[i], &gs) == 0) made += gs.captured;
+    if (api.graph_captures)
+      for (size_t i = 0; i < n; ++i) made += api.graph_captures(seqs[i]);
     return made;
   };
   RoundLaunch out;

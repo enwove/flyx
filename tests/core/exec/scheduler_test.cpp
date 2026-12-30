@@ -2038,11 +2038,7 @@ flyx_backend_api on_timed_device(const flyx_backend_api* reference) {
     TimedDevice::passes(timed_device.launch_ms);
     return rc;
   };
-  mock.graph_stats = [](flyx_seq*, flyx_graph_stats* out) {
-    *out = {};
-    out->captured = timed_device.captured;
-    return 0;
-  };
+  mock.graph_captures = [](const flyx_seq*) { return timed_device.captured; };
   mock.read = [](flyx_seq* s, flyx_round_result* r) {
     if (std::deque<double>& over = timed_device.over[s]; !over.empty()) {
       TimedDevice::now_ms = std::max(TimedDevice::now_ms.load(), over.front());

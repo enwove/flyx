@@ -85,6 +85,7 @@ inline bool is_volatile(const std::string& name) {
                                        "device_stats",
                                        "memory",
                                        "graph_stats",
+                                       "graph_captures",
                                        "host_pinned",
                                        "link_rate",
                                        "startup_measure_event_overhead",
@@ -501,6 +502,10 @@ inline int seq_size(flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq_size* out
   push("seq_size", a + rc(r) + (r == 0 && out ? " " + seq_size_str(out) : std::string()));
   return r;
 }
+inline uint64_t graph_captures(const flyx_seq* s) {
+  count_volatile("graph_captures");
+  return real().graph_captures(s);
+}
 inline int graph_stats(flyx_seq* s, flyx_graph_stats* out) {
   count_volatile("graph_stats");
   return real().graph_stats(s, out);
@@ -826,6 +831,7 @@ class AbiRecorder {
     FLYX_ABI_RECORD(expert_cache_layers);
     FLYX_ABI_RECORD(read_logprobs);
     FLYX_ABI_RECORD(score_head);
+    FLYX_ABI_RECORD(graph_captures);
 #undef FLYX_ABI_RECORD
   }
   ~AbiRecorder() {

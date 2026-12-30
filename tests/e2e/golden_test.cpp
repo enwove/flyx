@@ -4080,6 +4080,8 @@ void graph_memory(const std::string& model, const std::string& backend, const st
               std::string("graph memory, ") + c.what + ": rounds of two sessions batched");
       for (auto& s : kept) {
         const flyx_graph_stats st = graph_stats(e.get(), *s);
+        check(e->api()->graph_captures && e->api()->graph_captures(s->seq()) == st.captured,
+              std::string("graph memory, ") + c.what + ": launch counter agrees with full graph statistics");
         t.held += int64_t(st.held);
         t.room += int64_t(st.room);
         t.from_graph += int64_t(st.from_graph);
