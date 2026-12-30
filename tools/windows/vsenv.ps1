@@ -26,6 +26,14 @@ cmd /s /c "`"$vcvars`" >nul 2>&1 && set" | ForEach-Object {
   if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "env:$($Matches[1])" -Value $Matches[2] }
 }
 
+# CMake detects the localized /showIncludes prefix at configure time. If its encoding differs from cl's
+# output during the build, Ninja silently records no header dependencies.
+try {
+  [Console]::InputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+} catch [System.IO.IOException] {
+  # Hosts without an attached console have no console code page to set.
+}
+
 # A terminal opened before the CUDA installer ran does not see its variables: take them from the machine's
 # environment, else the newest v13 under the default place, else PyPI's compiler as the release build takes it.
 if (-not (Get-Command nvcc -ErrorAction SilentlyContinue)) {
