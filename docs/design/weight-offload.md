@@ -246,19 +246,20 @@ python tests/e2e/check_paged_experts.py --flyx build/bin/flyx \
 
 ### Prompt passes over cold experts
 
-A prompt pass whose layer reads cold experts in place through its address table (GGML blocks) copies the ones its
-router sends off the device instead (`regions/paged_pass_gather.h`). `pass_gather_plan` lists the distinct cold
-experts of the pass's routes and gives each a rank; `pass_gather_copy` copies them a wave at a time on the session's
-pass lane (a stage lane, `runtime/stage_lane.h`) into one half of a ring in the session's gather buffer (a wave is
-what about 32 MiB holds), while the MMQ kernel runs the pairs of the experts on the device and then those of each wave
-copied. The plan's count of copies comes back to the host while the GEMM of the experts on the device runs, and the
-pass launches only the waves that hold copies: a short prompt touches few of a layer's experts off the device. The
-host waits for that count only where the slice could launch more than one wave, and never while the decode expert
-cache is live (`paged::pass_waits_for_counts`): the pass then holds the cache's turn, which every other stream's round
-waits for. Without the count every wave the layer's experts off the device could fill is launched, those past the
-count copying and computing nothing. A half is copied into again once the GEMMs that read it are done. A copy crosses
-the link at its rate where the kernel's tiles reading mapped pages do not, so the pass costs about one copy of the
-experts it touches. Each pair's sum is the same kernel's over the same rows, and the down pairs are reduced once in
+A prompt pass whose layer reads cold experts in place through its address table (GGML blocks) copies the ones its router
+sends off the device instead (`regions/paged_pass_gather.h`). `pass_gather_plan` lists the distinct cold experts of the
+pass's routes and gives each a rank; `pass_gather_copy` copies them a wave at a time on the session's pass lane (a stage
+lane, `runtime/stage_lane.h`) into one half of a ring in the session's gather buffer (a wave is what about 32 MiB
+holds), while the MMQ kernel runs the pairs of the experts on the device and then those of each wave copied. The plan's
+count of copies comes back to the host while the GEMM of the experts on the device runs, and the pass launches only the
+waves that hold copies: a short prompt touches few of a layer's experts off the device. The host waits for that count
+only where the slice could launch more than one wave, and never while the decode expert cache is live
+(`paged::pass_waits_for_counts`): the pass then holds the cache's turn, which every other stream's round waits for.
+Without the count every wave that the experts the layout leaves off the device could fill is launched, those past the
+count copying and computing nothing; where the layers sharing the cache have taken more of the layer's slots than that,
+the experts past those waves are read in place. A half is copied into again once the GEMMs that read it are done. A copy
+crosses the link at its rate where the kernel's tiles reading mapped pages do not, so the pass costs about one copy of
+the experts it touches. Each pair's sum is the same kernel's over the same rows, and the down pairs are reduced once in
 the order of the in-place pass, so the result is the in-place read's bit for bit (op tests "a pass gathered" and
 `pass_gather`). `pass_gather=0` keeps the in-place read. A pass the decode expert cache takes (as many pairs as one
 plan holds, where a decode layout binds the cache) has its experts on the device already and gathers nothing. A layer
