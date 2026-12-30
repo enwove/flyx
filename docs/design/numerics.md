@@ -313,7 +313,9 @@ unused `Scratch` room where it fits, else the kernels on W's Q8_0 codes, which g
 per-row form in `q8` where it holds 2K + 4 bytes a row of the scratch's, `Scratch::pass_rows`). A and W are int8 with
 one float32 scale a row, every product's sum over the whole of K exact
 in int32 (K up to 131,008), each output `rn(float(sum) * rn(a_scale * w_scale))`, bit-identical across tile sizes
-(`128x256` and `64x128`) and grid counts; `gemm_i8_row_tma_q8w` gives the same bits on W's Q8_0 codes as they are,
+(`128x256` and `64x128`) and grid counts. The epilogue multiplies two lanes at a time, rounding the scale products
+before the final products in both lanes. An aligned complete tile can overwrite pairs without checking each edge.
+`gemm_i8_row_tma_q8w` gives the same bits on W's Q8_0 codes as they are,
 converting each fragment in its consumers' registers as `i8_row_repack_w_q8_0` converts it (W read once a tile of 64
 rows, or of 128 from 256 rows where K is 1024 or more: below 512 rows, and where the room holds fewer than 256 of W's
 rows in per-row form; from 512 rows W's per-row form whole or a slice of its rows at a time, an output reading its own
