@@ -9,8 +9,8 @@
 //
 // A lookup round's drafts continue the tokens before it, so the round ahead
 // must have been read when it is launched: while the text just written also
-// appears earlier, one round is in flight instead of two.  Only where a lookup
-// round pays (lookup_pays): what the width it would launch (lookup_pick) is
+// appears earlier, one round is in flight instead of two.  Apart from probes,
+// a lookup round must pay (lookup_due): what the width it would launch (lookup_pick) is
 // expected to give a millisecond (lookup_rate: at the width's measured cost)
 // against what the round the controller would launch in its place is expected
 // to give (the drafter's or plain decoding's tokens at its cost).
@@ -41,6 +41,8 @@
 // widest narrow width where it does not; one made with a round in flight is
 // put to the test by that round's shadow instead, which ends the probe as a
 // lookup round would.
+// A long verified copy can also buy a timing of an unmeasured width (lookup_price_probe).
+// Otherwise an overestimated load price can rule it out forever, even if every draft is accepted.
 // Where the drafter's rounds give more (Qwen4-35B-A3B's MTP on a 16 GB card,
 // its experts partly in host memory: a 16-row lookup round reads more cold
 // experts than an MTP round of 2 to 4 rows), the repeat neither waits for the
@@ -222,6 +224,7 @@ class RoundChooser {
     spec_.clear_in_flight();
     clear_run_in_flight();
     shadow_at_ = 0;
+    confirmed_copy_ = 0;
   }
   // The sequence is gone (after an error).
   void forget() {
@@ -229,6 +232,7 @@ class RoundChooser {
     spec_.clear_in_flight();
     clear_run_in_flight();
     shadow_at_ = 0;
+    confirmed_copy_ = 0;
   }
   // The session's rounds go out with other sessions' (the scheduler's rounds of several sessions) or alone again:
   // the session's rounds are priced at the engine's costs, without what its own clock measured alone (Priced).
@@ -344,6 +348,8 @@ class RoundChooser {
   std::vector<int32_t> shadow_;
   size_t shadow_at_ = 0;  // the sequence's length it was made at (0: none)
   int shadow_copied_ = 0;
+  int confirmed_copy_ = 0;  // consecutive drafts verified in this reply, including by the shadow
+  int untimed_width_ = 0;   // do not force another price probe where the clock gave no reading
   bool wide_ready() const { return wide_ok_ && full_runs_ >= wide_need_; }
   double lookup_cost(size_t k) const;
   // The tokens a lookup round of width k of the current proposal is expected to give, each draft accepted with the
@@ -355,9 +361,8 @@ class RoundChooser {
   // FLYX_MAX_ROWS - 1 drafts; plans.h given_widths) expected to give the most tokens a millisecond, or a wide one
   // expected to give more once wide rounds are ready (wide_ready).
   int lookup_pick(int max_lookup) const;
-  // Whether lookup width k is expected to give more tokens a millisecond at `context` than the round the controller
-  // would launch in its place (its drafter's or plain decoding's: their expected tokens at their cost).
-  bool lookup_pays(size_t k, int context) const;
+  // One width to time on a confirmed copy, or -1 to keep the best round at current prices.
+  int lookup_price_probe(int look, int max_lookup, double best_rate) const;
   // The lookup width to launch at `context` where the proposal fills widths up to max_lookup: lookup_pick's where it
   // pays, else the widest narrow one where the reply's probe is due (*probe), else none (-1).
   int lookup_due(int max_lookup, int context, bool* probe) const;

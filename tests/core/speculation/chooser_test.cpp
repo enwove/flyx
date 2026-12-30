@@ -317,9 +317,73 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
 
 }  // namespace decode_sim
 
+// A repeated suffix alone says nothing about the reply. Once enough of the reply actually continues it,
+// measure a neighbouring width even when the load price slightly favours the shorter one.
+void test_lookup_prices() {
+  const std::vector<int> widths = {0, 3}, drafters = {-1, 0}, lookup = {3, 7}, narrower = {-1, 0};
+  const std::vector<double> costs = {8., 10.};
+  const auto source = range(1000, 512);
+  enum class Trial { cheap, expensive, untimed, fixed, shared, offload };
+  for (Trial trial : {Trial::cheap, Trial::expensive, Trial::untimed, Trial::fixed, Trial::shared, Trial::offload}) {
+    const std::vector<double> prices = {4., trial == Trial::offload ? 80. : 7.85};
+    RoundCosts clock;
+    clock.reset(prices, 0, &narrower);
+    RoundChooser c;
+    c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, nullptr, nullptr,
+                trial == Trial::fixed ? nullptr : &clock);
+    c.begin(true);
+    c.batched(trial == Trial::shared);
+    auto seq = source;
+    append(&seq, source, 0, 64);
+    auto step = [&]() {
+      const RoundChoice r = c.next(seq, 0);
+      if (!r.lookup) return -1;
+      const bool timed = trial != Trial::fixed && trial != Trial::shared && !(trial == Trial::untimed && r.width == 7);
+      const double ms = r.width == 3 || trial == Trial::cheap ? 4. : 24.;
+      if (timed) clock.observe(r.index, int(seq.size()), ms);
+      append(&seq, source, seq.size() - source.size(), size_t(r.width + 1));
+      c.result(r, true, r.width, seq, 0, true, 0, -1, nullptr, nullptr, timed ? ms : 0., timed);
+      return r.width;
+    };
+    bool narrow = true;
+    for (int i = 0; i < 6; ++i) narrow &= step() == 3;
+    check(narrow, "lookup pricing: verify the reply before probing a wider round");
+    const bool probe = trial == Trial::cheap || trial == Trial::expensive || trial == Trial::untimed;
+    check(step() == (probe ? 7 : 3), "lookup pricing: try the unseen width only at an affordable solo price");
+    check(step() == (trial == Trial::cheap ? 7 : 3), "lookup pricing: keep a saving, no repeated costly or untimed probe");
+  }
+
+  // No lookup round pays at the load prices. A model drafter's rounds can still verify a copy by the shadow.
+  const std::vector<int> one = {3};
+  const std::vector<double> dear = {18.};
+  RoundCosts clock;
+  clock.reset(dear, 0);
+  SharedTokens seen;
+  seen.resize(widths.size());
+  seen.lookup_add(0, 0, 1., 16, 16 * 0.4);  // no cold-start probe
+  RoundChooser c;
+  c.configure(&widths, &drafters, &costs, &one, nullptr, &dear, nullptr, &seen, nullptr, &clock);
+  c.begin(true);
+  auto seq = source;
+  append(&seq, source, 0, 64);
+  // The shadow holds three proposals per round. Its fourth emitted token is unseen.
+  for (int i = 0; i < 6; ++i) {
+    const RoundChoice r = c.next(seq, 0);
+    check(!r.lookup && r.width == 3, "lookup pricing: a short shadow leaves the drafter in charge");
+    append(&seq, source, seq.size() - source.size(), 4);
+    c.result(r, true, 3, seq, 0, true);
+  }
+  std::vector<RoundCandidate> offered;
+  c.candidates(seq, 0, &offered);
+  check(offered.front().choice.lookup, "lookup pricing: a long verified shadow earns a measurement");
+  c.cut(seq.size());
+  check(!c.next(seq, 0).lookup, "lookup pricing: a rollback clears the verified run");
+}
+
 }  // namespace
 
 int main() {
+  test_lookup_prices();
   const std::vector<int32_t> passage = range(100, 20), filler = range(200, 10);
 
   // The lookup drafter's cursor: a reply copying its source keeps drafting from there; past an edit, kLocalN tokens
