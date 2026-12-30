@@ -403,8 +403,10 @@ would be now, so that the costs learned beside the installed prices still hold.
 Prices can rank two layouts wrongly, and so can times taken while the text changed. A trial needs a way back. A
 layout can borrow room for weights from the kinds of graphs it does not use. Trying another layout that captures
 those graphs can put the room in the driver's hands for the rest of the load. The planner skips a trial if the room
-left would no longer cover the loan of the layout it would return to. A move earned by a layout's rate can still go
-ahead.
+left would no longer cover the loan of the layout it would return to. It checks the room left at each decode home.
+If another session's graphs have already displaced weights in a prepared layout, the planner solves and prices the
+layouts again, keeping the recent mix of rounds and sessions. Times and trial credit for the old set no longer apply.
+A move earned by a layout's rate needs no way back.
 
 The planner sets aside 3% of timed decoding outside trials to learn about other layouts. Each trial competes for
 the same time. Starting one spends the credit for all of them, including layouts absent at the current session
@@ -418,8 +420,9 @@ raw price with the time taken here would make the trial look free apart from the
 Instead the planner takes the relative slowdown from the two rates. For a layout with no timings it applies that
 slowdown to the lesser of the measured and priced times here, so an unexpectedly slow layout does not hold up its
 own replacement. The first 32 rounds in a layout entered capture graphs and are left out. Once
-32 more are timed decoding stays or moves back by the rates, the way back being paid. No move interrupts a trial, and no
-long reply holds one open: a home of its own is due within a reply once those 32 can have been read, whoever read them
+32 more are timed decoding stays or moves back by the rates, the way back being paid. While the layouts still fit,
+no move interrupts a trial, and no long reply holds one open: a home of its own is due within a reply once those
+32 can have been read, whoever read them
 (`UnifiedPlanner::weighing_due`); while what holds the host leaves none of its rounds timed they take less than about
 twice that, and the trial goes on. A way back that waits for a reply's first output is weighed again every 32 rounds, so
 that the wait ends once it has lost what it saves, however long the reply shows nothing. Each visit to a layout that

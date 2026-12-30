@@ -2417,13 +2417,22 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
     c.once_shown = true;
     return c;
   }
+  // Even if each layout still fits, capturing graphs in a trial may leave too little room to return.
+  bool displaced = false;
+  if (home.graph_room) {
+    for (PreparedLayout& layout : choices_.prepared) {
+      auto& graphs = layout.graphs;
+      graphs.room = *home.graph_room;
+      if (graphs.borrowed > graphs.room.lent(graphs.captures)) displaced = true;
+    }
+  }
   DecodeWeighing& w = c.weighing;
   DecodeConcurrency concurrency;  // as measured before it is taken
   {
     std::lock_guard<std::mutex> lock(measured_mu_);
     std::swap(w.mix, measured_.decoded);
     std::swap(w.timed, measured_.timed);
-    if (!c.weighed()) return c;  // nothing decoded since the last weighing
+    if (!c.weighed() && !displaced) return c;  // another session can take room even before our first round
     const ReplyEstimates replies = plan::reply_estimates(measured_);
     w.ahead = tokens_ahead(replies, home.budget);
     w.reply_tokens = replies.reply_tokens;
@@ -2471,9 +2480,7 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
   // Captured graphs can permanently take back space that the load lent to weights. The placement,
   // its round prices and even the cost of returning to it are then obsolete. Solve the set again
   // before comparing layouts, keeping the workload but not timings of the displaced weights.
-  if (home.graph_room && std::any_of(choices_.prepared.begin(), choices_.prepared.end(), [&](const auto& l) {
-        return l.graphs.borrowed > home.graph_room->lent(l.graphs.captures);
-      })) {
+  if (displaced) {
     PlanRequest live = home.request();
     decode_round().stamp(&live);
     const int64_t post_ctx = live.work.post_ctx();

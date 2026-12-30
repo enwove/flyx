@@ -967,6 +967,7 @@ struct Home {
   int given = 0;
   int beside = 0;
   bool move_waits = false, ended = false;
+  std::optional<RuntimeStateSnapshot::GraphRoom> graph_room = {};
   DecodeHomeChoice weigh(UnifiedPlanner& planner, int budget) {
     requests = round_asks = 0;
     return planner.weigh_decode_layouts({.beside = beside,
@@ -979,7 +980,8 @@ struct Home {
                                          .cache_layers = {},
                                          .objective = objective,
                                          .first_output_shown = shown,
-                                         .given = given});
+                                         .given = given,
+                                         .graph_room = graph_room});
   }
 };
 
@@ -1460,6 +1462,12 @@ void test_graph_room_after_a_trial() {
   load.layouts[0].graphs.borrowed = 40;
   UnifiedPlanner fits;
   check(decode_until_a_trial(fits, home), "the remaining batch graph room covers the way back exactly");
+
+  // The loan still fits today, but capturing own graphs would leave only 25 of the 40 needed to return.
+  home.graph_room = {.own = 80, .batch = 50, .own_taken = 40, .batch_taken = 25};
+  UnifiedPlanner less;
+  check(!decode_until_a_trial(less, home) && less.entered_layout() == 0 && home.requests == 0,
+        "a trial checks its way back against the graph room left now, without solving again");
 
   // A trial paid for under an earlier solve cannot hold up a move for more sessions.
   load.layouts[0].graphs.borrowed = 41;

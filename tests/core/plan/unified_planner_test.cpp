@@ -4362,9 +4362,9 @@ void test_sessions_weighing_with_drafter() {
     borrowed[in].graphs = {.room = {.batch = 128}, .borrowed = 64};
     changed.take_decode_layouts(std::move(borrowed), rounds, kSolveMs);
     int asked = 0;
-    const auto weigh = [&](uint64_t taken) {
+    const auto weigh = [&](uint64_t taken, bool decoded) {
       RuntimeStateSnapshot::GraphRoom room{.batch = 128, .batch_taken = taken};
-      changed.round_read({.tokens = 1.0, .round_tokens = 1.0, .rounds = {1.0}}, 0, true);
+      if (decoded) changed.round_read({.tokens = 1.0, .round_tokens = 1.0, .rounds = {1.0}}, 0, true);
       return changed.weigh_decode_layouts({.request = [&] {
                                              ++asked;
                                              PlanRequest req = base;
@@ -4376,13 +4376,18 @@ void test_sessions_weighing_with_drafter() {
                                            .cache_layers = cache_layers,
                                            .graph_room = room});
     };
-    check(!weigh(64).taken && asked == 0, "graph room still covers the layout exactly");
-    const auto fresh = weigh(128);
+    check(!weigh(64, true).taken && asked == 0, "graph room still covers the layout exactly");
+    const auto fresh = weigh(128, false);  // another session captured graphs before the next round
     const auto& p = changed.prepared_layouts()[size_t(changed.entered_layout())];
+    PlanRequest live = base;
+    live.state.graph_room = {.batch = 128, .batch_taken = 128};
+    p.round.stamp(&live);
+    const UnifiedPlan expected = UnifiedPlanner{}.solve_decode_layout(live, post_ctx);
     check(fresh.taken && fresh.install && asked == 1 && !p.graphs.borrowed && p.graphs.room.batch_taken == 128 &&
-              same_prices(*fresh.install, p.prices) && !same_prices(p.prices, first[in].prices),
+              same_prices(*fresh.install, p.prices) && expected.ok && expected.manifest &&
+              same_prices(p.prices, price_layout_rounds(rounds, expected, *expected.manifest, kPricesAt, cache_layers)),
           "graphs displaced weights: reprice the layouts and their return paths");
-    check(!weigh(128).taken && asked == 1, "the updated layouts are reused");
+    check(!weigh(128, true).taken && asked == 1, "the updated layouts are reused");
   }
 
   // Rounds of 7 drafts, all kept, decoded in `layout` in `factor` times their prices there.
