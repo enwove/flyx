@@ -31,7 +31,7 @@ from pathlib import Path
 import gguf
 import numpy as np
 
-from fixture_common import byte_tokens, inputs_digest, quantized
+from fixture_common import byte_tokens, quantized
 
 H, LAYERS, NH, NKV, HD, E, TOP_K, INTER, WINDOW, VOCAB = 64, 4, 4, 2, 32, 4, 2, 96, 8, 512
 THETA, EPS, FACTOR, ORIG_CTX, BETA_FAST, BETA_SLOW = 150000.0, 1e-5, 32.0, 4096, 32.0, 1.0
@@ -41,10 +41,13 @@ MIN_MARGIN, MIN_ROUTER_GAP, NEW_TOKENS, CASES = 0.15, 0.05, 12, 8
 
 
 def made_from() -> str:
-    """What the files are made from (their stamp): this script, fixture_common.py (byte_tokens, quantized) and the
-    packages that make them."""
+    from fixture_cache import inputs_digest
     return inputs_digest(Path(__file__), ("torch", "transformers", "gguf", "numpy"),
                          files=(Path(__file__).resolve().parent / "fixture_common.py",))
+
+
+OUTPUTS = [f"tiny_gpt_oss{s}.gguf" for s in ("", "_f32", "_hd64", "_wide", "_f32_experts")]
+OUTPUTS += [f"golden_gpt_oss{s}.json" for s in ("", "_f32", "_hd64", "_plain")]
 
 
 def write_all(out: Path):
@@ -65,13 +68,7 @@ def write_all(out: Path):
 
 
 def write(out: Path, quant: bool = True, stem: str = "gpt_oss", hd: int = HD):
-    """quant False: every tensor float32 (no input rounding anywhere); hd: the heads' dimension.  Skipped where the
-    files are there, made from the same inputs (their stamp)."""
-    stamp = out / f"tiny_{stem}.stamp"
-    digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
-    if stamp.exists() and stamp.read_text() == digest and (out / f"tiny_{stem}.gguf").exists() and \
-            (out / f"golden_{stem}.json").exists():
-        return
+    """quant False: every tensor float32 (no input rounding anywhere); hd: the heads' dimension."""
     import torch
     from transformers import GptOssConfig, GptOssForCausalLM
 
@@ -178,7 +175,6 @@ def write(out: Path, quant: bool = True, stem: str = "gpt_oss", hd: int = HD):
                 cases.append({"prompt": prompt, "tokens": ids[n:], "min_margin": margin, "min_router_gap": gap})
     assert len(cases) == CASES, f"only {len(cases)} cases with a clear margin"
     (out / f"golden_{stem}.json").write_text(json.dumps({"eos": eos, "cases": cases}), encoding="utf-8")
-    stamp.write_text(digest)
 
 
 def gguf_file(path: Path, tensors, hd: int, h: int = H, inter: int = INTER, e: int = E) -> dict:
@@ -249,11 +245,8 @@ def write_float_experts(out: Path):
 
 def write_unreferenced(out: Path, stem: str, seed: int, h: int, e: int, inter: int, experts):
     """tiny_{stem}.gguf: write's layout on a hidden size h, e experts of inter, in the type experts (None: float32),
-    every other weight as write quantizes it.  Skipped where the file is there, made from the same inputs."""
-    path, stamp = out / f"tiny_{stem}.gguf", out / f"tiny_{stem}.stamp"
-    digest = made_from()
-    if stamp.exists() and stamp.read_text() == digest and path.exists():
-        return
+    every other weight as write quantizes it."""
+    path = out / f"tiny_{stem}.gguf"
     rng = np.random.default_rng(seed)
 
     def rnd(shape, std):
@@ -287,4 +280,3 @@ def write_unreferenced(out: Path, stem: str, seed: int, h: int, e: int, inter: i
         put(b + "ffn_up_exps.bias", rnd((e, inter), 0.2))
         put(b + "ffn_down_exps.bias", rnd((e, h), 0.2))
     gguf_file(path, tensors, HD, h, inter, e)
-    stamp.write_text(digest)

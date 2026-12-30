@@ -2,6 +2,7 @@
 """Reuse generated test inputs across build trees and, optionally, a trusted shared directory."""
 from contextlib import ExitStack, suppress
 import hashlib
+from importlib import metadata
 import json
 import os
 from pathlib import Path
@@ -16,12 +17,49 @@ import zipfile
 from filelock import FileLock
 
 
+ROOT = Path(__file__).resolve().parents[2]
 MAX_CACHE = 1 << 30
 PACK = re.compile(r"([0-9a-f]{64})-(\d+)-([0-9a-f]{64})\.zip")
 
 
+def inputs_digest(script, packages, files=(), dirs=(), *, assets=None):
+    """Fingerprint sources by repository path and contents, and generated inputs by build-relative name."""
+    paths = {Path(script).resolve(), *(Path(p).resolve() for p in files)}
+    for directory in dirs:
+        for at, subdirs, names in os.walk(directory):
+            if "__pycache__" in subdirs:
+                subdirs.remove("__pycache__")
+            paths.update(Path(at).resolve() / n for n in names)
+    h = hashlib.sha256()
+
+    def add(path, name):
+        h.update(name.encode() + b"\0")
+        h.update(bytes.fromhex(_checksum(path)))
+
+    for path in sorted(paths):
+        add(path, path.relative_to(ROOT).as_posix())
+    if assets is not None:
+        root, names = assets
+        for name in sorted(names):
+            add(root / name, "assets/" + Path(name).as_posix())
+    for pkg in packages:
+        h.update(f"{pkg} {metadata.version(pkg)}\0".encode())
+    return h.hexdigest()
+
+
 def _warn(exc):
     print(f"fixture cache: {exc}", file=sys.stderr)
+
+
+def _folder(root, suffix):
+    # A pack's two SHA-256 digests can take an ordinary Windows cache path past MAX_PATH.
+    path = root / suffix
+    if os.name != "nt":
+        return path
+    full = os.path.abspath(path)
+    if full.startswith(("\\\\?\\", "\\\\.\\")):
+        return Path(full)
+    return Path("\\\\?\\UNC\\" + full[2:] if full.startswith("\\\\") else "\\\\?\\" + full)
 
 
 def _stores(stack, group, digest):
@@ -38,7 +76,7 @@ def _stores(stack, group, digest):
         root = Path(override).expanduser() if override else default / "flyx" / "fixtures"
         if share and root.resolve().is_relative_to(Path(share).absolute()):
             raise ValueError("keep the local cache and its locks off shared storage")
-        folder = root / suffix
+        folder = _folder(root, suffix)
         folder.mkdir(parents=True, exist_ok=True)
         stack.enter_context(FileLock(folder / (digest + ".lock"), timeout=600))
     except (OSError, ValueError) as exc:
@@ -54,7 +92,7 @@ def _stores(stack, group, digest):
         except OSError as exc:
             _warn(exc)
         else:
-            yield Path(share) / suffix, False
+            yield _folder(Path(share), suffix), False
 
 
 def _checksum(path):
@@ -158,9 +196,19 @@ def _publish(folder, digest, archive, checksum):
         _warn(exc)
 
 
-def ensure(out, group, inputs_digest, required, generate):
-    """Keep each build's files private. Install only this generator's files, preserving later GGUF exports."""
-    digest = inputs_digest(group)
+def ensure(out, group, made_from, required, generate):
+    """Keep each build's files private. Install only the files produced by this group."""
+    _ensure(out, group, made_from, required, generate, made_from())
+
+
+def ensure_groups(out, groups):
+    """Fingerprint all imported generators before the first one starts any expensive work."""
+    pending = [(name, made_from, required, generate, made_from()) for name, made_from, required, generate in groups]
+    for entry in pending:
+        _ensure(out, *entry)
+
+
+def _ensure(out, group, made_from, required, generate, digest):
     stamp = out / (".inputs-" + group)
     if _current(stamp, digest, required):
         print(f"{group} assets up to date")
@@ -187,7 +235,7 @@ def ensure(out, group, inputs_digest, required, generate):
         if not set(required).issubset(files):
             raise RuntimeError(f"missing generated {group} fixtures")
         # A checkout can change while waiting for another producer, reading a pack or generating the models.
-        if inputs_digest(group) != digest:
+        if made_from() != digest:
             raise RuntimeError(f"{group} inputs changed while preparing fixtures. Run the test again.")
 
         if publish:

@@ -49,10 +49,10 @@ separate entries per OS under [the build's assets directory](../../docs/testing.
 - `python tests/core/modelfile/make_gguf.py --cache-groups ASSET_DIR` reports the paths and input digests of
   five groups in `core/`. Gemma 4, gpt-oss, Nemotron-H and Muse Glimmer each have their own entry. The tiny
   models generated together by `make_tiny.py` share the remaining entry. A tokenizer change can reuse the
-  matching model files. GGUF exports that the setup always rewrites are left out of the core entry.
-- `nemochonk/` uses `python tests/e2e/make_nemochonk.py --digest`, the same digest as `nemochonk.stamp`.
+  matching model files. The core entry excludes derived GGUF exports, which depend on the actual tiny model files.
+- `nemochonk/` uses `python tests/e2e/make_nemochonk.py --digest`, the same digest as `.inputs-nemochonk`.
 
-CTest still runs the setup tests. Each generator checks its stamps and expected files before reusing any output.
+CTest still runs the setup tests. Each generator checks its input digest and the checksums of its outputs before reuse.
 Keep new independent fixtures in their own subdirectory. Only cache a directory if its generator can validate
 restored files and rebuilding them is expensive.
 

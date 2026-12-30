@@ -11,18 +11,17 @@ MODELFILE = ROOT / "tests/core/modelfile"
 REFERENCE = ROOT / "python/reference"
 sys.path.insert(0, str(REFERENCE))
 sys.path.insert(0, str(MODELFILE))
+sys.path.insert(0, str(ROOT / "tests/common"))
+from fixture_cache import ensure, inputs_digest  # noqa: E402
 
 
-def made_from(_group):
-    from fixture_common import inputs_digest
+def made_from():
     return inputs_digest(Path(__file__), ("gguf", "numpy", "torch", "transformers", "tokenizers", "safetensors"),
-                         files=(MODELFILE / "fixture_nvfp4.py", MODELFILE / "make_gguf.py",
+                         files=(MODELFILE / "fixture_nvfp4.py", MODELFILE / "fixture_fp8.py",
                                 REFERENCE / "flyx_ref/qwen4exp.py", REFERENCE / "flyx_ref/target.py"))
 
 
 if __name__ == "__main__" and sys.argv[1:2] != ["--generate"]:
-    from fixture_cache import ensure
-
     def generate(stage):
         # Keep torch and transformers out of the cache hit path.
         subprocess.run([sys.executable, __file__, "--generate", stage], check=True)
@@ -39,7 +38,7 @@ from transformers import Qwen4ExpForCausalLM, Qwen4ExpTextConfig
 
 from flyx_ref.qwen4exp import logits as reference_logits, plain_logits, q8_inputs
 from fixture_nvfp4 import nvfp4_blocks
-from make_gguf import F8_E4M3, _retype, e4m3_codes
+from fixture_fp8 import F8_E4M3, _retype, e4m3_codes
 
 
 def _add_mtp_block(w, block_idx, H, C, R, D, I, vocab, rng, include_unused_indexer=True, heads=2, kv_heads=1,

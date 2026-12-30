@@ -4,8 +4,8 @@ and write golden outputs from the reference.  Used by the C++ tests.  Also a
 tiny Qwen3 (a second architecture) with golden outputs
 from transformers itself.
 
-    python tests/e2e/make_tiny.py OUT_DIR [--group core]
-    python tests/e2e/make_tiny.py --digest [--group core]
+    python tests/e2e/make_tiny.py OUT_DIR
+    python tests/e2e/make_tiny.py --digest
 
 Outputs in OUT_DIR: hf_target/, hf_draft/, tiny.flyx, golden.json, peft_qwen35/ and golden_qwen35_lora.json (a LoRA
 adapter for it as Hugging Face PEFT saves one: make_qwen35_peft), peft_qwen35_head/, peft_qwen35_head_zero/ and their
@@ -46,13 +46,12 @@ tiny_eagle4_nvfp4.flyx and golden_eagle4_nvfp4.json the drafter
 beside the NVFP4 copy; tiny_qwen3_eagle4.flyx the tiny Qwen3 with one of its own, its tokens golden_qwen3.json's,
 golden_qwen3_eagle4.json its rounds from transformers' own hidden states (write_hf_drafts).
 
-One group, core (its outputs OUTPUTS["core"], made by make_assets), with its digest and stamp: it is made again only
+make_assets prepares the core group. The fixture cache checks its digest and regenerates the files
 when its inputs or outputs change (OUT_DIR/.inputs-core). Inputs include this script, its reference and
 fixture imports, the converter, the chat cases and their templates and the versions of the packages that build them.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -64,84 +63,60 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..", "..")
 MODELFILE = os.path.join(ROOT, "tests", "core", "modelfile")
-GROUPS = ("core",)
-OUTPUTS = {
-    "core": ("tiny_dspark.flyx", "golden_dspark.json", "tiny_dspark_qwen3.flyx", "tiny.flyx", "tiny_nvfp4.flyx", "tiny_qwen3.flyx", "tiny_gdn128.flyx", "tiny_w4a4.flyx",
-             "golden.json", "golden_nvfp4.json", "golden_qwen3.json", "golden_gdn128.json", "tokenizer_cases.json",
-             "chat_cases.json", "tiny_draft.flyx", "tiny_block8.flyx", "tiny_block7.flyx",
-             "tiny_window.flyx", "golden_window.json", "tiny_draft_window.flyx", "tiny_draft_1layer.flyx",
-             "tiny_causal.flyx", "golden_causal.json", "tiny_draft_causal.flyx", "tiny_w4a4_a16.flyx", "tiny_llama.flyx", "golden_llama.json", "tokenizer_cases_minicpm5.json",
-             "tiny_llama_nvfp4.flyx", "golden_llama_nvfp4.json", "tiny_llama_lora.flyx", "golden_llama_lora.json",
-             "tiny_llama_nvfp4_lora.flyx", "golden_llama_nvfp4_lora.json", "tiny_dspine.flyx", "golden_dspine.json",
-             "tiny_dspine_window.flyx", "golden_dspine_window.json", "tiny_draft_dspine.flyx", "tiny_qwen3_dspine.flyx",
-             "tiny_dspine1.flyx", "golden_dspine1.json", "tiny_draft_dspine1.flyx", "tiny_dspine_nvfp4.flyx",
-             "golden_dspine_nvfp4.json", "tiny_dspine8.flyx", "golden_dspine8.json", "golden_qwen3_dspine.json",
-             "peft_qwen3/adapter_config.json", "peft_qwen3/adapter_model.safetensors", "golden_qwen3_lora.json",
-             "peft_qwen35/adapter_config.json", "peft_qwen35/adapter_model.safetensors", "golden_qwen35_lora.json",
-             "peft_qwen35_head/adapter_config.json", "peft_qwen35_head/adapter_model.safetensors",
-             "golden_qwen35_head_lora.json", "peft_qwen35_head_zero/adapter_config.json",
-             "peft_qwen35_head_zero/adapter_model.safetensors", "golden_qwen35_head_zero_lora.json",
-             "tiny_dflash.flyx", "golden_dflash.json", "tiny_draft_dflash.flyx", "tiny_qwen3_dflash.flyx",
-             "tiny_dflash8.flyx", "golden_dflash8.json", "tiny_eagle4.flyx", "golden_eagle4.json",
-             "tiny_draft_eagle4.flyx", "tiny_eagle4_window.flyx", "golden_eagle4_window.json",
-             "tiny_draft_eagle4_window.flyx", "tiny_eagle4_nvfp4.flyx", "golden_eagle4_nvfp4.json",
-             "tiny_qwen3_eagle4.flyx", "golden_qwen3_eagle4.json"),
-}
+sys.path.insert(0, str(Path(ROOT) / "tests/common"))
+from fixture_cache import ensure, inputs_digest  # noqa: E402
+
+OUTPUTS = (
+    "tiny_dspark.flyx", "golden_dspark.json", "tiny_dspark_qwen3.flyx", "tiny.flyx", "tiny_nvfp4.flyx",
+    "tiny_qwen3.flyx", "tiny_gdn128.flyx", "tiny_w4a4.flyx", "hf_qwen3/tokenizer.json", "hf_target/tokenizer.json",
+    "golden.json", "golden_nvfp4.json", "golden_qwen3.json", "golden_gdn128.json", "tokenizer_cases.json",
+    "chat_cases.json", "tiny_draft.flyx", "tiny_block8.flyx", "tiny_block7.flyx",
+    "tiny_window.flyx", "golden_window.json", "tiny_draft_window.flyx", "tiny_draft_1layer.flyx",
+    "tiny_causal.flyx", "golden_causal.json", "tiny_draft_causal.flyx", "tiny_w4a4_a16.flyx",
+    "tiny_llama.flyx", "golden_llama.json", "tokenizer_cases_minicpm5.json",
+    "tiny_llama_nvfp4.flyx", "golden_llama_nvfp4.json", "tiny_llama_lora.flyx", "golden_llama_lora.json",
+    "tiny_llama_nvfp4_lora.flyx", "golden_llama_nvfp4_lora.json", "tiny_dspine.flyx", "golden_dspine.json",
+    "tiny_dspine_window.flyx", "golden_dspine_window.json", "tiny_draft_dspine.flyx", "tiny_qwen3_dspine.flyx",
+    "tiny_dspine1.flyx", "golden_dspine1.json", "tiny_draft_dspine1.flyx", "tiny_dspine_nvfp4.flyx",
+    "golden_dspine_nvfp4.json", "tiny_dspine8.flyx", "golden_dspine8.json", "golden_qwen3_dspine.json",
+    "peft_qwen3/adapter_config.json", "peft_qwen3/adapter_model.safetensors", "golden_qwen3_lora.json",
+    "peft_qwen35/adapter_config.json", "peft_qwen35/adapter_model.safetensors", "golden_qwen35_lora.json",
+    "peft_qwen35_head/adapter_config.json", "peft_qwen35_head/adapter_model.safetensors",
+    "golden_qwen35_head_lora.json", "peft_qwen35_head_zero/adapter_config.json",
+    "peft_qwen35_head_zero/adapter_model.safetensors", "golden_qwen35_head_zero_lora.json",
+    "tiny_dflash.flyx", "golden_dflash.json", "tiny_draft_dflash.flyx", "tiny_qwen3_dflash.flyx",
+    "tiny_dflash8.flyx", "golden_dflash8.json", "tiny_eagle4.flyx", "golden_eagle4.json",
+    "tiny_draft_eagle4.flyx", "tiny_eagle4_window.flyx", "golden_eagle4_window.json",
+    "tiny_draft_eagle4_window.flyx", "tiny_eagle4_nvfp4.flyx", "golden_eagle4_nvfp4.json",
+    "tiny_qwen3_eagle4.flyx", "golden_qwen3_eagle4.json",
+)
 
 
-def inputs_digest(group: str) -> str:
-    """What a group's assets are made from (the module docstring)."""
-    from importlib import metadata
-    from modulefinder import ModuleFinder
-    h = hashlib.sha256()
+def made_from():
     # Follow the reference and fixture imports without loading torch or hashing standalone models.
+    from modulefinder import ModuleFinder
     finder = ModuleFinder(path=[os.path.join(ROOT, "python", "reference"), MODELFILE])
     finder.run_script(os.path.abspath(__file__))
-    files = sorted(m.__file__ for m in finder.modules.values() if m.__file__)
+    files = [m.__file__ for m in finder.modules.values() if m.__file__]
     files.append(os.path.join(ROOT, "tests", "core", "render", "chat_cases.py"))
-    for sub in (("python", "convert"), ("tests", "core", "render", "templates")):
-        for d, dirs, names in os.walk(os.path.join(ROOT, *sub)):
-            dirs[:] = sorted(x for x in dirs if x != "__pycache__")
-            files += [os.path.join(d, n) for n in sorted(names)]
-    for f in files:
-        h.update(os.path.relpath(f, ROOT).replace(os.sep, "/").encode() + b"\0")
-        with open(f, "rb") as fh:
-            h.update(fh.read())
-    for pkg in ("torch", "transformers", "tokenizers", "safetensors", "jinja2", "numpy"):
-        h.update(f"{pkg} {metadata.version(pkg)}\0".encode())
-    return h.hexdigest()
-
-
-def arguments(argv: list) -> tuple:
-    """OUT_DIR (or --digest) and the groups --group names (all, the default: every group)."""
-    group = "all"
-    if "--group" in argv:
-        i = argv.index("--group")
-        group = argv[i + 1] if i + 1 < len(argv) else ""
-        argv = argv[:i] + argv[i + 2:]
-    if group not in GROUPS + ("all",) or len(argv) > 1:
-        sys.exit(f"usage: make_tiny.py OUT_DIR|--digest [--group {'|'.join(GROUPS)}|all] (--group {group!r})")
-    return (argv[0] if argv else "tiny_assets"), (GROUPS if group == "all" else (group,))
-
-
-def main(argv):
-    out, groups = arguments(argv)
-    if out == "--digest":
-        print("-".join(inputs_digest(g) for g in groups))
-        return
-
-    from fixture_cache import ensure
-    for group in groups:
-        def generate(stage):
-            # The worker alone imports torch. Give it an empty directory, away from later GGUF exports.
-            subprocess.run([sys.executable, __file__, "--generate", stage, "--group", group], check=True)
-
-        ensure(Path(out), group, inputs_digest, OUTPUTS[group], generate)
+    return inputs_digest(__file__, ("torch", "transformers", "tokenizers", "safetensors", "jinja2", "numpy"),
+                         files=files, dirs=(Path(ROOT) / "python/convert", Path(ROOT) / "tests/core/render/templates"))
 
 
 if __name__ == "__main__" and sys.argv[1:2] != ["--generate"]:
-    main(sys.argv[1:])
+    if sys.argv[1:] == ["--digest"]:
+        print(made_from())
+    else:
+        if len(sys.argv) > 2:
+            sys.exit("usage: make_tiny.py OUT_DIR|--digest")
+
+        def generate(stage):
+            # Only the worker imports torch.
+            subprocess.run([sys.executable, __file__, "--generate", stage], check=True)
+
+        ensure(Path(sys.argv[1] if len(sys.argv) > 1 else "tiny_assets"), "core", made_from, OUTPUTS, generate)
     sys.exit(0)
+
 
 import torch  # noqa: E402
 
@@ -714,7 +689,7 @@ MORE = ((7, 3, 99, 12), (1, 2, 3), (300, 301, 302, 303, 304), (42,), (11, 500, 7
 
 
 def make_core(out: str):
-    """Every asset (OUTPUTS["core"])."""
+    """Every core asset."""
     gen = torch.Generator().manual_seed(1234)
     tdir, ddir = os.path.join(out, "hf_target"), os.path.join(out, "hf_draft")
     os.makedirs(tdir, exist_ok=True); os.makedirs(ddir, exist_ok=True)
@@ -1238,6 +1213,4 @@ if __name__ == "__main__":
     # torch's own threads too: as many as the host's processors by default, which a container's quota then throttles
     # (an RTX 5090 pod: 120 threads on a quota of 12, the assets not made in 35 minutes)
     torch.set_num_threads(usable_cpus())
-    directory, selected = arguments(sys.argv[2:])
-    for selected_group in selected:
-        {"core": make_core}[selected_group](directory)
+    make_core(sys.argv[2])

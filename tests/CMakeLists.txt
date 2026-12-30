@@ -675,14 +675,10 @@ target_link_libraries(capi_test PRIVATE flyx_core)
 
 # Tiny random model (BF16 and an NVFP4 copy) + golden outputs from the Python
 # reference (needs torch, transformers, tokenizers, safetensors).
-flyx_add_py_test(fixture_cache ${CMAKE_CURRENT_SOURCE_DIR}/e2e/fixture_cache_test.py TIMEOUT 60)
+flyx_add_py_test(fixture_cache ${CMAKE_CURRENT_SOURCE_DIR}/common/fixture_cache_test.py TIMEOUT 60)
 add_test(NAME make_assets
-         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_tiny.py ${ASSETS} --group core)
+         COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_tiny.py ${ASSETS})
 set_tests_properties(make_assets PROPERTIES FIXTURES_SETUP assets)
-set(FLYX_FIXTURE_SHARE "" CACHE PATH "Existing trusted directory for sharing test fixtures across hosts")
-if(FLYX_FIXTURE_SHARE)
-  set_property(TEST make_assets make_qwen4exp APPEND PROPERTY ENVIRONMENT "FLYX_FIXTURE_SHARE=${FLYX_FIXTURE_SHARE}")
-endif()
 # The tiny models again as GGUF files, and random blocks of every GGML block
 # type with what the gguf package (a test dependency) decodes them to.
 add_test(NAME make_gguf_assets
@@ -695,6 +691,11 @@ add_test(NAME gguf_reader COMMAND gguf_test ${ASSETS})
 add_test(NAME flyx_pack COMMAND flyx_pack_test ${ASSETS})
 add_test(NAME ggml_blocks COMMAND ggml_test ${ASSETS})
 add_test(NAME gguf_models COMMAND gguf_models_test ${ASSETS})
+set(FLYX_FIXTURE_SHARE "" CACHE PATH "Existing trusted directory for sharing test fixtures across hosts")
+if(FLYX_FIXTURE_SHARE)
+  set_property(TEST make_assets make_gguf_assets make_nemochonk make_qwen4exp APPEND PROPERTY
+               ENVIRONMENT "FLYX_FIXTURE_SHARE=${FLYX_FIXTURE_SHARE}")
+endif()
 # The DFlash2 drafter the architectures share (models/drafters/): its config checked before a tensor is bound, the
 # dense targets that take one from llama.cpp's GGUF layout, and what is refused of a drafter file.
 add_test(NAME dflash2_models COMMAND dflash2_models_test ${ASSETS})

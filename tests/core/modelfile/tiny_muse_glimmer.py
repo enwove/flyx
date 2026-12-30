@@ -44,7 +44,7 @@ from pathlib import Path
 import gguf
 import numpy as np
 
-from fixture_common import ROOT, byte_tokens, inputs_digest, quantized
+from fixture_common import ROOT, byte_tokens, quantized
 
 TEMPLATE = ROOT / "tests" / "core" / "render" / "templates" / "muse_glimmer.jinja"
 H, LAYERS, NH, NKV, HD, INTER, WINDOW, VOCAB = 64, 4, 4, 2, 32, 96, 8, 512
@@ -58,8 +58,7 @@ MIN_MARGIN, NEW_TOKENS, CASES = 0.15, 12, 8
 
 
 def made_from() -> str:
-    """What the files are made from (their stamp): this script, fixture_common.py (byte_tokens, quantized), the chat
-    template and the packages that make them."""
+    from fixture_cache import inputs_digest
     return inputs_digest(Path(__file__), ("torch", "transformers", "gguf", "numpy", "safetensors"),
                          files=(Path(__file__).resolve().parent / "fixture_common.py", TEMPLATE))
 
@@ -328,19 +327,15 @@ def build():
     return model, text, vision, special, rng
 
 
-def write(out: Path):
-    """Skipped where the files are there, made from the same inputs (their stamp)."""
-    stamp = out / "tiny_muse_glimmer.stamp"
-    digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
-    lora_dirs = ["peft_muse_full", "peft_muse_qk_sliding", "peft_muse_qk_nope", "peft_muse_gate_only",
-                 "peft_muse_head", "peft_muse_zero_b"]
-    names = ["tiny_muse_glimmer.gguf", "mmproj-tiny_muse_glimmer.gguf", "golden_muse_glimmer.json",
-             "golden_muse_glimmer_lora.json"] + \
-        [f"muse_glimmer_{h}x{w}.ppm" for h, w in IMAGES] + \
-        [f"{d}/adapter_config.json" for d in lora_dirs] + \
-        [f"{d}/adapter_model.safetensors" for d in lora_dirs]
-    if stamp.exists() and stamp.read_text() == digest and all((out / n).exists() for n in names):
-        return
+LORA_DIRS = ("peft_muse_full", "peft_muse_qk_sliding", "peft_muse_qk_nope", "peft_muse_gate_only",
+             "peft_muse_head", "peft_muse_zero_b")
+OUTPUTS = ["tiny_muse_glimmer.gguf", "mmproj-tiny_muse_glimmer.gguf", "golden_muse_glimmer.json",
+           "golden_muse_glimmer_lora.json"]
+OUTPUTS += [f"muse_glimmer_{h}x{w}.ppm" for h, w in IMAGES]
+OUTPUTS += [f"{d}/{f}" for d in LORA_DIRS for f in ("adapter_config.json", "adapter_model.safetensors")]
+
+
+def write_all(out: Path):
     import torch
 
     model, text, vision, special, rng = build()
@@ -414,7 +409,6 @@ def write(out: Path):
     (out / "golden_muse_glimmer.json").write_text(json.dumps({"eos": eos, "cases": cases, "images": images}),
                                                   encoding="utf-8")
     write_lora_fixtures(out, model, cases[0]["prompt"], eos)
-    stamp.write_text(digest)
 
 
 def _round_bf16_f32(a: np.ndarray) -> np.ndarray:
@@ -737,4 +731,6 @@ def finish(w, tensors):
 
 if __name__ == "__main__":
     import sys
-    write(Path(sys.argv[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
+    from fixture_cache import ensure
+    ensure(Path(sys.argv[1]), "muse_glimmer", made_from, OUTPUTS, write_all)

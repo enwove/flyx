@@ -116,55 +116,23 @@ token-embd sidecar, which it loads as the engine does):
   beside the good mmproj-nemochonk-nano.gguf), and mmproj-nemochonk-nano-projector.gguf, its clip.projector_type another
   tower's: the reference reads neither a tokenizer nor a tower.
 
-The files are made again where one is missing or the stamp is not the digest of what they are made from (this script,
-the reference, pixtral_mmproj.py, fixture_common.py, tekken_tokenizer.py, the packages' versions).
+The cache checks every file's contents and the digest of its inputs (this script, the reference, pixtral_mmproj.py,
+fixture_common.py, tekken_tokenizer.py and the packages' versions).
 """
 from __future__ import annotations
 
 import json
 import math
 import os
+import subprocess
 import sys
 import warnings
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-# One BLAS thread, set before numpy loads it: the products are of small matrices, over which a thread a core mostly
-# waits for the others (the same bytes in half an hour on 16 threads, in three minutes on one).
-for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
-    os.environ.setdefault(_name, "1")
-
-import gguf  # noqa: E402
-import numpy as np  # noqa: E402
-
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "python" / "reference"), str(ROOT / "tests" / "core" / "modelfile")]
-from fixture_common import byte_tokens, inputs_digest, quantized  # noqa: E402
-from tekken_tokenizer import BOS, EOS, PAD, SPECIALS, UNK  # noqa: E402
-from flyx_ref import nemochonk as nc  # noqa: E402
-import pixtral_mmproj as px  # noqa: E402
-
-EMBD, VOCAB, TOP_K, CONTEXT = 256, 512, 8, 4096
-HEAD_DIM, INDEX_DIM, SSM_DK, SSM_DV, CONV = 256, 128, 128, 64, 4
-ROUTED_SCALE = float(np.float32(3.16))  # the real models' expert_weights_scale, as its f32 key holds it
-EPS_RMS, EPS_LN = float(np.float32(1e-5)), float(np.float32(1e-6))
-PRE_TOKENIZER = "tekken-num3"  # the real files' (Mistral's Tekken), with add_bos_token true
-# the vocabulary: Tekken's first special tokens (ids 0 to 39 of its 1000), then GPT-2's bytes, then merges of them
-FIRST_TEXT = len(SPECIALS)  # prompts draw from the bytes and merges
-MIN_MARGIN, NEW_TOKENS, CASES, LONG_CASES = 0.15, 16, 6, 2
-PENALTY = (1.5, 0.25)  # presence, frequency (make_tiny.py's)
-LOGIT_LENGTHS = (6, 9, 48)  # all visible; just past top_k; past top_k and a prefill chunk of 32
-PASS_ROWS = (1, 5, 16)  # the CUDA copy's prompt passes of the logits entries
-ROUND_ROWS = 16  # FLYX_MAX_ROWS: a pass of more runs the prompt passes' kernels
-# prompts whose passes of 32 rows are all of more than ROUND_ROWS, near half of them after another one
-LONG_LENGTHS, LONG_PASS_ROWS, LONG_NEAR, NUDGES = (17, 24, 32, 50, 64, 83, 96), (5, 16, 32), 0.2, 3
-ALONE = 16  # tokens each alone in a sequence
-MTP_WIDTH, MTP_LOGIT_ROUNDS = 3, 2
-TOWER = px.Tower(patch=14, hidden=64, heads=2, inter=144, layers=2, max_image=112, out=EMBD)
-IMAGE_FILE, IMAGE_TILES = "image-nemochonk.ppm", 2  # tiles a side
-# the image case: its prompt's tokens and the image's first of them, the tokens decoded with the image and without it,
-# and the rows of the prompt's passes on CUDA
-IMAGE_PROMPT, IMAGE_AT, IMAGE_NEW, WITHOUT_NEW, IMAGE_PASS_ROWS = 44, 28, 8, 4, (32, 64)
+sys.path.insert(0, str(ROOT / "tests" / "common"))
+from fixture_cache import ensure, inputs_digest  # noqa: E402
 
 
 @dataclass(frozen=True)
@@ -197,9 +165,90 @@ FLAVOURS = {
 }
 WIDE = replace(FLAVOURS["nano"], n_expert=512, expert_ffn=64, seed=7)
 
+IMAGE_FILE = "image-nemochonk.ppm"
+FILE_TYPE = {"F32": 0, "BF16": 32, "MXFP4": 38}  # general.file_type: all F32, mostly BF16, MXFP4 experts
+BAD_FLAVOUR, BAD_COLUMN = "nano", "MXFP4"
+BAD_STEM = f"nemochonk-{BAD_FLAVOUR}-{BAD_COLUMN}"  # the good set they copy: BAD_STEM.gguf and mtp-BAD_STEM.gguf
+BAD_FILES = tuple(f"{BAD_STEM}-{defect}.gguf" for defect in ("mix", "decay", "bias-space", "u2")) + \
+    tuple(f"mtp-{BAD_STEM}-{defect}.gguf" for defect in ("block-count", "indexer", "no-experts", "token-embd")) + \
+    (f"{BAD_STEM}-image-ids.gguf",)
+BAD_PROJECTOR = f"mmproj-nemochonk-{BAD_FLAVOUR}-projector.gguf"
+
+
+def made_from() -> str:
+    return inputs_digest(Path(__file__), ("gguf", "numpy", "torch", "transformers"),
+                         files=(ROOT / "python" / "reference" / "flyx_ref" / "nemochonk.py",
+                                ROOT / "tests" / "e2e" / "pixtral_mmproj.py",
+                                ROOT / "tests" / "core" / "modelfile" / "fixture_common.py",
+                                ROOT / "tests" / "core" / "modelfile" / "tekken_tokenizer.py"))
+
+
+def model_files(flavour: str) -> dict[str, list[str]]:
+    columns = ("MXFP4",) if flavour == "wide" else FILE_TYPE
+    files = {}
+    for column in columns:
+        model = f"nemochonk-{flavour}-{column}.gguf"
+        files[column] = [model] if column == "F32" else [model, f"mtp-{model}"]
+    return files
+
+
+def required_files():
+    names = [IMAGE_FILE, *(f"bad/{name}" for name in (*BAD_FILES, BAD_PROJECTOR))]
+    for flavour in FLAVOURS:
+        names.extend((f"golden_nemochonk_{flavour}.json", f"mmproj-nemochonk-{flavour}.gguf"))
+    for flavour in (*FLAVOURS, "wide"):
+        for files in model_files(flavour).values():
+            names.extend(files)
+    return names
+
+
+if __name__ == "__main__" and sys.argv[1:2] != ["--generate"]:
+    if len(sys.argv) != 2:
+        sys.exit("usage: make_nemochonk.py OUT_DIR|--digest")
+    if sys.argv[1] == "--digest":
+        print(made_from())
+    else:
+        def generate(stage):
+            # A single thread keeps the small products fast and the tower's float64 reductions reproducible.
+            env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+            subprocess.run([sys.executable, __file__, "--generate", stage], env=env, check=True)
+
+        ensure(Path(sys.argv[1]), "nemochonk", made_from, required_files(), generate)
+    sys.exit(0)
+
+
+import gguf  # noqa: E402
+import numpy as np  # noqa: E402
+
+sys.path[:0] = [str(ROOT / "python" / "reference"), str(ROOT / "tests" / "core" / "modelfile")]
+from fixture_common import byte_tokens, quantized  # noqa: E402
+from tekken_tokenizer import BOS, EOS, PAD, SPECIALS, UNK  # noqa: E402
+from flyx_ref import nemochonk as nc  # noqa: E402
+import pixtral_mmproj as px  # noqa: E402
+
+EMBD, VOCAB, TOP_K, CONTEXT = 256, 512, 8, 4096
+HEAD_DIM, INDEX_DIM, SSM_DK, SSM_DV, CONV = 256, 128, 128, 64, 4
+ROUTED_SCALE = float(np.float32(3.16))  # the real models' expert_weights_scale, as its f32 key holds it
+EPS_RMS, EPS_LN = float(np.float32(1e-5)), float(np.float32(1e-6))
+PRE_TOKENIZER = "tekken-num3"  # the real files' (Mistral's Tekken), with add_bos_token true
+# the vocabulary: Tekken's first special tokens (ids 0 to 39 of its 1000), then GPT-2's bytes, then merges of them
+FIRST_TEXT = len(SPECIALS)  # prompts draw from the bytes and merges
+MIN_MARGIN, NEW_TOKENS, CASES, LONG_CASES = 0.15, 16, 6, 2
+PENALTY = (1.5, 0.25)  # presence, frequency (make_tiny.py's)
+LOGIT_LENGTHS = (6, 9, 48)  # all visible; just past top_k; past top_k and a prefill chunk of 32
+PASS_ROWS = (1, 5, 16)  # the CUDA copy's prompt passes of the logits entries
+ROUND_ROWS = 16  # FLYX_MAX_ROWS: a pass of more runs the prompt passes' kernels
+# prompts whose passes of 32 rows are all of more than ROUND_ROWS, near half of them after another one
+LONG_LENGTHS, LONG_PASS_ROWS, LONG_NEAR, NUDGES = (17, 24, 32, 50, 64, 83, 96), (5, 16, 32), 0.2, 3
+ALONE = 16  # tokens each alone in a sequence
+MTP_WIDTH, MTP_LOGIT_ROUNDS = 3, 2
+TOWER = px.Tower(patch=14, hidden=64, heads=2, inter=144, layers=2, max_image=112, out=EMBD)
+IMAGE_TILES = 2  # tiles a side
+# the image case: its prompt's tokens and the image's first of them, the tokens decoded with the image and without it,
+# and the rows of the prompt's passes on CUDA
+IMAGE_PROMPT, IMAGE_AT, IMAGE_NEW, WITHOUT_NEW, IMAGE_PASS_ROWS = 44, 28, 8, 4, (32, 64)
 F32, Q8_0, BF16, MXFP4 = (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.Q8_0,
                           gguf.GGMLQuantizationType.BF16, gguf.GGMLQuantizationType.MXFP4)
-FILE_TYPE = {"F32": 0, "BF16": 32, "MXFP4": 38}  # general.file_type: all F32, mostly BF16, MXFP4 experts
 E2M1 = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
 
@@ -415,31 +464,21 @@ def file_parts(cfg: nc.Config, weights) -> tuple[list[str], list[str], list[str]
             [n for n in names if n.startswith(mtp_prefix) or n in ("output.weight", "token_embd.weight")])
 
 
-def write_files(out: Path, flavour: str, fl: Flavour, cfg: nc.Config, weights,
-                columns=("F32", "BF16", "MXFP4")) -> dict[str, list[str]]:
+def write_files(out: Path, flavour: str, fl: Flavour, cfg: nc.Config, weights) -> dict[str, list[str]]:
     whole, trunk, sidecar = file_parts(cfg, weights)
-    files = {}
-    for column in columns:
-        model = f"nemochonk-{flavour}-{column}.gguf"
-        embedded = column == "F32"
-        write_gguf(out / model, model_keys(flavour, fl, cfg, column, embedded),
+    files = model_files(flavour)
+    for column, names in files.items():
+        embedded = len(names) == 1
+        write_gguf(out / names[0], model_keys(flavour, fl, cfg, column, embedded),
                    [(n, weights[n], storage(n, weights[n].shape, column)) for n in (whole if embedded else trunk)])
-        files[column] = [model]
         if not embedded:
-            write_gguf(out / f"mtp-{model}", model_keys(flavour, fl, cfg, column, True),
+            write_gguf(out / names[1], model_keys(flavour, fl, cfg, column, True),
                        [(n, weights[n], storage(n, weights[n].shape, column)) for n in sidecar])
-            files[column].append(f"mtp-{model}")
     return files
 
 
 # -- the copies in bad/
 
-BAD_FLAVOUR, BAD_COLUMN = "nano", "MXFP4"
-BAD_STEM = f"nemochonk-{BAD_FLAVOUR}-{BAD_COLUMN}"  # the good set they copy: BAD_STEM.gguf and mtp-BAD_STEM.gguf
-BAD_FILES = tuple(f"{BAD_STEM}-{defect}.gguf" for defect in ("mix", "decay", "bias-space", "u2")) + \
-    tuple(f"mtp-{BAD_STEM}-{defect}.gguf" for defect in ("block-count", "indexer", "no-experts", "token-embd")) + \
-    (f"{BAD_STEM}-image-ids.gguf",)
-BAD_PROJECTOR = f"mmproj-nemochonk-{BAD_FLAVOUR}-projector.gguf"
 # a GDP block's tensors that hold a part for each of its updates (rows of attn_k, attn_v and ssm_beta, conv channels)
 PER_UPDATE = ("attn_k.weight", "attn_v.weight", "ssm_beta.weight", "ssm_conv1d.weight")
 
@@ -922,32 +961,10 @@ def check_files(out: Path, files, cfg: nc.Config, weights):
             assert np.array_equal(loaded.w[name], value), (column, name)
 
 
-def made_from() -> str:
-    """What the files are made from (their stamp): this script, the reference, the towers' pixtral_mmproj.py,
-    fixture_common.py (byte_tokens), tekken_tokenizer.py (the special tokens) and the packages' versions."""
-    return inputs_digest(Path(__file__), ("gguf", "numpy", "torch", "transformers"),
-                         files=(ROOT / "python" / "reference" / "flyx_ref" / "nemochonk.py",
-                                ROOT / "tests" / "e2e" / "pixtral_mmproj.py",
-                                ROOT / "tests" / "core" / "modelfile" / "fixture_common.py",
-                                ROOT / "tests" / "core" / "modelfile" / "tekken_tokenizer.py"))
-
-
 def main(out: Path):
-    out.mkdir(parents=True, exist_ok=True)
-    stamp = out / "nemochonk.stamp"
-    digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
-    made = [out / f"golden_nemochonk_{f}.json" for f in FLAVOURS]
-    made += [out / f"{prefix}nemochonk-{f}-{c}.gguf" for f in FLAVOURS for c in ("F32", "BF16", "MXFP4")
-             for prefix in ("", "mtp-") if prefix == "" or c != "F32"]
-    made += [out / f"mmproj-nemochonk-{f}.gguf" for f in FLAVOURS] + [out / IMAGE_FILE]
-    made += [out / "bad" / name for name in (*BAD_FILES, BAD_PROJECTOR)]
-    made += [out / f"{prefix}nemochonk-wide-MXFP4.gguf" for prefix in ("", "mtp-")]
-    if stamp.exists() and stamp.read_text() == digest and all(m.exists() for m in made):
-        return
-    stamp.unlink(missing_ok=True)
     cfg = config(WIDE)
     weights = draw_weights(cfg, WIDE)
-    check_files(out, write_files(out, "wide", WIDE, cfg, weights, columns=("MXFP4",)), cfg, weights)
+    check_files(out, write_files(out, "wide", WIDE, cfg, weights), cfg, weights)
     rgb = write_image(out)
     for flavour, fl in FLAVOURS.items():
         cfg = config(fl)
@@ -962,11 +979,7 @@ def main(out: Path):
         assert all(v < 1e-11 for v in report.values()), report
         with open(out / f"golden_nemochonk_{flavour}.json", "w", encoding="utf-8") as f:
             json.dump(golden(flavour, cfg, model, files, image), f, separators=(",", ":"))
-    stamp.write_text(digest)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--digest"]:
-        print(made_from())
-    else:
-        main(Path(sys.argv[1]))
+    main(Path(sys.argv[2]))

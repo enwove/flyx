@@ -35,7 +35,7 @@ from pathlib import Path
 import gguf
 import numpy as np
 
-from fixture_common import byte_tokens, inputs_digest, quantized
+from fixture_common import byte_tokens, quantized
 from fixture_nvfp4 import nvfp4_blocks
 
 WIDTHS = (64, 96, 160)  # the hidden size, an expert's and the shared one's
@@ -50,11 +50,14 @@ MIN_MARGIN, MIN_ROUTER_GAP, NEW_TOKENS, CASES = 0.15, 0.002, 12, 8
 
 
 def made_from() -> str:
-    """What the files are made from (their stamp): this script, fixture_common.py (byte_tokens, quantized),
-    fixture_nvfp4.py (nvfp4_blocks) and the packages that make them."""
+    from fixture_cache import inputs_digest
     here = Path(__file__).resolve().parent
     return inputs_digest(Path(__file__), ("torch", "transformers", "gguf", "numpy"),
                          files=(here / "fixture_common.py", here / "fixture_nvfp4.py"))
+
+
+OUTPUTS = [f"{p}_nemotron_h{s}.{ext}" for s in ("", "_f32", "_nvfp4")
+           for p, ext in (("tiny", "gguf"), ("golden", "json"))]
 
 
 def write_all(out: Path):
@@ -64,14 +67,8 @@ def write_all(out: Path):
 
 
 def write(out: Path, quant: bool = True, stem: str = "nemotron_h", nvfp4: bool = False):
-    """quant False: every tensor float32 (no input rounding anywhere).  nvfp4: experts in GGML's NVFP4.
-    Skipped where the files are there, made from the same inputs (their stamp)."""
+    """quant False: every tensor float32 (no input rounding anywhere).  nvfp4: experts in GGML's NVFP4."""
     H, INTER, SHARED = NVFP4_WIDTHS if nvfp4 else WIDTHS
-    stamp = out / f"tiny_{stem}.stamp"
-    digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
-    if stamp.exists() and stamp.read_text() == digest and (out / f"tiny_{stem}.gguf").exists() and \
-            (out / f"golden_{stem}.json").exists():
-        return
     import torch
     from transformers import NemotronHConfig, NemotronHForCausalLM
 
@@ -235,7 +232,6 @@ def write(out: Path, quant: bool = True, stem: str = "nemotron_h", nvfp4: bool =
                 cases.append({"prompt": prompt, "tokens": ids[n:], "min_margin": margin, "min_router_gap": gap})
     assert len(cases) == CASES, f"only {len(cases)} cases with a clear margin"
     (out / f"golden_{stem}.json").write_text(json.dumps({"eos": eos, "cases": cases}), encoding="utf-8")
-    stamp.write_text(digest)
 
 
 def gguf_file(path: Path, tensors, widths) -> dict:
@@ -293,4 +289,6 @@ def gguf_file(path: Path, tensors, widths) -> dict:
 
 if __name__ == "__main__":
     import sys
-    write_all(Path(sys.argv[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
+    from fixture_cache import ensure
+    ensure(Path(sys.argv[1]), "nemotron_h", made_from, OUTPUTS, write_all)

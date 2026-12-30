@@ -46,6 +46,9 @@ sys.path.insert(0, str(ROOT / "python" / "convert"))
 from flyx_convert.fileformat import Reader, Writer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / "tests" / "common"))
+from fixture_cache import ensure_groups, inputs_digest  # noqa: E402
+from fixture_fp8 import F8_E4M3, _retype, _tensor_infos, e4m3_codes  # noqa: E402
 from fixture_nvfp4 import nvfp4_blocks  # noqa: E402
 import gemma4_tokenizer  # noqa: E402
 import tekken_tokenizer  # noqa: E402
@@ -75,76 +78,6 @@ def set_scales(data, name, scales):
         return
     for j, at in enumerate(SCALES_AT.get(name, [0])):
         data[:, at:at + 2] = bits[:, j % bits.shape[1]].astype("<u2").view(np.uint8).reshape(-1, 2)
-
-
-F8_E4M3 = 43  # GGML's FP8 E4M3 (ggml.h), which this gguf package does not know: written as I8, then retyped
-
-
-def e4m3_codes(a):
-    """The nearest FP8 E4M3 (OCP's e4m3fn: no infinities, 0x7F the NaN) byte of each value."""
-    codes = np.array([c for c in range(256) if c & 0x7F != 0x7F], np.uint8)
-    e, m = (codes >> 3) & 0xF, (codes & 7).astype(np.float64)
-    mag = np.where(e == 0, m / 8 * 2.0 ** -6, (1 + m / 8) * 2.0 ** (e.astype(np.float64) - 7))
-    values = np.where(codes & 0x80, -mag, mag)
-    order = np.argsort(values, kind="stable")
-    values, codes = values[order], codes[order]
-    x = np.asarray(a, np.float64)
-    i = np.clip(np.searchsorted(values, x), 1, len(values) - 1)
-    pick = np.where(np.abs(x - values[i - 1]) <= np.abs(values[i] - x), i - 1, i)
-    return codes[pick].reshape(a.shape)
-
-
-def _tensor_infos(data):
-    """A GGUF file's tensor infos: each tensor's name, its type field's offset and its data's offset in the file."""
-    o = 4 + 4
-    nt, nkv = struct.unpack_from("<QQ", data, o)
-    o += 16
-    def string():
-        nonlocal o
-        n = struct.unpack_from("<Q", data, o)[0]
-        o += 8 + n
-        return bytes(data[o - n:o]).decode()
-    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
-    alignment = 32
-    for _ in range(nkv):
-        key = string()
-        t = struct.unpack_from("<I", data, o)[0]
-        o += 4
-        if t == 8:
-            string()
-        elif t == 9:
-            at, n = struct.unpack_from("<IQ", data, o)
-            o += 12
-            for _ in range(n):
-                if at == 8:
-                    string()
-                else:
-                    o += sizes[at]
-        else:
-            if key == "general.alignment":
-                alignment = struct.unpack_from("<I", data, o)[0]
-            o += sizes[t]
-    infos = []
-    for _ in range(nt):
-        name = string()
-        nd = struct.unpack_from("<I", data, o)[0]
-        o += 4 + 8 * nd
-        infos.append((name, o, struct.unpack_from("<Q", data, o + 4)[0]))
-        o += 12
-    start = (o + alignment - 1) // alignment * alignment
-    return [(name, type_at, start + offset) for name, type_at, offset in infos]
-
-
-def _retype(path, names, code):
-    """Rewrites the GGML type of the named tensors in a GGUF file's header."""
-    data = bytearray(Path(path).read_bytes())
-    left = set(names)
-    for name, type_at, _ in _tensor_infos(data):
-        if name in left:
-            struct.pack_into("<I", data, type_at, code)
-            left.discard(name)
-    assert not left, left
-    Path(path).write_bytes(bytes(data))
 
 
 def export(source: Path, tokenizer_dir: Path, target: Path, *, storage="f32", pre="qwen35", nfc=True, quant=None,
@@ -378,13 +311,13 @@ def quant_cases(out):
     (out / "gguf_quant_cases.json").write_text(json.dumps(cases), encoding="utf-8")
 
 
-def quant_models(out):
+def quant_models(core, out):
     """A tiny Qwen3 per block type: every matrix random blocks of the type, and
     the same model with the weights `gguf.quants` decodes them to as float32.
     quant_Q8_0_narrow_mlp: Q8_0 blocks with an MLP narrower than the attention's output, so that the CUDA backend's
     activation rows lie wider apart than the MLP writes them (gguf_test.cpp q8_fusion).
     """
-    with Reader(str(out / "tiny_qwen3.flyx")) as base:
+    with Reader(str(core / "tiny_qwen3.flyx")) as base:
         config = dict(base.header["config"], hidden=256, inter=256, layers=1, n_heads=8, n_kv=2,
                       head_dim=32, rot_dim=32, layer_types=["attn"])
         dims = {"target.embed": (config["vocab"], 256), "target.norm": (256,),
@@ -418,11 +351,11 @@ def quant_models(out):
                 oracle.add_blob(name, base.blob(name))
             path = out / f"{stem}.flyx"
             oracle.write(str(path))
-            export(path, out / "hf_qwen3", out / f"{stem}.gguf", quant=quant)
+            export(path, core / "hf_qwen3", out / f"{stem}.gguf", quant=quant)
     # golden_test's prompts for these files (golden_test ASSET_DIR cuda quant quant_<type>.gguf): the reference has no
     # model of GGML blocks, so each file is held to its own plain decoding, its tree rounds of more than 16 rows
     # included (a round's block GEMMs and its head 16 rows at a time; tiny_qwen3_gguf.gguf is float32, read as bf16).
-    golden = json.loads((out / "golden_qwen3.json").read_text(encoding="utf-8"))
+    golden = json.loads((core / "golden_qwen3.json").read_text(encoding="utf-8"))
     cases = [{"prompt": c["prompt"]} for c in golden["cases"]]
     (out / "golden_quant.json").write_text(json.dumps({"eos": golden["eos"], "plain_only": True, "cases": cases}),
                                            encoding="utf-8")
@@ -457,7 +390,7 @@ def peft_quant(out, dims):
         encoding="utf-8")
 
 
-def quantized_tiny(out):
+def quantized_tiny(core, out):
     """The tiny Qwen3.5 (gated delta net, gated attention, MTP) with every matrix
     quantized, the types in turn: stacked projections end up of different types.
     The same tensors again as two files, the model without its MTP layer and
@@ -469,16 +402,16 @@ def quantized_tiny(out):
     def encode(name):
         return seen.setdefault(name, types[len(seen) % len(types)])
 
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_q8.gguf", encode=encode)
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_q8_split.gguf", encode=encode, shards=2)
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_q8_target.gguf", encode=encode, part="target")
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_q8_mtp.gguf", encode=encode, part="mtp")
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_q8.gguf", encode=encode)
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_q8_split.gguf", encode=encode, shards=2)
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_q8_target.gguf", encode=encode, part="target")
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_q8_mtp.gguf", encode=encode, part="mtp")
     # Every matrix in GGML's NVFP4, as akopytko/Qwen3.8-27B-NVFP4-GGUF has the 27B's.
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_nvfp4.gguf",
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_nvfp4.gguf",
            encode=lambda name: gguf.GGMLQuantizationType.NVFP4)
 
 
-def tier_mixes(out):
+def tier_mixes(core, out):
     """The tiny Qwen3.5 as GGUF quantizations of the 27B other than unsloth's store it: a gated delta net's two gate
     projections (ssm_alpha, ssm_beta) in another format than its other in-projections beside them (GSQ-RCO's BF16
     beside its blocks, cdiamond's NVFP4 beside Q5_K, waseigo's BF16 beside NVFP4), NVFP4 and F8_E4M3 matrices with
@@ -488,18 +421,18 @@ def tier_mixes(out):
     gates = lambda name: name.endswith((".gdn.a", ".gdn.b"))
     ends = lambda name: name in {"target.embed", "target.lm_head"}  # BF16 in those files
     eighths = lambda name: name.split(".")[-2] in {"attn", "gdn"} and not gates(name)  # QAD's 8-bit attention
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_gates_bf16.gguf",
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_gates_bf16.gguf",
            encode=lambda name: T.BF16 if gates(name) else T.Q4_0)
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_gates_nvfp4.gguf",
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_gates_nvfp4.gguf",
            encode=lambda name: T.NVFP4 if gates(name) else T.Q8_0)
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_nvfp4_gates_bf16.gguf",
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_nvfp4_gates_bf16.gguf",
            encode=lambda name: T.BF16 if gates(name) or ends(name) else (T.NVFP4, 1 / 64))
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_fp8.gguf",
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_fp8.gguf",
            encode=lambda name: T.BF16 if gates(name) or ends(name)
            else (F8_E4M3, 1 / 512) if eighths(name) else (T.NVFP4, 1 / 64))
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_hadamard.gguf", encode=lambda name: T.Q8_0,
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_hadamard.gguf", encode=lambda name: T.Q8_0,
            keys=[("prism.hadamard.version", 1)])
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_mtp_hadamard.gguf", encode=lambda name: T.Q8_0,
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_mtp_hadamard.gguf", encode=lambda name: T.Q8_0,
            part="mtp", keys=[("prism.hadamard.version", 1)])
     # tiny_fp8.gguf with one NAME.scale NaN (the first layer's, which every load reads), which a load refuses.
     data = bytearray((out / "tiny_fp8.gguf").read_bytes())
@@ -508,12 +441,12 @@ def tier_mixes(out):
     (out / "tiny_fp8_nan_scale.gguf").write_bytes(bytes(data))
 
 
-def explicit_head_dim(out):
+def explicit_head_dim(core, out):
     """Like the 27B family: attention width differs from hidden width, and
     hidden_size is not divisible by head_count. Keep an independent native
     file to check binding, upload and inference with those dimensions.
     """
-    with Reader(str(out / "tiny.flyx")) as base:
+    with Reader(str(core / "tiny.flyx")) as base:
         config = dict(base.header["config"], n_heads=3, n_kv=1)
         original_heads, hd = base.header["config"]["n_heads"], config["head_dim"]
         writer = Writer()
@@ -534,7 +467,7 @@ def explicit_head_dim(out):
             writer.add_blob(name, base.blob(name))
     path = out / "tiny_explicit_hd.flyx"
     writer.write(str(path))
-    export(path, out / "hf_target", out / "tiny_explicit_hd.gguf")
+    export(path, core / "hf_target", out / "tiny_explicit_hd.gguf")
 
 
 def _bf16(writer, name, a):
@@ -692,7 +625,7 @@ def random_dflash2(target: Path, H: int, V: int, target_layers: int, seed: int, 
     w.close()
 
 
-def dflash2_ggufs(out: Path):
+def dflash2_ggufs(core: Path, out: Path):
     """DFlash2 drafters as llama.cpp's GGUF files (arch "dflash"), beside the tiny models:
     tiny_draft*.gguf: tiny.flyx's drafter in BF16, with a sliding window, in Q8_0, and with the types mixed as a
       Q4_K_M file mixes them (the stacked q|k|v and context k|v of more than one type);
@@ -704,45 +637,50 @@ def dflash2_ggufs(out: Path):
     tiny_draft_refused_*.gguf: tiny.flyx's drafter saying what the engine does not run (a DSpark drafter's Markov
       context: not beside a dense model)."""
     types = gguf.GGMLQuantizationType
-    export_dflash2_gguf(out / "tiny_draft.flyx", out / "tiny_draft.gguf")
-    with Reader(str(out / "tiny_draft_window.flyx")) as r:
+    export_dflash2_gguf(core / "tiny_draft.flyx", out / "tiny_draft.gguf")
+    with Reader(str(core / "tiny_draft_window.flyx")) as r:
         sliding = r.header["draft"]["layers"]
     assert sliding >= 2, "a pattern that is not uniform needs two layers"
-    export_dflash2_gguf(out / "tiny_draft_window.flyx", out / "tiny_draft_window.gguf", pattern=[True] * sliding)
-    export_dflash2_gguf(out / "tiny_draft_causal.flyx", out / "tiny_draft_causal.gguf", pattern=[True] * sliding)
-    export_dflash2_gguf(out / "tiny_draft.flyx", out / "tiny_draft_q8.gguf", encode=lambda _: types.Q8_0)
-    export_dflash2_gguf(out / "tiny_draft.flyx", out / "tiny_draft_mixed.gguf",
+    export_dflash2_gguf(core / "tiny_draft_window.flyx", out / "tiny_draft_window.gguf", pattern=[True] * sliding)
+    export_dflash2_gguf(core / "tiny_draft_causal.flyx", out / "tiny_draft_causal.gguf", pattern=[True] * sliding)
+    export_dflash2_gguf(core / "tiny_draft.flyx", out / "tiny_draft_q8.gguf", encode=lambda _: types.Q8_0)
+    export_dflash2_gguf(core / "tiny_draft.flyx", out / "tiny_draft_mixed.gguf",
                         encode=lambda name: types.Q8_0 if name.endswith(("attn.v", "mlp.down")) else types.Q4_0)
-    random_dflash2_gguf(out / "tiny_qwen3.flyx", out / "tiny_qwen3_draft.gguf", 20261124)
-    random_dflash2_gguf(out / "tiny_llama.flyx", out / "tiny_llama_draft.gguf", 20261125)
+    random_dflash2_gguf(core / "tiny_qwen3.flyx", out / "tiny_qwen3_draft.gguf", 20261124)
+    random_dflash2_gguf(core / "tiny_llama.flyx", out / "tiny_llama_draft.gguf", 20261125)
 
-    with Reader(str(out / "tiny_draft.flyx")) as r:
+    with Reader(str(core / "tiny_draft.flyx")) as r:
         d = r.header["draft"]
     refused = {
         "dspark": {"extra": [("dflash.has_markov_context", True)]},
         "anchor": {"extra": [("dflash.sample_from_anchor", True)]},
         "confidence": {"extra": [("dflash.has_confidence_head", True)]},
     }
-    export_dflash2_gguf(out / "tiny_draft.flyx", out / "tiny_draft_softcap.gguf",
+    export_dflash2_gguf(core / "tiny_draft.flyx", out / "tiny_draft_softcap.gguf",
                         extra=[("dflash.final_logit_softcapping", 30.0)])
-    export_dflash2_gguf(out / "tiny_draft.flyx", out / "tiny_draft_last_layer.gguf",
+    export_dflash2_gguf(core / "tiny_draft.flyx", out / "tiny_draft_last_layer.gguf",
                         taps=d["taps"][:-1] + [d["target"]["layers"]])
     for name, keys in refused.items():
-        export_dflash2_gguf(out / "tiny_draft.flyx", out / f"tiny_draft_refused_{name}.gguf", **keys)
-    export_dflash2_gguf(out / "tiny_draft_window.flyx", out / "tiny_draft_refused_pattern.gguf",
+        export_dflash2_gguf(core / "tiny_draft.flyx", out / f"tiny_draft_refused_{name}.gguf", **keys)
+    export_dflash2_gguf(core / "tiny_draft_window.flyx", out / "tiny_draft_refused_pattern.gguf",
                         pattern=[i % 2 == 0 for i in range(sliding)])
 
 
+MODELS = (tiny_gemma4, tiny_gpt_oss, tiny_nemotron_h, tiny_muse_glimmer)
+
+
 def cache_groups(out):
-    """Partition the shared asset directory for actions/cache, using the generators' own stamp digests."""
+    """Partition the shared asset directory for actions/cache, using the generators' own input digests."""
     # Use the CLI so make_tiny can skip importing torch. Include children only: archiving their parent would
     # pick up every model even with the exclusions below.
-    core = subprocess.check_output([sys.executable, ROOT / "tests/e2e/make_tiny.py", "--digest", "--group", "core"],
+    core = subprocess.check_output([sys.executable, ROOT / "tests/e2e/make_tiny.py", "--digest"],
                                    text=True).strip()
-    # The GGUF exports from the tiny models are always rewritten. Only the Tekken tokenizer has a stamp here.
-    core_paths = [f"{out}/*", f"!{out}/*.gguf", f"{out}/tekken_tok.gguf"]
+    # Actions restores the core models and Tekken. Their GGUF exports depend on the actual model bytes.
+    core_paths = [f"{out}/*", f"!{out}/*.gguf", f"{out}/tekken_tok.gguf", f"!{out}/.inputs-gguf",
+                  f"!{out}/quant_*", f"!{out}/gguf_quant_cases.json", f"!{out}/golden_quant.json",
+                  f"!{out}/peft_quant", f"!{out}/tiny_explicit_hd.flyx", f"!{out}/qwen2_*.json"]
     groups = {}
-    for model in (tiny_gemma4, tiny_gpt_oss, tiny_nemotron_h, tiny_muse_glimmer):
+    for model in MODELS:
         name = model.__name__.removeprefix("tiny_")
         paths = [f"{out}/*{name}*"]
         if model is tiny_muse_glimmer:
@@ -756,22 +694,32 @@ def cache_groups(out):
     return groups
 
 
-def main(out):
-    out = Path(out)
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_gguf.gguf")
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_qwen35_merged.gguf", merge=True)
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_split.gguf", shards=3)
-    export(out / "tiny.flyx", out / "hf_target", out / "tiny_bf16.gguf", storage="bf16")
-    export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_qwen3_gguf.gguf", pre="qwen35")
-    export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_qwen3_f16.gguf", storage="f16", pre="qwen35")
-    export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / "tiny_qwen3_q8.gguf", pre="qwen35",
+def export_digest(core: Path):
+    here = Path(__file__).resolve().parent
+    convert = ROOT / "python" / "convert" / "flyx_convert"
+    models = ("tiny.flyx", "tiny_qwen3.flyx", "tiny_llama.flyx", "tiny_draft.flyx", "tiny_draft_window.flyx",
+              "tiny_draft_causal.flyx", "hf_qwen3/tokenizer.json", "hf_target/tokenizer.json", "golden_qwen3.json")
+    return inputs_digest(__file__, ("gguf", "numpy", "safetensors", "tokenizers"),
+                         files=(here / "fixture_fp8.py", here / "fixture_nvfp4.py",
+                                convert / "tokenizer_export.py", convert / "fileformat.py"), assets=(core, models))
+
+
+def write_exports(core: Path, out: Path):
+    """Read only from the core fixtures. Only this generator's outputs belong in the staging directory."""
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_gguf.gguf")
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_qwen35_merged.gguf", merge=True)
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_split.gguf", shards=3)
+    export(core / "tiny.flyx", core / "hf_target", out / "tiny_bf16.gguf", storage="bf16")
+    export(core / "tiny_qwen3.flyx", core / "hf_qwen3", out / "tiny_qwen3_gguf.gguf", pre="qwen35")
+    export(core / "tiny_qwen3.flyx", core / "hf_qwen3", out / "tiny_qwen3_f16.gguf", storage="f16", pre="qwen35")
+    export(core / "tiny_qwen3.flyx", core / "hf_qwen3", out / "tiny_qwen3_q8.gguf", pre="qwen35",
            encode=lambda name: gguf.GGMLQuantizationType.Q8_0)
     # A real qwen2 split, with and without NFC, checked against tokenizers.
     from tokenizers import Regex, Tokenizer, normalizers, pre_tokenizers
     from flyx_convert.tokenizer_export import QWEN2_SPLIT
     for nfc in (False, True):
         name = "qwen2_nfc" if nfc else "qwen2_none"
-        tok = Tokenizer.from_file(str(out / "hf_qwen3" / "tokenizer.json"))
+        tok = Tokenizer.from_file(str(core / "hf_qwen3" / "tokenizer.json"))
         tok.normalizer = normalizers.NFC() if nfc else None
         tok.pre_tokenizer = pre_tokenizers.Sequence([
             pre_tokenizers.Split(Regex(QWEN2_SPLIT), behavior="isolated", invert=False),
@@ -780,22 +728,32 @@ def main(out):
                  "I'M we'll THEY'RE", "<think>x<|im_end|>", "", "e\u0301\u0000e\u0301x"]
         cases = [{"text": s, "ids": tok.encode(s).ids} for s in texts]
         (out / f"{name}.json").write_text(json.dumps(cases), encoding="utf-8")
-        export(out / "tiny_qwen3.flyx", out / "hf_qwen3", out / f"{name}.gguf", pre="qwen2", nfc=nfc)
+        export(core / "tiny_qwen3.flyx", core / "hf_qwen3", out / f"{name}.gguf", pre="qwen2", nfc=nfc)
     quant_cases(out)
-    quant_models(out)
-    quantized_tiny(out)
-    tier_mixes(out)
-    explicit_head_dim(out)
-    dflash2_ggufs(out)
-    tiny_gpt_oss.write_all(out)
-    tiny_gemma4.write_all(out)
-    tiny_nemotron_h.write_all(out)
-    gemma4_tokenizer.write(out)
-    tiny_muse_glimmer.write(out)
+    quant_models(core, out)
+    quantized_tiny(core, out)
+    tier_mixes(core, out)
+    explicit_head_dim(core, out)
+    dflash2_ggufs(core, out)
+
+
+def main(out):
+    out = Path(out)
+    exports = ("tiny_gguf.gguf", "tiny_qwen3_gguf.gguf", "gguf_quant_cases.json", "golden_quant.json",
+               "tiny_draft.gguf", "peft_quant/adapter_config.json", "peft_quant/adapter_model.safetensors")
+    groups = [("gguf", lambda: export_digest(out), exports, lambda stage: write_exports(out, stage))]
+    for model in MODELS:
+        groups.append((model.__name__.removeprefix("tiny_"), model.made_from, model.OUTPUTS, model.write_all))
+    for name, tok in (("gemma4_tok", gemma4_tokenizer), ("tekken_tok", tekken_tokenizer)):
+        groups.append((name, tok.made_from, tok.OUTPUTS, tok.write))
+
+    # The drafter only needs Muse's dimensions and this writer, independently of its transformers goldens.
     m = tiny_muse_glimmer
-    random_dflash2(out / "tiny_muse_glimmer_draft.gguf", m.H, m.VOCAB, m.LAYERS, 20261218, window=m.WINDOW)
-    tekken_tokenizer.write(out)
-    print("wrote GGUF model, tokenizer and independent quantization fixtures")
+    draft = "tiny_muse_glimmer_draft.gguf"
+    groups.append(("muse_glimmer_draft", lambda: inputs_digest(__file__, ("gguf", "numpy"), files=(m.__file__,)),
+                   (draft,), lambda stage: random_dflash2(stage / draft, m.H, m.VOCAB, m.LAYERS, 20261218, window=m.WINDOW)))
+    ensure_groups(out, groups)
+    print("prepared GGUF model, tokenizer and independent quantization fixtures")
 
 
 if __name__ == "__main__":

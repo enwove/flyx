@@ -73,7 +73,7 @@ from pathlib import Path
 import gguf
 import numpy as np
 
-from fixture_common import ROOT, byte_tokens, inputs_digest, quantized
+from fixture_common import ROOT, byte_tokens, quantized
 from fixture_nvfp4 import nvfp4_blocks, quantize_nvfp4
 
 CONVERT = ROOT / "python" / "convert"
@@ -94,7 +94,7 @@ QK_LO, QK_HI = 0.6, 0.8  # q and k norm weights (see put below)
 
 
 def made_from() -> str:
-    """Hash the generator, shared fixture writers, converter and packages that produce these files."""
+    from fixture_cache import inputs_digest
     here = Path(__file__).resolve().parent
     return inputs_digest(Path(__file__), ("torch", "transformers", "tokenizers", "safetensors", "gguf", "numpy"),
                          files=(here / "fixture_common.py", here / "fixture_nvfp4.py"),
@@ -156,39 +156,39 @@ def write_nvfp4(src: Path, dst: Path):
     save_file({k: t.contiguous() for k, t in out.items()}, str(dst / "model.safetensors"))
 
 
+# Each variant produces its GGUF and golden. Some have .flyx counterparts and assistants too.
+VARIANTS = {
+    "gemma4": {},
+    "gemma4_f32": {"quant": False},
+    "gemma4_hd512_f32": {"quant": False, "hd512": True},
+    "gemma4_hd512": {"hd512": True},
+    "gemma4_moe": {"moe": True},
+    "gemma4_moe_hd512": {"moe": True, "hd512": True},
+    "gemma4_moe_f32": {"quant": False, "moe": True},
+    "gemma4_moe_nvfp4": {"moe": True, "nvfp4": True},
+    "gemma4_e": {"e": True},
+}
+OUTPUTS = [f"{p}_{stem}.{ext}" for stem in VARIANTS for p, ext in (("tiny", "gguf"), ("golden", "json"))]
+OUTPUTS += [f"tiny_gemma4{s}.flyx" for s in ("", "_e", "_moe_f32", "_hd512", "_nvfp4", "_hd512_nvfp4")]
+OUTPUTS += [f"tiny_gemma4{s}_assistant{f}" for s in ("", "_hd512", "_e")
+            for f in (".gguf", "/config.json", "/model.safetensors")]
+
+
 def write_all(out: Path):
-    write(out)
-    write(out, quant=False, stem="gemma4_f32")
-    write(out, quant=False, stem="gemma4_hd512_f32", hd512=True)
-    write(out, stem="gemma4_hd512", hd512=True)  # with its assistant: the head width real ones draft at
-    write(out, stem="gemma4_moe", moe=True)
-    write(out, stem="gemma4_moe_hd512", moe=True, hd512=True)
-    write(out, quant=False, stem="gemma4_moe_f32", moe=True)
-    write(out, stem="gemma4_moe_nvfp4", moe=True, nvfp4=True)
-    write(out, stem="gemma4_e", e=True)
+    for stem, args in VARIANTS.items():
+        write(out, stem, **args)
 
 
-def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False, nvfp4: bool = False, e: bool = False,
+def write(out: Path, stem: str, quant: bool = True, moe: bool = False, nvfp4: bool = False, e: bool = False,
           hd512: bool = False):
     """quant False: every tensor float32 (no input rounding anywhere); moe: experts beside every MLP; nvfp4: those
-    experts in GGML's NVFP4.  Skipped where the files are there, made from the same inputs (their stamp).
+    experts in GGML's NVFP4.
     e: E2B's and E4B's layers (per-layer inputs, shared K/V).
     hd512: global heads of 512 (every real Gemma 4's) without E2B's and E4B's layers."""
     with_assistant = quant and not moe  # the dense Q8 models': an assistant, the MLPs in NVFP4 (but E2B's and E4B's)
     # the HF directory and its .flyx file: theirs, and the float32 experts' (python/convert's MoE rules)
     with_flyx = with_assistant or (moe and not quant and not nvfp4)
-    stamp = out / f"tiny_{stem}.stamp"
-    digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
     assistant_dir = out / f"tiny_{stem}_assistant"
-    made = [out / f"tiny_{stem}.gguf", out / f"golden_{stem}.json"]
-    if with_flyx:
-        made += [out / f"tiny_{stem}.flyx"]
-    if with_assistant:
-        made += [assistant_dir / "model.safetensors", out / f"tiny_{stem}_assistant.gguf"]
-        if not e:
-            made += [out / f"tiny_{stem}_nvfp4.flyx"]
-    if stamp.exists() and stamp.read_text() == digest and all(m.exists() for m in made):
-        return
     import torch
     from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 
@@ -436,7 +436,6 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
     if with_assistant:
         write_assistant(assistant_dir, model, coarse, cases, rng, clustered=e, nkv_full=nkv_full, hd_full=hd_full)
     (out / f"golden_{stem}.json").write_text(json.dumps({"eos": eos, "cases": cases}), encoding="utf-8")
-    stamp.write_text(digest)
 
 
 def write_assistant(out: Path, target, coarse, cases, rng, clustered: bool = False, nkv_full: int = NKV_FULL,
