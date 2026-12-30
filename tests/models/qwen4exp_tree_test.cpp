@@ -819,7 +819,7 @@ void check_manifest(const std::string& m, const flyx_model_desc& d, const Qwen4T
       if (want == StepKind::layer) {
         const TrunkLayer& L = t.layers[size_t(k - 1)];
         ws_ok = ws_ok && st.workspace_bytes() > 0 && st.workspace_ops.size() == 1 &&
-                st.workspace_ops[0].name.find("estimate") != std::string::npos;
+                st.workspace_ops[0].name == "layer: generic workspace";
         int kv_uses = 0, reads = 0, writes = 0;
         for (const auto& use : st.uses) {
           const auto& o = man.objects[size_t(use.object)];
@@ -844,7 +844,7 @@ void check_manifest(const std::string& m, const flyx_model_desc& d, const Qwen4T
   check(order, m + ": steps per pass: embed, visits 0..V-1, head");
   check(positions, m + ": every step states its pass's absolute position (11, 27, 43) as prefill");
   check(rows_ok, m + ": passes of 16, 16 and a 5-row tail");
-  check(ws_ok, m + ": each layer step has one generic workspace op, labelled an estimate");
+  check(ws_ok, m + ": each layer step has one generic workspace op");
   check(kv_writes, m + ": attention steps read [0, pos_end) and write [pos_begin, pos_end) of K and V");
   check(hidden_ok, m + ": each layer step reads the previous rows and writes its own");
 
@@ -1480,7 +1480,6 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
   int ple_embed = 0, ple_input = 0, index_proj = 0, index_keep = 0;
   int attn_state = 0, split_state = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
-  flyx_dtype moe_dtype = FLYX_DT_F32;
   bool glu = false;
   auto ks = [&](std::initializer_list<int> l) { k = std::max(k, *std::max_element(l.begin(), l.end())); };
   if (t.hc) {
@@ -1521,7 +1520,6 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
       moe_experts = std::max(moe_experts, L.n_experts);
       moe_topk = std::max(moe_topk, L.top_k);
       moe_inter = std::max(moe_inter, L.expert_inter);
-      moe_dtype = L.expert_dtype;
       ks({H, L.expert_inter, 2 * H});
     } else {
       proj = std::max(proj, 2 * L.inter);
@@ -1539,7 +1537,7 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
   };
   const uint64_t r = uint64_t(rows);
   const bool overlay = prefill && moe_experts > 0;
-  take(os::gemm_scratch_bytes(rows, k_max, t.q8_inputs, false, glu, false));
+  take(os::gemm_scratch_bytes(rows, k_max, t.workspace.q8_parts, t.workspace.f32_rows, glu, t.workspace.f32_rows));
   if (ple_embed > 0 && !prefill) {
     take(r * uint64_t(ple_embed) * sizeof(float));
     take(r * uint64_t(ple_input) * sizeof(float));
@@ -1558,10 +1556,8 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
     take(r * tk * sizeof(float));                        // moe_w
     moe_exec = a(r * tk * std::max<uint64_t>(2 * uint64_t(moe_inter), uint64_t(H)) * 4) +  // moe_gu
                a(r * tk * uint64_t(moe_inter) * sizeof(float)) +                           // moe_act
-               a(r * tk * sizeof(int32_t)) +                                               // pairs
-               a(r * tk * 3 * sizeof(int32_t)) +                                           // tasks (room = pairs)
-               a(3 * sizeof(int32_t)) +                                                    // task classes
-               a(os::moe_stage_bytes(rows, H, moe_topk, moe_inter, prefill, moe_dtype));  // stage
+               os::moe_pairs_and_tasks_bytes(rows, moe_topk, moe_experts) +                // pairs, tasks, classes
+               a(os::moe_stage_bytes(rows, H, moe_topk, moe_inter, t.workspace.moe_stage));  // stage
   }
   const uint64_t p_bytes = a(r * uint64_t(proj) * sizeof(float));  // slot p
   uint64_t pre_floats = 0;

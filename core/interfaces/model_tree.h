@@ -570,6 +570,8 @@ struct ModuleNode {
   CarrySizingFn carry_fn;
   // Optional geometry metadata.
   LayerDims dims;
+  // model only: what the workspace its steps share is sized from, for a generator that sizes steps from the tree alone.
+  std::shared_ptr<const op_sizing::GenericWorkspaceDims> workspace;
 
   // Nested children in execution order.
   std::vector<ModuleNode> children;

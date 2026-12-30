@@ -63,6 +63,16 @@ struct WalkPlan {
   bool disable_own_graphs = false;           // planner lent graph_room.own to weights instead of capturing own graphs
 };
 
+// The plan left this object's host tier to the session (host_tier says nothing of it).
+inline bool host_tier_open(const WalkPlan& wp, size_t id) {
+  return id >= wp.host_tier.size() || wp.host_tier[id] == int8_t(FLYX_RES_HOST_UNSPECIFIED);
+}
+// Whether this object's host copy lies in pageable RAM: where host_tier says, else where host_pageable does.
+inline bool host_copy_pageable(const WalkPlan& wp, size_t id) {
+  if (!host_tier_open(wp, id)) return wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
+  return id < wp.host_pageable.size() && wp.host_pageable[id] != 0;
+}
+
 // Floor placement: every host-backed object streamed (pull before use, release after; write-back only changed);
 // device-only kinds (`graph` -> resident, `staging` -> lent) stay on device without host pulls.
 WalkPlan floor_plan(const interfaces::ResourceManifest& m);

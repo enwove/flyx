@@ -67,10 +67,10 @@ uint64_t host_room_after_switch(os::HostMemory mem, uint64_t served_host, uint64
   };
   give_back(&mem.available, mem.total);
   give_back(&mem.host_available, mem.host_total ? mem.host_total : mem.total);
-  if (mem.cgroup_limited()) {
-    give_back(&mem.cgroup_available, mem.cgroup_limit);
-    give_back(&mem.cgroup_non_file_available, mem.cgroup_limit);
-    give_back(&mem.cgroup_pinnable_available, mem.cgroup_limit);
+  if (mem.cgroup.limited()) {
+    give_back(&mem.cgroup.available, mem.cgroup.limit);
+    give_back(&mem.cgroup.non_file_available, mem.cgroup.limit);
+    give_back(&mem.cgroup.pinnable_available, mem.cgroup.limit);
   }
   return ple_host_room(mem, reserved, ram_reserve, profile);
 }

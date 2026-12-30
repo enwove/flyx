@@ -1,9 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Unified granule-accurate 2-tier (Pinned vs Pageable) host memory allocator (Class 1).
+// Which cold host copies of a decode layout stay pinned and which go to pageable memory: an exact ledger of granules,
+// filled by the time a pinned byte saves.
 //
 // Pure C++ in core/plan: knows no CUDA headers, no model family, and no backend internals.
-// Replaces separate ad-hoc Prefill and Decode Pinned/Pageable splitting logic and magic percentage caps (92%/82%/88%)
-// with exact 2 MiB granule ledger accounting and benefit-per-byte prioritization.
 #pragma once
 
 #include <cstddef>
@@ -19,36 +18,10 @@ struct HostTierCandidate {
   int id = -1;
   uint64_t logical_bytes = 0;
   uint64_t aligned_granule_bytes = 0;  // ceil(logical_bytes / granule) * granule (computed if 0)
-  uint64_t access_bytes_per_pass = 0;  // expected host read/stage bytes per pass or round
   double pinned_benefit_ms = 0.0;      // time saved by placing in Pinned vs Pageable (staging + DDR5 relief)
   bool must_be_pinned = false;
-  bool startup_critical = false;       // directly stalls step 0 if pageable
-  int first_use_step = -1;
-  bool staged = true;                  // a pageable copy is staged through the ring (false: no step pulls it)
   int arena_group = -1;                // optional packed-arena grouping (e.g. physical layer id for expert_groups)
   int tie_key = 0;                     // deterministic tie-breaker (e.g. expert_first or object id)
-};
-
-struct PrefillTierRequest {
-  size_t num_objects = 0;
-  std::vector<HostTierCandidate> candidates;
-  uint64_t base_pinned_bytes = 0;           // non-candidate pinned peak + must-pin candidates
-  PinnedCap pinned_budget;                  // hard pinned RAM limit (none by default)
-  int pull_ahead = 1;
-  uint64_t granule_bytes = 2ull << 20;
-  // Optional overrides for second-pass re-pack when exact walk `stage_ring_bytes` exceeded the analytic lower bound.
-  uint64_t exact_ring_bytes_override = 0;
-  uint64_t locked_max_pageable_piece = 0;
-};
-
-struct PrefillTierResult {
-  bool feasible = false;
-  uint64_t chosen_max_pageable_piece = 0;
-  uint64_t estimated_ring_bytes = 0;
-  uint64_t pinned_assigned_bytes = 0;
-  uint64_t pageable_assigned_bytes = 0;
-  std::vector<int> priority_order;   // pageable-eligible candidate ids ordered highest->lowest pinned priority
-  std::vector<uint8_t> is_pageable;  // size == num_objects (1 = pageable, 0 = pinned)
 };
 
 struct DecodeTierRequest {
@@ -74,11 +47,6 @@ struct DecodeTierResult {
 class HostTierAllocator {
  public:
   static uint64_t round_up_granule(uint64_t bytes, uint64_t granule) noexcept;
-
-  // Analytically choose the optimal max_pageable_piece threshold M and Pinned/Pageable assignment for streamed
-  // prefill objects, minimizing startup pageable traffic first, then maximizing total pinned benefit (staging +
-  // DDR5 contention relief) and minimizing pageable traffic and ring footprint.
-  static PrefillTierResult solve_prefill(const PrefillTierRequest& req);
 
   // Assign cold decode objects between Pinned and Pageable using exact granule ledger accounting (including packed
   // arena boundary granules capped per arena group), keeping highest pinned_benefit_ms/byte objects in Pinned.

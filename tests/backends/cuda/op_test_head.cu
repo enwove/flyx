@@ -1167,9 +1167,10 @@ int graph_nodes(cudaStream_t st, Body&& body) {
 }
 
 // A request's parameters on the device (DevGen): a temperature (0: greedy) and whether row 0 has a mask.
-DevGen* request(float temperature, bool mask) {
+DevGen* request(float temperature, bool mask, int top_k = 0) {
   DevGen g{};
   g.temperature = temperature;
+  g.top_k = top_k;
   g.top_p = temperature > 0.f ? 0.9f : 1.f;
   g.seed = 4242;
   g.mask = mask;
@@ -1184,11 +1185,10 @@ DevGen* request(float temperature, bool mask) {
 // layout's for rounds of 1..16 rows (dp4a and the tensor cores), passes (k_gemm_blocks_q8's runs) and wide rounds of
 // 17..64 rows 16 rows a launch and kRoundWideRows (k_planes_split: a launch a part, as the file layout's split kernel
 // where it is compiled), written and onto y, and against float64; its embedding and candidates' dots bit for bit; and
-// head_screen_pick's tokens those of argmax_rows over the file layout's logits for every round of 1..kHeadScreenRows
-// rows (each row's token the same in every round), its upper bounds above every logit; with a request (HeadPick::G)
-// and choose_rows told the round was screened, the tokens of the request's choice over the file layout's logits:
-// greedy the screen's (the GEMM's kernel does nothing), sampled and greedy with a mask choose_rows' on the logits
-// (the screen's kernels do nothing), the logits the file layout's bits.  The heads: random codes with planted best
+// head_screen_logits (rounds of 1..kHeadScreenRows rows) for a request (HeadScreen::G) that chooses greedily or among a
+// top_k of up to 64 with no mask: every token's logit the file layout's bits or -inf, the k largest and those equal to
+// the k-th of the former, and choose_rows' tokens over them those over the file layout's logits, each row's the same in
+// every round; for any other request the file layout's logits.  The heads: random codes with planted best
 // tokens a row (equal copies of the best below and above it: the lowest wins; a copy with one code one step up: it
 // wins), every code's top six bits zero (every token a candidate), rows of an input scale past the screen's range and
 // of an infinite one (no logit a number: token 0); widths of 3 groups, 8, 64 and 160 (a lane's groups one, two and
@@ -1366,64 +1366,64 @@ void test_head_screen() {
       }
     }
     // The choice.
-    const int chunks = (N + kHeadPickChunk - 1) / kHeadPickChunk;
-    HeadPick pick;
-    pick.bounds = dev<float>(size_t(most) * head_screen_parts(N));
-    pick.part_v = dev<float>(size_t(most) * chunks);
-    pick.part_i = dev<int>(size_t(most) * chunks);
-    pick.choice = dev<int>(most);
-    float* av = dev<float>(size_t(most) * chunks);
-    int *ai = dev<int>(size_t(most) * chunks), *want_choice = dev<int>(most);
-    bool tokens = true, bounded = true, alone = true;
-    std::vector<int> all;
-    for (int rows = kHeadScreenRows; rows >= 1; --rows) {
-      blocks_stage(dx, K, K, rows, TL, true);
-      gemm_blocks_staged(W, K, y0, N, rows, false, TL);
-      argmax_rows(y0, N, N, want_choice, rows, av, ai, 0);
-      head_screen_pick(P, K, N, rows, y1, N, pick, TL);
-      const std::vector<int> got = down_i(pick.choice, rows), want = down_i(want_choice, rows);
-      tokens = tokens && got == want;
-      if (rows == kHeadScreenRows) all = got;
-      alone = alone && std::equal(got.begin(), got.end(), all.begin());
-      const Vec lg = down(y0, size_t(rows) * N), hi = down(y1, size_t(rows) * N);
-      for (size_t i = 0; i < lg.size(); ++i) bounded = bounded && hi[i] >= lg[i];
-      if (rows == kHeadScreenRows && !cs.low_only)
-        for (int r = 0; r < rows; ++r) {  // the planted best: the lowest of the equal copies, the step up
-          const int t = 11 + r * ((N - 40) / most);
-          tokens = tokens && got[size_t(r)] == (r % 2 == 0 ? t - 3 : t + 1);
+    const int chunks = (N + 4095) / 4096;  // choose_rows' argmax scratch
+    float *av = dev<float>(size_t(kHeadScreenRows) * chunks), *cz = dev<float>(size_t(kHeadScreenRows) * N);
+    float* bounds = dev<float>(size_t(kHeadScreenRows) * 2 * head_screen_parts(N));
+    int *ai = dev<int>(size_t(kHeadScreenRows) * chunks), *ci = dev<int>(size_t(kHeadScreenRows) * N);
+    int *chosen = dev<int>(kHeadScreenRows), *want_rows = dev<int>(kHeadScreenRows);
+    // y1's logits against y0's: each its bits or -inf, the k largest of each row and those equal to the k-th its bits;
+    // left: how many are not -inf.
+    const auto holds = [&](int rows, int k, size_t* left) {
+      const Vec all = down(y0, size_t(rows) * N), got = down(y1, size_t(rows) * N);
+      bool ok = true;
+      *left = 0;
+      for (int r = 0; r < rows; ++r) {
+        const double *lg = all.data() + size_t(r) * N, *y = got.data() + size_t(r) * N;
+        std::vector<double> top(lg, lg + N);
+        std::nth_element(top.begin(), top.begin() + (k - 1), top.end(), std::greater<double>());
+        for (int v = 0; v < N; ++v) {
+          ok = ok && (y[v] == lg[v] || (y[v] == -INFINITY && lg[v] < top[size_t(k) - 1]));
+          *left += y[v] != -INFINITY;
         }
-    }
-    std::printf("  %-4s %s: screen, rounds of 1..%d rows: argmax_rows' tokens, each row's in every round\n",
-                tokens && alone ? "ok" : "FAIL", tag.c_str(), kHeadScreenRows);
-    g_fail += !(tokens && alone);
-    std::printf("  %-4s %s: screen, the upper bounds above every logit\n", bounded ? "ok" : "FAIL", tag.c_str());
-    g_fail += !bounded;
-    {  // a captured round's request: greedy, sampled, greedy with a mask on row 0 (every third token)
+      }
+      return ok;
+    };
+    {
+      struct Request {
+        const char* name;
+        float temperature;
+        int top_k;
+        bool mask;
+        int k;  // the largest logits it chooses among, 0: any
+      };
       DevParams* dP = params(37);
-      DevGen *greedy = request(0.f, false), *sampled = request(0.8f, false), *masked = request(0.f, true);
       std::vector<uint32_t> words(size_t(N + 31) / 32);
       for (int v = 0; v < N; ++v)
         if (v % 3 == 1) words[size_t(v) / 32] |= 1u << (v % 32);
       uint32_t* mask = up_plane(words);
-      float *cz = dev<float>(size_t(kHeadScreenRows) * N), *cz2 = dev<float>(size_t(kHeadScreenRows) * N);
-      int *ci = dev<int>(size_t(kHeadScreenRows) * N), *ci2 = dev<int>(size_t(kHeadScreenRows) * N);
-      int *chosen = dev<int>(kHeadScreenRows), *want_rows = dev<int>(kHeadScreenRows);
       // what the kernel before a dependent choose_rows writes late (write_late): the logits, the request, its mask and
       // the round's parameters
       float* y1_late = dev<float>(size_t(kHeadScreenRows) * N);
       DevGen* G_late = dev<DevGen>(1);
       uint32_t* mask_late = up_plane(words);
       DevParams* P_late = params(37);
-      bool screened = true, sampled_same = true, masked_same = true;
-      for (int rows = 1; rows <= kHeadScreenRows; ++rows) {
-        blocks_stage(dx, K, K, rows, TL, true);
-        gemm_blocks_staged(W, K, y0, N, rows, false, TL);  // the file layout's logits
-        for (DevGen* G : {greedy, sampled, masked}) {
-          const std::vector<int> untouched(size_t(rows), -7);
-          CK(cuda_copy(chosen, untouched.data(), untouched.size() * 4, cudaMemcpyHostToDevice));
-          const HeadPick on{cz, av, ai, chosen, G};
-          head_screen_pick(P, K, N, rows, y1, N, on, TL);
-          const bool left = down_i(chosen, rows) == untouched;  // the screen's kernels did nothing
+      for (const Request q : {Request{"greedy", 0.f, 0, false, 1}, Request{"top_k 1", 0.8f, 1, false, 1},
+                              Request{"top_k 20", 0.8f, 20, false, 20}, Request{"top_k 64, hot", 1e30f, 64, false, 64},
+                              Request{"top_k 65", 0.8f, 65, false, 0}, Request{"every token", 0.8f, 0, false, 0},
+                              Request{"greedy, a mask", 0.f, 0, true, 0},
+                              Request{"top_k 20, a mask", 0.8f, 20, true, 0}}) {
+        DevGen* G = request(q.temperature, q.mask, q.top_k);
+        bool logits = true, tokens = true;
+        size_t left = 0;
+        std::vector<int> all;
+        for (int rows = kHeadScreenRows; rows >= 1; --rows) {
+          blocks_stage(dx, K, K, rows, TL, true);
+          gemm_blocks_staged(W, K, y0, N, rows, false, TL);  // the file layout's logits
+          head_screen_logits(P, K, N, rows, y1, N, {bounds, G}, TL);
+          if (q.k > 0) logits = logits && holds(rows, q.k, &left);
+          else logits = logits && same_bits(y0, y1, size_t(rows) * N);
+          if (q.k == 1 && !cs.low_only) logits = logits && left < size_t(rows) * N / 2;  // it leaves tokens out
+          choose_rows(y0, N, N, rows, dP, 1, G, mask, cz, ci, av, ai, want_rows, 0);
           // rounds of even rows: choose_rows' kernels programmatic dependents of the one before, as a round's are, the
           // first of a kernel that writes what they read late, poisoned until then
           const bool dependent = rows % 2 == 0;
@@ -1438,32 +1438,24 @@ void test_head_screen() {
             write_late(spans, 4, late_stream());
           }
           choose_rows(y1, N, N, rows, dP, 1, G, mask, cz, ci, av, ai, chosen, dependent ? late_stream() : nullptr,
-                      nullptr, 0, ChooseBy::either, true, dependent);
+                      nullptr, 0, ChooseBy::either, dependent);
           const std::vector<int> got = down_i(chosen, rows);
-          if (G == greedy) {
-            argmax_rows(y0, N, N, want_rows, rows, av, ai, 0);
-            const Vec lg = down(y0, size_t(rows) * N), hi = down(y1, size_t(rows) * N);
-            bool above = true;
-            for (size_t i = 0; i < lg.size(); ++i) above = above && hi[i] >= lg[i];
-            // (the bounds, not the logits: the GEMM's kernel did nothing)
-            screened = screened && !left && above && !same_bits(y0, y1, size_t(rows) * N) &&
-                       got == down_i(want_rows, rows);
-          } else {
-            choose_rows(y0, N, N, rows, dP, 1, G, mask, cz2, ci2, av, ai, want_rows, 0);
-            const bool ok = left && same_bits(y0, y1, size_t(rows) * N) && got == down_i(want_rows, rows);
-            (G == sampled ? sampled_same : masked_same) &= ok;
-          }
+          if (rows == kHeadScreenRows) all = got;
+          tokens = tokens && got == down_i(want_rows, rows) && std::equal(got.begin(), got.end(), all.begin());
+          if (q.temperature == 0.f && !q.mask && !cs.low_only)
+            for (int r = 0; r < rows; ++r) {  // the planted best: the lowest of the equal copies, the step up
+              const int t = 11 + r * ((N - 40) / most);
+              tokens = tokens && got[size_t(r)] == (r % 2 == 0 ? t - 3 : t + 1);
+            }
         }
+        std::printf("  %-4s %s: screen, %s, rounds of 1..%d rows: %s; choose_rows' tokens over every logit%s%s\n",
+                    logits && tokens ? "ok" : "FAIL", tag.c_str(), q.name, kHeadScreenRows,
+                    q.k > 0 ? "the logits it chooses among" : "every logit", logits ? "" : " (the logits differ)",
+                    tokens ? "" : " (the tokens differ)");
+        g_fail += !(logits && tokens);
+        CK(cudaFree(G));
       }
-      std::printf("  %-4s %s: a request's choice, rounds of 1..%d rows: greedy the screen's (no logits), sampled and "
-                  "greedy with a mask choose_rows' on the file layout's logits%s%s%s\n",
-                  screened && sampled_same && masked_same ? "ok" : "FAIL", tag.c_str(), kHeadScreenRows,
-                  screened ? "" : " (greedy differs)", sampled_same ? "" : " (sampled differs)",
-                  masked_same ? "" : " (masked differs)");
-      g_fail += !(screened && sampled_same && masked_same);
-      for (void* p : std::initializer_list<void*>{dP, greedy, sampled, masked, mask, cz, cz2, ci, ci2, chosen,
-                                                  want_rows, y1_late, G_late, mask_late, P_late})
-        CK(cudaFree(p));
+      for (void* p : std::initializer_list<void*>{dP, mask, y1_late, G_late, mask_late, P_late}) CK(cudaFree(p));
     }
     if (!cs.low_only && K == 2048) {  // rows of an input scale past the screen's range and of an infinite one
       Vec xs(x.begin(), x.begin() + size_t(3) * K);
@@ -1472,13 +1464,14 @@ void test_head_screen() {
       float* dxs = up(xs);
       blocks_stage(dxs, K, K, 3, TL, true);
       gemm_blocks_staged(W, K, y0, N, 3, false, TL);
-      argmax_rows(y0, N, N, want_choice, 3, av, ai, 0);
-      head_screen_pick(P, K, N, 3, y1, N, pick, TL);
-      const std::vector<int> got = down_i(pick.choice, 3), want = down_i(want_choice, 3);
-      const bool ok = got == want && want[2] == 0;
-      std::printf("  %-4s %s: screen, a row's input scale past 2^56 and an infinite one: argmax_rows' tokens "
-                  "(%d %d %d; %d %d %d)\n", ok ? "ok" : "FAIL", tag.c_str(), got[0], got[1], got[2], want[0], want[1],
-                  want[2]);
+      argmax_rows(y0, N, N, want_rows, 3, av, ai, 0);
+      head_screen_logits(P, K, N, 3, y1, N, {bounds}, TL);
+      argmax_rows(y1, N, N, chosen, 3, av, ai, 0);
+      const std::vector<int> got = down_i(chosen, 3), want = down_i(want_rows, 3);
+      const bool ok = got == want && want[2] == 0 && same_bits(y0 + N, y1 + N, size_t(2) * N);
+      std::printf("  %-4s %s: screen, a row's input scale past 2^56 and an infinite one: every logit, argmax_rows' "
+                  "tokens (%d %d %d; %d %d %d)\n", ok ? "ok" : "FAIL", tag.c_str(), got[0], got[1], got[2], want[0],
+                  want[1], want[2]);
       g_fail += !ok;
       CK(cudaFree(dxs));
     }
@@ -1506,8 +1499,7 @@ void test_head_screen() {
       g_fail += !same;
       for (void* p : std::initializer_list<void*>{dids, e0, e1, b0, b1}) CK(cudaFree(p));
     }
-    for (void* p : std::initializer_list<void*>{dx, y0, y1, ystart, pick.bounds, pick.part_v, pick.part_i,
-                                                pick.choice, av, ai, want_choice})
+    for (void* p : std::initializer_list<void*>{dx, y0, y1, ystart, bounds, av, ai, cz, ci, chosen, want_rows})
       CK(cudaFree(p));
     for (const BlockMat& b : {W, P}) {
       CK(cudaFree(const_cast<uint8_t*>(b.data)));

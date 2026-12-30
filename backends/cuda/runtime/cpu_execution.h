@@ -3,8 +3,6 @@
 
 #include <memory>
 
-#include "backends/cuda/runtime/offload/cold_work_executor.h"
-
 struct flyx_bmodel;
 struct flyx_seq;
 
@@ -18,7 +16,6 @@ class CpuExecution {
  public:
   CpuExecution();
   ~CpuExecution();
-  ColdWorkExecutor dispatch;
   HybridPool* workers() const { return pool_.get(); }
   bool has_down() const { return down_; }
   int max_k() const { return k_; }

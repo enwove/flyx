@@ -1089,11 +1089,9 @@ void run_vision(const std::string& dir) {
       std::vector<flyx_node> target_round = round;
       std::erase_if(target_round, [](const flyx_node& n) { return n.kind == FLYX_NODE_TAP || n.kind == FLYX_NODE_CONTEXT; });
       check(models::qwen4exp::read_qwen4_trunk(o->model->desc(), program, &o->trunk, &error), at + ": trunk: " + error);
-      check(o->trunk.mtp_parts == (dc.drafter == "mtp"),
-            at + ": the shared MTP supplies a generic context workspace with or without the encoder");
       if (o->model->drafters() > 0) {
         o->trunk.has_drafter = true;
-        models::drafters::widen_workspace(o->model->desc(), &o->trunk.draft_workspace);
+        models::drafters::widen_workspace(o->model->desc(), &o->trunk.workspace);
       }
       check(models::qwen4exp::read_qwen4_round(o->model->desc(), target_round, &o->trunk, &error),
             at + ": round: " + error);

@@ -19,7 +19,7 @@
 # taken from a virtual environment ($env:FLYX_WIN_VENV, default ~\.venvs\flyx-win) and installed into it from PyPI's
 # wheels, the pinned versions, where it holds others or none.  The smoke test unpacks the zip into an empty directory,
 # checks the DLLs it needs (Windows' own), and with -Assets (a directory holding tiny.flyx, from a test build:
-# <build>/assets) runs the CLI on both backends and the server, and the wheel in a virtual environment of its own on
+# <build>/assets/core) runs the CLI on both backends and the server, and the wheel in a virtual environment of its own on
 # both backends.
 param([string]$Assets = "", [int]$Jobs = 0, [string]$BuildDir = "$env:USERPROFILE\flyx-build-release", [switch]$Exe)
 $ErrorActionPreference = "Stop"

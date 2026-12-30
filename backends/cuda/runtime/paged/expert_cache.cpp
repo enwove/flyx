@@ -59,11 +59,13 @@ bool swappable(const ExpertLayer& el) {
 // Whether a decode round reads this matrix's experts through the layer's group tables (moe_layer): the blocks' rounds
 // on 8-bit inputs, MXFP4's on bf16 ones, NVFP4's, and bf16 rows' rounds.  Any other round
 // reads each group at its own address (paged_groups), which for a cached layer is the host copy.
-bool rounds_read_tables(const ExpertMat& w, bool biased, const Launch& round) {
-  if (w.bf16_rows()) return true;
-  if (!w.packed()) return w.q && (!biased || moe_nvfp4_rounds_kind(round, 1) == kNvfp4RoundsQ8);
-  if (w.blk.mxfp8) return false;
-  return w.blk.bf16 ? w.blk.dtype == FLYX_DT_GGML_MXFP4 : w.blk.q8;
+bool rounds_read_tables(const ExpertMatFormat& w, bool biased, const Launch& round) {
+  if (w.planes.blk_data) {
+    if (w.mat.blk.mxfp8) return false;
+    return w.mat.blk.bf16 ? w.mat.blk.dtype == FLYX_DT_GGML_MXFP4 : w.mat.blk.q8;
+  }
+  if (w.planes.w) return true;
+  return w.planes.q && (!biased || moe_nvfp4_rounds_kind(round, 1) == kNvfp4RoundsQ8);
 }
 
 bool rounds_read_tables(const flyx_bmodel* m, const MoeBlock& moe) {
@@ -71,8 +73,10 @@ bool rounds_read_tables(const flyx_bmodel* m, const MoeBlock& moe) {
   round.opt = &m->opt.kernels;
   round.round_rows = true;
   const bool biased = moe.act.bias || moe.down_b;
-  return !moe.lora && rounds_read_tables(moe.gate_up, biased, round) && rounds_read_tables(moe.down, biased, round) &&
-         (!moe.separate_gate_up || rounds_read_tables(moe.up, biased, round));
+  const std::vector<ExpertMatFormat> mats = expert_formats(moe);
+  return !moe.lora && std::all_of(mats.begin(), mats.end(), [&](const ExpertMatFormat& w) {
+    return rounds_read_tables(w, biased, round);
+  });
 }
 
 bool layer_takes_cache(const flyx_bmodel* m, const ExpertLayer& el) {

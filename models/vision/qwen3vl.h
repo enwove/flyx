@@ -44,6 +44,11 @@ struct Qwen3VlBuilt {
 
 bool is_mmproj_header(const nlohmann::json& header);
 
+// The model's vision projector among the files beside it that no drafter claimed (DrafterRegistry::scan), -1: none.
+// `takes`: whether a header is a projector this model reads; any other file, or a second projector, is refused.
+int find_projector(const ModelFile& file, const std::vector<int>& unclaimed,
+                   bool (*takes)(const nlohmann::json& header) = is_mmproj_header);
+
 void read_qwen3vl_mmproj(const nlohmann::json& header, int companion_idx, int target_hidden, Qwen3VlConfig* out,
                          const std::string& what);
 

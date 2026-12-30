@@ -23,6 +23,18 @@ bool is_mmproj_header(const json& h) {
           (g["clip.has_vision_encoder"].is_number_integer() && g["clip.has_vision_encoder"].get<int>() != 0));
 }
 
+int find_projector(const ModelFile& file, const std::vector<int>& unclaimed, bool (*takes)(const json& header)) {
+  int projector = -1;
+  for (int i : unclaimed) {
+    const std::string what = "companion file " + std::to_string(i + 1) + ": ";
+    if (!takes(file.header().at("companions").at(size_t(i))))
+      throw std::runtime_error(what + "no drafter, LoRA adapter or vision projector this model takes");
+    if (projector >= 0) throw std::runtime_error(what + "a second vision projector");
+    projector = i;
+  }
+  return projector;
+}
+
 void read_qwen3vl_mmproj(const json& h, int companion_idx, int target_hidden, Qwen3VlConfig* out,
                          const std::string& what) {
   const json& g = h.at("gguf");

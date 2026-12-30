@@ -78,76 +78,112 @@ inline bool has_adapters(const flyx_lora* l, int n) {
   return false;
 }
 
-// An attention block's linears in upload order: q, k, v, [gate if FLYX_GATE_SEPARATE], o (the first n - 1 read the
-// block's normed input and stack into a_in, matching w_in; the last is o).
-inline int attn_loras(const flyx_attn_block& x, flyx_lora out_l[5], int in[5], int out[5]) {
-  const int q = x.n_heads * x.head_dim, kv = x.n_kv * x.head_dim, H = x.hidden;
-  if (x.gate == FLYX_GATE_SEPARATE) {
-    out_l[0] = x.lora[FLYX_LIN_Q];
-    out_l[1] = x.lora[FLYX_LIN_K];
-    out_l[2] = x.lora[FLYX_LIN_V];
-    out_l[3] = x.gate_lora;
-    out_l[4] = x.lora[FLYX_LIN_O];
-    const int ii[5] = {H, H, H, H, q}, oo[5] = {q, kv, kv, q, H};
-    for (int i = 0; i < 5; ++i) in[i] = ii[i], out[i] = oo[i];
-    return 5;
+// The linears of a target's block that an adapter may sit on, in the order they are uploaded, each with the widths of
+// its input and output.  All but the last read the block's input, so their a's stack; the last reads its own.
+struct BlockLinears {
+  int n = 0;
+  flyx_lora lora[6] = {};
+  int in[6] = {}, out[6] = {};
+
+  void add(const flyx_lora& l, int from, int to) {
+    lora[n] = l;
+    in[n] = from;
+    out[n++] = to;
   }
-  const int qg = x.gate != FLYX_GATE_NONE ? 2 * q : q;
-  for (int i = 0; i < 4; ++i) out_l[i] = x.lora[i];
-  const int ii[4] = {H, H, H, q}, oo[4] = {qg, kv, kv, H};
-  for (int i = 0; i < 4; ++i) in[i] = ii[i], out[i] = oo[i];
-  return 4;
+  bool adapted() const { return has_adapters(lora, n); }
+};
+// q (its gate's rows in it but where the gate is a weight of its own), k, v, that gate, o.
+inline BlockLinears linears(const flyx_attn_block& b) {
+  const int q = b.n_heads * b.head_dim, kv = b.n_kv * b.head_dim;
+  const bool apart = b.gate == FLYX_GATE_SEPARATE;
+  BlockLinears l;
+  l.add(b.lora[FLYX_LIN_Q], b.hidden, b.gate != FLYX_GATE_NONE && !apart ? 2 * q : q);
+  l.add(b.lora[FLYX_LIN_K], b.hidden, kv);
+  l.add(b.lora[FLYX_LIN_V], b.hidden, kv);
+  if (apart) l.add(b.gate_lora, b.hidden, q);
+  l.add(b.lora[FLYX_LIN_O], q, b.hidden);
+  return l;
+}
+// q, gate and rel, which read the q input, then k, v and o.
+inline BlockLinears linears(const flyx_rel_attn_block& b) {
+  const int q = b.n_heads * b.head_dim, kv = b.n_kv * b.head_dim;
+  BlockLinears l;
+  l.add(b.lora[FLYX_REL_LIN_Q], b.hidden, q);
+  l.add(b.lora[FLYX_REL_LIN_GATE], b.hidden, q);
+  l.add(b.lora[FLYX_REL_LIN_REL], b.hidden, b.n_heads * b.d_rel);
+  l.add(b.lora[FLYX_REL_LIN_K], b.hidden, kv);
+  l.add(b.lora[FLYX_REL_LIN_V], b.hidden, kv);
+  l.add(b.lora[FLYX_REL_LIN_O], q, b.hidden);
+  return l;
+}
+// qkv, z, b, a, out.
+inline BlockLinears linears(const flyx_gdn_block& b) {
+  const int out[FLYX_GDN_LINS] = {flyx_gdn_channels(&b), b.nv * b.dv, b.nv, b.nv, b.hidden};
+  BlockLinears l;
+  for (int i = 0; i < FLYX_GDN_LINS; ++i) l.add(b.lora[i], i + 1 < FLYX_GDN_LINS ? b.hidden : b.nv * b.dv, out[i]);
+  return l;
+}
+// gate, up, down: a MoE's are a stack of its routed experts', which moe_pieces lays out.
+template <class Mlp>
+BlockLinears gated_linears(const Mlp& b) {
+  BlockLinears l;
+  l.add(b.lora[0], b.hidden, b.inter);
+  l.add(b.lora[1], b.hidden, b.inter);
+  l.add(b.lora[2], b.inter, b.hidden);
+  return l;
+}
+inline BlockLinears linears(const flyx_mlp_block& b) { return gated_linears(b); }
+inline BlockLinears linears(const flyx_moe_block& b) { return gated_linears(b); }
+inline BlockLinears linears(const flyx_head_block& b) {
+  BlockLinears l;
+  l.add(b.lora, b.hidden, b.vocab);
+  return l;
+}
+// None on a block of another kind.
+inline BlockLinears linears(const flyx_block& b) {
+  switch (b.kind) {
+    case FLYX_BLOCK_ATTN: return linears(b.attn);
+    case FLYX_BLOCK_REL_ATTN: return linears(b.rel_attn);
+    case FLYX_BLOCK_GDN: return linears(b.gdn);
+    case FLYX_BLOCK_MLP: return linears(b.mlp);
+    case FLYX_BLOCK_MOE: return linears(b.moe);
+    case FLYX_BLOCK_HEAD: return linears(b.head);
+    default: return {};
+  }
 }
 
-// Sum of padded ranks across a block's `n_in` input-side linears (BF16 / desc-free).
-inline int in_padded_rank(const flyx_lora* l, int n_in) {
-  int sum = 0;
-  for (int i = 0; i < n_in; ++i) sum += padded_rank(l[i].rank + (l[i].rank8 > 0 ? l[i].rank8 : 0));
-  return sum;
+// The ranks a block's adapters are uploaded with (uploaded_rank): of the linears that read the block's input together,
+// of the last one, and the widest linear's.
+struct UploadedRanks {
+  int in = 0, out = 0, max = 0;
+};
+inline UploadedRanks uploaded_ranks(const flyx_model_desc& d, const BlockLinears& x) {
+  UploadedRanks r;
+  for (int i = 0; i < x.n; ++i) {
+    const int rank = uploaded_rank(d, x.lora[i]);
+    (i + 1 < x.n ? r.in : r.out) += rank;
+    r.max = std::max(r.max, rank);
+  }
+  return r;
 }
 
-// Padded rank of a block's output-side linear (BF16 / desc-free).
-inline int out_padded_rank(const flyx_lora& l) { return padded_rank(l.rank + (l.rank8 > 0 ? l.rank8 : 0)); }
-
-// Maximum padded rank across all `n` linears of a block (BF16 / desc-free).
-inline int max_padded_rank(const flyx_lora* l, int n) {
-  int mx = 0;
-  for (int i = 0; i < n; ++i) mx = std::max(mx, padded_rank(l[i].rank + (l[i].rank8 > 0 ? l[i].rank8 : 0)));
-  return mx;
-}
-
-// Desc-aware uploaded ranks: exact unpadded r4 + r8 for packed adapters, padded-8 for dense BF16.
-inline int in_rank(const flyx_model_desc& d, const flyx_lora* l, int n_in) {
-  int sum = 0;
-  for (int i = 0; i < n_in; ++i) sum += uploaded_rank(d, l[i]);
-  return sum;
-}
-inline int out_rank(const flyx_model_desc& d, const flyx_lora& l) { return uploaded_rank(d, l); }
-inline int max_rank(const flyx_model_desc& d, const flyx_lora* l, int n) {
-  int mx = 0;
-  for (int i = 0; i < n; ++i) mx = std::max(mx, uploaded_rank(d, l[i]));
-  return mx;
-}
-
-// The elements of each non-empty piece of a target block's own adapters (n linears, the last one's input its own):
-// the active a's of the n - 1 linears that read the block's input stacked (omitted if all are rank 0), the last one's
-// a (omitted if rank 0), then each active b (omitted if rank 0).
-inline std::vector<uint64_t> linear_pieces(const flyx_model_desc& d, const flyx_lora* l, int n, const int* in,
-                                           const int* out) {
-  if (!has_adapters(l, n)) return {};
+// The elements of each non-empty piece of a target block's own adapters: the active a's of the linears that read the
+// block's input stacked (omitted if all are rank 0), the last one's a (omitted if rank 0), then each active b (omitted
+// if rank 0).
+inline std::vector<uint64_t> linear_pieces(const flyx_model_desc& d, const BlockLinears& x) {
+  if (!x.adapted()) return {};
   auto part = [&](int i, bool a) -> uint64_t {
-    if (l[i].rank <= 0) return 0;
-    const uint64_t stored = uint64_t(l[i].rank);
-    const uint64_t rank = uint64_t(padded_rank(l[i].rank)), more = rank - stored;
-    if (!a) return rank * uint64_t(out[i]);
-    return numel(d, l[i].a) + more * uint64_t(in[i]);
+    const flyx_lora& l = x.lora[i];
+    if (l.rank <= 0) return 0;
+    const uint64_t rank = uint64_t(padded_rank(l.rank)), more = rank - uint64_t(l.rank);
+    return a ? numel(d, l.a) + more * uint64_t(x.in[i]) : rank * uint64_t(x.out[i]);
   };
   std::vector<uint64_t> pieces;
   uint64_t a_in = 0;
-  for (int i = 0; i + 1 < n; ++i) a_in += part(i, true);
+  for (int i = 0; i + 1 < x.n; ++i) a_in += part(i, true);
   if (a_in > 0) pieces.push_back(a_in);
-  if (const uint64_t a_out = part(n - 1, true); a_out > 0) pieces.push_back(a_out);
-  for (int i = 0; i < n; ++i)
+  if (const uint64_t a_out = part(x.n - 1, true); a_out > 0) pieces.push_back(a_out);
+  for (int i = 0; i < x.n; ++i)
     if (const uint64_t b = part(i, false); b > 0) pieces.push_back(b);
   return pieces;
 }
@@ -169,57 +205,25 @@ inline std::vector<uint64_t> moe_pieces(const flyx_moe_block& b) {
   return pieces;
 }
 
-// The elements of each piece a block's adapters are uploaded as (empty: the block has none).  A relative attention's
-// linears in their upload order: q, gate and rel (which read the q input), then k, v and o.
+// The elements of each piece a block's adapters are uploaded as (empty: the block has none).
 inline std::vector<uint64_t> block_pieces(const flyx_model_desc& d, int block) {
   if (block < 0 || block >= d.n_blocks) return {};
   const flyx_block& b = d.blocks[block];
-  switch (b.kind) {
-    case FLYX_BLOCK_ATTN: {
-      flyx_lora l[5];
-      int in[5], out[5];
-      const int n = attn_loras(b.attn, l, in, out);
-      return linear_pieces(d, l, n, in, out);
-    }
-    case FLYX_BLOCK_MLP: {
-      const auto& x = b.mlp;
-      const int in[3] = {x.hidden, x.hidden, x.inter}, out[3] = {x.inter, x.inter, x.hidden};
-      return linear_pieces(d, x.lora, 3, in, out);
-    }
-    case FLYX_BLOCK_GDN: {
-      const auto& x = b.gdn;
-      const int v = x.nv * x.dv, C = flyx_gdn_channels(&x);
-      const int in[5] = {x.hidden, x.hidden, x.hidden, x.hidden, v}, out[5] = {C, v, x.nv, x.nv, x.hidden};
-      return linear_pieces(d, x.lora, 5, in, out);
-    }
-    case FLYX_BLOCK_REL_ATTN: {
-      const auto& x = b.rel_attn;
-      const flyx_lora* l = x.lora;
-      const flyx_lora order[6] = {l[FLYX_REL_LIN_Q], l[FLYX_REL_LIN_GATE], l[FLYX_REL_LIN_REL],
-                                  l[FLYX_REL_LIN_K], l[FLYX_REL_LIN_V],    l[FLYX_REL_LIN_O]};
-      const int q = x.n_heads * x.head_dim, kv = x.n_kv * x.head_dim, H = x.hidden;
-      const int in[6] = {H, H, H, H, H, q}, out[6] = {q, q, x.n_heads * x.d_rel, kv, kv, H};
-      return linear_pieces(d, order, 6, in, out);
-    }
-    case FLYX_BLOCK_MOE: return moe_pieces(b.moe);
-    case FLYX_BLOCK_HEAD: {
-      const int in[1] = {b.head.hidden}, out[1] = {b.head.vocab};
-      return linear_pieces(d, &b.head.lora, 1, in, out);
-    }
-    default: return {};
-  }
+  return b.kind == FLYX_BLOCK_MOE ? moe_pieces(b.moe) : linear_pieces(d, linears(b));
 }
 
 // Raw byte size of each non-empty carved piece / split plane of a target block's adapters:
 // - Dense BF16: linear_pieces() * 2 bytes.
 // - Packed (FLYX_DT_LORA_Q4_64 / FLYX_DT_LORA_Q8_64): stacked a_in (q4, s4, q8, s8), a_out (q4, s4, q8, s8), and each
 //   active b[i] (q4, s4, q8, s8) as separate 256B-aligned planes matching CUDA AdapterCarve byte-for-byte.
-inline std::vector<uint64_t> linear_piece_bytes(const flyx_model_desc& d, const flyx_lora* l, int n, const int* in,
-                                                const int* out) {
-  if (!has_adapters(l, n)) return {};
+inline std::vector<uint64_t> block_piece_bytes(const flyx_model_desc& d, int block) {
+  if (block < 0 || block >= d.n_blocks) return {};
+  const BlockLinears x = linears(d.blocks[block]);
+  const auto& [n, l, in, out] = x;
+  if (!x.adapted()) return {};
   if (!block_is_packed(d, l, n)) {
     std::vector<uint64_t> bytes;
-    for (const uint64_t e : linear_pieces(d, l, n, in, out)) bytes.push_back(e * kElementBytes);
+    for (const uint64_t e : block_pieces(d, block)) bytes.push_back(e * kElementBytes);
     return bytes;
   }
   std::vector<uint64_t> bytes;
@@ -252,49 +256,6 @@ inline std::vector<uint64_t> linear_piece_bytes(const flyx_model_desc& d, const 
     push_planes(r8, FLYX_DT_LORA_Q8_64, out[i]);
   }
   return bytes;
-}
-
-inline std::vector<uint64_t> block_piece_bytes(const flyx_model_desc& d, int block) {
-  if (block < 0 || block >= d.n_blocks) return {};
-  const flyx_block& b = d.blocks[block];
-  switch (b.kind) {
-    case FLYX_BLOCK_ATTN: {
-      flyx_lora l[5];
-      int in[5], out[5];
-      const int n = attn_loras(b.attn, l, in, out);
-      return linear_piece_bytes(d, l, n, in, out);
-    }
-    case FLYX_BLOCK_MLP: {
-      const auto& x = b.mlp;
-      const int in[3] = {x.hidden, x.hidden, x.inter}, out[3] = {x.inter, x.inter, x.hidden};
-      return linear_piece_bytes(d, x.lora, 3, in, out);
-    }
-    case FLYX_BLOCK_GDN: {
-      const auto& x = b.gdn;
-      const int v = x.nv * x.dv, C = flyx_gdn_channels(&x);
-      const int in[5] = {x.hidden, x.hidden, x.hidden, x.hidden, v}, out[5] = {C, v, x.nv, x.nv, x.hidden};
-      return linear_piece_bytes(d, x.lora, 5, in, out);
-    }
-    case FLYX_BLOCK_REL_ATTN: {
-      const auto& x = b.rel_attn;
-      const flyx_lora* l = x.lora;
-      const flyx_lora order[6] = {l[FLYX_REL_LIN_Q], l[FLYX_REL_LIN_GATE], l[FLYX_REL_LIN_REL],
-                                  l[FLYX_REL_LIN_K], l[FLYX_REL_LIN_V],    l[FLYX_REL_LIN_O]};
-      const int q = x.n_heads * x.head_dim, kv = x.n_kv * x.head_dim, H = x.hidden;
-      const int in[6] = {H, H, H, H, H, q}, out[6] = {q, q, x.n_heads * x.d_rel, kv, kv, H};
-      return linear_piece_bytes(d, order, 6, in, out);
-    }
-    case FLYX_BLOCK_MOE: {
-      std::vector<uint64_t> bytes;
-      for (const uint64_t e : moe_pieces(b.moe)) bytes.push_back(e * kElementBytes);
-      return bytes;
-    }
-    case FLYX_BLOCK_HEAD: {
-      const int in[1] = {b.head.hidden}, out[1] = {b.head.vocab};
-      return linear_piece_bytes(d, &b.head.lora, 1, in, out);
-    }
-    default: return {};
-  }
 }
 
 // A block's adapters' elements on their own (dense BF16; no de-duplication with another block's).

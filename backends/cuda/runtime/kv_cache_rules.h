@@ -89,9 +89,6 @@ struct TargetKvVisits {
 };
 TargetKvVisits target_kv_visits(const flyx_bmodel* m);
 
-// By block: whether a drafter binds it (runtime/state.cpp).
-std::vector<char> drafter_owned_blocks(const flyx_bmodel* m);
-
 // A checkpoint's slot in host memory (runtime/state.cpp).
 size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s);
 

@@ -41,7 +41,7 @@ struct NemoConfig {
   int n_heads = 0;  // attention's query heads, over one K/V head of kHeadDim
   // One entry a block (blocks_total of them): its K/V heads (0: a gated delta product, 1: attention), its dense FFN's
   // width and its experts' (0: none).
-  std::vector<int64_t> kv, ff, eff;
+  std::vector<int> kv, ff, eff;
   int experts = 0, experts_used = 0, latent = 0;
   int expert_inter = 0;  // every MoE block's (0: the file has none)
   float route_scale = 0;

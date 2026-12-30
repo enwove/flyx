@@ -13,7 +13,6 @@
 // its taps and context nodes go into the programs here.
 #include "models/llama/llama.h"
 
-#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -119,15 +118,9 @@ class Llama final : public common::DecoderTreeModel {
  public:
   explicit Llama(const ModelFile& file) : common::DecoderTreeModel(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
-  std::vector<flyx_node> prefill_program() const override { return decoder_prefill_program(drafters_reg_); }
-  std::vector<flyx_node> round_program(int width, int d, bool given) const override {
-    return decoder_round_program(drafters_reg_, width, d, given);
-  }
 
  private:
-  int embed_ = -1, head_ = -1;
   std::vector<int> layers_;  // per layer: attention block, MLP block
-  drafters::DrafterRegistry drafters_reg_;
 };
 
 bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
@@ -159,9 +152,6 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
 
   std::vector<int> unclaimed;
   drafters_reg_.scan(file, target, /*mtp=*/nullptr, &unclaimed);
-  // a PEFT adapter beside the model (--lora) is no drafter: find_lora read it above
-  unclaimed.erase(std::remove_if(unclaimed.begin(), unclaimed.end(), [&](int i) { return is_lora_companion(file, i); }),
-                  unclaimed.end());
   if (!unclaimed.empty()) {  // a file beside the model that is no drafter of its: the family reads nothing else
     const int i = unclaimed.front();
     const json& ch = file.header().at("companions").at(size_t(i));
@@ -238,7 +228,7 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
     if (mb.kind != FLYX_BLOCK_MLP)
       return *err = "layer " + std::to_string(i / 2) + ": not an MLP block", false;
   }
-  init_decoder_tree_pairs(family, embed_, head_, layers_);
+  init_decoder_tree_pairs(family, layers_);
   return true;
 }
 

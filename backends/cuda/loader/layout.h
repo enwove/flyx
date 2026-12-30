@@ -17,13 +17,6 @@ namespace flyx::cuda {
 constexpr size_t kLoadSlotBytes = size_t(64) << 20;
 
 // Every floating-point source and row order goes through a BF16 row in the pinned slot.
-// The form a stack of weights in several formats is held in (WeightLoader::lin_stack; stack_format and
-// estimate_stream size it the same way): that of most of its values, packed blocks before NVFP4 before bf16 on a tie.
-enum class StackForm { blocks, fp4, dense };
-inline StackForm stack_majority(uint64_t blocks, uint64_t fp4, uint64_t dense) {
-  return blocks >= std::max(fp4, dense) ? StackForm::blocks : fp4 >= dense ? StackForm::fp4 : StackForm::dense;
-}
-
 // Where the run of a stack's members that begins at `i` ends (WeightLoader::lin_stack and the load estimate's shape model
 // share it, so the dry sizing sees the matrices bind makes): a run of members kept as GGML blocks continues over the
 // members of the same type, and packs into one matrix whose rows are the members' (llama.cpp's gate and up of one

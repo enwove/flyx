@@ -24,7 +24,7 @@ from pathlib import Path
 import gguf
 import numpy as np
 
-from fixture_common import ROOT, inputs_digest
+from fixture_common import ROOT
 
 CONVERT = ROOT / "python" / "convert"
 SPECIALS = ["<pad>", "<eos>", "<bos>", "<unk>", "<|turn>", "<turn|>"]
@@ -45,19 +45,16 @@ TEXTS = [
 
 
 def made_from() -> str:
-    """What the files are made from (their stamp): this script, python/convert's tables and its file writer, and the
-    packages that make them."""
+    from fixture_cache import inputs_digest
     return inputs_digest(Path(__file__), ("tokenizers", "gguf", "numpy"),
                          files=[CONVERT / "flyx_convert" / m for m in ("tokenizer_export.py", "fileformat.py")])
 
 
+OUTPUTS = ("gemma4_tok.gguf", "hf_gemma4_tok/tokenizer.json", "gemma4_tok.flyx", "gemma4_tok.json")
+
+
 def write(out: Path):
-    stamp = out / "gemma4_tok.stamp"
-    digest = made_from()  # before anything is made: an input edited meanwhile makes the files again next time
     tokenizer_json, flyx = out / "hf_gemma4_tok" / "tokenizer.json", out / "gemma4_tok.flyx"
-    made = [out / "gemma4_tok.gguf", tokenizer_json, flyx, out / "gemma4_tok.json"]
-    if stamp.exists() and stamp.read_text() == digest and all(p.exists() for p in made):
-        return
     from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
     from flyx_convert.fileformat import Writer
     from flyx_convert.tokenizer_export import export
@@ -121,4 +118,3 @@ def write(out: Path):
         ids = tok.encode(text, add_special_tokens=False).ids
         cases.append({"text": text, "ids": ids, "prompt_ids": tok.encode(text).ids})
     (out / "gemma4_tok.json").write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
-    stamp.write_text(digest)

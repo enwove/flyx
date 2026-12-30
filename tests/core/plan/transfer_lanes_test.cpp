@@ -194,12 +194,10 @@ void test_in_place_reads_share_the_link() {
   }
 }
 
-void test_staged_bytes_cost_two_ddr_bytes() {
+void test_only_a_finite_positive_cap_counts() {
   check(flyx::plan::host_ddr_cap(-1.0) == 0.0 && flyx::plan::host_ddr_cap(INFINITY) == 0.0 &&
             flyx::plan::host_ddr_cap(7.0) == 7.0,
         "only a finite positive cap is one");
-  check(flyx::plan::staged_byte_ms(4.0, 0.0) == 0.25, "without a cap a staged byte takes its lane's time");
-  check(flyx::plan::staged_byte_ms(4.0, 4.0) == 0.5, "under a cap of its own rate, twice that");
 }
 
 }  // namespace
@@ -208,7 +206,7 @@ int main() {
   test_jobs_alone_keep_their_own_time();
   test_a_cap_is_shared_and_given_back();
   test_in_place_reads_share_the_link();
-  test_staged_bytes_cost_two_ddr_bytes();
+  test_only_a_finite_positive_cap_counts();
   test_random_jobs_match_the_model();
   return flyx::test::finish("transfer_lanes_test");
 }
