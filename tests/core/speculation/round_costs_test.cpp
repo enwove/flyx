@@ -20,18 +20,19 @@ std::string ms(double v) { return std::to_string(v) + " ms"; }
 
 void the_load_first() {
   RoundCosts c;
-  c.reset({10.0, 12.0}, nullptr, 64);
+  c.reset({10.0, 12.0}, 64);
   check(c.size() == 2 && c.cost(0, 64) == 10.0 && c.cost(0, 35000) == 10.0 && c.cost(1, 35000) == 12.0,
         "before any round is read: the load's cost at every context (" + ms(c.cost(1, 35000)) + ")");
-  const std::vector<double> per_token = {0.0001, 0.0};
-  c.reset({10.0, 12.0}, &per_token, 64);
-  check(near(c.cost(0, 1064), 10.1, 1e-9) && c.cost(1, 1064) == 12.0,
-        "a cost per token timed at load: the load's line (" + ms(c.cost(0, 1064)) + ")");
+  c.observe(0, 1064, 15.0);
+  c.layout_changed();
+  c.reset({11.0}, 64);
+  check(c.size() == 1 && !c.learned(0) && c.cost(0, 35000) == 11.0,
+        "a new load clears the previous layout's measured growth");
 }
 
 void learned_at_the_context() {
   RoundCosts c;
-  c.reset({10.0, 12.0}, nullptr, 64);
+  c.reset({10.0, 12.0}, 64);
   for (int k = 0; k < 40; ++k) c.observe(1, 35000, 30.0);
   check(near(c.cost(1, 35000), 30.0, 0.05), "rounds read at 35000 tokens: their cost there (" +
                                                  ms(c.cost(1, 35000)) + ")");
@@ -48,11 +49,11 @@ void short_replies_before_a_long_prompt(bool publish) {
   const std::vector<int> widths = {0, 7}, drafters = {-1, 0};
   const std::vector<double> load = {10.9, 12.7};
   RoundCosts costs;
-  costs.reset(load, nullptr, 64);
+  costs.reset(load, 64);
   SharedTokens tokens;
   tokens.resize(widths.size());
   SpecController spec;
-  spec.reset(&widths, &drafters, &load, nullptr, nullptr, 64, &tokens, &costs);
+  spec.reset(&widths, &drafters, &load, nullptr, &tokens, &costs);
   for (int reply = 0; reply < 2; ++reply) {
     spec.clear_in_flight();
     for (int k = 0; k < 100; ++k) {
@@ -65,7 +66,7 @@ void short_replies_before_a_long_prompt(bool publish) {
   constexpr int start = 15633;
   spec.clear_in_flight();
   check(spec.preview(start) == 1, "the same session drafts from the start of a long reply");
-  if (publish) spec.reset(&widths, &drafters, &load, nullptr, nullptr, 64, &tokens, &costs);
+  if (publish) spec.reset(&widths, &drafters, &load, nullptr, &tokens, &costs);
   spec.commit(1, start);
   spec.observe(1, 4);
   check(near(costs.cost(1, start), 18.3, 0.1), "short replies correct the load's price at 16K (" +
@@ -88,19 +89,20 @@ void short_replies_before_a_long_prompt(bool publish) {
   check(spec.preview(23378) == 1, "the drafter still wins at the next longer prompt");
 }
 
-// The load timed growth too. Outside the contexts the sessions have read, keep that growth and the
-// correction to the price at the edge, including after a layout change.
+// Hold the price flat past the last timing, including after a layout change.
 void beyond_the_contexts_read() {
   RoundCosts c;
-  const std::vector<double> per_token = {0.0002};
-  c.reset({10.0}, &per_token, 64);
+  c.reset({10.0}, 64);
   for (int i = 0; i < 40; ++i) c.observe(0, 564, 15.0);
   const auto growth = [&] { return c.cost(0, 20564) - c.cost(0, 564); };
-  check(near(growth(), 4.0, 1e-9), "only the load's slope beyond the last timing (" + ms(growth()) + ")");
+  check(growth() == 0.0, "no extrapolation beyond the last timing (" + ms(growth()) + ")");
   c.layout_changed();
-  check(near(growth(), 4.0, 1e-9), "  also after a layout change (" + ms(growth()) + ")");
+  check(growth() == 0.0, "  also after a layout change (" + ms(growth()) + ")");
+  const double limit = RoundCosts::kClip * c.cost(0, 20564);
   c.observe(0, 20564, 30.0);
-  check(near(c.cost(0, 20564), 30.0, 0.05), "  a long timing still teaches growth (" + ms(c.cost(0, 20564)) + ")");
+  check(limit < 30.0 && near(c.cost(0, 20564), limit, 0.05), "  the first long reading is clipped to the prior");
+  for (int i = 0; i < 4; ++i) c.observe(0, 20564, 30.0);
+  check(near(c.cost(0, 20564), 30.0, 0.05), "  repeated long readings teach growth (" + ms(c.cost(0, 20564)) + ")");
 
   // The old layout saw a long context. The new one has only short timings: its correction must not
   // grow over the old layout's whole span, nor erase the growth the long timing established.
@@ -119,7 +121,7 @@ void beyond_the_contexts_read() {
 void widths_read_at_different_rates() {
   RoundCosts c;
   const std::vector<int> narrower = {-1, 0};
-  c.reset({10.0, 11.0}, nullptr, 64, &narrower);
+  c.reset({10.0, 11.0}, 64, &narrower);
   for (int i = 0; i < 10; ++i) {
     c.observe(0, 16064, 20.0);
     c.observe(1, 16064, 21.0);
@@ -147,7 +149,7 @@ void widths_read_at_different_rates() {
 void an_old_long_reading_fades() {
   RoundCosts c;
   const std::vector<int> narrower = {-1, -1, 1};
-  c.reset({10.9, 12.7, 13.2}, nullptr, 64, &narrower);
+  c.reset({10.9, 12.7, 13.2}, 64, &narrower);
   c.observe(1, 32768, 18.3);
   for (int i = 0; i < 500; ++i) c.observe(1, 564, 18.3);
   check(near(c.cost(2, 15633), 18.8, 0.1), "an old long reading does not extend the chain's short slope (" +
@@ -156,7 +158,7 @@ void an_old_long_reading_fades() {
 
 void a_stall_moves_it_little() {
   RoundCosts c;
-  c.reset({10.0}, nullptr, 64);
+  c.reset({10.0}, 64);
   c.observe(0, 64, 1000.0);
   check(c.cost(0, 64) < 12.0, "one round 100 times its cost (a stall): the cost moves a little (" +
                                   ms(c.cost(0, 64)) + ")");
@@ -166,7 +168,7 @@ void a_stall_moves_it_little() {
 // no lower than half the load's, and the short context's rounds bring it back.
 void a_knee_keeps_the_short_cost() {
   RoundCosts c;
-  c.reset({13.0}, nullptr, 64);
+  c.reset({13.0}, 64);
   for (int k = 0; k < 30; ++k) c.observe(0, 16000, 13.0);
   for (int k = 0; k < 30; ++k) c.observe(0, 35000, 45.0);
   check(c.cost(0, 64) >= 6.5, "rounds read either side of a knee: the cost at a short context no lower than half the "
@@ -180,7 +182,7 @@ void a_knee_keeps_the_short_cost() {
 void a_wider_chain_no_cheaper() {
   RoundCosts c;
   const std::vector<int> narrower = {-1, -1, 1};
-  c.reset({10.0, 11.0, 12.0}, nullptr, 64, &narrower);
+  c.reset({10.0, 11.0, 12.0}, 64, &narrower);
   for (int k = 0; k < 40; ++k) c.observe(1, 35000, 40.0);
   check(c.cost(2, 35000) >= c.cost(1, 35000) + 1.0 && near(c.cost(2, 64), 12.0, 0.01),
         "the chain of 3 drafts at no less than the chain of 1 (" + ms(c.cost(2, 35000)) + " against " +
@@ -192,11 +194,11 @@ void a_wider_chain_no_cheaper() {
 // it timed none; never nothing, which a rate would divide by), then at what it was read at.
 void untimed_rounds() {
   RoundCosts timed;
-  timed.reset({5.0, 0.0, 8.0}, nullptr, 64);
+  timed.reset({5.0, 0.0, 8.0}, 64);
   check(timed.cost(1, 64) == 5.0, "an untimed round: the cheapest timed one's cost until read (" +
                                       ms(timed.cost(1, 64)) + ")");
   RoundCosts c;
-  c.reset({0.0, std::nan("")}, nullptr, 64);
+  c.reset({0.0, std::nan("")}, 64);
   check(c.cost(0, 64) == 1.0 && c.cost(1, 64) == 1.0, "none timed: 1 ms until read");
   for (int k = 0; k < 20; ++k) {
     c.observe(0, 64, 7.0);
@@ -212,9 +214,9 @@ void the_controller_leaves_a_stopping_drafter() {
   const std::vector<int> widths = {0, 1, 3}, drafters = {-1, 0, 0}, narrower = {-1, -1, 1};
   const std::vector<double> load = {10.0, 11.0, 12.0};
   RoundCosts costs;
-  costs.reset(load, nullptr, 64, &narrower);
+  costs.reset(load, 64, &narrower);
   SpecController spec;
-  spec.reset(&widths, &drafters, &load, nullptr, nullptr, 0, nullptr, &costs);
+  spec.reset(&widths, &drafters, &load, nullptr, nullptr, &costs);
   spec.commit(2, 100);
   for (int k = 0; k < 64; ++k) spec.observe(2, k % 2 ? 3 : 0);  // half the first drafts accepted, then all
   for (int k = 0; k < 40; ++k) {
@@ -233,9 +235,9 @@ void the_controller_follows() {
   const std::vector<int> widths = {0, 3}, drafters = {-1, 0};
   const std::vector<double> load = {10.0, 12.0};
   RoundCosts costs;
-  costs.reset(load, nullptr, 64);
+  costs.reset(load, 64);
   SpecController spec;
-  spec.reset(&widths, &drafters, &load, nullptr, nullptr, 0, nullptr, &costs);
+  spec.reset(&widths, &drafters, &load, nullptr, nullptr, &costs);
   spec.commit(1, 100);  // tried: no longer the drafter every choice tries first
   for (int k = 0; k < 64; ++k) spec.observe(1, 3);
   check(spec.preview(35000) == 1 && spec.preview(100) == 1, "the load's costs: the drafter's rounds at any context");
@@ -256,7 +258,7 @@ void the_controller_follows() {
 void heat_convergence_tracks_faster_wider_round() {
   RoundCosts c;
   const std::vector<int> narrower = {-1, -1, 1};
-  c.reset({13.6, 19.6, 41.7}, nullptr, 64, &narrower);
+  c.reset({13.6, 19.6, 41.7}, 64, &narrower);
   for (int k = 0; k < 120; ++k) {
     c.observe(0, 64, 9.0);
     c.observe(1, 64, 13.0);
@@ -274,7 +276,7 @@ void heat_convergence_tracks_faster_wider_round() {
 void an_unread_wider_round_scales_down() {
   RoundCosts c;
   const std::vector<int> narrower = {-1, -1, 1};
-  c.reset({10.0, 12.0, 20.0}, nullptr, 64, &narrower);
+  c.reset({10.0, 12.0, 20.0}, 64, &narrower);
   for (int k = 0; k < 60; ++k) c.observe(1, 64, 6.0);
   const double one = c.cost(1, 64);
   check(one < 0.65 * 12.0, "the chain of 1 read at 6 ms: well below its load's 12 (" + ms(one) + ")");
@@ -284,13 +286,13 @@ void an_unread_wider_round_scales_down() {
   check(c.learned(1) && !c.learned(2) && !c.learned(0), "  learned: the chain of 1 alone");
   RoundCosts chain;
   const std::vector<int> three = {-1, 0, 1};
-  chain.reset({10.0, 12.0, 14.0}, nullptr, 64, &three);
+  chain.reset({10.0, 12.0, 14.0}, 64, &three);
   for (int k = 0; k < 60; ++k) chain.observe(0, 64, 5.0);
   const double scale = chain.cost(0, 64) / 10.0;
   check(scale < 0.65 && near(chain.cost(1, 64), 12.0 * scale, 1e-9) && near(chain.cost(2, 64), 14.0 * scale, 1e-9),
         "  the scale carried along a chain of three (" + ms(chain.cost(1, 64)) + ", " + ms(chain.cost(2, 64)) + ")");
   RoundCosts knee;
-  knee.reset({10.0, 12.0, 20.0}, nullptr, 64, &narrower);
+  knee.reset({10.0, 12.0, 20.0}, 64, &narrower);
   for (int k = 0; k < 60; ++k) knee.observe(1, 35000, 40.0);
   check(knee.cost(2, 35000) >= knee.cost(1, 35000) + 8.0 - 1e-9,
         "  past a knee (the chain of 1 dearer than its load's): the load's whole difference above it (" +
@@ -303,9 +305,9 @@ void the_controller_probes_a_wider_chain() {
   const std::vector<int> widths = {0, 1, 3}, drafters = {-1, 0, 0}, narrower = {-1, -1, 1};
   const std::vector<double> load = {10.0, 11.0, 40.0};
   RoundCosts costs;
-  costs.reset(load, nullptr, 64, &narrower);
+  costs.reset(load, 64, &narrower);
   SpecController spec;
-  spec.reset(&widths, &drafters, &load, nullptr, nullptr, 0, nullptr, &costs);
+  spec.reset(&widths, &drafters, &load, nullptr, nullptr, &costs);
   bool probed = false;
   for (int k = 0; k < 40 && !probed; ++k) {
     const int r = spec.preview(100);
@@ -341,9 +343,9 @@ void wider_probe_backs_off_while_unlearned() {
   const std::vector<int> widths = {0, 1, 3}, drafters = {-1, 0, 0}, narrower = {-1, -1, 1};
   const std::vector<double> load = {10.0, 11.0, 40.0};
   RoundCosts costs;
-  costs.reset(load, nullptr, 64, &narrower);
+  costs.reset(load, 64, &narrower);
   SpecController spec;
-  spec.reset(&widths, &drafters, &load, nullptr, nullptr, 0, nullptr, &costs);
+  spec.reset(&widths, &drafters, &load, nullptr, nullptr, &costs);
   std::vector<int> gaps;
   int between = 0;
   bool seen_first = false;
@@ -394,7 +396,7 @@ void wider_probe_backs_off_while_unlearned() {
 void a_layout_change_keeps_the_context_growth() {
   RoundCosts c;
   const std::vector<int> narrower = {-1, -1, 1, 2};
-  c.reset({7.0, 8.5, 9.5, 10.5}, nullptr, 64, &narrower);
+  c.reset({7.0, 8.5, 9.5, 10.5}, 64, &narrower);
   for (int i = 0; i < 12; ++i) {
     c.observe(2, 32768, 12.0);
     c.observe(3, 32768, 13.5);
@@ -420,7 +422,7 @@ void a_layout_change_keeps_the_context_growth() {
 void a_tree_costs_no_less_than_its_chain() {
   RoundCosts c;
   const std::vector<int> narrower = {-1, -1, 1};  // plain decoding, the chain of 7, the tree of 15 (its chain: of 7)
-  c.reset({20.0, 30.0, 33.0}, nullptr, 64, &narrower);
+  c.reset({20.0, 30.0, 33.0}, 64, &narrower);
   for (int k = 0; k < 20; ++k) c.observe(1, 12000, 40.0);
   check(c.cost(2, 12000) >= c.cost(1, 12000) + 3.0 - 1e-9 && !c.learned(2),
         "a tree no round read, its chain of 7 read at 40 ms at 12000 tokens: no less than the chain and the load's 3 ms "
@@ -441,7 +443,7 @@ void a_slow_tree_gives_way(bool longer_history) {
   const std::vector<int> widths = {0, 7, 15}, drafters = {-1, 0, 0}, trunks = {0, 0, 7}, narrower = {-1, -1, 1};
   const std::vector<double> load = {20.0, 30.0, 33.0}, took = {25.0, 40.0, 62.0};
   RoundCosts costs;
-  costs.reset(load, nullptr, 64, &narrower);
+  costs.reset(load, 64, &narrower);
   if (longer_history) {
     // An earlier layout measured the same prices much farther out. The tree's 12K readings still
     // need to carry across publishes, even while the older slope covers a longer range.
@@ -450,7 +452,7 @@ void a_slow_tree_gives_way(bool longer_history) {
     costs.layout_changed();
   }
   SpecController spec;
-  spec.reset(&widths, &drafters, &load, &trunks, nullptr, 0, nullptr, &costs);
+  spec.reset(&widths, &drafters, &load, &trunks, nullptr, &costs);
   int ctx = 12000, trees = 0, trees_late = 0;
   double tokens = 0, spent = 0;
   std::vector<bool> captured(widths.size(), true);

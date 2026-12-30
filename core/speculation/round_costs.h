@@ -2,6 +2,7 @@
 // What a round of each kind costs at a context, learned from the rounds the sessions read.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <mutex>
 #include <vector>
@@ -18,11 +19,10 @@ namespace flyx {
 // the prior slope as kSlopeRounds readings of the slope.
 // A reading is clipped to within kClip times the current price so a stall moves it little.
 //
-// Apply the fit only through the longest recent context of this round. Beyond that, keep the price there
-// and add the prior's growth: the slope carried across a layout change up to its own reach, then the load's
-// original slope (zero if untimed). Each new reading discounts the current fit's reach and older readings
-// by kKeep. The prior stays fixed between layout changes so the price gap between widths does not drift
-// when one runs more often than the other.
+// Apply the fit only through the longest recent context of this round. Beyond it, carry forward any growth
+// measured by the previous layout up to its own reach. The price stays flat beyond both ranges. Each reading
+// discounts the current fit's reach and older readings by kKeep. The prior stays fixed between layout changes
+// so the price gap between widths does not drift when one runs more often than the other.
 //
 // A wider round of a drafter's chain is priced at no less than the next narrower one (reset's `narrower`;
 // an adaptive round that stops early teaches the narrower one only), and a tree at no
@@ -46,11 +46,9 @@ class RoundCosts final : public RoundCostModel {
  public:
   static constexpr double kKeep = 0.98, kPriorRounds = 8.0, kSlopeRounds = 2.0, kClip = 2.0, kFloor = 0.5;
 
-  // The load's timings: base_ms[i] at a context of `at` tokens, per_token[i] ms more for each token past it (null:
-  // none); narrower[i] the round of the same drafter's chain one width narrower, for a tree the drafter's widest chain
-  // no wider than its trunk (-1, or null: none).  What was learned is forgotten.
-  void reset(const std::vector<double>& base_ms, const std::vector<double>* per_token, int at,
-             const std::vector<int>* narrower = nullptr);
+  // Start from base_ms[i] at a context of `at` tokens. narrower[i] is the same drafter's next narrower
+  // chain, or for a tree its widest chain no wider than the trunk (-1, or null: none).
+  void reset(const std::vector<double>& base_ms, int at, const std::vector<int>* narrower = nullptr);
   size_t size() const;
   double cost(size_t round, int context) const override;
   // Whether a round has been read (its observations weigh at least one round's).
@@ -65,7 +63,6 @@ class RoundCosts final : public RoundCostModel {
  private:
   struct Line {
     double a0 = 0, b0 = 0;                          // prior: ms at `at`, ms per 1000 tokens past it
-    double load_slope = 0;                          // ms per 1000 tokens beyond the previous layout's readings
     double prior_reach = 0, reach = 0;              // farthest recent x in the previous and current layouts
     int narrower = -1;                              // reset()'s
     double s1 = 0, sx = 0, sxx = 0, sy = 0, sxy = 0;  // the observations' sums, each kept kKeep a later one
@@ -77,10 +74,7 @@ class RoundCosts final : public RoundCostModel {
     double a = 0, b = 0;
   };
   static Fitted fit_line(const Line& l, double scale = 1.0);
-  static double prior_growth(const Line& l, double x) {
-    if (x <= l.prior_reach) return l.b0 * x;
-    return l.b0 * l.prior_reach + l.load_slope * (x - l.prior_reach);
-  }
+  static double prior_growth(const Line& l, double x) { return l.b0 * std::min(x, l.prior_reach); }
   static double prior(const Line& l, double x) { return l.a0 + prior_growth(l, x); }
   static double fit(const Line& l, double x, double scale = 1.0);
   double priced(size_t round, double x) const;  // fit(), no lower than the narrower round's (mu_ held)

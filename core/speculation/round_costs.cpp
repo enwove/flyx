@@ -6,15 +6,13 @@
 
 namespace flyx {
 
-void RoundCosts::reset(const std::vector<double>& base_ms, const std::vector<double>* per_token, int at,
-                       const std::vector<int>* narrower) {
+void RoundCosts::reset(const std::vector<double>& base_ms, int at, const std::vector<int>* narrower) {
   std::lock_guard<std::mutex> lock(mu_);
   lines_.assign(base_ms.size(), Line{});
   for (size_t i = 0; i < base_ms.size(); ++i) {
     Line& l = lines_[i];
-    const double a = base_ms[i], b = per_token && i < per_token->size() ? 1000.0 * (*per_token)[i] : 0.0;
+    const double a = base_ms[i];
     l.a0 = std::isfinite(a) && a > 0 ? a : 0.0;  // 0: untimed, its first reading takes the load's place
-    l.load_slope = l.b0 = std::isfinite(b) && b > 0 ? b : 0.0;
     const int n = narrower && i < narrower->size() ? (*narrower)[i] : -1;
     l.narrower = n >= 0 && size_t(n) < base_ms.size() && n != int(i) ? n : -1;
   }
@@ -49,7 +47,7 @@ double RoundCosts::x_of(int context) const { return std::max(0, context - at_) /
 // nothing at short contexts, and the clip keep their rounds there from bringing it back.  Its cost at `at` and slope.
 RoundCosts::Fitted RoundCosts::fit_line(const Line& l, double scale) {
   if (!(l.a0 > 0)) return {};  // untimed and not read yet (priced() gives it a price)
-  // When the fit spans both slopes, use the prior's average growth over that span.
+  // Spread retained growth over the fit's span when it extends beyond the previous layout's readings.
   const double a0 = scale * l.a0;
   const double b0 = scale * (l.reach > l.prior_reach ? prior_growth(l, l.reach) / l.reach : l.b0);
   const double p = kPriorRounds, q = kSlopeRounds;
@@ -84,13 +82,13 @@ double RoundCosts::priced(size_t round, double x) const {
   if (l.narrower < 0) return l.a0 > 0 ? fit(l, x) : untimed_;
   const Line& n = lines_[size_t(l.narrower)];
   const double pn = priced(size_t(l.narrower), x);
-  const double rn = n.a0 > 0 ? prior(n, x) : 0.0;
+  const double rn = prior(n, x);
   const bool faster = rn > 0 && pn <= rn;
   const double scale = faster ? pn / rn : 1.0;
-  const double gap = rn > 0 ? std::max(0.0, prior(l, x) - rn) : std::max(0.0, l.a0 - n.a0);
   // The priors can cover different contexts. Growth retained by the wider round alone already
   // enters its own fit. Adding it to the narrower round's measured growth would count it twice.
-  const double load_gap = std::max(0.0, l.a0 - n.a0 + (l.load_slope - n.load_slope) * x);
+  const double gap = std::max(0.0, prior(l, x) - rn);
+  const double load_gap = std::max(0.0, l.a0 - n.a0);
   const double floor_c = faster ? (l.s1 >= 1.0 ? pn : pn + scale * gap) : pn + std::min(gap, load_gap);
   return std::max(l.a0 > 0 ? fit(l, x, scale) : untimed_, floor_c);
 }

@@ -968,7 +968,7 @@ bool Engine::time_load_rounds(std::string* err) {
   // The rounds are timed where this prompt ends, on the drafts that follow it.  Prose, not a count: after "1, 2, 3, 4,
   // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
   // so its wide rounds timed cheap (Inkling-2-Mini: 2 -> 3 drafts +0.7 ms timed, +1.5 ms on chat prompts).  A tokenizer
-  // that makes more than 64 tokens of it keeps its end, and the longer context below ends with it too.
+  // that makes more than 64 tokens of it keeps its end.
   std::vector<int32_t> prompt = calibration_prompt();
   std::vector<std::string> labels, given_labels;
   for (size_t i = 0; i < plans_.widths.size(); ++i) labels.push_back(round_name(i));
