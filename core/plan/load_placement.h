@@ -31,6 +31,10 @@ struct HandLoadPlacement {
 HandLoadPlacement hand_load_placement(const interfaces::ResourceManifest& manifest, const WalkPlan& walk,
                                       bool decode_known, const KeySet& decode_off_gpu);
 
+// The pre-load context quote uses the same host allocations as placement. Once loaded, the live budget
+// already accounts for the allocation granules.
+uint64_t quoted_load_pinned_bytes(const UnifiedPlan& layout);
+
 struct LoadPlacementInput {
   const interfaces::ResourceManifest& manifest;
   const std::unordered_map<uint64_t, uint64_t>& capacity;

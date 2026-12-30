@@ -448,6 +448,33 @@ void test_kv_follows_decode_without_quarter_rule() {
         "kv_exact offloaded in decode_plan stays pageable while recurrent_state stays resident");
 }
 
+void test_host_only_granules() {
+  Fixture f;
+  // The four 1 MiB groups belong to separate layers. Each pinned group occupies a whole 2 MiB granule.
+  for (int layer = 0; layer < 4; ++layer) f.add(ObjectKind::expert_group, MiB, layer);
+  f.input.budgets = {64 * MiB, 6 * MiB, 8 * MiB};
+  auto r = f.solve();
+  check(r.error.empty() && r.spilled == 2 && r.walk.stage_ring_bytes == 2 * MiB &&
+            r.walk.private_pageable_bytes == 2 * MiB,
+        "without a dual-copy prefix, two pinned granules and the staging ring fit: " + r.error);
+
+  f.input.budgets.ram_bytes = 7 * MiB;
+  r = f.solve();
+  check(r.error.empty() && r.spilled == 3 && r.walk.private_pageable_bytes == 3 * MiB,
+        "private pageable copies share RAM with the pinned granules and staging ring: " + r.error);
+
+  f.input.budgets = {64 * MiB, MiB, 64 * MiB};
+  r = f.solve();
+  check(!r.error.empty(), "a pinned limit below even the staging ring fails the placement");
+
+  // Staging the dense weight would need an 8 MiB ring. Only spilling the experts fits in RAM.
+  const auto dense = f.add(ObjectKind::dense_weights, 4 * MiB);
+  f.input.budgets = {64 * MiB, 10 * MiB, 12 * MiB};
+  r = f.solve();
+  check(r.error.empty() && !r.pageable.count(dense) && r.spilled == 2 && r.walk.stage_ring_bytes == 2 * MiB,
+        "a narrower staging ring fits even when spilling all weights fails: " + r.error);
+}
+
 void test_host_tiers_and_caps() {
   Fixture f;
   for (int i = 0; i < 12; ++i) f.add(ObjectKind::expert_group, 4 * MiB);
@@ -539,6 +566,7 @@ int main() {
   test_monotonic_dual_and_single_copy_split();
   test_every_weight_mirrored();
   test_kv_follows_decode_without_quarter_rule();
+  test_host_only_granules();
   test_host_tiers_and_caps();
   test_manual_projection();
   return test::finish("load_placement");

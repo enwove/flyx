@@ -1308,18 +1308,20 @@ void debit_extra_arenas(plan::PrefillBudgets& budget, const flyx_seq_size& size,
 }  // namespace
 
 // A solved decode layout against the budgets it was solved in.
-static plan::ContextFit decode_layout_fit(const plan::UnifiedPlan& layout, const plan::PrefillBudgets& budget) {
+static plan::ContextFit decode_layout_fit(const plan::UnifiedPlan& layout, const plan::PrefillBudgets& budget,
+                                           bool before_weights = false) {
   using plan::ContextFit;
   using plan::CtxLimit;
   const auto& walk = layout.walk_result;
   if (!layout.manifest || !walk.valid)
     return ContextFit::unsized(layout.error.empty() ? "cannot size the full decode layout" : layout.error);
-  const uint64_t device = plan::walk_device_need(walk), pinned = walk.host_peak_bytes;
+  const uint64_t device = plan::walk_device_need(walk);
   // With the sessions' graph room the solve lent it: its rounds capture no graphs of it.
   const uint64_t device_budget = budget.device_bytes ? budget.device_bytes + layout.lent_graph_bytes : 0;
   if (device_budget && device > device_budget)
     return ContextFit::shortage(CtxLimit::kGpu, "decode VRAM", device, device_budget);
   if (!layout.ok) return ContextFit::unsized(layout.error.empty() ? "cannot solve decode layout" : layout.error);
+  const uint64_t pinned = before_weights ? plan::quoted_load_pinned_bytes(layout) : walk.host_peak_bytes;
   if (budget.pinned_bytes && pinned > budget.pinned_bytes)
     return ContextFit::shortage(CtxLimit::kHost, "pinned decode RAM", pinned, budget.pinned_bytes);
   const uint64_t ram = pinned + std::min(UINT64_MAX - pinned, walk.private_pageable_bytes);
@@ -2255,7 +2257,7 @@ plan::ContextFit Engine::context_fits_before_weights() {
                                 "no decode VRAM remains after reserving session memory and device headroom");
   }
   const plan::UnifiedPlan end = unified_planner_.solve_decode_layout(request, opt_.max_ctx, /*use_cache=*/false);
-  plan::ContextFit fit = decode_layout_fit(end, budget);
+  plan::ContextFit fit = decode_layout_fit(end, budget, /*before_weights=*/true);
   if (!fit.fits()) return fit;
   // What the setup being opened does at the end of the context, for --auto (plan::SetupSearch::take).
   const int ctx = opt_.max_ctx, on_gpu = std::min(ctx, full_session_.layout.device_positions);

@@ -39,20 +39,6 @@ struct HostHeadroom {
   uint64_t effective() const { return std::max(max_layer, lbl_pinned); }
 };
 
-uint64_t pinned_weight_bytes(const ResourceManifest& m, const WalkPlan& wp) {
-  uint64_t sum = 0;
-  for (const auto& o : m.objects) {
-    if (!is_weight_object_kind(o.kind) || !o.bytes) continue;
-    const size_t id = size_t(o.id);
-    if (host_copy_pageable(wp, id)) continue;
-    const bool pinned_host =
-        wp.keep[id] != Keep::resident ||
-        (id < wp.ownership.size() && wp.ownership[id] == OwnershipPolicy::keep_host_for_streaming);
-    if (pinned_host) sum += o.bytes;
-  }
-  return sum;
-}
-
 // The layer-by-layer prompt pass the load leaves host room for, its weights streamed from pinned copies or, pageable,
 // through the pinned stage ring.
 WalkPlan layer_by_layer_plan(const ResourceManifest& m, bool full_device_kv, bool pageable_weights) {
@@ -76,7 +62,7 @@ WalkPlan layer_by_layer_plan(const ResourceManifest& m, bool full_device_kv, boo
 
 // Physical streaming + layer-by-layer host scratch headroom derived directly from the manifest's largest layer and
 // (when available) the layer-by-layer prefill manifest walked with stage_ahead=2 — zero hardcoded MiB ladders.
-HostHeadroom manifest_host_headroom(const LoadPlacementInput& in, const WalkOptions& walk_opts) {
+HostHeadroom manifest_host_headroom(const LoadPlacementInput& in) {
   const auto& m = in.manifest;
   std::map<int, uint64_t> layer_weights;
   for (const auto& o : m.objects) {
@@ -91,7 +77,7 @@ HostHeadroom manifest_host_headroom(const LoadPlacementInput& in, const WalkOpti
     const auto& lm = *in.lbl_manifest;
     // Pageable weights stream through the pinned stage ring without double-counting weight pins.
     const WalkPlan lp = layer_by_layer_plan(lm, in.full_device_kv, /*pageable_weights=*/true);
-    const WalkResult lwr = walk(lm, lp, walk_opts);
+    const WalkResult lwr = walk(lm, lp, in.options);
     if (lwr.valid) h.lbl_pinned = lwr.host_peak_bytes;
   }
   return h;
@@ -125,11 +111,11 @@ struct HostStateNeed {
 };
 
 // The other phases' state beside the load's pinned copies, shared by the full mirror and the prefix search.
-HostStateNeed other_phase_state(const LoadPlacementInput& in, const UnifiedPlan* decode, const WalkOptions& opts) {
+HostStateNeed other_phase_state(const LoadPlacementInput& in, const UnifiedPlan* decode) {
   HostStateNeed state;
   if (in.lbl_manifest && !in.lbl_manifest->objects.empty() && !in.lbl_manifest->steps.empty()) {
     const auto& m = *in.lbl_manifest;
-    state.take(walk(m, layer_by_layer_plan(m, in.full_device_kv, /*pageable_weights=*/false), opts));
+    state.take(walk(m, layer_by_layer_plan(m, in.full_device_kv, /*pageable_weights=*/false), in.options));
   }
   if (!decode || !decode->manifest) return state;
   const auto& m = *decode->manifest;
@@ -140,22 +126,22 @@ HostStateNeed other_phase_state(const LoadPlacementInput& in, const UnifiedPlan*
     if (id < plan.host_pageable.size()) plan.host_pageable[id] = 0;
     if (id < plan.host_tier.size()) plan.host_tier[id] = int8_t(FLYX_RES_HOST_PINNED);
   }
-  state.take(walk(m, plan, opts));
+  state.take(walk(m, plan, in.options));
   return state;
 }
 
-// The page-locked memory the copies take: the backend maps whole granules for each layer's expert groups
-// together and for the other weights together, every object from a 256-byte boundary.
-uint64_t pinned_copies_bytes(const ResourceManifest& m, const WalkPlan& plan, const WalkOptions& opts) {
+// The backend maps whole granules for each layer's pinned expert groups together and for the other pinned weights
+// together, every object from a 256-byte boundary. This applies even when no device weight has a host mirror.
+uint64_t pinned_weight_bytes(const ResourceManifest& manifest, const WalkPlan& plan, uint64_t granule) {
   std::map<int, uint64_t> expert_layers;
   uint64_t others = 0;
-  for (const auto& o : m.objects) {
+  for (const auto& o : manifest.objects) {
     if (!is_weight_object_kind(o.kind)) continue;
     const size_t id = size_t(o.id);
     if (plan.keep[id] == Keep::resident && plan.ownership[id] == OwnershipPolicy::single_copy) continue;
+    if (host_copy_pageable(plan, id)) continue;  // private copies are already in the walk's RAM peak
     (o.kind == ObjectKind::expert_group ? expert_layers[o.owner.index] : others) += (o.bytes + 255) & ~uint64_t(255);
   }
-  const uint64_t granule = opts.vmm ? opts.vmm->granule_bytes : opts.held_granule_bytes;
   const auto granules = [granule](uint64_t bytes) {
     return granule > 1 ? ceil_granules(bytes, granule) * granule : bytes;
   };
@@ -164,13 +150,21 @@ uint64_t pinned_copies_bytes(const ResourceManifest& m, const WalkPlan& plan, co
   return sum;
 }
 
+bool host_fits(const LoadPlacementInput& in, const WalkPlan& plan, const WalkResult& result, HostStateNeed state,
+               uint64_t lbl_headroom = 0, uint64_t reserve = 0) {
+  const auto& opts = in.options;
+  const uint64_t granule = opts.vmm ? opts.vmm->granule_bytes : opts.held_granule_bytes;
+  state.take(result);
+  state.pinned = std::max(state.pinned, lbl_headroom);
+  return state.holds(in.budgets, pinned_weight_bytes(in.manifest, plan, granule), reserve);
+}
+
 // Give every weight a pinned host copy, those on the device too, where the pinned and RAM budgets hold the copies
 // beside what each phase keeps in host memory: this pass, the layer-by-layer prompt pass and the decode layout.  The
 // pinned budget keeps mirror_pinned_reserve beside them.  No weight is then staged, so no ring is reserved for one.
 // K/V in host memory grows with the context and may itself be staged: a load that keeps any there is not placed so.
 // False leaves `out` as it was.
-bool mirror_every_weight(const LoadPlacementInput& in, const WalkIndex& index, const WalkOptions& walk_opts,
-                         HostStateNeed state, LoadPlacement& out) {
+bool mirror_every_weight(const LoadPlacementInput& in, const WalkIndex& index, HostStateNeed state, LoadPlacement& out) {
   if (in.dual_copy_cap_bytes > 0 && out.pool_layout.end_bytes > in.dual_copy_cap_bytes) return false;
   const auto& m = index.manifest();
   WalkPlan trial = out.plan;
@@ -184,9 +178,8 @@ bool mirror_every_weight(const LoadPlacementInput& in, const WalkIndex& index, c
     trial.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
     trial.moves_off_device_in_other_phase[id] = 1;
   }
-  WalkResult result = walk(index, trial, walk_opts);
-  state.take(result);
-  if (!state.holds(in.budgets, pinned_copies_bytes(m, trial, walk_opts), in.mirror_pinned_reserve)) return false;
+  WalkResult result = walk(index, trial, in.options);
+  if (!host_fits(in, trial, result, state, 0, in.mirror_pinned_reserve)) return false;
   out.plan = std::move(trial);
   out.walk = std::move(result);
   tag_dual_copy(out.pool_layout, UINT64_MAX);
@@ -232,14 +225,14 @@ class ExpertOrder {
 };
 
 bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& index, const ExpertOrder& order,
-                             PinnedCap pin_cap, uint64_t lbl_headroom, LoadPlacement& out) {
+                             uint64_t lbl_headroom, LoadPlacement& out) {
   const auto& m = index.manifest();
   std::vector<int> priority, protected_ids;
   for (const auto& o : m.objects) {
     if (!is_weight_object_kind(o.kind) || !o.bytes || out.plan.keep[size_t(o.id)] == Keep::resident) continue;
     (in.pinned.count(unscoped_object_key_of(o)) ? protected_ids : priority).push_back(o.id);
   }
-  // Keep dense/non-expert weights pinned ahead of experts; among experts, keep colder streamed ones pinned last.
+  // Keep dense weights pinned ahead of streamed experts.
   std::sort(priority.begin(), priority.end(), [&](int a, int b) {
     const bool x = m.objects[size_t(a)].kind == ObjectKind::expert_group;
     const bool y = m.objects[size_t(b)].kind == ObjectKind::expert_group;
@@ -253,33 +246,43 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& inde
     if (x != y) return !x;
     return x ? order.hotter(a, b) : a < b;
   });
+  priority.insert(priority.begin(), protected_ids.begin(), protected_ids.end());
   WalkPlan best;
-  WalkOptions wopt = in.options;
-  wopt.pack_resident_weights_in_pool = true;
-  auto fits_with = [&](size_t keep, uint64_t reserve_lbl) {
+  WalkResult best_walk;
+  auto fits = [&](size_t keep) {
     WalkPlan trial = out.plan;
-    trial.host_pageable.resize(m.objects.size(), 0);
     for (size_t i = 0; i < priority.size(); ++i) trial.host_pageable[size_t(priority[i])] = i >= keep ? 1 : 0;
-    auto result = walk(index, trial, wopt);
-    if (!result.valid) return false;
-    // Persistent pinned weights live across both pass-by-pass and LBL passes; pass-by-pass's transient pinned
-    // objects (e.g., feature_tap) never coexist with LBL's own pinned objects inside reserve_lbl.
-    const uint64_t need_pbp = result.host_peak_bytes;
-    const uint64_t need_lbl = pinned_weight_bytes(m, trial) + std::max(result.stage_ring_bytes, reserve_lbl);
-    if (!pin_cap.holds(need_pbp) || !pin_cap.holds(need_lbl)) return false;
+    auto result = walk(index, trial, in.options);
+    if (!host_fits(in, trial, result, {}, lbl_headroom)) return false;
     best = std::move(trial);
+    best_walk = std::move(result);
     return true;
   };
-  uint64_t active_lbl = (pin_cap.capped() && lbl_headroom > 0 && lbl_headroom < pin_cap.bytes()) ? lbl_headroom : 0;
-  auto fits = [&](size_t keep) { return fits_with(keep, active_lbl); };
-  size_t lo = 0, hi = priority.size();
-  if (!fits(0)) {
-    priority.insert(priority.begin(), protected_ids.begin(), protected_ids.end());
-    if (!fits(0)) {
-      active_lbl = 0;
-      if (!fits(0)) return false;
+  size_t lo = protected_ids.size(), hi = priority.size();
+  // Spilling a large weight can cost more in ring space than it saves. Before giving up on a tier, try the
+  // prefixes that keep the widest remaining weights out of the ring.
+  auto find_start = [&] {
+    if (fits(lo)) return true;
+    uint64_t widest = 0;
+    for (size_t i = hi; i > lo; --i) {
+      const uint64_t bytes = m.objects[size_t(priority[i - 1])].bytes;
+      if (bytes <= widest) continue;
+      if (i < hi && fits(i)) {
+        lo = i;
+        return true;
+      }
+      widest = bytes;
     }
-    hi = priority.size();
+    return false;
+  };
+  if (!find_start()) {
+    lo = 0;
+    if (protected_ids.empty() || !find_start()) {
+      if (!lbl_headroom) return false;
+      lbl_headroom = 0;
+      if (fits(hi)) lo = hi;
+      else if (!find_start()) return false;
+    }
   }
   while (lo < hi) {
     const size_t mid = lo + (hi - lo + 1) / 2;
@@ -289,11 +292,18 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& inde
   for (size_t i = lo; i < priority.size(); ++i)
     out.pinned.erase(unscoped_object_key_of(m.objects[size_t(priority[i])]));
   out.plan = std::move(best);
+  out.walk = std::move(best_walk);
   out.spilled = priority.size() - lo;
   return true;
 }
 
 }  // namespace
+
+uint64_t quoted_load_pinned_bytes(const UnifiedPlan& layout) {
+  HostStateNeed state;
+  state.take(layout.walk_result);
+  return state.pinned + pinned_weight_bytes(*layout.manifest, layout.walk_plan, layout.walk_granule_bytes);
+}
 
 HandLoadPlacement hand_load_placement(const ResourceManifest& manifest, const WalkPlan& walk, bool decode_known,
                                       const KeySet& decode_off_gpu) {
@@ -324,7 +334,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
   out.plan.ownership.assign(N, OwnershipPolicy::keep_host_for_streaming);
   out.plan.moves_off_device_in_other_phase.assign(N, 0);
 
-  WalkOptions walk_opts = in.options;
+  WalkOptions& walk_opts = in.options;
   walk_opts.pack_resident_weights_in_pool = true;
   if (walk_opts.stream_arena_kind_mask == 0) walk_opts.stream_arena_kind_mask = ~0u;
   if (!walk_opts.vmm && walk_opts.held_granule_bytes == 0) walk_opts.held_granule_bytes = 2ull << 20;
@@ -492,8 +502,8 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       ++out.spilled;
     }
     out.walk = walk(index, out.plan, walk_opts);
-  } else if (const auto other = other_phase_state(in, have_decode ? decode_plan : nullptr, walk_opts);
-             !mirror_every_weight(in, index, walk_opts, other, out)) {
+  } else if (const auto other = other_phase_state(in, have_decode ? decode_plan : nullptr);
+             !mirror_every_weight(in, index, other, out)) {
     // Leave room for the ring a prompt pass stages pageable weights through.
     uint64_t host_only_bytes = 0;
     for (const auto& o : m.objects) {
@@ -501,7 +511,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       if (!is_weight_object_kind(o.kind) || !o.bytes || out.plan.keep[id] == Keep::resident) continue;
       host_only_bytes += o.bytes;
     }
-    const HostHeadroom h = manifest_host_headroom(in, walk_opts);
+    const HostHeadroom h = manifest_host_headroom(in);
     const uint64_t headroom = h.effective();
     uint64_t d_dual = UINT64_MAX;
     if (pin_cap.capped()) {
@@ -528,23 +538,14 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
     out.walk = walk(index, out.plan, walk_opts);
     const uint64_t active_lbl =
         (pin_cap.capped() && h.lbl_pinned > 0 && h.lbl_pinned < pin_cap.bytes()) ? h.lbl_pinned : 0;
-    auto pin_over = [&](const WalkPlan& wp, const WalkResult& wr) {
-      if (!wr.valid) return true;
-      if (!pin_cap.capped()) return false;
-      const uint64_t lbl_need = pinned_weight_bytes(m, wp) + std::max(wr.stage_ring_bytes, active_lbl);
-      return !pin_cap.holds(wr.host_peak_bytes) || !pin_cap.holds(lbl_need);
-    };
-    auto host_over = [&](const WalkPlan& wp, const WalkResult& wr) {
-      if (pin_over(wp, wr)) return true;
-      HostStateNeed state = other;
-      state.take(wr);
+    auto prefix_fits = [&](const WalkPlan& wp, const WalkResult& wr) {
       // The ring can be smaller than the reserve. A prefix reaching the final slot still needs the full reserve.
       const auto& slots = out.pool_layout.slots;
       const bool all = !slots.empty() &&
                        wp.ownership[size_t(slots.back().object_id)] == OwnershipPolicy::keep_host_for_streaming;
-      return !state.holds(in.budgets, pinned_copies_bytes(m, wp, walk_opts), all ? in.mirror_pinned_reserve : 0);
+      return host_fits(in, wp, wr, other, active_lbl, all ? in.mirror_pinned_reserve : 0);
     };
-    if (!dual_assigned.empty() && host_over(out.plan, out.walk)) {
+    if (!dual_assigned.empty() && !prefix_fits(out.plan, out.walk)) {
       // Binary-search the largest dual-copy prefix [0 .. mid) that fits exact walk host accounting.
       size_t lo = 0, hi = dual_assigned.size();
       WalkPlan best_plan = out.plan;
@@ -563,7 +564,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
         const size_t mid = lo + (hi - lo + 1) / 2;
         WalkPlan trial = set_prefix(mid);
         WalkResult twr = walk(index, trial, walk_opts);
-        if (!host_over(trial, twr)) {
+        if (prefix_fits(trial, twr)) {
           lo = mid;
           best_plan = std::move(trial);
           best_wr = std::move(twr);
@@ -575,6 +576,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
         out.plan = set_prefix(0);
         out.walk = walk(index, out.plan, walk_opts);
         tag_dual_copy(out.pool_layout, 0);
+        dual_assigned.clear();
       } else {
         out.plan = std::move(best_plan);
         out.walk = std::move(best_wr);
@@ -582,10 +584,12 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
         tag_dual_copy(out.pool_layout, last_dual.offset + last_dual.bytes);
       }
     }
-    if (pin_cap.capped() && pin_over(out.plan, out.walk) &&
-        spill_host_only_weights(in, index, order, pin_cap, active_lbl, out)) {
-      // The spill search uses the input options. Walk its chosen plan with the load's normalized options.
-      out.walk = walk(index, out.plan, walk_opts);
+    // With no mirrors left, charge the load's own peak. The later passes can shrink their context after
+    // publication, so their tentative K/V capacity must not veto a load that fits.
+    if (dual_assigned.empty() && out.walk.valid && !host_fits(in, out.plan, out.walk, {}, active_lbl) &&
+        !spill_host_only_weights(in, index, order, active_lbl, out)) {
+      out.error = "initial load placement exceeds pinned host or private RAM budget after rounding weight copies";
+      return out;
     }
   }
 
