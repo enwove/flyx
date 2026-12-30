@@ -2394,7 +2394,7 @@ int main() {
     const int q_dim = heads * kHd, stacked = q_dim + 2 * kKv * kHd + kIndexDim;
     op_sizing::GenericWorkspaceDims want{};
     want.hidden = H, want.k_max = H, want.proj = stacked, want.act = H, want.q = q_dim;
-    want.n_heads = heads, want.head_dim = kHd, want.has_global_attn = true, want.q8_parts = true;
+    want.n_heads = heads, want.head_dim = kHd, want.q8_parts = true;
     want.dsa_heads = kIndexHeads, want.dsa_dim = kIndexDim, want.index_keep = 64;  // a prompt pass's selections
     want.decode_once_codes_bytes = uint64_t(stacked) * H;
     want.decode_once_scales_bytes = uint64_t(stacked) * (H / 16) * sizeof(float);
@@ -2409,12 +2409,23 @@ int main() {
     // Its index rows (the query heads and the head weights, one more head at the key width) and its indexed
     // attention's partials, beside what a dense attention of the same linears takes.
     op_sizing::GenericWorkspaceDims dense = want;
-    dense.dsa_heads = dense.dsa_dim = 0;
+    dense.has_global_attn = true;
+    dense.dsa_heads = dense.dsa_dim = dense.index_keep = 0;
     const uint64_t index = uint64_t(64) * (1 + kIndexHeads) * kIndexDim * sizeof(float);
     check(op_sizing::index_rows(want) == (1 + kIndexHeads) * kIndexDim &&
               op_sizing::generic_workspace_bytes(64, want, false) >=
                   op_sizing::generic_workspace_bytes(64, dense, false) + index,
           "DSA attention: a round's workspace holds its index rows too");
+  }
+
+  // A dense layer beside DSA still needs global split-KV partials if it reads the whole prefix.
+  for (int window : {0, 128}) {
+    Desc mixed;
+    attention(mixed, window);
+    dsa_attention(mixed, 64, -1);
+    const auto dims = models::common::target_workspace(mixed.view());
+    check(dims.has_global_attn == (window == 0) && dims.dsa_heads == kIndexHeads,
+          "DSA beside dense attention: only the dense layer without a window needs global split-KV partials");
   }
 
   // 8-bit inputs size the shared GEMM staging whatever format their weights are stored in: a layer of float linears
