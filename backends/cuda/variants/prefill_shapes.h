@@ -8,7 +8,7 @@
 // (rel_flash_block).
 #pragma once
 
-#include "flyx/gemm_tables.inc"
+#include "flyx/prefill_tables.inc"
 
 namespace flyx::cuda {
 

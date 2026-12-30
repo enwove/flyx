@@ -16,38 +16,18 @@ jobs:
   cpu:
     name: CPU build & tests (Ubuntu)
     runs-on: ubuntu-latest
-    env:
-      # CMakeLists.txt compiles through ccache when it is installed.  The precompiled headers need the pch and time
-      # sloppiness (ccache cannot see into them otherwise and compiles every file using one), and a header just made
-      # by the build is fine to cache here: nothing edits the tree while it compiles.
-      CCACHE_MAXSIZE: 500M
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install build tools
-        run: |
-          sudo apt-get update && sudo apt-get install -y ninja-build ccache
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
-
-      # A commit's compiles are kept under its own key; a new commit starts from the latest one saved (its pull
-      # request's last push, else main's last merge), and ccache compiles only the files that differ.
-      - name: Restore compiler cache
-        id: ccache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/ccache
-          key: ccache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            ccache-${{ runner.os }}-
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Cache pip downloads
-        uses: actions/cache@v4
+      # A pull request can read main's downloads, but a copy it saves is invisible to other pull requests.
+      - name: Restore pip downloads
+        id: pip
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pip
           key: pip-${{ runner.os }}-py312-${{ hashFiles('tests/requirements.txt') }}
@@ -61,43 +41,29 @@ jobs:
           python -m pip install -U pip
           python -m pip install -r tests/requirements.txt
 
+      - name: Save pip downloads
+        if: github.ref == 'refs/heads/main' && steps.pip.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ steps.pip.outputs.cache-primary-key }}
+
       - name: Check layering, numerics tables, and docs
         run: |
           python tools/check_layering.py
           python tools/check_numerics.py
           python tools/check_docs.py
 
-      # The tests' fixtures take most of this job to make (make_assets) and change only with what make_tiny.py makes
-      # them from: the Python reference, the converter, the chat templates and the packages installed above.  Its own
-      # digest of those names the cache, and its stamp in the directory still decides on every run whether anything
-      # is made again, so a cache it does not match is made over, never trusted.
-      - name: Digest of what the test fixtures are made from
-        id: fixtures
-        run: echo "core=$(python tests/e2e/make_tiny.py --digest --group core)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache test fixtures
-        uses: actions/cache@v4
-        with:
-          path: ~/flyx-build-cpu/assets
-          key: fixtures-core-${{ runner.os }}-${{ steps.fixtures.outputs.core }}
+      - uses: ./.github/actions/cache-test-fixtures
 
       - name: Build and test (cpu preset)
-        run: |
-          ccache --zero-stats
-          bash tools/ci/cpu.sh
-
-      - name: Compiler cache statistics
-        if: always()
-        run: ccache --show-stats --verbose
-
-      # Saved whether or not the tests passed: the compiles are as good either way, and a pull request's next push
-      # starts from them.
-      - name: Save compiler cache
-        if: ${{ !cancelled() && steps.ccache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
+        uses: ./.github/actions/compile
         with:
-          path: ~/.cache/ccache
-          key: ${{ steps.ccache.outputs.cache-primary-key }}
+          tier: cpu
+        # Avoid spinning on the runner's few cores between small products in parallel fixture generators.
+        env:
+          OMP_WAIT_POLICY: PASSIVE
+          OPENBLAS_NUM_THREADS: 1
 
       - name: Upload test results (JUnit)
         if: always()

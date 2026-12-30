@@ -27,7 +27,7 @@ cmake --preset "$CONFIGURE" -B "$BUILD"
 cmake --build "$BUILD"
 SECONDS=0
 # ctest reads a relative --output-junit against the build directory: name it from here.
-ctest --preset "$TESTS" --test-dir "$BUILD" --output-junit "$PWD/logs/ci/ctest.xml"
+ctest --preset "$TESTS" --test-dir "$BUILD" --overwrite BuildDirectory=. --output-junit "$PWD/logs/ci/ctest.xml"
 echo "== gpu tier: ctest --preset $TESTS ${SECONDS}s"
 export BUILD MODELS MODEL MODEL_BF16
 STEP=check bash tools/quickstart.sh

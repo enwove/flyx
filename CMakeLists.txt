@@ -5,20 +5,6 @@ project(flyx VERSION 0.4.3 LANGUAGES C CXX)
 option(FLYX_CUDA "Build the CUDA backend (needs CUDA 13)" ON)
 option(FLYX_TESTS "Build tests" ON)
 option(FLYX_COMPILER_CACHE "Compile through sccache or ccache when one is installed" ON)
-
-# A compiler cache, when installed: a source it has compiled before with the same flags (another commit's tree, a
-# branch switched back, a clean build) costs a look-up instead of a compile.  sccache first: it caches nvcc's
-# compiles too. A launcher the caller set is kept.
-if(FLYX_COMPILER_CACHE)
-  find_program(FLYX_CACHE_PROGRAM NAMES sccache ccache)
-  if(FLYX_CACHE_PROGRAM)
-    foreach(lang C CXX CUDA)
-      if(NOT CMAKE_${lang}_COMPILER_LAUNCHER)
-        set(CMAKE_${lang}_COMPILER_LAUNCHER ${FLYX_CACHE_PROGRAM})
-      endif()
-    endforeach()
-  endif()
-endif()
 option(FLYX_STATIC_RUNTIME "Link the C++ runtime statically (release packages need only libc and the driver)" OFF)
 option(FLYX_STANDALONE_EXE "Build a single-file executable (flyx-standalone) with backends and builtin flyx-ui linked in" OFF)
 set(FLYX_BUILD_UI "AUTO" CACHE STRING "Build native flyx-ui console: AUTO (when Cargo and UI deps are present), ON (require), OFF (skip)")
@@ -30,6 +16,9 @@ option(FLYX_CUDA_LINEINFO "Line tables in the device code, for profilers" ON)
 option(FLYX_TUNE_CANDIDATES "Compile every tuning candidate configuration (needed by cuda_bench tune)" ON)
 set(FLYX_CUDA_COMPRESS "" CACHE STRING "nvcc --compress-mode of the device code (empty: nvcc's default)")
 option(FLYX_HOST_SIZE "Compile the host code for size, all but the files whose speed counts (MSVC; the release package)" OFF)
+
+include(cmake/compile_cache.cmake)
+flyx_configure_compiler_cache()
 
 # CUDA architectures: FLYX_CUDA_ARCHS when given (the release package lists its own), otherwise those of the GPUs in
 # this machine as nvidia-smi reports them, so that a build runs where it was built: their machine code only (-real),
@@ -385,7 +374,7 @@ target_link_libraries(flyx PRIVATE flyx_core)
 # not two. flyx-server beside it is a link to it: called by that name it is `flyx serve`.
 # Build version header (FLYX_BUILD_VERSION): pure "${PROJECT_VERSION}" on clean tag v${PROJECT_VERSION} or outside git,
 # "${PROJECT_VERSION}+<shortsha>[-dirty]" otherwise. Generated once at configure time and refreshed on every build via
-# copy_if_different so only translation units including apps/common/version.h recompile when HEAD changes.
+# copy_if_different so only version.cpp recompiles when HEAD changes.
 set(FLYX_VERSION_H ${CMAKE_BINARY_DIR}/generated/flyx_version.h)
 execute_process(COMMAND "${CMAKE_COMMAND}" "-DSRC=${CMAKE_SOURCE_DIR}" "-DVERSION=${PROJECT_VERSION}"
                         "-DOUT=${FLYX_VERSION_H}" -P "${CMAKE_SOURCE_DIR}/cmake/git_version.cmake"
@@ -398,6 +387,14 @@ add_custom_target(flyx_version
                           "-DOUT=${FLYX_VERSION_H}" -P "${CMAKE_SOURCE_DIR}/cmake/git_version.cmake"
                   BYPRODUCTS "${FLYX_VERSION_H}"
                   VERBATIM)
+add_library(flyx_build_version STATIC apps/common/version.cpp)
+target_include_directories(flyx_build_version PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_BINARY_DIR}/generated)
+add_dependencies(flyx_build_version flyx_version)
+# A new commit would otherwise cause a cache miss and a new engine snapshot even on a docs-only change.
+if(FLYX_COMPILER_CACHE AND FLYX_CACHE_PROGRAM AND CMAKE_CXX_COMPILER_LAUNCHER STREQUAL FLYX_CACHE_PROGRAM)
+  set_property(TARGET flyx_build_version PROPERTY CXX_COMPILER_LAUNCHER "")
+endif()
+
 # Reusable app/server support library shared by flyx-cli, flyx-standalone, and app/server unit tests so these
 # translation units (which include nlohmann/json and cpp-httplib) compile once with PCH instead of per test target.
 add_library(flyx_app_support STATIC
@@ -414,8 +411,6 @@ set(FLYX_VERSION_DEFS FLYX_VERSION="${PROJECT_VERSION}"
                       FLYX_VERSION_PATCH=${PROJECT_VERSION_PATCH})
 target_compile_definitions(flyx_app_support PRIVATE ${FLYX_VERSION_DEFS})
 flyx_for_size(flyx_app_support)
-target_include_directories(flyx_app_support PRIVATE ${CMAKE_BINARY_DIR}/generated)
-add_dependencies(flyx_app_support flyx_version)
 # Both executables share the commands and server. Only the entry point registers built-in backends.
 add_library(flyx_cli_objects OBJECT
     apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp
@@ -426,11 +421,9 @@ add_library(flyx_cli_objects OBJECT
     apps/flyx-server/hub_routes.cpp apps/flyx-server/desktop_routes.cpp apps/flyx-server/model_library.cpp
     apps/flyx-server/table_parts.cpp
     apps/flyx-server/system_log.cpp apps/flyx-server/network.cpp)
-target_link_libraries(flyx_cli_objects PUBLIC flyx_app_support)
+target_link_libraries(flyx_cli_objects PUBLIC flyx_app_support flyx_build_version)
 target_compile_definitions(flyx_cli_objects PRIVATE ${FLYX_VERSION_DEFS})
 flyx_for_size(flyx_cli_objects)
-target_include_directories(flyx_cli_objects PRIVATE ${CMAKE_BINARY_DIR}/generated)
-add_dependencies(flyx_cli_objects flyx_version)
 if(WIN32)
   target_sources(flyx_cli_objects PRIVATE apps/flyx-cli/flyx.rc)
   target_link_libraries(flyx_cli_objects PUBLIC iphlpapi)
@@ -449,13 +442,10 @@ endif()
 # nlohmann/json is about 25,000 lines (core's interfaces carry it everywhere), cpp-httplib about 10,000.
 set(FLYX_PCH_JSON ${CMAKE_SOURCE_DIR}/third_party/nlohmann/json.hpp)
 set(FLYX_PCH_HTTP ${CMAKE_SOURCE_DIR}/third_party/httplib/httplib.h)
-target_precompile_headers(flyx_core PRIVATE ${FLYX_PCH_JSON})
-target_precompile_headers(flyx_models PRIVATE ${FLYX_PCH_JSON})
-target_precompile_headers(flyx_app_support PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
-get_target_property(FLYX_NO_PCH flyx_app_support DISABLE_PRECOMPILE_HEADERS)
-if(NOT FLYX_NO_PCH)
-  target_precompile_headers(flyx_cli_objects REUSE_FROM flyx_app_support)
-endif()
+flyx_precompile_headers(flyx_core PRIVATE ${FLYX_PCH_JSON})
+flyx_precompile_headers(flyx_models PRIVATE ${FLYX_PCH_JSON})
+flyx_precompile_headers(flyx_app_support PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
+flyx_precompile_headers(flyx_cli_objects REUSE_FROM flyx_app_support)
 
 # ---- backends: one loadable module each ---------------------------------------------
 # Pure-CPU SIMD and thread-pool routines shared by the CUDA backend's cold/hybrid expert offload,
@@ -609,6 +599,13 @@ if(FLYX_CUDA)
   else()
     message(WARNING "CUDA compiler not found: building without the CUDA backend")
   endif()
+endif()
+
+# The CLI loads backend modules at run time, so building the executable alone can leave a stale backend.
+add_custom_target(flyx-runtime)
+add_dependencies(flyx-runtime flyx-cli flyx flyx-cpu_ref)
+if(TARGET flyx-cuda)
+  add_dependencies(flyx-runtime flyx-cuda)
 endif()
 
 string(TOUPPER "${FLYX_BUILD_UI}" _flyx_build_ui_upper)
