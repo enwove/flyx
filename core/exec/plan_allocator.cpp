@@ -703,12 +703,12 @@ void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_p
   st->decode_pool = decode_pool_;
 }
 
-bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
-                                      const plan::WalkResult& peaks, PreparedExecution* out,
-                                      uint64_t* out_device_budget,
+bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::WalkResult& peaks,
+                                      PreparedExecution* out, uint64_t* out_device_budget,
                                       const std::optional<plan::PrefillBudgets>* prefetched) {
   // No live budgets supplied (a mock, or a backend without memory facts): unchecked, and budget_checked says so.
   if (!req.budget_for_shape && !prefetched) return true;
+  const auto& shape = req.shape();
   const std::optional<plan::PrefillBudgets> queried = prefetched ? std::nullopt : req.budget_for_shape(shape);
   const std::optional<plan::PrefillBudgets>& b = prefetched ? *prefetched : queried;
   if (!b) {
@@ -835,10 +835,7 @@ PreparedExecution PlanAllocator::prepare_on(const AllocateRequest& req,
   // pass). A decode round's never are: the steady fast path makes no query.
   uint64_t matched_layout_hash = 0;
   if (matches_active(ckey, limit, &matched_layout_hash)) {
-    if (active_recheck_ &&
-        !check_live_budget(req, req.shape(), active_peaks_, &out, nullptr,
-                           prefetched))
-      return out;
+    if (active_recheck_ && !check_live_budget(req, active_peaks_, &out, nullptr, prefetched)) return out;
     ++fast_path_skips_;
     out.ok = true;
     out.already_active = true;
@@ -881,9 +878,7 @@ PreparedExecution PlanAllocator::prepare_on(const AllocateRequest& req,
   // Check the walk about to be bound against this pass's live budgets (they move with other sessions), whoever chose
   // it: a cached, reused, projected or re-tiered walk alike, and the planner's own too (its verdict excuses nothing).
   uint64_t live_device_budget = 0;
-  if (entry->recheck_peaks &&
-      !check_live_budget(req, entry->pass_shape, entry->peaks, &out, &live_device_budget,
-                         prefetched)) {
+  if (entry->recheck_peaks && !check_live_budget(req, entry->peaks, &out, &live_device_budget, prefetched)) {
     return out;
   }
 
@@ -1406,7 +1401,6 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
   compiled.retiered = proj.retiered;
   compiled.source = proj.source;
   compiled.missing = proj.missing;
-  compiled.pass_shape = req.shape();
   // A walk plan or shape the planner did not hash is named by its own layout.
   compiled.layout_hash =
       planners_layout ? p.layout_hash

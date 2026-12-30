@@ -370,7 +370,6 @@ class PlanAllocator {
     bool pos_invariant = false;
     bool recheck_peaks = false;      // checked against live budgets before every bind (every prefill pass)
     plan::WalkResult peaks;          // scalar peak fields only (no steps)
-    plan::HandPlanShape pass_shape;  // the compiled pass's actual shape (budget query)
     uint64_t last_used = 0;          // LRU recency stamp (PlanAllocator::lru_clock_)
   };
 
@@ -405,9 +404,8 @@ class PlanAllocator {
   bool is_active_cache_key(const CompileKey& k) const noexcept;
   void evict_lru_if_full();
   void mark_inputs_changed() { ++inputs_version_; }
-  // Live-budget check of `peaks` for a pass of `shape`; false: `out` is refused (rejected, nothing changed).
-  static bool check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
-                                const plan::WalkResult& peaks, PreparedExecution* out,
+  // Check the cached peaks against the current request's budget before binding the pass.
+  static bool check_live_budget(const AllocateRequest& req, const plan::WalkResult& peaks, PreparedExecution* out,
                                 uint64_t* out_device_budget = nullptr,
                                 const std::optional<plan::PrefillBudgets>* prefetched = nullptr);
 
