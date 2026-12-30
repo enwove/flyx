@@ -339,6 +339,10 @@ void test_every_weight_mirrored() {
     check(all_mirrored(fits), "the copies leave the pinned reserve, and none of the RAM: " + fits.error);
     const auto pin = f.solve_host(kWeights + 2 * MiB - 1, 4 * kWeights);
     check(some_single_copy(pin), "a byte into the pinned reserve, not every weight is copied: " + pin.error);
+    f.input.mirror_pinned_reserve = 16 * MiB;
+    const auto large = f.solve_host(kWeights + 16 * MiB - 1, 4 * kWeights);
+    check(some_single_copy(large) && large.dual_copy_weights == 4,
+          "a reserve larger than the ring still limits the prefix: " + large.error);
     check(Fixture().input.mirror_pinned_reserve > 0, "a load keeps a pinned reserve unless told otherwise");
   }
   {
@@ -382,11 +386,39 @@ void test_every_weight_mirrored() {
     check(some_single_copy(ram), "the decode layout's pageable state counts against the RAM: " + ram.error);
   }
   {
+    // The decode state is larger than a layer. Even dropping one copy would still exceed the budget.
+    MirrorFixture f;
+    auto dm = std::make_shared<ResourceManifest>(f.manifest);
+    const int rows = MirrorFixture::add_state(*dm, ObjectKind::row_result, 16 * MiB);
+    f.decode.manifest = dm;
+    f.decode.walk_plan = plan::floor_plan(*dm);
+    f.decode.walk_plan.host_pageable.assign(dm->objects.size(), 0);
+    const auto pin = f.solve_host(35 * MiB, 4 * kWeights);
+    check(some_single_copy(pin) && pin.dual_copy_weights == 3,
+          "the prefix leaves room for decode's pinned state beyond the ring: " + pin.error);
+    f.decode.walk_plan.host_pageable[size_t(rows)] = 1;
+    // A pageable row result also needs a pinned staging ring. Keep its bytes separate from the 16 MiB of rows.
+    f.decode.walk_plan.pull_ahead = 1;
+    const uint64_t ring = plan::walk(*dm, f.decode.walk_plan).stage_ring_bytes;
+    check(ring == 2 * 16 * MiB, "the pageable decode rows stage through two slots");
+    const auto ram = f.solve_host(4 * kWeights, ring + 35 * MiB);
+    check(some_single_copy(ram) && ram.dual_copy_weights == 3,
+          "the prefix leaves RAM for decode's pageable state beyond the ring: " + ram.error);
+    ResourceManifest lbl = f.manifest;
+    MirrorFixture::add_state(lbl, ObjectKind::row_result, ring + 16 * MiB);
+    f.input.lbl_manifest = &lbl;
+    const auto separate = f.solve_host(ring + 40 * MiB, ring + 40 * MiB);
+    check(all_mirrored(separate), "a pass's pinned rows and decode's pageable rows do not coexist: " + separate.error);
+  }
+  {
     MirrorFixture f;
     const auto kv = f.add(ObjectKind::kv_exact, MiB);
     f.input.full_device_kv = true;
     const auto host_kv = f.solve_host(kWeights + 2 * MiB, kWeights + 2 * MiB);
     check(some_single_copy(host_kv), "K/V in host memory keeps the headroom it grows into: " + host_kv.error);
+    const auto roomy = f.solve_host(4 * kWeights, 4 * kWeights);
+    check(roomy.error.empty() && roomy.dual_copy_weights == 5,
+          "a prefix beside host K/V can still cover every weight where the ring fits: " + roomy.error);
     f.decode.resident_keys.insert(kv);
     const auto device_kv = f.solve_host(kWeights, kWeights);
     check(all_mirrored(device_kv), "K/V on the device takes no host memory: " + device_kv.error);
@@ -427,7 +459,7 @@ void test_host_tiers_and_caps() {
   f.heat.set_layer_prior(0, prior);
   f.input.budgets = {256 * MiB, 32 * MiB, 128 * MiB};
 
-  // Without decode_plan (legacy fallback): spills coldest host-only experts to fit pin_cap, preserving protected pin.
+  // Without a decode plan, spill the coldest host-only experts to fit pin_cap, preserving the protected pin.
   auto r = f.solve(nullptr);
   check(r.error.empty() && r.spilled >= 4 && r.walk.host_peak_bytes <= 32 * MiB && r.pageable.count(last) &&
             !r.pageable.count(first) && r.pinned.count(first),
