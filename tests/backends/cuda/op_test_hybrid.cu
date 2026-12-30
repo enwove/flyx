@@ -796,9 +796,11 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
                         : answered                ? handed && !v.late
                                                   : handed && v.late) &&
                        (!(mode == HybridMode::wrap || mode == HybridMode::wrap_refused) || v.gen == 1) &&
-                       // the wait recorded for the CPU's online take: this generation, waited for or not
-                       (!handed || hb[size_t(i)].box->waited_gen == v.gen) &&
-                       (!handed || v.late == (hb[size_t(i)].box->waited_ns == kHybridWaitedLate)) &&
+                       // Replaying the same routes accumulates the same number of experts per visit.
+                       v.handed == (handed ? uint32_t(round + 1) : 0u) &&
+                       v.landed_late == (handed && v.late ? v.handed : 0u) &&
+                       v.experts == uint64_t(v.jobs) * v.handed &&
+                       v.late_experts == uint64_t(v.jobs) * v.landed_late &&
                        (!handed || (hb[size_t(i)].box->active_rows == R && hb[size_t(i)].box->rows == kHybridMaxRows));
     if (shape.rounds > 1 && same && state && round + 1 < shape.rounds) continue;  // one line for the rounds
     check(same && state, std::string("hybrid round ") + type_name(dtype) + " K=" + std::to_string(K) +
@@ -1503,7 +1505,7 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
   free_experts(up_e);
 }
 
-// Separate gate/up whole-expert hybrid round (expert_hybrid=2) against GPU-only exact-SiTU round: bit-identical
+// Separate gate/up whole-expert hybrid round against GPU-only exact-SiTU round: bit-identical
 // down_buf and weighted sum both in-time and when late fallback runs on GPU.
 void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   const int I = (dtype == FLYX_DT_GGML_Q4_K || dtype == FLYX_DT_GGML_IQ3_XXS) ? 256 : 128;
@@ -2493,7 +2495,7 @@ void test_hybrid_gate_up() {
   hybrid_act_interval_case();
   hybrid_awake_case();
   hybrid_long_round_case();
-  // How many candidates the CPU takes: a table by their count (a share's, or as measured), at most kHybridMaxJobs.
+  // The CPU's limit by candidate count, at most kHybridMaxJobs.
   {
     const HybridTake half = hybrid_share_take(500), none = hybrid_share_take(0), all = hybrid_share_take(1000);
     check(hybrid_take(8, half) == 4 && hybrid_take(3, hybrid_share_take(250)) == 1 && hybrid_take(64, all) == kHybridMaxJobs &&
@@ -2503,7 +2505,7 @@ void test_hybrid_gate_up() {
     measured.k[6] = 1;
     measured.k[12] = 2;
     check(hybrid_take(6, measured) == 1 && hybrid_take(7, measured) == 0 && hybrid_take(12, measured) == 2,
-          "hybrid_take: a measured table");
+          "hybrid_take: the limit for this candidate count");
   }
   // The fast path takes Q8_0 and NVFP4 gate|up in whole blocks (K=256: 8 groups; 2304: 72 groups, a last round
   // of 8; 4352: 136; NVFP4's 16-value groups: 16, 144 and 272). Other block types stay on the GPU (covered by the

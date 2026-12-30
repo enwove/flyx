@@ -11,7 +11,6 @@
 #include <memory>
 
 #include <algorithm>
-#include <atomic>
 #include <cstdint>
 #include <string>
 #include <variant>
@@ -693,7 +692,7 @@ struct MoeBlock {
   // moe_layer) and on the GPU (resident or read from their mapped pages), never on the CPU.
   Adapters lora;
   // Paged Class 4 (expert_group) state, populated by paged::bind_paged_weights:
-  // when non-empty, moe_layer executes exclusively through paged_groups (no MappedExpertPair / prefill_ring_).
+  // When non-empty, moe_layer executes exclusively through paged_groups.
   std::vector<PagedExpertGroup> paged_groups;
   const uint8_t* const* paged_group_bases_dev = nullptr;  // device [n_groups] base ptrs (dev or host_read)
   const uint8_t* const* paged_group_hosts_dev = nullptr;  // device [n_groups] GPU-mapped host ptrs (for gather)
@@ -711,7 +710,7 @@ struct MoeBlock {
   // Whether a prompt pass on the decode layout reads every expert off the device through the group table: pinned
   // pages, or pageable groups the pass stages first, the routed ones (MoeRun::paged_experts), none on the CPU.
   bool paged_cold_pass_readable = false;
-  // Paged hybrid cold-expert state preserved from MappedExpertPair/HybridPool before legacy plane release.
+  // The paged experts the CPU can read and the decode plan's split.
   const uint8_t* paged_cpu_ok_dev = nullptr;       // device [n_experts] 0/1: off-GPU & pinned host_ptr readable by CPU
   flyx_cold_split paged_split{};
   bool paged_hybrid_down = false;

@@ -4845,9 +4845,8 @@ const MoeScratch* moe_pairs16_view(const MoeBlock& f, const MoeScratch* msc, boo
 
 // The hybrid cold experts (weight-offload.md): a round on a sequence's own stream whose layer has the CPU kernel for
 // its gate|up type hands some of its host experts' gate|up to the CPU, and its 8-bit inputs are staged (by the norm,
-// or here) before they go.  A round none of whose visits would give the CPU any (the layer's table for its rows, up to
-// a host expert for every pair), or whose visits are expected to save less than its kernels cost (the placement's
-// look at the layer's routes, hybrid_pays_for), records none of it.
+// or here) before they go. The decode plan selects the layers, and the routed row counts determine how many
+// experts the CPU takes in each visit.
 // The round's own gate|up kernel is the one the CPU reproduces: 8-bit inputs on dp4a for the GGML block types and for
 // NVFP4 under the q8 rounds (moe_nvfp4_rounds=q8: FLYX_DT_GGML_NVFP4 to the CPU), and the bf16 rows' round
 // kernels (kColdBf16Rows) on the round's float32 inputs, with the scratch's grouping for a bank.
@@ -4875,8 +4874,8 @@ static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* ms
   if (!ps.round || !rv.b.hybrid_box) return false;
   if (ps.rows > kHybridMaxRows || ps.rows * f.top_k > kHybridPublishPairs || rv.L.st != ps.s->st) return false;
   if (!hybrid_kernel(ps, f, msc)) return false;
-  return !f.paged_groups.empty() && f.paged_any_cpu_compute && f.paged_hybrid_ready && !f.paged_all_resident &&
-         f.paged_group_experts > 0 && f.paged_group_hosts_dev && f.paged_cpu_ok_dev;
+  return cold_plan.hand_to_hybrid && !f.paged_groups.empty() && f.paged_any_cpu_compute && f.paged_hybrid_ready &&
+         !f.paged_all_resident && f.paged_group_experts > 0 && f.paged_group_hosts_dev && f.paged_cpu_ok_dev;
 }
 
 // Never of a layer with down biases: the CPU's down pairs and moe_sum_slots add none.
@@ -4907,15 +4906,10 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   a.rows = ps.rows;
   a.top_k = f.top_k;
   a.experts = f.n_experts;
-  const int cls = ps.rows >= kHybridTakeWideRows;
-  if (f.paged_cache_handed) {
-    a.cpu_ok = f.paged_cache_handed;
-    a.take = hybrid_share_take(1000);
-  } else {
-    a.cpu_ok = f.paged_cpu_ok_dev;
-    a.take = f.paged_hybrid_take[cls];
-    a.split = f.paged_split;
-  }
+  // The cache already priced its misses. Only a direct visit prices the routed experts here.
+  a.take = hybrid_share_take(1000);
+  a.cpu_ok = f.paged_cache_handed ? f.paged_cache_handed : f.paged_cpu_ok_dev;
+  if (!f.paged_cache_handed) a.split = f.paged_split;
   if (cold_split_f32_input(dtype)) {
     a.xf = x;
   } else {
@@ -5008,7 +5002,7 @@ static void hybrid_finish_planes(HybridFinish& a, int dtype, const HybridRows& r
 // writes the others'.
 static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x, bool fused,
                         bf16* act_bf16) {
-  // SwiGLU or SiTU alone: start_hybrid takes no layer of another activation (mapped_experts.cpp)
+  // Only SwiGLU and SiTU admit gate|up alone (cold_cpu_projection_fit).
   if (!moe_act_base(f.act)) throw std::logic_error("hybrid_land: an activation the hybrid's finish does not apply");
   const RowView& rv = ps.v;
   const ExpertMat& g = f.gate_up;
@@ -5907,8 +5901,7 @@ void MoeRun::paged_experts() {
   // row (batch_takes), have no Pass::batch: shares_round and batch_takes alone hold those.
   if (ps.batch && !f.paged_all_resident)
     throw std::logic_error("moe_layer: a shared round on expert groups off the device");
-  // Paged Class 4 (expert_group) execution path: sole path for paged MoE layers (no MappedExpertPair / prefill_ring_).
-  // The CPU's part of a round (hybrid_round) reads the same pinned host slabs, through HybridPool.
+  // HybridPool reads a layer's cold experts directly from pinned host slabs.
   if (f.paged_any_pageable_cold && !f.paged_all_resident) {
     // The decode layout's group tables hold a placeholder for a group kept in pageable memory: a round, and a prompt
     // pass on that layout (seq_limits' bound_rows), stage the groups their rows route to and point the table at them

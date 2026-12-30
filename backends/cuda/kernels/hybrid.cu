@@ -51,9 +51,8 @@ __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPu
   };
   const int n = __syncthreads_count(t < M && candidate(t));
   if (t == 0) {
-    // Host memory only where the table hands the CPU some, so a visit the table keeps on the GPU crosses the link
-    // not at all (the whole share, 255: the table's take, at most the candidates).
-    int take = hybrid_effective_take(n, a.take, 255);
+    // Read the host ticket only if the visit has work for the CPU.
+    int take = min(n, hybrid_take(n, a.take));
     if (take > 0 && (a.box->ticket & ~kHybridRefused) != a.visit->gen) take = 0;
     s_take = take;
   }
@@ -236,11 +235,6 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
   visit->landed_late += late;
   visit->late_experts += late ? visit->jobs : 0;
   visit->waited_ns += waited;
-  // For the CPU's online take: this generation's wait, read as the next visit starts (its doorbell comes after); late,
-  // whatever the wait's bound: the CPU's take was too much.
-  box->waited_ns = late || waited > kHybridWaitedLate ? kHybridWaitedLate : uint32_t(waited);
-  __threadfence_system();
-  box->waited_gen = gen;
 }
 }  // namespace
 

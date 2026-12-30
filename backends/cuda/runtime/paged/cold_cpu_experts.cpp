@@ -346,9 +346,7 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
     any_down = false;
     std::fill(layer_down.begin(), layer_down.end(), uint8_t(0));
   }
-  // Deterministic paged CPU cold-expert execution: never run timing-dependent HybridPool::tune() (which varies
-  // CPU/GPU split by wall-clock race and violates Gate 4 determinism across runs and batch widths). Pass share=nullptr
-  // so the fixed take is the cap. The routed policy can reduce it using this visit's actual row counts.
+  // Both row classes can hand over whole experts where the layer has a matching down projection.
   if (any_down) {
     pool->set_mode(1, true);
     pool->set_mode(kHybridTakeWideRows, true);

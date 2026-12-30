@@ -365,9 +365,9 @@ struct BackendOptions {
   int expert_cpu_spin_us = 2000;
   // Dense Q4_K MLP CPU offload (-1: auto via planner when Gate 4 bit-exact, 0: off, 1: force CPU for overflow MLPs).
   int dense_cpu = -1;
-  // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
-  // off, 1 gate|up, 2 whole pairs).  threads: its workers (0: the cores but one; at most 64, and the dense CPU MLPs'
-  // too); wait_us: how long a round waits for them before computing those experts itself.
+  // Hybrid cold experts (weight-offload.md): 0 keeps computation on the GPU, 1 and 2 request CPU work.
+  // The execution plan selects the work to hand over. threads: workers shared with the dense CPU MLPs.
+  // wait_us: how long a round waits for them before computing those experts itself.
   int expert_hybrid = 0, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
   // The cold-expert path (runtime/offload/expert_path.h): 0 auto (the default: as expert_hybrid says), 1 mapped, 2
   // hybrid (mapped with part of gate|up on the CPU); the option's exact is 1 or 2 once parsed (parse_options: the

@@ -26,7 +26,6 @@ using interfaces::kHybridMaxJobs;  // experts one layer visit hands the CPU at m
 constexpr int kHybridMaxPairs = kHybridMaxJobs * kHybridMaxRows;
 constexpr int kHybridPublishPairs = 256;  // a round's pairs a publish takes: its block's threads
 constexpr uint32_t kHybridRefused = 0x80000000u;  // ticket: the CPU did not compute this generation
-constexpr uint32_t kHybridWaitedLate = 0xffffffffu;  // HybridMailbox::waited_ns of an answer late or refused
 // The generation after `gen`: 31 bits, from 1, past 0x7fffffff back to 1 (0: a new mailbox, nothing rung), so a
 // refused ticket (gen | kHybridRefused) never equals an answered one however long a sequence decodes.  Unmasked, the
 // 2^31st visit's generation was its own refusal: a refusal then read as an answer, landing the mailbox's old sums.
@@ -58,9 +57,6 @@ struct HybridMailbox {
   // Whole experts without a gate (1): N == I up columns, relu2 of act_limit (0: the plain square) in place of SiTU.
   int32_t gateless;
   float act_limit;
-  // The GPU's, once it has waited for a visit: its generation and how long it waited for the CPU's answer
-  // (0: the answer was there; kHybridWaitedLate: late or refused), for the CPU's online take (HybridPool::tune).
-  alignas(64) volatile uint32_t waited_gen, waited_ns;
   // Where the inputs and outputs start (bytes from the mailbox) and the outputs' row length in floats, fixed when the
   // mailbox is made for the widest layer it serves.
   uint32_t x_at, dx_at, ds_at, out_at, ld_out, rows, K_max, N_max;
@@ -72,25 +68,15 @@ struct HybridMailbox {
   FLYX_HYBRID_HD float* out() const { return reinterpret_cast<float*>(x() - x_at + out_at); }  // [pairs][ld_out]
 };
 
-// How many of a visit's candidate experts the CPU takes, by their count n (at most kHybridTakeEntries - 1 counted):
-// measured at load for the layer and the round's rows (the visit times with and without handing k of them over,
-// mapped_experts.cpp), or a share of them (option expert_hybrid_share).  At most kHybridMaxJobs.
+// The CPU's limit by candidate count, before pricing the routed rows. The last entry covers larger counts.
 constexpr int kHybridTakeEntries = 129;
-constexpr int kHybridTakeWideRows = 4;  // rounds of this many rows or more: a layer's second table
+constexpr int kHybridTakeWideRows = 4;  // first row count in the workers' wide class
 struct HybridTake {
   uint8_t k[kHybridTakeEntries] = {};
 };
 FLYX_HYBRID_HD inline int hybrid_take(int n, const HybridTake& t) {
   const int k = t.k[n < 0 ? 0 : n < kHybridTakeEntries ? n : kHybridTakeEntries - 1];
   return k < kHybridMaxJobs ? k : kHybridMaxJobs;
-}
-FLYX_HYBRID_HD inline int hybrid_effective_take(int candidates, const HybridTake& t, uint8_t share) {
-  if (candidates <= 0 || share == 0) return 0;
-  const int table_take = hybrid_take(candidates, t);
-  if (table_take <= 0) return 0;
-  const int part = (candidates * int(share) + 128) >> 8;
-  const int take = part < table_take ? part : table_take;
-  return take <= 0 ? 0 : take < candidates ? (take < kHybridMaxJobs ? take : kHybridMaxJobs) : candidates;
 }
 // share_milli thousandths of n, rounded.
 inline HybridTake hybrid_share_take(int share_milli) {
@@ -101,6 +87,7 @@ inline HybridTake hybrid_share_take(int share_milli) {
   }
   return t;
 }
+
 // Rows held as bfloat16 in the block-type fields here (HybridMailbox::dtype, up_dtype, down_dtype, HybridPublish's):
 // a number of its own, for 0 is none there and FLYX_DT_BF16 is 0.  No flyx_dtype has it.
 constexpr int kColdBf16Rows = 64;
