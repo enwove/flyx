@@ -1,10 +1,8 @@
 # Benchmarks
 
-Each cell shows **time to first token (TTFT)** and **decode speed** for a 256K coding prompt.
-Bold marks the shortest request time, including ties within measurement noise.
+Each cell shows **time to first token (TTFT)** and **output speed** for a 256K coding prompt.
+Bold marks the shortest median end-to-end time (E2E), including ties within 1% when run ranges overlap.
 A dash means the engine was unsupported or the workload did not fit.
-
-The [Nano](#6-mistral-5-nano) RTX 4090 row uses the shared HTTP client. Other rows use the original timers.
 
 <details>
 <summary>Shared client commands</summary>
@@ -26,10 +24,10 @@ flyx bench --url http://127.0.0.1:8081 --api basalt --prompts ids.jsonl -n 512 -
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | **44 s, 248 tok/s** | **44 s, 248 tok/s** | 134 s, 38 tok/s | 114 s, 63 tok/s | 50 s, 185 tok/s |
-| RTX 4090 (24 GB) | **125 s, 102 tok/s** | **125 s, 102 tok/s** | 182 s, 60 tok/s | - | - |
-| RTX 3090 (24 GB) | **381 s, 58 tok/s** | **381 s, 58 tok/s** | 380 s, 16 tok/s | - | - |
-| RTX 5080 (16 GB) | 145 s, 37 tok/s | **140 s, 115 tok/s** | 316 s, 22 tok/s | - | - |
+| RTX 5090 (32 GB) | **43.66 s, 234.49 tok/s** | **43.75 s, 232.15 tok/s** | 131.65 s, 38.56 tok/s | 112.54 s, 62.99 tok/s | 49.40 s, 225.87 tok/s |
+| RTX 4090 (24 GB) | **123.57 s, 101.30 tok/s** | **123.95 s, 101.49 tok/s** | 181.31 s, 61.33 tok/s | - | - |
+| RTX 3090 (24 GB) | **356.15 s, 62.13 tok/s** | **356.33 s, 62.01 tok/s** | 376.63 s, 15.81 tok/s | - | - |
+| RTX 5080 (16 GB) | 143.29 s, 31.23 tok/s | **151.17 s, 127.86 tok/s** | 354.80 s, 10.12 tok/s | - | - |
 
 <details>
 <summary>flyx, llama.cpp, SGLang and Basalt server commands</summary>
@@ -49,7 +47,7 @@ flyx serve Qwen3.8-27B-UD-IQ3_XXS.gguf \
   --ctx 262144 --auto default --sessions 1 --no-vision --port 8080 --ui none --no-monitor
 
 # llama.cpp, RTX 5090
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 15 -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 28 -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
   -ctk q8_0 -ctv q8_0 -ub 2048
 
 # llama.cpp, RTX 4090
@@ -58,11 +56,11 @@ llama-server --port 8082 -c 262144 -np 1 -fa on -t 11 -m Qwen3.8-27B-UD-Q4_K_XL.
   -md Qwen3.8-27B-DFlash2-Q4_K_M.gguf -ctkd q4_0 -ctvd q4_0 --spec-type draft-dflash2 --spec-draft-n-max 7
 
 # llama.cpp, RTX 3090
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 32 -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 6 -m Qwen3.8-27B-UD-Q4_K_XL.gguf \
   -ctk q4_0 -ctv q4_0 -ub 2048 --fit off
 
 # llama.cpp, RTX 5080
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 24 -m Qwen3.8-27B-UD-IQ3_XXS.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 14 -m Qwen3.8-27B-UD-IQ3_XXS.gguf \
   -ctk q4_0 -ctv q4_0 -fitt 256 -ctkd q4_0 -ctvd q4_0 --spec-type draft-mtp --spec-draft-n-max 4
 
 # SGLang, RTX 5090
@@ -83,12 +81,10 @@ python3 bench/ab/basalt_server.py -- basalt --model Qwen3.8-27B-QUASAR-NVFP4.bas
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | **8 s, 731 tok/s** | **8 s, 731 tok/s** | 38 s, 153 tok/s | 13 s, 431 tok/s | 8 s, 860 tok/s |
-| RTX 4090 (24 GB) | **21 s, 402 tok/s** | **21 s, 402 tok/s** | 65 s, 99 tok/s | - | - |
-| RTX 3090 (24 GB) | **44 s, 260 tok/s** | **44 s, 260 tok/s** | 90 s, 82 tok/s | - | - |
-| RTX 5080 (16 GB) | **23 s, 320 tok/s** | **23 s, 320 tok/s** | 63 s, 92 tok/s | - | **22 s, 204 tok/s** |
-
-On the RTX 5080, flyx ran with 14 CPUs and Basalt with 24.
+| RTX 5090 (32 GB) | **7.50 s, 685.17 tok/s** | **7.48 s, 683.96 tok/s** | 25.15 s, 160.82 tok/s | 13.63 s, 412.68 tok/s | 7.96 s, 870.27 tok/s |
+| RTX 4090 (24 GB) | **22.33 s, 212.66 tok/s** | 23.65 s, 227.82 tok/s | 62.79 s, 101.53 tok/s | - | - |
+| RTX 3090 (24 GB) | 40.01 s, 182.66 tok/s | **39.74 s, 244.97 tok/s** | 79.36 s, 85.39 tok/s | - | - |
+| RTX 5080 (16 GB) | 25.94 s, 158.07 tok/s | **23.52 s, 163.66 tok/s** | 71.68 s, 88.78 tok/s | - | **22.62 s, 121.62 tok/s** |
 
 <details>
 <summary>flyx, llama.cpp, SGLang and Basalt server commands</summary>
@@ -112,7 +108,7 @@ flyx serve Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf \
   --ctx 262144 --auto default --sessions 1 --no-vision --port 8080 --ui none --no-monitor
 
 # llama.cpp, RTX 5090
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 15 -m Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 28 -m Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   -ctk q8_0 -ctv q8_0 -ub 2048 --fit off
 
 # llama.cpp, RTX 4090
@@ -120,11 +116,11 @@ llama-server --port 8082 -c 262144 -np 1 -fa on -t 11 -m Qwen4-35B-A3B-UD-Q4_K_X
   -ctk q8_0 -ctv q8_0 --moe-cache-fit
 
 # llama.cpp, RTX 3090
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 32 -m Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 6 -m Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
   -ctk q8_0 -ctv q8_0 --moe-cache-fit
 
 # llama.cpp, RTX 5080
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 24 -m Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 14 -m Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf \
   -ctk q8_0 -ctv q8_0 --moe-cache-fit
 
 # SGLang, RTX 5090
@@ -152,10 +148,10 @@ python3 bench/ab/basalt_server.py -- basalt --model Qwen4-35B-A3B-STQ-3.000bpw-1
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | 32 s, 256 tok/s | **23 s, 256 tok/s** | 208 s, 102 tok/s | 41 s, 96 tok/s | 32 s, 256 tok/s |
-| RTX 4090 (24 GB) | 59 s, 131 tok/s | **46 s, 139 tok/s** | 229 s, 64 tok/s | - | - |
-| RTX 3090 (24 GB) | **130 s, 69 tok/s** | **130 s, 69 tok/s** | 394 s, 42 tok/s | - | - |
-| RTX 5080 (16 GB) | 64 s, 85 tok/s | **44 s, 81 tok/s** | 293 s, 51 tok/s | - | 61 s, 68 tok/s |
+| RTX 5090 (32 GB) | 30.29 s, 193.92 tok/s | **20.99 s, 214.88 tok/s** | 161.58 s, 112.15 tok/s | 41.17 s, 95.61 tok/s | 32.35 s, 268.12 tok/s |
+| RTX 4090 (24 GB) | 57.10 s, 118.86 tok/s | **44.18 s, 111.23 tok/s** | 232.40 s, 65.40 tok/s | - | - |
+| RTX 3090 (24 GB) | **117.60 s, 62.51 tok/s** | **117.59 s, 62.90 tok/s** | 310.02 s, 43.86 tok/s | - | - |
+| RTX 5080 (16 GB) | 63.37 s, 77.91 tok/s | **44.35 s, 79.07 tok/s** | 357.54 s, 46.42 tok/s | - | 69.24 s, 63.87 tok/s |
 
 <details>
 <summary>flyx, llama.cpp, SGLang and Basalt server commands</summary>
@@ -172,7 +168,7 @@ flyx serve Inkling-2-Mini-UD-IQ3_XXS.gguf \
   --ctx 262144 --auto default --sessions 1 --no-vision --port 8080 --ui none --no-monitor
 
 # llama.cpp, RTX 5090
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 15 -m Inkling-2-Mini-UD-Q4_K_XL.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 28 -m Inkling-2-Mini-UD-Q4_K_XL.gguf \
   -ctk q8_0 -ctv q8_0 --moe-cache-fit \
   -md dspark-Inkling-2-Mini-Q8_0.gguf -ctkd q8_0 -ctvd q8_0 --spec-type draft-dspark --spec-draft-n-max 3
 
@@ -181,11 +177,11 @@ llama-server --port 8082 -c 262144 -np 1 -fa on -t 11 -m Inkling-2-Mini-UD-Q4_K_
   -ctk q8_0 -ctv q8_0 --fit off
 
 # llama.cpp, RTX 3090
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 32 -m Inkling-2-Mini-UD-Q4_K_XL.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 6 -m Inkling-2-Mini-UD-Q4_K_XL.gguf \
   -ctk q8_0 -ctv q8_0 --moe-cache-fit
 
 # llama.cpp, RTX 5080
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 24 -m Inkling-2-Mini-UD-IQ3_XXS.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 14 -m Inkling-2-Mini-UD-IQ3_XXS.gguf \
   -ctk q8_0 -ctv q8_0 --moe-cache-fit
 
 # SGLang, RTX 5090
@@ -211,10 +207,10 @@ python3 bench/ab/basalt_server.py -- basalt --model Inkling-2-Mini-NVFP4-MX8.bas
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | **43 s, 292 tok/s** | **43 s, 292 tok/s** | 63 s, 68 tok/s | 63 s, 107 tok/s | 59 s, 230 tok/s |
-| RTX 4090 (24 GB) | **58 s, 185 tok/s** | **58 s, 185 tok/s** | 68 s, 61 tok/s | 90 s, 105 tok/s | - |
-| RTX 3090 (24 GB) | **142 s, 138 tok/s** | **142 s, 138 tok/s** | 145 s, 50 tok/s | 366 s, 34 tok/s | - |
-| RTX 5080 (16 GB) | **83 s, 173 tok/s** | **83 s, 173 tok/s** | 142 s, 56 tok/s | - | 109 s, 137 tok/s |
+| RTX 5090 (32 GB) | **41.56 s, 256.31 tok/s** | **41.62 s, 254.20 tok/s** | 60.67 s, 78.37 tok/s | 62.43 s, 115.56 tok/s | 59.17 s, 257.66 tok/s |
+| RTX 4090 (24 GB) | **57.41 s, 179.30 tok/s** | **57.46 s, 180.32 tok/s** | 67.40 s, 57.94 tok/s | 88.45 s, 104.50 tok/s | - |
+| RTX 3090 (24 GB) | **133.25 s, 140.30 tok/s** | **133.16 s, 140.69 tok/s** | 142.87 s, 53.41 tok/s | 365.80 s, 33.80 tok/s | - |
+| RTX 5080 (16 GB) | **82.00 s, 162.11 tok/s** | 82.00 s, 155.85 tok/s | 153.42 s, 52.24 tok/s | - | 121.34 s, 138.06 tok/s |
 
 <details>
 <summary>flyx, llama.cpp, SGLang and Basalt server commands</summary>
@@ -231,7 +227,7 @@ flyx serve gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf \
   --ctx 262144 --auto default --sessions 1 --no-vision --port 8080 --ui none --no-monitor
 
 # llama.cpp, RTX 5090
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 15 -m gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 28 -m gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf \
   -ctk q8_0 -ctv q8_0 -b 4096 -ub 4096 --fit off \
   -md mtp-gemma-4-26B-A4B-it-Q8_0.gguf -ctkd q8_0 -ctvd q8_0 --spec-type draft-mtp --spec-draft-n-max 4
 
@@ -241,12 +237,12 @@ llama-server --port 8082 -c 262144 -np 1 -fa on -t 11 -m gemma-4-26B-A4B-it-UD-Q
   -md mtp-gemma-4-26B-A4B-it-Q8_0.gguf -ctkd q8_0 -ctvd q8_0 --spec-type draft-mtp --spec-draft-n-max 4
 
 # llama.cpp, RTX 3090
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 32 -m gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 6 -m gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf \
   -ctk q8_0 -ctv q8_0 -b 4096 -ub 4096 --fit off \
   -md mtp-gemma-4-26B-A4B-it-Q8_0.gguf -ctkd q8_0 -ctvd q8_0 --spec-type draft-mtp --spec-draft-n-max 4
 
 # llama.cpp, RTX 5080
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 24 -m gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 14 -m gemma-4-26B-A4B-it-UD-IQ3_XXS.gguf \
   -ctk q8_0 -ctv q8_0 --moe-cache-fit \
   -md mtp-gemma-4-26B-A4B-it-Q8_0.gguf -ctkd q8_0 -ctvd q8_0 --spec-type draft-mtp --spec-draft-n-max 4
 
@@ -290,10 +286,10 @@ python3 bench/ab/basalt_server.py -- basalt --model Gemma-4-26B-A4B-it-NVFP4-F8.
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | 47 s, 201 tok/s | **38 s, 213 tok/s** | 66 s, 68 tok/s | 102 s, 202 tok/s | 47 s, 220 tok/s |
-| RTX 4090 (24 GB) | 110 s, 136 tok/s | **95 s, 121 tok/s** | 115 s, 116 tok/s | 134 s, 39 tok/s | - |
-| RTX 3090 (24 GB) | 270 s, 76 tok/s | 270 s, 76 tok/s | **249 s, 39 tok/s** | 326 s, 38 tok/s | - |
-| RTX 5080 (16 GB) | 137 s, 83 tok/s | 120 s, 87 tok/s | 192 s, 35 tok/s | - | **115 s, 133 tok/s** |
+| RTX 5090 (32 GB) | 46.37 s, 193.88 tok/s | **36.17 s, 179.62 tok/s** | 63.72 s, 70.88 tok/s | 101.46 s, 209.98 tok/s | 46.69 s, 206.57 tok/s |
+| RTX 4090 (24 GB) | 111.46 s, 126.65 tok/s | **94.63 s, 114.45 tok/s** | 114.87 s, 106.30 tok/s | 133.03 s, 39.00 tok/s | - |
+| RTX 3090 (24 GB) | **242.71 s, 73.35 tok/s** | **242.72 s, 73.71 tok/s** | 246.17 s, 39.11 tok/s | 307.72 s, 39.20 tok/s | - |
+| RTX 5080 (16 GB) | 135.13 s, 57.85 tok/s | 117.86 s, 65.09 tok/s | 206.21 s, 17.43 tok/s | - | **116.46 s, 122.54 tok/s** |
 
 <details>
 <summary>flyx, llama.cpp, SGLang and Basalt server commands</summary>
@@ -315,7 +311,7 @@ flyx serve Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
   --ctx 262144 --auto default --sessions 1 --no-vision --port 8080 --ui none --no-monitor
 
 # llama.cpp, RTX 5090
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 15 -m Muse-Glimmer-1.5-30B-NVFP4.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 28 -m Muse-Glimmer-1.5-30B-NVFP4.gguf \
   -ub 2048 --fit off
 
 # llama.cpp, RTX 4090
@@ -324,11 +320,11 @@ llama-server --port 8082 -c 262144 -np 1 -fa on -t 11 -m Muse-Glimmer-1.5-30B-IN
   -md dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --spec-type draft-dflash2 --spec-draft-n-max 7
 
 # llama.cpp, RTX 3090
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 32 -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 6 -m Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
   -ub 2048 --fit off
 
 # llama.cpp, RTX 5080
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 24 -m Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 14 -m Muse-Glimmer-1.5-30B-UD-IQ3_XXS.gguf \
   -ctk q4_0 -ctv q4_0 \
   -md dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf -ctkd q4_0 -ctvd q4_0 --spec-type draft-dflash2 --spec-draft-n-max 7
 
@@ -376,12 +372,12 @@ needs 44.6 GiB for the routed experts alone.
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | 23.56 s, 198.97 tok/s | 13.55 s, 217.42 tok/s | 158 s, 86 tok/s | - | **12.54 s, 268.95 tok/s** |
+| RTX 5090 (32 GB) | 25.11 s, 228.38 tok/s | 13.00 s, 235.81 tok/s | 111.71 s, 104.43 tok/s | - | **12.32 s, 472.79 tok/s** |
 | RTX 4090 (24 GB) | 39.37 s, 112.54 tok/s | **24.75 s, 119.06 tok/s** | 189.77 s, 52.93 tok/s | - | - |
-| RTX 5080 (16 GB)¹ | 43.74 s, 55.27 tok/s | **25.66 s, 63.04 tok/s** | 338 s, 36 tok/s | - | 50.62 s, 35.91 tok/s |
+| RTX 5080 (16 GB) | 49.28 s, 46.05 tok/s | - | - | - | 75.78 s, 20.98 tok/s |
 
-¹ On the RTX 5080, flyx needed a [test build with a RAM allowance](../bench/prompts/256k.md) and Basalt read experts from disk.
-llama.cpp ran on a different host.
+RTX 5080 results are unranked. Under the [host memory limit](../bench/prompts/256k.md), flyx aggressive could not reload the model and llama.cpp ran out of host memory.
+Basalt read experts from disk.
 
 <details>
 <summary>flyx, llama.cpp and Basalt server commands</summary>
@@ -393,7 +389,7 @@ flyx serve NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --ctx 262144 --auto default --sessions 1 --no-vision --port 8080 --ui none --no-monitor
 
 # llama.cpp, RTX 5090
-llama-server --port 8082 -c 262144 -np 1 -fa on -t 13 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+llama-server --port 8082 -c 262144 -np 1 -fa on -t 28 -m NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
   --moe-cache-fit
 
 # llama.cpp, RTX 4090, RTX 5080
@@ -409,7 +405,7 @@ python3 bench/ab/basalt_server.py -- basalt --model Mistral-5-Nano-Preview-MXFP4
 
 ## How these were measured
 
-HTTP runs rank by median end-to-end time (E2E), including stream completion.
-Output rate is `511 / (E2E - TTFT)` with times in seconds.
-[Other rows](https://github.com/enwove/flyx/blob/d11b2959b786746937c0f16e7af496ad08dcb2e8/docs/benchmarks.md)
-estimate time as `TTFT + 512 / (tok/s)`. Their flyx decode time excludes the layout switch after the first token.
+Each server ran on the same host as `flyx bench --url`, one at a time. After one warm-up, we took the median of
+three requests with identical prompt IDs, zero prefix reuse and 512 output tokens. Output speed is
+`511 / (E2E − TTFT)` with times in seconds. It includes layout switches and stream completion.
+[Hardware, builds and model files](../bench/prompts/256k.md) differ across setups.
