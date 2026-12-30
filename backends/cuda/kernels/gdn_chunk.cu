@@ -938,7 +938,8 @@ __global__ void __launch_bounds__(32 * kAllWarps, STAGES == kDeepStages ? 1 : 2)
       }
       int t0, token0;
       out_rows(r0, t0, token0);
-      for (int idx = tid; idx < kOutMost * kDK / 8; idx += NT) {
+      // ldmatrix reads the whole tile, including rows with no output in this chunk.
+      for (int idx = tid; idx < kOutRows * kDK / 8; idx += NT) {
         const int i = idx / (kDK / 8), e = (idx % (kDK / 8)) * 8, r = token0 + i;
         const bool in = t0 + U * i < kChunk && r >= 0 && r < tokens;
         cp_async16(&sg.q.v[i][sg.q.sw(i, e)], qsrc + (in ? (size_t(r) * d.nk + kh) * kDK + e : 0), in);
