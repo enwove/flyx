@@ -1152,6 +1152,7 @@ struct Residency {
   Json rules = Json::array();
   int group = 8;
   bool few = false;
+  bool per_group = false;  // the passes run a bank at a time without the experts' group table
 };
 
 // A prompt and its passes: `rows` each, run whole, or layer by layer in sub-batches of `sub_rows`.
@@ -1369,6 +1370,7 @@ void test_offload(const FileSet& set) {
   const Json head = {{"kind", "head_weights"}, {"keep", "streamed"}};
   const Residency placements[] = {
       {"resident", ""},
+      {"resident, moe_tables=0", "moe_tables=0", Json::array(), 8, false, true},
       {"resident, the dense and head weights streamed", "", Json::array({dense, head})},
       {"mapped", "expert_path=mapped", Json::array({host})},
       {"mapped but for a group a layer, the dense weights streamed", "expert_path=mapped",
@@ -1376,8 +1378,8 @@ void test_offload(const FileSet& set) {
       {"paged", "", Json::array({streamed})},
       {"paged but for a group a layer", "", Json::array({streamed, one})},
       {"paged, fusion=0", "fusion=0", Json::array({streamed})},
-      {"paged, moe_tables=0", "moe_tables=0", Json::array({streamed})},
-      {"paged, a layer's last group smaller (no group table)", "", Json::array({streamed}), 5},
+      {"paged, moe_tables=0", "moe_tables=0", Json::array({streamed}), 8, false, true},
+      {"paged, a layer's last group smaller (no group table)", "", Json::array({streamed}), 5, false, true},
       {"paged from pageable memory", "pinned_host_mb=0", Json::array({pageable})},
       {"mapped, an expert an object, a few in rounds (the decode expert cache)", "expert_path=mapped",
        Json::array({host}), 1, true},
@@ -1398,9 +1400,15 @@ void test_offload(const FileSet& set) {
   for (const Passes& passes : {Passes{64, 32}, Passes{320, 320, 160}}) {
     std::vector<int32_t> prompt;
     for (size_t i = 0; i < size_t(passes.prompt); ++i) prompt.push_back(start[i % start.size()]);
-    Placed want;
+    Placed resident, bank_resident;
     std::vector<int32_t> greedy, sampled;
     for (const Residency& r : placements) {
+      // The F32 sets store the experts in bf16. A bank keeps its inputs in float32, while
+      // a pass through the table rounds them to bf16 (moe_bf16_pass). Match arithmetic
+      // across placements. MXFP4 always has the same reference, with or without a table.
+      const bool bank_inputs = r.per_group && set.name == "F32";
+      if (r.rules.empty() && r.per_group && !bank_inputs) continue;
+      Placed& want = bank_inputs ? bank_resident : resident;
       const std::string what = set.label() + ", " + (passes.sub_rows ? "layer by layer, " : "") + "experts " + r.name;
       const bool from_pageable = r.options.find("pinned_host_mb") != std::string::npos;
       const bool split = r.options.find("expert_hybrid=1") != std::string::npos;
@@ -1421,14 +1429,17 @@ void test_offload(const FileSet& set) {
         auto e = load(set, o);
         check(mtp_round(e.get()) != nullptr, what + ": the MTP's rounds");
         const auto g = fresh(e.get(), prompt, 24).tokens, p = fresh(e.get(), prompt, 24, sampling).tokens;
-        if (r.rules.empty()) {
-          want = placed(e.get(), prompt, passes, kRoomy, what);
+        if (r.rules.empty() && !r.per_group) {
           greedy = g;
           sampled = p;
+        } else {
+          check(g == greedy && p == sampled, what + ": the resident experts' greedy and sampled tokens");
+        }
+        if (r.rules.empty()) {
+          want = placed(e.get(), prompt, passes, kRoomy, what);
           check(want.cold_in_passes == 0 && want.cold_in_rounds == 0, what + ": every expert on the device");
           continue;
         }
-        check(g == greedy && p == sampled, what + ": the resident experts' greedy and sampled tokens");
         const bool experts_off = cold_layers_asked(r.rules);
         std::string homes;
         for (const uint64_t from : {kRoomy, want.held / 2, kGranule}) {
