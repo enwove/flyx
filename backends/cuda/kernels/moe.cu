@@ -3836,11 +3836,11 @@ void gather_plan(const int* ids, int pairs, const uint8_t* resident, int split, 
 }
 
 // pass_gather_plan's block: the experts' marks in shared memory (1 where a pair routes to it and it is off the device),
-// then each thread's run of experts ranked by a block scan, then every pair's gathered id.
+// then each thread's run of experts ranked by a block scan, then every pair's gathered id (s_rank: -1 for no copy).
 constexpr int kPassGatherThreads = 1024;
 __global__ void __launch_bounds__(kPassGatherThreads)
-    k_pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int* out_ids, int* order,
-                       int* count) {
+    k_pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int copies, int* out_ids,
+                       int* order, int* count) {
   extern __shared__ int s_rank[];  // [experts]
   __shared__ int s_warp[kPassGatherThreads / 32];
   for (int e = threadIdx.x; e < experts; e += blockDim.x) s_rank[e] = 0;
@@ -3875,11 +3875,11 @@ __global__ void __launch_bounds__(kPassGatherThreads)
   __syncthreads();
   int rank = incl - mine + (warp ? s_warp[warp - 1] : 0);
   for (int e = lo; e < hi; ++e) {
-    const int takes = s_rank[e];
+    const bool takes = s_rank[e] && rank < copies;
     s_rank[e] = takes ? rank : -1;
     if (takes) order[rank++] = e;
   }
-  if (threadIdx.x == blockDim.x - 1) *count = rank;
+  if (threadIdx.x == blockDim.x - 1) *count = min(rank, copies);
   __syncthreads();
   for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
     const int id = ids[p];
@@ -3887,12 +3887,13 @@ __global__ void __launch_bounds__(kPassGatherThreads)
   }
 }
 
-void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int* out_ids, int* order,
-                      int* count, cudaStream_t st) {
-  if (pairs < 1 || experts < 1 || experts > kPassGatherExperts || !resident || !out_ids || !order || !count)
-    throw std::logic_error("pass_gather_plan: invalid pairs, experts or buffers");
+void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int copies, int* out_ids,
+                      int* order, int* count, cudaStream_t st) {
+  if (pairs < 1 || experts < 1 || experts > kPassGatherExperts || copies < 0 || !resident || !out_ids || !order ||
+      !count)
+    throw std::logic_error("pass_gather_plan: invalid pairs, experts, copies or buffers");
   k_pass_gather_plan<<<1, kPassGatherThreads, size_t(experts) * sizeof(int), st>>>(ids, pairs, resident, experts,
-                                                                                   out_ids, order, count);
+                                                                                   copies, out_ids, order, count);
 }
 
 // Expert e (numbered across every group) of the plane this block's blockIdx.x falls in, copied to that plane's target

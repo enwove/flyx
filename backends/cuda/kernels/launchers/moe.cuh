@@ -482,12 +482,12 @@ void gather_plan(const int* ids, int pairs, const uint8_t* resident, int split, 
                  int* copy_slot, cudaStream_t st);
 // A prompt pass's plan for copying the experts it routes to that are off the device (regions/paged_pass_gather.h,
 // pass_gather_copy).  ids: the pass's `pairs` routed experts of `experts`; an expert that resident[] marks absent and
-// some pair routes to is a copy, ranked in expert order: order[rank] = expert, *count = the copies, and each of its
-// pairs' gathered id (out_ids) is experts + rank.  Every other pair's out_id is its id (a router's invalid one too).
-// One block; experts at most kPassGatherExperts.
+// some pair routes to is a copy, the first `copies` of them in expert order: order[rank] = expert, *count = the copies,
+// and each of its pairs' gathered id (out_ids) is experts + rank.  Every other pair's out_id is its id (an expert's
+// past the copies, a router's invalid one).  One block; experts at most kPassGatherExperts.
 constexpr int kPassGatherExperts = 8192;
-void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int* out_ids, int* order,
-                      int* count, cudaStream_t st);
+void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int copies, int* out_ids,
+                      int* order, int* count, cudaStream_t st);
 
 // ---- hybrid cold experts (hybrid.cu, weight-offload.md) ----------------------------------------------------------
 // A round of up to kHybridMaxRows rows hands the gate|up of some of its host-resident experts to the CPU through a

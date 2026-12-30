@@ -30,7 +30,8 @@ namespace flyx::cuda {
 
 // A layer as its paged groups hold it (paged::paged_gather_layer), with the experts the bound layout leaves off the
 // device.  A pass reads each of those from its pinned host pages through the group table (layer.group_bases), and
-// copies them from there.
+// copies them from there.  More may be off it by now, where the layer shares an expert cache with others: a pass copies
+// no more than cold_experts and reads the rest in place.
 struct PassGatherLayer {
   PagedGatherLayer layer;
   int cold_experts = 0;
@@ -162,7 +163,7 @@ inline bool run_paged_pass_gather(const PassGatherLayer& pl, const PassGatherSli
   const PagedGatherLayer& l = pl.layer;
   const int H = l.hidden, I = l.inter, E = l.n_experts, K = l.top_k, R = r.rows, M = R * K;
   const int S = pass_gather_slots(pl, M, r.ring_bytes);
-  const int most = std::min({pl.cold_experts, E, M});  // the copies a slice can ask for
+  const int most = std::min({pl.cold_experts, E, M});  // the copies a slice makes, at most
   const cudaStream_t st = r.L.st;
   StageLane& lane = *r.lane;
   const bool read_count = r.count_host && r.counted && (most + S - 1) / S > 1;
@@ -181,7 +182,7 @@ inline bool run_paged_pass_gather(const PassGatherLayer& pl, const PassGatherSli
   at += checkpoint_align(size_mul(sizeof(int), size_t(M)));
   const size_t half_bytes = (r.ring_bytes - pass_gather_header_bytes(E, M)) / 2;
   uint8_t* half[2] = {at, at + half_bytes};
-  pass_gather_plan(r.ids, M, l.resident, E, gids, order, count, st);
+  pass_gather_plan(r.ids, M, l.resident, E, most, gids, order, count, st);
   lane.fork(st);
   if (read_count) {
     check(cudaMemcpyAsync(r.count_host, count, sizeof(int), cudaMemcpyDeviceToHost, st), "count");
