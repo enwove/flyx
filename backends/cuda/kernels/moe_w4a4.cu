@@ -16,6 +16,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/mbarrier.cuh"
+#include "backends/cuda/kernels/expert_base.cuh"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/launchers/moe.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -313,7 +314,7 @@ __global__ void __launch_bounds__(kThreads, 1)
           if constexpr (GROUPED) {
             const int grp = tk.expert / gt.group_experts;
             we = tk.expert - grp * gt.group_experts;
-            const uint8_t* base = gt.group_base[grp];
+            const uint8_t* base = expert_group_base(gt, grp);
             pQ = base + gt.data_off;
             pS = base + gt.scales_off;
             mt.rs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off)[we] : 1.f;
@@ -326,7 +327,7 @@ __global__ void __launch_bounds__(kThreads, 1)
           mt.q_up = pQ + eq;
           mt.s_up = pS + es;
           if constexpr (SEP_UP) {
-            const uint8_t* base_up = gt_up.group_base[tk.expert / gt.group_experts];
+            const uint8_t* base_up = expert_group_base(gt_up, tk.expert / gt.group_experts);
             mt.q_up = base_up + gt_up.data_off + eq;
             mt.s_up = base_up + gt_up.scales_off + es;
             mt.rs_up = gt_up.has_rs ? reinterpret_cast<const float*>(base_up + gt_up.rs_off)[we] : 1.f;

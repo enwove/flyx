@@ -60,7 +60,7 @@ static void bind_stayed_weights(flyx_bmodel* m, PagedWeightsState& st) {
   if (st.from_test) return;
   m->pinned_weight_bytes.store(rt.objects().weight_pinned_host_bytes(), std::memory_order_relaxed);
   m->paged_any_pageable_decode = false;
-  m->paged_pageable_pass_unread = false;
+  m->paged_pass_unread = false;
   plan_decode_dense_ring(m, st);
   st.pageable_stage_planned = 0;
   hold_pageable_stage(m, st, 0);
@@ -95,11 +95,9 @@ static void finish_tail_preload(PagedRuntime& rt, PagedWeightsState& st) {
   rt.lanes().order_after_background(FenceStream::kH2DCritical);
   st.tail_schedule.clear();
   st.tail_cursor = 0;
-  st.tail_pinned_tids.clear();
   if (err) std::rethrow_exception(err);
   for (const RestoreDone& done : completed) {
-    if (done.pool_offset != ObjectRecord::kNoPoolOffset)
-      rt.mark_pool_contents_valid(done.tid, done.pool_offset, done.bytes);
+    rt.mark_pool_contents_valid(done.tid, done.pool_offset, done.bytes);
     st.resident_populated[done.tid] = done.bytes;
   }
 }
@@ -312,7 +310,7 @@ void publish_facts(WeightPublish& pub, const ColdExperts& cold) {
   if (st.from_test) return;
   m->pinned_weight_bytes.store(pub.tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   m->paged_any_pageable_decode = pub.decode() && cold.any_pageable;
-  m->paged_pageable_pass_unread = pub.decode() && cold.pass_unread;
+  m->paged_pass_unread = pub.decode() && cold.pass_unread;
   plan_decode_dense_ring(m, st);
   st.pageable_stage_planned = pub.decode() ? cold.stage_bytes : 0;
   if (st.pageable_stage_planned == 0) hold_pageable_stage(m, st, 0);
@@ -343,7 +341,7 @@ void report_tail_preload(WeightPublish& pub, const ResidentWeights& residents, d
                "flyx-cuda: paged weights populated %.1f MiB (pageable %.1f MiB) in %.2f ms (tail-overlapped %.1f / "
                "%.1f MiB, headroom %.1f MiB)\n",
                mib(residents.copied_bytes()), mib(residents.pageable_bytes()), ms, mib(st.tail_preloaded_bytes),
-               mib(st.tail_total_decode_only_bytes), mib(st.tail_headroom_bytes));
+               mib(st.tail_scheduled_bytes), mib(st.tail_headroom_bytes));
   const RestoreTelemetry& tel = pub.rt.transfers().background().telemetry();
   std::fprintf(stderr,
                "flyx-cuda: tail preload chunks %llu (%.1f MiB, last %.1f MiB at %.2f GB/s measured), waits: %llu "
@@ -445,7 +443,7 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
   const PagedRuntime& rt = *m->paged;
   const ObjectTable& tbl = rt.objects();
   const PagedWeightsState& st = *m->paged_weights;
-  if (!st.tail_pinned_tids.empty() || !st.tail_schedule.empty()) return true;
+  if (!st.tail_schedule.empty()) return true;
   if (rt.plan_keeps_weights(*plan, phase)) return false;
 
   std::unordered_map<int, uint64_t> next_resident_bytes;
@@ -667,7 +665,7 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   release_pageable_stage(m);
   cancel_tail_decode_preload(m);
   m->paged_any_pageable_decode = false;
-  m->paged_pageable_pass_unread = false;
+  m->paged_pass_unread = false;
   m->paged_any_cpu_decode = false;
   m->paged_streamed_dense_decode = false;
   m->paged_any_cpu_dense_decode = false;

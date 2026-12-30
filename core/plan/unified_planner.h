@@ -163,7 +163,7 @@ struct RuntimeStateSnapshot {
   bool host_tiers_fixed = false;
   // A zero weight pin limit still leaves room for transfer rings, KV and session state.
   bool pageable_weights_only = false;
-  bool weight_tiers_fixed() const { return host_tiers_fixed || pageable_weights_only; }
+  // Whether the host copy of a weight is pageable; before the load has fixed the tiers, none is.
   bool pageable_weight(uint64_t key) const {
     return pageable_weights_only || (host_tiers_fixed && fixed_host_pageable_keys.count(key) != 0);
   }
@@ -177,19 +177,14 @@ struct RuntimeStateSnapshot {
   // tests' way to run the streamed rounds on models the device holds whole).
   bool decode_stream_all = false;
   // Decode rounds may replace a layer's resident experts by the ones they route to (flyx_expert_cache_stats::enabled),
-  // where every expert of the layer is an object of its own with its host copy pinned.  A decode layout then gives such
-  // layers equal shares of the experts' room, keeps the residents it finds, and leaves their cold experts to the GPU.
+  // where every expert of the layer is an object of its own, pinned in host memory or on the device alone.  A decode
+  // layout then gives such layers their experts' room together, keeps the residents it finds, whichever layers' they
+  // are, and leaves their cold experts to the GPU.
   // Every other layer is planned as it is without the flag.
   bool expert_cache = false;
-  // With expert_cache, the layers the backend can give it and the slots its options leave each
-  // (flyx_backend_api::expert_cache_layers); empty: every layer whose experts qualify, without bounds (the experts are
-  // not packed yet).
-  struct ExpertCacheLayer {
-    int layer = -1;                                     // physical
-    int most_slots = std::numeric_limits<int>::max();  // the most of its residents rounds may replace
-    bool operator==(const ExpertCacheLayer&) const = default;
-  };
-  std::vector<ExpertCacheLayer> expert_cache_layers;
+  // With expert_cache, the (physical) layers the backend can give it (flyx_backend_api::expert_cache_layers); empty:
+  // every layer whose experts qualify (the experts are not packed yet).
+  std::vector<int> expert_cache_layers;
   // The most experts of a layer a decode layout keeps on the device (FLYX_DECODE_EXPERTS; -1: what the budget holds).
   int decode_experts = -1;
   // The sessions decoding together that decode layouts are priced for (Engine::weigh_decode_layouts: one from the load,
@@ -209,8 +204,6 @@ struct RuntimeStateSnapshot {
   // True during initial cold load when weights reside on Tier::Disk before first materialization (zero move-in bias).
   bool weights_on_disk = false;
   KeySet fixed_host_pageable_keys;
-  // Session-permanent resident weight keys (no host copy): must remain Keep::resident across every phase.
-  KeySet session_resident_keys;
   // Resident weight keys of the previous steady decode layout (already valid in shared-pool high_zone or
   // tail_preload), used for physics-derived swap hysteresis when prompt expert heat refreshes decode residency.
   KeySet prev_decode_resident_keys;
@@ -369,18 +362,14 @@ struct DecodeLayoutAmortization {
   bool operator==(const DecodeLayoutAmortization&) const = default;
 };
 
-// Default prefill uses one pull/stage pair and may verify one deeper pair derived from
-// measured stalls. Explicit lists override the defaults. All initial shapes share max_walks.
-// The optional depth verification gets at most the number of initial walks. It must improve
-// the complete quote without increasing predicted pass time.
+// The prompt search tries one pull/stage pair, all shapes sharing max_walks, and without a walk limit may verify one
+// deeper pair derived from the winner's uncovered transfer time.  That verification gets at most the number of initial
+// walks, and must improve the complete quote without increasing predicted pass time.
 // A width quoted on the decode layout is no search: max_walks does not count its passes, max_stay_passes bounds them
 // (each costs a walk, and a manifest kept until the quote ends).
 struct PrefillSearchPolicy {
-  std::vector<int> candidate_pull_ahead;   // empty = production {1}
-  std::vector<int> candidate_stage_ahead;  // empty = production {2}
-  size_t max_walks = 0;                    // 0 = unlimited (the solver's meaning, across all batches of the call)
-  size_t max_stay_passes = 0;              // the most passes of a width quoted on the decode layout (0: any)
-  bool allow_depth_proposal = true;        // false keeps the supplied ring depths unchanged
+  size_t max_walks = 0;        // 0 = unlimited (the solver's meaning, across all batches of the call)
+  size_t max_stay_passes = 0;  // the most passes of a width quoted on the decode layout (0: any)
   bool operator==(const PrefillSearchPolicy&) const = default;
 };
 
@@ -406,7 +395,7 @@ struct PlanRequest {
   std::vector<HandPlanShape> candidate_shapes;   // optional explicit candidate shapes
   std::string model_name;
   DecodeLayoutAmortization amortization;  // decode layout's payback horizons (decode rounds)
-  PrefillSearchPolicy prefill_policy;  // automatic wide solver search domain/budgets
+  PrefillSearchPolicy prefill_policy;  // automatic wide solver search budgets
   // Threads a prefill quote computes its passes on, the caller's own among them (PrefillPricingInputs::threads; 1:
   // the caller's alone).  Every count gives the same plan to the bit.
   int quote_threads = 1;
@@ -449,8 +438,10 @@ bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b);
 // takes the decision `from` made for the object of its kind, owner and part (the session's objects named as the
 // target session's, every decision then following its stable key: project_pass_walk_plan), and the walk, its pageable
 // stage, key sets and layout hash are the target's; its layers and round prices stay `from`'s, every weight being
-// where `from` put it.  Refused (ok false, error) where a weight is in one manifest and not the other, `from` names a
-// weight in its session's scope, or carries a decode dense ring.  Pure: the caller checks the walk against its budgets.
+// where `from` put it, or where the rounds since took it: an expert that changed places with another of its layer has
+// that one's decision (state.prev_decode_resident_keys: the residents as they are).  Refused (ok false, error) where a
+// weight is in one manifest and not the other, `from` names a weight in its session's scope, or carries a decode dense
+// ring.  Pure: the caller checks the walk against its budgets.
 UnifiedPlan decode_layout_for_session(const UnifiedPlan& from,
                                       std::shared_ptr<const interfaces::ResourceManifest> target,
                                       const interfaces::ManifestRequest& target_req, const RuntimeStateSnapshot& state);
@@ -621,7 +612,7 @@ class UnifiedPlanner {
     // never re-solves decode layout.  rates: one log-scale bucket per rate (filled in solve_decode_layout), each its own
     // slot, the calibrated ones read at their value at the last version bump.  Tables (GEMM anchors, DDR contention
     // curve, cold layer caps, dense CPU widths) are not hashed per round: they change only with a version bump.
-    static constexpr size_t kRateCount = 21;
+    static constexpr size_t kRateCount = 20;
     bool has_speeds = false;
     bool speeds_valid = false;
     bool cpu_backend = false;
@@ -655,7 +646,7 @@ class UnifiedPlanner {
     bool decode_streamed_weights = false;
     bool decode_stream_all = false;
     bool expert_cache = false;
-    uint64_t expert_cache_layers_hash = 0;  // RuntimeStateSnapshot::expert_cache_layers, every field
+    uint64_t expert_cache_layers_hash = 0;  // RuntimeStateSnapshot::expert_cache_layers
     int decode_experts = -1;
     int decode_sessions = 1;
     uint64_t graph_own = 0, graph_batch = 0, graph_own_taken = 0, graph_batch_taken = 0;  // RuntimeStateSnapshot::graph_room
@@ -685,8 +676,7 @@ class UnifiedPlanner {
     const interfaces::ModuleNode* tree = nullptr;
     DecodeLayoutCacheKey key;  // settled_key of its request
     uint64_t device_budget = 0;
-    KeySet session_resident;   // RuntimeStateSnapshot::session_resident_keys and fixed_host_pageable_keys it was
-    KeySet host_pageable;      // solved under
+    KeySet host_pageable;      // RuntimeStateSnapshot::fixed_host_pageable_keys it was solved under
     std::shared_ptr<const UnifiedPlan> plan;
     std::vector<int> session_objects;  // the objects of its manifest a session names
     std::vector<int> native_kv;        // of those, the exact K/V its visits read through a native indexer

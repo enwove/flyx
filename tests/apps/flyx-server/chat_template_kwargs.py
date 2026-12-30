@@ -14,6 +14,7 @@ from flyx_convert.fileformat import Reader, Writer
 MESSAGES = [{"role": "user", "content": "hello"}]
 DEFAULTS = {"enable_thinking": False, "preserve_thinking": True, "reasoning_effort": "medium",
             "messages": [], "tools": ["fake"], "add_generation_prompt": False}
+DRAFTER = ("bundled", "requires")  # the copies of the tiny model are made without its drafter
 TEMPLATE = ("{{ messages[0].content }}{% if tools %} wrong tools{% endif %}"
             "{% if add_generation_prompt %} generate{% endif %}"
             "{% if preserve_thinking %} preserve{% endif %}"
@@ -91,9 +92,10 @@ def check_template_kwargs(exe, model, root):
     model = root / "recommended.flyx"
     with Reader(original) as reader:
         writer = Writer()
-        writer.meta = dict(reader.header, recommended={"sampling": {
+        writer.meta = {k: v for k, v in reader.header.items() if k not in DRAFTER}
+        writer.meta["recommended"] = {"sampling": {
             "thinking": {"temperature": 0.6}, "non_thinking": {"temperature": 0.7},
-            "thinking_coding": {"temperature": 0.25}, "default": {"top_k": 6, "min_p": 0.1}}})
+            "thinking_coding": {"temperature": 0.25}, "default": {"top_k": 6, "min_p": 0.1}}}
         for name, rec in reader.header["tensors"].items():
             writer.add_tensor(name, rec["dtype"], rec["shape"], bytes(reader.raw(rec)))
         for name in reader.header["blobs"]:
@@ -211,7 +213,7 @@ def check_lora_sampling_defaults(exe, original, root):
     with Reader(original) as reader:
         assert reader.header["arch"] == "qwen35", reader.header.get("arch")
         writer = Writer()
-        meta = {k: v for k, v in reader.header.items() if k not in ("lora", "recommended", "tensors", "blobs")}
+        meta = {k: v for k, v in reader.header.items() if k not in ("lora", "recommended", "tensors", "blobs", *DRAFTER)}
         meta["source"] = {"repo": "Qwen/Qwen3.5-4B"}
         writer.meta = meta
         for name, rec in reader.header["tensors"].items():

@@ -4,47 +4,72 @@
 #include <stdexcept>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/launch.h"
 
 namespace flyx::cuda {
 namespace {
 
 constexpr int kPlanThreads = 256;
 constexpr int kMaskWords = kExpertCacheExperts / 32;
-constexpr int kThreadSlots = kExpertCacheExperts / kPlanThreads;
+constexpr uint32_t kTaken = ~0u;  // the turn of a slot that is no victim
 constexpr uint64_t kNoSlot = ~uint64_t(0);
 
-// Bits below a slot's age in a victim key: the slot itself, so that equal ages take the lower slot.
-constexpr int kSlotBits = 10;
-static_assert((1 << kSlotBits) == kExpertCacheExperts);
+constexpr int kCopyThreads = 256;
+constexpr int kCopyAhead = 4;  // chunks a block has on the bus at once
+
+// The two parts of an expert's bytes, those ahead of its down planes and those, in units of 16 bytes and in chunks of
+// one a thread.
+struct Parts {
+  uint32_t units[2], chunks[2];
+  __device__ explicit Parts(const ExpertCacheTables& t)
+      : units{uint32_t(t.ahead / 16), uint32_t((t.bytes - t.ahead) / 16)},
+        chunks{(units[0] + kCopyThreads - 1) / kCopyThreads, (units[1] + kCopyThreads - 1) / kCopyThreads} {}
+};
 
 // One block: experts are dealt to threads by id, 32 consecutive ones to a warp, so a warp's ballot is a word of the
-// layer's expert mask and a miss's place in the list is the bits before it.
+// layer's expert mask and a miss's place in the list is the bits before it.  The slots' turns to be
+// replaced, the least first, lie in the shared memory the launch asks for, [most_slots].
 __global__ void __launch_bounds__(kPlanThreads) k_expert_cache_plan(ExpertCacheTables t, const int* ids, int pairs) {
+  extern __shared__ __align__(16) uint32_t s_turn[];
   __shared__ uint8_t s_routed[kExpertCacheExperts];
-  __shared__ uint32_t s_pinned[kMaskWords], s_hit[kMaskWords], s_miss[kMaskWords];
+  __shared__ uint32_t s_hit[kMaskWords], s_miss[kMaskWords];
   __shared__ uint16_t s_list[kExpertCacheExperts], s_victim[kExpertCacheExperts];
   __shared__ uint64_t s_oldest[kPlanThreads / 32];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, E = t.experts;
   const int words = (E + 31) >> 5;
 
   for (int e = tid; e < E; e += kPlanThreads) s_routed[e] = 0;
+  const ExpertCacheLayerTables mine = t.layers[t.layer];
+  const uint32_t tick = t.head->tick + 1;
+  const uint32_t layers = t.head->layers;
+  const int slots = t.head->slots, moves = t.head->moves;
+  // The slots' turns: the plans since the last that routed to it, the most first (the clock may wrap round), and none
+  // for one routed to within the last round, nor (below) for one this plan routes to or a move has.
+  for (int s = 4 * tid; s < slots; s += 4 * kPlanThreads) {
+    const uint4 used = *reinterpret_cast<const uint4*>(t.slot_used + s);
+    const auto turn = [&](int i, uint32_t u) { return s + i < slots && tick - u >= layers ? u - tick - 1 : kTaken; };
+    *reinterpret_cast<uint4*>(s_turn + s) = make_uint4(turn(0, used.x), turn(1, used.y), turn(2, used.z), turn(3, used.w));
+  }
   __syncthreads();
+  for (int i = tid; i < moves; i += kPlanThreads) s_turn[t.moves[i].slot] = kTaken;
+  // The ids, here on.  The tables above are written by kernels with no pdl_trigger alone (this one, the moves' settling):
+  // what follows those starts at their end, however early this launch does.
+  pdl_wait();
   for (int p = tid; p < pairs; p += kPlanThreads)
     if (const int e = ids[p]; unsigned(e) < unsigned(E)) s_routed[e] = 1;  // (a router's invalid id: no expert)
-  const uint32_t tick = t.head->tick + 1;
-  const int slots = t.head->slots;
   __syncthreads();
 
   for (int w = warp; w < words; w += kPlanThreads / 32) {
     const int e = w * 32 + lane;
     const bool routed = e < E && s_routed[e];
-    const int32_t slot = routed ? t.expert_slot[e] : kExpertCachePinned;
-    if (slot >= 0) t.slot_used[slot] = tick;
-    const uint32_t pinned = __ballot_sync(~0u, routed && slot == kExpertCachePinned);
-    const uint32_t hit = __ballot_sync(~0u, slot >= 0);
-    const uint32_t miss = __ballot_sync(~0u, slot == kExpertCacheHost);
+    const int32_t slot = routed ? mine.expert_slot[e] : kExpertCacheHost;
+    if (slot >= 0) {
+      t.slot_used[slot] = tick;
+      s_turn[slot] = kTaken;
+    }
+    const uint32_t hit = __ballot_sync(~0u, slot != kExpertCacheHost);
+    const uint32_t miss = __ballot_sync(~0u, routed && slot == kExpertCacheHost);
     if (lane == 0) {
-      s_pinned[w] = pinned;
       s_hit[w] = hit;
       s_miss[w] = miss;
     }
@@ -53,31 +78,28 @@ __global__ void __launch_bounds__(kPlanThreads) k_expert_cache_plan(ExpertCacheT
 
   int misses = 0;
   for (int w = 0; w < words; ++w) misses += __popc(s_miss[w]);
+  const int most = min(misses, t.room_experts - moves);
   int fills = 0;
-  if (misses > 0) {
+  if (most > 0) {
     for (int w = warp; w < words; w += kPlanThreads / 32) {
       if (!((s_miss[w] >> lane) & 1u)) continue;
       int at = __popc(s_miss[w] & ((1u << lane) - 1u));
       for (int b = 0; b < w; ++b) at += __popc(s_miss[b]);
       s_list[at] = uint16_t(w * 32 + lane);
     }
-    // The slots' ages: one this plan routes to is no victim, an empty one the first.
-    uint64_t key[kThreadSlots];
-#pragma unroll
-    for (int k = 0; k < kThreadSlots; ++k) {
-      const int slot = tid + k * kPlanThreads;
-      key[k] = kNoSlot;
-      if (slot >= slots) continue;
-      const uint32_t used = t.slot_used[slot];
-      const int32_t held = t.slot_expert[slot];
-      if (held >= 0 && used == tick) continue;
-      const uint64_t age = held < 0 ? 0 : uint64_t(used) + 1;
-      key[k] = (age << kSlotBits) | uint64_t(slot);
-    }
-    for (; fills < misses; ++fills) {
-      uint64_t oldest = kNoSlot;
-#pragma unroll
-      for (int k = 0; k < kThreadSlots; ++k) oldest = min(oldest, key[k]);
+    // Each thread's oldest slot; then, a victim at a time, the oldest of theirs, whose thread looks for its next.
+    const auto oldest_of_mine = [&] {
+      uint64_t o = kNoSlot;
+      for (int s = 4 * tid; s < slots; s += 4 * kPlanThreads) {
+        const uint4 turn = *reinterpret_cast<const uint4*>(s_turn + s);
+        const auto take = [&](int i, uint32_t a) { if (a != kTaken) o = min(o, uint64_t(a) << 32 | uint32_t(s + i)); };
+        take(0, turn.x), take(1, turn.y), take(2, turn.z), take(3, turn.w);
+      }
+      return o;
+    };
+    uint64_t own = oldest_of_mine();
+    for (; fills < most; ++fills) {
+      uint64_t oldest = own;
 #pragma unroll
       for (int o = 16; o > 0; o >>= 1) oldest = min(oldest, uint64_t(__shfl_xor_sync(~0u, oldest, o)));
       if (lane == 0) s_oldest[warp] = oldest;
@@ -86,109 +108,167 @@ __global__ void __launch_bounds__(kPlanThreads) k_expert_cache_plan(ExpertCacheT
       for (int w = 0; w < kPlanThreads / 32; ++w) oldest = min(oldest, s_oldest[w]);
       __syncthreads();
       if (oldest == kNoSlot) break;
-      const int slot = int(oldest & uint64_t(kExpertCacheExperts - 1));
-#pragma unroll
-      for (int k = 0; k < kThreadSlots; ++k)
-        if (tid + k * kPlanThreads == slot) {
-          key[k] = kNoSlot;
-          s_victim[fills] = uint16_t(slot);
-        }
+      if (own == oldest) {
+        s_victim[fills] = uint16_t(oldest);
+        s_turn[uint32_t(oldest)] = kTaken;
+        own = oldest_of_mine();
+      }
     }
     __syncthreads();
-    // A victim's expert was not routed to and a miss was: no two threads write one expert's entries.
+    const Parts parts(t);
     for (int i = tid; i < fills; i += kPlanThreads) {
-      const int slot = s_victim[i], e = s_list[i];
-      const int32_t out = t.slot_expert[slot];
-      if (out >= 0) {
-        t.bases[out] = t.hosts[out];
-        t.resident[out] = 0;
-        t.expert_slot[out] = kExpertCacheHost;
-      }
-      t.slot_expert[slot] = e;
+      const int slot = s_victim[i], e = s_list[i], at = moves + i;
+      const ExpertCacheName out = t.slot_expert[slot];
+      const uint8_t* const host = mine.hosts[e];
+      uint8_t* const back = t.layers[out.layer].hosts[out.expert] ? nullptr : const_cast<uint8_t*>(host);
+      t.moves[at] = {host, back, slot, {uint16_t(t.layer), uint16_t(e)}, {parts.chunks[0], parts.chunks[1]}, false};
       t.slot_used[slot] = tick;
-      t.expert_slot[e] = slot;
-      t.bases[e] = t.slot_base[slot];
-      t.resident[e] = 1;
-      t.copy[i] = {t.hosts[e], t.slot_base[slot]};
+      mine.expert_slot[e] = kExpertCacheRoom;
+      t.due[e] = kExpertAheadDue | kExpertDownDue | kExpertInRoom;
+      mine.bases[e] = t.room + size_t(at) * t.bytes;
     }
   }
   if (tid == 0) {
     ExpertCacheHead h = *t.head;
     h.tick = tick;
-    for (int w = 0; w < words; ++w) {
-      h.pinned += __popc(s_pinned[w]);
-      h.hits += __popc(s_hit[w]);
-    }
+    for (int w = 0; w < words; ++w) h.hits += __popc(s_hit[w]);
     h.fills += fills;
     h.mapped += misses - fills;
+    h.moves = moves + fills;
     *t.head = h;
-    *t.copies = fills;
+    t.visit->first = moves;
+    t.visit->n = fills;
   }
 }
 
-constexpr int kFillThreads = 256;
-constexpr int kFillAhead = 4;  // chunks a block has on the bus at once
+enum class Step { in, out, settle };
 
-// The copies' bytes in chunks of 16 a thread, dealt round the blocks across all the copies, so that one expert's copy
-// is spread as wide as several: `units` of 16 bytes an expert from its unit `first`.
-__global__ void __launch_bounds__(kFillThreads)
-    k_expert_cache_fill(const int32_t* copies, const ExpertCacheCopy* copy, uint32_t first, uint32_t units) {
-  const int n = *copies;
+// One step's bytes of its moves (settle: of all, else of the layer's last plan), a chunk at a time, dealt round the
+// blocks across the moves, so that one expert's copy is spread as wide as several.
+template <Step kStep>
+__global__ void __launch_bounds__(kCopyThreads) k_expert_cache_copy(ExpertCacheTables t) {
+  const int first = kStep == Step::settle ? 0 : t.visit->first, n = kStep == Step::settle ? t.head->moves : t.visit->n;
   if (n <= 0) return;
-  const uint32_t chunks = (units + kFillThreads - 1) / kFillThreads, total = uint32_t(n) * chunks;
-  for (uint32_t c = blockIdx.x; c < total; c += kFillAhead * gridDim.x) {
-    uint4 v[kFillAhead];
-    uint4* dst[kFillAhead];
+  if (kStep == Step::out && blockIdx.x == 0)
+    for (int i = threadIdx.x; i < n; i += kCopyThreads) t.moves[first + i].out = true;
+  const Parts parts(t);
+  const uint32_t aheads = uint32_t(n) * parts.chunks[0], total = aheads + uint32_t(n) * parts.chunks[1];
+  // Chunk `at` of the step: the parts ahead of the down planes of every move, then their down planes.
+  struct Chunk {
+    uint32_t part, move, at;
+  };
+  const auto chunk = [&](uint32_t at) {
+    const uint32_t part = at >= aheads, i = part ? at - aheads : at;
+    return Chunk{part, i / parts.chunks[part], i % parts.chunks[part]};
+  };
+  for (uint32_t c = blockIdx.x; c < total; c += kCopyAhead * gridDim.x) {
+    uint4 bytes[kCopyAhead];
+    uint4* to[kCopyAhead];
 #pragma unroll
-    for (int a = 0; a < kFillAhead; ++a) {
-      const uint32_t at = c + a * gridDim.x, item = at / chunks, unit = (at - item * chunks) * kFillThreads + threadIdx.x;
-      dst[a] = nullptr;
-      if (at >= total || unit >= units) continue;
-      const ExpertCacheCopy e = copy[item];
-      v[a] = reinterpret_cast<const uint4*>(e.src)[first + unit];
-      dst[a] = reinterpret_cast<uint4*>(e.dst) + first + unit;
+    for (int a = 0; a < kCopyAhead; ++a) {
+      const uint32_t at = c + a * gridDim.x;
+      to[a] = nullptr;
+      if (at >= total) continue;
+      const Chunk k = chunk(at);
+      const uint32_t of_part = k.at * kCopyThreads + threadIdx.x;
+      if (of_part >= parts.units[k.part]) continue;
+      const uint32_t unit = of_part + (k.part ? parts.units[0] : 0);
+      const ExpertCacheMove& move = t.moves[first + k.move];
+      uint8_t* const room = t.room + size_t(first + k.move) * t.bytes;
+      const uint8_t* const src = kStep == Step::in ? move.host : kStep == Step::out ? t.slot_base[move.slot] : room;
+      uint8_t* const dst = kStep == Step::in ? room : kStep == Step::out ? move.back : t.slot_base[move.slot];
+      if (!dst || (kStep == Step::settle && !move.out)) continue;
+      bytes[a] = reinterpret_cast<const uint4*>(src)[unit];
+      to[a] = reinterpret_cast<uint4*>(dst) + unit;
     }
 #pragma unroll
-    for (int a = 0; a < kFillAhead; ++a)
-      if (dst[a]) *dst[a] = v[a];
+    for (int a = 0; a < kCopyAhead; ++a)
+      if (to[a]) *to[a] = bytes[a];
+    if (kStep != Step::in) continue;
+    // A thread of the block for each chunk it landed: the last of a part tells the kernels that wait for it.
+    __syncthreads();
+    const uint32_t at = c + threadIdx.x * gridDim.x;
+    if (threadIdx.x >= kCopyAhead || at >= total) continue;
+    const Chunk k = chunk(at);
+    ExpertCacheMove& move = t.moves[first + k.move];
+    __threadfence();
+    if (atomicSub(&move.left[k.part], 1u) == 1u) {
+      __threadfence();
+      atomicAnd(&t.due[move.name.expert], ~(k.part ? kExpertDownDue : kExpertAheadDue));
+    }
+    atomicAdd(&t.visit->chunks, 1u);
   }
+  if (kStep == Step::out) host_writes_done();  // host memory a later round's kernels read
+}
+
+// The tables of every move, the room's experts being in their slots: no two moves have an expert or a slot in common.
+__global__ void k_expert_cache_moved(ExpertCacheTables t) {
+  const int n = t.head->moves;
+  for (int i = threadIdx.x; i < n; i += blockDim.x) {
+    const ExpertCacheMove move = t.moves[i];
+    const ExpertCacheName in = move.name, out = t.slot_expert[move.slot];
+    const ExpertCacheLayerTables to = t.layers[in.layer], from = t.layers[out.layer];
+    to.due[in.expert] = 0;
+    if (!move.out) {
+      to.expert_slot[in.expert] = kExpertCacheHost;
+      to.bases[in.expert] = move.host;
+      continue;
+    }
+    if (move.back) {
+      from.hosts[out.expert] = move.back;
+      to.hosts[in.expert] = nullptr;
+    }
+    from.bases[out.expert] = from.hosts[out.expert];
+    from.resident[out.expert] = 0;
+    from.expert_slot[out.expert] = kExpertCacheHost;
+    t.slot_expert[move.slot] = in;
+    to.expert_slot[in.expert] = move.slot;
+    to.bases[in.expert] = t.slot_base[move.slot];
+    to.resident[in.expert] = 1;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) t.head->moves = 0;
 }
 
 }  // namespace
 
-void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st) {
-  if (!t.head || t.experts < 1 || t.experts > kExpertCacheExperts)
+void prepare_expert_cache() {
+  constexpr size_t kStatic = 8192;  // the kernel's own shared arrays, at most
+  constexpr size_t kAges = kExpertCacheSlots * sizeof(uint32_t);
+  static_assert(kAges + kStatic <= 96 << 10);
+  if (cudaFuncSetAttribute(k_expert_cache_plan, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kAges)) != cudaSuccess)
+    throw std::runtime_error("expert_cache_plan: no shared memory for the slots' ages");
+}
+
+namespace {
+
+template <Step kStep>
+void copy_step(const ExpertCacheTables& t, cudaStream_t st, int blocks) {
+  if (!t.moves || !t.room) throw std::logic_error("expert cache: a copy without its room");
+  if (!t.ahead || t.ahead % 16 || t.bytes % 16 || t.ahead >= t.bytes || t.bytes / 16 > UINT32_MAX)
+    throw std::logic_error("expert cache: an expert whose two parts are no multiples of 16 bytes");
+  k_expert_cache_copy<kStep><<<blocks, kCopyThreads, 0, st>>>(t);
+}
+
+}  // namespace
+
+void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, const Launch& L) {
+  if (!t.head || t.experts < 1 || t.experts > kExpertCacheExperts || t.most_slots < 1 ||
+      t.most_slots > kExpertCacheSlots)
     throw std::logic_error("expert_cache_plan: no cache tables for the layer");
   if (pairs < 1 || pairs > kExpertCachePairs) throw std::logic_error("expert_cache_plan: pairs out of range");
-  k_expert_cache_plan<<<1, kPlanThreads, 0, st>>>(t, ids, pairs);
+  const size_t ages = (size_t(t.most_slots) + 3) / 4 * 16;
+  launch_dependent_smem(k_expert_cache_plan, dim3(1), dim3(kPlanThreads), ages, L, t, ids, pairs);
 }
 
-void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks, size_t lo, size_t hi) {
-  if (!t.copies || !t.bytes || t.bytes % 16 || t.bytes / 16 > UINT32_MAX)
-    throw std::logic_error("expert_cache_fill: an expert's bytes are no multiple of 16");
-  if (!hi) hi = t.bytes;
-  if (lo % 16 || hi % 16 || lo >= hi || hi > t.bytes)
-    throw std::logic_error("expert_cache_fill: no range of an expert's 16-byte units");
-  k_expert_cache_fill<<<blocks > 0 ? blocks : kExpertCacheFillBlocks, kFillThreads, 0, st>>>(
-      t.copies, t.copy, uint32_t(lo / 16), uint32_t((hi - lo) / 16));
-}
+void expert_cache_in(const ExpertCacheTables& t, cudaStream_t st, int blocks) { copy_step<Step::in>(t, st, blocks); }
 
-void expert_cache_beside(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st, cudaStream_t side,
-                         cudaEvent_t fork, cudaEvent_t join, size_t first, cudaEvent_t first_join) {
-  if (first && (!first_join || first % 16 || first >= t.bytes))
-    throw std::logic_error("expert_cache_beside: a first part of the copies that is none of an expert's");
-  expert_cache_plan(t, ids, pairs, st);
-  if (cudaEventRecord(fork, st) != cudaSuccess || cudaStreamWaitEvent(side, fork, 0) != cudaSuccess)
-    throw std::runtime_error("expert_cache_beside: the copies' fork");
-  if (first) {
-    expert_cache_fill(t, side, kExpertCacheBesideBlocks, 0, first);
-    if (cudaEventRecord(first_join, side) != cudaSuccess)
-      throw std::runtime_error("expert_cache_beside: the first copies' join");
-    expert_cache_fill(t, side, kExpertCacheBesideBlocks, first, t.bytes);
-  } else {
-    expert_cache_fill(t, side, kExpertCacheBesideBlocks);
-  }
-  if (cudaEventRecord(join, side) != cudaSuccess) throw std::runtime_error("expert_cache_beside: the copies' join");
+void expert_cache_out(const ExpertCacheTables& t, cudaStream_t st, int blocks) { copy_step<Step::out>(t, st, blocks); }
+
+void expert_cache_settle(const ExpertCacheTables& t, cudaStream_t st) {
+  constexpr int kBlocks = 512;  // (device to device: as many as run at once)
+  copy_step<Step::settle>(t, st, kBlocks);
+  k_expert_cache_moved<<<1, 64, 0, st>>>(t);
 }
 
 }  // namespace flyx::cuda

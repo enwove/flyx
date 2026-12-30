@@ -5,10 +5,10 @@ name: CUDA compile
 # the microbenchmarks), so that a change that breaks its build shows on the pull request and not later on a
 # maintainer's machine.  On a pull request only when it changes what that build compiles or how it is configured:
 # the backend, the ops and microbenchmarks, the op tests, the interfaces and headers the backend includes
-# (AGENTS.md's layering), the tables generated into it, the CMake files.  Every night from nightly.yml.
+# (AGENTS.md's layering), the tables generated into it, the CMake files.  The same paths refresh main's cache after a merge.
 on:
   pull_request:
-    paths:
+    paths: &cuda-paths
       - "backends/cuda/**"
       - "ops/**"
       - "bench/microbench/**"
@@ -21,6 +21,10 @@ on:
       - "CMakePresets.json"
       - ".github/workflows/cuda-compile.yml"
       - "tools/ci/cuda-compile.sh"
+      - ".github/actions/compile/**"
+  push:
+    branches: [main]
+    paths: *cuda-paths
   workflow_call:
 
 permissions:
@@ -37,40 +41,18 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-cuda-compile-${{ github.ref }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    env:
-      # As ci.yml's cpu job (CMakeLists.txt compiles through ccache, nvcc's compiles too); room for the device code.
-      CCACHE_MAXSIZE: 2G
-      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
-      # ccache names a compiler by its file's size and time (compiler_check=mtime): pip installs nvcc anew each run, so
-      # its time changes and no CUDA compile would ever hit.  By its bytes instead.
-      CCACHE_COMPILERCHECK: content
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install build tools
-        run: |
-          sudo apt-get update && sudo apt-get install -y ninja-build ccache
-          echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
-
-      # A cache of its own (the device code, the CUDA build's host flags): its name does not start with ci.yml's
-      # ccache-<os>-, so neither job restores the other's.  The nightly run saves on main, where every pull request
-      # can restore from.
-      - name: Restore compiler cache
-        id: ccache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/ccache
-          key: ccache-cuda-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            ccache-cuda-${{ runner.os }}-
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Cache pip downloads
-        uses: actions/cache@v4
+      # A pull request can read main's downloads, but a copy it saves is invisible to other pull requests.
+      - name: Restore pip downloads
+        id: pip
+        uses: actions/cache/restore@v4
         with:
           path: ~/.cache/pip
           key: pip-cuda-${{ runner.os }}-py312-${{ hashFiles('.github/workflows/cuda-compile.yml') }}
@@ -86,21 +68,20 @@ jobs:
           ln -sfn libcudart.so.13 "$CU/lib/libcudart.so"   # CMake looks for the unversioned name
           echo "CUDACXX=$CU/bin/nvcc" >> "$GITHUB_ENV"
 
-      - name: Compile (dev preset, FLYX_CUDA_ARCHS=120-real)
-        run: |
-          ccache --zero-stats
-          bash tools/ci/cuda-compile.sh dev
-
-      - name: Compiler cache statistics
-        if: always()
-        run: ccache --show-stats --verbose
-
-      - name: Save compiler cache
-        if: ${{ !cancelled() && steps.ccache.outputs.cache-hit != 'true' }}
+      - name: Save pip downloads
+        if: github.ref == 'refs/heads/main' && steps.pip.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: ~/.cache/ccache
-          key: ${{ steps.ccache.outputs.cache-primary-key }}
+          path: ~/.cache/pip
+          key: ${{ steps.pip.outputs.cache-primary-key }}
+
+      - name: Compile (dev preset, FLYX_CUDA_ARCHS=120-real)
+        uses: ./.github/actions/compile
+        with:
+          tier: cuda-compile
+        # pip installs nvcc anew each run. Identify compilers by their contents, independent of timestamps.
+        env:
+          CCACHE_COMPILERCHECK: content
 
       - name: Upload the log on failure
         if: failure()

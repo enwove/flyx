@@ -20,7 +20,7 @@ namespace flyx::plan {
 //
 // Transient per-load fields (ground the cold-start floor before a measurement exists):
 // - exec_working_set: file-backed executable/shared-library RSS sampled before mapping model weights, which
-//   MemAvailable and cgroup_available treat as reclaimable even though evicting it thrashes or OOMs the process.
+//   MemAvailable and cgroup.available treat as reclaimable even though evicting it thrashes or OOMs the process.
 struct HostKeepProfile {
   bool has_measurement = false;
   uint64_t measured_extra = 0;

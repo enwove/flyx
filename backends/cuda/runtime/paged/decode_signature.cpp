@@ -41,8 +41,8 @@ bool moved_on(T& last, T now) {
   return true;
 }
 
-// The graph binds the device tables.  Only bank loops capture the addresses stored in them (a cached slot's: its
-// expert's host copy), so these have an epoch of their own.
+// The graph binds the device tables.  Only bank loops capture the addresses stored in them, so these have an epoch of
+// their own (a cached layer runs none).
 bool expert_addresses_changed(PagedWeightsState& st) {
   std::vector<const uint8_t*> bases;
   size_t groups = 0;
@@ -50,8 +50,8 @@ bool expert_addresses_changed(PagedWeightsState& st) {
   bases.reserve(groups);
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {
     const ExpertLayer& el = st.expert_layers[li];
-    for (size_t gi = 0; gi < el.last_bases.size(); ++gi)
-      bases.push_back(expert_cache_slot_holds(st, li, int(gi)) ? el.last_hosts[gi] : el.last_bases[gi]);
+    if (expert_cache_live(st, li)) bases.resize(bases.size() + el.last_bases.size());
+    else bases.insert(bases.end(), el.last_bases.begin(), el.last_bases.end());
   }
   return moved_on(st.last_decode_expert_bases, std::move(bases));
 }

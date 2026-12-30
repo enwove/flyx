@@ -23,6 +23,7 @@
 
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/expert_base.cuh"
 #include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_internal.h"
@@ -1928,7 +1929,7 @@ __global__ void __launch_bounds__(32 * NW)
     if (threadIdx.x == 0) {
       const int grp = e / gt.group_experts;
       const int local_e = e - grp * gt.group_experts;
-      const uint8_t* base = gt.group_base[grp];
+      const uint8_t* base = expert_group_base(gt, grp);
       s_gq = base + gt.data_off;
       s_gs = base + gt.scales_off;
       s_grs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
@@ -1937,7 +1938,7 @@ __global__ void __launch_bounds__(32 * NW)
         if (gt_up.group_base) {
           const uint8_t* base1 = (gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts)
                                      ? base
-                                     : gt_up.group_base[e / gt_up.group_experts];
+                                     : expert_group_base(gt_up, e / gt_up.group_experts);
           s_gq1 = base1 + gt_up.data_off;
           s_gs1 = base1 + gt_up.scales_off;
           s_grs1 = gt_up.has_rs ? reinterpret_cast<const float*>(base1 + gt_up.rs_off) : nullptr;
@@ -2275,7 +2276,7 @@ __global__ void __launch_bounds__(32 * NW)
   if constexpr (GROUPED) {
     if (threadIdx.x == 0) {
       const int grp = e / gt.group_experts;
-      const uint8_t* base = gt.group_base[grp];
+      const uint8_t* base = expert_group_base(gt, grp);
       s_gq = base + gt.data_off;
       s_gs = base + gt.scales_off;
       s_grs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
@@ -2284,7 +2285,7 @@ __global__ void __launch_bounds__(32 * NW)
         if (gt_up.group_base) {
           const uint8_t* base1 = (gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts)
                                      ? base
-                                     : gt_up.group_base[e / gt_up.group_experts];
+                                     : expert_group_base(gt_up, e / gt_up.group_experts);
           s_gq1 = base1 + gt_up.data_off;
           s_gs1 = base1 + gt_up.scales_off;
           s_grs1 = gt_up.has_rs ? reinterpret_cast<const float*>(base1 + gt_up.rs_off) : nullptr;
@@ -3836,11 +3837,11 @@ void gather_plan(const int* ids, int pairs, const uint8_t* resident, int split, 
 }
 
 // pass_gather_plan's block: the experts' marks in shared memory (1 where a pair routes to it and it is off the device),
-// then each thread's run of experts ranked by a block scan, then every pair's gathered id.
+// then each thread's run of experts ranked by a block scan, then every pair's gathered id (s_rank: -1 for no copy).
 constexpr int kPassGatherThreads = 1024;
 __global__ void __launch_bounds__(kPassGatherThreads)
-    k_pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int* out_ids, int* order,
-                       int* count) {
+    k_pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int copies, int* out_ids,
+                       int* order, int* count) {
   extern __shared__ int s_rank[];  // [experts]
   __shared__ int s_warp[kPassGatherThreads / 32];
   for (int e = threadIdx.x; e < experts; e += blockDim.x) s_rank[e] = 0;
@@ -3875,11 +3876,11 @@ __global__ void __launch_bounds__(kPassGatherThreads)
   __syncthreads();
   int rank = incl - mine + (warp ? s_warp[warp - 1] : 0);
   for (int e = lo; e < hi; ++e) {
-    const int takes = s_rank[e];
+    const bool takes = s_rank[e] && rank < copies;
     s_rank[e] = takes ? rank : -1;
     if (takes) order[rank++] = e;
   }
-  if (threadIdx.x == blockDim.x - 1) *count = rank;
+  if (threadIdx.x == blockDim.x - 1) *count = min(rank, copies);
   __syncthreads();
   for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
     const int id = ids[p];
@@ -3887,12 +3888,13 @@ __global__ void __launch_bounds__(kPassGatherThreads)
   }
 }
 
-void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int* out_ids, int* order,
-                      int* count, cudaStream_t st) {
-  if (pairs < 1 || experts < 1 || experts > kPassGatherExperts || !resident || !out_ids || !order || !count)
-    throw std::logic_error("pass_gather_plan: invalid pairs, experts or buffers");
+void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int experts, int copies, int* out_ids,
+                      int* order, int* count, cudaStream_t st) {
+  if (pairs < 1 || experts < 1 || experts > kPassGatherExperts || copies < 0 || !resident || !out_ids || !order ||
+      !count)
+    throw std::logic_error("pass_gather_plan: invalid pairs, experts, copies or buffers");
   k_pass_gather_plan<<<1, kPassGatherThreads, size_t(experts) * sizeof(int), st>>>(ids, pairs, resident, experts,
-                                                                                   out_ids, order, count);
+                                                                                   copies, out_ids, order, count);
 }
 
 // Expert e (numbered across every group) of the plane this block's blockIdx.x falls in, copied to that plane's target
@@ -5119,6 +5121,14 @@ bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int 
   (void)K;
   (void)L;
   return true;
+}
+
+bool moe_wide_round_takes(const ExpertMat& w, int rows, int top_k, const MoeScratch* sc, const Launch& L) {
+  if (!L.round_rows || rows <= FLYX_MAX_ROWS) return false;
+  const bool q8 = w.packed() ? w.blk.q8 && !w.blk.mxfp8 && !w.blk.bf16
+                             : w.q && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8;
+  return q8 && sc && sc->tasks && sc->pairs && sc->q8_a && sc->down_buf && w.n_experts <= sc->max_experts &&
+         top_k <= sc->max_top_k;
 }
 
 bool moe_grouped_mxfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,

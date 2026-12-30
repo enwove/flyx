@@ -306,9 +306,8 @@ class Engine {
   const EngineOptions& options() const { return opt_; }
   int width() const { return plans_.widest(); }  // the widest round
   // The rounds to choose from: round i verifies widths()[i] drafts of drafter round_drafters()[i] (-1: none), as a
-  // tree when round_trees()[i], and costs round_ms()[i] at a context of round_ms_at() tokens and
-  // round_ms_per_token()[i] more for every token past it (0 at load, a round costing the same at any context: RoundCosts
-  // learns more); round_name(i) says so ("mtp 3", "0", "dflash2 tree 11").  round_trunks()[i]: a tree's longest trunk,
+  // tree when round_trees()[i]. round_ms()[i] is its price at load; RoundCosts learns how it changes with context.
+  // round_name(i) names the plan ("mtp 3", "0", "dflash2 tree 11").  round_trunks()[i]: a tree's longest trunk,
   // the most of its first drafts that can be the drafter's chain (one pass of its block; EAGLE-4's static trunk of
   // FLYX_SEQUENTIAL_TRUNK); each round's own is tree_chain_rows of its result; 0 for a chain.
   const std::vector<int>& widths() const { return plans_.widths; }
@@ -322,8 +321,6 @@ class Engine {
     return false;
   }
   const std::vector<double>& round_ms() const { return prices_.ms; }
-  const std::vector<double>& round_ms_per_token() const { return prices_.ms_per_token; }
-  int round_ms_at() const { return prices_.at; }
   // What this engine's sessions' trees gave a round beyond their trunks, their drafters' acceptance by position and
   // their lookup rounds': the means a session's estimates of them start from (SharedTokens, SpecController).
   SharedTokens* round_tokens() const { return &prices_.tokens; }
@@ -807,7 +804,6 @@ class Engine {
   // SpecController::layout_tokens; a tree is rated as none), as are the tokens no round gave.  `p` priced for
   // `sessions` decoding together: the tokens of all of them.
   double layout_rate(const LayoutRoundPrices& p, const plan::DecodedMix& mix, int sessions = 1) const;
-  void refresh_cold_layer_caps();
   void refresh_expert_cache_layers();
   void rebuild_dense_cpu_fits();
   // prices_ for the lowered plans at a context of `context` tokens, none priced yet, and what the calibration's scratch
@@ -909,7 +905,7 @@ class Engine {
   // RuntimeStateSnapshot::expert_cache: the backend's flyx_expert_cache_stats::enabled, and once the experts are packed,
   // whether it names a layer (expert_cache_layers_).
   bool expert_cache_ = false;
-  std::vector<plan::RuntimeStateSnapshot::ExpertCacheLayer> expert_cache_layers_;
+  std::vector<int> expert_cache_layers_;
   std::vector<plan::DenseCpuFit> dense_cpu_fits_;
   // Physical layer -> the bytes of its placed dense object the CPU's MLP reads in place (place_weights' report; empty
   // before it).
@@ -983,7 +979,6 @@ class Engine {
   std::optional<plan::HandPlan> hand_plan_;
   plan::KeySet session_pinned_keys_;
   plan::KeySet decode_off_gpu_keys_;
-  plan::KeySet session_resident_keys_;
   // ABI 109: exact backend-packed weight object sizes reported by the load's phases 3 and 2,
   // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
   std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;

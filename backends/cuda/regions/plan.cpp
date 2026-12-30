@@ -768,38 +768,19 @@ int node_rows(const PagedTapWindow& taps, const flyx_node& nd, const Block* blk,
   return tap_slice_rows(taps, first, rows, 0).rows;
 }
 
-// The weight layers of the blocks `p` runs: weight_layers() (loader/weight_layout.h) over the target's blocks (a
-// drafter's left out as drafter_blocks() leaves them).  They must be the layers the load built, else a step would bind
-// one layer's weights for another's nodes: checked here, once a pass.
+// The weight layers of the blocks `p` runs: weight_layers() (loader/weight_layout.h) over the target's blocks.  They must
+// be the layers the load built, else a step would bind one layer's weights for another's nodes: checked here, once a
+// pass.
 WeightLayers program_weight_layers(const flyx_bmodel* m, const flyx_plan* p) {
   const size_t nb = m->blocks.size();
-  std::vector<char> draft(nb, 0), runs(nb, 0);
-  auto drafter = [&](int j) {
-    if (j >= 0 && size_t(j) < nb) draft[size_t(j)] = 1;
-  };
-  for (const Block& b : m->blocks) {
-    if (const auto* t = std::get_if<MtpBlock>(&b)) {
-      drafter(t->attn);
-      drafter(t->mlp);
-      if (t->has_hc) {
-        drafter(t->hc_attn);
-        drafter(t->hc_ffn);
-        drafter(t->hc_head);
-      }
-    } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&b)) {
-      for (int j = 0; j < g->layers; ++j) {
-        drafter(g->first_layer + 2 * j);
-        drafter(g->first_layer + 2 * j + 1);
-      }
-    }
-  }
+  std::vector<char> runs(nb, 0);
   for (const flyx_node& nd : p->nodes)
     if (nd.kind == FLYX_NODE_RUN && nd.block >= 0 && size_t(nd.block) < nb) runs[size_t(nd.block)] = 1;
   std::vector<LayerBlock> lb(nb);
   for (size_t i = 0; i < nb; ++i) {
     const Block& b = m->blocks[i];
     LayerBlock& o = lb[i];
-    o.target = runs[i] && !draft[i];
+    o.target = runs[i] && !m->of_drafter(i);
     if (std::holds_alternative<AttnBlock>(b) || std::holds_alternative<GdnBlock>(b) ||
         std::holds_alternative<RelAttnBlock>(b)) {
       o.part = LayerPart::mixer;
@@ -1535,6 +1516,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   }
   if (res_state.ple_fetch) s->ple_prefetch.end_pass(cur);
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
+  settle_experts(cur);
   if (res_state.ahead_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->ahead_side.join, 0));
   if (res_state.fold_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->fold_side.join, 0));
   kept_context_join(ps);
@@ -1838,6 +1820,21 @@ void kept_context_join(const Pass& ps) {
   if (!ps.s->kept_beside) return;
   CK(cudaStreamWaitEvent(ps.v.L.st, ps.v.L.side->join, 0));
   ps.s->kept_beside = false;
+}
+
+bool experts_move_beside(const Pass& ps) {
+  return ps.round && !ps.batch && ps.res && ps.s->experts_in.st && ps.v.L.st == ps.s->st;
+}
+
+void settle_experts(const Pass& ps) {
+  if (!ps.res || ps.res->experts_moving.empty()) return;
+  const cudaStream_t st = ps.v.L.st;
+  const SideStream& side = ps.s->experts_out;
+  CK(cudaEventRecord(side.join, side.st));
+  CK(cudaStreamWaitEvent(st, side.join, 0));
+  std::map<const ExpertCacheHead*, const ExpertCacheTables*> caches;
+  for (const ExpertCacheTables* t : std::exchange(ps.res->experts_moving, {})) caches.emplace(t->head, t);
+  for (const auto& [head, t] : caches) expert_cache_settle(*t, st);
 }
 
 void draft_step_range(const Pass& ps, int start, int end) {

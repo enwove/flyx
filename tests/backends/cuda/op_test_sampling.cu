@@ -554,7 +554,7 @@ void test_sample() {
       const LateSpan logits{d_big, d_big_late, size_t(4) * VL * sizeof(float)};
       if (dependent) write_late(&logits, 1, st);
       choose_rows(d_big, VL, VL, 4, P, 1, d_G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_outL, st, nullptr, 0,
-                  ChooseBy::either, false, dependent);
+                  ChooseBy::either, dependent);
       CK(cudaStreamEndCapture(st, &graph));
       CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
       CK(cudaGraphDestroy(graph));

@@ -64,8 +64,6 @@ struct DecodeProblem {
   bool cpu_backend;
   bool unlimited_device;
 
-  // The bounds the backend sets on `layer`'s expert cache; nullptr: it gives the layer none.
-  const RuntimeStateSnapshot::ExpertCacheLayer* cache_bounds(int layer) const;
   // A visit's scan of the low-bit copy, its block selection and refinement: their launches and syncs.
   double index_scan_ms() const;
 };
@@ -146,7 +144,6 @@ struct DecodeTask {
   size_t objects() const { return facts.manifest->objects.size(); }
   const interfaces::ResourceObject& object(int id) const { return facts.manifest->objects[size_t(id)]; }
   WalkResult walk(const WalkPlan& wp) const { return plan::walk(*facts.index, wp, problem.walk); }
-  bool session_resident(const interfaces::ResourceObject& o) const;
 };
 
 // A weight the residency holds and what that saves a round per byte.
@@ -165,7 +162,6 @@ struct DecodeDraft {
   double indexed_kv_worth_ms = 0.0;  // what the room K/V indexing would free saves a round as weights
   std::vector<HeldWeight> held;      // the weights the search placed on the device
   std::map<int, int> caches;         // the layers with an expert cache, and the experts a row routes to there
-  std::vector<int> slot_copies;      // residents with a host copy because their layer's cache replaces them
   bool any_streamed = false;         // a dense weight comes through the decode dense ring
   bool any_dense_cpu = false;        // a dense layer's MLP runs on the CPU
   std::unordered_map<int, DenseOffloadObject> cpu_dense;  // those layers' objects

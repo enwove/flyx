@@ -675,7 +675,7 @@ int main(int argc, char** argv) {
     };
     probe.expert_cache_layers = [](flyx_bmodel*, flyx_expert_cache_layer* out, uint32_t capacity, uint32_t* n) {
       *n = 1;
-      if (capacity > 0) out[0] = {0, INT32_MAX, 1};
+      if (capacity > 0) out[0] = {0, 1};
       return 0;
     };
     auto e = std::make_unique<Engine>();

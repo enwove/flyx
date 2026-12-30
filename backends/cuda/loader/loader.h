@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "backends/common/target_stacks.h"
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/expert_destination.h"
 #include "backends/cuda/loader/file_reads.h"
@@ -80,9 +81,21 @@ struct StateMap {
   std::vector<bool> ring;
 };
 
+using flyx::backends::StackForm;  // the form a stack of several formats is held in
+
 StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d);
 Adapters shape_adapters(const flyx_lora* l, int n);
 Adapters shape_adapters(const flyx_model_desc& d, const flyx_lora* l, int n);
+
+// WeightLoader binds into `sink` while this lives (null: into allocations of its own).
+struct SlabSinkGuard {
+  flyx_bmodel* model;
+  SlabSink* prev;
+  SlabSinkGuard(flyx_bmodel* m, SlabSink* s) noexcept : model(m), prev(m->slab_sink) { m->slab_sink = s; }
+  ~SlabSinkGuard() noexcept { model->slab_sink = prev; }
+  SlabSinkGuard(const SlabSinkGuard&) = delete;
+  SlabSinkGuard& operator=(const SlabSinkGuard&) = delete;
+};
 
 // Metadata retained by bind_skeleton() until materialize_from_disk() writes all paged weight objects directly from
 // disk into their final ObjectTable slabs (then freed immediately).
@@ -92,8 +105,6 @@ struct SkeletonData {
   std::vector<flyx_block> blocks;
   std::vector<flyx_state> states;
   flyx_model_desc desc{};
-  std::vector<char> is_draft;
-  std::vector<char> is_mtp;
   std::vector<std::vector<int>> phys_wls;
   int embed_wl = -1;
   int head_wl = -1;
@@ -165,6 +176,8 @@ class WeightLoader {
   WeightLoader& operator=(const WeightLoader&) = delete;
 
   flyx_bmodel* model() const { return m_; }
+  // Whether the weights bound go to a sink that only counts: no bytes to read, convert or copy for them.
+  bool measuring() const { return m_->slab_sink && m_->slab_sink->measure_only; }
   const LoadTimes& times() const { return times_; }
 
   // Wait for any in-flight asynchronous packed-weight copies and release the staging buffers and worker pool; the
@@ -368,7 +381,7 @@ class WeightLoader {
 // measure-only carving.  When `skip_selector_codebooks` is true on a FLYX_BLOCK_DFLASH2 block, sel_pred/sel_succ are
 // left unbound so they can live in their own paged drafter_weights slab (bind_dflash2_codebooks).
 Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_index, const StateMap& sm,
-                        const DraftQuants& dq, DraftQuant hc_dq, bool is_draft,
+                        const DraftQuants& dq, DraftQuant hc_dq,
                         const std::shared_ptr<const PagedExpertLayer>& deferred,
                         const EmbedBlock* tied_embed_src, int tied_embed_weight,
                         const PleBlock* existing_ple, bool skip_selector_codebooks = false);

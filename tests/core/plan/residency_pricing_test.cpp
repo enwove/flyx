@@ -9,9 +9,7 @@
 //   * a 904-row tail under a tight pinned budget refuses streaming where streaming is faster; a narrow first pass is
 //     solved against each pass's own budget, never pruned on the planned shape's tighter one; when no pass layout fits,
 //     the refusal is exact and names the pass;
-//   * one pass is the one-walk solve to the bit (decisions, all five keys, walks: the candidate's walk is reused), for
-//     subset certification and analytical placement;
-//   * a pricing callback answering nothing, throwing or not ok refuses the shape, never falls back; a joint search
+//   * a pricing callback that is missing, answers nothing, throws or is not ok refuses the shape; a joint search
 //     with a shape unbudgeted or unpriced claims no proof, one whose every shape was searched exactly does;
 //   * the ring-depth search is bounded by U = the minimum over the source and every actual pass of
 //     max(1, steps): at-bound depths search, mixed lists keep only legal depths, all-illegal explicit lists
@@ -185,23 +183,22 @@ std::vector<uint8_t> from_nothing(const ResourceManifest& m) {
   return std::vector<uint8_t>(m.objects.size(), kMoveInNoDeviceCopy);
 }
 
+std::vector<uint8_t> all_pinned(const ResourceManifest& m) { return std::vector<uint8_t>(m.objects.size(), 0); }
+
 PrefillBudgets generous() { return PrefillBudgets{4 * kGiB, 4 * kGiB, 8 * kGiB}; }
 
-// The one-walk solve of m: one ring depth, the bind's arena packing, every weight moving in from nothing.
+// A solve over m: one ring depth, the bind's arena packing, every host copy pinned and every weight moving in from
+// nothing.
 ResidencySolverInput solver_input(const Fixture& f, const HardwareSpeeds& hw, const ResourceManifest& m,
-                                  const HandPlanShape& shape, const PrefillBudgets& budgets) {
+                                  const HandPlanShape& shape) {
   ResidencySolverInput in;
   in.manifest = &m;
   in.shape = shape;
-  in.budgets = budgets;
   check(step_speeds(f, hw, m, &in.speeds), "the solve's step speeds");
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.include_lent_in_arena = true;
-  in.pack_resident_weights_in_pool = true;
-  in.price_move_in = true;
   in.move_in_source = from_nothing(m);
-  in.emit_hand_plan_json = false;
+  in.fixed_host_pageable = all_pinned(m);
   return in;
 }
 
@@ -306,7 +303,6 @@ ResidencySolverInput joint_input(const Fixture& f, const HardwareSpeeds& hw, Man
                                  int* refused_speed_calls = nullptr) {
   ResidencySolverInput in;
   in.shape = shape;
-  in.budgets = generous();
   in.candidate_shapes = candidates;
   in.build_manifest = std::move(build_manifest);
   in.build_speeds = [f, &hw, refused_speed_calls](const ResourceManifest& m, const HandPlanShape& s,
@@ -315,12 +311,9 @@ ResidencySolverInput joint_input(const Fixture& f, const HardwareSpeeds& hw, Man
     return step_speeds(f, hw, m, sp);
   };
   in.build_move_in_source_mask = [](const ResourceManifest& m) { return from_nothing(m); };
-  in.price_move_in = true;
+  in.build_fixed_host_pageable_mask = all_pinned;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.include_lent_in_arena = true;
-  in.pack_resident_weights_in_pool = true;
-  in.emit_hand_plan_json = false;
   return in;
 }
 
@@ -333,7 +326,7 @@ void test_analytical_crossover() {
     const HardwareSpeeds hw = speeds();
     const HandPlanShape shape{4096, ManifestOrder::pass_by_pass, 0, 2048};
     const ResourceManifest m = pass_manifest(f, 0, 2048);
-    ResidencySolverInput in = solver_input(f, hw, m, shape, generous());
+    ResidencySolverInput in = solver_input(f, hw, m, shape);
     PricingFactory fac{f, &hw, 0, 4096};
     in.build_prefill_pricing = fac.callback();
     const auto oracle = solve_prefill_residency(in);
@@ -354,15 +347,18 @@ void test_fence_flips_winner_and_move_in_once() {
   const HandPlanShape plan{4096, ManifestOrder::pass_by_pass, 0, 2048};
   const ResourceManifest m = pass_manifest(f, 0, 2048);
   const int x = id_of(m, "x");
-  ResidencySolverInput in = solver_input(f, hw, m, plan, generous());
+  ResidencySolverInput in = solver_input(f, hw, m, plan);
 
+  PricingFactory first_pass{f, &hw, 0, 2048};
+  in.shape.rows = 2048;
+  in.build_prefill_pricing = first_pass.callback();
   const ResidencySolverResult one = solve_prefill_residency(in);
-  check(one.ok && one.walk_plan.keep[size_t(x)] == Keep::streamed, "one walk: X streamed");
+  check(one.ok && one.walk_plan.keep[size_t(x)] == Keep::streamed, "one pass: X streamed");
   check(near(one.timing.total_ms, 12.148) && one.timing.move_in.ms == 0.0,
-        "one walk: X's pull hides 4 of 10 ms: 10 + 2.048 + 0.1, nothing moves in");
-  check(!one.prefill_quote, "no pricing, no quote");
+        "one pass: X's pull hides 4 of 10 ms: 10 + 2.048 + 0.1, nothing moves in");
 
   PricingFactory fac{f, &hw, 0, 4096};
+  in.shape = plan;
   in.build_prefill_pricing = fac.callback();
   const ResidencySolverResult two = solve_prefill_residency(in);
   check(two.ok && two.walk_plan.keep[size_t(x)] == Keep::resident, "two fenced passes: X resident");
@@ -406,9 +402,13 @@ void test_tail_budget_refuses_streaming() {
   const HandPlanShape plan{5000, ManifestOrder::pass_by_pass, 0, 4096};
   const ResourceManifest m = pass_manifest(f, 0, 4096);
   const int x = id_of(m, "x");
-  ResidencySolverInput in = solver_input(f, hw, m, plan, generous());
+  ResidencySolverInput in = solver_input(f, hw, m, plan);
+  PricingFactory first_pass{f, &hw, 0, 4096};
+  in.shape.rows = 4096;
+  in.build_prefill_pricing = first_pass.callback();
   const ResidencySolverResult one = solve_prefill_residency(in);
-  check(one.ok && one.walk_plan.keep[size_t(x)] == Keep::streamed, "one walk on the planned budget: X streamed");
+  check(one.ok && one.walk_plan.keep[size_t(x)] == Keep::streamed, "the first pass alone: X streamed");
+  in.shape = plan;
 
   PrefillBudgets tail = generous();
   tail.pinned_bytes = 50 * kMiB;
@@ -443,7 +443,7 @@ void test_tail_budget_refuses_streaming() {
 }
 
 // The planned shape's budget cannot hold X beside the 4096-row pass's workspace; each pass's own budget can.  The
-// prune reads the passes, so resident X is found (the one-walk solve on the planned budget finds nothing).
+// prune reads the passes, so resident X is found (the 4096-row pass on the planned budget finds nothing).
 void test_narrow_first_pass_not_pruned_on_planned_budget() {
   const Fixture f;
   const HardwareSpeeds hw = speeds();
@@ -452,9 +452,14 @@ void test_narrow_first_pass_not_pruned_on_planned_budget() {
   const int x = id_of(m, "x");
   PrefillBudgets planned = generous();
   planned.device_bytes = f.x_bytes + 2 * kMiB;  // X plus 4 MiB of workspace does not fit; nor does X in the arena
-  ResidencySolverInput in = solver_input(f, hw, m, plan, planned);
+  ResidencySolverInput in = solver_input(f, hw, m, plan);
+  PricingFactory wide_pass{f, &hw, 0, 4096};
+  wide_pass.budgets = planned;
+  in.shape.rows = 4096;
+  in.build_prefill_pricing = wide_pass.callback();
   const ResidencySolverResult one = solve_prefill_residency(in);
-  check(!one.ok, "the one-walk solve on the planned budget finds nothing");
+  check(!one.ok, "the 4096-row pass alone on the planned budget finds nothing");
+  in.shape = plan;
 
   PricingFactory fac{f, &hw, 0, 4608, {512}};
   fac.budget_for_shape = [planned](const HandPlanShape& s) -> std::optional<PrefillBudgets> {
@@ -471,41 +476,6 @@ void test_narrow_first_pass_not_pruned_on_planned_budget() {
         "resident: 22.808 ms (streaming would pay 24.808)");
 }
 
-// One pass whose manifest is the solved one: the same solve to the bit, with the candidate's walk reused.
-void test_single_pass_equals_one_walk() {
-  for (int extra : {0, 12}) {
-    Fixture f;
-    f.extra_weights = extra;  // 13 weights exceed the small certificate limit
-    const HardwareSpeeds hw = speeds();
-    const HandPlanShape plan{2048, ManifestOrder::pass_by_pass, 0, 2048};
-    const ResourceManifest m = pass_manifest(f, 0, 2048);
-    PrefillBudgets b = generous();
-    b.device_bytes = f.x_bytes + 64 * kMiB;  // a bound the searches read
-    ResidencySolverInput in = solver_input(f, hw, m, plan, b);
-    const ResidencySolverResult one = solve_prefill_residency(in);
-    PricingFactory fac{f, &hw, 0, 2048};
-    fac.budgets = b;
-    in.build_prefill_pricing = fac.callback();
-    const ResidencySolverResult two = solve_prefill_residency(in);
-    const std::string what = extra ? " (allocation)" : " (subset certificate)";
-    check(one.ok && two.ok, "both solve" + what);
-    check(two.search_method == one.search_method && two.exact == one.exact &&
-              two.search_method == (extra ? "analytical" : "exact_subsets"),
-          "the same search" + what);
-    check(same_walk_plan(one.walk_plan, two.walk_plan), "the same decisions" + what);
-    check(two.prefill_quote && two.prefill_quote->passes.size() == 1 &&
-              same_keys(two.prefill_quote->keys, keys_of(one.timing, one.walk_result)),
-          "the same five keys" + what);
-    check(two.timing.total_ms == one.timing.total_ms && two.timing.pass_ms == one.timing.pass_ms &&
-              two.timing.ttft_ms == one.timing.ttft_ms && two.timing.move_in.ms == one.timing.move_in.ms,
-          "the same total, pass, ttft and move-in to the bit" + what);
-    check(two.held_vram_bytes == one.held_vram_bytes && two.pinned_peak_bytes == one.pinned_peak_bytes &&
-              two.private_host_ram_bytes == one.private_host_ram_bytes,
-          "the same peaks" + what);
-    check(two.walks_evaluated == one.walks_evaluated, "no walk more: each candidate's walk is the quote's" + what);
-  }
-}
-
 // The allocation over the work's two passes finds the fence's winner too, and counts every pass walk.
 void check_allocation_over_passes(int extra) {
   Fixture f;
@@ -515,7 +485,7 @@ void check_allocation_over_passes(int extra) {
   const ResourceManifest m = pass_manifest(f, 0, 2048);
   // Keep the host tier fixed across sizes so this isolates residency decisions from ring repair.
   const PrefillBudgets capacity{8 * kGiB, 8 * kGiB, 16 * kGiB};
-  ResidencySolverInput in = solver_input(f, hw, m, plan, capacity);
+  ResidencySolverInput in = solver_input(f, hw, m, plan);
   in.certify_small_domain = false;
   PricingFactory fac{f, &hw, 0, 4096};
   fac.budgets = capacity;
@@ -530,14 +500,13 @@ void check_allocation_over_passes(int extra) {
         "the result is its decisions' quote");
 }
 
-// Shapes compare by their quotes: one 4096-row pass (14.196 ms) beats two 2048-row passes (22.296 ms), although the
-// one-walk solve of the 2048-row shape's manifest (12.148 ms) beats both.
+// Shapes compare by their quotes: one 4096-row pass (14.196 ms) beats two 2048-row passes (22.296 ms), although one
+// of those two alone (12.148 ms) beats both.
 void test_shapes_compare_by_quotes() {
   const Fixture f;
   const HardwareSpeeds hw = speeds();
   ResidencySolverInput in;
   in.shape = HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 4096};
-  in.budgets = generous();
   in.candidate_shapes = {HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 2048},
                          HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 4096}};
   in.build_manifest = [f](const HandPlanShape& s) { return pass_manifest(f, 0, s.pass_rows); };
@@ -545,16 +514,9 @@ void test_shapes_compare_by_quotes() {
     return step_speeds(f, hw, m, sp);
   };
   in.build_move_in_source_mask = [](const ResourceManifest& m) { return from_nothing(m); };
-  in.price_move_in = true;
+  in.build_fixed_host_pageable_mask = all_pinned;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.include_lent_in_arena = true;
-  in.pack_resident_weights_in_pool = true;
-  in.emit_hand_plan_json = false;
-
-  const ResidencySolverResult old = solve_prefill_residency(in);
-  check(old.ok && old.hand_plan.shape.pass_rows == 2048 && near(old.timing.total_ms, 12.148),
-        "one walk per shape: the 2048-row manifest's 12.148 ms wins");
 
   PricingFactory fac{f, &hw, 0, 4096};
   in.build_prefill_pricing = fac.callback();
@@ -571,14 +533,16 @@ void test_shapes_compare_by_quotes() {
         "each shape's summary is its quote: 22.296 and 14.196 ms");
 }
 
-// A callback answering nothing, throwing or giving a pricing that is not ok refuses the shape: no one-walk fallback.
+// A callback answering nothing, throwing or giving a pricing that is not ok refuses the shape.
 void test_bad_callbacks_refuse() {
   const Fixture f;
   const HardwareSpeeds hw = speeds();
   const HandPlanShape plan{4096, ManifestOrder::pass_by_pass, 0, 2048};
   const ResourceManifest m = pass_manifest(f, 0, 2048);
-  ResidencySolverInput in = solver_input(f, hw, m, plan, generous());
-  check(solve_prefill_residency(in).ok, "the one-walk solve succeeds on the same input");
+  ResidencySolverInput in = solver_input(f, hw, m, plan);
+  PricingFactory good{f, &hw, 0, 4096};
+  in.build_prefill_pricing = good.callback();
+  check(solve_prefill_residency(in).ok, "a pricing without a fault solves the same input");
   const std::pair<PricingFactory::Fault, const char*> faults[] = {
       {PricingFactory::Fault::null, "answered nothing"},
       {PricingFactory::Fault::thrown, "threw: no pricing today"},
@@ -593,21 +557,22 @@ void test_bad_callbacks_refuse() {
     check(contains(r.error, "prefill pricing") && contains(r.error, why), std::string("the error says ") + why);
     check(r.walks_evaluated == 0, "nothing was walked");
   }
+  in.build_prefill_pricing = {};
+  const ResidencySolverResult unpriced = solve_prefill_residency(in);
+  check(!unpriced.ok && !unpriced.exact && unpriced.walks_evaluated == 0 && contains(unpriced.error, "prefill pricing"),
+        "an input without a pricing callback is refused before any walk");
 
   // A joint search: the 2048-row shape is refused, the 4096-row shape solves; the result is no longer exact.
   ResidencySolverInput joint;
   joint.shape = HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 4096};
-  joint.budgets = generous();
   joint.candidate_shapes = {HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 2048},
                             HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 4096}};
   joint.build_manifest = [f](const HandPlanShape& s) { return pass_manifest(f, 0, s.pass_rows); };
   joint.build_speeds = [f, &hw](const ResourceManifest& mm, const HandPlanShape&, PrefillStepSpeeds* sp,
                                 std::string*) { return step_speeds(f, hw, mm, sp); };
+  joint.build_fixed_host_pageable_mask = all_pinned;
   joint.candidate_pull_ahead = {1};
   joint.candidate_stage_ahead = {1};
-  joint.include_lent_in_arena = true;
-  joint.pack_resident_weights_in_pool = true;
-  joint.emit_hand_plan_json = false;
   PricingFactory fac{f, &hw, 0, 4096};
   fac.fault = PricingFactory::Fault::thrown;
   fac.faulty = [](const HandPlanShape& s) { return s.pass_rows == 2048; };
@@ -629,15 +594,17 @@ void test_joint_failure_claims() {
   tiny.device_bytes = 8 * kMiB;  // X fits neither resident nor in the arena
   ResidencySolverInput joint;
   joint.shape = HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 4096};
-  joint.budgets = tiny;
   joint.candidate_shapes = {HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 2048},
                             HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 4096}};
   joint.build_manifest = [f](const HandPlanShape& s) { return pass_manifest(f, 0, s.pass_rows); };
   joint.build_speeds = [f, &hw](const ResourceManifest& m, const HandPlanShape&, PrefillStepSpeeds* sp,
                                 std::string*) { return step_speeds(f, hw, m, sp); };
+  joint.build_fixed_host_pageable_mask = all_pinned;
   joint.candidate_pull_ahead = {1};
   joint.candidate_stage_ahead = {1};
-  joint.emit_hand_plan_json = false;
+  PricingFactory every_shape{f, &hw, 0, 4096};
+  every_shape.budgets = tiny;
+  joint.build_prefill_pricing = every_shape.callback();
 
   const ResidencySolverResult all = solve_prefill_residency(joint);
   check(!all.ok && all.exact && contains(all.error, "no candidate shape fits budgets"),
@@ -686,7 +653,7 @@ void test_pull_ahead_search_bound() {
             pricing->manifest(0)->steps.size() == 3 && pricing->manifest(1)->steps.size() == 2,
         "a 3-step long pass and a 2-step tail: the pricing bound is the tail's 2");
 
-  ResidencySolverInput in = solver_input(f, hw, m, plan, generous());
+  ResidencySolverInput in = solver_input(f, hw, m, plan);
   in.build_prefill_pricing = fac.callback();
 
   in.candidate_pull_ahead = {2};
@@ -728,17 +695,18 @@ void test_pull_ahead_search_bound() {
   const ResidencySolverResult def1 = solve_prefill_residency(in);
   check(def1.ok && def1.walk_plan.pull_ahead == 1, "a bound of 1: the defaults filter to depth 1 alone");
 
-  // Without a pricing the source manifest alone bounds the search (U = its 3 steps), with the same rules.
-  ResidencySolverInput plain = solver_input(f, hw, m, plan, generous());
-  plain.candidate_pull_ahead = {4};
-  const ResidencySolverResult no_pricing = solve_prefill_residency(plain);
-  check(!no_pricing.ok && no_pricing.fail_kind == ResidencyFailKind::other &&
-            contains(no_pricing.error, "pull_ahead candidates {4}") && contains(no_pricing.error, "[1, 3]"),
-        "without a pricing, a depth over the source's steps refuses instead of becoming 1");
-  plain.candidate_pull_ahead = {4, 2};
-  const ResidencySolverResult plain_mixed = solve_prefill_residency(plain);
-  check(plain_mixed.ok && plain_mixed.walk_plan.pull_ahead == 2,
-        "without a pricing, a mixed list keeps the source-legal depth");
+  // The long pass alone: its own 3 steps bound the search, with the same rules.
+  PricingFactory long_pass{f, &hw, 0, 4096};
+  in.shape.rows = 4096;
+  in.build_prefill_pricing = long_pass.callback();
+  in.candidate_pull_ahead = {4};
+  const ResidencySolverResult past = solve_prefill_residency(in);
+  check(!past.ok && past.fail_kind == ResidencyFailKind::other &&
+            contains(past.error, "pull_ahead candidates {4}") && contains(past.error, "[1, 3]"),
+        "a depth over the only pass's steps refuses instead of becoming 1");
+  in.candidate_pull_ahead = {4, 2};
+  const ResidencySolverResult legal = solve_prefill_residency(in);
+  check(legal.ok && legal.walk_plan.pull_ahead == 2, "a mixed list keeps the depth that pass admits");
 }
 
 // Every pass manifest carries two objects under one stable key, so projecting any candidate onto it is refused
@@ -762,7 +730,7 @@ void test_unquoted_quote_is_no_proof() {
   check(!q.valid && !q.feasible && contains(q.error, "share one stable key"),
         "an independent quote of the floor plan is refused at the projection, unquoted");
 
-  ResidencySolverInput in = solver_input(f, hw, m, plan, generous());
+  ResidencySolverInput in = solver_input(f, hw, m, plan);
   in.build_prefill_pricing = fac.callback();
   const ResidencySolverResult r = solve_prefill_residency(in);
   check(!r.ok && !r.exact && !r.prefill_quote, "every leaf unquoted: refused, and not exact");
@@ -782,7 +750,7 @@ void test_walk_budget_fence() {
   const ResourceManifest m = pass_manifest(f, 0, 2048);
   const int x = id_of(m, "x");
   auto solve_fence = [&](size_t max_walks) {
-    ResidencySolverInput in = solver_input(f, hw, m, plan, generous());
+    ResidencySolverInput in = solver_input(f, hw, m, plan);
     PricingFactory fac{f, &hw, 0, 4096};
     in.build_prefill_pricing = fac.callback();
     in.max_walks = max_walks;
@@ -821,7 +789,7 @@ void test_walk_budget_reuses_single_pass_walk() {
   const ResourceManifest m = pass_manifest(f, 0, 2048);
   const int x = id_of(m, "x");
   auto solve_one = [&](size_t max_walks) {
-    ResidencySolverInput in = solver_input(f, hw, m, plan, generous());
+    ResidencySolverInput in = solver_input(f, hw, m, plan);
     PricingFactory fac{f, &hw, 0, 2048};
     in.build_prefill_pricing = fac.callback();
     in.max_walks = max_walks;
@@ -940,7 +908,7 @@ void test_walk_budget_rejection_midway_counts_walks() {
         "the projection refusal happens before any charge for pass 1: the budget is not exhausted by it");
 
   auto solve_rej = [&](size_t max_walks) {
-    ResidencySolverInput in = solver_input(f, hw, m, plan, generous());
+    ResidencySolverInput in = solver_input(f, hw, m, plan);
     PricingFactory fac2 = make_fac();
     in.build_prefill_pricing = fac2.callback();
     in.max_walks = max_walks;
@@ -987,19 +955,15 @@ void test_walk_budget_shared_across_shapes_and_allocation() {
   auto solve_shapes = [&](size_t max_walks) {
     ResidencySolverInput in;
     in.shape = HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 4096};
-    in.budgets = generous();
     in.candidate_shapes = {HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 2048},
                            HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 4096}};
     in.build_manifest = [f](const HandPlanShape& s) { return pass_manifest(f, 0, s.pass_rows); };
     in.build_speeds = [f, &hw](const ResourceManifest& mm, const HandPlanShape&, PrefillStepSpeeds* sp,
                                std::string*) { return step_speeds(f, hw, mm, sp); };
     in.build_move_in_source_mask = [](const ResourceManifest& mm) { return from_nothing(mm); };
-    in.price_move_in = true;
+    in.build_fixed_host_pageable_mask = all_pinned;
     in.candidate_pull_ahead = {1};
     in.candidate_stage_ahead = {1};
-    in.include_lent_in_arena = true;
-    in.pack_resident_weights_in_pool = true;
-    in.emit_hand_plan_json = false;
     PricingFactory fac{f, &hw, 0, 4096};
     in.build_prefill_pricing = fac.callback();
     in.max_walks = max_walks;
@@ -1035,7 +999,7 @@ void test_walk_budget_shared_across_shapes_and_allocation() {
   const ResourceManifest km = pass_manifest(kf, 0, 2048);
   const int kx = id_of(km, "x");
   auto solve_allocation = [&](size_t max_walks) {
-    ResidencySolverInput in = solver_input(kf, hw, km, plan, generous());
+    ResidencySolverInput in = solver_input(kf, hw, km, plan);
     PricingFactory fac{kf, &hw, 0, 4096};
     in.build_prefill_pricing = fac.callback();
     in.max_walks = max_walks;
@@ -1075,11 +1039,10 @@ void test_refused_manifests_no_walk_no_publish() {
   {
     ResourceManifest m = pass_manifest(f, 0, 2048);
     m.refusal = "backend refused rows=2048: boom";
-    ResidencySolverInput in = solver_input(f, hw, m, plan, generous());
-    in.emit_hand_plan_json = true;
+    ResidencySolverInput in = solver_input(f, hw, m, plan);
     const ResidencySolverResult r = solve_prefill_residency(in);
     check(!r.ok && r.fail_kind == ResidencyFailKind::other && !r.exact && r.walks_evaluated == 0 &&
-              !r.prefill_quote && r.plan_json.empty(),
+              !r.prefill_quote && r.walk_plan.keep.empty(),
           "refused with data: refused before any walk, and nothing is published");
     check(contains(r.error, "manifest refused: backend refused rows=2048: boom"),
           "refused with data: the reason is kept verbatim");
@@ -1090,13 +1053,11 @@ void test_refused_manifests_no_walk_no_publish() {
     ResidencySolverInput in;
     in.manifest = &m;
     in.shape = plan;
-    in.budgets = generous();
     in.candidate_pull_ahead = {1};
     in.candidate_stage_ahead = {1};
-    in.emit_hand_plan_json = true;
     const ResidencySolverResult r = solve_prefill_residency(in);
     check(!r.ok && r.fail_kind == ResidencyFailKind::other && !r.exact && r.walks_evaluated == 0 &&
-              r.plan_json.empty(),
+              r.walk_plan.keep.empty(),
           "only-refusal empty: refused before any walk, and nothing is published");
     check(contains(r.error, "manifest refused: backend refused rows=2048: boom") &&
               !contains(r.error, "has no steps"),
@@ -1105,12 +1066,11 @@ void test_refused_manifests_no_walk_no_publish() {
   {
     ResourceManifest m = pass_manifest(f, 0, 2048);
     m.refusal = "backend refused rows=2048: boom";
-    ResidencySolverInput in = solver_input(f, hw, m, plan, generous());
+    ResidencySolverInput in = solver_input(f, hw, m, plan);
     PricingFactory fac{f, &hw, 0, 2048};
     in.build_prefill_pricing = fac.callback();
-    in.emit_hand_plan_json = true;
     const ResidencySolverResult r = solve_prefill_residency(in);
-    check(!r.ok && fac.calls == 0 && r.walks_evaluated == 0 && r.plan_json.empty(),
+    check(!r.ok && fac.calls == 0 && r.walks_evaluated == 0 && r.walk_plan.keep.empty(),
           "refused with data and a pricing callback: the pricing is never asked and nothing walks");
   }
   {
@@ -1123,12 +1083,11 @@ void test_refused_manifests_no_walk_no_publish() {
       tail.refusal = "backend refused the narrow tail rows=904";
       return tail;
     };
-    ResidencySolverInput in = solver_input(f, hw, m, plan5000, generous());
+    ResidencySolverInput in = solver_input(f, hw, m, plan5000);
     in.build_prefill_pricing = fac.callback();
-    in.emit_hand_plan_json = true;
     const ResidencySolverResult r = solve_prefill_residency(in);
     check(fac.calls == 1 && !r.ok && r.fail_kind == ResidencyFailKind::other && !r.exact &&
-              r.walks_evaluated == 0 && !r.prefill_quote && r.plan_json.empty(),
+              r.walks_evaluated == 0 && !r.prefill_quote && r.walk_plan.keep.empty(),
           "narrow-tail pricing refused: no walk, no quote, no published plan");
     check(contains(r.error, "prefill pricing") && contains(r.error, "pass 1 [4096, 5000)") &&
               contains(r.error, "manifest refused: backend refused the narrow tail rows=904"),
@@ -1156,6 +1115,8 @@ void test_joint_refused_shapes() {
           return m;
         },
         shape4096, shapes, &refused_speed_calls);
+    PricingFactory fac{f, &hw, 0, 4096};
+    in.build_prefill_pricing = fac.callback();
     const ResidencySolverResult r = solve_prefill_residency(in);
     check(r.ok && r.hand_plan.shape.pass_rows == 4096 && !r.exact && refused_speed_calls == 0,
           "mixed, data refusal: the feasible 4096-row shape wins, the refused shape never reaches speeds");
@@ -1206,9 +1167,8 @@ void test_joint_refused_shapes() {
         shape4096, shapes);
     PricingFactory fac{f, &hw, 0, 4096};
     in.build_prefill_pricing = fac.callback();
-    in.emit_hand_plan_json = true;
     const ResidencySolverResult r = solve_prefill_residency(in);
-    check(!r.ok && !r.exact && r.walks_evaluated == 0 && fac.calls == 0 && r.plan_json.empty(),
+    check(!r.ok && !r.exact && r.walks_evaluated == 0 && fac.calls == 0 && r.walk_plan.keep.empty(),
           "all refused: no pricing, no walk, no published plan");
     check(contains(r.error, "not a proof") && !contains(r.error, "no candidate shape fits budgets") &&
               contains(r.error, "shape 4096 refused empty"),
@@ -1255,7 +1215,6 @@ int main() {
   test_fence_flips_winner_and_move_in_once();
   test_tail_budget_refuses_streaming();
   test_narrow_first_pass_not_pruned_on_planned_budget();
-  test_single_pass_equals_one_walk();
   for (int extra : {0, 12, 96}) check_allocation_over_passes(extra);
   test_shapes_compare_by_quotes();
   test_bad_callbacks_refuse();

@@ -188,16 +188,7 @@ int main() {
         return it == fs.end() ? std::string() : it->second;
       });
       os::HostMemory nested = m128;
-      nested.cgroup_v2 = cg.v2;
-      nested.cgroup_limit = cg.limit;
-      nested.cgroup_available = cg.available;
-      nested.cgroup_non_file_available = cg.non_file_available;
-      nested.cgroup_current = cg.current;
-      nested.cgroup_anon = cg.anon;
-      nested.cgroup_shmem = cg.shmem;
-      nested.cgroup_kernel = cg.kernel;
-      nested.cgroup_active_file = cg.active_file;
-      nested.cgroup_inactive_file = cg.inactive_file;
+      nested.cgroup = cg;
       nested.total = std::min(nested.total, cg.limit);
       nested.available = std::min(nested.available, cg.available);
       plan::HostKeepProfile p_cg;
@@ -207,24 +198,24 @@ int main() {
     }
 
     // Linux >= 7.0 warm driver pool inside a memory-limited cgroup v2: cuMemCreate(HOST) reuses the idle pool
-    // (cgroup_pinnable_available = 24 GiB) without raising memory.current, while pageable/anon allocations stay capped
-    // by cgroup_available (6 GiB) so they cannot OOM-kill the container when global MemFree is high.
+    // (cgroup.pinnable_available = 24 GiB) without raising memory.current, while pageable/anon allocations stay capped
+    // by cgroup.available (6 GiB) so they cannot OOM-kill the container when global MemFree is high.
     {
       os::HostMemory warm = m128;
       warm.host_total = 64 * kGiB;
       warm.host_available = 31 * kGiB;
       warm.cma_free = 300 * kMiB;
-      warm.cgroup_v2 = true;
-      warm.cgroup_limit = 45 * kGiB;
-      warm.cgroup_current = 39 * kGiB;
-      warm.cgroup_anon = 20 * kGiB;
-      warm.cgroup_kernel = 18 * kGiB + 512 * kMiB;
-      warm.cgroup_kernel_reclaimable = 18 * kGiB;
-      warm.cgroup_available = 6 * kGiB;
-      warm.cgroup_non_file_available = 6 * kGiB;
-      warm.cgroup_pinnable_available = 24 * kGiB;
-      warm.total = warm.cgroup_limit;
-      warm.available = warm.cgroup_available;
+      warm.cgroup.v2 = true;
+      warm.cgroup.limit = 45 * kGiB;
+      warm.cgroup.current = 39 * kGiB;
+      warm.cgroup.anon = 20 * kGiB;
+      warm.cgroup.kernel = 18 * kGiB + 512 * kMiB;
+      warm.cgroup.kernel_reclaimable = 18 * kGiB;
+      warm.cgroup.available = 6 * kGiB;
+      warm.cgroup.non_file_available = 6 * kGiB;
+      warm.cgroup.pinnable_available = 24 * kGiB;
+      warm.total = warm.cgroup.limit;
+      warm.available = warm.cgroup.available;
 
       plan::HostKeepProfile p_warm;
       p_warm.cgroup_kernel_accounted = true;
@@ -233,20 +224,20 @@ int main() {
       check(plan::host_pinnable_available(warm, p_warm) == 24 * kGiB,
             "warm driver pool: host_pinnable_available exposes reusable pool headroom (24 GiB)");
       os::HostMemory warm_fallback = warm;
-      warm_fallback.cgroup_pinnable_available = UINT64_MAX;
+      warm_fallback.cgroup.pinnable_available = UINT64_MAX;
       check(plan::host_pinnable_available(warm_fallback, p_warm) == 24 * kGiB,
-            "warm driver pool: host_pinnable_available fallback subtracts cgroup_kernel_reclaimable via cgroup_non_file");
+            "warm driver pool: host_pinnable_available fallback subtracts cgroup.kernel_reclaimable via cgroup_non_file");
       check(plan::ple_host_room(warm, 0, -1, p_warm) == 6 * kGiB - keep,
             "warm driver pool: pageable PLE host room stays capped by pageable headroom");
       check(plan::ple_host_room(warm, kGiB, 0, p_warm) == 5 * kGiB,
             "an explicit zero reserve still leaves previously reserved bytes untouched");
       check(plan::ple_host_room({}, 0, -1) == 0, "unknown host memory cannot admit a PLE table");
 
-      // Reusing 6 GiB from an 18 GiB warm driver pool keeps cgroup_kernel flat while reducing cgroup_kernel_reclaimable
+      // Reusing 6 GiB from an 18 GiB warm driver pool keeps cgroup.kernel flat while reducing cgroup.kernel_reclaimable
       // by 6 GiB (live kernel grows by 6 GiB); observe_first_session still detects cgroup_kernel_accounted with 0 extra.
       os::HostMemory after_reuse = warm;
-      after_reuse.cgroup_kernel_reclaimable -= 6 * kGiB;
-      after_reuse.cgroup_pinnable_available -= 6 * kGiB;
+      after_reuse.cgroup.kernel_reclaimable -= 6 * kGiB;
+      after_reuse.cgroup.pinnable_available -= 6 * kGiB;
       after_reuse.host_available -= 6 * kGiB;
       plan::HostKeepProfile cold_detect;
       check(plan::observe_first_session(&cold_detect, warm, after_reuse, 6 * kGiB, 6 * kGiB) &&
@@ -264,26 +255,26 @@ int main() {
 
     // Cgroup v2 kernel-accounted pinned memory detection (at first session) and cgroup ceiling.
     os::HostMemory cg_before = m128;
-    cg_before.cgroup_v2 = true;
-    cg_before.cgroup_limit = 30 * kGiB;
-    cg_before.cgroup_current = 8 * kGiB;
-    cg_before.cgroup_active_file = 1 * kGiB;
-    cg_before.cgroup_inactive_file = 2 * kGiB;
-    cg_before.cgroup_anon = 1 * kGiB;
-    cg_before.cgroup_shmem = 512 * kMiB;
-    cg_before.cgroup_kernel = 3500 * kMiB;
-    cg_before.cgroup_available = 25 * kGiB;
-    cg_before.cgroup_non_file_available = 25 * kGiB;
-    cg_before.total = cg_before.cgroup_limit;
-    cg_before.available = cg_before.cgroup_available;
+    cg_before.cgroup.v2 = true;
+    cg_before.cgroup.limit = 30 * kGiB;
+    cg_before.cgroup.current = 8 * kGiB;
+    cg_before.cgroup.active_file = 1 * kGiB;
+    cg_before.cgroup.inactive_file = 2 * kGiB;
+    cg_before.cgroup.anon = 1 * kGiB;
+    cg_before.cgroup.shmem = 512 * kMiB;
+    cg_before.cgroup.kernel = 3500 * kMiB;
+    cg_before.cgroup.available = 25 * kGiB;
+    cg_before.cgroup.non_file_available = 25 * kGiB;
+    cg_before.total = cg_before.cgroup.limit;
+    cg_before.available = cg_before.cgroup.available;
 
     os::HostMemory cg_after = cg_before;
     const uint64_t planned_kv = 18 * kGiB;
     const uint64_t real_extra = 480 * kMiB;
-    cg_after.cgroup_kernel += planned_kv;
-    cg_after.cgroup_anon += 180 * kMiB;
-    cg_after.cgroup_shmem += 300 * kMiB;
-    cg_after.cgroup_current += planned_kv + real_extra;
+    cg_after.cgroup.kernel += planned_kv;
+    cg_after.cgroup.anon += 180 * kMiB;
+    cg_after.cgroup.shmem += 300 * kMiB;
+    cg_after.cgroup.current += planned_kv + real_extra;
     cg_after.process_anon += 180 * kMiB;
     cg_after.process_shmem += 300 * kMiB;
     // Simulate +1.2% proportional pinning overhead in MemAvailable drop beyond cgroup delta.
@@ -302,8 +293,8 @@ int main() {
     // measured_extra + physical floor + pin_overhead_ppm.
     const uint64_t cg_budget = plan::kv_host_budget(cg_before, -1, 0, -1, measured).total;
     const uint64_t expected_cg_keep = 64 * kMiB + 300 * kMiB + real_extra;
-    const uint64_t raw_cg_spare = cg_before.cgroup_available - expected_cg_keep;
-    check(cg_budget < raw_cg_spare && cg_budget > raw_cg_spare - 512 * kMiB && cg_budget < cg_before.cgroup_limit,
+    const uint64_t raw_cg_spare = cg_before.cgroup.available - expected_cg_keep;
+    check(cg_budget < raw_cg_spare && cg_budget > raw_cg_spare - 512 * kMiB && cg_budget < cg_before.cgroup.limit,
           "cgroup v2 kernel-accounted host caps K/V to cgroup pinnable room minus measured keep and pin overhead");
 
     // Windows-shaped HostMemory: min_free=0, watermark_headroom=0, process_shmem=0, pinned allocations appear in
@@ -336,19 +327,19 @@ int main() {
     // and NOT misattribute the planned mapped K/V or lazily-faulted checkpoints/pageable K/V as measured_extra.
     {
       os::HostMemory l515_before = cg_before;
-      l515_before.cgroup_kernel = 0;
-      l515_before.cgroup_current = 6 * kGiB;
-      l515_before.cgroup_anon = 900 * kMiB;
-      l515_before.cgroup_shmem = 500 * kMiB;
+      l515_before.cgroup.kernel = 0;
+      l515_before.cgroup.current = 6 * kGiB;
+      l515_before.cgroup.anon = 900 * kMiB;
+      l515_before.cgroup.shmem = 500 * kMiB;
       os::HostMemory l515_after = l515_before;
       const uint64_t planned_total = 23 * kGiB;
       const uint64_t planned_mapped = 17 * kGiB;
       const uint64_t planned_shmem = planned_total - planned_mapped;
       const uint64_t real_extra = 250 * kMiB;
-      l515_after.cgroup_kernel = 0;  // Linux 5.15 omits `kernel` from memory.stat
-      l515_after.cgroup_anon += 50 * kMiB;
-      l515_after.cgroup_shmem += planned_shmem + 200 * kMiB;
-      l515_after.cgroup_current += planned_total + real_extra;
+      l515_after.cgroup.kernel = 0;  // Linux 5.15 omits `kernel` from memory.stat
+      l515_after.cgroup.anon += 50 * kMiB;
+      l515_after.cgroup.shmem += planned_shmem + 200 * kMiB;
+      l515_after.cgroup.current += planned_total + real_extra;
       // Linux /proc/self/status RssShmem counts BOTH cuMemCreate(HOST) mapped K/V and cudaHostAlloc.
       l515_after.process_anon += 50 * kMiB;
       l515_after.process_shmem += planned_total + 200 * kMiB;
@@ -362,7 +353,7 @@ int main() {
       // Even when NVIDIA driver KReclaimable pool reuse keeps cgroup_current delta equal to shmem alone,
       // RssShmem covering full planned_total must still report exact real_extra (~250 MiB), not planned_mapped!
       os::HostMemory reuse_after = l515_after;
-      reuse_after.cgroup_current = l515_before.cgroup_current + planned_shmem + real_extra;
+      reuse_after.cgroup.current = l515_before.cgroup.current + planned_shmem + real_extra;
       plan::HostKeepProfile p_reuse;
       check(plan::observe_first_session(&p_reuse, l515_before, reuse_after, planned_total, planned_mapped) &&
                 p_reuse.has_measurement && p_reuse.measured_extra == real_extra,
@@ -374,9 +365,9 @@ int main() {
       os::HostMemory lazy_peak = l515_before;
       lazy_peak.process_shmem += planned_mapped + 4 * kGiB;
       lazy_peak.process_anon += 200 * kMiB;
-      lazy_peak.cgroup_shmem += 4 * kGiB;
-      lazy_peak.cgroup_anon += 200 * kMiB;
-      lazy_peak.cgroup_current += planned_mapped + 4 * kGiB + 200 * kMiB;
+      lazy_peak.cgroup.shmem += 4 * kGiB;
+      lazy_peak.cgroup.anon += 200 * kMiB;
+      lazy_peak.cgroup.current += planned_mapped + 4 * kGiB + 200 * kMiB;
       plan::HostKeepProfile p_lazy;
       check(plan::observe_first_session(&p_lazy, l515_before, lazy_peak, planned_total, planned_mapped) &&
                 p_lazy.has_measurement && p_lazy.measured_extra == 0,
@@ -399,24 +390,24 @@ int main() {
                 p_heal.pin_overhead_ppm <= 11000 && p_heal.cgroup_kernel_accounted,
             "allow_decrease=true heals measured_extra and pin_overhead_ppm downward on clean completed first request");
 
-      // cgroup_kernel_accounted downward healing guard: warm driver pool (before.cgroup_kernel >= mapped / 2) must
-      // NOT clear true when dk==0; cold pool (before.cgroup_kernel < mapped / 2) with dk==0 DOES clear it.
+      // cgroup_kernel_accounted downward healing guard: warm driver pool (before.cgroup.kernel >= mapped / 2) must
+      // NOT clear true when dk==0; cold pool (before.cgroup.kernel < mapped / 2) with dk==0 DOES clear it.
       os::HostMemory warm_before = cg_before;
-      warm_before.cgroup_kernel = 10 * kGiB;  // >= mapped/2 (8.5 GiB)
+      warm_before.cgroup.kernel = 10 * kGiB;  // >= mapped/2 (8.5 GiB)
       os::HostMemory warm_after = warm_before;
       warm_after.process_shmem += planned_total + real_extra;
-      warm_after.cgroup_shmem += planned_shmem + real_extra;
-      warm_after.cgroup_current += planned_shmem + real_extra;  // dk == 0 (driver pool reuse)
+      warm_after.cgroup.shmem += planned_shmem + real_extra;
+      warm_after.cgroup.current += planned_shmem + real_extra;  // dk == 0 (driver pool reuse)
       plan::HostKeepProfile p_warm = p_heal;
       plan::observe_first_session(&p_warm, warm_before, warm_after, planned_total, planned_mapped, true);
       check(p_warm.cgroup_kernel_accounted,
-            "warm NVIDIA driver pool (before.cgroup_kernel >= mapped/2) never falsely clears cgroup_kernel_accounted");
+            "warm NVIDIA driver pool (before.cgroup.kernel >= mapped/2) never falsely clears cgroup_kernel_accounted");
       os::HostMemory cold_before = cg_before;
-      cold_before.cgroup_kernel = 512 * kMiB;  // < mapped/2 (8.5 GiB)
+      cold_before.cgroup.kernel = 512 * kMiB;  // < mapped/2 (8.5 GiB)
       os::HostMemory cold_after = cold_before;
       cold_after.process_shmem += planned_total + real_extra;
-      cold_after.cgroup_shmem += planned_shmem + real_extra;
-      cold_after.cgroup_current += planned_shmem + real_extra;  // dk == 0
+      cold_after.cgroup.shmem += planned_shmem + real_extra;
+      cold_after.cgroup.current += planned_shmem + real_extra;  // dk == 0
       plan::HostKeepProfile p_cold = p_heal;
       check(plan::observe_first_session(&p_cold, cold_before, cold_after, planned_total, planned_mapped, true) &&
                 !p_cold.cgroup_kernel_accounted,

@@ -418,7 +418,7 @@ std::string path_machine_v3(const BackendOptions& o) {
   return s + part;
 }
 
-// What the rates cache depends on: hardware/driver prefix, thread counts, ISA/kernel limits, and the probes' K.
+// What the path rates depend on: hardware/driver prefix, thread counts, ISA/kernel limits, and the probes' K.
 std::string path_rates_machine(const BackendOptions& o, int K) {
   std::string s = path_machine_prefix(o);
   if (s.empty()) return s;
@@ -451,22 +451,25 @@ std::optional<bool> query_can_map_host_memory() {
   return prop.canMapHostMemory != 0;
 }
 
+// Every rate the planner reads, in the file's order.
+constexpr double PathRates::* kKeptPathRates[] = {&PathRates::link, &PathRates::link_mapped, &PathRates::cpu_ggml,
+                                                   &PathRates::exact_q8, &PathRates::exact_q8_gflops};
+
+// Whether a probe read them all: the mapped link's only where the device maps host memory (can_map; unknown: no).
 bool rates_complete_for(const PathRates& r, std::optional<bool> can_map) {
   if (!can_map.has_value()) return false;
-  const bool mapped_expected = *can_map;
-  // The GPU-order CPU rate (`cpu_gpu`) is 0 and not required.
-  return r.link > 0 && r.cpu_ggml > 0 && r.exact_q8 > 0 && r.exact_q8_gflops > 0 &&
-         (!mapped_expected || r.link_mapped > 0);
+  for (const auto rate : kKeptPathRates)
+    if (!(r.*rate > 0) && (rate != &PathRates::link_mapped || *can_map)) return false;
+  return true;
 }
 
-PathRates measure_rates(const BackendOptions& o, int K, bool* complete,
-                        std::optional<bool> known_can_map = std::nullopt) {
-  if (complete) *complete = false;
+// Sets `complete` where every rate was read (rates_complete_for).
+PathRates measure_rates(const BackendOptions& o, int K, bool* complete) {
   PathRates r;
   r.link = measure_link();
   r.cpu_threads = cpu_path_threads(o);
   r.hybrid_threads = effective_hybrid_threads(o);
-  const std::optional<bool> can_map = known_can_map.has_value() ? known_can_map : query_can_map_host_memory();
+  const std::optional<bool> can_map = query_can_map_host_memory();
   std::vector<uint8_t> plane;
   // A plane past a large L3 the host cannot spare: the least one (past a desktop's caches still).
   for (const size_t bytes : {probe_plane_bytes(), kMinPlaneBytes}) {
@@ -495,14 +498,13 @@ PathRates measure_rates(const BackendOptions& o, int K, bool* complete,
   const size_t plane_bytes = plane.size();
   safe_probe([&] {
     r.cpu_ggml = measure_cpu_path(plane.data(), plane_bytes, r.cpu_threads, isa, o.expert_cpu_kernels, K);
-    r.cpu_gpu = 0;
   });
   safe_probe([&] {
     r.exact_q8 = measure_exact(plane.data(), plane_bytes, r.hybrid_threads, hybrid_isa(o), K);
     r.exact_q8_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, hybrid_isa(o), K);
   });
   safe_probe([&] { r.link_mapped = measure_link_mapped(); });
-  if (complete) *complete = rates_complete_for(r, can_map);
+  *complete = rates_complete_for(r, can_map);
   return r;
 }
 }  // namespace
@@ -529,42 +531,29 @@ uint64_t expert_path_rates_key_for_test(const BackendOptions& o, int expert_k) {
 }
 
 PathRates expert_path_rates(const BackendOptions& o, const char** source, int expert_k) {
-  static std::mutex mu;
-  static std::vector<std::pair<uint64_t, PathRates>> kept;
   const int K = probe_k(expert_k);
   const std::string machine = path_rates_machine(o, K);
-  if (machine.empty()) {
-    bool complete = false;
-    PathRates r = measure_rates(o, K, &complete);
-    if (source) *source = "measured";
-    return r;
-  }
-  const uint64_t key = expert_path_key(machine);
-  std::lock_guard lock(mu);
-  for (const auto& [k, r] : kept)
-    if (k == key) {
-      if (source) *source = "kept";
-      return r;
-    }
   PathRates r;
-  const std::optional<bool> can_map = query_can_map_host_memory();
-  const auto folder = expert_path_folder(o.expert_path_cache);
-  const auto file = folder.empty() ? folder : expert_path_file(folder, key);
-  bool cached = false;
-  if (!file.empty()) {
-    if (const auto text = interfaces::read_small_file(file, 64u << 10))
-      cached = decode_path_rates(*text, key, &r) && rates_complete_for(r, can_map);
+  const auto measure = [&] {
+    bool complete = false;
+    r = measure_rates(o, K, &complete);
+    std::vector<double> rates;
+    if (complete)
+      for (const auto rate : kKeptPathRates) rates.push_back(r.*rate);
+    return rates;
+  };
+  std::vector<double> best;
+  if (machine.empty()) {  // no device to name: nothing to keep them under
+    if (source) *source = "measured";
+    best = measure();
+  } else {
+    best = interfaces::best_rates(machine_rate_readings(o.expert_path_cache, "expert-path", machine,
+                                                        std::size(kKeptPathRates), measure, source));
   }
-  bool complete = cached;
-  if (!cached) {
-    r = measure_rates(o, K, &complete, can_map);
-    if (!file.empty() && complete) {
-      const std::string encoded = encode_path_rates(key, r);
-      if (!encoded.empty()) (void)interfaces::write_file_atomic(file, encoded);
-    }
-  }
-  if (source) *source = cached ? "cached" : "measured";
-  if (complete) kept.emplace_back(key, r);
+  // An incomplete probe's rates serve this look alone, and only where no reading was kept.
+  for (size_t i = 0; i < best.size(); ++i) r.*kKeptPathRates[i] = best[i];
+  r.cpu_threads = cpu_path_threads(o);
+  r.hybrid_threads = effective_hybrid_threads(o);
   return r;
 }
 
@@ -574,56 +563,44 @@ uint64_t expert_path_machine_key(const BackendOptions& o) {
 
 namespace {
 
-// One CPU kernel's rates on `threads` threads (kernel: its name in the cache's key), kept in memory, else the cache's
-// file, else measured and written there.
+// One CPU kernel's rates on `threads` threads (kernel: its name in the file's and in the key).
 Q4KPanelRates cached_kernel_rates(const BackendOptions& o, int threads, const char* kernel,
                                   Q4KPanelRates (*measure)(int, CpuIsa, size_t), const char** source) {
+  constexpr int kWidths = Q4KPanelRates::kWidths;
   const CpuIsa limit = hybrid_isa(o);
-  const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(limit);
-  static std::mutex mu;
-  static std::vector<std::pair<uint64_t, Q4KPanelRates>> kept;
-  const std::string id = o.cpu_brand + "|" + std::to_string(threads) + "|" + q4k_panel_isa_name(isa) + "|" + kernel;
-  const uint64_t key = q4k_panel_rates_key(id);
-  std::lock_guard lock(mu);
-  for (const auto& [k, r] : kept) {
-    if (k == key) {
-      if (source) *source = "kept";
-      return r;
-    }
-  }
+  const std::string id = o.cpu_brand + "|" + std::to_string(threads) + "|" +
+                         q4k_panel_isa_name(q4k_panel_isa_from_cpu_isa(limit)) + "|" + kernel;
+  const std::vector<double> best = interfaces::best_rates(machine_rate_readings(
+      o.expert_path_cache, kernel, id, 3 + 2 * size_t(kWidths),
+      [&] {
+        const Q4KPanelRates r = measure(threads, limit, size_t(256) << 20);
+        std::vector<double> rates;
+        if (!(r.bw_gbs > 0.0) || !(r.gflops > 0.0)) return rates;
+        rates = {r.bw_gbs, r.gflops, r.repack_gbs};
+        for (int k = 0; k < kWidths; ++k) rates.insert(rates.end(), {double(r.widths[k]), r.width_read_gbs[k]});
+        return rates;
+      },
+      source));
   Q4KPanelRates r;
-  const auto folder = expert_path_folder(o.expert_path_cache);
-  const auto file = folder.empty() ? folder : q4k_panel_rates_file(folder, key);
-  bool cached = false;
-  if (!file.empty()) {
-    if (const auto text = interfaces::read_small_file(file, 4u << 10)) {
-      cached = decode_q4k_panel_rates(*text, key, &r) && r.bw_gbs > 0.0 && r.gflops > 0.0;
-    }
-  }
-  if (!cached) {
-    r = measure(threads, limit, size_t(256) << 20);
-    if (!file.empty() && r.bw_gbs > 0.0 && r.gflops > 0.0) {
-      const std::string encoded = encode_q4k_panel_rates(key, r);
-      if (!encoded.empty()) (void)interfaces::write_file_atomic(file, encoded);
-    }
-  }
-  if (source) *source = cached ? "cached" : "measured";
-  if (r.bw_gbs > 0.0 && r.gflops > 0.0) kept.emplace_back(key, r);
+  if (best.empty()) return r;
+  r.bw_gbs = best[0], r.gflops = best[1], r.repack_gbs = best[2];
+  for (int k = 0; k < kWidths; ++k)
+    r.widths[k] = int(best[size_t(3 + 2 * k)]), r.width_read_gbs[k] = best[size_t(4 + 2 * k)];
   return r;
 }
 
 }  // namespace
 
 Q4KPanelRates cached_q4k_panel_rates(const BackendOptions& o, const char** source) {
-  return cached_kernel_rates(o, effective_hybrid_threads(o), "cold2", measure_q4k_panel_rates, source);
+  return cached_kernel_rates(o, effective_hybrid_threads(o), "cold-q4k", measure_q4k_panel_rates, source);
 }
 
 Q4KPanelRates cached_cold_bf16_rates(const BackendOptions& o, const char** source) {
-  return cached_kernel_rates(o, effective_hybrid_threads(o), "bf16", measure_cold_bf16_rates, source);
+  return cached_kernel_rates(o, effective_hybrid_threads(o), "cold-bf16", measure_cold_bf16_rates, source);
 }
 
 Q4KPanelRates cached_dense_cpu_mlp_rates(const BackendOptions& o, const char** source) {
-  return cached_kernel_rates(o, dense_cpu_mlp_threads(o), "mlp2", measure_dense_cpu_mlp_rates, source);
+  return cached_kernel_rates(o, dense_cpu_mlp_threads(o), "dense-mlp", measure_dense_cpu_mlp_rates, source);
 }
 
 static_assert(kNvfp4RoundsMma == 0 && kNvfp4RoundsQ8 == 1, "nvfp4_decode_for's rounds (expert_path.cpp)");

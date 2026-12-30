@@ -16,14 +16,11 @@ double prior(int i) { return std::max(0.0, 0.8 - 0.02 * i); }
 
 void SpecController::reset(const std::vector<int>* widths, const std::vector<int>* drafters,
                            const std::vector<double>* cost_ms, const std::vector<int>* trunks,
-                           const std::vector<double>* cost_per_token, int cost_at, SharedTokens* shared,
-                           const RoundCostModel* costs) {
+                           SharedTokens* shared, const RoundCostModel* costs) {
   widths_ = widths;
   costs_ = costs;
   drafters_ = drafters;
   cost_ = cost_ms;
-  per_token_ = cost_per_token;
-  cost_at_ = cost_at;
   trunks_ = trunks;
   const size_t rounds = widths->size();
   bonus_sum_.assign(rounds, 0.0);
@@ -55,12 +52,7 @@ void SpecController::reset(const std::vector<int>* widths, const std::vector<int
 }
 
 double SpecController::cost(size_t i, int context) const {
-  return std::max(kLeastMs, costs_ ? costs_->cost(i, context) : load_cost(i, context));
-}
-
-double SpecController::load_cost(size_t i, int context) const {
-  const double more = per_token_ ? (*per_token_)[i] * std::max(0, context - cost_at_) : 0.0;
-  return (*cost_)[i] + more;
+  return std::max(kLeastMs, costs_ ? costs_->cost(i, context) : (*cost_)[i]);
 }
 
 void SpecController::posterior_at(int drafter, int i, double prev_m, double* mean, double* var) const {

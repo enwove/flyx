@@ -1,5 +1,5 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""Exercise quickstart's pip recovery and its CUDA pins without a GPU, a network request or an existing environment."""
+"""Exercise quickstart setup, builds and test selection without a GPU, network access or an existing environment."""
 import os
 from pathlib import Path
 import re
@@ -90,3 +90,29 @@ if [[ $1 == - ]]; then PYTHONPATH="$VENV/lib/python3.12/site-packages" exec "$RE
         assert (site / "nvidia/cu13/lib64").is_symlink() and (site / "nvidia/cu13/lib/libcudart.so").is_symlink()
         assert cuda_install in installs_with([(pins[0][0], "0")] + pins[1:])
         assert cuda_install in installs_with(pins[:-1])
+
+        # A focused build and the full suite must use the same custom build directory, including spaces.
+        stub(tools / "cmake", """
+if [[ $1 == --preset && $2 == dev && $3 == -B && $4 == "$BUILD" ]]; then exit 0; fi
+[[ $1 == --build && $2 == "$BUILD" && $CMAKE_BUILD_PARALLEL_LEVEL == 3 ]] || exit 2
+printf '%s\\n' "$@" > "$VENV/build"
+""")
+        build = str(root / "build tree")
+        for step, args in (("runtime", ["--target", "flyx-runtime"]), ("build", [])):
+            run(venv, 0, STEP=step, BUILD=build, CMAKE_BUILD_PARALLEL_LEVEL="3")
+            assert (venv / "build").read_text().splitlines() == ["--build", build, *args]
+
+        # A real CTest can run the correct tests but put their history in the preset's directory.
+        checkout = script.parents[1]
+        (checkout / "tests").mkdir()
+        for name in ("CMakePresets.json", "tests/gpu_resources.json"):
+            shutil.copyfile(source.parents[1] / name, checkout / name)
+        Path(build).mkdir()
+        (Path(build) / "CTestTestfile.cmake").write_text(
+            'add_test(private_tree "/bin/sh" "-c" "test x$CTEST_RESOURCE_GROUP_0_GPUS != x")\n'
+            'set_tests_properties(private_tree PROPERTIES RESOURCE_GROUPS "gpus:1")\n')
+        run(venv, 0, STEP="test", HOME=str(root), BUILD=build, CTEST_RESOURCE_GROUP_0_GPUS="")
+        history = Path(build) / "Testing/Temporary"
+        for name in ("LastTest.log", "CTestCostData.txt"):
+            assert b"private_tree" in (history / name).read_bytes()
+        assert not (root / "flyx-build/Testing").exists()

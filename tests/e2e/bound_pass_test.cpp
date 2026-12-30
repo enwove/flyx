@@ -54,7 +54,7 @@ EngineOptions options(int bound_rows, bool cache, int experts, const std::string
   EngineOptions o;
   o.backend = "cuda";
   o.bound_pass_rows = bound_rows;
-  o.backend_options = std::string(cache ? "" : "expert_cache_mb=0") + more;
+  o.backend_options = std::string(cache ? "" : "expert_cache=0") + more;
   if (!o.backend_options.empty() && o.backend_options.front() == ',') o.backend_options.erase(0, 1);
   o.prefill_chunk = 64;
   o.max_ctx = 512;

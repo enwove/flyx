@@ -31,7 +31,6 @@
 #include <vector>
 
 #include "backends/cuda/runtime/offload/cold_pool.h"
-#include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include <atomic>
 #include <fstream>
@@ -57,27 +56,39 @@ float float_dot(int dtype, const uint8_t* row, const float* x, int cols, flyx::c
 
 int main() {
   using namespace flyx;
-  // The expert path rates cache file (expert_path.h): its text round-trips, another key, older version,
-  // trailing junk, or broken checksum is not read.
+  // The rates kept of a machine (expert_path.h machine_rate_readings): measured once a process, under a file and a key
+  // of the rate's name and the machine's; the folder "0" keeps none on disk.
   {
-    using cuda::PathRates;
-    PathRates r;
-    r.link = 27.25, r.link_mapped = 26.5, r.cpu_threads = 7, r.hybrid_threads = 6;
-    r.cpu_ggml = 58.5, r.cpu_gpu = 0.0, r.exact_q8 = 47.5, r.exact_q8_gflops = 640.25;
     const uint64_t key = cuda::expert_path_key("RTX 5070 Ti|0000:01:00|58000|9800X3D|7|6");
-    const std::string text = cuda::encode_path_rates(key, r);
-    PathRates back, untouched;
-    std::string broken = text;
-    broken[broken.find("58.5")] = '9';
-    test::check(cuda::decode_path_rates(text, key, &back) && back.link == r.link &&
-                    back.link_mapped == r.link_mapped && back.cpu_threads == 7 && back.hybrid_threads == 6 &&
-                    back.cpu_ggml == r.cpu_ggml && back.cpu_gpu == r.cpu_gpu &&
-                    back.exact_q8 == r.exact_q8 && back.exact_q8_gflops == r.exact_q8_gflops &&
-                    !cuda::decode_path_rates(text, key + 1, &untouched) &&
-                    !cuda::decode_path_rates(broken, key, &untouched) && untouched.link == 0 &&
-                    cuda::expert_path_file("f", key) != cuda::expert_path_file("f", key + 1) &&
-                    cuda::expert_path_folder("0").empty(),
-                "expert path rates: the file round-trips; another key or a broken checksum is not read");
+    const auto folder = std::filesystem::temp_directory_path() / "flyx_machine_rates_test";
+    std::error_code ec;
+    std::filesystem::remove_all(folder, ec);
+    int measured = 0;
+    const char* source = "";
+    auto read = [&](const std::string& where, const char* what, const char* id, double rate) {
+      return interfaces::best_rates(cuda::machine_rate_readings(
+          where, what, id, 1,
+          [&] {
+            ++measured;
+            return rate > 0 ? std::vector<double>{rate} : std::vector<double>{};
+          },
+          &source));
+    };
+    const std::string dir = folder.string();
+    test::check(read(dir, "dot", "a", 0).empty() && std::string(source) == "measured" && !std::filesystem::exists(folder),
+                "machine rates: a failed measurement keeps nothing");
+    test::check(read(dir, "dot", "a", 5) == std::vector<double>{5} && std::string(source) == "measured" && measured == 2,
+                "machine rates: so the next look measures");
+    test::check(read(dir, "dot", "a", 9) == std::vector<double>{5} && std::string(source) == "kept" && measured == 2,
+                "machine rates: one measurement a process");
+    test::check(read(dir, "dot", "b", 6) == std::vector<double>{6} && read(dir, "link", "a", 7) == std::vector<double>{7},
+                "machine rates: another machine's and another rate are their own");
+    test::check(std::distance(std::filesystem::directory_iterator(folder), std::filesystem::directory_iterator()) == 3,
+                "machine rates: a file each");
+    test::check(read("0", "dot", "c", 8) == std::vector<double>{8} && cuda::expert_path_folder("0").empty() &&
+                    std::distance(std::filesystem::directory_iterator(folder), std::filesystem::directory_iterator()) == 3,
+                "machine rates: folder 0 writes none");
+    std::filesystem::remove_all(folder, ec);
     // The hash every key and checksum file of the offload caches is named by: FNV-1a over the bytes' little-endian
     // 8-byte words, the last one zero-padded, from any address; one value pinned so files written before still match.
     {
@@ -106,59 +117,8 @@ int main() {
       const uint64_t want_v3 = cuda::fingerprint_bytes(cuda::kFingerprintSeed ^ 3u, id.data(), id.size());
       const uint64_t got_v3 = cuda::expert_path_machine_id_from_string(id);
       test::check(got_v3 == want_v3 && got_v3 != key && cuda::expert_path_machine_id_from_string("") == 0,
-                  "M7: machine ID hash stays pinned to v3 seed (decoupled from the rates key) and maps empty to 0");
+                  "M7: machine ID hash stays pinned to v3 seed (decoupled from the rates' key) and maps empty to 0");
     }
-    // L1: the decoder rejects trailing junk, extra fields, other versions, invalid threads, and
-    // implausible extreme rates (even with a matching checksum), without mutating *out; encoder rejects invalid/out-of-
-    // range inputs.
-    {
-      auto with_sum = [](const std::string& body) {
-        char sum[40];
-        std::snprintf(sum, sizeof(sum), "sum %016llx\n",
-                      static_cast<unsigned long long>(
-                          cuda::fingerprint_bytes(cuda::kFingerprintSeed, body.data(), body.size())));
-        return body + sum;
-      };
-      char key_hex[32];
-      std::snprintf(key_hex, sizeof(key_hex), "%016llx", static_cast<unsigned long long>(key));
-      auto make_body = [&](const char* ver, const char* rates, const char* choices, const char* flops) {
-        return std::string("flyx expert path rates ") + ver + "\nkey " + key_hex + "\nrates " + rates + "\nchoices " +
-               choices + "\nflops " + flops + "\n";
-      };
-      const std::string valid_body = make_body("8", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25");
-      PathRates sentinel;
-      sentinel.link = 123.5;
-      auto rejected = [&](const std::string& bad) {
-        PathRates dst = sentinel;
-        return !cuda::decode_path_rates(bad, key, &dst) && dst.link == sentinel.link;
-      };
-      PathRates accepted;
-      test::check(cuda::decode_path_rates(with_sum(valid_body), key, &accepted) && accepted.exact_q8 == 47.5 &&
-                      accepted.exact_q8_gflops == 640.25,
-                  "L1: the decoder reads the body the rejected ones are made from");
-      test::check(rejected(text + "trailing\n") &&
-                      rejected(text.substr(0, text.size() - 1) + " junk\n") &&
-                      rejected(with_sum(valid_body + "extra 1\n")) &&
-                      rejected(with_sum(make_body("8", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25 99.0"))),
-                  "L1: the decoder rejects trailing data after checksum or inside body without mutating *out");
-      test::check(rejected(with_sum(make_body("7", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("6", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("8", "1e300 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("8", "1e9 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("8", "-1.0 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("8", "27.25 26.5 0 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("8", "27.25 26.5 7 99999", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("80", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("8junk", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))),
-                  "L1: the decoder rejects other versions, implausible rates, invalid thread counts, and bad versions");
-      PathRates bad_enc = r;
-      bad_enc.link = 1e9;
-      PathRates bad_thr = r;
-      bad_thr.cpu_threads = 0;
-      test::check(cuda::encode_path_rates(key, bad_enc).empty() && cuda::encode_path_rates(key, bad_thr).empty(),
-                  "L1: encoder refuses out-of-range inputs");
-    }
-
     // Fast-path hybrid eligibility (Gate 4): all 8 hybrid block types (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q4_K,
     // Q8_0, FLYX_DT_GGML_NVFP4) with exact split-plane layout alignment.
     {
@@ -244,107 +204,6 @@ int main() {
     test::check(l3 == 0 || (l3 >= (size_t(1) << 20) && l3 <= (size_t(1) << 40)),
                 "last_level_cache_bytes: none reported, or between 1 MiB and 1 TiB");
     std::printf("  this host: %d processors, %d cores, L3 %zu MiB\n", cpus, cuda::cpu_static_threads(0), l3 >> 20);
-    // The unified cold-path interface (cold_work_executor.h): one entry point decides a layer visit's mechanics from its
-    // per-layer policy, never one global scalar; unset layers keep the placement-driven dispatch; attention dispatches
-    // nothing (no kernels yet) while the mailbox stays kind-agnostic.
-    {
-      using cuda::ColdWorkExecutor;
-      using cuda::ColdExpertPath;
-      using cuda::ColdLayerSplit;
-      using cuda::ColdWorkItem;
-      using cuda::CpuWorkKind;
-      ColdWorkExecutor exec;
-      const int layer_a = 0, layer_b = 0;
-      const void* a = &layer_a;
-      const void* b = &layer_b;
-      ColdWorkItem visit{CpuWorkKind::cold_expert, a, 4};
-      auto plan = exec.plan_work(visit);
-      test::check(plan.read_mapped_pages && plan.hand_to_hybrid,
-                  "cold executor: a layer without a policy keeps every mechanic the placement allows");
-      exec.set_layer_policy(a, {ColdExpertPath::gpu_reads_ram, 0});
-      exec.set_layer_policy(b, {ColdExpertPath::gpu_and_cpu, 255});
-      const auto pa = exec.plan_work(visit);
-      const auto pb = exec.plan_work({CpuWorkKind::cold_expert, b, 1});
-      test::check(pa.read_mapped_pages && !pa.hand_to_hybrid &&
-                      pb.read_mapped_pages && pb.hand_to_hybrid && pb.cpu_share_of_255 == 255,
-                  "cold executor: per-layer policies decide independently (gpu_reads_ram vs gpu_and_cpu)");
-      exec.set_layer_policy(a, {ColdExpertPath::gpu_and_cpu, 128});
-      const auto ph = exec.plan_work(visit);
-      test::check(ph.read_mapped_pages && ph.hand_to_hybrid &&
-                      exec.layer_policy(a).cpu_share_of_255 == 128 &&
-                      exec.layer_policy(b).cpu_share_of_255 == 255,
-                  "cold executor: gpu_and_cpu hands part of the visit to the mailbox; shares stay per layer");
-      test::check(!ColdWorkExecutor::supports_cpu_work(CpuWorkKind::attention) &&
-                      ColdWorkExecutor::supports_cpu_work(CpuWorkKind::cold_expert),
-                  "cold executor: only cold experts dispatch today; attention plugs into the same mailbox later");
-      const auto attn = exec.plan_work({CpuWorkKind::attention, b, 4});
-      test::check(!attn.supported && attn.refusal != nullptr &&
-                      !attn.read_mapped_pages && !attn.hand_to_hybrid,
-                  "cold executor: attention dispatches nothing and refuses explicitly (no kernels yet)");
-      exec.clear();
-      test::check(exec.plan_work(visit).hand_to_hybrid,
-                  "cold executor: cleared policies fall back to the placement-driven dispatch");
-
-      // Bound mechanics, prefill hybrid exclusion, and explicit rejection of unsupported mechanics.
-      using cuda::ColdLayerMechanics;
-      ColdWorkExecutor mech_exec;
-      int mapped_layer = 0, unmapped_layer = 0, no_pool_layer = 0;
-      mech_exec.bind_layer_mechanics(&mapped_layer, ColdLayerMechanics{true, true});
-      mech_exec.set_layer_policy(&mapped_layer, {ColdExpertPath::gpu_and_cpu, 128});
-      const auto mp_prefill = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 4, true});
-      const auto mp_decode = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 4, false});
-      test::check(mp_prefill.supported && mp_prefill.read_mapped_pages && !mp_prefill.hand_to_hybrid &&
-                      mp_decode.supported && mp_decode.read_mapped_pages && mp_decode.hand_to_hybrid,
-                  "cold executor: keeps prefill free of hybrid handoff while decode hands off");
-
-      // Unsupported: gpu_reads_ram on layer without mapped pages must refuse explicitly.
-      mech_exec.bind_layer_mechanics(&unmapped_layer, ColdLayerMechanics{false, false});
-      mech_exec.set_layer_policy(&unmapped_layer, {ColdExpertPath::gpu_reads_ram, 0});
-      const auto bad_map = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &unmapped_layer, 4, true});
-      test::check(!bad_map.supported && bad_map.refusal != nullptr,
-                  "cold executor: rejects mapped policy on layer without mapped pages without silent fallback");
-
-      // Unsupported: gpu_and_cpu without hybrid pool support must refuse explicitly.
-      mech_exec.bind_layer_mechanics(&no_pool_layer, ColdLayerMechanics{true, false});
-      mech_exec.set_layer_policy(&no_pool_layer, {ColdExpertPath::gpu_and_cpu, 128});
-      const auto bad_pool = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &no_pool_layer, 2, false});
-      test::check(!bad_pool.supported && bad_pool.refusal != nullptr,
-                  "cold executor: rejects gpu_and_cpu on layer without hybrid pool support");
-
-      // Flat sorted lookup across 64 out-of-order layers (mechanics-only, policy-only, both, overwrites, missing).
-      ColdWorkExecutor flat_exec;
-      int layers[64]{};
-      for (int step = 0; step < 64; ++step) {
-        const int idx = (step * 29 + 7) & 63;
-        if (idx % 3 == 0) {
-          flat_exec.bind_layer_mechanics(&layers[idx], ColdLayerMechanics{true, true});
-        } else if (idx % 3 == 1) {
-          flat_exec.set_layer_policy(&layers[idx], {ColdExpertPath::gpu_and_cpu, uint8_t(idx + 1)});
-        } else {
-          flat_exec.set_layer_policy(&layers[idx], {ColdExpertPath::gpu_reads_ram, 0});
-          flat_exec.bind_layer_mechanics(&layers[idx], ColdLayerMechanics{true, true});
-          flat_exec.set_layer_policy(&layers[idx], {ColdExpertPath::gpu_and_cpu, uint8_t(100 + idx)});
-        }
-      }
-      bool flat_ok = true;
-      for (int idx = 0; idx < 64; ++idx) {
-        const auto p = flat_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &layers[idx], 4, false});
-        if (idx % 3 == 0) {
-          flat_ok = flat_ok && p.supported && p.hand_to_hybrid && p.cpu_share_of_255 == 255 &&
-                    flat_exec.layer_mechanics(&layers[idx]).has_mapped_pages;
-        } else if (idx % 3 == 1) {
-          flat_ok = flat_ok && p.supported && p.hand_to_hybrid && p.cpu_share_of_255 == uint8_t(idx + 1) &&
-                    !flat_exec.layer_mechanics(&layers[idx]).has_mapped_pages;
-        } else {
-          flat_ok = flat_ok && p.supported && p.hand_to_hybrid && p.cpu_share_of_255 == uint8_t(100 + idx) &&
-                    flat_exec.layer_mechanics(&layers[idx]).has_hybrid_pool;
-        }
-      }
-      int missing = 0;
-      const auto p_miss = flat_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &missing, 1, false});
-      flat_ok = flat_ok && p_miss.supported && p_miss.read_mapped_pages && p_miss.hand_to_hybrid;
-      test::check(flat_ok, "cold executor: flat sorted lookup preserves exact per-layer mechanics and policies");
-    }
   }
   {
     // Shared atomic file writer and bounded reader: creates missing non-ASCII parent directories (wide-path safe on
@@ -1684,23 +1543,6 @@ int main() {
       }
       pool.remove(box);
 
-      // ColdWorkExecutor's per-layer cpu_share_of_255 in its plans.
-      {
-        cuda::ColdWorkExecutor exec;
-        int l0 = 0, l2 = 2, l3 = 3;
-        exec.set_layer_policy(&l0, {cuda::ColdExpertPath::gpu_reads_ram, 0});
-        exec.set_layer_policy(&l2, {cuda::ColdExpertPath::gpu_and_cpu, 200});
-        exec.set_layer_policy(&l3, {cuda::ColdExpertPath::gpu_and_cpu, 32});
-        const auto p0 = exec.plan_work({cuda::CpuWorkKind::cold_expert, &l0, 1});
-        const auto p2 = exec.plan_work({cuda::CpuWorkKind::cold_expert, &l2, 1});
-        const auto p3 = exec.plan_work({cuda::CpuWorkKind::cold_expert, &l3, 4});
-        const auto pa = exec.plan_work({cuda::CpuWorkKind::attention, &l2, 1});
-        test::check(p0.read_mapped_pages && !p0.hand_to_hybrid && p0.cpu_share_of_255 == 0 &&
-                        p2.read_mapped_pages && p2.hand_to_hybrid && p2.cpu_share_of_255 == 200 &&
-                        p3.read_mapped_pages && p3.hand_to_hybrid && p3.cpu_share_of_255 == 32 &&
-                        !pa.read_mapped_pages && !pa.hand_to_hybrid && pa.cpu_share_of_255 == 0,
-                    "ColdWorkExecutor plans each layer's cpu_share_of_255");
-      }
       {
         // Unreserved pool: simulated std::bad_alloc during start() refuses the visit cleanly (no std::terminate).
         cuda::HybridPool fresh(2, CpuIsa::scalar);

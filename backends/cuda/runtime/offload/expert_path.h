@@ -1,17 +1,19 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Machine-rate probing, caching, and option resolution for MoE cold-expert offload (weight-offload.md): the PCIe link,
 // solo GPU mapped-page reads, CPU NVFP4 dots (ggml order), and hybrid split-plane NVFP4 gate|up bandwidth and L2
-// compute ceiling (q8 rounds).  Once a complete probe succeeds for a machine configuration, its rates are
-// kept in process memory and persisted in a versioned, checksummed disk file keyed by the GPU, its PCI slot and
-// driver, the CPU, thread counts, and ISA limits (option expert_path_cache).
+// compute ceiling (q8 rounds).  A complete probe's rates are kept in process memory and on disk, keyed by the GPU, its
+// PCI slot and driver, the CPU, thread counts, and ISA limits (option expert_path_cache).
 #pragma once
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "backends/cuda/runtime/offload/q4k_panel.h"
+#include "core/interfaces/atomic_file.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::cuda {
@@ -21,13 +23,12 @@ struct BackendOptions;
 enum class ExpertPath { automatic = 0, mapped = 1, hybrid = 2 };
 const char* expert_path_name(ExpertPath path);
 
-// A machine's rates, GB/s of expert bytes (0: not measured), measured once per machine configuration. The rates
-// plan_facts reads.
+// A machine's rates, GB/s of expert bytes (0: not measured).
 struct PathRates {
   double link = 0;          // pinned host memory to the device (GB/s)
   double link_mapped = 0;   // solo GPU mapped-page read rate (GB/s)
-  double cpu_ggml = 0, cpu_gpu = 0;    // the CPU path's NVFP4 dot in ggml's order (cpu_gpu: the GPU's order, 0)
-  double exact_q8 = 0;  // the hybrid's fast NVFP4 gate|up under the q8 rounds
+  double cpu_ggml = 0;      // the CPU path's NVFP4 dot in ggml's order
+  double exact_q8 = 0;      // the hybrid's fast NVFP4 gate|up under the q8 rounds
   // Multi-row (L2-resident weight slice) CPU cold-expert compute ceiling in GFLOP/s for the q8 rounds.
   double exact_q8_gflops = 0;
   int cpu_threads = 0, hybrid_threads = 0;
@@ -69,30 +70,24 @@ Nvfp4Decode nvfp4_decode_for(bool nvfp4_file, int rounds_given, int situ_exact_g
 
 // "0": none; "auto": beside the decode profiles; else that folder.
 std::filesystem::path expert_path_folder(const std::string& option);
-// The file of a machine (its identity: the caller's text) and its text: a version line, the key, the rates, a checksum.
 // The rest of this header is CUDA-free (tests run it on the CPU); the last two need the device (expert_path_rates.cpp).
 uint64_t expert_path_key(const std::string& machine);
-// Stable machine ID, decoupled from the rates cache version so bumping the rates file schema does not change it;
-// returns 0 on an empty identity string.
+// Stable machine ID, decoupled from the rates' version so bumping it does not change the ID; 0 on an empty string.
 uint64_t expert_path_machine_id_from_string(const std::string& machine);
-std::filesystem::path expert_path_file(const std::filesystem::path& folder, uint64_t key);
-std::string encode_path_rates(uint64_t key, const PathRates& r);
-bool decode_path_rates(const std::string& text, uint64_t key, PathRates* r);
+// `what`'s `n` rates of the machine and shape `id` names, as `measure` reads them (empty: nothing worth keeping): this
+// process's first look, which is the folder's file `<what>-v<version>-<key>.txt` and the reading it was due
+// (interfaces::kept_rate_readings).  source: "kept" (this process's), "cached" (the file's) or "measured".
+std::vector<interfaces::RateReading> machine_rate_readings(const std::string& folder, const char* what,
+                                                           const std::string& id, size_t n,
+                                                           const std::function<std::vector<double>()>& measure,
+                                                           const char** source = nullptr);
 
-// Lightweight versioned, checksummed cache for the CPU kernels' rates (Q4_K's, bfloat16 rows'; no GPU probes needed).
-uint64_t q4k_panel_rates_key(const std::string& cpu_identity);
-std::filesystem::path q4k_panel_rates_file(const std::filesystem::path& folder, uint64_t key);
-std::string encode_q4k_panel_rates(uint64_t key, const Q4KPanelRates& r);
-bool decode_q4k_panel_rates(const std::string& text, uint64_t key, Q4KPanelRates* r);
-
-// This machine's rates: in memory after the first look this process, else the cache's file, else measured and written
-// there (expert_path_rates.cpp; needs the device).  source: "cached", "measured" or "kept" (this process's).
+// This machine's rates (machine_rate_readings; needs the device).
 // expert_k: the K of the model's cold experts' gate|up dots (its MoE blocks' hidden size), the K the CPU probes' dots
 // run over where their kernels take it (whole 64-value blocks, at most kColdSplitMaxK); else, and with 0 (no model),
 // a K of 4096.  The rates (and their cache's file) are a machine's for that K.
 PathRates expert_path_rates(const BackendOptions& o, const char** source = nullptr, int expert_k = 0);
-// Cached CPU-only Q4_K 16-row panel rates, the cold experts' kernel (in-memory + disk cache beside expert_paths; ~0 ms
-// after first load).
+// The CPU's Q4_K 16-row panel rates, the cold experts' kernel, kept the same way.
 Q4KPanelRates cached_q4k_panel_rates(const BackendOptions& o, const char** source = nullptr);
 // The same for the cold experts' kernel over rows held as bfloat16 (cold_bf16_project).
 Q4KPanelRates cached_cold_bf16_rates(const BackendOptions& o, const char** source = nullptr);

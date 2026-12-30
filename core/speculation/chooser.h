@@ -125,8 +125,7 @@ class RoundChooser {
   // The rounds to choose from (plan::Plans): round i verifies widths[i] drafts
   // of drafter drafters[i] (-1: none, plain decoding) at its measured cost.
   // lookup_widths: the widths of rounds whose drafts are given (empty: no such
-  // rounds).  trunks, cost_per_token, cost_at: as SpecController::reset (null:
-  // no trees; a round's cost whatever the context).  lookup_cost_ms: measured
+  // rounds).  trunks: as SpecController::reset (null: no trees).  lookup_cost_ms: measured
   // costs of lookup_widths (optional).  costs, lookup_costs: what the rounds and
   // the lookup rounds cost at a context (RoundCosts) in place of the measured
   // costs (null: those).  trained_chains[d]: the drafts one pass of drafter d
@@ -138,7 +137,6 @@ class RoundChooser {
                  const std::vector<int>* lookup_widths, const std::vector<int>* trunks = nullptr,
                  const std::vector<double>* lookup_cost_ms = nullptr,
                  const std::vector<std::vector<int>>* adaptive_checkpoints = nullptr,
-                 const std::vector<double>* cost_per_token = nullptr, int cost_at = 0,
                  SharedTokens* shared = nullptr, const RoundCostModel* costs = nullptr,
                  const RoundCostModel* lookup_costs = nullptr, const std::vector<int>* trained_chains = nullptr);
   bool configured() const { return widths_ != nullptr; }
@@ -443,8 +441,6 @@ class RoundChooser {
     bool shared = false;                                // the session's rounds go out among other sessions'
     const RoundCostModel* engine = nullptr;           // null: the load's timings below
     const std::vector<double>* load = nullptr;
-    const std::vector<double>* per_token = nullptr;
-    int at = 0;
     const std::vector<int>* drafters = nullptr;
     const std::vector<int>* trunks = nullptr;
     const RoundChooser* owner = nullptr;

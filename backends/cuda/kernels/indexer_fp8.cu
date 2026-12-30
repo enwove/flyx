@@ -10,7 +10,6 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/mma_e4m3.cuh"
-#include "backends/cuda/kernels/common/table_reach.cuh"
 #include "backends/cuda/kernels/indexer_fp8.h"
 
 namespace flyx::cuda {

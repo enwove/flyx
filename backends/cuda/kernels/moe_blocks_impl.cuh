@@ -25,6 +25,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/expert_base.cuh"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
 #include "backends/cuda/kernels/gemm_internal.h"
 #include "backends/cuda/kernels/common/situ_exact.h"
@@ -294,7 +295,7 @@ __device__ __forceinline__ void resolve_expert_group(const ExpertGroupTable& gt,
                                                      const uint16_t* __restrict__& D, const float* __restrict__& RS) {
   if (gt.group_base) {
     const int g = e / gt.group_experts;
-    const uint8_t* gb = gt.group_base[g];
+    const uint8_t* gb = expert_group_base(gt, g);
     W = gb + gt.data_off;
     D = reinterpret_cast<const uint16_t*>(gb + gt.scales_off);
     RS = gt.has_rs ? reinterpret_cast<const float*>(gb + gt.rs_off) : nullptr;
@@ -323,7 +324,7 @@ __device__ __forceinline__ void resolve_expert_group_gu(const ExpertGroupTable& 
   if (gt.group_base) {
     const int layer_e = e;
     const int g = e / gt.group_experts;
-    const uint8_t* gb = gt.group_base[g];
+    const uint8_t* gb = expert_group_base(gt, g);
     W = gb + gt.data_off;
     D = reinterpret_cast<const uint16_t*>(gb + gt.scales_off);
     RS = gt.has_rs ? reinterpret_cast<const float*>(gb + gt.rs_off) : nullptr;
@@ -331,7 +332,7 @@ __device__ __forceinline__ void resolve_expert_group_gu(const ExpertGroupTable& 
       if (gt_up.group_base) {
         const uint8_t* gb_up = (gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts)
                                    ? gb
-                                   : gt_up.group_base[e / gt_up.group_experts];
+                                   : expert_group_base(gt_up, e / gt_up.group_experts);
         W_up = gb_up + gt_up.data_off;
         D_up = reinterpret_cast<const uint16_t*>(gb_up + gt_up.scales_off);
         RS_up = gt_up.has_rs ? reinterpret_cast<const float*>(gb_up + gt_up.rs_off) : nullptr;
@@ -3506,12 +3507,12 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
   if (a.gt.group_base && a.gt.group_experts > 0) {
     const int g = slot / a.gt.group_experts;
     local_slot = slot - g * a.gt.group_experts;
-    const uint8_t* base = a.gt.group_base[g];
+    const uint8_t* base = expert_group_base(a.gt, g);
     W = base + a.gt.data_off;
     D = reinterpret_cast<const uint16_t*>(base + a.gt.scales_off);
     RS = a.gt.has_rs ? reinterpret_cast<const float*>(base + a.gt.rs_off) : nullptr;
     if (a.gt_up.group_base && a.gt_up.group_experts > 0) {
-      const uint8_t* base_up = a.gt_up.group_base[g];
+      const uint8_t* base_up = expert_group_base(a.gt_up, g);
       W_up = base_up + a.gt_up.data_off;
       D_up = reinterpret_cast<const uint16_t*>(base_up + a.gt_up.scales_off);
       RS_up = a.gt_up.has_rs ? reinterpret_cast<const float*>(base_up + a.gt_up.rs_off) : nullptr;
@@ -3559,7 +3560,7 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish_down(Table
   if (a.gt.group_base && a.gt.group_experts > 0) {
     const int g = slot / a.gt.group_experts;
     local_slot = slot - g * a.gt.group_experts;
-    const uint8_t* base = a.gt.group_base[g];
+    const uint8_t* base = expert_group_base(a.gt, g);
     W = base + a.gt.data_off;
     D = reinterpret_cast<const uint16_t*>(base + a.gt.scales_off);
     RS = a.gt.has_rs ? reinterpret_cast<const float*>(base + a.gt.rs_off) : nullptr;

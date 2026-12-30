@@ -18,8 +18,7 @@ using interfaces::OutputEvent;
 
 struct TagSyntax {
   bool thinking = true;        // <think> blocks exist
-  CallReader calls = nullptr;  // null: no tool calls, <tool_call> is text
-  const CallSyntax* written = nullptr;  // how calls are written (grammars); with `calls`
+  const CallSyntax* calls = nullptr;  // how tool calls are written; null: none, <tool_call> is text
   bool compact_think = false;  // <think>...</think>content with no separator newlines (Qwen4)
   // A thinking block's marks (the block a generation prompt leaves open, a thinking budget's markers, reply grammars)
   // and what follows its end in a reply grammar unless compact_think (Gemma 4: <|channel>, <channel|>, nothing); with

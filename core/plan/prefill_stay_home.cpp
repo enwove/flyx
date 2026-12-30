@@ -29,9 +29,8 @@ using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 using interfaces::ResourceStep;
 
-Keep stay_home_weight_keep(Keep home, ObjectKind kind, bool session_resident, bool pageable, int pass_rows,
-                           bool stream_cold_experts) {
-  if (session_resident || home == Keep::resident) return Keep::resident;
+Keep stay_home_weight_keep(Keep home, ObjectKind kind, bool pageable, int pass_rows, bool stream_cold_experts) {
+  if (home == Keep::resident) return Keep::resident;
   const bool streams = pass_rows > FLYX_MAX_ROWS &&
                        (kind == ObjectKind::dense_weights || (stream_cold_experts && kind == ObjectKind::expert_group));
   if (home == Keep::host_read && !pageable && !streams) return Keep::host_read;
@@ -55,15 +54,12 @@ class HomePlaces {
                                              : Keep::streamed;
   }
   bool pageable(const ResourceObject& o) {
-    const auto is_pageable = [&](size_t id) {
-      return id < wp_.host_tier.size() && wp_.host_tier[id] == FLYX_RES_HOST_PAGEABLE;
-    };
-    if (twin(o) && size_t(o.id) < wp_.keep.size()) return is_pageable(size_t(o.id));
-    if (!m_ || wp_.host_tier.empty()) return false;
+    if (twin(o) && size_t(o.id) < wp_.keep.size()) return host_copy_pageable(wp_, size_t(o.id));
+    if (!m_) return false;
     if (!pageable_) {
       pageable_.emplace();
       for (const ResourceObject& h : m_->objects)
-        if (is_pageable(size_t(h.id))) pageable_->insert(object_key_of(h));
+        if (host_copy_pageable(wp_, size_t(h.id))) pageable_->insert(object_key_of(h));
     }
     return pageable_->count(object_key_of(o)) != 0;
   }
@@ -170,10 +166,10 @@ class TrimQueue {
     density_.resize(m_.objects.size());
     for (const ResourceObject& o : m_.objects) {
       const size_t id = size_t(o.id);
-      if (wp.keep[id] != Keep::resident || o.bytes == 0 || p.t.session_resident(o)) continue;
+      if (wp.keep[id] != Keep::resident || o.bytes == 0) continue;
       if (o.kind != ObjectKind::expert_group && o.kind != ObjectKind::dense_weights) continue;
       ids_.push_back(o.id);
-      if (id < wp.host_pageable.size() && wp.host_pageable[id] != 0) leaving_[id] = 2;
+      if (host_copy_pageable(wp, id)) leaving_[id] = 2;
       else if (id < sources.size() && sources[id] == kMoveInDeviceOnly) leaving_[id] = 1;
       const double reads = std::max(1, visits[o.owner.index]);
       const double share = o.kind == ObjectKind::expert_group ? p.shares.share(o) : 1.0;
@@ -282,11 +278,8 @@ class StayVariant {
 
   void place_weight(const ResourceObject& o) {
     const size_t id = size_t(o.id);
-    const bool session_resident = p_.t.session_resident(o);
-    const bool pageable =
-        !session_resident && (p_.t.req.state.pageable_weight(object_key_of(o)) || p_.home.pageable(o));
-    const Keep keep =
-        stay_home_weight_keep(p_.home.keep(o), o.kind, session_resident, pageable, p_.rows, stream_cold_experts_);
+    const bool pageable = p_.t.req.state.pageable_weight(object_key_of(o)) || p_.home.pageable(o);
+    const Keep keep = stay_home_weight_keep(p_.home.keep(o), o.kind, pageable, p_.rows, stream_cold_experts_);
     wp_.keep[id] = keep;
     if (keep != Keep::streamed) wp_.ownership[id] = OwnershipPolicy::single_copy;
     if (keep == Keep::resident) resident_bytes_ += o.bytes;
@@ -333,10 +326,10 @@ class StayVariant {
   // Takes a resident off the device: read in place where the pass may, else streamed.
   void evict(size_t id, bool must_stream) {
     const ResourceObject& o = p_.m.objects[id];
-    const bool pageable = wp_.host_pageable[id] != 0;
+    const bool pageable = host_copy_pageable(wp_, id);
     const Keep keep = must_stream ? Keep::streamed
-                                  : stay_home_weight_keep(Keep::host_read, o.kind, /*session_resident=*/false, pageable,
-                                                          p_.rows, stream_cold_experts_);
+                                  : stay_home_weight_keep(Keep::host_read, o.kind, pageable, p_.rows,
+                                                          stream_cold_experts_);
     wp_.keep[id] = keep;
     wp_.ownership[id] =
         keep == Keep::streamed ? OwnershipPolicy::keep_host_for_streaming : OwnershipPolicy::single_copy;
@@ -427,9 +420,9 @@ class StayVariant {
       const size_t slot = (*next)++;
       if (slots[slot].object_id < 0) continue;
       const size_t id = size_t(slots[slot].object_id);
-      if (wp_.keep[id] != Keep::resident || p_.t.session_resident(p_.m.objects[id])) continue;
+      if (wp_.keep[id] != Keep::resident) continue;
       const uint8_t source = p_.pool.source_of(p_.pool.taken().slots[slot].object_id);
-      evict(id, /*must_stream=*/wp_.host_pageable[id] != 0 || source == kMoveInDeviceOnly);
+      evict(id, /*must_stream=*/host_copy_pageable(wp_, id) || source == kMoveInDeviceOnly);
       any = true;
       unseen += slots[slot].bytes;
       if (unseen < step) continue;

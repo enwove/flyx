@@ -141,7 +141,7 @@ class SlabMeasure {
     const PleBlock* const ple = b.kind == FLYX_BLOCK_PLE ? std::get_if<PleBlock>(&bound) : nullptr;
     const auto tied = tied_heads && b.kind == FLYX_BLOCK_HEAD ? embeds_.find(b.head.w) : embeds_.end();
     const bool has_embed = tied != embeds_.end();
-    (void)bind_single_block(loader_, sd_, bi, sk_.sm, sk_.dq, sk_.hc_dq, sk_.is_draft[size_t(bi)] != 0, described,
+    (void)bind_single_block(loader_, sd_, bi, sk_.sm, sk_.dq, sk_.hc_dq, described,
                             has_embed ? tied->second : nullptr, has_embed ? tied->first : -1, ple,
                             has_split_codebooks(sd_, bi));
   }

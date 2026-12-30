@@ -43,7 +43,7 @@ ojson call_tag(const CallSyntax& w, const ojson& fn) {
   // Tool arguments do not depend on key order; forcing declaration order stalls models that emit a later field first.
   ojson content = {
       {"type", "json_schema"}, {"json_schema", arguments_schema(fn)}, {"style", w.style}, {"any_order", true}};
-  // Raw XML parameter bodies are cut by </function> (XmlCallStream / read_xml_call) and </tool_call> (TaggedParser),
+  // Raw XML parameter bodies are cut by </function> (XmlCallStream) and </tool_call> (TaggedParser),
   // so exclude both alongside </parameter> to keep an unclosed string from escaping the call.
   if (std::string_view(w.style) == "qwen_xml") content["excludes"] = ojson::array({"</function>", "</tool_call>"});
   return {{"type", "tag"},
@@ -57,11 +57,11 @@ ojson call_tag(const CallSyntax& w, const ojson& fn) {
 std::string reply_grammar(const TagSyntax& syntax, const std::vector<ojson>& tools,
                           const interfaces::ReplyRules& rules, bool in_reasoning) {
   using Rules = interfaces::ReplyRules;
-  const bool calls = syntax.written && !tools.empty() && rules.tools != Rules::kNone;
+  const bool calls = syntax.calls && !tools.empty() && rules.tools != Rules::kNone;
   auto json_answer = [&] { return ojson{{"type", "json_schema"}, {"json_schema", rules.schema}, {"style", "json"}}; };
   ojson answer;
   if (calls) {
-    const CallSyntax& w = *syntax.written;
+    const CallSyntax& w = *syntax.calls;
     ojson tags = ojson::array();
     for (const auto& t : tools) {
       const ojson* fn = function_of(t);

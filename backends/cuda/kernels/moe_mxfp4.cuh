@@ -2,7 +2,7 @@
 // MXFP4 expert rounds and prefill passes share the same weight layout and output order.
 #pragma once
 
-#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "backends/cuda/kernels/expert_base.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/moe_act.cuh"
 
@@ -22,7 +22,7 @@ __device__ __forceinline__ Mxfp4Expert mxfp4_expert(int e, const ExpertGroupTabl
                                                     const uint16_t* D, const float* RS) {
   if (!gt.group_base) return {e, W, D, RS};
   const int g = e / gt.group_experts;
-  const uint8_t* base = gt.group_base[g];
+  const uint8_t* base = expert_group_base(gt, g);
   return {e - g * gt.group_experts, base + gt.data_off, reinterpret_cast<const uint16_t*>(base + gt.scales_off),
           gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr};
 }
