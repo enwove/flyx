@@ -31,7 +31,7 @@ bool is_oom_rc(int rc) noexcept { return rc == FLYX_ERR_OOM || rc == FLYX_ERR_HO
 
 Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
     : s_(s), e_(s->engine()), api_(s->engine()->api()), req_(req),
-      reply_(s->engine()->tokenizer(), req.stop, std::move(sink)) {
+      reply_(s->engine()->tokenizer(), req.stop, std::move(sink), req.stream_token_ids) {
   s_->set_in_use(true);
   e_->generation_began();
 }

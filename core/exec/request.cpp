@@ -401,8 +401,8 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
   // A question: keep the checkpoint where it ends through the tool calls that follow.
   if (rq.chat && !rq.messages.empty() && rq.messages.back().role == "user" && !gen.checkpoints.empty())
     gen.keep_checkpoint = gen.checkpoints.back();
-  if (rq.capture) {
-    const int32_t vocab = e.model().desc().vocab;
+  const int32_t vocab = e.model().desc().vocab;
+  if (rq.capture || rq.score || !rq.tokens.empty()) {
     for (int32_t id : gen.prompt) {
       if (id < 0 || id >= vocab) {
         out->invalid = true;
@@ -410,6 +410,8 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
         return false;
       }
     }
+  }
+  if (rq.capture) {
     if (!ActivationCapturePlan::build(e.model(), *rq.capture, static_cast<int32_t>(gen.prompt.size()), &gen.capture,
                                       err)) {
       out->invalid = true;
@@ -419,14 +421,6 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
     return true;
   }
   if (rq.score) {
-    const int32_t vocab = e.model().desc().vocab;
-    for (int32_t id : gen.prompt) {
-      if (id < 0 || id >= vocab) {
-        out->invalid = true;
-        *err = "prompt token " + std::to_string(id) + " out of range [0, " + std::to_string(vocab) + ")";
-        return false;
-      }
-    }
     auto spec = std::make_shared<ScoreSpec>(*rq.score);
     if (!rq.score_text_continuations.empty()) {
       spec->continuations.clear();

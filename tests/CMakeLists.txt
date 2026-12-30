@@ -1076,6 +1076,9 @@ flyx_add_py_test(converter ${CMAKE_SOURCE_DIR}/tests/python/convert/convert_test
 flyx_add_py_test(bench_prompts ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_prompts_test.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS} ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja
                  FIXTURES assets)
+# Client clocks and strict token accounting over fragmented SSE, with no GPU or model files.
+flyx_add_py_test(bench_url ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_url_test.py ARGS $<TARGET_FILE:flyx-cli>)
+flyx_add_py_test(basalt_server ${CMAKE_SOURCE_DIR}/tests/bench/ab/basalt_server_test.py)
 # flyx bench --prompts per-request controls (CPU-only side lane): "prefill_chunk" and "prefix_reuse" parsed with
 # line numbers, recorded per prompt, bad values refused before anything runs.
 flyx_add_py_test(bench_per_request_width_cli ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_per_request_width_test.py

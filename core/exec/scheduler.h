@@ -66,6 +66,7 @@ struct JobEvent {
   bool unavailable = false;
   // Per-token logprobs belonging to this kContent event (empty when logprobs disabled).
   std::vector<TokenLogprobEntry> logprobs;
+  std::vector<int32_t> token_ids;  // kContent, when the request streams raw token IDs
 };
 
 class Scheduler;

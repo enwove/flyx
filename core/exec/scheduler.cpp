@@ -114,7 +114,7 @@ void Job::push(JobEvent ev) {
   if (ev.kind == JobEvent::kDone || ev.kind == JobEvent::kError) finished_.store(true);
   {
     std::lock_guard<std::mutex> lock(mu_);
-    if (ttft_ms_ < 0 && (ev.kind == JobEvent::kToolCallStart || ev.kind == JobEvent::kToolCall ||
+    if (ttft_ms_ < 0 && (ev.kind == JobEvent::kToolCallStart || ev.kind == JobEvent::kToolCall || !ev.token_ids.empty() ||
         (!ev.text.empty() && (ev.kind == JobEvent::kReasoning || ev.kind == JobEvent::kContent))))
       ttft_ms_ = os::now_ms() - arrived_at_;
     events_.push_back(std::move(ev));
@@ -1040,13 +1040,14 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
       }
     };
   }
-  TextSink sink = [this, self](std::string_view text, const int32_t*, int n) {
+  TextSink sink = [this, self](std::string_view text, const int32_t* tokens, int n) {
     if (n > 0) telemetry_->tokens(self->telemetry_id, n);
     if (self->prepared.parser) {
       forward(*self->job, self->prepared.parser->feed(text),
               self->prepared.gen.logprobs ? &self->lp_aligner : nullptr);
-    } else if (!text.empty() || !self->pending_lps.empty()) {
+    } else if (!text.empty() || !self->pending_lps.empty() || (self->prepared.gen.stream_token_ids && n > 0)) {
       JobEvent je{JobEvent::kContent, std::string(text), {}, {}, 0};
+      if (self->prepared.gen.stream_token_ids && n > 0) je.token_ids.assign(tokens, tokens + n);
       je.logprobs = std::move(self->pending_lps);
       self->pending_lps.clear();
       self->job->push(std::move(je));
