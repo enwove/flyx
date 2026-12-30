@@ -486,7 +486,6 @@ add_library(flyx_cuda_cold_cpu STATIC
     ${FLYX_COLD_AVX2_SOURCES}
     ${FLYX_COLD_AVX512_SOURCES}
     backends/cuda/runtime/offload/cold_pool.cpp
-    backends/cuda/runtime/offload/cold_work_executor.cpp
     backends/cuda/runtime/offload/hybrid_pool.cpp
     backends/cuda/runtime/offload/expert_path.cpp
     backends/cuda/runtime/offload/expert_profile.cpp)

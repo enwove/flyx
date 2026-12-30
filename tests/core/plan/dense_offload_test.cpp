@@ -74,7 +74,6 @@ HardwareSpeeds machine(double h2d_gbs, double mapped_gbs, double cpu_gbs, double
   s.pcie_h2d_bytes_per_ms = h2d_gbs * 1e6;
   s.pcie_d2h_bytes_per_ms = h2d_gbs * 1e6;
   s.host_read_bytes_per_ms = mapped_gbs * 1e6;
-  s.pcie_mapped_bytes_per_ms = mapped_gbs * 1e6;
   s.stage_bytes_per_ms = 12.0e6;
   s.decode_copy_bytes_per_ms = 18.0e6;
   s.gpu_hbm_bytes_per_ms = 600.0e6;
@@ -466,7 +465,7 @@ ModuleNode build_dense_tree(const DenseModel& dm) {
     body.children.push_back(std::move(layer));
   }
   root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(H, dm.vocab, dm.head_bytes, /*tied=*/false, 0, true, FLYX_DT_GGML_Q6_K));
+  root.children.push_back(tb.make_head(H, dm.vocab, dm.head_bytes, /*tied=*/false, true, FLYX_DT_GGML_Q6_K));
   return root;
 }
 

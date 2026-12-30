@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <span>
 #include <thread>
 
 #include "core/exec/fused_batch_launch.h"
@@ -14,27 +15,6 @@
 
 namespace flyx {
 namespace {
-
-bool same_message(const ChatMessage& a, const ChatMessage& b) {
-  if (a.role != b.role || a.content != b.content || a.reasoning != b.reasoning ||
-      a.reasoning_json != b.reasoning_json || a.tool_call_id != b.tool_call_id || a.parts.size() != b.parts.size() ||
-      !std::equal(a.tool_calls.begin(), a.tool_calls.end(), b.tool_calls.begin(), b.tool_calls.end(),
-                  [](const ToolCall& x, const ToolCall& y) {
-                    return x.id == y.id && x.name == y.name && x.arguments == y.arguments;
-                  }))
-    return false;
-  for (size_t i = 0; i < a.parts.size(); ++i) {
-    const auto &pa = a.parts[i], &pb = b.parts[i];
-    if (pa.kind != pb.kind) return false;
-    if (pa.kind == ContentPart::kImage) {
-      if (!pa.image != !pb.image) return false;
-      if (pa.image && (pa.image->sha256 != pb.image->sha256 || pa.image->detail != pb.image->detail)) return false;
-    } else if (pa.text != pb.text) {
-      return false;
-    }
-  }
-  return true;
-}
 
 bool same_rendered_images_prefix(const RenderedChat& a, const RenderedChat& b, size_t end) {
   if (a.images.empty() && b.images.empty()) return true;
@@ -618,7 +598,7 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
              a.chat_options.enable_thinking == b.chat_options.enable_thinking &&
              a.chat_options.add_generation_prompt == b.chat_options.add_generation_prompt &&
              a.chat_options.kwargs == b.chat_options.kwargs &&
-             std::equal(a.messages.begin(), a.messages.end(), b.messages.begin(), same_message);
+             same_chat_messages(a.messages, std::span(b.messages).first(a.messages.size()));
     };
     auto replace = [&](const std::shared_ptr<Job>& other) {
       if (other->cancelled_.load() || !same(other)) return false;

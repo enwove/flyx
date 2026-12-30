@@ -89,6 +89,9 @@ inline bool tensor_nbytes(int dtype, const std::vector<int64_t>& shape, uint64_t
 // what the GGUF reader read of them: they come back in `bundled`, in order, to
 // be the model's first companions.  The reader takes "gguf" off "requires" and
 // "bundled" off the header, so a packed file's Contents are its GGUF's.
+// Drafters converted from their authors' directories (python/convert --draft) require "directory_config": each
+// keeps its config.json under that key and its tensors under their own names, alone in the file or bundled with a
+// model, and reads as its directory does (describe_drafter).
 struct Bundled {
   ModelFile::CompanionRole role = ModelFile::CompanionRole::Any;
   ModelFile::Contents c;
@@ -169,7 +172,13 @@ bool is_drafter_dir(const std::string& path, const PathAllowFn& allow_path = {})
 // --drafter's word for the drafter config.json names (Gemma 4's assistant: "mtp"), or an empty string for an unknown
 // architecture.
 std::string drafter_dir_kind(const std::string& dir, const PathAllowFn& allow_path = {});
-// The drafter kind from a .flyx header, or an empty string when it holds none.
+// The same of a config.json read already.
+std::string config_drafter_kind(const nlohmann::json& config);
+// Fills *out's arch, header ("kind", "draft": its kind, Gemma 4's assistant "gemma4_mtp", and the target it was made
+// for) and directory_config from a published drafter's config.json; its "source" and tensors are the caller's.  False
+// and *err: it names no drafter this build knows.
+bool describe_drafter(nlohmann::json config, ModelFile::Contents* out, std::string* err);
+// The kind of the drafter a .flyx file holds, alone or with a model, or an empty string when it holds none.
 std::string flyx_draft_kind(const std::string& path);
 // A .flyx file's header alone, read from its first bytes (the file not mapped); false when it is none.
 bool peek_flyx_header(const std::string& path, nlohmann::json* h);

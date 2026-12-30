@@ -168,7 +168,7 @@ ModuleNode build_moe_tree(const MoeShape& sh, uint32_t seed) {
     body.children.push_back(std::move(layer));
   }
   root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(H, 248320, 500 * kMiB, /*tied=*/false, 0, true, FLYX_DT_GGML_Q6_K));
+  root.children.push_back(tb.make_head(H, 248320, 500 * kMiB, /*tied=*/false, true, FLYX_DT_GGML_Q6_K));
   return root;
 }
 
@@ -179,7 +179,6 @@ HardwareSpeeds moe_speeds() {
   s.stage_bytes_per_ms = 12.0e6;
   s.decode_copy_bytes_per_ms = 18.0e6;
   s.host_read_bytes_per_ms = 20.0e6;
-  s.pcie_mapped_bytes_per_ms = 20.0e6;
   s.gpu_hbm_bytes_per_ms = 800.0e6;
   s.gpu_compute_flops_per_ms = 150.0e9;
   s.gemm_anchors = {ComputeAnchor{1, 2.0e9}, ComputeAnchor{64, 60.0e9}, ComputeAnchor{512, 140.0e9}};
@@ -466,7 +465,7 @@ void test_active_state_bytes_match_reference() {
 // staged-piece chains) leave it as it is, and any change to what they return changes it.  Among those results, a
 // detailed walk of a manifest broken in two ways names a missing object before a bad range, and a weight kept off the
 // device counts its host copy whether a step pulls it or none does.
-constexpr uint64_t kWalkDigest = 0x87f6dddfb392c001ull;
+constexpr uint64_t kWalkDigest = 0x71fa7fc2fa1a516full;
 
 uint64_t mix_float(uint64_t h, double d) {
   const float f = float(d);  // a platform's last bit of a double never reaches the digest
@@ -689,6 +688,11 @@ RandomCase random_case(Rng& rng) {
     wp.host_tier.resize(size_t(n_obj));
     for (auto& t : wp.host_tier)
       t = int8_t(rng.pct(50) ? FLYX_RES_HOST_UNSPECIFIED : (rng.pct(50) ? FLYX_RES_HOST_PINNED : FLYX_RES_HOST_PAGEABLE));
+    // A stated tier and the flag agree, as every writer of a plan leaves them.
+    wp.host_pageable.resize(size_t(n_obj));
+    for (size_t id = 0; id < wp.host_tier.size(); ++id)
+      if (wp.host_tier[id] != int8_t(FLYX_RES_HOST_UNSPECIFIED))
+        wp.host_pageable[id] = wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
   }
   WalkOptions& opt = c.opt;
   opt.detail = rng.pct(15);
@@ -719,7 +723,7 @@ void test_walk_digest() {
     sp.pcie_h2d_bytes_per_ms = 25.0e6;
     sp.pcie_d2h_bytes_per_ms = rng.pct(50) ? 20.0e6 : 0.0;
     sp.stage_bytes_per_ms = 12.0e6;
-    sp.pcie_mapped_bytes_per_ms = rng.pct(50) ? 18.0e6 : 0.0;
+    sp.host_read_bytes_per_ms = rng.pct(50) ? 18.0e6 : 0.0;
     sp.host_ddr_bytes_per_ms = rng.pct(30) ? 30.0e6 : 0.0;
     std::vector<uint8_t> decode_resident(c.m.objects.size());
     for (auto& x : decode_resident) x = rng.pct(40) ? 1 : 0;
@@ -907,8 +911,7 @@ void test_long_prompt_layer_major() {
   MoeShape sh;
   MoeRig rig(sh);
   for (double* rate : {&rig.hw.pcie_h2d_bytes_per_ms, &rig.hw.pcie_d2h_bytes_per_ms, &rig.hw.stage_bytes_per_ms,
-                       &rig.hw.decode_copy_bytes_per_ms, &rig.hw.host_read_bytes_per_ms,
-                       &rig.hw.pcie_mapped_bytes_per_ms})
+                       &rig.hw.decode_copy_bytes_per_ms, &rig.hw.host_read_bytes_per_ms})
     *rate *= 0.1;
   rig.req.state.max_prefill_rows = kKernel;
   rig.req.work.max_ctx = kRows + 4096;
@@ -938,18 +941,18 @@ void test_long_prompt_layer_major() {
 
 // The width ranking prices a layer-major pass by its kernel width and its sub-passes' weight reads.  Work a layer step
 // does whatever its rows (here a fixed amount every layer step computes, as a drafter's context or an in-place read of
-// a cold weight repeats on each sub-pass) only the quote sees.  With the host links at a tenth, a 16K prompt quotes
-// lowest layer-major (sub-passes of 2,048 rows) and stays so; with that work the ranking still quotes a layer-major
-// shape first, which now quotes above the whole-prompt pass: the planner takes the pass-major shape.
+// a cold weight repeats on each sub-pass) only the quote sees.  With the host links at a twentieth and every host copy
+// pinned, a 16K prompt quotes lowest layer-major (sub-passes of 2,048 rows) and stays so; with that work the ranking
+// still quotes a layer-major shape first, which now quotes above the whole-prompt pass: the planner takes the
+// pass-major shape.
 void test_layer_major_winner_against_pass_major() {
   constexpr int kRows = 16384;
   constexpr double kStepFlops = 1.0e12;  // ~7 ms a layer step at the rig's 140 TFLOP/s
   MoeShape sh;
   MoeRig rig(sh);
   for (double* rate : {&rig.hw.pcie_h2d_bytes_per_ms, &rig.hw.pcie_d2h_bytes_per_ms, &rig.hw.stage_bytes_per_ms,
-                       &rig.hw.decode_copy_bytes_per_ms, &rig.hw.host_read_bytes_per_ms,
-                       &rig.hw.pcie_mapped_bytes_per_ms})
-    *rate *= 0.1;
+                       &rig.hw.decode_copy_bytes_per_ms, &rig.hw.host_read_bytes_per_ms})
+    *rate *= 0.05;
   const auto plan_with = [&](double step_flops, std::vector<ShapeCandidateSummary>* trace) {
     PlanRequest req = rig.req;
     req.work.rows = kRows;
@@ -2466,8 +2469,8 @@ void test_settled_decode_layout_guards() {
               later.total_cost_ms == first.total_cost_ms && solved.exec_ms != first.exec_ms,
           "settled decode layout: another position of its context bucket, at the price of the one that solved it");
   }
-  for (const bool fixed_pageable : {false, true}) {
-    // A weight the session holds, or a fixed tier's pageable host copy, changes the host copies decode keeps.
+  {
+    // A fixed tier's pageable host copy changes the host copies decode keeps.
     SettledCase c;
     c.rig.req.state.host_tiers_fixed = true;
     UnifiedPlanner planner;
@@ -2475,16 +2478,13 @@ void test_settled_decode_layout_guards() {
     uint64_t dense = 0;
     for (const interfaces::ResourceObject& o : first.manifest->objects)
       if (o.kind == ObjectKind::dense_weights && dense == 0) dense = o.key;
-    const auto change = [&](PlanRequest& r) {
-      (fixed_pageable ? r.state.fixed_host_pageable_keys : r.state.session_resident_keys).insert(dense);
-    };
+    const auto change = [&](PlanRequest& r) { r.state.fixed_host_pageable_keys.insert(dense); };
     const UnifiedPlan changed = c.solve(planner, 4, 1, change);
     const UnifiedPlan solved = c.solve_fresh(4, 1, change);
     check(first.ok && holds_every_weight(first) && dense != 0 &&
               settled_digest(solved) != settled_digest(c.solve_fresh(4, 1)) &&
               settled_digest(changed) == settled_digest(solved),
-          fixed_pageable ? "settled decode layout: another fixed pageable host copy is solved"
-                         : "settled decode layout: another weight the session holds is solved");
+          "settled decode layout: another fixed pageable host copy is solved");
   }
   {
     SettledCase c(Kv::low_bit_copy);
@@ -2528,7 +2528,8 @@ void test_settled_decode_layout_guards() {
     // Over a link faster than device memory the K/V read whole in place costs less late in a bucket, where the
     // device's reads have grown: a layout whose K/V stays on the device by one position's prices is solved at another.
     // The device reads the K/V the position sees (as the engine's step work model prices it), the previous layout
-    // hosted the K/V, and every weight is the session's to hold (over such a link none saves a round anything).
+    // hosted the K/V, and every weight's host copy is pageable (over such a link one read in place saves a round
+    // nothing).
     SettledCase c(Kv::native_indexer, /*native_read_share=*/1);
     c.rig.hw.host_read_bytes_per_ms = 5.0 * c.rig.hw.gpu_hbm_bytes_per_ms;
     c.rig.req.estimate_step_work = [](const ResourceManifest& m, int s, int, int64_t ctx) {
@@ -2542,7 +2543,8 @@ void test_settled_decode_layout_guards() {
     for (const interfaces::ResourceObject& o : plain.manifest->objects)
       if (is_weight_object_kind(o.kind)) weights.insert(o.key);
     const auto held = [&](PlanRequest& r) {
-      r.state.session_resident_keys = weights;
+      r.state.host_tiers_fixed = true;
+      r.state.fixed_host_pageable_keys = weights;
       r.state.prev_decode_resident_keys = weights;
     };
     UnifiedPlanner planner;
@@ -2573,7 +2575,6 @@ void test_shared_pool_repack_beats_stay_home() {
   rig.hw.pcie_h2d_bytes_per_ms = 50.0e6;
   rig.hw.pcie_d2h_bytes_per_ms = 50.0e6;
   rig.hw.host_read_bytes_per_ms = 50.0e6;
-  rig.hw.pcie_mapped_bytes_per_ms = 50.0e6;
   rig.hw.gpu_hbm_bytes_per_ms = 750.0e6;
 
   UnifiedPlanner planner;
@@ -2653,7 +2654,6 @@ void test_stay_home_streams_cold_experts_for_multi_row() {
   rig.hw.pcie_h2d_bytes_per_ms = 50.0e6;
   rig.hw.pcie_d2h_bytes_per_ms = 50.0e6;
   rig.hw.host_read_bytes_per_ms = 35.0e6;
-  rig.hw.pcie_mapped_bytes_per_ms = 35.0e6;
   rig.hw.gpu_hbm_bytes_per_ms = 750.0e6;
   rig.hw.gpu_compute_flops_per_ms = 120.0e9;
 
@@ -2722,7 +2722,6 @@ void test_stay_home_streams_cold_experts_for_multi_row() {
     fast_map.pcie_h2d_bytes_per_ms = 5.0e6;
     fast_map.pcie_d2h_bytes_per_ms = 5.0e6;
     fast_map.host_read_bytes_per_ms = 200.0e6;
-    fast_map.pcie_mapped_bytes_per_ms = 200.0e6;
     UnifiedPlanner fast_map_planner;
     PlanRequest pr = dr;
     pr.speeds = &fast_map;
@@ -2837,7 +2836,6 @@ void test_stay_home_prices_the_backends_cold_reads() {
   rig.hw.pcie_h2d_bytes_per_ms = 22.0e6;
   rig.hw.pcie_d2h_bytes_per_ms = 24.0e6;
   rig.hw.host_read_bytes_per_ms = 24.0e6;
-  rig.hw.pcie_mapped_bytes_per_ms = 24.0e6;
   rig.hw.gpu_hbm_bytes_per_ms = 1500.0e6;
   rig.hw.gpu_compute_flops_per_ms = 300.0e9;
 
@@ -2888,7 +2886,7 @@ void test_stay_home_prices_the_backends_cold_reads() {
   const auto [n_hr, n_st] = expert_keeps(in_place);
   check(n_st > 0 && n_hr == 0, "stay-home cold reads: in-place passes at no measured rate stream them (hr=" +
                                    std::to_string(n_hr) + ", st=" + std::to_string(n_st) + ")");
-  in_place.pass_host_read_bytes_per_ms = in_place.pcie_mapped_bytes_per_ms;
+  in_place.pass_host_read_bytes_per_ms = in_place.host_read_bytes_per_ms;
   const auto [m_hr, m_st] = expert_keeps(in_place);
   check(m_hr > 0 && m_st == 0, "stay-home cold reads: in-place passes at a measured rate read them in place (hr=" +
                                    std::to_string(m_hr) + ", st=" + std::to_string(m_st) + ")");
@@ -2912,7 +2910,6 @@ void test_stay_home_bills_the_measured_touch() {
   rig.hw.pcie_h2d_bytes_per_ms = 22.0e6;
   rig.hw.pcie_d2h_bytes_per_ms = 24.0e6;
   rig.hw.host_read_bytes_per_ms = 24.0e6;
-  rig.hw.pcie_mapped_bytes_per_ms = 24.0e6;
   rig.hw.gpu_hbm_bytes_per_ms = 1500.0e6;
   rig.hw.gpu_compute_flops_per_ms = 300.0e9;
   rig.hw.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_GPU_MAPPED | FLYX_COLD_CAP_PASS_GATHER);
@@ -3027,7 +3024,6 @@ void test_stay_home_places_the_arena_in_the_bound_pool() {
   rig.hw.pcie_h2d_bytes_per_ms = 50.0e6;
   rig.hw.pcie_d2h_bytes_per_ms = 50.0e6;
   rig.hw.host_read_bytes_per_ms = 50.0e6;
-  rig.hw.pcie_mapped_bytes_per_ms = 50.0e6;
   rig.hw.gpu_hbm_bytes_per_ms = 750.0e6;
 
   UnifiedPlanner planner;

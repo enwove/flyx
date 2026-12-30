@@ -53,6 +53,7 @@
 #include "core/modelfile/safetensors_write.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "core/plan/hand_plan_export.h"
 #include "core/plan/residency_solver.h"
 #include "core/session/session.h"
 #include "core/render/chat.h"

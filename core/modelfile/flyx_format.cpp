@@ -67,8 +67,10 @@ int dtype_of(const std::string& s) {
   return -1;
 }
 
-// The part of a file packed from a GGUF that a reader must not ignore: its layout is the GGUF's.
+// The parts a reader must not ignore that this reader reads itself: the layout of a file packed from a GGUF, which is
+// the GGUF's; a drafter's own config.json, its tensors under the names it was published with (python/convert).
 constexpr const char* kGgufPart = "gguf";
+constexpr const char* kDirectoryConfig = "directory_config";
 
 ModelFile::CompanionRole role_of(const std::string& s) {
   if (s == "drafter") return ModelFile::CompanionRole::Drafter;
@@ -210,13 +212,18 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
       }
     }
 
-    // A file packed from a GGUF (write_packed): its header is the GGUF reader's, its bundled files companions.
-    bool packed = false;
+    // A file packed from a GGUF (write_packed): its header is the GGUF reader's, its bundled files companions.  A
+    // file with drafters as published: one alone, or a model's, bundled the same way.
+    bool packed = false, published = false;
     if (named) {
       auto& r = out->header["requires"];
-      const auto kept = std::remove(r.begin(), r.end(), nlohmann::json(kGgufPart));
-      packed = kept != r.end();
-      r.erase(kept, r.end());
+      auto take = [&](const char* part) {
+        const auto kept = std::remove(r.begin(), r.end(), nlohmann::json(part));
+        const bool had = kept != r.end();
+        r.erase(kept, r.end());
+        return had;
+      };
+      packed = take(kGgufPart), published = take(kDirectoryConfig);
       if (r.empty()) out->header.erase("requires");
     }
     if (packed) {
@@ -227,11 +234,23 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
         return false;
       }
     }
+    // The config.json `from` holds, if any, taken off it: the drafter it says c is.
+    bool described = false;
+    auto describe = [&](nlohmann::json& from, ModelFile::Contents* c) {
+      if (!from.contains(kDirectoryConfig)) return true;
+      nlohmann::json config = std::move(from[kDirectoryConfig]);
+      from.erase(kDirectoryConfig);
+      std::string why;
+      if (!describe_drafter(std::move(config), c, &why)) return *err = path + ": " + why, false;
+      return described = true;
+    };
+    if (published && !describe(out->header, out)) return false;
     packed_layout = packed;
     if (!read_tensors(out->header.at("tensors"), out)) return false;
     if (out->header.contains("bundled")) {
-      if (!packed) {
-        *err = path + ": \"bundled\" files in a file not packed from a GGUF (\"requires\": [\"gguf\"])";
+      if (!packed && !published) {
+        *err = path + ": \"bundled\" files in a file not packed from a GGUF (\"requires\": [\"gguf\"]), nor converted "
+               "with a drafter ([\"directory_config\"])";
         return false;
       }
       if (!bundled) {
@@ -242,7 +261,7 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
         *err = path + ": \"bundled\" is not a list of files";
         return false;
       }
-      for (const auto& b : out->header.at("bundled")) {
+      for (auto& b : out->header.at("bundled")) {
         Bundled one;
         one.role = role_of(b.at("role").get<std::string>());
         one.c.header = b.at("header");
@@ -251,11 +270,15 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
           return false;
         }
         one.c.arch = one.c.header.value("arch", "");
-        if (b.contains("directory_config")) one.c.directory_config = b.at("directory_config");  // a drafter directory's
+        if (!describe(b, &one.c)) return false;
         if (!read_tensors(b.at("tensors"), &one.c)) return false;
         bundled->push_back(std::move(one));
       }
       out->header.erase("bundled");
+    }
+    if (published && !described) {
+      *err = path + ": requires \"directory_config\" without a drafter's config.json";
+      return false;
     }
 
     if (out->header.contains("blobs"))
@@ -300,10 +323,14 @@ bool peek_flyx_header(const std::string& path, nlohmann::json* h) {
 }
 
 std::string flyx_draft_kind(const std::string& path) {
-  nlohmann::json h;  // a drafter file's "draft" section says which it is
-  if (!peek_flyx_header(path, &h) || !h.contains("draft") || !h["draft"].is_object()) return "";
-  const auto kind = h["draft"].find("kind");
-  return kind != h["draft"].end() && kind->is_string() ? kind->get<std::string>() : "";
+  nlohmann::json h;
+  if (!peek_flyx_header(path, &h)) return "";
+  const nlohmann::json none, bundled = h.value("bundled", none);
+  const nlohmann::json& holder = bundled.is_array() && !bundled.empty() && bundled[0].is_object() ? bundled[0] : h;
+  if (holder.contains(kDirectoryConfig)) return config_drafter_kind(holder[kDirectoryConfig]);
+  const nlohmann::json draft = h.value("draft", none);
+  const nlohmann::json kind = draft.is_object() ? draft.value("kind", none) : none;
+  return kind.is_string() ? kind.get<std::string>() : "";
 }
 
 }  // namespace flyx::modelfile

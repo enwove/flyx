@@ -14,7 +14,6 @@ using interfaces::ResourceObject;
 MoveInSource::MoveInSource(const RuntimeStateSnapshot& st, uint64_t granule_bytes)
     : src_(st.active_weights.get()),
       active_mask_(st.active_classes_mask),
-      session_resident_(&st.session_resident_keys),
       gran_(granule_bytes),
       weights_on_disk_(st.weights_on_disk) {
   if (!src_ || weights_on_disk_) return;
@@ -50,10 +49,6 @@ std::vector<uint8_t> MoveInSource::codes(const ResourceManifest& m) const {
   return out;
 }
 
-std::vector<uint8_t> MoveInSource::must_be_resident(const ResourceManifest& m) const {
-  return session_resident_->empty() ? std::vector<uint8_t>{} : build_key_mask(m, *session_resident_);
-}
-
 MoveInCost MoveInSource::outside(const ResourceManifest& m) const {
   MoveInCost c;
   if (!src_ || weights_on_disk_) return c;
@@ -84,13 +79,12 @@ MoveInCost MoveInSource::outside(const ResourceManifest& m) const {
 
 MoveInCost MoveInSource::price(const ResourceManifest& m, const WalkPlan& wp, const HardwareSpeeds& speeds,
                                bool packed) const {
-  MoveInCost c = count_move_in(m, wp, codes(m), must_be_resident(m), outside(m), gran_, packed);
+  MoveInCost c = count_move_in(m, wp, codes(m), outside(m), gran_, packed);
   c.ms = price_move_in_ms(c, speeds);
   return c;
 }
 
 bool MoveInSource::retires(uint64_t key) const {
-  if (session_resident_->count(key) != 0) return false;
   const uint64_t kind = key >> 56;
   return kind >= 32 || ((active_mask_ >> kind) & 1u) != 0;
 }

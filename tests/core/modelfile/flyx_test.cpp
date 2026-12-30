@@ -2,7 +2,8 @@
 // The .flyx reader on files that are wrong (core/modelfile/flyx_format.cpp): a tensor or a blob the header
 // places outside the file is refused, whatever its offset and size add up to; a header that is not the description
 // of a model is an error the caller reads, not an exception; format 2 is read with the parts its header requires, and
-// "requires" in any other format, or not a list of names, is refused.
+// "requires" in any other format, or not a list of names, is refused; a drafter as published ("directory_config") is
+// read alone and with its model.
 //
 //   flyx_test DIR        (the files are written there)
 #include <cstdio>
@@ -139,6 +140,52 @@ int main(int argc, char** argv) {
           std::string("format 2 with \"requires\": ") + bad + ": refused (" + err + ")");
   check(!opens(format(requiring(R"(["lora"])"), 3), &err) && err.find("reads 1 and 2") != std::string::npos,
         "format 3: refused (" + err + ")");
+
+  // "directory_config": a drafter as published, alone or bundled with its model; the reader reads it and takes it off
+  // the parts still to be read.  A part this build does not know stays there, for the model's reader to refuse.
+  const std::string config = R"("directory_config": {"architectures": ["DFlash2DraftModel"], "hidden_size": 64, )"
+                             R"("vocab_size": 100, "num_target_layers": 8})";
+  const std::string part = R"("requires": ["directory_config"], "tensors": {})";
+  {
+    const std::string model = std::string(argv[1]) + "/flyx_test_model.flyx";
+    check(write_file(path, format("{" + part + ", " + config + "}", 2)) && write_file(model, flyx_file(none, data)),
+          "writes the files");
+    ModelFile m;
+    const bool added = m.open(model, &err) && m.add(path, &err);
+    check(added, "a drafter as published beside a model: " + err);
+    const ModelFile::Contents c = added ? m.companion(0) : ModelFile::Contents{};
+    const char* described = R"({"arch": "drafter", "kind": "drafter", "tensors": {}, "draft":
+                               {"kind": "dflash2", "target": {"hidden": 64, "vocab": 100, "layers": 8}}})";
+    check(c.header == nlohmann::json::parse(described) &&
+              c.directory_config.value("hidden_size", 0) == 64,
+          "its header says which drafter it is and its target's sizes: " + c.header.dump());
+    check(flyx::drafter_source_kind(path) == "dflash2", "and the file's kind, without opening it");
+  }
+  std::remove((std::string(argv[1]) + "/flyx_test_model.flyx").c_str());
+  const std::string bundled = R"("bundled": [{"role": "drafter", "header": {}, "tensors": {}, )" + config + "}]";
+  {
+    check(write_file(path, format(R"({"arch": "test", )" + part + ", " + bundled + "}", 2)), "writes the file");
+    ModelFile f;
+    check(f.open(path, &err) && f.bundled() == 1 && !f.header().contains("requires") &&
+              f.companion(0).header.at("draft").at("kind") == "dflash2",
+          "a model with a drafter as published: " + err);
+  }
+  check(!opens(format(R"({"arch": "test", )" + part + "}", 2), &err) &&
+            err.find("without a drafter's config.json") != std::string::npos,
+        "\"directory_config\" required and not there: refused (" + err + ")");
+  check(!opens(format(R"({"arch": "test", "tensors": {}, )" + bundled + "}", 1), &err) &&
+            err.find("not packed from a GGUF") != std::string::npos,
+        "a bundled drafter in a file that does not require it: refused (" + err + ")");
+  check(!opens(format("{" + part + R"(, "directory_config": {"architectures": ["LlamaForCausalLM"]}})", 2), &err) &&
+            err.find("unsupported drafter architecture") != std::string::npos,
+        "a config of no drafter: refused (" + err + ")");
+  {
+    const std::string more = R"({"arch": "test", "requires": ["lora", "directory_config", "canvas"], "tensors": {}, )";
+    check(write_file(path, format(more + bundled + "}", 2)), "writes the file");
+    ModelFile f;
+    check(f.open(path, &err) && f.header().at("requires") == nlohmann::json::array({"lora", "canvas"}),
+          "the parts the container's reader does not read itself stay in the header: " + err);
+  }
 
   return flyx::test::finish("flyx_format_test");
 }

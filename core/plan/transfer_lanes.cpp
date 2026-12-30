@@ -109,13 +109,6 @@ double host_ddr_cap(double host_ddr_bytes_per_ms) {
   return (host_ddr_bytes_per_ms > 0.0 && std::isfinite(host_ddr_bytes_per_ms)) ? host_ddr_bytes_per_ms : 0.0;
 }
 
-double staged_byte_ms(double r_stage, double ddr_cap) {
-  const double stage_ms = 1.0 / r_stage;
-  if (!(ddr_cap > 0.0)) return stage_ms;
-  const double ddr_ms = kStageDdrBytesPerByte / ddr_cap;
-  return std::isfinite(ddr_ms) ? std::max(stage_ms, ddr_ms) : stage_ms;
-}
-
 bool TransferLanes::advance(std::string* err) {
   double t = 0.0;
   bool any = false;

@@ -1,18 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/offload/dense_read.h"
 
-#include <cmath>
 #include <cstdio>
-#include <filesystem>
-#include <mutex>
 #include <string>
-#include <utility>
 
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/vmm.h"
-#include "core/interfaces/atomic_file.h"
 
 namespace flyx::cuda {
 namespace {
@@ -212,53 +207,25 @@ double measure_pass(const flyx_bmodel* m, const PassShape& s) {
   });
 }
 
-// A rate kept for this process and in the cache's file beside the expert path rates (<what>-v1-<key>.txt, the key
-// the machine's and `shape`'s), else measured and written there.
+// `what`'s one rate on this machine for `shape`, kept beside the expert path rates (machine_rate_readings).
 template <class Measure>
 double cached_rate(const BackendOptions& o, const char* what, const char* shape, Measure&& measure_now) {
-  static std::mutex mu;
-  static std::vector<std::pair<uint64_t, double>> kept;
+  const auto measure = [&]() -> std::vector<double> {
+    try {
+      const double rate = measure_now();
+      if (rate > 0) return {rate};
+    } catch (const CudaContextFatal&) {
+      throw;
+    } catch (const std::exception&) {  // the readings kept before still hold
+    }
+    return {};
+  };
   const uint64_t machine = expert_path_machine_key(o);
-  char id[160];
-  std::snprintf(id, sizeof(id), "%016llx|%s|%s", static_cast<unsigned long long>(machine), what, shape);
-  const uint64_t key = machine ? expert_path_key(id) : 0;
-  std::lock_guard lock(mu);
-  for (const auto& [k, rate] : kept)
-    if (key && k == key) return rate;
-  std::filesystem::path file;
-  if (key) {
-    const auto folder = expert_path_folder(o.expert_path_cache);
-    if (!folder.empty()) {
-      char name[64];
-      std::snprintf(name, sizeof(name), "%s-v1-%016llx.txt", what, static_cast<unsigned long long>(key));
-      for (char* c = name; *c; ++c)
-        if (*c == ' ') *c = '-';
-      file = folder / name;
-    }
-  }
-  double rate = 0;
-  if (!file.empty()) {
-    if (const auto text = interfaces::read_small_file(file, 4u << 10)) {
-      unsigned long long file_key = 0;
-      double cached = 0;
-      char end = 0;
-      char format[64];
-      std::snprintf(format, sizeof(format), "flyx %s 1 %%llx %%lf%%c", what);
-      if (std::sscanf(text->c_str(), format, &file_key, &cached, &end) == 3 && end == '\n' && file_key == key &&
-          std::isfinite(cached) && cached > 0 && cached < 1e6)
-        rate = cached;
-    }
-  }
-  if (!(rate > 0)) {
-    rate = measure_now();
-    if (!file.empty() && rate > 0) {
-      char text[128];
-      std::snprintf(text, sizeof(text), "flyx %s 1 %016llx %.4f\n", what, static_cast<unsigned long long>(key), rate);
-      (void)interfaces::write_file_atomic(file, text);
-    }
-  }
-  if (key && rate > 0) kept.emplace_back(key, rate);
-  return rate;
+  const std::vector<double> best =
+      machine ? interfaces::best_rates(machine_rate_readings(
+                    o.expert_path_cache, what, std::to_string(machine) + "|" + shape, 1, measure))
+              : measure();  // no device to name: nothing to keep it under
+  return best.empty() ? 0 : best[0];
 }
 
 }  // namespace
@@ -268,7 +235,7 @@ double dense_read_rate(const std::vector<Block>& blocks, const BackendOptions& o
   if (!s.dtype) return 0;
   char shape[48];
   std::snprintf(shape, sizeof(shape), "%d|%d|%d", s.dtype, s.n, s.k);
-  return cached_rate(o, "dense read", shape, [&] { return measure(s, o); });
+  return cached_rate(o, "dense-read", shape, [&] { return measure(s, o); });
 }
 
 double expert_pass_read_rate(const flyx_bmodel* m) {
@@ -280,7 +247,7 @@ double expert_pass_read_rate(const flyx_bmodel* m) {
   char shape[80];
   std::snprintf(shape, sizeof(shape), "%d|%d|%d|%d|%d%s", s.dtype, s.n, s.k, s.experts, s.top_k,
                 pass_kernel ? "|q8 pass" : "");
-  return cached_rate(m->opt, "pass read", shape, [&] { return measure_pass(m, s); });
+  return cached_rate(m->opt, "pass-read", shape, [&] { return measure_pass(m, s); });
 }
 
 }  // namespace flyx::cuda
