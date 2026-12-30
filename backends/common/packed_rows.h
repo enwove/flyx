@@ -64,7 +64,8 @@ class PackedRows {
   // Pages a batch wakes a batch reader for.  A thread takes about as long to submit this many reads as another takes to
   // wake, so past them its submissions pay for that: a decode round's 42 pages, of rows no round had read before, kept
   // the device waiting for a median 390 us with a reader for every 32, 300 for every 14, 250 for every 8 (Windows 11,
-  // Ryzen 7 9800X3D, an NVMe SSD).
+  // Ryzen 7 9800X3D, an NVMe SSD).  No number to learn on each machine: a reader for every 4, 8 or 16 pages read 8 to 96
+  // random pages of a file within 8% of one another there.
   static constexpr size_t kWakePages = 8;
   // Pages one batch reader claims per work unit: 4x kBatchPages so read_pages_batch's sliding window stays full
   // across 1024 pages (4x fewer drain-to-0 pipeline bubbles) while PrefetchVirtualMemory batches wider ranges.
