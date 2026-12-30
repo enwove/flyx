@@ -2094,8 +2094,7 @@ void test_hybrid_gate_up() {
   hybrid_act_interval_case();
   hybrid_awake_case();
   hybrid_long_round_case();
-  // How many candidates the CPU takes: a table by their count (a share's, or as measured), at most kHybridMaxJobs; a
-  // round is recorded with the hybrid only where its table hands the CPU any.
+  // How many candidates the CPU takes: a table by their count (a share's, or as measured), at most kHybridMaxJobs.
   {
     const HybridTake half = hybrid_share_take(500), none = hybrid_share_take(0), all = hybrid_share_take(1000);
     check(hybrid_take(8, half) == 4 && hybrid_take(3, hybrid_share_take(250)) == 1 && hybrid_take(64, all) == kHybridMaxJobs &&
@@ -2104,10 +2103,8 @@ void test_hybrid_gate_up() {
     HybridTake measured;
     measured.k[6] = 1;
     measured.k[12] = 2;
-    check(hybrid_take(6, measured) == 1 && hybrid_take(7, measured) == 0 && hybrid_take(12, measured) == 2 &&
-              !hybrid_takes_any(measured, 5) && hybrid_takes_any(measured, 6) && hybrid_takes_any(measured, 200) &&
-              !hybrid_takes_any(none, 128) && hybrid_takes_any(half, 1),
-          "hybrid_take: a measured table, and whether a round can hand over any");
+    check(hybrid_take(6, measured) == 1 && hybrid_take(7, measured) == 0 && hybrid_take(12, measured) == 2,
+          "hybrid_take: a measured table");
   }
   // The fast path takes Q8_0 and NVFP4 gate|up in whole blocks (K=256: 8 groups; 2304: 72 groups, a last round
   // of 8; 4352: 136; NVFP4's 16-value groups: 16, 144 and 272). Other block types stay on the GPU (covered by the

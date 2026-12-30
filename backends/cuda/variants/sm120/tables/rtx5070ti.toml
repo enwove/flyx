@@ -30,10 +30,11 @@ gdn_ahead_blocks = 8
 # tok/s (-0.330 ms/r, +2.69%), peaking above 2 (319.57, -1.20%), 6 (322.10, -0.49%), and 8 (321.17, +1.70%); Muse
 # UD-IQ2_M neutral (-0.01%).
 mixer_ahead_blocks = 4
-# Target Q8_0 head planes + greedy screening (`head_screen`): `cuda_bench screen 248320x2048` greedy R1 654.5 -> 461.7 us
+# Target Q8_0 head planes + screening (`head_screen`): `cuda_bench screen 248320x2048` greedy R1 654.5 -> 461.7 us
 # (-29.5%), R4 664.0 -> 468.7 us (-29.4%), R8 675.3 -> 510.5 us (-24.4%), R12 772.6 -> 716.7 us (-7.2%), R16 782.7 ->
-# 737.8 us (-5.7%), sampled -2.1%..-6.6% across R1..R16; 202048x6656 greedy R1 1698.8 -> 1309.2 us (-22.9%), R8 1715.7
-# -> 1464.3 us (-14.7%); end-to-end Qwen4 NVFP4 w7 A/B/B/A 314.73 -> 318.34 tok/s (-0.143 ms/r, +1.15%).
+# 737.8 us (-5.7%); sampled among a top_k of 20 R2 673 -> 519 us, R4 682 -> 502 us, R8 699 -> 577 us, among every token
+# (no screen, the planes' whole head) -2.1%..-6.6% across R1..R16; 202048x6656 greedy R1 1698.8 -> 1309.2 us (-22.9%),
+# R8 1715.7 -> 1464.3 us (-14.7%); end-to-end Qwen4 NVFP4 w7 A/B/B/A 314.73 -> 318.34 tok/s (-0.143 ms/r, +1.15%).
 head_screen = true
 # Hyper-Connection scatter input reads ahead of routed-expert wait (`scatter_ahead`): Qwen4 NVFP4 w7 A/B/B/A 315.85 ->
 # 316.88 tok/s (-0.041 ms/r, +0.33%).

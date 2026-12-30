@@ -315,6 +315,6 @@ bool render_qwen35(std::span<const ChatMessage> msgs, const std::vector<ojson>& 
 }  // namespace
 
 const Family kQwen35 = {"qwen35", 7756, 0xcdff116097e1144aull, render_qwen35,
-                        {true, read_xml_call, &kXmlCallSyntax}};
+                        {true, &kXmlCallSyntax}};
 
 }  // namespace flyx::models::formats

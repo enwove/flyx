@@ -89,7 +89,7 @@ void expect(const char* name, TagSyntax syntax, bool in_reasoning, const std::st
 }  // namespace
 
 int main() {
-  const TagSyntax xml{true, read_xml_call}, json{true, read_json_call}, plain_think{true, nullptr};
+  const TagSyntax xml{true, &kXmlCallSyntax}, json{true, &kJsonCallSyntax}, plain_think{true};
 
   expect("qwen3_coder: thinking opened by the prompt, then a typed call", xml, true,
          "Check the weather.\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n"

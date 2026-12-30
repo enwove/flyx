@@ -5,18 +5,19 @@
 #include <array>
 #include <utility>
 
-#include "models/formats/buffered_parser.h"
+#include "models/formats/message_parser.h"
 #include "models/formats/parse_util.h"
 
 namespace flyx::models::formats {
 namespace {
 
 using interfaces::ojson;
-using interfaces::OutputEvent;
 
 constexpr std::string_view kStart = "<|start|>", kChannel = "<|channel|>", kMessage = "<|message|>",
                            kEnd = "<|end|>", kReturn = "<|return|>", kCall = "<|call|>", kConstrain = "<|constrain|>";
 constexpr std::array kEnds = {kEnd, kReturn, kCall};
+constexpr std::array kControl = {kStart, kChannel, kConstrain, kEnd, kReturn, kCall};
+constexpr MessageTokens kTokens = {kMessage, kEnds, kStart, kControl};
 constexpr std::string_view kFunctions = "functions.", kTo = "to=", kFinal = "final", kCommentary = "commentary";
 // An analysis message's header, from its <|start|>: a message with a recipient, in its role
 // (<|start|>assistant to=functions.NAME<|channel|>analysis<|message|>) or its channel, has another.
@@ -83,87 +84,28 @@ size_t unended(std::string_view text, bool body, size_t* last_end, Ended&& ended
   }
 }
 
-// How much of s's end could be the start of one of the end tokens: held back until the next text says.
-size_t partial_end(std::string_view s) { return max_partial_tail(s, {kEnd, kReturn, kCall}); }
-
-class HarmonyParser final : public BufferedParser {
+class HarmonyParser final : public MessageParser {
  public:
   HarmonyParser(bool in_reasoning, const std::vector<ojson>* tools)
-      : tools_(tools), mode_(in_reasoning ? kReasoning : kHeader), messages_(in_reasoning ? 1 : 0) {}
+      : MessageParser(kTokens, in_reasoning), tools_(tools && !tools->empty()) {}
 
  private:
-  enum Mode { kHeader, kReasoning, kText, kTool };
-
-  void body(std::vector<OutputEvent>* ev, std::string_view s) {
-    if (mode_ == kTool) call_.append(s);
-    else push_text(ev, mode_ == kReasoning ? OutputEvent::kReasoning : OutputEvent::kContent, s);
+  Mode read_header(std::string_view text) override {
+    const Header h = formats::read_header(text, tools_);
+    if (h.call) return tool_ = h.tool, kTool;
+    return h.channel.text == "analysis" ? kReasoning : kText;
+  }
+  // A message to functions.NAME: its arguments the body's JSON object.
+  bool read_call(const std::string& body, interfaces::ToolCall* call) override {
+    ojson args = interfaces::parse_json(body);
+    if (!args.is_object()) return false;
+    call->name = tool_;
+    call->arguments = std::move(args);
+    return true;
   }
 
-  // A message to functions.NAME ended: the call, its arguments the body's JSON object (else the body as text).
-  void end_call(std::vector<OutputEvent>* ev) {
-    const ojson args = interfaces::parse_json(call_);
-    if (args.is_object()) {
-      interfaces::ToolCall tc;
-      tc.name = tool_;
-      tc.arguments = std::move(args);
-      emit_tool_call(ev, std::move(tc));
-      ++n_calls_;
-    } else {
-      push_text(ev, OutputEvent::kContent, call_);
-    }
-    call_.clear();
-  }
-
-  void run(std::vector<OutputEvent>* ev, bool final) override {
-    for (;;) {
-      if (mode_ == kHeader) {
-        const size_t m = buf_.find(kMessage);
-        if (m == std::string::npos) {
-          if (final) {  // never a message: a reply not in harmony, as text (its control tokens left out); after
-                        // one, a header the reply was cut short in, left out
-            std::string text = messages_ > 0 ? std::string() : std::move(buf_);
-            for (std::string_view t : {kStart, kChannel, kConstrain, kEnd, kReturn, kCall})
-              for (size_t at; (at = text.find(t)) != std::string::npos;) text.erase(at, t.size());
-            push_text(ev, OutputEvent::kContent, text);
-            buf_.clear();
-          }
-          return;
-        }
-        ++messages_;
-        const Header h = read_header(std::string_view(buf_).substr(0, m), tools_ && !tools_->empty());
-        if (h.call) {
-          mode_ = kTool;
-          tool_ = h.tool;
-        } else {
-          mode_ = h.channel.text == "analysis" ? kReasoning : kText;
-        }
-        buf_.erase(0, m + kMessage.size());
-        continue;
-      }
-      size_t at = std::string::npos, len = 0;
-      for (std::string_view t : kEnds)
-        if (const size_t p = buf_.find(t); p < at) at = p, len = t.size();
-      if (at != std::string::npos) {
-        body(ev, std::string_view(buf_).substr(0, at));
-        buf_.erase(0, at + len);
-        if (mode_ == kTool) end_call(ev);
-        mode_ = kHeader;
-        continue;
-      }
-      const size_t keep = final ? 0 : partial_end(buf_);
-      body(ev, std::string_view(buf_).substr(0, buf_.size() - keep));
-      buf_.erase(0, buf_.size() - keep);
-      if (final && mode_ == kTool) end_call(ev);
-      return;
-    }
-  }
-
-  const std::vector<ojson>* tools_;
-  std::string call_, tool_;
-  // The generation prompt ends "<|start|>assistant": the reply's first message's header; or inside an analysis
-  // message: its body.
-  Mode mode_;
-  int messages_;  // messages begun (their headers read, or the prompt's)
+  bool tools_;  // the request offers tools
+  std::string tool_;
 };
 
 // What a spent thinking budget refuses (harmony_spent_budget), so that the reply goes on only as its final message or
@@ -312,10 +254,7 @@ bool is_harmony_template(std::string_view source) {
 }
 
 bool harmony_opens_reasoning(std::string_view generation_prompt) {
-  const size_t open = generation_prompt.rfind(kAnalysisHeader);
-  if (open == std::string_view::npos) return false;
-  const std::string_view body = generation_prompt.substr(open + kAnalysisHeader.size());
-  return std::none_of(kEnds.begin(), kEnds.end(), [&](std::string_view t) { return has(body, t); });
+  return opens_message(generation_prompt, kAnalysisHeader, kTokens);
 }
 
 std::unique_ptr<interfaces::OutputParser> make_harmony_parser(bool in_reasoning, const std::vector<ojson>* tools) {

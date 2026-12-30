@@ -2,7 +2,8 @@
 """The bf16 prefill residual's decision, as each backend reports it at load (-v), held on runs that end well: every
 file is run through a prompt of 40 tokens (prefill passes of more than 16 rows, where the decision is taken), and a
 run must exit 0 with tokens.  A stack whose every residual add is a W4A4 GEMM keeps a prefill pass's residual in bf16
-(tiny_llama_nvfp4.flyx, tiny_nvfp4.flyx and tiny_w4a4.flyx with --activations nvfp4/bf16); the same stack with the
+(tiny_llama_nvfp4.flyx, tiny_nvfp4.flyx and tiny_w4a4.flyx with --activations nvfp4/bf16, and the last with its token
+table stored in float32, which the engines hold as bf16); the same stack with the
 target's own adapters (ABI 43, tiny_llama_nvfp4_lora.flyx) or a PEFT adapter on its gated delta nets alone (--lora)
 keeps it in float32, as its adapters add float32 products to float32 rows.
 
@@ -175,7 +176,8 @@ def main():
         gdn_w4a4(assets / "hf_w4a4", gdn128)
         cases = (("tiny_llama_nvfp4.flyx", None, "bf16"), ("tiny_llama_nvfp4_lora.flyx", None, "float32"),
                  ("tiny_nvfp4.flyx", None, "bf16"), ("tiny_nvfp4.flyx", gdn64, "float32"),
-                 ("tiny_w4a4.flyx", None, "bf16"), ("tiny_w4a4.flyx", gdn128, "float32"))
+                 ("tiny_w4a4.flyx", None, "bf16"), ("tiny_w4a4.flyx", gdn128, "float32"),
+                 ("tiny_w4a4_f32_table.flyx", None, "bf16"))
         w4a4 = assets / "tiny_w4a4.flyx"
         # The reference's greedy tokens for tiny_w4a4.flyx with the GDN-only adapter, and without it.
         _, _, greedy, err = bench(flyx, w4a4, REFERENCE, gdn128, PROMPTS, FORCED, tmp)

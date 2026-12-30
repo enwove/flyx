@@ -20,14 +20,13 @@ enum class ChooseBy : uint8_t { either, greedy, sampled };
 // Token choice per row as defined in ops/sampling/sampling.h, with the parameters in G
 // (greedy when G->temperature <= 0).  Row r's token goes to position
 // P->position + base_add + r.  When G->mask, row 0 chooses among the tokens set
-// in mask (ceil(V / 32) words).  cz/ci: scratch of rows * V floats / ints.  screened: the head's screen
-// (head_screen_pick with HeadPick::G) wrote out where G screens (screens(G)), which is left as it is.  dependent
-// (KernelOptions::pdl): each kernel a programmatic dependent of the one before it (launch_dependent_if), so a kernel
-// that returns at once costs its wait on the one before, not a launch; the same bits.
+// in mask (ceil(V / 32) words).  cz/ci: scratch of rows * V floats / ints.  dependent (KernelOptions::pdl): each
+// kernel a programmatic dependent of the one before it (launch_dependent_if), so a kernel that returns at once costs
+// its wait on the one before, not a launch; the same bits.
 void choose_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, float* scratch, int* iscratch, int* out, cudaStream_t st,
                  const TreeRows* tree = nullptr, int tree_from = 0, ChooseBy by = ChooseBy::either,
-                 bool screened = false, bool dependent = false);
+                 bool dependent = false);
 // Sampling-only half of choose_rows (no-op when G->temperature <= 0; used by DSpark's full-vocab fallback path).
 void sample_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st,

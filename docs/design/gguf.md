@@ -8,7 +8,7 @@
 |---|---|---|
 | `core/modelfile/gguf_format.cpp` | GGUF container: header, metadata, tokenizer tables, tensor offsets and validation | Model architecture semantics; tensor rewriting |
 | `models/gguf.h`, `models/<arch>/` | `llama.cpp` metadata keys, tensor names, and architecture layout flags; an architecture's own drafter GGUF (Gemma 4's assistant, `general.architecture=gemma4-assistant`: `models/gemma4/assistant.cpp`) | Data movement or dequantization |
-| `models/drafters/` | A drafter GGUF's keys and tensor names (`general.architecture=dflash`), mapped from the names `python/convert` gives the same drafter | A target architecture's keys or layout |
+| `models/drafters/` | A drafter GGUF's keys and tensor names (`general.architecture=dflash`), mapped from the names the engine gives the same drafter as published (`directory.h`) | A target architecture's keys or layout |
 | `ops/dtype/ggml.h` | Exact float64 definition of element `i` in every supported GGML block type | GPU kernel layout |
 | `third_party/ggml/ggml-common.h` | Upstream GGML block structs and codebooks (unchanged) | Local modifications |
 | `backends/<name>/` | Device upload, packing, and kernel execution according to layout flags | GGUF container parsing |

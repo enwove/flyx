@@ -79,14 +79,11 @@ void one_placement_record() {
 }
 
 void what_is_no_choice() {
-  const Solve s(0, [](Solve& w) {
-    w.req.state.session_resident_keys.insert(plan::object_key_of(w.x.m->objects[size_t(w.x.dense[2])]));
-  });
+  const Solve s(0);
   const DecodeDraft d = base_layout(s.task());
   check(d.resident(s.x.graph) && d.resident(s.x.kv[0]), "graphs and the K/V a round reads whole are resident");
   check(d.host_read(s.x.dense[0]) && d.host_read(s.x.experts[0][0]) && d.host_read(s.x.head),
         "every weight starts in host memory");
-  check(d.resident(s.x.dense[2]), "a weight the session holds on the device stays");
   check(d.location(s.x.draft[0]) == ObjectLocation::lent, "exact rounds read no low-bit copy");
   const Solve indexed(0, [](Solve& w) {
     // An indexed round reads the low-bit copy.

@@ -33,7 +33,10 @@
 #include "backends/cuda/loader/expert_planes.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
+#include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/runtime/module_loading.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
@@ -1583,6 +1586,7 @@ void target_kv_fp8_unsupported_shape() {
   blk.attn.theta = 10000.0, blk.attn.body_only = 1;
   blk.attn.q = 0, blk.attn.k = 1, blk.attn.v = 1, blk.attn.o = 2;
   blk.attn.q_norm.w = blk.attn.k_norm.w = blk.attn.norm.w = blk.attn.post_norm.w = -1;
+  blk.attn.q_b = blk.attn.k_b = blk.attn.v_b = blk.attn.o_b = blk.attn.sinks = -1;
   blk.attn.kv = 0;
   flyx_model_desc desc{};
   desc.hidden = H, desc.vocab = 64, desc.weights = weights, desc.n_weights = 3;
@@ -1637,6 +1641,7 @@ void draft_kv_fp8_unsupported_falls_back_to_kv16() {
   blk.attn.theta = 10000.0, blk.attn.body_only = 1;
   blk.attn.q = 0, blk.attn.k = 1, blk.attn.v = 1, blk.attn.o = 2;
   blk.attn.q_norm.w = blk.attn.k_norm.w = blk.attn.norm.w = blk.attn.post_norm.w = -1;
+  blk.attn.q_b = blk.attn.k_b = blk.attn.v_b = blk.attn.o_b = blk.attn.sinks = -1;
   blk.attn.kv = 0;
   flyx_model_desc desc{};
   desc.hidden = H, desc.vocab = 64, desc.weights = weights, desc.n_weights = 3;
@@ -2089,6 +2094,7 @@ void dsa_rules() {
   qsa.attn().index_key_bits = 8;
   qsa.attn().index_w = -1;
   qsa.attn().index_q_in = qsa.attn().index_k_out = flyx_vnorm{};
+  qsa.attn().index_q_norm.w = qsa.attn().index_k_norm.w = qsa.index_norm;  // (QSA's own, which its layer reads)
   const std::string error = open_refusal(qsa.desc);
   require(error.empty() || left_out(error), ("QSA beside DSA's fields, unread: opens (" + error + ")").c_str());
 }
@@ -2141,9 +2147,13 @@ void post_norm_adapters() {
 // (adapter_sizing + op_sizing): mixed ranks, non-multiples of 8, rank-0 skipped linears, output-only blocks, and
 // negative-rank refusal — all on the host without a GPU.
 void variable_rank_adapters_sizing() {
-  using flyx::interfaces::adapter_sizing::in_padded_rank;
-  using flyx::interfaces::adapter_sizing::max_padded_rank;
-  using flyx::interfaces::adapter_sizing::out_padded_rank;
+  namespace as = flyx::interfaces::adapter_sizing;
+  auto as_sized = [](const Adapters& a, const flyx_lora* l, int n) {
+    as::BlockLinears x;
+    for (int i = 0; i < n; ++i) x.add(l[i], 0, 0);
+    const as::UploadedRanks r = as::uploaded_ranks(flyx_model_desc{}, x);
+    return a.in_rank == r.in && a.out_rank == r.out && a.max_rank == r.max;
+  };
   using flyx::interfaces::op_sizing::lora_down_part_floats;
 
   auto mk = [](int r, float s) { return flyx_lora{r > 0 ? 1 : -1, r > 0 ? 2 : -1, r, s, -1, -1, 0, 0}; };
@@ -2157,9 +2167,7 @@ void variable_rank_adapters_sizing() {
               attn_a.u_off[0] == 0 && attn_a.u_off[1] == 8 && attn_a.u_off[2] == 8 &&
               attn_a.scale[0] == 2.f && attn_a.scale[2] == 0.5f && attn_a.scale[3] == 1.5f,
           "shape_adapters(attn): per-linear padded rank, u_off across rank-0 k, and scales");
-  require(attn_a.in_rank == in_padded_rank(attn_l, 3) && attn_a.out_rank == out_padded_rank(attn_l[3]) &&
-              attn_a.max_rank == max_padded_rank(attn_l, 4),
-          "shape_adapters(attn) matches adapter_sizing");
+  require(as_sized(attn_a, attn_l, 4), "shape_adapters(attn) matches adapter_sizing");
 
   // Separate-gate attention (FLYX_GATE_SEPARATE, 5 linears: q, k, v, gate, o) with mixed ranks and rank-0 k.
   const flyx_lora sep_l[5] = {mk(3, 2.f), mk(0, 0.f), mk(16, 0.5f), mk(5, 1.25f), mk(9, 1.5f)};
@@ -2170,9 +2178,7 @@ void variable_rank_adapters_sizing() {
               sep_a.u_off[0] == 0 && sep_a.u_off[1] == 8 && sep_a.u_off[2] == 8 && sep_a.u_off[3] == 24 &&
               sep_a.scale[0] == 2.f && sep_a.scale[2] == 0.5f && sep_a.scale[3] == 1.25f && sep_a.scale[4] == 1.5f,
           "shape_adapters(sep_gate attn): per-linear padded rank, u_off across rank-0 k, and scales");
-  require(sep_a.in_rank == in_padded_rank(sep_l, 4) && sep_a.out_rank == out_padded_rank(sep_l[4]) &&
-              sep_a.max_rank == max_padded_rank(sep_l, 5),
-          "shape_adapters(sep_gate attn) matches adapter_sizing");
+  require(as_sized(sep_a, sep_l, 5), "shape_adapters(sep_gate attn) matches adapter_sizing");
 
   // Output-only MLP (gate=0, up=0, down=5 -> pad 8): in_rank==0, out_rank==8, u_off=={0,0}.
   const flyx_lora mlp_l[3] = {mk(0, 0.f), mk(0, 0.f), mk(5, 3.f)};
@@ -2292,6 +2298,33 @@ void variable_rank_adapters_sizing() {
     require(throws_sa(mix_bad, 2), "shape_adapters refuses mixing dense and packed LoRA in one block");
     require(throws_sa(r8_only_bad, 1), "shape_adapters refuses rank=0 with rank8>0");
     require(throws_sa(q8_plus_r8_bad, 1), "shape_adapters refuses rank8>0 on Q8_64 primary");
+  }
+
+  // The bf16 layers of Gemma 4's MTP drafter leave a target of NVFP4 planes one (RowNeeds::fp4: its wide rounds and its
+  // narrow rounds' planes).
+  {
+    uint8_t planes = 0;
+    bf16 dense{};
+    flyx_bmodel m;
+    m.hidden = 256;
+    auto layer = [&](auto hold) {
+      AttnBlock a;
+      a.hidden = 256, a.nh = a.nkv = 4, a.hd = 64;
+      hold(a.w_in), hold(a.w_out);
+      MlpBlock f;
+      f.hidden = 256, f.inter = 512;
+      hold(f.w_gu), hold(f.w_down);
+      m.blocks.push_back(a), m.blocks.push_back(f);
+    };
+    layer([&](Lin& l) { l.q = &planes; });
+    layer([&](Lin& l) { l.w = &dense; });
+    KvSharedMtpBlock g;
+    g.first_layer = 2, g.layers = 1;
+    m.blocks.push_back(g);
+    m.drafter_blocks = {0, 0, 1, 1, 1};
+    require(row_needs(&m).fp4, "row_needs: an NVFP4 target beside a drafter of bf16 layers is all NVFP4");
+    m.drafter_blocks = {0, 0, 0, 0, 1};
+    require(!row_needs(&m).fp4, "row_needs: a bf16 layer of the target's is not");
   }
 
   // row_needs parity with adapter_sizing + op_sizing on heterogeneous blocks (down-only MLP + asymmetric MoE).
@@ -2534,6 +2567,7 @@ void mtp_moe_beside_mlp_is_drafter() {
     t.attn = kMtpAttn;
     t.mlp = kMtpMoe;
     m.blocks = {e, target, h, a, x, f, t};
+    m.drafter_blocks = {0, 0, 0, 1, 1, 1, 1};
     const RowNeeds n = row_needs(&m);
     require(n.q8_drafter && !n.q8_target && n.load_q8,
             "the 8-bit inputs of the MLP beside an MTP layer's experts are the drafter's, not the target's");
@@ -2663,16 +2697,16 @@ void mtp_moe_beside_mlp_is_drafter() {
     } closer{bm};
     require(bm->skeleton != nullptr, "the load keeps its skeleton until the first plan");
     const SkeletonData& sk = *bm->skeleton;
-    require(sk.is_draft.at(kBeside) && sk.is_mtp.at(kBeside),
+    require(bm->drafter_blocks.at(kBeside),
             "the MLP beside an MTP layer's experts is the drafter's, held at the MTP's precision");
     require(sk.block_is_paged.at(kBeside),
             "the MLP beside an MTP layer's experts is paged with the drafter's weights, never a fixed block");
     if (!mxfp4)
-      require(sk.is_draft.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.expert_layers.empty() &&
+      require(bm->drafter_blocks.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.expert_layers.empty() &&
                   sk.drafter_expert_layer < 0 && sk.drafter_expert_block < 0,
               "an MTP layer's Q5_K experts are the drafter's too (its layer part, whole), never a layer of experts");
     else
-      require(sk.is_draft.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.drafter_expert_block == kMtpMoe &&
+      require(bm->drafter_blocks.at(kMtpMoe) && sk.block_is_paged.at(kMtpMoe) && sk.drafter_expert_block == kMtpMoe &&
                   sk.drafter_expert_layer == int(sk.phys_wls.size()) && sk.expert_layers.size() == 1 &&
                   sk.expert_layers.count(sk.drafter_expert_layer) == 1,
               "an MTP layer's MXFP4 experts are the drafter's expert layer, the one past the target's");
@@ -2777,10 +2811,7 @@ void batched_attention() {
     check_moe_refused([](MoeBlock& x) { x.paged_any_pageable_cold = true; },
                       "a MoeBlock with pageable cold experts is not batched");
 
-    // Paged MoE with ColdWorkExecutor policy checks.
-    flyx_bmodel m;
-    m.cpu_execution = std::make_unique<CpuExecution>();
-    p.m = &m;
+    // Paged experts: batched wherever the GPU reads them.
     MoeBlock paged_moe = e;
     paged_moe.paged_groups.resize(1);
     paged_moe.paged_all_resident = true;
@@ -2788,14 +2819,7 @@ void batched_attention() {
     require(batch_takes(&p), "an all-resident paged MoeBlock is batched");
     paged_moe.paged_all_resident = false;
     blk = paged_moe;
-    const void* key = &std::get<MoeBlock>(blk);
-    // No policy/mechanics registered -> default plan_work has hand_to_hybrid=true -> refused.
-    require(!batch_takes(&p), "a non-all-resident paged MoeBlock without mapped policy is not batched");
-    m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::gpu_reads_ram, 0});
-    require(batch_takes(&p), "a paged GPU-mapped MoeBlock (gpu_reads_ram) is batched");
-    m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::gpu_and_cpu, 128});
-    require(!batch_takes(&p), "a paged hybrid MoeBlock (gpu_and_cpu) is not batched");
-    p.m = nullptr;
+    require(batch_takes(&p), "a paged MoeBlock whose cold experts the GPU reads is batched");
   }
 
   blk = RelAttnBlock{};
@@ -4242,6 +4266,8 @@ void moe_stage_views() {
         w.blk.data = payload;
         w.blk.dtype = FLYX_DT_GGML_Q8_0;
         w.blk.q8 = true;
+      } else {
+        w.w = reinterpret_cast<const bf16*>(payload);
       }
       return w;
     };
@@ -4275,6 +4301,73 @@ void moe_stage_views() {
           "one projection in bf16 keeps the bf16 view of the pass");
   for (const auto& [gate, down] : {std::pair{true, true}, {false, false}, {true, false}, {false, true}})
     require(bytes(gate, down, 1024, true) == bytes(gate, down, 1024), "a paged layer's experts: the same stage");
+}
+
+// What a load and its planner ask of a MoE layer's experts by their format (the rounds an expert cache serves, the
+// layers the CPU computes bit for bit, a sequence's MoE needs) is the same before the layer's groups have an address,
+// when its description alone tells of them, as once they are bound.
+void expert_format_without_address() {
+  alignas(8) static const uint8_t bytes[16] = {};
+  struct Format {
+    const char* name;
+    ExpertLayout::Format format;
+    int dtype, activations;
+  };
+  const Format formats[] = {{"NVFP4", ExpertLayout::nvfp4, FLYX_DT_NVFP4, FLYX_ACT_BF16},
+                            {"Q4_K", ExpertLayout::ggml_blocks, FLYX_DT_GGML_Q4_K, FLYX_ACT_Q8},
+                            {"Q8_0", ExpertLayout::ggml_blocks, FLYX_DT_GGML_Q8_0, FLYX_ACT_Q8},
+                            {"MXFP4 on bf16 inputs", ExpertLayout::ggml_blocks, FLYX_DT_GGML_MXFP4, FLYX_ACT_BF16},
+                            {"MXFP4 on MXFP8 inputs", ExpertLayout::ggml_blocks, FLYX_DT_GGML_MXFP4, FLYX_ACT_MXFP8},
+                            {"bf16", ExpertLayout::bf16_rows, FLYX_DT_BF16, FLYX_ACT_BF16}};
+  for (const Format& gate : formats)
+    for (const Format& down : formats)
+      for (const auto& [act, separate] : {std::pair{FLYX_MOE_SWIGLU, false}, {FLYX_MOE_SWIGLU, true},
+                                          {FLYX_MOE_SWIGLU_OAI, false}, {FLYX_MOE_RELU2, false}}) {
+        MoeBlock unplaced;
+        unplaced.hidden = 64;
+        unplaced.inter = 128;
+        unplaced.n_experts = 8;
+        unplaced.top_k = 2;
+        unplaced.act.kind = act;
+        unplaced.separate_gate_up = separate;
+        MoeBlock placed = unplaced;
+        auto layer = std::make_shared<PagedExpertLayer>();
+        layer->separate = separate;
+        const auto lay = [](const Format& f, int rows, PagedExpertProjection& p, ExpertMat& bare, ExpertMat& bound) {
+          p.layout.format = f.format;
+          p.layout.expert_scales = f.format == ExpertLayout::nvfp4 ? 8 : 0;
+          p.dtype = f.dtype;
+          p.activations = f.activations;
+          p.experts = 8;
+          p.rows = rows;
+          bare = expert_mat_at(p.layout, p.dtype, p.activations, p.experts, p.rows);
+          bound = expert_mat_at(p.layout, p.dtype, p.activations, p.experts, p.rows,
+                                {bytes, bytes, bytes, reinterpret_cast<const float*>(bytes)});
+        };
+        const int inter = placed.inter, hidden = placed.hidden;
+        lay(gate, separate || act == FLYX_MOE_RELU2 ? inter : 2 * inter, layer->gate_up, unplaced.gate_up,
+            placed.gate_up);
+        if (separate) lay(gate, inter, layer->up, unplaced.up, placed.up);
+        lay(down, hidden, layer->down, unplaced.down, placed.down);
+        unplaced.described_experts = std::move(layer);
+        const auto answers = [](const MoeBlock& f) {
+          flyx_bmodel m;
+          m.hidden = 64;
+          m.blocks = {f};
+          m.need = row_needs(&m);
+          flyx_expert_cache_stats cache{};
+          paged::read_expert_cache_stats(&m, &cache);
+          return std::tuple(cache.enabled, paged::moe_cold_cpu_bit_exact(f, kNvfp4RoundsQ8), m.need.moe_nvfp4,
+                            m.need.moe_bf16, m.need.moe_mxfp4, m.need.moe_mxfp4_q8_passes, m.need.moe_mmq_inputs,
+                            prefill_rows_bytes(&m, 1024));
+        };
+        require(answers(unplaced) == answers(placed),
+                (std::string(gate.name) + " and " + down.name + " experts, activation " + std::to_string(act) +
+                 (separate ? ", gate and up apart" : "") + ": the same answers before they have an address")
+                    .c_str());
+        if (gate.format == ExpertLayout::nvfp4 && down.format == ExpertLayout::nvfp4 && act == FLYX_MOE_SWIGLU)
+          require(std::get<0>(answers(unplaced)), "NVFP4 experts without an address: an expert cache serves their rounds");
+      }
 }
 
 // NemoChonk's MoE layer, Nano's and Flash's shapes (512 latent squared-ReLU experts in MXFP4, top 10), each mapping
@@ -5065,6 +5158,7 @@ void prefill_floor_staging() {
       layer.w_down = q8_lin(1024);
     }
     m.blocks = {mlp, ds, layer};
+    m.drafter_blocks = {0, 1, 1};
     m.need = row_needs(&m);
     if (file_q8_only) m.need.q8 = false;  // what the generic sizing of a float target sees
   };
@@ -5290,7 +5384,7 @@ void native_nvfp4_head() {
     SlabSink sink{};
     sink.measure_only = true;
     m.slab_sink = &sink;
-    Block b = bind_single_block(loader, desc, 0, StateMap{}, DraftQuants{}, DraftQuant::kNone, false, nullptr, nullptr,
+    Block b = bind_single_block(loader, desc, 0, StateMap{}, DraftQuants{}, DraftQuant::kNone, nullptr, nullptr,
                                 -1, nullptr);
     m.slab_sink = nullptr;
     *bytes = sink.cursor;
@@ -5443,7 +5537,7 @@ void separate_gate_qkv_packing() {
     SlabSink sink{};
     sink.measure_only = true;
     m.slab_sink = &sink;
-    Block bound = bind_single_block(loader, desc, 0, sm, DraftQuants{}, DraftQuant::kNone, false, nullptr, nullptr, -1,
+    Block bound = bind_single_block(loader, desc, 0, sm, DraftQuants{}, DraftQuant::kNone, nullptr, nullptr, -1,
                                     nullptr);
     m.slab_sink = nullptr;
     return std::get<AttnBlock>(bound);
@@ -6022,8 +6116,8 @@ void drafter_oom_names_drafter() {
     std::vector<uint16_t> square(size_t(MH) * MH, 0x3C00u);  // q, k, v and o, all the one projection
     std::vector<std::vector<uint8_t>> mtp_data(3);
     std::vector<uint16_t> emb_w(size_t(64) * MH, 0x3C00u);
-    std::vector<uint16_t> norm_w(MH, 0x3F80u);
-    std::vector<flyx_tensor_view> mtp_views(7);
+    std::vector<uint16_t> norm_w(MH, 0x3F80u), fc_w(size_t(2) * MH * MH, 0x3C00u);
+    std::vector<flyx_tensor_view> mtp_views(8);
     mtp_views[0].name = "square", mtp_views[0].dtype = FLYX_DT_BF16, mtp_views[0].ndim = 2;
     mtp_views[0].shape[0] = MH, mtp_views[0].shape[1] = MH;
     mtp_views[0].data = square.data(), mtp_views[0].nbytes = square.size() * 2;
@@ -6049,8 +6143,11 @@ void drafter_oom_names_drafter() {
     mtp_views[6].name = "norm", mtp_views[6].dtype = FLYX_DT_BF16, mtp_views[6].ndim = 1;
     mtp_views[6].shape[0] = MH;
     mtp_views[6].data = norm_w.data(), mtp_views[6].nbytes = norm_w.size() * 2;
-    flyx_weight mtp_weights[7];
-    for (int w = 0; w < 7; ++w) mtp_weights[w] = flyx_weight{&mtp_views[size_t(w)]};
+    mtp_views[7].name = "fc", mtp_views[7].dtype = FLYX_DT_BF16, mtp_views[7].ndim = 2;
+    mtp_views[7].shape[0] = MH, mtp_views[7].shape[1] = 2 * MH;
+    mtp_views[7].data = fc_w.data(), mtp_views[7].nbytes = fc_w.size() * 2;
+    flyx_weight mtp_weights[8];
+    for (int w = 0; w < 8; ++w) mtp_weights[w] = flyx_weight{&mtp_views[size_t(w)]};
     flyx_state mtp_states[2]{};
     mtp_states[0].kind = FLYX_STATE_KV;
     mtp_states[0].layers = 1, mtp_states[0].n_kv = 1, mtp_states[0].head_dim = MH;
@@ -6067,6 +6164,8 @@ void drafter_oom_names_drafter() {
     mtp_blocks[1].attn.theta = 10000.0;
     mtp_blocks[1].attn.body_only = 1;  // no input norm, so nothing to name
     mtp_blocks[1].attn.q_norm.w = mtp_blocks[1].attn.k_norm.w = -1;
+    mtp_blocks[1].attn.q_b = mtp_blocks[1].attn.k_b = mtp_blocks[1].attn.v_b = mtp_blocks[1].attn.o_b = -1;
+    mtp_blocks[1].attn.sinks = -1;
     mtp_blocks[1].attn.kv = 0;
     mtp_blocks[2].kind = FLYX_BLOCK_MOE;
     mtp_blocks[2].moe.hidden = MH;
@@ -6079,20 +6178,20 @@ void drafter_oom_names_drafter() {
     mtp_blocks[2].moe.norm = {6, 0, 0.0, 1e-6};
     mtp_blocks[2].moe.post_conv = mtp_blocks[2].moe.res_query = mtp_blocks[2].moe.sconv = -1;
     mtp_blocks[2].moe.shared_router = -1;
+    mtp_blocks[2].moe.gate_b = mtp_blocks[2].moe.up_b = mtp_blocks[2].moe.down_b = mtp_blocks[2].moe.router_logit_b = -1;
     mtp_blocks[3].kind = FLYX_BLOCK_HEAD;
     mtp_blocks[3].head = {MH, 64, {6, 0, 0.0, 1e-6}, 5, 64, 0.f, 0};
     mtp_blocks[4].kind = FLYX_BLOCK_MTP;
     mtp_blocks[4].mtp.embed = 0, mtp_blocks[4].mtp.head = 3, mtp_blocks[4].mtp.attn = 1;
     mtp_blocks[4].mtp.mlp = 2;
     mtp_blocks[4].mtp.ring = 1;
-    mtp_blocks[4].mtp.norm_emb.w = mtp_blocks[4].mtp.norm_hidden.w = -1;
-    mtp_blocks[4].mtp.norm = {6, 0, 0.0, 1e-6};
-    mtp_blocks[4].mtp.fc = -1;
+    mtp_blocks[4].mtp.norm_emb = mtp_blocks[4].mtp.norm_hidden = mtp_blocks[4].mtp.norm = {6, 0, 0.0, 1e-6};
+    mtp_blocks[4].mtp.fc = 7;
     flyx_model_desc mtp_desc{};
     mtp_desc.hidden = MH;
     mtp_desc.vocab = 64;
     mtp_desc.weights = mtp_weights;
-    mtp_desc.n_weights = 7;
+    mtp_desc.n_weights = 8;
     mtp_desc.blocks = mtp_blocks;
     mtp_desc.n_blocks = 5;
     mtp_desc.states = mtp_states;
@@ -7577,7 +7676,7 @@ void probe_worker_exception_handling() {
     const PathRates r = expert_path_rates(o, &src);
     require(st.thrown.load() >= 1, "stage 0 fault hook fired in best_pass worker");
     require(src && std::string(src) == "measured", "stage 0 failure reports measured (not kept/cached)");
-    require(r.cpu_ggml == 0.0 && r.cpu_gpu == 0.0, "stage 0 worker exception zeros cpu_ggml/cpu_gpu");
+    require(r.cpu_ggml == 0.0, "stage 0 worker exception zeros cpu_ggml");
     require(dir_empty(), "stage 0 incomplete probe is not persisted to disk");
   }
 
@@ -7744,9 +7843,8 @@ void probe_fatal_cuda_error_routing() {
   g_error.clear();
 }
 
-// R2-M4: transient capability-query failures must not be persisted or cached in-memory, and syntactically valid
-// checksummed disk records missing expected endpoints must be rejected, remeasured, and overwritten.
-void probe_capability_failure_and_incomplete_disk_record() {
+// R2-M4: transient capability-query failures must not be persisted or cached in-memory.
+void probe_capability_failure_is_not_kept() {
   const auto dir = std::filesystem::temp_directory_path() / "flyx_r2_m4_rates_cache";
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
@@ -7760,13 +7858,13 @@ void probe_capability_failure_and_incomplete_disk_record() {
     }
   } cleanup{dir};
 
-  // (1) Capability-query failure returns usable rates for the current decision, persists nothing, and retries cleanly.
+  // A capability-query failure returns usable rates for the current decision, persists nothing, and retries cleanly.
   BackendOptions o_cap{};
   o_cap.expert_path_cache = dir.string();
   o_cap.cpu_brand = "r2_m4_cap_fail_unique";
-  const uint64_t k_cap = expert_path_rates_key_for_test(o_cap);
-  require(k_cap != 0, "R2-M4: rates key available");
-  const auto file_cap = expert_path_file(dir, k_cap);
+  const auto kept_files = [&] {
+    return std::distance(std::filesystem::directory_iterator(dir), std::filesystem::directory_iterator());
+  };
 
   expert_path_probe_cap_error_for_test(int(cudaErrorMemoryAllocation));
   const char* src1 = "";
@@ -7774,69 +7872,20 @@ void probe_capability_failure_and_incomplete_disk_record() {
   expert_path_probe_cap_error_for_test(0);
   require(std::string(src1) == "measured" && r1.link > 0 && r1.cpu_ggml > 0,
           "R2-M4: transient capability error still returns measured partial rates for the current decision");
-  require(!std::filesystem::exists(file_cap),
+  require(kept_files() == 0,
           "R2-M4: transient capability error must not persist rates to disk");
 
   const char* src2 = "";
   const PathRates r2 = expert_path_rates(o_cap, &src2);
   require(std::string(src2) == "measured" && r2.link > 0 && r2.exact_q8 > 0 && r2.exact_q8_gflops > 0 &&
-              std::filesystem::exists(file_cap),
-          "R2-M4: retry after capability error remeasures (not kept) and persists a complete record");
+              kept_files() == 1,
+          "R2-M4: retry after capability error remeasures (not kept) and persists the complete rates");
   const char* src3 = "";
   (void)expert_path_rates(o_cap, &src3);
   require(std::string(src3) == "kept", "R2-M4: complete measurement is kept in process cache");
 
-  // (2) Syntactically valid checksummed disk record with zero required endpoints must be rejected and overwritten.
-  BackendOptions o_inc{};
-  o_inc.expert_path_cache = dir.string();
-  o_inc.cpu_brand = "r2_m4_incomplete_disk_unique";
-  const uint64_t k_inc = expert_path_rates_key_for_test(o_inc);
-  require(k_inc != 0, "R2-M4: incomplete-record rates key available");
-  const auto file_inc = expert_path_file(dir, k_inc);
-
-  PathRates partial{};
-  partial.link = 35.0;
-  partial.link_mapped = 0.0;  // missing mapped endpoint
-  partial.cpu_threads = 4;
-  partial.hybrid_threads = 2;
-  partial.cpu_ggml = 22.0;
-  partial.cpu_gpu = 0.0;
-  partial.exact_q8 = 0.0;  // missing required q8 endpoint
-  partial.exact_q8_gflops = 100.0;
-  const std::string encoded = encode_path_rates(k_inc, partial);
-  PathRates check_dec{};
-  require(!encoded.empty() && decode_path_rates(encoded, k_inc, &check_dec) && check_dec.exact_q8 == 0.0,
-          "R2-M4: fixture writes a syntactically valid checksummed incomplete record");
   {
-    std::ofstream out(file_inc, std::ios::binary | std::ios::trunc);
-    out.write(encoded.data(), std::streamsize(encoded.size()));
-    require(out.good(), "R2-M4: write incomplete disk record");
-  }
-  const char* src_inc = "";
-  const PathRates r_inc = expert_path_rates(o_inc, &src_inc);
-  require(std::string(src_inc) == "measured" && r_inc.exact_q8 > 0 && r_inc.exact_q8_gflops > 0,
-          "R2-M4: incomplete disk record is rejected and remeasured");
-  const auto rewritten = interfaces::read_small_file(file_inc, 64u << 10);
-  PathRates after{};
-  require(rewritten.has_value() && decode_path_rates(*rewritten, k_inc, &after) && after.exact_q8 > 0 &&
-              after.exact_q8_gflops > 0,
-          "R2-M4: remeasured complete record overwrites the incomplete disk file");
-
-  // (3) Blocking #4: a record of another version is rejected, and the cold and the warmed cache agree on rates.
-  {
-    std::string other_body = "flyx expert path rates 6\n";
-    const auto nl = encoded.find('\n');
-    other_body += encoded.substr(nl + 1, encoded.rfind("sum ") - (nl + 1));
-    char sum[32];
-    std::snprintf(
-        sum, sizeof(sum), "sum %016llx\n",
-        static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, other_body.data(), other_body.size())));
-    PathRates other_dec{};
-    require(!decode_path_rates(other_body + sum, k_inc, &other_dec),
-            "Blocking #4: the decoder rejects another version's rates record");
-  }
-  {
-    // Cold vs warmed cache produces identical q8/mapped/GFLOP rates.
+    // The rates measured and the ones kept are identical.
     BackendOptions o_rates{};
     o_rates.expert_path_cache = dir.string();
     o_rates.cpu_brand = "pr3_rates_consistency_unique";
@@ -7847,7 +7896,7 @@ void probe_capability_failure_and_incomplete_disk_record() {
     require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" && cold.exact_q8 > 0 &&
                 warm.exact_q8 == cold.exact_q8 && warm.link_mapped == cold.link_mapped &&
                 warm.exact_q8_gflops == cold.exact_q8_gflops,
-            "Blocking #4: cold and warmed rates cache agree on all measured rates");
+            "the process's kept rates are the ones it measured");
   }
 }
 
@@ -8454,6 +8503,7 @@ int main(int argc, char** argv) {
     q8_0_pass_rules();
     round_rules_own();
     mxfp4_pass_needs();
+    expert_format_without_address();
     moe_stage_views();
     latent_mxfp4_stage_bounded();
     generic_prefill_moe_overlay();
@@ -8538,7 +8588,7 @@ int main(int argc, char** argv) {
     probe_fatal_cuda_error_routing();
     probe_out_of_memory();
     probe_device_state_lost();
-    probe_capability_failure_and_incomplete_disk_record();
+    probe_capability_failure_is_not_kept();
     per_cache_nonuniform_kv();
     explicit_program_order_overrides_option();
     capture_only_seq_not_in_active_seqs();

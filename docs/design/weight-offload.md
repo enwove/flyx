@@ -132,7 +132,7 @@ copied from its document is mostly lookup rounds of many drafts and drafted roun
 which the layout that keeps more of the target on the device runs faster (Muse Glimmer 1.5 30B Q4_K with DFlash2 on an RTX 5090 kept to 15.1 GB: a round of 15 lookup drafts
 32 ms with the drafter's weights in host memory, 43 ms with them held); a chat reply is drafted by the drafter, which
 the held layout runs faster. The load weighs the two where it decides where the weights go and again once they lie
-there (the backend says which dense layers its CPU runs only of weights it holds: `refresh_cold_layer_caps`), decodes
+there (the backend says which dense layers its CPU runs only of weights it holds: `read_backend_facts`), decodes
 in the better by the guess a session starts from, and keeps the other one reachable: every weight either layout leaves
 off the device gets its host copy, pinned where either reads it in place. In the host-memory layout the sessions
 still try their drafters (`SpecController::kRetryShare`), so their acceptance keeps being measured.
@@ -753,6 +753,14 @@ both take the measured rate, so the layouts compare alike.
 The runtime can reuse measurements and planner data across loads. `FLYX_STRATA_PROFILE_DIR` selects
 the profile directory (backend option `strata_profile=off` or `nocache`: none read or written). The automatic planner uses its `plan_cache` subdirectory. A saved prefill plan
 is a separate, explicit input. A cache hit cannot override the request's shape and budget checks.
+
+The machine's own rates are kept the same way by the planner and by the CUDA backend (`kept_rate_readings` in
+`core/interfaces/atomic_file.h`): the PCIe link, device memory, staging copies and pinned allocation in
+`hw_profile_v5_*`; the expert paths, the CPU kernels, reads in place and the memory shared by CPU and GPU in
+`expert_paths/<rate>-v8-*` (option `expert_path_cache`). Whatever else the machine does while a rate is measured lowers
+it, so no single reading stays: each of the first four loads takes one, later loads one a day, and the best of the last
+eight is the rate. A first reading kept for good was once 3.1 GB/s for the staging copy and 2.4 GB/s for the
+multi-thread copy of a PC (RTX 5070 Ti, Ryzen 7 9800X3D) that ten other first readings give 13 to 18 and 20 to 27.
 
 ## Earlier loader
 

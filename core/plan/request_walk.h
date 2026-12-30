@@ -53,7 +53,6 @@ bool try_keep_resident_host_mirrors(const interfaces::ResourceManifest& m, const
     const size_t id = size_t(o.id);
     if (!is_weight_object_kind(o.kind) || trial.keep[id] != Keep::resident) continue;
     const uint64_t k = object_key_of(o);
-    if (st.session_resident_keys.count(k) != 0) continue;
     if (!should_keep(o, id, k, trial)) continue;
     trial.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
     trial.moves_off_device_in_other_phase[id] = 1;

@@ -90,6 +90,9 @@ class ChatTemplate {
   std::string error_ = "chat template not loaded";
 };
 
+// Whether two conversations say the same: every message's role, texts, speaker, tool calls and images.
+bool same_chat_messages(std::span<const ChatMessage> a, std::span<const ChatMessage> b);
+
 // A text as a document the model reads from its start (a quality measure's texts, teacher forced): the raw prompt's
 // tokens (Tokenizer::encode_prompt), and before them the bos token where the tokenizer puts nothing there but the
 // chat template opens every conversation with it (ChatTemplate::opening_bos): transformers' tokenizer leaves Gemma 4's

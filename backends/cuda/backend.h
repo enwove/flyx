@@ -56,7 +56,6 @@
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/copy_calendar.h"
 #include "backends/cuda/runtime/cpu_execution.h"
-#include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/window_ring.h"
@@ -295,9 +294,9 @@ struct BackendOptions {
   // A prefill pass that samples runs the blocks only the head reads (FLYX_RUN_SAMPLED) on its last rows alone, the
   // same bits (false: on every row)
   bool sampled_last = true;
-  // A target's Q8_0 head is held as planes and a drafted round's greedy choice screens its high plane
-  // (head_screen_pick), the same tokens (false: the head as the file lays it out, every logit computed).  The GPU's
-  // own tuning table's head_screen where the option is not given (take_table_counts).
+  // A target's Q8_0 head is held as planes and a drafted round scores on both only the tokens a screen of the high one
+  // leaves its choice (head_screen_logits), the same tokens (false: the head as the file lays it out, every logit
+  // computed).  The GPU's own tuning table's head_screen where the option is not given (take_table_counts).
   bool head_screen = false;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
   int draft_experts = -1;  // draft_experts: -1 auto, 0 exact (as stored), else the GGML block type (draft_experts.h)
@@ -713,9 +712,8 @@ struct RowNeeds {
   // no MoE block with an NVFP4 expert (Gemma 4's GGML blocks or bf16 experts): a pass's rows through the experts at
   // once there too (moe_stage_chunk_rows)
   bool moe_pass = false;
-  // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
-  // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
-  // (wide=auto)
+  // every projection of the target NVFP4: its 1..16-row GEMMs read their inputs' high plane alone (a round set's planes
+  // gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once (wide=auto)
   bool fp4 = false;
   // any linear layer (target or drafter) NVFP4: a round set's scratch reserves the split TMA GEMM's partial sums
   // (Scratch::fp4_parts = gemm_tuning_nvfp4_split_floats(tuning)) so split = 1 rules dispatch on hybrid, MoE, and
@@ -1152,6 +1150,7 @@ struct SlabSink {
   size_t cursor = 0;
   bool device = false;
   bool measure_only = false;
+  std::vector<size_t> pieces;  // where each weight carved begins
   void* carve(size_t bytes) {
     if (bytes == 0) return nullptr;
     const size_t aligned = (cursor + 255) & ~size_t(255);
@@ -1161,6 +1160,7 @@ struct SlabSink {
                               std::to_string(capacity));
     }
     cursor = end;
+    pieces.push_back(aligned);
     if (measure_only) {
       return reinterpret_cast<void*>(uintptr_t(0x10000) + aligned);
     }
@@ -1235,9 +1235,6 @@ struct flyx_bmodel : ModelAllocations {
   // the v2 profile file for the planner (expert_prior_scores, paged::profile_request_boundary).
   std::unique_ptr<flyx::cuda::DecodeExpertProfile> skeleton_profile;
   flyx::cuda::DecodeExpertProfile* expert_profile() const { return skeleton_profile.get(); }
-  flyx::cuda::ColdWorkExecutor* cpu_dispatch() const {
-    return cpu_execution ? &cpu_execution->dispatch : nullptr;
-  }
   flyx::cuda::HybridPool* cpu_workers() const {
     return cpu_execution ? cpu_execution->workers() : nullptr;
   }
@@ -1285,7 +1282,10 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::StateTable states;
   int hidden = 0, vocab = 0;  // the residual stream's width, the vocabulary
   flyx::cuda::ModelDrafters drafters;  // the step and block drafters' head blocks (drafter_family.h)
-  int head_block = -1;                 // the head they read
+  // By block: whether it is a drafter's: its head block, or a layer of its own (loader/bind.cpp drafter_blocks).  The
+  // embedding and head a drafter shares are the target's.
+  std::vector<char> drafter_blocks;
+  bool of_drafter(size_t block) const { return block < drafter_blocks.size() && drafter_blocks[block]; }
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
   flyx::cuda::RowNeeds need;
   // The target's hyper-connection streams are read and written by HC READ and WRITE (NemoChonk's wide
@@ -1300,7 +1300,7 @@ struct flyx_bmodel : ModelAllocations {
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
   // CUDA's y/z grid size for the shape-only allocator. Open also checks the device and model kernel offsets.
   int prefill_launch_rows = 65535;
-  int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
+  bool res16 = false;     // whether the model's prefill passes keep the residual in bf16 (backends/common/residual_rule.h)
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
   // FLYX_MAX_ROWS.  Each sequence's row buffers for rounds hold this many rows (build_seq); its GDN and ShortConv
   // replay buffers hold the rows of the widest round plan lowered and not yet freed as the sequence is built
@@ -2703,8 +2703,8 @@ struct Pass {
   // request's alone (greedy or sampled: its graph's key says which) where it screens no head held as planes.
   ChooseBy choose = ChooseBy::either;
   // A round with a drafter of at most kHeadScreenRows rows and no penalty, relaxed acceptance or logprobs: a head held
-  // as planes (HeadBlock::screen) screens its logits where the request chooses greedily with no mask (screens(G)), else
-  // computes them for choose_rows, both in the round's one graph
+  // as planes (HeadBlock::screen) screens its logits where the request chooses among its few largest
+  // (head_screen_logits), else computes every one, both in the round's one graph
   bool screen = false;
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,

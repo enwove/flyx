@@ -118,6 +118,33 @@ void test_load_prefer() {
   }
 }
 
+// What a load saves (serve.json's "last") is what the next start reads back, whatever flags that server has: a setting
+// the request made is kept, one it left to the server stays the server's.
+void test_saved_load_settings() {
+  using ojson = nlohmann::ordered_json;
+  const auto restored = [](const ojson& request, const flyx::EngineOptions& next) {
+    ModelHost::Want asked, again;
+    std::string err;
+    check(want_from_json(request, {}, &asked, &err) && want_from_json(want_json(asked), next, &again, &err),
+          "a saved load reads back: " + request.dump() + " " + err);
+    return again.eo;
+  };
+  flyx::EngineOptions next;  // flyx serve --kv fp8 --kv-gpu 4096 --no-lookup
+  next.kv = FLYX_KV_FP8;
+  next.kv_gpu = 4096;
+  next.lookup = false;
+  next.lookup_given = true;
+  for (const auto& [word, kv] : {std::pair{"auto", FLYX_KV_DEFAULT}, {"fp8", FLYX_KV_FP8}, {"nvfp4", FLYX_KV_NVFP4},
+                                 {"16", FLYX_KV_16}})
+    check(restored({{"model", "m"}, {"kv", word}}, next).kv == kv, std::string("kv \"") + word + "\" is kept");
+  check(restored({{"model", "m"}, {"kv_gpu", "auto"}}, next).kv_gpu == -1, "kv_gpu \"auto\" is kept");
+  check(restored({{"model", "m"}, {"lookup", true}}, next).lookup && !restored({{"model", "m"}, {"lookup", false}}, {}).lookup,
+        "lookup, chosen, is kept");
+  const flyx::EngineOptions open = restored({{"model", "m"}}, {});
+  check(open.lookup && !open.lookup_given && !open.draft_trees_given,
+        "lookup and draft_trees, not chosen, are not taken for a choice (FLYX_LOOKUP and FLYX_DRAFT_TREES still count)");
+}
+
 void test_chat_kwargs() {
   flyx::ChatOptions options;
   std::string err;
@@ -1053,6 +1080,7 @@ int main() {
   test_load_kv_gpu();
   test_load_auto();
   test_load_prefer();
+  test_saved_load_settings();
   test_chat_kwargs();
   test_dns_rebinding_and_lan_hosts();
   test_forwarded_and_management_policy();

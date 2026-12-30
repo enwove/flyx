@@ -681,10 +681,10 @@ void same_drafter(const std::string& dir) {
   }
 }
 
-// GgufMeta's per-block integer arrays (counts: NemoChonk's per-layer keys, read as llama.cpp's get_key_or_arr reads
-// them) and signed reals (signed_real): an array as it is, its zeros kept; a scalar given for every block; an array of
-// another length, an entry below the minimum, of another kind or past int64 refused, naming the entry; a real of
-// either sign, an integer read as one, the fallback where the key is absent, a string or an infinity refused.
+// GgufMeta's per-block integer arrays (counts: per-layer keys, read as llama.cpp's get_key_or_arr reads them) and signed
+// reals (signed_real): an array as it is, its zeros kept; a scalar given for every block; an array of another length, an
+// entry below the minimum, above the maximum, of another kind or past int64 refused, naming the entry; a real of either
+// sign, an integer read as one, the fallback where the key is absent, a string or an infinity refused.
 void meta_arrays() {
   const nlohmann::json header = {
       {"source", {{"format", "gguf"}}},
@@ -710,21 +710,27 @@ void meta_arrays() {
     }
     return false;
   };
-  check(m.counts("attention.head_count_kv", 5) == std::vector<int64_t>{0, 1, 0, 0, 1},
+  check(m.counts("attention.head_count_kv", 5) == std::vector<int>{0, 1, 0, 0, 1},
         "a per-block array as it is, its zeros kept");
-  check(m.counts("feed_forward_length", 5) == std::vector<int64_t>(5, 0), "a scalar 0 given for every block");
-  check(m.counts("expert_feed_forward_length", 3, 1) == std::vector<int64_t>(3, 1856),
+  check(m.counts("feed_forward_length", 5) == std::vector<int>(5, 0), "a scalar 0 given for every block");
+  check(m.counts("expert_feed_forward_length", 3, 1) == std::vector<int>(3, 1856),
         "a scalar given for every block");
-  check(m.counts("mixed", 5, -2) == std::vector<int64_t>{1, -2, 3, 4, 5}, "a minimum below 0 keeps a negative entry");
+  check(m.counts("mixed", 5, -2) == std::vector<int>{1, -2, 3, 4, 5}, "a minimum below 0 keeps a negative entry");
   check(refuses([&] { m.counts("attention.head_count_kv", 4); }, "nemochonk.attention.head_count_kv: 5 entries"),
         "an array of another length than the blocks' is refused");
-  check(refuses([&] { m.counts("attention.head_count_kv", 5, 1); }, "nemochonk.attention.head_count_kv[0]: below 1"),
+  check(refuses([&] { m.counts("attention.head_count_kv", 5, 1); },
+                "nemochonk.attention.head_count_kv[0]: not an integer from 1 to"),
         "an entry below the minimum is refused, named");
-  check(refuses([&] { m.counts("mixed", 5); }, "nemochonk.mixed[1]: below 0"), "a negative entry is refused at 0");
+  check(refuses([&] { m.counts("mixed", 5); }, "nemochonk.mixed[1]: not an integer from 0 to"),
+        "a negative entry is refused at 0");
   check(refuses([&] { m.counts("texts", 5); }, "nemochonk.texts[1]: not an integer"),
         "an entry of another kind is refused");
-  check(refuses([&] { m.counts("huge", 2); }, "nemochonk.huge: not an integer in range"),
+  check(refuses([&] { m.counts("huge", 2); }, "nemochonk.huge: not an integer from 0 to"),
         "an integer past int64 is refused");
+  check(refuses([&] { m.counts("huge", 2, -2); }, "nemochonk.huge: not an integer from -2 to"),
+        "an integer past int64 is not read as a negative one");
+  check(refuses([&] { m.counts("mixed", 5, -2, 4); }, "nemochonk.mixed[4]: not an integer from -2 to 4"),
+        "an entry above the maximum is refused, named");
   check(refuses([&] { m.counts("ssm.decay_min", 5); }, "not an integer"), "a real is no integer array");
   check(refuses([&] { m.counts("block_count", 5); }, "GGUF without nemochonk.block_count"), "an absent key is refused");
   check(m.signed_real("ssm.decay_min", 0.0) == -20.0, "a negative real");

@@ -113,7 +113,7 @@ ModuleNode build_synth_tree(const char* name, const std::vector<int>& windows, c
     body.children.push_back(std::move(layer));
   }
   root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(kHidden, 1024, 1ull << 20, /*tied=*/false, 0, true, FLYX_DT_GGML_Q8_0, no_ws));
+  root.children.push_back(tb.make_head(kHidden, 1024, 1ull << 20, /*tied=*/false, true, FLYX_DT_GGML_Q8_0, no_ws));
   ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
   dr.dims.hidden = kHidden, dr.dims.n_heads = 4, dr.dims.n_kv = kNkv, dr.dims.head_dim = kHeadDim;
   dr.dims.inter = 512, dr.dims.top_k = 4, dr.dims.shared_inter = 1024;
@@ -760,7 +760,7 @@ void test_hybrid_bound_geometry() {
     body.children.push_back(std::move(layer));
   }
   root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(kHidden, 1024, 1ull << 20, /*tied=*/false, 0, true, FLYX_DT_GGML_Q8_0, no_ws));
+  root.children.push_back(tb.make_head(kHidden, 1024, 1ull << 20, /*tied=*/false, true, FLYX_DT_GGML_Q8_0, no_ws));
 
   const auto g = geometry(kGeoCtx + 64, 4096, 64, 1);
   const BoundModelTree bm{&root, geometry_binding(g)};
