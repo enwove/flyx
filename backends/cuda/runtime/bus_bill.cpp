@@ -28,13 +28,6 @@ double cpu_seconds() {
   return clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0 ? ts.tv_sec + ts.tv_nsec * 1e-9 : -1;
 #endif
 }
-
-// Drain only work belonging to this sequence. The side streams can run past a node's compute work.
-void fence(flyx_seq* s) {
-  for (auto st : {s->st, s->stage_lane.stream(), s->expert_side.st, s->ahead_side.st, s->gather_side.st,
-                  s->pass_lane.stream(), s->side.st})
-    if (st) CK(cudaStreamSynchronize(st));
-}
 }  // namespace
 
 flyx_bus_bill latest_bus_bill() {
@@ -247,7 +240,7 @@ std::vector<BusBill::Visit> BusBill::visits(const Pass& ps, size_t begin, size_t
 }
 void BusBill::mark(flyx_seq* s) {
   const auto begin = Clock::now();
-  fence(s);
+  s->drain();  // (the side streams can run past a node's compute work)
   fence_s_ += std::chrono::duration<double>(Clock::now() - begin).count();
   phase_ = read();
 }
@@ -258,7 +251,7 @@ void BusBill::add(flyx_bus_interval& interval, const Stamp& first, const Stamp& 
 }
 void BusBill::charge(flyx_seq* s, flyx_bus_class kind, int represents) {
   const auto begin = Clock::now();
-  fence(s);
+  s->drain();  // (the side streams can run past a node's compute work)
   fence_s_ += std::chrono::duration<double>(Clock::now() - begin).count();
   const Stamp stamp = read();
   flyx_bus_interval v{};
@@ -276,7 +269,7 @@ void BusBill::charge(flyx_seq* s, flyx_bus_class kind, int represents) {
   phase_ = stamp;
 }
 void BusBill::finish_copy_transition(flyx_seq* s) {
-  fence(s);
+  s->drain();  // (the side streams can run past a node's compute work)
   const auto end = read();
   add(bill_.copy_transitions, phase_, end);
   const auto offset = bill_.rounds % 8;

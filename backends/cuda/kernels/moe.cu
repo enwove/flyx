@@ -23,6 +23,7 @@
 
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/expert_base.cuh"
 #include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_internal.h"
@@ -1928,7 +1929,7 @@ __global__ void __launch_bounds__(32 * NW)
     if (threadIdx.x == 0) {
       const int grp = e / gt.group_experts;
       const int local_e = e - grp * gt.group_experts;
-      const uint8_t* base = gt.group_base[grp];
+      const uint8_t* base = expert_group_base(gt, grp);
       s_gq = base + gt.data_off;
       s_gs = base + gt.scales_off;
       s_grs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
@@ -1937,7 +1938,7 @@ __global__ void __launch_bounds__(32 * NW)
         if (gt_up.group_base) {
           const uint8_t* base1 = (gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts)
                                      ? base
-                                     : gt_up.group_base[e / gt_up.group_experts];
+                                     : expert_group_base(gt_up, e / gt_up.group_experts);
           s_gq1 = base1 + gt_up.data_off;
           s_gs1 = base1 + gt_up.scales_off;
           s_grs1 = gt_up.has_rs ? reinterpret_cast<const float*>(base1 + gt_up.rs_off) : nullptr;
@@ -2275,7 +2276,7 @@ __global__ void __launch_bounds__(32 * NW)
   if constexpr (GROUPED) {
     if (threadIdx.x == 0) {
       const int grp = e / gt.group_experts;
-      const uint8_t* base = gt.group_base[grp];
+      const uint8_t* base = expert_group_base(gt, grp);
       s_gq = base + gt.data_off;
       s_gs = base + gt.scales_off;
       s_grs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
@@ -2284,7 +2285,7 @@ __global__ void __launch_bounds__(32 * NW)
         if (gt_up.group_base) {
           const uint8_t* base1 = (gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts)
                                      ? base
-                                     : gt_up.group_base[e / gt_up.group_experts];
+                                     : expert_group_base(gt_up, e / gt_up.group_experts);
           s_gq1 = base1 + gt_up.data_off;
           s_gs1 = base1 + gt_up.scales_off;
           s_grs1 = gt_up.has_rs ? reinterpret_cast<const float*>(base1 + gt_up.rs_off) : nullptr;

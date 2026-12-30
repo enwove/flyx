@@ -1542,7 +1542,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   if (head) before_node(cur, end, kNoNode);  // the pass's state as the loop leaves it before the tail's first node
   if (res_state.ple_fetch) s->ple_prefetch.end_pass(cur);
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
-  join_experts_leaving(cur);
+  settle_experts(cur);
   if (res_state.ahead_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->ahead_side.join, 0));
   if (res_state.fold_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->fold_side.join, 0));
   kept_context_join(ps);
@@ -1858,11 +1858,19 @@ void kept_context_join(const Pass& ps) {
   ps.s->kept_beside = false;
 }
 
-void join_experts_leaving(const Pass& ps) {
-  if (!ps.res || !std::exchange(ps.res->experts_leaving, false)) return;
-  const SideStream& side = ps.s->gather_side;
+bool experts_move_beside(const Pass& ps) {
+  return ps.round && !ps.batch && ps.res && ps.s->experts_in.st && ps.v.L.st == ps.s->st;
+}
+
+void settle_experts(const Pass& ps) {
+  if (!ps.res || ps.res->experts_moving.empty()) return;
+  const cudaStream_t st = ps.v.L.st;
+  const SideStream& side = ps.s->experts_out;
   CK(cudaEventRecord(side.join, side.st));
-  CK(cudaStreamWaitEvent(ps.v.L.st, side.join, 0));
+  CK(cudaStreamWaitEvent(st, side.join, 0));
+  std::map<const ExpertCacheHead*, const ExpertCacheTables*> caches;
+  for (const ExpertCacheTables* t : std::exchange(ps.res->experts_moving, {})) caches.emplace(t->head, t);
+  for (const auto& [head, t] : caches) expert_cache_settle(*t, st);
 }
 
 void draft_step_range(const Pass& ps, int start, int end) {

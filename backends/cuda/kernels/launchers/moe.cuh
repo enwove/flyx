@@ -8,6 +8,7 @@
 #include <cstdint>
 
 #include "backends/cuda/kernels/hybrid_mailbox.h"
+#include "backends/cuda/kernels/launchers/expert_arrivals.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "flyx/backend_types.h"
 
@@ -548,12 +549,13 @@ void hybrid_wait(HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream
 //   base = group_base[g] (either rec.device_ptr() for resident/streamed groups or rec.host_ptr() for host_read)
 //   W = base + data_off, D = base + scales_off, RS = has_rs ? (base + rs_off) : nullptr.
 struct ExpertGroupTable {
-  const uint8_t* const* group_base = nullptr;
+  const uint8_t* const* group_base = nullptr;  // read by expert_group_base alone (kernels/expert_base.cuh)
   size_t data_off = 0;
   size_t scales_off = 0;
   size_t rs_off = 0;
   int group_experts = 0;
   int has_rs = 0;
+  ExpertArrivals arrivals;  // a round's whose missing experts come in beside its GEMMs (groups of one expert)
 };
 // One projection's planes inside each group's object (PagedGroupLayout's offsets and strides), and the table of `w`'s
 // groups with them.

@@ -1095,7 +1095,7 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
       mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, head.vocab, i, sd.mtok, st);
       mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
     }
-    join_experts_leaving(mp);
+    settle_experts(mp);
     copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
     return;
   }
@@ -3420,7 +3420,11 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x) {
 // sequence's own round asks whatever else the device runs: beside other sequences' rounds the bus has less idle time
 // for the requests.
 static ExpertGroupTable group_table(const MoeBlock& f, const ExpertMat& w, const PagedProjectionPlanes& planes) {
-  return expert_group_table(f.paged_group_bases_dev, f.paged_group_experts, f.paged_has_rs, w, planes);
+  ExpertGroupTable t = expert_group_table(f.paged_group_bases_dev, f.paged_group_experts, f.paged_has_rs, w, planes);
+  // (every projection's scales an expert lie ahead of the down planes: paged_group_offsets)
+  const uint32_t part = &planes == &f.paged_dn ? kExpertAheadDue | kExpertDownDue : kExpertAheadDue;
+  if (const auto* c = f.paged_cache) t.arrivals = {c->due, &c->visit->chunks, f.paged_group_hosts_dev, part};
+  return t;
 }
 static bool warm_side(const Pass& ps, const L2Ranges& r, bool ahead = false, int blocks = 0) {
   auto* s = ps.s;
@@ -5153,16 +5157,14 @@ struct MoeRun {
   const bool latent = f.latent > 0;
   const int Hx = f.expert_in();
   // The layer's expert cache (paged_experts), whose rounds always run direct (direct_experts: a layer that gathers or
-  // leaves experts to the CPU has none).  A round's copies run on the gather stream beside this one's work, in two
-  // parts (expert_cache_beside): the plan right after the router (route_experts), then the planes ahead of the down
-  // planes beside what lies between the router and the experts' GEMMs (a latent block's latent_down, and the MLP
-  // beside its experts; from the side rows' READ on, the mixer too: routes_ahead), then the down planes beside the
-  // gate|up GEMM and its activation (gather_gate: the first part's end; the gather stream's join: the copies'), then
-  // the experts that left their slots to host memory, beside whatever follows (ResState::experts_leaving).  The same
-  // kernels in the same order on the cache's tables; the work beside them reads none of what they write.
-  const bool cache_runs = !f.paged_groups.empty() && f.paged_cache && R * K <= kExpertCachePairs;
-  const bool cache_beside =
-      cache_runs && ps.round && !ps.batch && s->m->opt.expert_overlap && s->gather_side.st && st == s->st;
+  // leaves experts to the CPU has none): the plan and the missing experts' copies right after the router
+  // (route_experts), the leaving ones' after the down GEMM (direct_experts).  A round's copies run on streams of their
+  // own (experts_move_beside) beside what lies between the router and the experts' GEMMs (a latent block's latent_down,
+  // and the MLP beside its experts; from the side rows' READ on, the mixer too: routes_ahead), beside those GEMMs,
+  // which wait inside for the experts they need (expert_base.cuh), and beside whatever follows; the pass's end settles
+  // them.  Any other round's (several sequences' rows) run in line and settle at once.  A prompt pass moves none.
+  const bool cache_runs = ps.round && !f.paged_groups.empty() && f.paged_cache && R * K <= kExpertCachePairs;
+  const bool cache_beside = cache_runs && experts_move_beside(ps);
   float* const gu_out = fuse_act ? rv.b.moe_act : rv.b.moe_gu;  // the gate|up GEMM's: activations [I], or its rows
   const int gu_ld = fuse_act ? I : 2 * I;
   const int ldu = s->m->need.lora;
@@ -5210,6 +5212,8 @@ struct MoeRun {
   // Its first part, on the rows the router reads (r_rows), through the expert cache's plan and the copies beside: what
   // a round's READ of the side rows launches ahead of the layer's mixer where routes_ahead (moe_route_ahead).
   void route_experts(const float* r_rows);
+  void experts_in();
+  void experts_out();
   // A round's latent experts routed from the side rows, whose copies run beside (cache_beside), on a router that reads
   // those rows as they are (router_f32: the READ's 8-bit rows staged for the mixer stay in L.scratch).  Its routing
   // skips grouping into the MoE scratch (routes_grouped checks !routes_ahead), so nothing route_experts launches reads
@@ -5611,11 +5615,32 @@ void MoeRun::route_experts(const float* r_rows) {
     CK(cudaMemcpyAsync(rv.b.lora_ids, rv.b.moe_idx, size_t(R) * K * sizeof(int), cudaMemcpyDeviceToDevice, st));
   if (f.route_histogram && !histogram_done)
     moe_place_ids(rv.b.moe_idx, R * K, E, nullptr, f.route_histogram + (ps.round ? E : 0), nullptr, st);
+  if (cache_runs) experts_in();
+}
+
+void MoeRun::experts_in() {
   if (cache_beside) {
-    expert_cache_beside(*f.paged_cache, rv.b.moe_idx, R * K, f.paged_dn.data_off, st, s->gather_side.st,
-                        s->gather_side.fork, s->gather_gate, s->gather_side.join, /*aside=*/ps.res != nullptr);
-    if (ps.res) ps.res->experts_leaving = true;
+    // (a layer the pass has visited before: a loop's, or an MTP's at its last step)
+    const auto& moving = ps.res->experts_moving;
+    if (std::find(moving.begin(), moving.end(), f.paged_cache) != moving.end()) settle_experts(ps);
   }
+  expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, st);
+  if (!cache_beside) return expert_cache_in(*f.paged_cache, st);
+  CK(cudaEventRecord(s->experts_in.fork, st));
+  CK(cudaStreamWaitEvent(s->experts_in.st, s->experts_in.fork, 0));
+  expert_cache_in(*f.paged_cache, s->experts_in.st);
+  CK(cudaEventRecord(s->experts_in.join, s->experts_in.st));
+}
+
+void MoeRun::experts_out() {
+  if (!cache_beside) {
+    expert_cache_out(*f.paged_cache, st);
+    return expert_cache_settle(*f.paged_cache, st);
+  }
+  CK(cudaEventRecord(s->experts_out.fork, st));
+  for (cudaEvent_t e : {s->experts_out.fork, s->experts_in.join}) CK(cudaStreamWaitEvent(s->experts_out.st, e, 0));
+  expert_cache_out(*f.paged_cache, s->experts_out.st);
+  ps.res->experts_moving.push_back(f.paged_cache);
 }
 
 void MoeRun::place_shared_expert() {
@@ -5631,11 +5656,11 @@ void MoeRun::place_shared_expert() {
       fused && can_overlap_shared && R <= FLYX_MAX_ROWS && L.side && L.side->st && opts(L).side_stream && L.scratch &&
       down_out != moe_in && rv.b.post_raw != down_out && rv.b.proj != down_out && rv.b.act != down_out &&
       f.shared_gu.q8_inputs() && f.shared_down.q8_inputs();
-  // From the HC read on, beside the router, routing and any expert-cache plan/fill too, where the side stream goes
+  // From the HC read on, beside the router, routing and any expert-cache plan and copies too, where the side stream goes
   // ahead of st (the GPU's own table or the options: BackendOptions::side_ahead), its gate|up rows have a buffer of
   // their own and the router's launch reads x's float32 rows and writes its logits alone (a float32 or bf16 router in
-  // a round: router_f32, linear_f32), the routing after it the MoE scratch, and expert_cache_plan/fill only the cache
-  // tables and expert slots: neither branch writes what the other reads (the shared expert writes shared_proj,
+  // a round: router_f32, linear_f32), the routing after it the MoE scratch, and the expert cache's launches only its
+  // tables, room and slots: neither branch writes what the other reads (the shared expert writes shared_proj,
   // L.scratch's 8-bit rows and the side stream's sums, act and post_raw).  Only where the routed experts start it
   // first anyway (resident_experts, or direct_experts with GPU-resident shared weights — including expert_cache and
   // direct pinned cold experts — never a gathered, hybrid, or pageable-staged round, which either run the shared
@@ -5880,22 +5905,6 @@ void MoeRun::paged_experts() {
       throw std::logic_error("paged expert_group: a captured round or pass that stages pageable experts");
     paged::stage_pageable_decode_experts(s->m, &f, rv.b.moe_idx, R * K, st);
   }
-  // The layer's expert cache: the routed experts in host memory to their slots, ahead of every GEMM that reads the
-  // group tables.  Neither launch is a dependent one or lets the next start early, and the next is a kernel that waits
-  // before it reads anything (the gate GEMM or what stages its rows): a down GEMM reading its experts ahead of its own
-  // wait (moe_bank_down) starts after that kernel's, so after the copies.  Copies made beside (cache_beside,
-  // route_experts): their first part is waited for here, before that kernel, the rest before the down GEMM
-  // (direct_experts); they follow an earlier layer's experts on their way to host memory on their own stream, any other
-  // layer's reads there wait for those.  A pass of more pairs than a plan takes reads the experts where they are.
-  if (cache_beside) {
-    CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
-  } else {
-    join_experts_leaving(ps);
-    if (cache_runs) {
-      expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, st);
-      expert_cache_fill(*f.paged_cache, st);
-    }
-  }
   const auto grouped_kernel = [&](const ExpertMat& w, int columns) {
     if (!has_table) return GroupedMoe::none;
     // (gateless experts' MXFP4 blocks as the block kernels', so that every pass of a gateless layer reads the table)
@@ -6067,10 +6076,10 @@ void MoeRun::direct_experts() {
     Activations a;
     if (f.separate_gate_up) direct_gate_and_up(x, a);
     else direct_gate_up(x, a);
-    if (cache_beside) CK(cudaStreamWaitEvent(st, s->gather_side.join, 0));  // the down planes' copies (paged_experts)
     direct_down(x, a);
     lora_down(x);
   }
+  if (cache_runs) experts_out();
 }
 
 // A slice's down pairs left in the scratch for the shared expert's product to go in with their weighted sum (share): a
@@ -6086,9 +6095,7 @@ void MoeRun::reduce_shared(const Slice& x, bool share) {
 }
 
 // A prompt pass's experts off the device, each read in place from its pinned pages through the group table: copied to
-// the device in waves beside the GEMMs instead (paged_pass_gather.h), where its refusal admits the slice.  A pass the
-// layer's expert cache took has its experts on the device already; one of more pairs than the cache takes reads the
-// tables the cache left, as any other.
+// the device in waves beside the GEMMs instead (paged_pass_gather.h), where its refusal admits the slice.
 bool MoeRun::pass_gathered(const Slice& x) {
   if (ps.round || !paged_pass_gathers(s->m, f, R) || gu_by != GroupedMoe::blocks || dn_by != GroupedMoe::blocks ||
       !s->own.gathered || !s->pass_gathered_bytes || !s->pass_lane.stream() || st != s->st)

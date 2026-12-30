@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -1667,8 +1668,11 @@ struct flyx_seq {
   // nor before Launch::side's GEMMs.
   flyx::cuda::SideStream ahead_side{};
   // Gathered rounds: the host-resident experts' copies beside the device-resident experts' GEMMs (gather_gate: the
-  // gate|up copies are in, a gather's or the expert cache's: MoeRun::cache_beside).
+  // gate|up copies are in).
   flyx::cuda::SideStream gather_side{};
+  // A round's expert cache copies beside its experts' GEMMs (MoeRun::cache_beside): the missing experts in, ahead of
+  // the GEMMs' blocks where both wait for the device, and the leaving ones out.
+  flyx::cuda::SideStream experts_in{}, experts_out{};
   // A drafted round's start: the fold of its gated delta nets the round before it left (gdn_fold_due) beside its
   // drafting (Pass::fold_ahead).
   flyx::cuda::SideStream fold_side{};
@@ -1965,17 +1969,18 @@ struct flyx_seq {
   void print_profile();
 
   void release_mapped();  // runtime/tiers.cpp
+  // Every stream of the sequence's own (null: it has none of the kind), its passes' first; all their work done.
+  std::array<cudaStream_t, 13> streams() const {
+    return {st, stage_lane.stream(), side.st, expert_side.st, ahead_side.st, gather_side.st, experts_in.st,
+            experts_out.st, fold_side.st, qsa_side.st, qsa_lane.stream(), pass_lane.stream(), ple_prefetch.side()};
+  }
+  void drain() const {
+    for (cudaStream_t on : streams())
+      if (on) CK(cudaStreamSynchronize(on));
+  }
   ~flyx_seq() {
-    if (st) cudaStreamSynchronize(st);
-    if (stage_lane.stream()) cudaStreamSynchronize(stage_lane.stream());
-    if (side.st) cudaStreamSynchronize(side.st);
-    if (expert_side.st) cudaStreamSynchronize(expert_side.st);
-    if (ahead_side.st) cudaStreamSynchronize(ahead_side.st);
-    if (gather_side.st) cudaStreamSynchronize(gather_side.st);
-    if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
-    if (qsa_lane.stream()) cudaStreamSynchronize(qsa_lane.stream());
-    if (pass_lane.stream()) cudaStreamSynchronize(pass_lane.stream());
-    if (ple_prefetch.side()) cudaStreamSynchronize(ple_prefetch.side());
+    for (cudaStream_t on : streams())
+      if (on) cudaStreamSynchronize(on);
     if (profile) print_profile();
     for (auto e : prof_ev)
       if (e) cudaEventDestroy(e);
@@ -2036,6 +2041,8 @@ struct flyx_seq {
     if (gather_gate) cudaEventDestroy(gather_gate);
     if (pass_counted) cudaEventDestroy(pass_counted);
     flyx::cuda::destroy_side(gather_side);
+    flyx::cuda::destroy_side(experts_in);
+    flyx::cuda::destroy_side(experts_out);
     flyx::cuda::destroy_side(fold_side);
     flyx::cuda::destroy_side(qsa_side);
     if (st) cudaStreamDestroy(st);
@@ -2561,8 +2568,8 @@ struct ResState {
   PendingPostConv pending{};         // deferred post_conv to fuse into next sublayer
   bool expert_work = false;          // this pass forked onto expert_side and must rejoin before leaving capture
   bool ahead_work = false;           // ... onto ahead_side, likewise
-  bool experts_leaving = false;      // ... onto gather_side (expert_cache_beside's write-backs), likewise, and before a
-                                     // kernel of the pass's stream reads experts in host memory (join_experts_leaving)
+  // The layers whose expert cache copies this pass forked onto experts_in and experts_out, likewise (settle_experts).
+  std::vector<const flyx::cuda::ExpertCacheTables*> experts_moving;
   bool fold_work = false;            // ... onto fold_side (a commit's ShortConv windows), likewise
   // forward_nodes' round on a session with PLE rows off the device: its embedding begins their reads (begin_round),
   // and the pass's end joins any it did not use (end_pass), so that a capture ends joined.
@@ -2787,9 +2794,8 @@ bool paged_pass_gather_layer(const flyx_bmodel* m, const MoeBlock& f);
 bool paged_pass_reads_tables(const flyx_bmodel* m, const MoeBlock& f);
 // Whether a prompt pass of `rows` rows on MoE block f copies its experts off the device into its sequence's ring
 // (regions/paged_pass_gather.h), as far as the model, the options and the bound layout decide it:
-// paged_pass_gather_layer, more than FLYX_MAX_ROWS rows, experts the layout leaves off the device that the GPU reads
-// in place through the group tables, and not a pass the decode expert cache takes (no more pairs than one of its
-// plans, while a decode layout binds it).  MoeRun adds what a pass decides (the grouped kernels it takes, the ring's
+// paged_pass_gather_layer, more than FLYX_MAX_ROWS rows, and experts the layout leaves off the device that the GPU
+// reads in place through the group tables.  MoeRun adds what a pass decides (the grouped kernels it takes, the ring's
 // room: paged_pass_gather_refusal).  sizing, a sequence's ring: every layer paged_pass_gather_layer admits, whatever
 // layout is bound, for a prompt's layout may move experts the decode layout keeps off the device.
 bool paged_pass_gathers(const flyx_bmodel* m, const MoeBlock& f, int rows, bool sizing = false);
@@ -2839,8 +2845,10 @@ void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const Re
 // only {x_cur, res_n, prelude_n, loop_n} across segments in *carry (resume = false on the first segment, true after).
 void forward_segment(const Pass& ps, size_t begin, size_t end, int copy_prefix, ResState* carry, bool resume);
 void draft_step_range(const Pass& ps, int start, int end);
-// The pass's stream follows the experts still on their way to host memory (ResState::experts_leaving), if any are.
-void join_experts_leaving(const Pass& ps);
+// Whether the pass's layers move the experts their caches miss and give up on streams beside its own, until
+// settle_experts: the pass's stream follows those copies, then the experts take their slots (ResState::experts_moving).
+bool experts_move_beside(const Pass& ps);
+void settle_experts(const Pass& ps);
 // The context step on the rows a round of ps.s's own kept the taps of (flyx_seq::KeptTaps; Pass::kept_chunks,
 // Pass::kept_rows), but the last `leave` positions, in the pass's row buffers before its own rows fill them;
 // settle_kept: every such row but the last `leave`, out of a round.  beside: a round's on its side stream

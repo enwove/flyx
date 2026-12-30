@@ -519,7 +519,10 @@ void model_cases(const Model& m, const char* only) {
     const auto got = conversations(*e);
     const auto s = stats_of(*e);
     check(same_replies(got, want), what + ": the replies of every expert on the device");
-    if (c.options.empty()) graphed(m, what);
+    if (c.options.empty()) {
+      check(same_replies(conversations(*e), want), what + ": and again, from the experts the first ones left there");
+      graphed(m, what);
+    }
     if (c.layers == Case::kCache)
       check(s.layers > 0 && s.fills > 0 && s.hits > 0 && s.route_reads > 0,
             what + ": rounds replaced experts (" + counted(s) + ")");

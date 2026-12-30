@@ -2070,13 +2070,7 @@ static void drain_model_weight_streams(flyx_bmodel* m) {
   {
     std::lock_guard<std::mutex> slock(m->active_seqs_mu);
     for (flyx_seq* seq : m->active_seqs) {
-      if (!seq) continue;
-      if (seq->st) CK(cudaStreamSynchronize(seq->st));
-      if (seq->side.st) CK(cudaStreamSynchronize(seq->side.st));
-      if (seq->expert_side.st) CK(cudaStreamSynchronize(seq->expert_side.st));
-      if (seq->ahead_side.st) CK(cudaStreamSynchronize(seq->ahead_side.st));
-      if (seq->gather_side.st) CK(cudaStreamSynchronize(seq->gather_side.st));
-      if (seq->pass_lane.stream()) CK(cudaStreamSynchronize(seq->pass_lane.stream()));
+      if (seq) seq->drain();
     }
   }
   paged::sync_expert_cache(m);  // the rounds are done: the object table names the experts they left on the device
@@ -2298,11 +2292,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     {
       std::lock_guard<std::mutex> slock(m->active_seqs_mu);
       preserve_resident_kv = paged::publish_keeps_state(
-          m->active_seqs, plan->session_id, m->paged->direct_seq(), [](const flyx_seq& seq) {
-            for (cudaStream_t st : {seq.st, seq.side.st, seq.expert_side.st, seq.ahead_side.st, seq.gather_side.st,
-                                    seq.pass_lane.stream()})
-              if (st) CK(cudaStreamSynchronize(st));
-          });
+          m->active_seqs, plan->session_id, m->paged->direct_seq(), [](const flyx_seq& seq) { seq.drain(); });
     }
     if (m->batch) m->batch->drain_seq_sides();
     try {

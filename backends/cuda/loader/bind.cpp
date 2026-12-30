@@ -3604,11 +3604,7 @@ bool paged_pass_gathers(const flyx_bmodel* m, const MoeBlock& f, int rows, bool 
   if (sizing) return true;
   // Experts off the device that the GPU reads through the group tables: in place, or (pageable groups) from the stage a
   // pass on the decode layout copies its routed ones into first.
-  if (f.paged_groups.empty() || f.paged_group_experts <= 0 || !f.paged_cold_pass_readable || f.paged_cold_experts <= 0)
-    return false;
-  // A pass of no more pairs than one plan of the decode expert cache takes runs on its copies where the cache is bound
-  // (MoeRun's cache_runs).
-  return !f.paged_cache || size_mul(size_t(rows), size_t(f.top_k)) > size_t(kExpertCachePairs);
+  return !f.paged_groups.empty() && f.paged_group_experts > 0 && f.paged_cold_pass_readable && f.paged_cold_experts > 0;
 }
 
 size_t paged_pass_gather_bytes(const flyx_bmodel* m, int rows) {

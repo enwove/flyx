@@ -2896,6 +2896,10 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       create_side(&s->ahead_side);
     if (paged_gather_bytes(m, 1) > 0) {
       create_side(&s->gather_side);
+      if (m->opt.expert_cache && m->opt.expert_overlap) {
+        create_side(&s->experts_in, /*ahead=*/true);
+        create_side(&s->experts_out);
+      }
       CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));
       s->pass_lane.create(kPassGatherLaneEvents, /*high_priority=*/false);
       CK(create_event_flags(&s->pass_counted, cudaEventDisableTiming));
@@ -3321,10 +3325,7 @@ void seq_free(flyx_seq* s) {
     if (bm->paged && (s->session_id || !s->demand_bufs.empty())) {
       try {
         if (sides_failed) std::rethrow_exception(sides_failed);
-        for (cudaStream_t st : {s->st, s->stage_lane.stream(), s->side.st, s->expert_side.st, s->ahead_side.st,
-                                s->gather_side.st, s->qsa_side.st, s->qsa_lane.stream(), s->pass_lane.stream(),
-                                s->ple_prefetch.side()})
-          if (st) CK(cudaStreamSynchronize(st));
+        s->drain();
         if (bm->paged->direct_seq() == s) bm->paged->release_direct_kv_holds();
         if (s->session_id) bm->paged->detach_session(s->session_id);
       } catch (const std::exception& e) {

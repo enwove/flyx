@@ -28,7 +28,7 @@ struct PagedGroupOffsets {
 
 // The planes in the order gate|up (or gate) payload, its scales, [up payload, up scales,] the per-expert scales
 // [gate|up (or gate), [up,] down], down payload, down scales: all that the first GEMMs read lies ahead of the down
-// payload, so that they can start on an expert whose down planes are still on their way (expert_cache_beside).  Every
+// payload, so that they can start on an expert whose down planes are still on their way (expert_cache_in).  Every
 // plane after the first starts 16-byte aligned (the kernels' vector loads), a down payload behind per-expert scales
 // 256-byte aligned (its rows' cache lines), and the object takes a multiple of 256 bytes, so objects of one expert
 // packed back to back in a host slab, the staging buffer or a coalesced arena run start on 256-byte boundaries.  A

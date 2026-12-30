@@ -26,7 +26,7 @@ struct PagedWeightsState;
 struct ExpertCacheLayer {
   ExpertCacheTables tables;     // device addresses, the same while the model is open; head null: no cache for the layer
   int cache = -1;               // its cache, in ExpertCacheState::caches
-  size_t image_at = 0;          // its expert_slot, in ExpertCacheState::device and ::host
+  size_t image_at = 0;          // its expert_slot and due, in ExpertCacheState::device and ::host
   bool live = false;            // the bound decode plan's rounds plan and copy (MoeBlock::paged_cache)
   std::vector<uint32_t> prompt_seen;  // the prompt route counts the last seeding read
 };
@@ -50,7 +50,7 @@ struct ExpertCache {
 };
 
 struct ExpertCacheState {
-  uint8_t* device = nullptr;    // flyx_bmodel::alloc's: the caches' and layers' images, then the layers' copy lists
+  uint8_t* device = nullptr;    // flyx_bmodel::alloc's: the caches' and layers' images
   uint8_t* host = nullptr;      // the images' page-locked mirror
   const uint8_t** places = nullptr;  // page-locked: the experts' host places a sync reads, kExpertCacheExperts a layer
   size_t image_bytes = 0;
@@ -125,10 +125,9 @@ class ExpertCacheTurn {
 // The launches a round of `mtp_steps` draft steps makes of the MoE blocks whose decode rounds may run the cache: the
 // blocks of every layer that takes it, whatever the bound plan leaves its cold experts to, or only those of the layers
 // the bound plan gives one.  A block launches once a round, an MTP's (drafter_expert_layer's) once a draft step.  Each
-// launch adds at most kExpertCacheKernels kernels (the plan, the copies' two parts, the experts that leave, and the
-// grouping that a routing ahead of its layer's mixer leaves to a launch of its own) and kExpertCacheForks branches
-// (expert_cache_beside).
-constexpr size_t kExpertCacheKernels = 5;
+// launch adds at most kExpertCacheKernels kernels (the plan, the copies in and out, the two that settle them, and the
+// grouping that a routing ahead of its layer's mixer leaves to a launch of its own) and kExpertCacheForks branches.
+constexpr size_t kExpertCacheKernels = 6;
 size_t expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps);
 
 // `st` is about to be destroyed: where the next round would have followed its rounds, it follows this point in them.
