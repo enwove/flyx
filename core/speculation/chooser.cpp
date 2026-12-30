@@ -803,7 +803,7 @@ void RoundChooser::trace_choice(const RoundChoice& choice, int context, int in_f
   json plans = json::array();
   for (size_t i = 0; i < widths_->size(); ++i)
     plans.push_back({{"width", (*widths_)[i]}, {"drafter", (*drafters_)[i]}, {"tree", spec_.is_tree(i)},
-                     {"cost_ms", spec_.cost(i, context)}, {"load_ms", (*priced_.load)[i]},
+                     {"cost_ms", spec_.cost(i, context)}, {"load_ms", priced_.load_ms(i)},
                      {"tokens", spec_.round_tokens(i)}, {"ucb_tokens", spec_.round_tokens(i, true)}});
   bool forced = false, untried = false;
   const int controller = spec_.preview(context, FLYX_MAX_ROWS - 1, true, &forced, &untried);

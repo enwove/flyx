@@ -45,6 +45,11 @@ size_t RoundCosts::size() const {
   return lines_.size();
 }
 
+double RoundCosts::load_ms(size_t round) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return round < lines_.size() ? lines_[round].a0 : 0.0;
+}
+
 double RoundCosts::x_of(int context) const { return std::max(0, context - at_) / 1000.0; }
 
 // The line minimizing kPriorRounds (a - a0)^2 + kSlopeRounds (b - b0)^2 + the observations' kept squared errors, its

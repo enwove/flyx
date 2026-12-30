@@ -2745,6 +2745,22 @@ int main() {
     }
     check(unlike == 0 && lookups > 10 && lookups < 190,
           "  and so is each of 200 choices, " + std::to_string(lookups) + " of them lookup rounds");
+    std::FILE* trace = std::tmpfile();
+    check(trace != nullptr, "open diagnostics for the engine's prices");
+    if (trace) {
+      engine.reset(load, 64);
+      engine.observe(0, 64, 15.0);
+      b.trace_to(trace);
+      b.next(text, 0);
+      b.trace_to(nullptr);
+      std::rewind(trace);
+      char line[8192];
+      const auto event = std::fgets(line, sizeof(line), trace) ? nlohmann::json::parse(line) : nlohmann::json{};
+      std::fclose(trace);
+      check(event.contains("plans") && event["plans"][0]["load_ms"] == load[0] &&
+                event["plans"][0]["cost_ms"] == engine.cost(0, int(text.size())) && engine.cost(0, 64) > load[0],
+            "diagnostics distinguish the engine's initial price from its current estimate");
+    }
   }
 
   // An adaptive round whose time taught the engine's costs (costs_learned: a sequential drafter's, or a full-width

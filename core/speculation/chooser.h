@@ -500,6 +500,7 @@ class RoundChooser {
   // cost a batch what any other session's do: every round is priced at the engine's costs.
   class Priced final : public RoundCostModel {
    public:
+    double load_ms(size_t round) const override { return engine ? engine->load_ms(round) : (*load)[round]; }
     double cost(size_t round, int context) const override;
     // A drafter's chains within its device-side adaptive stopper's reach run inside the adaptive round graph and
     // teach the stopper their bucket costs online, so the controller need not force fixed-width wider_probe rounds

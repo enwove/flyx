@@ -163,13 +163,16 @@ class RoundCostModel {
  public:
   virtual ~RoundCostModel() = default;
   virtual double cost(size_t round, int context) const = 0;
+  // The initial price of this layout, for diagnostics even after the fit has changed.
+  virtual double load_ms(size_t round) const = 0;
   // Whether round i's cost has been read from rounds the sessions ran (false: still the load's start, which the
   // controller may probe: SpecController::preview).  A model that learns nothing has nothing to probe.
   virtual bool learned(size_t round) const = 0;
 };
 
 // Chooses the next round among plain decoding and every drafter's widths
-// by plan::FastestRound over the quotes, in order of decreasing expected tokens per millisecond at the context the round runs at.
+// by expected tokens per millisecond at the context the round runs at
+// (plan::FastestRound over the quotes, first in round order on ties).
 // A RoundCostModel prices the round there when reset() is given one.
 // Otherwise the controller uses the fixed load price.
 //   * plain decoding or a drafted round, by each drafter's per-position

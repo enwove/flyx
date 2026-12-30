@@ -57,6 +57,7 @@ class RoundCosts final : public RoundCostModel {
   // With learns disabled, observations never change the load prices.
   void reset(const std::vector<double>& base_ms, int at, const std::vector<int>* narrower = nullptr, bool learns = true);
   size_t size() const;
+  double load_ms(size_t round) const override;
   double cost(size_t round, int context) const override;
   // Whether a round has been read (its observations weigh at least one round's).  Costs that learn nothing have
   // nothing to probe (RoundCostModel::learned): true.
