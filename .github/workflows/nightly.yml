@@ -20,7 +20,7 @@ jobs:
     uses: ./.github/workflows/cuda-compile.yml
 
   windows-cpu:
-    name: Windows CPU, quick tier then the rest (cpu-windows)
+    name: Windows CPU build & tests (cpu-windows)
     runs-on: windows-latest
     timeout-minutes: 150
     defaults:
@@ -58,15 +58,7 @@ jobs:
             }
           }
 
-      - name: Digest of what the test fixtures are made from
-        id: fixtures
-        run: '"core=$(python tests/e2e/make_tiny.py --digest --group core)" | Out-File $env:GITHUB_OUTPUT -Append'
-
-      - name: Cache test fixtures
-        uses: actions/cache@v4
-        with:
-          path: ~/flyx-build-cpu/assets
-          key: fixtures-core-${{ runner.os }}-${{ steps.fixtures.outputs.core }}
+      - uses: ./.github/actions/cache-test-fixtures
 
       - name: Configure and build (cpu-windows preset)
         run: |
@@ -76,31 +68,21 @@ jobs:
           cmake --build --preset cpu-windows
           "== configure and build: $([int]$t.Elapsed.TotalSeconds)s"
 
-      - name: Quick tier (cpu-quick-windows)
+      # One run so CTest sets up each shared fixture once. The report carries the quick label.
+      - name: Run the CPU suite (cpu-windows)
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           New-Item -ItemType Directory -Force logs/ci | Out-Null
-          $t = [Diagnostics.Stopwatch]::StartNew()
-          ctest --preset cpu-quick-windows --output-junit "$PWD/logs/ci/ctest-quick.xml"
-          "== quick tier: $([int]$t.Elapsed.TotalSeconds)s"
-
-      # The tests of the cpu-windows preset the quick tier did not run.  By the tree, not the preset.
-      - name: The rest of the cpu-windows preset
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $t = [Diagnostics.Stopwatch]::StartNew()
-          ctest --test-dir "$env:USERPROFILE/flyx-build-cpu" -j 8 --output-on-failure -LE '^quick$' `
-            --output-junit "$PWD/logs/ci/ctest-rest.xml"
-          "== the rest: $([int]$t.Elapsed.TotalSeconds)s"
+          ctest --preset cpu-windows --output-junit "$PWD/logs/ci/ctest.xml"
 
       - name: Quick tier times (warnings only)
-        if: ${{ !cancelled() && hashFiles('logs/ci/ctest-quick.xml') != '' }}
-        run: python tools/check_test_tiers.py logs/ci/ctest-quick.xml --build "$env:USERPROFILE/flyx-build-cpu" --warn-only
+        if: ${{ !cancelled() && hashFiles('logs/ci/ctest.xml') != '' }}
+        run: python tools/check_test_tiers.py logs/ci/ctest.xml --build "$env:USERPROFILE/flyx-build-cpu" --warn-only
 
       - name: Upload test results (JUnit)
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: ctest-junit-windows-cpu-attempt-${{ github.run_attempt }}
-          path: logs/ci/ctest-*.xml
+          path: logs/ci/ctest.xml
           if-no-files-found: ignore

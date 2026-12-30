@@ -35,17 +35,6 @@ const auto kFp4Codes = [] {
   return codes;
 }();
 
-const auto kFullE4m3Signed = [] {
-  std::array<float, 256> table{};
-  for (int i = 0; i < 256; ++i) {
-    const int v = i & 127;
-    const float mag =
-        v == 127 ? 0.f : v < 8 ? std::ldexp(float(v), -9) : std::ldexp(float(8 + (v & 7)), (v >> 3) - 10);
-    table[size_t(i)] = (i & 128) && v != 127 ? -mag : mag;
-  }
-  return table;
-}();
-
 template <bool Nv>
 std::array<float, 256> make_fp4_scales() {
   std::array<float, 256> table{};
@@ -64,23 +53,8 @@ const auto kFp4ScalesMx = make_fp4_scales<false>();
 }  // namespace
 
 const float* cold_simd::fp4_codes() { return kFp4Codes.data(); }
-const float* cold_simd::e4m3_signed() { return kFullE4m3Signed.data(); }
 const float* cold_simd::fp4_scales_nv() { return kFp4ScalesNv.data(); }
 const float* cold_simd::fp4_scales_mx() { return kFp4ScalesMx.data(); }
-
-float nvfp4_split_f32_scalar(const uint8_t* codes, const uint8_t* scales, const float* x, int cols) {
-  float sum = 0.f;
-  for (int k = 0; k < cols; k += 16) {
-    const float scale = kFullE4m3Signed[scales[k / 16]];
-    const uint8_t* q = codes + k / 2;
-    for (int i = 0; i < 8; ++i) {
-      const uint8_t b = q[i];
-      sum = std::fma(kFp4Codes[b & 15] * scale, x[k + 2 * i], sum);
-      sum = std::fma(kFp4Codes[b >> 4] * scale, x[k + 2 * i + 1], sum);
-    }
-  }
-  return sum;
-}
 
 float iq_q8_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols) {
   flyx_tensor_view v{};
@@ -206,72 +180,41 @@ void prepare_cold_q8(const float* input, ColdQ8* out, int cols, CpuIsa limit) {
   round_groups(input, out, cols, limit);
 }
 
-QuantDot cold_q8_kernel(int dtype, CpuIsa max_isa, ExpertKernel* shared) {
+QuantDot cold_q8_kernel(int dtype, CpuIsa max_isa) {
 #ifdef FLYX_COLD_X86
   const ColdCpu& cpu = cold_cpu();
   if (cpu.avx2 && max_isa >= CpuIsa::avx2) {
     const cold_simd::QuantKernels k =
         cpu.vnni && max_isa >= CpuIsa::avx512 ? cold_simd::iq_avx512_vnni(dtype) : cold_simd::iq_avx2(dtype);
-    if (k.one && shared) *shared = k.shared;
     return k.one;
   }
 #endif
   (void)dtype;
   (void)max_isa;
-  (void)shared;
   return nullptr;
 }
 
-FloatDot cold_float_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* shared) {
+FloatDot cold_float_kernel(int dtype, int cols, CpuIsa max_isa) {
 #ifdef FLYX_COLD_X86
   const ColdCpu& cpu = cold_cpu();
   if (cpu.avx512 && max_isa >= CpuIsa::avx512 && cols % 64 == 0) {
     const cold_simd::FloatKernels k = cold_simd::float_avx512(dtype);
-    if (k.one) {
-      if (shared) *shared = k.shared;
-      return k.one;
-    }
+    if (k.one) return k.one;
   }
   if (cpu.avx2 && max_isa >= CpuIsa::avx2 && cols % 8 == 0) {
     const cold_simd::FloatKernels k = cold_simd::float_avx2(dtype);
-    if (k.one && shared) *shared = k.shared;
     return k.one;
   }
 #endif
   (void)dtype;
   (void)cols;
   (void)max_isa;
-  (void)shared;
   return nullptr;
-}
-float cold_dot_limited(int dtype, const uint8_t* row, const float* input, int cols, CpuIsa limit) {
-  const auto dot = cold_float_kernel(dtype, cols, limit);
-  return dot ? dot(row, input, cols) : cold_dot_scalar(dtype, row, input, cols);
 }
 
 namespace {
 
-// The NVFP4 split-plane float dots of the widest set up to limit: 1, 2, 4 and 8 rows; none (scalar) without one.
-cold_simd::SplitF32Kernels nvfp4_split_f32_kernels(CpuIsa limit) {
-#ifdef FLYX_COLD_X86
-  const ColdCpu& cpu = cold_cpu();
-  if (cpu.avx512 && limit >= CpuIsa::avx512) return cold_simd::nvfp4_split_f32_avx512();
-  if (cpu.avx2 && limit >= CpuIsa::avx2) return cold_simd::nvfp4_split_f32_avx2();
-#endif
-  (void)limit;
-  return {};
-}
-
-float nvfp4_split_f32_dot(const uint8_t* codes, const uint8_t* scales, const float* input, int cols, CpuIsa limit) {
-  if (const auto one = nvfp4_split_f32_kernels(limit).rows[0]) {
-    float sum = 0.f;
-    one(codes, scales, &input, cols, &sum);
-    return sum;
-  }
-  return nvfp4_split_f32_scalar(codes, scales, input, cols);
-}
-
-void interleave_iq_or_q8_row(int dtype, const uint8_t* codes, const uint8_t* scales, int cols, uint8_t* dst) {
+void interleave_iq_row(int dtype, const uint8_t* codes, const uint8_t* scales, int cols, uint8_t* dst) {
   const int align = cold_split_block_align(dtype);
   const size_t p_blk = cold_row_payload_bytes(dtype, align);
   const size_t s_blk = cold_row_scale_bytes(dtype, align);
@@ -281,33 +224,6 @@ void interleave_iq_or_q8_row(int dtype, const uint8_t* codes, const uint8_t* sca
     std::memcpy(dst + size_t(b) * blk_bytes, scales + size_t(b) * s_blk, s_blk);
     std::memcpy(dst + size_t(b) * blk_bytes + s_blk, codes + size_t(b) * p_blk, p_blk);
   }
-}
-
-bool project_nvfp4_f32(const uint8_t* payload, size_t payload_stride, const uint8_t* scales, size_t scale_stride, int c0,
-                       int c1, int cols, const float* const* in, const int* out_rows, int n_rows, float gain,
-                       float* out, size_t ld_out, CpuIsa limit) {
-  const cold_simd::SplitF32Kernels k = nvfp4_split_f32_kernels(limit);
-  const int strip = n_rows > 8 ? cold_simd::l2_strip_rows(payload_stride + scale_stride) : c1 - c0;
-  for (int j0 = c0; j0 < c1; j0 += strip) {
-    const int j1 = std::min(c1, j0 + strip);
-    for (int r = 0; r < n_rows;) {
-      const int left = n_rows - r;
-      const int n = k.rows[3] ? (left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1) : 1;
-      const cold_simd::SplitF32 fn = k.rows[n == 8 ? 3 : n == 4 ? 2 : n == 2 ? 1 : 0];
-      for (int c = j0; c < j1; ++c) {
-        const uint8_t* c_ptr = payload + size_t(c) * payload_stride;
-        const uint8_t* s_ptr = scales + size_t(c) * scale_stride;
-        float sums[8];
-        if (fn)
-          fn(c_ptr, s_ptr, in + r, cols, sums);
-        else
-          sums[0] = nvfp4_split_f32_scalar(c_ptr, s_ptr, in[r], cols);
-        for (int i = 0; i < n; ++i) out[size_t(out_rows[r + i]) * ld_out + size_t(c)] = gain * sums[i];
-      }
-      r += n;
-    }
-  }
-  return true;
 }
 
 bool project_iq_or_q4k(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
@@ -349,7 +265,7 @@ bool project_iq_or_q4k(int dtype, const uint8_t* payload, size_t payload_stride,
       const uint8_t* p_col = payload + size_t(c) * payload_stride;
       const uint8_t* row_ptr = p_col;
       if (!q4k) {
-        interleave_iq_or_q8_row(dtype, p_col, scales + size_t(c) * scale_stride, cols, scratch);
+        interleave_iq_row(dtype, p_col, scales + size_t(c) * scale_stride, cols, scratch);
         row_ptr = scratch;
       }
       float sums[8];
@@ -382,12 +298,7 @@ bool cold_split_project(int dtype, const uint8_t* payload, size_t payload_stride
   if (!cold_split_dot_type(dtype) || cols <= 0 || cols % cold_split_block_align(dtype) != 0) return false;
   if (dtype == kColdBf16Rows) return false;  // cold_bf16_project's, whose inputs are packed
   if (n_rows <= 0 || c1 <= c0) return true;
-  if (dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4) {
-    if (!f32_in) return false;
-    return project_nvfp4_f32(payload, payload_stride, scales, scale_stride, c0, c1, cols, f32_in, out_rows, n_rows,
-                             gain, out, ld_out, limit);
-  }
-  if (dtype == FLYX_DT_GGML_Q8_0) {
+  if (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4) {
     if (q8_in)
       return cold_split_q8_project(dtype, payload, payload_stride, scales, scale_stride, c0, c1, cols, q8_in, out_rows,
                                    n_rows, gain, out, ld_out, limit);
@@ -395,18 +306,5 @@ bool cold_split_project(int dtype, const uint8_t* payload, size_t payload_stride
   }
   return project_iq_or_q4k(dtype, payload, payload_stride, scales, scale_stride, c0, c1, cols, q8_in, f32_in, out_rows,
                            n_rows, gain, out, ld_out, scratch, limit);
-}
-
-// The hybrid workers' fast float-input dot over split planes (payload codes, then scales) for all 9 fast hybrid
-// dtypes in fixed ascending K order; returns 0.f on unsupported dtypes or unaligned column counts.
-float cold_split_f32_dot(int dtype, const uint8_t* codes, const uint8_t* scales, const float* input, int cols,
-                    uint8_t* scratch, CpuIsa limit) {
-  if (!cold_split_dot_type(dtype) || cols <= 0 || cols % cold_split_block_align(dtype) != 0) return 0.f;
-  if (dtype == kColdBf16Rows) return 0.f;
-  if (dtype == FLYX_DT_NVFP4 || dtype == FLYX_DT_GGML_NVFP4)
-    return nvfp4_split_f32_dot(codes, scales, input, cols, limit);
-  if (dtype == FLYX_DT_GGML_Q4_K) return cold_dot_limited(dtype, codes, input, cols, limit);
-  interleave_iq_or_q8_row(dtype, codes, scales, cols, scratch);
-  return cold_dot_limited(dtype, scratch, input, cols, limit);
 }
 }  // namespace flyx::cuda

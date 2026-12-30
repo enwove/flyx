@@ -288,7 +288,8 @@ void test_op_sizing_formulas() {
   // MoE NVFP4 W4A4 vs Q8 MMQ staging at 32768 rows (Inkling-2-Mini dims)
   const uint64_t nvfp4_stage = op_sizing::moe_stage_bytes(32768, 2304, 8, 1152, true, FLYX_DT_GGML_NVFP4, false);
   const uint64_t q8_stage = op_sizing::moe_stage_bytes(32768, 2304, 8, 1152, true, FLYX_DT_GGML_Q8_0, false);
-  check(nvfp4_stage == op_sizing::moe_a4_stage_bytes(32768 * 8, 1152), "NVFP4 MoE stage matches moe_a4_bytes (325 MiB)");
+  check(nvfp4_stage == op_sizing::moe_a4_stage_bytes(32768 * 8, 1152),
+        "NVFP4 MoE stage matches moe_a4_fast_bytes (325 MiB)");
   check(q8_stage > nvfp4_stage && q8_stage == op_sizing::moe_q8_stage_bytes(32768ull * 8 * 1152),
         "Q8_0 MoE stage matches moe_q8_stage_bytes (396 MiB)");
 

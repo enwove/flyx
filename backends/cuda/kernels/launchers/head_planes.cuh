@@ -17,9 +17,8 @@ namespace flyx::cuda {
 constexpr int kHeadPlanesMostK = 16384;
 bool head_planes_fit(int dtype, int K);
 // Host: `rows` rows of `units` groups of Q8_0 codes as blocks_pack lays them out (32 bytes a group) into the planes, in
-// place; and back.
+// place.
 void head_planes_pack(uint8_t* payload, size_t rows, int units);
-void head_planes_unpack(uint8_t* payload, size_t rows, int units);
 
 // gemm_blocks_staged, embed_blocks and dots_blocks on a head held as planes: the bits they give on its codes as
 // blocks_pack lays them out.  The rows staged in 8 bits as a round's (1..FLYX_MAX_WIDE_ROWS rows, or a pass's rows

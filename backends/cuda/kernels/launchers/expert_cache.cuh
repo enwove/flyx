@@ -40,7 +40,6 @@ struct ExpertCacheTables {
   uint32_t* slot_used = nullptr;        // [experts]: the tick of the last plan that routed to slot s
   uint8_t** slot_base = nullptr;        // [experts]: slot s's device address
   int32_t* expert_slot = nullptr;       // [experts]: expert e's slot, kExpertCacheHost or kExpertCachePinned
-  uint32_t* expert_bonus = nullptr;     // [experts]: ticks an expert's last use counts later by (its prior)
   int32_t* copies = nullptr;            // the last plan's copies, and the list of them [experts]
   ExpertCacheCopy* copy = nullptr;
   const uint8_t** bases = nullptr;      // [experts]: the layer's base table, what its GEMMs read (ExpertGroupTable)
@@ -51,7 +50,7 @@ struct ExpertCacheTables {
 };
 
 // Gives every expert of `ids` [pairs] that lies in host memory a slot: the slots whose expert was routed to longest ago
-// (slot_used + expert_bonus, the lower slot on a tie), never one this plan's own ids need.  Rewrites bases, resident
+// (slot_used, the lower slot on a tie), never one this plan's own ids need.  Rewrites bases, resident
 // and the slot tables, and lists the copies expert_cache_fill makes.  An expert past the slots stays in host memory,
 // where its base goes on pointing: the GEMMs read the same bytes either way.
 void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st);

@@ -1217,7 +1217,7 @@ void test_head_screen() {
   LW.opt = &at_once;
   cudaStream_t cst;
   CK(cudaStreamCreateWithFlags(&cst, cudaStreamNonBlocking));
-  {  // the planes: head_planes_pack's words as the layout says, and back
+  {  // the planes: head_planes_pack's words as the layout says
     const int units = 5, rows = 3;
     std::vector<uint8_t> codes(size_t(rows) * units * 32);
     for (auto& c : codes) c = uint8_t(rng());
@@ -1238,9 +1238,7 @@ void test_head_screen() {
                                 : ((high(3 * q) & 3) | (high(3 * q + 1) & 3) << 2 | (high(3 * q + 2) & 3) << 4);
           ok = ok && (int8_t(uint8_t(top << 2)) >> 2) == (c >> 2) && low == (c & 3);
         }
-    head_planes_unpack(planes.data(), rows, units);
-    ok = ok && planes == codes;
-    std::printf("  %-4s %-60s\n", ok ? "ok" : "FAIL", "planes: every code's top six and low two bits, and back");
+    std::printf("  %-4s %-60s\n", ok ? "ok" : "FAIL", "planes: every code's top six and low two bits");
     g_fail += !ok;
     const bool fit = head_planes_fit(FLYX_DT_GGML_Q8_0, 32) && head_planes_fit(FLYX_DT_GGML_Q8_0, kHeadPlanesMostK) &&
                      !head_planes_fit(FLYX_DT_GGML_Q8_0, kHeadPlanesMostK + 32) &&

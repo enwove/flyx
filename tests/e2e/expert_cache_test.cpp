@@ -460,8 +460,6 @@ void model_cases(const Model& m, const char* only) {
                                    {"fusion=0", Case::kCache, true},
                                    {"pdl=1", Case::kCache},
                                    {"pdl=0", Case::kCache},
-                                   {"expert_cache_static=34", Case::kCache},  // one or two of them never replaced
-                                   {"expert_cache_prior=4", Case::kCache},
                                    {"expert_cache_mb=0", Case::kNone},
                                    // Rounds no table kernel takes: each expert at its own address, a slot's through
                                    // its host copy (the slot may hold another by then).
@@ -500,8 +498,7 @@ void model_cases(const Model& m, const char* only) {
     check(same_replies(got, want), what + ": the replies of every expert on the device");
     if (c.options.empty()) graphed(m, what);
     if (c.layers == Case::kCache)
-      check(s.layers > 0 && s.fills > 0 && s.hits > 0 && s.route_reads > 0 &&
-                (s.pinned > 0) == (c.options == "expert_cache_static=34"),
+      check(s.layers > 0 && s.fills > 0 && s.hits > 0 && s.route_reads > 0 && s.pinned == 0,
             what + ": rounds replaced experts (" + counted(s) + ")");
     else if (c.layers == Case::kNone)
       check(s.layers == 0 && s.fills == 0 && s.route_reads == 0,

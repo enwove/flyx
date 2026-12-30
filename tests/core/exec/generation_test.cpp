@@ -411,7 +411,7 @@ void test_round_costs_learned(const char* model, const flyx_backend_api* cpu) {
   // Start below the duration of a cpu_ref round so every timed sample changes the price deterministically.
   for (RoundCosts* costs : {engine.lookup_costs(), engine.round_costs()}) {
     if (!costs) { check(false, "missing learned cost table"); return; }
-    costs->reset(std::vector<double>(costs->size(), 0.001), nullptr, 0);
+    costs->reset(std::vector<double>(costs->size(), 0.001), 0);
   }
   const std::vector<double> lookup_before = costs_of(engine.lookup_costs()), before = costs_of(engine.round_costs());
   GenerateResult res;

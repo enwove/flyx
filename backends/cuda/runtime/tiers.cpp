@@ -569,14 +569,13 @@ void flyx_seq::pool_finish() {
       whole = std::max(whole, copy_chunk_span(b, int(strata_positions(cap))));
     }
   copy_stage_off = copy_bytes;
-  // copy_calendar: the ring's bytes as one ring of positions (copy_calendar.h), as many chunks in flight as they hold.
+  // The ring's bytes as one ring of positions (copy_calendar.h), as many chunks in flight as they hold.
   // Staged ahead, it takes more bytes where the pool's memory holds them anyway (the stagings it overlays), up to a
   // copy at the full context and two chunks more: a whole copy landed before its attention while the one before it
-  // still holds its last chunk. The pool's own bytes stay those of the buffers it was sized with.
-  calendar = m && m->opt.copy_calendar && copy_ring > 0 && copy_chunk_bytes > 0;
-  if (calendar) {
+  // still holds its last chunk. The pool's own bytes stay those of the copy_ring chunks it was sized with.
+  if (copy_ring > 0) {
     // Heterogeneous KV layers can take max(q_group) from one layer and max(nkv) from another;
-    // size a single ring buffer to hold at least copy_chunk_positions in the shared calendar layout.
+    // size a chunk to hold at least copy_chunk_positions in the shared calendar layout.
     copy_chunk_bytes =
         std::max(copy_chunk_bytes, flyx::cuda::calendar::layout(copy_chunk_positions, code_group, grid).bytes);
     whole = std::max(whole, flyx::cuda::calendar::layout(int(strata_positions(cap)), code_group, grid).bytes);
@@ -589,17 +588,6 @@ void flyx_seq::pool_finish() {
     ring_layout = flyx::cuda::calendar::fit(ring_bytes, code_group, grid);
     copy_bytes += ring_bytes;
   }
-  // A ring of chunks staged ahead takes more buffers where the pool's memory holds them anyway (the stagings it
-  // overlays), up to a copy's chunks and two layers' first ones more, all of a layer then copied while the layers
-  // before it run.
-  if (!calendar && m && copy_chunks_cap > 1 && copy_ring > 1 && copy_chunk_bytes > 0) {
-    const size_t owned = pool_owned(copy_bytes + size_t(copy_ring) * copy_chunk_bytes, staging_bytes, v.gran);
-    const int most = copy_chunks_cap + 2 * m->opt.strata_copy_slots;
-    int depth = copy_ring;
-    while (depth < most && copy_bytes + size_t(depth + 1) * copy_chunk_bytes <= owned) ++depth;
-    copy_ring = depth;
-  }
-  if (!calendar) copy_bytes += size_t(copy_ring) * copy_chunk_bytes;
   owned_pool_bytes = pool_owned(copy_bytes, staging_bytes, v.gran);
   pool_bytes = owned_pool_bytes;
   // Resident copies reaching into [staged_from, pool_bytes) (the K/V stagings) keep a host home so they can park there
@@ -669,9 +657,9 @@ void flyx_seq::pool_finish() {
       b.vq_dev = reinterpret_cast<uint32_t*>(pool_va + b.copy_off + b.q_span());
       if (!b.kq_host) b.kq = b.kq_dev, b.vq = b.vq_dev;  // never reached by the stagings: always there
     }
-  // copy_calendar's pieces: what the lane moves in copy_dma_us, at the rate a copy from a home in host memory to the
+  // The lane's pieces: what it moves in copy_dma_us, at the rate a copy from a home in host memory to the
   // ring measures (once for the model: the first session's).
-  if (calendar && m->opt.copy_dma_us > 0) {
+  if (copy_ring > 0 && m->opt.copy_dma_us > 0) {
     auto* bm = const_cast<flyx_bmodel*>(m);
     double rate = bm->lane_rate.load();
     if (!(rate > 0)) {
@@ -738,10 +726,11 @@ void flyx_seq::copy_home(bool dev) {
 
 void flyx_seq::create_stage_lane() {
   if (dry || staging.empty() || stage_lane.stream()) return;
-  // A staging's, then a ring buffer's; copy_calendar: an item of a pass's order each, as many as a round's (every
-  // staging, every chunk of every copy in host memory) and a prefill's windows (each cache's, over its cap) take.
+  // A pair a staging and a chunk of the ring; with copies in host memory a pair an item of a pass's order, as many
+  // as a round's (every staging, every chunk of every copy in host memory) and a prefill's windows (each cache's,
+  // over its cap) take.
   size_t events = staging.size() + size_t(copy_ring);
-  if (calendar) {
+  if (copy_ring > 0) {
     for (const flyx::cuda::KvBuf& b : kv) {
       if (b.copy_hosted) events += size_t(flyx::cuda::kStrataMaxChunks);
       // A prefill's windows of the cache (windows(): stagings of whole kFlashWindowAlign positions, past them none)
@@ -800,49 +789,49 @@ void stage_view(const KvBuf& b, int position, cudaStream_t st) {
 void flyx_seq::stage_begin(std::vector<StageItem> order, cudaStream_t s) {
   stage_lane.idle();
   if (!m->opt.kernels.stage_ahead || order.empty() || !stage_lane.stream()) return;
-  // copy_calendar: the chunks' places in the ring, first-in first-out in read order (copy_calendar.h).
+  // The chunks' places in the ring, first-in first-out in read order (copy_calendar.h).
   std::vector<flyx::cuda::calendar::Chunk> chunks;  // whole tiles: the scan reads codes so
-  if (calendar)
-    for (const StageItem& x : order)
-      if (x.copy) {
-        const int lo = copy_plan.lo[x.chunk], hi = copy_plan.hi[x.chunk];
-        chunks.push_back({x.kv, lo, hi > lo ? (hi + 31) / 32 * 32 : lo});
-        if (chunks.back().hi - lo > ring_layout.positions)
-          throw std::logic_error("cuda: a copy's chunk past the copy ring");
-      }
+  for (const StageItem& x : order)
+    if (x.copy) {
+      const int lo = copy_plan.lo[x.chunk], hi = copy_plan.hi[x.chunk];
+      chunks.push_back({x.kv, lo, hi > lo ? (hi + 31) / 32 * 32 : lo});
+      if (chunks.back().hi - lo > ring_layout.positions)
+        throw std::logic_error("cuda: a copy's chunk past the copy ring");
+    }
   const std::vector<flyx::cuda::calendar::Place> places = flyx::cuda::calendar::place(chunks, ring_layout.positions);
+  const bool ringed = copy_ring > 0;  // the session has copies in host memory
   std::vector<flyx::cuda::StageLane::Item> items;
   items.reserve(order.size());
   size_t chunk = 0;
   for (StageItem& x : order) {
-    const size_t at = stage_index(x);
-    if (calendar && x.copy) {
+    if (x.copy) {
       x.at = int(places[chunk].at);
       x.dma_lo = int(places[chunk].from);
       items.push_back({items.size(), flyx::cuda::calendar::use_of(chunks[chunk], places[chunk])});
       ++chunk;
     } else {
-      items.push_back({calendar ? items.size() : at, flyx::cuda::calendar::staging_use(int(at))});
+      const size_t at = stage_index(x);
+      items.push_back({ringed ? items.size() : at, flyx::cuda::calendar::staging_use(int(at))});
     }
   }
   stage_order = std::move(order);
-  // The ring's lane keeps to read order; without it every staging's first copy starts at once.
-  stage_lane.begin(s, items, /*read_order=*/calendar, [this](size_t i) { stage_ahead(stage_order[i]); });
+  // The ring's lane keeps to read order; without a ring every staging's first copy starts at once.
+  stage_lane.begin(s, items, /*read_order=*/ringed, [this](size_t i) { stage_ahead(stage_order[i]); });
 }
 
 void flyx_seq::stage_ahead(const StageItem& x) {
   const cudaStream_t on = stage_lane.stream();
   const KvBuf& b = kv[size_t(x.kv)];
   const int blocks = m->opt.kernels.stage_blocks;
-  if (x.copy) {  // a chunk of a copy in host memory to its ring buffer (copy_calendar: its place in the ring)
+  if (x.copy) {  // a chunk of a copy in host memory to its place in the ring
     const int lo = copy_plan.lo[x.chunk], hi = copy_plan.hi[x.chunk];
     if (hi <= lo) return;
-    const StrataChunks::View to = calendar ? ring_view(b, x.at, lo) : copy_view(b, x.slot, lo);
-    // copy_calendar: from dma_lo, the chunk before (whose positions this one continues in the ring) having copied
+    const StrataChunks::View to = ring_view(b, x.at, lo);
+    // From dma_lo, the chunk before (whose positions this one continues in the ring) having copied
     // those before it; the grids, too, to the last tile's end, so the next chunk's start at a whole tile has them.
-    const int own = calendar ? x.dma_lo : lo, tiles = (hi + 31) / 32 * 32;
+    const int own = x.dma_lo, tiles = (hi + 31) / 32 * 32;
     if (x.from > 0) {  // by DMA: its codes (whole tiles) and grids written before the round graph's prefix
-      const int codes_end = std::min(tiles, x.from), grids_end = std::min(calendar ? tiles : hi, x.from);
+      const int codes_end = std::min(tiles, x.from), grids_end = std::min(tiles, x.from);
       if (codes_end > own) {
         const size_t at = size_t(own / 16) * b.q_group, n = size_t((codes_end - own) / 16) * b.q_group;
         lane_copy(reinterpret_cast<uint8_t*>(to.kq) + at, reinterpret_cast<const uint8_t*>(b.kq) + at, n,
@@ -856,7 +845,7 @@ void flyx_seq::stage_ahead(const StageItem& x) {
         lane_copy(to.vqs + at, b.vqs + at, n, cudaMemcpyHostToDevice, on);
       }
     } else if (hi > own) {  // by the stage kernel: those written before the pass
-      b.copy_stage(to, own, calendar ? tiles : hi, P, 0, kStageBefore, blocks, on);
+      b.copy_stage(to, own, tiles, P, 0, kStageBefore, blocks, on);
     }
   } else if (x.parity >= 0) {
     // Prefill starts with an idle sequence: this whole historical window is already written.
@@ -1054,7 +1043,7 @@ flyx_seq::CopyPlan flyx_seq::plan_copy_chunks(int cap, int splits, int positions
     p.split[n] = splits;
     if (fits) return p;
   }
-  throw std::logic_error("cuda: a copy's chunks past the copy ring's buffers (" + std::to_string(positions) +
+  throw std::logic_error("cuda: a copy's chunks past the copy ring (" + std::to_string(positions) +
                          " positions, anchor " + std::to_string(anchor) + ")");
 }
 
@@ -1157,7 +1146,6 @@ bool flyx::cuda::copy_ring_buys(size_t positions_bytes, size_t whole_more, size_
 }
 
 void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
-  const int splits = strata_scan_splits(kRoundSplits, m->opt.kernels.strata_mma);
   int hosted = 0, copies = 0;
   size_t copy_bytes = 0, positions_bytes = 0;  // a copy's on the device; the layout's positions' on the device
   for (const KvBuf& b : s->kv) {
@@ -1182,17 +1170,17 @@ void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
   // wide_strip); of more, every 16 rows would copy every chunk again, its whole copy over the bus each time.
   const int asked = m->opt.strata_copy_chunks;
   if (m->wide_round || asked == 1) return whole();
-  const int chunks = std::min(asked > 0 ? asked : kCopyChunksAuto, splits);
-  s->copy_chunk_positions = copy_chunk_positions(s->cap, splits, chunks);
+  const int chunks = std::min(asked > 0 ? asked : kCopyChunksAuto, kRoundSplits);
+  s->copy_chunk_positions = copy_chunk_positions(s->cap, kRoundSplits, chunks);
   if (s->copy_chunk_positions >= strata_positions(s->cap)) return whole();
-  // Twice as many chunks of a layer as whole copies' buffers (pool_finish adds more where the pool holds them anyway);
+  // Twice as many chunks of a layer as whole copies (pool_finish takes more bytes where the pool holds them anyway);
   // without stage_ahead one, the attention's stream copying each chunk itself.
   s->copy_chunks_cap = chunks;
   s->copy_ring = m->opt.kernels.stage_ahead ? 2 * slots : 1;
   if (asked > 0) return;
   // strata_copy_chunks=0: the ring only where it is what keeps copies on the GPU (copy_ring_buys), whole copies,
-  // whose DMA overlaps the layers between them, elsewhere.  The bytes whole copies' buffers take past the ring's, as
-  // the pool takes them (the stagings and the prefill slab it overlays first).
+  // whose DMA overlaps the layers between them, elsewhere.  The bytes a ring of whole copies takes past one of chunks,
+  // as the pool takes them (the stagings and the prefill slab it overlays first).
   size_t whole_span = 0, chunk_span = 0;
   for (const KvBuf& b : s->kv)
     if (b.copy_hosted) {
@@ -1201,8 +1189,8 @@ void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
     }
   const int whole_ring = m->opt.kernels.stage_ahead ? std::max(1, std::min(slots, hosted)) : 1;
   const size_t gran = vmm::caps().gran;
-  auto owned = [&](int buffers, size_t span) {
-    return pool_owned(s->copy_bytes + size_t(buffers) * span, s->staging_bytes, gran);
+  auto owned = [&](int chunks_held, size_t span) {
+    return pool_owned(s->copy_bytes + size_t(chunks_held) * span, s->staging_bytes, gran);
   };
   const size_t ring = owned(s->copy_ring, chunk_span), all = owned(whole_ring, whole_span);
   const size_t whole_more = all > ring ? all - ring : 0;
@@ -1217,18 +1205,17 @@ void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
 
 void flyx_seq::plan_copies(int anchor) {
   if (copy_ring <= 0) return;
-  // copy_calendar with copy_lead=N: chunks of up to the ring's Nth (never more chunks than a fixed buffer's: the
-  // graphs' price, graph_keep, counts copy_chunks_cap of them at most).
+  // copy_lead=N: chunks of up to the ring's Nth (never more chunks than copy_chunk_positions makes: the graphs'
+  // price, graph_keep, counts copy_chunks_cap of them at most).
   int positions = copy_chunk_positions;
-  if (calendar && m->opt.copy_lead > 0) {
+  if (m->opt.copy_lead > 0) {
     const long long part = (long long)ring_layout.positions / m->opt.copy_lead / 32 * 32;
     positions = int(std::max<long long>(positions, std::min<long long>(part, strata_positions(cap))));
   }
-  copy_plan = plan_copy_chunks(cap, strata_scan_splits(flyx::cuda::kRoundSplits, m->opt.kernels.strata_mma),
-                               positions, anchor);
+  copy_plan = plan_copy_chunks(cap, flyx::cuda::kRoundSplits, positions, anchor);
 }
 
-// copy_calendar: a chunk at ring position `at` of the four sub-rings (calendar::Layout), addressed by position as the
+// A chunk at ring position `at` of the four sub-rings (calendar::Layout), addressed by position as the
 // home is: position `first` (a multiple of 32) at `at`.  Strides are the most of the copies in host memory, so ring
 // positions map to disjoint bytes whatever a copy's own.
 StrataChunks::View flyx_seq::ring_view(const KvBuf& kb, int at, int first) const {
@@ -1245,32 +1232,17 @@ StrataChunks::View flyx_seq::ring_view(const KvBuf& kb, int at, int first) const
 }
 
 void flyx_seq::lane_copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t s) const {
-  const size_t piece = calendar ? flyx::cuda::calendar::piece(bytes, lane_piece) : bytes;
+  const size_t piece = flyx::cuda::calendar::piece(bytes, lane_piece);
   for (size_t at = 0; at < bytes; at += piece)
     CK(cudaMemcpyAsync(static_cast<uint8_t*>(dst) + at, static_cast<const uint8_t*>(src) + at,
                        std::min(piece, bytes - at), kind, s));
 }
 
-// Addressed by position as the home is: position `first` (a multiple of 32) at the buffer's start.
-StrataChunks::View flyx_seq::copy_view(const KvBuf& kb, int slot, int first) const {
-  uint8_t* at = copy_ring_at(slot);
-  const size_t codes = round_up(size_t(copy_chunk_positions / 16) * kb.q_group, 256);
-  const size_t grids = round_up(size_t(copy_chunk_positions) * size_t(kb.nkv) * sizeof(__half2), 256);
-  const size_t code_off = size_t(first / 16) * kb.q_group, grid_off = size_t(first) * size_t(kb.nkv) * sizeof(__half2);
-  auto back = [](uint8_t* p, size_t off) { return reinterpret_cast<uintptr_t>(p) - off; };
-  StrataChunks::View v;
-  v.kq = reinterpret_cast<uint32_t*>(back(at, code_off));
-  v.vq = reinterpret_cast<uint32_t*>(back(at + codes, code_off));
-  v.kqs = reinterpret_cast<__half2*>(back(at + 2 * codes, grid_off));
-  v.vqs = reinterpret_cast<__half2*>(back(at + 2 * codes + grids, grid_off));
-  return v;
-}
-
-// A copy in host memory a chunk of the scan's splits at a time (StrataChunks): the chunks' views in their ring buffers
-// (the stage order's next items' when the pass staged them ahead, else the ring in turn), and before each chunk's scan
-// its copy waited for and the positions written since copied on the attention's stream: from the round graph's prefix
-// after a DMA (kStageAll), the pass's rows after the stage kernel (kStagePass), or all of them (no stage_begin: a
-// batch's pass, a wide round's 16 rows at a time; kStageAll).
+// A copy in host memory a chunk of the scan's splits at a time (StrataChunks): the chunks' views at their places in
+// the ring (the stage order's next items' when the pass staged them ahead, else placed from the ring's start), and
+// before each chunk's scan its copy waited for and the positions written since copied on the attention's stream: from
+// the round graph's prefix after a DMA (kStageAll), the pass's rows after the stage kernel (kStagePass), or all of them
+// (no stage_begin: a batch's pass, a wide round's 16 rows at a time; kStageAll).
 void flyx_seq::copy_chunks(const KvBuf& kb, const DevParams* Pr, int rows, cudaStream_t st, StrataChunks* out) {
   const CopyPlan& cp = copy_plan;
   if (cp.anchor < 0 || cp.n <= 0 || copy_ring <= 0)
@@ -1280,10 +1252,10 @@ void flyx_seq::copy_chunks(const KvBuf& kb, const DevParams* Pr, int rows, cudaS
   const bool staged = stage_lane.reading() && stage_order[next].copy && stage_order[next].kv == idx;
   out->n = cp.n;
   for (int c = 0; c <= cp.n; ++c) out->split[c] = cp.split[c];
-  // copy_calendar, not staged (the attention's stream copies each chunk, in turn): first-in first-out from the
+  // Not staged (the attention's stream copies each chunk, in turn): first-in first-out from the
   // ring's start, the stream's order keeping a place's reader before its next writer.
   std::vector<flyx::cuda::calendar::Place> own;
-  if (calendar && !staged) {
+  if (!staged) {
     std::vector<flyx::cuda::calendar::Chunk> chunks;
     for (int c = 0; c < cp.n; ++c) {
       chunks.push_back({c, cp.lo[c], cp.hi[c] > cp.lo[c] ? (cp.hi[c] + 31) / 32 * 32 : cp.lo[c]});
@@ -1293,15 +1265,16 @@ void flyx_seq::copy_chunks(const KvBuf& kb, const DevParams* Pr, int rows, cudaS
     own = flyx::cuda::calendar::place(chunks, ring_layout.positions);
   }
   for (int c = 0; c < cp.n; ++c) {
-    int slot = c % copy_ring, place = calendar && !staged ? int(own[size_t(c)].at) : -1;
+    int place = 0;
     if (staged) {
       const StageItem& x = stage_order.at(next + size_t(c));
       if (!x.copy || x.kv != idx || x.chunk != c)
         throw std::logic_error("cuda: a copy's chunks out of the order they were staged in");
-      slot = x.slot;
       place = x.at;
+    } else {
+      place = int(own[size_t(c)].at);
     }
-    out->view[c] = calendar ? ring_view(kb, place, cp.lo[c]) : copy_view(kb, slot, cp.lo[c]);
+    out->view[c] = ring_view(kb, place, cp.lo[c]);
     out->lo[c] = cp.hi[c] > cp.lo[c] ? cp.lo[c] : INT_MAX;  // an empty chunk holds nothing a pair could read
   }
   out->before = [this, &kb, Pr, rows, st, staged, out](int c) {
@@ -1316,7 +1289,7 @@ void flyx_seq::copy_chunks(const KvBuf& kb, const DevParams* Pr, int rows, cudaS
       kb.copy_stage(out->view[c], lo, hi, Pr, rows, kStagePass, kStageBlocksAll, st);
   };
   out->after = [this, &kb, st, staged](int) {
-    if (staged) stage_after(kb, st);  // its buffer free: the next chunk staged in it starts
+    if (staged) stage_after(kb, st);  // its positions free: the chunks waiting for them start
   };
 }
 
@@ -1464,7 +1437,6 @@ void flyx_seq::qsa_stage_copy(size_t item) {
   to.k = static_cast<uint8_t*>(dst.k), to.v = static_cast<uint8_t*>(dst.v), to.ks = dst.ks, to.vs = dst.vs;
   to.row = c.row, to.nkv = c.nkv, to.origin = c.sink;
   qsa_staged_bytes += copy_rows(to, paged::qsa_exact_home(c), c.sink, position, cudaMemcpyHostToDevice, on);
-  if (c.host_store) qsa_stage_round(c, dst, b.ref(), c.sink, position, false, on);
   ++qsa_staged_passes;
 }
 
@@ -1512,8 +1484,7 @@ void flyx_seq::qsa_resync(int committed, int pos, int reload) {
                                           lanes);
       };
       reload_rows(std::min(reload, c.sink), std::min(c.sink, pos));
-      const int reload_w = std::max(c.ring_window(1), c.exact_window);
-      reload_rows(std::max(c.sink, pos - reload_w), pos);  // the window the next pass reads
+      reload_rows(std::max(c.sink, pos - c.ring_window(1)), pos);  // the window the next pass reads
     }
   }
 }
