@@ -1183,6 +1183,7 @@ struct DecodeHome {
   ReplyObjective objective = {};         // the reply's
   bool first_output_shown = true;        // its first output is shown
   int given = 0;                         // the tokens it has given
+  std::optional<RuntimeStateSnapshot::GraphRoom> graph_room;  // graph reservations at this decode home
 };
 // Decode layouts taken (UnifiedPlanner::take_decode_layouts), with what the load's lines print of them.
 struct LayoutsTaken {
@@ -1204,7 +1205,7 @@ struct LayoutsTaken {
 struct DecodeHomeChoice {
   DecodeWeighing weighing;                   // what was measured (no tokens: nothing weighed)
   std::optional<LayoutChoice> sessions;      // the layouts for two counts of sessions, where both were solved
-  std::optional<LayoutsTaken> taken;         // the layouts prepared for the sessions moved to
+  std::optional<LayoutsTaken> taken;         // layouts prepared anew for a change in sessions or available graph room
   std::optional<LayoutChoice> drafters;      // the prepared layouts, where there are two or more
   std::optional<LayoutRoundPrices> install;  // a move: the entered layout's prices, the chooser's from now on
   // A move pays more once the reply's first output is shown: nothing is entered, and what was measured waits to be

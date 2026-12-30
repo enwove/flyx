@@ -174,11 +174,12 @@ std::string Engine::workload_text() const {
 
 plan::MoveTiming Engine::weigh_decode_layouts(plan::DecodeHome home) {
   home.rounds = [this] { return layout_rounds(); };
+  home.graph_room = graph_room_state(ledger_.reservations("session"));
   home.prices_at = prices_.at;
   home.cache_layers = plan_allocator_.expert_cache_live_layers();
   const plan::DecodeHomeChoice c = unified_planner_.weigh_decode_layouts(home);
   if (opt_.verbose) log_decode_home(c);
-  if (c.taken) bump_decode_state_epoch();  // the layouts are solved for another count of sessions
+  if (c.taken) bump_decode_state_epoch();
   if (c.install) install_round_prices(*c.install);
   return c.timing();
 }

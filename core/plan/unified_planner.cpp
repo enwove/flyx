@@ -2468,6 +2468,27 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
     choices_.recent = w.recent;
     choices_.recent_time = recent_time;
   };
+  // Captured graphs can permanently take back space that the load lent to weights. The placement,
+  // its round prices and even the cost of returning to it are then obsolete. Solve the set again
+  // before comparing layouts, keeping the workload but not timings of the displaced weights.
+  if (home.graph_room && std::any_of(choices_.prepared.begin(), choices_.prepared.end(), [&](const auto& l) {
+        return l.graphs.borrowed > home.graph_room->lent(l.graphs.captures);
+      })) {
+    PlanRequest live = home.request();
+    decode_round().stamp(&live);
+    const int64_t post_ctx = live.work.post_ctx();
+    UnifiedPlan from = solve_decode_layout(live, post_ctx);
+    if (from.ok && from.manifest) {
+      const LayoutRounds& r = rounds();
+      auto fresh = prepare_decode_layouts(live, post_ctx, std::move(from), choices_.workload, r, home.prices_at,
+                                          &home.cache_layers);
+      for (auto& layout : fresh) layout.plan = {};
+      c.taken = take_decode_layouts(std::move(fresh), r, decode_solve_ms_);
+      c.install = choices_.prepared[size_t(choices_.entered)].prices;
+    }
+    enter_weighed();
+    return c;
+  }
   // Noted whatever moves: the sessions' moves too would else keep a trial from being paid.
   if (choices_.prepared.size() > 1) {
     note_layout_times(choices_.prepared, choices_.entered, decode_solve_ms_, w, rounds(), &times, &rentals);

@@ -4353,6 +4353,38 @@ void test_sessions_weighing_with_drafter() {
   const std::vector<PreparedLayout> first = planner.prepared_layouts();
   const size_t in = size_t(planner.entered_layout());
 
+  // A session's graphs can take back room a layout used for weights. Its prices and the room needed to
+  // go back to it must both be those of the new solve. The other session counts have not changed.
+  {
+    UnifiedPlanner changed;
+    changed.start_workload(true, 7, lookups, 0.0);
+    auto borrowed = first;
+    borrowed[in].graphs = {.room = {.batch = 128}, .borrowed = 64};
+    changed.take_decode_layouts(std::move(borrowed), rounds, kSolveMs);
+    int asked = 0;
+    const auto weigh = [&](uint64_t taken) {
+      RuntimeStateSnapshot::GraphRoom room{.batch = 128, .batch_taken = taken};
+      changed.round_read({.tokens = 1.0, .round_tokens = 1.0, .rounds = {1.0}}, 0, true);
+      return changed.weigh_decode_layouts({.request = [&] {
+                                             ++asked;
+                                             PlanRequest req = base;
+                                             req.state.graph_room = room;
+                                             return req;
+                                           },
+                                           .rounds = [&] { return rounds; },
+                                           .prices_at = kPricesAt,
+                                           .cache_layers = cache_layers,
+                                           .graph_room = room});
+    };
+    check(!weigh(64).taken && asked == 0, "graph room still covers the layout exactly");
+    const auto fresh = weigh(128);
+    const auto& p = changed.prepared_layouts()[size_t(changed.entered_layout())];
+    check(fresh.taken && fresh.install && asked == 1 && !p.graphs.borrowed && p.graphs.room.batch_taken == 128 &&
+              same_prices(*fresh.install, p.prices) && !same_prices(p.prices, first[in].prices),
+          "graphs displaced weights: reprice the layouts and their return paths");
+    check(!weigh(128).taken && asked == 1, "the updated layouts are reused");
+  }
+
   // Rounds of 7 drafts, all kept, decoded in `layout` in `factor` times their prices there.
   const auto drafted = [](double tokens) {
     return DecodedMix{.tokens = tokens, .round_tokens = tokens, .rounds = {0.0, tokens / 8.0}};
