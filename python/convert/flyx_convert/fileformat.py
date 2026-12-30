@@ -18,13 +18,21 @@ byte, low nibble first), ``NAME.scale`` dtype ``f8e4m3`` [N, K/16] (one scale
 per 16 values) and ``NAME.scale2`` f32 [1]:  w = e2m1 * scale * scale2.
 
 Header keys: ``arch``, ``config`` (canonical, what the engine reads),
-``draft`` (canonical drafter config or null), ``tokenizer``, ``generation``,
-``tensors`` {name: {dtype, shape, offset, nbytes}}, ``blobs`` {name: {offset,
-nbytes}}, ``source`` (provenance only); ``requires`` (format 2 only): the
-parts of the file a reader must not ignore, by name (``lora``: the target's
-own adapters, which a reader that dropped would decode another model with).
+``tokenizer``, ``generation``, ``tensors`` {name: {dtype, shape, offset,
+nbytes}}, ``blobs`` {name: {offset, nbytes}}, ``source`` (provenance only);
+``requires`` (format 2 only): the parts of the file a reader must not ignore,
+by name (``lora``: the target's own adapters, which a reader that dropped
+would decode another model with; ``directory_config``: below).
 A file with none of them is format 1, which every reader reads; a reader of
 format 1 only refuses format 2.
+
+A block drafter is stored as its authors publish it, and the file requires
+``directory_config``: that key holds its config.json, and its tensors keep
+their own names.  Alone it is the file (``kind`` ``drafter``); with its model
+it is one of the ``bundled`` files, {role, header, directory_config,
+tensors}, whose tensors are in the same data section.  (Files may also hold a
+drafter as the engine describes it: ``draft``, its canonical config, and
+``draft.*`` tensors.  The engine reads them; nothing writes them here.)
 
 A file packed from a GGUF (``flyx pack``, core/modelfile/flyx_pack.cpp) requires
 ``gguf``: its header is the C++ GGUF reader's (``gguf``, ``source.format``
@@ -38,6 +46,7 @@ tensor's bytes (``raw``) like any other file's.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import copy
 import json
 import mmap
 import os
@@ -48,6 +57,7 @@ import tempfile
 
 import numpy as np
 
+DIRECTORY_CONFIG = "directory_config"
 MAGIC = b"FLYX\0\0\0\0"
 OLD_MAGIC = bytes([0x46, 0x41, 0x53, 0x54, 0x45, 0x53, 0x54, 0])  # the project's name before flyx
 FORMAT_VERSION = 1
@@ -127,11 +137,13 @@ def _output_file(path: str):
 
 
 class Writer:
-    """Collect tensors (raw little-endian bytes) and blobs, then write once."""
+    """Collect tensors (raw little-endian bytes) and blobs, then write once.  bundled: the drafters written with the
+    model, each a Writer of its tensors whose meta holds its config.json (DIRECTORY_CONFIG)."""
 
     def __init__(self):
         self.entries: list[tuple[str, str, bytes | memoryview, dict]] = []
         self.meta: dict = {}
+        self.bundled: list[Writer] = []
 
     def add_tensor(self, name: str, dtype: str, shape, data) -> None:
         data = memoryview(data).cast("B")
@@ -144,23 +156,29 @@ class Writer:
         self.entries.append(("blob", name, memoryview(data).cast("B"), {}))
 
     def write(self, path: str) -> None:
-        tensors, blobs, off = {}, {}, 0
-        for kind, name, data, info in self.entries:
-            off = _pad(off, ALIGN_ENTRY)
-            rec = dict(info, offset=off, nbytes=data.nbytes)
-            (tensors if kind == "tensor" else blobs)[name] = rec
-            off += data.nbytes
-        header = dict(self.meta, tensors=tensors, blobs=blobs)
+        off, placed = 0, []
+        for w in (self, *self.bundled):
+            placed.append({"tensor": {}, "blob": {}})
+            for kind, name, data, info in w.entries:
+                off = _pad(off, ALIGN_ENTRY)
+                placed[-1][kind][name] = dict(info, offset=off, nbytes=data.nbytes)
+                off += data.nbytes
+        header = dict(self.meta, tensors=placed[0]["tensor"], blobs=placed[0]["blob"])
+        if self.bundled:
+            header["bundled"] = [{"role": "drafter", DIRECTORY_CONFIG: w.meta[DIRECTORY_CONFIG], "tensors": p["tensor"],
+                                  "header": {k: v for k, v in w.meta.items() if k != DIRECTORY_CONFIG}}
+                                 for w, p in zip(self.bundled, placed[1:])]
         if "requires" in header:
             _check_requires(header["requires"], path)
         version = REQUIRES_VERSION if "requires" in header else FORMAT_VERSION
-        hj = json.dumps(header, ensure_ascii=False, sort_keys=True).encode()
+        # A NaN or an infinity (a drafter's config.json as Python reads it) is no JSON the engine reads.
+        hj = json.dumps(header, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
         data_start = _pad(24 + len(hj), ALIGN_DATA)
         with _output_file(path) as f:
             f.write(MAGIC + struct.pack("<IIQ", version, 0, len(hj)) + hj)
             f.write(b"\0" * (data_start - 24 - len(hj)))
             pos = 0
-            for _kind, _name, data, _info in self.entries:
+            for _kind, _name, data, _info in (e for w in (self, *self.bundled) for e in w.entries):
                 aligned = _pad(pos, ALIGN_ENTRY)
                 f.write(b"\0" * (aligned - pos))
                 f.write(data)
@@ -209,6 +227,16 @@ class Reader:
     def requires(self) -> list:
         """The parts of the file a reader must not ignore (format 2), by name."""
         return list(self.header.get("requires", []))
+
+    def drafter(self) -> Reader | None:
+        """The drafter the file holds as published, alone or with its model: this reader over its part of the file
+        (header: its DIRECTORY_CONFIG and tensors); None without one."""
+        part = next((p for p in self.header.get("bundled", [self.header]) if DIRECTORY_CONFIG in p), None)
+        if part is None:
+            return None
+        view = copy.copy(self)
+        view.header = part
+        return view
 
     def raw(self, rec) -> memoryview:
         a = self.data_start + rec["offset"]

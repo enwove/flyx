@@ -24,10 +24,8 @@ class MoveInSource {
 
   std::vector<uint8_t> codes(const interfaces::ResourceManifest& m) const;
 
-  std::vector<uint8_t> must_be_resident(const interfaces::ResourceManifest& m) const;
-
   // Residents of the bound layout the manifest does not name: every candidate of it retires them (the runtime retires
-  // a resident outside the next plan when its class is migrated; session-permanent weights never leave).
+  // a resident outside the next plan when its class is migrated).
   MoveInCost outside(const interfaces::ResourceManifest& m) const;
 
   MoveInCost price(const interfaces::ResourceManifest& m, const WalkPlan& wp, const HardwareSpeeds& speeds,
@@ -44,7 +42,6 @@ class MoveInSource {
 
   const ActiveWeightLayout* src_ = nullptr;  // nullptr: unknown
   uint32_t active_mask_ = ~0u;
-  const KeySet* session_resident_ = nullptr;
   uint64_t gran_ = 0;
   bool weights_on_disk_ = false;
   MoveInCost all_;  // every retirable resident of the bound layout

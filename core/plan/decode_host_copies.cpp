@@ -2,7 +2,6 @@
 // The decode layout's host memory: which copies are pinned (read in place, or copied by DMA) and which pageable (staged
 // through the pinned ring), and which residents keep a copy at all.
 #include <algorithm>
-#include <cmath>
 
 #include "core/plan/decode_layout.h"
 #include "core/plan/decode_round_cost.h"
@@ -44,7 +43,6 @@ void default_tiers(const DecodeTask& t, DecodeDraft* d) {
 // 256 KiB to 1 MiB a layer) while it holds up to 1 GiB, and pinning it costs a map and an unmap of every granule.
 struct KvPin {
   uint64_t active_bytes = 0;
-  double read_bytes = 0.0;  // a round's
   double save_ms = 0.0;     // staging a pageable copy's reads, a round
   double map_ms = 0.0;      // the granules' mapping, spread over kv_pin_rounds
 };
@@ -64,8 +62,8 @@ class KvPins {
     KvPin pin;
     pin.active_bytes = t_.facts.index->committed_bytes(size_t(o.id), granule_);
     const double bytes_per_token = double(o.bytes) / double(std::max<int64_t>(t_.problem.capacity, 1));
-    pin.read_bytes = double(t_.problem.selected_tokens) * bytes_per_token * double(t_.problem.rows);
-    pin.save_ms = pin.read_bytes / t_.problem.stage_bytes_per_ms + kKvHostGatherCallbackMs;
+    const double read_bytes = double(t_.problem.selected_tokens) * bytes_per_token * double(t_.problem.rows);
+    pin.save_ms = read_bytes / t_.problem.stage_bytes_per_ms + kKvHostGatherCallbackMs;
     if (priced()) {
       const double granules = double(HostTierAllocator::round_up_granule(pin.active_bytes, granule_) / granule_);
       pin.map_ms = (granules * map_ms_per_granule_) / double(t_.problem.req.amortization.kv_pin_rounds);
@@ -148,7 +146,7 @@ std::unordered_set<int> pin_slot_copies(const DecodeTask& t, DecodeDraft* d) {
         continue;
       }
       const uint64_t key = object_key_of(t.object(id));
-      if (t.session_resident(t.object(id)) || t.state().pageable_weight(key) || is_slot(t, *d, id)) continue;
+      if (t.state().pageable_weight(key) || is_slot(t, *d, id)) continue;
       need.copies += bytes;
       need.ids.push_back(id);
     }
@@ -224,12 +222,11 @@ void spill_past_pinned_budget(const DecodeTask& t, const KvPins& pins, const std
   req.granule_bytes = host_granule(t);
   req.packed_boundary_granules_per_obj = 1;
   uint64_t candidate_bytes = 0, largest_dense = 0;
-  const auto add = [&](const ResourceObject& o, uint64_t bytes, double read_bytes, double save_ms, int arena, int tie) {
+  const auto add = [&](const ResourceObject& o, uint64_t bytes, double save_ms, int arena, int tie) {
     HostTierCandidate c;
     c.id = o.id;
     c.logical_bytes = bytes;
     c.aligned_granule_bytes = HostTierAllocator::round_up_granule(bytes, req.granule_bytes);
-    c.access_bytes_per_pass = uint64_t(std::llround(read_bytes));
     c.pinned_benefit_ms = save_ms;
     c.arena_group = arena;
     c.tie_key = tie;
@@ -245,15 +242,15 @@ void spill_past_pinned_budget(const DecodeTask& t, const KvPins& pins, const std
       if (keep_pinned.count(o.owner.index) != 0) continue;
       const double routed = double(t.facts.visits_of(o.owner.index)) * t.facts.share[size_t(o.id)];
       const double read = reads[size_t(o.id)] > 0.0 ? reads[size_t(o.id)] : routed * double(o.bytes);
-      add(o, o.bytes, read, read / stage_rate + routed * double(t.problem.rows) * kExpertPageableLaunchMs,
-          o.owner.index, int(o.expert_first));
+      add(o, o.bytes, read / stage_rate + routed * double(t.problem.rows) * kExpertPageableLaunchMs, o.owner.index,
+          int(o.expert_first));
     } else if (is_indexed_kv(t, o)) {
       const KvPin pin = pins.of(o);
-      add(o, pin.active_bytes, pin.read_bytes, std::max(1e-9, pin.save_ms - pin.map_ms), kOwnAllocation, o.owner.index);
+      add(o, pin.active_bytes, std::max(1e-9, pin.save_ms - pin.map_ms), kOwnAllocation, o.owner.index);
     } else if (is_dense_overflow(t, *d, o) && t.state().decode_streamed_weights) {
       // No kernel reads pageable memory in place: spilled, it is streamed, every visit's bytes staged through the ring.
       const double read = double(std::max(t.facts.dense_visits[size_t(o.id)], 1)) * double(o.bytes);
-      add(o, o.bytes, read, std::max(1e-9, read / stage_rate), kOwnAllocation, o.id);
+      add(o, o.bytes, std::max(1e-9, read / stage_rate), kOwnAllocation, o.id);
       largest_dense = std::max(largest_dense, o.bytes);
     }
   }
@@ -281,14 +278,14 @@ bool keeps_cache(const DecodeTask& t, const DecodeDraft& d, int layer, int top_k
   const RuntimeStateSnapshot::ExpertCacheLayer* bounds = t.problem.cache_bounds(layer);
   const auto experts = t.facts.experts.find(layer);
   if (!bounds || experts == t.facts.experts.end()) return false;
-  int64_t residents = 0, replaceable = 0;  // (a session's own residents keep no host copy: no slot's)
+  int64_t residents = 0, replaceable = 0;
   for (int id : experts->second) {
     if (!d.resident(id)) {
       if (d.location(id) != ObjectLocation::host_read || !d.pinned(id)) return false;
       continue;
     }
     ++residents;
-    if (!t.session_resident(t.object(id)) && is_slot(t, d, id)) ++replaceable;
+    if (is_slot(t, d, id)) ++replaceable;
   }
   const int64_t slots = std::min<int64_t>(replaceable, bounds->most_slots);
   return residents < int64_t(experts->second.size()) && slots >= int64_t(top_k);

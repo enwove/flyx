@@ -55,7 +55,6 @@
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/copy_calendar.h"
 #include "backends/cuda/runtime/cpu_execution.h"
-#include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/window_ring.h"
@@ -294,9 +293,9 @@ struct BackendOptions {
   // A prefill pass that samples runs the blocks only the head reads (FLYX_RUN_SAMPLED) on its last rows alone, the
   // same bits (false: on every row)
   bool sampled_last = true;
-  // A target's Q8_0 head is held as planes and a drafted round's greedy choice screens its high plane
-  // (head_screen_pick), the same tokens (false: the head as the file lays it out, every logit computed).  The GPU's
-  // own tuning table's head_screen where the option is not given (take_table_counts).
+  // A target's Q8_0 head is held as planes and a drafted round scores on both only the tokens a screen of the high one
+  // leaves its choice (head_screen_logits), the same tokens (false: the head as the file lays it out, every logit
+  // computed).  The GPU's own tuning table's head_screen where the option is not given (take_table_counts).
   bool head_screen = false;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
   int draft_experts = -1;  // draft_experts: -1 auto, 0 exact (as stored), else the GGML block type (draft_experts.h)
@@ -1238,9 +1237,6 @@ struct flyx_bmodel : ModelAllocations {
   // the v2 profile file for the planner (expert_prior_scores, paged::profile_request_boundary).
   std::unique_ptr<flyx::cuda::DecodeExpertProfile> skeleton_profile;
   flyx::cuda::DecodeExpertProfile* expert_profile() const { return skeleton_profile.get(); }
-  flyx::cuda::ColdWorkExecutor* cpu_dispatch() const {
-    return cpu_execution ? &cpu_execution->dispatch : nullptr;
-  }
   flyx::cuda::HybridPool* cpu_workers() const {
     return cpu_execution ? cpu_execution->workers() : nullptr;
   }
@@ -2700,8 +2696,8 @@ struct Pass {
   // request's alone (greedy or sampled: its graph's key says which) where it screens no head held as planes.
   ChooseBy choose = ChooseBy::either;
   // A round with a drafter of at most kHeadScreenRows rows and no penalty, relaxed acceptance or logprobs: a head held
-  // as planes (HeadBlock::screen) screens its logits where the request chooses greedily with no mask (screens(G)), else
-  // computes them for choose_rows, both in the round's one graph
+  // as planes (HeadBlock::screen) screens its logits where the request chooses among its few largest
+  // (head_screen_logits), else computes every one, both in the round's one graph
   bool screen = false;
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,

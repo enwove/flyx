@@ -46,7 +46,7 @@ int resolve_sel_vocab(const flyx_tensor_view* t, const TargetSpec& target) {
   return int(t->shape[0]);
 }
 
-// A drafter tensor's name in an arch "dflash" GGUF file, from the name python/convert gives it ("draft.fc",
+// A drafter tensor's name in an arch "dflash" GGUF file, from the engine's name for it ("draft.fc",
 // "draft.L<i>.attn.q"): its layers' projections and norms are named as a dense target's (models/gguf.h).
 std::string gguf_draft_name(const std::string& name) {
   static const std::map<std::string_view, const char*> top = {
@@ -104,21 +104,30 @@ void validate_dflash2_spec(DFlash2Spec* spec, const TargetSpec& target) {
   spec->tg2 = int(tg2);
 }
 
-// python/convert's canonical_dspark_config(config, target=None): DeepSpec's Qwen3DSparkModel and SpecForge's
-// DSparkDraftModel (which nests target_layer_ids / mask_token_id inside dflash_config).
+// The head's candidates DSpark's Markov walk takes a step (its greedy walk is over the whole vocabulary): a wide pick
+// of the 1-bit draft head's (kWalkMax).  Over 12 prompts each of gsm8k, humaneval, mt-bench and alpaca, Qwen3-8B with
+// DeepSpec's dspark_qwen3_8b_block7 in its own evaluator accepted 6.58 / 5.89 / 3.70 / 3.82 tokens a round over the
+// whole vocabulary, 6.58 / 5.86 / 3.68 / 3.78 over the head's top 1024, 6.57 / 5.82 / 3.62 / 3.73 over its top 256,
+// 6.39 / 5.70 / 3.53 / 3.65 over its top 64 and 6.10 / 5.29 / 3.32 / 3.45 over its top 16.
+constexpr int64_t kDSparkCandidates = 1024;
+
+// A DSpark drafter's config (DeepSpec's Qwen3DSparkModel; SpecForge's DSparkDraftModel, which nests target_layer_ids /
+// mask_token_id inside dflash_config): DFlash2's block drafter without the convolutions (conv_taps 0), every row of the
+// block a draft (draft_from 0: row k predicts the token after the anchor's k-th successor), and a Markov head
+// (markov_w1, markov_w2) in the selector's place with no hidden gate (sel_gate false).  Its embedding and head are
+// frozen copies of the target's, which the engine uses; its confidence head is left out (the rounds do not use it).
 json dspark_config(const json& sc) {
   const json& dc = sc.contains("dflash_config") && sc["dflash_config"].is_object() ? sc.at("dflash_config") : sc;
-  auto field = [&](const char* key) -> const json& { return dc.contains(key) ? dc.at(key) : sc.at(key); };
-  const int64_t rank = field("markov_rank").get<int64_t>();
-  std::string head = field("markov_head_type").get<std::string>();
+  auto holder = [&](const char* key) -> const json& { return dc.contains(key) ? dc : sc; };
+  auto field = [&](const char* key) -> const json& { return holder(key).at(key); };
+  const int64_t rank = whole(holder("markov_rank"), "markov_rank");
+  std::string head = field("markov_head_type").is_string() ? field("markov_head_type").get<std::string>() : "";
   for (char& ch : head)
     if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
   if (rank <= 0 || head != "vanilla") throw std::runtime_error("DSpark: a vanilla Markov head (markov_rank > 0) is supported");
-  std::vector<int64_t> taps;
-  for (const auto& i : field("target_layer_ids")) {
-    if (i.get<int64_t>() < 0) throw std::runtime_error("DSpark: a tap of the embedding (target layer -1) is not supported");
-    taps.push_back(i.get<int64_t>() + 1);
-  }
+  std::vector<int64_t> taps = layer_ids(holder("target_layer_ids"), "target_layer_ids");
+  for (int64_t& tap : taps)
+    if (++tap < 1) throw std::runtime_error("DSpark: a tap of the embedding (target layer -1) is not supported");
   if (sc.contains("layer_types") && sc["layer_types"].is_array())
     for (const auto& t : sc["layer_types"])
       if (t != "full_attention") throw std::runtime_error("DSpark layer types: full attention is supported");
@@ -130,7 +139,7 @@ json dspark_config(const json& sc) {
   d["conv_taps"] = 0;
   d["conv_group"] = 1;
   d["sel_rank"] = rank;
-  d["sel_topk"] = std::min<int64_t>(1024, sc.at("vocab_size").get<int64_t>());  // python/convert's DSPARK_CANDIDATES
+  d["sel_topk"] = std::min(kDSparkCandidates, whole(sc, "vocab_size"));
   d["window"] = 0;
   d["draft_from"] = 0;
   d["sel_gate"] = false;
@@ -138,9 +147,17 @@ json dspark_config(const json& sc) {
                  {"layers", sc.value("num_target_layers", json())}};
   return d;
 }
-// python/convert's canonical_draft_config(config, target=None).  DFlash (z-lab's DFlashDraftModel, what DFlash2 grew
-// from): DFlash2's block without convolutions (conv_taps 0) or selector (sel_rank 0, sel_topk 1: each row's draft the
-// head's best), block_size beside its dflash_config.
+
+// The config of a drafter of DFlash2's block, from each way one is published:
+//   speculators' ("speculators_model_type": "dflash2"; the layers under "transformer_layer_config";
+//     aux_hidden_state_layer_ids: indices into the target's hidden states, 0 the embedding);
+//   z-lab's and Inco's ("architectures": ["DFlash2DraftModel"], "dflash_config");
+//   DFlash (z-lab's DFlashDraftModel, what DFlash2 grew from): DFlash2's block without convolutions (conv_taps 0) or
+//     selector (sel_rank 0, sel_topk 1: each row's draft the head's best), block_size beside its dflash_config;
+//   DSpark (dspark_config).
+// taps: the target's hidden state after that many layers; after all of them, the final norm's output.  softcap,
+// softcap_mode: the selector's soft cap on a candidate's logit, before it adds the pair's correction or after.  window:
+// each position attends to the positions less than that far from it, both ways (0: all).
 json draft_config(const json& sc, const std::string& kind) {
   if (kind == "dspark") return dspark_config(sc);
   json dc, tl;
@@ -159,46 +176,38 @@ json draft_config(const json& sc, const std::string& kind) {
     // every id is below the target's layer count.  A list that reaches num_target_layers counts the hidden states
     // themselves instead (0 the embedding, the last the final norm's output): Inco's drafter for Inkling-2, whose
     // ids [5, 23, 41, 48] of 48 visits its reference hands, as they are, to the capture DSpark's ids go to.
-    std::vector<int64_t> ids;
-    for (const auto& i : dc.at("target_layer_ids")) ids.push_back(i.get<int64_t>());
+    const std::vector<int64_t> ids = layer_ids(dc, "target_layer_ids");
     const json n_target = sc.value("num_target_layers", json());
     const bool hidden_states =
         n_target.is_number_integer() && std::find(ids.begin(), ids.end(), n_target.get<int64_t>()) != ids.end();
     for (int64_t id : ids) taps.push_back(hidden_states ? id : id + 1);
-    vocab = tl.at("vocab_size").get<int64_t>(), target_hidden = tl.at("hidden_size").get<int64_t>();
+    vocab = whole(tl, "vocab_size"), target_hidden = whole(tl, "hidden_size");
     causal = sc.value("is_causal", json());
   } else {
-    if (sc.value("speculators_model_type", "") != "dflash2")
+    if (sc.value("speculators_model_type", json()) != "dflash2")
       throw std::runtime_error("drafter type " + sc.value("speculators_model_type", json()).dump() +
                                " is not supported (need dflash2)");
-    if (sc.value("sample_from_anchor", false)) throw std::runtime_error("sample_from_anchor=True is not supported");
+    if (!falsy(sc.value("sample_from_anchor", json())))
+      throw std::runtime_error("sample_from_anchor=True is not supported");
     dc = sc, tl = sc.at("transformer_layer_config");
-    for (const auto& i : sc.at("aux_hidden_state_layer_ids")) taps.push_back(i.get<int64_t>());
-    const json dv = sc.value("draft_vocab_size", json());
-    vocab = dv.is_number_integer() && dv.get<int64_t>() != 0 ? dv.get<int64_t>() : tl.at("vocab_size").get<int64_t>();
-    const json th = sc.value("target_hidden_size", json());
-    target_hidden = th.is_number() && th.get<int64_t>() != 0 ? th.get<int64_t>() : tl.at("hidden_size").get<int64_t>();
+    taps = layer_ids(sc, "aux_hidden_state_layer_ids");
+    auto own_or = [&](const char* own, const char* layers) {  // null: the layers' own
+      return falsy(sc.value(own, json())) ? whole(tl, layers) : whole(sc, own);
+    };
+    vocab = own_or("draft_vocab_size", "vocab_size"), target_hidden = own_or("target_hidden_size", "hidden_size");
     causal = false;
   }
   json d = layer_fields(tl);
   d["kind"] = kind;
-  const int64_t layers = d["layers"].get<int64_t>();
-  std::vector<std::string> types;
-  if (tl.contains("layer_types") && tl["layer_types"].is_array() && !tl["layer_types"].empty())
-    types = tl["layer_types"].get<std::vector<std::string>>();
-  else
-    types.assign(size_t(layers), "full_attention");
+  const json types = tl.value("layer_types", json());  // none: all full
   int64_t window = 0;
-  auto all = [&](const char* t) { return std::all_of(types.begin(), types.end(), [&](const std::string& x) { return x == t; }); };
-  if (all("full_attention")) {
-    window = 0;
-  } else if (all("sliding_attention") && tl.value("sliding_window", json()).is_number() && tl["sliding_window"].get<int64_t>()) {
-    window = tl["sliding_window"].get<int64_t>();
-  } else {
-    throw std::runtime_error("draft layer types: all full or all sliding with one window");
+  if (!all_layers(types, "full_attention")) {
+    if (!all_layers(types, "sliding_attention") || falsy(tl.value("sliding_window", json())))
+      throw std::runtime_error("draft layer types: all full or all sliding with one window");
+    window = whole(tl, "sliding_window");
   }
   // Causal (RadixArk's Qwen4-35B-A3B drafter): each row of the block attends to the rows up to its own only.
-  d["causal"] = causal.is_null() ? window > 0 : causal.get<bool>();
+  d["causal"] = causal.is_null() ? window > 0 : !falsy(causal);
   d["block"] = dflash ? sc.at("block_size") : dc.at("block_size");
   d["mask_token"] = dc.at("mask_token_id");
   d["taps"] = taps;
@@ -226,8 +235,9 @@ json draft_config(const json& sc, const std::string& kind) {
 
 }  // namespace
 
-// python/convert's _D_SKIP and _D_RULES: the drafter's tensor names as the engine knows them, or "" to leave out.
-// layers_only: a drafter without the convolutions and selector (DFlash's, DSpine's layers), whose names they are not.
+// The drafter's tensor names as the engine knows them, or "" to leave out: its copies of what the engine takes from the
+// target (the embedding and the head) and training's leftovers.  layers_only: a drafter without the convolutions and
+// selector (DFlash's, DSpine's layers), whose names they are not.
 bool canonical_layer_tensor(const std::string& name, std::string* out, bool layers_only) {
   static constexpr std::array<std::string_view, 8> kSkip = {
       "embed_tokens.", "lm_head.", "verifier_norm.", "verifier_lm_head.",

@@ -52,7 +52,6 @@ struct PrefillTask {
   interfaces::ManifestRequest manifest_request(int width, interfaces::ManifestOrder order, int sub_rows,
                                                int pass_rows) const;
   PrefillBudgets budgets_or_state(const HandPlanShape& shape) const;  // the shape's, else the state's
-  bool session_resident(const interfaces::ResourceObject& o) const;
 };
 
 // The widths a shape runs `rows` rows in.
@@ -147,7 +146,7 @@ class HomePool {
 // dense layer, or a cold expert group in the variant that streams those (`stream_cold_experts`): the GEMM kernels would
 // read a dense layer once per tile of rows, far below the link's copy rate, and the streamed variant overlaps the
 // experts' copies with the compute where the price says so; streamed through the arena otherwise.
-Keep stay_home_weight_keep(Keep home, interfaces::ObjectKind kind, bool session_resident, bool pageable, int pass_rows,
+Keep stay_home_weight_keep(Keep home, interfaces::ObjectKind kind, bool pageable, int pass_rows,
                            bool stream_cold_experts);
 
 // The prompt on the decode layout itself.  Its workspace can displace cold weights, but the host backing and the stage

@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // EAGLE-4 (backend_abi.h flyx_eagle4_block, python/reference/flyx_ref/eagle4.py) as a block of a target: one decoder
 // layer run a step a draft (FLYX_BLOCK_EAGLE4), from a "draft" config of kind "eagle4"
-// (python/convert/flyx_convert/eagle4.py) and its draft.* tensors, in the model file or a drafter file beside it.  It
+// (eagle4_directory's of a published one) and its draft.* tensors, in the model file or a drafter file beside it.  It
 // reads the target's embedding and the target's residual stream at its taps; its head is its own.  Every
 // architecture that taps its layers takes it with no backend change.
 #pragma once

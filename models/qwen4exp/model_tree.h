@@ -101,7 +101,6 @@ struct Qwen4Trunk {
   // [the description's target caches (non-draft K/V states) in ABI 90 order]: the trunk layer reading each, -1 for a
   // cache no trunk layer reads.  Its size is the count a session's per-cache geometry holds.
   std::vector<int> kv_cache_layer;
-  bool q8_inputs = false;          // some trunk weight takes 8-bit inputs (FLYX_ACT_Q8 / MXFP8_Q8)
   int program_taps = 0, program_contexts = 0;  // TAP / CONTEXT nodes the program holds (no-spec: none)
   bool has_post_norm_tap = false;              // FLYX_NODE_TAP with FLYX_TAP_NORMED inside the head span
   // Unique feature taps in program order: after_visits (0 = embed, v + 1 = visit v, layers.size() = head), normed.
@@ -115,12 +114,13 @@ struct Qwen4Trunk {
   // Set by read_qwen4_round: the no-spec round program runs this trunk's blocks, the head on every row, ACCEPT of
   // width 0 and COMMIT.  A decode manifest is refused without it.
   bool round_read = false;
-  // The shared row workspace also serves draft context and verification.  MTP state (its K/V and hidden ring) stays
-  // in the backend session; its weights are drafter_weights parts of the drafter node when mtp_parts
-  // (drafters::mtp_weight_parts_refusal accepts its block), beside a block drafter's own parts.
-  interfaces::op_sizing::GenericWorkspaceDims draft_workspace{};
+  // What the workspace a pass's steps share is sized from: common::target_workspace's, but for decode-once staging,
+  // which the backend names itself where its GPU takes it (flyx_backend_api::prefill_workspace_minimum), widened by
+  // drafters::widen_workspace where a drafter's context and verification run in it too.  MTP state (its K/V and hidden
+  // ring) stays in the backend session; its weights are drafter_weights parts of the drafter node where
+  // drafters::mtp_weight_parts_refusal accepts its block, beside a block drafter's own parts.
+  interfaces::op_sizing::GenericWorkspaceDims workspace{};
   bool has_drafter = false;
-  bool mtp_parts = false;  // the drafter node holds an MTP layer's parts: its context step maps the generic carve
 };
 
 // Read the trunk from a description and the prefill program open() built for it.  Refuses (false, *err) a program

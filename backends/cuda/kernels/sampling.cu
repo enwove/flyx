@@ -20,12 +20,12 @@ namespace {
 // programmatic dependent of the kernel before it (`dependent`), which then starts while that one runs.
 constexpr int kArgChunk = 4096;
 
-// grid (rows, chunks); block 256.  screened: a screen of the head chose where G screens (head_screen_pick).
+// grid (rows, chunks); block 256.
 __global__ void k_argmax_partial(const float* logits, int ld, int V, float* pv, int* pi, const DevGen* G,
-                                 const uint32_t* mask, int screened) {
+                                 const uint32_t* mask) {
   pdl_trigger();
   pdl_wait();
-  if (G && (G->temperature > 0.f || (screened && screens(G)))) return;  // sampling: k_sample chooses
+  if (G && G->temperature > 0.f) return;  // sampling: k_sample chooses
   __shared__ float sv[256];
   __shared__ int si[256];
   const int r = blockIdx.x, b = blockIdx.y;
@@ -61,10 +61,10 @@ __global__ void k_argmax_partial(const float* logits, int ld, int V, float* pv, 
   }
 }
 
-__global__ void k_argmax_final(const float* pv, const int* pi, int chunks, int* out, const DevGen* G, int screened) {
+__global__ void k_argmax_final(const float* pv, const int* pi, int chunks, int* out, const DevGen* G) {
   pdl_trigger();
   pdl_wait();
-  if (G && (G->temperature > 0.f || (screened && screens(G)))) return;
+  if (G && G->temperature > 0.f) return;
   const int r = blockIdx.x;
   if (threadIdx.x != 0) return;
   float bv = -INFINITY;
@@ -1749,21 +1749,19 @@ __global__ void k_gather_accepted_logprobs(const DevParams* P, const DevGen* G, 
 void argmax_rows(const float* logits, int ld, int V, int* out, int rows, float* scratch, int* iscratch,
                  cudaStream_t st) {
   const int chunks = ceil_div(V, kArgChunk);
-  k_argmax_partial<<<dim3(rows, chunks), 256, 0, st>>>(logits, ld, V, scratch, iscratch, nullptr, nullptr, 0);
-  k_argmax_final<<<rows, 32, 0, st>>>(scratch, iscratch, chunks, out, nullptr, 0);
+  k_argmax_partial<<<dim3(rows, chunks), 256, 0, st>>>(logits, ld, V, scratch, iscratch, nullptr, nullptr);
+  k_argmax_final<<<rows, 32, 0, st>>>(scratch, iscratch, chunks, out, nullptr);
 }
 
 void choose_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, float* scratch, int* iscratch, int* out, cudaStream_t st,
-                 const TreeRows* tree, int tree_from, ChooseBy by, bool screened, bool dependent) {
-  // Each kernel reads G and returns early where it is not the way G chooses, the argmax also where the head's screen
-  // chose (screened).
+                 const TreeRows* tree, int tree_from, ChooseBy by, bool dependent) {
+  // Each kernel reads G and returns early where it is not the way G chooses.
   if (by != ChooseBy::sampled) {
     const int chunks = ceil_div(V, kArgChunk);
     launch_dependent_if(dependent, k_argmax_partial, dim3(rows, chunks), dim3(256), 0, -1, st, logits, ld, V, scratch,
-                        iscratch, G, mask, int(screened));
-    launch_dependent_if(dependent, k_argmax_final, dim3(rows), dim3(32), 0, -1, st, scratch, iscratch, chunks, out, G,
-                        int(screened));
+                        iscratch, G, mask);
+    launch_dependent_if(dependent, k_argmax_final, dim3(rows), dim3(32), 0, -1, st, scratch, iscratch, chunks, out, G);
   }
   if (by != ChooseBy::greedy)
     launch_sample(logits, ld, V, rows, P, base_add, G, mask, cz, ci, out, st, tree, tree_from, dependent);

@@ -102,17 +102,11 @@ class MuseGlimmer final : public common::DecoderTreeModel {
  public:
   explicit MuseGlimmer(const ModelFile& file) : common::DecoderTreeModel(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
-  std::vector<flyx_node> prefill_program() const override { return decoder_prefill_program(drafters_reg_); }
-  std::vector<flyx_node> round_program(int width, int d, bool given) const override {
-    return decoder_round_program(drafters_reg_, width, d, given);
-  }
 
  private:
   void build_vision(const ModelFile& file, const Config& c, int companion);
 
-  int embed_ = -1, head_ = -1;
   std::vector<int> layers_;  // per layer: attention block, MLP block
-  drafters::DrafterRegistry drafters_reg_;
 };
 
 bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
@@ -126,18 +120,9 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
   target.gguf = true;
   std::vector<int> unclaimed;
   drafters_reg_.scan(file, target, /*mtp=*/nullptr, &unclaimed);
-  int projector = -1;
-  for (int i : unclaimed) {  // a file beside the model that is no drafter of its: a LoRA adapter, its vision projector, or refused
-    if (is_lora_companion(file, i)) continue;  // a PEFT adapter (--lora): find_lora
-    const auto& h = file.header().at("companions").at(size_t(i));
-    if (!vision::is_mmproj_header(h) || GgufMeta(h).text_or("vision.projector_type", "") != kProjector)
-      return *err = "companion file " + std::to_string(i + 1) +
-                    ": holds no drafter a Muse Glimmer model takes (DFlash2's) and no vision projector of its (" +
-                    kProjector + ")",
-             false;
-    if (projector >= 0) return *err = "more than one vision projector for a Muse Glimmer model", false;
-    projector = i;
-  }
+  const int projector = vision::find_projector(file, unclaimed, [](const nlohmann::json& h) {
+    return vision::is_mmproj_header(h) && GgufMeta(h).text_or("vision.projector_type", "") == kProjector;
+  });
   trained_ctx_ = c.trained_ctx;
   // Sliding layers stay binary16; global layers default to NVFP4 K/V (G=16 at hd=128), backed by Gate 5
   // measurements in docs/design/numerics.md.
@@ -215,7 +200,7 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
   }
   if (o.vision && projector >= 0) build_vision(file, c, projector);
   finish(H, c.vocab);
-  init_decoder_tree_pairs("muse-glimmer", embed_, head_, layers_, /*paged_copy=*/true);
+  init_decoder_tree_pairs("muse-glimmer", layers_, /*paged_copy=*/true);
   return true;
 }
 

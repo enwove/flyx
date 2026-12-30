@@ -299,6 +299,45 @@ void an_unread_wider_round_scales_down() {
             ms(knee.cost(2, 35000)) + " against " + ms(knee.cost(1, 35000)) + ")");
 }
 
+// Widths 0 to 7 and 15 of a drafter whose rounds of full width alone teach a price: the load guessed 2 ms a draft, the
+// rounds of 7 and 15 were read at 9.7 and 14.4.  The chain of 6 nobody ran does not hold both at its guess (15 drafts
+// for the price of 7); the chains between plain decoding and 7 are priced between their two readings.
+void an_unread_round_lifts_none_that_was_read() {
+  RoundCosts c;
+  const std::vector<int> narrower = {-1, 0, 1, 2, 3, 4, 5, 6, 7};
+  const std::vector<double> load = {6.4, 8.9, 10.9, 13.0, 15.0, 16.9, 18.8, 20.8, 36.8};
+  c.reset(load, 64, &narrower);
+  for (int k = 0; k < 400; ++k) {
+    c.observe(0, 300 + k, 6.4);
+    c.observe(7, 300 + k, 9.7);
+    c.observe(8, 300 + k, 14.4);
+  }
+  const auto at = [&](size_t i) { return c.cost(i, 700); };
+  check(at(7) < 11.5 && at(7) < load[6] && at(8) > at(7) + 3.0,
+        "7 and 15 drafts at what they were read at (" + ms(at(7)) + ", " + ms(at(8)) + "), not at the guess for 6");
+  bool between = true;
+  for (size_t i = 1; i < 7; ++i)
+    between = between && near(at(i), at(0) + (at(7) - at(0)) * (load[i] - load[0]) / (load[7] - load[0]), 1e-9);
+  check(between, "  1 to 6 drafts, never read: between plain decoding and 7 as the load placed them (" + ms(at(1)) +
+                     ", " + ms(at(6)) + ")");
+  c.observe(6, 700, 9.2);
+  check(at(6) < at(7) + 1e-9 && at(7) < 11.5, "  6 drafts read once: still no more than 7 (" + ms(at(6)) + ")");
+  check(c.cost(1, 35000) <= c.cost(7, 35000), "  and at a context none was read at, no wider chain the cheaper");
+}
+
+// The chain of 3 was read at a short context alone, and the text now stops the drafter at 1 draft, at a context where
+// that costs 40 ms: what was read elsewhere does not keep the chain of 3 cheap here.
+void a_round_read_elsewhere_is_not_read_here() {
+  RoundCosts c;
+  const std::vector<int> narrower = {-1, -1, 1};
+  c.reset({10.0, 11.0, 12.0}, 64, &narrower);
+  for (int k = 0; k < 200; ++k) c.observe(2, 100, 12.0);
+  for (int k = 0; k < 10; ++k) c.observe(1, 35000, 40.0);
+  check(c.cost(2, 35000) >= c.cost(1, 35000) + 1.0 && near(c.cost(2, 100), 12.0, 0.01),
+        "the chain of 3 read at 100 tokens alone: at 35000 no cheaper than the chain of 1 read there (" +
+            ms(c.cost(2, 35000)) + " against " + ms(c.cost(1, 35000)) + ")");
+}
+
 // The controller tries the next wider chain nobody read once its narrower chain is read often and accepts well:
 // a chain the load overpriced would otherwise never be read.  Once read it is chosen on its learned cost alone.
 void the_controller_probes_a_wider_chain() {
@@ -517,6 +556,8 @@ int main() {
   the_controller_leaves_a_stopping_drafter();
   heat_convergence_tracks_faster_wider_round();
   an_unread_wider_round_scales_down();
+  an_unread_round_lifts_none_that_was_read();
+  a_round_read_elsewhere_is_not_read_here();
   the_controller_probes_a_wider_chain();
   wider_probe_backs_off_while_unlearned();
   a_layout_change_keeps_the_context_growth();

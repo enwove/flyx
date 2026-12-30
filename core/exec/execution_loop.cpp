@@ -425,8 +425,8 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   }
 
   // Borrow only for a launch. Preview, metrics and general callers require a complete owning result.
-  // Check the steady decode fast path BEFORE invoking expensive snapshot_state() (which copies session_resident_keys_,
-  // calls kv_pool_usage(), and locks ledger_) whenever decode_state_epoch confirms engine-owned decode state is steady.
+  // Check the steady decode fast path BEFORE invoking expensive snapshot_state() (which calls kv_pool_usage() and
+  // locks ledger_) whenever decode_state_epoch confirms engine-owned decode state is steady.
   bool snapshot_taken = false;
   if (launch_only && work.is_decode_round && ctx_.allocator->active_phase() == 1) {
     const bool reused_light = matches_steady_decode(work);

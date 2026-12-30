@@ -21,11 +21,13 @@
 #include "models/common/decoder_tree.h"
 #include "models/common/expert_prior.h"
 #include "models/common/model_tree_builder.h"
+#include "models/common/program_model.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/formats/inkling2.h"
 #include "models/inkling2/model_tree.h"
 #include "models/vision/preprocess.h"
+#include "models/vision/qwen3vl.h"
 #include "models/vision/vit_layer.h"
 
 namespace flyx::models::inkling2 {
@@ -122,13 +124,11 @@ Config read_gguf_config(const ModelFile& file) {
   return c;
 }
 
-class Inkling2 final : public Model {
+class Inkling2 final : public common::ProgramModel {
  public:
-  explicit Inkling2(const ModelFile& file) : Model(file) {}
+  explicit Inkling2(const ModelFile& file) : ProgramModel(file) { tap_opens_head_ = true; }
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
-  std::vector<flyx_node> prefill_program() const override;
   interfaces::ModelPassLayers pass_layers() const override;
-  std::vector<flyx_node> round_program(int width, int d, bool given) const override;
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
   const interfaces::ModuleNode* model_tree() const override;
   int target_layers() const override { return static_cast<int>(visits_.size()); }
@@ -148,12 +148,11 @@ class Inkling2 final : public Model {
   };
   LogicalLayer build_logical_layer(int ip, int pass, const Config& c, const CompanionLora& peft);
   void build_vision(const ModelFile&, const Config&, int companion);
-  void add_body(std::vector<flyx_node>* p) const;
+  void add_layers(std::vector<flyx_node>* p, bool prefill) const override;
 
-  int embed_ = -1, head_ = -1, output_res_query_ = -1;
+  int output_res_query_ = -1;
   int core_start_ = 0, core_end_ = 0, n_passes_ = 0, n_phys_ = 0, max_bank_ = 0;
   std::vector<LogicalLayer> visits_;  // 48 logical visits in execution order
-  drafters::DrafterRegistry drafters_reg_;
   mutable std::once_flag tree_once_;
   mutable interfaces::ModuleNode cached_tree_;
   void ensure_model_tree() const;
@@ -396,16 +395,7 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
 
   std::vector<int> unclaimed;
   drafters_reg_.scan(file, target, nullptr, &unclaimed);
-  int projector = -1;
-  for (int i : unclaimed) {
-    if (is_lora_companion(file, i)) continue;  // find_lora's
-    const auto& header = file.header().at("companions").at(i);
-    if (!header.is_object() || header.value("arch", "") != "clip")
-      return *err = "companion file " + std::to_string(i + 1) +
-                    ": inkling2_loop requires a supported companion drafter or vision projector", false;
-    if (projector >= 0) return *err = "duplicate vision projector for inkling2_loop", false;
-    projector = i;
-  }
+  const int projector = vision::find_projector(file, unclaimed);
 
   trained_ctx_ = c.trained_ctx;
   // Every row of a sparse MoE reads its own experts' weights, so verifying more drafts costs nearly in proportion:
@@ -492,7 +482,7 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
   return true;
 }
 
-void Inkling2::add_body(std::vector<flyx_node>* p) const {
+void Inkling2::add_layers(std::vector<flyx_node>* p, bool /*prefill*/) const {
   p->push_back({FLYX_NODE_RES_RESET, -1, max_bank_, 0});
   int visit = 0;
   auto emit_visit = [&]() {
@@ -512,28 +502,6 @@ void Inkling2::add_body(std::vector<flyx_node>* p) const {
   for (int i = core_end_; i < n_phys_; ++i) emit_visit();
   p->push_back({FLYX_NODE_RES_MIX, -1, output_res_query_, 0});
   drafters_reg_.emit_post_norm_taps(p, visit);  // tap final output_norm(cur) for DSpark and DFlash2 (visit == 48)
-}
-
-std::vector<flyx_node> Inkling2::prefill_program() const {
-  std::vector<flyx_node> p;
-  p.push_back({FLYX_NODE_RUN, embed_, 0, 0});
-  add_body(&p);
-  p.push_back({FLYX_NODE_RUN, head_, 1, 0});
-  drafters_reg_.emit_contexts(&p);
-  return p;
-}
-
-std::vector<flyx_node> Inkling2::round_program(int width, int d, bool given) const {
-  std::vector<flyx_node> p;
-  if (width > 0) p.push_back(given ? flyx_node{FLYX_NODE_GIVEN, -1, width, 0}
-                                   : flyx_node{FLYX_NODE_DRAFT, drafters_.at(size_t(d)).block, width, 0});
-  p.push_back({FLYX_NODE_RUN, embed_, 0, 0});
-  add_body(&p);
-  p.push_back({FLYX_NODE_RUN, head_, 0, 0});
-  p.push_back({FLYX_NODE_ACCEPT, -1, width, 0});
-  p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
-  drafters_reg_.emit_contexts(&p);
-  return p;
 }
 
 interfaces::ModelPassLayers Inkling2::pass_layers() const {
@@ -637,22 +605,6 @@ void Inkling2::ensure_model_tree() const {
       ls.top_k = m.top_k;
       ls.inter = m.inter;
       ls.has_q8_dense = false;
-      namespace as = interfaces::adapter_sizing;
-      const int rq = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_Q]);
-      const int rg = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_GATE]);
-      const int rr = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_REL]);
-      const int rk = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_K]);
-      const int rv = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_V]);
-      const int ro = as::uploaded_rank(d, a.lora[FLYX_REL_LIN_O]);
-      ls.lora_rank = std::max({rq, rg, rr, rk, rv, ro});
-      ls.lora_in_floats = std::max({rq + rg + rr, rk, rv});
-      ls.lora_out_rank = ro;
-      const int mg = as::padded_rank(m.lora[0].rank);
-      const int mu = as::padded_rank(m.lora[1].rank);
-      const int md = as::padded_rank(m.lora[2].rank);
-      ls.moe_lora_rank = std::max({mg, mu, md});
-      ls.moe_lora_in_floats = mg + mu;
-      ls.moe_lora_out_rank = md;
       // The physical layer's adapters (every visit reads the same ones; the carve holds them once) as the backend carves
       // them: each active linear padded to a multiple of 8, rank-0 linears omitted (adapter_sizing).  The carve pins
       // their blocks.
@@ -677,8 +629,6 @@ void Inkling2::ensure_model_tree() const {
     spec.head_tied = layers.tied;
     spec.head_bytes = layers.tied ? 0 : align256(layers.head_bytes) + head_norm;
     if (head_ >= 0 && head_ < d.n_blocks && d.blocks[head_].kind == FLYX_BLOCK_HEAD) {
-      spec.head_lora_rank =
-          interfaces::adapter_sizing::align4(interfaces::adapter_sizing::uploaded_rank(d, d.blocks[head_].head.lora));
       // The head's adapter (b over the padded vocabulary) as carved, on the object holding the head's residency: the
       // head's own, or the embedding's where the head reads its table.
       (layers.tied ? spec.embed_bytes : spec.head_bytes) += interfaces::adapter_sizing::block_bytes(d, head_);

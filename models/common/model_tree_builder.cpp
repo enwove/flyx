@@ -64,12 +64,11 @@ ModuleNode ModelTreeBuilder::make_embed(int hidden, int vocab_padded, uint64_t b
   return emb;
 }
 
-ModuleNode ModelTreeBuilder::make_head(int hidden, int vocab_unpadded, uint64_t bytes, bool tied, int lora_rank,
-                                       bool has_q8_gemm, flyx_dtype dtype, interfaces::ScratchSizingFn scratch_fn) {
+ModuleNode ModelTreeBuilder::make_head(int hidden, int vocab_unpadded, uint64_t bytes, bool tied, bool has_q8_gemm,
+                                       flyx_dtype dtype, interfaces::ScratchSizingFn scratch_fn) {
   ModuleNode head = make_node("head", ModuleKind::head);
   head.dims.hidden = hidden;
   head.dims.inter = vocab_unpadded;
-  head.dims.lora_rank = lora_rank;
   head.dims.hc = has_q8_gemm;
   WeightBlock hw;
   hw.name = "head";
@@ -198,25 +197,6 @@ uint64_t sum_node_weight_bytes(const ModuleNode& node) {
   uint64_t total = 0;
   for (const auto& w : node.weights) total += w.bytes;
   return total;
-}
-
-std::vector<WorkspaceOp> drafter_context_workspace_ops(const ModuleNode& tree, const ModuleNode& drafter, int rows,
-                                                       int gemm_k, bool q8_gemm) {
-  const auto& dd = drafter.dims;
-  const uint64_t H = u(tree.dims.hidden);
-  const uint64_t eff_cx = std::max(u(dd.hidden), u(tree.dims.gdn_nk));
-  const uint64_t eff_ckv = std::max(2 * u(dd.n_kv) * u(dd.head_dim), u(tree.dims.gdn_nv));
-  const uint64_t cx_b = sizing::align256(u(rows) * eff_cx * sizeof(float));
-  const uint64_t ckv_b = sizing::align256(u(rows) * eff_ckv * sizeof(float));
-  const uint64_t hp_b = sizing::align256(u(rows) * H * sizeof(float));
-  const uint64_t stage_b =
-      dd.lora_rank > 0
-          ? sizing::align256(std::min<uint64_t>(u(rows), 256) * u(dd.lora_rank) * H * sizeof(float))
-          : 0;
-  const uint64_t ctx_bufs = cx_b + ckv_b + hp_b + stage_b;
-  const uint64_t ctx_scratch = op_sizing::gemm_scratch_bytes(rows, gemm_k, q8_gemm);
-  const uint64_t ws_b = ctx_bufs + ctx_scratch;
-  return {{"context", ws_b, {{"context", ctx_bufs}, {"GEMM staging", ctx_scratch}}}};
 }
 
 UnfoldedTree unfold_model_tree(const ModuleNode& tree) {

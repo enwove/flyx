@@ -1495,7 +1495,7 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
       incoming->pages.device_bytes += mapped;
     } else {
       incoming->pages.ram_bytes += mapped;
-      if (layout.host_pageable.empty() || !layout.host_pageable[obj.id]) incoming->pages.pinned_bytes += mapped;
+      if (!plan::host_copy_pageable(layout, size_t(obj.id))) incoming->pages.pinned_bytes += mapped;
     }
   }
   return {};
@@ -3282,7 +3282,6 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
     }
   }
   load.hand = hand ? &*hand->placement : nullptr;
-  session_resident_keys_.clear();
   if (!load.hand) {
     if (!prefill_budgets({0, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &load.budgets, err)) return false;
   }
@@ -4051,7 +4050,6 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
     st.include_lent_in_arena = true;
     st.stage_ring_floor_bytes = plan_allocator_.stage_ring_bytes();
-    st.session_resident_keys = session_resident_keys_;
     if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
       st.held_granule_bytes = resource_vmm_cost_->granule_bytes;
     }

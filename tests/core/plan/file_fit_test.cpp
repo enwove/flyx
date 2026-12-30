@@ -200,8 +200,8 @@ int main() {
               plan::host_room_after_switch(serving, serving.total, 0, -1, {}),
           "given back no further than the machine's memory");
     os::HostMemory capped = serving;
-    capped.cgroup_limit = 20ull * 1000000000ull;
-    capped.cgroup_available = 2ull * 1000000000ull;
+    capped.cgroup.limit = 20ull * 1000000000ull;
+    capped.cgroup.available = 2ull * 1000000000ull;
     check(plan::host_room_after_switch(capped, held, 0, -1, {}) <=
               plan::host_room_after_switch(serving, held, 0, -1, {}),
           "a cgroup's limit still bounds it");

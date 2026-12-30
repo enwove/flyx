@@ -225,7 +225,7 @@ PrefillWorkspaceSpec spec_from_generic_dims(const os::GenericWorkspaceDims& d, i
   s.has_loop = false;
   s.op_moe_experts = d.moe_experts;
 
-  // Map MoeStageFormats -> MoeStageSpec matching generic_moe_stage_bytes.
+  // Map MoeStageFormats -> MoeStageSpec matching moe_stage_bytes.
   s.moe_stage.hidden = d.hidden;
   s.moe_stage.moe_inter = d.moe_inter;
   s.moe_stage.moe_topk = d.moe_topk;
@@ -236,9 +236,11 @@ PrefillWorkspaceSpec spec_from_generic_dims(const os::GenericWorkspaceDims& d, i
   s.moe_stage.stage_whole_pass = d.moe_stage.pass_view;
   s.moe_stage.nvfp4_pass_bf16 = nvfp4_pass_bf16;
   s.moe_stage.nvfp4_pass_a4 = d.moe_stage.nvfp4 && !nvfp4_pass_bf16;
-  // generic_moe_stage_bytes prices MMQ q8 inputs at max(H, top_k * inter) per token.
+  // moe_stage_bytes prices MMQ q8 inputs at max(H, top_k * inter) per token.
   s.moe_stage.moe_mmq_inputs =
-      d.moe_experts > 0 ? std::max(size_t(d.hidden), size_t(d.moe_topk) * size_t(d.moe_inter)) : 0;
+      d.moe_experts > 0 && (d.moe_stage.q8_blocks || !d.moe_stage.nvfp4)
+          ? std::max(size_t(d.hidden), size_t(d.moe_topk) * size_t(d.moe_inter))
+          : 0;
   return s;
 }
 
