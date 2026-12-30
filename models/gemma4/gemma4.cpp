@@ -163,7 +163,7 @@ Config read_gguf_config(const ModelFile& file) {
     c.moe_inter = m.count("expert_feed_forward_length");
   }
   c.layers = gguf_layers(m, layers, file.tensor("rope_freqs.weight"), "Gemma 4");
-  const std::vector<int> inter = per_layer(m, "feed_forward_length", layers, "Gemma 4");
+  const std::vector<int> inter = m.counts("feed_forward_length", layers, 1, kMaxWidth);
   for (int i = 0; i < layers; ++i) {
     Layer& l = c.layers[size_t(i)];
     l.inter = inter[size_t(i)];
@@ -197,18 +197,14 @@ class Gemma4 final : public common::DecoderTreeModel {
  public:
   explicit Gemma4(const ModelFile& file) : common::DecoderTreeModel(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
-  std::vector<flyx_node> prefill_program() const override;
-  std::vector<flyx_node> round_program(int width, int d, bool given) const override;
 
  private:
-  void add_layers(std::vector<flyx_node>* p, bool prefill) const;
+  void add_layers(std::vector<flyx_node>* p, bool prefill) const override;
   int moe_block(const std::string& p, const Config& c, int mlp, const Tables::NameFn& n);
 
-  int embed_ = -1, head_ = -1;
   int per_layer_ = -1;       // every layer's input of its own (E2B, E4B)
   std::vector<int> layers_;  // per layer: attention block, MLP block
   std::vector<char> shared_;  // per block of layers_: its layer reads another's K/V
-  drafters::DrafterRegistry drafters_reg_;
 };
 
 bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
@@ -309,7 +305,7 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     add_drafter(kind, blk, reach);
   }
   finish(H, c.vocab);
-  init_decoder_tree_pairs("gemma4", embed_, head_, layers_, /*paged_copy=*/false, /*require_kv_geometry=*/true);
+  init_decoder_tree_pairs("gemma4", layers_, /*paged_copy=*/false, /*require_kv_geometry=*/true);
   return true;
 }
 
@@ -373,34 +369,9 @@ int Gemma4::moe_block(const std::string& p, const Config& c, int mlp, const Tabl
 // A prefill pass's layers on another's K/V (E2B, E4B: transformers' kv_shared_layers, the cross decoder of YOCO) only
 // where the pass samples: nothing but the head reads their rows, as no cache holds them.
 void Gemma4::add_layers(std::vector<flyx_node>* p, bool prefill) const {
+  if (per_layer_ >= 0) p->push_back({FLYX_NODE_RUN, per_layer_, 0, 0});
   for (size_t i = 0; i < layers_.size(); ++i)
     p->push_back({FLYX_NODE_RUN, layers_[i], 0, prefill && shared_[i] ? FLYX_RUN_SAMPLED : 0});
-}
-
-std::vector<flyx_node> Gemma4::prefill_program() const {
-  std::vector<flyx_node> p;
-  p.push_back({FLYX_NODE_RUN, embed_, 0, 0});
-  if (per_layer_ >= 0) p.push_back({FLYX_NODE_RUN, per_layer_, 0, 0});
-  add_layers(&p, true);
-  drafters_reg_.emit_contexts(&p);
-  p.push_back({FLYX_NODE_RUN, head_, 1, 0});
-  return p;
-}
-
-// Plain decoding (width 0), a round of given drafts (prompt lookup) or of its assistant's.
-std::vector<flyx_node> Gemma4::round_program(int width, int d, bool given) const {
-  std::vector<flyx_node> p;
-  if (width > 0)
-    p.push_back(given ? flyx_node{FLYX_NODE_GIVEN, -1, width, 0}
-                      : flyx_node{FLYX_NODE_DRAFT, drafters_.at(size_t(d)).block, width, 0});
-  p.push_back({FLYX_NODE_RUN, embed_, 0, 0});
-  if (per_layer_ >= 0) p.push_back({FLYX_NODE_RUN, per_layer_, 0, 0});
-  add_layers(&p, false);
-  p.push_back({FLYX_NODE_RUN, head_, 0, 0});
-  p.push_back({FLYX_NODE_ACCEPT, -1, width, 0});
-  p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
-  drafters_reg_.emit_contexts(&p);
-  return p;
 }
 
 }  // namespace

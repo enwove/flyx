@@ -67,16 +67,6 @@ std::vector<int> layer_blocks(const flyx_bmodel* m, const SkeletonData& sk, int 
 // Whether block `bi` is a DFlash2 whose selector codebooks are an object of their own.
 bool has_split_codebooks(const flyx_model_desc& sd, int bi);
 
-// WeightLoader binds into `sink` while this lives.
-struct SlabSinkGuard {
-  flyx_bmodel* model;
-  SlabSink* prev;
-  SlabSinkGuard(flyx_bmodel* m, SlabSink* s) noexcept : model(m), prev(m->slab_sink) { m->slab_sink = s; }
-  ~SlabSinkGuard() noexcept { model->slab_sink = prev; }
-  SlabSinkGuard(const SlabSinkGuard&) = delete;
-  SlabSinkGuard& operator=(const SlabSinkGuard&) = delete;
-};
-
 class Stopwatch {
  public:
   double seconds() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count(); }

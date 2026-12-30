@@ -122,23 +122,6 @@ Config read_gguf_config(const ModelFile& file) {
   return f;
 }
 
-// Non-drafter companions (after DrafterRegistry claims MTP and block drafter files):
-//   a clip/mmproj GGUF holding the Qwen3.5/3.8 vision encoder (mmproj-BF16.gguf).
-void take_vision_companions(const ModelFile& file, const std::vector<int>& unclaimed, Config* f, bool load_vision) {
-  for (int i : unclaimed) {
-    const json& h = file.header().at("companions").at(size_t(i));
-    const std::string what = "companion file " + std::to_string(i + 1) + ": ";
-    if (is_lora_companion(file, i)) continue;  // a PEFT adapter (--lora): find_lora
-    if (vision::is_mmproj_header(h)) {
-      if (!load_vision) continue;
-      if (f->vision.enabled) throw std::runtime_error(what + "the model already has a vision encoder");
-      vision::read_qwen3vl_mmproj(h, i, f->hidden, &f->vision, what);
-    } else {
-      throw std::runtime_error(what + "holds no drafter or vision encoder this model takes");
-    }
-  }
-}
-
 Config read_config(const json& h) {
   const json& c = h.at("config");
   Config f{};
@@ -174,10 +157,6 @@ class Qwen35 final : public common::DecoderTreeModel {
  public:
   explicit Qwen35(const ModelFile& file) : common::DecoderTreeModel(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
-  std::vector<flyx_node> prefill_program() const override { return decoder_prefill_program(drafters_reg_); }
-  std::vector<flyx_node> round_program(int width, int d, bool given) const override {
-    return decoder_round_program(drafters_reg_, width, d, given);
-  }
   interfaces::ModelPassLayers pass_layers() const override { return tree_pass(); }
 
  private:
@@ -194,9 +173,7 @@ class Qwen35 final : public common::DecoderTreeModel {
   bool gguf_ = false;
   int mtp_companion_ = -1;
   int layers_ = 0;
-  int embed_ = -1, head_ = -1;
   std::vector<int> mixer_, mlp_;
-  drafters::DrafterRegistry drafters_reg_;
 };
 
 // "<p>attn.*" (p = "target.L3." or "mtp.L0."): q carries the output gate.
@@ -275,7 +252,11 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
 
   std::vector<int> unclaimed;
   drafters_reg_.scan(file, target, &mtp_hooks, &unclaimed);
-  take_vision_companions(file, unclaimed, &c, o.vision);
+  if (const int i = vision::find_projector(file, unclaimed); i >= 0 && o.vision) {
+    if (c.vision.enabled) throw std::runtime_error("a vision projector beside a model that holds its vision encoder");
+    vision::read_qwen3vl_mmproj(file.header().at("companions").at(size_t(i)), i, c.hidden, &c.vision,
+                                "companion file " + std::to_string(i + 1) + ": ");
+  }
   if (c.vision.enabled && !c.mrope_interleaved) {
     // Qwen3.5 / Qwen3.8 checkpoints converted to .flyx before mrope_section was serialized use rot_dim=64 [11, 11, 10].
     if (!c.gguf && c.rot_dim == 64) {
@@ -347,7 +328,7 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
   }
   build_vision(file, c);
   finish(c.hidden, c.vocab);
-  init_decoder_tree("qwen35", embed_, head_, mixer_, mlp_, /*paged_copy=*/true, /*require_kv_geometry=*/false);
+  init_decoder_tree("qwen35", mixer_, mlp_, /*paged_copy=*/true, /*require_kv_geometry=*/false);
   return true;
 }
 

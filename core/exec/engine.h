@@ -804,7 +804,6 @@ class Engine {
   // SpecController::layout_tokens; a tree is rated as none), as are the tokens no round gave.  `p` priced for
   // `sessions` decoding together: the tokens of all of them.
   double layout_rate(const LayoutRoundPrices& p, const plan::DecodedMix& mix, int sessions = 1) const;
-  void refresh_cold_layer_caps();
   void refresh_expert_cache_layers();
   void rebuild_dense_cpu_fits();
   // prices_ for the lowered plans at a context of `context` tokens, none priced yet, and what the calibration's scratch
@@ -980,7 +979,6 @@ class Engine {
   std::optional<plan::HandPlan> hand_plan_;
   plan::KeySet session_pinned_keys_;
   plan::KeySet decode_off_gpu_keys_;
-  plan::KeySet session_resident_keys_;
   // ABI 109: exact backend-packed weight object sizes reported by the load's phases 3 and 2,
   // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
   std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;

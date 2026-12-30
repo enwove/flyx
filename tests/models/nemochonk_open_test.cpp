@@ -291,9 +291,9 @@ void test_projector(const std::string& dir) {
   const std::string model = dir + "/nemochonk-nano-MXFP4.gguf", mmproj = dir + "/mmproj-nemochonk-nano.gguf";
   const std::string swapped = dir + "/bad/nemochonk-nano-MXFP4-image-ids.gguf";
   refused("two projectors", open_files(model, {}, {}, {mmproj, dir + "/mmproj-nemochonk-flash.gguf"}),
-          "nemochonk: companion file 2: a second vision projector");
+          "companion file 2: a second vision projector");
   refused("another tower's projector", open_files(model, {}, {}, {dir + "/bad/mmproj-nemochonk-nano-projector.gguf"}),
-          "nemochonk: companion file 1: not a drafter or vision projector it takes");
+          "companion file 1: no drafter, LoRA adapter or vision projector this model takes");
   refused("a tokenizer with other image tokens", open_files(swapped, {}, {}, {mmproj}),
           "nemochonk: a vision projector writes images with [IMG] as token 10; the model's tokenizer has it as 12");
   check(open_files(swapped).model && open_files(swapped, {}, unread, {mmproj}).model,

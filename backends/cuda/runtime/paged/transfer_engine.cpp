@@ -422,10 +422,10 @@ void BackgroundLane::run_job(const RestoreJob& job) {
 
 void BackgroundLane::critical_wait() {
   if (!critical_held()) return;
+  telemetry_.critical_waits.fetch_add(1, std::memory_order_relaxed);  // as it starts: a reader sees the lane held
   const auto t0 = std::chrono::steady_clock::now();
   while (critical_held()) std::this_thread::yield();
   const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
-  telemetry_.critical_waits.fetch_add(1, std::memory_order_relaxed);
   telemetry_.critical_wait_ns.fetch_add(uint64_t(ns), std::memory_order_relaxed);
   if (open_ > 0) open_timed_ = false;  // the stream idled inside the open chunk
 }

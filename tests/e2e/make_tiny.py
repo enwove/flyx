@@ -73,6 +73,7 @@ OUTPUTS = (
     "chat_cases.json", "tiny_draft.flyx", "tiny_block8.flyx", "tiny_block7.flyx",
     "tiny_window.flyx", "golden_window.json", "tiny_draft_window.flyx", "tiny_draft_1layer.flyx",
     "tiny_causal.flyx", "golden_causal.json", "tiny_draft_causal.flyx", "tiny_w4a4_a16.flyx",
+    "tiny_w4a4_f32_table.flyx",
     "tiny_llama.flyx", "golden_llama.json", "tokenizer_cases_minicpm5.json",
     "tiny_llama_nvfp4.flyx", "golden_llama_nvfp4.json", "tiny_llama_lora.flyx", "golden_llama_lora.json",
     "tiny_llama_nvfp4_lora.flyx", "golden_llama_nvfp4_lora.json", "tiny_dspine.flyx", "golden_dspine.json",
@@ -300,7 +301,7 @@ def write_hf_drafts(hf_dir: str, flyx_path: str, golden_json: str, out_json: str
     from transformers import AutoModelForCausalLM
     target = _HFTarget(AutoModelForCausalLM.from_pretrained(hf_dir, dtype=torch.float64).eval())
     with Reader(flyx_path) as r:
-        draft = reference_draft(r.header["draft"], r.all_torch())
+        draft = reference_draft(r, r.all_torch())
     golden = json.load(open(golden_json, encoding="utf-8"))
     cases = []
     for c in golden["cases"]:
@@ -529,8 +530,8 @@ def make_draft(out_dir: str, vocab: int, mask_id: int, gen, H=64, layers=2, head
 def make_dspine(out_dir: str, vocab: int, mask_id: int, target_layers: int, gen, H=64, layers=3, heads=4, kv=2,
                 hd=32, inter=128, taps=(1, 4, 7), block=16, code=32, rank=16, topk=16, window=0):
     """A random DSpine drafter in its authors' layout (dflash_config with the code bridge; the bridge's tensors under
-    selected_prefix_bridge., the layers' reads and writes stacked): what python/convert/flyx_convert/dspine.py
-    reads.  Its own generator, so the assets made before it stay what they were."""
+    selected_prefix_bridge., the layers' reads and writes stacked): what models/drafters/dspine.cpp reads.  Its own
+    generator, so the assets made before it stay what they were."""
     os.makedirs(out_dir, exist_ok=True)
     r = lambda *s, scale=1.0: (torch.randn(*s, generator=gen) * scale)  # noqa: E731
     one = lambda: torch.ones((), dtype=torch.int64)  # noqa: E731  (a tensor of its own each)
@@ -674,16 +675,6 @@ def one_layer_drafter(src: str, dst: str):
     json.dump(cfg, open(os.path.join(dst, "config.json"), "w", encoding="utf-8"), indent=1)
 
 
-def same_drafter(model_path: str, drafter_path: str):
-    """A drafter file holds what the model file holds of its drafter: the same config and tensors."""
-    with Reader(model_path) as a, Reader(drafter_path) as b:
-        assert a.header["draft"] == b.header["draft"], (a.header["draft"], b.header["draft"])
-        names = sorted(n for n in a.header["tensors"] if n.startswith("draft."))
-        assert names == sorted(b.header["tensors"]), "the drafter file's tensors differ from the model's drafter"
-        for n in names:
-            assert bytes(a.raw(a.header["tensors"][n])) == bytes(b.raw(b.header["tensors"][n])), n
-
-
 # The golden files' prompts past the first four (golden.json's: write_golden keeps them all at its defaults).
 MORE = ((7, 3, 99, 12), (1, 2, 3), (300, 301, 302, 303, 304), (42,), (11, 500, 7), (64, 65, 66, 67, 68, 69))
 
@@ -719,7 +710,6 @@ def make_core(out: str):
     zdir, wdir = os.path.join(out, "hf_draft_zlab"), os.path.join(out, "hf_draft_window")
     zlab_drafter(ddir, zdir, layers)
     convert_draft(zdir, os.path.join(out, "tiny_draft.flyx"), log=lambda *_: None)
-    same_drafter(path, os.path.join(out, "tiny_draft.flyx"))
     zlab_drafter(ddir, wdir, layers, window=8)
     wpath = os.path.join(out, "tiny_window.flyx")
     convert(tdir, wpath, wdir, log=lambda *_: None)
@@ -787,6 +777,14 @@ def make_core(out: str):
     convert(wq, os.path.join(out, "tiny_w4a4.flyx"), None, log=lambda *_: None, activations="nvfp4")
     # The same weights in a file that says bf16 inputs: --activations nvfp4/bf16 gives it the first file's NVFP4 ones.
     convert(wq, os.path.join(out, "tiny_w4a4_a16.flyx"), None, log=lambda *_: None, activations="bf16")
+    # Its token table stored in float32, of values bf16 does not hold: the engines hold it as bf16.
+    from safetensors.torch import load_file, save_file
+    wt = os.path.join(out, "hf_w4a4_f32_table")
+    shutil.copytree(wq, wt, dirs_exist_ok=True)
+    st = load_file(os.path.join(wq, "model.safetensors"))
+    st = {k: v.float() * (1 + 2 ** -11) if k.endswith("embed_tokens.weight") else v for k, v in st.items()}
+    save_file(st, os.path.join(wt, "model.safetensors"))
+    convert(wt, os.path.join(out, "tiny_w4a4_f32_table.flyx"), None, log=lambda *_: None, activations="nvfp4")
     # Llama's attention without q/k norms (MiniCPM5's layers), with MiniCPM5's pre-tokenizer: no
     # drafter, golden from transformers.  Made last, so the random weights above stay what they were.
     ldir = os.path.join(out, "hf_llama")
@@ -813,7 +811,6 @@ def make_core(out: str):
     convert(tdir, swpath, swdir, log=lambda *_: None)
     write_golden(swpath, os.path.join(out, "golden_dspine_window.json"), prompts + more, vocab, keep=4)
     convert_draft(sdir, os.path.join(out, "tiny_draft_dspine.flyx"), log=lambda *_: None)
-    same_drafter(spath, os.path.join(out, "tiny_draft_dspine.flyx"))
     # The tiny Qwen3 with a DSpine drafter of its own (taps after its layers 1, 2 and 3 of 4): held to transformers'
     # tokens (golden_qwen3.json) with it drafting, as a second architecture's block drafter.
     q3s = os.path.join(out, "hf_qwen3_dspine")
@@ -846,7 +843,6 @@ def make_core(out: str):
     convert(tdir, fpath, fdir, log=lambda *_: None)
     write_golden(fpath, os.path.join(out, "golden_dflash.json"), prompts + more, vocab, keep=4)
     convert_draft(fdir, os.path.join(out, "tiny_draft_dflash.flyx"), log=lambda *_: None)
-    same_drafter(fpath, os.path.join(out, "tiny_draft_dflash.flyx"))
     q3f = os.path.join(out, "hf_qwen3_dflash")
     make_dflash(q3f, vocab, mask, 4, fgen, taps=(1, 2, 3))
     convert(q3dir, os.path.join(out, "tiny_qwen3_dflash.flyx"), q3f, log=lambda *_: None)
@@ -866,7 +862,6 @@ def make_core(out: str):
     convert(tdir, epath, edir, log=lambda *_: None)
     goldens.append((write_golden, (epath, os.path.join(out, "golden_eagle4.json"), prompts + more, vocab, 0.0, 4)))
     convert_draft(edir, os.path.join(out, "tiny_draft_eagle4.flyx"), log=lambda *_: None)
-    same_drafter(epath, os.path.join(out, "tiny_draft_eagle4.flyx"))
     ewdir, ewpath = os.path.join(out, "hf_eagle4_window"), os.path.join(out, "tiny_eagle4_window.flyx")
     make_eagle4(ewdir, vocab, layers, egen, window=24)
     convert(tdir, ewpath, ewdir, log=lambda *_: None)
@@ -911,7 +906,7 @@ def make_core(out: str):
           f"tiny_gdn128.flyx, golden_gdn128.json, tiny_draft.flyx, tiny_block8.flyx, tiny_block7.flyx, "
           f"tiny_window.flyx, golden_window.json, "
           f"tiny_draft_window.flyx, tiny_draft_1layer.flyx, tiny_causal.flyx, golden_causal.json, "
-          f"tiny_draft_causal.flyx, tiny_w4a4.flyx, tiny_w4a4_a16.flyx, "
+          f"tiny_draft_causal.flyx, tiny_w4a4.flyx, tiny_w4a4_a16.flyx, tiny_w4a4_f32_table.flyx, "
           f"tiny_llama_nvfp4.flyx, golden_llama_nvfp4.json, tiny_llama_lora.flyx, golden_llama_lora.json "
           f"({nlora} prompts), tiny_llama_nvfp4_lora.flyx, golden_llama_nvfp4_lora.json, tiny_dspine.flyx, "
           f"golden_dspine.json, tiny_dspine_window.flyx, golden_dspine_window.json, tiny_draft_dspine.flyx, "

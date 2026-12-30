@@ -34,8 +34,9 @@ struct RoundPrices {
   // (Model::block_drafts; 0: as many as the tree is wide).
   void begin(const plan::Plans& plans, const std::vector<int>& block_drafts, int context);
   // The prices are in: the costs the controller chooses by start from them.  A drafter's wider chain costs no less
-  // than its next narrower one, a tree no less than its drafter's widest chain no wider than its trunk, a lookup round
-  // of more drafts no less than one of fewer.  strict: they cost more (equations can price two of them alike).
+  // than its next narrower one, its narrowest no less than plain decoding, a tree no less than its drafter's widest
+  // chain no wider than its trunk, a lookup round of more drafts no less than one of fewer.  strict: they cost more
+  // (equations can price two of them alike).
   void finish(const plan::Plans& plans, bool strict);
   // No round priced.
   void clear();

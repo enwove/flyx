@@ -14,12 +14,9 @@
 //  * a DSpine drafter file is taken beside the model it was made for and refused beside another, beside a block
 //    drafter already there, and when its config says what its block does not run.
 #include <cstdio>
-#include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <initializer_list>
-#include <iterator>
 #include <memory>
 #include <string>
 #include <vector>
@@ -29,6 +26,7 @@
 #include "core/os/os.h"
 #include "tests/common/check.h"
 #include "tests/core/modelfile/write_flyx.h"
+#include "tests/models/drafters/canonical_file.h"
 
 using namespace flyx;
 
@@ -513,15 +511,14 @@ void dspine_drafters(const std::string& dir) {
     check(!m && err.find("a block drafter already") != std::string::npos,
           "a DFlash2 drafter file beside a model with a DSpine drafter: refused (" + err + ")");
   }
-  // The drafter file with its "draft" config edited (the .flyx layout: 24 bytes, the header, its data from 4096).
-  std::ifstream in(file, std::ios::binary);
-  const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  uint32_t version = 0;
-  uint64_t length = 0;
-  std::memcpy(&version, bytes.data() + 8, 4);
-  std::memcpy(&length, bytes.data() + 16, 8);
-  const json header = json::parse(bytes.substr(24, length));
-  const std::string data = bytes.substr((24 + length + 4095) / 4096 * 4096);
+  // The same drafter in a file that holds it as the engine describes it, its "draft" config edited.
+  testing::FlyxParts parts = testing::drafter_parts();
+  {
+    ModelFile f;
+    std::string err;
+    check(f.open(model, &err) && f.add(file, &err), "the drafter file: " + err);
+    testing::add_canonical(models::drafters::directory_draft(f.companion(0)), &parts);
+  }
   const auto tmp = std::filesystem::temp_directory_path() /
                    ("flyx_dflash2_test_dspine_" + std::to_string(flyx::os::process_id()) + ".flyx");
   struct Edit {
@@ -533,11 +530,9 @@ void dspine_drafters(const std::string& dir) {
                         Edit{"17 candidates", [](json& d) { d["topk"] = 17; }, "the walk's candidates outside"},
                         Edit{"a window below zero", [](json& d) { d["window"] = -1; }, "invalid dimensions"},
                         Edit{"no window", [](json& d) { d.erase("window"); }, "window"}}) {
-    json h = header;
-    c.edit(h["draft"]);
-    const std::string text = h.dump();
-    check(flyx::testing::write_file(tmp.string(), flyx::testing::flyx_file(text, data, text.size(), version)),
-          "write the edited drafter file");
+    testing::FlyxParts edited = parts;
+    c.edit(edited.header["draft"]);
+    check(testing::write_flyx_parts(tmp.string(), edited), "write the edited drafter file");
     ModelFile f;
     std::string err;
     ModelFile plain;

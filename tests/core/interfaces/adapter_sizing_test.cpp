@@ -125,9 +125,8 @@ void moe_stack() {
                             + round128(H * RD);              // down's b
   check(as::block_elems(d, blk) == expected, "a routed stack: per-linear padded ranks (8, 0, 16), up omitted");
   check(as::block_bytes(d, blk) == 2 * expected, "bf16 whatever the stored type (a float32 b bills as bf16)");
-  check(as::in_padded_rank(b.moe.lora, 2) == 8 && as::out_padded_rank(b.moe.lora[2]) == 16 &&
-            as::max_padded_rank(b.moe.lora, 3) == 16,
-        "MoE padded rank helpers: in=8, out=16, max=16");
+  const as::UploadedRanks r = as::uploaded_ranks(d, as::linears(b));
+  check(r.in == 8 && r.out == 16 && r.max == 16, "a routed stack's uploaded ranks: in=8, out=16, max=16");
 }
 
 void heterogeneous_and_output_only_blocks() {
@@ -264,12 +263,10 @@ void attention_separate_gate() {
   const uint64_t expected_gate_only = round128(R * H) + round128(Q * R);
   const uint64_t expected_mixed = round128((8ull + 8ull + 16ull) * H) + round128(8ull * Q) + round128(8ull * Q) +
                                   round128(8ull * KV) + round128(16ull * Q) + round128(8ull * H);
-  flyx_lora ml[5];
-  int min_d[5], mout_d[5];
-  const int mn = as::attn_loras(d.blocks[size_t(mixed)].attn, ml, min_d, mout_d);
-  check(mn == 5 && as::in_padded_rank(ml, 4) == 32 && as::out_padded_rank(ml[4]) == 8 &&
-            as::max_padded_rank(ml, 5) == 16,
-        "separate gate mixed: attn_loras(5), in_padded_rank=32, out_padded_rank=8, max_padded_rank=16");
+  const as::BlockLinears lin = as::linears(d.blocks[size_t(mixed)]);
+  const auto& [mn, ml, min_d, mout_d] = lin;
+  const as::UploadedRanks up = as::uploaded_ranks(d, lin);
+  check(mn == 5 && up.in == 32 && up.out == 8 && up.max == 16, "separate gate mixed: 5 linears, in=32, out=8, max=16");
   check(ml[0].rank == 3 && mout_d[0] == Q && ml[1].rank == 0 && mout_d[1] == KV && ml[2].rank == 4 &&
             mout_d[2] == KV && ml[3].rank == 12 && mout_d[3] == Q && ml[4].rank == 5 && mout_d[4] == H,
         "separate gate upload order matches w_in: q, k, v, gate, o");
@@ -325,9 +322,9 @@ void packed_split_plane_sizing() {
 
   const flyx_model_desc d = dd.view();
   check(as::block_is_packed(d, d.blocks[size_t(g_blk)].gdn.lora, 5), "packed GDN detected by block_is_packed");
-  check(as::in_rank(d, d.blocks[size_t(g_blk)].gdn.lora, 4) == 40 &&
-            as::out_rank(d, d.blocks[size_t(g_blk)].gdn.lora[4]) == 20 &&
-            as::max_rank(d, d.blocks[size_t(g_blk)].gdn.lora, 5) == 30,
+  const as::UploadedRanks g_ranks = as::uploaded_ranks(d, as::linears(d.blocks[size_t(g_blk)]));
+  const as::UploadedRanks m_ranks = as::uploaded_ranks(d, as::linears(d.blocks[size_t(m_blk)]));
+  check(g_ranks.in == 40 && g_ranks.out == 20 && g_ranks.max == 30,
         "packed GDN exact unpadded ranks: in=30+7+3=40, out=20, max=30");
   check(as::align4(0) == 0 && as::align4(1) == 4 && as::align4(4) == 4 && as::align4(201) == 204,
         "align4 aligns LoRA scratch row stride to 4 floats");
@@ -343,8 +340,7 @@ void packed_split_plane_sizing() {
                           plane_bytes(200, FLYX_DT_LORA_Q4_64, I) + plane_bytes(1, FLYX_DT_LORA_Q8_64, I) +
                           plane_bytes(1, FLYX_DT_LORA_Q4_64, I) + plane_bytes(13, FLYX_DT_LORA_Q4_64, H) +
                           plane_bytes(1, FLYX_DT_LORA_Q8_64, H);
-  check(as::in_rank(d, d.blocks[size_t(m_blk)].mlp.lora, 2) == 202 &&
-            as::out_rank(d, d.blocks[size_t(m_blk)].mlp.lora[2]) == 14 && as::block_bytes(d, m_blk) == want_m,
+  check(m_ranks.in == 202 && m_ranks.out == 14 && as::block_bytes(d, m_blk) == want_m,
         "packed MLP (r4=200+1, r4=1, r4=13+1): exact unpadded split-plane bytes (~4x smaller than BF16)");
 }
 
