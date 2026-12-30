@@ -399,7 +399,7 @@ It was not measured on an RTX 3090.
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | 23.67 s, 191.14 tok/s | 13.83 s, 211.40 tok/s | 158 s, 86 tok/s | - | **12.54 s, 268.95 tok/s** |
+| RTX 5090 (32 GB) | 23.55 s, 197.22 tok/s | 13.68 s, 224.02 tok/s | 158 s, 86 tok/s | - | **12.54 s, 268.95 tok/s** |
 | RTX 4090 (24 GB) | 34 s, 93 tok/s | **24 s, 101 tok/s** | 206 s, 51 tok/s | - | - |
 | RTX 5080 (16 GB)¹ | 43.74 s, 55.27 tok/s | **25.66 s, 63.04 tok/s** | 338 s, 36 tok/s | - | 50.62 s, 35.91 tok/s |
 
