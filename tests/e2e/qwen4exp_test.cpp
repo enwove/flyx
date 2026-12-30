@@ -597,9 +597,8 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
               "mtp_full PLE tier " + std::to_string(tier) + " greedy == plain");
       }
 
-      // An adaptive MTP plan beside a PLE table off the GPU.  Host calls read a store's rows (host memory or disk), and
-      // no conditional graph body may hold one: the round graph reads them in its root (adaptive_graph.cpp), the
-      // decided branch's rows beside the target's nodes before the PLE block, so the session's rounds stop on the
+      // An adaptive MTP plan beside a PLE table off the GPU: the host reads a store's rows (host memory or disk) as the
+      // branch the device decided asks for them, with no host call in its graph, so the session's rounds stop on the
       // device at every tier (seq_stops_on_device 1, ABI 122).  A policy whose lambda prices every draft past the
       // first checkpoint above what it can give stops there, one at 0 at the last.  The tokens are plain decoding's.
       if (backend == "cuda") {

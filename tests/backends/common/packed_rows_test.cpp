@@ -531,9 +531,12 @@ void all_misses_in_flight(const std::filesystem::path& path) {
   std::vector<int32_t> ids(kRows);
   std::iota(ids.begin(), ids.end(), 0);
   // A hang guard, not a bound: a passing run never waits on this clock.  A reader that never took a queued page would
-  // hold the gather for good, with nothing to join, so the test ends there.
+  // hold the batch for good, with nothing to join, so the test ends there.
   const auto gather = [](PackedRows& s, const int32_t* rows, size_t n, uint8_t* dst, const std::string& what) {
-    auto read = std::async(std::launch::async, [&] { s.gather(rows, n, dst); });
+    auto read = std::async(std::launch::async, [&] {
+      PackedRows::AsyncBatch batch = s.issue(rows, n, dst);
+      s.collect(batch);
+    });
     if (read.wait_for(std::chrono::seconds(120)) != std::future_status::ready) {
       check(false, what + " (the gather had not returned after 120 s)");
       std::fflush(nullptr);
@@ -646,7 +649,8 @@ void readers_that_cannot_start(const std::filesystem::path& path) {
     PackedRows store(table, FLYX_PLE_DISK, 0, 0, opts);
     const size_t at_load = store.storage_bytes();
     std::vector<uint8_t> out(content.size(), 0);
-    store.gather(ids.data(), ids.size(), out.data());
+    PackedRows::AsyncBatch batch = store.issue(ids.data(), ids.size(), out.data());
+    store.collect(batch);
     check(out == content && store.stats().readers == uint64_t(kRows), "a batch grows the pool to its pages");
     check(at_load >= store.stats().readers * PackedRows::kPageSize && at_load == store.storage_bytes(),
           "the host memory counted at load covers the readers' pages the pool grows to: " + std::to_string(at_load));
@@ -851,9 +855,9 @@ void batched_reads(const std::filesystem::path& path) {
   }
 }
 
-// The default pool through read_batch (io_depth 0, four readers): a batch of at most kWakePages pages (a round of one or
-// two rows) is one read_batch call by one reader, a larger one splits evenly over as many readers as its kWakePages-page
-// chunks, all reading at once.  The gate holds each call until as many are reading
+// The default pool through read_batch (io_depth 0, four readers): a gather of at most kWakePages pages is one
+// read_batch call by the thread that asked, a larger one splits evenly over as many readers as its kWakePages-page
+// chunks, that thread among them, all reading at once.  The gate holds each call until as many are reading
 // as the batch should have at once, or every call of the batch has started: no check waits on a clock.
 void batch_readers_split(const std::filesystem::path& path) {
   constexpr size_t kOffset = 137, kStride = 170;
@@ -870,6 +874,7 @@ void batch_readers_split(const std::filesystem::path& path) {
     std::condition_variable cv;
     int calls = 0, reading = 0, most = 0, together = 1, expected_calls = 1;
     bool timed_out = false;
+    std::thread::id last_reader;
     void expect(int at_once, int n_calls) {
       std::lock_guard<std::mutex> lk(mu);
       calls = reading = most = 0;
@@ -885,6 +890,7 @@ void batch_readers_split(const std::filesystem::path& path) {
       {
         std::unique_lock<std::mutex> lk(g.mu);
         ++g.calls;
+        g.last_reader = std::this_thread::get_id();
         g.most = std::max(g.most, ++g.reading);
         g.cv.notify_all();
         // A hang guard, not a bound: a passing run never waits on this clock.
@@ -938,7 +944,8 @@ void batch_readers_split(const std::filesystem::path& path) {
           "the batch is " + std::to_string(calls) + " read_batch calls, read at once" + at + ": " +
               std::to_string(gate.calls) + " calls, " + std::to_string(gate.most) + " at once");
     if (n_pages <= PackedRows::kWakePages)
-      check(gate.calls == 1, "a batch of at most kWakePages pages wakes one reader" + at);
+      check(gate.calls == 1 && gate.last_reader == std::this_thread::get_id(),
+            "a batch of at most kWakePages pages is read by the thread that asked, no reader woken" + at);
     else
       check(gate.calls > 1 && gate.most > 1, "a batch past kWakePages pages splits over readers" + at);
   }

@@ -1977,7 +1977,6 @@ struct flyx_seq {
     if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
     if (qsa_lane.stream()) cudaStreamSynchronize(qsa_lane.stream());
     if (pass_lane.stream()) cudaStreamSynchronize(pass_lane.stream());
-    if (ple_prefetch.side()) cudaStreamSynchronize(ple_prefetch.side());
     if (profile) print_profile();
     for (auto e : prof_ev)
       if (e) cudaEventDestroy(e);
@@ -2702,9 +2701,6 @@ struct Pass {
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,
                          // kStrataAll, kStrataBoth
   int accept_width = -1; // override p->width for FLYX_NODE_ACCEPT inside adaptive verify branches (-1: p->width)
-  // An adaptive round's verify branch whose PLE rows off the device its graph's root read before it (adaptive_graph:
-  // PlePrefetcher::fetch_decided): its PLE blocks decode them from the staging slot (decode_preloaded).
-  bool ple_preloaded = false;
   // Multimodal prefill_ex overrides (device pointers; null/0 on pure-text passes and all rounds).
   const float* embeds = nullptr;
   const int32_t* embed_rows = nullptr;
@@ -2828,12 +2824,6 @@ extern const RegionImpl kGeneric;  // every node's generic implementation
 std::string node_name(const flyx_node& n, const Block* b);
 void forward(const Pass& ps, int copy_prefix = 0);
 void forward_target(const Pass& ps, int copy_prefix = 0);
-// A round's target pass in two parts around node `split` (adaptive_graph.cpp: the first PLE block whose rows are off
-// the device, read between the parts): the head runs [target_start, split) and leaves *carry as the pass's state stands
-// before node `split` (the pending work a node there would flush, flushed); the tail runs [split, end) from *carry.
-// Head then tail queue the kernels forward_target queues, in its order.
-void forward_target_head(const Pass& ps, size_t split, int copy_prefix, ResState* carry);
-void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const ResState& carry);
 // One segment [begin, end) of a segmented decode round (runtime/runner.cpp): disables internal DecodeDenseRoundGuard,
 // bounds lookahead strictly to `end`, flushes all deferred ResState work and side streams before returning, and carries
 // only {x_cur, res_n, prelude_n, loop_n} across segments in *carry (resume = false on the first segment, true after).

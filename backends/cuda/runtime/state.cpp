@@ -3322,8 +3322,7 @@ void seq_free(flyx_seq* s) {
       try {
         if (sides_failed) std::rethrow_exception(sides_failed);
         for (cudaStream_t st : {s->st, s->stage_lane.stream(), s->side.st, s->expert_side.st, s->ahead_side.st,
-                                s->gather_side.st, s->qsa_side.st, s->qsa_lane.stream(), s->pass_lane.stream(),
-                                s->ple_prefetch.side()})
+                                s->gather_side.st, s->qsa_side.st, s->qsa_lane.stream(), s->pass_lane.stream()})
           if (st) CK(cudaStreamSynchronize(st));
         if (bm->paged->direct_seq() == s) bm->paged->release_direct_kv_holds();
         if (s->session_id) bm->paged->detach_session(s->session_id);

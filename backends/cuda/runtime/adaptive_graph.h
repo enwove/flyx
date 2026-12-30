@@ -33,21 +33,17 @@ struct RoundPass {
 //   FLYX_STOP_STEP / FLYX_STOP_STEP_EARLIER: the first checkpoint's steps drafted, then stop_decide_step drafts on to
 //     the next (a conditional draft branch) or stops, verifying the checkpoint it is at or, EARLIER, the one up to it
 //     that pays.
-// A session whose PLE rows are off the device reads the decided branch's rows in the graph's root (a conditional body
-// holds no host function): the round's tokens and ids after the decision, then, beside the verify branch's nodes before
-// its first such PLE block (the target's pass split there: forward_target_head), the rows to the host and the
-// device; the branch's rest (forward_target_tail) runs once both are done.
 namespace adaptive_graph {
 
 // Whether an adaptive round of plan p stops on the device on s: its conditional graph needs graphs, and its bodies may
-// hold no host calls: no pageable K/V's gathers (the PLE store's reads are in the root).  Where it does not, the core
-// chooses fixed widths (seq_stops_on_device).
+// hold no host calls: no pageable K/V's gathers.  Where it does not, the core chooses fixed widths
+// (seq_stops_on_device).
 bool can_stop(const flyx_seq* s, const flyx_plan* p);
 
 #if CUDART_VERSION >= 12040
 // Round r of adaptive plan p on s as its conditional graph (not instantiated), with its size; false where a part of it
-// could not be captured.  Zero CPU sync; full FLYX_MAX_IN_FLIGHT pipelining; conditional handles reset to 0 on every
-// launch.
+// could not be captured.  Zero CPU sync; full FLYX_MAX_IN_FLIGHT pipelining; each launch's first decision writes every
+// conditional handle (StopCondHandles).
 bool capture(flyx_plan* p, flyx_seq* s, const RoundPass& r, cudaGraph_t* out, GraphSize* size_out);
 #endif
 

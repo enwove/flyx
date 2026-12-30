@@ -18,27 +18,49 @@ namespace ggml {
 
 namespace {
 
-__global__ void hash_rows(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, const DevParams* p,
-                          const TreeRows* tree, const int* decided, int* decided_host) {
+// The rows' ids.  ask.to: in one block, which rings once every id is in host memory.
+__global__ void hash_rows(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int rows, const DevParams* p,
+                          const TreeRows* tree, PleAsk ask) {
   pdl_wait();
   pdl_trigger();
-  const int r = blockIdx.y, head = blockIdx.x * blockDim.x + threadIdx.x, heads = (b.ngram - 1) * b.heads_per_order;
-  if (decided && r == 0 && head == 0) *decided_host = *decided;
-  if (head >= heads) return;
-  const int depth = tree_depth(tree, r), width = b.streams * b.hidden, hist = (b.taps - 1) * b.dilation;
+  const int heads = (b.ngram - 1) * b.heads_per_order;
+  const int width = b.streams * b.hidden, hist = (b.taps - 1) * b.dilation;
   const float* old = w.win + size_t(slot_of(p, kSlotCur)) * w.w_stride;
-  const int tok0 = tokens ? tokens[r] : p->anchor;
-  uint64_t hash = uint64_t(tok0) * b.multipliers[0];
-  bool ended = false;
-  for (int i = 1; i <= head / b.heads_per_order + 1; ++i) {
-    const int at = depth - i;
-    int id = b.eos;
-    if (!ended && p->position + at >= 0)
-      id = at < 0 ? __float_as_int(old[size_t(hist + at) * (width + 1) + width]) : tokens[tree_row(tree, r, at)];
-    ended = ended || id == b.eos;
-    hash ^= uint64_t(id) * b.multipliers[i];
+  for (size_t k = size_t(blockIdx.x) * blockDim.x + threadIdx.x; k < size_t(rows) * heads;
+       k += size_t(gridDim.x) * blockDim.x) {
+    const int r = int(k / heads), head = int(k % heads), depth = tree_depth(tree, r);
+    const int tok0 = tokens ? tokens[r] : p->anchor;
+    uint64_t hash = uint64_t(tok0) * b.multipliers[0];
+    bool ended = false;
+    for (int i = 1; i <= head / b.heads_per_order + 1; ++i) {
+      const int at = depth - i;
+      int id = b.eos;
+      if (!ended && p->position + at >= 0)
+        id = at < 0 ? __float_as_int(old[size_t(hist + at) * (width + 1) + width]) : tokens[tree_row(tree, r, at)];
+      ended = ended || id == b.eos;
+      hash ^= uint64_t(id) * b.multipliers[i];
+    }
+    ids[k] = int(b.offsets[head] + hash % b.moduli[head]);
   }
-  ids[size_t(r) * heads + head] = int(b.offsets[head] + hash % b.moduli[head]);
+  if (!ask.to) return;
+  __threadfence_system();  // each thread's ids reach the host before the word that says they are there
+  __syncthreads();
+  if (threadIdx.x) return;
+  ask.to->answered = 0;
+  __threadfence_system();
+  ask.to->asked = uint32_t(rows) | (ask.last ? kPleLastAsk : 0u);
+}
+
+// Holds the stream until the host has answered, for `ns` at most; the last such kernel says that it has not.
+__global__ void await_rows(PleHandover* h, unsigned long long ns, bool last) {
+  const unsigned long long since = global_ns();
+  while (!h->answered) {
+    if (global_ns() - since >= ns) {
+      if (last) h->late = 1;
+      return;
+    }
+    __nanosleep(256);
+  }
 }
 
 __device__ __forceinline__ uint16_t load_u16_unaligned(const uint8_t* p) {
@@ -236,13 +258,19 @@ __global__ void compact_replay(PleWindow w, int channels, const DevParams* p, co
 }  // namespace
 
 void ple_hash(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int rows, const DevParams* p,
-              const TreeRows* tree, cudaStream_t st, const Launch* L, const int* decided, int* decided_host) {
+              const TreeRows* tree, cudaStream_t st, const Launch* L, PleAsk ask) {
   if (!tokens && rows != 1) throw std::logic_error("ple_hash: null tokens requires rows == 1");
   const int heads = (b.ngram - 1) * b.heads_per_order;
   if (rows <= 0 || heads <= 0) return;
-  launch_dependent_if(L && pdl_on(*L), hash_rows, dim3((heads + 31) / 32, rows), dim3(32), 0, -1, st, b, w, tokens,
-                      ids, p, tree, decided, decided_host);
+  const size_t blocks = ask.to ? 1 : std::min<size_t>(65535, (size_t(rows) * heads + 255) / 256);
+  launch_dependent_if(L && pdl_on(*L), hash_rows, dim3(unsigned(blocks)), dim3(256), 0, -1, st, b, w, tokens, ids,
+                      rows, p, tree, ask);
 }
+
+void ple_await(PleHandover* h, cudaStream_t st, unsigned long long ns) {
+  for (int k = 1; k <= kPleWaits; ++k) await_rows<<<1, 1, 0, st>>>(h, ns / kPleWaits, k == kPleWaits);
+}
+
 void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out,
                 cudaStream_t st, float scale, const Launch* L) {
   if (count <= 0 || width <= 0) return;

@@ -866,7 +866,8 @@ void set_tree(flyx_seq* s, const flyx_plan* p, const flyx_gen_params* g) {
 }
 
 void check_ple_io(flyx_seq* s) {
-  if (drain_failed_ple(s, sync_stream)) throw std::runtime_error("PLE packed row read failed");
+  s->ple_prefetch.check_late();
+  if (drain_failed_ple(s, sync_stream)) throw std::runtime_error("PLE packed row read failed, or took too long");
 }
 
 int refuse_unknown_state(flyx_seq* s, const char* what) {
@@ -882,7 +883,7 @@ int refuse_unknown_state(flyx_seq* s, const char* what) {
 // (state_unknown), which the caller recovers from.
 void check_idle(flyx_seq* s, bool recover) {
   if (recover && !s->pending.empty() && !s->ple_prefetch.empty())
-    sync_stream(s);  // the callback may not have reported its failure yet
+    sync_stream(s);  // the reader may not have reported its failure yet
   if (recover) drain_failed_ple(s, sync_stream);
   else check_ple_io(s);
   if (recover && !s->pending.empty()) {
@@ -2547,6 +2548,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     {
       paged::ExpertCacheTurn turn(s->m, s->st);
       if (it != s->graph.end()) {
+        s->ple_prefetch.expect_round();
         if (it->second.segs.empty()) {
           CK(cudaGraphLaunch(it->second.exec, s->st));
         } else {

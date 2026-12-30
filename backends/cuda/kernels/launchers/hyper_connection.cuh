@@ -16,11 +16,28 @@ struct PleWindow {
   float *win, *replay;
   size_t w_stride, r_stride;
 };
-// ids: rows of them, on the device or in page-locked host memory.  decided (on the device): copied to *decided_host
-// (page-locked) with them.
+// A round's words with the host for table rows that are off the device (runtime/ple_prefetch.h), in page-locked memory,
+// each the one side's to write: a kernel rings `asked` once the ids are there, a thread of the host's that watches it
+// reads the rows and sets `answered`, which the stream waits for.  No call of the driver's lies between: a host
+// function takes 45 to 70 us there and back on Windows, and now and then several hundred, these words about 5.
+struct PleHandover {
+  alignas(64) volatile uint32_t asked;     // the round's first rows whose ids are in; kPleLastAsk with them: all of them
+  volatile uint32_t late;                  // the device's: 1 where it went on without an answer, on rows it does not have
+  alignas(64) volatile uint32_t answered;  // the host's: 1 once the rows of a last ask are read, or could not be
+};
+constexpr uint32_t kPleLastAsk = 1u << 31;
+struct PleAsk {
+  PleHandover* to = nullptr;
+  bool last = true;
+};
+// ids: rows of them, on the device or in page-locked host memory.  ask: rung once they are all in (host memory).
 void ple_hash(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int rows, const DevParams* p,
-              const TreeRows* tree, cudaStream_t st, const Launch* L = nullptr, const int* decided = nullptr,
-              int* decided_host = nullptr);
+              const TreeRows* tree, cudaStream_t st, const Launch* L = nullptr, PleAsk ask = {});
+// st's later work waits for the answer to its last ask, for `ns` at most: then h->late.  By several kernels in a row,
+// none of which comes near the 2 s after which Windows resets a display's device; a while node of the graph in their
+// place would hold back its next launch (some 250 us of a round's graph on Windows).
+constexpr int kPleWaits = 4;
+void ple_await(PleHandover* h, cudaStream_t st, unsigned long long ns = kPleWaits * 1'000'000'000ull);
 void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out,
                 cudaStream_t st, float scale = 1.f, const Launch* L = nullptr);
 void ple_gates(const float* key, const float* query, const float* value, int h, int streams, int rows, float* y,

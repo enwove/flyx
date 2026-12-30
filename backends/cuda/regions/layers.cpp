@@ -4298,8 +4298,6 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
       if (ps.batch) ple_hash_seqs(ps, b, &rv.L);
       else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st, &rv.L);
       ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st, b.scale, &rv.L);
-    } else if (ps.ple_preloaded) {
-      s->ple_prefetch.decode_preloaded(ps, b);
     } else if (ps.round) {
       s->ple_prefetch.materialize_round(ps, b);
     } else {

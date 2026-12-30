@@ -4,12 +4,15 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "backends/common/packed_rows.h"
+#include "backends/cuda/kernels/launchers/hyper_connection.cuh"
 #include "core/interfaces/prefetch_offer.h"
 #include "flyx/backend_abi.h"
 
@@ -46,22 +49,20 @@ constexpr int kPleRoundRows = FLYX_MAX_WIDE_ROWS;
 // for them there.
 //
 // A round (begin_round at the embedding, materialize_round at the block, end_pass at the pass's end) hashes its rows on
-// the device and reads them on a side stream through host functions, a capture of the round included: the read runs
-// beside the layers before the block, the round's stream waits for the rows only at the block.  Its few KiB go through
-// page-locked memory the device writes the ids to and decodes the rows from in place: a copy each way would cost the
-// round two more waits of the host and the device for one another than its bytes take.
-//
-// An adaptive round's graph (adaptive_graph.cpp), whose device picks the rows it verifies, reads them in its root, not
-// in a verify branch (a conditional body holds no host function): after its drafting and stop decision, hash_widest
-// hashes the widest branch's rows and tells the host the branch decided; fetch_decided, a branch of the root beside the
-// target's nodes before the first PLE block, reads that branch's rows; its PLE blocks decode them (decode_preloaded).
+// the device; a thread of the prefetcher's reads them, beside the layers before the block, and the round's stream waits
+// for them only at the block.  The two sides talk through words in page-locked memory (PleHandover), in a capture as
+// outside one and in a conditional body of an adaptive round's graph as in any: no host function, whose way through the
+// driver costs Windows more than the reads.  Row 0's token is there before the round drafts (ask_anchor): its read
+// goes out first.  The rows' few KiB are decoded where the reader put them, in page-locked memory: a copy each way would
+// cost the round two more waits of the host and the device for one another than its bytes take.
 //
 // Completion rules (the same as HostTransferEngine's staging): a read-ahead batch is handed to a pass only when its
 // range, tokens and n-gram history match the pass's (matches_range), and a pass waits only for the slices its rows lie
 // in; a batch dropped (a changed prompt, end_prefill, a new session) first waits for its reads in flight; a batch
 // whose read failed is dropped at once, never handed to a later pass or request; a staging slot's host side is
 // written again only after every DMA that read it has completed (slot.copied); a round's rows are written only after
-// the round before it has decoded its own (its ids are hashed on the stream that decodes them).
+// the round before it has decoded its own (its ids are hashed on the stream that decodes them); a read that failed is
+// answered as any, the session's latch set before.
 class PlePrefetcher {
  public:
   PlePrefetcher() = default;
@@ -72,13 +73,14 @@ class PlePrefetcher {
   // A lane for each PLE block of m whose table is off the device; nothing for a model with none.  `failed`: the
   // session's latch a failed read sets (flyx_seq::ple_failed).  Once a session: a later call does nothing.
   void allocate(flyx_seq* s, const flyx_bmodel* m, std::atomic<bool>* failed);
-  // Waits for the side stream and every read in flight, then gives back the events and the stream (the session's
-  // buffers are its own to free, after this).
+  // Waits for the session's stream, whose rounds may wait for the reader, and every read in flight, then ends the
+  // reader and gives back the events (the session's buffers are its own to free, after this).
   void release() noexcept;
   bool empty() const { return lanes_.empty(); }
-  cudaStream_t side() const { return side_; }
-  // Waits for the side stream and drops what its reads left (the session's stream is idle: sync_stream).
+  // Drops what rounds that did not run to their end left (the session's stream is idle: sync_stream).
   void synchronize();
+  // Sets the session's latch where a round went on without its rows (PleHandover::late).
+  void check_late() noexcept;
 
   // Early prefill prefetch (flyx_backend_api::prefetch_inputs, FLYX_PREFETCH_PLE): hashes and issues off-device table reads for [pos0, pos0 + n) in 2048-row
   // slices (single slice for n <= 2048) before prefill planning and enter_prefill.  When an earlier prefetch already
@@ -121,26 +123,16 @@ class PlePrefetcher {
   // Waits for any prefill read still in flight and gives back the pass's host memory.  Never throws.
   void end_prefill() noexcept;
 
+  // Row 0's rows asked for ahead of the round's others (its token, P->anchor, is known before the round drafts).
+  void ask_anchor(const Pass& ps);
   // A round's reads, from its embedding on (its rows' tokens built), of every lane.
   void begin_round(const Pass& ps);
   // The round's rows of block b into ps.v.b.ple_embed (begun here where begin_round did not).
   void materialize_round(const Pass& ps, const PleBlock& b);
-  // The round's stream waits for every read the pass began and did not use (a capture must end joined).
+  // The round's stream waits for every read the pass began and did not use: the next round's take their place.
   void end_pass(const Pass& ps);
-
-  // An adaptive round's graph: pre-hashes row 0 (P->anchor, already known before drafting) and issues its off-device
-  // table read asynchronously on st so row 0's I/O overlaps the drafting branch; fetch_decided collects it alongside
-  // rows 1 .. decided - 1.
-  void prefetch_anchor(const Pass& ps, cudaStream_t st);
-  // An adaptive round's graph: the ids of its first `rows` rows (ps.v.b.tokens built) of every lane and the decided
-  // branch (*bucket_dev, an index of the plan's checkpoints, as stop_decide wrote it) to the host, on ps.v.L.st.
-  void hash_widest(const Pass& ps, int rows, const int32_t* bucket_dev);
-  // Queued on st after hash_widest, in a capture of the round graph's root: the decided branch's checkpoint + 1 rows of
-  // every lane read by a host function (row 0's collected from prefetch_anchor's read where anchor_prefetched).  A read
-  // that fails sets the session's latch and leaves the rows as they were.
-  void fetch_decided(const flyx_plan* p, cudaStream_t st, bool anchor_prefetched = false);
-  // The rows fetch_decided read for block b into ps.v.b.ple_embed (ps.rows of them): kernels only.
-  void decode_preloaded(const Pass& ps, const PleBlock& b);
+  // A captured round goes out (before its launch: the launch may wait for its parts): the reader watches for its asks.
+  void expect_round() { expect(int(lanes_.size())); }
 
   // What the read-ahead did for the passes since the last reset_stats (a session's; read on its thread).
   struct Stats {
@@ -153,31 +145,6 @@ class PlePrefetcher {
   };
   const Stats& stats() const noexcept { return stats_; }
   void reset_stats() noexcept { stats_ = {}; }
-
-  // A round's read for a host function on the side stream (a capture keeps its address): `count` ids into `packed`.
-  struct Op {
-    backends::PackedRows* store = nullptr;
-    const int32_t* ids = nullptr;
-    uint8_t* packed = nullptr;
-    size_t count = 0;
-    backends::PackedRows::AsyncBatch* pending = nullptr;
-    std::atomic<bool>* failed = nullptr;
-  };
-  // fetch_decided's host function (a captured graph keeps its address): the rows of the branch *bucket decided, by
-  // rows[*bucket] rows of `heads` ids each, from `ids` into `packed`.  When `pending` is non-null, row 0 was already
-  // issued asynchronously into `packed[0 .. heads * stride)` by prefetch_anchor(), so only rows 1..rows[*bucket]-1 are
-  // issued here before collecting both batches.
-  struct DecidedOp {
-    backends::PackedRows* store = nullptr;
-    const int32_t* ids = nullptr;
-    uint8_t* packed = nullptr;
-    size_t heads = 0;
-    size_t stride = 0;
-    const int32_t* bucket = nullptr;
-    std::vector<int32_t> rows;
-    backends::PackedRows::AsyncBatch* pending = nullptr;
-    std::atomic<bool>* failed = nullptr;
-  };
 
  private:
   struct Slot {  // a prefill pass's staging
@@ -214,16 +181,23 @@ class PlePrefetcher {
     Slot slots[2];
     int32_t* round_ids = nullptr;       // kPleRoundRows rows of ids, page-locked: the round's, as the device hashes them
     uint8_t* round_packed = nullptr;    // the packed rows read for them, page-locked: the device decodes them there
-    backends::PackedRows::AsyncBatch pending;  // the round's read, issued and collected by host functions
-    std::vector<Op> ops;               // ops[R]: a round of R rows
-    bool round_open = false;
-    int round_rows = 0;
+    PleHandover* words = nullptr;       // page-locked: the round's asks and the reader's answer
+    int asked_rows = 0;                 // the rows the round being queued asked for and does not wait for yet
+    size_t read_rows = 0;               // the reader's (answer_mu_): the round's first rows that are read
+    void drop_round() noexcept {
+      read_rows = 0;
+      if (words) words->asked = 0;
+    }
     PassRows pass;
     PassRows next;  // lookahead tail past pass.end_pos() for multi-pass prefill overlap
   };
   Lane& lane_of(const PleBlock& b);
-  void issue_round(const Pass& ps, Lane& lane, const PleBlock& b);
-  void close_round(Lane& lane, cudaStream_t st);
+  // The first `rows` rows' ids hashed on the round's stream, and the ring for them.
+  void ask(const Pass& ps, Lane& lane, int rows, bool last);
+  void await(const Pass& ps, Lane& lane);
+  void expect(int asks);  // so many last asks more will ring
+  bool answer(Lane& lane) noexcept;
+  void answer_rounds() noexcept;
   bool fetch_on_device(const Pass& ps, Lane& lane, const PleBlock& b);
   // ids (rows rows at pos0) compacted by the slices that end at the rows `ends` gives (n_ends of them, the last
   // `rows`; one slice where none), and their read issued into `dst`.
@@ -252,16 +226,16 @@ class PlePrefetcher {
   void stream_segment(const Pass& ps, Lane& lane, const PleBlock& b, PassRows& seg, int32_t pos, int count,
                       int dst_row_off, int& slot_cursor);
 
-  std::vector<std::unique_ptr<Lane>> lanes_;  // stable addresses: the ops point into them
-  // fetch_decided's ops, one a lane and checkpoint list (a recapture finds its own): the graphs captured with them keep
-  // their addresses, so they stay until release.
-  std::deque<DecidedOp> decided_ops_;
-  int32_t* decided_bucket_ = nullptr;  // page-locked: the decided branch, as hash_widest wrote it
+  std::vector<std::unique_ptr<Lane>> lanes_;
   flyx_seq* s_ = nullptr;
   std::atomic<bool>* failed_ = nullptr;
   bool allocated_ = false;
-  cudaStream_t side_ = nullptr;
-  cudaEvent_t fork_ = nullptr, join_ = nullptr;
+  std::thread reader_;
+  std::mutex answer_mu_;  // a lane's reads: the reader's, and synchronize's
+  std::mutex due_mu_;     // due_ and stop_ change under it, for the reader's sleep on due_cv_
+  std::condition_variable due_cv_;
+  std::atomic<int> due_{0};  // the last asks that will ring, or rang, and have no answer yet
+  std::atomic<bool> stop_{false};
   Stats stats_;
   int32_t widest_pass_ = 0;   // the widest pass begin_prefill took since end_prefill (prefetch_prompt's rule)
   uint64_t generation_ = 0;   // the last read's Offer::generation

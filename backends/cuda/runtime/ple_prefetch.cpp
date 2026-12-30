@@ -3,65 +3,22 @@
 #include "backends/cuda/runtime/ple_prefetch.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <variant>
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/regions/layers.h"
+#include "backends/cuda/runtime/spin.h"
 #include "ops/ple/hash.h"
 
 namespace flyx::cuda {
 namespace {
 
-// Host functions of a round's read on the side stream: they run in the order the stream gives them, a capture's too.
-void CUDART_CB issue_cb(void* data) noexcept {
-  auto& op = *static_cast<PlePrefetcher::Op*>(data);
-  if (op.failed->load(std::memory_order_acquire)) return;
-  try {
-    *op.pending = op.store->issue(op.ids, op.count, op.packed);
-  } catch (...) {
-    op.failed->store(true, std::memory_order_release);
-  }
-}
-
-void CUDART_CB collect_cb(void* data) noexcept {
-  auto& op = *static_cast<PlePrefetcher::Op*>(data);
-  try {
-    op.store->collect(*op.pending);
-  } catch (...) {
-    op.failed->store(true, std::memory_order_release);
-  }
-}
-
-// An adaptive round's read (fetch_decided): its host function on the round graph's stream, after the kernel that wrote
-// the ids and the decided branch.
-void CUDART_CB read_decided_cb(void* data) noexcept {
-  auto& op = *static_cast<PlePrefetcher::DecidedOp*>(data);
-  if (op.failed->load(std::memory_order_acquire)) {
-    if (op.pending) *op.pending = {};
-    return;
-  }
-  try {
-    const int32_t b = *op.bucket;
-    if (b < 0 || size_t(b) >= op.rows.size()) throw std::out_of_range("PLE: an adaptive round decided no branch");
-    const int32_t n_rows = op.rows[size_t(b)];
-    if (op.pending) {
-      backends::PackedRows::AsyncBatch tail;
-      if (n_rows > 1) {
-        tail = op.store->issue(op.ids + op.heads, size_t(n_rows - 1) * op.heads,
-                               op.packed + op.heads * op.stride);
-      }
-      op.store->collect(*op.pending);
-      op.store->collect(tail);
-    } else {
-      op.store->gather(op.ids, size_t(n_rows) * op.heads, op.packed);
-    }
-  } catch (...) {
-    if (op.pending) *op.pending = {};
-    op.failed->store(true, std::memory_order_release);
-  }
-}
+// How long the reader watches for a ring without a pause, past the last one it saw: a prompt's pass or a device that
+// failed may hold a round's back for long.
+constexpr auto kWatchFor = std::chrono::milliseconds(50);
 
 PleWindow window_of(const flyx_seq* s, const PleBlock& b) {
   const auto& sc = s->sconv.at(size_t(b.state));
@@ -262,46 +219,48 @@ void PlePrefetcher::allocate(flyx_seq* s, const flyx_bmodel* m, std::atomic<bool
     const size_t round_ids = size_mul(size_t(kPleRoundRows), size_t(lane->heads));
     lane->round_ids = s->pinned_alloc<int32_t>(round_ids);
     lane->round_packed = s->pinned_alloc<uint8_t>(size_mul(round_ids, lane->stride));
-    lane->ops.resize(size_t(kPleRoundRows) + 1);
-    for (int n = 1; n <= kPleRoundRows; ++n)
-      lane->ops[size_t(n)] = {lane->store, lane->round_ids, lane->round_packed, size_t(n) * size_t(lane->heads),
-                              &lane->pending, failed};
+    lane->words = s->pinned_alloc<PleHandover>(1);
+    if (!s->dry) lane->words->asked = lane->words->late = lane->words->answered = 0;
     lanes_.push_back(std::move(lane));
   }
-  if (!lanes_.empty()) decided_bucket_ = s->pinned_alloc<int32_t>(1);
-  if (lanes_.empty() || s->dry) return;
-  CK(create_stream_flags(&side_, cudaStreamNonBlocking));
-  CK(create_event_flags(&fork_, cudaEventDisableTiming));
-  CK(create_event_flags(&join_, cudaEventDisableTiming));
+  if (!lanes_.empty() && !s->dry) reader_ = std::thread([this] { answer_rounds(); });
 }
 
 void PlePrefetcher::release() noexcept {
-  if (side_) cudaStreamSynchronize(side_);
+  if (reader_.joinable()) {
+    cudaStreamSynchronize(s_->st);  // a round on it waits for the reader
+    {
+      std::lock_guard lock(due_mu_);
+      stop_ = true;
+    }
+    due_cv_.notify_one();
+    reader_.join();
+  }
   for (auto& lane : lanes_) {
-    lane->pending = {};
     lane->next.reset();
     lane->pass.reset();
     for (Slot& slot : lane->slots)
       if (slot.copied) cudaEventDestroy(slot.copied);
   }
   lanes_.clear();
-  decided_ops_.clear();
-  decided_bucket_ = nullptr;
   std::vector<int32_t>().swap(ids_);
-  if (fork_) cudaEventDestroy(fork_);
-  if (join_) cudaEventDestroy(join_);
-  if (side_) cudaStreamDestroy(side_);
-  fork_ = join_ = nullptr;
-  side_ = nullptr;
 }
 
 void PlePrefetcher::synchronize() {
-  if (!side_) return;
-  CK(cudaStreamSynchronize(side_));
+  if (!reader_.joinable()) return;
+  std::lock_guard lock(answer_mu_);
+  check_late();
   for (auto& lane : lanes_) {
-    lane->pending = {};
-    lane->round_open = false;
+    lane->drop_round();
+    lane->asked_rows = 0;
+    lane->words->late = 0;
   }
+  due_ = 0;
+}
+
+void PlePrefetcher::check_late() noexcept {
+  for (auto& lane : lanes_)
+    if (lane->words && lane->words->late) failed_->store(true, std::memory_order_release);
 }
 
 PlePrefetcher::Lane& PlePrefetcher::lane_of(const PleBlock& b) {
@@ -670,94 +629,113 @@ void PlePrefetcher::materialize(const Pass& ps, const PleBlock& b) {
 
 // ---- rounds -----------------------------------------------------------------------------------
 
-void PlePrefetcher::issue_round(const Pass& ps, Lane& lane, const PleBlock& b) {
-  const int R = ps.rows;
-  if (R < 1 || R > kPleRoundRows) throw std::logic_error("cuda: a round of " + std::to_string(R) + " PLE rows");
-  const cudaStream_t st = ps.v.L.st;
-  ple_hash(b.dims, window_of(ps.s, b), ps.v.b.tokens, lane.round_ids, R, ps.s->P, tree_of(ps), st);
-  CK(cudaEventRecord(fork_, st));
-  CK(cudaStreamWaitEvent(side_, fork_, 0));
-  CK(cudaLaunchHostFunc(side_, issue_cb, &lane.ops[size_t(R)]));
-  lane.round_open = true;
-  lane.round_rows = R;
+void PlePrefetcher::ask(const Pass& ps, Lane& lane, int rows, bool last) {
+  if (rows < 1 || rows > kPleRoundRows)
+    throw std::logic_error("cuda: a round of " + std::to_string(rows) + " PLE rows");
+  const auto& b = std::get<PleBlock>(ps.s->m->blocks[size_t(lane.block)]);
+  ple_hash(b.dims, window_of(ps.s, b), last ? ps.v.b.tokens : nullptr, lane.round_ids, rows, ps.s->P,
+           last ? tree_of(ps) : nullptr, ps.v.L.st, nullptr, {lane.words, last});
+  if (!last) return;
+  lane.asked_rows = rows;
+  cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(ps.v.L.st, &capturing));
+  if (capturing == cudaStreamCaptureStatusNone) expect(1);  // a captured one: as its graph goes out (expect_round)
 }
 
-void PlePrefetcher::close_round(Lane& lane, cudaStream_t st) {
-  CK(cudaLaunchHostFunc(side_, collect_cb, &lane.ops[size_t(lane.round_rows)]));
-  CK(cudaEventRecord(join_, side_));
-  CK(cudaStreamWaitEvent(st, join_, 0));
-  lane.round_open = false;
+void PlePrefetcher::await(const Pass& ps, Lane& lane) {
+  ple_await(lane.words, ps.v.L.st);
+  lane.asked_rows = 0;
+}
+
+void PlePrefetcher::ask_anchor(const Pass& ps) {
+  for (auto& lane : lanes_) ask(ps, *lane, 1, false);
 }
 
 void PlePrefetcher::begin_round(const Pass& ps) {
   for (auto& lane : lanes_)
-    if (!lane->round_open) issue_round(ps, *lane, std::get<PleBlock>(ps.s->m->blocks[size_t(lane->block)]));
+    if (!lane->asked_rows) ask(ps, *lane, ps.rows, true);
 }
 
 void PlePrefetcher::materialize_round(const Pass& ps, const PleBlock& b) {
   Lane& lane = lane_of(b);
-  const cudaStream_t st = ps.v.L.st;
-  if (lane.round_open && lane.round_rows != ps.rows) close_round(lane, st);
-  if (!lane.round_open) issue_round(ps, lane, b);
-  close_round(lane, st);
-  decode_preloaded(ps, b);
+  if (lane.asked_rows && lane.asked_rows != ps.rows) await(ps, lane);
+  if (!lane.asked_rows) ask(ps, lane, ps.rows, true);
+  await(ps, lane);
+  ple_decode(lane.round_packed, lane.stride, b.dtype, b.dims.row_width, nullptr, ps.rows * lane.heads,
+             ps.v.b.ple_embed, ps.v.L.st, b.scale, &ps.v.L);
 }
 
 void PlePrefetcher::end_pass(const Pass& ps) {
   for (auto& lane : lanes_)
-    if (lane->round_open) close_round(*lane, ps.v.L.st);
+    if (lane->asked_rows) await(ps, *lane);
 }
 
-// ---- adaptive rounds --------------------------------------------------------------------------
-
-void PlePrefetcher::prefetch_anchor(const Pass& ps, cudaStream_t st) {
-  for (auto& lp : lanes_) {
-    Lane& lane = *lp;
-    const auto& b = std::get<PleBlock>(ps.s->m->blocks[size_t(lane.block)]);
-    ple_hash(b.dims, window_of(ps.s, b), nullptr, lane.round_ids, 1, ps.s->P, nullptr, st);
-    CK(cudaLaunchHostFunc(st, issue_cb, &lane.ops[1]));
+void PlePrefetcher::expect(int asks) {
+  {
+    std::lock_guard lock(due_mu_);
+    due_ += asks;
   }
+  due_cv_.notify_one();
 }
 
-// A row's ids read only its own token and those before it (ple_hash): the widest branch's ids hold every narrower
-// branch's, and rows past the drafts a stopped step drafted hash stale drafts into ids no branch reads.
-void PlePrefetcher::hash_widest(const Pass& ps, int rows, const int32_t* bucket_dev) {
-  if (rows < 1 || rows > kPleRoundRows) throw std::logic_error("cuda: an adaptive round of " + std::to_string(rows) +
-                                                               " PLE rows");
-  for (auto& lane : lanes_) {
-    const auto& b = std::get<PleBlock>(ps.s->m->blocks[size_t(lane->block)]);
-    ple_hash(b.dims, window_of(ps.s, b), ps.v.b.tokens, lane->round_ids, rows, ps.s->P, tree_of(ps), ps.v.L.st, nullptr,
-             bucket_dev, decided_bucket_);
+// The lane's ring, where it asks for more rows than are read: this thread reads them, and answers the last ask.  Rows
+// that could not be read are answered too: the round ends, and its caller finds the latch.
+bool PlePrefetcher::answer(Lane& lane) noexcept {
+  if (!lane.words->asked) return false;
+  std::lock_guard lock(answer_mu_);
+  const uint32_t word = lane.words->asked;
+  std::atomic_thread_fence(std::memory_order_acquire);  // the ids it rang for
+  const size_t rows = word & ~kPleLastAsk, heads = size_t(lane.heads), first = lane.read_rows * heads;
+  const bool last = word & kPleLastAsk;
+  if (!last && rows <= lane.read_rows) return false;
+  try {
+    if (rows > lane.read_rows && !failed_->load(std::memory_order_acquire))
+      lane.store->gather(lane.round_ids + first, rows * heads - first, lane.round_packed + first * lane.stride);
+  } catch (...) {
+    failed_->store(true, std::memory_order_release);
   }
+  lane.read_rows = rows;
+  if (last) {
+    lane.drop_round();
+    --due_;
+    std::atomic_thread_fence(std::memory_order_release);  // the rows, and the word taken back, before the answer
+    lane.words->answered = 1;
+  }
+  return true;
 }
 
-void PlePrefetcher::fetch_decided(const flyx_plan* p, cudaStream_t st, bool anchor_prefetched) {
-  std::vector<int32_t> branch_rows;
-  for (const int c : p->checkpoints) {
-    if (c < 0 || c > p->width) throw std::logic_error("cuda: an adaptive round's branch past its PLE rows");
-    branch_rows.push_back(c + 1);
-  }
-  for (auto& lp : lanes_) {
-    Lane& lane = *lp;
-    backends::PackedRows::AsyncBatch* pending = anchor_prefetched ? &lane.pending : nullptr;
-    DecidedOp* op = nullptr;
-    for (DecidedOp& o : decided_ops_)
-      if (o.ids == lane.round_ids && o.rows == branch_rows && o.pending == pending) op = &o;
-    if (!op) {
-      decided_ops_.push_back({lane.store, lane.round_ids, lane.round_packed, size_t(lane.heads), lane.stride,
-                              decided_bucket_, branch_rows, pending, failed_});
-      op = &decided_ops_.back();
+// The reader's thread.  Nothing wakes it at a ring: it watches the words while a round is out, but sleeps through most
+// of the time from a round's answer to the next round's first ask, as the last rounds had it (the shortest at once, a
+// longer one a tenth at a time: a prompt's pass between two rounds says nothing of the next).
+void PlePrefetcher::answer_rounds() noexcept {
+  using Clock = std::chrono::steady_clock;
+  auto last = Clock::now();
+  double quiet_us = 0;
+  bool between = false;  // the last round is answered whole, and the next has not asked
+  while (true) {
+    if (!due_) {
+      std::unique_lock lock(due_mu_);
+      due_cv_.wait(lock, [&] { return stop_ || due_; });
+      last = Clock::now();
+      between = false;
     }
-    CK(cudaLaunchHostFunc(st, read_decided_cb, op));
+    if (stop_) return;
+    const int out = due_;
+    const auto now = Clock::now();
+    bool rung = false;
+    for (auto& lane : lanes_) rung = answer(*lane) || rung;
+    if (rung) {
+      if (between)
+        quiet_us = std::min(1.1 * quiet_us + 100, std::chrono::duration<double, std::micro>(now - last).count());
+      last = Clock::now();
+      between = due_ < out;
+      if (between && due_ && quiet_us > 1000) sleep_us(int64_t(0.8 * quiet_us - 300));
+    } else if (now - last < kWatchFor) {
+      relax();
+    } else {
+      sleep_us(500);
+    }
   }
-}
-
-void PlePrefetcher::decode_preloaded(const Pass& ps, const PleBlock& b) {
-  Lane& lane = lane_of(b);
-  const int R = ps.rows;
-  if (R < 1 || R > kPleRoundRows) throw std::logic_error("cuda: a round of " + std::to_string(R) + " PLE rows");
-  ple_decode(lane.round_packed, lane.stride, b.dtype, b.dims.row_width, nullptr, R * lane.heads, ps.v.b.ple_embed,
-             ps.v.L.st, b.scale, &ps.v.L);
 }
 
 }  // namespace flyx::cuda

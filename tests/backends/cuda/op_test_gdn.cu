@@ -1,5 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Kernel tests: gated delta nets: the round kernel, the chunked prefill recurrence, the grouped conv.
+#include <atomic>
+#include <chrono>
+#include <thread>
+
 #include "tests/backends/cuda/op_test.cuh"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
@@ -3570,17 +3574,74 @@ void test_ple() {
   ple_hash(b, w, tokens, keys, R, p, nullptr, 0);
   int hits[R * 2];
   CK(cuda_copy(hits, keys, sizeof hits, cudaMemcpyDeviceToHost));
-  {  // The ids straight into page-locked memory, and the round's decided branch with them.
-    int* host = nullptr;
-    CK(cudaHostAlloc(&host, (R * 2 + 1) * sizeof(int), cudaHostAllocMapped));
-    std::fill_n(host, R * 2 + 1, -1);
-    const int branch = 5;
-    ple_hash(b, w, tokens, host, R, p, nullptr, 0, nullptr, upload_values(&branch, 1), host + R * 2);
-    CK(cudaDeviceSynchronize());
-    if (std::memcmp(host, hits, sizeof hits) || host[R * 2] != branch) {
-      ++g_fail;
-      std::printf("  FAIL ple_hash into host memory\n");
+  {  // The ids straight into page-locked memory, and the ring for them: the host finds every id once it sees the word.
+    struct Host {
+      PleHandover words;
+      int ids[R * 2];
+    }* host = nullptr;
+    CK(cudaHostAlloc(&host, sizeof *host, cudaHostAllocMapped));
+    volatile uint32_t &asked = host->words.asked, &answered = host->words.answered;
+    for (const bool last : {false, true}) {
+      std::fill_n(host->ids, R * 2, -1);
+      asked = 0;
+      answered = 1;  // an earlier round's
+      ple_hash(b, w, tokens, host->ids, R, p, nullptr, 0, nullptr, {&host->words, last});
+      (void)cudaStreamQuery(0);  // Windows keeps a launch back until something asks for it
+      uint32_t word = 0;
+      for (const auto since = std::chrono::steady_clock::now();
+           !(word = asked) &&
+           std::chrono::steady_clock::now() - since < std::chrono::seconds(5);)
+        std::this_thread::yield();
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (word != (uint32_t(R) | (last ? kPleLastAsk : 0u)) || std::memcmp(host->ids, hits, sizeof hits) || answered) {
+        ++g_fail;
+        std::printf("  FAIL ple_hash into host memory (word %x)\n", word);
+      }
+      CK(cudaDeviceSynchronize());
     }
+    // What follows ple_await runs once the host has answered: an answer there before, or after a while; eagerly
+    // and in a graph, launched twice.
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    auto* seen = dev<uint32_t>(1);
+    auto after = [&] {
+      ple_await(&host->words, st);
+      CK(cudaMemcpyAsync(seen, const_cast<uint32_t*>(&host->words.answered), sizeof *seen, cudaMemcpyHostToDevice, st));
+    };
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    after();
+    CK(cudaStreamEndCapture(st, &graph));
+    CK(cudaGraphInstantiate(&exec, graph, 0));
+    for (const bool captured : {false, true, true})
+      for (const int ms : {0, 2, 20}) {
+        answered = ms ? 0 : 7;
+        CK(cudaMemset(seen, 0, sizeof *seen));
+        if (captured) CK(cudaGraphLaunch(exec, st));
+        else after();
+        if (ms) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+          const bool waits = cudaStreamQuery(st) == cudaErrorNotReady;
+          answered = 7;
+          if (!waits) ++g_fail, std::printf("  FAIL ple_await did not wait (%d ms, captured %d)\n", ms, captured);
+        }
+        CK(cudaStreamSynchronize(st));
+        uint32_t got = 0;
+        CK(cuda_copy(&got, seen, sizeof got, cudaMemcpyDeviceToHost));
+        if (got != 7) ++g_fail, std::printf("  FAIL ple_await: %u (%d ms, captured %d)\n", got, ms, captured);
+      }
+    // An answer that never comes: the stream goes on and says so; one that came says nothing.
+    for (const bool never : {false, true}) {
+      answered = !never;
+      host->words.late = 0;
+      ple_await(&host->words, st, 8'000'000);
+      CK(cudaStreamSynchronize(st));
+      if (host->words.late != never) ++g_fail, std::printf("  FAIL ple_await: late %u\n", unsigned(host->words.late));
+    }
+    CK(cudaGraphExecDestroy(exec));
+    CK(cudaGraphDestroy(graph));
+    CK(cudaStreamDestroy(st));
     CK(cudaFreeHost(host));
   }
   {  // Row 0 anchor-only hash (tokens == nullptr) must match tokens[0] bit-for-bit, with history too.

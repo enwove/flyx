@@ -120,16 +120,15 @@ struct DevStopState {
   int32_t decision;
   int32_t verify_bucket;
 };
-// h[j]: verify branch j's conditional (0: none).  tail[j]: the same branch's second part where the round's target pass
-// runs in two parts (adaptive_graph.cpp: around a PLE block whose rows are read between them), set with h[j].
+// An adaptive round's conditionals (0: none): verify[j] verifies checkpoint j, draft[j] drafts on to it.  The round's
+// first decision writes them all: a handle with a default has the driver set it between two launches, which holds the
+// next round back (some 60 us on Windows).
 struct StopCondHandles {
-  unsigned long long h[FLYX_MAX_STOP_BUCKETS];
-  unsigned long long tail[FLYX_MAX_STOP_BUCKETS];
+  unsigned long long verify[FLYX_MAX_STOP_BUCKETS], draft[FLYX_MAX_STOP_BUCKETS];
 };
 void stop_decide_step(const float* prob, const float* margin, const flyx_stop_policy* pol, DevStopState* state,
-                      int bucket, int cur_w, unsigned long long h_next_draft, StopCondHandles h_ver,
-                      bool earlier_prefix, cudaStream_t st);
+                      int bucket, int cur_w, StopCondHandles h, bool earlier_prefix, cudaStream_t st);
 void stop_decide_block(const float* prob, const float* margin, const flyx_stop_policy* pol, DevStopState* state,
-                       StopCondHandles h_ver, cudaStream_t st);
+                       StopCondHandles h, cudaStream_t st);
 
 }  // namespace flyx::cuda

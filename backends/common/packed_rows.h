@@ -61,10 +61,11 @@ class PackedRows {
   // Pages one reader keeps in flight through read_batch: the depth of DirectFile::read_pages_batch's window on
   // Windows (its IOCP keeps 256 reads in flight).
   static constexpr size_t kBatchPages = 256;
-  // Pages a batch wakes a batch reader for.  A thread takes about as long to submit this many reads as the device to
-  // answer one, so past them a second thread's submissions pay for its wake: 112 random pages of a file on an NVMe SSD
-  // (Windows 11, Ryzen 7 9800X3D) in 1.37 ms from one thread, 1.07 from two, 1.03 from four; 48 in 0.86, 0.72, 0.66.
-  static constexpr size_t kWakePages = 32;
+  // Pages a batch wakes a batch reader for.  A thread takes about as long to submit this many reads as another takes to
+  // wake, so past them its submissions pay for that: a decode round's 42 pages, of rows no round had read before, kept
+  // the device waiting for a median 390 us with a reader for every 32, 300 for every 14, 250 for every 8 (Windows 11,
+  // Ryzen 7 9800X3D, an NVMe SSD).
+  static constexpr size_t kWakePages = 8;
   // Pages one batch reader claims per work unit: 4x kBatchPages so read_pages_batch's sliding window stays full
   // across 1024 pages (4x fewer drain-to-0 pipeline bubbles) while PrefetchVirtualMemory batches wider ranges.
   static constexpr size_t kUnitPages = 1024;
@@ -411,14 +412,7 @@ class PackedRows {
 
   // Submits a batch of row lookups asynchronously. `rows` is consumed synchronously before return;
   // `dst` must remain valid until collect() completes.
-  AsyncBatch issue(const int32_t* rows, size_t n, uint8_t* dst) {
-    if (n < 2 || !resident_.empty() || std::is_sorted(rows, rows + n))
-      return issue_ordered(rows, n, dst, [](size_t i) { return i; });
-    std::vector<size_t> order(n);
-    std::iota(order.begin(), order.end(), 0);
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return rows[a] < rows[b]; });
-    return issue_ordered(rows, n, dst, [&order](size_t i) { return order[i]; });
-  }
+  AsyncBatch issue(const int32_t* rows, size_t n, uint8_t* dst) { return issue_slots(rows, n, dst, false); }
 
   // Each distinct row once, shared by every slot that uses it. Optional slice ends partition the slots,
   // not the sorted rows. Empty slices (even a run of them) are valid.
@@ -505,10 +499,19 @@ class PackedRows {
   }
 
  private:
+  AsyncBatch issue_slots(const int32_t* rows, size_t n, uint8_t* dst, bool read_here) {
+    if (n < 2 || !resident_.empty() || std::is_sorted(rows, rows + n))
+      return issue_ordered(rows, n, dst, [](size_t i) { return i; }, 1, nullptr, read_here);
+    std::vector<size_t> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return rows[a] < rows[b]; });
+    return issue_ordered(rows, n, dst, [&order](size_t i) { return order[i]; }, 1, nullptr, read_here);
+  }
+
   // Slot order enumerates non-decreasing row ids. Sliced batches already have one slot per distinct row.
   template <class SlotOf>
   AsyncBatch issue_ordered(const int32_t* rows, size_t n, uint8_t* dst, const SlotOf& slot_of,
-                           size_t parts = 1, const uint32_t* first_slice = nullptr) {
+                           size_t parts = 1, const uint32_t* first_slice = nullptr, bool read_here = false) {
     batches_.fetch_add(1, std::memory_order_relaxed);
     if (n == 0) return {};
 
@@ -602,41 +605,48 @@ class PackedRows {
     // finds no reader waiting loses no page.  The pool grows before the batch is queued, and the batch is queued only
     // where a reader will take it: a reader that could not start leaves nothing queued against `dst` that the caller
     // holds no handle to wait for.  A batch read through read_batch splits evenly over the readers it wakes (each
-    // part of a sliced batch does, the parts in turn).
+    // part of a sliced batch does, the parts in turn).  read_here: the caller's thread, awake, is one of the readers.
     const size_t n_pages = state->pages.size();
     const size_t wake_pages = table_.read_batch ? kWakePages : 1;
-    size_t wake = 0;
+    size_t wake = std::min((n_pages + wake_pages - 1) / wake_pages, std::max<size_t>(1, max_readers_)) - read_here;
     {
       std::lock_guard<std::mutex> lk(queue_mu_);
-      const size_t want = (n_pages + wake_pages - 1) / wake_pages;
-      if (workers_.size() < max_readers_) grow_readers(std::min(max_readers_, want));
-      if (!workers_.empty()) {
-        wake = std::min(want, workers_.size());
-        state->part_chunk.assign(parts, 1);
-        state->part_units.assign(parts + 1, 0);
-        for (size_t s = 0; s < parts; ++s) {
-          const size_t pages = state->part_pages[s + 1] - state->part_pages[s];
-          const size_t chunk = std::max<size_t>(1, std::min(chunk_pages_, (pages + wake - 1) / wake));
-          state->part_chunk[s] = chunk;
-          state->part_units[s + 1] = state->part_units[s] + (pages + chunk - 1) / chunk;
-        }
-        wake = std::min(wake, state->units());
-        queue_.push_back(state);
+      grow_readers(std::min(max_readers_, wake));
+      wake = std::min(wake, workers_.size());
+      const size_t readers = std::max<size_t>(1, wake + read_here);
+      state->part_chunk.assign(parts, 1);
+      state->part_units.assign(parts + 1, 0);
+      for (size_t s = 0; s < parts; ++s) {
+        const size_t pages = state->part_pages[s + 1] - state->part_pages[s];
+        const size_t chunk = std::max<size_t>(1, std::min(chunk_pages_, (pages + readers - 1) / readers));
+        state->part_chunk[s] = chunk;
+        state->part_units[s + 1] = state->part_units[s] + (pages + chunk - 1) / chunk;
       }
+      wake = std::min(wake, state->units() - read_here);
+      if (wake) queue_.push_back(state);
     }
-    if (wake == 0) {  // no reader (io_threads 0, or none could start): the caller's thread reads the pages
-      AlignedSlab local_pages;
-      const size_t chunk = std::min(chunk_pages_, n_pages);
-      if (!local_pages.allocate(chunk * kPageSize, kPageSize))
-        throw std::runtime_error("PLE: failed to allocate aligned page buffer");
-      std::vector<flyx_page_read> local_reqs;
-      for (size_t s = 0; s < parts; ++s)
-        for (size_t p = state->part_pages[s]; p < state->part_pages[s + 1]; p += chunk)
-          process_pages(*state, s, p, std::min(state->part_pages[s + 1], p + chunk), local_pages.data(), &local_reqs);
+    if (!wake) {  // no reader to wake (one chunk, io_threads 0, or none could start): the caller's thread reads it all
+      if (!read_units(*state)) throw std::runtime_error("PLE: failed to allocate aligned page buffer");
       return AsyncBatch(std::move(state));
     }
     for (size_t i = 0; i < wake; ++i) queue_cv_.notify_one();
-    return AsyncBatch(std::move(state));
+    AsyncBatch batch(state);
+    if (read_here) read_units(*state);
+    return batch;
+  }
+
+  // The caller's thread reads the batch's units as a reader does, until none is left; false: no pages to read into.
+  bool read_units(BatchState& batch) {
+    AlignedSlab pages;
+    if (!pages.allocate(*std::max_element(batch.part_chunk.begin(), batch.part_chunk.end()) * kPageSize, kPageSize))
+      return false;
+    std::vector<flyx_page_read> reqs;
+    for (size_t k; (k = batch.next_unit.fetch_add(1, std::memory_order_relaxed)) < batch.units();) {
+      size_t part = 0, begin = 0, end = 0;
+      batch.unit(k, &part, &begin, &end);
+      process_pages(batch, part, begin, end, pages.data(), &reqs);
+    }
+    return true;
   }
 
  public:
@@ -676,8 +686,9 @@ class PackedRows {
     throw_if_failed(state);
   }
 
+  // The rows at once: the caller's thread reads its share instead of sleeping while others read them all.
   void gather(const int32_t* rows, size_t n, uint8_t* dst) {
-    AsyncBatch batch = issue(rows, n, dst);
+    AsyncBatch batch = issue_slots(rows, n, dst, true);
     collect(batch);
   }
 
