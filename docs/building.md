@@ -39,6 +39,36 @@ ctest --preset dev --output-on-failure
 
 Build outputs in `<build-dir>/bin`: `flyx` (CLI + `flyx serve`; `flyx-server` symlink on Linux), `flyx-ui` / `flyx-ui.exe` (native CPUI desktop console, when `FLYX_BUILD_UI` is enabled), `libflyx.so` / `flyx.dll` (C API), `libflyx-cuda.so` / `libflyx-cuda.dll`, `libflyx-cpu_ref.so` / `libflyx-cpu_ref.dll`, and test/benchmark executables.
 
+### Incremental builds
+
+Give each worktree and configuration its own build directory. Keep using it as you edit. The CLI loads the
+backends at run time, so building just `flyx-cli` can leave an old plugin in place. The `flyx-runtime` target
+builds the CLI, C API and configured backend modules together. Add individual tests or benchmarks as needed.
+
+```sh
+build="$HOME/flyx-build-experiment"
+cmake --preset dev -B "$build" -DFLYX_BUILD_UI=OFF
+cmake --build "$build" --target flyx-runtime
+cmake --build "$build" --target flyx-runtime golden_test cuda_op_test  # CUDA build
+# Finish the full build and verification in the same directory.
+cmake --build "$build"
+ctest --preset gpu --test-dir "$build"
+```
+
+On Windows, dot-source `tools/windows/vsenv.ps1` before both configuration and compilation. Use `dev-windows` and
+`gpu-windows` in place of `dev` and `gpu`. A change in console encoding can prevent Ninja from recognizing MSVC's
+localized header paths. If `ninja -C BUILD -t deps` reports zero dependencies for objects with headers, configure
+a fresh build directory in the same environment before relying on incremental builds.
+
+Install a compiler cache before configuring. To select one explicitly, pass `-DFLYX_COMPILER_CACHE=ON` and
+`-DFLYX_CACHE_PROGRAM=/path/to/ccache`. Check `ccache -s` or `sccache --show-stats` after a rebuild. In an
+ephemeral container, keep `CCACHE_DIR` or `SCCACHE_DIR` on trusted persistent storage if available. Use the same
+compiler, source paths and flags for the best chance of reuse. Choose `CMAKE_BUILD_PARALLEL_LEVEL` to fit the
+container's CPU and memory limits, especially for concurrent `nvcc` processes.
+
+On Linux and WSL, `STEP=runtime bash tools/quickstart.sh` builds the same runtime target. `STEP=build` builds
+everything and `STEP=test` runs the GPU preset. Set `BUILD` to the same path for all three steps.
+
 ---
 
 ## 3. Key CMake Options
@@ -55,7 +85,7 @@ Build outputs in `<build-dir>/bin`: `flyx` (CLI + `flyx serve`; `flyx-server` sy
 | `FLYX_CUDA_COMPRESS` | empty (`nvcc`'s default) / `size` | `nvcc --compress-mode` of the CUDA fatbins. |
 | `FLYX_TUNE_CANDIDATES` | `ON` / `OFF` | Compile all tuning candidates. `OFF` keeps what a released model runs by default: each cubin's configurations are those of the tables it runs, for the architectures in `FLYX_CUDA_ARCHS`; kernels that only a measurement option asks for are left out, and the option refused ([server.md](server.md) names them); and so are attention shapes of no released model ([below](#attention-shapes-of-a-release-build)). |
 | `FLYX_HOST_SIZE` | `OFF` / `ON` | MSVC: compile the host code for size (`/Os`), all but the files that work through a prompt, a file's bytes, a picture or a plan's candidates (`flyx_for_size` in [CMakeLists.txt](../CMakeLists.txt)). |
-| `FLYX_COMPILER_CACHE` | `ON` (Linux) / `OFF` (Win) | Auto-use `sccache` (C++ & `nvcc`) or `ccache` (C++) if on `PATH`. |
+| `FLYX_COMPILER_CACHE` | `ON` (Linux) / `OFF` (Win) | Use `sccache` or `ccache` if on `PATH`. Cache support for MSVC, precompiled headers and `nvcc` depends on the tool and version. |
 
 ### Attention shapes of a release build
 

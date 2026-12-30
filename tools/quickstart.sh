@@ -6,6 +6,7 @@
 #
 #   bash tools/quickstart.sh             # everything
 #   STEP=build bash tools/quickstart.sh  # one step: deps | build | test | fetch | convert | check | serve | bench
+#   STEP=runtime bash tools/quickstart.sh  # CLI, C API and backend modules only, in the same build tree
 #
 # No sudo needed.  Python packages go to a venv in the WSL home ($VENV), the
 # build tree to $BUILD and models to $MODELS, all on the Linux file system:
@@ -98,7 +99,7 @@ if want deps; then CUR=deps
   . "$VENV/bin/activate"
   run "pip" python -m pip install -q -U pip
   run "python packages" python -m pip install -q "cmake>=3.24" ninja sccache "torch==2.15.0" transformers tokenizers \
-      gguf safetensors "huggingface_hub[cli]"
+      gguf safetensors tiktoken pillow "huggingface_hub[cli]"
   # A toolkit outside the venv is the user's choice; the venv's own (PyPI's) is quickstart's, held at these versions:
   # pip runs where one of them is missing or at another version.
   CUDA_PINS=("nvidia-cuda-nvcc==13.5.79.post1" "nvidia-nvvm==13.5.79" "nvidia-cuda-runtime==13.5.76"
@@ -119,13 +120,16 @@ fi
 [[ -f "$VENV/bin/activate" ]] && . "$VENV/bin/activate"
 find_nvcc || NVCC=""
 
-if want build; then CUR=build
+if want build || [[ "$STEP" == runtime ]]; then
+  CUR=build
   [[ -n "$NVCC" ]] || { echo "no nvcc: run 'STEP=deps bash tools/quickstart.sh' first"; exit 1; }
-  run "configure" cmake -S . -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER="$NVCC"
-  run "build" ninja -C "$BUILD"
+  target=()
+  if [[ "$STEP" == runtime ]]; then CUR=runtime; target=(--target flyx-runtime); fi
+  run "configure" cmake --preset dev -B "$BUILD" -DCMAKE_CUDA_COMPILER="$NVCC"
+  run "build" cmake --build "$BUILD" "${target[@]}"
 fi
 if want test; then CUR=test
-  (cd "$BUILD" && run "all tests" ctest --output-on-failure)
+  run "all tests" ctest --preset gpu --test-dir "$BUILD" --no-tests=error
 fi
 if want fetch; then CUR=fetch
   run "Qwen3.5-4B" hf download Qwen/Qwen3.5-4B --local-dir "$MODELS/Qwen3.5-4B"

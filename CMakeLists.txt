@@ -615,6 +615,13 @@ if(FLYX_CUDA)
   endif()
 endif()
 
+# The CLI loads backend modules at run time, so building the executable alone can leave a stale backend.
+add_custom_target(flyx-runtime)
+add_dependencies(flyx-runtime flyx-cli flyx flyx-cpu_ref)
+if(TARGET flyx-cuda)
+  add_dependencies(flyx-runtime flyx-cuda)
+endif()
+
 string(TOUPPER "${FLYX_BUILD_UI}" _flyx_build_ui_upper)
 if(_flyx_build_ui_upper MATCHES "^(ON|TRUE|1)$")
   set(_flyx_ui_mode "REQUIRED")
