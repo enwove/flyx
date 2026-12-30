@@ -198,7 +198,9 @@ requires bit-exact whole experts. For other forced splits, placement and worker 
   to the CPU (`cache_split_fit`, `HybridPublish::gateless`, N = I). Both projections use MXFP4 on 8-bit inputs.
   The CPU and GPU evaluate squared ReLU with `situ_exact::relu2` under either `moe_situ` setting.
   Nonpositive inputs give +0 and NaNs propagate. A positive input v gives v² when `act_limit` is zero,
-  otherwise `(limit * tanh(v / limit))²` with the `tanh` in `situ_exact.h`.
+  otherwise `(limit * tanh(v / limit))²` with the `tanh` in `situ_exact.h`. Its two ranges of
+  `expm1(x)` share one polynomial evaluation. For x below ln(2)/2 the reduction uses k = 0, giving
+  exactly x to the polynomial, and returns its result before adding 1.
 
 **MXFP4 reduction.** For each group u of 32, the integer dot of doubled codes and signed 8-bit inputs is exact.
 The weight scale, half of `2^(e - 127)`, is positive, finite and exactly representable in bf16 for every e.

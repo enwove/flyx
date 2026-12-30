@@ -247,6 +247,12 @@ void sparse_rows(std::mt19937& rng) {
 
 void activation(std::mt19937& rng) {
   std::vector<float> v = {0.f, -0.f, -1.f, 1e-30f, 1e-42f, -1e-42f, 9.59f, 145.f, 1e6f, -1e6f};
+  // With a power-of-two limit these inputs divide back to each edge and its two neighbors exactly.
+  for (float a : {situ_exact::kTanhLinear, 0.5f * situ_exact::kHalfLn2, situ_exact::kTanhOne}) {
+    v.push_back(16.f * std::nextafter(a, 0.f));
+    v.push_back(16.f * a);
+    v.push_back(16.f * std::nextafter(a, 10.f));
+  }
   while (v.size() % 32) v.push_back(1.f);
   for (int i = 0; i < 320000; ++i)
     v.push_back((rng() % 8 ? 1.f : -1.f) *
