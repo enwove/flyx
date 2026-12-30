@@ -478,6 +478,7 @@ class Engine {
   // reply starts and after each round; reads the device's memory only as often as costs kFollowShare of the time.
   // Whether the decode layout bound was solved on a budget that has moved since (true until decode_home_solved()).
   bool follow_device_memory();
+  void take_device_memory();  // that reading and what follows from it, now
   bool device_budget_moved() const { return device_budget_moved_.load(std::memory_order_acquire); }
   void decode_home_solved() { device_budget_moved_.store(false, std::memory_order_release); }
   // The phase of the resource plan just published (0 prefill, 1 decode); set at every publish through the loop.

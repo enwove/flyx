@@ -1,13 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A CUDA-shaped backend with cpu_ref storage, no exact-open ABI and observable failure points.
 #include <algorithm>
-#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -365,13 +363,10 @@ int main(int argc, char** argv) {
       return host->place_weights(m, layout);
     };
 
-    // Whether the engine's decode budget follows the device's memory now, asked for as long as the next reading may wait
-    // (follow_device_memory: a thousand times what the last took).
+    // Whether the engine's decode budget follows the device's memory now, whenever its next reading is due.
     const auto follows = [](Engine& e) {
-      for (const double until = os::now_ms() + 1500.0; os::now_ms() < until;
-           std::this_thread::sleep_for(std::chrono::milliseconds(5)))
-        if (e.follow_device_memory()) return true;
-      return false;
+      e.take_device_memory();
+      return e.device_budget_moved();
     };
 
     EngineOptions auto_opts = o;

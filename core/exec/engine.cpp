@@ -3466,10 +3466,18 @@ bool Engine::take_load_room(const LoadRoom& load, std::string* err) {
 }
 
 bool Engine::follow_device_memory() {
-  if (os::now_ms() < follow_at_ms_.load(std::memory_order_relaxed)) return device_budget_moved();
+  const auto due = [&] { return os::now_ms() >= follow_at_ms_.load(std::memory_order_relaxed); };
+  if (due()) {
+    std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+    if (due()) take_device_memory();  // no other session has while this one waited
+  }
+  return device_budget_moved();
+}
+
+void Engine::take_device_memory() {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+  if (!steady_decode_budgets_) return;
   const double began = os::now_ms();
-  if (!steady_decode_budgets_ || began < follow_at_ms_.load(std::memory_order_relaxed)) return device_budget_moved();
   // The sessions opened past those the load committed to are in the live figure, and off the budget at each solve.
   const plan::PrefillBudgets held = *steady_decode_budgets_;
   plan::PrefillBudgets solved = held, live;
@@ -3510,7 +3518,6 @@ bool Engine::follow_device_memory() {
     if (move > 0 || !fit.fits()) ended = os::now_ms();
   }
   follow_at_ms_.store(ended + (ended - began) / kFollowShare, std::memory_order_relaxed);
-  return device_budget_moved();
 }
 
 void Engine::forget_decode_budgets() {
