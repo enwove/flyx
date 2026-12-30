@@ -380,7 +380,11 @@ class RoundChooser {
   std::array<double, 2> entry_reads_{kStartPriorReads, kEntryPriorReads};
   std::array<double, 2> entry_due_{kStartPriorDue, kEntryPriorDue};
   bool first_read_ = true;  // the reply's next read learned from is its first
-  void note_entry(bool due);
+  // What a lookup round would give at a new match past the first read. Each width keeps its expected tokens at
+  // the reply's recent entries into copying, measured before the next round can confirm or break the match.
+  std::vector<double> entry_tokens_;
+  double entry_weight_ = 0.0;
+  void note_entry(bool due, bool probe);
   static size_t copy_bucket(int copied) {
     return copied < 8 ? 0 : copied < 16 ? 1 : copied < 32 ? 2 : copied < 64 ? 3 : 4;
   }
@@ -414,13 +418,12 @@ class RoundChooser {
   // chance all its drafts are accepted (1 for none).
   double copy_tokens(int copied, int drafts) const;
   double copy_reach(int copied, int drafts) const;
-  // Lookup width k at context_: its cost (lookup_cost), tokens (lookup_tokens).
-  plan::RoundQuote lookup_quote(size_t k, bool probe = false) const;
+  // Lookup width k at context_: its cost and tokens at the proposal, or before the read has made one.
+  plan::RoundQuote lookup_quote(size_t k, bool before_read = false) const;
   // The lookup width to launch where the proposal fills widths up to max_lookup: the narrow one (at most
   // FLYX_MAX_ROWS - 1 drafts; plans.h given_widths) expected to give the most tokens a millisecond, or a wide one
-  // expected to give more once wide rounds are ready (wide_ready): plan::fastest_lookup over lookup_quote (`probe`
-  // its), which states the ties.
-  int lookup_pick(int max_lookup, bool probe = false) const;
+  // expected to give more once wide rounds are ready (wide_ready): plan::fastest_lookup over lookup_quote.
+  int lookup_pick(int max_lookup, bool before_read = false) const;
   // One width to time on a confirmed copy, or -1 to keep the best round at current prices.
   int lookup_price_probe(int look, int max_lookup, double rate, double drafted) const;
   // The lookup width to launch at context_ where the proposal fills widths up to max_lookup: lookup_pick's where it

@@ -1889,11 +1889,25 @@ int main() {
     append(&u, range(6000, 4));  // no part of the source
     c->result(r, true, 3, u, 0, true);
     r = c->next(u, 0);
-    check(behind(*c, r).lookup_chance == 0.0, "  after a read that found none, none");
+    at = behind(*c, r);
+    check(at.lookup_chance == 0.0, "  after a read that found none, none");
+    // Before any later read has found a copy, price a new one at the shortest global match (six tokens).
+    // Its first two drafts are each kept with chance .6, the next eight with .75 and the last five with .85.
+    double short_copy = 1.0, all = 1.0;
+    for (int i = 0; i < 15; ++i) short_copy += (all *= i < 2 ? 0.6 : i < 10 ? 0.75 : 0.85);
+    at.lookup_chance = 1.0;
+    check(near(at.lookup.tokens, short_copy) && plan::in_flight_choice(at, {.turn_ms = 0.1}).limit == 2,
+          "  even if due, an ordinary new match does not hold the next round for a long copy");
     c->result(r, true, 3, u, 0, true);
     append(&u, source, 0, 40);  // the text copies as the next round is read
     r = c->next(u, 1);
     c->result(r, true, 0, u, 0, true);
+    append(&u, range(8000, 4));
+    const RoundChoice own = c->next(u, 0);
+    at = behind(*c, own);
+    const double long_copy = (1.0 - std::pow(0.93, 16)) / 0.07;
+    check(!own.lookup && at.lookup_chance > 0.0 && near(at.lookup.tokens, (short_copy + long_copy) / 2),
+          "  an entry at 40 tokens counts its expected yield beside that of a short match");
     {
       auto next = session(seen.get());
       const RoundChoice first = next->next(fresh, 0);

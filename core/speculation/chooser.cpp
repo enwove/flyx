@@ -130,6 +130,8 @@ void RoundChooser::begin(bool lookup, bool wide, bool adaptive) {
   missed_.fill(0.0);
   entry_reads_ = {kStartPriorReads, kEntryPriorReads};
   entry_due_ = {kStartPriorDue, kEntryPriorDue};
+  entry_tokens_.assign(lookup_on_ ? lookup_widths_->size() : 0, 0.0);
+  entry_weight_ = 0.0;
   for (size_t s = 0; shared_ && s < 2; ++s) shared_->lookup_entries(s == 0, &entry_reads_[s], &entry_due_[s]);
   first_read_ = true;
   shadow_at_ = 0;
@@ -187,7 +189,7 @@ void RoundChooser::learn_lookup(int copied, int accepted, bool missed) {
   if (shared_) shared_->lookup_add(weighed, misses, kLookDecay, kLookPriorDrafts, kLookPriorDrafts * kLookPriorHazard);
 }
 
-void RoundChooser::note_entry(bool due) {
+void RoundChooser::note_entry(bool due, bool probe) {
   const size_t s = first_read_ ? 0 : 1;
   const double one = due ? 1.0 : 0.0;
   entry_reads_[s] = kLookDecay * entry_reads_[s] + 1.0;
@@ -195,6 +197,11 @@ void RoundChooser::note_entry(bool due) {
   if (shared_)
     shared_->lookup_entry_add(first_read_, one, kLookDecay, first_read_ ? kStartPriorReads : kEntryPriorReads,
                               first_read_ ? kStartPriorDue : kEntryPriorDue);
+  if (!first_read_ && due && !probe) {
+    entry_weight_ = kLookDecay * entry_weight_ + 1.0;
+    for (size_t k = 0; k < entry_tokens_.size(); ++k)
+      entry_tokens_[k] = kLookDecay * entry_tokens_[k] + lookup_tokens(k);
+  }
 }
 
 int RoundChooser::propose(const std::vector<int32_t>& tokens) {
@@ -240,14 +247,19 @@ double RoundChooser::lookup_cost(size_t k, int context) const {
   return 1.0 + 0.02 * (*lookup_widths_)[k];  // before any timing: a row costs little beside the weights
 }
 
-plan::RoundQuote RoundChooser::lookup_quote(size_t k, bool probe) const {
-  return {.ms = lookup_cost(k, context_), .tokens = lookup_tokens(k, probe)};
+plan::RoundQuote RoundChooser::lookup_quote(size_t k, bool before_read) const {
+  const double ms = lookup_cost(k, context_);
+  if (!before_read) return {ms, lookup_tokens(k)};
+  if (first_read_ || probe_due_ || lookup_mode_ || wide_ready()) return {ms, lookup_tokens(k, true)};
+  // A new match need not continue a long copy. Count the shortest global match once beside the entries seen.
+  const double prior = copy_tokens(LookupDrafter::kMinN, (*lookup_widths_)[k]);
+  return {ms, (prior + entry_tokens_[k]) / (1.0 + entry_weight_)};
 }
 
-int RoundChooser::lookup_pick(int max_lookup, bool probe) const {
+int RoundChooser::lookup_pick(int max_lookup, bool before_read) const {
   // Each width the proposal fills, at its copy's chances and its measured cost.
   return plan::fastest_lookup(*lookup_widths_, max_lookup, wide_ready(),
-                              [this, probe](size_t k) { return lookup_quote(k, probe); });
+                              [this, before_read](size_t k) { return lookup_quote(k, before_read); });
 }
 
 int RoundChooser::lookup_price_probe(int look, int max_lookup, double rate, double drafted) const {
@@ -328,8 +340,7 @@ void RoundChooser::quote_behind(const RoundChoice& ahead, const plan::FirstOutpu
   at->ahead_ends = reaches(ahead, wait.left, copied);
   at->lookup_chance = 0.0;
   if (lookup_on_) {
-    // The lookup round the read could launch.  Its proposal is not made yet, so it is taken to fill every width and
-    // rated as a probe is, as a copy that has gone on: the width lookup_pick then launches.
+    // The proposal is not made yet. Quote the fastest eligible width at the same expected yield used to pick it.
     const int widest = static_cast<int>(lookup_widths_->size()) - 1;
     at->lookup = lookup_quote(size_t(lookup_pick(widest, true)), true);
     const double gives = ahead.lookup ? copy_tokens(copied, ahead.width) : spec_.round_tokens(rated_as(ahead));
@@ -781,7 +792,7 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
   if (looks_up(tokens.size()) && lookup_widths_->front() + 1 <= room_) {
     bool probe = false;
     due = lookup_due(max_lookup, &probe) >= 0;
-    if (!lookup_mode_) note_entry(due);
+    if (!lookup_mode_) note_entry(due, probe);
   }
   if (in_flight > 0) lookup_mode_ = due;
   first_read_ = false;

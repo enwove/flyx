@@ -247,6 +247,9 @@ class of the layout decoding is in, the share also with and without a dense ring
 are, a launch behind on a dense ring is taken to hold the read a whole round (`plan::kRingLateShare`), any other not at
 all, and with no turn timed nothing is hidden, so a load's first two rounds go out one at a time. How often a read finds
 a lookup round due is counted over the engine's replies, the read of a reply's first round apart from the later ones.
+For a new match later in the reply the planner averages the expected tokens of earlier matches in this reply at
+each width, counting one shortest global match as a prior. The first read, a probe and a continuing copy still use
+the yield of a long copy. Once the proposal is in hand its actual match length sets the expectation.
 
 Before the first output the round launched with none in flight is chosen by the objective too
 (`plan::first_output_round`): the expected time until a round shows that output, at its weight, against what the round
