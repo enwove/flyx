@@ -240,7 +240,7 @@ const TagSyntax kMistralSyntax = [] {
   static const CallSyntax calls = {"[TOOL_CALLS]", "[ARGS]", "", "[TOOL_CALLS]", "json"};
   TagSyntax t;
   t.thinking = true;
-  t.written = &calls;
+  t.calls = &calls;
   t.think_open = "[THINK]";
   t.think_close = "[/THINK]";
   t.think_after = "";  // nothing after a thought's end

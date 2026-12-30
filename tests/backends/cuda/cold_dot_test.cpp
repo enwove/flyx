@@ -31,7 +31,6 @@
 #include <vector>
 
 #include "backends/cuda/runtime/offload/cold_pool.h"
-#include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include <atomic>
 #include <fstream>
@@ -244,107 +243,6 @@ int main() {
     test::check(l3 == 0 || (l3 >= (size_t(1) << 20) && l3 <= (size_t(1) << 40)),
                 "last_level_cache_bytes: none reported, or between 1 MiB and 1 TiB");
     std::printf("  this host: %d processors, %d cores, L3 %zu MiB\n", cpus, cuda::cpu_static_threads(0), l3 >> 20);
-    // The unified cold-path interface (cold_work_executor.h): one entry point decides a layer visit's mechanics from its
-    // per-layer policy, never one global scalar; unset layers keep the placement-driven dispatch; attention dispatches
-    // nothing (no kernels yet) while the mailbox stays kind-agnostic.
-    {
-      using cuda::ColdWorkExecutor;
-      using cuda::ColdExpertPath;
-      using cuda::ColdLayerSplit;
-      using cuda::ColdWorkItem;
-      using cuda::CpuWorkKind;
-      ColdWorkExecutor exec;
-      const int layer_a = 0, layer_b = 0;
-      const void* a = &layer_a;
-      const void* b = &layer_b;
-      ColdWorkItem visit{CpuWorkKind::cold_expert, a, 4};
-      auto plan = exec.plan_work(visit);
-      test::check(plan.read_mapped_pages && plan.hand_to_hybrid,
-                  "cold executor: a layer without a policy keeps every mechanic the placement allows");
-      exec.set_layer_policy(a, {ColdExpertPath::gpu_reads_ram, 0});
-      exec.set_layer_policy(b, {ColdExpertPath::gpu_and_cpu, 255});
-      const auto pa = exec.plan_work(visit);
-      const auto pb = exec.plan_work({CpuWorkKind::cold_expert, b, 1});
-      test::check(pa.read_mapped_pages && !pa.hand_to_hybrid &&
-                      pb.read_mapped_pages && pb.hand_to_hybrid && pb.cpu_share_of_255 == 255,
-                  "cold executor: per-layer policies decide independently (gpu_reads_ram vs gpu_and_cpu)");
-      exec.set_layer_policy(a, {ColdExpertPath::gpu_and_cpu, 128});
-      const auto ph = exec.plan_work(visit);
-      test::check(ph.read_mapped_pages && ph.hand_to_hybrid &&
-                      exec.layer_policy(a).cpu_share_of_255 == 128 &&
-                      exec.layer_policy(b).cpu_share_of_255 == 255,
-                  "cold executor: gpu_and_cpu hands part of the visit to the mailbox; shares stay per layer");
-      test::check(!ColdWorkExecutor::supports_cpu_work(CpuWorkKind::attention) &&
-                      ColdWorkExecutor::supports_cpu_work(CpuWorkKind::cold_expert),
-                  "cold executor: only cold experts dispatch today; attention plugs into the same mailbox later");
-      const auto attn = exec.plan_work({CpuWorkKind::attention, b, 4});
-      test::check(!attn.supported && attn.refusal != nullptr &&
-                      !attn.read_mapped_pages && !attn.hand_to_hybrid,
-                  "cold executor: attention dispatches nothing and refuses explicitly (no kernels yet)");
-      exec.clear();
-      test::check(exec.plan_work(visit).hand_to_hybrid,
-                  "cold executor: cleared policies fall back to the placement-driven dispatch");
-
-      // Bound mechanics, prefill hybrid exclusion, and explicit rejection of unsupported mechanics.
-      using cuda::ColdLayerMechanics;
-      ColdWorkExecutor mech_exec;
-      int mapped_layer = 0, unmapped_layer = 0, no_pool_layer = 0;
-      mech_exec.bind_layer_mechanics(&mapped_layer, ColdLayerMechanics{true, true});
-      mech_exec.set_layer_policy(&mapped_layer, {ColdExpertPath::gpu_and_cpu, 128});
-      const auto mp_prefill = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 4, true});
-      const auto mp_decode = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 4, false});
-      test::check(mp_prefill.supported && mp_prefill.read_mapped_pages && !mp_prefill.hand_to_hybrid &&
-                      mp_decode.supported && mp_decode.read_mapped_pages && mp_decode.hand_to_hybrid,
-                  "cold executor: keeps prefill free of hybrid handoff while decode hands off");
-
-      // Unsupported: gpu_reads_ram on layer without mapped pages must refuse explicitly.
-      mech_exec.bind_layer_mechanics(&unmapped_layer, ColdLayerMechanics{false, false});
-      mech_exec.set_layer_policy(&unmapped_layer, {ColdExpertPath::gpu_reads_ram, 0});
-      const auto bad_map = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &unmapped_layer, 4, true});
-      test::check(!bad_map.supported && bad_map.refusal != nullptr,
-                  "cold executor: rejects mapped policy on layer without mapped pages without silent fallback");
-
-      // Unsupported: gpu_and_cpu without hybrid pool support must refuse explicitly.
-      mech_exec.bind_layer_mechanics(&no_pool_layer, ColdLayerMechanics{true, false});
-      mech_exec.set_layer_policy(&no_pool_layer, {ColdExpertPath::gpu_and_cpu, 128});
-      const auto bad_pool = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &no_pool_layer, 2, false});
-      test::check(!bad_pool.supported && bad_pool.refusal != nullptr,
-                  "cold executor: rejects gpu_and_cpu on layer without hybrid pool support");
-
-      // Flat sorted lookup across 64 out-of-order layers (mechanics-only, policy-only, both, overwrites, missing).
-      ColdWorkExecutor flat_exec;
-      int layers[64]{};
-      for (int step = 0; step < 64; ++step) {
-        const int idx = (step * 29 + 7) & 63;
-        if (idx % 3 == 0) {
-          flat_exec.bind_layer_mechanics(&layers[idx], ColdLayerMechanics{true, true});
-        } else if (idx % 3 == 1) {
-          flat_exec.set_layer_policy(&layers[idx], {ColdExpertPath::gpu_and_cpu, uint8_t(idx + 1)});
-        } else {
-          flat_exec.set_layer_policy(&layers[idx], {ColdExpertPath::gpu_reads_ram, 0});
-          flat_exec.bind_layer_mechanics(&layers[idx], ColdLayerMechanics{true, true});
-          flat_exec.set_layer_policy(&layers[idx], {ColdExpertPath::gpu_and_cpu, uint8_t(100 + idx)});
-        }
-      }
-      bool flat_ok = true;
-      for (int idx = 0; idx < 64; ++idx) {
-        const auto p = flat_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &layers[idx], 4, false});
-        if (idx % 3 == 0) {
-          flat_ok = flat_ok && p.supported && p.hand_to_hybrid && p.cpu_share_of_255 == 255 &&
-                    flat_exec.layer_mechanics(&layers[idx]).has_mapped_pages;
-        } else if (idx % 3 == 1) {
-          flat_ok = flat_ok && p.supported && p.hand_to_hybrid && p.cpu_share_of_255 == uint8_t(idx + 1) &&
-                    !flat_exec.layer_mechanics(&layers[idx]).has_mapped_pages;
-        } else {
-          flat_ok = flat_ok && p.supported && p.hand_to_hybrid && p.cpu_share_of_255 == uint8_t(100 + idx) &&
-                    flat_exec.layer_mechanics(&layers[idx]).has_hybrid_pool;
-        }
-      }
-      int missing = 0;
-      const auto p_miss = flat_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &missing, 1, false});
-      flat_ok = flat_ok && p_miss.supported && p_miss.read_mapped_pages && p_miss.hand_to_hybrid;
-      test::check(flat_ok, "cold executor: flat sorted lookup preserves exact per-layer mechanics and policies");
-    }
   }
   {
     // Shared atomic file writer and bounded reader: creates missing non-ASCII parent directories (wide-path safe on
@@ -1684,23 +1582,6 @@ int main() {
       }
       pool.remove(box);
 
-      // ColdWorkExecutor's per-layer cpu_share_of_255 in its plans.
-      {
-        cuda::ColdWorkExecutor exec;
-        int l0 = 0, l2 = 2, l3 = 3;
-        exec.set_layer_policy(&l0, {cuda::ColdExpertPath::gpu_reads_ram, 0});
-        exec.set_layer_policy(&l2, {cuda::ColdExpertPath::gpu_and_cpu, 200});
-        exec.set_layer_policy(&l3, {cuda::ColdExpertPath::gpu_and_cpu, 32});
-        const auto p0 = exec.plan_work({cuda::CpuWorkKind::cold_expert, &l0, 1});
-        const auto p2 = exec.plan_work({cuda::CpuWorkKind::cold_expert, &l2, 1});
-        const auto p3 = exec.plan_work({cuda::CpuWorkKind::cold_expert, &l3, 4});
-        const auto pa = exec.plan_work({cuda::CpuWorkKind::attention, &l2, 1});
-        test::check(p0.read_mapped_pages && !p0.hand_to_hybrid && p0.cpu_share_of_255 == 0 &&
-                        p2.read_mapped_pages && p2.hand_to_hybrid && p2.cpu_share_of_255 == 200 &&
-                        p3.read_mapped_pages && p3.hand_to_hybrid && p3.cpu_share_of_255 == 32 &&
-                        !pa.read_mapped_pages && !pa.hand_to_hybrid && pa.cpu_share_of_255 == 0,
-                    "ColdWorkExecutor plans each layer's cpu_share_of_255");
-      }
       {
         // Unreserved pool: simulated std::bad_alloc during start() refuses the visit cleanly (no std::terminate).
         cuda::HybridPool fresh(2, CpuIsa::scalar);

@@ -41,12 +41,12 @@ uint64_t scale_down(uint64_t value, uint64_t num, uint64_t den) {
 }
 
 uint64_t cgroup_live_kernel(const os::HostMemory& mem) {
-  return sat_sub(mem.cgroup_kernel, sat_add(mem.cgroup_slab_reclaimable, mem.cgroup_kernel_reclaimable));
+  return sat_sub(mem.cgroup.kernel, sat_add(mem.cgroup.slab_reclaimable, mem.cgroup.kernel_reclaimable));
 }
 
 uint64_t cgroup_non_file(const os::HostMemory& mem) {
-  const uint64_t live_held = sat_sub(mem.cgroup_held(), mem.cgroup_kernel_reclaimable);
-  const uint64_t parts = sat_add(sat_add(mem.cgroup_anon, mem.cgroup_shmem), cgroup_live_kernel(mem));
+  const uint64_t live_held = sat_sub(mem.cgroup.held(), mem.cgroup.kernel_reclaimable);
+  const uint64_t parts = sat_add(sat_add(mem.cgroup.anon, mem.cgroup.shmem), cgroup_live_kernel(mem));
   return std::max(live_held, parts);
 }
 
@@ -69,10 +69,10 @@ uint64_t measure_pin_ppm(uint64_t avail_drop, uint64_t accounted_delta, uint64_t
 
 uint64_t sample_exec_working_set(const os::HostMemory& before_model) {
   uint64_t ws = fallback_exec_working_set(before_model);
-  if (before_model.cgroup_v2 && before_model.cgroup_file_mapped > before_model.cgroup_shmem) {
+  if (before_model.cgroup.v2 && before_model.cgroup.file_mapped > before_model.cgroup.shmem) {
     // Before mapping the model file, cgroup file_mapped minus shmem holds the executable and shared-library
     // working set of all processes in the cgroup (cannot be evicted without thrashing/OOMing).
-    ws = std::max(ws, before_model.cgroup_file_mapped - before_model.cgroup_shmem);
+    ws = std::max(ws, before_model.cgroup.file_mapped - before_model.cgroup.shmem);
   }
   return ws;
 }
@@ -82,7 +82,7 @@ uint64_t physical_host_floor(const os::HostMemory& mem, const HostKeepProfile& p
   // while counting reclaimable file/slab pages buffered by WMARK_LOW). Keeping one kswapd watermark hysteresis band
   // (sum_zones(high - low) * page_size from /proc/zoneinfo, or min_free / 4 fallback) buffers transient kernel and
   // page-cache bursts without a fixed RAM fraction. exec_ws protects active file-backed executable/shared-library
-  // pages that MemAvailable and cgroup_available treat as reclaimable.
+  // pages that MemAvailable and cgroup.available treat as reclaimable.
   const uint64_t watermark = mem.watermark_headroom > 0 ? mem.watermark_headroom : (mem.min_free / 4);
   const uint64_t exec_ws = profile.exec_working_set > 0 ? profile.exec_working_set : fallback_exec_working_set(mem);
   return sat_add(watermark, exec_ws);
@@ -102,25 +102,25 @@ uint64_t host_pinnable_available(const os::HostMemory& mem, const HostKeepProfil
   // On Linux kernels with CMA regions (CmaTotal / CmaFree > 0, e.g. Linux 7.0), unmovable pinned host allocations
   // (cuMemCreate(HOST) / cudaHostAlloc) cannot allocate from MIGRATE_CMA even when MemAvailable counts those pages.
   const uint64_t machine_pinnable = sat_sub(machine_raw, mem.cma_free);
-  if (!mem.cgroup_limited()) return machine_pinnable;
-  uint64_t cg_avail = mem.cgroup_available;
-  if (mem.cgroup_v2) {
-    if (mem.cgroup_pinnable_available != UINT64_MAX) {
+  if (!mem.cgroup.limited()) return machine_pinnable;
+  uint64_t cg_avail = mem.cgroup.available;
+  if (mem.cgroup.v2) {
+    if (mem.cgroup.pinnable_available != UINT64_MAX) {
       // Per-level cgroup v2 pinnable headroom computed by cgroup_memory(): excludes active/inactive file,
       // slab_reclaimable, and idle driver-pooled kernel pages (KReclaimable - SReclaimable) that cuMemCreate(HOST)
       // reuses in place without increasing memory.current.
-      if (profile.cgroup_kernel_accounted || mem.cgroup_kernel > 0)
-        cg_avail = mem.cgroup_pinnable_available;
+      if (profile.cgroup_kernel_accounted || mem.cgroup.kernel > 0)
+        cg_avail = mem.cgroup.pinnable_available;
       else
-        cg_avail = std::max(cg_avail, mem.cgroup_pinnable_available);
-    } else if (profile.cgroup_kernel_accounted || mem.cgroup_kernel > 0 || mem.cgroup_kernel_reclaimable > 0) {
-      // Fallback for synthetic HostMemory snapshots that populate cgroup counters without cgroup_pinnable_available.
-      if (mem.cgroup_kernel_reclaimable > 0) {
-        cg_avail = sat_sub(mem.cgroup_limit, cgroup_non_file(mem));
+        cg_avail = std::max(cg_avail, mem.cgroup.pinnable_available);
+    } else if (profile.cgroup_kernel_accounted || mem.cgroup.kernel > 0 || mem.cgroup.kernel_reclaimable > 0) {
+      // Fallback for synthetic HostMemory snapshots that populate cgroup counters without cgroup.pinnable_available.
+      if (mem.cgroup.kernel_reclaimable > 0) {
+        cg_avail = sat_sub(mem.cgroup.limit, cgroup_non_file(mem));
       } else {
-        const uint64_t cg_non_file_avail = mem.cgroup_non_file_available != UINT64_MAX
-                                               ? mem.cgroup_non_file_available
-                                               : sat_sub(mem.cgroup_limit, cgroup_non_file(mem));
+        const uint64_t cg_non_file_avail = mem.cgroup.non_file_available != UINT64_MAX
+                                               ? mem.cgroup.non_file_available
+                                               : sat_sub(mem.cgroup.limit, cgroup_non_file(mem));
         cg_avail = std::min(cg_avail, cg_non_file_avail);
       }
     }
@@ -169,12 +169,12 @@ bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& befor
   // non-file cgroup growth beyond `anon + shmem`.
   const uint64_t mapped = std::min(planned_mapped_bytes, planned_host_bytes);
   const uint64_t cg_held_delta =
-      after_peak.cgroup_v2 ? sat_sub(cgroup_non_file(after_peak), cgroup_non_file(before_alloc)) : 0;
+      after_peak.cgroup.v2 ? sat_sub(cgroup_non_file(after_peak), cgroup_non_file(before_alloc)) : 0;
   const uint64_t cg_anon_shmem_delta =
-      after_peak.cgroup_v2 ? sat_add(sat_sub(after_peak.cgroup_anon, before_alloc.cgroup_anon),
-                                     sat_sub(after_peak.cgroup_shmem, before_alloc.cgroup_shmem))
+      after_peak.cgroup.v2 ? sat_add(sat_sub(after_peak.cgroup.anon, before_alloc.cgroup.anon),
+                                     sat_sub(after_peak.cgroup.shmem, before_alloc.cgroup.shmem))
                            : 0;
-  if (after_peak.cgroup_v2 && mapped >= kKernelDetectMinBytes) {
+  if (after_peak.cgroup.v2 && mapped >= kKernelDetectMinBytes) {
     const uint64_t dk = sat_sub(cgroup_live_kernel(after_peak), cgroup_live_kernel(before_alloc));
     const uint64_t d_unattributed_held = sat_sub(cg_held_delta, cg_anon_shmem_delta);
     const uint64_t threshold = std::min<uint64_t>(mapped / 2, 64ull << 20);
@@ -183,7 +183,7 @@ bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& befor
         profile->cgroup_kernel_accounted = true;
         changed = true;
       }
-    } else if (allow_decrease && profile->cgroup_kernel_accounted && before_alloc.cgroup_kernel < mapped / 2) {
+    } else if (allow_decrease && profile->cgroup_kernel_accounted && before_alloc.cgroup.kernel < mapped / 2) {
       // Only clear a cached true flag when pre-existing cgroup kernel pages are strictly less than mapped / 2, so
       // reusing a warm NVIDIA driver pool on Linux >= 7.0 can never falsely clear cgroup_kernel_accounted.
       profile->cgroup_kernel_accounted = false;
@@ -208,7 +208,7 @@ bool observe_first_session(HostKeepProfile* profile, const os::HostMemory& befor
   const uint64_t planned_for_proc = proc_includes_mapped ? planned_host_bytes : planned_in_proc;
   uint64_t ov = sat_sub(p_delta, planned_for_proc);
   uint64_t accounted_delta = sat_add(planned_host_bytes, ov);
-  if (after_peak.cgroup_v2) {
+  if (after_peak.cgroup.v2) {
     const uint64_t planned_in_cg = profile->cgroup_kernel_accounted ? planned_host_bytes : planned_in_proc;
     const uint64_t cg_ov = sat_sub(cg_held_delta, planned_in_cg);
     if (cg_ov > ov) {

@@ -88,13 +88,8 @@ class GptOss final : public common::DecoderTreeModel {
  public:
   explicit GptOss(const ModelFile& file) : common::DecoderTreeModel(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
-  std::vector<flyx_node> prefill_program() const override;
-  std::vector<flyx_node> round_program(int width, int d, bool given) const override;
 
  private:
-  void add_layers(std::vector<flyx_node>* p) const;
-
-  int embed_ = -1, head_ = -1;
   std::vector<int> layers_;  // per layer: attention block, MoE block
 };
 
@@ -154,35 +149,8 @@ bool GptOss::build(const ModelFile& file, const ModelOptions& o, std::string* er
     layers_.push_back(T.block(mb));
   }
   finish(H, c.vocab);
-  init_decoder_tree_pairs("gpt-oss", embed_, head_, layers_);
+  init_decoder_tree_pairs("gpt-oss", layers_);
   return true;
-}
-
-void GptOss::add_layers(std::vector<flyx_node>* p) const {
-  for (int b : layers_) p->push_back({FLYX_NODE_RUN, b, 0, 0});
-}
-
-std::vector<flyx_node> GptOss::prefill_program() const {
-  std::vector<flyx_node> p;
-  p.push_back({FLYX_NODE_RUN, embed_, 0, 0});
-  add_layers(&p);
-  p.push_back({FLYX_NODE_RUN, head_, 1, 0});
-  return p;
-}
-
-// Plain decoding (width 0) or a round of given drafts (prompt lookup).
-std::vector<flyx_node> GptOss::round_program(int width, int /*d*/, bool given) const {
-  std::vector<flyx_node> p;
-  if (width > 0) {
-    if (!given) throw std::logic_error("gpt-oss holds no drafter of its own");
-    p.push_back({FLYX_NODE_GIVEN, -1, width, 0});
-  }
-  p.push_back({FLYX_NODE_RUN, embed_, 0, 0});
-  add_layers(&p);
-  p.push_back({FLYX_NODE_RUN, head_, 0, 0});
-  p.push_back({FLYX_NODE_ACCEPT, -1, width, 0});
-  p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
-  return p;
 }
 
 }  // namespace

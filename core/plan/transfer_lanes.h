@@ -16,12 +16,6 @@ namespace flyx::plan {
 // Zero, negative, or non-finite values turn the contention model off.
 double host_ddr_cap(double host_ddr_bytes_per_ms);
 
-// Pass time one more staged (pageable) payload byte costs at least: the stage lane moves it at min(r_stage, cap / 2),
-// and in a DDR-bound pass its two DDR bytes take 2 / cap (its H2D byte is paid by either host tier). HostTierAllocator
-// only ranks benefit densities, which a constant per-byte cost leaves unchanged, so a cap too small for 2 / cap to be
-// representable falls back to 1 / r_stage; price_walk_pass still enforces the cap and refuses such a pass.
-double staged_byte_ms(double r_stage, double ddr_cap);
-
 // The FIFO transfer lanes of StepExecutor's ring, the CPU staging thread and the PCIe copy stream (H2D pulls, D2H
 // write-backs), plus the in-place reads of Keep::host_read bytes, which the compute stream issues
 // inside each step (one step's reads at a time), advanced event by event. A job starts at max(lane free, ready), where

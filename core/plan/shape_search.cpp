@@ -44,17 +44,18 @@ std::optional<Refusal> check_input(const ResidencySolverInput& in) {
                      "; object ids must equal their index"};
     }
   }
-  // A mask of the wrong length would silently drop a constraint or merge objects that differ.
+  // A mask of the wrong length would silently drop a constraint or merge objects that differ.  All but the host tiers
+  // may be left out.
   const std::pair<const char*, const std::vector<uint8_t>*> masks[] = {
       {"moves_off_device_in_other_phase", &in.moves_off_device_in_other_phase},
       {"pinned_in_other_phase", &in.pinned_in_other_phase},
       {"decode_resident_in_other_phase", &in.decode_resident_in_other_phase},
       {"fixed_host_pageable", &in.fixed_host_pageable},
-      {"must_be_resident", &in.must_be_resident},
       {"move_in_source", &in.move_in_source},
   };
   for (const auto& [name, mask] : masks) {
-    if (!mask->empty() && mask->size() != m.objects.size()) {
+    const bool given = !mask->empty() || mask == &in.fixed_host_pageable;
+    if (given && mask->size() != m.objects.size()) {
       return Refusal{std::string(name) + " size does not match manifest objects"};
     }
   }
@@ -74,8 +75,8 @@ int step_limit(const ResourceManifest& m) { return std::max(1, int(m.steps.size(
 
 // The deepest pull_ahead every manifest of the shape admits: the bound load_plan and start_pass enforce pass by pass,
 // so a narrow tail with fewer steps lowers it for the whole search.
-int pull_limit(const ResourceManifest& m, const PrefillPricing* pricing) {
-  return pricing ? std::min(step_limit(m), pricing->max_pull_ahead()) : step_limit(m);
+int pull_limit(const ResourceManifest& m, const PrefillPricing& pricing) {
+  return std::min(step_limit(m), pricing.max_pull_ahead());
 }
 
 std::string no_legal_depth(const char* name, const std::vector<int>& asked, const std::string& reason) {
@@ -84,24 +85,21 @@ std::string no_legal_depth(const char* name, const std::vector<int>& asked, cons
   return out + "} " + reason + ": no explicit depth is legal and none is substituted";
 }
 
-std::string past_pull_limit(const ResourceManifest& m, const PrefillPricing* pricing) {
+std::string past_pull_limit(const ResourceManifest& m, const PrefillPricing& pricing) {
   std::string why = "are all outside [1, " + std::to_string(pull_limit(m, pricing)) + "] (source manifest: " +
                     std::to_string(m.steps.size()) + " steps";
-  if (pricing && pricing->passes() > 0) {
-    int tightest = 0;
-    for (int k = 1; k < pricing->passes(); ++k) {
-      if (step_limit(*pricing->manifest(k)) < step_limit(*pricing->manifest(tightest))) tightest = k;
-    }
-    const PrefillPass& pass = pricing->pass(tightest);
-    why += "; pass " + std::to_string(pass.index) + " [" + std::to_string(pass.pos) + ", " +
-           std::to_string(pass.end()) + "): " + std::to_string(pricing->manifest(tightest)->steps.size()) + " steps";
+  int tightest = 0;
+  for (int k = 1; k < pricing.passes(); ++k) {
+    if (step_limit(*pricing.manifest(k)) < step_limit(*pricing.manifest(tightest))) tightest = k;
   }
-  return why + ")";
+  const PrefillPass& pass = pricing.pass(tightest);
+  return why + "; pass " + std::to_string(pass.index) + " [" + std::to_string(pass.pos) + ", " +
+         std::to_string(pass.end()) + "): " + std::to_string(pricing.manifest(tightest)->steps.size()) + " steps)";
 }
 
 // The depths to search, each once in the order first asked for: those asked for that are legal, else 1 and 2 where
 // legal.  An explicit list with none legal is refused, never replaced by a depth nobody asked for.
-std::optional<Refusal> legal_depths(const ResidencySolverInput& in, const PrefillPricing* pricing, RingDepths* out) {
+std::optional<Refusal> legal_depths(const ResidencySolverInput& in, const PrefillPricing& pricing, RingDepths* out) {
   const std::vector<int> defaults = {1, 2};
   const int limit = pull_limit(*in.manifest, pricing);
   for (const int pull : in.candidate_pull_ahead.empty() ? defaults : in.candidate_pull_ahead) {
@@ -121,19 +119,6 @@ std::optional<Refusal> legal_depths(const ResidencySolverInput& in, const Prefil
   return std::nullopt;
 }
 
-WalkOptions own_walk_options(const ResidencySolverInput& in) {
-  WalkOptions o;
-  o.vmm = in.speeds.vmm;
-  o.stream_arena_kind_mask = in.stream_arena_kind_mask;
-  o.include_lent_in_arena = in.include_lent_in_arena;
-  o.pack_resident_weights_in_pool = in.pack_resident_weights_in_pool;
-  o.held_granule_bytes = in.held_granule_bytes;
-  o.stage_bw_bytes_per_ms = in.speeds.stage_bytes_per_ms;
-  o.carried_prefill_bytes = in.budgets.carried_prefill_bytes;
-  o.stage_ring_floor_bytes = in.stage_ring_floor_bytes;
-  return o;
-}
-
 int streamed_peak_step(const WalkResult& walk) {
   const auto bytes = [](const StepWalk& s) { return s.streamed_bytes + s.prefetch_bytes + s.workspace_bytes; };
   const auto peak = std::max_element(walk.steps.begin(), walk.steps.end(), [&](const StepWalk& a, const StepWalk& b) {
@@ -142,15 +127,18 @@ int streamed_peak_step(const WalkResult& walk) {
   return int(peak - walk.steps.begin());
 }
 
-double execution_ms(const EvaluatedPlan& ev) { return ev.quote ? ev.quote->pass_ms : ev.timing.pass_ms; }
-
 class ShapeSearch {
  public:
-  ShapeSearch(const ResidencySolverInput& in, const PrefillPricing* pricing, PrefillWalkBudget* budget)
-      : in_(in), m_(*in.manifest), pricing_(pricing), budget_(*budget), index_(m_), uses_(index_.timeline()) {
+  ShapeSearch(const ResidencySolverInput& in, const PrefillPricing& pricing, PrefillWalkBudget* budget)
+      : in_(in),
+        m_(*in.manifest),
+        pricing_(pricing),
+        budget_(*budget),
+        index_(m_),
+        uses_(index_.timeline()),
+        pricer_{pricing, *budget, pricing.walk_options()} {
     for (const auto& o : m_.objects) {
-      if (!is_weight_object_kind(o.kind) || o.bytes == 0 || uses_[size_t(o.id)].pulls.empty()) continue;
-      if (!permanent(size_t(o.id))) weights_.push_back(o.id);
+      if (is_weight_object_kind(o.kind) && o.bytes > 0 && !uses_[size_t(o.id)].pulls.empty()) weights_.push_back(o.id);
     }
     if (in.optimize_row_result_hold) rows_ = row_hold_candidates(m_);
     certify_ = in.certify_small_domain && small_domain();
@@ -159,10 +147,7 @@ class ShapeSearch {
         return uses_[size_t(a)].pulls.front() < uses_[size_t(b)].pulls.front();
       });
     }
-    pricer_.options = pricing ? pricing->walk_options() : own_walk_options(in);
-    pricer_.budget = budget;
-    pricer_.pricing = pricing;
-    pricer_.source_timing = !pricing || !certify_;
+    pricer_.source_timing = !certify_;
     set_limits();
   }
 
@@ -184,8 +169,7 @@ class ShapeSearch {
   // Why no plan was found.  Only an exact search proves its domain empty.
   Refusal failure(const ResidencySolverResult& out, size_t walks) const {
     const std::string budgets =
-        pricing_ ? "the budgets of every one of the work's " + std::to_string(pricing_->passes()) + " passes"
-                 : std::string("the budgets");
+        "the budgets of every one of the work's " + std::to_string(pricing_.passes()) + " passes";
     std::string what;
     if (budget_.exhausted) {
       what = "no feasible plan found before the walk budget was exhausted (max_walks=" +
@@ -203,28 +187,22 @@ class ShapeSearch {
   }
 
  private:
-  bool permanent(size_t id) const { return !in_.must_be_resident.empty() && in_.must_be_resident[id] != 0; }
-
   // Whether every subset of the decisions may be walked, not only contiguous ones: adjacent experts coalesce, and arena
   // packing and FIFO stalls do not add up.
   bool small_domain() const {
     const size_t decisions = weights_.size() + rows_.size();
-    const size_t walks_each = pricing_ && pricing_->passes() > 1 ? size_t(pricing_->passes()) + 1 : 1;
+    const size_t walks_each = pricing_.passes() > 1 ? size_t(pricing_.passes()) + 1 : 1;
     return decisions <= 12 && (size_t(1) << decisions) <= 4096 / walks_each;
   }
 
   // The device room beside each step's workspace, over every pass, a narrower tail included: for all residents
-  // together, and for K/V beside the larger of the permanent weights and the step's own.  The two can overlap; the
-  // walk charges their union, the prefetch buffers and their packing.
+  // together, and for K/V beside the weights the step reads.  The two can overlap; the walk charges their union, the
+  // prefetch buffers and their packing.
   void set_limits() {
-    uint64_t permanent_bytes = 0;
-    for (const auto& o : m_.objects) {
-      if (permanent(size_t(o.id)) && is_weight_object_kind(o.kind)) permanent_bytes += o.bytes;
-    }
-    for (int k = 0; k < passes(); ++k) {
-      const PrefillBudgets& budgets = pricing_ ? pricing_->budgets(k) : in_.budgets;
+    for (int k = 0; k < pricing_.passes(); ++k) {
+      const PrefillBudgets& budgets = pricing_.budgets(k);
       if (!budgets.device_bytes) continue;
-      const ResourceManifest& pass = pricing_ ? *pricing_->manifest(k) : m_;
+      const ResourceManifest& pass = *pricing_.manifest(k);
       for (const auto& step : pass.steps) {
         const uint64_t workspace = step.workspace_bytes() + budgets.carried_prefill_bytes;
         const uint64_t room = budgets.device_bytes - std::min(budgets.device_bytes, workspace);
@@ -234,12 +212,10 @@ class ShapeSearch {
           if (is_weight_object_kind(pass.objects[size_t(u.object)].kind)) read += u.bytes;
         }
         resident_limit_ = std::min(resident_limit_, room);
-        pricer_.kv_limit = std::min(pricer_.kv_limit, room - std::min(room, std::max(permanent_bytes, read)));
+        pricer_.kv_limit = std::min(pricer_.kv_limit, room - std::min(room, read));
       }
     }
   }
-
-  int passes() const { return pricing_ ? pricing_->passes() : 1; }
 
   EvaluatedPlan evaluate(const ResidencyChoice& choice, FixedTiers fixed_tiers) const {
     return evaluate_residency(index_, weights_, choice, in_, pricer_, fixed_tiers);
@@ -257,16 +233,9 @@ class ShapeSearch {
     }
   }
 
-  Refusal refusal_of(const EvaluatedPlan& ev) const {
+  static Refusal refusal_of(const EvaluatedPlan& ev) {
     if (ev.quote) return {ev.quote->error, ev.quote->fail_kind};
-    ResidencyFailKind kind = ResidencyFailKind::other;
-    if (!pricing_ && ev.walk.valid) {
-      const CandidateMeasure& c = ev.measure;
-      if (!c.device_fits) kind = ResidencyFailKind::vram;
-      else if (!c.pinned_fits) kind = ResidencyFailKind::pinned;
-      else if (!c.ram_fits) kind = ResidencyFailKind::ram;
-    }
-    return {ev.walk.error ? ev.walk.error : "outside budgets", kind};
+    return {ev.walk.error ? ev.walk.error : "outside budgets", ResidencyFailKind::other};
   }
 
   // ---- A small domain: every subset of the weights and rows ----
@@ -276,33 +245,17 @@ class ShapeSearch {
     ResidencyChoice choice = nothing_kept(pull, stage);
     for (size_t mask = 0; mask < (size_t(1) << decisions) && !budget_.exhausted; ++mask) {
       size_t bit = decisions;
-      uint64_t kept = 0;
-      for (const int id : weights_) {
-        choice.resident[size_t(id)] = uint8_t((mask >> --bit) & 1);
-        if (choice.resident[size_t(id)]) kept += m_.objects[size_t(id)].bytes;
-      }
+      for (const int id : weights_) choice.resident[size_t(id)] = uint8_t((mask >> --bit) & 1);
       for (const RowHold& row : rows_) choice.hold[size_t(row.id)] = uint8_t((mask >> --bit) & 1);
-      if (kept > subset_limit()) continue;
       EvaluatedPlan ev = evaluate(choice, FixedTiers::keep);
       unproven_ = unproven_ || !proven(ev);
       accept(std::move(ev));
     }
   }
 
-  // The most residents any plan holds beside the largest step workspace.  With a pricing there is no such bound: a
-  // pass that does not read a source weight says nothing against a subset that keeps it.
-  uint64_t subset_limit() const {
-    if (pricing_ || !in_.budgets.device_bytes) return UINT64_MAX;
-    uint64_t workspace = 0;
-    for (const auto& step : m_.steps) workspace = std::max(workspace, step.workspace_bytes());
-    return in_.budgets.device_bytes - std::min(in_.budgets.device_bytes, workspace);
-  }
-
   // Whether the candidate was judged whole: priced, or refused by a budget it was measured against.
-  bool proven(const EvaluatedPlan& ev) const {
-    if (ev.budget_truncated) return false;
-    if (!pricing_) return ev.measure.walked && ev.measure.priced;
-    if (!ev.quote || !ev.quote->valid) return false;
+  static bool proven(const EvaluatedPlan& ev) {
+    if (ev.budget_truncated || !ev.quote || !ev.quote->valid) return false;
     return ev.feasible || std::any_of(ev.quote->passes.begin(), ev.quote->passes.end(),
                                       [](const PrefillPassPrice& pass) { return !pass.fits; });
   }
@@ -314,13 +267,13 @@ class ShapeSearch {
     ResidencyChoice choice = nothing_kept(pull, stage);
     EvaluatedPlan floor = evaluate(choice, FixedTiers::keep);
     if (floor.budget_truncated || !floor.measure.walked) return floor;
-    Allocation kept = allocate_residency({in_, weights_, uses_, rows_, floor, resident_limit_, passes()}, &choice);
+    Allocation kept =
+        allocate_residency({in_, weights_, uses_, rows_, floor, resident_limit_, pricing_.passes()}, &choice);
     if (kept.changed) {
       EvaluatedPlan placed = fit_device(evaluate(choice, FixedTiers::demote), std::move(kept.promoted), &choice);
-      if (placed.feasible && better_than_floor(placed, floor, kept.relieved_spill)) floor = std::move(placed);
+      if (placed.feasible && better_than_floor(placed, floor)) floor = std::move(placed);
     }
-    if (!floor.feasible && !in_.fixed_host_pageable.empty() && floor.measure.device_fits &&
-        !floor.measure.pinned_fits) {
+    if (!floor.feasible && floor.measure.device_fits && !floor.measure.pinned_fits) {
       EvaluatedPlan demoted = evaluate(nothing_kept(pull, stage), FixedTiers::demote);
       if (demoted.feasible) floor = std::move(demoted);
     }
@@ -328,13 +281,9 @@ class ShapeSearch {
   }
 
   // The allocation estimates overlap and packing; only the walk knows the arena, the FIFO and the return's cost.
-  bool better_than_floor(const EvaluatedPlan& placed, const EvaluatedPlan& floor, bool relieved_spill) const {
-    if (relieved_spill) {
-      if (placed.measure.pageable_bytes >= floor.measure.pageable_bytes) return false;
-      if (in_.decode_held_peak_bytes && placed.measure.held_vram_bytes > in_.decode_held_peak_bytes) return false;
-    }
+  static bool better_than_floor(const EvaluatedPlan& placed, const EvaluatedPlan& floor) {
     if (!floor.feasible) return true;
-    return execution_ms(placed) <= execution_ms(floor) + kMsEps && better_measure(placed.measure, floor.measure);
+    return placed.quote->pass_ms <= floor.quote->pass_ms + kMsEps && better_measure(placed.measure, floor.measure);
   }
 
   // Where the kept weights overflow the device once packed beside the ring, sends back as few as cover the measured
@@ -377,7 +326,7 @@ class ShapeSearch {
     // Its own decisions and walk over the solved manifest, never the first pass's projection.
     out->walk_plan = std::move(best_->plan);
     out->walk_result = std::move(best_->walk);
-    out->timing = best_->quote ? quoted_timing(*best_->quote) : std::move(best_->timing);
+    out->timing = quoted_timing(*best_->quote);
     out->held_vram_bytes = best_->measure.held_vram_bytes;
     out->pinned_peak_bytes = best_->measure.pinned_peak_bytes;
     out->private_host_ram_bytes = best_->measure.private_ram_bytes;
@@ -391,7 +340,7 @@ class ShapeSearch {
     out->hand_plan.stage_ahead = out->walk_result.pageable_bytes > 0 ? out->walk_plan.stage_ahead : 0;
   }
 
-  // What was compared is the quote, so the timing states its totals (ResidencySolverResult::prefill_quote).
+  // The quote's totals (ResidencySolverResult::timing).
   static PassTiming quoted_timing(const PrefillQuote& q) {
     PassTiming t;
     t.valid = true;
@@ -430,7 +379,7 @@ class ShapeSearch {
 
   const ResidencySolverInput& in_;
   const ResourceManifest& m_;
-  const PrefillPricing* pricing_;
+  const PrefillPricing& pricing_;
   PrefillWalkBudget& budget_;
   const WalkIndex index_;
   const UseTimeline& uses_;
@@ -453,9 +402,9 @@ ResidencySolverResult search_shape(const ResidencySolverInput& input, const Pref
   ResidencySolverResult out;
   RingDepths depths;
   std::optional<Refusal> refused = check_input(input);
-  if (!refused) refused = legal_depths(input, pricing, &depths);
+  if (!refused) refused = legal_depths(input, *pricing, &depths);
   if (!refused) {
-    ShapeSearch search(input, pricing, budget);
+    ShapeSearch search(input, *pricing, budget);
     search.run(depths, &out);
     if (!out.ok) refused = search.failure(out, budget->walks_used - walks_before);
   }

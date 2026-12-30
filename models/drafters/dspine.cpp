@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// DSpine from a "draft" config of kind "dspine" and its draft.* tensors, the names python/convert writes
-// (python/convert/flyx_convert/dspine.py): per layer L<j>.{in_norm, post_norm, attn.*, mlp.*, bridge.read,
+// DSpine from a "draft" config of kind "dspine" and its draft.* tensors, as dspine_directory reads them of a drafter
+// as published: per layer L<j>.{in_norm, post_norm, attn.*, mlp.*, bridge.read,
 // bridge.write}, once fc, hidden_norm, norm and bridge.{codebook, gate, pred, prev, gate_bias}.
 #include "models/drafters/dspine.h"
 
@@ -27,12 +27,13 @@ void expect(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error("DSpine drafter: " + what);
 }
 
-// python/convert/flyx_convert/dspine.py's canonical_dspine_config(config, target=None): the variant both released
-// drafters are (Tencent's DSpineDraftModel), anything else refused.
+// The canonical config of the variant both released drafters are (Tencent's DSpineDraftModel), anything else refused.
+// taps: the residual stream after that many target layers.  window: each position attends to the positions less than
+// that far before it (0: all).  topk: the candidates a row's walk chooses among.
 json dspine_config(const json& sc) {
   expect(sc.contains("dflash_config") && sc["dflash_config"].is_object(), "no dflash_config");
   const json& dc = sc["dflash_config"];
-  const int64_t layers = sc.at("num_hidden_layers").get<int64_t>();
+  const int64_t layers = whole(sc, "num_hidden_layers");
   expect(layers > 0 && layers <= 1024, "num_hidden_layers out of range");
   // Each key read where Tencent's two released configs give it, and nowhere else.
   expect(sc.value("model_type", json()) == "qwen3", "model_type (qwen3 layers)");
@@ -40,9 +41,9 @@ json dspine_config(const json& sc) {
   expect(sc.value("attention_bias", json()) == json(false), "attention biases");
   expect(dc.value("draft_block_causal", json()) == json(true), "draft_block_causal must be true");
   expect(dc.value("selected_prefix_terminal", json()) == json(false), "a terminal write");
-  expect(dc.value("selected_prefix_decode_mode", "") == "serial", "decode mode (serial)");
+  expect(dc.value("selected_prefix_decode_mode", json()) == "serial", "decode mode (serial)");
   expect(dc.value("selected_prefix_feature_writes", json()) == json(true) &&
-                     dc.value("selected_prefix_feature_write_mode", "") == "independent",
+                     dc.value("selected_prefix_feature_write_mode", json()) == "independent",
                  "independent writes after the layers");
   json every = json::array();
   for (int64_t i = 1; i <= layers; ++i) every.push_back(i);
@@ -71,9 +72,11 @@ json dspine_config(const json& sc) {
   }
   const json second = sc.value("code_bridge_second_pass", json());
   if (!second.is_null()) {
-    expect(second.value("mode", "") == "serial_table" && second.value("first_exact", int64_t(-1)) == layers - 1,
-                   "second pass (serial_table, the last layer's write)");
-    widths.push_back(second.at("head_topk").get<int64_t>());
+    expect(second.is_object() && second.value("mode", json()) == "serial_table" &&
+                       second.value("first_exact", json()) == layers - 1 &&
+                       second.value("head_topk", json()).is_number_integer(),
+                   "second pass (serial_table, the last layer's write, head_topk)");
+    widths.push_back(second["head_topk"].get<int64_t>());
   }
   expect(!widths.empty() &&
                      std::all_of(widths.begin(), widths.end(), [&](int64_t w) { return w == widths[0]; }),
@@ -94,24 +97,20 @@ json dspine_config(const json& sc) {
                  "rope_parameters (default rotary, its theta)");
   const json lt = sc.value("layer_types", json());
   expect(lt.is_array() && lt.size() == size_t(layers), "layer_types (one a layer)");
-  const std::vector<std::string> types = lt.get<std::vector<std::string>>();
-  auto all = [&](const char* t) {
-    return std::all_of(types.begin(), types.end(), [&](const std::string& x) { return x == t; });
-  };
   int64_t window = 0;
-  if (all("full_attention")) {
+  if (all_layers(lt, "full_attention")) {
     expect(sc.value("use_sliding_window", json()) == json(false), "use_sliding_window without sliding layers");
   } else {
     const json w = sc.value("sliding_window", json());
-    expect(all("sliding_attention") && sc.value("use_sliding_window", json()) == json(true) &&
+    expect(all_layers(lt, "sliding_attention") && sc.value("use_sliding_window", json()) == json(true) &&
                        sc.value("max_window_layers", json()) == json(layers) && w.is_number_integer() &&
                        w.get<int64_t>() > 0,
                    "layer types: all full, or all sliding with one window");
     window = w.get<int64_t>();
   }
-  std::vector<int64_t> taps;
-  for (const auto& i : dc.at("target_layer_ids")) taps.push_back(i.get<int64_t>() + 1);
-  const int64_t vocab = sc.at("vocab_size").get<int64_t>();
+  std::vector<int64_t> taps = layer_ids(dc, "target_layer_ids");
+  for (int64_t& tap : taps) ++tap;
+  const int64_t vocab = whole(sc, "vocab_size");
   expect(sc.value("draft_vocab_size", json()) == json(vocab), "a draft vocabulary of its own");
   expect(sc.value("tie_word_embeddings", json()) == json(false), "tied embeddings (it reads the target's head)");
   json d = layer_fields(sc);
@@ -128,7 +127,7 @@ json dspine_config(const json& sc) {
   return d;
 }
 
-// A DSpine drafter's tensors that only say which variant it is: each holds 1 (flyx_convert/dspine.py's VERSIONS).
+// A DSpine drafter's tensors that only say which variant it is: each holds 1.
 bool dspine_version(const std::string& inner) {
   return inner == "draft_block_causal_version" || inner == "last_write_refine_version" ||
          inner == "selected_prefix_bridge.independent_write_version" ||
@@ -145,9 +144,9 @@ int dspine_stacked(const std::string& inner) {
   return 0;
 }
 
-// The same for a DSpine drafter (flyx_convert/dspine.py's _LAYER_RULES and _BRIDGE_NAMES): its layers' tensors as
-// DFlash2's are named, the bridge's own; "" for a tensor that only says the variant (checked by the caller), or a
-// stacked one the caller cuts (read_weight, early_read_weights, feature_write_weights).
+// canonical_layer_tensor's names for a DSpine drafter: its layers' tensors as DFlash2's are named, the bridge's own; ""
+// for a tensor that only says the variant (checked by the caller), or a stacked one the caller cuts (read_weight,
+// early_read_weights, feature_write_weights).
 bool canonical_dspine(const std::string& name, std::string* out) {
   static const std::map<std::string, std::string> bridge = {
       {"selected_prefix_bridge.codebook", "bridge.codebook"}, {"selected_prefix_bridge.gate.weight", "bridge.gate"},

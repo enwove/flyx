@@ -34,8 +34,8 @@ const std::vector<ojson> kTools = {
     ojson::parse(R"({"type": "function", "function": {"name": "get_time", "parameters": {"type": "object",
       "properties": {"tz": {"type": "string"}}, "required": ["tz"]}}})")};
 
-const TagSyntax kXml{true, read_xml_call, &kXmlCallSyntax};
-const TagSyntax kJson{true, read_json_call, &kJsonCallSyntax};
+const TagSyntax kXml{true, &kXmlCallSyntax};
+const TagSyntax kJson{true, &kJsonCallSyntax};
 
 // Whether the grammar takes the whole reply, token by token, and lets it end there.
 bool admits(Grammar& g, const std::string& tag, const std::vector<int32_t>& reply) {
@@ -261,7 +261,7 @@ int main(int argc, char** argv) {
 
   // Compact thinking (Qwen4): 0+ newlines after </think>, adjacent </tool_call><tool_call>, and partial '<' in text.
   {
-    const TagSyntax kCompactXml{true, read_xml_call, &kXmlCallSyntax, true};
+    const TagSyntax kCompactXml{true, &kXmlCallSyntax, true};
     const std::string cthink0 = "Let me see.</think>";
     const std::string cthink1 = "Let me see.</think>\n";
     const std::string cthink2 = "Let me see.</think>\n\n";

@@ -81,12 +81,10 @@ class Chat : public interfaces::Chat {
     // Tool calls written as XML: Qwen3.5, Qwen3-Coder (llama.cpp's test, chat.cpp "Qwen3-Coder").
     if (has(source_, "<tool_call>") && has(source_, "<function=") && has(source_, "<parameter=")) {
       format_ = "qwen3_coder";
-      syntax_.calls = read_xml_call;
-      syntax_.written = &kXmlCallSyntax;
+      syntax_.calls = &kXmlCallSyntax;
     } else if (has(source_, "<tool_call>") && has(source_, "</tool_call>")) {  // JSON calls: Qwen3, Qwen2.5
       format_ = "hermes";
-      syntax_.calls = read_json_call;
-      syntax_.written = &kJsonCallSyntax;
+      syntax_.calls = &kJsonCallSyntax;
     }
     syntax_.thinking = has(source_, "<think>") && has(source_, "</think>");
   }

@@ -111,11 +111,6 @@ struct ManifestHooks {
   std::function<void(int rows, bool prefill, bool is_last_slice, std::vector<interfaces::WorkspaceOp>& ops)>
       adjust_head_workspace_ops;
 
-  // Optional override for drafter_context step workspace ops.
-  std::function<std::vector<interfaces::WorkspaceOp>(const interfaces::ModuleNode& tree,
-                                                     const interfaces::ModuleNode& drafter, int rows)>
-      drafter_context_workspace_ops;
-
   // Display label for recurrent state objects (e.g. "ShortConv" or "GDN state").
   std::string recurrent_state_label = "State";
 };
@@ -134,8 +129,8 @@ class ModelTreeBuilder {
 
   // bytes: the head object's own (a tied head's leave the embedding's table out); tied: its step reads that table
   // whole, through the one embed object.
-  interfaces::ModuleNode make_head(int hidden, int vocab_unpadded, uint64_t bytes, bool tied, int lora_rank,
-                                   bool has_q8_gemm, flyx_dtype dtype = FLYX_DT_GGML_Q8_0,
+  interfaces::ModuleNode make_head(int hidden, int vocab_unpadded, uint64_t bytes, bool tied, bool has_q8_gemm,
+                                   flyx_dtype dtype = FLYX_DT_GGML_Q8_0,
                                    interfaces::ScratchSizingFn scratch_fn = {});
 
   // Append E packed ModuleKind::expert leaf children to `moe`, sharing packed_group_id = physical_layer.
@@ -213,13 +208,6 @@ const interfaces::ModuleNode* layer_ffn(const interfaces::ModuleNode& layer);
 
 // Utility: sum bytes across all WeightBlocks directly attached to `node`.
 uint64_t sum_node_weight_bytes(const interfaces::ModuleNode& node);
-
-// A block drafter's prefill context step workspace (one "context" op): its context inputs and K/V rows (at least the
-// tree's GDN-sized carve, tree.dims.gdn_nk / gdn_nv), the target's normed rows, the stage-tap rows of a drafter that
-// stacks them (dims.lora_rank) and the GEMM staging of `rows` over `gemm_k` inputs (8-bit inputs where `q8_gemm`).
-std::vector<interfaces::WorkspaceOp> drafter_context_workspace_ops(const interfaces::ModuleNode& tree,
-                                                                   const interfaces::ModuleNode& drafter, int rows,
-                                                                   int gemm_k, bool q8_gemm);
 
 // Unfold a ModuleNode tree into execution-order visits (expanding sequence/region/loop nodes).
 UnfoldedTree unfold_model_tree(const interfaces::ModuleNode& tree);

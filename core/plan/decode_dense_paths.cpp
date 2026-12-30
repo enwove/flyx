@@ -154,7 +154,7 @@ class DensePaths {
                     (walked.error ? std::string(": ") + walked.error : ""));
       const int id = by_value_[next++].id;
       const ResourceObject& o = t_.object(id);
-      if (!d_->resident(id) || t_.session_resident(o)) continue;
+      if (!d_->resident(id)) continue;
       if (o.kind != ObjectKind::dense_weights) {
         d_->place(id, ObjectLocation::host_read, false);
         continue;
@@ -181,8 +181,7 @@ class DensePaths {
       if (!walked.valid || t_.budgets.pinned_cap().holds(walked.host_peak_bytes)) return true;
       int gpu = -1, cpu = -1;
       for (const ResourceObject& o : t_.manifest().objects) {
-        if (o.kind != ObjectKind::dense_weights || o.bytes == 0 || d_->resident(o.id) || !d_->pinned(o.id) ||
-            t_.session_resident(o))
+        if (o.kind != ObjectKind::dense_weights || o.bytes == 0 || d_->resident(o.id) || !d_->pinned(o.id))
           continue;
         (d_->on_cpu(o.id) ? cpu : gpu) = o.id;
       }
@@ -215,8 +214,7 @@ class DensePaths {
     WalkResult walked;
     while (!ring_fits(&walked)) {
       const auto may_stream = [&](int id) {
-        const ResourceObject& o = t_.object(id);
-        return d_->resident(id) && o.kind == ObjectKind::dense_weights && !t_.session_resident(o);
+        return d_->resident(id) && t_.object(id).kind == ObjectKind::dense_weights;
       };
       while (next < by_value_.size() && !may_stream(by_value_[next].id)) ++next;
       if (!walked.valid || next >= by_value_.size())
@@ -252,8 +250,7 @@ DenseOffloadObject dense_offload_object(const DecodeTask& t, const DecodeDraft& 
 }
 
 bool is_dense_overflow(const DecodeTask& t, const DecodeDraft& d, const ResourceObject& o) {
-  return t.variant.dense_offload && o.kind == ObjectKind::dense_weights && o.bytes > 0 && d.host_read(o.id) &&
-         !t.session_resident(o);
+  return t.variant.dense_offload && o.kind == ObjectKind::dense_weights && o.bytes > 0 && d.host_read(o.id);
 }
 
 bool streams_every_dense_layer(const DecodeTask& t) {
@@ -262,7 +259,7 @@ bool streams_every_dense_layer(const DecodeTask& t) {
 
 void stream_every_dense_layer(const DecodeTask& t, DecodeDraft* d) {
   for (const ResourceObject& o : t.manifest().objects)
-    if (o.kind == ObjectKind::dense_weights && o.bytes > 0 && d->resident(o.id) && !t.session_resident(o))
+    if (o.kind == ObjectKind::dense_weights && o.bytes > 0 && d->resident(o.id))
       d->place(o.id, ObjectLocation::host_read, false);
   std::erase_if(d->held, [&](const HeldWeight& w) { return !d->resident(w.id); });
 }

@@ -1898,11 +1898,12 @@ void single_copies() {
     long during = -1;
     const CustomCopy copy = [&](void*) {
       const long at = started.load();
-      // The copy already running when the hold came finishes first (a 300 us sleep can take a timer tick or more on
-      // Windows); then the lane's next copy meets the hold.
+      // The copy already running when the hold came finishes first, then the lane's next copy meets the hold, however
+      // late a busy machine runs the lane's thread; then ~20 copies' time.
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-      while (bg.copies.load() < at && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
-      std::this_thread::sleep_for(std::chrono::milliseconds(6));  // ~20 copies' time
+      while (lane.telemetry().critical_waits.load() < 1 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+      std::this_thread::sleep_for(std::chrono::milliseconds(6));
       during = started.load() - at;
     };
     const FenceRef t = d2h ? engine.submit_d2h({}, copy) : engine.run_now({}, copy);

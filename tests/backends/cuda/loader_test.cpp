@@ -2783,10 +2783,7 @@ void batched_attention() {
     check_moe_refused([](MoeBlock& x) { x.paged_any_pageable_cold = true; },
                       "a MoeBlock with pageable cold experts is not batched");
 
-    // Paged MoE with ColdWorkExecutor policy checks.
-    flyx_bmodel m;
-    m.cpu_execution = std::make_unique<CpuExecution>();
-    p.m = &m;
+    // Paged experts: batched wherever the GPU reads them.
     MoeBlock paged_moe = e;
     paged_moe.paged_groups.resize(1);
     paged_moe.paged_all_resident = true;
@@ -2794,14 +2791,7 @@ void batched_attention() {
     require(batch_takes(&p), "an all-resident paged MoeBlock is batched");
     paged_moe.paged_all_resident = false;
     blk = paged_moe;
-    const void* key = &std::get<MoeBlock>(blk);
-    // No policy/mechanics registered -> default plan_work has hand_to_hybrid=true -> refused.
-    require(!batch_takes(&p), "a non-all-resident paged MoeBlock without mapped policy is not batched");
-    m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::gpu_reads_ram, 0});
-    require(batch_takes(&p), "a paged GPU-mapped MoeBlock (gpu_reads_ram) is batched");
-    m.cpu_dispatch()->set_layer_policy(key, ColdLayerSplit{ColdExpertPath::gpu_and_cpu, 128});
-    require(!batch_takes(&p), "a paged hybrid MoeBlock (gpu_and_cpu) is not batched");
-    p.m = nullptr;
+    require(batch_takes(&p), "a paged MoeBlock whose cold experts the GPU reads is batched");
   }
 
   blk = RelAttnBlock{};

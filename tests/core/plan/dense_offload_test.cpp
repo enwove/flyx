@@ -466,7 +466,7 @@ ModuleNode build_dense_tree(const DenseModel& dm) {
     body.children.push_back(std::move(layer));
   }
   root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(H, dm.vocab, dm.head_bytes, /*tied=*/false, 0, true, FLYX_DT_GGML_Q6_K));
+  root.children.push_back(tb.make_head(H, dm.vocab, dm.head_bytes, /*tied=*/false, true, FLYX_DT_GGML_Q6_K));
   return root;
 }
 

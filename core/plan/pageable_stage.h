@@ -34,13 +34,12 @@ struct PageableStageRounds {
 };
 
 // Whether the walk plan leaves `id` off the device in pageable host RAM, as the published object states it
-// (flatten_resource_plan's host_tier: the plan's tier where it has one, else its host_pageable flag): a decode round
-// stages such a group to read it, whatever its compute target (the backend's bind takes every one of a layer to the
-// stage. Other groups in the layer can still run on the CPU from pinned slabs).
+// (flatten_resource_plan's host_tier): a decode round stages such a group to read it, whatever its compute target
+// (the backend's bind takes every one of a layer to the stage. Other groups in the layer can still run on the CPU from
+// pinned slabs).
 inline bool pageable_host_read(const WalkPlan& wp, size_t id) {
   if (id >= wp.keep.size() || wp.keep[id] != Keep::host_read) return false;
-  if (id < wp.host_tier.size()) return wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
-  return id < wp.host_pageable.size() && wp.host_pageable[id] != 0;
+  return host_copy_pageable(wp, id);
 }
 
 // The chance that a call of `rows` rows, each routing to `top_k` of a layer's experts, routes a pair to a group taking

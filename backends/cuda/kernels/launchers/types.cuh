@@ -62,9 +62,6 @@ struct DevGen {
   int want_logprobs;     // 1 = compute logprobs_rows + gather_accepted_logprobs; 0 = off (ABI 145)
   int top_logprobs;      // 0..FLYX_MAX_TOP_LOGPROBS (read when want_logprobs != 0)
 };
-// Whether G's rows choose the largest logit with no mask: a drafted round's choice on a head held as planes is then
-// the screen's (head_screen_pick with HeadPick::G), else choose_rows' on the logits.
-__host__ __device__ inline bool screens(const DevGen* G) { return !(G->temperature > 0.f) && !G->mask; }
 
 // The reply so far as the penalties count it: how often each token was
 // chosen, and the tokens chosen at least once (so a pass touches those only).

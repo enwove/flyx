@@ -15,10 +15,7 @@ HostCopies::HostCopies(const WalkIndex& index, const WalkPlan& plan, const WalkO
     : index_(index), plan_(plan), options_(options), objects_(index.manifest().objects.size()) {}
 
 bool HostCopies::pageable(size_t id) const {
-  if (!plan_.host_tier.empty() && plan_.host_tier[id] != int8_t(FLYX_RES_HOST_UNSPECIFIED)) {
-    return plan_.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
-  }
-  return !plan_.host_pageable.empty() && plan_.host_pageable[id] != 0;
+  return host_copy_pageable(plan_, id);
 }
 
 void HostCopies::Steps::add(int from, int to) {
