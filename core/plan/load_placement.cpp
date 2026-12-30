@@ -171,6 +171,7 @@ uint64_t pinned_copies_bytes(const ResourceManifest& m, const WalkPlan& plan, co
 // False leaves `out` as it was.
 bool mirror_every_weight(const LoadPlacementInput& in, const WalkIndex& index, const WalkOptions& walk_opts,
                          HostStateNeed state, LoadPlacement& out) {
+  if (in.dual_copy_cap_bytes > 0 && out.pool_layout.end_bytes > in.dual_copy_cap_bytes) return false;
   const auto& m = index.manifest();
   WalkPlan trial = out.plan;
   for (const auto& o : m.objects) {
@@ -183,13 +184,11 @@ bool mirror_every_weight(const LoadPlacementInput& in, const WalkIndex& index, c
     trial.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
     trial.moves_off_device_in_other_phase[id] = 1;
   }
-  if (in.dual_copy_cap_bytes > 0) {
-    for (const PoolSlotLayout& s : out.pool_layout.slots)
-      if (s.offset + s.bytes > in.dual_copy_cap_bytes) return false;
-  }
-  state.take(walk(index, trial, walk_opts));
+  WalkResult result = walk(index, trial, walk_opts);
+  state.take(result);
   if (!state.holds(in.budgets, pinned_copies_bytes(m, trial, walk_opts), in.mirror_pinned_reserve)) return false;
   out.plan = std::move(trial);
+  out.walk = std::move(result);
   tag_dual_copy(out.pool_layout, UINT64_MAX);
   return true;
 }
@@ -255,7 +254,6 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& inde
     return x ? order.hotter(a, b) : a < b;
   });
   WalkPlan best;
-  WalkResult best_walk;
   WalkOptions wopt = in.options;
   wopt.pack_resident_weights_in_pool = true;
   auto fits_with = [&](size_t keep, uint64_t reserve_lbl) {
@@ -270,7 +268,6 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& inde
     const uint64_t need_lbl = pinned_weight_bytes(m, trial) + std::max(result.stage_ring_bytes, reserve_lbl);
     if (!pin_cap.holds(need_pbp) || !pin_cap.holds(need_lbl)) return false;
     best = std::move(trial);
-    best_walk = std::move(result);
     return true;
   };
   uint64_t active_lbl = (pin_cap.capped() && lbl_headroom > 0 && lbl_headroom < pin_cap.bytes()) ? lbl_headroom : 0;
@@ -292,7 +289,6 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& inde
   for (size_t i = lo; i < priority.size(); ++i)
     out.pinned.erase(unscoped_object_key_of(m.objects[size_t(priority[i])]));
   out.plan = std::move(best);
-  out.walk = std::move(best_walk);
   out.spilled = priority.size() - lo;
   return true;
 }
@@ -495,6 +491,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       out.pinned.erase(unscoped_object_key_of(o));
       ++out.spilled;
     }
+    out.walk = walk(index, out.plan, walk_opts);
   } else if (const auto other = other_phase_state(in, have_decode ? decode_plan : nullptr, walk_opts);
              !mirror_every_weight(in, index, walk_opts, other, out)) {
     // Leave room for the ring a prompt pass stages pageable weights through.
@@ -585,12 +582,13 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
         tag_dual_copy(out.pool_layout, last_dual.offset + last_dual.bytes);
       }
     }
-    if (pin_cap.capped() && pin_over(out.plan, out.walk)) {
-      (void)spill_host_only_weights(in, index, order, pin_cap, active_lbl, out);
+    if (pin_cap.capped() && pin_over(out.plan, out.walk) &&
+        spill_host_only_weights(in, index, order, pin_cap, active_lbl, out)) {
+      // The spill search uses the input options. Walk its chosen plan with the load's normalized options.
+      out.walk = walk(index, out.plan, walk_opts);
     }
   }
 
-  out.walk = walk(index, out.plan, walk_opts);
   if (!out.walk.valid) {
     out.error = "load resource walk failed: " + std::string(out.walk.error ? out.walk.error : "invalid resource walk");
     return out;
