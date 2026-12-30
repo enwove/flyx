@@ -123,9 +123,6 @@ inline PageGatherLayout page_gather_layout_head(size_t max_misses, size_t head_b
   l.drains_at = off;
   return l;
 }
-inline PageGatherLayout page_gather_layout(size_t max_misses, int hd_most, int elem_most) {
-  return page_gather_layout_head(max_misses, size_t(hd_most) * size_t(elem_most));
-}
 
 // A pageable layer's round drain (PageDrainLayer): `ring_entries` (kRing) entries of `wide_rows` rows, K's then V's,
 // and for FP8 caches their scales.  Each part sparse_align'd.
@@ -226,20 +223,6 @@ inline bool home_bytes_match(const KvIndexerTraits& t, const HomeAllocated& a) {
   return (a.host == kUnknownBytes || a.host == t.host_bytes) &&
          (a.device == kUnknownBytes || a.device == t.device_bytes);
 }
-
-// A session's sparse homes summed by indexer: the budget query both homes answer the same way.
-struct SparseHomeBudget {
-  size_t host[3] = {}, device[3] = {};  // by KvIndexerKind
-  size_t homes[3] = {};
-  void add(const KvIndexerTraits& t) {
-    const size_t k = size_t(t.kind) % 3;
-    host[k] = size_add(host[k], t.host_bytes);
-    device[k] = size_add(device[k], t.device_bytes);
-    ++homes[k];
-  }
-  size_t host_total() const { return size_add(size_add(host[0], host[1]), host[2]); }
-  size_t device_total() const { return size_add(size_add(device[0], device[1]), device[2]); }
-};
 
 // A wide prefill pass's QSA staging (flyx_bmodel::qsa_stage_*): per slot K's and V's rows, an FP8 cache's scales, and a
 // packed store's encoded chunks; then the stage map.  Offsets from the block's start (kNoPart: a part of 0 bytes, no

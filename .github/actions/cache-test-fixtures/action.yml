@@ -1,0 +1,48 @@
+# Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+name: Cache CPU test fixtures
+description: Restore the expensive model fixtures after installing the pinned test dependencies.
+runs:
+  using: composite
+  # CTest runs the generators even on hits. Their stamps and output checks decide what must be rebuilt.
+  steps:
+    - name: Digest test fixture inputs
+      id: fixtures
+      shell: bash
+      run: |
+        groups=$(python tests/core/modelfile/make_gguf.py --cache-groups '~/flyx-build-cpu/assets/core')
+        nemo=$(python tests/e2e/make_nemochonk.py --digest)
+        echo "groups=$groups" >> "$GITHUB_OUTPUT"
+        echo "nemo=$nemo" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/cache@v4
+      with:
+        path: ${{ fromJSON(steps.fixtures.outputs.groups).core.paths }}
+        key: fixtures-core-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).core.digest }}-${{ fromJSON(steps.fixtures.outputs.groups).core.tokenizer }}
+        restore-keys: fixtures-core-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).core.digest }}-
+
+    - uses: actions/cache@v4
+      with:
+        path: ${{ fromJSON(steps.fixtures.outputs.groups).gemma4.paths }}
+        key: fixtures-gemma4-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).gemma4.digest }}-${{ fromJSON(steps.fixtures.outputs.groups).gemma4.tokenizer }}
+        restore-keys: fixtures-gemma4-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).gemma4.digest }}-
+
+    - uses: actions/cache@v4
+      with:
+        path: ${{ fromJSON(steps.fixtures.outputs.groups).gpt_oss.paths }}
+        key: fixtures-gpt_oss-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).gpt_oss.digest }}
+
+    - uses: actions/cache@v4
+      with:
+        path: ${{ fromJSON(steps.fixtures.outputs.groups).nemotron_h.paths }}
+        key: fixtures-nemotron_h-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).nemotron_h.digest }}
+
+    - uses: actions/cache@v4
+      with:
+        path: ${{ fromJSON(steps.fixtures.outputs.groups).muse_glimmer.paths }}
+        key: fixtures-muse_glimmer-${{ runner.os }}-${{ fromJSON(steps.fixtures.outputs.groups).muse_glimmer.digest }}
+
+    - name: Cache NemoChonk fixtures
+      uses: actions/cache@v4
+      with:
+        path: ~/flyx-build-cpu/assets/nemochonk
+        key: fixtures-nemochonk-${{ runner.os }}-${{ steps.fixtures.outputs.nemo }}

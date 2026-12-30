@@ -10,7 +10,6 @@
 #include "backends/cuda/kernels/attn_res_row.cuh"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
-#include "backends/cuda/kernels/common/table_reach.cuh"
 #include "backends/cuda/kernels/launchers/moe.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/rel_attention.cuh"

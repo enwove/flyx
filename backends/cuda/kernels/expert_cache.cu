@@ -71,7 +71,7 @@ __global__ void __launch_bounds__(kPlanThreads) k_expert_cache_plan(ExpertCacheT
       const uint32_t used = t.slot_used[slot];
       const int32_t held = t.slot_expert[slot];
       if (held >= 0 && used == tick) continue;
-      const uint64_t age = held < 0 ? 0 : uint64_t(used) + t.expert_bonus[held] + 1;
+      const uint64_t age = held < 0 ? 0 : uint64_t(used) + 1;
       key[k] = (age << kSlotBits) | uint64_t(slot);
     }
     for (; fills < misses; ++fills) {

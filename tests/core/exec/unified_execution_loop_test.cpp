@@ -1545,8 +1545,8 @@ int mock_plan_facts(flyx_bmodel* /*m*/, flyx_plan_facts* out) {
   out->link = 52.0e9;
   out->link_mapped = g_mock_probe->pf_link_mapped;
   out->host_read_measured = g_mock_probe->pf_host_read_measured;
-  out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (vec)!
-  out->hybrid_dot[0] = 90.0e9;    // Unrelated vec kernel â€” MUST NOT be picked via std::max!
+  out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (mma)!
+  out->hybrid_dot[0] = 90.0e9;    // Another rounds' kernel â€” MUST NOT be picked via std::max!
   out->hybrid_dot[1] = 28.0e9;    // Active q8 kernel â€” MUST be picked!
   out->cpu_cold_flops[0] = 500.0e9;
   out->cpu_cold_flops[1] = 140.0e9;
@@ -4417,7 +4417,7 @@ int mock_expert_cache_moves(flyx_bmodel* bm, flyx_expert_move* out, uint32_t cap
 // Layers 0 .. cache_layers - 1, the bound decode plan's live ones.
 int mock_expert_cache_layers(flyx_bmodel* bm, flyx_expert_cache_layer* out, uint32_t capacity, uint32_t* n) {
   *n = uint32_t(std::max(reinterpret_cast<MockBackendState*>(bm)->cache_layers, 0));
-  for (uint32_t i = 0; i < std::min(*n, capacity); ++i) out[i] = {int32_t(i), INT32_MAX, 0, 1};
+  for (uint32_t i = 0; i < std::min(*n, capacity); ++i) out[i] = {int32_t(i), INT32_MAX, 1};
   return 0;
 }
 

@@ -2,8 +2,33 @@
 """Tiny text checkpoints with the Hugging Face eager model as an independent logits oracle."""
 
 import json
+import subprocess
 import sys
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+MODELFILE = ROOT / "tests/core/modelfile"
+REFERENCE = ROOT / "python/reference"
+sys.path.insert(0, str(REFERENCE))
+sys.path.insert(0, str(MODELFILE))
+sys.path.insert(0, str(ROOT / "tests/common"))
+from fixture_cache import ensure, inputs_digest  # noqa: E402
+
+
+def made_from():
+    return inputs_digest(Path(__file__), ("gguf", "numpy", "torch", "transformers", "tokenizers", "safetensors"),
+                         files=(MODELFILE / "fixture_nvfp4.py", MODELFILE / "fixture_fp8.py",
+                                REFERENCE / "flyx_ref/qwen4exp.py", REFERENCE / "flyx_ref/target.py"))
+
+
+if __name__ == "__main__" and sys.argv[1:2] != ["--generate"]:
+    def generate(stage):
+        # Keep torch and transformers out of the cache hit path.
+        subprocess.run([sys.executable, __file__, "--generate", stage], check=True)
+
+    ensure(Path(sys.argv[1]), "qwen4exp", made_from, ("qwen4exp_coder.gguf", "qwen4_moe.gguf"), generate)
+    sys.exit(0)
+
 
 import gguf
 import numpy as np
@@ -11,11 +36,9 @@ import torch
 from tokenizers.pre_tokenizers import ByteLevel
 from transformers import Qwen4ExpForCausalLM, Qwen4ExpTextConfig
 
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python" / "reference"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "core" / "modelfile"))
 from flyx_ref.qwen4exp import logits as reference_logits, plain_logits, q8_inputs
-from make_gguf import F8_E4M3, _retype, e4m3_codes, nvfp4_blocks
+from fixture_nvfp4 import nvfp4_blocks
+from fixture_fp8 import F8_E4M3, _retype, e4m3_codes
 
 
 def _add_mtp_block(w, block_idx, H, C, R, D, I, vocab, rng, include_unused_indexer=True, heads=2, kv_heads=1,
@@ -1545,8 +1568,7 @@ def write_hf_drafters(out, vocab):
 
 if __name__ == "__main__":
     torch.set_num_threads(1)
-    target = Path(sys.argv[1])
-    target.mkdir(parents=True, exist_ok=True)
+    target = Path(sys.argv[2])
     vocab = 0
     for parent in (False, True):
         vocab = write_fixture(target, parent)
