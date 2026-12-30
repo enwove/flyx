@@ -96,7 +96,7 @@ void bench_expert_cache() {
         cudaGraphExec_t x;
         CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
         for (int l = 0; l < layers; ++l) {
-          if (l < plans) expert_cache_plan(layer.t, ids, int(r.size()), st);
+          if (l < plans) expert_cache_plan(layer.t, ids, int(r.size()), {st});
           if (l < copies) {
             expert_cache_in(layer.t, st);
             expert_cache_out(layer.t, st);

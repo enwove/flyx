@@ -10653,7 +10653,7 @@ void test_expert_cache_beside_forks() {
   cudaGraph_t graph = nullptr;
   CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
   for (int b = 0; b < kBlocks; ++b) {
-    expert_cache_plan(t, ids, 2, st);
+    expert_cache_plan(t, ids, 2, {st});
     follow(in.st, in.fork, st);
     expert_cache_in(t, in.st);
     CK(cudaMemsetAsync(scratch + 3600, 0, 16, st));  // (its gate|up GEMM)

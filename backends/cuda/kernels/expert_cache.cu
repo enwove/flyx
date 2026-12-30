@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/launch.h"
 
 namespace flyx::cuda {
 namespace {
@@ -42,7 +43,18 @@ __global__ void __launch_bounds__(kPlanThreads) k_expert_cache_plan(ExpertCacheT
   const uint32_t tick = t.head->tick + 1;
   const uint32_t layers = t.head->layers;
   const int slots = t.head->slots, moves = t.head->moves;
+  // The slots' turns: the plans since the last that routed to it, the most first (the clock may wrap round), and none
+  // for one routed to within the last round, nor (below) for one this plan routes to or a move has.
+  for (int s = 4 * tid; s < slots; s += 4 * kPlanThreads) {
+    const uint4 used = *reinterpret_cast<const uint4*>(t.slot_used + s);
+    const auto turn = [&](int i, uint32_t u) { return s + i < slots && tick - u >= layers ? u - tick - 1 : kTaken; };
+    *reinterpret_cast<uint4*>(s_turn + s) = make_uint4(turn(0, used.x), turn(1, used.y), turn(2, used.z), turn(3, used.w));
+  }
   __syncthreads();
+  for (int i = tid; i < moves; i += kPlanThreads) s_turn[t.moves[i].slot] = kTaken;
+  // The ids, here on.  The tables above are written by kernels with no pdl_trigger alone (this one, the moves' settling):
+  // what follows those starts at their end, however early this launch does.
+  pdl_wait();
   for (int p = tid; p < pairs; p += kPlanThreads)
     if (const int e = ids[p]; unsigned(e) < unsigned(E)) s_routed[e] = 1;  // (a router's invalid id: no expert)
   __syncthreads();
@@ -51,7 +63,10 @@ __global__ void __launch_bounds__(kPlanThreads) k_expert_cache_plan(ExpertCacheT
     const int e = w * 32 + lane;
     const bool routed = e < E && s_routed[e];
     const int32_t slot = routed ? mine.expert_slot[e] : kExpertCacheHost;
-    if (slot >= 0) t.slot_used[slot] = tick;
+    if (slot >= 0) {
+      t.slot_used[slot] = tick;
+      s_turn[slot] = kTaken;
+    }
     const uint32_t hit = __ballot_sync(~0u, slot != kExpertCacheHost);
     const uint32_t miss = __ballot_sync(~0u, routed && slot == kExpertCacheHost);
     if (lane == 0) {
@@ -72,17 +87,6 @@ __global__ void __launch_bounds__(kPlanThreads) k_expert_cache_plan(ExpertCacheT
       for (int b = 0; b < w; ++b) at += __popc(s_miss[b]);
       s_list[at] = uint16_t(w * 32 + lane);
     }
-    // The slots' turns: the plans since the last that routed to it, the most first (the clock may wrap round), and none
-    // for one routed to within the last round.
-    for (int s = 4 * tid; s < slots; s += 4 * kPlanThreads) {
-      const uint4 used = *reinterpret_cast<const uint4*>(t.slot_used + s);
-      const auto turn = [&](int i, uint32_t u) { return s + i < slots && tick - u >= layers ? u - tick - 1 : kTaken; };
-      *reinterpret_cast<uint4*>(s_turn + s) =
-          make_uint4(turn(0, used.x), turn(1, used.y), turn(2, used.z), turn(3, used.w));
-    }
-    __syncthreads();
-    for (int i = tid; i < moves; i += kPlanThreads) s_turn[t.moves[i].slot] = kTaken;
-    __syncthreads();
     // Each thread's oldest slot; then, a victim at a time, the oldest of theirs, whose thread looks for its next.
     const auto oldest_of_mine = [&] {
       uint64_t o = kNoSlot;
@@ -248,13 +252,13 @@ void copy_step(const ExpertCacheTables& t, cudaStream_t st, int blocks) {
 
 }  // namespace
 
-void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st) {
+void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, const Launch& L) {
   if (!t.head || t.experts < 1 || t.experts > kExpertCacheExperts || t.most_slots < 1 ||
       t.most_slots > kExpertCacheSlots)
     throw std::logic_error("expert_cache_plan: no cache tables for the layer");
   if (pairs < 1 || pairs > kExpertCachePairs) throw std::logic_error("expert_cache_plan: pairs out of range");
   const size_t ages = (size_t(t.most_slots) + 3) / 4 * 16;
-  k_expert_cache_plan<<<1, kPlanThreads, ages, st>>>(t, ids, pairs);
+  launch_dependent_smem(k_expert_cache_plan, dim3(1), dim3(kPlanThreads), ages, L, t, ids, pairs);
 }
 
 void expert_cache_in(const ExpertCacheTables& t, cudaStream_t st, int blocks) { copy_step<Step::in>(t, st, blocks); }

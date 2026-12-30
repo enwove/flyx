@@ -282,8 +282,9 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
   seed("expert_cache", layers, E, S, alone, int(B), rows, top_k, int(copies) * 2 + int(graph));
   CacheRig rig(layers, E, S, B, alone, std::max(8, layers * 3 / 2));
   const int pairs = rows * std::min(top_k, E);
-  int* ids = dev<int>(size_t(pairs) * size_t(layers));
-  const size_t n_sums = size_t(pairs) * size_t(layers) * 2;
+  const size_t n_ids = size_t(pairs) * size_t(layers);
+  int *ids = dev<int>(n_ids), *ids_late = dev<int>(n_ids);
+  const size_t n_sums = n_ids * 2;
   uint32_t* sums = dev<uint32_t>(n_sums);
   cudaStream_t st = nullptr, in = nullptr, out = nullptr;
   cudaEvent_t planned = nullptr, landed = nullptr, read = nullptr, left = nullptr;
@@ -296,12 +297,20 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
     CK(cudaStreamWaitEvent(after, e, 0));
   };
   const bool in_line = copies == kInLine;
+  KernelOptions early;
+  early.pdl = true;
+  Launch on;
+  on.st = st;
+  on.opt = &early;
   // `wide`: copies of more blocks than chunks, or than a few; `cut`: the round ends here.
   const auto visit = [&](int l, bool wide, bool cut) {
     const ExpertCacheTables& t = rig.t[size_t(l)];
-    const int* const mine = ids + l * pairs;
+    int* const mine = ids + l * pairs;
     const uint32_t ahead = uint32_t(t.ahead / 4), words = uint32_t(t.bytes / 4);
-    expert_cache_plan(t, mine, pairs, st);
+    // In a graph the ids are written late, as by the router before it: a plan that starts early waits for them.
+    const LateSpan routed{mine, ids_late + l * pairs, size_t(pairs) * sizeof(int)};
+    if (graph) write_late(&routed, 1, st, 2000);
+    expert_cache_plan(t, mine, pairs, on);
     if (cut && wide) return;
     const auto copy_in = [&](cudaStream_t on) { wide ? expert_cache_in(t, on, 128) : expert_cache_in(t, on); };
     if (in_line) copy_in(st);
@@ -354,7 +363,7 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
       all.insert(all.end(), r.begin(), r.end());
     }
     rig.model.settle(cut);
-    CK(cuda_copy(ids, all.data(), all.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cuda_copy(graph ? ids_late : ids, all.data(), n_ids * sizeof(int), cudaMemcpyHostToDevice));
     if (graph) CK(cudaGraphLaunch(exec, st));
     else round(at % 3 == 0, cut);
     bad = rig.differs(at % 8 == 7 || at + 1 == rounds);
@@ -380,8 +389,7 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
     cudaStreamDestroy(s);
   }
   for (cudaEvent_t e : {planned, landed, read, left}) cudaEventDestroy(e);
-  cudaFree(ids);
-  cudaFree(sums);
+  for (void* p : std::initializer_list<void*>{ids, ids_late, sums}) cudaFree(p);
 }
 
 }  // namespace

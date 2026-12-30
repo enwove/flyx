@@ -5624,7 +5624,7 @@ void MoeRun::experts_in() {
     const auto& moving = ps.res->experts_moving;
     if (std::find(moving.begin(), moving.end(), f.paged_cache) != moving.end()) settle_experts(ps);
   }
-  expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, st);
+  expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, L);
   if (!cache_beside) return expert_cache_in(*f.paged_cache, st);
   CK(cudaEventRecord(s->experts_in.fork, st));
   CK(cudaStreamWaitEvent(s->experts_in.st, s->experts_in.fork, 0));
@@ -5689,6 +5689,13 @@ void MoeRun::run_shared_body_on(const Launch& L_sh) {
   const int act = gateless ? FLYX_MOE_RELU2 : FLYX_MOE_SWIGLU;
   const float limit = moe_relu2_limit(f.act);
   float* const gu_rows = shared_from_read ? rv.b.shared_proj : rv.b.proj;
+  // Beside the router its first launch starts once the read has ended, not as a programmatic dependent of it: the
+  // layer waits for the router, and blocks of a stream that goes ahead held the router's back while they waited for
+  // the read too (RTX 5070 Ti, Qwen4-35B-A3B: it ended 9 us after the read where 3.3 do).
+  KernelOptions in_order = opts(L_sh);
+  in_order.pdl = in_order.pdl && !shared_from_read;
+  Launch first = L_sh;
+  first.opt = &in_order;
   if (fused) {
     const bool sh_staged = (staged_ok && x_staged_lin && router_keeps_scratch() &&
                             x_staged_lin_q8 == f.shared_gu.q8_inputs() && can_stage_lin(f.shared_gu, H, R, L_sh)) ||
@@ -5696,7 +5703,7 @@ void MoeRun::run_shared_body_on(const Launch& L_sh) {
     if (!gateless && sh_staged && R <= 16 && f.shared_gu.packed() && f.shared_down.q8_inputs() &&
         gemm_blocks_round_glu_takes(f.shared_gu.blk.data(), int(f.shared_gu.blk.size()), R, I_shared, L_sh)) {
       const RoundGlu glu{gu_rows, 2 * I_shared, I_shared};
-      Launch gu = L_sh;
+      Launch gu = first;
       gu.glu = &glu;
       gemm_presplit(f.shared_gu, 2 * I_shared, H, gu_rows, 2 * I_shared, R, false, gu);
       const Scratch act_q8 = glu_inputs(*L_sh.scratch);
@@ -5704,10 +5711,10 @@ void MoeRun::run_shared_body_on(const Launch& L_sh) {
       down.scratch = &act_q8;
       gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, down);
     } else {
-      if (sh_staged) gemm_presplit(f.shared_gu, gu_n, H, gu_rows, gu_n, R, false, L_sh);
+      if (sh_staged) gemm_presplit(f.shared_gu, gu_n, H, gu_rows, gu_n, R, false, first);
       else if (shexp_x_i8 && L_sh.scratch == L.scratch)
-        gemm_blocks_i8_row_staged(f.shared_gu.blk[0], H, gu_rows, gu_n, R, false, L_sh);
-      else gemm(moe_in, H, f.shared_gu, gu_n, H, gu_rows, gu_n, R, false, L_sh);
+        gemm_blocks_i8_row_staged(f.shared_gu.blk[0], H, gu_rows, gu_n, R, false, first);
+      else gemm(moe_in, H, f.shared_gu, gu_n, H, gu_rows, gu_n, R, false, first);
       if (can_stage_lin(f.shared_down, I_shared, R, L_sh) && I_shared % 64 == 0) {
         swiglu_split(gu_rows, gu_n, I_shared, R, L_sh, f.shared_down.q8_inputs(), nullptr, {}, act, false, limit);
         gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);

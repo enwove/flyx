@@ -22,6 +22,7 @@
 #include <cstdint>
 
 #include "backends/cuda/kernels/launchers/expert_arrivals.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 
@@ -101,7 +102,7 @@ void prepare_expert_cache();
 // to more experts than there are slots would otherwise have each layer throw out what the next ones are about to read,
 // and find none).  An expert past the slots or the room stays in host memory, where its base goes on pointing: the
 // GEMMs read the same bytes either way.  A layer is planned again only once what its last plan moves has settled.
-void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st);
+void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, const Launch& L);
 
 // The last plan's two copies, by the shaders through mapped host memory, each in one launch.  In: every expert's bytes
 // ahead of its down planes first, then those, each part's bit of ExpertArrivals::due cleared as its last chunk lands.
