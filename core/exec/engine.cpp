@@ -570,7 +570,7 @@ void Engine::refresh_cold_layer_caps() {
     flyx_plan_facts pf{};
     if (api_->plan_facts(bm_, &pf) == 0) {
       hardware_speeds_.cpu_cold_bit_exact_with_gpu = (pf.cpu_gpu_order != 0 && pf.exact_situ != 0);
-      const int rounds_idx = (pf.rounds >= 0 && pf.rounds < 3) ? pf.rounds : -1;
+      const int rounds_idx = (pf.rounds >= 0 && pf.rounds < 2) ? pf.rounds : -1;
       if (rounds_idx >= 0 && pf.hybrid_dot[rounds_idx] > 0.0) {
         const double bw = pf.hybrid_dot[rounds_idx] / 1000.0;
         if (hardware_speeds_.param_stamps[size_t(plan::SpeedParam::cpu_cold)].source == plan::ParamProvenance::kPrior) {
@@ -605,7 +605,7 @@ void Engine::refresh_expert_cache_layers() {
   expert_cache_layers_.clear();
   if (!expert_cache_) return;
   for (const flyx_expert_cache_layer& l : exec::expert_cache_layers(*api_, bm_))
-    expert_cache_layers_.push_back({l.layer, l.most_slots, l.fixed_percent});
+    expert_cache_layers_.push_back({l.layer, l.most_slots});
   expert_cache_ = !expert_cache_layers_.empty();
 }
 
@@ -968,7 +968,7 @@ bool Engine::time_load_rounds(std::string* err) {
   // The rounds are timed where this prompt ends, on the drafts that follow it.  Prose, not a count: after "1, 2, 3, 4,
   // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
   // so its wide rounds timed cheap (Inkling-2-Mini: 2 -> 3 drafts +0.7 ms timed, +1.5 ms on chat prompts).  A tokenizer
-  // that makes more than 64 tokens of it keeps its end, and the longer context below ends with it too.
+  // that makes more than 64 tokens of it keeps its end.
   std::vector<int32_t> prompt = calibration_prompt();
   std::vector<std::string> labels, given_labels;
   for (size_t i = 0; i < plans_.widths.size(); ++i) labels.push_back(round_name(i));

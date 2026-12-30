@@ -768,9 +768,9 @@ int node_rows(const PagedTapWindow& taps, const flyx_node& nd, const Block* blk,
   return tap_slice_rows(taps, first, rows, 0).rows;
 }
 
-// The weight layers of the blocks `p` runs: LayerRing's weight_layers() over the target's blocks (a drafter's left out
-// as drafter_blocks() leaves them).  Where the load built the ring's layers they are the same layers, else a step
-// would bind one layer's weights for another's nodes: checked here, once a pass.
+// The weight layers of the blocks `p` runs: weight_layers() (loader/weight_layout.h) over the target's blocks (a
+// drafter's left out as drafter_blocks() leaves them).  They must be the layers the load built, else a step would bind
+// one layer's weights for another's nodes: checked here, once a pass.
 WeightLayers program_weight_layers(const flyx_bmodel* m, const flyx_plan* p) {
   const size_t nb = m->blocks.size();
   std::vector<char> draft(nb, 0), runs(nb, 0);
@@ -1298,12 +1298,11 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   // A prefill's windows of keys past the stagings take the two parities in turn, a small pass past them none (0074).
   std::vector<flyx_seq::StageItem> staged;
   int parity = 0;
-  // A copy in host memory: its chunks (copy_plan, made for the round's prefix by copy_for), each to a buffer of the
-  // copy ring in turn, by DMA up to the prefix (stage_dma) or by the stage kernel.  A wide round reads the copy 16 rows
-  // at a time: a whole copy (one chunk: flyx_bmodel::wide_round) staged so once for all of them, else each 16 rows
-  // copying its chunks itself (flyx_seq::copy_chunks).
+  // A copy in host memory: its chunks (copy_plan, made for the round's prefix by copy_for), each to its place in
+  // the copy ring (stage_begin), by DMA up to the prefix (stage_dma) or by the stage kernel.  A wide round reads the
+  // copy 16 rows at a time: a whole copy (one chunk: flyx_bmodel::wide_round) staged so once for all of them, else each
+  // 16 rows copying its chunks itself (flyx_seq::copy_chunks).
   const int dma_end = s->m->opt.stage_dma ? copy_prefix : 0;
-  int copy_items = 0;
   if (s->copy_ring > 0) s->copy_plan.dma_end = dma_end;
   auto stage_kv = [&](int kv_idx) {
     const KvBuf& kb = s->kv[size_t(kv_idx)];
@@ -1321,7 +1320,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     }
     if (kb.copy_hosted && ps.reads_copy_only(kb) && (ps.rows <= FLYX_MAX_ROWS || s->copy_plan.n == 1))
       for (int c = 0; c < s->copy_plan.n; ++c)
-        staged.push_back({kv_idx, true, dma_end, 0, -1, c, copy_items++ % s->copy_ring});
+        staged.push_back({kv_idx, true, dma_end, 0, -1, c});
   };
   for (size_t i = begin; i < end; ++i) {
     if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i] || skipped_node(ps, i)) continue;

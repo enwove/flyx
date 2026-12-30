@@ -134,60 +134,8 @@ __global__ void __launch_bounds__(256) k_stage_rows(const void* x, int ldx, int 
 // More rows with inputs in 8 bits (FLYX_ACT_Q8; ops/dtype/ref.h: round_q8): per 32 values of the float32 row
 // d = (their largest magnitude) / 127 and p = the nearest integers of value / d, [rows][K]; d, [rows][K / 32].
 // One rounding, as llama.cpp's; bf16 rows (a fused producer's, which no block with 8-bit inputs
-// has) are taken as they are.  A warp a group of 32 at a time, a block of threads a row.
-template <bool FLOATS>
-__device__ __forceinline__ float one_value(const void* x, size_t at) {
-  if (FLOATS) return static_cast<const float*>(x)[at];
-  return __bfloat162float(static_cast<const bf16*>(x)[at]);
-}
-// The largest magnitude group `grp`'s scale covers, across the warp: its own 32 values (group 32), or every value of
-// the window of `group` holding them (option act_group, a measurement of coarser scales).
-template <bool FLOATS>
-__device__ __forceinline__ float group_max(const void* x, size_t row_at, int grp, int units, int group, float own) {
-  float m = fabsf(own);
-  if (group > 32) {
-    const int per = group / 32, first = grp / per * per, last = min(first + per, units);
-    for (int g = first; g < last; ++g) m = fmaxf(m, fabsf(one_value<FLOATS>(x, row_at + 32 * g + (threadIdx.x & 31))));
-  }
-#pragma unroll
-  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-  return m;
-}
-// Measurement (option act_fp4): value a as an NVFP4 activation would carry it (the row's
-// scale gs = kNvfp4RowRange / max|row|, an e4m3 scale per 16 values, the value's nearest e2m1), before the 8-bit
-// rounding: what 4-bit activations would cost on these weights.  A half warp holds a block of 16.
-__device__ __forceinline__ float nvfp4_fake(float a, float gs) {
-  float b = fabsf(a);
-#pragma unroll
-  for (int o = 8; o; o >>= 1) b = fmaxf(b, __shfl_xor_sync(0xffffffffu, b, o));
-  const float sv = e4m3_to_float(nvfp4_block_scale(b, gs));
-  if (!(sv > 0.f)) return 0.f;
-  const float f = __fdiv_rn(gs, sv);
-  const uint8_t c = e2m1_nearest(__fmul_rn(a, f));
-  const float mag[8] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
-  const float v = mag[c & 7];
-  return __fdiv_rn(c & 8 ? -v : v, f);
-}
-// Measurement (option act_fp4=2): value a as an MXFP8 activation would carry it (a power of two a group of 32 that
-// puts its largest magnitude at e4m3's top binade, the value's nearest e4m3), what 8-bit float activations on the
-// FP8 / FP6 / FP4 tensor cores (kind::f8f6f4: NVFP4 weights, FP8 inputs) would cost.  A warp holds the group.
-__device__ __forceinline__ float mxfp8_fake(float a) {
-  float m = fabsf(a);
-#pragma unroll
-  for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-  if (!(m > 0.f)) return 0.f;
-  const float scale = exp2f(floorf(log2f(m)) - 8.f);  // e4m3's largest binade is 2^8 (448 = 1.75 * 2^8)
-  const __nv_fp8_storage_t c = __nv_cvt_float_to_fp8(a / scale, __NV_SATFINITE, __NV_E4M3);
-  return e4m3_to_float(static_cast<uint8_t>(c)) * scale;
-}
-// The row's NVFP4 scale for nvfp4_fake, from every value of it (a whole block of threads).
-template <bool FLOATS>
-__device__ __forceinline__ float nvfp4_row_scale(const void* x, size_t row_at, int K) {
-  float m = 0.f;
-  for (int i = threadIdx.x; i < K; i += blockDim.x) m = fmaxf(m, fabsf(one_value<FLOATS>(x, row_at + i)));
-  m = block_max(m);
-  return m > 0.f ? __fdiv_rn(kNvfp4RowRange, m) : 1.f;
-}
+// has) are taken as they are.  A warp four groups of 32 at a time (8 lanes a group, 4 values a lane: vectorized loads,
+// 128-byte coalesced stores), a block of threads a row.
 template <bool FLOATS>
 __device__ __forceinline__ float4 load_four(const void* x, size_t at, bool aligned4) {
   if constexpr (FLOATS) {
@@ -216,56 +164,40 @@ __device__ __forceinline__ uint32_t pack_q8_four(int p0, int p1, int p2, int p3)
 }
 
 template <bool FLOATS>
-__global__ void __launch_bounds__(256) k_stage_q8(const void* x, int ldx, int K, int8_t* q, float* d, int group, int fp4) {
+__global__ void __launch_bounds__(256) k_stage_q8(const void* x, int ldx, int K, int8_t* q, float* d) {
   const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, units = K / 32;
   pdl_wait();
   pdl_trigger();
-  if (group <= 32 && fp4 == 0) {
-    // 4 groups of 32 per warp (8 lanes/group, 4 values/lane): vectorized loads and 128-byte coalesced int8 stores.
-    const int sub = lane & 7, g_in_warp = lane >> 3;
-    const size_t row_at = size_t(r) * ldx;
-    const bool aligned4 = (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & (FLOATS ? 15u : 7u)) == 0;
-    for (int base = warp * 4; base < units; base += (int(blockDim.x) >> 5) * 4) {
-      const int grp = base + g_in_warp;
-      const float4 v = grp < units ? load_four<FLOATS>(x, row_at + 32 * grp + 4 * sub, aligned4)
-                                   : make_float4(0.f, 0.f, 0.f, 0.f);
-      float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+  const int sub = lane & 7, g_in_warp = lane >> 3;
+  const size_t row_at = size_t(r) * ldx;
+  const bool aligned4 = (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & (FLOATS ? 15u : 7u)) == 0;
+  for (int base = warp * 4; base < units; base += (int(blockDim.x) >> 5) * 4) {
+    const int grp = base + g_in_warp;
+    const float4 v = grp < units ? load_four<FLOATS>(x, row_at + 32 * grp + 4 * sub, aligned4)
+                                 : make_float4(0.f, 0.f, 0.f, 0.f);
+    float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
-      for (int o = 4; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-      if (grp < units) {
-        const float dg = m / 127.f;
-        const int p0 = q8_of(v.x, dg);
-        const int p1 = q8_of(v.y, dg);
-        const int p2 = q8_of(v.z, dg);
-        const int p3 = q8_of(v.w, dg);
-        reinterpret_cast<uint32_t*>(q + size_t(r) * K + 32 * grp)[sub] = pack_q8_four(p0, p1, p2, p3);
-        if (!sub) d[size_t(r) * units + grp] = dg;
-      }
+    for (int o = 4; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    if (grp < units) {
+      const float dg = m / 127.f;
+      const int p0 = q8_of(v.x, dg);
+      const int p1 = q8_of(v.y, dg);
+      const int p2 = q8_of(v.z, dg);
+      const int p3 = q8_of(v.w, dg);
+      reinterpret_cast<uint32_t*>(q + size_t(r) * K + 32 * grp)[sub] = pack_q8_four(p0, p1, p2, p3);
+      if (!sub) d[size_t(r) * units + grp] = dg;
     }
-    return;
-  }
-  const float gs = fp4 == 1 ? nvfp4_row_scale<FLOATS>(x, size_t(r) * ldx, K) : 1.f;
-  for (int grp = warp; grp < units; grp += int(blockDim.x) >> 5) {
-    float a = one_value<FLOATS>(x, size_t(r) * ldx + 32 * grp + lane);
-    if (fp4 == 1) a = nvfp4_fake(a, gs);
-    if (fp4 == 2) a = mxfp8_fake(a);
-    const float m = group_max<FLOATS>(x, size_t(r) * ldx, grp, units, group, a);
-    const float dg = m / 127.f;
-    const int p = q8_of(a, dg);
-    q[size_t(r) * K + 32 * grp + lane] = int8_t(p);
-    if (!lane) d[size_t(r) * units + grp] = dg;
   }
 }
 
 // A round's rows (1..16, or a wide round's) with inputs in 8 bits, for the rounds' kernel (gemm_blocks_round.cu):
 // each row rounded as above, its integers where round_q8_at puts them, d [rows][K / 32], and d times the sum of each
 // 16 integers [rows][K / 16] (what a sub-group's minimum takes of a row; the prefill kernel computes the same
-// products itself).  A warp a group of 32, kStageGroups groups a block of threads: a round's few rows still fill the
-// GPU.
+// products itself).  A block of threads is one warp, kStageGroups groups of 32: a round's few rows still fill the GPU.
 constexpr int kStageGroups = 4;
 template <bool FLOATS>
-__global__ void __launch_bounds__(32) k_stage_q8_round_fast(const void* x, int ldx, int K, int8_t* q, float* d,
-                                                            float* sums) {
+__global__ void __launch_bounds__(32) k_stage_q8_round(const void* x, int ldx, int K, int8_t* q, float* d,
+                                                       float* sums) {
   const int r = blockIdx.y, lane = threadIdx.x, sub = lane & 7, units = K / 32;
   const int grp = blockIdx.x * kStageGroups + (lane >> 3);
   const bool aligned4 = (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & (FLOATS ? 15u : 7u)) == 0;
@@ -292,30 +224,6 @@ __global__ void __launch_bounds__(32) k_stage_q8_round_fast(const void* x, int l
     if (!sub) d[size_t(r) * units + grp] = dg;
   }
 }
-template <bool FLOATS>
-__global__ void __launch_bounds__(32 * kStageGroups) k_stage_q8_round(const void* x, int ldx, int K, int8_t* q, float* d,
-                                                                      float* sums, int group, int fp4) {
-  const int r = blockIdx.y, lane = threadIdx.x & 31, units = K / 32;
-  const int grp = blockIdx.x * kStageGroups + int(threadIdx.x >> 5);
-  pdl_wait();
-  pdl_trigger();
-  const float gs = fp4 == 1 ? nvfp4_row_scale<FLOATS>(x, size_t(r) * ldx, K) : 1.f;
-  if (grp < units) {
-    float a = one_value<FLOATS>(x, size_t(r) * ldx + 32 * grp + lane);
-    if (fp4 == 1) a = nvfp4_fake(a, gs);
-    if (fp4 == 2) a = mxfp8_fake(a);
-    const float m = group_max<FLOATS>(x, size_t(r) * ldx, grp, units, group, a);
-    const float dg = m / 127.f;
-    const int p = q8_of(a, dg);
-    q[size_t(r) * K + round_q8_at(grp, units, lane >> 4) + (lane & 15)] = int8_t(p);
-    int s = p;  // the sum of the half warp's 16
-#pragma unroll
-    for (int o = 8; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-    if (!(lane & 15)) sums[(size_t(r) * units + grp) * 2 + (lane >> 4)] = dg * float(s);
-    if (!lane) d[size_t(r) * units + grp] = dg;
-  }
-}
-
 
 // ---- launchers ----------------------------------------------------------------------------------
 [[noreturn]] void unsupported(const char* what, int dtype) {
@@ -343,17 +251,11 @@ void stage(const void* x, int ldx, int K, int rows, bool q8, const Launch& L) {
   const Scratch& sc = scratch(L);
   if (rows > 16 && q8 && !L.round_rows) {
     check_fits(size_t(rows) * K, sc.abuf_cap, "a GEMM on block weights with inputs in 8 bits");
-    launch_dependent(k_stage_q8<FLOATS>, dim3(rows), dim3(256), L, x, ldx, K, sc.q8, sc.q8_scale, opts(L).act_group,
-                     opts(L).act_fp4);
+    launch_dependent(k_stage_q8<FLOATS>, dim3(rows), dim3(256), L, x, ldx, K, sc.q8, sc.q8_scale);
   } else if (q8) {
     check_fits(size_t(rows) * K, sc.q8_round_cap, "a round on block weights with inputs in 8 bits");
-    if (opts(L).act_group <= 32 && opts(L).act_fp4 == 0) {
-      launch_dependent(k_stage_q8_round_fast<FLOATS>, dim3(ceil_div(K / 32, kStageGroups), rows), dim3(32), L, x, ldx,
-                       K, sc.q8, sc.q8_scale, sc.q8_sums);
-    } else {
-      launch_dependent(k_stage_q8_round<FLOATS>, dim3(ceil_div(K / 32, kStageGroups), rows), dim3(32 * kStageGroups), L,
-                       x, ldx, K, sc.q8, sc.q8_scale, sc.q8_sums, opts(L).act_group, opts(L).act_fp4);
-    }
+    launch_dependent(k_stage_q8_round<FLOATS>, dim3(ceil_div(K / 32, kStageGroups), rows), dim3(32), L, x, ldx, K,
+                     sc.q8, sc.q8_scale, sc.q8_sums);
   } else if (rows <= 16) {
     const int slots = rows < 8 ? rows : 8;
     check_fits(size_t(slots) * 2 * K, sc.pairs_cap, "a 1..16-row GEMM on block weights");
@@ -736,8 +638,8 @@ bool i8_row_weights(const BlockMat& W, int K, const Launch& L) {
   return W.dtype == FLYX_DT_GGML_Q8_0 && W.q8 && !W.planes && W.rows >= 1 && W.data && W.scales &&
          gemm_i8_row_takes(opts(L).i8_row, W.rows, K) && K >= 64 && K % 64 == 0 && K <= 131008 &&
          (reinterpret_cast<uintptr_t>(W.data) & 15u) == 0 && (reinterpret_cast<uintptr_t>(W.scales) & 3u) == 0 &&
-         opts(L).q8_tma && opts(L).act_group <= 32 && opts(L).act_fp4 == 0 && L.scratch && L.scratch->q8 &&
-         L.scratch->q8_scale && L.scratch->run_sums && (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0 &&
+         opts(L).q8_tma && L.scratch && L.scratch->q8 && L.scratch->q8_scale &&
+         L.scratch->run_sums && (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0 &&
          gemm_i8_row_tma_supported();
 }
 

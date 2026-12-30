@@ -19,7 +19,7 @@ struct CacheModel {
   uint32_t tick = 0;
   uint64_t pinned = 0, hits = 0, fills = 0, mapped = 0;
   std::vector<int> slot_expert, expert_slot;
-  std::vector<uint32_t> used, bonus;
+  std::vector<uint32_t> used;
 
   void plan(const std::vector<int>& ids) {
     ++tick;
@@ -42,7 +42,7 @@ struct CacheModel {
       for (int s = 0; s < slots; ++s) {
         const int held = slot_expert[size_t(s)];
         if (held >= 0 && routed[size_t(held)]) continue;
-        const uint64_t age = held < 0 ? 0 : uint64_t(used[size_t(s)]) + bonus[size_t(held)] + 1;
+        const uint64_t age = held < 0 ? 0 : uint64_t(used[size_t(s)]) + 1;
         if (victim < 0 || age < oldest) victim = s, oldest = age;
       }
       if (victim < 0) {
@@ -80,7 +80,6 @@ struct CacheRig {
     model.slot_expert.assign(size_t(S), -1);
     model.expert_slot.assign(size_t(E), kExpertCacheHost);
     model.used.assign(size_t(S), 0);
-    model.bonus.assign(size_t(E), 0);
     std::vector<int> order(static_cast<size_t>(E));
     std::iota(order.begin(), order.end(), 0);
     std::shuffle(order.begin(), order.end(), rng);
@@ -114,7 +113,6 @@ struct CacheRig {
     put(t.slot_used, model.used);
     put(t.slot_base, slot_base);
     put(t.expert_slot, model.expert_slot);
-    put(t.expert_bonus, model.bonus);
     put(t.bases, bases);
     put(t.hosts, hosts);
     put(t.resident, resident);
@@ -127,8 +125,7 @@ struct CacheRig {
   ~CacheRig() {
     cudaDeviceSynchronize();
     for (void* p : {static_cast<void*>(t.head), static_cast<void*>(t.slot_expert), static_cast<void*>(t.slot_used),
-                    static_cast<void*>(t.slot_base), static_cast<void*>(t.expert_slot),
-                    static_cast<void*>(t.expert_bonus), static_cast<void*>(t.bases),
+                    static_cast<void*>(t.slot_base), static_cast<void*>(t.expert_slot), static_cast<void*>(t.bases),
                     const_cast<void*>(static_cast<const void*>(t.hosts)), static_cast<void*>(t.resident),
                     static_cast<void*>(t.copies), static_cast<void*>(t.copy), static_cast<void*>(pool)})
       cudaFree(p);
@@ -196,15 +193,9 @@ std::vector<int> routes(int E, int rows, int top_k, double skew) {
   return ids;
 }
 
-void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int rows, int top_k, int plans, bool bonus,
-                 bool graph) {
-  seed("expert_cache", E, S, P, held, int(B), rows, top_k, int(bonus), int(graph));
+void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int rows, int top_k, int plans, bool graph) {
+  seed("expert_cache", E, S, P, held, int(B), rows, top_k, int(graph));
   CacheRig rig(E, S, P, B, held);
-  if (bonus) {
-    std::uniform_int_distribution<uint32_t> d(0, 12);
-    for (auto& b : rig.model.bonus) b = d(rng);
-    CK(cuda_copy(rig.t.expert_bonus, rig.model.bonus.data(), size_t(E) * 4, cudaMemcpyHostToDevice));
-  }
   const int pairs = rows * std::min(top_k, E);
   int* ids = dev<int>(size_t(pairs));
   cudaStream_t st = nullptr;
@@ -256,14 +247,14 @@ void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int 
 
 void test_expert_cache() {
   std::printf("expert cache\n");
-  cache_trace("a round of one row", 128, 40, 0, 40, 4096, 1, 8, 200, false, false);
-  cache_trace("... from a captured graph", 128, 40, 0, 40, 4096, 1, 8, 200, false, true);
-  cache_trace("512 experts, 16 rows", 512, 260, 0, 260, 2064, 16, 10, 60, false, true);
-  cache_trace("... some fixed, slots empty at first", 512, 200, 57, 120, 4112, 4, 10, 60, false, false);
-  cache_trace("... priors", 512, 100, 0, 100, 1040, 4, 10, 60, true, false);
-  cache_trace("1024 experts, 64 rows", 1024, 700, 20, 700, 1024, 64, 16, 24, false, true);
-  cache_trace("fewer slots than a round's experts", 128, 12, 3, 12, 4096, 8, 8, 60, false, false);
-  cache_trace("33 experts, one slot", 33, 1, 0, 0, 16, 1, 4, 40, false, false);
+  cache_trace("a round of one row", 128, 40, 0, 40, 4096, 1, 8, 200, false);
+  cache_trace("... from a captured graph", 128, 40, 0, 40, 4096, 1, 8, 200, true);
+  cache_trace("512 experts, 16 rows", 512, 260, 0, 260, 2064, 16, 10, 60, true);
+  cache_trace("... some fixed, slots empty at first", 512, 200, 57, 120, 4112, 4, 10, 60, false);
+  cache_trace("... few slots, none fixed", 512, 100, 0, 100, 1040, 4, 10, 60, false);
+  cache_trace("1024 experts, 64 rows", 1024, 700, 20, 700, 1024, 64, 16, 24, true);
+  cache_trace("fewer slots than a round's experts", 128, 12, 3, 12, 4096, 8, 8, 60, false);
+  cache_trace("33 experts, one slot", 33, 1, 0, 0, 16, 1, 4, 40, false);
 }
 
 }  // namespace flyx::optest

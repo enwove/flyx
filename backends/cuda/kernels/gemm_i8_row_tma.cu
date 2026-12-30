@@ -725,10 +725,10 @@ constexpr int kRowWarps = 8;  // rows (warps) a block of the per-row kernels
 
 // One warp a row: the row's scale d = max |s_b| from its block scales, then each code rn(q * (s_b * rn(1 / d))).
 // In place (dst == src) is safe: the warp reads all of the row's scales before any code, and each lane then reads and
-// writes only its own bytes (no other lane or warp touches them).  VEC16: src and dst 16-byte aligned (a lane 16
-// bytes of one block, 512 bytes a warp step, two steps loaded before either is stored); the rest of the row (and
-// every row otherwise) 4 bytes a lane, 128 a warp step.
-template <class ScaleT, bool VEC16>
+// writes only its own bytes (no other lane or warp touches them).  src and dst 16-byte aligned: a lane takes 16 bytes
+// of one block, 512 bytes a warp step, two steps loaded before either is stored; the rest of the row 4 bytes a lane,
+// 128 a warp step.
+template <class ScaleT>
 __global__ void __launch_bounds__(32 * kRowWarps) k_i8_row_repack_q8_0(const int8_t* src, const ScaleT* scale, int rows,
                                                                       int K, int8_t* dst, float* row_scale) {
   pdl_trigger();
@@ -746,20 +746,18 @@ __global__ void __launch_bounds__(32 * kRowWarps) k_i8_row_repack_q8_0(const int
   const int8_t* s = src + size_t(row) * K;
   int8_t* d = dst + size_t(row) * K;
   int off = 0;
-  if constexpr (VEC16) {
-    for (; off + 1024 <= K; off += 1024) {
-      const int o0 = off + 16 * lane, o1 = o0 + 512;
-      const uint4 v0 = *reinterpret_cast<const uint4*>(s + o0), v1 = *reinterpret_cast<const uint4*>(s + o1);
-      const float r0 = __fmul_rn(block_scale(sc, o0 >> 5), inv), r1 = __fmul_rn(block_scale(sc, o1 >> 5), inv);
-      *reinterpret_cast<uint4*>(d + o0) = requant16(v0, r0);
-      *reinterpret_cast<uint4*>(d + o1) = requant16(v1, r1);
-    }
-    if (off + 512 <= K) {
-      const int o = off + 16 * lane;
-      const uint4 v = *reinterpret_cast<const uint4*>(s + o);
-      *reinterpret_cast<uint4*>(d + o) = requant16(v, __fmul_rn(block_scale(sc, o >> 5), inv));
-      off += 512;
-    }
+  for (; off + 1024 <= K; off += 1024) {
+    const int o0 = off + 16 * lane, o1 = o0 + 512;
+    const uint4 v0 = *reinterpret_cast<const uint4*>(s + o0), v1 = *reinterpret_cast<const uint4*>(s + o1);
+    const float r0 = __fmul_rn(block_scale(sc, o0 >> 5), inv), r1 = __fmul_rn(block_scale(sc, o1 >> 5), inv);
+    *reinterpret_cast<uint4*>(d + o0) = requant16(v0, r0);
+    *reinterpret_cast<uint4*>(d + o1) = requant16(v1, r1);
+  }
+  if (off + 512 <= K) {
+    const int o = off + 16 * lane;
+    const uint4 v = *reinterpret_cast<const uint4*>(s + o);
+    *reinterpret_cast<uint4*>(d + o) = requant16(v, __fmul_rn(block_scale(sc, o >> 5), inv));
+    off += 512;
   }
   for (; off < K; off += 128) {
     const int o = off + 4 * lane;
@@ -1099,21 +1097,18 @@ bool gemm_i8_row_tma_supported() {
 bool i8_row_repack_w_q8_0(const uint8_t* W, const uint16_t* w_scale, int N, int K, int8_t* W_out, float* w_row_scale,
                           cudaStream_t st) {
   if (N < 1 || K < 32 || K % 32 || !W || !w_scale || !W_out || !w_row_scale ||
-      ((reinterpret_cast<uintptr_t>(W) | reinterpret_cast<uintptr_t>(W_out)) & 3))
+      ((reinterpret_cast<uintptr_t>(W) | reinterpret_cast<uintptr_t>(W_out)) & 15))
     return false;
   const auto src = reinterpret_cast<const int8_t*>(W);
   const unsigned grid = unsigned((N + kRowWarps - 1) / kRowWarps);
-  if (((reinterpret_cast<uintptr_t>(W) | reinterpret_cast<uintptr_t>(W_out)) & 15) == 0 && K % 16 == 0)
-    k_i8_row_repack_q8_0<uint16_t, true><<<grid, 32 * kRowWarps, 0, st>>>(src, w_scale, N, K, W_out, w_row_scale);
-  else
-    k_i8_row_repack_q8_0<uint16_t, false><<<grid, 32 * kRowWarps, 0, st>>>(src, w_scale, N, K, W_out, w_row_scale);
+  k_i8_row_repack_q8_0<uint16_t><<<grid, 32 * kRowWarps, 0, st>>>(src, w_scale, N, K, W_out, w_row_scale);
   return true;
 }
 
 bool i8_row_repack_a_q8_0(const int8_t* A, const float* a_scale, int M, int K, int8_t* A_out, float* a_row_scale,
                           cudaStream_t st) {
   if (M < 1 || K < 32 || K % 32 || !A || !a_scale || !A_out || !a_row_scale ||
-      ((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(A_out)) & 3))
+      ((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(A_out)) & 15))
     return false;
   // A_out is A itself or apart from it; a_row_scale apart from a_scale (a row's scale is written before other warps
   // have read their rows' block scales).
@@ -1126,10 +1121,7 @@ bool i8_row_repack_a_q8_0(const int8_t* A, const float* a_scale, int M, int K, i
       !apart(a_row_scale, size_t(M) * sizeof(float), a_scale, codes / 32 * sizeof(float)))
     return false;
   const unsigned grid = unsigned((M + kRowWarps - 1) / kRowWarps);
-  if (((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(A_out)) & 15) == 0 && K % 16 == 0)
-    k_i8_row_repack_q8_0<float, true><<<grid, 32 * kRowWarps, 0, st>>>(A, a_scale, M, K, A_out, a_row_scale);
-  else
-    k_i8_row_repack_q8_0<float, false><<<grid, 32 * kRowWarps, 0, st>>>(A, a_scale, M, K, A_out, a_row_scale);
+  k_i8_row_repack_q8_0<float><<<grid, 32 * kRowWarps, 0, st>>>(A, a_scale, M, K, A_out, a_row_scale);
   return true;
 }
 

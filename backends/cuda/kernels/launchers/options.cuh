@@ -18,16 +18,14 @@ inline constexpr int kWarmAll = 1 | 2 | 4 | 16;
 // The kernels' value is the one a load resolved (resolve_nvfp4_decode: q8 on an NVFP4 expert file unless given, else
 // mma, the value here):
 //   kNvfp4RoundsMma: bf16 inputs on the tensor cores, the prompt passes' kernel at every width;
-//   kNvfp4RoundsVec: float32 inputs on the column-at-a-time vector kernels (k_moe_nvfp4_vec), an order the hybrid's
-//                    CPU reproduces;
 //   kNvfp4RoundsQ8:  the GGML rounds' 8-bit inputs on their dp4a tile over the planes (moe_blocks_nvfp4.cu: an exact
 //                    integer sum a 16-value group, one fused multiply-add a group into a lane, the xor tree), the
 //                    order of llama.cpp's MMVQ on GGML's NVFP4 and one a CPU reproduces with integer SIMD.
-inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsVec = 1, kNvfp4RoundsQ8 = 2;
+inline constexpr int kNvfp4RoundsMma = 0, kNvfp4RoundsQ8 = 1;
 // The experts' and a dense SwiGLU MLP's activation in the rounds' kernels of 8-bit inputs and of experts held as bf16
 // rows (KernelOptions::moe_situ, option moe_situ): kSituFast tanhf and __expf; kSituExact situ_exact.h's sequence of
-// rounded binary32 operations, which a CPU reproduces (the CPU path's GPU order, expert_cpu_order=gpu).  Another
-// arithmetic contract, not a tuning.  A load resolves it with the rounds (resolve_nvfp4_decode: unless given, exact on
+// rounded binary32 operations, which a CPU reproduces.  Another arithmetic contract.
+// A load resolves it with the rounds (resolve_nvfp4_decode: unless given, exact on
 // an NVFP4 expert file under the q8 rounds, on a file of bf16 experts the CPU has a kernel for (bf16_expert_file) and
 // on a dense Q4_K SwiGLU file, else fast).
 inline constexpr int kSituFast = 0, kSituExact = 1;
@@ -86,11 +84,6 @@ struct KernelOptions {
                               // [[attention_rows]] or default; 0: kAttentionRowsDefault; 1..:
                               // kAttentionRowsConfigs[cfg - 1], option rows_attention_cfg).  Same bits
   bool fp8_mma = false;       // FP8 tensor cores summing in float32 (sm_90 and later; not sm_89): set at load
-  int act_group = 32;         // measurement: the staging kernels' 8-bit scale covers this many values (64, 128, 256:
-                              // coarser scales, written into each group of 32; producers that round their own
-                              // outputs keep 32, so run with fusion=0 and round_glu=0)
-  int act_fp4 = 0;            // measurement: the staging kernels first round each value as an NVFP4 (1) or
-                              // MXFP8 (2) activation
   int strata_denom = -1;      // strata attention refines one in this many pairs of positions a row (-1: 16 with a
                               // 2-bit copy, 64 with 3 or 4 bits), at least
   int strata_least = kv_storage::kStrataLeast;      // this many (StrataSel)
@@ -102,9 +95,7 @@ struct KernelOptions {
                               // memory (a power of two; 0: none)
   int strata_from = -1;       // FLYX_KV_AUTO: the user's switch (backend option strata_from), above every layout's
                               // (-1: none given)
-  int strata_grid = 0;        // the low-bit copy's grid (KvRef::grid)
-  bool strata_mma = true;     // the copy's scan on tensor cores (false: the float32 kernel, for measurement)
-  bool strata_cta2 = true;    // ... a 2-bit copy's of rows over two warps' columns or more on the CTA-packed kernel
+  bool strata_cta2 = true;    // a 2-bit copy's scan of rows over two warps' columns or more on the CTA-packed kernel
                               // (head dims 128 and 256; false: a warp each), as 3 and 4 bits are.  Same bits
   bool stage_ahead = true;    // K/V in tiers: a cache's positions in host memory copied to its staging beside the
                               // layers before its attention, two stagings taking turns (flyx_seq::stage_begin)
@@ -168,8 +159,6 @@ struct KernelOptions {
   int loop_gate_two = 0;      // the rows times controllers of a loop_control launch from which a gate block takes
   int loop_gate_four = 0;     // two outputs, and four (0: no count); the backend: the GPU's own table's
                               // (gemm_tuning_loop_gate)
-  bool moe_vec = false;       // NVFP4 experts: float32 inputs and column-at-a-time vector kernels at every width,
-                              // instead of bf16 inputs on tensor cores (another arithmetic contract, not a tuning)
   int moe_situ = kSituFast;   // the experts' and a dense SwiGLU MLP's activation in the 8-bit (and bf16 experts')
                               // rounds and passes of 16 rows or fewer (moe_situ_exact, mlp_body_impl): tanhf and
                               // __expf, or the CPU-reproducible sequence (kSituExact)
@@ -280,7 +269,7 @@ struct KernelOptions {
                                    // pass with a far key takes them, whatever this says.  The backend: the GPU's own
                                    // table's (gemm_tuning_attn_far) unless option attn_far_pairs says
   bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes, at head dim 128 a low-bit copy of
-                                   // up to 16 words on either grid): a warp a (row, head), no barriers
+                                   // up to 16 words): a warp a (row, head), no barriers
   bool attn_out_q8 = true;         // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
   bool attn_res_lean = true;       // Inkling-2 prompt passes: the Block Attention Residuals mixes of four queries in
                                    // a kernel that fits two blocks an SM
@@ -302,7 +291,5 @@ const KernelOptions& opts(const Launch& L);
 // reads by the table): its tuning table, or -1, none, where the GPU runs that table as an architecture's
 // (KernelOptions::tuning_arch).
 inline int own_table(const KernelOptions& o) { return o.tuning_arch ? -1 : o.tuning; }
-// The kernels the options give NVFP4 experts' rounds: moe_vec's vector kernels, else moe_nvfp4_rounds.
-inline int nvfp4_rounds_of(const KernelOptions& k) { return k.moe_vec ? kNvfp4RoundsVec : k.moe_nvfp4_rounds; }
 
 }  // namespace flyx::cuda
