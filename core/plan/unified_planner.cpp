@@ -2130,7 +2130,6 @@ void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, dou
   const bool tried = times->in_trial();
   const bool told = times->note(w.timed);
   const DecodedMix recent = whole_mix(w.recent);
-  const std::vector<double> priced = prepared_rates(layouts, rounds, recent);
   const std::vector<double> rates = rates_by_times(layouts, here, rounds, w.recent, *times);
   if (told) times->rated(!(rates[size_t(fastest_layout(rates, here))] > rates[size_t(here)]));
   if (tried && !times->in_trial())
@@ -2141,11 +2140,14 @@ void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, dou
   // before going home and to trials paid for before the layouts were solved for a new count of sessions.
   const auto& home = layouts[size_t(times->home())].graphs;
   const bool paying = timed_ms > 0.0 && rates[size_t(here)] > 0.0;
-  double tried_tokens = 0.0, as_priced = 0.0;
+  double tried_tokens = 0.0, untried_scale = 1.0;
   if (paying) {
     tried_tokens =
         std::max(kTrialReplies * w.ahead, recent.tokens * (kColdRounds + kFirstTimesRounds) / round_count(recent));
-    as_priced = std::min(priced[size_t(here)] / rates[size_t(here)], 1.0);
+    // An untried layout's relative loss is uncertain. Apply it to at most the priced time here:
+    // a slow layout must not make it prohibitively expensive to find a faster one.
+    const double priced = layout_rate(rounds, in.together, recent, in.round.sessions);
+    if (priced > 0.0) untried_scale = std::min(1.0, rates[size_t(here)] / priced);
   }
   for (size_t i = 0; i < layouts.size(); ++i) {
     if (int(i) == here) continue;
@@ -2154,10 +2156,12 @@ void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, dou
       times->forget_trial(int(i));
       continue;
     }
-    if (!paying || !(priced[i] > 0.0)) continue;
-    const double token_ms = times->known(int(i)).times.empty() ? as_priced / priced[i] : 1.0 / rates[i];
+    if (!paying || !(rates[i] > 0.0)) continue;
+    // Take the difference on one clock before scaling it. Mixing a price with a time can erase the loss.
+    const double loss = std::max(0.0, 1.0 / rates[i] - 1.0 / rates[size_t(here)]);
+    const double scale = times->known(int(i)).times.empty() ? untried_scale : 1.0;
     times->pay(int(i), timed_ms, in.move_ms[i] + layouts[i].move_ms[size_t(here)] + 2.0 * solve_ms +
-                                     tried_tokens * std::max(0.0, token_ms - 1.0 / rates[size_t(here)]));
+                                     tried_tokens * loss * scale);
   }
 }
 

@@ -402,8 +402,11 @@ ahead.
 
 What is not known of a layout counts as a loss of 3% of the time timed against it, and once that has paid for a trial
 (the move there, the move back, and what its 64 rounds, or two replies where those give more tokens, would lose there:
-at the rate the layout is known to give, or by the prices where nothing was timed there), decoding enters it, whatever
-it is rated at and before any other move. The first 32 rounds in a layout entered capture graphs and are left out; once
+both layouts at the rates used to rank them), decoding enters it before any other move. Comparing an untried layout's
+raw price with the time taken here would make the trial look free apart from the moves when both prices are optimistic.
+Instead the planner takes the relative slowdown from the two rates. For a layout with no timings it applies that
+slowdown to the lesser of the measured and priced times here, so an unexpectedly slow layout does not hold up its
+own replacement. The first 32 rounds in a layout entered capture graphs and are left out. Once
 32 more are timed decoding stays or moves back by the rates, the way back being paid. No move interrupts a trial, and no
 long reply holds one open: a home of its own is due within a reply once those 32 can have been read, whoever read them
 (`UnifiedPlanner::weighing_due`); while what holds the host leaves none of its rounds timed they take less than about

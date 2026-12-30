@@ -578,15 +578,16 @@ void no_layout_is_slower_for_good() {
     std::vector<double> priced, took;
   };
   const Case cases[] = {{"the entered one runs 3 times slower than priced", {4.0, 4.4}, {12.0, 4.4}},
+                        {"both run faster than priced", {4.0, 6.0}, {2.0, 1.5}},
                         {"the other one 3 times faster", {4.0, 4.4}, {4.0, 1.5}},
                         {"the other one, priced twice as slow, runs twice as fast", {4.0, 8.0}, {4.0, 2.0}}};
   for (const Case& c : cases) {
     Replies load{.priced = c.priced, .move_ms = 60.0};
     int replies = 0;
     while (load.here == 0 && replies < 1000) load.after(64.0, c.took), ++replies;
-    // What the trial costs by the prices, where the entered layout runs slower the other's as they are.
-    const double token_ms = std::min(c.took[0] / c.priced[0], 1.0) * c.priced[1];
-    const double trial_ms = 120.0 + 2.0 * 64.0 * std::max(0.0, token_ms - c.took[0]);
+    // The first trial pays the difference between the two prices, scaled down if decoding is faster.
+    const double scale = std::min(c.took[0] / c.priced[0], 1.0);
+    const double trial_ms = 120.0 + 2.0 * 64.0 * scale * std::max(0.0, c.priced[1] - c.priced[0]);
     check(load.trials == 1 && std::abs(replies * 64.0 * c.took[0] - trial_ms / 0.03) <= 2.0 * 64.0 * c.took[0],
           std::string(c.what) + ": the other tried after " + std::to_string(replies) + " replies");
     int kept = 0;
@@ -689,7 +690,7 @@ void losses_are_bounded() {
     const double trial = 2.0 * move_ms + (64.0 + tokens) * (slowest - best);
     double until_found = 0.0, trials = 0.0, small_lead = 0.0;
     for (size_t i = 0; i < layouts; ++i) {
-      // The dearest it is priced: what its tokens lose at its price, against the fastest layout's own time.
+      // Keep the same comparison against the fastest layout's own time across changes to trial pricing.
       const double cost = 2.0 * move_ms + std::max(64.0, 2.0 * tokens) * std::max(0.0, priced[i] - best);
       if (took[i] == best) until_found = (cost / 0.03 + 2.0 * tokens * slowest) * (1.0 - best / slowest);
       // The n-th takes n * n times as long to pay, so N of them take more than N^3 / 3 times the first.

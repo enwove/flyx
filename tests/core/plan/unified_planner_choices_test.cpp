@@ -1484,6 +1484,23 @@ void test_graph_room_after_a_trial() {
   check(times.paid_ms(2) == 0.0, "a second trial must still leave room to go home");
 }
 
+void test_first_trial_cost() {
+  const Load load;
+  // With one token a round the plain plan wins in both layouts. At twice the predicted time even
+  // the slower layout's price beats the time here, but its relative disadvantage still matters.
+  for (double factor : {0.5, 1.0, 2.0}) {
+    const DecodedMix mix = timed_in(load.layouts[1], plain_rounds(64), factor, 1.0);
+    DecodeWeighing w{.mix = {mix}, .recent = {mix}};
+    w.timed[{1, RoundKind::first}] = mix;
+    LayoutTimes times = nothing_timed(2, 1);
+    std::vector<LayoutRental> rentals(2);
+    note_layout_times(load.layouts, 1, kSolveMs, w, load.rounds(1.0), &times, &rentals);
+    const double move = 136.0 + 66.0 + 2 * kSolveMs;
+    check(near(times.trial_ms(0), move + 64 * std::min(factor, 1.0) * (73.2 - 41.3), 1e-12),
+          "a first trial prices both layouts on the same clock (time / price " + std::to_string(factor) + ")");
+  }
+}
+
 void test_trials_within_a_reply() {
   const Load load;
   Home home{load};
@@ -2156,20 +2173,17 @@ void noted_by_rule(const std::vector<PreparedLayout>& layouts, double solve_ms, 
     times->trial = false;
   }
   const DecodedMix recent = whole_mix(w.recent);
-  const auto priced = [&](size_t i) {
-    return ByRule::rate(r, layouts[i].together, recent, layouts[i].round.sessions);
-  };
   for (size_t i = 0; i < layouts.size(); ++i) {
     if (i == here) continue;
     if (tried && !times->trial) (*lost)[i] += layouts[here].move_ms[i] + solve_ms;  // the way back, which it paid
     if (!(timed_ms > 0.0)) continue;
-    // There and back, and 64 rounds or two replies: as the layout is known to run or, not known, at its prices or,
-    // where they run faster, as here.
+    // There and back, and 64 rounds or two replies, both layouts at the rates used to rank them.
     const double tokens = std::max(2.0 * w.ahead, 64.0 * recent.tokens / ByRule::count(recent));
-    const double there_ms =
-        times->notes[i].empty() ? std::min(1.0, priced(here) / rates[here]) / priced(i) : 1.0 / rates[i];
+    double here_ms = tokens / rates[here];
+    if (times->notes[i].empty())
+      here_ms = std::min(here_ms, tokens / ByRule::rate(r, layouts[here].together, recent, layouts[here].round.sessions));
     times->cost[i] = layouts[here].move_ms[i] + layouts[i].move_ms[here] + 2.0 * solve_ms +
-                     tokens * std::max(0.0, there_ms - 1.0 / rates[here]);
+                     here_ms * std::max(0.0, rates[here] / rates[i] - 1.0);
     times->paid[i] += 0.03 / std::pow(1.0 + times->visits[i], 2.0) * timed_ms;
   }
 }
@@ -3060,6 +3074,7 @@ int main() {
   test_a_layout_for_each_kind();
   test_replies_prepare_nothing();
   test_weighed_once_shown();
+  test_first_trial_cost();
   test_trials_within_a_reply();
   test_graph_room_after_a_trial();
   test_beside_another_generation();
