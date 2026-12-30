@@ -4888,11 +4888,9 @@ static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratc
          msc->q8_capacity() >= size_t(ps.rows) * size_t(f.top_k) * size_t(f.inter);
 }
 
-// Rings the CPU for this visit (x: the experts' float32 inputs [rows][K]; ids: the gate|up GEMM's; copies:
-// gather_plan's, or null) and returns the ids the GPU's gate|up GEMM takes, the CPU's pairs -1; with copies, also the
-// copy slots without the CPU's experts. A cache split takes all the experts selected by the plan.
-static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x, const int* ids,
-                              const int* copies, const int** gate_copies, bool with_down = false) {
+// Rings the CPU for this visit (x: the experts' float32 inputs [rows][K]) and returns the GPU's gate|up ids,
+// the CPU's pairs at -1. A cache split takes all the experts selected by the plan.
+static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x, bool with_down) {
   // SwiGLU or SiTU, or gateless experts whole: hybrid CPU workers support only these activations.
   if (!moe_act_base(f.act) && !(f.gateless() && with_down))
     throw std::logic_error("hybrid_ring: an activation the hybrid's CPU does not apply");
@@ -4901,8 +4899,6 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   const int dtype = hybrid_dtype(g);
   HybridPublish a;
   a.slots = rv.b.moe_idx;
-  a.ids = ids;
-  a.copies = copies;
   a.rows = ps.rows;
   a.top_k = f.top_k;
   a.experts = f.n_experts;
@@ -4962,9 +4958,7 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   a.box_N = rv.b.hybrid_box->N_max;
   a.visit = rv.b.hybrid_visit;
   a.ids_out = rv.b.hybrid_ids;
-  a.copies_out = copies ? rv.b.hybrid_copy : nullptr;
   hybrid_publish(a, rv.L.st);
-  if (gate_copies) *gate_copies = a.copies_out;
   return a.ids_out;
 }
 
@@ -6048,7 +6042,7 @@ void MoeRun::hybrid_experts() {
   const bool cpu_q8 = !gate.bf16_rows(), cpu_down = hybrid_down_round(ps, f, msc);
   const bool q8_in = rows_staged(), q8_ready = q8_in || cpu_q8, bf16 = bf16_round();
   if (cpu_q8 && !q8_in) moe_stage_q8(x.in, Hx, Hx, R, *msc, gate_up_mins(), st);
-  const int* gpu_ids = hybrid_ring(ps, f, *msc, x.in, x.idx, nullptr, nullptr, cpu_down);  // the CPU's pairs at -1
+  const int* gpu_ids = hybrid_ring(ps, f, *msc, x.in, cpu_down);
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
 
   int grouped = 0;
@@ -6100,7 +6094,7 @@ void MoeRun::hybrid_experts() {
 const int* MoeRun::hand_misses() {
   const Slice x = slice(0, R);
   moe_stage_q8(x.in, Hx, Hx, R, *msc, gate_up_mins(), st);
-  return hybrid_ring(ps, f, *msc, x.in, x.idx, nullptr, nullptr, /*with_down=*/true);
+  return hybrid_ring(ps, f, *msc, x.in, /*with_down=*/true);
 }
 
 // The GPU's experts of such a round, then the CPU's down rows beside theirs, or those the GPU computes itself from the

@@ -638,10 +638,10 @@ struct RowBufs {
   int* gather_ids = nullptr;
   int* gather_slot = nullptr;   // gather_plan's copy a pair makes
   // The hybrid cold experts (rounds): the sequence's mailbox (mapped host memory), its visits' record, and the GPU's
-  // gate|up ids and gather copies without the CPU's pairs.
+  // gate|up ids without the CPU's pairs.
   HybridMailbox* hybrid_box = nullptr;
   HybridVisit* hybrid_visit = nullptr;
-  int *hybrid_ids = nullptr, *hybrid_copy = nullptr;
+  int* hybrid_ids = nullptr;
   float* moe_guess = nullptr;  // rounds: the experts' scores moe_prefetch guesses from (n_experts floats), then
                               // the rows' mixed residual, the first of which moe_guess_scores reads (hidden floats
                               // a row, up to FLYX_MAX_ROWS rows)

@@ -2884,7 +2884,6 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->own.hybrid_visit = s->alloc<HybridVisit>(1);
     const int pairs = FLYX_MAX_ROWS * m->need.moe_topk;
     s->own.hybrid_ids = s->alloc<int>(size_t(pairs));
-    s->own.hybrid_copy = s->alloc<int>(size_t(pairs));
     if (!s->dry) CK(cudaMemset(s->own.hybrid_visit, 0, sizeof(HybridVisit)));
   }
   // Charge the mapped mailbox to the host arena even if a later plan first enables CPU work.
@@ -3250,7 +3249,7 @@ void seq_free(flyx_seq* s) {
 void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   if (!m || !s || s->dry || s->own.hybrid_box || !m->cpu_workers() || m->need.moe_topk <= 0) return;
   // build_seq charged the device records even if the first CPU work arrived on a later plan.
-  if (!s->own.hybrid_visit || !s->own.hybrid_ids || !s->own.hybrid_copy)
+  if (!s->own.hybrid_visit || !s->own.hybrid_ids)
     throw std::logic_error("missing per-session CPU work buffers");
   auto* box = allocate_hybrid_box(m, s);
   m->cpu_workers()->add(box);

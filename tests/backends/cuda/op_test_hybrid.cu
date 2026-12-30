@@ -722,7 +722,6 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     L.st = streams[size_t(i)];
     HybridPublish a;
     a.slots = eidx;
-    a.ids = eidx;
     a.rows = R;
     a.top_k = top_k;
     a.experts = E;
@@ -1061,7 +1060,6 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
   HybridPublish pub;
   pub.slots = eidx;
-  pub.ids = eidx;
   pub.rows = R;
   pub.top_k = top_k;
   pub.experts = E;
@@ -1373,7 +1371,6 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
 
   HybridPublish pub;
   pub.slots = eidx;
-  pub.ids = eidx;
   pub.rows = R;
   pub.top_k = top_k;
   pub.experts = E;
@@ -1608,7 +1605,6 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
   HybridPublish pub;
   pub.slots = eidx;
-  pub.ids = eidx;
   pub.rows = R;
   pub.top_k = top_k;
   pub.experts = E;
@@ -1919,7 +1915,6 @@ void hybrid_mode_switch_case(int dtype, int R) {
     moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
     HybridPublish pub;
     pub.slots = eidx;
-    pub.ids = eidx;
     pub.rows = R;
     pub.top_k = top_k;
     pub.experts = E;
@@ -2315,7 +2310,7 @@ void hybrid_gateless_case(int R, float limit) {
   int* ids_out = dev<int>(ids.size());
 
   HybridPublish pub;
-  pub.slots = pub.ids = eidx;
+  pub.slots = eidx;
   pub.rows = R;
   pub.top_k = top_k;
   pub.experts = E;
@@ -2653,7 +2648,6 @@ void test_hybrid_gate_up() {
     L.st = st;
     HybridPublish pub;
     pub.slots = eidx;
-    pub.ids = eidx;
     pub.rows = R;
     pub.top_k = top_k;
     pub.experts = E;

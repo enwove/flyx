@@ -22,8 +22,8 @@ __device__ __forceinline__ unsigned long long global_ns() {
 
 // One block.  The candidates are the round's host experts whose gate|up the CPU can read (cpu_ok), each by its first
 // pair; the CPU takes as many as HybridPublish says, those with the fewest rows (ties: first in the round), at most
-// kHybridMaxJobs, and none while the mailbox's last generation is unanswered.  Its pairs leave the GPU's ids (-1) and
-// copies (-1), and take places in `out` job after job, each job's pairs in round order.
+// kHybridMaxJobs, and none while the mailbox's last generation is unanswered.  Its pairs leave the GPU's ids (-1)
+// and take places in `out` job after job, each job's pairs in round order.
 __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPublish a) {
   __shared__ int s_slot[kHybridPublishPairs], s_first[kHybridPublishPairs], s_rows[kHybridPublishPairs];
   __shared__ int s_rank[kHybridPublishPairs], s_within[kHybridPublishPairs];
@@ -89,8 +89,7 @@ __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPu
   HybridMailbox* box = a.box;
   for (int p = t; p < M; p += blockDim.x) {
     const int job = s_rank[s_first[p]];
-    a.ids_out[p] = job >= 0 ? -1 : a.ids[p];
-    if (a.copies_out) a.copies_out[p] = job >= 0 ? -1 : a.copies[p];
+    a.ids_out[p] = job >= 0 ? -1 : s_slot[p];
     if (job < 0) continue;
     const int q = s_offset[job] + s_within[p];
     a.visit->pair[q] = p;

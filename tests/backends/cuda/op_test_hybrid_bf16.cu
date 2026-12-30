@@ -196,7 +196,7 @@ void hybrid_bf16_case(const Shape& s, const Kind& kind, int R, bool fused, Part 
     if (hybrid) {
       pool.wake();
       HybridPublish a;
-      a.slots = a.ids = eidx;
+      a.slots = eidx;
       a.rows = R, a.top_k = top_k, a.experts = E;
       a.cpu_ok = groups.cpu_ok;
       a.take = hybrid_share_take(700);

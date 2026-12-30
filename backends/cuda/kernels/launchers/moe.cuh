@@ -507,8 +507,6 @@ void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int ex
 // (the CPU's sums, or its own) where the GEMM writes the others'.
 struct HybridPublish {
   const int* slots = nullptr;   // the round's pairs' expert slots (moe_idx), rows * top_k
-  const int* ids = nullptr;     // the gate|up GEMM's expert ids for them (the slots, or gather_plan's)
-  const int* copies = nullptr;  // gather_plan's copy slots (null: no gather)
   int rows = 0, top_k = 0, experts = 0;
   const uint8_t* cpu_ok = nullptr;  // [experts] by slot: the CPU can read the expert's gate|up pages
   flyx_cold_split split{};  // optional post-routing policy, by value for graph capture
@@ -551,7 +549,6 @@ struct HybridPublish {
   uint32_t box_K = 0, box_N = 0;      // the widest layer it takes
   HybridVisit* visit = nullptr;
   int* ids_out = nullptr;
-  int* copies_out = nullptr;          // gather_plan's copy slots without the CPU's (with copies)
 };
 void hybrid_publish(const HybridPublish& a, cudaStream_t st);
 void hybrid_wait(HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st);
