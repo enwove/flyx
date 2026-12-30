@@ -25,8 +25,9 @@ struct PagedWeightsState;
 
 struct ExpertCacheLayer {
   ExpertCacheTables tables;     // device addresses, the same while the model is open; head null: no cache for the layer
-  uint8_t* handed = nullptr;    // device [experts]: ExpertCacheSplit's, where the layer's rounds split their misses
-  size_t image_at = 0;          // the layer's tables a sync reads back, in ExpertCacheState::device and ::host
+  uint8_t* handed = nullptr;    // device [experts], the mask ExpertCacheSplit publishes for this layer
+  int cache = -1;               // its cache, in ExpertCacheState::caches
+  size_t image_at = 0;          // its expert_slot and due, in ExpertCacheState::device and ::host
   bool live = false;            // the bound decode plan's rounds plan and copy (MoeBlock::paged_cache)
   std::vector<uint32_t> prompt_seen;  // the prompt route counts the last seeding read
 };
@@ -81,14 +82,14 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st);
 // upload_expert_cache writes with the others'.  `bases`: the layer's experts' addresses under the plan; `cold`: every
 // expert off the device is read in place from pinned memory by the GPU.
 bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
-                             const std::vector<const uint8_t*>& bases, const std::vector<const uint8_t*>& hosts,
-                             const std::vector<uint8_t>& resident, bool cold);
-// Where a round that splits layer `li`'s misses with the CPU marks the CPU's experts (ExpertCacheSplit::handed); null
-// where the layer is not live or its rounds do not split them.
+                             const std::vector<const uint8_t*>& bases, const std::vector<uint8_t>& resident,
+                             bool cold);
+// Whether the bound plan runs layer `li` with the cache: its tables alone say where an expert is.
+bool expert_cache_live(const PagedWeightsState& st, size_t li);
+// The live layer's CPU mask, if its misses can split.
 uint8_t* expert_cache_handed(const PagedWeightsState& st, size_t li);
-// Whether layer `li` is live and expert `e` had a slot when it was seeded (its address may be another by now).
-bool expert_cache_slot_holds(const PagedWeightsState& st, size_t li, int e);
-// The live layers' images to the device on the critical lane (the caller synchronizes it).  True if any was written.
+// The live caches' tables, their slots in the order the experts were used, to the device on the critical lane (the
+// caller synchronizes it).  True if any was written.
 bool upload_expert_cache(flyx_bmodel* m, PagedWeightsState& st);
 // No layer is live: where a plan's bind starts (a decode plan's then seeds its layers), and where it throws.
 void retire_expert_cache(PagedWeightsState& st) noexcept;
@@ -124,18 +125,16 @@ class ExpertCacheTurn {
   std::unique_lock<std::mutex> lock_;
 };
 
-// The launches a round of `mtp_steps` draft steps makes of the MoE blocks whose decode rounds may run the cache (its
-// plan and fill kernels, kExpertCacheKernels of them, ahead of their GEMMs, and in a latent block's launch
-// kExpertCacheBesideForks branches, its copies beside the block's projections: expert_cache_beside): the blocks of
-// every layer some plan may give a cache (one that takes it, which expert_cache_mb leaves top-k slots at its most
-// residents), whatever the bound plan leaves its cold experts to, or only those of the layers the bound plan gives
-// one.  A block launches once a round, an MTP's (drafter_expert_layer's) once a draft step.
-// Of a block whose rounds split their misses with the CPU: at most kExpertCacheSplitKernels more (the staging of the
-// rows it hands over, hybrid_publish, the activation apart from the GEMM, hybrid_wait, the late experts' two finishes
-// and the staging between them, the sum after them, the pairs' grouping apart from the routing).
-constexpr size_t kExpertCacheKernels = 2, kExpertCacheSplitKernels = 9;
+// The launches a round of `mtp_steps` draft steps makes of the MoE blocks whose decode rounds may run the cache: the
+// blocks of every layer that takes it, whatever the bound plan leaves its cold experts to, or only those of the layers
+// the bound plan gives one.  A block launches once a round, an MTP's (drafter_expert_layer's) once a draft step.  Each
+// launch adds at most kExpertCacheKernels kernels (the plan, the copies in and out, the two that settle them, and the
+// grouping that a routing ahead of its layer's mixer leaves to a launch of its own) and kExpertCacheForks branches.
+// A split can also stage the CPU rows, publish and wait, separate the activation and pair grouping,
+// and finish late experts on the GPU.
+constexpr size_t kExpertCacheKernels = 6, kExpertCacheSplitKernels = 9;
 struct ExpertCacheBlocks {
-  size_t blocks = 0, beside = 0, split = 0;  // of the launches, beside: the latent blocks'; split: those that split
+  size_t blocks = 0, split = 0;  // split counts blocks that can hand misses to the CPU
 };
 ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps);
 

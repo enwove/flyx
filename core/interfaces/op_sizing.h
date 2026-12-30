@@ -614,11 +614,8 @@ inline uint64_t generic_moe_exec_bytes(int rows, const GenericWorkspaceDims& d, 
   const uint64_t pairs = uint64_t(rows) * uint64_t(d.moe_topk), inter = uint64_t(d.moe_inter);
   const auto a = [](uint64_t bytes) { return align_up(bytes, kBufferAlignBytes); };
   return a(moe_pair_floats(rows, d.moe_topk, d.moe_pair, prefill) * sizeof(float)) +
-         a(pairs * inter * sizeof(float)) +
-         a(pairs * sizeof(int32_t)) +
-         a(moe_task_room_bound(int(pairs), d.moe_experts) * kMoeTaskBytes) +
-         a(uint64_t(kMoeTaskClasses) * sizeof(int32_t)) +
-         a(generic_moe_stage_bytes(rows, d.hidden, d.moe_topk, d.moe_inter, d.moe_stage));
+         a(pairs * inter * sizeof(float)) + moe_pairs_and_tasks_bytes(rows, d.moe_topk, d.moe_experts) +
+         a(moe_stage_bytes(rows, d.hidden, d.moe_topk, d.moe_inter, d.moe_stage));
 }
 
 inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWorkspaceDims& d, bool prefill) {

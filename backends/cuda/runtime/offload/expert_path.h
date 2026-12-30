@@ -1,9 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Machine-rate probing, caching, and option resolution for MoE cold-expert offload (weight-offload.md): the PCIe link,
-// solo GPU mapped-page reads, CPU NVFP4 dots (ggml order), and hybrid split-plane NVFP4 or MXFP4 bandwidth and L2
-// compute ceiling (q8 rounds).  Once a complete probe succeeds for a machine configuration, its rates are
-// kept in process memory and persisted in a versioned, checksummed disk file keyed by the GPU, its PCI slot and
-// driver, the CPU, thread counts, and ISA limits (option expert_path_cache).
+// solo GPU mapped-page reads, CPU NVFP4 dots (ggml order), and hybrid NVFP4 or MXFP4 bandwidth and L2
+// compute ceiling (q8 rounds).  A complete probe's rates are kept in process memory and on disk, keyed by the GPU, its
+// PCI slot and driver, the CPU, thread counts, and ISA limits (option expert_path_cache).
 #pragma once
 
 #include <cstdint>
@@ -28,8 +27,8 @@ const char* expert_path_name(ExpertPath path);
 struct PathRates {
   double link = 0;          // pinned host memory to the device (GB/s)
   double link_mapped = 0;   // solo GPU mapped-page read rate (GB/s)
-  double cpu_ggml = 0, cpu_gpu = 0;    // the CPU path's NVFP4 dot in ggml's order (cpu_gpu: the GPU's order, 0)
-  double exact_q8 = 0;  // hybrid NVFP4 gate|up or both MXFP4 projections under the q8 rounds
+  double cpu_ggml = 0;      // the CPU path's NVFP4 dot in ggml's order
+  double exact_q8 = 0;      // hybrid NVFP4 gate|up or both MXFP4 projections under the q8 rounds
   // Multi-row (L2-resident weight slice) CPU cold-expert compute ceiling in GFLOP/s for the q8 rounds.
   double exact_q8_gflops = 0;
   int cpu_threads = 0, hybrid_threads = 0;
@@ -90,12 +89,10 @@ std::vector<interfaces::RateReading> machine_rate_readings(const std::string& fo
 // expert_k: the K of the model's cold experts' gate|up dots (its MoE blocks' hidden size), the K the CPU probes' dots
 // run over where their kernels take it (whole 64-value blocks, at most kColdSplitMaxK); else, and with 0 (no model),
 // a K of 4096.  The rates (and their cache's file) are a machine's for that K.
-// A positive mxfp4_inter selects the gateless MXFP4 projections of widths expert_k and mxfp4_inter
-// for the q8 measurements. Their cache key includes both widths.
+// A positive mxfp4_inter selects both gateless MXFP4 projections for the q8 measurements, keyed by both widths.
 PathRates expert_path_rates(const BackendOptions& o, const char** source = nullptr, int expert_k = 0,
                             int mxfp4_inter = 0);
-// Cached CPU-only Q4_K 16-row panel rates, the cold experts' kernel (in-memory + disk cache beside expert_paths; ~0 ms
-// after first load).
+// The CPU's Q4_K 16-row panel rates, the cold experts' kernel, kept the same way.
 Q4KPanelRates cached_q4k_panel_rates(const BackendOptions& o, const char** source = nullptr);
 // The same for the cold experts' kernel over rows held as bfloat16 (cold_bf16_project).
 Q4KPanelRates cached_cold_bf16_rates(const BackendOptions& o, const char** source = nullptr);

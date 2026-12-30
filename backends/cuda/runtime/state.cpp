@@ -108,21 +108,22 @@ bool mxfp4_block(const MoeBlock& f) {
 // Whether a MoE block's experts are gateless, both projections MXFP4 blocks with 8-bit inputs: what the models' sizing
 // (GenericWorkspaceDims::moe_pair) sees of gateless_passes_stage_up.
 bool gateless_q8_mxfp4(const MoeBlock& f) {
-  const bool described = described_layer(f) != nullptr;
-  auto takes = [described](const ExpertMat& w) {
-    return (described || w.packed()) && w.blk.dtype == FLYX_DT_GGML_MXFP4 && w.blk.q8 && !w.blk.bf16 && !w.blk.mxfp8 &&
-           !w.blk.mxfp8_q8;
+  if (!f.gateless()) return false;
+  const auto takes = [](const ExpertMat& w) {
+    return w.blk.dtype == FLYX_DT_GGML_MXFP4 && w.blk.q8 && !w.blk.bf16 && !w.blk.mxfp8 && !w.blk.mxfp8_q8;
   };
-  return f.gateless() && takes(f.gate_up) && takes(f.down);
+  // A bound pass asks this on every launch. Only sizing can need a layer's description in place of its addresses.
+  if (f.gate_up.packed() && f.down.packed()) return takes(f.gate_up) && takes(f.down);
+  if (!f.described_experts) return false;
+  const auto mats = expert_formats(f);
+  return std::all_of(mats.begin(), mats.end(), [&](const ExpertMatFormat& w) { return w.planes.blk_data && takes(w.mat); });
 }
 // Whether moe_mxfp4_mxfp8_pass takes a gateless block's up and down by their blocks' scales.
-bool mxfp8_pass_block(const MoeBlock& f) {
-  const auto* l = described_layer(f);
-  const auto takes = [&](const ExpertMat& w, int dtype, int N, int K) {
-    return dtype == FLYX_DT_GGML_MXFP4 && w.blk.q8 && moe_mxfp4_mxfp8_scales_fit(f.n_experts, N, K);
-  };
-  return takes(f.gate_up, l ? l->gate_up.dtype : f.gate_up.blk.dtype, f.inter, f.expert_in()) &&
-         takes(f.down, l ? l->down.dtype : f.down.blk.dtype, f.expert_in(), f.inter);
+bool mxfp8_pass_block(const MoeBlock& f, const std::vector<ExpertMatFormat>& mats) {
+  const auto takes = [](const ExpertMatFormat& w) { return w.blocks(FLYX_DT_GGML_MXFP4) && w.mat.blk.q8; };
+  return std::all_of(mats.begin(), mats.end(), takes) &&
+         moe_mxfp4_mxfp8_scales_fit(f.n_experts, f.inter, f.expert_in()) &&
+         moe_mxfp4_mxfp8_scales_fit(f.n_experts, f.expert_in(), f.inter);
 }
 // A MoE block one of whose kernels takes stage_elems values of a whole chunk (moe.cu): MXFP4 pass experts (their 8-bit,
 // MXFP8 and bf16 rows) and experts in bf16 (moe_bf16_pass, from bf16_a).  GGML blocks of other types stage a chunk in
@@ -398,7 +399,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       (mxfp4_pass_block(*e) ? mxfp4_moe : other_moe) = true;
       if (mxfp4_block(*e)) {
         (e->gateless() ? gateless_mxfp4 : gated_mxfp4) = true;
-        gateless_mxfp8 = gateless_mxfp8 && e->gateless() && mxfp8_pass_block(*e);
+        gateless_mxfp8 = gateless_mxfp8 && e->gateless() && mxfp8_pass_block(*e, mats);
       }
       if (has_nvfp4) nvfp4_moe = true;
       if (e->router_in) n.act = std::max(n.act, e->hidden);  // the router's own input rows (moe_layer)
@@ -468,16 +469,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
                   !m->opt.packed_blocks || (n.moe_mxfp4_q8_passes && gateless_q8_mxfp4(*e)));
     }
   n.moe_raw_up = n.moe_pair.pass_up > quoted.pass_up;
-  std::vector<bool> mtp_parts(m->blocks.size(), false);  // the MTP layer's blocks
-  for (const Block& b : m->blocks)
-    if (const auto* t = std::get_if<MtpBlock>(&b)) {
-      for (int j : {t->attn, t->mlp, mtp_beside_mlp(m, *t)})
-        if (j >= 0) mtp_parts[size_t(j)] = true;
-    }
-  auto lin_fp4 = [](const Lin& l) { return l.q != nullptr; };
-  auto loop_fp4 = [&](const LoopWeights& lw) {
-    return lin_fp4(lw.down) || lin_fp4(lw.gain) || lin_fp4(lw.forget) || lin_fp4(lw.gain_forget);
-  };
+  const auto planes = [](const Lin& l) { return l.q != nullptr; };
   n.fp4 = true;
   for (size_t i = 0; i < m->blocks.size(); ++i) {
     const Block& b = m->blocks[i];
@@ -2686,6 +2678,7 @@ static HybridMailbox* allocate_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   box->rows = layout.rows;
   box->K_max = layout.K_max;
   box->N_max = layout.N_max;
+  box->cache_busy = nullptr;
   box->doorbell = box->ticket = 0;
   return box;
 }

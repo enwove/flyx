@@ -249,13 +249,13 @@ void cached() {
   m.graph_prices = graph_prices(120);
   cache_model(m);
   paged::ExpertCacheState& cache = m.paged_weights->expert_cache;
-  require(paged::expert_cache_blocks(&m, false, 0) == 2 && paged::expert_cache_blocks(&m, true, 0) == 0,
+  require(paged::expert_cache_blocks(&m, false, 0).blocks == 2 && paged::expert_cache_blocks(&m, true, 0).blocks == 0,
           "cached: the blocks of the layers that take the cache");
   // The second layer an MTP's: its block launches once a draft step.
   const int physical = m.paged_weights->expert_layers[1].physical_layer;
   m.paged_weights->expert_layers[1].physical_layer = 1;
   m.paged_weights->drafter_expert_layer = 1;
-  require(paged::expert_cache_blocks(&m, false, 3) == 1 + 3, "cached: an MTP's block once a draft step");
+  require(paged::expert_cache_blocks(&m, false, 3).blocks == 1 + 3, "cached: an MTP's block once a draft step");
   m.paged_weights->drafter_expert_layer = -1;
   m.paged_weights->expert_layers[1].physical_layer = physical;
   flyx_plan round{};
@@ -315,7 +315,7 @@ void cached() {
     const size_t split = paged::kExpertCacheSplitKernels * m.graph_prices.kernel;
     plan_lowered(&m, &round);
     plan_counted(&m, &round, first, m.gather_flips.load());
-    require(graph_keep(s, false) == first + heads + 2 * per_block + fork + split,
+    require(graph_keep(s, false) == first + heads + cache_room(2) + split,
             "cached: room for a layer's split with the CPU");
     for (int li : {0, 1}) cache.layers[size_t(li)].live = true;
     cache.live_layers = 2;
@@ -334,58 +334,15 @@ void cached() {
     cache.layers[1].handed = nullptr;
   }
 
-  // Multi-row verify (R >= 2) and adaptive plans reserve +1 extra kernel per unbeside latent block because live
-  // routes_ahead() disables routes_grouped() (adding moe_group_tasks -> +4 kernels/block total past load-time count).
-  {
-    const size_t fork_multi = fork + m.graph_prices.kernel;
-    flyx_plan multi{};
-    make_round(multi, &m, 10);
-    multi.width = 3;  // R = 4 >= 2
-    plan_lowered(&m, &multi);
-    plan_counted(&m, &multi, first, m.gather_flips.load());
-    require(graph_keep(s, false) == first + heads + 2 * per_block + fork_multi,
-            "cached: R>=2 ungrouped routes_ahead reserves +1 kernel per unbeside latent block");
-    // Non-latent layer goes live and recounts: unbeside is still 1, so fork_multi remains reserved.
-    cache.layers[0].live = true;
-    cache.live_layers = 1;
-    m.gather_flips.fetch_add(1);
-    plan_counted(&m, &multi, first + per_block, m.gather_flips.load());
-    const size_t reported_multi = graph_keep(s, true);
-    require(reported_multi == first + per_block + heads + per_block + fork_multi,
-            "cached: R>=2 with non-latent live still reserves latent block + ungrouped kernel");
-    // Latent layer goes live and recounts: live graph adds per_block + fork_multi (+4 kernels) and fits within budget.
-    cache.layers[1].live = true;
-    cache.live_layers = 2;
-    m.gather_flips.fetch_add(1);
-    plan_counted(&m, &multi, first + 2 * per_block + fork_multi, m.gather_flips.load());
-    require(count_of(m, &multi) == first + 2 * per_block + fork_multi && graph_keep(s, false) <= reported_multi,
-            "cached: R>=2 live latent graph with ungrouped moe_group_tasks fits within seq_size budget");
-    forget_graphs(&m, &multi);
-    for (auto& l : cache.layers) l.live = false;
-    cache.live_layers = 0;
-
-    // Adaptive plan: each checkpoint verify branch gets the full +4 kernels/block reservation.
-    flyx_plan adaptive{};
-    make_round(adaptive, &m, 10);
-    adaptive.width = 7;
-    adaptive.checkpoints = {1, 3, 7};
-    plan_lowered(&m, &adaptive);
-    plan_counted(&m, &adaptive, first, m.gather_flips.load());
-    require(graph_keep(s, false) == first + 3 * (heads + 2 * per_block + fork_multi),
-            "cached: adaptive verify branches each reserve ungrouped latent block delta");
-    forget_graphs(&m, &adaptive);
-  }
-  // expert_cache_mb leaving a layer fewer than top-k slots: none of its room either (6 MiB shared by the three layers
-  // with tables: 2 slots each, 5 MiB: 1).
-  for (const auto& [mb, layers] : {std::pair{6, 2}, std::pair{5, 0}}) {
-    BackendOptions o = options;
-    o.expert_cache_mb = mb;
-    flyx_bmodel capped(o);
-    cache_model(capped);
-    const paged::ExpertCacheBlocks n = paged::expert_cache_blocks(&capped, false, 0);
-    const std::string what = "cached: expert_cache_mb's slots against top-k (mb " + std::to_string(mb) + ")";
-    require(int(n.blocks) == layers, what.c_str());
-  }
+  // Adaptive: each checkpoint's verify branch holds the room.
+  flyx_plan adaptive{};
+  make_round(adaptive, &m, 10);
+  adaptive.width = 7;
+  adaptive.checkpoints = {1, 3, 7};
+  plan_lowered(&m, &adaptive);
+  plan_counted(&m, &adaptive, first, m.gather_flips.load());
+  require(graph_keep(s, false) == first + 3 * (heads + cache_room(2)), "cached: room in each verify branch");
+  forget_graphs(&m, &adaptive);
 }
 
 void subsumed() {

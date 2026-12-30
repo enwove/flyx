@@ -510,9 +510,8 @@ bool rates_complete_for(const PathRates& r, std::optional<bool> can_map) {
   return true;
 }
 
-PathRates measure_rates(const BackendOptions& o, int K, int inter, bool* complete,
-                        std::optional<bool> known_can_map = std::nullopt) {
-  if (complete) *complete = false;
+// Sets `complete` where every rate was read (rates_complete_for).
+PathRates measure_rates(const BackendOptions& o, int K, int inter, bool* complete) {
   PathRates r;
   r.link = measure_link();
   r.cpu_threads = cpu_path_threads(o);
@@ -546,7 +545,6 @@ PathRates measure_rates(const BackendOptions& o, int K, int inter, bool* complet
   const size_t plane_bytes = plane.size();
   safe_probe([&] {
     r.cpu_ggml = measure_cpu_path(plane.data(), plane_bytes, r.cpu_threads, isa, o.expert_cpu_kernels, probe_k(K));
-    r.cpu_gpu = 0;
   });
   safe_probe([&] {
     const CpuIsa simd = hybrid_isa(o);
@@ -586,29 +584,14 @@ uint64_t expert_path_rates_key_for_test(const BackendOptions& o, int expert_k, i
 }
 
 PathRates expert_path_rates(const BackendOptions& o, const char** source, int expert_k, int inter) {
-  static std::mutex mu;
-  static std::vector<std::pair<uint64_t, PathRates>> kept;
   const auto valid = [](int n) { return n > 0 && n <= kColdSplitMaxK && n % 32 == 0; };
   if (inter && (!valid(expert_k) || !valid(inter))) return {};
   const int K = inter ? expert_k : probe_k(expert_k);
   const std::string machine = path_rates_machine(o, K, inter);
-  if (machine.empty()) {
-    bool complete = false;
-    PathRates r = measure_rates(o, K, inter, &complete);
-    if (source) *source = "measured";
-    return r;
-  }
-  const uint64_t key = expert_path_key(machine);
-  std::lock_guard lock(mu);
-  for (const auto& [k, r] : kept)
-    if (k == key) {
-      if (source) *source = "kept";
-      return r;
-    }
   PathRates r;
   const auto measure = [&] {
     bool complete = false;
-    r = measure_rates(o, K, &complete);
+    r = measure_rates(o, K, inter, &complete);
     std::vector<double> rates;
     if (complete)
       for (const auto rate : kKeptPathRates) rates.push_back(r.*rate);
@@ -622,16 +605,10 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source, int ex
     best = interfaces::best_rates(machine_rate_readings(o.expert_path_cache, "expert-path", machine,
                                                         std::size(kKeptPathRates), measure, source));
   }
-  bool complete = cached;
-  if (!cached) {
-    r = measure_rates(o, K, inter, &complete, can_map);
-    if (!file.empty() && complete) {
-      const std::string encoded = encode_path_rates(key, r);
-      if (!encoded.empty()) (void)interfaces::write_file_atomic(file, encoded);
-    }
-  }
-  if (source) *source = cached ? "cached" : "measured";
-  if (complete) kept.emplace_back(key, r);
+  // An incomplete probe's rates serve this look alone, and only where no reading was kept.
+  for (size_t i = 0; i < best.size(); ++i) r.*kKeptPathRates[i] = best[i];
+  r.cpu_threads = cpu_path_threads(o);
+  r.hybrid_threads = effective_hybrid_threads(o);
   return r;
 }
 

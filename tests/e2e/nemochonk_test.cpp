@@ -1358,7 +1358,7 @@ std::string placement_refusal(const Json& rules, const plan::UnifiedPlan& p, boo
 // every layout's rounds leave experts off the device, and every set's layers (MXFP4 experts, or the F32 sets' as rows
 // of bf16, which rounds read through the layer's group tables) take the decode expert cache: its rounds copy the cold
 // experts they route to over resident ones, and give the same bits, and so do the same placements with the cache off
-// (expert_cache_mb=0), whose rounds copy none.
+// (expert_cache=0), whose rounds copy none.
 // On the MXFP4 experts the CPU also computes part of the cache's misses (expert_hybrid=1), in time or late,
 // as checked in the backend's verbose report. The F32 sets refuse this option (test_refusals).
 void test_offload(const FileSet& set) {
@@ -1495,8 +1495,10 @@ void test_offload(const FileSet& set) {
                       what.c_str(), named, static_cast<unsigned long long>(cache.hits),
                       static_cast<unsigned long long>(cache.fills));
           check((named > 0) == on, what + ": " + std::to_string(named) + " layers take the cache");
-          check(named > 0 ? cache.fills > 0 : cache.hits + cache.fills == 0,
-                what + (named > 0 ? ": its rounds copied cold experts into the cache's slots"
+          const bool all_misses = r.options.find("expert_cache_cpu_share=1000") != std::string::npos;
+          const bool served = cache.fills > 0 || (all_misses && cache.mapped > 0);
+          check(named > 0 ? served : cache.hits + cache.fills == 0,
+                what + (named > 0 ? ": its rounds served cache misses"
                                   : ": no round found or copied an expert in a cache"));
         }
         if (split) {
@@ -1891,22 +1893,21 @@ void test_refusals(const FileSet& set, const std::string& backend, bool fused) {
     o.drafter = "dflash2";
     refused(o, "the model file has no DFlash2 drafter", "--drafter dflash2");
   }
-  // The expert paths that hand experts to the CPU, which computes NemoChonk's in MXFP4 alone: refused on the F32 set,
-  // naming the path that runs its experts, and taken on the MXFP4 one.
-  for (const FileSet& s : sets) {
-    if (backend != "cuda" || s.flavour != "nano" || s.name == "BF16") continue;
-    for (const char* given : {"expert_path=hybrid", "expert_hybrid=1"}) {
-      EngineOptions o = options(s, backend, fused, Mode::kPlain);
-      o.backend_options += std::string(o.backend_options.empty() ? "" : ",") + given;
-      if (s.name == "F32") {
-        Engine e;
-        std::string err;
-        const bool loaded = e.load(s.model, o, &err);
-        check(!loaded && err.find(std::string("Use expert_path=mapped instead of ") + given + ".") != std::string::npos,
-              s.label() + ", " + given + ": refused, naming expert_path=mapped (" + err + ")");
-      } else {
-        check(load(s, o) != nullptr, s.label() + ", " + given + ": loads");
-      }
+}
+
+void test_hybrid_options(const FileSet& s, bool fused) {
+  if (s.flavour != "nano" || s.name == "BF16") return;
+  for (const char* given : {"expert_path=hybrid", "expert_hybrid=1"}) {
+    EngineOptions o = options(s, "cuda", fused, Mode::kPlain);
+    o.backend_options += std::string(o.backend_options.empty() ? "" : ",") + given;
+    if (s.name == "F32") {
+      Engine e;
+      std::string err;
+      const bool loaded = e.load(s.model, o, &err);
+      check(!loaded && err.find(std::string("Use expert_path=mapped instead of ") + given + ".") != std::string::npos,
+            s.label() + ", " + given + ": refused, naming expert_path=mapped (" + err + ")");
+    } else {
+      check(load(s, o) != nullptr, s.label() + ", " + given + ": loads");
     }
   }
 }
@@ -1942,6 +1943,7 @@ int main(int argc, char** argv) {
     for (const FileSet& set : sets) {
       test_logits(set, backend, fused);
       if (backend == "cuda") {
+        test_hybrid_options(set, fused);
         test_passes(set, fused);
         test_alone(set, fused);
       }

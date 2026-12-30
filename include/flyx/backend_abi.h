@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 154u
+#define FLYX_BACKEND_ABI_VERSION 155u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1992,7 +1992,7 @@ typedef struct flyx_expert_cache_stats {
   uint64_t rounds;            /* layer visits that planned the cache */
   uint64_t hits;              /* routed experts found in a slot */
   uint64_t fills;             /* ... copied into one */
-  uint64_t mapped;            /* ... read from host memory: past the layer's slots, or left to the CPU */
+  uint64_t mapped;            /* ... read from host memory: no slot available or assigned to the CPU */
   uint64_t route_reads;       /* binds that waited for the prompt's routes to order a layer's slots */
 } flyx_expert_cache_stats;
 

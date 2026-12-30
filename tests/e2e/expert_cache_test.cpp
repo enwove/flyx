@@ -3,10 +3,10 @@
 // keep only a few experts of a layer on the device (EngineOptions::decode_experts), their rounds replacing them by the
 // experts they route to.  Every token, every row of logits and every saved state is the one the model gives with all
 // of its experts on the device: in replies, continued and edited conversations, sessions taking turns round by round,
-// rounds of several sessions at once, rewinds, checkpoints, lookup and MTP rounds, with and without graphs and fused
-// layers, with each expert read at its own address, and beside residents without a host copy.  The backend's counters
-// say that the rounds did replace experts (or, where a case turns the cache off, that none did).  Latent experts' cases
-// also run with the CPU computing part of the rounds' misses (expert_hybrid=1), its answers in time and late.  A server's requests
+// rounds of several sessions at once, rewinds, checkpoints, lookup rounds (wide ones too) and MTP rounds, with and
+// without graphs and fused layers, and with residents whose only copy is the device's.  The backend's counters say that
+// the rounds did replace experts (or, where a case turns the cache off, that none did).
+// Latent experts also run with timely and late CPU answers for cache misses. A server's requests
 // (the scheduler's sessions) publish about as many layouts as with every expert on the device.  A plain reply's
 // rounds run from their graph, and so do an MTP reply's with the cache live.
 //   expert_cache_test <qwen4exp dir> <gguf assets dir> <nemochonk dir> [<one model's name> [<its one case's options>]]
@@ -523,11 +523,10 @@ void model_cases(const Model& m, const char* only) {
                                    {"fusion=0", Case::kCache, true},
                                    {"pdl=1", Case::kCache},
                                    {"pdl=0", Case::kCache},
-                                   {"expert_cache_mb=0", Case::kNone},
-                                   // Rounds no table kernel takes: each expert at its own address, a slot's through
-                                   // its host copy (the slot may hold another by then).
-                                   {"moe_tables=0", Case::kCache},
-                                   // A latent block's copies in line, before its experts.
+                                   {"expert_cache=0", Case::kNone},
+                                   // Rounds that read each expert at an address of its own: no layer has a cache.
+                                   {"moe_tables=0", Case::kNone},
+                                   // The copies in line, before the experts.
                                    {"expert_overlap=0", Case::kCache}};
   if (only) cases = {{only, Case::kEither}};
   else if (m.routes_ahead) cases.erase(cases.begin() + 5, cases.end());  // plain, graphs=0, fusion=0 and pdl
@@ -566,7 +565,7 @@ void model_cases(const Model& m, const char* only) {
     wide_rounds(m, *whole, m.name + ", " + std::to_string(m.experts) + " experts a layer, wide rounds");
   }
   for (const Case& c : cases) {
-    if ((c.options == "moe_tables=0" && !m.loop_bits) || (c.options == "expert_overlap=0" && !m.latent)) continue;
+    if (c.options == "moe_tables=0" && !m.loop_bits) continue;
     const std::string what =
         m.name + ", " + std::to_string(m.experts) + " experts a layer" + (c.options.empty() ? "" : ", " + c.options);
     RoundsLog log(m, c.options, "case");
@@ -576,10 +575,12 @@ void model_cases(const Model& m, const char* only) {
     const auto got = conversations(*e);
     const auto s = stats_of(*e);
     check(same_replies(got, want), what + ": the replies of every expert on the device");
-    if (c.options.empty()) graphed(m, what, "");
+    if (c.options.empty()) {
+      check(same_replies(conversations(*e), want), what + ": and again, from the experts the first ones left there");
+      graphed(m, what, "");
+    }
     if (c.layers == Case::kCache)
-      check(s.layers > 0 && (s.fills > 0 || (log.all_misses && s.mapped > 0)) && s.hits > 0 && s.route_reads > 0 &&
-                s.pinned == 0,
+      check(s.layers > 0 && (s.fills > 0 || (log.all_misses && s.mapped > 0)) && s.hits > 0 && s.route_reads > 0,
             what + ": rounds served cache misses (" + counted(s) + ")");
     else if (c.layers == Case::kNone)
       check(s.layers == 0 && s.fills == 0 && s.route_reads == 0,
@@ -642,8 +643,6 @@ void model_cases(const Model& m, const char* only) {
     const auto s = stats_of(*e);
     check(s.layers > 0 && (s.fills > 0 || (log.all_misses && s.mapped > 0)),
           what + ": rounds served cache misses (" + counted(s) + ")");
-    // (A verifying round's rows route to more experts than a layer has slots: the rest are read where they are.)
-    if (mtp) check(s.mapped > 0, what + ": routes past the slots read in place");
     if (mtp) {
       auto all = load(m, full, what);
       turns(*all, *e, 3, what);

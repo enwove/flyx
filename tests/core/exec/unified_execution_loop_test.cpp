@@ -1733,6 +1733,8 @@ void test_backend_facts_read_one_way() {
   req.api = &api;
   req.bmodel = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));
 
+  st.pf_cpu_gpu_order = 1;
+  st.pf_exact_situ = 1;
   st.pf_hybrid_dot = 90.0e9;  // the kernel alone, out of a large L3; beside the GPU the CPU reads 30 GB/s of the DDR
   const auto at_once = probe_hardware(req);
   CHECK(at_once.cpu_cold_bytes_per_ms == 30.0e6 && at_once.probed(SpeedParam::cpu_cold));
@@ -1741,10 +1743,12 @@ void test_backend_facts_read_one_way() {
   st.pf_hybrid_dot = 0.0, st.pf_gather_overhead_ms = 0.0, st.pf_gather_save_ms = 0.0;
   auto later = probe_hardware(req);
   CHECK(!later.probed(SpeedParam::cpu_cold) && later.gather_overhead_ms == 0.0);
+  CHECK(!later.cache_split_measured && at_once.cache_split_measured);
   const uint64_t version = later.version;
   st.pf_hybrid_dot = 90.0e9, st.pf_gather_overhead_ms = 0.057, st.pf_gather_save_ms = 0.012;
   read_backend_facts(api, req.bmodel, &later);
   CHECK(later.cpu_cold_bytes_per_ms == at_once.cpu_cold_bytes_per_ms && later.probed(SpeedParam::cpu_cold));
+  CHECK(later.cache_split_measured);
   CHECK(later.gather_overhead_ms == at_once.gather_overhead_ms);
   CHECK(later.gather_save_per_cold_ms == at_once.gather_save_per_cold_ms);
   CHECK(later.version == version + 1);

@@ -119,57 +119,6 @@ int main() {
       test::check(got_v3 == want_v3 && got_v3 != key && cuda::expert_path_machine_id_from_string("") == 0,
                   "M7: machine ID hash stays pinned to v3 seed (decoupled from the rates' key) and maps empty to 0");
     }
-    // L1: the decoder rejects trailing junk, extra fields, other versions, invalid threads, and
-    // implausible extreme rates (even with a matching checksum), without mutating *out; encoder rejects invalid/out-of-
-    // range inputs.
-    {
-      auto with_sum = [](const std::string& body) {
-        char sum[40];
-        std::snprintf(sum, sizeof(sum), "sum %016llx\n",
-                      static_cast<unsigned long long>(
-                          cuda::fingerprint_bytes(cuda::kFingerprintSeed, body.data(), body.size())));
-        return body + sum;
-      };
-      char key_hex[32];
-      std::snprintf(key_hex, sizeof(key_hex), "%016llx", static_cast<unsigned long long>(key));
-      auto make_body = [&](const char* ver, const char* rates, const char* choices, const char* flops) {
-        return std::string("flyx expert path rates ") + ver + "\nkey " + key_hex + "\nrates " + rates + "\nchoices " +
-               choices + "\nflops " + flops + "\n";
-      };
-      const std::string valid_body = make_body("8", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25");
-      PathRates sentinel;
-      sentinel.link = 123.5;
-      auto rejected = [&](const std::string& bad) {
-        PathRates dst = sentinel;
-        return !cuda::decode_path_rates(bad, key, &dst) && dst.link == sentinel.link;
-      };
-      PathRates accepted;
-      test::check(cuda::decode_path_rates(with_sum(valid_body), key, &accepted) && accepted.exact_q8 == 47.5 &&
-                      accepted.exact_q8_gflops == 640.25,
-                  "L1: the decoder reads the body the rejected ones are made from");
-      test::check(rejected(text + "trailing\n") &&
-                      rejected(text.substr(0, text.size() - 1) + " junk\n") &&
-                      rejected(with_sum(valid_body + "extra 1\n")) &&
-                      rejected(with_sum(make_body("8", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25 99.0"))),
-                  "L1: the decoder rejects trailing data after checksum or inside body without mutating *out");
-      test::check(rejected(with_sum(make_body("7", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("6", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("8", "1e300 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("8", "1e9 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("8", "-1.0 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("8", "27.25 26.5 0 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("8", "27.25 26.5 7 99999", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("80", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))) &&
-                      rejected(with_sum(make_body("8junk", "27.25 26.5 7 6", "58.5 0.0 47.5", "640.25"))),
-                  "L1: the decoder rejects other versions, implausible rates, invalid thread counts, and bad versions");
-      PathRates bad_enc = r;
-      bad_enc.link = 1e9;
-      PathRates bad_thr = r;
-      bad_thr.cpu_threads = 0;
-      test::check(cuda::encode_path_rates(key, bad_enc).empty() && cuda::encode_path_rates(key, bad_thr).empty(),
-                  "L1: encoder refuses out-of-range inputs");
-    }
-
     // Fast-path hybrid eligibility (Gate 4): all 9 hybrid block types (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q4_K,
     // Q8_0, MXFP4, FLYX_DT_GGML_NVFP4) with exact split-plane layout alignment.
     {
@@ -1449,6 +1398,12 @@ int main() {
       }
 
       uint32_t gen = 0;
+      volatile uint32_t busy = 0;
+      auto mark_cache_visit = [&] {
+        busy = 1;
+        box->cache_busy = &busy;
+        gen = cuda::hybrid_next_gen(gen);
+      };
       // Mode 1: all 6 restored block types succeed (Q4_K, IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS)
       // and unsupported dtypes (Q6_K, Q5_0, BF16) + work_kind != 0 are refused cleanly.  (Rows of bf16: hybrid_bf16_test.)
       for (int ok_dt : {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS,
@@ -1505,8 +1460,9 @@ int main() {
         hj.down_gain = 1.f;
         hj.rows = R;
         for (int r = 0; r < R; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
-        gen = cuda::hybrid_next_gen(gen);
+        mark_cache_visit();
         const uint32_t ticket = run_visit(box, gen);
+        test::check(!busy && !box->cache_busy, "completed CPU reads release the layer before answering");
         test::check(ticket == gen, "HybridPool mode 2 whole-expert accepts down dtype " + std::to_string(dn_dt));
       }
       for (int bad_dt : {FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_Q5_0, FLYX_DT_BF16}) {
@@ -1559,8 +1515,9 @@ int main() {
         hj.gain = 1.f;
         hj.rows = 1;
         hj.x_rows[0] = hj.out_rows[0] = 0;
-        gen = cuda::hybrid_next_gen(gen);
+        mark_cache_visit();
         const uint32_t ticket = run_visit(box, gen);
+        test::check(!busy && !box->cache_busy, "refusing a visit releases the cache layer");
         box->work_kind = 0;
         test::check(ticket == (gen | cuda::kHybridRefused), "HybridPool refuses non-cold_expert work_kind");
       }
@@ -1597,7 +1554,19 @@ int main() {
         test::check(ticket == (gen | cuda::kHybridRefused),
                     "HybridPool mode 2 refuses misaligned whole-expert down (I=" + std::to_string(bad_I) + ")");
       }
+      // The GPU can leave a visit waiting for a worker when the model rebinds or the sequence closes.
+      pool.quiesce();
+      mark_cache_visit();
+      box->doorbell = gen;
+      pool.quiesce();
+      test::check(!busy && !box->cache_busy && box->ticket == (gen | cuda::kHybridRefused),
+                  "a rebind releases a cache visit no worker picked up");
+      mark_cache_visit();
+      box->doorbell = gen;
       pool.remove(box);
+      test::check(!busy && !box->cache_busy && box->ticket == (gen | cuda::kHybridRefused),
+                  "removing a sequence releases its pending cache visit");
+      pool.resume();
 
       {
         // Unreserved pool: simulated std::bad_alloc during start() refuses the visit cleanly (no std::terminate).

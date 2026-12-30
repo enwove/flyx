@@ -214,7 +214,7 @@ ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState
 }
 
 static bool cache_split_enabled(const flyx_bmodel* m) {
-  return m && m->opt.expert_cache_mb != 0 && m->opt.expert_overlap && m->opt.kernels.moe_tables;
+  return m && m->opt.expert_cache && m->opt.expert_overlap && m->opt.kernels.moe_tables;
 }
 
 bool cache_split_auto(const flyx_bmodel* m) {
@@ -223,7 +223,7 @@ bool cache_split_auto(const flyx_bmodel* m) {
 }
 
 bool cache_split_asked(const flyx_bmodel* m) {
-  if (!m || !m->cpu_dispatch()) return false;
+  if (!m || !m->cpu_execution) return false;
   if (m->opt.expert_hybrid > 0) return cache_split_enabled(m) && m->opt.expert_cache_cpu_share != 0;
   return cache_split_auto(m);
 }
@@ -241,16 +241,9 @@ static bool cache_split_mat(const ExpertMat& mat, ExpertMatPlanes planes, int ro
 
 bool cache_split_shape(const MoeBlock& moe) {
   if (!cache_split_dims(moe)) return false;
-  if (moe.described_experts) {
-    const auto matches = [](const PagedExpertProjection& p, int rows) {
-      return cache_split_mat(expert_mat_at(p.layout, p.dtype, p.activations, 1, p.rows), expert_mat_planes(p.layout),
-                             rows);
-    };
-    const auto& dl = *moe.described_experts;
-    return matches(dl.gate_up, moe.inter) && matches(dl.down, moe.latent);
-  }
-  return cache_split_mat(moe.gate_up, ExpertMatPlanes::of(moe.gate_up), moe.inter) &&
-         cache_split_mat(moe.down, ExpertMatPlanes::of(moe.down), moe.latent);
+  const auto mats = expert_formats(moe);
+  return mats.size() == 2 && cache_split_mat(mats[0].mat, mats[0].planes, moe.inter) &&
+         cache_split_mat(mats[1].mat, mats[1].planes, moe.latent);
 }
 
 bool cache_split_fit(const MoeBlock& moe, const PagedGroupLayout& lo, HybridScratchShape* scratch, int* max_K,
@@ -340,7 +333,6 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
     if (why) *why = "the CPU workers' scratch could not be reserved";
     return false;
   }
-  st.owner_model = m;
   if ((any_down || splits) && !pool->reserve_whole(scratch_shape.max_down_I)) {
     if (splits) {
       if (why) *why = "the CPU workers' scratch could not be reserved";
@@ -349,7 +341,7 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
     any_down = false;
     std::fill(layer_down.begin(), layer_down.end(), uint8_t(0));
   }
-  if (!m->cpu_execution) m->cpu_execution = std::make_unique<CpuExecution>();
+  st.owner_model = m;
   m->cpu_execution->attach(std::move(pool), max_K, max_N);
   if (m->paged) sync_hybrid_planes_quiesced(st, m->paged->objects());
 

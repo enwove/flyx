@@ -17,7 +17,8 @@
 namespace flyx::optest {
 namespace {
 
-// The policy on the host: what expert_cache_plan's comment says, and expert_cache_plan_split's, a slot at a time.
+// The policy on the host: what expert_cache_plan's comment says, a slot at a time.  An expert is its number among those
+// of every layer (E a layer).
 struct CacheModel {
   struct Move {
     int expert, slot;
@@ -28,11 +29,12 @@ struct CacheModel {
   std::vector<int> slot_expert, expert_slot;
   std::vector<int> place;  // an expert's host place (-1: it is on the device alone)
   std::vector<uint32_t> used;
-  std::vector<uint8_t> handed;  // the last split's experts, and all of them so far
+  std::vector<Move> moves;
+
+  std::vector<uint8_t> handed;
   uint64_t taken = 0;
 
-  // A nonnegative share splits misses with the CPU when the last visit is answered.
-  void plan(const std::vector<int>& ids, int share, bool answered, flyx_cold_split policy, int n_rows) {
+  void plan(int layer, const std::vector<int>& ids, const ExpertCacheSplit* split, bool answered, bool busy) {
     ++tick;
     std::vector<char> routed(size_t(per_layer), 0);
     for (int e : ids)
@@ -45,40 +47,47 @@ struct CacheModel {
       else ++hits;
       if (s >= 0) used[size_t(s)] = tick;
     }
-    handed.assign(size_t(experts), 0);
-    if (share >= 0 && answered) {
-      std::vector<int> order;  // the misses by first occurrence, then stably by their rows
+    const auto available = [&](int s) {
+      return tick - used[size_t(s)] >= layers &&
+             std::none_of(moves.begin(), moves.end(), [&](Move m) { return m.slot == s; });
+    };
+    const int offset = layer * per_layer;
+    if (split) std::fill_n(handed.begin() + offset, per_layer, uint8_t(0));
+    if (busy) {
+      mapped += misses.size();
+      return;
+    }
+    if (split && answered) {
+      std::vector<int> order;
       for (int e : ids)
-        if (std::find(misses.begin(), misses.end(), e) != misses.end() &&
+        if (std::find(misses.begin(), misses.end(), e + offset) != misses.end() &&
             std::find(order.begin(), order.end(), e) == order.end())
           order.push_back(e);
       const auto rows = [&](int e) { return std::count(ids.begin(), ids.end(), e); };
       order.erase(std::remove_if(order.begin(), order.end(), [&](int e) { return rows(e) > kHybridMaxRows; }),
                   order.end());
       std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return rows(a) < rows(b); });
-      int most = std::min(int(std::lround(double(misses.size()) * share / 1000.0)), kHybridMaxJobs);
-      if (policy.gpu_read_ns) {
+      int most = std::min(int(std::lround(double(misses.size()) * split->share_milli / 1000.0)), kHybridMaxJobs);
+      if (split->policy.gpu_read_ns) {
         std::vector<int> jobs;
         for (int e : order) jobs.push_back(int(rows(e)));
-        const int available = slots - int(std::count(used.begin(), used.end(), tick));
-        most = cold_split::choose_cache(policy, n_rows, int(misses.size()), available, jobs.data(),
+        int free = 0;
+        for (int s = 0; s < int(used.size()); ++s) free += available(s);
+        most = cold_split::choose_cache(split->policy, split->rows, int(misses.size()),
+                                        std::min(free, room - int(moves.size())), jobs.data(),
                                         std::min(int(jobs.size()), kHybridMaxJobs));
       }
-      for (int i = 0; i < std::min(most, int(order.size())); ++i) handed[size_t(order[size_t(i)])] = 1;
-      const size_t before = misses.size();
-      misses.erase(std::remove_if(misses.begin(), misses.end(), [&](int e) { return handed[size_t(e)] != 0; }),
-                   misses.end());
-      taken += before - misses.size();
-      mapped += before - misses.size();
+      for (int i = 0; i < std::min(most, int(order.size())); ++i) handed[size_t(offset + order[size_t(i)])] = 1;
     }
     for (int e : misses) {
+      if (split && handed[size_t(e)]) {
+        ++mapped;
+        ++taken;
+        continue;
+      }
       int victim = -1;
-      const auto taken = [&](int s) {
-        return std::any_of(moves.begin(), moves.end(), [&](Move m) { return m.slot == s; });
-      };
       for (int s = 0; s < int(used.size()) && int(moves.size()) < room; ++s)
-        if (tick - used[size_t(s)] >= layers && (victim < 0 || tick - used[size_t(s)] > tick - used[size_t(victim)]) &&
-            !taken(s))
+        if ((victim < 0 || tick - used[size_t(s)] > tick - used[size_t(victim)]) && available(s))
           victim = s;
       if (victim < 0) {
         ++mapped;
@@ -190,7 +199,7 @@ struct CacheRig {
     ExpertCacheTables all;
     all.head = put(std::vector{head});
     all.slot_expert = put(names, N);
-    all.slot_used = put(model.used, N);
+    all.slot_used = put(model.used, (N + 3) / 4 * 4);  // the planner reads four ages per thread
     all.slot_base = put(slot_base, N);
     all.layers = put(layer_tables);
     all.experts = E;
@@ -300,99 +309,163 @@ std::vector<int> routes(int E, int rows, int top_k, double skew) {
   return ids;
 }
 
-// share: the thousandths of its misses a plan leaves to the CPU (expert_cache_plan_split; -1: expert_cache_plan), some
-// plans finding the last visit refused and some unanswered.
-void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int rows, int top_k, int plans,
-                 bool graph, int share = -1, flyx_cold_split policy = {}, bool expect_auto_cpu = false) {
-  seed("expert_cache", E, S, P, held, int(B), rows, top_k, int(graph));
-  CacheRig rig(E, S, P, B, held);
+// How a trace's rounds launch their copies: in line, each layer's settled at once; on streams of their own beside the
+// kernels that read the experts; or held back until those are done, which then find every copy stalled.
+enum Copies { kInLine, kBeside, kStalled };
+
+// `rounds` rounds of a visit a layer, the layers in order, held to the model after each round.  One in seven of those
+// launched kernel by kernel ends halfway through a layer, as a round that fails does, before or after its copies in.
+void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B, int rows, int top_k, int rounds,
+                 Copies copies, bool graph, int share = -1, flyx_cold_split policy = {}, bool expect_auto_cpu = false) {
+  seed("expert_cache", layers, E, S, alone, int(B), rows, top_k, int(copies) * 2 + int(graph));
+  CacheRig rig(layers, E, S, B, alone, std::max(8, layers * 3 / 2));
   const int pairs = rows * std::min(top_k, E);
   const size_t n_ids = size_t(pairs) * size_t(layers);
+  ExpertCacheSplit split;
+  HybridMailbox* box = nullptr;
+  uint32_t* busy = nullptr;
+  if (share >= 0) {
+    CK(cudaHostAlloc(&box, sizeof(HybridMailbox), cudaHostAllocMapped));
+    std::memset(box, 0, sizeof(*box));
+    CK(cudaHostAlloc(&busy, size_t(layers) * sizeof(uint32_t), cudaHostAllocMapped));
+    for (int l = 0; l < layers; ++l) rig.t[size_t(l)].cpu_busy = busy + l;
+    rig.model.handed.resize(size_t(rig.experts));
+    split = {box, rig.put(std::vector<HybridVisit>(1)), rig.put(rig.model.handed), share, policy, rows};
+  }
   int *ids = dev<int>(n_ids), *ids_late = dev<int>(n_ids);
   const size_t n_sums = n_ids * 2;
   uint32_t* sums = dev<uint32_t>(n_sums);
   cudaStream_t st = nullptr, in = nullptr, out = nullptr;
   cudaEvent_t planned = nullptr, landed = nullptr, read = nullptr, left = nullptr;
   CK(cudaStreamCreate(&st));
-  ExpertCacheSplit split;
-  HybridMailbox* box = nullptr;
-  if (share >= 0) {
-    void* mapped = nullptr;
-    CK(cudaHostAlloc(&mapped, sizeof(HybridMailbox), cudaHostAllocMapped));
-    std::memset(mapped, 0, sizeof(HybridMailbox));
-    box = static_cast<HybridMailbox*>(mapped);
-    split.box = box;
-    split.visit = dev<HybridVisit>(1);
-    CK(cudaMemset(split.visit, 0, sizeof(HybridVisit)));
-    split.handed = dev<uint8_t>(size_t(E));
-    split.share_milli = share;
-    split.policy = policy;
-    split.rows = rows;
-  }
-  const auto plan = [&] {
-    if (share >= 0) expert_cache_plan_split(rig.t, split, ids, pairs, st);
-    else expert_cache_plan(rig.t, ids, pairs, st);
+  CK(cudaStreamCreateWithPriority(&in, cudaStreamNonBlocking, -1));
+  CK(cudaStreamCreateWithFlags(&out, cudaStreamNonBlocking));
+  for (cudaEvent_t* e : {&planned, &landed, &read, &left}) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+  const auto follow = [](cudaStream_t after, cudaEvent_t e, cudaStream_t before) {
+    CK(cudaEventRecord(e, before));
+    CK(cudaStreamWaitEvent(after, e, 0));
+  };
+  const bool in_line = copies == kInLine;
+  KernelOptions early;
+  early.pdl = true;
+  Launch on;
+  on.st = st;
+  on.opt = &early;
+  // `wide`: copies of more blocks than chunks, or than a few; `cut`: the round ends here.
+  bool split_plan = box != nullptr;
+  const auto visit = [&](int l, bool wide, bool cut) {
+    const ExpertCacheTables& t = rig.t[size_t(l)];
+    int* const mine = ids + l * pairs;
+    const uint32_t ahead = uint32_t(t.ahead / 4), words = uint32_t(t.bytes / 4);
+    // In a graph the ids are written late, as by the router before it: a plan that starts early waits for them.
+    const LateSpan routed{mine, ids_late + l * pairs, size_t(pairs) * sizeof(int)};
+    if (graph) write_late(&routed, 1, st, 2000);
+    if (split_plan) {
+      ExpertCacheSplit layer_split = split;
+      layer_split.handed += l * E;
+      expert_cache_plan_split(t, layer_split, mine, pairs, on);
+    } else {
+      expert_cache_plan(t, mine, pairs, on);
+    }
+    if (cut && wide) return;
+    const auto copy_in = [&](cudaStream_t on) { wide ? expert_cache_in(t, on, 128) : expert_cache_in(t, on); };
+    if (in_line) copy_in(st);
+    if (copies == kBeside) {
+      follow(in, planned, st);
+      copy_in(in);
+    }
+    if (cut) return;
+    uint32_t* const at = sums + size_t(l) * size_t(pairs) * 2;
+    k_expert_sums<<<pairs, 64, 0, st>>>(rig.table(l, kExpertAheadDue), mine, E, 0, ahead, at);
+    k_expert_sums<<<pairs, 64, 0, st>>>(rig.table(l, kExpertAheadDue | kExpertDownDue), mine, E, ahead, words,
+                                        at + pairs);
+    if (copies == kStalled) {
+      follow(in, planned, st);
+      copy_in(in);
+    }
+    if (!in_line) {
+      follow(out, read, st);
+      follow(out, landed, in);
+    }
+    expert_cache_out(t, in_line ? st : out, wide ? 128 : 4);
+    if (in_line) expert_cache_settle(t, st);
+  };
+  const auto round = [&](bool wide, int cut) {
+    CK(cudaMemsetAsync(sums, 0, n_sums * sizeof(uint32_t), st));
+    for (int l = 0; l < (cut < 0 ? layers : cut + 1); ++l) visit(l, wide, l == cut);
+    if (in_line) return;
+    follow(st, landed, in);
+    follow(st, left, out);
+    expert_cache_settle(rig.t[0], st);
   };
   cudaGraph_t g = nullptr;
   cudaGraphExec_t exec = nullptr;
   if (graph) {
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-    plan();
-    expert_cache_fill(rig.t, st);
+    round(false, -1);
     CK(cudaStreamEndCapture(st, &g));
     CK(cudaGraphInstantiate(&exec, g, 0));
   }
   std::string bad;
   int at = 0;
-  for (; at < plans && bad.empty(); ++at) {
-    auto r = routes(E, rows, top_k, 3.0);
-    // Exercise every slot when routing to all experts, or every miss when starting empty.
-    if (at == 0 && (pairs == E || (!held && !P && pairs < E))) std::iota(r.begin(), r.end(), 0);
-    if (at % 5 == 4) r[size_t(at) % r.size()] = at % 2 ? -1 : E + 7;  // what an invalid row's router may leave
-    CK(cuda_copy(ids, r.data(), r.size() * 4, cudaMemcpyHostToDevice));
+  for (; at < rounds && bad.empty(); ++at) {
+    std::vector<int> all;
     const bool answered = at % 7 != 3;
-    if (share >= 0) {
+    if (box) {
       const uint32_t gen = uint32_t(at) + 1;
       CK(cuda_copy(&split.visit->gen, &gen, sizeof gen, cudaMemcpyHostToDevice));
       box->ticket = !answered ? gen - 1 : at % 7 == 5 ? gen | kHybridRefused : gen;
+      // A late job on another sequence can still own this layer's host places. Test that a plan with no
+      // split also respects that hold, and that the next visit can copy again.
+      split_plan = graph || at % 11 != 7;
+      for (int l = 0; l < layers; ++l) busy[l] = !split_plan || (at % 11 == 6 && at % layers == l);
     }
-    if (graph) {
-      CK(cudaGraphLaunch(exec, st));
-    } else {
-      plan();
-      const int blocks = at % 3 ? 0 : 7;
-      const size_t part = rig.t.bytes / 32 * 16;  // the copies in two parts, as a latent block's go beside it
-      if (at % 4 == 1 && part) {
-        expert_cache_fill(rig.t, st, blocks, 0, part);
-        expert_cache_fill(rig.t, st, blocks, part);
-      } else {
-        expert_cache_fill(rig.t, st, blocks);
-      }
+    const int cut = copies == kBeside && !graph && at % 7 == 6 ? at % layers : -1;
+    for (int l = 0; l < layers; ++l) {
+      auto r = routes(E, rows, top_k, l % 3 == 2 ? 1.0 : 3.0);  // (a layer in three routes to all alike)
+      if (box && at == 0 && pairs == E) std::iota(r.begin(), r.end(), 0);
+      if (at % 5 == 4) r[size_t(at) % r.size()] = at % 2 ? -1 : E + 7;  // what an invalid row's router may leave
+      if (cut < 0 || l <= cut) rig.model.plan(l, r, split_plan ? &split : nullptr, answered, busy && busy[l]);
+      if (in_line) rig.model.settle();
+      all.insert(all.end(), r.begin(), r.end());
     }
-    rig.model.plan(r, share, answered, policy, rows);
-    bad = rig.differs(at % 8 == 7 || at + 1 == plans);
-    if (share >= 0 && bad.empty()) {
-      if (rig.read(split.handed, size_t(E)) != rig.model.handed) bad = "the CPU's experts";
+    rig.model.settle(cut);
+    CK(cuda_copy(graph ? ids_late : ids, all.data(), n_ids * sizeof(int), cudaMemcpyHostToDevice));
+    if (graph) CK(cudaGraphLaunch(exec, st));
+    else round(at % 3 == 0, cut);
+    bad = rig.differs(at % 8 == 7 || at + 1 == rounds);
+    if (box && bad.empty()) {
+      if (rig.read(split.handed, size_t(rig.experts)) != rig.model.handed) bad = "the CPU's experts";
       if (rig.read(split.visit, 1)[0].copied != rig.model.fills) bad = "the visit's copies";
+    }
+    const auto got = rig.read(sums, n_sums);
+    const uint32_t ahead = uint32_t(rig.t[0].ahead / 4), words = uint32_t(B / 4);
+    for (size_t p = 0; p < all.size() && bad.empty(); ++p) {
+      const size_t l = p / size_t(pairs), first = (p + l * size_t(pairs));
+      if (unsigned(all[p]) >= unsigned(E) || (cut >= 0 && int(l) >= cut)) continue;
+      const auto* own = reinterpret_cast<const uint32_t*>(rig.of(int(l) * E + all[p]));
+      if (got[first] != words_sum(own, 0, ahead) || got[first + size_t(pairs)] != words_sum(own, ahead, words))
+        bad = "layer " + std::to_string(l) + " read other bytes of expert " + std::to_string(all[p]);
     }
   }
   const CacheModel& m = rig.model;
   const bool expect_cpu = policy.gpu_read_ns ? expect_auto_cpu : share > 0;
   if (bad.empty() && expect_cpu != (m.taken > 0)) bad = "no expert, or one, for the CPU";
-  std::printf("  %-4s %-48s %d plans: %llu fixed, %llu found, %llu copied, %llu left (%llu to the CPU)%s%s\n",
-              bad.empty() ? "ok" : "FAIL", what, at, (unsigned long long)m.pinned, (unsigned long long)m.hits,
-              (unsigned long long)m.fills, (unsigned long long)m.mapped, (unsigned long long)m.taken,
-              bad.empty() ? "" : "; plan ", bad.empty() ? "" : bad.c_str());
+  std::printf("  %-4s %-48s %d rounds: %llu found, %llu copied, %llu left%s%s\n", bad.empty() ? "ok" : "FAIL", what, at,
+              (unsigned long long)m.hits, (unsigned long long)m.fills, (unsigned long long)m.mapped,
+              bad.empty() ? "" : "; round ", bad.c_str());
   if (!bad.empty()) ++g_fail;
   if (exec) cudaGraphExecDestroy(exec);
   if (g) cudaGraphDestroy(g);
-  CK(cudaStreamSynchronize(st));
-  cudaStreamDestroy(st);
-  cudaFree(ids);
+  for (cudaStream_t s : {st, in, out}) {
+    CK(cudaStreamSynchronize(s));
+    cudaStreamDestroy(s);
+  }
+  for (cudaEvent_t e : {planned, landed, read, left}) cudaEventDestroy(e);
+  for (void* p : std::initializer_list<void*>{ids, ids_late, sums}) cudaFree(p);
   if (box) {
-    cudaFree(split.visit);
-    cudaFree(split.handed);
-    cudaFreeHost(box);
+    CK(cudaFreeHost(busy));
+    CK(cudaFreeHost(box));
   }
 }
 
@@ -400,27 +473,37 @@ void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int 
 
 void test_expert_cache() {
   std::printf("expert cache\n");
-  cache_trace("a round of one row", 128, 40, 0, 40, 4096, 1, 8, 200, false);
-  cache_trace("... from a captured graph", 128, 40, 0, 40, 4096, 1, 8, 200, true);
-  cache_trace("512 experts, 16 rows", 512, 260, 0, 260, 2064, 16, 10, 60, true);
-  cache_trace("... some fixed, slots empty at first", 512, 200, 57, 120, 4112, 4, 10, 60, false);
-  cache_trace("... few slots, none fixed", 512, 100, 0, 100, 1040, 4, 10, 60, false);
-  cache_trace("1024 experts, 64 rows", 1024, 700, 20, 700, 1024, 64, 16, 24, true);
-  cache_trace("fewer slots than a round's experts", 128, 12, 3, 12, 4096, 8, 8, 60, false);
-  cache_trace("33 experts, one slot", 33, 1, 0, 0, 16, 1, 4, 40, false);
-  cache_trace("split with the CPU: a round of one row", 512, 200, 0, 200, 4096, 1, 10, 120, false, 500);
-  cache_trace("... from a captured graph, 16 rows", 512, 260, 0, 260, 2064, 16, 10, 60, true, 400);
-  cache_trace("... every miss, some fixed, slots empty", 512, 100, 57, 60, 1040, 4, 10, 60, false, 1000);
-  cache_trace("... fewer slots than a round's experts", 128, 12, 3, 12, 4096, 8, 8, 60, false, 300);
-  cache_trace("... no share", 128, 40, 0, 40, 4096, 2, 8, 40, false, 0);
-  cache_trace("... 2 per thousand of 256 misses rounds to one", 256, 16, 0, 0, 1024, 16, 16, 1, true, 2);
+  prepare_expert_cache();
+  cache_trace("one layer, a round of one row", 1, 128, 40, 0, 4096, 1, 8, 200, kInLine, false);
+  cache_trace("... experts on the device alone", 1, 128, 40, 40, 4096, 1, 8, 200, kInLine, true);
+  cache_trace("... copied beside its reads", 1, 128, 40, 40, 1 << 18, 1, 8, 60, kBeside, true);
+  cache_trace("... no copy under way", 1, 128, 40, 40, 4096, 1, 8, 40, kStalled, false);
+  cache_trace("five layers share the slots", 5, 64, 90, 0, 4096, 1, 8, 120, kBeside, false);
+  cache_trace("... from a captured graph, half of them alone", 5, 64, 90, 45, 4096, 1, 8, 120, kBeside, true);
+  cache_trace("... every slot's alone, 4 rows", 5, 64, 160, 160, 1040, 4, 8, 60, kBeside, true);
+  cache_trace("... experts of 1 MiB", 5, 64, 160, 160, 1 << 20, 2, 8, 24, kBeside, true);
+  cache_trace("... no copy under way", 5, 64, 160, 160, 1040, 4, 8, 12, kStalled, true);
+  cache_trace("40 layers of 256, 5,801 slots", 40, 256, 5801, 5801, 48, 4, 8, 12, kBeside, true);
+  cache_trace("two layers of 1024, 64 rows", 2, 1024, 1403, 1403, 1024, 64, 16, 12, kInLine, true);
+  cache_trace("the most slots a cache has room for", kExpertCacheSlots / 1024, 1024, kExpertCacheSlots - 500,
+              kExpertCacheSlots - 500, 48, 4, 16, 4, kBeside, true);
+  cache_trace("fewer slots than a round's experts", 3, 128, 12, 6, 4096, 8, 8, 40, kBeside, false);
+  cache_trace("33 experts, one slot", 1, 33, 1, 0, 48, 1, 4, 40, kInLine, false);
+  cache_trace("split with the CPU: a round of one row", 1, 512, 200, 200, 4096, 1, 10, 120, kInLine, false, 500);
+  cache_trace("... from a captured graph, 16 rows", 1, 512, 260, 260, 2064, 16, 10, 60, kBeside, true, 400);
+  cache_trace("... every miss, multiple layers", 3, 128, 42, 21, 1040, 4, 10, 60, kBeside, false, 1000);
+  cache_trace("... fewer slots than a round's experts", 3, 128, 12, 6, 4096, 8, 8, 40, kBeside, false, 300);
+  cache_trace("... no share", 1, 128, 40, 40, 4096, 2, 8, 40, kInLine, false, 0);
+  cache_trace("... 2 per thousand rounds to one", 1, 256, 1, 1, 1024, 16, 16, 1, kInLine, true, 2);
   flyx_cold_split policy{100, 130, 110, 140, 10, 1, 110, 15, 1, 10};
-  cache_trace("auto, all slots hit and four misses", 8, 4, 0, 4, 1024, 2, 4, 1, true, 0, policy);
-  cache_trace("fixed share, all slots hit and four misses", 8, 4, 0, 4, 1024, 2, 4, 1, true, 500);
-  cache_trace("auto, one row", 512, 64, 0, 0, 4096, 1, 10, 60, false, 0, policy, true);
-  cache_trace("auto, captured, repeated routes", 128, 40, 0, 0, 1024, 16, 8, 60, true, 0, policy, true);
+  cache_trace("auto, all slots hit and four misses", 1, 8, 4, 4, 1024, 2, 4, 1, kInLine, true, 0, policy);
+  cache_trace("fixed share, all slots hit and four misses", 1, 8, 4, 4, 1024, 2, 4, 1, kInLine, true, 500);
+  cache_trace("auto, one row", 1, 512, 64, 32, 4096, 1, 10, 60, kBeside, false, 0, policy, true);
+  cache_trace("auto, captured, shared room", 4, 128, 80, 80, 1024, 16, 8, 60, kBeside, true, 0, policy, true);
+  cache_trace("auto, maximum shared memory", kExpertCacheSlots / 1024, 1024, kExpertCacheSlots / 2,
+              kExpertCacheSlots / 2, 48, 4, 16, 4, kBeside, true, 0, policy, true);
   policy.shared_gpu_ns = 0;
-  cache_trace("auto, no DDR sample", 512, 64, 0, 0, 4096, 1, 10, 40, true, 1000, policy);
+  cache_trace("auto, no DDR sample", 1, 512, 64, 0, 4096, 1, 10, 40, kBeside, true, 1000, policy);
 }
 
 }  // namespace flyx::optest

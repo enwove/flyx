@@ -454,6 +454,12 @@ void HybridPool::remove(HybridMailbox* box) {
   std::lock_guard lead(lead_mu_);
   const uint64_t vid = visit_id_.load(std::memory_order_relaxed);
   if (vid != 0 && visits_[vid & 1].box == box) wait_current();
+  // A visit still waiting for a worker may hold a cache layer's host places.
+  const uint32_t bell = box->doorbell;
+  if ((box->ticket & ~kHybridRefused) != bell) {
+    std::atomic_thread_fence(std::memory_order_acquire);
+    hybrid_answer(box, bell | kHybridRefused);
+  }
   boxes_.erase(std::remove_if(boxes_.begin(), boxes_.end(), [&](const Box& b) { return b.box == box; }),
                boxes_.end());
   next_box_ = 0;
@@ -515,7 +521,8 @@ void HybridPool::quiesce() {
     if (active_snap_ && i < active_snap_->count) {
       active_snap_->items[i].seen.store(bell, std::memory_order_release);
     }
-    b.box->ticket = bell | kHybridRefused;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    hybrid_answer(b.box, bell | kHybridRefused);
   }
 }
 
@@ -547,7 +554,7 @@ bool HybridPool::take_chunk(int worker_index) {
       // marks the visit answered: until then the visit, and so its slot, stays the current one.
       if (v.done.fetch_add(1, std::memory_order_acq_rel) + 1 == gu_chunks) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        v.box->ticket = v.failed.load(std::memory_order_relaxed) ? (v.gen | kHybridRefused) : v.gen;
+        hybrid_answer(v.box, v.failed.load(std::memory_order_relaxed) ? (v.gen | kHybridRefused) : v.gen);
         v.answered.store(true, std::memory_order_release);
       }
       return true;
@@ -587,7 +594,7 @@ bool HybridPool::take_chunk(int worker_index) {
         if (v.jobs_ready.fetch_add(1, std::memory_order_acq_rel) + 1 == jobs) {
           if (v.failed.load(std::memory_order_relaxed)) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            v.box->ticket = v.gen | kHybridRefused;
+            hybrid_answer(v.box, v.gen | kHybridRefused);
             v.answered.store(true, std::memory_order_release);
           } else {
             v.chunks.store(gu_chunks + v.down_chunks, std::memory_order_release);
@@ -604,7 +611,7 @@ bool HybridPool::take_chunk(int worker_index) {
       run_down_chunk(v, next - gu_chunks, worker_index);
       if (v.done.fetch_add(1, std::memory_order_acq_rel) + 1 == down_chunks) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        v.box->ticket = v.failed.load(std::memory_order_relaxed) ? (v.gen | kHybridRefused) : v.gen;
+        hybrid_answer(v.box, v.failed.load(std::memory_order_relaxed) ? (v.gen | kHybridRefused) : v.gen);
         v.answered.store(true, std::memory_order_release);
       }
     }
@@ -781,7 +788,7 @@ bool HybridPool::lead() {
     // Awake until kAwakeMs past the last visit too, never shortening the launch's window (wake).
     awake_at_least(now_ns() + int64_t(kAwakeMs) * 1000000);
     std::atomic_thread_fence(std::memory_order_acquire);  // the visit's contents after its doorbell
-    if (!start(b, bell)) b.box->ticket = bell | kHybridRefused;
+    if (!start(b, bell)) hybrid_answer(b.box, bell | kHybridRefused);
     return true;
   }
   return false;

@@ -36,6 +36,7 @@
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/runtime/module_loading.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
@@ -4310,6 +4311,11 @@ void mxfp4_pass_needs() {
     auto l = std::make_shared<PagedExpertLayer>();
     l->gate_up.dtype = up_dtype;
     l->down.dtype = down_dtype;
+    l->gate_up.layout.format = l->down.layout.format = ExpertLayout::ggml_blocks;
+    l->gate_up.activations = l->down.activations = FLYX_ACT_Q8;
+    l->gate_up.experts = l->down.experts = f.n_experts;
+    l->gate_up.rows = f.gate_up.N;
+    l->down.rows = f.down.N;
     f.described_experts = l;
     f.gate_up.blk.data = f.down.blk.data = nullptr;
     return f;
@@ -5895,7 +5901,7 @@ void env_aliases() {
                                    std::pair{"expert_hybrid=1", false}, std::pair{"expert_hybrid=2", false},
                                    std::pair{"expert_cache_cpu_share=0", false},
                                    std::pair{"expert_cache_cpu_share=500", false},
-                                   std::pair{"expert_cache_mb=0", false}, std::pair{"moe_tables=0", false}}) {
+                                   std::pair{"expert_cache=0", false}, std::pair{"moe_tables=0", false}}) {
     BackendOptions o;
     std::string err;
     require(parse_options(text, &o, &err), text);

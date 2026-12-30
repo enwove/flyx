@@ -91,38 +91,15 @@ class Reader {
 WorkspaceOp generic_workspace(const GenericWorkspaceDims& ws, int rows, bool prefill, const std::string& name) {
   WorkspaceOp op;
   op.name = name;
-  if (rows <= 0 || n.hidden <= 0) return op;
-  const uint64_t r = u(rows);
-  auto g = workspace_dims(n);
-  g.moe_experts = n.moe_experts;
-  g.moe_topk = n.moe_topk;
-  g.moe_inter = n.moe_inter;
-  if (n.moe_experts > 0)
-    g.moe_pair.take(n.hidden, /*latent=*/0, n.moe_inter, /*gateless=*/false, /*stages_up=*/false);
+  const op_sizing::GenericWorkspaceParts parts = op_sizing::generic_workspace_parts(rows, ws, prefill);
   auto add = [&](const char* what, uint64_t b) {
     if (b == 0) return;
     op.items.push_back({what, b});
     op.bytes += b;
   };
-  // The generic carve's pieces (op_sizing::generic_workspace_parts), the experts' execution buffers by this model's
-  // estimates (moe_task_room as moe_pairs_and_tasks_bytes, moe_stage_size as moe_stage_bytes): in a prefill pass they
-  // overlay slots p, a and b, h apart (the backend's generic carve).  Beside the overlay PLE rows share slot a,
-  // index_proj and a pass's QSA selections sit in slot a right after R * act, and hc_norm sits after non-GDN slot a
-  // (overlaying GDN/attention); without the overlay those two stay in the prefix (and a round holds PLE rows in the
-  // prefix, hc_norm in its HC carry and its selections in the session).
-  op_sizing::GenericWorkspaceParts parts = op_sizing::generic_workspace_parts(rows, g, prefill);
-  if (n.moe_experts > 0) {
-    const uint64_t tk = u(n.moe_topk);
-    parts.moe_exec =
-        align256(op_sizing::moe_pair_floats(rows, n.moe_topk, g.moe_pair, prefill) * sizeof(float)) +
-        align256(r * tk * u(n.moe_inter) * sizeof(float)) +  // activations
-        op_sizing::moe_pairs_and_tasks_bytes(rows, n.moe_topk) +
-        align256(op_sizing::moe_stage_bytes(rows, n.hidden, n.moe_topk, n.moe_inter, prefill, n.moe_dtype));
-  }
-  add(prefill ? (parts.overlay ? "GEMM scratch and adapters (op_sizing::generic_workspace_parts)"
-                               : "GEMM scratch, adapters, index projection and QSA selections "
-                                 "(op_sizing::generic_workspace_parts)")
-              : "GEMM scratch, adapters, index projection and PLE rows (op_sizing::generic_workspace_parts)",
+  add(prefill ? (parts.overlay ? "GEMM scratch and adapters"
+                               : "GEMM scratch, adapters, index projection and QSA selections")
+              : "GEMM scratch, adapters, index projection and PLE rows",
       parts.prefix);
   add("post_raw, MoE indices and weights", parts.moe_kept);
   add("h (apart from slot b beside the MoE overlay)", parts.h);

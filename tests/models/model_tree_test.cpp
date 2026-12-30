@@ -1160,7 +1160,7 @@ void test_generic_moe_workspace() {
   const uint64_t kept = a(R * uint64_t(H) * 4) + a(pairs * 4) + a(pairs * 4);  // post_raw, ids, weights
   const uint64_t exec = a(pairs * std::max(2 * I, H) * 4) + a(pairs * I * 4) + a(pairs * 4) +
                         a(op_sizing::moe_task_room_bound(int(pairs), E) * 12) + a(op_sizing::kMoeTaskClasses * 4) +
-                        a(op_sizing::generic_moe_stage_bytes(R, H, K, I, mxfp4));
+                        a(op_sizing::moe_stage_bytes(R, H, K, I, mxfp4));
   check(op_sizing::generic_moe_exec_bytes(R, moe, true) == exec,
         "MoE execution buffers: gate|up rows, activations, pairs, tasks, task classes and stage, each 256-aligned");
 

@@ -548,6 +548,7 @@ struct HybridPublish {
   uint32_t box_K = 0, box_N = 0;      // the widest layer it takes
   HybridVisit* visit = nullptr;
   int* ids_out = nullptr;
+  volatile uint32_t* cache_busy = nullptr;  // the cache layer's host places, until the CPU answers
 };
 void hybrid_publish(const HybridPublish& a, cudaStream_t st);
 void hybrid_wait(HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st);

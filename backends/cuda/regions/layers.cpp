@@ -4874,17 +4874,13 @@ static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* ms
   if (!ps.round || !rv.b.hybrid_box) return false;
   if (ps.rows > kHybridMaxRows || ps.rows * f.top_k > kHybridPublishPairs || rv.L.st != ps.s->st) return false;
   if (!hybrid_kernel(ps, f, msc)) return false;
-  return cold_plan.hand_to_hybrid && !f.paged_groups.empty() && f.paged_any_cpu_compute && f.paged_hybrid_ready &&
-         !f.paged_all_resident && f.paged_group_experts > 0 && f.paged_group_hosts_dev && f.paged_cpu_ok_dev;
+  return !f.paged_groups.empty() && f.paged_any_cpu_compute && f.paged_hybrid_ready && !f.paged_all_resident &&
+         f.paged_group_experts > 0 && f.paged_group_hosts_dev && f.paged_cpu_ok_dev;
 }
 
 // Never of a layer with down biases: the CPU's down pairs and moe_sum_slots add none.
-static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc,
-                              const ColdWorkPlan& cold_plan) {
-  const bool paged_down = cold_plan.hand_to_hybrid && !f.paged_groups.empty() && f.paged_any_cpu_compute &&
-                          f.paged_hybrid_ready && f.paged_hybrid_down && f.paged_group_experts > 0 &&
-                          f.paged_group_hosts_dev && f.paged_cpu_ok_dev;
-  if (!paged_down || f.down_b) return false;
+static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {  // of a hybrid_round
+  if (!f.paged_hybrid_down || f.down_b) return false;
   if (f.down.bf16_rows() || f.gate_up.bf16_rows())
     return f.down.bf16_rows() && f.gate_up.bf16_rows() && moe_round_bf16(f.down, ps.rows, f.top_k, msc);
   return msc && msc->down_buf && msc->q8_a &&
@@ -4894,7 +4890,8 @@ static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratc
 
 // Rings the CPU for this visit (x: the experts' float32 inputs [rows][K]) and returns the GPU's gate|up ids,
 // the CPU's pairs at -1. A cache split takes all the experts selected by the plan.
-static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x, bool with_down) {
+static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x, bool with_down,
+                              bool cache_split = false) {
   // SwiGLU or SiTU, or gateless experts whole: hybrid CPU workers support only these activations.
   if (!moe_act_base(f.act) && !(f.gateless() && with_down))
     throw std::logic_error("hybrid_ring: an activation the hybrid's CPU does not apply");
@@ -4906,9 +4903,13 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   a.rows = ps.rows;
   a.top_k = f.top_k;
   a.experts = f.n_experts;
-  // The cache already priced its misses. Only a direct visit prices the routed experts here.
-  a.cpu_ok = f.paged_cache_handed ? f.paged_cache_handed : f.paged_cpu_ok_dev;
-  if (!f.paged_cache_handed) a.split = f.paged_split;
+  if (cache_split) {
+    a.cpu_ok = f.paged_cache_handed;
+    a.cache_busy = f.paged_cache->cpu_busy;
+  } else {
+    a.cpu_ok = f.paged_cpu_ok_dev;
+    a.split = f.paged_split;
+  }
   if (cold_split_f32_input(dtype)) {
     a.xf = x;
   } else {
@@ -5144,22 +5145,10 @@ struct MoeRun {
   // whose expert calls take H and I.
   const bool latent = f.latent > 0;
   const int Hx = f.expert_in();
-  // The layer's expert cache (paged_experts).  In a round of a latent block, its copies run beside what this stream
-  // does between the router and the experts' GEMMs (latent_down, and the MLP beside the experts; from the side rows'
-  // READ on, the mixer too: routes_ahead): the plan right after the router (route_experts), the copies on the gather
-  // stream, which paged_experts waits for.  The same kernels in the same order on the cache's tables; the work beside
-  // them reads none of what they write.
-  const bool cache_runs = !f.paged_groups.empty() && f.paged_cache && R * K <= kExpertCachePairs;
-  const bool cache_beside = cache_runs && latent && ps.round && !ps.batch && s->m->opt.expert_overlap &&
-                            s->gather_side.st && st == s->st;
-  // Copies made beside in two parts (expert_cache_beside's first): an expert's gate|up planes, which its object holds
-  // ahead of its down planes, and the rest, so that the gate|up GEMM and its activation run while the down planes
-  // copy (gather_gate: the first part's end; the gather stream's join: the copies'); where the round's experts run
-  // direct (direct_experts: neither gathered nor on the CPU) and no per-expert scale lies past the down planes.
-  const size_t cache_first = cache_beside && !f.separate_gate_up && !f.paged_has_rs && !f.paged_any_cpu_compute &&
-                                     !f.paged_gather_multi && !f.paged_gather_r1
-                                 ? f.paged_dn.data_off
-                                 : 0;
+  // The plan follows the router. The down GEMM precedes eviction on both the direct and split paths.
+  // With side streams the GEMMs wait for individual experts and the pass settles copies at its end.
+  const bool cache_runs = ps.round && !f.paged_groups.empty() && f.paged_cache && R * K <= kExpertCachePairs;
+  const bool cache_beside = cache_runs && experts_move_beside(ps);
   // Whether the plan leaves some of the experts it misses to the CPU (expert_cache_plan_split), which computes them
   // from their host copies beside the others' copies and GEMMs: a sequence's own round on the dp4a kernels both ways,
   // whose rows and pairs a mailbox takes.  Answered alike before the routing and after it.
@@ -5633,16 +5622,39 @@ void MoeRun::route_experts(const float* r_rows) {
     CK(cudaMemcpyAsync(rv.b.lora_ids, rv.b.moe_idx, size_t(R) * K * sizeof(int), cudaMemcpyDeviceToDevice, st));
   if (f.route_histogram && !histogram_done)
     moe_place_ids(rv.b.moe_idx, R * K, E, nullptr, f.route_histogram + (ps.round ? E : 0), nullptr, st);
+  if (cache_runs) experts_in();
+}
+
+void MoeRun::experts_in() {
   if (cache_beside) {
-    const bool splits = splits_misses();
-    ExpertCacheSplit split;
-    if (splits) {
-      const int share = s->m->opt.expert_cache_cpu_share;
-      split = {rv.b.hybrid_box, rv.b.hybrid_visit, f.paged_cache_handed, share < 0 ? 500 : share, f.paged_split, R};
-    }
-    expert_cache_beside(*f.paged_cache, rv.b.moe_idx, R * K, st, s->gather_side.st, s->gather_side.fork,
-                        s->gather_side.join, cache_first, s->gather_gate, splits ? &split : nullptr);
+    // (a layer the pass has visited before: a loop's, or an MTP's at its last step)
+    const auto& moving = ps.res->experts_moving;
+    if (std::find(moving.begin(), moving.end(), f.paged_cache) != moving.end()) settle_experts(ps);
   }
+  if (splits_misses()) {
+    const int share = s->m->opt.expert_cache_cpu_share;
+    const ExpertCacheSplit split{rv.b.hybrid_box, rv.b.hybrid_visit, f.paged_cache_handed,
+                                 share < 0 ? 500 : share, f.paged_split, R};
+    expert_cache_plan_split(*f.paged_cache, split, rv.b.moe_idx, R * K, L);
+  } else {
+    expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, L);
+  }
+  if (!cache_beside) return expert_cache_in(*f.paged_cache, st);
+  CK(cudaEventRecord(s->experts_in.fork, st));
+  CK(cudaStreamWaitEvent(s->experts_in.st, s->experts_in.fork, 0));
+  expert_cache_in(*f.paged_cache, s->experts_in.st);
+  CK(cudaEventRecord(s->experts_in.join, s->experts_in.st));
+}
+
+void MoeRun::experts_out() {
+  if (!cache_beside) {
+    expert_cache_out(*f.paged_cache, st);
+    return expert_cache_settle(*f.paged_cache, st);
+  }
+  CK(cudaEventRecord(s->experts_out.fork, st));
+  for (cudaEvent_t e : {s->experts_out.fork, s->experts_in.join}) CK(cudaStreamWaitEvent(s->experts_out.st, e, 0));
+  expert_cache_out(*f.paged_cache, s->experts_out.st);
+  ps.res->experts_moving.push_back(f.paged_cache);
 }
 
 void MoeRun::place_shared_expert() {
@@ -5916,20 +5928,7 @@ void MoeRun::paged_experts() {
       throw std::logic_error("paged expert_group: a captured round or pass that stages pageable experts");
     paged::stage_pageable_decode_experts(s->m, &f, rv.b.moe_idx, R * K, st);
   }
-  // The layer's expert cache: the routed experts in host memory to their slots, ahead of every GEMM that reads the
-  // group tables.  Neither launch is a dependent one or lets the next start early, and the next is a kernel that waits
-  // before it reads anything (the gate GEMM or what stages its rows): a down GEMM reading its experts ahead of its own
-  // wait (moe_bank_down) starts after that kernel's, so after the copies.  Copies made beside (cache_beside,
-  // route_experts) are waited for here, before that kernel: their first part alone where they come in two
-  // (cache_first), the rest before the down GEMM (direct_experts, split_experts).  The CPU's part of the misses is
-  // handed over before that wait.  A pass of more pairs than a plan takes reads the experts where they are.
   const int* const gpu_ids = splits_misses() ? hand_misses() : nullptr;
-  if (cache_beside) {
-    CK(cudaStreamWaitEvent(st, cache_first ? s->gather_gate : s->gather_side.join, 0));
-  } else if (cache_runs) {
-    expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, st);
-    expert_cache_fill(*f.paged_cache, st);
-  }
   const auto grouped_kernel = [&](const ExpertMat& w, int columns) {
     if (!has_table) return GroupedMoe::none;
     // (gateless experts' MXFP4 blocks as the block kernels', so that every pass of a gateless layer reads the table)
@@ -6097,7 +6096,7 @@ void MoeRun::hybrid_experts() {
 const int* MoeRun::hand_misses() {
   const Slice x = slice(0, R);
   moe_stage_q8(x.in, Hx, Hx, R, *msc, gate_up_mins(), st);
-  return hybrid_ring(ps, f, *msc, x.in, /*with_down=*/true);
+  return hybrid_ring(ps, f, *msc, x.in, /*with_down=*/true, /*cache_split=*/true);
 }
 
 // The GPU's experts of such a round, then the CPU's down rows beside theirs, or those the GPU computes itself from the
@@ -6110,10 +6109,10 @@ void MoeRun::split_experts(const int* gpu_ids) {
   const int grouped = moe_bank_gate_up_grouped(x.in, Hx, f.gate_up, gt_gu, gpu_ids, R, K, I, Hx, f.act,
                                                /*fuse_act=*/false, act, I, msc, L, /*q8_ready=*/true, nullptr, every);
   swiglu_moe_q8(act, I, I, R * K, *msc, moe_q8_mins(f.down), st, f.act.kind, moe_relu2_limit(f.act));
-  if (cache_first) CK(cudaStreamWaitEvent(st, s->gather_side.join, 0));  // the down planes' copies (paged_experts)
   moe_bank_down_grouped(act, I, f.down, gt_dn, gpu_ids, x.w, R, K, Hx, I, x.out, Hx, /*accumulate=*/false, msc, L,
                         nullptr, grouped, {every, /*defer_reduce=*/true}, /*q8_ready=*/true);
   hybrid_land_down(ps, f, *msc, x.in);
+  experts_out();
   moe_sum_slots(msc->down_buf, x.w, R, K, Hx, x.out, moe_sum_adds(f), st);
 }
 

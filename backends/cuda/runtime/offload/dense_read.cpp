@@ -248,7 +248,7 @@ double expert_pass_read_rate(const flyx_bmodel* m) {
   char shape[80];
   std::snprintf(shape, sizeof(shape), "%d|%d|%d|%d|%d%s", s.dtype, s.n, s.k, s.experts, s.top_k,
                 kernel);
-  return cached_rate(m->opt, "pass read", shape, [&] { return measure_pass(m, s); });
+  return cached_rate(m->opt, "pass-read", shape, [&] { return measure_pass(m, s); });
 }
 
 }  // namespace flyx::cuda

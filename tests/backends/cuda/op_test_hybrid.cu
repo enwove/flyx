@@ -694,6 +694,11 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
   const int boxes = mode == HybridMode::two ? 2 : 1;
   std::vector<HybridBox> hb(static_cast<size_t>(boxes));
   std::vector<cudaStream_t> streams(size_t(boxes), TL.st);
+  // Give each box its own cache layer. The worker must release its host places on success and on refusal,
+  // but the GPU giving up alone must leave them protected until the visit is retired.
+  uint32_t* busy = nullptr;
+  CK(cudaHostAlloc(&busy, size_t(boxes) * sizeof(uint32_t), cudaHostAllocMapped));
+  std::fill_n(busy, boxes, 0u);
   for (int i = 0; i < boxes; ++i) {
     void* p = nullptr;
     CK(cudaHostAlloc(&p, box_bytes, cudaHostAllocMapped));
@@ -755,6 +760,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     a.expert_scales = scale_bytes / E;
     a.gains = rs;
     a.box = b.box;
+    a.cache_busy = busy + i;
     a.box_K = layout.K_max;
     a.box_N = layout.N_max;
     a.visit = b.visit;
@@ -811,6 +817,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     const bool state = (mode == HybridMode::busy ? !handed
                         : answered                ? handed && !v.late
                                                   : handed && v.late) &&
+                       (!!busy[i] == (mode == HybridMode::late && handed)) &&
                        (!(mode == HybridMode::wrap || mode == HybridMode::wrap_refused) || v.gen == 1) &&
                        // Replaying the same routes accumulates the same number of experts per visit.
                        v.handed == (handed ? uint32_t(round + 1) : 0u) &&
@@ -839,6 +846,9 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
       CK(cudaFree(p));
     if (mode == HybridMode::two) CK(cudaStreamDestroy(streams[size_t(i)]));
   }
+  for (int i = 0; i < boxes; ++i)
+    if (busy[i]) check(false, "retiring the mailbox did not release the cache layer");
+  CK(cudaFreeHost(busy));
   for (void* p : std::initializer_list<void*>{eidx, x, rs, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s,
                                               want_d, cpu_ok})
     if (p) CK(cudaFree(p));

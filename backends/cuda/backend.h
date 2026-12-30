@@ -341,9 +341,7 @@ struct BackendOptions {
   // beside its GEMMs too (else right before them).
   bool expert_overlap = true;
   bool pass_gather = true;  // prompt passes copy their host-resident experts in waves beside the GEMMs
-  // The decode expert cache (runtime/paged/expert_cache.h): expert_cache_mb, the most device memory whose experts the
-  // rounds may replace (-1: every resident expert with a host copy; 0: none, no cache).
-  int expert_cache_mb = -1;
+  bool expert_cache = true;  // rounds replace the experts on the device (runtime/paged/expert_cache.h)
   // Beside expert_hybrid: the thousandths of a cached layer's missing experts that a sequence's own round leaves to the
   // CPU (kernels/launchers/expert_cache.cuh ExpertCacheSplit) in the layers whose experts it computes to the GPU's bits
   // (paged::cache_split_fit), while the others are copied.
@@ -856,7 +854,6 @@ struct PlanGraph {
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
   size_t cached_at_count = 0;     // MoE block launches that ran the expert cache when bytes was counted
   size_t split_at_count = 0;      // ... and that split its misses with the CPU
-  size_t beside_at_count = 0;     // ... of them, latent blocks' (each forks the cache's copies)
   size_t extra_segs_at_count = 0;       // extra graphed segments already priced inside bytes (0 if whole-round)
   size_t extra_fork_segs_at_count = 0;  // extra forked graphed segments already priced inside bytes
   size_t forks_at_count = 0;            // total forks (GraphSize::forks) when bytes was counted

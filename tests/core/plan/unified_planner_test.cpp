@@ -1065,11 +1065,9 @@ void test_cache_split_policy() {
   check(solve().empty(), "cache split: no measured concurrent reads");
 }
 
-// Without measured decode routes, residents that rounds replace (RuntimeStateSnapshot::expert_cache) give each layer the
-// same part of its experts, the hottest, within the budget the fixed set of residents had; the experts the device holds
-// already stay; no layer of them computes its misses on the CPU; a layer the backend does not name, or whose options
-// leave it fewer slots than a round routes to, is planned as a fixed set; a layer whose host copies the GPU cannot
-// read keeps the planner's own split, and where no layer takes the cache the layout is the one without it.
+// Without measured reuse, the shared cache starts with the same fraction of each layer's experts.  The device
+// keeps the experts the rounds brought in, whichever layers they belong to.  A layer the backend does not name or
+// whose copies the GPU cannot read keeps the fixed set and CPU placement it has without the cache.
 void test_expert_cache_layout() {
   const MoeShape sh = expert_cache_moe();
   MoeRig rig(sh);
@@ -1207,10 +1205,11 @@ void test_expert_cache_layout() {
   check(solve(planner).resident_keys == rig.req.state.prev_decode_resident_keys,
         "expert cache: a change of contents alone preserves the measured layout");
   rig.req.state.prev_decode_resident_keys.clear();
-  for (int l = 0; l < sh.layers; ++l) rig.req.state.expert_cache_layers.push_back({l, sh.experts});
-  check(held(solve(planner)).n == w.n, "expert cache: a bound covering every expert preserves measured shares");
-  for (auto& layer : rig.req.state.expert_cache_layers) layer.most_slots = sh.experts - 1;
-  check(spread(held(solve(planner)).n) <= 1, "expert cache: leave a slot limit alone");
+  rig.req.state.expert_cache_layers = every_layer;
+  check(held(solve(planner)).n == w.n, "expert cache: naming every layer preserves measured shares");
+  rig.req.state.prev_decode_resident_keys = uneven;
+  check(solve(planner).resident_keys == uneven, "expert cache: measured heat leaves cross-layer trades in place");
+  rig.req.state.prev_decode_resident_keys.clear();
   rig.req.state.expert_cache_layers.clear();
   rig.req.state.decode_experts = sh.top_k + 3;
   const Held capped = held(solve(planner));
@@ -1247,8 +1246,10 @@ void test_expert_cache_layout() {
   check(cpu_layers(solve(planner)) == std::set<int>{3},
         "expert cache: a layer the backend does not name is a fixed set's");
   rig.req.state.expert_cache_layers.clear();
-  rig.req.state.decode_experts = sh.top_k - 1;  // fewer than a round routes to: not a cache's
-  check(held(solve(planner)).n[0] <= sh.top_k - 1, "decode_experts below top_k");
+  rig.req.state.decode_experts = sh.top_k - 1;
+  const UnifiedPlan shared = solve(planner);
+  check(held(shared).n[0] <= sh.top_k - 1 && shared.expert_cache_layers == every_layer,
+        "expert cache: the shared cache remains available below top_k per layer");
   rig.req.state.decode_experts = -1;
 
   // One layer's experts have pageable host copies, which no kernel reads: it keeps the split it has without the cache,
@@ -1303,13 +1304,9 @@ void test_expert_cache_layout() {
         "expert cache: where no layer takes it, the layout it has without it");
 }
 
-// A layer is planned as the cache's only where the backend seeds one (paged/expert_cache.cpp): its cold experts read in
-// place from pinned pages, and fewer residents than experts but at least a round's worth.  A resident needs no host copy
-// for it: the expert a round moves out takes the host place of the one that comes in.  Once the host tiers are fixed,
-// the cached layers keep their cold experts pinned as far as the budget holds them (all of them where nothing caps
-// pinned memory: a budget of 0); the layers it does not hold are a fixed set's (here: their misses go to the CPU).  In
-// the load's plan (tiers not fixed), a layer the tier solve left a pageable cold expert has no cache either: its pinned
-// ones go to the CPU.
+// The cache needs each cold expert in pinned memory.  A resident takes the host place of the expert replacing it.
+// With the tiers fixed, cached layers get the pins first.  A layer left with a pageable cold expert cannot join
+// the cache, and its pinned misses can go to the CPU.
 void test_expert_cache_pinned_budget() {
   const MoeShape sh = expert_cache_moe();
   MoeRig rig(sh);
@@ -1358,8 +1355,9 @@ void test_expert_cache_pinned_budget() {
     const std::vector<Layer> planned_layers = layers(pinned_mib * kMiB);
     for (size_t i = 0; i < planned_layers.size(); ++i) {
       const Layer& l = planned_layers[i];
-      const bool planned = l.cold_in_place();
-      const bool seeds = l.cold_in_place() && l.residents < sh.experts && l.residents >= sh.top_k;
+      const bool planned = std::find(named.begin(), named.end(), int(i)) != named.end();
+      const bool seeds = l.cold_in_place();
+      check(l.residents <= rig.req.state.decode_experts, "pinned cache: the requested resident limit holds");
       cached += planned;
       seeded += seeds;
       agree += planned == seeds;
@@ -1412,13 +1410,12 @@ void test_expert_cache_one_pinned_bank() {
   const bool full = std::any_of(p.layers.begin(), p.layers.end(), [&](const LayerResidency2D& layer) {
     return layer.physical_layer == 0 && layer.resident_experts == sh.experts;
   });
-  check(p.ok && full && p.expert_cache_layers == std::vector<int>{1},
-        "slot copies: the fully resident first bank leaves the second its pinned copies: " + p.error);
+  check(p.ok && full && p.expert_cache_layers == std::vector<int>{0, 1},
+        "shared cache: a fully resident bank lends its slots and leaves the other bank its pinned memory: " + p.error);
 }
 
-// The decode dense ring's room comes off the residents least worth their bytes, the cache's coldest first: a layer it
-// leaves fewer residents than a round routes to has no cache (the backend seeds none on it), and its misses are priced as
-// a fixed set's (here the CPU computes them); the layers it leaves enough keep the cache.
+// The decode dense ring's room comes off the residents least worth their bytes, the cache's coldest first.  A layer it
+// leaves few residents, or none, still takes the slots of the others: no layer's misses go to the CPU.
 void test_expert_cache_beside_the_dense_ring() {
   const MoeShape sh = expert_cache_moe();
   MoeRig rig(sh);
@@ -3447,7 +3444,7 @@ int main(int argc, char** argv) {
   test_walk_digest();
   test_expert_cache_layout();
   test_cache_split_policy();
-  test_expert_cache_slot_copies();
+  test_expert_cache_pinned_budget();
   test_expert_cache_one_pinned_bank();
   test_expert_cache_beside_the_dense_ring();
   test_dflash2_host_codebooks_placement();

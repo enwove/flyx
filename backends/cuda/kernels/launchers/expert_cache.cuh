@@ -22,7 +22,8 @@
 #include <cstdint>
 
 #include "backends/cuda/kernels/hybrid_mailbox.h"
-#include "flyx/backend_types.h"
+#include "backends/cuda/kernels/launchers/expert_arrivals.cuh"
+#include "backends/cuda/kernels/launchers/types.cuh"
 
 namespace flyx::cuda {
 
@@ -34,9 +35,8 @@ constexpr int kExpertCacheSlots = 22528;
 // expert_slot of an expert that no slot holds: in host memory, or in the cache's room until the pass settles.
 constexpr int32_t kExpertCacheHost = -1, kExpertCacheRoom = -2;
 
-// A cached layer's counts since its tables were written, in distinct routed experts of a plan: found at a fixed device
-// address, found in a slot, copied into one, and left in host memory: the round needed more slots than it has, or the
-// CPU computes the expert (ExpertCacheSplit).
+// A cache's counts since its tables were written, in distinct routed experts of a plan: found on the device, brought
+// there, and left in host memory for the CPU or because the cache had no free place for them.
 struct ExpertCacheHead {
   int32_t slots = 0;
   uint32_t layers = 1;  // the layers that plan on it, once a round each
@@ -80,11 +80,12 @@ struct ExpertCacheLayerTables {
 struct ExpertCacheTables {
   ExpertCacheHead* head = nullptr;
   ExpertCacheName* slot_expert = nullptr;           // [slots]: whose bytes slot s holds
-  uint32_t* slot_used = nullptr;                    // [slots]: the tick of the last plan that routed to slot s
+  uint32_t* slot_used = nullptr;                    // [slots, padded to four]: tick of the last plan routing to s
   uint8_t** slot_base = nullptr;                    // [slots]: slot s's device address
   const ExpertCacheLayerTables* layers = nullptr;   // the cache's layers
   ExpertCacheMove* moves = nullptr;                 // [room_experts]
   uint8_t* room = nullptr;                          // room_experts x bytes
+  volatile uint32_t* cpu_busy = nullptr;            // this layer's mapped flag while the CPU reads its host places
   ExpertCacheVisit* visit = nullptr;                // this layer's
   uint32_t* due = nullptr;                          // this layer's, as in `layers`
   int layer = 0, experts = 0;                       // this layer among them, and its experts
@@ -97,12 +98,17 @@ struct ExpertCacheTables {
 // Once, before the first plan, and not inside a graph's capture: the plan's shared memory for kExpertCacheSlots ages.
 void prepare_expert_cache();
 
-// A plan that leaves share_milli thousandths of the round's missing experts to the CPU, rounded to the nearest and
-// capped at kHybridMaxJobs.  It takes experts of at most kHybridMaxRows rows with a host copy, the fewest rows
-// first, then the first in the round; none while the mailbox's last visit is unanswered (a refused one is answered).
-// They keep their host address in the layer's tables, take no slot and age none; the others fill the slots as above.
-// `handed` [experts] is 1 for the CPU's experts and 0 for the rest: hybrid_publish's cpu_ok, whose whole take is then
-// this plan's choice.  Counts the plan's copies in visit->copied.  At most kHybridPublishPairs pairs.
+// Gives every expert of `ids` [pairs] that lies in host memory a place in the room and a slot: the slots whose expert
+// was routed to longest ago (slot_used, the lower slot on a tie), never one that a move has already, nor one routed to
+// within the last round (this plan's own, and those of fewer plans ago than the cache has layers: a round that routes
+// to more experts than there are slots would otherwise have each layer throw out what the next ones are about to read,
+// and find none).  An expert past the slots or the room stays in host memory, where its base goes on pointing: the
+// GEMMs read the same bytes either way.  A layer is planned again only once what its last plan moves has settled.
+void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, const Launch& L);
+
+// A split plan leaves some misses in host memory for hybrid_publish, fewest rows first, then first in the round.
+// Its handed mask [experts] is the publish's cpu_ok. An outstanding request on this mailbox gets no more jobs.
+// While any sequence's CPU work still reads this layer, even an unsplit plan leaves its host places untouched.
 struct ExpertCacheSplit {
   const HybridMailbox* box = nullptr;
   HybridVisit* visit = nullptr;
@@ -112,29 +118,20 @@ struct ExpertCacheSplit {
   int rows = 0;
 };
 void expert_cache_plan_split(const ExpertCacheTables& t, const ExpertCacheSplit& split, const int* ids, int pairs,
-                             cudaStream_t st);
+                             const Launch& L);
 
-// The last plan's copies, read by the shaders from mapped host memory, in one launch of `blocks` blocks
-// (0: kExpertCacheFillBlocks); none: every block leaves at once.  Bytes [lo, hi) of every expert copied (hi 0: up to
-// its last), both multiples of 16.
-constexpr int kExpertCacheFillBlocks = 128;
-// Copies made beside other work on the device (a latent block's mixer and projections), in fewer blocks than a fill
-// alone: docs/design/weight-offload.md's "Why these defaults" has what 16 rests on.
-constexpr int kExpertCacheBesideBlocks = 16;
-void expert_cache_fill(const ExpertCacheTables& t, cudaStream_t st, int blocks = 0, size_t lo = 0, size_t hi = 0);
+// The last plan's two copies, by the shaders through mapped host memory, each in one launch.  In: every expert's bytes
+// ahead of its down planes first, then those, each part's bit of ExpertArrivals::due cleared as its last chunk lands.
+// Few blocks, which is as fast and leaves the device to the GEMMs beside them (docs/design/weight-offload.md's "Why
+// these defaults").
+void expert_cache_in(const ExpertCacheTables& t, cudaStream_t st, int blocks = 16);
+void expert_cache_out(const ExpertCacheTables& t, cudaStream_t st, int blocks = 4);
+// The branches a block adds at most to a graph captured over rounds whose copies run on streams of their own: the
+// plan's to `in`, and those of `in` and the down GEMM to `out`.
+constexpr size_t kExpertCacheForks = 3;
 
-// A latent block's round: the plan on `st` (its end recorded on `fork`), then the copies on `side`, beside what `st`
-// runs next, and `join` recorded after them, which the block's first expert GEMM waits for.  With `first` (a multiple
-// of 16 below an expert's bytes: where its down planes start, after its gate|up's), the copies' first `first` bytes
-// an expert go first, `first_join` recorded after them: the gate|up GEMM waits for that alone, and the down GEMM for
-// `join`, while the rest copy beside the gate|up GEMM and its activation.  A graph captured over such rounds gains at
-// most kExpertCacheBesideForks branches a block: the plan's to the copies, the first part's to the gate|up GEMM, and
-// the copies' to what `side` runs next (the next block's copies); and with `first` kExpertCacheBesideKernels kernels
-// past expert_cache_plan's and expert_cache_fill's.  With `split`, the plan is expert_cache_plan_split's.
-constexpr size_t kExpertCacheBesideForks = 3;
-constexpr size_t kExpertCacheBesideKernels = 1;
-void expert_cache_beside(const ExpertCacheTables& t, const int* ids, int pairs, cudaStream_t st, cudaStream_t side,
-                         cudaEvent_t fork, cudaEvent_t join, size_t first = 0, cudaEvent_t first_join = nullptr,
-                         const ExpertCacheSplit* split = nullptr);
+// Every move of the cache `t` is one layer's tables of; none: two launches that leave at once.  A move whose `out` was
+// never launched, the round having failed on its way, is undone: its expert is still whole at its host place.
+void expert_cache_settle(const ExpertCacheTables& t, cudaStream_t st);
 
 }  // namespace flyx::cuda

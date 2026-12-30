@@ -6,6 +6,7 @@
 // `ticket` (with kHybridRefused set where it will not compute them).  Plain data for both compilers.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -48,6 +49,7 @@ struct HybridJob {
 
 struct HybridMailbox {
   alignas(64) volatile uint32_t doorbell;  // the GPU's: the generation it asks for
+  volatile uint32_t* cache_busy;  // the layer's mapped flag, or null for experts outside the cache
   alignas(64) volatile uint32_t ticket;    // the CPU's: the generation it answered
   alignas(64) int32_t dtype, K, N, jobs, active_rows;  // the visit's block type, inputs, gate|up columns, jobs and active rows
   int32_t up_dtype;                        // 0: stacked gate|up; else separately stored up block type (N/2 rows each)
@@ -67,6 +69,18 @@ struct HybridMailbox {
   FLYX_HYBRID_HD float* ds() const { return reinterpret_cast<float*>(x() - x_at + ds_at); }    // [rows][K / 16]
   FLYX_HYBRID_HD float* out() const { return reinterpret_cast<float*>(x() - x_at + out_at); }  // [pairs][ld_out]
 };
+
+// The last worker has finished reading every handed expert, or the pool refused the visit.
+// Release its host places before the ticket lets the GPU publish a new visit to this mailbox.
+inline void hybrid_answer(HybridMailbox* box, uint32_t ticket) {
+  if (auto* busy = box->cache_busy) {
+    box->cache_busy = nullptr;
+    std::atomic_thread_fence(std::memory_order_release);
+    *busy = 0;
+  }
+  std::atomic_thread_fence(std::memory_order_release);
+  box->ticket = ticket;
+}
 
 // Rows held as bfloat16 in the block-type fields here (HybridMailbox::dtype, up_dtype, down_dtype, HybridPublish's):
 // a number of its own, for 0 is none there and FLYX_DT_BF16 is 0.  No flyx_dtype has it.

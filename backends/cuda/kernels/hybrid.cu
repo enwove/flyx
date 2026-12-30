@@ -14,11 +14,6 @@
 
 namespace flyx::cuda {
 namespace {
-__device__ __forceinline__ unsigned long long global_ns() {
-  unsigned long long t;
-  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-  return t;
-}
 
 // One block.  The candidates are the round's host experts whose gate|up the CPU can read (cpu_ok), each by its first
 // pair.  Offer up to kHybridMaxJobs to the split policy, fewest rows first (ties: first in the round), and none
@@ -182,6 +177,10 @@ __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPu
     }
   }
   if (t == 0) {
+    // The CPU can still be reading these host places after a timeout. A later visit of
+    // this layer (even by another sequence) must not recycle them until the CPU replies.
+    box->cache_busy = a.cache_busy;
+    if (a.cache_busy) *a.cache_busy = 1;
     box->dtype = a.dtype;
     box->up_dtype = a.up_dtype;
     box->K = a.K;
