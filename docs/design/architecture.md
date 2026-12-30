@@ -329,7 +329,9 @@ ABI 152 adds no callback. `flyx_backend_abilities::draft_pick_rows` says what a 
 
 ABI 153 adds no callback. `flyx_expert_cache_layer` loses `fixed_percent`: rounds may replace every resident of the layer with a pinned host copy, up to `most_slots` of them. `flyx_plan_facts` holds the hybrid's and the CPU's rates for the two kinds of NVFP4 rounds there are: `mma` (0) and `q8` (1).
 
-ABI 154 adds no callback. `flyx_open_options::prompt_experts` says how prompt passes round their routed experts' inputs: the backend's own rounding, or MXFP8 where the backend has kernels for it over experts whose rounds take 8-bit inputs (CUDA: a model's gateless `MXFP4` experts on sm_120), which `--auto` asks for where `core/plan/auto_config.cpp` allows it over the K/V setup taken. A backend option that names the rounding (CUDA's `moe_pass_mxfp8`) wins.
+ABI 154 adds `flyx_open_options::prompt_experts`. The planner can request MXFP8 for routed prompt inputs when the
+K/V setup allows it. CUDA supports this on sm_120 for gateless MXFP4 experts with 8-bit decode inputs.
+An explicit `moe_pass_mxfp8` takes precedence. Other cases keep the backend's default rounding.
 
 ## 6. Core Invariants
 
