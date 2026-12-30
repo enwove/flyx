@@ -60,7 +60,8 @@ struct CacheModel {
       if (policy.gpu_read_ns) {
         std::vector<int> jobs;
         for (int e : order) jobs.push_back(int(rows(e)));
-        most = cold_split::choose_cache(policy, n_rows, int(misses.size()), jobs.data(),
+        const int available = slots - int(std::count(used.begin(), used.end(), tick));
+        most = cold_split::choose_cache(policy, n_rows, int(misses.size()), available, jobs.data(),
                                         std::min(int(jobs.size()), kHybridMaxJobs));
       }
       for (int i = 0; i < std::min(most, int(order.size())); ++i) handed[size_t(order[size_t(i)])] = 1;
@@ -345,8 +346,8 @@ void cache_trace(const char* what, int E, int S, int P, int held, size_t B, int 
   int at = 0;
   for (; at < plans && bad.empty(); ++at) {
     auto r = routes(E, rows, top_k, 3.0);
-    // An empty cache can miss every pair.  Exercise the full count even with a skewed random stream.
-    if (at == 0 && !held && !P && pairs <= E) std::iota(r.begin(), r.end(), 0);
+    // Exercise every slot when routing to all experts, or every miss when starting empty.
+    if (at == 0 && (pairs == E || (!held && !P && pairs < E))) std::iota(r.begin(), r.end(), 0);
     if (at % 5 == 4) r[size_t(at) % r.size()] = at % 2 ? -1 : E + 7;  // what an invalid row's router may leave
     CK(cuda_copy(ids, r.data(), r.size() * 4, cudaMemcpyHostToDevice));
     const bool answered = at % 7 != 3;
@@ -414,6 +415,8 @@ void test_expert_cache() {
   cache_trace("... no share", 128, 40, 0, 40, 4096, 2, 8, 40, false, 0);
   cache_trace("... 2 per thousand of 256 misses rounds to one", 256, 16, 0, 0, 1024, 16, 16, 1, true, 2);
   flyx_cold_split policy{100, 130, 110, 140, 10, 1, 110, 15, 1, 10};
+  cache_trace("auto, all slots hit and four misses", 8, 4, 0, 4, 1024, 2, 4, 1, true, 0, policy);
+  cache_trace("fixed share, all slots hit and four misses", 8, 4, 0, 4, 1024, 2, 4, 1, true, 500);
   cache_trace("auto, one row", 512, 64, 0, 0, 4096, 1, 10, 60, false, 0, policy, true);
   cache_trace("auto, captured, repeated routes", 128, 40, 0, 0, 1024, 16, 8, 60, true, 0, policy, true);
   policy.shared_gpu_ns = 0;

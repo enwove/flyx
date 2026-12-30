@@ -553,8 +553,9 @@ layout or unavailable workers leave all misses on the GPU.
 
 The router counts the actual rows of each missing expert. It tries prefixes in ascending row count,
 breaking ties by first route. A prefix must reduce the predicted time including contention and handoff,
-and the remaining copies at the GPU's solo rate must cover the CPU work. A lone miss always fills a slot.
-Only the copies count as overlap. The GPU still computes the rest of the layer after them.
+and the remaining copies at the GPU's solo rate must cover the CPU work. Each hit protects its slot.
+Only misses that can fill the remaining slots count as overlap. The GPU reads overflow misses in place
+after the copies. A lone miss stays on the GPU.
 
 With `expert_hybrid=1` (or `2`), `expert_cache_cpu_share` instead gives a fixed share in thousandths,
 500 by default, rounded to the nearest expert. Both modes take at most 8 experts per layer visit and

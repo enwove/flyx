@@ -29,7 +29,7 @@ struct Parts {
 // The missing experts (miss: a word of the layer's mask each) that ExpertCacheSplit gives the CPU: out of `miss`, into
 // split.handed.  Threads take the round's pairs, as k_hybrid_publish's do.
 __device__ __forceinline__ void split_misses(const ExpertCacheTables& t, const ExpertCacheSplit& split, const int* ids,
-                                             int pairs, uint32_t* miss, int misses) {
+                                             int pairs, uint32_t* miss, int misses, int available_slots) {
   __shared__ int s_id[kHybridPublishPairs], s_rows[kHybridPublishPairs];  // rows: 0 where the pair is no candidate
   __shared__ int s_take, s_jobs[kHybridMaxJobs];
   const bool automatic = split.policy.gpu_read_ns != 0;
@@ -70,7 +70,7 @@ __device__ __forceinline__ void split_misses(const ExpertCacheTables& t, const E
   }
   if (automatic) {
     const int jobs = __syncthreads_count(rank < take);
-    if (p == 0) s_take = cold_split::choose_cache(split.policy, split.rows, misses, s_jobs, jobs);
+    if (p == 0) s_take = cold_split::choose_cache(split.policy, split.rows, misses, available_slots, s_jobs, jobs);
     __syncthreads();
     take = s_take;
   }
@@ -136,7 +136,9 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
   for (int w = 0; w < words; ++w) misses += __popc(s_miss[w]);
   int handed = 0;
   if constexpr (kSplit) {
-    split_misses(t, *split, ids, pairs, s_miss, misses);
+    int available = slots;
+    for (int w = 0; w < words; ++w) available -= __popc(s_hit[w]);
+    split_misses(t, *split, ids, pairs, s_miss, misses, available);
     handed = misses;
     misses = 0;
     for (int w = 0; w < words; ++w) misses += __popc(s_miss[w]);

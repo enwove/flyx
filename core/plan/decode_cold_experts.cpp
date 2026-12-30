@@ -73,7 +73,7 @@ class ColdSplits {
     const auto& group = t_.object(t_.facts.experts.at(layer).front());
     if (group.expert_count != 1 || w.moe_flops_per_route <= 0.0) return;
     const auto policy = speeds_.cold_split_costs(double(group.bytes), w.moe_flops_per_route, w.moe_hidden);
-    if (cold_split::choose_cache(policy, 1, top_k, nullptr, std::min(top_k, interfaces::kHybridMaxJobs)))
+    if (cold_split::choose_cache(policy, 1, top_k, top_k, nullptr, std::min(top_k, interfaces::kHybridMaxJobs)))
       state_split(layer, policy);
   }
 
