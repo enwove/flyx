@@ -4,7 +4,7 @@
 // 4-row grouping from 64 rows in gdn_prep and gdn_gated_norm).
 #pragma once
 
-#include "flyx/gemm_tables.inc"
+#include "flyx/gdn_tables.inc"
 
 namespace flyx::cuda {
 

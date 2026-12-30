@@ -12,16 +12,18 @@
 # bucket_accepts: sm_80's cubin takes sm_89's tables only where there is no sm_89 cubin).
 file(GLOB FLYX_TUNING_TABLES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/variants/*/tables/*.toml)
 set(FLYX_GEN_DIR ${CMAKE_BINARY_DIR}/generated)
-set(FLYX_GEMM_TABLES ${FLYX_GEN_DIR}/flyx/gemm_tables.inc)
+set(FLYX_GEMM_TABLES gemm_tables.inc arch_tables.inc gdn_tables.inc attention_rows_tables.inc
+                     flash_gqa_tables.inc prefill_tables.inc strata_tables.inc)
+list(TRANSFORM FLYX_GEMM_TABLES PREPEND "${FLYX_GEN_DIR}/flyx/")
 string(REPLACE ";" "," FLYX_CUDA_ARCHS_ARG "${FLYX_CUDA_ARCHS}")
 add_custom_command(
   OUTPUT ${FLYX_GEMM_TABLES}
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/codegen/gen_gemm_tables.py
-          --candidates ${CMAKE_CURRENT_SOURCE_DIR}/variants/candidates.toml --out ${FLYX_GEMM_TABLES}
+          --candidates ${CMAKE_CURRENT_SOURCE_DIR}/variants/candidates.toml --out-dir ${FLYX_GEN_DIR}/flyx
           "--archs=${FLYX_CUDA_ARCHS_ARG}" ${FLYX_TUNING_TABLES}
   DEPENDS ${CMAKE_SOURCE_DIR}/tools/codegen/gen_gemm_tables.py ${CMAKE_CURRENT_SOURCE_DIR}/variants/candidates.toml
           ${FLYX_TUNING_TABLES}
-  COMMENT "Generating GEMM tuning tables"
+  COMMENT "Generating CUDA tuning tables"
   VERBATIM)
 add_custom_target(flyx_gemm_tables DEPENDS ${FLYX_GEMM_TABLES})
 
@@ -45,13 +47,6 @@ set(FLYX_CUDA_COMPAT_SOURCES ${FLYX_CUDA_COMPAT_BLOCK_SOURCES}
     kernels/moe_blocks_legacy.cu kernels/moe_blocks_k.cu
     kernels/moe_blocks_iq_low.cu kernels/moe_blocks_iq_high.cu kernels/moe_blocks_nvfp4.cu
     kernels/attention_strata.cu kernels/gdn.cu)
-set(FLYX_CUDA_TABLE_SOURCES
-    kernels/gemm.cu kernels/gemm_decode.cu
-    kernels/gemm_blocks.cu kernels/gemm_blocks_decode_once.cu kernels/gemm_blocks_round.cu ${FLYX_CUDA_COMPAT_BLOCK_SOURCES}
-    kernels/moe.cu kernels/moe_blocks_legacy.cu kernels/moe_blocks_k.cu
-    kernels/moe_blocks_iq_low.cu kernels/moe_blocks_iq_high.cu kernels/moe_blocks_nvfp4.cu
-    kernels/attention.cu kernels/attention_rows.cu
-    kernels/rel_attention_pass.cu)
 set(FLYX_CUDA_KERNEL_SOURCES
     kernels/common/launch.cu runtime/offload/ddr_scan.cu
     kernels/gemm.cu kernels/gemm_decode.cu kernels/gemm_prefill.cu
@@ -96,6 +91,7 @@ function(flyx_configure_cuda_lib target archs)
   # in every translation unit.
   target_compile_definitions(${target} PUBLIC FLYX_TUNE_CANDIDATES=$<IF:$<BOOL:${FLYX_TUNE_CANDIDATES}>,1,0>)
   if(ARG_USES_TABLES)
+    # Order the first build, then let compiler depfiles track the headers each source actually includes.
     add_dependencies(${target} flyx_gemm_tables)
     target_include_directories(${target} PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                                ${CMAKE_SOURCE_DIR}/third_party ${FLYX_GEN_DIR})
@@ -127,9 +123,6 @@ if("120" IN_LIST flyx_arch_numbers)
 else()
   target_sources(flyx_cuda_kernels PRIVATE kernels/gemm_w4a4_none.cu kernels/moe_mxfp4_mxfp8_none.cu)
 endif()
-
-set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/kv_tier_plan.cpp
-                            PROPERTIES OBJECT_DEPENDS ${FLYX_GEMM_TABLES})
 
 # Host code only: built by the C++ compiler, kernels come from the static library.
 set(FLYX_CUDA_HOST_SOURCES
