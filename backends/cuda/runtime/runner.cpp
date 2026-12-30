@@ -947,6 +947,8 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       s->bus_bill->publish(s->m->verbose);
       s->bus_bill.reset();
     }
+    // A failed read of the counters must not leave the request open.
+    if (!begin) report_split_misses(s);
     // Option checkpoint_ahead: the session's next empty checkpoint slots pinned now, between its requests (the reply
     // sent, the device idle), rather than at the next request's checkpoints on its way to the first token.
     if (!begin && s->m->opt.checkpoint_ahead > 0 && s->pending.empty()) {
@@ -1997,8 +1999,7 @@ void set_tree_calibration(flyx_seq* s, const flyx_gen_params* g) {
   CK(cudaMemcpyAsync(s->tree_cal_dev, slot, sizeof(flyx_tree_calibration), cudaMemcpyHostToDevice, s->st));
 }
 
-// Round r's parts that follow its rows (r->ps.rows): the strata phase, its copies, its graph's key and the hybrid's
-// row classes, both of them where the device picks the rows an adaptive round verifies.
+// The strata phase, copies and graph key follow the round's rows.
 void shape_round(RoundPass* r, flyx_seq* s) {
   Pass& ps = r->ps;
   const flyx_plan* p = ps.p;
@@ -2025,18 +2026,6 @@ void shape_round(RoundPass* r, flyx_seq* s) {
   if (s->m->cpu_workers()) {
     ensure_seq_hybrid_box(s->m, s);
     r->ps.v.b.hybrid_box = s->own.hybrid_box;
-  }
-  if (const HybridPool* pool = s->m->cpu_workers()) {
-    // One revision read per row class so a round's graph key and its visits always agree:
-    // bit 1 = whole-pair (gate|up + exact SiTU + down).
-    r->hybrid_arm[0] = pool->revision(1);
-    r->hybrid_arm[1] = pool->revision(kHybridTakeWideRows);
-    const int classes = r->device_stops ? 3 : 1 << int(rows >= kHybridTakeWideRows);
-    if (s->m->hybrid_down()) {
-      ps.hybrid_down = uint8_t(int(HybridPool::down_arm(r->hybrid_arm[0])) |
-                               int(HybridPool::down_arm(r->hybrid_arm[1])) << 1);
-      r->key.second |= int(ps.hybrid_down & classes) << 8;
-    }
   }
 }
 
@@ -2214,7 +2203,6 @@ GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
   const flyx_gen_params greedy{};
   RoundPass r = round_pass(p, s, &greedy);
   r.ps.choose = ChooseBy::either;  // the most kernels, and the load's warm-up of both ways' (load_graph_kernels)
-  if (s->m->hybrid_down()) r.ps.hybrid_down = 3;
 #if CUDART_VERSION >= 12040
   if (adaptive_graph::can_stop(s, p)) {
     Captured c;

@@ -140,8 +140,7 @@ double residual_add(const RefModel* M, int rows, double x, double y) {
 // reference computes some layers a row at a time: `rows` are the rows of this call, `gemm_rows` those the engine's
 // GEMM takes together (the pass's, for a layer it runs over the whole pass).  This backend lowers no wide rounds (a
 // round has at most FLYX_MAX_ROWS rows): more rows than that are a prefill pass's.  An F32 or BF16 weight held as
-// the file has it takes its inputs as they are in every pass: FLYX_ACT_F32's meaning (open refuses it on other
-// dtypes).
+// the file has it takes its inputs as they are in every pass, FLYX_ACT_F32's too (open refuses it on other dtypes).
 void lin(const RefModel* M, int wi, const double* x, int rows, int K, int N, double* y, int gemm_rows) {
   const flyx_tensor_view* w = M->w(wi);
   if (M->q8.count(w)) flyx::ops::linear_a8(x, rows, K, w, N, y);

@@ -25,6 +25,7 @@ struct PagedWeightsState;
 
 struct ExpertCacheLayer {
   ExpertCacheTables tables;     // device addresses, the same while the model is open; head null: no cache for the layer
+  uint8_t* handed = nullptr;    // device [experts], the mask ExpertCacheSplit publishes for this layer
   int cache = -1;               // its cache, in ExpertCacheState::caches
   size_t image_at = 0;          // its expert_slot and due, in ExpertCacheState::device and ::host
   bool live = false;            // the bound decode plan's rounds plan and copy (MoeBlock::paged_cache)
@@ -85,6 +86,8 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
                              bool cold);
 // Whether the bound plan runs layer `li` with the cache: its tables alone say where an expert is.
 bool expert_cache_live(const PagedWeightsState& st, size_t li);
+// The live layer's CPU mask, if its misses can split.
+uint8_t* expert_cache_handed(const PagedWeightsState& st, size_t li);
 // The live caches' tables, their slots in the order the experts were used, to the device on the critical lane (the
 // caller synchronizes it).  True if any was written.
 bool upload_expert_cache(flyx_bmodel* m, PagedWeightsState& st);
@@ -127,8 +130,13 @@ class ExpertCacheTurn {
 // the bound plan gives one.  A block launches once a round, an MTP's (drafter_expert_layer's) once a draft step.  Each
 // launch adds at most kExpertCacheKernels kernels (the plan, the copies in and out, the two that settle them, and the
 // grouping that a routing ahead of its layer's mixer leaves to a launch of its own) and kExpertCacheForks branches.
-constexpr size_t kExpertCacheKernels = 6;
-size_t expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps);
+// A split can also stage the CPU rows, publish and wait, separate the activation and pair grouping,
+// and finish late experts on the GPU.
+constexpr size_t kExpertCacheKernels = 6, kExpertCacheSplitKernels = 9;
+struct ExpertCacheBlocks {
+  size_t blocks = 0, split = 0;  // split counts blocks that can hand misses to the CPU
+};
+ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps);
 
 // `st` is about to be destroyed: where the next round would have followed its rounds, it follows this point in them.
 void leave_expert_cache(flyx_bmodel* m, cudaStream_t st) noexcept;

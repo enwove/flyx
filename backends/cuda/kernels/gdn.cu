@@ -2271,7 +2271,7 @@ bool with_round_shape(const GdnDims& d, F&& launch) {
 // The gated delta products k_gdp_round is compiled for: three updates a row, keys of 128, heads of 33 to 64 values, a
 // conv of 4 taps (NemoChonk's); the gate before or after the norm, a norm weight a head or one; rounds of up to
 // kGdpRows rows (an instance for one row, one for the rest).  The others' rounds take the separate kernels.
-constexpr int kGdpUpdates = 3, kGdpDK = 128, kGdpParts = 2, kGdpCK = 4, kGdpRows = 4;
+constexpr int kGdpDK = 128, kGdpParts = 2, kGdpCK = 4, kGdpRows = 4;
 bool gdp_round_takes(const GdnDims& d) {
   return d.updates == kGdpUpdates && d.dk == kGdpDK && ceil_div(d.dv, 32) == kGdpParts && d.ck == kGdpCK;
 }
@@ -3010,12 +3010,12 @@ void gdp_gated_norm_split(const float* o, int ld_o, const float* z, int ld_z, co
 
 // ---- the gated delta product's prefill on gdn_chunk's pseudo-rows ---------------------------------------------------
 namespace {
-// k_gdn_conv_prep at U updates a token, written as the pseudo-rows (token r's update j is row U r + j of `pseudo`).
+// k_gdn_conv_prep at U updates a token, written as gdp_chunk reads them (token r's update j is row U r + j of
+// `pseudo`; q and g a row a token).
 // grid (U nk + ceil(U vd / 128) + 1, ceil(rows / r_step)), block 128: block x < U nk takes key head x % nk of update
-// x / nk (and, where x < nk, q's head x: to the token's last row, zeros to its others), the next ceil(U vd / 128) the
-// U values (a token's, update-major, are its rows' in order), the last the betas and g (g on the token's first row,
-// zeros on the others).  Each value comes from k_gdn_conv_prep's operations in its order (the shared stream and gates,
-// k_gdn_prep's sums), so the bits are gdn_conv and gdn_prep's followed by gdp_spread's copies.
+// x / nk (and, where x < nk, q's head x), the next ceil(U vd / 128) the U values (a token's, update-major, are its
+// rows' in order), the last the betas and g.  Each value comes from k_gdn_conv_prep's operations in its order (the
+// shared stream and gates, k_gdn_prep's sums), so the bits are gdn_conv and gdn_prep's, q and k rounded to bf16.
 template <int CK, int U>
 __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
     k_gdp_conv_prep(const float* __restrict__ mixed, int ld_mixed, const float* __restrict__ b,
@@ -3033,16 +3033,13 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
   if (bx == keys + v_blocks) {  // gates: (token, head) pairs across the block
     for (int e = i; e < n * d.nv; e += blockDim.x) {
       const int r = r0 + e / d.nv, h = e % d.nv;
-      const size_t at = size_t(U) * r * d.nv + h;  // row U r, head h
-      float* beta = B + pseudo.o_beta() + at;
-      float* g = B + pseudo.o_g() + at;
+      float* beta = B + pseudo.o_beta() + size_t(U) * r * d.nv + h;  // row U r, head h
+      float* g = B + pseudo.o_g() + size_t(r) * d.nv + h;
       gdn_gates(in_value(b + size_t(r) * ld_ba + h), in_value(a + size_t(r) * ld_ba + h), A_log[h], dt_bias[h],
                 d.g_min, beta, g);
 #pragma unroll
-      for (int j = 1; j < U; ++j) {
+      for (int j = 1; j < U; ++j)
         beta[size_t(j) * d.nv] = sigm(in_value(b + size_t(r) * ld_ba + size_t(j) * d.nv + h));
-        g[size_t(j) * d.nv] = 0.f;
-      }
     }
     return;
   }
@@ -3098,8 +3095,9 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
       sk_st.store_window(ws, C, ck, ckey);
     }
   }
-  float* qn = pseudo.qn_ptr(B) + size_t(r0) * U * kd + cq;                // the token's first row; q on its last
-  float* kn = B + pseudo.o_kn() + size_t(r0) * U * kd + size_t(bx) * d.dk + i;  // row U r + bx / nk, head bx % nk
+  bf16* qn = reinterpret_cast<bf16*>(B + pseudo.o_qn()) + size_t(r0) * kd + cq;
+  // row U r + bx / nk, head bx % nk
+  bf16* kn = reinterpret_cast<bf16*>(B + pseudo.o_kn()) + size_t(r0) * U * kd + size_t(bx) * d.dk + i;
   float xq[kPipe] = {}, xk[kPipe] = {};
 #pragma unroll
   for (int k = 0; k < kPipe; ++k)
@@ -3145,13 +3143,10 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
       const int r = rb + k;
       if (dim && r < n) {
         const float ik = rsqrtf(((sk[sb][k][0] + sk[sb][k][2]) + (sk[sb][k][1] + sk[sb][k][3])) + 1e-6f);
-        kn[size_t(r) * U * kd] = xk[k] * ik;
+        kn[size_t(r) * U * kd] = __float2bfloat16_rn(xk[k] * ik);
         if (with_q) {
           const float iq = rsqrtf(((sq[sb][k][0] + sq[sb][k][2]) + (sq[sb][k][1] + sq[sb][k][3])) + 1e-6f);
-          float* qr = qn + size_t(r) * U * kd;
-#pragma unroll
-          for (int j = 0; j + 1 < U; ++j) qr[size_t(j) * kd] = 0.f;
-          qr[size_t(U - 1) * kd] = xq[k] * iq * inv_sq_dk;
+          qn[size_t(r) * kd] = __float2bfloat16_rn(xq[k] * iq * inv_sq_dk);
         }
       }
     }

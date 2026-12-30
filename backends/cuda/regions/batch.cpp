@@ -541,8 +541,9 @@ void mtp_context_rows(const BatchPass& bp, const MtpBlock& b, bool fused) {
   for (const Pass& ps : bp.seq) {
     const RowView& rv = ps.v;
     const KvBuf& kv = ps.s->kv[size_t(a.kv)];
+    const int prep_nh = fused && ps.rows <= FLYX_MAX_ROWS ? 0 : nh;  // K/V only, as in mtp_context
     attn_prep(rv.b.proj, rv.ld_proj, 0, a.k_off(), a.v_off(), a.q_norm.w, a.k_norm.w, a.q_norm.offset,
-              a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, ps.rows, ps.s->P, kPosStart, true, rv.b.qbuf, kv.ref(), st,
+              a.q_norm.eps, a.theta, a.rot, prep_nh, nkv, hd, ps.rows, ps.s->P, kPosStart, true, rv.b.qbuf, kv.ref(), st,
               -1, nullptr, 0, a.mrope(), nullptr, nullptr, 0.f, nullptr, &L);
   }
 }

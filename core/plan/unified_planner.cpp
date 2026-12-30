@@ -412,6 +412,7 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
   h = fnv1a_mix(h, k.ram_budget);
   h = fnv1a_mix(h, uint64_t(k.has_speeds) | (uint64_t(k.speeds_valid) << 1) | (uint64_t(k.cpu_backend) << 2) |
                        (uint64_t(k.cpu_cold_bit_exact) << 3));
+  h = fnv1a_mix(h, uint64_t(k.cache_split_measured));
   h = fnv1a_mix(h, uint64_t(k.cold_worker_threads));
   h = fnv1a_mix(h, k.speeds_version);
   for (int32_t b : k.rates) h = fnv1a_mix(h, uint64_t(uint32_t(b)));
@@ -629,6 +630,7 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
     ckey.speeds_valid = sp.valid();
     ckey.cpu_backend = sp.is_cpu_backend;
     ckey.cpu_cold_bit_exact = sp.cpu_cold_bit_exact_with_gpu;
+    ckey.cache_split_measured = sp.cache_split_measured;
     ckey.cold_worker_threads = sp.cold_worker_threads;
     ckey.speeds_version = req.speeds ? sp.version : 0;
     ckey.speeds_vmm_granule = sp_vmm.granule_bytes;

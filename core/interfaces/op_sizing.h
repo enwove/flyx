@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 
 #include "flyx/backend_abi.h"
 #include "flyx/kv_storage.h"
@@ -497,6 +498,35 @@ inline uint64_t moe_stage_bytes(int rows, int hidden, int top_k, int inter, cons
   return std::max({bf16_view ? moe_bf16_stage_bytes(elems) : 0, moe_q8_stage_bytes(q8_elems), a4});
 }
 
+// The float32 rows a routed pair writes to the buffer its experts' gate|up GEMM and their down GEMM take in turn
+// (CUDA's RowBufs::moe_gu, MoeScratch::down_buf), the widest over a model's MoE blocks.
+struct MoePairWidths {
+  int out = 0;      // the experts' output: hidden, or a latent block's latent
+  int up = 0;       // the raw gate|up rows: gate and up, or gateless experts' up alone
+  int pass_up = 0;  // those of a prefill pass of more than FLYX_MAX_ROWS rows
+
+  // One MoE block's.  stages_up: every such pass of its gate|up GEMM writes the activations in 8 bits to the
+  // activations' buffer (CUDA's MoeRun::act8_pass), no raw row.
+  void take(int hidden, int latent, int inter, bool gateless, bool stages_up) {
+    const int cols = gateless ? inter : 2 * inter;
+    out = std::max(out, latent > 0 ? latent : hidden);
+    up = std::max(up, cols);
+    if (!stages_up) pass_up = std::max(pass_up, cols);
+  }
+};
+
+// The floats of that buffer for `rows` rows: the one size the models' manifests quote and the backend carves.  A round
+// writes raw gate|up rows at any width; a prefill pass counts them at up to FLYX_MAX_ROWS rows whatever pass_up is, as
+// a pass or a last slice so narrow stages none.
+inline uint64_t moe_pair_floats(int rows, int top_k, const MoePairWidths& w, bool prefill) {
+  if (rows <= 0 || top_k <= 0) return 0;
+  if (w.out <= 0 || w.up <= 0 || w.pass_up < 0 || w.pass_up > w.up)
+    throw std::logic_error("moe_pair_floats: the widths of no MoE block");
+  const uint64_t r = uint64_t(rows), narrow = uint64_t(std::min(rows, FLYX_MAX_ROWS));
+  const uint64_t up = prefill ? std::max(r * uint64_t(w.pass_up), narrow * uint64_t(w.up)) : r * uint64_t(w.up);
+  return uint64_t(top_k) * std::max(r * uint64_t(w.out), up);
+}
+
 // ---- Manifest workspace contracts (generic, head, & drafter context) ----------------------------
 
 // Model-level dimensions that size the shared generic/head/drafter-context workspaces.
@@ -535,6 +565,7 @@ struct GenericWorkspaceDims {
   int moe_experts = 0;
   int moe_topk = 0;
   int moe_inter = 0;
+  MoePairWidths moe_pair{};
   bool moe_lora = false;
   MoeStageFormats moe_stage{};
   // The GDN layers' most delta steps a token (a gated delta product's, 1: the gated delta net's),
@@ -578,11 +609,11 @@ struct GenericWorkspaceParts {
   uint64_t total() const { return prefix + moe_kept + h + (overlay ? std::max(moe_exec, slots) : moe_exec + slots); }
 };
 
-inline uint64_t generic_moe_exec_bytes(int rows, const GenericWorkspaceDims& d) {
+inline uint64_t generic_moe_exec_bytes(int rows, const GenericWorkspaceDims& d, bool prefill) {
   if (rows <= 0 || d.moe_experts <= 0) return 0;
   const uint64_t pairs = uint64_t(rows) * uint64_t(d.moe_topk), inter = uint64_t(d.moe_inter);
   const auto a = [](uint64_t bytes) { return align_up(bytes, kBufferAlignBytes); };
-  return a(pairs * std::max(2 * inter, uint64_t(d.hidden)) * sizeof(float)) +
+  return a(moe_pair_floats(rows, d.moe_topk, d.moe_pair, prefill) * sizeof(float)) +
          a(pairs * inter * sizeof(float)) + moe_pairs_and_tasks_bytes(rows, d.moe_topk, d.moe_experts) +
          a(moe_stage_bytes(rows, d.hidden, d.moe_topk, d.moe_inter, d.moe_stage));
 }
@@ -611,7 +642,7 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
                    a(pairs * sizeof(int32_t)) +
                    (d.moe_lora ? a(pairs * sizeof(int32_t)) : 0) + a(pairs * sizeof(float)) +
                    (d.moe_latent > 0 ? 2 * a(r * uint64_t(d.moe_latent) * sizeof(float)) : 0);
-    out.moe_exec = generic_moe_exec_bytes(rows, d);
+    out.moe_exec = generic_moe_exec_bytes(rows, d, prefill);
     out.overlay = overlay;
   }
 

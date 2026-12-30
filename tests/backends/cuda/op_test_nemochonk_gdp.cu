@@ -639,6 +639,43 @@ Vec spread_of(const GdnBufs& tok, int tokens) {
   return out;
 }
 
+// What gdp_conv_prep writes for gdp_chunk: the values and betas of the tokens' u rows, their keys in bf16, and a row a
+// token of q (bf16) and g.
+Vec chunk_rows(const GdnBufs& ps, int tokens, int u) {
+  const Vec all = down(ps.base, ps.floats());
+  const size_t n = size_t(u) * tokens, kd = size_t(ps.d.nk) * ps.d.dk, nv = size_t(ps.d.nv), vd = nv * ps.d.dv;
+  Vec out;
+  auto take = [&](size_t at, size_t count) { out.insert(out.end(), all.begin() + at, all.begin() + at + count); };
+  auto take16 = [&](size_t at, size_t count) {
+    const Vec x = down_bf16(reinterpret_cast<const bf16*>(ps.base + at), count);
+    out.insert(out.end(), x.begin(), x.end());
+  };
+  take(ps.o_v(), n * vd);
+  take16(ps.o_qn(), size_t(tokens) * kd);
+  take16(ps.o_kn(), n * kd);
+  take(ps.o_beta(), n * nv);
+  take(ps.o_g(), size_t(tokens) * nv);
+  return out;
+}
+
+// gdn_conv and gdn_prep's token set as those: q and the keys rounded to bf16.
+Vec chunk_rows_of(const GdnBufs& tok, int tokens) {
+  const Vec all = down(tok.base, tok.floats());
+  const size_t n = size_t(tok.d.updates) * tokens, kd = size_t(tok.d.nk) * tok.d.dk, nv = size_t(tok.d.nv);
+  Vec out;
+  auto take = [&](size_t at, size_t count, bool rounded) {
+    Vec x(all.begin() + at, all.begin() + at + count);
+    if (rounded) round_bf16(x);
+    out.insert(out.end(), x.begin(), x.end());
+  };
+  take(tok.o_v(), n * nv * tok.d.dv, false);
+  take(tok.o_qn(), size_t(tokens) * kd, true);
+  take(tok.o_kn(), n * kd, true);
+  take(tok.o_beta(), n * nv, false);
+  take(tok.o_g(), size_t(tokens) * nv, false);
+  return out;
+}
+
 // A token's output: the last of its u pseudo-rows' outputs ([u tokens][vd] on the device).
 Vec token_outputs(const float* out, int tokens, int u, int vd) {
   const Vec all = down(out, size_t(u) * tokens * vd);
@@ -648,13 +685,13 @@ Vec token_outputs(const float* out, int tokens, int u, int vd) {
   return o;
 }
 
-// A prefill pass of a gated delta product on gdn_chunk's pseudo-rows, `rows` tokens from position pos0 (a multiple of
-// 32, as the engine's passes start where it prefills in chunks).  gdp_spread lays gdn_conv and gdn_prep's token set
-// out as the pseudo-rows, and gdp_conv_prep writes their bits (and gdn_conv's window) from the in-projection's rows,
-// each from slots of its own; gdn_chunk over them from position u pos0 against the float64 recurrence (the chunked
-// GDN's tolerance), the same bits from either.  snap >= 0 (pos0 + snap a multiple of 32): the snapshot before token
-// snap (gdp_conv_prep's window, gdn_chunk's state) is the state there, and inside the pass the pass cut there gives one
-// pass's bits.  Dims gdn_chunk does not take (dk 64, or a GPU without the chunked prefill): the pseudo-rows alone.
+// A prefill pass of a gated delta product on gdn_chunk's pseudo-rows, `rows` tokens from position pos0.  gdp_spread lays
+// gdn_conv and gdn_prep's token set out as the pseudo-rows for gdn_chunk; gdp_conv_prep writes gdp_chunk's rows (their
+// bits, q and the keys in bf16, and gdn_conv's window) from the in-projection's, each from slots of its own; gdp_chunk
+// against the float64 recurrence (the chunked GDN's tolerance), and gdn_chunk's bits.  snap >= 0 (pos0 + snap a multiple
+// of 32): the snapshot before token snap (gdp_conv_prep's window, gdp_chunk's state) is the state there, and inside the
+// pass the pass cut there gives one pass's bits.  Dims gdn_chunk does not take (dk 64, or a GPU without the chunked
+// prefill): the rows alone.
 void gdp_prefill_case(GdnDims d, int rows, int pos0, int snap, bool steep, double tol) {
   const std::string tag = " (" + dims_tag(d) + ", " + std::to_string(rows) + " tokens from " + std::to_string(pos0) +
                           (snap >= 0 ? ", the snapshot before " + std::to_string(snap) : "") +
@@ -694,9 +731,9 @@ void gdp_prefill_case(GdnDims d, int rows, int pos0, int snap, bool steep, doubl
   // the fused way on slot 2, its window before token snap to slot 3
   gdp_conv_prep(g.proj, L.ld, b, a, L.ld, g.convw, g.W, ws, kSlotExplicit + 2, kSlotExplicit + 2, d, pf, g.alog, g.dtb,
                 P, rows, 0, snap_sel, snap);
-  const Vec spread = pseudo_rows(ps, rows, u);
-  expect("gdp_spread: the token set's values at their rows", spread, spread_of(tok, rows), 0);
-  expect("gdp_conv_prep: gdn_conv, gdn_prep and gdp_spread's bits", pseudo_rows(pf, rows, u), spread, 0);
+  expect("gdp_spread: the token set's values at their rows", pseudo_rows(ps, rows, u), spread_of(tok, rows), 0);
+  expect("gdp_conv_prep: gdn_conv and gdn_prep's bits, q and the keys rounded to bf16", chunk_rows(pf, rows, u),
+         chunk_rows_of(tok, rows), 0);
   const Vec Wd = down(g.W, 4 * ws);
   expect("gdp_conv_prep: gdn_conv's window bits", slot_of(Wd, 2, ws), slot_of(Wd, 1, ws), 0);
   expect("the window against float64", slot_of(Wd, 2, ws), win, 1e-6);
@@ -706,14 +743,14 @@ void gdp_prefill_case(GdnDims d, int rows, int pos0, int snap, bool steep, doubl
     std::printf("  (gdn_chunk does not take these dims%s: the pseudo-rows alone)\n",
                 gdn_chunk_device() ? "" : " on this GPU");
   } else {
-    float *o1 = dev<float>(size_t(u) * rows * vd), *o2 = dev<float>(size_t(u) * rows * vd);
+    float *o1 = dev<float>(size_t(u) * rows * vd), *o2 = dev<float>(size_t(rows) * vd);
     owned.insert(owned.end(), {o1, o2});
     check(gdn_chunk(g.S, ss, kSlotExplicit + 1, ps, P, u * pos0, o1, u * rows, 0),
           "gdn_chunk takes the spread pseudo-rows");
-    check(gdn_chunk(g.S, ss, kSlotExplicit + 2, pf, P, u * pos0, o2, u * rows, 0, snap_sel, snap >= 0 ? u * snap : -1),
-          "gdn_chunk takes gdp_conv_prep's pseudo-rows");
-    const Vec out = token_outputs(o2, rows, u, vd), Sd = down(g.S, 4 * ss);
-    expect("outputs (a token's last row) against float64", out, o, tol);
+    check(gdp_chunk(g.S, ss, kSlotExplicit + 2, pf, P, pos0, o2, rows, 0, snap_sel, snap),
+          "gdp_chunk takes gdp_conv_prep's rows");
+    const Vec out = down(o2, size_t(rows) * vd), Sd = down(g.S, 4 * ss);
+    expect("outputs against float64", out, o, tol);
     expect("state against float64", slot_of(Sd, 2, ss), S, tol);
     expect("fusion=0: the same output bits", token_outputs(o1, rows, u, vd), out, 0);
     expect("fusion=0: the same state bits", slot_of(Sd, 1, ss), slot_of(Sd, 2, ss), 0);
@@ -724,21 +761,21 @@ void gdp_prefill_case(GdnDims d, int rows, int pos0, int snap, bool steep, doubl
       GdnBufs pb = GdnBufs::pseudo(std::max(n2, gdn_chunk_rows()), d);
       pa.base = dev<float>(pa.floats());
       pb.base = dev<float>(pb.floats());
-      float *oa = dev<float>(size_t(u) * snap * vd), *ob = dev<float>(size_t(u) * n2 * vd);
+      float *oa = dev<float>(size_t(snap) * vd), *ob = dev<float>(size_t(n2) * vd);
       owned.insert(owned.end(), {pa.base, pb.base, oa, ob});
       const float* p2 = g.proj + size_t(snap) * L.ld;
       gdp_conv_prep(g.proj, L.ld, b, a, L.ld, g.convw, g.W, ws, kSlotExplicit + 0, kSlotExplicit + 0, d, pa, g.alog,
                     g.dtb, P, snap, 0);
-      const bool took = gdn_chunk(g.S, ss, kSlotExplicit + 0, pa, P, u * pos0, oa, u * snap, 0);
+      const bool took = gdp_chunk(g.S, ss, kSlotExplicit + 0, pa, P, pos0, oa, snap, 0);
       const Vec Sa = slot_of(down(g.S, 4 * ss), 0, ss), Wa = slot_of(down(g.W, 4 * ws), 0, ws);
       gdp_conv_prep(p2, L.ld, p2 + L.C + vd, p2 + L.C + vd + u * d.nv, L.ld, g.convw, g.W, ws, kSlotExplicit + 0,
                     kSlotExplicit + 0, d, pb, g.alog, g.dtb, P, n2, 0);
-      check(took && gdn_chunk(g.S, ss, kSlotExplicit + 0, pb, P, u * (pos0 + snap), ob, u * n2, 0),
-            "two passes: gdn_chunk takes them");
+      check(took && gdp_chunk(g.S, ss, kSlotExplicit + 0, pb, P, pos0 + snap, ob, n2, 0),
+            "two passes: gdp_chunk takes them");
       expect("the snapshot: the state bits of a pass ending there", slot_of(Sd, 3, ss), Sa, 0);
       expect("the snapshot: the window bits of a pass ending there", slot_of(Wd, 3, ws), Wa, 0);
-      Vec two = token_outputs(oa, snap, u, vd);
-      const Vec tail = token_outputs(ob, n2, u, vd);
+      Vec two = down(oa, size_t(snap) * vd);
+      const Vec tail = down(ob, size_t(n2) * vd);
       two.insert(two.end(), tail.begin(), tail.end());
       expect("two passes cut there: one pass's output bits", two, out, 0);
       expect("two passes cut there: one pass's state bits", slot_of(down(g.S, 4 * ss), 0, ss), slot_of(Sd, 2, ss), 0);
@@ -943,7 +980,9 @@ void test_gdp_prefill() {
   gdp_prefill_case(gdp_dims(4, 128, 64, 4, 0.f), 300, 0, 160, false, 1e-2);    // Nano's (no floor), a longer pass
   gdp_prefill_case(gdp_dims(2, 128, 64, 3, -1.f), 77, 32, 0, false, 1e-2);     // the generic conv; a snapshot at 0
   gdp_prefill_case(gdp_dims(4, 128, 64, 4, -20.f), 5, 32, -1, false, 1e-2);    // fewer tokens than a block's rows
-  gdp_prefill_case(gdp_dims(3, 64, 64, 4, -1.f), 40, 0, 32, false, 1e-2);      // dk 64: the pseudo-rows alone
+  gdp_prefill_case(gdp_dims(4, 128, 64, 4, -1.f), 100, 37, 27, false, 1e-2);   // a start inside a chunk
+  gdp_prefill_case(gdp_dims(96, 128, 64, 4, 0.f), 70, 0, 32, false, 1e-2);     // more scan blocks than a GPU's SMs
+  gdp_prefill_case(gdp_dims(3, 64, 64, 4, -1.f), 40, 0, 32, false, 1e-2);      // dk 64: the rows alone
 }
 
 // NemoChonk's ssm_a (A -2550 on every other head): a token's g near -2550 times softplus, which Flash floors at -20

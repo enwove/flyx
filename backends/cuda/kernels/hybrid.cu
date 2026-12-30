@@ -2,7 +2,8 @@
 // The hybrid cold experts' GPU side (weight-offload.md): a round's MoE layer hands some of its host-resident experts'
 // gate|up to the CPU through the sequence's mailbox (hybrid_publish), its own gate|up GEMMs leave those pairs out, and
 // before SiTU it takes the CPU's raw sums or, where they did not come in time, computes the same ones itself
-// (hybrid_wait, then the block type's hybrid finish in moe_blocks_impl.cuh).
+// (hybrid_wait, then the block type's hybrid finish in moe_blocks_impl.cuh).  Whole experts, gateless ones too: the CPU
+// answers with their down rows (hybrid_finish_down).
 #include "backends/cuda/kernels/launchers/moe.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "flyx/cold_split.h"
@@ -13,13 +14,12 @@
 
 namespace flyx::cuda {
 namespace {
-constexpr int kPublishThreads = 256;
 
 // One block.  The candidates are the round's host experts whose gate|up the CPU can read (cpu_ok), each by its first
-// pair; the CPU takes as many as HybridPublish says, those with the fewest rows (ties: first in the round), at most
-// kHybridMaxJobs, and none while the mailbox's last generation is unanswered.  Its pairs leave the GPU's ids (-1) and
-// copies (-1), and take places in `out` job after job, each job's pairs in round order.
-__global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublish a) {
+// pair.  Offer up to kHybridMaxJobs to the split policy, fewest rows first (ties: first in the round), and none
+// while the mailbox's last generation is unanswered.  The CPU's pairs leave the GPU's ids (-1)
+// and take places in `out` job after job, each job's pairs in round order.
+__global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPublish a) {
   __shared__ int s_slot[kHybridPublishPairs], s_first[kHybridPublishPairs], s_rows[kHybridPublishPairs];
   __shared__ int s_rank[kHybridPublishPairs], s_within[kHybridPublishPairs];
   __shared__ int s_take, s_job_rows[kHybridMaxJobs], s_offset[kHybridMaxJobs + 1];
@@ -46,9 +46,8 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
   };
   const int n = __syncthreads_count(t < M && candidate(t));
   if (t == 0) {
-    // Host memory only where the table hands the CPU some, so a visit the table keeps on the GPU crosses the link
-    // not at all (the whole share, 255: the table's take, at most the candidates).
-    int take = hybrid_effective_take(n, a.take, 255);
+    // Read the host ticket only if the visit has work for the CPU.
+    int take = min(n, kHybridMaxJobs);
     if (take > 0 && (a.box->ticket & ~kHybridRefused) != a.visit->gen) take = 0;
     s_take = take;
   }
@@ -85,8 +84,7 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
   HybridMailbox* box = a.box;
   for (int p = t; p < M; p += blockDim.x) {
     const int job = s_rank[s_first[p]];
-    a.ids_out[p] = job >= 0 ? -1 : a.ids[p];
-    if (a.copies_out) a.copies_out[p] = job >= 0 ? -1 : a.copies[p];
+    a.ids_out[p] = job >= 0 ? -1 : s_slot[p];
     if (job < 0) continue;
     const int q = s_offset[job] + s_within[p];
     a.visit->pair[q] = p;
@@ -179,6 +177,10 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     }
   }
   if (t == 0) {
+    // The CPU can still be reading these host places after a timeout. A later visit of
+    // this layer (even by another sequence) must not recycle them until the CPU replies.
+    box->cache_busy = a.cache_busy;
+    if (a.cache_busy) *a.cache_busy = 1;
     box->dtype = a.dtype;
     box->up_dtype = a.up_dtype;
     box->K = a.K;
@@ -191,6 +193,8 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     box->I = a.I;
     box->situ_beta = a.situ_beta;
     box->situ_linear_beta = a.situ_linear_beta;
+    box->gateless = a.gateless;
+    box->act_limit = a.act_limit;
   }
   __threadfence_system();  // every thread's writes reach the host before the doorbell
   __syncthreads();
@@ -198,6 +202,7 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     const uint32_t gen = hybrid_next_gen(a.visit->gen);
     a.visit->gen = gen;
     a.visit->count = s_offset[take];
+    a.visit->cache_jobs = a.cache_busy ? take : 0;
     a.visit->late = 0;
     box->doorbell = gen;
     __threadfence_system();
@@ -212,15 +217,12 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
   unsigned long long waited = 0;
   for (bool first = true;; first = false) {
     const uint32_t ticket = box->ticket;
+    if (!first) waited = global_ns() - t0;
     if (ticket == gen) {
       late = 0;
-      if (!first) waited = global_ns() - t0;
       break;
     }
-    if (ticket == (gen | kHybridRefused) || global_ns() - t0 > wait_ns) {
-      waited = kHybridWaitedLate;  // whatever the wait's bound: the CPU's take was too much
-      break;
-    }
+    if (ticket == (gen | kHybridRefused) || global_ns() - t0 > wait_ns) break;
 #if __CUDA_ARCH__ >= 700
     __nanosleep(256);
 #endif
@@ -228,10 +230,12 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
   visit->late = late;
   ++visit->handed;
   visit->landed_late += late;
-  // For the CPU's online take: this generation's wait, read as the next visit starts (its doorbell comes after).
-  box->waited_ns = uint32_t(waited > 0xffffffffull ? 0xffffffffull : waited);
-  __threadfence_system();
-  box->waited_gen = gen;
+  if (visit->cache_jobs) {
+    ++visit->cache.visits;
+    visit->cache.experts += visit->cache_jobs;
+    visit->cache.late_experts += late ? visit->cache_jobs : 0;
+    visit->cache.waited_ns += waited;
+  }
 }
 }  // namespace
 
@@ -244,11 +248,13 @@ void hybrid_publish(const HybridPublish& a, cudaStream_t st) {
       (a.up_dtype && (up_align <= 0 || a.K % up_align || a.N % 2 != 0 ||
                       !cold_hybrid_same_inputs(a.dtype, a.up_dtype))) ||
       (a.down_dtype &&
-       (!cold_hybrid_whole_pair(a.dtype, a.down_dtype) || a.I <= 0 || 2 * a.I != a.N || down_align <= 0 ||
-        a.I % down_align || a.I > kColdSplitMaxK || a.down_N <= 0 || a.down_N > int(a.box_N))) ||
+       (!cold_hybrid_whole_pair(a.dtype, a.down_dtype) || a.I <= 0 || a.I > kColdSplitMaxK ||
+        (a.gateless ? 1 : 2) * a.I != a.N || down_align <= 0 || a.I % down_align || a.down_N <= 0 ||
+        a.down_N > int(a.box_N))) ||
+      (a.gateless && !cold_hybrid_gateless(a.dtype, a.up_dtype, a.down_dtype, a.act_limit)) ||
       (cold_split_f32_input(a.dtype) && !a.xf))
     throw std::logic_error("hybrid_publish: a round the mailbox does not take");
-  k_hybrid_publish<<<1, kPublishThreads, 0, st>>>(a);
+  k_hybrid_publish<<<1, kHybridPublishPairs, 0, st>>>(a);
 }
 
 void hybrid_wait(HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st) {

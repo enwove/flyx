@@ -166,16 +166,18 @@ bool solved_pass_shape(const plan::UnifiedPlan& p, const interfaces::ManifestReq
   return r.phase == mr.phase && r.order == mr.order && pass == mr.pass_rows && sub == mr.sub_rows;
 }
 
-// What projection reads of the plan beyond layout_hash: a pass narrowed from a solve keeps the solve's layout_hash,
-// walk plan and manifest and changes only its shape.  The explicit origin is part of it: a manual plan and an
-// automatic twin with identical content project differently (moves_off completion), so the compile cache must
-// never serve one's bound walk for the other.
+// What projection reads of the plan beyond layout_hash and the bound manifest's request (CompileKey holds both).  The
+// request's shape is read only for a plan without a manifest, recognized by its hash over that shape: a plan with one
+// serves a prompt's first pass (under the whole prompt's shape) and the passes after it alike.  The explicit origin is
+// part of it: a manual plan and an automatic twin with identical content project differently (moves_off completion), so
+// the compile cache must never serve one's bound walk for the other.
 uint64_t source_signature(const plan::UnifiedPlan& p, const plan::HandPlanShape& shape) {
   uint64_t h = mix(0x51ed27cbe1f00d5ull, p.walk_plan.keep.size());
   h = mix(h, uint64_t(p.manual_origin ? 1 : 0));
-  h = mix(h, uint64_t(uint32_t(shape.rows)) | (uint64_t(uint32_t(shape.pass_rows)) << 32));
-  h = mix(h, uint64_t(uint32_t(shape.sub_rows)) | (uint64_t(shape.order) << 32));
-  if (p.manifest) {
+  if (!p.manifest) {
+    h = mix(h, uint64_t(uint32_t(shape.rows)) | (uint64_t(uint32_t(shape.pass_rows)) << 32));
+    h = mix(h, uint64_t(uint32_t(shape.sub_rows)) | (uint64_t(shape.order) << 32));
+  } else {
     const interfaces::ManifestRequest& r = p.manifest_req;
     h = mix(h, 1 + p.manifest->objects.size());
     h = mix(h, uint64_t(uint32_t(r.rows)) | (uint64_t(uint32_t(r.pass_rows)) << 32));
@@ -701,12 +703,12 @@ void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_p
   st->decode_pool = decode_pool_;
 }
 
-bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
-                                      const plan::WalkResult& peaks, PreparedExecution* out,
-                                      uint64_t* out_device_budget,
+bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::WalkResult& peaks,
+                                      PreparedExecution* out, uint64_t* out_device_budget,
                                       const std::optional<plan::PrefillBudgets>* prefetched) {
   // No live budgets supplied (a mock, or a backend without memory facts): unchecked, and budget_checked says so.
   if (!req.budget_for_shape && !prefetched) return true;
+  const auto& shape = req.shape();
   const std::optional<plan::PrefillBudgets> queried = prefetched ? std::nullopt : req.budget_for_shape(shape);
   const std::optional<plan::PrefillBudgets>& b = prefetched ? *prefetched : queried;
   if (!b) {
@@ -833,10 +835,7 @@ PreparedExecution PlanAllocator::prepare_on(const AllocateRequest& req,
   // pass). A decode round's never are: the steady fast path makes no query.
   uint64_t matched_layout_hash = 0;
   if (matches_active(ckey, limit, &matched_layout_hash)) {
-    if (active_recheck_ &&
-        !check_live_budget(req, req.shape(), active_peaks_, &out, nullptr,
-                           prefetched))
-      return out;
+    if (active_recheck_ && !check_live_budget(req, active_peaks_, &out, nullptr, prefetched)) return out;
     ++fast_path_skips_;
     out.ok = true;
     out.already_active = true;
@@ -879,9 +878,7 @@ PreparedExecution PlanAllocator::prepare_on(const AllocateRequest& req,
   // Check the walk about to be bound against this pass's live budgets (they move with other sessions), whoever chose
   // it: a cached, reused, projected or re-tiered walk alike, and the planner's own too (its verdict excuses nothing).
   uint64_t live_device_budget = 0;
-  if (entry->recheck_peaks &&
-      !check_live_budget(req, entry->pass_shape, entry->peaks, &out, &live_device_budget,
-                         prefetched)) {
+  if (entry->recheck_peaks && !check_live_budget(req, entry->peaks, &out, &live_device_budget, prefetched)) {
     return out;
   }
 
@@ -1290,14 +1287,6 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
   // the pool never grows past it.
   const uint64_t hard_ceil = limit ? packed + (spare / gran) * gran
                                    : std::max(round_up(prev_end), room ? round_up(packed + room) : packed);
-  // A shared bind maps the K/V of every pass of its width at once: it is taken only where that K/V fits beside the
-  // pool the decode left, so that no slot moves for it.  Where the pool fills the card, the passes grow their K/V one
-  // by one and the pool gives way as they go.
-  if (shared && limit && hard_ceil < round_up(prev_end)) {
-    out.failure = PrepareFailure::rejected;
-    out.error = "PlanAllocator::prepare: the prompt's K/V does not fit beside the pool: no shared bind";
-    return Compile::refused;
-  }
   uint64_t soft_ceil = std::clamp(round_up(prev_end), packed, hard_ceil);
   if (p.phase == 1) {
     // Holes and tail first within soft_ceil, then within hard_ceil, before any slot that stays is moved; the ring
@@ -1412,7 +1401,6 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
   compiled.retiered = proj.retiered;
   compiled.source = proj.source;
   compiled.missing = proj.missing;
-  compiled.pass_shape = req.shape();
   // A walk plan or shape the planner did not hash is named by its own layout.
   compiled.layout_hash =
       planners_layout ? p.layout_hash

@@ -75,7 +75,8 @@ void expect_device_bits(const std::string& what, const float* got, const float* 
 }
 
 // gemm() (regions/linear.cpp) on a FLYX_ACT_F32 weight (Lin::f32_inputs) of w's values: linear_f32 in rounds and in
-// passes of up to 16 rows, linear_f32_pass in longer passes, both on the float32 rows as they are.
+// passes of up to 16 rows, in longer passes router_f32_pass where it takes the weight, else linear_f32_pass, all held
+// to the float32 rows as they are.
 void act_f32_linear(const float* x, RoundWeight w, int N, int K, float* y, int rows) {
   Lin lin;
   lin.round = w;
@@ -86,11 +87,11 @@ void act_f32_linear(const float* x, RoundWeight w, int N, int K, float* y, int r
 }  // namespace
 
 // gemm()'s FLYX_ACT_F32 branch on NemoChonk's router (512 outputs over 3,072) against ops::linear in float64 on the
-// float32 rows as they are, in passes of 1, 16, 17, 128, 300, 4,096 and 4,100 rows (linear_f32_pass's blocks of 2, 4
-// and 8 rows, and float32 weights' 32 past 4,096): R, a row alone the bits it has among 16 (linear_f32); K, a row the
-// bits it has in the pass of 4,096 in every longer or shorter pass, from row 0 and from rows off a block's
-// (linear_f32_pass); an F32 weight whose values are off bf16 (RoundWeight::f32, as bind holds it) and a BF16 one (its
-// 16 bits, RoundWeight::b16: the bits of the same values in 32).
+// float32 rows as they are, in passes of 1, 16, 17, 128, 300, 4,096 and 4,100 rows: R, a row alone the bits it has
+// among 16 (linear_f32); K, a row the bits it has in the pass of 4,096 in every longer or shorter pass, from row 0 and
+// from rows off a block's; an F32 weight whose values are off bf16 (RoundWeight::f32, as bind holds it:
+// linear_f32_pass) and a BF16 one (its 16 bits, RoundWeight::b16: router_f32_pass; up to 16 rows the bits of the same
+// values in 32).
 void test_linear_f32_act() {
   std::printf("linear_f32_act\n");
   constexpr int N = 512, K = 3072, kRows = 4100, kPass = 4096;
@@ -155,15 +156,14 @@ void test_linear_f32_act() {
                              std::to_string(p.from + p.rows) + " as a pass of their own",
                          y, pass + size_t(p.from) * N, size_t(std::min(p.rows, kPass - p.from)) * N);
     }
-    if (b16) {  // the 16 bits against the same values in 32, linear_f32 and linear_f32_pass (blocks of 8 and 32)
-      for (const int rows : {FLYX_MAX_ROWS, kPass, kRows}) {
-        act_f32_linear(dx, RoundWeight{d32}, N, K, y, rows);
-        float* y16 = dev<float>(size_t(rows) * N);
-        act_f32_linear(dx, rw, N, K, y16, rows);
-        expect_device_bits("linear_f32_act BF16 rows " + std::to_string(rows) + ": 16 bits = 32", y16, y,
-                           size_t(rows) * N);
-        cudaFree(y16);
-      }
+    if (b16) {  // the 16 bits against the same values in 32 (linear_f32); a longer pass router_f32_pass's bits
+      act_f32_linear(dx, RoundWeight{d32}, N, K, y, FLYX_MAX_ROWS);
+      act_f32_linear(dx, rw, N, K, pass, FLYX_MAX_ROWS);
+      expect_device_bits("linear_f32_act BF16: 16 bits = 32", pass, y, size_t(FLYX_MAX_ROWS) * N);
+      act_f32_linear(dx, rw, N, K, y, FLYX_MAX_ROWS + 1);
+      router_f32_pass(dx, K, rw, N, K, pass, N, FLYX_MAX_ROWS + 1, TL);
+      expect_device_bits("linear_f32_act BF16: a pass's router on tensor cores", y, pass,
+                         size_t(FLYX_MAX_ROWS + 1) * N);
     }
     cudaFree(d32);
     if (d16) cudaFree(d16);
@@ -172,6 +172,89 @@ void test_linear_f32_act() {
   cudaFree(y);
   cudaFree(pass);
   cudaFree(row);
+}
+
+// router_f32_pass (a pass's router of more than 128 outputs, bf16-valued weights, on tensor cores) against ops::linear
+// in float64 on its inputs' two bf16 parts, and on the float32 rows as they are at the same tolerance: outputs and rows
+// that end inside a block and a warp, one stage of K, rows apart in memory, inputs of magnitudes 2^-20 to 2^20 in a
+// row; K, a row the same bits in passes of other lengths and starts, which take blocks of both shapes (257 outputs:
+// 2,100 rows fill 198 blocks of 32 x 128, more than a GPU's SMs); nothing written past a row's outputs or the pass's
+// rows; what it does not take.
+void test_router_f32_pass() {
+  std::printf("router_f32_pass\n");
+  struct Shape {
+    int N, K, R;
+  };
+  for (const Shape sh : {Shape{129, 32, 200}, Shape{257, 96, 2100}, Shape{384, 2880, 150}, Shape{512, 3072, 129}}) {
+    const int N = sh.N, K = sh.K, R = sh.R, ldx = K + 4, ldy = N + 3;
+    seed("router_f32_pass", N, K, R);
+    const std::string at = "router_f32_pass " + std::to_string(N) + "x" + std::to_string(K);
+    std::vector<float> x = randf(size_t(R) * ldx, 1.0);
+    for (size_t i = 0; i < x.size(); ++i)
+      if (i / size_t(ldx) % 2) x[i] = std::ldexp(x[i], int(i * 7 % 41) - 20);
+    Vec exact(size_t(R) * K);
+    for (int r = 0; r < R; ++r)
+      std::copy_n(x.begin() + ptrdiff_t(r) * ldx, K, exact.begin() + ptrdiff_t(r) * K);
+    Vec parts(exact.size());
+    for (size_t i = 0; i < exact.size(); ++i) {
+      const double high = from_bf16(to_bf16(exact[i]));
+      parts[i] = high + from_bf16(to_bf16(exact[i] - high));
+    }
+    Vec w = randv(size_t(N) * K, 0.02);
+    round_bf16(w);
+    const std::vector<float> w32 = as_f32(w);
+    const flyx_tensor_view view = view_f32(w32, N, K);
+    Vec want_parts(size_t(R) * N), want_exact(want_parts.size());
+    ops::linear(parts.data(), R, K, &view, N, want_parts.data());
+    ops::linear(exact.data(), R, K, &view, N, want_exact.data());
+    float* dx = up_f(x);
+    const RoundWeight rw{nullptr, up_bf16(w)};
+    const size_t held = size_t(R + 32) * ldy;  // a block's rows past the longest pass
+    float* y = dev<float>(held);
+    expect_true(at + " taken", router_f32_pass_takes(dx, ldx, rw, N, K));
+    auto rows_of = [&](int from, int rows) {
+      CK(cudaMemset(y, 0xFF, held * sizeof(float)));  // NaNs
+      router_f32_pass(dx + size_t(from) * ldx, ldx, rw, N, K, y, ldy, rows, TL);
+      const Vec padded = down(y, held);
+      Vec out;
+      bool kept = true;
+      for (size_t i = 0; i < held; ++i) {
+        if (i / size_t(ldy) < size_t(rows) && i % size_t(ldy) < size_t(N)) out.push_back(padded[i]);
+        else kept = kept && std::isnan(padded[i]);
+      }
+      expect_true(at + ": " + std::to_string(rows) + " rows from " + std::to_string(from) +
+                      " write nothing past their outputs",
+                  kept);
+      return out;
+    };
+    const Vec all = rows_of(0, R);
+    for (const int parity : {0, 1}) {  // rows of one magnitude, and of many: each held to its own scale
+      auto alternate = [&](const Vec& v) {
+        Vec out;
+        for (int r = parity; r < R; r += 2)
+          out.insert(out.end(), v.begin() + ptrdiff_t(r) * N, v.begin() + ptrdiff_t(r + 1) * N);
+        return out;
+      };
+      const std::string inputs = at + (parity ? ", inputs of many magnitudes" : "");
+      expect(inputs, alternate(all), alternate(want_parts), 2e-5);
+      expect(inputs + ", on the float32 rows", alternate(all), alternate(want_exact), 2e-5);
+    }
+    struct Part {
+      int from, rows;
+    };
+    for (const Part p : {Part{0, 1}, Part{0, 17}, Part{5, 64}, Part{1, 128}, Part{R - 23, 23}, Part{3, R - 3}})
+      expect_bits(at + ": rows " + std::to_string(p.from) + ".." + std::to_string(p.from + p.rows) +
+                      " as a pass of their own",
+                  rows_of(p.from, p.rows),
+                  Vec(all.begin() + ptrdiff_t(p.from) * N, all.begin() + ptrdiff_t(p.from + p.rows) * N));
+    expect_true(at + ": 128 outputs, K off 32, rows off 16 bytes and float32 weights refused",
+                !router_f32_pass_takes(dx, ldx, rw, 128, K) && !router_f32_pass_takes(dx, ldx, rw, N, K - 8) &&
+                    !router_f32_pass_takes(dx + 1, ldx, rw, N, K) &&
+                    !router_f32_pass_takes(dx, ldx, RoundWeight{dx}, N, K));
+    cudaFree(dx);
+    cudaFree(const_cast<bf16*>(rw.b16));
+    cudaFree(y);
+  }
 }
 
 // moe_route with bias_on_logits (router_bias_on_logits, NemoChonk's Flash): the selection by the logit plus
@@ -991,6 +1074,102 @@ struct ExpertRun {
   Vec u, a, y;
 };
 
+// A pass of RELU2 MXFP4 experts with MXFP8 inputs (MoeScratch::mxfp8_passes, moe_mxfp4_mxfp8_pass by the blocks'
+// scales): `rows` rows of E experts [I][H] and [H][I], tasks of `tile` rows (moe_mxfp4_mxfp8_pass_rows).  Against
+// float64 on rows rounded by ops::round_mxfp8; the bits of passes of 17 rows (and a last one of up to 33) over the same
+// rows; up staging relu2 itself (act8) the down rows' bits staged from the float32 ones; and through the tables of
+// groups in device and in mapped host memory the resident experts' bits.
+void relu2_mxfp8_pass_case(int E, int top_k, int H, int I, int rows, int tile) {
+  constexpr int G = 2;
+  const int mx = FLYX_DT_GGML_MXFP4, M = rows * top_k;
+  seed("relu2_mxfp8_pass", E, top_k, H, I, rows);
+  const std::string tag = " (E " + std::to_string(E) + " top " + std::to_string(top_k) + ", H " + std::to_string(H) +
+                          ", I " + std::to_string(I) + ", rows " + std::to_string(rows) + ")";
+  expect_true("RELU2 experts with MXFP8 inputs: tasks of " + std::to_string(tile) + " rows" + tag,
+              moe_mxfp4_mxfp8_pass_rows(M, E) == tile);
+  const ExpertSet wu = expert_set(mx, E, I, H), wd = expert_set(mx, E, H, I);
+  const MoeAct act{FLYX_MOE_RELU2, 0.f, kLimit, nullptr};
+  Vec x = randv(size_t(rows) * H, pow2_near(2 * kLimit / (std::sqrt(double(H)) * rms_of(wu.f64))));
+  for (double& v : x) v = double(float(v));
+  std::vector<int> eidx;
+  Vec ew;
+  route_rows(rows, E, top_k, &eidx, &ew);
+  float *d_x = up(x), *d_ew = up(ew);
+  int* d_eidx = up_i(eidx);
+  MoeScratch msc = moe_scratch(rows, top_k, E, H, I);
+  msc.mxfp4_passes = msc.mxfp8_passes = true;
+  float *raw = poisoned(size_t(M) * I), *av = poisoned(size_t(M) * I), *y = poisoned(size_t(rows) * H);
+  float* nan_act = poisoned(size_t(M) * I);
+  // the pass of rows r0 .. r0 + R, up's float32 rows read by the activation and the down GEMM's own staging
+  auto pass = [&](int r0, int R) {
+    const int* ids = d_eidx + size_t(r0) * top_k;
+    float *u = raw + size_t(r0) * top_k * I, *a = av + size_t(r0) * top_k * I;
+    const int g = moe_gate_up(d_x + size_t(r0) * H, H, wu.w, ids, R, top_k, I, H, act, false, u, I, &msc, TL);
+    moe_act_rows(u, I, I, act, ids, a, I, R * top_k, 0);
+    moe_down(a, I, wd.w, ids, d_ew + size_t(r0) * top_k, R, top_k, H, I, y + size_t(r0) * H, H, false, &msc, TL,
+             nullptr, g);
+  };
+  auto result = [&] {
+    const ExpertRun r{down(raw, size_t(M) * I), down(av, size_t(M) * I), down(y, size_t(rows) * H)};
+    poison(raw, size_t(M) * I);
+    poison(av, size_t(M) * I);
+    poison(y, size_t(rows) * H);
+    return r;
+  };
+  pass(0, rows);
+  const ExpertRun run = result();
+  Vec want_u(size_t(M) * I), want_y(size_t(rows) * H, 0.0), yo(static_cast<size_t>(H));
+  for (int p = 0; p < M; ++p) {
+    const int e = eidx[size_t(p)], r = p / top_k;
+    Vec xr = slice(x, size_t(r) * H, H), ar = slice(run.a, size_t(p) * I, I);
+    ops::round_mxfp8(xr.data(), H);
+    ops::linear_expert_f64(xr.data(), H, wu.f64.data(), e, I, &want_u[size_t(p) * I]);
+    ops::round_mxfp8(ar.data(), I);
+    ops::linear_expert_f64(ar.data(), I, wd.f64.data(), e, H, yo.data());
+    for (int c = 0; c < H; ++c) want_y[size_t(r) * H + c] += ew[size_t(p)] * yo[size_t(c)];
+  }
+  expect("RELU2 experts with MXFP8 inputs: up" + tag, run.u, want_u, 5e-5);
+  expect("RELU2 experts with MXFP8 inputs: output" + tag, run.y, want_y, 5e-5);
+  expect_regimes("RELU2 experts with MXFP8 inputs: up values" + tag, run.u);
+
+  for (int r0 = 0; r0 < rows;) {
+    const int R = rows - r0 < 34 ? rows - r0 : 17;
+    pass(r0, R);
+    r0 += R;
+  }
+  const ExpertRun narrow = result();
+  expect_bits("RELU2 experts with MXFP8 inputs: up = passes of 17 rows" + tag, run.u, narrow.u);
+  expect_bits("RELU2 experts with MXFP8 inputs: output = passes of 17 rows" + tag, run.y, narrow.y);
+
+  // up staging relu2, resident and through the tables
+  const PagedExperts pg = paged_experts(wu, wd, G, E / G / 2);
+  const ExpertGroupTable up_gt = pg.up_table(), dn_gt = pg.down_table();
+  auto* act8 = reinterpret_cast<uint8_t*>(av);
+  for (const bool paged : {false, true}) {
+    const std::string rt = (paged ? ", paged groups" : "") + tag;
+    const int g = moe_bank_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, true, nullptr, I, &msc, TL, false,
+                                   nullptr, BankRange{}, act8, nullptr, paged ? &up_gt : nullptr);
+    moe_bank_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g,
+                  {BankRange{}, false}, nullptr, false, paged ? &dn_gt : nullptr, act8);
+    expect_bits("RELU2 experts with MXFP8 inputs: up staging relu2 into the down GEMM" + rt,
+                down(y, size_t(rows) * H), run.y);
+    poison(y, size_t(rows) * H);
+    if (!paged) continue;
+    moe_bank_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL, false, nullptr,
+                     BankRange{}, nullptr, nullptr, &up_gt);
+    expect_bits("RELU2 experts with MXFP8 inputs: up" + rt, down(raw, size_t(M) * I), run.u);
+  }
+  expect_true("RELU2 experts with MXFP8 inputs: int8 rows staged for the down GEMM refused" + tag, refused([&] {
+                moe_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, 0, nullptr,
+                         nullptr, NextNorm{}, true);
+              }));
+  free_paged(pg);
+  free_all({d_x, d_ew, d_eidx, raw, av, y, nan_act});
+  free_scratch(msc);
+  free_mat(wu.w, false);
+  free_mat(wd.w, false);
+}
+
 // RELU2 experts of one shape on every GPU path moe_layer takes for them (test_relu2_experts): up [E][I][H] of up_dtype
 // and down [E][H][I] of dn_dtype in 8 bits, H the experts' width (the latent's, or the hidden's).
 void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
@@ -1039,16 +1218,20 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
   for (const int rows : {1, 4, 8, 16, kRows}) res[size_t(rows)] = unified(wu.w, wd.w, rows, 0);
 
   // float64, each GEMM on the 8-bit rows it takes of its input
-  auto against_f64 = [&](const ExpertRun& run, int rows, const std::string& how) {
+  auto against_f64 = [&](const ExpertRun& run, int rows, const std::string& how, bool mxfp8 = false) {
+    const auto round_row = [&](double* row, int K) {
+      if (mxfp8) ops::round_mxfp8(row, K);
+      else round_q8_row(row, K);
+    };
     const int M = rows * top_k;
     Vec want_u(size_t(M) * I), want_a(size_t(M) * I), want_y(size_t(rows) * H, 0.0), yo(static_cast<size_t>(H));
     for (int p = 0; p < M; ++p) {
       const int e = eidx[size_t(p)], r = p / top_k;
       Vec xr = slice(x, size_t(r) * H, H), ar = slice(run.a, size_t(p) * I, I);
-      round_q8_row(xr.data(), H);
+      round_row(xr.data(), H);
       ops::linear_expert_f64(xr.data(), H, wu.f64.data(), e, I, &want_u[size_t(p) * I]);
       for (int i = 0; i < I; ++i) want_a[size_t(p) * I + i] = ops::relu2(run.u[size_t(p) * I + i], kLimit);
-      round_q8_row(ar.data(), I);
+      round_row(ar.data(), I);
       ops::linear_expert_f64(ar.data(), I, wd.f64.data(), e, H, yo.data());
       for (int c = 0; c < H; ++c) want_y[size_t(r) * H + c] += ew[size_t(p)] * yo[size_t(c)];
     }
@@ -1099,6 +1282,24 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     }
     msc.mxfp4_passes = false;
   }
+  // the pass of 40 with MXFP8 inputs (MoeScratch::mxfp8_passes) against float64
+  ExpertRun mxfp8_run;
+  const bool mxfp8_kernel = up_dtype == FLYX_DT_GGML_MXFP4 && pass_kernel && moe_mxfp4_mxfp8_supported();
+  if (mxfp8_kernel) {
+    msc.mxfp4_passes = msc.mxfp8_passes = true;
+    mxfp8_run = unified(wu.w, wd.w, kRows, 0);
+    against_f64(mxfp8_run, kRows, " with MXFP8 inputs", true);
+    msc.mxfp4_passes = msc.mxfp8_passes = false;
+  }
+  // the kernels a pass of kRows runs on, with the resident experts' results
+  struct PassKernel {
+    const char* name;
+    bool mxfp4, mxfp8;
+    const ExpertRun* resident;
+  };
+  std::vector<PassKernel> pass_kernels = {{"", false, false, &res[kRows]}};
+  if (pass_kernel) pass_kernels.push_back({", the 8-bit pass kernel", true, false, &res[kRows]});
+  if (mxfp8_kernel) pass_kernels.push_back({", the MXFP8 pass kernel", true, true, &mxfp8_run});
   {  // moe_act_rows = relu2; R: the first rows of 16 and a row alone, the bits they have among 16
     const int M = 16 * top_k;
     float* du = up(res[16].u);
@@ -1206,10 +1407,11 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
                 res[size_t(rows)].y);
   }
   // a pass: the group tables where moe_grouped_blocks_takes (MXFP4 too) (GroupedMoe::blocks), else a bank a group; on
-  // the prompt MMQ kernels, then MXFP4 blocks on the 8-bit pass kernel
-  for (const bool q8_pass : {false, true}) {
-    if (q8_pass && !pass_kernel) continue;
-    msc.mxfp4_passes = q8_pass;
+  // the prompt MMQ kernels, then MXFP4 blocks on the 8-bit and the MXFP8 pass kernels
+  for (const PassKernel& k : pass_kernels) {
+    msc.mxfp4_passes = k.mxfp4;
+    msc.mxfp8_passes = k.mxfp8;
+    const ExpertRun& want = *k.resident;
     const int rows = kRows, M = rows * top_k;
     poison_all();
     int grouped = 0;
@@ -1233,12 +1435,12 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
       moe_sum_slots(msc.down_buf, d_ew, rows, top_k, H, y, false, 0, true, msc.down16, d_eidx, nullptr);
     }
     const ExpertRun p = result(rows);
-    const std::string rt = tag + " rows " + std::to_string(rows) + (q8_pass ? ", the 8-bit pass kernel" : "") +
+    const std::string rt = tag + " rows " + std::to_string(rows) + k.name +
                            (up_table ? ", up's tables" : ", up a bank a group") +
                            (dn_table ? ", down's tables" : ", down a bank a group");
-    expect_bits("RELU2 experts in paged groups, a pass: up = resident" + rt, p.u, res[size_t(rows)].u);
-    expect_bits("RELU2 experts in paged groups, a pass: output = resident" + rt, p.y, res[size_t(rows)].y);
-    if (q8_pass && up_table && dn_table && moe_mxfp4_act8_staged(wu.w, rows, TL, &msc)) {
+    expect_bits("RELU2 experts in paged groups, a pass: up = resident" + rt, p.u, want.u);
+    expect_bits("RELU2 experts in paged groups, a pass: output = resident" + rt, p.y, want.y);
+    if (k.mxfp4 && up_table && dn_table && moe_mxfp4_act8_staged(wu.w, rows, TL, &msc)) {
       poison_all();
       auto* act8 = reinterpret_cast<uint8_t*>(av);
       grouped = moe_bank_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, true, nullptr, I, &msc, TL, false,
@@ -1246,10 +1448,10 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
       moe_bank_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, grouped,
                     {BankRange{}, false}, nullptr, false, &dn_gt, act8);
       expect_bits("RELU2 experts in paged groups, a pass, up staging relu2: output = resident" + rt,
-                  down(y, size_t(rows) * H), res[size_t(rows)].y);
+                  down(y, size_t(rows) * H), want.y);
     }
-    msc.mxfp4_passes = false;
   }
+  msc.mxfp4_passes = msc.mxfp8_passes = false;
   {  // a pass gathered (paged_pass_gather.h): the cold experts it routes to copied in waves of every one, 3 and 1; then
      // half of them alone, the layer having fewer on the device than its layout left there
     const int rows = kRows, M = rows * top_k, dev_experts = kDevGroups * G;
@@ -1286,16 +1488,16 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
                                                            pass_gather_half_bytes(l.layer.down_planes, false, slots));
     };
     const int all_cold = l.cold_experts, half_cold = std::max(1, int(cold.size()) / 2);
-    for (const bool q8_pass : {false, true}) {
-      if (q8_pass && !pass_kernel) continue;
-      msc.mxfp4_passes = q8_pass;
+    for (const PassKernel& k : pass_kernels) {
+      msc.mxfp4_passes = k.mxfp4;
+      msc.mxfp8_passes = k.mxfp8;
+      const ExpertRun& want = *k.resident;
       for (const auto [known, slots] : {std::pair{all_cold, all_cold}, {all_cold, 3}, {all_cold, 1}, {half_cold, 1}}) {
         l.cold_experts = known;
         r.ring_bytes = ring_for(slots);
         r.ring = dev<uint8_t>(r.ring_bytes);
-        const std::string rt = tag + " rows " + std::to_string(rows) +
-                               (q8_pass ? ", the 8-bit pass kernel" : "") + ", waves of " + std::to_string(slots) +
-                               (known < all_cold ? ", half of the experts" : "");
+        const std::string rt = tag + " rows " + std::to_string(rows) + k.name + ", waves of " +
+                               std::to_string(slots) + (known < all_cold ? ", half of the experts" : "");
         const char* why = paged_pass_gather_refusal(l, r);
         expect_true("RELU2 experts in paged groups, a pass gathered: taken" + rt +
                         (why ? std::string(" (") + why + ")" : ""),
@@ -1306,11 +1508,19 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
           poison_all();
           run_paged_pass_gather(l, r);
           const ExpertRun p = result(rows);
-          expect_bits("RELU2 experts in paged groups, a pass gathered: up = resident" + rt, p.u, res[size_t(rows)].u);
-          expect_bits("RELU2 experts in paged groups, a pass gathered: relu2 = resident" + rt, p.a,
-                      res[size_t(rows)].a);
-          expect_bits("RELU2 experts in paged groups, a pass gathered: output = resident" + rt, p.y,
-                      res[size_t(rows)].y);
+          expect_bits("RELU2 experts in paged groups, a pass gathered: up = resident" + rt, p.u, want.u);
+          expect_bits("RELU2 experts in paged groups, a pass gathered: relu2 = resident" + rt, p.a, want.a);
+          expect_bits("RELU2 experts in paged groups, a pass gathered: output = resident" + rt, p.y, want.y);
+          if (k.mxfp4 && moe_mxfp4_act8_staged(wu.w, rows, TL, &msc) && moe_mxfp4_act8_staged(wd.w, rows, TL, &msc)) {
+            // up staging relu2 for down in act's place, no raw row written (gu null)
+            poison_all();
+            PassGatherSlice staged = r;
+            staged.act8 = reinterpret_cast<uint8_t*>(av);
+            staged.gu = nullptr;
+            run_paged_pass_gather(l, staged);
+            expect_bits("RELU2 experts in paged groups, a pass gathered, up staging relu2: output = resident" + rt,
+                        down(y, size_t(rows) * H), want.y);
+          }
           // the plan in the ring's header: the copies, their experts in expert order, each pair's id (a copy's from
           // E on)
           int count = -1;
@@ -1335,7 +1545,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
         CK(cudaFree(r.ring));
       }
     }
-    msc.mxfp4_passes = false;
+    msc.mxfp4_passes = msc.mxfp8_passes = false;
     l.cold_experts = all_cold;
     // refused: a ring of no whole copy; a round's rows (not the prompt MMQ kernel's); every expert on the device
     r.ring_bytes = ring_for(1) - 1;
@@ -1440,14 +1650,6 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     CK(cudaEventCreateWithFlags(&r.side.fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&r.side.join, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&r.copied, cudaEventDisableTiming));
-    // gate_up_of's rows: 2 I apart (an unfused round's raw up rows, the first I of each)
-    auto up_rows = [&](int M) {
-      const Vec wide = down(raw, size_t(M) * 2 * I);
-      Vec u(size_t(M) * I);
-      for (size_t p = 0; p < size_t(M); ++p)
-        for (size_t i = 0; i < size_t(I); ++i) u[p * I + i] = wide[p * 2 * I + i];
-      return u;
-    };
     int copied = 0, in_vram = 0, in_host = 0, q8_out = 0;
     for (const int rows : {1, 4, 8}) {
       const int M = rows * top_k;
@@ -1467,7 +1669,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
         const std::string how = rt + (fuse ? (gu.q8_out ? ", fused, up's activations in 8 bits" : ", fused") : "");
         auto expect_run = [&](const std::string& what) {
           if (!gu.fuse_act) {
-            expect_bits(what + ": up = resident" + how, up_rows(M), want.u);
+            expect_bits(what + ": up = resident" + how, down(raw, size_t(M) * I), want.u);
             expect_bits(what + ": relu2 = resident" + how, down(av, size_t(M) * I), want.a);
           }
           expect_bits(what + ": output = resident" + how, down(y, size_t(rows) * H), want.y);
@@ -1891,7 +2093,8 @@ void relu2_bf16_experts_case(int H, int I) {
 // every cold expert of the round copied, then one alone (the others read in place from host memory).  A pass of 40 with
 // MXFP4 blocks on the 8-bit pass kernel (MoeScratch::mxfp4_passes) too: against float64 and the prompt MMQ kernel's
 // bits, resident, on the group tables and gathered, its down GEMM's input from moe_act_rows, from swiglu_moe_q8 and, up
-// MXFP4 too, staged by the up GEMM (act8).  Then bf16 rows (bind's bf16 experts).
+// MXFP4 too, staged by the up GEMM (act8).  MXFP4 up and down with MXFP8 inputs (MoeScratch::mxfp8_passes) likewise,
+// and at every task size (relu2_mxfp8_pass_case).  Then bf16 rows (bind's bf16 experts).
 void test_relu2_experts() {
   std::printf("relu2_experts\n");
   struct Types {
@@ -1901,6 +2104,14 @@ void test_relu2_experts() {
     for (const Types t : {Types{FLYX_DT_GGML_MXFP4, FLYX_DT_GGML_MXFP4}, Types{FLYX_DT_GGML_Q2_K, FLYX_DT_GGML_MXFP4},
                           Types{FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0}})
       relu2_experts_case(t.up, t.down, H, H == 768 ? 1024 : 256);
+  if (moe_mxfp4_mxfp8_supported()) {
+    relu2_mxfp8_pass_case(4, 2, 64, 128, 24, 16);
+    relu2_mxfp8_pass_case(4, 2, 768, 256, 96, 64);
+    relu2_mxfp8_pass_case(4, 2, 768, 4096, 200, 128);
+    relu2_mxfp8_pass_case(4, 2, 3072, 256, 200, 128);
+  } else {
+    std::printf("  skip MXFP8 inputs on RELU2 experts: this build or GPU has no such pass kernel\n");
+  }
   relu2_bf16_experts_case(768, 512);
 }
 

@@ -131,7 +131,9 @@ WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_ra
   const uint64_t moe_k_max = looped ? std::max<uint64_t>(2 * H, u(ws.k_max)) : H;
   const uint64_t moe_stage = op_sizing::moe_stage_bytes(mr, hidden, l.top_k, l.inter, ws.moe_stage);
   const uint64_t ctrl_total_b = looped ? items_total(loop_control_items(rows, hidden, loop_rank)) : 0;
-  const uint64_t gu_b = align256(mru * top_k * std::max<uint64_t>(2 * inter, H) * sizeof(float));
+  op_sizing::MoePairWidths pair;
+  pair.take(hidden, /*latent=*/0, l.inter, /*gateless=*/false, /*stages_up=*/false);
+  const uint64_t gu_b = align256(op_sizing::moe_pair_floats(mr, l.top_k, pair, prefill) * sizeof(float));
   const uint64_t act_b = align256(mru * top_k * inter * sizeof(float));
   const uint64_t pt_b = op_sizing::moe_pairs_and_tasks_bytes(mr, l.top_k, l.n_experts);
   const uint64_t stage_b = align256(moe_stage);

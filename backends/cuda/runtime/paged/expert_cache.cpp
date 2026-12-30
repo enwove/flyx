@@ -106,6 +106,7 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
   ExpertCacheState& c = st.expert_cache;
   if (!m || st.from_test || !m->opt.expert_cache || c.device) return;
   c.layers.resize(st.expert_layers.size());
+  size_t masks = 0, splits = 0;
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {
     const ExpertLayer& el = st.expert_layers[li];
     if (!swappable(el)) continue;
@@ -122,6 +123,10 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
     cache.most_slots += el.n_experts;
     c.layers[li].image_at = c.image_bytes;
     c.image_bytes += layer_image_bytes(el.n_experts);
+    if (layer_splits_misses(m, st, li)) {
+      masks += aligned(size_t(el.n_experts));
+      ++splits;
+    }
   }
   if (!c.image_bytes) return;
   prepare_expert_cache();
@@ -133,7 +138,13 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
   c.places = m->host_pinned<const uint8_t*>(c.layers.size() * kExpertCacheExperts);
   std::memset(c.host, 0, c.image_bytes);
   CK(create_event_flags(&c.turn, cudaEventDisableTiming));
-  uint8_t* const device = m->alloc<uint8_t>(c.image_bytes);
+  uint8_t* const device = m->alloc<uint8_t>(c.image_bytes + masks);
+  uint8_t* mask = device + c.image_bytes;
+  // A late CPU visit can outlive a round. The mark belongs to the layer across every sequence's plans,
+  // including plans that never split their own misses. Never overwrite it when reseeding the cache.
+  uint32_t* mapped = nullptr;
+  uint32_t* busy = m->host_pinned<uint32_t>(splits, &mapped);
+  if (busy != mapped) throw std::runtime_error("expert cache: mapped host memory at another device address");
   ExpertCacheVisit* visit = m->alloc<ExpertCacheVisit>(c.layers.size());
   for (const ExpertCache& cache : c.caches) {
     const Image im = image_of(device + cache.image_at, cache), mirror = image_of(c.host + cache.image_at, cache);
@@ -144,6 +155,12 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
       const ExpertLayer& el = st.expert_layers[size_t(cache.layers[at])];
       ExpertCacheLayer& l = c.layers[size_t(cache.layers[at])];
       ExpertCacheTables& t = l.tables;
+      if (layer_splits_misses(m, st, size_t(cache.layers[at]))) {
+        l.handed = mask;
+        mask += aligned(size_t(el.n_experts));
+        *busy = 0;
+        t.cpu_busy = busy++;
+      }
       t.due = reinterpret_cast<uint32_t*>(device + l.image_at + due_at(el.n_experts));
       mirror.layers[at] = {reinterpret_cast<int32_t*>(device + l.image_at), t.due, el.dev_bases, el.dev_hosts,
                            el.dev_resident};
@@ -223,6 +240,10 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
 
 bool expert_cache_live(const PagedWeightsState& st, size_t li) {
   return li < st.expert_cache.layers.size() && st.expert_cache.layers[li].live;
+}
+
+uint8_t* expert_cache_handed(const PagedWeightsState& st, size_t li) {
+  return expert_cache_live(st, li) ? st.expert_cache.layers[li].handed : nullptr;
 }
 
 bool upload_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
@@ -423,8 +444,8 @@ void read_expert_cache_layers(const flyx_bmodel* m, flyx_expert_cache_layer* out
   }
 }
 
-size_t expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps) {
-  size_t n = 0;
+ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps) {
+  ExpertCacheBlocks n;
   if (!m || !m->paged_weights) return n;
   const PagedWeightsState& st = *m->paged_weights;
   const ExpertCacheState& c = st.expert_cache;
@@ -433,7 +454,11 @@ size_t expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps) 
     const ExpertLayer& el = st.expert_layers[li];
     if (!(live_only ? l.live : l.tables.head && layer_takes_cache(m, el))) continue;
     const bool drafter = st.drafter_expert_layer >= 0 && el.physical_layer == st.drafter_expert_layer;
-    n += el.moe_blocks.size() * (drafter ? size_t(std::max(mtp_steps, 0)) : 1);
+    const size_t launches = drafter ? size_t(std::max(mtp_steps, 0)) : 1;
+    n.blocks += el.moe_blocks.size() * launches;
+    // A reserved mask can outlive a decode policy. Only a published mask counts toward the captured graph.
+    for (int b : el.moe_blocks)
+      if (live_only ? std::get<MoeBlock>(m->blocks[size_t(b)]).paged_cache_handed : l.handed) n.split += launches;
   }
   return n;
 }

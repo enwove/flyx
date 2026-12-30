@@ -24,6 +24,7 @@
 //   * rounds and lookup widths past the prices add no time; mixes add, their timed wall time too.
 //   plan::LayoutTimes, what a layout's replies took against its prices:
 //   * nothing timed: the factor 1, rates as priced; an untimed note changes nothing;
+//   * until both have run, the one observed factor scales both layouts without changing their order;
 //   * the factor is all the replies' time over all their rounds' prices (plan::rounds_ms);
 //   * a layout priced faster whose replies took longer than priced is rated below one whose replies kept to its
 //     prices, and decoding stays there.
@@ -191,6 +192,19 @@ void mix_prices_its_rounds_at_each_layout() {
         "mixes add, their timed wall time too");
 }
 
+void one_timed_layout_keeps_the_prices_comparable() {
+  LayoutTimes held, read;
+  held.note(20.0, 10.0);
+  check(read.factor(held) == 2.0 && held.factor(read) == 2.0, "the untimed layout shares the observed slowdown");
+  LayoutRental r;
+  check(!r.leave(100.0, 0.10 / held.factor(read), 0.09 / read.factor(held), 1.0),
+        "a slower layout does not win just because it has not decoded yet");
+  check(r.leave(100.0, 0.10 / held.factor(read), 0.12 / read.factor(held), 300.0),
+        "a faster layout can still earn a move at the observed cost per token");
+  read.note(12.0, 10.0);
+  check(read.factor(held) == 1.2 && held.factor(read) == 2.0, "each factor counts only that layout's own samples");
+}
+
 void times_weigh_each_layout_at_what_its_replies_took() {
   // The same layouts' prices (mix_prices_its_rounds_at_each_layout), and a summary as each decoded it alone: 2 rounds
   // of 15 drafts and 7 lookup rounds of 15, 128 tokens, in 730 ms with the drafter's weights held and in 796 ms with
@@ -210,20 +224,21 @@ void times_weigh_each_layout_at_what_its_replies_took() {
             std::abs(read_priced - (7.0 * 50.1 + 2.0 * 173.4)) < 1e-9,
         "a mix's rounds at the layout's prices of them");
   LayoutTimes held, read;
-  check(held.factor() == 1.0 && held.rate(0.16) == 0.16, "nothing timed: the rate as priced");
+  check(held.factor(read) == 1.0 && read.factor(held) == 1.0, "nothing timed: the rate as priced");
   held.note(0.0, held_priced);
   held.note(730.0, 0.0);
-  check(held.factor() == 1.0, "an untimed note changes nothing");
+  check(held.factor(read) == 1.0, "an untimed note changes nothing");
   held.note(730.0, held_priced);
   read.note(796.0, read_priced);
   held.note(1460.0, 2.0 * held_priced);
-  check(std::abs(held.factor() - 2190.0 / (3.0 * held_priced)) < 1e-12, "the replies' time over their rounds' prices");
+  check(std::abs(held.factor(read) - 2190.0 / (3.0 * held_priced)) < 1e-12, "the replies' time over their rounds' prices");
   const double held_rate = mixed_rate(reply, held_chain, held_rounds, held_lookup, 1);
   const double read_rate = mixed_rate(reply, read_chain, read_rounds, read_lookup, 1);
-  check(read_rate > held_rate && read.rate(read_rate) < held.rate(held_rate),
+  const double held_timed = held_rate / held.factor(read), read_timed = read_rate / read.factor(held);
+  check(read_rate > held_rate && read_timed < held_timed,
         "priced faster, timed slower: the layout whose replies kept to its prices leads");
   LayoutRental r;
-  check(!r.leave(128.0, held.rate(held_rate), read.rate(read_rate), 122.6, 112.0) && r.lost_ms() == 0.0,
+  check(!r.leave(128.0, held_timed, read_timed, 122.6, 112.0) && r.lost_ms() == 0.0,
         "decoding stays where the replies were faster");
 }
 
@@ -239,6 +254,7 @@ int main() {
   concurrency_alone_and_none();
   concurrency_weighs_time_and_skips_idle();
   mix_prices_its_rounds_at_each_layout();
+  one_timed_layout_keeps_the_prices_comparable();
   times_weigh_each_layout_at_what_its_replies_took();
   return flyx::test::finish("layout_rental_test");
 }

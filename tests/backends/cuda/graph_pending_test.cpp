@@ -249,13 +249,13 @@ void cached() {
   m.graph_prices = graph_prices(120);
   cache_model(m);
   paged::ExpertCacheState& cache = m.paged_weights->expert_cache;
-  require(paged::expert_cache_blocks(&m, false, 0) == 2 && paged::expert_cache_blocks(&m, true, 0) == 0,
+  require(paged::expert_cache_blocks(&m, false, 0).blocks == 2 && paged::expert_cache_blocks(&m, true, 0).blocks == 0,
           "cached: the blocks of the layers that take the cache");
   // The second layer an MTP's: its block launches once a draft step.
   const int physical = m.paged_weights->expert_layers[1].physical_layer;
   m.paged_weights->expert_layers[1].physical_layer = 1;
   m.paged_weights->drafter_expert_layer = 1;
-  require(paged::expert_cache_blocks(&m, false, 3) == 1 + 3, "cached: an MTP's block once a draft step");
+  require(paged::expert_cache_blocks(&m, false, 3).blocks == 1 + 3, "cached: an MTP's block once a draft step");
   m.paged_weights->drafter_expert_layer = -1;
   m.paged_weights->expert_layers[1].physical_layer = physical;
   flyx_plan round{};
@@ -307,6 +307,32 @@ void cached() {
   forget_graphs(&m, &round);
   for (auto& l : cache.layers) l.live = false;
   cache.live_layers = 0;
+
+  // The latent block's layer splits its misses with the CPU: its kernels for that besides, once a count holds none.
+  {
+    static uint8_t handed[8];
+    cache.layers[1].handed = handed;
+    const size_t split = paged::kExpertCacheSplitKernels * m.graph_prices.kernel;
+    plan_lowered(&m, &round);
+    plan_counted(&m, &round, first, m.gather_flips.load());
+    require(graph_keep(s, false) == first + heads + cache_room(2) + split,
+            "cached: room for a layer's split with the CPU");
+    for (int li : {0, 1}) cache.layers[size_t(li)].live = true;
+    cache.live_layers = 2;
+    m.gather_flips.fetch_add(1);
+    plan_counted(&m, &round, next, m.gather_flips.load());
+    require(graph_keep(s, false) == next + heads + split, "cached: a mask without a split still needs room for it");
+    auto& moe = std::get<MoeBlock>(m.blocks[2]);
+    moe.paged_cache_handed = handed;
+    m.gather_flips.fetch_add(1);
+    plan_counted(&m, &round, next, m.gather_flips.load());
+    require(count_of(m, &round) == next && graph_keep(s, false) == next + heads, "cached: the split counted");
+    moe.paged_cache_handed = nullptr;
+    forget_graphs(&m, &round);
+    for (auto& l : cache.layers) l.live = false;
+    cache.live_layers = 0;
+    cache.layers[1].handed = nullptr;
+  }
 
   // Adaptive: each checkpoint's verify branch holds the room.
   flyx_plan adaptive{};

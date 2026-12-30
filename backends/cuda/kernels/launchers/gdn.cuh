@@ -246,17 +246,28 @@ void gdp_gated_norm_split(const float* o, int ld_o, const float* z, int ld_z, co
 // `pseudo` (GdnBufs::pseudo: a prefill set at one update, d.one_update()), holding update j's key, value and beta, the
 // token's g on row u t (0 on the others) and its q on row u t + u - 1 (0 on the others), so that gdn_chunk over u rows
 // from position u pos0 takes the token's u steps after one decay and reads its output on its last row.
+// gdp_spread: gdn_conv and gdn_prep's prefill set at d (`tok`, slot_stride 0) copied into `pseudo` as those rows: keys,
+// values and betas as they are (a token's u of each are already its u rows' in order), g and q to their rows.  Exact.
+void gdp_spread(GdnBufs tok, GdnBufs pseudo, int rows, cudaStream_t st);
+// The same rows for gdp_chunk, without the zeros: keys and q in bf16 (each value the float32 one rounded to nearest) in
+// the first part of their regions, q and g a row a token ([rows][nk dk] from o_qn(), [rows][nv] from o_g()), values and
+// betas as gdp_spread's.
 // gdp_conv_prep: the conv (+SiLU) of the rows' d.C() channels against win (slot win_sel; the advanced window to
 // win_out_sel; with snap_sel >= 0 the window before row snap_row also to that slot), then gdn_prep's arithmetic,
-// written as those rows: the bits of gdn_conv and gdn_prep at d followed by gdp_spread.  d at 3 updates, dk <= 128 and
-// ck <= 8 (plan.cpp's supported()); `pseudo` a set without slots at d.one_update() with room for the rows
-// (gdn_chunk_fits).
+// written so.  d at kGdpUpdates updates, dk <= 128 and ck <= 8 (plan.cpp's supported()); `pseudo` a set without slots
+// at d.one_update() with room for the rows (gdp_chunk_fits).
+inline constexpr int kGdpUpdates = 3;
 void gdp_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,
                    float* win, size_t win_stride, int win_sel, int win_out_sel, GdnDims d, GdnBufs pseudo,
                    const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
                    int snap_sel = -1, int snap_row = -1);
-// gdn_conv and gdn_prep's prefill set at d (`tok`, slot_stride 0) copied into `pseudo` as those rows: keys, values
-// and betas as they are (a token's u of each are already its u rows' in order), g and q to their rows.  Exact.
-void gdp_spread(GdnBufs tok, GdnBufs pseudo, int rows, cudaStream_t st);
+// Whether gdp_chunk takes this pass of `tokens` tokens: its every condition, checked before anything is written.
+bool gdp_chunk_fits(const float* S, size_t s_stride, const GdnBufs& pseudo, const float* out, int tokens);
+// gdn_chunk over gdp_conv_prep's rows of `tokens` tokens from position pos0: the state's bits, and out [tokens][nv dv]
+// the outputs' of each token's last row, that gdn_chunk gives on gdp_spread's rows.  snap_sel, snap_token: the state
+// before that token (a chunk's start: pos0 + snap_token a multiple of gdn_chunk_align()) also to that slot.  false
+// (nothing launched) where gdp_chunk_fits says no.
+bool gdp_chunk(float* S, size_t s_stride, int sel, GdnBufs pseudo, const DevParams* P, int pos0, float* out, int tokens,
+               cudaStream_t st, int snap_sel = -1, int snap_token = -1);
 
 }  // namespace flyx::cuda

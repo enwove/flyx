@@ -13,7 +13,8 @@ void moe_mxfp4_mxfp8_mma(bool, bool, int, const uint8_t*, const uint8_t*, const 
   std::abort();
 }
 void moe_mxfp4_mxfp8_pass(bool, bool, int, const uint8_t*, const uint8_t*, const ExpertMat&, int, int, int,
-                          const MoeScratch&, int, int, MoeAct, float*, int, const Launch&, uint8_t*, uint8_t*) {
+                          const MoeScratch&, int, int, MoeAct, float*, int, const Launch&, uint8_t*, uint8_t*,
+                          const ExpertGroupTable*) {
   std::abort();
 }
 

@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Per physical layer cold-expert capabilities (ABI 112 cold_layer_caps; OFFLOAD_REFACTOR PR A):
 //   * HardwareSpeeds: without caps no layer's cold experts may go to the CPU; a forced choice needs the CPU gate|up
-//     bit, an automatic one gate|up, whole pairs, the layer's exact bit and the global Gate 4 evidence;
+//     bit, an automatic one gate|up, whole pairs, the layer's exact bit and the global Gate 4 evidence; no CPU work to
+//     plan only where the caps are known and none has any;
 //   * UnifiedPlanner on a synthetic decode manifest of three MoE layers, each left with cold experts: mixed caps put
 //     forced CPU on the executable layers only and automatic CPU on the eligible layer only; empty caps, none, forced
 //     or not; without the global evidence no automatic CPU while a forced choice keeps the executable layers; with
@@ -237,6 +238,11 @@ void test_speeds_rules() {
   sp.cold_layer_caps = {FLYX_COLD_CAP_DENSE_MLP_CPU | FLYX_COLD_CAP_DENSE_MLP_EXACT};
   check(!sp.cold_cpu_executable(0) && !sp.cold_cpu_auto_eligible(0),
         "dense MLP bits alone never trigger MoE cold_cpu_executable / cold_cpu_auto_eligible");
+  check(!HardwareSpeeds{}.plans_no_cpu_work() && !sp.plans_no_cpu_work(), "no caps, or a dense MLP's: CPU work may be planned");
+  sp.cold_layer_caps = {0, FLYX_COLD_CAP_GPU_MAPPED | FLYX_COLD_CAP_GATHER_MULTI};
+  check(sp.plans_no_cpu_work(), "caps without the CPU: no CPU work to plan");
+  sp.cold_layer_caps.push_back(FLYX_COLD_CAP_CPU_GATE_UP);
+  check(!sp.plans_no_cpu_work(), "one layer the CPU can run: work to plan");
 }
 
 void test_routed_split() {
@@ -260,6 +266,20 @@ void test_routed_split() {
   auto missing = p;
   missing.shared_gpu_ns = 0;
   check(cold_split::choose(missing, 1, 0, 0, 8, 8, spread, 8) == 0, "no speculative concurrency without a sample");
+  check(cold_split::choose_cache(p, 1, 8, 8, spread, 8) == 3, "cache: hide three CPU experts behind five copies");
+  check(cold_split::choose_cache(p, 1, 8, 8, nullptr, 8) == 3, "cache: planner's distinct misses match one row");
+  check(cold_split::choose_cache(p, 1, 1, 1, spread, 1) == 0, "cache: fill the only miss");
+  check(cold_split::choose_cache(p, 4, 4, 4, heavy, 4) == 0, "cache: repeated routes outlast the fills");
+  check(cold_split::choose_cache(p, 4, 4, 4, skewed, 4) == 1, "cache: hand off only a light prefix");
+  check(cold_split::choose_cache(p, 2, 4, 0, spread, 4) == 0, "cache: hits protect all the slots");
+  check(cold_split::choose_cache(p, 2, 4, 1, spread, 4) == 0, "cache: one fill cannot cover a handoff");
+  check(cold_split::choose_cache(p, 2, 4, 2, spread, 4) == 1, "cache: two fills hide one CPU expert");
+  check(cold_split::choose_cache(missing, 1, 8, 8, spread, 8) == 0, "cache: no shared DDR rate");
+  missing = p;
+  missing.cpu_route_ns = 0;
+  check(cold_split::choose_cache(missing, 1, 8, 8, spread, 8) == 0, "cache: unmeasured arithmetic");
+  missing.cpu_route_ns = 1000;
+  check(cold_split::choose_cache(missing, 1, 8, 8, spread, 8) == 0, "cache: slow CPU");
   HardwareSpeeds sp = cpu_favoured_speeds();
   sp.cold_worker_threads = 4;
   sp.ddr_contention_curve = {{1, 1e6, 25e6}, {4, 1.5e6, 40e6}};

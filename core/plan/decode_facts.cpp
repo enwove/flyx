@@ -6,6 +6,7 @@
 #include "core/plan/decode_layout.h"
 #include "core/plan/decode_round_cost.h"
 #include "core/plan/manifest_objects.h"
+#include "core/plan/pageable_stage.h"
 #include "core/plan/request_walk.h"
 #include "core/plan/sort_value.h"
 
@@ -18,6 +19,32 @@ using interfaces::ResourceObject;
 using interfaces::StepKind;
 
 namespace {
+
+// The slots hold recently used experts. In a window of t independent visits, an expert touched
+// with probability p is present with probability 1 - (1-p)^t. Sum those probabilities for the
+// expected number of slots, and weight them by p for the next visit's hits. Sample doubling
+// windows and interpolate the extra hits per slot. Unseen experts give no further evidence.
+std::vector<double> cache_slot_gains(const std::vector<double>& touch) {
+  std::vector<double> absent(touch.size()), gains(touch.size());
+  for (size_t i = 0; i < touch.size(); ++i) absent[i] = 1.0 - touch[i];
+  double slots = 0.0;
+  for (bool first = true; slots < double(touch.size()); first = false) {
+    double added = 0.0, hits = 0.0;
+    for (size_t i = 0; i < touch.size(); ++i) {
+      const double prev = first ? 1.0 : absent[i];
+      if (!first) absent[i] *= absent[i];
+      const double d = prev - absent[i];
+      added += d;
+      hits += d * touch[i];
+    }
+    const double next = slots + added;
+    if (!(next > slots)) break;
+    for (size_t j = size_t(slots); j < gains.size() && double(j) < next; ++j)
+      gains[j] += (std::min(next, double(j + 1)) - std::max(slots, double(j))) * (hits / added);
+    slots = next;
+  }
+  return gains;
+}
 
 const HardwareSpeeds& default_rates() {
   static const HardwareSpeeds kDefaults = HardwareSpeeds::conservative_defaults();
@@ -102,6 +129,31 @@ DecodeFacts::DecodeFacts(const DecodeProblem& p, std::shared_ptr<const ResourceM
   read_weights();
   rank_experts();
   read_step_costs();
+  read_cache_gains();
+}
+
+// All layout candidates for this manifest see the same distribution. A drafter makes
+// sequential one-row visits, even when the target verifies several rows together.
+void DecodeFacts::read_cache_gains() {
+  const auto& req = problem_.req;
+  if (!req.expert_heat || req.state.decode_experts >= 0 || cacheable_layers.size() < 2) return;
+  const double draft_reads = req.work.speculation ? req.work.draft_share * double(req.work.draft_steps) : 0.0;
+  for (int layer : cacheable_layers) {
+    const bool target = has_layer_step(layer);
+    const auto stats = req.expert_heat->layer_stats(layer);
+    if (target && !stats.empirical_prior && !stats.decode_hits) continue;
+    const double reads = target ? double(visits_of(layer)) : draft_reads;
+    if (reads <= 0.0) continue;
+    const auto& ids = experts.at(layer);
+    const int top_k = routed_top_k(layer);
+    std::vector<double> touch;
+    touch.reserve(ids.size());
+    for (int id : ids)
+      touch.push_back(group_touch_probability(share[size_t(id)], top_k, target ? problem_.rows : 1));
+    auto& gains = cache_gains[layer];
+    gains = cache_slot_gains(touch);
+    for (double& gain : gains) gain *= reads;
+  }
 }
 
 // Which visits read their K/V through an index, purely from the manifest: a visit with a low-bit copy, or one whose

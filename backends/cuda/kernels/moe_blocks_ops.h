@@ -5,6 +5,7 @@
 #pragma once
 
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/hybrid_mailbox.h"
 #ifdef __CUDACC__
 #include "backends/cuda/kernels/launchers/moe.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
@@ -177,9 +178,10 @@ struct MoeBlockOps {
                int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, int max_tiles, int mma,
                int dp4a, const Launch& L, BankRange bank, const float* bias, const ExpertGroupTable* gt,
                bool pdl_preload);
-  // The hybrid cold experts' finish (hybrid.cu): only for the types the CPU computes with the GPU's bits.
+  // The hybrid cold experts' finish (hybrid.cu), of the types the mailbox takes (moe_hybrid_type).
   void (*hybrid_finish)(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st);
-  // Whole-expert hybrid down finish (hybrid.cu): coalesced copy when in time, dp4a down when late (NVFP4/Q8_0/Q4_K/IQ3_XXS).
+  // Whole-expert hybrid down finish (hybrid.cu; moe_hybrid_down_type): coalesced copy when in time, dp4a down when
+  // late.
   void (*hybrid_finish_down)(const HybridFinish& a, int pairs, cudaStream_t st) = nullptr;
   // Only the staged dp4a kernels (NVFP4's planes in 8 bits, moe_blocks_nvfp4.cu): rounds and passes of 16 rows or
   // fewer, the dp4a tile's tasks whatever their density (moe_mma_rows does not apply).
@@ -202,18 +204,10 @@ struct MoeBlockOps {
                        int max_tiles, const Launch& L, const ExpertGroupTable* gt, float relu2_limit) = nullptr;
 };
 
-// The block types whose gate|up the hybrid workers compute with the fast whole-expert dots.
-constexpr bool moe_hybrid_type(int dtype) {
-  return dtype == FLYX_DT_GGML_IQ1_S || dtype == FLYX_DT_GGML_IQ2_XXS || dtype == FLYX_DT_GGML_IQ2_XS ||
-         dtype == FLYX_DT_GGML_IQ2_S || dtype == FLYX_DT_GGML_IQ3_XXS || dtype == FLYX_DT_GGML_Q4_K ||
-         dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4;
-}
-
-// The block types whose down projection the CPU can compute with the GPU's 8-bit rounds bits.
-constexpr bool moe_hybrid_down_type(int dtype) {
-  return dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_Q4_K ||
-         dtype == FLYX_DT_GGML_IQ3_XXS;
-}
+// The block types with a hybrid finish and a hybrid down finish: every one the mailbox takes (hybrid_mailbox.h), so
+// that the GPU can compute any visit it handed over; NVFP4's vector rounds (float32 inputs) have theirs in moe.cu.
+constexpr bool moe_hybrid_type(int dtype) { return cold_split_dot_type(dtype) && !cold_split_f32_input(dtype); }
+constexpr bool moe_hybrid_down_type(int dtype) { return cold_hybrid_down_type(dtype); }
 
 const MoeBlockOps* moe_block_ops_legacy(int dtype);   // Q4_0 Q4_1 Q5_0 Q5_1 Q8_0 MXFP4 Q2_0
 const MoeBlockOps* moe_block_ops_k(int dtype);        // Q2_K Q3_K Q4_K Q5_K Q6_K

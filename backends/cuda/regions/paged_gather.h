@@ -45,7 +45,8 @@ struct PagedGatherLayer {
 };
 
 // A round's buffers.  x [rows, H] (the normed rows), ids [rows, K] (the router's experts), weights [rows, K];
-// gu [rows K, 2I] and act [rows K, I] as moe_layer's moe_gu and moe_act; out [rows, H] (accumulate: moe_sum_adds).
+// gu [rows K, 2I] (gateless experts' [rows K, I]) and act [rows K, I] as moe_layer's moe_gu and moe_act; out
+// [rows, H] (accumulate: moe_sum_adds).
 // gather_ids, gather_slot [rows K] and gathered (at least paged_layer_gather_bytes of the round's copy slots): the
 // gather's; unused by the direct round.  side, copied: the side stream the copies run on and the event the gate's and
 // up's copies signal (side.join the down's).
@@ -128,7 +129,7 @@ inline GateUp gate_up_of(const PagedGatherLayer& l, const PagedGatherRound& r, b
               moe_dp4a_q8out_takes(l.gate, r.rows, l.top_k, I, l.hidden, r.sc, r.L, gu.up, l.act.kind);
   gu.fuse_act = gu.q8_out || (fuse && !gateless);
   gu.out = gu.fuse_act ? r.act : r.gu;
-  gu.ld = gu.fuse_act ? I : 2 * I;
+  gu.ld = gu.fuse_act || gateless ? I : 2 * I;
   return gu;
 }
 
@@ -238,7 +239,7 @@ inline void run_paged_direct(const PagedGatherLayer& l, const PagedGatherRound& 
                                /*q8_ready=*/false, nullptr, BankRange{-1, 0, &x_staged}, nullptr, nullptr, &gt_up,
                                nullptr, grouped);
   }
-  if (!gu.fuse_act) moe_act_rows(r.gu, 2 * I, I, l.act, r.ids, r.act, I, R * K, r.L.st, r.exact_situ);
+  if (!gu.fuse_act) moe_act_rows(r.gu, gu.ld, I, l.act, r.ids, r.act, I, R * K, r.L.st, r.exact_situ);
   moe_bank_down_grouped(r.act, I, l.down, gt_dn, r.ids, r.weights, R, K, H, I, r.out, H, r.accumulate, down_sc, r.L,
                         nullptr, grouped, {BankRange{}, false}, /*q8_ready=*/gu.q8_out);
 }
@@ -369,7 +370,7 @@ inline void run_paged_gather(const PagedGatherLayer& l, const PagedGatherRound& 
                      /*q8_ready=*/true, nullptr, copied, nullptr, up_copy);
   }
   down(r.sc, 0, &act_staged, [&] {
-    if (!gu.fuse_act) moe_act_rows(r.gu, 2 * I, I, l.act, r.gather_ids, r.act, I, M, st, r.exact_situ);
+    if (!gu.fuse_act) moe_act_rows(r.gu, gu.ld, I, l.act, r.gather_ids, r.act, I, M, st, r.exact_situ);
     resident_down(r.sc, 0, &act_staged, false);
   });
 }

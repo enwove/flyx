@@ -43,7 +43,7 @@ def main():
                                              "explain the algorithm, and include several tests."}) + "\n", encoding="utf-8")
     short = ["--ctx", "4096", "-n", "128", "--prompts", str(prompt),
              "--vram-reserve", str(args.reserve)]
-    gpu = ["--backend-opt", "expert_hybrid=0"]
+    gpu = ["--backend-opt", "expert_path=mapped"]
     draft = ["--drafter", "dspark", "--drafter-file", args.dspark, "--width", "3"]
     reference = None
     for cap, modes in [(None, ("gpu", "auto", "dspark")), (4096, ("gpu", "auto", "dspark")), (0, ("auto",))]:

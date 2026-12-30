@@ -523,10 +523,11 @@ bool round_wide_takes(const std::string& key, const std::string& val, int rows, 
   return true;
 }
 
-OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
+OptionSpec whole_opt(const char* name, int BackendOptions::*field, int max_val = INT_MAX) {
   return {name,
-          [field](const std::string& key, const std::string& value, BackendOptions* options, std::string* error) {
-            return parse_whole_in(key, value, 0, INT_MAX, &(options->*field), error);
+          [field, max_val](const std::string& key, const std::string& value, BackendOptions* options,
+                           std::string* error) {
+            return parse_whole_in(key, value, 0, max_val, &(options->*field), error);
           },
           [name, field](const BackendOptions& options, const BackendOptions& defaults) {
             return options.*field == defaults.*field ? std::string{} : std::string(name) + "=" + std::to_string(options.*field);
@@ -572,16 +573,6 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions&) -> std::string {
          return o.dense_cpu < 0 ? "" : "dense_cpu=" + std::to_string(o.dense_cpu);
        }},
-      {"expert_hybrid",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         o->expert_hybrid_given = true;
-         return parse_whole_val(key, val, &o->expert_hybrid, err);
-       },
-       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         return o.expert_hybrid != def.expert_hybrid || o.expert_hybrid_given
-                    ? "expert_hybrid=" + std::to_string(o.expert_hybrid)
-                    : "";
-       }},
       {"expert_path",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "mapped", "hybrid", "exact"}, err)) return false;
@@ -607,6 +598,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_overlap", &BackendOptions::expert_overlap),
       flag_opt("pass_gather", &BackendOptions::pass_gather),
       flag_opt("expert_cache", &BackendOptions::expert_cache),
+      whole_opt("expert_cache_cpu_share", &BackendOptions::expert_cache_cpu_share, 1000),  // thousandths
       {"expert_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (val.empty()) return *err = key + " takes auto, 0 or a folder", false;
@@ -1074,6 +1066,7 @@ const std::vector<OptionSpec>& option_specs() {
                            {"mma", "q8"}),
       auto_name_choice_opt("moe_situ", &KernelOptions::moe_situ, &BackendOptions::moe_situ_given, {"fast", "exact"}),
       kernel_flag_opt("moe_mmq", &KernelOptions::moe_mmq),
+      kernel_flag_opt("moe_pass_mxfp8", &KernelOptions::moe_pass_mxfp8),
       kernel_int_choice_opt("moe_nvfp4", &KernelOptions::moe_nvfp4, {"0", "1", "2"}),
       kernel_int_choice_opt("moe_nvfp4_tile", &KernelOptions::moe_nvfp4_tile, {"16", "64"}),
       kernel_flag_opt("moe_q8_fast", &KernelOptions::moe_q8_fast),
@@ -1532,8 +1525,8 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
     m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8 ||
                  desc->weights[i].activations == FLYX_ACT_MXFP8_Q8;
   // Prefill passes must start at multiples of the chunk to reproduce a longer pass (numerics.md: K).  A gated delta
-  // product's pass runs gdn_chunk on u rows a token from position u pos0: a chunk boundary exactly where pos0 is one
-  // (u 3, coprime to the chunk).
+  // product's pass runs the chunks (gdp_chunk, under fusion=0 gdn_chunk) on u rows a token from position u pos0: a
+  // chunk boundary exactly where pos0 is one (u 3, coprime to the chunk).
   bool chunked = !m->states.gdn.empty();
   for (const GdnDims& gd : m->states.gdn) chunked = chunked && gdn_chunk_takes(gd.one_update());
   m->prefill_align = chunked ? gdn_chunk_align() : 1;
@@ -1588,25 +1581,17 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       else
         resolved.draft_weights = interfaces::DraftWeightsMode::kAuto;
       resolved.kernels.flash_fp8 = opts->prompt_attention == FLYX_PROMPT_ATTENTION_E4M3;  // flash_fp8= wins
+      resolved.kernels.moe_pass_mxfp8 = opts->prompt_experts == FLYX_PROMPT_EXPERTS_MXFP8;  // moe_pass_mxfp8= wins
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     const std::string_view options = opts && opts->options ? opts->options : "";
-    if (resolved.expert_hybrid > 2)
-      return fail("CUDA expert_hybrid expects 0, 1 or 2. Remove it for automatic scheduling.");
     const auto path = interfaces::backend_opt_get(options, "expert_path");
-    if (resolved.expert_hybrid_given && ((path == "hybrid" && !resolved.expert_hybrid) ||
-                                        (path == "mapped" && resolved.expert_hybrid)))
-      return fail("CUDA expert_path and expert_hybrid conflict. Set only one.");
-    // An option that hands experts to the CPU is refused on a model whose experts it cannot compute.  There
-    // expert_path=exact, which names no processor, only the GPU's bits, is the mapped path.
-    if (const std::string why = cpu_path_refusal(*desc); !why.empty()) {
-      if (path == "exact") resolved.expert_path = int(ExpertPath::mapped);
-      const auto given = ExpertPath(resolved.expert_path);
-      if (given == ExpertPath::hybrid)
-        return fail(why + ". Use expert_path=mapped instead of expert_path=" + expert_path_name(given) + ".");
-      if (resolved.expert_hybrid)
-        return fail(why + ". Use expert_path=mapped instead of expert_hybrid=" +
-                    std::to_string(resolved.expert_hybrid) + ".");
+    // expert_path=exact, which names no processor, only the GPU's bits, is the mapped path on latent experts.  An
+    // option that hands experts to the CPU is refused on a model whose experts it cannot compute.
+    if (path == "exact" && latent_experts(*desc)) resolved.expert_path = int(ExpertPath::mapped);
+    if (resolved.expert_path == int(ExpertPath::hybrid)) {
+      const std::string why = cpu_path_refusal(*desc, resolved.packed_blocks);
+      if (!why.empty()) return fail(why + ". Use expert_path=mapped instead of expert_path=hybrid.");
     }
     audit::start(resolved.alloc_audit.c_str());
     // Draft-only experts held in fewer bits: everything below (the estimate, the plan, bind) reads their new views.
@@ -1644,13 +1629,8 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       resolved.cpu_quota_milli = opts->cpu_quota_milli;
       resolved.round_rows = opts->round_rows > 0 ? opts->round_rows : 1;
     }
-    std::string nvfp4_decode, expert_path;
+    std::string nvfp4_decode;
     resolve_nvfp4_decode(*desc, &resolved, &nvfp4_decode);
-    try {
-      resolve_expert_path(&resolved, &expert_path);
-    } catch (const std::exception& e) {
-      return fail_exception(e, "open_model: ");
-    }
     if (!nvfp4_inputs(*desc, &resolved.kernels.prefill_fp4, &err)) return fail(err);
     if (resolved.embed == 0) {
       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
@@ -1710,6 +1690,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     resolved.kernels.fp8_mma = dev_cc >= 90 && code_cc >= 89;
     // FP8 tensor cores summing in binary16 (prompt attention, flash_fp8): sm_89 and later.
     resolved.kernels.flash_fp8 = resolved.kernels.flash_fp8 && dev_cc >= 89 && code_cc >= 89;
+    resolved.kernels.moe_pass_mxfp8 = resolved.kernels.moe_pass_mxfp8 && moe_mxfp4_mxfp8_supported();
     // The GPU's own table, else its architecture's, unless the options name one or none.
     if (!resolve_tuning(&resolved, &err)) return fail(err);
     const int grid_rows = std::min(prop.maxGridSize[1], prop.maxGridSize[2]);
@@ -1747,7 +1728,6 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       const std::string table = gemm_tuning_label(m->opt.kernels.tuning, m->opt.kernels.tuning_arch, dev_cc);
       std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s\n", describe(m->opt).c_str(), table.c_str());
       if (!nvfp4_decode.empty()) std::fprintf(stderr, "flyx-cuda: NVFP4 decode %s\n", nvfp4_decode.c_str());
-      if (!expert_path.empty()) std::fprintf(stderr, "flyx-cuda: expert path %s\n", expert_path.c_str());
       // (tests/e2e/inkling2_test.cpp reads this line)
       if (far_table != m->opt.kernels.attn_round_far)
         std::fprintf(stderr,
@@ -2211,7 +2191,8 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
       drain_model_weight_streams(m);
     }
     try {
-      paged::prepare_cpu_cold_experts(m, layout->objects, layout->n_objects, layout->n_cold_splits, "place_weights");
+      paged::prepare_cpu_cold_experts(m, layout->objects, layout->n_objects, layout->cold_splits,
+                                      layout->n_cold_splits, "place_weights");
     } catch (const std::exception& e) {
       return fail_exception(e, "place_weights: ");
     }
@@ -2298,7 +2279,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     }
     if (m->batch) m->batch->drain_seq_sides();
     try {
-      paged::prepare_cpu_cold_experts(m, plan->objects, plan->n_objects, plan->n_cold_splits, op);
+      paged::prepare_cpu_cold_experts(m, plan->objects, plan->n_objects, plan->cold_splits, plan->n_cold_splits, op);
     } catch (const std::exception& e) {
       const int rc = fail_exception(e, std::string(op) + ": ");
       return rc == -1 && dynamic_cast<const OutOfHostMemory*>(&e) ? FLYX_ERR_HOST_OOM : rc;
@@ -2358,7 +2339,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     const auto pub_t2 = std::chrono::steady_clock::now();
     paged::bind_active_class_objects(m, plan->cold_splits, plan->n_cold_splits);
     if (is_decode) paged::settle_paged_weights(m, *plan);
-    if (is_decode && m->paged_any_cpu_decode) {
+    if (is_decode && (m->paged_any_cpu_decode || m->paged_cache_split_decode)) {
       if (auto* pool = m->cpu_workers()) pool->resume();
     }
     m->paged->fill_live_host_tier(plan->objects, plan->n_objects, plan->out_object_host_tier);

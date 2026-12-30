@@ -63,14 +63,6 @@ struct Q8PassSmem {
   float red[RED > 0 ? RED : 1];
 };
 
-// The floats of moe_act8_store's red: none where a warp holds a block of 32 columns (CT eights of them).
-template <bool ACT8, int CT, int WM, int BN>
-constexpr int kAct8Red = ACT8 && CT < 4 ? WM * BN : 0;
-
-// What a pass kernel does with its sums: nothing (the down GEMM, a gate|up GEMM's raw rows), the activation of a gate
-// and an up row (MoeAct), or a gateless expert's, relu2 of an up row (FLYX_MOE_RELU2; staged for the down pass alone).
-enum class PassAct { none, glu, relu2 };
-
 // Row r's scale in a unit's: rows 2 t4, 2 t4 + 1 of n8 tiles 2 p and 2 p + 1 at 16 p + 4 t4 .. + 3.
 __device__ __forceinline__ int xs_pos(int r) {
   return (r & ~15) | (((r >> 1) & 3) << 2) | (((r >> 3) & 1) << 1) | (r & 1);

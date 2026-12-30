@@ -108,6 +108,7 @@ void size_cpu_mailbox(flyx_bmodel* m) {
     if (!moe || !moe->described_experts) continue;
     const auto layout = paged_group_layout(*moe->described_experts, 1);
     (void)cold_cpu_projection_fit(m, *moe, layout, nullptr, &k, &n);
+    if (cache_split_asked(m)) (void)cache_split_fit(*moe, layout, nullptr, &k, &n);
   }
   m->cpu_execution->set_mailbox_shape(k, n);
 }

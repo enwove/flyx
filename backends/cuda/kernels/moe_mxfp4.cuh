@@ -27,6 +27,14 @@ __device__ __forceinline__ Mxfp4Expert mxfp4_expert(int e, const ExpertGroupTabl
           gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr};
 }
 
+// What a pass kernel does with its sums: nothing (the down GEMM, a gate|up GEMM's raw rows), the activation of a gate
+// and an up row (MoeAct), or a gateless expert's, relu2 of an up row (FLYX_MOE_RELU2; staged for the down pass alone).
+enum class PassAct { none, glu, relu2 };
+
+// The floats of moe_act8_store's red: none where a warp holds a block of 32 columns (CT eights of them).
+template <bool ACT8, int CT, int WM, int BN>
+constexpr int kAct8Red = ACT8 && CT < 4 ? WM * BN : 0;
+
 // A round's four warps per column set always add their partial sums in this order.
 template <bool FUSE_ACT, int T, class Smem, class Stage, class Mul>
 __device__ __forceinline__ void mxfp4_round(Smem& sm, float (&acc)[T][4], int spans, Stage stage, Mul mul,
