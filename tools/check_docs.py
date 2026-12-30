@@ -96,7 +96,7 @@ def _extract_links(text: str) -> list[str]:
 
 # The one place a backend reads FLYX_* variables of its own: the CUDA backend's table of the legacy environment
 # spellings of some of its options, kEnvAliases ({"FLYX_<NAME>", "<name>", ...}), which resolve_options applies.
-_CUDA_BACKEND = "backends/cuda/backend.cpp"
+_CUDA_OPTIONS = "backends/cuda/options.cpp"
 
 
 def _cuda_env_aliases(src: str) -> list[tuple[str, str]]:
@@ -123,7 +123,7 @@ def _check_raw_env(root: Path, bad: list[str]) -> None:
                 fix = ("make it a backend option (FLYX_BACKEND_OPTIONS, --backend-opt)" if layer == "backends"
                        else "register and resolve it through core/os/env.h")
                 bad.append(f"{rel}:{line}: raw read of {match[1]}; {fix}")
-            if layer in ("models", "backends") and rel != _CUDA_BACKEND:
+            if layer in ("models", "backends") and rel != _CUDA_OPTIONS:
                 for match in computed.finditer(src):
                     line = src.count("\n", 0, match.start()) + 1
                     bad.append(f"{rel}:{line}: getenv of a computed name; spell the variable out")
@@ -215,22 +215,22 @@ def main(root: str) -> int:
             if f"`{flag}`" not in server_doc:
                 bad.append(f"docs/server.md: missing CLI flag `{flag}` from {src_rel}")
 
-    cuda_src = _read(os.path.join(root, _CUDA_BACKEND))
+    cuda_src = _read(os.path.join(root, _CUDA_OPTIONS))
     keys: set[str] = set()
     m_specs = re.search(r"const std::vector<OptionSpec>& option_specs\(\)(.*?)return specs;", cuda_src, re.S)
     if not m_specs:
-        bad.append(f"{_CUDA_BACKEND}: failed to locate option_specs()")
+        bad.append(f"{_CUDA_OPTIONS}: failed to locate option_specs()")
     else:
         body = m_specs.group(1)
-        keys = set(re.findall(r'(?:_opt\(|^\s*\{)"([a-z0-9_]+)"', body, re.M))
+        keys = set(re.findall(r'_opt(?:<[^>]*>)?\(\s*"([a-z0-9_]+)"', body))
         if not keys:
-            bad.append(f"{_CUDA_BACKEND}: failed to extract any CUDA backend options")
+            bad.append(f"{_CUDA_OPTIONS}: failed to extract any CUDA backend options")
         for key in sorted(keys):
             if f"`{key}`" not in server_doc:
-                bad.append(f"docs/server.md: missing CUDA backend option `{key}` from {_CUDA_BACKEND}")
+                bad.append(f"docs/server.md: missing CUDA backend option `{key}` from {_CUDA_OPTIONS}")
     aliases = _cuda_env_aliases(cuda_src)
     if not aliases:
-        bad.append(f"{_CUDA_BACKEND}: failed to locate the options' environment spellings (kEnvAliases)")
+        bad.append(f"{_CUDA_OPTIONS}: failed to locate the options' environment spellings (kEnvAliases)")
 
     env_src = _read(os.path.join(root, "core/os/env.h"))
     env_vars = set(re.findall(r'"((?:FLYX|HF)_[A-Z0-9_]+)"', env_src))
@@ -246,9 +246,9 @@ def main(root: str) -> int:
         bad.append(f"docs/server.md: missing environment variable row for `{var}`")
     for env, option in aliases:
         if env != "FLYX_" + option.upper():
-            bad.append(f"{_CUDA_BACKEND}: kEnvAliases spells option `{option}` `{env}`, not `FLYX_{option.upper()}`")
+            bad.append(f"{_CUDA_OPTIONS}: kEnvAliases spells option `{option}` `{env}`, not `FLYX_{option.upper()}`")
         if keys and option not in keys:
-            bad.append(f"{_CUDA_BACKEND}: kEnvAliases gives `{env}` to `{option}`, which is no backend option")
+            bad.append(f"{_CUDA_OPTIONS}: kEnvAliases gives `{env}` to `{option}`, which is no backend option")
         if env in env_rows and f"`{option}`" not in env_rows[env]:
             bad.append(f"docs/server.md: the `{env}` row must name the backend option it sets, `{option}`")
 

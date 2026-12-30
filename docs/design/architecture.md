@@ -50,7 +50,7 @@ models/               Architecture descriptions (blocks, weights, state) and Pro
   formats/            Bidirectional chat formats: detection, reply parsing (tags/calls), XGrammar structural tags,
                       and byte-identical native renderers (qwen35.cpp; mistral.cpp, NemoChonk's)
 backends/cpu_ref/     Independent float64 reference backend (shared library)
-backends/cuda/        CUDA 13 backend (shared library): backend.h, blocks.h, backend.cpp, drafter_family.h (the
+backends/cuda/        CUDA 13 backend (shared library): backend.h, blocks.h, backend.cpp, options.cpp, drafter_family.h (the
                       drafters by paradigm: step MTP / KV-shared MTP / EAGLE-4, block DFlash2 / DSpark /
                       DSpine; the model's table of their blocks and a sequence's scratch for them)
   kernels/            CUDA kernels by op family (gemm*, attention*, gdn*, rows, sampling, draft, tree, vision);

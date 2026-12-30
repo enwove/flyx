@@ -5904,6 +5904,19 @@ void env_aliases() {
     std::string err;
     require(parse_options(text, &o, &err) == (want >= 0) && (want < 0 || o.expert_cache_cpu_share == want), text);
   }
+  // A value an option does not take is refused with those it does; a name of the same value reads back as the first
+  // one, and an option a load may set is described wherever it was given.
+  for (const auto& [text, why] :
+       {std::pair{"embed=disk", "embed takes auto, host or gpu, not \"disk\""},
+        std::pair{"graphs=2", "graphs takes 0 or 1, not \"2\""},
+        std::pair{"stage_blocks=0", "stage_blocks takes 1 or more"}, std::pair{"guess=16", "guess takes 0 to 15"}}) {
+    BackendOptions o;
+    std::string err;
+    require(!parse_options(text, &o, &err) && err == why, err.c_str());
+  }
+  require(describe(resolved("vision=cpu,qsa_host_store=0,pdl=0,moe_pairs_f16=0", {})) ==
+              "pdl=0,vision=host,moe_pairs_f16=0,qsa_host_store=exact",
+          "options are described by one name a value, and those given at their default too");
   // ple_unpinned names what a PLE table placed in host memory becomes where it finds no page-locked room; unset, the
   // open's placement decides (bind.cpp: read from its file under FLYX_PLE_AUTO, a copy under FLYX_PLE_HOST).
   require(BackendOptions{}.ple_unpinned == -1, "ple_unpinned left to the open's placement by default");

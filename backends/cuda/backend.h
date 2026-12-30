@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The CUDA backend's internals, shared by its host sources:
-//   backend.cpp         the ABI table, probe, open (options), close
+//   backend.cpp         the ABI table, probe, open, close
+//   options.cpp         the table of the options (BackendOptions), its parser and description
 //   blocks.h the model as blocks and the state table
 //   loader/bind.cpp     the description's tables -> blocks and state, weights laid out for the kernels
 //   loader/weights.cpp  weights onto the device, the NVFP4 copies drafting reads
@@ -182,7 +183,7 @@ inline void destroy_side(SideStream& s) {
 //                         Same bits; non-default overrides require FLYX_TUNE_CANDIDATES=ON (every applicable kv/hd).
 //                         (rows_attention=cores, rows_attention_parts, rows_attention_q=fp8, sc_cluster=4,
 //                         attn_full_tiles=0, qsa_union=f16 and index_prec=fp32|fp16 too: their kernels
-//                         are no default's, and a release build refuses them: backend.cpp, with_candidates)
+//                         are no default's, and a release build refuses them: options.cpp, with_candidates)
 //   qsa_union=auto|off|f16|e4m3  a prompt pass's QSA attention (head dim 256, FP8 caches; the pass's rows in chunks
 //                         of 512 from its first but a last chunk of fewer than 128 rows): the BlockUnion kernel on
 //                         e4m3 tensor cores where its code is sm_90's, else the per-row kernels (auto, e4m3); on
@@ -429,7 +430,7 @@ int effective_hybrid_threads(const BackendOptions& o);
 int dense_cpu_mlp_threads(const BackendOptions& o);
 // The environment as apply_env_aliases reads it (null: std::getenv; tests pass their own).
 using EnvLookup = const char* (*)(const char* name);
-// The options' legacy environment spellings (backend.cpp's kEnvAliases, docs/server.md): FLYX_SC_CLUSTER for option
+// The options' legacy environment spellings (options.cpp's kEnvAliases, docs/server.md): FLYX_SC_CLUSTER for option
 // sc_cluster and so on; a variable unset, empty or not an integer leaves its option as it is.
 void apply_env_aliases(BackendOptions* o, EnvLookup lookup = nullptr);
 // The options a load runs with: those environment spellings, then `text` (FLYX_BACKEND_OPTIONS and --backend-opt),
