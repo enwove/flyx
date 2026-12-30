@@ -1372,6 +1372,40 @@ static void dsa_attention_tree(int nh, int Q, int keep, int base, int R) {
   for (void* ptr : std::initializer_list<void*>{d_tree, out, scores, selected}) CK(cudaFree(ptr));
 }
 
+// Two tiles large enough to lend their output for packed keys. The second must leave the first tile's
+// attention intact. Compare with smaller tiles that cannot lend their output, all on a non-default stream.
+static void dsa_lent_output() {
+  constexpr int rows = 288, base = 16384, stride = base + rows + 2, tile = 48;
+  seed("dsa_lent_output", rows, base);
+  const DsaLayer layer(16, 4, 128, base, rows);
+  const KvRef kv{layer.dK, layer.dV, nullptr, nullptr};
+  IndexCache cache = layer.cache();
+  DevParams* p = params(base);
+  float* scores = dev<float>(size_t(tile) * stride);
+  int* selected = dev<int>(size_t(rows) * layer.keep);
+  const size_t values = rows * layer.row();
+  float* out = dev<float>(values);
+  KernelOptions ko = opts(TL);
+  ko.flash_fp8 = true;
+  Launch l = TL;
+  l.opt = &ko;
+  CK(cudaStreamCreateWithFlags(&l.st, cudaStreamNonBlocking));
+  CK(cudaDeviceSynchronize());  // inputs uploaded on the default stream
+  auto run = [&](int attend_tile) {
+    indexed_attention(layer.index(), layer.proj, cache, scores, stride, selected, layer.dq, kv, layer.nh, 1,
+                      DsaLayer::kHd, nullptr, 0, out, rows, p, nullptr, l.st, tile, nullptr, 1, true, nullptr,
+                      nullptr, 0, attend_tile, &l);
+    CK(cudaStreamSynchronize(l.st));
+    return dsa_bytes(out, values * sizeof(float));
+  };
+  const auto expected = run(tile);
+  CK(cudaMemsetAsync(out, 0xff, values * sizeof(float), l.st));
+  dsa_check(run(rows / 2) == expected, "DSA packed keys leave earlier attention tiles intact");
+  CK(cudaStreamDestroy(l.st));
+  for (void* ptr : std::initializer_list<void*>{out, scores, selected, p}) CK(cudaFree(ptr));
+  dsa_free(cache);
+}
+
 // indexed_attention in DSA mode at NemoChonk's shapes (16 / 1 x 256 with 4 x 128, 32 / 1 x 256 with 8 x 128): a round's
 // rows and a prompt pass's across the dense-to-sparse boundary and past it, tree rows, and compact_index.
 void test_dsa_attention() {
@@ -1382,6 +1416,7 @@ void test_dsa_attention() {
   dsa_attention_rows(32, 8, 128, 200, 37, true);
   dsa_attention_tree(16, 4, 32, 100, 8);
   dsa_attention_tree(32, 8, 64, 150, 12);
+  if (compiled_arch() >= 89) dsa_lent_output();
 }
 
 // An MTP layer's context keys (params_at, then index_keys with the keys read apart from the queries): row r's key goes

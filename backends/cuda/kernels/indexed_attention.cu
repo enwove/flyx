@@ -4680,8 +4680,9 @@ void select_groups(SparseIndex ix, const float* scores, int stride, int* selecte
     const size_t cand_elems = size_t(n) * kQsaSelectChunks * ix.keep;
     float* cand_scores = static_cast<float*>(select_scratch);
     int* cand_ids = reinterpret_cast<int*>(cand_scores + cand_elems);
-    const int chunks = select_chunks(max_groups, ix.keep);
-    with_select_slots(ceil_div(max_groups, chunks), [&](auto slots) {
+    // Cover even a tightly packed score row. A replay with fewer groups skips its spare blocks.
+    const int chunks = select_chunks(stride, ix.keep);
+    with_select_slots(ceil_div(stride, chunks), [&](auto slots) {
       constexpr int S = decltype(slots)::value;
       if (L)
         launch_dependent(k_select_groups_stage1<S, Key>, dim3(chunks, n), dim3(kSelectThreads),

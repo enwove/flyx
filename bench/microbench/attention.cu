@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/indexer_fp8.h"
 #include "backends/cuda/variants/attention_rows.h"
 #include "bench/microbench/bench.cuh"
 
@@ -939,16 +940,18 @@ void bench_dsa(int argc, char** argv) {
   cudaDeviceProp prop{};
   CK(cudaGetDeviceProperties(&prop, 0));
   const bool prefill = rows > FLYX_MAX_ROWS;
-  const bool fp8_cores = prefill && prop.major * 10 + prop.minor >= 89 && compiled_arch() >= 89;
+  const bool fp8_cores = prop.major * 10 + prop.minor >= 89 && compiled_arch() >= 89;
   KernelOptions fp8 = g_bench_opts;
   fp8.flash_fp8 = true;
   KernelOptions own = g_bench_opts;
   own.flash_fp8 = false;
-  std::printf("DSA indexer, %d x %d heads, keep %d, a pass of %d rows: us a pass\n", heads, dim, keep, rows);
+  std::printf("DSA indexer, %d x %d heads, keep %d, %s of %d rows: us a call\n", heads, dim, keep,
+              prefill ? "prefill" : "decode", rows);
+  if (prefill) std::printf("fp8 +buf offers the attention output for key conversion where it fits.\n");
   const size_t output = size_t(rows) * 16 * 256;
-  float* out = mem.alloc<float>(output);
+  float* out = prefill && fp8_cores ? mem.alloc<float>(output) : nullptr;
   std::printf("%9s %5s | %10s %10s %10s | %10s %10s %10s | %6s\n", "ctx", "tile", "scores", "select", "both",
-              "fp8 scores", "fp8 both", "fp8 lent", "ratio");
+              "fp8 scores", "fp8 both", "fp8 +buf", "ratio");
   for (int ctx : ctxs) {
     const int stride = prefill ? (ctx + 2) & ~1 : ctx + 1;
     const int tile = std::min({rows, kIndexTileMax, std::max(FLYX_MAX_ROWS, int(kQsaScoreBudget / (size_t(stride) * 4)))});
@@ -982,7 +985,8 @@ void bench_dsa(int argc, char** argv) {
     };
     const double sc = us(own, true, false), sel = us(own, false, true), both = us(own, true, true);
     std::printf("%9d %5d | %10.1f %10.1f %10.1f | ", ctx, tile, sc, sel, both);
-    if (!fp8_cores) {
+    const Launch fp8_launch{st, &g_bench_scratch, &fp8};
+    if (!fp8_cores || !dsa_fp8_takes(ix, proj, cache, nullptr, prefill, &fp8_launch)) {
       std::printf("%10s %10s %10s | %6s\n", "-", "-", "-", "-");
       continue;
     }
