@@ -177,9 +177,11 @@ min_blocks = 2
 with tempfile.TemporaryDirectory() as d:
     table = Path(d) / "a.toml"
     mtimes = {}
-    for rules, changed in (("", None), (GDN_RULE, "gdn_tables.inc"),
-                           (GDN_RULE + ATTENTION_ROWS, "attention_rows_tables.inc")):
-        table.write_text(OWN + rules, encoding="utf-8")
+    rules = OWN + GDN_RULE + ATTENTION_ROWS
+    for content, changed in ((OWN, None), (OWN + GDN_RULE, "gdn_tables.inc"),
+                             (rules, "attention_rows_tables.inc"),
+                             (rules.replace("GPU A", "GPU X"), "gemm_tables.inc")):
+        table.write_text(content, encoding="utf-8")
         gen.main(["--candidates", CANDIDATES, "--out-dir", d, str(table)])
         headers = list(Path(d).glob("*.inc"))
         if changed:

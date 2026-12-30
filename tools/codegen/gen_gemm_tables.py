@@ -1501,24 +1501,25 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
         headers[name] = lines
         return lines
 
-    out = gemm = header("gemm_tables.inc", "flyx/arch_tables.inc", macros=True)
+    blocks = header("gemm_blocks_tables.inc", "flyx/arch_tables.inc", macros=True)
+    out = gemm = header("gemm_tables.inc", "flyx/gemm_blocks_tables.inc", macros=True)
 
-    def emit_xmacro(macro: str, comment: str, items):
+    def emit_xmacro(out, macro: str, comment: str, items):
         out.append(f"// {comment}")
         out.append(f"#define {macro}(X) \\")
         out.extend(f"  X({i}, {', '.join(str(x) for x in v)}) \\" for i, v in enumerate(items))
         out.append("")
         out.append(f"#define {macro}_COUNT {len(items)}")
 
-    emit_xmacro("FLYX_BF16_SKINNY", "X(index, nt, warps, unroll)", c.bf16)
-    emit_xmacro("FLYX_BF16_MT", "X(index, nt, chunks, unroll, parts)", c.mt)
-    emit_xmacro("FLYX_FP4_SKINNY", "X(index, span, chunks, nt, warps, unroll, bn, cw, stages, split, wa)", c.fp4)
-    emit_xmacro("FLYX_BLOCKS_SKINNY", "X(index, nt, nw, kw)", c.blocks)
-    emit_xmacro("FLYX_BLOCKS_Q8", "X(index, bn, qk, bm)", c.q8)
-    emit_xmacro("FLYX_BLOCKS_ROUND", "X(index, rows, columns, ahead, warps, staged, parts)", c.rounds)
-    emit_xmacro("FLYX_MOE_DP4A", "X(index, columns, units): 0 and 0, the original tiles", c.moe)
-    out.append("")
-    out.append(namespace)
+    emit_xmacro(gemm, "FLYX_BF16_SKINNY", "X(index, nt, warps, unroll)", c.bf16)
+    emit_xmacro(gemm, "FLYX_BF16_MT", "X(index, nt, chunks, unroll, parts)", c.mt)
+    emit_xmacro(gemm, "FLYX_FP4_SKINNY", "X(index, span, chunks, nt, warps, unroll, bn, cw, stages, split, wa)", c.fp4)
+    emit_xmacro(blocks, "FLYX_BLOCKS_SKINNY", "X(index, nt, nw, kw)", c.blocks)
+    emit_xmacro(blocks, "FLYX_BLOCKS_Q8", "X(index, bn, qk, bm)", c.q8)
+    emit_xmacro(blocks, "FLYX_BLOCKS_ROUND", "X(index, rows, columns, ahead, warps, staged, parts)", c.rounds)
+    emit_xmacro(gemm, "FLYX_MOE_DP4A", "X(index, columns, units): 0 and 0, the original tiles", c.moe)
+    blocks.extend(["", namespace])
+    gemm.extend(["", namespace])
     out.append("// The families of rules a table may have beside its shapes (bit i: the i-th), as the defaults have them.")
     out.append("enum : unsigned {")
     out += [f"  kFamily{''.join(w.capitalize() for w in f.split('_'))} = {1 << i}u," for i, f in enumerate(FAMILIES)]
@@ -1742,16 +1743,18 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
     out = gemm
 
     def emit_mat(name, mat):
-        out.append(f"inline constexpr unsigned {name}[{n_buckets}][{len(GGML_TYPES)}] = {{")
+        blocks.append(f"inline constexpr unsigned {name}[{n_buckets}][{len(GGML_TYPES)}] = {{")
         for row in mat:
-            out.append("    {" + ", ".join(f"{v:#x}u" for v in row) + "},")
-        out.append("};")
+            blocks.append("    {" + ", ".join(f"{v:#x}u" for v in row) + "},")
+        blocks.append("};")
     emit_mat("kReachRoundDp4a", reach["round_dp4a"])
     emit_mat("kReachRoundGlu", reach["round_glu"])
     # kReachRoundTc bits: 0:mma8 1:mma16 2:cols8 3:split8 4:split16 5:split_cols8 6:warps8 7:warps16 8:split1_8
     # 9:split1_16 10:warps8_8 11:warps8_16 12:split_wide (ROUND_WIDE_TC_BIT, a wide round's 17 to 32 rows)
     emit_mat("kReachRoundTc", reach["round_tc"])
     emit_mat("kReachBlocksQ8", reach["blocks_q8"])
+    blocks.append(f"inline constexpr unsigned kReachBlocksSkinny[{n_buckets}] = {{" +
+                  ", ".join(f"{v:#x}u" for v in reach["blocks_skinny"]) + "};")
     # bit i: moe_dp4a configuration i for fused gate|up and down ([arch_bucket][rows > 1][ggml_type]);
     # kReachMoeDownHalf bit c (1u << 1, 1u << 2, 1u << 4): half-warp down tile C outputs/half-warp.
     for name, key_name in (("kReachMoeDp4a", "moe"), ("kReachMoeDownDp4a", "moe_down"),
@@ -1763,8 +1766,6 @@ def emit(c: Compiled, skus, rules, families, archs=(), strata_placement=(), sku_
                 out.append("        {" + ", ".join(f"{v:#x}u" for v in row) + "},")
             out.append("    },")
         out.append("};")
-    out.append(f"inline constexpr unsigned kReachBlocksSkinny[{n_buckets}] = {{" +
-               ", ".join(f"{v:#x}u" for v in reach["blocks_skinny"]) + "};")
     out.append("inline constexpr unsigned kReachBf16Mt[7] = {" + ", ".join(f"{v:#x}u" for v in reach["mt"]) + "};")
     # The NVFP4 configurations' mask holds 64 (REACH_BITS), the others' 32.
     for name, key_name, ctype, suffix in (("kReachBf16Skinny", "bf16", "unsigned", "u"),

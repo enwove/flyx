@@ -12,8 +12,8 @@
 # bucket_accepts: sm_80's cubin takes sm_89's tables only where there is no sm_89 cubin).
 file(GLOB FLYX_TUNING_TABLES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/variants/*/tables/*.toml)
 set(FLYX_GEN_DIR ${CMAKE_BINARY_DIR}/generated)
-set(FLYX_GEMM_TABLES gemm_tables.inc arch_tables.inc gdn_tables.inc attention_rows_tables.inc
-                     flash_gqa_tables.inc prefill_tables.inc strata_tables.inc)
+set(FLYX_GEMM_TABLES arch_tables.inc gemm_tables.inc gemm_blocks_tables.inc gdn_tables.inc
+                     attention_rows_tables.inc flash_gqa_tables.inc prefill_tables.inc strata_tables.inc)
 list(TRANSFORM FLYX_GEMM_TABLES PREPEND "${FLYX_GEN_DIR}/flyx/")
 string(REPLACE ";" "," FLYX_CUDA_ARCHS_ARG "${FLYX_CUDA_ARCHS}")
 add_custom_command(
