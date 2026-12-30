@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import shutil
 import tempfile
 import threading
 import unittest
@@ -131,6 +132,41 @@ class FixtureCacheTest(unittest.TestCase):
         self.assertEqual(len(self.generated), 1)
         os.environ["FLYX_FIXTURE_CACHE"] = str(self.root / "fresh-cache")
         self.build("fourth")
+        self.assertEqual(len(self.generated), 2)
+
+    def test_failed_publish(self):
+        def fail(src, dst):
+            dst.write_bytes(b"partial")
+            raise OSError("disk full")
+
+        with patch.object(shutil, "copyfile", fail):
+            self.build("first")
+        self.assertFalse(list(self.cache.rglob("*.zip")))
+        self.build("first")
+        self.assertEqual(len(self.generated), 1)
+
+    def test_oversized_snapshot(self):
+        # Even the ZIP headers count against the budget. The private files must still work.
+        with patch.object(fixture_cache, "MAX_CACHE", 128):
+            self.build("first")
+            self.build("first")
+        self.assertFalse(list(self.cache.rglob("*.zip")))
+        self.assertEqual(len(self.generated), 1)
+
+    def test_concurrent_eviction(self):
+        # Two different input sets, each too large to keep alongside the other.
+        copied = threading.Barrier(2, timeout=10)
+        copy = shutil.copyfile
+
+        def together(src, dst):
+            copy(src, dst)
+            copied.wait()
+
+        with patch.object(fixture_cache, "MAX_CACHE", 512), patch.object(shutil, "copyfile", together):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                list(pool.map(self.build, ("first", "second"), ("a" * 64, "b" * 64)))
+        pack, = self.cache.rglob("*.zip")
+        self.build("third", pack.name[:64])
         self.assertEqual(len(self.generated), 2)
 
     def test_unavailable_share(self):

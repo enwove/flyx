@@ -2,7 +2,6 @@
 """Reuse generated test inputs across build trees and, optionally, a trusted shared directory."""
 from contextlib import ExitStack, suppress
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -17,7 +16,6 @@ import zipfile
 from filelock import FileLock
 
 
-MAX_ENTRY = 256 << 20
 MAX_CACHE = 1 << 30
 PACK = re.compile(r"([0-9a-f]{64})-(\d+)-([0-9a-f]{64})\.zip")
 
@@ -74,10 +72,24 @@ def _current(stamp, digest, required):
         return False
 
 
-def _restore(folder, stage, digest, required):
-    if folder is None:
-        return None
-    # Read once, sequentially. A mounted object store can show a writer's file before the last byte arrives.
+def _unpack(path, stage, digest, required, checksum):
+    with path.open("rb") as src:
+        if hashlib.file_digest(src, "sha256").hexdigest() != checksum:
+            raise ValueError(f"incomplete or damaged {path}")
+        src.seek(0)
+        with zipfile.ZipFile(src) as z:
+            if z.comment != digest.encode() or not set(required).issubset(z.namelist()):
+                raise ValueError(f"wrong inputs or missing outputs in {path}")
+            if sum(e.file_size for e in z.infolist()) > MAX_CACHE:
+                raise ValueError(f"oversized contents in {path}")
+            for entry in z.infolist():
+                if entry.compress_type != zipfile.ZIP_STORED or not re.fullmatch(
+                        r"[\w-][\w.-]*(/[\w-][\w.-]*)*", entry.filename):
+                    raise ValueError(f"unexpected entry in {path}")
+            z.extractall(stage)
+
+
+def _restore(folder, stage, digest, required, download):
     try:
         paths = sorted(folder.glob(f"{digest}-*.zip"), reverse=True)
     except OSError as exc:
@@ -90,48 +102,55 @@ def _restore(folder, stage, digest, required):
         try:
             if path.is_symlink():
                 continue
-            with path.open("rb") as src:
-                data = src.read(MAX_ENTRY + 1)
-            if len(data) > MAX_ENTRY or hashlib.sha256(data).hexdigest() != match[3]:
-                raise ValueError(f"incomplete or damaged {path}")
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                if z.comment != digest.encode() or not set(required).issubset(z.namelist()):
-                    raise ValueError(f"wrong inputs or missing outputs in {path}")
-                for entry in z.infolist():
-                    if entry.compress_type != zipfile.ZIP_STORED or not re.fullmatch(
-                            r"[\w-][\w.-]*(/[\w-][\w.-]*)*", entry.filename):
-                        raise ValueError(f"unexpected entry in {path}")
-                z.extractall(stage)
+            # Read a remote object once, sequentially. Verify and unpack the same local bytes.
+            if path.stat().st_size > MAX_CACHE:
+                raise ValueError(f"oversized archive {path}")
+            if download is not None:
+                with path.open("rb") as src, download.open("wb") as dst:
+                    while block := src.read(1 << 20):
+                        if dst.tell() + len(block) > MAX_CACHE:
+                            raise ValueError(f"oversized archive {path}")
+                        dst.write(block)
+            _unpack(download or path, stage, digest, required, match[3])
             print(f"fixture cache: restored {path}")
-            return path, data
+            return path
         except (ValueError, OSError, RuntimeError, zipfile.BadZipFile) as exc:
             _warn(exc)
+            if download is not None:
+                with suppress(OSError):
+                    download.unlink(missing_ok=True)
             if stage.exists():
                 shutil.rmtree(stage)
     return None
 
 
-def _pack(stage, files, digest):
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as z:
+def _pack(stage, files, digest, archive):
+    if sum((stage / name).stat().st_size for name in files) > MAX_CACHE:
+        raise ValueError("fixture exceeds the cache entry limit")
+    with zipfile.ZipFile(archive, "w") as z:
         z.comment = digest.encode()
         for name in files:
-            if buf.tell() + (stage / name).stat().st_size > MAX_ENTRY:
-                raise ValueError("fixture exceeds the cache entry limit")
             z.write(stage / name, name)
-    return buf.getvalue()
+    if archive.stat().st_size > MAX_CACHE:
+        raise ValueError("fixture exceeds the cache entry limit")
 
 
-def _publish(folder, digest, data):
+def _publish(folder, digest, archive, checksum):
     # Use immutable, independently verifiable objects. No shared locks or atomic renames on network storage.
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        name = f"{digest}-{time.time_ns()}-{hashlib.sha256(data).hexdigest()}.zip"
-        (folder / name).write_bytes(data)
-        print(f"fixture cache: saved {folder / name}")
-        used = len(data)
-        older = [p for p in folder.glob("*.zip") if p.name != name and PACK.fullmatch(p.name) and not p.is_symlink()]
-        for path in sorted(older, key=lambda p: p.stat().st_mtime_ns, reverse=True):
+        target = folder / f"{digest}-{time.time_ns()}-{checksum}.zip"
+        try:
+            shutil.copyfile(archive, target)
+        except OSError:
+            with suppress(OSError):
+                target.unlink(missing_ok=True)
+            raise
+        print(f"fixture cache: saved {target}")
+        # Give concurrent writers the same eviction order, even when timestamps tie.
+        entries = [p for p in folder.glob("*.zip") if PACK.fullmatch(p.name) and not p.is_symlink()]
+        used = 0
+        for path in sorted(entries, key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True):
             used += path.stat().st_size
             if used > MAX_CACHE:
                 path.unlink(missing_ok=True)
@@ -151,11 +170,10 @@ def ensure(out, group, inputs_digest, required, generate):
     with ExitStack() as stack, tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         stage = Path(tmp) / "assets"
         publish = []
-        data = None
+        archive = Path(tmp) / "snapshot.zip"
         for folder, local in _stores(stack, group, digest):
-            hit = _restore(folder, stage, digest, required)
-            if hit:
-                path, data = hit
+            path = _restore(folder, stage, digest, required, None if local else archive)
+            if path:
                 if local:
                     with suppress(OSError):
                         os.utime(path)
@@ -164,6 +182,7 @@ def ensure(out, group, inputs_digest, required, generate):
         else:
             stage.mkdir()
             generate(stage)
+            path = None
         files = {p.relative_to(stage).as_posix(): _checksum(p) for p in stage.rglob("*") if p.is_file()}
         if not set(required).issubset(files):
             raise RuntimeError(f"missing generated {group} fixtures")
@@ -173,10 +192,11 @@ def ensure(out, group, inputs_digest, required, generate):
 
         if publish:
             try:
-                if data is None:
-                    data = _pack(stage, files, digest)
+                if path is None:
+                    _pack(stage, files, digest, archive)
+                checksum = _checksum(archive)
                 for folder in publish:
-                    _publish(folder, digest, data)
+                    _publish(folder, digest, archive, checksum)
             except (OSError, ValueError) as exc:
                 _warn(exc)
 

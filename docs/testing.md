@@ -109,16 +109,16 @@ so that tests can set up their fixtures in parallel and CI can cache them separa
 |---|---|---|
 | `core/` | `make_assets` followed by `make_gguf_assets`, which reads the tiny models in place | `.inputs-core` and the individual GGUF generators' stamps |
 | `nemochonk/` | `make_nemochonk` | `nemochonk.stamp` |
-| `qwen4exp/` | `make_qwen4exp` | Generated on each run |
+| `qwen4exp/` | `make_qwen4exp` | `.inputs-qwen4exp` |
 | `inkling2/` | `inkling2_test`, with a directory per backend or variant | Other tests share the `cpu_ref/` fixture |
 | `pixtral_oracle/` | `pixtral_oracle.py` | Private to the oracle test |
 
 Generators with stamps rebuild when an input changes or an expected file is missing, including after a CI cache hit.
 The [CI cache groups](../tools/ci/README.md#caches) separate models with independent stamps even within `core/`.
 
-**Reusing tiny models across worktrees.** `make_assets` checks its private copy first, including the hashes of
-the intermediate files used by later tests. A fresh build can restore the same generator inputs and package
-versions from another build on the same platform. The local cache lives in `%LOCALAPPDATA%/flyx/fixtures` on
+**Reusing tiny models across worktrees.** `make_assets` and `make_qwen4exp` each check their private copy first,
+including the hashes of intermediate files used by later tests. A fresh build can restore a snapshot from another
+build on the same platform with the same generator inputs and package versions. The local cache lives in `%LOCALAPPDATA%/flyx/fixtures` on
 Windows or `$XDG_CACHE_HOME/flyx/fixtures` (default `~/.cache/flyx/fixtures`) elsewhere. Set `FLYX_FIXTURE_CACHE`
 to choose a local directory or to `off` to skip both caches. GitHub Actions uses its own cache by default.
 Each build gets separate files. Only one local process needs to generate a missing set at a time.

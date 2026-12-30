@@ -681,7 +681,7 @@ add_test(NAME make_assets
 set_tests_properties(make_assets PROPERTIES FIXTURES_SETUP assets)
 set(FLYX_FIXTURE_SHARE "" CACHE PATH "Existing trusted directory for sharing test fixtures across hosts")
 if(FLYX_FIXTURE_SHARE)
-  set_property(TEST make_assets APPEND PROPERTY ENVIRONMENT "FLYX_FIXTURE_SHARE=${FLYX_FIXTURE_SHARE}")
+  set_property(TEST make_assets make_qwen4exp APPEND PROPERTY ENVIRONMENT "FLYX_FIXTURE_SHARE=${FLYX_FIXTURE_SHARE}")
 endif()
 # The tiny models again as GGUF files, and random blocks of every GGML block
 # type with what the gguf package (a test dependency) decodes them to.
