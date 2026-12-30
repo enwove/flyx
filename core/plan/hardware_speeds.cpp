@@ -1096,13 +1096,21 @@ bool append_step_hbm_credits(const interfaces::ResourceManifest& m, const interf
     interfaces::ObjectKind k;
     if (kind_of(st.uses[i], &k)) order->push_back(i);
   }
-  std::sort(order->begin(), order->end(), [&](size_t a, size_t b) {
+  const auto earlier = [&](size_t a, size_t b) {
     const auto& x = st.uses[a];
     const auto& y = st.uses[b];
     if (x.object != y.object) return x.object < y.object;
     if (x.slice != y.slice) return x.slice < y.slice;
     return a < b;
-  });
+  };
+  // A layer lists its dense weights and often hundreds of expert groups in order, before its state and rows.
+  const auto tail = std::is_sorted_until(order->begin(), order->end(), earlier);
+  if (tail - order->begin() < order->end() - tail) {
+    std::sort(order->begin(), order->end(), earlier);
+  } else if (tail != order->end()) {
+    std::sort(tail, order->end(), earlier);
+    std::inplace_merge(order->begin(), tail, order->end(), earlier);
+  }
   for (size_t j = 0; j < order->size();) {
     const int object = st.uses[(*order)[j]].object;
     PrefillStepSpeeds::HbmCredit c;
