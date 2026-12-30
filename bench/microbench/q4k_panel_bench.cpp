@@ -268,40 +268,29 @@ void bench_shape(const MlpShape& sh, const std::vector<int>& thread_counts, cons
 
       // The float32 kernel (cold_dot), one thread only at M = 1 to save time
       if (run_f32 && (threads == n_phys || (threads == 1 && M == 1))) {
-        cuda::ExpertKernel gu_shared = nullptr, dn_shared = nullptr;
-        const auto gu_dot = cuda::cold_float_kernel(FLYX_DT_GGML_Q4_K, sh.gu_k(), CpuIsa::avx2, &gu_shared);
-        const auto dn_dot = cuda::cold_float_kernel(FLYX_DT_GGML_Q4_K, sh.dn_k(), CpuIsa::avx2, &dn_shared);
         const size_t gu_stride = size_t(gu_sb) * sizeof(ops::ggml::block_q4_K);
         const size_t dn_stride = size_t(dn_sb) * sizeof(ops::ggml::block_q4_K);
-        std::vector<int> slots(static_cast<size_t>(M));
-        std::iota(slots.begin(), slots.end(), 0);
-        cuda::ActRows gu_rows{slots.data(), M,   1,      sh.gu_k(), FLYX_DT_GGML_Q4_K,
-                              x_in.data(),  nullptr, 1.f, gu_dot,    nullptr};
-        cuda::ActRows dn_rows{slots.data(),   M,       1,   sh.dn_k(), FLYX_DT_GGML_Q4_K,
-                              act_mid.data(), nullptr, 1.f, dn_dot,    nullptr};
-        auto run_f32_mat = [&](const uint8_t* raw, int rows, int cols, size_t stride, const cuda::ActRows& ar,
-                               const float* x_ptr, auto dot, cuda::ExpertKernel shared, float* out) {
+        std::vector<int> out_rows(static_cast<size_t>(M));
+        std::iota(out_rows.begin(), out_rows.end(), 0);
+        auto run_f32_mat = [&](const uint8_t* raw, int rows, int cols, size_t stride, const float* x_ptr, float* out) {
+          std::vector<const float*> in(static_cast<size_t>(M));
+          for (int r = 0; r < M; ++r) in[size_t(r)] = x_ptr + size_t(r) * size_t(cols);
           const int chunk = std::max(16, std::min(256, rows / std::max(1, threads * 4)));
           const int tasks = (rows + chunk - 1) / chunk;
           auto work = [&](int t) {
             const int a = t * chunk;
             const int b = std::min(rows, a + chunk);
-            if (M > 1 && shared) {
-              shared(raw, stride, a, b, ar, out + a, size_t(rows));
-            } else {
-              for (int j = a; j < b; ++j) out[j] = dot(raw + size_t(j) * stride, x_ptr, cols);
-            }
+            cuda::cold_split_project(FLYX_DT_GGML_Q4_K, raw, stride, nullptr, 0, a, b, cols, nullptr, in.data(),
+                                     out_rows.data(), M, 1.f, out, size_t(rows), nullptr, CpuIsa::avx2);
           };
           if (threads > 1 && tasks > 1) cpool.run(tasks, work);
           else for (int t = 0; t < tasks; ++t) work(t);
         };
         f32_ms = time_layer(
             [&](int c) {
-              run_f32_mat(raw_gu[size_t(c)].data(), sh.gu_n(), sh.gu_k(), gu_stride, gu_rows, x_in.data(), gu_dot,
-                          gu_shared, y_gu.data());
+              run_f32_mat(raw_gu[size_t(c)].data(), sh.gu_n(), sh.gu_k(), gu_stride, x_in.data(), y_gu.data());
               run_swiglu(y_gu.data(), act_mid.data(), M, sh.inter, cpool);
-              run_f32_mat(raw_dn[size_t(c)].data(), sh.dn_n(), sh.dn_k(), dn_stride, dn_rows, act_mid.data(), dn_dot,
-                          dn_shared, y_dn.data());
+              run_f32_mat(raw_dn[size_t(c)].data(), sh.dn_n(), sh.dn_k(), dn_stride, act_mid.data(), y_dn.data());
             },
             std::max(3, trials / 2));
         print_row("f32_avx2", f32_ms);

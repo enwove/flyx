@@ -127,29 +127,13 @@ __device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, in
   const float xrk = live ? __fmul_rn(fk, inv_s) : 0.f;
   const float xrv = live ? __fmul_rn(fv, inv_s) : 0.f;
   const int top = (1 << kv.bits) - 1;
-  float lok, stepk, lov, stepv;
-  if (kv.grid) {
-    float ms[2] = {xrk, xrv};
-    block_sum_n(ms);
-    const float mk = __fdiv_rn(ms[0], float(hd));
-    const float mv = __fdiv_rn(ms[1], float(hd));
-    float vs[2] = {live ? __fmul_rn(__fsub_rn(xrk, mk), __fsub_rn(xrk, mk)) : 0.f,
-                   live ? __fmul_rn(__fsub_rn(xrv, mv), __fsub_rn(xrv, mv)) : 0.f};
-    block_sum_n(vs);
-    const float c = kv.bits == 2 ? 0.9957f : kv.bits == 3 ? 0.5860f : 0.3352f;
-    stepk = __fmul_rn(c, sqrtf(__fdiv_rn(vs[0], float(hd))));
-    stepv = __fmul_rn(c, sqrtf(__fdiv_rn(vs[1], float(hd))));
-    lok = __fsub_rn(mk, __fmul_rn(float((top + 1) / 2), stepk));
-    lov = __fsub_rn(mv, __fmul_rn(float((top + 1) / 2), stepv));
-  } else {
-    float mm[4] = {live ? xrk : -INFINITY, live ? -xrk : -INFINITY, live ? xrv : -INFINITY,
-                   live ? -xrv : -INFINITY};
-    block_max_n(mm);
-    lok = -mm[1];
-    stepk = __fdiv_rn(__fsub_rn(mm[0], lok), float(top + 1));
-    lov = -mm[3];
-    stepv = __fdiv_rn(__fsub_rn(mm[2], lov), float(top + 1));
-  }
+  float mm[4] = {live ? xrk : -INFINITY, live ? -xrk : -INFINITY, live ? xrv : -INFINITY,
+                 live ? -xrv : -INFINITY};
+  block_max_n(mm);
+  float lok = -mm[1];
+  float stepk = __fdiv_rn(__fsub_rn(mm[0], lok), float(top + 1));
+  float lov = -mm[3];
+  float stepv = __fdiv_rn(__fsub_rn(mm[2], lov), float(top + 1));
   const __half2 gridk = __floats2half2_rn(lok, stepk);
   const __half2 gridv = __floats2half2_rn(lov, stepv);
   lok = __low2float(gridk);

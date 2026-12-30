@@ -2152,19 +2152,6 @@ void test_paged_experts(const std::filesystem::path& dir, TinySpec spec, const s
     check(!e.load(model.string(), opt, &err) && err.find(option.substr(0, option.find('='))) != std::string::npos,
           "explicit refusal of " + option + ": " + err);
   }
-  // The retired loaders' options: no backend takes them.
-  for (const std::string option :
-       {"gpu_experts=4", "expert_adapt=1", "expert_hybrid_share=100", "prefill_layer_major=auto", "head_cert=0",
-        "head_w12=0"}) {
-    Engine e;
-    EngineOptions opt;
-    opt.backend = "cuda";
-    opt.backend_options = option;
-    std::string err;
-    check(!e.load(model.string(), opt, &err) && err.find("unknown option") != std::string::npos &&
-              err.find(option.substr(0, option.find('='))) != std::string::npos,
-          "retired " + option + " is an unknown option: " + err);
-  }
 }
 
 // A call that failed leaves rounds no one read.  A rewind then waits for them (an error of the device's that ended

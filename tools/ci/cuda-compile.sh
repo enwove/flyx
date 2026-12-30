@@ -25,7 +25,8 @@ exec > >(tee logs/ci/cuda-compile.log) 2>&1
 echo "== flyx CI, cuda-compile ($PRESET), $(git rev-parse --short HEAD), $(date -u +%Y-%m-%dT%H:%MZ)"
 "$NVCC" --version | tail -n 2
 SECONDS=0
-cmake --preset "$PRESET" -B "$BUILD" -DFLYX_CUDA_ARCHS="${FLYX_CUDA_ARCHS:-120-real}" -DCMAKE_CUDA_COMPILER="$NVCC" -DFLYX_BUILD_UI=OFF
+cmake --preset "$PRESET" ${FLYX_CI_CACHE_PROGRAM:+"-DFLYX_CACHE_PROGRAM=$FLYX_CI_CACHE_PROGRAM"} \
+  -B "$BUILD" -DFLYX_CUDA_ARCHS="${FLYX_CUDA_ARCHS:-120-real}" -DCMAKE_CUDA_COMPILER="$NVCC" -DFLYX_BUILD_UI=OFF
 echo "== cuda-compile: configure ${SECONDS}s"
 SECONDS=0
 cmake --build "$BUILD"

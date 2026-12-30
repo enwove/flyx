@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "flyx/gemm_tables.inc"
+#include "flyx/flash_gqa_tables.inc"
 
 namespace flyx::cuda {
 
@@ -53,18 +53,6 @@ inline constexpr FlashGqaSplitConfig flash_gqa_split_config(int sku, int nh, int
     }
   }
   return {};
-}
-
-// True iff at least one split-KV band can execute for this shape under (max_rows, max_ctx).
-inline constexpr bool flash_gqa_split_has_reachable(int sku, int nh, int nkv, int hd, int max_rows, int max_ctx) {
-  if (sku < 0) return false;
-  for (const auto& rule : tables::kFlashGqaSplit) {
-    if (rule.sku == sku && rule.nh == nh && rule.nkv == nkv && rule.hd == hd &&
-        flash_gqa_split_reachable_rows(rule, max_rows, max_ctx) > 0) {
-      return true;
-    }
-  }
-  return false;
 }
 
 // Peak float count required across all reachable split-KV bands for (max_rows, max_ctx).

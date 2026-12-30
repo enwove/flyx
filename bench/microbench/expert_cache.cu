@@ -29,7 +29,7 @@ struct CacheLayer {
     CK(cudaHostGetDevicePointer(&host_dev, host, 0));
     pool = mem.zeroed<uint8_t>(size_t(S) * B);
     std::vector<int32_t> slot_expert(size_t(E), -1), expert_slot(size_t(E), kExpertCacheHost);
-    std::vector<uint32_t> used(size_t(E), 0), bonus(size_t(E), 0);
+    std::vector<uint32_t> used(size_t(E), 0);
     std::vector<uint8_t*> slot_base(size_t(E), nullptr);
     std::vector<const uint8_t*> bases(static_cast<size_t>(E)), hosts(static_cast<size_t>(E));
     std::vector<uint8_t> resident(size_t(E), 0);
@@ -49,7 +49,6 @@ struct CacheLayer {
     t.slot_used = mem.copy(used);
     t.slot_base = mem.copy(slot_base);
     t.expert_slot = mem.copy(expert_slot);
-    t.expert_bonus = mem.copy(bonus);
     t.bases = mem.copy(bases);
     t.hosts = mem.copy(hosts);
     t.resident = mem.copy(resident);

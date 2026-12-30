@@ -5,9 +5,8 @@
 #include "backends/cuda/runtime/kv_cache_rules.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/sparse_kv_plan.h"
-#include "backends/cuda/variants/attention_rows.h"
-#include "flyx/gemm_tables.inc"
 #include "flyx/kv_storage.h"
+#include "flyx/strata_tables.inc"
 
 #include <algorithm>
 #include <climits>
@@ -230,7 +229,7 @@ class KvTierPlanner {
   uint64_t copy_pinned(size_t i, bool hosted) const {
     const KvSpec& k = kv_[i];
     const int words = kv_storage::hosted_copy_words(strata_words(k.hd, s_->kv_bits), k.hd, s_->kv_bits,
-                                                    m_->opt.strata_compact && hosted && m_->opt.kernels.strata_mma);
+                                                    m_->opt.strata_compact && hosted);
     const uint64_t codes = uint64_t(strata_positions(s_->cap)) * k.nkv * words * sizeof(uint32_t);
     const uint64_t grids = hosted ? uint64_t(s_->cap) * k.nkv * sizeof(__half2) : 0;
     return 2 * codes + 2 * grids;

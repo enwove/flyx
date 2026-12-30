@@ -145,15 +145,15 @@ inline size_t paged_layer_gather_bytes(const PagedGatherLayer& l, int pairs, boo
 
 // The layer's own refusals, whatever the round (the load-time flags read these; a round adds its rows and scratch).
 // The types and widths of one gate|up matrix are the round's to check (its grouped dp4a kernels); those of a gate and
-// up stored apart are checked here, NVFP4 ones admitted only when opt selects moe_nvfp4_rounds=q8 (not default mma/vec
-// or opt == nullptr).
+// up stored apart are checked here, NVFP4 ones admitted only when opt selects moe_nvfp4_rounds=q8 (not default mma or
+// opt == nullptr).
 inline const char* paged_gather_shape_refusal(const PagedGatherLayer& l, const KernelOptions* opt = nullptr) {
   using namespace paged_gather_detail;
   if (!l.group_bases || !l.group_hosts || !l.resident || l.group_experts <= 0) return "no group tables";
   if (l.act.bias || l.down_bias) return "expert biases";
   if (l.lora) return "expert adapters";
   if (!l.separate()) return nullptr;
-  const bool nvfp4_q8 = opt && !opt->moe_vec && nvfp4_rounds_of(*opt) == kNvfp4RoundsQ8;
+  const bool nvfp4_q8 = opt && opt->moe_nvfp4_rounds == kNvfp4RoundsQ8;
   if (!table_type(l.gate, nvfp4_q8) || !table_type(l.up, nvfp4_q8))
     return "a gate or up type whose rounds read no group table (NVFP4 without q8 rounds, MXFP4, MXFP8 or bf16)";
   if (!table_type(l.down, nvfp4_q8))

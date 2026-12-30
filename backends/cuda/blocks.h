@@ -814,7 +814,7 @@ struct KvBuf {
   bool copy_hosted = false;
   size_t grid_span() const { return (size_t(cap) * nkv * sizeof(__half2) + 255) / 256 * 256; }
   __half2 *kqs = nullptr, *vqs = nullptr;
-  int bits = 0, words = 0, grid = 0;
+  int bits = 0, words = 0;
   // The pairs in host memory strata attention re-read lately, on the device (KvRef::hot); null: none.
   int32_t *hot_tag = nullptr, *hot_claim = nullptr;
   uint8_t* hot = nullptr;
@@ -851,7 +851,7 @@ struct KvBuf {
   int qsa_cells() const { return qsa.sink + qsa.slots * qsa.group + qsa.tail; }
   int qsa_ckp_rows() const { return qsa_host() && qsa.packed_host() ? qsa.exact_window : 0; }
   KvRef ref() const {  // where a pass writes
-    KvRef r{k, v, ks, vs, kq, vq, kqs, vqs, bits, words, grid, hot_tag, hot_claim, hot, hot_bits,
+    KvRef r{k, v, ks, vs, kq, vq, kqs, vqs, bits, words, hot_tag, hot_claim, hot, hot_bits,
             (vk || pageable) ? device_positions : INT32_MAX, pageable ? page_ring : ring,
             pageable ? device_positions : sink};
     r.fmt = fmt;

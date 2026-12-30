@@ -473,7 +473,7 @@ void sparse_bytes_one_count() {
   // fetcher's estimate and its allocation).
   const size_t misses = 16 * 4 * 512;
   const int hd = 256, elem = 1;
-  const PageGatherLayout g = page_gather_layout(misses, hd, elem);
+  const PageGatherLayout g = page_gather_layout_head(misses, size_t(hd) * elem);
   const size_t req = sparse_align(misses * sizeof(flyx::kv_storage::PageGatherReq));
   const size_t bkv = sparse_align(misses * 4 * size_t(hd) * size_t(elem));
   const size_t bsc = sparse_align(misses * 4 * sizeof(float));
@@ -495,7 +495,7 @@ void sparse_bytes_one_count() {
   size_t live = g.drains_at;
   for (const size_t r : {row, row / 2, row}) live += page_drain_bytes(8, 64, r, 4, true).total();
   check(live <= est, "estimate: a bind of the round's rows lays out no more than the dry estimate counted");
-  const size_t wider = page_gather_layout(misses * 2, hd, elem).drains_at + layers * d8.total();
+  const size_t wider = page_gather_layout_head(misses * 2, size_t(hd) * elem).drains_at + layers * d8.total();
   check(wider > est, "estimate: a bind of more rows than the dry count's needs more (the dry count is per rows)");
   // The fetcher's tail ring.
   const TailRingBytes t = tail_ring_bytes(512, row, 4, true);
@@ -629,9 +629,9 @@ void sparse_qsa_shape_is_the_spec() {
         "qsa shape: one token off whole groups drops the selection, the whole budget keeps it");
 }
 
-// The pinned split's quote for the page gather's head is the head the page buffers lay out (page_gather_layout's
-// drains_at at the same misses), never kv_storage::pageable_gather_bytes, which packs the parts (no alignment, no count
-// word) and stays the eligibility gate (kPageableBounceLimit).
+// The pinned split's quote for the page gather's head is the head the page buffers lay out
+// (page_gather_layout_head's drains_at at the same misses), never kv_storage::pageable_gather_bytes_head, which packs
+// the parts (no alignment, no count word) and stays the eligibility gate (kPageableBounceLimit).
 void sparse_page_bounce_quote() {
   namespace kvs = flyx::kv_storage;
   for (const int nkv : {1, 4, 8})
@@ -639,8 +639,8 @@ void sparse_page_bounce_quote() {
       for (const int elem : {1, 2})
         for (const int groups : {1, 3, 512}) {
           const int rows = 16;
-          const uint64_t packed = kvs::pageable_gather_bytes(rows, nkv, hd, elem, groups);
-          const size_t laid = page_gather_layout(size_t(rows) * nkv * groups, hd, elem).drains_at;
+          const uint64_t packed = kvs::pageable_gather_bytes_head(rows, nkv, size_t(hd) * elem, groups);
+          const size_t laid = page_gather_layout_head(size_t(rows) * nkv * groups, size_t(hd) * elem).drains_at;
           check(laid > packed && laid - packed <= 3 * 255 + 256,
                 "bounce quote: the laid-out head is the packed count plus its alignment and count word (" +
                     std::to_string(nkv) + "x" + std::to_string(hd) + "x" + std::to_string(elem) + ", " +
@@ -651,7 +651,7 @@ void sparse_page_bounce_quote() {
       for (const int groups : {1, 3, 256}) {
         const int rows = 16;
         const size_t hb = size_t(kvs::row_bytes(1, hd, kvs::KvFormat::nvfp4));
-        const uint64_t packed = kvs::pageable_gather_bytes(rows, nkv, hd, kvs::KvFormat::nvfp4, groups);
+        const uint64_t packed = kvs::pageable_gather_bytes_head(rows, nkv, hb, groups);
         const size_t laid = page_gather_layout_head(size_t(rows) * nkv * groups, hb).drains_at;
         check(laid > packed && laid - packed <= 3 * 255 + 256,
               "bounce quote (nvfp4): laid-out head is packed count plus alignment and count word (" +
@@ -659,8 +659,8 @@ void sparse_page_bounce_quote() {
       }
   // At the split's boundary: a budget the packed quote meets to the byte is short of the head the buffers take.
   const size_t misses = 16 * 4 * 3;
-  const uint64_t packed = kvs::pageable_gather_bytes(16, 4, 128, 2, 3);
-  const size_t laid = page_gather_layout(misses, 128, 2).drains_at;
+  const uint64_t packed = kvs::pageable_gather_bytes_head(16, 4, 256, 3);
+  const size_t laid = page_gather_layout_head(misses, 256).drains_at;
   const uint64_t base = 32u << 20, drains = 2 * page_drain_bytes(8, 64, 4 * 128 * 2, 4, false).total();
   const uint64_t budget = base + packed + drains;
   check(base + packed + drains <= budget && base + laid + drains > budget,
@@ -669,11 +669,11 @@ void sparse_page_bounce_quote() {
   // The gate keeps the packed count: a shape at the limit stays eligible, although its laid-out head is past it.
   const uint64_t per_pair = 4ull * 128 * 2 + 4 * sizeof(float) + sizeof(kvs::PageGatherReq);
   const int at_limit = int(kvs::kPageableBounceLimit / per_pair);
-  const uint64_t gate = kvs::pageable_gather_bytes(1, 1, 128, 2, at_limit);
-  check(gate <= kvs::kPageableBounceLimit && kvs::pageable_gather_bytes(1, 1, 128, 2, at_limit + 1) >
+  const uint64_t gate = kvs::pageable_gather_bytes_head(1, 1, 256, at_limit);
+  check(gate <= kvs::kPageableBounceLimit && kvs::pageable_gather_bytes_head(1, 1, 256, at_limit + 1) >
                                                  kvs::kPageableBounceLimit,
         "bounce gate: eligibility is the packed count against the limit, unchanged");
-  check(page_gather_layout(size_t(at_limit), 128, 2).drains_at > kvs::kPageableBounceLimit,
+  check(page_gather_layout_head(size_t(at_limit), 256).drains_at > kvs::kPageableBounceLimit,
         "bounce gate: (that shape's laid-out head is past the limit: the quote books it, the gate does not move)");
 }
 
@@ -813,18 +813,6 @@ void sparse_indexer_traits() {
             !home_bytes_match(qsa, {kUnknownBytes, 256}),
         "reconcile: a byte off on either side is a mismatch");
 
-  // The budget query sums each indexer's homes.
-  SparseHomeBudget budget;
-  budget.add(strata);
-  budget.add(strata);
-  budget.add(qsa);
-  const size_t s = size_t(KvIndexerKind::kStrata), q = size_t(KvIndexerKind::kQsa);
-  check(budget.homes[s] == 2 && budget.homes[q] == 1 && budget.host[s] == 2 * strata.host_bytes &&
-            budget.host[q] == qsa.host_bytes && budget.device[s] == 2 * strata.device_bytes && budget.device[q] == 0,
-        "budget: by indexer");
-  check(budget.host_total() == 2 * strata.host_bytes + qsa.host_bytes &&
-            budget.device_total() == 2 * strata.device_bytes,
-        "budget: totals");
   // A home carries its traits by value.
   SparseKvHome home;
   home.indexer = qsa;

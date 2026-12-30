@@ -71,19 +71,10 @@ void cuda_heads(const std::string& model) {
   o.max_ctx = 128;
   o.ctx_given = true;
   o.speculative = false;
-  {
-    Engine e;
-    std::string err;
-    if (!e.load(model, o, &err)) return check(false, "CUDA load: " + err);
-    decode(e);
-  }
-  for (const char* opts : {"head_cert=0", "head_w12=0"}) {
-    o.backend_options = opts;
-    Engine e;
-    std::string err;
-    check(!e.load(model, o, &err) && err.find("unknown option") != std::string::npos,
-          std::string("retired ") + opts + " fails as unknown option: " + err);
-  }
+  Engine e;
+  std::string err;
+  if (!e.load(model, o, &err)) return check(false, "CUDA load: " + err);
+  decode(e);
 }
 
 void budget_without_trim(const std::string& model) {

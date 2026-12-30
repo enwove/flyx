@@ -225,7 +225,7 @@ void ggml_blocks(std::mt19937& rng) {
     const std::vector<int> cols_list =
         nv ? std::vector<int>{64, 128, 256, 512, 2048, 4096} : std::vector<int>{32, 64, 96, 128, 256, 512, 2048, 4096, 4128};
     for (int cols : cols_list) {
-      constexpr int kWeights = 13, kInputs = 32;  // ranges past 13 rows end at 13
+      constexpr int kWeights = 13, kInputs = 32;
       const int per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype);
       const size_t stride = size_t(cols / per) * bytes;
       const std::vector<uint8_t> data = make_ggml(rng, dtype, kWeights, cols);
@@ -237,9 +237,8 @@ void ggml_blocks(std::mt19937& rng) {
               cuda::cold_ggml_dot_scalar(dtype, data.data() + size_t(w) * stride, q.data() + size_t(r) * (cols / 32), cols);
       const std::string name = std::string(nv ? "NVFP4" : "Q8_0") + " K=" + std::to_string(cols);
       for (const Kind& kind : all) {
-        cuda::ExpertKernel shared = nullptr;
-        const cuda::QuantDot dot = cuda::cold_ggml_kernel(dtype, cols, kind.isa, &shared, kind.vnni);
-        if (!dot || !shared) {
+        const cuda::QuantDot dot = cuda::cold_ggml_kernel(dtype, cols, kind.isa, kind.vnni);
+        if (!dot) {
           test::check(false, std::string("ggml kernel for ") + kind.name + " " + name);
           continue;
         }
@@ -249,48 +248,7 @@ void ggml_blocks(std::mt19937& rng) {
             dots = dots && same_bits(dot(data.data() + size_t(w) * stride, q.data() + size_t(r) * (cols / 32), cols),
                                      want[size_t(r) * kWeights + w]);
         test::check(dots, std::string("ggml dot = scalar bits (") + kind.name + ") " + name);
-        // Tiles of 1..16, 17 and 32 rows picked through slots / divisor, over odd weight-row ranges.
-        std::vector<int> slots(kInputs);
-        for (int i = 0; i < kInputs; ++i) slots[size_t(i)] = 3 * ((i * 11 + 5) % kInputs) + 1;  // divisor 3
-        bool tiles = true;
-        for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 32})
-          for (const Range range : kRanges) {
-            const int b = range.begin, e = std::min(range.end, kWeights);
-            cuda::ActRows rows{slots.data(), n, 3, cols, dtype, nullptr, q.data(), 0.375f, nullptr, dot};
-            std::vector<float> out(size_t(n) * kWeights, -1.f);
-            shared(data.data(), stride, b, e, rows, out.data(), kWeights);
-            for (int r = 0; r < n; ++r)
-              for (int w = b; w < e; ++w)
-                tiles = tiles && same_bits(out[size_t(r) * kWeights + (w - b)],
-                                           0.375f * want[size_t(slots[size_t(r)] / 3) * kWeights + w]);
-          }
-        test::check(tiles, std::string("ggml tiles of 1-32 rows, odd ranges = scalar bits (") + kind.name + ") " + name);
       }
-    }
-    // L2 strips: a long range under 17 and 32 input rows.
-    const int cols = 4096, weights = nv ? 600 : 300;
-    const int per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype);
-    const size_t stride = size_t(cols / per) * bytes;
-    const std::vector<uint8_t> data = make_ggml(rng, dtype, weights, cols);
-    const std::vector<ColdQ8> q = make_inputs(rng, 32, cols);
-    std::vector<int> slots(32);
-    for (int i = 0; i < 32; ++i) slots[size_t(i)] = i;
-    for (const Kind& kind : all) {
-      cuda::ExpertKernel shared = nullptr;
-      const cuda::QuantDot dot = cuda::cold_ggml_kernel(dtype, cols, kind.isa, &shared, kind.vnni);
-      bool strips = dot && shared;
-      for (int n : {17, 32}) {
-        if (!strips) break;
-        cuda::ActRows rows{slots.data(), n, 1, cols, dtype, nullptr, q.data(), 1.f, nullptr, dot};
-        std::vector<float> out(size_t(n) * weights, -1.f);
-        shared(data.data(), stride, 0, weights, rows, out.data(), weights);
-        for (int r = 0; r < n; ++r)
-          for (int w = 0; w < weights; ++w)
-            strips = strips && same_bits(out[size_t(r) * weights + w],
-                                         cuda::cold_ggml_dot_scalar(dtype, data.data() + size_t(w) * stride,
-                                                                    q.data() + size_t(r) * (cols / 32), cols));
-      }
-      test::check(strips, std::string("ggml L2 strips = scalar bits (") + kind.name + ") " + (nv ? "NVFP4" : "Q8_0"));
     }
   }
 }
