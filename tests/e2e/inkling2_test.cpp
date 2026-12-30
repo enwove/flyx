@@ -50,6 +50,7 @@
 #include "core/exec/scheduler.h"
 #include "core/grammar/grammar.h"
 #include "core/interfaces/op_sizing.h"
+#include "core/interfaces/options.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
 #include "core/exec/plans.h"
@@ -1739,6 +1740,7 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
   std::vector<int32_t> want;
   std::vector<float> resident_logits, generic_logits;
   const int prefix = int(prompt.size());
+  const bool hybrid = interfaces::backend_opt_get(extra, "expert_path") == "hybrid";
   for (const bool host : {false, true}) {
     json rules = json::array();
     if (host) rules.push_back({{"kind", "expert_group"}, {"keep", "host_read"}});
@@ -1821,7 +1823,7 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
         const double kl = delta / za + std::log(zb / za);
         worst_kl = std::isfinite(kl) ? std::max(worst_kl, kl) : INFINITY;
       }
-      const double limit = host && extra.find("expert_hybrid=1") != std::string::npos ? cpu_kl_limit : kl_limit;
+      const double limit = host && hybrid ? cpu_kl_limit : kl_limit;
       check(same_top1, model + ": every row matches resident top-1 (" + fusion + ")");
       if (exact)
         check(logits == resident_logits, model + ": every row's logits the resident ones bit for bit (" + extra + fusion +
@@ -2091,10 +2093,9 @@ std::pair<long, long> cpu_visits(const std::string& log) {
   return {handed, late};
 }
 
-// Experts in host memory give the replies of every expert on the device: read by the GPU where a hand plan leaves them,
-// nonzero group offsets among them (a hand plan gives the CPU no work), or, half or all of a layer's off the device,
-// their gate and up (expert_hybrid=1) or whole experts (2) computed by the CPU.  Of GGUF NVFP4 and Q8_0 experts, and of
-// an F32 file's, held as rows of bf16.
+// Compare host experts with full residency for GGUF NVFP4 and Q8_0 experts and an F32 file's bf16 rows.
+// The mapped path uses a hand plan with nonzero group offsets. The hybrid path leaves half or all of a layer's
+// experts off the device and checks that the CPU finishes some visits in time.
 void test_paged_experts(const std::filesystem::path& dir, TinySpec spec, const std::vector<int32_t>& prompt,
                         bool bf16) {
   spec.H = 512;
@@ -2109,12 +2110,12 @@ void test_paged_experts(const std::filesystem::path& dir, TinySpec spec, const s
   write_tiny_dspark(draft, spec, false, 3104);
   auto ref = load_engine(model.string(), "cuda", {.prefill_chunk = 64});
   const std::vector<int32_t> want[] = {fresh_gen(*ref, prompt, 12, false), fresh_gen(*ref, prompt, 12, true)};
-  for (const std::string mode : {"expert_path=mapped", "expert_hybrid=1", "expert_hybrid=2"}) {
+  for (const bool cpu : {false, true}) {
+    const std::string mode = cpu ? "expert_path=hybrid" : "expert_path=mapped";
     for (const bool all : {false, true}) {
       json rule = {{"kind", "expert_group"}, {"keep", "host_read"}};
       if (!all) rule["parts"] = {1};
       test::PlacementPlan plan(64, json::array({rule}), 4);
-      const bool cpu = mode != "expert_path=mapped";
       LoadOpts how;
       how.prefill_chunk = 64;
       how.backend_opts = mode;
@@ -5055,7 +5056,7 @@ int main(int argc, char** argv) {
         test_fused_rounds(wide_path, "NVFP4 and Q8_0 experts, mapped", prompt, 0, 0,
                           "expert_path=mapped,moe_act16=0,moe_nvfp4_rounds=q8,moe_situ=exact,", true);
         test_fused_rounds(path, "NVFP4 and Q8_0 experts, hybrid", prompt, 3e-4, kCpuKlMixed,
-                          "expert_hybrid=1,moe_nvfp4_rounds=q8,moe_situ=exact,", false);
+                          "expert_path=hybrid,moe_nvfp4_rounds=q8,moe_situ=exact,", false);
         // The defaults (auto, resolve_nvfp4_decode): the q8exact bundle on this NVFP4 expert file, its Q8_0 experts
         // too; the options before it on files of other experts beside NVFP4 (Q8_0, MXFP4 and Q2_0; Q8_0 gate|up beside
         // NVFP4 down, as UD-Q2_K_XL's Q2_K beside its NVFP4 downs): bit for bit what those options pinned give, with

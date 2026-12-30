@@ -357,6 +357,100 @@ __global__ void __launch_bounds__(32 * kPassLinearWarps)
   }
 }
 
+// A prefill pass's router of more than 128 outputs with bf16-valued weights on tensor cores (router_f32_pass): each
+// float32 input as the two bf16 parts split2 gives, within 2^-17 of it, and W times each part into one float32 sum.  A
+// block of MR x MN warps, a warp 16 rows x 8 TN outputs, goes over K in stages of 32 from two buffers: one fills while
+// the other is read.  A sum takes K's runs of 16 in order, each run's high parts and then its low ones, whatever the
+// block's shape, the row's place in it and the pass's rows: a row has the same bits in a pass of any length.
+constexpr int kRouterPassK = 32, kRouterPassParts = 2;
+template <int MR, int MN, int TN>
+struct RouterPassStage {
+  alignas(16) bf16 x[kRouterPassParts][16 * MR][kRouterPassK];
+  alignas(16) bf16 w[8 * TN * MN][kRouterPassK];
+};
+// Value c of row r lies in the row's 16-byte chunk (c / 8) ^ ((r / 2) % 4): the eight rows an ldmatrix reads are in
+// banks apart.
+__device__ __forceinline__ int router_pass_at(int r, int c) { return ((((c >> 3) ^ (r >> 1)) & 3) << 3) | (c & 7); }
+
+template <int MR, int MN, int TN>
+__global__ void __launch_bounds__(32 * MR * MN, 1)
+    k_router_f32_pass(const float* x, int ldx, const bf16* __restrict__ W, int N, int K, float* y, int ldy, int rows) {
+  using Stage = RouterPassStage<MR, MN, TN>;
+  constexpr int kThreads = 32 * MR * MN;
+  extern __shared__ __align__(16) unsigned char stages_raw[];
+  Stage* stages = reinterpret_cast<Stage*>(stages_raw);
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int r0 = int(blockIdx.y) * 16 * MR, n0 = int(blockIdx.x) * 8 * TN * MN;
+  auto stage_weights = [&](Stage& st, int k0) {
+#pragma unroll
+    for (int i = tid; i < 8 * TN * MN * 4; i += kThreads) {
+      const int n = i >> 2, c = (i & 3) << 3;
+      const bool there = n0 + n < N;
+      cp_async16(&st.w[n][router_pass_at(n, c)], W + size_t(there ? n0 + n : 0) * K + k0 + c, there);
+    }
+    cp_async_commit();
+  };
+  auto stage_rows = [&](Stage& st, int k0) {
+#pragma unroll
+    for (int i = tid; i < 16 * MR * 8; i += kThreads) {
+      const int r = i >> 3, c = (i & 7) << 2;
+      const float4 v = r0 + r < rows ? *reinterpret_cast<const float4*>(x + size_t(r0 + r) * ldx + k0 + c)
+                                     : make_float4(0.f, 0.f, 0.f, 0.f);
+      uint2 part[kRouterPassParts];
+      split2(v.x, v.y, &part[0].x, &part[1].x);
+      split2(v.z, v.w, &part[0].y, &part[1].y);
+      const int at = router_pass_at(r, c);
+#pragma unroll
+      for (int p = 0; p < kRouterPassParts; ++p) *reinterpret_cast<uint2*>(&st.x[p][r][at]) = part[p];
+    }
+  };
+  pdl_trigger();
+  pdl_wait();
+  stage_weights(stages[0], 0);
+  stage_rows(stages[0], 0);
+  const int row = (warp / MN) * 16, col = (warp % MN) * 8 * TN;
+  float acc[TN][4];
+#pragma unroll
+  for (int j = 0; j < TN; ++j)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[j][i] = 0.f;
+  for (int k0 = 0, buf = 0; k0 < K; k0 += kRouterPassK, buf ^= 1) {
+    cp_async_wait<0>();
+    __syncthreads();  // this stage is filled, and every warp is done with the other
+    if (k0 + kRouterPassK < K) {
+      stage_weights(stages[buf ^ 1], k0 + kRouterPassK);
+      stage_rows(stages[buf ^ 1], k0 + kRouterPassK);
+    }
+    const Stage& st = stages[buf];
+#pragma unroll
+    for (int k = 0; k < kRouterPassK; k += 16) {
+      const int r = row + (lane & 15), rc = k + ((lane >> 4) << 3);
+      uint32_t a[kRouterPassParts][4];
+#pragma unroll
+      for (int p = 0; p < kRouterPassParts; ++p) ldmatrix_x4(a[p], &st.x[p][r][router_pass_at(r, rc)]);
+#pragma unroll
+      for (int j = 0; j < TN; j += 2) {
+        const int n = col + 8 * j + (lane & 7) + ((lane >> 4) << 3), nc = k + (((lane >> 3) & 1) << 3);
+        uint32_t b[4];
+        ldmatrix_x4(b, &st.w[n][router_pass_at(n, nc)]);
+#pragma unroll
+        for (int p = 0; p < kRouterPassParts; ++p) {
+          mma_bf16(acc[j], a[p], b);
+          mma_bf16(acc[j + 1], a[p], b + 2);
+        }
+      }
+    }
+  }
+  const int r = r0 + row + (lane >> 2);
+#pragma unroll
+  for (int j = 0; j < TN; ++j) {
+    const int n = n0 + col + 8 * j + 2 * (lane & 3);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      if (r + 8 * (i >> 1) < rows && n + (i & 1) < N) y[size_t(r + 8 * (i >> 1)) * ldy + n + (i & 1)] = acc[j][i];
+  }
+}
+
 }  // namespace
 
 void router_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, const Launch& L) {
@@ -490,6 +584,32 @@ void linear_f32_pass(const float* x, int ldx, RoundWeight W, int N, int K, float
   };
   if (W.b16) launch(W.b16);
   else launch(W.f32);
+}
+
+bool router_f32_pass_takes(const float* x, int ldx, RoundWeight W, int N, int K) {
+  return N > 128 && W.b16 && K % kRouterPassK == 0 && linear_f32_vec8(x, ldx, W.b16, K);
+}
+
+void router_f32_pass(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows,
+                     const Launch& L) {
+  if (rows <= 0) return;
+  auto run = [&](auto mr, auto mn, auto tn) {
+    constexpr int MR = decltype(mr)::value, MN = decltype(mn)::value, TN = decltype(tn)::value;
+    constexpr size_t kSmem = 2 * sizeof(RouterPassStage<MR, MN, TN>);
+    static_assert(kSmem <= 48 * 1024, "router_f32_pass: past the shared memory a kernel has without asking");
+    launch_dependent_smem(k_router_f32_pass<MR, MN, TN>, dim3(ceil_div(N, 8 * TN * MN), ceil_div(rows, 16 * MR)),
+                          dim3(32 * MR * MN), kSmem, L, x, ldx, W.b16, N, K, y, ldy, rows);
+  };
+  using std::integral_constant;
+  // Blocks of 32 rows x 128 outputs, which read the rows and the weights fewer times, where they are enough for every
+  // SM; else 16 x 32, for more of the SMs and fewer products a warp.  us with moe_route after it, 16 x 32 / 32 x 128,
+  // an RTX 5090 (170 SMs, driver 595.112.13; cuda_bench route 512 3072 10 sigmoid): 32.6 / 60.5 at 17 rows, 44.9 /
+  // 67.0 at 512, 80.4 / 73.1 at 1,024, 98.7 / 131.2 at 1,280, 101.5 / 132.0 at 1,344, 102.3 / 85.4 at 1,360, 178.0 /
+  // 88.6 at 2,048, 1,076 / 625 at 16,384; 256 experts over 2,304: 35.1 / 51.4 at 1,024, 81.5 / 101.8 at 2,720, 89.1 /
+  // 65.5 at 3,072.  linear_f32_pass takes 15.9 at 17 rows and 42.3 at 64 (512 experts), but gives a row other bits.
+  if (ceil_div(N, 128) * ceil_div(rows, 32) < device_sm_count())
+    run(integral_constant<int, 1>{}, integral_constant<int, 2>{}, integral_constant<int, 2>{});
+  else run(integral_constant<int, 2>{}, integral_constant<int, 2>{}, integral_constant<int, 8>{});
 }
 
 }  // namespace flyx::cuda

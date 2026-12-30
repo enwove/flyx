@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 154. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 155. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -26,12 +26,15 @@ removed.
    The backend can use the file-read interface during the weight sweep (phase 2). The resulting
    layout supplies the starting point for prefill (phase 0) and decode (phase 1).
 
-For phase 2, the engine supplies measured capacities, budgets and the decode layout to
-`core/plan/load_placement.cpp`. The planner matches weights across manifests by stable key. It can
-place whole expert groups on the device before the first prefill. Under pinned memory pressure it
-can move more hot groups to the device or use pageable memory for streamed weights. Automatic
-placement checks the resulting memory budgets before the backend receives the plan. A manual plan
-keeps its validated placement.
+In phase 2, `core/plan/load_placement.cpp` matches weights by stable key and places whole expert groups
+using the measured capacities and decode layout. With all K/V on the device, the planner tries to pin a
+host copy of every weight. This needs no weight staging ring. The copies must fit both the RAM and pinned
+budgets alongside each phase's peak host state (load, layer-by-layer prefill and decode), leaving 128 MiB
+of pinned headroom by default for allocations made before the weights are pinned.
+
+Otherwise the planner leaves room for staging and mirrors only a prefix of the device pool. It checks
+the same phase peaks when shortening the prefix and can spill streamed weights to pageable RAM.
+The planner checks the final placement against the budgets. Manual plans keep their validated placement.
 
 The decode layout solved before packing decides where the weights go. After packing, the load
 settles on the memory they left (`Engine::settle_load`). The planner solves the decode layout
@@ -143,14 +146,17 @@ other generation running (`Generation::ensure_decode_home`: a request's start, o
 ended), the engine adds the time what was decoded since it last looked (`plan::DecodedMix`) lost in the current layout
 against the other (`plan::LayoutRental`), moves once that loss, with what the generation about to decode would lose
 (`Engine::tokens_per_generation`: the load's generations' mean, within the request's budget), reaches the move's cost,
-and forgets the loss when the current layout leads again. Each layout is rated at its prices scaled by what the replies
-decoded in it took against them (`plan::LayoutTimes`: a reply's rounds' wall time where no other generation began or
-ended and the layout stayed, all its rounds, those the chooser's clock leaves untimed too): the prices miss what the
-planner does not model, by layout (rounds that run MLPs on the CPU beside the host's other work), so a layout priced
-faster whose replies take longer is rated at what they took. Like renting skis before buying: weighed after every token,
-this would spend at most twice what the better of never moving and moving at once would have spent, however long the
-other layout leads; weighed only where a move can happen, the tokens until the next weighing are lost or saved whole,
-so each weighing counts them, and keeps that bound as far as their count holds. A move installs the new layout's round
+and forgets the loss when the current layout leads again.
+
+`plan::LayoutTimes` scales each layout's round costs by the ratio of measured to predicted time. It counts every
+round of a reply, including rounds the chooser leaves untimed, if the layout stayed fixed and no other generation
+began or ended. Until both layouts have samples, the one measured factor scales both. This keeps a long context
+from making the untried layout look faster. Once both have run, each uses its own measurements to account for
+differences such as CPU contention.
+
+With a decision after every token, this rental rule would cost at most twice the cheaper of staying and moving
+immediately while the other layout leads. The engine makes fewer decisions, so the bound depends on how well
+it predicts the token count until the next decision. A move installs the new layout's round
 prices, so the chooser and the scheduler's batches start from that layout's costs. Its publish queues every copy before
 it repacks the MLPs the CPU takes on (`DenseCpuMlpRuntime::sync_layer`), so the copy engines run beside the repacks,
 and the move's price takes the longer of the two (the repacks after the CPU's bounce of the pageable copies).
@@ -181,13 +187,14 @@ automatic choice on a server. See [plan files](../../tools/plans/README.md) for 
 
 ## Routed experts
 
-Leave the expert options unset for automatic routing. Use `expert_path=mapped` or
-`expert_hybrid=0` for GPU-only execution. On supported layers `expert_path=hybrid` or
-`expert_hybrid=1` / `2` requests CPU work for eligible pinned groups. Conflicting choices
-fail at load. NemoChonk's experts (squared ReLU, on latent rows) run on the GPU's paths
-only: resident, read in place from host memory, or paged in groups. No plan gives them to
-the CPU, and `expert_path=hybrid` and `expert_hybrid=1` / `2` fail at load for them, naming
-the layer. Use a prefill plan to control placement. See [backend options](../server.md).
+The default is `expert_path=auto`. Use `expert_path=mapped` to run experts on the GPU
+or `expert_path=hybrid` to request CPU work for eligible pinned groups. Each layer's capabilities
+determine which projections the CPU can run.
+
+On NemoChonk's latent experts, `expert_path=exact` resolves to `mapped`.
+The CPU can handle individual [decode cache misses](#decode-expert-cache) only for squared ReLU experts
+with packed MXFP4 weights and 8-bit inputs. For other latent experts, requesting hybrid execution fails at load
+and names the block. Use a prefill plan to control placement. See [backend options](../server.md).
 
 **Paged CPU work.** The model owns one `CpuExecution` and shares its workers across sessions.
 Each session owns its mapped mailbox for inputs, jobs, results and completion tickets. Its host
@@ -275,18 +282,16 @@ smaller halves mean more waves, each a short copy beside a short GEMM, and less 
 GEMMs; once the copies of the experts a short or mid-length prompt touches run beside its GEMMs, a larger ring only
 keeps more memory in every sequence (`kPassGatherHalfBytes`).
 
-The planner prices each layer's prompt passes as they run. `cold_layer_caps` marks the layers whose passes copy
-(`FLYX_COLD_CAP_PASS_GATHER`, `paged_pass_gather_layer`): their touched cold bytes cost about a copy, at the mapped
-rate. The other layers' passes read their experts in place, at the rate `expert_pass_read_rate` measures at load (the
-prompt MMQ kernel's down projection of a 32-row pass over experts in mapped host pages, kept in the disk cache;
-`flyx_plan_facts::pass_read_measured`, logged at load as the rate the others' passes read in place). The manifest
-states the bytes; the walk's price reads a prompt step's expert groups at that rate where it is below the mapped one
-(`HardwareSpeeds::pass_expert_read_bytes_per_ms`, `PrefillStepSpeeds::pass_expert_read_bytes_per_ms`), the step's
-other in-place reads at the mapped rate, and a pass's speed sample counts its reads as the bytes the mapped rate moves
-in their time (`mapped_equivalent_host_read_bytes`). A pass of more rows than one MoE slice (`kMoePrefillSliceRows`,
-MXFP4 experts apart) reads or copies its experts once a slice (`WeightBlock::read_in_place_bytes`). The marks, the
-ring and `moe_layer` take the one rule, so a pass priced as copies has a ring to copy into, and a layer with adapters,
-whose GEMMs run without the tables, is priced as the in-place read it runs.
+`paged_pass_gather_layer` governs the ring, `moe_layer` and the `FLYX_COLD_CAP_PASS_GATHER` flag in
+`cold_layer_caps`. The planner prices gathered bytes at the mapped rate. For in-place expert reads,
+including layers with adapters, it uses the lower of that rate and the prompt kernel's measured rate.
+At load, `expert_pass_read_rate` times a 32-row down projection over mapped host pages and caches the
+result on disk per kernel. The backend reports it in `flyx_plan_facts::pass_read_measured`.
+
+The walk uses `pass_expert_read_bytes_per_ms` in `HardwareSpeeds` and `PrefillStepSpeeds`. Other in-place
+reads use the mapped rate. Speed samples convert read time to bytes at that rate
+(`mapped_equivalent_host_read_bytes`). Except for MXFP4, a pass reads or copies its experts once per
+MoE slice (`kMoePrefillSliceRows`, `WeightBlock::read_in_place_bytes`).
 
 A prompt layout streams the experts it keeps in pageable host memory through the arena: the transfer engine's threads
 copy each group into a page-locked ring and the GPU's DMA takes it from there (`StepExecutor::submit_stage_copy`). On a
@@ -441,7 +446,7 @@ With its MTP sidecar (`--drafter-file`, the drafter chosen per round) a token co
 one draft giving the 1.80 tokens a session starts from, and 30.50 ms at 1,024 rows, where the solve's round of five
 drafts costs 129 ms: the engine keeps 1,024 rows (0.98 s against 1.78 s), and the 1,003-token prompt runs on the
 bound layout. What Flash decodes and prefills on that card, and its times to the first token, are in
-[benchmarks §7](../benchmarks.md#rtx-pro-6000-flash-with-its-experts-in-host-memory).
+[benchmarks §7](https://github.com/enwove/flyx/blob/eb4de268d6a1728b4927cf74af9bf508095a97e5/docs/benchmarks.md#rtx-pro-6000-flash-with-its-experts-in-host-memory).
 
 NemoChonk Nano MXFP4 at 40,960 positions, whose decode layout holds every weight on the device, rounds at 5.33 ms
 whatever the room, so the promise sets the width: the load holds eight sessions at full context, and 4,096 rows
@@ -454,8 +459,8 @@ a load keeping 64 runs at 148 (ten chat prompts, back to back, the same text). W
 8.18 ms, the chooser's round of one draft giving 1.80 tokens, where the solve's round of five drafts costs 36.1 ms: 64
 rows add 0.054 ms a token against 72 ms saved, 128 rows 0.091 ms against 71 ms, so the engine keeps 64 rows, and the ten
 chat prompts run on the bound layout. Nano's speeds end to end are in benchmarks §7
-([RTX PRO 6000](../benchmarks.md#rtx-pro-6000-nano-with-every-weight-on-the-gpu),
-[RTX 5090](../benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory)). The room is device memory every session
+([RTX PRO 6000](https://github.com/enwove/flyx/blob/eb4de268d6a1728b4927cf74af9bf508095a97e5/docs/benchmarks.md#rtx-pro-6000-nano-with-every-weight-on-the-gpu),
+[RTX 5090](https://github.com/enwove/flyx/blob/eb4de268d6a1728b4927cf74af9bf508095a97e5/docs/benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory)). The room is device memory every session
 holds whether its prompts use it or not: a prompt wider than it publishes its own layout under a budget smaller by the
 room (348 MiB on the RTX 5090), and what that costs it is counted only where it narrows the passes of a prompt that
 fills the context.
@@ -537,6 +542,29 @@ Experts past the slots or the room, and those of rounds of more than 1,024 (row,
 memory. A prompt pass moves no expert: it reads those in host memory there, or in the copies it gathers
 ([above](#prompt-passes-over-cold-experts)). Rounds of one session or of several at once, and prompt passes, follow one
 another on the GPU while a cache is live.
+**The CPU's part.** Single-session decode can hand up to 8 whole misses per layer visit to CPU workers
+for latent MXFP4 experts with 8-bit inputs. Both projections must use `dp4a`. The limit is 16 rows and
+256 (row, expert) pairs per visit. Prompt passes, batched rounds, MTP's own experts and `expert_overlap=0`
+skip the split. `expert_cache_plan_split` ranks misses by increasing row count, breaking ties by first route.
+
+- **Automatic.** The target's routed layers must share a supported shape. The planner uses measured CPU
+  projection and GPU read rates, plus the shared bandwidth sample nearest the worker count. It enables the
+  mailbox only if a row missing all its experts could benefit. Missing rates or workers keep work on the GPU.
+  At each visit the router takes the prefix that saves the most time including contention and handoff.
+  GPU copies at the solo rate must cover the CPU work. Only slots left after hits count toward overlap.
+  A lone miss stays on the GPU.
+- **Forced hybrid.** `expert_cache_cpu_share` sets the fraction of misses in thousandths (0 to 1000,
+  default 500), rounded to the nearest expert. Setting the share alone disables automatic splitting.
+  Zero keeps all misses on the GPU.
+
+CPU jobs leave slots and their ages untouched. Workers read pinned weights and compute the up projection,
+squared ReLU and down projection with the GPU's arithmetic. On refusal or timeout (`expert_hybrid_wait_us`),
+the same graph recomputes those jobs on the GPU. Both paths restore the original pair order before summing
+for bit-identical results. An outstanding visit blocks new handoffs until it completes or is refused.
+With `-v`, each reply reports CPU jobs, late or refused jobs, copies and mean wait per layer visit.
+
+While a worker reads a host expert, the cache leaves that layer's host addresses intact. Other layers
+may continue to move experts. The graph budget includes the extra kernels until the split is counted.
 
 **Between rounds.** Before a layout is bound, and before the core solves one that may replace it, the backend waits
 for the rounds and brings its object table to what the slots and the host places hold: two experts that changed places
@@ -551,21 +579,27 @@ for its first prompt: it takes that layout with each expert that changed places 
 (`decode_layout_for_session`), so its publish moves no expert. A layout solved from older names is still correct, and
 copies the experts it names back in.
 
-**The plan.** With the cache on, the planner gives these layers together the bytes the fixed split would have used. The
-experts the device holds stay, whichever layers' they are, so a new reply waits for no copies but of those the prompt
-passes overwrote; what room is left goes to every layer alike. Once the experts are packed, these are the layers the
-backend names (`flyx_backend_api::expert_cache_layers`); before, every layer whose experts qualify. A layer whose cold
-experts the pinned budget does not hold keeps the fixed split. An expert on the device alone does not count against its
-layer whatever host tier the load gave it: it has no host copy, and takes a pinned place when it leaves. The first
-layout takes the same part of every layer, the hottest experts of the prompt's routes, of the learned decode expert
-profile (the `expert_profile` backend option, [server options](../server.md#execution-fusion-and-profiling)) or of the
-model's own priors. The order in which a reply's first rounds give slots up starts from the prompt's routes. None of
-these layers' misses go to the CPU. Every other layer is planned as it is without the cache. A mid-decode rebalance
-leaves out the layers the bound layout gives a cache: their rounds bring in what they route to. The round prices the
-load seeds once its decode layout is published (`plan::price_decode_round`) read a cache layer's routed experts from the
-device where neither expert heat nor the model's priors say which experts its slots will hold: priced on the layout's
-residents alone, a drafter's wider rounds would cost more than plain ones and never run, and the clock corrects only
-rounds that run.
+**The plan.** Eligible layers share the fixed placement's byte budget. A new reply keeps resident
+experts across layers. Only experts overwritten by prompt passes need copying again. Before packing, the
+planner considers every qualifying layer. Once packed, `flyx_backend_api::expert_cache_layers` reports
+which layers qualify. The fixed split still applies where pinned memory cannot hold the cold experts.
+A resident expert without a host copy needs a pinned place only when it leaves.
+
+With route history the planner distributes free slots among equal-sized experts by expected additional
+hits per round. An expert with probability `p` of being touched per visit appears in the last `t` independent
+visits with probability `1 - (1 - p)^t`. Summing these probabilities estimates the number of slots used.
+Weighting each by `p` estimates hits on the next visit. Drafter visits count separately.
+
+The first layout selects hot experts from prompt routes, the learned `expert_profile`
+([server options](../server.md#execution-fusion-and-profiling)) or model priors. Prompt routes seed eviction
+order. Later replies reuse resident experts unless prefill overwrote them. Mid-decode rebalancing skips
+cached layers, whose rounds replace experts directly.
+
+Without route history or priors, `plan::price_decode_round` initially prices cached experts as device
+reads so wider draft rounds get a chance to run and supply timings. When comparing host and device
+placement of exact K/V for a native indexer or a 2-bit copy, the planner charges half the predicted
+cache miss cost (`kExpertCacheMissShare`) to allow for reuse across rounds. Only cached expert bytes
+receive this discount, including those read by MTP steps. Dense reads retain their full cost.
 
 `expert_cache=0` ([server options](../server.md#execution-fusion-and-profiling)) turns the cache off.
 `FLYX_DECODE_EXPERTS` bounds the experts a layer keeps, to measure a smaller device. `flyx bench --prompts` prints the
@@ -589,11 +623,9 @@ device and decoded 56.6 tok/s, and keeping an expert longer by its routing prior
 resident is a slot, and last use alone orders them. A round copied 0.42, 0.96 and 2.3 experts a layer on the three
 models.
 
-The defaults rest on that table. The cache changes the split as well as the misses: without it the layout gives its hot
-layers more of their experts, with it every layer starts from an equal share and the rounds move it (**The plan**,
-above); `expert_cache=0` turns it off. What Mistral 5 NemoChonk Nano decodes on an RTX 5090 with its experts in host
-memory, every option at its default, is in [benchmarks
-§7](../benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory).
+The cache also changes how layers share slots (**The plan**, above). `expert_cache=0` disables it.
+For Mistral 5 NemoChonk Nano with host experts and default settings on an RTX 5090, see
+[benchmarks §7](https://github.com/enwove/flyx/blob/eb4de268d6a1728b4927cf74af9bf508095a97e5/docs/benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory).
 
 One cache for all layers rests on Qwen4 35B-A3B NVFP4 on an RTX 5070 Ti 16 GB (PCIe 5.0 x16, driver 610.88, Windows
 11), with its DFlash2 drafter and 5,831 slots over 40 layers. Three runs of each, taken in turn, the same replies token

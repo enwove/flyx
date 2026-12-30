@@ -1153,6 +1153,7 @@ void test_generic_moe_workspace() {
   moe.moe_experts = E;
   moe.moe_topk = K;
   moe.moe_inter = I;
+  moe.moe_pair.take(H, /*latent=*/0, I, /*gateless=*/false, /*stages_up=*/false);
   moe.moe_stage = mxfp4;
   const auto a = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
   const uint64_t pairs = uint64_t(R) * K;
@@ -1160,13 +1161,14 @@ void test_generic_moe_workspace() {
   const uint64_t exec = a(pairs * std::max(2 * I, H) * 4) + a(pairs * I * 4) + a(pairs * 4) +
                         a(op_sizing::moe_task_room_bound(int(pairs), E) * 12) + a(op_sizing::kMoeTaskClasses * 4) +
                         a(op_sizing::moe_stage_bytes(R, H, K, I, mxfp4));
-  check(op_sizing::generic_moe_exec_bytes(R, moe) == exec,
+  check(op_sizing::generic_moe_exec_bytes(R, moe, true) == exec,
         "MoE execution buffers: gate|up rows, activations, pairs, tasks, task classes and stage, each 256-aligned");
 
   // A round (and a decode row): every piece in sequence, the experts' on top of the layer's.
   for (const int rows : {1, 16, R}) {
     const uint64_t p = uint64_t(rows) * K;
-    const uint64_t seq = a(rows * uint64_t(H) * 4) + a(p * 4) + a(p * 4) + op_sizing::generic_moe_exec_bytes(rows, moe);
+    const uint64_t seq = a(rows * uint64_t(H) * 4) + a(p * 4) + a(p * 4) +
+                         op_sizing::generic_moe_exec_bytes(rows, moe, false);
     check(op_sizing::generic_workspace_bytes(rows, moe, false) ==
               op_sizing::generic_workspace_bytes(rows, dense, false) + seq,
           "generic round workspace: a MoE model's experts' rows, ids, weights, pairs, tasks and stage on top of the "
@@ -1196,9 +1198,10 @@ void test_generic_moe_workspace() {
   narrow.moe_experts = 8;
   narrow.moe_topk = 1;
   narrow.moe_inter = 64;
+  narrow.moe_pair.take(H, /*latent=*/0, 64, /*gateless=*/false, /*stages_up=*/false);
   narrow.moe_stage = blocks;
   const op_sizing::GenericWorkspaceParts np = op_sizing::generic_workspace_parts(R, narrow, true);
-  const uint64_t narrow_exec = op_sizing::generic_moe_exec_bytes(R, narrow);
+  const uint64_t narrow_exec = op_sizing::generic_moe_exec_bytes(R, narrow, true);
   check(np.overlay && narrow_exec < np.slots &&
             op_sizing::generic_workspace_bytes(R, narrow, true) ==
                 dp.prefix + a(uint64_t(R) * H * 4) + a(uint64_t(R) * 4) + a(uint64_t(R) * 4) + np.h + np.slots,
@@ -1218,6 +1221,7 @@ void test_generic_moe_workspace() {
   gdn_moe.moe_experts = E;
   gdn_moe.moe_topk = K;
   gdn_moe.moe_inter = I;
+  gdn_moe.moe_pair = moe.moe_pair;
   gdn_moe.moe_stage = mxfp4;
   const op_sizing::GenericWorkspaceParts gp = op_sizing::generic_workspace_parts(R, gdn, true);
   const op_sizing::GenericWorkspaceParts gmp = op_sizing::generic_workspace_parts(R, gdn_moe, true);
@@ -1229,7 +1233,7 @@ void test_generic_moe_workspace() {
                 dp.prefix + kept + a(pairs * 4) + mp.h + std::max(exec, mp.slots) &&
             op_sizing::generic_workspace_bytes(R, moe, false) ==
                 op_sizing::generic_workspace_bytes(R, dense, false) + kept + a(pairs * 4) +
-                    op_sizing::generic_moe_exec_bytes(R, moe),
+                    op_sizing::generic_moe_exec_bytes(R, moe, false),
         "generic workspace: expert adapters' ids, kept outside the overlay");
 }
 
@@ -1259,6 +1263,7 @@ void test_generic_hc_ple_workspace() {
   base.moe_experts = 256;
   base.moe_topk = 8;
   base.moe_inter = 512;
+  base.moe_pair.take(H, /*latent=*/0, 512, /*gateless=*/false, /*stages_up=*/false);
   op_sizing::GenericWorkspaceDims full = base;
   full.hc_streams = C;
   full.ple_embed = Z;

@@ -5,6 +5,7 @@
 // several sequences the CUDA backend ran: a test that does not link the backend in has it from that report alone.
 #pragma once
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -63,6 +64,19 @@ class StderrCapture {
   int saved_ = -1;
 };
 
+// The number the backend's report (verbose) gives right before `key`, summed over the report's
+// lines that have it; -1 where none does.
+inline long reported_before(const std::string& log, const std::string& key) {
+  long total = -1;
+  for (size_t at = log.find(key); at != std::string::npos; at = log.find(key, at + 1)) {
+    size_t b = at;
+    while (b > 0 && log[b - 1] >= '0' && log[b - 1] <= '9') --b;
+    if (b < at) total = std::max(total, 0L) + std::stol(log.substr(b, at - b));
+  }
+  return total;
+}
+
 }  // namespace flyx::test
 
 using flyx::test::StderrCapture;
+using flyx::test::reported_before;

@@ -2,6 +2,7 @@
 // NemoChonk's wide residual (HC READ and WRITE) against ops/hc/ref.h: hc_read with and without its side read,
 // hc_write, and hc_write_read against the two.
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "tests/backends/cuda/op_test.cuh"
 
 namespace flyx::optest {
@@ -197,6 +198,57 @@ void hc_read_write_case(int D, int rows, int S) {
                      : "staged as bf16 parts: the rows' own staging, hc_write_read's the two's",
                   D, rows));
     CK(cudaFree(one));
+  }
+
+  // in per-row INT8 (i8_row): i8_row_quant_f32's bytes of the float32 rows, a row of zeros among them, with the float32
+  // rows written or not, beside a side read, and hc_write_read's
+  const Scratch& sc = *TL.scratch;
+  if (D % 4 == 0 && sc.row_scale && gemm_i8_row_tma_supported()) {
+    auto i8_bytes = [&] {
+      auto b = bytes_of(sc.q8, n_x);
+      const auto s = bytes_of(sc.row_scale, size_t(rows));
+      b.insert(b.end(), s.begin(), s.end());
+      return b;
+    };
+    auto poison_i8 = [&] {
+      CK(cudaDeviceSynchronize());
+      CK(cudaMemset(sc.q8, 0x5a, n_x));
+      CK(cudaMemset(sc.row_scale, 0x5a, size_t(rows) * sizeof(float)));
+    };
+    float* zeroed = dev<float>(n_wide);
+    copy_on_device(zeroed, dX, n_wide);
+    CK(cudaMemset(zeroed + size_t(rows / 2) * W, 0, W * sizeof(float)));
+    auto row_read = [&](float* out) {
+      HcRead h{dwr, dnw, off, e, out, D};
+      h.i8_row = true;
+      return h;
+    };
+    bool same = true;
+    for (const bool write : {false, true}) {
+      copy_on_device(wide, zeroed, n_wide);
+      if (write) hc_write(wide, dx, D, dww, drt, rows, S, D, 0);
+      hc_read(wide, rows, S, D, HcRead{dwr, dnw, off, e, y2, D}, nullptr, TL);
+      const auto rows_f32 = bytes_of(y2, n_x);
+      poison_i8();
+      same = same && i8_row_quant_f32(y2, rows, D, sc.q8, sc.row_scale, 0);
+      const auto want = i8_bytes();
+      for (const bool with_out : {true, false})
+        for (const bool with_side : {false, true}) {
+          if (write && with_side) continue;
+          const HcRead h = row_read(with_out ? y : nullptr);
+          const HcRead* s = with_side ? &side_read : nullptr;
+          same = same && hc_read_i8_row_takes(wide2, write ? dx : nullptr, D, D, h, s, TL);
+          copy_on_device(wide2, zeroed, n_wide);
+          poison_i8();
+          if (write) hc_write_read(wide2, dx, D, dww, drt, rows, S, D, h, s, TL);
+          else hc_read(wide2, rows, S, D, h, s, TL);
+          same = same && i8_bytes() == want && (!with_out || bytes_of(y, n_x) == rows_f32);
+        }
+    }
+    const HcRead h = row_read(nullptr);
+    same = same && !hc_read_i8_row_takes(wide2, dx, D, D, h, &side_read, TL);  // a side read after a write
+    check_that(same, at("in per-row INT8: i8_row_quant_f32's codes and scales", D, rows, S));
+    CK(cudaFree(zeroed));
   }
 
   // one stream of weight 1: rmsnorm's bits, and rmsnorm_split's staged rows

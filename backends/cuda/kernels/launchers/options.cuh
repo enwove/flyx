@@ -165,6 +165,10 @@ struct KernelOptions {
   int moe_nvfp4_rounds = kNvfp4RoundsMma;  // NVFP4 experts in rounds and in passes of 16 rows or fewer: which kernels
                               // (kNvfp4Rounds*: moe_nvfp4_rounds_kind); longer prompt passes keep the
                               // tensor cores (moe_nvfp4).  Another arithmetic contract each, not a tuning
+  bool moe_pass_mxfp8 = false;  // the prompt passes of gateless MXFP4 experts with 8-bit inputs
+                              // (MoeScratch::mxfp4_passes) with MXFP8 ones (e4m3, a power-of-two scale per 32 values)
+                              // on sm_120's block-scaled tensor cores.  Other bits; rounds keep the 8-bit inputs.
+                              // Nothing without moe_mmq
   bool moe_mmq = true;        // GGML block experts in prompt passes of more than 16 rows: 64-row tensor-core tiles, one
                               // float32 sum a K order (0: 16-row tiles with the rounds' 32-stream bits, where dense)
   int moe_nvfp4 = 2;          // NVFP4 experts in prompt passes of more than 16 rows: 1, the 16-row kernel over the

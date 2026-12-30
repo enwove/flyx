@@ -20,11 +20,12 @@ namespace flyx::cuda {
 double dense_read_rate(const std::vector<Block>& blocks, const BackendOptions& o);
 
 // GB/s of a prompt pass's expert GEMM reading the experts in place in host pages (flyx_plan_facts::pass_read_measured):
-// the prompt MMQ kernel's down projection of a short pass over the model's first MoE layer whose prompt passes do not
-// copy their experts to the device (paged_pass_gather_layer), its experts in host pages mapped as the paged weights'.
+// the down projection of a short pass, on the prompt kernel the layer's passes take (the MMQ one, or a gateless layer's
+// MXFP4 pass kernel), over the model's first MoE layer whose prompt passes do not copy their experts to the device
+// (paged_pass_gather_layer), its experts in host pages mapped as the paged weights'.
 // The MMQ tiles fetch each block of an expert just ahead of its use, so this is far below a copy's rate on some
 // machines.  Kept and cached as dense_read_rate's (pass-read-v1-<key>.txt).  0: every paged layer's passes copy their
-// experts, none of the others runs the MMQ kernel, no paged weights, no VMM, or the probe failed.
+// experts, none of the others runs such a kernel, no paged weights, no VMM, or the probe failed.
 double expert_pass_read_rate(const flyx_bmodel* m);
 
 }  // namespace flyx::cuda

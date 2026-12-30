@@ -7,6 +7,7 @@
 #include "core/plan/decode_layout.h"
 #include "core/plan/manifest_objects.h"
 #include "core/plan/request_walk.h"
+#include "core/plan/sort_value.h"
 #include "core/plan/steady_knapsack_dp.h"
 
 namespace flyx::plan {
@@ -304,23 +305,28 @@ void cap_experts(const DecodeTask& t, int most, std::vector<HeldWeight>* chosen)
   std::erase_if(*chosen, [&](const HeldWeight& w) { return past[size_t(w.id)] != 0; });
 }
 
-// The gain curves price a fixed set of residents.  Where the rounds replace them, the layers with a cache share the
-// room the curves gave them as one: the experts the device holds stay, whichever layers' they are (the rounds left them
-// there), and what room is left goes to every layer alike, its hottest first.  Room taken back comes off the layers
-// that hold the most.
+// The shared cache keeps the experts the rounds left on the device, whichever layers they belong to.  Seed the
+// remaining slots in proportion to each layer's size, hottest first.  Where measured reuse distinguishes the layers,
+// let them trade equal-sized slots beyond the first route.  The rounds can then move any slot between layers.
 void share_room_among_caches(const DecodeTask& t, DecodeDraft* d, std::vector<HeldWeight>* chosen) {
   struct Candidate {
-    bool held = false;   // on the device now
-    double depth = 0.0;  // its place among its layer's experts, hottest first, over their number
-    int id = -1;
+    bool held;     // on the device now
+    double depth;  // its place among its layer's experts, hottest first, over their number
+    int id;
+    float gain;    // expected additional hits, or -1 for slots that keep their place
   };
   const KeySet& before = t.state().prev_decode_resident_keys;
   std::vector<Candidate> all;
   for (const auto& [layer, ids] : t.facts.experts) {
     if (t.facts.cacheable_layers.count(layer) == 0) continue;
-    for (size_t i = 0; i < ids.size(); ++i)
-      if (!d->resident(ids[i]))
-        all.push_back({before.count(object_key_of(t.object(ids[i]))) != 0, double(i) / double(ids.size()), ids[i]});
+    const auto gains = t.facts.cache_gains.find(layer);
+    const size_t route = size_t(t.facts.routed_top_k(layer));
+    for (size_t i = 0; i < ids.size(); ++i) {
+      if (d->resident(ids[i])) continue;
+      const bool held = before.contains(object_key_of(t.object(ids[i])));
+      const bool trade = !held && i >= route && gains != t.facts.cache_gains.end();
+      all.push_back({held, double(i) / double(ids.size()), ids[i], trade ? sort_value(gains->second[i]) : -1.f});
+    }
   }
   std::vector<uint8_t> shared(t.objects(), 0);
   for (const Candidate& c : all) shared[size_t(c.id)] = 1;
@@ -335,6 +341,19 @@ void share_room_among_caches(const DecodeTask& t, DecodeDraft* d, std::vector<He
   std::stable_sort(all.begin(), all.end(), [](const Candidate& a, const Candidate& b) {
     return a.held != b.held ? a.held : a.depth < b.depth;
   });
+  if (t.facts.cache_gains.size() > 1) {
+    // Leave the positions of held and unmeasured experts alone. Flat gain curves keep the proportional order.
+    std::map<uint64_t, std::vector<Candidate*>> by_size;
+    for (Candidate& c : all)
+      if (c.gain >= 0.f) by_size[t.object(c.id).bytes].push_back(&c);
+    for (const auto& [bytes, slots] : by_size) {
+      std::vector<Candidate> bids;
+      bids.reserve(slots.size());
+      for (const Candidate* c : slots) bids.push_back(*c);
+      std::stable_sort(bids.begin(), bids.end(), [](const Candidate& a, const Candidate& b) { return a.gain > b.gain; });
+      for (size_t i = 0; i < slots.size(); ++i) slots[i]->id = bids[i].id;
+    }
+  }
   std::erase_if(*chosen, [&](const HeldWeight& w) { return shared[size_t(w.id)] != 0; });
   // What the budget takes back comes off the last taken: their densities fall from the least of those they took over
   // by up to this part of it.

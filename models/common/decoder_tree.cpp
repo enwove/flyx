@@ -109,7 +109,7 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
   ws.hidden = d.hidden;
   ws.k_max = d.hidden;
   ws.q8_parts = force_q8;
-  bool moe_mxfp4 = true;
+  bool moe_mxfp4 = true, gated_mxfp4 = false;
   for (int w = 0; w < d.n_weights; ++w) {
     const flyx_weight& wt = d.weights[w];
     if (!wt.t) continue;
@@ -250,6 +250,8 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       // them, run as GGML blocks, whose scratch keeps a bf16 view of up to kMoeDefaultChunkRows rows.
       const bool mxfp4 = e.act == FLYX_MOE_SWIGLU_OAI && gu_dt == FLYX_DT_GGML_MXFP4 && dn_dt == FLYX_DT_GGML_MXFP4;
       moe_mxfp4 = moe_mxfp4 && mxfp4;
+      if (e.act != FLYX_MOE_RELU2)
+        gated_mxfp4 |= gu_dt == FLYX_DT_GGML_MXFP4 || up_dt == FLYX_DT_GGML_MXFP4 || dn_dt == FLYX_DT_GGML_MXFP4;
       ws.moe_stage.nvfp4 |= is_nvfp4(gu_dt) || is_nvfp4(up_dt) || is_nvfp4(dn_dt);
       ws.moe_stage.q8_blocks |= is_q8_block_dtype(gu_dt) || is_q8_block_dtype(up_dt) || is_q8_block_dtype(dn_dt);
       ws.moe_stage.pass_view |= mxfp4 || is_float(gu_dt) || is_float(up_dt) || is_float(dn_dt);
@@ -269,6 +271,19 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
     }
   }
   ws.moe_stage.mxfp4_only = ws.moe_experts > 0 && moe_mxfp4;
+  // Gateless MXFP4 experts with 8-bit inputs, in a model without gated MXFP4 ones: the backend's passes stage their
+  // activations in 8 bits.  Where its options keep it from that, it names the wider carve itself
+  // (prefill_workspace_minimum).
+  for (int b = 0; b < d.n_blocks; ++b) {
+    if (d.blocks[b].kind != FLYX_BLOCK_MOE) continue;
+    const auto& e = d.blocks[b].moe;
+    const bool gateless = e.act == FLYX_MOE_RELU2;
+    const auto mxfp4_q8 = [&](int w) {
+      return dtype(d, w) == FLYX_DT_GGML_MXFP4 && d.weights[w].activations == FLYX_ACT_Q8;
+    };
+    ws.moe_pair.take(e.hidden, e.latent, e.inter, gateless,
+                     gateless && !gated_mxfp4 && mxfp4_q8(e.gate_up) && mxfp4_q8(e.down));
+  }
   return ws;
 }
 

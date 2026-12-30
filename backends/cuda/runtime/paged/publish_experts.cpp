@@ -125,6 +125,7 @@ class LayerBinding {
       throw std::logic_error("paged bind_weights: layer " + std::to_string(el_.physical_layer) +
                              " has CPU cold experts but no CPU workers for them");
     if (on_cpu) cold_.any_cpu = true;
+    moe.paged_cache_handed = nullptr;
     if (pub_.decode()) take_split(moe, on_cpu);
 
     // A pass stages a pageable group into the layer's tables alone, and finds a cached layer's experts there.
@@ -142,8 +143,12 @@ class LayerBinding {
   // The graph captures these coefficients by value.  Keep them across prefill; a changed decode policy must invalidate
   // the graph even when every weight address stays put.
   void take_split(MoeBlock& moe, bool on_cpu) {
-    const flyx_cold_split next =
-        on_cpu ? split_for(pub_.cold_splits, pub_.n_cold_splits, el_.physical_layer) : flyx_cold_split{};
+    const auto quote = split_for(pub_.cold_splits, pub_.n_cold_splits, el_.physical_layer);
+    if (cached_ && pub_.st.workers() && (!cache_split_auto(pub_.m) || quote.gpu_read_ns)) {
+      moe.paged_cache_handed = expert_cache_handed(pub_.st, index_);
+      cold_.cache_split |= moe.paged_cache_handed != nullptr;
+    }
+    const auto next = on_cpu || moe.paged_cache_handed ? quote : flyx_cold_split{};
     if (std::memcmp(&moe.paged_split, &next, sizeof(next)) == 0) return;
     moe.paged_split = next;
     pub_.splits_changed = true;

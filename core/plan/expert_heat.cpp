@@ -290,6 +290,7 @@ void ExpertHeatTable::seed_priors(const std::map<int, std::vector<double>>& prio
       if (!ls.has_prior || l1_distance(ls.prior, norm) > 1e-6) {
         ls.prior = std::move(norm);
         ls.has_prior = true;
+        changed |= ls.empirical_prior;
         ls.empirical_prior = false;
         any_signal_ = true;
         recompute_base(ls);
@@ -305,11 +306,13 @@ void ExpertHeatTable::set_layer_prior(int phys_layer, std::span<const double> pr
   auto& ls = ensure_layer(phys_layer, int(prior_weights.size()));
   std::vector<double> raw(prior_weights.begin(), prior_weights.end());
   ls.has_prior = is_non_uniform(raw);
+  // Decode cache sizing depends on whether the distribution was measured, even at identical probabilities.
+  const bool source_changed = ls.empirical_prior != empirical_decode;
   ls.empirical_prior = empirical_decode;
   normalize_probs(ls.prior, raw);
-  if (ls.has_prior) any_signal_ = true;
+  if (ls.has_prior || ls.empirical_prior) any_signal_ = true;
   recompute_base(ls);
-  if (recompute_blended(ls) > 1e-6) ++version_;
+  if (recompute_blended(ls) > 1e-6 || source_changed) ++version_;
 }
 
 bool ExpertHeatTable::observe_prompt(int phys_layer, std::span<const uint64_t> counts) {
@@ -415,12 +418,13 @@ bool ExpertHeatTable::observe_decode(int phys_layer, std::span<const uint64_t> c
   for (size_t i = 0; i < total_counts.size(); ++i) {
     ls.decode_ema[i] = ls.decode_ema[i] * kDecay + double(total_counts[i]);
   }
+  const bool first_measurement = !ls.empirical_prior && !ls.decode_hits;
   ls.decode_hits += total;
   if (is_non_uniform(ls.decode_ema)) any_signal_ = true;
 
   recompute_base(ls);
   const double shift = recompute_blended(ls);
-  if (shift >= kMinReplanL1Shift) {
+  if (first_measurement || shift >= kMinReplanL1Shift) {
     ++version_;
     return true;
   }
@@ -472,7 +476,9 @@ double ExpertHeatTable::expert_share(int phys_layer, int expert_id, int fallback
 bool ExpertHeatTable::has_signal(int phys_layer) const {
   auto it = layers_.find(phys_layer);
   if (it == layers_.end()) return false;
-  return it->second.has_prior || it->second.decode_hits > 0 || it->second.prompt_hits > 0;
+  // A uniform measured profile still overrides a nonuniform prior in the manifest.
+  const auto& ls = it->second;
+  return ls.has_prior || ls.empirical_prior || ls.decode_hits > 0 || ls.prompt_hits > 0;
 }
 
 ExpertHeatTable::LayerStats ExpertHeatTable::layer_stats(int phys_layer) const {

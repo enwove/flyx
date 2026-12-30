@@ -3462,119 +3462,71 @@ bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int
 }
 
 // ---- Hybrid cold experts: a visit's CPU pairs into the gate|up GEMM's output (hybrid.cu, weight-offload.md) ----
-// A block a pair and 8 columns (the dp4a kernel's warps).  In time: the CPU's raw sums (__ldcv: host memory the CPU
-// wrote after this kernel's last visit read it), then SiTU as moe_dp4a_tile applies it, written as it writes, fused or
-// not.  Late: the pair's columns by moe_dp4a_tile itself, one column a warp, from the expert's pages: the GPU kernel's
-// own bits, whichever way.
-template <class F, bool FUSE_ACT>
+// A timely answer needs one thread per output, a late one a warp per output. Keep the x tiles
+// of moe_dp4a_tile and flatten the timely copy across the entire grid. On fallback each tile
+// walks the actual pairs in the visit. A graph replay need not know that count at capture time.
+inline dim3 hybrid_finish_grid(int columns, int pairs) {
+  return dim3(ceil_div(columns, kMoeDp4aWarps), ceil_div(pairs, 32));
+}
+
+template <class F, bool FUSE_ACT, bool DOWN>
 __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, HybridFinish a) {
   const HybridVisit& v = *a.visit;
-  const int q = int(blockIdx.y);
-  if (q >= v.count) return;
-  const int pair = v.pair[q], slot = v.slot[q];
+  const int count = v.count;
+  if (!count) return;
   if (!v.late) {
-    if (a.only_if_late) return;
-    const int N_work = FUSE_ACT ? a.I : a.N;
-    const int col = int(blockIdx.x) * kMoeDp4aWarps + int(threadIdx.x);
-    if (int(threadIdx.x) >= kMoeDp4aWarps || col >= N_work) return;
+    // A whole-expert answer skips gate/up but must still deliver its down row.
+    if (!DOWN && a.only_if_late) return;
+    const int width = FUSE_ACT ? a.I : a.N;
+    const int i = int((blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x);
+    if (i >= count * width) return;
+    const int q = i / width, col = i - q * width;
+    // The CPU may have rewritten this host address since the last visit.
     const float* raw = a.box->out() + size_t(q) * a.box->ld_out;
-    const size_t at = size_t(pair) * a.ld_out + col;
+    const size_t at = size_t(v.pair[q]) * a.ld_out + col;
     if constexpr (FUSE_ACT) {
-      const float value =
+      a.out[at] =
           moe_situ(__ldcv(raw + col), __ldcv(raw + col + a.I), a.situ_beta, a.situ_linear_beta, a.exact_situ);
-      if (a.act_bf16) a.act_bf16[at] = __float2bfloat16_rn(value);
-      else a.out[at] = value;
     } else {
-      a.out[at] = __ldcv(raw + a.col_off + col);
+      a.out[at] = __ldcv(raw + (DOWN ? 0 : a.col_off) + col);
     }
     return;
   }
+  if (int(blockIdx.y) >= count) return;
   __shared__ typename F::Local local;
-  __shared__ int s_pid[1], s_rid[1];
   F::tables(T, local);
-  if (threadIdx.x == 0) {
-    s_pid[0] = pair;
-    s_rid[0] = pair / a.top_k;
-  }
   __syncthreads();
-  const uint8_t* W = a.W;
-  const uint16_t* D = a.D;
-  const float* RS = a.RS;
-  const uint8_t* W_up = a.W_up;
-  const uint16_t* D_up = a.D_up;
-  const float* RS_up = a.RS_up;
-  int local_slot = slot;
-  if (a.gt.group_base && a.gt.group_experts > 0) {
-    const int g = slot / a.gt.group_experts;
-    local_slot = slot - g * a.gt.group_experts;
-    const uint8_t* base = expert_group_base(a.gt, g);
-    W = base + a.gt.data_off;
-    D = reinterpret_cast<const uint16_t*>(base + a.gt.scales_off);
-    RS = a.gt.has_rs ? reinterpret_cast<const float*>(base + a.gt.rs_off) : nullptr;
-    if (a.gt_up.group_base && a.gt_up.group_experts > 0) {
-      const uint8_t* base_up = expert_group_base(a.gt_up, g);
-      W_up = base_up + a.gt_up.data_off;
-      D_up = reinterpret_cast<const uint16_t*>(base_up + a.gt_up.scales_off);
-      RS_up = a.gt_up.has_rs ? reinterpret_cast<const float*>(base_up + a.gt_up.rs_off) : nullptr;
-    }
+  for (int q = int(blockIdx.y); q < count; q += int(gridDim.y)) {
+    const int pair = v.pair[q], slot = v.slot[q];
+    const int row = DOWN ? pair : pair / a.top_k;
+    const uint8_t* W = a.W;
+    const uint16_t* D = a.D;
+    const float* RS = a.RS;
+    const uint8_t* W_up = FUSE_ACT ? a.W_up : nullptr;
+    const uint16_t* D_up = FUSE_ACT ? a.D_up : nullptr;
+    const float* RS_up = FUSE_ACT ? a.RS_up : nullptr;
+    int local_slot = slot;
+    MoeAct mact{};
+    resolve_expert_group_gu<false, FUSE_ACT>(a.gt, a.gt_up, local_slot, W, D, RS, W_up, D_up, RS_up, mact, a.I);
+    moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, W, D, RS, W_up, D_up, RS_up,
+                                        a.N, DOWN ? a.N : a.I, a.K, local_slot, 1, &pair, &row, a.situ_beta,
+                                        a.situ_linear_beta, a.out, a.ld_out, nullptr, a.exact_situ, mact);
   }
-  moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, W, D, RS, W_up, D_up, RS_up,
-                                      a.N, a.I, a.K, local_slot, 1, s_pid, s_rid, a.situ_beta, a.situ_linear_beta,
-                                      a.out, a.ld_out, a.act_bf16, a.exact_situ, MoeAct{});
 }
 
 template <class F>
 void moe_blocks_hybrid_finish(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st) {
   const Tables T = block_tables();
-  const dim3 grid(ceil_div(fuse_act ? a.I : a.N, kMoeDp4aWarps), pairs);
-  if (fuse_act) k_hybrid_finish<F, true><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a);
-  else k_hybrid_finish<F, false><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a);
-}
-
-// Whole-expert hybrid down finish: coalesced host->device copy when in time, or dp4a down from late-staged activations.
-template <class F>
-__global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish_down(Tables T, HybridFinish a) {
-  const HybridVisit& v = *a.visit;
-  const int q = int(blockIdx.y);
-  if (q >= v.count) return;
-  const int pair = v.pair[q], slot = v.slot[q];
-  if (!v.late) {
-    const int col = int(blockIdx.x) * (32 * kMoeDp4aWarps) + int(threadIdx.x);
-    if (col >= a.N) return;
-    const float* raw = a.box->out() + size_t(q) * a.box->ld_out;
-    a.out[size_t(pair) * a.ld_out + col] = __ldcv(raw + col);
-    return;
-  }
-  __shared__ typename F::Local local;
-  __shared__ int s_pid[1], s_rid[1];
-  F::tables(T, local);
-  if (threadIdx.x == 0) {
-    s_pid[0] = pair;
-    s_rid[0] = pair;
-  }
-  __syncthreads();
-  const uint8_t* W = a.W;
-  const uint16_t* D = a.D;
-  const float* RS = a.RS;
-  int local_slot = slot;
-  if (a.gt.group_base && a.gt.group_experts > 0) {
-    const int g = slot / a.gt.group_experts;
-    local_slot = slot - g * a.gt.group_experts;
-    const uint8_t* base = expert_group_base(a.gt, g);
-    W = base + a.gt.data_off;
-    D = reinterpret_cast<const uint16_t*>(base + a.gt.scales_off);
-    RS = a.gt.has_rs ? reinterpret_cast<const float*>(base + a.gt.rs_off) : nullptr;
-  }
-  moe_dp4a_tile<F, false, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, W, D, RS, nullptr, nullptr, nullptr, a.N,
-                                   a.N, a.K, local_slot, 1, s_pid, s_rid, 0.f, 0.f, a.out, a.ld_out, nullptr, false,
-                                   MoeAct{});
+  const dim3 grid = hybrid_finish_grid(fuse_act ? a.I : a.N, pairs);
+  if (fuse_act) k_hybrid_finish<F, true, false><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a);
+  else k_hybrid_finish<F, false, false><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a);
 }
 
 template <class F>
 void moe_blocks_hybrid_finish_down(const HybridFinish& a, int pairs, cudaStream_t st) {
   const Tables T = block_tables();
-  const dim3 grid(ceil_div(a.N, kMoeDp4aWarps), pairs);
-  k_hybrid_finish_down<F><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a);
+  const dim3 grid = hybrid_finish_grid(a.N, pairs);
+  k_hybrid_finish<F, false, true><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a);
 }
 
 template <class F>

@@ -31,7 +31,8 @@ class ReplyText {
  public:
   // stop: the reply ends before the first of these strings to complete (of those completing at the same byte, the
   // one that starts first), however the tokens are grouped into pushes.  sink may be empty.
-  ReplyText(const Tokenizer& tok, std::vector<std::string> stop, TextSink sink);
+  // With eager_tokens and no stop strings, the sink receives every token as it arrives. Its text can follow later.
+  ReplyText(const Tokenizer& tok, std::vector<std::string> stop, TextSink sink, bool eager_tokens = false);
 
   // Optional callback receiving per-token logprobs alongside each published text slice.
   void set_logprob_sink(LogprobSink sink) { lp_sink_ = std::move(sink); }
@@ -71,6 +72,7 @@ class ReplyText {
   size_t stop_tokens_ = 0;         // the tokens up to the one completing the stop string (set with stop_string_)
   std::string held_;               // decoded, not shown yet: might be the start of a stop string
   size_t longest_stop_ = 0;
+  bool eager_tokens_ = false;
   std::string stop_string_;
   bool refused_ = false;
 };

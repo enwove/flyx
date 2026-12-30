@@ -5,7 +5,8 @@
 // functions define the bits; the AVX2, AVX-VNNI, AVX-512 and AVX-512 VNNI kernels (cold_q8_*.cpp, each built for its
 // instruction set: cold_simd.h) compute the same operations in the same order, for any number of input rows sharing a
 // weight row's decode (docs/design/numerics.md, cold_expert_dot).  This file is built for baseline x86-64 (or any other
-// CPU) and picks a set only where cold_cpu() found it.
+// CPU) and picks a set only where cold_cpu() found it.  The hybrid workers' split-plane dots (NVFP4, Q8_0, MXFP4) and
+// activations here take the GPU's round kernels' operations and order instead, for the GPU's bits.
 #include "backends/cuda/runtime/offload/cold_simd.h"
 #include "backends/cuda/kernels/common/situ_exact.h"
 #include "ops/dtype/ref.h"
@@ -196,6 +197,38 @@ float q8_0_split_scalar(const uint8_t* codes, const uint8_t* scales, const ColdQ
   return tree32_warp(lane);
 }
 
+// Mapped/paged MXFP4 split planes against staged Q8 inputs: the GPU's FMXFP4 order (0 ULP).  A group of 32 weights is
+// 16 code bytes, value j in byte j's low nibble and value 16 + j in its high one, and one bfloat16 scale (half the
+// block's 2^(e - 127), the codes being doubled: positive and finite for every e), one exact integer sum, one FMA.
+float mxfp4_split_scalar(const uint8_t* codes, const uint8_t* scales, const ColdQ8* x, int cols) {
+  float lane[32] = {};
+  const int units = cols / 32;
+  for (int u = 0; u < units; ++u) {
+    const uint8_t* c_ptr = codes + size_t(u) * 16;
+    uint16_t bits;
+    std::memcpy(&bits, scales + size_t(u) * 2, 2);
+    const uint32_t wide = uint32_t(bits) << 16;
+    float scale;
+    std::memcpy(&scale, &wide, 4);
+    const ColdQ8& in = x[u];
+    int s = 0;
+    for (int j = 0; j < 16; ++j)
+      s += kvalues_mxfp4[c_ptr[j] & 15] * int(in.q[j]) + kvalues_mxfp4[c_ptr[j] >> 4] * int(in.q[16 + j]);
+    float& ac = lane[u & 31];
+    ac = std::fma(float(s), in.d * scale, ac);
+  }
+  return tree32_warp(lane);
+}
+
+bool relu2_scalar(const float* v, int n, float limit, float* out) {
+  bool finite = true;
+  for (int i = 0; i < n; ++i) {
+    out[i] = situ_exact::relu2(v[i], limit);
+    finite = finite && std::isfinite(out[i]);
+  }
+  return finite;
+}
+
 template <float (*Dot)(const uint8_t*, const uint8_t*, const ColdQ8*, int), int M>
 void split_scalar_tile(const uint8_t* codes, const uint8_t* scales, const ColdQ8* const* in, int cols, float* out) {
   for (int r = 0; r < M; ++r) out[r] = Dot(codes, scales, in[r], cols);
@@ -208,6 +241,17 @@ constexpr std::array<SplitScalarTile, kMaxTile> split_scalar_tiles(std::index_se
 }
 constexpr auto kNvfpSplitScalar = split_scalar_tiles<nvfp4_split_scalar>(std::make_index_sequence<kMaxTile>());
 constexpr auto kQ80SplitScalar = split_scalar_tiles<q8_0_split_scalar>(std::make_index_sequence<kMaxTile>());
+constexpr auto kMxfpSplitScalar = split_scalar_tiles<mxfp4_split_scalar>(std::make_index_sequence<kMaxTile>());
+
+// A split_type's tiles, scalar or of one instruction set.
+const std::array<SplitScalarTile, kMaxTile>& split_tiles(int dtype) {
+  if (dtype == FLYX_DT_GGML_NVFP4) return kNvfpSplitScalar;
+  return dtype == FLYX_DT_GGML_Q8_0 ? kQ80SplitScalar : kMxfpSplitScalar;
+}
+const cold_simd::SplitTiles& split_tiles(const Q8Set& set, int dtype) {
+  if (dtype == FLYX_DT_GGML_NVFP4) return *set.nvfp4_split;
+  return dtype == FLYX_DT_GGML_Q8_0 ? *set.q8_0_split : *set.mxfp4_split;
+}
 
 // The instruction set the dots use: the widest the CPU has up to limit; vnni = false keeps VNNI CPUs on the
 // vpmaddubsw + vpmaddwd kernels (the tests compare both).  Null: scalar.
@@ -229,7 +273,8 @@ const Q8Set* simd_set(CpuIsa limit, bool vnni) {
 }
 
 bool split_type(int dtype, int cols) {
-  return cols > 0 && ((dtype == FLYX_DT_GGML_NVFP4 && cols % 64 == 0) || (dtype == FLYX_DT_GGML_Q8_0 && cols % 32 == 0));
+  return cols > 0 && ((dtype == FLYX_DT_GGML_NVFP4 && cols % 64 == 0) ||
+                      ((dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_MXFP4) && cols % 32 == 0));
 }
 
 // A worker's packed input rows (cold_simd.h Packed), kept between calls: 64-byte aligned, grown when a call needs more.
@@ -267,11 +312,10 @@ bool cold_split_q8_project(int dtype, const uint8_t* payload, size_t payload_str
                            int n_rows, float gain, float* out, size_t ld_out, CpuIsa limit, bool vnni) {
   if (!split_type(dtype, cols)) return false;
   if (n_rows <= 0 || c1 <= c0) return true;
-  const bool nv = dtype == FLYX_DT_GGML_NVFP4;
   const Q8Set* set = simd_set(limit, vnni);
   const int strip = n_rows > kMaxTile ? cold_simd::l2_strip_rows(payload_stride + scale_stride) : c1 - c0;
   if (!set) {
-    const auto& tiles = nv ? kNvfpSplitScalar : kQ80SplitScalar;
+    const auto& tiles = split_tiles(dtype);
     for (int j0 = c0; j0 < c1; j0 += strip)
       for (int r = 0; r < n_rows; r += kMaxTile) {
         const int n = std::min(kMaxTile, n_rows - r);
@@ -285,9 +329,14 @@ bool cold_split_q8_project(int dtype, const uint8_t* payload, size_t payload_str
     return true;
   }
   // The rows packed once (up to 8 tiles at a time), then every weight row of a strip against every tile.
-  const cold_simd::SplitTiles& tiles = nv ? *set->nvfp4_split : *set->q8_0_split;
+  const cold_simd::SplitTiles& tiles = split_tiles(*set, dtype);
   constexpr int kTiles = 8;
   const size_t row_bytes = cold_simd::packed_row_bytes(cols);
+  if (n_rows == 1 && dtype == FLYX_DT_GGML_MXFP4 && set->mxfp4_nonnegative && cols % 256 == 0 &&
+      set->mxfp4_nonnegative(payload + size_t(c0) * payload_stride, payload_stride, scales + size_t(c0) * scale_stride,
+                             scale_stride, c1 - c0, in[0], cols, pack_buffer(row_bytes), gain,
+                             out + size_t(out_rows[0]) * ld_out + size_t(c0)))
+    return true;
   for (int r0 = 0; r0 < n_rows; r0 += kTiles * kMaxTile) {
     const int rows = std::min(kTiles * kMaxTile, n_rows - r0), n_tiles = (rows + kMaxTile - 1) / kMaxTile;
     uint8_t* buffer = pack_buffer(size_t(rows) * row_bytes);
@@ -314,19 +363,25 @@ bool cold_split_q8_project(int dtype, const uint8_t* payload, size_t payload_str
 float cold_split_q8_dot(int dtype, const uint8_t* codes, const uint8_t* scales, const ColdQ8* x, int cols,
                         CpuIsa limit, bool vnni) {
   if (!split_type(dtype, cols)) return 0.f;
-  const bool nv = dtype == FLYX_DT_GGML_NVFP4;
   float sum = 0.f;
   if (const Q8Set* set = simd_set(limit, vnni)) {
     cold_simd::Packed packed;
     set->pack(&x, 1, cols, pack_buffer(cold_simd::packed_row_bytes(cols)), &packed);
-    (nv ? *set->nvfp4_split : *set->q8_0_split)[0](codes, scales, packed, cols, &sum);
+    split_tiles(*set, dtype)[0](codes, scales, packed, cols, &sum);
   } else {
-    (nv ? kNvfpSplitScalar : kQ80SplitScalar)[0](codes, scales, &x, cols, &sum);
+    split_tiles(dtype)[0](codes, scales, &x, cols, &sum);
   }
   return sum;
 }
 
 void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out) {
   for (int i = 0; i < n; ++i) out[i] = situ_exact::situ(gate[i], up[i], beta, linear_beta);
+}
+
+bool cold_relu2(const float* up, int n, float limit, float* out, CpuIsa isa) {
+  const Q8Set* set = simd_set(isa, true);
+  const int whole = set ? n / 8 * 8 : 0;
+  const bool finite = !whole || set->relu2(up, whole, limit, out);
+  return relu2_scalar(up + whole, n - whole, limit, out + whole) && finite;
 }
 }  // namespace flyx::cuda

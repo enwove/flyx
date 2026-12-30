@@ -578,23 +578,27 @@ __global__ void k_fill_mxfp4_exps(uint8_t* e8, int pitch, uint16_t* scales, size
 
 // gpt-oss's expert GEMMs in a prefill pass on every tile of a mode's pass kernels, the numbers behind
 // moe_mxfp4_mxfp8_pass_rows, moe_mxfp4_bf16_pass_plan and moe_mxfp4_q8_pass_rows:
-//   cuda_bench moe_pass mxfp8|bf16|q8 [E [N ...]]
+//   cuda_bench moe_pass mxfp8|bf16|q8|latent-mxfp8|latent-q8 [E [N ...]]
 // E experts (32: gpt-oss-20b's, 128: gpt-oss-120b's) of H = I = 2880, N rows an expert on average, each row routed to
-// 4 experts by the same random draws every run.  Rows staged and grouped as moe_gate_up does it (bf16: also as the
-// table's plan groups them, a launch a class).  Per tile: us a call of the gate|up pass writing the down pass's inputs,
-// of the down pass, and their sum; * the tasks the rule picks.
+// 4 experts by the same random draws every run.  latent-: NemoChonk Nano's gateless experts in their place (512 of
+// latent 768, inter 4096, 10 a row; relu2 with a limit), their exponents by the blocks' scales in both modes.  Rows
+// staged and grouped as moe_gate_up does it (bf16: also as the table's plan groups them, a launch a class).  Per tile:
+// us a call of the gate|up pass writing the down pass's inputs, of the down pass, and their sum; * the tasks the rule
+// picks.
 void bench_moe_pass(int argc, char** argv) {
-  const std::string mode = argc > 2 ? argv[2] : "";
-  const int E = argc > 3 ? std::atoi(argv[3]) : 32;
+  const std::string shape_mode = argc > 2 ? argv[2] : "";
+  const bool latent = shape_mode.rfind("latent-", 0) == 0;
+  const std::string mode = latent ? shape_mode.substr(7) : shape_mode;
+  const int E = argc > 3 ? std::atoi(argv[3]) : latent ? 512 : 32;
   const std::vector<int> per = ints_from(argc, argv, 4, {16, 20, 24, 32, 64, 72, 80, 96, 128, 192, 256});
-  constexpr int top_k = 4, H = 2880, I = 2880;
+  const int top_k = latent ? 10 : 4, H = latent ? 768 : 2880, I = latent ? 4096 : 2880;
   const bool mx = mode == "mxfp8", b16 = mode == "bf16", q8 = mode == "q8";
   const int most = *std::max_element(per.begin(), per.end());
   bool rows_ok = size_t(most) * E / top_k <= 16384;  // a prefill pass's rows (kMaxPrefillRows), more than 16
-  for (int n : per) rows_ok = rows_ok && n * E % top_k == 0 && n * E / top_k > FLYX_MAX_ROWS;
-  if ((!mx && !b16 && !q8) || E < top_k || E > 256 || !rows_ok) {
-    std::printf("usage: cuda_bench moe_pass mxfp8|bf16|q8 [E [ROWS_AN_EXPERT ...]]  (E 4..256; N E / 4 rows: "
-                "17..16384)\n");
+  for (int n : per) rows_ok = rows_ok && (latent || n * E % top_k == 0) && n * E / top_k > FLYX_MAX_ROWS;
+  if ((!mx && !b16 && !q8) || (latent && b16) || E < top_k || E > (latent ? 512 : 256) || !rows_ok) {
+    std::printf("usage: cuda_bench moe_pass mxfp8|bf16|q8|latent-mxfp8|latent-q8 [E [ROWS_AN_EXPERT ...]]  (E 4..256, "
+                "latent 10..512; N E / top_k rows: 17..16384)\n");
     std::exit(2);
   }
   if (mx && !moe_mxfp4_mxfp8_supported()) {
@@ -611,19 +615,21 @@ void bench_moe_pass(int argc, char** argv) {
     W.n_experts = E;
     W.N = N;
     auto* data = mem.bytes(rows * units * 16, seed);
-    auto* e8 = mx ? mem.zeroed<uint8_t>(rows * pitch) : nullptr;
-    auto* scales = mx ? nullptr : mem.zeroed<uint16_t>(rows * units);
+    const bool plane = mx && !latent;
+    auto* e8 = plane ? mem.zeroed<uint8_t>(rows * pitch) : nullptr;
+    auto* scales = plane ? nullptr : mem.zeroed<uint16_t>(rows * units);
     k_fill_mxfp4_exps<<<1024, 256>>>(e8, int(pitch), scales, rows, int(units), seed + 1);
     W.blk = BlockMat{data, scales, FLYX_DT_GGML_MXFP4, int(rows)};
     W.blk.e8 = e8;
-    W.blk.mxfp8 = mx;
+    W.blk.mxfp8 = plane;
     W.blk.bf16 = b16;
-    W.blk.q8 = q8;
+    W.blk.q8 = q8 || latent;
     return W;
   };
-  const ExpertMat w_gu = experts(2 * I, H, 101u), w_dn = experts(H, I, 201u);
+  const ExpertMat w_gu = experts(latent ? I : 2 * I, H, 101u), w_dn = experts(H, I, 201u);
   auto* bias = mem.floats(size_t(E) * 2 * I, 7u, -0.5f, 1.f);
-  const MoeAct act{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, bias};
+  const MoeAct act =
+      latent ? MoeAct{FLYX_MOE_RELU2, 0.f, 10.f, nullptr} : MoeAct{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, bias};
   const int R_max = most * E / top_k, M_max = R_max * top_k;
   MoeScratch sc{};
   sc.pairs = mem.zeroed<int>(size_t(M_max));
@@ -641,20 +647,22 @@ void bench_moe_pass(int argc, char** argv) {
   sc.chunk_rows = R_max;
   sc.max_experts = E;
   sc.max_top_k = top_k;
-  sc.mxfp4_passes = true;  // gpt-oss's scratch (state.cpp): its passes' pass kernels
+  sc.mxfp4_passes = true;  // (state.cpp) the passes' pass kernels
+  sc.mxfp8_passes = latent && mx;
   auto* x = mem.floats(size_t(R_max) * H, 31u, -1.f, 2.f);
   auto* staged = mem.zeroed<uint8_t>(size_t(M_max) * I * 2 + 64);  // the down pass's inputs
   auto* eidx = mem.zeroed<int>(size_t(M_max));
   const Launch L = BL(0);
   const std::vector<int> tiles = mx ? std::vector<int>{16, 64, 128} : std::vector<int>{32, 64, 128};
-  std::printf("gpt-oss's experts, E %d, top-4, H = I = 2880, %s passes: us a call, 10 runs after 3\n"
-              "rows/expert   rows  tile   gate|up      down       sum\n", E, mode.c_str());
+  std::printf("%s experts, E %d, top-%d, H %d, I %d, %s passes: us a call, 10 runs after 3\n"
+              "rows/expert   rows  tile   gate|up      down       sum\n", latent ? "gateless" : "gpt-oss's", E, top_k, H,
+              I, mode.c_str());
   for (int n : per) {
     const int R = n * E / top_k, M = R * top_k;
     std::vector<int> route(static_cast<size_t>(M));
     uint32_t h = 12345u + uint32_t(n);
     for (int r = 0; r < R; ++r)
-      for (int k = 0; k < top_k; ++k) {  // 4 experts apart
+      for (int k = 0; k < top_k; ++k) {  // its experts apart
         int e = 0;
         do {
           h = h * 1664525u + 1013904223u;
@@ -756,7 +764,8 @@ void bench_moe_pass(int argc, char** argv) {
 // E experts over K, the TOP best (gpt-oss-120b: 128 2880 4 softmax, with a logit bias; Inkling-2-Mini: 128 2304 8
 // sigmoid, with a selection bias), the router's values bf16 values (read 16 bits a value, as both models' are), a
 // pass of ROWS rows: moe_route_pass, linear_f32_pass then moe_route (its fusion=0, the same experts and weights,
-// checked), and the bf16 GEMM then moe_route (a router moe_route_pass does not take), us a call, 20 runs after 3.
+// checked), router_f32_pass then moe_route (more than 128 experts), and the bf16 GEMM then moe_route (a router
+// moe_route_pass does not take), us a call, 20 runs after 3.
 void bench_route(int argc, char** argv) {
   const int E = argc > 2 ? std::atoi(argv[2]) : 128, K = argc > 3 ? std::atoi(argv[3]) : 2880,
             top = argc > 4 ? std::atoi(argv[4]) : 4;
@@ -787,7 +796,8 @@ void bench_route(int argc, char** argv) {
   auto* w2 = mem.zeroed<float>(size_t(most) * top);
   CK(cudaDeviceSynchronize());
   std::printf("router of %d experts over %d, the %d best (%s), bf16 values: us a call\n"
-              "   rows  moe_route_pass  linear_f32_pass+moe_route  bf16 GEMM+moe_route  same\n",
+              "   rows  moe_route_pass  linear_f32_pass+moe_route  router_f32_pass+moe_route  bf16 GEMM+moe_route"
+              "  same\n",
               E, K, top, sigmoid ? "sigmoid" : "softmax");
   for (int R : rows_list) {
     auto route = [&](int* idx, float* w) {
@@ -811,11 +821,15 @@ void bench_route(int argc, char** argv) {
       CK(cudaMemcpy(d.data(), w2, d.size() * 4, cudaMemcpyDeviceToHost));
       same = a == b && std::memcmp(c.data(), d.data(), c.size() * 4) == 0;
     }
+    const double tensor_cores = router_f32_pass_takes(x, K, rw, E, K) ? 1e3 * time_ms([&] {
+      router_f32_pass(x, K, rw, E, K, logits, E, R, L);
+      route(i1, w1);
+    }, 20) : 0.0;
     const double bf16_path = 1e3 * time_ms([&] {
       gemm(x, K, w16, E, K, logits, E, R, false, L);
       route(i1, w1);
     }, 20);
-    std::printf("%7d  %14.1f  %25.1f  %19.1f  %s\n", R, fused, apart, bf16_path,
+    std::printf("%7d  %14.1f  %25.1f  %25.1f  %19.1f  %s\n", R, fused, apart, tensor_cores, bf16_path,
                 takes ? (same ? "yes" : "NO") : "-");
     std::fflush(stdout);
   }
@@ -833,8 +847,9 @@ std::vector<Benchmark> moe_benchmarks() {
        [](int c, char** v) { return bench_moe_prefill(c, v), 0; }},
       {"moe_prefill", "[gptoss|q8_0|mxfp4|bf16] [ROWS...]", "prefill experts with the model's activation fused",
        kOwnMemory, [](int c, char** v) { return bench_moe_prefill_models(c, v), 0; }},
-      {"moe_pass", "mxfp8|bf16|q8 [E [N ...]]", "gpt-oss's prefill experts on every tile of the pass kernels",
-       kOwnMemory, [](int c, char** v) { return bench_moe_pass(c, v), 0; }},
+      {"moe_pass", "mxfp8|bf16|q8|latent-mxfp8|latent-q8 [E [N ...]]",
+       "MXFP4 prefill experts on every tile of the pass kernels", kOwnMemory,
+       [](int c, char** v) { return bench_moe_pass(c, v), 0; }},
       {"route", "E K TOP softmax|sigmoid [ROWS ...]", "a prefill pass's router and its routing", kOwnMemory,
        [](int c, char** v) { return bench_route(c, v), 0; }},
       {"expert_cache", "",

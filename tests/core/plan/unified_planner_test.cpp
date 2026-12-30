@@ -1024,11 +1024,50 @@ void expert_cache_round(MoeRig& rig) {
   rig.req.work.allow_host_compute = true;
 }
 
-// Residents that rounds replace by the experts they route to (RuntimeStateSnapshot::expert_cache): at first every layer
-// gets the same part of its experts, the hottest, within the budget the fixed set of residents had; the experts the
-// device holds already stay, whichever layers' they are; no layer computes its misses on the CPU; a layer the backend
-// does not name is planned as a fixed set; a layer whose host copies the GPU cannot read keeps the planner's own split,
-// and where no layer takes the cache the layout is the one without it.
+void test_cache_split_policy() {
+  const MoeShape sh = expert_cache_moe();
+  MoeRig rig(sh);
+  expert_cache_round(rig);
+  rig.req.state.budgets.device_bytes = 5 * kGiB / 2;
+  rig.req.state.expert_cache = true;
+  rig.req.estimate_step_work = [&](const ResourceManifest& m, int s, int, int64_t ctx) {
+    auto w = estimate_manifest_step_work(m, s, ctx);
+    if (m.steps[size_t(s)].physical_layer >= 0) {
+      w.moe_top_k = sh.top_k;
+      w.moe_hidden = 2048;
+      w.moe_flops_per_route = 4.0 * 2048 * 1024;
+    }
+    return w;
+  };
+  auto& hw = rig.hw;
+  hw.cold_layer_caps.assign(size_t(sh.layers), FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT |
+                                                 FLYX_COLD_CAP_GPU_MAPPED);
+  hw.cold_layer_caps.front() = FLYX_COLD_CAP_GPU_MAPPED;
+  hw.cold_worker_threads = 4;
+  hw.ddr_contention_curve = {{4, 19.0e6, 100.0e6}};
+  auto solve = [&] {
+    UnifiedPlanner planner;
+    const auto p = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/false);
+    check(p.ok && p.host_compute_keys.empty(), "cache split: keep every object GPU-readable");
+    return p.walk_plan.cold_splits;
+  };
+  check(hw.plans_no_cpu_work() && !hw.cold_cpu_auto_eligible(1), "cache split: no direct CPU placement");
+  check(solve().empty(), "cache split: no assumed compute rate");
+  hw.cache_split_measured = true;
+  const auto policies = solve();
+  check(policies.size() == size_t(sh.layers) && !policies.front().gpu_read_ns &&
+            std::all_of(policies.begin() + 1, policies.end(), [](const auto& p) { return p.shared_cpu_ns > 0; }),
+        "cache split: policies only for exact cached layers");
+  rig.req.work.allow_host_compute = false;
+  check(solve().empty(), "cache split: hybrid disabled");
+  rig.req.work.allow_host_compute = true;
+  hw.ddr_contention_curve.clear();
+  check(solve().empty(), "cache split: no measured concurrent reads");
+}
+
+// Without measured reuse, the shared cache starts with the same fraction of each layer's experts.  The device
+// keeps the experts the rounds brought in, whichever layers they belong to.  A layer the backend does not name or
+// whose copies the GPU cannot read keeps the fixed set and CPU placement it has without the cache.
 void test_expert_cache_layout() {
   const MoeShape sh = expert_cache_moe();
   MoeRig rig(sh);
@@ -1140,6 +1179,48 @@ void test_expert_cache_layout() {
   rig.req.state.prev_decode_resident_keys.clear();
   rig.req.build_manifest = with_priors;
 
+  // A layer repeatedly using only top_k experts needs fewer slots than one visiting its whole bank.
+  ExpertHeatTable heat;
+  rig.req.expert_heat = &heat;
+  std::vector<double> concentrated(size_t(sh.experts), 0.0), uniform(size_t(sh.experts), 1.0);
+  std::fill_n(concentrated.begin(), sh.top_k, 1.0);
+  for (int l = 0; l < sh.layers; ++l) heat.set_layer_prior(l, l == 0 ? concentrated : uniform);
+  const Held prior_only = held(solve(planner, /*use_cache=*/true));
+  check(spread(prior_only.n) <= 1, "expert cache: declared priors alone keep proportional budgets");
+  const auto prior_version = heat.version();
+  for (int l = 0; l < sh.layers; ++l)
+    heat.set_layer_prior(l, l == 0 ? concentrated : uniform, /*empirical_decode=*/true);
+  check(heat.version() > prior_version, "expert cache: measured routes invalidate identical declared priors");
+  const UnifiedPlan weighted = solve(planner, /*use_cache=*/true);
+  const Held w = held(weighted);
+  check(w.n[0] == sh.top_k && w.n[1] > w.n[0] && w.bytes == prior_only.bytes,
+        "expert cache: measured reuse redistributes the same bytes, keeping a full route");
+  const auto [least, most] = std::minmax_element(w.n.begin() + 1, w.n.end());
+  check(*most - *least <= 1, "expert cache: uniform measured profiles override uneven manifest priors");
+  check(weighted.resident_keys == solve(planner).resident_keys, "expert cache: deterministic marginal ties");
+  const std::vector<uint64_t> counts(size_t(sh.experts), 1);
+  check(!heat.observe_decode(1, counts) && weighted.resident_keys == solve(planner).resident_keys,
+        "expert cache: a matching first reply leaves the measured layout unchanged");
+  rig.req.state.prev_decode_resident_keys = traded(weighted);
+  check(solve(planner).resident_keys == rig.req.state.prev_decode_resident_keys,
+        "expert cache: a change of contents alone preserves the measured layout");
+  rig.req.state.prev_decode_resident_keys.clear();
+  rig.req.state.expert_cache_layers = every_layer;
+  check(held(solve(planner)).n == w.n, "expert cache: naming every layer preserves measured shares");
+  rig.req.state.prev_decode_resident_keys = uneven;
+  check(solve(planner).resident_keys == uneven, "expert cache: measured heat leaves cross-layer trades in place");
+  rig.req.state.prev_decode_resident_keys.clear();
+  rig.req.state.expert_cache_layers.clear();
+  rig.req.state.decode_experts = sh.top_k + 3;
+  const Held capped = held(solve(planner));
+  check(spread(capped.n) <= 1 && *std::max_element(capped.n.begin(), capped.n.end()) <= sh.top_k + 3,
+        "expert cache: measured heat leaves an explicit upper bound and proportional allocation intact");
+  rig.req.state.decode_experts = -1;
+  ExpertHeatTable online;
+  check(online.observe_decode(0, counts) && !online.observe_decode(0, counts),
+        "expert cache: identical uniform replies invalidate the unmeasured layout only once");
+  rig.req.expert_heat = nullptr;
+
   // At most so many experts a layer (the diagnostic option), with the cache and without it: the many misses then go to
   // the CPU, but for the cache's layers.
   rig.req.state.decode_experts = sh.top_k + 3;
@@ -1165,8 +1246,10 @@ void test_expert_cache_layout() {
   check(cpu_layers(solve(planner)) == std::set<int>{3},
         "expert cache: a layer the backend does not name is a fixed set's");
   rig.req.state.expert_cache_layers.clear();
-  rig.req.state.decode_experts = sh.top_k - 1;  // fewer than a round routes to: not a cache's
-  check(held(solve(planner)).n[0] <= sh.top_k - 1, "decode_experts below top_k");
+  rig.req.state.decode_experts = sh.top_k - 1;
+  const UnifiedPlan shared = solve(planner);
+  check(held(shared).n[0] <= sh.top_k - 1 && shared.expert_cache_layers == every_layer,
+        "expert cache: the shared cache remains available below top_k per layer");
   rig.req.state.decode_experts = -1;
 
   // One layer's experts have pageable host copies, which no kernel reads: it keeps the split it has without the cache,
@@ -1221,13 +1304,9 @@ void test_expert_cache_layout() {
         "expert cache: where no layer takes it, the layout it has without it");
 }
 
-// A layer is planned as the cache's only where the backend seeds one (paged/expert_cache.cpp): its cold experts read in
-// place from pinned pages, and fewer residents than experts but at least a round's worth.  A resident needs no host copy
-// for it: the expert a round moves out takes the host place of the one that comes in.  Once the host tiers are fixed,
-// the cached layers keep their cold experts pinned as far as the budget holds them (all of them where nothing caps
-// pinned memory: a budget of 0); the layers it does not hold are a fixed set's (here: their misses go to the CPU).  In
-// the load's plan (tiers not fixed), a layer the tier solve left a pageable cold expert has no cache either: its pinned
-// ones go to the CPU.
+// The cache needs each cold expert in pinned memory.  A resident takes the host place of the expert replacing it.
+// With the tiers fixed, cached layers get the pins first.  A layer left with a pageable cold expert cannot join
+// the cache, and its pinned misses can go to the CPU.
 void test_expert_cache_pinned_budget() {
   const MoeShape sh = expert_cache_moe();
   MoeRig rig(sh);
@@ -1276,8 +1355,9 @@ void test_expert_cache_pinned_budget() {
     const std::vector<Layer> planned_layers = layers(pinned_mib * kMiB);
     for (size_t i = 0; i < planned_layers.size(); ++i) {
       const Layer& l = planned_layers[i];
-      const bool planned = l.cold_in_place();
-      const bool seeds = l.cold_in_place() && l.residents < sh.experts && l.residents >= sh.top_k;
+      const bool planned = std::find(named.begin(), named.end(), int(i)) != named.end();
+      const bool seeds = l.cold_in_place();
+      check(l.residents <= rig.req.state.decode_experts, "pinned cache: the requested resident limit holds");
       cached += planned;
       seeded += seeds;
       agree += planned == seeds;
@@ -1306,6 +1386,32 @@ void test_expert_cache_pinned_budget() {
   std::printf("  pinned cache, the load's plan: %d layers with pageable cold experts, %d of them on the CPU\n", spilled,
               on_cpu);
   check(spilled > 0 && on_cpu > 0, "pinned cache: a layer the tier solve left pageable cold experts has no cache");
+}
+
+// There is room on the device for one whole bank and part of the other. Only one bank fits in pinned memory.
+void test_expert_cache_one_pinned_bank() {
+  MoeShape sh = expert_cache_moe();
+  sh.layers = 2;
+  sh.expert_bytes_per_layer = 2 * kGiB;
+  MoeRig rig(sh);
+  expert_cache_round(rig);
+  rig.req.state.expert_cache = true;
+  rig.req.state.host_tiers_fixed = true;
+  rig.req.state.budgets.device_bytes = 4 * kGiB - 256 * kMiB;
+  rig.req.state.budgets.pinned_bytes = 3 * kGiB;
+  ExpertHeatTable heat;
+  std::vector<double> prior(size_t(sh.experts), 1.0);
+  heat.set_layer_prior(0, prior, /*empirical_decode=*/true);
+  std::fill(prior.begin() + sh.top_k, prior.end(), 0.0);
+  heat.set_layer_prior(1, prior, /*empirical_decode=*/true);
+  rig.req.expert_heat = &heat;
+  UnifiedPlanner planner;
+  const auto p = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/false);
+  const bool full = std::any_of(p.layers.begin(), p.layers.end(), [&](const LayerResidency2D& layer) {
+    return layer.physical_layer == 0 && layer.resident_experts == sh.experts;
+  });
+  check(p.ok && full && p.expert_cache_layers == std::vector<int>{0, 1},
+        "shared cache: a fully resident bank lends its slots and leaves the other bank its pinned memory: " + p.error);
 }
 
 // The decode dense ring's room comes off the residents least worth their bytes, the cache's coldest first.  A layer it
@@ -2180,6 +2286,21 @@ void test_settled_decode_layout() {
         "settled decode layout: a cleared planner solves");
 }
 
+// `m` with a native grouped indexer on every layer with K/V, whose rounds read 1 / read_share of it in place.
+ResourceManifest native_indexed(ResourceManifest m, uint64_t read_share) {
+  const int id = int(m.kv_indexers.size());
+  m.kv_indexers.push_back(interfaces::KvIndexerSpec::grouped_indexer(16, 64));
+  for (interfaces::ResourceStep& s : m.steps) {
+    if (s.kind != interfaces::StepKind::layer) continue;
+    for (interfaces::StepUse& u : s.uses)
+      if (m.objects[size_t(u.object)].kind == ObjectKind::kv_exact) {
+        s.kv_indexer = id;
+        u.read_in_place_bytes = std::max<uint64_t>(1, u.bytes / read_share);
+      }
+  }
+  return m;
+}
+
 // A settled layout's request on a small MoE (8 layers x 32 experts) with every weight in 8 GiB, and its variants.
 struct SettledCase {
   enum class Kv {
@@ -2212,18 +2333,7 @@ struct SettledCase {
     }
     if (kv == Kv::native_indexer) {
       rig.req.build_manifest = [this, native_read_share](const ManifestRequest& mr) {
-        ResourceManifest m = models::common::generate_tree_manifest(rig.tree, mr, {}).manifest;
-        const int id = int(m.kv_indexers.size());
-        m.kv_indexers.push_back(interfaces::KvIndexerSpec::grouped_indexer(16, 64));
-        for (interfaces::ResourceStep& s : m.steps) {
-          if (s.kind != interfaces::StepKind::layer) continue;
-          for (interfaces::StepUse& u : s.uses)
-            if (m.objects[size_t(u.object)].kind == ObjectKind::kv_exact) {
-              s.kv_indexer = id;
-              u.read_in_place_bytes = std::max<uint64_t>(1, u.bytes / native_read_share);
-            }
-        }
-        return m;
+        return native_indexed(rig.manifest(mr), native_read_share);
       };
       rig.req.amortization.kv_switch_rounds = 1;  // moving the K/V pays off in no round: the previous home stays
     }
@@ -2454,6 +2564,44 @@ void test_heat_gap_skips_expert_cache_layers() {
   const RebalanceEval free = heat_layout_gap(cached, heat, rig.hw, {}, ctx, rig.req.estimate_step_work, 0.0);
   check(free.saving_per_round_ms == 0.0, "heat gap and the expert cache: every such layer the cache's, nothing more (" +
                                              std::to_string(free.saving_per_round_ms) + " ms)");
+}
+
+// Where a native indexer's K/V lives beside an expert cache.  Hosting it leaves the device more experts, whose misses the
+// price draws anew each round while the cache keeps the last rounds' experts: the K/V goes to host memory where its
+// reads there are cheap, and stays on the device where hosting would win by those priced misses alone.
+void test_native_kv_place_beside_expert_cache() {
+  struct Solved {
+    int share;
+    bool hosted;
+    double ms, device_ms;  // the chosen layout's round, and the round with the K/V on the device
+  };
+  std::vector<Solved> all;
+  for (int share = 1; share <= 4096; share *= 2) {
+    MoeRig rig(expert_cache_moe());
+    expert_cache_round(rig);
+    rig.req.build_manifest = [&](const ManifestRequest& mr) { return native_indexed(rig.manifest(mr), share); };
+    rig.req.state.budgets.device_bytes = 5 * kGiB / 2;
+    rig.req.state.expert_cache = true;
+    const auto solve = [&] { return UnifiedPlanner().solve_decode_layout(rig.req, rig.req.work.post_ctx()); };
+    const UnifiedPlan p = solve();
+    rig.req.work.force_kv_indexed = false;
+    const UnifiedPlan device = solve();
+    check(p.ok && device.ok && kv_on_device(device) && !p.expert_cache_layers.empty(),
+          "native K/V beside an expert cache: both layouts are solved, with a cache");
+    if (!p.ok || !device.ok) return;
+    all.push_back({share, !kv_on_device(p), p.exec_ms, device.exec_ms});
+  }
+  const Solved &last = all.back(), &before = all[all.size() - 2];
+  check(!all.front().hosted && before.hosted && last.hosted,
+        "native K/V beside an expert cache: on the device where a round reads all of it, hosted where it reads little");
+  if (!before.hosted || !last.hosted) return;
+  // A hosted round is a constant and its K/V's read, the part 1 / share of one time.
+  const double read_ms = (before.ms - last.ms) / (1.0 / before.share - 1.0 / last.share);
+  const double rest_ms = last.ms - read_ms / last.share;
+  const int kept = int(std::count_if(all.begin(), all.end(), [&](const Solved& s) {
+    return !s.hosted && rest_ms + read_ms / s.share < s.device_ms;
+  }));
+  check(kept > 0, "native K/V beside an expert cache: a hosted layout priced lower by its misses alone is not taken");
 }
 
 void test_settled_decode_layout_guards() {
@@ -3295,7 +3443,9 @@ int main(int argc, char** argv) {
   test_active_state_bytes_match_reference();
   test_walk_digest();
   test_expert_cache_layout();
+  test_cache_split_policy();
   test_expert_cache_pinned_budget();
+  test_expert_cache_one_pinned_bank();
   test_expert_cache_beside_the_dense_ring();
   test_dflash2_host_codebooks_placement();
   test_holds_all_of();
@@ -3308,6 +3458,7 @@ int main(int argc, char** argv) {
   test_settled_decode_layout();
   test_heat_gap_skips_expert_cache_layers();
   test_settled_decode_layout_guards();
+  test_native_kv_place_beside_expert_cache();
   test_decode_layout_for_session();
   test_shared_pool_repack_beats_stay_home();
   test_stay_home_streams_cold_experts_for_multi_row();

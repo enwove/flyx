@@ -105,6 +105,10 @@ bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1
 // metadata when skeleton weights are not yet bound. The caller adds exact SiTU.
 bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds);
 
+// The option gate for the automatic split of a decode cache's misses. Also used before weights are bound.
+bool cache_split_auto(const flyx_bmodel* m);
+bool cache_split_shape(const MoeBlock& moe);
+
 // Whether the CPU can run one dense Q4_K SwiGLU MLP block (dense_cpu_mlp_runtime.cpp).  Its bits are the GPU round's
 // where moe_situ is kSituExact (gate 4).
 bool dense_mlp_cpu_fit(const MlpBlock& f);
@@ -120,7 +124,7 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
 // a cold expert group of a bound layer the CPU can run, and the CPU workers and their scratch must start (only now,
 // when a plan first hands them a layer). Throws with the reason otherwise; a refused plan leaves bindings as they were.
 void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_res_object* objects, uint32_t n_objects,
-                              uint32_t n_cold_splits, const char* op_name);
+                              const flyx_cold_split* cold_splits, uint32_t n_cold_splits, const char* op_name);
 
 // Called when PagedRuntime::load_plan(nullptr) drops all resident pins.
 void on_paged_plan_cleared(flyx_bmodel* m);

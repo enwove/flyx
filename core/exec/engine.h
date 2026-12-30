@@ -774,8 +774,8 @@ class Engine {
   // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the decode layout with
   // the weights still on disk, materializes all weights in a single sequential file sweep directly into their final
   // VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and enters the decode layout (phase=1).
-  bool load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                    int dw_abi, bool ahead_started, plan::SetupSearch* setups, std::string* err);
+  bool load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi, int dw_abi,
+                    const plan::PromptPrecision& prompt, bool ahead_started, plan::SetupSearch* setups, std::string* err);
   // The context the options ask for: --ctx max, or none given, the model's own.
   int asked_ctx() const;
   bool load_backend(std::string* err);
@@ -1015,9 +1015,6 @@ class Engine {
   bool unified_manifest_ready_ = false;
   bool unified_manifest_load_ = false;  // unified_manifest_load()
   plan::SetupQuote load_quote_;  // what the setup being opened does on this machine, for plan::SetupSearch::take
-  // How the setup being opened rounds its prompt passes' attention inputs (flyx_prompt_attention): e4m3 where --auto
-  // allows it over the setup's K/V (plan::prompt_e4m3_precision).
-  int32_t prompt_attention_ = FLYX_PROMPT_ATTENTION_OWN;
   // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
   // that names no geometry.  Dropped whenever the backend model is closed (close_model).
   LoadKvGeometry load_kv_geometry_;
