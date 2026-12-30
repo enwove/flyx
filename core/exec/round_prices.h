@@ -16,7 +16,6 @@ namespace flyx::exec {
 struct RoundPrices {
   std::vector<double> ms;            // a round's cost at a context of `at` tokens
   std::vector<bool> timed;           // whether it was priced (not begin()'s 1.0 stand-in)
-  std::vector<double> ms_per_token;  // ... and more for every token past `at` (0 at load: RoundCosts learns it)
   std::vector<double> lookup_ms;     // a lookup round's
   int at = 0;
   // A tree round's longest trunk: the most of its first drafts that can be the chain one pass of its drafter's block

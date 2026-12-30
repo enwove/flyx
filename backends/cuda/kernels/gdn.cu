@@ -9,7 +9,6 @@
 #include <stdexcept>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
-#include "backends/cuda/kernels/common/table_reach.cuh"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/launchers/gdn.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"

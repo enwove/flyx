@@ -1,12 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The copy ring's calendar (backends/cuda/runtime/copy_calendar.h, option copy_calendar): the ring's positions in the
-// bytes four fixed buffers took; chunks placed in read order, a copy's next chunk continuing its positions (those the
-// two share once in the ring), the others first-in first-out; each item of a pass's stage order waiting for the last
-// earlier one whose readers read what it writes; the lane starting items strictly in read order, or each as soon as
+// The copy ring's calendar (backends/cuda/runtime/copy_calendar.h): the ring's positions in the bytes
+// of four chunks at the full context; chunks placed in read order, a copy's next chunk continuing its positions (those
+// the two share once in the ring), the others first-in first-out; each item of a pass's stage order waiting for the
+// last earlier one whose readers read what it writes; the lane starting items strictly in read order, or each as soon as
 // what it waits for is given back (Walk).  Checked against a brute-force ring that tags every position with the copy
 // and position it holds over random passes (every chunk's reader finds its own positions there, no deadlock), on the
 // RTX 5070 Ti's 1M layout (Inkling-2-Mini, 4 of 8 copies in host memory) at 300K and 900K, and against the schedules
-// of a QSA prompt pass's two staging slots and of the fixed buffers (copy_calendar=0).
+// of a QSA prompt pass's two staging slots and of K/V stagings without a copy ring.
 #include "backends/cuda/runtime/copy_calendar.h"
 #include "tests/common/check.h"
 
@@ -25,10 +25,10 @@ using flyx::test::check;
 // Inkling-2-Mini's copies at 2 bits: 8 KV heads, 128 dimensions, 8 words a position and head (codes 4,096 bytes every
 // 16 positions), a binary16 pair a position and head (grids 32 bytes a position).
 constexpr size_t kCodeGroup = 8 * 16 * 8 * 4, kGrid = 8 * 4;
-// copy_chunk_positions at a cap of 1,048,608 positions, 64 splits, 16 chunks (the Stage 3 load log's buffers).
-constexpr int64_t kBufferPositions = 73952;
+// copy_chunk_positions at a cap of 1,048,608 positions, 64 splits, 16 chunks.
+constexpr int64_t kChunkPositions = 73952;
 
-size_t buffer_bytes(int64_t positions) {  // copy_chunk_span: one buffer's codes and grids, K's and V's
+size_t chunk_bytes(int64_t positions) {  // copy_chunk_span: one chunk's codes and grids, K's and V's
   return 2 * cal::round_up(size_t(positions / 16) * kCodeGroup, cal::kAlign) +
          2 * cal::round_up(size_t(positions) * kGrid, cal::kAlign);
 }
@@ -57,11 +57,11 @@ std::vector<cal::Use> uses_of(const std::vector<cal::Chunk>& c, const std::vecto
 }
 
 void geometry() {
-  const size_t four = 4 * buffer_bytes(kBufferPositions);
-  check(four == 170385408, "the 5070 Ti's four buffers at 1M: 170,385,408 bytes (the Stage 3 load log)");
+  const size_t four = 4 * chunk_bytes(kChunkPositions);
+  check(four == 170385408, "the 5070 Ti's four chunks at 1M: 170,385,408 bytes");
   const cal::Layout l = cal::fit(four, kCodeGroup, kGrid);
-  check(l.positions == 4 * kBufferPositions && l.bytes <= four,
-        "their bytes as one ring: 295,808 positions, four buffers' worth (" + std::to_string(l.positions) + ")");
+  check(l.positions == 4 * kChunkPositions && l.bytes <= four,
+        "their bytes as one ring: 295,808 positions, four chunks' worth (" + std::to_string(l.positions) + ")");
   const size_t codes = size_t(l.positions / 16) * kCodeGroup, grids = size_t(l.positions) * kGrid;
   check(l.part[0] == 0 && l.part[1] == codes && l.part[2] == 2 * codes && l.part[3] == 2 * codes + grids &&
             l.bytes == 2 * codes + 2 * grids,
@@ -110,7 +110,7 @@ int64_t spanned(const std::vector<cal::Chunk>& c) {
 }
 
 void five070ti() {
-  const int64_t ring = 4 * kBufferPositions;
+  const int64_t ring = 4 * kChunkPositions;
   struct Case {
     int64_t anchor;
     int chunks, lead_least;
@@ -123,15 +123,15 @@ void five070ti() {
     bool ahead = true;
     for (int k = 1; k < 4; ++k) ahead = ahead && lead(w, cs.chunks, k) >= cs.lead_least;
     check(ahead, at + ": " + std::to_string(cs.lead_least) + " or more of every copy's " +
-                     std::to_string(cs.chunks) + " chunks land before its attention (four fixed buffers: 4)");
+                     std::to_string(cs.chunks) + " chunks land before its attention");
     const int64_t once = copied(chunks, places), twice = spanned(chunks);
     check(once < twice, at + ": the positions chunks share copied once where a copy's chunks continue each other: " +
                             std::to_string(once) + " positions, not " + std::to_string(twice));
   }
   const auto full = pass(4, 16, 1048576 - 4096 - 16 - 192 - 32);
   bool fit = true;
-  for (const cal::Chunk& c : full) fit = fit && c.hi - c.lo <= kBufferPositions;
-  check(fit, "1M: each chunk within a fixed buffer's positions");
+  for (const cal::Chunk& c : full) fit = fit && c.hi - c.lo <= kChunkPositions;
+  check(fit, "1M: each chunk within copy_chunk_positions");
 }
 
 // A brute-force ring: every position tagged with the copy and position the lane last wrote there.  The lane starts
@@ -284,10 +284,10 @@ void stagings() {
         "two slots in turn: two copies at once, then one a layer, after the slot's last reader");
   check(schedule(staging_waits({0, 0, 0}), true) == "0 | 1(0) | 2(1) | ", "  one slot: a copy at a time");
   check(schedule({}, true).empty() && schedule({}, false).empty(), "  nothing staged: nothing starts");
-  // The fixed buffers: every staging's first copy at once, whatever is read before it; then each as its staging is
-  // given back.  The same items in read order: staging 2 behind the second copy to staging 0.
+  // K/V stagings without a copy ring: every staging's first copy at once, whatever is read before it; then each as its
+  // staging is given back.  The same items in read order: staging 2 behind the second copy to staging 0.
   const std::vector<int> w = staging_waits({0, 1, 0, 2, 1, 2});
-  check(schedule(w, false) == "0 1 3 | 2(0) | 4(1) | | 5(3) | | ", "fixed buffers: each staging's first copy at once");
+  check(schedule(w, false) == "0 1 3 | 2(0) | 4(1) | | 5(3) | | ", "K/V stagings: each staging's first copy at once");
   check(schedule(w, true) == "0 1 | 2(0) 3 | 4(1) | | 5(3) | | ", "  in read order, not");
 }
 

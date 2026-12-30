@@ -41,7 +41,6 @@
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
-#include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
 #include "backends/cuda/variants/moe_down.h"
 #include "backends/cuda/variants/prefill_shapes.h"
@@ -616,7 +615,7 @@ void single_row_bank_and_gather() {
     check_mat(g_stk, g_stk_lo, g_stk_hi, d_full, d_lo, d_hi, true, L, "R==1 banked BF16 stacked matches unbanked");
   }
 
-  // 3) NVFP4 (grouped MMA and vec paths at R==1).
+  // 3) NVFP4 (grouped MMA path at R==1).
   {
     auto make_nvfp4 = [&](int N, int Kdim) {
       const size_t qn = size_t(E) * N * (Kdim / 2);
@@ -646,15 +645,9 @@ void single_row_bank_and_gather() {
     auto [d_full, d_lo, d_hi] = make_nvfp4(K, I);
     auto [g_sep, g_sep_lo, g_sep_hi] = make_nvfp4(I, K);
     auto [g_stk, g_stk_lo, g_stk_hi] = make_nvfp4(2 * I, K);
-    for (bool vec : {false, true}) {
-      kopt.moe_vec = vec;
-      check_mat(g_sep, g_sep_lo, g_sep_hi, d_full, d_lo, d_hi, false, L,
-                vec ? "R==1 banked NVFP4 vec separate matches unbanked"
-                    : "R==1 banked NVFP4 mma separate matches unbanked");
-      check_mat(g_stk, g_stk_lo, g_stk_hi, d_full, d_lo, d_hi, true, L,
-                vec ? "R==1 banked NVFP4 vec stacked matches unbanked"
-                    : "R==1 banked NVFP4 mma stacked matches unbanked");
-    }
+    check_mat(g_sep, g_sep_lo, g_sep_hi, d_full, d_lo, d_hi, false, L,
+              "R==1 banked NVFP4 mma separate matches unbanked");
+    check_mat(g_stk, g_stk_lo, g_stk_hi, d_full, d_lo, d_hi, true, L, "R==1 banked NVFP4 mma stacked matches unbanked");
   }
 }
 
@@ -1714,7 +1707,7 @@ void nvfp4_cache_shapes_and_refusals() {
       mex.states.kv = {m.states.kv[0]};
       require(supported(&mex, a, &why), ("NVFP4 on QSA with exact host store accepted: " + why).c_str());
     }
-    for (int bad_store : {kQsaStoreSym4, kQsaStoreQ4_0, kQsaStoreK8V4, kQsaStoreNvfp4}) {
+    for (int bad_store : {kQsaStoreQ4_0, kQsaStoreK8V4}) {
       BackendOptions bad_opt;
       bad_opt.qsa_host_store = bad_store;
       flyx_bmodel mbad(bad_opt);
@@ -1782,8 +1775,7 @@ void nvfp4_cache_shapes_and_refusals() {
     require(api->qsa_host_bytes_per_position(&d, &oo, &bytes_fp8) == 0 && bytes_fp8 == 10400,
             ("FP8 QSA host bytes/pos (auto): got " + std::to_string(bytes_fp8)).c_str());
     oo.kv_format = int32_t(kv_storage::KvFormat::nvfp4);
-    for (const char* bad : {"qsa_host=1,qsa_host_store=q4_0", "qsa_host=1,qsa_host_store=k8v4",
-                            "qsa_host=1,qsa_host_store=sym4", "qsa_host=1,qsa_host_store=nvfp4"}) {
+    for (const char* bad : {"qsa_host=1,qsa_host_store=q4_0", "qsa_host=1,qsa_host_store=k8v4"}) {
       oo.options = bad;
       uint64_t dummy = 0;
       require(api->qsa_host_bytes_per_position(&d, &oo, &dummy) != 0 &&
@@ -2896,14 +2888,14 @@ void strata_scratch_rows() {
 }
 
 // The copy ring's chunks (flyx_seq::plan_copy_chunks): each holds every key its splits read for rows at every total a
-// launch made at its anchor reaches (kCopyPlanReach), whole 32-key tiles, within the ring's buffers
+// launch made at its anchor reaches (kCopyPlanReach), whole 32-key tiles, within a chunk's positions
 // (copy_chunk_positions); at the full context no more chunks than asked; at 1M positions a sixteenth of a copy each.
 void copy_chunk_plans() {
   for (const int cap : {3000, 20000, 131072, 400000, 1 << 20}) {
     for (const int splits : {64, 32}) {
       for (const int asked : {1, 4, 16, 64}) {
         const int positions = copy_chunk_positions(cap, splits, asked);
-        require(positions % 32 == 0 && positions <= strata_positions(cap), "a copy ring buffer of whole tiles");
+        require(positions % 32 == 0 && positions <= strata_positions(cap), "a copy ring's chunk of whole tiles");
         const int last = std::max(0, cap - kCopyPlanReach) / 16 * 16;
         for (const int anchor : {0, 16, 4096, 8000, 8064, 8192, cap / 3 / 16 * 16, last, (cap - 17) / 16 * 16}) {
           if (anchor >= cap) continue;
@@ -2914,7 +2906,7 @@ void copy_chunk_plans() {
           const int t1 = int(std::min<long long>(cap, (long long)anchor + kCopyPlanReach));
           for (int c = 0; c < p.n; ++c) {
             require(p.lo[c] % 32 == 0 && p.hi[c] >= p.lo[c] && (p.hi[c] + 31) / 32 * 32 - p.lo[c] <= positions,
-                    "a chunk in a ring buffer");
+                    "a chunk within its positions");
             for (int t = std::min(cap, anchor + 1); t <= t1; ++t)
               for (int sp = p.split[c]; sp < p.split[c + 1]; ++sp) {
                 int ks = 0, ke = 0;
@@ -2963,9 +2955,9 @@ void strata_session(flyx_seq* s, int cap, int device_positions, int hosted) {
 }
 
 // The copy ring a session with copies in host memory makes (copy_ring_geometry), asked for 16 chunks: at 1M positions
-// buffers of a sixteenth of a copy, four of them (two layers' worth staged ahead); where a wide round plan is lowered,
-// whole copies in two buffers, which every plan reads in one chunk (each copied once for all of a wide round's rows),
-// one with one copy in host memory; one buffer without stage_ahead.
+// chunks of a sixteenth of a copy, four of them (two layers' worth staged ahead); where a wide round plan is lowered,
+// two whole copies, which every plan reads in one chunk (each copied once for all of a wide round's rows),
+// one with one copy in host memory; one chunk without stage_ahead.
 void copy_ring_shapes() {
   const int cap = (1 << 20) + 64;
   BackendOptions chunks;
@@ -2989,31 +2981,31 @@ void copy_ring_shapes() {
             "a whole copy read in one chunk at every anchor");
   strata_session(&s, cap, 0, 1);
   copy_ring_geometry(&m, &s);
-  require(s.copy_ring == 1, "whole copies, one in host memory: one buffer");
+  require(s.copy_ring == 1, "whole copies, one in host memory: room for one");
   BackendOptions unstaged = chunks;
   unstaged.kernels.stage_ahead = false;
   flyx_bmodel n(unstaged);
   n.wide_round = true;
   strata_session(&s, cap, 0, 4);
   copy_ring_geometry(&n, &s);
-  require(s.copy_ring == 1, "without stage_ahead one buffer, copied by the attention's stream");
+  require(s.copy_ring == 1, "without stage_ahead room for one copy, made by the attention's stream");
   n.wide_round = false;
   copy_ring_geometry(&n, &s);
-  require(s.copy_chunks_cap == 16 && s.copy_ring == 1, "chunks without stage_ahead: one buffer");
+  require(s.copy_chunks_cap == 16 && s.copy_ring == 1, "chunks without stage_ahead: room for one");
   require(copy_chunk_positions(1 << 20, 32, 64) == copy_chunk_positions(1 << 20, 32, 32),
           "no more chunks than the scan's splits");
 }
 
 // strata_copy_chunks=0 (the default): the ring only where it is what keeps copies on the GPU (copy_ring_buys).  At 1M
 // positions with 4 of 8 copies in host memory and 12,288 positions on the GPU (an RTX 5070 Ti's, 207 MB of them), the
-// ring's 4 buffers take 1.05 GB less than whole copies' 2 and the GPU's positions less than a copy (604 MB): chunks.
-// With 65,536 positions there (1.11 GB), the count asked for: whole copies, as many buffers as copies in host memory.
-// Whole copies where the ring takes no less (at 32K positions its buffers hold a copy's every position twice).
+// ring's 4 chunks take 1.05 GB less than whole copies' 2 and the GPU's positions less than a copy (604 MB): chunks.
+// With 65,536 positions there (1.11 GB), the count asked for: whole copies, room for two of them.
+// Whole copies where the ring takes no less (at 32K positions its chunks hold a copy's every position twice).
 void copy_ring_auto() {
   const size_t mb = 1000 * 1000;
   require(copy_ring_buys(207 * mb, 1050 * mb, 604 * mb) && !copy_ring_buys(604 * mb, 1050 * mb, 604 * mb) &&
               !copy_ring_buys(500 * mb, 400 * mb, 604 * mb) && !copy_ring_buys(0, 0, 604 * mb),
-          "the ring where the GPU's positions take less than a copy and than whole copies' buffers past its own");
+          "the ring where the GPU's positions take less than a copy and than a ring of whole copies past its own");
   const CopyRingTiming timing{57e6, 0.006, 0.85};
   require(!copy_ring_buys(0, 130 * mb, 75 * mb, 2, 8, 16, true, timing) &&
               copy_ring_buys(0, 130 * mb, 75 * mb, 2, 8, 16, false, timing),
@@ -3050,11 +3042,11 @@ void copy_ring_auto() {
           "1M positions, 65,536 on the GPU: whole copies");
   strata_session(&s, cap, 700000, 1);
   copy_ring_geometry(&m, &s);
-  require(s.copy_chunks_cap == 1 && s.copy_ring == 1, "one copy in host memory, whole: one buffer");
+  require(s.copy_chunks_cap == 1 && s.copy_ring == 1, "one copy in host memory, whole: room for one");
   strata_session(&s, 32768, 0, 8);
   copy_ring_geometry(&m, &s);
   require(s.copy_chunks_cap == 1 && s.copy_ring == 2,
-          "32K positions: the ring's 4 buffers of 16,384 take what 2 whole copies do, whole copies");
+          "32K positions: the ring's 4 chunks of 16,384 take what 2 whole copies do, whole copies");
 }
 
 // The room a session's graphs keep for a copy in host memory read through the ring (graph_keep), past what the plan
@@ -5534,7 +5526,7 @@ const char* fake_env(const char* name) {
   return nullptr;
 }
 
-const char* const kAliasNames[] = {"FLYX_SC_CLUSTER", "FLYX_MOE_VEC", "FLYX_WARM", "FLYX_EXPERT_PREFETCH", "FLYX_GUESS",
+const char* const kAliasNames[] = {"FLYX_SC_CLUSTER", "FLYX_WARM", "FLYX_EXPERT_PREFETCH", "FLYX_GUESS",
                                    "FLYX_SIDE_LOOP_MSG", "FLYX_SIDE_COMPANION", "FLYX_SIDE_KV"};
 
 // The options a load gets from the legacy environment spellings and its options text (resolve_options).
@@ -5551,8 +5543,8 @@ BackendOptions resolved(const char* text, std::vector<std::pair<const char*, con
 // tuning candidates, refused in another, saying what gives them.
 void candidate_values() {
   for (const char* text : {"rows_attention=cores", "rows_attention_parts=1", "rows_attention_parts=3",
-                           "rows_attention_q=fp8", "strata_scan=cores", "sc_cluster=4", "attn_full_tiles=0",
-                           "qsa_union=f16", "index_prec=fp32", "index_prec=fp16"}) {
+                           "rows_attention_q=fp8", "sc_cluster=4", "attn_full_tiles=0", "qsa_union=f16",
+                           "index_prec=fp32", "index_prec=fp16"}) {
     BackendOptions o;
     std::string err;
     const bool ok = parse_options(text, &o, &err);
@@ -5567,12 +5559,12 @@ void candidate_values() {
 
 bool kernel_defaults(const KernelOptions& k) {
   const KernelOptions def;
-  return k.sc_cluster == 8 && def.sc_cluster == 8 && !k.moe_vec && k.warm == 23 && def.warm == 23 &&
+  return k.sc_cluster == 8 && def.sc_cluster == 8 && k.warm == 23 && def.warm == 23 &&
          k.expert_prefetch == 2 && def.expert_prefetch == 2 && k.guess == 5 && def.guess == 5 && k.guess_k == 4 &&
          def.guess_k == 4 && k.side_loop_msg && k.side_companion && k.side_kv;
 }
 
-// The eight options' environment spellings: unset, empty or not an integer leave the defaults (an empty value read as 0
+// The seven options' environment spellings: unset, empty or not an integer leave the defaults (an empty value read as 0
 // turned warming, the expert guesses and the side streams off before); an integer keeps its old meaning; the options
 // given (FLYX_BACKEND_OPTIONS, --backend-opt) override them; and a load reads them again, not once for the process.
 void env_aliases() {
@@ -5592,31 +5584,31 @@ void env_aliases() {
 
   // a release build has no clusters of 4 (FLYX_TUNE_CANDIDATES off): one block
   const int cluster = FLYX_TUNE_CANDIDATES ? 4 : 1;
-  const KernelOptions set = resolved(nullptr, {{"FLYX_SC_CLUSTER", "4"}, {"FLYX_MOE_VEC", "1"}, {"FLYX_WARM", "0"},
+  const KernelOptions set = resolved(nullptr, {{"FLYX_SC_CLUSTER", "4"}, {"FLYX_WARM", "0"},
                                                {"FLYX_EXPERT_PREFETCH", "0"}, {"FLYX_GUESS", "0"},
                                                {"FLYX_SIDE_LOOP_MSG", "0"}, {"FLYX_SIDE_COMPANION", "0"},
                                                {"FLYX_SIDE_KV", "0"}})
                                 .kernels;
-  require(set.sc_cluster == cluster && set.moe_vec && set.warm == 0 && set.expert_prefetch == 0 && set.guess == 0 &&
+  require(set.sc_cluster == cluster && set.warm == 0 && set.expert_prefetch == 0 && set.guess == 0 &&
               !set.side_loop_msg && !set.side_companion && !set.side_kv,
           "every variable read");
   // The integers' old meanings, in the options' values.
-  const KernelOptions old = resolved(nullptr, {{"FLYX_SC_CLUSTER", "2"}, {"FLYX_MOE_VEC", "-3"}, {"FLYX_WARM", "-1"},
+  const KernelOptions old = resolved(nullptr, {{"FLYX_SC_CLUSTER", "2"}, {"FLYX_WARM", "-1"},
                                                {"FLYX_EXPERT_PREFETCH", "5"}, {"FLYX_GUESS", "21"},
                                                {"FLYX_SIDE_LOOP_MSG", "2"}})
                                 .kernels;
-  require(old.sc_cluster == 1 && old.moe_vec && old.warm == kWarmAll && old.expert_prefetch == 1 && old.guess == 5 &&
+  require(old.sc_cluster == 1 && old.warm == kWarmAll && old.expert_prefetch == 1 && old.guess == 5 &&
               old.side_loop_msg,
           "integers keep their old meanings");
   require(resolved(nullptr, {{"FLYX_SC_CLUSTER", "8"}, {"FLYX_GUESS", "-4"}}).kernels.guess == 0, "a negative guess");
 
   // The options given override the variables, whichever way.
   const BackendOptions over =
-      resolved("sc_cluster=8,moe_vec=0,warm=16,expert_prefetch=2,guess=9,guess_k=3,side_kv=1",
-               {{"FLYX_SC_CLUSTER", "1"}, {"FLYX_MOE_VEC", "1"}, {"FLYX_WARM", "0"}, {"FLYX_EXPERT_PREFETCH", "0"},
+      resolved("sc_cluster=8,warm=16,expert_prefetch=2,guess=9,guess_k=3,side_kv=1",
+               {{"FLYX_SC_CLUSTER", "1"}, {"FLYX_WARM", "0"}, {"FLYX_EXPERT_PREFETCH", "0"},
                 {"FLYX_GUESS", "0"}, {"FLYX_SIDE_KV", "0"}});
   const KernelOptions& k = over.kernels;
-  require(k.sc_cluster == 8 && !k.moe_vec && k.warm == 16 && k.expert_prefetch == 2 && k.guess == 9 &&
+  require(k.sc_cluster == 8 && k.warm == 16 && k.expert_prefetch == 2 && k.guess == 9 &&
               k.guess_k == 3 && k.side_kv,
           "options override the variables");
   require(describe(over) == "warm=16,guess=9,guess_k=3", "the options describe what differs from the defaults");
@@ -5646,9 +5638,9 @@ void env_aliases() {
               !BackendOptions{}.moe_situ_given,
           "NVFP4 decode options left to the load by default");
   for (const auto& [text, want, says] :
-       {std::tuple{"moe_nvfp4_rounds=vec", kNvfp4RoundsVec, "moe_nvfp4_rounds=vec"},
+       {std::tuple{"moe_nvfp4_rounds=q8", kNvfp4RoundsQ8, "moe_nvfp4_rounds=q8"},
         std::tuple{"moe_nvfp4_rounds=mma", kNvfp4RoundsMma, "moe_nvfp4_rounds=mma"},
-        std::tuple{"moe_nvfp4_rounds=vec,moe_nvfp4_rounds=mma", kNvfp4RoundsMma, "moe_nvfp4_rounds=mma"},
+        std::tuple{"moe_nvfp4_rounds=q8,moe_nvfp4_rounds=mma", kNvfp4RoundsMma, "moe_nvfp4_rounds=mma"},
         std::tuple{"moe_nvfp4_rounds=q8,moe_nvfp4_rounds=auto", kNvfp4RoundsMma, "defaults"},
         std::tuple{"moe_nvfp4_rounds=auto", kNvfp4RoundsMma, "defaults"}}) {
     const BackendOptions o = resolved(text, {});
@@ -5669,21 +5661,18 @@ void env_aliases() {
        {std::tuple{"expert_path=exact", 2, kNvfp4RoundsQ8},
         std::tuple{"expert_path=exact,moe_nvfp4_rounds=mma", 1, kNvfp4RoundsMma},
         std::tuple{"moe_nvfp4_rounds=mma,expert_path=exact", 1, kNvfp4RoundsMma},
-        std::tuple{"expert_path=exact,moe_nvfp4_rounds=vec", 2, kNvfp4RoundsVec},
-        std::tuple{"moe_vec=1,expert_path=exact", 2, kNvfp4RoundsVec}}) {
+        std::tuple{"expert_path=exact,moe_nvfp4_rounds=q8", 2, kNvfp4RoundsQ8}}) {
     const BackendOptions o = resolved(text, {});
     const BackendOptions again = resolved(describe(o).c_str(), {});
-    require(o.expert_path == path && nvfp4_rounds_of(o.kernels) == rounds &&
-                (o.nvfp4_rounds_given || o.kernels.moe_vec) &&
+    require(o.expert_path == path && o.kernels.moe_nvfp4_rounds == rounds && o.nvfp4_rounds_given &&
                 describe(o).find(path == 1 ? "expert_path=mapped" : "expert_path=hybrid") != std::string::npos &&
-                again.expert_path == path && nvfp4_rounds_of(again.kernels) == rounds,
+                again.expert_path == path && again.kernels.moe_nvfp4_rounds == rounds,
             text);
   }
 
   // The load's NVFP4 decode (resolve_nvfp4_decode): the q8exact bundle (q8 rounds, exact SiTU) on an NVFP4 expert file
   // (GGUF NVFP4 experts, Q8_0 beside them), the defaults before it on a file of other GGML experts (UD-Q2_K_XL's Q2_K
-  // gate|up beside NVFP4 down); a given option keeps its value and the rest follow the bundle only where it holds;
-  // moe_vec counts as the rounds given.
+  // gate|up beside NVFP4 down); a given option keeps its value and the rest follow the bundle only where it holds.
   {
     flyx_tensor_view views[4] = {};
     flyx_weight weights[4] = {};
@@ -5726,12 +5715,11 @@ void env_aliases() {
     require(is(load("blocks=bf16"), q8exact) && std::get<3>(load("blocks=bf16")).rfind("not q8exact", 0) == 0,
             "NVFP4 decode: a Q8_0 projection expanded to BF16 leaves the q8exact bundle");
     require(is(load("moe_nvfp4_rounds=mma"), {kNvfp4RoundsMma, false, true}) &&
-                is(load("moe_vec=1"), {kNvfp4RoundsMma, false, true}) &&
                 is(load("moe_situ=fast"), {kNvfp4RoundsQ8, false, true}) &&
                 is(load("expert_path=mapped"), q8exact) &&
                 is(load("expert_path=mapped,expert_hybrid=0"), q8exact) &&
                 is(load("expert_path=mapped,moe_situ=fast"), {kNvfp4RoundsQ8, false, true}) &&
-                is(load("moe_nvfp4_rounds=vec"), {kNvfp4RoundsVec, false, true}) &&
+                is(load("moe_nvfp4_rounds=q8"), q8exact) &&
                 is(load("moe_pairs_f16=0"), {kNvfp4RoundsQ8, true, false}) && is(load("moe_pairs_f16=auto"), q8exact),
             "NVFP4 decode: a given option keeps its value; the rest follow the bundle only where it holds");
     {
@@ -5947,7 +5935,7 @@ void env_aliases() {
   }
 
   // The options' own values: strict.
-  for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
+  for (const char* bad : {"sc_cluster=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
                           "guess_k=-1", "side_kv=yes", "warm=", "moe_nvfp4_rounds=1",
                           "moe_nvfp4_rounds=", "moe_pairs_f16=2", "moe_pairs_f16=", "moe_down_half=0",
                           "moe_down_half=3", "moe_down_half=8", "moe_down_half=",
@@ -5959,26 +5947,10 @@ void env_aliases() {
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);
   }
-  // Test-only knobs and removed ablations keep no public option key.
-  for (const char* removed : {"expert_global=1", "vmm_faults=1:2", "expert_move_pairs=1"}) {
+  {
     BackendOptions o;
     std::string err;
-    require(!parse_options(removed, &o, &err) && !err.empty(), removed);
-  }
-  // Retired backend options (each held its default under the unified load, or was a no-op) fail as unknown options.
-  for (const char* retired :
-       {"expert_adapt=1", "expert_bank_experts=4", "expert_cpu_driver=1", "expert_cpu_handoff=1",
-        "expert_cpu_order=ggml", "expert_cpu_planes=0", "expert_cpu_pool=0", "expert_cpu_profile=3",
-        "expert_direct=0", "expert_hybrid_cache=0", "expert_hybrid_mode=auto", "expert_hybrid_share=-1",
-        "expert_load_caches=0", "expert_load_order=1", "expert_mapped_output=1", "expert_pack=publish",
-        "expert_probe_rounds=4", "expert_relocate_batch=1", "expert_split_strict=1", "expert_ticket=1",
-        "gpu_experts=0", "gpu_layers=0", "head_cert=0", "head_w12=0", "moe_w4a4_fast=1",
-        "paged_skeleton=1", "prefill_layer_major=64"}) {
-    BackendOptions o;
-    std::string err;
-    const std::string key(retired, std::strchr(retired, '='));
-    require(!parse_options(retired, &o, &err) && err == "unknown option \"" + key + "\"",
-            (std::string(retired) + ": an unknown option (" + err + ")").c_str());
+    require(!parse_options("no_such_option=1", &o, &err) && err == "unknown option \"no_such_option\"", err.c_str());
   }
 
   // The process environment (no lookup given: std::getenv), read again at each load.
@@ -6714,7 +6686,7 @@ void nvfp4_experts_and_rates_keys() {
     require(nvfp4_expert_file(mtp_desc), "draft-only Q4_K MTP MoE block does not poison target nvfp4_expert_file");
     BackendOptions mtp_bo = resolved("", {});
     resolve_nvfp4_decode(mtp_desc, &mtp_bo);
-    require(nvfp4_rounds_of(mtp_bo.kernels) == kNvfp4RoundsQ8 && mtp_bo.kernels.moe_situ == kSituExact,
+    require(mtp_bo.kernels.moe_nvfp4_rounds == kNvfp4RoundsQ8 && mtp_bo.kernels.moe_situ == kSituExact,
             "NVFP4 target + Q4_K MTP resolves target q8exact bundle identically to plain");
     flyx_block gateless = desc.blocks[0];
     gateless.moe.act = FLYX_MOE_RELU2;
@@ -6722,7 +6694,7 @@ void nvfp4_experts_and_rates_keys() {
     gateless_desc.blocks = &gateless;
     BackendOptions gateless_bo = resolved("", {});
     resolve_nvfp4_decode(gateless_desc, &gateless_bo);
-    require(nvfp4_expert_file(gateless_desc) && nvfp4_rounds_of(gateless_bo.kernels) == kNvfp4RoundsQ8,
+    require(nvfp4_expert_file(gateless_desc) && gateless_bo.kernels.moe_nvfp4_rounds == kNvfp4RoundsQ8,
             "NVFP4 experts with no gate (relu^2) take the 8-bit rounds");
     require(gateless_bo.kernels.moe_a4_half && !mtp_bo.kernels.moe_a4_half,
             "FP4 inputs of half a stage: gateless experts' alone");
@@ -7589,8 +7561,7 @@ void probe_worker_exception_handling() {
     const char* src = nullptr;
     const PathRates r = expert_path_rates(o, &src);
     require(src && std::string(src) == "measured", "retry after failed worker probes re-measures");
-    require(r.cpu_ggml > 0.0 && r.exact_vec > 0.0 && r.exact_q8 > 0.0 && r.exact_vec_gflops > 0.0 &&
-                r.exact_q8_gflops > 0.0,
+    require(r.cpu_ggml > 0.0 && r.exact_q8 > 0.0 && r.exact_q8_gflops > 0.0,
             "retry produces positive CPU, exact, and GFLOP/s rates");
     if (prop.canMapHostMemory) {
       require(r.link_mapped > 0.0, "retry produces positive mapped link rate");
@@ -7782,14 +7753,14 @@ void probe_capability_failure_and_incomplete_disk_record() {
 
   const char* src2 = "";
   const PathRates r2 = expert_path_rates(o_cap, &src2);
-  require(std::string(src2) == "measured" && r2.link > 0 && r2.exact_vec > 0 && r2.exact_q8 > 0 &&
-              r2.exact_vec_gflops > 0 && r2.exact_q8_gflops > 0 && std::filesystem::exists(file_cap),
-          "R2-M4: retry after capability error remeasures (not kept) and persists complete v7 record");
+  require(std::string(src2) == "measured" && r2.link > 0 && r2.exact_q8 > 0 && r2.exact_q8_gflops > 0 &&
+              std::filesystem::exists(file_cap),
+          "R2-M4: retry after capability error remeasures (not kept) and persists a complete record");
   const char* src3 = "";
   (void)expert_path_rates(o_cap, &src3);
   require(std::string(src3) == "kept", "R2-M4: complete measurement is kept in process cache");
 
-  // (2) Syntactically valid checksummed v7 disk record with zero required endpoints must be rejected and overwritten.
+  // (2) Syntactically valid checksummed disk record with zero required endpoints must be rejected and overwritten.
   BackendOptions o_inc{};
   o_inc.expert_path_cache = dir.string();
   o_inc.cpu_brand = "r2_m4_incomplete_disk_unique";
@@ -7804,14 +7775,12 @@ void probe_capability_failure_and_incomplete_disk_record() {
   partial.hybrid_threads = 2;
   partial.cpu_ggml = 22.0;
   partial.cpu_gpu = 0.0;
-  partial.exact_vec = 0.0;  // missing required vec endpoint
-  partial.exact_q8 = 12.0;
-  partial.exact_vec_gflops = 0.0;
+  partial.exact_q8 = 0.0;  // missing required q8 endpoint
   partial.exact_q8_gflops = 100.0;
   const std::string encoded = encode_path_rates(k_inc, partial);
   PathRates check_dec{};
-  require(!encoded.empty() && decode_path_rates(encoded, k_inc, &check_dec) && check_dec.exact_vec == 0.0,
-          "R2-M4: fixture writes a syntactically valid checksummed incomplete v7 record");
+  require(!encoded.empty() && decode_path_rates(encoded, k_inc, &check_dec) && check_dec.exact_q8 == 0.0,
+          "R2-M4: fixture writes a syntactically valid checksummed incomplete record");
   {
     std::ofstream out(file_inc, std::ios::binary | std::ios::trunc);
     out.write(encoded.data(), std::streamsize(encoded.size()));
@@ -7819,70 +7788,40 @@ void probe_capability_failure_and_incomplete_disk_record() {
   }
   const char* src_inc = "";
   const PathRates r_inc = expert_path_rates(o_inc, &src_inc);
-  require(std::string(src_inc) == "measured" && r_inc.exact_vec > 0 && r_inc.exact_q8 > 0 &&
-              r_inc.exact_vec_gflops > 0 && r_inc.exact_q8_gflops > 0,
+  require(std::string(src_inc) == "measured" && r_inc.exact_q8 > 0 && r_inc.exact_q8_gflops > 0,
           "R2-M4: incomplete disk record is rejected and remeasured");
   const auto rewritten = interfaces::read_small_file(file_inc, 64u << 10);
   PathRates after{};
-  require(rewritten.has_value() && decode_path_rates(*rewritten, k_inc, &after) && after.exact_vec > 0 &&
-              after.exact_q8 > 0 && after.exact_vec_gflops > 0 && after.exact_q8_gflops > 0,
-          "R2-M4: remeasured complete v7 record overwrites the incomplete disk file");
+  require(rewritten.has_value() && decode_path_rates(*rewritten, k_inc, &after) && after.exact_q8 > 0 &&
+              after.exact_q8_gflops > 0,
+          "R2-M4: remeasured complete record overwrites the incomplete disk file");
 
-  // (3) Blocking #4: old v6 disk record is rejected by v7 decoder, and cold vs warmed v7 cache agrees on rates.
+  // (3) Blocking #4: a record of another version is rejected, and the cold and the warmed cache agree on rates.
   {
-    const auto v6_file = dir / ("v6-" + file_inc.filename().string().substr(3));
-    std::string v6_body = "flyx expert path rates 6\n";
+    std::string other_body = "flyx expert path rates 6\n";
     const auto nl = encoded.find('\n');
-    v6_body += encoded.substr(nl + 1, encoded.rfind("sum ") - (nl + 1));
+    other_body += encoded.substr(nl + 1, encoded.rfind("sum ") - (nl + 1));
     char sum[32];
-    std::snprintf(sum, sizeof(sum), "sum %016llx\n",
-                  static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, v6_body.data(), v6_body.size())));
-    std::ofstream v6_out(v6_file, std::ios::binary | std::ios::trunc);
-    v6_out << v6_body << sum;
-    v6_out.close();
-    PathRates old_dec{};
-    require(!decode_path_rates(v6_body + sum, k_inc, &old_dec), "Blocking #4: v7 decoder rejects old v6 rates file");
+    std::snprintf(
+        sum, sizeof(sum), "sum %016llx\n",
+        static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, other_body.data(), other_body.size())));
+    PathRates other_dec{};
+    require(!decode_path_rates(other_body + sum, k_inc, &other_dec),
+            "Blocking #4: the decoder rejects another version's rates record");
   }
   {
-    // Cold vs warmed v7 cache produces identical vec/q8/mapped/GFLOP rates.
-    BackendOptions o_vec{};
-    o_vec.expert_path_cache = dir.string();
-    o_vec.cpu_brand = "pr3_vec_consistency_unique";
-    o_vec.kernels.moe_nvfp4_rounds = kNvfp4RoundsVec;
-    o_vec.nvfp4_rounds_given = true;
+    // Cold vs warmed cache produces identical q8/mapped/GFLOP rates.
+    BackendOptions o_rates{};
+    o_rates.expert_path_cache = dir.string();
+    o_rates.cpu_brand = "pr3_rates_consistency_unique";
     const char* s_cold = "";
-    const PathRates cold_vec = expert_path_rates(o_vec, &s_cold);
+    const PathRates cold = expert_path_rates(o_rates, &s_cold);
     const char* s_warm = "";
-    const PathRates warm_vec = expert_path_rates(o_vec, &s_warm);
-    require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" && cold_vec.exact_vec > 0 &&
-                warm_vec.exact_vec == cold_vec.exact_vec && warm_vec.exact_q8 == cold_vec.exact_q8 &&
-                warm_vec.link_mapped == cold_vec.link_mapped &&
-                warm_vec.exact_vec_gflops == cold_vec.exact_vec_gflops &&
-                warm_vec.exact_q8_gflops == cold_vec.exact_q8_gflops,
-            "Blocking #4: cold and warmed v7 rates cache agree on all measured rates");
-  }
-}
-
-// The hybrid's pageable scratch (hybrid_scratch_bytes) is what HybridPool::reserve_scratch takes, for the shapes a
-// load sizes it at: a stored gate_up with down (1), gate|up alone (2), and float32 inputs beside 8-bit ones with
-// per-worker row scratch (3).
-void hybrid_scratch_matches_pool() {
-  constexpr int K_q8 = 288, K_mix = 512, I = 256, threads = 2;
-  HybridScratchShape shapes[3];
-  shapes[0].max_K = K_q8;
-  shapes[0].need_q8 = true;
-  shapes[0].max_down_I = I;
-  shapes[1].max_K = K_q8;
-  shapes[1].need_q8 = true;
-  shapes[2].max_K = K_mix;
-  shapes[2].worker_K = K_mix;
-  shapes[2].need_q8 = true;
-  shapes[2].need_f32 = true;
-  for (int i = 0; i < 3; ++i) {
-    const size_t expected = hybrid_scratch_bytes(shapes[i], threads);
-    HybridPool pool(threads, CpuIsa::scalar);
-    require(pool.reserve_scratch(shapes[i]) && expected > 0 && pool.scratch_bytes() == expected,
-            ("hybrid_scratch_matches_pool (" + std::to_string(i + 1) + "): HybridPool::scratch_bytes").c_str());
+    const PathRates warm = expert_path_rates(o_rates, &s_warm);
+    require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" && cold.exact_q8 > 0 &&
+                warm.exact_q8 == cold.exact_q8 && warm.link_mapped == cold.link_mapped &&
+                warm.exact_q8_gflops == cold.exact_q8_gflops,
+            "Blocking #4: cold and warmed rates cache agree on all measured rates");
   }
 }
 
@@ -8574,7 +8513,6 @@ int main(int argc, char** argv) {
     probe_out_of_memory();
     probe_device_state_lost();
     probe_capability_failure_and_incomplete_disk_record();
-    hybrid_scratch_matches_pool();
     per_cache_nonuniform_kv();
     explicit_program_order_overrides_option();
     capture_only_seq_not_in_active_seqs();

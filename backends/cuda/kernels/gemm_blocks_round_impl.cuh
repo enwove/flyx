@@ -51,7 +51,7 @@
 #include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
 #include "backends/cuda/kernels/launchers/scratch.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
-#include "flyx/gemm_tables.inc"
+#include "flyx/gemm_blocks_tables.inc"
 
 #ifndef FLYX_TUNE_CANDIDATES
 #define FLYX_TUNE_CANDIDATES 1
