@@ -1407,10 +1407,7 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
   for (const auto& o : manifest.objects) {
     const size_t id = size_t(o.id);
     if (id < wp.keep.size() && wp.keep[id] == plan::Keep::host_read) {
-      const bool is_explicit_pg =
-          (id < wp.host_tier.size() && wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)) ||
-          (id < wp.host_pageable.size() && wp.host_pageable[id] != 0);
-      if (is_explicit_pg) compiled.pageable_host_keys.push_back(key_of(o));
+      if (plan::host_copy_pageable(wp, id)) compiled.pageable_host_keys.push_back(key_of(o));
       else compiled.host_read_keys.push_back(key_of(o));
     }
   }

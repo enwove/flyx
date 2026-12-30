@@ -183,16 +183,12 @@ class TinyDecoder final : public models::common::DecoderTreeModel {
     drafter_ = tables_.block(drafter);
     add_drafter(models::Drafter::kDFlash2, drafter_, {7, false});
     finish(kH, kV);
-    init_decoder_tree("tiny", embed_, head_, mixers_, ffns_);
-  }
-  std::vector<flyx_node> prefill_program() const override { return decoder_prefill_program(reg_); }
-  std::vector<flyx_node> round_program(int width, int d, bool given) const override {
-    return decoder_round_program(reg_, width, d, given);
+    init_decoder_tree("tiny", mixers_, ffns_);
   }
 
-  int embed_ = -1, head_ = -1, drafter_ = -1;
+  using ProgramModel::embed_, ProgramModel::head_;
+  int drafter_ = -1;  // no registry attached it: no taps or contexts
   std::vector<int> mixers_, ffns_;
-  models::drafters::DrafterRegistry reg_;  // none attached: no taps or contexts
 };
 
 bool same_nodes(const std::vector<flyx_node>& got, const std::vector<flyx_node>& want) {
@@ -253,14 +249,10 @@ void decoder_programs() {
       m1_ = tables_.block(attn);
       f1_ = tables_.block(mlp);
       finish(kH, kV);
-      init_decoder_tree("mixer-only", embed_, head_, {m0_, m1_}, {-1, f1_});
+      init_decoder_tree("mixer-only", {m0_, m1_}, {-1, f1_});
     }
-    std::vector<flyx_node> prefill_program() const override { return decoder_prefill_program(reg_); }
-    std::vector<flyx_node> round_program(int width, int d, bool given) const override {
-      return decoder_round_program(reg_, width, d, given);
-    }
-    int embed_ = -1, head_ = -1, m0_ = -1, m1_ = -1, f1_ = -1;
-    models::drafters::DrafterRegistry reg_;
+    using ProgramModel::embed_, ProgramModel::head_;
+    int m0_ = -1, m1_ = -1, f1_ = -1;
   };
   const MixerOnlyDecoder mo(none);
   check(same_nodes(mo.prefill_program(), {{FLYX_NODE_RUN, mo.embed_, 0, 0},

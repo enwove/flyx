@@ -39,6 +39,45 @@ ctest --preset dev --output-on-failure
 
 Build outputs in `<build-dir>/bin`: `flyx` (CLI + `flyx serve`; `flyx-server` symlink on Linux), `flyx-ui` / `flyx-ui.exe` (native CPUI desktop console, when `FLYX_BUILD_UI` is enabled), `libflyx.so` / `flyx.dll` (C API), `libflyx-cuda.so` / `libflyx-cuda.dll`, `libflyx-cpu_ref.so` / `libflyx-cpu_ref.dll`, and test/benchmark executables.
 
+### Incremental builds
+
+Give each worktree and configuration its own build directory. Keep using it as you edit. The CLI loads the
+backends at run time, so building just `flyx-cli` can leave an old plugin in place. The `flyx-runtime` target
+builds the CLI, C API and configured backend modules together. Add individual tests or benchmarks as needed.
+
+```sh
+build="$HOME/flyx-build-experiment"
+cmake --preset dev -B "$build" -DFLYX_BUILD_UI=OFF
+cmake --build "$build" --target flyx-runtime
+cmake --build "$build" --target flyx-runtime golden_test cuda_op_test  # CUDA build
+# Finish the full build and verification in the same directory.
+cmake --build "$build"
+ctest --preset gpu --test-dir "$build" --overwrite BuildDirectory=.
+```
+
+When combining a preset with `--test-dir`, keep `--overwrite BuildDirectory=.` on the command line. CTest
+changes into the selected directory before it resolves `.`. Without the override, it can write test logs,
+failure lists and timing history into the preset's default directory, shared by unrelated worktrees.
+
+On Windows, dot-source `tools/windows/vsenv.ps1` before both configuration and compilation. Use `dev-windows` and
+`gpu-windows` in place of `dev` and `gpu`. A change in console encoding can prevent Ninja from recognizing MSVC's
+localized header paths. If `ninja -C BUILD -t deps` reports zero dependencies for objects with headers, configure
+a fresh build directory in the same environment before relying on incremental builds.
+
+Install a compiler cache before configuring. To select one explicitly, pass `-DFLYX_COMPILER_CACHE=ON` and
+`-DFLYX_CACHE_PROGRAM=/path/to/ccache`. Check `ccache -s` or `sccache --show-stats` after a rebuild. In an
+ephemeral container, keep `CCACHE_DIR` or `SCCACHE_DIR` on trusted persistent storage if available. Use the same
+compiler, source paths and flags for the best chance of reuse. Choose `CMAKE_BUILD_PARALLEL_LEVEL` to fit the
+container's CPU and memory limits, especially for concurrent `nvcc` processes.
+
+When flyx selects ccache 4.8 or newer directly, it passes `sloppiness=pch_defines,time_macros` only for C++
+targets using precompiled headers. These headers are included before the source and the code avoids time macros.
+To use your own policy, set `CCACHE_SLOPPINESS` before configuring (an empty value keeps strict checks), or
+supply your own `CMAKE_CXX_COMPILER_LAUNCHER`. Reconfigure after changing the policy.
+
+On Linux and WSL, `STEP=runtime bash tools/quickstart.sh` builds the same runtime target. `STEP=build` builds
+everything and `STEP=test` runs the GPU preset. Set `BUILD` to the same path for all three steps.
+
 ---
 
 ## 3. Key CMake Options
@@ -48,6 +87,7 @@ Build outputs in `<build-dir>/bin`: `flyx` (CLI + `flyx serve`; `flyx-server` sy
 | `FLYX_CUDA` | `ON` | Build CUDA backend (`OFF` for CPU-only). |
 | `FLYX_CUDA_ARCHS` | local GPU / Linux: `80-real;89-real;90-real;100-real;120-real;120-virtual`, Win: `80-real;89-real;120-real` (no PTX: a GPU of a later architecture than sm_120 needs the Linux package or a build of its own) | Semicolon-separated SM architectures (≥ 8.0). |
 | `FLYX_TESTS` | `ON` (`dev`) / `OFF` (`release-windows`) | Build unit, op, golden, and server tests (plus `flyx-trace` when CUPTI is present). |
+| `FLYX_FIXTURE_SHARE` | empty | Existing trusted directory for [sharing tiny test models across machines](testing.md#2-tiers-labels-and-presets). Local worktrees share a cache by default. |
 | `FLYX_STATIC_RUNTIME` | `OFF` / `ON` | Statically link C++/CUDA runtimes for portable release binaries. |
 | `FLYX_STANDALONE_EXE` | `OFF` | Also build a single-file `flyx-standalone` executable with `cuda` and `cpu_ref` backends statically linked in — plus the native `flyx-ui` console statically embedded (zero file extraction, launched via `flyx ui`) whenever `FLYX_BUILD_UI` is enabled. |
 | `FLYX_BUILD_UI` | `AUTO` (`dev`) / `ON` (`release`) | Build the native CPUI desktop console (`flyx-ui`, `apps/flyx-ui/`). `AUTO` (default) builds `flyx-ui` whenever Cargo and (on Linux) `pkg-config`, `libfontconfig1-dev`, and `libwayland-dev` are present, skipping it otherwise; `ON` requires them and fails configure if missing (set by `base-release-pkg` for release packages); `OFF` skips the UI for headless server or CI builds. When `FLYX_STANDALONE_EXE=ON`, also builds `flyx-ui-static` (`flyx_ui.lib` / `libflyx_ui.a`) and links it directly into `flyx-standalone`. |
@@ -55,7 +95,7 @@ Build outputs in `<build-dir>/bin`: `flyx` (CLI + `flyx serve`; `flyx-server` sy
 | `FLYX_CUDA_COMPRESS` | empty (`nvcc`'s default) / `size` | `nvcc --compress-mode` of the CUDA fatbins. |
 | `FLYX_TUNE_CANDIDATES` | `ON` / `OFF` | Compile all tuning candidates. `OFF` keeps what a released model runs by default: each cubin's configurations are those of the tables it runs, for the architectures in `FLYX_CUDA_ARCHS`; kernels that only a measurement option asks for are left out, and the option refused ([server.md](server.md) names them); and so are attention shapes of no released model ([below](#attention-shapes-of-a-release-build)). |
 | `FLYX_HOST_SIZE` | `OFF` / `ON` | MSVC: compile the host code for size (`/Os`), all but the files that work through a prompt, a file's bytes, a picture or a plan's candidates (`flyx_for_size` in [CMakeLists.txt](../CMakeLists.txt)). |
-| `FLYX_COMPILER_CACHE` | `ON` (Linux) / `OFF` (Win) | Auto-use `sccache` (C++ & `nvcc`) or `ccache` (C++) if on `PATH`. |
+| `FLYX_COMPILER_CACHE` | `ON` (Linux) / `OFF` (Win) | Use `sccache` or `ccache` if on `PATH`. Cache support for MSVC, precompiled headers and `nvcc` depends on the tool and version. |
 
 ### Attention shapes of a release build
 
@@ -110,7 +150,7 @@ powershell -ExecutionPolicy Bypass -File packaging\package_windows.ps1 -Assets D
   - `dist\flyx-<version>-windows-x86_64-cuda13.zip` (`bin\flyx.exe`, `bin\flyx-ui.exe`, `lib\flyx.dll`, `lib\flyx.lib`, `lib\flyx\`, `include\`, `python\`; both executables link the CRT statically with zero external runtime DLL dependencies beyond Windows + NVIDIA driver; note Windows uses `flyx.exe serve`, with no `flyx-server.exe`).
   - `dist\flyx-<version>-py3-none-win_amd64.whl` (self-contained ctypes Python wheel with the same DLLs bundled inside, no PyTorch required).
   - With `-Exe`: `dist\flyx-<version>-windows-x86_64-cuda13.exe` (single-file portable executable with both `cuda` and `cpu_ref` backends and the built-in native CPUI console `flyx-ui` statically linked in — zero file extraction and zero external DLLs; double-clicking launches `flyx serve` and opens the native console automatically).
-- Pass `-BuildDir DIR` for a custom build directory; `-Assets DIR` points to `tiny.flyx` from a test build to smoke-test both the unpacked ZIP (`cpu_ref`, `cuda`, HTTP server) and the wheel in an isolated virtual environment.
+- Pass `-BuildDir DIR` for a custom build directory; `-Assets DIR` points to the directory holding `tiny.flyx` (`<build>/assets/core`) to smoke-test both the unpacked ZIP (`cpu_ref`, `cuda`, HTTP server) and the wheel in an isolated virtual environment.
 - Windows executables embed `core/os/utf8.manifest` (UTF-8 active code page); CUDA 13.1+ MSVC `/Zc:preprocessor` flags are handled automatically by `CMakeLists.txt`.
 
 Native Windows development build (in PowerShell, dot-source `tools\windows\vsenv.ps1` to configure Visual Studio 2022 or newer, Ninja, CMake, `nvcc`, and `~\.venvs\flyx` / `~\.venvs\flyx-win`):

@@ -25,10 +25,6 @@ PrefillBudgets PrefillTask::budgets_or_state(const HandPlanShape& shape) const {
   return budgets_of(shape).value_or(req.state.budgets);
 }
 
-bool PrefillTask::session_resident(const ResourceObject& o) const {
-  return req.state.session_resident_keys.count(object_key_of(o)) != 0;
-}
-
 ShapeWidths::ShapeWidths(const HandPlanShape& shape, int rows)
     : pass(shape.pass_rows > 0 && shape.pass_rows < rows ? shape.pass_rows : rows),
       sub(shape.order == ManifestOrder::layer_by_layer && shape.sub_rows > 0 && shape.sub_rows < pass ? shape.sub_rows

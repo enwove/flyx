@@ -14,6 +14,7 @@
 #include "models/gguf.h"
 #include "models/nemochonk/config.h"
 #include "models/vision/pixtral.h"
+#include "models/vision/qwen3vl.h"
 
 namespace flyx::models::nemochonk {
 namespace {
@@ -68,10 +69,6 @@ class NemoChonk final : public common::DecoderTreeModel {
   // The decoder's programs: the embedding, the wide residual's EXPAND, each block's mixer and FFN between their READ
   // and WRITE, the head's READ, then the head; the MTP's context reads the pass's rows before the head, as the decoder
   // tree's manifest states it.
-  std::vector<flyx_node> prefill_program() const override { return decoder_prefill_program(drafters_reg_); }
-  std::vector<flyx_node> round_program(int width, int d, bool given) const override {
-    return decoder_round_program(drafters_reg_, width, d, given);
-  }
 
  private:
   int expand_block();
@@ -86,10 +83,9 @@ class NemoChonk final : public common::DecoderTreeModel {
   int f32_inputs(int w);
 
   NemoConfig c_;
-  int embed_ = -1, head_ = -1, read_head_ = -1;
+  int read_head_ = -1;
   std::vector<int> mixers_, ffns_;          // a layer's mixer and FFN (-1: none), as the decoder tree takes them
   std::vector<std::vector<int>> hc_extras_;  // a layer's READ and WRITE blocks: its mixer's, then its FFN's
-  drafters::DrafterRegistry drafters_reg_;
   std::string note_;
 };
 
@@ -363,14 +359,7 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
 
   std::vector<int> unclaimed;
   drafters_reg_.scan(file, target, &mtp, &unclaimed);
-  int projector = -1;  // Mistral 3's Pixtral tower (--mmproj) among them
-  for (int i : unclaimed) {
-    const std::string what = "companion file " + std::to_string(i + 1) + ": ";
-    require(vision::is_pixtral_mmproj(file.header().at("companions").at(size_t(i))),
-            what + "not a drafter or vision projector it takes (its MTP layer, an mtp-*.gguf; its Pixtral mmproj)");
-    require(projector < 0, what + "a second vision projector");
-    projector = i;
-  }
+  const int projector = vision::find_projector(file, unclaimed, vision::is_pixtral_mmproj);  // Mistral 3's tower
   if (const int sidecar = drafters_reg_.mtp_companion(); sidecar >= 0) {
     check_sidecar(c_, file, sidecar);
     if (!same_as_model(file, sidecar, "token_embd.weight") || !same_as_model(file, sidecar, "output.weight"))
@@ -405,7 +394,7 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
     if (c_.dense(i) || c_.moe(i)) {
       const int read_ffn = read_block(p + "hc_ffn_read.weight", p + "ffn_norm.weight", "");
       ffn = c_.moe(i) ? moe_block(p, /*mtp=*/false, /*from_side=*/true)
-                      : mlp_block(p + "ffn_up.weight", p + "ffn_down.weight", int(c_.ff[size_t(i)]), "");
+                      : mlp_block(p + "ffn_up.weight", p + "ffn_down.weight", c_.ff[size_t(i)], "");
       const int write_ffn = write_block(p + "hc_ffn_write.weight", p + "hc_ffn_mix.weight");
       if (c_.moe(i)) beside_experts(ffn, p, /*mtp=*/false);
       extras.insert(extras.end(), {read_ffn, write_ffn});
@@ -437,7 +426,7 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
   }
 
   finish(D, V);
-  init_decoder_tree("nemochonk", embed_, head_, mixers_, ffns_, /*paged_copy=*/false, /*require_kv_geometry=*/true,
+  init_decoder_tree("nemochonk", mixers_, ffns_, /*paged_copy=*/false, /*require_kv_geometry=*/true,
                     hc_extras_, {read_head_}, {expand});
 }
 

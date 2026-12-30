@@ -17,15 +17,6 @@ using interfaces::ResourceManifest;
 
 double rate_or(double rate, double otherwise) { return std::isfinite(rate) && rate > 0.0 ? rate : otherwise; }
 
-bool pageable_home(const WalkPlan& plan, int object) {
-  if (object < 0) return false;
-  const size_t i = size_t(object);
-  if (i < plan.host_tier.size() && plan.host_tier[i] != int8_t(FLYX_RES_HOST_UNSPECIFIED)) {
-    return plan.host_tier[i] == int8_t(FLYX_RES_HOST_PAGEABLE);
-  }
-  return i < plan.host_pageable.size() && plan.host_pageable[i] != 0;
-}
-
 // A walked pass as transfers with deadlines: what each step computes, and what the step that uses a transfer waits for,
 // apart from the ring depths it was walked at.  The transfers price_walk_pass times, less what a heuristic leaves out:
 // a stage's wait for an earlier write-back of its object, the host DDR cap, in-place reads sharing the link.
@@ -176,7 +167,7 @@ class RingReplay {
   void add_pieces(const WalkPlan& plan, const std::vector<Piece>& pieces, Transfer* t) {
     for (const Piece& p : pieces) {
       t->pull_ms += double(p.bytes) / h2d_rate_;
-      if (!pageable_home(plan, p.object)) continue;
+      if (p.object < 0 || !host_copy_pageable(plan, size_t(p.object))) continue;
       stages_ = true;
       if (stage_rate_ > 0.0) t->stage_ms += double(p.bytes) / stage_rate_;
     }

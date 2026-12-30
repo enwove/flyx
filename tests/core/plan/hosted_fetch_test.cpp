@@ -678,7 +678,7 @@ void test_streaming_against_independent_passes() {
     if (k < 2) before_last += t.pass_ms;
     else last_total = t.total_ms;
     if (k == 0) {
-      MoveInCost mi = count_move_in(pm, wp, std::vector<uint8_t>(pm.objects.size(), kMoveInNoDeviceCopy), {}, {},
+      MoveInCost mi = count_move_in(pm, wp, std::vector<uint8_t>(pm.objects.size(), kMoveInNoDeviceCopy), {},
                                     move_in_granule_bytes(sp.vmm, pricing.walk_options().held_granule_bytes),
                                     pricing.walk_options().pack_resident_weights_in_pool);
       move_in = price_move_in_ms(mi, sp);

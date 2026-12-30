@@ -24,7 +24,9 @@
 #include "core/plan/hand_plan.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
+#include "core/plan/walk_projection.h"
 #include "tests/common/check.h"
+#include "tests/common/one_pass_prompt.h"
 
 using namespace flyx;
 using interfaces::Access;
@@ -84,6 +86,13 @@ PrefillStepSpeeds speeds(const std::vector<double>& compute_ms, double link_mib_
   return sp;
 }
 
+// How a pass is bound, with the 2 MiB held granule every case here uses.
+plan::WalkOptions bound_pass() {
+  plan::PassWalkContract contract;
+  contract.held_granule_bytes = 2 * kMiB;
+  return plan::pass_walk_options(contract);
+}
+
 struct Row {
   int depth = -1;
   int mask = -1;  // -1: floor plan (every weight streamed); else bit j = object j resident
@@ -104,9 +113,7 @@ Row eval(const ResourceManifest& m, const std::vector<double>& compute_ms, doubl
     for (size_t j = 0; j < m.objects.size(); ++j)
       wp.keep[j] = (mask & (1 << int(j))) ? Keep::resident : Keep::streamed;
   }
-  plan::WalkOptions wo;
-  wo.held_granule_bytes = 2 * kMiB;
-  const plan::WalkResult wr = plan::walk(m, wp, wo);
+  const plan::WalkResult wr = plan::walk(m, wp, bound_pass());
   const plan::PassTiming t = plan::price_walk_pass(m, wp, wr, speeds(compute_ms, link_mib_per_ms));
   Row r;
   r.depth = depth;
@@ -249,7 +256,7 @@ void test_c_depth_must_be_searched_jointly_with_residency() {
     if (r.valid && r.fit && near(r.pass_ms, best ? best->pass_ms : -1.0)) ++optima;
   check(best && optima == 1, "C joint optimum at 4 MiB is unique");
 
-  plan::ResidencySolverInput in;
+  test::OnePassPrompt in;
   in.manifest = &m;
   in.shape = {16, ManifestOrder::layer_by_layer, 16};
   in.budgets.device_bytes = 4 * kMiB;
@@ -259,9 +266,8 @@ void test_c_depth_must_be_searched_jointly_with_residency() {
   in.speeds = speeds(compute, 1.0);
   in.candidate_pull_ahead = {1, 2, 3, 4};
   in.candidate_stage_ahead = {1};  // pinned-only: the stage depth prices nothing
-  in.held_granule_bytes = 2 * kMiB;
-  in.emit_hand_plan_json = false;
-  const plan::ResidencySolverResult res = plan::solve_prefill_residency(in);
+  in.contract.held_granule_bytes = 2 * kMiB;
+  const plan::ResidencySolverResult res = test::solve_one_pass(in);
   check(res.ok, "C solver succeeds with explicit candidate depths (" + res.error + ")");
   if (!res.ok) return;
   check(res.exact, "C solver claims exactness over the searched depths x residency masks");
@@ -379,9 +385,7 @@ void test_stage_depths_not_skipped_by_a_zero_pageable_winner() {
     wp.host_pageable = {1, 0};
     wp.keep[x] = (mask & 1) ? Keep::resident : Keep::streamed;
     wp.keep[y] = (mask & 2) ? Keep::resident : Keep::streamed;
-    plan::WalkOptions wo;
-    wo.held_granule_bytes = 2 * kMiB;
-    const plan::WalkResult wr = plan::walk(m, wp, wo);
+    const plan::WalkResult wr = plan::walk(m, wp, bound_pass());
     const plan::PassTiming t = plan::price_walk_pass(m, wp, wr, speeds(compute, 1.0));
     SRow r;
     r.stage = stage;
@@ -421,7 +425,7 @@ void test_stage_depths_not_skipped_by_a_zero_pageable_winner() {
         "keeping both resident is faster still (11 ms) but holds 10 MiB, outside the 8 MiB budget");
 
   auto solve_with = [&](std::vector<int> pulls, std::vector<int> stages, double link, size_t max_walks = 0) {
-    plan::ResidencySolverInput in;
+    test::OnePassPrompt in;
     in.manifest = &m;
     in.shape = {16, ManifestOrder::layer_by_layer, 16};
     in.budgets.device_bytes = 8 * kMiB;
@@ -431,14 +435,13 @@ void test_stage_depths_not_skipped_by_a_zero_pageable_winner() {
     in.speeds = speeds(compute, link);
     in.candidate_pull_ahead = std::move(pulls);
     in.candidate_stage_ahead = std::move(stages);
-    in.held_granule_bytes = 2 * kMiB;
-    in.emit_hand_plan_json = false;
+    in.contract.held_granule_bytes = 2 * kMiB;
     in.max_walks = max_walks;
-    return plan::solve_prefill_residency(in);
+    return test::solve_one_pass(in);
   };
 
-  // Duplicated pull/stage depths and stage 0 (= the pull, 2) dedup to the normalized pairs {2}x{1, 2}: three
-  // non-pruned leaves per pair, searched exactly once each, and the stage-2 winner is not skipped.
+  // Duplicated pull/stage depths and stage 0 (= the pull, 2) dedup to the normalized pairs {2}x{1, 2}: four leaves
+  // per pair, searched exactly once each, and the stage-2 winner is not skipped.
   const plan::ResidencySolverResult res = solve_with({2, 2}, {1, 2, 2, 0}, 1.0);
   check(res.ok, "stage solver succeeds with duplicated depths (" + res.error + ")");
   if (!res.ok) return;
@@ -447,17 +450,17 @@ void test_stage_depths_not_skipped_by_a_zero_pageable_winner() {
             res.walk_plan.keep[x] == Keep::streamed && res.walk_plan.keep[y] == Keep::resident &&
             near(res.timing.pass_ms, 11.0),
         "stage solver finds the stage-2 pageable-staging winner (11 ms), not the stage-1 zero-pageable one");
-  check(res.walks_evaluated == 6,
-        "duplicate pull/stage depths are walked once: 3 leaves x 2 normalized stage depths = 6 walks");
+  check(res.walks_evaluated == 8,
+        "duplicate pull/stage depths are walked once: 4 leaves x 2 normalized stage depths = 8 walks");
 
   const plan::ResidencySolverResult zero = solve_with({2}, {0}, 1.0);
   check(zero.ok && zero.exact && zero.walk_plan.stage_ahead == 2 && near(zero.timing.pass_ms, 11.0) &&
-            zero.walks_evaluated == 3,
-        "stage 0 alone reads as the pull depth (stage 2): the same winner in 3 walks");
+            zero.walks_evaluated == 4,
+        "stage 0 alone reads as the pull depth (stage 2): the same winner in 4 walks");
 
   // A negative stage depth names no walk: dropped beside a legal one, refused when it is the whole list.
   const plan::ResidencySolverResult mixed = solve_with({2}, {-1, 1}, 1.0);
-  check(mixed.ok && mixed.exact && near(mixed.timing.pass_ms, 13.0) && mixed.walks_evaluated == 3 &&
+  check(mixed.ok && mixed.exact && near(mixed.timing.pass_ms, 13.0) && mixed.walks_evaluated == 4 &&
             mixed.walk_plan.keep[x] == Keep::resident,
         "a negative stage beside a legal one is dropped: only stage 1 is searched (13 ms winner)");
   const plan::ResidencySolverResult neg = solve_with({2}, {-1, -5}, 1.0);
@@ -466,41 +469,45 @@ void test_stage_depths_not_skipped_by_a_zero_pageable_winner() {
             neg.error.find("none is substituted") != std::string::npos,
         "an all-negative explicit stage list refuses the shape, substituting nothing");
 
-  // Unpriced leaves prove nothing: with no link rate every timing is refused, so the failure is no proof that
-  // the domain is empty, however the (here impossible) search ends.
+  // Without a link rate nothing can be priced: the shape is refused before any walk, and that proves nothing about
+  // the domain.
   const plan::ResidencySolverResult unpriced = solve_with({2}, {1, 2}, 0.0);
-  check(!unpriced.ok && !unpriced.exact && unpriced.error.find("not a proof") != std::string::npos &&
+  check(!unpriced.ok && !unpriced.exact && unpriced.walks_evaluated == 0 &&
+            unpriced.error.find("prefill pricing") != std::string::npos &&
             unpriced.error.find("no feasible plan fits") == std::string::npos,
-        "unpriced leaves are not claimed as an exact no-feasible-plan proof");
+        "a solve that cannot be priced is not claimed as an exact no-feasible-plan proof (" + unpriced.error + ")");
 
-  // The same normalized pairs ({2}x{1,2}, deduped) under a walk budget: 6 walks traverse them exactly (final
-  // candidate spends the budget, nothing is truncated); 5 cuts the last stage-2 leaf (the winner's), and 3
+  // The same normalized pairs ({2}x{1,2}, deduped) under a walk budget: 8 walks traverse them exactly (final
+  // candidate spends the budget, nothing is truncated); 6 stops before stage 2's third leaf (the winner's), and 4
   // cuts stage 2 outright after stage 1's complete winner. Both keep a complete winner and are never exact.
-  const plan::ResidencySolverResult stage_exact = solve_with({2, 2}, {1, 2, 2, 0}, 1.0, 6);
+  const plan::ResidencySolverResult stage_exact = solve_with({2, 2}, {1, 2, 2, 0}, 1.0, 8);
   check(stage_exact.ok && stage_exact.exact && !stage_exact.budget_exhausted &&
-            stage_exact.walks_evaluated == 6 && near(stage_exact.timing.pass_ms, 11.0),
-        "stage budget of exactly the traversal (6) still proves the normalized pairs exact");
-  // Leaf order per stage is none, X resident, Y resident, so 5 walks reach only stage 2's X-resident leaf: the
+            stage_exact.walks_evaluated == 8 && near(stage_exact.timing.pass_ms, 11.0),
+        "stage budget of exactly the traversal (8) still proves the normalized pairs exact");
+  // Leaf order per stage is none, X resident, Y resident, both, so 6 walks reach only stage 2's X-resident leaf: the
   // retained winner is still stage 1's complete X-resident plan (its stage depth canonicalizes to 0, nothing
-  // pageable), at 13 ms, where 6 walks find the 11 ms stage-2 Y-resident plan.
-  const plan::ResidencySolverResult stage_cut = solve_with({2, 2}, {1, 2, 2, 0}, 1.0, 5);
-  check(stage_cut.ok && !stage_cut.exact && stage_cut.budget_exhausted && stage_cut.walks_evaluated == 5 &&
+  // pageable), at 13 ms, where 7 walks find the 11 ms stage-2 Y-resident plan.
+  const plan::ResidencySolverResult stage_cut = solve_with({2, 2}, {1, 2, 2, 0}, 1.0, 6);
+  check(stage_cut.ok && !stage_cut.exact && stage_cut.budget_exhausted && stage_cut.walks_evaluated == 6 &&
             stage_cut.walk_plan.keep[x] == Keep::resident && near(stage_cut.timing.pass_ms, 13.0),
-        "stage budget of 5 stops before the stage-2 winner's leaf and keeps stage 1's complete winner");
-  const plan::ResidencySolverResult stage_first = solve_with({2, 2}, {1, 2, 2, 0}, 1.0, 3);
-  check(stage_first.ok && !stage_first.exact && stage_first.budget_exhausted && stage_first.walks_evaluated == 3 &&
+        "stage budget of 6 stops before the stage-2 winner's leaf and keeps stage 1's complete winner");
+  const plan::ResidencySolverResult stage_winner = solve_with({2, 2}, {1, 2, 2, 0}, 1.0, 7);
+  check(stage_winner.ok && stage_winner.budget_exhausted && near(stage_winner.timing.pass_ms, 11.0),
+        "stage budget of 7 reaches the stage-2 winner's leaf");
+  const plan::ResidencySolverResult stage_first = solve_with({2, 2}, {1, 2, 2, 0}, 1.0, 4);
+  check(stage_first.ok && !stage_first.exact && stage_first.budget_exhausted && stage_first.walks_evaluated == 4 &&
             stage_first.walk_plan.keep[x] == Keep::resident && near(stage_first.timing.pass_ms, 13.0),
-        "stage budget of 3 keeps stage 1's complete winner (13 ms) when stage 2 is never walked");
+        "stage budget of 4 keeps stage 1's complete winner (13 ms) when stage 2 is never walked");
 }
 
-// Case C under max_walks: 3 non-pruned leaves at each of depths 1..4 (12 walks, one pinned walk per leaf).
+// Case C under max_walks: 4 leaves at each of depths 1..4 (16 walks, one pinned walk per leaf).
 // Exactly enough walks traverses the whole domain (exact, not exhausted); one short truncates the final leaf and
-// keeps the depth-2 winner; 5 stops before that winner's leaf (6 reaches it); 1 evaluates only the first leaf.
+// keeps the depth-2 winner; 6 stops before that winner's leaf (7 reaches it); 1 evaluates only the first leaf.
 void test_walk_budget_single_shape() {
   const ResourceManifest m = make_c();
   const std::vector<double> compute = {1.5, 0.5, 1.0, 1.0};
   auto solve_c = [&](size_t max_walks) {
-    plan::ResidencySolverInput in;
+    test::OnePassPrompt in;
     in.manifest = &m;
     in.shape = {16, ManifestOrder::layer_by_layer, 16};
     in.budgets.device_bytes = 4 * kMiB;
@@ -510,15 +517,14 @@ void test_walk_budget_single_shape() {
     in.speeds = speeds(compute, 1.0);
     in.candidate_pull_ahead = {1, 2, 3, 4};
     in.candidate_stage_ahead = {1};
-    in.held_granule_bytes = 2 * kMiB;
-    in.emit_hand_plan_json = false;
+    in.contract.held_granule_bytes = 2 * kMiB;
     in.max_walks = max_walks;
-    return plan::solve_prefill_residency(in);
+    return test::solve_one_pass(in);
   };
 
   const plan::ResidencySolverResult unlimited = solve_c(0);
-  check(unlimited.ok && unlimited.exact && !unlimited.budget_exhausted && unlimited.walks_evaluated == 12,
-        "C with max_walks 0 is the unlimited search: 3 leaves x 4 depths = 12 walks, exact");
+  check(unlimited.ok && unlimited.exact && !unlimited.budget_exhausted && unlimited.walks_evaluated == 16,
+        "C with max_walks 0 is the unlimited search: 4 leaves x 4 depths = 16 walks, exact");
   const plan::ResidencySolverResult just = solve_c(unlimited.walks_evaluated);
   check(just.ok && just.exact && !just.budget_exhausted && just.walks_evaluated == unlimited.walks_evaluated &&
             just.walk_plan.pull_ahead == 2 && just.timing.total_ms == unlimited.timing.total_ms,
@@ -535,18 +541,18 @@ void test_walk_budget_single_shape() {
             cut2.timing.total_ms == cut.timing.total_ms,
         "C one walk short, twice: the truncated result is deterministic");
 
-  // Leaf order per depth is none, B resident, A resident: 5 walks end at depth 2's B leaf, so the retained
-  // winner is depth 1's complete B-resident plan (5 ms); the 4 ms depth-2 A plan is its depth's 3rd leaf (walk 6).
-  const plan::ResidencySolverResult mid = solve_c(5);
-  check(mid.ok && !mid.exact && mid.budget_exhausted && mid.walks_evaluated == 5 &&
+  // Leaf order per depth is none, B resident, A resident, both: 6 walks end at depth 2's B leaf, so the retained
+  // winner is depth 1's complete B-resident plan (5 ms); the 4 ms depth-2 A plan is its depth's 3rd leaf (walk 7).
+  const plan::ResidencySolverResult mid = solve_c(6);
+  check(mid.ok && !mid.exact && mid.budget_exhausted && mid.walks_evaluated == 6 &&
             mid.walk_plan.pull_ahead == 1 && mid.walk_plan.keep[0] == Keep::streamed &&
             mid.walk_plan.keep[1] == Keep::resident && near(mid.timing.pass_ms, 5.0),
-        "C with 5 walks stops before the depth-2 winner's leaf and keeps depth 1's complete winner, not exact");
-  const plan::ResidencySolverResult winner_leaf = solve_c(6);
-  check(winner_leaf.ok && !winner_leaf.exact && winner_leaf.budget_exhausted && winner_leaf.walks_evaluated == 6 &&
+        "C with 6 walks stops before the depth-2 winner's leaf and keeps depth 1's complete winner, not exact");
+  const plan::ResidencySolverResult winner_leaf = solve_c(7);
+  check(winner_leaf.ok && !winner_leaf.exact && winner_leaf.budget_exhausted && winner_leaf.walks_evaluated == 7 &&
             winner_leaf.walk_plan.pull_ahead == 2 && winner_leaf.walk_plan.keep[0] == Keep::resident &&
             near(winner_leaf.timing.pass_ms, 4.0),
-        "C with 6 walks evaluates the depth-2 winner itself, then truncates before its next leaf");
+        "C with 7 walks evaluates the depth-2 winner itself, then truncates before its next leaf");
 
   const Row first = eval(m, compute, 1.0, 1, 0, 4);  // the first leaf in enumeration order: depth 1, none resident
   const plan::ResidencySolverResult one = solve_c(1);
@@ -565,7 +571,7 @@ void test_walk_budget_unsolvable_boundary() {
   const ResourceManifest m = make_b(6 * kMiB, 4 * kMiB, 4 * kMiB);
   const std::vector<double> compute = {1.0, 1.0, 1.0};
   auto solve_b = [&](size_t max_walks) {
-    plan::ResidencySolverInput in;
+    test::OnePassPrompt in;
     in.manifest = &m;
     in.shape = {16, ManifestOrder::layer_by_layer, 16};
     in.budgets.device_bytes = 7 * kMiB;
@@ -575,10 +581,9 @@ void test_walk_budget_unsolvable_boundary() {
     in.speeds = speeds(compute, 1.0);
     in.candidate_pull_ahead = {1, 2, 3};
     in.candidate_stage_ahead = {1};
-    in.held_granule_bytes = 2 * kMiB;
-    in.emit_hand_plan_json = false;
+    in.contract.held_granule_bytes = 2 * kMiB;
     in.max_walks = max_walks;
-    return plan::solve_prefill_residency(in);
+    return test::solve_one_pass(in);
   };
 
   const plan::ResidencySolverResult unlimited = solve_b(0);
@@ -597,12 +602,12 @@ void test_walk_budget_unsolvable_boundary() {
 }
 
 // One budget across a joint shape search: the same case-C manifest under two shapes, either of which alone takes
-// 12 walks. The first shape's winner survives any later truncation; exactly 24 walks traverse both shapes exact.
+// 16 walks. The first shape's winner survives any later truncation; exactly 32 walks traverse both shapes exact.
 void test_walk_budget_shared_across_shapes() {
   const ResourceManifest m = make_c();
   const std::vector<double> compute = {1.5, 0.5, 1.0, 1.0};
   auto solve_shapes = [&](size_t max_walks) {
-    plan::ResidencySolverInput in;
+    test::OnePassPrompt in;
     in.shape = {32, ManifestOrder::layer_by_layer, 16};
     in.budgets.device_bytes = 4 * kMiB;
     in.budgets.pinned_bytes = 64 * kMiB;
@@ -619,32 +624,31 @@ void test_walk_budget_shared_across_shapes() {
     };
     in.candidate_pull_ahead = {1, 2, 3, 4};
     in.candidate_stage_ahead = {1};
-    in.held_granule_bytes = 2 * kMiB;
-    in.emit_hand_plan_json = false;
+    in.contract.held_granule_bytes = 2 * kMiB;
     in.max_walks = max_walks;
-    return plan::solve_prefill_residency(in);
+    return test::solve_one_pass(in);
   };
 
   const plan::ResidencySolverResult unlimited = solve_shapes(0);
-  check(unlimited.ok && unlimited.exact && !unlimited.budget_exhausted && unlimited.walks_evaluated == 24 &&
-            unlimited.evaluated_shapes.size() == 2 && unlimited.evaluated_shapes[0].walks_evaluated == 12 &&
-            unlimited.evaluated_shapes[1].walks_evaluated == 12,
-        "two shapes unlimited: 12 walks each, exact");
-  const plan::ResidencySolverResult just = solve_shapes(24);
-  check(just.ok && just.exact && !just.budget_exhausted && just.walks_evaluated == 24,
-        "two shapes with exactly 24: the whole joint traversal completes exact");
-  const plan::ResidencySolverResult first_only = solve_shapes(12);
-  check(first_only.ok && !first_only.exact && first_only.budget_exhausted && first_only.walks_evaluated == 12 &&
+  check(unlimited.ok && unlimited.exact && !unlimited.budget_exhausted && unlimited.walks_evaluated == 32 &&
+            unlimited.evaluated_shapes.size() == 2 && unlimited.evaluated_shapes[0].walks_evaluated == 16 &&
+            unlimited.evaluated_shapes[1].walks_evaluated == 16,
+        "two shapes unlimited: 16 walks each, exact");
+  const plan::ResidencySolverResult just = solve_shapes(32);
+  check(just.ok && just.exact && !just.budget_exhausted && just.walks_evaluated == 32,
+        "two shapes with exactly 32: the whole joint traversal completes exact");
+  const plan::ResidencySolverResult first_only = solve_shapes(16);
+  check(first_only.ok && !first_only.exact && first_only.budget_exhausted && first_only.walks_evaluated == 16 &&
             first_only.hand_plan.shape.rows == 16 && first_only.evaluated_shapes.size() == 2 &&
             first_only.evaluated_shapes[0].feasible && !first_only.evaluated_shapes[0].budget_exhausted &&
             !first_only.evaluated_shapes[1].feasible && first_only.evaluated_shapes[1].budget_exhausted &&
             first_only.evaluated_shapes[1].walks_evaluated == 0 &&
             first_only.evaluated_shapes[1].error.find("walk budget was exhausted") != std::string::npos,
         "budget spent by shape 1: its winner stands, shape 2 is recorded unsearched");
-  const plan::ResidencySolverResult off = solve_shapes(23);
-  check(off.ok && !off.exact && off.budget_exhausted && off.walks_evaluated == 23 &&
+  const plan::ResidencySolverResult off = solve_shapes(31);
+  check(off.ok && !off.exact && off.budget_exhausted && off.walks_evaluated == 31 &&
             off.evaluated_shapes.size() == 2 && off.evaluated_shapes[1].feasible &&
-            off.evaluated_shapes[1].walks_evaluated == 11 && off.evaluated_shapes[1].budget_exhausted,
+            off.evaluated_shapes[1].walks_evaluated == 15 && off.evaluated_shapes[1].budget_exhausted,
         "one walk short across shapes: shape 2 stops on its final leaf, nothing crossed the cap");
 }
 
@@ -1023,7 +1027,7 @@ void test_int_max_stage_depth_in_the_solver() {
   const std::vector<double> compute = {1.0, 1.0, 1.0, 1.0, 1.0};
   const int imax = std::numeric_limits<int>::max();
   auto solve_with = [&](int pull, int stage, bool fixed_tiers, uint64_t pinned_bytes) {
-    plan::ResidencySolverInput in;
+    test::OnePassPrompt in;
     in.manifest = &m;
     in.shape = {16, ManifestOrder::layer_by_layer, 16};
     in.budgets.device_bytes = 8 * kMiB;
@@ -1033,9 +1037,8 @@ void test_int_max_stage_depth_in_the_solver() {
     in.speeds = speeds(compute, 1.0);
     in.candidate_pull_ahead = {pull};
     in.candidate_stage_ahead = {stage};
-    in.held_granule_bytes = 2 * kMiB;
-    in.emit_hand_plan_json = false;
-    return plan::solve_prefill_residency(in);
+    in.contract.held_granule_bytes = 2 * kMiB;
+    return test::solve_one_pass(in);
   };
   const auto count_in = [](const std::vector<plan::Piece>& ps, int obj) {
     int k = 0;

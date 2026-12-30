@@ -163,7 +163,7 @@ struct RuntimeStateSnapshot {
   bool host_tiers_fixed = false;
   // A zero weight pin limit still leaves room for transfer rings, KV and session state.
   bool pageable_weights_only = false;
-  bool weight_tiers_fixed() const { return host_tiers_fixed || pageable_weights_only; }
+  // Whether the host copy of a weight is pageable; before the load has fixed the tiers, none is.
   bool pageable_weight(uint64_t key) const {
     return pageable_weights_only || (host_tiers_fixed && fixed_host_pageable_keys.count(key) != 0);
   }
@@ -209,8 +209,6 @@ struct RuntimeStateSnapshot {
   // True during initial cold load when weights reside on Tier::Disk before first materialization (zero move-in bias).
   bool weights_on_disk = false;
   KeySet fixed_host_pageable_keys;
-  // Session-permanent resident weight keys (no host copy): must remain Keep::resident across every phase.
-  KeySet session_resident_keys;
   // Resident weight keys of the previous steady decode layout (already valid in shared-pool high_zone or
   // tail_preload), used for physics-derived swap hysteresis when prompt expert heat refreshes decode residency.
   KeySet prev_decode_resident_keys;
@@ -369,18 +367,14 @@ struct DecodeLayoutAmortization {
   bool operator==(const DecodeLayoutAmortization&) const = default;
 };
 
-// Default prefill uses one pull/stage pair and may verify one deeper pair derived from
-// measured stalls. Explicit lists override the defaults. All initial shapes share max_walks.
-// The optional depth verification gets at most the number of initial walks. It must improve
-// the complete quote without increasing predicted pass time.
+// The prompt search tries one pull/stage pair, all shapes sharing max_walks, and without a walk limit may verify one
+// deeper pair derived from the winner's uncovered transfer time.  That verification gets at most the number of initial
+// walks, and must improve the complete quote without increasing predicted pass time.
 // A width quoted on the decode layout is no search: max_walks does not count its passes, max_stay_passes bounds them
 // (each costs a walk, and a manifest kept until the quote ends).
 struct PrefillSearchPolicy {
-  std::vector<int> candidate_pull_ahead;   // empty = production {1}
-  std::vector<int> candidate_stage_ahead;  // empty = production {2}
-  size_t max_walks = 0;                    // 0 = unlimited (the solver's meaning, across all batches of the call)
-  size_t max_stay_passes = 0;              // the most passes of a width quoted on the decode layout (0: any)
-  bool allow_depth_proposal = true;        // false keeps the supplied ring depths unchanged
+  size_t max_walks = 0;        // 0 = unlimited (the solver's meaning, across all batches of the call)
+  size_t max_stay_passes = 0;  // the most passes of a width quoted on the decode layout (0: any)
   bool operator==(const PrefillSearchPolicy&) const = default;
 };
 
@@ -406,7 +400,7 @@ struct PlanRequest {
   std::vector<HandPlanShape> candidate_shapes;   // optional explicit candidate shapes
   std::string model_name;
   DecodeLayoutAmortization amortization;  // decode layout's payback horizons (decode rounds)
-  PrefillSearchPolicy prefill_policy;  // automatic wide solver search domain/budgets
+  PrefillSearchPolicy prefill_policy;  // automatic wide solver search budgets
   // Threads a prefill quote computes its passes on, the caller's own among them (PrefillPricingInputs::threads; 1:
   // the caller's alone).  Every count gives the same plan to the bit.
   int quote_threads = 1;
@@ -685,8 +679,7 @@ class UnifiedPlanner {
     const interfaces::ModuleNode* tree = nullptr;
     DecodeLayoutCacheKey key;  // settled_key of its request
     uint64_t device_budget = 0;
-    KeySet session_resident;   // RuntimeStateSnapshot::session_resident_keys and fixed_host_pageable_keys it was
-    KeySet host_pageable;      // solved under
+    KeySet host_pageable;      // RuntimeStateSnapshot::fixed_host_pageable_keys it was solved under
     std::shared_ptr<const UnifiedPlan> plan;
     std::vector<int> session_objects;  // the objects of its manifest a session names
     std::vector<int> native_kv;        // of those, the exact K/V its visits read through a native indexer

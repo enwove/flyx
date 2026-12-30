@@ -150,7 +150,6 @@ class LayerBinding {
     pub_.set(moe.paged_cold_pass_readable, !all_resident_ && cold_pass_readable_ && pageable_read);
     pub_.set(moe.paged_any_cpu_compute, on_cpu);
     pub_.set(moe.paged_any_pageable_cold, any_pageable_);
-    if (ColdWorkExecutor* const dispatch = pub_.m->cpu_dispatch()) take_policy(*dispatch, moe, on_cpu);
   }
 
   // The graph captures these coefficients by value.  Keep them across prefill; a changed decode policy must invalidate
@@ -161,19 +160,6 @@ class LayerBinding {
     if (std::memcmp(&moe.paged_split, &next, sizeof(next)) == 0) return;
     moe.paged_split = next;
     pub_.splits_changed = true;
-  }
-
-  void take_policy(ColdWorkExecutor& dispatch, const MoeBlock& moe, bool on_cpu) {
-    ColdLayerMechanics mechanics = dispatch.layer_mechanics(&moe);
-    mechanics.has_mapped_pages = true;
-    mechanics.has_hybrid_pool = moe.paged_hybrid_ready && pub_.m->cpu_workers() != nullptr;
-    dispatch.bind_layer_mechanics(&moe, mechanics);
-    const ColdLayerSplit want = on_cpu ? ColdLayerSplit{ColdExpertPath::gpu_and_cpu, uint8_t(255)}
-                                       : ColdLayerSplit{ColdExpertPath::gpu_reads_ram, uint8_t(0)};
-    const ColdLayerSplit now = dispatch.layer_policy(&moe);
-    if (now.path == want.path && now.cpu_share_of_255 == want.cpu_share_of_255) return;
-    dispatch.set_layer_policy(&moe, want);
-    pub_.pointers_changed = true;
   }
 
   template <class T>

@@ -23,28 +23,11 @@
 namespace flyx::cuda {
 namespace {
 void scan_moe_dtypes(const MoeBlock& moe, bool* has_q4k, bool* has_nvfp4, bool* has_bf16) {
-  auto check_mat = [&](const ExpertMat& mat, ExpertMatPlanes planes) {
-    if (planes.blk_data) {
-      if (mat.blk.q8 && mat.blk.dtype == FLYX_DT_GGML_Q4_K) *has_q4k = true;
-    } else if (planes.q && planes.s) {
-      *has_nvfp4 = true;
-    } else if (planes.w) {
-      *has_bf16 = true;
-    }
-  };
-  if (moe.described_experts) {
-    const PagedExpertLayer& dl = *moe.described_experts;
-    auto check_p = [&](const PagedExpertProjection& p) {
-      check_mat(expert_mat_at(p.layout, p.dtype, p.activations, 1, p.rows), expert_mat_planes(p.layout));
-    };
-    check_p(dl.gate_up);
-    check_p(dl.down);
-    if (moe.separate_gate_up && dl.separate) check_p(dl.up);
-    return;
+  for (const ExpertMatFormat& w : expert_formats(moe)) {
+    if (w.planes.blk_data) *has_q4k |= w.mat.blk.q8 && w.mat.blk.dtype == FLYX_DT_GGML_Q4_K;
+    else if (w.planes.q) *has_nvfp4 = true;
+    else if (w.planes.w) *has_bf16 = true;
   }
-  check_mat(moe.gate_up, ExpertMatPlanes::of(moe.gate_up));
-  check_mat(moe.down, ExpertMatPlanes::of(moe.down));
-  if (moe.separate_gate_up) check_mat(moe.up, ExpertMatPlanes::of(moe.up));
 }
 }  // namespace
 
@@ -54,28 +37,14 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   *out = {};
   const bool has_paged_moe =
       std::any_of(m->blocks.begin(), m->blocks.end(), [](const Block& b) { return std::holds_alternative<MoeBlock>(b); });
-  // Identify non-target (drafter / MoE-beside) MLP blocks so target dense Q4_K SwiGLU models also report calibrated
-  // CPU panel rates and Gate 4 exactness even when they have no MoE layers.
-  std::vector<uint8_t> non_target_blk(m->blocks.size(), 0);
-  auto mark_non_target = [&](int bi) {
-    if (bi >= 0 && size_t(bi) < non_target_blk.size()) non_target_blk[size_t(bi)] = 1;
-  };
-  for (const auto& b : m->blocks) {
-    if (const auto* mtp = std::get_if<MtpBlock>(&b)) {
-      mark_non_target(mtp->mlp);
-    } else if (const auto* kmtp = std::get_if<KvSharedMtpBlock>(&b)) {
-      for (int l = 0; l < kmtp->layers; ++l) {
-        mark_non_target(kmtp->first_layer + 2 * l);
-        mark_non_target(kmtp->first_layer + 2 * l + 1);
-      }
-    } else if (const auto* moe = std::get_if<MoeBlock>(&b); moe && moe->mlp >= 0) {
-      mark_non_target(moe->mlp);
-    }
-  }
+  // The target's dense layers: no drafter's MLP, nor one an MoE block runs beside its experts.
+  std::vector<char> beside(m->blocks.size(), 0);
+  for (const Block& b : m->blocks)
+    if (const auto* moe = std::get_if<MoeBlock>(&b); moe && moe->mlp >= 0) beside[size_t(moe->mlp)] = 1;
   const bool exact_situ = m->opt.kernels.moe_situ == kSituExact;
   bool has_dense_q4k = false;
   for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
-    if (non_target_blk[bi]) continue;
+    if (beside[bi] || m->of_drafter(bi)) continue;
     const auto* mlp = std::get_if<MlpBlock>(&m->blocks[bi]);
     if (!mlp) continue;
     if (paged::dense_mlp_cpu_fit(*mlp)) has_dense_q4k = true;
@@ -141,7 +110,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     bool has_bf16_moe = false;
     int expert_k = 0;  // the first target MoE block's hidden size: the K of its cold experts' gate|up dots
     for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
-      if (non_target_blk[bi] || !std::holds_alternative<MoeBlock>(m->blocks[bi])) continue;
+      if (beside[bi] || m->of_drafter(bi) || !std::holds_alternative<MoeBlock>(m->blocks[bi])) continue;
       const auto& moe = std::get<MoeBlock>(m->blocks[bi]);
       if (!any_moe) expert_k = moe.hidden;
       any_moe = true;

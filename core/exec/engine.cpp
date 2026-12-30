@@ -39,6 +39,7 @@
 #include "core/exec/plans.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
+#include "core/interfaces/target_blocks.h"
 #include "core/modelfile/load_reads.h"
 #include "core/os/env.h"
 #include "core/os/log.h"
@@ -568,23 +569,7 @@ void Engine::rebuild_dense_cpu_fits() {
   const flyx_model_desc& d = model_->desc();
   if (d.n_blocks <= 0 || !d.blocks || d.n_weights <= 0 || !d.weights) return;
 
-  std::vector<uint8_t> non_target(size_t(d.n_blocks), 0);
-  auto mark = [&](int bi) {
-    if (bi >= 0 && bi < d.n_blocks) non_target[size_t(bi)] = 1;
-  };
-  for (int i = 0; i < d.n_blocks; ++i) {
-    const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP) {
-      mark(b.mtp.mlp);
-    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
-      for (int l = 0; l < b.kv_shared_mtp.layers; ++l) {
-        mark(b.kv_shared_mtp.first_layer + 2 * l);
-        mark(b.kv_shared_mtp.first_layer + 2 * l + 1);
-      }
-    } else if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) {
-      mark(b.moe.mlp);
-    }
-  }
+  const std::vector<char> beside = interfaces::blocks_beside_target_layers(d);
 
   std::vector<int32_t> run_blocks;
   if (!prefill_nodes_.empty()) {
@@ -625,7 +610,7 @@ void Engine::rebuild_dense_cpu_fits() {
       cur_phys = it->second;
       continue;
     }
-    if (blk.kind != FLYX_BLOCK_MLP || non_target[size_t(bi)]) continue;
+    if (blk.kind != FLYX_BLOCK_MLP || beside[size_t(bi)]) continue;
     int p = cur_phys;
     if (p < 0) {
       auto [it, ins] = opener_to_phys.emplace(bi, next_phys);
@@ -921,7 +906,7 @@ bool Engine::time_load_rounds(std::string* err) {
   // The rounds are timed where this prompt ends, on the drafts that follow it.  Prose, not a count: after "1, 2, 3, 4,
   // 5, 6," the drafts are digits and commas, and a sparse-MoE target routes a round of those few tokens to few experts,
   // so its wide rounds timed cheap (Inkling-2-Mini: 2 -> 3 drafts +0.7 ms timed, +1.5 ms on chat prompts).  A tokenizer
-  // that makes more than 64 tokens of it keeps its end, and the longer context below ends with it too.
+  // that makes more than 64 tokens of it keeps its end.
   std::vector<int32_t> prompt = calibration_prompt();
   std::vector<std::string> labels, given_labels;
   for (size_t i = 0; i < plans_.widths.size(); ++i) labels.push_back(round_name(i));
@@ -1463,7 +1448,7 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
       incoming->pages.device_bytes += mapped;
     } else {
       incoming->pages.ram_bytes += mapped;
-      if (layout.host_pageable.empty() || !layout.host_pageable[obj.id]) incoming->pages.pinned_bytes += mapped;
+      if (!plan::host_copy_pageable(layout, size_t(obj.id))) incoming->pages.pinned_bytes += mapped;
     }
   }
   return {};
@@ -3250,7 +3235,6 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
     }
   }
   load.hand = hand ? &*hand->placement : nullptr;
-  session_resident_keys_.clear();
   if (!load.hand) {
     if (!prefill_budgets({0, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &load.budgets, err)) return false;
   }
@@ -4020,7 +4004,6 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
     st.include_lent_in_arena = true;
     st.stage_ring_floor_bytes = plan_allocator_.stage_ring_bytes();
-    st.session_resident_keys = session_resident_keys_;
     if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
       st.held_granule_bytes = resource_vmm_cost_->granule_bytes;
     }

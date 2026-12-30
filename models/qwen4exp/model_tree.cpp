@@ -25,6 +25,7 @@ using interfaces::ObjectKind;
 using interfaces::WorkspaceItem;
 using interfaces::WorkspaceOp;
 namespace op_sizing = interfaces::op_sizing;
+using op_sizing::GenericWorkspaceDims;
 
 using common::sizing::align256;
 using common::sizing::u;
@@ -32,7 +33,7 @@ using common::sizing::u;
 // Claims description weights for the trunk, each once.
 class Reader {
  public:
-  Reader(const flyx_model_desc& d, Qwen4Trunk* t) : d_(d), t_(t), claimed_(size_t(std::max(d.n_weights, 0)), 0) {}
+  explicit Reader(const flyx_model_desc& d) : d_(d), claimed_(size_t(std::max(d.n_weights, 0)), 0) {}
 
   bool fail(const std::string& why) {
     if (err_.empty()) err_ = why;
@@ -55,8 +56,6 @@ class Reader {
     claimed_[size_t(w)] = 1;
     into->push_back(w);
     *sum += bytes(w);
-    const int act = d_.weights[w].activations;
-    if (act == FLYX_ACT_Q8 || act == FLYX_ACT_MXFP8_Q8) t_->q8_inputs = true;
     return true;
   }
   bool claim_norm(const flyx_norm& n, std::vector<int>* into, uint64_t* sum, const std::string& what) {
@@ -80,154 +79,27 @@ class Reader {
 
  private:
   const flyx_model_desc& d_;
-  Qwen4Trunk* t_;
   std::vector<uint8_t> claimed_;
   std::string err_;
 };
 
-// The model-global needs of WorkspaceOpKind::generic, as row_needs (backends/cuda/runtime/state.cpp) derives them
-// for the block kinds a Qwen4 trunk holds.  Captured by value in the tree's sizing functions.
-struct Needs {
-  op_sizing::GenericWorkspaceDims draft{};
-  int hidden = 0, streams = 1, k = 0, proj = 0, act = 0, q = 0, gdn_o = 0;
-  int n_heads = 0, head_dim = 0, qsa_n_heads = 0, qsa_head_dim = 0, gdn_nk = 0, gdn_nv = 0, gdn_dk = 0, gdn_dv = 0;
-  int ple_embed = 0, ple_input = 0, index_proj = 0, index_keep = 0;
-  int moe_experts = 0, moe_topk = 0, moe_inter = 0;
-  flyx_dtype moe_dtype = FLYX_DT_GGML_Q8_0;
-  bool q8 = false, glu = false, global_attn = false, hc = false;
-};
-
-Needs needs_of(const Qwen4Trunk& t) {
-  Needs n;
-  n.hidden = t.hidden;
-  n.streams = t.hc ? t.streams : 1;
-  n.hc = t.hc;
-  n.draft = t.draft_workspace;
-  n.q8 = t.q8_inputs || n.draft.q8_parts;
-  auto ks = [&](std::initializer_list<int> l) { n.k = std::max(n.k, std::max(l)); };
-  const int W = n.streams * t.hidden;
-  if (t.hc) {
-    n.proj = std::max({n.proj, W, t.hc_rank + t.streams});
-    n.act = std::max(n.act, t.hc_rank + t.streams);
-    ks({W, t.hc_rank});
-  }
-  for (const TrunkLayer& L : t.layers) {
-    if (L.ple >= 0) {
-      const int Z = L.ple_heads * L.ple_row_width;
-      n.ple_embed = std::max(n.ple_embed, Z);
-      n.ple_input = std::max(n.ple_input, W + 1);
-      n.proj = std::max(n.proj, W);
-      n.act = std::max(n.act, W);
-      ks({Z});
-    }
-    if (L.attention) {
-      if (L.qsa) {
-        n.index_proj = std::max(n.index_proj, (1 + L.index_heads) * L.index_dim);
-        if (L.index_group > 0) n.index_keep = std::max(n.index_keep, L.index_budget / L.index_group);
-        n.qsa_n_heads = std::max(n.qsa_n_heads, L.n_heads);
-        n.qsa_head_dim = std::max(n.qsa_head_dim, L.head_dim);
-      }
-      n.proj = std::max(n.proj, L.mixer_in);
-      n.act = std::max(n.act, L.n_heads * L.head_dim);
-      n.q = std::max(n.q, L.n_heads * L.head_dim);
-      n.n_heads = std::max(n.n_heads, L.n_heads);
-      n.head_dim = std::max(n.head_dim, L.head_dim);
-      n.global_attn = n.global_attn || L.window == 0;
-      ks({t.hidden, L.n_heads * L.head_dim});
-    } else {
-      const int vw = L.gdn_nv * L.gdn_dv;
-      n.proj = std::max(n.proj, L.mixer_in);
-      n.act = std::max(n.act, vw);
-      n.gdn_o = std::max(n.gdn_o, vw);
-      n.gdn_nk = std::max(n.gdn_nk, L.gdn_nk);
-      n.gdn_nv = std::max(n.gdn_nv, L.gdn_nv);
-      n.gdn_dk = std::max(n.gdn_dk, L.gdn_dk);
-      n.gdn_dv = std::max(n.gdn_dv, L.gdn_dv);
-      ks({t.hidden, vw});
-    }
-    if (L.moe) {
-      n.proj = std::max({n.proj, L.n_experts, 2 * L.shared_inter});
-      n.act = std::max(n.act, L.shared_inter);
-      if (L.shared_inter) ks({L.shared_inter});
-      n.moe_experts = std::max(n.moe_experts, L.n_experts);
-      n.moe_topk = std::max(n.moe_topk, L.top_k);
-      n.moe_inter = std::max(n.moe_inter, L.expert_inter);
-      n.moe_dtype = L.expert_dtype;
-      ks({t.hidden, L.expert_inter, 2 * t.hidden});
-    } else {
-      n.proj = std::max(n.proj, 2 * L.inter);
-      n.act = std::max(n.act, L.inter);
-      n.glu = true;  // unpacked gate/up: the backend's packing is its own (estimate)
-      ks({t.hidden, L.inter});
-    }
-  }
-  ks({t.hidden});  // the head
-  return n;
-}
-
-op_sizing::GenericWorkspaceDims workspace_dims(const Needs& n) {
-  auto g = n.draft;
-  g.hidden = n.hidden;
-  g.k_max = op_sizing::round_up_64(std::max(n.k, g.k_max));
-  g.proj = n.proj;
-  g.act = n.act;
-  g.q = n.q;
-  g.gdn_o = n.gdn_o;
-  g.n_heads = n.n_heads;
-  g.head_dim = n.head_dim;
-  g.qsa_n_heads = n.qsa_n_heads;
-  g.qsa_head_dim = n.qsa_head_dim;
-  g.index_proj = n.index_proj;
-  g.index_keep = n.index_keep;
-  g.gdn_nk = n.gdn_nk;
-  g.gdn_nv = n.gdn_nv;
-  g.gdn_dk = n.gdn_dk;
-  g.gdn_dv = n.gdn_dv;
-  g.q8_parts = n.q8;
-  g.need_glu = n.glu;
-  g.has_global_attn = n.global_attn;
-  g.hc_streams = n.hc ? n.streams : 0;
-  g.ple_embed = n.ple_embed;
-  g.ple_input = n.ple_input;
-  return g;
-}
-
-// The model-global generic workspace (WorkspaceOpKind::generic) of one pass of `rows`, as an estimate: scratch, PLE
-// rows, index projection, QSA selections, post_raw, MoE buffers and the three slots (backends/cuda/runtime/state.cpp:
-// carve_prefill_workspace).  Items name each piece.
-WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std::string& name) {
+// The generic workspace (WorkspaceOpKind::generic) one pass of `rows` maps, named piece by piece.  In a prefill pass
+// the experts' execution buffers overlay slots p, a and b, h apart (the backend's generic carve).  Beside the overlay
+// PLE rows share slot a, index_proj and a pass's QSA selections sit in slot a right after R * act, and hc_norm sits
+// after non-GDN slot a (overlaying GDN/attention); without the overlay those two stay in the prefix (and a round holds
+// PLE rows in the prefix, hc_norm in its HC carry and its selections in the session).
+WorkspaceOp generic_workspace(const GenericWorkspaceDims& ws, int rows, bool prefill, const std::string& name) {
   WorkspaceOp op;
   op.name = name;
-  if (rows <= 0 || n.hidden <= 0) return op;
-  const uint64_t r = u(rows);
-  auto g = workspace_dims(n);
-  g.moe_experts = n.moe_experts;
-  g.moe_topk = n.moe_topk;
-  g.moe_inter = n.moe_inter;
+  const op_sizing::GenericWorkspaceParts parts = op_sizing::generic_workspace_parts(rows, ws, prefill);
   auto add = [&](const char* what, uint64_t b) {
     if (b == 0) return;
     op.items.push_back({what, b});
     op.bytes += b;
   };
-  // The generic carve's pieces (op_sizing::generic_workspace_parts), the experts' execution buffers by this model's
-  // estimates (moe_task_room as moe_pairs_and_tasks_bytes, moe_stage_size as moe_stage_bytes): in a prefill pass they
-  // overlay slots p, a and b, h apart (the backend's generic carve).  Beside the overlay PLE rows share slot a,
-  // index_proj and a pass's QSA selections sit in slot a right after R * act, and hc_norm sits after non-GDN slot a
-  // (overlaying GDN/attention); without the overlay those two stay in the prefix (and a round holds PLE rows in the
-  // prefix, hc_norm in its HC carry and its selections in the session).
-  op_sizing::GenericWorkspaceParts parts = op_sizing::generic_workspace_parts(rows, g, prefill);
-  if (n.moe_experts > 0) {
-    const uint64_t tk = u(n.moe_topk);
-    parts.moe_exec =
-        align256(r * tk * std::max<uint64_t>(2 * u(n.moe_inter), u(n.hidden)) * sizeof(float)) +  // gate|up or down
-        align256(r * tk * u(n.moe_inter) * sizeof(float)) +                                       // activations
-        op_sizing::moe_pairs_and_tasks_bytes(rows, n.moe_topk) +
-        align256(op_sizing::moe_stage_bytes(rows, n.hidden, n.moe_topk, n.moe_inter, prefill, n.moe_dtype));
-  }
-  add(prefill ? (parts.overlay ? "GEMM scratch and adapters (op_sizing::generic_workspace_parts)"
-                               : "GEMM scratch, adapters, index projection and QSA selections "
-                                 "(op_sizing::generic_workspace_parts)")
-              : "GEMM scratch, adapters, index projection and PLE rows (op_sizing::generic_workspace_parts)",
+  add(prefill ? (parts.overlay ? "GEMM scratch and adapters"
+                               : "GEMM scratch, adapters, index projection and QSA selections")
+              : "GEMM scratch, adapters, index projection and PLE rows",
       parts.prefix);
   add("post_raw, MoE indices and weights", parts.moe_kept);
   add("h (apart from slot b beside the MoE overlay)", parts.h);
@@ -236,7 +108,7 @@ WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std:
         "in a, HC norm overlaid)",
         std::max(parts.moe_exec, parts.slots));
   } else {
-    add("MoE gate|up, activations, pairs, tasks and input stage (estimates)", parts.moe_exec);
+    add("MoE gate|up, activations, pairs, tasks and input stage", parts.moe_exec);
     add(prefill ? "slots p/a/b (PLE rows in a, HC norm in b)" : "slots p/a/b", parts.slots);
   }
   return op;
@@ -357,7 +229,9 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
   Qwen4Trunk t;
   t.hidden = d.hidden;
   t.vocab = d.vocab;
-  Reader rd(d, &t);
+  t.workspace = common::target_workspace(d);
+  t.workspace.decode_once_codes_bytes = t.workspace.decode_once_scales_bytes = 0;
+  Reader rd(d);
   if (d.n_states > 0 && d.states) t.states.assign(d.states, d.states + d.n_states);
   auto done = [&](bool ok) {
     // Every unpaged state the trunk names is the description's, of the kind its block reads: its fixed object's floor
@@ -372,14 +246,6 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
     if (!ok || !rd.ok()) {
       if (err) *err = "qwen4 trunk: " + rd.error();
       return false;
-    }
-    // A context step's workspace follows the generic carve for MTP, KV-shared MTP, and EAGLE-4 drafters.
-    for (int b = 0; b < d.n_blocks; ++b) {
-      const int k = d.blocks[b].kind;
-      if ((k == FLYX_BLOCK_MTP && drafters::mtp_weight_parts_refusal(d, b).empty()) ||
-          k == FLYX_BLOCK_KV_SHARED_MTP || k == FLYX_BLOCK_EAGLE4) {
-        t.mtp_parts = true;
-      }
     }
     t.unclaimed_weights = rd.unclaimed();
     *out = std::move(t);
@@ -634,7 +500,7 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
 
 ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* desc) {
   common::ModelTreeBuilder b;
-  const Needs needs = needs_of(t);
+  const GenericWorkspaceDims& ws = t.workspace;
   ModuleNode root = b.make_node("qwen4exp", ModuleKind::model);
   root.dims.hidden = t.hidden;
   root.dims.hc = t.hc;
@@ -644,9 +510,9 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
 
   // The embedding (no norm: no workspace of its own) and, with hyper-connections, the expand that runs in its step.
   root.children.push_back(b.make_embed(
-      t.hidden, t.vocab, t.embed_bytes, t.embed_dtype, [needs](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-        if (!needs.hc) return {{"embed", 0, {}}};
-        return {generic_workspace(needs, rows, prefill, "HC expand: generic workspace (estimate)")};
+      t.hidden, t.vocab, t.embed_bytes, t.embed_dtype, [ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
+        if (ws.hc_streams == 0) return {{"embed", 0, {}}};
+        return {generic_workspace(ws, rows, prefill, "HC expand: generic workspace")};
       }));
 
   ModuleNode seq = b.make_node("trunk", ModuleKind::sequence);
@@ -706,22 +572,23 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
   // pass's last row (prefill's arg0 = 1).  head_bytes already leaves a tied table out (the embedding holds it, the
   // head's step reads it whole: make_head) and keeps the head's own norm; its one weight block is the head object, so
   // it holds output_hc's COLLAPSE weights too (head_object_bytes).
-  const bool q8 = needs.q8;
+  const bool q8 = ws.q8_parts, fp4 = ws.f32_rows;
   const int H = t.hidden;
   root.children.push_back(b.make_head(
-      t.hidden, t.vocab, t.head_object_bytes(), t.head_tied, 0, q8, t.head_dtype,
-      [needs, q8, H](int rows, bool prefill) -> std::vector<WorkspaceOp> {
+      t.hidden, t.vocab, t.head_object_bytes(), t.head_tied, q8, t.head_dtype,
+      [ws, q8, fp4, H](int rows, bool prefill) -> std::vector<WorkspaceOp> {
         const int head_rows = prefill ? 1 : rows;
-        const uint64_t gemm = op_sizing::gemm_scratch_bytes(head_rows, H, q8);
+        const uint64_t gemm = op_sizing::gemm_scratch_bytes(head_rows, H, q8, fp4, /*need_glu=*/false, fp4);
         const uint64_t mixed = align256(u(rows) * u(H) * sizeof(float));
-        WorkspaceOp collapse = needs.hc ? generic_workspace(needs, rows, prefill, "output_hc collapse: generic workspace (estimate)")
-                                        : WorkspaceOp{"final norm", 0, {}};
+        WorkspaceOp collapse = ws.hc_streams > 0
+                                   ? generic_workspace(ws, rows, prefill, "output_hc collapse: generic workspace")
+                                   : WorkspaceOp{"final norm", 0, {}};
         return {std::move(collapse),
                 {"head (estimate)", gemm + mixed, {{"GEMM staging", gemm}, {"mixed rows", mixed}}}};
       }));
   if (desc && t.has_drafter) {
     ModuleNode dr;
-    if (drafters::paged_drafter_node(*desc, workspace_dims(needs), t.vocab, t.embed_dtype, b, &dr)) {
+    if (drafters::paged_drafter_node(*desc, ws, t.vocab, t.embed_dtype, b, &dr)) {
       for (size_t ti = 0; ti < t.taps.size(); ++ti) {
         const auto& tap = t.taps[ti];
         common::ModelTreeBuilder::add_feature_tap_input(
@@ -890,10 +757,8 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
                               align256(r_wide * u(trunk.streams) * sizeof(float));
   }
   out.estimates = {
-      "workspace: the generic carve priced from the description (row_needs mirrored; q8 from weight activations, glu "
-      "assumed for MLPs, decode-once staging and adapter rows left out)",
-      "workspace: moe_task_room as op_sizing::moe_pairs_and_tasks_bytes, moe_stage_size as op_sizing::moe_stage_bytes",
-      "workspace: attention partials as op_sizing, QSA blocks at kQsaDecodeSplits splits",
+      "workspace: the generic carve priced from the description (common::target_workspace, decode-once staging left "
+      "out)",
       "workspace: HC expand in the embedding step, output_hc collapse in the head step, PLE in its layer's step (the "
       "CUDA backend runs each in that step, regions/step_spans.h). The backend also quotes its actual carve for "
       "forced split attention, Q8 staging introduced at load and decode-once staging via prefill_workspace_minimum",
@@ -906,29 +771,17 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
     return out;
   }
 
-  const Needs needs = needs_of(trunk);
+  const GenericWorkspaceDims& ws = trunk.workspace;
   common::ManifestHooks hooks;
-  hooks.attn_workspace_ops = [needs](const common::UnfoldedVisit&, int rows, bool prefill,
-                                     const ManifestGenOptions&) -> std::vector<WorkspaceOp> {
-    return {generic_workspace(needs, rows, prefill, "layer: generic workspace (estimate)")};
+  hooks.attn_workspace_ops = [ws](const common::UnfoldedVisit&, int rows, bool prefill,
+                                  const ManifestGenOptions&) -> std::vector<WorkspaceOp> {
+    return {generic_workspace(ws, rows, prefill, "layer: generic workspace")};
   };
   hooks.ffn_workspace_ops = [](const common::UnfoldedVisit&, int, bool,
                                const ManifestGenOptions&) -> std::vector<WorkspaceOp> {
     return {};  // the FFN maps the same generic workspace as the mixer
   };
   hooks.mode_a_carry_bytes = [](const common::UnfoldedVisit&, int, bool) -> uint64_t { return 0; };
-  // An MTP layer's context runs as a node of the generic carve (CUDA classify_node_workspace: not a block drafter's
-  // context carve), so its drafter context step maps at least the layers' generic workspace; a block drafter's own
-  // context carve beside it, the larger of the two.  Without MTP parts the block drafters' scratch stands as before.
-  if (trunk.mtp_parts)
-    hooks.drafter_context_workspace_ops = [needs](const ModuleNode&, const ModuleNode& drafter,
-                                                  int rows) -> std::vector<WorkspaceOp> {
-      WorkspaceOp op = generic_workspace(needs, rows, true, "drafter context: generic workspace (estimate)");
-      if (drafter.scratch_fn)
-        for (const WorkspaceOp& own : drafter.scratch_fn(rows, true))
-          if (own.bytes > op.bytes) op = own;
-      return {std::move(op)};
-    };
   hooks.recurrent_state_label = "unused";
   // KvCache's bound sizing: every cache of kv_cap slots, whatever the request's context.
   // prefill_program runs the head before a drafter's context (the post-norm tap opens the head's step).

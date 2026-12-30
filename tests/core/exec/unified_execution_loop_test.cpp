@@ -31,6 +31,7 @@
 #include "core/plan/unified_planner.h"
 #include "tests/common/check.h"
 #include "tests/common/exec_fixtures.h"
+#include "tests/common/one_pass_prompt.h"
 
 namespace {
 
@@ -1194,7 +1195,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
   }
 }
 
-void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
+void test_m0_tight_pinned_fast_fallback() {
   // Simulates a 384K-like tight-pinned regime where fixed pinned weights + session KV leave less pinned
   // headroom than a streaming weight stage ring requires: UnifiedPlanner must prune analytically / fast-fail
   // on pinned and fall back directly to stay_home in < 20 ms without cascading narrow fallback walks.
@@ -1296,11 +1297,6 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
   req.state.host_tiers_fixed = true;
   req.state.min_shape_rows = 512;
   req.state.max_prefill_rows = 16384;
-  // Mark head + all 4 dense layers as session_resident_no_host (192 MiB total, 0 host backing).
-  req.state.session_resident_keys.insert(default_object_key(ObjectKind::head_weights, {OwnerKind::model, 0}, 0));
-  for (int l = 0; l < 4; ++l) {
-    req.state.session_resident_keys.insert(default_object_key(ObjectKind::dense_weights, {OwnerKind::layer, l}, 0));
-  }
   // Half of experts (1024 MiB) fixed pinned, half (1024 MiB) fixed pageable (256 MiB/layer pageable).
   for (int l = 0; l < 4; ++l) {
     for (int e = 8; e < 16; ++e) {
@@ -1308,7 +1304,7 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
           default_object_key(ObjectKind::expert_group, {OwnerKind::layer, l}, e));
     }
   }
-  // Device VRAM fits 1800 MiB (so 1024 MiB pageable + 192 MiB session_resident + KV fit in decode, leaving ~512 MiB
+  // Device VRAM fits 1800 MiB (so 1024 MiB pageable + 192 MiB head and dense layers + KV fit in decode, leaving ~512 MiB
   // of pinned experts on host_read); pinned budget is 1100 MiB (only 76 MiB above the 1024 MiB fixed pinned experts,
   // far below the >= 256 MiB staging ring needed to stream pageable experts!).
   req.state.budgets.device_bytes = 1800ull << 20;
@@ -1316,17 +1312,10 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
   req.state.budgets.ram_bytes = 4096ull << 20;
   req.state.decode_budgets = req.state.budgets;
 
-  // 1. Verify session_resident_keys stay Keep::resident in decode layout with 0 host backing.
-  const UnifiedPlan home = planner.solve_decode_layout(req, 16384);
-  CHECK(home.ok);
-  for (uint64_t k : req.state.session_resident_keys) {
-    CHECK(home.resident_keys.count(k) == 1);
-    CHECK(home.off_gpu_keys.count(k) == 0);
-  }
+  CHECK(planner.solve_decode_layout(req, 16384).ok);
 
-  // 2. Verify tight-pinned 16K prefill @ 384K ctx solves rapidly (< 50 ms even in debug/slow CI) while keeping
-  //    all session_resident_keys resident with zero host backing and staying strictly within pinned_bytes (via
-  //    M3 single-copy resident pageable experts + pageable KV or fast stay_home fallback).
+  // Verify tight-pinned 16K prefill @ 384K ctx solves rapidly (< 50 ms even in debug/slow CI) while staying strictly
+  // within pinned_bytes (via M3 single-copy resident pageable experts + pageable KV or fast stay_home fallback).
   const auto t0 = std::chrono::steady_clock::now();
   const UnifiedPlan pf = planner.plan(req);
   const double plan_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1334,10 +1323,6 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
   CHECK(pf.shape.order == ManifestOrder::pass_by_pass || pf.shape.order == ManifestOrder::layer_by_layer);
   CHECK(pf.shape.pass_rows <= 16384);
   CHECK(plan_ms < 50.0);
-  for (uint64_t k : req.state.session_resident_keys) {
-    CHECK(pf.resident_keys.count(k) == 1);
-  }
-  // Host pinned peak must stay within pinned_bytes (session_resident weights add 0 host pinned bytes!).
   CHECK(pf.walk_result.host_peak_bytes <= req.state.budgets.pinned_bytes);
 }
 
@@ -3409,7 +3394,7 @@ void test_r4_move_in_flips_solver_optimum() {
   add_step("L2", 0, 0, {{0, 0, 8 * MiB, Access::read}});
   add_step("L3", 2, 12 * MiB, {});
 
-  ResidencySolverInput base;
+  test::OnePassPrompt base;
   base.manifest = &m;
   base.shape.rows = 512;
   base.budgets.device_bytes = 20 * MiB;
@@ -3421,8 +3406,7 @@ void test_r4_move_in_flips_solver_optimum() {
   base.speeds.stage_bytes_per_ms = double(MiB);
   base.candidate_pull_ahead = {1};
   base.candidate_stage_ahead = {1};
-  base.emit_hand_plan_json = false;
-  base.held_granule_bytes = 2 * MiB;
+  base.contract.held_granule_bytes = 2 * MiB;
 
   auto mask_plan = [&](int mask) {
     WalkPlan wp = floor_plan(m);
@@ -3437,20 +3421,17 @@ void test_r4_move_in_flips_solver_optimum() {
     double ms = 0.0;
     uint64_t traffic = 0;
   };
-  auto oracle = [&](const ResidencySolverInput& in) {
+  auto oracle = [&](const test::OnePassPrompt& in) {
     Best best;
     for (int mask = 0; mask < 4; ++mask) {
       const WalkPlan wp = mask_plan(mask);
-      WalkOptions wo;
-      wo.held_granule_bytes = in.held_granule_bytes;
-      wo.stage_bw_bytes_per_ms = in.speeds.stage_bytes_per_ms;
-      const WalkResult wr = walk(m, wp, wo);
+      const WalkResult wr = walk(m, wp, pass_walk_options(in.contract));
       PassTiming t = price_walk_pass(m, wp, wr, in.speeds, nullptr);
       if (!wr.valid || !t.valid || !check_hand_plan_fit(wr, m, in.budgets, nullptr)) continue;
       uint64_t traffic = wr.h2d_total + wr.d2h_total + t.stage_bytes_total;
-      if (in.price_move_in) {
-        const MoveInCost mv = count_move_in(m, wp, in.move_in_source, in.must_be_resident, in.move_in_outside,
-                                            in.held_granule_bytes, in.pack_resident_weights_in_pool);
+      if (!in.move_in_source.empty()) {
+        const MoveInCost mv = count_move_in(m, wp, in.move_in_source, in.move_in_outside,
+                                            in.contract.held_granule_bytes, /*packed=*/true);
         t.total_ms += price_move_in_ms(mv, in.speeds);
         traffic += mv.h2d_pinned_bytes + mv.h2d_pageable_bytes + mv.d2h_bytes;
       }
@@ -3461,8 +3442,8 @@ void test_r4_move_in_flips_solver_optimum() {
     }
     return best;
   };
-  auto solve = [&](const ResidencySolverInput& in, ResidencySolverResult* res) {
-    *res = solve_prefill_residency(in);
+  auto solve = [&](const test::OnePassPrompt& in, ResidencySolverResult* res) {
+    *res = test::solve_one_pass(in);
     if (!res->ok || res->walk_plan.keep.size() != m.objects.size()) return -1;
     return (res->walk_plan.keep[0] == Keep::resident ? 1 : 0) | (res->walk_plan.keep[1] == Keep::resident ? 2 : 0);
   };
@@ -3475,8 +3456,7 @@ void test_r4_move_in_flips_solver_optimum() {
   CHECK(pass_only.timing.move_in.ms == 0.0 && pass_only.timing.move_in.entered_objects == 0);
 
   // B on the device (clean copy), A not: the move into A flips the optimum to B, before the comparison.
-  ResidencySolverInput b_home = base;
-  b_home.price_move_in = true;
+  test::OnePassPrompt b_home = base;
   b_home.move_in_source = {kMoveInNoDeviceCopy, kMoveInDeviceCopy};
   ResidencySolverResult flipped;
   const Best flip_best = oracle(b_home);
@@ -3488,7 +3468,7 @@ void test_r4_move_in_flips_solver_optimum() {
   // The pass winner priced from B's layout costs its pass plus A's entry (8 ms), more than keeping B.
   {
     const WalkPlan a_wp = mask_plan(1);
-    const MoveInCost a_mv = count_move_in(m, a_wp, b_home.move_in_source, {}, {}, 2 * MiB, false);
+    const MoveInCost a_mv = count_move_in(m, a_wp, b_home.move_in_source, {}, 2 * MiB, false);
     CHECK(a_mv.entered_objects == 1 && a_mv.left_objects == 1 && a_mv.h2d_pinned_bytes == 8 * MiB &&
           a_mv.leave_bytes == 8 * MiB && a_mv.d2h_bytes == 0 && !a_mv.estimated);
     CHECK(r4_near(price_move_in_ms(a_mv, base.speeds), 8.0));
@@ -3496,8 +3476,7 @@ void test_r4_move_in_flips_solver_optimum() {
   }
 
   // Nothing on the device (known empty): both enter alike, A wins again and carries its entry in total_ms.
-  ResidencySolverInput empty_src = base;
-  empty_src.price_move_in = true;
+  test::OnePassPrompt empty_src = base;
   empty_src.move_in_source = {kMoveInNoDeviceCopy, kMoveInNoDeviceCopy};
   ResidencySolverResult from_empty;
   CHECK(oracle(empty_src).mask == 1);
@@ -3507,7 +3486,7 @@ void test_r4_move_in_flips_solver_optimum() {
   CHECK(r4_near(from_empty.timing.total_ms, pass_only.timing.total_ms + from_empty.timing.move_in.ms));
 
   // Unknown source: priced as absent (the same choice and ms) but flagged, never read as resident.
-  ResidencySolverInput unknown_src = empty_src;
+  test::OnePassPrompt unknown_src = empty_src;
   unknown_src.move_in_source = {kMoveInUnknown, kMoveInUnknown};
   ResidencySolverResult from_unknown;
   CHECK(solve(unknown_src, &from_unknown) == 1);
@@ -3518,8 +3497,8 @@ void test_r4_move_in_flips_solver_optimum() {
   // estimate). Residents outside the manifest leave under every candidate and add to each alike.
   {
     const WalkPlan a_wp = mask_plan(1);
-    const MoveInCost clean = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {}, {}, 2 * MiB, false);
-    const MoveInCost single = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceOnly}, {}, {}, 2 * MiB, false);
+    const MoveInCost clean = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {}, 2 * MiB, false);
+    const MoveInCost single = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceOnly}, {}, 2 * MiB, false);
     CHECK(clean.d2h_bytes == 0 && !clean.estimated);
     CHECK(single.d2h_bytes == 8 * MiB && single.leave_bytes == 8 * MiB && single.estimated);
     MoveInCost outside;
@@ -3531,19 +3510,16 @@ void test_r4_move_in_flips_solver_optimum() {
     // Shared pre-mapped phase pool (`packed=true`): leaving weights keep their pool granules mapped for entering
     // weights to reuse, so unmap_granules is 0 and map_granules charges only net pool growth (enter > leave).
     const MoveInCost with_outside =
-        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {}, outside, 2 * MiB, /*packed=*/true);
+        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, outside, 2 * MiB, /*packed=*/true);
     CHECK(with_outside.left_objects == 2 && with_outside.leave_bytes == 12 * MiB && with_outside.d2h_bytes == 4 * MiB);
     CHECK(with_outside.map_granules == 0 && with_outside.unmap_granules == 0);  // enter 8 MiB <= leave 12 MiB
     const MoveInCost with_outside_grow =
-        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInNoDeviceCopy}, {}, outside, 2 * MiB, /*packed=*/true);
+        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInNoDeviceCopy}, outside, 2 * MiB, /*packed=*/true);
     CHECK(with_outside_grow.map_granules == 2 && with_outside_grow.unmap_granules == 0);  // net growth 8 - 4 = 4 MiB
     // Unpacked per-object VMM (`packed=false`): each entering and leaving object rounds up on its own.
     const MoveInCost with_outside_unpacked =
-        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {}, outside, 2 * MiB, /*packed=*/false);
+        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, outside, 2 * MiB, /*packed=*/false);
     CHECK(with_outside_unpacked.map_granules == 4 && with_outside_unpacked.unmap_granules == 6);
-    // Session-permanent objects never move.
-    const MoveInCost pinned_a = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {1, 0}, {}, 2 * MiB, false);
-    CHECK(pinned_a.entered_objects == 0 && pinned_a.left_objects == 1);
   }
 
   // A single-copy retiree is saved to its own host tier: a pageable one (named by host_pageable or by host_tier alone)
@@ -3551,18 +3527,18 @@ void test_r4_move_in_flips_solver_optimum() {
   {
     const WalkPlan a_wp = mask_plan(1);
     const std::vector<uint8_t> src = {kMoveInNoDeviceCopy, kMoveInDeviceOnly};
-    const MoveInCost to_pinned = count_move_in(m, a_wp, src, {}, {}, 2 * MiB, false);
+    const MoveInCost to_pinned = count_move_in(m, a_wp, src, {}, 2 * MiB, false);
     CHECK(to_pinned.d2h_bytes == 8 * MiB && to_pinned.d2h_pageable_bytes == 0 && to_pinned.estimated);
     WalkPlan by_flag = a_wp;
     by_flag.host_pageable.assign(m.objects.size(), 0);
     by_flag.host_pageable[1] = 1;
-    const MoveInCost flag_pg = count_move_in(m, by_flag, src, {}, {}, 2 * MiB, false);
+    const MoveInCost flag_pg = count_move_in(m, by_flag, src, {}, 2 * MiB, false);
     CHECK(flag_pg.d2h_bytes == 0 && flag_pg.d2h_pageable_bytes == 8 * MiB && flag_pg.estimated);
     WalkPlan by_tier = a_wp;
     by_tier.host_pageable.clear();
     by_tier.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
     by_tier.host_tier[1] = int8_t(FLYX_RES_HOST_PAGEABLE);
-    const MoveInCost tier_pg = count_move_in(m, by_tier, src, {}, {}, 2 * MiB, false);
+    const MoveInCost tier_pg = count_move_in(m, by_tier, src, {}, 2 * MiB, false);
     CHECK(tier_pg.d2h_bytes == 0 && tier_pg.d2h_pageable_bytes == 8 * MiB && tier_pg.h2d_pinned_bytes == 8 * MiB);
     // A enters pinned (8 MiB at 1 MiB/ms) beside B's exit: pinned D2H at 1 MiB/ms is 8 ms, full duplex; pageable at the
     // 0.5 MiB/ms copy is 16 ms, the bounce alone.
@@ -3586,8 +3562,8 @@ void test_r4_move_in_flips_solver_optimum() {
     hs.host_pin_alloc_bytes_per_ms = sp.host_pin_alloc_bytes_per_ms;
     CHECK(price_move_in_ms(ring, hs) == price_move_in_ms(ring, sp));
 
-    // The solver's one-walk evaluation charges each candidate its own stage ring (WalkResult::stage_ring_bytes).
-    ResidencySolverInput rated = empty_src;
+    // The solve charges each candidate its own stage ring (WalkResult::stage_ring_bytes).
+    test::OnePassPrompt rated = empty_src;
     rated.speeds.host_pin_alloc_bytes_per_ms = 2.0 * double(MiB);
     ResidencySolverResult with_ring;
     CHECK(solve(rated, &with_ring) >= 0);
@@ -5235,7 +5211,7 @@ int main() {
   test_physics_ranker_and_online_compute_convergence();
   test_stay_home_minimal_trim_and_post_router_overlap();
   test_per_expert_obj_heat_ranking_and_online_adaptation();
-  test_m0_tight_pinned_fast_fallback_and_session_resident_no_host();
+  test_m0_tight_pinned_fast_fallback();
   test_m3_single_copy_3tier_decode_and_1m_hybrid_kv();
   test_p1_single_probe_audit();
   test_backend_facts_read_one_way();

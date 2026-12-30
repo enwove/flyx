@@ -44,7 +44,7 @@ uint64_t pinned_weight_bytes(const ResourceManifest& m, const WalkPlan& wp) {
   for (const auto& o : m.objects) {
     if (!is_weight_object_kind(o.kind) || !o.bytes) continue;
     const size_t id = size_t(o.id);
-    if (id < wp.host_pageable.size() && wp.host_pageable[id]) continue;
+    if (host_copy_pageable(wp, id)) continue;
     const bool pinned_host =
         wp.keep[id] != Keep::resident ||
         (id < wp.ownership.size() && wp.ownership[id] == OwnershipPolicy::keep_host_for_streaming);

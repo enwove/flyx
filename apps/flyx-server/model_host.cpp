@@ -37,37 +37,6 @@ std::string naming(const std::string& model, const std::string& why) {
   return why.find(model) != std::string::npos ? why : model + ": " + why;
 }
 
-ojson want_json(const ModelHost::Want& w) {
-  return {{"model", w.model},
-          {"drafters", w.drafters},
-          {"ctx", w.eo.ctx_given ? (w.eo.ctx_max ? ojson("max") : ojson(w.eo.max_ctx)) : ojson(nullptr)},
-          {"drafter", w.eo.drafter},
-          {"speculative", w.eo.speculative},
-          {"prefer", w.eo.prefer_quality ? "quality" : "context"},
-          {"auto", plan::auto_level_name(w.eo.auto_level)},
-          {"kv", w.eo.kv == FLYX_KV_FP8 ? ojson("fp8")
-                 : w.eo.kv == FLYX_KV_NVFP4 ? ojson("nvfp4")
-                 : w.eo.kv == FLYX_KV_16 ? ojson("16")
-                 : ojson(nullptr)},
-          {"kv_ram", w.eo.kv_ram < 0 ? ojson("auto") : ojson(double(w.eo.kv_ram) / 1e9)},
-          {"kv_gpu", w.eo.kv_gpu < 0 ? ojson("auto") : ojson(w.eo.kv_gpu)},
-          {"vram_reserve", w.eo.vram_reserve < 0 ? ojson("auto") : ojson(double(w.eo.vram_reserve) / 1e9)},
-          {"ram_reserve", w.eo.ram_reserve < 0 ? ojson("auto") : ojson(double(w.eo.ram_reserve) / 1e9)},
-          {"width", w.eo.width < 0 ? ojson(nullptr) : ojson(w.eo.width)},
-          {"draft_trees", w.eo.draft_trees_given ? ojson(w.eo.draft_trees) : ojson(nullptr)},  // null: the drafter's default
-          {"lookup", w.eo.lookup},
-          {"draft_head", str_or_null(w.draft_head)},
-          {"draft_weights", str_or_null(w.draft_weights)},
-          {"mmproj", str_or_null(w.eo.mmproj_file)},
-          {"lora", str_or_null(w.eo.lora_file)},
-          {"shards", w.eo.shards},
-          {"vision", w.eo.vision},
-          {"vision_device", w.eo.vision_device.empty() ? ojson("disk") : ojson(w.eo.vision_device)},
-          {"vision_quant", w.eo.vision_quant.empty() ? ojson("q8") : ojson(w.eo.vision_quant)},
-          {"vision_max_tokens", w.eo.vision_max_tokens > 0 ? ojson(w.eo.vision_max_tokens) : ojson(nullptr)},
-          {"name", w.name}};
-}
-
 std::mutex& settings_mutex() {
   static std::mutex mu;
   return mu;
@@ -333,6 +302,37 @@ bool read_whole_file(const std::string& path, std::string* text) {
                                  text);
   std::fclose(f);
   return whole;
+}
+
+ojson want_json(const ModelHost::Want& w) {
+  return {{"model", w.model},
+          {"drafters", w.drafters},
+          {"ctx", w.eo.ctx_given ? (w.eo.ctx_max ? ojson("max") : ojson(w.eo.max_ctx)) : ojson(nullptr)},
+          {"drafter", w.eo.drafter},
+          {"speculative", w.eo.speculative},
+          {"prefer", w.eo.prefer_quality ? "quality" : "context"},
+          {"auto", plan::auto_level_name(w.eo.auto_level)},
+          {"kv", w.eo.kv == FLYX_KV_FP8 ? ojson("fp8")
+                 : w.eo.kv == FLYX_KV_NVFP4 ? ojson("nvfp4")
+                 : w.eo.kv == FLYX_KV_16 ? ojson("16")
+                 : ojson("auto")},
+          {"kv_ram", w.eo.kv_ram < 0 ? ojson("auto") : ojson(double(w.eo.kv_ram) / 1e9)},
+          {"kv_gpu", w.eo.kv_gpu < 0 ? ojson("auto") : ojson(w.eo.kv_gpu)},
+          {"vram_reserve", w.eo.vram_reserve < 0 ? ojson("auto") : ojson(double(w.eo.vram_reserve) / 1e9)},
+          {"ram_reserve", w.eo.ram_reserve < 0 ? ojson("auto") : ojson(double(w.eo.ram_reserve) / 1e9)},
+          {"width", w.eo.width < 0 ? ojson(nullptr) : ojson(w.eo.width)},
+          {"draft_trees", w.eo.draft_trees_given ? ojson(w.eo.draft_trees) : ojson(nullptr)},  // null: the drafter's default
+          {"lookup", w.eo.lookup_given ? ojson(w.eo.lookup) : ojson(nullptr)},  // null: the server's own
+          {"draft_head", str_or_null(w.draft_head)},
+          {"draft_weights", str_or_null(w.draft_weights)},
+          {"mmproj", str_or_null(w.eo.mmproj_file)},
+          {"lora", str_or_null(w.eo.lora_file)},
+          {"shards", w.eo.shards},
+          {"vision", w.eo.vision},
+          {"vision_device", w.eo.vision_device.empty() ? ojson("disk") : ojson(w.eo.vision_device)},
+          {"vision_quant", w.eo.vision_quant.empty() ? ojson("q8") : ojson(w.eo.vision_quant)},
+          {"vision_max_tokens", w.eo.vision_max_tokens > 0 ? ojson(w.eo.vision_max_tokens) : ojson(nullptr)},
+          {"name", w.name}};
 }
 
 bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* w, std::string* err) {
