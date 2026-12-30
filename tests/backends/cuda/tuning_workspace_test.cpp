@@ -9,6 +9,7 @@
 #include "backends/cuda/variants/flash_gqa_split.h"
 #include "backends/cuda/variants/gdn_tuning.h"
 #include "backends/cuda/variants/prefill_shapes.h"
+#include "flyx/gemm_tables.inc"
 
 namespace {
 

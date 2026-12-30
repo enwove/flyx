@@ -9,6 +9,7 @@ import glob
 import importlib.util
 import io
 import os
+from pathlib import Path
 import re
 import sys
 import tempfile
@@ -47,25 +48,29 @@ inherit = "a"
 """
 
 
+def read_headers(directory):
+    return "\n".join(p.read_text(encoding="utf-8") for p in sorted(Path(directory).glob("*.inc")))
+
+
 def generate(tables, archs=None, extra=""):
-    """The generated header for these tables (name -> TOML text), or the generator's refusal; archs: the build's
+    """The generated headers for these tables (name -> TOML text), or the generator's refusal; archs: the build's
     (--archs, FLYX_CUDA_ARCHS); extra: TOML text after candidates.toml's."""
     with tempfile.TemporaryDirectory() as d:
         paths = []
         for name, text in tables.items():
             paths.append(os.path.join(d, name + ".toml"))
             open(paths[-1], "w", encoding="utf-8").write(text)
-        out, candidates = os.path.join(d, "gemm_tables.inc"), CANDIDATES
+        candidates = CANDIDATES
         if extra:
             candidates = os.path.join(d, "candidates.toml")
             with open(CANDIDATES, encoding="utf-8") as f, open(candidates, "w", encoding="utf-8") as g:
                 g.write(f.read() + extra)
         try:
             with contextlib.redirect_stderr(io.StringIO()):
-                gen.main(["--candidates", candidates, "--out", out] + (["--archs", archs] if archs else []) + paths)
+                gen.main(["--candidates", candidates, "--out-dir", d] + (["--archs", archs] if archs else []) + paths)
         except SystemExit as e:
             return None, str(e)
-        return open(out, encoding="utf-8").read(), None
+        return read_headers(d), None
 
 
 def entries(text, array):
@@ -168,6 +173,24 @@ rows = [9, 12]
 max_warps = 8
 min_blocks = 2
 """
+# A change in one family must not force unrelated CUDA objects to recompile.
+with tempfile.TemporaryDirectory() as d:
+    table = Path(d) / "a.toml"
+    mtimes = {}
+    rules = OWN + GDN_RULE + ATTENTION_ROWS
+    for content, changed in ((OWN, None), (OWN + GDN_RULE, "gdn_tables.inc"),
+                             (rules, "attention_rows_tables.inc"),
+                             (rules.replace("GPU A", "GPU X"), "gemm_tables.inc")):
+        table.write_text(content, encoding="utf-8")
+        gen.main(["--candidates", CANDIDATES, "--out-dir", d, str(table)])
+        headers = list(Path(d).glob("*.inc"))
+        if changed:
+            check({p.name for p in headers if p.stat().st_mtime_ns != mtimes.get(p)} == {changed},
+                  f"only {changed} is rewritten")
+        for p in headers:
+            os.utime(p, (946684800, 946684800))  # 2000-01-01, including on low-resolution filesystems.
+            mtimes[p] = p.stat().st_mtime_ns
+
 text, err = generate({"a": OWN + ATTENTION_ROWS, "b": INHERITS})
 check(text and entries(text, "kAttentionRows") == ["{0, 1, 4, 8, 1, 2, 8, 1, 1, 0}",
                                                    "{0, 5, 6, 6, 2, 2, 6, 1, 1, 0}",
@@ -962,7 +985,7 @@ with tempfile.TemporaryDirectory() as d:
     open(path, "w", encoding="utf-8").write(one_part)
     try:
         with contextlib.redirect_stderr(io.StringIO()):
-            gen.main(["--candidates", path, "--out", os.path.join(d, "out.inc")])
+            gen.main(["--candidates", path, "--out-dir", d])
         err = None
     except SystemExit as e:
         err = str(e)
@@ -1022,7 +1045,7 @@ def candidates_refusal(extra):
         open(path, "w", encoding="utf-8").write(text)
         try:
             with contextlib.redirect_stderr(io.StringIO()):
-                gen.main(["--candidates", path, "--out", os.path.join(d, "out.inc")])
+                gen.main(["--candidates", path, "--out-dir", d])
         except SystemExit as e:
             return str(e)
     return None
@@ -1373,7 +1396,7 @@ def defaults_refused(edit):
         open(path, "w", encoding="utf-8").write(text)
         try:
             with contextlib.redirect_stderr(io.StringIO()):
-                gen.main(["--candidates", path, "--out", os.path.join(d, "out.inc")])
+                gen.main(["--candidates", path, "--out-dir", d])
         except SystemExit as e:
             return str(e)
     return None
@@ -1423,7 +1446,7 @@ with tempfile.TemporaryDirectory() as d:
     open(path, "w", encoding="utf-8").write(no_original)
     try:
         with contextlib.redirect_stderr(io.StringIO()):
-            gen.main(["--candidates", path, "--out", os.path.join(d, "out.inc")])
+            gen.main(["--candidates", path, "--out-dir", d])
         err = None
     except SystemExit as e:
         err = str(e)
@@ -1735,11 +1758,10 @@ check(err is not None and "already named" in err, "refused: two tables of one de
 # picks it (kSkus, in the generator's order of the paths) and no other table.
 committed = sorted(glob.glob(os.path.join(ROOT, "backends/cuda/variants/*/tables/*.toml")))
 with tempfile.TemporaryDirectory() as d:
-    out = os.path.join(d, "gemm_tables.inc")
     try:
         with contextlib.redirect_stderr(io.StringIO()):
-            gen.main(["--candidates", CANDIDATES, "--out", out] + committed)
-        text, err = open(out, encoding="utf-8").read(), None
+            gen.main(["--candidates", CANDIDATES, "--out-dir", d] + committed)
+        text, err = read_headers(d), None
     except SystemExit as e:
         text, err = None, str(e)
 check(text is not None, f"the {len(committed)} committed tables generate", err)

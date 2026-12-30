@@ -2,6 +2,7 @@
 // What a round of each kind costs at a context, learned from the rounds the sessions read.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <mutex>
 #include <vector>
@@ -11,19 +12,20 @@
 namespace flyx {
 
 // The costs the speculation controller chooses by, one engine's, its sessions' rounds teaching them (any thread).
-// The load's timings start them (spec::time_rounds at a short context; some drafters' rounds again at a longer one),
-// but a round's cost moves with the context: the K/V its attention reads, past the GPU's part over the bus, past
-// auto's switch through a 2-bit copy, and more of it the more rows a round verifies.  So round i costs, at a context
-// of c tokens,
-//   cost(i, c) = a_i + b_i * x,  x = max(0, c - at) / 1000,
-// the line that fits the rounds of it the sessions read (observe(): a session reading alone, Generation::round says
-// when its clock tells a round's cost), each observation weighing kKeep times less for every later one of the same
-// round, held to the load's line by two priors: its cost at `at` counting as kPriorRounds rounds there, its cost per
-// token (the load's, 0 where none was timed) as kSlopeRounds rounds' worth of slope; its slope no less than 0 and its
-// cost at `at` no less than kFloor times the load's.  An observation is first clipped to within kClip times what the
-// round is priced at, so a stall now and then (another program, a busy host) moves it little while a real change
-// still moves it all the way in a few rounds.  A wider round of a drafter's chain is priced at no less than the next
-// narrower one (reset's `narrower`; an adaptive round that stops early teaches the narrower one only), and a tree at no
+// The load estimates them at a short context. As the context grows, attention reads more K/V, past the GPU's
+// part over the bus, past auto's switch through a 2-bit copy, and more of it the more rows a round verifies.
+// For each kind of round fit a + b*x to the times a session reads alone (Generation::round), with
+// x = max(0, context - at) / 1000. The load's cost at `at` counts as kPriorRounds readings there,
+// the prior slope as kSlopeRounds readings of the slope.
+// A reading is clipped to within kClip times the current price so a stall moves it little.
+//
+// Apply the fit only through the longest recent context of this round. Beyond it, carry forward any growth
+// measured by the previous layout up to its own reach. The price stays flat beyond both ranges. Each reading
+// discounts the current fit's reach and older readings by kKeep. The prior stays fixed between layout changes
+// so the price gap between widths does not drift when one runs more often than the other.
+//
+// A wider round of a drafter's chain is priced at no less than the next narrower one (reset's `narrower`;
+// an adaptive round that stops early teaches the narrower one only), and a tree at no
 // less than its drafter's widest chain no wider than its trunk: more rows, and its tree drafted beside them (the
 // chain's rounds, read far more often, say first how the context grows its cost).
 // Where the narrower round's price fell below its load's line (the start overestimated this machine: a prior seeded
@@ -32,12 +34,10 @@ namespace flyx {
 // round no session had read at its load's cost (a chain read at 1 draft only, its wider rounds priced 4.8 ms a draft
 // dearer each by a prior where they cost 1, and never chosen to be read).  Where the narrower round grew dearer than
 // its load's line (past the GPU's part of the K/V), the wider one costs at least that much more again: never cheaper
-// than the narrower at a long context.  A round no session has read at a long context is priced by its (scaled) load's
-// line: low, so the controller chooses it there, and its cost is then seen (learned() false until it is).
-// A layout change (layout_changed(): the weights moved, a mid-decode publish) forgets what the rounds read, each
-// round's cost per token they measured kept as its line's slope in the load's: the rounds' cost at a short context is
-// read again from the load's, while at a long one a round stays as dear as the clock last found it (a tree read at
-// 60 ms at 12K tokens does not fall back to the 33 ms the load timed at 64, chosen and paid for again until read).
+// than the narrower at a long context. A round no session has read is priced by its (scaled) prior.
+// A layout change restores the load's short-context cost but keeps measured growth within the range it came
+// from. A tree read at 60 ms at 12K tokens should not fall back to the 33 ms the load timed at 64 and be
+// chosen and paid for again until read.
 // A round the load did not time (no cost, or none finite) is priced at the cheapest the load timed until it is read,
 // and takes its first reading for the load's.
 // The adaptive stoppers (ConfidenceStopper) take these costs at the context their rounds run at
@@ -46,11 +46,9 @@ class RoundCosts final : public RoundCostModel {
  public:
   static constexpr double kKeep = 0.98, kPriorRounds = 8.0, kSlopeRounds = 2.0, kClip = 2.0, kFloor = 0.5;
 
-  // The load's timings: base_ms[i] at a context of `at` tokens, per_token[i] ms more for each token past it (null:
-  // none); narrower[i] the round of the same drafter's chain one width narrower, for a tree the drafter's widest chain
-  // no wider than its trunk (-1, or null: none).  What was learned is forgotten.
-  void reset(const std::vector<double>& base_ms, const std::vector<double>* per_token, int at,
-             const std::vector<int>* narrower = nullptr);
+  // Start from base_ms[i] at a context of `at` tokens. narrower[i] is the same drafter's next narrower
+  // chain, or for a tree its widest chain no wider than the trunk (-1, or null: none).
+  void reset(const std::vector<double>& base_ms, int at, const std::vector<int>* narrower = nullptr);
   size_t size() const;
   double cost(size_t round, int context) const override;
   // Whether a round has been read (its observations weigh at least one round's).
@@ -59,13 +57,13 @@ class RoundCosts final : public RoundCostModel {
   void observe(size_t round, int context, double ms);
   // A mid-decode layout change (an expert rebalance, a decode bucket's publish) moved what every round costs: the
   // observations are forgotten (learned() false: the controller reads the rounds again, a stale sample locks out no
-  // width), each round keeping the cost per token they measured (the fit's slope, ms per 1000 tokens) as its load's,
-  // a prior one reading at a long context outweighs.  Its cost at `at`, its narrower round and `at` stay the load's.
+  // width). Keep the measured growth unless a shorter fit still owes most of its slope to the prior.
   void layout_changed();
 
  private:
   struct Line {
-    double a0 = 0, b0 = 0;                          // the load's: ms at `at`, ms per 1000 tokens past it
+    double a0 = 0, b0 = 0;                          // prior: ms at `at`, ms per 1000 tokens past it
+    double prior_reach = 0, reach = 0;              // farthest recent x in the previous and current layouts
     int narrower = -1;                              // reset()'s
     double s1 = 0, sx = 0, sxx = 0, sy = 0, sxy = 0;  // the observations' sums, each kept kKeep a later one
   };
@@ -76,11 +74,9 @@ class RoundCosts final : public RoundCostModel {
     double a = 0, b = 0;
   };
   static Fitted fit_line(const Line& l, double scale = 1.0);
-  static double fit(const Line& l, double x, double scale = 1.0) {
-    const Fitted f = fit_line(l, scale);
-    return f.a + f.b * x;
-  }
-  static double prior(const Line& l, double x) { return l.a0 + l.b0 * x; }  // the load's line at x
+  static double prior_growth(const Line& l, double x) { return l.b0 * std::min(x, l.prior_reach); }
+  static double prior(const Line& l, double x) { return l.a0 + prior_growth(l, x); }
+  static double fit(const Line& l, double x, double scale = 1.0);
   double priced(size_t round, double x) const;  // fit(), no lower than the narrower round's (mu_ held)
 
   mutable std::mutex mu_;
