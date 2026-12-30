@@ -10,9 +10,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(_M_X64) || defined(__x86_64__)
-#include <immintrin.h>
-#endif
+#include "backends/cuda/runtime/spin.h"
 
 namespace flyx::cuda {
 // One caller submits contiguous, disjoint row ranges and computes the first range itself.
@@ -71,11 +69,7 @@ class RowPool {
     if (spin_) {
       for (int i = 0; i < 512; ++i) {
         if (value.load(std::memory_order_relaxed) != seen) return;
-#if defined(_M_X64) || defined(__x86_64__)
-        _mm_pause();
-#else
-        std::this_thread::yield();
-#endif
+        relax();
       }
     }
     value.wait(seen, std::memory_order_relaxed);

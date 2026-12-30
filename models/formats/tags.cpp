@@ -76,7 +76,7 @@ void TaggedParser::run(std::vector<OutputEvent>* ev, bool final) {
         call_nl_ = std::move(nl_);
         nl_.clear();
         buf_.erase(0, k + kCallStart.size());
-        call_stream_ = open_call_stream(syntax_.calls, tools_);
+        call_stream_ = open_call_stream(*syntax_.calls, tools_);
         call_raw_.clear();
         mode_ = kCall;
         continue;

@@ -1352,7 +1352,7 @@ std::string placement_refusal(const Json& rules, const plan::UnifiedPlan& p, boo
 // every layout's rounds leave experts off the device, and every set's layers (MXFP4 experts, or the F32 sets' as rows
 // of bf16, which rounds read through the layer's group tables) take the decode expert cache: its rounds copy the cold
 // experts they route to over resident ones, and give the same bits, and so do the same placements with the cache off
-// (expert_cache_mb=0), whose rounds copy none.
+// (expert_cache=0), whose rounds copy none.
 void test_offload(const FileSet& set) {
   const Json host = {{"kind", "expert_group"}, {"keep", "host_read"}};
   const Json streamed = {{"kind", "expert_group"}, {"keep", "streamed"}};
@@ -1372,7 +1372,7 @@ void test_offload(const FileSet& set) {
       {"paged from pageable memory", "pinned_host_mb=0", Json::array({pageable})},
       {"mapped, an expert an object, a few in rounds (the decode expert cache)", "expert_path=mapped",
        Json::array({host}), 1, true},
-      {"mapped, an expert an object, a few in rounds, the cache off", "expert_path=mapped,expert_cache_mb=0",
+      {"mapped, an expert an object, a few in rounds, the cache off", "expert_path=mapped,expert_cache=0",
        Json::array({host}), 1, true},
   };
   const int few = set.flavour == "nano" ? 6 : 8;  // of 16 and 24 experts, 4 and 6 of them a token's
@@ -1459,7 +1459,7 @@ void test_offload(const FileSet& set) {
           flyx_expert_cache_stats cache{};
           require(e->api()->expert_cache_stats && e->api()->expert_cache_stats(e->bmodel(), &cache) == 0,
                   "expert_cache_stats");
-          const bool on = r.options.find("expert_cache_mb=0") == std::string::npos;
+          const bool on = r.options.find("expert_cache=0") == std::string::npos;
           std::printf("%s: %u layers take the decode expert cache; it found %llu experts and copied %llu\n",
                       what.c_str(), named, static_cast<unsigned long long>(cache.hits),
                       static_cast<unsigned long long>(cache.fills));

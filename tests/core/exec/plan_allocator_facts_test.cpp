@@ -553,14 +553,12 @@ void test_single_snapshot_producer() {
     RuntimeStateSnapshot st;
     st.budgets.device_bytes = 123;
     st.active_phase = 7;  // an engine-side guess never survives
-    st.session_resident_keys = {42};
     return st;
   };
   WorkBatch work;
   work.is_decode_round = true;
   const RuntimeStateSnapshot st = snapshot_runtime_state(ctx, work);
   CHECK(st.budgets.device_bytes == 123);
-  CHECK(st.session_resident_keys.count(42) == 1);
   CHECK(st.active_phase == 1);
   CHECK(st.active_layout_hash == 0x77);
   CHECK(st.active_weights.get() == f.alloc.active_weights().get());
@@ -1785,7 +1783,8 @@ void test_multi_session_batched_decode_fast_path() {
 
 // Experts that changed places while rounds ran (flyx_backend_api::expert_cache_moves): the bound facts name what the
 // device holds, move by move, the next layout keeps each expert at the pool bytes it came to, and the bound plan stays
-// active.  Nothing is learnt before a decode layout was bound or under a prompt's; once the allocator forgot what it
+// active.  The host tiers a session fixed go with the host places: an expert takes the one it replaced's, or none.
+// Nothing is learnt before a decode layout was bound or under a prompt's; once the allocator forgot what it
 // bound, the decode residents the next solve keeps are still renamed.
 void test_exchange_residents() {
   Fixture f;
@@ -1795,6 +1794,8 @@ void test_exchange_residents() {
   const flyx_expert_move first{e[0], e[3]};
   CHECK(!f.alloc.exchange_residents(&first, 1));  // nothing bound yet
 
+  f.alloc.seed_session_keys({e[1], e[3]}, {});
+  f.alloc.seed_host_pageable_keys({e[2]}, /*single_copy_experts=*/true);  // (0 is on the device alone)
   const UnifiedPlan d = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0xE1);
   AllocateRequest other = f.req(&d);
   other.work.session_id = 9;
@@ -1803,6 +1804,7 @@ void test_exchange_residents() {
   const uint64_t at0 = f.mock.bound.at(e[0]).pool_offset, at1 = f.mock.bound.at(e[1]).pool_offset;
   CHECK(at0 != at1 && at0 != FLYX_RES_FIXED_VA && at1 != FLYX_RES_FIXED_VA);
   const uint64_t epoch = f.alloc.epoch(), hash = f.alloc.last_decode_resident_hash();
+  CHECK(f.alloc.session_pinned_keys() == (KeySet{e[1], e[3]}) && f.alloc.host_pageable_keys() == KeySet{e[2]});
   CHECK(!f.alloc.exchange_residents(nullptr, 0) && f.alloc.epoch() == epoch);
 
   // Expert 3 takes 0's place, 0 comes back in 1's, 2 takes 3's: the slots hold 2 and 0.
@@ -1811,6 +1813,8 @@ void test_exchange_residents() {
   CHECK(f.alloc.epoch() != epoch && f.alloc.last_decode_resident_hash() != hash);
   const KeySet& residents = f.alloc.last_decode_resident_keys();
   CHECK(residents.count(e[2]) && residents.count(e[0]) && !residents.count(e[1]) && !residents.count(e[3]));
+  CHECK(f.alloc.session_pinned_keys() == (KeySet{e[0], e[1]}));
+  CHECK(f.alloc.host_pageable_keys() == KeySet{e[3]});  // (2 is on the device alone, in the slot 0 had)
   RuntimeStateSnapshot st;
   f.alloc.fill_snapshot(&st);
   CHECK(st.prev_decode_resident_keys == residents);

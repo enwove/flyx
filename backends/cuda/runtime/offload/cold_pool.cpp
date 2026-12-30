@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "backends/cuda/runtime/spin.h"
+
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -23,19 +25,9 @@
 #elif defined(__linux__)
 #include <sched.h>
 #endif
-#if defined(_M_X64) || defined(__x86_64__)
-#include <immintrin.h>
-#endif
 
 namespace flyx::cuda {
 namespace {
-void relax() {
-#if defined(_M_X64) || defined(__x86_64__)
-  _mm_pause();
-#else
-  std::this_thread::yield();
-#endif
-}
 
 #if defined(__linux__)
 std::string first_line(const std::string& path) {

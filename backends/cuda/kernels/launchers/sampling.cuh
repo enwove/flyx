@@ -20,14 +20,13 @@ enum class ChooseBy : uint8_t { either, greedy, sampled };
 // Token choice per row as defined in ops/sampling/sampling.h, with the parameters in G
 // (greedy when G->temperature <= 0).  Row r's token goes to position
 // P->position + base_add + r.  When G->mask, row 0 chooses among the tokens set
-// in mask (ceil(V / 32) words).  cz/ci: scratch of rows * V floats / ints.  screened: the head's screen
-// (head_screen_pick with HeadPick::G) wrote out where G screens (screens(G)), which is left as it is.  dependent
-// (KernelOptions::pdl): each kernel a programmatic dependent of the one before it (launch_dependent_if), so a kernel
-// that returns at once costs its wait on the one before, not a launch; the same bits.
+// in mask (ceil(V / 32) words).  cz/ci: scratch of rows * V floats / ints.  dependent (KernelOptions::pdl): each
+// kernel a programmatic dependent of the one before it (launch_dependent_if), so a kernel that returns at once costs
+// its wait on the one before, not a launch; the same bits.
 void choose_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, float* scratch, int* iscratch, int* out, cudaStream_t st,
                  const TreeRows* tree = nullptr, int tree_from = 0, ChooseBy by = ChooseBy::either,
-                 bool screened = false, bool dependent = false);
+                 bool dependent = false);
 // Sampling-only half of choose_rows (no-op when G->temperature <= 0; used by DSpark's full-vocab fallback path).
 void sample_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st,
@@ -120,16 +119,15 @@ struct DevStopState {
   int32_t decision;
   int32_t verify_bucket;
 };
-// h[j]: verify branch j's conditional (0: none).  tail[j]: the same branch's second part where the round's target pass
-// runs in two parts (adaptive_graph.cpp: around a PLE block whose rows are read between them), set with h[j].
+// An adaptive round's conditionals (0: none): verify[j] verifies checkpoint j, draft[j] drafts on to it.  The round's
+// first decision writes them all: a handle with a default has the driver set it between two launches, which holds the
+// next round back (some 60 us on Windows).
 struct StopCondHandles {
-  unsigned long long h[FLYX_MAX_STOP_BUCKETS];
-  unsigned long long tail[FLYX_MAX_STOP_BUCKETS];
+  unsigned long long verify[FLYX_MAX_STOP_BUCKETS], draft[FLYX_MAX_STOP_BUCKETS];
 };
 void stop_decide_step(const float* prob, const float* margin, const flyx_stop_policy* pol, DevStopState* state,
-                      int bucket, int cur_w, unsigned long long h_next_draft, StopCondHandles h_ver,
-                      bool earlier_prefix, cudaStream_t st);
+                      int bucket, int cur_w, StopCondHandles h, bool earlier_prefix, cudaStream_t st);
 void stop_decide_block(const float* prob, const float* margin, const flyx_stop_policy* pol, DevStopState* state,
-                       StopCondHandles h_ver, cudaStream_t st);
+                       StopCondHandles h, cudaStream_t st);
 
 }  // namespace flyx::cuda

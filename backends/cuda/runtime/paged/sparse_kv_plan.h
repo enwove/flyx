@@ -266,9 +266,9 @@ inline QsaStageLayout qsa_stage_layout(int slots, size_t kv_bytes, size_t scale_
 // core/plan/step_work.cpp, build it from the flyx_block fields bind copies into AttnBlock::group / budget).  The
 // backend's sink (kv_storage::qsa_sink == the spec's sparse_from_tokens), a packed store's exact window and a
 // checkpoint's window (keep * group == budget_tokens) and the staging's sizing read group and keep here, so they are
-// the spec's.  A budget that is not whole groups (a load's bind refuses it; shape_blocks, the dry estimate's bind, does
-// not check) is no selection here either ({0, 0}: the cache is not hosted), as the spec is invalid and the planner
-// prices no saving: never floor(budget / group) groups the planner does not count.
+// the spec's.  A budget that is not whole groups (a load's bind refuses it) is no selection here either ({0, 0}: the
+// cache is not hosted), as the spec is invalid and the planner prices no saving: never floor(budget / group) groups the
+// planner does not count.
 struct QsaGroupKeep {
   int group = 0, keep = 0;
 };

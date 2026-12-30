@@ -164,11 +164,7 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
   };
   const double hbm_rate = std::max(sp.gpu_hbm_bytes_per_ms, 1.0);
   const double gemm_rate = std::max(sp.effective_flops_per_ms(r), 1.0);
-  const double stage_rate =
-      sp.stage_bytes_per_ms > 0.0
-          ? sp.stage_bytes_per_ms
-          : (sp.decode_copy_bytes_per_ms > 0.0 ? sp.decode_copy_bytes_per_ms
-                                               : HardwareSpeeds::conservative_defaults().stage_bytes_per_ms);
+  const double stage_rate = sp.staging_bytes_per_ms();
 
   // The dense layers the decode dense ring carries or the CPU runs the MLP of: such a round captures segmented CUDA
   // graphs across ring-acquire and eager CPU-MLP cuts (paying per-segment launch overhead unless pageable cold-expert
@@ -217,7 +213,7 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
         const double b = double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
         kv_uses += b;
         if (keep == Keep::host_read) {
-          if (wp && id < wp->host_tier.size() && wp->host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE))
+          if (wp && host_copy_pageable(*wp, id))
             kv_host_pageable += b;
           else
             kv_host_pinned += b;
@@ -275,7 +271,7 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
       d.id = o->id;
       d.bytes = o->bytes;
       d.flops_per_row = dense_layer_b > 0.0 ? gemm_row_flops * double(o->bytes) / dense_layer_b : 0.0;
-      d.pageable = wp && id < wp->host_tier.size() && wp->host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
+      d.pageable = wp && host_copy_pageable(*wp, id);
       if (!streamed) d.cpu = *cpu_fit(*o);
       const DensePathPrice p = price_dense_paths(d, r, sp, dense_rates);
       if (!streamed) {  // its bytes and FLOPs leave the GPU's; a streamed layer is read from device memory
@@ -393,7 +389,7 @@ DrafterReadPrice price_drafter_reads(const DecodeRoundModel& model) {
         if (u.object == o.id && u.read_in_place_bytes > 0 && u.read_in_place_bytes < read) read = u.read_in_place_bytes;
     }
     const Keep keep = wp && id < wp->keep.size() ? wp->keep[id] : Keep::resident;
-    const bool pageable = wp && id < wp->host_tier.size() && wp->host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
+    const bool pageable = wp && host_copy_pageable(*wp, id);
     double ms = double(read) / hbm_rate;
     if (keep == Keep::host_read)
       ms = pageable ? sp.pcie_transfer_ms(o.bytes, /*host_to_device=*/true, /*pinned=*/false)

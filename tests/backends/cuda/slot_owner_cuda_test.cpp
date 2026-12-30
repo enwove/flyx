@@ -246,10 +246,8 @@ std::vector<uint8_t> rt_pattern(size_t n, uint32_t seed) {
 bool preserve_decision(flyx_bmodel& bm, cudaStream_t test_stream) {
   CK(cudaStreamSynchronize(test_stream));
   std::lock_guard<std::mutex> lock(bm.active_seqs_mu);
-  return publish_keeps_state(bm.active_seqs, /*session_id=*/0, bm.paged->direct_seq(), [](const flyx_seq& owner) {
-    for (cudaStream_t st : {owner.st, owner.side.st, owner.expert_side.st, owner.ahead_side.st, owner.gather_side.st})
-      if (st) CK(cudaStreamSynchronize(st));
-  });
+  return publish_keeps_state(bm.active_seqs, /*session_id=*/0, bm.paged->direct_seq(),
+                             [](const flyx_seq& owner) { owner.drain(); });
 }
 
 // A hand-made sequence in the model's live list for the scope, as seq_new and seq_free put it there and take it out.

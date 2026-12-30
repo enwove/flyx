@@ -15,12 +15,6 @@ namespace flyx::cuda {
 namespace {
 constexpr int kPublishThreads = 256;
 
-__device__ __forceinline__ unsigned long long global_ns() {
-  unsigned long long t;
-  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-  return t;
-}
-
 // One block.  The candidates are the round's host experts whose gate|up the CPU can read (cpu_ok), each by its first
 // pair; the CPU takes as many as HybridPublish says, those with the fewest rows (ties: first in the round), at most
 // kHybridMaxJobs, and none while the mailbox's last generation is unanswered.  Its pairs leave the GPU's ids (-1) and

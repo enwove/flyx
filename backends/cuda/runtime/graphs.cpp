@@ -283,9 +283,7 @@ void record_plan_count(const flyx_bmodel* m, const flyx_plan* p, PlanGraph& g, s
                        bool one_way, size_t extra_segs, size_t extra_fork_segs, size_t forks) {
   g.bytes = bytes;
   g.gathered_at_count = count_gathered_moe(m, p);
-  const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true, g.mtp_steps);
-  g.cached_at_count = cached.blocks;
-  g.beside_at_count = cached.beside;
+  g.cached_at_count = paged::expert_cache_blocks(m, /*live_only=*/true, g.mtp_steps);
   g.extra_segs_at_count = extra_segs;
   g.extra_fork_segs_at_count = extra_fork_segs;
   g.forks_at_count = std::max(forks, extra_fork_segs > 0 ? extra_fork_segs + 1 : size_t(0));
@@ -497,19 +495,12 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     const size_t qsa_tiles = size_t((plan_rows + kQsaCacheTile - 1) / kQsaCacheTile);
     const size_t qsa_host_k = qsa_hosted_blocks * (1 + 4 * qsa_tiles + 2 * (qsa_tiles - 1));
     // And for the MoE blocks whose rounds ran no expert cache when it was counted: a later decode plan may give their
-    // layers one (its plan and fill kernels ahead of each block's GEMMs, a latent block's copies forked beside it, in
-    // two parts; and on R >= 2 / adaptive verify rounds a latent block whose routes_ahead() wins over routes_grouped()
-    // launches moe_group_tasks separately, +1 kernel per unbeside block).
-    const paged::ExpertCacheBlocks cacheable = paged::expert_cache_blocks(m, /*live_only=*/false, g.mtp_steps);
-    const size_t uncached =
-        g.counted && cacheable.blocks > g.cached_at_count ? cacheable.blocks - g.cached_at_count : 0;
-    const size_t unbeside = g.counted && cacheable.beside > g.beside_at_count ? cacheable.beside - g.beside_at_count : 0;
-    const size_t unforked = unbeside * kExpertCacheBesideForks;
-    const size_t unbeside_ungroup = (plan_rows >= 2 || plan->adaptive()) ? unbeside : 0;
+    // layers one.
+    const size_t cacheable = paged::expert_cache_blocks(m, /*live_only=*/false, g.mtp_steps);
+    const size_t uncached = g.counted && cacheable > g.cached_at_count ? cacheable - g.cached_at_count : 0;
     const size_t plan_kernels = kernels + ungathered * 10 + qsa_split_k + qsa_host_k +
-                                uncached * paged::kExpertCacheKernels + unbeside * kExpertCacheBesideKernels +
-                                unbeside_ungroup;
-    const size_t plan_forks = forks + ungathered * 3 + unforked;
+                                uncached * paged::kExpertCacheKernels;
+    const size_t plan_forks = forks + ungathered * 3 + uncached * kExpertCacheForks;
     // a graph's first branch kGraphForkBytes (the plan's count may hold none), each other kGraphForkMoreBytes
     const size_t plan_fork_bytes = plan_forks ? kGraphForkBytes + (plan_forks - 1) * kGraphForkMoreBytes : 0;
     size_t round = 0;

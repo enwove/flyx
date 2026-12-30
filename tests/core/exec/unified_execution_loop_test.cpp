@@ -19,6 +19,7 @@
 #include "core/exec/execution_loop.h"
 #include "core/exec/hardware_probe_registry.h"
 #include "core/exec/plan_allocator.h"
+#include "core/interfaces/atomic_file.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
@@ -30,6 +31,7 @@
 #include "core/plan/unified_planner.h"
 #include "tests/common/check.h"
 #include "tests/common/exec_fixtures.h"
+#include "tests/common/one_pass_prompt.h"
 
 namespace {
 
@@ -1193,7 +1195,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
   }
 }
 
-void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
+void test_m0_tight_pinned_fast_fallback() {
   // Simulates a 384K-like tight-pinned regime where fixed pinned weights + session KV leave less pinned
   // headroom than a streaming weight stage ring requires: UnifiedPlanner must prune analytically / fast-fail
   // on pinned and fall back directly to stay_home in < 20 ms without cascading narrow fallback walks.
@@ -1295,11 +1297,6 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
   req.state.host_tiers_fixed = true;
   req.state.min_shape_rows = 512;
   req.state.max_prefill_rows = 16384;
-  // Mark head + all 4 dense layers as session_resident_no_host (192 MiB total, 0 host backing).
-  req.state.session_resident_keys.insert(default_object_key(ObjectKind::head_weights, {OwnerKind::model, 0}, 0));
-  for (int l = 0; l < 4; ++l) {
-    req.state.session_resident_keys.insert(default_object_key(ObjectKind::dense_weights, {OwnerKind::layer, l}, 0));
-  }
   // Half of experts (1024 MiB) fixed pinned, half (1024 MiB) fixed pageable (256 MiB/layer pageable).
   for (int l = 0; l < 4; ++l) {
     for (int e = 8; e < 16; ++e) {
@@ -1307,7 +1304,7 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
           default_object_key(ObjectKind::expert_group, {OwnerKind::layer, l}, e));
     }
   }
-  // Device VRAM fits 1800 MiB (so 1024 MiB pageable + 192 MiB session_resident + KV fit in decode, leaving ~512 MiB
+  // Device VRAM fits 1800 MiB (so 1024 MiB pageable + 192 MiB head and dense layers + KV fit in decode, leaving ~512 MiB
   // of pinned experts on host_read); pinned budget is 1100 MiB (only 76 MiB above the 1024 MiB fixed pinned experts,
   // far below the >= 256 MiB staging ring needed to stream pageable experts!).
   req.state.budgets.device_bytes = 1800ull << 20;
@@ -1315,17 +1312,10 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
   req.state.budgets.ram_bytes = 4096ull << 20;
   req.state.decode_budgets = req.state.budgets;
 
-  // 1. Verify session_resident_keys stay Keep::resident in decode layout with 0 host backing.
-  const UnifiedPlan home = planner.solve_decode_layout(req, 16384);
-  CHECK(home.ok);
-  for (uint64_t k : req.state.session_resident_keys) {
-    CHECK(home.resident_keys.count(k) == 1);
-    CHECK(home.off_gpu_keys.count(k) == 0);
-  }
+  CHECK(planner.solve_decode_layout(req, 16384).ok);
 
-  // 2. Verify tight-pinned 16K prefill @ 384K ctx solves rapidly (< 50 ms even in debug/slow CI) while keeping
-  //    all session_resident_keys resident with zero host backing and staying strictly within pinned_bytes (via
-  //    M3 single-copy resident pageable experts + pageable KV or fast stay_home fallback).
+  // Verify tight-pinned 16K prefill @ 384K ctx solves rapidly (< 50 ms even in debug/slow CI) while staying strictly
+  // within pinned_bytes (via M3 single-copy resident pageable experts + pageable KV or fast stay_home fallback).
   const auto t0 = std::chrono::steady_clock::now();
   const UnifiedPlan pf = planner.plan(req);
   const double plan_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1333,10 +1323,6 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
   CHECK(pf.shape.order == ManifestOrder::pass_by_pass || pf.shape.order == ManifestOrder::layer_by_layer);
   CHECK(pf.shape.pass_rows <= 16384);
   CHECK(plan_ms < 50.0);
-  for (uint64_t k : req.state.session_resident_keys) {
-    CHECK(pf.resident_keys.count(k) == 1);
-  }
-  // Host pinned peak must stay within pinned_bytes (session_resident weights add 0 host pinned bytes!).
   CHECK(pf.walk_result.host_peak_bytes <= req.state.budgets.pinned_bytes);
 }
 
@@ -1481,11 +1467,15 @@ struct MockProbeBackendState {
   int32_t pf_exact_situ = 0;
   double pf_link_mapped = 53.0e9;
   double pf_host_read_measured = 51.0e9;
+  double pf_hybrid_dot = 28.0e9;         // the active rounds' CPU kernel
+  double pf_gather_overhead_ms = 0.057;  // 0: not measured yet, as before a CUDA load binds its weights
+  double pf_gather_save_ms = 0.012;
   int event_ovh_calls = 0;
   uint64_t mem_total = 16ull << 30;     // the device memory mock_probe_dev reports
   uint64_t mem_free = 15ull << 30;      // and the part of it free
   double d2d_bytes_per_ms = 838.8608e6;  // the mock device memory's rate: a D2D copy moves 2 * its bytes at it
   uint64_t d2d_bytes = 0;                // the last D2D probe's bytes per buffer
+  double busy = 1.0;                     // how many times slower other work makes every probe
 };
 
 MockProbeBackendState* g_mock_probe = nullptr;
@@ -1512,6 +1502,7 @@ int mock_startup_pcie(int direction, int /*pinned*/, uint64_t bytes, int /*reps*
     g_mock_probe->d2d_bytes = bytes;
     out->min_ms = 2.0 * double(bytes) / g_mock_probe->d2d_bytes_per_ms;  // read + write of each byte
   }
+  out->min_ms *= g_mock_probe->busy;
   out->max_ms = out->min_ms;
   return 0;
 }
@@ -1546,12 +1537,12 @@ int mock_plan_facts(flyx_bmodel* /*m*/, flyx_plan_facts* out) {
   out->link_mapped = g_mock_probe->pf_link_mapped;
   out->host_read_measured = g_mock_probe->pf_host_read_measured;
   out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (mma)!
-  out->hybrid_dot[0] = 90.0e9;    // Another rounds' kernel â€” MUST NOT be picked via std::max!
-  out->hybrid_dot[1] = 28.0e9;    // Active q8 kernel â€” MUST be picked!
+  out->hybrid_dot[0] = 90.0e9;    // Another rounds' kernel — MUST NOT be picked via std::max!
+  out->hybrid_dot[1] = g_mock_probe->pf_hybrid_dot;  // Active q8 kernel: MUST be picked!
   out->cpu_cold_flops[0] = 500.0e9;
   out->cpu_cold_flops[1] = 140.0e9;
-  out->gather_overhead_ms = 0.057;
-  out->gather_save_per_cold_ms = 0.012;
+  out->gather_overhead_ms = g_mock_probe->pf_gather_overhead_ms;
+  out->gather_save_per_cold_ms = g_mock_probe->pf_gather_save_ms;
   out->n_ddr = 2;
   out->ddr[0] = {0, 0, 53.0e9, 0.0};
   out->ddr[1] = {8, 0, 42.0e9, 30.0e9};
@@ -1569,7 +1560,7 @@ int mock_event_overhead(int /*reps*/, flyx_startup_point_result* out) {
 }
 
 void test_p1_single_probe_audit() {
-  // Single-probe execution + active-rounds selection (P2) + real D2D HBM measurement (P3) + v2 disk cache.
+  // Single-probe execution + active-rounds selection (P2) + real D2D HBM measurement (P3) + the kept rates.
   MockProbeBackendState st{};
   g_mock_probe = &st;
   flyx_backend_api api{};
@@ -1594,9 +1585,7 @@ void test_p1_single_probe_audit() {
   req.bmodel = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));  // non-null sentinel for mock_plan_facts
   req.cache_dir = tmp_dir.string();
 
-  bool cached1 = true;
-  const auto sp1 = probe_hardware(req, &cached1);
-  CHECK(!cached1);
+  const auto sp1 = probe_hardware(req);
   CHECK(st.pcie_calls[0] == 1);
   CHECK(st.pcie_calls[1] == 1);
   CHECK(st.pcie_calls[2] == 1);
@@ -1606,11 +1595,11 @@ void test_p1_single_probe_audit() {
   CHECK(sp1.host_pin_alloc_bytes_per_ms > 0.0);
   CHECK(sp1.host_pin_alloc_bytes_per_ms <= double(128ull << 20) / 4.0);
   {
-    bool v4_file = false;
+    bool kept = false;
     for (const auto& e : std::filesystem::directory_iterator(tmp_dir, ec)) {
-      v4_file = v4_file || e.path().filename().string().rfind("hw_profile_v4_", 0) == 0;
+      kept = kept || e.path().filename().string().rfind("hw_profile_v5_", 0) == 0;
     }
-    CHECK(v4_file);
+    CHECK(kept);
   }
   CHECK(st.plan_facts_calls == 1);
   CHECK(st.event_ovh_calls == 1);
@@ -1624,7 +1613,6 @@ void test_p1_single_probe_audit() {
   CHECK(std::fabs(sp1.cpu_cold_flops_per_ms - 140.0e6) < 1.0);
   CHECK(!sp1.cpu_cold_bit_exact_with_gpu);  // rounds=1 (q8): ggml AVX CPU != GPU dp4a warp order (Gate 4)
   // The mapped read is link_mapped's; host_read_measured (a dense layer's round GEMV over mapped pages) is its own.
-  CHECK(std::fabs(sp1.pcie_mapped_bytes_per_ms - 53.0e6) < 1.0);
   CHECK(std::fabs(sp1.host_read_bytes_per_ms - 53.0e6) < 1.0);
   CHECK(std::fabs(sp1.mapped_read_bytes_per_ms() - 53.0e6) < 1.0);
   CHECK(std::fabs(sp1.dense_host_read_bytes_per_ms - 51.0e6) < 1.0);
@@ -1641,32 +1629,48 @@ void test_p1_single_probe_audit() {
     st.pf_link_mapped = 20.0e9;  // deliberately slower than 0.95 * 52 GB/s
     const auto sp_slow = probe_hardware(req);
     CHECK(std::fabs(sp_slow.host_read_bytes_per_ms - 20.0e6) < 1.0);
-    CHECK(std::fabs(sp_slow.pcie_mapped_bytes_per_ms - 20.0e6) < 1.0);
     CHECK(std::fabs(sp_slow.mapped_read_bytes_per_ms() - 20.0e6) < 1.0);
 
     st.pf_link_mapped = 0.0;
     const auto sp_link_fb = probe_hardware(req);
     CHECK(std::fabs(sp_link_fb.host_read_bytes_per_ms - 52.0e6 * 0.95) < 1.0);
-    CHECK(std::fabs(sp_link_fb.pcie_mapped_bytes_per_ms - 52.0e6 * 0.95) < 1.0);
 
     st.pf_host_read_measured = 51.0e9;
     st.pf_link_mapped = 53.0e9;
   }
 
-  // Second populate must hit hw_profile_v4 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
-  bool cached2 = false;
-  const auto sp2 = probe_hardware(req, &cached2);
-  CHECK(cached2);
-  CHECK(st.pcie_calls[0] == 1);
-  CHECK(st.pcie_calls[1] == 1);
-  CHECK(st.pcie_calls[2] == 1);
-  CHECK(st.host_alloc_calls == 2);
+  // The three loads so far each took a reading; past the fourth a load runs no micro-benchmark again and plans with
+  // the best of them (interfaces::kept_rate_readings).
+  (void)probe_hardware(req);
+  const auto sp2 = probe_hardware(req);
+  CHECK(st.pcie_calls[0] == int(interfaces::kFirstRateReadings));
+  CHECK(st.pcie_calls[1] == int(interfaces::kFirstRateReadings));
+  CHECK(st.pcie_calls[2] == int(interfaces::kFirstRateReadings));
+  CHECK(st.host_alloc_calls == 2 * int(interfaces::kFirstRateReadings));
   CHECK(std::fabs(sp2.gpu_hbm_bytes_per_ms - sp1.gpu_hbm_bytes_per_ms) < 1.0);
   CHECK(std::fabs(sp2.pcie_h2d_bytes_per_ms - sp1.pcie_h2d_bytes_per_ms) < 1.0);
-  CHECK(std::fabs(sp2.stage_bytes_per_ms - sp1.stage_bytes_per_ms) < 1.0);
-  CHECK(std::fabs(sp2.decode_copy_bytes_per_ms - sp1.decode_copy_bytes_per_ms) < 1.0);
-  CHECK(std::fabs(sp2.host_pin_alloc_bytes_per_ms - sp1.host_pin_alloc_bytes_per_ms) <=
-        1e-6 * sp1.host_pin_alloc_bytes_per_ms);
+  CHECK(sp2.stage_bytes_per_ms >= sp1.stage_bytes_per_ms * (1.0 - 1e-6));
+  CHECK(sp2.decode_copy_bytes_per_ms >= sp1.decode_copy_bytes_per_ms * (1.0 - 1e-6));
+  CHECK(sp2.host_pin_alloc_bytes_per_ms >= sp1.host_pin_alloc_bytes_per_ms * (1.0 - 1e-6));
+
+  // A first load on a busy machine: its rates are what it read, and the next load's are the machine's.
+  {
+    HardwareProbeRequest other = req;
+    other.cache_dir = (tmp_dir / "busy").string();
+    st.busy = 10.0;
+    const auto sp_busy = probe_hardware(other);
+    st.busy = 1.0;
+    const auto sp_quiet = probe_hardware(other);
+    st.busy = 10.0;
+    const auto sp_busy_again = probe_hardware(other);
+    st.busy = 1.0;
+    CHECK(std::fabs(sp_busy.pcie_h2d_bytes_per_ms * 10.0 - sp1.pcie_h2d_bytes_per_ms) < 10.0);
+    for (const auto* sp : {&sp_quiet, &sp_busy_again}) {
+      CHECK(std::fabs(sp->pcie_h2d_bytes_per_ms - sp1.pcie_h2d_bytes_per_ms) < 1.0);
+      CHECK(std::fabs(sp->pcie_d2h_bytes_per_ms - sp1.pcie_d2h_bytes_per_ms) < 1.0);
+      CHECK(std::fabs(sp->gpu_hbm_bytes_per_ms - sp1.gpu_hbm_bytes_per_ms) < 1.0);
+    }
+  }
 
   // Gate 4 evidence: automatic CPU requires valid backend evidence. The default (no evidence) stays false.
   CHECK(!HardwareSpeeds{}.cpu_cold_bit_exact_with_gpu);
@@ -1678,7 +1682,6 @@ void test_p1_single_probe_audit() {
     const auto sp_no_pf = probe_hardware(req_no_pf);
     CHECK(!sp_no_pf.cpu_cold_bit_exact_with_gpu);
     CHECK(std::fabs(sp_no_pf.host_read_bytes_per_ms - sp_no_pf.pcie_h2d_bytes_per_ms * 0.95) < 1.0);
-    CHECK(std::fabs(sp_no_pf.pcie_mapped_bytes_per_ms - sp_no_pf.host_read_bytes_per_ms) < 1.0);
   }
   st.plan_facts_ret = -1;
   {
@@ -1706,6 +1709,47 @@ void test_p1_single_probe_audit() {
 
   g_mock_probe = nullptr;
   std::filesystem::remove_all(tmp_dir, ec);
+}
+
+// The backend's facts are read in one way at the load's probe and once its weights are bound (read_backend_facts): a
+// rate only the second look finds is the one the first would have taken (the CPU's cold rate capped by the DDR it
+// shares with the GPU, the gather's costs), and what the rounds observed since stays.
+void test_backend_facts_read_one_way() {
+  MockProbeBackendState st{};
+  g_mock_probe = &st;
+  flyx_backend_api api{};
+  api.abi_version = FLYX_BACKEND_ABI_VERSION;
+  api.struct_size = sizeof(api);
+  api.name = "mock_cuda";
+  api.probe = mock_probe_dev;
+  api.plan_facts = mock_plan_facts;
+  HardwareProbeRequest req{};
+  req.api = &api;
+  req.bmodel = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));
+
+  st.pf_hybrid_dot = 90.0e9;  // the kernel alone, out of a large L3; beside the GPU the CPU reads 30 GB/s of the DDR
+  const auto at_once = probe_hardware(req);
+  CHECK(at_once.cpu_cold_bytes_per_ms == 30.0e6 && at_once.probed(SpeedParam::cpu_cold));
+  CHECK(at_once.gather_overhead_ms == 0.057 && at_once.gather_save_per_cold_ms == 0.012);
+
+  st.pf_hybrid_dot = 0.0, st.pf_gather_overhead_ms = 0.0, st.pf_gather_save_ms = 0.0;
+  auto later = probe_hardware(req);
+  CHECK(!later.probed(SpeedParam::cpu_cold) && later.gather_overhead_ms == 0.0);
+  const uint64_t version = later.version;
+  st.pf_hybrid_dot = 90.0e9, st.pf_gather_overhead_ms = 0.057, st.pf_gather_save_ms = 0.012;
+  read_backend_facts(api, req.bmodel, &later);
+  CHECK(later.cpu_cold_bytes_per_ms == at_once.cpu_cold_bytes_per_ms && later.probed(SpeedParam::cpu_cold));
+  CHECK(later.gather_overhead_ms == at_once.gather_overhead_ms);
+  CHECK(later.gather_save_per_cold_ms == at_once.gather_save_per_cold_ms);
+  CHECK(later.version == version + 1);
+  read_backend_facts(api, req.bmodel, &later);
+  CHECK(later.version == version + 1);  // nothing new, no plan re-solved
+
+  later.cpu_cold_bytes_per_ms = 20.0e6;
+  later.stamp_observed(SpeedParam::cpu_cold);
+  read_backend_facts(api, req.bmodel, &later);
+  CHECK(later.cpu_cold_bytes_per_ms == 20.0e6);
+  g_mock_probe = nullptr;
 }
 
 // The D2D memory probe reads any rate the event timer resolves, with no ceiling (memory past 8 TB/s reads as is), on
@@ -2527,7 +2571,6 @@ void test_p2_cold_roofline_multistrategy_and_gate4() {
   //    Even with bit-exact CPU enabled, CPU compute ceiling + handoff floor loses to GPU mapped at both R=1 and R=8!
   HardwareSpeeds pcie5{};
   pcie5.pcie_h2d_bytes_per_ms = 54.0e6;
-  pcie5.pcie_mapped_bytes_per_ms = 55.0e6;
   pcie5.host_read_bytes_per_ms = 55.0e6;
   pcie5.cpu_cold_bytes_per_ms = 67.0e6;
   pcie5.cpu_cold_flops_per_ms = 224.0e6;
@@ -2555,7 +2598,6 @@ void test_p2_cold_roofline_multistrategy_and_gate4() {
   // 2. PCIe 3.0 slow link (11 GB/s mapped) + DDR5 CPU (50 GB/s, 224 GFLOP/s): CPU beats GPU at BOTH R=1 and R=8!
   HardwareSpeeds pcie3 = pcie5;
   pcie3.pcie_h2d_bytes_per_ms = 12.0e6;
-  pcie3.pcie_mapped_bytes_per_ms = 11.0e6;
   pcie3.host_read_bytes_per_ms = 11.0e6;
   pcie3.cpu_cold_bytes_per_ms = 50.0e6;
   pcie3.gather_overhead_ms = 0.0;
@@ -2585,7 +2627,6 @@ void test_p2_cold_roofline_multistrategy_and_gate4() {
 
   // 4. Side-stream Gather break-even crossover: small c=1 prefers mapped; large c=8 prefers gather!
   HardwareSpeeds gather_sp = pcie5;
-  gather_sp.pcie_mapped_bytes_per_ms = 32.0e6;
   gather_sp.host_read_bytes_per_ms = 32.0e6;
   gather_sp.pcie_h2d_bytes_per_ms = 54.0e6;
   gather_sp.gather_overhead_ms = 0.090;
@@ -2697,7 +2738,6 @@ void test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price() {
   //    splitting 8+8 pays the Gather cliff on BOTH layers, whereas polarizing 16+0 eliminates one cliff completely!
   HardwareSpeeds sp{};
   sp.pcie_h2d_bytes_per_ms = 54.0e6;
-  sp.pcie_mapped_bytes_per_ms = 18.0e6;
   sp.host_read_bytes_per_ms = 18.0e6;
   sp.gpu_hbm_bytes_per_ms = 750.0e6;
   sp.gpu_compute_flops_per_ms = 120.0e9;
@@ -3354,7 +3394,7 @@ void test_r4_move_in_flips_solver_optimum() {
   add_step("L2", 0, 0, {{0, 0, 8 * MiB, Access::read}});
   add_step("L3", 2, 12 * MiB, {});
 
-  ResidencySolverInput base;
+  test::OnePassPrompt base;
   base.manifest = &m;
   base.shape.rows = 512;
   base.budgets.device_bytes = 20 * MiB;
@@ -3366,8 +3406,7 @@ void test_r4_move_in_flips_solver_optimum() {
   base.speeds.stage_bytes_per_ms = double(MiB);
   base.candidate_pull_ahead = {1};
   base.candidate_stage_ahead = {1};
-  base.emit_hand_plan_json = false;
-  base.held_granule_bytes = 2 * MiB;
+  base.contract.held_granule_bytes = 2 * MiB;
 
   auto mask_plan = [&](int mask) {
     WalkPlan wp = floor_plan(m);
@@ -3382,20 +3421,17 @@ void test_r4_move_in_flips_solver_optimum() {
     double ms = 0.0;
     uint64_t traffic = 0;
   };
-  auto oracle = [&](const ResidencySolverInput& in) {
+  auto oracle = [&](const test::OnePassPrompt& in) {
     Best best;
     for (int mask = 0; mask < 4; ++mask) {
       const WalkPlan wp = mask_plan(mask);
-      WalkOptions wo;
-      wo.held_granule_bytes = in.held_granule_bytes;
-      wo.stage_bw_bytes_per_ms = in.speeds.stage_bytes_per_ms;
-      const WalkResult wr = walk(m, wp, wo);
+      const WalkResult wr = walk(m, wp, pass_walk_options(in.contract));
       PassTiming t = price_walk_pass(m, wp, wr, in.speeds, nullptr);
       if (!wr.valid || !t.valid || !check_hand_plan_fit(wr, m, in.budgets, nullptr)) continue;
       uint64_t traffic = wr.h2d_total + wr.d2h_total + t.stage_bytes_total;
-      if (in.price_move_in) {
-        const MoveInCost mv = count_move_in(m, wp, in.move_in_source, in.must_be_resident, in.move_in_outside,
-                                            in.held_granule_bytes, in.pack_resident_weights_in_pool);
+      if (!in.move_in_source.empty()) {
+        const MoveInCost mv = count_move_in(m, wp, in.move_in_source, in.move_in_outside,
+                                            in.contract.held_granule_bytes, /*packed=*/true);
         t.total_ms += price_move_in_ms(mv, in.speeds);
         traffic += mv.h2d_pinned_bytes + mv.h2d_pageable_bytes + mv.d2h_bytes;
       }
@@ -3406,8 +3442,8 @@ void test_r4_move_in_flips_solver_optimum() {
     }
     return best;
   };
-  auto solve = [&](const ResidencySolverInput& in, ResidencySolverResult* res) {
-    *res = solve_prefill_residency(in);
+  auto solve = [&](const test::OnePassPrompt& in, ResidencySolverResult* res) {
+    *res = test::solve_one_pass(in);
     if (!res->ok || res->walk_plan.keep.size() != m.objects.size()) return -1;
     return (res->walk_plan.keep[0] == Keep::resident ? 1 : 0) | (res->walk_plan.keep[1] == Keep::resident ? 2 : 0);
   };
@@ -3420,8 +3456,7 @@ void test_r4_move_in_flips_solver_optimum() {
   CHECK(pass_only.timing.move_in.ms == 0.0 && pass_only.timing.move_in.entered_objects == 0);
 
   // B on the device (clean copy), A not: the move into A flips the optimum to B, before the comparison.
-  ResidencySolverInput b_home = base;
-  b_home.price_move_in = true;
+  test::OnePassPrompt b_home = base;
   b_home.move_in_source = {kMoveInNoDeviceCopy, kMoveInDeviceCopy};
   ResidencySolverResult flipped;
   const Best flip_best = oracle(b_home);
@@ -3433,7 +3468,7 @@ void test_r4_move_in_flips_solver_optimum() {
   // The pass winner priced from B's layout costs its pass plus A's entry (8 ms), more than keeping B.
   {
     const WalkPlan a_wp = mask_plan(1);
-    const MoveInCost a_mv = count_move_in(m, a_wp, b_home.move_in_source, {}, {}, 2 * MiB, false);
+    const MoveInCost a_mv = count_move_in(m, a_wp, b_home.move_in_source, {}, 2 * MiB, false);
     CHECK(a_mv.entered_objects == 1 && a_mv.left_objects == 1 && a_mv.h2d_pinned_bytes == 8 * MiB &&
           a_mv.leave_bytes == 8 * MiB && a_mv.d2h_bytes == 0 && !a_mv.estimated);
     CHECK(r4_near(price_move_in_ms(a_mv, base.speeds), 8.0));
@@ -3441,8 +3476,7 @@ void test_r4_move_in_flips_solver_optimum() {
   }
 
   // Nothing on the device (known empty): both enter alike, A wins again and carries its entry in total_ms.
-  ResidencySolverInput empty_src = base;
-  empty_src.price_move_in = true;
+  test::OnePassPrompt empty_src = base;
   empty_src.move_in_source = {kMoveInNoDeviceCopy, kMoveInNoDeviceCopy};
   ResidencySolverResult from_empty;
   CHECK(oracle(empty_src).mask == 1);
@@ -3452,7 +3486,7 @@ void test_r4_move_in_flips_solver_optimum() {
   CHECK(r4_near(from_empty.timing.total_ms, pass_only.timing.total_ms + from_empty.timing.move_in.ms));
 
   // Unknown source: priced as absent (the same choice and ms) but flagged, never read as resident.
-  ResidencySolverInput unknown_src = empty_src;
+  test::OnePassPrompt unknown_src = empty_src;
   unknown_src.move_in_source = {kMoveInUnknown, kMoveInUnknown};
   ResidencySolverResult from_unknown;
   CHECK(solve(unknown_src, &from_unknown) == 1);
@@ -3463,8 +3497,8 @@ void test_r4_move_in_flips_solver_optimum() {
   // estimate). Residents outside the manifest leave under every candidate and add to each alike.
   {
     const WalkPlan a_wp = mask_plan(1);
-    const MoveInCost clean = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {}, {}, 2 * MiB, false);
-    const MoveInCost single = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceOnly}, {}, {}, 2 * MiB, false);
+    const MoveInCost clean = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {}, 2 * MiB, false);
+    const MoveInCost single = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceOnly}, {}, 2 * MiB, false);
     CHECK(clean.d2h_bytes == 0 && !clean.estimated);
     CHECK(single.d2h_bytes == 8 * MiB && single.leave_bytes == 8 * MiB && single.estimated);
     MoveInCost outside;
@@ -3476,19 +3510,16 @@ void test_r4_move_in_flips_solver_optimum() {
     // Shared pre-mapped phase pool (`packed=true`): leaving weights keep their pool granules mapped for entering
     // weights to reuse, so unmap_granules is 0 and map_granules charges only net pool growth (enter > leave).
     const MoveInCost with_outside =
-        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {}, outside, 2 * MiB, /*packed=*/true);
+        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, outside, 2 * MiB, /*packed=*/true);
     CHECK(with_outside.left_objects == 2 && with_outside.leave_bytes == 12 * MiB && with_outside.d2h_bytes == 4 * MiB);
     CHECK(with_outside.map_granules == 0 && with_outside.unmap_granules == 0);  // enter 8 MiB <= leave 12 MiB
     const MoveInCost with_outside_grow =
-        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInNoDeviceCopy}, {}, outside, 2 * MiB, /*packed=*/true);
+        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInNoDeviceCopy}, outside, 2 * MiB, /*packed=*/true);
     CHECK(with_outside_grow.map_granules == 2 && with_outside_grow.unmap_granules == 0);  // net growth 8 - 4 = 4 MiB
     // Unpacked per-object VMM (`packed=false`): each entering and leaving object rounds up on its own.
     const MoveInCost with_outside_unpacked =
-        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {}, outside, 2 * MiB, /*packed=*/false);
+        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, outside, 2 * MiB, /*packed=*/false);
     CHECK(with_outside_unpacked.map_granules == 4 && with_outside_unpacked.unmap_granules == 6);
-    // Session-permanent objects never move.
-    const MoveInCost pinned_a = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {1, 0}, {}, 2 * MiB, false);
-    CHECK(pinned_a.entered_objects == 0 && pinned_a.left_objects == 1);
   }
 
   // A single-copy retiree is saved to its own host tier: a pageable one (named by host_pageable or by host_tier alone)
@@ -3496,18 +3527,18 @@ void test_r4_move_in_flips_solver_optimum() {
   {
     const WalkPlan a_wp = mask_plan(1);
     const std::vector<uint8_t> src = {kMoveInNoDeviceCopy, kMoveInDeviceOnly};
-    const MoveInCost to_pinned = count_move_in(m, a_wp, src, {}, {}, 2 * MiB, false);
+    const MoveInCost to_pinned = count_move_in(m, a_wp, src, {}, 2 * MiB, false);
     CHECK(to_pinned.d2h_bytes == 8 * MiB && to_pinned.d2h_pageable_bytes == 0 && to_pinned.estimated);
     WalkPlan by_flag = a_wp;
     by_flag.host_pageable.assign(m.objects.size(), 0);
     by_flag.host_pageable[1] = 1;
-    const MoveInCost flag_pg = count_move_in(m, by_flag, src, {}, {}, 2 * MiB, false);
+    const MoveInCost flag_pg = count_move_in(m, by_flag, src, {}, 2 * MiB, false);
     CHECK(flag_pg.d2h_bytes == 0 && flag_pg.d2h_pageable_bytes == 8 * MiB && flag_pg.estimated);
     WalkPlan by_tier = a_wp;
     by_tier.host_pageable.clear();
     by_tier.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
     by_tier.host_tier[1] = int8_t(FLYX_RES_HOST_PAGEABLE);
-    const MoveInCost tier_pg = count_move_in(m, by_tier, src, {}, {}, 2 * MiB, false);
+    const MoveInCost tier_pg = count_move_in(m, by_tier, src, {}, 2 * MiB, false);
     CHECK(tier_pg.d2h_bytes == 0 && tier_pg.d2h_pageable_bytes == 8 * MiB && tier_pg.h2d_pinned_bytes == 8 * MiB);
     // A enters pinned (8 MiB at 1 MiB/ms) beside B's exit: pinned D2H at 1 MiB/ms is 8 ms, full duplex; pageable at the
     // 0.5 MiB/ms copy is 16 ms, the bounce alone.
@@ -3531,8 +3562,8 @@ void test_r4_move_in_flips_solver_optimum() {
     hs.host_pin_alloc_bytes_per_ms = sp.host_pin_alloc_bytes_per_ms;
     CHECK(price_move_in_ms(ring, hs) == price_move_in_ms(ring, sp));
 
-    // The solver's one-walk evaluation charges each candidate its own stage ring (WalkResult::stage_ring_bytes).
-    ResidencySolverInput rated = empty_src;
+    // The solve charges each candidate its own stage ring (WalkResult::stage_ring_bytes).
+    test::OnePassPrompt rated = empty_src;
     rated.speeds.host_pin_alloc_bytes_per_ms = 2.0 * double(MiB);
     ResidencySolverResult with_ring;
     CHECK(solve(rated, &with_ring) >= 0);
@@ -4320,9 +4351,8 @@ void test_r6_home_key_reads_rates_through_version_band() {
   double HardwareSpeeds::*const probe_rates[] = {
       &HardwareSpeeds::pcie_h2d_bytes_per_ms,    &HardwareSpeeds::pcie_d2h_bytes_per_ms,
       &HardwareSpeeds::stage_bytes_per_ms,       &HardwareSpeeds::decode_copy_bytes_per_ms,
-      &HardwareSpeeds::host_read_bytes_per_ms,   &HardwareSpeeds::pcie_mapped_bytes_per_ms,
-      &HardwareSpeeds::cpu_cold_bytes_per_ms,    &HardwareSpeeds::gpu_hbm_bytes_per_ms,
-      &HardwareSpeeds::gather_overhead_ms,
+      &HardwareSpeeds::host_read_bytes_per_ms,   &HardwareSpeeds::cpu_cold_bytes_per_ms,
+      &HardwareSpeeds::gpu_hbm_bytes_per_ms,     &HardwareSpeeds::gather_overhead_ms,
   };
   for (double HardwareSpeeds::*rate : probe_rates) {
     const double before = speeds.*rate;
@@ -4417,7 +4447,7 @@ int mock_expert_cache_moves(flyx_bmodel* bm, flyx_expert_move* out, uint32_t cap
 // Layers 0 .. cache_layers - 1, the bound decode plan's live ones.
 int mock_expert_cache_layers(flyx_bmodel* bm, flyx_expert_cache_layer* out, uint32_t capacity, uint32_t* n) {
   *n = uint32_t(std::max(reinterpret_cast<MockBackendState*>(bm)->cache_layers, 0));
-  for (uint32_t i = 0; i < std::min(*n, capacity); ++i) out[i] = {int32_t(i), INT32_MAX, 1};
+  for (uint32_t i = 0; i < std::min(*n, capacity); ++i) out[i] = {int32_t(i), 1};
   return 0;
 }
 
@@ -4792,6 +4822,48 @@ void test_new_session_joins_bound_decode_layout() {
   const WorkBatch first3 = work(3, 40, 1, true);
   CHECK(!loop3.prompt_on_bound_decode(work(3, 0, 40, false), &first3));
   CHECK(rig.mock_bm.set_plan_calls == publishes + 1 && !rig.allocator.has_active_decode_session(3));
+}
+
+// The same after rounds that exchanged experts (flyx_backend_api::expert_cache_moves): the join learns them first and
+// holds the experts the device holds, so that its publish moves none back.
+void test_new_session_joins_exchanged_experts() {
+  BoundDecodeRig rig;
+  rig.allow_host_compute = true;
+  rig.mock_api.expert_cache_moves = mock_expert_cache_moves;
+  rig.mock_api.expert_cache_layers = mock_expert_cache_layers;
+  rig.mock_bm.cache_layers = 3;
+  rig.state = [](RuntimeStateSnapshot* st) { st->expert_cache = true; };
+  UnifiedExecutionLoop loop1, loop2;
+  rig.bind(loop1, 1, 16384);
+  rig.bind(loop2, 2, 16384);
+  CHECK(loop1.prepare_step(rig.work(0, 600, false)).ok);
+  CHECK(loop1.prepare_step(rig.work(600, 1, true)).ok && rig.allocator.expert_cache_live());
+
+  plan::KeySet held = rig.allocator.last_decode_resident_keys();
+  for (int layer = 0; layer < 3 && rig.mock_bm.moves.empty(); ++layer) {
+    std::optional<uint64_t> on, off;
+    for (int g = 0; g < 8; ++g) {
+      const uint64_t k = default_object_key(ObjectKind::expert_group, {OwnerKind::layer, layer}, g);
+      (held.count(k) ? on : off) = k;
+    }
+    if (on && off) rig.mock_bm.moves = {{*on, *off}};
+  }
+  CHECK(rig.mock_bm.moves.size() == 1);
+  if (rig.mock_bm.moves.empty()) return;
+  held.erase(rig.mock_bm.moves[0].out_key);
+  held.insert(rig.mock_bm.moves[0].in_key);
+
+  WorkBatch prompt = rig.work(0, 40, false), first = rig.work(40, 1, true);
+  prompt.session_id = first.session_id = 2;
+  CHECK(loop2.prompt_on_bound_decode(prompt, &first) && loop2.bound_layout_joins() == 1);
+  CHECK(rig.mock_bm.moves.empty());
+  const plan::KeySet& now = rig.allocator.last_decode_resident_keys();
+  for (int layer = 0; layer < 3; ++layer)
+    for (int g = 0; g < 8; ++g) {
+      const uint64_t k = default_object_key(ObjectKind::expert_group, {OwnerKind::layer, layer}, g);
+      CHECK(now.count(k) == held.count(k));
+    }
+  CHECK(rig.allocator.has_active_decode_session(1) && rig.allocator.has_active_decode_session(2));
 }
 
 // A decode layout whose weights a prompt pass would read elsewhere than its rounds do takes no prompt: cold experts the
@@ -5181,9 +5253,10 @@ int main() {
   test_physics_ranker_and_online_compute_convergence();
   test_stay_home_minimal_trim_and_post_router_overlap();
   test_per_expert_obj_heat_ranking_and_online_adaptation();
-  test_m0_tight_pinned_fast_fallback_and_session_resident_no_host();
+  test_m0_tight_pinned_fast_fallback();
   test_m3_single_copy_3tier_decode_and_1m_hybrid_kv();
   test_p1_single_probe_audit();
+  test_backend_facts_read_one_way();
   test_hbm_probe_unclipped_sized_against_free_memory();
   test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe();
   test_a3_calibration_polluted_windows_fit_nothing();
@@ -5214,6 +5287,7 @@ int main() {
   test_solo_and_batched_steady_decode_skips_snapshot_state();
   test_prompt_on_bound_decode_keeps_layout();
   test_wide_prompt_on_bound_decode_within_its_room();
+  test_new_session_joins_exchanged_experts();
   test_new_session_joins_bound_decode_layout();
   test_prompt_off_decode_layouts_a_pass_cannot_read();
   test_prompt_on_pageable_decode_layout_priced();

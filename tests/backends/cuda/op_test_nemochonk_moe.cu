@@ -1250,7 +1250,8 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     }
     msc.mxfp4_passes = false;
   }
-  {  // a pass gathered (paged_pass_gather.h): the cold experts it routes to copied in waves of every one, 3 and 1
+  {  // a pass gathered (paged_pass_gather.h): the cold experts it routes to copied in waves of every one, 3 and 1; then
+     // half of them alone, the layer having fewer on the device than its layout left there
     const int rows = kRows, M = rows * top_k, dev_experts = kDevGroups * G;
     std::vector<uint8_t> resident(size_t(E), 0);
     std::fill_n(resident.begin(), dev_experts, uint8_t(1));
@@ -1284,14 +1285,17 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
       return pass_gather_header_bytes(E, M) + 2 * std::max(pass_gather_half_bytes(l.layer.gate_planes, false, slots),
                                                            pass_gather_half_bytes(l.layer.down_planes, false, slots));
     };
+    const int all_cold = l.cold_experts, half_cold = std::max(1, int(cold.size()) / 2);
     for (const bool q8_pass : {false, true}) {
       if (q8_pass && !pass_kernel) continue;
       msc.mxfp4_passes = q8_pass;
-      for (const int slots : {l.cold_experts, 3, 1}) {
+      for (const auto [known, slots] : {std::pair{all_cold, all_cold}, {all_cold, 3}, {all_cold, 1}, {half_cold, 1}}) {
+        l.cold_experts = known;
         r.ring_bytes = ring_for(slots);
         r.ring = dev<uint8_t>(r.ring_bytes);
         const std::string rt = tag + " rows " + std::to_string(rows) +
-                               (q8_pass ? ", the 8-bit pass kernel" : "") + ", waves of " + std::to_string(slots);
+                               (q8_pass ? ", the 8-bit pass kernel" : "") + ", waves of " + std::to_string(slots) +
+                               (known < all_cold ? ", half of the experts" : "");
         const char* why = paged_pass_gather_refusal(l, r);
         expect_true("RELU2 experts in paged groups, a pass gathered: taken" + rt +
                         (why ? std::string(" (") + why + ")" : ""),
@@ -1317,11 +1321,12 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
           CK(cuda_copy(order.data(), at, order.size() * sizeof(int), cudaMemcpyDeviceToHost));
           at += checkpoint_align(order.size() * sizeof(int));
           CK(cuda_copy(gids.data(), at, gids.size() * sizeof(int), cudaMemcpyDeviceToHost));
-          bool plan = count == int(cold.size());
+          bool plan = count == std::min(known, int(cold.size()));
           for (int i = 0; plan && i < count; ++i) plan = order[size_t(i)] == cold[size_t(i)];
           for (int q = 0; plan && q < M; ++q) {
             const int e = eidx[size_t(q)], gid = gids[size_t(q)];
-            plan = resident[size_t(e)] ? gid == e : gid >= E && gid - E < count && order[size_t(gid - E)] == e;
+            const int rank = int(std::lower_bound(cold.begin(), cold.end(), e) - cold.begin());
+            plan = gid == (resident[size_t(e)] || rank >= count ? e : E + rank);
           }
           expect_true("pass_gather_plan: " + std::to_string(count) + " copies of " + std::to_string(cold.size()) +
                           " cold experts routed to" + rt,
@@ -1331,6 +1336,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
       }
     }
     msc.mxfp4_passes = false;
+    l.cold_experts = all_cold;
     // refused: a ring of no whole copy; a round's rows (not the prompt MMQ kernel's); every expert on the device
     r.ring_bytes = ring_for(1) - 1;
     r.ring = dev<uint8_t>(r.ring_bytes);

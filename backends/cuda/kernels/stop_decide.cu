@@ -13,14 +13,19 @@
 namespace flyx::cuda {
 namespace {
 
+// The round goes on by drafting to checkpoint `draft` or by verifying checkpoint `verify` (-1: not that).  Its first
+// decision switches every other branch off, a later one leaves them so.
+__device__ inline void go_on(const StopCondHandles& h, bool first, int draft, int verify) {
 #if CUDART_VERSION >= 12040
-// Verify branch b on: its conditional, and its second part's where the round's pass runs in two (StopCondHandles).
-__device__ inline void verify_branch(const StopCondHandles& h, int b) {
-  if (b < 0 || b >= FLYX_MAX_STOP_BUCKETS || !h.h[b]) return;
-  cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(h.h[b]), 1u);
-  if (h.tail[b]) cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(h.tail[b]), 1u);
-}
+  auto set = [&](unsigned long long handle, bool on) {
+    if (handle && (on || first)) cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(handle), on ? 1u : 0u);
+  };
+  for (int j = 0; j < FLYX_MAX_STOP_BUCKETS; ++j) {
+    set(h.draft[j], j == draft);
+    set(h.verify[j], j == verify);
+  }
 #endif
+}
 
 __device__ inline float d_stop_draft_prob(float prob, float margin, int pos, const flyx_stop_policy& pol) {
   if (prob <= 0.f) return pol.p_pos[pos < FLYX_MAX_ROWS ? pos : FLYX_MAX_ROWS - 1];
@@ -33,12 +38,11 @@ __device__ inline float d_stop_draft_prob(float prob, float margin, int pos, con
 
 __global__ void k_stop_decide_step(const float* __restrict__ prob, const float* __restrict__ margin,
                                    const flyx_stop_policy* __restrict__ pol, DevStopState* __restrict__ state,
-                                   int bucket, int cur_w, unsigned long long h_next_draft, StopCondHandles h_ver,
-                                   bool earlier_prefix) {
+                                   int bucket, int cur_w, StopCondHandles h, bool earlier_prefix) {
   const flyx_stop_policy P = *pol;
   int n_buckets = P.n_buckets < 1 ? 1 : (P.n_buckets > FLYX_MAX_STOP_BUCKETS ? FLYX_MAX_STOP_BUCKETS : P.n_buckets);
-  if (h_ver.h[0]) {
-    while (n_buckets > 1 && !h_ver.h[n_buckets - 1]) --n_buckets;
+  if (h.verify[0]) {
+    while (n_buckets > 1 && !h.verify[n_buckets - 1]) --n_buckets;
   }
   const int b_cur = bucket < 0 ? 0 : (bucket >= n_buckets ? n_buckets - 1 : bucket);
   const int hi = cur_w < 0 ? 0 : (cur_w > FLYX_MAX_ROWS ? FLYX_MAX_ROWS : cur_w);
@@ -87,20 +91,11 @@ __global__ void k_stop_decide_step(const float* __restrict__ prob, const float* 
       }
     }
   }
-  if (h_ver.h[0] && !h_next_draft) cont = 0;
+  if (h.verify[0] && cont && !h.draft[b_cur + 1]) cont = 0;
   state->survival = prod;
   state->decision = cont;
   state->verify_bucket = best;
-#if CUDART_VERSION >= 12040
-  if (cont) {
-    if (h_next_draft) cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(h_next_draft), 1u);
-  } else {
-    verify_branch(h_ver, best);
-  }
-#else
-  (void)h_next_draft;
-  (void)h_ver;
-#endif
+  go_on(h, b_cur == 0, cont ? b_cur + 1 : -1, cont ? -1 : best);
 }
 
 // One warp: lane k draft k's probability (d_stop_draft_prob) and lane b bucket b's value, at once; the survival's
@@ -108,13 +103,13 @@ __global__ void k_stop_decide_step(const float* __restrict__ prob, const float* 
 // order, as one thread takes them: the same bits.
 __global__ void k_stop_decide_block(const float* __restrict__ prob, const float* __restrict__ margin,
                                     const flyx_stop_policy* __restrict__ pol, DevStopState* __restrict__ state,
-                                    StopCondHandles h_ver) {
+                                    StopCondHandles h) {
   static_assert(FLYX_MAX_ROWS <= 32 && FLYX_MAX_STOP_BUCKETS <= 32, "a lane a draft and a lane a bucket");
   const int lane = threadIdx.x;
   const flyx_stop_policy P = *pol;
   int n = P.n_buckets < 1 ? 1 : (P.n_buckets > FLYX_MAX_STOP_BUCKETS ? FLYX_MAX_STOP_BUCKETS : P.n_buckets);
-  if (h_ver.h[0]) {
-    while (n > 1 && !h_ver.h[n - 1]) --n;
+  if (h.verify[0]) {
+    while (n > 1 && !h.verify[n - 1]) --n;
   }
   int best = n - 1;
   float last_s = 1.f;
@@ -154,24 +149,19 @@ __global__ void k_stop_decide_block(const float* __restrict__ prob, const float*
   state->survival = last_s;
   state->decision = best;
   state->verify_bucket = best;
-#if CUDART_VERSION >= 12040
-  verify_branch(h_ver, best);
-#else
-  (void)h_ver;
-#endif
+  go_on(h, true, -1, best);
 }
 
 }  // namespace
 
 void stop_decide_step(const float* prob, const float* margin, const flyx_stop_policy* pol, DevStopState* state,
-                      int bucket, int cur_w, unsigned long long h_next_draft, StopCondHandles h_ver,
-                      bool earlier_prefix, cudaStream_t st) {
-  k_stop_decide_step<<<1, 1, 0, st>>>(prob, margin, pol, state, bucket, cur_w, h_next_draft, h_ver, earlier_prefix);
+                      int bucket, int cur_w, StopCondHandles h, bool earlier_prefix, cudaStream_t st) {
+  k_stop_decide_step<<<1, 1, 0, st>>>(prob, margin, pol, state, bucket, cur_w, h, earlier_prefix);
 }
 
 void stop_decide_block(const float* prob, const float* margin, const flyx_stop_policy* pol, DevStopState* state,
-                       StopCondHandles h_ver, cudaStream_t st) {
-  k_stop_decide_block<<<1, 32, 0, st>>>(prob, margin, pol, state, h_ver);
+                       StopCondHandles h, cudaStream_t st) {
+  k_stop_decide_block<<<1, 32, 0, st>>>(prob, margin, pol, state, h);
 }
 
 }  // namespace flyx::cuda

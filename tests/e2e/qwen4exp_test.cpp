@@ -597,9 +597,8 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
               "mtp_full PLE tier " + std::to_string(tier) + " greedy == plain");
       }
 
-      // An adaptive MTP plan beside a PLE table off the GPU.  Host calls read a store's rows (host memory or disk), and
-      // no conditional graph body may hold one: the round graph reads them in its root (adaptive_graph.cpp), the
-      // decided branch's rows beside the target's nodes before the PLE block, so the session's rounds stop on the
+      // An adaptive MTP plan beside a PLE table off the GPU: the host reads a store's rows (host memory or disk) as the
+      // branch the device decided asks for them, with no host call in its graph, so the session's rounds stop on the
       // device at every tier (seq_stops_on_device 1, ABI 122).  A policy whose lambda prices every draft past the
       // first checkpoint above what it can give stops there, one at 0 at the last.  The tokens are plain decoding's.
       if (backend == "cuda") {
@@ -1393,6 +1392,29 @@ void test_expert_publish(const std::string& dir) {
       check(fresh_generate(e, make_text_req(prompt, 24, true)) == sampled, what + ": the mapping's sampled tokens");
     }
   }
+}
+
+// A prompt pass of thousands of rows whose dense weights stream: its steps' workspaces share the arena with the
+// weights, so a step may map no more than its manifest states.  The rows of the NVFP4 matrices' inputs, staged from
+// float32, are the most of it.
+void test_wide_nvfp4_pass(const std::string& dir) {
+  constexpr int kRows = 3000;
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < kRows; ++i) prompt.push_back((i * 37 + 11) % 250);
+  auto run = [&](const Json& rules) {
+    Engine e;
+    auto opt = base_opts("cuda", true);
+    opt.max_ctx = kRows + 64;
+    opt.prefill_chunk = kRows;
+    test::PlacementPlan plan(opt.prefill_chunk, rules);
+    opt.resource_plan_file = plan.path();
+    load_or_throw(e, dir + "/qwen4exp_nvfp4.gguf", opt, "wide NVFP4 pass " + rules.dump());
+    return fresh_generate(e, make_text_req(prompt, 8, false));
+  };
+  const auto resident = run(Json::array());
+  check(resident.size() == 8, "wide NVFP4 pass: a reply");
+  for (const auto& rules : {placement(true, false), placement(true, true)})
+    check(run(rules) == resident, "wide NVFP4 pass " + rules.dump() + ": the resident weights' tokens");
 }
 
 // Compare automatic placement with partial and full host reads for separate gate and up.
@@ -4851,6 +4873,7 @@ int main(int argc, char** argv) {
     if (backend != "cuda") return 2;
     try {
       test_expert_publish(argv[1]);
+      test_wide_nvfp4_pass(argv[1]);
       return flyx::test::finish("qwen4exp expert publish");
     } catch (const std::exception& ex) {
       std::fprintf(stderr, "%s\n", ex.what());

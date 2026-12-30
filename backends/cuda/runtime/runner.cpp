@@ -866,7 +866,8 @@ void set_tree(flyx_seq* s, const flyx_plan* p, const flyx_gen_params* g) {
 }
 
 void check_ple_io(flyx_seq* s) {
-  if (drain_failed_ple(s, sync_stream)) throw std::runtime_error("PLE packed row read failed");
+  s->ple_prefetch.check_late();
+  if (drain_failed_ple(s, sync_stream)) throw std::runtime_error("PLE packed row read failed, or took too long");
 }
 
 int refuse_unknown_state(flyx_seq* s, const char* what) {
@@ -882,7 +883,7 @@ int refuse_unknown_state(flyx_seq* s, const char* what) {
 // (state_unknown), which the caller recovers from.
 void check_idle(flyx_seq* s, bool recover) {
   if (recover && !s->pending.empty() && !s->ple_prefetch.empty())
-    sync_stream(s);  // the callback may not have reported its failure yet
+    sync_stream(s);  // the reader may not have reported its failure yet
   if (recover) drain_failed_ple(s, sync_stream);
   else check_ple_io(s);
   if (recover && !s->pending.empty()) {
@@ -2547,6 +2548,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     {
       paged::ExpertCacheTurn turn(s->m, s->st);
       if (it != s->graph.end()) {
+        s->ple_prefetch.expect_round();
         if (it->second.segs.empty()) {
           CK(cudaGraphLaunch(it->second.exec, s->st));
         } else {
@@ -3454,12 +3456,12 @@ int seq_limits(flyx_seq* s, int32_t prompt_end, flyx_seq_limits* out) {
   out->checkpoint_floor = s->dring.checkpoint_floor(prompt_end);
   // A prompt pass reads the bound decode layout's weights where its rounds do, and stages the pageable experts its rows
   // route to into the group tables as they do (MoeRun::paged_experts): none where they run experts or dense layers on
-  // the CPU, stream dense layers through the decode dense ring (rounds alone), or keep pageable experts in a layer
-  // whose prompt GEMMs do not all read the tables (paged_pass_reads_tables).
+  // the CPU, stream dense layers through the decode dense ring (rounds alone), or keep pageable experts or the expert
+  // cache in a layer whose prompt GEMMs do not all read the tables (paged_pass_reads_tables).
   std::shared_lock residency(s->m->residency_mu);
   const flyx_bmodel* m = s->m;
   const bool passes_read = !m->paged_any_cpu_decode && !m->paged_any_cpu_dense_decode &&
-                           !m->paged_streamed_dense_decode && !m->paged_pageable_pass_unread;
+                           !m->paged_streamed_dense_decode && !m->paged_pass_unread;
   out->bound_rows = passes_read ? std::max(s->own.bound_pass_rows, 0) : 0;
   return 0;
 }

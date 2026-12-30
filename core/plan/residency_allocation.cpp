@@ -82,7 +82,6 @@ struct Item {
   double saved_per_byte = 0.0;   // ms, as the waits were before anything was kept
   bool releases_host = false;    // kept, it needs no host copy
   bool pageable = false;
-  bool only_for_spill = false;   // no time saved: only its pinned bytes are of use, to a spilled weight
 };
 
 class Allocator {
@@ -164,11 +163,6 @@ class Allocator {
       // 0's pull can take that much more of its arena.
       tail_credit_ = less(measure_.held_vram_bytes, floor_.walk.held_peak_bytes);
     }
-    // While host tiers are still open, a resident with no host copy also frees pinned bytes for a spilled weight.
-    // Where that is all it does, it may use only what the decode pool leaves idle.
-    const uint64_t pool = p_.input.decode_held_peak_bytes ? p_.input.decode_held_peak_bytes : UINT64_MAX;
-    idle_pool_ = less(less(pool, measure_.held_vram_bytes), rows);
-    if (floor_.feasible && p_.input.fixed_host_pageable.empty()) spilled_ = measure_.pageable_bytes;
   }
 
   // The uncovered milliseconds at each deadline.  The pull before the pass is one job, whose wait counts once.
@@ -212,8 +206,6 @@ class Allocator {
     w.saved_per_byte = gain / double(w.bytes);
     const bool relieves_host = w.releases_host && (ram_deficit_ || (pinned_deficit_ && !w.pageable));
     if (gain > kMsEps || (gain >= -kMsEps && w.extra_move_ms > 0) || relieves_host) return w;
-    w.only_for_spill = true;
-    if (spilled_ && w.releases_host && gain >= -kMsEps && w.bytes <= idle_pool_) return w;
     return std::nullopt;
   }
 
@@ -228,8 +220,8 @@ class Allocator {
     const ResidencySolverInput& in = p_.input;
     const double bytes = double(w.bytes);
     const uint8_t source = in.move_in_source.empty() ? kMoveInUnknown : in.move_in_source[w.id];
-    const bool loads = in.price_move_in && (source == kMoveInNoDeviceCopy || source == kMoveInUnknown);
-    const bool retires = in.price_move_in && source == kMoveInDeviceOnly;
+    const bool loads = source == kMoveInNoDeviceCopy || source == kMoveInUnknown;
+    const bool retires = source == kMoveInDeviceOnly;
     const double d2h = in.speeds.pcie_d2h_bytes_per_ms > 0 ? in.speeds.pcie_d2h_bytes_per_ms : link_;
     const PassTiming& t = floor_.timing;
     const bool returns = !in.decode_resident_in_other_phase.empty() && in.decode_resident_in_other_phase[w.id] &&
@@ -243,7 +235,6 @@ class Allocator {
   // Keeps `w` if it still fits; one that is not required, only if it still saves time as the waits are now.
   void promote(const Item& w, bool required) {
     if (choice_.resident[w.id] || w.bytes > weight_room_) return;
-    if (w.only_for_spill && (spilled_ == 0 || w.bytes > idle_pool_)) return;
     uint64_t arena_drop = 0;
     if (arena_credit_ > 0) arena_drop = std::min(demand_->peak_drop_without(int(w.id), w.bytes), arena_credit_);
     uint64_t tail_drop = 0;
@@ -258,16 +249,13 @@ class Allocator {
 
     choice_.resident[w.id] = 1;
     out_.promoted.push_back(int(w.id));
-    out_.relieved_spill = out_.relieved_spill || w.only_for_spill;
     out_.changed = true;
     weight_room_ -= w.bytes;
-    idle_pool_ = less(idle_pool_, w.bytes);
     spare_ -= net;
     arena_credit_ -= arena_drop;
     tail_credit_ -= tail_drop;
     if (arena_credit_ > 0) demand_->remove(int(w.id), w.bytes);
     if (w.releases_host) {
-      spilled_ = less(spilled_, w.bytes);
       ram_deficit_ = less(ram_deficit_, w.bytes);
       if (!w.pageable) pinned_deficit_ = less(pinned_deficit_, w.bytes);
     }
@@ -290,8 +278,6 @@ class Allocator {
   uint64_t weight_room_ = 0;  // for all residents together
   uint64_t arena_credit_ = 0;  // the most the stream arena may still be counted to shrink
   uint64_t tail_credit_ = 0;
-  uint64_t idle_pool_ = 0;
-  uint64_t spilled_ = 0;      // pageable bytes that would rather be pinned
   uint64_t pinned_deficit_ = 0;
   uint64_t ram_deficit_ = 0;
   std::vector<double> wait_;

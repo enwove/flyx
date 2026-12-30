@@ -14,6 +14,7 @@
 #include "bench/microbench/tune_files.h"
 #include "core/modelfile/modelfile.h"
 #include "flyx/backend_abi.h"
+#include "models/drafters/directory.h"
 
 namespace flyx::bench {
 namespace {
@@ -220,7 +221,7 @@ bool is_non_gemm_2d(const std::string& name, bool own_head, bool drafter_only) {
   for (const char* s : kExactSkip)
     if (name == s) return true;
   static constexpr const char* kSuffixSkip[] = {
-      "predecessor_codebook", "successor_codebook", "markov_w1.weight",     "ssm_conv1d.weight",
+      "markov_w1.weight",     "ssm_conv1d.weight",
       ".gdn.conv",            "attn_k_conv.weight", "attn_v_conv.weight",   "attn_post_conv.weight",
       "ffn_post_conv.weight", "attn_q_clip.weight", "attn_rel_clip.weight", "attn_rel_bias.weight",
       "ffn_gate_inp_shexp.weight",
@@ -243,12 +244,24 @@ bool is_dflash_ctx_drafter(const ModelFile::Contents& c) {
   return false;
 }
 
-}  // namespace
+// A block drafter with its own config.json as the engine reads it: its canonical config and "draft.*" tensors.
+ModelFile::Contents canonical_drafter(const ModelFile::Contents& published) {
+  models::drafters::DirectoryDraft d = models::drafters::directory_draft(published);
+  ModelFile::Contents c;
+  c.header = {{"kind", "drafter"}, {"draft", std::move(d.config)}};
+  for (const auto& [name, view] : d.tensors) {
+    c.index[name] = c.tensors.size();
+    c.names.push_back(name);
+    c.tensors.push_back(view);
+  }
+  return c;
+}
 
-bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::string* err) {
-  ModelFile file;
-  const ModelFile::Contents* c = nullptr;
-  if (!open_contents(path, &file, &c, err)) return false;
+void contents_matrices(const ModelFile::Contents& contents, std::vector<FileMatrix>* out) {
+  ModelFile::Contents canonical;
+  const ModelFile::Contents* c = &contents;
+  if (!c->directory_config.is_null() && c->header["draft"]["kind"] != "gemma4_mtp")  // which reads its own names
+    c = &(canonical = canonical_drafter(contents));
 
   // The embedding's rows are read, not multiplied, unless it is the head too (no output head tensor).
   const bool own_head = find_tensor(*c, "output.weight") != nullptr || find_tensor(*c, "target.lm_head") != nullptr ||
@@ -368,18 +381,13 @@ bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::s
     for (const LayerInfo& li : layers) {
       if (li.style == LayerStyle::kGguf && starts_with(li.prefix, "blk.")) draft_layers.push_back(&li);
       else if (li.style == LayerStyle::kFlyx && starts_with(li.prefix, "draft.L")) draft_layers.push_back(&li);
-      else if (li.style == LayerStyle::kHf) draft_layers.push_back(&li);
     }
     std::sort(draft_layers.begin(), draft_layers.end(),
               [](const LayerInfo* a, const LayerInfo* b) { return a->index < b->index; });
     std::vector<StackMember> ctx_ms;
     for (const LayerInfo* li : draft_layers) {
-      const std::string k_suf = li->style == LayerStyle::kGguf   ? "attn_k.weight"
-                                : li->style == LayerStyle::kFlyx ? "attn.k"
-                                                                 : "self_attn.k_proj.weight";
-      const std::string v_suf = li->style == LayerStyle::kGguf   ? "attn_v.weight"
-                                : li->style == LayerStyle::kFlyx ? "attn.v"
-                                                                 : "self_attn.v_proj.weight";
+      const std::string k_suf = li->style == LayerStyle::kGguf ? "attn_k.weight" : "attn.k";
+      const std::string v_suf = li->style == LayerStyle::kGguf ? "attn_v.weight" : "attn.v";
       const std::string kn = li->prefix + k_suf, vn = li->prefix + v_suf;
       const flyx_tensor_view* tk = find_tensor(*c, kn);
       const flyx_tensor_view* tv = find_tensor(*c, vn);
@@ -398,6 +406,21 @@ bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::s
     if (!t || t->ndim != 2 || t->shape[0] <= 0 || t->shape[1] <= 0 || t->shape[0] > INT_MAX || t->shape[1] > INT_MAX)
       continue;
     out->push_back({t->dtype, int(t->shape[0]), int(t->shape[1]), name});
+  }
+}
+
+}  // namespace
+
+bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::string* err) {
+  ModelFile file;
+  const ModelFile::Contents* c = nullptr;
+  if (!open_contents(path, &file, &c, err)) return false;
+  try {
+    contents_matrices(*c, out);
+    for (int i = 0; i < file.bundled(); ++i)
+      if (file.companion_role(i) == ModelFile::CompanionRole::Drafter) contents_matrices(file.companion(i), out);
+  } catch (const std::exception& e) {  // a drafter whose config or tensors its reader refuses
+    return *err = path + ": " + e.what(), false;
   }
   return true;
 }

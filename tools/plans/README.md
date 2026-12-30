@@ -122,12 +122,12 @@ The default search follows the backend's row limits. Use `--max-sub-rows` to cap
 An infeasible explicit split fails. A diagnostic search never replaces the automatic winner in cache.
 The summary includes the estimated time to move weights in, run the passes and return to decode.
 
-`solve_prefill_residency` (with `emit_hand_plan_json`) writes its winner as a plan file and reads it back before
+`export_hand_plan` (`core/plan/hand_plan_export.h`) writes the solved plan as a plan file and reads it back before
 it returns it. The file has to hold every decision the solve made: keep for each object; ownership; hold for
 streamed objects; host tier for every object except a single-copy resident; and `pull_ahead` and `stage_ahead`
 exactly. The rules are written per kind, from a base rule, then visit, layer and part rules, and only fields
 that change something are written. If the file built on the solved manifest does not reproduce those decisions,
-the solve fails and returns no file. The same happens for decisions no file can state, with an error that names
+the export fails and returns no file. The same happens for decisions no file can state, with an error that names
 the objects:
 - two objects with no layer or visit owner, the same part and different placements;
 - a single copy that is streamed;

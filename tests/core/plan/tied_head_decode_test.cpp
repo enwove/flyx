@@ -87,7 +87,6 @@ HardwareSpeeds speeds() {
   sp.stage_bytes_per_ms = 15.0e6;
   sp.decode_copy_bytes_per_ms = 25.0e6;
   sp.host_read_bytes_per_ms = 25.0e6;
-  sp.pcie_mapped_bytes_per_ms = 25.0e6;
   sp.gpu_hbm_bytes_per_ms = 400.0e6;
   sp.gpu_compute_flops_per_ms = 70.0e9;
   sp.gpu_attn_flops_per_ms = 60.0e9;

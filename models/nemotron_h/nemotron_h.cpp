@@ -27,21 +27,6 @@ struct Config {
   int trained_ctx = 0;
 };
 
-// A per-layer array of `layers` counts (a scalar: every layer's).
-std::vector<int> layer_counts(const GgufMeta& m, const char* key, int layers) {
-  const auto& v = m.at(key);
-  if (v.is_number_integer()) return std::vector<int>(size_t(layers), m.count(key, 0));
-  if (!v.is_array() || v.size() != size_t(layers))
-    throw std::runtime_error(std::string("GGUF ") + key + ": not a count a layer");
-  std::vector<int> out;
-  for (const auto& e : v) {
-    if (!e.is_number_integer() || e.get<int64_t>() < 0 || e.get<int64_t>() > INT_MAX)
-      throw std::runtime_error(std::string("GGUF ") + key + ": out of range");
-    out.push_back(e.get<int>());
-  }
-  return out;
-}
-
 Config read_config(const ModelFile& file) {
   if (!GgufMeta::is(file)) throw std::runtime_error("Nemotron-H is read from its GGUF file");
   const GgufMeta m(file);
@@ -52,8 +37,8 @@ Config read_config(const ModelFile& file) {
   c.n_heads = m.count("attention.head_count");
   c.head_dim = m.head_dim(c.hidden, c.n_heads, "");
   if (c.layers > kMaxLayers) throw std::runtime_error("too many layers");
-  c.n_kv = layer_counts(m, "attention.head_count_kv", c.layers);
-  c.inter = layer_counts(m, "feed_forward_length", c.layers);
+  c.n_kv = m.counts("attention.head_count_kv", c.layers);
+  c.inter = m.counts("feed_forward_length", c.layers);
   c.n_experts = m.count("expert_count");
   c.top_k = m.count("expert_used_count");
   c.expert_inter = m.count("expert_feed_forward_length");
@@ -96,17 +81,10 @@ class NemotronH final : public common::DecoderTreeModel {
  public:
   explicit NemotronH(const ModelFile& file) : common::DecoderTreeModel(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
-  std::vector<flyx_node> prefill_program() const override { return decoder_prefill_program(drafter_reg_); }
-  std::vector<flyx_node> round_program(int width, int d, bool given) const override {
-    if (width > 0 && !given) throw std::logic_error("Nemotron-H holds no drafter of its own");
-    return decoder_round_program(drafter_reg_, width, d, given);
-  }
 
  private:
   int mamba(int layer, const Config& c);
   int moe(int layer, const Config& c);
-
-  drafters::DrafterRegistry drafter_reg_;
 };
 
 int NemotronH::mamba(int layer, const Config& c) {
@@ -201,8 +179,8 @@ bool NemotronH::build(const ModelFile& file, const ModelOptions& o, std::string*
   if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
 
   Tables& T = tables_;
-  const int embed = T.embed_block(c.hidden, c.vocab, gguf_name);
-  const int head = T.head_block(c.hidden, c.vocab, embed, 0.0, c.eps, gguf_name);
+  embed_ = T.embed_block(c.hidden, c.vocab, gguf_name);
+  head_ = T.head_block(c.hidden, c.vocab, embed_, 0.0, c.eps, gguf_name);
   std::vector<int> mixers, ffns;  // the tree's layers: a mixer and the MoE after it, if one is
   for (int i = 0; i < c.layers; ++i) {
     const size_t at = size_t(i);
@@ -223,7 +201,7 @@ bool NemotronH::build(const ModelFile& file, const ModelOptions& o, std::string*
     ffns.push_back(-1);
   }
   finish(c.hidden, c.vocab);
-  init_decoder_tree(kArch, embed, head, std::move(mixers), std::move(ffns));
+  init_decoder_tree(kArch, std::move(mixers), std::move(ffns));
   return true;
 }
 

@@ -49,7 +49,7 @@ struct Model {
 EngineOptions options(bool gather, int experts) {
   EngineOptions o;
   o.backend = "cuda";
-  o.backend_options = std::string("expert_cache_mb=0,pass_gather=") + (gather ? "1" : "0");
+  o.backend_options = std::string("expert_cache=0,pass_gather=") + (gather ? "1" : "0");
   o.prefill_chunk = 32;
   o.max_ctx = 512;
   o.decode_experts = experts;

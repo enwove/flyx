@@ -282,16 +282,18 @@ void test_op_sizing_formulas() {
   check(dec_part == 8ull * 24 * 64 * (128 + 2) * 4, "Decode partials use 64 splits (kRoundSplits)");
 
   // MoE pairs & tasks: sizeof(MoeTask) == 12 (not 16) + 3 class counts, each aligned to 256 B (state.cpp:780,936-939)
-  check(op_sizing::moe_pairs_and_tasks_bytes(32768, 8) == 32768ull * 8 * (4 + 12) + 256,
+  check(op_sizing::moe_pairs_and_tasks_bytes(32768, 8, 128) == 32768ull * 8 * (4 + 12) + 256,
         "MoE pairs & tasks uses sizeof(MoeTask) = 12 + kMoeTaskClasses * 4 (256-byte take() alignment)");
 
   // MoE NVFP4 W4A4 vs Q8 MMQ staging at 32768 rows (Inkling-2-Mini dims)
-  const uint64_t nvfp4_stage = op_sizing::moe_stage_bytes(32768, 2304, 8, 1152, true, FLYX_DT_GGML_NVFP4, false);
-  const uint64_t q8_stage = op_sizing::moe_stage_bytes(32768, 2304, 8, 1152, true, FLYX_DT_GGML_Q8_0, false);
+  const uint64_t nvfp4_stage = op_sizing::moe_stage_bytes(32768, 2304, 8, 1152, {.nvfp4 = true});
+  const uint64_t q8_stage = op_sizing::moe_stage_bytes(32768, 2304, 8, 1152, {.q8_blocks = true});
   check(nvfp4_stage == op_sizing::moe_a4_stage_bytes(32768 * 8, 1152),
         "NVFP4 MoE stage matches moe_a4_fast_bytes (325 MiB)");
   check(q8_stage > nvfp4_stage && q8_stage == op_sizing::moe_q8_stage_bytes(32768ull * 8 * 1152),
         "Q8_0 MoE stage matches moe_q8_stage_bytes (396 MiB)");
+  check(op_sizing::moe_stage_bytes(32768, 2304, 8, 1152, {.nvfp4 = true, .q8_blocks = true}) == q8_stage,
+        "NVFP4 experts beside Q8_0 ones: the pass's 8-bit rows too");
 
   // Beside an HC MTP the backend stages GEMM inputs for max(rows, streams) (state.cpp scratch_rows): a 3-row prefix
   // extension of a 4-stream trunk carves 4 rows' GEMM staging in its layers and in a block drafter's context.
@@ -672,7 +674,7 @@ void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
     body.children.push_back(std::move(layer));
   }
   root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(5120, 248320, 350ull << 20, /*tied=*/false, 0, true, FLYX_DT_GGML_Q6_K));
+  root.children.push_back(tb.make_head(5120, 248320, 350ull << 20, /*tied=*/false, true, FLYX_DT_GGML_Q6_K));
 
   // 1) Prefill pass-by-pass with zero custom hooks
   ManifestRequest pbp;
@@ -762,7 +764,7 @@ void test_shared_embed_reads() {
     }
     dr.scratch_fn = no_ws;
     root.children.push_back(std::move(dr));
-    root.children.push_back(tb.make_head(kH, kVocab, 256, /*tied=*/false, 0, false, FLYX_DT_BF16, no_ws));
+    root.children.push_back(tb.make_head(kH, kVocab, 256, /*tied=*/false, false, FLYX_DT_BF16, no_ws));
     root.children.back().weights[0].embed_read = r.head;
     return root;
   };
@@ -934,7 +936,7 @@ void test_window_drafter_tail_taps() {
       return {{"context", uint64_t(rows) * 1024, {}}};
     };
     root.children.push_back(std::move(dr));
-    root.children.push_back(tb.make_head(kH, kVocab, 256, /*tied=*/false, 0, false, FLYX_DT_BF16, no_ws));
+    root.children.push_back(tb.make_head(kH, kVocab, 256, /*tied=*/false, false, FLYX_DT_BF16, no_ws));
     return root;
   };
   auto geometry = std::make_shared<interfaces::SessionKvGeometry>();
@@ -1127,14 +1129,14 @@ void test_generic_moe_workspace() {
   const uint64_t row_elems = uint64_t(K) * I;
   op_sizing::MoeStageFormats mxfp4{};
   mxfp4.mxfp4_only = mxfp4.pass_view = true;
-  check(op_sizing::generic_moe_stage_bytes(R, H, K, I, mxfp4) == op_sizing::moe_q8_stage_bytes(R * row_elems),
+  check(op_sizing::moe_stage_bytes(R, H, K, I, mxfp4) == op_sizing::moe_q8_stage_bytes(R * row_elems),
         "MXFP4 experts' stage: a pass's 8-bit rows");
   op_sizing::MoeStageFormats mxfp4_bf16 = mxfp4;
   mxfp4_bf16.bf16_inputs = true;
-  check(op_sizing::generic_moe_stage_bytes(R, H, K, I, mxfp4_bf16) == R * row_elems * 2,
+  check(op_sizing::moe_stage_bytes(R, H, K, I, mxfp4_bf16) == R * row_elems * 2,
         "MXFP4 experts with bf16 inputs: a pass's bf16 rows, larger than its 8-bit ones");
   op_sizing::MoeStageFormats blocks{};  // GGML block experts: the bf16 view keeps chunks of 256 rows
-  check(op_sizing::generic_moe_stage_bytes(R, H, K, I, blocks) ==
+  check(op_sizing::moe_stage_bytes(R, H, K, I, blocks) ==
             std::max(256 * row_elems * 2, op_sizing::moe_q8_stage_bytes(R * row_elems)),
         "GGML block experts' stage: 256 bf16 rows, a pass's 8-bit rows");
 
@@ -1157,7 +1159,7 @@ void test_generic_moe_workspace() {
   const uint64_t kept = a(R * uint64_t(H) * 4) + a(pairs * 4) + a(pairs * 4);  // post_raw, ids, weights
   const uint64_t exec = a(pairs * std::max(2 * I, H) * 4) + a(pairs * I * 4) + a(pairs * 4) +
                         a(op_sizing::moe_task_room_bound(int(pairs), E) * 12) + a(op_sizing::kMoeTaskClasses * 4) +
-                        a(op_sizing::generic_moe_stage_bytes(R, H, K, I, mxfp4));
+                        a(op_sizing::moe_stage_bytes(R, H, K, I, mxfp4));
   check(op_sizing::generic_moe_exec_bytes(R, moe) == exec,
         "MoE execution buffers: gate|up rows, activations, pairs, tasks, task classes and stage, each 256-aligned");
 
@@ -1505,11 +1507,11 @@ void test_inkling2_drafter_tree_delegation() {
   }
   const flyx_model_desc plain_view = plain_d.view();
   const ModuleNode plain_tree = inkling2::build_inkling_model_tree(base_spec, plain_view);
-  check(find_kind_node(plain_tree, ModuleKind::drafter) == nullptr && plain_tree.dims.qsa_index_dim == 0 &&
-            plain_tree.dims.gdn_nk == 0 && plain_tree.dims.gdn_nv == 0 && !plain_tree.dims.hc,
+  check(find_kind_node(plain_tree, ModuleKind::drafter) == nullptr && plain_tree.workspace->k_max == 64 &&
+            plain_tree.workspace->cx == 0 && plain_tree.workspace->ckv == 0 && !plain_tree.workspace->q8_parts,
         "Inkling-2 tree with plain desc has no drafter node and zero drafter workspace widening");
 
-  // 2) DSpark description: paged_drafter_node + widen_workspace populate dims, parts, KV states, taps, and root dims.
+  // 2) DSpark description: paged_drafter_node + widen_workspace populate dims, parts, KV states, taps, and the workspace.
   MiniDesc dspark_d = plain_d;
   {
     const flyx_norm no_norm{-1, 0, 0.0, 0.0};
@@ -1550,8 +1552,8 @@ void test_inkling2_drafter_tree_delegation() {
             ds_dr->weights.size() == 3 && ds_dr->states.size() == 2 && ds_dr->inputs.size() == 2 &&
             ds_dr->outputs.size() == 1,
         "Inkling-2 DSpark drafter node carries exact dims, 1+2 weight parts, 2 KV states, 2 taps, and draft_tokens");
-  check(dspark_tree.dims.qsa_index_dim == 192 && dspark_tree.dims.gdn_nk == 64 && dspark_tree.dims.gdn_nv == 64,
-        "Inkling-2 DSpark root dims widen via drafters::widen_workspace");
+  check(dspark_tree.workspace->k_max == 192 && dspark_tree.workspace->cx == 64 && dspark_tree.workspace->ckv == 64,
+        "Inkling-2 DSpark's workspace widens via drafters::widen_workspace");
 
   // 3) Sliding-window Q8 DFlash2 description: sets sliding_window, shared_inter, q8_parts, and stacked ckv.
   MiniDesc df_d = plain_d;
@@ -1586,14 +1588,45 @@ void test_inkling2_drafter_tree_delegation() {
             df_dr->dims.lora_rank == 4 && df_dr->weights.size() == 3 && df_dr->states.size() == 1 &&
             std::get<KvCache>(df_dr->states[0].data).layers == 2,
         "Inkling-2 sliding-window DFlash2 drafter node sets sliding_window, shared_inter, and stage_taps");
-  check(df_tree.dims.hc && df_tree.dims.qsa_index_dim == 256 && df_tree.dims.gdn_nk == 64 &&
-            df_tree.dims.gdn_nv == 128,
+  check(df_tree.workspace->q8_parts && df_tree.workspace->k_max == 256 && df_tree.workspace->cx == 64 &&
+            df_tree.workspace->ckv == 128,
         "Inkling-2 DFlash2 widens q8_parts, k_max (n_taps*H), cx, and stacked ckv via widen_workspace");
   ManifestRequest dec;
   dec.phase = ManifestPhase::decode, dec.round_rows = 8, dec.context = 256, dec.speculation = true;
   const GeneratedManifest gm = inkling2::generate_manifest(df_tree, dec);
   check(gm.manifest.refusal.empty() && plan::walk(gm.manifest, plan::floor_plan(gm.manifest)).valid,
         "Inkling-2 DFlash2 manifest via paged_drafter_node walks validly");
+
+  // 4) An NVFP4 matrix that takes NVFP4 inputs in prompt passes, and an adapter on the attention: every step's staging
+  // holds the float32 rows those inputs are rounded from, and its rows the adapter's projections.
+  MiniDesc fp4_d = plain_d;
+  {
+    flyx_block rb{};
+    rb.kind = FLYX_BLOCK_REL_ATTN;
+    auto& r = rb.rel_attn;
+    r.hidden = 64, r.n_heads = 4, r.n_kv = 2, r.head_dim = 16;
+    r.q = fp4_d.w({64, 64}, FLYX_DT_NVFP4);
+    fp4_d.weights[size_t(r.q)].activations = FLYX_ACT_NVFP4_BF16;
+    r.lora[FLYX_REL_LIN_Q].rank = r.lora[FLYX_REL_LIN_GATE].rank = 8, r.lora[FLYX_REL_LIN_K].rank = 12;
+    r.lora[FLYX_REL_LIN_O].rank = 8;
+    fp4_d.add(rb);
+  }
+  const flyx_model_desc fp4_view = fp4_d.view();
+  const ModuleNode fp4_tree = inkling2::build_inkling_model_tree(base_spec, fp4_view);
+  check(fp4_tree.workspace->f32_rows && !plain_tree.workspace->f32_rows && fp4_tree.workspace->lora == 16,
+        "Inkling-2's workspace: float32 rows for NVFP4 inputs, the widest of an adapter's stacked and lone ranks");
+  ManifestRequest wide;
+  wide.phase = ManifestPhase::prefill, wide.rows = wide.pass_rows = 2048, wide.context = 4096;
+  const auto least = [&](const ModuleNode& t) {
+    uint64_t b = UINT64_MAX;
+    for (const auto& st : inkling2::generate_manifest(t, wide).manifest.steps)
+      if (st.kind == interfaces::StepKind::layer) b = std::min(b, st.workspace_bytes());
+    return b;
+  };
+  const uint64_t staged = op_sizing::gemm_scratch_bytes(2048, 64, false, true, false, true) -
+                          op_sizing::gemm_scratch_bytes(2048, 64, false);
+  check(staged > 0 && least(fp4_tree) >= least(plain_tree) + staged,
+        "Inkling-2's prompt steps reserve the staging of NVFP4 inputs");
 }
 
 }  // namespace

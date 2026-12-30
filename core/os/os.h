@@ -2,7 +2,6 @@
 // Everything that differs between operating systems lives behind this header.
 #pragma once
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -11,6 +10,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "core/os/cgroup_memory.h"
 
 namespace flyx::os {
 
@@ -276,30 +277,7 @@ struct HostMemory {
   uint64_t process_anon = 0;                    // process private resident bytes (Linux RssAnon / Windows PrivateWorkingSetSize)
   uint64_t process_file = 0;                    // process file-backed resident bytes (Linux RssFile / Windows shared file WS)
   uint64_t process_shmem = 0;                   // process shared resident bytes (Linux RssShmem / Windows SharedCommitUsage)
-  bool cgroup_v2 = false;                       // true when a Linux cgroup v2 hierarchy was read
-  uint64_t cgroup_limit = UINT64_MAX;           // tightest cgroup limit (UINT64_MAX when unlimited)
-  uint64_t cgroup_available = UINT64_MAX;       // least cgroup headroom (UINT64_MAX when unlimited)
-  uint64_t cgroup_non_file_available = UINT64_MAX;  // v2: least per-level (limit - max(held, anon + shmem + unreclaimable kernel))
-  uint64_t cgroup_pinnable_available = UINT64_MAX;  // v2: least per-level headroom for cuMemCreate(HOST) (reuses kernel_reclaimable)
-  uint64_t cgroup_current = 0;                  // cgroup memory.current (of tightest-headroom level)
-  uint64_t cgroup_anon = 0;                     // cgroup memory.stat: anon
-  uint64_t cgroup_shmem = 0;                    // cgroup memory.stat: shmem
-  uint64_t cgroup_kernel = 0;                   // cgroup memory.stat: kernel
-  uint64_t cgroup_slab_reclaimable = 0;         // cgroup memory.stat: slab_reclaimable
-  uint64_t cgroup_kernel_reclaimable = 0;       // idle driver-pooled kernel pages reusable by cuMemCreate(HOST)
-  uint64_t cgroup_file_mapped = 0;              // cgroup memory.stat: file_mapped
-  uint64_t cgroup_active_file = 0;              // cgroup memory.stat: active_file
-  uint64_t cgroup_inactive_file = 0;            // cgroup memory.stat: inactive_file
-  uint64_t cgroup_swap_limit = UINT64_MAX;      // cgroup memory.swap.max (0 when swap disabled; UINT64_MAX unlimited)
-
-  bool cgroup_limited() const { return cgroup_limit != UINT64_MAX; }
-  uint64_t cgroup_held() const {
-    const uint64_t file =
-        cgroup_active_file > UINT64_MAX - cgroup_inactive_file ? UINT64_MAX : cgroup_active_file + cgroup_inactive_file;
-    const uint64_t reclaimable =
-        file > UINT64_MAX - cgroup_slab_reclaimable ? UINT64_MAX : file + cgroup_slab_reclaimable;
-    return cgroup_current - std::min(cgroup_current, reclaimable);
-  }
+  CgroupMemory cgroup;                          // the Linux memory cgroup's, no limit elsewhere
 };
 HostMemory host_memory();
 

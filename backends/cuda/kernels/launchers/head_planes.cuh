@@ -1,8 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A Q8_0 head held as two planes of its codes (BlockMat::planes, head_planes.cu): the top six bits of every code in
-// one, the low two bits in the other, the same bytes as the codes.  A greedy round's choice reads the high plane of
-// every row of the head and both planes of the few rows that can still be the argmax (head_screen_pick); everything
-// else that reads the head reads both planes, with the bits it has on the codes as blocks_pack lays them out.
+// one, the low two bits in the other, the same bytes as the codes.  A round that chooses among its few largest logits
+// reads the high plane of every row of the head and both planes of the few rows that can still be among them
+// (head_screen_logits); everything else that reads the head reads both planes, with the bits it has on the codes as
+// blocks_pack lays them out.
 #pragma once
 
 #include <cstddef>
@@ -31,29 +32,21 @@ void head_planes_embed(const int* tokens, const BlockMat& W, int H, float* x, in
 void head_planes_dots(const BlockMat& W, int K, const int* idx, const int* count, float* out, size_t ld, int cap,
                       const float* x, int ldx, int rows, cudaStream_t st, const Launch* L);
 
-// The scratch of a pick of V tokens: bounds, head_screen_parts(V) floats a row (each block of the screen's largest
-// lower bound: at most V / 16 + 1 of them); part_v / part_i, a value and an index a row per kHeadPickChunk tokens.
-constexpr int kHeadPickChunk = 4096;
+// What a screen takes beyond the GEMM's: bounds, scratch of 2 head_screen_parts(V) floats a row; G, a captured round's
+// request (null: every row chooses greedily).
 int head_screen_parts(int V);
-struct HeadPick {
+struct HeadScreen {
   float* bounds = nullptr;
-  float* part_v = nullptr;
-  int* part_i = nullptr;
-  int* choice = nullptr;  // [rows]: the greedy token of each row
-  // A captured round's request (null: every row chooses greedily): the screen where its rows choose the largest logit
-  // with no mask (screens(G)), else the logits, for choose_rows told the round was screened to choose from.  Each
-  // kernel reads G and returns at once where the request does not take it, so one graph serves every request.
   const DevGen* G = nullptr;
 };
-// The greedy choice of each of a round's rows (1..kHeadScreenRows, staged in 8 bits as a round's, gemm_blocks_staged's
-// inputs) on a head W held as planes: the token of the largest logit gemm_blocks_staged would give, the lowest of
-// equal ones, 0 where none is a number (argmax_rows' rule).  hi [rows][ld] (ld >= V) is left with an upper bound of
-// every logit, not the logits.  With p.G, where the request does not screen: choice untouched and hi the logits
-// gemm_blocks_staged gives (of W's first V tokens).  A round of more rows takes the GEMM on the tensor cores and its
-// choice: the screen's products of every row on the dp4a units cost more there than the low plane's bytes it saves.
-// The rows come from L's scratch, as does a counter a row (Scratch::round_count, zero between launches): the last of
-// a row's pick blocks to finish chooses.
+// The logits choose_rows needs of a round's rows (1..kHeadScreenRows, staged in 8 bits as a round's) on a head W held
+// as planes: y [rows][ld] = what gemm_blocks_staged gives (of W's first V tokens) for every token the request can
+// choose, -inf for the others, where it chooses greedily or among a top_k of up to 64 with no mask; every logit for
+// any other request (each kernel reads G and returns at once where the request does not take it, so one graph serves
+// them all).  A round of more rows takes the GEMM on the tensor cores: the screen's products of every row on the dp4a
+// units cost more there than the low plane's bytes it saves.
 constexpr int kHeadScreenRows = 8;
-void head_screen_pick(const BlockMat& W, int K, int V, int rows, float* hi, int ld, const HeadPick& p, const Launch& L);
+void head_screen_logits(const BlockMat& W, int K, int V, int rows, float* y, int ld, const HeadScreen& s,
+                        const Launch& L);
 
 }  // namespace flyx::cuda

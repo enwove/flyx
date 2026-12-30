@@ -7558,7 +7558,8 @@ void test_paged_separate_gate_up(bool swap_groups) {
     }
   };
   flyx_open_options sk_opts{};
-  sk_opts.options = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000";
+  // (no expert cache: a cached layer's rounds read its table alone, and the swaps below run the bank loop too)
+  sk_opts.options = "moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000,expert_cache=0";
   CloseGuard sk_g{api, nullptr};
   EXPECT(api->open(&d, &sk_opts, &sk_g.m) == 0 && sk_g.m != nullptr);
   if (!sk_g.m) return;
@@ -10279,10 +10280,12 @@ void test_stage1_monotonic_dual_copy_and_single_copy_pool() {
   rt.clear();
 }
 
-// Two experts whose bytes a round exchanged on the device (ObjectTable::exchange_contents): keys, owners and host copies
-// follow the bytes, addresses stay, so a plan with the new names moves nothing and one with the old names (an older
-// layout) brings the named experts back.  Objects of different sorts or with bytes only the device holds are refused.
-void test_exchange_contents_between_decode_plans() {
+// Two experts whose bytes a round exchanged (ObjectTable::exchange_names, ::exchange_host_places): keys and owners
+// follow the bytes, device addresses stay, so a plan with the new names moves nothing and one with the old names (an
+// older layout) brings the named experts back.  An expert with a host copy leaves the device for that copy's place; one
+// on the device alone for the place of the expert that came in.  Objects of different sorts or with device writes the
+// host copy lacks are refused.
+void test_exchange_experts_between_decode_plans() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
   constexpr int kExperts = 4;
@@ -10375,11 +10378,12 @@ void test_exchange_contents_between_decode_plans() {
   const int t0 = tid_of(ex[0]), t2 = tid_of(ex[2]);
   EXPECT(device_holds(t0, ex[0]) && device_holds(tid_of(ex[1]), ex[1]));
 
-  // A round copies expert 2 over expert 0.
+  // A round copies expert 2 over expert 0, which has its host copy.
   const uint8_t* slot = rt.resident_device_ptr(t0);
   CK(cudaMemcpy(const_cast<uint8_t*>(slot), rt.objects().get(t2).host_ptr(), g, cudaMemcpyHostToDevice));
   const uint64_t changes = rt.objects().weight_changes();
-  rt.objects().exchange_contents(t0, t2);
+  rt.objects().exchange_names(t0, t2);
+  rt.objects().exchange_host_places(t0, t2);
   EXPECT(rt.objects().weight_changes() > changes);  // (a publish that found the weights settled looks again)
   EXPECT(tid_of(ex[2]) == t0 && tid_of(ex[0]) == t2);
   EXPECT(rt.objects().find_by_owner(ObjectClass::expert_group, int(OwnerKind::layer), 3, 2) == t0);
@@ -10397,13 +10401,31 @@ void test_exchange_contents_between_decode_plans() {
   EXPECT(device_holds(tid_of(ex[0]), ex[0]) && device_holds(tid_of(ex[1]), ex[1]));
   for (int e = 0; e < kExperts; ++e) EXPECT(host_holds(tid_of(ex[e]), ex[e]));
 
-  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_contents(tid_of(ex[0]), tid_of(dense)); }));
+  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_names(tid_of(ex[0]), tid_of(dense)); }));
   rt.objects().mark_dirty_range(tid_of(ex[0]), 0, g);
-  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_contents(tid_of(ex[0]), tid_of(ex[3])); }));
+  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_names(tid_of(ex[0]), tid_of(ex[3])); }));
   rt.objects().mark_dirty(tid_of(ex[0]), false);
-  rt.objects().clear_host_valid_range(tid_of(ex[3]), 0, g);
-  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_contents(tid_of(ex[0]), tid_of(ex[3])); }));
   EXPECT(host_holds(tid_of(ex[0]), ex[0]) && host_holds(tid_of(ex[3]), ex[3]));  // (a refusal changes nothing)
+
+  // Expert 1 on the device alone: a round puts 3 in its slot and 1 in 3's host place.
+  const int t1 = tid_of(ex[1]), t3 = tid_of(ex[3]);
+  rt.objects().release_host_backing(t1);
+  EXPECT(!rt.objects().get(t1).has_host_backing());
+  uint8_t* const place = rt.objects().get(t3).host_ptr();
+  CK(cudaMemcpy(const_cast<uint8_t*>(rt.resident_device_ptr(t1)), want[ex[3]].data(), g, cudaMemcpyHostToDevice));
+  std::memcpy(place, want[ex[1]].data(), g);
+  rt.objects().exchange_names(t1, t3);
+  EXPECT(tid_of(ex[3]) == t1 && tid_of(ex[1]) == t3 && rt.objects().get(t3).host_ptr() == place);
+  EXPECT(!rt.objects().get(t1).has_host_backing() && host_holds(t3, ex[1]) && device_holds(t1, ex[3]));
+  EXPECT(bind(decode_plan(0, 3)) == 0 && device_holds(t1, ex[3]));
+
+  // A host place changes hands with what is valid there, also with an object that has none.
+  rt.objects().exchange_host_places(t1, t3);
+  EXPECT(rt.objects().get(t1).host_ptr() == place && rt.objects().get(t1).host_range_valid(0, g));
+  EXPECT(!rt.objects().get(t3).has_host_backing() && !rt.objects().get(t3).host_range_valid(0, g));
+  EXPECT(throws_type<std::logic_error>([&] { rt.objects().exchange_host_places(t1, tid_of(dense)); }));
+  rt.objects().exchange_host_places(t3, t1);
+  EXPECT(rt.objects().get(t3).host_ptr() == place && host_holds(t3, ex[1]));
   rt.clear();
 }
 
@@ -10603,68 +10625,63 @@ void test_expert_cache_turn_beside_a_capture() {
   cache.dirty = false;
 }
 
-// Each plan forks to the copies and the projections. With split copies the first part also forks to the gate|up
-// GEMM and the remaining copies. CUDA can omit the edge from one block's last copy to the next block's first copy:
-// the join on the main stream and the next plan already order them. Capture only, as the tables point at scratch.
+// Rounds of blocks whose cache copies run beside their GEMMs (MoeRun::experts_in and experts_out): a graph captured over
+// n of them has at most the kExpertCacheForks branches a block that the round graphs' room counts (graph_keep), and at
+// least one less a block: CUDA may leave out an edge between two copies that the main stream orders already.  Captured
+// only: the tables point at scratch, and the graph is never launched.
 void test_expert_cache_beside_forks() {
+  constexpr int kBlocks = 6;
+  prepare_expert_cache();
   uint8_t* scratch = nullptr;
   CK(cudaMalloc(&scratch, 4096));
   ExpertCacheTables t;
   t.head = reinterpret_cast<ExpertCacheHead*>(scratch);
-  t.copies = reinterpret_cast<int32_t*>(scratch + 1024);
-  t.copy = reinterpret_cast<ExpertCacheCopy*>(scratch + 2048);
-  t.experts = 8;
+  t.moves = reinterpret_cast<ExpertCacheMove*>(scratch + 1024);
+  t.room = scratch;
+  t.experts = t.most_slots = 8;
   t.bytes = size_t(1) << 20;
+  t.ahead = t.bytes / 2;
   const int* ids = reinterpret_cast<const int*>(scratch + 3072);
-  cudaStream_t st = nullptr, side = nullptr;
-  cudaEvent_t fork = nullptr, join = nullptr, first_join = nullptr;
+  cudaStream_t st = nullptr;
+  SideStream in, out;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-  CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
-  CK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
-  CK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
-  CK(cudaEventCreateWithFlags(&first_join, cudaEventDisableTiming));
-  auto check = [&](size_t blocks, size_t first) {
-    cudaGraph_t graph = nullptr;
-    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-    for (size_t b = 0; b < blocks; ++b) {
-      expert_cache_beside(t, ids, 2, st, side, fork, join, first, first ? first_join : nullptr);
-      CK(cudaMemsetAsync(scratch + 3584, 0, 16, st));  // (the block's projections)
-      CK(cudaStreamWaitEvent(st, first ? first_join : join, 0));
-      CK(cudaMemsetAsync(scratch + 3600, 0, 16, st));  // (its gate|up GEMM)
-      if (first) CK(cudaStreamWaitEvent(st, join, 0));
-      CK(cudaMemsetAsync(scratch + 3616, 0, 16, st));  // (its down GEMM)
-    }
-    CK(cudaStreamEndCapture(st, &graph));
-    const GraphSize size = graph_size(graph, graph_prices(120));
-    const size_t required = (first ? 2 : 1) * blocks;
-    EXPECT(size.kernels == (first ? 3 : 2) * blocks && size.sets == 3 * blocks);
-    EXPECT(size.forks >= required && size.forks <= required + blocks - 1);
-    EXPECT(size.forks <= blocks * kExpertCacheBesideForks);
-    (void)cudaGraphDestroy(graph);
+  for (SideStream* side : {&in, &out}) create_side(side);
+  const auto follow = [](cudaStream_t after, cudaEvent_t e, cudaStream_t before) {
+    CK(cudaEventRecord(e, before));
+    CK(cudaStreamWaitEvent(after, e, 0));
   };
-  for (size_t blocks : {1u, 6u}) {
-    check(blocks, 0);
-    check(blocks, t.bytes / 2);
+  cudaGraph_t graph = nullptr;
+  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  for (int b = 0; b < kBlocks; ++b) {
+    expert_cache_plan(t, ids, 2, {st});
+    follow(in.st, in.fork, st);
+    expert_cache_in(t, in.st);
+    CK(cudaMemsetAsync(scratch + 3600, 0, 16, st));  // (its gate|up GEMM)
+    CK(cudaMemsetAsync(scratch + 3616, 0, 16, st));  // (its down GEMM)
+    follow(out.st, out.fork, st);
+    follow(out.st, in.join, in.st);
+    expert_cache_out(t, out.st);
   }
-  (void)cudaEventDestroy(fork);
-  (void)cudaEventDestroy(join);
-  (void)cudaEventDestroy(first_join);
+  follow(st, out.join, out.st);
+  expert_cache_settle(t, st);
+  CK(cudaStreamEndCapture(st, &graph));
+  const size_t forks = graph_size(graph, graph_prices(120)).forks;
+  EXPECT(forks >= (kExpertCacheForks - 1) * kBlocks && forks <= kExpertCacheForks * kBlocks);
+  (void)cudaGraphDestroy(graph);
+  for (SideStream* side : {&in, &out}) destroy_side(*side);
   (void)cudaStreamDestroy(st);
-  (void)cudaStreamDestroy(side);
   (void)cudaFree(scratch);
   (void)cudaGetLastError();
 }
 
-// A slot's expert must be there to read again once another took its place: a resident whose host copy goes when it
-// moves (one copy, no pinned mirror kept) is no slot of a layer the cache seeds; with its mirror kept it is.  Of more
-// residents than expert_cache_mb leaves slots, the hottest keep their places.
-void test_expert_cache_seeds_no_single_copy() {
+// Every resident of a layer the cache seeds is a slot, also one whose only host copy goes with the bind: the expert a
+// round moves out takes the host place of the one that comes in.  A copy the GPU cannot read in host memory has no such
+// place, and the layer no cache: a cold expert's, or one kept beside a resident.
+void test_expert_cache_seeds_single_copies() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
   constexpr int kExperts = 4;
-  BackendOptions options;
-  options.expert_cache_mb = 1024;  // (slots for every expert here)
-  flyx_bmodel bm(options);
+  flyx_bmodel bm;
   bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
   PagedRuntime& rt = *bm.paged;
   const size_t g = rt.device_pool().granule();
@@ -10739,27 +10756,34 @@ void test_expert_cache_seeds_no_single_copy() {
   cache.layers[0].tables.head = &head;
   cache.layers[0].tables.bytes = g;
   cache.layers[0].prompt_seen.assign(kExperts, 0);
-  std::vector<const uint8_t*> hosts(kExperts);
-  for (int e = 0; e < kExperts; ++e) hosts[size_t(e)] = rt.objects().get(tid[e]).host_ptr();
+  cache.layers[0].cache = 0;
+  cache.caches.resize(1);
+  cache.caches[0].bytes = g;
+  cache.caches[0].layers = {0};
+  std::vector<const uint8_t*> bases(kExperts);
+  for (int e = 0; e < kExperts; ++e) bases[size_t(e)] = rt.objects().get(tid[e]).host_ptr();
   const std::vector<uint8_t> resident = {1, 1, 0, 0};
+  auto seeds = [&](bool cold) {
+    retire_expert_cache(st);
+    const bool live = seed_expert_cache_layer(&bm, st, 0, bases, resident, cold);
+    EXPECT(live == expert_cache_live(st, 0) && cache.live_layers == int(live));
+    return live;
+  };
 
-  // Experts 0 and 1 on the device, 1's host copy released once it moves: 0 alone is a slot.
+  // Experts 0 and 1 on the device: with their host copies, 1's released with the bind, and 1 without one.
+  EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
+  EXPECT(!seeds(false));
   rt.objects().set_release_host_on_move(tid[1], true);
-  EXPECT(seed_expert_cache_layer(&bm, st, 0, hosts, hosts, resident, /*cold=*/true));
-  EXPECT(cache.layers[0].slot_tid == std::vector<int>{tid[0]});
-  EXPECT(expert_cache_slot_holds(st, 0, 0) && !expert_cache_slot_holds(st, 0, 1));
-  // Its pinned mirror kept: both are.
-  retire_expert_cache(st);
-  rt.mark_dual_copy_host(tid[1]);
-  EXPECT(seed_expert_cache_layer(&bm, st, 0, hosts, hosts, resident, /*cold=*/true));
-  EXPECT(cache.layers[0].slot_tid.size() == 2 && expert_cache_slot_holds(st, 0, 1));
-  // One slot in expert_cache_mb (an expert as large as all of it): expert 0, the hotter by the last seeding's order,
-  // keeps its place, and 1 is the slot.
-  retire_expert_cache(st);
-  cache.layers[0].tables.bytes = size_t(1024) << 20;
-  EXPECT(seed_expert_cache_layer(&bm, st, 0, hosts, hosts, resident, /*cold=*/true));
-  EXPECT(cache.layers[0].slot_tid == std::vector<int>{tid[1]});
-  EXPECT(!expert_cache_slot_holds(st, 0, 0) && expert_cache_slot_holds(st, 0, 1));
+  EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
+  rt.objects().release_host_backing(tid[1]);
+  EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
+  // Half of 0's copy valid; then half of the cold expert 2's.
+  for (const int e : {0, 2}) {
+    rt.objects().clear_host_valid_range(tid[e], 0, g / 2);
+    EXPECT(!seeds(true));
+    rt.objects().add_host_valid_range(tid[e], 0, g / 2);
+    EXPECT(seeds(true));
+  }
   retire_expert_cache(st);
   cache.host = nullptr;
   bm.paged_weights.reset();
@@ -13964,13 +13988,10 @@ int main() {
     try {
       fn();
     } catch (const std::exception& e) {
+      // The rest do not run: a case left midway may leave a stream capturing or the device faulted, and theirs would
+      // fault it again, one after the other.
       std::fprintf(stderr, "UNCAUGHT in %s: %s\n", name, e.what());
-      (void)cudaGetLastError();
-      ++g_failed;
-    } catch (...) {
-      std::fprintf(stderr, "UNCAUGHT unknown exception in %s\n", name);
-      (void)cudaGetLastError();
-      ++g_failed;
+      std::exit(1);
     }
   };
   run("test_page_pool_edge_cases", test_page_pool_edge_cases);
@@ -14091,12 +14112,12 @@ int main() {
   run("test_dflash2_codebooks_bind_tells_their_place", test_dflash2_codebooks_bind_tells_their_place);
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
-  run("test_exchange_contents_between_decode_plans", test_exchange_contents_between_decode_plans);
+  run("test_exchange_experts_between_decode_plans", test_exchange_experts_between_decode_plans);
   run("test_decode_moves_keep_dual_copy_weights", test_decode_moves_keep_dual_copy_weights);
   run("test_expert_cache_turns_follow_one_another", test_expert_cache_turns_follow_one_another);
   run("test_expert_cache_turn_beside_a_capture", test_expert_cache_turn_beside_a_capture);
   run("test_expert_cache_beside_forks", test_expert_cache_beside_forks);
-  run("test_expert_cache_seeds_no_single_copy", test_expert_cache_seeds_no_single_copy);
+  run("test_expert_cache_seeds_single_copies", test_expert_cache_seeds_single_copies);
   run("test_resident_slot_validation", test_resident_slot_validation);
   run("test_settled_weights_stay_as_the_whole_publish_leaves_them",
       test_settled_weights_stay_as_the_whole_publish_leaves_them);

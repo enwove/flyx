@@ -228,11 +228,13 @@ class ObjectTable {
   void set_compute_target(int id, int8_t compute_target);
   void set_key(int id, uint64_t key);
 
-  // Two objects of one class and size that swap what they are: names, owners, keys and host copies go from one id to the
-  // other, while each id keeps its device addresses, pool binding and plan flags.  For experts whose bytes on the
-  // device were exchanged (expert_cache.h): what is held or marked by id stays true.  Refused (std::logic_error,
-  // nothing changed) where one has bytes only the device holds, no whole host copy, or an arena binding.
-  void exchange_contents(int a, int b);
+  // Two objects of one class and size that swap what they are: names, owners and keys go from one id to the other, while
+  // each id keeps its device addresses, pool binding, host place and plan flags.  For experts whose bytes were
+  // exchanged (expert_cache.h): what is held or marked by id stays true.  Refused (std::logic_error, nothing changed)
+  // where one has device writes its host copy lacks or an arena binding.
+  void exchange_names(int a, int b);
+  // Two such objects that swap their places in the host pool (one may have none), with what is valid there.
+  void exchange_host_places(int a, int b);
 
   // O(1) lookup by stable key or (kind, owner_kind, owner_index, part) tuple (returns lowest matching tid, or -1).
   int find_by_key(uint64_t key) const noexcept;

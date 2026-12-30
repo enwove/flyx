@@ -122,7 +122,6 @@ uint64_t wide_constraints_hash(const PlanRequest& req) {
   h = fnv1a_mix(h, uint64_t(uint32_t(req.amortization.expert_swap_rounds)));
   h = fnv1a_mix(h, uint64_t(uint32_t(req.amortization.kv_pin_rounds)));
   h = fnv1a_mix(h, uint64_t(uint32_t(req.amortization.kv_switch_rounds)));
-  h = fnv1a_mix(h, st.session_resident_keys.hash());
   h = fnv1a_mix(h, st.host_tiers_fixed ? st.fixed_host_pageable_keys.hash() : 0ull);
   // The allocator's host-tier facts every pass is projected and priced with (HostTierFacts): a plan priced while other
   // keys were read in place or moved off the device by another phase is never served under the new ones.
@@ -135,18 +134,9 @@ uint64_t wide_constraints_hash(const PlanRequest& req) {
     h = fnv1a_mix(h, uint64_t(int64_t(sh.sub_rows)));
     h = fnv1a_mix(h, uint64_t(int64_t(sh.pass_rows)));
   }
-  // The supplied depths, caps and permission to deepen all affect the result.
+  // Either cap can change the result.
   h = fnv1a_mix(h, req.prefill_policy.max_walks);
   h = fnv1a_mix(h, req.prefill_policy.max_stay_passes);
-  h = fnv1a_mix(h, req.prefill_policy.allow_depth_proposal);
-  h = fnv1a_mix(h, uint64_t(req.prefill_policy.candidate_pull_ahead.size()));
-  for (const int pull : req.prefill_policy.candidate_pull_ahead) {
-    h = fnv1a_mix(h, uint64_t(int64_t(pull)));
-  }
-  h = fnv1a_mix(h, uint64_t(req.prefill_policy.candidate_stage_ahead.size()));
-  for (const int stage : req.prefill_policy.candidate_stage_ahead) {
-    h = fnv1a_mix(h, uint64_t(int64_t(stage)));
-  }
   return h;
 }
 
@@ -193,10 +183,8 @@ bool wide_entry_serves(const UnifiedPlan& plan, uint64_t private_ram_bytes, cons
 bool decode_weight_pageable(const UnifiedPlan& d, const RuntimeStateSnapshot& st, const ResourceObject& o) {
   const WalkPlan& wp = d.walk_plan;
   const size_t id = size_t(o.id);
-  const uint64_t k = object_key_of(o);
-  if (o.id < 0 || st.session_resident_keys.count(k) != 0) return false;
-  return st.pageable_weight(k) || (id < wp.host_tier.size() ? wp.host_tier[id] == FLYX_RES_HOST_PAGEABLE
-                                                            : id < wp.host_pageable.size() && wp.host_pageable[id]);
+  if (o.id < 0) return false;
+  return st.pageable_weight(object_key_of(o)) || host_copy_pageable(wp, id);
 }
 
 // Whether a prompt pass of `rows` rows reads every weight of decode layout `d` where its own layout would put it
@@ -218,13 +206,11 @@ bool pass_reads_decode_weights(const UnifiedPlan& d, const RuntimeStateSnapshot&
     const Keep home = wp.keep[id];
     if (home != Keep::resident && home != Keep::host_read) return false;
     if (id < wp.compute_target.size() && wp.compute_target[id] == FLYX_RES_COMPUTE_CPU) return false;
-    const uint64_t k = object_key_of(o);
-    const bool session_resident = st.session_resident_keys.count(k) != 0;
     const bool pageable = decode_weight_pageable(d, st, o);
     if (pageable && stage_pageable_experts && home == Keep::host_read && o.kind == ObjectKind::expert_group &&
         o.owner.kind == OwnerKind::layer)
       continue;
-    if (stay_home_weight_keep(home, o.kind, session_resident, pageable, rows, /*stream_cold_experts=*/false) != home)
+    if (stay_home_weight_keep(home, o.kind, pageable, rows, /*stream_cold_experts=*/false) != home)
       return false;
   }
   return true;
@@ -281,9 +267,8 @@ BoundPassStagePrice bound_pass_pageable_price(const UnifiedPlan& d, const PlanRe
   *stage_holds = decode_pageable_stage_bytes(m, d.walk_plan, rounds) <= d.walk_result.pageable_stage_bytes;
   if (!req.speeds || !req.speeds->valid()) return {};
   const HardwareSpeeds& sp = *req.speeds;
-  const double rate = sp.decode_copy_bytes_per_ms > 0.0 ? sp.decode_copy_bytes_per_ms : sp.stage_bytes_per_ms;
-  return price_bound_pass_stage(groups, rows, rate, 2.0 * sp.gpu_launch_overhead_ms, req.publish_overhead_ms,
-                                publishes);
+  return price_bound_pass_stage(groups, rows, sp.copy_back_bytes_per_ms(), 2.0 * sp.gpu_launch_overhead_ms,
+                                req.publish_overhead_ms, publishes);
 }
 
 }  // namespace
@@ -315,6 +300,46 @@ uint64_t compute_plan_layout_hash(const ResourceManifest& manifest, const WalkPl
   return h;
 }
 
+namespace {
+
+// Rounds exchange experts of the same bytes one for one, whichever layers' they are (the expert cache): each takes the
+// decisions of the one it changed places with, so that the device keeps what it holds now (`on_device`).  Where the
+// residents of a size are not as many as the plan's, they did not change so, and keep the plan's.
+void follow_expert_exchanges(const ResourceManifest& m, const KeySet& on_device, WalkPlan* wp,
+                             std::vector<interfaces::ObjectLocation>* locations) {
+  struct Moved {
+    std::vector<int> out, in;
+  };
+  std::map<uint64_t, Moved> sizes;
+  for (const ResourceObject& o : m.objects) {
+    if (o.kind != ObjectKind::expert_group) continue;
+    const bool planned = wp->keep[size_t(o.id)] == Keep::resident;
+    if (planned == on_device.contains(object_key_of(o))) continue;
+    Moved& moved = sizes[o.bytes];
+    (planned ? moved.out : moved.in).push_back(o.id);
+  }
+  const auto exchange = [](auto* decisions, size_t a, size_t b) {
+    if (std::max(a, b) < decisions->size()) std::swap((*decisions)[a], (*decisions)[b]);
+  };
+  for (const auto& [bytes, moved] : sizes) {
+    if (moved.out.size() != moved.in.size()) continue;
+    for (size_t i = 0; i < moved.out.size(); ++i) {
+      const size_t a = size_t(moved.out[i]), b = size_t(moved.in[i]);
+      exchange(&wp->keep, a, b);
+      exchange(&wp->hold_between_uses, a, b);
+      exchange(&wp->host_pageable, a, b);
+      exchange(&wp->host_file_backed, a, b);
+      exchange(&wp->moves_off_device_in_other_phase, a, b);
+      exchange(&wp->compute_target, a, b);
+      exchange(&wp->ownership, a, b);
+      exchange(&wp->host_tier, a, b);
+      exchange(locations, a, b);
+    }
+  }
+}
+
+}  // namespace
+
 UnifiedPlan decode_layout_for_session(const UnifiedPlan& from, std::shared_ptr<const ResourceManifest> target,
                                       const ManifestRequest& target_req, const RuntimeStateSnapshot& state) {
   UnifiedPlan out;
@@ -329,9 +354,12 @@ UnifiedPlan decode_layout_for_session(const UnifiedPlan& from, std::shared_ptr<c
   ResourceManifest source = *from.manifest;
   if (rebind_session_objects(&source, target_req.session_id)) return refused("a weight in its session's scope");
   const ProjectionIndexMap map = build_projection_index_map(&source, *target);
+  WalkPlan held = from.walk_plan;
+  std::vector<interfaces::ObjectLocation> locations = from.object_locations;
+  follow_expert_exchanges(source, state.prev_decode_resident_keys, &held, &locations);
   WalkSource src;
   src.phase = 1;
-  src.walk_plan = &from.walk_plan;
+  src.walk_plan = &held;
   src.manifest = &source;
   src.layout_hash = from.layout_hash;
   src.shape = from.shape;
@@ -358,11 +386,11 @@ UnifiedPlan decode_layout_for_session(const UnifiedPlan& from, std::shared_ptr<c
   out.manifest = std::move(target);
   out.manifest_req = target_req;
   out.held_peak_bytes = walk_held_vram(wr);
-  // Each object where `from` put the object of its key (every target object has one: none missing).
+  // Each object where the object of its key is (every target object has one: none missing).
   out.object_locations.assign(m.objects.size(), interfaces::ObjectLocation::streamed);
   for (size_t t = 0; t < m.objects.size(); ++t) {
     const size_t s = map.same_keys ? t : size_t(map.from[t]);
-    if (s < from.object_locations.size()) out.object_locations[t] = from.object_locations[s];
+    if (s < locations.size()) out.object_locations[t] = locations[s];
   }
   out.walk_plan = std::move(wp);
   out.walk_result = std::move(wr);
@@ -581,7 +609,6 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
         versioned_rate(sp.gpu_compute_flops_per_ms, sp.version_anchor_compute),
         sp.decode_copy_bytes_per_ms,
         sp.host_read_bytes_per_ms,
-        sp.pcie_mapped_bytes_per_ms,
         sp.cpu_cold_bytes_per_ms,
         sp.cpu_cold_flops_per_ms,
         sp.gpu_attn_flops_per_ms,
@@ -628,10 +655,9 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
   ckey.decode_streamed_weights = req.state.decode_streamed_weights;
   ckey.decode_stream_all = req.state.decode_stream_all;
   ckey.expert_cache = req.state.expert_cache;
-  for (const RuntimeStateSnapshot::ExpertCacheLayer& l : req.state.expert_cache_layers) {
+  for (const int layer : req.state.expert_cache_layers) {
     if (!ckey.expert_cache_layers_hash) ckey.expert_cache_layers_hash = 14695981039346656037ull;
-    ckey.expert_cache_layers_hash = fnv1a_mix(ckey.expert_cache_layers_hash, uint64_t(uint32_t(l.layer)));
-    ckey.expert_cache_layers_hash = fnv1a_mix(ckey.expert_cache_layers_hash, uint64_t(uint32_t(l.most_slots)));
+    ckey.expert_cache_layers_hash = fnv1a_mix(ckey.expert_cache_layers_hash, uint64_t(uint32_t(layer)));
   }
   ckey.decode_experts = req.state.decode_experts;
   ckey.decode_sessions = std::max(1, req.state.decode_sessions);
@@ -834,7 +860,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     if (settles && !plan.kv_indexed && !winner.variant.native_kv_host && !winner.kv_demoted &&
         !plan.walk_plan.disable_own_graphs && plan.lent_graph_bytes == 0 && holds_every_weight(plan) &&
         anchor.manifest == plan.manifest && anchor.canonical_sessions) {
-      SettledLayout settled{anchor.tree, settled_key(ckey), ckey.device_budget, req.state.session_resident_keys,
+      SettledLayout settled{anchor.tree, settled_key(ckey), ckey.device_budget,
                             req.state.fixed_host_pageable_keys, cached, {}, {}};
       std::unordered_set<int> native_visits;
       for (const auto& st : manifest.steps)
@@ -891,7 +917,6 @@ std::shared_ptr<const UnifiedPlan> UnifiedPlanner::settled_layout(const PlanRequ
   if (found == settled_.end() ||
       (ckey.device_budget != found->device_budget &&
        (found->device_budget == 0 || ckey.device_budget < found->device_budget)) ||  // 0: no limit
-      !(found->session_resident == req.state.session_resident_keys) ||
       !(found->host_pageable == req.state.fixed_host_pageable_keys))
     return {};
   std::rotate(settled_.begin(), found, found + 1);
@@ -1270,11 +1295,7 @@ RebalanceEval evaluate_mid_decode_rebalance(
   }
 
   const double hbm_rate = std::max(speeds.gpu_hbm_bytes_per_ms, 1.0);
-  const double host_rate =
-      speeds.host_read_bytes_per_ms > 0.0
-          ? speeds.host_read_bytes_per_ms
-          : (speeds.pcie_mapped_bytes_per_ms > 0.0 ? speeds.pcie_mapped_bytes_per_ms
-                                                   : std::max(speeds.pcie_h2d_bytes_per_ms, 1.0));
+  const double host_rate = std::max(speeds.mapped_read_bytes_per_ms(), 1.0);
   const double base_per_byte_save = std::max(0.0, 1.0 / host_rate - 1.0 / hbm_rate);
 
   uint64_t h2d_pinned_b = 0;
@@ -1395,10 +1416,7 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
   for (const ResourceObject& o : from.manifest->objects) {
     if (!is_weight_kind(o.kind)) continue;
     const size_t id = size_t(o.id);
-    was[object_key_of(o)] = {resident(from, o),
-                             id < from.walk_plan.host_tier.size() &&
-                                 from.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE),
-                             cpu_mlp_bytes(from, o) > 0};
+    was[object_key_of(o)] = {resident(from, o), host_copy_pageable(from.walk_plan, id), cpu_mlp_bytes(from, o) > 0};
   }
   TransitionBytes tr{};
   uint64_t added = 0, evicted = 0, laid_out = 0;

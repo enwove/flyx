@@ -18,6 +18,7 @@
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
 #include "core/plan/hand_plan.h"
+#include "core/plan/hand_plan_export.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/walk_projection.h"
 #include "core/plan/resource_walk.h"
@@ -25,6 +26,7 @@
 #include "tests/common/check.h"
 #include "tests/common/held_peak_sim.h"
 #include "tests/common/keep_everything.h"
+#include "tests/common/one_pass_prompt.h"
 #include "tests/models/inkling2_test_layout.h"
 
 using namespace flyx;
@@ -832,7 +834,7 @@ void prefill_budgets_and_reserve_fit() {
 
 }  // namespace
 
-// ---- Plan files state every decision a solve makes: ownership, K/V and recurrent residency, host tiers ----
+// ---- The plan file of a solve states every decision it made: ownership, K/V and recurrent residency, host tiers ----
 
 ResourceStep toy_step(const char* name, interfaces::StepKind kind, int visit, int layer, std::vector<StepUse> uses) {
   ResourceStep s;
@@ -886,14 +888,14 @@ int object_of(const ResourceManifest& m, ObjectKind kind, OwnerKind owner, int i
   return -1;
 }
 
-plan::ResidencySolverInput toy_input(const ResourceManifest& m) {
-  plan::ResidencySolverInput in;
+test::OnePassPrompt toy_input(const ResourceManifest& m) {
+  test::OnePassPrompt in;
   in.manifest = &m;
   in.shape.rows = 16;
   in.budgets.device_bytes = 100000;
   in.budgets.pinned_bytes = 100000;
   in.budgets.ram_bytes = 100000;
-  in.held_granule_bytes = 1;
+  in.contract.held_granule_bytes = 1;
   in.speeds.step_compute_ms = {1.0, 10.0, 10.0, 1.0};
   in.speeds.pcie_h2d_bytes_per_ms = 10.0;
   in.speeds.pcie_d2h_bytes_per_ms = 10.0;
@@ -916,27 +918,36 @@ std::string bytes3(const plan::WalkResult& wr) {
          ", private RAM " + std::to_string(wr.private_pageable_bytes);
 }
 
+// The solve's walk written as a plan file, as `flyx solve-plan` writes one; empty where it is refused (`err`).
+std::string plan_file(const ResourceManifest& m, const plan::ResidencySolverResult& res, std::string* err) {
+  HandPlan written;
+  std::string json;
+  if (!plan::export_hand_plan(m, res.walk_plan, res.hand_plan.shape, "toy", "", "", &written, &json, err)) return {};
+  return json;
+}
+
 // A solve's plan file read back on its manifest: every decision a file states, the three budgets of its walk (held
 // VRAM, pinned peak, private RAM) and its flattened objects (keep, residency, host tier, release_source_on_move,
 // compute target) all equal the solve's.  moves_off is restored on the rebuilt plan as the runtime does: another
 // phase's layout is the session's, never a file decision.
-plan::WalkPlan check_solve_round_trip(const ResourceManifest& m, const plan::ResidencySolverInput& in,
+plan::WalkPlan check_solve_round_trip(const ResourceManifest& m, const test::OnePassPrompt& in,
                                       const plan::ResidencySolverResult& res, const std::string& label) {
   std::string err;
   plan::WalkPlan rebuilt;
-  check(res.ok && !res.plan_json.empty(), label + ": the solve writes a plan file (" + res.error + ")");
+  check(res.ok, label + ": solved (" + res.error + ")");
   if (!res.ok) return rebuilt;
+  const std::string json = plan_file(m, res, &err);
+  check(!json.empty(), label + ": the solve's walk is written as a plan file (" + err + ")");
   HandPlan back;
   const bool built =
-      plan::parse_hand_plan_json(res.plan_json, &back, &err) && plan::build_hand_plan_walk(back, m, &rebuilt, &err);
+      plan::parse_hand_plan_json(json, &back, &err) && plan::build_hand_plan_walk(back, m, &rebuilt, &err);
   check(built, label + ": the plan file parses and builds on the solved manifest (" + err + ")");
   if (rebuilt.keep.size() != m.objects.size()) return rebuilt;
   const bool same = plan::same_hand_plan_decisions(m, res.walk_plan, rebuilt, &err);
   check(same, label + ": the file reads back as the solve's plan (" + err + ")");
   plan::WalkPlan at_runtime = rebuilt;
   at_runtime.moves_off_device_in_other_phase = in.moves_off_device_in_other_phase;
-  plan::WalkOptions wo;
-  wo.held_granule_bytes = in.held_granule_bytes;
+  const plan::WalkOptions wo = plan::pass_walk_options(in.contract);
   const plan::WalkResult wr_s = plan::walk(m, res.walk_plan, wo);
   const plan::WalkResult wr_r = plan::walk(m, at_runtime, wo);
   check(wr_s.valid && wr_r.valid && wr_r.held_peak_bytes == wr_s.held_peak_bytes &&
@@ -982,9 +993,9 @@ void solve_round_trip_keeps_kv_and_ownership() {
   decode_resident[size_t(kv01)] = decode_resident[size_t(kv10)] = decode_resident[size_t(rs1)] = 1;
 
   {
-    plan::ResidencySolverInput in = toy_input(m);
+    test::OnePassPrompt in = toy_input(m);
     in.decode_resident_in_other_phase = decode_resident;
-    const auto res = plan::solve_prefill_residency(in);
+    const auto res = test::solve_one_pass(in);
     const auto& wp = res.walk_plan;
     check(res.ok && wp.keep[size_t(kv01)] == Keep::resident && single_copy(wp, kv01) &&
               wp.keep[size_t(kv10)] == Keep::resident && single_copy(wp, kv10) &&
@@ -1005,20 +1016,22 @@ void solve_round_trip_keeps_kv_and_ownership() {
       check(single_copy(wp, d0) == single_copy(back, d0) && single_copy(wp, emb) == single_copy(back, emb),
             "decode-resident K/V: resident weights keep their single-copy ownership");
     }
-    check(contains(res.plan_json, "\"ownership\": \"single_copy\"") && contains(res.plan_json, "\"visits\""),
-          "decode-resident K/V: the file states ownership and visits:\n" + res.plan_json);
+    std::string err;
+    const std::string json = plan_file(m, res, &err);
+    check(contains(json, "\"ownership\": \"single_copy\"") && contains(json, "\"visits\""),
+          "decode-resident K/V: the file states ownership and visits:\n" + json);
   }
 
   // Mixed: under a shared phase pool the weights the solve keeps resident keep their host copies (keep-host) while
   // the decode-resident K/V stay single-copy; decode moves L1's dense weights off the device, a session fact the
   // file does not carry: the runtime restores it, and without it the read-back walk would miss that host copy.
   {
-    plan::ResidencySolverInput in = toy_input(m);
+    test::OnePassPrompt in = toy_input(m);
     in.decode_resident_in_other_phase = decode_resident;
     in.decode_held_peak_bytes = 1;
     in.moves_off_device_in_other_phase.assign(n, 0);
     in.moves_off_device_in_other_phase[size_t(d1)] = 1;
-    const auto res = plan::solve_prefill_residency(in);
+    const auto res = test::solve_one_pass(in);
     const auto& wp = res.walk_plan;
     bool keep_host_resident = false, single_copy_resident = false;
     for (size_t id = 0; res.ok && id < n; ++id) {
@@ -1031,8 +1044,7 @@ void solve_round_trip_keeps_kv_and_ownership() {
     const plan::WalkPlan back = check_solve_round_trip(m, in, res, "mixed single-copy and keep-host residents");
     if (back.keep.size() == n) {
       check(back.moves_off_device_in_other_phase.empty(), "mixed: the plan file carries no moves_off");
-      plan::WalkOptions wo;
-      wo.held_granule_bytes = in.held_granule_bytes;
+      const plan::WalkOptions wo = plan::pass_walk_options(in.contract);
       const auto without = plan::walk(m, back, wo);
       const auto solved = plan::walk(m, wp, wo);
       check(without.valid && solved.valid && without.host_peak_bytes + 100 == solved.host_peak_bytes,
@@ -1044,11 +1056,11 @@ void solve_round_trip_keeps_kv_and_ownership() {
   // A pinned budget under the all-pinned peak: the solve moves streamed K/V to pageable RAM (its own host-tier
   // decision, written as host=pageable on kv_exact rules) and stages it.
   {
-    plan::ResidencySolverInput in = toy_input(m);
-    const auto free_pinned = plan::solve_prefill_residency(in);
+    test::OnePassPrompt in = toy_input(m);
+    const auto free_pinned = test::solve_one_pass(in);
     check(free_pinned.ok && free_pinned.pinned_peak_bytes > 0, "pageable K/V: the all-pinned solve");
     in.budgets.pinned_bytes = free_pinned.pinned_peak_bytes - 1;
-    const auto res = plan::solve_prefill_residency(in);
+    const auto res = test::solve_one_pass(in);
     bool kv_pageable = false;
     for (size_t id = 0; res.ok && id < n; ++id)
       kv_pageable |= m.objects[id].kind == ObjectKind::kv_exact && res.walk_plan.keep[id] == Keep::streamed &&
@@ -1056,13 +1068,14 @@ void solve_round_trip_keeps_kv_and_ownership() {
     check(res.ok && kv_pageable, "pageable K/V: the solve under " + std::to_string(in.budgets.pinned_bytes) +
                                      " pinned bytes streams K/V from pageable RAM (" + res.error + ")");
     check_solve_round_trip(m, in, res, "pageable K/V");
-    check(contains(res.plan_json, "\"host\": \"pageable\""), "pageable K/V: the file states the pageable tier");
+    std::string err;
+    check(contains(plan_file(m, res, &err), "\"host\": \"pageable\""),
+          "pageable K/V: the file states the pageable tier");
   }
 
-  // Several candidate shapes: the per-shape solves write no file; the winner's is written and read back once, on
-  // its manifest built once more (shapes + 1 builds in all), with the winner's shape.
+  // Several candidate shapes: each is built once, and the winner's file names its shape.
   {
-    plan::ResidencySolverInput in = toy_input(m);
+    test::OnePassPrompt in = toy_input(m);
     in.manifest = nullptr;
     int builds = 0;
     in.build_manifest = [&](const plan::HandPlanShape&) {
@@ -1079,13 +1092,13 @@ void solve_round_trip_keeps_kv_and_ownership() {
     whole.rows = halves.rows = 16;
     halves.pass_rows = 8;
     in.candidate_shapes = {whole, halves};
-    const auto res = plan::solve_prefill_residency(in);
-    check(res.ok && builds == 3, "several shapes: two shape solves, one more manifest build for the winner's file "
-                                 "(builds " + std::to_string(builds) + ", " + res.error + ")");
+    const auto res = test::solve_one_pass(in);
+    check(res.ok && builds == 2, "several shapes: each manifest is built once (builds " + std::to_string(builds) +
+                                     ", " + res.error + ")");
     HandPlan back;
     std::string err;
     const bool shaped =
-        plan::parse_hand_plan_json(res.plan_json, &back, &err) &&
+        plan::parse_hand_plan_json(plan_file(m, res, &err), &back, &err) &&
         plan::check_hand_plan_shape(back, plan::hand_plan_request(res.hand_plan, ManifestRequest{}), &err);
     check(shaped, "several shapes: the file names the winner's shape (" + err + ")");
     in.decode_resident_in_other_phase = decode_resident;
@@ -1094,10 +1107,10 @@ void solve_round_trip_keeps_kv_and_ownership() {
 }
 
 // Two model-owned dense objects of one part: no selector tells them apart, so a solve that keeps one resident and
-// streams the other has no plan file.  It is refused by name; without a file (emit off) the same solve succeeds.
+// streams the other has no plan file.  Writing one is refused by name.
 // A last step's 300-byte workspace, after both uses, makes the split: both resident hold 500 bytes there, one
 // resident 400, none 300, and keeping one resident saves its copy.
-void solve_refuses_a_plan_no_file_can_state() {
+void a_plan_no_file_can_state_is_refused() {
   using interfaces::StepKind;
   ResourceManifest m;
   const int a = add(m, "dense A", ObjectKind::dense_weights, OwnerKind::model, 0, 100);
@@ -1106,22 +1119,21 @@ void solve_refuses_a_plan_no_file_can_state() {
   m.steps.push_back(toy_step("b", StepKind::layer, 1, -1, {{b, 0, 100, Access::read}}));
   m.steps.push_back(toy_step("tail", StepKind::head, -1, -1, {}));
   m.steps.back().workspace_ops = {{"op", 300}};
-  plan::ResidencySolverInput in = toy_input(m);
+  test::OnePassPrompt in = toy_input(m);
   in.speeds.step_compute_ms = {10.0, 10.0, 10.0};
-  in.emit_hand_plan_json = false;
+  plan::ResidencySolverResult r;
   bool split = false;
   for (uint64_t device = 100; device <= 4000 && !split; device += 10) {
     in.budgets.device_bytes = device;
-    const auto r = plan::solve_prefill_residency(in);
-    split = r.ok && r.plan_json.empty() && (r.walk_plan.keep[size_t(a)] == Keep::resident) !=
-                                                (r.walk_plan.keep[size_t(b)] == Keep::resident);
+    r = test::solve_one_pass(in);
+    split = r.ok && (r.walk_plan.keep[size_t(a)] == Keep::resident) != (r.walk_plan.keep[size_t(b)] == Keep::resident);
   }
-  check(split, "unwritable: a device budget keeps one of the two resident (emit off: solved, no file)");
-  in.emit_hand_plan_json = true;
-  const auto r = plan::solve_prefill_residency(in);
-  check(!r.ok && r.plan_json.empty() && contains(r.error, "cannot be written as a plan file") &&
-            contains(r.error, "tells them apart") && contains(r.error, "dense A") && contains(r.error, "dense B"),
-        "unwritable: the solve is refused, naming both objects, and writes no file: " + r.error);
+  check(split, "unwritable: a device budget keeps one of the two resident");
+  if (!split) return;
+  std::string err;
+  check(plan_file(m, r, &err).empty() && contains(err, "tells them apart") && contains(err, "dense A") &&
+            contains(err, "dense B"),
+        "unwritable: the file is refused, naming both objects: " + err);
 }
 
 // hand_plan_rules_from_walk on hand-made walk plans: exact by kind, layer, visit and part (a parts rule over
@@ -1459,7 +1471,7 @@ int main(int argc, char** argv) {
   manual_projection_restores_session_facts();
   rules_from_walk_states_exactly_and_refuses();
   solve_round_trip_keeps_kv_and_ownership();
-  solve_refuses_a_plan_no_file_can_state();
+  a_plan_no_file_can_state_is_refused();
   expert_group_size_round_trip();
   return test::finish("hand_plan_test");
 }

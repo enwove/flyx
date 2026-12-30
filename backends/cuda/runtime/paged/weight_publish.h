@@ -104,7 +104,7 @@ void lay_out_cpu_mlps(WeightPublish& pub, const CpuMlps& mlps);
 struct ColdExperts {
   bool any_cpu = false;           // a layer's cold experts are the CPU's
   bool any_pageable = false;      // a group lies in pageable memory
-  bool pass_unread = false;       // a pageable group in a layer whose passes do not read the tables
+  bool pass_unread = false;       // a pageable group, or the expert cache, where a layer's passes read no tables
   int pageable = 0, pinned = 0;   // experts, by tier
   int stage_rows = 1;             // the rows of the widest round, for which stage_bytes holds
   size_t stage_bytes = 0;         // the device stage the pageable ones are copied to (pageable_stage.h)

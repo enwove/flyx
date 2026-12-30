@@ -39,6 +39,7 @@
 #include "core/exec/plans.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
+#include "core/interfaces/target_blocks.h"
 #include "core/modelfile/load_reads.h"
 #include "core/os/env.h"
 #include "core/os/log.h"
@@ -553,59 +554,12 @@ bool Engine::round_refused(int rc, std::string* err) {
   return false;
 }
 
-void Engine::refresh_cold_layer_caps() {
-  if (!api_ || !bm_) return;
-  if (api_->cold_layer_caps) {
-    uint32_t n = 0;
-    if (api_->cold_layer_caps(bm_, nullptr, 0, &n) == 0 && n > 0) {
-      std::vector<uint32_t> caps(n, 0u);
-      uint32_t again = 0;
-      if (api_->cold_layer_caps(bm_, caps.data(), n, &again) == 0 && again == n) {
-        if (hardware_speeds_.cold_layer_caps != caps) ++hardware_speeds_.version;
-        hardware_speeds_.cold_layer_caps = std::move(caps);
-      }
-    }
-  }
-  if (api_->plan_facts) {
-    flyx_plan_facts pf{};
-    if (api_->plan_facts(bm_, &pf) == 0) {
-      hardware_speeds_.cpu_cold_bit_exact_with_gpu = (pf.cpu_gpu_order != 0 && pf.exact_situ != 0);
-      const int rounds_idx = (pf.rounds >= 0 && pf.rounds < 2) ? pf.rounds : -1;
-      if (rounds_idx >= 0 && pf.hybrid_dot[rounds_idx] > 0.0) {
-        const double bw = pf.hybrid_dot[rounds_idx] / 1000.0;
-        if (hardware_speeds_.param_stamps[size_t(plan::SpeedParam::cpu_cold)].source == plan::ParamProvenance::kPrior) {
-          hardware_speeds_.cpu_cold_bytes_per_ms = bw;
-          hardware_speeds_.stamp_probe(plan::SpeedParam::cpu_cold);
-          ++hardware_speeds_.version;
-        }
-      }
-      if (rounds_idx >= 0 && pf.cpu_cold_flops[rounds_idx] > 0.0) {
-        const double fl = pf.cpu_cold_flops[rounds_idx] / 1000.0;
-        if (fl > hardware_speeds_.cpu_cold_flops_per_ms) hardware_speeds_.cpu_cold_flops_per_ms = fl;
-      }
-      // A table the decode layout key reads through the version.
-      if (auto widths = plan::dense_cpu_widths_of(pf); widths != hardware_speeds_.dense_cpu_widths) {
-        hardware_speeds_.dense_cpu_widths = std::move(widths);
-        ++hardware_speeds_.version;
-      }
-      hardware_speeds_.dense_cpu_repack_bytes_per_ms = std::max(0.0, pf.dense_cpu_repack / 1000.0);
-      // The pass rate needs the bound experts: read here, once they are bound, never by the load's probe.
-      const double pass = pf.pass_read_measured > 0.0 ? pf.pass_read_measured / 1000.0 : 0.0;
-      if (pass != hardware_speeds_.pass_host_read_bytes_per_ms) {
-        hardware_speeds_.pass_host_read_bytes_per_ms = pass;
-        ++hardware_speeds_.version;
-      }
-    }
-  }
-  rebuild_dense_cpu_fits();
-}
-
 // The layers the backend can give the expert cache (flyx_backend_api::expert_cache_layers), once it packed the experts.
 void Engine::refresh_expert_cache_layers() {
   expert_cache_layers_.clear();
   if (!expert_cache_) return;
   for (const flyx_expert_cache_layer& l : exec::expert_cache_layers(*api_, bm_))
-    expert_cache_layers_.push_back({l.layer, l.most_slots});
+    expert_cache_layers_.push_back(l.layer);
   expert_cache_ = !expert_cache_layers_.empty();
 }
 
@@ -615,23 +569,7 @@ void Engine::rebuild_dense_cpu_fits() {
   const flyx_model_desc& d = model_->desc();
   if (d.n_blocks <= 0 || !d.blocks || d.n_weights <= 0 || !d.weights) return;
 
-  std::vector<uint8_t> non_target(size_t(d.n_blocks), 0);
-  auto mark = [&](int bi) {
-    if (bi >= 0 && bi < d.n_blocks) non_target[size_t(bi)] = 1;
-  };
-  for (int i = 0; i < d.n_blocks; ++i) {
-    const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP) {
-      mark(b.mtp.mlp);
-    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
-      for (int l = 0; l < b.kv_shared_mtp.layers; ++l) {
-        mark(b.kv_shared_mtp.first_layer + 2 * l);
-        mark(b.kv_shared_mtp.first_layer + 2 * l + 1);
-      }
-    } else if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) {
-      mark(b.moe.mlp);
-    }
-  }
+  const std::vector<char> beside = interfaces::blocks_beside_target_layers(d);
 
   std::vector<int32_t> run_blocks;
   if (!prefill_nodes_.empty()) {
@@ -672,7 +610,7 @@ void Engine::rebuild_dense_cpu_fits() {
       cur_phys = it->second;
       continue;
     }
-    if (blk.kind != FLYX_BLOCK_MLP || non_target[size_t(bi)]) continue;
+    if (blk.kind != FLYX_BLOCK_MLP || beside[size_t(bi)]) continue;
     int p = cur_phys;
     if (p < 0) {
       auto [it, ins] = opener_to_phys.emplace(bi, next_phys);
@@ -1510,7 +1448,7 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
       incoming->pages.device_bytes += mapped;
     } else {
       incoming->pages.ram_bytes += mapped;
-      if (layout.host_pageable.empty() || !layout.host_pageable[obj.id]) incoming->pages.pinned_bytes += mapped;
+      if (!plan::host_copy_pageable(layout, size_t(obj.id))) incoming->pages.pinned_bytes += mapped;
     }
   }
   return {};
@@ -3136,17 +3074,11 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
   plan::PlanRequest request = exec::make_plan_request(loop, load.binding(), *work);
   request.state = exec::snapshot_runtime_state(loop, *work);
   request.state.weights_on_disk = weights_on_disk;
-  // The experts the placement packed into the GPU's pool stay there by the planner's swap hysteresis, instead of a
-  // load-time retire and copy between the two layouts.
-  if (auto& resident = request.state.prev_decode_resident_keys; !weights_on_disk && resident.empty()) {
-    resident.insert(load.placement.dual_copy_keys.begin(), load.placement.dual_copy_keys.end());
-    resident.insert(load.placement.single_copy_keys.begin(), load.placement.single_copy_keys.end());
-  }
   const double solve_at = os::now_ms();
   plan::UnifiedPlan decode = unified_planner_.solve_decode_layout(request, /*post_ctx=*/1);
   layout_solve_ms_ = os::now_ms() - solve_at;
   // The drafters' layouts are weighed where the load decides where the weights go and again once they lie there: the
-  // backend says which dense layers the CPU runs only of weights it holds (refresh_cold_layer_caps), and a layout
+  // backend says which dense layers the CPU runs only of weights it holds (rebuild_dense_cpu_fits), and a layout
   // leaving such layers off the device rounds cheaper with them on the CPU than read over the link.
   plan::UnifiedPlan other = choose_draft_layouts(request, /*post_ctx=*/1, &decode, /*cache_layers=*/nullptr);
   work->draft_share = draft_share_.load();
@@ -3297,7 +3229,6 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
     }
   }
   load.hand = hand ? &*hand->placement : nullptr;
-  session_resident_keys_.clear();
   if (!load.hand) {
     if (!prefill_budgets({0, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &load.budgets, err)) return false;
   }
@@ -3349,6 +3280,11 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
   session_pinned_keys_ = std::move(placement.pinned);
   plan_allocator_.seed_host_pageable_keys(placement.pageable,
                                           unified_manifest_load_ && placement.single_copy_experts);
+  // The experts the placement packed into the GPU's pool stay there by the planner's swap hysteresis, instead of a
+  // load-time retire and copy between the two layouts.
+  plan::KeySet placed = placement.dual_copy_keys;
+  placed.insert(placement.single_copy_keys.begin(), placement.single_copy_keys.end());
+  plan_allocator_.seed_last_decode_keys(placed);
   if (unified_manifest_load_) {
     plan_allocator_.seed_bound_weights(manifest, flat, resource_active_classes_mask_, &report.object_bytes);
     plan_allocator_.seed_decode_pool_layout(manifest, placement.pool_layout, &report.object_bytes);
@@ -3359,8 +3295,9 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
   invalidate_session_bills();
 
   if (unified_manifest_load_) {
-    // Phase-2 publish just bound paged_weights: refresh ABI-112 cold_layer_caps before solving decode layout.
-    refresh_cold_layer_caps();
+    // The publish bound the weights: what the backend knows of them now, before the decode layout is solved.
+    exec::read_backend_facts(*api_, bm_, &hardware_speeds_);
+    rebuild_dense_cpu_fits();
   } else {
     initialize_load_prices();
   }
@@ -4066,7 +4003,6 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
     st.include_lent_in_arena = true;
     st.stage_ring_floor_bytes = plan_allocator_.stage_ring_bytes();
-    st.session_resident_keys = session_resident_keys_;
     if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
       st.held_granule_bytes = resource_vmm_cost_->granule_bytes;
     }

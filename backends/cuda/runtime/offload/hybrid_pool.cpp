@@ -12,24 +12,14 @@
 #include <thread>
 
 #include "backends/cuda/runtime/offload/cold_pool.h"
+#include "backends/cuda/runtime/spin.h"
 #include "ops/activation/ref.h"
-
-#if defined(_M_X64) || defined(__x86_64__)
-#include <immintrin.h>
-#endif
 
 namespace flyx::cuda {
 namespace {
 int64_t now_ns() {
   return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
       .count();
-}
-void relax() {
-#if defined(_M_X64) || defined(__x86_64__)
-  _mm_pause();
-#else
-  std::this_thread::yield();
-#endif
 }
 }  // namespace
 

@@ -527,7 +527,7 @@ void PagedPassScope::issue_next_pull() {
   if (pending_tail_step_ >= 0 && has_paged_weights(m_)) {
     const size_t done_idx = size_t(pending_tail_step_);
     pending_tail_step_ = -1;
-    advance_tail_decode_preload(m_, done_idx, active_lists_.steps.size(), /*is_last_step=*/false);
+    advance_tail_decode_preload(m_, done_idx);
   }
 }
 
@@ -547,7 +547,7 @@ void PagedPassScope::end_step() {
     record_tail_step_event(m_, idx, st_, m_->paged->executor().copy_stream());
     if (idx + 1 == active_lists_.steps.size()) {
       pending_tail_step_ = -1;
-      advance_tail_decode_preload(m_, idx, active_lists_.steps.size(), /*is_last_step=*/true);
+      advance_tail_decode_preload(m_, idx);
     } else {
       pending_tail_step_ = int(idx);
     }

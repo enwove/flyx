@@ -554,7 +554,7 @@ void test_sample() {
       const LateSpan logits{d_big, d_big_late, size_t(4) * VL * sizeof(float)};
       if (dependent) write_late(&logits, 1, st);
       choose_rows(d_big, VL, VL, 4, P, 1, d_G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_outL, st, nullptr, 0,
-                  ChooseBy::either, false, dependent);
+                  ChooseBy::either, dependent);
       CK(cudaStreamEndCapture(st, &graph));
       CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
       CK(cudaGraphDestroy(graph));
@@ -1986,7 +1986,7 @@ void test_stop_decide() {
         const int w1 = cur.widths[b];
         int want_v = -1;
         const int want_c = ops::stop_decide_step_ref(dp.data(), dm.data(), cur, b, w1, earlier, &ref_s, &want_v);
-        stop_decide_step(dprob, dmargin, dpol, dst, b, w1, 0, zero_h, earlier, 0);
+        stop_decide_step(dprob, dmargin, dpol, dst, b, w1, zero_h, earlier, 0);
         DevStopState got{};
         CK(cuda_copy(&got, dst, sizeof(got), cudaMemcpyDeviceToHost));
         got_s.push_back(double(got.survival));
@@ -2053,7 +2053,7 @@ void test_stop_decide() {
   for (int i = 0; i < FLYX_MAX_STOP_BUCKETS; ++i) oob.widths[i] = FLYX_MAX_ROWS + 32;
   CK(cuda_copy(dpol, &oob, sizeof(oob), cudaMemcpyHostToDevice));
   StopCondHandles zero_h{};
-  stop_decide_step(dprob, dmargin, dpol, dst, 0, FLYX_MAX_ROWS + 5, 0, zero_h, true, 0);
+  stop_decide_step(dprob, dmargin, dpol, dst, 0, FLYX_MAX_ROWS + 5, zero_h, true, 0);
   DevStopState got_oob_s{};
   CK(cuda_copy(&got_oob_s, dst, sizeof(got_oob_s), cudaMemcpyDeviceToHost));
   stop_decide_block(dprob, dmargin, dpol, dst, zero_h, 0);
@@ -2078,12 +2078,15 @@ void test_stop_decide() {
     int* marks = dev<int>(2 * M);  // [1, M): the draft bodies; [M, 2 M): the verify bodies
     cudaGraph_t graph;
     CK(cudaGraphCreate(&graph, 0));
-    cudaGraphConditionalHandle h_ver[M] = {}, h_draft[M] = {};
-    StopCondHandles ver{};
+    StopCondHandles h{};
+    auto handle = [&](unsigned long long* to) {  // no default: the first step writes them all, launch after launch
+      cudaGraphConditionalHandle made = 0;
+      CK(cudaGraphConditionalHandleCreate(&made, graph, 0, 0));
+      *to = static_cast<unsigned long long>(made);
+    };
     for (int j = 0; j < M; ++j) {
-      CK(cudaGraphConditionalHandleCreate(&h_ver[j], graph, 0, cudaGraphCondAssignDefault));
-      ver.h[j] = static_cast<unsigned long long>(h_ver[j]);
-      if (j > 0) CK(cudaGraphConditionalHandleCreate(&h_draft[j], graph, 0, cudaGraphCondAssignDefault));
+      handle(&h.verify[j]);
+      if (j > 0) handle(&h.draft[j]);
     }
     auto capture = [&](cudaGraph_t into, const std::vector<cudaGraphNode_t>& deps, auto&& fn,
                        std::vector<cudaGraphNode_t>* leaves) {
@@ -2100,33 +2103,29 @@ void test_stop_decide() {
       cudaGraph_t ended = nullptr;
       CK(cudaStreamEndCapture(st, &ended));
     };
-    auto body_of = [&](cudaGraphConditionalHandle h, const std::vector<cudaGraphNode_t>& deps, cudaGraphNode_t* node) {
+    auto body_of = [&](unsigned long long on, const std::vector<cudaGraphNode_t>& deps, cudaGraphNode_t* node) {
       cudaGraphNodeParams np{};
       np.type = cudaGraphNodeTypeConditional;
-      np.conditional.handle = h;
+      np.conditional.handle = static_cast<cudaGraphConditionalHandle>(on);
       np.conditional.type = cudaGraphCondTypeIf;
       np.conditional.size = 1;
       CK(cudaGraphAddNode(node, graph, deps.empty() ? nullptr : deps.data(), nullptr, deps.size(), &np));
       return np.conditional.phGraph_out[0];
     };
     std::vector<cudaGraphNode_t> prev;
-    capture(graph, {}, [&] {
-      stop_decide_step(dprob, dmargin, dpol, dst, 0, ws[0], static_cast<unsigned long long>(h_draft[1]), ver, earlier,
-                       st);
-    }, &prev);
+    capture(graph, {}, [&] { stop_decide_step(dprob, dmargin, dpol, dst, 0, ws[0], h, earlier, st); }, &prev);
     for (int j = 1; j < M; ++j) {
       cudaGraphNode_t node = nullptr;
-      const cudaGraph_t body = body_of(h_draft[j], prev, &node);
-      const unsigned long long next = j + 1 < M ? static_cast<unsigned long long>(h_draft[j + 1]) : 0ull;
+      const cudaGraph_t body = body_of(h.draft[j], prev, &node);
       capture(body, {}, [&] {
         CK(cudaMemsetAsync(marks + j, 1, sizeof(int), st));
-        stop_decide_step(dprob, dmargin, dpol, dst, j, ws[j], next, ver, earlier, st);
+        stop_decide_step(dprob, dmargin, dpol, dst, j, ws[j], h, earlier, st);
       }, nullptr);
       prev = {node};
     }
     for (int j = 0; j < M; ++j) {
       cudaGraphNode_t node = nullptr;
-      const cudaGraph_t body = body_of(h_ver[j], prev, &node);
+      const cudaGraph_t body = body_of(h.verify[j], prev, &node);
       capture(body, {}, [&] { CK(cudaMemsetAsync(marks + M + j, 1, sizeof(int), st)); }, nullptr);
     }
     cudaGraphExec_t exec;
@@ -2153,7 +2152,7 @@ void test_stop_decide() {
       CK(cuda_copy(dmargin, hm.data(), sizeof(float) * FLYX_MAX_ROWS, cudaMemcpyHostToDevice));
       int stop = 0, verify = 0;  // the bucket whose step stops, the bucket it verifies
       for (;; ++stop) {
-        stop_decide_step(dprob, dmargin, dpol, dst, stop, ws[stop], 0, StopCondHandles{}, earlier, 0);
+        stop_decide_step(dprob, dmargin, dpol, dst, stop, ws[stop], StopCondHandles{}, earlier, 0);
         DevStopState got{};
         CK(cuda_copy(&got, dst, sizeof(got), cudaMemcpyDeviceToHost));
         verify = got.verify_bucket;

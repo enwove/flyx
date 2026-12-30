@@ -17,6 +17,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -55,7 +56,6 @@
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/copy_calendar.h"
 #include "backends/cuda/runtime/cpu_execution.h"
-#include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/window_ring.h"
@@ -294,9 +294,9 @@ struct BackendOptions {
   // A prefill pass that samples runs the blocks only the head reads (FLYX_RUN_SAMPLED) on its last rows alone, the
   // same bits (false: on every row)
   bool sampled_last = true;
-  // A target's Q8_0 head is held as planes and a drafted round's greedy choice screens its high plane
-  // (head_screen_pick), the same tokens (false: the head as the file lays it out, every logit computed).  The GPU's
-  // own tuning table's head_screen where the option is not given (take_table_counts).
+  // A target's Q8_0 head is held as planes and a drafted round scores on both only the tokens a screen of the high one
+  // leaves its choice (head_screen_logits), the same tokens (false: the head as the file lays it out, every logit
+  // computed).  The GPU's own tuning table's head_screen where the option is not given (take_table_counts).
   bool head_screen = false;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
   int draft_experts = -1;  // draft_experts: -1 auto, 0 exact (as stored), else the GGML block type (draft_experts.h)
@@ -337,13 +337,11 @@ struct BackendOptions {
   int eagle4_beam = 4, eagle4_steps = 0;
   bool draft_kv16 = false;       // draft_kv=16: MTP, DFlash2 and DSpine caches in binary16 beside a scaled target
   bool expert_gather = true;
-  // Gathered rounds copy only host-resident experts, beside the device-resident GEMMs; a latent block's expert cache
-  // copies beside its projections (else right before its experts' GEMMs).
+  // Gathered rounds copy only host-resident experts, beside the device-resident GEMMs; a round's expert cache copies
+  // beside its GEMMs too (else right before them).
   bool expert_overlap = true;
   bool pass_gather = true;  // prompt passes copy their host-resident experts in waves beside the GEMMs
-  // The decode expert cache (runtime/paged/expert_cache.h): expert_cache_mb, the most device memory whose experts the
-  // rounds may replace (-1: every resident expert with a host copy; 0: none, no cache).
-  int expert_cache_mb = -1;
+  bool expert_cache = true;  // rounds replace the experts on the device (runtime/paged/expert_cache.h)
   // Local decode route cache: auto, 0 (disabled), or a directory.
   std::string expert_profile = "auto";
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots
@@ -714,9 +712,8 @@ struct RowNeeds {
   // no MoE block with an NVFP4 expert (Gemma 4's GGML blocks or bf16 experts): a pass's rows through the experts at
   // once there too (moe_stage_chunk_rows)
   bool moe_pass = false;
-  // every projection of the stack NVFP4 (an MTP layer's aside): its 1..16-row GEMMs read their inputs' high plane alone
-  // (a round set's planes gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once
-  // (wide=auto)
+  // every projection of the target NVFP4: its 1..16-row GEMMs read their inputs' high plane alone (a round set's planes
+  // gemm_tuning_nvfp4_planes_at into its scratch: lay_out), its 17..64-row ones the weights once (wide=auto)
   bool fp4 = false;
   // any linear layer (target or drafter) NVFP4: a round set's scratch reserves the split TMA GEMM's partial sums
   // (Scratch::fp4_parts = gemm_tuning_nvfp4_split_floats(tuning)) so split = 1 rules dispatch on hybrid, MoE, and
@@ -840,7 +837,6 @@ struct PlanGraph {
   size_t bytes = 0;               // its counted graph's (graph_size); 0 where its round's capture failed
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
   size_t cached_at_count = 0;     // MoE block launches that ran the expert cache when bytes was counted
-  size_t beside_at_count = 0;     // ... of them, latent blocks' (each forks the cache's copies)
   size_t extra_segs_at_count = 0;       // extra graphed segments already priced inside bytes (0 if whole-round)
   size_t extra_fork_segs_at_count = 0;  // extra forked graphed segments already priced inside bytes
   size_t forks_at_count = 0;            // total forks (GraphSize::forks) when bytes was counted
@@ -1154,6 +1150,7 @@ struct SlabSink {
   size_t cursor = 0;
   bool device = false;
   bool measure_only = false;
+  std::vector<size_t> pieces;  // where each weight carved begins
   void* carve(size_t bytes) {
     if (bytes == 0) return nullptr;
     const size_t aligned = (cursor + 255) & ~size_t(255);
@@ -1163,6 +1160,7 @@ struct SlabSink {
                               std::to_string(capacity));
     }
     cursor = end;
+    pieces.push_back(aligned);
     if (measure_only) {
       return reinterpret_cast<void*>(uintptr_t(0x10000) + aligned);
     }
@@ -1237,9 +1235,6 @@ struct flyx_bmodel : ModelAllocations {
   // the v2 profile file for the planner (expert_prior_scores, paged::profile_request_boundary).
   std::unique_ptr<flyx::cuda::DecodeExpertProfile> skeleton_profile;
   flyx::cuda::DecodeExpertProfile* expert_profile() const { return skeleton_profile.get(); }
-  flyx::cuda::ColdWorkExecutor* cpu_dispatch() const {
-    return cpu_execution ? &cpu_execution->dispatch : nullptr;
-  }
   flyx::cuda::HybridPool* cpu_workers() const {
     return cpu_execution ? cpu_execution->workers() : nullptr;
   }
@@ -1251,9 +1246,10 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::SlabSink* slab_sink = nullptr;
   std::unique_ptr<flyx::cuda::SkeletonData, flyx::cuda::SkeletonDataDeleter> skeleton;
   bool paged_any_pageable_decode = false;  // true when active decode plan has >= 1 PageablePool cold expert_group
-  // True when such a group lies in a layer whose prompt GEMMs do not all read the group tables
-  // (paged_pass_reads_tables): a pass on that layout could not stage it, and seq_limits takes no prompt there.
-  bool paged_pageable_pass_unread = false;
+  // True when such a group, or the decode expert cache, is in a layer whose prompt GEMMs do not all read the group
+  // tables (paged_pass_reads_tables): a pass on that layout could not find its experts, and seq_limits takes no prompt
+  // there.
+  bool paged_pass_unread = false;
   bool paged_any_cpu_decode = false;       // true when active decode plan binds >= 1 CPU-computed cold expert layer
   // True when the active decode plan copies dense weights through the decode dense ring (streamed layers, the rests of
   // layers whose MLP the CPU runs): its rounds copy weights a layer ahead on the host's schedule, so they run eagerly
@@ -1286,7 +1282,10 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::StateTable states;
   int hidden = 0, vocab = 0;  // the residual stream's width, the vocabulary
   flyx::cuda::ModelDrafters drafters;  // the step and block drafters' head blocks (drafter_family.h)
-  int head_block = -1;                 // the head they read
+  // By block: whether it is a drafter's: its head block, or a layer of its own (loader/bind.cpp drafter_blocks).  The
+  // embedding and head a drafter shares are the target's.
+  std::vector<char> drafter_blocks;
+  bool of_drafter(size_t block) const { return block < drafter_blocks.size() && drafter_blocks[block]; }
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
   flyx::cuda::RowNeeds need;
   // The target's hyper-connection streams are read and written by HC READ and WRITE (NemoChonk's wide
@@ -1301,7 +1300,7 @@ struct flyx_bmodel : ModelAllocations {
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
   // CUDA's y/z grid size for the shape-only allocator. Open also checks the device and model kernel offsets.
   int prefill_launch_rows = 65535;
-  int res16 = -1;         // residual16(): whether the model's prefill passes may keep the residual in bf16 (-1: unknown)
+  bool res16 = false;     // whether the model's prefill passes keep the residual in bf16 (backends/common/residual_rule.h)
   // The most rows a round may have: FLYX_MAX_WIDE_ROWS where lookup rounds may be wide (open_model), else
   // FLYX_MAX_ROWS.  Each sequence's row buffers for rounds hold this many rows (build_seq); its GDN and ShortConv
   // replay buffers hold the rows of the widest round plan lowered and not yet freed as the sequence is built
@@ -1670,8 +1669,11 @@ struct flyx_seq {
   // nor before Launch::side's GEMMs.
   flyx::cuda::SideStream ahead_side{};
   // Gathered rounds: the host-resident experts' copies beside the device-resident experts' GEMMs (gather_gate: the
-  // gate|up copies are in, a gather's or the expert cache's first part: MoeRun::cache_first).
+  // gate|up copies are in).
   flyx::cuda::SideStream gather_side{};
+  // A round's expert cache copies beside its experts' GEMMs (MoeRun::cache_beside): the missing experts in, ahead of
+  // the GEMMs' blocks where both wait for the device, and the leaving ones out.
+  flyx::cuda::SideStream experts_in{}, experts_out{};
   // A drafted round's start: the fold of its gated delta nets the round before it left (gdn_fold_due) beside its
   // drafting (Pass::fold_ahead).
   flyx::cuda::SideStream fold_side{};
@@ -1968,17 +1970,18 @@ struct flyx_seq {
   void print_profile();
 
   void release_mapped();  // runtime/tiers.cpp
+  // Every stream of the sequence's own (null: it has none of the kind), its passes' first; all their work done.
+  std::array<cudaStream_t, 12> streams() const {
+    return {st, stage_lane.stream(), side.st, expert_side.st, ahead_side.st, gather_side.st, experts_in.st,
+            experts_out.st, fold_side.st, qsa_side.st, qsa_lane.stream(), pass_lane.stream()};
+  }
+  void drain() const {
+    for (cudaStream_t on : streams())
+      if (on) CK(cudaStreamSynchronize(on));
+  }
   ~flyx_seq() {
-    if (st) cudaStreamSynchronize(st);
-    if (stage_lane.stream()) cudaStreamSynchronize(stage_lane.stream());
-    if (side.st) cudaStreamSynchronize(side.st);
-    if (expert_side.st) cudaStreamSynchronize(expert_side.st);
-    if (ahead_side.st) cudaStreamSynchronize(ahead_side.st);
-    if (gather_side.st) cudaStreamSynchronize(gather_side.st);
-    if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
-    if (qsa_lane.stream()) cudaStreamSynchronize(qsa_lane.stream());
-    if (pass_lane.stream()) cudaStreamSynchronize(pass_lane.stream());
-    if (ple_prefetch.side()) cudaStreamSynchronize(ple_prefetch.side());
+    for (cudaStream_t on : streams())
+      if (on) cudaStreamSynchronize(on);
     if (profile) print_profile();
     for (auto e : prof_ev)
       if (e) cudaEventDestroy(e);
@@ -2039,6 +2042,8 @@ struct flyx_seq {
     if (gather_gate) cudaEventDestroy(gather_gate);
     if (pass_counted) cudaEventDestroy(pass_counted);
     flyx::cuda::destroy_side(gather_side);
+    flyx::cuda::destroy_side(experts_in);
+    flyx::cuda::destroy_side(experts_out);
     flyx::cuda::destroy_side(fold_side);
     flyx::cuda::destroy_side(qsa_side);
     if (st) cudaStreamDestroy(st);
@@ -2564,6 +2569,8 @@ struct ResState {
   PendingPostConv pending{};         // deferred post_conv to fuse into next sublayer
   bool expert_work = false;          // this pass forked onto expert_side and must rejoin before leaving capture
   bool ahead_work = false;           // ... onto ahead_side, likewise
+  // The layers whose expert cache copies this pass forked onto experts_in and experts_out, likewise (settle_experts).
+  std::vector<const flyx::cuda::ExpertCacheTables*> experts_moving;
   bool fold_work = false;            // ... onto fold_side (a commit's ShortConv windows), likewise
   // forward_nodes' round on a session with PLE rows off the device: its embedding begins their reads (begin_round),
   // and the pass's end joins any it did not use (end_pass), so that a capture ends joined.
@@ -2696,16 +2703,13 @@ struct Pass {
   // request's alone (greedy or sampled: its graph's key says which) where it screens no head held as planes.
   ChooseBy choose = ChooseBy::either;
   // A round with a drafter of at most kHeadScreenRows rows and no penalty, relaxed acceptance or logprobs: a head held
-  // as planes (HeadBlock::screen) screens its logits where the request chooses greedily with no mask (screens(G)), else
-  // computes them for choose_rows, both in the round's one graph
+  // as planes (HeadBlock::screen) screens its logits where the request chooses among its few largest
+  // (head_screen_logits), else computes every one, both in the round's one graph
   bool screen = false;
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,
                          // kStrataAll, kStrataBoth
   int accept_width = -1; // override p->width for FLYX_NODE_ACCEPT inside adaptive verify branches (-1: p->width)
-  // An adaptive round's verify branch whose PLE rows off the device its graph's root read before it (adaptive_graph:
-  // PlePrefetcher::fetch_decided): its PLE blocks decode them from the staging slot (decode_preloaded).
-  bool ple_preloaded = false;
   // Multimodal prefill_ex overrides (device pointers; null/0 on pure-text passes and all rounds).
   const float* embeds = nullptr;
   const int32_t* embed_rows = nullptr;
@@ -2782,15 +2786,14 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs);
 // down pairs (moe_pass_mmq_weights, moe_blocks_pairs16).
 bool paged_pass_gather_layer(const flyx_bmodel* m, const MoeBlock& f);
 // Whether MoE block f's prompt passes read every expert through the group tables, as far as the model and the options
-// decide it: paged experts in one gate|up matrix without biases or adapters, and GEMMs the prompt MMQ kernel runs for
-// every bank (moe_pass_mmq_weights) or rows of bf16.  A pass on a decode layout stages the pageable groups its rows
-// route to into those tables alone (MoeRun::paged_experts).
+// decide it: paged experts without adapters, whose GEMMs are the prompt MMQ kernel's (moe_pass_mmq_weights) or
+// NVFP4's without biases, the MXFP4 pass kernel's, or bf16 rows'.  A pass on a decode layout finds the experts its
+// rounds moved, and stages the pageable groups its rows route to, in those tables alone (MoeRun::paged_experts).
 bool paged_pass_reads_tables(const flyx_bmodel* m, const MoeBlock& f);
 // Whether a prompt pass of `rows` rows on MoE block f copies its experts off the device into its sequence's ring
 // (regions/paged_pass_gather.h), as far as the model, the options and the bound layout decide it:
-// paged_pass_gather_layer, more than FLYX_MAX_ROWS rows, experts the layout leaves off the device that the GPU reads
-// in place through the group tables, and not a pass the decode expert cache takes (no more pairs than one of its
-// plans, while a decode layout binds it).  MoeRun adds what a pass decides (the grouped kernels it takes, the ring's
+// paged_pass_gather_layer, more than FLYX_MAX_ROWS rows, and experts the layout leaves off the device that the GPU
+// reads in place through the group tables.  MoeRun adds what a pass decides (the grouped kernels it takes, the ring's
 // room: paged_pass_gather_refusal).  sizing, a sequence's ring: every layer paged_pass_gather_layer admits, whatever
 // layout is bound, for a prompt's layout may move experts the decode layout keeps off the device.
 bool paged_pass_gathers(const flyx_bmodel* m, const MoeBlock& f, int rows, bool sizing = false);
@@ -2829,17 +2832,15 @@ extern const RegionImpl kGeneric;  // every node's generic implementation
 std::string node_name(const flyx_node& n, const Block* b);
 void forward(const Pass& ps, int copy_prefix = 0);
 void forward_target(const Pass& ps, int copy_prefix = 0);
-// A round's target pass in two parts around node `split` (adaptive_graph.cpp: the first PLE block whose rows are off
-// the device, read between the parts): the head runs [target_start, split) and leaves *carry as the pass's state stands
-// before node `split` (the pending work a node there would flush, flushed); the tail runs [split, end) from *carry.
-// Head then tail queue the kernels forward_target queues, in its order.
-void forward_target_head(const Pass& ps, size_t split, int copy_prefix, ResState* carry);
-void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const ResState& carry);
 // One segment [begin, end) of a segmented decode round (runtime/runner.cpp): disables internal DecodeDenseRoundGuard,
 // bounds lookahead strictly to `end`, flushes all deferred ResState work and side streams before returning, and carries
 // only {x_cur, res_n, prelude_n, loop_n} across segments in *carry (resume = false on the first segment, true after).
 void forward_segment(const Pass& ps, size_t begin, size_t end, int copy_prefix, ResState* carry, bool resume);
 void draft_step_range(const Pass& ps, int start, int end);
+// Whether the pass's layers move the experts their caches miss and give up on streams beside its own, until
+// settle_experts: the pass's stream follows those copies, then the experts take their slots (ResState::experts_moving).
+bool experts_move_beside(const Pass& ps);
+void settle_experts(const Pass& ps);
 // The context step on the rows a round of ps.s's own kept the taps of (flyx_seq::KeptTaps; Pass::kept_chunks,
 // Pass::kept_rows), but the last `leave` positions, in the pass's row buffers before its own rows fill them;
 // settle_kept: every such row but the last `leave`, out of a round.  beside: a round's on its side stream

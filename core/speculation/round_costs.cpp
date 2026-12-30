@@ -25,6 +25,11 @@ void RoundCosts::reset(const std::vector<double>& base_ms, int at, const std::ve
         break;
       }
   }
+  for (size_t i = 0; i < lines_.size(); ++i)
+    if (const int n = lines_[i].narrower; n >= 0) {
+      int& w = lines_[size_t(n)].wider;
+      if (w < 0 || lines_[i].a0 < lines_[size_t(w)].a0) w = int(i);
+    }
   // An untimed round not read yet: the cheapest the load timed, so that it is chosen and read (1 ms where none was
   // timed); never nothing, which a rate would divide by.
   untimed_ = 0;
@@ -73,24 +78,41 @@ double RoundCosts::fit(const Line& l, double x, double scale) {
   return f.a + f.b * l.reach + scale * (prior_growth(l, x) - prior_growth(l, l.reach));
 }
 
+// The variance of the fitted line at x, against the load's line alone there: under half, the readings weigh more.
+bool RoundCosts::read_at(const Line& l, double x) {
+  const double m11 = kPriorRounds + l.s1, m12 = l.sx, m22 = kSlopeRounds + l.sxx;
+  const double fitted = (m22 - 2 * x * m12 + x * x * m11) / (m11 * m22 - m12 * m12);
+  return 2 * fitted < 1 / kPriorRounds + x * x / kSlopeRounds;
+}
+
 // A wider chain costs at least as much as the next narrower one, a tree at least as much as its trunk's
 // chain. An adaptive round stopped early teaches only the narrower width. Carry its price to the wider
 // one so the latter cannot stay cheap where neither pays. If the narrower round beats its prior, scale
 // the wider prior and the gap alike until the wider round's own readings tell us what it costs.
+// A round read at x passes over the narrower ones that were not; one that was not read there looks to the next
+// wider one that was.  (So neither waits on the other's price: this ends.)
 double RoundCosts::priced(size_t round, double x) const {
   const Line& l = lines_[round];
-  if (l.narrower < 0) return l.a0 > 0 ? fit(l, x) : untimed_;
-  const Line& n = lines_[size_t(l.narrower)];
-  const double pn = priced(size_t(l.narrower), x);
+  const bool read = read_at(l, x);
+  int below = l.narrower, above = read ? -1 : l.wider;
+  while (read && below >= 0 && !read_at(lines_[size_t(below)], x)) below = lines_[size_t(below)].narrower;
+  while (above >= 0 && !read_at(lines_[size_t(above)], x)) above = lines_[size_t(above)].wider;
+  const double own = prior(l, x), most = above >= 0 ? priced(size_t(above), x) : HUGE_VAL;
+  if (below < 0) return std::min(l.a0 > 0 ? fit(l, x) : untimed_, most);
+  const Line& n = lines_[size_t(below)];
+  const double pn = priced(size_t(below), x);
   const double rn = prior(n, x);
+  if (above >= 0) {
+    const double ra = prior(lines_[size_t(above)], x);
+    const double between = pn + (most - pn) * (ra > rn ? std::clamp((own - rn) / (ra - rn), 0.0, 1.0) : 1.0);
+    return l.a0 > 0 ? std::clamp(fit(l, x, between / own), pn, most) : between;
+  }
   const bool faster = rn > 0 && pn <= rn;
   const double scale = faster ? pn / rn : 1.0;
   // The priors can cover different contexts. Growth retained by the wider round alone already
   // enters its own fit. Adding it to the narrower round's measured growth would count it twice.
-  const double gap = std::max(0.0, prior(l, x) - rn);
-  const double load_gap = std::max(0.0, l.a0 - n.a0);
-  const double floor_c = faster ? (l.s1 >= 1.0 ? pn : pn + scale * gap) : pn + std::min(gap, load_gap);
-  return std::max(l.a0 > 0 ? fit(l, x, scale) : untimed_, floor_c);
+  const double gap = faster ? scale * std::max(0.0, own - rn) : std::clamp(own - rn, 0.0, std::max(0.0, l.a0 - n.a0));
+  return std::max(l.a0 > 0 ? fit(l, x, scale) : untimed_, read || (faster && l.s1 >= 1.0) ? pn : pn + gap);
 }
 
 bool RoundCosts::learned(size_t round) const {
