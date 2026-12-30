@@ -1,12 +1,11 @@
 # Benchmarks
 
-Each cell shows **time to first token** and **decode speed**. Bold marks the lowest estimated time for the whole request,
-including ties within measurement noise. A dash means the engine is unsupported or the workload did not fit.
-For the commands, [prepare `prompt.jsonl`](../bench/prompts/256k.md) for each model and put the named files in the working directory.
+Each cell shows **time to first token (TTFT)** and **decode speed** for a 256K coding prompt.
+Bold marks the shortest estimated request time, including ties within measurement noise.
+A dash means the engine was unsupported or the workload did not fit.
+[Prepare `prompt.jsonl`](../bench/prompts/256k.md) for each model and run the commands below its table.
 
 ## 1. Qwen3.8-27B
-
-### Coding with a 256K prompt
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
@@ -72,8 +71,6 @@ basalt --serve --model Qwen3.8-27B-QUASAR-NVFP4.basalt --max-context 262144 --kv
 </details>
 
 ## 2. Qwen4-35B-A3B
-
-### Coding with a 256K prompt
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
@@ -151,8 +148,6 @@ basalt --serve --model Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --max-context 2621
 
 ## 3. Inkling-2-Mini
 
-### Coding with a 256K prompt
-
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
 | RTX 5090 (32 GB) | 32 s, 256 tok/s | **23 s, 256 tok/s** | 208 s, 102 tok/s | 41 s, 96 tok/s | 32 s, 256 tok/s |
@@ -215,8 +210,6 @@ basalt --serve --model Inkling-2-Mini-NVFP4-MX8.basalt --max-context 262144 --kv
 </details>
 
 ## 4. Gemma 4 26B-A4B
-
-### Coding with a 256K prompt
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
@@ -300,8 +293,6 @@ basalt --serve --model Gemma-4-26B-A4B-it-NVFP4-F8.basalt --max-context 262144 -
 </details>
 
 ## 5. Muse Glimmer 1.5 30B
-
-### Coding with a 256K prompt
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
@@ -391,15 +382,14 @@ basalt --serve --model Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt --max-co
 
 ## 6. Mistral 5 Nano
 
-### Coding with a 256K prompt
-
-NemoChonk-Nano-95B-A7B's experts take 52 GB,
-so on each of these GPUs most of them stay in host memory and cross the PCIe link as the rounds need them.
-It was not measured on an RTX 3090.
+Nano needs CPU offload on all three GPUs. [SGLang's Nano layers](https://github.com/sgl-project/sglang/blob/5dce72faae8ccc236e8cbea3a1d1f7075f953e1b/python/sglang/srt/models/nemotron_shortcut.py#L1072-L1088)
+bypass its [CPU offloader](https://github.com/sgl-project/sglang/blob/5dce72faae8ccc236e8cbea3a1d1f7075f953e1b/python/sglang/srt/layers/utils/layer_list.py#L110),
+and the [MXFP4 checkpoint](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/001e8a39c5a0559a4da5683056bcc5547f0a2a18)
+needs 44.6 GiB for the routed experts alone.
 
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
-| RTX 5090 (32 GB) | 23.55 s, 197.22 tok/s | 13.68 s, 224.02 tok/s | 158 s, 86 tok/s | - | **12.54 s, 268.95 tok/s** |
+| RTX 5090 (32 GB) | 23.56 s, 198.97 tok/s | 13.55 s, 217.42 tok/s | 158 s, 86 tok/s | - | **12.54 s, 268.95 tok/s** |
 | RTX 4090 (24 GB) | 34 s, 93 tok/s | **24 s, 101 tok/s** | 206 s, 51 tok/s | - | - |
 | RTX 5080 (16 GB)¹ | 43.74 s, 55.27 tok/s | **25.66 s, 63.04 tok/s** | 338 s, 36 tok/s | - | 50.62 s, 35.91 tok/s |
 
@@ -446,7 +436,6 @@ basalt --serve --model Mistral-5-Nano-Preview-MXFP4.basalt --max-context 262144
 
 ## How these were measured
 
-One request at a time per GPU, about 260,000 tokens of C++ source and 512 tokens of greedy generation.
-We rank by first-token delay plus 512 divided by decode speed. Decode speed covers the 511 tokens after the first.
-flyx uses [automatic settings](models.md#automatic-settings---auto). Other engines use the fastest configuration tested.
-[Hardware, model files and commands](../bench/prompts/256k.md).
+Each GPU ran one request at a time with about 260,000 C++ tokens and 512 greedy output tokens.
+We rank by `TTFT + 512 / (tok/s)`, timing decode over the last 511 tokens.
+flyx uses [auto](models.md#automatic-settings---auto). Other engines use their fastest [tested setup](../bench/prompts/256k.md).
