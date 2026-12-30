@@ -667,6 +667,7 @@ def dflash2_ggufs(core: Path, out: Path):
 
 
 MODELS = (tiny_gemma4, tiny_gpt_oss, tiny_nemotron_h, tiny_muse_glimmer)
+MUSE_DRAFT = "tiny_muse_glimmer_draft.gguf"
 
 
 def cache_groups(out):
@@ -687,6 +688,8 @@ def cache_groups(out):
             paths.append(f"{out}/peft_muse_*")
         groups[name] = {"digest": model.made_from(), "paths": "\n".join(paths)}
         core_paths.extend("!" + path for path in paths)
+    # The small random drafter depends on this writer, which the main model's Actions key does not track.
+    groups["muse_glimmer"]["paths"] += f"\n!{out}/{MUSE_DRAFT}\n!{out}/.inputs-muse_glimmer_draft"
     groups["core"] = {"digest": core, "paths": "\n".join(core_paths)}
     # A change to just a tokenizer can still restore the model by its digest.
     groups["core"]["tokenizer"] = tekken_tokenizer.made_from()
@@ -749,9 +752,9 @@ def main(out):
 
     # The drafter only needs Muse's dimensions and this writer, independently of its transformers goldens.
     m = tiny_muse_glimmer
-    draft = "tiny_muse_glimmer_draft.gguf"
     groups.append(("muse_glimmer_draft", lambda: inputs_digest(__file__, ("gguf", "numpy"), files=(m.__file__,)),
-                   (draft,), lambda stage: random_dflash2(stage / draft, m.H, m.VOCAB, m.LAYERS, 20261218, window=m.WINDOW)))
+                   (MUSE_DRAFT,), lambda stage: random_dflash2(stage / MUSE_DRAFT, m.H, m.VOCAB, m.LAYERS,
+                                                            20261218, window=m.WINDOW)))
     ensure_groups(out, groups)
     print("prepared GGUF model, tokenizer and independent quantization fixtures")
 

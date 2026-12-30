@@ -51,9 +51,8 @@ def _warn(exc):
     print(f"fixture cache: {exc}", file=sys.stderr)
 
 
-def _folder(root, suffix):
+def _cache_path(path):
     # A pack's two SHA-256 digests can take an ordinary Windows cache path past MAX_PATH.
-    path = root / suffix
     if os.name != "nt":
         return path
     full = os.path.abspath(path)
@@ -69,16 +68,19 @@ def _stores(stack, group, digest):
         return
 
     suffix = Path(group) / sysconfig.get_platform()
-    share = os.environ.get("FLYX_FIXTURE_SHARE")
+    mount = os.environ.get("FLYX_FIXTURE_SHARE")
+    share = _cache_path(Path(mount)) if mount else None
     try:
         base = os.environ.get("LOCALAPPDATA" if os.name == "nt" else "XDG_CACHE_HOME")
         default = Path(base) if base else Path.home() / ".cache"
         root = Path(override).expanduser() if override else default / "flyx" / "fixtures"
-        if share and root.resolve().is_relative_to(Path(share).absolute()):
+        root = _cache_path(root)
+        if share and root.resolve().is_relative_to(share.absolute()):
             raise ValueError("keep the local cache and its locks off shared storage")
-        folder = _folder(root, suffix)
+        folder = root / suffix
         folder.mkdir(parents=True, exist_ok=True)
-        stack.enter_context(FileLock(folder / (digest + ".lock"), timeout=600))
+        # Allow one producer the full cold-start timeout of the longest fixture.
+        stack.enter_context(FileLock(folder / (digest + ".lock"), timeout=3600))
     except (OSError, ValueError) as exc:
         _warn(exc)
     else:
@@ -87,12 +89,12 @@ def _stores(stack, group, digest):
     # A local hit need not contact a slow or unavailable mount.
     if share:
         try:
-            if not Path(share).is_dir():
+            if not share.is_dir():
                 raise OSError(f"shared directory unavailable: {share}")
         except OSError as exc:
             _warn(exc)
         else:
-            yield _folder(Path(share), suffix), False
+            yield share / suffix, False
 
 
 def _checksum(path):
@@ -209,8 +211,14 @@ def ensure_groups(out, groups):
 
 
 def _ensure(out, group, made_from, required, generate, digest):
+    def check_inputs():
+        # A checkout can change while preparing an earlier group or waiting for a cache producer.
+        if made_from() != digest:
+            raise RuntimeError(f"{group} inputs changed while preparing fixtures. Run the test again.")
+
     stamp = out / (".inputs-" + group)
     if _current(stamp, digest, required):
+        check_inputs()
         print(f"{group} assets up to date")
         return
 
@@ -234,9 +242,7 @@ def _ensure(out, group, made_from, required, generate, digest):
         files = {p.relative_to(stage).as_posix(): _checksum(p) for p in stage.rglob("*") if p.is_file()}
         if not set(required).issubset(files):
             raise RuntimeError(f"missing generated {group} fixtures")
-        # A checkout can change while waiting for another producer, reading a pack or generating the models.
-        if made_from() != digest:
-            raise RuntimeError(f"{group} inputs changed while preparing fixtures. Run the test again.")
+        check_inputs()
 
         if publish:
             try:

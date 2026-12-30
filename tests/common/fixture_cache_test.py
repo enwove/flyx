@@ -91,8 +91,6 @@ class FixtureCacheTest(unittest.TestCase):
         self.assertFalse((self.root / "first/.inputs-core").exists())
 
     def test_generator_edited_while_preparing_another_group(self):
-        digest = "a" * 64
-
         def first(stage):
             nonlocal digest
             (stage / "model").write_text("first")
@@ -100,21 +98,27 @@ class FixtureCacheTest(unittest.TestCase):
 
         groups = [("first", lambda: "c" * 64, ("model",), first),
                   ("second", lambda: digest, ("tokens",), lambda stage: (stage / "tokens").write_text("stale"))]
-        with self.assertRaisesRegex(RuntimeError, "second inputs changed"):
-            fixture_cache.ensure_groups(self.root / "out", groups)
-        self.assertFalse((self.root / "out/tokens").exists())
-        self.assertFalse(list((self.cache / "second").rglob("*.zip")))
+        with patch.dict(os.environ, FLYX_FIXTURE_CACHE="off"):
+            for warm in (False, True):
+                with self.subTest(warm=warm):
+                    digest = "a" * 64
+                    out = self.root / ("warm" if warm else "cold")
+                    if warm:
+                        fixture_cache.ensure(out, *groups[1])
+                    with self.assertRaisesRegex(RuntimeError, "second inputs changed"):
+                        fixture_cache.ensure_groups(out, groups)
+                    self.assertEqual((out / "tokens").exists(), warm)
 
     def test_long_cache_paths(self):
-        # Keep the mount point itself short. The pack names push both absolute paths over 260 characters.
-        volume = self.root / ("volume-" + "v" * 85)
-        cache = self.root / ("cache-" + "c" * 85)
-        volume.mkdir()
-        for path in (cache, volume):
-            self.addCleanup(shutil.rmtree, fixture_cache._folder(path, Path()), ignore_errors=True)
+        volume = self.root / ("v" * 120) / ("w" * 120) / ("x" * 40)
+        cache = self.root / ("c" * 110)
+        fixture_cache._cache_path(volume).mkdir(parents=True)
+        for path in (cache, volume.parents[1]):
+            self.addCleanup(shutil.rmtree, fixture_cache._cache_path(path), ignore_errors=True)
         os.environ.update(FLYX_FIXTURE_CACHE=str(cache), FLYX_FIXTURE_SHARE=str(volume))
         self.build("first")
-        self.build("second")
+        with patch.dict(os.environ, FLYX_FIXTURE_SHARE=""):
+            self.build("second")
         os.environ["FLYX_FIXTURE_CACHE"] = str(self.cache)
         self.build("third")
         self.assertEqual(len(self.generated), 1)
@@ -236,7 +240,7 @@ class FixtureCacheTest(unittest.TestCase):
         is_dir = Path.is_dir
 
         def unavailable(path):
-            if path == volume:
+            if path == fixture_cache._cache_path(volume):
                 raise OSError("mount unavailable")
             return is_dir(path)
 
