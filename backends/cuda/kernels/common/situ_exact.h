@@ -137,10 +137,10 @@ FLYX_SITU_FN float exp(float x) {
 // tanh only needs expm1 for 2^-11 <= x < 18.2, so 2^k is normal. Reduce both ranges together:
 // for small x the two FMAs with k = 0 return x exactly, and a warp evaluates the polynomial once.
 FLYX_SITU_FN float tanh_expm1(float x) {
-  const bool small = x < kHalfLn2;
-  const float k = small ? 0.f : nearest(mul(x, kLog2e));
+  const bool direct = x < kHalfLn2;
+  const float k = direct ? 0.f : nearest(mul(x, kLog2e));
   const float p = reduced_expm1(x, k);
-  return small ? p : sub(mul(add(1.f, p), from_bits(uint32_t(int(k) + 127) << 23)), 1.f);
+  return direct ? p : sub(mul(add(1.f, p), from_bits(uint32_t(int(k) + 127) << 23)), 1.f);
 }
 
 FLYX_SITU_FN float tanh(float z) {
