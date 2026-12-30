@@ -327,7 +327,7 @@ void edges() {
 // A cold start: no calibration and the identity draft the same tree, the uncalibrated best-first one.
 void cold_start(std::mt19937_64& rng) {
   const flyx_tree_calibration identity = calibration(1.0, 0.0);
-  for (int width : {9, 11, 15})
+  for (int width : {3, 7, 11, 15})
     for (int depths : {7, 15}) {
       const Block b = make_block(depths, 16, 1.0, false, rng);
       for (Sampling smp : {Sampling{}, Sampling{0.8f, 91, kPosition}, Sampling{0.8f, 91, kPosition, 0.9f, 5}}) {
@@ -342,10 +342,10 @@ void cold_start(std::mt19937_64& rng) {
 }
 
 // The 8-token blocks (DFlash2's of 8, DSpark's of 7: 7 positions) and the 16-token one (15 positions) under trees of
-// 9, 11 and 15 at the identity: uncertain scores branch, confident ones are the walk's chain to the last position.
+// 3, 7, 11 and 15 at the identity: uncertain scores branch, confident ones are the walk's chain to the last position.
 void blocks(std::mt19937_64& rng) {
   for (int depths : {7, 15})
-    for (int width : {9, 11, 15})
+    for (int width : {3, 7, 11, 15})
       for (Sampling smp : {Sampling{}, Sampling{0.8f, 7, kPosition}, Sampling{0.8f, 7, kPosition, 0.9f, 5}}) {
         const std::string at = "tree of " + std::to_string(width) + " over " + std::to_string(depths) + " positions" +
                                (smp.temperature > 0.f ? ", sampled" : ", greedy");

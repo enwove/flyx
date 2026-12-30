@@ -703,7 +703,7 @@ void test_selector_tree_calibrated() {
       return unary[size_t(d) * k + c] + e;
     };
     for (int depths : {7, positions})
-      for (int tw : {9, 11, FLYX_MAX_ROWS - 1})
+      for (int tw : {3, 7, 11, FLYX_MAX_ROWS - 1})
         for (int sampled : {0, 1})
           for (bool calibrated : {false, true}) {
             const DevGen* g = sampled ? G : nullptr;
