@@ -417,8 +417,11 @@ set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models L
 # backend here, CUDA's cases as their arguments say.
 flyx_add_unit_test(nemochonk_e2e_test e2e/nemochonk_test.cpp)
 add_dependencies(nemochonk_e2e_test flyx-cpu_ref)
-add_test(NAME nemochonk_cpu_ref COMMAND nemochonk_e2e_test ${nemochonk_assets})
-set_tests_properties(nemochonk_cpu_ref PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
+# Each flavour has its own golden. Start the larger Flash case first and let CTest run Nano alongside it.
+foreach(flavour IN ITEMS flash nano)
+  add_test(NAME nemochonk_cpu_ref_${flavour} COMMAND nemochonk_e2e_test ${nemochonk_assets} cpu_ref ${flavour})
+  set_tests_properties(nemochonk_cpu_ref_${flavour} PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
+endforeach()
 # NemoChonk's model layer on the fixture: the blocks its arrays give, and the file-level refusals on its bad/ copies.
 flyx_add_unit_test(nemochonk_open_test models/nemochonk_open_test.cpp)
 add_test(NAME nemochonk_open COMMAND nemochonk_open_test ${nemochonk_assets})

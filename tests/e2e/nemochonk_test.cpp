@@ -47,7 +47,7 @@
 //                  the CPU; binary16 K/V by default.
 // The file-level refusals are nemochonk_open's (tests/models/nemochonk_open_test.cpp).
 //
-//   nemochonk_e2e_test <nemochonk assets dir> [cuda [unfused|offload]]
+//   nemochonk_e2e_test <nemochonk assets dir> [cpu_ref [nano|flash] | cuda [unfused|offload]]
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -103,9 +103,10 @@ struct FileSet {
   std::string label() const { return flavour + " " + name; }
 };
 
-std::vector<FileSet> file_sets(const std::string& dir) {
+std::vector<FileSet> file_sets(const std::string& dir, std::string_view only) {
   std::vector<FileSet> sets;
   for (const char* flavour : {"nano", "flash"}) {
+    if (!only.empty() && only != flavour) continue;
     const std::string path = dir + "/golden_nemochonk_" + flavour + ".json";
     std::ifstream f(path, std::ios::binary);
     require(bool(f), "cannot open " + path);
@@ -119,6 +120,7 @@ std::vector<FileSet> file_sets(const std::string& dir) {
       sets.push_back(std::move(s));
     }
   }
+  require(!sets.empty(), "no matching NemoChonk file sets");
   return sets;
 }
 
@@ -1817,13 +1819,13 @@ int main(int argc, char** argv) {
   const std::string backend = argc >= 3 ? argv[2] : "cpu_ref";
   const std::string variant = argc >= 4 ? argv[3] : "";
   if (argc < 2 || argc > 4 || (backend != "cpu_ref" && backend != "cuda") ||
-      (!variant.empty() && (backend != "cuda" || (variant != "unfused" && variant != "offload")))) {
-    std::fprintf(stderr, "usage: nemochonk_e2e_test <nemochonk assets dir> [cuda [unfused|offload]]\n");
+      (backend == "cuda" && !variant.empty() && variant != "unfused" && variant != "offload")) {
+    std::fprintf(stderr, "usage: nemochonk_e2e_test <nemochonk assets dir> [cpu_ref [nano|flash] | cuda [unfused|offload]]\n");
     return 2;
   }
   const bool fused = variant != "unfused";
   try {
-    const std::vector<FileSet> sets = file_sets(argv[1]);
+    const std::vector<FileSet> sets = file_sets(argv[1], backend == "cpu_ref" ? variant : "");
     if (variant == "offload") {
       for (const FileSet& set : sets) {
         test_layer_major_mtp(set);
@@ -1842,7 +1844,8 @@ int main(int argc, char** argv) {
       if (backend == "cuda" && fused) test_fusion(set);
     }
     test_vision(sets, backend, fused);
-    test_refusals(sets, backend, fused);
+    // The shared refusal cases use the first Nano file set, once per backend and fusion mode.
+    if (sets.front().flavour == "nano") test_refusals(sets, backend, fused);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;
