@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "core/plan/candidate_measure.h"
-#include "core/plan/pass_timing.h"
 #include "core/plan/prefill_pricing.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
@@ -28,7 +27,6 @@ struct ResidencyChoice {
 struct EvaluatedPlan {
   WalkPlan plan;
   WalkResult walk;    // plan walked over the solved manifest: what an allocator projects from
-  PassTiming timing;  // walk priced alone, for its uncovered waits (CandidatePricer::source_timing)
   bool feasible = false;
   // The walk budget refused a walk this candidate needed (its own, a repair's, or a pass walk of its quote): it was
   // not fully evaluated, so it is neither feasible nor proven infeasible, and the search stops instead of going on.
@@ -43,7 +41,6 @@ struct CandidatePricer {
   const PrefillPricing& pricing;
   PrefillWalkBudget& budget;  // the solve's one shared walk budget
   WalkOptions options;        // pricing.walk_options()
-  bool source_timing = true;  // time the source walk too (the allocation reads its exposed waits)
   uint64_t kv_limit = UINT64_MAX;  // the most K/V and recurrent state that may stay resident beside a step's weights
 };
 
