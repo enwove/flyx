@@ -66,6 +66,11 @@ ephemeral container, keep `CCACHE_DIR` or `SCCACHE_DIR` on trusted persistent st
 compiler, source paths and flags for the best chance of reuse. Choose `CMAKE_BUILD_PARALLEL_LEVEL` to fit the
 container's CPU and memory limits, especially for concurrent `nvcc` processes.
 
+When flyx selects ccache 4.8 or newer directly, it passes `sloppiness=pch_defines,time_macros` only for C++
+targets using precompiled headers. These headers are included before the source and the code avoids time macros.
+To use your own policy, set `CCACHE_SLOPPINESS` before configuring (an empty value keeps strict checks), or
+supply your own `CMAKE_CXX_COMPILER_LAUNCHER`. Reconfigure after changing the policy.
+
 On Linux and WSL, `STEP=runtime bash tools/quickstart.sh` builds the same runtime target. `STEP=build` builds
 everything and `STEP=test` runs the GPU preset. Set `BUILD` to the same path for all three steps.
 

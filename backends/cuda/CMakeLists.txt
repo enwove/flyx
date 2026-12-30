@@ -159,7 +159,7 @@ flyx_for_size(flyx_cuda_host FAST loader/weights.cpp loader/expert_planes.cpp lo
               runtime/ple_prefetch.cpp runtime/offload/dense_cpu_mlp_runtime.cpp
               runtime/paged/pack_dense.cpp runtime/paged/pack_experts.cpp
               runtime/paged/sparse_kv_fetcher.cpp)
-target_precompile_headers(flyx_cuda_host PRIVATE
+flyx_precompile_headers(flyx_cuda_host PRIVATE
     <cuda.h> <cuda_runtime.h>
     <algorithm> <atomic> <chrono> <cmath> <cstdint> <cstdio> <cstring>
     <filesystem> <functional> <map> <memory> <mutex> <optional> <set>

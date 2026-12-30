@@ -5,20 +5,6 @@ project(flyx VERSION 0.4.3 LANGUAGES C CXX)
 option(FLYX_CUDA "Build the CUDA backend (needs CUDA 13)" ON)
 option(FLYX_TESTS "Build tests" ON)
 option(FLYX_COMPILER_CACHE "Compile through sccache or ccache when one is installed" ON)
-
-# A compiler cache, when installed: a source it has compiled before with the same flags (another commit's tree, a
-# branch switched back, a clean build) costs a look-up instead of a compile.  sccache first: it caches nvcc's
-# compiles too. A launcher the caller set is kept.
-if(FLYX_COMPILER_CACHE)
-  find_program(FLYX_CACHE_PROGRAM NAMES sccache ccache)
-  if(FLYX_CACHE_PROGRAM)
-    foreach(lang C CXX CUDA)
-      if(NOT CMAKE_${lang}_COMPILER_LAUNCHER)
-        set(CMAKE_${lang}_COMPILER_LAUNCHER ${FLYX_CACHE_PROGRAM})
-      endif()
-    endforeach()
-  endif()
-endif()
 option(FLYX_STATIC_RUNTIME "Link the C++ runtime statically (release packages need only libc and the driver)" OFF)
 option(FLYX_STANDALONE_EXE "Build a single-file executable (flyx-standalone) with backends and builtin flyx-ui linked in" OFF)
 set(FLYX_BUILD_UI "AUTO" CACHE STRING "Build native flyx-ui console: AUTO (when Cargo and UI deps are present), ON (require), OFF (skip)")
@@ -30,6 +16,9 @@ option(FLYX_CUDA_LINEINFO "Line tables in the device code, for profilers" ON)
 option(FLYX_TUNE_CANDIDATES "Compile every tuning candidate configuration (needed by cuda_bench tune)" ON)
 set(FLYX_CUDA_COMPRESS "" CACHE STRING "nvcc --compress-mode of the device code (empty: nvcc's default)")
 option(FLYX_HOST_SIZE "Compile the host code for size, all but the files whose speed counts (MSVC; the release package)" OFF)
+
+include(cmake/compile_cache.cmake)
+flyx_configure_compiler_cache()
 
 # CUDA architectures: FLYX_CUDA_ARCHS when given (the release package lists its own), otherwise those of the GPUs in
 # this machine as nvidia-smi reports them, so that a build runs where it was built: their machine code only (-real),
@@ -453,13 +442,10 @@ endif()
 # nlohmann/json is about 25,000 lines (core's interfaces carry it everywhere), cpp-httplib about 10,000.
 set(FLYX_PCH_JSON ${CMAKE_SOURCE_DIR}/third_party/nlohmann/json.hpp)
 set(FLYX_PCH_HTTP ${CMAKE_SOURCE_DIR}/third_party/httplib/httplib.h)
-target_precompile_headers(flyx_core PRIVATE ${FLYX_PCH_JSON})
-target_precompile_headers(flyx_models PRIVATE ${FLYX_PCH_JSON})
-target_precompile_headers(flyx_app_support PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
-get_target_property(FLYX_NO_PCH flyx_app_support DISABLE_PRECOMPILE_HEADERS)
-if(NOT FLYX_NO_PCH)
-  target_precompile_headers(flyx_cli_objects REUSE_FROM flyx_app_support)
-endif()
+flyx_precompile_headers(flyx_core PRIVATE ${FLYX_PCH_JSON})
+flyx_precompile_headers(flyx_models PRIVATE ${FLYX_PCH_JSON})
+flyx_precompile_headers(flyx_app_support PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
+flyx_precompile_headers(flyx_cli_objects REUSE_FROM flyx_app_support)
 
 # ---- backends: one loadable module each ---------------------------------------------
 # Pure-CPU SIMD and thread-pool routines shared by the CUDA backend's cold/hybrid expert offload,

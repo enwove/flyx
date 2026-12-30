@@ -174,14 +174,19 @@ endfunction()
 # definitions match flyx_core's public interface, avoiding re-parsing ~25k lines per test target.
 add_library(flyx_test_pch STATIC common/pch_anchor.cpp)
 target_link_libraries(flyx_test_pch PUBLIC flyx_core)
-target_precompile_headers(flyx_test_pch PRIVATE ${FLYX_PCH_JSON})
+# GCC rejects a static library's -fPIC header in the -fPIE executables that all reuse it.
+if(CMAKE_POSITION_INDEPENDENT_CODE AND CMAKE_CXX_COMPILE_OPTIONS_PIE)
+  set_property(TARGET flyx_test_pch PROPERTY POSITION_INDEPENDENT_CODE OFF)
+  target_compile_options(flyx_test_pch PRIVATE ${CMAKE_CXX_COMPILE_OPTIONS_PIE})
+endif()
+flyx_precompile_headers(flyx_test_pch PRIVATE ${FLYX_PCH_JSON})
 
 function(flyx_add_unit_test target source)
   cmake_parse_arguments(ARG "NO_PCH" "" "" ${ARGN})
   add_executable(${target} ${source})
   target_link_libraries(${target} PRIVATE flyx_core ${ARG_UNPARSED_ARGUMENTS})
   if(NOT ARG_NO_PCH AND NOT target STREQUAL "cold_dot_test")
-    target_precompile_headers(${target} REUSE_FROM flyx_test_pch)
+    flyx_precompile_headers(${target} REUSE_FROM flyx_test_pch)
   endif()
 endfunction()
 
