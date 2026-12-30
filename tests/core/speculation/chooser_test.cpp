@@ -197,7 +197,7 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
   const Plans pl = make_plans(w, policy);
   const bool adaptive = !pl.checkpoints.empty();
   RoundCosts costs;
-  costs.reset(pl.load, nullptr, w.prompt, &pl.narrower);
+  costs.reset(pl.load, w.prompt, &pl.narrower);
   SharedTokens shared;
   shared.resize(pl.widths.size());
   TreeCalibration calibration;
@@ -208,7 +208,7 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
     const Text t = make_text(w, &rng, w.tokens + 64);
     RoundChooser c;
     c.configure(&pl.widths, &pl.drafters, &pl.load, &pl.lookup, &pl.trunks, nullptr,
-                adaptive ? &pl.checkpoints : nullptr, nullptr, w.prompt, &shared, &costs, nullptr, &pl.trained);
+                adaptive ? &pl.checkpoints : nullptr, &shared, &costs, nullptr, &pl.trained);
     c.begin(false, true, adaptive);
     std::vector<int32_t> tokens(size_t(w.prompt), 7);
     bool first = true;
@@ -509,7 +509,8 @@ int main() {
       };
       const auto first = read_event(), second = read_event(), read_plain = read_event(), read_draft = read_event();
       check(first["event"] == "spec_choice" && first["context"] == 25 && first["round"] == 0 &&
-                first["plans"][2]["cost_ms"] == kCost[2] && first["plans"][2]["tokens"].get<double>() > 1.0 &&
+                first["plans"][2]["cost_ms"] == kCost[2] && first["plans"][2]["load_ms"] == kCost[2] &&
+                first["plans"][2]["tokens"].get<double>() > 1.0 &&
                 second["round"] == 2 && second["width"] == 3 && second["in_flight"] == 1 &&
                 read_plain["event"] == "spec_result" && read_plain["ms"] == 5.25 && read_plain["accepted"] == 0 &&
                 read_draft["round"] == 2 && read_draft["accepted"] == 2 && read_draft["ms"] == 6.75,
@@ -794,7 +795,7 @@ int main() {
     const std::vector<int32_t> text = range(1, 10);
     auto session = [&](SharedTokens* engine, int rounds) {
       RoundChooser c;
-      c.configure(&widths, &drafters, &cost, nullptr, &trunks, nullptr, nullptr, nullptr, 0, engine);
+      c.configure(&widths, &drafters, &cost, nullptr, &trunks, nullptr, nullptr, engine);
       c.begin(true);
       int trees = 0;
       for (int i = 0; i < rounds; ++i) {
@@ -823,14 +824,14 @@ int main() {
     const std::vector<double> cost = {5.0, 7.0, 11.0};
     auto first = [&](SharedTokens* engine) {
       SpecController c;
-      c.reset(&widths, &drafters, &cost, nullptr, nullptr, 0, engine);
+      c.reset(&widths, &drafters, &cost, nullptr, engine);
       return c.preview();
     };
     auto after = [&](bool accepted) {
       SharedTokens engine;
       engine.resize(widths.size());
       SpecController c;
-      c.reset(&widths, &drafters, &cost, nullptr, nullptr, 0, &engine);
+      c.reset(&widths, &drafters, &cost, nullptr, &engine);
       for (int i = 0; i < 100; ++i) c.observe(2, accepted ? 12 : 0);
       return first(&engine);
     };
@@ -890,9 +891,9 @@ int main() {
     const std::vector<int> widths = {0, 7, 15}, drafters = {-1, 0, 0}, trunks = {0, 0, 7}, narrower = {-1, -1, 1};
     const std::vector<double> load = {20.0, 30.0, 33.0}, took = {25.0, 40.0, 62.0};
     RoundCosts engine;
-    engine.reset(load, nullptr, 64, &narrower);
+    engine.reset(load, 64, &narrower);
     RoundChooser c;
-    c.configure(&widths, &drafters, &load, nullptr, &trunks, nullptr, nullptr, nullptr, 64, nullptr, &engine);
+    c.configure(&widths, &drafters, &load, nullptr, &trunks, nullptr, nullptr, nullptr, &engine);
     c.begin(false);
     std::vector<int32_t> text = range(1, 12000);
     std::vector<bool> captured(widths.size(), true);
@@ -1080,7 +1081,7 @@ int main() {
     seen.resize(widths.size());
     seen.lookup_add(0, 0, 1.0, 16, 16 * 0.4);  // the prior's: 16 drafts at short copies, 0.4 of them missed
     RoundChooser never;
-    never.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &dear, nullptr, nullptr, 0, &seen);
+    never.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &dear, nullptr, &seen);
     never.begin(true);
     std::vector<int32_t> t = text;
     const RoundChoice n1 = never.next(t, 0);
@@ -1105,7 +1106,7 @@ int main() {
     const std::vector<int32_t> source = range(1000, 100);
     for (const int copy : {8, 40}) {
       RoundChooser c;
-      c.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, nullptr, 0, &seen);
+      c.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, &seen);
       c.begin(true);
       std::vector<int32_t> u = source;
       append(&u, range(5000, 10));
@@ -1167,9 +1168,9 @@ int main() {
     }
     int copies_at = -1, chance_at = -1, after_at = -1, fresh_at = -1;
     RoundChooser copies, chance, after, fresh;
-    copies.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, nullptr, 0, &copies_seen);
-    chance.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, nullptr, 0, &chance_seen);
-    after.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, nullptr, 0, &copies_seen);
+    copies.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, &copies_seen);
+    chance.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, &chance_seen);
+    after.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, &copies_seen);
     fresh.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms);
     const int copies_looked = reply(copies, true, &copies_at), chance_looked = reply(chance, false, &chance_at);
     // The first repeat is seen 8 tokens in, a copy of 8 tokens: the prior takes no lookup round there.
@@ -1399,7 +1400,7 @@ int main() {
     seen.resize(kWidths.size());
     seen.lookup_add(0, 0, 1.0, 16, 16 * 0.4);  // the prior's hazard
     RoundChooser c;
-    c.configure(&kWidths, &kDrafters, &kCost, &lookup_w, nullptr, &dear, nullptr, nullptr, 0, &seen);
+    c.configure(&kWidths, &kDrafters, &kCost, &lookup_w, nullptr, &dear, nullptr, &seen);
     c.begin(true);
     c.batched(true);
     std::vector<int32_t> t = text;
@@ -1506,7 +1507,7 @@ int main() {
     const std::vector<double> cost = {12.7, 14.4, 15.2, 19.1};
     const std::vector<int> trained = {7};  // the block of 8's chain, where its runs start
     RoundChooser c;
-    c.configure(&widths, &drafters, &cost, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+    c.configure(&widths, &drafters, &cost, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                 &trained);
     c.begin(false);
     const std::vector<int32_t> text = range(100, 20);
@@ -1530,7 +1531,7 @@ int main() {
     // Wider rounds that give fewer tokens a millisecond than the chain of 7 would have (15 drafts keeping 7 or 8 at
     // 19.1 ms against 8 tokens at 15.2): runs stop widening, and widen again once every kRunProbe runs.
     RoundChooser p;
-    p.configure(&widths, &drafters, &cost, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr, nullptr,
+    p.configure(&widths, &drafters, &cost, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                 &trained);
     p.begin(false);
     RoundChoice seven{false, 2, 7, 0}, fifteen{false, 3, 15, 0};
@@ -1940,7 +1941,7 @@ int main() {
     const std::vector<std::vector<int>> cps = {{1, 3, 5, 7}};
     const std::vector<int> trained = {7};
     RoundChooser rc;
-    rc.configure(&widths, &drafters, &costs, &lk_widths, nullptr, nullptr, &cps, nullptr, 0, nullptr, nullptr, nullptr,
+    rc.configure(&widths, &drafters, &costs, &lk_widths, nullptr, nullptr, &cps, nullptr, nullptr, nullptr,
                  &trained);
     rc.begin(false, true, true);
     const RoundChoice first = rc.next({}, 0);
@@ -1976,7 +1977,7 @@ int main() {
     const std::vector<std::vector<int>> cps = {{1, 2, 3}};
     auto after_kept_3 = [&](const std::vector<int>* trained) {
       RoundChooser rc;
-      rc.configure(&widths, &drafters, &costs, &lk_widths, nullptr, nullptr, &cps, nullptr, 0, nullptr, nullptr,
+      rc.configure(&widths, &drafters, &costs, &lk_widths, nullptr, nullptr, &cps, nullptr, nullptr,
                    nullptr, trained);
       rc.begin(false, true, true);
       const RoundChoice first = rc.next({}, 0);
@@ -2254,9 +2255,9 @@ int main() {
     const std::vector<std::vector<int>> cps = {{1, 3, 7}};
     const std::vector<int> narrower = {-1, -1, 1, 2};
     RoundCosts engine;
-    engine.reset(costs, nullptr, 64, &narrower);
+    engine.reset(costs, 64, &narrower);
     RoundChooser rc;
-    rc.configure(&widths, &drafters, &costs, &lk, nullptr, nullptr, &cps, nullptr, 64, nullptr, &engine);
+    rc.configure(&widths, &drafters, &costs, &lk, nullptr, nullptr, &cps, nullptr, &engine);
     rc.begin(false, true, true);
     const flyx_stop_policy before = *rc.stop_policy(0);
     for (int k = 0; k < 60; ++k) {
@@ -2399,9 +2400,9 @@ int main() {
     const std::vector<std::vector<int>> cps = {{0, 1, 2, 3, 5, 7}};
     const std::vector<int> narrower = {-1, -1, 1, 2, 3, 4, 5};
     RoundCosts engine;
-    engine.reset(costs, nullptr, 64, &narrower);
+    engine.reset(costs, 64, &narrower);
     RoundChooser rc;
-    rc.configure(&widths, &drafters, &costs, &lk_widths, nullptr, nullptr, &cps, nullptr, 64, nullptr, &engine);
+    rc.configure(&widths, &drafters, &costs, &lk_widths, nullptr, nullptr, &cps, nullptr, &engine);
     rc.begin(false, true, true);
     std::vector<int32_t> text = range(1, 4096);
     int non_adaptive = 0;
@@ -2432,9 +2433,9 @@ int main() {
     // run_drafter_ to -1), so any w=15 choice on an even round comes strictly from wider_probe, not run widening.
     const std::vector<double> flat_costs = {6.0, 7.0, 8.0, 9.0, 10.5, 11.5, 40.0};
     RoundCosts engine2;
-    engine2.reset(flat_costs, nullptr, 64, &narrower);
+    engine2.reset(flat_costs, 64, &narrower);
     RoundChooser rc2;
-    rc2.configure(&widths, &drafters, &flat_costs, &lk_widths, nullptr, nullptr, &cps, nullptr, 64, nullptr, &engine2);
+    rc2.configure(&widths, &drafters, &flat_costs, &lk_widths, nullptr, nullptr, &cps, nullptr, &engine2);
     rc2.begin(false, true, true);
     std::vector<int32_t> text2 = range(1, 4096);
     bool probed_w15 = false;
@@ -2628,7 +2629,7 @@ int main() {
     // 1) Regime B (losing wider width): exponential backoff 16 -> 32 -> 64 -> 128 -> 128, and immediate reset on begin().
     {
       RoundChooser rc;
-      rc.configure(&widths, &drafters, &steep_costs, &lk, nullptr, nullptr, &cps, nullptr, 0, nullptr, nullptr, nullptr,
+      rc.configure(&widths, &drafters, &steep_costs, &lk, nullptr, nullptr, &cps, nullptr, nullptr, nullptr,
                    &trained);
       rc.begin(false, true, true);
       const RoundChoice r0 = rc.next(tok, 0);
@@ -2674,7 +2675,7 @@ int main() {
     // 2) Regime B with 2-in-flight pipelining (lag=1): backoff probes never double-launch while one is in flight.
     {
       RoundChooser rc;
-      rc.configure(&widths, &drafters, &steep_costs, &lk, nullptr, nullptr, &cps, nullptr, 0, nullptr, nullptr, nullptr,
+      rc.configure(&widths, &drafters, &steep_costs, &lk, nullptr, nullptr, &cps, nullptr, nullptr, nullptr,
                    &trained);
       rc.begin(false, true, true);
       std::vector<RoundChoice> pending;
@@ -2710,7 +2711,7 @@ int main() {
     // 3) Regime flip: after backing off to 64, acceptance jumps on the backoff probe -> immediate recovery & reset to 16.
     {
       RoundChooser rc;
-      rc.configure(&widths, &drafters, &steep_costs, &lk, nullptr, nullptr, &cps, nullptr, 0, nullptr, nullptr, nullptr,
+      rc.configure(&widths, &drafters, &steep_costs, &lk, nullptr, nullptr, &cps, nullptr, nullptr, nullptr,
                    &trained);
       rc.begin(false, true, true);
       const RoundChoice r0 = rc.next(tok, 0);
@@ -2774,7 +2775,7 @@ int main() {
     // 4) Regime A (winning wider width): widens immediately and holds w=15 with zero extra lag.
     {
       RoundChooser rc;
-      rc.configure(&widths, &drafters, &cheap_costs, &lk, nullptr, nullptr, &cps, nullptr, 0, nullptr, nullptr, nullptr,
+      rc.configure(&widths, &drafters, &cheap_costs, &lk, nullptr, nullptr, &cps, nullptr, nullptr, nullptr,
                    &trained);
       rc.begin(false, true, true);
       const RoundChoice first = rc.next(tok, 0);
@@ -2798,9 +2799,9 @@ int main() {
     // 5) wider_probe respects RoundChooser's !runs_pay() backoff even when RoundCosts stays unlearned / resets.
     {
       RoundCosts engine;
-      engine.reset(steep_costs, nullptr, 64, &narrower);
+      engine.reset(steep_costs, 64, &narrower);
       RoundChooser rc;
-      rc.configure(&widths, &drafters, &steep_costs, &lk, nullptr, nullptr, &cps, nullptr, 64, nullptr, &engine,
+      rc.configure(&widths, &drafters, &steep_costs, &lk, nullptr, nullptr, &cps, nullptr, &engine,
                    nullptr, &trained);
       rc.begin(false, true, true);
       const RoundChoice r0 = rc.next(tok, 0);

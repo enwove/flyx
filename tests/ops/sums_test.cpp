@@ -63,7 +63,7 @@ int main() {
   flyx::test::print_passes = true;
   std::mt19937 rng(7);
   std::uniform_real_distribution<double> U(-1, 1);
-  for (int K : {64, 96, 256})
+  for (int K : {64, 96, 256, 8192})
     for (int N : {512, 37, 3})
       for (int rows : {1, 5})
         for (int dtype : {FLYX_DT_BF16, FLYX_DT_F64}) {
@@ -83,6 +83,14 @@ int main() {
           check(same_bits(got, want), "linear " + std::to_string(rows) + "x" + std::to_string(K) + "x" +
                                           std::to_string(N) + (dtype == FLYX_DT_BF16 ? " bf16" : " f64") +
                                           ": the bits of one output at a time");
+          if (dtype == FLYX_DT_F64 && K == 64 && N == 37) {
+            std::vector<uint8_t> bytes(1 + wd.size() * sizeof(double));
+            std::memcpy(bytes.data() + 1, wd.data(), wd.size() * sizeof(double));
+            W.data = bytes.data() + 1;
+            std::fill(got.begin(), got.end(), 0.0);
+            flyx::ops::linear(x.data(), rows, K, &W, N, got.data());
+            check(same_bits(got, want), "linear with unaligned float64 weights");
+          }
         }
   for (int dk : {128, 64})
     for (int dv : {128, 66, 3}) {

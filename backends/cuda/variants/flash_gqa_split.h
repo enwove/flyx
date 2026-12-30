@@ -7,7 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "flyx/gemm_tables.inc"
+#include "flyx/flash_gqa_tables.inc"
 
 namespace flyx::cuda {
 
