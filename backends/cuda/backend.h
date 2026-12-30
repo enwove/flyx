@@ -294,9 +294,9 @@ struct BackendOptions {
   // A prefill pass that samples runs the blocks only the head reads (FLYX_RUN_SAMPLED) on its last rows alone, the
   // same bits (false: on every row)
   bool sampled_last = true;
-  // A target's Q8_0 head is held as planes and a drafted round's greedy choice screens its high plane
-  // (head_screen_pick), the same tokens (false: the head as the file lays it out, every logit computed).  The GPU's
-  // own tuning table's head_screen where the option is not given (take_table_counts).
+  // A target's Q8_0 head is held as planes and a drafted round scores on both only the tokens a screen of the high one
+  // leaves its choice (head_screen_logits), the same tokens (false: the head as the file lays it out, every logit
+  // computed).  The GPU's own tuning table's head_screen where the option is not given (take_table_counts).
   bool head_screen = false;
   interfaces::DraftWeightsMode draft_weights = interfaces::DraftWeightsMode::kAuto;
   int draft_experts = -1;  // draft_experts: -1 auto, 0 exact (as stored), else the GGML block type (draft_experts.h)
@@ -2696,8 +2696,8 @@ struct Pass {
   // request's alone (greedy or sampled: its graph's key says which) where it screens no head held as planes.
   ChooseBy choose = ChooseBy::either;
   // A round with a drafter of at most kHeadScreenRows rows and no penalty, relaxed acceptance or logprobs: a head held
-  // as planes (HeadBlock::screen) screens its logits where the request chooses greedily with no mask (screens(G)), else
-  // computes them for choose_rows, both in the round's one graph
+  // as planes (HeadBlock::screen) screens its logits where the request chooses among its few largest
+  // (head_screen_logits), else computes every one, both in the round's one graph
   bool screen = false;
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,

@@ -3113,8 +3113,8 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
         h.draft = h.wn;
       } else if (L.packable(b.head.w)) {
         // A target's Q8_0 head on 8-bit inputs whose logits are its sums (no scale, softcap or adapter), read as
-        // nothing else, is held as planes: a greedy round's choice screens its high plane (head_screen_pick), where
-        // every scale is finite.
+        // nothing else, is held as planes: a round's choice screens its high plane (head_screen_logits), where every
+        // scale is finite.
         const flyx_weight& hw = d.weights[b.head.w];
         const bool planes = m->opt.head_screen && !is_draft && hw.activations == FLYX_ACT_Q8 &&
                             head_planes_fit(hw.t->dtype, int(hw.t->shape[1])) && h.softcap <= 0.f &&
