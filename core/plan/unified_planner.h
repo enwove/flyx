@@ -903,10 +903,9 @@ class LayoutTimes {
   // `timed` rounds were timed in the entered layout since the last call.  True where this visit has told what it can
   // from now on: the caller then says how the layout is rated (rated).
   bool note(const RoundsTimed& timed);
-  // The entered layout is rated the fastest or not: a trial of it is over.
-  void rated(bool fastest);
-  // Decoding enters layout `to`, for its rate or, where it is not the home, to try it.  What was paid for a trial of it
-  // or of the one left is forgotten; what was paid for another's stays.
+  // A visit has told. Keep this layout as home unless the way back is faster by the move margin.
+  void rated(bool stay);
+  // A trial spends the shared budget. A move earned by the rate retires just the two layouts' quotes.
   void enter(int to, bool trial);
   // `timed_ms` more were decoded and timed in the entered layout: its share is paid for a trial of layout `i`, which
   // costs `trial_ms`.
@@ -1137,11 +1136,11 @@ struct LayoutChoice {
   double lost_ms = 0.0;                     // LayoutRental::lost_ms; the move's cost where it moves now
   double ahead = 0.0;                       // DecodeWeighing::ahead
 };
-// The rounds `w` timed in prepared layout `here`, noted into `times`.  Their time pays for a trial of each other layout:
-// the move there, the move back, a solve each, and what the rounds until it has told, or kTrialReplies, would lose
+// The rounds `w` timed in prepared layout `here`, noted into `times`. Outside a trial their time can pay for one:
+// the move there, the move back, a solve and a cold start each, and what the rounds until it has told would lose
 // there: at the rate it is known to give, or, where nothing was timed there, at its prices (as far off as `here`'s
 // where that runs faster than priced; where it runs slower, that the other does too is not known).  A trial that ended
-// here has paid each rental, (*rentals)[i], the move back.  Two layouts or more.
+// here has paid only the rental for returning home. Two layouts or more.
 void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, double solve_ms, const DecodeWeighing& w,
                        const LayoutRounds& rounds, LayoutTimes* times, std::vector<LayoutRental>* rentals);
 // Prepared layout `here` against the others, the layouts rated at their prices for the sessions they are solved for,
@@ -1151,7 +1150,7 @@ void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, dou
 // `solve_ms` and at the other's rate less kUntriedLead of it: of those whose move pays, the choice is the one that gains
 // most: what was lost against it and what the tokens ahead would lose, less its move.
 // Else decoding stays and the choice names the fastest other.  A move made now forgets every rental's loss, which was
-// the layout's it leaves; what was paid for trials of a layout neither left nor entered stays (LayoutTimes::enter).
+// the layout's it leaves. A trial also spends the other layouts' credit (LayoutTimes::enter).
 LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, int here, double solve_ms,
                                     const DecodeWeighing& w, const LayoutRounds& rounds,
                                     LayoutTimes* times, std::vector<LayoutRental>* rentals);

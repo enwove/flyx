@@ -1980,15 +1980,20 @@ bool LayoutTimes::note(const RoundsTimed& timed) {
   return !had_told && told();
 }
 
-void LayoutTimes::rated(bool fastest) {
+void LayoutTimes::rated(bool stay) {
   ++layouts_[size_t(here_)].visits;
-  if (fastest) home_ = here_;
+  if (stay) home_ = here_;
   trial_ = false;
 }
 
 void LayoutTimes::enter(int to, bool trial) {
-  layouts_[size_t(here_)].trial.forget();
-  layouts_[size_t(to)].trial.forget();
+  // Each quote is an alternative use of the same exploration budget. Spending it retires them all.
+  if (trial) {
+    for (Known& layout : layouts_) layout.trial.forget();
+  } else {
+    layouts_[size_t(here_)].trial.forget();
+    layouts_[size_t(to)].trial.forget();
+  }
   here_ = to;
   trial_ = trial && to != home_;
   if (!trial) home_ = to;
@@ -2001,17 +2006,18 @@ bool trial_paid(const LayoutTimes::Known& l) { return l.trial.lost_ms() > 0.0 &&
 
 void LayoutTimes::pay(int i, double timed_ms, double trial_ms) {
   Known& l = layouts_[size_t(i)];
-  l.share = kUntriedLead / double((1 + l.visits) * (1 + l.visits));
+  const double visit = 1.0 + l.visits;
+  l.share = kUntriedLead / (visit * visit);
   l.trial.lose(l.share * timed_ms);
   l.trial_ms = trial_ms;
 }
 
 MoveTiming LayoutTimes::try_out(int i, double rate, const MoveWaiters& who) {
   Known& l = layouts_[size_t(i)];
-  if (trial_ || !told() || !trial_paid(l)) return MoveTiming::stay;
+  if (here_ != home_ || !told() || !trial_paid(l)) return MoveTiming::stay;
   LayoutRental trial = l.trial;
   const MoveTiming timing = trial.leave(0.0, rate, rate / (1.0 - l.share), l.trial_ms, 0.0, who);
-  // Paid until it is entered: of two that are paid, the dearer waits for the next weighing.
+  // Waiting for an output does not spend the budget.
   l.trial.keep_wait(timing == MoveTiming::now ? l.trial : trial);
   return timing;
 }
@@ -2035,6 +2041,25 @@ void LayoutTimes::keep_wait(const LayoutTimes& weighed) {
 namespace {
 double layout_rounds_ms(const PreparedLayout& l, const LayoutRounds& rounds, const DecodedMix& mix) {
   return rounds_ms(mix, double(l.round.sessions) * layout_chain(rounds, l.together), l.together, l.round.sessions);
+}
+
+// Installing new prices resets the chooser. Reserve one cold window of speculative work on each installation,
+// including the return. A plain round has no speculative work at risk. Never reserve more than the whole mix
+// would cost at this layout's rate: a tree whose price is out of reach must not rule out a visit forever.
+double cold_speculation_ms(const PreparedLayout& l, const LayoutRounds& rounds, const DecodedMix& mix, double ahead) {
+  const double count = round_count(mix);
+  if (!(count > 0.0 && mix.tokens > 0.0 && ahead > 0.0)) return 0.0;
+  const auto& prices = l.together;
+  const auto drafted = [&](const std::vector<double>& uses, const std::vector<double>& ms) {
+    double cost = 0.0;
+    for (size_t i = 0; i < std::min(uses.size(), ms.size()); ++i)
+      if (rounds.plans[i].width > 0) cost += uses[i] * ms[i];
+    return cost / l.round.sessions;
+  };
+  const double speculative = lookup_rounds_ms(mix, prices, l.round.sessions) +
+                             drafted(mix.rounds, prices.ms) + drafted(mix.stopped, prices.stop_ms);
+  const double share = std::min(kColdRounds / count, ahead / mix.tokens);
+  return share * std::min(speculative, layout_rounds_ms(l, rounds, mix));
 }
 // How many times its prices a layout's rounds took.
 struct Off {
@@ -2131,15 +2156,20 @@ void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, dou
   const bool told = times->note(w.timed);
   const DecodedMix recent = whole_mix(w.recent);
   const std::vector<double> rates = rates_by_times(layouts, here, rounds, w.recent, *times);
-  if (told) times->rated(!(rates[size_t(fastest_layout(rates, here))] > rates[size_t(here)]));
-  if (tried && !times->in_trial())
-    for (size_t i = 0; i < layouts.size(); ++i)
-      if (int(i) != here) (*rentals)[i].lose(in.move_ms[i] + solve_ms);
+  if (told) {
+    const size_t home = size_t(times->home());
+    // A trial paid for one way back. Do not credit that fare to every other layout or use a losing trial
+    // to make another one look cheap. A lead below the move margin would strand us away from home.
+    const bool back = tried && rates[home] * (1.0 - kUntriedLead) > rates[size_t(here)];
+    times->rated(!back);
+    if (back) (*rentals)[home].lose(in.move_ms[home] + solve_ms);
+  }
   // The driver can keep a graph's room after the graph is destroyed. A trial pays for the move back to the
-  // home layout, so it cannot spend room that layout borrowed for weights. This also applies to a second trial
-  // before going home and to trials paid for before the layouts were solved for a new count of sessions.
+  // home layout, so it cannot spend room that layout borrowed for weights, even with credit carried across
+  // a change in the number of sessions.
   const auto& home = layouts[size_t(times->home())].graphs;
-  const bool paying = timed_ms > 0.0 && rates[size_t(here)] > 0.0;
+  const bool paying = !tried && timed_ms > 0.0 && rates[size_t(here)] > 0.0;
+  const double cold = paying ? cold_speculation_ms(in, rounds, recent, w.ahead) : 0.0;
   double tried_tokens = 0.0, untried_scale = 1.0;
   if (paying) {
     tried_tokens =
@@ -2160,8 +2190,9 @@ void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, dou
     // Take the difference on one clock before scaling it. Mixing a price with a time can erase the loss.
     const double loss = std::max(0.0, 1.0 / rates[i] - 1.0 / rates[size_t(here)]);
     const double scale = times->known(int(i)).times.empty() ? untried_scale : 1.0;
-    times->pay(int(i), timed_ms, in.move_ms[i] + layouts[i].move_ms[size_t(here)] + 2.0 * solve_ms +
-                                     tried_tokens * loss * scale);
+    const double moves = in.move_ms[i] + layouts[i].move_ms[size_t(here)] + 2.0 * solve_ms;
+    const double relearn = cold + cold_speculation_ms(layouts[i], rounds, recent, w.ahead);
+    times->pay(int(i), timed_ms, moves + tried_tokens * loss * scale + relearn);
   }
 }
 
@@ -2455,6 +2486,9 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
   choices_.rentals = std::move(rentals);
   set_times(std::move(times));
   if (c.drafters && c.drafters->timing == MoveTiming::now) {
+    // A class absent at this session count can return at the next solve. It shared the spent budget too.
+    if (c.drafters->trial)
+      for (auto& known : choices_.known) known.trial.forget();
     enter_layout(c.drafters->to);
     c.install = choices_.prepared[size_t(choices_.entered)].prices;
   }

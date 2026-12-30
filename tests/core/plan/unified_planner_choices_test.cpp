@@ -1477,8 +1477,8 @@ void test_graph_room_after_a_trial() {
   three.layouts[1].graphs.captures = FLYX_ROUND_GRAPHS_OWN;
   three.layouts[2].graphs.captures = FLYX_ROUND_GRAPHS_BATCH;
   LayoutTimes times = nothing_timed(3, 0);
-  times.pay(2, 10000.0, 100.0);
   times.enter(1, true);
+  times.pay(2, 10000.0, 100.0);
   rentals.resize(3);
   note_layout_times(three.layouts, 1, kSolveMs, untimed, three.rounds(), &times, &rentals);
   check(times.paid_ms(2) == 0.0, "a second trial must still leave room to go home");
@@ -1499,6 +1499,31 @@ void test_first_trial_cost() {
     check(near(times.trial_ms(0), move + 64 * std::min(factor, 1.0) * (73.2 - 41.3), 1e-12),
           "a first trial prices both layouts on the same clock (time / price " + std::to_string(factor) + ")");
   }
+}
+
+void test_trial_budget() {
+  const Load load = load_of_each_kind();
+  const auto rounds = load.rounds(6.0);
+  const DecodedMix chat{.tokens = 192, .round_tokens = 192, .ms = 32 * 135.1, .rounds = {0.0, 32.0}};
+  DecodeWeighing w{.mix = {chat}, .recent = {chat}};
+  w.ahead = chat.tokens;
+  w.timed[{1, RoundKind::later}] = chat;
+  LayoutTimes times = nothing_timed(3, 0);
+  std::vector<LayoutRental> rentals(3);
+  note_layout_times(load.layouts, 0, kSolveMs, w, rounds, &times, &rentals);
+  // A cold visit can repeat the drafts the chooser ran at home. Coming back resets the chooser again.
+  const double moves = 64 + 70 + 2 * kSolveMs;
+  check(times.trial_ms(2) >= moves + 32 * (135.1 + 175.0),
+        "a trial covers the cold speculative work in both layouts");
+  check(times.paid_ms(1) > 0.0, "the same budget can fund a different trial");
+  times.enter(2, true);
+  check(times.paid_ms(1) == 0.0, "spending the exploration budget once leaves nothing for a second trial");
+  w.timed.begin()->second.ms = 32 * 175;
+  note_layout_times(load.layouts, 2, kSolveMs, w, rounds, &times, &rentals);
+  check(times.home() == 0 && times.paid_ms(1) == 0.0,
+        "time spent trying a slower layout does not fund another trial");
+  check(rentals[0].lost_ms() > 0 && rentals[1].lost_ms() == 0,
+        "the return fare is for home alone");
 }
 
 void test_trials_within_a_reply() {
@@ -1979,6 +2004,7 @@ struct ByRule {
       return sum;
     }
     void enter(int to, bool tried) {
+      if (tried) std::fill(paid.begin(), paid.end(), 0.0);
       paid[size_t(here)] = paid[size_t(to)] = 0.0;
       trial = tried && to != home;
       home = tried ? home : to;
@@ -2169,13 +2195,30 @@ void noted_by_rule(const std::vector<PreparedLayout>& layouts, double solve_ms, 
   const std::vector<double> rates = ByRule::rates(layouts, r, w.recent, *times);
   if (!had_told && times->told()) {
     ++times->visits[here];
-    if (rates[here] >= *std::max_element(rates.begin(), rates.end())) times->home = int(here);
+    if (tried && rates[here] < 0.97 * rates[size_t(times->home)])
+      (*lost)[size_t(times->home)] += layouts[here].move_ms[size_t(times->home)] + solve_ms;
+    else
+      times->home = int(here);
     times->trial = false;
   }
   const DecodedMix recent = whole_mix(w.recent);
+  if (tried) return;
+  const auto cold = [&](size_t i) {
+    auto work = recent;
+    for (size_t p = 0; p < r.plans.size(); ++p) {
+      if (r.plans[p].width > 0) continue;
+      if (p < work.rounds.size()) work.rounds[p] = 0;
+      if (p < work.stopped.size()) work.stopped[p] = 0;
+    }
+    const auto& price = layouts[i].together;
+    const int sessions = layouts[i].round.sessions;
+    const double ms = (ByRule::at_prices(work.rounds, price.ms) + ByRule::at_prices(work.stopped, price.stop_ms) +
+                       ByRule::at_prices(work.lookup_rounds, price.lookup_ms)) / sessions;
+    const double n = std::min(32.0, w.ahead * ByRule::count(recent) / recent.tokens);
+    return n * std::min(ms, ByRule::rounds_ms(r, price, recent, sessions)) / ByRule::count(recent);
+  };
   for (size_t i = 0; i < layouts.size(); ++i) {
     if (i == here) continue;
-    if (tried && !times->trial) (*lost)[i] += layouts[here].move_ms[i] + solve_ms;  // the way back, which it paid
     if (!(timed_ms > 0.0)) continue;
     // There and back, and 64 rounds or two replies, both layouts at the rates used to rank them.
     const double tokens = std::max(2.0 * w.ahead, 64.0 * recent.tokens / ByRule::count(recent));
@@ -2183,7 +2226,7 @@ void noted_by_rule(const std::vector<PreparedLayout>& layouts, double solve_ms, 
     if (times->notes[i].empty())
       here_ms = std::min(here_ms, tokens / ByRule::rate(r, layouts[here].together, recent, layouts[here].round.sessions));
     times->cost[i] = layouts[here].move_ms[i] + layouts[i].move_ms[here] + 2.0 * solve_ms +
-                     here_ms * std::max(0.0, rates[here] / rates[i] - 1.0);
+                     here_ms * std::max(0.0, rates[here] / rates[i] - 1.0) + cold(here) + cold(i);
     times->paid[i] += 0.03 / std::pow(1.0 + times->visits[i], 2.0) * timed_ms;
   }
 }
@@ -2203,7 +2246,7 @@ bool prepared_as_by_rule(const LayoutChoice& got, const std::vector<PreparedLayo
   bool trial = false;
   double most = 0.0;
   for (size_t i = 0; i < layouts.size(); ++i) {
-    if (int(i) == here || times->trial || !times->told() || !times->is_paid(i)) continue;
+    if (int(i) == here || here != times->home || !times->told() || !times->is_paid(i)) continue;
     if (!trial || times->cost[i] < times->cost[size_t(there)]) there = int(i);
     trial = true;
   }
@@ -3075,6 +3118,7 @@ int main() {
   test_replies_prepare_nothing();
   test_weighed_once_shown();
   test_first_trial_cost();
+  test_trial_budget();
   test_trials_within_a_reply();
   test_graph_room_after_a_trial();
   test_beside_another_generation();

@@ -406,9 +406,13 @@ those graphs can put the room in the driver's hands for the rest of the load. Th
 left would no longer cover the loan of the layout it would return to. A move earned by a layout's rate can still go
 ahead.
 
-What is not known of a layout counts as a loss of 3% of the time timed against it, and once that has paid for a trial
-(the move there, the move back, and what its 64 rounds, or two replies where those give more tokens, would lose there:
-both layouts at the rates used to rank them), decoding enters it before any other move. Comparing an untried layout's
+The planner sets aside 3% of timed decoding outside trials to learn about other layouts. Each trial competes for
+the same time. Starting one spends the credit for all of them, including layouts absent at the current session
+count. A trial pays for the moves there and back and the time lost over 64 rounds or two replies, whichever gives
+more tokens. Installing each set of prices resets what the chooser learned. For each direction the planner also
+reserves the cost of repeating recent speculative work for up to 32 rounds or the tokens ahead, whichever ends
+first. It caps that reserve at the price of decoding the same text using the layout's best available choices.
+Only the original layout gets credit for the return move. Comparing an untried layout's
 raw price with the time taken here would make the trial look free apart from the moves when both prices are optimistic.
 Instead the planner takes the relative slowdown from the two rates. For a layout with no timings it applies that
 slowdown to the lesser of the measured and priced times here, so an unexpectedly slow layout does not hold up its
@@ -418,7 +422,7 @@ long reply holds one open: a home of its own is due within a reply once those 32
 (`UnifiedPlanner::weighing_due`); while what holds the host leaves none of its rounds timed they take less than about
 twice that, and the trial goes on. A way back that waits for a reply's first output is weighed again every 32 rounds, so
 that the wait ends once it has lost what it saves, however long the reply shows nothing. Each visit to a layout that
-timed 32 rounds leaves less to know of it, so the n-th trial takes n² times as long to pay: trials cost at most about 3%
+timed 32 rounds leaves less to know of it, so the n-th trial earns credit at 1/n² of the initial rate. Trials cost at most about 3%
 of the time by the prices, ever less of a longer load, and a layout that is or becomes the faster one is found however
 wrong the prices are, in the time its trial takes to pay, which a load of a few replies does not reach. Where texts
 differ in which layout is the faster and each lasts for thousands of rounds, decoding stays in the last one's layout
