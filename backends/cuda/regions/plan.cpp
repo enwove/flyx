@@ -669,7 +669,7 @@ bool head_read(const flyx_bmodel* m, int block) {
   return false;
 }
 
-// Whether an HC block of a static wide residual runs on the carried rows alone (x, the side rows and the streams), no
+// Whether an HC block of a static wide residual runs on the row buffers alone (x, the side rows and the streams), no
 // workspace of its step's: the EXPAND, a WRITE, and the head's READ.  A body's READ stages that body's input in the
 // GEMM scratch (hc_read_stages), so it binds the workspace the body does.
 bool hc_carried_rows_alone(const flyx_bmodel* m, const HcBlock& hc, int block) {
@@ -877,6 +877,11 @@ bool head_weights_read(const flyx_bmodel* m, const flyx_node& nd, const Block* b
   return h && h->phase == FLYX_HC_READ && head_read(m, nd.block);
 }
 
+bool hc_side_read(const Block* b) {
+  const auto* hc = b ? std::get_if<HcBlock>(b) : nullptr;
+  return hc && hc->phase == FLYX_HC_READ && hc->has_side;
+}
+
 // A prefill pass's steps: its spans (node indices relative to the pass's first node) and, in the order the traversal
 // opens them, every step's identity and the workspace its nodes carve at their widest (carve_prefill_workspace, as
 // classify_node_workspace sorts them).  PagedPassScope::admit checks the list against the plan before any of the pass's
@@ -995,12 +1000,21 @@ PrefillSteps layer_major_prefill_steps(const Pass& ps, const std::vector<Pass>& 
                                        const PagedTapWindow& taps) {
   const flyx_bmodel* m = ps.s->m;
   const size_t nodes = ps.p->nodes.size();
+  PrefillSteps out = plan_prefill_steps(m, ps.p, 0, nodes);
+  // The descriptor pairs the blocks, but a program can revisit a layer without its READ. Each sub-pass
+  // overwrites the previous one's side rows, so the actual writer must precede the MoE in the same span.
+  int side_span = -1;
   for (size_t i = 0; i < nodes; ++i) {
     const Block* blk = ps.p->block[i];
-    if (ps.p->nodes[i].kind == FLYX_NODE_RUN && blk && std::holds_alternative<PerLayerInputBlock>(*blk))
+    if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !blk) continue;
+    if (std::holds_alternative<PerLayerInputBlock>(*blk))
       throw std::logic_error("cuda: a layer-major pass over per-layer inputs");
+    if (hc_side_read(blk)) side_span = out.plan.span_of[i];
+    if (const auto* f = std::get_if<MoeBlock>(blk);
+        f && f->from_side && (side_span < 0 || side_span != out.plan.span_of[i]))
+      throw std::logic_error("cuda: layer-major MoE at node " + std::to_string(i) +
+                             " requires an HC side READ in the same step");
   }
-  PrefillSteps out = plan_prefill_steps(m, ps.p, 0, nodes);
   const int subs = int(sub.size());
   for (size_t k = 0; k < out.plan.spans.size(); ++k) {
     const StepSpan& sp = out.plan.spans[k];
@@ -1148,14 +1162,10 @@ const MoeBlock* side_rows_moe(const Pass& ps, size_t i, size_t end, bool* fused)
   const flyx_plan* p = ps.p;
   const flyx_bmodel* m = ps.s->m;
   const auto run_block = [&](size_t k) { return p->nodes[k].kind == FLYX_NODE_RUN ? p->block[k] : nullptr; };
-  const auto side_read = [](const Block* b) {
-    const auto* hc = b ? std::get_if<HcBlock>(b) : nullptr;
-    return hc && hc->phase == FLYX_HC_READ && hc->has_side;
-  };
-  if (!ps.round || ps.audit || !side_read(run_block(i))) return nullptr;
+  if (!ps.round || ps.audit || !hc_side_read(run_block(i))) return nullptr;
   for (size_t k = i + 1; k < end; ++k) {
     const Block* b = run_block(k);
-    if (!b || side_read(b)) return nullptr;
+    if (!b || hc_side_read(b)) return nullptr;
     const auto* f = std::get_if<MoeBlock>(b);
     if (!f) continue;
     if (!f->from_side ||

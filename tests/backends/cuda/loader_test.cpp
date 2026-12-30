@@ -4922,6 +4922,7 @@ void layer_major_carried_enclosing_rows() {
   m.hidden = H;
   m.prefill_align = 32;
   m.need.hc_streams = C;
+  m.need.side = true;
   m.need.ple_heads = 16;
   m.need.feats = 512;
   m.need.per_layer = 256;
@@ -4941,6 +4942,7 @@ void layer_major_carried_enclosing_rows() {
         align256(size_t(rows) * size_t(m.need.ple_heads) * sizeof(int)) +
         align256(size_t(rows) * size_t(C) * size_t(H) * sizeof(float)) +
         align256(size_t(rows) * size_t(C) * sizeof(float)) +
+        align256(size_t(sub_rows) * size_t(H) * sizeof(float)) +
         align256(size_t(rows) * size_t(m.need.feats) * sizeof(float)) +
         align256(size_t(rows) * size_t(m.need.per_layer) * sizeof(float)) +
         align256(size_t(lm.slots) * sizeof(DevParams));
@@ -4961,9 +4963,12 @@ void layer_major_carried_enclosing_rows() {
     base.hc_wide = reinterpret_cast<float*>(uintptr_t(0x600000));
     base.hc_inject = reinterpret_cast<float*>(uintptr_t(0x700000));
     base.loop_msg = reinterpret_cast<float*>(uintptr_t(0x800000));
+    base.side = reinterpret_cast<float*>(uintptr_t(0x900000));
     for (int j = 0; j < subs; ++j) {
       const RowBufs v = layer_major_slot(&m, lm, base, j, first[size_t(j)]);
       const ptrdiff_t off = ptrdiff_t(first[size_t(j)]);
+      require(v.side == base.side && first[size_t(j) + 1] - first[size_t(j)] <= sub_rows,
+              "each sub-pass reuses the same sub_rows of HC side storage");
       require(v.tokens - base.tokens == off && v.x - base.x == off * H &&
                   v.feats - base.feats == off * m.need.feats && v.pli - base.pli == off * m.need.per_layer &&
                   v.ple_ids - base.ple_ids == off * m.need.ple_heads &&
@@ -4971,6 +4976,36 @@ void layer_major_carried_enclosing_rows() {
                   v.loop_msg - base.loop_msg == off * 4 * H,
               "layer_major_slot indexes every carried field by first_row");
     }
+  }
+
+  // The descriptor pairs the READ and MoE, but a second visit without a READ would see the last
+  // sub-pass's side rows. Reject it during step planning, before any device work.
+  {
+    HcBlock read;
+    read.phase = FLYX_HC_READ;
+    read.has_side = true;
+    MoeBlock moe;
+    moe.from_side = true;
+    m.blocks = {read, moe};
+    flyx_plan p{};
+    p.m = &m;
+    p.phase = FLYX_PHASE_PREFILL;
+    p.max_rows = 2 * sub_rows;
+    p.nodes = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}};
+    p.block = {&m.blocks[0], &m.blocks[1], &m.blocks[1]};
+    m.layer_major = prefill_layout(&m, p.max_rows, sub_rows, LayerMajor{});
+    std::vector<DevParams> params(size_t(m.layer_major.slots));
+    m.layer_major.params = params.data();
+    flyx_seq s;
+    s.dry = true;
+    s.m = &m;
+    bool refused = false;
+    try {
+      forward(Pass{&p, &s, p.max_rows, false, false});
+    } catch (const std::logic_error& e) {
+      refused = std::string_view(e.what()).find("node 2 requires an HC side READ") != std::string_view::npos;
+    }
+    require(refused, "layer-major MoE cannot reuse a previous step's HC side rows");
   }
 
   // GdnBufs::o_v() BF16 T/A sizing matches gdn_chunk.cu and op_sizing::gdn_prefill_floats.

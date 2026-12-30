@@ -548,8 +548,8 @@ MoeStageLayout moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
   return compute_moe_stage_layout(moe_stage_spec(m, R, prefill), R, prefill);
 }
 
-// Row buffers for R rows; `prefill`: ONLY the carried buffers that survive across layers (Class 5). All per-step
-// temporary buffers for prefill live in the fixed-VA paged workspace (carve_prefill_workspace / PagedRuntime).
+// Row buffers for R rows; prefill keeps the carried rows and buffers shared across nodes here. Each node's
+// temporaries live in the fixed-VA paged workspace (carve_prefill_workspace / PagedRuntime).
 // When !prefill (decode rounds), lays out the full round buffer set in the session arena.
 template <class Alloc>
 void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& alloc, const LayerMajor* lm = nullptr,
@@ -574,8 +574,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   const size_t loop_depth = lm ? size_t(std::max(lm->loop_depth, 1)) : size_t(n.max_bank);
 
   if (prefill) {
-    // Carried prefill buffers only; all per-step temporaries (including loop_msg) live in the paged workspace
-    // (carve_prefill_workspace). Class 5 (row_result) owns prefill x and every AttnRes/loop bank entry via the
+    // Class 5 (row_result) owns prefill x and every AttnRes/loop bank entry via the
     // streaming arena / ObjectTable (bind_rows.h / paged_row_banks.h), so carried row-bank slabs (res_bank,
     // prelude_*, loop_bank*) are deleted from prefill with no fallback; b->x is skipped iff Class 5 is active (S1).
     const bool paged_rows = paged::has_paged_row_results(m);
@@ -592,9 +591,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->hc_wide = carry_floats(size_t(n.hc_streams) * H);
       b->hc_inject = carry_floats(size_t(n.hc_streams));
     }
-    // An HC READ's side rows, which an MoE of its layer reads after other nodes (never the op workspace, which
-    // bind_op carves again for every node)
-    if (n.side) b->side = carry_floats(H);
+    // The side rows survive intervening nodes (bind_op carves the workspace anew), but the HC READ and
+    // its MoE run in the same step. The next sub-pass can reuse these R rows.
+    if (n.side) b->side = f(size_t(R) * H);
     if (n.feats && !paged_taps) b->feats = carry_floats(n.feats);  // DFlash2/DSpark taps live in feature_tap when paged
     if (n.per_layer) b->pli = carry_floats(n.per_layer);  // every layer reads its slice
     return;
@@ -799,7 +798,6 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBu
   if (b.ple_ids) v.ple_ids = b.ple_ids + off * size_t(n.ple_heads);
   if (b.hc_wide) v.hc_wide = b.hc_wide + off * size_t(n.hc_streams) * H;
   if (b.hc_inject) v.hc_inject = b.hc_inject + off * size_t(n.hc_streams);
-  if (b.side) v.side = b.side + off * H;
   if (b.loop_msg) v.loop_msg = b.loop_msg + off * size_t(4) * H;
   return v;
 }

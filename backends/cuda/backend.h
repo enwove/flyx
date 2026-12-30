@@ -652,8 +652,8 @@ struct RowBufs {
   // NemoChonk's blocks', null (none carved) in a model without the blocks that use them.
   // side: the pass's side rows [rows][hidden] (RowNeeds::side; carved by alloc_rows), an HC READ's second read
   // (has_side) or an MTP's side norm (a session's own rows: its drafting rows'), which an MoE with routed_from_side
-  // reads later in the same layer visit.  A carried row buffer, like x (a layer-major sub-pass's slice of the pass's,
-  // layer_major_slot): never op workspace, never saved, rewound or paged.
+  // reads later in the same layer visit. Shared across nodes of a step and reused by the next layer-major sub-pass;
+  // never op workspace, never saved, rewound or paged.
   float* side = nullptr;
   // latent_in, latent_out: a latent MoE's latent_down rows and routed sum [rows][latent] (RowNeeds::latent).
   float *latent_in = nullptr, *latent_out = nullptr;
