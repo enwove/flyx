@@ -146,14 +146,17 @@ other generation running (`Generation::ensure_decode_home`: a request's start, o
 ended), the engine adds the time what was decoded since it last looked (`plan::DecodedMix`) lost in the current layout
 against the other (`plan::LayoutRental`), moves once that loss, with what the generation about to decode would lose
 (`Engine::tokens_per_generation`: the load's generations' mean, within the request's budget), reaches the move's cost,
-and forgets the loss when the current layout leads again. Each layout is rated at its prices scaled by what the replies
-decoded in it took against them (`plan::LayoutTimes`: a reply's rounds' wall time where no other generation began or
-ended and the layout stayed, all its rounds, those the chooser's clock leaves untimed too): the prices miss what the
-planner does not model, by layout (rounds that run MLPs on the CPU beside the host's other work), so a layout priced
-faster whose replies take longer is rated at what they took. Like renting skis before buying: weighed after every token,
-this would spend at most twice what the better of never moving and moving at once would have spent, however long the
-other layout leads; weighed only where a move can happen, the tokens until the next weighing are lost or saved whole,
-so each weighing counts them, and keeps that bound as far as their count holds. A move installs the new layout's round
+and forgets the loss when the current layout leads again.
+
+`plan::LayoutTimes` scales each layout's round costs by the ratio of measured to predicted time. It counts every
+round of a reply, including rounds the chooser leaves untimed, if the layout stayed fixed and no other generation
+began or ended. Until both layouts have samples, the one measured factor scales both. This keeps a long context
+from making the untried layout look faster. Once both have run, each uses its own measurements to account for
+differences such as CPU contention.
+
+With a decision after every token, this rental rule would cost at most twice the cheaper of staying and moving
+immediately while the other layout leads. The engine makes fewer decisions, so the bound depends on how well
+it predicts the token count until the next decision. A move installs the new layout's round
 prices, so the chooser and the scheduler's batches start from that layout's costs. Its publish queues every copy before
 it repacks the MLPs the CPU takes on (`DenseCpuMlpRuntime::sync_layer`), so the copy engines run beside the repacks,
 and the move's price takes the longer of the two (the repacks after the CPU's bounce of the pageable copies).

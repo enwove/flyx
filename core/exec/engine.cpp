@@ -882,15 +882,16 @@ bool Engine::weigh_draft_layout(const plan::DecodedMix& mix, const plan::Decoded
   const DraftLayout& out = draft_layouts_[there];
   // A generation timed decoded alone: its rounds at a session's prices of them.
   in.times.note(timed.ms, plan::rounds_ms(timed, in.prices.ms, in.prices.lookup_ms, 1));
-  const double rate = in.times.rate(draft_layout_rate(in, mix));
-  const double other = out.times.rate(draft_layout_rate(out, mix));
+  const double here_factor = in.times.factor(out.times), there_factor = out.times.factor(in.times);
+  const double rate = draft_layout_rate(in, mix) / here_factor;
+  const double other = draft_layout_rate(out, mix) / there_factor;
   const double move_ms = in.move_ms + layout_solve_ms_;
   const bool move = draft_rental_.leave(mix.tokens, rate, other, move_ms, ahead);
   if (opt_.verbose)
     log::info("flyx: drafter weights %s (%.1f tokens/s, %.2fx its prices), else %s (%.1f tokens/s, %.2fx): lost %.1f "
               "of a %.1f ms move, %.0f tokens ahead%s",
-              here ? "held" : "in host memory", 1000.0 * rate, in.times.factor(), here ? "in host memory" : "held",
-              1000.0 * other, out.times.factor(), move ? move_ms : draft_rental_.lost_ms(), move_ms, ahead,
+              here ? "held" : "in host memory", 1000.0 * rate, here_factor, here ? "in host memory" : "held",
+              1000.0 * other, there_factor, move ? move_ms : draft_rental_.lost_ms(), move_ms, ahead,
               move ? ": moving" : "");
   if (!move) return false;
   draft_share_ = double(there);
