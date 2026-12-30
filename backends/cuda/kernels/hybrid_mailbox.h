@@ -184,16 +184,20 @@ inline size_t hybrid_mailbox_layout(int K, int N, HybridMailbox* layout) {
   return align(out + size_t(kHybridMaxPairs) * N * sizeof(float));
 }
 
+// Only rounds that split cache misses with the CPU (ExpertCacheSplit), across all layouts of this sequence.
+struct CacheSplitStats {
+  uint64_t experts = 0, late_experts = 0, waited_ns = 0, copied = 0;
+  uint32_t visits = 0;
+};
+
 // The GPU's record of a sequence's visits (device memory): the last generation it rang; this visit's CPU pairs (their
 // round pair index r * top_k + k and expert slot, in the order of `out`); and whether it computes them itself (late:
 // the CPU did not answer in time, refused, or was still busy).
 struct HybridVisit {
   uint32_t gen = 0;
-  int32_t count = 0, late = 0, jobs = 0;  // jobs: this visit's CPU experts
+  int32_t count = 0, late = 0, cache_jobs = 0;  // this visit's CPU experts from a cache split, zero otherwise
   uint32_t handed = 0, landed_late = 0;  // the visits that handed the CPU pairs, and those the GPU then computed
-  // Since the sequence was built: the experts of either, the time waited for the CPU's answers, and the experts the
-  // decode cache copied in the rounds that split its misses with the CPU (ExpertCacheSplit).
-  uint64_t experts = 0, late_experts = 0, waited_ns = 0, copied = 0;
+  CacheSplitStats cache{};
   int32_t pair[kHybridMaxPairs]{};
   int32_t slot[kHybridMaxPairs]{};
 };

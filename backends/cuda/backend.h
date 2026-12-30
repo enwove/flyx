@@ -2072,7 +2072,7 @@ struct flyx_seq {
   // capture_only: a sequence whose rounds are captured, never run (graphs.cpp count_round_graphs): its device arena
   // one piece of physical memory under all its addresses (device_alias), not zeroed.
   bool capture_only = false;
-  flyx::cuda::HybridVisit reported_visits{};  // the visits' counts at the last report (report_split_misses)
+  std::optional<flyx::cuda::CacheSplitStats> reported_visits{std::in_place};  // empty after a failed read
   // True when this sequence may bind its K/V and ShortConv planes to ObjectTable's paged objects, its session's own
   // (kv_slot_policy.h; decided once before dry-run + real allocation so both passes match).
   bool allow_paged_kv = true;

@@ -436,7 +436,7 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
     bad = rig.differs(at % 8 == 7 || at + 1 == rounds);
     if (box && bad.empty()) {
       if (rig.read(split.handed, size_t(rig.experts)) != rig.model.handed) bad = "the CPU's experts";
-      if (rig.read(split.visit, 1)[0].copied != rig.model.fills) bad = "the visit's copies";
+      if (rig.read(split.visit, 1)[0].cache.copied != rig.model.fills) bad = "the visit's copies";
     }
     const auto got = rig.read(sums, n_sums);
     const uint32_t ahead = uint32_t(rig.t[0].ahead / 4), words = uint32_t(B / 4);

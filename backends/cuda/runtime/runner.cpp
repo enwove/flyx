@@ -937,7 +937,6 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       if (!begin) s->bus_bill->end_decode();
       s->bus_bill->mark(s);
     }
-    if (!begin) report_split_misses(s);
     paged::profile_request_boundary(s->m, s, s->st, begin != 0);
     s->m->residency_barrier.store(nullptr);
     s->residency_request_open = begin != 0;
@@ -948,6 +947,8 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       s->bus_bill->publish(s->m->verbose);
       s->bus_bill.reset();
     }
+    // A failed read of the counters must not leave the request open.
+    if (!begin) report_split_misses(s);
     // Option checkpoint_ahead: the session's next empty checkpoint slots pinned now, between its requests (the reply
     // sent, the device idle), rather than at the next request's checkpoints on its way to the first token.
     if (!begin && s->m->opt.checkpoint_ahead > 0 && s->pending.empty()) {

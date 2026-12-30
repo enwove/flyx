@@ -734,6 +734,8 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
   // for: a busy device could otherwise clear a visit's count or its outputs after the round wrote them.
   CK(cudaDeviceSynchronize());
   for (int round = 0; round < shape.rounds; ++round) {
+  // Reuse a mailbox across cache splits and ordinary CPU visits. Only the splits count as cache misses.
+  const bool cached = round % 2 == 0;
   if (round)
     for (int i = 0; i < boxes; ++i) CK(cudaMemset(hb[size_t(i)].out, 0xff, size_t(M) * ld * sizeof(float)));
   CK(cudaDeviceSynchronize());
@@ -760,7 +762,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     a.expert_scales = scale_bytes / E;
     a.gains = rs;
     a.box = b.box;
-    a.cache_busy = busy + i;
+    a.cache_busy = cached ? busy + i : nullptr;
     a.box_K = layout.K_max;
     a.box_N = layout.N_max;
     a.visit = b.visit;
@@ -814,16 +816,18 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
       for (int p = 0; p < M; ++p)
         same &= std::memcmp(&got[size_t(p) * ld], &want[size_t(p) * ld], size_t(N_work) * sizeof(float)) == 0;
     }
+    const uint32_t cache_visits = handed ? uint32_t(round / 2 + 1) : 0;
+    const uint64_t cache_experts = uint64_t(hb[size_t(i)].box->jobs) * cache_visits;
     const bool state = (mode == HybridMode::busy ? !handed
                         : answered                ? handed && !v.late
                                                   : handed && v.late) &&
-                       (!!busy[i] == (mode == HybridMode::late && handed)) &&
+                       (!!busy[i] == (cached && mode == HybridMode::late && handed)) &&
                        (!(mode == HybridMode::wrap || mode == HybridMode::wrap_refused) || v.gen == 1) &&
                        // Replaying the same routes accumulates the same number of experts per visit.
                        v.handed == (handed ? uint32_t(round + 1) : 0u) &&
                        v.landed_late == (handed && v.late ? v.handed : 0u) &&
-                       v.experts == uint64_t(v.jobs) * v.handed &&
-                       v.late_experts == uint64_t(v.jobs) * v.landed_late &&
+                       v.cache.visits == cache_visits && v.cache.experts == cache_experts &&
+                       v.cache.late_experts == (v.late ? cache_experts : 0) &&
                        (!handed || (hb[size_t(i)].box->active_rows == R && hb[size_t(i)].box->rows == kHybridMaxRows));
     if (shape.rounds > 1 && same && state && round + 1 < shape.rounds) continue;  // one line for the rounds
     check(same && state, std::string("hybrid round ") + type_name(dtype) + " K=" + std::to_string(K) +
@@ -2707,7 +2711,8 @@ void test_hybrid_gate_up() {
       const auto got1 = fetch(out_d, size_t(M) * I);
       const auto got1_ids = fetch(pub_ids, ids.size());
       // handed counts the visits that handed the CPU pairs: one more each replay.
-      match1 &= v1.count > 0 && v1.handed == uint32_t(replay + 1) && !v1.late && box->active_rows == R;
+      match1 &= v1.count > 0 && v1.handed == uint32_t(replay + 1) && !v1.late && box->active_rows == R &&
+                !v1.cache.visits && !v1.cache.experts && !v1.cache.waited_ns;
       for (int p = 0; p < M; ++p) {
         const bool gpu_pair = got1_ids[size_t(p)] >= 0;
         for (int i = 0; i < I; ++i) {

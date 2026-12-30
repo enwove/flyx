@@ -214,7 +214,7 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
     *t.head = h;
     t.visit->first = moves;
     t.visit->n = fills;
-    if constexpr (kSplit) split->visit->copied += fills;
+    if constexpr (kSplit) split->visit->cache.copied += fills;
   }
 }
 

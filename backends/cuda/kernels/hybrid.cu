@@ -202,8 +202,7 @@ __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPu
     const uint32_t gen = hybrid_next_gen(a.visit->gen);
     a.visit->gen = gen;
     a.visit->count = s_offset[take];
-    a.visit->jobs = take;
-    a.visit->experts += take;
+    a.visit->cache_jobs = a.cache_busy ? take : 0;
     a.visit->late = 0;
     box->doorbell = gen;
     __threadfence_system();
@@ -231,8 +230,12 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
   visit->late = late;
   ++visit->handed;
   visit->landed_late += late;
-  visit->late_experts += late ? visit->jobs : 0;
-  visit->waited_ns += waited;
+  if (visit->cache_jobs) {
+    ++visit->cache.visits;
+    visit->cache.experts += visit->cache_jobs;
+    visit->cache.late_experts += late ? visit->cache_jobs : 0;
+    visit->cache.waited_ns += waited;
+  }
 }
 }  // namespace
 
