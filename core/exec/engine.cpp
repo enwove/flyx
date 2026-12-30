@@ -1253,13 +1253,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
                                                               : FLYX_KV_16;
     opt_.draft_trees = setup->draft_trees;
     prompt = plan::prompt_precision(facts.level, facts.model, setup->kv, {facts.kv, false}, facts.ctx, overrides);
-    prompt_attention_ = prompt.e4m3 ? FLYX_PROMPT_ATTENTION_E4M3 : FLYX_PROMPT_ATTENTION_OWN;
-    prompt_experts_ = prompt.mxfp8 ? FLYX_PROMPT_EXPERTS_MXFP8 : FLYX_PROMPT_EXPERTS_OWN;
     load_kv_geometry_.clear();
     configure_kv(setup->kv.copy);
     std::string why;
     loaded = load_unified(clean_backend_opts, to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
-                          to_abi_draft_weights(cur_dw), ahead.started(), &setups, &why);
+                          to_abi_draft_weights(cur_dw), prompt, ahead.started(), &setups, &why);
     if (!loaded && setups.undecided()) setups.refuse(plan::SetupSearch::Refusal::kLoad, std::move(why));
   }
   if (!loaded) *err = setups.refusal();
@@ -2346,8 +2344,9 @@ struct Engine::LoadRoom {
   exec::CommittedRoom committed;
 };
 
-bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                          int dw_abi, bool ahead_started, plan::SetupSearch* setups, std::string* err) {
+bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi, int dw_abi,
+                          const plan::PromptPrecision& prompt, bool ahead_started, plan::SetupSearch* setups,
+                          std::string* err) {
   const auto& tiers = kv_config_;
   const double t_load0 = os::now_ms();
   load_reads_ = LoadReads::Record{};
@@ -2439,8 +2438,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.vision_device = vdev_abi;
   open_oo.vision_quant = vquant_abi;
   open_oo.draft_weights = dw_abi;
-  open_oo.prompt_attention = prompt_attention_;
-  open_oo.prompt_experts = prompt_experts_;
+  open_oo.prompt_attention = prompt.e4m3 ? FLYX_PROMPT_ATTENTION_E4M3 : FLYX_PROMPT_ATTENTION_OWN;
+  open_oo.prompt_experts = prompt.mxfp8 ? FLYX_PROMPT_EXPERTS_MXFP8 : FLYX_PROMPT_EXPERTS_OWN;
   // The backend's CPU pools follow the process's core ledger (its quota and the leases beside them); the ledger is
   // process-lived, so its cap word and brand outlive the model.
   const resources::CoreLedger& cores = resources::CoreLedger::process();
