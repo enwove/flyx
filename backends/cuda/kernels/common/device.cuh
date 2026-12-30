@@ -91,6 +91,15 @@ __device__ __forceinline__ float silu(float v) { return v / (1.f + __expf(-v)); 
 // A Hyper-Connection stream's term of the mix, norm sigmoid(gain): k_hc_rows and gemm_q8_0_tma_hc_mix (another
 // translation unit, sm_120a) take this one expression, so their sums have the same bits.
 __device__ __forceinline__ float hc_mix_term(float norm, float gain) { return norm / (1.f + expf(-gain)); }
+// Fast sigmoid mix term of the mixes on bf16 streams (gemm_q8_0_tma_hc_mix_wide16, gemm_i8_row_tma_hc_mix_wide16, and
+// k_hc_rows<true>, which gives their bits unfused): ex2.approx + rcp.approx (~2e-7 rel err, 5000x finer than bf16,
+// 4 instructions vs ~34 for IEEE expf + div.rn).
+__device__ __forceinline__ float hc_mix_term_fast(float norm, float gain) {
+  float e, r;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-gain * 1.4426950408889634f));
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.f + e));
+  return norm * r;
+}
 // GELU's tanh form (Gemma's gelu_pytorch_tanh; a vision MLP's FLYX_VACT_GELU_TANH): 0.5 v (1 + tanh(sqrt(2 / pi)
 // (v + 0.044715 v^3))).
 __device__ __forceinline__ float gelu_tanh(float v) {

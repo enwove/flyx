@@ -118,7 +118,7 @@ void note_cpu_mlp(const flyx_bmodel* m, DenseObject& obj, const uint8_t* base) {
   for (int bi : obj.blocks) {
     if (bi < 0 || size_t(bi) >= m->blocks.size()) continue;
     const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(bi)]);
-    if (!f || !dense_mlp_cpu_fit(*f, false, m->opt.kernels.act_group, m->opt.kernels.act_fp4)) continue;
+    if (!f || !dense_mlp_cpu_fit(*f)) continue;
     // Its gate|up and down blocks, Q4_K: K / values blocks a row, their scales in them.
     std::vector<size_t> own;
     size_t lo = obj.packed_bytes, hi = 0;
@@ -334,7 +334,6 @@ bool paged_has_dense_weights(const flyx_bmodel* m) {
 size_t paged_dense_max_extra_segments(const flyx_bmodel* m, const flyx_plan* p) {
   if (!m || !m->paged_weights || !p || p->adaptive()) return 0;
   const PagedWeightsState& wst = *m->paged_weights;
-  const bool exact_situ = m->opt.kernels.moe_situ == kSituExact;
   const int rows = std::max(1, p->width + 1);
   const bool plan_allows_cpu = rows >= 1 && rows <= FLYX_MAX_ROWS;
   auto obj_can_cpu_mlp = [&](const DenseObject& obj) -> bool {
@@ -343,7 +342,7 @@ size_t paged_dense_max_extra_segments(const flyx_bmodel* m, const flyx_plan* p) 
     for (int bi : obj.blocks) {
       if (bi < 0 || size_t(bi) >= m->blocks.size()) continue;
       if (const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(bi)])) {
-        if (dense_mlp_cpu_fit(*f, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4)) return true;
+        if (dense_mlp_cpu_fit(*f)) return true;
       }
     }
     return false;
@@ -372,8 +371,7 @@ size_t paged_dense_max_extra_segments(const flyx_bmodel* m, const flyx_plan* p) 
       if (dense_obj && plan_allows_cpu && nd.block >= 0 && size_t(nd.block) < m->blocks.size()) {
         if (const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(nd.block)])) {
           is_cpu_mlp = !f->lora &&
-                       (dense_obj->cpu_hi > dense_obj->cpu_lo ||
-                        dense_mlp_cpu_fit(*f, exact_situ, m->opt.kernels.act_group, m->opt.kernels.act_fp4));
+                       (dense_obj->cpu_hi > dense_obj->cpu_lo || dense_mlp_cpu_fit(*f));
         }
       }
       if (is_cpu_mlp && obj_idx == cur_obj) {

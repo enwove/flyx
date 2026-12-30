@@ -474,8 +474,8 @@ struct HcMixParams {
   const float* inv_rms;    // [M][streams], or null: norm from hc_norm
   const float* hc_norm;    // [M][streams][H] (inv_rms null)
   float* x;                // [M][H]
-  // STAGE_Q8: x's rows in 8 bits as k_stage_q8 stages them (act_group 32, no act_fp4): codes [M][H], one d = (the
-  // group's largest magnitude) / 127 a group of 32, [M][H / 32].  Neither overlaps A or a_scale (the launcher).
+  // STAGE_Q8: x's rows in 8 bits as k_stage_q8 stages them: codes [M][H], one d = (the group's largest
+  // magnitude) / 127 a group of 32, [M][H / 32].  Neither overlaps A or a_scale (the launcher).
   int8_t* q8_out;
   float* q8_scale_out;
   float norm_offset;
@@ -513,14 +513,6 @@ __device__ __forceinline__ uint16_t ld_stream_b16(const bf16* ptr, uint64_t pol)
   uint16_t u;
   asm volatile("ld.global.L1::no_allocate.L2::128B.L2::cache_hint.b16 %0, [%1], %2;" : "=h"(u) : "l"(ptr), "l"(pol));
   return u;
-}
-// Fast sigmoid mix term for bf16-stream prefill passes (WIDE16): ex2.approx + rcp.approx (~2e-7 rel err, 5000x finer
-// than bf16, 4 instructions vs ~34 for IEEE expf + div.rn).
-__device__ __forceinline__ float hc_mix_term_fast(float norm, float gain) {
-  float e, r;
-  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-gain * 1.4426950408889634f));
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.f + e));
-  return norm * r;
 }
 template <bool WIDE16>
 struct HcWpType {
@@ -980,7 +972,7 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
 // A's rows in their per-row INT8 form (one float32 scale a row) and W's rows in theirs (W_ROW), or as Q8_0 has them (8
 // blocks of 32 codes, a binary16 scale each): then the 64 x 64 tile converts each of W's B fragments in registers as
 // i8_row_repack_w_q8_0 converts it (d = the row's largest |s_b|, each code rn(q rn(s_b rn(1 / d)))), so the int32 sums
-// are the same.  Eight k = 32 MMAs a stream, then float(sum) * d_a * d once in the epilogue, before the same
+// are the same.  Eight k = 32 MMAs a stream, then float(sum) * (d_a * d) once in the epilogue, before the same
 // bf16-stream mix term, STAGE_Q8 staging and dead-x skip as k_gemm_q8_0_tma_hc_mix.
 struct HcI8MixParams {
   TmaMap a, w;               // A's per-row INT8 codes [M][256], W's per-row or Q8_0 ones [streams H][256]: 64 x 128
@@ -1190,8 +1182,8 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
           unpack(wp[h][ni], wx, wy);
           const float n0 = __fmul_rn(wx * inv[h], s0);
           const float n1 = __fmul_rn(wy * inv[h], s1);
-          const float g0 = float(cacc[ni][2 * h]) * da[h] * dw[ni][0];
-          const float g1 = float(cacc[ni][2 * h + 1]) * da[h] * dw[ni][1];
+          const float g0 = __fmul_rn(__int2float_rn(cacc[ni][2 * h]), __fmul_rn(da[h], dw[ni][0]));
+          const float g1 = __fmul_rn(__int2float_rn(cacc[ni][2 * h + 1]), __fmul_rn(da[h], dw[ni][1]));
           sum[ni][2 * h] += hc_mix_term_fast(n0, g0);
           sum[ni][2 * h + 1] += hc_mix_term_fast(n1, g1);
         }
@@ -1218,11 +1210,11 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
           float wx, wy;
           unpack(wp[h][ni], wx, wy);
           const float n0 = __fmul_rn(wx * inv[h], s0);
-          const float g0 = float(cacc[ni][2 * h]) * da[h] * dw[ni][0];
+          const float g0 = __fmul_rn(__int2float_rn(cacc[ni][2 * h]), __fmul_rn(da[h], dw[ni][0]));
           sum[ni][2 * h] += hc_mix_term_fast(n0, g0);
           if (pair) {
             const float n1 = __fmul_rn(wy * inv[h], s1);
-            const float g1 = float(cacc[ni][2 * h + 1]) * da[h] * dw[ni][1];
+            const float g1 = __fmul_rn(__int2float_rn(cacc[ni][2 * h + 1]), __fmul_rn(da[h], dw[ni][1]));
             sum[ni][2 * h + 1] += hc_mix_term_fast(n1, g1);
           }
         }

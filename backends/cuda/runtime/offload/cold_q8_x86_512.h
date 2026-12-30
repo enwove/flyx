@@ -37,14 +37,14 @@ FLYX_SIMD_INLINE __m512i reduce4(__m512i a, __m512i b, __m512i c, __m512i d) {
 // ---- ggml file blocks ------------------------------------------------------------------------------------------------
 
 // NVFP4 x Q8_0: the four groups' 16 bytes each in one register, group g in 128-bit lane g: ggml's 16-lane order itself.
-template <int M, class Dot>
-void nvfp4_ggml512(const uint8_t* row, const ColdQ8* const* in, int cols, float* out) {
+template <class Dot>
+float nvfp4_ggml512(const uint8_t* row, const ColdQ8* in, int cols) {
   const __m512i table = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4)));
   const __m512i lanes = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
   const __m512i zero = _mm512_setzero_si512();
   const __m256i nibble = _mm256_set1_epi8(15);
   const float* half_e4 = half_e4m3();
-  __m512 acc[M]{};
+  __m512 acc = _mm512_setzero_ps();
   for (int b = 0; b < cols / 64; ++b) {
     const uint8_t* s_ptr = row + size_t(b) * 36;
     const __m256i q = load256(s_ptr + 4);
@@ -57,23 +57,21 @@ void nvfp4_ggml512(const uint8_t* row, const ColdQ8* const* in, int cols, float*
     const __mmask64 negative = _mm512_movepi8_mask(w);
     const __m128 s4 = _mm_setr_ps(half_e4[s_ptr[0]], half_e4[s_ptr[1]], half_e4[s_ptr[2]], half_e4[s_ptr[3]]);
     const __m512 scales = _mm512_permutexvar_ps(lanes, _mm512_castps128_ps512(s4));
-    for (int r = 0; r < M; ++r) {
-      const ColdQ8* y = in[r] + 2 * b;
-      const __m512i v = pair512(y[0].q, y[1].q);
-      const __m512i sum = Dot::sum4(magnitude, _mm512_mask_sub_epi8(v, negative, zero, v));
-      const __m512 d = _mm512_insertf32x8(_mm512_set1_ps(y[0].d), _mm256_set1_ps(y[1].d), 1);
-      acc[r] = _mm512_fmadd_ps(_mm512_mul_ps(d, scales), _mm512_cvtepi32_ps(sum), acc[r]);
-    }
+    const ColdQ8* y = in + 2 * b;
+    const __m512i v = pair512(y[0].q, y[1].q);
+    const __m512i sum = Dot::sum4(magnitude, _mm512_mask_sub_epi8(v, negative, zero, v));
+    const __m512 d = _mm512_insertf32x8(_mm512_set1_ps(y[0].d), _mm256_set1_ps(y[1].d), 1);
+    acc = _mm512_fmadd_ps(_mm512_mul_ps(d, scales), _mm512_cvtepi32_ps(sum), acc);
   }
-  for (int r = 0; r < M; ++r) out[r] = tree16(acc[r]);
+  return tree16(acc);
 }
 
 // Q8_0 x Q8_0: two blocks a 512-bit product; each block's eight lanes then add into the one 8-lane sum in block order.
-template <int M, class Dot>
-void q8_0_ggml512(const uint8_t* row, const ColdQ8* const* in, int cols, float* out) {
+template <class Dot>
+float q8_0_ggml512(const uint8_t* row, const ColdQ8* in, int cols) {
   const float* half = cold_half_values();
   const __m512i zero = _mm512_setzero_si512();
-  __m256 acc[M]{};
+  __m256 acc = _mm256_setzero_ps();
   const int blocks = cols / 32;
   int b = 0;
   for (; b + 2 <= blocks; b += 2) {
@@ -86,16 +84,14 @@ void q8_0_ggml512(const uint8_t* row, const ColdQ8* const* in, int cols, float* 
     const __m512i w = pair512(s0 + 2, s1 + 2);
     const __m512i magnitude = _mm512_abs_epi8(w);  // -128 reads as 128 unsigned: exact
     const __mmask64 negative = _mm512_movepi8_mask(w);
-    for (int r = 0; r < M; ++r) {
-      const ColdQ8* y = in[r] + b;
-      const __m512i v = pair512(y[0].q, y[1].q);
-      const __m512 f = _mm512_cvtepi32_ps(Dot::sum4(magnitude, _mm512_mask_sub_epi8(v, negative, zero, v)));
-      acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(w0 * y[0].d), _mm512_castps512_ps256(f), acc[r]);
-      acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(w1 * y[1].d), _mm512_extractf32x8_ps(f, 1), acc[r]);
-    }
+    const ColdQ8* y = in + b;
+    const __m512i v = pair512(y[0].q, y[1].q);
+    const __m512 f = _mm512_cvtepi32_ps(Dot::sum4(magnitude, _mm512_mask_sub_epi8(v, negative, zero, v)));
+    acc = _mm256_fmadd_ps(_mm256_set1_ps(w0 * y[0].d), _mm512_castps512_ps256(f), acc);
+    acc = _mm256_fmadd_ps(_mm256_set1_ps(w1 * y[1].d), _mm512_extractf32x8_ps(f, 1), acc);
   }
-  if (b < blocks) q8_0_block<M, MaddDot>(row + size_t(b) * 34, in, b, half, acc);
-  for (int r = 0; r < M; ++r) out[r] = tree8(acc[r]);
+  if (b < blocks) acc = q8_0_block<MaddDot>(row + size_t(b) * 34, in[b], half, acc);
+  return tree8(acc);
 }
 
 // ---- split planes: the GPU's 32 streams, 16 groups a step into streams 16A..16A+15 (accumulator A) -------------------
@@ -244,14 +240,6 @@ void q8_0_split512(const uint8_t* codes, const uint8_t* scales, const Packed& in
 }
 
 template <class Dot, size_t... I>
-constexpr Tiles nvfp4_ggml512_tiles(std::index_sequence<I...>) {
-  return {&nvfp4_ggml512<int(I) + 1, Dot>...};
-}
-template <class Dot, size_t... I>
-constexpr Tiles q8_0_ggml512_tiles(std::index_sequence<I...>) {
-  return {&q8_0_ggml512<int(I) + 1, Dot>...};
-}
-template <class Dot, size_t... I>
 constexpr SplitTiles nvfp4_split512_tiles(std::index_sequence<I...>) {
   return {&nvfp4_split512<int(I) + 1, Dot>...};
 }
@@ -262,11 +250,9 @@ constexpr SplitTiles q8_0_split512_tiles(std::index_sequence<I...>) {
 
 template <class Dot>
 const Q8Set* avx512_set() {
-  static constexpr Tiles nv = nvfp4_ggml512_tiles<Dot>(std::make_index_sequence<kMaxTile>());
-  static constexpr Tiles q8 = q8_0_ggml512_tiles<Dot>(std::make_index_sequence<kMaxTile>());
   static constexpr SplitTiles nv_split = nvfp4_split512_tiles<Dot>(std::make_index_sequence<kMaxTile>());
   static constexpr SplitTiles q8_split = q8_0_split512_tiles<Dot>(std::make_index_sequence<kMaxTile>());
-  static constexpr Q8Set set{&nv, &q8, &nv_split, &q8_split, &pack_rows};
+  static constexpr Q8Set set{&nvfp4_ggml512<Dot>, &q8_0_ggml512<Dot>, &nv_split, &q8_split, &pack_rows};
   return &set;
 }
 

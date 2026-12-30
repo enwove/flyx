@@ -52,7 +52,7 @@ cmake --install "$BUILD" --prefix "$STAGE" --strip > /dev/null  # no symbol tabl
 echo "== tarball"
 TARBALL=$WORK/$NAME.tar.gz
 tar -C "$WORK" -czf "$TARBALL" "$NAME"
-bash packaging/smoke.sh "$TARBALL" "$BUILD/assets"
+bash packaging/smoke.sh "$TARBALL" "$BUILD/assets/core"
 
 echo "== wheel"
 W=$WORK/wheel
@@ -62,7 +62,7 @@ python -m pip wheel --no-deps --no-build-isolation -q -w "$W/out" "$W"
 python -m auditwheel repair --plat auto -w "$W/checked" "$W"/out/*.whl
 python packaging/check_glibc.py --max-glibc "${MAX_GLIBC:-2.35}" "$W"/checked/*.whl
 python -m pip install --no-index --no-deps -q --target "$W/installed" "$W"/checked/*.whl
-python -I packaging/smoke_binding.py "$W/installed" "$BUILD/assets/tiny.flyx"
+python -I packaging/smoke_binding.py "$W/installed" "$BUILD/assets/core/tiny.flyx"
 mv "$W"/checked/*.whl dist/
 mv "$TARBALL" dist/
 echo "   dist/$NAME.tar.gz ($(du -h "dist/$NAME.tar.gz" | cut -f1))"

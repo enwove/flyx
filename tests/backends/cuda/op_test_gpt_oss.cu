@@ -15,6 +15,7 @@
 
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "ops/activation/ref.h"
 #include "ops/attention/ref.h"
 #include "ops/dtype/ggml.h"
@@ -474,13 +475,11 @@ namespace {
 
 // gpt-oss's experts on NVFP4 planes (a GGML NVFP4 file's) at (E, top_k, H, I): each expert's gate|up and down biases
 // and the clamped activation, in the NVFP4 kernels' instances of their own.  On the tensor cores (bf16 inputs, option
-// moe_nvfp4=1), on the vector kernels (option moe_vec=1 with moe_nvfp4=1, float32 inputs) and, where sm_120a's FP4
-// tensor cores run, with NVFP4 inputs in a pass (option moe_nvfp4=2; down of K % 64 == 0, and a fused gate|up of
-// K % 128 == 0, another taking bf16 inputs): a round's row, a round of 5 rows and a pass of 37, each against float64
-// with its inputs' rounding, and the activation fused in the gate|up GEMM moe_act_rows' bits after it.  The tensor
-// cores' and the vector kernels' rows also each row's alone.  Without a scratch: the gate|up GEMM and the vector
-// kernels' down GEMM (k_moe_nvfp4_vec_sum: the down biases in the GEMM's own sum) as with one, the tensor cores' down
-// GEMM refused.
+// moe_nvfp4=1) and, where sm_120a's FP4 tensor cores run, with NVFP4 inputs in a pass (option moe_nvfp4=2; down of
+// K % 64 == 0, and a fused gate|up of K % 128 == 0, another taking bf16 inputs): a round's row, a round of 5 rows and a
+// pass of 37, each against float64 with its inputs' rounding, and the activation fused in the gate|up GEMM
+// moe_act_rows' bits after it.  The tensor cores' rows also each row's alone.  Without a scratch: the
+// gate|up GEMM as with one, the down GEMM refused.
 void nvfp4_case(int E, int top_k, int H, int I) {
   const float alpha = 1.702f, limit = 7.f;
   constexpr int kR = 37;  // the most rows a call below takes
@@ -512,32 +511,30 @@ void nvfp4_case(int E, int top_k, int H, int I) {
   msc.mxfp4_passes = false;
   const bool fp4_inputs = moe_w4a4_supported() && (H % 128 == 0 || I % 64 == 0);
   if (fp4_inputs) {
-    msc.a4_bytes = std::max(moe_a4_bytes(kR, H), moe_a4_bytes(kR * top_k, I));
+    msc.a4_bytes = std::max(moe_a4_fast_bytes(kR, H, kMoeA4Terms), moe_a4_fast_bytes(kR * top_k, I, kMoeA4Terms));
     msc.a4 = dev<uint8_t>(msc.a4_bytes);
   }
   const MoeAct act{FLYX_MOE_SWIGLU_OAI, alpha, limit, d_gub};
-  KernelOptions mma_opts = opts(TL), vec_opts = opts(TL), a4_opts = opts(TL);
-  mma_opts.moe_nvfp4 = vec_opts.moe_nvfp4 = 1;
-  vec_opts.moe_vec = true;
+  KernelOptions mma_opts = opts(TL), a4_opts = opts(TL);
+  mma_opts.moe_nvfp4 = 1;
   a4_opts.moe_nvfp4 = 2;
   a4_opts.moe_a4_half = true;
   auto f32 = [](double v) { return double(float(v)); };
-  enum class Mode { tensor_cores, vector, fp4_inputs };
-  for (Mode mode : {Mode::tensor_cores, Mode::vector, Mode::fp4_inputs}) {
+  enum class Mode { tensor_cores, fp4_inputs };
+  for (Mode mode : {Mode::tensor_cores, Mode::fp4_inputs}) {
     if (mode == Mode::fp4_inputs && !fp4_inputs) continue;
     Launch L = TL;
-    L.opt = mode == Mode::vector ? &vec_opts : mode == Mode::fp4_inputs ? &a4_opts : &mma_opts;
+    L.opt = mode == Mode::fp4_inputs ? &a4_opts : &mma_opts;
     // a GEMM's inputs of K as the kernels take them: bf16 on the tensor cores, NVFP4's two terms in a pass of FP4
-    // inputs (K % span == 0), float32 on the vector kernels
+    // inputs (K % span == 0)
     auto rounded = [&](double* row, int K, int span) {
-      if (mode == Mode::vector) return;
       if (mode == Mode::fp4_inputs && K % span == 0) {
         ops::round_nvfp4_terms(row, K, kMoeA4Terms);
         return;
       }
       for (int k = 0; k < K; ++k) row[k] = ops::round_bf16(row[k]);
     };
-    const char* name = mode == Mode::tensor_cores ? "tensor cores" : mode == Mode::vector ? "moe_vec=1" : "moe_nvfp4=2";
+    const char* name = mode == Mode::tensor_cores ? "tensor cores" : "moe_nvfp4=2";
     for (int R : mode == Mode::fp4_inputs ? std::vector<int>{kR} : std::vector<int>{1, 5, kR}) {
       const std::string tag = std::string(name) + " E " + std::to_string(E) + " k " + std::to_string(top_k) + " H " +
                               std::to_string(H) + " I " + std::to_string(I) + " R " + std::to_string(R);
@@ -578,27 +575,18 @@ void nvfp4_case(int E, int top_k, int H, int I) {
       const Vec y = down(d_y, want_y.size());
       expect("gpt-oss NVFP4 experts' output " + tag, y, want_y, 5e-5);
       if (mode == Mode::fp4_inputs) continue;
-      // without a scratch: the gate|up GEMM a row at a time (the vector kernels' pairs alone), the vector kernels' down
-      // GEMM's sum and its biases in one kernel
+      // without a scratch: the gate|up GEMM a row at a time
       moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_again, I, nullptr, L);
       expect("gpt-oss NVFP4 experts' activation without a scratch " + tag, down(d_again, pairs * I), fused, 0.0);
-      auto down_alone = [&] {
+      bool refused = false;
+      try {
         moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y2, H, false, nullptr, L, nullptr, 0, d_dnb);
-      };
-      if (mode == Mode::vector) {
-        down_alone();
-        expect("gpt-oss NVFP4 experts' output without a scratch " + tag, down(d_y2, want_y.size()), y, 0.0);
-      } else {
-        bool refused = false;
-        try {
-          down_alone();
-        } catch (const std::logic_error&) {
-          refused = true;
-        }
-        std::printf("  %-4s gpt-oss NVFP4 experts' down GEMM refuses to run without a scratch %s\n",
-                    refused ? "ok" : "FAIL", tag.c_str());
-        g_fail += !refused;
+      } catch (const std::logic_error&) {
+        refused = true;
       }
+      std::printf("  %-4s gpt-oss NVFP4 experts' down GEMM refuses to run without a scratch %s\n",
+                  refused ? "ok" : "FAIL", tag.c_str());
+      g_fail += !refused;
       if (R == 1) continue;
       Vec act1(pairs * I), y1(size_t(R) * H);
       for (int r = 0; r < R; ++r) {

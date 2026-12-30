@@ -17,8 +17,8 @@
 //             plus +1 moe_group_tasks kernel on R >= 2 / adaptive verify plans where routes_ahead() disables
 //             routes_grouped()) a later decode plan may give the layer, as long as that count stays: on a model whose
 //             gather flags do not change, the count made at load, before any decode plan.  No room for a layer no plan
-//             can give one: the options leave it fewer than top-k slots, or the last decode plan left its cold experts
-//             to other reads than the GPU's of pinned memory.
+//             can give one: expert_cache_mb leaves it fewer than top-k slots, or the last decode plan left its cold
+//             experts to other reads than the GPU's of pinned memory.
 //   subsumed: a drafter's chain no wider than its counted adaptive plan runs in that plan's graph (subsuming_drafter,
 //             which the prewarm skips too) and holds no room of its own; a wider chain and another drafter's do, and
 //             every chain does where the session's rounds may not stop on the device (no adaptive graph then).
@@ -28,7 +28,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
-#include <tuple>
+#include <utility>
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/loader.h"
@@ -354,18 +354,15 @@ void cached() {
             "cached: adaptive verify branches each reserve ungrouped latent block delta");
     forget_graphs(&m, &adaptive);
   }
-  // Options that leave a layer fewer than top-k slots at its most residents (7 of 8): none of its room either.
-  // (static 85: 7 - 7 * 85 / 100 = 2 slots, 86: 1; 6 MiB shared by the three layers with tables: 2 slots, 5 MiB: 1)
-  for (const auto& [mb, fixed, layers] : {std::tuple{0, 85, 2}, std::tuple{0, 86, 0}, std::tuple{6, 0, 2},
-                                          std::tuple{5, 0, 0}}) {
+  // expert_cache_mb leaving a layer fewer than top-k slots: none of its room either (6 MiB shared by the three layers
+  // with tables: 2 slots each, 5 MiB: 1).
+  for (const auto& [mb, layers] : {std::pair{6, 2}, std::pair{5, 0}}) {
     BackendOptions o = options;
-    o.expert_cache_mb = mb ? mb : -1;
-    o.expert_cache_static = fixed;
+    o.expert_cache_mb = mb;
     flyx_bmodel capped(o);
     cache_model(capped);
     const paged::ExpertCacheBlocks n = paged::expert_cache_blocks(&capped, false, 0);
-    const std::string what =
-        "cached: the options' slots against top-k (mb " + std::to_string(mb) + ", static " + std::to_string(fixed) + ")";
+    const std::string what = "cached: expert_cache_mb's slots against top-k (mb " + std::to_string(mb) + ")";
     require(int(n.blocks) == layers, what.c_str());
   }
 }
