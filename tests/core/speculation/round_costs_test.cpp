@@ -42,6 +42,80 @@ void learned_at_the_context() {
                                                  ms(c.cost(1, 35000)) + ")");
 }
 
+// #783: the load underpriced the drafted round. Two short replies teach its cost, then the next reply
+// starts far beyond the contexts the clock has seen. The first launch tries the drafter regardless of cost.
+void short_replies_before_a_long_prompt() {
+  const std::vector<int> widths = {0, 7}, drafters = {-1, 0};
+  const std::vector<double> load = {10.9, 12.7};
+  RoundCosts costs;
+  costs.reset(load, nullptr, 64);
+  SharedTokens tokens;
+  tokens.resize(widths.size());
+  SpecController spec;
+  for (int reply = 0; reply < 2; ++reply) {
+    spec.reset(&widths, &drafters, &load, nullptr, nullptr, 64, &tokens, &costs);
+    for (int k = 0; k < 100; ++k) {
+      const int ctx = 168 + 5 * k;
+      spec.commit(1, ctx);
+      spec.observe(1, 4);
+      if (k) costs.observe(1, ctx, 18.3);
+    }
+  }
+  spec.reset(&widths, &drafters, &load, nullptr, nullptr, 64, &tokens, &costs);
+  constexpr int start = 15633;
+  spec.commit(1, start);
+  spec.observe(1, 4);
+  check(near(costs.cost(1, start), 18.3, 0.1), "short replies correct the load's price at 16K (" +
+                                                  ms(costs.cost(1, start)) + ")");
+  check(spec.preview(start + 5) == 1, "after short replies the drafter still wins beyond its first try at 16K (" +
+                                        ms(costs.cost(1, start)) + ")");
+  costs.layout_changed();
+  check(spec.preview(start + 5) == 1, "a layout change does not turn short timings into a long-context penalty (" +
+                                        ms(costs.cost(1, start)) + ")");
+  costs.observe(1, start, 18.8);
+  check(near(costs.cost(1, start), 18.8, 0.05), "the first long timing sets the price there (" +
+                                                   ms(costs.cost(1, start)) + ")");
+}
+
+// The load timed growth too. Outside the contexts the sessions have read, keep that growth and the
+// correction to the price at the edge, including after a layout change.
+void beyond_the_contexts_read() {
+  RoundCosts c;
+  const std::vector<double> per_token = {0.0002};
+  c.reset({10.0}, &per_token, 64);
+  for (int i = 0; i < 40; ++i) c.observe(0, 564, 15.0);
+  const auto growth = [&] { return c.cost(0, 20564) - c.cost(0, 564); };
+  check(near(growth(), 4.0, 1e-9), "only the load's slope beyond the last timing (" + ms(growth()) + ")");
+  c.layout_changed();
+  check(near(growth(), 4.0, 1e-9), "  also after a layout change (" + ms(growth()) + ")");
+  c.observe(0, 20564, 30.0);
+  check(near(c.cost(0, 20564), 30.0, 0.05), "  a long timing still teaches growth (" + ms(c.cost(0, 20564)) + ")");
+
+  // The old layout saw a long context. The new one has only short timings: its correction must not
+  // grow over the old layout's whole span, nor erase the growth the long timing established.
+  c.layout_changed();
+  const auto middle = [&] { return c.cost(0, 10564) - c.cost(0, 564); };
+  const double before = middle();
+  for (int i = 0; i < 10; ++i) c.observe(0, 564, 15.0);
+  check(near(middle(), before, 1e-9), "  short timings keep the previous layout's growth at 10K (" +
+                                           ms(middle()) + ")");
+  c.layout_changed();
+  check(before > 8.0 && near(middle(), before, 1e-9),
+        "  short timings and a second publish still keep the earlier growth at 10K (" + ms(middle()) + ")");
+}
+
+// A long reading that has faded from the fit cannot keep extending a new short slope, even through
+// the price floor of a wider chain that the sessions never ran.
+void an_old_long_reading_fades() {
+  RoundCosts c;
+  const std::vector<int> narrower = {-1, -1, 1};
+  c.reset({10.9, 12.7, 13.2}, nullptr, 64, &narrower);
+  c.observe(1, 32768, 18.3);
+  for (int i = 0; i < 500; ++i) c.observe(1, 564, 18.3);
+  check(near(c.cost(2, 15633), 18.8, 0.1), "an old long reading does not extend the chain's short slope (" +
+                                               ms(c.cost(2, 15633)) + ")");
+}
+
 void a_stall_moves_it_little() {
   RoundCosts c;
   c.reset({10.0}, nullptr, 64);
@@ -383,6 +457,9 @@ int main() {
   flyx::test::print_passes = true;
   the_load_first();
   learned_at_the_context();
+  short_replies_before_a_long_prompt();
+  beyond_the_contexts_read();
+  an_old_long_reading_fades();
   a_stall_moves_it_little();
   the_controller_follows();
   a_knee_keeps_the_short_cost();

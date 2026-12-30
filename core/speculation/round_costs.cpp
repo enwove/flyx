@@ -14,7 +14,7 @@ void RoundCosts::reset(const std::vector<double>& base_ms, const std::vector<dou
     Line& l = lines_[i];
     const double a = base_ms[i], b = per_token && i < per_token->size() ? 1000.0 * (*per_token)[i] : 0.0;
     l.a0 = std::isfinite(a) && a > 0 ? a : 0.0;  // 0: untimed, its first reading takes the load's place
-    l.b0 = std::isfinite(b) && b > 0 ? b : 0.0;
+    l.load_slope = l.b0 = std::isfinite(b) && b > 0 ? b : 0.0;
     const int n = narrower && i < narrower->size() ? (*narrower)[i] : -1;
     l.narrower = n >= 0 && size_t(n) < base_ms.size() && n != int(i) ? n : -1;
   }
@@ -49,7 +49,9 @@ double RoundCosts::x_of(int context) const { return std::max(0, context - at_) /
 // nothing at short contexts, and the clip keep their rounds there from bringing it back.  Its cost at `at` and slope.
 RoundCosts::Fitted RoundCosts::fit_line(const Line& l, double scale) {
   if (!(l.a0 > 0)) return {};  // untimed and not read yet (priced() gives it a price)
-  const double a0 = scale * l.a0, b0 = scale * l.b0;
+  // When the fit spans both slopes, use the prior's average growth over that span.
+  const double a0 = scale * l.a0;
+  const double b0 = scale * (l.reach > l.prior_reach ? prior_growth(l, l.reach) / l.reach : l.b0);
   const double p = kPriorRounds, q = kSlopeRounds;
   const double m11 = p + l.s1, m12 = l.sx, m22 = q + l.sxx;
   const double r1 = p * a0 + l.sy, r2 = q * b0 + l.sxy;
@@ -62,6 +64,15 @@ RoundCosts::Fitted RoundCosts::fit_line(const Line& l, double scale) {
     if (const double least = kFloor * a0; a < least) a = least, b = std::max(0.0, (r2 - m12 * least) / m22);
   }
   return {a, b};
+}
+
+double RoundCosts::fit(const Line& l, double x, double scale) {
+  if (l.s1 == 0) return scale * prior(l, x);
+  const Fitted f = fit_line(l, scale);
+  // A fixed error in the load's cost can look like a steep slope over a short reply. Carry the correction
+  // at the edge to a longer prompt, without multiplying that slope by the length of the unseen suffix.
+  if (x <= l.reach) return f.a + f.b * x;
+  return f.a + f.b * l.reach + scale * (prior_growth(l, x) - prior_growth(l, l.reach));
 }
 
 // A wider round of a drafter's chain verifies more drafts than the next narrower one, and a tree more rows than its
@@ -102,6 +113,8 @@ void RoundCosts::observe(size_t round, int context, double ms) {
   Line& l = lines_[round];
   if (!(l.a0 > 0)) l.a0 = ms;
   const double x = x_of(context), said = priced(round, x), y = std::clamp(ms, said / kClip, said * kClip);
+  l.prior_reach *= kKeep;
+  l.reach = std::max(x, kKeep * l.reach);
   l.s1 = kKeep * l.s1 + 1;
   l.sx = kKeep * l.sx + x;
   l.sxx = kKeep * l.sxx + x * x;
@@ -112,8 +125,13 @@ void RoundCosts::observe(size_t round, int context, double ms) {
 void RoundCosts::layout_changed() {
   std::lock_guard<std::mutex> lock(mu_);
   for (Line& l : lines_) {
-    if (l.s1 > 0 && l.a0 > 0) l.b0 = fit_line(l).b;  // the cost per token the clock measured: the load's from here
-    l.s1 = l.sx = l.sxx = l.sy = l.sxy = 0.0;
+    // Keep the slope with the longer remaining span. A few short rounds between publishes neither
+    // erase growth measured at a long context nor extend their own slope to that context.
+    if (l.reach > 0 && l.reach >= l.prior_reach) {
+      l.b0 = fit_line(l).b;
+      l.prior_reach = l.reach;
+    }
+    l.reach = l.s1 = l.sx = l.sxx = l.sy = l.sxy = 0.0;
   }
 }
 
