@@ -42,9 +42,10 @@ class RoundPrice {
  private:
   // Bytes a step reads from host memory, by the way they are read.
   struct HostReads {
-    uint64_t cpu_experts = 0;    // computed where they lie
-    uint64_t dense = 0;          // dense layers and the head, at the round GEMV's own measured rate
-    uint64_t weights = 0;        // every other weight in place
+    uint64_t cpu_experts = 0;     // computed where they lie
+    uint64_t dense = 0;           // dense layers and the head, at the round GEMV's own measured rate
+    uint64_t weights = 0;         // every other weight in place
+    uint64_t cached_experts = 0;  // the part of weights read for a cache miss
     uint64_t kv_pinned = 0;
     uint64_t kv_pageable = 0;    // staged first
     bool any_kv_pageable = false;
@@ -125,6 +126,9 @@ class RoundPrice {
         reads.dense += bytes;
       } else {
         reads.weights += bytes;
+        // A layer can also read dense weights at this rate. A drafter can read several layers' experts in one step.
+        if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer && d_.caches.count(o.owner.index))
+          reads.cached_experts += bytes;
       }
     }
     for (int id : cpu_dense) {
@@ -145,7 +149,7 @@ class RoundPrice {
                                                          /*allow_cpu_compute=*/false);
       const double miss_ms = std::min(cold.gpu_mapped_ms, cold.gpu_gather_ms);
       *sum += miss_ms;
-      if (d_.caches.count(step.physical_layer)) *cached_miss_ms += miss_ms;
+      *cached_miss_ms += miss_ms * (double(reads.cached_experts) / double(reads.weights));
     }
     // The rate choose_dense_paths prices host_read with, so the solves with and without it compare alike.
     *sum += double(reads.dense) / rates_.mapped_bytes_per_ms;
