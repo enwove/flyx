@@ -667,6 +667,13 @@ __device__ __forceinline__ void pdl_wait() {
 // memory, and their logits changed from run to run.
 __device__ __forceinline__ void host_writes_done() { __threadfence_system(); }
 
+// The device's clock, ns, the same for every kernel.
+__device__ __forceinline__ unsigned long long global_ns() {
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+
 // D (+)= A B on mma.m16n8k16: bf16 inputs, fp32 accumulators.
 __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, const uint32_t* b) {
   asm volatile(
