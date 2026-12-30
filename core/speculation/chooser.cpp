@@ -139,6 +139,12 @@ void RoundChooser::clear_stopper_costs() {
   for (auto& st : stoppers_) st.clear_cost_observations();
 }
 
+void RoundChooser::forget_ratios() {
+  std::fill(ratio_sum_.begin(), ratio_sum_.end(), 0.0);
+  std::fill(ratio_n_.begin(), ratio_n_.end(), 0.0);
+  std::fill(priced_.scale.begin(), priced_.scale.end(), 1.0);
+}
+
 double RoundChooser::kept(int copied) const {
   const size_t b = copy_bucket(copied);
   const double hazard = miss_ / look_ * kCopyHazard[b];

@@ -164,6 +164,9 @@ class RoundChooser {
   const flyx_stop_policy* stop_policy_at(int drafter, int context);
   // Forget per-bucket adaptive timing observations on every stopper (called after a mid-decode layout rebalance).
   void clear_stopper_costs();
+  // Forget what each drafter's adaptive rounds took against their price (Priced::scale): read while something else
+  // held the rounds up, a ratio that ends the drafting is never read again.
+  void forget_ratios();
   // Rounds that may be in flight together: FLYX_MAX_IN_FLIGHT (two), so
   // the device runs round k + 1 while the host handles round k; one while the
   // next round's drafts are to be looked up from where the round ahead ends.

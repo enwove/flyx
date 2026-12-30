@@ -528,9 +528,25 @@ void check_remaining_decode_pool_fragment_room() {
         "partial occupancy: keeps unspent 80 MiB swap headroom while admitting cleanly");
 }
 
+// The budget of the decode layouts against the one read now: moved past what flyx's own allocations take, by all of it.
+void check_device_budget_move() {
+  const uint64_t solved = 13600 * kMiB;
+  check(plan::device_budget_move(solved, solved) == 0 && plan::device_budget_move(solved, solved - 256 * kMiB) == 0 &&
+            plan::device_budget_move(solved, solved + 256 * kMiB) == 0,
+        "within the pad's 256 MiB dynamic part the budget stays");
+  check(plan::device_budget_move(solved, solved - 257 * kMiB) == -int64_t(257 * kMiB),
+        "more taken: the budget falls by the whole difference");
+  check(plan::device_budget_move(solved, solved + 2048 * kMiB) == int64_t(2048 * kMiB),
+        "given back: it rises by the whole difference");
+  check(plan::device_budget_move(solved, 1) == -int64_t(solved - 1), "no room left (1) is a figure like any other");
+  check(plan::device_budget_move(0, solved) == 0 && plan::device_budget_move(solved, 0) == 0,
+        "an unknown budget (0) moves nothing");
+}
+
 }  // namespace
 
 int main() {
+  check_device_budget_move();
   check_bill();
   check_snapshots();
   check_enough();
