@@ -1032,12 +1032,11 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
       spec.gdn_pre_floats = std::max(spec.gdn_pre_floats, set);
       if (spread) spec.gdp_token_floats = std::max(spec.gdp_token_floats, set);
       if (gd.updates > 1) {
-        // a gated delta product's pseudo set and outputs; their sum is core's term (op_sizing::gdn_prefill_floats)
+        // Only gdn_chunk on the spread set writes every pseudo-row's output. gdp_chunk uses gdn_o.
         const GdnBufs pseudo = GdnBufs::pseudo(Rg, gd);
         spec.gdp_pseudo_floats = std::max(spec.gdp_pseudo_floats, pseudo.floats());
-        spec.gdp_out_floats = std::max(spec.gdp_out_floats, size_t(pseudo.rows_cap) * size_t(gd.nv) * size_t(gd.dv));
-        spec.gdn_pre_floats = std::max(
-            spec.gdn_pre_floats, size_t(ws_sizing::gdn_prefill_floats(R, gd.nk, gd.nv, gd.dk, gd.dv, gd.updates)));
+        if (spread)
+          spec.gdp_out_floats = std::max(spec.gdp_out_floats, size_t(pseudo.rows_cap) * size_t(gd.nv) * size_t(gd.dv));
       }
     }
   }

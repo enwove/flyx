@@ -390,14 +390,14 @@ inline uint64_t gdn_set_floats(uint64_t rg, int nk, int nv, int dk, int dv) {
 }
 }  // namespace detail
 
-// A prefill pass's GDN scratch floats, rows rounded up to 2 kGdnChunkSize: the set at one update a token; at u =
-// updates > 1 (a gated delta product) a token's u steps as u rows of the set at one update (gdn_chunk's pseudo-rows,
-// CUDA's GdnBufs::pseudo), then those rows' outputs [u rows][nv dv] (RowBufs::gdp_out).
+// A pass's GDN scratch in slot a, at least two chunks of tokens. A gated delta product uses one pseudo-row per
+// update. Like a gated delta net it writes one output per token in slot b. The backend prices the extra outputs
+// of an unfused pass in its workspace minimum.
 inline uint64_t gdn_prefill_floats(int rows, int nk, int nv, int dk, int dv, int updates = 1) {
   if (rows <= 0 || nk <= 0 || nv <= 0 || dk <= 0 || dv <= 0) return 0;
   const uint64_t u = uint64_t(std::max(updates, 1));
   const uint64_t rg = uint64_t(std::max(rows, 2 * kGdnChunkSize));
-  return detail::gdn_set_floats(u * rg, nk, nv, dk, dv) + (u > 1 ? u * rg * uint64_t(nv) * uint64_t(dv) : 0ull);
+  return detail::gdn_set_floats(u * rg, nk, nv, dk, dv);
 }
 
 // Decode-once weight staging's sub-block for the types whose staging the models' manifests quote, 0 for any other

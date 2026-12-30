@@ -2,7 +2,7 @@
 // Pure-CPU tests: core's sizing of a gated delta product (u = updates delta steps a token).  A prefill pass's
 // GDN scratch (gdn_prefill_floats) at one update (0 or 1) is the gated delta net's: the chunked prefill's scratch, then
 // a token's value, q, key, beta and g.  At u updates a token is u rows of that set (the chunked prefill's
-// pseudo-rows), followed by those rows' outputs.  The generic workspace's slot a grows by exactly that difference, and
+// pseudo-rows). The generic workspace's slot a grows by exactly that difference, and
 // ExactStepWorkModel prices a block with q, k and v projected apart (qkv -1) by their bytes, its convolution's
 // channels at u and its round's launches: the fused round's at one update, the split ones' at more, or with the gate
 // before the norm or a norm per head (which the fused round declines).
@@ -39,12 +39,10 @@ void test_prefill_floats() {
     check(one == gdn_net_prefill_floats(rows, nk, nv, dk, dv), "one update: the gated delta net's scratch");
     check(op_sizing::gdn_prefill_floats(rows, nk, nv, dk, dv) == one, "updates defaults to one");
     check(op_sizing::gdn_prefill_floats(rows, nk, nv, dk, dv, 0) == one, "updates 0 is one update");
-    // three updates: the set at one update of 3 rows a token, then those rows' outputs
+    // The fused pass writes a single output per token to slot b at either update count.
     const int rg = std::max(rows, 2 * op_sizing::kGdnChunkSize);
-    const uint64_t vd = uint64_t(nv) * dv;
     const uint64_t three = op_sizing::gdn_prefill_floats(rows, nk, nv, dk, dv, 3);
-    check(three == gdn_net_prefill_floats(3 * rg, nk, nv, dk, dv) + 3 * uint64_t(rg) * vd,
-          "three updates: 3 pseudo-rows a token at one update, and their outputs");
+    check(three == gdn_net_prefill_floats(3 * rg, nk, nv, dk, dv), "three updates: 3 pseudo-rows per token");
   }
   check(op_sizing::gdn_prefill_floats(0, 4, 4, 128, 64, 3) == 0, "no rows, no scratch");
   check(op_sizing::gdn_prefill_floats(16, 0, 4, 128, 64, 3) == 0, "no GDN layer, no scratch");
