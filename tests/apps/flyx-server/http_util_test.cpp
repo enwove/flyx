@@ -145,6 +145,15 @@ void test_saved_load_settings() {
   const flyx::EngineOptions open = restored({{"model", "m"}}, {});
   check(open.lookup && !open.lookup_given && !open.draft_trees_given,
         "lookup and draft_trees, not chosen, are not taken for a choice (FLYX_LOOKUP and FLYX_DRAFT_TREES still count)");
+  using Kind = flyx::plan::WorkloadKind;
+  next.workload.kind = Kind::chat;
+  next.workload.first_output_weight = 3.0;
+  const auto defaults = restored({{"model", "m"}}, next).workload;
+  check(defaults.kind == Kind::automatic && !defaults.first_output_weight,
+        "a saved automatic workload keeps its own weight on a server with different defaults");
+  const auto given = restored({{"model", "m"}, {"workload", "batch"}, {"first_output_weight", 0.0}}, next).workload;
+  check(given.kind == Kind::batch && given.first_output_weight == 0.0,
+        "a saved workload keeps an explicit zero first-output weight");
 }
 
 // POST /v1/load's workload and first_output_weight over a server started with --workload chat --first-output-weight
