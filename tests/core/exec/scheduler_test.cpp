@@ -2091,6 +2091,8 @@ int main(int argc, char** argv) {
       check(first->done && first->finish == expected && second->done && second->finish == FLYX_FINISH_LENGTH, label);
     };
     check_next({{"user", "Beta", std::nullopt, {}, ""}}, FLYX_FINISH_LENGTH, "a different short chat leaves the first running");
+    check_next({{.role = "user", .content = "Alpha", .name = "Bob"}}, FLYX_FINISH_LENGTH,
+               "the same words under another speaker's name leave the first running");
     check_next(old.messages, FLYX_FINISH_CANCEL, "an identical short chat cancels the first");
     check_next({old.messages.front(), {"assistant", "A", std::nullopt, {}, ""}, {"user", "Go on", std::nullopt, {}, ""}},
                FLYX_FINISH_CANCEL, "a short chat follow-up cancels the first across a change of generation marker");
@@ -2225,7 +2227,7 @@ int main(int argc, char** argv) {
   flyx_device_stats d{};
   bool device_ok = false;
   sched.telemetry(&t, &d, &device_ok);
-  check(t.running == 0 && t.queued == 0 && t.totals.requests == 43 && t.totals.errors == 1 && t.totals.cancelled == 4,
+  check(t.running == 0 && t.queued == 0 && t.totals.requests == 45 && t.totals.errors == 1 && t.totals.cancelled == 4,
         "afterwards: nothing running or queued; " + std::to_string(t.totals.requests) + " requests, " +
             std::to_string(t.totals.errors) + " errors, " + std::to_string(t.totals.cancelled) + " cancelled");
 

@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Pure-CPU unit tests for bench/microbench/tune_files.{h,cpp}: per-layer engine stacking (GGUF and .flyx),
-// mixed-dtype contiguous runs, standalone DFlash2 NVFP4 drafters, non-GEMM filtering, and CLI shape parsing.
+// mixed-dtype contiguous runs, standalone DFlash2 NVFP4 drafters, drafters as published, non-GEMM filtering, and CLI
+// shape parsing.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -306,6 +307,25 @@ void test_flyx_nvfp4_and_tied_head(const std::filesystem::path& dir) {
   check(ms.size() == 5, "exact matrix count for nvfp4_model.flyx");
 }
 
+// The tiny DFlash drafter as published (tiny_draft_dflash.flyx: its config.json, its tensors under its authors' names):
+// the engine's matrices of it, alone and, in its model's file, after the model's.
+void test_flyx_published_drafter(const std::string& assets) {
+  auto listed = [&](const char* name) {
+    std::vector<FileMatrix> ms;
+    std::string err, s;
+    const bool ok = file_matrices(assets + "/" + name, &ms, &err);
+    check(ok, std::string("file_matrices(") + name + "): " + err);
+    for (const FileMatrix& m : ms) s += m.name + " " + std::to_string(m.N) + "x" + std::to_string(m.K) + "\n";
+    return s;
+  };
+  const std::string alone = listed("tiny_draft_dflash.flyx"), with_model = listed("tiny_dflash.flyx");
+  check(alone == "draft.L0.attn.q+k+v 256x64\ndraft.L0.mlp.gate+up 256x64\ndraft.L1.attn.q+k+v 256x64\n"
+                 "draft.L1.mlp.gate+up 256x64\ndflash_ctx_kv 256x64\ndraft.L0.attn.o 64x128\n"
+                 "draft.L0.mlp.down 64x128\ndraft.L1.attn.o 64x128\ndraft.L1.mlp.down 64x128\ndraft.fc 64x192\n",
+        "a published drafter's matrices: " + alone);
+  check(with_model.ends_with("target.embed 768x64\n" + alone), "a model's file: its own, then its drafter's: " + with_model);
+}
+
 void test_cli_shape_parsing_and_labels() {
   int fmt = -1, N = 0, K = 0;
   std::string err;
@@ -348,7 +368,8 @@ void test_cli_shape_parsing_and_labels() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc != 2) return std::fprintf(stderr, "usage: tune_files_test ASSETS\n"), 2;
   namespace fs = std::filesystem;
   const fs::path dir = fs::temp_directory_path() / "flyx_tune_files_test";
   std::error_code ec;
@@ -360,6 +381,7 @@ int main() {
   test_gguf_gdn_qwen4_and_rel_attn(dir);
   test_standalone_dflash_nvfp4_gguf(dir);
   test_flyx_nvfp4_and_tied_head(dir);
+  test_flyx_published_drafter(argv[1]);
   test_cli_shape_parsing_and_labels();
 
   fs::remove_all(dir, ec);

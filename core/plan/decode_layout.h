@@ -146,7 +146,6 @@ struct DecodeTask {
   size_t objects() const { return facts.manifest->objects.size(); }
   const interfaces::ResourceObject& object(int id) const { return facts.manifest->objects[size_t(id)]; }
   WalkResult walk(const WalkPlan& wp) const { return plan::walk(*facts.index, wp, problem.walk); }
-  bool session_resident(const interfaces::ResourceObject& o) const;
 };
 
 // A weight the residency holds and what that saves a round per byte.

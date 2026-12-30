@@ -25,86 +25,7 @@ namespace {
 using namespace flyx::plan;
 using namespace flyx::interfaces;
 
-void test_prefill_tier_priority_and_ring_selection() {
-  PrefillTierRequest req;
-  req.num_objects = 8;
-  req.pull_ahead = 1;
-  req.granule_bytes = 2ull << 20;
-  req.base_pinned_bytes = 10ull << 20;
-  // Total candidate bytes = 8 + 16 + 32 + 32 = 88 MiB; budget = 90 MiB -> base 10 + must_pin 8 + ring 32 (M=16)
-  // leaves 40 MiB room: startup(16) + high-benefit 2(8) + 3(8) + one 8 MiB tie-breaker fit in Pinned, rest spill.
-  req.pinned_budget = PinnedCap::of(84ull << 20);
-
-  // 0: must_be_pinned (8 MiB)
-  // 1: startup_critical (16 MiB)
-  // 2..5: high pull_count / benefit density (8 MiB each, 32 MiB total)
-  // 6..7: low pull_count (32 MiB each, 64 MiB total — should spill or cap ring cleanly)
-  auto add = [&](int id, uint64_t mib, uint64_t mult, bool must, bool startup, int step) {
-    HostTierCandidate c;
-    c.id = id;
-    c.logical_bytes = mib << 20;
-    c.access_bytes_per_pass = c.logical_bytes * mult;
-    c.pinned_benefit_ms = double(c.access_bytes_per_pass) / 20.0e6;
-    c.must_be_pinned = must;
-    c.startup_critical = startup;
-    c.first_use_step = step;
-    c.tie_key = id;
-    req.candidates.push_back(c);
-  };
-  add(0, 8, 2, true, true, 0);
-  add(1, 16, 1, false, true, 0);
-  add(2, 8, 4, false, false, 4);
-  add(3, 8, 4, false, false, 5);
-  add(4, 8, 1, false, false, 6);
-  add(5, 8, 1, false, false, 7);
-  add(6, 16, 1, false, false, 8);
-  add(7, 16, 1, false, false, 9);
-
-  const PrefillTierResult res = HostTierAllocator::solve_prefill(req);
-  CHECK(res.feasible);
-  // Must-pin & startup-critical objects must stay in Pinned RAM!
-  CHECK(res.is_pageable[0] == 0);
-  CHECK(res.is_pageable[1] == 0);
-  // High-benefit objects (2, 3: pull_count=4) must stay in Pinned before low-benefit objects (4, 5).
-  CHECK(res.is_pageable[2] == 0);
-  CHECK(res.is_pageable[3] == 0);
-  // Total pinned (base + must_pin + ring + assigned_pinned) must stay <= budget.
-  CHECK(req.base_pinned_bytes + (8ull << 20) + res.estimated_ring_bytes + res.pinned_assigned_bytes <=
-        req.pinned_budget.bytes());
-  CHECK(res.pageable_assigned_bytes > 0);
-}
-
-// A candidate no step pulls (an unread drafter part) gains nothing from pinned memory and is never staged: under a
-// budget short of it it goes to pageable memory first, larger than every staged piece or not, and sizes no ring.
-void test_unstaged_candidate_spills_first_without_a_ring() {
-  PrefillTierRequest req;
-  req.num_objects = 3;
-  req.pull_ahead = 1;
-  req.granule_bytes = 2ull << 20;
-  req.base_pinned_bytes = 4ull << 20;
-  auto cand = [](int id, uint64_t mib, bool staged) {
-    HostTierCandidate c;
-    c.id = id;
-    c.logical_bytes = mib << 20;
-    c.access_bytes_per_pass = staged ? c.logical_bytes : 0;
-    c.pinned_benefit_ms = staged ? double(c.logical_bytes) / 20.0e6 : 0.0;
-    c.first_use_step = staged ? id : INT_MAX;
-    c.staged = staged;
-    c.tie_key = id;
-    return c;
-  };
-  req.candidates = {cand(0, 8, true), cand(1, 8, true), cand(2, 64, false)};
-  req.pinned_budget = PinnedCap::of(20ull << 20);  // base 4 + both pulled weights 16: the unread 64 MiB does not fit
-  const PrefillTierResult res = HostTierAllocator::solve_prefill(req);
-  CHECK(res.feasible);
-  CHECK(res.is_pageable[0] == 0 && res.is_pageable[1] == 0);
-  CHECK(res.is_pageable[2] == 1);
-  CHECK(res.estimated_ring_bytes == 0 && res.chosen_max_pageable_piece == 0);
-  CHECK(res.pinned_assigned_bytes == (16ull << 20) && res.pageable_assigned_bytes == (64ull << 20));
-  CHECK(!res.priority_order.empty() && res.priority_order.back() == 2);
-}
-
-// Densities are ms a byte, 1e-12 to 1e-8: far apart for the plan, close as numbers.  Neither split may spill an object
+// Densities are ms a byte, 1e-12 to 1e-8: far apart for the plan, close as numbers.  The split may not spill an object
 // while it pins a less dense one of the same size, nor depend on the order its candidates come in.
 void test_close_densities_keep_the_densest_pinned() {
   constexpr int kObjects = 400;
@@ -114,16 +35,13 @@ void test_close_densities_keep_the_densest_pinned() {
     HostTierCandidate c;
     c.id = id;
     c.logical_bytes = kBytes;
-    c.access_bytes_per_pass = kBytes;
     c.pinned_benefit_ms = (1.0e-9 + 0.3e-12 * double((id * 149) % kObjects)) * double(kBytes);
-    c.first_use_step = id % 7;
     c.tie_key = id;
     cands.push_back(c);
   }
   const auto density_of = [&](int id) { return (id * 149) % kObjects; };
   std::mt19937 rng(5);
-  std::vector<uint8_t> decode_first, prefill_first;
-  std::vector<int> order_first;
+  std::vector<uint8_t> decode_first;
   for (int trial = 0; trial < 8; ++trial) {
     DecodeTierRequest dreq;
     dreq.num_objects = kObjects;
@@ -133,53 +51,46 @@ void test_close_densities_keep_the_densest_pinned() {
     CHECK(d.spilled_count == kObjects / 2);
     for (int id = 0; id < kObjects; ++id) CHECK((d.is_pageable[size_t(id)] == 0) == (density_of(id) >= kObjects / 2));
 
-    PrefillTierRequest preq;
-    preq.num_objects = kObjects;
-    preq.candidates = cands;
-    preq.pinned_budget = PinnedCap::of(kBytes * kObjects / 2);
-    const PrefillTierResult p = HostTierAllocator::solve_prefill(preq);
-    CHECK(p.feasible && p.priority_order.size() == size_t(kObjects));
-    for (size_t i = 0; i < p.priority_order.size(); ++i)
-      CHECK(density_of(p.priority_order[i]) == kObjects - 1 - int(i));
-
-    if (trial == 0) {
-      decode_first = d.is_pageable;
-      prefill_first = p.is_pageable;
-      order_first = p.priority_order;
-    }
+    if (trial == 0) decode_first = d.is_pageable;
     CHECK(d.is_pageable == decode_first);
-    CHECK(p.is_pageable == prefill_first && p.priority_order == order_first);
     for (size_t i = cands.size(); i > 1; --i) std::swap(cands[i - 1], cands[rng() % i]);
   }
 }
 
-// Objects one pass pulls equally often save the same a byte, whatever their size, but bytes x rate / bytes rounds
-// differently for each: they still tie, and the larger goes first.
+// Objects that save the same a byte, whatever their size: bytes x rate / bytes rounds differently for each, they still
+// tie, and the tie key alone decides which stay pinned.
 void test_rounding_does_not_break_a_density_tie() {
-  PrefillTierRequest req;
+  constexpr int kObjects = 300;
+  const uint64_t budget = 100ull << 20;
   const double ms_per_byte = 1.0 / 12.1e6;
+  DecodeTierRequest req;
+  req.num_objects = kObjects;
+  req.granule_bytes = 1;
+  req.pinned_budget = PinnedCap::of(budget);
   double lowest = 1.0, highest = 0.0;
-  for (int id = 0; id < 300; ++id) {
+  std::vector<int> by_tie(kObjects);
+  for (int id = 0; id < kObjects; ++id) {
     HostTierCandidate c;
     c.id = id;
-    c.logical_bytes = (1ull << 20) + uint64_t((id * 7919) % 300) * 4099;
-    c.access_bytes_per_pass = c.logical_bytes;
-    c.pinned_benefit_ms = double(c.access_bytes_per_pass) * ms_per_byte;
-    c.first_use_step = id;
-    c.tie_key = id;
+    c.logical_bytes = (1ull << 20) + uint64_t((id * 7919) % kObjects) * 4099;
+    c.pinned_benefit_ms = double(c.logical_bytes) * ms_per_byte;
+    c.tie_key = (id * 149) % kObjects;
+    by_tie[size_t(c.tie_key)] = id;
     const double density = c.pinned_benefit_ms / double(c.logical_bytes);
     lowest = std::min(lowest, density);
     highest = std::max(highest, density);
     req.candidates.push_back(c);
   }
   CHECK(lowest < highest);  // the case is real: the quotients are not all one double
-  req.num_objects = req.candidates.size();
-  req.pinned_budget = PinnedCap::of(100ull << 20);
-  const PrefillTierResult res = HostTierAllocator::solve_prefill(req);
-  CHECK(res.feasible && res.priority_order.size() == req.candidates.size());
-  for (size_t i = 1; i < res.priority_order.size(); ++i)
-    CHECK(req.candidates[size_t(res.priority_order[i - 1])].logical_bytes >
-          req.candidates[size_t(res.priority_order[i])].logical_bytes);
+  const DecodeTierResult res = HostTierAllocator::solve_decode(req);
+  uint64_t used = 0;
+  for (const int id : by_tie) {
+    const uint64_t bytes = req.candidates[size_t(id)].logical_bytes;
+    const bool pinned = used + bytes <= budget;
+    if (pinned) used += bytes;
+    CHECK(res.is_pageable[size_t(id)] == (pinned ? 0 : 1));
+  }
+  CHECK(res.accounted_pinned_bytes == used && res.spilled_count > 0);
 }
 
 void test_sort_value() {
@@ -1408,9 +1319,7 @@ void test_decode_pageable_expert_stage() {
 }  // namespace
 
 int main() {
-  test_prefill_tier_priority_and_ring_selection();
   test_close_densities_keep_the_densest_pinned();
-  test_unstaged_candidate_spills_first_without_a_ring();
   test_rounding_does_not_break_a_density_tie();
   test_sort_value();
   test_decode_granule_ledger_no_magic_ratios();

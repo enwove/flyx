@@ -378,6 +378,9 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
     def tensor(name, v):
         w.add_tensor(name, v.detach().float().contiguous().numpy())
 
+    def dense_nvfp4(name, v):
+        _write_nvfp4(w, name, v.detach().float().contiguous().numpy())
+
     def quantized(name, value, dtype):
         raw = gguf.quants.quantize(value.detach().contiguous().numpy(), dtype)
         w.add_tensor(name, raw, raw_dtype=dtype)
@@ -442,7 +445,8 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
             quantized(p + "ffn_down_exps.weight", f.experts.down_proj, gguf.GGMLQuantizationType.Q8_0)
         else:
             tensor(p + "ffn_down_exps.weight", f.experts.down_proj)
-        _add_shared_expert_tensors(tensor, p, f)
+        # NVFP4 matrices beside the NVFP4 experts: they take NVFP4 inputs in prompt passes, staged from float32 rows.
+        _add_shared_expert_tensors(dense_nvfp4 if wide and nvfp4 else tensor, p, f)
         if i == 0:
             _add_gdn_tensors(tensor, p, layer.linear_attn, nk, nv, D)
         else:

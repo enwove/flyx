@@ -94,12 +94,9 @@ void a_shape_has_three_widths() {
 void a_pass_reads_weights_where_the_decode_does() {
   const int round = FLYX_MAX_ROWS, wide = FLYX_MAX_ROWS + 1;
   const auto keep = [](Keep home, ObjectKind kind, int rows, bool pageable = false, bool stream = false) {
-    return plan::stay_home_weight_keep(home, kind, false, pageable, rows, stream);
+    return plan::stay_home_weight_keep(home, kind, pageable, rows, stream);
   };
-  check(plan::stay_home_weight_keep(Keep::streamed, ObjectKind::dense_weights, true, false, wide, true) ==
-            Keep::resident,
-        "what the session holds stays");
-  check(keep(Keep::resident, ObjectKind::expert_group, wide, true, true) == Keep::resident, "so does a resident");
+  check(keep(Keep::resident, ObjectKind::expert_group, wide, true, true) == Keep::resident, "a resident stays");
   check(keep(Keep::host_read, ObjectKind::dense_weights, round) == Keep::host_read, "a round's rows read in place");
   check(keep(Keep::host_read, ObjectKind::dense_weights, wide) == Keep::streamed, "a wide pass streams dense layers");
   check(keep(Keep::host_read, ObjectKind::expert_group, wide) == Keep::host_read, "but reads experts in place");

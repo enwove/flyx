@@ -78,7 +78,7 @@ class ModelFile {
   // What a reader fills (views and blobs point into the mapping, or into `owned`).
   struct Contents {
     nlohmann::json header;
-    nlohmann::json directory_config;  // raw config.json for a mapped directory
+    nlohmann::json directory_config;  // a drafter's config.json as published: its directory's, or a .flyx file's
     std::string arch;
     std::vector<std::string> names;  // the tensors' names (their views point here)
     std::vector<flyx_tensor_view> tensors;
@@ -91,7 +91,8 @@ class ModelFile {
   const Contents& companion(int i) const { return companions_.at(size_t(i))->c; }
   // What the reader read of this file (flyx pack writes it out again).
   const Contents& contents() const { return c_; }
-  // The companions the file itself holds (a .flyx file packed from a GGUF, its "bundled" files): the first ones.
+  // The companions the file itself holds (a .flyx file's "bundled" files: a packed GGUF's, a converted model's
+  // drafter): the first ones.
   int bundled() const { return bundled_; }
 
  private:
@@ -166,9 +167,9 @@ PackedPeek packed_peek(const std::string& path, const PathAllowFn& allow_path = 
 // it: "dflash2", "dflash", "dspark", "dspine", "eagle4", or "mtp" for an architecture's own (Gemma 4's assistant);
 // "" for none.
 std::string drafter_kind_of(const std::vector<std::string>& architectures);
-// The drafter a drafter directory (its config.json, as drafter_kind_of names it) or a .flyx file (its header's
-// "draft") holds, read without mapping it: "dflash2", "dflash", "dspark", "dspine", "eagle4", "mtp"; "" when it holds
-// none (a GGUF drafter's kind is its header's: gguf_peek).
+// The drafter a drafter directory (its config.json, as drafter_kind_of names it) or a .flyx file (the config.json it
+// keeps, or its header's "draft") holds, read without mapping it: "dflash2", "dflash", "dspark", "dspine", "eagle4",
+// "mtp"; "" when it holds none (a GGUF drafter's kind is its header's: gguf_peek).
 std::string drafter_source_kind(const std::string& path, const PathAllowFn& allow_path = {});
 // Whether a path holds a drafter alone, no model: a drafter's directory, or a .flyx file whose header says "kind":
 // "drafter" (python/convert --draft alone).  What ModelFile::open refuses to open as a model, read without mapping it:

@@ -453,37 +453,6 @@ inline uint64_t moe_q8_stage_bytes(uint64_t elems) {
 
 inline uint64_t moe_bf16_stage_bytes(uint64_t elems) { return elems * sizeof(uint16_t); }
 
-// MoE input stage bytes for a single MoE leaf.
-inline uint64_t moe_stage_bytes(int rows, int hidden, int top_k, int inter, bool prefill,
-                                flyx_dtype expert_dtype = FLYX_DT_GGML_Q8_0, bool force_q8_mmq = false) {
-  if (rows <= 0 || hidden <= 0 || top_k <= 0 || inter <= 0) return 0;
-  const uint64_t r = uint64_t(rows), h = uint64_t(hidden), tk = uint64_t(top_k), i = uint64_t(inter);
-  const uint64_t max_row_elems = std::max(h, tk * i);
-  if (!prefill || rows <= FLYX_MAX_ROWS) {
-    const uint64_t elems = r * max_row_elems;
-    return std::max(moe_bf16_stage_bytes(elems), moe_q8_stage_bytes(elems));
-  }
-  const bool is_nvfp4 = (expert_dtype == FLYX_DT_NVFP4 || expert_dtype == FLYX_DT_GGML_NVFP4);
-  if (is_nvfp4 && !force_q8_mmq) {
-    const uint64_t chunk = uint64_t(std::min(rows, kMoeDefaultChunkRows));
-    const uint64_t chunk_elems = chunk * max_row_elems;
-    const uint64_t a4 = std::max(moe_a4_stage_bytes(rows, hidden), moe_a4_stage_bytes(rows * top_k, inter));
-    return std::max({moe_bf16_stage_bytes(chunk_elems), moe_q8_stage_bytes(chunk_elems), a4});
-  }
-  const uint64_t pass_elems = r * max_row_elems;
-  const uint64_t chunk_bf16 = uint64_t(std::min(rows, kMoeDefaultChunkRows)) * max_row_elems;
-  return std::max(moe_bf16_stage_bytes(chunk_bf16), moe_q8_stage_bytes(pass_elems));
-}
-
-// MoE pairs + compacted tasks + task class counts (each 256-byte aligned).
-inline uint64_t moe_pairs_and_tasks_bytes(int rows, int top_k) {
-  if (rows <= 0 || top_k <= 0) return 0;
-  const uint64_t pairs = uint64_t(rows) * uint64_t(top_k);
-  return align_up(pairs * sizeof(int32_t), kBufferAlignBytes) +
-         align_up(pairs * kMoeTaskBytes, kBufferAlignBytes) +
-         align_up(uint64_t(kMoeTaskClasses) * sizeof(int32_t), kBufferAlignBytes);
-}
-
 // Upper bound for compacted MoE tasks over `pairs` (row, expert) pairs and `n_experts` on any GPU.
 inline uint64_t moe_task_room_bound(int pairs, int n_experts) {
   if (pairs <= 0) return 0;
@@ -493,28 +462,37 @@ inline uint64_t moe_task_room_bound(int pairs, int n_experts) {
   return uint64_t(std::max(pairs, tasks_of_32 + tasks_of_128));
 }
 
+// The (row, expert) pairs of `rows` rows, their compacted tasks and the tasks' class counts, each 256-byte aligned.
+inline uint64_t moe_pairs_and_tasks_bytes(int rows, int top_k, int n_experts) {
+  if (rows <= 0 || top_k <= 0) return 0;
+  const uint64_t pairs = uint64_t(rows) * uint64_t(top_k);
+  return align_up(pairs * sizeof(int32_t), kBufferAlignBytes) +
+         align_up(moe_task_room_bound(int(pairs), n_experts) * kMoeTaskBytes, kBufferAlignBytes) +
+         align_up(uint64_t(kMoeTaskClasses) * sizeof(int32_t), kBufferAlignBytes);
+}
+
 // Expert formats of a model's routed MoE blocks that size their input stage.
 struct MoeStageFormats {
   bool mxfp4_only = false;   // every MoE block's experts are MXFP4 pass experts
   bool nvfp4 = false;        // NVFP4 experts in some block: 256-row chunks + FP4 pass input planes
+  bool q8_blocks = false;    // GGML block experts in some block: a pass's 8-bit rows, beside NVFP4 ones too
   bool bf16_inputs = false;  // MXFP4 experts taking bf16 inputs (FLYX_ACT_BF16)
   bool pass_view = false;    // some block stages a whole chunk in bf16 (MXFP4 or bf16 experts)
 };
 
-// MoE input stage bytes for the generic workspace of `rows` rows.
-inline uint64_t generic_moe_stage_bytes(int rows, int hidden, int top_k, int inter, const MoeStageFormats& f) {
+// MoE input stage bytes of `rows` rows: the most any of the model's expert kernels stages at once.  GGML blocks' and
+// MXFP4 experts' 8-bit rows are the whole pass's; NVFP4 experts take a pass as FP4 planes beside chunks of 256 rows,
+// and where a GPU stages them wider the backend names it itself (flyx_backend_api::prefill_workspace_minimum).
+inline uint64_t moe_stage_bytes(int rows, int hidden, int top_k, int inter, const MoeStageFormats& f) {
   if (rows <= 0 || hidden <= 0 || top_k <= 0 || inter <= 0) return 0;
   const uint64_t r = uint64_t(rows);
   const uint64_t row_elems = std::max(uint64_t(hidden), uint64_t(top_k) * uint64_t(inter));
-  const uint64_t chunk = f.nvfp4 ? std::min<uint64_t>(r, kMoeDefaultChunkRows) : r;
-  const uint64_t wide = f.pass_view ? chunk : std::min<uint64_t>(chunk, kMoeDefaultChunkRows);
-  uint64_t elems = wide * row_elems;
-  uint64_t a4 = 0;
-  if (f.nvfp4 && rows > FLYX_MAX_ROWS) {
-    a4 = std::max(moe_a4_stage_bytes(rows, hidden), moe_a4_stage_bytes(rows * top_k, inter));
-    elems = std::max(elems, r * row_elems);
-  }
-  const uint64_t q8_elems = std::max(elems, r * row_elems);
+  const uint64_t chunk = std::min<uint64_t>(r, kMoeDefaultChunkRows);
+  const uint64_t elems = (f.pass_view && !f.nvfp4 ? r : chunk) * row_elems;
+  const uint64_t q8_elems = f.nvfp4 && !f.q8_blocks ? elems : r * row_elems;
+  const uint64_t a4 = f.nvfp4 && rows > FLYX_MAX_ROWS
+                          ? std::max(moe_a4_stage_bytes(rows, hidden), moe_a4_stage_bytes(rows * top_k, inter))
+                          : 0;
   const bool bf16_view = !f.mxfp4_only || f.nvfp4 || f.bf16_inputs;
   return std::max({bf16_view ? moe_bf16_stage_bytes(elems) : 0, moe_q8_stage_bytes(q8_elems), a4});
 }
@@ -605,11 +583,8 @@ inline uint64_t generic_moe_exec_bytes(int rows, const GenericWorkspaceDims& d) 
   const uint64_t pairs = uint64_t(rows) * uint64_t(d.moe_topk), inter = uint64_t(d.moe_inter);
   const auto a = [](uint64_t bytes) { return align_up(bytes, kBufferAlignBytes); };
   return a(pairs * std::max(2 * inter, uint64_t(d.hidden)) * sizeof(float)) +
-         a(pairs * inter * sizeof(float)) +
-         a(pairs * sizeof(int32_t)) +
-         a(moe_task_room_bound(int(pairs), d.moe_experts) * kMoeTaskBytes) +
-         a(uint64_t(kMoeTaskClasses) * sizeof(int32_t)) +
-         a(generic_moe_stage_bytes(rows, d.hidden, d.moe_topk, d.moe_inter, d.moe_stage));
+         a(pairs * inter * sizeof(float)) + moe_pairs_and_tasks_bytes(rows, d.moe_topk, d.moe_experts) +
+         a(moe_stage_bytes(rows, d.hidden, d.moe_topk, d.moe_inter, d.moe_stage));
 }
 
 inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWorkspaceDims& d, bool prefill) {

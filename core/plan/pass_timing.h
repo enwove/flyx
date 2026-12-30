@@ -146,8 +146,8 @@ struct PassTiming {
   uint64_t hosted_read_bytes_total = 0;
   double hosted_read_total_ms = 0.0;
   std::vector<StepTiming> steps;
-  // Set by the solver's candidate scoring when ResidencySolverInput::price_move_in holds (never by price_walk_pass):
-  // then total_ms = ttft_ms + move_in.ms, so every comparison sees the move from the bound layout exactly once.
+  // Set from the quote over the work's passes (never by price_walk_pass), whose total_ms holds the move from the bound
+  // layout exactly once.
   MoveInCost move_in;
 };
 

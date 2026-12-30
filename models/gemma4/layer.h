@@ -25,21 +25,6 @@ struct Layer {
   int kv_source = -1;  // a layer reading another's K/V: that layer (E2B, E4B)
 };
 
-// A per-layer key: one value for every layer, or an array of `layers` integers.  `what` names the file in messages.
-inline std::vector<int> per_layer(const GgufMeta& m, const std::string& key, int layers, const std::string& what) {
-  const auto& v = m.at(key);
-  if (v.is_number_integer()) return std::vector<int>(size_t(layers), m.count(key));
-  if (!v.is_array() || v.size() != size_t(layers))
-    throw std::runtime_error(what + " GGUF " + key + ": not one value or one per layer");
-  std::vector<int> out;
-  for (const auto& e : v) {
-    if (!e.is_number_integer() || e.get<int64_t>() < 1 || e.get<int64_t>() > kMaxWidth)
-      throw std::runtime_error(what + " GGUF " + key + ": a value out of range");
-    out.push_back(e.get<int>());
-  }
-  return out;
-}
-
 // The global layers' rotary dims from rope_freqs.weight: llama.cpp's factors over the head's pairs, 1 for each of the
 // first that turn and 1e30 (a frequency of nothing) for the rest.
 inline int proportional_rot_dim(const flyx_tensor_view* rope_freqs, int head_dim, const std::string& what) {
@@ -75,7 +60,7 @@ inline std::vector<Layer> gguf_layers(const GgufMeta& m, int layers, const flyx_
   const auto& pattern = m.at("attention.sliding_window_pattern");
   if (!pattern.is_array() || pattern.size() != size_t(layers))
     throw std::runtime_error(what + " GGUF attention.sliding_window_pattern: not one flag per layer");
-  const std::vector<int> n_kv = per_layer(m, "attention.head_count_kv", layers, what);
+  const std::vector<int> n_kv = m.counts("attention.head_count_kv", layers, 1, kMaxWidth);
   std::vector<Layer> out;
   for (int i = 0; i < layers; ++i) {
     if (!pattern[size_t(i)].is_boolean())

@@ -4,14 +4,11 @@
 #include <algorithm>
 #include <exception>
 #include <optional>
-#include <span>
 #include <string>
 #include <utility>
 
-#include "core/plan/host_tier_allocator.h"
 #include "core/plan/manifest_objects.h"
 #include "core/plan/tier_demotion.h"
-#include "core/plan/transfer_lanes.h"
 
 namespace flyx::plan {
 namespace {
@@ -22,7 +19,7 @@ using interfaces::ResourceObject;
 
 bool is_state(ObjectKind kind) { return kind == ObjectKind::kv_exact || kind == ObjectKind::recurrent_state; }
 
-// Every per-object mask of the input is empty or holds one entry an object (ShapeSearch refuses any other).
+// Every optional per-object mask of the input is empty or holds one entry an object (ShapeSearch refuses any other).
 bool flagged(const std::vector<uint8_t>& mask, size_t id) { return !mask.empty() && mask[id] != 0; }
 
 class Candidate {
@@ -39,9 +36,9 @@ class Candidate {
 
   EvaluatedPlan evaluate(FixedTiers fixed_tiers) {
     place();
-    EvaluatedPlan out = input_.fixed_host_pageable.empty() ? with_solved_tiers() : with_fixed_tiers(fixed_tiers);
+    EvaluatedPlan out = with_fixed_tiers(fixed_tiers);
     // A repair the budget cut short must not let the caller read the complete plan before it as the whole evaluation.
-    if (pricer_.budget && pricer_.budget->exhausted) out.budget_truncated = true;
+    if (pricer_.budget.exhausted) out.budget_truncated = true;
     return out;
   }
 
@@ -58,15 +55,13 @@ class Candidate {
     if (!input_.moves_off_device_in_other_phase.empty()) {
       plan_.moves_off_device_in_other_phase = input_.moves_off_device_in_other_phase;
     }
-    place_permanent();
     place_decode_states();
     for (const int id : weights_) {
       if (choice_.resident[size_t(id)]) place_resident_weight(size_t(id));
       else place_streamed_weight(size_t(id));
     }
     // A weight no step of the pass reads (a drafter part a prompt never touches) stays off the device in its host
-    // copy: a tier candidate like any streamed weight, with nothing to gain from pinned memory and no ring to stage
-    // it, so a tight pinned budget moves it to pageable memory first.
+    // copy, which a tight pinned budget may demote like any streamed weight's.
     for (const ResourceObject& o : m_.objects) {
       const size_t id = size_t(o.id);
       if (is_weight_object_kind(o.kind) && o.bytes > 0 && uses_[id].visits.empty() &&
@@ -79,16 +74,6 @@ class Candidate {
   void keep_only_on_device(WalkPlan* plan, size_t id) const {
     plan->keep[id] = Keep::resident;
     plan->ownership[id] = OwnershipPolicy::single_copy;
-  }
-
-  // What the session keeps on the device for good has no host copy to go back to.
-  void place_permanent() {
-    if (input_.must_be_resident.empty()) return;
-    for (size_t id = 0; id < m_.objects.size(); ++id) {
-      if (!input_.must_be_resident[id]) continue;
-      keep_only_on_device(&plan_, id);
-      if (!plan_.moves_off_device_in_other_phase.empty()) plan_.moves_off_device_in_other_phase[id] = 0;
-    }
   }
 
   // The K/V and recurrent state decode keeps on the device stay there for the pass too where the bytes they commit
@@ -136,10 +121,7 @@ class Candidate {
   // step 0.
   bool reads_embedding_in_place(size_t id) const {
     const ResourceObject& o = m_.objects[id];
-    if (o.kind != ObjectKind::embed_weights || input_.fixed_host_pageable.empty() ||
-        input_.fixed_host_pageable[id] != 0) {
-      return false;
-    }
+    if (o.kind != ObjectKind::embed_weights || input_.fixed_host_pageable[id] != 0) return false;
     const uint64_t rows = index_.in_place_bytes(id);
     const double h2d = input_.speeds.pcie_h2d_bytes_per_ms;
     const double mapped = input_.speeds.pcie_mapped_bytes_per_ms > 0 ? input_.speeds.pcie_mapped_bytes_per_ms : h2d;
@@ -153,18 +135,14 @@ class Candidate {
   EvaluatedPlan price(const WalkPlan& plan) const {
     EvaluatedPlan ev;
     ev.plan = plan;
-    if (pricer_.budget && !pricer_.budget->take()) {
+    if (!pricer_.budget.take()) {
       ev.budget_truncated = true;
       return ev;
     }
     ev.walk = walk(index_, plan, pricer_.options);
-    if (ev.walk.valid && pricer_.source_timing) ev.timing = time_walk(plan, ev.walk);
-    if (pricer_.pricing) {
-      if (ev.walk.valid) quote_passes(&ev);
-      return ev;
-    }
-    ev.feasible = ev.walk.valid && ev.timing.valid && check_hand_plan_fit(ev.walk, m_, input_.budgets, nullptr);
-    ev.measure = measure_walk(ev.walk, ev.timing, input_.budgets);
+    if (!ev.walk.valid) return ev;
+    if (pricer_.source_timing) ev.timing = time_walk(plan, ev.walk);
+    quote_passes(&ev);
     return ev;
   }
 
@@ -174,18 +152,8 @@ class Candidate {
     decode.decode_held_peak_bytes = input_.decode_held_peak_bytes;
     decode.held_granule_bytes = pricer_.options.held_granule_bytes;
     decode.pack_resident_weights_in_pool = pricer_.options.pack_resident_weights_in_pool;
-    PassTiming t = price_walk_pass(m_, plan, walked, input_.speeds,
-                                   input_.decode_resident_in_other_phase.empty() ? nullptr : &decode);
-    // The move from the bound layout, before anything compares the candidate.  A pricing quotes its own.
-    if (t.valid && input_.price_move_in && !pricer_.pricing) {
-      t.move_in = count_move_in(m_, plan, input_.move_in_source, input_.must_be_resident, input_.move_in_outside,
-                                move_in_granule_bytes(input_.speeds.vmm, input_.held_granule_bytes),
-                                input_.pack_resident_weights_in_pool);
-      t.move_in.stage_ring_alloc_bytes = walk_stage_ring_alloc_bytes(walked);
-      t.move_in.ms = price_move_in_ms(t.move_in, input_.speeds);
-      t.total_ms += t.move_in.ms;
-    }
-    return t;
+    return price_walk_pass(m_, plan, walked, input_.speeds,
+                           input_.decode_resident_in_other_phase.empty() ? nullptr : &decode);
   }
 
   // Every pass of the work, before anything compares the candidate.  A one-pass split whose manifest is this one
@@ -199,7 +167,7 @@ class Candidate {
     source.shape = input_.shape;
     PrefillQuote quote;
     try {
-      quote = pricer_.pricing->quote(source, &ev->walk, &pricer_.options, pricer_.budget);
+      quote = pricer_.pricing.quote(source, &ev->walk, &pricer_.options, &pricer_.budget);
     } catch (const std::exception& e) {
       quote = PrefillQuote{};
       quote.fail_kind = ResidencyFailKind::other;
@@ -207,12 +175,12 @@ class Candidate {
     }
     if (quote.budget_exhausted) ev->budget_truncated = true;
     quote.first = PrefillFirstPass{};
-    ev->measure = measure_quote(quote, *pricer_.pricing);
+    ev->measure = measure_quote(quote, pricer_.pricing);
     ev->feasible = quote.feasible;
     ev->quote = std::make_shared<const PrefillQuote>(std::move(quote));
   }
 
-  // ---- Host tiers the runtime has already allocated ----
+  // ---- The host tiers the runtime has allocated ----
 
   // Those tiers as they are, in one walk.  Where the host budgets refuse them, the repairs below in turn, cheapest for
   // the pass first, each from the last plan that came closer.
@@ -231,7 +199,7 @@ class Candidate {
     if (streams_state()) {
       // To pageable memory first: no pinned bytes, and no fixed address in the pool decode shares.  The repairs after
       // it start from the plan without it.
-      if (std::optional<WalkPlan> spilled = spill_streamed_kv(1)) {
+      if (std::optional<WalkPlan> spilled = spill_streamed_kv()) {
         EvaluatedPlan ev = price(*spilled);
         if (ev.feasible || needs_less_pinned(ev, best)) best = std::move(ev);
         if (best.feasible) return best;
@@ -317,9 +285,9 @@ class Candidate {
     return bytes <= pricer_.kv_limit;
   }
 
-  // The plan with its streamed K/V's host copies in pageable memory, `stage_ahead` deep where it staged nothing yet;
+  // The plan with its streamed K/V's host copies in pageable memory, one step deep where it staged nothing yet;
   // nullopt when none was pinned.
-  std::optional<WalkPlan> spill_streamed_kv(int stage_ahead) const {
+  std::optional<WalkPlan> spill_streamed_kv() const {
     WalkPlan spilled = plan_;
     bool changed = false;
     for (const ResourceObject& o : m_.objects) {
@@ -329,7 +297,7 @@ class Candidate {
       changed = true;
     }
     if (!changed) return std::nullopt;
-    if (spilled.stage_ahead <= 0) spilled.stage_ahead = stage_ahead;
+    if (spilled.stage_ahead <= 0) spilled.stage_ahead = 1;
     return spilled;
   }
 
@@ -370,146 +338,8 @@ class Candidate {
 
   void demote(WalkPlan* plan, size_t id) const {
     plan->host_pageable[id] = 1;
-    if (input_.emit_hand_plan_json) return;  // a plan file states no per-object tier
     if (plan->host_tier.empty()) plan->host_tier.assign(m_.objects.size(), int8_t(FLYX_RES_HOST_UNSPECIFIED));
     plan->host_tier[id] = int8_t(FLYX_RES_HOST_PAGEABLE);
-  }
-
-  // ---- Host tiers still to choose ----
-
-  // Every streamed weight pinned where that fits (no staging time, no ring); else the split HostTierAllocator makes.
-  EvaluatedPlan with_solved_tiers() {
-    EvaluatedPlan pinned = price(plan_);
-    if (!pinned.measure.walked) return pinned;
-    if (!pinned.measure.pinned_fits) {
-      // Streamed K/V leaves pinned memory before any weight does.
-      if (std::optional<WalkPlan> spilled = spill_streamed_kv(std::max(choice_.pull_ahead, 1))) {
-        EvaluatedPlan ev = price(*spilled);
-        if (needs_less_pinned(ev, pinned)) {
-          plan_ = std::move(*spilled);
-          pinned = std::move(ev);
-        }
-      }
-    }
-    if (pinned.measure.pinned_fits || streamed_.empty()) {
-      if (pinned.measure.pageable_bytes == 0) pinned.plan.stage_ahead = 0;  // nothing staged
-      return pinned;
-    }
-    if (std::all_of(streamed_.begin(), streamed_.end(),
-                    [&](int id) { return flagged(input_.pinned_in_other_phase, size_t(id)); })) {
-      return pinned;
-    }
-
-    const PrefillTierRequest request = tier_request(pinned);
-    const PrefillTierResult tiers = HostTierAllocator::solve_prefill(request);
-    if (tiers.feasible) {
-      EvaluatedPlan split = with_tiers(request, tiers);
-      if (split.measure.walked && split.measure.pinned_fits) return split;
-    }
-    // Every weight that may be pageable is: the caller sees the exact shortfall.
-    WalkPlan all_pageable = plan_;
-    for (const int id : tiers.priority_order) all_pageable.host_pageable[size_t(id)] = 1;
-    return price(all_pageable);
-  }
-
-  PrefillTierRequest tier_request(const EvaluatedPlan& pinned) const {
-    // What a pinned home saves a staged byte: its time on the stage lane, as price_walk_pass counts it.
-    const PrefillStepSpeeds& speeds = input_.speeds;
-    const double stage_rate =
-        speeds.stage_bytes_per_ms > 0.0 ? speeds.stage_bytes_per_ms : std::max(speeds.pcie_h2d_bytes_per_ms, 1.0);
-    const double saved_ms_per_byte = staged_byte_ms(stage_rate, host_ddr_cap(speeds.host_ddr_bytes_per_ms));
-    // A use below pull + stage is staged before the pass.  64-bit: a depth may be as deep as INT_MAX.
-    const int64_t before_pass =
-        int64_t(choice_.pull_ahead) + (choice_.stage_ahead > 0 ? choice_.stage_ahead : choice_.pull_ahead);
-
-    PrefillTierRequest r;
-    r.num_objects = m_.objects.size();
-    r.pull_ahead = choice_.pull_ahead;
-    r.granule_bytes = input_.held_granule_bytes;
-    r.candidates.reserve(streamed_.size());
-    uint64_t streamed_bytes = 0;
-    for (const int id : streamed_) {
-      const std::span<const int> pulls = uses_[size_t(id)].pulls;
-      HostTierCandidate c;
-      c.id = c.tie_key = id;
-      c.logical_bytes = m_.objects[size_t(id)].bytes;
-      c.aligned_granule_bytes = HostTierAllocator::round_up_granule(c.logical_bytes, r.granule_bytes);
-      c.access_bytes_per_pass = c.logical_bytes * uint64_t(pulls.size());
-      c.pinned_benefit_ms = double(c.access_bytes_per_pass) * saved_ms_per_byte;
-      c.must_be_pinned = flagged(input_.pinned_in_other_phase, size_t(id));
-      c.staged = !pulls.empty();
-      c.first_use_step = c.staged ? pulls.front() : UseTimeline::kNever;
-      c.startup_critical = c.staged && int64_t(pulls.front()) < before_pass;
-      r.candidates.push_back(c);
-      streamed_bytes += c.logical_bytes;
-    }
-    set_pinned_room(pinned, streamed_bytes, &r);
-    return r;
-  }
-
-  // The pinned budget and what the all-pinned plan holds in it besides its streamed weights: the one walk's, or with a
-  // pricing the pass's with the least room left (compared as sums, which never go below zero).
-  void set_pinned_room(const EvaluatedPlan& pinned, uint64_t streamed_bytes, PrefillTierRequest* r) const {
-    const auto besides = [&](uint64_t peak) { return peak >= streamed_bytes ? peak - streamed_bytes : 0; };
-    r->pinned_budget = input_.budgets.pinned_cap();
-    r->base_pinned_bytes = besides(pinned.measure.pinned_peak_bytes);
-    if (!pricer_.pricing || !pinned.quote) return;
-    const std::vector<PrefillPassPrice>& passes = pinned.quote->passes;
-    bool bound = false;
-    for (size_t k = 0; k < passes.size() && int(k) < pricer_.pricing->passes(); ++k) {
-      const PinnedCap budget = pricer_.pricing->budgets(int(k)).pinned_cap();
-      if (!budget.capped()) continue;
-      const uint64_t base = besides(passes[k].pinned_peak_bytes);
-      if (bound && budget.bytes() + r->base_pinned_bytes >= r->pinned_budget.bytes() + base) continue;
-      r->pinned_budget = budget;
-      r->base_pinned_bytes = base;
-      bound = true;
-    }
-  }
-
-  // The allocator's split of the streamed weights, whose room was measured with the K/V spilled before it in pageable
-  // memory: it stays there.  The split itself states every other object as pinned.
-  std::vector<uint8_t> beside_spilled_kv(std::vector<uint8_t> weights) const {
-    for (const ResourceObject& o : m_.objects) {
-      const size_t id = size_t(o.id);
-      if (o.kind == ObjectKind::kv_exact) weights[id] = plan_.host_pageable[id];
-    }
-    return weights;
-  }
-
-  // The plan under the allocator's split.  The walked ring can exceed the allocator's lower bound for it where steps
-  // carry several pieces: the split is made once more with the ring as measured, and what is still over is closed by
-  // demoting from the lowest priority up, no weight twice.
-  EvaluatedPlan with_tiers(const PrefillTierRequest& request, const PrefillTierResult& tiers) const {
-    const auto over = [](const EvaluatedPlan& ev) { return ev.measure.walked && !ev.measure.pinned_fits; };
-    WalkPlan split = plan_;
-    split.host_pageable = beside_spilled_kv(tiers.is_pageable);
-    EvaluatedPlan ev = price(split);
-    if (over(ev)) {
-      PrefillTierRequest again = request;
-      again.exact_ring_bytes_override = ev.measure.stage_ring_bytes;
-      again.locked_max_pageable_piece = tiers.chosen_max_pageable_piece;
-      PrefillTierResult repacked = HostTierAllocator::solve_prefill(again);
-      if (repacked.feasible) {
-        split.host_pageable = beside_spilled_kv(std::move(repacked.is_pageable));
-        ev = price(split);
-      }
-    }
-    auto next = tiers.priority_order.rbegin();
-    while (over(ev)) {
-      uint64_t freed = 0;
-      while (next != tiers.priority_order.rend() && freed < ev.measure.pinned_deficit_bytes) {
-        const size_t id = size_t(*next++);
-        const uint64_t bytes = m_.objects[id].bytes;
-        const bool widens_ring = !uses_[id].pulls.empty() && bytes > tiers.chosen_max_pageable_piece;
-        if (split.host_pageable[id] || widens_ring) continue;
-        split.host_pageable[id] = 1;
-        freed += bytes;
-      }
-      if (freed == 0) break;
-      ev = price(split);
-    }
-    return ev;
   }
 
   const WalkIndex& index_;
@@ -520,7 +350,7 @@ class Candidate {
   const ResidencySolverInput& input_;
   const CandidatePricer& pricer_;
   WalkPlan plan_;              // what the next repair starts from
-  std::vector<int> streamed_;  // the weights with a host copy whose tier is a choice
+  std::vector<int> streamed_;  // the weights whose host copy may be demoted
 };
 
 }  // namespace

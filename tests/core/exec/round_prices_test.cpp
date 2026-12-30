@@ -60,6 +60,10 @@ void check_finish() {
   timed.finish(p, /*strict=*/false);
   check(timed.ms[2] == 12.0 && timed.ms[3] == 11.0 && timed.lookup_ms[1] == 11.0, "timed prices stay as timed");
   check(timed.round_costs.cost(3, 64) >= timed.round_costs.cost(2, 64), "the learned costs keep the tree over its chain");
+  for (int k = 0; k < 50; ++k) timed.round_costs.observe(0, 64, 20.0);
+  check(timed.round_costs.cost(1, 64) > timed.round_costs.cost(0, 64) &&
+            timed.round_costs.cost(4, 64) > timed.round_costs.cost(0, 64),
+        "  and each drafter's narrowest chain over plain decoding, once that is read dearer than priced");
 
   r.clear();
   check(!r.complete(p) && r.first_timed_ms() == 0.0, "cleared: no round has a price");

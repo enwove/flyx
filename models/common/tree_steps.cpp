@@ -202,15 +202,7 @@ class StepWriter {
       use_embed_table(st, d.context_embed_read, ctx.rows);  // an MTP context gathers its rows' tokens
       for (const DrafterKv& c : d.caches) use_drafter_kv(st, c, ctx.pos_begin, ctx.pos_end);
       for (const int t : chunk_.taps) use_tap(st, t, slice, Access::read);
-      const ModuleNode& node = *in_.drafter;
-      if (in_.hooks.drafter_context_workspace_ops) {
-        st.workspace_ops = in_.hooks.drafter_context_workspace_ops(in_.tree, node, ctx.rows);
-      } else if (node.scratch_fn) {
-        st.workspace_ops = node.scratch_fn(ctx.rows, in_.prefill);
-      } else {
-        st.workspace_ops = drafter_context_workspace_ops(
-            in_.tree, node, ctx.rows, std::max(node.dims.hidden, in_.tree.dims.hidden), in_.tree.dims.hc);
-      }
+      if (in_.drafter->scratch_fn) st.workspace_ops = in_.drafter->scratch_fn(ctx.rows, in_.prefill);
       m_.steps.push_back(std::move(st));
     }
   }
