@@ -25,7 +25,7 @@ void check_begin() {
   const plan::Plans p = two_drafters();
   exec::RoundPrices r;
   r.begin(p, /*block_drafts=*/{7, 0}, /*context=*/64);
-  check(r.ms.size() == 5 && r.timed.size() == 5 && r.ms_per_token.size() == 5 && r.at == 64 && r.lookup_ms.empty(),
+  check(r.ms.size() == 5 && r.timed.size() == 5 && r.at == 64 && r.lookup_ms.empty(),
         "one stand-in a round, at the context given");
   check(!r.complete(p) && r.first_timed_ms() == 0.0, "nothing priced yet");
   check(r.trunks == std::vector<int>({0, 0, 0, 7, 0}), "the tree's trunk is its drafter's block, a chain has none");

@@ -47,7 +47,7 @@
 #include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/errors.h"
 #include "backends/cuda/kernels/kernels.cuh"
-#include "backends/cuda/variants/attention_rows.h"
+#include "backends/cuda/variants/attention_rows_config.h"
 #include "backends/cuda/runtime/draft_ring.h"
 #include "backends/cuda/runtime/bus_bill.h"
 #include "backends/cuda/runtime/alloc_audit.h"
@@ -66,6 +66,7 @@
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
 #include "flyx/backend_abi.h"
+#include "flyx/kv_storage.h"
 #include "ops/dtype/ref.h"
 
 namespace flyx::cuda {

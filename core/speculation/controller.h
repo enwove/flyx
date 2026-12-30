@@ -137,17 +137,13 @@ class RoundCostModel {
   virtual double cost(size_t round, int context) const = 0;
   // Whether round i's cost has been read from rounds the sessions ran (false: still the load's start, which the
   // controller may probe: SpecController::preview).  A model that learns nothing has nothing to probe.
-  virtual bool learned(size_t round) const {
-    (void)round;
-    return true;
-  }
+  virtual bool learned(size_t round) const = 0;
 };
 
 // Chooses the next round among plain decoding and every drafter's widths
-// by expected tokens per millisecond at the context the round runs at (each
-// round's cost by a RoundCostModel where reset() is given one: measured at load
-// and learned from the rounds read; else measured at load, plus its cost per
-// token of context past where it was measured):
+// by expected tokens per millisecond at the context the round runs at.
+// A RoundCostModel prices the round there when reset() is given one.
+// Otherwise the controller uses the fixed load price.
 //   * plain decoding or a drafted round, by each drafter's per-position
 //     acceptance as a moving average (with one drafter, the whole choice), which starts from what the engine's
 //     sessions' rounds accepted there (SharedTokens), and no lower than a guess that has a new session draft first;
@@ -230,15 +226,14 @@ class SpecController {
   static constexpr int kWiderProbe = 16, kWiderProbeMax = 128;
   static constexpr double kWiderAccept = 0.5, kWiderSeen = 4.0;
 
-  // Round i verifies widths[i] drafts of drafter drafters[i] (-1: none) and costs cost_ms[i] at a context of cost_at
-  // tokens, cost_per_token[i] ms more for every token of context past it (null: none); trunks (null: no trees):
-  // trunks[i] > 0 when round i is a tree whose first trunks[i] drafts are the drafter's chain.  shared: what the
+  // Round i verifies widths[i] drafts of drafter drafters[i] (-1: none) at a load price of cost_ms[i].
+  // trunks[i] > 0 for a tree whose first trunks[i] drafts are the drafter's chain (null: no trees). shared: what the
   // engine's sessions' trees' branches added (null: the controller's own).  costs: what the rounds cost at a context
-  // in their place (null: cost_ms and cost_per_token).  The vectors and the model must outlive the controller.  Starts
+  // in place of cost_ms (null: keep the load prices).  The vectors and the model must outlive the controller.  Starts
   // the acceptance history over.
   void reset(const std::vector<int>* widths, const std::vector<int>* drafters, const std::vector<double>* cost_ms,
-             const std::vector<int>* trunks = nullptr, const std::vector<double>* cost_per_token = nullptr,
-             int cost_at = 0, SharedTokens* shared = nullptr, const RoundCostModel* costs = nullptr);
+             const std::vector<int>* trunks = nullptr, SharedTokens* shared = nullptr,
+             const RoundCostModel* costs = nullptr);
   // The round to launch next at a context of `context` tokens (index into widths), without counting it as launched
   // (commit() does, advancing the idle and probe counters).  max_width: the most drafts a round may verify;
   // allow_trees: false leaves the tree rounds out.
@@ -272,8 +267,6 @@ class SpecController {
   // least (the rates divide by it).
   static constexpr double kLeastMs = 1e-3;
   double cost(size_t round, int context) const;
-  // ... the load's in any case (what the adaptive stoppers' checkpoints are priced at).
-  double load_cost(size_t round, int context) const;
   // Round i is a tree round (such a round runs alone: launch_batch).
   bool is_tree(size_t round) const { return tree(round); }
   double retry_credit_ms() const { return retry_ms_; }  // diagnostic trace
@@ -303,8 +296,6 @@ class SpecController {
   const std::vector<int>* widths_ = nullptr;
   const std::vector<int>* drafters_ = nullptr;
   const std::vector<double>* cost_ = nullptr;
-  const std::vector<double>* per_token_ = nullptr;
-  int cost_at_ = 0;
   const RoundCostModel* costs_ = nullptr;
   const std::vector<int>* trunks_ = nullptr;
   std::vector<double> bonus_sum_, bonus_n_;  // per round (trees): tokens beyond the trunk, counted

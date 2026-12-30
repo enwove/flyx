@@ -11,10 +11,19 @@ namespace flyx::ops {
 // on one; each output gets the bits it gets alone.
 inline void linear(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y) {
   constexpr int kSideBySide = 4;
-  std::vector<double> w(static_cast<size_t>(kSideBySide) * K, 0.0);  // rows n0 .. n0 + 3 of W
+  // cpu_ref already decoded these weights to doubles at load time. A partial group still needs padding.
+  const double* decoded = W->dtype == FLYX_DT_F64 && reinterpret_cast<uintptr_t>(W->data) % alignof(double) == 0
+                              ? static_cast<const double*>(W->data)
+                              : nullptr;
+  std::vector<double> scratch(decoded && N % kSideBySide == 0 ? 0 : size_t(kSideBySide) * K);
   for (int n0 = 0; n0 < N; n0 += kSideBySide) {
     const int m = std::min(kSideBySide, N - n0);
-    for (int j = 0; j < m; ++j) load_run(W, size_t(n0 + j) * K, K, &w[size_t(j) * K]);
+    const double* w = scratch.data();
+    if (decoded && m == kSideBySide) {
+      w = decoded + size_t(n0) * K;
+    } else {
+      for (int j = 0; j < m; ++j) load_run(W, size_t(n0 + j) * K, K, &scratch[size_t(j) * K]);
+    }
     for (int r = 0; r < rows; ++r) {
       const double* xr = x + size_t(r) * K;
       double acc[kSideBySide] = {};

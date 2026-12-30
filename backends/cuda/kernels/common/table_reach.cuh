@@ -6,7 +6,7 @@
 // configuration, so it never launches a trap, whatever the tables say.
 #pragma once
 
-#include "flyx/gemm_tables.inc"
+#include "flyx/arch_tables.inc"
 
 #ifndef FLYX_TUNE_CANDIDATES
 #define FLYX_TUNE_CANDIDATES 1
