@@ -337,7 +337,7 @@ from the last one's decodes in that one's layout until a move pays.
 
 The planner prepares them (`UnifiedPlanner::prepare_decode_layouts`: the others solved at the same context, all priced,
 each with its moves to the others) where the load decides where the weights go and again once they lie there (the
-backend says which dense layers its CPU runs only of weights it holds: `refresh_cold_layer_caps`); decoding starts in
+backend says which dense layers its CPU runs only of weights it holds: `read_backend_facts`); decoding starts in
 the one whose best round gives the most tokens a millisecond by the acceptance a session starts from
 (`plan::start_layout`, the first of equals), and the load keeps the others reachable: every weight any of them leaves
 off the device gets its host copy, pinned where one reads it in place. `--auto` compares its setups by the round the
