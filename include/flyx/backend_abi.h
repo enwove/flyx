@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 155u
+#define FLYX_BACKEND_ABI_VERSION 156u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1887,6 +1887,15 @@ typedef struct {
 #define FLYX_ROUND_GRAPHS_OWN 1u   /* a sequence's own rounds */
 #define FLYX_ROUND_GRAPHS_BATCH 2u /* rounds of several sequences in one launch */
 
+/* A decode cache may start with vacant slots. Only a complete, pinned host mirror retained across the move
+ * can stand in for a slot. A single-copy move or an expert already present on device stays eager.
+ * The caller permits demand fills. The backend reports which slots it actually left vacant. */
+typedef enum {
+  FLYX_EXPERT_EAGER = 0,
+  FLYX_EXPERT_ON_DEMAND = 1,
+  FLYX_EXPERT_VACANT = 2
+} flyx_expert_fill;
+
 /* executable pass publication for enter_prefill and enter_decode. */
 typedef struct {
   uint32_t struct_size;
@@ -1936,6 +1945,7 @@ typedef struct {
    * leaves out as room for the plan's weights: while the plan is bound the backend captures no graph of it, and it
    * destroys those it holds before the plan's weights move in.  enter_prefill: ignored. */
   uint32_t round_graphs;
+  uint8_t* expert_fill;               /* in/out flyx_expert_fill[n_objects] by manifest id, NULL = all eager */
 } flyx_res_pass_plan;
 
 /* separated GPU compute, H2D/D2H copy, and CPU stage telemetry from the last paged pass. */
@@ -1976,8 +1986,8 @@ typedef struct flyx_prefetch_req {
   int32_t n_prev;
 } flyx_prefetch_req;
 
-/* Two experts of one layer that changed places (expert_cache_moves): the resource plan keys (flyx_res_object::key) of
- * the one that left its device bytes (for host memory, or for the other's slot), and of the one that took them. */
+/* A cache slot's old and new assignments (flyx_res_object::key), in exchange order. A vacancy has an assignment
+ * too. Its first fill may leave the assignment unchanged (equal keys). */
 typedef struct flyx_expert_move {
   uint64_t out_key, in_key;
 } flyx_expert_move;

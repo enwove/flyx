@@ -45,6 +45,7 @@ struct ExpertCache {
     uint32_t routed = 0;        // the prompt's routes since the last seeding
     uint32_t used = 0;          // how lately it was routed to, as of the last sync
     double prior = 0.0;
+    bool vacant = false;        // the pool slot is reserved, but its expert is still read from the host
   };
   std::vector<Slot> slots, last_slots;  // the bound plan's, and those of the last one that had any
   ExpertCacheHead seen;         // the counts a sync already added to the totals
@@ -59,7 +60,7 @@ struct ExpertCacheState {
   std::vector<ExpertCache> caches;
   int live_layers = 0;
   bool told = false;            // verbose: the first plan with a live layer
-  size_t live_slots = 0, slot_bytes = 0;
+  size_t live_slots = 0, slot_bytes = 0, deferred_bytes = 0;
 
   // One stream after the other: rounds and passes of several sequences run on streams of their own (a batched round on
   // the batch's), and each may move the experts the next one reads (ExpertCacheTurn).
@@ -84,7 +85,7 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st);
 // expert off the device is read in place from pinned memory by the GPU.
 bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
                              const std::vector<const uint8_t*>& bases, const std::vector<uint8_t>& resident,
-                             bool cold);
+                             bool cold, const std::vector<uint8_t*>& demand);
 // Whether the bound plan runs layer `li` with the cache: its tables alone say where an expert is.
 bool expert_cache_live(const PagedWeightsState& st, size_t li);
 // The live layer's CPU mask, if its misses can split.

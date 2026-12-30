@@ -35,10 +35,10 @@ void ensure_runtime(flyx_bmodel* m);
 // their fixed VAs at sequence creation (bind_kv.h paged_kv_planes / paged_recurrent_win); this hook
 // fills a decode plan's resident pins from the host write-backs, binds weight planes, and prepares row bindings.
 inline void bind_active_class_objects(flyx_bmodel* m, const flyx_cold_split* cold_splits = nullptr,
-                                      uint32_t n_cold_splits = 0) {
+                                      uint32_t n_cold_splits = 0, const flyx_res_pass_plan* pass = nullptr) {
   bool kv_copies_pending = false;
   bind_paged_kv(m, &kv_copies_pending);
-  bind_paged_weights(m, cold_splits, n_cold_splits);
+  bind_paged_weights(m, cold_splits, n_cold_splits, pass);
   if (kv_copies_pending) m->paged->lanes().sync(FenceStream::kH2DCritical);
 }
 

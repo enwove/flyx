@@ -26,6 +26,7 @@ struct WeightPublish {
   const bool has_steps;
 
   std::vector<uint8_t> pulled;  // by table id: a step of the plan pulls the object
+  std::vector<uint8_t*> demand;  // by table id: a cache slot the planner lets the router fill (expert_fill)
   bool any_copy = false;        // a copy was queued on the critical lane
   bool pointers_changed = false;  // what a captured graph may hold: an address, or a mode the blocks run in
   bool hosts_changed = false;     // the host copies the CPU's workers read

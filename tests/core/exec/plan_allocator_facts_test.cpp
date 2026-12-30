@@ -162,6 +162,7 @@ struct MockBackend {
   uint32_t round_graphs = 0;                     // the last plan's (flyx_res_pass_plan::round_graphs)
   uint64_t held_peak = 0;                        // the last plan's held_peak_bytes
   std::unordered_map<uint64_t, uint8_t> live_host_tiers;  // optional ABI 120 post-publish live host tier per key
+  KeySet on_demand, leave_vacant;  // slots offered by the last publish, and those the mock may leave empty
   std::unordered_set<uint64_t> bound_resident_weights;  // what the last non-seed plan actually bound
   std::unordered_map<uint64_t, BoundObject> bound;      // the last plan's objects by key
 };
@@ -218,8 +219,17 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
     }
   }
   mock->bound_resident_weights.clear();
+  mock->on_demand.clear();
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
     const flyx_res_object& o = plan->objects[i];
+    if (plan->expert_fill && plan->expert_fill[i] != FLYX_EXPERT_EAGER) {
+      CHECK(plan->expert_fill[i] == FLYX_EXPERT_ON_DEMAND);
+      mock->on_demand.insert(o.key);
+      if (mock->leave_vacant.count(o.key)) {
+        plan->expert_fill[i] = FLYX_EXPERT_VACANT;
+        continue;
+      }
+    }
     if (o.resident && (kWeightBits & (1u << uint32_t(o.kind))) != 0) mock->bound_resident_weights.insert(o.key);
   }
   if (mock->write_mask && plan->out_active_classes_mask) *plan->out_active_classes_mask = mock->mask_to_write;
@@ -1953,6 +1963,101 @@ void test_exchange_residents_transposition() {
   CHECK(f.mock.bound.at(e1).pool_offset == at0 && f.mock.bound.at(e0).pool_offset == at1);
 }
 
+// A vacant slot keeps its name and pool bytes for the next solve. Only a fill makes it a physical resident.
+void test_vacant_expert_slots() {
+  Fixture f;
+  const Ids ids = tiny_ids();
+  const uint64_t e0 = key_at(ids.exp[0]), e1 = key_at(ids.exp[1]), e2 = key_at(ids.exp[2]);
+  constexpr uint64_t bytes = 8 * kMiB;
+  UnifiedPlan d = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0xE4);
+  d.expert_cache_layers = {0};
+  d.demand_fill_keys = {e0, e1};
+  const UnifiedPlan pf = make_plan(0, 512, {}, /*kv_resident=*/false, 0xE5);
+  AllocateRequest decode = f.req(&d);
+  decode.expert_cache = true;
+  f.mock.leave_vacant = {e0};
+  auto eager = [&](const AllocateRequest& req) {
+    CHECK(f.alloc.prepare(req).ok && f.mock.on_demand.empty());
+    CHECK(f.alloc.active_weights() && f.alloc.active_weights()->resident.count(e0));
+  };
+  eager(decode);  // cold publish
+  AllocateRequest other = decode;
+  other.work.session_id = 9;
+  eager(other);  // a new session joining decode
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  eager(f.req(&d));  // cache disabled
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  d.demand_fill_keys.clear();  // the solve kept the layer warm
+  eager(decode);
+  d.demand_fill_keys = {e0, e1};
+
+  UnifiedPlan single = make_plan(1, 1, {0}, true, 0xE6, /*weights_resident=*/true, /*single_copy_expert=*/0);
+  single.expert_cache_layers = {0};
+  single.demand_fill_keys = {e0};  // a projected slot acquired single-copy ownership
+  AllocateRequest sole = f.req(&single);
+  sole.expert_cache = true;
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  eager(sole);
+
+  // Switch sessions before the first route. The pool layout matches but the bytes are still missing.
+  CHECK(f.alloc.prepare(f.req(&pf)).ok && f.alloc.prepare(decode).ok);
+  CHECK(!f.alloc.active_weights()->resident.count(e0));
+  eager(other);
+
+  CHECK(f.alloc.prepare(f.req(&pf)).ok && f.alloc.prepare(decode).ok);
+  CHECK(f.mock.on_demand == (KeySet{e0, e1}));  // excludes streamed experts and other resident weights
+  const uint64_t at0 = f.mock.bound.at(e0).pool_offset, at1 = f.mock.bound.at(e1).pool_offset;
+  auto slot_at = [](const RuntimeStateSnapshot& st, uint64_t offset, uint64_t key) {
+    return st.decode_pool && std::any_of(st.decode_pool->slots.begin(), st.decode_pool->slots.end(),
+                                         [&](const auto& s) { return s.offset == offset && s.key == key; });
+  };
+  RuntimeStateSnapshot before;
+  f.alloc.fill_snapshot(&before);
+  CHECK(before.prev_decode_resident_keys == d.resident_keys && slot_at(before, at0, e0) && slot_at(before, at1, e1));
+  CHECK(before.active_weights && before.active_weights->known_classes_mask == kWeightBits &&
+        resident_keys(*before.active_weights) == f.mock.bound_resident_weights &&
+        !before.active_weights->resident.count(e0) && before.active_weights->resident.count(e1));
+  CHECK(f.alloc.prepare(decode).already_active && f.alloc.active_weights() == before.active_weights);
+
+  // A fill without a rename changes only the physical facts, even when the backend reported no host tiers.
+  const uint64_t epoch = f.alloc.epoch();
+  const flyx_expert_move fill{e0, e0};
+  CHECK(f.alloc.exchange_residents(&fill, 1) && f.alloc.epoch() != epoch);
+  RuntimeStateSnapshot full;
+  f.alloc.fill_snapshot(&full);
+  CHECK(full.prev_decode_resident_keys == d.resident_keys && same_bound_pool(full.decode_pool, before.decode_pool));
+  const ActiveWeightLayout::Entry dual{bytes, false};
+  CHECK(full.active_weights && full.active_weights->resident.count(e0) && full.active_weights->resident.at(e0) == dual);
+  CHECK(before.active_weights && !before.active_weights->resident.count(e0));
+
+  // This time both slots start vacant. The first fill wants the second slot's name, not its bytes.
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  f.mock.leave_vacant = {e0, e1};
+  f.mock.live_host_tiers = {{e0, 0}, {e1, 0}, {e2, 0}, {key_at(ids.exp[3]), 1}};
+  CHECK(f.alloc.prepare(decode).ok && f.mock.on_demand == (KeySet{e0, e1}));
+  const auto empty = f.alloc.active_weights();
+  CHECK(empty && !empty->resident.count(e0) && !empty->resident.count(e1));
+  const flyx_expert_move crossed{e0, e1};
+  CHECK(f.alloc.exchange_residents(&crossed, 1));
+  RuntimeStateSnapshot one;
+  f.alloc.fill_snapshot(&one);
+  CHECK(one.prev_decode_resident_keys == d.resident_keys && slot_at(one, at0, e1) && slot_at(one, at1, e0));
+  CHECK(one.active_weights && !one.active_weights->resident.count(e0) && one.active_weights->resident.count(e1) &&
+        one.active_weights->resident.at(e1) == dual);
+
+  // Fill the renamed vacancy with a streamed expert, then replace the first slot's resident as usual.
+  const flyx_expert_move moves[] = {{e0, e2}, {e1, e0}};
+  CHECK(f.alloc.exchange_residents(moves, 2));
+  RuntimeStateSnapshot after;
+  f.alloc.fill_snapshot(&after);
+  CHECK(after.prev_decode_resident_keys.count(e0) && after.prev_decode_resident_keys.count(e2) &&
+        !after.prev_decode_resident_keys.count(e1) && slot_at(after, at0, e0) && slot_at(after, at1, e2));
+  CHECK(after.active_weights && after.active_weights->resident.count(e0) && after.active_weights->resident.count(e2) &&
+        !after.active_weights->resident.count(e1) && after.active_weights->resident.at(e0) == dual &&
+        after.active_weights->resident.at(e2) == dual);
+  CHECK(f.alloc.prepare(decode).already_active);
+}
+
 // PlanAllocator::cache_ uses LRU eviction (retaining hot entries past 64 inserts and protecting active entries)
 // rather than cliff-clearing the entire cache at capacity.
 void test_compile_cache_lru_eviction() {
@@ -2271,6 +2376,7 @@ int main() {
   test_multi_session_batched_decode_fast_path();
   test_exchange_residents();
   test_exchange_residents_transposition();
+  test_vacant_expert_slots();
   test_compile_cache_lru_eviction();
   test_typed_oom_classification_and_tier_reconcile();
   test_decode_ring_span();

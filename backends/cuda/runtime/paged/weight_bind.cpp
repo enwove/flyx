@@ -376,7 +376,8 @@ void report_population(WeightPublish& pub, const ResidentWeights& residents, con
 
 }  // namespace
 
-void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint32_t n_cold_splits) {
+void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint32_t n_cold_splits,
+                        const flyx_res_pass_plan* pass) {
   if (!m || !m->paged || !m->paged->has_plan()) return;
   PagedRuntime& rt = *m->paged;
   // Phase 3 (early load VA reservation + VMM cost probe) populates ObjectTable fixed VAs only: defer
@@ -395,6 +396,15 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   }
 
   WeightPublish pub(m, st, cold_splits, n_cold_splits);
+  if (pub.decode() && pass && pass->expert_fill) {
+    pub.demand.resize(pub.tbl.size());
+    const auto& table = rt.manifest_to_table();
+    for (size_t i = 0; i < std::min<size_t>(pass->n_objects, table.size()); ++i) {
+      if (pass->expert_fill[i] != FLYX_EXPERT_ON_DEMAND) continue;
+      const int tid = table[i];
+      if (tid >= 0) pub.demand[size_t(tid)] = &pass->expert_fill[i];
+    }
+  }
   find_pulled(pub);
   forget_lost_residents(pub);
   // The checks and the moves between host tiers come before any resident object or baseline pointer changes, so a
@@ -410,6 +420,9 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   st.hybrid_planes_pending = false;
   CacheRebind cache(m, st);
   const ColdExperts cold = bind_expert_weights(pub, residents);
+  if (m->verbose && st.expert_cache.deferred_bytes)
+    std::fprintf(stderr, "flyx-cuda: decode expert cache deferred %.1f MiB until routed\n",
+                 double(st.expert_cache.deferred_bytes) / double(1 << 20));
 
   const HighZone zone = fill_high_zone(pub);
   cache.upload(pub);

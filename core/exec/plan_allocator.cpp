@@ -45,8 +45,12 @@ uint32_t kind_bit(int32_t kind) { return (kind >= 0 && kind < 32) ? (1u << uint3
 // an object without one takes the plan's word for its copies.
 std::shared_ptr<const plan::ActiveWeightLayout> resident_weights(
     const plan::FlatResourcePlan& flat, uint32_t known, const std::shared_ptr<const plan::ActiveWeightLayout>& bound,
-    const std::shared_ptr<const plan::ActiveWeightLayout>& other = nullptr, std::span<const uint8_t> live = {}) {
-  auto binds = [known](const flyx_res_object& fo) { return fo.resident != 0 && (known & kind_bit(fo.kind)) != 0; };
+    const std::shared_ptr<const plan::ActiveWeightLayout>& other = nullptr, std::span<const uint8_t> live = {},
+    std::span<const uint8_t> fill = {}) {
+  auto binds = [&](size_t i) {
+    const auto& fo = flat.objects[i];
+    return fo.resident != 0 && (known & kind_bit(fo.kind)) != 0 && (fill.empty() || fill[i] != FLYX_EXPERT_VACANT);
+  };
   auto entry_of = [&](size_t i) {
     const flyx_res_object& fo = flat.objects[i];
     const bool reported = i < live.size() && live[i] <= 2u;
@@ -58,7 +62,7 @@ std::shared_ptr<const plan::ActiveWeightLayout> resident_weights(
     const auto end = (*held)->resident.end();
     bool same = true;
     for (size_t i = 0; i < flat.objects.size() && same; ++i) {
-      if (!binds(flat.objects[i])) continue;
+      if (!binds(i)) continue;
       same = next != end && next->first == flat.objects[i].key && next->second == entry_of(i);
       if (same) ++next;
     }
@@ -68,7 +72,7 @@ std::shared_ptr<const plan::ActiveWeightLayout> resident_weights(
   w->known_classes_mask = known;
   w->resident.reserve(flat.objects.size());
   for (size_t i = 0; i < flat.objects.size(); ++i)
-    if (binds(flat.objects[i])) w->resident[flat.objects[i].key] = entry_of(i);
+    if (binds(i)) w->resident[flat.objects[i].key] = entry_of(i);
   return w;
 }
 
@@ -520,14 +524,29 @@ bool PlanAllocator::exchange_residents(const flyx_expert_move* moves, size_t n) 
   std::shared_ptr<plan::ActiveWeightLayout> weights =
       active_weights_ ? std::make_shared<plan::ActiveWeightLayout>(*active_weights_) : nullptr;
   plan::KeySet residents = last_decode_resident_keys_;
+  // The first cache sync after a prompt may fill many vacancies. Index the pool once for this batch of moves.
+  plan::KeyMap<DecodePool::Slot*> slots;
+  if (pool) {
+    slots.reserve(pool->slots.size());
+    for (auto& slot : pool->slots) slots[slot.key] = &slot;
+  }
   bool tiers_changed = false;
   for (size_t i = 0; i < n; ++i) {
     const uint64_t a = moves[i].out_key, b = moves[i].in_key;
-    if (pool)
-      for (DecodePool::Slot& slot : pool->slots) {
-        if (slot.key == a) slot.key = b;
-        else if (slot.key == b) slot.key = a;
-      }
+    DecodePool::Slot* const from = slots.contains(a) ? slots.at(a) : nullptr;
+    // A move always leaves a filled slot. A vacancy had a name but no physical entry. Account for the fill
+    // before swapping names, since the incoming expert may itself name another vacancy.
+    if (from && weights && (weights->known_classes_mask & kind_bit(FLYX_RES_OBJ_EXPERT_GROUP)) &&
+        !weights->resident.contains(a))
+      weights->resident[a] = {from->bytes, false};
+    if (a == b) continue;
+    DecodePool::Slot* const to = slots.contains(b) ? slots.at(b) : nullptr;
+    if (from) from->key = b;
+    if (to) to->key = a;
+    if (from || to) {
+      slots[a] = to;
+      slots[b] = from;
+    }
     if (weights) {
       auto& map = weights->resident;
       const auto x = map.find(a), y = map.find(b);
@@ -940,6 +959,18 @@ PreparedExecution PlanAllocator::prepare_on(const AllocateRequest& req,
   flyx_res_pass_plan cplan = *entry->flat.c_pass();
   cplan.session_id = mr.session_id;
   cplan.out_active_classes_mask = &out_mask;
+  // A return from prefill may leave holes in the cache. Project the solve's permissions onto the
+  // objects actually bound here. A slot that changed ownership cannot give up its only copy.
+  std::vector<uint8_t> fill;
+  if (active_valid_ && active_phase_ == 0 && sets_last_decode && req.expert_cache && !p.demand_fill_keys.empty()) {
+    fill.assign(cplan.n_objects, FLYX_EXPERT_EAGER);
+    for (size_t i = 0; i < fill.size(); ++i) {
+      const auto& o = cplan.objects[i];
+      if (o.resident && !o.release_source_on_move && p.demand_fill_keys.contains(o.key))
+        fill[i] = FLYX_EXPERT_ON_DEMAND;
+    }
+    cplan.expert_fill = fill.data();
+  }
   // The limit the layout was placed under, from the live budget when this pass queried one: with the decode room, so a
   // layout this prepare accepted is never refused by the backend's admission, which also caps it by its own live free.
   cplan.device_budget_bytes = with_room(device_limit(live_device_budget, req.device_budget_ceiling_bytes), room);
@@ -1012,16 +1043,17 @@ PreparedExecution PlanAllocator::prepare_on(const AllocateRequest& req,
 
   // Reconcile allocator-owned host-tier facts against the backend's actual post-publish live backing (ABI 120)
   // whenever the backend reports them (mock backends leave sentinel 0xFF and keep intent-based updates above).
-  if (std::any_of(live_host_tier.begin(), live_host_tier.end(), [](uint8_t v) { return v != uint8_t(0xFFu); })) {
+  const bool has_live_tiers =
+      std::any_of(live_host_tier.begin(), live_host_tier.end(), [](uint8_t v) { return v != uint8_t(0xFFu); });
+  if (next_weights && (has_live_tiers || !fill.empty()))
+    next_weights = resident_weights(entry->flat, next_weights->known_classes_mask, active_weights_, next_weights,
+                                    live_host_tier, fill);
+  if (has_live_tiers) {
     next_pinned_opt.reset();
     next_pageable_opt.reset();
     // The bound layout's single_copy says whether moving a resident off the device must copy it back (no host copy
     // left). The flat plan carries core's intent (release_source_on_move); the backend may keep a host mirror anyway
     // (its dual-copy pool prefix) or hold no host copy of an object the intent left dual, so the live tier decides.
-    if (next_weights) {
-      next_weights = resident_weights(entry->flat, next_weights->known_classes_mask, active_weights_, next_weights,
-                                      live_host_tier);
-    }
     if (sets_last_decode) {
       std::shared_ptr<DecodePool> reconciled_pool;
       ObjectsByKey by_key(entry->flat.objects);

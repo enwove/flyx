@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 155. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 156. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -494,6 +494,17 @@ experts, and an expert that leaves the device with no copy in host memory takes 
 every expert needs one home, on the device or in host memory. So the device budget, the host budget and the prompt
 passes see what they see without it.
 
+**Returning from prefill.** The decode solve permits demand fills for partially resident cache layers whose
+slots retain pinned host copies. The allocator passes those keys on a return from prefill. CUDA accounts for completed
+tail transfers and valid pool contents. If a slot lost its contents and the layer can still read the entire expert
+from pinned memory, the slot can start vacant. The router fills vacancies before replacing a live expert. A vacant
+slot has no outgoing bytes and the host keeps its copy. All other residents still have to be populated.
+
+The bound pool retains the assignments of vacant slots so another plan can reuse the same addresses. Only experts
+physically present count as already paid for. The planner still budgets the whole pool and prices the missing
+bytes conservatively, since later routes may fill every slot. At the next cache sync a move into a vacancy adds
+the slot's bytes to the physical residents, including a fill with no name change.
+
 **Which layers.** A layer takes the cache when each of its experts is an object of its own and all are of one size, when
 the GPU reads every expert it keeps off the device in place in pinned memory, when its rounds read the experts through
 the layer's address table (GGML blocks on 8-bit inputs, MXFP4, NVFP4, `BF16` rows; not with
@@ -510,11 +521,11 @@ routes to more experts than there are slots therefore keeps what the other layer
 memory, where last use alone would have every layer throw out what the next ones are about to read. A layer whose
 routes move about so holds more experts than one whose routes keep to a few, and the split follows the text.
 
-The missing expert does not go to that slot at once. It gets a place in the cache's room, a few experts' bytes beside
-the slots, and the layer's address table points there from then on; the expert that will leave stays in its slot, and is
-read there, until the round ends. Three copies follow, each on the shaders through mapped host memory:
+An empty slot can receive the incoming bytes directly. These moves come first, so only later moves need a place
+in the cache's room, a few experts' bytes beside the slots. The layer's address table points at the incoming
+bytes while each outgoing expert remains readable in its slot until the round ends. Three copy steps follow:
 
-1. `expert_cache_in` brings the missing experts from their host places to the room, on a stream of its own, the gate and
+1. `expert_cache_in` brings the missing experts to the vacancies or the room, on a stream of its own, the gate and
    up planes of all of them first (an expert's object holds them ahead of its down planes).
 2. `expert_cache_out`, after the layer's down GEMM and on a third stream, takes the experts that leave, where they have
    no host copy, to the host places the new ones came from.

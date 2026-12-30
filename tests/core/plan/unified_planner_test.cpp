@@ -1256,6 +1256,23 @@ void test_expert_cache_layout() {
   // and the other layers share the rest.
   const size_t odd = size_t(std::max_element(a.n.begin(), a.n.end()) - a.n.begin());
   rig.req.state.host_tiers_fixed = true;
+  const UnifiedPlan partial = solve(planner);
+  KeySet expected;
+  for (const auto& o : partial.manifest->objects)
+    if (o.kind == ObjectKind::expert_group && partial.resident_keys.count(o.key)) expected.insert(o.key);
+  check(!expected.empty() && partial.demand_fill_keys == expected, "expert cache: pinned partial layers can refill");
+  auto switched = rig.req.state;
+  switched.prev_decode_resident_keys = traded(partial);
+  const UnifiedPlan rebound = decode_layout_for_session(partial, partial.manifest, partial.manifest_req, switched);
+  bool follows_slots = rebound.ok;
+  for (const auto& o : partial.manifest->objects)
+    if (o.kind == ObjectKind::expert_group)
+      follows_slots &= rebound.demand_fill_keys.contains(o.key) == switched.prev_decode_resident_keys.contains(o.key);
+  check(follows_slots, "expert cache: refill permissions follow the exchanged slots on rebind");
+  const auto budget = rig.req.state.budgets.device_bytes;
+  rig.req.state.budgets.device_bytes = 128 * kGiB;
+  check(solve(planner).demand_fill_keys.empty(), "expert cache: fully resident layers stay warm");
+  rig.req.state.budgets.device_bytes = budget;
   for (const auto& o : cached.manifest->objects)
     if (o.kind == ObjectKind::expert_group && size_t(o.owner.index) == odd)
       rig.req.state.fixed_host_pageable_keys.insert(o.key);
@@ -1283,6 +1300,7 @@ void test_expert_cache_layout() {
     }
   rig.req.state.single_copy_experts = true;
   const UnifiedPlan single = solve(planner);
+  check(single.demand_fill_keys.empty(), "expert cache: single-copy experts must be populated");
   check(single.expert_cache_layers == every_layer &&
             single.resident_keys == rig.req.state.prev_decode_resident_keys,
         "expert cache: residents on the device alone take it, and stay");

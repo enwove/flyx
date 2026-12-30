@@ -2337,7 +2337,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     }
     const paged::VmmStats vmm_load = m->paged->load_vmm_stats();
     const auto pub_t2 = std::chrono::steady_clock::now();
-    paged::bind_active_class_objects(m, plan->cold_splits, plan->n_cold_splits);
+    paged::bind_active_class_objects(m, plan->cold_splits, plan->n_cold_splits, plan);
     if (is_decode) paged::settle_paged_weights(m, *plan);
     if (is_decode && (m->paged_any_cpu_decode || m->paged_cache_split_decode)) {
       if (auto* pool = m->cpu_workers()) pool->resume();

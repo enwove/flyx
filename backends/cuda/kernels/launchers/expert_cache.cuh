@@ -9,7 +9,8 @@
 // A visit of a layer launches four steps, and a pass's end a fifth:
 //   plan     after the router: a missing expert gets a place in the cache's room, where its base points from now on,
 //            and a slot to move to; no other table changes, so the expert that will leave is still read in its slot.
-//   in       the missing experts' bytes, host place to room, beside the GEMMs.
+//   in       the missing experts' bytes, host place to room, beside the GEMMs. A vacant slot serves as its
+//            own room until settle: it holds no expert another layer might still read.
 //   (the layer's expert GEMMs)
 //   out      the leaving experts' bytes, slot to the host place of the one that takes it: after `in` and the GEMMs,
 //            which read a stalled expert in that place.
@@ -41,16 +42,18 @@ struct ExpertCacheHead {
   int32_t slots = 0;
   uint32_t layers = 1;  // the layers that plan on it, once a round each
   uint32_t tick = 0;    // plans made, every layer's: the clock of slot_used
-  int32_t moves = 0;    // the experts in the room, ExpertCacheTables::moves' first
+  int32_t moves = 0;    // pending moves, each holding a distinct slot
+  int32_t vacant = 0;   // vacant at the start of the pass: that many moves go directly to their slots
   uint64_t hits = 0, fills = 0, mapped = 0;
 };
 
-// The expert `e` of the cache's layer `layer`, as a slot names it.
+// The expert `e` of the cache's layer `layer`, or a slot that has yet to receive its first expert.
 struct ExpertCacheName {
   uint16_t layer = 0, expert = 0;
+  __host__ __device__ constexpr bool vacant() const { return layer == UINT16_MAX; }
 };
 
-// An expert on its way to the device: its place in the room is its place in the list.
+// An expert on its way to the device. Only moves past the vacant prefix use the room.
 struct ExpertCacheMove {
   const uint8_t* host = nullptr;  // where it comes from
   uint8_t* back = nullptr;        // where the expert of its slot goes: the same place, or nowhere, having a host copy
@@ -80,10 +83,10 @@ struct ExpertCacheLayerTables {
 struct ExpertCacheTables {
   ExpertCacheHead* head = nullptr;
   ExpertCacheName* slot_expert = nullptr;           // [slots]: whose bytes slot s holds
-  uint32_t* slot_used = nullptr;                    // [slots, padded to four]: tick of the last plan routing to s
+  uint32_t* slot_used = nullptr;                    // [slots, padded to four]: last use tick, zero while vacant
   uint8_t** slot_base = nullptr;                    // [slots]: slot s's device address
   const ExpertCacheLayerTables* layers = nullptr;   // the cache's layers
-  ExpertCacheMove* moves = nullptr;                 // [room_experts]
+  ExpertCacheMove* moves = nullptr;                 // min(slots, vacant + room_experts) entries or more
   uint8_t* room = nullptr;                          // room_experts x bytes
   volatile uint32_t* cpu_busy = nullptr;            // this layer's mapped flag while the CPU reads its host places
   ExpertCacheVisit* visit = nullptr;                // this layer's
@@ -98,8 +101,8 @@ struct ExpertCacheTables {
 // Once, before the first plan, and not inside a graph's capture: the plan's shared memory for kExpertCacheSlots ages.
 void prepare_expert_cache();
 
-// Gives every expert of `ids` [pairs] that lies in host memory a place in the room and a slot: the slots whose expert
-// was routed to longest ago (slot_used, the lower slot on a tie), never one that a move has already, nor one routed to
+// Gives every expert of `ids` [pairs] that lies in host memory a place in the room and a slot: vacant slots first, then
+// the least recently used (slot_used, lower slot on a tie), never one that a move has already, nor one routed to
 // within the last round (this plan's own, and those of fewer plans ago than the cache has layers: a round that routes
 // to more experts than there are slots would otherwise have each layer throw out what the next ones are about to read,
 // and find none).  An expert past the slots or the room stays in host memory, where its base goes on pointing: the

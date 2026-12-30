@@ -26,7 +26,26 @@ class LayerBinding {
   void bind(bool seed_cache) {
     for (size_t gi = 0; gi < el_.groups.size(); ++gi) bind_group(gi);
     // (from then on only the layer's tables say where an expert is)
-    if (seed_cache) cached_ = seed_expert_cache_layer(pub_.m, pub_.st, index_, bases_, on_device_, cold_in_place_);
+    if (seed_cache)
+      cached_ = seed_expert_cache_layer(pub_.m, pub_.st, index_, bases_, on_device_, cold_in_place_, pub_.demand);
+    for (size_t gi = 0; gi < el_.groups.size(); ++gi) {
+      PagedExpertGroup& pg = groups_[gi];
+      if (!pg.resident) continue;
+      const ExpertGroupEntry& ge = el_.groups[gi];
+      if (cached_ && !pub_.demand.empty() && pub_.demand[size_t(ge.tid)] &&
+          *pub_.demand[size_t(ge.tid)] == FLYX_EXPERT_VACANT) {
+        // Only a one-expert cache slot with a readable host copy can start vacant.
+        pg.resident = false;
+        pg.host_read = true;
+        on_device_[gi] = 0;
+        bases_[gi] = ge.host_ptr;
+        bind_paged_group_mats(pg, ge.layout, ge.host_ptr, ge.count);
+        --resident_experts_;
+        ++cold_.pinned;
+      } else {
+        residents_.populate(ge.tid, ge.host_ptr, ge.gpu_accessible);
+      }
+    }
     el_.resident_experts = resident_experts_;
     el_.baseline_bases = bases_;
     size_stage();
@@ -40,7 +59,7 @@ class LayerBinding {
     ExpertGroupEntry& ge = el_.groups[gi];
     const ObjectRecord& rec = pub_.tbl.get(ge.tid);
     if (!pub_.st.from_test) refresh_expert_group_host(ge, rec, false);
-    const bool resident = residents_.populate(ge.tid, ge.host_ptr, ge.gpu_accessible);
+    const bool resident = pub_.resident(ge.tid);
     const bool streamed = pub_.streamed(ge.tid);
     const bool host_read = !resident && !streamed && (pub_.st.from_test || pub_.rt.is_host_read_object(ge.tid));
     uint8_t* const base = resident   ? pub_.tbl.current_device_base_ptr(ge.tid)

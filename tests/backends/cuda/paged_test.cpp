@@ -10776,9 +10776,10 @@ void test_expert_cache_seeds_single_copies() {
   std::vector<const uint8_t*> bases(kExperts);
   for (int e = 0; e < kExperts; ++e) bases[size_t(e)] = rt.objects().get(tid[e]).host_ptr();
   const std::vector<uint8_t> resident = {1, 1, 0, 0};
+  std::vector<uint8_t*> demand(rt.objects().size());
   auto seeds = [&](bool cold) {
     retire_expert_cache(st);
-    const bool live = seed_expert_cache_layer(&bm, st, 0, bases, resident, cold);
+    const bool live = seed_expert_cache_layer(&bm, st, 0, bases, resident, cold, demand);
     EXPECT(live == expert_cache_live(st, 0) && cache.live_layers == int(live));
     return live;
   };
@@ -10786,6 +10787,18 @@ void test_expert_cache_seeds_single_copies() {
   // Experts 0 and 1 on the device: with their host copies, 1's released with the bind, and 1 without one.
   EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
   EXPECT(!seeds(false));
+  // Permission alone cannot bypass population. Only a lost pool slot with a complete pinned mirror can defer.
+  uint8_t fill = FLYX_EXPERT_ON_DEMAND;
+  demand[size_t(tid[0])] = &fill;
+  EXPECT(seeds(true) && fill == FLYX_EXPERT_ON_DEMAND);
+  rt.objects().ensure_stream_arena(g);
+  rt.objects().bind_resident_pool_range(tid[0], 0, g);
+  EXPECT(seeds(true) && fill == FLYX_EXPERT_VACANT && cache.deferred_bytes == g);
+  fill = FLYX_EXPERT_ON_DEMAND;
+  rt.mark_pool_contents_valid(tid[0], 0, g);
+  EXPECT(seeds(true) && fill == FLYX_EXPERT_ON_DEMAND && cache.deferred_bytes == 0);
+  rt.forget_contents(tid[0]);
+  rt.objects().unbind_resident_pool_range(tid[0]);
   rt.objects().set_release_host_on_move(tid[1], true);
   EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
   rt.objects().release_host_backing(tid[1]);

@@ -148,9 +148,9 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
   ExpertCacheVisit* visit = m->alloc<ExpertCacheVisit>(c.layers.size());
   for (const ExpertCache& cache : c.caches) {
     const Image im = image_of(device + cache.image_at, cache), mirror = image_of(c.host + cache.image_at, cache);
-    const int most_moves = room_experts(cache);
-    ExpertCacheMove* const moves = m->alloc<ExpertCacheMove>(size_t(most_moves));
-    uint8_t* const room = m->alloc<uint8_t>(size_t(most_moves) * cache.bytes);
+    const int room_count = room_experts(cache);
+    ExpertCacheMove* const moves = m->alloc<ExpertCacheMove>(size_t(cache.most_slots));
+    uint8_t* const room = m->alloc<uint8_t>(size_t(room_count) * cache.bytes);
     for (size_t at = 0; at < cache.layers.size(); ++at) {
       const ExpertLayer& el = st.expert_layers[size_t(cache.layers[at])];
       ExpertCacheLayer& l = c.layers[size_t(cache.layers[at])];
@@ -174,7 +174,7 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
       t.visit = visit++;
       t.experts = el.n_experts;
       t.most_slots = cache.most_slots;
-      t.room_experts = most_moves;
+      t.room_experts = room_count;
       t.bytes = cache.bytes;
       t.ahead = el.layout.dn_data_off;
       l.prompt_seen.assign(size_t(el.n_experts), 0);
@@ -185,7 +185,7 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
 
 bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
                              const std::vector<const uint8_t*>& bases, const std::vector<uint8_t>& resident,
-                             bool cold) {
+                             bool cold, const std::vector<uint8_t*>& demand) {
   ExpertCacheState& c = st.expert_cache;
   if (li >= c.layers.size() || !c.layers[li].tables.head) return false;
   ExpertCacheLayer& l = c.layers[li];
@@ -220,7 +220,7 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
     prompt = st.host_hist_pinned.data + st.hist_offsets[li];
   std::unordered_map<int, uint32_t> used;  // by object
   for (const ExpertCache::Slot& s : cache.last_slots)
-    if (s.name.layer == l.tables.layer) used[s.tid] = s.used;
+    if (!s.vacant && s.name.layer == l.tables.layer) used[s.tid] = s.used;
   const bool prior = int(el.prior_scores.size()) == E;
   for (int e = 0; e < E; ++e) {
     ExpertCache::Slot s;
@@ -229,6 +229,16 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
     s.name = {uint16_t(l.tables.layer), uint16_t(e)};
     s.tid = el.groups[size_t(e)].tid;
     s.base = const_cast<uint8_t*>(bases[size_t(e)]);
+    // A cache slot need not start full. The final prefill may already have restored it. Otherwise keep reading a
+    // pinned mirror until the router gives this space to an expert. Never defer an object's only copy.
+    const ObjectRecord& rec = m->paged->objects().get(s.tid);
+    if (!demand.empty() && demand[size_t(s.tid)] && rec.is_pool_resident() && !rec.release_host_on_move &&
+        rec.is_host_gpu_accessible() && rec.host_range_valid(0, rec.logical_bytes) &&
+        !m->paged->is_pool_contents_valid(s.tid, rec.logical_bytes)) {
+      s.vacant = true;
+      c.deferred_bytes += rec.logical_bytes;
+      *demand[size_t(s.tid)] = FLYX_EXPERT_VACANT;
+    }
     if (const auto it = used.find(s.tid); it != used.end()) s.used = it->second;
     s.prior = prior ? el.prior_scores[size_t(e)] : 0.0;
     cache.slots.push_back(s);
@@ -265,12 +275,18 @@ bool upload_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
     head.layers = uint32_t(std::count_if(cache.layers.begin(), cache.layers.end(),
                                          [&](int li) { return c.layers[size_t(li)].live; }));
     head.tick = uint32_t(cache.slots.size());
+    head.vacant = int(std::count_if(cache.slots.begin(), cache.slots.end(), [](const auto& s) { return s.vacant; }));
     *im.head = cache.seen = head;
     for (size_t s = 0; s < cache.slots.size(); ++s) {
       ExpertCache::Slot& slot = cache.slots[s];
+      im.slot_base[s] = slot.base;
+      if (slot.vacant) {
+        im.slot_expert[s] = {UINT16_MAX, 0};
+        im.slot_used[s] = 0;
+        continue;
+      }
       im.slot_expert[s] = slot.name;
       im.slot_used[s] = slot.used = uint32_t(s) + 1;
-      im.slot_base[s] = slot.base;
       const ExpertCacheLayer& l = c.layers[size_t(cache.layers[slot.name.layer])];
       reinterpret_cast<int32_t*>(c.host + l.image_at)[slot.name.expert] = int32_t(s);
     }
@@ -290,7 +306,7 @@ void retire_expert_cache(PagedWeightsState& st) noexcept {
     cache.slots.clear();
   }
   c.live_layers = 0;
-  c.live_slots = c.slot_bytes = 0;
+  c.live_slots = c.slot_bytes = c.deferred_bytes = 0;
   c.moves.clear();
 }
 
@@ -378,10 +394,22 @@ void sync_expert_cache(flyx_bmodel* m) {
       ExpertCache::Slot& slot = cache.slots[s];
       slot.used = ~(im.head->tick - im.slot_used[s]);  // (the later the larger, though the clock wraps round)
       const ExpertCacheName in = im.slot_expert[s], out = slot.name;
+      // A vacancy keeps the planner's nominal assignment, which may itself move to another vacant slot as the
+      // exchanges below close a permutation. Only the first completed fill makes these pool bytes readable.
+      if (in.vacant()) continue;
+      const bool filled = slot.vacant;
+      if (filled) {
+        rt.mark_runtime_populated(slot.tid, cache.bytes);
+        st.resident_populated[slot.tid] = cache.bytes;
+        slot.vacant = false;
+      }
       ExpertGroupEntry &came = entry(in), &left = entry(out);
       const int in_tid = came.tid;
-      if (in_tid == slot.tid) continue;
       const flyx_expert_move move{tbl.get(slot.tid).key, tbl.get(in_tid).key};
+      if (in_tid == slot.tid) {
+        if (filled) c.moves.push_back(move);
+        continue;
+      }
       tbl.exchange_names(slot.tid, in_tid);
       std::swap(came.tid, left.tid);
       slot.name = in;

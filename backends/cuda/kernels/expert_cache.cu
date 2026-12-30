@@ -118,7 +118,13 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
   // for one routed to within the last round, nor (below) for one this plan routes to or a move has.
   for (int s = 4 * tid; s < slots; s += 4 * kPlanThreads) {
     const uint4 used = *reinterpret_cast<const uint4*>(t.slot_used + s);
-    const auto turn = [&](int i, uint32_t u) { return s + i < slots && tick - u >= layers ? u - tick - 1 : kTaken; };
+    const auto turn = [&](int i, uint32_t u) {
+      if (s + i >= slots) return kTaken;
+      // Even a cache smaller than a round's layer count can fill its vacant slots immediately.
+      // Zero is also a valid timestamp after wraparound, so confirm the name.
+      if (!u && t.slot_expert[s + i].vacant()) return 0u;
+      return tick - u >= layers ? u - tick - 1 : kTaken;
+    };
     *reinterpret_cast<uint4*>(s_turn + s) = make_uint4(turn(0, used.x), turn(1, used.y), turn(2, used.z), turn(3, used.w));
   }
   __syncthreads();
@@ -149,7 +155,10 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
 
   int misses = 0;
   for (int w = 0; w < words; ++w) misses += __popc(s_miss[w]);
-  const int room = t.room_experts - moves;
+  // The oldest-first selection exhausts vacancies before it names an occupied slot. A vacancy can receive
+  // the copy directly, leaving the room available for moves whose victims may still be read this pass.
+  const int vacant = t.head->vacant;
+  const int room = vacant + t.room_experts - moves;
   // A late CPU job can outlive its round. Another sequence may run the next plan on this same layer.
   // Clear the new publish mask even then, but do not let an outbound copy reuse any of its host places.
   int handed = 0;
@@ -168,7 +177,12 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
       uint64_t o = kNoSlot;
       for (int s = 4 * tid; s < slots; s += 4 * kPlanThreads) {
         const uint4 turn = *reinterpret_cast<const uint4*>(s_turn + s);
-        const auto take = [&](int i, uint32_t a) { if (a != kTaken) o = min(o, uint64_t(a) << 32 | uint32_t(s + i)); };
+        const auto take = [&](int i, uint32_t a) {
+          if (a == kTaken) return;
+          // At age UINT32_MAX an occupied slot also has turn zero. Rank it after every vacant slot.
+          const uint32_t rank = !a && t.slot_expert[s + i].vacant() ? 0u : a + 1;
+          o = min(o, uint64_t(rank) << 32 | uint32_t(s + i));
+        };
         take(0, turn.x), take(1, turn.y), take(2, turn.z), take(3, turn.w);
       }
       return o;
@@ -196,22 +210,24 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
       const int slot = s_victim[i], e = s_list[i], at = moves + i;
       const ExpertCacheName out = t.slot_expert[slot];
       const uint8_t* const host = mine.hosts[e];
-      uint8_t* const back = t.layers[out.layer].hosts[out.expert] ? nullptr : const_cast<uint8_t*>(host);
+      uint8_t* const back = out.vacant() || t.layers[out.layer].hosts[out.expert] ? nullptr : const_cast<uint8_t*>(host);
       t.moves[at] = {host, back, slot, {uint16_t(t.layer), uint16_t(e)}, {parts.chunks[0], parts.chunks[1]}, false};
       t.slot_used[slot] = tick;
       mine.expert_slot[e] = kExpertCacheRoom;
       t.due[e] = kExpertAheadDue | kExpertDownDue | kExpertInRoom;
-      mine.bases[e] = t.room + size_t(at) * t.bytes;
+      mine.bases[e] = at < vacant ? t.slot_base[slot] : t.room + size_t(at - vacant) * t.bytes;
     }
   }
   if (tid == 0) {
-    ExpertCacheHead h = *t.head;
+    // An earlier layer's copy can still be reading vacant. Only settle changes that count.
+    ExpertCacheHead& h = *t.head;
     h.tick = tick;
-    for (int w = 0; w < words; ++w) h.hits += __popc(s_hit[w]);
+    int hits = 0;
+    for (int w = 0; w < words; ++w) hits += __popc(s_hit[w]);
+    h.hits += hits;
     h.fills += fills;
     h.mapped += misses - fills;
     h.moves = moves + fills;
-    *t.head = h;
     t.visit->first = moves;
     t.visit->n = fills;
     if constexpr (kSplit) split->visit->cache.copied += fills;
@@ -233,7 +249,9 @@ enum class Step { in, out, settle };
 // blocks across the moves, so that one expert's copy is spread as wide as several.
 template <Step kStep>
 __global__ void __launch_bounds__(kCopyThreads) k_expert_cache_copy(ExpertCacheTables t) {
-  const int first = kStep == Step::settle ? 0 : t.visit->first, n = kStep == Step::settle ? t.head->moves : t.visit->n;
+  const int vacant = t.head->vacant;
+  const int first = kStep == Step::settle ? vacant : t.visit->first;
+  const int n = kStep == Step::settle ? t.head->moves - first : t.visit->n;
   if (n <= 0) return;
   if (kStep == Step::out && blockIdx.x == 0)
     for (int i = threadIdx.x; i < n; i += kCopyThreads) t.moves[first + i].out = true;
@@ -259,8 +277,9 @@ __global__ void __launch_bounds__(kCopyThreads) k_expert_cache_copy(ExpertCacheT
       const uint32_t of_part = k.at * kCopyThreads + threadIdx.x;
       if (of_part >= parts.units[k.part]) continue;
       const uint32_t unit = of_part + (k.part ? parts.units[0] : 0);
-      const ExpertCacheMove& move = t.moves[first + k.move];
-      uint8_t* const room = t.room + size_t(first + k.move) * t.bytes;
+      const int i = first + int(k.move);
+      const ExpertCacheMove& move = t.moves[i];
+      uint8_t* const room = i < vacant ? t.slot_base[move.slot] : t.room + size_t(i - vacant) * t.bytes;
       const uint8_t* const src = kStep == Step::in ? move.host : kStep == Step::out ? t.slot_base[move.slot] : room;
       uint8_t* const dst = kStep == Step::in ? room : kStep == Step::out ? move.back : t.slot_base[move.slot];
       if (!dst || (kStep == Step::settle && !move.out)) continue;
@@ -293,20 +312,26 @@ __global__ void k_expert_cache_moved(ExpertCacheTables t) {
   for (int i = threadIdx.x; i < n; i += blockDim.x) {
     const ExpertCacheMove move = t.moves[i];
     const ExpertCacheName in = move.name, out = t.slot_expert[move.slot];
-    const ExpertCacheLayerTables to = t.layers[in.layer], from = t.layers[out.layer];
+    const ExpertCacheLayerTables to = t.layers[in.layer];
     to.due[in.expert] = 0;
     if (!move.out) {
+      if (out.vacant()) t.slot_used[move.slot] = 0;
       to.expert_slot[in.expert] = kExpertCacheHost;
       to.bases[in.expert] = move.host;
       continue;
     }
-    if (move.back) {
-      from.hosts[out.expert] = move.back;
-      to.hosts[in.expert] = nullptr;
+    if (out.vacant()) {
+      atomicSub(&t.head->vacant, 1);
+    } else {
+      const ExpertCacheLayerTables from = t.layers[out.layer];
+      if (move.back) {
+        from.hosts[out.expert] = move.back;
+        to.hosts[in.expert] = nullptr;
+      }
+      from.bases[out.expert] = from.hosts[out.expert];
+      from.resident[out.expert] = 0;
+      from.expert_slot[out.expert] = kExpertCacheHost;
     }
-    from.bases[out.expert] = from.hosts[out.expert];
-    from.resident[out.expert] = 0;
-    from.expert_slot[out.expert] = kExpertCacheHost;
     t.slot_expert[move.slot] = in;
     to.expert_slot[in.expert] = move.slot;
     to.bases[in.expert] = t.slot_base[move.slot];
