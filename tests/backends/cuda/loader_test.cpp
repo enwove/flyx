@@ -5027,9 +5027,12 @@ void layer_major_carried_enclosing_rows() {
   gd3.updates = 3;
   for (const int rows : {1, 64, 8192, 16384}) {
     const GdnBufs ps = GdnBufs::pseudo(std::max(rows, gdn_chunk_rows()), gd3);
-    require(ps.d.updates == 1 && ps.rows_cap == 3 * std::max(rows, gdn_chunk_rows()) &&
-                ps.floats() == interfaces::op_sizing::gdn_prefill_floats(rows, gd3.nk, gd3.nv, gd3.dk, gd3.dv, 3),
-            "a gated delta product's GdnBufs::pseudo matches op_sizing::gdn_prefill_floats at 3 updates");
+    const int rg = std::max(rows, gdn_chunk_rows());
+    const auto packed = interfaces::op_sizing::gdp_packed_layout(rg, gd3.nk, gd3.nv, gd3.dk, gd3.dv, gd3.updates);
+    require(ps.d.updates == 1 && ps.rows_cap == 3 * rg && ps.o_v() == packed.v && packed.floats < ps.floats() &&
+                packed.floats ==
+                    interfaces::op_sizing::gdn_prefill_floats(rows, gd3.nk, gd3.nv, gd3.dk, gd3.dv, 3),
+            "the quote matches the packed scan at three updates");
   }
 }
 
@@ -5241,6 +5244,26 @@ void prefill_floor_staging() {
     return bytes;
   };
   const int non_layer[] = {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_HEAD, FLYX_RES_STEP_DRAFTER_CONTEXT};
+
+  // A multi-update layer outside the chunked scan takes float32 token rows even with fusion enabled.
+  // The smaller ordinary GDN layer uses the same slot independently.
+  {
+    BackendOptions opt;
+    opt.fusion = true;
+    flyx_bmodel m(opt);
+    m.hidden = 256;
+    m.need.gdp = true;
+    m.need.gdn_o = 256;
+    GdnDims gd{4, 4, 64, 64, 4};
+    gd.updates = 3;
+    m.states.gdn = {GdnDims{1, 1, 128, 64, 4}, gd};
+    for (int rows : {17, 256, 1024}) {
+      const auto token = GdnBufs::prefill(std::max(rows, gdn_chunk_rows()), gd);
+      const uint64_t layer = floor_of(m, rows, FLYX_RES_STEP_LAYER);
+      require(layer >= token.floats() * sizeof(float) && layer == prefill_max_workspace_bytes(&m, rows, 0),
+              "a non-chunked delta product's layer floor includes its float32 token set");
+    }
+  }
 
   // Decode-once: the IQ3_XXS MLP layer of decode_once_quote_dry_sizing (5070 Ti crossovers: gate|up 385, down 513).
   // Its 8-bit inputs are the file's (FLYX_ACT_Q8), so the generic sizing has q8 and load_q8 stays off; the staging

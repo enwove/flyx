@@ -943,14 +943,10 @@ size_t prefill_part_floats(const flyx_bmodel* m, int R, int enclosing_rows) {
   return part;
 }
 
-// Whether a gated delta product's prefill passes spread a token set into gdn_chunk's pseudo-rows (gdn_layer):
-// fusion=0, where gdn_chunk takes them.  The fused pass writes the pseudo-rows from the in-projection's rows, and
-// without the chunked prefill the recurrence reads the token set at slot a's start.
-bool gdp_spreads(const flyx_bmodel* m) {
-  if (!m->need.gdp || m->opt.fusion) return false;
-  for (const GdnDims& gd : m->states.gdn)
-    if (gd.updates > 1 && gdn_chunk_takes(gd.one_update())) return true;
-  return false;
+// Only the fused chunked pass reads packed rows directly. A scalar recurrence needs its full token set,
+// and the unfused chunked pass also spreads those tokens into float32 pseudo-rows.
+bool gdp_packs(const flyx_bmodel* m, const GdnDims& gd) {
+  return gd.updates > 1 && m->opt.fusion && gdn_chunk_takes(gd.one_update());
 }
 
 static_assert(sizeof(MoeTask) == ws_sizing::kMoeTaskBytes, "MoeTask size must match op_sizing::kMoeTaskBytes");
@@ -1024,17 +1020,19 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   }
   if (kind == WorkspaceOpKind::generic && !m->states.gdn.empty()) {
     const int Rg = std::max(R, gdn_chunk_rows());
-    const bool spread = gdp_spreads(m);
     for (const GdnDims& gd : m->states.gdn) {
+      if (gdp_packs(m, gd)) {
+        const size_t packed = ws_sizing::gdp_packed_layout(Rg, gd.nk, gd.nv, gd.dk, gd.dv, gd.updates).floats;
+        spec.gdp_pseudo_floats = std::max(spec.gdp_pseudo_floats, packed);
+        continue;
+      }
       const size_t set = GdnBufs::prefill(Rg, gd).floats();
       spec.gdn_pre_floats = std::max(spec.gdn_pre_floats, set);
-      if (spread) spec.gdp_token_floats = std::max(spec.gdp_token_floats, set);
-      if (gd.updates > 1) {
-        // Only gdn_chunk on the spread set writes every pseudo-row's output. gdp_chunk uses gdn_o.
+      if (gd.updates > 1 && gdn_chunk_takes(gd.one_update())) {
         const GdnBufs pseudo = GdnBufs::pseudo(Rg, gd);
+        spec.gdp_token_floats = std::max(spec.gdp_token_floats, set);
         spec.gdp_pseudo_floats = std::max(spec.gdp_pseudo_floats, pseudo.floats());
-        if (spread)
-          spec.gdp_out_floats = std::max(spec.gdp_out_floats, size_t(pseudo.rows_cap) * size_t(gd.nv) * size_t(gd.dv));
+        spec.gdp_out_floats = std::max(spec.gdp_out_floats, size_t(pseudo.rows_cap) * size_t(gd.nv) * size_t(gd.dv));
       }
     }
   }
@@ -1272,10 +1270,8 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   //   without sm_120a's FP4 tensor cores), where the models' sizing, which cannot see the GPU, quotes the FP4
   //   planes and 256-row chunks of sm_120a (op_sizing::moe_stage_bytes): the stage lands in the carve of every op
   //   that takes the MoE's scratch, so the same kinds as decode-once name their carve.
-  // * A gated delta product's fusion=0 passes (gdp_spreads): gdn_conv and gdn_prep's token set beside the pseudo set
-  //   it is spread into, where the models' sizing quotes the fused pass's (the pseudo set and its outputs).  It lands
-  //   in the generic carve, so a layer step names its widest carve, and the embedding's and the head's steps their HC
-  //   generic carve.
+  // * A gated delta product without the packed scan needs its float32 token set. An unfused scan also
+  //   holds every pseudo-row and its output. The layer and any HC generic steps need their actual carve.
   // * Gateless MXFP4 experts' raw up rows (RowNeeds::moe_raw_up) in a pass past a round's rows: the models' sizing
   //   quotes passes that stage the activations in 8 bits, which fusion=0, moe_mmq=0 and blocks=bf16
   //   passes do not (gateless_passes_stage_up).  The rows land in the same carves as the token set, so the same kinds name theirs.
@@ -1290,7 +1286,9 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   policy.has_paged_drafter_context = has_paged_drafter_context(m);
   policy.has_generic_drafter_context =
       paged::paged_mtp_part_block(m) >= 0 || m->drafters.has(DrafterKind::kEagle4);
-  policy.gdp_token_set = gdp_spreads(m);
+  policy.gdp_token_set = m->need.gdp && std::any_of(m->states.gdn.begin(), m->states.gdn.end(), [&](const GdnDims& gd) {
+    return gd.updates > 1 && !gdp_packs(m, gd);
+  });
   policy.moe_raw_up = m->need.moe_raw_up;
   *out_bytes = compute_prefill_workspace_minimum(
       rows, step_kind, policy, [&] { return uint64_t(prefill_max_workspace_bytes(m, rows, enclosing_rows)); },

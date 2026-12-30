@@ -827,7 +827,7 @@ struct PrefillStepFloorPolicy {
   bool has_hc_collapse_step = false;
   bool has_paged_drafter_context = false;
   bool has_generic_drafter_context = false;
-  // A gated delta product's fusion=0 passes also need the token set and every pseudo-row's output.
+  // A gated delta product outside the packed scan needs its float32 token set and, if spread, all outputs.
   bool gdp_token_set = false;
   // Gateless MXFP4 experts whose passes the options make write raw up rows (RowNeeds::moe_raw_up), where the models'
   // sizing quotes passes that stage the activations in 8 bits.
