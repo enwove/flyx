@@ -2120,12 +2120,6 @@ namespace {
 // Check typed options and effective backend options (environment first, last key wins).
 std::string unsupported_load_option(const EngineOptions& opt) {
   const auto value = [&](const char* key) { return interfaces::backend_opt_get(opt.backend_options, key); };
-  const auto hybrid = value("expert_hybrid");
-  const auto path = value("expert_path");
-  if (!hybrid.empty() && hybrid != "0" && hybrid != "1" && hybrid != "2")
-    return "expert_hybrid expects 0 (GPU), 1 or 2 (hybrid). Remove it for automatic scheduling.";
-  if ((path == "hybrid" && hybrid == "0") || (path == "mapped" && (hybrid == "1" || hybrid == "2")))
-    return "expert_path and expert_hybrid conflict. Set only one to choose GPU or hybrid computation.";
   if (const auto v = value("expert_profile"); !v.empty() && v != "0")
     return "expert_profile expects 0 (keep no record of this machine's expert routes). Remove it to keep one.";
   return {};
@@ -2418,7 +2412,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   std::string open_text = clean_backend_opts;
   if (unified_manifest_load_) {
     // Leave omitted expert options unset. The planner can use measured CPU work on cache misses,
-    // while an explicit mapped path or expert_hybrid=0 must keep them on the GPU.
+    // while an explicit mapped path must keep them on the GPU.
     // Honor an explicit --prefill-chunk (including 256) by keeping the lowered prefill width on hosted QSA sessions.
     if (opt_.prefill_chunk > 0 && interfaces::backend_opt_get(open_text, "qsa_rows_cap").empty())
       open_text += ",qsa_rows_cap=0";

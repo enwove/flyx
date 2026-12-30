@@ -595,9 +595,8 @@ struct HybridFinish {
   float situ_beta = 0.f, situ_linear_beta = 0.f;
   bool exact_situ = false;       // the activation as the round's GEMM computes it (moe_situ_exact)
   bool only_if_late = false;     // whole-expert mode: skip when !visit->late (CPU already computed down into box->out)
-  float* out = nullptr;          // as the gate|up GEMM writes: fused moe_act (or act_bf16), else the raw rows
+  float* out = nullptr;          // the gate|up GEMM's fused moe_act or raw rows, or the down GEMM's pairs
   int ld_out = 0;
-  bf16* act_bf16 = nullptr;
   // Optional paged Class 4 expert_group table (group_base != nullptr: late GPU fallback resolves per-group pointers).
   ExpertGroupTable gt{};
   ExpertGroupTable gt_up{};

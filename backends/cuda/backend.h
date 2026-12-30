@@ -342,7 +342,7 @@ struct BackendOptions {
   bool expert_overlap = true;
   bool pass_gather = true;  // prompt passes copy their host-resident experts in waves beside the GEMMs
   bool expert_cache = true;  // rounds replace the experts on the device (runtime/paged/expert_cache.h)
-  // Beside expert_hybrid: the thousandths of a cached layer's missing experts that a sequence's own round leaves to the
+  // With expert_path=hybrid: the thousandths of a cached layer's missing experts that a sequence's own round leaves to the
   // CPU (kernels/launchers/expert_cache.cuh ExpertCacheSplit) in the layers whose experts it computes to the GPU's bits
   // (paged::cache_split_fit), while the others are copied.
   // No share given: auto uses measured costs and an explicit hybrid path takes half.
@@ -363,17 +363,11 @@ struct BackendOptions {
   int expert_cpu_spin_us = 2000;
   // Dense Q4_K MLP CPU offload (-1: auto via planner when Gate 4 bit-exact, 0: off, 1: force CPU for overflow MLPs).
   int dense_cpu = -1;
-  // Hybrid cold experts (weight-offload.md): 0 keeps computation on the GPU, 1 and 2 request CPU work.
-  // The execution plan selects the work to hand over. threads: workers shared with the dense CPU MLPs.
-  // wait_us: how long a round waits for them before computing those experts itself.
-  int expert_hybrid = 0, expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
-  // The cold-expert path (runtime/offload/expert_path.h): 0 auto (the default: as expert_hybrid says), 1 mapped, 2
-  // hybrid (mapped with part of gate|up on the CPU); the option's exact is 1 or 2 once parsed (parse_options: the
-  // GPU's bits under the rounds the options name).  expert_path_cache: the machine's measured rates between loads
-  // (auto, 0 or a folder).
+  // Workers shared with dense CPU MLPs and the time a round waits before computing late experts itself.
+  int expert_hybrid_threads = 0, expert_hybrid_wait_us = 2000;
+  // ExpertPath: automatic, mapped or hybrid. The exact option resolves to mapped or hybrid at open.
   int expert_path = 0;
   std::string expert_path_cache = "auto";
-  bool expert_hybrid_given = false;
   bool packed_blocks = true;     // blocks=bf16 clears it
   int hc_quant = 0;              // hc_quant=0 (off, default), 1 (force Q8_0), auto (-1: Q8_0 on quantized models)
   int embed = 0;                 // embed=auto (0: host memory unless the GPU has room, open_model), host (1), gpu (2)

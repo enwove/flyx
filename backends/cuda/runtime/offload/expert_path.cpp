@@ -40,24 +40,16 @@ std::vector<int> latent_moe_blocks(const flyx_model_desc& d) {
 }
 }  // namespace
 
-const char* expert_path_name(ExpertPath path) {
-  switch (path) {
-    case ExpertPath::mapped: return "mapped";
-    case ExpertPath::hybrid: return "hybrid";
-    default: return "auto";
-  }
-}
-
 bool latent_experts(const flyx_model_desc& d) { return !latent_moe_blocks(d).empty(); }
 
-std::string cpu_path_refusal(const flyx_model_desc& d) {
+std::string cpu_path_refusal(const flyx_model_desc& d, bool packed_blocks) {
   const auto mxfp4_q8 = [&](int w) {
     return w >= 0 && w < d.n_weights && d.weights[w].t && d.weights[w].t->dtype == FLYX_DT_GGML_MXFP4 &&
            d.weights[w].activations == FLYX_ACT_Q8;
   };
   for (const int i : latent_moe_blocks(d)) {
     const flyx_moe_block& e = d.blocks[i].moe;
-    if (e.act == FLYX_MOE_RELU2 && mxfp4_q8(e.gate_up) && mxfp4_q8(e.down)) continue;
+    if (packed_blocks && e.act == FLYX_MOE_RELU2 && mxfp4_q8(e.gate_up) && mxfp4_q8(e.down)) continue;
     return "moe block " + std::to_string(i) + ": its experts have no CPU path (latent experts)";
   }
   return "";
@@ -156,11 +148,6 @@ std::vector<interfaces::RateReading> machine_rate_readings(const std::string& fo
     return measure();
   });
   return readings;
-}
-
-uint64_t expert_path_machine_id_from_string(const std::string& machine) {
-  constexpr unsigned kMachineKeyVersion = 3;
-  return machine.empty() ? 0 : fingerprint_bytes(kFingerprintSeed ^ kMachineKeyVersion, machine.data(), machine.size());
 }
 
 }  // namespace flyx::cuda

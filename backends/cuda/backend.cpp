@@ -573,16 +573,6 @@ const std::vector<OptionSpec>& option_specs() {
        [](const BackendOptions& o, const BackendOptions&) -> std::string {
          return o.dense_cpu < 0 ? "" : "dense_cpu=" + std::to_string(o.dense_cpu);
        }},
-      {"expert_hybrid",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         o->expert_hybrid_given = true;
-         return parse_whole_val(key, val, &o->expert_hybrid, err);
-       },
-       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         return o.expert_hybrid != def.expert_hybrid || o.expert_hybrid_given
-                    ? "expert_hybrid=" + std::to_string(o.expert_hybrid)
-                    : "";
-       }},
       {"expert_path",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "mapped", "hybrid", "exact"}, err)) return false;
@@ -1595,22 +1585,13 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
     const std::string_view options = opts && opts->options ? opts->options : "";
-    if (resolved.expert_hybrid > 2)
-      return fail("CUDA expert_hybrid expects 0, 1 or 2. Remove it for automatic scheduling.");
     const auto path = interfaces::backend_opt_get(options, "expert_path");
     // expert_path=exact, which names no processor, only the GPU's bits, is the mapped path on latent experts.  An
     // option that hands experts to the CPU is refused on a model whose experts it cannot compute.
     if (path == "exact" && latent_experts(*desc)) resolved.expert_path = int(ExpertPath::mapped);
-    const auto given = ExpertPath(resolved.expert_path);
-    if (resolved.expert_hybrid_given && ((given == ExpertPath::hybrid && !resolved.expert_hybrid) ||
-                                        (given == ExpertPath::mapped && resolved.expert_hybrid)))
-      return fail("CUDA expert_path and expert_hybrid conflict. Set only one.");
-    if (const std::string why = cpu_path_refusal(*desc); !why.empty()) {
-      if (given == ExpertPath::hybrid)
-        return fail(why + ". Use expert_path=mapped instead of expert_path=" + expert_path_name(given) + ".");
-      if (resolved.expert_hybrid)
-        return fail(why + ". Use expert_path=mapped instead of expert_hybrid=" +
-                    std::to_string(resolved.expert_hybrid) + ".");
+    if (resolved.expert_path == int(ExpertPath::hybrid)) {
+      const std::string why = cpu_path_refusal(*desc, resolved.packed_blocks);
+      if (!why.empty()) return fail(why + ". Use expert_path=mapped instead of expert_path=hybrid.");
     }
     audit::start(resolved.alloc_audit.c_str());
     // Draft-only experts held in fewer bits: everything below (the estimate, the plan, bind) reads their new views.
@@ -1648,13 +1629,8 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       resolved.cpu_quota_milli = opts->cpu_quota_milli;
       resolved.round_rows = opts->round_rows > 0 ? opts->round_rows : 1;
     }
-    std::string nvfp4_decode, expert_path;
+    std::string nvfp4_decode;
     resolve_nvfp4_decode(*desc, &resolved, &nvfp4_decode);
-    try {
-      resolve_expert_path(&resolved, &expert_path);
-    } catch (const std::exception& e) {
-      return fail_exception(e, "open_model: ");
-    }
     if (!nvfp4_inputs(*desc, &resolved.kernels.prefill_fp4, &err)) return fail(err);
     if (resolved.embed == 0) {
       // embed=auto: host memory frees the table's GPU memory for a few kilobytes of reads a token; where 32 GB stay
@@ -1752,7 +1728,6 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       const std::string table = gemm_tuning_label(m->opt.kernels.tuning, m->opt.kernels.tuning_arch, dev_cc);
       std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s\n", describe(m->opt).c_str(), table.c_str());
       if (!nvfp4_decode.empty()) std::fprintf(stderr, "flyx-cuda: NVFP4 decode %s\n", nvfp4_decode.c_str());
-      if (!expert_path.empty()) std::fprintf(stderr, "flyx-cuda: expert path %s\n", expert_path.c_str());
       // (tests/e2e/inkling2_test.cpp reads this line)
       if (far_table != m->opt.kernels.attn_round_far)
         std::fprintf(stderr,

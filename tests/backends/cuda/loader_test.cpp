@@ -3635,28 +3635,29 @@ void experts_without_cpu_path() {
   using M = ::flyx::test::LatentExperts;
   const std::string at = "moe block " + std::to_string(M::kMoe) + ": its experts have no CPU path ";
   M model;
-  require(cpu_path_refusal(model.desc) == at + "(latent experts)", "NemoChonk's experts in float32");
+  require(cpu_path_refusal(model.desc, true) == at + "(latent experts)", "NemoChonk's experts in float32");
   {
     M mx;
     const flyx_moe_block& e = mx.blocks[M::kMoe].moe;
     for (const int w : {e.gate_up, e.down}) {
-      require(!cpu_path_refusal(mx.desc).empty(), "one of the two projections in MXFP4 on 8-bit inputs: refused");
+      require(!cpu_path_refusal(mx.desc, true).empty(), "one of the two projections in MXFP4 on 8-bit inputs: refused");
       mx.views[size_t(w)].dtype = FLYX_DT_GGML_MXFP4;
       mx.weights[size_t(w)].activations = FLYX_ACT_Q8;
     }
-    require(cpu_path_refusal(mx.desc).empty() && latent_experts(mx.desc), "both in MXFP4 on 8-bit inputs: taken");
-    for (const char* opt : {"expert_path=exact,expert_hybrid=1", "expert_hybrid=2,expert_path=exact"})
-      require(open_refusal(mx.desc, opt) == "CUDA expert_path and expert_hybrid conflict. Set only one.", opt);
+    require(cpu_path_refusal(mx.desc, true).empty() && latent_experts(mx.desc), "both in MXFP4 on 8-bit inputs: taken");
+    require(open_refusal(mx.desc, "blocks=bf16,expert_path=hybrid") ==
+                at + "(latent experts). Use expert_path=mapped instead of expert_path=hybrid.",
+            "expanding MXFP4 experts to bf16 removes the CPU path");
     mx.weights[size_t(e.down)].activations = FLYX_ACT_FORMAT;
-    require(cpu_path_refusal(mx.desc) == at + "(latent experts)", "MXFP4 on other inputs: refused");
+    require(cpu_path_refusal(mx.desc, true) == at + "(latent experts)", "MXFP4 on other inputs: refused");
   }
   {
     M wide;  // its latent layer dense: the squared-ReLU experts on hidden rows alone
     wide.blocks[M::kMoe] = wide.blocks[M::kSwiglu];
-    require(cpu_path_refusal(wide.desc).empty(), "squared-ReLU experts on the hidden rows: no option refused");
+    require(cpu_path_refusal(wide.desc, true).empty(), "squared-ReLU experts on the hidden rows: no option refused");
     wide.blocks[M::kWide].moe.act = FLYX_MOE_SWIGLU;
     wide.blocks[M::kWide].moe.latent = M::kLatent;
-    require(cpu_path_refusal(wide.desc) ==
+    require(cpu_path_refusal(wide.desc, true) ==
                 "moe block " + std::to_string(M::kWide) + ": its experts have no CPU path (latent experts)",
             "latent experts");
   }
@@ -3666,15 +3667,12 @@ void experts_without_cpu_path() {
     draft.blocks[M::kMlp] = flyx_block{};
     draft.blocks[M::kMlp].kind = FLYX_BLOCK_MTP;
     draft.blocks[M::kMlp].mtp.mlp = M::kMoe;
-    require(cpu_path_refusal(draft.desc).empty(), "an MTP layer's experts are the drafter's");
+    require(cpu_path_refusal(draft.desc, true).empty(), "an MTP layer's experts are the drafter's");
   }
-  for (const char* option : {"expert_path=hybrid", "expert_hybrid=1", "expert_hybrid=2"}) {
-    const std::string error = open_refusal(model.desc, option);
-    require(error == at + "(latent experts). Use expert_path=mapped instead of " + option + ".",
-            (std::string("open refuses ") + option + " (" + error + ")").c_str());
-  }
-  for (const char* option : {"", "expert_path=auto", "expert_path=mapped", "expert_path=mapped,expert_hybrid=0",
-                             "expert_path=exact", "expert_path=exact,expert_hybrid=0",
+  require(open_refusal(model.desc, "expert_path=hybrid") ==
+              at + "(latent experts). Use expert_path=mapped instead of expert_path=hybrid.",
+          "open refuses hybrid computation on unsupported latent experts");
+  for (const char* option : {"", "expert_path=auto", "expert_path=mapped", "expert_path=exact",
                              "expert_path=exact,moe_nvfp4_rounds=mma"}) {
     const flyx_backend_api* api = flyx_backend_get_api();
     flyx_open_options opts{};
@@ -5887,19 +5885,9 @@ void env_aliases() {
   const KernelOptions given = resolved("sc_cluster=1,warm=0,side_companion=0", empty).kernels;
   require(given.sc_cluster == 1 && given.warm == 0 && !given.side_companion, "options beside empty variables");
 
-  // expert_hybrid is 0, 1 or 2 as docs/server.md documents.
-  for (const auto& [text, want] : {std::pair{"expert_hybrid=0", 0}, std::pair{"expert_hybrid=1", 1},
-                                   std::pair{"expert_hybrid=2", 2}}) {
-    BackendOptions o;
-    o.expert_hybrid = want ? 0 : 1;
-    std::string err;
-    require(parse_options(text, &o, &err) && o.expert_hybrid == want, text);
-  }
   // Only automatic placement with no explicit share may price a cache handoff.
   for (const auto& [text, want] : {std::pair{"expert_path=auto", true}, std::pair{"expert_path=mapped", false},
-                                   std::pair{"expert_path=hybrid", false}, std::pair{"expert_hybrid=0", false},
-                                   std::pair{"expert_hybrid=1", false}, std::pair{"expert_hybrid=2", false},
-                                   std::pair{"expert_cache_cpu_share=0", false},
+                                   std::pair{"expert_path=hybrid", false}, std::pair{"expert_cache_cpu_share=0", false},
                                    std::pair{"expert_cache_cpu_share=500", false},
                                    std::pair{"expert_cache=0", false}, std::pair{"moe_tables=0", false}}) {
     BackendOptions o;
@@ -6010,7 +5998,6 @@ void env_aliases() {
     require(is(load("moe_nvfp4_rounds=mma"), {kNvfp4RoundsMma, false, true}) &&
                 is(load("moe_situ=fast"), {kNvfp4RoundsQ8, false, true}) &&
                 is(load("expert_path=mapped"), q8exact) &&
-                is(load("expert_path=mapped,expert_hybrid=0"), q8exact) &&
                 is(load("expert_path=mapped,moe_situ=fast"), {kNvfp4RoundsQ8, false, true}) &&
                 is(load("moe_nvfp4_rounds=q8"), q8exact) &&
                 is(load("moe_pairs_f16=0"), {kNvfp4RoundsQ8, true, false}) && is(load("moe_pairs_f16=auto"), q8exact),
@@ -6894,15 +6881,15 @@ void plan_facts_static_key_and_cache() {
   o.cpu_cap = &live_cap;
   o.cpu_quota_milli = 8000;
   o.cpu_brand = "test-cpu";
-  const uint64_t k_before = expert_path_machine_key(o);
+  const auto k_before = expert_path_machine(o);
   live_cap = 1;  // simulate live CoreLedger leases reducing *cpu_cap
-  const uint64_t k_after = expert_path_machine_key(o);
-  require(k_before == k_after && k_before != 0,
-          "expert_path_machine_key must stay invariant when live *cpu_cap changes");
+  const auto k_after = expert_path_machine(o);
+  require(k_before == k_after && !k_before.empty(),
+          "expert_path_machine must stay invariant when live *cpu_cap changes");
   o.cpu_quota_milli = 1000;
-  const uint64_t k_quota = expert_path_machine_key(o);
+  const auto k_quota = expert_path_machine(o);
   require(cpu_static_threads(8000) == 1 || k_quota != k_before,
-          "expert_path_machine_key tracks static cpu_quota_milli");
+          "expert_path_machine tracks static cpu_quota_milli");
 }
 
 // An NVFP4 expert file's decode resolution (resolve_nvfp4_decode) beside a draft-only MTP MoE block of other blocks,
@@ -7050,9 +7037,9 @@ void nvfp4_experts_and_rates_keys() {
     const BackendOptions pool128 = resolved("expert_threads=128", {});
     const BackendOptions pool_huge = resolved("expert_threads=1000000", {});
     require(expert_path_rates_key_for_test(pool64) == expert_path_rates_key_for_test(pool_huge),
-            "expert_threads is capped to ColdPool's 64-thread limit in v4 rate probes");
-    require(expert_path_machine_key(pool64) != expert_path_machine_key(pool128),
-            "R2-L1: legacy v3 machine identity preserves explicit expert_threads > 64");
+            "expert_threads is capped to ColdPool's 64-thread limit in rate probes");
+    require(expert_path_machine(pool64) == expert_path_machine(pool128),
+            "rate measurements share one identity at the worker limit");
     const auto mx = expert_path_rates_key_for_test(pool64, 256, 512);
     require(mx && mx != expert_path_rates_key_for_test(pool64, 256) &&
                 mx != expert_path_rates_key_for_test(pool64, 256, 768) &&

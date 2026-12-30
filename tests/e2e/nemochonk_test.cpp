@@ -47,8 +47,8 @@
 //                  engine copy's), and the MTP's sampled ones plain decoding's; a prompt that spells [IMG] with no
 //                  image takes none of its rows; a chat's images, a user turn's beside text that spells [IMG] and
 //                  those of parallel calls' results in any order, each where its own message is written;
-//   test_refusals  --lora and --drafter dflash2 through Engine, and on CUDA the expert paths that hand experts to
-//                  the CPU; binary16 K/V by default.
+//   test_refusals  --lora and --drafter dflash2 through Engine; binary16 K/V by default.
+//   test_hybrid_options  CUDA, forced hybrid execution on latent experts, accepted for MXFP4 and refused for F32.
 // The file-level refusals are nemochonk_open's (tests/models/nemochonk_open_test.cpp).
 //
 //   nemochonk_e2e_test <nemochonk assets dir> [cpu_ref [nano|flash [F32|BF16|MXFP4]] | cuda [unfused|offload]]
@@ -75,6 +75,7 @@
 #include "core/exec/plans.h"
 #include "core/exec/request.h"
 #include "core/exec/unified_session_capacity.h"
+#include "core/interfaces/options.h"
 #include "core/os/os.h"
 #include "core/plan/unified_planner.h"
 #include "core/session/session.h"
@@ -1359,8 +1360,8 @@ std::string placement_refusal(const Json& rules, const plan::UnifiedPlan& p, boo
 // of bf16, which rounds read through the layer's group tables) take the decode expert cache: its rounds copy the cold
 // experts they route to over resident ones, and give the same bits, and so do the same placements with the cache off
 // (expert_cache=0), whose rounds copy none.
-// On the MXFP4 experts the CPU also computes part of the cache's misses (expert_hybrid=1), in time or late,
-// as checked in the backend's verbose report. The F32 sets refuse this option (test_refusals).
+// On the MXFP4 experts the CPU also computes part of the cache's misses (expert_path=hybrid), in time or late,
+// as checked in the backend's verbose report. The F32 sets refuse this option (test_hybrid_options).
 void test_offload(const FileSet& set) {
   const Json host = {{"kind", "expert_group"}, {"keep", "host_read"}};
   const Json streamed = {{"kind", "expert_group"}, {"keep", "streamed"}};
@@ -1385,10 +1386,10 @@ void test_offload(const FileSet& set) {
        Json::array({host}), 1, true},
       {"mapped, an expert an object, a few in rounds, the cache off", "expert_path=mapped,expert_cache=0",
        Json::array({host}), 1, true},
-      {"mapped, an expert an object, a few in rounds, the CPU computing part of the misses", "expert_hybrid=1",
+      {"hybrid, an expert an object, a few in rounds, the CPU computing part of the misses", "expert_path=hybrid",
        Json::array({host}), 1, true},
-      {"mapped, an expert an object, a few in rounds, the CPU computing misses, its answers late",
-       "expert_hybrid=1,expert_cache_cpu_share=1000,expert_hybrid_wait_us=0", Json::array({host}), 1, true},
+      {"hybrid, an expert an object, a few in rounds, the CPU computing misses, its answers late",
+       "expert_path=hybrid,expert_cache_cpu_share=1000,expert_hybrid_wait_us=0", Json::array({host}), 1, true},
   };
   const int few = set.flavour == "nano" ? 6 : 8;  // of 16 and 24 experts, 4 and 6 of them a token's
   const auto start = ints(long_case(set).at("prompt"));
@@ -1411,7 +1412,7 @@ void test_offload(const FileSet& set) {
       Placed& want = bank_inputs ? bank_resident : resident;
       const std::string what = set.label() + ", " + (passes.sub_rows ? "layer by layer, " : "") + "experts " + r.name;
       const bool from_pageable = r.options.find("pinned_host_mb") != std::string::npos;
-      const bool split = r.options.find("expert_hybrid=1") != std::string::npos;
+      const bool split = interfaces::backend_opt_get(r.options, "expert_path") == "hybrid";
       if (split && set.name == "F32") continue;
       std::unique_ptr<flyx::test::StderrCapture> log;
       if (split)
@@ -1897,18 +1898,17 @@ void test_refusals(const FileSet& set, const std::string& backend, bool fused) {
 
 void test_hybrid_options(const FileSet& s, bool fused) {
   if (s.flavour != "nano" || s.name == "BF16") return;
-  for (const char* given : {"expert_path=hybrid", "expert_hybrid=1"}) {
-    EngineOptions o = options(s, "cuda", fused, Mode::kPlain);
-    o.backend_options += std::string(o.backend_options.empty() ? "" : ",") + given;
-    if (s.name == "F32") {
-      Engine e;
-      std::string err;
-      const bool loaded = e.load(s.model, o, &err);
-      check(!loaded && err.find(std::string("Use expert_path=mapped instead of ") + given + ".") != std::string::npos,
-            s.label() + ", " + given + ": refused, naming expert_path=mapped (" + err + ")");
-    } else {
-      check(load(s, o) != nullptr, s.label() + ", " + given + ": loads");
-    }
+  EngineOptions o = options(s, "cuda", fused, Mode::kPlain);
+  if (!o.backend_options.empty()) o.backend_options += ",";
+  o.backend_options += "expert_path=hybrid";
+  if (s.name == "F32") {
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(s.model, o, &err);
+    check(!loaded && err.find("Use expert_path=mapped instead of expert_path=hybrid.") != std::string::npos,
+          s.label() + ", expert_path=hybrid: refused, naming expert_path=mapped (" + err + ")");
+  } else {
+    check(load(s, o) != nullptr, s.label() + ", expert_path=hybrid: loads");
   }
 }
 

@@ -187,14 +187,13 @@ automatic choice on a server. See [plan files](../../tools/plans/README.md) for 
 
 ## Routed experts
 
-Leave the expert options unset for automatic routing. Use `expert_path=mapped` or `expert_hybrid=0`
-for GPU-only execution. `expert_path=hybrid`, `expert_hybrid=1` and `expert_hybrid=2` all request CPU
-work for eligible pinned groups. Each layer's capabilities determine which projections the CPU can run.
-Conflicting options fail at load.
+The default is `expert_path=auto`. Use `expert_path=mapped` to run experts on the GPU
+or `expert_path=hybrid` to request CPU work for eligible pinned groups. Each layer's capabilities
+determine which projections the CPU can run.
 
-On NemoChonk's latent experts, `expert_path=exact` resolves to `mapped` before the conflict check.
+On NemoChonk's latent experts, `expert_path=exact` resolves to `mapped`.
 The CPU can handle individual [decode cache misses](#decode-expert-cache) only for squared ReLU experts
-with MXFP4 weights and 8-bit inputs. For other latent experts, requesting hybrid execution fails at load
+with packed MXFP4 weights and 8-bit inputs. For other latent experts, requesting hybrid execution fails at load
 and names the block. Use a prefill plan to control placement. See [backend options](../server.md).
 
 **Paged CPU work.** The model owns one `CpuExecution` and shares its workers across sessions.

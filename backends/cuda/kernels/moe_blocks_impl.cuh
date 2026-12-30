@@ -3485,10 +3485,8 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
     const float* raw = a.box->out() + size_t(q) * a.box->ld_out;
     const size_t at = size_t(v.pair[q]) * a.ld_out + col;
     if constexpr (FUSE_ACT) {
-      const float value =
+      a.out[at] =
           moe_situ(__ldcv(raw + col), __ldcv(raw + col + a.I), a.situ_beta, a.situ_linear_beta, a.exact_situ);
-      if (a.act_bf16) a.act_bf16[at] = __float2bfloat16_rn(value);
-      else a.out[at] = value;
     } else {
       a.out[at] = __ldcv(raw + (DOWN ? 0 : a.col_off) + col);
     }
@@ -3512,8 +3510,7 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
     resolve_expert_group_gu<false, FUSE_ACT>(a.gt, a.gt_up, local_slot, W, D, RS, W_up, D_up, RS_up, mact, a.I);
     moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, W, D, RS, W_up, D_up, RS_up,
                                         a.N, DOWN ? a.N : a.I, a.K, local_slot, 1, &pair, &row, a.situ_beta,
-                                        a.situ_linear_beta, a.out, a.ld_out, DOWN ? nullptr : a.act_bf16,
-                                        a.exact_situ, mact);
+                                        a.situ_linear_beta, a.out, a.ld_out, nullptr, a.exact_situ, mact);
   }
 }
 

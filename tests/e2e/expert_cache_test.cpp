@@ -23,6 +23,7 @@
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/exec/scheduler.h"
+#include "core/interfaces/options.h"
 #include "core/session/session.h"
 #include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
@@ -46,8 +47,8 @@ struct Model {
   std::string sidecar;  // the file of its MTP layer (none: the model's own)
   bool shares_rounds = false;  // its rounds of several sequences run their rows together (one launch, BatchRounds)
   bool loop_bits = true;  // its rounds through the per-group loop (moe_tables=0) give the table kernels' bits
-  // Its MoE blocks run on latent rows: a cache's copies beside the block's projections, and with expert_hybrid=1 part
-  // of the cache's misses the CPU's (expert_cache_cpu_share).
+  // Its MoE blocks run on latent rows. With expert_path=hybrid the CPU takes a share of the cache's misses
+  // (expert_cache_cpu_share) alongside the cache's copies and the block's projections.
   bool latent = false;
   // Its rounds route their latent experts from the side rows ahead of the mixer (a router of more than 256 experts):
   // it runs only the cases whose rounds do, each checking in the backend's verbose report as the model closes that
@@ -59,24 +60,16 @@ struct Model {
 // (its verbose report as the model closes; -1 where it does not say).
 long routed_ahead(const std::string& log) { return test::reported_before(log, " latent MoE blocks routed ahead"); }
 
-// Whether a case's rounds leave the CPU part of their cache's misses.
-bool splits(const Model& m, const std::string& backend_options) {
-  return m.latent && backend_options.find("expert_hybrid=1") != std::string::npos &&
-         backend_options.find("expert_cache_cpu_share=0") == std::string::npos;
-}
-bool answers_late(const std::string& backend_options) {
-  return backend_options.find("expert_hybrid_wait_us=0") != std::string::npos;
-}
-
-// What the backend's verbose report must say of a case's rounds (Model::routes_ahead, splits): the process's stderr
-// from construction to check_ran, the engines closed by then.  `part` names its file, one for each that may be open at
-// once.  A case whose report nothing is asked of captures nothing.
+// What the backend's verbose report must say of a case's rounds, from construction to check_ran, the engines closed
+// by then.  `part` names its file, one for each that may be open at once.  A case with no checks captures nothing.
 struct RoundsLog {
-  RoundsLog(const Model& m, const std::string& backend_options, const char* part)
-      : ahead(m.routes_ahead), split(splits(m, backend_options)), late(answers_late(backend_options)),
-        all_misses(split && backend_options.find("expert_cache_cpu_share=1000") != std::string::npos),
-        gpu_only(m.latent && (backend_options == "expert_hybrid=0" || backend_options == "expert_path=mapped" ||
-                              backend_options == "expert_hybrid=1,expert_cache_cpu_share=0")) {
+  RoundsLog(const Model& m, const std::string& backend_options, const char* part) : ahead(m.routes_ahead) {
+    const auto path = interfaces::backend_opt_get(backend_options, "expert_path");
+    const auto share = interfaces::backend_opt_get(backend_options, "expert_cache_cpu_share");
+    split = m.latent && path == "hybrid" && share != "0";
+    late = interfaces::backend_opt_get(backend_options, "expert_hybrid_wait_us") == "0";
+    all_misses = split && share == "1000";
+    gpu_only = m.latent && (path == "mapped" || path == "exact" || (path == "hybrid" && share == "0"));
     if (reported())
       log = std::make_unique<StderrCapture>(std::filesystem::temp_directory_path() /
                                             ("expert_cache_test_rounds_" + m.name + "_" + part + ".log"));
@@ -531,19 +524,19 @@ void model_cases(const Model& m, const char* only) {
   if (only) cases = {{only, Case::kEither}};
   else if (m.routes_ahead) cases.erase(cases.begin() + 5, cases.end());  // plain, graphs=0, fusion=0 and pdl
   if (!only && m.latent) {
-    cases.push_back({"expert_hybrid=0", Case::kCache});
     cases.push_back({"expert_path=mapped", Case::kCache});
-    cases.push_back({"expert_hybrid=1,expert_cache_cpu_share=0", Case::kCache});
+    cases.push_back({"expert_path=hybrid,expert_cache_cpu_share=0", Case::kCache});
     // The CPU computes part of each layer's missing experts, or every one it may; answers no round waits for, which
     // the GPU computes itself (and the next visit leaves the CPU nothing where the last is still unanswered).
-    for (const Case& c : {Case{"expert_hybrid=1", Case::kCache}, Case{"expert_hybrid=1,graphs=0", Case::kCache},
-                          Case{"expert_hybrid=1,fusion=0", Case::kCache, true},
-                          Case{"expert_hybrid=1,expert_cache_cpu_share=1000", Case::kCache},
-                          Case{"expert_hybrid=1,expert_hybrid_wait_us=0", Case::kCache}})
+    for (const Case& c : {Case{"expert_path=hybrid", Case::kCache},
+                          Case{"expert_path=hybrid,graphs=0", Case::kCache},
+                          Case{"expert_path=hybrid,fusion=0", Case::kCache, true},
+                          Case{"expert_path=hybrid,expert_cache_cpu_share=1000", Case::kCache},
+                          Case{"expert_path=hybrid,expert_hybrid_wait_us=0", Case::kCache}})
       cases.push_back(c);
   } else if (!only) {
     // The CPU computes the cold experts it has kernels for; the others are cached.
-    cases.push_back({"expert_hybrid=1", Case::kEither});
+    cases.push_back({"expert_path=hybrid", Case::kEither});
   }
   auto whole = load(m, options("", -1), m.name);
   const auto want = conversations(*whole);
@@ -557,8 +550,8 @@ void model_cases(const Model& m, const char* only) {
           what + ": " + std::to_string(together) + " of them with their rows together");
     if (m.latent) {
       // Shared rounds leave the CPU none of their misses, the same sessions' rounds alone some.
-      const std::string split = what + ", expert_hybrid=1";
-      check(batched(m, *whole, "expert_hybrid=1", split) > 0 || !m.shares_rounds,
+      const std::string split = what + ", expert_path=hybrid";
+      check(batched(m, *whole, "expert_path=hybrid", split) > 0 || !m.shares_rounds,
             split + ": rounds with their rows together");
     }
     served(m, m.name + ", " + std::to_string(m.experts) + " experts a layer, a server's requests");
@@ -587,13 +580,13 @@ void model_cases(const Model& m, const char* only) {
             what + ": no round replaced an expert (" + counted(s) + ")");
     if (only) std::printf("%s: %s\n", what.c_str(), counted(s).c_str());
     // (turns' prompt passes run under a decode layout: the GPU must reach every expert from there.)
-    if (c.options.find("expert_hybrid") != std::string::npos && !m.latent) continue;
+    if (!m.latent && interfaces::backend_opt_get(c.options, "expert_path") == "hybrid") continue;
     std::unique_ptr<Engine> same;
     if (c.own) same = load(m, options(c.options, -1), what);
     turns(same ? *same : *whole, *e, 0, what);
     e.reset();
     log.check_ran(what);
-    if (c.options == "expert_hybrid=1") graphed(m, what, c.options);
+    if (c.options == "expert_path=hybrid") graphed(m, what, c.options);
   }
   if (!only && !m.routes_ahead) {
     // A load whose plan leaves each layer's residents no host copy: a round that replaces one puts its bytes in the
@@ -625,8 +618,8 @@ void model_cases(const Model& m, const char* only) {
   };
   std::vector<Drafted> drafted = {{false, ""}, {true, ""}};
   if (m.latent)
-    for (const char* split : {"expert_hybrid=1", "expert_hybrid=1,expert_cache_cpu_share=1000",
-                              "expert_hybrid=1,expert_hybrid_wait_us=0"})
+    for (const char* split : {"expert_path=hybrid", "expert_path=hybrid,expert_cache_cpu_share=1000",
+                              "expert_path=hybrid,expert_hybrid_wait_us=0"})
       drafted.push_back({true, split});
   for (const auto& [mtp, extra] : drafted) {
     if (only || (mtp && !m.mtp) || (!mtp && m.routes_ahead)) continue;

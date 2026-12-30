@@ -110,15 +110,6 @@ int main() {
                               0xcd49682674cba3dfull,
                   "fingerprint_bytes: FNV-1a over zero-padded little-endian words at any address and length");
     }
-    // M7: plan calibration machine ID stays pinned to v3 hash seed independent of rates cache version bumps, and
-    // returns 0 on empty identity strings.
-    {
-      const std::string id = "RTX 5070 Ti|0000:01:00|58000|9800X3D|7|6";
-      const uint64_t want_v3 = cuda::fingerprint_bytes(cuda::kFingerprintSeed ^ 3u, id.data(), id.size());
-      const uint64_t got_v3 = cuda::expert_path_machine_id_from_string(id);
-      test::check(got_v3 == want_v3 && got_v3 != key && cuda::expert_path_machine_id_from_string("") == 0,
-                  "M7: machine ID hash stays pinned to v3 seed (decoupled from the rates' key) and maps empty to 0");
-    }
     // Fast-path hybrid eligibility (Gate 4): all 9 hybrid block types (IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, Q4_K,
     // Q8_0, MXFP4, FLYX_DT_GGML_NVFP4) with exact split-plane layout alignment.
     {
@@ -1606,10 +1597,11 @@ int main() {
         hj.rows = 1;
         hj.x_rows[0] = hj.out_rows[0] = 0;
 
+        test::check(!fresh.reserve_scratch({.max_down_I = -1}) && !fresh.reserve_scratch({.max_down_I = 100}),
+                    "reserve_scratch rejects negative or unaligned intermediate widths");
+        const cuda::HybridScratchShape whole{.max_down_I = 256};
         cuda::HybridPool::fail_scratch_for_test.store(true, std::memory_order_relaxed);
-        test::check(!fresh.reserve_whole(256), "reserve_whole returns false cleanly on allocation failure");
-        test::check(!fresh.reserve_whole(0) && !fresh.reserve_whole(100),
-                    "reserve_whole rejects non-positive or unaligned intermediate widths");
+        test::check(!fresh.reserve_scratch(whole), "reserve_scratch returns false cleanly on allocation failure");
         gen = cuda::hybrid_next_gen(gen);
         fresh.wake();
         box->doorbell = gen;
@@ -1617,11 +1609,9 @@ int main() {
         test::check(box->ticket == (gen | cuda::kHybridRefused),
                     "unreserved HybridPool refuses whole-expert visit cleanly on allocation failure");
 
-        // Once reserve_whole(256) succeeds before dispatch, per-shape start() sizing happens on warmup visits
-        // (one per Visit slot); subsequent visits need no allocation and succeed even when fail_scratch_for_test
-        // is re-armed.
+        // Reserve the down rows, then warm up the remaining buffers in both visit slots.
         cuda::HybridPool::fail_scratch_for_test.store(false, std::memory_order_relaxed);
-        test::check(fresh.reserve_whole(256), "reserve_whole pre-sizes both Visit slots before dispatch");
+        test::check(fresh.reserve_scratch(whole), "reserve_scratch pre-sizes both Visit slots before dispatch");
         for (int w = 0; w < 2; ++w) {
           gen = cuda::hybrid_next_gen(gen);
           fresh.wake();

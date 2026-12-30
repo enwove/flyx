@@ -3931,7 +3931,7 @@ void pass_gather_copy(const GroupedGatherPlanes& planes, const int* order, const
 }
 
 static void hybrid_finish_bf16(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st) {
-  if (a.act_bf16 || !a.xf || !a.out || (!a.gt.group_base && !a.W))
+  if (!a.xf || !a.out || (!a.gt.group_base && !a.W))
     throw std::logic_error("hybrid_finish: bf16 experts take and give float32 rows");
   if (pairs <= 0) return;
   const dim3 grid(ceil_div(fuse_act ? a.I : a.N, kMoeWarps * (fuse_act ? kBf16GuCols : kBf16DownCols)), pairs);

@@ -220,11 +220,11 @@ double cached_rate(const BackendOptions& o, const char* what, const char* shape,
     }
     return {};
   };
-  const uint64_t machine = expert_path_machine_key(o);
+  const std::string machine = expert_path_machine(o);
   const std::vector<double> best =
-      machine ? interfaces::best_rates(machine_rate_readings(
-                    o.expert_path_cache, what, std::to_string(machine) + "|" + shape, 1, measure))
-              : measure();  // no device to name: nothing to keep it under
+      machine.empty() ? measure()
+                      : interfaces::best_rates(machine_rate_readings(o.expert_path_cache, what, machine + "|" + shape,
+                                                                      1, measure));
   return best.empty() ? 0 : best[0];
 }
 

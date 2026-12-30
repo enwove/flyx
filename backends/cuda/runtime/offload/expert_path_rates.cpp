@@ -418,7 +418,9 @@ CpuIsa hybrid_isa(const BackendOptions& o) {
   return o.expert_simd >= 512 ? widest : o.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2) : CpuIsa::scalar;
 }
 
-std::string path_machine_prefix(const BackendOptions& o) {
+}  // namespace
+
+std::string expert_path_machine(const BackendOptions& o) {
   int device = 0, driver = 0;
   cudaDeviceProp p{};
   const cudaError_t dev_err = cudaGetDevice(&device);
@@ -444,35 +446,19 @@ std::string path_machine_prefix(const BackendOptions& o) {
                 unsigned(p.pciDeviceID), driver);
   s += part;
   s += o.cpu_brand;
-  return s;
-}
-
-int legacy_cpu_threads(const BackendOptions& o) {
-  if (o.expert_threads > 0) return o.expert_threads;
-  return cpu_static_threads(o.cpu_quota_milli);
-}
-
-// Stable v3 identity format, unchanged by rates cache schema bumps
-// or the execution pool's thread clamp on explicit expert_threads > 64.
-std::string path_machine_v3(const BackendOptions& o) {
-  std::string s = path_machine_prefix(o);
-  if (s.empty()) return s;
-  char part[128];
-  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d", legacy_cpu_threads(o), effective_hybrid_threads(o), o.expert_simd,
-                int(o.expert_cpu_kernels), int(hybrid_isa(o)));
-  s += "|planes";  // the retired expert_cpu_planes' default, kept so cached calibrations keep their key
+  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d", cpu_path_threads(o), effective_hybrid_threads(o),
+                o.expert_simd, int(o.expert_cpu_kernels), int(hybrid_isa(o)));
   return s + part;
 }
 
-// What the rates cache depends on: hardware, driver, thread counts, ISA limits and both projection widths.
+namespace {
+
 std::string path_rates_machine(const BackendOptions& o, int K, int inter) {
-  std::string s = path_machine_prefix(o);
+  std::string s = expert_path_machine(o);
   if (s.empty()) return s;
-  char part[128];
-  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d|K%d", cpu_path_threads(o), effective_hybrid_threads(o),
-                o.expert_simd, int(o.expert_cpu_kernels), int(hybrid_isa(o)), K);
-  if (inter) return s + part + "|mxfp4-1-I" + std::to_string(inter);
-  return s + part;
+  s += "|K" + std::to_string(K);
+  if (inter) s += "|mxfp4-1-I" + std::to_string(inter);
+  return s;
 }
 
 std::optional<bool> query_can_map_host_memory() {
@@ -612,10 +598,6 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source, int ex
   return r;
 }
 
-uint64_t expert_path_machine_key(const BackendOptions& o) {
-  return expert_path_machine_id_from_string(path_machine_v3(o));
-}
-
 namespace {
 
 // One CPU kernel's rates on `threads` threads (kernel: its name in the file's and in the key).
@@ -731,23 +713,6 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
          " (auto, NVFP4 expert file): moe_nvfp4_rounds=" + (c.rounds == kNvfp4RoundsQ8 ? "q8" : "mma") +
          (rounds_given ? " (given)" : "") + ", moe_situ=" + (c.exact_situ ? "exact" : "fast") +
          (o->moe_situ_given ? " (given)" : "") + (o->expert_cpu_kernels ? "" : ", expert_cpu_kernels=0");
-}
-
-void resolve_expert_path(BackendOptions* o, std::string* why) {
-  // auto leaves expert_hybrid as given: every expert starts on the device (the planner places the cold ones), so no
-  // machine rates choose a path at open.
-  const auto path = ExpertPath(std::clamp(o->expert_path, 0, 2));
-  switch (path) {
-    case ExpertPath::mapped:
-      o->expert_hybrid = 0;
-      break;
-    case ExpertPath::hybrid:
-      o->expert_hybrid = std::max(1, o->expert_hybrid);
-      break;
-    default:
-      break;
-  }
-  if (why) *why = path == ExpertPath::automatic ? std::string() : std::string(expert_path_name(path)) + " (the option)";
 }
 
 }  // namespace flyx::cuda

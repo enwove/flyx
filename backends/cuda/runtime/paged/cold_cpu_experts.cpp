@@ -218,13 +218,14 @@ static bool cache_split_enabled(const flyx_bmodel* m) {
 }
 
 bool cache_split_auto(const flyx_bmodel* m) {
-  return cache_split_enabled(m) && !m->opt.expert_hybrid_given && !m->opt.expert_hybrid &&
-         m->opt.expert_path == int(ExpertPath::automatic) && m->opt.expert_cache_cpu_share < 0;
+  return cache_split_enabled(m) && m->opt.expert_path == int(ExpertPath::automatic) &&
+         m->opt.expert_cache_cpu_share < 0;
 }
 
 bool cache_split_asked(const flyx_bmodel* m) {
   if (!m || !m->cpu_execution) return false;
-  if (m->opt.expert_hybrid > 0) return cache_split_enabled(m) && m->opt.expert_cache_cpu_share != 0;
+  if (m->opt.expert_path == int(ExpertPath::hybrid))
+    return cache_split_enabled(m) && m->opt.expert_cache_cpu_share != 0;
   return cache_split_auto(m);
 }
 
@@ -286,8 +287,7 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
   HybridScratchShape scratch_shape{};
   int max_K = 0, max_N = 0, eligible = 0, splits = 0;
   bool any_down = false;
-  std::vector<uint8_t> layer_ok(st.expert_layers.size(), 0);
-  std::vector<uint8_t> layer_down(st.expert_layers.size(), 0);
+  std::vector<ColdCpuLayerFit> layers(st.expert_layers.size());
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {
     if (layer_splits_misses(m, st, li)) {
       const ExpertLayer& el = st.expert_layers[li];
@@ -296,14 +296,9 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
       ++splits;
       continue;
     }
-    const ColdCpuLayerFit fit = cold_cpu_layer_fit(m, st, li, &scratch_shape, &max_K, &max_N);
-    if (!fit.gate_up) continue;
-    layer_ok[li] = 1;
-    ++eligible;
-    if (fit.whole) {
-      layer_down[li] = 1;
-      any_down = true;
-    }
+    layers[li] = cold_cpu_layer_fit(m, st, li, &scratch_shape, &max_K, &max_N);
+    eligible += layers[li].gate_up;
+    any_down |= layers[li].whole;
   }
   if (eligible + splits == 0) {
     if (why) *why = "no layer's cold experts can run on the CPU";
@@ -333,24 +328,16 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
     if (why) *why = "the CPU workers' scratch could not be reserved";
     return false;
   }
-  if ((any_down || splits) && !pool->reserve_whole(scratch_shape.max_down_I)) {
-    if (splits) {
-      if (why) *why = "the CPU workers' scratch could not be reserved";
-      return false;
-    }
-    any_down = false;
-    std::fill(layer_down.begin(), layer_down.end(), uint8_t(0));
-  }
   st.owner_model = m;
   m->cpu_execution->attach(std::move(pool), max_K, max_N);
   if (m->paged) sync_hybrid_planes_quiesced(st, m->paged->objects());
 
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {
-    if (!layer_ok[li]) continue;
+    if (!layers[li].gate_up) continue;
     for (int blk : st.expert_layers[li].moe_blocks) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
       moe.paged_hybrid_ready = true;
-      moe.paged_hybrid_down = (layer_down[li] != 0);
+      moe.paged_hybrid_down = layers[li].whole;
     }
   }
   if (m->verbose) {
@@ -461,7 +448,7 @@ void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_res_object* objects, ui
     std::string why;
     if (splits && !ensure_paged_hybrid_pool(m, *st, &why)) {
       if (!automatic)
-        throw std::runtime_error("expert_hybrid shares the expert cache's misses with the CPU, but " + why);
+        throw std::runtime_error("expert_path=hybrid shares the expert cache's misses with the CPU, but " + why);
       if (m->verbose) std::fprintf(stderr, "flyx-cuda: keeping cache misses on the GPU: %s\n", why.c_str());
     }
   }

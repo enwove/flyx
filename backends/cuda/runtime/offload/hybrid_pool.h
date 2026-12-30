@@ -53,7 +53,7 @@ class HybridPool {
   ~HybridPool();
   // Testing: the worker of this index fails to start, as if the system refused its thread (-1: none).
   static inline std::atomic<int> fail_worker_for_test{-1};
-  // Testing: whole-expert scratch allocation throws std::bad_alloc (reserve_whole and start).
+  // Testing: scratch allocation throws std::bad_alloc during reservation or dispatch.
   static inline std::atomic<bool> fail_scratch_for_test{false};
   HybridPool(const HybridPool&) = delete;
   HybridPool& operator=(const HybridPool&) = delete;
@@ -61,7 +61,6 @@ class HybridPool {
   // Pre-size both visit slots' input + whole-expert scratch and all per-worker row scratch up front before dispatch,
   // so workers do not allocate on the hot path and allocation failure is handled cleanly at load time.
   bool reserve_scratch(const HybridScratchShape& s) noexcept;
-  bool reserve_whole(int max_I) noexcept;
 
   // A plane of expert pages the CPU may read once marked readable: `pages` pages of `granule` bytes from `base`.
   // Pages change between readable and not only while quiesced.

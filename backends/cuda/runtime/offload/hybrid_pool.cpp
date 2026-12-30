@@ -164,13 +164,6 @@ bool HybridPool::reserve_scratch(const HybridScratchShape& s) noexcept {
   return true;
 }
 
-bool HybridPool::reserve_whole(int max_I) noexcept {
-  if (max_I <= 0 || (max_I & 31)) return false;
-  HybridScratchShape s;
-  s.max_down_I = max_I;
-  return reserve_scratch(s);
-}
-
 void HybridPool::insert_plane_locked(Plane&& plane) {
   const uintptr_t p_base = reinterpret_cast<uintptr_t>(plane.base);
   const auto it = std::lower_bound(planes_.begin(), planes_.end(), p_base, [](const Plane& p, uintptr_t a) {

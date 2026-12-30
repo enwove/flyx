@@ -4998,16 +4998,14 @@ static void hybrid_finish_planes(HybridFinish& a, int dtype, const HybridRows& r
 
 // After the GPU's gate|up GEMM: the CPU's pairs, from its answer or computed here (x: hybrid_ring's), where the GEMM
 // writes the others'.
-static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x, bool fused,
-                        bf16* act_bf16) {
+static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x, bool fused) {
   // Only SwiGLU and SiTU admit gate|up alone (cold_cpu_projection_fit).
   if (!moe_act_base(f.act)) throw std::logic_error("hybrid_land: an activation the hybrid's finish does not apply");
   const RowView& rv = ps.v;
   const ExpertMat& g = f.gate_up;
   hybrid_wait(rv.b.hybrid_box, rv.b.hybrid_visit, ps.s->m->opt.expert_hybrid_wait_us, rv.L.st);
   const int pairs = std::min(ps.rows * f.top_k, kHybridMaxJobs * ps.rows);
-  auto finish_mat = [&](const ExpertMat& w, int col_off, float* out, int ld_out, bool fuse, bf16* bf16_out,
-                        const ExpertMat* up) {
+  auto finish_mat = [&](const ExpertMat& w, int col_off, float* out, int ld_out, const ExpertMat* up) {
     HybridFinish a;
     a.box = rv.b.hybrid_box;
     a.visit = rv.b.hybrid_visit;
@@ -5021,21 +5019,20 @@ static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc,
     a.situ_beta = moe_situ_beta(f.act);
     a.situ_linear_beta = moe_situ_linear_beta(f.act);
     a.exact_situ = moe_situ_exact(rv.L, ps.rows, w);
-    a.out = bf16_out ? nullptr : out;
+    a.out = out;
     a.ld_out = ld_out;
-    a.act_bf16 = bf16_out;
     if (!f.paged_groups.empty() && f.paged_group_bases_dev && f.paged_group_experts > 0) {
       const bool is_up = f.separate_gate_up && &w == &f.up;
       a.gt = group_table(f, w, is_up ? f.paged_up : f.paged_gu);
       if (up) a.gt_up = group_table(f, *up, f.paged_up);
     }
-    hybrid_finish(a, dtype, fuse, pairs, rv.L.st);
+    hybrid_finish(a, dtype, fused, pairs, rv.L.st);
   };
   if (f.separate_gate_up && !fused) {
-    finish_mat(g, 0, rv.b.moe_gu, 2 * f.inter, false, nullptr, nullptr);
-    finish_mat(f.up, f.inter, rv.b.moe_gu + f.inter, 2 * f.inter, false, nullptr, nullptr);
+    finish_mat(g, 0, rv.b.moe_gu, 2 * f.inter, nullptr);
+    finish_mat(f.up, f.inter, rv.b.moe_gu + f.inter, 2 * f.inter, nullptr);
   } else {
-    finish_mat(g, 0, fused ? rv.b.moe_act : rv.b.moe_gu, fused ? f.inter : 2 * f.inter, fused, act_bf16,
+    finish_mat(g, 0, fused ? rv.b.moe_act : rv.b.moe_gu, fused ? f.inter : 2 * f.inter,
                f.separate_gate_up ? &f.up : nullptr);
   }
 }
@@ -6085,7 +6082,7 @@ void MoeRun::hybrid_experts() {
     moe_sum_slots(msc->down_buf, x.w, R, K, Hx, x.out, moe_sum_adds(f), st);
   } else {
     if (can_overlap_shared) run_shared_body();
-    hybrid_land(ps, f, *msc, x.in, activated, nullptr);
+    hybrid_land(ps, f, *msc, x.in, activated);
     if (!activated) act_rows(x);
     down(x.idx, moe_sum_adds(f), 0, {BankRange{}, false});
   }
