@@ -564,7 +564,9 @@ it. The round's 8-bit rows go to the hybrid workers' mailbox before the GPU wait
 whole experts (up, squared ReLU, down) from pinned host memory in the GPU kernels' own arithmetic, and their rows
 take their pairs' places before the sum, which runs over all pairs in the round's order: the bits are those of a round
 without the CPU. Where the answer is later than `expert_hybrid_wait_us`, or the workers refuse the visit, the GPU
-computes those experts itself from host memory, to the same bits. A plan that finds the visit before it still
+computes those experts itself from host memory, to the same bits. The same CUDA graph handles both cases.
+For a timely answer each thread copies one output. On fallback each warp computes one column at a time,
+stepping through the pairs handed over on this visit. A plan that finds the visit before it still
 unanswered leaves the CPU none; a refused visit is an answer. Rounds of several sessions at once, prompt passes, the
 MTP layer's own experts and `expert_overlap=0` do not split. With `-v` each reply ends in a line of the experts the
 CPU took, those that came late or were refused, the experts copied and the mean time a layer visit waited for the CPU.
@@ -586,8 +588,20 @@ copies the experts it names back in.
 bytes the fixed split would have used. Once the experts are packed, these are the layers the backend names
 (`flyx_backend_api::expert_cache_layers`), with the slots `expert_cache_mb` leaves each; before, every layer whose
 experts qualify. A layer whose part leaves it fewer slots than a row routes to keeps the fixed split, and the others
-share the rest. It keeps the experts the device holds, so a new reply waits for no copies but of those the prompt
-passes overwrote. The first layout takes the hottest experts of the prompt's routes,
+share the rest.
+
+When slots cost the same across layers, the planner can shift them between layers with measured decode routes.
+It reserves one full route per layer. For an expert touched with probability `p` per visit, its chance of
+appearing in the last `t` visits is estimated as `1 - (1 - p)^t`. Summing these probabilities estimates
+the slots needed. Weighting them by `p` estimates hits on the next visit. The planner gives spare slots
+to the layers with the most additional hits per slot per round, counting a drafter's sequential visits
+separately. An unmeasured target layer keeps its initial share. Explicit limits
+and residents without a host copy disable this redistribution. A fully resident layer needs no
+replacement slots. A short prompt that reuses the bound layout also reuses its slot counts.
+New measurements affect the next layout solve.
+
+The planner keeps the experts the device holds, so a new reply waits for no
+copies but of those the prompt passes overwrote. The first layout takes the hottest experts of the prompt's routes,
 of the learned decode expert profile (the `expert_profile` backend option,
 [server options](../server.md#execution-fusion-and-profiling)) or of the model's own priors. The order in which a
 reply's first rounds give slots up starts from the prompt's routes. The plan keeps these layers' weights
@@ -623,9 +637,8 @@ device and decoded 56.6 tok/s, and keeping an expert longer by its routing prior
 resident is a slot, and last use alone orders them. A round copied 0.42, 0.96 and 2.3 experts a layer on the three
 models.
 
-The default rests on that table. The cache changes the split as well as the misses: without it the layout gives its
-hot layers more of their experts, with it every layer takes an equal share (**The plan**, above); `expert_cache_mb=0`
-turns it off. What Mistral 5 NemoChonk Nano decodes on an RTX 5090 with its experts in host memory, every option at
+The defaults rest on that table. The cache changes the split as well as the misses (**The plan**, above).
+`expert_cache_mb=0` turns it off. What Mistral 5 NemoChonk Nano decodes on an RTX 5090 with its experts in host memory, every option at
 its default, is in [benchmarks §7](https://github.com/enwove/flyx/blob/eb4de268d6a1728b4927cf74af9bf508095a97e5/docs/benchmarks.md#rtx-5090-nano-with-its-experts-in-host-memory).
 
 One cache for all layers rests on Qwen4 35B-A3B NVFP4 on an RTX 5070 Ti 16 GB (PCIe 5.0 x16, driver 610.88, Windows

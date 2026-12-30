@@ -39,7 +39,7 @@ void check(bool ok, const std::string& what) {
 // FLYX_DT_GGML_NVFP4: NVFP4 experts' planes under the q8 rounds.
 const char* type_name(int dtype) { return dtype == FLYX_DT_GGML_NVFP4 ? "NVFP4 q8" : block_type(dtype).name; }
 
-// Whether the pool takes this visit's gate|up (mirroring HybridPool::start): all 8 hybrid block types in aligned
+// Whether the pool takes this visit's gate|up (mirroring HybridPool::start): every hybrid block type in aligned
 // whole blocks within the mailbox bound; every other visit stays on the GPU (refused).
 bool pool_takes_gate_up(int dtype, int K) {
   const int align = cold_split_block_align(dtype);
@@ -2196,11 +2196,13 @@ void hybrid_gateless_case(int R, float limit) {
   constexpr int dtype = FLYX_DT_GGML_MXFP4, E = 24, top_k = 10, K = 768, I = 4096, H = K;
   const int M = R * top_k;
   seed("hybrid_gateless", R, int(limit));
+  // Half of ten experts repeated on all 16 rows gives 80 pairs, spanning several finish grid rows.
+  const bool repeated = R == 16 && limit == 0.f;
   std::vector<int> ids;
   for (int r = 0; r < R; ++r) {
     std::vector<int> all(E);
     for (int e = 0; e < E; ++e) all[size_t(e)] = e;
-    std::shuffle(all.begin(), all.end(), rng);
+    std::shuffle(all.begin(), repeated ? all.begin() + top_k : all.end(), rng);
     ids.insert(ids.end(), all.begin(), all.begin() + top_k);
   }
   int* eidx = dev<int>(ids.size());
@@ -2355,19 +2357,14 @@ void hybrid_gateless_case(int R, float limit) {
             rejects([](HybridPublish& p) { p.down_dtype = 0; }) &&
             rejects([](HybridPublish& p) { p.up_dtype = p.dtype; }),
         name + ": hybrid_publish takes N == I without a gate alone, and gateless experts whole alone");
+  check(rejects([&](HybridPublish& p) {
+          p.dtype = p.down_dtype = kColdBf16Rows;
+          p.xf = x;
+        }),
+        name + ": hybrid_publish refuses gateless experts on bf16 rows");
 
-  enum Answer { in_time, refused, unanswered, none };
-  const auto visits = [&](Answer answer, const std::string& what) {
-    moe_stage_q8(x, K, K, R, sc, false, TL.st);
-    CK(cudaMemset(act, 0xff, size_t(M) * I * sizeof(float)));
-    CK(cudaMemset(sc.down_buf, 0xff, size_t(M) * H * sizeof(float)));
-    CK(cudaMemset(out, 0xff, size_t(R) * H * sizeof(float)));
-    CK(cudaDeviceSynchronize());
-    pool.wake();
-    hybrid_publish(pub, TL.st);
-    gpu_experts(ids_out, R > 1 ? BankRange{0, E} : BankRange{}, true);
-    hybrid_wait(box, visit, answer == unanswered ? 300 : kWakeStallMs * 1000, TL.st);
-    const int pairs = std::min(M, kHybridMaxPairs);
+  const auto finish = [&](cudaStream_t st) {
+    const int pairs = std::min(M, kHybridMaxJobs * R);
     HybridFinish fin;
     fin.box = box;
     fin.visit = visit;
@@ -2383,8 +2380,8 @@ void hybrid_gateless_case(int R, float limit) {
     fin.only_if_late = true;
     fin.out = act;
     fin.ld_out = I;
-    hybrid_finish(fin, dtype, false, pairs, TL.st);
-    hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st, false, true, limit);
+    hybrid_finish(fin, dtype, false, pairs, st);
+    hybrid_stage_q8_late(visit, act, I, I, sc, pairs, st, false, true, limit);
     fin.q8_a = sc.q8_a;
     fin.q8_d = sc.q8_d;
     fin.W = down.w.blk.data;
@@ -2394,8 +2391,36 @@ void hybrid_gateless_case(int R, float limit) {
     fin.K = I;
     fin.out = sc.down_buf;
     fin.ld_out = H;
-    hybrid_finish_down(fin, dtype, pairs, TL.st);
-    moe_sum_slots(sc.down_buf, ew, R, top_k, H, out, false, TL.st);
+    hybrid_finish_down(fin, dtype, pairs, st);
+    moe_sum_slots(sc.down_buf, ew, R, top_k, H, out, false, st);
+  };
+  // Replay the same finish graph with different pair counts and CPU outcomes. The other shapes run eagerly.
+  cudaGraphExec_t replay = nullptr;
+  if (R == 4) {
+    cudaStream_t st = nullptr;
+    cudaGraph_t graph = nullptr;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    finish(st);
+    CK(cudaStreamEndCapture(st, &graph));
+    CK(cudaGraphInstantiate(&replay, graph, 0));
+    CK(cudaGraphDestroy(graph));
+    CK(cudaStreamDestroy(st));
+  }
+
+  enum Answer { in_time, refused, unanswered, none };
+  const auto visits = [&](Answer answer, const std::string& what, int expected_pairs = -1) {
+    moe_stage_q8(x, K, K, R, sc, false, TL.st);
+    CK(cudaMemset(act, 0xff, size_t(M) * I * sizeof(float)));
+    CK(cudaMemset(sc.down_buf, 0xff, size_t(M) * H * sizeof(float)));
+    CK(cudaMemset(out, 0xff, size_t(R) * H * sizeof(float)));
+    CK(cudaDeviceSynchronize());
+    pool.wake();
+    hybrid_publish(pub, TL.st);
+    gpu_experts(ids_out, R > 1 ? BankRange{0, E} : BankRange{}, true);
+    hybrid_wait(box, visit, answer == unanswered ? 300 : kWakeStallMs * 1000, TL.st);
+    if (replay) CK(cudaGraphLaunch(replay, TL.st));
+    else finish(TL.st);
     CK(cudaDeviceSynchronize());
     const auto slots = fetch(sc.down_buf, size_t(M) * H);
     const auto sums = fetch(out, size_t(R) * H);
@@ -2403,21 +2428,35 @@ void hybrid_gateless_case(int R, float limit) {
     const auto v = fetch(visit, 1)[0];
     const int handed = int(std::count(left.begin(), left.end(), -1));
     const bool state = answer == none ? v.count == 0 && handed == 0
-                                      : v.count > 0 && v.count == handed && v.late == (answer != in_time);
+                                      : v.count > 1 && v.count == handed && v.late == (answer != in_time) &&
+                                            (expected_pairs < 0 || v.count == expected_pairs);
     const bool same = std::memcmp(slots.data(), want_slots.data(), slots.size() * sizeof(float)) == 0 &&
                       std::memcmp(sums.data(), want_out.data(), sums.size() * sizeof(float)) == 0;
     check(state && same, name + ", " + what + ": the GPU round's bits (" + std::to_string(v.count) + " of " +
                              std::to_string(M) + " pairs handed over, late " + std::to_string(v.late) + ")");
   };
   visits(in_time, "in time");
+  const int expected = repeated ? M / 2 : -1;
   down_readable(false);
-  visits(refused, "refused");
+  visits(refused, "refused", expected);
   down_readable(true);
-  visits(in_time, "in time after a refusal");
+  if (replay) {
+    // More routed pairs than experts guarantees one expert is needed by multiple rows.
+    int rows[E]{};
+    for (int e : ids) ++rows[e];
+    const int e = int(std::max_element(rows, rows + E) - rows);
+    CK(cudaMemset(cpu_ok, 0, E));
+    CK(cudaMemset(cpu_ok + e, 1, 1));
+    visits(in_time, "one repeated expert after a refusal", rows[e]);
+    CK(cudaMemset(cpu_ok, 1, E));
+  } else {
+    visits(in_time, "in time after a refusal", expected);
+  }
   pool.remove(box);
-  visits(unanswered, "late");
+  visits(unanswered, "late", expected);
   visits(none, "none while a visit is unanswered");
 
+  if (replay) CK(cudaGraphExecDestroy(replay));
   CK(cudaFreeHost(raw_box));
   for (void* p : std::initializer_list<void*>{eidx, x, ew, rs_u, rs_d, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d,
                                               sc.down_buf, act, out, cpu_ok, visit, ids_out})
