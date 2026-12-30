@@ -422,15 +422,22 @@ set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models L
 # backend here, CUDA's cases as their arguments say.
 flyx_add_unit_test(nemochonk_e2e_test e2e/nemochonk_test.cpp)
 add_dependencies(nemochonk_e2e_test flyx-cpu_ref)
-# Each flavour has its own golden. Let CTest run them alongside one another.
+# Each file set reads the same fixture and owns its sessions. Give the longer tests an early start on a fresh tree.
+set(nemochonk_storage F32 BF16 MXFP4)
+list(LENGTH nemochonk_storage nemochonk_set_count)
+target_compile_definitions(nemochonk_e2e_test PRIVATE FLYX_TEST_NEMOCHONK_SETS=${nemochonk_set_count})
 foreach(flavour IN ITEMS flash nano)
-  add_test(NAME nemochonk_cpu_ref_${flavour} COMMAND nemochonk_e2e_test ${nemochonk_assets} cpu_ref ${flavour})
-  set_tests_properties(nemochonk_cpu_ref_${flavour} PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
+  foreach(storage IN LISTS nemochonk_storage)
+    string(TOLOWER "nemochonk_cpu_ref_${flavour}_${storage}" test_name)
+    add_test(NAME ${test_name} COMMAND nemochonk_e2e_test ${nemochonk_assets} cpu_ref ${flavour} ${storage})
+    set_tests_properties(${test_name} PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
+    if(flavour STREQUAL "flash")
+      set_property(TEST ${test_name} PROPERTY COST 100)
+    else()
+      set_property(TEST ${test_name} PROPERTY COST 50)
+    endif()
+  endforeach()
 endforeach()
-# Approximate seconds on the reference backend. A build tree with timings for the old combined test
-# would otherwise start both new tests after nearly all the short ones.
-set_property(TEST nemochonk_cpu_ref_flash PROPERTY COST 300)
-set_property(TEST nemochonk_cpu_ref_nano PROPERTY COST 150)
 # NemoChonk's model layer on the fixture: the blocks its arrays give, and the file-level refusals on its bad/ copies.
 flyx_add_unit_test(nemochonk_open_test models/nemochonk_open_test.cpp)
 add_test(NAME nemochonk_open COMMAND nemochonk_open_test ${nemochonk_assets})
@@ -684,6 +691,11 @@ set_tests_properties(make_assets PROPERTIES FIXTURES_SETUP assets)
 add_test(NAME make_gguf_assets
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/core/modelfile/make_gguf.py ${ASSETS})
 set_tests_properties(make_gguf_assets PROPERTIES FIXTURES_REQUIRED assets FIXTURES_SETUP gguf_assets)
+set(FLYX_FIXTURE_SHARE "" CACHE PATH "Existing trusted directory for sharing test fixtures across hosts")
+if(FLYX_FIXTURE_SHARE)
+  set_property(TEST make_assets make_gguf_assets make_nemochonk make_qwen4exp APPEND PROPERTY
+               ENVIRONMENT "FLYX_FIXTURE_SHARE=${FLYX_FIXTURE_SHARE}")
+endif()
 
 add_test(NAME gguf_reader COMMAND gguf_test ${ASSETS})
 # A .flyx file packed from a GGUF (flyx pack) reads as its GGUF and the files beside it: every block type, a split
@@ -691,11 +703,6 @@ add_test(NAME gguf_reader COMMAND gguf_test ${ASSETS})
 add_test(NAME flyx_pack COMMAND flyx_pack_test ${ASSETS})
 add_test(NAME ggml_blocks COMMAND ggml_test ${ASSETS})
 add_test(NAME gguf_models COMMAND gguf_models_test ${ASSETS})
-set(FLYX_FIXTURE_SHARE "" CACHE PATH "Existing trusted directory for sharing test fixtures across hosts")
-if(FLYX_FIXTURE_SHARE)
-  set_property(TEST make_assets make_gguf_assets make_nemochonk make_qwen4exp APPEND PROPERTY
-               ENVIRONMENT "FLYX_FIXTURE_SHARE=${FLYX_FIXTURE_SHARE}")
-endif()
 # The DFlash2 drafter the architectures share (models/drafters/): its config checked before a tensor is bound, the
 # dense targets that take one from llama.cpp's GGUF layout, and what is refused of a drafter file.
 add_test(NAME dflash2_models COMMAND dflash2_models_test ${ASSETS})

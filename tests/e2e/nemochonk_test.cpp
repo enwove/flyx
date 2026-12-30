@@ -47,7 +47,7 @@
 //                  the CPU; binary16 K/V by default.
 // The file-level refusals are nemochonk_open's (tests/models/nemochonk_open_test.cpp).
 //
-//   nemochonk_e2e_test <nemochonk assets dir> [cpu_ref [nano|flash] | cuda [unfused|offload]]
+//   nemochonk_e2e_test <nemochonk assets dir> [cpu_ref [nano|flash [F32|BF16|MXFP4]] | cuda [unfused|offload]]
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1759,8 +1759,7 @@ void test_vision(const std::vector<FileSet>& sets, const std::string& backend, b
 
 // ---- refusals
 
-void test_refusals(const std::vector<FileSet>& sets, const std::string& backend, bool fused) {
-  const FileSet& set = sets.front();
+void test_refusals(const FileSet& set, const std::string& backend, bool fused) {
   {  // binary16 K/V unless asked: scaled K/V kernels at head dim 256 take 8 query heads a K/V head at most
     EngineOptions o = options(set, backend, fused, Mode::kPlain);
     o.kv = FLYX_KV_DEFAULT;
@@ -1818,14 +1817,22 @@ void test_refusals(const std::vector<FileSet>& sets, const std::string& backend,
 int main(int argc, char** argv) {
   const std::string backend = argc >= 3 ? argv[2] : "cpu_ref";
   const std::string variant = argc >= 4 ? argv[3] : "";
-  if (argc < 2 || argc > 4 || (backend != "cpu_ref" && backend != "cuda") ||
+  if (argc < 2 || argc > (backend == "cpu_ref" ? 5 : 4) || (backend != "cpu_ref" && backend != "cuda") ||
       (backend == "cuda" && !variant.empty() && variant != "unfused" && variant != "offload")) {
-    std::fprintf(stderr, "usage: nemochonk_e2e_test <nemochonk assets dir> [cpu_ref [nano|flash] | cuda [unfused|offload]]\n");
+    std::fprintf(stderr, "usage: nemochonk_e2e_test <nemochonk assets dir> "
+                         "[cpu_ref [nano|flash [F32|BF16|MXFP4]] | cuda [unfused|offload]]\n");
     return 2;
   }
   const bool fused = variant != "unfused";
   try {
-    const std::vector<FileSet> sets = file_sets(argv[1], backend == "cpu_ref" ? variant : "");
+    std::vector<FileSet> sets = file_sets(argv[1], backend == "cpu_ref" ? variant : "");
+    // Select the shared refusal cases before filtering so they still run once, on the first Nano set.
+    const bool refusals = sets.front().flavour == "nano" && (argc < 5 || sets.front().name == argv[4]);
+    if (argc == 5) {
+      require(sets.size() == FLYX_TEST_NEMOCHONK_SETS, "register every NemoChonk file set with CTest");
+      std::erase_if(sets, [&](const FileSet& set) { return set.name != argv[4]; });
+      require(!sets.empty(), "no matching NemoChonk storage type");
+    }
     if (variant == "offload") {
       for (const FileSet& set : sets) {
         test_layer_major_mtp(set);
@@ -1844,8 +1851,7 @@ int main(int argc, char** argv) {
       if (backend == "cuda" && fused) test_fusion(set);
     }
     test_vision(sets, backend, fused);
-    // The shared refusal cases use the first Nano file set, once per backend and fusion mode.
-    if (sets.front().flavour == "nano") test_refusals(sets, backend, fused);
+    if (refusals) test_refusals(sets.front(), backend, fused);
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;
