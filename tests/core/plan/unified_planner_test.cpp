@@ -2736,7 +2736,7 @@ void test_settled_decode_layout_guards() {
 }
 
 // Regression test for shared-pool repack avoidance and shared-pool VMM pricing in UnifiedPlanner::plan():
-// 1. On a narrow stay-home prefill (rows = 64 < wide_floor) where head_weights sits at offset 0 of a tight decode
+// 1. On a single stay-home pass (rows = 64 < wide_floor) where head_weights sits at offset 0 of a tight decode
 //    pool and collides with the prefill stream arena, StayHome evicts the overlapping bottom slot so the rest
 //    of the pool stays stationary (zero full-pool repack).
 // 2. On a wide prefill (rows = 512) under realistic VMM granule costs, shared-pool VMM pricing charges only net pool
@@ -2787,6 +2787,7 @@ void test_shared_pool_repack_beats_stay_home() {
     pr.work.rows = 64;
     pr.work.pos_begin = 0;
 
+    pr.prefill_policy.max_stay_passes = 1;
     const UnifiedPlan pf = planner.plan(pr);
     check(pf.ok && pf.manifest, "shared-pool repack test: 64-row stay-home plan ok: " + pf.error);
     int head_id = -1;
@@ -2798,6 +2799,12 @@ void test_shared_pool_repack_beats_stay_home() {
     }
     check(head_id >= 0 && pf.walk_plan.keep[size_t(head_id)] != Keep::resident,
           "shared-pool repack test: overlapping head_weights at offset 0 evicted to keep pool stationary");
+    pr.prefill_policy.max_stay_passes = 0;
+    const UnifiedPlan split = planner.plan(pr);
+    check(split.ok && split.shape.pass_rows == FLYX_MAX_ROWS && head_id >= 0 &&
+              size_t(head_id) < split.walk_plan.keep.size() && split.walk_plan.keep[size_t(head_id)] == Keep::resident &&
+              split.move_to_decode_ms < pf.move_to_decode_ms && split.total_cost_ms < pf.total_cost_ms,
+          "shared-pool repack test: smaller passes keep the head and cost less including the return");
   }
 
   // 2. Wide prefill (rows = 512): shared-pool VMM pricing avoids charging full stream_arena VMM on return to decode.

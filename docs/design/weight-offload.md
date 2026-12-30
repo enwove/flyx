@@ -451,6 +451,9 @@ leave in other places than a fresh layout of the decode plan would). Each slot t
 the way in and back (`HomePool::repack_ms`); a weight held twice is copied from host memory again only where its
 destination stays taken and no free range can hold it meanwhile. The default session starts with a base width of up to
 256 rows, subject to context, backend limits and alignment.
+When a short prompt on the decode layout would have to copy weights back, the planner also prices passes of
+at most one round's rows (`FLYX_MAX_ROWS`). At that width dense weights can be read in place. The split must
+avoid the copy back and cost less over all its passes, including any repacking of the pool.
 `--prefill-chunk` sets a pass width independently of the initial placement hint.
 
 ```sh
