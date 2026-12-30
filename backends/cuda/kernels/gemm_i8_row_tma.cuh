@@ -48,8 +48,8 @@ bool gemm_blocks_i8_row_q8(const BlockMat& W, int K, float* y, bf16* y16, int ld
 // A row's per-row scale d = max over its blocks of |block scale|, and each code q' = rn(q * (s_b * rn(1 / d))) (each
 // product rounded to nearest, ties to even), so |q'| <= |q| (|s_b / d| <= 1 to within one rounding): no code
 // overflows int8 and nothing is read twice.  A zero row (d = 0) gives zero codes.  K a multiple of 32; one warp a row,
-// 16-byte loads and stores where src, dst are 16-byte aligned (else 4 bytes a lane), 128 or 512 bytes a warp step.
-// false (nothing launched): the shape is not taken, or this build has no sm_120a kernels.
+// 128 or 512 bytes a warp step; codes in and out 16-byte aligned.  false (nothing launched): the shape or alignment is
+// not taken, or this build has no sm_120a kernels.
 //
 // W [N][K] Q8_0 codes, w_scale [N][K / 32] binary16 -> W_out [N][K] int8, w_row_scale [N].
 bool i8_row_repack_w_q8_0(const uint8_t* W, const uint16_t* w_scale, int N, int K, int8_t* W_out, float* w_row_scale,

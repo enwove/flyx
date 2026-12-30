@@ -340,13 +340,6 @@ bool same_chat_message(const ChatMessage& a, const ChatMessage& b) {
   return true;
 }
 
-bool same_chat_messages(std::span<const ChatMessage> a, std::span<const ChatMessage> b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i)
-    if (!same_chat_message(a[i], b[i])) return false;
-  return true;
-}
-
 uint64_t hash_base_key(bool enable_thinking, const ojson& kwargs, const std::vector<ojson>& tools) {
   uint64_t h = kFnvOffset;
   hash_u64(h, enable_thinking ? 1u : 0u);
@@ -382,6 +375,13 @@ std::string short_error(const std::string& what) {
 }
 
 }  // namespace
+
+bool same_chat_messages(std::span<const ChatMessage> a, std::span<const ChatMessage> b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i)
+    if (!same_chat_message(a[i], b[i])) return false;
+  return true;
+}
 
 struct ChatTemplate::Impl {
   std::unique_ptr<interfaces::Chat> chat;

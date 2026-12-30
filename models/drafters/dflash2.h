@@ -5,11 +5,13 @@
 // the anchor's too, and a Markov head as the selector without a hidden gate).  DFlash and DSpark: from a .flyx or an
 // authors' directory.
 // Supports three sources uniformly:
-//   * embedded in a .flyx target model header ("draft"),
-//   * a standalone .flyx drafter file or Hugging Face safetensors directory ("kind": "drafter"),
+//   * as published (config.json and safetensors names: directory.h), in its Hugging Face directory or in a .flyx file,
+//     alone or with its target,
+//   * a .flyx file's "draft" config and "draft.*" tensors, alone ("kind": "drafter") or in the target's header,
 //   * a GGUF drafter file with general.architecture = "dflash" (non-Markov DFlash2 layout).
-// The blocks are built from the names python/convert gives the drafter's tensors ("draft.fc", "draft.L0.attn.q");
-// a GGUF file's own names are mapped from those, as an architecture's are (models/gguf.h).
+// The blocks are built from the engine's names for the drafter's tensors ("draft.fc", "draft.L0.attn.q"), which the
+// published names are read into; a GGUF file's own names are mapped from those, as an architecture's are
+// (models/gguf.h).
 #pragma once
 
 #include <string>
@@ -47,8 +49,8 @@ bool is_block_companion(const nlohmann::json& header);
 // (parse_dflash2_*, parse_dspark_gguf, parse_dspine_json).
 void check_made_for(const nlohmann::json& header, const TargetSpec& target);
 
-// Parse and validate a DFlash2 spec from canonical JSON ("draft" section in .flyx or drafter_dir); `file` holds its
-// tensors (the selector's codebooks say whether they have the target's padding rows).
+// Parse and validate a DFlash2 spec from canonical JSON (a .flyx "draft" section, or dflash_directory's); `file` holds
+// its tensors (the selector's codebooks say whether they have the target's padding rows).
 DFlash2Spec parse_dflash2_json(const ModelFile& file, const nlohmann::json& j, const TargetSpec& target,
                                int companion, const flyx_tensor_view* selector = nullptr);
 

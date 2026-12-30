@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -505,14 +504,13 @@ KvRef strata_bench_cache(Buffers& mem, int nkv, int cap, int bits) {
   k_fill_words<<<1024, 256>>>(vq, pos_copy * words, 8u);
   const std::vector<__half2> scales(pos, __halves2half2(__float2half(-1.5f), __float2half(3.f / (1 << bits))));
   __half2 *kqs = mem.copy(scales), *vqs = mem.copy(scales);
-  return KvRef{K, V, ks, vs, kq, vq, kqs, vqs, bits, words, 0};
+  return KvRef{K, V, ks, vs, kq, vq, kqs, vqs, bits, words};
 }
 
 // Strata attention of one round over a long context: `cuda_bench strata NH NKV CTX ROWS BITS` (by
 // default the 27B: 24 query heads over 4 KV heads, head dim 256, 531,072 positions, 7 rows, a 3-bit copy), random
 // queries, copy and FP8 cache (every position on the device), 1 pair in 64 refined, at most 256 a row; ms a round.
-// Under the CUPTI tracer the scan, selection and correction show apart.  FLYX_BENCH_STRATA=check also compares the
-// tensor-core scan with the float32 one (strata_scan=cores): the heads' combined outputs and the pairs' log-sum-exps.
+// Under the CUPTI tracer the scan, selection and correction show apart.
 void bench_strata(int argc, char** argv) {
   header();
   const int nh = argc > 2 ? std::atoi(argv[2]) : 24, nkv = argc > 3 ? std::atoi(argv[3]) : 4, hd = 256;
@@ -546,55 +544,6 @@ void bench_strata(int argc, char** argv) {
   sc.qr = mem.alloc<float>(size_t(rows) * nh * hd);
   DevParams* P = mem.zeroed<DevParams>(1);
   CK(cudaMemcpy(&P->position, &ctx, sizeof(int), cudaMemcpyHostToDevice));
-  if (const char* e = std::getenv("FLYX_BENCH_STRATA"); e && std::string(e) == "check") {
-    if (!has_candidates("strata with FLYX_BENCH_STRATA=check")) std::exit(2);
-    const size_t np = attention_partial_floats(rows, nh, hd, slots), nl = size_t(rows) * nh * sc.lse_stride;
-    std::vector<float> pa(np), pr(np);
-    std::vector<uint16_t> la(nl), lr(nl);
-    for (int cores = 0; cores < 2; ++cores) {
-      g_bench_opts.strata_mma = cores == 0;
-      CK(cudaMemset(sc.lse, 0x7f, nl * 2));
-      attention_strata(q, kv, sc, nh, nkv, hd, rows, 1.f / 16.f, P, nullptr, 0, out, nh * hd, part, slots, BL(0), 0);
-      CK(cudaDeviceSynchronize());
-      CK(cudaMemcpy(cores ? pr.data() : pa.data(), part, np * 4, cudaMemcpyDeviceToHost));
-      CK(cudaMemcpy(cores ? lr.data() : la.data(), sc.lse, nl * 2, cudaMemcpyDeviceToHost));
-    }
-    g_bench_opts.strata_mma = true;
-    auto combined = [&](const std::vector<float>& pp, int splits, int r, int h, std::vector<double>& o) {
-      const int used = attn_split_used(ctx + r + 1, splits);
-      double M = -std::numeric_limits<double>::infinity(), L = 0;
-      for (int sp = 0; sp < used; ++sp) M = std::max(M, double(pp[((size_t(r) * nh + h) * slots + sp) * (hd + 2)]));
-      o.assign(hd, 0.0);
-      for (int sp = 0; sp < used; ++sp) {
-        const float* x = &pp[((size_t(r) * nh + h) * slots + sp) * (hd + 2)];
-        if (std::isinf(x[0])) continue;
-        const double f = std::exp(double(x[0]) - M);
-        L += x[1] * f;
-        for (int d = 0; d < hd; ++d) o[d] += x[2 + d] * f;
-      }
-      for (int d = 0; d < hd; ++d) o[d] /= L;
-    };
-    double worst = 0, mean = 0, lworst = 0, lmean = 0;
-    size_t n = 0, nn = 0;
-    std::vector<double> oa, orf;
-    for (int r = 0; r < rows; ++r)
-      for (int h = 0; h < nh; ++h) {
-        combined(pa, slots, r, h, oa);
-        combined(pr, kAttnCoresSplits, r, h, orf);
-        double big = 0, d = 0;
-        for (int i = 0; i < hd; ++i) big = std::max(big, std::fabs(orf[i])), d = std::max(d, std::fabs(oa[i] - orf[i]));
-        worst = std::max(worst, d / big), mean += d / big, ++n;
-      }
-    for (size_t i = 0; i < nl; ++i) {
-      if (lr[i] == 0x7f7f) continue;
-      const double x = __half2float(__ushort_as_half(lr[i])), y = __half2float(__ushort_as_half(la[i]));
-      if (!std::isfinite(x)) continue;
-      lworst = std::max(lworst, std::fabs(x - y)), lmean += std::fabs(x - y), ++nn;
-    }
-    std::printf("tensor-core scan against the float32 one: the heads' outputs %.2e worst, %.2e mean (relative to the "
-                "largest value); the pairs' log-sum-exps %.2e worst, %.2e mean\n",
-                worst, mean / n, lworst, lmean / nn);
-  }
   const double ms = time_ms([&] {
     attention_strata(q, kv, sc, nh, nkv, hd, rows, 1.f / 16.f, P, nullptr, 0, out, nh * hd, part, slots, BL(0), 0);
   }, 10);
@@ -670,7 +619,7 @@ __global__ void k_fill_index_raw(float* raw, int raw_ring, int dim, uint32_t see
 }
 
 // cuda_bench qsa [ROWS...] [prec=fp32|fp16|fp8] [kv=fp16|fp8] [stages=1] [host=1] [slots=N]
-//   [store=exact|sym4|q4_0|k8v4|nvfp4] [nh=16] [nkv=2] [hd=256] [keep=512] [decode_tc=-1|0|1|2|3]
+//   [store=exact|q4_0|k8v4] [nh=16] [nkv=2] [hd=256] [keep=512] [decode_tc=-1|0|1|2|3]
 //   [union=auto|off|f16|e4m3] [q8=1]:
 // QSA (indexed attention, kernels/indexed_attention.cu) per layer at 6K..1M positions.
 // decode_tc: qsa_selected_attention's decode_tc_parts for a round's attention (-1 the backend's choice, 0 the float32
@@ -699,10 +648,8 @@ void bench_qsa(int argc, char** argv) {
     else if (arg == "stages=1") stages = true;
     else if (arg == "host=1") use_host = true;
     else if (arg == "store=exact") store = 0;
-    else if (arg == "store=sym4") store = kQsaStoreSym4, use_host = true;
     else if (arg == "store=q4_0") store = kQsaStoreQ4_0, use_host = true;
     else if (arg == "store=k8v4") store = kQsaStoreK8V4, use_host = true;
-    else if (arg == "store=nvfp4") store = kQsaStoreNvfp4, use_host = true;
     else if (arg.rfind("slots=", 0) == 0) slots_opt = std::atoi(arg.c_str() + 6), use_host = true;
     else if (arg.rfind("nh=", 0) == 0) nh = std::atoi(arg.c_str() + 3);
     else if (arg.rfind("nkv=", 0) == 0) nkv = std::atoi(arg.c_str() + 4);
@@ -727,7 +674,7 @@ void bench_qsa(int argc, char** argv) {
   float* out = mem.alloc<float>(size_t(max_rows) * nh * hd);
   DevParams* P = mem.alloc<DevParams>(1);
   const char* pnames[3] = {"fp32", "fp16", "fp8"};
-  const char* snames[5] = {"exact", "sym4", "q4_0", "k8v4", "nvfp4"};
+  const char* snames[3] = {"exact", "q4_0", "k8v4"};
   const size_t kv_bytes = size_t(2) * nkv * hd * (kv_fp8 ? 1 : 2) + (kv_fp8 ? size_t(2) * nkv * 4 : 0);
   const size_t grp_bytes = prec == kIndexFp32 ? size_t(dim) * 4
                            : prec == kIndexFp16 ? size_t(dim) * 2

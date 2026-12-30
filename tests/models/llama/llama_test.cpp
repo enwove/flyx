@@ -219,7 +219,7 @@ int main(int argc, char** argv) {
   }
   check(with_header(path, changed, [](json&) {}).empty(), "the same header rewritten: opens");
   {
-    const std::string e = with_header(dir + "/tiny.flyx", changed, [](json& h) { h["requires"] = {"lora"}; });
+    const std::string e = with_header(dir + "/tiny.flyx", changed, [](json& h) { h["requires"].push_back("lora"); });
     check(e.find("this build's qwen35 model does not read") != std::string::npos,
           "a Qwen3.5 file requiring adapters, which its model does not read: refused (" + e + ")");
   }

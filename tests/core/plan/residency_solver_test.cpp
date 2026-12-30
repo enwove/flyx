@@ -2,7 +2,7 @@
 // Prefill residency solver (core/plan/residency_solver.h):
 //   1. Exact hand-verified ring overlap pricing (StepExecutor three-timeline model: CPU stage, PCIe copy, GPU compute, VMM).
 //   2. Exact branch-and-bound optimality on small heterogeneous manifests + JSON round-trip bit-exactness.
-//   3. Pinned vs pageable tier optimization including staging-ring shrinkage when pinning oversized pieces.
+//   3. Given host tiers: what leaves pinned memory, and in which order, where the budget cannot hold them.
 //   4. Other-phase host copies (Part 1 physics) and tight-RAM feasibility via GPU residency.
 //   5. Monotonic device-budget sweep (synthetic Inkling layout + real Inkling-2-Mini NVFP4 when FLYX_HAND_PLAN_MODEL set),
 //      asserting monotonic resident_bytes decrease, monotonic makespan non-decrease, hand-plan fit at every feasible
@@ -23,11 +23,14 @@
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
 #include "core/plan/hand_plan.h"
+#include "core/plan/hand_plan_export.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
+#include "core/plan/walk_projection.h"
 #include "tests/common/check.h"
 #include "tests/common/keep_everything.h"
+#include "tests/common/one_pass_prompt.h"
 #include "tests/models/inkling2_test_layout.h"
 
 using namespace flyx;
@@ -50,6 +53,7 @@ using plan::PrefillStepSpeeds;
 using plan::ResidencySolverInput;
 using plan::ResidencySolverResult;
 using test::check;
+using test::OnePassPrompt;
 
 namespace {
 
@@ -83,9 +87,11 @@ ResourceStep make_step(const char* name, StepKind kind, int visit, int layer, in
 void verify_json_roundtrip_and_fit(const ResourceManifest& m, const ResidencySolverResult& res,
                                    const PrefillBudgets& budgets, const char* label) {
   std::string err;
-  HandPlan parsed;
-  check(plan::parse_hand_plan_json(res.plan_json, &parsed, &err),
-        std::string(label) + ": solver JSON parses (" + err + ")");
+  std::string json;
+  HandPlan written, parsed;
+  check(plan::export_hand_plan(m, res.walk_plan, res.hand_plan.shape, label, "", "", &written, &json, &err),
+        std::string(label) + ": the solved plan is written as a plan file (" + err + ")");
+  check(plan::parse_hand_plan_json(json, &parsed, &err), std::string(label) + ": its JSON parses (" + err + ")");
   plan::WalkPlan rebuilt;
   check(plan::build_hand_plan_walk(parsed, m, &rebuilt, &err),
         std::string(label) + ": parsed HandPlan builds walk (" + err + ")");
@@ -185,40 +191,40 @@ void test_ring_overlap_pricing_by_hand() {
 void test_exact_solver_and_json_roundtrip() {
   // 4 steps: embed (compute 1 ms, w=100 B), L0 (compute 20 ms, w=100 B), L1 core (compute 20 ms, w=100 B, visited 2x),
   //          L2 (compute 20 ms, w=100 B).
-  // Budget allows only 2 resident weights (200 B) + streaming arena (200 B) + ws (50 B) = 450 B.
+  // Sizes in units of the pool's 256 B alignment, so packing adds nothing to them.
+  // Budget allows only 2 resident weights (200 u) + streaming arena (200 u) + ws (50 u) = 450 u.
   // Making embed resident saves 10 ms startup stall (pull_before_first); making L0 resident saves 9 ms exposed stall
   // during 1 ms embed compute! (Making L1 resident instead of L0 saves 0 ms makespan because L0's 20 ms hides L1's
   // 10 ms pull.) Exact solver MUST pick {embed, L0} resident for minimum makespan!
   ResourceManifest m;
-  const int emb = add_obj(m, "embed", ObjectKind::embed_weights, OwnerKind::model, 0, 100);
-  const int l0 = add_obj(m, "L0 dense", ObjectKind::dense_weights, OwnerKind::layer, 0, 100);
-  const int l1 = add_obj(m, "L1 dense", ObjectKind::dense_weights, OwnerKind::layer, 1, 100);
-  const int l2 = add_obj(m, "L2 dense", ObjectKind::dense_weights, OwnerKind::layer, 2, 100);
-  m.steps.push_back(make_step("embed", StepKind::embed, -1, -1, 16, 10, {{emb, 0, 100, Access::read}}));
-  m.steps.push_back(make_step("v0 L0", StepKind::layer, 0, 0, 16, 50, {{l0, 0, 100, Access::read}}));
-  m.steps.push_back(make_step("v1 L1p0", StepKind::layer, 1, 1, 16, 50, {{l1, 0, 100, Access::read}}));
-  m.steps.push_back(make_step("v2 L2", StepKind::layer, 2, 2, 16, 50, {{l2, 0, 100, Access::read}}));
-  m.steps.push_back(make_step("v3 L1p1", StepKind::layer, 3, 1, 16, 50, {{l1, 0, 100, Access::read}}));
+  constexpr uint64_t u = 256;
+  const int emb = add_obj(m, "embed", ObjectKind::embed_weights, OwnerKind::model, 0, 100 * u);
+  const int l0 = add_obj(m, "L0 dense", ObjectKind::dense_weights, OwnerKind::layer, 0, 100 * u);
+  const int l1 = add_obj(m, "L1 dense", ObjectKind::dense_weights, OwnerKind::layer, 1, 100 * u);
+  const int l2 = add_obj(m, "L2 dense", ObjectKind::dense_weights, OwnerKind::layer, 2, 100 * u);
+  m.steps.push_back(make_step("embed", StepKind::embed, -1, -1, 16, 10 * u, {{emb, 0, 100 * u, Access::read}}));
+  m.steps.push_back(make_step("v0 L0", StepKind::layer, 0, 0, 16, 50 * u, {{l0, 0, 100 * u, Access::read}}));
+  m.steps.push_back(make_step("v1 L1p0", StepKind::layer, 1, 1, 16, 50 * u, {{l1, 0, 100 * u, Access::read}}));
+  m.steps.push_back(make_step("v2 L2", StepKind::layer, 2, 2, 16, 50 * u, {{l2, 0, 100 * u, Access::read}}));
+  m.steps.push_back(make_step("v3 L1p1", StepKind::layer, 3, 1, 16, 50 * u, {{l1, 0, 100 * u, Access::read}}));
 
-  ResidencySolverInput in;
+  OnePassPrompt in;
   in.manifest = &m;
   in.shape = {16, ManifestOrder::layer_by_layer, 16};
-  // Streamed arena for {L1, L2} with pull_ahead=1 is 256+100 (or 512 aligned) bytes: give exact room for 2 resident +
-  // 2-slot aligned arena (512 B) + 50 B ws = 762 B.
-  in.budgets.device_bytes = 762;
-  in.budgets.pinned_bytes = 1000;
-  in.budgets.ram_bytes = 2000;
+  in.budgets.device_bytes = 450 * u;
+  in.budgets.pinned_bytes = 1000 * u;
+  in.budgets.ram_bytes = 2000 * u;
   in.speeds.step_compute_ms = {1.0, 20.0, 20.0, 20.0, 20.0};
-  in.speeds.pcie_h2d_bytes_per_ms = 10.0;
-  in.speeds.pcie_d2h_bytes_per_ms = 10.0;
-  in.speeds.stage_bytes_per_ms = 5.0;
+  in.speeds.pcie_h2d_bytes_per_ms = 10.0 * u;
+  in.speeds.pcie_d2h_bytes_per_ms = 10.0 * u;
+  in.speeds.stage_bytes_per_ms = 5.0 * u;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
   in.plan_name = "exact-toy";
-  in.held_granule_bytes = 1;
+  in.contract.held_granule_bytes = 1;
 
-  const auto res = plan::solve_prefill_residency(in);
-  check(res.ok && res.search_method == "exact_subsets", "exact subsets used on small manifest");
+  const auto res = test::solve_one_pass(in);
+  check(res.ok && res.search_method == "exact_subsets", "exact subsets used on small manifest (" + res.error + ")");
   check(res.walk_plan.keep[size_t(emb)] == Keep::resident && res.walk_plan.keep[size_t(l0)] == Keep::resident,
         "exact solver keeps embed + L0 resident to eliminate both startup and step-0 stalls");
   check(near(res.timing.total_ms, 81.0) && near(res.timing.exposed_transfer_total_ms, 0.0),
@@ -253,7 +259,7 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
   };
   auto run_case = [&](const std::vector<uint8_t>& decode, const std::vector<uint8_t>& fixed, const char* tag,
                       int want_mask, double want_ms, bool check_base_table) -> OracleBest {
-    ResidencySolverInput in;
+    OnePassPrompt in;
     in.manifest = &m;
     in.shape.rows = 512;
     in.budgets.device_bytes = 20 * MiB;
@@ -268,8 +274,7 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
     in.speeds.stage_bytes_per_ms = double(MiB);
     in.candidate_pull_ahead = {1};
     in.candidate_stage_ahead = {1};
-    in.emit_hand_plan_json = false;
-    in.held_granule_bytes = 2 * MiB;
+    in.contract.held_granule_bytes = 2 * MiB;
 
     OracleBest best;
     bool table_ok = true;
@@ -287,15 +292,12 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
       wp.ownership.assign(m.objects.size(), plan::OwnershipPolicy::keep_host_for_streaming);
       wp.pull_ahead = 1;
       wp.stage_ahead = any_streamed_pageable ? 1 : 0;
-      plan::WalkOptions wo;
-      wo.vmm = in.speeds.vmm;
-      wo.held_granule_bytes = in.held_granule_bytes;
-      wo.stage_bw_bytes_per_ms = in.speeds.stage_bytes_per_ms;
-      const auto wr = plan::walk(m, wp, wo);
+      const auto wr = plan::walk(m, wp, plan::pass_walk_options(in.contract));
       plan::DecodeTransitionContext ctx;
       ctx.decode_resident_in_other_phase = in.decode_resident_in_other_phase;
       ctx.decode_held_peak_bytes = in.decode_held_peak_bytes;
-      ctx.held_granule_bytes = in.held_granule_bytes;
+      ctx.held_granule_bytes = in.contract.held_granule_bytes;
+      ctx.pack_resident_weights_in_pool = true;
       const auto timing = plan::price_walk_pass(m, wp, wr, in.speeds, &ctx);
       const bool fit = wr.valid && timing.valid && plan::check_hand_plan_fit(wr, m, in.budgets, nullptr);
       if (check_base_table) {
@@ -314,7 +316,7 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
     }
     check(best.mask == want_mask && near(best.ms, want_ms),
           std::string(tag) + ": independent enumeration optimum is mask " + std::to_string(want_mask));
-    const auto res = plan::solve_prefill_residency(in);
+    const auto res = test::solve_one_pass(in);
     check(res.ok, std::string(tag) + ": solver succeeds (" + res.error + ")");
     check(!res.ok || res.walk_plan.keep.size() == m.objects.size(),
           std::string(tag) + ": solver walk plan places every manifest object");
@@ -328,7 +330,7 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
           std::string(tag) + ": solver optimum matches independent enumeration (incl. traffic tie-break)");
     if (check_base_table) {
       in.single_copy_experts = true;
-      const auto direct = plan::solve_prefill_residency(in);
+      const auto direct = test::solve_one_pass(in);
       check(direct.ok && direct.walk_plan.keep == res.walk_plan.keep && direct.walk_plan.ownership.size() == 2 &&
                 direct.walk_plan.ownership[1] == plan::OwnershipPolicy::single_copy &&
                 direct.walk_plan.ownership[0] == plan::OwnershipPolicy::keep_host_for_streaming,
@@ -352,10 +354,10 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
   const auto tier_only_swapped = run_case({0, 0}, {1, 0}, "R1 fixed-tier only swapped", 1, 10.0, false);
   check(near(tier_only.ms, tier_only_swapped.ms), "R1 swapping fixed-tier identity leaves the optimum cost unchanged");
 
-  // Every per-object mask of the wrong length is refused by name instead of being dropped silently; a migration-source
-  // split alone changes nothing priced yet.
+  // Where each expert's copy starts is priced, and every per-object mask of the wrong length is refused by name
+  // instead of being dropped silently.
   {
-    ResidencySolverInput in;
+    OnePassPrompt in;
     in.manifest = &m;
     in.shape.rows = 512;
     in.budgets.device_bytes = 20 * MiB;
@@ -370,14 +372,21 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
     in.speeds.stage_bytes_per_ms = double(MiB);
     in.candidate_pull_ahead = {1};
     in.candidate_stage_ahead = {1};
-    in.emit_hand_plan_json = false;
-    in.held_granule_bytes = 2 * MiB;
-    in.move_in_source = {1, 0};
-    const auto sourced = plan::solve_prefill_residency(in);
+    in.contract.held_granule_bytes = 2 * MiB;
+    in.move_in_source = {plan::kMoveInNoDeviceCopy, plan::kMoveInDeviceCopy};
+    const auto sourced = test::solve_one_pass(in);
     check(sourced.ok && sourced.exact && sourced.walk_plan.keep.size() == m.objects.size() &&
               sourced.walk_plan.keep[0] == Keep::streamed && sourced.walk_plan.keep[1] == Keep::resident &&
               near(sourced.timing.total_ms, base.ms),
-          "R1 a move_in_source split keeps the base optimum (sources are not priced yet)");
+          "R1 an expert already on the device stays there at the base cost");
+    // Expert 1's load before the pass costs the 8 ms its stay saves on the return: both masks take 18 ms, and keeping
+    // expert 0, whose copy is on the device, moves 8 MiB less.
+    in.move_in_source = {plan::kMoveInDeviceCopy, plan::kMoveInNoDeviceCopy};
+    const auto moved = test::solve_one_pass(in);
+    check(moved.ok && moved.exact && moved.walk_plan.keep.size() == m.objects.size() &&
+              moved.walk_plan.keep[0] == Keep::resident && moved.walk_plan.keep[1] == Keep::streamed &&
+              near(moved.timing.total_ms, base.ms + 8.0),
+          "R1 the move from the bound layout tells two equal experts apart");
     using Mask = std::vector<uint8_t> ResidencySolverInput::*;
     const std::pair<const char*, Mask> masks[] = {
         {"moves_off_device_in_other_phase", &ResidencySolverInput::moves_off_device_in_other_phase},
@@ -387,9 +396,9 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
         {"move_in_source", &ResidencySolverInput::move_in_source},
     };
     for (const auto& [name, mask] : masks) {
-      ResidencySolverInput bad = in;
+      OnePassPrompt bad = in;
       bad.*mask = {0, 0, 0};
-      const auto r = plan::solve_prefill_residency(bad);
+      const auto r = test::solve_one_pass(bad);
       check(!r.ok && r.error.find(name) != std::string::npos,
             std::string("R1 a 3-entry ") + name + " on a 2-object manifest is refused by name");
     }
@@ -398,58 +407,21 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
     for (const int bad_id : {-1, 2, 0}) {
       ResourceManifest bad_m = m;
       bad_m.objects[1].id = bad_id;
-      ResidencySolverInput bad = in;
+      OnePassPrompt bad = in;
       bad.manifest = &bad_m;
-      const auto r = plan::solve_prefill_residency(bad);
+      bad.build_prefill_pricing = [&](const HandPlanShape& shape, const ResourceManifest&) {
+        return test::price_as_one_pass(in, shape, m);
+      };
+      const auto r = test::solve_one_pass(bad);
       check(!r.ok && r.error.find("object ids must equal their index") != std::string::npos,
             "R1 object 1 with id " + std::to_string(bad_id) + " is refused, not indexed");
     }
   }
 }
 
-void test_pinned_tier_shrinks_stage_ring() {
-  // Large embed (512 B) + four 256 B layers (aligned to kStreamArenaAlignBytes=256 so 0 alignment slack).
-  // Device budget = exact floor (512 + 256 + 10 = 778 B) -> 0 spare VRAM for any resident weight.
-  // Pinned budget = 1100 B:
-  //   - If all weights are pageable: stage_ring = 2 * 512 = 1024 B (fits, slow staging of 1536 B).
-  //   - If embed (512 B) is pinned and layers are pageable: pinned = 512 + 2 * 256 = 1024 B <= 1100 B
-  //     (shrinks stage_ring from 1024 B to 512 B AND eliminates 512 B of startup embed staging!).
-  ResourceManifest m;
-  const int emb = add_obj(m, "embed", ObjectKind::embed_weights, OwnerKind::model, 0, 512);
-  int w[4];
-  for (int i = 0; i < 4; ++i) w[i] = add_obj(m, "w", ObjectKind::dense_weights, OwnerKind::layer, i, 256);
-  m.steps.push_back(make_step("embed", StepKind::embed, -1, -1, 16, 10, {{emb, 0, 512, Access::read}}));
-  for (int i = 0; i < 4; ++i)
-    m.steps.push_back(make_step("layer", StepKind::layer, i, i, 16, 10, {{w[i], 0, 256, Access::read}}));
-
-  const auto floor_wr = plan::walk(m, plan::floor_plan(m));
-  ResidencySolverInput in;
-  in.manifest = &m;
-  in.shape = {16, ManifestOrder::layer_by_layer, 16};
-  in.budgets.device_bytes = floor_wr.arena_peak_bytes;  // exact floor: 0 spare VRAM for resident weights
-  in.budgets.pinned_bytes = 1100;
-  in.budgets.ram_bytes = 4096;
-  in.speeds.step_compute_ms = {10.0, 20.0, 20.0, 20.0, 20.0};
-  in.speeds.pcie_h2d_bytes_per_ms = 50.0;
-  in.speeds.pcie_d2h_bytes_per_ms = 50.0;
-  in.speeds.stage_bytes_per_ms = 25.0;
-  in.candidate_pull_ahead = {1};
-  in.candidate_stage_ahead = {1};
-  in.held_granule_bytes = 1;
-
-  const auto res = plan::solve_prefill_residency(in);
-  check(res.ok, "solver finds pinned-embed + pageable-layers solution under tight pinned budget: " + res.error);
-  check(res.walk_plan.keep[size_t(emb)] == Keep::streamed && res.walk_plan.host_pageable[size_t(emb)] == 0,
-        "oversized embed is kept pinned to shrink stage_ring from 1024 B to 512 B");
-  check(res.walk_result.stage_ring_bytes == 512 && res.pinned_peak_bytes <= 1100,
-        "stage_ring shrank to 512 B and fits within 1100 B pinned budget");
-  verify_json_roundtrip_and_fit(m, res, in.budgets, "stage_ring_shrink");
-}
-
-// Six layers, each streaming its weights and its K/V.  With the K/V in pageable memory the plan is one byte over the
-// pinned budget, so weights have to follow it there: no more of them than that, and the K/V stays where it is (pinned
-// again, its bytes were paid for with every weight).
-void test_spilled_kv_stays_pageable_beside_split_weights() {
+// Six layers, each streaming its weights and its K/V, every host copy pinned.  A pinned budget short of them moves the
+// K/V to pageable memory where that is enough; else weights move and the K/V stays.
+void test_kv_spills_before_weights() {
   constexpr int kLayers = 6;
   ResourceManifest m;
   std::vector<int> weights, kv;
@@ -461,10 +433,9 @@ void test_spilled_kv_stays_pageable_beside_split_weights() {
                                 {{weights.back(), 0, 1024, Access::read}, {kv.back(), 0, 512, Access::read_write, 512}}));
     compute.push_back(20.0);
   }
-  ResidencySolverInput in;
+  OnePassPrompt in;
   in.manifest = &m;
   in.shape = {16, ManifestOrder::layer_by_layer, 16};
-  in.budgets.device_bytes = plan::walk(m, plan::floor_plan(m)).arena_peak_bytes;  // nothing stays on the device
   in.budgets.ram_bytes = 1 << 20;
   in.speeds.step_compute_ms = compute;
   in.speeds.pcie_h2d_bytes_per_ms = 50.0;
@@ -472,30 +443,30 @@ void test_spilled_kv_stays_pageable_beside_split_weights() {
   in.speeds.stage_bytes_per_ms = 25.0;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.held_granule_bytes = 1;
+  in.contract.held_granule_bytes = 1;
+  // Nothing stays on the device.
+  in.budgets.device_bytes = plan::walk(m, plan::floor_plan(m), plan::pass_walk_options(in.contract)).held_peak_bytes;
 
   const auto count_pageable = [](const ResidencySolverResult& r, const std::vector<int>& ids) {
-    return std::count_if(ids.begin(), ids.end(), [&](int id) { return r.walk_plan.host_pageable[size_t(id)] != 0; });
+    return std::count_if(ids.begin(), ids.end(), [&](int id) { return r.ok && r.walk_plan.host_pageable[size_t(id)]; });
   };
-  in.budgets.pinned_bytes = plan::solve_prefill_residency(in).pinned_peak_bytes - 1;
-  const auto kv_spilled = plan::solve_prefill_residency(in);
+  in.budgets.pinned_bytes = test::solve_one_pass(in).pinned_peak_bytes - 1;
+  const auto kv_spilled = test::solve_one_pass(in);
   check(kv_spilled.ok && count_pageable(kv_spilled, kv) == kLayers && count_pageable(kv_spilled, weights) == 0,
         "one byte short of all pinned: the K/V alone moves to pageable memory (" + kv_spilled.error + ")");
 
+  verify_json_roundtrip_and_fit(m, kv_spilled, in.budgets, "K/V spilled");
+
+  in.certify_small_domain = false;  // a certified search moves no weight the load pinned
   in.budgets.pinned_bytes = kv_spilled.pinned_peak_bytes - 1;
-  const auto both = plan::solve_prefill_residency(in);
-  const auto moved = count_pageable(both, weights);
-  check(both.ok && count_pageable(both, kv) == kLayers,
-        "one byte short of that: the K/V stays pageable, " + std::to_string(count_pageable(both, kv)) + " of " +
-            std::to_string(kLayers) + " (" + both.error + ")");
-  check(both.ok && moved >= 1 && moved < kLayers,
-        "the weights that close the shortfall move, not every one: " + std::to_string(moved));
-  verify_json_roundtrip_and_fit(m, both, in.budgets, "spilled K/V beside split weights");
+  const auto demoted = test::solve_one_pass(in);
+  check(demoted.ok && count_pageable(demoted, kv) == 0 && count_pageable(demoted, weights) > 0 &&
+            demoted.pinned_peak_bytes <= in.budgets.pinned_bytes,
+        "one byte short of that: weights move instead, and the K/V stays pinned (" + demoted.error + ")");
 }
 
-// The previous prompt's ring (1024 B, everything staged) is held: the solver keeps it and places the pinned weights
-// around it, rather than pinning the embed to shrink the ring to 512 B (which a backend at its pinned ceiling can only
-// do by freeing the ring and page-locking a new one, every prompt).  The kept ring is not priced as an allocation.
+// The previous prompt's ring (1024 B) is held where this one needs 512 B: the plan keeps it, counts it in the pinned
+// peak, and does not price it as an allocation.
 void test_held_stage_ring_is_kept() {
   ResourceManifest m;
   const int emb = add_obj(m, "embed", ObjectKind::embed_weights, OwnerKind::model, 0, 512);
@@ -506,12 +477,13 @@ void test_held_stage_ring_is_kept() {
     m.steps.push_back(make_step("layer", StepKind::layer, i, i, 16, 10, {{w[i], 0, 256, Access::read}}));
 
   const auto floor_wr = plan::walk(m, plan::floor_plan(m));
-  ResidencySolverInput in;
+  OnePassPrompt in;
   in.manifest = &m;
   in.shape = {16, ManifestOrder::layer_by_layer, 16};
   in.budgets.device_bytes = floor_wr.arena_peak_bytes;
-  in.budgets.pinned_bytes = 1100;
+  in.budgets.pinned_bytes = 1600;
   in.budgets.ram_bytes = 4096;
+  in.fixed_host_pageable = {0, 1, 1, 1, 1};
   in.speeds.step_compute_ms = {10.0, 20.0, 20.0, 20.0, 20.0};
   in.speeds.pcie_h2d_bytes_per_ms = 50.0;
   in.speeds.pcie_d2h_bytes_per_ms = 50.0;
@@ -519,20 +491,20 @@ void test_held_stage_ring_is_kept() {
   in.speeds.host_pin_alloc_bytes_per_ms = 1.0;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.held_granule_bytes = 1;
-  in.price_move_in = true;
+  in.contract.held_granule_bytes = 1;
 
-  const auto fresh = plan::solve_prefill_residency(in);
+  const auto fresh = test::solve_one_pass(in);
   check(fresh.ok && fresh.walk_result.stage_ring_bytes == 512 && fresh.timing.move_in.stage_ring_alloc_bytes == 512,
-        "with no ring held the embed is pinned and a 512 B ring is page-locked: " + fresh.error);
+        "with no ring held the layers' 512 B ring is page-locked: " + fresh.error);
 
-  in.stage_ring_floor_bytes = 1024;
-  const auto kept = plan::solve_prefill_residency(in);
+  in.contract.stage_ring_floor_bytes = 1024;
+  const auto kept = test::solve_one_pass(in);
   check(kept.ok, "a held ring leaves a plan: " + kept.error);
   check(kept.walk_result.stage_ring_bytes == 1024 && kept.walk_result.stage_ring_floor_bytes == 1024,
         "the held ring is kept");
-  check(kept.walk_plan.host_pageable[size_t(emb)] == 1 && kept.pinned_peak_bytes <= in.budgets.pinned_bytes,
-        "the pinned weights fit around the kept ring (the embed stays pageable)");
+  check(kept.pinned_peak_bytes == fresh.pinned_peak_bytes + 512 &&
+            kept.pinned_peak_bytes <= in.budgets.pinned_bytes,
+        "the pinned peak counts the kept ring beside the pinned embed");
   check(kept.timing.move_in.stage_ring_alloc_bytes == 0, "the kept ring is not priced as a new allocation");
 }
 
@@ -546,13 +518,13 @@ void test_tight_ram_solved_by_gpu_residency() {
   for (int i = 0; i < 4; ++i)
     m.steps.push_back(make_step("l", StepKind::layer, i, i, 16, 10, {{w[i], 0, 200, Access::read}}));
 
-  ResidencySolverInput in;
+  OnePassPrompt in;
   in.manifest = &m;
   in.shape = {16, ManifestOrder::layer_by_layer, 16};
   in.budgets.device_bytes = 2000;
   in.budgets.pinned_bytes = 500;
   in.budgets.ram_bytes = 500;
-  in.held_granule_bytes = 1;
+  in.contract.held_granule_bytes = 1;
   in.speeds.step_compute_ms = {10.0, 10.0, 10.0, 10.0};
   in.speeds.pcie_h2d_bytes_per_ms = 50.0;
   in.speeds.pcie_d2h_bytes_per_ms = 50.0;
@@ -560,13 +532,13 @@ void test_tight_ram_solved_by_gpu_residency() {
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
 
-  const auto res_single = plan::solve_prefill_residency(in);
+  const auto res_single = test::solve_one_pass(in);
   check(res_single.ok && res_single.private_host_ram_bytes == 0 && res_single.resident_weight_bytes == 800,
         "tight RAM solved by keeping weights resident on GPU with zero host copy");
   verify_json_roundtrip_and_fit(m, res_single, in.budgets, "tight_ram_resident");
 
   in.moves_off_device_in_other_phase.assign(m.objects.size(), 1);
-  const auto res_evicted = plan::solve_prefill_residency(in);
+  const auto res_evicted = test::solve_one_pass(in);
   check(!res_evicted.ok, "if another phase moves all weights off GPU, 800 B host copy cannot fit 500 B RAM -> refused");
 }
 
@@ -584,7 +556,7 @@ void test_monotonic_device_budget_sweep_synthetic() {
   const auto floor_wr = plan::walk(m, plan::floor_plan(m));
   check(floor_wr.valid, "synthetic inkling floor walk valid");
 
-  ResidencySolverInput in;
+  OnePassPrompt in;
   in.manifest = &m;
   in.shape = {1024, ManifestOrder::layer_by_layer, 1024};
   in.budgets.pinned_bytes = floor_wr.host_peak_bytes + 1024 * 1024;
@@ -597,7 +569,7 @@ void test_monotonic_device_budget_sweep_synthetic() {
   in.speeds.stage_bytes_per_ms = 10000.0;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.held_granule_bytes = 1;
+  in.contract.held_granule_bytes = 1;
 
   // Sweep device budget from generous down to below floor.
   const uint64_t hi = floor_wr.arena_peak_bytes + 512 * 1024;
@@ -608,7 +580,7 @@ void test_monotonic_device_budget_sweep_synthetic() {
   for (int i = 0; i <= steps; ++i) {
     const uint64_t budget = hi - uint64_t((hi - lo) * i / steps);
     in.budgets.device_bytes = budget;
-    const auto res = plan::solve_prefill_residency(in);
+    const auto res = test::solve_one_pass(in);
     check(res.ok, "synthetic sweep budget " + std::to_string(budget) + " fits (" + res.error + ")");
     verify_json_roundtrip_and_fit(m, res, in.budgets, "synthetic_sweep");
     check(res.resident_weight_bytes <= prev_res_bytes,
@@ -621,7 +593,7 @@ void test_monotonic_device_budget_sweep_synthetic() {
 
   // Strictly below floor: must refuse, never return an overflowing plan.
   in.budgets.device_bytes = floor_wr.arena_peak_bytes > 4096 ? (floor_wr.arena_peak_bytes - 4096) : 1;
-  const auto refused = plan::solve_prefill_residency(in);
+  const auto refused = test::solve_one_pass(in);
   check(!refused.ok, "device budget below floor is refused cleanly (never yields a plan that does not fit)");
 }
 
@@ -776,7 +748,7 @@ void test_joint_shape_and_residency_tradeoff() {
   };
 
   // Case 1: Generous VRAM (2048 KiB) -> solver prefers widest single-pass shape (4096 rows, 1024 KiB ws) over narrower.
-  ResidencySolverInput in;
+  OnePassPrompt in;
   in.shape.rows = 4096;
   in.min_shape_rows = 1024;
   in.build_manifest = build_m;
@@ -786,8 +758,8 @@ void test_joint_shape_and_residency_tradeoff() {
   in.budgets.ram_bytes = 8192ull << 10;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.held_granule_bytes = 1;
-  const auto wide_res = plan::solve_prefill_residency(in);
+  in.contract.held_granule_bytes = 1;
+  const auto wide_res = test::solve_one_pass(in);
   check(wide_res.ok, "joint wide solve succeeded (" + wide_res.error + ")");
   check(wide_res.evaluated_shapes.size() >= 4, "joint solve evaluated multiple candidate shapes");
   check(wide_res.hand_plan.shape.pass_rows == 0 && wide_res.hand_plan.shape.order == ManifestOrder::pass_by_pass,
@@ -796,7 +768,7 @@ void test_joint_shape_and_residency_tradeoff() {
   // Case 2: Tight VRAM (1152 KiB) -> 4096-row workspace (1024 KiB) + arena (512 KiB) = 1536 KiB overflows!
   // Solver must narrow to 2048-row width (512 KiB ws + 512 KiB arena = 1024 KiB <= 1152 KiB) and round-trip pass_rows.
   in.budgets.device_bytes = 1152ull << 10;
-  const auto tight_res = plan::solve_prefill_residency(in);
+  const auto tight_res = test::solve_one_pass(in);
   check(tight_res.ok, "joint tight solve succeeded by narrowing shape (" + tight_res.error + ")");
   check(tight_res.held_vram_bytes <= in.budgets.device_bytes, "narrowed shape fits tight device budget");
   check(tight_res.hand_plan.shape.pass_rows == 2048 || tight_res.hand_plan.shape.sub_rows == 2048,
@@ -815,7 +787,7 @@ void test_joint_shape_and_residency_tradeoff() {
   // Case 3: max_shape_rows cap (like CUDA kMaxPrefillRows = 16384) filters shapes with step rows > cap.
   in.budgets.device_bytes = 2048ull << 10;
   in.max_shape_rows = 2048;
-  const auto capped_res = plan::solve_prefill_residency(in);
+  const auto capped_res = test::solve_one_pass(in);
   check(capped_res.ok, "joint capped solve succeeded (" + capped_res.error + ")");
   for (const auto& s : capped_res.evaluated_shapes) {
     const int pr = (s.shape.pass_rows > 0 && s.shape.pass_rows < s.shape.rows) ? s.shape.pass_rows : s.shape.rows;
@@ -876,7 +848,7 @@ void test_row_result_hold_decision() {
   m.steps[4].uses.push_back({3, 0, 256ull << 10, Access::read, 0, 0, 0, 0});
   m.steps[5].uses.push_back({3, 1, 256ull << 10, Access::read, 0, 0, 256ull << 10, 0});
 
-  ResidencySolverInput in;
+  OnePassPrompt in;
   in.manifest = &m;
   in.shape = {128, ManifestOrder::layer_by_layer, 64};
   in.budgets.device_bytes = 2560ull << 10;
@@ -888,18 +860,18 @@ void test_row_result_hold_decision() {
   in.speeds.stage_bytes_per_ms = in.speeds.pcie_h2d_bytes_per_ms;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.held_granule_bytes = 1;
+  in.contract.held_granule_bytes = 1;
 
   // Fixed spill baseline (optimize_row_result_hold = false).
   in.optimize_row_result_hold = false;
-  const auto spilled = plan::solve_prefill_residency(in);
+  const auto spilled = test::solve_one_pass(in);
   check(spilled.ok, "row_result spill baseline solved (" + spilled.error + ")");
   check(spilled.walk_result.d2h_total > 0, "spilled row_result incurs D2H write-backs");
   check(spilled.row_result_pinned_peak_bytes > 0, "spilled row_result counts against pinned host peak");
 
   // Solver-decided hold (optimize_row_result_hold = true).
   in.optimize_row_result_hold = true;
-  const auto held = plan::solve_prefill_residency(in);
+  const auto held = test::solve_one_pass(in);
   check(held.ok, "row_result hold solve succeeded (" + held.error + ")");
   check(held.held_row_result_objects == 2 && held.spilled_row_result_objects == 0,
         "solver holds both row_result objects when VRAM permits");
@@ -960,13 +932,13 @@ void test_row_result_hold_decision() {
   const uint64_t held_both = plan::walk(m3, wp_both, wo1).arena_peak_bytes;
   check(held_both > held_h0, "3-slice holding both row_results requires strictly more held VRAM than holding one");
 
-  ResidencySolverInput in3 = in;
+  OnePassPrompt in3 = in;
   in3.manifest = &m3;
   in3.shape = {192, ManifestOrder::layer_by_layer, 64};
   in3.budgets.device_bytes = held_h0;  // fits holding h0, refuses holding both h0 and h1
   in3.speeds.step_compute_ms.assign(m3.steps.size(), 1.0);
   in3.optimize_row_result_hold = true;
-  const auto mixed = plan::solve_prefill_residency(in3);
+  const auto mixed = test::solve_one_pass(in3);
   check(mixed.ok, "3-slice tight-VRAM mixed row_result solve succeeded (" + mixed.error + ")");
   check(mixed.held_row_result_objects == 1 && mixed.spilled_row_result_objects == 1,
         "tight VRAM holds 1 row_result (h0) and spills 1 (h1)");
@@ -988,7 +960,7 @@ void test_unread_weight_counts_its_host_copy() {
   plan::WalkOptions fw_opt;
   fw_opt.held_granule_bytes = 1;
   const plan::WalkResult floor_wr = plan::walk(m, plan::floor_plan(m), fw_opt);
-  ResidencySolverInput in;
+  OnePassPrompt in;
   in.manifest = &m;
   in.shape = {16, ManifestOrder::pass_by_pass, 0, 0};
   in.budgets.device_bytes = floor_wr.held_peak_bytes;  // exact floor: no weight fits resident
@@ -997,12 +969,12 @@ void test_unread_weight_counts_its_host_copy() {
   in.speeds.pcie_h2d_bytes_per_ms = 256.0;
   in.speeds.pcie_d2h_bytes_per_ms = 256.0;
   in.speeds.stage_bytes_per_ms = 128.0;
-  in.held_granule_bytes = 1;
+  in.contract.held_granule_bytes = 1;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
   in.fixed_host_pageable = {0, 0, 0};  // every host copy pinned
 
-  const ResidencySolverResult res = plan::solve_prefill_residency(in);
+  const ResidencySolverResult res = test::solve_one_pass(in);
   check(res.ok, "a prompt with an unread drafter part solves (" + res.error + ")");
   if (res.ok) {
     check(res.walk_plan.keep[size_t(dr)] == Keep::streamed, "the unread drafter part stays off the device");
@@ -1014,28 +986,23 @@ void test_unread_weight_counts_its_host_copy() {
   }
 
   // A pinned budget short of the drafter part's copy alone: nothing gains from the part being pinned and nothing stages
-  // it, so it goes to pageable memory and the pulled weights keep their places, with no ring.  Live tiers
-  // (fixed_host_pageable) and tiers the solve picks alike; live tiers move only in the analytical search (the exact
-  // small-domain enumeration keeps them as they are).
+  // it, so it goes to pageable memory and the pulled weights keep their places, with no ring.  Only the analytical
+  // search moves a tier (the exact small-domain enumeration keeps them as they are).
   in.certify_small_domain = false;
   auto pageable = [](const ResidencySolverResult& r, int id) {
     return (size_t(id) < r.walk_plan.host_pageable.size() && r.walk_plan.host_pageable[size_t(id)] != 0) ||
            (size_t(id) < r.walk_plan.host_tier.size() && r.walk_plan.host_tier[size_t(id)] == FLYX_RES_HOST_PAGEABLE);
   };
   in.budgets.pinned_bytes = 256;
-  for (const bool live_tiers : {true, false}) {
-    in.fixed_host_pageable = live_tiers ? std::vector<uint8_t>{0, 0, 0} : std::vector<uint8_t>{};
-    const std::string how = live_tiers ? " (live tiers)" : " (solved tiers)";
-    const ResidencySolverResult tight = plan::solve_prefill_residency(in);
-    check(tight.ok, "a pinned budget short of the unread drafter part's copy still solves" + how + ": " + tight.error);
-    if (!tight.ok) continue;
-    check(tight.walk_plan.keep[size_t(dr)] == Keep::streamed && pageable(tight, dr),
-          "the unread drafter part's host copy goes to pageable memory" + how);
-    check(!pageable(tight, w0) && !pageable(tight, w1), "the pulled weights stay on the device or pinned" + how);
-    check(tight.pinned_peak_bytes <= 256 && tight.walk_result.stage_ring_bytes == 0,
-          "the pinned peak fits the budget and the unread part needs no ring" + how);
-    check(tight.walk_result.private_pageable_bytes >= 512, "its pageable copy counts in the private pageable bytes" + how);
-  }
+  const ResidencySolverResult tight = test::solve_one_pass(in);
+  check(tight.ok, "a pinned budget short of the unread drafter part's copy still solves: " + tight.error);
+  if (!tight.ok) return;
+  check(tight.walk_plan.keep[size_t(dr)] == Keep::streamed && pageable(tight, dr),
+        "the unread drafter part's host copy goes to pageable memory");
+  check(!pageable(tight, w0) && !pageable(tight, w1), "the pulled weights stay on the device or pinned");
+  check(tight.pinned_peak_bytes <= 256 && tight.walk_result.stage_ring_bytes == 0,
+        "the pinned peak fits the budget and the unread part needs no ring");
+  check(tight.walk_result.private_pageable_bytes >= 512, "its pageable copy counts in the private pageable bytes");
 }
 
 void test_pinned_in_other_phase_constraint() {
@@ -1059,19 +1026,22 @@ void test_pinned_in_other_phase_constraint() {
   sp.pcie_d2h_bytes_per_ms = 256.0;
   sp.stage_bytes_per_ms = 128.0;
 
-  ResidencySolverInput in;
+  OnePassPrompt in;
   in.manifest = &m;
   in.shape = {16, ManifestOrder::pass_by_pass, 0, 0};
   in.budgets.device_bytes = floor_wr.held_peak_bytes;  // exact floor: no weight fits resident
   in.budgets.pinned_bytes = 900;   // all-pinned=1024>900; w0 pinned(256) + stage_ring(512) = 768 <= 900
   in.speeds = sp;
-  in.held_granule_bytes = 1;
+  in.contract.held_granule_bytes = 1;
+  in.fixed_host_pageable = {0, 0, 0, 0};
   in.pinned_in_other_phase = {1, 0, 0, 0};  // w0 must stay pinned, remaining weights must go pageable
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
+  in.certify_small_domain = false;  // only the analytical search moves a tier
 
-  const ResidencySolverResult res = plan::solve_prefill_residency(in);
-  check(res.ok, "solver keeps pinned_in_other_phase object w0 pinned while placing w1..w3 pageable (" + res.error + ")");
+  const ResidencySolverResult res = test::solve_one_pass(in);
+  check(res.ok, "solver keeps pinned_in_other_phase object w0 pinned while moving w1..w3 to pageable (" + res.error +
+                    ")");
   if (res.ok) {
     check(res.walk_plan.keep[w0] == Keep::resident || res.walk_plan.host_pageable[w0] == 0,
           "pinned_in_other_phase w0 is never placed in pageable host RAM");
@@ -1508,13 +1478,10 @@ void test_r2_ddr_cap_pull_ahead2_overlaps_later_stage() {
   r2_check_bounds(p, b6, 6.0 * kR2MiB, "R2 pull_ahead=2 B=6");
 }
 
-void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
+void test_fixed_tiers_under_tight_budgets() {
   // 16 layers with one 10 MiB expert group each. Use the ordinary analytical path.
   // Layers 0..9 stay resident in decode (moves_off = 0); layers 10..15 move off GPU in decode (moves_off = 1).
-  // Pinned budget = 100 MiB (floor r=0 spills ~60+ MiB to pageable), RAM = 300 MiB (ram_fits == true at r=0!),
   // VRAM = 140 MiB, decode_held_peak_bytes = 140 MiB, compute = 100 ms/step (hides all H2D + staging -> gain == 0).
-  // Before Phase 2 (fixed_host_pageable empty), bulk single-copy promotion must eliminate pageable spill using
-  // spare VRAM within decode_held_peak_bytes instead of dumping 60+ MiB into pageable RAM.
   constexpr uint64_t MiB = 1ull << 20;
   ResourceManifest m;
   for (int l = 0; l < 16; ++l) {
@@ -1522,14 +1489,13 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
     m.steps.push_back(make_step(("L" + std::to_string(l)).c_str(), StepKind::layer, l, l, 4096, 10 * MiB,
                                 {{id, 0, 10 * MiB, Access::read}}));
   }
-  ResidencySolverInput in;
+  OnePassPrompt in;
   in.manifest = &m;
   in.shape = {4096, ManifestOrder::pass_by_pass, 0, 4096};
   in.budgets.device_bytes = 140 * MiB;
   in.budgets.pinned_bytes = 100 * MiB;
   in.budgets.ram_bytes = 300 * MiB;
-  in.held_granule_bytes = 2 * MiB;
-  in.pack_resident_weights_in_pool = true;
+  in.contract.held_granule_bytes = 2 * MiB;
   in.decode_held_peak_bytes = 140 * MiB;
   in.moves_off_device_in_other_phase.assign(16, 0);
   in.decode_resident_in_other_phase.assign(16, 0);
@@ -1541,36 +1507,15 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
   in.speeds.stage_bytes_per_ms = double(20 * MiB);
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.emit_hand_plan_json = false;
-
-  const auto res = plan::solve_prefill_residency(in);
-  check(res.ok, "pre-Phase-2 load solve with pageable spill feasible");
-  check(res.walk_result.pageable_bytes == 0,
-        "pre-Phase-2 load solve eliminates pageable spill via single-copy GPU residency");
-  check(res.resident_weight_bytes >= 60 * MiB,
-        "pre-Phase-2 load solve promotes decode-resident single-copy experts into spare VRAM");
-  check(res.walk_result.held_peak_bytes <= in.decode_held_peak_bytes,
-        "promoted pre-Phase-2 load solve stays within decode_held_peak_bytes");
-
-  // Isolate the zero-gain case. Pricing a reload of 100 MiB into a 70 MiB decode
-  // pool would assign positive savings to every resident instead.
-  auto tight = in;
-  tight.decode_resident_in_other_phase.clear();
-  tight.decode_held_peak_bytes = 70 * MiB;
-  const auto partial = plan::solve_prefill_residency(tight);
-  check(partial.ok && partial.walk_result.held_peak_bytes <= tight.decode_held_peak_bytes,
-        "tie promotions respect the smaller decode peak even with spare device memory");
-  check(partial.walk_result.pageable_bytes > 0 && partial.resident_weight_bytes == 40 * MiB,
-        "a tight decode pool leaves some weights in pageable memory");
 
   // A published tier assignment cannot be repacked to use the space a promotion would free.
   in.fixed_host_pageable.assign(16, 0);
   for (int l = 8; l < 16; ++l) in.fixed_host_pageable[size_t(l)] = 1;
-  const auto fixed = plan::solve_prefill_residency(in);
+  const auto fixed = test::solve_one_pass(in);
   check(fixed.ok && fixed.walk_result.pageable_bytes == 80 * MiB,
         "fixed pageable backing stays in place when all staging is hidden");
-  check(fixed.resident_weight_bytes < res.resident_weight_bytes,
-        "fixed host tiers do not promote extra pinned weights to relieve spill");
+  check(fixed.walk_plan.keep[0] == Keep::resident && fixed.resident_weight_bytes == 10 * MiB,
+        "only the first layer's group, whose pull no compute hides, stays on the device");
 
   // When a live pinned budget tightens below published fixed pinned weights (e.g., WDDM pressure or
   // newly evicted single-copy GPU residents with no pinned slab), demote only the minimum excess
@@ -1584,7 +1529,7 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
   tight_pin.move_in_source.assign(16, plan::kMoveInNoDeviceCopy);
   tight_pin.move_in_source[2] = plan::kMoveInDeviceOnly;
   tight_pin.move_in_source[3] = plan::kMoveInDeviceOnly;
-  const auto demoted = plan::solve_prefill_residency(tight_pin);
+  const auto demoted = test::solve_one_pass(tight_pin);
   check(demoted.ok && demoted.walk_result.host_peak_bytes <= tight_pin.budgets.pinned_bytes,
         "fixed host tiers demote minimum streamed pinned weights when live pinned budget tightens");
   if (demoted.ok) {
@@ -1618,14 +1563,13 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
       ml_m.steps.push_back(
           make_step(("L" + std::to_string(l)).c_str(), StepKind::layer, l, l, 1024, 16 * MiB, std::move(uses)));
     }
-    ResidencySolverInput ml;
+    OnePassPrompt ml;
     ml.manifest = &ml_m;
     ml.shape = {1024, ManifestOrder::pass_by_pass, 0, 1024};
     ml.budgets.device_bytes = 160 * MiB;    // fits ~3 layers + streaming ring + 16 MiB ws (forces streaming)
     ml.budgets.pinned_bytes = 360 * MiB;    // total weights = 640 MiB -> ~184+ MiB pinned shortfall
     ml.budgets.ram_bytes = 1024 * MiB;
-    ml.held_granule_bytes = 2 * MiB;
-    ml.pack_resident_weights_in_pool = true;
+    ml.contract.held_granule_bytes = 2 * MiB;
     ml.fixed_host_pageable.assign(kTotalObjs, 0);
     ml.speeds.step_compute_ms.assign(kLayers, 50.0);
     ml.speeds.pcie_h2d_bytes_per_ms = double(50 * MiB);
@@ -1634,8 +1578,7 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
     ml.candidate_pull_ahead = {1};
     ml.candidate_stage_ahead = {2};
     ml.certify_small_domain = false;
-    ml.emit_hand_plan_json = false;
-    const auto ml_res = plan::solve_prefill_residency(ml);
+    const auto ml_res = test::solve_one_pass(ml);
     check(ml_res.ok && ml_res.walk_result.host_peak_bytes <= ml.budgets.pinned_bytes,
           "multi-layer fixed-tier demotion fits tight pinned budget");
     check(ml_res.walk_result.pageable_bytes > 0,
@@ -1653,7 +1596,7 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
     ml_gpu.budgets.pinned_bytes = 400 * MiB;  // 640 MiB all-streamed overflows, but <= 320 MiB streamed fits!
     ml_gpu.decode_resident_in_other_phase.assign(kTotalObjs, 1);
     ml_gpu.moves_off_device_in_other_phase.assign(kTotalObjs, 0);
-    const auto ml_gpu_res = plan::solve_prefill_residency(ml_gpu);
+    const auto ml_gpu_res = test::solve_one_pass(ml_gpu);
     check(ml_gpu_res.ok && ml_gpu_res.walk_result.host_peak_bytes <= ml_gpu.budgets.pinned_bytes,
           "fixed-tier solve uses GPU residency when VRAM can eliminate the pinned shortfall");
     check(ml_gpu_res.walk_result.pageable_bytes == 0,
@@ -1673,8 +1616,7 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
     ml_trim.decode_resident_in_other_phase.assign(kTotalObjs, 1);
     ml_trim.moves_off_device_in_other_phase.assign(kTotalObjs, 0);
     ml_trim.move_in_source.assign(kTotalObjs, plan::kMoveInDeviceOnly);
-    ml_trim.price_move_in = true;
-    const auto ml_trim_res = plan::solve_prefill_residency(ml_trim);
+    const auto ml_trim_res = test::solve_one_pass(ml_trim);
     check(ml_trim_res.ok && ml_trim_res.held_vram_bytes <= ml_trim.budgets.device_bytes,
           "VRAM-overshoot trim produces a feasible plan inside device_bytes");
     check(ml_trim_res.resident_weight_bytes >= 200 * MiB,
@@ -1703,8 +1645,7 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
         ml_pin_crowd.move_in_source[idx] = plan::kMoveInDeviceOnly;
       }
     }
-    ml_pin_crowd.price_move_in = true;
-    const auto ml_crowd_res = plan::solve_prefill_residency(ml_pin_crowd);
+    const auto ml_crowd_res = test::solve_one_pass(ml_pin_crowd);
     check(ml_crowd_res.ok && ml_crowd_res.walk_result.host_peak_bytes <= ml_pin_crowd.budgets.pinned_bytes,
           "small pinned deficit with mixed single-copy GPU and cold pinned weights fits budgets");
     check(ml_crowd_res.walk_result.pageable_bytes <= 128 * MiB,
@@ -1725,8 +1666,7 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
     ml_deep.decode_resident_in_other_phase.assign(kTotalObjs, 1);
     ml_deep.moves_off_device_in_other_phase.assign(kTotalObjs, 0);
     ml_deep.move_in_source.assign(kTotalObjs, plan::kMoveInDeviceCopy);
-    ml_deep.price_move_in = true;
-    const auto ml_deep_res = plan::solve_prefill_residency(ml_deep);
+    const auto ml_deep_res = test::solve_one_pass(ml_deep);
     check(ml_deep_res.ok && !ml_deep_res.budget_exhausted &&
               ml_deep_res.held_vram_bytes <= ml_deep.budgets.device_bytes &&
               ml_deep_res.walk_result.host_peak_bytes <= ml_deep.budgets.pinned_bytes,
@@ -1743,8 +1683,7 @@ int main(int argc, char** argv) {
   test_ring_overlap_pricing_by_hand();
   test_exact_solver_and_json_roundtrip();
   test_r1_decode_and_fixed_tier_are_not_exchangeable();
-  test_pinned_tier_shrinks_stage_ring();
-  test_spilled_kv_stays_pageable_beside_split_weights();
+  test_kv_spills_before_weights();
   test_held_stage_ring_is_kept();
   test_tight_ram_solved_by_gpu_residency();
   test_monotonic_device_budget_sweep_synthetic();
@@ -1761,6 +1700,6 @@ int main(int argc, char** argv) {
   test_r2_ddr_cap_limits_one_lane_alone();
   test_r2_ddr_cap_shares_write_back_with_stage();
   test_r2_ddr_cap_pull_ahead2_overlaps_later_stage();
-  test_pre_phase2_load_relieves_pageable_spill_via_single_copy();
+  test_fixed_tiers_under_tight_budgets();
   return test::finish("residency_solver_test");
 }

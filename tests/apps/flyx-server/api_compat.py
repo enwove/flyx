@@ -345,7 +345,8 @@ def check_kv_default(url, asset):
     st, s = cl.post("/v1/load", {"model": str(asset), "kv": "auto", "name": MODEL_NAME, "speculative": False})
     assert st == 202, (st, s)
     s = wait_load(cl, 60)
-    assert s.get("state") == "ready" and s["loaded"]["kv"] is None, s
+    # said as it was asked: null would be the server's --kv when "loaded" is sent back
+    assert s.get("state") == "ready" and s["loaded"]["kv"] == "auto", s
 
 
 def check_models_auth(url):

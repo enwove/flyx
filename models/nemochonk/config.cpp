@@ -2,6 +2,7 @@
 #include "models/nemochonk/config.h"
 
 #include <cmath>
+#include <concepts>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -14,7 +15,7 @@
 namespace flyx::models::nemochonk {
 namespace {
 
-std::string str(int64_t v) { return std::to_string(v); }
+std::string str(std::integral auto v) { return std::to_string(v); }
 
 std::string str(double v) {
   char buf[32];
@@ -80,7 +81,7 @@ int64_t updates_of(const ModelFile& file, const NemoConfig& c, int b) {
                 beta = rows("ssm_beta.weight");
   require(k > 0 && k % (heads * kSsmKey) == 0,
           p + "attn_k.weight: " + str(k) + " rows, not whole updates of " + str(heads) + " key heads of " +
-              str(int64_t(kSsmKey)));
+              str(kSsmKey));
   const int64_t u = k / (heads * kSsmKey);
   require(v == u * heads * kSsmValue && beta == u * heads,
           p + "attn_v.weight and ssm_beta.weight: " + str(v) + " and " + str(beta) + " rows, not attn_k.weight's " +
@@ -118,14 +119,14 @@ NemoConfig read_config(const ModelFile& file) {
   NemoConfig c;
   c.blocks_total = m.count("block_count");
   require(c.blocks_total <= kMaxLayers,
-          "block_count " + str(int64_t(c.blocks_total)) + ": more than " + str(int64_t(kMaxLayers)) + " blocks");
+          "block_count " + str(c.blocks_total) + ": more than " + str(kMaxLayers) + " blocks");
   c.nextn = m.count_or("nextn_predict_layers", 0, 0);
   require(c.nextn <= 1 && c.nextn < c.blocks_total,
-          "nextn_predict_layers " + str(int64_t(c.nextn)) + " of block_count " + str(int64_t(c.blocks_total)) +
+          "nextn_predict_layers " + str(c.nextn) + " of block_count " + str(c.blocks_total) +
               ": one MTP block at most, after a trunk");
   c.layers = c.blocks_total - c.nextn;
   c.hidden = m.count("embedding_length");
-  require(c.hidden <= kMaxWidth, "embedding_length " + str(int64_t(c.hidden)) + ": wider than this build runs");
+  require(c.hidden <= kMaxWidth, "embedding_length " + str(c.hidden) + ": wider than this build runs");
   const flyx_tensor_view* embed = file.tensor("token_embd.weight");
   require(embed && embed->ndim == 2 && embed->shape[1] == c.hidden && embed->shape[0] > 0 &&
               embed->shape[0] <= kMaxVocab,
@@ -133,13 +134,13 @@ NemoConfig read_config(const ModelFile& file) {
   c.vocab = int(embed->shape[0]);
   if (m.has("vocab_size"))
     require(m.count("vocab_size") == c.vocab, "vocab_size " + m.at("vocab_size").dump() + ": token_embd.weight has " +
-                                                  str(int64_t(c.vocab)) + " rows");
+                                                  str(c.vocab) + " rows");
   c.n_heads = m.count("attention.head_count");
   require(c.n_heads <= kMaxHeads,
-          "attention.head_count " + str(int64_t(c.n_heads)) + ": more heads than this build runs");
+          "attention.head_count " + str(c.n_heads) + ": more heads than this build runs");
   const int key = m.count("attention.key_length"), value = m.count("attention.value_length");
-  require(key == kHeadDim && value == kHeadDim, "attention.key_length " + str(int64_t(key)) + " and value_length " +
-                                                    str(int64_t(value)) + ": heads of 256 (the ones built)");
+  require(key == kHeadDim && value == kHeadDim, "attention.key_length " + str(key) + " and value_length " +
+                                                    str(value) + ": heads of 256 (the ones built)");
 
   // The block kinds: a mixer (0 K/V heads: a gated delta product; 1: attention) and the FFN, dense or experts, or none.
   c.kv = m.counts("attention.head_count_kv", c.blocks_total);
@@ -161,7 +162,7 @@ NemoConfig read_config(const ModelFile& file) {
             "expert_feed_forward_length" + at + str(c.eff[size_t(b)]) + ": experts of another width than block " +
                 std::to_string(first_moe) + "'s " + str(c.eff[size_t(first_moe)]));
   }
-  c.expert_inter = first_moe >= 0 ? int(c.eff[size_t(first_moe)]) : 0;
+  c.expert_inter = first_moe >= 0 ? c.eff[size_t(first_moe)] : 0;
   if (c.nextn)
     require(c.attention(c.layers) && c.moe(c.layers),
             "blk." + std::to_string(c.layers) + ": the MTP block is attention and experts (attention.head_count_kv[" +
@@ -172,18 +173,18 @@ NemoConfig read_config(const ModelFile& file) {
   c.experts = m.count("expert_count");
   c.experts_used = m.count("expert_used_count");
   require(c.experts_used <= c.experts,
-          "expert_used_count " + str(int64_t(c.experts_used)) + " of expert_count " + str(int64_t(c.experts)) +
+          "expert_used_count " + str(c.experts_used) + " of expert_count " + str(c.experts) +
               ": 1 <= used <= count");
   const int shared = m.count("expert_shared_count", 0), gating = m.count("expert_gating_func", 0);
-  require(shared == 1, "expert_shared_count " + str(int64_t(shared)) + ": one shared expert");
-  require(gating == 2, "expert_gating_func " + str(int64_t(gating)) + ": 2 (sigmoid)");
+  require(shared == 1, "expert_shared_count " + str(shared) + ": one shared expert");
+  require(gating == 2, "expert_gating_func " + str(gating) + ": 2 (sigmoid)");
   const auto& norm_weights = m.at("expert_weights_norm");
   require(norm_weights.is_boolean() && norm_weights.get<bool>(),
           "expert_weights_norm " + norm_weights.dump() + ": true (the kept weights normalized)");
   c.route_scale = float(positive(m, "expert_weights_scale"));
   c.latent = m.count_or("moe_latent_size", 0, 0);
   require(c.latent <= kMaxWidth && (c.latent > 0 || first_moe < 0),
-          "moe_latent_size " + str(int64_t(c.latent)) + ": latent experts of a width above 0");
+          "moe_latent_size " + str(c.latent) + ": latent experts of a width above 0");
   const auto& space = m.at("router_bias_space");
   const std::string bias_space = space.is_string() ? space.get<std::string>() : space.dump();
   require(bias_space == "score" || bias_space == "logit", "router_bias_space '" + bias_space + "': score or logit");
@@ -191,10 +192,10 @@ NemoConfig read_config(const ModelFile& file) {
 
   // DeepSeek's lightning indexer on every attention block.
   c.index_heads = m.count("attention.indexer.head_count");
-  require(c.index_heads <= kMaxHeads, "attention.indexer.head_count " + str(int64_t(c.index_heads)) +
+  require(c.index_heads <= kMaxHeads, "attention.indexer.head_count " + str(c.index_heads) +
                                           ": more heads than this build runs");
   const int index_dim = m.count("attention.indexer.key_length");
-  require(index_dim == kIndexDim, "attention.indexer.key_length " + str(int64_t(index_dim)) +
+  require(index_dim == kIndexDim, "attention.indexer.key_length " + str(index_dim) +
                                       ": 128 (the indexer built)");
   c.index_budget = m.count("attention.indexer.top_k");
   c.ln_eps = positive(m, "attention.layer_norm_epsilon");
@@ -202,23 +203,23 @@ NemoConfig read_config(const ModelFile& file) {
 
   // The gated delta products: one key head a value head, keys of 128, values of 64, a convolution of 4 taps.
   const int conv = m.count("ssm.conv_kernel");
-  require(conv == kConvTaps, "ssm.conv_kernel " + str(int64_t(conv)) + ": 4 taps (the convolution built)");
+  require(conv == kConvTaps, "ssm.conv_kernel " + str(conv) + ": 4 taps (the convolution built)");
   c.ssm_heads = m.count("ssm.group_count");
   require(c.ssm_heads <= kMaxHeads,
-          "ssm.group_count " + str(int64_t(c.ssm_heads)) + ": more heads than this build runs");
+          "ssm.group_count " + str(c.ssm_heads) + ": more heads than this build runs");
   const int rank = m.count("ssm.time_step_rank"), state = m.count("ssm.state_size"), inner = m.count("ssm.inner_size");
-  require(rank == c.ssm_heads, "ssm.time_step_rank " + str(int64_t(rank)) + ": ssm.group_count's " +
-                                   str(int64_t(c.ssm_heads)) + " (a key head a value head)");
-  require(state == kSsmKey, "ssm.state_size " + str(int64_t(state)) + ": 128 (the keys built)");
+  require(rank == c.ssm_heads, "ssm.time_step_rank " + str(rank) + ": ssm.group_count's " +
+                                   str(c.ssm_heads) + " (a key head a value head)");
+  require(state == kSsmKey, "ssm.state_size " + str(state) + ": 128 (the keys built)");
   require(int64_t(inner) == int64_t(c.ssm_heads) * kSsmValue,
-          "ssm.inner_size " + str(int64_t(inner)) + ": " + str(int64_t(c.ssm_heads)) +
+          "ssm.inner_size " + str(inner) + ": " + str(c.ssm_heads) +
               " heads of 64 values (the ones built)");
   c.decay_min = m.signed_real("ssm.decay_min", 0.0);
   require(c.decay_min <= 0, "ssm.decay_min " + str(c.decay_min) + ": a floor on the log-decay, at most 0");
 
   c.streams = m.count("hyper_connection.count");
   require(c.streams <= kMaxStreams,
-          "hyper_connection.count " + str(int64_t(c.streams)) + ": 1 to " + str(int64_t(kMaxStreams)) + " streams");
+          "hyper_connection.count " + str(c.streams) + ": 1 to " + str(kMaxStreams) + " streams");
   c.trained_ctx = m.count_or("context_length", 0, 0);
 
   // What the tensors hold: kUpdates updates in every gated delta product, diagonal retentions, decays that shrink.
@@ -227,7 +228,7 @@ NemoConfig read_config(const ModelFile& file) {
     if (!c.attention(b)) {
       const int64_t u = updates_of(file, c, b);
       require(u == kUpdates, "blk." + std::to_string(b) + ": a gated delta product of " + str(u) + " updates (" +
-                                 str(int64_t(kUpdates)) + " a token)");
+                                 str(kUpdates) + " a token)");
       check_decay(file, p + "ssm_a.weight", c.ssm_heads);
     }
     check_retention(file, p + "hc_attn_mix.weight", c.streams);
@@ -256,8 +257,8 @@ void check_sidecar(const NemoConfig& c, const ModelFile& file, int companion) {
   // Its blocks: the model's, then the MTP block (block_count is the model's plus one: the registry's check).
   const int n = c.layers + 1, last = c.layers;
   const char* names[] = {"attention.head_count_kv", "feed_forward_length", "expert_feed_forward_length"};
-  const std::vector<int64_t>* ours[] = {&c.kv, &c.ff, &c.eff};
-  std::vector<int64_t> theirs[3];
+  const std::vector<int>* ours[] = {&c.kv, &c.ff, &c.eff};
+  std::vector<int> theirs[3];
   for (int k = 0; k < 3; ++k) {
     theirs[k] = side.counts(names[k], n);
     for (int b = 0; b < c.layers; ++b)
@@ -265,7 +266,7 @@ void check_sidecar(const NemoConfig& c, const ModelFile& file, int companion) {
               what + names[k] + "[" + std::to_string(b) + "] " + str(theirs[k][size_t(b)]) + " where the model's has " +
                   str((*ours[k])[size_t(b)]));
   }
-  const int64_t kv = theirs[0][size_t(last)], ff = theirs[1][size_t(last)], eff = theirs[2][size_t(last)];
+  const int kv = theirs[0][size_t(last)], ff = theirs[1][size_t(last)], eff = theirs[2][size_t(last)];
   const std::string at = "[" + std::to_string(last) + "] ";
   require(kv == 1 && ff == 0 && eff > 0,
           what + "block " + std::to_string(last) + ", the MTP's, is not attention with experts " +
@@ -273,7 +274,7 @@ void check_sidecar(const NemoConfig& c, const ModelFile& file, int companion) {
               ", expert_feed_forward_length" + at + str(eff) + ")");
   require(c.expert_inter == 0 || eff == c.expert_inter, what + "expert_feed_forward_length" + at + str(eff) +
                                                             " where the model's experts have " +
-                                                            str(int64_t(c.expert_inter)));
+                                                            str(c.expert_inter));
 }
 
 }  // namespace flyx::models::nemochonk

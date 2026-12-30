@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // What the block drafters' descriptions share (DFlash2's, models/drafters/dflash2.h; DSpine's, dspine.h): each layer a
-// Qwen3 layer under the names python/convert gives it ("draft.L<j>.attn.q"), and the drafter's context K/V, one cache
+// Qwen3 layer under the engine's names for it ("draft.L<j>.attn.q"), and the drafter's context K/V, one cache
 // a layer.  What a drafter adds to its layers (DFlash2's convolutions, DSpine's bridge) its own builder binds.
 #pragma once
 
@@ -11,7 +11,7 @@
 namespace flyx::models::drafters {
 
 // Layer j's norms and projections into y (a flyx_dflash2_layer_block or flyx_dspine_layer_block).  dn: a drafter
-// tensor's name in its file, from the name python/convert gives it.
+// tensor's name in its file, from the engine's name for it.
 template <class Layer, class Name>
 void bind_qwen3_layer(Tables& T, Layer& y, const Name& dn, int j, int hidden, int n_heads, int n_kv, int head_dim,
                       int inter, double eps) {

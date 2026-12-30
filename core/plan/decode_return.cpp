@@ -18,11 +18,6 @@ using interfaces::ResourceObject;
 
 double rate_or(double rate, double otherwise) { return rate > 0.0 && std::isfinite(rate) ? rate : otherwise; }
 
-bool pageable_home(const WalkPlan& plan, size_t id) {
-  return (id < plan.host_pageable.size() && plan.host_pageable[id] != 0) ||
-         (id < plan.host_tier.size() && plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE));
-}
-
 // A weight decode keeps on the device and the pass does not.
 struct DecodeOnlyWeight {
   uint64_t key = 0;  // the order they claim the pass's idle tail in
@@ -69,7 +64,7 @@ std::string price_decode_return(const ResourceManifest& manifest, const WalkPlan
       out->kv_reload_bytes += o.bytes;
     } else if (is_weight_object_kind(o.kind)) {
       out->decode_only_weight_bytes += o.bytes;
-      const bool pageable = pageable_home(plan, id);
+      const bool pageable = host_copy_pageable(plan, id);
       const bool routed = o.kind == ObjectKind::expert_group || o.kind == ObjectKind::drafter_weights;
       weights.push_back({tail_order(pageable, routed, last_use[id], o.id), o.bytes, last_use[id] >= 0, pageable});
     }

@@ -222,18 +222,17 @@ void refusals() {
     pool.wake();
     return box.ring();
   };
-  constexpr int kBf16 = cuda::kColdBf16Rows, kQ8 = FLYX_DT_GGML_Q8_0, kVec = FLYX_DT_NVFP4;
+  constexpr int kBf16 = cuda::kColdBf16Rows, kQ8 = FLYX_DT_GGML_Q8_0;
   test::check(ring(kBf16, 0, kBf16, K, 0), "a whole pair of bf16 rows is taken");
   test::check(!ring(kBf16, 0, kBf16, K, 2), "bf16 down rows past what the pool may read are refused");
   test::check(!ring(kBf16, 0, kQ8, K, 0), "a down of 8-bit blocks after a gate|up of bf16 rows is refused");
   test::check(!ring(kQ8, 0, kBf16, K, 0), "a down of bf16 rows after a gate|up of 8-bit blocks is refused");
   test::check(!ring(kBf16, kQ8, 0, K, 0), "bf16 gate rows beside 8-bit up blocks are refused");
-  test::check(!ring(kBf16, kVec, 0, K, 0), "bf16 gate rows beside a vector round's NVFP4 up are refused");
   test::check(!ring(kBf16, 0, 0, 240, 0), "bf16 rows of no whole 32 values are refused");
   pool.remove(box.get());
 }
 
-// The scratch a load reserves: as many bytes as it counted, and enough that no visit of those shapes allocates.
+// The scratch a load reserves covers even the widest visit without another allocation.
 void scratch() {
   std::mt19937 rng(5);
   constexpr int K = 416, I = 288, H = 416;  // inputs and activations packed into whole blocks: more than their values
@@ -243,10 +242,9 @@ void scratch() {
   pool.register_readable_slab(reinterpret_cast<const uint8_t*>(ex.down.data()), ex.down.size() * 2);
   cuda::HybridScratchShape shape;
   shape.max_K = K;
-  shape.need_f32 = shape.bf16 = true;
+  shape.bf16 = true;
   shape.max_down_I = I;
-  test::check(pool.reserve_scratch(shape) && pool.scratch_bytes() == cuda::hybrid_scratch_bytes(shape, pool.threads()),
-              "bf16 scratch: the bytes the load counts");
+  test::check(pool.reserve_scratch(shape), "reserve scratch for packed bf16 rows");
   Mailbox box(K, std::max(2 * I, H));
   pool.add(box.get());
   std::vector<float> x(size_t(cuda::kHybridMaxRows) * K, 0.25f);

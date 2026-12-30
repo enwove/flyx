@@ -14,8 +14,7 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
                              const std::vector<double>* cost_ms, const std::vector<int>* lookup_widths,
                              const std::vector<int>* trunks, const std::vector<double>* lookup_cost_ms,
                              const std::vector<std::vector<int>>* adaptive_checkpoints,
-                             const std::vector<double>* cost_per_token, int cost_at, SharedTokens* shared,
-                             const RoundCostModel* costs, const RoundCostModel* lookup_costs,
+                             SharedTokens* shared, const RoundCostModel* costs, const RoundCostModel* lookup_costs,
                              const std::vector<int>* trained_chains) {
   widths_ = widths;
   drafters_ = drafters;
@@ -33,15 +32,13 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
     if ((*trained_chains)[d] > 0) run_widths_[d] = (*trained_chains)[d];
   priced_.engine = costs;
   priced_.load = cost_ms;
-  priced_.per_token = cost_per_token;
-  priced_.at = cost_at;
   priced_.drafters = drafters;
   priced_.trunks = trunks;
   priced_.owner = this;
   priced_.scale.assign(size_t(n_drafters), 1.0);
   ratio_sum_.assign(size_t(n_drafters), 0.0);
   ratio_n_.assign(size_t(n_drafters), 0.0);
-  spec_.reset(widths, drafters, cost_ms, trunks, cost_per_token, cost_at, shared, &priced_);
+  spec_.reset(widths, drafters, cost_ms, trunks, shared, &priced_);
   narrowest_.assign(size_t(n_drafters), -1);
   unread_.assign(size_t(n_drafters), {});
   for (size_t i = 0; i < widths->size(); ++i) {
@@ -230,9 +227,7 @@ int RoundChooser::lookup_due(int max_lookup, int context, bool* probe) const {
 }
 
 double RoundChooser::Priced::unscaled(size_t round, int context) const {
-  if (engine) return engine->cost(round, context);
-  const double more = per_token ? (*per_token)[round] * std::max(0, context - at) : 0.0;
-  return (*load)[round] + more;
+  return engine ? engine->cost(round, context) : (*load)[round];
 }
 
 double RoundChooser::Priced::cost(size_t round, int context) const {
@@ -630,7 +625,7 @@ void RoundChooser::trace_choice(const RoundChoice& choice, int context, int in_f
   json plans = json::array();
   for (size_t i = 0; i < widths_->size(); ++i)
     plans.push_back({{"width", (*widths_)[i]}, {"drafter", (*drafters_)[i]}, {"tree", spec_.is_tree(i)},
-                     {"cost_ms", spec_.cost(i, context)}, {"load_ms", spec_.load_cost(i, context)},
+                     {"cost_ms", spec_.cost(i, context)}, {"load_ms", (*priced_.load)[i]},
                      {"tokens", spec_.round_tokens(i)}, {"ucb_tokens", spec_.round_tokens(i, true)}});
   bool forced = false, untried = false;
   const int controller = spec_.preview(context, FLYX_MAX_ROWS - 1, true, &forced, &untried);

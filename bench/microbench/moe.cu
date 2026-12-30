@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "bench/microbench/bench.cuh"
 
 namespace flyx::bench {
@@ -238,7 +239,6 @@ int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std:
     };
     if (nvfp4) {
       run_case(kNvfp4RoundsMma, -1, -1, "mma", false);
-      run_case(kNvfp4RoundsVec, -1, -1, "vec", false);
       for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
         if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows, down)) continue;
         const std::string name = c < 0 ? default_label() : (std::string("q8:") + moe_dp4a_name(c));
@@ -455,7 +455,7 @@ void bench_moe_prefill(int argc, char** argv) {
     if (nvfp4) {
       sc.bf16_a = reinterpret_cast<bf16*>(sc.q8_a);  // the 16-row kernel's staged rows (stage_elems * 2 bytes)
       if (kernel == "fp4" && !sc.a4 && moe_w4a4_supported()) {  // the FP4 inputs' planes (moe_quant_a4)
-        sc.a4_bytes = std::max(moe_a4_bytes(rows, H), moe_a4_bytes(int(pairs), I));
+        sc.a4_bytes = std::max(moe_a4_fast_bytes(rows, H, kMoeA4Terms), moe_a4_fast_bytes(int(pairs), I, kMoeA4Terms));
         sc.a4 = mem.alloc<uint8_t>(sc.a4_bytes);
       }
     }

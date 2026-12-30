@@ -163,7 +163,7 @@ struct RuntimeStateSnapshot {
   bool host_tiers_fixed = false;
   // A zero weight pin limit still leaves room for transfer rings, KV and session state.
   bool pageable_weights_only = false;
-  bool weight_tiers_fixed() const { return host_tiers_fixed || pageable_weights_only; }
+  // Whether the host copy of a weight is pageable; before the load has fixed the tiers, none is.
   bool pageable_weight(uint64_t key) const {
     return pageable_weights_only || (host_tiers_fixed && fixed_host_pageable_keys.count(key) != 0);
   }
@@ -181,13 +181,12 @@ struct RuntimeStateSnapshot {
   // layers equal shares of the experts' room, keeps the residents it finds, and leaves their cold experts to the GPU.
   // Every other layer is planned as it is without the flag.
   bool expert_cache = false;
-  // With expert_cache, the layers the backend can give it and the room its options leave each
+  // With expert_cache, the layers the backend can give it and the slots its options leave each
   // (flyx_backend_api::expert_cache_layers); empty: every layer whose experts qualify, without bounds (the experts are
   // not packed yet).
   struct ExpertCacheLayer {
     int layer = -1;                                     // physical
     int most_slots = std::numeric_limits<int>::max();  // the most of its residents rounds may replace
-    int fixed_percent = 0;                              // the part of its residents, the hottest, that keeps its place
     bool operator==(const ExpertCacheLayer&) const = default;
   };
   std::vector<ExpertCacheLayer> expert_cache_layers;
@@ -368,18 +367,14 @@ struct DecodeLayoutAmortization {
   bool operator==(const DecodeLayoutAmortization&) const = default;
 };
 
-// Default prefill uses one pull/stage pair and may verify one deeper pair derived from
-// measured stalls. Explicit lists override the defaults. All initial shapes share max_walks.
-// The optional depth verification gets at most the number of initial walks. It must improve
-// the complete quote without increasing predicted pass time.
+// The prompt search tries one pull/stage pair, all shapes sharing max_walks, and without a walk limit may verify one
+// deeper pair derived from the winner's uncovered transfer time.  That verification gets at most the number of initial
+// walks, and must improve the complete quote without increasing predicted pass time.
 // A width quoted on the decode layout is no search: max_walks does not count its passes, max_stay_passes bounds them
 // (each costs a walk, and a manifest kept until the quote ends).
 struct PrefillSearchPolicy {
-  std::vector<int> candidate_pull_ahead;   // empty = production {1}
-  std::vector<int> candidate_stage_ahead;  // empty = production {2}
-  size_t max_walks = 0;                    // 0 = unlimited (the solver's meaning, across all batches of the call)
-  size_t max_stay_passes = 0;              // the most passes of a width quoted on the decode layout (0: any)
-  bool allow_depth_proposal = true;        // false keeps the supplied ring depths unchanged
+  size_t max_walks = 0;        // 0 = unlimited (the solver's meaning, across all batches of the call)
+  size_t max_stay_passes = 0;  // the most passes of a width quoted on the decode layout (0: any)
   bool operator==(const PrefillSearchPolicy&) const = default;
 };
 
@@ -405,7 +400,7 @@ struct PlanRequest {
   std::vector<HandPlanShape> candidate_shapes;   // optional explicit candidate shapes
   std::string model_name;
   DecodeLayoutAmortization amortization;  // decode layout's payback horizons (decode rounds)
-  PrefillSearchPolicy prefill_policy;  // automatic wide solver search domain/budgets
+  PrefillSearchPolicy prefill_policy;  // automatic wide solver search budgets
   // Threads a prefill quote computes its passes on, the caller's own among them (PrefillPricingInputs::threads; 1:
   // the caller's alone).  Every count gives the same plan to the bit.
   int quote_threads = 1;

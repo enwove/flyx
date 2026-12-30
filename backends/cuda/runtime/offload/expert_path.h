@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Machine-rate probing, caching, and option resolution for MoE cold-expert offload (weight-offload.md): the PCIe link,
 // solo GPU mapped-page reads, CPU NVFP4 dots (ggml order), and hybrid split-plane NVFP4 gate|up bandwidth and L2
-// compute ceilings (vec and q8 rounds).  Once a complete probe succeeds for a machine configuration, its rates are
+// compute ceiling (q8 rounds).  Once a complete probe succeeds for a machine configuration, its rates are
 // kept in process memory and persisted in a versioned, checksummed disk file keyed by the GPU, its PCI slot and
 // driver, the CPU, thread counts, and ISA limits (option expert_path_cache).
 #pragma once
@@ -21,16 +21,15 @@ struct BackendOptions;
 enum class ExpertPath { automatic = 0, mapped = 1, hybrid = 2 };
 const char* expert_path_name(ExpertPath path);
 
-// A machine's rates, GB/s of expert bytes (0: not measured), measured once per machine configuration. v7 keeps only
-// the live rates consumed by plan_facts (removed GPU-order CPU field `cpu_gpu` stays 0; old v6 and earlier records
-// are rejected).
+// A machine's rates, GB/s of expert bytes (0: not measured), measured once per machine configuration. The rates
+// plan_facts reads.
 struct PathRates {
   double link = 0;          // pinned host memory to the device (GB/s)
   double link_mapped = 0;   // solo GPU mapped-page read rate (GB/s)
-  double cpu_ggml = 0, cpu_gpu = 0;    // the CPU path's NVFP4 dot in ggml's order (cpu_gpu: removed GPU order, 0)
-  double exact_vec = 0, exact_q8 = 0;  // the hybrid's fast NVFP4 gate|up under the vector and the q8 rounds
-  // Multi-row (L2-resident weight slice) CPU cold-expert compute ceiling in GFLOP/s for vec and q8 rounds.
-  double exact_vec_gflops = 0, exact_q8_gflops = 0;
+  double cpu_ggml = 0, cpu_gpu = 0;    // the CPU path's NVFP4 dot in ggml's order (cpu_gpu: the GPU's order, 0)
+  double exact_q8 = 0;  // the hybrid's fast NVFP4 gate|up under the q8 rounds
+  // Multi-row (L2-resident weight slice) CPU cold-expert compute ceiling in GFLOP/s for the q8 rounds.
+  double exact_q8_gflops = 0;
   int cpu_threads = 0, hybrid_threads = 0;
 };
 

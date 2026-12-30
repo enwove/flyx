@@ -1,15 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Prefill residency solver over a model's resource manifest and walk (core/plan/resource_walk.h).
 //
-// Given a manifest, real memory budgets (held VRAM, pinned host RAM, available private host RAM), measured speeds
-// (per-step GPU compute time, measured pinned PCIe H2D/D2H rates, measured CPU pageable->pinned
-// staging rate, optional VMM cost model), and which objects another session phase (e.g. decode layout) moves off the
-// GPU, solves per weight object:
-//   - resident for the pass vs streamed;
-//   - for streamed weights: pinned vs pageable host home;
-//   - ring depth (pull_ahead, stage_ahead).
+// Given a manifest, what each candidate costs over the work's passes and must fit in (PrefillPricing: real budgets of
+// held VRAM, pinned host RAM and private host RAM, a pass at a time), measured speeds (per-step GPU compute time, PCIe
+// H2D/D2H rates, the CPU pageable->pinned staging rate, optional VMM cost model), and which objects another session
+// phase (e.g. decode layout) moves off the GPU, solves which weight objects stay resident for the pass and which are
+// streamed, and the ring depth (pull_ahead, stage_ahead).  Each weight's host copy keeps the tier the load gave it,
+// unless a pinned budget it cannot meet otherwise moves some to pageable memory.
 //
-// Constraints (walk formulas):
+// Constraints (walk formulas), in every pass:
 //   held_vram_bytes        = walk.arena_peak_bytes <= budgets.device_bytes
 //   pinned_peak_bytes      = walk.host_peak_bytes  <= budgets.pinned_bytes
 //   private_host_ram_bytes = walk.host_peak_bytes + walk.pageable_bytes <= budgets.ram_bytes
@@ -36,7 +35,6 @@
 #include "core/plan/candidate_shapes.h"
 #include "core/plan/deeper_depth.h"
 #include "core/plan/hand_plan.h"
-#include "core/plan/hand_plan_export.h"
 #include "core/plan/manifest_objects.h"
 #include "core/plan/move_in.h"
 #include "core/plan/pass_timing.h"
@@ -58,7 +56,7 @@ struct ShapeCandidateSummary {
   double decode_copy_back_ms = 0.0;
   double kv_reload_ms = 0.0;
   double transition_vmm_ms = 0.0;
-  double move_in_ms = 0.0;  // the winner's move from the bound layout (included in total_ms when priced)
+  double move_in_ms = 0.0;  // the winner's move from the bound layout (included in total_ms)
   double compute_ms = 0.0;
   double exposed_transfer_ms = 0.0;
   double vmm_pass_ms = 0.0;
@@ -92,8 +90,7 @@ struct PrefillQuote;
 struct ResidencySolverInput {
   const interfaces::ResourceManifest* manifest = nullptr;
   HandPlanShape shape;
-  PrefillBudgets budgets;
-  PrefillStepSpeeds speeds;
+  PrefillStepSpeeds speeds;  // of the manifest's own steps, for the waits the allocation reads
   // Optional per-object flag (empty = single-phase): 1 if another plan in the session (e.g. decode layout) moves the
   // object off GPU, forcing a host copy even when prefill keeps it resident.
   std::vector<uint8_t> moves_off_device_in_other_phase;
@@ -103,24 +100,20 @@ struct ResidencySolverInput {
   // Optional per-object flag: 1 if decode keeps the object Keep::resident (weights + visit kv_exact / recurrent_state).
   // Used together with decode_held_peak_bytes to price non-overlappable decode copy-back, KV reload, and transition VMM.
   std::vector<uint8_t> decode_resident_in_other_phase;
-  // Optional per-object flag (non-empty when runtime HostSlabs are already allocated at load phase=2):
-  // 1 if the object's host slab is pageable, 0 if pinned. When set, the solver respects the exact live host slab
-  // tiers (never emitting tier mismatches) and evaluates one exact walk instead of searching host-tier splits.
+  // Required per-object flag: 1 if the host copy the load made of the object is pageable, 0 if pinned (or if it has
+  // none).
   std::vector<uint8_t> fixed_host_pageable;
   // Optional per-object code for where the object's valid copy starts this pass (empty = unknown, every object alike):
   // 0 = no valid device copy, 1 = a valid device copy is already resident (RuntimeStateSnapshot::active_weights);
-  // Other codes are kMoveIn* constants. Only price_move_in enables the migration term.
+  // Other codes are kMoveIn* constants. The allocation weighs what keeping a weight adds to that move; the pricing
+  // charges the move itself.
   std::vector<uint8_t> move_in_source;
-  // Charge the initial copy and retirement once, including residents absent from the manifest.
-  bool price_move_in = false;
-  // Residents of the source the manifest does not name, retired by every candidate of it (count_move_in's `outside`).
-  MoveInCost move_in_outside;
   // Every non-empty per-object vector above must hold one entry per manifest object; the solve fails otherwise.
   bool single_copy_experts = false;  // keep the load's ownership when a pass promotes a group
   uint64_t decode_held_peak_bytes = 0;
   // Optional joint shape-search callbacks. When build_manifest and build_speeds are set, solve_prefill_residency
   // searches over candidate_shapes (or default_candidate_shapes(shape.rows, min_shape_rows) when empty) jointly with
-  // weight residency, host tier, and ring depth.
+  // weight residency and ring depth.
   ManifestBuilderFn build_manifest;
   // The planner already owns a per-shape manifest. Standalone builders can still return a value.
   std::function<std::shared_ptr<const interfaces::ResourceManifest>(const HandPlanShape&)> shared_manifest;
@@ -130,8 +123,7 @@ struct ResidencySolverInput {
   OtherPhaseMaskFn build_decode_resident_mask;
   OtherPhaseMaskFn build_fixed_host_pageable_mask;
   OtherPhaseMaskFn build_move_in_source_mask;
-  std::function<MoveInCost(const interfaces::ResourceManifest&)> build_move_in_outside;
-  BudgetForShapeFn budget_for_shape;
+  BudgetForShapeFn budget_for_shape;  // optional: a shape it answers nullopt for is skipped before it is built
   std::vector<HandPlanShape> candidate_shapes;
   int min_shape_rows = 512;
   int max_shape_rows = 0;  // 0 = uncapped (up to shape.rows); >0 caps sub-pass rows (e.g. CUDA kMaxPrefillRows=16384)
@@ -152,37 +144,22 @@ struct ResidencySolverInput {
   // When true (default), per-object row_result hold_between_uses (hold on GPU vs spill to host and re-pull) is a
   // solver decision variable competing for held VRAM alongside resident weights and shape.
   bool optimize_row_result_hold = true;
-  // Informational metadata stamped into the emitted HandPlan JSON.
+  // Informational metadata of the result's hand_plan.
   std::string plan_name = "solved-prefill";
   std::string model_name;
-  // Mask passed to WalkOptions::stream_arena_kind_mask (~0u = all kinds).
-  uint32_t stream_arena_kind_mask = ~0u;
-  // Passed to WalkOptions::include_lent_in_arena (true when backend packs prefill Keep::lent slices into arena).
-  bool include_lent_in_arena = false;
-  // Passed to WalkOptions::stage_ring_floor_bytes: the pinned stage ring the passes before this one used.
-  uint64_t stage_ring_floor_bytes = 0;
-  // Passed to WalkOptions::pack_resident_weights_in_pool (true when backend packs resident weights 256B-aligned).
-  bool pack_resident_weights_in_pool = false;
-  // When false, skips building HandPlan rules / JSON text (UnifiedPlanner consumes walk_plan/walk_result directly).
-  bool emit_hand_plan_json = true;
-  // Granule size passed to WalkOptions::held_granule_bytes (default 2 MiB CUDA VMM granule).
-  uint64_t held_granule_bytes = 2ull << 20;
-  // Optional: the work's passes under one solved shape (prefill_pricing.h), asked once per solved shape (input.shape
+  // Required: the work's passes under one solved shape (prefill_pricing.h), asked once per solved shape (input.shape
   // and *manifest, or each candidate shape of a joint search with the manifest built for it). The manifest is lent
   // for that shape's solve only: the pricing may alias it (a one-pass split whose pass manifest is that object reuses
-  // the candidate's walk) and is dropped when the shape's solve ends. Unset: every candidate is its one walk over the
-  // manifest against `budgets` (the standalone and CLI path, unchanged). Set: nullptr, a throw or a pricing that is not
-  // ok() refuses the shape (fail_kind other); nothing falls back to the one-walk rule. Every candidate is then walked
-  // under pricing.walk_options() (the bind's contract) and quoted over every pass before anything compares it:
+  // the candidate's walk) and is dropped when the shape's solve ends. nullptr, a throw or a pricing that is not ok()
+  // refuses the shape (fail_kind other). Every candidate is walked under pricing.walk_options() (the bind's contract)
+  // and quoted over every pass before anything compares it:
   //   - candidates, ring depths and shapes compare by better_keys on the quote's keys (the move-in and the return home
   //     once each); feasibility is the quote's (each pass inside its own shape's budgets), and under max_walks every
   //     pass walk charges the one shared budget at its call site;
   //   - repairs and refusals read the quote: each budget's fit over every pass, the largest pass's peaks, the worst
-  //     pass's shortfall and the tightest pass's device room; `budgets` is not read;
-  //   - the device prune is a pass's (resident bytes plus that pass's largest step workspace over its device budget,
-  //     on passes that hold every searched weight at its bytes), so `exact` keeps its meaning over every pass.
+  //     pass's shortfall and the tightest pass's device room.
   // Each candidate costs its walk plus one projection, walk and price per pass (a one-pass split reusing its walk);
-  // walks_evaluated counts them all, including the verification of the computed mask.
+  // walks_evaluated counts them all.
   std::function<std::shared_ptr<const PrefillPricing>(const HandPlanShape&, const interfaces::ResourceManifest&)>
       build_prefill_pricing;
 };
@@ -203,14 +180,13 @@ struct ResidencySolverResult {
   // that none was found, never that none fits.  False for an unlimited solve, and when the final candidate exactly
   // spends the budget with the traversal otherwise complete.
   bool budget_exhausted = false;
-  HandPlan hand_plan;
-  std::string plan_json;
+  HandPlan hand_plan;  // its name, model, shape and depths; no rules (export_hand_plan states walk_plan as a file)
   WalkPlan walk_plan;
   WalkResult walk_result;
   PassTiming timing;
-  uint64_t held_vram_bytes = 0;         // walk_result.arena_peak_bytes
-  uint64_t pinned_peak_bytes = 0;       // walk_result.host_peak_bytes
-  uint64_t private_host_ram_bytes = 0;  // walk_result.host_peak_bytes + walk_result.private_pageable_bytes
+  uint64_t held_vram_bytes = 0;  // these three: the largest pass's of the quote
+  uint64_t pinned_peak_bytes = 0;
+  uint64_t private_host_ram_bytes = 0;
   uint64_t resident_weight_bytes = 0;
   uint64_t streamed_pageable_weight_bytes = 0;
   int resident_weight_objects = 0;
@@ -219,18 +195,18 @@ struct ResidencySolverResult {
   uint64_t row_result_pinned_peak_bytes = 0;
   size_t walks_evaluated = 0;
   std::vector<ShapeCandidateSummary> evaluated_shapes;
-  // With build_prefill_pricing: the winner's quote over the work's passes, its `first` cleared (no manifest, projection
+  // The winner's quote over the work's passes, its `first` cleared (no manifest, projection
   // or walk: the caller binds walk_plan, its source decisions, over each pass). walk_plan and walk_result stay the
   // candidate's own decisions and walk over the solved manifest (what an allocator projects from, never the first
   // pass's projection). timing carries the quote's totals (total_ms = keys.total_ms with move_in once, pass_ms, compute,
   // exposed, in-pass VMM, the return home, ttft, stage bytes; no per-step timeline or lane times: each pass's price is
   // in passes), and held_vram_bytes, pinned_peak_bytes and private_host_ram_bytes are its largest pass's.
-  // row_result_pinned_peak_bytes stays walk_result's. Null without a pricing, or when the solve failed.
+  // row_result_pinned_peak_bytes stays walk_result's. Set and feasible whenever ok, null otherwise.
   std::shared_ptr<const PrefillQuote> prefill_quote;
 };
 
-// Solves per-weight-object residency (resident vs streamed), host tier (pinned vs pageable), and ring depth
-// (pull_ahead, stage_ahead). An accepted plan fits all three budgets in every actual pass.
+// Solves per-weight-object residency (resident vs streamed) and ring depth (pull_ahead, stage_ahead). An accepted plan
+// fits all three budgets in every actual pass.
 ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input);
 
 }  // namespace flyx::plan

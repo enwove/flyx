@@ -319,13 +319,8 @@ void share_room_among_caches(const DecodeTask& t, DecodeDraft* d, std::vector<He
     const RuntimeStateSnapshot::ExpertCacheLayer* bounds = nullptr;
     std::vector<int> ids;  // hottest first
     size_t n = 0;          // of them, on the device
-    int64_t kept = 0;      // residents without a host copy: no slot's
     uint64_t bytes = 0;    // an expert's
-    int64_t slots() const {
-      const int64_t residents = kept + int64_t(n);
-      return std::min<int64_t>(std::max<int64_t>(0, int64_t(n) - residents * bounds->fixed_percent / 100),
-                               bounds->most_slots);
-    }
+    int64_t slots() const { return std::min<int64_t>(int64_t(n), bounds->most_slots); }
   };
   std::vector<Share> shares;
   for (const auto& [layer, ids] : t.facts.experts) {
@@ -334,10 +329,8 @@ void share_room_among_caches(const DecodeTask& t, DecodeDraft* d, std::vector<He
     s.layer = layer;
     s.bounds = t.problem.cache_bounds(layer);
     s.bytes = t.object(ids.front()).bytes;
-    for (int id : ids) {
-      if (d->resident(id)) ++s.kept;
-      else s.ids.push_back(id);
-    }
+    for (int id : ids)  // Residents already placed have no host copy for a replacement.
+      if (!d->resident(id)) s.ids.push_back(id);
     shares.push_back(std::move(s));
   }
   if (shares.empty()) return;

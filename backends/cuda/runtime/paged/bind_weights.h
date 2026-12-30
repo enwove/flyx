@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Paged Inkling Classes 3 & 4 (dense_weights, expert_group, plus embed_weights & head_weights):
-// binds pinned external host slabs into PagedRuntime's ObjectTable, deletes legacy LayerRing /
-// ExpertAddressSpace backing, populates newly resident VRAM objects, and updates block pointers.
+// binds pinned external host slabs into PagedRuntime's ObjectTable, populates newly
+// resident VRAM objects, and updates block pointers.
 #pragma once
 
 #include "flyx/backend_abi.h"
@@ -105,8 +105,9 @@ bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1
 // metadata when skeleton weights are not yet bound. The caller adds exact SiTU.
 bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds);
 
-// Gate 4 / capability check for one dense Q4_K SwiGLU MLP block (dense_cpu_mlp_runtime.cpp).
-bool dense_mlp_cpu_fit(const MlpBlock& f, bool exact_situ, int act_group, int act_fp4, bool* out_exact = nullptr);
+// Whether the CPU can run one dense Q4_K SwiGLU MLP block (dense_cpu_mlp_runtime.cpp).  Its bits are the GPU round's
+// where moe_situ is kSituExact (gate 4).
+bool dense_mlp_cpu_fit(const MlpBlock& f);
 
 // Dispatches a decode round's CPU-assigned dense Q4_K MLP block (GPU RMSNorm -> CPU Q4_K panel MLP -> GPU post_norm/add).
 void execute_dense_cpu_mlp(flyx_bmodel* m, const MlpBlock& f, float* x, int rows, float* h, const Launch& L);
@@ -215,12 +216,12 @@ struct DecodeDenseRoundGuard {
   ~DecodeDenseRoundGuard() noexcept;
 };
 
-// Tail-of-pass async decode-resident weight preload: overlaps mapping and H2D copy-back of decode-resident weights
-// whose layers have completed in the active prefill pass, strictly within idle VRAM headroom (dev_pool_.free_bytes()).
+// The tail of a prompt's last pass copies the decode plan's weights back into their slots of the shared phase pool as
+// the pass's steps leave them.  Without a shared pool there is nothing to do ahead: the decode plan copies them.
 void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists);
 void record_tail_step_event(flyx_bmodel* m, size_t step_idx, cudaStream_t compute_stream,
                             cudaStream_t exec_copy_stream = nullptr);
-void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, size_t total_steps, bool is_last_step);
+void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step);
 void cancel_tail_decode_preload(flyx_bmodel* m) noexcept;
 
 // Synthetic binding descriptors used by paged_test to drive PagedPassScope::begin_step ->

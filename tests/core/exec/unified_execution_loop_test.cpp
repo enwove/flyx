@@ -30,6 +30,7 @@
 #include "core/plan/unified_planner.h"
 #include "tests/common/check.h"
 #include "tests/common/exec_fixtures.h"
+#include "tests/common/one_pass_prompt.h"
 
 namespace {
 
@@ -1529,8 +1530,8 @@ int mock_plan_facts(flyx_bmodel* /*m*/, flyx_plan_facts* out) {
   out->link = 52.0e9;
   out->link_mapped = g_mock_probe->pf_link_mapped;
   out->host_read_measured = g_mock_probe->pf_host_read_measured;
-  out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (vec)!
-  out->hybrid_dot[0] = 90.0e9;    // Unrelated vec kernel â€” MUST NOT be picked via std::max!
+  out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (mma)!
+  out->hybrid_dot[0] = 90.0e9;    // Another rounds' kernel â€” MUST NOT be picked via std::max!
   out->hybrid_dot[1] = 28.0e9;    // Active q8 kernel â€” MUST be picked!
   out->cpu_cold_flops[0] = 500.0e9;
   out->cpu_cold_flops[1] = 140.0e9;
@@ -3338,7 +3339,7 @@ void test_r4_move_in_flips_solver_optimum() {
   add_step("L2", 0, 0, {{0, 0, 8 * MiB, Access::read}});
   add_step("L3", 2, 12 * MiB, {});
 
-  ResidencySolverInput base;
+  test::OnePassPrompt base;
   base.manifest = &m;
   base.shape.rows = 512;
   base.budgets.device_bytes = 20 * MiB;
@@ -3350,8 +3351,7 @@ void test_r4_move_in_flips_solver_optimum() {
   base.speeds.stage_bytes_per_ms = double(MiB);
   base.candidate_pull_ahead = {1};
   base.candidate_stage_ahead = {1};
-  base.emit_hand_plan_json = false;
-  base.held_granule_bytes = 2 * MiB;
+  base.contract.held_granule_bytes = 2 * MiB;
 
   auto mask_plan = [&](int mask) {
     WalkPlan wp = floor_plan(m);
@@ -3366,20 +3366,17 @@ void test_r4_move_in_flips_solver_optimum() {
     double ms = 0.0;
     uint64_t traffic = 0;
   };
-  auto oracle = [&](const ResidencySolverInput& in) {
+  auto oracle = [&](const test::OnePassPrompt& in) {
     Best best;
     for (int mask = 0; mask < 4; ++mask) {
       const WalkPlan wp = mask_plan(mask);
-      WalkOptions wo;
-      wo.held_granule_bytes = in.held_granule_bytes;
-      wo.stage_bw_bytes_per_ms = in.speeds.stage_bytes_per_ms;
-      const WalkResult wr = walk(m, wp, wo);
+      const WalkResult wr = walk(m, wp, pass_walk_options(in.contract));
       PassTiming t = price_walk_pass(m, wp, wr, in.speeds, nullptr);
       if (!wr.valid || !t.valid || !check_hand_plan_fit(wr, m, in.budgets, nullptr)) continue;
       uint64_t traffic = wr.h2d_total + wr.d2h_total + t.stage_bytes_total;
-      if (in.price_move_in) {
+      if (!in.move_in_source.empty()) {
         const MoveInCost mv = count_move_in(m, wp, in.move_in_source, in.move_in_outside,
-                                            in.held_granule_bytes, in.pack_resident_weights_in_pool);
+                                            in.contract.held_granule_bytes, /*packed=*/true);
         t.total_ms += price_move_in_ms(mv, in.speeds);
         traffic += mv.h2d_pinned_bytes + mv.h2d_pageable_bytes + mv.d2h_bytes;
       }
@@ -3390,8 +3387,8 @@ void test_r4_move_in_flips_solver_optimum() {
     }
     return best;
   };
-  auto solve = [&](const ResidencySolverInput& in, ResidencySolverResult* res) {
-    *res = solve_prefill_residency(in);
+  auto solve = [&](const test::OnePassPrompt& in, ResidencySolverResult* res) {
+    *res = test::solve_one_pass(in);
     if (!res->ok || res->walk_plan.keep.size() != m.objects.size()) return -1;
     return (res->walk_plan.keep[0] == Keep::resident ? 1 : 0) | (res->walk_plan.keep[1] == Keep::resident ? 2 : 0);
   };
@@ -3404,8 +3401,7 @@ void test_r4_move_in_flips_solver_optimum() {
   CHECK(pass_only.timing.move_in.ms == 0.0 && pass_only.timing.move_in.entered_objects == 0);
 
   // B on the device (clean copy), A not: the move into A flips the optimum to B, before the comparison.
-  ResidencySolverInput b_home = base;
-  b_home.price_move_in = true;
+  test::OnePassPrompt b_home = base;
   b_home.move_in_source = {kMoveInNoDeviceCopy, kMoveInDeviceCopy};
   ResidencySolverResult flipped;
   const Best flip_best = oracle(b_home);
@@ -3425,8 +3421,7 @@ void test_r4_move_in_flips_solver_optimum() {
   }
 
   // Nothing on the device (known empty): both enter alike, A wins again and carries its entry in total_ms.
-  ResidencySolverInput empty_src = base;
-  empty_src.price_move_in = true;
+  test::OnePassPrompt empty_src = base;
   empty_src.move_in_source = {kMoveInNoDeviceCopy, kMoveInNoDeviceCopy};
   ResidencySolverResult from_empty;
   CHECK(oracle(empty_src).mask == 1);
@@ -3436,7 +3431,7 @@ void test_r4_move_in_flips_solver_optimum() {
   CHECK(r4_near(from_empty.timing.total_ms, pass_only.timing.total_ms + from_empty.timing.move_in.ms));
 
   // Unknown source: priced as absent (the same choice and ms) but flagged, never read as resident.
-  ResidencySolverInput unknown_src = empty_src;
+  test::OnePassPrompt unknown_src = empty_src;
   unknown_src.move_in_source = {kMoveInUnknown, kMoveInUnknown};
   ResidencySolverResult from_unknown;
   CHECK(solve(unknown_src, &from_unknown) == 1);
@@ -3512,8 +3507,8 @@ void test_r4_move_in_flips_solver_optimum() {
     hs.host_pin_alloc_bytes_per_ms = sp.host_pin_alloc_bytes_per_ms;
     CHECK(price_move_in_ms(ring, hs) == price_move_in_ms(ring, sp));
 
-    // The solver's one-walk evaluation charges each candidate its own stage ring (WalkResult::stage_ring_bytes).
-    ResidencySolverInput rated = empty_src;
+    // The solve charges each candidate its own stage ring (WalkResult::stage_ring_bytes).
+    test::OnePassPrompt rated = empty_src;
     rated.speeds.host_pin_alloc_bytes_per_ms = 2.0 * double(MiB);
     ResidencySolverResult with_ring;
     CHECK(solve(rated, &with_ring) >= 0);
@@ -4398,7 +4393,7 @@ int mock_expert_cache_moves(flyx_bmodel* bm, flyx_expert_move* out, uint32_t cap
 // Layers 0 .. cache_layers - 1, the bound decode plan's live ones.
 int mock_expert_cache_layers(flyx_bmodel* bm, flyx_expert_cache_layer* out, uint32_t capacity, uint32_t* n) {
   *n = uint32_t(std::max(reinterpret_cast<MockBackendState*>(bm)->cache_layers, 0));
-  for (uint32_t i = 0; i < std::min(*n, capacity); ++i) out[i] = {int32_t(i), INT32_MAX, 0, 1};
+  for (uint32_t i = 0; i < std::min(*n, capacity); ++i) out[i] = {int32_t(i), INT32_MAX, 1};
   return 0;
 }
 

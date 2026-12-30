@@ -98,17 +98,7 @@ __device__ __forceinline__ float rms_value_gain(float x, float inv, float gain) 
   return __fmul_rn(__fmul_rn(x, inv), gain);
 }
 
-// Vectorized 2- and 4-element row loads (float32 or bf16, converted identically to in_value).
-template <class TIn>
-__device__ __forceinline__ float2 load_norm_vec2(const TIn* p) {
-  if constexpr (std::is_same_v<TIn, float>) {
-    return *reinterpret_cast<const float2*>(p);
-  } else {
-    const uint32_t u = *reinterpret_cast<const uint32_t*>(p);
-    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
-  }
-}
-
+// Vectorized 4-element row loads (float32 or bf16, converted identically to in_value).
 template <class TIn>
 __device__ __forceinline__ float4 load_norm_vec4(const TIn* p) {
   if constexpr (std::is_same_v<TIn, float>) {

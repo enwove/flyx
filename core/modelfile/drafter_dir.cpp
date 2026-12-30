@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Read directory metadata and bounded safetensors views. The selected drafter interprets their names and shapes.
+// A drafter as published: what its config.json says it is (its directory's, or the one a .flyx file keeps), and its
+// directory's bounded safetensors views. The selected drafter interprets their names and shapes.
 #include <algorithm>
 #include <filesystem>
 
@@ -47,13 +48,46 @@ const DrafterArchitecture* config_drafter(const json& sc) {
   if (!sc.is_object()) return nullptr;
   static constexpr DrafterArchitecture kSpeculatorsDFlash2 = {"", "dflash2", "dflash2"};
   std::vector<std::string> archs;
-  for (const auto& a : sc.value("architectures", json::array()))
-    if (a.is_string()) archs.push_back(a.get<std::string>());
+  if (const auto a = sc.find("architectures"); a != sc.end() && a->is_array())
+    for (const auto& x : *a)
+      if (x.is_string()) archs.push_back(x.get<std::string>());
   if (const DrafterArchitecture* d = drafter_architecture(archs)) return d;
-  return sc.value("speculators_model_type", "") == "dflash2" ? &kSpeculatorsDFlash2 : nullptr;
+  return sc.value("speculators_model_type", json()) == "dflash2" ? &kSpeculatorsDFlash2 : nullptr;
 }
 
 }  // namespace
+
+std::string config_drafter_kind(const json& config) {
+  const DrafterArchitecture* d = config_drafter(config);
+  return d ? std::string(d->word) : "";
+}
+
+bool describe_drafter(json config, ModelFile::Contents* out, std::string* err) {
+  const DrafterArchitecture* drafter = config_drafter(config);
+  if (!drafter) return *err = "unsupported drafter architecture", false;
+  const json& sc = config;
+  const std::string kind(drafter->kind);
+  const bool speculators = sc.contains("transformer_layer_config") && !sc.contains("dflash_config");
+  const json& dims = speculators ? sc.at("transformer_layer_config") : sc;
+  json target = {{"layers", sc.value("num_target_layers", json())}};
+  for (const auto [key, field] : {std::pair{"hidden_size", "hidden"}, {"vocab_size", "vocab"}})
+    if (dims.contains(key)) target[field] = dims[key];
+  if (speculators) {
+    for (const auto [key, field] : {std::pair{"target_hidden_size", "hidden"}, {"draft_vocab_size", "vocab"}})
+      if (sc.contains(key) && sc[key].is_number_integer() && sc[key] != 0) target[field] = sc[key];
+  }
+  if (kind == "gemma4_mtp") {  // Gemma 4's assistant: its target's width and vocabulary
+    target = json::object();
+    if (sc.contains("backbone_hidden_size")) target["hidden"] = sc["backbone_hidden_size"];
+    const json& tc = sc.value("text_config", json::object());
+    if (tc.is_object() && tc.contains("vocab_size")) target["vocab"] = tc["vocab_size"];
+  }
+  out->arch = "drafter";
+  out->header["arch"] = out->header["kind"] = "drafter";
+  out->header["draft"] = {{"kind", kind}, {"target", target}};
+  out->directory_config = std::move(config);
+  return true;
+}
 
 std::string drafter_dir_kind(const std::string& dir, const PathAllowFn& allow_path) {
   const fs::path root = to_path(dir);
@@ -62,8 +96,7 @@ std::string drafter_dir_kind(const std::string& dir, const PathAllowFn& allow_pa
   std::string err;
   const bool ok = read_bounded_json_file(root / "config.json", interfaces::kMaxConfigBytes, "config.json",
                                          "larger than 16 MiB", &sc, &err);
-  const DrafterArchitecture* d = ok ? config_drafter(sc) : nullptr;
-  return d ? std::string(d->word) : "";
+  return ok ? config_drafter_kind(sc) : "";
 }
 
 bool is_drafter_dir(const std::string& path, const PathAllowFn& allow_path) {
@@ -90,29 +123,10 @@ bool read_drafter_dir(const std::string& dir, std::vector<std::unique_ptr<os::Ma
     if (!read_bounded_json_file(root / "config.json", interfaces::kMaxConfigBytes, "config.json",
                                 "larger than 16 MiB", &sc, &why))
       return *err = dir + ": " + why, false;
-    const DrafterArchitecture* drafter = config_drafter(sc);
-    if (!drafter) return *err = dir + ": unsupported drafter architecture", false;
-    const std::string kind(drafter->kind);
-    const bool speculators = sc.contains("transformer_layer_config") && !sc.contains("dflash_config");
-    const json& dims = speculators ? sc.at("transformer_layer_config") : sc;
-    json target = {{"layers", sc.value("num_target_layers", json())}};
-    for (const auto [key, field] : {std::pair{"hidden_size", "hidden"}, {"vocab_size", "vocab"}})
-      if (dims.contains(key)) target[field] = dims[key];
-    if (speculators) {
-      for (const auto [key, field] : {std::pair{"target_hidden_size", "hidden"}, {"draft_vocab_size", "vocab"}})
-        if (sc.contains(key) && sc[key].is_number_integer() && sc[key] != 0) target[field] = sc[key];
-    }
-    if (kind == "gemma4_mtp") {  // Gemma 4's assistant: its target's width and vocabulary
-      target = json::object();
-      if (sc.contains("backbone_hidden_size")) target["hidden"] = sc["backbone_hidden_size"];
-      const json& tc = sc.value("text_config", json::object());
-      if (tc.is_object() && tc.contains("vocab_size")) target["vocab"] = tc["vocab_size"];
-    }
     *out = {};
-    out->arch = "drafter";
-    out->header = {{"arch", "drafter"}, {"kind", "drafter"}, {"draft", {{"kind", kind}, {"target", target}}},
-                   {"source", {{"draft", from_path(root.filename().empty() ? root.parent_path().filename() : root.filename())}}}};
-    out->directory_config = std::move(sc);
+    if (!describe_drafter(std::move(sc), out, &why)) return *err = dir + ": " + why, false;
+    out->header["source"]["draft"] =
+        from_path(root.filename().empty() ? root.parent_path().filename() : root.filename());
     for (const fs::path& shard : shards) {
       SafetensorsFile sf;
       if (!open_safetensors(from_path(shard), &sf, err)) return false;

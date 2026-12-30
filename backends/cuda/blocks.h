@@ -713,8 +713,6 @@ struct MoeBlock {
   // Paged hybrid cold-expert state preserved from MappedExpertPair/HybridPool before legacy plane release.
   const uint8_t* paged_cpu_ok_dev = nullptr;       // device [n_experts] 0/1: off-GPU & pinned host_ptr readable by CPU
   flyx_cold_split paged_split{};
-  HybridTake paged_hybrid_take[2]{};               // [0] narrow (< kHybridTakeWideRows), [1] wide
-  const std::atomic<bool>* paged_hybrid_pays = nullptr;
   bool paged_hybrid_down = false;
   bool paged_hybrid_ready = false;
   bool paged_any_cpu_compute = false;     // true iff >= 1 off-GPU expert_group declares FLYX_RES_COMPUTE_CPU
@@ -814,7 +812,7 @@ struct KvBuf {
   bool copy_hosted = false;
   size_t grid_span() const { return (size_t(cap) * nkv * sizeof(__half2) + 255) / 256 * 256; }
   __half2 *kqs = nullptr, *vqs = nullptr;
-  int bits = 0, words = 0, grid = 0;
+  int bits = 0, words = 0;
   // The pairs in host memory strata attention re-read lately, on the device (KvRef::hot); null: none.
   int32_t *hot_tag = nullptr, *hot_claim = nullptr;
   uint8_t* hot = nullptr;
@@ -851,7 +849,7 @@ struct KvBuf {
   int qsa_cells() const { return qsa.sink + qsa.slots * qsa.group + qsa.tail; }
   int qsa_ckp_rows() const { return qsa_host() && qsa.packed_host() ? qsa.exact_window : 0; }
   KvRef ref() const {  // where a pass writes
-    KvRef r{k, v, ks, vs, kq, vq, kqs, vqs, bits, words, grid, hot_tag, hot_claim, hot, hot_bits,
+    KvRef r{k, v, ks, vs, kq, vq, kqs, vqs, bits, words, hot_tag, hot_claim, hot, hot_bits,
             (vk || pageable) ? device_positions : INT32_MAX, pageable ? page_ring : ring,
             pageable ? device_positions : sink};
     r.fmt = fmt;

@@ -1,27 +1,41 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A block drafter read from its authors' directory (config.json and safetensors) is what
-// python/convert makes of it as a drafter file: the same "draft" description and the same tensors, byte for byte.
-// The tiny assets hold the drafter as z-lab publishes it (hf_draft_zlab), with a sliding window (hf_draft_window)
-// and in speculators' layout (hf_draft), and python/convert's files of the first two; a DSpine drafter as tencent
-// publishes it (hf_dspine) and a DFlash drafter as z-lab publishes it (hf_dflash), with python/convert's files of them.
+// A block drafter is one drafter whichever way it comes: from its authors' directory (config.json and safetensors),
+// from the .flyx files python/convert makes of that directory, alone and in its model's file, and from a .flyx file
+// that holds it as the engine describes it ("draft" and "draft.*" tensors: files of earlier builds, written here).
+// Each gives the same canonical config and tensors, byte for byte, the same model description and, drafting on the CPU
+// reference backend, the same tokens in the same rounds.  Every .flyx asset with a drafter is taken (tiny.flyx,
+// tiny_dspine.flyx, tiny_draft_eagle4.flyx, ...); its source.draft names the directory it was made of.
+// Then what is read, and refused, of a directory: published configs edited, Gemma 4's assistant.
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "core/exec/engine.h"
+#include "core/exec/generation.h"
+#include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
 #include "core/os/os.h"
+#include "core/session/session.h"
 #include "models/drafters/directory.h"
-#include "core/interfaces/model.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
+#include "tests/models/drafters/canonical_file.h"
 
 namespace {
+
+namespace fs = std::filesystem;
+using flyx::models::drafters::DirectoryDraft;
+using flyx::testing::FlyxParts;
+using flyx::testing::read_flyx_parts;
+using nlohmann::json;
 
 // The model with one companion added from `path`.
 bool with(const std::string& model, const std::string& path, flyx::ModelFile* f) {
@@ -34,29 +48,136 @@ bool with(const std::string& model, const std::string& path, flyx::ModelFile* f)
   return true;
 }
 
-// speculators' layout does not say how many layers the target has: the description's target.layers is null there.
-void same(const std::string& dir, const std::string& model, const std::string& published, const std::string& file,
-          bool target_layers = true) {
+bool same_view(const flyx_tensor_view* a, const flyx_tensor_view* b) {
+  if (!a || !b) return a == b;
+  return a->dtype == b->dtype && a->ndim == b->ndim && std::equal(a->shape, a->shape + a->ndim, b->shape) &&
+         a->nbytes == b->nbytes && std::memcmp(a->data, b->data, size_t(a->nbytes)) == 0;
+}
+
+// The same canonical config and tensors.
+bool same_draft(const DirectoryDraft& a, const DirectoryDraft& b) {
+  return a.config == b.config && std::equal(a.tensors.begin(), a.tensors.end(), b.tensors.begin(), b.tensors.end(),
+                                            [](const auto& x, const auto& y) {
+                                              return x.first == y.first && same_view(&x.second, &y.second);
+                                            });
+}
+
+// A model with a drafter, opened from `path` and the drafter's file or directory beside it (none: ""): its
+// description, and the reply and rounds of a prompt it drafts for.
+struct Opened {
+  flyx::ModelFile file;
+  std::unique_ptr<flyx::interfaces::Model> model;
+  std::vector<int32_t> reply;
+  int rounds = 0, drafted = 0, accepted = 0;
+};
+
+bool open_drafting(const std::string& path, const std::string& beside, const std::string& kind, Opened* o,
+                   std::string* err) {
+  flyx::interfaces::ModelOptions mo;
+  mo.drafter = kind;
+  if (!o->file.open(path, err) || (!beside.empty() && !o->file.add(beside, err)) ||
+      !(o->model = flyx::interfaces::open_model(o->file, mo, err)))
+    return false;
+  flyx::EngineOptions eo;
+  eo.backend = "cpu_ref";
+  eo.max_ctx = 128;
+  eo.kv = FLYX_KV_16;
+  eo.kv_method = "exact";
+  eo.lookup = false;
+  eo.adaptive = false;  // the stop rule learns from measured round costs
+  eo.adaptive_given = true;
+  eo.drafter = kind;
+  eo.width = 3;
+  if (!beside.empty()) eo.drafter_files = {beside};
+  flyx::Engine engine;
+  if (!engine.load(path, eo, err)) return false;
+  flyx::Session session(&engine);
+  if (!session.init(err)) return false;
+  flyx::GenerateRequest rq;
+  rq.prompt = {5, 17, 33, 9, 300, 301, 302, 303, 11, 500, 7};
+  rq.max_new_tokens = 24;
+  rq.ignore_eos = true;
+  flyx::GenerateResult r;
+  auto collect = [&](std::string_view, const int32_t* t, int n) {
+    o->reply.insert(o->reply.end(), t, t + n);
+    return true;
+  };
+  if (flyx::generate(session, rq, collect, &r, err) != 0) return false;
+  o->rounds = r.usage.rounds, o->drafted = r.usage.drafted, o->accepted = r.usage.accepted_drafts;
+  return true;
+}
+
+// The same description but for the names the files give its tensors.
+bool same_model(const flyx_model_desc& a, const flyx_model_desc& b) {
+  if (a.hidden != b.hidden || a.vocab != b.vocab || a.n_weights != b.n_weights || a.n_states != b.n_states ||
+      a.n_blocks != b.n_blocks)
+    return false;
+  for (int i = 0; i < a.n_weights; ++i)
+    if (!same_view(a.weights[i].t, b.weights[i].t) || !same_view(a.weights[i].scale, b.weights[i].scale) ||
+        !same_view(a.weights[i].scale2, b.weights[i].scale2) || a.weights[i].activations != b.weights[i].activations)
+      return false;
+  for (int i = 0; i < a.n_blocks; ++i)
+    if (a.blocks[i].kind != b.blocks[i].kind) return false;
+  return true;
+}
+
+// A .flyx asset with a drafter against the directory it was made of, beside the same model.
+void same_as_directory(const std::string& dir, const std::string& name, const fs::path& tmp) {
+  const std::string path = dir + "/" + name;
+  FlyxParts plain = read_flyx_parts(path);
+  const bool alone = plain.header.contains("directory_config");
+  const std::string published = dir + "/" + plain.header["source"]["draft"].get<std::string>();
+  if (alone)
+    plain = read_flyx_parts(dir + (name.find("qwen3") != std::string::npos ? "/tiny_qwen3.flyx" : "/tiny.flyx"));
+  plain.header.erase("bundled");
+  plain.header.erase("requires");
+  const std::string model = (tmp / "model.flyx").string(), canonical = (tmp / "canonical.flyx").string();
+  check(flyx::testing::write_flyx_parts(model, plain), "write " + model);
+
   flyx::ModelFile a, b;
-  if (!with(model, dir + "/" + published, &a) || !with(model, dir + "/" + file, &b)) return;
-  const auto& da = a.header()["companions"][0], &db = b.header()["companions"][0];
-  auto selected = flyx::models::drafters::directory_draft(a.companion(0));
-  auto want = db["draft"];
-  if (!target_layers) want["target"]["layers"] = nullptr;
-  check(da.value("kind", "") == "drafter" && selected.config == want,
-        published + ": the draft description python/convert wrote into " + file);
-  int tensors = 0, differ = 0;
-  for (auto it = db["tensors"].begin(); it != db["tensors"].end(); ++it, ++tensors) {
-    const std::string name = flyx::ModelFile::companion_name(0, it.key());
-    const auto it_view = selected.tensors.find(it.key());
-    const flyx_tensor_view *x = it_view == selected.tensors.end() ? nullptr : &it_view->second, *y = b.tensor(name);
-    const bool equal = x && y && x->dtype == y->dtype && x->ndim == y->ndim && x->nbytes == y->nbytes &&
-                       std::memcmp(x->shape, y->shape, sizeof x->shape) == 0 &&
-                       std::memcmp(x->data, y->data, size_t(x->nbytes)) == 0;
-    if (!equal) std::printf("     %s differs\n", it.key().c_str());
-    differ += !equal;
+  std::string err;
+  if (!with(model, published, &a) || !(alone ? with(model, path, &b) : b.open(path, &err)))
+    return check(false, name + ": opens " + err);
+  const DirectoryDraft want = flyx::models::drafters::directory_draft(a.companion(0));
+  check(b.companions() == 1 && same_draft(want, flyx::models::drafters::directory_draft(b.companion(0))),
+        name + ": the config and " + std::to_string(want.tensors.size()) + " tensors of its directory, byte for byte");
+  FlyxParts own = alone ? flyx::testing::drafter_parts() : plain;
+  flyx::testing::add_canonical(want, &own);
+  check(flyx::testing::write_flyx_parts(canonical, own), "write " + canonical);
+
+  const std::string kind = want.config.at("kind");
+  Opened from_dir, from_file, from_canonical;
+  check(open_drafting(model, published, kind, &from_dir, &err), name + ": its directory drafts " + err);
+  check(open_drafting(alone ? model : path, alone ? path : "", kind, &from_file, &err), name + ": drafts " + err);
+  check(open_drafting(alone ? model : canonical, alone ? canonical : "", kind, &from_canonical, &err),
+        name + ": the drafter as the engine describes it drafts " + err);
+  if (!from_dir.model || !from_file.model || !from_canonical.model) return;
+  auto as_directory = [&](const Opened& o) {
+    return same_model(from_dir.model->desc(), o.model->desc()) && o.reply.size() == 24 && o.reply == from_dir.reply &&
+           o.rounds == from_dir.rounds && o.drafted == from_dir.drafted && o.accepted == from_dir.accepted;
+  };
+  check(from_dir.drafted > 0 && as_directory(from_file) && as_directory(from_canonical),
+        name + ": the directory's model, tokens and " + std::to_string(from_dir.rounds) + " rounds (" +
+            std::to_string(from_dir.accepted) + " of " + std::to_string(from_dir.drafted) + " drafts accepted)");
+}
+
+// Every .flyx asset that holds a drafter as published.
+void files(const std::string& dir) {
+  const fs::path tmp = fs::temp_directory_path() / ("flyx-drafter-files-test-" + std::to_string(flyx::os::process_id()));
+  fs::create_directories(tmp);
+  int alone = 0, with_model = 0;
+  for (const auto& e : fs::directory_iterator(dir)) {
+    const std::string name = e.path().filename().string();
+    if (!name.starts_with("tiny") || !name.ends_with(".flyx")) continue;
+    const json requires_ = read_flyx_parts(e.path().string()).header.value("requires", json::array());
+    if (std::find(requires_.begin(), requires_.end(), "directory_config") == requires_.end()) continue;
+    same_as_directory(dir, name, tmp);
+    ++(name.starts_with("tiny_draft") || name.starts_with("tiny_dspark_") ? alone : with_model);
   }
-  check(tensors > 0 && differ == 0, published + ": its " + std::to_string(tensors) + " tensors, byte for byte");
+  check(alone >= 9 && with_model >= 18, std::to_string(alone) + " drafter files and " + std::to_string(with_model) +
+                                            " models with a drafter compared");
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
 }
 
 }  // namespace
@@ -65,11 +186,37 @@ int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 2) return std::fprintf(stderr, "usage: drafter_dir_test ASSETS\n"), 2;
   const std::string dir = argv[1], model = dir + "/tiny_gguf.gguf";
-  same(dir, model, "hf_draft_zlab", "tiny_draft.flyx");
-  same(dir, model, "hf_draft_window", "tiny_draft_window.flyx");
-  same(dir, model, "hf_draft", "tiny_draft.flyx", false);  // speculators' layout: the same drafter
-  same(dir, model, "hf_dspine", "tiny_draft_dspine.flyx");   // DSpine, its stacked bridge tensors cut per layer
-  same(dir, model, "hf_dspine1", "tiny_draft_dspine1.flyx");  // one layer: no early reads ([0, code, hidden])
+  files(dir);
+  {
+    // A part the build does not know, required beside the drafter's (what a build before this one finds in every
+    // file with a drafter as published): refused by its name, in the model's file and in one beside it.
+    const std::string later = (fs::temp_directory_path() / ("flyx-later-part-" +
+                               std::to_string(flyx::os::process_id()) + ".flyx")).string();
+    for (const char* name : {"/tiny.flyx", "/tiny_draft.flyx"}) {
+      FlyxParts parts = read_flyx_parts(dir + name);
+      parts.header["requires"].push_back("later");
+      check(flyx::testing::write_flyx_parts(later, parts), "write " + later);
+      const bool alone = parts.header.contains("directory_config");
+      flyx::ModelFile f;
+      std::string err;
+      const bool read = alone ? with(model, later, &f) : f.open(later, &err);
+      const bool refused = read && !flyx::interfaces::open_model(f, {}, &err) &&
+                           err.find("\"later\"") != std::string::npos;
+      check(refused, std::string(name + 1) + " requiring a part of a later build: refused (" + err + ")");
+    }
+    std::error_code ec;
+    fs::remove(later, ec);
+  }
+  {
+    // speculators' layout of z-lab's drafter: the same one, but that it does not say how many layers its target has.
+    flyx::ModelFile a, b;
+    if (!with(model, dir + "/hf_draft_zlab", &a) || !with(model, dir + "/hf_draft", &b)) return 1;
+    DirectoryDraft zlab = flyx::models::drafters::directory_draft(a.companion(0));
+    check(zlab.config["target"]["layers"] == 8, "z-lab's config names its target's layers");
+    zlab.config["target"]["layers"] = nullptr;
+    check(same_draft(zlab, flyx::models::drafters::directory_draft(b.companion(0))),
+          "speculators' layout: the same drafter");
+  }
   {
     flyx::ModelFile file;
     if (!with(model, dir + "/hf_dspine", &file)) return 1;
@@ -86,9 +233,6 @@ int main(int argc, char** argv) {
     catch (const std::runtime_error& e) { rejected = std::string(e.what()).find("floating point") != std::string::npos; }
     check(rejected, "the integer with only its sign bit set is an invalid terminal projection");
   }
-  same(dir, model, "hf_dflash", "tiny_draft_dflash.flyx");    // DFlash: DFlash2's layers, no convolutions or selector
-  same(dir, model, "hf_eagle4", "tiny_draft_eagle4.flyx");    // EAGLE-4: its layer, tap norms and candidate head
-  same(dir, model, "hf_eagle4_window", "tiny_draft_eagle4_window.flyx");  // a sliding window
   {
     flyx::ModelFile f;
     std::string err;
@@ -168,15 +312,15 @@ int main(int argc, char** argv) {
     namespace fs = std::filesystem;
     const fs::path tmp = fs::temp_directory_path() / ("flyx-dspine-dir-test-" + std::to_string(flyx::os::process_id()));
     std::error_code ec;
-    auto refused = [&](const char* what, auto edit) {
+    auto refused = [&](const std::string& what, auto edit) {
       fs::remove_all(tmp, ec);
-      fs::copy(fs::path(dir) / "hf_dspine", tmp, fs::copy_options::recursive, ec);
+      fs::copy(fs::path(dir) / "hf_dspine_window", tmp, fs::copy_options::recursive, ec);
       nlohmann::json cfg;
       {
         std::ifstream in(tmp / "config.json");
         cfg = nlohmann::json::parse(in);
       }
-      edit(cfg["dflash_config"]);
+      edit(cfg);
       {
         std::ofstream out(tmp / "config.json", std::ios::binary | std::ios::trunc);
         out << cfg.dump();
@@ -190,12 +334,19 @@ int main(int argc, char** argv) {
       o.speculative = true;
       o.drafter = "dspine";
       check(added && !flyx::interfaces::open_model(f, o, &err) && err.find("DSpine") != std::string::npos,
-            std::string("a DSpine config with ") + what + " refused: " + err);
+            "a DSpine config with " + what + " refused: " + err);
     };
-    refused("a negative refinement weight",
-            [](nlohmann::json& dc) { dc["selected_prefix_last_write_refine"]["weight"] = -1; });
-    refused("a bridge key of another kind", [](nlohmann::json& dc) { dc["selected_prefix_code_bridge"]["scale"] = 2; });
-    refused("a kappa that is no number", [](nlohmann::json& dc) { dc["selected_prefix_code_bridge"]["kappa"] = "10"; });
+    constexpr const char *kRefine = "selected_prefix_last_write_refine", *kBridge = "selected_prefix_code_bridge";
+    refused("a negative refinement weight", [&](json& c) { c["dflash_config"][kRefine]["weight"] = -1; });
+    refused("a bridge key of another kind", [&](json& c) { c["dflash_config"][kBridge]["scale"] = 2; });
+    refused("a kappa that is no number", [&](json& c) { c["dflash_config"][kBridge]["kappa"] = "10"; });
+    // A boolean is no number, whichever field holds it.
+    for (const char* key : {"code_size", "rank", "eps", "kappa"})
+      refused(key, [&](json& c) { c["dflash_config"][kBridge][key] = true; });
+    for (const char* key : {"version", "head_topk", "weight"})
+      refused(key, [&](json& c) { c["dflash_config"][kRefine][key] = true; });
+    for (const char* key : {"head_topk", "first_exact"})
+      refused(key, [&](json& c) { c["code_bridge_second_pass"][key] = true; });
     fs::remove_all(tmp, ec);
   }
   {

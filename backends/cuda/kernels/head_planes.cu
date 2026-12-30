@@ -967,26 +967,6 @@ void head_planes_pack(uint8_t* payload, size_t rows, int units) {
   }
 }
 
-void head_planes_unpack(uint8_t* payload, size_t rows, int units) {
-  std::vector<uint32_t> c(size_t(units) * 8);
-  for (size_t n = 0; n < rows; ++n) {
-    uint8_t* row = payload + n * size_t(units) * 32;
-    for (int u = 0; u < units; ++u) {
-      uint32_t h[6], l[2];
-      std::memcpy(h, row + 16 * size_t(u), 16);
-      std::memcpy(h + 4, row + 16 * size_t(units) + 8 * size_t(u), 8);
-      std::memcpy(l, row + 24 * size_t(units) + 8 * size_t(u), 8);
-      uint32_t* g = c.data() + size_t(u) * 8;
-      for (int q = 0; q < 2; ++q) {
-        for (int i = 0; i < 3; ++i) g[4 * q + i] = (h[3 * q + i] & kHighBits) | ((l[q] >> (2 * i)) & kLowBits);
-        g[4 * q + 3] = (h[3 * q] & kLowBits) << 2 | (h[3 * q + 1] & kLowBits) << 4 | (h[3 * q + 2] & kLowBits) << 6 |
-                       ((l[q] >> 6) & kLowBits);
-      }
-    }
-    std::memcpy(row, c.data(), c.size() * 4);
-  }
-}
-
 void head_planes_gemm(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
   check_planes(W, K, "a GEMM");
   if (L.glu) {

@@ -113,29 +113,9 @@ ojson typed_value(const std::string& v, const ojson* schema) {
   return v;
 }
 
-class BufferedCallStream final : public CallStream {
- public:
-  BufferedCallStream(CallReader reader, const std::vector<ojson>* tools) : reader_(reader), tools_(tools) {}
-  bool started() const override { return false; }
-  void feed(std::string_view chunk, std::vector<OutputEvent>*) override { body_.append(chunk); }
-  bool finish(std::vector<OutputEvent>* out) override {
-    ToolCall call;
-    if (!reader_(body_, tools_, &call)) return false;
-    emit_start(out, call.name);
-    emit_delta(out, dump_safe(call.arguments));
-    out->push_back({OutputEvent::kToolCall, {}, std::move(call)});
-    return true;
-  }
-
- private:
-  CallReader reader_;
-  const std::vector<ojson>* tools_;
-  std::string body_;
-};
-
 // Streaming XML tool-call parser: emits kToolCallStart as soon as <function=NAME> closes,
 // streams JSON-escaped string parameters incrementally, and buffers non-string parameters
-// until </parameter> so schema-driven typing matches read_xml_call() identically.
+// until </parameter>, to type them by the tool's schema.
 class XmlCallStream final : public CallStream {
  public:
   explicit XmlCallStream(const std::vector<ojson>* tools) : tools_(tools) {}
@@ -267,7 +247,7 @@ class XmlCallStream final : public CallStream {
         const bool hit_fc = !hit_pc && fc != std::string::npos;
         if (hit_pc || hit_fc || final) {
           size_t end = hit_pc ? pc : hit_fc ? fc : buf_.size();
-          // Strip the single trailing newline before </parameter> or </function> (matching read_xml_call).
+          // Strip the single trailing newline before </parameter> or </function>.
           if (end > 0 && buf_[end - 1] == '\n') --end;
           const std::string_view tail(buf_.data(), end);
           emit_escaped_delta(out, tail, /*close_quote=*/true, &val_invalid_utf8_);
@@ -288,7 +268,7 @@ class XmlCallStream final : public CallStream {
         }
         size_t keep = std::max(partial_tail(buf_, kParamClose), partial_tail(buf_, kFuncClose));
         // Hold back one '\n' immediately preceding a potential closing tag (or end of buffer),
-        // because read_xml_call strips one trailing '\n' right before </parameter> or </function>.
+        // because one trailing '\n' right before </parameter> or </function> is no part of the value.
         if (keep < buf_.size() && buf_[buf_.size() - keep - 1] == '\n') ++keep;
         size_t safe = buf_.size() - keep;
         safe -= trailing_incomplete_utf8(std::string_view(buf_).substr(0, safe));
@@ -768,10 +748,9 @@ class JsonCallStream final : public CallStream {
 
 }  // namespace
 
-std::unique_ptr<CallStream> open_call_stream(CallReader reader, const std::vector<ojson>* tools) {
-  if (reader == read_xml_call) return std::make_unique<XmlCallStream>(tools);
-  if (reader == read_json_call) return std::make_unique<JsonCallStream>(tools);
-  return std::make_unique<BufferedCallStream>(reader, tools);
+std::unique_ptr<CallStream> open_call_stream(const CallSyntax& calls, const std::vector<ojson>* tools) {
+  if (&calls == &kXmlCallSyntax) return std::make_unique<XmlCallStream>(tools);
+  return std::make_unique<JsonCallStream>(tools);
 }
 
 // The templates' own spellings (Qwen3.5's chat_template.jinja; Qwen3's).
@@ -781,41 +760,6 @@ const CallSyntax kXmlCallSyntax = {"<tool_call>\n<function=", ">\n", "</function
                                    "qwen_xml"};
 const CallSyntax kJsonCallSyntax = {"<tool_call>\n{\"name\": \"", "\", \"arguments\": ", "}\n</tool_call>",
                                     "<tool_call>", "json"};
-
-bool read_xml_call(const std::string& body, const std::vector<ojson>* tools, ToolCall* out) {
-  size_t f = body.find("<function=");
-  if (f == std::string::npos) return false;
-  size_t e = body.find('>', f);
-  if (e == std::string::npos) return false;
-  out->name = py_strip(std::string_view(body).substr(f + 10, e - f - 10));
-  if (out->name.empty()) return false;
-  out->arguments = ojson::object();
-  size_t limit = body.find("</function>", e + 1);
-  if (limit == std::string::npos) limit = body.size();
-  size_t pos = e + 1;
-  while (pos < limit) {
-    size_t p = body.find("<parameter=", pos);
-    if (p == std::string::npos || p >= limit) break;
-    size_t q = body.find('>', p);
-    if (q == std::string::npos || q >= limit) return false;
-    std::string key(py_strip(std::string_view(body).substr(p + 11, q - p - 11)));
-    size_t end = body.find("</parameter>", q);
-    size_t next_pos;
-    if (end != std::string::npos && end <= limit) {
-      next_pos = end + 12;
-    } else {
-      size_t next = body.find("<parameter=", q);
-      end = (next != std::string::npos && next < limit) ? next : limit;
-      next_pos = end;
-    }
-    std::string v = body.substr(q + 1, end - q - 1);
-    if (!v.empty() && v.front() == '\n') v.erase(0, 1);
-    if (!v.empty() && v.back() == '\n') v.pop_back();
-    out->arguments[key] = typed_value(v, find_param_schema(tools, out->name, key));
-    pos = next_pos;
-  }
-  return true;
-}
 
 namespace {
 

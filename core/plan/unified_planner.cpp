@@ -134,18 +134,9 @@ uint64_t wide_constraints_hash(const PlanRequest& req) {
     h = fnv1a_mix(h, uint64_t(int64_t(sh.sub_rows)));
     h = fnv1a_mix(h, uint64_t(int64_t(sh.pass_rows)));
   }
-  // The supplied depths, caps and permission to deepen all affect the result.
+  // Either cap can change the result.
   h = fnv1a_mix(h, req.prefill_policy.max_walks);
   h = fnv1a_mix(h, req.prefill_policy.max_stay_passes);
-  h = fnv1a_mix(h, req.prefill_policy.allow_depth_proposal);
-  h = fnv1a_mix(h, uint64_t(req.prefill_policy.candidate_pull_ahead.size()));
-  for (const int pull : req.prefill_policy.candidate_pull_ahead) {
-    h = fnv1a_mix(h, uint64_t(int64_t(pull)));
-  }
-  h = fnv1a_mix(h, uint64_t(req.prefill_policy.candidate_stage_ahead.size()));
-  for (const int stage : req.prefill_policy.candidate_stage_ahead) {
-    h = fnv1a_mix(h, uint64_t(int64_t(stage)));
-  }
   return h;
 }
 
@@ -193,8 +184,7 @@ bool decode_weight_pageable(const UnifiedPlan& d, const RuntimeStateSnapshot& st
   const WalkPlan& wp = d.walk_plan;
   const size_t id = size_t(o.id);
   if (o.id < 0) return false;
-  return st.pageable_weight(object_key_of(o)) || (id < wp.host_tier.size() ? wp.host_tier[id] == FLYX_RES_HOST_PAGEABLE
-                                                            : id < wp.host_pageable.size() && wp.host_pageable[id]);
+  return st.pageable_weight(object_key_of(o)) || host_copy_pageable(wp, id);
 }
 
 // Whether a prompt pass of `rows` rows reads every weight of decode layout `d` where its own layout would put it
@@ -628,7 +618,6 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
     if (!ckey.expert_cache_layers_hash) ckey.expert_cache_layers_hash = 14695981039346656037ull;
     ckey.expert_cache_layers_hash = fnv1a_mix(ckey.expert_cache_layers_hash, uint64_t(uint32_t(l.layer)));
     ckey.expert_cache_layers_hash = fnv1a_mix(ckey.expert_cache_layers_hash, uint64_t(uint32_t(l.most_slots)));
-    ckey.expert_cache_layers_hash = fnv1a_mix(ckey.expert_cache_layers_hash, uint64_t(uint32_t(l.fixed_percent)));
   }
   ckey.decode_experts = req.state.decode_experts;
   ckey.decode_sessions = std::max(1, req.state.decode_sessions);
@@ -1391,10 +1380,7 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
   for (const ResourceObject& o : from.manifest->objects) {
     if (!is_weight_kind(o.kind)) continue;
     const size_t id = size_t(o.id);
-    was[object_key_of(o)] = {resident(from, o),
-                             id < from.walk_plan.host_tier.size() &&
-                                 from.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE),
-                             cpu_mlp_bytes(from, o) > 0};
+    was[object_key_of(o)] = {resident(from, o), host_copy_pageable(from.walk_plan, id), cpu_mlp_bytes(from, o) > 0};
   }
   TransitionBytes tr{};
   uint64_t added = 0, evicted = 0, laid_out = 0;

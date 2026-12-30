@@ -256,7 +256,7 @@ const TagSyntax kGemma4Syntax = [] {
   static const CallSyntax calls = {"<|tool_call>call:", "", "<tool_call|>", "<|tool_call>", "gemma"};
   TagSyntax t;
   t.thinking = true;
-  t.written = &calls;
+  t.calls = &calls;
   t.think_open = "<|channel>";
   t.think_close = "<channel|>";
   t.think_after = "";  // its parts stand back to back: nothing after a thought's end, nor between two calls

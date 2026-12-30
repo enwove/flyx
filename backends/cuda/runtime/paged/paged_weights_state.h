@@ -63,7 +63,7 @@ struct DenseObject {
   int tid = -1;
   ObjectClass kind = ObjectClass::dense_weights;
   int layer_index = -1;              // physical layer index for dense_weights (-1 for embed/head)
-  std::vector<int> weight_layers;    // all indices in LayerRing::weight_layers() sharing this physical layer
+  std::vector<int> weight_layers;    // all indices in weight_layers() sharing this physical layer
   std::vector<int> blocks;
   std::vector<PagedFixup> fixups;
   size_t packed_bytes = 0;
@@ -100,7 +100,7 @@ struct ExpertGroupEntry {
 
 struct ExpertLayer {
   int physical_layer = -1;
-  std::vector<int> weight_layers;  // all visit indices in LayerRing::weight_layers() sharing this physical layer
+  std::vector<int> weight_layers;  // all visit indices in weight_layers() sharing this physical layer
   std::vector<int> moe_blocks;     // all MoeBlock indices sharing this physical layer
   int n_experts = 0;
   int top_k = 0;
@@ -164,8 +164,7 @@ struct TailPreloadItem {
   int wait_compute_step = -1;
   int wait_wb_step = -1;
   size_t bytes = 0;
-  size_t gran_bytes = 0;
-  size_t pool_offset = ObjectRecord::kNoPoolOffset;  // != kNoPoolOffset: already mapped in shared phase pool
+  size_t pool_offset = ObjectRecord::kNoPoolOffset;  // its slot in the shared phase pool
   const uint8_t* host_src = nullptr;
   bool gpu_accessible = false;
   bool low_zone = false;  // true: overlaps a prefill arena slot released after ready_after_step (needs step event wait)
@@ -347,11 +346,9 @@ struct PagedWeightsState {
   // Tail-of-pass async decode-resident weight preload state.
   std::vector<TailPreloadItem> tail_schedule;
   size_t tail_cursor = 0;
-  size_t tail_total_decode_only_bytes = 0;
   size_t tail_scheduled_bytes = 0;
   size_t tail_headroom_bytes = 0;
   size_t tail_preloaded_bytes = 0;
-  std::vector<int> tail_pinned_tids;
   // The engine whose background lane runs this state's restores (PagedRuntime's): ~PagedWeightsState cancels them,
   // and waits for the copies they issued, before the memory they touch goes.
   TransferEngine* tail_engine = nullptr;
@@ -462,7 +459,6 @@ bool upload_layer_dev_hosts(TransferLanes& lanes, ExpertLayer& el);
 
 inline void clear_tail_stats(PagedWeightsState& st) noexcept {
   st.tail_preloaded_bytes = 0;
-  st.tail_total_decode_only_bytes = 0;
   st.tail_scheduled_bytes = 0;
   st.tail_headroom_bytes = 0;
 }
