@@ -4326,7 +4326,7 @@ void test_sessions_weighing_with_drafter() {
     return m;
   };
   rig.hw.pcie_h2d_bytes_per_ms = 26.0e6;
-  rig.hw.host_read_bytes_per_ms = rig.hw.pcie_mapped_bytes_per_ms = 13.0e6;
+  rig.hw.host_read_bytes_per_ms = 13.0e6;
   rig.req.state.decode_streamed_weights = true;
   const std::vector<int> lookups = {3, 7, 15}, cache_layers = {0, 1};
   const PlanRequest base = rig.request(1.0, 0, 2 * kGiB);
