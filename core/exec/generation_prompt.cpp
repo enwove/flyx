@@ -90,9 +90,9 @@ flyx_prefill_input Generation::prefill_input(const plan::PrefillPass& pass, int 
 }
 
 int Generation::launch_pass(flyx_plan* plan, const flyx_prefill_input& in, const flyx_gen_params* sample) {
-  const double launching = os::now_ms();
+  e_->device_clock().begin_pass(&pass_, os::now_ms());
   const int rc = api_->prefill_ex(plan, s_->seq(), &in, sample);
-  if (rc == 0) pass_ = e_->device_clock().launched(launching, os::now_ms());
+  if (rc == 0) pass_.watched_ms = os::now_ms();
   return rc;
 }
 

@@ -2003,7 +2003,6 @@ struct TimedDevice {
   static constexpr double kRoundMs = 4.0, kPassMs = 40.0, kCaptureMs = 200.0;
   static constexpr double kLookMs = 0.2;   // the host's time over a look that finds the device at work
   static constexpr double kStepMs = 0.05;  // and its work from one reading of the clock to the next
-  static constexpr double kTurnMs = 1.0;   // no turn of the scheduler thread over two replies is longer, unless held up
   static inline std::atomic<double> now_ms{0.0};
   static inline thread_local bool schedules = false;  // this thread is the scheduler's, known by its first prompt pass
   const flyx_backend_api* cpu = nullptr;
@@ -2224,6 +2223,8 @@ struct HeldUp {
   bool admission = false;  // for kHeldMs as the second request's session is made, ...
   int passes = 0;          // ... and in every other of its prompt passes, from the first on
   int held = 0;
+  double pass_end = 0.0;  // the mock device knows when this pass ends, the scheduler sees only its readiness
+  int read_before_end = 0;
   RoundsTold beside_admission, beside_held, beside_passes;  // the first reply's rounds until then, and by the pass
   void hold() { ++held, TimedDevice::passes(kHeldMs); }
   // At every look at the device: the reply's way back to its decode home after a pass is a weighing too, and what was
@@ -2250,7 +2251,9 @@ void check_held_up_rounds_are_not_timed(const char* model, EngineOptions eo, Sch
     held_up.take_told();
     if (held_up.engine && ++held_up.passes % 2) held_up.hold();
     if (g) held_up.engine = nullptr;
-    return device_api.prefill_ex(p, s, in, g);
+    const int rc = device_api.prefill_ex(p, s, in, g);
+    held_up.pass_end = timed_device.idle_at[s];
+    return rc;
   };
   mock.read = [](flyx_seq* s, flyx_round_result* r) {
     if (++held_up.rounds_read == HeldUp::kFromRound) {
@@ -2259,7 +2262,10 @@ void check_held_up_rounds_are_not_timed(const char* model, EngineOptions eo, Sch
       held_up.admission = true;
     }
     held_up.take_told();
-    return device_api.read(s, r);
+    const int rc = device_api.read(s, r);
+    if (held_up.engine && held_up.passes % 2 == 0 && TimedDevice::now_ms < held_up.pass_end)
+      ++held_up.read_before_end;
+    return rc;
   };
   mock.ready = [](flyx_seq* s) {
     held_up.take_told();
@@ -2294,9 +2300,10 @@ void check_held_up_rounds_are_not_timed(const char* model, EngineOptions eo, Sch
               as_the_device_ran(admission),
           "held up as a request is admitted: " + admission.text());
     check(held.read >= 5.0 && held.timed == 0.0, "held up in a prompt's passes: " + held.text());
-    check(passes.read >= 5.0 && passes.timed == passes.read &&
-              std::abs(passes.round_ms() - TimedDevice::kRoundMs) < TimedDevice::kTurnMs,
-          "behind a prompt's passes of " + std::to_string(TimedDevice::kPassMs) + " ms: " + passes.text());
+    // The mock runs these rounds ahead of the next pass, but the scheduler reads every one with that pass already
+    // launched and still pending. Another device could have run them concurrently. Neither can establish a price.
+    check(passes.read >= 5.0 && passes.read == held_up.read_before_end && passes.timed == 0.0,
+          "read before a prompt pass ends: " + std::to_string(held_up.read_before_end) + ", " + passes.text());
     check(after.read > 700.0 && after.timed >= after.read - 2 && as_the_device_ran(after),
           "held up no more: " + after.text());
   }

@@ -499,7 +499,7 @@ class Generation {
   std::optional<flyx_seq_limits> prefill_limits_;
   PrefillCheckpoints ckpts_;       // which checkpoints the prompt's passes take, and where
   std::optional<plan::PrefillPass> ran_;  // the last pass submitted (none: the state is the reused one)
-  exec::DeviceClock::Job pass_;          // ... as the device's clock knows it
+  exec::DeviceClock::Pass pass_;          // ... as the device's clock knows it
   int pos_ = 0;                    // prompt tokens given to the device
   int read_ahead_pos_ = -1;        // where read_ahead was last asked from (-1: nowhere)
   plan::PrefillPassSchedule prefill_schedule_;  // the prompt's passes (prefill_passes.h) and the next one

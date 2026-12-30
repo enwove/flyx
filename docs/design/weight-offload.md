@@ -369,8 +369,11 @@ lost or saved whole, so each weighing counts them, and keeps that bound as far a
 
 The layouts are rated at their prices, corrected by what rounds took (`plan::LayoutTimes`). Every round read is told the
 planner (`UnifiedPlanner::round_read`), with its own time on the device where the host knows it: from its launch, or from
-the end of the job launched before it where that is later, to its own end (`exec::DeviceClock`, one for the engine, told
-of the prompts' passes too, so that a round beside one is not given its time). The host finds a job done late where
+the end of the job launched before it where that is later, to its own end (`exec::DeviceClock`, one for the engine).
+A prompt pass on a different session can run concurrently even with rounds launched before it. The clock tracks each
+session's outstanding pass from the start of the backend call until the host observes completion. A round whose
+measured interval overlaps a pass has no time of its own. A round queued behind a pass can still be timed from the
+pass's observed end. The host finds a job done late where
 something held it since it last watched the device: a prompt planned or launched, a layout published, a request admitted,
 a graph captured. Only a launch immediately behind the round in device order counts as watching that round
 (`DeviceClock::kept_pace`). A launch after an intervening pass can spend time waiting for the pass too.

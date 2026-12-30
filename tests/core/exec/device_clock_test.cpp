@@ -19,6 +19,7 @@ using flyx::test::check;
 namespace {
 
 using Job = DeviceClock::Job;
+using Pass = DeviceClock::Pass;
 
 // `job` found done at `now` by a host that waited for it from `asked` on.
 bool took(DeviceClock& clock, const Job& job, double asked, double now, double ms) {
@@ -41,23 +42,56 @@ void test_one_after_another() {
 
 void test_beside_a_pass() {
   DeviceClock clock;
-  Job pass = clock.launched(0.0, 1.0), round = clock.launched(2.0, 2.5);
+  Pass pass;
+  clock.begin_pass(&pass, 0.0);
+  Job round = clock.launched(2.0, 2.5);
   pass.watched_ms = 99.5;  // looked at every 0.5 ms
   clock.found_done(pass, 100.0, 100.0);
   round.watched_ms = 103.5;
   check(took(clock, round, 104.0, 104.0, 4.0), "behind a prompt's pass: from the pass's end");
   // Its pass is looked at only after the round behind it is read.
-  pass = clock.launched(110.0, 111.0), round = clock.launched(112.0, 112.5);
+  clock.begin_pass(&pass, 110.0);
+  pass.watched_ms = 111.0;
+  round = clock.launched(112.0, 112.5);
   const Job next = clock.launched(113.0, 113.5);
   round.watched_ms = 213.5;
   check(untold(clock, round, 214.0, 214.0), "behind a pass not found done: not known");
-  check(untold(clock, pass, 214.5, 214.5) && took(clock, next, 215.0, 218.0, 4.0),
-        "the round after that one: from its end");
+  check(!clock.found_done(pass, 214.5, 214.5) && untold(clock, next, 215.0, 218.0),
+        "the next round still shares part of its interval with the pass found done out of order");
   // Over at 230, found done at 240 and once more as its token is read; the round behind it takes 20.
-  pass = clock.launched(220.0, 220.5), round = clock.launched(220.5, 221.0);
-  check(untold(clock, pass, 240.0, 240.0) && untold(clock, pass, 240.1, 240.1) &&
+  clock.begin_pass(&pass, 220.0);
+  pass.watched_ms = 220.5;
+  round = clock.launched(220.5, 221.0);
+  check(!clock.found_done(pass, 240.0, 240.0) && !clock.found_done(pass, 240.1, 240.1) &&
             untold(clock, round, 240.2, 250.0),
         "behind a pass found done late, then again: not known");
+}
+
+void test_pass_runs_concurrently() {
+  DeviceClock clock;
+  const Job first = clock.launched(0.0, 1.0), second = clock.launched(2.0, 3.0);
+  Pass pass;
+  clock.begin_pass(&pass, 4.0);
+  // Earlier rounds can slow down while a prompt runs on another session, even inside the launch itself.
+  check(untold(clock, first, 1.0, 35.0), "a pass launched behind a round can still share its time");
+  pass.watched_ms = 36.0;
+  const Job third = clock.launched(36.0, 37.0);
+  check(untold(clock, second, 37.0, 110.0), "both rounds ahead of the pass share its time");
+  const Job fourth = clock.launched(110.0, 111.0);
+  check(untold(clock, third, 111.0, 185.0) && untold(clock, fourth, 185.0, 265.0),
+        "a round overtaking a pass does not end it for following rounds");
+  clock.found_done(pass, 270.0, 270.0);
+  check(took(clock, clock.launched(271.0, 271.5), 271.5, 275.0, 4.0), "timing resumes after the pass");
+
+  Pass other;
+  clock.begin_pass(&pass, 280.0);
+  clock.begin_pass(&other, 281.0);
+  clock.begin_pass(&other, 282.0);  // no poll between these two passes on one session
+  clock.found_done(other, 283.0, 283.0);
+  clock.found_done(other, 283.0, 283.0);  // its token read too
+  check(untold(clock, clock.launched(284.0, 284.5), 284.5, 288.0), "the other session's pass is still running");
+  clock.abandon(&pass, 289.0);
+  check(took(clock, clock.launched(290.0, 290.5), 290.5, 294.0, 4.0), "no unread pass holds up later timing");
 }
 
 void test_host_held_up() {
@@ -153,6 +187,7 @@ void test_threads() {
 int main() {
   test_one_after_another();
   test_beside_a_pass();
+  test_pass_runs_concurrently();
   test_host_held_up();
   test_launch_keeps_pace();
   test_launched_together();

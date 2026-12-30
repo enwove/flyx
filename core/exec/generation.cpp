@@ -42,6 +42,7 @@ Generation::Generation(Session* s, const GenerateRequest& req, const plan::Reply
 }
 
 Generation::~Generation() {
+  if (pass_.pending) e_->device_clock().abandon(&pass_, os::now_ms());
   restore_forced_width();
   if (request_started_ && s_->seq()) api_->request_boundary(s_->seq(), 0);
   e_->unified_planner().generation_decoded(emitted_, result_.usage.rounds);
