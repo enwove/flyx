@@ -1,10 +1,10 @@
 # Benchmarks
 
 Each cell shows **time to first token (TTFT)** and **decode speed** for a 256K coding prompt.
-Bold marks the shortest estimated request time, including ties within measurement noise.
+Bold marks the shortest request time, including ties within measurement noise.
 A dash means the engine was unsupported or the workload did not fit.
 
-**The tables still use the original engine timers.** Use the shared client below for new comparisons.
+The [Nano](#6-mistral-5-nano) RTX 4090 row uses the shared HTTP client. Other rows use the original timers.
 
 <details>
 <summary>Shared client commands</summary>
@@ -377,7 +377,7 @@ needs 44.6 GiB for the routed experts alone.
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
 | RTX 5090 (32 GB) | 23.56 s, 198.97 tok/s | 13.55 s, 217.42 tok/s | 158 s, 86 tok/s | - | **12.54 s, 268.95 tok/s** |
-| RTX 4090 (24 GB) | 34 s, 93 tok/s | **24 s, 101 tok/s** | 206 s, 51 tok/s | - | - |
+| RTX 4090 (24 GB) | 39.37 s, 112.54 tok/s | **24.75 s, 119.06 tok/s** | 189.77 s, 52.93 tok/s | - | - |
 | RTX 5080 (16 GB)¹ | 43.74 s, 55.27 tok/s | **25.66 s, 63.04 tok/s** | 338 s, 36 tok/s | - | 50.62 s, 35.91 tok/s |
 
 ¹ On the RTX 5080, flyx needed a [test build with a RAM allowance](../bench/prompts/256k.md) and Basalt read experts from disk.
@@ -409,7 +409,7 @@ python3 bench/ab/basalt_server.py -- basalt --model Mistral-5-Nano-Preview-MXFP4
 
 ## How these were measured
 
-The [recorded runs](https://github.com/enwove/flyx/blob/d11b2959b786746937c0f16e7af496ad08dcb2e8/docs/benchmarks.md)
-ranked estimated time as `TTFT + 512 / (tok/s)`. flyx excluded the layout switch after the first token from decode.
-For reruns, report median client TTFT and output rate (`511 / (E2E - TTFT)` with times in seconds).
-Rank by median end-to-end time (E2E), including stream completion.
+HTTP runs rank by median end-to-end time (E2E), including stream completion.
+Output rate is `511 / (E2E - TTFT)` with times in seconds.
+[Other rows](https://github.com/enwove/flyx/blob/d11b2959b786746937c0f16e7af496ad08dcb2e8/docs/benchmarks.md)
+estimate time as `TTFT + 512 / (tok/s)`. Their flyx decode time excludes the layout switch after the first token.
