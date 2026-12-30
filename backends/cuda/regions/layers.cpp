@@ -134,20 +134,22 @@ Launch norm_a4_rows(const TIn* x, int ldx, const Norm& n, int R, int H, const La
   return a4;
 }
 
-// Whether Lin `w` takes the direct float32 -> per-row INT8 prefill GEMM in gemm_blocks
-// (gemm_blocks_i8_row_f32_takes).  A fused producer stages no 8-bit rows for such a GEMM, where they would reach it
-// quantized twice (gemm_presplit's per-row repack): it writes per-row INT8 itself (rmsnorm_row_i8, swiglu_row_i8), or
-// the float32 rows fusion=0's producer writes, and runs gemm (Gate 2).
-bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L) {
-  return w.packed() && w.blk.size() == 1 && gemm_blocks_i8_row_f32_takes(w.blk[0], K, R, L);
+// The int8 rows gemm makes of a pass's float32 ones for Lin `w` (gemm_blocks_i8_rows), if it does.  A fused producer
+// stages no 8-bit rows of 32-value groups for such a GEMM, other bits than these: it writes these itself (rmsnorm_i8,
+// swiglu_i8), or the float32 rows fusion=0's producer writes, and runs gemm (Gate 2).
+I8Rows lin_i8_rows(const Lin& w, int K, int R, const Launch& L) {
+  return w.packed() ? gemm_blocks_i8_rows(w.blk.data(), int(w.blk.size()), K, R, L) : I8Rows{};
+}
+// gemm on rows a producer wrote so.
+void gemm_i8_rows(const Lin& w, int K, const I8Rows& a, float* y, int ldy, int R, bool accumulate, const Launch& L) {
+  gemm_blocks_i8(w.blk.data(), int(w.blk.size()), K, a, y, ldy, R, accumulate, L);
 }
 }  // namespace
 
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
                   const Launch& L, bool fused) {
-  if (fused && lin_i8_row_f32_takes(w, H, R, L)) {
-    if (w.blk[0].rows == N && rmsnorm_row_i8(x, H, n.w, n.offset, n.eps, R, H, L.scratch->q8, L.scratch->row_scale, L))
-      return gemm_blocks_i8_row_staged(w.blk[0], H, out, ld_out, R, false, L);
+  if (const I8Rows a = lin_i8_rows(w, H, R, L); fused && a) {
+    if (rmsnorm_i8(x, H, n.w, n.offset, n.eps, R, H, a, L)) return gemm_i8_rows(w, H, a, out, ld_out, R, false, L);
     fused = false;  // the GEMM reads the norm's float32 rows
   }
   if (fused && norm_a4(w, H, R, L)) {  // the GEMM alone reads the norm's rows: in NVFP4, as it reads them
@@ -211,7 +213,7 @@ bool next_sandwich_mlp_norm(const Pass& ps, int H, int R, const Launch& L, bool 
   // (H > kSandwichQ8), kNormCache=16 norm_add + multi-CTA k_rmsnorm_q8 [R, ceil(H/512)] runs faster across SMs, but
   // for a one-row round up to the width the GPU's table names (sandwich_q8_takes).
   if (q8 && !sandwich_q8_takes(H, ps.round ? R : 0, opts(L).round_sandwich_q8)) return false;
-  if (lin_i8_row_f32_takes(nf->w_gu, H, R, L)) return false;  // its GEMM reads the norm's float32 rows
+  if (lin_i8_rows(nf->w_gu, H, R, L)) return false;  // its GEMM reads the norm's float32 rows
   *out_norm = &nf->norm;
   *out_q8 = q8;
   if (out_hi_only) *out_hi_only = lin_hi_only(nf->w_gu);
@@ -226,7 +228,7 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
   if (!na || na != std::get_if<AttnBlock>(ps.next_block)) return nullptr;
   if (na->body_only || na->lora || na->hidden != H || !na->norm.w) return nullptr;
   if (na->w_in.q8_inputs() && !sandwich_q8_takes(H, ps.round ? R : 0, opts(L).round_sandwich_q8)) return nullptr;
-  if (lin_i8_row_f32_takes(na->w_in, H, R, L)) return nullptr;  // its GEMM reads the norm's float32 rows
+  if (lin_i8_rows(na->w_in, H, R, L)) return nullptr;  // its GEMM reads the norm's float32 rows
   return na;
 }
 
@@ -235,15 +237,15 @@ const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& 
 // added.  Fused: the norm's rows staged for the up GEMM (norm_staged: by the block before; a body's x_staged: x staged
 // by the MIX before), swiglu_split's RELU2 rows for the down GEMM (a body's where can_stage_lin takes them, as its
 // SwiGLU's), the bits of the unfused calls.  A GEMM that gemm takes from float32 rows to per-row INT8
-// (lin_i8_row_f32_takes) gets them fused too: rows staged in 8 bits would reach it quantized otherwise.  Never the
+// (lin_i8_rows) gets them fused too: rows staged in 8 bits would reach it quantized otherwise.  Never the
 // GLU epilogue or the round GLU (SwiGLU's), nothing after down (open's rules).
 void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
                 const Launch& L, bool fused, float* branch, bool norm_staged, bool x_staged) {
   const int H = f.hidden, I = f.inter;
   float* const out = branch ? branch : x;
   const bool add = !f.body_only && !branch;
-  const bool up_staged = fused && !lin_i8_row_f32_takes(f.w_gu, H, R, L);
-  const bool down_staged = fused && !lin_i8_row_f32_takes(f.w_down, I, R, L);
+  const bool up_staged = fused && !lin_i8_rows(f.w_gu, H, R, L);
+  const bool down_staged = fused && !lin_i8_rows(f.w_down, I, R, L);
   if (f.body_only) {
     if (up_staged && x_staged) gemm_presplit(f.w_gu, I, H, proj, ld_proj, R, false, L);
     else gemm(x, H, f.w_gu, I, H, proj, ld_proj, R, false, L);
@@ -320,11 +322,11 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
   // the 1..16-row rounds'), and of a prefill pass of FLYX_MAX_ROWS rows or fewer, as the experts' (moe_situ_exact).
   const bool exact_glu = (L.round_rows || R <= FLYX_MAX_ROWS) && f.act == FLYX_MOE_SWIGLU && f.w_gu.q8_inputs() &&
                          f.w_down.q8_inputs() && opts(L).moe_situ == kSituExact;
-  // Where gemm takes either GEMM's float32 rows to per-row INT8 (lin_i8_row_f32_takes), the generic body below runs
+  // Where gemm takes either GEMM's float32 rows to per-row INT8 (lin_i8_rows), the generic body below runs
   // instead, that GEMM's producer writing its per-row rows (the norm after down still the one the caller asked for:
   // finish).
-  const bool gu_i8 = fused && lin_i8_row_f32_takes(f.w_gu, H, R, L);
-  const bool down_i8 = fused && lin_i8_row_f32_takes(f.w_down, I, R, L);
+  const bool gu_i8 = fused && lin_i8_rows(f.w_gu, H, R, L);
+  const I8Rows down_i8 = fused ? lin_i8_rows(f.w_down, I, R, L) : I8Rows{};
   if (fused && !gu_i8 && !down_i8) {
     // A pass on block weights whose gate|up GEMM the tiles take: the activation in its epilogue (mlp_pass_glu), the
     // norm's 8-bit rows in proj.
@@ -374,9 +376,8 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
   }
   norm_project(x, h, proj, ld_proj, R, n, f.w_gu, 2 * I, H, L, gu_i8);
   // (rows ld_act != I apart reach gemm's per-row INT8 through its 32-value groups, other bits than the direct ones)
-  if (down_i8 && ld_act == I && f.w_down.blk[0].rows == H && !exact_glu &&
-      swiglu_row_i8(proj, ld_proj, I, R, f.act, L.scratch->q8, L.scratch->row_scale, L)) {
-    gemm_blocks_i8_row_staged(f.w_down.blk[0], I, down_y, H, R, down_add, L);
+  if (down_i8 && (down_i8.blocks || ld_act == I) && !exact_glu && swiglu_i8(proj, ld_proj, I, R, f.act, down_i8, L)) {
+    gemm_i8_rows(f.w_down, I, down_i8, down_y, H, R, down_add, L);
     return finish();
   }
   swiglu(proj, ld_proj, I, act, ld_act, R, L.st, f.act, exact_glu);
@@ -446,9 +447,9 @@ void gdn_out_project_from(const RowView& v, const GdnBlock& g, int R, bool fused
   const int H = g.hidden, C = gd.C(), vd = g.v_width();
   const float* z = v.b.proj + C;
   const bool gdp_norm = gd.gate_first || gd.norm_per_head || ld_o != vd;
-  // Where gemm takes the gated norm's float32 rows to per-row INT8 (lin_i8_row_f32_takes), the fused path writes
+  // Where gemm takes the gated norm's float32 rows to per-row INT8 (lin_i8_rows), the fused path writes
   // them too: rows the norm staged in 8 bits would reach that GEMM quantized twice (gemm_presplit's per-row repack).
-  if (fused && !add16 && lin_i8_row_f32_takes(g.w_out, vd, R, v.L)) fused = false;
+  if (fused && !add16 && lin_i8_rows(g.w_out, vd, R, v.L)) fused = false;
   if (fused) {
     if (gdp_norm)
       gdp_gated_norm_split(o, ld_o, z, v.ld_proj, g.gated.w, g.gated.eps, R, gd, v.L, g.w_out.q8_inputs());
@@ -1530,10 +1531,10 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   // them); its gated norm (the gate first, a norm per head) takes neither 16-bit row path below (their ends are the
   // gated delta net's norm), and at one step the rows are rounded in place where those paths would round them.
   const bool gdp = gd.updates > 1, gdp_norm = gd.gate_first || gd.norm_per_head;
-  // Not where fusion=0's gemm takes the norm's float32 rows to per-row INT8 (lin_i8_row_f32_takes): fused, the kernel
+  // Not where fusion=0's gemm takes the norm's float32 rows to per-row INT8 (lin_i8_rows): fused, the kernel
   // reads the norm's 8-bit rows.  A body_only block's rows are staged either way (blocks_stage).
   const bool q8_in16 = !ps.round && R > FLYX_MAX_ROWS && !x16 && gdn_q8_in16_takes(g, H, R, L) &&
-                       (g.body_only || !lin_i8_row_f32_takes(g.w_in, H, R, L));
+                       (g.body_only || !lin_i8_rows(g.w_in, H, R, L));
   // A fused prefill pass on the in-projection's bf16 rows p16 (rv.ld_proj apart): conv and gates, the recurrence, the
   // gated norm and the out projection.  q and k go to the chunked recurrence in bf16 where it takes the pass
   // (gdn_conv_prep_out16, gdn_chunk_in16: its products round them to bf16 anyway, so the same bits).
@@ -1576,17 +1577,18 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
         gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
     }
     bool gdn_out_done = false;
-    // Where gemm takes the gated norm's float32 rows to per-row INT8 (lin_i8_row_f32_takes) and the per-row INT8
+    // Where gemm takes the gated norm's float32 rows to per-row INT8 (lin_i8_rows) and the per-row INT8
     // producer below does not write that GEMM's rows itself: float32 rows for gemm, as gdn_out_project_from writes
     // them, not 8-bit rows that would reach it quantized twice.
-    const bool out_f32 = !x16 && lin_i8_row_f32_takes(g.w_out, vd, R, L);
+    const I8Rows out_i8 = x16 ? I8Rows{} : lin_i8_rows(g.w_out, vd, R, L);
+    const bool out_f32 = bool(out_i8);
     if (o16) {
       // Those float32 rows straight to per-row INT8 in the scratch's q8 and row_scale, as gemm's i8_row_quant_f32
-      // writes them, and the out projection on them (gemm_blocks_i8_row_staged): fusion=0's bits.
-      if (out_f32 && !ps.round && g.w_out.blk[0].rows == H && gdn_gated_norm_o16_row_i8_takes(gd, R, L)) {
+      // writes them, and the out projection on them: fusion=0's bits.
+      if (out_f32 && !out_i8.blocks && !ps.round && gdn_gated_norm_o16_row_i8_takes(gd, R, L)) {
         gdn_gated_norm_split_o16_row_i8(reinterpret_cast<const bf16*>(rv.b.gdn_o), p16 + C, rv.ld_proj, g.gated.w,
                                         g.gated.eps, R, gd, L);
-        gemm_blocks_i8_row_staged(g.w_out.blk[0], vd, rv.b.x, H, R, !g.body_only, L);
+        gemm_i8_rows(g.w_out, vd, out_i8, rv.b.x, H, R, !g.body_only, L);
         gdn_out_done = true;
       }
       if (gdn_out_done) {
@@ -2147,7 +2149,7 @@ void norm_project_adapted(const RowView& rv, int R, const Norm& n, const Lin& w,
     return;
   }
   const Launch& L = rv.L;
-  if (fused && lin_i8_row_f32_takes(w, H, R, L)) fused = false;  // the GEMM reads the norm's float32 rows
+  if (fused && lin_i8_rows(w, H, R, L)) fused = false;  // the GEMM reads the norm's float32 rows
   if (fused) rmsnorm_split(rv.b.x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs(), rv.b.h, lin_hi_only(w));
   else rmsnorm(rv.b.x, H, n.w, n.offset, n.eps, rv.b.h, H, R, H, L.st);
   lora_begin(rv, l.down_in(), l.in_rank, rv.b.h, H, H, R, ldu, L);
@@ -2505,7 +2507,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // with batch.cpp's attn_rows(), keeping solo and batched decode bit-identical (Gate 4).
   if (ps.round && !tree && a.index_state < 0 && !kb.qsa_host() && R <= FLYX_MAX_ROWS) {
     const bool split_q8 = fused && !ps.reads_copy(kb) && a.w_out.q8_inputs() && hd % 32 == 0 &&
-                          can_stage_lin(a.w_out, nh * hd, R, L) && !lin_i8_row_f32_takes(a.w_out, nh * hd, R, L);
+                          can_stage_lin(a.w_out, nh * hd, R, L) && !lin_i8_rows(a.w_out, nh * hd, R, L);
     const bool split =
         (fused && !a.w_out.q8_inputs() && (!a.lora || (!ps.reads_copy(kb) && can_stage_lin(a.w_out, nh * hd, R, L)))) ||
         split_q8;
@@ -2642,11 +2644,11 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                      hd <= 256 && qsa_splits > 1 && can_stage_lin(a.w_out, nh * hd, R, L);
       // A prompt pass's rows on the tensor cores in 8 bits for an out projection that takes them, as its GEMM would
       // stage them (k_stage_q8's bits): the BlockUnion kernel writes them in its epilogue, never the float32 rows.
-      // Not where gemm takes the projection's float32 rows to per-row INT8 (lin_i8_row_f32_takes), other bits than
+      // Not where gemm takes the projection's float32 rows to per-row INT8 (lin_i8_rows), other bits than
       // k_stage_q8's.
       if (fused && prefill_tc && dense == 0 && !a.lora && a.w_out.q8_inputs() && hd % 32 == 0 &&
           (hd == 32 || hd == 64 || hd == 128 || hd == 256) && R > FLYX_MAX_ROWS &&
-          !lin_i8_row_f32_takes(a.w_out, nh * hd, R, L) &&
+          !lin_i8_rows(a.w_out, nh * hd, R, L) &&
           L.scratch && size_t(R) * nh * hd <= L.scratch->dispatch_abuf_cap())
         qsa_stage_q8 = true;
       // A round's launches are programmatic dependents; a prompt pass's tensor-core kernels take L for its options
@@ -2714,9 +2716,9 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // that keeps first positions for good, each slice its float32 rows), in 8 bits for those that do where it takes
   // FlashForms and the GEMM would stage them (not where it takes float32 rows to per-row INT8); else float32 rows,
   // which the out projection's GEMM stages.
-  forms.q8 = forms_take && !a.lora && a.w_out.q8_inputs() && !lin_i8_row_f32_takes(a.w_out, nh * hd, R, L);
+  forms.q8 = forms_take && !a.lora && a.w_out.q8_inputs() && !lin_i8_rows(a.w_out, nh * hd, R, L);
   const bool split_q8 = fused && ps.round && !ps.reads_copy(kb) && a.w_out.q8_inputs() && hd % 32 == 0 &&
-                        can_stage_lin(a.w_out, nh * hd, R, L) && !lin_i8_row_f32_takes(a.w_out, nh * hd, R, L);
+                        can_stage_lin(a.w_out, nh * hd, R, L) && !lin_i8_rows(a.w_out, nh * hd, R, L);
   const bool split =
       (fused && !a.w_out.q8_inputs() &&
        (!a.lora || (ps.round && !ps.reads_copy(kb) && can_stage_lin(a.w_out, nh * hd, R, L))) &&
@@ -3037,8 +3039,8 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   const Norm& n = f.norm;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
-  const bool fused_gu = fused && !lin_i8_row_f32_takes(f.w_gu, H, R, L);
-  const bool fused_down = fused && !lin_i8_row_f32_takes(f.w_down, I, R, L);  // else down reads float32 rows
+  const bool fused_gu = fused && !lin_i8_rows(f.w_gu, H, R, L);
+  const bool fused_down = fused && !lin_i8_rows(f.w_down, I, R, L);  // else down reads float32 rows
   const bool exact_glu = (L.round_rows || R <= FLYX_MAX_ROWS) && f.act == FLYX_MOE_SWIGLU && f.w_gu.q8_inputs() &&
                          f.w_down.q8_inputs() && opts(L).moe_situ == kSituExact;
   const bool post = f.post_norm.w != nullptr;
@@ -3692,8 +3694,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
         const float* msg = rv.b.loop_msg + size_t(j) * R * H;
         if (j == 0 && fused) {
           if (ko.proj_norm_q8 && !ps.round && R > 16 && H % 32 == 0 && a.stacked_qgr && !a.lora &&
-              a.w_qgr.q8_inputs() && a.w_sink.q8_inputs() && !lin_i8_row_f32_takes(a.w_qgr, H, R, L) &&
-              !lin_i8_row_f32_takes(a.w_sink, H, R, L) &&
+              a.w_qgr.q8_inputs() && a.w_sink.q8_inputs() && !lin_i8_rows(a.w_qgr, H, R, L) &&
+              !lin_i8_rows(a.w_sink, H, R, L) &&
               loop_up_fused(a.loop_ctrl[0], rv.b.ctrl_gate, in_raw[0], msg, rv.b.ctrl_gf, R, H, a.loop_rank, true,
                             L)) {
             apply_loop_ctrl_down(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], rv.b.ctrl_cat, rv.b.ctrl_gate,
@@ -3751,8 +3753,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       else rmsnorm_q8_split(x, H, n.w, n.offset, n.eps, R, H, L);
       launch_pair_presplit(w, cols, out, ld_out, companion, companion_cols, companion_out);
     } else if (ko.proj_norm_q8 && fused && !ps.round && R > 16 && H % 32 == 0 && w.q8_inputs() &&
-               companion.q8_inputs() && !lin_i8_row_f32_takes(w, H, R, L) &&
-               !lin_i8_row_f32_takes(companion, H, R, L)) {
+               companion.q8_inputs() && !lin_i8_rows(w, H, R, L) &&
+               !lin_i8_rows(companion, H, R, L)) {
       // Option proj_norm_q8 (prompt passes, both weights packed with 8-bit inputs, neither GEMM one that takes float32
       // rows to per-row INT8): the norm writes the 8-bit rows both GEMMs read (blocks_stage's work, the same bits),
       // instead of float32 rows each GEMM staged again.
@@ -3851,12 +3853,12 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
 
   // A sliding-window block's q, k and v read one input through one norm: q's 8-bit rows serve k and v too.  The
   // sink's GEMM, the packed GEMMs and the ShortConv that run in between leave those rows as they are.  Neither where
-  // gemm takes k's or v's float32 rows to per-row INT8 (lin_i8_row_f32_takes): both then project their own rows
+  // gemm takes k's or v's float32 rows to per-row INT8 (lin_i8_rows): both then project their own rows
   // (norm_project's), so that k's GEMM leaves nothing in the scratch v would read as q's.
   const bool reuse_q = q_staged && is_swa && in_raw[0] == in_raw[1] && in_raw[0] == in_raw[2] &&
                        same_norm(a.q_norm_in, a.k_norm_in) && same_norm(a.q_norm_in, a.v_norm_in) &&
-                       a.w_k.q8_inputs() && a.w_v.q8_inputs() && !lin_i8_row_f32_takes(a.w_k, H, R, L) &&
-                       !lin_i8_row_f32_takes(a.w_v, H, R, L);
+                       a.w_k.q8_inputs() && a.w_v.q8_inputs() && !lin_i8_rows(a.w_k, H, R, L) &&
+                       !lin_i8_rows(a.w_v, H, R, L);
   // In fused rounds (next_sel != kSlotCur), write raw K/V directly into rv.b.kv_conv and run both K & V ShortConvs
   // inside rel_attn_prep (eliminating 2 shortconv_pass launches + DRAM round-trips per layer).
   const bool fuse_kv_sc = round_q8;
@@ -3924,10 +3926,10 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   bool split = !chunk_swa && fused && !wide && !a.w_o.q8_inputs() && q_dim % 64 == 0;
   // Option attn_out_q8 (prompt passes): the flash kernel writes those 8-bit rows as well (not across prefill windows
   // or sliding-window sub-chunks, whose float32 rows the out projection quantizes to the same bits; nor where gemm
-  // takes the out projection's float32 rows to per-row INT8, lin_i8_row_f32_takes: 8-bit rows would reach it
+  // takes the out projection's float32 rows to per-row INT8, lin_i8_rows: 8-bit rows would reach it
   // quantized twice).
   bool q8_flash = false;
-  const bool o_reads_q8 = a.w_o.q8_inputs() && !lin_i8_row_f32_takes(a.w_o, q_dim, R, L);
+  const bool o_reads_q8 = a.w_o.q8_inputs() && !lin_i8_rows(a.w_o, q_dim, R, L);
   // When an SWA ring is smaller than a wide prefill pass, linearize the temporary FP8 K/V inside dead rv.b.act
   // (which rel_attention leaves untouched when q8_flash writes directly to L.scratch->q8), eliminating dozens of
   // chunk_swa sub-launches + float32 act traffic and writing only the final `min(R, kb.ring)` rows back to kb.
@@ -4117,7 +4119,7 @@ bool hc_wide16_pass(const Pass& ps, int streams, int hidden) {
 // get there stages x itself).  Only in the same step (next_in_step): both nodes
 // carve the step's workspace alike (WorkspaceOpKind::generic, the same rows; never a compact MoE's carve, which only a
 // model with relative attentions has), so L.scratch is the same and nothing runs between them.  Refused whenever the
-// consumer's unstaged gemm() would take direct float32 -> per-row INT8 (lin_i8_row_f32_takes), so Gate 2 (fused vs
+// consumer's unstaged gemm() would take direct float32 -> per-row INT8 (lin_i8_rows), so Gate 2 (fused vs
 // unfused) and Gate 4 (tapped vs non-tapped layers under a drafter) keep identical single-quantized per-row INT8.
 bool next_reads_pass_q8(const Pass& ps, int H, int R, const Launch& L) {
   if (ps.capture) return false;
@@ -4126,16 +4128,16 @@ bool next_reads_pass_q8(const Pass& ps, int H, int R, const Launch& L) {
     return false;
   if (const auto* ng = std::get_if<GdnBlock>(ps.next_block)) {
     if (!ng->body_only || ng->lora || ng->hidden != H || !ng->w_in.q8_inputs()) return false;
-    return gdn_q8_in16_takes(*ng, H, R, L) || !lin_i8_row_f32_takes(ng->w_in, H, R, L);
+    return gdn_q8_in16_takes(*ng, H, R, L) || !lin_i8_rows(ng->w_in, H, R, L);
   }
   if (const auto* na = std::get_if<AttnBlock>(ps.next_block))
     return na->body_only && !na->lora && na->hidden == H && na->w_in.q8_inputs() &&
-           !lin_i8_row_f32_takes(na->w_in, H, R, L) &&
-           (na->index_state < 0 || !lin_i8_row_f32_takes(na->index_in, H, R, L));
+           !lin_i8_rows(na->w_in, H, R, L) &&
+           (na->index_state < 0 || !lin_i8_rows(na->index_in, H, R, L));
   if (const auto* nm = std::get_if<MoeBlock>(ps.next_block))
     return ps.s->m->need.rel_q <= 0 && nm->body_only && !nm->post_conv && !nm->res_query && !nm->lora &&
            nm->mlp < 0 && nm->loop_rank == 0 && !nm->router_in && !nm->expert_scale && nm->hidden == H &&
-           nm->shared_inter > 0 && nm->shared_gu.q8_inputs() && !lin_i8_row_f32_takes(nm->shared_gu, H, R, L) &&
+           nm->shared_inter > 0 && nm->shared_gu.q8_inputs() && !lin_i8_rows(nm->shared_gu, H, R, L) &&
            !nm->paged_groups.empty() &&
            moe_route_pass256_takes(ps.v.b.x, H, nm->router.round, R, nm->n_experts, H, nm->top_k, L);
   return false;
@@ -4490,10 +4492,10 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       down_w.blk[0].data && down_w.blk[0].scales && (reinterpret_cast<uintptr_t>(down_w.blk[0].data) & 15u) == 0 &&
       hc_scatter_rmsnorm_bf16_row_i8_takes(do_scat ? b.x : nullptr, wide16_of(b), hc.norm.w, R, C, H, L, wide_copy);
   // The norm stages its rows in 8 bits for a GEMM only where gemm would not take them to per-row INT8 in float32
-  // (lin_i8_row_f32_takes; the per-row INT8 HC down, fast_hc_down_i8, writes that GEMM's per-row rows itself): 8-bit
+  // (lin_i8_rows; the per-row INT8 HC down, fast_hc_down_i8, writes that GEMM's per-row rows itself): 8-bit
   // rows would reach it quantized twice.  Else it writes hc_norm's float32 rows, which fusion=0's gemm reads.
-  const bool stage_rows = pass_stage && (fast_hc_down_i8 || !lin_i8_row_f32_takes(down_w, W, R, L));
-  const bool inject_staged = stage_rows && hc.inject.q8_inputs() && !lin_i8_row_f32_takes(hc.inject, W, R, L);
+  const bool stage_rows = pass_stage && (fast_hc_down_i8 || !lin_i8_rows(down_w, W, R, L));
+  const bool inject_staged = stage_rows && hc.inject.q8_inputs() && !lin_i8_rows(hc.inject, W, R, L);
   const bool skip_norm = stage_rows && !(hc.phase == FLYX_HC_MIX && !stacked_di && !inject_staged);
   // The bf16-stream mix kernels' sigmoid, wherever pass_up's fused mix is theirs: every mix by hc_rows takes it too.
   const bool fast_mix = w16 && skip_norm;
@@ -4636,9 +4638,9 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       // staged_up_i8: below).
       int8_t* a_i8 = act_prepacked_i8 ? act_i8_ptr : nullptr;
       float* a_rs = act_prepacked_i8 ? act_rs_ptr : nullptr;
-      // Where gemm takes act's float32 rows to per-row INT8 (lin_i8_row_f32_takes) and the per-row INT8 up projection
+      // Where gemm takes act's float32 rows to per-row INT8 (lin_i8_rows) and the per-row INT8 up projection
       // does not, the Q8_0 mix kernels' 8-bit rows would give other bits: the generic GEMM and mix below, as fusion=0.
-      if (!a_i8 && (staged_up_i8 || !lin_i8_row_f32_takes(hc.up, hc.rank, R, L))) {
+      if (!a_i8 && (staged_up_i8 || !lin_i8_rows(hc.up, hc.rank, R, L))) {
         Scratch a_sc = *sc;
         Launch a_launch = L;
         if (stage_x) {
@@ -5660,7 +5662,7 @@ void MoeRun::run_shared_body_on(const Launch& L_sh) {
     } else {
       if (sh_staged) gemm_presplit(f.shared_gu, gu_n, H, gu_rows, gu_n, R, false, first);
       else if (shexp_x_i8 && L_sh.scratch == L.scratch)
-        gemm_blocks_i8_row_staged(f.shared_gu.blk[0], H, gu_rows, gu_n, R, false, first);
+        gemm_i8_rows(f.shared_gu, H, lin_i8_rows(f.shared_gu, H, R, first), gu_rows, gu_n, R, false, first);
       else gemm(moe_in, H, f.shared_gu, gu_n, H, gu_rows, gu_n, R, false, first);
       if (can_stage_lin(f.shared_down, I_shared, R, L_sh) && I_shared % 64 == 0) {
         swiglu_split(gu_rows, gu_n, I_shared, R, L_sh, f.shared_down.q8_inputs(), nullptr, {}, act, false, limit);
@@ -5820,13 +5822,13 @@ void MoeRun::resident_down(const Slice& x, const Activations& a) {
   // The next attention's norm of the rows the weighted sum leaves, in 8 bits as its producer writes them (in one
   // launch for a pass: moe_weighted_sum_norm), where that attention takes them (attn_layer); not in a layer-major
   // pass's sub-pass, after which the next node runs every other sub-pass first, nor where gemm takes that attention's
-  // float32 rows to per-row INT8 (lin_i8_row_f32_takes: 8-bit rows would reach it quantized twice)
+  // float32 rows to per-row INT8 (lin_i8_rows: 8-bit rows would reach it quantized twice)
   const AttnBlock* na = ps.next_fused_attn;
   const bool layer_major = s->m->paged && s->m->paged->has_plan() && s->m->paged->executor().in_pass();
   const bool then_norm = x.whole && fused && na && ps.res && !ps.round && ps.sub < 0 && R > FLYX_MAX_ROWS &&
                          !f.post_conv && !layer_major && down_out == rv.b.x && !f.body_only && !f.shared_inter &&
                          !na->body_only && !na->lora && na->hidden == H && na->w_in.q8_inputs() && !residual16(ps) &&
-                         !lin_i8_row_f32_takes(na->w_in, H, R, L);
+                         !lin_i8_rows(na->w_in, H, R, L);
   moe_down(rv.b.moe_act, I, f.down, x.idx, x.w, x.rows, K, Hx, I, x.out, Hx, moe_sum_adds(f), a.scratch(msc), L,
            a.act_bf16, a.grouped, f.down_b, a.act8,
            then_norm ? NextNorm{na->norm.w, na->norm.offset, na->norm.eps} : NextNorm{}, a.q8_ready);
@@ -6184,11 +6186,12 @@ bool MoeRun::stage_x_both() {
   const ExpertMat &gate = f.gate_up, &up = f.up;
   const Scratch* sc = L.scratch;
   const int I_sh = f.shared_inter, gu_n = gateless ? I_sh : 2 * I_sh;
+  const I8Rows sh_i8 = lin_i8_rows(f.shared_gu, H, R, L);
   if (!fused || ps.round || L.round_rows || R <= FLYX_MAX_ROWS || x_staged_lin || !f.separate_gate_up || gateless ||
       slice_rows() < R || !tables || biased || !act16_pass(R) || s->m->opt.moe_a4_gu_terms != 1 || gate.N != I ||
       up.N != I || !moe_grouped_nvfp4_takes(gate, R, K, H, msc, L) || !moe_grouped_nvfp4_takes(up, R, K, H, msc, L) ||
-      !moe_nvfp4_gu_planes_whole(L, R, gate.n_experts, K, H, msc, 1) || !lin_i8_row_f32_takes(f.shared_gu, H, R, L) ||
-      !sc || !sc->q8 || !sc->row_scale || (reinterpret_cast<uintptr_t>(moe_in) & 15u))
+      !moe_nvfp4_gu_planes_whole(L, R, gate.n_experts, K, H, msc, 1) || !sh_i8 || sh_i8.blocks ||
+      (reinterpret_cast<uintptr_t>(moe_in) & 15u))
     return false;
   const auto apart = [](const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     const uintptr_t pa = reinterpret_cast<uintptr_t>(a), pb = reinterpret_cast<uintptr_t>(b);
@@ -6435,9 +6438,9 @@ void MoeRun::latent_tail() {
   }
   // rmsnorm_split's staged rows as gemm stages them (norm_project): never for exact weights, which gemm_presplit does
   // not take, nor rows the staging's 8-bit groups or planes do not divide, nor where gemm takes the float32 rows to
-  // per-row INT8 (lin_i8_row_f32_takes: staged rows would reach that GEMM quantized twice, gemm_presplit's repack)
+  // per-row INT8 (lin_i8_rows: staged rows would reach that GEMM quantized twice, gemm_presplit's repack)
   const bool up_presplit = fused && !up.round.f32 && !up.round.b16 &&
-                           Lx % (up.packed() && up.q8_inputs() ? 32 : 64) == 0 && !lin_i8_row_f32_takes(up, Lx, R, L);
+                           Lx % (up.packed() && up.q8_inputs() ? 32 : 64) == 0 && !lin_i8_rows(up, Lx, R, L);
   if (up_presplit) {
     rmsnorm_split(rv.b.latent_out, Lx, f.latent_norm.w, f.latent_norm.offset, f.latent_norm.eps, R, Lx, L,
                   up.q8_inputs());

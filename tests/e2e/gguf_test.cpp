@@ -1768,7 +1768,7 @@ void prefill_passes(const std::string& path, const std::string& name, const std:
 
 // Gate 2 on GGML blocks with 8-bit inputs (numerics.md F): one prompt pass of 700 rows on a file's Q8_0 weights gives
 // its last row's logits bit for bit with fusion=0, the per-row INT8 GEMM on every Q8_0 layer (i8_row=2: the files'
-// are narrower than the default's rule), which takes a GEMM's float32 rows (gemm_blocks_i8_row_f32_takes) as fusion=0's
+// are narrower than the default's rule), which takes a GEMM's float32 rows (gemm_blocks_i8_rows) as fusion=0's
 // GEMMs read them:
 // the tiny Qwen3 (attention and a SwiGLU MLP, every matrix Q8_0; and with an MLP narrower than the attention's output,
 // whose activation rows lie wider apart than its width), the tiny Qwen3.5 quantized (gated delta nets, gated

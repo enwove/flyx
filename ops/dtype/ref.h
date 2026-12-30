@@ -333,6 +333,28 @@ inline void round_q8(const T* x, int K, int8_t* p, float* d) {
   for (int i = 0; i < K; i += 32) round_q8_group(x + i, std::min(32, K - i), p + i, d[i / 32]);
 }
 
+// Round the 256 weights of a GGML k- or i-quant's block to 8-bit integers with one scale, as the int8 GEMM of a prompt
+// pass does (backends/cuda/kernels/gemm_i8_block_tma.cuh), in its float32 and integer steps: d = m / 127 (m their
+// largest magnitude), and for a weight f q + m0 the integer p = floor((q S + M) / 256 + 1/2), S = 2 rint(128 f (1 / d))
+// and M = 2 rint(128 m0 (1 / d)): within 1/2 + (|q| + 1) / 256 of the weight's quotient by d.
+inline void round_i8_block(int32_t dtype, const uint8_t* data, size_t first, int8_t* p, float& d) {
+  ggml::Coded w[256];
+  float maximum = 0;
+  for (int i = 0; i < 256; ++i) {
+    w[i] = ggml::coded(dtype, data, first + size_t(i));
+    const float product = float(w[i].f) * float(w[i].q);
+    maximum = std::max(maximum, std::fabs(product + float(w[i].m)));
+  }
+  d = maximum / 127.f;
+  const float inverse = d > 0 ? 1.f / d : 0.f;
+  const auto even = [&](double v) {
+    const float steps = float(v) * inverse;
+    return 2 * int(std::nearbyint(128.f * steps));
+  };
+  for (int i = 0; i < 256; ++i)
+    p[i] = int8_t(std::floor((double(w[i].q) * even(w[i].f) + even(w[i].m)) / 256 + 0.5));
+}
+
 // Round a row to MXFP8 (FLYX_ACT_MXFP8: MXFP4 weights asked for it, the block-scaled tensor cores' inputs): from the
 // float32 values the kernels hold, per 32 values a power of two 2^(s - 127), s = the exponent field of m (their
 // largest magnitude) less 8 (e4m3's largest binade, 448 = 1.75 2^8, OCP's), within [1, 254]; each value the nearest

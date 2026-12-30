@@ -2714,7 +2714,7 @@ void test_shared_rounds(const std::filesystem::path& dir, const std::string& mod
 
 // Gate 2 on Q8_0 attention projections in a prompt pass of 700 rows (inkling2_test cuda --q8-fusion; ctest's
 // inkling2_cuda_q8_fusion), the per-row INT8 GEMM on every Q8_0 projection's float32 rows (i8_row=2: the file's are
-// narrower than the default's rule; gemm_blocks_i8_row_f32_takes): the last row's logits fusion=0's bits.  Gate rank
+// narrower than the default's rule; gemm_blocks_i8_rows): the last row's logits fusion=0's bits.  Gate rank
 // 16: a projection and its companion behind one norm (proj_norm_q8); 32: a looped block's controllers together, q's
 // applied rows the norm's (loop_up_fused); and gate rank 16 with q, gate, rel and the sink in Q2_0 (q2_q): a
 // sliding-window block's q rows staged in 8 bits while k's and v's GEMMs take float32 ones, which then project their

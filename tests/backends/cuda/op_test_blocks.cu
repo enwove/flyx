@@ -2,6 +2,8 @@
 // Kernel tests: GGML block weights, packed: every type and kernel against their float64 values.
 #include "tests/backends/cuda/op_test.cuh"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
+#include "backends/cuda/kernels/gemm_i8_block_tma.cuh"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/gemm_internal.h"
 
 #include <cstring>
@@ -605,10 +607,18 @@ void test_q8_0_pass() {
 // Every type: the weights the kernels decode are the reference's, bit for bit;
 // the GEMMs against the float64 reference on activations rounded as the
 // kernels hold them (linear_a16h); a row's result whatever rows run with it
-// and whatever configuration runs it.
+// and whatever configuration runs it.  With i8_block off: its GEMM, in the place of these kernels' prompt passes on
+// sm_120a, rounds otherwise (test_i8_block).
 void test_blocks() {
   std::printf("GGML block weights, packed\n");
   seed("blocks");
+  KernelOptions options = opts(TL);
+  options.i8_block = false;
+  struct Restore {
+    const Launch saved = TL;
+    ~Restore() { TL = saved; }
+  } restore;
+  TL.opt = &options;
   for (const BlockType& bt : kBlockTypes) {
     const int per = flyx_block_values(bt.dtype), N = 40, K = 3 * per;  // three blocks a row: uneven chunks, a partial tile
     const auto file = random_blocks(bt, size_t(N) * 3);
@@ -2296,6 +2306,94 @@ void test_blocks_decode_once() {
   }
 
   for (void* p : std::initializer_list<void*>{dx, dy, dy_ref, dbias, w_q8, w_sc}) CK(cudaFree(p));
+}
+
+// The int8 GEMM on GGML's blocks as they are stored (gemm_i8_block_tma.cu), every type it takes: against float64 on
+// operands rounded as it rounds them (ops::linear_i8_block); and one set of bits, whatever the tiles' shape, the rows
+// beside a row, or a K whose blocks leave a tile's scales half read (5, 9 and 26 of them, four to a load).  Rows and
+// columns that end inside a tile, past which it writes nothing; onto y; blocks of zero weights and of zero inputs.
+void test_i8_block() {
+  std::printf("GGML blocks x int8 rows, a scale every 256 values (gemm_i8_block_tma)\n");
+  const auto check = [](bool ok, const std::string& what) {
+    std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+    g_fail += !ok;
+  };
+  check(!gemm_i8_block_takes(FLYX_DT_GGML_IQ3_S, 640) && !gemm_i8_block_takes(FLYX_DT_GGML_Q8_0, 1024) &&
+            !gemm_i8_block_takes(FLYX_DT_GGML_IQ4_NL, 1024),
+        "takes no K with part of a block, nor types of 32-value blocks");
+  if (!gemm_i8_block_takes(FLYX_DT_GGML_IQ3_S, 1024)) return;
+  const int types[] = {FLYX_DT_GGML_Q2_K,    FLYX_DT_GGML_Q3_K,  FLYX_DT_GGML_Q4_K,   FLYX_DT_GGML_Q5_K,
+                       FLYX_DT_GGML_Q6_K,    FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ1_M,  FLYX_DT_GGML_IQ2_XXS,
+                       FLYX_DT_GGML_IQ2_XS,  FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S,
+                       FLYX_DT_GGML_IQ4_XS};
+  constexpr int N = 203, R = 300, kLdy = N + 5;
+  for (const int K : {1280, 2304, 6656}) {
+    seed("i8_block", K);
+    Vec x = randv(size_t(R) * K);
+    for (int k = 0; k < K; ++k) x[size_t(7) * K + k] *= double(1 << (k / 256 % 9));  // scales far apart
+    std::fill_n(x.begin() + ptrdiff_t(11) * K + 256, 256, 0.0);
+    for (double& v : x) v = double(float(v));
+    float* dx = up(x);
+    const I8Rows a{dev<int8_t>(size_t(R) * K), dev<float>(size_t(R) * i8_block_scales(K)), true};
+    i8_quant(dx, K, R, K, a, TL);
+    const std::vector<float> y0 = as_f32(randv(size_t(R) * kLdy));
+    float* dy = dev<float>(y0.size());
+    for (const int type : types) {
+      if (K == 6656 && type != FLYX_DT_GGML_IQ3_S && type != FLYX_DT_GGML_Q4_K) continue;
+      const BlockType& bt = block_type(type);
+      auto file = random_blocks(bt, size_t(N) * (K / 256));
+      for (const int at : bt.scales_at) std::fill_n(file.begin() + 2 * flyx_block_bytes(type) + at, 2, uint8_t(0));
+      flyx_tensor_view view{};
+      view.dtype = type, view.ndim = 2, view.shape[0] = N, view.shape[1] = K;
+      view.data = file.data(), view.nbytes = file.size();
+      BlockMat W = up_blocks(type, file, N);
+      const auto run = [&](int first, int rows, bool accumulate, int shape) {
+        CK(cuda_copy(dy, y0.data(), y0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        gemm_i8_block_tma(a.q + size_t(first) * K, a.scale + size_t(first) * i8_block_scales(K), W, K, dy, kLdy, rows,
+                          accumulate, TL, shape);
+        CK(cudaGetLastError());
+        return as_f32(down(dy, y0.size()));
+      };
+      const std::string tag = std::string(bt.name) + " K=" + std::to_string(K) + ": ";
+      const std::vector<float> tall = run(0, R, false, 256);
+      Vec want(size_t(R) * N), got(want.size());
+      ops::linear_i8_block(x.data(), R, K, &view, N, want.data());
+      bool beside = true;
+      for (int r = 0; r < R; ++r)
+        for (int n = 0; n < kLdy; ++n) {
+          const size_t at = size_t(r) * kLdy + n;
+          if (n < N) got[size_t(r) * N + n] = tall[at];
+          else beside = beside && tall[at] == y0[at];
+        }
+      expect(tag + "vs float64 linear_i8_block", got, want, 1e-6);
+      check(beside, tag + "nothing written past W's rows");
+      check(run(0, R, false, 128) == tall, tag + "square tiles the same bits");
+      // the rows 40 to 56 by themselves, in tiles of either shape
+      bool alone = true;
+      for (const int shape : {128, 256}) {
+        const std::vector<float> some = run(40, 17, false, shape);
+        for (int r = 0; r < 17; ++r)
+          alone = alone && std::memcmp(&some[size_t(r) * kLdy], &tall[size_t(40 + r) * kLdy], N * sizeof(float)) == 0;
+        alone = alone && std::equal(some.begin() + 17 * kLdy, some.end(), y0.begin() + 17 * kLdy);
+      }
+      check(alone, tag + "17 rows by themselves the same bits, none written past them");
+      bool onto = true;
+      for (const int shape : {128, 256}) {
+        const std::vector<float> sum = run(0, R, true, shape);
+        for (size_t i = 0; i < sum.size(); ++i)
+          onto = onto && sum[i] == (i % kLdy < size_t(N) ? y0[i] + tall[i] : y0[i]);
+      }
+      check(onto, tag + "onto y");
+      if (W.q8 = true; const I8Rows rows = gemm_blocks_i8_rows(&W, 1, K, R, TL)) {  // (the tests' scratch holds K)
+        CK(cudaMemset(dy, 0xFF, y0.size() * sizeof(float)));
+        gemm_blocks(dx, K, W, K, dy, N, R, false, TL);
+        check(rows.blocks && down(dy, got.size()) == got, tag + "gemm_blocks' own prompt pass, the same bits");
+      }
+      CK(cudaFree(const_cast<uint8_t*>(W.data)));
+      CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+    }
+    for (void* p : std::initializer_list<void*>{dx, a.q, a.scale, dy}) CK(cudaFree(p));
+  }
 }
 
 // An MLP's gate|up pass on decode-once's tiles with the activation in their epilogue (gemm_blocks_decode_once_glu), as

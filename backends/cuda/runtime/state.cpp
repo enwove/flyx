@@ -12,6 +12,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/block_weights.h"
 #include "backends/cuda/kernels/attention_prefill.h"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
 #include "backends/cuda/loader/paged_group_layout.h"
@@ -116,12 +117,13 @@ bool stage_pass_block(const MoeBlock& f) {
 }
 
 // Calls fn(matrix, K) for every GGML block matrix of the model that takes its inputs in 8 bits, where decode-once's
-// staging could be asked for: the one place that lists them, so the workspace of a width and the first crossover width
-// (decode_once_first_width) are of the same matrices.
+// staging could be asked for (not one whose passes run on the int8 block GEMM, which decodes as it goes): the one place
+// that lists them, so the workspace of a width and the first crossover width (decode_once_first_width) are of the same
+// matrices.
 template <class Fn>
 void for_each_decode_once_candidate(const flyx_bmodel* m, Fn&& fn) {
   auto consider_mat = [&](const BlockMat& w, int K) {
-    if (w.q8 && w.rows > 0 && K > 0) fn(w, K);
+    if (w.q8 && w.rows > 0 && K > 0 && !i8_block_weights(m->opt.kernels, w, K)) fn(w, K);
   };
   auto consider_lin = [&](const Lin& l, int K) {
     for (const BlockMat& w : l.blk) consider_mat(w, K);

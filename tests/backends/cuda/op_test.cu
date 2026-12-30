@@ -263,6 +263,7 @@ void test_attention_family() {
 void test_blocks_family() {
   test_blocks();
   test_blocks_decode_once();
+  test_i8_block();
   test_blocks_decode_once_pdl();
   test_blocks_decode_once_glu();
 }
@@ -320,6 +321,7 @@ void run_shard_blocks() {
   test_blocks();
   test_q8_0_pass();
   test_blocks_decode_once();
+  test_i8_block();
   test_blocks_decode_once_pdl();
   test_blocks_decode_once_glu();
   test_blocks_round_glu();
@@ -493,6 +495,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
     if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks_family;
     if (std::strcmp(argv[2], "blocks_round_wide") == 0) filtered_test = test_blocks_round_wide;
+    if (std::strcmp(argv[2], "i8_block") == 0) filtered_test = test_i8_block;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
     if (std::strcmp(argv[2], "hc_prefill") == 0) filtered_test = test_hc_prefill_tma_mix;
     if (std::strcmp(argv[2], "i8_row_q8w") == 0) filtered_test = test_i8_row_q8w;
@@ -529,7 +532,7 @@ int main(int argc, char** argv) {
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|blocks_round_wide|hc|hc_prefill|gpt_oss|"
                  "gemma4|nemotron_h|lora_packed|moe_lora|prefill_shapes|sampling|dense_cpu_mlp_exact|dense_cpu_mlp|"
-                 "expert_cache|bf16_experts|head_screen|swiglu_vec4|dsa_fp8|i8_row_q8w]\n");
+                 "expert_cache|bf16_experts|head_screen|swiglu_vec4|dsa_fp8|i8_row_q8w|i8_block]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.

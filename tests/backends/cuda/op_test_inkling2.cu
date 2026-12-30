@@ -8632,12 +8632,12 @@ void a4_quantizers_case(int K, int rows, int pad, const Launch& L) {
 }
 
 // A shared expert's gate and up GEMM on the rows stage_x_both stages: moe_quant_a4_4over6_i8's per-row INT8 rows in
-// L.scratch, then gemm_blocks_i8_row_staged, give gemm_blocks' bits on the same float32 rows (its float32 -> per-row
+// L.scratch, then gemm_blocks_i8 on them, give gemm_blocks' bits on the same float32 rows (its float32 -> per-row
 // INT8 path), added to y or not.  Against float64: those 8-bit rows times the Q8_0 weights' per-row INT8 form, as
 // i8_row_repack_w_q8_0 rounds it (d = max |s_b|, each code rn(q * rn(s_b * rn(1 / d))), float32 steps).
 void i8_staged_case(int rows, int N, int K, const Launch& base) {
   const std::string tag = "rows=" + std::to_string(rows) + " N=" + std::to_string(N) + " K=" + std::to_string(K);
-  seed("gemm_blocks_i8_row_staged", rows, N, K);
+  seed("gemm_blocks_i8", rows, N, K);
   Vec x = randv(size_t(rows) * K, 1.0);
   std::fill_n(x.begin() + ptrdiff_t(rows / 2) * K, K, 0.0);  // a zero row: its scale 0, every code 0
   const Vec y0 = randv(size_t(rows) * N, 1.0);
@@ -8689,7 +8689,9 @@ void i8_staged_case(int rows, int N, int K, const Launch& base) {
     std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
     g_fail += !ok;
   };
-  flag(gemm_blocks_i8_row_f32_takes(W, K, rows, L), "gemm_blocks takes its per-row INT8 path " + tag);
+  const I8Rows a = gemm_blocks_i8_rows(&W, 1, K, rows, L);
+  flag(a && !a.blocks, "gemm_blocks takes its per-row INT8 path " + tag);
+  if (!a) return;
   // float64's sums over K of the rows' codes times the weights' (one quantization: the same bytes every time)
   moe_quant_a4_4over6_i8(dx, K, rows, K, planes, sc.q8, sc.row_scale, L);
   CK(cudaDeviceSynchronize());
@@ -8712,14 +8714,14 @@ void i8_staged_case(int rows, int N, int K, const Launch& base) {
     CK(cudaMemset(sc.q8, 0x5a, xq.size()));
     CK(cudaMemset(sc.row_scale, 0x5a, xs.size() * sizeof(float)));
     moe_quant_a4_4over6_i8(dx, K, rows, K, planes, sc.q8, sc.row_scale, L);
-    gemm_blocks_i8_row_staged(W, K, y, N, rows, acc, L);
+    gemm_blocks_i8(&W, 1, K, a, y, N, rows, acc, L);
     const Vec got = down(y, y0f.size());
     Vec want = dots;
     if (acc)
       for (size_t i = 0; i < want.size(); ++i) want[i] += double(y0f[i]);
     const std::string how = (acc ? " added to y " : " ") + tag;
     expect_bits("on moe_quant_a4_4over6_i8's rows == gemm_blocks" + how, got, down(y_ref, y0f.size()));
-    expect("gemm_blocks_i8_row_staged vs float64" + how, got, want, 1e-5);
+    expect("gemm_blocks_i8 vs float64" + how, got, want, 1e-5);
   }
   for (void* p : {(void*)dx, (void*)dw, (void*)dws, sc_mem, (void*)planes, (void*)y_ref, (void*)y}) cudaFree(p);
 }
@@ -8769,7 +8771,7 @@ void i8_slice_case(int rows, int N, int K, const Launch& base) {
     for (const size_t cap : {room(size_t(N)), room(512), room(256), room(256) - 1}) {
       sc.pass_f32_tail_bytes = cap;
       const std::string how = (acc ? " added to y, room " : " room ") + std::to_string(cap) + " " + tag;
-      if (!gemm_blocks_i8_row_f32_takes(W, K, rows, L)) {
+      if (!gemm_blocks_i8_rows(&W, 1, K, rows, L)) {
         std::printf("  FAIL gemm_blocks does not take its per-row INT8 path%s\n", how.c_str());
         ++g_fail;
         continue;

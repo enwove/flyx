@@ -85,6 +85,29 @@ inline void linear_a8(const double* x, int rows, int K, const flyx_tensor_view* 
   linear(xr.data(), rows, K, W, N, y);
 }
 
+// linear() of GGML k- or i-quant weights in a prompt pass's int8 GEMM: both operands rounded to 8-bit integers with a
+// scale per 256 values of K, the inputs as round_q8 rounds 32, the weights as round_i8_block.  K % 256 == 0.
+inline void linear_i8_block(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y) {
+  const size_t blocks = size_t(K / 256);
+  std::vector<int8_t> p(size_t(rows) * K), w(static_cast<size_t>(K));
+  std::vector<float> d(size_t(rows) * blocks), dw(blocks);
+  for (size_t i = 0; i < d.size(); ++i) round_q8_group(x + 256 * i, 256, &p[256 * i], d[i]);
+  for (int n = 0; n < N; ++n) {
+    for (size_t j = 0; j < blocks; ++j)
+      round_i8_block(W->dtype, static_cast<const uint8_t*>(W->data), size_t(n) * K + 256 * j, &w[256 * j], dw[j]);
+    for (int r = 0; r < rows; ++r) {
+      const int8_t* const pr = &p[size_t(r) * K];
+      double total = 0;
+      for (size_t j = 0; j < blocks; ++j) {
+        int32_t sum = 0;
+        for (size_t k = 256 * j; k < 256 * (j + 1); ++k) sum += int32_t(pr[k]) * w[k];
+        total += double(sum) * d[size_t(r) * blocks + j] * dw[j];
+      }
+      y[size_t(r) * N + n] = total;
+    }
+  }
+}
+
 // A low-rank adapter beside a linear (backend_abi.h flyx_lora): y += scale (x a^T) b^T, a [rank, K], b [N, rank];
 // u = scale (x a^T) first, then b's sums over u, each with linear()'s order.
 inline void linear_lora(const double* x, int rows, int K, const flyx_tensor_view* a, const flyx_tensor_view* b,

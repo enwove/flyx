@@ -7,6 +7,7 @@
 #include "tests/backends/cuda/op_test.cuh"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
+#include "backends/cuda/kernels/gemm_i8_block_tma.cuh"
 #include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "ops/attention/kv_nvfp4.h"
@@ -8223,8 +8224,8 @@ void test_hc_prefill_tma_mix() {
       Li_uncap.scratch = &i_sc_uncapped;
       Li_cap.scratch = &i_sc_capped;
       if (gemm_i8_row_tma_supported())
-        check_flag(gemm_blocks_i8_row_f32_takes(W, K, M, Lt) && gemm_blocks_i8_row_f32_takes(W, K, M, Li_uncap) &&
-                       gemm_blocks_i8_row_f32_takes(W, K, M, Li_cap),
+        check_flag(gemm_blocks_i8_rows(&W, 1, K, M, Lt) && gemm_blocks_i8_rows(&W, 1, K, M, Li_uncap) &&
+                       gemm_blocks_i8_rows(&W, 1, K, M, Li_cap),
                    "every scratch takes the per-row INT8 GEMM for N 2048, K 1024");
       for (const Launch* L : {&Li_cap, &Li_uncap}) {
         gemm_blocks(d_xf, K, W, K, d_yt, N, M, false, Lt);
@@ -8343,69 +8344,85 @@ void test_i8_row_q8w() {
                                       std::to_string(wrong) + " wrong)");
     for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_q), static_cast<void*>(d_s)}) CK(cudaFree(p));
   }
-  // rmsnorm_row_i8 and swiglu_row_i8: i8_row_quant_f32's bytes on rmsnorm's and swiglu's float32 rows, a zero row and
-  // one of other magnitudes among them.
-  const auto same_rows = [&](int M, int K, const float* f32, const int8_t* d_q, const float* d_s) {
-    int8_t* d_wq = dev<int8_t>(size_t(M) * K);
-    float* d_ws = dev<float>(size_t(M));
-    bool ok = i8_row_quant_f32(f32, M, K, d_wq, d_ws, 0);
+  // The int8 rows a pass's GEMM reads (I8Rows), a scale a row or one every 256 values: i8_quant's the host's float32
+  // steps; rmsnorm_i8's and swiglu_i8's i8_quant's bytes on rmsnorm's and swiglu's float32 rows.  A zero row and one of
+  // other magnitudes among them.
+  const auto scales_of = [](int K, bool blocks) { return blocks ? i8_block_scales(K) : 1; };
+  const auto codes_and_scales = [&](const I8Rows& a, int M, int K) {
     CK(cudaDeviceSynchronize());
-    std::vector<int8_t> q(size_t(M) * K), wq(q.size());
-    std::vector<float> s(M), ws(M);
-    CK(cuda_copy(q.data(), d_q, q.size(), cudaMemcpyDeviceToHost));
-    CK(cuda_copy(wq.data(), d_wq, wq.size(), cudaMemcpyDeviceToHost));
-    CK(cuda_copy(s.data(), d_s, s.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CK(cuda_copy(ws.data(), d_ws, ws.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    CK(cudaFree(d_wq));
-    CK(cudaFree(d_ws));
-    return ok && q == wq && std::memcmp(s.data(), ws.data(), s.size() * sizeof(float)) == 0;
+    std::pair v{std::vector<int8_t>(size_t(M) * K), std::vector<float>(size_t(M) * scales_of(K, a.blocks))};
+    CK(cuda_copy(v.first.data(), a.q, v.first.size(), cudaMemcpyDeviceToHost));
+    CK(cuda_copy(v.second.data(), a.scale, v.second.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    return v;
   };
-  for (const int K : {4, 68, 1024, 2052, 4096, 6144, 8192, 12288, 16384}) {
-    const int M = 37;
-    seed("i8_row_producers", M, K);
-    const std::string at = " K=" + std::to_string(K);
-    int8_t* d_q = dev<int8_t>(size_t(M) * K);
-    float* d_s = dev<float>(size_t(M));
-    float* d_f = dev<float>(size_t(M) * K);
-    const auto rows_of = [&](int ld) {
-      Vec v = randv(size_t(M) * ld);
-      std::fill(v.begin() + size_t(5) * ld, v.begin() + size_t(6) * ld, 0.0);
-      for (int k = 0; k < ld; ++k) v[size_t(9) * ld + k] *= double(1 << (k % 7));
-      return up(v);
-    };
-    if (K <= 8192) {
-      const int ldx = K + 8;
-      float* d_x = rows_of(ldx);
-      float* d_w = up(randv(size_t(K)));
-      for (const float offset : {0.f, 1.f}) {
-        const bool ran = rmsnorm_row_i8(d_x, ldx, d_w, offset, 1e-6f, M, K, d_q, d_s, TL);
-        rmsnorm(d_x, ldx, d_w, offset, 1e-6f, d_f, K, M, K, 0);
-        check_flag(ran && same_rows(M, K, d_f, d_q, d_s),
-                   "rmsnorm_row_i8" + at + " offset " + std::to_string(int(offset)) + " == rmsnorm, i8_row_quant_f32");
+  for (const int K : {4, 68, 1024, 2052, 2304, 4096, 6144, 6656, 8192, 12288, 16384, 19968})
+    for (const bool blocks : {false, true}) {
+      if (blocks && K % kI8Block) continue;
+      const int M = 37;
+      seed("i8_row_producers", M, K);
+      const std::string at = " K=" + std::to_string(K) + (blocks ? ", a scale every 256" : ", a scale a row");
+      const size_t scales = size_t(M) * scales_of(K, blocks);
+      const I8Rows got{dev<int8_t>(size_t(M) * K), dev<float>(scales), blocks};
+      const I8Rows want{dev<int8_t>(size_t(M) * K), dev<float>(scales), blocks};
+      float* d_f = dev<float>(size_t(M) * K);
+      const auto rows_of = [&](int ld) {
+        Vec v = randv(size_t(M) * ld);
+        std::fill(v.begin() + size_t(5) * ld, v.begin() + size_t(6) * ld, 0.0);
+        for (int k = 0; k < ld; ++k) v[size_t(9) * ld + k] *= double(1 << (k % 7));
+        return v;
+      };
+      const auto same_rows = [&] {
+        i8_quant(d_f, K, M, K, want, TL);
+        return codes_and_scales(got, M, K) == codes_and_scales(want, M, K);
+      };
+      {
+        const int ldx = K + 8;
+        const Vec x = rows_of(ldx);
+        float* d_x = up(x);
+        if (blocks) {
+          i8_quant(d_x, ldx, M, K, got, TL);
+          const auto [q, d] = codes_and_scales(got, M, K);
+          bool host = true;
+          int8_t p[kI8Block];
+          for (int m = 0; m < M; ++m)
+            for (int k = 0; k < K; k += kI8Block) {
+              float s = 0;
+              ops::round_q8_group(&x[size_t(m) * ldx + k], kI8Block, p, s);
+              host = host && s == d[size_t(m) * i8_block_scales(K) + k / kI8Block] &&
+                     std::equal(p, p + kI8Block, q.begin() + ptrdiff_t(m) * K + k);
+            }
+          check_flag(host, "i8_quant" + at + " == the host's float32 steps");
+        }
+        if (K <= 8192) {
+          float* d_w = up(randv(size_t(K)));
+          for (const float offset : {0.f, 1.f}) {
+            const bool ran = rmsnorm_i8(d_x, ldx, d_w, offset, 1e-6f, M, K, got, TL);
+            rmsnorm(d_x, ldx, d_w, offset, 1e-6f, d_f, K, M, K, 0);
+            check_flag(ran && same_rows(), "rmsnorm_i8" + at + " offset " + std::to_string(int(offset)) +
+                                               " == rmsnorm, i8_quant");
+          }
+          CK(cudaFree(d_w));
+        }
+        CK(cudaFree(d_x));
       }
-      CK(cudaFree(d_x));
-      CK(cudaFree(d_w));
+      const int ld = 2 * K + 4;
+      float* d_gu = up(rows_of(ld));
+      for (const int act : {FLYX_MOE_SWIGLU, FLYX_MOE_GELU_TANH}) {
+        const bool ran = swiglu_i8(d_gu, ld, K, M, act, got, TL);
+        swiglu(d_gu, ld, K, d_f, K, M, 0, act, false);
+        check_flag(ran && same_rows(), "swiglu_i8" + at + " act " + std::to_string(act) + " == swiglu, i8_quant");
+      }
+      for (void* p : std::initializer_list<void*>{got.q, got.scale, want.q, want.scale, d_f, d_gu}) CK(cudaFree(p));
     }
-    const int ld = 2 * K + 4;
-    float* d_gu = rows_of(ld);
-    for (const int act : {FLYX_MOE_SWIGLU, FLYX_MOE_GELU_TANH}) {
-      const bool ran = swiglu_row_i8(d_gu, ld, K, M, act, d_q, d_s, TL);
-      swiglu(d_gu, ld, K, d_f, K, M, 0, act, false);
-      check_flag(ran && same_rows(M, K, d_f, d_q, d_s),
-                 "swiglu_row_i8" + at + " act " + std::to_string(act) + " == swiglu, i8_row_quant_f32");
-    }
-    for (void* p : {static_cast<void*>(d_q), static_cast<void*>(d_s), static_cast<void*>(d_f),
-                    static_cast<void*>(d_gu)})
-      CK(cudaFree(p));
-  }
   {
     alignas(16) float a[8] = {};  // (refused before any launch: never read)
     int8_t q[8];
-    check_flag(!rmsnorm_row_i8(a, 8196, a, 0.f, 1e-6f, 1, 8196, q, a, TL) &&
-                   !rmsnorm_row_i8(a, 6, a, 0.f, 1e-6f, 1, 6, q, a, TL) &&
-                   !swiglu_row_i8(a, 32776, 16388, 1, FLYX_MOE_SWIGLU, q, a, TL) &&
-                   !swiglu_row_i8(a, 8, 4, 1, FLYX_MOE_RELU2, q, a, TL),
-               "rmsnorm_row_i8, swiglu_row_i8 refuse rows too long, no multiple of 4, and RELU2");
+    const I8Rows out{q, a, false};
+    check_flag(!rmsnorm_i8(a, 8196, a, 0.f, 1e-6f, 1, 8196, out, TL) &&
+                   !rmsnorm_i8(a, 6, a, 0.f, 1e-6f, 1, 6, out, TL) &&
+                   !swiglu_i8(a, 65544, 32772, 1, FLYX_MOE_SWIGLU, out, TL) &&
+                   !swiglu_i8(a, 8, 4, 1, FLYX_MOE_RELU2, out, TL),
+               "rmsnorm_i8, swiglu_i8 refuse rows too long, no multiple of 4, and RELU2");
   }
   const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
   const BlockLayout bl = blocks_layout(bt.dtype);

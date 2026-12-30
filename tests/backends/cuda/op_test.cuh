@@ -552,6 +552,7 @@ void test_swiglu_vec4();
 void test_blocks();
 void test_q8_0_pass();
 void test_blocks_decode_once();
+void test_i8_block();
 void test_blocks_decode_once_pdl();
 void test_blocks_decode_once_glu();
 void test_blocks_round_glu();

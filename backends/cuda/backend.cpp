@@ -1112,6 +1112,7 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       kernel_flag_opt("q8_tma", &KernelOptions::q8_tma),
       kernel_int_choice_opt("i8_row", &KernelOptions::i8_row, {"0", "1", "2"}),
+      kernel_flag_opt("i8_block", &KernelOptions::i8_block),
       {"warm",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!parse_whole_val(key, val, &o->kernels.warm, err)) return false;
