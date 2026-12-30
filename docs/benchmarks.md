@@ -374,10 +374,7 @@ needs 44.6 GiB for the routed experts alone.
 |---|---:|---:|---:|---:|---:|
 | RTX 5090 (32 GB) | 25.11 s, 228.38 tok/s | 13.00 s, 235.81 tok/s | 111.71 s, 104.43 tok/s | - | **12.32 s, 472.79 tok/s** |
 | RTX 4090 (24 GB) | 39.37 s, 112.54 tok/s | **24.75 s, 119.06 tok/s** | 189.77 s, 52.93 tok/s | - | - |
-| RTX 5080 (16 GB) | 49.28 s, 46.05 tok/s | - | - | - | 75.78 s, 20.98 tok/s |
-
-RTX 5080 results are unranked. Under the [host memory limit](../bench/prompts/256k.md), flyx aggressive could not reload the model and llama.cpp ran out of host memory.
-Basalt read experts from disk.
+| RTX 5080 (16 GB) | 47.93 s, 68.34 tok/s | 23.68 s, 72.62 tok/s | 289.77 s, 40.46 tok/s | - | **23.03 s, 154.27 tok/s** |
 
 <details>
 <summary>flyx, llama.cpp and Basalt server commands</summary>
