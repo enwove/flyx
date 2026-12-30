@@ -2594,9 +2594,9 @@ struct ResState {
   bool pending_hc_scatter = false;
   int pending_hc_streams = 0, pending_hc_hidden = 0;
   float* pending_hc_wide_copy = nullptr;
-  // A mixer's HC WRITE of x into the streams, left by hc_layer for its layer's FFN READ right after it in the
-  // same step (a round's next node), which runs both in one launch (hc_write_read).  Any other node first writes it
-  // (flush_pending_hc_write: hc_write).
+  // A static HC WRITE of x left for the following READ (hc_write_read). Within a step its vectors
+  // belong to the layer. Across layer-major steps carry_hc_write saves them with the sub-pass.
+  // Any other node first writes it (flush_pending_hc_write).
   struct PendingHcWrite {
     const float* w = nullptr;  // [streams]
     const float* r = nullptr;  // [streams]: the retention's diagonal
