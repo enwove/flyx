@@ -914,12 +914,9 @@ struct BatchDFlash : DFlashLayerScratch {
 // rows and more): its anchor and the anchor's embedding (the target's hidden width); the draft steps' state: its last
 // token, its Markov state and vector (the Markov rank), its joint row (2 rank + 2 hidden) and that row's projection
 // (3 rank), the Markov head's candidate scores (kDraftCandCap) and the Markov embedding's row (rank).
-struct BatchDSpark {
-  float *x = nullptr, *h = nullptr, *proj = nullptr, *act = nullptr, *q = nullptr, *hn = nullptr, *part = nullptr;
-  int ld_proj = 0, ld_act = 0;
-  int *tok = nullptr, *prev = nullptr;
-  float *emb = nullptr, *state = nullptr, *joint = nullptr, *jout = nullptr, *markov = nullptr, *bias = nullptr,
-        *w1 = nullptr;
+struct BatchDSpark : DSparkRows {
+  float *part = nullptr, *emb = nullptr, *w1 = nullptr;
+  int* tok = nullptr;
 };
 
 struct SharedStack;  // regions/layers.h

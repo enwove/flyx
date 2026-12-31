@@ -170,14 +170,55 @@ struct DSpineRows {
   float* tg = nullptr;      // those through the last write [(n - 1) c][rank]
   float* base = nullptr;    // each candidate's score from its row alone [(n - 1) c]
   int* pick = nullptr;      // each sender's best candidate of the row after it [senders]
+
+  template <class AllocFloats, class AllocInts>
+  void alloc(const DFlashBlock& b, AllocFloats&& alloc_floats, AllocInts&& alloc_ints) {
+    const DSpineBridge& br = b.dspine;
+    const size_t n = size_t(b.block), c = size_t(b.sel_topk), DH = size_t(b.hidden);
+    const size_t code = size_t(br.code), rank = size_t(br.rank);
+    const size_t cands = (n - 1) * c, senders = 1 + (n - 2) * c;
+    codes = alloc_floats(std::max(n, senders) * code);
+    gates = alloc_floats(std::max(n * 3 * rank, senders * 2 * rank));
+    msg = alloc_floats(n * rank);
+    rms = alloc_floats(n);
+    before = alloc_floats(n * DH);
+    g = alloc_floats(n * rank);
+    heads = alloc_floats(cands * DH);
+    tg = alloc_floats(cands * rank);
+    base = alloc_floats(cands);
+    pick = alloc_ints(senders);
+  }
 };
 
-// DSpark's block pass and its Markov head (regions/drafters.cpp dspark_draft); null without a DSpark drafter.
+// DSpark's block pass and its Markov head (regions/drafters.cpp dspark_draft), a sequence's or a batch's (BatchDSpark);
+// null without a DSpark drafter.
 struct DSparkRows {
   float *x = nullptr, *h = nullptr, *proj = nullptr, *act = nullptr, *q = nullptr;
   float *hn = nullptr, *state = nullptr, *joint = nullptr, *jout = nullptr, *markov = nullptr, *bias = nullptr;
   int* prev = nullptr;
   int ld_proj = 0, ld_act = 0;
+
+  // `rows` rows of block b's layers and, for `seqs` sequences, a row of the Markov head and its bias of `cands`
+  // candidates.
+  template <class AllocFloats, class AllocInts>
+  void alloc(const DSparkBlock& b, size_t rows, size_t seqs, size_t cands, AllocFloats&& alloc_floats,
+             AllocInts&& alloc_ints) {
+    const size_t DH = size_t(b.hidden), rank = size_t(b.markov_rank);
+    ld_proj = std::max((b.nh + 2 * b.nkv) * b.hd, 2 * b.inter);
+    ld_act = std::max(b.nh * b.hd, b.inter);
+    x = alloc_floats(rows * DH);
+    h = alloc_floats(rows * DH);
+    proj = alloc_floats(rows * size_t(ld_proj));
+    act = alloc_floats(rows * size_t(ld_act));
+    q = alloc_floats(rows * size_t(b.nh) * size_t(b.hd));
+    hn = alloc_floats(rows * DH);
+    state = alloc_floats(seqs * rank);
+    joint = alloc_floats(seqs * (2 * rank + 2 * DH));
+    jout = alloc_floats(seqs * 3 * rank);
+    markov = alloc_floats(seqs * rank);
+    bias = alloc_floats(seqs * cands);
+    prev = alloc_ints(seqs);
+  }
 };
 
 struct BlockDrafterScratch {
