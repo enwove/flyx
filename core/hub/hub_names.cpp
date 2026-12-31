@@ -133,12 +133,6 @@ bool is_commit(const std::string& s) { return s.size() == 40 && hex_id(s); }
 
 std::string base_name(const std::string& path) { return path.substr(path.rfind('/') + 1); }
 
-std::string format_gb(uint64_t n) {
-  char s[32];
-  std::snprintf(s, sizeof s, "%.1f GB", double(n) / 1e9);
-  return s;
-}
-
 }  // namespace detail
 
 namespace {
@@ -418,13 +412,7 @@ std::string no_tier_why(const Names& names, const std::string& path) {
 // The tiers of r (flyx_tiers' order), given its names.
 std::vector<FlyxTier> tiers_of(const Repo& r, const Names& names) {
   std::vector<FlyxTier> out;
-  if (!gguf_choices(r).empty()) return out;  // select() reads the GGUFs, not these
-  bool config = false, safetensors = false;  // nor these beside a drafter's or a transformers checkpoint's files
-  for (const RepoFile& f : r.files) {
-    config = config || f.path == "config.json";
-    safetensors = safetensors || (f.path.find('/') == std::string::npos && f.path.ends_with(".safetensors"));
-  }
-  if (config && safetensors) return out;
+  if (!gguf_choices(r).empty() || holds_checkpoint(r)) return out;  // select() reads those, not these
   std::map<std::string, int> carried;
   for (const RepoFile& f : r.files)
     if (ascii_iequals_suffix(f.path, ".flyx") && no_tier_why(names, f.path).empty())
@@ -451,7 +439,7 @@ std::string listing_of(const Repo& r, const std::string& rev, const Names& names
   for (const RepoFile& f : r.files) {
     if (!ascii_iequals_suffix(f.path, ".flyx")) continue;
     const auto t = selector.find(f.path);
-    s += "\n  " + (t != selector.end() ? r.id + ":" + t->second + rev : f.path) + "  (" + detail::format_gb(f.size) +
+    s += "\n  " + (t != selector.end() ? r.id + ":" + t->second + rev : f.path) + "  (" + format_gb(f.size) +
          (t != selector.end() ? ")" : "; no name loads it: " + no_tier_why(names, f.path) + ")");
   }
   return s;
@@ -469,7 +457,7 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
     for (const GgufChoice& c : choices) {
       std::string note;
       if (c.split) note = c.complete ? ", " + std::to_string(c.parts.size()) + " parts" : ", split: incomplete";
-      s += "\n  " + r.id + ":" + c.quant + rev + "  (" + detail::format_gb(c.total_size) + note + ")";
+      s += "\n  " + r.id + ":" + c.quant + rev + "  (" + format_gb(c.total_size) + note + ")";
     }
     return s;
   };
@@ -529,23 +517,20 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
   if (choices.size() > 1)
     return *err = r.id + " holds several models: name one (" + r.id + ":QUANT" + rev + "):" + listing(), false;
   // No GGUF: a drafter's config and safetensors, or a .flyx file.
-  bool safetensors = false;
   const RepoFile* config = nullptr;
   std::vector<const RepoFile*> flyx;
   for (const RepoFile& f : r.files) {
     if (f.path == "config.json") config = &f;
     if (f.path.find('/') == std::string::npos &&
-        (f.path.ends_with(".safetensors") || f.path.ends_with(".safetensors.index.json"))) {
+        (f.path.ends_with(".safetensors") || f.path.ends_with(".safetensors.index.json")))
       files->push_back(f);
-      safetensors = safetensors || f.path.ends_with(".safetensors");
-    }
     if (ascii_iequals_suffix(f.path, ".flyx")) flyx.push_back(&f);
   }
-  if (safetensors && config && is_drafter(r)) {
+  if (holds_checkpoint(r) && is_drafter(r)) {
     files->insert(files->begin(), *config);
     return true;
   }
-  if (safetensors && config)
+  if (holds_checkpoint(r))
     return *err = r.id + " is a transformers checkpoint (" +
                   (r.architectures.empty() ? std::string("its config names no architecture") : r.architectures[0]) +
                   "): flyx reads GGUF files (a GGUF repository of it, org/name-GGUF:QUANT) and block drafters "
@@ -645,6 +630,19 @@ std::string flyx_listing(const Repo& r, const std::string& rev) {
 }
 
 bool is_drafter(const Repo& r) { return !drafter_kind(r).empty(); }
+
+bool holds_checkpoint(const Repo& r) {
+  const auto has = [&](auto is) { return std::any_of(r.files.begin(), r.files.end(), is); };
+  return has([](const RepoFile& f) { return f.path == "config.json"; }) && has([](const RepoFile& f) {
+           return f.path.find('/') == std::string::npos && f.path.ends_with(".safetensors");
+         });
+}
+
+std::string format_gb(uint64_t n) {
+  char s[32];
+  std::snprintf(s, sizeof s, "%.1f GB", double(n) / 1e9);
+  return s;
+}
 
 std::string drafter_kind(const Repo& r) { return drafter_kind_of(r.architectures); }
 

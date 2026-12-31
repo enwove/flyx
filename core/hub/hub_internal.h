@@ -30,7 +30,6 @@ std::string url_decode(const std::string& s);
 bool hex_id(const std::string& s);
 bool is_commit(const std::string& s);
 std::string base_name(const std::string& path);
-std::string format_gb(uint64_t n);
 
 std::string hf_home();
 std::vector<std::string> auth_headers(const ResolvedSetting& ep);

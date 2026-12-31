@@ -168,6 +168,9 @@ std::string base_relation(const std::string& repo);
 // Tencent's DSpine, EAGLE-4, or Google's Gemma 4 assistant, an MTP drafter), not a transformers model; and which, as
 // --drafter names it ("dflash2", "dflash", "dspark", "dspine", "eagle4", "mtp").
 bool is_drafter(const Repo& r);
+// Whether r holds a config.json with safetensors at its top, a drafter's or a transformers checkpoint's, which select()
+// reads before any .flyx file.
+bool holds_checkpoint(const Repo& r);
 std::string drafter_kind(const Repo& r);
 // The files `name` asks for: the GGUF of its quant (or the repository's only one), else a block drafter's
 // config.json and safetensors, else the repository's only .flyx file.
@@ -230,6 +233,8 @@ std::string gguf_metadata(const Repo& r, const RepoFile& f, const PathAllowFn& a
 // file of more than `max` bytes, one neither has, or one fetch refuses.
 bool read_text(const Repo& r, const RepoFile& f, uint64_t max, std::string* text, std::string* err,
                const PathAllowFn& allow_path = {});
+// A size as messages say it: "1.5 GB".
+std::string format_gb(uint64_t n);
 // Where r.commit's files are (or will be): <cache>/models--org--name/snapshots/<commit>.
 std::string snapshot_dir(const Repo& r);
 
