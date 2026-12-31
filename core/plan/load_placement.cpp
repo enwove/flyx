@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
+#include <tuple>
 #include <utility>
 
 namespace flyx::plan {
@@ -297,6 +299,320 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& inde
   return true;
 }
 
+// The order the weights the decode layout keeps are placed in: the drafters', the head's, the dense ones and the
+// tables before the experts, so where the device's memory is tight the coldest experts are left out.
+constexpr int kByHeat = 4;
+int decode_rank(ObjectKind kind) {
+  switch (kind) {
+    case ObjectKind::drafter_weights: return 0;
+    case ObjectKind::head_weights: return 1;
+    case ObjectKind::dense_weights: return 2;
+    case ObjectKind::embed_weights: return 3;
+    default: return kByHeat;
+  }
+}
+
+bool is_weight(const ResourceObject& o) { return is_weight_object_kind(o.kind) && o.bytes > 0; }
+
+// A load's placement, settled step by step (plan_load_placement).  A step returns false with out_.error set.
+class LoadPlacer {
+ public:
+  LoadPlacer(const LoadPlacementInput& input, const UnifiedPlan* decode)
+      : in_(settled(input)),
+        m_(in_.manifest),
+        index_(m_),
+        decode_(decode && decode->ok && decode->phase == 1 ? decode : nullptr) {
+    out_.pinned = in_.pinned;
+    out_.plan = floor_plan(m_);
+    out_.plan.host_pageable.assign(m_.objects.size(), 0);
+    out_.plan.ownership.assign(m_.objects.size(), OwnershipPolicy::keep_host_for_streaming);
+    out_.plan.moves_off_device_in_other_phase.assign(m_.objects.size(), 0);
+  }
+
+  LoadPlacement place() && {
+    if (in_.hand) {
+      place_by_hand(*in_.hand);
+    } else {
+      const ExpertOrder order(in_);
+      place_state();
+      if (decode_) seat_decode_weights(order);
+      if (lay_out_pool(order) && place_host_copies(order) && walked() && within_budgets()) name_weights();
+    }
+    return std::move(out_);
+  }
+
+ private:
+  static LoadPlacementInput settled(LoadPlacementInput in) {
+    in.budgets.pinned_bytes = pinned_budget_limit(in.budgets.pinned_bytes, in.explicit_pinned_mb);
+    in.options.pack_resident_weights_in_pool = true;
+    if (in.options.stream_arena_kind_mask == 0) in.options.stream_arena_kind_mask = ~0u;
+    if (!in.options.vmm && in.options.held_granule_bytes == 0) in.options.held_granule_bytes = 2ull << 20;
+    return in;
+  }
+
+  bool fail(std::string why) {
+    out_.error = std::move(why);
+    return false;
+  }
+  bool resident(const ResourceObject& o) const { return out_.plan.keep[size_t(o.id)] == Keep::resident; }
+  void walk_plan() { out_.walk = walk(index_, out_.plan, in_.options); }
+  bool walked() {
+    return out_.walk.valid ||
+           fail("load resource walk failed: " + std::string(out_.walk.error ? out_.walk.error : "invalid walk"));
+  }
+
+  // A hand-written plan (--resource-plan) taken word for word, by stable key.
+  void place_by_hand(const HandLoadPlacement& hand) {
+    out_.plan.pull_ahead = hand.pull_ahead;
+    out_.plan.stage_ahead = hand.stage_ahead;
+    for (const auto& o : m_.objects) {
+      const size_t id = size_t(o.id);
+      const uint64_t key = unscoped_object_key_of(o);
+      if (auto it = hand.pageable.find(key); it != hand.pageable.end()) out_.plan.host_pageable[id] = it->second;
+      if (in_.decode_off_gpu.count(key)) out_.plan.moves_off_device_in_other_phase[id] = 1;
+      if (!is_weight_object_kind(o.kind) || !hand.resident.count(key)) continue;
+      out_.plan.keep[id] = Keep::resident;
+      if (o.kind == ObjectKind::expert_group) out_.plan.ownership[id] = OwnershipPolicy::single_copy;
+    }
+    if (!hand.pageable.empty()) apply_pinned_object_keys(m_, in_.pinned, &out_.plan);
+    walk_plan();
+    if (!walked()) return;
+    out_.pool_layout = build_pool_layout(m_, pool_request());
+    for (const auto& o : m_.objects) {
+      if (!is_weight_object_kind(o.kind)) continue;
+      const uint64_t key = unscoped_object_key_of(o);
+      if (out_.plan.host_pageable[size_t(o.id)]) out_.pageable.insert(key);
+      if (!resident(o)) continue;
+      ++out_.direct_weights;
+      if (out_.plan.ownership[size_t(o.id)] != OwnershipPolicy::single_copy) continue;
+      out_.single_copy_keys.insert(key);
+      if (o.kind != ObjectKind::expert_group) continue;
+      out_.single_copy_experts = true;
+      out_.pageable.insert(key);
+    }
+  }
+
+  // K/V and recurrent state where the solved decode layout has them.
+  void place_state() {
+    for (const auto& o : m_.objects) {
+      const size_t id = size_t(o.id);
+      if (o.kind == ObjectKind::recurrent_state || always_resident(o.kind, o.owner.kind)) {
+        out_.plan.keep[id] = Keep::resident;
+      } else if (o.kind == ObjectKind::kv_exact) {
+        if (in_.full_device_kv && (!decode_ || decode_->resident_keys.count(unscoped_object_key_of(o)) != 0))
+          out_.plan.keep[id] = Keep::resident;
+        else
+          out_.plan.host_pageable[id] = 1;
+      }
+    }
+  }
+
+  // An object's bytes as packed, where a pack said more than the manifest.
+  uint64_t packed_bytes(const ResourceObject& o) const {
+    const auto it = in_.capacity.find(unscoped_object_key_of(o));
+    return it != in_.capacity.end() ? std::max(o.bytes, it->second) : o.bytes;
+  }
+
+  // The device's room for weights beside what the plan so far holds there.
+  uint64_t weight_room() const {
+    if (in_.budgets.device_bytes == 0) return UINT64_MAX;
+    ResourceManifest reservation;
+    reservation.objects = m_.objects;
+    WalkPlan plan = out_.plan;
+    for (auto& o : reservation.objects) {
+      o.bytes = packed_bytes(o);
+      // Phase-2 maps no KV pages (KV commits sparsely per token, already budgeted by the decode plan at load_home_ctx);
+      // do not subtract full max_ctx KV capacity from phase-2 weight pool room.
+      if (o.kind == ObjectKind::kv_exact) plan.keep[size_t(o.id)] = Keep::lent;
+    }
+    const WalkResult held = walk(reservation, plan, in_.options);
+    return held.valid && in_.budgets.device_bytes > held.held_peak_bytes
+               ? in_.budgets.device_bytes - held.held_peak_bytes
+               : 0;
+  }
+
+  // The weights the solved decode layout keeps on the device, of every class that moves, as many as its room holds.
+  void seat_decode_weights(const ExpertOrder& order) {
+    std::vector<int> candidates;
+    for (const auto& o : m_.objects)
+      if (is_weight(o) && decode_->resident_keys.count(unscoped_object_key_of(o))) candidates.push_back(o.id);
+    std::sort(candidates.begin(), candidates.end(), [&](int a, int b) {
+      const ResourceObject &x = m_.objects[size_t(a)], &y = m_.objects[size_t(b)];
+      const int rx = decode_rank(x.kind), ry = decode_rank(y.kind);
+      if (rx != ry) return rx < ry;
+      if (rx == kByHeat) return order.hotter(a, b);
+      return std::tie(x.owner.index, a) < std::tie(y.owner.index, b);
+    });
+    const uint64_t granule = in_.options.vmm ? in_.options.vmm->granule_bytes : in_.options.held_granule_bytes;
+    const uint64_t room = weight_room();
+    uint64_t pool = 0;
+    for (int id : candidates) {
+      const uint64_t with = pool + ((packed_bytes(m_.objects[size_t(id)]) + 255) & ~uint64_t(255));
+      if ((granule > 1 ? ceil_granules(with, granule) * granule : with) > room) continue;
+      pool = with;
+      out_.plan.keep[size_t(id)] = Keep::resident;
+      out_.plan.ownership[size_t(id)] = OwnershipPolicy::single_copy;
+    }
+  }
+
+  // The pool's layout asked for the resident objects, state at fixed addresses.
+  PoolLayoutRequest pool_request() const {
+    PoolLayoutRequest request;
+    request.fixed_va.assign(m_.objects.size(), 0);
+    for (const auto& o : m_.objects) {
+      if (!resident(o) || !o.bytes) continue;
+      request.objects.push_back(o.id);
+      if (!is_weight_object_kind(o.kind)) request.fixed_va[size_t(o.id)] = 1;
+    }
+    return request;
+  }
+
+  // The resident objects in the pool, layers in reverse (drafter < head < L_{N-1}..L_0 < embed).
+  bool lay_out_pool(const ExpertOrder& order) {
+    PoolLayoutRequest request = pool_request();
+    if (in_.heat.has_any_signal()) {
+      request.heat.assign(m_.objects.size(), 0.0);
+      for (int id : request.objects)
+        if (m_.objects[size_t(id)].kind == ObjectKind::expert_group) request.heat[size_t(id)] = order.density_of(id);
+    }
+    out_.pool_layout = build_pool_layout(m_, request);
+    return out_.pool_layout.valid || fail("load pool layout failed: " + out_.pool_layout.error);
+  }
+
+  // The weights' host copies: pageable where nothing may be pinned, a pinned one of every weight where the host holds
+  // them all, else of a prefix of the pool's.
+  bool place_host_copies(const ExpertOrder& order) {
+    if (in_.explicit_pinned_mb == 0) {
+      tag_dual_copy(out_.pool_layout, 0);
+      for (const auto& o : m_.objects) {
+        if (!is_weight(o) || resident(o)) continue;
+        out_.plan.host_pageable[size_t(o.id)] = 1;
+        out_.pinned.erase(unscoped_object_key_of(o));
+        ++out_.spilled;
+      }
+      walk_plan();
+      return true;
+    }
+    const HostStateNeed other = other_phase_state(in_, decode_);
+    return mirror_every_weight(in_, index_, other, out_) || mirror_prefix(order, other);
+  }
+
+  // The host memory for pinned copies of weights on the device: what the weights off it, and the ring a prompt pass
+  // stages pageable weights through, leave of each budget.
+  uint64_t mirror_room(uint64_t need) const {
+    const auto less = [](uint64_t a, uint64_t b) { return a > b ? a - b : 0; };
+    for (const auto& o : m_.objects)
+      if (is_weight(o) && !resident(o)) need += std::min(o.bytes, UINT64_MAX - need);
+    uint64_t room = in_.dual_copy_cap_bytes > 0 ? in_.dual_copy_cap_bytes : UINT64_MAX;
+    if (const PinnedCap pinned = in_.budgets.pinned_cap(); pinned.capped())
+      room = std::min(room, pinned.less(need).bytes());
+    if (in_.budgets.ram_bytes > 0) room = std::min(room, less(in_.budgets.ram_bytes, need));
+    return room;
+  }
+
+  // Pinned copies of the pool's first weights, as many as the host holds beside each phase's own need.
+  bool mirror_prefix(const ExpertOrder& order, const HostStateNeed& other) {
+    const HostHeadroom ring = manifest_host_headroom(in_);
+    tag_dual_copy(out_.pool_layout, mirror_room(ring.effective()));
+    std::vector<int> mirrored;
+    for (const PoolSlotLayout& s : out_.pool_layout.slots)
+      if (s.dual_copy) mirrored.push_back(s.object_id);
+    out_.plan = mirroring(mirrored, mirrored.size());
+    walk_plan();
+    const PinnedCap pinned = in_.budgets.pinned_cap();
+    const uint64_t by_layer =
+        pinned.capped() && ring.lbl_pinned > 0 && ring.lbl_pinned < pinned.bytes() ? ring.lbl_pinned : 0;
+    const size_t kept = cut_mirrors(mirrored, other, by_layer);
+    // With no mirrors left, charge the load's own peak. The later passes can shrink their context after
+    // publication, so their tentative K/V capacity must not veto a load that fits.
+    return kept > 0 || !out_.walk.valid || host_fits(in_, out_.plan, out_.walk, {}, by_layer) ||
+           spill_host_only_weights(in_, index_, order, by_layer, out_) ||
+           fail("initial load placement exceeds pinned host or private RAM budget after rounding weight copies");
+  }
+
+  // The plan with a pinned copy beside the first `keep` of the weights `mirrored`, the others on the device alone.
+  WalkPlan mirroring(const std::vector<int>& mirrored, size_t keep) const {
+    WalkPlan plan = out_.plan;
+    for (size_t i = 0; i < mirrored.size(); ++i) {
+      const size_t id = size_t(mirrored[i]);
+      plan.ownership[id] = i < keep ? OwnershipPolicy::keep_host_for_streaming : OwnershipPolicy::single_copy;
+      plan.moves_off_device_in_other_phase[id] = i < keep ? 1 : 0;
+      plan.host_pageable[id] = 0;
+    }
+    return plan;
+  }
+
+  // Of the copies out_ has, the longest prefix whose exact walk the host holds; returns its count.
+  size_t cut_mirrors(const std::vector<int>& mirrored, const HostStateNeed& other, uint64_t by_layer) {
+    const auto fits = [&](const WalkPlan& plan, const WalkResult& result) {
+      // The ring can be smaller than the reserve. A prefix reaching the final slot still needs the full reserve.
+      const auto& slots = out_.pool_layout.slots;
+      const bool all = !slots.empty() && plan.ownership[size_t(slots.back().object_id)] ==
+                                             OwnershipPolicy::keep_host_for_streaming;
+      return host_fits(in_, plan, result, other, by_layer, all ? in_.mirror_pinned_reserve : 0);
+    };
+    if (mirrored.empty() || fits(out_.plan, out_.walk)) return mirrored.size();
+    size_t lo = 0, hi = mirrored.size();
+    std::optional<std::pair<WalkPlan, WalkResult>> best;
+    while (lo < hi) {
+      const size_t mid = lo + (hi - lo + 1) / 2;
+      WalkPlan plan = mirroring(mirrored, mid);
+      WalkResult result = walk(index_, plan, in_.options);
+      if (fits(plan, result)) {
+        lo = mid;
+        best.emplace(std::move(plan), std::move(result));
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best) {
+      std::tie(out_.plan, out_.walk) = std::move(*best);
+    } else {
+      out_.plan = mirroring(mirrored, 0);
+      walk_plan();
+    }
+    const auto& slots = out_.pool_layout.slots;
+    tag_dual_copy(out_.pool_layout, lo ? slots[lo - 1].offset + slots[lo - 1].bytes : 0);
+    return lo;
+  }
+
+  bool within_budgets() {
+    PrefillBudgets host = in_.budgets;
+    host.device_bytes = 0;
+    std::string why;
+    return check_hand_plan_fit(out_.walk, m_, host, &why) || fail("initial load placement exceeds budgets: " + why);
+  }
+
+  // The weights by where they are, for the caller.
+  void name_weights() {
+    for (const auto& o : m_.objects) {
+      if (!is_weight(o)) continue;
+      const uint64_t key = unscoped_object_key_of(o);
+      if (!resident(o)) {
+        if (out_.plan.host_pageable[size_t(o.id)]) out_.pageable.insert(key);
+        continue;
+      }
+      ++out_.direct_weights;
+      if (out_.plan.ownership[size_t(o.id)] != OwnershipPolicy::single_copy) {
+        ++out_.dual_copy_weights;
+        out_.dual_copy_keys.insert(key);
+        continue;
+      }
+      out_.single_copy_keys.insert(key);
+      // Direct-to-GPU single-copy weights have no host mirror; if a wide prefill pass ever retires any of them,
+      // seed pageable as their spill home so they never trigger WDDM pinned allocation storms or blow the pinned cap.
+      out_.pageable.insert(key);
+      out_.single_copy_experts |= o.kind == ObjectKind::expert_group;
+    }
+  }
+
+  const LoadPlacementInput in_;
+  const ResourceManifest& m_;
+  const WalkIndex index_;
+  const UnifiedPlan* const decode_;  // the solved decode layout; null: none
+  LoadPlacement out_;
+};
+
 }  // namespace
 
 uint64_t quoted_load_pinned_bytes(const UnifiedPlan& layout) {
@@ -321,313 +637,7 @@ HandLoadPlacement hand_load_placement(const ResourceManifest& manifest, const Wa
 }
 
 LoadPlacement plan_load_placement(const LoadPlacementInput& input, const UnifiedPlan* decode_plan) {
-  auto in = input;
-  in.budgets.pinned_bytes = pinned_budget_limit(in.budgets.pinned_bytes, in.explicit_pinned_mb);
-  const auto& m = in.manifest;
-  const WalkIndex index(m);
-  const size_t N = m.objects.size();
-
-  LoadPlacement out;
-  out.pinned = in.pinned;
-  out.plan = floor_plan(m);
-  out.plan.host_pageable.assign(N, 0);
-  out.plan.ownership.assign(N, OwnershipPolicy::keep_host_for_streaming);
-  out.plan.moves_off_device_in_other_phase.assign(N, 0);
-
-  WalkOptions& walk_opts = in.options;
-  walk_opts.pack_resident_weights_in_pool = true;
-  if (walk_opts.stream_arena_kind_mask == 0) walk_opts.stream_arena_kind_mask = ~0u;
-  if (!walk_opts.vmm && walk_opts.held_granule_bytes == 0) walk_opts.held_granule_bytes = 2ull << 20;
-
-  // Hand-written plan file (--resource-plan): project verbatim by stable key.
-  if (in.hand) {
-    const auto& hand = *in.hand;
-    out.plan.pull_ahead = hand.pull_ahead;
-    out.plan.stage_ahead = hand.stage_ahead;
-    for (const auto& o : m.objects) {
-      const size_t id = size_t(o.id);
-      const uint64_t k = unscoped_object_key_of(o);
-      if (auto it = hand.pageable.find(k); it != hand.pageable.end()) out.plan.host_pageable[id] = it->second;
-      if (in.decode_off_gpu.count(k)) out.plan.moves_off_device_in_other_phase[id] = 1;
-      if (is_weight_object_kind(o.kind) && hand.resident.count(k)) {
-        out.plan.keep[id] = Keep::resident;
-        if (o.kind == ObjectKind::expert_group) out.plan.ownership[id] = OwnershipPolicy::single_copy;
-      }
-    }
-    if (!hand.pageable.empty()) apply_pinned_object_keys(m, in.pinned, &out.plan);
-    out.walk = walk(index, out.plan, walk_opts);
-    if (!out.walk.valid) {
-      out.error = "load resource walk failed: " + std::string(out.walk.error ? out.walk.error : "invalid walk");
-      return out;
-    }
-    PoolLayoutRequest hreq;
-    hreq.fixed_va.assign(N, 0);
-    for (const auto& o : m.objects) {
-      const size_t id = size_t(o.id);
-      if (out.plan.keep[id] == Keep::resident && o.bytes > 0) {
-        hreq.objects.push_back(o.id);
-        if (!is_weight_object_kind(o.kind)) hreq.fixed_va[id] = 1;
-      }
-    }
-    out.pool_layout = build_pool_layout(m, hreq);
-    for (const auto& o : m.objects) {
-      const size_t id = size_t(o.id);
-      const uint64_t k = unscoped_object_key_of(o);
-      if (is_weight_object_kind(o.kind) && out.plan.host_pageable[id]) out.pageable.insert(k);
-      if (is_weight_object_kind(o.kind) && out.plan.keep[id] == Keep::resident) {
-        ++out.direct_weights;
-        if (out.plan.ownership[id] == OwnershipPolicy::single_copy) {
-          out.single_copy_keys.insert(k);
-          if (o.kind == ObjectKind::expert_group) {
-            out.single_copy_experts = true;
-            out.pageable.insert(k);
-          }
-        }
-      }
-    }
-    return out;
-  }
-
-  const ExpertOrder order(in);
-  const bool have_decode = decode_plan && decode_plan->ok && decode_plan->phase == 1;
-
-  // 1. Place KV & recurrent state directly from the solved decode layout (no device_total/4 rule).
-  for (const auto& o : m.objects) {
-    const size_t id = size_t(o.id);
-    const uint64_t k = unscoped_object_key_of(o);
-    if (o.kind == ObjectKind::recurrent_state || always_resident(o.kind, o.owner.kind)) {
-      out.plan.keep[id] = Keep::resident;
-    } else if (o.kind == ObjectKind::kv_exact) {
-      if (in.full_device_kv && (!have_decode || decode_plan->resident_keys.count(k) != 0)) {
-        out.plan.keep[id] = Keep::resident;
-      } else {
-        out.plan.host_pageable[id] = 1;
-      }
-    }
-  }
-
-  // 2. Collect GPU-resident weights from the solved steady decode layout (all movable classes: drafter, head, dense,
-  //    embed, expert_group — zero device_bytes/4 fixed-VA locking) ordered monotonically from offset 0 upwards.
-  if (have_decode) {
-    const uint64_t gran = walk_opts.vmm ? walk_opts.vmm->granule_bytes : walk_opts.held_granule_bytes;
-    ResourceManifest reservation;
-    reservation.objects = m.objects;
-    WalkPlan base_plan = out.plan;
-    for (auto& o : reservation.objects) {
-      if (const auto it = in.capacity.find(unscoped_object_key_of(o)); it != in.capacity.end())
-        o.bytes = std::max(o.bytes, it->second);
-      // Phase-2 maps no KV pages (KV commits sparsely per token, already budgeted by decode_plan at load_home_ctx);
-      // do not subtract full max_ctx KV capacity from phase-2 weight pool room.
-      if (o.kind == ObjectKind::kv_exact) base_plan.keep[size_t(o.id)] = Keep::lent;
-    }
-    const auto base_wr = walk(reservation, base_plan, walk_opts);
-    const uint64_t dev_room =
-        (in.budgets.device_bytes > 0 && base_wr.valid && in.budgets.device_bytes > base_wr.held_peak_bytes)
-            ? (in.budgets.device_bytes - base_wr.held_peak_bytes)
-            : (in.budgets.device_bytes == 0 ? UINT64_MAX : 0);
-
-    std::vector<int> candidates;
-    for (const auto& o : m.objects) {
-      if (!is_weight_object_kind(o.kind) || !o.bytes) continue;
-      if (decode_plan->resident_keys.count(unscoped_object_key_of(o)) == 0) continue;
-      candidates.push_back(o.id);
-    }
-    // Keep highest decode-priority weights first (drafter/head/dense before MoE experts, hottest experts first) so any
-    // tight VRAM fit trims only the coldest MoE experts instead of dropping offset-0 drafter/head weights.
-    auto decode_rank = [](ObjectKind k) -> int {
-      if (k == ObjectKind::drafter_weights) return 0;
-      if (k == ObjectKind::head_weights) return 1;
-      if (k == ObjectKind::dense_weights) return 2;
-      if (k == ObjectKind::embed_weights) return 3;
-      return 4;
-    };
-    std::sort(candidates.begin(), candidates.end(), [&](int a, int b) {
-      const auto& x = m.objects[size_t(a)];
-      const auto& y = m.objects[size_t(b)];
-      const int rx = decode_rank(x.kind), ry = decode_rank(y.kind);
-      if (rx != ry) return rx < ry;
-      if (rx == 4) return order.hotter(a, b);
-      if (x.owner.index != y.owner.index) return x.owner.index < y.owner.index;
-      return a < b;
-    });
-    uint64_t pool_bytes = 0;
-    for (int id : candidates) {
-      const auto& o = m.objects[size_t(id)];
-      const auto cap = in.capacity.find(unscoped_object_key_of(o));
-      const uint64_t obj_bytes = cap != in.capacity.end() ? std::max(o.bytes, cap->second) : o.bytes;
-      const uint64_t aligned = (obj_bytes + 255ull) & ~255ull;
-      const uint64_t next_pool = pool_bytes + aligned;
-      const uint64_t next_held = gran > 1 ? (((next_pool + gran - 1) / gran) * gran) : next_pool;
-      if (next_held > dev_room) continue;
-      pool_bytes = next_pool;
-      out.plan.keep[size_t(id)] = Keep::resident;
-      out.plan.ownership[size_t(id)] = OwnershipPolicy::single_copy;
-    }
-  }
-
-  // Build canonical reverse-layer PoolLayout (drafter < head < L_{N-1}..L_0 < embed) for all resident objects.
-  {
-    PoolLayoutRequest preq;
-    preq.fixed_va.assign(N, 0);
-    const bool use_heat = in.heat.has_any_signal();
-    if (use_heat) preq.heat.assign(N, 0.0);
-    for (const auto& o : m.objects) {
-      const size_t id = size_t(o.id);
-      if (out.plan.keep[id] != Keep::resident || !o.bytes) continue;
-      preq.objects.push_back(o.id);
-      if (!is_weight_object_kind(o.kind)) {
-        preq.fixed_va[id] = 1;
-      } else if (use_heat && o.kind == ObjectKind::expert_group) {
-        preq.heat[id] = order.density_of(o.id);
-      }
-    }
-    out.pool_layout = build_pool_layout(m, preq);
-    if (!out.pool_layout.valid) {
-      out.error = "load pool layout failed: " + out.pool_layout.error;
-      return out;
-    }
-  }
-
-  // 3. Size host tiers: a pinned copy of every weight where the host holds them all, else the dynamic dual-copy prefix
-  //    D_dual = min(remaining pinned, remaining RAM, optional W_max cap).
-  const PinnedCap pin_cap = in.budgets.pinned_cap();
-  const uint64_t ram_cap = in.budgets.ram_bytes;
-  if (in.explicit_pinned_mb == 0) {
-    tag_dual_copy(out.pool_layout, 0);
-    for (const auto& o : m.objects) {
-      const size_t id = size_t(o.id);
-      if (!is_weight_object_kind(o.kind) || !o.bytes || out.plan.keep[id] == Keep::resident) continue;
-      out.plan.host_pageable[id] = 1;
-      out.pinned.erase(unscoped_object_key_of(o));
-      ++out.spilled;
-    }
-    out.walk = walk(index, out.plan, walk_opts);
-  } else if (const auto other = other_phase_state(in, have_decode ? decode_plan : nullptr);
-             !mirror_every_weight(in, index, other, out)) {
-    // Leave room for the ring a prompt pass stages pageable weights through.
-    uint64_t host_only_bytes = 0;
-    for (const auto& o : m.objects) {
-      const size_t id = size_t(o.id);
-      if (!is_weight_object_kind(o.kind) || !o.bytes || out.plan.keep[id] == Keep::resident) continue;
-      host_only_bytes += o.bytes;
-    }
-    const HostHeadroom h = manifest_host_headroom(in);
-    const uint64_t headroom = h.effective();
-    uint64_t d_dual = UINT64_MAX;
-    if (pin_cap.capped()) {
-      const uint64_t need = host_only_bytes > UINT64_MAX - headroom ? UINT64_MAX : host_only_bytes + headroom;
-      d_dual = std::min(d_dual, pin_cap.less(need).bytes());
-    }
-    if (ram_cap > 0) {
-      const uint64_t need = host_only_bytes > UINT64_MAX - headroom ? UINT64_MAX : host_only_bytes + headroom;
-      d_dual = std::min(d_dual, ram_cap > need ? (ram_cap - need) : 0);
-    }
-    if (in.dual_copy_cap_bytes > 0) d_dual = std::min(d_dual, in.dual_copy_cap_bytes);
-
-    tag_dual_copy(out.pool_layout, d_dual);
-    std::vector<int> dual_assigned;
-    for (const PoolSlotLayout& s : out.pool_layout.slots) {
-      if (!s.dual_copy) continue;
-      const size_t id = size_t(s.object_id);
-      out.plan.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
-      out.plan.moves_off_device_in_other_phase[id] = 1;
-      out.plan.host_pageable[id] = 0;
-      dual_assigned.push_back(s.object_id);
-    }
-
-    out.walk = walk(index, out.plan, walk_opts);
-    const uint64_t active_lbl =
-        (pin_cap.capped() && h.lbl_pinned > 0 && h.lbl_pinned < pin_cap.bytes()) ? h.lbl_pinned : 0;
-    auto prefix_fits = [&](const WalkPlan& wp, const WalkResult& wr) {
-      // The ring can be smaller than the reserve. A prefix reaching the final slot still needs the full reserve.
-      const auto& slots = out.pool_layout.slots;
-      const bool all = !slots.empty() &&
-                       wp.ownership[size_t(slots.back().object_id)] == OwnershipPolicy::keep_host_for_streaming;
-      return host_fits(in, wp, wr, other, active_lbl, all ? in.mirror_pinned_reserve : 0);
-    };
-    if (!dual_assigned.empty() && !prefix_fits(out.plan, out.walk)) {
-      // Binary-search the largest dual-copy prefix [0 .. mid) that fits exact walk host accounting.
-      size_t lo = 0, hi = dual_assigned.size();
-      WalkPlan best_plan = out.plan;
-      WalkResult best_wr = out.walk;
-      auto set_prefix = [&](size_t keep) {
-        WalkPlan trial = out.plan;
-        for (size_t i = 0; i < dual_assigned.size(); ++i) {
-          const size_t id = size_t(dual_assigned[i]);
-          const bool dual = i < keep;
-          trial.ownership[id] = dual ? OwnershipPolicy::keep_host_for_streaming : OwnershipPolicy::single_copy;
-          trial.moves_off_device_in_other_phase[id] = dual ? 1 : 0;
-        }
-        return trial;
-      };
-      while (lo < hi) {
-        const size_t mid = lo + (hi - lo + 1) / 2;
-        WalkPlan trial = set_prefix(mid);
-        WalkResult twr = walk(index, trial, walk_opts);
-        if (prefix_fits(trial, twr)) {
-          lo = mid;
-          best_plan = std::move(trial);
-          best_wr = std::move(twr);
-        } else {
-          hi = mid - 1;
-        }
-      }
-      if (lo == 0) {
-        out.plan = set_prefix(0);
-        out.walk = walk(index, out.plan, walk_opts);
-        tag_dual_copy(out.pool_layout, 0);
-        dual_assigned.clear();
-      } else {
-        out.plan = std::move(best_plan);
-        out.walk = std::move(best_wr);
-        const PoolSlotLayout& last_dual = out.pool_layout.slots[lo - 1];
-        tag_dual_copy(out.pool_layout, last_dual.offset + last_dual.bytes);
-      }
-    }
-    // With no mirrors left, charge the load's own peak. The later passes can shrink their context after
-    // publication, so their tentative K/V capacity must not veto a load that fits.
-    if (dual_assigned.empty() && out.walk.valid && !host_fits(in, out.plan, out.walk, {}, active_lbl) &&
-        !spill_host_only_weights(in, index, order, active_lbl, out)) {
-      out.error = "initial load placement exceeds pinned host or private RAM budget after rounding weight copies";
-      return out;
-    }
-  }
-
-  if (!out.walk.valid) {
-    out.error = "load resource walk failed: " + std::string(out.walk.error ? out.walk.error : "invalid resource walk");
-    return out;
-  }
-  PrefillBudgets host_budgets = in.budgets;
-  host_budgets.device_bytes = 0;
-  std::string why;
-  if (!check_hand_plan_fit(out.walk, m, host_budgets, &why)) {
-    out.error = "initial load placement exceeds budgets: " + why;
-    return out;
-  }
-
-  for (const auto& o : m.objects) {
-    const size_t id = size_t(o.id);
-    const uint64_t k = unscoped_object_key_of(o);
-    if (!is_weight_object_kind(o.kind) || !o.bytes) continue;
-    if (out.plan.keep[id] == Keep::resident) {
-      ++out.direct_weights;
-      if (out.plan.ownership[id] == OwnershipPolicy::single_copy) {
-        out.single_copy_keys.insert(k);
-        // Direct-to-GPU single-copy weights have no host mirror; if a wide prefill pass ever retires any of them,
-        // seed pageable as their spill home so they never trigger WDDM pinned allocation storms or blow pin_cap.
-        out.pageable.insert(k);
-        if (o.kind == ObjectKind::expert_group) {
-          out.single_copy_experts = true;
-        }
-      } else {
-        ++out.dual_copy_weights;
-        out.dual_copy_keys.insert(k);
-      }
-    } else if (out.plan.host_pageable[id]) {
-      out.pageable.insert(k);
-    }
-  }
-  return out;
+  return LoadPlacer(input, decode_plan).place();
 }
 
 void apply_load_ownership(const ResourceManifest& manifest, const KeySet& dual_copy_keys,
