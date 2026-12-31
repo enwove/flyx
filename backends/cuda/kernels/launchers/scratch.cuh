@@ -137,6 +137,8 @@ struct ScratchRoom {
   // The rows a wide round's launch of the split kernel takes at once (kRoundWideRows at most; 0: none past 16): the
   // partial sums of that many rows (Scratch::round_parts_cap).
   int wide_rows = 0;
+  // The columns of the widest layer a round multiplies by, its output head aside (Scratch::round_count_cap).
+  int columns = 0;
   // The floats of the NVFP4 TMA GEMM's split schedule (Scratch::fp4_parts; 0: none, every such GEMM whole tiles).
   size_t fp4_parts = 0;
 };

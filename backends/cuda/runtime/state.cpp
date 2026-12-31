@@ -605,6 +605,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   const size_t planes = n.fp4 ? gemm_tuning_nvfp4_planes_at(m->opt.kernels.tuning) : 0;
   ScratchRoom room;
   room.round_q8 = n.round_q8;  // a round's group launches (rel_attn_layer)
+  room.columns = n.proj;
   // Split TMA GEMM partial sums (Scratch::fp4_parts) are bound in build_seq alongside the session's disjoint
   // transient pool (aliasing cz+ci at 0 extra VRAM on real-vocab models, or dedicated when MoE shared NVFP4 overlaps
   // gather_side), so alloc_rows keeps room.fp4_parts = 0 here.
