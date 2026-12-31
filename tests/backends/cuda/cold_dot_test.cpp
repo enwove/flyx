@@ -1081,9 +1081,10 @@ int main() {
       }
     }
 
-    // The exact activation (moe_situ=exact, situ_exact.h) against float64: SiTU and SwiGLU (beta 0) within 8 ulp of each
-    // value wherever the result is a normal number, GELU's tanh form (beta below 0) within that and, below 0, the 4 ulp
-    // its sigmoid's argument z2 may be off by, which exp scales by |z2|; and NaN, infinities and signed zeros.
+    // The exact activation (moe_situ=exact, situ_exact.h) against float64: SiTU and SwiGLU (beta 0) within 8 ulp of
+    // each value wherever the result is a normal number, GELU's tanh form (beta below 0) within that and, below 0,
+    // the 4 ulp its sigmoid's argument z2 may be off by, which exp scales by |z2|; and NaN, infinities and signed
+    // zeros.
     {
       double worst = 0, worst_gelu = 0;
       for (int i = 0; i < 200000; ++i) {

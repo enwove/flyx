@@ -1553,7 +1553,8 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
     blocks_init();
   // The clamped SwiGLU and expert biases (gpt-oss's) have the expert kernels' instances of their own on MXFP4 blocks,
   // NVFP4 planes and bf16 rows alone; the other GGML blocks' kernels take neither (moe_blocks_impl.cuh moe_blocks_own),
-  // nor do NVFP4 planes' q8 rounds (moe_nvfp4_rounds=q8: the GGML blocks' dp4a tile, moe_blocks_nvfp4.cu).  Gateless experts run their two GEMMs unfused on any format (moe_layer), the activation a launch between them.
+  // nor do NVFP4 planes' q8 rounds (moe_nvfp4_rounds=q8: the GGML blocks' dp4a tile, moe_blocks_nvfp4.cu).
+  // Gateless experts run their two GEMMs unfused on any format (moe_layer), the activation a launch between them.
   if ((!moe_act_base(f.act) || f.down_b) && !gateless) {
     auto own = [&](const ExpertMat& m) {
       return m.packed() ? m.blk.dtype == FLYX_DT_GGML_MXFP4 : !(m.q && q8_rounds);
