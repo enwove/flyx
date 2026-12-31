@@ -59,6 +59,17 @@ struct LoadStaging {
   int next = 0;
   LoadStaging();
   ~LoadStaging();
+  int turn() { return std::exchange(next, next ^ 1); }  // the slot whose turn it is
+  // That slot once the copies out of it are done.  send queues the next ones, sent follows their last.
+  Slot& take() {
+    Slot& slot = slots[turn()];
+    CK(cudaEventSynchronize(slot.done));
+    return slot;
+  }
+  void send(void* dst, const void* src, size_t bytes) {
+    CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st));
+  }
+  void sent(Slot& slot) { CK(cudaEventRecord(slot.done, st)); }
   void ensure_quant_staging(size_t min_bytes);
   void ensure_quant_host_out(size_t data_bytes, size_t scales_bytes, size_t rs_elems);
   const float* stage_gains(const float* src, size_t count);
@@ -370,7 +381,9 @@ class WeightLoader {
   std::map<std::vector<int>, std::string> mixed_;  // lin_stack's stacks of several formats, for finish()'s report
   std::map<std::vector<int>, ExpertMat> experts_;  // 3D expert tensors uploaded once (shared across loop passes)
   std::unique_ptr<PackedQuantScratch> packed_scratch_;
-  std::unique_ptr<LoadStaging> staging_;     // destroyed before packed_scratch_ (syncs st before scratch frees)
+  // Made at the first use; destroyed before packed_scratch_ (syncs st before scratch frees).
+  std::unique_ptr<LoadStaging> staging_;
+  LoadStaging& staging() { return staging_ ? *staging_ : *(staging_ = std::make_unique<LoadStaging>()); }
   std::unique_ptr<RowPool> pool_;            // destroyed before staging_ if unwinding without finish()
   FileReads reads_;                          // the core's reads of the file for the copies (flyx_bmodel::file_reads)
   LoadTimes times_{};
