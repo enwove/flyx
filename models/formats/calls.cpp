@@ -156,161 +156,158 @@ class XmlCallStream final : public CallStream {
     buf_.clear();
   }
 
+  // What the text so far settles, a state at a time; each returns whether the next can go on with what is left of it.
   void step(bool final, std::vector<OutputEvent>* out) {
-    for (;;) {
-      if (state_ == kWaitFunc) {
-        const size_t f = buf_.find(kFuncOpen);
-        if (f == std::string::npos) {
-          if (final) {
-            buf_.clear();
-            return;
-          }
-          const size_t keep = partial_tail(buf_, kFuncOpen);
-          buf_.erase(0, buf_.size() - keep);
-          return;
-        }
-        const size_t e = buf_.find('>', f + kFuncOpen.size());
-        if (e == std::string::npos) {
-          if (f > 0) buf_.erase(0, f);
-          return;
-        }
-        name_ = std::string(py_strip(std::string_view(buf_).substr(f + kFuncOpen.size(), e - (f + kFuncOpen.size()))));
-        if (name_.empty()) {
-          buf_.clear();
-          state_ = kDone;
-          return;
-        }
-        buf_.erase(0, e + 1);
-        started_ = true;
-        emit_start(out, name_);
-        state_ = kSeekParam;
-        continue;
+    bool more = true;
+    while (more) {
+      switch (state_) {
+        case kWaitFunc: more = open_function(out); break;
+        case kSeekParam: more = open_param(final, out); break;
+        case kParamString: more = string_value(final, out); break;
+        case kParamTyped: more = other_value(final, out); break;
+        case kDone: more = false; break;
       }
-
-      if (state_ == kSeekParam) {
-        const size_t fc = buf_.find(kFuncClose);
-        const size_t p = buf_.find(kParamOpen);
-        if (fc != std::string::npos && (p == std::string::npos || fc < p)) {
-          close_object(out);
-          return;
-        }
-        if (p == std::string::npos) {
-          if (final) {
-            close_object(out);
-            return;
-          }
-          const size_t keep = std::max(partial_tail(buf_, kParamOpen), partial_tail(buf_, kFuncClose));
-          buf_.erase(0, buf_.size() - keep);
-          return;
-        }
-        const size_t q = buf_.find('>', p + kParamOpen.size());
-        if (q == std::string::npos || (fc != std::string::npos && q >= fc)) {
-          if (final || (fc != std::string::npos && q >= fc)) {
-            close_object(out);
-            return;
-          }
-          if (p > 0) buf_.erase(0, p);
-          return;
-        }
-        key_ = std::string(py_strip(std::string_view(buf_).substr(p + kParamOpen.size(), q - (p + kParamOpen.size()))));
-        buf_.erase(0, q + 1);
-        param_schema_ = find_param_schema(tools_, name_, key_);
-        val_started_ = false;
-        val_invalid_utf8_ = false;
-        val_raw_.clear();
-        const std::string prefix = (opened_obj_ ? "," : "{") + dump_safe(ojson(key_)) + ":";
-        opened_obj_ = true;
-        if (always_string_param(param_schema_)) {
-          emit_delta(out, prefix + "\"");
-          state_ = kParamString;
-        } else {
-          emit_delta(out, prefix);
-          state_ = kParamTyped;
-        }
-        continue;
-      }
-
-      if (state_ == kParamString) {
-        if (!val_started_) {
-          if (buf_.empty()) {
-            if (!final) return;
-            args_[key_] = "";
-            emit_delta(out, "\"");
-            close_object(out);
-            return;
-          }
-          if (buf_[0] == '\n') buf_.erase(0, 1);
-          val_started_ = true;
-        }
-        const size_t pc = buf_.find(kParamClose);
-        const size_t fc = buf_.find(kFuncClose);
-        const bool hit_pc = pc != std::string::npos && (fc == std::string::npos || pc <= fc);
-        const bool hit_fc = !hit_pc && fc != std::string::npos;
-        if (hit_pc || hit_fc || final) {
-          size_t end = hit_pc ? pc : hit_fc ? fc : buf_.size();
-          // Strip the single trailing newline before </parameter> or </function>.
-          if (end > 0 && buf_[end - 1] == '\n') --end;
-          const std::string_view tail(buf_.data(), end);
-          emit_escaped_delta(out, tail, /*close_quote=*/true, &val_invalid_utf8_);
-          val_raw_.append(tail);
-          if (val_invalid_utf8_) {
-            const ojson clean = interfaces::parse_json(dump_safe(ojson(val_raw_)));
-            args_[key_] = clean.is_string() ? clean : ojson(std::move(val_raw_));
-          } else {
-            args_[key_] = std::move(val_raw_);
-          }
-          if (hit_pc) {
-            buf_.erase(0, pc + kParamClose.size());
-            state_ = kSeekParam;
-            continue;
-          }
-          close_object(out);
-          return;
-        }
-        size_t keep = std::max(partial_tail(buf_, kParamClose), partial_tail(buf_, kFuncClose));
-        // Hold back one '\n' immediately preceding a potential closing tag (or end of buffer),
-        // because one trailing '\n' right before </parameter> or </function> is no part of the value.
-        if (keep < buf_.size() && buf_[buf_.size() - keep - 1] == '\n') ++keep;
-        size_t safe = buf_.size() - keep;
-        safe -= trailing_incomplete_utf8(std::string_view(buf_).substr(0, safe));
-        if (safe > 0) {
-          const std::string_view chunk(buf_.data(), safe);
-          emit_escaped_delta(out, chunk, /*close_quote=*/false, &val_invalid_utf8_);
-          val_raw_.append(chunk);
-          buf_.erase(0, safe);
-        }
-        return;
-      }
-
-      // kParamTyped: buffer until </parameter>, </function>, or EOF, then apply schema typing.
-      const size_t pc = buf_.find(kParamClose);
-      const size_t fc = buf_.find(kFuncClose);
-      const bool hit_pc = pc != std::string::npos && (fc == std::string::npos || pc <= fc);
-      const bool hit_fc = !hit_pc && fc != std::string::npos;
-      if (!hit_pc && !hit_fc && !final) return;
-      size_t end = hit_pc ? pc : hit_fc ? fc : buf_.size();
-      size_t consume = hit_pc ? pc + kParamClose.size() : end;
-      if (!hit_pc) {
-        const size_t next_p = buf_.find(kParamOpen);
-        if (next_p != std::string::npos && next_p < end) {
-          end = next_p;
-          consume = next_p;
-        }
-      }
-      std::string v = buf_.substr(0, end);
-      if (!v.empty() && v.front() == '\n') v.erase(0, 1);
-      if (!v.empty() && v.back() == '\n') v.pop_back();
-      ojson tv = typed_value(v, param_schema_);
-      emit_delta(out, dump_safe(tv));
-      args_[key_] = std::move(tv);
-      if (hit_pc || consume < (hit_fc ? fc : buf_.size())) {
-        buf_.erase(0, consume);
-        state_ = kSeekParam;
-        continue;
-      }
-      close_object(out);
-      return;
     }
+  }
+
+  bool open_function(std::vector<OutputEvent>* out) {
+    const size_t f = buf_.find(kFuncOpen);
+    if (f == std::string::npos) {
+      buf_.erase(0, buf_.size() - partial_tail(buf_, kFuncOpen));
+      return false;
+    }
+    const size_t e = buf_.find('>', f + kFuncOpen.size());
+    if (e == std::string::npos) {
+      buf_.erase(0, f);
+      return false;
+    }
+    name_ = name_in(f + kFuncOpen.size(), e);
+    if (name_.empty()) {
+      buf_.clear();
+      state_ = kDone;
+      return false;
+    }
+    buf_.erase(0, e + 1);
+    started_ = true;
+    emit_start(out, name_);
+    state_ = kSeekParam;
+    return true;
+  }
+
+  bool open_param(bool final, std::vector<OutputEvent>* out) {
+    const size_t fc = buf_.find(kFuncClose);
+    const size_t p = buf_.find(kParamOpen);
+    if (p == std::string::npos && fc == std::string::npos && !final) {
+      buf_.erase(0, buf_.size() - std::max(partial_tail(buf_, kParamOpen), partial_tail(buf_, kFuncClose)));
+      return false;
+    }
+    const size_t q = p == std::string::npos ? p : buf_.find('>', p + kParamOpen.size());
+    if (q == std::string::npos && fc == std::string::npos && !final) {
+      buf_.erase(0, p);
+      return false;
+    }
+    if (q == std::string::npos || q >= fc) {  // no parameter before the function's end
+      close_object(out);
+      return false;
+    }
+    key_ = name_in(p + kParamOpen.size(), q);
+    buf_.erase(0, q + 1);
+    param_schema_ = find_param_schema(tools_, name_, key_);
+    val_started_ = false;
+    val_invalid_utf8_ = false;
+    val_raw_.clear();
+    const std::string prefix = (opened_obj_ ? "," : "{") + dump_safe(ojson(key_)) + ":";
+    opened_obj_ = true;
+    const bool string = always_string_param(param_schema_);
+    emit_delta(out, string ? prefix + "\"" : prefix);
+    state_ = string ? kParamString : kParamTyped;
+    return true;
+  }
+
+  // A string: passed on as it comes, less what may be the start of its end.
+  bool string_value(bool final, std::vector<OutputEvent>* out) {
+    if (!val_started_) {
+      if (buf_.empty()) {
+        if (!final) return false;
+        args_[key_] = "";
+        emit_delta(out, "\"");
+        close_object(out);
+        return false;
+      }
+      if (buf_[0] == '\n') buf_.erase(0, 1);
+      val_started_ = true;
+    }
+    const ValueEnd close = value_end();
+    if (close.at != std::string::npos || final) {
+      size_t end = std::min(close.at, buf_.size());
+      // Strip the single trailing newline before </parameter> or </function>.
+      if (end > 0 && buf_[end - 1] == '\n') --end;
+      const std::string_view tail(buf_.data(), end);
+      emit_escaped_delta(out, tail, /*close_quote=*/true, &val_invalid_utf8_);
+      val_raw_.append(tail);
+      if (val_invalid_utf8_) {
+        const ojson clean = interfaces::parse_json(dump_safe(ojson(val_raw_)));
+        args_[key_] = clean.is_string() ? clean : ojson(std::move(val_raw_));
+      } else {
+        args_[key_] = std::move(val_raw_);
+      }
+      return end_value(close.by_param ? close.at + kParamClose.size() : std::string::npos, out);
+    }
+    size_t keep = std::max(partial_tail(buf_, kParamClose), partial_tail(buf_, kFuncClose));
+    // Hold back one '\n' immediately preceding a potential closing tag (or end of buffer),
+    // because one trailing '\n' right before </parameter> or </function> is no part of the value.
+    if (keep < buf_.size() && buf_[buf_.size() - keep - 1] == '\n') ++keep;
+    size_t safe = buf_.size() - keep;
+    safe -= trailing_incomplete_utf8(std::string_view(buf_).substr(0, safe));
+    if (safe > 0) {
+      const std::string_view chunk(buf_.data(), safe);
+      emit_escaped_delta(out, chunk, /*close_quote=*/false, &val_invalid_utf8_);
+      val_raw_.append(chunk);
+      buf_.erase(0, safe);
+    }
+    return false;
+  }
+
+  // A value of another type: held back until its end, then typed by the tool's schema.
+  bool other_value(bool final, std::vector<OutputEvent>* out) {
+    const ValueEnd close = value_end();
+    if (close.at == std::string::npos && !final) return false;
+    size_t end = std::min(close.at, buf_.size());
+    size_t next = close.by_param ? end + kParamClose.size() : std::string::npos;
+    if (!close.by_param)  // without its own end, the next parameter's start is it
+      if (const size_t p = buf_.find(kParamOpen); p < end) end = next = p;
+    std::string v = buf_.substr(0, end);
+    if (!v.empty() && v.front() == '\n') v.erase(0, 1);
+    if (!v.empty() && v.back() == '\n') v.pop_back();
+    ojson tv = typed_value(v, param_schema_);
+    emit_delta(out, dump_safe(tv));
+    args_[key_] = std::move(tv);
+    return end_value(next, out);
+  }
+
+  // Where the value at the front of the text ends: at </parameter>, else at </function>; npos: neither is there yet.
+  struct ValueEnd {
+    size_t at;
+    bool by_param;
+  };
+  ValueEnd value_end() const {
+    const size_t p = buf_.find(kParamClose), f = buf_.find(kFuncClose);
+    return p != std::string::npos && p <= f ? ValueEnd{p, true} : ValueEnd{f, false};
+  }
+
+  // After a value: the next parameter is looked for from `next` on; npos: the call ends with it.
+  bool end_value(size_t next, std::vector<OutputEvent>* out) {
+    if (next == std::string::npos) {
+      close_object(out);
+      return false;
+    }
+    buf_.erase(0, next);
+    state_ = kSeekParam;
+    return true;
+  }
+
+  std::string name_in(size_t begin, size_t end) const {
+    return std::string(py_strip(std::string_view(buf_).substr(begin, end - begin)));
   }
 
   const std::vector<ojson>* tools_;
