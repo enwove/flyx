@@ -1860,8 +1860,16 @@ int fastest_layout(const std::vector<double>& rates, int but) {
   return best;
 }
 
-int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds) {
-  return layouts.size() < 2 ? 0 : fastest_layout(prepared_rates(layouts, rounds, DecodedMix{}));
+int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds,
+                 std::optional<ReplyClass> previous) {
+  if (layouts.size() < 2) return 0;
+  const auto rates = prepared_rates(layouts, rounds, {});
+  const int best = fastest_layout(rates);
+  if (previous)
+    for (size_t i = 0; i < layouts.size(); ++i)
+      if (layouts[i].round.cls == *previous && rates[i] >= rates[size_t(best)] * (1.0 - kUntriedLead))
+        return int(i);
+  return best;
 }
 
 DecodedMix whole_mix(const MixByKind& kinds) {
@@ -2324,14 +2332,14 @@ LayoutsTaken UnifiedPlanner::take_decode_layouts(std::vector<PreparedLayout> lay
 }
 
 LayoutsTaken UnifiedPlanner::take_known_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds,
-                                                double solve_ms) {
+                                                double solve_ms, std::optional<ReplyClass> previous) {
   choices_.prepared = std::move(layouts);
   choices_.rentals.assign(choices_.prepared.size(), {});
   forget_in_flight();
   decode_solve_ms_ = solve_ms;
   std::vector<LayoutTimes::Known> known;
   for (const PreparedLayout& l : choices_.prepared) known.push_back(choices_.known[size_t(l.round.cls)]);
-  enter_layout(start_layout(choices_.prepared, rounds));
+  enter_layout(start_layout(choices_.prepared, rounds, previous));
   set_times(LayoutTimes(std::move(known), choices_.entered));
   LayoutsTaken taken;
   taken.entered = choices_.entered;
@@ -2509,7 +2517,10 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
       auto fresh = prepare_decode_layouts(request, post_ctx, std::move(from), choices_.workload, r, home.prices_at,
                                           &home.cache_layers);
       for (auto& layout : fresh) layout.plan = {};
-      c.taken = take_decode_layouts(std::move(fresh), r, decode_solve_ms_);
+      // The prompt was priced for this class. A marginal lead on the fresh prices cannot
+      // justify changing the weights a second time on the way back from the prompt.
+      choices_.known = {};
+      c.taken = take_known_layouts(std::move(fresh), r, decode_solve_ms_, decode_round().cls);
       c.install = choices_.prepared[size_t(choices_.entered)].prices;
     }
     enter_weighed();

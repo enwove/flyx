@@ -3923,6 +3923,12 @@ void test_prepared_rates() {
         "prepared rates: nothing decoded, each layout's best chain (3/20 and 1/8 tokens a ms); decoding starts in A");
   layouts[1].prices.ms[0] = layouts[1].together.ms[0] = 6.0;
   check(start_layout(layouts, rounds) == 1, "start layout: B's plain round at 6 ms, a sixth of a token a ms: B");
+  check(start_layout(layouts, rounds, ReplyClass::drafted) == 1,
+        "a fresh solve with a clear lead replaces the old class");
+  layouts[1].prices.ms[0] = layouts[1].together.ms[0] = 6.65;
+  check(start_layout(layouts, rounds) == 1 && start_layout(layouts, rounds, ReplyClass::drafted) == 0 &&
+            start_layout(layouts, rounds, ReplyClass::plain) == 1,
+        "a budget refresh keeps the re-solved class within the move margin, only if still available");
   layouts[1].prices = layouts[1].together = a.prices;
   check(start_layout(layouts, rounds) == 0 && start_layout({b}, rounds) == 0,
         "start layout: equals, the first (the drafted one); one layout, that one");

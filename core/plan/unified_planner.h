@@ -1107,8 +1107,10 @@ std::vector<double> prepared_rates(const std::vector<PreparedLayout>& layouts, c
 // The layout rated highest, the first of equals, `but` left out; -1 where none is left.
 int fastest_layout(const std::vector<double>& rates, int but = -1);
 // The layout decoding starts in once `layouts` are prepared: the one whose best round gives the most tokens a
-// millisecond by the acceptance a session starts from (prepared_rates of no mix), the first of equals.
-int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds);
+// millisecond by the acceptance a session starts from (prepared_rates of no mix), the first of equals. When
+// refreshing a displaced layout, keep its newly solved class if the lead is within the move margin.
+int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds,
+                 std::optional<ReplyClass> previous = {});
 // The context, in tokens, at which decode layouts' round prices are stated where layouts are compared or a load's round
 // prices seeded: a short one, where the weights a round reads (what layouts differ by) outweigh its K/V.  A prior: the
 // rounds read measure a round's growth with the context (RoundCosts) and what else the prices
@@ -2415,7 +2417,8 @@ class UnifiedPlanner {
   void set_times(LayoutTimes times);
   void weigh_trial_after(int rounds);  // rounds from now on; 0: no trial is under way
   // take_decode_layouts, each layout at what `choices_.known` has of its class.
-  LayoutsTaken take_known_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds, double solve_ms);
+  LayoutsTaken take_known_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds, double solve_ms,
+                                 std::optional<ReplyClass> previous = {});
   // weigh_decode_layouts' weighing of the sessions measured (choice->weighing.together) on their rental; now: moved,
   // what `times` has of each class's layout known of the new one. A refused solve leaves the rentals as they are.
   MoveTiming weigh_sessions(const DecodeHome& home, PlanRequest here, const std::function<const LayoutRounds&()>& rounds,
