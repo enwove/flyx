@@ -1041,8 +1041,7 @@ PreparedExecution PlanAllocator::prepare_on(const AllocateRequest& req,
     for (const flyx_expert_cache_layer& l : expert_cache_layers(*req.api, req.bmodel))
       if (l.live) expert_cache_live_layers_.push_back(l.layer);
 
-  // Reconcile allocator-owned host-tier facts against the backend's actual post-publish live backing (ABI 120)
-  // whenever the backend reports them (mock backends leave sentinel 0xFF and keep intent-based updates above).
+  // Unreported tiers retain the planned placement. Vacant slots still need to leave the physical resident set.
   const bool has_live_tiers =
       std::any_of(live_host_tier.begin(), live_host_tier.end(), [](uint8_t v) { return v != uint8_t(0xFFu); });
   if (next_weights && (has_live_tiers || !fill.empty()))

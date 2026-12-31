@@ -22,6 +22,7 @@ struct flyx_bmodel;
 namespace flyx::cuda::paged {
 
 struct PagedWeightsState;
+struct WeightPublish;
 
 struct ExpertCacheLayer {
   ExpertCacheTables tables;     // device addresses, the same while the model is open; head null: no cache for the layer
@@ -80,12 +81,8 @@ struct ExpertCacheState {
 // model's, for the layers whose experts can be swapped one for one.  Nothing where option expert_cache is 0.
 void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st);
 
-// Whether the decode plan being bound runs layer `li` with the cache, and its residents' slots where it does, which
-// upload_expert_cache writes with the others'.  `bases`: the layer's experts' addresses under the plan; `cold`: every
-// expert off the device is read in place from pinned memory by the GPU.
-bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
-                             const std::vector<const uint8_t*>& bases, const std::vector<uint8_t>& resident,
-                             bool cold, const std::vector<uint8_t*>& demand);
+// Seed a decode layer's slots from the published plan before binding groups. Vacancies still read from the host.
+bool seed_expert_cache_layer(WeightPublish& pub, size_t li);
 // Whether the bound plan runs layer `li` with the cache: its tables alone say where an expert is.
 bool expert_cache_live(const PagedWeightsState& st, size_t li);
 // The live layer's CPU mask, if its misses can split.

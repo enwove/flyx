@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/expert_cache.h"
 
-#include "backends/cuda/runtime/paged/paged_weights_state.h"
+#include "backends/cuda/runtime/paged/weight_publish.h"
 
 #include <algorithm>
 #include <cstring>
@@ -34,7 +34,7 @@ Image image_of(uint8_t* base, const ExpertCache& c) {
   size_t at = 0;
   auto take = [&](auto*& p, size_t n) {
     using T = std::remove_pointer_t<std::remove_reference_t<decltype(p)>>;
-    p = reinterpret_cast<T*>(base + at);
+    if (base) p = reinterpret_cast<T*>(base + at);
     at += aligned(n * sizeof(T));
   };
   take(im.head, 1);
@@ -51,7 +51,7 @@ Image image_of(uint8_t* base, const ExpertCache& c) {
 size_t due_at(int experts) { return aligned(size_t(experts) * sizeof(int32_t)); }
 size_t layer_image_bytes(int experts) { return due_at(experts) + aligned(size_t(experts) * sizeof(uint32_t)); }
 
-// The experts a cache's room holds, which one pass moves at most: past them it reads its missing experts in host memory.
+// Room for evictions in one pass. Fills into vacant slots need no staging.
 // Three for every two layers: docs/design/weight-offload.md, "Why these defaults".
 int room_experts(const ExpertCache& c) { return std::max(8, int(c.layers.size()) * 3 / 2); }
 
@@ -186,31 +186,35 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
   c.device = device;
 }
 
-bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
-                             const std::vector<const uint8_t*>& bases, const std::vector<uint8_t>& resident,
-                             bool cold, const std::vector<uint8_t*>& demand) {
+bool seed_expert_cache_layer(WeightPublish& pub, size_t li) {
+  PagedWeightsState& st = pub.st;
   ExpertCacheState& c = st.expert_cache;
   if (li >= c.layers.size() || !c.layers[li].tables.head) return false;
   ExpertCacheLayer& l = c.layers[li];
   const ExpertLayer& el = st.expert_layers[li];
   ExpertCache& cache = c.caches[size_t(l.cache)];
   const int E = el.n_experts;
-  for (int e = 0; e < E && cold; ++e) {
+  if (!layer_takes_cache(pub.m, el)) return false;
+  for (int e = 0; e < E; ++e) {
     const int tid = el.groups[size_t(e)].tid;
-    const ObjectRecord& rec = m->paged->objects().get(tid);
+    const ObjectRecord& rec = pub.tbl.get(tid);
+    const bool resident = pub.resident(tid);
+    // A streamed group is on device for its step only. It cannot lend that address to the cache.
+    if (!resident &&
+        (pub.streamed(tid) || !pub.rt.is_host_read_object(tid) || rec.compute_target == FLYX_RES_COMPUTE_CPU))
+      return false;
     // Every copy in host memory is one the GPU reads there.  A resident may have none, or lose its own with this bind
     // (ResidentWeights::release_hosts).
-    const bool alone = resident[size_t(e)] && (!rec.has_host_backing() ||
-                                               (rec.release_host_on_move && !m->paged->is_dual_copy_host(tid)));
-    cold = alone || (rec.is_host_gpu_accessible() && rec.host_range_valid(0, rec.logical_bytes));
+    if (resident && (!rec.has_host_backing() || (rec.release_host_on_move && !pub.rt.is_dual_copy_host(tid)))) continue;
+    if (!rec.is_host_gpu_accessible() || !rec.host_range_valid(0, rec.logical_bytes)) return false;
   }
   // (a cache whose layers the device holds whole has nothing to bring in)
   const bool any_cold = std::any_of(cache.layers.begin(), cache.layers.end(), [&](int at) {
     const auto& groups = st.expert_layers[size_t(at)].groups;
     return std::any_of(groups.begin(), groups.end(),
-                       [&](const ExpertGroupEntry& ge) { return !m->paged->is_resident_object(ge.tid); });
+                       [&](const ExpertGroupEntry& ge) { return !pub.resident(ge.tid); });
   });
-  if (!cold || !any_cold || !layer_takes_cache(m, el)) return false;
+  if (!any_cold) return false;
 
   // How lately each expert was routed to: the prompt's own routes (read once a bind, for the first layer that takes the
   // cache), then the last sync's order, then the routing prior.
@@ -228,19 +232,19 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
   for (int e = 0; e < E; ++e) {
     ExpertCache::Slot s;
     if (prompt) s.routed = prompt[e] - std::exchange(l.prompt_seen[size_t(e)], prompt[e]);
-    if (!resident[size_t(e)]) continue;
-    s.name = {uint16_t(l.tables.layer), uint16_t(e)};
     s.tid = el.groups[size_t(e)].tid;
-    s.base = const_cast<uint8_t*>(bases[size_t(e)]);
+    if (!pub.resident(s.tid)) continue;
+    s.name = {uint16_t(l.tables.layer), uint16_t(e)};
+    s.base = pub.tbl.current_device_base_ptr(s.tid);
     // A cache slot need not start full. The final prefill may already have restored it. Otherwise keep reading a
     // pinned mirror until the router gives this space to an expert. Never defer an object's only copy.
-    const ObjectRecord& rec = m->paged->objects().get(s.tid);
-    if (!demand.empty() && demand[size_t(s.tid)] && rec.is_pool_resident() && !rec.release_host_on_move &&
+    const ObjectRecord& rec = pub.tbl.get(s.tid);
+    if (!pub.demand.empty() && pub.demand[size_t(s.tid)] && rec.is_pool_resident() && !rec.release_host_on_move &&
         rec.is_host_gpu_accessible() && rec.host_range_valid(0, rec.logical_bytes) &&
-        !m->paged->is_pool_contents_valid(s.tid, rec.logical_bytes)) {
+        !pub.rt.is_pool_contents_valid(s.tid, rec.logical_bytes)) {
       s.vacant = true;
       c.deferred_bytes += rec.logical_bytes;
-      *demand[size_t(s.tid)] = FLYX_EXPERT_VACANT;
+      *pub.demand[size_t(s.tid)] = FLYX_EXPERT_VACANT;
     }
     if (const auto it = used.find(s.tid); it != used.end()) s.used = it->second;
     s.prior = prior ? el.prior_scores[size_t(e)] : 0.0;

@@ -19,6 +19,7 @@
 #include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
+#include "backends/cuda/runtime/paged/weight_publish.h"
 #include "backends/cuda/runtime/paged/phase_switch.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
@@ -10767,6 +10768,13 @@ void test_expert_cache_seeds_single_copies() {
     rt.objects().add_host_valid_range(tid[e], 0, g);
   }
 
+  req.phase = ManifestPhase::decode;
+  wp.keep[size_t(ex[0])] = wp.keep[size_t(ex[1])] = Keep::resident;
+  wp.ownership.assign(m.objects.size(), OwnershipPolicy::keep_host_for_streaming);
+  wp.host_tier.assign(m.objects.size(), FLYX_RES_HOST_PINNED);
+  FlatResourcePlan decode = flatten_resource_plan(m, walk(m, wp), req, 0, nullptr, &wp);
+  publish_flat(rt, decode);
+
   // The layer: one MoE block that reads its experts through the group tables.
   static uint8_t page;  // an address the host never reads
   static const uint8_t* const bases_dev[1] = {&page};
@@ -10805,42 +10813,51 @@ void test_expert_cache_seeds_single_copies() {
   cache.caches.resize(1);
   cache.caches[0].bytes = g;
   cache.caches[0].layers = {0};
-  std::vector<const uint8_t*> bases(kExperts);
-  for (int e = 0; e < kExperts; ++e) bases[size_t(e)] = rt.objects().get(tid[e]).host_ptr();
-  const std::vector<uint8_t> resident = {1, 1, 0, 0};
-  std::vector<uint8_t*> demand(rt.objects().size());
-  auto seeds = [&](bool cold) {
+  std::vector<uint8_t> fills(m.objects.size(), FLYX_EXPERT_EAGER);
+  flyx_res_pass_plan pass = *decode.c_pass();
+  pass.expert_fill = fills.data();
+  auto seeds = [&](int pulled = -1) {
     retire_expert_cache(st);
-    const bool live = seed_expert_cache_layer(&bm, st, 0, bases, resident, cold, demand);
+    WeightPublish pub(&bm, st, &pass);
+    if (pulled >= 0) {
+      pub.pulled.resize(pub.tbl.size());
+      pub.pulled[size_t(pulled)] = 1;
+    }
+    const bool live = seed_expert_cache_layer(pub, 0);
     EXPECT(live == expert_cache_live(st, 0) && cache.live_layers == int(live));
+    EXPECT(pub.vacant(tid[0]) == (fills[size_t(ex[0])] == FLYX_EXPERT_VACANT));
     return live;
   };
 
   // Experts 0 and 1 on the device: with their host copies, 1's released with the bind, and 1 without one.
-  EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
-  EXPECT(!seeds(false));
-  // Permission alone cannot bypass population. Only a lost pool slot with a complete pinned mirror can defer.
-  uint8_t fill = FLYX_EXPERT_ON_DEMAND;
-  demand[size_t(tid[0])] = &fill;
-  EXPECT(seeds(true) && fill == FLYX_EXPERT_ON_DEMAND);
-  rt.objects().ensure_stream_arena(g);
-  rt.objects().bind_resident_pool_range(tid[0], 0, g);
-  EXPECT(seeds(true) && fill == FLYX_EXPERT_VACANT && cache.deferred_bytes == g);
+  EXPECT(seeds() && cache.caches[0].slots.size() == 2);
+  EXPECT(!seeds(tid[2]));  // a streamed expert cannot lend its temporary address
+  const auto target = rt.objects().get(tid[2]).compute_target;
+  rt.objects().set_compute_target(tid[2], FLYX_RES_COMPUTE_CPU);
+  EXPECT(!seeds());
+  rt.objects().set_compute_target(tid[2], target);
+  // Permission alone cannot evict a restored slot. Only a lost slot with a complete pinned mirror can defer.
+  uint8_t& fill = fills[size_t(ex[0])];
   fill = FLYX_EXPERT_ON_DEMAND;
-  rt.mark_pool_contents_valid(tid[0], 0, g);
-  EXPECT(seeds(true) && fill == FLYX_EXPERT_ON_DEMAND && cache.deferred_bytes == 0);
+  rt.mark_pool_contents_valid(tid[0], rt.objects().get(tid[0]).resident_pool_offset, g);
+  EXPECT(seeds() && fill == FLYX_EXPERT_ON_DEMAND);
   rt.forget_contents(tid[0]);
-  rt.objects().unbind_resident_pool_range(tid[0]);
+  EXPECT(seeds() && fill == FLYX_EXPERT_VACANT && cache.deferred_bytes == g);
+  fill = FLYX_EXPERT_ON_DEMAND;
+  rt.objects().set_release_host_on_move(tid[0], true);
+  EXPECT(seeds() && fill == FLYX_EXPERT_ON_DEMAND && cache.deferred_bytes == 0);
+  rt.objects().set_release_host_on_move(tid[0], false);
+  fill = FLYX_EXPERT_EAGER;
   rt.objects().set_release_host_on_move(tid[1], true);
-  EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
+  EXPECT(seeds() && cache.caches[0].slots.size() == 2);
   rt.objects().release_host_backing(tid[1]);
-  EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
+  EXPECT(seeds() && cache.caches[0].slots.size() == 2);
   // Half of 0's copy valid; then half of the cold expert 2's.
   for (const int e : {0, 2}) {
     rt.objects().clear_host_valid_range(tid[e], 0, g / 2);
-    EXPECT(!seeds(true));
+    EXPECT(!seeds());
     rt.objects().add_host_valid_range(tid[e], 0, g / 2);
-    EXPECT(seeds(true));
+    EXPECT(seeds());
   }
   retire_expert_cache(st);
   cache.host = nullptr;
