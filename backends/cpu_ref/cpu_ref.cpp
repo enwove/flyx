@@ -1640,12 +1640,21 @@ void draft_conv(const RefModel* M, int proj, int base_w, const Vec& h, int B, in
   grouped_conv(h.data(), d0.data(), base.data(), B, H, T, d.conv_group, B, out->data());  // the B rows: one block
 }
 
-// One layer of a block drafter (DFlash2's, DSpine's) over the block's B rows x, after `ctx` positions of context in
-// its cache (dK, dV): attention to them and the block (both ways, within its window; causal: each row its own and
-// those before it) and the MLP, DFlash2's token-conditioned convolutions around both where the block has them.
-template <class Block, class Layer>
+// The keys row r of a block at position ctx sees, a contiguous run of positions [first, second): those less than
+// `window` from its own (all without one), both ways or, causal, up to its own.
+auto block_keys(int ctx, int B, int window, bool causal) {
+  return [=](int r) {
+    const int qp = ctx + r, lo = window > 0 ? std::max(0, qp - window + 1) : 0;
+    return std::pair(lo, causal ? qp + 1 : window > 0 ? std::min(ctx + B, qp + window) : ctx + B);
+  };
+}
+
+// One layer of a block drafter (DFlash2's, DSpine's, DSpark's) over the block's B rows x, after `ctx` positions of
+// context in its cache (dK, dV): attention to the positions keys(row) gives of them and the block, and the MLP,
+// DFlash2's token-conditioned convolutions around both where the block has them.
+template <class Block, class Layer, class Keys>
 void block_layer(const RefModel* M, const Block& d, const Layer& l, const Vec& dK, const Vec& dV, int ctx, int B,
-                 bool causal, Vec& x) {
+                 const Keys& keys, Vec& x) {
   const int H = d.hidden, nh = d.n_heads, nkv = d.n_kv, hd = d.head_dim, I = d.inter;
   bool conv = false;
   if constexpr (std::is_same_v<Block, flyx_dflash2_block>) conv = d.conv_taps > 0;
@@ -1691,13 +1700,10 @@ void block_layer(const RefModel* M, const Block& d, const Layer& l, const Vec& d
   }
   Vec o(size_t(B) * nh * hd);
   for (int r = 0; r < B; ++r) {
-    // the keys it sees, a contiguous run: those less than `window` from its position (all without one), both ways
-    // or, causal, up to its own
-    const int qp = ctx + r, lo = d.window > 0 ? std::max(0, qp - d.window + 1) : 0;
-    const int hi = causal ? qp + 1 : d.window > 0 ? std::min(ctx + B, qp + d.window) : ctx + B;
+    const auto [lo, hi] = keys(r);
     for (int hh = 0; hh < nh; ++hh) {
       norm(M, l.q_norm, &q[(size_t(r) * nh + hh) * hd], hd, tmp.data());
-      rope(tmp.data(), qp, d.theta, hd);
+      rope(tmp.data(), ctx + r, d.theta, hd);
       attend(tmp.data(), KA.data() + size_t(lo) * nkv * hd, VA.data() + size_t(lo) * nkv * hd, hi - lo, nkv, hd,
              hh / (nh / nkv), 1.0 / std::sqrt(double(hd)), &o[(size_t(r) * nh + hh) * hd]);
     }
@@ -1728,7 +1734,7 @@ void draft_block(RefSeq* s, const flyx_dflash2_block& d, int width) {
   embed_rows(s, M->block(d.embed).embed, ids.data(), B, &x, false, d.embed_raw != 0);
   for (int j = 0; j < d.layers; ++j)
     block_layer(M, d, dlayer(M, d, j), s->K[size_t(d.kv)][size_t(j)], s->V[size_t(d.kv)][size_t(j)], ctx, B,
-                d.causal != 0, x);
+                block_keys(ctx, B, d.window, d.causal != 0), x);
   const auto& head = M->block(d.head).head;
   const int V = head.vocab_out > 0 ? head.vocab_out : head.vocab;  // the candidates: no padding row
   const int K = d.sel_topk, Rk = d.sel_rank;
@@ -1825,8 +1831,7 @@ const double* f64(const RefModel* M, int w) { return static_cast<const double*>(
 void dspark_draft(RefSeq* s, const flyx_dspark_block& d, int width) {
   const auto* M = s->m;
   const int B = std::min(d.block, width + 1);
-  const int H = d.hidden, nh = d.n_heads, nkv = d.n_kv, hd = d.head_dim, I = d.inter;
-  const int ctx = s->position;
+  const int H = d.hidden, ctx = s->position;
   Vec x(size_t(B) * size_t(H), 0.0);
   // Row 0: anchor embedding followed by DSpark tok_norm; rows 1..B-1: mask_embd[0..B-2].
   const auto* E = M->w(M->block(d.embed).embed.table);
@@ -1836,53 +1841,12 @@ void dspark_draft(RefSeq* s, const flyx_dspark_block& d, int width) {
   for (int r = 1; r < B; ++r)
     std::copy_n(masks.data() + size_t(r - 1) * size_t(H), H, x.data() + size_t(r) * size_t(H));
 
-  Vec h(size_t(B) * size_t(H)), q(size_t(B) * size_t(nh) * size_t(hd));
-  Vec k(size_t(B) * size_t(nkv) * size_t(hd)), v(k.size()), tmp(static_cast<size_t>(hd));
-  Vec o(size_t(B) * size_t(nh) * size_t(hd)), ao(size_t(B) * size_t(H));
-  Vec g(size_t(B) * size_t(I)), u(size_t(B) * size_t(I)), mo(size_t(B) * size_t(H));
-  const double scale = 1.0 / std::sqrt(double(hd));
   for (int j = 0; j < d.layers; ++j) {
     const auto& l = dspark_layer(M, d, j);
-    const Vec& dK = s->K[size_t(l.kv)][0];
-    const Vec& dV = s->V[size_t(l.kv)][0];
-    for (int r = 0; r < B; ++r) norm(M, l.norm, &x[size_t(r) * size_t(H)], H, &h[size_t(r) * size_t(H)]);
-    lin(M, l.q, h.data(), B, H, nh * hd, q.data(), B);
-    lin(M, l.k, h.data(), B, H, nkv * hd, k.data(), B);
-    lin(M, l.v, h.data(), B, H, nkv * hd, v.data(), B);
-    // Block-uniform SWA window: every query in the block sees context [lo, ctx) plus all B block rows.
+    // One window for the block: every row sees the context its first row does and the whole block.
     const int lo = l.window > 0 ? std::max(0, ctx - l.window + 1) : 0;
-    const int n_ctx = ctx - lo;
-    const int n_keys = n_ctx + B;
-    Vec KA(size_t(n_keys) * size_t(nkv) * size_t(hd)), VA(KA.size());
-    if (n_ctx > 0) {
-      std::copy_n(dK.data() + size_t(lo) * size_t(nkv) * size_t(hd), size_t(n_ctx) * size_t(nkv) * size_t(hd), KA.data());
-      std::copy_n(dV.data() + size_t(lo) * size_t(nkv) * size_t(hd), size_t(n_ctx) * size_t(nkv) * size_t(hd), VA.data());
-    }
-    for (int r = 0; r < B; ++r)
-      for (int kh = 0; kh < nkv; ++kh) {
-        norm(M, l.k_norm, &k[(size_t(r) * size_t(nkv) + size_t(kh)) * size_t(hd)], hd, tmp.data());
-        rope(tmp.data(), ctx + r, d.theta, hd);
-        std::copy(tmp.begin(), tmp.end(), &KA[(size_t(n_ctx + r) * size_t(nkv) + size_t(kh)) * size_t(hd)]);
-        std::copy_n(&v[(size_t(r) * size_t(nkv) + size_t(kh)) * size_t(hd)], hd,
-                    &VA[(size_t(n_ctx + r) * size_t(nkv) + size_t(kh)) * size_t(hd)]);
-      }
-    for (int r = 0; r < B; ++r) {
-      const int qp = ctx + r;
-      for (int hh = 0; hh < nh; ++hh) {
-        norm(M, l.q_norm, &q[(size_t(r) * size_t(nh) + size_t(hh)) * size_t(hd)], hd, tmp.data());
-        rope(tmp.data(), qp, d.theta, hd);
-        attend(tmp.data(), KA.data(), VA.data(), n_keys, nkv, hd, hh / (nh / nkv), scale,
-               &o[(size_t(r) * size_t(nh) + size_t(hh)) * size_t(hd)]);
-      }
-    }
-    lin(M, l.o, o.data(), B, nh * hd, H, ao.data(), B);
-    for (size_t i = 0; i < x.size(); ++i) x[i] += ao[i];
-    for (int r = 0; r < B; ++r) norm(M, l.post_norm, &x[size_t(r) * size_t(H)], H, &h[size_t(r) * size_t(H)]);
-    lin(M, l.gate, h.data(), B, H, I, g.data(), B);
-    lin(M, l.up, h.data(), B, H, I, u.data(), B);
-    for (size_t i = 0; i < g.size(); ++i) g[i] = silu(g[i]) * u[i];
-    lin(M, l.down, g.data(), B, I, H, mo.data(), B);
-    for (size_t i = 0; i < x.size(); ++i) x[i] += mo[i];
+    block_layer(M, d, l, s->K[size_t(l.kv)][0], s->V[size_t(l.kv)][0], ctx, B,
+                [&](int) { return std::pair(lo, ctx + B); }, x);
   }
   Vec hn(size_t(B) * size_t(H));
   for (int r = 0; r < B; ++r) norm(M, d.norm, &x[size_t(r) * size_t(H)], H, &hn[size_t(r) * size_t(H)]);
@@ -1939,7 +1903,8 @@ void dspine_block(RefSeq* s, const flyx_dspine_block& d, int width) {
   Vec before(size_t(B) * H), rms(B), g(size_t(B) * d.rank);
   for (int j = 0; j < d.layers; ++j) {
     const auto& l = slayer(M, d, j);
-    block_layer(M, d, l, s->K[size_t(d.kv)][size_t(j)], s->V[size_t(d.kv)][size_t(j)], ctx, B, true, x);
+    block_layer(M, d, l, s->K[size_t(d.kv)][size_t(j)], s->V[size_t(d.kv)][size_t(j)], ctx, B,
+                block_keys(ctx, B, d.window, true), x);
     const bool last = j == d.layers - 1;  // the walk redoes the last write: what it started from
     flyx::ops::dspine_write(br, f64(M, l.read), f64(M, l.write), s->anchor, B, x.data(), last ? rms.data() : nullptr,
                             last ? g.data() : nullptr, last ? before.data() : nullptr);
