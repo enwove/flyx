@@ -87,6 +87,8 @@ the optional `trim` callback null. The shared KV pools still reclaim idle pages 
 The head and the dense layers compete for the device's room by the time a round saves for each byte held there. Off the
 device the head is read in place on every round. A dense layer whose MLP the CPU may run costs what that path costs, not
 its read over the link, so where layers' MLPs run on the CPU the head stays on the device ahead of them.
+The CPU reads those weights beside the ring's copies of other layers, so its rate is at most what the machine's DDR
+envelope (`runtime/offload/ddr_envelope.h`) shows the CPU reading beside the GPU's reads.
 
 ## Drafter weights
 

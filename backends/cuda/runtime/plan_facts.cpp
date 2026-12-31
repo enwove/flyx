@@ -29,6 +29,25 @@ void scan_moe_dtypes(const MoeBlock& moe, bool* has_q4k, bool* has_nvfp4, bool* 
     else if (w.planes.w) *has_bf16 = true;
   }
 }
+
+// What the CPU and the GPU read of the host's memory at the same time, measured once a model (cached per machine),
+// into `out`: the CPU's work on weights runs beside the ring's copies, whichever kernel does it.  Under plan_rates_mu.
+void report_shared_ddr(flyx_bmodel* m, flyx_plan_facts* out) {
+  if (m->ddr.points.empty()) {
+    m->ddr = machine_ddr_envelope(m->opt, m->verbose);
+    const int beside = threads_beside_gpu_reads(m->ddr);
+    if (m->verbose && beside > 0)
+      std::fprintf(stderr, "flyx-cuda: staging copies beside the GPU's DMA take up to %d threads (DDR envelope)\n",
+                   beside);
+  }
+  out->n_ddr = int32_t(std::min<size_t>(m->ddr.points.size(), FLYX_MAX_DDR_POINTS));
+  for (int i = 0; i < out->n_ddr; ++i) {
+    const DdrPoint& at = m->ddr.points[size_t(i)];
+    out->ddr[i].cpu_threads = at.cpu_threads;
+    out->ddr[i].gpu_read = at.gpu_read;
+    out->ddr[i].cpu_read = at.cpu_read;
+  }
+}
 }  // namespace
 
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
@@ -71,7 +90,8 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->exact_situ = exact_situ;
     if (!has_paged_moe) {
       // Pure dense Q4_K model: the dense MLP kernel's rates by round width, its one-row DRAM BW and its compute ceiling
-      // (cached_dense_cpu_mlp_rates: no MoE NVFP4 probes needed; < 1 ms on cached loads).
+      // (cached_dense_cpu_mlp_rates: no MoE NVFP4 probes needed; < 1 ms on cached loads), and the shared DDR envelope,
+      // which bounds them beside the streamed layers' copies.
       out->rounds = kNvfp4RoundsQ8;
       out->cpu_gpu_order = exact_situ;
       Q4KPanelRates qr{};
@@ -83,6 +103,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
           m->plan_q4k_rates_ready = true;
         }
         qr = m->plan_q4k_rates;
+        report_shared_ddr(m, out);
         out->cold_worker_threads = eff_threads;
       }
       out->hybrid_dot[kNvfp4RoundsQ8] = qr.bw_gbs * 1e9;
@@ -143,13 +164,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
         m->plan_rates = expert_path_rates(m->opt, nullptr, expert_k, cache_mxfp4 ? inter : 0);
         m->plan_rates_ready = true;
       }
-      if (has_paged_moe && m->ddr.points.empty()) {
-        m->ddr = machine_ddr_envelope(m->opt, m->verbose);
-        const int beside = threads_beside_gpu_reads(m->ddr);
-        if (m->verbose && beside > 0)
-          std::fprintf(stderr, "flyx-cuda: staging copies beside the GPU's DMA take up to %d threads (DDR envelope)\n",
-                       beside);
-      }
+      report_shared_ddr(m, out);
       r = m->plan_rates;
       out->cold_worker_threads = effective_hybrid_threads(m->opt);
     }
@@ -181,12 +196,6 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     }
     out->cpu_threads = r.cpu_threads;
     out->hybrid_threads = r.hybrid_threads;
-    out->n_ddr = int32_t(std::min<size_t>(m->ddr.points.size(), FLYX_MAX_DDR_POINTS));
-    for (int i = 0; i < out->n_ddr; ++i) {
-      out->ddr[i].cpu_threads = m->ddr.points[size_t(i)].cpu_threads;
-      out->ddr[i].gpu_read = m->ddr.points[size_t(i)].gpu_read;
-      out->ddr[i].cpu_read = m->ddr.points[size_t(i)].cpu_read;
-    }
     return 0;
   } catch (const std::exception& e) {
     return fail_exception(e, "plan_facts: ");
