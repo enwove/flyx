@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The CUDA backend's internals, shared by its host sources:
-//   backend.cpp         the ABI table, probe, open, close
+//   backend.cpp         the ABI table, probe, close, the layouts entered
+//   open_model.cpp      the open: the options settled, the model bound
 //   options.cpp         the table of the options (BackendOptions), its parser and description
 //   blocks.h the model as blocks and the state table
 //   loader/bind*.cpp    the description's tables -> blocks and state, weights laid out for the kernels
@@ -3031,6 +3032,8 @@ bool resolve_tuning(BackendOptions* r, std::string* why);
 void take_table_counts(BackendOptions* r);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d);
+// flyx_backend_api::open (open_model.cpp).
+int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out);
 // QSA prefill staging shape and lifetime (runtime/state.cpp; ensure/release require m->prefill_mu held).
 void init_qsa_stage_shape(flyx_bmodel* m);
 bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom);
