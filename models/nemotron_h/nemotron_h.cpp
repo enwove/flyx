@@ -129,34 +129,21 @@ int NemotronH::moe(int layer, const Config& c) {
   Tables& T = tables_;
   const std::string blk = "blk." + std::to_string(layer) + ".";
   const int H = c.hidden, I = c.expert_inter, E = c.n_experts, S = c.shared_inter;
-  flyx_block b{};
-  b.kind = FLYX_BLOCK_MOE;
+  flyx_block b = Tables::moe_block(H, I, E, c.top_k);
   auto& m = b.moe;
-  m.hidden = H;
-  m.inter = I;
-  m.n_experts = E;
-  m.top_k = c.top_k;
   m.gating = 1;
-  m.norm_weights = 1;
   m.norm_eps = 1e-20f;
   m.route_scale = c.route_scale;
   m.act = FLYX_MOE_RELU2;
   m.norm = T.norm(blk + "attn_norm.weight", H, 0.0, c.eps);
   m.router = T.weight(blk + "ffn_gate_inp.weight", {E, H});
   m.router_bias = T.weight(blk + "exp_probs_b.bias", {E});
-  m.router_logit_b = -1;
-  m.gate = m.up = -1;
   m.gate_up = T.weight(blk + "ffn_up_exps.weight", {E, I, H});  // FLYX_MOE_RELU2: up alone
   m.down = T.weight(blk + "ffn_down_exps.weight", {E, H, I});
-  m.gate_b = m.up_b = m.down_b = -1;
   m.has_shared = 1;
   m.shared_inter = S;
-  m.shared_gate = m.shared_router = -1;
   m.shared_up = T.weight(blk + "ffn_up_shexp.weight", {S, H});
   m.shared_down = T.weight(blk + "ffn_down_shexp.weight", {H, S});
-  m.post_conv = m.res_query = -1;
-  m.loop_ctrl_down = m.loop_ctrl_gain = m.loop_ctrl_forget = -1;
-  m.sconv = -1;
   return T.block(b);
 }
 

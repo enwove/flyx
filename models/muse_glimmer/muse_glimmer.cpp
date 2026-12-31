@@ -131,18 +131,11 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
     e.has_norm = 1;
     e.norm = T.norm("muse.embed_norm", H, 0.0, c.eps);
   }
-  {  // logits cap * tanh(logit_scale * z / cap): the head scales, then softcaps
-    flyx_block hb{};
-    hb.kind = FLYX_BLOCK_HEAD;
-    hb.head.hidden = H;
-    hb.head.vocab = c.vocab;
-    hb.head.norm = T.norm(n("target.norm"), H, 0.0, c.eps);
-    hb.head.w = T.weight(n("target.lm_head"), {c.vocab, H});
-    hb.head.softcap = float(c.softcap);
-    hb.head.logit_scale = float(c.logit_scale);
-    if (peft) hb.head.lora = T.lora(peft, "target.head", c.vocab, H);
-    head_ = T.block(hb);
-  }
+  // logits cap * tanh(logit_scale * z / cap): the head scales, then softcaps
+  head_ = T.head_block(H, c.vocab, embed_, 0.0, c.eps, n);
+  T.at(head_).head.softcap = float(c.softcap);
+  T.at(head_).head.logit_scale = float(c.logit_scale);
+  if (peft) T.at(head_).head.lora = T.lora(peft, "target.head", c.vocab, H);
   for (int i = 0; i < c.layers; ++i) {
     const std::string p = "target.L" + std::to_string(i) + ".";
     const bool sliding = c.sliding[size_t(i)] != 0;

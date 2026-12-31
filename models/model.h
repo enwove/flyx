@@ -90,6 +90,9 @@ struct DrafterSources {
 // none when the options say so.  EAGLE-4 and a DSpark GGUF both given are refused unless one is named.
 bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vector<Drafter>* out, std::string* err);
 
+// A norm a block does not have.
+inline constexpr flyx_norm kNoNorm{-1, 0, 0.0, 0.0};
+
 // Parameters for building a standard dense-decoder attention block via Tables::attn_block().
 struct AttnBlockSpec {
   int hidden, n_heads, n_kv, head_dim, rot_dim;
@@ -199,6 +202,9 @@ class Tables {
   int head_block(int hidden, int vocab, int embed_block_idx, double norm_offset, double eps, const NameFn& n);
   int attn_block(const std::string& prefix, const AttnBlockSpec& s, const NameFn& n);
   int mlp_block(const std::string& prefix, int hidden, int inter, double norm_offset, double eps, const NameFn& n);
+  // An MoE block with none of its optional parts: every weight, norm, block and state it may name is none, the kept
+  // experts' weights are normalized and not scaled.  Its architecture gives it the weights and parts it has.
+  static flyx_block moe_block(int hidden, int inter, int n_experts, int top_k);
   // How weights round their inputs: `how` (ModelOptions::activations) PREFILL[/DECODE], the inputs of passes of more
   // rows then of rounds (the same where left out): "" = each format's default, "exact" = the formats' own rounding in
   // every pass, "q8" = GGML blocks' 8 bits (their default), "nvfp4/bf16" (or "nvfp4") = every 2D NVFP4 weight takes

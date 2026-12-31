@@ -232,8 +232,7 @@ int build_eagle4(Tables& T, const Eagle4Spec& spec, const TargetSpec& t) {
   b.embed = t.embed;
   b.fc = T.weight(dn("draft.fc"), {H, int64_t(b.n_taps) * t.hidden});
   for (int i = 0; i < FLYX_EAGLE4_MAX_TAPS; ++i)
-    b.fc_norm[i] = i < b.n_taps ? T.norm(dn("draft.fc_norm." + std::to_string(i)), t.hidden, 0.0, eps)
-                                : flyx_norm{-1, 0, 0.0, 0.0};
+    b.fc_norm[i] = i < b.n_taps ? T.norm(dn("draft.fc_norm." + std::to_string(i)), t.hidden, 0.0, eps) : kNoNorm;
   b.in_norm = T.norm(dn("draft.L0.in_norm"), H, 0.0, eps);
   b.hidden_norm = T.norm(dn("draft.L0.hidden_norm"), H, 0.0, eps);
   b.post_norm = T.norm(dn("draft.L0.post_norm"), H, 0.0, eps);

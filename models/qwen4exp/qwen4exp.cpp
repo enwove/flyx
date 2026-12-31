@@ -262,7 +262,7 @@ int Decoder::hc_block(int phase, const std::string& prefix, int rank, double eps
 // of its own, its projection written for SCATTER.  In a plain residual it is the residual normed by the layer's
 // weight (llama.cpp's names, as Qwen3.5's), and the block adds its projection.
 flyx_norm Decoder::input_norm(const std::string& name, double eps) {
-  return hc_ ? flyx_norm{-1, 0, 0.0, 0.0} : tables_.norm(name, h_, 0, eps);
+  return hc_ ? kNoNorm : tables_.norm(name, h_, 0, eps);
 }
 
 // A plain layer's FFN norm: post_attention_norm, as llama.cpp names Qwen3.5's (Transformers' post_attention_layernorm,
@@ -426,7 +426,7 @@ int Decoder::mlp_block(const std::string& p, const GgufMeta& m, double eps) {
   f.hidden = h_;
   f.inter = m.count("feed_forward_length");
   f.body_only = hc_ ? 1 : 0;
-  f.norm = hc_ ? flyx_norm{-1, 0, 0.0, 0.0} : tables_.norm(ffn_norm_name(p), h_, 0, eps);
+  f.norm = hc_ ? kNoNorm : tables_.norm(ffn_norm_name(p), h_, 0, eps);
   // gate and up as one matrix of their rows, as llama.cpp's converters write some families' (ffn_gate_up)
   tables_.split_merged(p, "ffn_gate_up.weight", "ffn_gate.weight", f.inter, "ffn_up.weight", f.inter);
   f.gate = tables_.weight(p + "ffn_gate.weight", {f.inter, h_});
@@ -436,22 +436,15 @@ int Decoder::mlp_block(const std::string& p, const GgufMeta& m, double eps) {
 }
 
 int Decoder::moe_block(const std::string& p, const GgufMeta& m, double eps) {
-  flyx_block b{};
-  b.kind = FLYX_BLOCK_MOE;
+  flyx_block b = Tables::moe_block(h_, m.count("expert_feed_forward_length"), m.count("expert_count"),
+                                   m.count("expert_used_count"));
   auto& f = b.moe;
-  f.hidden = h_;
   f.body_only = hc_ ? 1 : 0;
-  f.norm.w = f.router_bias = f.res_query = f.post_conv = f.sconv = -1;
   if (!hc_) f.norm = tables_.norm(ffn_norm_name(p), h_, 0, eps);
-  f.gate_b = f.up_b = f.down_b = f.router_logit_b = -1;
-  f.n_experts = m.count("expert_count");
-  f.top_k = m.count("expert_used_count");
-  f.inter = m.count("expert_feed_forward_length");
   require(f.top_k <= f.n_experts, "invalid routed expert count");
   // Routing as Transformers' Qwen4Exp: a softmax over every expert, the top_k kept and their weights normalized
   // (norm_topk_prob).  llama.cpp's keys where a file has them: expert_weights_norm (norm_topk_prob), the gate's
   // function (1 softmax, 2 sigmoid) and a scale on the kept weights (0: none).
-  f.norm_weights = 1;
   if (m.has("expert_weights_norm")) {
     require(m.at("expert_weights_norm").is_boolean(), "expert_weights_norm: not a boolean");
     f.norm_weights = m.at("expert_weights_norm").get<bool>() ? 1 : 0;
@@ -459,7 +452,6 @@ int Decoder::moe_block(const std::string& p, const GgufMeta& m, double eps) {
   const int gating = m.count_or("expert_gating_func", 1);
   require(gating == 1 || gating == 2, "expert_gating_func " + std::to_string(gating) + " (1 softmax or 2 sigmoid)");
   f.gating = gating == 2 ? 1 : 0;
-  f.route_scale = 1;
   if (m.has("expert_weights_scale")) {
     const auto& v = m.at("expert_weights_scale");
     require(v.is_number() && std::isfinite(v.get<double>()) && v.get<double>() >= 0,
@@ -475,9 +467,7 @@ int Decoder::moe_block(const std::string& p, const GgufMeta& m, double eps) {
   if (f.separate_gate_up) {
     f.gate = tables_.weight(p + "ffn_gate_exps.weight", {f.n_experts, f.inter, h_});
     f.up = tables_.weight(p + "ffn_up_exps.weight", {f.n_experts, f.inter, h_});
-    f.gate_up = -1;
   } else {
-    f.gate = f.up = -1;
     f.gate_up = tables_.weight(p + "ffn_gate_up_exps.weight", {f.n_experts, product(2, f.inter), h_});
   }
   f.down = tables_.weight(p + "ffn_down_exps.weight", {f.n_experts, h_, f.inter});
@@ -720,10 +710,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   std::vector<Drafter> requested;
   if (!choose(file, options, target, &requested, &err)) throw std::runtime_error(err);
 
-  flyx_block emb{};
-  emb.kind = FLYX_BLOCK_EMBED;
-  emb.embed = {h_, vocab_, tables_.weight("token_embd.weight", {vocab_, h_})};
-  embed_ = tables_.block(emb);
+  embed_ = tables_.embed_block(h_, vocab_, gguf_top_name);
 
   const int hc_expand = hc_ ? hc_block(FLYX_HC_EXPAND, "", rank_, eps_) : -1;
   std::vector<LayerBlocks> layers(static_cast<size_t>(n));
@@ -755,7 +742,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   head.kind = FLYX_BLOCK_HEAD;
   head.head.hidden = h_;
   head.head.vocab = vocab_;
-  head.head.norm = hc_ ? flyx_norm{-1, 0, 0.0, 0.0} : tables_.norm("output_norm.weight", h_, 0, eps_);
+  head.head.norm = hc_ ? kNoNorm : tables_.norm("output_norm.weight", h_, 0, eps_);
   // Tied embeddings (Qwen4-4B's tie_word_embeddings): a file without output.weight reads the embedding's table.
   head.head.w = tables_.has("output.weight") ? tables_.weight("output.weight", {vocab_, h_})
                                              : tables_.at(embed_).embed.table;

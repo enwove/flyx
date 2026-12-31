@@ -260,22 +260,15 @@ Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Con
   const int attn_id = T.block(ab);
 
   // MoE block
-  flyx_block mb{};
-  mb.kind = FLYX_BLOCK_MOE;
+  flyx_block mb = Tables::moe_block(H, c.inter, c.n_experts, c.top_k);
   auto& m = mb.moe;
-  m.hidden = H;
-  m.inter = c.inter;
-  m.n_experts = c.n_experts;
-  m.top_k = c.top_k;
   m.conv = c.conv;
   m.gating = 1;  // sigmoid
-  m.norm_weights = 1;
   m.route_scale = float(c.route_scale);
   m.norm_eps = 1e-20f;
   m.act = FLYX_MOE_SITU;
   m.situ_beta = float(c.situ_beta);
   m.situ_linear_beta = float(c.situ_linear_beta);
-  m.gate = m.up = m.gate_b = m.up_b = m.down_b = m.router_logit_b = -1;
   m.norm = T.norm(blk + "ffn_norm.weight", H, 0.0, c.eps);
   m.router = T.weight(blk + "ffn_gate_inp.weight", {c.n_experts, H});
   m.router_bias = T.has(blk + "exp_probs_b.bias") ? T.weight(blk + "exp_probs_b.bias", {c.n_experts}) : -1;
@@ -291,9 +284,6 @@ Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Con
     m.loop_ctrl_down = T.weight(blk + "loop_ffn_ctrl_down.weight", {c.gate_rank, 2 * H});
     m.loop_ctrl_gain = T.weight(blk + "loop_ffn_ctrl_gain.weight", {H, c.gate_rank});
     m.loop_ctrl_forget = T.weight(blk + "loop_ffn_ctrl_forget.weight", {H, c.gate_rank});
-  } else {
-    m.loop_rank = 0;
-    m.loop_ctrl_down = m.loop_ctrl_gain = m.loop_ctrl_forget = -1;
   }
   m.sconv = sc_id;
   m.sconv_offset = 2 * kv_dim + H;
@@ -412,33 +402,22 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
   n_phys_ = c.n_phys;
   max_bank_ = (c.n_phys / c.attn_res_block) + 2;
 
-  flyx_block eb{};
-  eb.kind = FLYX_BLOCK_EMBED;
-  eb.embed.hidden = c.hidden;
-  eb.embed.vocab = c.vocab_padded;
-  eb.embed.table = T.weight("token_embd.weight", {c.vocab_padded, c.hidden});
-  eb.embed.has_norm = 1;
-  eb.embed.norm = T.norm("token_embd_norm.weight", c.hidden, 0.0, c.eps);
-  embed_ = T.block(eb);
+  embed_ = T.embed_block(c.hidden, c.vocab_padded, gguf_top_name);
+  T.at(embed_).embed.has_norm = 1;
+  T.at(embed_).embed.norm = T.norm("token_embd_norm.weight", c.hidden, 0.0, c.eps);
 
   output_res_query_ = T.weight("output_res_query.weight", {c.hidden});
 
-  flyx_block hb{};
-  hb.kind = FLYX_BLOCK_HEAD;
-  hb.head.hidden = c.hidden;
-  hb.head.vocab = c.vocab_padded;
-  hb.head.norm = T.norm("output_norm.weight", c.hidden, 0.0, c.eps);
-  hb.head.w = T.has("output.weight") ? T.weight("output.weight", {c.vocab_padded, c.hidden}) : eb.embed.table;
-  hb.head.vocab_out = c.vocab_unpadded;
-  hb.head.softcap = float(c.softcap);
+  head_ = T.head_block(c.hidden, c.vocab_padded, embed_, 0.0, c.eps, gguf_top_name);
+  T.at(head_).head.vocab_out = c.vocab_unpadded;
+  T.at(head_).head.softcap = float(c.softcap);
   // A PEFT adapter given beside the model (--lora), on the physical layers' attention and routed experts and on the
   // head (its lora_b's rows the padded head's, past the vocabulary zero as the head's own are).
   const CompanionLora peft = find_lora(file,
                                        {"rel.q", "rel.k", "rel.v", "rel.o", "rel.gate", "rel.rel", "moe.gate", "moe.up",
                                         "moe.down", "head"},
                                        c.n_phys);
-  hb.head.lora = T.lora(peft, "target.head", c.vocab_padded, c.hidden);
-  head_ = T.block(hb);
+  T.at(head_).head.lora = T.lora(peft, "target.head", c.vocab_padded, c.hidden);
 
   // Unfold physical layers into execution order: prelude [0..core_start), core [core_start..core_end) x n_passes,
   // epilogue [core_end..n_phys).

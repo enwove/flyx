@@ -293,39 +293,24 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
 int Gemma4::moe_block(const std::string& p, const Config& c, int mlp, const Tables::NameFn& n) {
   Tables& T = tables_;
   const int H = c.hidden, E = c.n_experts, I = c.moe_inter;
-  flyx_block mb{};
-  mb.kind = FLYX_BLOCK_MOE;
+  flyx_block mb = Tables::moe_block(H, I, E, c.top_k);
   auto& m = mb.moe;
-  m.hidden = H;
-  m.inter = I;
-  m.n_experts = E;
-  m.top_k = c.top_k;
   m.gating = 0;
-  m.norm_weights = 1;
-  m.norm_eps = 0.f;
-  m.route_scale = 1.f;
   m.act = FLYX_MOE_GELU_TANH;
   m.norm = T.norm(n(p + "moe.norm"), H, 0.0, c.eps);
   m.router = T.weight(n(p + "moe.router"), {E, H});
-  m.router_bias = m.router_logit_b = -1;
   // An expert tensor in GGML's NVFP4 has its own [E] scales (`.scale` beside `.weight`), which Tables::weight binds.
   // Down's is not its own: it is expert_scale, as llama.cpp's converter folds the router's per_expert_scale into it,
   // and the block takes it once, there.
   if (T.has(n(p + "moe.gate_up"))) {
     m.gate_up = T.weight(n(p + "moe.gate_up"), {E, 2 * I, H});
-    m.gate = m.up = -1;
   } else {
-    m.gate_up = -1;
     m.gate = T.weight(n(p + "moe.gate"), {E, I, H});
     m.up = T.weight(n(p + "moe.up"), {E, I, H});
   }
   m.down = T.weight(n(p + "moe.down"), {E, H, I});
   flyx_weight& down = T.weights[size_t(m.down)];
   if (down.scale2 == T.tensor(n(p + "moe.expert_scale"))) down.scale2 = nullptr;
-  m.gate_b = m.up_b = m.down_b = -1;
-  m.post_conv = m.res_query = -1;
-  m.loop_ctrl_down = m.loop_ctrl_gain = m.loop_ctrl_forget = -1;
-  m.sconv = -1;
   m.has_router_norm = 1;
   m.router_norm = flyx_norm{-1, 0, 0.0, c.eps};
   m.router_in = T.weight(n(p + "moe.router_in"), {H});

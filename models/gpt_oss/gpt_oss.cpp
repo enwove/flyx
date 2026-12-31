@@ -114,34 +114,21 @@ bool GptOss::build(const ModelFile& file, const ModelOptions& o, std::string* er
     T.at(layers_.back()).attn.yarn = c.yarn;
 
     const std::string blk = "blk." + std::to_string(i) + ".";
-    flyx_block mb{};
-    mb.kind = FLYX_BLOCK_MOE;
+    flyx_block mb = Tables::moe_block(H, I, E, c.top_k);
     auto& m = mb.moe;
-    m.hidden = H;
-    m.inter = I;
-    m.n_experts = E;
-    m.top_k = c.top_k;
     m.gating = 0;        // softmax over every logit, then the k best normalised: a softmax over the k best's
-    m.norm_weights = 1;
-    m.norm_eps = 0.f;
-    m.route_scale = 1.f;
     m.act = FLYX_MOE_SWIGLU_OAI;
     m.act_alpha = kActAlpha;
     m.act_limit = kActLimit;
     m.norm = T.norm(blk + "post_attention_norm.weight", H, 0.0, c.eps);
     m.router = T.weight(blk + "ffn_gate_inp.weight", {E, H});
     m.router_logit_b = T.weight(blk + "ffn_gate_inp.bias", {E});
-    m.router_bias = -1;
-    m.gate_up = -1;
     m.gate = T.weight(blk + "ffn_gate_exps.weight", {E, I, H});
     m.up = T.weight(blk + "ffn_up_exps.weight", {E, I, H});
     m.down = T.weight(blk + "ffn_down_exps.weight", {E, H, I});
     m.gate_b = T.weight(blk + "ffn_gate_exps.bias", {E, I});
     m.up_b = T.weight(blk + "ffn_up_exps.bias", {E, I});
     m.down_b = T.weight(blk + "ffn_down_exps.bias", {E, H});
-    m.post_conv = m.res_query = -1;
-    m.loop_ctrl_down = m.loop_ctrl_gain = m.loop_ctrl_forget = -1;
-    m.sconv = -1;
     layers_.push_back(T.block(mb));
   }
   finish(H, c.vocab);
