@@ -390,11 +390,14 @@ void test_lookup_prices() {
   const std::vector<int> widths = {0, 3}, drafters = {-1, 0}, lookup = {3, 7}, narrower = {-1, 0};
   const std::vector<double> costs = {8., 10.};
   const auto source = range(1000, 512);
-  enum class Trial { cheap, expensive, untimed, fixed, shared, offload };
-  for (Trial trial : {Trial::cheap, Trial::expensive, Trial::untimed, Trial::fixed, Trial::shared, Trial::offload}) {
-    const std::vector<double> prices = {4., trial == Trial::offload ? 80. : 7.85};
+  enum class Trial { cheap, expensive, untimed, fixed, shared, offload, stale, losing };
+  for (Trial trial : {Trial::cheap, Trial::expensive, Trial::untimed, Trial::fixed, Trial::shared, Trial::offload,
+                      Trial::stale, Trial::losing}) {
+    const std::vector<double> prices = {4., trial == Trial::offload ? 80. : trial == Trial::losing ? 14. : 7.85};
     RoundCosts clock;
     clock.reset(prices, 0, &narrower);
+    if (trial == Trial::stale) clock.observe(1, int(source.size()), 9.);
+    if (trial == Trial::losing) clock.observe(1, int(source.size()), prices[1]);
     RoundChooser c;
     c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, nullptr, nullptr,
                 trial == Trial::fixed ? nullptr : &clock);
@@ -415,8 +418,9 @@ void test_lookup_prices() {
     bool narrow = true;
     for (int i = 0; i < 6; ++i) narrow &= step() == 3;
     check(narrow, "lookup pricing: verify the reply before probing a wider round");
-    const bool probe = trial == Trial::cheap || trial == Trial::expensive || trial == Trial::untimed;
-    check(step() == (probe ? 7 : 3), "lookup pricing: try the unseen width only at an affordable solo price");
+    const bool probe = trial == Trial::cheap || trial == Trial::expensive || trial == Trial::untimed ||
+                       trial == Trial::stale;
+    check(step() == (probe ? 7 : 3), "lookup pricing: try a stale or unseen width only at an affordable solo price");
     check(step() == (trial == Trial::cheap ? 7 : 3), "lookup pricing: keep a saving, no repeated costly or untimed probe");
   }
 
@@ -445,6 +449,29 @@ void test_lookup_prices() {
   check(offered.front().choice.lookup, "lookup pricing: a long verified shadow earns a measurement");
   c.cut(seq.size());
   check(!c.next(seq, 0).lookup, "lookup pricing: a rollback clears the verified run");
+
+  // A previous reply timed the best lookup. If the clock gives no reading on its retry,
+  // the next wider lookup cannot earn a measurement either.
+  const std::vector<double> old = {16.5, 34.};
+  RoundCosts previous;
+  previous.reset(old, 0);
+  previous.observe(0, int(source.size()), old.front());
+  RoundChooser retry;
+  retry.configure(&widths, &drafters, &costs, &lookup, nullptr, &old, nullptr, &seen, nullptr, &previous);
+  retry.begin(true);
+  seq = source;
+  append(&seq, source, 0, 64);
+  bool retried = false;
+  for (int i = 0; i < 24; ++i) {
+    const RoundChoice r = retry.next(seq, 0);
+    append(&seq, source, seq.size() - source.size(), size_t(r.width + 1));
+    retry.result(r, true, r.width, seq, 0, true, 0, -1, nullptr, nullptr, 0., false);
+    if (r.lookup) {
+      retried = r.width == 3 && i >= 4;
+      break;
+    }
+  }
+  check(retried && !retry.next(seq, 0).lookup, "lookup pricing: a stale width gets one try without a clock");
 }
 
 }  // namespace

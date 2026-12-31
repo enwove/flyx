@@ -108,7 +108,7 @@ void RoundChooser::begin(bool lookup, bool wide, bool adaptive) {
   run_width_ = 0;
   for (RunState& rs : runs_) rs = RunState{};  // each reply judges its own text
   full_runs_ = wide_rounds_ = 0;
-  confirmed_copy_ = untimed_width_ = 0;
+  confirmed_copy_ = checked_width_ = 0;
   wide_need_ = kWideNeed;
   wide_tokens_ = wide_ms_ = 0;
   look_ = kLookPriorDrafts;
@@ -211,24 +211,27 @@ int RoundChooser::lookup_pick(int max_lookup) const {
   return pref;
 }
 
-int RoundChooser::lookup_price_probe(int look, int max_lookup, double best_rate) const {
+int RoundChooser::lookup_price_probe(int look, int max_lookup, double rate, double drafted) const {
   // Require a full round's worth of verified matches, even if a long suffix of the prompt already repeats.
   // Only solo, automatically chosen rounds with a clock can teach the engine a price.
   const int matched = std::min(confirmed_copy_, proposal_copied_);
   if (matched < FLYX_MAX_ROWS || !lookup_costs_ || !lookup_cost_ || size_t(look) >= lookup_cost_->size() ||
       priced_.shared || plain_ == SIZE_MAX || widths_->size() == 1 || !cycle_.empty())
     return -1;
-  // Time the best lookup before trying its next wider neighbour. Keep the usual gate on wide passes.
+  // A previous reply can have measured only cold copies. On a verified run, check the best
+  // losing lookup here before trying its neighbour. Never force the same width twice.
   int k = look;
-  if (lookup_costs_->learned(size_t(k))) {
+  if (lookup_costs_->learned(size_t(k)) && (rate >= drafted || (*lookup_widths_)[size_t(k)] <= checked_width_)) {
     ++k;
-    if (k > max_lookup || size_t(k) >= lookup_cost_->size() || lookup_costs_->learned(size_t(k))) return -1;
+    if (k > max_lookup || size_t(k) >= lookup_cost_->size()) return -1;
   }
   const int w = (*lookup_widths_)[size_t(k)];
-  if (w <= untimed_width_ || w > matched || (w >= FLYX_MAX_ROWS && !wide_ready())) return -1;
+  if (w <= checked_width_ || w > matched || (w >= FLYX_MAX_ROWS && !wide_ready())) return -1;
   // Spend at most the time of the confirmed copy at the winning rate. A costly transfer can still rule out a
   // probe: even a full round must be able to pay at the fastest reading RoundCosts::observe would admit.
-  const double price = lookup_cost(size_t(k)) * best_rate;
+  const double price = lookup_cost(size_t(k)) * std::max(rate, drafted);
+  // A previously timed width needs a longer run to justify a larger loss, even on a perfect copy.
+  if (lookup_costs_->learned(size_t(k)) && price - (w + 1) > matched * SpecController::kRetryShare) return -1;
   return price <= matched && price < RoundCosts::kClip * (w + 1) ? k : -1;
 }
 
@@ -239,7 +242,7 @@ int RoundChooser::lookup_due(int max_lookup, int context, bool* probe) const {
   const size_t i = static_cast<size_t>(spec_.preview(context, FLYX_MAX_ROWS - 1, true));
   const double drafted = spec_.round_tokens(i) / std::max(SpecController::kLeastMs, spec_.cost(i, context));
   const double rate = lookup_rate(size_t(look));
-  if (const int trial = lookup_price_probe(look, max_lookup, std::max(rate, drafted)); trial >= 0) return trial;
+  if (const int trial = lookup_price_probe(look, max_lookup, rate, drafted); trial >= 0) return trial;
   if (rate > drafted) return look;
   if (!probe_due_) return -1;
   *probe = true;
@@ -514,7 +517,8 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
   if (emitted) {
     if (round.lookup) {
       // The drafts put to the test: the accepted ones and the first rejected.
-      if (!costs_learned && confirmed_copy_ >= FLYX_MAX_ROWS) untimed_width_ = std::max(untimed_width_, round.width);
+      if (confirmed_copy_ >= FLYX_MAX_ROWS)
+        checked_width_ = costs_learned ? std::max(checked_width_, round.width) : kAnyRoom;
       if (round.width > 0) learn_lookup(launched_copied_, std::min(accepted, round.width), accepted < round.width);
       if (round.width <= FLYX_MAX_ROWS - 1) {
         full_runs_ = round.width == FLYX_MAX_ROWS - 1 && accepted >= round.width ? full_runs_ + 1
