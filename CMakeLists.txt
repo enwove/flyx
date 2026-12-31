@@ -283,6 +283,7 @@ add_library(flyx_core STATIC
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp
+  core/exec/bound_pass_rows.cpp
   core/exec/engine.cpp
   core/exec/engine_images.cpp
   core/exec/engine_load.cpp

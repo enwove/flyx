@@ -781,6 +781,7 @@ class Engine {
   // prompt that fills the context not kept (plan::settle_bound_pass_rows).  0: none.  Under resource_plan_mu().
   int priced_bound_pass_rows(const plan::UnifiedPlan& decode, const interfaces::BoundModelTree* bound_model,
                              int64_t post_ctx);
+  class BoundPassPricer;  // bound_pass_rows.cpp
   // Every session keeps room for prompt passes of `rows` rows on its bound decode layout from now on (the loaded
   // layout and its bills, bound_pass_rows_), the plan of passes wider than the shared buffers lowered; none where the
   // backend's sessions keep no room for such passes (seq_size bills none).  False: refused, the width kept before
