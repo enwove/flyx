@@ -602,7 +602,7 @@ bool needs_stack(const flyx_bmodel* m) {
 // Whether the model's paged weights are on the device under the live decode plan, for a round of several sequences:
 // every block's object and every expert group, whether a member's plan runs the block or not.  shared_round_rows asks
 // first, at each launch, under launch_batch's shared hold of the model's residency lock; the plan operations place
-// the weights and bind them under that lock held exclusive (enter_pass_plan's outer handler, without the lock,
+// the weights and bind them under that lock held exclusive (enter_plan's outer handler, without the lock,
 // may move weights' pinned copies to pageable memory and binds nothing).  The terms, each with what it stands for:
 //   decode_plan, first: the other terms read what a bind wrote (paged::bind_paged_weights), and that is the decode
 //     plan's only while it is the live plan of a model whose weights are paged objects (paged::has_paged_weights).

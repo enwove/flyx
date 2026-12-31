@@ -223,7 +223,8 @@ int PromptPass::settle() {
   leave_lead(s_);
   late_before(s_, n_, false);  // a checkpoint's rings this pass's rows would reach, ahead of it
   // The pass's context step writes its rows after every row before them.  A prefill plan's publish settled the rows
-  // kept before it (enter_pass_plan: its weights may have no pages here); these were kept with none published since.
+  // kept before it (layouts.cpp enter_plan: its weights may have no pages here); these were kept with none published
+  // since.
   settle_kept(s_);
   settle_fold(s_);  // the pass's gated delta nets start from the last round's state
   if (!flyx_room(s_->position + n_, s_->max_ctx)) return fail("context is full");

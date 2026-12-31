@@ -2,6 +2,7 @@
 // The CUDA backend's internals, shared by its host sources:
 //   backend.cpp         the ABI table, probe, close, the layouts entered
 //   open_model.cpp      the open: the options settled, the model bound
+//   layouts.cpp         the core's layouts taken: addresses reserved, weights placed, a pass plan entered
 //   options.cpp         the table of the options (BackendOptions), its parser and description
 //   blocks.h the model as blocks and the state table
 //   loader/bind*.cpp    the description's tables -> blocks and state, weights laid out for the kernels
@@ -995,7 +996,7 @@ struct BatchRounds {
   long launched = 0, captured = 0, rows = 0, sequences = 0, graphed = 0, by_sequence = 0;
   long draft_seqs = 0;
   std::mutex mu;
-  // seq_sides idle, for seq_free, drain_model_weight_streams and enter_pass_plan, which wait for streams before what
+  // seq_sides idle, for seq_free, drain_model_weight_streams and enter_plan, which wait for streams before what
   // the streams' launches read is unmapped or given back: a round that fails between the fork and the round's wait
   // for the joins leaves launches on them that no stream waits for, and fail_exception's wait for the device may
   // have been refused (context_failed).  The caller holds mu, or the model's residency_mu exclusive: a round, which
@@ -1842,7 +1843,7 @@ struct flyx_seq {
   // host mirror (valid whenever nothing is in flight)
   int position = 0, round = 0;
   // Whether this sequence's state on the paged slots (K/V, recurrent windows) is worth keeping across a resource
-  // publish (enter_pass_plan's preserve_resident_kv): set before a pass, a round, a restore or a snapshot load writes
+  // publish (layouts.cpp enter_plan's keep_state): set before a pass, a round, a restore or a snapshot load writes
   // any of it, cleared only when the position goes back to 0 (set_params).  Unlike `position` (which read_result moves
   // on without residency_mu while a publish may run) it is written only under residency_mu shared by the sequence's
   // own calls and read under it exclusive (paged::publish_keeps_state), so a publish between a round's launch and its
@@ -3034,6 +3035,13 @@ void take_table_counts(BackendOptions* r);
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d);
 // flyx_backend_api::open (open_model.cpp).
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out);
+// flyx_backend_api's entries for a resource plan (layouts.cpp).
+int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout);
+int place_weights(flyx_bmodel* m, const flyx_res_layout* layout);
+int enter_prefill(flyx_bmodel* m, const flyx_res_pass_plan* plan);
+int enter_decode(flyx_bmodel* m, const flyx_res_pass_plan* plan);
+// Waits for every stream that reads the model's weights, the rounds' expert cache settled with them.
+void drain_model_weight_streams(flyx_bmodel* m);
 // QSA prefill staging shape and lifetime (runtime/state.cpp; ensure/release require m->prefill_mu held).
 void init_qsa_stage_shape(flyx_bmodel* m);
 bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom);

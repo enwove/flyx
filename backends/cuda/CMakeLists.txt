@@ -145,7 +145,7 @@ set(FLYX_CUDA_HOST_SOURCES
   regions/drafters.cpp regions/gdn.cpp regions/hc.cpp regions/head.cpp regions/layers.cpp regions/linear.cpp
   regions/mlp.cpp regions/moe.cpp regions/paged_row_banks.cpp regions/plan.cpp regions/rel_attention.cpp)
 set(FLYX_CUDA_BIND_SOURCES
-  open_model.cpp loader/bind.cpp loader/bind_drafters.cpp loader/bind_vision.cpp loader/bind_skeleton.cpp
+  open_model.cpp layouts.cpp loader/bind.cpp loader/bind_drafters.cpp loader/bind_vision.cpp loader/bind_skeleton.cpp
   loader/adapters.cpp
   runtime/state.cpp runtime/row_needs.cpp runtime/row_buffers.cpp runtime/qsa_stage.cpp
   runtime/pass_rings.cpp runtime/startup_probe.cpp
