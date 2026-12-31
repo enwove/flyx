@@ -627,8 +627,8 @@ void split_timing(flyx_cold_split policy) {
   }
   check(t.begin(1, 1, 0, 100) == 0, "switch back when the handoff slows down");
 
-  // Replay the same graph: first a GPU fill, then a handoff without an answer, then a repeat
-  // of that expert. No worker reads the mailbox. Retire the timeout between replays.
+  // Replay a fill, an unanswered handoff, promotion and a hit. No worker reads the mailbox.
+  // Retire the timeout between replays.
   CacheRig rig(1, 2, 2, 64, 0, 2, /*vacant=*/2);
   HybridMailbox layout{}, *box = nullptr;
   const size_t bytes = hybrid_mailbox_layout(32, 2, &layout);
@@ -672,10 +672,15 @@ void split_timing(flyx_cold_split policy) {
   expert_cache_settle(cache, st);
   CK(cudaStreamEndCapture(st, &g));
   CK(cudaGraphInstantiate(&exec, g, 0));
-  for (int i = 0; i < 3; ++i) {
+  uint32_t unanswered = 0;
+  for (int i = 0; i < 4; ++i) {
     if (i == 1) {
       const int one = 1;
       CK(cuda_copy(id, &one, sizeof(one), cudaMemcpyHostToDevice));
+    }
+    if (i == 3) {
+      CK(cudaMemset(split.handed, 1, 2));
+      CK(cudaMemset(a.ids_out, 0xff, sizeof(int)));
     }
     CK(cudaGraphLaunch(exec, st));
     CK(cudaStreamSynchronize(st));
@@ -688,8 +693,13 @@ void split_timing(flyx_cold_split policy) {
           "promote a repeated lone miss");
     if (i == 1) {
       check(v.count == 1 && v.late, "unanswered handoff");
+      unanswered = v.gen;
       box->ticket = v.gen | kHybridRefused;
       CK(cudaMemset(busy, 0, sizeof(*busy)));
+    } else if (i >= 2) {
+      check(v.count == 0 && v.gen == unanswered && rig.read(a.ids_out, 1)[0] == 1 &&
+                rig.read(split.handed, 2) == std::vector<uint8_t>{0, 0} && rig.read(cache.head, 1)[0].fills == 2,
+            "promotion and hits keep the GPU route without reusing a stale handoff");
     }
   }
   cudaGraphExecDestroy(exec);

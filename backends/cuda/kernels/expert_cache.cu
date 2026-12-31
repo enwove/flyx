@@ -129,30 +129,11 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
   const int words = (E + 31) >> 5;
 
   for (int e = tid; e < E; e += kPlanThreads) s_routed[e] = 0;
-  if (tid == 0) s_busy = t.cpu_busy && *t.cpu_busy;
   const ExpertCacheLayerTables mine = t.layers[t.layer];
   const uint32_t tick = t.head->tick + 1;
   const uint32_t layers = t.head->layers;
   const int slots = t.head->slots, moves = t.head->moves;
-  // Protect the last round by actual age, even across clock wrap. Among eligible slots, age a reused expert
-  // half as fast as one seen only at admission. A stream of one-off routes then displaces fewer hot experts.
-  for (int s = 4 * tid; s < slots; s += 4 * kPlanThreads) {
-    const uint4 used = *reinterpret_cast<const uint4*>(t.slot_used + s);
-    const auto turn = [&](int i, uint32_t u) {
-      if (s + i >= slots) return kTaken;
-      // Even a cache smaller than a round's layer count can fill its vacant slots immediately.
-      // Zero is also a valid timestamp after wraparound, so confirm the name.
-      if (!u && t.slot_expert[s + i].vacant()) return 0u;
-      const uint32_t age = tick - u;
-      if (age < layers) return kTaken;
-      return ~(t.slot_reused[s + i] ? age - age / 2 : age);
-    };
-    *reinterpret_cast<uint4*>(s_turn + s) = make_uint4(turn(0, used.x), turn(1, used.y), turn(2, used.z), turn(3, used.w));
-  }
   __syncthreads();
-  for (int i = tid; i < moves; i += kPlanThreads) s_turn[t.moves[i].slot] = kTaken;
-  // The ids, here on.  The tables above are written by kernels with no pdl_trigger alone (this one, the moves' settling):
-  // what follows those starts at their end, however early this launch does.
   pdl_wait();
   for (int p = tid; p < pairs; p += kPlanThreads)
     if (const int e = ids[p]; unsigned(e) < unsigned(E)) s_routed[e] = 1;  // (a router's invalid id: no expert)
@@ -165,7 +146,6 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
     if (slot >= 0) {
       t.slot_used[slot] = tick;
       t.slot_reused[slot] = 1;
-      s_turn[slot] = kTaken;
     }
     const bool host = slot == kExpertCacheHost || slot == kExpertCacheDeferred;
     const uint32_t hit = __ballot_sync(~0u, !host);
@@ -179,15 +159,38 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
 
   int misses = 0;
   for (int w = 0; w < words; ++w) misses += __popc(s_miss[w]);
+  // A hit just wrote age zero. Only misses need to check for host readers or rank the slots.
+  if (misses) {
+    if (tid == 0) s_busy = t.cpu_busy && *t.cpu_busy;
+    // Protect the last round by actual age, even across clock wrap. Among eligible slots, age a reused expert
+    // half as fast as one seen only at admission. A stream of one-off routes then displaces fewer hot experts.
+    for (int s = 4 * tid; s < slots; s += 4 * kPlanThreads) {
+      const uint4 used = *reinterpret_cast<const uint4*>(t.slot_used + s);
+      const auto turn = [&](int i, uint32_t u) {
+        if (s + i >= slots) return kTaken;
+        // Even a cache smaller than a round's layer count can fill its vacant slots immediately.
+        // Zero is also a valid timestamp after wraparound, so confirm the name.
+        if (!u && t.slot_expert[s + i].vacant()) return 0u;
+        const uint32_t age = tick - u;
+        if (age < layers) return kTaken;
+        return ~(t.slot_reused[s + i] ? age - age / 2 : age);
+      };
+      *reinterpret_cast<uint4*>(s_turn + s) = make_uint4(turn(0, used.x), turn(1, used.y), turn(2, used.z), turn(3, used.w));
+    }
+    __syncthreads();
+    for (int i = tid; i < moves; i += kPlanThreads) s_turn[t.moves[i].slot] = kTaken;
+    __syncthreads();
+  }
   // The oldest-first selection exhausts vacancies before it names an occupied slot. A vacancy can receive
   // the copy directly, leaving the room available for moves whose victims may still be read this pass.
   const int vacant = t.head->vacant;
   const int room = vacant + t.room_experts - moves;
   // A late CPU job can outlive its round. Another sequence may run the next plan on this same layer.
   // Clear the new publish mask even then, but do not let an outbound copy reuse any of its host places.
+  const int pending = misses && !s_busy ? misses : 0;
   int handed = 0;
-  if constexpr (kSplit) handed = split_misses(t, *split, ids, pairs, s_miss, s_busy ? 0 : misses, s_turn, slots, room);
-  const int most = s_busy ? 0 : min(misses - handed, room);
+  if constexpr (kSplit) handed = split_misses(t, *split, ids, pairs, s_miss, pending, s_turn, slots, room);
+  const int most = min(pending - handed, room);
   int fills = 0;
   if (most > 0) {
     for (int w = warp; w < words; w += kPlanThreads / 32) {
