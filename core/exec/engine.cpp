@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/exec/load_ask.h"
 #include "core/exec/plans.h"
 #include "core/exec/session_room.h"
 #include "core/interfaces/options.h"
@@ -65,35 +66,6 @@ std::string activations_summary(const flyx_model_desc& d) {
   return out;
 }
 
-int32_t to_abi_vision_device(interfaces::VisionDeviceMode m) {
-  switch (m) {
-    case interfaces::VisionDeviceMode::kDisk: return FLYX_VISION_DEV_DISK;
-    case interfaces::VisionDeviceMode::kHost: return FLYX_VISION_DEV_HOST;
-    case interfaces::VisionDeviceMode::kGpu: return FLYX_VISION_DEV_GPU;
-    case interfaces::VisionDeviceMode::kAuto: return FLYX_VISION_DEV_AUTO;
-  }
-  return FLYX_VISION_DEV_DISK;
-}
-
-int32_t to_abi_vision_quant(interfaces::VisionQuantMode m) {
-  switch (m) {
-    case interfaces::VisionQuantMode::kQ8: return FLYX_VISION_QUANT_Q8;
-    case interfaces::VisionQuantMode::kExact: return FLYX_VISION_QUANT_EXACT;
-    case interfaces::VisionQuantMode::kNvfp4: return FLYX_VISION_QUANT_NVFP4;
-  }
-  return FLYX_VISION_QUANT_Q8;
-}
-
-int32_t to_abi_draft_weights(interfaces::DraftWeightsMode m) {
-  switch (m) {
-    case interfaces::DraftWeightsMode::kAuto: return FLYX_DRAFT_WEIGHTS_AUTO;
-    case interfaces::DraftWeightsMode::kNvfp4: return FLYX_DRAFT_WEIGHTS_NVFP4;
-    case interfaces::DraftWeightsMode::kQ8: return FLYX_DRAFT_WEIGHTS_Q8;
-    case interfaces::DraftWeightsMode::kExact: return FLYX_DRAFT_WEIGHTS_EXACT;
-  }
-  return FLYX_DRAFT_WEIGHTS_AUTO;
-}
-
 // Keep backend option validation at open. Only the effective values reach the planner.
 int kv_option_value(const std::string& text, int fallback) {
   if (text.empty()) return fallback;
@@ -136,6 +108,39 @@ class ReadAhead {
   std::atomic<bool> stop_{false};
   std::thread thread_;
 };
+
+// The names of a model's drafters that draft a block of rows (every one but an MTP layer), "+" between them.
+std::string block_drafters_of(const interfaces::Model& m) {
+  std::string names;
+  for (int d = 0; d < m.drafters(); ++d)
+    if (std::string_view(m.drafter_name(d)) != interfaces::drafter_mode_word(interfaces::DrafterMode::kMtp))
+      names += (names.empty() ? "" : "+") + std::string(m.drafter_name(d));
+  return names;
+}
+
+// The file opened with other drafters than the options name; null where it cannot be, or has no ModelTree so.
+std::unique_ptr<interfaces::Model> open_with(const ModelFile& file, const interfaces::ModelOptions& options) {
+  std::string why;
+  auto model = interfaces::open_model(file, options, &why);
+  return model && model->model_tree() ? std::move(model) : nullptr;
+}
+
+using LoadSetupModels = plan::SetupModels<std::unique_ptr<interfaces::Model>>;
+
+// What --auto took, and what it left out, where that is not what the options name.
+void say_setup(const std::string& auto_level, const std::string& reason, const plan::PromptPrecision& prompt,
+               const LoadSetupModels& models, const interfaces::Model& loaded) {
+  if (!reason.empty()) log::info("flyx: --auto %s: %s", auto_level.c_str(), reason.c_str());
+  if (!prompt.why.empty())
+    log::info("flyx: --auto %s: prompt attention in e4m3%s where the GPU and backend options allow it, %s",
+              auto_level.c_str(), prompt.mxfp8 ? " and prompt experts' inputs in MXFP8" : "", prompt.why.c_str());
+  if (models.in() == plan::SetupDrafters::kNoBlockDrafters)
+    log::info("flyx: drafter %s left out by --auto, as its line says (naming it with --drafter keeps it)",
+              block_drafters_of(*models.parked(plan::SetupDrafters::kEvery)).c_str());
+  if (models.in() == plan::SetupDrafters::kNoMtpLayer)
+    log::info("flyx: MTP layer left out beside drafter %s by --auto, as its line says (--drafter all keeps it)",
+              block_drafters_of(loaded).c_str());
+}
 
 }  // namespace
 
@@ -462,7 +467,8 @@ bool Engine::host_pinned(uint64_t* usage, uint64_t* cap) const {
   return !api_ || !api_->host_pinned || api_->host_pinned(usage, cap) == 0;
 }
 
-bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
+// The model before closed and what it left forgotten; opt_ from here on `opt` with what the environment says.
+void Engine::begin_load(const EngineOptions& opt, int session_limit) {
   close_model();
   dense_cpu_fits_.clear();
   packed_cpu_mlp_bytes_.clear();
@@ -487,36 +493,76 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   workspace_at_.clear();
   apply_environment(&opt_);
   placement_ = exec::placement_options(opt_.backend_options);
-  interfaces::VisionDeviceMode vdev = interfaces::VisionDeviceMode::kDisk;
-  interfaces::VisionQuantMode vquant = interfaces::VisionQuantMode::kQ8;
-  if (!interfaces::parse_vision_device(opt_.vision_device, &vdev, &opt_.vision_device, err)) return false;
-  if (!interfaces::parse_vision_quant(opt_.vision_quant, &vquant, &opt_.vision_quant, err)) return false;
+}
+
+bool Engine::read_load_options(LoadAsk* ask, std::string* err) {
+  if (!interfaces::parse_vision_device(opt_.vision_device, &ask->vision_device, &opt_.vision_device, err)) return false;
+  if (!interfaces::parse_vision_quant(opt_.vision_quant, &ask->vision_quant, &opt_.vision_quant, err)) return false;
   if (opt_.vision_max_tokens < 0)
     return *err = "invalid --vision-max-tokens (must be >= 0)", false;
   if (!opt_.vision) opt_.mmproj_file.clear();
-  interfaces::KvMethodSpec kv_method;
-  if (!interfaces::parse_kv_method(opt_.kv_method, &kv_method, err)) return false;
-  if (opt_.draft_trees && kv_method.kind == interfaces::KvMethodKind::kStrata)
+  if (!interfaces::parse_kv_method(opt_.kv_method, &ask->kv_method, err)) return false;
+  if (opt_.draft_trees && ask->reads_copy())
     return *err = "--draft-trees: strata attention reads chains of drafts only", false;
-  host_keep_.reset(opt_.verbose);
+  return true;
+}
+
+// The options given among the backend's that the engine reads itself, taken out of them into `ask` and opt_.
+bool Engine::take_backend_keys(LoadAsk* ask, std::string* err) {
+  std::string& text = ask->backend_options;
+  text = opt_.backend_options;
+  const auto take = [&](const char* key) {
+    std::string value = interfaces::backend_opt_get(text, key);
+    if (!value.empty()) text = interfaces::backend_opt_strip(text, key);
+    return value;
+  };
+  // draft_weights goes to the backend as flyx_open_options::draft_weights (ABI 48); an invalid value stays, so that the
+  // backend reports its normal option error.
+  if (const std::string value = interfaces::backend_opt_get(text, "draft_weights");
+      value.empty() || interfaces::parse_draft_weights(value, &ask->draft_weights, nullptr, nullptr))
+    text = interfaces::backend_opt_strip(text, "draft_weights");
+  // Legacy backend keys take precedence over the typed request once. An elastic retry can then pass disk
+  // without a stale vision=gpu overriding it at open.
+  if (const std::string value = take("vision");
+      !value.empty() && !interfaces::parse_vision_device(value, &ask->vision_device, &opt_.vision_device, err))
+    return false;
+  if (const std::string value = take("vision_quant");
+      !value.empty() && !interfaces::parse_vision_quant(value, &ask->vision_quant, &opt_.vision_quant, err))
+    return false;
+  if (const std::string value = take("ple");
+      !value.empty() && !interfaces::parse_ple_placement(value, &opt_.ple_placement, err))
+    return false;
+  if (const std::string value = take("ple_hot_mb"); !value.empty()) {
+    int mib = 0;
+    const char* end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, mib);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || mib < 0)
+      return *err = "ple_hot_mb requires a nonnegative integer MiB count", false;
+    opt_.ple_hot_bytes = uint64_t(mib) << 20;
+  }
+  return true;
+}
+
+// The model's file and those named beside it: its drafters', its LoRA adapter's, its vision projector's.
+bool Engine::open_files(const std::string& path, std::string* err) {
   if (!file_.open(path, err, opt_.allow_path, opt_.shards)) return false;
   apply_recommended(file_.header(), &opt_);
   for (const std::string& f : opt_.drafter_files)
     if (!file_.add(f, err, opt_.allow_path, ModelFile::CompanionRole::Drafter)) return false;
   if (!opt_.lora_file.empty() && !file_.add(opt_.lora_file, err, opt_.allow_path, ModelFile::CompanionRole::Lora))
     return false;
-  if (opt_.vision && !opt_.mmproj_file.empty()) {
-    // Said here, not as a companion the model's build finds no use for (which it names as no drafter it takes).
-    const std::vector<std::string> vision = interfaces::vision_architectures();
-    if (std::find(vision.begin(), vision.end(), file_.arch()) == vision.end())
-      return *err = "--mmproj " + opt_.mmproj_file + ": this build reads no vision projector beside a " +
-                    file_.arch() + " model (it serves text only): load it without one",
-             false;
-    if (!file_.add(opt_.mmproj_file, err, opt_.allow_path, ModelFile::CompanionRole::Projector)) return false;
-  }
-  const auto* ple = interfaces::ple_table(file_);
-  ReadAhead ahead;
-  if (!ple) ahead.start(file_);
+  if (!opt_.vision || opt_.mmproj_file.empty()) return true;
+  // Said here, not as a companion the model's build finds no use for (which it names as no drafter it takes).
+  const std::vector<std::string> vision = interfaces::vision_architectures();
+  if (std::find(vision.begin(), vision.end(), file_.arch()) == vision.end())
+    return *err = "--mmproj " + opt_.mmproj_file + ": this build reads no vision projector beside a " +
+                  file_.arch() + " model (it serves text only): load it without one",
+           false;
+  return file_.add(opt_.mmproj_file, err, opt_.allow_path, ModelFile::CompanionRole::Projector);
+}
+
+// The file's tokenizer and chat template.
+bool Engine::load_text(std::string* err) {
   if (!tok_.load(file_, err)) return false;
   // Chat: a file without a usable template still runs raw prompts; a template
   // the caller gave must work.
@@ -534,51 +580,105 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
                    *rule, tok_.n_tokens(), [&tok = tok_](int32_t id) -> std::string_view { return tok.token_bytes(id); })
              : nullptr;
   }
-  // The device first: the inputs NVFP4 weights take depend on it.
-  if (!load_backend(err)) return false;
+  return true;
+}
+
+// The model as the options name it (`mo`, given the device's part of them).
+bool Engine::open_load_model(const interfaces::ModelOptions& mo, bool drafters_unnamed, std::string* err) {
+  model_ = interfaces::open_model(file_, mo, err);
+  if (!model_) return false;
+  // A drafter the unified CUDA load has no ModelTree for: one AUTO chose (a companion `flyx pack` bundled or the Hub
+  // gave) is dropped, so the model loads without it; one the caller named is refused at the load's tree check.
+  if (unified_manifest_load_ && model_->drafters() > 0 && !model_->model_tree() && drafters_unnamed) {
+    interfaces::ModelOptions plain = mo;
+    plain.drafter = "none";
+    if (auto without = open_with(file_, plain)) {
+      const std::string why = model_->model_tree_refusal();
+      std::string names;
+      for (int d = 0; d < model_->drafters(); ++d) names += (d ? "+" : "") + std::string(model_->drafter_name(d));
+      log::info("flyx: drafter %s left out: the CUDA load has no ModelTree with it%s; naming it with --drafter refuses",
+                names.c_str(), (why.empty() ? std::string() : " (" + why + ")").c_str());
+      model_ = std::move(without);
+    }
+  }
+  return true;
+}
+
+// What the setups --auto may take depend on, but for the drafters it may leave out.
+plan::SetupFacts Engine::setup_facts(const LoadAsk& ask) const {
+  const bool strata = ask.reads_copy(), kv_auto = ask.kv_method.kind == interfaces::KvMethodKind::kAuto;
+  const bool switch_given = !interfaces::backend_opt_get(ask.backend_options, "strata_from").empty();
+  plan::SetupFacts facts;
+  facts.level = opt_.auto_level;
+  // The records name a model by the architecture it opens as, which its file may name otherwise (qwen4moe).
+  facts.model = plan::model_shape(interfaces::canonical_architecture(file_.arch()), *model_);
+  facts.ctx = asked_ctx();
+  facts.kv_given = opt_.kv != FLYX_KV_DEFAULT;
+  facts.kv = facts.kv_given ? opt_.kv_format() : model_->default_kv_format();
+  // Reads through the copy the caller asked for: --kv-method strata, or under auto a switch of their own below the
+  // context (--kv-gpu with K/V in host memory, strata_from).
+  facts.copy_named =
+      strata ||
+      (kv_auto && ((opt_.kv_gpu >= 0 && opt_.kv_gpu < facts.ctx && opt_.kv_ram != 0) || switch_given));
+  facts.copy_allowed = kv_auto && opt_.kv_gpu < 0 && opt_.kv_ram != 0 && !switch_given;
+  // Trees nobody asked for, only where the controller chooses the width: a pinned one (--width N) drafts the drafter's
+  // chain of N unless trees are asked for (its tree of N, plans.h build), so no tree round would need the exact K/V
+  // below.
+  facts.draft_trees_given = opt_.draft_trees;
+  facts.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative && opt_.width < 0 &&
+                                           model_->draft_trees_by_default() && !strata);
+  return facts;
+}
+
+// The K/V caches' method follows the setup (`copy`: reads through the low-bit copy): a tree round reads its context
+// exactly.
+void Engine::set_kv_method(const LoadAsk& ask, bool copy) {
+  kv_config_ = {};
+  kv_config_.gpu = opt_.kv_gpu;
+  kv_config_.ram = opt_.kv_ram;
+  kv_config_.copy_gpu = opt_.kv_copy_gpu;
+  if (opt_.draft_trees || ask.kv_method.kind == interfaces::KvMethodKind::kExact) return;
+  const auto option = [&](const char* key, int fallback) {
+    return kv_option_value(interfaces::backend_opt_get(ask.backend_options, key), fallback);
+  };
+  const int bits = ask.kv_method.bits;
+  kv_config_.method = ask.reads_copy() ? FLYX_KV_STRATA : FLYX_KV_AUTO;
+  kv_config_.method_arg = bits;
+  if (const int start = ask.reads_copy() ? -1 : option("strata_from", -1); start >= 0)
+    kv_config_.strata_from = start == 0 ? FLYX_STRATA_AT_ZERO : start;
+  kv_config_.take_indexer(interfaces::KvIndexerSpec::pair_indexer(
+      "strata-" + std::to_string(bits) + "bit", bits, option("strata_denom", kv_storage::strata_default_denom(bits)),
+      option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
+      option("strata_recent", 0)));
+  kv_config_.split_open = copy;
+  if (copy) kv_config_.split_at(std::min(kLeastExactKv, asked_ctx()));
+}
+
+// What ends a reply and bounds it: the file's stop ids and the chat format's own (harmony's <|return|> and <|call|>),
+// the special tokens the vocabulary holds for them, where the template loaded is that format's alone.
+void Engine::take_reply_ends() {
+  eos_ = file_.eos_ids();
+  for (const std::string& text : chat_.stop_tokens()) {
+    const int32_t id = tok_.added_id(text);
+    if (tok_.special(id) && std::find(eos_.begin(), eos_.end(), id) == eos_.end()) eos_.push_back(id);
+  }
+  model_max_new_ = file_.max_new_tokens();
+  grammar_vocab_ = model_->desc().vocab;
+}
+
+bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
+  begin_load(opt, session_limit);
+  LoadAsk ask;
+  if (!read_load_options(&ask, err)) return false;
+  host_keep_.reset(opt_.verbose);
+  if (!open_files(path, err)) return false;
+  ReadAhead ahead;
+  if (!interfaces::ple_table(file_)) ahead.start(file_);
+  // The device before the model: the inputs NVFP4 weights take depend on it.
+  if (!load_text(err) || !load_backend(err)) return false;
   unified_manifest_load_ = backend_name_ == "cuda";
-
-  const std::string initial_backend_opts = opt_.backend_options;
-  const std::string req_dw_raw = interfaces::backend_opt_get(initial_backend_opts, "draft_weights");
-  interfaces::DraftWeightsMode req_dw = interfaces::DraftWeightsMode::kAuto;
-  const bool req_dw_valid =
-      req_dw_raw.empty() || interfaces::parse_draft_weights(req_dw_raw, &req_dw, nullptr, nullptr);
-  // Strip valid draft_weights= from the opaque options string and pass it via typed flyx_open_options::draft_weights
-  // (ABI 48); leave invalid values intact so the backend reports its normal option error.
-  std::string clean_backend_opts =
-      req_dw_valid ? interfaces::backend_opt_strip(initial_backend_opts, "draft_weights") : initial_backend_opts;
-  interfaces::DraftWeightsMode cur_dw = req_dw;
-
-  // Legacy backend keys take precedence over the typed request once. An elastic retry can then pass disk
-  // without a stale vision=gpu overriding it at open.
-  for (const char* key : {"vision", "vision_quant"}) {
-    const std::string value = interfaces::backend_opt_get(clean_backend_opts, key);
-    if (value.empty()) continue;
-    if (std::string_view(key) == "vision") {
-      if (!interfaces::parse_vision_device(value, &vdev, &opt_.vision_device, err)) return false;
-    } else if (!interfaces::parse_vision_quant(value, &vquant, &opt_.vision_quant, err)) {
-      return false;
-    }
-    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, key);
-  }
-
-  for (const char* key : {"ple", "ple_hot_mb"}) {
-    const auto value = interfaces::backend_opt_get(clean_backend_opts, key);
-    if (value.empty()) continue;
-    if (std::string_view(key) == "ple") {
-      if (!interfaces::parse_ple_placement(value, &opt_.ple_placement, err)) return false;
-    } else {
-      int mib = 0;
-      const char* end = value.data() + value.size();
-      const auto parsed = std::from_chars(value.data(), end, mib);
-      if (parsed.ec != std::errc{} || parsed.ptr != end || mib < 0) {
-        *err = "ple_hot_mb requires a nonnegative integer MiB count";
-        return false;
-      }
-      opt_.ple_hot_bytes = uint64_t(mib) << 20;
-    }
-    clean_backend_opts = interfaces::backend_opt_strip(clean_backend_opts, key);
-  }
+  if (!take_backend_keys(&ask, err)) return false;
+  ask.read_ahead = ahead.started();
 
   interfaces::ModelOptions mo;
   mo.drafter = opt_.drafter;
@@ -586,119 +686,41 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   mo.vision = opt_.vision;
   mo.activations = opt_.activations;
   mo.fp4_inputs = device_.fp4_inputs != 0;
-  model_ = interfaces::open_model(file_, mo, err);
-  if (!model_) return false;
-  // A drafter the unified CUDA load has no ModelTree for: one AUTO chose (a companion `flyx pack` bundled or the Hub
-  // gave) is dropped, so the model loads without it; one the caller named is refused at the load's tree check.
-  interfaces::DrafterMode drafter_mode = interfaces::DrafterMode::kAuto;
+  interfaces::DrafterMode named = interfaces::DrafterMode::kAuto;
   const bool drafters_unnamed =
-      interfaces::parse_drafter_mode(opt_.drafter, &drafter_mode) && drafter_mode == interfaces::DrafterMode::kAuto;
-  if (unified_manifest_load_ && model_->drafters() > 0 && !model_->model_tree() && drafters_unnamed) {
-    const std::string why = model_->model_tree_refusal();
-    interfaces::ModelOptions plain = mo;
-    plain.drafter = "none";
-    std::string plain_err;
-    if (auto without = interfaces::open_model(file_, plain, &plain_err); without && without->model_tree()) {
-      std::string names;
-      for (int d = 0; d < model_->drafters(); ++d) names += (d ? "+" : "") + std::string(model_->drafter_name(d));
-      const std::string note = "drafter " + names + " left out: the CUDA load has no ModelTree with it" +
-                               (why.empty() ? std::string() : " (" + why + ")") + "; naming it with --drafter refuses";
-      log::info("flyx: %s", note.c_str());
-      model_ = std::move(without);
-    }
-  }
+      interfaces::parse_drafter_mode(opt_.drafter, &named) && named == interfaces::DrafterMode::kAuto;
+  if (!open_load_model(mo, drafters_unnamed, err)) return false;
   // Block drafters nobody named (a drafter file, one packed with the model or found beside it): --auto keeps them where
   // the model drafts nothing without them and they cost it nothing on the GPU, or where the rounds of both, as measured
-  // on the model (plan::draft_records), give more tokens a second with them (plan::SetupSearch).  other_model: the
-  // model without them, which drafts with its MTP layer alone where it has one.
-  const auto block_drafters_of = [](const interfaces::Model& m) {
-    std::string names;
-    for (int d = 0; d < m.drafters(); ++d)
-      if (std::string_view(m.drafter_name(d)) != interfaces::drafter_mode_word(interfaces::DrafterMode::kMtp))
-        names += (names.empty() ? "" : "+") + std::string(m.drafter_name(d));
-    return names;
-  };
-  std::unique_ptr<interfaces::Model> other_model;
-  if (unified_manifest_load_ && opt_.speculative && drafters_unnamed && !block_drafters_of(*model_).empty()) {
+  // on the model (plan::draft_records), give more tokens a second with them (plan::SetupSearch).  without_blocks: the
+  // model without them, which drafts with its MTP layer alone where it has one; blocks_alone: the block drafters
+  // without that layer, the model opened as --drafter names them, where their rounds were measured too.
+  std::unique_ptr<interfaces::Model> without_blocks, blocks_alone;
+  const std::string blocks = block_drafters_of(*model_);
+  if (unified_manifest_load_ && opt_.speculative && drafters_unnamed && !blocks.empty()) {
     interfaces::ModelOptions without = mo;
     without.block_drafters = false;
-    std::string why;
-    if (auto m = interfaces::open_model(file_, without, &why); m && m->model_tree()) other_model = std::move(m);
+    without_blocks = open_with(file_, without);
   }
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
-  const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
-  // The records name a model by the architecture it opens as, which its file may name otherwise (qwen4moe).
-  const std::string arch = interfaces::canonical_architecture(file_.arch());
-  plan::SetupFacts facts;
-  facts.level = opt_.auto_level;
-  facts.model = plan::model_shape(arch, *model_);
-  facts.ctx = asked_ctx();
-  facts.kv_given = opt_.kv != FLYX_KV_DEFAULT;
-  facts.kv = facts.kv_given ? opt_.kv_format() : model_->default_kv_format();
-  // Reads through the copy the caller asked for: --kv-method strata, or under auto a switch of their own below the
-  // context (--kv-gpu with K/V in host memory, strata_from).
-  const bool switch_named = kv_method.kind == interfaces::KvMethodKind::kAuto &&
-                            ((opt_.kv_gpu >= 0 && opt_.kv_gpu < facts.ctx && opt_.kv_ram != 0) ||
-                             !interfaces::backend_opt_get(clean_backend_opts, "strata_from").empty());
-  facts.copy_named = strata || switch_named;
-  facts.copy_allowed = kv_method.kind == interfaces::KvMethodKind::kAuto && opt_.kv_gpu < 0 && opt_.kv_ram != 0 &&
-                       interfaces::backend_opt_get(clean_backend_opts, "strata_from").empty();
-  // Trees nobody asked for, only where the controller chooses the width: a pinned one (--width N) drafts the drafter's
-  // chain of N unless trees are asked for (its tree of N, plans.h build), so no tree round would need the exact K/V
-  // below.
-  facts.draft_trees_given = opt_.draft_trees;
-  facts.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative && opt_.width < 0 &&
-                                           model_->draft_trees_by_default() && !strata);
-  facts.block_drafters_offered = other_model != nullptr;
+  plan::SetupFacts facts = setup_facts(ask);
   plan::DraftTokens draft_tokens;
-  std::unique_ptr<interfaces::Model> alone_model;  // the block drafters without the MTP layer beside them
-  if (other_model) {
-    const std::string blocks = block_drafters_of(*model_);
+  if (without_blocks) {
     draft_tokens = plan::offered_draft_tokens(facts.model, model_->drafter(),
-                                              other_model->drafters() > 0 ? other_model->drafter() : "", blocks);
-    // Beside an MTP layer, the block drafters alone where their rounds were measured too: the model opened as
-    // --drafter names them.
+                                              without_blocks->drafters() > 0 ? without_blocks->drafter() : "", blocks);
     if (draft_tokens.alone > 0) {
       interfaces::ModelOptions alone = mo;
       alone.drafter = blocks;
-      std::string why;
-      if (auto m = interfaces::open_model(file_, alone, &why); m && m->model_tree()) alone_model = std::move(m);
-      else draft_tokens.alone = 0;
+      blocks_alone = open_with(file_, alone);
+      if (!blocks_alone) draft_tokens.alone = 0;
     }
   }
-  facts.mtp_layer_offered = alone_model != nullptr;
+  facts.block_drafters_offered = without_blocks != nullptr;
+  facts.mtp_layer_offered = blocks_alone != nullptr;
   plan::SetupSearch setups(plan::load_setups(facts), facts.ctx, draft_tokens);
-  // The model with every drafter, without the block drafters, without the MTP layer beside them: the one the setup
-  // opens is model_, the others wait.
-  plan::SetupModels<std::unique_ptr<interfaces::Model>> setup_models(std::move(other_model), std::move(alone_model));
-  // The K/V caches' method follows the setup: a tree round reads its context exactly.
-  const auto configure_kv = [&](bool copy) {
-    kv_config_ = {};
-    auto& tiers = kv_config_;
-    tiers.gpu = opt_.kv_gpu;
-    tiers.ram = opt_.kv_ram;
-    tiers.copy_gpu = opt_.kv_copy_gpu;
-    const bool exact = opt_.draft_trees;
-    if (!exact && kv_method.kind != interfaces::KvMethodKind::kExact) {
-      tiers.method = strata ? FLYX_KV_STRATA : FLYX_KV_AUTO;
-      tiers.method_arg = kv_method.bits;
-      if (!strata) {
-        const int start = kv_option_value(interfaces::backend_opt_get(clean_backend_opts, "strata_from"), -1);
-        if (start >= 0) tiers.strata_from = start == 0 ? FLYX_STRATA_AT_ZERO : start;
-      }
-      auto option = [&](const char* key, int fallback) {
-        return kv_option_value(interfaces::backend_opt_get(clean_backend_opts, key), fallback);
-      };
-      const int bits = kv_method.bits;
-      kv_config_.take_indexer(interfaces::KvIndexerSpec::pair_indexer(
-          "strata-" + std::to_string(bits) + "bit", bits,
-          option("strata_denom", kv_storage::strata_default_denom(bits)),
-          option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
-          option("strata_recent", 0)));
-      tiers.split_open = copy;
-      if (copy) tiers.split_at(std::min(kLeastExactKv, asked_ctx()));
-    }
-  };
+  // The one the setup opens is model_, the others wait.
+  LoadSetupModels models(std::move(without_blocks), std::move(blocks_alone));
+
   if (opt_.vision && !opt_.mmproj_file.empty() && !model_->vision())
     return *err = "--mmproj " + opt_.mmproj_file + ": file is not a supported vision projector (mmproj)", false;
   if (const std::string modes = activations_summary(model_->desc()); !modes.empty())
@@ -706,33 +728,25 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
               device_.fp4_inputs == 0 && modes.find("NVFP4 bf16") != std::string::npos
                   ? " (no FP4 tensor cores on this GPU)"
                   : "");
-  eos_ = file_.eos_ids();
-  // The chat format's own reply ends beside the file's (harmony's <|return|> and <|call|>), the special tokens the
-  // vocabulary holds for them: where the template loaded is that format's alone.
-  for (const std::string& text : chat_.stop_tokens()) {
-    const int32_t id = tok_.added_id(text);
-    if (tok_.special(id) && std::find(eos_.begin(), eos_.end(), id) == eos_.end()) eos_.push_back(id);
-  }
-  model_max_new_ = file_.max_new_tokens();
-  grammar_vocab_ = model_->desc().vocab;
-
+  take_reply_ends();
   // Token bytes, markers and stop ids are now fixed. Finish the CPU work before publishing the
   // engine, including on failed loads. An optional warm-up must not prevent serving plain text.
   std::future<void> vocab;
   if (opt_.prepare_reply_vocab && chat_.writes_reply_grammars())
     vocab = std::async([this] { grammar(); });
+
   // Each setup --auto may take is opened and solved, no weight read, until one is taken: that one loads.
   const EngineOptions opened_with = opt_;  // what load_unified starts from (it settles the context)
-  bool loaded = false;
   const auto named_flag = [&](const char* key) -> std::optional<bool> {
-    const auto value = interfaces::backend_opt_get(clean_backend_opts, key);
+    const auto value = interfaces::backend_opt_get(ask.backend_options, key);
     if (value.empty()) return std::nullopt;
     return value == "1";  // the backend validates the option
   };
   const plan::PromptOverrides overrides{named_flag("flash_fp8"), named_flag("moe_pass_mxfp8")};
+  bool loaded = false;
   plan::PromptPrecision prompt;
   while (const plan::LoadSetup* setup = loaded ? nullptr : setups.next()) {
-    setup_models.swap_in(*setup, model_);
+    models.swap_in(*setup, model_);
     decode_shape_.pool_fragment_room = compute_decode_pool_fragment_room();  // a setup passed over cleared it
     opt_ = opened_with;
     opt_.kv = setup->kv.format == kv_storage::KvFormat::nvfp4 ? FLYX_KV_NVFP4
@@ -741,25 +755,13 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     opt_.draft_trees = setup->draft_trees;
     prompt = plan::prompt_precision(facts.level, facts.model, setup->kv, {facts.kv, false}, facts.ctx, overrides);
     load_kv_geometry_.clear();
-    configure_kv(setup->kv.copy);
+    set_kv_method(ask, setup->kv.copy);
     std::string why;
-    loaded = load_unified(clean_backend_opts, to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
-                          to_abi_draft_weights(cur_dw), prompt, ahead.started(), &setups, &why);
+    loaded = load_unified(ask, prompt, &setups, &why);
     if (!loaded && setups.undecided()) setups.refuse(plan::SetupSearch::Refusal::kLoad, std::move(why));
   }
-  if (!loaded) *err = setups.refusal();
-  else if (const std::string reason = setups.reason(); !reason.empty())
-    log::info("flyx: --auto %s: %s", plan::auto_level_name(opt_.auto_level), reason.c_str());
-  if (loaded && !prompt.why.empty())
-    log::info("flyx: --auto %s: prompt attention in e4m3%s where the GPU and backend options allow it, %s",
-              plan::auto_level_name(opt_.auto_level), prompt.mxfp8 ? " and prompt experts' inputs in MXFP8" : "",
-              prompt.why.c_str());
-  if (loaded && setup_models.in() == plan::SetupDrafters::kNoBlockDrafters)
-    log::info("flyx: drafter %s left out by --auto, as its line says (naming it with --drafter keeps it)",
-              block_drafters_of(*setup_models.parked(plan::SetupDrafters::kEvery)).c_str());
-  if (loaded && setup_models.in() == plan::SetupDrafters::kNoMtpLayer)
-    log::info("flyx: MTP layer left out beside drafter %s by --auto, as its line says (--drafter all keeps it)",
-              block_drafters_of(*model_).c_str());
+  if (loaded) say_setup(plan::auto_level_name(opt_.auto_level), setups.reason(), prompt, models, *model_);
+  else *err = setups.refusal();
   if (vocab.valid()) {
     try {
       vocab.get();

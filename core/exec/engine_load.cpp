@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "core/exec/hardware_probe_registry.h"
+#include "core/exec/load_ask.h"
 #include "core/exec/load_manifests.h"
 #include "core/exec/plans.h"
 #include "core/exec/session_room.h"
@@ -97,6 +98,35 @@ std::string unsupported_load_option(const EngineOptions& opt) {
   return {};
 }
 
+int32_t to_abi_vision_device(interfaces::VisionDeviceMode m) {
+  switch (m) {
+    case interfaces::VisionDeviceMode::kDisk: return FLYX_VISION_DEV_DISK;
+    case interfaces::VisionDeviceMode::kHost: return FLYX_VISION_DEV_HOST;
+    case interfaces::VisionDeviceMode::kGpu: return FLYX_VISION_DEV_GPU;
+    case interfaces::VisionDeviceMode::kAuto: return FLYX_VISION_DEV_AUTO;
+  }
+  return FLYX_VISION_DEV_DISK;
+}
+
+int32_t to_abi_vision_quant(interfaces::VisionQuantMode m) {
+  switch (m) {
+    case interfaces::VisionQuantMode::kQ8: return FLYX_VISION_QUANT_Q8;
+    case interfaces::VisionQuantMode::kExact: return FLYX_VISION_QUANT_EXACT;
+    case interfaces::VisionQuantMode::kNvfp4: return FLYX_VISION_QUANT_NVFP4;
+  }
+  return FLYX_VISION_QUANT_Q8;
+}
+
+int32_t to_abi_draft_weights(interfaces::DraftWeightsMode m) {
+  switch (m) {
+    case interfaces::DraftWeightsMode::kAuto: return FLYX_DRAFT_WEIGHTS_AUTO;
+    case interfaces::DraftWeightsMode::kNvfp4: return FLYX_DRAFT_WEIGHTS_NVFP4;
+    case interfaces::DraftWeightsMode::kQ8: return FLYX_DRAFT_WEIGHTS_Q8;
+    case interfaces::DraftWeightsMode::kExact: return FLYX_DRAFT_WEIGHTS_EXACT;
+  }
+  return FLYX_DRAFT_WEIGHTS_AUTO;
+}
+
 }  // namespace
 
 std::string fit_refusal_reason(const std::string& resource, const std::string& detail) {
@@ -171,168 +201,137 @@ struct Engine::LoadRoom {
   exec::CommittedRoom committed;
 };
 
-bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi, int dw_abi,
-                          const plan::PromptPrecision& prompt, bool ahead_started, plan::SetupSearch* setups,
-                          std::string* err) {
+// Where the model's file table (`ple`; null: none) goes: as the options say, and under auto a table with no file to
+// read whole on the host, and one it can read where auto_file_table_placement says (DISK reads rows through a row cache
+// of ple_hot_bytes, none at 0).
+int Engine::table_placement(const LoadAsk& ask, const flyx_tensor_view* ple, uint64_t host_room, int ctx) const {
+  if (!ple || opt_.ple_placement != FLYX_PLE_AUTO) return opt_.ple_placement;
+  if (!ple->read_at) return FLYX_PLE_HOST;
+  plan::FitRoom room;
+  room.host = host_room;
+  room.ple_hot_bytes = opt_.ple_hot_bytes;
+  // What the load may pin: --backend-opt pinned_host_mb where given, never more than the backend says the process
+  // may still pin, and none where it cannot tell and nothing is given.
+  uint64_t pinned_usage = 0, pinned_cap = 0;
+  const bool pinned_known = host_pinned(&pinned_usage, &pinned_cap);
+  if (placement_.pinned_host_mb >= 0)
+    room.pinned = std::min<uint64_t>(uint64_t(placement_.pinned_host_mb), UINT64_MAX >> 20) << 20;
+  else if (!pinned_known)
+    room.pinned = 0;
+  if (pinned_known && pinned_cap)
+    room.pinned = std::min(room.pinned, pinned_cap - std::min(pinned_cap, pinned_usage));
+  // The host memory the K/V may take after the open, as the options plan it: --kv-ram's bytes, which bound the host
+  // K/V of every session; else what the load leaves, where positions past --kv-gpu go to host memory (--kv-ram auto)
+  // or a context read through its low-bit copy keeps its exact K/V there (--kv-method strata, or auto's switch set
+  // inside the context); else, unless --kv-ram 0 keeps every position on the GPU, the K/V of the QSA layers the
+  // backend may host, for every session the load holds at the whole context.  Not counted: the K/V a layout puts in
+  // host memory where a context's K/V outgrows the GPU on its own, which only the open sizes.
   const auto& tiers = kv_config_;
-  const double t_load0 = os::now_ms();
-  load_reads_ = LoadReads::Record{};
+  const bool kv_tier_on_host = tiers.gpu >= 0 && tiers.gpu < ctx && tiers.ram < 0;
+  const bool kv_copy_read = tiers.force_indexed(ctx).value_or(false);
+  uint64_t host_kv = 0;
+  if (tiers.ram > 0)
+    host_kv = uint64_t(tiers.ram);
+  else if (kv_tier_on_host || kv_copy_read)
+    host_kv = UINT64_MAX;
+  else if (tiers.ram != 0)
+    host_kv = qsa_host_kv_bytes(*api_, model_->desc(), ask.backend_options.c_str(), int32_t(opt_.kv_format()), ctx,
+                                sessions_.limit() > 0 ? sessions_.limit() : kDefaultSessions);
+  return auto_file_table_placement(model_->desc(), ple->nbytes, device_, room, host_kv);
+}
 
-  auto fail_load = [&](const std::string& r) {
-    close_model();
-    return *err = r, false;
-  };
-
-  if (generations() != 0)
-    return fail_load(fit_refusal_reason("unknown_room", "unified load requires no active generations"));
-
-  if (const auto why = unsupported_load_option(opt_); !why.empty()) return fail_load(why);
-  // Only device slots need a bound VA geometry. Host caches have exactly max_ctx entries and
-  // no device round headroom. The reference backend validates the same manifests with static sizes.
-  if (unified_manifest_load_ && (!flyx_backend_has_resource_plan(api_) || !api_->seq_kv_geometry))
-    return fail_load("unified CUDA loading requires resource plan entry points and seq_kv_geometry. Use a matching CUDA backend.");
-
-  const int target_ctx = asked_ctx();
-  opt_.ctx_max = opt_.ctx_max || (!opt_.ctx_given && opt_.max_ctx == 0);
-  if (target_ctx <= 0 || target_ctx > interfaces::kMaxContext)
-    return fail_load("invalid context length " + std::to_string(target_ctx));
-  opt_.max_ctx = target_ctx;
-
-  const auto* ple = interfaces::ple_table(file_);
-  const uint64_t ple_host_room =
+// The model opened in the backend, on CUDA its metadata alone, and what the open handle says of itself.
+bool Engine::open_load_backend(const LoadAsk& ask, const plan::PromptPrecision& prompt, plan::SetupSearch* setups,
+                               std::string* err) {
+  const flyx_tensor_view* ple = interfaces::ple_table(file_);
+  loaded_open_ = flyx_open_options{};
+  loaded_open_text_ = ask.backend_options;
+  flyx_open_options& oo = loaded_open_;
+  oo.max_ctx = opt_.max_ctx;
+  oo.verbose = opt_.verbose;
+  oo.ple_host_room =
       plan::ple_host_room(os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_.profile());
-  // Auto keeps a table with no file to read whole on the host, and one it can read where auto_file_table_placement
-  // says (DISK reads rows through a row cache of ple_hot_bytes, none at 0).
-  int ple_placement = opt_.ple_placement;
-  if (ple && ple_placement == FLYX_PLE_AUTO && !ple->read_at) {
-    ple_placement = FLYX_PLE_HOST;
-  } else if (ple && ple_placement == FLYX_PLE_AUTO) {
-    plan::FitRoom room;
-    room.host = ple_host_room;
-    room.ple_hot_bytes = opt_.ple_hot_bytes;
-    // What the load may pin: --backend-opt pinned_host_mb where given, never more than the backend says the process
-    // may still pin, and none where it cannot tell and nothing is given.
-    uint64_t pinned_usage = 0, pinned_cap = 0;
-    const bool pinned_known = host_pinned(&pinned_usage, &pinned_cap);
-    if (placement_.pinned_host_mb >= 0)
-      room.pinned = std::min<uint64_t>(uint64_t(placement_.pinned_host_mb), UINT64_MAX >> 20) << 20;
-    else if (!pinned_known)
-      room.pinned = 0;
-    if (pinned_known && pinned_cap)
-      room.pinned = std::min(room.pinned, pinned_cap - std::min(pinned_cap, pinned_usage));
-    // The host memory the K/V may take after the open, as the options plan it: --kv-ram's bytes, which bound the host
-    // K/V of every session; else what the load leaves, where positions past --kv-gpu go to host memory (--kv-ram auto)
-    // or a context read through its low-bit copy keeps its exact K/V there (--kv-method strata, or auto's switch set
-    // inside the context); else, unless --kv-ram 0 keeps every position on the GPU, the K/V of the QSA layers the
-    // backend may host, for every session the load holds at the whole context.  Not counted: the K/V a layout puts in
-    // host memory where a context's K/V outgrows the GPU on its own, which only the open sizes.
-    const bool kv_tier_on_host = tiers.gpu >= 0 && tiers.gpu < target_ctx && tiers.ram < 0;
-    const bool kv_copy_read = tiers.force_indexed(target_ctx).value_or(false);
-    uint64_t host_kv = 0;
-    if (tiers.ram > 0)
-      host_kv = uint64_t(tiers.ram);
-    else if (kv_tier_on_host || kv_copy_read)
-      host_kv = UINT64_MAX;
-    else if (tiers.ram != 0)
-      host_kv = qsa_host_kv_bytes(*api_, model_->desc(), clean_backend_opts.c_str(), int32_t(opt_.kv_format()),
-                                  target_ctx, sessions_.limit() > 0 ? sessions_.limit() : kDefaultSessions);
-    ple_placement = auto_file_table_placement(model_->desc(), ple->nbytes, device_, room, host_kv);
-  }
-  // The selected model, including its drafters, is fixed before backend open.
-  std::string open_text = clean_backend_opts;
+  oo.ple_placement = table_placement(ask, ple, oo.ple_host_room, opt_.max_ctx);
+  oo.ple_hot_bytes = opt_.ple_hot_bytes;
+  oo.lock_auto_from = kv_config_.method == FLYX_KV_AUTO;
+  oo.auto_from = kv_config_.open_auto_from();
+  oo.kv_format = int32_t(opt_.kv_format());
+  oo.vision_device = to_abi_vision_device(ask.vision_device);
+  oo.vision_quant = to_abi_vision_quant(ask.vision_quant);
+  oo.draft_weights = to_abi_draft_weights(ask.draft_weights);
+  oo.prompt_attention = prompt.e4m3 ? FLYX_PROMPT_ATTENTION_E4M3 : FLYX_PROMPT_ATTENTION_OWN;
+  oo.prompt_experts = prompt.mxfp8 ? FLYX_PROMPT_EXPERTS_MXFP8 : FLYX_PROMPT_EXPERTS_OWN;
+  // The backend's CPU pools follow the process's core ledger (its quota and the leases beside them); the ledger is
+  // process-lived, so its cap word and brand outlive the model.
+  const resources::CoreLedger& cores = resources::CoreLedger::process();
+  oo.cpu_cap = cores.cap();
+  oo.cpu_brand = cores.brand().c_str();
+  oo.cpu_quota_milli = cores.quota_milli();
+  oo.round_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive, opt_.draft_trees);
   if (unified_manifest_load_) {
     // Leave omitted expert options unset. The planner can use measured CPU work on cache misses,
     // while an explicit mapped path must keep them on the GPU.
     // Honor an explicit --prefill-chunk (including 256) by keeping the lowered prefill width on hosted QSA sessions.
-    if (opt_.prefill_chunk > 0 && interfaces::backend_opt_get(open_text, "qsa_rows_cap").empty())
-      open_text += ",qsa_rows_cap=0";
+    if (opt_.prefill_chunk > 0 && interfaces::backend_opt_get(loaded_open_text_, "qsa_rows_cap").empty())
+      loaded_open_text_ += ",qsa_rows_cap=0";
     // A table auto keeps in host memory but the backend finds no page-locked room for at bind is read from its file, as
     // auto places one past the page-locked room, rather than copied whole into pageable memory (--ple host's copy).
-    if (ple && ple->read_at && opt_.ple_placement == FLYX_PLE_AUTO && ple_placement == FLYX_PLE_HOST &&
-        interfaces::backend_opt_get(open_text, "ple_unpinned").empty())
-      open_text += ",ple_unpinned=file";
+    if (ple && ple->read_at && opt_.ple_placement == FLYX_PLE_AUTO && oo.ple_placement == FLYX_PLE_HOST &&
+        interfaces::backend_opt_get(loaded_open_text_, "ple_unpinned").empty())
+      loaded_open_text_ += ",ple_unpinned=file";
+    if (!model_->model_tree()) {
+      const std::string why = model_->model_tree_refusal();
+      return *err = "unified CUDA loading requires a ModelTree for " + file_.arch() +
+                    (why.empty() ? std::string() : " (" + why + ")") +
+                    ". Use --backend cpu_ref for reference execution.",
+             false;
+    }
   }
-  flyx_open_options open_oo{};
-  open_oo.options = open_text.c_str();
-  open_oo.max_ctx = target_ctx;
-  open_oo.verbose = opt_.verbose;
-  open_oo.ple_placement = ple_placement;
-  open_oo.ple_hot_bytes = opt_.ple_hot_bytes;
-  open_oo.ple_host_room = ple_host_room;
-  open_oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
-  open_oo.auto_from = tiers.open_auto_from();
-  open_oo.kv_format = int32_t(opt_.kv_format());
-  open_oo.vision_device = vdev_abi;
-  open_oo.vision_quant = vquant_abi;
-  open_oo.draft_weights = dw_abi;
-  open_oo.prompt_attention = prompt.e4m3 ? FLYX_PROMPT_ATTENTION_E4M3 : FLYX_PROMPT_ATTENTION_OWN;
-  open_oo.prompt_experts = prompt.mxfp8 ? FLYX_PROMPT_EXPERTS_MXFP8 : FLYX_PROMPT_EXPERTS_OWN;
-  // The backend's CPU pools follow the process's core ledger (its quota and the leases beside them); the ledger is
-  // process-lived, so its cap word and brand outlive the model.
-  const resources::CoreLedger& cores = resources::CoreLedger::process();
-  open_oo.cpu_cap = cores.cap();
-  open_oo.cpu_brand = cores.brand().c_str();
-  open_oo.cpu_quota_milli = cores.quota_milli();
-  const double t_skel0 = os::now_ms();
-  if (unified_manifest_load_ && !model_->model_tree()) {
-    const std::string why = model_->model_tree_refusal();
-    return fail_load("unified CUDA loading requires a ModelTree for " + file_.arch() +
-                     (why.empty() ? std::string() : " (" + why + ")") +
-                     ". Use --backend cpu_ref for reference execution.");
-  }
-  open_oo.round_rows =
-      plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive, opt_.draft_trees);
-  if (const int opened = api_->open(&model_->desc(), &open_oo, &bm_); opened != 0) {
-    const std::string why = backend_message("unified backend open failed");
+  flyx_open_options asked = oo;
+  asked.options = loaded_open_text_.c_str();
+  if (const int opened = api_->open(&model_->desc(), &asked, &bm_); opened != 0) {
+    *err = backend_message("unified backend open failed");
     // A plain refusal (-1: not device or host memory, nor a failed device) is taken as the K/V format's: another
     // format's open differs in that alone.
-    if (opened == -1) setups->refuse(plan::SetupSearch::Refusal::kFormat, why);
-    return fail_load(why);
+    if (opened == -1) setups->refuse(plan::SetupSearch::Refusal::kFormat, *err);
+    return false;
   }
-  if (!bm_) return fail_load("unified backend open returned no model");
-  const double t_skel_ms = os::now_ms() - t_skel0;
+  if (!bm_) return *err = "unified backend open returned no model", false;
   if (flyx_backend_abilities ab{}; flyx_backend_query_abilities(api_, bm_, &ab) == 0) {
     context_read_rows_ = ab.context_read_rows;
     // The manifests the planner keeps from before the open price a pick as a read of the whole head.
     if (ab.draft_pick_rows != draft_pick_rows_) unified_planner_.clear_cache();
     draft_pick_rows_ = ab.draft_pick_rows;
   }
-
   if (model_->drafters() > 0 && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
   }
+  return true;
+}
 
-  // Validate prefill width and alignment against the open handle.
-  const int actual_align = std::max(1, int(api_->prefill_align(bm_)));
+// The prefill width against the open handle, the rounds' and passes' plans lowered on it, and the decode rounds' shape.
+bool Engine::lower_load_plans(std::string* err) {
+  prefill_align_ = std::max(1, int(api_->prefill_align(bm_)));
+  const auto aligned = [this](int rows) { return rows / prefill_align_ * prefill_align_; };
   if (opt_.prefill_chunk > 0) {
-    std::string width_why;
-    if (plan::user_prefill_width_refused(api_, bm_, opt_.prefill_chunk, &width_why)) {
-      return fail_load(width_why);
-    }
-    prefill_chunk_ = std::max(actual_align, opt_.prefill_chunk / actual_align * actual_align);
+    if (plan::user_prefill_width_refused(api_, bm_, opt_.prefill_chunk, err)) return false;
+    prefill_chunk_ = std::max(prefill_align_, aligned(opt_.prefill_chunk));
   } else {
     const int backend_max = backend_max_prefill_rows();
-    const int cap_rows = backend_max > 0 ? std::min(target_ctx, backend_max) : target_ctx;
+    const int cap_rows = backend_max > 0 ? std::min(opt_.max_ctx, backend_max) : opt_.max_ctx;
     const int raw_base = std::min(256, std::max(1, cap_rows));
-    prefill_chunk_ = raw_base >= actual_align ? (raw_base / actual_align * actual_align) : std::max(1, raw_base);
+    prefill_chunk_ = raw_base >= prefill_align_ ? aligned(raw_base) : raw_base;
   }
-  prefill_align_ = actual_align;
   unmerged_chunk_ = 0;
-
-  // 2. Lower execution plans on the open handle.
-  {
-    std::string lower_err;
-    if (!plan::build(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative,
-                     opt_.draft_trees, &plans_, &lower_err, opt_.adaptive)) {
-      return fail_load(lower_err);
-    }
-  }
+  if (!plan::build(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative, opt_.draft_trees,
+                   &plans_, err, opt_.adaptive))
+    return false;
   for (const size_t i : opt_.cycle) {
     if (i < plans_.widths.size()) continue;
     std::string why = "--cycle " + std::to_string(i) + ": the rounds are";
     for (size_t k = 0; k < plans_.widths.size(); ++k)
       why += (k ? ", " : " ") + std::to_string(k) + " (" + round_name(k) + ")";
-    return fail_load(why);
+    return *err = why, false;
   }
   drafter_ = model_->drafter();
   if (drafter_ == "none") active_draft_weights_.clear();
@@ -342,104 +341,125 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     if (k < FLYX_MAX_ROWS) decode_shape_.lookup_width = std::max(decode_shape_.lookup_width, k);
   decode_shape_.sequential_draft_steps = compute_sequential_draft_steps();
   decode_shape_.widest_round_rows = plans_.widest_round_rows();
-
-  // 3. The session's layout at the upper bound; reserve VAs + probe exact packed object bytes (phase=3).  The room for
-  // prompt passes on the bound decode layout: a width the options fix, no wider than an explicit prefill_chunk; a
-  // priced one is kept once the decode layout is solved (enter_load_layout).
+  // The room for prompt passes on the bound decode layout: a width the options fix, no wider than an explicit
+  // prefill_chunk; a priced one is kept once the decode layout is solved (enter_load_layout).
   bound_pass_rows_ = std::min(std::max(opt_.bound_pass_rows, 0), opt_.prefill_chunk > 0 ? prefill_chunk_ : INT_MAX);
-  loaded_open_ = open_oo;
-  loaded_open_.options = nullptr;
-  loaded_open_text_ = open_text;
-  std::string load_err;
-  if (tiers.method != FLYX_KV_READ_ALL && tiers.gpu >= 0 && tiers.gpu < target_ctx && tiers.copy_gpu >= 0 &&
-      api_->seq_size) {
-    flyx_seq_layout probe_layout = context_layout(target_ctx);
-    probe_layout.copy_host = INT32_MAX;
-    flyx_seq_size probe_sz{};
-    if (api_->seq_size(bm_, &probe_layout, &probe_sz) == 0 && probe_sz.copies > 0)
-      kv_config_.copy_host = std::max(0, probe_sz.copies - tiers.copy_gpu);
-  }
-  if (!reserve_load_resource_vas(context_layout(target_ctx), &load_err)) return fail_load(load_err);
+  return true;
+}
 
-  // 4. The unpaged session and the skeleton's memory: the ledgers and budgets of the placement (phase=2).
+// The low-bit copies the options keep on the GPU (--kv-copy-gpu) as the layers' the layout puts in host memory.
+void Engine::place_kv_copies() {
+  if (kv_config_.method == FLYX_KV_READ_ALL || kv_config_.gpu < 0 || kv_config_.gpu >= opt_.max_ctx ||
+      kv_config_.copy_gpu < 0 || !api_->seq_size)
+    return;
+  flyx_seq_layout probe = context_layout(opt_.max_ctx);
+  probe.copy_host = INT32_MAX;
+  flyx_seq_size size{};
+  if (api_->seq_size(bm_, &probe, &size) == 0 && size.copies > 0)
+    kv_config_.copy_host = std::max(0, size.copies - kv_config_.copy_gpu);
+}
+
+// The ledgers and budgets the placement works in, from the unpaged session and the memory the open handle takes.
+bool Engine::budget_load(std::string* err) {
   budget_ = plan::Budget{};
-  if (!take_context(target_ctx, &load_err)) return fail_load(load_err);
-  flyx_memory_info post_lower_mi{};
-  bool have_post_lower_mi = false;
-  if (api_->memory) {
-    if (api_->memory(bm_, &post_lower_mi) != 0)
-      return fail_load(backend_message("memory() failed after unified open"));
-    have_post_lower_mi = true;
-  }
-  uint64_t final_device_reserve = 0;
-  uint64_t final_total_room = 0;
-  if (have_post_lower_mi && post_lower_mi.total > 0) {
-    final_device_reserve = session_keep(post_lower_mi.total, opt_.vram_reserve, post_lower_mi.reserve_floor,
-                                        device_.reserve_floor, post_lower_mi.granularity)
-                               .session;
-    final_total_room = post_lower_mi.total > final_device_reserve ? post_lower_mi.total - final_device_reserve : 0;
-  }
-  budget_.device_reserve = final_device_reserve;
-  if (have_post_lower_mi && post_lower_mi.total > 0) {
-    ledger_.set_budget(final_total_room);
+  if (!take_context(opt_.max_ctx, err)) return false;
+  flyx_memory_info mi{};
+  if (api_->memory && api_->memory(bm_, &mi) != 0)
+    return *err = backend_message("memory() failed after unified open"), false;
+  if (mi.total > 0) {
+    budget_.device_reserve =
+        session_keep(mi.total, opt_.vram_reserve, mi.reserve_floor, device_.reserve_floor, mi.granularity).session;
+    ledger_.set_budget(mi.total > budget_.device_reserve ? mi.total - budget_.device_reserve : 0);
     std::string lease_why;
-    budget_.weights = ledger_.reserve("weights", "engine", post_lower_mi.weights, &lease_why);
-    budget_.workspace = ledger_.reserve("workspace", "engine", post_lower_mi.workspace, &lease_why);
+    budget_.weights = ledger_.reserve("weights", "engine", mi.weights, &lease_why);
+    budget_.workspace = ledger_.reserve("workspace", "engine", mi.workspace, &lease_why);
     budget_.sessions_room = ledger_.available();
   } else {
     ledger_.set_budget(0);
   }
-  const auto host = plan::kv_host_budget(os::host_memory(), tiers.ram, opt_.host_reserved, opt_.ram_reserve,
+  const auto host = plan::kv_host_budget(os::host_memory(), kv_config_.ram, opt_.host_reserved, opt_.ram_reserve,
                                          host_keep_.profile());
   host_ledger_.set_budget(host.total);
   host_pageable_budget_ = host.pageable;
   budget_.host_budget = host.total;
   prices_.clear();
   if (unified_manifest_load_) initialize_load_prices();
+  return true;
+}
 
-  wanted_ctx_ = target_ctx;
+// The context and the K/V split that fit before any weight is read, and what this setup decodes at.
+bool Engine::quote_load(std::string* err) {
+  wanted_ctx_ = opt_.max_ctx;
   load_quote_ = {};
-  if (!split_load_kv(&load_err) || !settle_context("", &Engine::context_fits_before_weights, &load_err))
-    return fail_load(load_err);
-  if (kv_config_.split_open && opt_.max_ctx != target_ctx) {
+  if (!split_load_kv(err) || !settle_context("", &Engine::context_fits_before_weights, err)) return false;
+  if (kv_config_.split_open && opt_.max_ctx != wanted_ctx_) {
     // A shorter context than asked: the split again beside it, and its quote.
-    if (!split_load_kv(&load_err)) return fail_load(load_err);
-    if (plan::ContextFit fit = context_fits_before_weights(); !fit.fits()) return fail_load(fit.why);
+    if (!split_load_kv(err)) return false;
+    if (plan::ContextFit fit = context_fits_before_weights(); !fit.fits()) return *err = fit.why, false;
   }
   load_quote_.ctx = opt_.max_ctx;
   load_quote_.kv_on_gpu = kv_config_.split_open ? kv_config_.gpu : opt_.max_ctx;
   invalidate_session_bills();  // Publication prices the starting footprint of demand-paged caches.
-  {
-    std::lock_guard<std::mutex> lock(plan_mu_);
-    load_pass_rows_ = prefill_chunk_;
-    room_at_load_ = budget_.sessions_room;
-  }
+  std::lock_guard<std::mutex> lock(plan_mu_);
+  load_pass_rows_ = prefill_chunk_;
+  room_at_load_ = budget_.sessions_room;
+  return true;
+}
 
-  // 5. Place all weights in one sequential disk sweep, directly into their final VRAM/pinned/pageable slabs (phase=2).
-  // A host backend already has all its weights. Time its actual rounds without a device packing pass.
-  if (!unified_manifest_load_) {
-    setups->take(load_quote_);
-    std::string why;
-    if (!time_load_rounds(&why)) return fail_load(why);
-  }
+// The files' reads the backend copies its weights with, past the OS's page cache; null where the load is better off
+// without them.
+std::unique_ptr<LoadReads> Engine::offer_load_reads(bool read_ahead) const {
+  const bool unbuffered = os::load_reads_unbuffered();
+  uint64_t copied = 0;
+  if (opt_.load_reads == 0 && unbuffered && !read_ahead)
+    copied = open_file_bytes(model_->desc(), file_.mapped_files(),
+                             loaded_open_.ple_placement == FLYX_PLE_DISK ? interfaces::ple_table(file_) : nullptr);
+  const uint64_t host_est = copied > device_.mem_free ? copied - device_.mem_free : 0;
+  if (!unified_load_reads_offered(opt_.load_reads, unbuffered, read_ahead, /*cpu_cold=*/false, copied, host_est, 0,
+                                  os::host_memory().available))
+    return nullptr;
+  return std::make_unique<LoadReads>(file_.mapped_files(),
+                                     opt_.load_reads > 0 ? LoadReads::Probe::none : LoadReads::Probe::timed);
+}
+
+bool Engine::load_setup(const LoadAsk& ask, const plan::PromptPrecision& prompt, plan::SetupSearch* setups,
+                        std::string* err) {
+  const double t_load0 = os::now_ms();
+  load_reads_ = LoadReads::Record{};
+  if (generations() != 0)
+    return *err = fit_refusal_reason("unknown_room", "unified load requires no active generations"), false;
+  if (const auto why = unsupported_load_option(opt_); !why.empty()) return *err = why, false;
+  // Only device slots need a bound VA geometry. Host caches have exactly max_ctx entries and
+  // no device round headroom. The reference backend validates the same manifests with static sizes.
+  if (unified_manifest_load_ && (!flyx_backend_has_resource_plan(api_) || !api_->seq_kv_geometry))
+    return *err = "unified CUDA loading requires resource plan entry points and seq_kv_geometry. Use a matching CUDA "
+                  "backend.",
+           false;
+  const int ctx = asked_ctx();
+  if (ctx <= 0 || ctx > interfaces::kMaxContext)
+    return *err = "invalid context length " + std::to_string(ctx), false;
+  opt_.ctx_max = opt_.ctx_max || (!opt_.ctx_given && opt_.max_ctx == 0);
+  opt_.max_ctx = ctx;
+
+  if (!open_load_backend(ask, prompt, setups, err)) return false;
+  const double t_skel_ms = os::now_ms() - t_load0;
+  if (!lower_load_plans(err)) return false;
+  // The session's layout at the upper bound: its addresses reserved, the packed objects' exact bytes asked (phase=3).
+  place_kv_copies();
+  if (!reserve_load_resource_vas(context_layout(ctx), err) || !budget_load(err) || !quote_load(err)) return false;
+
+  // Every weight in one sequential disk sweep, directly into its final VRAM/pinned/pageable slab (phase=2).  A host
+  // backend already has all its weights: its actual rounds are timed, without a device packing pass.
   std::unique_ptr<LoadReads> pack_reads;
   if (unified_manifest_load_) {
-    const bool unbuffered = os::load_reads_unbuffered();
-    uint64_t copied = 0;
-    if (opt_.load_reads == 0 && unbuffered && !ahead_started) {
-      const bool table_on_demand = ple && open_oo.ple_placement == FLYX_PLE_DISK;
-      copied = open_file_bytes(model_->desc(), file_.mapped_files(), table_on_demand ? ple : nullptr);
-    }
-    const uint64_t host_est = copied > device_.mem_free ? copied - device_.mem_free : 0;
-    if (unified_load_reads_offered(opt_.load_reads, unbuffered, ahead_started, /*cpu_cold=*/false,
-                                   copied, host_est, 0, os::host_memory().available)) {
-      pack_reads = std::make_unique<LoadReads>(
-          file_.mapped_files(), opt_.load_reads > 0 ? LoadReads::Probe::none : LoadReads::Probe::timed);
-    }
+    pack_reads = offer_load_reads(ask.read_ahead);
+  } else {
+    setups->take(load_quote_);
+    if (!time_load_rounds(err)) return false;
   }
   PlacedWeights placed;
   const bool ok = place_load_weights(pack_reads ? pack_reads->abi() : nullptr,
-                                     unified_manifest_load_ ? setups : nullptr, &placed, &load_err);
+                                     unified_manifest_load_ ? setups : nullptr, &placed, err);
   if (pack_reads) {
     load_reads_ = pack_reads->record();
     const LoadReads::Report& r = load_reads_.report;
@@ -447,10 +467,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       log::info("flyx: load reads (unified materialize): %s", pack_reads->what().c_str());
     pack_reads.reset();
   }
-  if (!ok) return fail_load(load_err);
-  // 6. The decode layout, the context and the sessions' room, settled on the memory the weights left.
+  // The decode layout, the context and the sessions' room, settled on the memory the weights left.
   LoadRoom room;
-  if (!settle_load(placed, &room, &load_err)) return fail_load(load_err);
+  if (!ok || !settle_load(placed, &room, err)) return false;
   if (opt_.verbose && room.live.total > 0) {
     const auto mib = [](uint64_t bytes) { return double(bytes) / double(1ull << 20); };
     log::info("flyx: unified load done in %.2fs (skeleton %.0f ms; GPU room %.1f MiB, need %.1f MiB, "
@@ -459,6 +478,13 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
               mib(room.live.free), mib(room.live.paged_device));
   }
   return true;
+}
+
+bool Engine::load_unified(const LoadAsk& ask, const plan::PromptPrecision& prompt, plan::SetupSearch* setups,
+                          std::string* err) {
+  if (load_setup(ask, prompt, setups, err)) return true;
+  close_model();
+  return false;
 }
 
 bool Engine::refresh_load_kv_geometry(const flyx_seq_layout& layout, std::string* err) {

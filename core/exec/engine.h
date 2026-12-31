@@ -652,6 +652,7 @@ class Engine {
   std::unique_lock<std::recursive_mutex> acquire_admission_lock(bool wait);
 
  private:
+  struct LoadAsk;
   struct LoadResources;
   struct LayoutReport;
   struct HandLoad;
@@ -785,13 +786,36 @@ class Engine {
   // backend's sessions keep no room for such passes (seq_size bills none).  False: refused, the width kept before
   // stays.
   bool keep_bound_pass_rows(int rows, std::string* err);
+  // ---- a load's steps, in their order: load()'s ----
+  // Forgets the model before and what was learned on it.
+  void begin_load(const EngineOptions& opt, int session_limit);
+  bool read_load_options(LoadAsk* ask, std::string* err);
+  bool open_files(const std::string& path, std::string* err);
+  bool load_text(std::string* err);
+  bool take_backend_keys(LoadAsk* ask, std::string* err);
+  bool open_load_model(const interfaces::ModelOptions& mo, bool drafters_unnamed, std::string* err);
+  plan::SetupFacts setup_facts(const LoadAsk& ask) const;
+  void take_reply_ends();
+  void set_kv_method(const LoadAsk& ask, bool copy);
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
   // opens a metadata-only backend skeleton (zero target weight I/O),
   // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the decode layout with
   // the weights still on disk, materializes all weights in a single sequential file sweep directly into their final
   // VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and enters the decode layout (phase=1).
-  bool load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi, int dw_abi,
-                    const plan::PromptPrecision& prompt, bool ahead_started, plan::SetupSearch* setups, std::string* err);
+  // False with *err: the model is closed again.
+  bool load_unified(const LoadAsk& ask, const plan::PromptPrecision& prompt, plan::SetupSearch* setups,
+                    std::string* err);
+  // Its steps: a failed one leaves the model for load_unified to close.
+  bool load_setup(const LoadAsk& ask, const plan::PromptPrecision& prompt, plan::SetupSearch* setups,
+                  std::string* err);
+  int table_placement(const LoadAsk& ask, const flyx_tensor_view* ple, uint64_t host_room, int ctx) const;
+  bool open_load_backend(const LoadAsk& ask, const plan::PromptPrecision& prompt, plan::SetupSearch* setups,
+                         std::string* err);
+  bool lower_load_plans(std::string* err);
+  void place_kv_copies();
+  bool budget_load(std::string* err);
+  bool quote_load(std::string* err);
+  std::unique_ptr<LoadReads> offer_load_reads(bool read_ahead) const;
   // The context the options ask for: --ctx max, or none given, the model's own.
   int asked_ctx() const;
   bool load_backend(std::string* err);
