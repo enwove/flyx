@@ -658,6 +658,11 @@ expert once per tile of rows. A pass on the bound layout then reads every weight
 experts in place would, keeps the experts that layout might trim for its workspace, and saves the solve and both
 publishes: it is never slower than that layout.
 
+When a short prompt needs to trim a layout to fit its workspace, the planner also tries reading the looked-up
+embedding rows from a known pinned mirror in place of displacing layers. It keeps the same pass width and
+compares the full quotes, including repacking the pool and restoring the table for decode. A table read in
+full by a tied head, a pageable copy or a weight without a known mirror gives no such choice.
+
 Experts the decode layout keeps in pageable host memory have a placeholder in their group tables between rounds, and
 a pass on the layout stages them as the rounds do (`paged::stage_pageable_decode_experts`, from `MoeRun`): the
 router's ids come back to the host, the groups the rows route to are copied into the decode layout's pageable stage,
