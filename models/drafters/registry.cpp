@@ -176,7 +176,6 @@ void DrafterRegistry::validate_selected(const ModelFile& file, const std::vector
 int DrafterRegistry::attach(Drafter kind, const ModelFile& file, Tables& T, const TargetSpec& target,
                             const MtpHooks* mtp, DrafterReach* reach) {
   target_layers_ = target.layers;
-  explicit_post_norm_ = target.has_post_norm_tap;
   hc_taps_ = target.hc_taps;
   if (kind == Drafter::kMtp && mtp && mtp->build) {  // a step a draft, as MTP's
     const int blk = mtp->build(mtp_companion_);
@@ -257,19 +256,16 @@ void DrafterRegistry::emit_pre_visit_taps(std::vector<flyx_node>* p, int visit_0
 }
 
 void DrafterRegistry::emit_taps(std::vector<flyx_node>* p, int layer_1based) const {
-  const bool is_post_norm = layer_1based == target_layers_;
-  if (is_post_norm && explicit_post_norm_) return;
-  if (!is_post_norm && hc_taps_) return;  // the next layer's block input: emit_block_input_taps
-  block_.emit(p, layer_1based, is_post_norm ? FLYX_TAP_NORMED : 0);
+  if (layer_1based < target_layers_ && !hc_taps_) block_.emit(p, layer_1based, 0);
 }
 
 void DrafterRegistry::emit_block_input_taps(std::vector<flyx_node>* p, int layer_0based) const {
   if (hc_taps_ && layer_0based < target_layers_) block_.emit(p, layer_0based, 0);
 }
 
-void DrafterRegistry::emit_post_norm_taps(std::vector<flyx_node>* p, int n_layers) const {
-  dspark_.emit(p, n_layers, FLYX_TAP_NORMED);
-  block_.emit(p, n_layers, FLYX_TAP_NORMED);
+void DrafterRegistry::emit_post_norm_taps(std::vector<flyx_node>* p) const {
+  dspark_.emit(p, target_layers_, FLYX_TAP_NORMED);
+  block_.emit(p, target_layers_, FLYX_TAP_NORMED);
 }
 
 void DrafterRegistry::emit_contexts(std::vector<flyx_node>* p) const {

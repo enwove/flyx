@@ -113,7 +113,6 @@ class Llama final : public common::DecoderTreeModel {
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
 
  private:
-  std::vector<int> layers_;  // per layer: attention block, MLP block
 };
 
 bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
@@ -162,14 +161,15 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
   head_ = T.head_block(H, V, embed_, 0.0, c.eps, n);
   AttnBlockSpec attn_spec{H, c.n_heads, c.n_kv, c.head_dim, c.head_dim, FLYX_GATE_NONE, c.theta, 0.0, c.eps};
   attn_spec.qk_norm = qk_norm;
+  common::DecoderTreeSpec tree{.name = family};
   for (int i = 0; i < layers; ++i) {
     const std::string p = "target.L" + std::to_string(i) + ".";
     // A Llama names no q/k norms: a file with them is a Qwen3 checkpoint converted as a Llama.
     if (!qk_norm && (T.has(n(p + "attn.q_norm")) || T.has(n(p + "attn.k_norm"))))
       throw std::runtime_error(p + "attn: q/k norms in a Llama file (a Qwen3 checkpoint converted as Llama?)");
-    layers_.push_back(T.attn_block(p, attn_spec, n));
+    const int attn = T.attn_block(p, attn_spec, n);
     if (adapted) {
-      flyx_attn_block& a = T.blocks[size_t(layers_.back())].attn;
+      flyx_attn_block& a = T.at(attn).attn;
       a.lora[0] = adapter(p + "attn.q", nh * hd, H);
       a.lora[1] = adapter(p + "attn.k", nkv * hd, H);
       a.lora[2] = adapter(p + "attn.v", nkv * hd, H);
@@ -179,27 +179,18 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
         if (T.has(p + l + ".lora_a") || T.has(p + l + ".lora_b"))
           throw std::runtime_error(p + l + ": adapters without the header's lora section");
     }
-    layers_.push_back(T.mlp_block(p, H, I, 0.0, c.eps, n));
+    const int mlp = T.mlp_block(p, H, I, 0.0, c.eps, n);
     if (adapted) {
-      flyx_mlp_block& f = T.blocks[size_t(layers_.back())].mlp;
+      flyx_mlp_block& f = T.at(mlp).mlp;
       f.lora[0] = adapter(p + "mlp.gate", I, H);
       f.lora[1] = adapter(p + "mlp.up", I, H);
       f.lora[2] = adapter(p + "mlp.down", H, I);
     }
+    tree.layers.push_back({attn, mlp});
   }
   attach(drafters, file, target);
   finish(H, V);
-  // A Llama layer is attention + MLP: anything else is a bad file, refused
-  // at open rather than priced wrong per layer. The hook re-checks kinds and
-  // reads exact weight bytes from the description per call.
-  for (size_t i = 0; i < layers_.size(); i += 2) {
-    const flyx_block& ab = desc().blocks[layers_[i]];
-    const flyx_block& mb = desc().blocks[layers_[i + 1]];
-    if (ab.kind != FLYX_BLOCK_ATTN) return *err = "layer " + std::to_string(i / 2) + ": not an attention block", false;
-    if (mb.kind != FLYX_BLOCK_MLP)
-      return *err = "layer " + std::to_string(i / 2) + ": not an MLP block", false;
-  }
-  init_decoder_tree_pairs(family, layers_);
+  init_decoder_tree(std::move(tree));
   return true;
 }
 

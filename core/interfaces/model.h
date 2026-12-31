@@ -44,11 +44,6 @@ struct ModelOptions {
   bool block_drafters = true;
 };
 
-struct LayerBlocks {
-  int32_t mixer = -1;
-  int32_t ffn = -1;
-};
-
 struct ResolvedHook {
   int32_t block = -1;
   flyx_proj_kind proj = FLYX_PROJ_NONE;
@@ -129,7 +124,6 @@ class Model {
   // Vision encoder execution graph (FLYX_PHASE_VISION): stem -> ViT layers -> projector/merger.
   virtual std::vector<flyx_node> vision_program() const { return {}; }
 
-  virtual ModelPassLayers pass_layers() const { return {}; }
   // Every object the model owns and every step a request runs, in execution order, with sizes from the plan's
   // variables (core/interfaces/resource_manifest.h).  Empty where a model has not declared them.
   virtual ResourceManifest resource_manifest(const ManifestRequest&) const { return {}; }

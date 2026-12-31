@@ -136,7 +136,7 @@ struct Model {
   std::vector<int> mixers, ffns;
   ModelPassLayers pass;
   int global_attn = -1;
-  std::vector<std::vector<int>> extras;  // DecoderTreeSpec::layer_extras
+  std::vector<std::vector<int>> extras;  // a layer's blocks before and after its mixer, then its FFN; empty: none
   std::vector<int> head_extras;
 };
 
@@ -472,15 +472,29 @@ Chonk make_chonk(Model* m) {
   return c;
 }
 
+// Each layer's blocks as they run.
+std::vector<std::vector<int>> layers_of(const Model& m) {
+  std::vector<std::vector<int>> out(m.mixers.size());
+  for (size_t i = 0; i < out.size(); ++i) {
+    const std::vector<int> around = m.extras.empty() ? std::vector<int>{} : m.extras[i];
+    const auto run = [&](size_t before, int block) {
+      if (before < around.size()) out[i].push_back(around[before]);
+      if (block >= 0) out[i].push_back(block);
+      if (before + 1 < around.size()) out[i].push_back(around[before + 1]);
+    };
+    run(0, m.mixers[i]);
+    run(2, m.ffns[i]);
+  }
+  return out;
+}
+
 models::common::DecoderTreeSpec spec_of(const Model& m, bool force_q8 = false, bool paged_copy = true) {
   return {.name = "decoder",
-          .mixers = m.mixers,
-          .ffns = m.ffns,
+          .layers = layers_of(m),
+          .head_extras = m.head_extras,
           .pass = m.pass,
           .force_q8 = force_q8,
-          .paged_copy = paged_copy,
-          .layer_extras = m.extras,
-          .head_extras = m.head_extras};
+          .paged_copy = paged_copy};
 }
 
 ModuleNode tree(const Model& m, bool force_q8 = false, bool paged_copy = true) {
@@ -2494,15 +2508,16 @@ int main() {
           "an MTP layer's squared-ReLU MXFP4 experts alone: their stage keeps the bf16 view too");
   }
 
-  // What the tree refuses of those blocks: an extra that is no wide residual's READ or WRITE, a head extra that is no
-  // READ, a QSA indexer (Qwen4Exp's, whose model builds its own tree).
-  for (const char* what : {"a MIX extra", "an MLP extra", "a WRITE before the head", "a QSA indexer"}) {
+  // What the tree refuses of those blocks: a layer of two FFNs, a block of a kind it does not size in a layer or before
+  // the head, a QSA indexer (Qwen4Exp's, whose model builds its own tree).
+  for (const char* what :
+       {"a second FFN", "an embedding in a layer", "an embedding before the head", "a QSA indexer"}) {
     Model r;
     make_chonk(&r);
     const std::string w = what;
-    if (w == "a MIX extra") r.extras[1].push_back(hc_block(r.d, FLYX_HC_MIX));
-    else if (w == "an MLP extra") r.extras[2][0] = r.ffns[2];
-    else if (w == "a WRITE before the head") r.head_extras = {r.extras[0][1]};
+    if (w == "a second FFN") r.extras[2][0] = r.ffns[2];
+    else if (w == "an embedding in a layer") r.extras[1][0] = r.pass.embed_block;
+    else if (w == "an embedding before the head") r.head_extras = {r.pass.embed_block};
     else r.d.blocks[size_t(r.mixers[1])].attn.index_mode = FLYX_INDEX_QSA;
     bool refused = false;
     try {
@@ -2589,18 +2604,11 @@ int main() {
   // What the builder refuses.
   bool threw = false;
   try {
-    tree(Model{plain.d, plain.mixers, {plain.ffns[0]}, plain.pass});
+    tree(Model{plain.d, plain.ffns, std::vector<int>(plain.ffns.size(), -1), plain.pass});
   } catch (const std::invalid_argument&) {
     threw = true;
   }
-  check(threw, "mixers and FFNs of different counts are refused");
-  threw = false;
-  try {
-    tree(Model{plain.d, plain.ffns, plain.ffns, plain.pass});
-  } catch (const std::invalid_argument&) {
-    threw = true;
-  }
-  check(threw, "a mixer that is neither attention nor GDN is refused");
+  check(threw, "a layer without a mixer (attention or GDN) is refused");
   check_paged_drafter_kv();
   return flyx::test::finish("decoder_tree_test");
 }

@@ -128,7 +128,6 @@ class Inkling2 final : public common::ProgramModel {
  public:
   explicit Inkling2(const ModelFile& file) : ProgramModel(file) { tap_opens_head_ = true; }
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
-  interfaces::ModelPassLayers pass_layers() const override;
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
   const interfaces::ModuleNode* model_tree() const override;
   int target_layers() const override { return static_cast<int>(visits_.size()); }
@@ -379,7 +378,6 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
                               .layers = n_visits,
                               .softcap = float(c.softcap),
                               .gguf = true,
-                              .has_post_norm_tap = true,
                               .dspark_taps = true};
 
   std::vector<int> unclaimed;
@@ -471,11 +469,7 @@ void Inkling2::add_layers(std::vector<flyx_node>* p, bool /*prefill*/) const {
   }
   for (int i = core_end_; i < n_phys_; ++i) emit_visit();
   p->push_back({FLYX_NODE_RES_MIX, -1, output_res_query_, 0});
-  drafters_reg_.emit_post_norm_taps(p, visit);  // tap final output_norm(cur) for DSpark and DFlash2 (visit == 48)
-}
-
-interfaces::ModelPassLayers Inkling2::pass_layers() const {
-  return common::make_pass_layers(desc(), embed_, head_);
+  drafters_reg_.emit_post_norm_taps(p);  // tap final output_norm(cur) for DSpark and DFlash2
 }
 
 }  // namespace
@@ -562,7 +556,7 @@ void Inkling2::ensure_model_tree() const {
         ls.expert_prior.assign(m.expert_prior, m.expert_prior + m.n_experts);
       }
     }
-    const auto layers = pass_layers();
+    const auto layers = common::make_pass_layers(desc(), embed_, head_);
     uint64_t embed_norm = 0, head_norm = 0;
     for (int b = 0; b < d.n_blocks; ++b) {
       if (d.blocks[b].kind == FLYX_BLOCK_EMBED && d.blocks[b].embed.has_norm && d.blocks[b].embed.norm.w >= 0) {

@@ -632,7 +632,6 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
                               .vocab = vocab_,
                               .layers = n,
                               .gguf = true,
-                              .has_post_norm_tap = true,
                               .dspark_taps = true,
                               .hc_taps = hc_};
 
@@ -765,7 +764,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
     drafters_reg_.emit_taps(&trunk_, i + 1);
   }
   run(output_hc);
-  drafters_reg_.emit_post_norm_taps(&trunk_, n);
+  drafters_reg_.emit_post_norm_taps(&trunk_);
 
   VisionWeights vision_own;
   if (vision_cfg.enabled) {

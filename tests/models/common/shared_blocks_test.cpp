@@ -183,7 +183,7 @@ class TinyDecoder final : public models::common::DecoderTreeModel {
     drafter_ = tables_.block(drafter);
     add_drafter(models::Drafter::kDFlash2, drafter_, {7, false});
     finish(kH, kV);
-    init_decoder_tree("tiny", mixers_, ffns_);
+    init_decoder_tree({.name = "tiny", .layers = {{mixers_[0], ffns_[0]}, {mixers_[1], ffns_[1]}}});
   }
 
   using ProgramModel::embed_, ProgramModel::head_;
@@ -233,7 +233,7 @@ void decoder_programs() {
   }
   check(what == "out of range", "a drafter the model does not hold refused");
 
-  // DecoderTreeModel with a mixer-only layer (tree_ffns_[i] == -1, as in Nemotron-H's attention/Mamba layers).
+  // DecoderTreeModel with a mixer-only layer (as Nemotron-H's attention and Mamba layers).
   class MixerOnlyDecoder final : public models::common::DecoderTreeModel {
    public:
     explicit MixerOnlyDecoder(const ModelFile& file) : DecoderTreeModel(file) {
@@ -249,7 +249,7 @@ void decoder_programs() {
       m1_ = tables_.block(attn);
       f1_ = tables_.block(mlp);
       finish(kH, kV);
-      init_decoder_tree("mixer-only", {m0_, m1_}, {-1, f1_});
+      init_decoder_tree({.name = "mixer-only", .layers = {{m0_}, {m1_, f1_}}});
     }
     using ProgramModel::embed_, ProgramModel::head_;
     int m0_ = -1, m1_ = -1, f1_ = -1;
@@ -260,7 +260,7 @@ void decoder_programs() {
                                           {FLYX_NODE_RUN, mo.m1_, 0, 0},
                                           {FLYX_NODE_RUN, mo.f1_, 0, 0},
                                           {FLYX_NODE_RUN, mo.head_, 1, 0}}),
-        "DecoderTreeModel skips negative FFN entries in prefill_program");
+        "DecoderTreeModel runs a layer of a mixer alone in prefill_program");
   check(same_nodes(mo.round_program(4, 0, true), {{FLYX_NODE_GIVEN, -1, 4, 0},
                                                   {FLYX_NODE_RUN, mo.embed_, 0, 0},
                                                   {FLYX_NODE_RUN, mo.m0_, 0, 0},
@@ -269,7 +269,7 @@ void decoder_programs() {
                                                   {FLYX_NODE_RUN, mo.head_, 0, 0},
                                                   {FLYX_NODE_ACCEPT, -1, 4, 0},
                                                   {FLYX_NODE_COMMIT, -1, 0, 0}}),
-        "DecoderTreeModel skips negative FFN entries in round_program");
+        "DecoderTreeModel runs a layer of a mixer alone in round_program");
 }
 
 void split_merged_scales() {

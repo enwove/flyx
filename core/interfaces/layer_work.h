@@ -9,13 +9,17 @@
 
 namespace flyx::interfaces {
 
+struct LayerBlocks {
+  int32_t mixer = -1;
+  int32_t ffn = -1;
+};
+
 struct ModelPassLayers {
   int embed_block = -1;
   int head_block = -1;
   uint64_t embed_bytes = 0;
   uint64_t head_bytes = 0;
   bool tied = false;
-  bool enabled() const { return embed_block >= 0 && head_block >= 0; }
 };
 
 // Which order a candidate's prefill passes run in.

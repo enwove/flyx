@@ -34,39 +34,36 @@ uint64_t packed_weight_bytes(const flyx_model_desc& d, int wi);
 uint64_t norm_vector_bytes(const flyx_tensor_view* t);
 
 struct DecoderTreeSpec {
-  std::string name;                  // the root node's
-  std::span<const int> mixers;       // layer i's attention or GDN block, in execution order
-  // Layer i's MLP or MoE block, -1 for a mixer with none after it (Nemotron-H's before an attention, NemoChonk's M
-  // blocks).
-  std::span<const int> ffns;
-  interfaces::ModelPassLayers pass;  // the embedding and head blocks and their bytes (Model::pass_layers)
+  std::string name;  // the root node's
+  // Layer i's blocks as they run: its mixer (attention or a gated delta net), its FFN (an MLP or routed experts) where
+  // it has one (Nemotron-H's mixer before an attention and NemoChonk's M blocks have none), and the wide residual's
+  // blocks around them (FLYX_BLOCK_HC), whose weights are the layer's dense bytes, stated with its mixer.
+  std::vector<std::vector<int>> layers;
+  // Blocks run after the embedding (their weights the backend's to pay for: Gemma 4's per-layer input), and before the
+  // head, whose weights join the head object (the READ before NemoChonk's head).
+  std::vector<int> stem, head_extras;
+  interfaces::ModelPassLayers pass;  // the embedding and head blocks and their bytes (make_pass_layers)
   bool force_q8 = false;             // workspaces sized for 8-bit inputs whatever the weights' formats
   // Whether a global attention layer states the paged runtime's low-bit copy (ObjectClass::kv_draft, which strata
   // reads past FLYX_KV_AUTO's switch, rebuilt from the stored K/V).  false: each session keeps its own, which each
   // round writes from the K/V before rounding (k_attn_prep), as the legacy load does.  A copy rebuilt from the stored
   // K/V gives other codes for a plain attention's rows, so an OWNER session would decode otherwise than a private one
   // past the switch: the Llama family and gpt-oss keep their own.
-  bool paged_copy = true;
+  bool paged_copy = false;
   // Whether manifest() refuses requests without SessionKvGeometry (true for Llama/Gemma4/gpt-oss; Qwen3.5 also
   // serves unbound requests used by cpu_ref and offline solve-plan tests).
   bool require_kv_geometry = true;
-  // Blocks run in layer i beside its mixer and FFN whose weights are the layer's dense bytes: a wide residual's READ
-  // and WRITE blocks (NemoChonk).  Empty: none (every other model); else one list a layer, the blocks before and after
-  // its mixer, then before and after its FFN where it has one (DecoderTreeModel's programs run them so).  Each is an
-  // FLYX_BLOCK_HC of phase FLYX_HC_READ (its weights, norm and, with has_side, its side read's weights and norm) or
-  // FLYX_HC_WRITE (its weights and retention), stated with the layer's mixer node.
-  std::span<const std::vector<int>> layer_extras;
-  // Blocks run in the head's step whose weights join the head object: the READ before NemoChonk's head (FLYX_HC_READ
-  // alone).
-  std::span<const int> head_extras;
 };
+
+// The mixer and the FFN (-1: none) among a layer's blocks.  Throws std::invalid_argument where it has no mixer, or two
+// of either.
+interfaces::LayerBlocks mixer_and_ffn(const flyx_model_desc& d, std::span<const int> layer);
 
 // The workspace every layer of the target (and the drafters' attention, MLP and MoE blocks) shares, `force_q8` with
 // 8-bit inputs on every linear: the dims build_decoder_tree sizes each step's workspace from.
 interfaces::op_sizing::GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8 = false);
 
-// Throws std::invalid_argument where mixers and ffns differ in length, or a block is of another kind than its place
-// takes (an extra that is no wide residual's READ or WRITE, a head extra that is no READ).
+// Throws std::invalid_argument where a layer has no mixer, or a block is of a kind this tree does not size.
 interfaces::ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& spec);
 
 // A model's tree, built once (and once more with 8-bit inputs when a manifest asks for force_q8_workspace), and its

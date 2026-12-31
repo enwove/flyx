@@ -300,18 +300,20 @@ uint64_t mlp_bytes(const flyx_model_desc& d, const flyx_mlp_block& f, int block)
                     block);
 }
 
-// A wide residual's READ or WRITE block's bytes, as packed: a READ's weights and norm and, with has_side,
-// its side read's weights and norm (a READ without one has side_weights 0, which names a weight); a WRITE's weights and
-// retention.  Throws `refusal` where `block` is neither, or no READ where `read_only`.
-uint64_t wide_residual_bytes(const flyx_model_desc& d, int block, bool read_only, const std::string& refusal) {
-  const flyx_hc_block* h = block >= 0 && block < d.n_blocks && d.blocks[block].kind == FLYX_BLOCK_HC
-                               ? &d.blocks[block].hc
-                               : nullptr;
-  if (h && h->phase == FLYX_HC_READ)
-    return node_bytes(
-        d, {h->weights, h->norm.w, h->has_side ? h->side_weights : -1, h->has_side ? h->side_norm.w : -1}, -1);
-  if (h && h->phase == FLYX_HC_WRITE && !read_only) return node_bytes(d, {h->weights, h->retain}, -1);
-  throw std::invalid_argument(refusal);
+// The weights of the blocks around a layer's mixer and FFN, or before the head (`at`), as packed: a wide residual's, by
+// its phase (a field another phase uses is 0 there, which names a weight).
+uint64_t beside_bytes(const flyx_model_desc& d, int block, const std::string& at) {
+  if (d.blocks[block].kind != FLYX_BLOCK_HC)
+    throw std::invalid_argument("decoder tree: " + at + " runs block " + std::to_string(block) + " of kind " +
+                                std::to_string(d.blocks[block].kind) + ", which this tree does not size");
+  const flyx_hc_block& h = d.blocks[block].hc;
+  switch (h.phase) {
+    case FLYX_HC_READ:
+      return node_bytes(
+          d, {h.weights, h.norm.w, h.has_side ? h.side_weights : -1, h.has_side ? h.side_norm.w : -1}, -1);
+    case FLYX_HC_WRITE: return node_bytes(d, {h.weights, h.retain}, -1);
+    default: return node_bytes(d, {h.down, h.up, h.inject, h.norm.w}, -1);
+  }
 }
 
 // The target cache ordinal of K/V state `s` (SessionKvGeometry::cache_home's index, flyx_seq_layout's per-cache
@@ -328,11 +330,11 @@ int target_cache_ordinal(const flyx_model_desc& d, int s) {
 // indexer of one-token blocks keeping the layer's token_budget, whatever its cache's home, and the target cache it
 // reads (indexed_cache).  A budget that keeps nothing (the backends refuse it) claims no saving.  A manifest without
 // steps (the load's weight view) or refused states none.
-void stamp_dsa_indexers(const flyx_model_desc& d, std::span<const int> mixers, ResourceManifest* m) {
+void stamp_dsa_indexers(const flyx_model_desc& d, std::span<const std::vector<int>> layers, ResourceManifest* m) {
   if (!m->refusal.empty() || m->steps.empty()) return;
-  std::vector<int> spec_of(mixers.size(), -1), cache_of(mixers.size(), -1);
-  for (size_t p = 0; p < mixers.size(); ++p) {
-    const flyx_block& b = d.blocks[mixers[p]];
+  std::vector<int> spec_of(layers.size(), -1), cache_of(layers.size(), -1);
+  for (size_t p = 0; p < layers.size(); ++p) {
+    const flyx_block& b = d.blocks[mixer_and_ffn(d, layers[p]).mixer];
     if (b.kind != FLYX_BLOCK_ATTN || !has_dsa_indexer(b.attn)) continue;
     const KvIndexerSpec s = KvIndexerSpec::grouped_indexer_of_budget(1, b.attn.token_budget);
     if (!s.valid()) continue;
@@ -369,9 +371,23 @@ uint64_t packed_weight_bytes(const flyx_model_desc& d, int wi) {
   return b;
 }
 
+interfaces::LayerBlocks mixer_and_ffn(const flyx_model_desc& d, std::span<const int> layer) {
+  interfaces::LayerBlocks out;
+  const auto take = [](int32_t* part, int block) {
+    if (*part >= 0) throw std::invalid_argument("decoder tree: a layer of two mixers or two FFNs");
+    *part = block;
+  };
+  for (const int b : layer) {
+    if (b < 0 || b >= d.n_blocks) throw std::invalid_argument("decoder tree: a layer's block outside the description");
+    const int kind = d.blocks[b].kind;
+    if (kind == FLYX_BLOCK_ATTN || kind == FLYX_BLOCK_GDN) take(&out.mixer, b);
+    if (kind == FLYX_BLOCK_MLP || kind == FLYX_BLOCK_MOE) take(&out.ffn, b);
+  }
+  if (out.mixer < 0) throw std::invalid_argument("decoder tree: a layer without a mixer (attention or GDN)");
+  return out;
+}
+
 ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& spec) {
-  if (spec.mixers.size() != spec.ffns.size())
-    throw std::invalid_argument("decoder tree: mixers and ffns differ in count");
   GenericWorkspaceDims ws = target_workspace(d, spec.force_q8);
   drafters::widen_workspace(d, &ws);
   auto layer_ws = [ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
@@ -407,25 +423,23 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
   body.dims.hidden = d.hidden;
   std::map<int, int> kv_layer;  // a K/V state -> the layer whose attention holds it
-  for (size_t i = 0; i < spec.mixers.size(); ++i) {
+  for (size_t i = 0; i < spec.layers.size(); ++i) {
     const int p = int(i);
     const std::string lp = "L" + std::to_string(p);
+    const auto [mixer, ffn] = mixer_and_ffn(d, spec.layers[i]);
     ModuleNode layer = tb.make_node(lp, ModuleKind::layer, p);
     layer.dims.hidden = d.hidden;
 
-    // The wide residual's READ and WRITE blocks the layer runs, stated with its mixer: a layer's dense
-    // weights are one object, its mixer's and FFN's, as the backends pack a layer's blocks.
-    uint64_t extra_bytes = 0;
-    if (!spec.layer_extras.empty())
-      for (int x : spec.layer_extras[i])
-        extra_bytes += wide_residual_bytes(d, x, /*read_only=*/false,
-                                           "decoder tree: layer " + lp +
-                                               "'s extra block is not a wide residual's READ or WRITE");
-    const auto add_extras = [&](ModuleNode& mixer) {
-      if (extra_bytes > 0) ModelTreeBuilder::add_dense_weights(mixer, lp + " wide residual dense", extra_bytes);
+    // The blocks around the layer's mixer and FFN, stated with its mixer: a layer's dense weights are one object, as
+    // the backends pack a layer's blocks.
+    uint64_t beside = 0;
+    for (const int b : spec.layers[i])
+      if (b != mixer && b != ffn) beside += beside_bytes(d, b, "layer " + lp);
+    const auto add_beside = [&](ModuleNode& node) {
+      if (beside > 0) ModelTreeBuilder::add_dense_weights(node, lp + " wide residual dense", beside);
     };
 
-    const flyx_block& mb = d.blocks[spec.mixers[i]];
+    const flyx_block& mb = d.blocks[mixer];
     if (mb.kind == FLYX_BLOCK_GDN) {
       const auto& g = mb.gdn;
       ModuleNode gn = tb.make_node(lp + ".gdn", ModuleKind::gdn, p);
@@ -441,11 +455,11 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
                                        g.out_norm.w, g.rule == FLYX_GDN_RULE_SSM ? g.conv_b : -1,
                                        g.rule == FLYX_GDN_RULE_SSM ? g.D : -1, split ? g.q : -1, split ? g.k : -1,
                                        split ? g.v : -1},
-                                   spec.mixers[i]));
-      add_extras(gn);
+                                   mixer));
+      add_beside(gn);
       gn.scratch_fn = layer_ws;
       layer.children.push_back(std::move(gn));
-    } else if (mb.kind == FLYX_BLOCK_ATTN) {
+    } else {
       const auto& a = mb.attn;
       // A QSA indexer (Qwen4Exp's) selects groups of keys this tree does not size; its model builds its own tree.
       if (a.has_indexer && !has_dsa_indexer(a))
@@ -472,8 +486,8 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
                                        dsa ? a.index_q : -1, dsa ? a.index_k : -1, dsa ? a.index_w : -1,
                                        dsa ? a.index_q_in.w : -1, dsa ? a.index_q_in.b : -1,
                                        dsa ? a.index_k_out.w : -1, dsa ? a.index_k_out.b : -1},
-                                   spec.mixers[i]));
-      add_extras(an);
+                                   mixer));
+      add_beside(an);
       const KvCache kv = KvCache::of_attention(a.n_kv, a.head_dim, a.window);
       if (a.kv_shared) {
         // A layer reading another's K/V (Gemma 4's E2B and E4B: q and o alone) holds no cache: its steps read the
@@ -489,24 +503,22 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       }
       an.scratch_fn = layer_ws;
       layer.children.push_back(std::move(an));
-    } else {
-      throw std::invalid_argument("decoder tree: layer " + lp + "'s mixer is neither attention nor GDN");
     }
 
-    if (spec.ffns[i] < 0) {  // a mixer alone (Nemotron-H's before an attention, NemoChonk's M blocks)
+    if (ffn < 0) {  // a mixer alone (Nemotron-H's before an attention, NemoChonk's M blocks)
       body.children.push_back(std::move(layer));
       continue;
     }
-    const flyx_block& fb = d.blocks[spec.ffns[i]];
+    const flyx_block& fb = d.blocks[ffn];
     if (fb.kind == FLYX_BLOCK_MLP) {
       const auto& f = fb.mlp;
       ModuleNode mn = tb.make_node(lp + ".mlp", ModuleKind::mlp, p);
       mn.dims.hidden = f.hidden;
       mn.dims.inter = f.inter;
-      ModelTreeBuilder::add_dense_weights(mn, lp + " mlp dense", mlp_bytes(d, f, spec.ffns[i]));
+      ModelTreeBuilder::add_dense_weights(mn, lp + " mlp dense", mlp_bytes(d, f, ffn));
       mn.scratch_fn = layer_ws;
       layer.children.push_back(std::move(mn));
-    } else if (fb.kind == FLYX_BLOCK_MOE) {
+    } else {
       const auto& e = fb.moe;
       // A routed layer (gpt-oss's), or one with a dense MLP beside its experts and norms around both, the router's
       // own norm and input scale and a scale per expert (Gemma 4's 26B-A4B): those are dense weights of the layer,
@@ -532,7 +544,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       // shared stage and priced there alone), then the experts', which the backend packs expert by expert and reports
       // exactly (ABI 109) where its layout is larger.
       uint64_t own = node_bytes(d, {e.norm.w, e.router, e.router_bias, e.router_logit_b, e.gate_b, e.up_b, e.down_b},
-                                spec.ffns[i]);
+                                ffn);
       uint64_t shared = 0;
       if (e.has_shared) shared += node_bytes(d, {e.shared_gate, e.shared_up, e.shared_down, e.shared_router}, -1);
       own += node_bytes(d,
@@ -549,8 +561,6 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       tb.add_packed_experts(mn, p, lp, d, e);
       mn.scratch_fn = layer_ws;
       layer.children.push_back(std::move(mn));
-    } else {
-      throw std::invalid_argument("decoder tree: layer " + lp + "'s FFN is neither an MLP nor routed experts");
     }
 
     body.children.push_back(std::move(layer));
@@ -569,9 +579,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   const bool tied = has_head && spec.pass.tied;
   const uint64_t head_adapter_bytes = has_head ? as::block_bytes(d, head) : 0;
   uint64_t head_extra_bytes = 0;
-  for (int x : spec.head_extras)
-    head_extra_bytes += wide_residual_bytes(d, x, /*read_only=*/true,
-                                            "decoder tree: the head's extra block is not a wide residual's READ");
+  for (const int b : spec.head_extras) head_extra_bytes += beside_bytes(d, b, "the head's step");
   root.children.push_back(tb.make_head(d.hidden, vocab_out,
                                        (tied ? 0 : align256(spec.pass.head_bytes)) + head_norm_bytes +
                                            head_adapter_bytes + head_extra_bytes,
@@ -607,7 +615,7 @@ GeneratedManifest DecoderTree::manifest(const flyx_model_desc& d, const DecoderT
     t = tree(d, spec);
   }
   GeneratedManifest gen = generate_tree_manifest(*t, request, o, /*hooks=*/nullptr);
-  stamp_dsa_indexers(d, spec.mixers, &gen.manifest);
+  stamp_dsa_indexers(d, spec.layers, &gen.manifest);
   return gen;
 }
 

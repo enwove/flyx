@@ -16,94 +16,58 @@ class DecoderTreeModel : public ProgramModel {
  public:
   using ProgramModel::ProgramModel;
 
-  int target_layers() const override { return static_cast<int>(tree_mixers_.size()); }
+  int target_layers() const override { return static_cast<int>(spec_.layers.size()); }
   interfaces::LayerBlocks layer_blocks(int layer) const override {
-    if (layer < 0 || static_cast<size_t>(layer) >= tree_mixers_.size()) return {};
-    const int32_t ffn = static_cast<size_t>(layer) < tree_ffns_.size() ? tree_ffns_[static_cast<size_t>(layer)] : -1;
-    return {tree_mixers_[static_cast<size_t>(layer)], ffn};
+    if (layer < 0 || layer >= target_layers()) return {};
+    return mixer_and_ffn(desc(), spec_.layers[static_cast<size_t>(layer)]);
   }
 
-  const interfaces::ModuleNode* model_tree() const override { return tree_.tree(desc(), tree_spec()); }
+  const interfaces::ModuleNode* model_tree() const override { return tree_.tree(desc(), spec_); }
   interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
                                                        const interfaces::ManifestGenOptions& opts = {}) const override {
-    return tree_.manifest(desc(), tree_spec(), request, opts);
+    return tree_.manifest(desc(), spec_, request, opts);
   }
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override {
     return generate_tree_manifest(request).manifest;
   }
 
  protected:
-  // The tree's blocks beside embed_ and head_ (DecoderTreeSpec): layer i's mixer and FFN (ffns[i] -1: none), and where
-  // the model has them, the blocks each layer runs beside those (layer_extras: empty, or one list a layer: the blocks
-  // before and after its mixer, then before and after its FFN where it has one) and the head's (head_extras, run before
-  // it); `stem`: blocks the programs run after the embedding, which hold no weights.
-  void init_decoder_tree(std::string name, std::vector<int> mixers, std::vector<int> ffns, bool paged_copy = false,
-                         bool require_kv_geometry = true, std::vector<std::vector<int>> layer_extras = {},
-                         std::vector<int> head_extras = {}, std::vector<int> stem = {}) {
-    tree_name_ = std::move(name);
-    tree_mixers_ = std::move(mixers);
-    tree_ffns_ = std::move(ffns);
-    tree_pass_ = make_pass_layers(desc(), embed_, head_);
-    tree_paged_copy_ = paged_copy;
-    tree_require_kv_geometry_ = require_kv_geometry;
-    tree_layer_extras_ = std::move(layer_extras);
-    tree_head_extras_ = std::move(head_extras);
-    tree_stem_ = std::move(stem);
+  // The model's blocks beside embed_ and head_, which give the spec its pass: called once every block is built.
+  void init_decoder_tree(DecoderTreeSpec spec) {
+    spec_ = std::move(spec);
+    spec_.pass = make_pass_layers(desc(), embed_, head_);
   }
 
-  void init_decoder_tree_pairs(std::string name, std::span<const int> layers, bool paged_copy = false,
-                               bool require_kv_geometry = true) {
-    std::vector<int> mixers, ffns;
-    mixers.reserve(layers.size() / 2);
-    ffns.reserve(layers.size() / 2);
-    for (size_t i = 0; i < layers.size(); i += 2) {
-      mixers.push_back(layers[i]);
-      ffns.push_back(layers[i + 1]);
+  // The stem, each layer's blocks with the drafters' taps after them, then what runs before the head.
+  void add_layers(std::vector<flyx_node>* p, bool prefill) const override {
+    const auto run = [p](std::span<const int> blocks, int flags = 0) {
+      for (const int b : blocks) p->push_back({FLYX_NODE_RUN, b, 0, flags});
+    };
+    run(spec_.stem);
+    const int layers = target_layers(), read = prefill ? layers_with_state() : layers;
+    for (int i = 0; i < layers; ++i) {
+      run(spec_.layers[size_t(i)], i < read ? 0 : FLYX_RUN_SAMPLED);
+      drafters_reg_.emit_taps(p, i + 1);
     }
-    init_decoder_tree(std::move(name), std::move(mixers), std::move(ffns), paged_copy, require_kv_geometry);
-  }
-
-  const interfaces::ModelPassLayers& tree_pass() const { return tree_pass_; }
-
-  // The stem, then each layer's mixer and FFN (each between its extras) with the drafters' taps after it, then the
-  // head's extras.
-  void add_layers(std::vector<flyx_node>* p, bool /*prefill*/) const override {
-    const auto run = [p](int block) { p->push_back({FLYX_NODE_RUN, block, 0, 0}); };
-    for (int b : tree_stem_) run(b);
-    for (size_t i = 0; i < tree_mixers_.size(); ++i) {
-      const std::vector<int>* around = tree_layer_extras_.empty() ? nullptr : &tree_layer_extras_[i];
-      if (around) run((*around)[0]);
-      run(tree_mixers_[i]);
-      if (around) run((*around)[1]);
-      if (tree_ffns_[i] >= 0) {
-        if (around) run((*around)[2]);
-        run(tree_ffns_[i]);
-        if (around) run((*around)[3]);
-      }
-      drafters_reg_.emit_taps(p, int(i) + 1);
-    }
-    for (int b : tree_head_extras_) run(b);
+    run(spec_.head_extras);
+    drafters_reg_.emit_post_norm_taps(p);
   }
 
  private:
-  DecoderTreeSpec tree_spec() const {
-    return {.name = tree_name_,
-            .mixers = tree_mixers_,
-            .ffns = tree_ffns_,
-            .pass = tree_pass_,
-            .paged_copy = tree_paged_copy_,
-            .require_kv_geometry = tree_require_kv_geometry_,
-            .layer_extras = tree_layer_extras_,
-            .head_extras = tree_head_extras_};
+  // The layers up to the last that keeps a state of its own.  Those after it attend to other layers' K/V (Gemma 4's
+  // E2B and E4B: transformers' kv_shared_layers, the cross decoder of YOCO), so nothing but the head reads their rows,
+  // and a prompt pass runs them only where it samples.
+  int layers_with_state() const {
+    int n = target_layers();
+    const auto shares = [&](int layer) {
+      const flyx_block& b = desc().blocks[layer_blocks(layer).mixer];
+      return b.kind == FLYX_BLOCK_ATTN && b.attn.kv_shared;
+    };
+    while (n > 0 && shares(n - 1)) --n;
+    return n;
   }
 
-  std::string tree_name_;
-  std::vector<int> tree_mixers_, tree_ffns_;
-  std::vector<std::vector<int>> tree_layer_extras_;
-  std::vector<int> tree_head_extras_, tree_stem_;
-  interfaces::ModelPassLayers tree_pass_{};
-  bool tree_paged_copy_ = false;
-  bool tree_require_kv_geometry_ = true;
+  DecoderTreeSpec spec_;
   DecoderTree tree_;
 };
 

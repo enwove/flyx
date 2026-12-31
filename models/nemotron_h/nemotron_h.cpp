@@ -163,27 +163,26 @@ bool NemotronH::build(const ModelFile& file, const ModelOptions& o, std::string*
   Tables& T = tables_;
   embed_ = T.embed_block(c.hidden, c.vocab, gguf_name);
   head_ = T.head_block(c.hidden, c.vocab, embed_, 0.0, c.eps, gguf_name);
-  std::vector<int> mixers, ffns;  // the tree's layers: a mixer and the MoE after it, if one is
+  common::DecoderTreeSpec tree{.name = kArch};  // its layers: a mixer and the MoE after it, if one is
   for (int i = 0; i < c.layers; ++i) {
     const size_t at = size_t(i);
     if (c.inter[at]) {
-      if (c.n_kv[at] || mixers.empty() || ffns.back() >= 0)
+      if (c.n_kv[at] || tree.layers.empty() || tree.layers.back().size() > 1)
         throw std::runtime_error("layer " + std::to_string(i) + ": experts without a mixer of their own before them");
-      ffns.back() = moe(i, c);
+      tree.layers.back().push_back(moe(i, c));
       continue;
     }
     if (c.n_kv[at]) {
       if (c.n_heads % c.n_kv[at]) throw std::runtime_error("K/V heads that do not divide the heads");
       AttnBlockSpec a{c.hidden, c.n_heads, c.n_kv[at], c.head_dim, 0, FLYX_GATE_NONE, 0.0, 0.0, c.eps};
       a.qk_norm = false;
-      mixers.push_back(T.attn_block("target.L" + std::to_string(i) + ".", a, gguf_name));
+      tree.layers.push_back({T.attn_block("target.L" + std::to_string(i) + ".", a, gguf_name)});
     } else {
-      mixers.push_back(mamba(i, c));
+      tree.layers.push_back({mamba(i, c)});
     }
-    ffns.push_back(-1);
   }
   finish(c.hidden, c.vocab);
-  init_decoder_tree(kArch, std::move(mixers), std::move(ffns));
+  init_decoder_tree(std::move(tree));
   return true;
 }
 

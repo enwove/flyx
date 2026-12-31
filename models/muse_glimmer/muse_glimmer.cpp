@@ -98,7 +98,6 @@ class MuseGlimmer final : public common::DecoderTreeModel {
  private:
   void build_vision(const ModelFile& file, const Config& c, int companion);
 
-  std::vector<int> layers_;  // per layer: attention block, MLP block
 };
 
 bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
@@ -136,6 +135,7 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
   T.at(head_).head.softcap = float(c.softcap);
   T.at(head_).head.logit_scale = float(c.logit_scale);
   if (peft) T.at(head_).head.lora = T.lora(peft, "target.head", c.vocab, H);
+  common::DecoderTreeSpec tree{.name = "muse-glimmer", .paged_copy = true};
   for (int i = 0; i < c.layers; ++i) {
     const std::string p = "target.L" + std::to_string(i) + ".";
     const bool sliding = c.sliding[size_t(i)] != 0;
@@ -155,7 +155,6 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
       ab.lora[FLYX_LIN_V] = T.lora(peft, p + "attn.v", kvw, H);
       ab.lora[FLYX_LIN_O] = T.lora(peft, p + "attn.o", H, qw);
     }
-    layers_.push_back(attn);
     const int mlp = T.mlp_block(p, H, c.inter, 0.0, c.eps, n);
     flyx_mlp_block& f = T.at(mlp).mlp;
     f.has_post_norm = 1;
@@ -165,7 +164,7 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
       f.lora[1] = T.lora(peft, p + "mlp.up", c.inter, H);
       f.lora[2] = T.lora(peft, p + "mlp.down", H, c.inter);
     }
-    layers_.push_back(mlp);
+    tree.layers.push_back({attn, mlp});
   }
   attach(drafters, file, target);
   // DFlash's rows are the embedding table's, without the target's embedding norm (Hugging Face's DFlash candidate
@@ -174,7 +173,7 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
     if (d.kind == Drafter::kDFlash2) T.at(d.block).dflash2.embed_raw = 1;
   if (o.vision && projector >= 0) build_vision(file, c, projector);
   finish(H, c.vocab);
-  init_decoder_tree_pairs("muse-glimmer", layers_, /*paged_copy=*/true);
+  init_decoder_tree(std::move(tree));
   return true;
 }
 

@@ -22,7 +22,7 @@ struct DSparkSpec {
   int swa_window = 0;
   double eps = 1e-6;
   std::vector<bool> swa_pattern;
-  std::vector<int> taps;  // 0..target.layers (target.layers = post output_norm when target.has_post_norm_tap)
+  std::vector<int> taps;  // 0..target.layers (target.layers = post output_norm)
 };
 
 // Parse and validate a DSpark companion GGUF header + tensor shapes against `target`.  What it was made for
