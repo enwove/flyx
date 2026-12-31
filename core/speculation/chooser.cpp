@@ -527,6 +527,8 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
     shadow_at_ = 0;
   }
   if (emitted) {
+    const bool stopped = round.adaptive && actual_width >= 0;
+    const int eff_w = stopped ? actual_width : round.width;
     if (round.lookup) {
       // The drafts put to the test: the accepted ones and the first rejected.
       if (std::min(confirmed_copy_, launched_copied_) >= LookupDrafter::kMaxN)
@@ -561,8 +563,7 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
       // An adaptive round is read as the plan of the drafts it verified.  One that verified none (a block drafter's
       // stop at checkpoint 0) tells nothing of its drafts' acceptance (none was put to the test) and is no drafter
       // plan's work: only its stopper's throughput learns from it.
-      const bool stopped = round.adaptive && actual_width >= 0;
-      const int eff_w = stopped ? actual_width : round.width;
+      const int ran_at = std::max(0, static_cast<int>(tokens.size()) - (accepted + 1));
       size_t obs_index = round.index;
       if (stopped && actual_width > 0) {
         for (size_t i = 0; i < widths_->size(); ++i)
@@ -577,7 +578,6 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
       if (!none_verified && round.adaptive && ms > 0 && !costs_learned && round.drafter >= 0 &&
           size_t(round.drafter) < priced_.scale.size()) {
         // What the clock measured against the price of the plan of the drafts it verified, where it ran (Priced).
-        const int ran_at = std::max(0, static_cast<int>(tokens.size()) - (accepted + 1));
         const size_t d = size_t(round.drafter);
         const double was = priced_.scale[d], price = priced_.unscaled(obs_index, ran_at);
         if (price > 0) {
@@ -592,19 +592,17 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
       // stopper's checkpoints), an adaptive round's its checkpoint's (as last taken: stop_policy_at).
       if (!spec_.is_tree(round.index) && round.drafter >= 0 && size_t(round.drafter) < stoppers_.size() &&
           stoppers_[size_t(round.drafter)].ready()) {
-        const int ran_at = std::max(0, static_cast<int>(tokens.size()) - (accepted + 1));
         const double cost = ms > 0 ? ms : round.adaptive ? 0.0 : priced_.unscaled(round.index, ran_at);
         const double share = costs_learned && !priced_.shared ? SpecController::kRetryShare : 0;
-        stoppers_[size_t(round.drafter)].observe(eff_w, accepted, draft_prob, draft_margin, cost,
-                                                 round.adaptive && ms > 0, {share, round.retry_width});
+        stoppers_[size_t(round.drafter)].observe(eff_w, accepted, draft_prob, cost, round.adaptive && ms > 0,
+                                                 {share, round.retry_width});
       }
-    } else if (!round.lookup) {
+    } else {
       spec_.release(round.index);
     }
     // The runs are a model drafter's chains (DFlash2's block): no tree's.  An adaptive round whose chosen checkpoint
     // reaches its drafter's run width can also trigger run widening.
     const bool chains = !round.lookup && !spec_.is_tree(round.index) && round.drafter >= 0;
-    const int eff_w = round.adaptive && actual_width >= 0 ? actual_width : round.width;
     const int at = static_cast<int>(tokens.size());
     const int run_w = run_width(round.drafter);
     if (learn) {
@@ -690,6 +688,7 @@ void RoundChooser::trace_choice(const RoundChoice& choice, int context, int in_f
     event["lookup_kept"] = std::move(kept_at);
   }
   if (choice.adaptive) {
+    // Prices at selection. stop_policy_at may offer a retry at launch, recorded on the result.
     const flyx_stop_policy& p = *stop_policy(choice.drafter);
     event["stop"] = {{"widths", std::vector<int>(p.widths, p.widths + p.n_buckets)},
                      {"cost_ms", std::vector<float>(p.costs, p.costs + p.n_buckets)},
@@ -710,6 +709,7 @@ void RoundChooser::trace_result(const RoundChoice& choice, bool emitted, int acc
                           {"accepted", accepted}, {"trunk_accepted", trunk_accepted}, {"trunk", trunk},
                           {"actual_width", actual_width}, {"ms", ms}};
   if (choice.lookup) event["copied"] = launched_copied_;
+  if (choice.retry_width) event["retry_width"] = choice.retry_width;
   if (emitted && learn && !choice.lookup && choice.drafter >= 0 && draft_prob && draft_margin) {
     event["draft_prob"] = std::vector<float>(draft_prob, draft_prob + width);
     event["draft_margin"] = std::vector<float>(draft_margin, draft_margin + width);

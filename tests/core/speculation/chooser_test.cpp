@@ -41,6 +41,11 @@ void append(std::vector<int32_t>* to, const std::vector<int32_t>& more, size_t f
   for (size_t i = from; i < more.size() && i - from < n; ++i) to->push_back(more[i]);
 }
 
+nlohmann::json read_event(std::FILE* trace) {
+  char line[4096];
+  return std::fgets(line, sizeof(line), trace) ? nlohmann::json::parse(line) : nlohmann::json::object();
+}
+
 const std::vector<int> kWidths = {0, 1, 3, 7};
 const std::vector<int> kDrafters = {-1, 0, 0, 0};          // plain decoding, then the drafter's rounds
 const std::vector<double> kCost = {5.0, 5.6, 6.3, 8.4};  // ms a round, as measured at load
@@ -338,6 +343,7 @@ void test_step_prices() {
     int wide = 0, tail = 0, made = 0;
     double elapsed = 0;
     const bool faster = trial == Trial::faster || trial == Trial::next_reply;
+    bool traced_retry = false;
     for (int i = -24; i < rounds; ++i) {
       if (i == 0 && trial == Trial::next_reply) {
         c.begin(false, false, true);
@@ -361,13 +367,26 @@ void test_step_prices() {
       const bool timed = context != prompt && (i < 0 || trial != Trial::untimed);
       if (timed) clock.observe(ran, context, ms);
       tokens.insert(tokens.end(), size_t(accepted + 1), 7);
+      // A retry is offered at launch, after the choice was traced. Read one real launch's result.
+      std::FILE* trace = trial == Trial::faster && r.retry_width && !traced_retry ? std::tmpfile() : nullptr;
+      if (trace) c.trace_to(trace);
       c.result(r, true, accepted, tokens, 0, true, 0, r.adaptive ? width : -1, prob, margin, timed ? ms : 0., timed);
+      if (trace) {
+        c.trace_to(nullptr);
+        std::rewind(trace);
+        const auto event = read_event(trace);
+        std::fclose(trace);
+        traced_retry = true;
+        check(event.value("retry_width", 0) == r.retry_width && event.value("actual_width", -1) == width,
+              "step pricing: trace both the retry offered and the width verified");
+      }
       if (i < 0) continue;
       wide += width == 3;
       tail += i >= rounds * 3 / 4 && r.adaptive && width == 3;
       made += accepted + 1;
       elapsed += ms;
     }
+    if (trial == Trial::faster) check(traced_retry, "step pricing: traced a retry");
     if (faster) {
       check(tail > rounds / 8, std::string("step pricing: recover the faster checkpoint ") +
                                    (trial == Trial::next_reply ? "in a new reply" : "within the reply") +
@@ -745,17 +764,15 @@ int main() {
       c.result(drafted, true, 2, text, 0, true, 0, -1, nullptr, nullptr, 6.75);
       check(c.next(text, 0).index == 0, "traced cycle continues in order");
       std::rewind(trace);
-      auto read_event = [&]() {
-        char line[4096];
-        return std::fgets(line, sizeof(line), trace) ? nlohmann::json::parse(line) : nlohmann::json{};
-      };
-      const auto first = read_event(), second = read_event(), read_plain = read_event(), read_draft = read_event();
+      const auto first = read_event(trace), second = read_event(trace);
+      const auto read_plain = read_event(trace), read_draft = read_event(trace);
       check(first["event"] == "spec_choice" && first["context"] == 25 && first["round"] == 0 &&
                 first["plans"][2]["cost_ms"] == kCost[2] && first["plans"][2]["load_ms"] == kCost[2] &&
                 first["plans"][2]["tokens"].get<double>() > 1.0 &&
                 second["round"] == 2 && second["width"] == 3 && second["in_flight"] == 1 &&
                 read_plain["event"] == "spec_result" && read_plain["ms"] == 5.25 && read_plain["accepted"] == 0 &&
-                read_draft["round"] == 2 && read_draft["accepted"] == 2 && read_draft["ms"] == 6.75,
+                read_draft["round"] == 2 && read_draft["accepted"] == 2 && read_draft["ms"] == 6.75 &&
+                !read_draft.contains("retry_width"),
             "trace preserves exact pricing, decision, pipeline depth, acceptance and timing");
       std::fclose(trace);
     }
@@ -2264,8 +2281,8 @@ int main() {
     ConfidenceStopper ref_own, ref_three;
     ref_own.configure({1, 3}, {10.05, 10.1}, 10.0);
     ref_three.configure({1, 3}, {10.05, 10.1}, 10.0);
-    ref_own.observe(7, 7, nullptr, nullptr, 10.2);
-    ref_three.observe(7, 7, nullptr, nullptr, 10.1);
+    ref_own.observe(7, 7, nullptr, 10.2);
+    ref_three.observe(7, 7, nullptr, 10.1);
     const RoundChoice seven{false, 3, 7, 0, false};
     rc.commit(seven, 0);
     rc.result(seven, true, 7, std::vector<int32_t>(8, 1), 0, true);
@@ -2302,21 +2319,19 @@ int main() {
     ConfidenceStopper small_m;
     small_m.configure({1, 3, 5, 7}, {17.5, 20.7, 23.8, 26.8}, 15.6);
     const float lo_p[FLYX_MAX_ROWS] = {0.55f, 0.55f, 0.55f};
-    const float lo_m[FLYX_MAX_ROWS] = {0.2f, 0.2f, 0.2f};
     const float hi_p[FLYX_MAX_ROWS] = {0.92f, 0.92f, 0.92f};
-    const float hi_m[FLYX_MAX_ROWS] = {1.5f, 1.5f, 1.5f};
     const float wl_init = small_m.policy().w_logit_p;
     for (int i = 0; i < 30; ++i) {
-      small_m.observe(3, 3, hi_p, hi_m);
-      small_m.observe(3, 0, lo_p, lo_m);
+      small_m.observe(3, 3, hi_p);
+      small_m.observe(3, 0, lo_p);
     }
     check(small_m.policy().w_logit_p > wl_init, "2x2 Newton Platt adapts w_logit_p up for flat-logit model families");
 
     ConfidenceStopper noisy;
     noisy.configure({1, 3, 5, 7}, {17.5, 20.7, 23.8, 26.8}, 15.6);
     for (int i = 0; i < 60; ++i) {
-      noisy.observe(3, 0, hi_p, hi_m);  // high confidence rejected, low confidence accepted -> zero signal
-      noisy.observe(3, 3, lo_p, lo_m);
+      noisy.observe(3, 0, hi_p);  // high confidence rejected, low confidence accepted -> zero signal
+      noisy.observe(3, 3, lo_p);
     }
     check(noisy.policy().w_logit_p < wl_init && noisy.policy().w_logit_p >= 0.f,
           "uncalibrated drafter decays w_logit_p cleanly toward zero");

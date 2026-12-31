@@ -67,14 +67,14 @@ class ConfidenceStopper {
   };
 
   // Update online calibrator from one completed round of `width` drafts (`accepted` accepted)
-  // with optional per-draft confidence arrays (may be null or zero when unavailable).  `cost_ms`: what the round cost
+  // with optional draft probabilities (may be null or zero when unavailable).  `cost_ms`: what the round cost
   // (the clock's time where it tells one, else its plan's price); 0 takes its bucket's cost.  `measured_clock`: true
   // when `cost_ms` is a solo wall-clock measurement of an adaptive round at this bucket, updating that bucket's
   // adaptive EWMA cost (needed for block drafters whose early stops never teach RoundCosts).  A round of 0 drafts (a
   // stop at checkpoint 0) moves the throughput lambda (and checkpoint 0's bucket cost when timed) only. A
   // sequential stop can put retry.share of its time toward rechecking the next checkpoint.
-  void observe(int width, int accepted, const float* draft_prob, const float* draft_margin, double cost_ms = 0,
-               bool measured_clock = false, StepRetry retry = {});
+  void observe(int width, int accepted, const float* draft_prob, double cost_ms = 0, bool measured_clock = false,
+               StepRetry retry = {});
 
  private:
   void init_rates();

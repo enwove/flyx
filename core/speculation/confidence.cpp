@@ -9,7 +9,6 @@ namespace flyx {
 namespace {
 // Platt scaling starts at the identity, sigmoid(0 + 1 * logit(p)) == p, before any draft is observed (PlattScaler's
 // bias 0, slope 1 and curvature 2 I).
-constexpr float kInitMargin = 0.0f;
 constexpr float kReg = 2.0f;
 constexpr float kCurvDecay = 0.985f;
 constexpr float kPriorPull = 0.01f;  // gentle pull toward identity (0, 1); likelihood overrides on miscalibrated heads
@@ -81,7 +80,6 @@ void ConfidenceStopper::configure(const std::vector<int>& widths, const std::vec
   for (int i = 0; i < n; ++i) policy_.widths[i] = widths[size_t(i)];
   set_costs(costs_ms, n);
   policy_.w_bias = platt_.bias();
-  policy_.w_margin = kInitMargin;
   policy_.w_logit_p = platt_.slope();
   init_rates();
 }
@@ -270,9 +268,8 @@ double ConfidenceStopper::bucket_cost(int width) const {
   return double(policy_.costs[policy_.n_buckets - 1]);
 }
 
-void ConfidenceStopper::observe(int width, int accepted, const float* draft_prob, const float* draft_margin,
-                                double cost_ms, bool measured_clock, StepRetry retry) {
-  (void)draft_margin;
+void ConfidenceStopper::observe(int width, int accepted, const float* draft_prob, double cost_ms, bool measured_clock,
+                                StepRetry retry) {
   // A round of no drafts counts only where a stop may verify none (FLYX_STOP_BLOCK's checkpoint 0): its throughput
   // moves lambda (and checkpoint 0's adaptive bucket cost when timed), and it puts no draft to the test, so neither
   // the acceptance by position nor the head's calibration learns from it (obs is 0).
