@@ -52,10 +52,8 @@ void Generation::unified_bind_session(int pos_begin) {
   unified_active_ = true;
   unified_prefill_pass_shape_ = {};
   prefill_schedule_.clear();
-  unified_prefill_timing_pending_ = false;
-  unified_prefill_predicted_pos_ = -1;
-  unified_prefill_predicted_rows_ = 0;
-  unified_prefill_host_read_bytes_ = 0.0;
+  timed_pass_.reset();
+  solved_pass_.reset();
   unified_decode_replan_at_ = -1;
   unified_decode_bucket_pos_ = 0;
   unified_replan_due_ = false;

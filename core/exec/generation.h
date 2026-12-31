@@ -493,15 +493,22 @@ class Generation {
   bool unified_active_ = false;
   plan::UnifiedPlan unified_prefill_plan_{};  // the latest solve for the remaining prompt (replaced on a recompute)
   plan::HandPlanShape unified_prefill_pass_shape_{};  // the shape the current pass was prepared and lowered with
-  double unified_prefill_pass_t0_ = 0.0;
-  int unified_prefill_pass_rows_ = 0;
-  int64_t unified_prefill_pass_pos_ = 0;
-  bool unified_prefill_timing_pending_ = false;
-  // The latest prompt solve's pass where it was one pass (pos -1: none), and that pass's in-place reads (its walk's,
-  // as the bytes the mapped rate moves in their time: plan::mapped_equivalent_host_read_bytes).
-  int64_t unified_prefill_predicted_pos_ = -1;
-  int unified_prefill_predicted_rows_ = 0;
-  double unified_prefill_host_read_bytes_ = 0.0;
+  // The pass in flight, for its sample (end_prefill_timing).
+  struct TimedPass {
+    int64_t pos = 0;
+    int rows = 0;
+    double began_ms = 0.0;
+  };
+  std::optional<TimedPass> timed_pass_;
+  // The latest prompt solve's pass where it was one whole pass, so that the solve priced exactly what it bound: that
+  // pass's in-place reads (its walk's, as the bytes the mapped rate moves in their time:
+  // plan::mapped_equivalent_host_read_bytes) are the pass's when it is timed.
+  struct SolvedPass {
+    int64_t pos = 0;
+    int rows = 0;
+    double host_read_bytes = 0.0;
+  };
+  std::optional<SolvedPass> solved_pass_;
   int64_t unified_decode_replan_at_ = -1;
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;
@@ -526,12 +533,20 @@ class Generation {
   // the allocator refused the pass; without, its passes have the session's own width and run on the load's plan.
   // False: failed.
   bool next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan);
+  // Without: nothing to solve or publish, the passes split by the rules a solved width is.
+  bool next_load_pass(plan::PrefillPass* out, flyx_plan** pass_plan);
+  // With: the remaining prompt solved and its first pass bound, prefill_schedule_ at that pass.  Refused: why, and in
+  // `again` whether another solve may do better.
+  exec::PreparedExecution solve_prompt(bool* again);
+  // The backend's plan for a pass bound with `shape`, lowered where none is held.  Null: failed (fail()'s `reset`).
+  flyx_plan* lowered_pass(const plan::HandPlanShape& shape, bool reset);
   // The prompt's remainder as one pass on the bound decode layout, nothing solved or published: where the session holds
   // its workspace (seq_limits' bound_rows), the rules every pass is cut by leave it one pass (PrefillPassSplit), the
   // permanent prefill plan runs its rows and the planner keeps that layout for it
   // (UnifiedExecutionLoop::prompt_on_bound_decode).  The schedule then holds that pass.  False: solve as any prompt, or
   // failed (failed_: the pass's plan refused).
   bool unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan);
+  void log_bound_pass(int rows) const;
   // The schedule's next pass's bind, compiled while the pass before it runs (PlanAllocator::compile_ahead); the pass
   // holds the CompilingAhead inside resource_plan_mu, so the compile is joined before that lock is let go.
   exec::PlanAllocator::CompilingAhead compile_next_pass_ahead();

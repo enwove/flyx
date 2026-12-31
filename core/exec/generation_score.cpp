@@ -40,10 +40,8 @@ bool Generation::prepare_score_chunk(int begin, int end, const char* unified_err
   if (!prep.ok || !prep.passes)
     return fail(prep.error.empty() ? unified_err : prep.error, true, exec::is_backend_oom(prep.failure));
   e_->note_resource_phase(prep.allocated.phase);
-  std::string low_err;
-  bool low_oom = false;
-  *pass_plan = e_->acquire_unified_prefill_plan(prep.allocated.shape, &low_err, &low_oom);
-  if (!*pass_plan) return fail(low_err.empty() ? "unified score plan lowering failed" : low_err, true, low_oom);
+  *pass_plan = lowered_pass(prep.allocated.shape, true);
+  if (!*pass_plan) return false;
   *chunk_rows = std::min(remaining, prep.passes->first().rows);
   return true;
 }
