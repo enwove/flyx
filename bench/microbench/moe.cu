@@ -629,7 +629,7 @@ void bench_moe_pass(int argc, char** argv) {
   const ExpertMat w_gu = experts(latent ? I : 2 * I, H, 101u), w_dn = experts(H, I, 201u);
   auto* bias = mem.floats(size_t(E) * 2 * I, 7u, -0.5f, 1.f);
   const MoeAct act =
-      latent ? MoeAct{FLYX_MOE_RELU2, 0.f, 10.f, nullptr} : MoeAct{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, bias};
+      latent ? MoeAct{FLYX_MOE_RELU2, 0.f, 16.f, nullptr} : MoeAct{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, bias};
   const int R_max = most * E / top_k, M_max = R_max * top_k;
   MoeScratch sc{};
   sc.pairs = mem.zeroed<int>(size_t(M_max));

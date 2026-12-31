@@ -24,9 +24,8 @@ class LayerBinding {
         cpu_ok_(size_t(el_.n_experts), 0), groups_(el_.groups.size()) {}
 
   void bind(bool seed_cache) {
+    cached_ = seed_cache && seed_expert_cache_layer(pub_, index_);
     for (size_t gi = 0; gi < el_.groups.size(); ++gi) bind_group(gi);
-    // (from then on only the layer's tables say where an expert is)
-    if (seed_cache) cached_ = seed_expert_cache_layer(pub_.m, pub_.st, index_, bases_, on_device_, cold_in_place_);
     el_.resident_experts = resident_experts_;
     el_.baseline_bases = bases_;
     size_stage();
@@ -40,9 +39,11 @@ class LayerBinding {
     ExpertGroupEntry& ge = el_.groups[gi];
     const ObjectRecord& rec = pub_.tbl.get(ge.tid);
     if (!pub_.st.from_test) refresh_expert_group_host(ge, rec, false);
-    const bool resident = residents_.populate(ge.tid, ge.host_ptr, ge.gpu_accessible);
+    const bool vacant = cached_ && pub_.vacant(ge.tid);
+    const bool resident = !vacant && residents_.populate(ge.tid, ge.host_ptr, ge.gpu_accessible);
     const bool streamed = pub_.streamed(ge.tid);
-    const bool host_read = !resident && !streamed && (pub_.st.from_test || pub_.rt.is_host_read_object(ge.tid));
+    const bool host_read =
+        vacant || (!resident && !streamed && (pub_.st.from_test || pub_.rt.is_host_read_object(ge.tid)));
     uint8_t* const base = resident   ? pub_.tbl.current_device_base_ptr(ge.tid)
                           : streamed ? rec.fixed_device_ptr()
                                      : cold_base(ge, rec, host_read);
@@ -94,7 +95,6 @@ class LayerBinding {
       mark(cpu_ok_, ge);
     }
     if (!host_read || cpu) cold_pass_readable_ = false;
-    if (!host_read || cpu || !ge.gpu_accessible) cold_in_place_ = false;
   }
 
   void mark(std::vector<uint8_t>& mask, const ExpertGroupEntry& ge) const {
@@ -143,7 +143,7 @@ class LayerBinding {
   // The graph captures these coefficients by value.  Keep them across prefill; a changed decode policy must invalidate
   // the graph even when every weight address stays put.
   void take_split(MoeBlock& moe, bool on_cpu) {
-    const auto quote = split_for(pub_.cold_splits, pub_.n_cold_splits, el_.physical_layer);
+    const auto quote = split_for(pub_.pass, el_.physical_layer);
     if (cached_ && pub_.st.workers() && (!cache_split_auto(pub_.m) || quote.gpu_read_ns)) {
       moe.paged_cache_handed = expert_cache_handed(pub_.st, index_);
       cold_.cache_split |= moe.paged_cache_handed != nullptr;
@@ -180,7 +180,6 @@ class LayerBinding {
   int resident_experts_ = 0;
   int streamed_experts_ = 0;  // in groups the steps pull into the arena (on the device while the layer runs)
   bool any_cpu_ = false, any_pageable_ = false, cached_ = false, all_resident_ = false;
-  bool cold_in_place_ = true;       // every expert off the device is one the GPU reads from its pinned pages
   bool cold_pass_readable_ = true;  // or from the stage a pass copies its routed pageable groups into
 };
 

@@ -33,6 +33,16 @@
 namespace flyx::cuda {
 namespace {
 
+// A power of two and its reciprocal, both normal: one multiplication gives the quotient's bits.
+__device__ __forceinline__ float pass_positive_relu2(float v, float limit) {
+  const uint32_t b = __float_as_uint(limit);
+  if ((b & 0x007fffffu) || b < (1u << 23) || b > (253u << 23)) return relu2(v, limit);
+  const float scale = __uint_as_float((254u << 23) - b);
+  const float x = __fmul_rn(v, scale);
+  const float t = __fmul_rn(limit, situ_exact::tanh(x));
+  return __fmul_rn(t, t);
+}
+
 constexpr int kSetWarps = 4, kSpan = 16;
 constexpr int kRow = kSpan * 32 + 32;   // e4m3 bytes a row: rows 8 banks apart
 constexpr int kXs = kSpan + 8;          // a row's scales of a span: from the 4-byte word holding its first one
@@ -504,14 +514,25 @@ __global__ void __launch_bounds__(32 * WMW * WT)
       static_assert(sizeof(sm.st) >= sizeof(float) * CB * NT * 2 * NTH);
 #pragma unroll
       for (int c = 0; c < CT; c += CB) {
+        // Each lane owns its cells through the store. Evaluate the limited activation only for the
+        // positive cells (and NaNs), in a compact loop, without changing the order of the down inputs.
+        static_assert(CB * NT * 2 <= 32);
+        unsigned pending = 0;
 #pragma unroll
         for (int ct = 0; ct < CB; ++ct)
 #pragma unroll
           for (int nt = 0; nt < NT; ++nt)
 #pragma unroll
-            for (int k = 0; k < 2; ++k)
-              sa[((ct * NT + nt) * 2 + k) * NTH + tid] =
-                  relu2(__fmul_rn(acc[(c + ct) >> 1][nt][k + 2 * (ct & 1)], rs), mact.b);
+            for (int k = 0; k < 2; ++k) {
+              const int i = (ct * NT + nt) * 2 + k;
+              const float x = __fmul_rn(acc[(c + ct) >> 1][nt][k + 2 * (ct & 1)], rs);
+              sa[i * NTH + tid] = x <= 0.f ? 0.f : x;
+              if (!(x <= 0.f)) pending |= 1u << i;
+            }
+        for (; pending; pending &= pending - 1) {
+          float& x = sa[(__ffs(pending) - 1) * NTH + tid];
+          x = pass_positive_relu2(x, mact.b);
+        }
         moe_act8_store<true, CB, NT, TOK, NTH>(sa, cw + 8 * c, N_work, 8 * NT * wt, nb, sm.pids, sm.red, ww, oq, os);
       }
     }

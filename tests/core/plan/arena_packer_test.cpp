@@ -55,6 +55,17 @@ std::vector<Interval> random_intervals(Rng& rng, int most) {
   return v;
 }
 
+void test_first_fit_revisits_earlier_lists() {
+  const Interval a[] = {{8, 15}, {24, 32}};
+  const Interval b[] = {{16, 22}};
+  const Interval c[] = {{0, 5}};
+  const Interval* lists[] = {a, b, c};
+  const size_t sizes[] = {2, 1, 1};
+  size_t pos[3];
+  check(plan::lowest_free_aligned_merged(lists, sizes, pos, 3, 8, 8) == 32,
+        "the last list advances into gaps that earlier lists must check again");
+}
+
 void test_first_fit_matches_brute_force() {
   Rng rng(1);
   int wrong = 0;
@@ -255,6 +266,7 @@ void test_packing_matches_brute_force() {
 }  // namespace
 
 int main() {
+  test_first_fit_revisits_earlier_lists();
   test_first_fit_matches_brute_force();
   test_interval_set_stays_merged();
   test_packing_matches_brute_force();

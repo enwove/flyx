@@ -19,6 +19,7 @@
 #include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/regions/paged_gather.h"
 #include "backends/cuda/regions/paged_pass_gather.h"
+#include "core/interfaces/op_sizing.h"
 #include "ops/dtype/ggml.h"
 
 namespace flyx::optest {
@@ -1079,16 +1080,17 @@ struct ExpertRun {
 // float64 on rows rounded by ops::round_mxfp8; the bits of passes of 17 rows (and a last one of up to 33) over the same
 // rows; up staging relu2 itself (act8) the down rows' bits staged from the float32 ones; and through the tables of
 // groups in device and in mapped host memory the resident experts' bits.
-void relu2_mxfp8_pass_case(int E, int top_k, int H, int I, int rows, int tile) {
+void relu2_mxfp8_pass_case(int E, int top_k, int H, int I, int rows, int tile, float limit) {
   constexpr int G = 2;
   const int mx = FLYX_DT_GGML_MXFP4, M = rows * top_k;
   seed("relu2_mxfp8_pass", E, top_k, H, I, rows);
   const std::string tag = " (E " + std::to_string(E) + " top " + std::to_string(top_k) + ", H " + std::to_string(H) +
-                          ", I " + std::to_string(I) + ", rows " + std::to_string(rows) + ")";
+                          ", I " + std::to_string(I) + ", rows " + std::to_string(rows) +
+                          ", limit " + std::to_string(limit) + ")";
   expect_true("RELU2 experts with MXFP8 inputs: tasks of " + std::to_string(tile) + " rows" + tag,
               moe_mxfp4_mxfp8_pass_rows(M, E) == tile);
   const ExpertSet wu = expert_set(mx, E, I, H), wd = expert_set(mx, E, H, I);
-  const MoeAct act{FLYX_MOE_RELU2, 0.f, kLimit, nullptr};
+  const MoeAct act{FLYX_MOE_RELU2, 0.f, limit, nullptr};
   Vec x = randv(size_t(rows) * H, pow2_near(2 * kLimit / (std::sqrt(double(H)) * rms_of(wu.f64))));
   for (double& v : x) v = double(float(v));
   std::vector<int> eidx;
@@ -1118,6 +1120,16 @@ void relu2_mxfp8_pass_case(int E, int top_k, int H, int I, int rows, int tile) {
   };
   pass(0, rows);
   const ExpertRun run = result();
+  // The unfused down GEMM staged all rows in one chunk. Save its codes and exponents before the
+  // narrow passes reuse the scratch. The read margin, unused capacity and a guard must stay untouched.
+  interfaces::op_sizing::MoePairWidths widths{};
+  widths.take(H, 0, I, /*gateless=*/true, /*stages_up=*/true);
+  const size_t capacity = interfaces::op_sizing::moe_activation_bytes(rows, top_k, I, widths, /*prefill=*/true);
+  const size_t codes = size_t(M) * I, scales = codes / 32;
+  if (capacity < codes + scales + 20) throw std::logic_error("MXFP8 activation buffer lacks its read margin");
+  std::vector<uint8_t> staged(capacity + 32, 0xff), got(staged.size());
+  CK(cuda_copy(staged.data(), msc.q8_a, codes, cudaMemcpyDeviceToHost));
+  CK(cuda_copy(staged.data() + codes, msc.q8_d, scales, cudaMemcpyDeviceToHost));
   Vec want_u(size_t(M) * I), want_y(size_t(rows) * H, 0.0), yo(static_cast<size_t>(H));
   for (int p = 0; p < M; ++p) {
     const int e = eidx[size_t(p)], r = p / top_k;
@@ -1144,15 +1156,18 @@ void relu2_mxfp8_pass_case(int E, int top_k, int H, int I, int rows, int tile) {
   // up staging relu2, resident and through the tables
   const PagedExperts pg = paged_experts(wu, wd, G, E / G / 2);
   const ExpertGroupTable up_gt = pg.up_table(), dn_gt = pg.down_table();
-  auto* act8 = reinterpret_cast<uint8_t*>(av);
+  uint8_t* act8 = dev<uint8_t>(staged.size());
   for (const bool paged : {false, true}) {
     const std::string rt = (paged ? ", paged groups" : "") + tag;
+    CK(cudaMemsetAsync(act8, 0xff, staged.size(), TL.st));
     const int g = moe_bank_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, true, nullptr, I, &msc, TL, false,
                                    nullptr, BankRange{}, act8, nullptr, paged ? &up_gt : nullptr);
     moe_bank_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g,
                   {BankRange{}, false}, nullptr, false, paged ? &dn_gt : nullptr, act8);
     expect_bits("RELU2 experts with MXFP8 inputs: up staging relu2 into the down GEMM" + rt,
                 down(y, size_t(rows) * H), run.y);
+    CK(cuda_copy(got.data(), act8, got.size(), cudaMemcpyDeviceToHost));
+    expect_true("RELU2 experts with MXFP8 inputs: staged bytes and guard" + rt, got == staged);
     poison(y, size_t(rows) * H);
     if (!paged) continue;
     moe_bank_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL, false, nullptr,
@@ -1164,7 +1179,7 @@ void relu2_mxfp8_pass_case(int E, int top_k, int H, int I, int rows, int tile) {
                          nullptr, NextNorm{}, true);
               }));
   free_paged(pg);
-  free_all({d_x, d_ew, d_eidx, raw, av, y, nan_act});
+  free_all({d_x, d_ew, d_eidx, raw, av, y, nan_act, act8});
   free_scratch(msc);
   free_mat(wu.w, false);
   free_mat(wd.w, false);
@@ -2105,10 +2120,11 @@ void test_relu2_experts() {
                           Types{FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0}})
       relu2_experts_case(t.up, t.down, H, H == 768 ? 1024 : 256);
   if (moe_mxfp4_mxfp8_supported()) {
-    relu2_mxfp8_pass_case(4, 2, 64, 128, 24, 16);
-    relu2_mxfp8_pass_case(4, 2, 768, 256, 96, 64);
-    relu2_mxfp8_pass_case(4, 2, 768, 4096, 200, 128);
-    relu2_mxfp8_pass_case(4, 2, 3072, 256, 200, 128);
+    // Plain square, a divisor with no exact reciprocal, and exact power-of-two scaling.
+    for (const float limit : {0.f, 10.f, kLimit}) relu2_mxfp8_pass_case(4, 2, 64, 128, 24, 16, limit);
+    relu2_mxfp8_pass_case(4, 2, 768, 256, 96, 64, kLimit);
+    relu2_mxfp8_pass_case(4, 2, 768, 4096, 200, 128, kLimit);
+    relu2_mxfp8_pass_case(4, 2, 3072, 256, 200, 128, kLimit);
   } else {
     std::printf("  skip MXFP8 inputs on RELU2 experts: this build or GPU has no such pass kernel\n");
   }

@@ -170,7 +170,7 @@ Scheduler::Scheduler(const std::string& model, const EngineOptions& eo, const Sc
 }
 
 bool Scheduler::ok(std::string* err) const {
-  if (engine_ || load_error_.empty()) return true;
+  if (thread_.joinable()) return true;  // Successful startup survives an idle unload.
   *err = load_error_;
   return false;
 }
@@ -201,6 +201,8 @@ bool Scheduler::load(std::string* err) {
       full.push_back(next);
     full_context = int(full.size());
   }
+  const uint64_t credit = eo_.kv_ram < 0 ? store_.reserved() : 0;
+  store_.set_budget(opt_.host_cache_bytes);
   {
     std::unique_lock<std::shared_mutex> lock(engine_mu_);
     max_sessions_ = wanted;
@@ -209,17 +211,15 @@ bool Scheduler::load(std::string* err) {
     has_vision_.store(has_v);
     vision_adapter_ = has_v ? e->model().vision_shared() : nullptr;
     engine_ = std::move(e);
+    build_batch_cost();
+    prefix_cache_ = std::make_unique<PrefixCache>(engine_.get(), max_sessions_, &store_, credit);
+    ctx_ = engine_->options().max_ctx;
+    load_s_ = (os::now_ms() - t0) / 1000;
+    last_active_ = os::now_ms();
+    unreserved_.clear();
+    publish_model();  // the load's plan (its full-context sessions), before the reserved session's lease
   }
-  build_batch_cost();
   log::info("flyx: up to %d resident sessions, %d at full context", wanted, full_context_sessions_);
-  const uint64_t credit = eo_.kv_ram < 0 ? store_.reserved() : 0;
-  store_.set_budget(opt_.host_cache_bytes);
-  prefix_cache_ = std::make_unique<PrefixCache>(engine_.get(), max_sessions_, &store_, credit);
-  ctx_ = engine_->options().max_ctx;
-  load_s_ = (os::now_ms() - t0) / 1000;
-  last_active_ = os::now_ms();
-  unreserved_.clear();
-  publish_model();  // the load's plan (its full-context sessions), before the reserved session's lease
   reserve_session();
   next_due_ = true;
   next_fits_.reset();
@@ -413,16 +413,17 @@ void Scheduler::unload() {
     prefix_cache_.reset();
     store_.own_memory();  // in memory of its own: the backend's goes with the engine
     engine_.reset();
+    telemetry_->unloaded();
   }
   next_due_ = false;
   next_fits_.reset();
-  telemetry_->unloaded();
 }
 
 void Scheduler::telemetry(TelemetrySnapshot* out, flyx_device_stats* device, bool* device_ok) const {
-  telemetry_->snapshot(out);
-  out->queued = queued();
+  const int waiting = queued();  // unload takes engine_mu_ with mu_ held
   std::shared_lock<std::shared_mutex> lock(engine_mu_);
+  telemetry_->snapshot(out);
+  out->queued = waiting;
   *device_ok = engine_ && engine_->device_stats(device);
 }
 

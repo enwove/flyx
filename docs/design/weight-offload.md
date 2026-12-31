@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 155. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 156. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -487,12 +487,23 @@ prompt displaced, then the decode layout again).
 ### Decode expert cache
 
 Where a decode layout leaves some experts in pinned host memory, the experts it keeps on the device are a cache the
-layers share: a round that routes to a cold expert copies it over the one any layer used longest ago, and the layer's
+layers share. When a round routes to a cold expert, the cache can replace a resident of any layer. The layer's
 GEMMs read it from the device. The output is that of full residency bit for bit, since every expert's bytes are its own
-wherever they lie. The cache takes no memory of its own. Its slots are the pool bytes the plan gave the resident
+wherever they lie. The cache needs no separate pool for resident weights. Its slots are the bytes the plan gave the resident
 experts, and an expert that leaves the device with no copy in host memory takes the place there of the one that came in:
 every expert needs one home, on the device or in host memory. So the device budget, the host budget and the prompt
 passes see what they see without it.
+
+**Returning from prefill.** The decode solve permits demand fills for partially resident cache layers whose
+slots retain pinned host copies. The allocator passes those keys on a return from prefill. CUDA accounts for completed
+tail transfers and valid pool contents. If a slot lost its contents and the layer can still read the entire expert
+from pinned memory, the slot can start vacant. The router fills vacancies before replacing a live expert. A vacant
+slot has no outgoing bytes and the host keeps its copy. All other residents still have to be populated.
+
+The bound pool retains the assignments of vacant slots so another plan can reuse the same addresses. Only experts
+physically present count as already paid for. The planner still budgets the whole pool and prices the missing
+bytes conservatively, since later routes may fill every slot. At the next cache sync a move into a vacancy adds
+the slot's bytes to the physical residents, including a fill with no name change.
 
 **Which layers.** A layer takes the cache when each of its experts is an object of its own and all are of one size, when
 the GPU reads every expert it keeps off the device in place in pinned memory, when its rounds read the experts through
@@ -504,20 +515,24 @@ round's too (`GroupedMoe::wide`), since no address an expert had when the layout
 layers run as [routed experts](#routed-experts) do.
 
 **A round.** After the router, `expert_cache_plan` (one block) looks the round's distinct experts up in the cache's
-slots and gives each missing one the slot whose expert was routed to longest ago, whichever layer's it is, never one
-routed to within the last round (this plan's own, and those of fewer plans ago than the cache has layers). A round that
+slots and fills vacancies first. It protects every slot used within the last round (this plan and those of fewer
+plans ago than the cache has layers). Among the rest it evicts the expert with the greatest age in layer visits,
+breaking ties by lower slot. An expert that has served a hit since admission ages at half speed for this comparison
+(rounded up). This gives reused experts more time to serve another hit without pinning them across a change in text.
+The cache keeps one byte per slot for reuse and clears it on replacement or reseeding. A round that
 routes to more experts than there are slots therefore keeps what the other layers just used and reads the rest in host
 memory, where last use alone would have every layer throw out what the next ones are about to read. A layer whose
 routes move about so holds more experts than one whose routes keep to a few, and the split follows the text.
 
-The missing expert does not go to that slot at once. It gets a place in the cache's room, a few experts' bytes beside
-the slots, and the layer's address table points there from then on; the expert that will leave stays in its slot, and is
-read there, until the round ends. Three copies follow, each on the shaders through mapped host memory:
+An empty slot can receive the incoming bytes directly. These moves come first, so only later moves need a place
+in the cache's room, a few experts' bytes beside the slots. The layer's address table points at the incoming
+bytes while each outgoing expert remains readable in its slot until the round ends. Three copy steps follow:
 
-1. `expert_cache_in` brings the missing experts from their host places to the room, on a stream of its own, the gate and
+1. `expert_cache_in` brings the missing experts to the vacancies or the room, on a stream of its own, the gate and
    up planes of all of them first (an expert's object holds them ahead of its down planes).
 2. `expert_cache_out`, after the layer's down GEMM and on a third stream, takes the experts that leave, where they have
-   no host copy, to the host places the new ones came from.
+   no host copy, to the host places the new ones came from. If every slot was vacant or had a host copy, the
+   kernel still marks the moves complete for settlement but skips the walk over chunks and the host write fence.
 3. `expert_cache_settle`, once at the round's end, copies the room's experts to their slots and changes the tables of
    every layer that got or gave one.
 
@@ -532,7 +547,16 @@ The plan and the first copy run right after the router, so a latent block (NemoC
 MLP beside its experts, which read none of what the copies write, beside them. A block that routes from its layer's side
 rows, on a router that reads them as they are (`router_f32`) and a routing that writes nothing the mixer reads, launches
 its router, its routing and the plan as soon as those rows are written (the layer's side READ, the MTP layer's side
-norm), so that its copies run beside the layer's mixer too. With `expert_overlap=0`, and in a round of several sessions'
+norm), so that its copies run beside the layer's mixer too.
+
+When a fused latent block splits cache misses with the CPU, the side rows can also start the expert computations.
+The Q8 projection uses a second group of input rows so the mixer keeps its staged input. Between two layers'
+writebacks, the eviction stream hands misses to the CPU and computes the GPU pairs in the round's separate
+expert buffers. After the mixer and dense MLP the main stream joins those products, recovers
+late CPU pairs and sums all pairs in their original order. If the second group does not fit, only routing and
+copies run ahead. Neither path needs additional workspace.
+
+With `expert_overlap=0`, and in a round of several sessions'
 rows, the same launches run in line, each layer's settled at once. All are nodes of the round's captured graph, whose
 addresses do not change; the room kept for the round graphs counts them, and the branches they add, for every MoE block
 whose layer some layout may give the cache, whatever the bound layout leaves its cold experts to, also in a graph counted
@@ -545,14 +569,25 @@ another on the GPU while a cache is live.
 **The CPU's part.** Single-session decode can hand up to 8 whole misses per layer visit to CPU workers
 for latent MXFP4 experts with 8-bit inputs. Both projections must use `dp4a`. The limit is 16 rows and
 256 (row, expert) pairs per visit. Prompt passes, batched rounds, MTP's own experts and `expert_overlap=0`
-skip the split. `expert_cache_plan_split` ranks misses by increasing row count, breaking ties by first route.
+skip the split. `expert_cache_plan_split` ranks misses by increasing row count. For equal work, automatic
+splits give the CPU the expert with fewer recorded decode routes first, leaving the more popular one eligible
+for a cache fill. Ties, absent counts and fixed shares use the first route in the round.
 
 - **Automatic.** The target's routed layers must share a supported shape. The planner uses measured CPU
   projection and GPU read rates, plus the shared bandwidth sample nearest the worker count. It enables the
   mailbox only if a row missing all its experts could benefit. Missing rates or workers keep work on the GPU.
-  At each visit the router takes the prefix that saves the most time including contention and handoff.
-  GPU copies at the solo rate must cover the CPU work. Only slots left after hits count toward overlap.
-  A lone miss stays on the GPU.
+  The router prices prefixes of that order, including contention and handoff. For a prefix with one row
+  per expert, the measured one-row rate already includes both projections and the activation. A prefix
+  with a repeated expert also pays the arithmetic bound from the multi-row probe. The probes warm up
+  their workers before timing and reuse the same workers for each pass. GPU copies at the
+  solo rate must cover the CPU work. Only slots left after hits count toward overlap.
+  When all the misses fit and there are at most eight, the device can compare that split with handing
+  one more single-row expert to the CPU. It times both from the split through the wait on the GPU clock.
+  Each sequence keeps separate averages by row and miss count, starting over when the priced prefix
+  changes. After four pairs it uses the faster split and rechecks a pair every 32 visits. A late or
+  refused extra job needs a successful probe before it can win again. The comparison leaves at least
+  one miss for the GPU when there are several. A lone miss handed to the CPU stays in host memory
+  but skips automatic handoff on reuse so it can fill a slot when one is available.
 - **Forced hybrid.** `expert_cache_cpu_share` sets the fraction of misses in thousandths (0 to 1000,
   default 500), rounded to the nearest expert. Setting the share alone disables automatic splitting.
   Zero keeps all misses on the GPU.

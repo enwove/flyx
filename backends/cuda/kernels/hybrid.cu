@@ -46,6 +46,7 @@ __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPu
   };
   const int n = __syncthreads_count(t < M && candidate(t));
   if (t == 0) {
+    if (!a.cache_busy) a.visit->timing.start = 0;  // an abandoned cache plan cannot time a different visit
     // Read the host ticket only if the visit has work for the CPU.
     int take = min(n, kHybridMaxJobs);
     if (take > 0 && (a.box->ticket & ~kHybridRefused) != a.visit->gen) take = 0;
@@ -210,7 +211,10 @@ __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPu
 }
 
 __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned long long wait_ns) {
-  if (visit->count == 0) return;
+  if (visit->count == 0) {
+    if (visit->timing.start) visit->timing.finish(global_ns(), 0, false);
+    return;
+  }
   const uint32_t gen = visit->gen;
   const unsigned long long t0 = global_ns();
   int late = 1;
@@ -228,6 +232,7 @@ __global__ void k_hybrid_wait(HybridMailbox* box, HybridVisit* visit, unsigned l
 #endif
   }
   visit->late = late;
+  if (visit->timing.start) visit->timing.finish(global_ns(), visit->cache_jobs, late != 0);
   ++visit->handed;
   visit->landed_late += late;
   if (visit->cache_jobs) {

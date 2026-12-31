@@ -21,6 +21,7 @@
 //   subsumed: a drafter's chain no wider than its counted adaptive plan runs in that plan's graph (subsuming_drafter,
 //             which the prewarm skips too) and holds no room of its own; a wider chain and another drafter's do, and
 //             every chain does where the session's rounds may not stop on the device (no adaptive graph then).
+//   head:     the conditional graph's smallest checkpoint can screen even when the full round cannot.
 //   refusals: every sequence (capture-only too) is refused while the experts wait.
 #include <algorithm>
 #include <cstdio>
@@ -31,6 +32,7 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/runtime/adaptive_graph.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/expert_cache.h"
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
@@ -242,6 +244,8 @@ void cache_model(flyx_bmodel& m) {
   }
 }
 
+constexpr size_t kSegForkSurcharge = kGraphForkBytes - kGraphForkMoreBytes;
+
 void cached() {
   BackendOptions options;
   options.graphs = true;
@@ -311,8 +315,11 @@ void cached() {
   // The latent block's layer splits its misses with the CPU: its kernels for that besides, once a count holds none.
   {
     static uint8_t handed[8];
+    auto& moe = std::get<MoeBlock>(m.blocks[2]);
+    moe.from_side = true;
     cache.layers[1].handed = handed;
-    const size_t split = paged::kExpertCacheSplitKernels * m.graph_prices.kernel;
+    const size_t split = paged::kExpertCacheSplitKernels * m.graph_prices.kernel +
+                         paged::kExpertCacheSplitForks * kGraphForkMoreBytes;
     plan_lowered(&m, &round);
     plan_counted(&m, &round, first, m.gather_flips.load());
     require(graph_keep(s, false) == first + heads + cache_room(2) + split,
@@ -321,12 +328,31 @@ void cached() {
     cache.live_layers = 2;
     m.gather_flips.fetch_add(1);
     plan_counted(&m, &round, next, m.gather_flips.load());
-    require(graph_keep(s, false) == next + heads + split, "cached: a mask without a split still needs room for it");
-    auto& moe = std::get<MoeBlock>(m.blocks[2]);
+    require(graph_keep(s, false) == next + heads + split + kGraphForkBytes - kGraphForkMoreBytes,
+            "cached: a mask without a split still needs room for it, including the first fork");
     moe.paged_cache_handed = handed;
+    // With streamed dense weights the split runs inline. The next layout can run it from the side read.
+    auto& st = *m.paged_weights;
+    st.migrated = true;
+    st.block_to_dense[2] = st.dense_objs.size();
+    st.dense_objs.emplace_back().currently_resident = false;
     m.gather_flips.fetch_add(1);
     plan_counted(&m, &round, next, m.gather_flips.load());
-    require(count_of(m, &round) == next && graph_keep(s, false) == next + heads, "cached: the split counted");
+    const size_t streamed = graph_keep(s, false);
+    const size_t side = kGraphForkBytes + (paged::kExpertCacheSplitForks - 1) * kGraphForkMoreBytes;
+    // Block 2 can start a second segment. Its first fork costs more than another fork in the same segment.
+    require(paged::paged_dense_max_extra_segments(&m, &round) == 1 &&
+                streamed == next + heads + side + kGraphBytes + kSegForkSurcharge,
+            "cached: the inline split leaves room for early products after a dense rebind");
+    st.dense_objs.back().currently_resident = true;
+    m.gather_flips.fetch_add(1);
+    plan_counted(&m, &round, next + side, m.gather_flips.load(), false, 0, 0, paged::kExpertCacheSplitForks);
+    require(count_of(m, &round) == next + side && graph_keep(s, false) == streamed,
+            "cached: a split counted with early products needs no additional room");
+    st.block_to_dense.clear();
+    st.dense_objs.clear();
+    st.migrated = false;
+    moe.from_side = false;
     moe.paged_cache_handed = nullptr;
     forget_graphs(&m, &round);
     for (auto& l : cache.layers) l.live = false;
@@ -390,6 +416,52 @@ void subsumed() {
   for (flyx_plan* p : {&adaptive, &narrow, &wide, &other}) forget_graphs(&m, p);
 }
 
+void round_head() {
+  BackendOptions options;
+  options.head_screen = true;
+  flyx_bmodel m(options);
+  flyx_seq s;
+  make_dry(s, &m);
+  flyx_plan p{};
+  p.has_draft = true;
+  p.width = FLYX_MAX_ROWS - 1;
+  p.checkpoints = {kHeadScreenRows - 1, p.width};
+  RoundPass r{Pass{&p, &s, p.width + 1, true, false}, {}, 0};
+  flyx_gen_params g{};
+  auto check = [&](bool screen, ChooseBy choose, const char* what) {
+    r.set_head(&g);
+    require(r.ps.screen == screen && r.ps.choose == choose, what);
+  };
+  check(false, ChooseBy::greedy, "head: a whole round where the device cannot stop");
+  r.device_stops = true;
+  check(true, ChooseBy::either, "head: the prewarm includes the short branch's screen");
+  g.temperature = 1.f;
+  g.top_k = 32;
+  check(true, ChooseBy::either, "head: sampling uses the same conditional graph");
+  const uint32_t mask = 1;
+  g.mask = &mask;
+  check(true, ChooseBy::either, "head: the device takes the full logits path for a mask in the same graph");
+  g.mask = nullptr;
+  g.want_logprobs = 1;
+  check(false, ChooseBy::sampled, "head: logprobs need all logits");
+  g.want_logprobs = 0;
+  g.accept_min_p = 0.1f;
+  check(false, ChooseBy::sampled, "head: relaxed acceptance needs all logits");
+  g.accept_min_p = 0.f;
+  g.frequency_penalty = 1.f;
+  check(false, ChooseBy::sampled, "head: penalties need all logits");
+  g.frequency_penalty = 0.f;
+  p.checkpoints.front() = kHeadScreenRows;
+  check(false, ChooseBy::sampled, "head: even the first checkpoint exceeds the screen with its anchor");
+  p.checkpoints.clear();
+  r.device_stops = false;
+  p.width = kHeadScreenRows - 1;
+  r.ps.rows = p.width + 1;
+  check(true, ChooseBy::either, "head: a fixed narrow round still screens");
+  p.has_draft = false;
+  check(false, ChooseBy::sampled, "head: a round without a drafter keeps its logits");
+}
+
 void dense_ring_headroom() {
   BackendOptions options;
   options.graphs = true;
@@ -402,7 +474,6 @@ void dense_ring_headroom() {
   make_dry(s, &m);
   const size_t heads = kGraphHeadNodes * m.graph_prices.kernel;
   const size_t count = size_t(1) << 20;
-  constexpr size_t kSegForkSurcharge = kGraphForkBytes - kGraphForkMoreBytes;
   constexpr size_t kPerSeg = kGraphBytes + kSegForkSurcharge;
 
   flyx_plan flat_plain{}, flat_wide{}, flat_over_max{}, adaptive{};
@@ -692,6 +763,7 @@ int main() {
     ceiling_shapes();
     cached();
     subsumed();
+    round_head();
     dense_ring_headroom();
     refusals();
   } catch (const std::exception& e) {

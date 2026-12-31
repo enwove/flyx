@@ -326,11 +326,10 @@ static void dsa_key_write(int D, int Q, int key_bits, bool saturate) {
 }
 
 // qsa_score_groups in DSA mode over 3000 cached positions (random binary16 or float32 keys) against ops::dsa_score
-// (signed head weights, ldw past the heads): 1, 4, 16 and 37 rows (37 of 8 x 128 in four launches), a score stride
+// (signed head weights, ldw past the heads): 1, 4, 16 and 37 rows, a score stride
 // far past the positions, rows that see no more positions than kept (none scored: their cells untouched); and the
-// same bits with prefill_tc asked (at 128 dims and 4 or 8 heads k_score_groups_oct's DSA instance, at the other
-// shapes the vector kernel again), with programmatic launches, with a chain's TreeRows (n = 0) and with each row
-// alone.
+// same bits with prefill_tc asked, with programmatic launches, with a chain's TreeRows (n = 0: the vector kernel)
+// and with each row alone.
 static void dsa_scores(int D, int Q, int prec) {
   constexpr int kPositions = 3000;
   const std::string tag = std::string(prec == kIndexFp32 ? "fp32" : "fp16") + " keys, " + std::to_string(Q) + " x " +
@@ -402,11 +401,9 @@ static void dsa_scores(int D, int Q, int prec) {
   CK(cudaFree(d_chain));
 }
 
-// A prompt pass's chain over 70003 positions (prefill_tc: k_score_groups_oct's DSA instance, eight groups a lane, its
-// blocks striding over the positions more than once, 40 rows in launches of as many as its shared memory takes): 40
-// and 7 rows from the last positions, keeping 2048 or a part of the rows' own; the vector kernel's bits (prefill_tc
-// off), and the same bits with programmatic launches and with each row alone; a sample of the cells against
-// ops::dsa_score.
+// A chain over 70003 positions, k_score_groups_oct's DSA instance striding over the positions more than once.
+// A chain's TreeRows forces the vector kernel as the reference.  Compare the lane octets in prefill, programmatic
+// launches and one decode row at a time, and a sample of the cells against ops::dsa_score.
 static void dsa_scores_long(int Q, int prec) {
   constexpr int D = 128, kPositions = 70003;
   const std::string tag = std::string(prec == kIndexFp32 ? "fp32" : "fp16") + " keys, " + std::to_string(Q) + " x " +
@@ -416,6 +413,7 @@ static void dsa_scores_long(int Q, int prec) {
   const Vec keys = dsa_random_keys(cache, kPositions, D);
   KernelOptions ko;
   const Launch Lp = dsa_pdl_launch(&ko);
+  TreeRows* d_chain = dsa_upload(std::vector<TreeRows>(1));
   Vec got_all, want_all;
   std::string differ;
   for (const int R : {40, 7}) {
@@ -431,7 +429,7 @@ static void dsa_scores_long(int Q, int prec) {
       float *d_vec = dev<float>(cells), *d_alt = dev<float>(cells);
       DevParams* p = params(position);
       dsa_sentinel(d_vec, cells);
-      qsa_score_groups(ix, d_proj, cache, 0, R, d_vec, stride, p, nullptr, 0, false);
+      qsa_score_groups(ix, d_proj, cache, 0, R, d_vec, stride, p, d_chain, 0, false);
       const std::vector<uint8_t> want = dsa_bytes(d_vec, cells * 4);
       auto same = [&](const char* how) {
         if (dsa_bytes(d_alt, cells * 4) != want && differ.empty())
@@ -446,8 +444,8 @@ static void dsa_scores_long(int Q, int prec) {
       same("prefill_tc, programmatic");
       dsa_sentinel(d_alt, cells);
       for (int r = 0; r < R; ++r)
-        qsa_score_groups(ix, d_proj, cache, r, 1, d_alt + size_t(r) * stride, stride, p, nullptr, 0, true);
-      same("prefill_tc, a row alone");
+        qsa_score_groups(ix, d_proj, cache, r, 1, d_alt + size_t(r) * stride, stride, p, nullptr, 0, false);
+      same("a decode row alone");
       for (int r = 0; r < R; ++r) {
         const int n = position + r + 1;
         if (n <= keep) continue;
@@ -464,6 +462,7 @@ static void dsa_scores_long(int Q, int prec) {
   expect(tag + ": scores vs ops::dsa_score", got_all, want_all, 2e-6);
   dsa_check(differ.empty(), tag + ": prefill_tc (lane octets) = the vector kernel, programmatic and a row alone" +
                                 differ);
+  CK(cudaFree(d_chain));
   dsa_free(cache);
 }
 
@@ -607,6 +606,7 @@ void test_dsa_select() {
       {2050, 2048, 4, false},        {16384, 2048, 2, false},        {20000, 300, 2, false},
       {20000, 300, 3, true},         {20000, 2048, 3, true},         {70000, 2048, 2, true},
       {262150, 2048, 2, false},      {20000, 2048, 2, false},        {70000, 16, 2, false},
+      {262145, 2048, 3, true, 262401},
       {600, 300, 2, false, 20001},   {2100, 2048, 2, false, 20001},  {3000, 2048, 2, false, 20001},
       {5000, 2048, 2, false, 20001}, {16384, 2048, 2, false, 20001},
   };
@@ -867,9 +867,9 @@ static DsaCase dsa_case(DsaKeys kind, int rows, int heads, int positions) {
 // A pass's scores under flash_fp8 against ops::dsa_score of the rounded queries and keys, within 2^-8 of the sum of
 // |w_h| |q_h| |key| (`check`: what the binary16 sums may lose), cells of no score untouched, and the bits of the same
 // rows in passes split at rows 17 and 50 (each its own position), in launches of 23 rows and alone.  What
-// qsa_score_and_select keeps, with `scores` of every row, of 7 and of one, is what qsa_positions keeps
-// of those scores (past a stride of 16385 without storing them).  `overlap`: the least share of each row's keys, on
-// average, that the float32 scorer keeps too.
+// qsa_score_and_select keeps, with room for every row's scores (and the converted keys), for 7 rows and for one,
+// is what qsa_positions keeps of those scores (past a stride of 16385 without storing them).
+// `overlap`: the least share of each row's keys, on average, that the float32 scorer keeps too.
 static void dsa_fp8(DsaKeys kind, int Q, int positions, int keep, bool check, double overlap, int stride = 0) {
   constexpr int D = 128, R = 83;
   const std::string tag = "fp8 tensor cores, " + std::to_string(Q) + " x 128, " + dsa_keys_name(kind) + ", " +
@@ -969,8 +969,16 @@ static void dsa_fp8(DsaKeys kind, int Q, int positions, int keep, bool check, do
   auto selected = [&](bool fp8, int tile) {
     const std::vector<int> none(size_t(R) * keep, -1);
     CK(cuda_copy(d_selected, none.data(), none.size() * sizeof(int), cudaMemcpyHostToDevice));
-    qsa_score_and_select(ix, d_proj, cache, 0, R, d_alt, stride, d_selected, p, nullptr, 0, true, nullptr,
-                         fp8 ? &L : &TL, tile);
+    // Lend the old scores, enough to convert all keys at R, too little at 7. A nonzero first row for the
+    // converted run: the last tile is padded at position + first + n, even when stride is longer.
+    const int split = fp8 && tile == R ? 17 : R;
+    for (int first = 0; first < R;) {
+      const int n = first ? R - first : split;
+      qsa_score_and_select(ix, d_proj, cache, first, n, d_alt, stride, d_selected + size_t(first) * keep, p, nullptr, 0,
+                           true, nullptr, fp8 ? &L : &TL, tile, tile == 1 ? nullptr : d_got,
+                           size_t(tile) * stride * sizeof(float));
+      first += n;
+    }
     return down_i(d_selected, size_t(R) * keep);
   };
   for (const int tile : {R, 7, 1})
@@ -1364,6 +1372,40 @@ static void dsa_attention_tree(int nh, int Q, int keep, int base, int R) {
   for (void* ptr : std::initializer_list<void*>{d_tree, out, scores, selected}) CK(cudaFree(ptr));
 }
 
+// Two tiles large enough to lend their output for packed keys. The second must leave the first tile's
+// attention intact. Compare with smaller tiles that cannot lend their output, all on a non-default stream.
+static void dsa_lent_output() {
+  constexpr int rows = 288, base = 16384, stride = base + rows + 2, tile = 48;
+  seed("dsa_lent_output", rows, base);
+  const DsaLayer layer(16, 4, 128, base, rows);
+  const KvRef kv{layer.dK, layer.dV, nullptr, nullptr};
+  IndexCache cache = layer.cache();
+  DevParams* p = params(base);
+  float* scores = dev<float>(size_t(tile) * stride);
+  int* selected = dev<int>(size_t(rows) * layer.keep);
+  const size_t values = rows * layer.row();
+  float* out = dev<float>(values);
+  KernelOptions ko = opts(TL);
+  ko.flash_fp8 = true;
+  Launch l = TL;
+  l.opt = &ko;
+  CK(cudaStreamCreateWithFlags(&l.st, cudaStreamNonBlocking));
+  CK(cudaDeviceSynchronize());  // inputs uploaded on the default stream
+  auto run = [&](int attend_tile) {
+    indexed_attention(layer.index(), layer.proj, cache, scores, stride, selected, layer.dq, kv, layer.nh, 1,
+                      DsaLayer::kHd, nullptr, 0, out, rows, p, nullptr, l.st, tile, nullptr, 1, true, nullptr,
+                      nullptr, 0, attend_tile, &l);
+    CK(cudaStreamSynchronize(l.st));
+    return dsa_bytes(out, values * sizeof(float));
+  };
+  const auto expected = run(tile);
+  CK(cudaMemsetAsync(out, 0xff, values * sizeof(float), l.st));
+  dsa_check(run(rows / 2) == expected, "DSA packed keys leave earlier attention tiles intact");
+  CK(cudaStreamDestroy(l.st));
+  for (void* ptr : std::initializer_list<void*>{out, scores, selected, p}) CK(cudaFree(ptr));
+  dsa_free(cache);
+}
+
 // indexed_attention in DSA mode at NemoChonk's shapes (16 / 1 x 256 with 4 x 128, 32 / 1 x 256 with 8 x 128): a round's
 // rows and a prompt pass's across the dense-to-sparse boundary and past it, tree rows, and compact_index.
 void test_dsa_attention() {
@@ -1374,6 +1416,7 @@ void test_dsa_attention() {
   dsa_attention_rows(32, 8, 128, 200, 37, true);
   dsa_attention_tree(16, 4, 32, 100, 8);
   dsa_attention_tree(32, 8, 64, 150, 12);
+  if (compiled_arch() >= 89) dsa_lent_output();
 }
 
 // An MTP layer's context keys (params_at, then index_keys with the keys read apart from the queries): row r's key goes

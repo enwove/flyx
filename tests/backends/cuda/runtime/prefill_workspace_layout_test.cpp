@@ -212,12 +212,9 @@ PrefillWorkspaceSpec spec_from_generic_dims(const os::GenericWorkspaceDims& d, i
   s.decode_once_codes_bytes = size_t(d.decode_once_codes_bytes);
   s.decode_once_scales_bytes = size_t(d.decode_once_scales_bytes);
   s.part_floats = manifest_prefill_part_floats(rows, d);
-  s.gdn_pre_floats = size_t(os::gdn_prefill_floats(rows, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv, d.gdn_updates));
-  if (d.gdn_updates > 1 && d.gdn_nk > 0 && rows > 0) {  // a gated delta product's pseudo set (u rows a token), outputs
-    const int rg = std::max(rows, 2 * os::kGdnChunkSize);
-    s.gdp_pseudo_floats = size_t(os::gdn_prefill_floats(d.gdn_updates * rg, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv));
-    s.gdp_out_floats = size_t(d.gdn_updates) * size_t(rg) * size_t(d.gdn_nv) * size_t(d.gdn_dv);
-  }
+  const size_t gdn = os::gdn_prefill_floats(rows, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv, d.gdn_updates);
+  if (d.gdn_updates > 1) s.gdp_pseudo_floats = gdn;
+  else s.gdn_pre_floats = gdn;
   s.dflash_stage_taps = stage_taps;
   s.dflash_target_hidden = stage_taps > 0 ? d.hidden : 0;
   s.rows = rows;
@@ -368,10 +365,8 @@ void test_gdn_and_qwen4exp_family() {
     }
   }
 
-  // NemoChonk Nano's gated delta product (3 updates a token): slot a holds the prefill on gdn_chunk's pseudo-rows, a
-  // set at one update of 3 rows a token and those rows' outputs (core's term, op_sizing::gdn_prefill_floats), wider
-  // than the same heads' set at one update; a fusion=0 pass's token set (GdnBufs::prefill at 3 updates) goes first, the
-  // pseudo set after it (prefill_workspace_minimum's extra).
+  // Three updates per token. The fused pass reuses the GDN output in slot b. With fusion=0 the token set and
+  // all the pseudo-rows' outputs must fit in slot a alongside the pseudo set.
   {
     os::GenericWorkspaceDims d{};
     d.hidden = 3072;
@@ -391,25 +386,29 @@ void test_gdn_and_qwen4exp_family() {
       check(lay.total_bytes == os::generic_workspace_bytes(R, d, true),
             tag + ": exact match with op_sizing::generic_workspace_bytes");
       const uint64_t rg = uint64_t(std::max(R, 2 * os::kGdnChunkSize)), vd = 24 * 64;
-      check(spec.gdp_pseudo_floats + spec.gdp_out_floats == spec.gdn_pre_floats && spec.gdp_out_floats == 3 * rg * vd,
-            tag + ": core's term is the pseudo set and its outputs");
-      check(lay.gdp_pseudo.offset == lay.act.offset && lay.gdp_out.offset == lay.gdp_pseudo.end() &&
-                lay.gdp_out.end() == lay.act.offset + spec.gdn_pre_floats * sizeof(float),
-            tag + ": the pseudo set at slot a's start, its outputs right after it");
+      check(spec.gdp_pseudo_floats == os::gdp_packed_layout(rg, 24, 24, 128, 64, 3).floats &&
+                lay.gdp_pseudo.offset == lay.act.offset,
+            tag + ": the packed set fits at the start of slot a");
+      check(lay.gdp_out.offset == lay.gdn_o.offset && lay.gdp_out.offset >= lay.gdp_pseudo.end() &&
+                lay.gdp_out.bytes >= size_t(R) * vd * sizeof(float),
+            tag + ": the token outputs fit in slot b");
       os::GenericWorkspaceDims one = d;
       one.gdn_updates = 1;
       const auto one_lay = cuda::layout_prefill_workspace(spec_from_generic_dims(one, R, WorkspaceOpKind::generic));
-      check(spec.gdn_pre_floats > os::gdn_prefill_floats(R, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv) &&
+      check(spec.gdp_pseudo_floats > os::gdn_prefill_floats(R, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv) &&
                 lay.total_bytes > one_lay.total_bytes,
             tag + ": the pseudo-rows are wider than one update's set");
       PrefillWorkspaceSpec spread = spec;
       spread.gdp_token_floats = gdp_token_set_floats(R, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv, d.gdn_updates);
+      spread.gdp_pseudo_floats = os::gdn_prefill_floats(int(3 * rg), d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv);
+      spread.gdp_out_floats = 3 * rg * vd;
       const PrefillWorkspaceLayout slay = verify_layout(spread, tag + ".fusion0");
       const size_t tok_bytes = WorkspaceCursor::align_f(spread.gdp_token_floats) * sizeof(float);
-      check(slay.total_bytes == lay.total_bytes + tok_bytes,
-            tag + ": fusion=0 adds the token set, 256-byte aligned, and nothing else");
+      const size_t extra = spread.gdp_pseudo_floats - spec.gdp_pseudo_floats + spread.gdp_out_floats;
+      check(slay.total_bytes == lay.total_bytes + tok_bytes + extra * sizeof(float),
+            tag + ": fusion=0 adds the token set and all outputs");
       check(slay.gdp_pseudo.offset == slay.act.offset + tok_bytes &&
-                slay.gdp_out.offset == slay.gdp_pseudo.end() && slay.gdp_pseudo.bytes == lay.gdp_pseudo.bytes,
+                slay.gdp_out.offset == slay.gdp_pseudo.end() && slay.gdp_pseudo.bytes > lay.gdp_pseudo.bytes,
             tag + ": fusion=0's pseudo set after the token set at slot a's start");
     }
   }
@@ -887,6 +886,10 @@ void test_prefill_workspace_minimum_exactness() {
         const std::string tag = "gdp token set[hc=" + std::to_string(hc) + ",R=" + std::to_string(R) + "]";
         PrefillWorkspaceSpec spread = spec_from_generic_dims(g, R, WorkspaceOpKind::generic);
         spread.gdp_token_floats = gdp_token_set_floats(R, g.gdn_nk, g.gdn_nv, g.gdn_dk, g.gdn_dv, g.gdn_updates);
+        const size_t packed = spread.gdp_pseudo_floats;
+        const int updates = std::max(R, 2 * os::kGdnChunkSize) * g.gdn_updates;
+        spread.gdp_pseudo_floats = os::gdn_prefill_floats(updates, g.gdn_nk, g.gdn_nv, g.gdn_dk, g.gdn_dv);
+        spread.gdp_out_floats = size_t(updates) * g.gdn_o;
         const uint64_t want = verify_layout(spread, tag).total_bytes;
         const uint64_t fused =
             cuda::layout_prefill_workspace(spec_from_generic_dims(g, R, WorkspaceOpKind::generic)).total_bytes;
@@ -907,8 +910,9 @@ void test_prefill_workspace_minimum_exactness() {
         check(floor_of(-1, fused_pol) == 0, tag + ": the fused pass names no floor");
         PrefillStepFloorPolicy tok = fused_pol;
         tok.gdp_token_set = true;
-        check(want == fused + WorkspaceCursor::align_f(spread.gdp_token_floats) * sizeof(float),
-              tag + ": the carve is the fused carve plus the token set");
+        const size_t extra = spread.gdp_pseudo_floats - packed + spread.gdp_out_floats;
+        check(want == fused + (WorkspaceCursor::align_f(spread.gdp_token_floats) + extra) * sizeof(float),
+              tag + ": the carve includes the token set and all outputs");
         check(floor_of(FLYX_RES_STEP_LAYER, tok) == want, tag + ": LAYER == the carve with the token set");
         check(floor_of(FLYX_RES_STEP_EMBED, tok) == (hc ? want : 0), tag + ": EMBED == the HC generic carve, or 0");
         check(floor_of(FLYX_RES_STEP_HEAD, tok) == (hc ? want : 0), tag + ": HEAD == the HC generic carve, or 0");
@@ -1007,9 +1011,8 @@ void test_latent_moe_family() {
   }
 }
 
-// The buffer of the routed pairs' raw gate|up rows and output rows (op_sizing::moe_pair_floats): for every way a block
-// may run, what its GEMMs write, a slice of any width at a time, fits what the manifest quotes and the layout carves
-// (both layouts), and a round's set.
+// The routed pairs' raw gate|up rows, output rows and activations: for every way a block may run, what its GEMMs
+// write, a slice of any width at a time, fits what the manifest quotes and both layouts carve.
 void test_moe_pair_widths() {
   struct Case {
     const char* name;
@@ -1033,26 +1036,46 @@ void test_moe_pair_widths() {
     s.moe_stage.hidden = c.hidden, s.moe_stage.moe_inter = c.inter, s.moe_stage.moe_topk = K;
     s.moe_stage.moe_pass = true;
     s.op_moe_experts = s.moe_experts;
-    for (int R : {1, 15, 16, 17, 40, 256, 257, 8192}) {
+    for (int R : {1, 15, 16, 17, 40, 56, 57, 256, 257, 8192, 16384, 16400}) {
       const std::string tag = std::string(c.name) + ", " + std::to_string(R) + " rows";
       check(os::moe_pair_floats(R, K, w, false) == uint64_t(R) * K * std::max(raw, out),
             tag + ": a round's set holds raw rows at any width");
       const uint64_t pass = os::moe_pair_floats(R, K, w, true);
       check(pass <= os::moe_pair_floats(R, K, w, false), tag + ": a pass's set within a round's");
-      uint64_t most = 0;
-      for (int rows = 1; rows <= R; ++rows)
-        most = std::max(most, uint64_t(rows) * K * (c.stages_up && rows > FLYX_MAX_ROWS ? out : std::max(raw, out)));
+      check(os::moe_activation_bytes(R, K, c.inter, w, false) == uint64_t(R) * K * c.inter * sizeof(float),
+            tag + ": a round keeps float32 activations at any width");
+      uint64_t most = 0, activations = 0;
+      for (int rows = 1; rows <= R; ++rows) {
+        const bool staged = c.stages_up && rows > FLYX_MAX_ROWS;
+        most = std::max(most, uint64_t(rows) * K * (staged ? out : std::max(raw, out)));
+        const uint64_t values = uint64_t(rows) * K * c.inter;
+        if (staged) {
+          activations = std::max(activations, values + values / 32 * sizeof(float));  // Q8
+          activations = std::max(activations, values + values / 32 + 20);             // MXFP8
+        } else {
+          activations = std::max(activations, values * sizeof(float));
+        }
+      }
       check(pass == most, tag + ": a pass's set is the most a slice of it writes");
+      check(os::moe_activation_bytes(R, K, c.inter, w, true) == activations,
+            tag + ": the larger of staged rows and a narrow float32 tail");
       for (const WorkspaceOpKind kind : {WorkspaceOpKind::generic, WorkspaceOpKind::moe}) {
         s.rows = R, s.kind = kind;
         const PrefillWorkspaceLayout lay = cuda::layout_prefill_workspace(s);
         check(lay.moe_gu.bytes >= os::moe_pair_floats(lay.moe_group_rows, K, w, true) * sizeof(float),
               tag + ": the carve holds its slice's pairs");
+        const uint64_t slice_bytes = os::moe_activation_bytes(lay.moe_group_rows, K, c.inter, w, true);
+        check(lay.moe_act.bytes == WorkspaceCursor::align256(slice_bytes),
+              tag + ": the carve holds the activations for one slice");
       }
-      s.kind = WorkspaceOpKind::generic, s.rel_q = 64;  // attention rows in moe_act: the sequential layout
+      // The attention rows sharing moe_act in the sequential layout are wider than staged activations, but
+      // narrower than float32 ones.
+      s.kind = WorkspaceOpKind::generic, s.rel_q = K * c.inter / 2;
       const PrefillWorkspaceLayout seq = cuda::layout_prefill_workspace(s);
-      check(!seq.moe_overlay_used && seq.moe_gu.bytes >= pass * sizeof(float),
-            tag + ": the sequential layout holds the pass's pairs");
+      const uint64_t attention = uint64_t(R) * s.rel_q * sizeof(float);
+      check(!seq.moe_overlay_used && seq.moe_gu.bytes >= pass * sizeof(float) &&
+                seq.moe_act.bytes == std::max(activations, attention) && seq.rel_q.offset == seq.moe_act.offset,
+            tag + ": the sequential layout holds both activations and attention rows");
       s.rel_q = 0;
     }
   }
@@ -1061,6 +1084,8 @@ void test_moe_pair_widths() {
   both.take(3072, 768, 4096, true, true);
   both.take(3072, 0, 704, false, false);
   check(both.out == 3072 && both.up == 4096 && both.pass_up == 1408, "a staged block beside a gated one");
+  check(os::moe_activation_bytes(256, K, 4096, both, true) == 256 * K * 4096 * sizeof(float),
+        "a mixed set of blocks keeps the full activation width");
   bool refused = false;
   try {
     os::moe_pair_floats(17, K, os::MoePairWidths{}, true);

@@ -190,6 +190,55 @@ struct CacheSplitStats {
   uint32_t visits = 0;
 };
 
+// A cache copy and a CPU handoff can both finish during the layer's other work. Time the
+// whole interval on the device, including the GPU-only case, to compare the priced split
+// with handing one more single-row expert to the CPU. A sequence owns its own samples.
+struct CacheSplitTiming {
+  struct Pair {
+    uint32_t ns[2]{}, visits = 0;
+    int base = 0;
+  };
+  Pair samples[kHybridMaxRows][kHybridMaxJobs]{};
+  uint64_t start = 0;
+  int rows = 0, misses = 0, extra = 0;
+
+  FLYX_HYBRID_HD int begin(int r, int m, int base, uint64_t now) {
+    Pair& p = samples[r - 1][m - 1];
+    if (p.base != base) {
+      p = {};
+      p.base = base;
+    }
+    start = now;
+    rows = r;
+    misses = m;
+    // Reverse successive pairs so a fixed order of layers doesn't pin every other layer to the CPU.
+    const unsigned n = p.visits;
+    if (n < 8 || (n & 31) < 2)
+      extra = int((n ^ (n < 8 ? n >> 1 : n >> 5)) & 1);
+    else
+      extra = p.ns[1] && p.ns[1] < p.ns[0];
+    return base + extra;
+  }
+
+  FLYX_HYBRID_HD void finish(uint64_t now, int jobs, bool late) {
+    if (!start) return;
+    const uint64_t elapsed = now - start;
+    start = 0;
+    Pair& p = samples[rows - 1][misses - 1];
+    if (jobs != p.base + extra || !elapsed || elapsed > UINT32_MAX) return;
+    uint32_t& ns = p.ns[extra];
+    // A refusal can return immediately but the GPU still has to do the CPU's work.
+    if (late && extra) {
+      ns = 0;  // A successful probe must earn the handoff again.
+    } else if (!late) {
+      ns = ns ? uint32_t((7ull * ns + elapsed) / 8) : uint32_t(elapsed);
+    } else {
+      return;
+    }
+    ++p.visits;
+  }
+};
+
 // The GPU's record of a sequence's visits (device memory): the last generation it rang; this visit's CPU pairs (their
 // round pair index r * top_k + k and expert slot, in the order of `out`); and whether it computes them itself (late:
 // the CPU did not answer in time, refused, or was still busy).
@@ -200,6 +249,7 @@ struct HybridVisit {
   CacheSplitStats cache{};
   int32_t pair[kHybridMaxPairs]{};
   int32_t slot[kHybridMaxPairs]{};
+  CacheSplitTiming timing{};
 };
 
 }  // namespace flyx::cuda

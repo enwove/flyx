@@ -279,7 +279,15 @@ void test_routed_split() {
   missing.cpu_route_ns = 0;
   check(cold_split::choose_cache(missing, 1, 8, 8, spread, 8) == 0, "cache: unmeasured arithmetic");
   missing.cpu_route_ns = 1000;
-  check(cold_split::choose_cache(missing, 1, 8, 8, spread, 8) == 0, "cache: slow CPU");
+  check(cold_split::choose_cache(missing, 1, 8, 8, nullptr, 8) == 3 &&
+            cold_split::choose_cache(missing, 8, 8, 8, spread, 8) == 3,
+        "cache: distinct routes use the measured one-row projection, even in a wide round");
+  const int mixed[] = {1, 1, 2, 2, 2, 2, 2, 2};
+  check(cold_split::choose_cache(missing, 4, 4, 4, heavy, 4) == 0 &&
+            cold_split::choose_cache(missing, 4, 8, 8, mixed, 8) == 2,
+        "cache: a repeated expert pays the panel cost, a lighter prefix can still fit");
+  missing.cpu_read_ns = missing.shared_cpu_ns = 1000;
+  check(cold_split::choose_cache(missing, 1, 8, 8, spread, 8) == 0, "cache: slow one-row projection");
   HardwareSpeeds sp = cpu_favoured_speeds();
   sp.cold_worker_threads = 4;
   sp.ddr_contention_curve = {{1, 1e6, 25e6}, {4, 1.5e6, 40e6}};

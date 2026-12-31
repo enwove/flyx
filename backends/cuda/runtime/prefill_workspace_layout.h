@@ -183,9 +183,8 @@ struct PrefillWorkspaceSpec {
   // Per-pass precomputed state & staging inputs.
   size_t part_floats = 0;               // prefill attention partials (prefill_part_floats)
   size_t gdn_pre_floats = 0;            // max GDN prefill chunk scratch floats across GDN states
-  // A gated delta product's (a GDN state with updates > 1) part of slot a: its pseudo set and those rows' outputs
-  // (RowBufs::gdp_pseudo, gdp_out), and the token set a fusion=0 pass spreads into them (RowBufs::pre, at slot a's
-  // start; 0 where no pass spreads: fused, or no chunked prefill), which puts them after it.
+  // A gated delta product's pseudo set in slot a. A fusion=0 pass that spreads into it puts the token set
+  // before it and the pseudo-rows' outputs after it. The fused pass writes one output per token in slot b.
   size_t gdp_pseudo_floats = 0, gdp_out_floats = 0, gdp_token_floats = 0;
   size_t decode_once_codes_bytes = 0;   // conditional decode-once weight codes staging
   size_t decode_once_scales_bytes = 0;  // conditional decode-once weight scales staging
@@ -268,7 +267,7 @@ struct PrefillWorkspaceLayout {
   BufferSpan ple_input{};
   BufferSpan hc_norm{};
 
-  // A gated delta product's pseudo set and outputs, in slot a (PrefillWorkspaceSpec::gdp_pseudo_floats).
+  // A gated delta product's pseudo set and outputs (PrefillWorkspaceSpec::gdp_pseudo_floats).
   BufferSpan gdp_pseudo{};
   BufferSpan gdp_out{};
 
@@ -383,7 +382,8 @@ inline MoeExecLayout compute_moe_exec_layout(const PrefillWorkspaceSpec& spec, i
                                : size_t(ws_sizing::moe_task_room_bound(int(pairs), spec.moe_experts));
   e.gu_bytes = WorkspaceCursor::align256(
       size_t(ws_sizing::moe_pair_floats(mr, spec.moe_topk, spec.moe_pair, /*prefill=*/true)) * sizeof(float));
-  e.act_bytes = WorkspaceCursor::align256(pairs * size_t(spec.moe_inter) * sizeof(float));
+  e.act_bytes = WorkspaceCursor::align256(
+      size_t(ws_sizing::moe_activation_bytes(mr, spec.moe_topk, spec.moe_inter, spec.moe_pair, /*prefill=*/true)));
   e.pairs_bytes = WorkspaceCursor::align256(pairs * sizeof(int));
   e.tasks_bytes = WorkspaceCursor::align256(task_room * size_t(ws_sizing::kMoeTaskBytes));
   e.ntasks_bytes = WorkspaceCursor::align256(size_t(ws_sizing::kMoeTaskClasses) * sizeof(int));
@@ -645,8 +645,7 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
   }
   if (spec.rel_q > 0 || spec.moe_experts > 0) out.post_raw = cur.take_floats(size_t(R) * size_t(H));
 
-  // Slot a's GDN term: the prefill set (RowBufs::pre) at its start, a gated delta product's pseudo set and outputs at
-  // gdp_at (after the token set where a fusion=0 pass spreads from one).
+  // Slot a's GDN term: the prefill set at its start, a gated delta product's pseudo set at gdp_at.
   const size_t gdp_at = spec.gdp_token_floats > 0 ? WorkspaceCursor::align_f(spec.gdp_token_floats) : 0;
   const size_t gdp_floats = spec.gdp_pseudo_floats + spec.gdp_out_floats;
   const size_t pre_floats = std::max(spec.gdn_pre_floats, gdp_floats > 0 ? gdp_at + gdp_floats : size_t(0));
@@ -688,14 +687,16 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     out.bind_gdn_pre = true;
     out.gdp_pseudo =
         WorkspaceCursor::at_nonzero(base_a, gdp_at * sizeof(float), spec.gdp_pseudo_floats * sizeof(float));
-    out.gdp_out = WorkspaceCursor::at_nonzero(base_a, (gdp_at + spec.gdp_pseudo_floats) * sizeof(float),
-                                              spec.gdp_out_floats * sizeof(float));
+    if (spec.gdp_out_floats)
+      out.gdp_out = WorkspaceCursor::at_offset(base_a, (gdp_at + spec.gdp_pseudo_floats) * sizeof(float),
+                                               spec.gdp_out_floats * sizeof(float));
     if (spec.mtp) out.mx = base_a;
     if (spec.has_feats) out.cx = base_a;
     if (spec.ple_heads > 0) out.ple_embed = out.ple_input = base_a;
     if (h_in_b) out.h = base_b;
     if (h_in_b || base_b.valid()) {
       out.gdn_o = base_b;
+      if (spec.gdp_pseudo_floats && !spec.gdp_out_floats) out.gdp_out = out.gdn_o;
       out.qbuf = base_b;
       out.part = WorkspaceCursor::at_offset(base_b, q_off * sizeof(float), part * sizeof(float));
       if (spec.attn_state > 0) {
@@ -772,14 +773,15 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
       out.ctrl_gf = WorkspaceCursor::at_offset(gu, ctrl_rows * sizeof(float), ctrl_rows * sizeof(float));
     }
 
-    const size_t act_floats = size_t(R) * size_t(spec.moe_topk) * size_t(spec.moe_inter);
+    const size_t act_bytes =
+        size_t(ws_sizing::moe_activation_bytes(R, spec.moe_topk, spec.moe_inter, spec.moe_pair, /*prefill=*/true));
     const size_t rel_q_floats = WorkspaceCursor::align_f(size_t(R) * size_t(spec.rel_q));
     const size_t sink_floats = WorkspaceCursor::align_f(size_t(R) * size_t(spec.sink));
     const size_t kv_conv_floats = WorkspaceCursor::align_f(size_t(R) * 2 * size_t(spec.kv_dim));
     const size_t kv_dyn_floats = WorkspaceCursor::align_f(size_t(R) * 2 * size_t(spec.kv_dyn));
     const size_t attn_floats =
         (attn_in_moe_act && spec.rel_q > 0) ? (rel_q_floats + sink_floats + kv_conv_floats + kv_dyn_floats) : 0;
-    const BufferSpan act_buf = cur.take_floats(std::max(act_floats, attn_floats));
+    const BufferSpan act_buf = cur.take_bytes(std::max(act_bytes, attn_floats * sizeof(float)));
     out.moe_act = act_buf;
     if (attn_floats > 0) {
       out.rel_q = WorkspaceCursor::at_offset(act_buf, 0, rel_q_floats * sizeof(float));
@@ -825,8 +827,7 @@ struct PrefillStepFloorPolicy {
   bool has_hc_collapse_step = false;
   bool has_paged_drafter_context = false;
   bool has_generic_drafter_context = false;
-  // A gated delta product's fusion=0 passes spread from a token set (PrefillWorkspaceSpec::gdp_token_floats) that
-  // the models' generic sizing, which quotes the fused pass, does not hold.
+  // A gated delta product outside the packed scan needs its float32 token set and, if spread, all outputs.
   bool gdp_token_set = false;
   // Gateless MXFP4 experts whose passes the options make write raw up rows (RowNeeds::moe_raw_up), where the models'
   // sizing quotes passes that stage the activations in 8 bits.
