@@ -312,7 +312,8 @@ class Generation {
   // Publish this generation's decode home at its live position (UnifiedExecutionLoop::prepare_step on a 1-row decode
   // work; a home already active publishes nothing): after the prompt, at a K/V bucket crossing or a mid-decode
   // rebalance, and before each Scheduler batch.  True with nothing to publish off the unified loop.
-  bool ensure_decode_home(std::string* err = nullptr, bool* oom = nullptr);
+  bool ensure_decode_home(std::string* err = nullptr, bool* oom = nullptr,
+                          std::optional<plan::PromptTransfers> prompt = {});
   // Steady batched decode fast path for Scheduler::launch_rounds(): borrows the session's active decode home without
   // snapshotting or copying UnifiedPlan when phase=1, within the current decode bucket, no rebalance is due, and the
   // session's binding is active; falls back to full ensure_decode_home() whenever re-publication is needed.
@@ -455,7 +456,7 @@ class Generation {
   // undo the rest and choose it again under the mask.
   bool choose_again(const flyx_round_result& r, int bad, const flyx_token_logprob* lps = nullptr);
   // Teacher-forcing continuation scoring (called from finish_prefill when req_.score != nullptr).
-  bool require_decode_home(const char* fallback_err = nullptr);
+  bool require_decode_home(const char* fallback_err = nullptr, std::optional<plan::PromptTransfers> prompt = {});
   bool prepare_score_chunk(int begin, int end, const char* unified_err,
                            std::unique_lock<std::recursive_mutex>* resource_lock, flyx_plan** pass_plan,
                            int* chunk_rows);
@@ -580,7 +581,7 @@ class Generation {
   bool rehome_for_move_ = false;   // the replan due is for that weighing alone
   // This prompt's pass ran on the bound decode layout (unified_bound_prefill_pass): nothing was solved or published for
   // it, and the decode home after it keeps that layout where it still serves the rounds (ensure_decode_home).
-  bool unified_prefill_on_bound_ = false;
+  std::optional<plan::PromptTransfers> bound_prompt_;
   plan::HeatCheckLedger heat_ledger_;  // the mid-decode heat check's (UnifiedPlanner::heat_check_due)
   // A WorkBatch at this session's own capacity where it carries a bound K/V geometry (unified_session_capacity.h),
   // else the engine's global: every unified step of this generation (prefill, continuation, decode, rebalance) asks

@@ -345,6 +345,21 @@ load expects of its replies, a drafter's where it drafts, whichever layout decod
 drafter's weights in host memory the sessions still try their drafters (`SpecController::kRetryShare`), so their
 acceptance keeps being measured.
 
+When session or graph memory displaces weights, the planner solves the placements again. It keeps the freshly
+solved layout of the previous class if still available and within the usual move margin of the fastest. A small
+change in the estimates alone would otherwise switch classes on the way back from a prompt.
+
+Two layouts can decode equally fast yet leave different room for a prompt. For the last 64 replies the planner
+keeps the widths of single, uncut prompt passes (`plan::LayoutPrompts`). While a width is still requested it
+retains each layout's latest quote for it, including a pass on the bound layout. It compares only equal numbers
+of new rows, pricing each layout at the same mix of first-output weights. Moving in and copies exposed
+during the pass precede the first output. The return has extra weight only if the first token has not yet been
+shown. Shared, replayed, manual and split passes give no comparison. A new set of placements starts fresh.
+
+Only the extra cost over the cheapest layout counts, spread over a mean reply's tokens when comparing past
+work and pricing trials. The tokens still to come in this reply pay only for decode. Round timings and the
+costs the drafter learns never include prompt transfers.
+
 A move to another layout solves it, copies weights, maps device memory for them and captures every round's graph again
 (`plan::layout_move_ms`, and the load's own decode solve for the solve). At a session's decode home
 (`Generation::ensure_decode_home`), whatever decodes beside it, the planner (`UnifiedPlanner::weigh_decode_layouts`)

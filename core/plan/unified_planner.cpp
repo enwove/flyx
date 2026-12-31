@@ -1860,6 +1860,49 @@ int fastest_layout(const std::vector<double>& rates, int but) {
   return best;
 }
 
+void LayoutPrompts::note(size_t entered, size_t layouts, PromptTransfers prompt, ReplyObjective objective, bool shown) {
+  if (layouts < 2 || layouts > kReplyClasses || entered >= layouts) return;
+  // Bound both the lifetime and space of observations. A run of replays or multi-pass
+  // requests should retire the cost of a previously frequent single pass.
+  constexpr size_t kRecentPrompts = 64;
+  const Sample sample{prompt.rows, objective.ms_weight(false), objective.ms_weight(shown)};
+  if (recent_.size() < kRecentPrompts) recent_.push_back(sample);
+  else {
+    recent_[next_] = sample;
+    next_ = (next_ + 1) % kRecentPrompts;
+  }
+  // Keep the latest quote for each placement while its width is still requested. Forgetting
+  // the other placement just because it lost would make it look cheap again.
+  if (prompt.rows > 0) widths_[prompt.rows].quote[entered] = prompt;
+  for (auto& [rows, w] : widths_) w.weight = w.return_weight = 0.0;
+  for (const auto& s : recent_) {
+    if (s.rows <= 0) continue;
+    auto& w = widths_[s.rows];
+    w.weight += s.weight;
+    w.return_weight += s.return_weight;
+  }
+  std::erase_if(widths_, [](const auto& entry) { return entry.second.weight == 0.0; });
+  costs_ = {};
+  for (const auto& [rows, w] : widths_) {
+    // Compare identical pass widths on the same mix of objectives. A layout never
+    // seen at this width gets the mean, not an assumed free transfer.
+    LayoutPromptCosts ms{};
+    double sum = 0.0;
+    int seen = 0;
+    for (size_t i = 0; i < layouts; ++i)
+      if (const auto& q = w.quote[i]) {
+        ms[i] = q->pass_ms * w.weight + q->return_ms * w.return_weight;
+        sum += ms[i];
+        ++seen;
+      }
+    if (seen < 2) continue;
+    for (size_t i = 0; i < layouts; ++i)
+      if (w.quote[i]) costs_[i] += (ms[i] - sum / seen) / double(recent_.size());
+  }
+  const double least = *std::min_element(costs_.begin(), costs_.begin() + layouts);
+  for (size_t i = 0; i < layouts; ++i) costs_[i] -= least;
+}
+
 int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds,
                  std::optional<ReplyClass> previous) {
   if (layouts.size() < 2) return 0;
@@ -2166,6 +2209,12 @@ std::vector<double> rates_by_times(const std::vector<PreparedLayout>& layouts, i
   }
   return rates;
 }
+// Spread a prompt's extra cost over a whole reply. Never feed it to the round clock
+// or use it to price tokens still to come in a reply whose prompt has already run.
+double reply_rate(const DecodeWeighing& w, size_t i, double decode) {
+  if (!(decode > 0.0 && w.reply_tokens > 0.0 && i < w.prompt_ms.size() && w.prompt_ms[i] > 0.0)) return decode;
+  return 1.0 / (1.0 / decode + w.prompt_ms[i] / w.reply_tokens);
+}
 }  // namespace
 
 void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, double solve_ms, const DecodeWeighing& w,
@@ -2177,11 +2226,12 @@ void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, dou
   const bool told = times->note(w.timed);
   const DecodedMix recent = whole_mix(w.recent);
   const std::vector<double> rates = rates_by_times(layouts, here, rounds, w.recent, *times);
+  const double current = reply_rate(w, size_t(here), rates[size_t(here)]);
   if (told) {
     const size_t home = size_t(times->home());
     // A trial paid for one way back. Do not credit that fare to every other layout or use a losing trial
     // to make another one look cheap. A lead below the move margin would strand us away from home.
-    const bool back = tried && rates[home] * (1.0 - kUntriedLead) > rates[size_t(here)];
+    const bool back = tried && reply_rate(w, home, rates[home]) * (1.0 - kUntriedLead) > current;
     times->rated(!back);
     if (back) (*rentals)[home].lose(in.move_ms[home] + solve_ms);
   }
@@ -2210,7 +2260,7 @@ void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, dou
     }
     if (!paying || !(rates[i] > 0.0)) continue;
     // Take the difference on one clock before scaling it. Mixing a price with a time can erase the loss.
-    const double loss = std::max(0.0, 1.0 / rates[i] - 1.0 / rates[size_t(here)]);
+    const double loss = std::max(0.0, 1.0 / reply_rate(w, i, rates[i]) - 1.0 / current);
     const double scale = times->known(int(i)).times.empty() ? untried_scale : 1.0;
     const double moves = in.move_ms[i] + layouts[i].move_ms[size_t(here)] + 2.0 * solve_ms;
     const double relearn = cold + cold_speculation_ms(layouts[i], rounds, recent, w.reply_tokens);
@@ -2236,13 +2286,15 @@ LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, 
     c.move_ms = times->trial_ms(there);
   }
   double most = 0.0;
+  const double current = reply_rate(w, size_t(here), rates[size_t(here)]);
   for (size_t i = 0; i < layouts.size() && !c.trial; ++i) {
     if (int(i) == here || times->holds_move(int(i))) continue;
     const double move_ms = in.move_ms[i] + solve_ms;
-    const double rate = rates[i] * (1.0 - kUntriedLead);
-    const double token_ms = 1.0 / rates[size_t(here)] - 1.0 / rate;
-    const double gain = (*rentals)[i].lost_ms() + (tokens + w.ahead) * token_ms - move_ms;
-    const MoveTiming timing = (*rentals)[i].leave(tokens, rates[size_t(here)], rate, move_ms, w.ahead, w.who);
+    const double rate = reply_rate(w, i, rates[i]) * (1.0 - kUntriedLead);
+    const double token_ms = 1.0 / current - 1.0 / rate;
+    const double ahead_ms = 1.0 / rates[size_t(here)] - 1.0 / (rates[i] * (1.0 - kUntriedLead));
+    const double gain = (*rentals)[i].lost_ms() + tokens * token_ms + w.ahead * ahead_ms - move_ms;
+    const MoveTiming timing = (*rentals)[i].leave(tokens, current, rate, move_ms, w.ahead, w.who, ahead_ms);
     if (timing == MoveTiming::stay || (there >= 0 && !(gain > most))) continue;
     there = int(i);
     most = gain;
@@ -2334,6 +2386,7 @@ LayoutsTaken UnifiedPlanner::take_decode_layouts(std::vector<PreparedLayout> lay
 LayoutsTaken UnifiedPlanner::take_known_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds,
                                                 double solve_ms, std::optional<ReplyClass> previous) {
   choices_.prepared = std::move(layouts);
+  choices_.prompts = {};
   choices_.rentals.assign(choices_.prepared.size(), {});
   forget_in_flight();
   decode_solve_ms_ = solve_ms;
@@ -2455,6 +2508,10 @@ DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
     }
   }
   DecodeWeighing& w = c.weighing;
+  if (home.prompt && choices_.prepared.size() > 1)
+    choices_.prompts.note(size_t(choices_.entered), choices_.prepared.size(),
+                          home.beside ? PromptTransfers{} : *home.prompt, home.objective, home.first_output_shown);
+  w.prompt_ms = choices_.prompts.costs();
   DecodeConcurrency concurrency;  // as measured before it is taken
   {
     std::lock_guard<std::mutex> lock(measured_mu_);

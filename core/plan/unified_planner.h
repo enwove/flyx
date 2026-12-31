@@ -459,6 +459,7 @@ struct UnifiedPlan {
   // move_in.estimated: part of it rests on an unknown source or a single-copy exit (see MoveInCost).
   MoveInCost move_in;
   double move_in_ms = 0.0;
+  double exposed_transfer_ms = 0.0;  // prompt copies not hidden by computation, already in exec_ms
   double exec_ms = 0.0;
   double move_to_decode_ms = 0.0;
   double total_cost_ms = 0.0;
@@ -696,7 +697,7 @@ class LayoutRental {
   // reply's first output, the caller weighs again then, and what is lost from here on is what the wait costs.  A call
   // where the other layout does not lead, or either rate is unknown (not above 0), forgets the loss.
   MoveTiming leave(double tokens, double current, double other, double move_ms, double ahead = 0.0,
-                   const MoveWaiters& who = {}) {
+                   const MoveWaiters& who = {}, std::optional<double> ahead_per_token = {}) {
     if (!(current > 0.0) || !(other > current)) {
       forget();
       return MoveTiming::stay;
@@ -704,7 +705,7 @@ class LayoutRental {
     const double per_token = 1.0 / current - 1.0 / other;
     lost_ms_ += tokens * per_token;
     const double waited_ms = waits_from_ms_ ? lost_ms_ - *waits_from_ms_ : 0.0;
-    const MoveTiming timing = move_timing(lost_ms_, per_token, ahead, move_ms, who, waited_ms);
+    const MoveTiming timing = move_timing(lost_ms_, ahead_per_token.value_or(per_token), ahead, move_ms, who, waited_ms);
     if (timing == MoveTiming::now) forget();
     else if (timing == MoveTiming::once_shown && !waits_from_ms_) waits_from_ms_ = lost_ms_;
     return timing;
@@ -1026,6 +1027,36 @@ double layout_rate(const LayoutRounds& rounds, const LayoutRoundPrices& prices, 
 // text (both at draft_share 0).  A load without a drafter has no drafted ones, one that looks nothing up no lookups.
 enum class ReplyClass : uint8_t { drafted, plain, lookup };
 inline constexpr size_t kReplyClasses = 3;
+
+// The transfers a layout leaves on the prompt's critical path. Keep the return separate:
+// the first token can already have reached the reader when the decode weights come back.
+struct PromptTransfers {
+  int rows = 0;
+  double pass_ms = 0.0, return_ms = 0.0;
+};
+using LayoutPromptCosts = std::array<double, kReplyClasses>;
+
+// Recent prompts on this set of placements. A width never seen on one side gives no evidence
+// about their difference. Replacing the placements drops their prompt costs.
+class LayoutPrompts {
+ public:
+  void note(size_t entered, size_t layouts, PromptTransfers prompt, ReplyObjective objective, bool shown);
+  const LayoutPromptCosts& costs() const { return costs_; }
+
+ private:
+  struct Sample {
+    int rows;
+    double weight, return_weight;
+  };
+  struct Width {
+    std::array<std::optional<PromptTransfers>, kReplyClasses> quote;
+    double weight = 0.0, return_weight = 0.0;
+  };
+  std::map<int, Width> widths_;
+  std::vector<Sample> recent_;
+  size_t next_ = 0;
+  LayoutPromptCosts costs_{};
+};
 // The class of a load's replies where nothing says otherwise: drafted where it drafts.
 inline ReplyClass expected_class(bool drafts) { return drafts ? ReplyClass::drafted : ReplyClass::plain; }
 // The class a work batch is stamped for.
@@ -1126,6 +1157,7 @@ struct DecodeWeighing {
   double reply_tokens = 0.0;  // a whole reply: learning a layout can take more than the current one's remainder
   int together = 0;      // the sessions that decoded together over about the last kSessionsRounds (0: none measured)
   MoveWaiters who = {};  // who a move made now holds up
+  LayoutPromptCosts prompt_ms{};  // extra transfer cost per reply, by prepared layout
 };
 
 // A rental's weighing of the layout decoding is in against another (LayoutRental::leave), with what its log line
@@ -1186,6 +1218,7 @@ struct DecodeHome {
   ReplyObjective objective = {};         // the reply's
   bool first_output_shown = true;        // its first output is shown
   int given = 0;                         // the tokens it has given
+  std::optional<PromptTransfers> prompt;  // once per prompt, at the first return to decode
 };
 // Decode layouts taken (UnifiedPlanner::take_decode_layouts), with what the load's lines print of them.
 struct LayoutsTaken {
@@ -2376,6 +2409,7 @@ class UnifiedPlanner {
     std::vector<PreparedLayout> prepared;  // what decoding moves between
     int entered = 0;                       // the one decoding is in
     LayoutTimes times;                     // what rounds took in each
+    LayoutPrompts prompts;                 // what transfers a prompt exposed in each
     MixByKind recent;                      // DecodeWeighing::recent, as last weighed
     SessionsTime recent_time;              // and the sessions' time (kSessionsRounds)
     // What was known of each class's layout when the layouts were last prepared again: a class can have none for one

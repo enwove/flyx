@@ -184,8 +184,8 @@ bool Generation::prefill() {
 }
 
 void Generation::warm_lookup() {
-  if (req_.shows_output() && e_->options().lookup && !e_->lookup_widths().empty() && !(req_.grammar && req_.grammar_reference) &&
-      e_->options().cycle.empty())
+  if (req_.shows_output() && e_->options().lookup && !e_->lookup_widths().empty() &&
+      !(req_.grammar && req_.grammar_reference) && e_->options().cycle.empty())
     s_->rounds().warm_lookup(s_->tokens());
 }
 
@@ -209,9 +209,19 @@ bool Generation::checkpoint_prompt_end(bool* oom) {
 bool Generation::settle_after_prompt() {
   // The touch table keeps what one pass of a size touched: a prompt that ran in several passes is no observation.
   const int new_rows = n_ - result_.usage.reused_tokens;
+  const bool whole = unified_active_ && new_rows > 0 && ran_ && ran_->rows == new_rows;
   if (unified_active_ && new_rows > 0)
-    e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, ran_ && ran_->rows == new_rows ? new_rows : 0);
-  return require_decode_home();
+    e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, whole ? new_rows : 0);
+  if (!req_.shows_output()) return require_decode_home();
+  // Only an uncut pass has the quoted transfers. Other replies still count in the workload.
+  plan::PromptTransfers prompt;
+  if (whole) {
+    const auto& p = unified_prefill_plan_;
+    if (bound_prompt_) prompt = *bound_prompt_;
+    else if (solved_pass_ && new_rows == solved_pass_->rows && p.ok && !p.manual_origin)
+      prompt = {new_rows, p.move_in_ms + p.exposed_transfer_ms, p.move_to_decode_ms};
+  }
+  return require_decode_home(nullptr, prompt);
 }
 
 bool Generation::finish_prefill() {
@@ -493,7 +503,7 @@ bool Generation::unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** 
   sched.next(out);  // its one pass
   unified_prefill_pass_shape_ = shape;
   solved_pass_.reset();  // no solve priced it: no sample (the bound layout's in-place reads are in its kernels)
-  unified_prefill_on_bound_ = true;
+  bound_prompt_ = plan::PromptTransfers{int(rows), e_->unified_planner().last_bound_pass_stage().routed_ms, 0.0};
   if (e_->options().verbose) log_bound_pass(int(rows));
   *pass_plan = handle;
   return true;
@@ -518,7 +528,7 @@ void Generation::log_bound_pass(int rows) const {
 }
 
 void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms) {
-  if (!unified_active_ || unified_prefill_on_bound_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
+  if (!unified_active_ || bound_prompt_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
   // A sample is this pass's alone: another generation's kernels and copies would run inside its windows (and could
   // replace the backend's last-pass telemetry), so a shared device gives none.  The host clock (elapsed_ms) is never
   // taken for device time: without the backend's separated event windows nothing here is identifiable.
@@ -550,7 +560,7 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
                       places(interfaces::ObjectLocation::host_read);
   // The one pass a one-pass solve priced: its walk's in-place reads are this pass's own, taken once.
   if (solved_pass_ && pos_begin == solved_pass_->pos && rows == solved_pass_->rows)
-    m.host_read_bytes = std::exchange(solved_pass_, std::nullopt)->host_read_bytes;
+    m.host_read_bytes = solved_pass_->host_read_bytes;
   // Every window as the backend separated it; HardwareSpeeds::ingest decides which ran their resource alone.
   m.h2d_bytes = pt.h2d_bytes;
   m.h2d_ms = pt.h2d_ms;

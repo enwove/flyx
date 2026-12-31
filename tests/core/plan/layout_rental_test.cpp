@@ -382,6 +382,43 @@ Rated rated(const RoundsTimed& first, const RoundsTimed& second, const std::vect
   return {1.0 / c.rate, 1.0 / c.other};
 }
 
+void prompt_transfers_across_replies() {
+  using namespace flyx::plan;
+  const ReplyObjective chat{.first_output_weight = 4.0};
+  LayoutPrompts prompts;
+  prompts.note(0, 2, {32, 20, 30}, chat, true);
+  prompts.note(1, 2, {33, 0, 0}, chat, true);
+  check(prompts.costs() == LayoutPromptCosts{}, "unmatched widths tell nothing about the cheaper layout");
+  prompts.note(1, 2, {32, 2, 0}, chat, true);
+  // Two of the three replies paid for comparable passes. (20 - 2) * 5 before first output, 30 after.
+  check(prompts.costs() == LayoutPromptCosts{80, 0, 0}, "only the exposed prompt work before output gets extra weight");
+  const auto choice = [&](double length, double ahead, LayoutPromptCosts cost) {
+    LayoutTimes times = nothing_timed(2, 0);
+    std::vector<LayoutRental> rentals(2);
+    const auto mix = later(one_token(length));
+    const DecodeWeighing w{.mix = mix, .recent = mix, .ahead = ahead, .reply_tokens = length, .prompt_ms = cost};
+    return noted_and_weighed(plain_layouts({4.0, 4.25}, 20.0), 0, w, plain_rounds(), &times, &rentals);
+  };
+  const LayoutChoice short_reply = choice(100, 0, prompts.costs());
+  check(short_reply.timing == MoveTiming::now && short_reply.to == 1 && short_reply.rate > short_reply.other &&
+            !short_reply.trial && choice(100, 0, {}).timing == MoveTiming::stay,
+        "short replies pay for the layout with cheaper prompts even though it decodes more slowly");
+  check(choice(1000, 0, prompts.costs()).timing == MoveTiming::stay &&
+            choice(100, 100, prompts.costs()).timing == MoveTiming::stay,
+        "a long reply favors decode and the current prompt cannot be saved a second time");
+  for (int i = 0; i < 64; ++i) prompts.note(1, 2, {32, 2, 0}, chat, true);
+  check(prompts.costs() == LayoutPromptCosts{120, 0, 0}, "staying in the winner preserves the other layout's quote");
+  for (int i = 0; i < 64; ++i) prompts.note(0, 2, {}, chat, true);
+  check(prompts.costs() == LayoutPromptCosts{}, "replays retire the old prompt mix");
+  prompts.note(0, 2, {32, 20, 30}, chat, true);
+  check(prompts.costs() == LayoutPromptCosts{}, "a returning width needs new quotes");
+  LayoutPrompts pending;
+  pending.note(0, 2, {32, 10, 20}, chat, false);
+  pending.note(1, 2, {32, 10, 10}, {}, true);
+  check(pending.costs() == LayoutPromptCosts{30, 0, 0},
+        "both layouts see the same objective mix and returns before output count for more");
+}
+
 void like_rounds_are_compared() {
   const std::vector<PreparedLayout> layouts = plain_layouts({4.0, 5.0}, 1e9);
   const TimedKind alone{}, pair{.sessions = 2}, begun{.kind = RoundKind::first};
@@ -733,6 +770,7 @@ int main() {
   rounds_that_verified_nothing();
   timed_rounds_rate_their_layout();
   like_rounds_are_compared();
+  prompt_transfers_across_replies();
   moves_do_not_change_the_ranking();
   kept_rounds_outlive_the_prices();
   a_small_lead_moves_nothing();

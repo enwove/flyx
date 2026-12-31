@@ -11,10 +11,10 @@
 
 namespace flyx {
 
-bool Generation::require_decode_home(const char* fallback_err) {
+bool Generation::require_decode_home(const char* fallback_err, std::optional<plan::PromptTransfers> prompt) {
   std::string dec_err;
   bool dec_oom = false;
-  if (ensure_decode_home(&dec_err, &dec_oom)) return true;
+  if (ensure_decode_home(&dec_err, &dec_oom, prompt)) return true;
   if (dec_err.empty() && fallback_err) dec_err = fallback_err;
   return fail(std::move(dec_err), false, dec_oom);
 }
@@ -57,7 +57,7 @@ void Generation::unified_bind_session(int pos_begin) {
   unified_decode_replan_at_ = -1;
   unified_decode_bucket_pos_ = 0;
   unified_replan_due_ = rehome_for_move_ = false;
-  unified_prefill_on_bound_ = false;
+  bound_prompt_.reset();
   heat_ledger_.routes = {};
   heat_ledger_.pending_transfer_ms.reset();
 }
@@ -90,12 +90,13 @@ void Generation::forget_round_times() {
   s_->rounds().layout_changed();
 }
 
-bool Generation::ensure_decode_home(std::string* err, bool* oom) {
+bool Generation::ensure_decode_home(std::string* err, bool* oom, std::optional<plan::PromptTransfers> prompt) {
   if (oom) *oom = false;
   if (!unified_active_) return true;  // no resource plans to publish: rounds run under the load's plan
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
+  if (prompt && prefill_schedule_.epoch != e_->plan_allocator().epoch()) prompt.emplace();
   // Decoding may move to another decode layout (UnifiedPlanner::weigh_decode_layouts: the one for the sessions decoding
   // together, the one another kind of round is fastest in); the work below is then solved for it, never taken from the
   // bound layout's, which the bound launch knows by its rounds' width alone.
@@ -107,11 +108,12 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
        .request = [&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },
        .objective = objective_,
        .first_output_shown = shown(),
-       .given = emitted_});
+       .given = emitted_,
+       .prompt = prompt});
   move_waits_ = timing == plan::MoveTiming::once_shown;
   const bool moved = timing == plan::MoveTiming::now;
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
-  if (std::exchange(unified_prefill_on_bound_, false) && !moved && !e_->device_budget_moved()) {
+  if (std::exchange(bound_prompt_, std::nullopt) && !moved && !e_->device_budget_moved()) {
     if (const auto kept = unified_loop_.try_bound_decode_launch(dec_work); kept && kept->ok && kept->already_active) {
       e_->note_resource_phase(kept->phase);
       unified_decode_bucket_pos_ = live_pos;
