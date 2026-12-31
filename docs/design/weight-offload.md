@@ -576,7 +576,10 @@ for a cache fill. Ties, absent counts and fixed shares use the first route in th
 - **Automatic.** The target's routed layers must share a supported shape. The planner uses measured CPU
   projection and GPU read rates, plus the shared bandwidth sample nearest the worker count. It enables the
   mailbox only if a row missing all its experts could benefit. Missing rates or workers keep work on the GPU.
-  The router first prices prefixes of that order, including contention and handoff. GPU copies at the
+  The router prices prefixes of that order, including contention and handoff. For a prefix with one row
+  per expert, the measured one-row rate already includes both projections and the activation. A prefix
+  with a repeated expert also pays the arithmetic bound from the multi-row probe. The probes warm up
+  their workers before timing and reuse the same workers for each pass. GPU copies at the
   solo rate must cover the CPU work. Only slots left after hits count toward overlap.
   When all the misses fit and there are at most eight, the device can compare that split with handing
   one more single-row expert to the CPU. It times both from the split through the wait on the GPU clock.

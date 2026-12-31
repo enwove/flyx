@@ -7864,23 +7864,15 @@ void probe_worker_exception_handling() {
   o.expert_threads = 3;
   o.expert_cpu_kernels = true;
 
-  struct HookState {
-    int target_stage = -1;
-    int target_worker = 0;
-    std::atomic<bool> seen_worker0{false};
-    std::atomic<int> thrown{0};
-  };
+  // Fail on the first timed pass only if it runs on a worker that did the warmup. A fresh
+  // thread per pass would start with an empty packing buffer and never reach this fault.
+  std::atomic<bool> thrown{false};
   auto hook_fn = [](int stage, int worker, void* ctx) {
-    auto* st = static_cast<HookState*>(ctx);
-    if (stage != st->target_stage) return;
-    if (worker == 0) st->seen_worker0.store(true, std::memory_order_release);
-    if (worker == st->target_worker) {
-      if (st->target_worker > 0) {
-        for (int i = 0; i < 2000 && !st->seen_worker0.load(std::memory_order_acquire); ++i) std::this_thread::yield();
-      }
-      st->thrown.fetch_add(1, std::memory_order_relaxed);
-      throw std::bad_alloc();
-    }
+    if (stage != 0 || worker != 1) return;
+    thread_local int passes = 0;
+    if (++passes != 2) return;
+    static_cast<std::atomic<bool>*>(ctx)->store(true);
+    throw std::bad_alloc();
   };
   auto dir_empty = [&]() {
     std::error_code e;
@@ -7889,13 +7881,10 @@ void probe_worker_exception_handling() {
 
   // Stage 0: best_pass worker 1 throws std::bad_alloc.
   {
-    HookState st;
-    st.target_stage = 0;
-    st.target_worker = 1;
-    expert_path_probe_worker_hook_for_test(hook_fn, &st);
+    expert_path_probe_worker_hook_for_test(hook_fn, &thrown);
     const char* src = nullptr;
     const PathRates r = expert_path_rates(o, &src);
-    require(st.thrown.load() >= 1, "stage 0 fault hook fired in best_pass worker");
+    require(thrown.load(), "the timed pass reuses the warmup worker and propagates its failure");
     require(src && std::string(src) == "measured", "stage 0 failure reports measured (not kept/cached)");
     require(r.cpu_ggml == 0.0, "stage 0 worker exception zeros cpu_ggml");
     require(dir_empty(), "stage 0 incomplete probe is not persisted to disk");
