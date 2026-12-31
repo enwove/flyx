@@ -217,6 +217,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     bp.v.ld_act = m->need.act;
     bp.v.ld_feats = m->need.feats;
     bp.v.ld_ckv = m->need.ckv;
+    bp.v.ld_lora = m->need.lora;
     bp.v.L = Launch{B.st, &lead->own.scratch, &m->opt.kernels, nullptr, &B.side};
     bp.v.L.round_rows = true;
     BatchKey key;

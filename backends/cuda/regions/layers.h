@@ -67,10 +67,24 @@ bool can_stage_lin(const Lin& w, int K, int R, const Launch& L);
 // Whether a 1..16-row GEMM on w reads plane 0 (bf16 high part) alone (NVFP4 weights, gemm_fp4_presplit /
 // gemm_fp4_glu): producers can omit writing dead mid/lo planes with zero bit change on plane 0.
 inline bool lin_hi_only(const Lin& w) { return w.q != nullptr && !w.packed() && !w.round.f32 && !w.round.b16; }
+// A block's last linear (o, down), y = w act (+ bias) + its adapter's product, on its float32 rows act [R][K], ld_act
+// apart: an adapter reads those whether the GEMM does or takes the same rows as the block's producer staged them
+// (last_linear's staged).  lora_at: its place among the block's adapted linears.
+struct LastLin {
+  const Lin& w;
+  int N, K;
+  const float* act;
+  int ld_act;
+  const Adapters& lora;
+  int lora_at;
+  const float* bias = nullptr;
+};
+// Into y [R][N], or added to it.
+void last_linear(const RowView& rv, const LastLin& o, int R, bool staged, float* y, bool accumulate, const Launch& L);
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
                   const Launch& L, bool fused);
 void norm_and_project(const RowView& v, int R, const Norm& n, const Lin& w, int N, int H, bool fused);
-void attn_in_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool fused);
+void attn_in_project(const RowView& rv, const AttnBlock& a, int R, bool fused);
 void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* q, float* out,
                     float* part, const Launch& L, bool split_q8 = false, float* also = nullptr);
 // A QSA or DSA layer's round over K/V on the device, for one sequence's rows of index_proj: rotary and the K/V append
@@ -80,10 +94,15 @@ void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int l
 // stream (its selection in s->index_selected), joined here before the attention.
 bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* index_proj, float* q,
                    float* out, float* part, const Launch& L, bool may_stage_q8, bool index_beside = false);
-void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool split);
-// The same for a pass whose next block's norm it may write too (next_sandwich_mlp_norm): a round's own, or a shared
-// round's as one pass over every row.
-void attn_out_project_fused(const Pass& ps, const AttnBlock& a, int R, int ldu, bool split, bool fused);
+// How a round's attention leaves its rows for the out projection: as that GEMM reads them (staged; q8: in 8 bits), or
+// in float32.
+struct OutRows {
+  bool staged = false, q8 = false;
+};
+OutRows attn_round_out_rows(const AttnBlock& a, int R, const Launch& L, bool fused, bool reads_copy);
+// The out projection of a pass's rows, or of a shared round's as one pass over every row, into the residual; fused: it
+// may write the next block's norm too (next_sandwich_mlp_norm).
+void attn_out_project(const Pass& ps, const AttnBlock& a, int R, bool staged, bool fused);
 void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_offset, const float* proj,
                          int ld_proj, float* q, float* out, float* part, const Launch& L, bool split_q8 = false);
 // add16 (the generic ops of a pass with a bf16 residual, residual16_pass): the down or out projection into h (H
@@ -93,7 +112,11 @@ void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int p
 void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
               const Launch& L, bool fused, bool add16 = false, float* branch = nullptr, const float* pli = nullptr,
               int ld_pli = 0);
+// Its norm and in-projection, with its adapters: they read the producer's float32 rows, beside a fused one's staged
+// ones.
+void gdn_in_project(const RowView& v, const GdnBlock& g, int R, bool fused);
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16 = false);
+LastLin gdn_last(const RowView& v, const GdnBlock& g);  // its out projection, on the gated norm's rows in act
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
 // screen (HeadBlock::screen, no adapter): the logits the request can choose alone (head_screen_logits).
 void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in = nullptr,
@@ -279,15 +302,14 @@ inline bool post_conv_pends(const RowBufs& b, int H) { return b.post_out && subl
 // its rows: gdn_round into its rows of the out projection's staged input where every sequence's rows take it, else
 // its convolution, gates and recurrence into its rows of the round's gdn_o; then the out projection of every row (of
 // the staged rows, else as gdn_out_project runs the gated norm and it);
-// attn_seqs: an attention after attn_layer's in-projection of the round's rows.  A QSA body's index projection of
-// them where the layer has not staged it (index_projected false); rotary and the K/V append of each sequence's rows
-// at its positions, then its attention over its own cache into its float32 rows of the round's act: through its own
-// index keys, group scores and selection where the block has a QSA indexer (the round's index_proj), else over
-// every position; then the out projection of every row;
+// attn_seqs: an attention after attn_layer's in-projections of the round's rows (an indexer's in index_proj).  Rotary
+// and the K/V append of each sequence's rows at its positions, then its attention over its own cache into its float32
+// rows of the round's act: through its own index keys, group scores and selection where the block has an indexer, else
+// over every position; then the out projection of every row;
 // ple_hash_seqs, ple_convolve_seqs: a PLE block's table rows of each sequence's tokens and their convolution into
 // its rows of the wide residual, through its own token window (plain decoding writes the next window).
 void gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused);
-void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused, bool index_projected);
+void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused);
 void ple_hash_seqs(const Pass& ps, const PleBlock& b, const Launch* L = nullptr);
 void ple_convolve_seqs(const Pass& ps, const PleBlock& b);
 // The round's tables for regions/batch_rel.cpp's launches, an entry a row for each ShortConv state (the state of a
@@ -449,27 +471,19 @@ void dspark_context(const Pass& ps, const DSparkBlock& b, bool fused = false);
 void dspark_context_layers(const flyx_bmodel* m, const DSparkBlock& b, const RowView& rv, int R, const float* feats,
                            const float* const* taps, const std::function<void()>& ring,
                            const std::function<void(const DSparkLayer&)>& cache);
-// A block's own adapters (ABI 43) on its last linear (x its float32 input rows, ldx apart), added to rv.b.x; ldu:
-// RowNeeds::lora.  lora_begin then lora_in_end does the same for the linears that read one input,
-// added to rv.b.proj's columns in turn (out[i] each).
-void lora_out(const RowView& rv, const Adapters& l, int linear, const float* x, int ldx, int K, int H, int R, int ldu,
-              const Launch& L);
 // A block's norm and in-projection with its adapters' first product beside it (lora_begin), the norm's float32 rows
 // (rv.b.h, beside a fused producer's staged ones) theirs.
 void norm_project_adapted(const RowView& rv, int R, const Norm& n, const Lin& w, int N, int H, bool fused,
-                          const Adapters& l, int ldu);
+                          const Adapters& l);
 // Returns a shallow copy of L with side cleared whenever lora_begin owns L.side (avoiding double-recording
 // L.side->fork / overwriting L.side->join when the concurrent base GEMM runs gemm_blocks_staged_runs).
 Launch lora_base_launch(const Launch& L, int rank, int R);
-// The same in two steps around the linear's own GEMM: lora_begin before it (u = a x, its float32 rows on the
-// launch's side stream beside the GEMM), then lora_in_end / lora_out_end after it (a prefill pass's u past
-// kLoraEarlyRows; the join, then y += b u); x, ldx and K the same to both.
-void lora_begin(const RowView& rv, LoraDownMat a, int n, const float* x, int ldx, int K, int R, int ldu,
-                const Launch& L);
+// The same in two steps around the linears' own GEMM: lora_begin before it (u = a x, its float32 rows on the launch's
+// side stream beside the GEMM), then lora_in_end after it (a prefill pass's u past kLoraEarlyRows; the join, then
+// y += b u, to rv.b.proj's columns in turn, out[i] each); x, ldx and K the same to both.
+void lora_begin(const RowView& rv, LoraDownMat a, int n, const float* x, int ldx, int K, int R, const Launch& L);
 void lora_in_end(const RowView& rv, const Adapters& l, int linears, const int* out, const float* x, int ldx, int K,
-                 int R, int ldu, const Launch& L);
-void lora_out_end(const RowView& rv, const Adapters& l, int linear, const float* x, int ldx, int K, int H, int R,
-                  int ldu, const Launch& L, float* dst = nullptr);
+                 int R, const Launch& L);
 void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused = false);
 // Gemma 4's E2B / E4B: every layer's input of its own into RowBufs::pli.
 void per_layer_input_layer(const Pass& ps, const PerLayerInputBlock& q);

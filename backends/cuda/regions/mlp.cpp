@@ -96,6 +96,17 @@ void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int l
   }
 }
 
+static LastLin mlp_last(const RowView& rv, const MlpBlock& f, const float* act, int ld_act) {
+  return {f.w_down, f.hidden, f.inter, act, ld_act, f.lora, 2};
+}
+
+// moe_situ=exact on 8-bit inputs: the rows of a round, however many (Launch::round_rows: a wide round's rows are the
+// 1..16-row rounds'), and of a prefill pass of FLYX_MAX_ROWS rows or fewer, as the experts' (moe_situ_exact).
+static bool mlp_exact_glu(const MlpBlock& f, int R, const Launch& L) {
+  return (L.round_rows || R <= FLYX_MAX_ROWS) && f.act == FLYX_MOE_SWIGLU && f.w_gu.q8_inputs() &&
+         f.w_down.q8_inputs() && opts(L).moe_situ == kSituExact;
+}
+
 void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
                    const Launch& L, bool fused, bool add16, float* branch, const float* pli, int ld_pli,
                    bool norm_staged, const Norm* next_norm, bool next_q8, bool next_hi_only) {
@@ -146,10 +157,7 @@ void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, in
     else
       norm_add(x, H, h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, R, H, L.st);
   };
-  // moe_situ=exact on 8-bit inputs: the rows of a round, however many (Launch::round_rows: a wide round's rows are
-  // the 1..16-row rounds'), and of a prefill pass of FLYX_MAX_ROWS rows or fewer, as the experts' (moe_situ_exact).
-  const bool exact_glu = (L.round_rows || R <= FLYX_MAX_ROWS) && f.act == FLYX_MOE_SWIGLU && f.w_gu.q8_inputs() &&
-                         f.w_down.q8_inputs() && opts(L).moe_situ == kSituExact;
+  const bool exact_glu = mlp_exact_glu(f, R, L);
   // Where gemm takes either GEMM's float32 rows to per-row INT8 (lin_i8_row_f32_takes), the generic body below runs
   // instead, that GEMM's producer writing its per-row rows (the norm after down still the one the caller asked for:
   // finish).
@@ -228,107 +236,46 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
   mlp_body_impl(x, f, R, h, proj, ld_proj, act, ld_act, L, fused, add16, branch, pli, ld_pli, false, nullptr, false);
 }
 
+// The captures of an MLP's linears, by the generic ops ahead of the layer: it computes the same values again, and here
+// nothing it reads is written (x alone holds a layer's input).
+static void capture_mlp(const Pass& ps, const MlpBlock& f) {
+  const RowView& rv = ps.v;
+  const Launch& L = rv.L;
+  const int H = f.hidden, I = f.inter, R = ps.rows;
+  const float* in = rv.b.x;
+  if (f.body_only) {
+    gemm(in, H, f.w_gu, f.gateless() ? I : 2 * I, H, rv.b.proj, rv.ld_proj, R, false, L);
+  } else {
+    norm_project_adapted(rv, R, f.norm, f.w_gu, f.gateless() ? I : 2 * I, H, false, f.lora);
+    const int gu[2] = {I, I};
+    lora_in_end(rv, f.lora, 2, gu, rv.b.h, H, H, R, L);
+    in = rv.b.h;
+  }
+  const auto linear = [&](int proj, int col) {
+    capture_gather(ps, proj, false, in, H, 0, H);
+    capture_gather(ps, proj, true, rv.b.proj, rv.ld_proj, col, I);
+  };
+  if (f.gateless()) {
+    linear(FLYX_PROJ_MLP_UP, 0);
+    swiglu(rv.b.proj, rv.ld_proj, I, rv.b.act, rv.ld_act, R, L, FLYX_MOE_RELU2, false, f.act_limit);
+  } else {
+    linear(FLYX_PROJ_MLP_GATE, 0);
+    linear(FLYX_PROJ_MLP_UP, I);
+    swiglu(rv.b.proj, rv.ld_proj, I, rv.b.act, rv.ld_act, R, L.st, f.body_only ? FLYX_MOE_SWIGLU : f.act,
+           mlp_exact_glu(f, R, L));
+    if (!f.lora && R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() &&
+        prefill_rows_bf16(L, f.w_down.q, I))
+      round_rows_bf16(rv.b.act, rv.ld_act, I, R, L.st);
+  }
+  capture_last(ps, FLYX_PROJ_MLP_DOWN, mlp_last(rv, f, rv.b.act, rv.ld_act));
+}
+
 void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   const RowView& rv = ps.v;
   if (ps.capture && ps.capture->has_block(ps.cur_block)) {
-    if (ps.res) ps.res->clear_staged();
-    const int H = f.hidden, I = f.inter, R = ps.rows, ldu = ps.s->m->need.lora;
-    const Launch& L = rv.L;
-    cudaStream_t st = L.st;
-    if (f.gateless()) {
-      if (f.body_only) {
-        capture_gather(ps, FLYX_PROJ_MLP_UP, false, rv.b.x, H, 0, H);
-        gemm(rv.b.x, H, f.w_gu, I, H, rv.b.proj, rv.ld_proj, R, false, L);
-      } else {
-        rmsnorm(rv.b.x, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, st);
-        capture_gather(ps, FLYX_PROJ_MLP_UP, false, rv.b.h, H, 0, H);
-        gemm(rv.b.h, H, f.w_gu, I, H, rv.b.proj, rv.ld_proj, R, false, L);
-      }
-      capture_gather(ps, FLYX_PROJ_MLP_UP, true, rv.b.proj, rv.ld_proj, 0, I);
-      swiglu(rv.b.proj, rv.ld_proj, I, rv.b.act, rv.ld_act, R, L, FLYX_MOE_RELU2, false, f.act_limit);
-      capture_gather(ps, FLYX_PROJ_MLP_DOWN, false, rv.b.act, rv.ld_act, 0, I);
-      const bool want_down_out = ps.capture->wants_out(ps.cur_block, FLYX_PROJ_MLP_DOWN);
-      if (f.body_only) {
-        gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.x, H, R, false, L);
-        if (want_down_out) capture_gather(ps, FLYX_PROJ_MLP_DOWN, true, rv.b.x, H, 0, H);
-      } else {
-        gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.x, H, R, true, L);
-        if (want_down_out) {
-          gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.h, H, R, false, L);
-          capture_gather(ps, FLYX_PROJ_MLP_DOWN, true, rv.b.h, H, 0, H);
-        }
-      }
-      return;
-    }
-    const bool exact_glu = (L.round_rows || R <= FLYX_MAX_ROWS) && f.act == FLYX_MOE_SWIGLU && f.w_gu.q8_inputs() &&
-                           f.w_down.q8_inputs() && opts(L).moe_situ == kSituExact;
-    const float* in_src = f.body_only ? rv.b.x : rv.b.h;
-    if (f.body_only) {
-      capture_gather(ps, FLYX_PROJ_MLP_GATE, false, in_src, H, 0, H);
-      capture_gather(ps, FLYX_PROJ_MLP_UP, false, in_src, H, 0, H);
-      gemm(rv.b.x, H, f.w_gu, 2 * I, H, rv.b.proj, rv.ld_proj, R, false, L);
-    } else if (f.lora.in_rank > 0) {
-      const int gu[2] = {I, I};
-      rmsnorm(rv.b.x, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, st);
-      lora_begin(rv, f.lora.down_in(), f.lora.in_rank, rv.b.h, H, H, R, ldu, L);
-      gemm(rv.b.h, H, f.w_gu, 2 * I, H, rv.b.proj, rv.ld_proj, R, false, lora_base_launch(L, f.lora.in_rank, R));
-      lora_in_end(rv, f.lora, 2, gu, rv.b.h, H, H, R, ldu, L);
-      capture_gather(ps, FLYX_PROJ_MLP_GATE, false, rv.b.h, H, 0, H);
-      capture_gather(ps, FLYX_PROJ_MLP_UP, false, rv.b.h, H, 0, H);
-    } else {
-      rmsnorm(rv.b.x, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, st);
-      capture_gather(ps, FLYX_PROJ_MLP_GATE, false, rv.b.h, H, 0, H);
-      capture_gather(ps, FLYX_PROJ_MLP_UP, false, rv.b.h, H, 0, H);
-      gemm(rv.b.h, H, f.w_gu, 2 * I, H, rv.b.proj, rv.ld_proj, R, false, L);
-    }
-    capture_gather(ps, FLYX_PROJ_MLP_GATE, true, rv.b.proj, rv.ld_proj, 0, I);
-    capture_gather(ps, FLYX_PROJ_MLP_UP, true, rv.b.proj, rv.ld_proj, I, I);
-    swiglu(rv.b.proj, rv.ld_proj, I, rv.b.act, rv.ld_act, R, st, f.body_only ? FLYX_MOE_SWIGLU : f.act, exact_glu);
-    if (!f.lora && R > 16 && I % 8 == 0 && !f.w_gu.packed() && !f.w_down.packed() &&
-        prefill_rows_bf16(L, f.w_down.q, I))
-      round_rows_bf16(rv.b.act, rv.ld_act, I, R, st);
-    capture_gather(ps, FLYX_PROJ_MLP_DOWN, false, rv.b.act, rv.ld_act, 0, I);
-
-    const bool post = f.post_norm.w != nullptr;
-    const bool add16 = !f.body_only && !f.lora && residual16_pass(ps);
-    const bool want_down_out = ps.capture->wants_out(ps.cur_block, FLYX_PROJ_MLP_DOWN);
-    if (f.body_only) {
-      gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.x, H, R, false, L);
-      if (want_down_out) capture_gather(ps, FLYX_PROJ_MLP_DOWN, true, rv.b.x, H, 0, H);
-    } else if (post) {
-      const Launch base = lora_base_launch(L, f.lora.out_rank, R);
-      if (f.lora.out_rank > 0) lora_begin(rv, f.lora.down_out(), f.lora.out_rank, rv.b.act, rv.ld_act, I, R, ldu, L);
-      gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.h, H, R, false, base);
-      if (f.lora.out_rank > 0) lora_out_end(rv, f.lora, 2, rv.b.act, rv.ld_act, I, H, R, ldu, L, rv.b.h);
-      if (want_down_out) capture_gather(ps, FLYX_PROJ_MLP_DOWN, true, rv.b.h, H, 0, H);
-      if (f.per_layer < 0) {
-        norm_add(rv.b.x, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, st);
-      } else {
-        const int P = f.per_layer_dim;
-        const int ld_pli = ps.s->m->need.per_layer;
-        norm_add(rv.b.x, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, nullptr, R, H, st);
-        gemm(rv.b.x, H, f.w_pl_gate, P, H, rv.b.proj, rv.ld_proj, R, false, L);
-        per_layer_gate(rv.b.proj, rv.ld_proj, rv.b.pli + size_t(f.per_layer) * P, ld_pli, P, f.act, R, st);
-        gemm(rv.b.proj, rv.ld_proj, f.w_pl_proj, H, P, rv.b.h, H, R, false, L);
-        norm_add(rv.b.x, H, rv.b.h, H, f.pl_norm.w, f.pl_norm.offset, f.pl_norm.eps, f.out_scale, R, H, st);
-      }
-    } else if (add16) {
-      gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.h, H, R, false, L);
-      if (want_down_out) capture_gather(ps, FLYX_PROJ_MLP_DOWN, true, rv.b.h, H, 0, H);
-      add_rows_bf16(rv.b.x, H, rv.b.h, H, H, R, st);
-    } else {
-      const Launch base = lora_base_launch(L, f.lora.out_rank, R);
-      if (f.lora.out_rank > 0) lora_begin(rv, f.lora.down_out(), f.lora.out_rank, rv.b.act, rv.ld_act, I, R, ldu, L);
-      gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.x, H, R, true, base);
-      if (f.lora.out_rank > 0) lora_out_end(rv, f.lora, 2, rv.b.act, rv.ld_act, I, H, R, ldu, L);
-      if (want_down_out) {
-        if (f.lora.out_rank > 0) lora_begin(rv, f.lora.down_out(), f.lora.out_rank, rv.b.act, rv.ld_act, I, R, ldu, L);
-        gemm(rv.b.act, rv.ld_act, f.w_down, H, I, rv.b.h, H, R, false, base);
-        if (f.lora.out_rank > 0) lora_out_end(rv, f.lora, 2, rv.b.act, rv.ld_act, I, H, R, ldu, L, rv.b.h);
-        capture_gather(ps, FLYX_PROJ_MLP_DOWN, true, rv.b.h, H, 0, H);
-      }
-    }
-    return;
+    if (ps.res) ps.res->clear_staged();  // (the captures stage rows of their own in the scratch)
+    capture_mlp(ps, f);
+    fused = false;
   }
   if (residual16(ps)) {  // norm from the bf16 rows, SwiGLU in the gate|up GEMM, the down GEMM added to them
     const int H = f.hidden, I = f.inter, R = ps.rows;
@@ -395,14 +342,13 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   }
   // The block's own adapters (ABI 43): down-only blocks (in_rank == 0) may fuse RoundGlu with Out::also into rv.b.act;
   // gate/up-adapted blocks fuse LoraGlu into swiglu_split for max(rank[0], rank[1]) <= 32, or run lora_in_end + swiglu.
-  const int H = f.hidden, R = ps.rows, I = f.inter, ldu = ps.s->m->need.lora;
+  const int H = f.hidden, R = ps.rows, I = f.inter;
   const Norm& n = f.norm;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
   const bool fused_gu = fused && !lin_i8_row_f32_takes(f.w_gu, H, R, L);
   const bool fused_down = fused && !lin_i8_row_f32_takes(f.w_down, I, R, L);  // else down reads float32 rows
-  const bool exact_glu = (L.round_rows || R <= FLYX_MAX_ROWS) && f.act == FLYX_MOE_SWIGLU && f.w_gu.q8_inputs() &&
-                         f.w_down.q8_inputs() && opts(L).moe_situ == kSituExact;
+  const bool exact_glu = mlp_exact_glu(f, R, L);
   const bool post = f.post_norm.w != nullptr;
   float* const down_y = post ? rv.b.h : rv.b.x;
   float* const act_also = f.lora.out_rank > 0 ? rv.b.act : nullptr;
@@ -416,17 +362,12 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
     const Scratch act_q8 = glu_inputs(*L.scratch);
     Launch down_L = L;
     down_L.scratch = &act_q8;
-    if (f.lora.out_rank > 0) lora_begin(rv, f.lora.down_out(), f.lora.out_rank, rv.b.act, I, I, R, ldu, L);
-    gemm_presplit(f.w_down, H, I, down_y, H, R, !post, lora_base_launch(down_L, f.lora.out_rank, R));
-    if (f.lora.out_rank > 0) lora_out_end(rv, f.lora, 2, rv.b.act, I, I, H, R, ldu, L, down_y);
+    last_linear(rv, mlp_last(rv, f, rv.b.act, I), R, true, down_y, !post, down_L);
     if (post) norm_add(rv.b.x, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, st);
     return;
   }
   const int gu[2] = {I, I};
-  norm_project_adapted(rv, R, n, f.w_gu, 2 * I, H, fused, f.lora, ldu);
-  // the SwiGLU rows: I apart beside staged ones, rv.ld_act apart from the generic producer
-  const int lda = fused_down ? I : rv.ld_act;
-  const float* act = rv.b.act;  // the SwiGLU's float32 rows (beside the staged ones), the adapters' (attn_layer)
+  norm_project_adapted(rv, R, n, f.w_gu, 2 * I, H, fused, f.lora);
   // LoraGlu fuses gate and/or up LoRA into SwiGLU/GeGLU:
   // - Packed (ABI 146): ALL ranks (no rank cap!) for rounds and short prefill (R <= 64), 0-ULP identical to
   //   k_lora_up_packed / k_lora_up_tile_packed + swiglu_split; larger prefills (> 64 rows) stay on tiled
@@ -444,10 +385,10 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
               (round_adapters(R, L) ||
                (lora_lanes(f.lora.rank[0], want_lanes) <= 1 && lora_lanes(f.lora.rank[1], want_lanes) <= 1))));
   if (glu_ok) {
-    lora_ready(rv, f.lora.down_in(), f.lora.in_rank, rv.b.h, H, H, R, ldu, L);
+    lora_ready(rv, f.lora.down_in(), f.lora.in_rank, rv.b.h, H, H, R, L);
     LoraGlu lg;
     lg.u = rv.b.lora;
-    lg.ldu = ldu;
+    lg.ldu = rv.ld_lora;
     lg.gate_scale = f.lora.scale[0];
     lg.up_scale = f.lora.scale[1];
     if (f.lora.packed) {
@@ -478,15 +419,12 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
     }
     swiglu_split(rv.b.proj, rv.ld_proj, I, R, L, f.w_down.q8_inputs(), act_also, lg, f.act, exact_glu);
   } else {
-    if (f.lora.in_rank > 0) lora_in_end(rv, f.lora, 2, gu, rv.b.h, H, H, R, ldu, L);
+    if (f.lora.in_rank > 0) lora_in_end(rv, f.lora, 2, gu, rv.b.h, H, H, R, L);
     if (fused_down) swiglu_split(rv.b.proj, rv.ld_proj, I, R, L, f.w_down.q8_inputs(), act_also, {}, f.act, exact_glu);
     else swiglu(rv.b.proj, rv.ld_proj, I, rv.b.act, rv.ld_act, R, st, f.act, exact_glu);
   }
-  if (f.lora.out_rank > 0) lora_begin(rv, f.lora.down_out(), f.lora.out_rank, act, lda, I, R, ldu, L);
-  const Launch down_base = lora_base_launch(L, f.lora.out_rank, R);
-  if (fused_down) gemm_presplit(f.w_down, H, I, down_y, H, R, !post, down_base);
-  else gemm(rv.b.act, rv.ld_act, f.w_down, H, I, down_y, H, R, !post, down_base);
-  if (f.lora.out_rank > 0) lora_out_end(rv, f.lora, 2, act, lda, I, H, R, ldu, L, down_y);
+  // (the SwiGLU's float32 rows, I apart beside staged ones, rv.ld_act apart from the generic producer)
+  last_linear(rv, mlp_last(rv, f, rv.b.act, fused_down ? I : rv.ld_act), R, fused_down, down_y, !post, L);
   if (post) norm_add(rv.b.x, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, f.out_scale, R, H, st);
 }
 

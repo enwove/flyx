@@ -691,7 +691,7 @@ struct RelAttn {
       // q's, gate's and rel's adapters on the q input's normed rows (rv.b.h: the generic layer's)
       const int out[3] = {q_dim, q_dim, nh * dr}, col[3] = {0, q_dim, 2 * q_dim};
       lora_after(rv, a.lora, a.lora.down_in_slice(kRelLoraQ, 3, H), kRelLoraQ, 3, out, col, rv.b.h, H, rv.b.proj,
-                 rv.ld_proj, R, s->m->need.lora);
+                 rv.ld_proj, R);
     }
     if (kv_beside) join_side(*L.side, st);
     else if (!grouped) project_k_and_v();
@@ -773,8 +773,7 @@ struct RelAttn {
     else project_pair(x, n, raw, {taps_w, taps, dyn, taps});
     if (a.lora.rank[lora] > 0) {  // k's or v's adapter on its input's normed rows (rv.b.h), before the ShortConv
       const int col = 0;
-      lora_after(rv, a.lora, a.lora.down_in_at(lora, H), lora, 1, &kv_dim, &col, rv.b.h, H, raw.out, kv_dim, R,
-                 s->m->need.lora);
+      lora_after(rv, a.lora, a.lora.down_in_at(lora, H), lora, 1, &kv_dim, &col, rv.b.h, H, raw.out, kv_dim, R);
     }
     if (!prep_convolves)
       shortconv_rows(ps, a.sconv, raw.out, kv_dim, conv, dyn, nkv, first, kv_dim, a.conv, p.out, kv_dim, false, nullptr,
@@ -919,8 +918,7 @@ struct RelAttn {
     else gemm(rv.b.act, q_dim, a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
     if (a.lora.out_rank > 0) {  // o's adapter on the gated attention's float32 rows
       const int col = 0;
-      lora_after(rv, a.lora, a.lora.down_out(), kRelLoraO, 1, &H, &col, rv.b.act, q_dim, rv.b.post_raw, H, R,
-                 s->m->need.lora);
+      lora_after(rv, a.lora, a.lora.down_out(), kRelLoraO, 1, &H, &col, rv.b.act, q_dim, rv.b.post_raw, H, R);
     }
     guess.ask(true);
   }

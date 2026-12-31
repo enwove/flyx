@@ -39,15 +39,26 @@ void gdn_out_project_from(const RowView& v, const GdnBlock& g, int R, bool fused
     else
       gdn_gated_norm(o, z, v.ld_proj, g.gated.w, g.gated.eps, v.b.act, R, gd, v.L.st, opts(v.L).tuning);
     if (add16) {  // h (H wide; gdn_o in a pass's buffers) is free past the gated norm
-      gemm(v.b.act, vd, g.w_out, H, vd, v.b.h, H, R, false, v.L);
+      last_linear(v, gdn_last(v, g), R, false, v.b.h, false, v.L);
       add_rows_bf16(v.b.x, H, v.b.h, H, H, R, v.L.st);
     } else {
-      gemm(v.b.act, vd, g.w_out, H, vd, v.b.x, H, R, !g.body_only, v.L);
+      last_linear(v, gdn_last(v, g), R, false, v.b.x, !g.body_only, v.L);
     }
   }
 }
 
 }  // namespace
+
+void gdn_in_project(const RowView& v, const GdnBlock& g, int R, bool fused) {
+  const int H = g.hidden, vd = g.v_width();
+  norm_project_adapted(v, R, g.norm, g.w_in, g.n_in(), H, fused, g.lora);
+  const int out[4] = {g.gd.C(), vd, g.gd.nv, g.gd.nv};  // q | k | v's columns, the gate's, b and a
+  lora_in_end(v, g.lora, 4, out, v.b.h, H, H, R, v.L);
+}
+
+LastLin gdn_last(const RowView& v, const GdnBlock& g) {
+  return {g.w_out, g.hidden, g.v_width(), v.b.act, g.v_width(), g.lora, 4};
+}
 
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16) {
   gdn_out_project_from(v, g, R, fused, add16, v.b.gdn_o, g.v_width());
@@ -231,37 +242,12 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     }
     if (x16) throw std::logic_error("cuda: a bf16 residual's in-projection is a W4A4 GEMM");
     gemm_presplit(g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
-  } else if (g.lora) {  // the producer's float32 rows (beside a fused one's staged ones) for the adapters
-    if (capturing) {
-      rmsnorm(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, rv.b.h, H, R, H, st);
-      if (g.lora.in_rank > 0) {
-        lora_begin(rv, g.lora.down_in(), g.lora.in_rank, rv.b.h, H, H, R, s->m->need.lora, L);
-        gemm(rv.b.h, H, g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, lora_base_launch(L, g.lora.in_rank, R));
-        const int out[4] = {C, vd, gd.nv, gd.nv};
-        lora_in_end(rv, g.lora, 4, out, rv.b.h, H, H, R, s->m->need.lora, L);
-      } else {
-        gemm(rv.b.h, H, g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
-      }
-    } else if (g.lora.in_rank > 0) {
-      norm_project_adapted(rv, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, s->m->need.lora);
-      const int out[4] = {C, vd, gd.nv, gd.nv};
-      lora_in_end(rv, g.lora, 4, out, rv.b.h, H, H, R, s->m->need.lora, L);
-    } else {
-      norm_and_project(rv, R, g.norm, g.w_in, g.n_in(), H, fused_mixer);
-    }
-    capture_gdn_in(rv.b.h);
   } else {
-    if (capturing) {
-      rmsnorm(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, rv.b.h, H, R, H, st);
-      gemm(rv.b.h, H, g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
-    } else {
-      norm_and_project(rv, R, g.norm, g.w_in, g.n_in(), H, fused);
-    }
+    gdn_in_project(rv, g, R, fused_mixer);
     capture_gdn_in(rv.b.h);
     // the fused path's bf16 rows (one update: the gated delta net's, and its gated norm's beside them)
-    if (!ps.round && R > 16 && !g.w_in.packed() && !gdp && prefill_rows_bf16(L, g.w_in.q, H))
+    if (q8_in16 || (!ps.round && !g.lora && R > 16 && !g.w_in.packed() && !gdp && prefill_rows_bf16(L, g.w_in.q, H)))
       round_rows_bf16(rv.b.proj, rv.ld_proj, g.n_in(), R, st);
-    if (q8_in16) round_rows_bf16(rv.b.proj, rv.ld_proj, g.n_in(), R, st);  // fusion=0: the fused path's bf16 rows
   }
   // (a round of several sequences: the rest in regions/batch_hc.cpp.  A model with adapters shares no round,
   // batch_hc.cpp hc_model: fused is fused_mixer there.)
@@ -292,11 +278,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
       if (gdn_round(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
                     g.gated.w, g.gated.eps, replay, s->P, R, nullptr, L, g.w_out.q8_inputs(), 0, 0,
                     g.lora.out_rank > 0 ? rv.b.act : nullptr, tree)) {
-        if (g.lora.out_rank > 0)
-          lora_begin(rv, g.lora.down_out(), g.lora.out_rank, rv.b.act, vd, vd, R, s->m->need.lora, L);
-        gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, !g.body_only, lora_base_launch(L, g.lora.out_rank, R));
-        if (g.lora.out_rank > 0) lora_out_end(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);  // the gated norm's rows
-        return;
+        return last_linear(rv, gdn_last(rv, g), R, true, rv.b.x, !g.body_only, L);
       }
     }
   }
@@ -387,40 +369,8 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
       if (o16_unfused) round_rows_bf16(rv.b.gdn_o, vd, vd, R, st);
     }
   }
-  if (capturing) {
-    const float* z = rv.b.proj + C;
-    const bool use_gdp_norm = gdp_norm || ld_o != vd;
-    if (use_gdp_norm)
-      gdp_gated_norm(o, ld_o, z, rv.ld_proj, g.gated.w, g.gated.eps, rv.b.act, R, gd, st);
-    else
-      gdn_gated_norm(o, z, rv.ld_proj, g.gated.w, g.gated.eps, rv.b.act, R, gd, st, opts(L).tuning);
-    capture_gather(ps, FLYX_PROJ_GDN_OUT, false, rv.b.act, vd, 0, vd);
-    const bool add16 = residual16_pass(ps);
-    const bool want_out = ps.capture->wants_out(ps.cur_block, FLYX_PROJ_GDN_OUT);
-    if (add16 && !g.lora) {
-      gemm(rv.b.act, vd, g.w_out, H, vd, rv.b.h, H, R, false, L);
-      if (want_out) capture_gather(ps, FLYX_PROJ_GDN_OUT, true, rv.b.h, H, 0, H);
-      add_rows_bf16(rv.b.x, H, rv.b.h, H, H, R, st);
-    } else if (g.body_only) {
-      gemm(rv.b.act, vd, g.w_out, H, vd, rv.b.x, H, R, false, L);
-      if (g.lora.out_rank > 0) lora_out(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);
-      if (want_out) capture_gather(ps, FLYX_PROJ_GDN_OUT, true, rv.b.x, H, 0, H);
-    } else {
-      gemm(rv.b.act, vd, g.w_out, H, vd, rv.b.x, H, R, true, L);
-      if (g.lora.out_rank > 0) lora_out(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);
-      if (want_out) {
-        gemm(rv.b.act, vd, g.w_out, H, vd, rv.b.h, H, R, false, L);
-        if (g.lora.out_rank > 0) {
-          lora_begin(rv, g.lora.down_out(), g.lora.out_rank, rv.b.act, vd, vd, R, s->m->need.lora, L);
-          lora_out_end(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L, rv.b.h);
-        }
-        capture_gather(ps, FLYX_PROJ_GDN_OUT, true, rv.b.h, H, 0, H);
-      }
-    }
-    return;
-  }
   gdn_out_project_from(rv, g, R, fused, residual16_pass(ps), o, ld_o);
-  if (g.lora.out_rank > 0) lora_out(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);  // the gated norm's rows
+  if (capturing) capture_last(ps, FLYX_PROJ_GDN_OUT, gdn_last(rv, g));
 }
 
 }  // namespace flyx::cuda

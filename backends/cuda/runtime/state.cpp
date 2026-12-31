@@ -754,6 +754,7 @@ RowView rows_of(flyx_seq* s, RowBufs* bufs) {
   v.ld_act = s->ld_act;
   v.ld_feats = s->ld_feats;
   v.ld_ckv = s->ld_ckv;
+  v.ld_lora = s->m->need.lora;
   v.L = Launch{s->st, &b.scratch, &s->m->opt.kernels, nullptr, &s->side};
   v.L.round_rows = bufs == nullptr;  // the sequence's own buffers hold rounds; prefill passes borrow the shared ones
   return v;

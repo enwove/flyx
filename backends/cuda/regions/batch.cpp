@@ -113,38 +113,25 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
   const bool fused_mixer = fused;  // adapters beside the generic producers, the mixer gdn_round's (gdn_layer)
   if (g.lora) fused = false;
   const RowView& v = bp.v;
-  const GdnDims gd = g.gd;
-  const int H = g.hidden, R = bp.rows, C = gd.C(), vd = g.v_width();
-  const int ldu = bp.seq[0].s->m->need.lora;
-  if (g.lora.in_rank > 0) {  // the producer's float32 rows (beside a fused one's staged ones) for the adapters (gdn_layer)
-    norm_project_adapted(v, R, g.norm, g.w_in, g.n_in(), H, fused_mixer, g.lora, ldu);
-    const int out[4] = {C, vd, gd.nv, gd.nv};
-    lora_in_end(v, g.lora, 4, out, v.b.h, H, H, R, ldu, v.L);
-  } else {
-    norm_and_project(v, R, g.norm, g.w_in, g.n_in(), H, fused_mixer);
-  }
+  const int R = bp.rows;
+  gdn_in_project(v, g, R, fused_mixer);
   if (fused_mixer && gdn_rounds_fit(bp, g)) {
     for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, true, v.L);
-    if (g.lora.out_rank > 0) lora_begin(v, g.lora.down_out(), g.lora.out_rank, v.b.act, vd, vd, R, ldu, v.L);
-    gemm_presplit(g.w_out, H, vd, v.b.x, H, R, true, lora_base_launch(v.L, g.lora.out_rank, R));
-    if (g.lora.out_rank > 0) lora_out_end(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
-    return;
+    return last_linear(v, gdn_last(v, g), R, true, v.b.x, true, v.L);
   }
   // each sequence's convolution and recurrence, as in a round of its own
   for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, false, v.L, fused_mixer);
   gdn_out_project(v, g, R, fused);
-  if (g.lora.out_rank > 0) lora_out(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
 }
 
 // all: the round as one pass over every row (run_batch).
 void attn_rows(const BatchPass& bp, const Pass& all, const AttnBlock& a, bool fused) {
   const RowView& v = bp.v;
   const int H = a.hidden, R = bp.rows, nh = a.nh, hd = a.hd, w = nh * hd;
-  const int ldu = all.s->m->need.lora;
   if (fused && all.res->normed == &a && !a.lora && !a.body_only)
     gemm_presplit(a.w_in, a.n_in(), H, v.b.proj, v.ld_proj, R, false, v.L);
   else
-    attn_in_project(v, a, R, ldu, fused);
+    attn_in_project(v, a, R, fused);
   all.res->clear_staged();
   bool any_reads_copy = false;
   for (const Pass& ps : bp.seq)
@@ -152,11 +139,7 @@ void attn_rows(const BatchPass& bp, const Pass& all, const AttnBlock& a, bool fu
       any_reads_copy = true;
       break;
     }
-  const bool split_q8 = fused && !any_reads_copy && a.w_out.q8_inputs() && hd % 32 == 0 &&
-                        can_stage_lin(a.w_out, w, R, v.L);
-  const bool split =
-      (fused && !a.w_out.q8_inputs() && (!a.lora || (!any_reads_copy && can_stage_lin(a.w_out, w, R, v.L)))) ||
-      split_q8;
+  const auto [split, split_q8] = attn_round_out_rows(a, R, v.L, fused, any_reads_copy);
   for (size_t i = 0; i < bp.seq.size(); ++i) {  // rotary, the K/V append and attention: each sequence's own
     const Pass& ps = bp.seq[i];
     const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
@@ -166,7 +149,7 @@ void attn_rows(const BatchPass& bp, const Pass& all, const AttnBlock& a, bool fu
     const SlicedLaunch seq(v.L, split, bp.first[i], w, split_q8);
     attn_round_seq(ps, a, proj, v.ld_proj, q, out, v.b.part, seq.L, split_q8, also);
   }
-  attn_out_project_fused(all, a, R, ldu, split, fused);
+  attn_out_project(all, a, R, split, fused);
 }
 
 // The head's logits of every row.

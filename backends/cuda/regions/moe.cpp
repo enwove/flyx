@@ -356,7 +356,6 @@ struct MoeRun {
     return rv.b.moe_gu;
   }
   float* gate_up_out(int rows, bool activated) const { return activated ? rv.b.moe_act : raw_rows(rows); }
-  const int ldu = s->m->need.lora;
 
   // enter: the normed rows the router and the experts read, and where their sum goes.
   void enter();
@@ -946,23 +945,25 @@ void MoeRun::start_shared_side() {
 // (one a for every expert) on the rows the experts read.
 void MoeRun::lora_gate_up(const Slice& x) {
   if (f.lora.in_rank <= 0) return;
-  lora_begin(rv, f.lora.down_in(), f.lora.in_rank, x.in, H, H, x.rows, ldu, L);
-  lora_ready(rv, f.lora.down_in(), f.lora.in_rank, x.in, H, H, x.rows, ldu, L);
-  moe_lora_gate_up(rv.b.lora, ldu, x.lora_ids, x.rows, K, f.lora.b[0], f.lora.rank[0], f.lora.scale[0], f.lora.b[1],
+  lora_begin(rv, f.lora.down_in(), f.lora.in_rank, x.in, H, H, x.rows, L);
+  lora_ready(rv, f.lora.down_in(), f.lora.in_rank, x.in, H, H, x.rows, L);
+  moe_lora_gate_up(rv.b.lora, rv.ld_lora, x.lora_ids, x.rows, K, f.lora.b[0], f.lora.rank[0], f.lora.scale[0],
+                   f.lora.b[1],
                    f.lora.rank[1], f.lora.scale[1], I, raw_rows(x.rows), raw_ld, st);
 }
 
 // Down's adapter: v = sum_k w_k (a[e_k] act_k) a row, then out += b (scale v).
 void MoeRun::lora_down(const Slice& x) {
   if (f.lora.out_rank <= 0) return;
-  moe_lora_down(rv.b.moe_act, I, x.lora_ids, x.w, x.rows, K, f.lora.a_out, I, f.lora.out_rank, rv.b.lora, ldu, st);
+  moe_lora_down(rv.b.moe_act, I, x.lora_ids, x.w, x.rows, K, f.lora.a_out, I, f.lora.out_rank, rv.b.lora, rv.ld_lora,
+                st);
   LoraUp up;
   up.b[0] = f.lora.b[2];
   up.n[0] = H;
   up.rank[0] = f.lora.out_rank;
   up.scale[0] = f.lora.scale[2];
   up.linears = 1;
-  lora_up_any(rv, up, x.out, H, x.rows, ldu, L);
+  lora_up_any(rv, up, x.out, H, x.rows, L);
 }
 
 // moe_gu's rows activated: with to_q8, where down reads 8-bit rows, into the scratch in those; else into moe_act.

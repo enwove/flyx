@@ -55,6 +55,9 @@ bool carve_i8_row_w(const Scratch& sc, size_t w_bytes, size_t ws_bytes, int8_t*&
 I8RowSplit i8_row_split_tail(const Scratch& sc);
 void capture_gather(const Pass& ps, int32_t proj, bool is_out, const float* src, int ld_src, int col_off, int cols,
                     const float* bias = nullptr);
+// The captures of a block's last linear: its input rows, and its output alone where a hook wants it, computed again
+// into rv.b.h, free by then.
+void capture_last(const Pass& ps, int proj, const LastLin& o);
 // Byte ranges asked of L2 on a side stream, from the end of the kernels this pass has launched so far, beside the
 // ones it launches next; the side stream rejoins the main stream at the end of this pass (forward_nodes,
 // forward_layer_major).  On the expert stream (l2_warm), or with ahead on the ahead stream from `blocks` blocks of
@@ -71,15 +74,14 @@ void add_round(L2Ranges& r, const Lin& w, size_t n);
 bool round_adapters(int R, const Launch& L);
 // u ready for a consumer of its own after the linear's GEMM (lora_*_end's first step): a prefill pass's u (unscaled:
 // lora_up takes the scale) where lora_begin left it, else the join with lora_begin's side stream.
-void lora_ready(const RowView& rv, LoraDownMat a, int n, const float* x, int ldx, int K, int R, int ldu,
-                const Launch& L);
+void lora_ready(const RowView& rv, LoraDownMat a, int n, const float* x, int ldx, int K, int R, const Launch& L);
 // y += b u: lora_up for a round, lora_up_rows for a prefill pass.
-void lora_up_any(const RowView& rv, const LoraUp& up, float* y, int ldy, int R, int ldu, const Launch& L);
+void lora_up_any(const RowView& rv, const LoraUp& up, float* y, int ldy, int R, const Launch& L);
 // After their linears' GEMMs: the adapters of `linears` linears from l.b[first] that read one input x [R][K], a their
 // active a's stacked: u = x a^T, then each active one's y[.][y_col[i] + n] += b u (out[i] outputs).  A relative
 // attention's (RelAttnBlock::lora), whose inputs are its own (q, gate and rel the q input's; k, v and o each its own).
 void lora_after(const RowView& rv, const Adapters& l, LoraDownMat a, int first, int linears, const int* out,
-                const int* y_col, const float* x, int K, float* y, int ldy, int R, int ldu);
+                const int* y_col, const float* x, int K, float* y, int ldy, int R);
 
 // mlp.cpp
 // Next block after an attention post_norm: a non-body, non-adapted MLP (or Gemma 4's MoE whose parallel MLP runs

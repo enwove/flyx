@@ -2562,7 +2562,7 @@ B& block(flyx_bmodel* m, int i) {
 struct RowView {
   RowBufs b;
   float* logits = nullptr;  // the head's rows, vocab floats each
-  int ld_proj = 0, ld_act = 0, ld_feats = 0, ld_ckv = 0;
+  int ld_proj = 0, ld_act = 0, ld_feats = 0, ld_ckv = 0, ld_lora = 0;
   Launch L{};
 };
 // The sequence's row buffers (its own when bufs is null, or the prefill buffers it borrows), on its stream.
