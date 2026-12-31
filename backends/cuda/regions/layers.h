@@ -80,6 +80,9 @@ void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int l
 bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* index_proj, float* q,
                    float* out, float* part, const Launch& L, bool may_stage_q8, bool index_beside = false);
 void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool split);
+// The same for a pass whose next block's norm it may write too (next_sandwich_mlp_norm): a round's own, or a shared
+// round's as one pass over every row.
+void attn_out_project_fused(const Pass& ps, const AttnBlock& a, int R, int ldu, bool split, bool fused);
 void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_offset, const float* proj,
                          int ld_proj, float* q, float* out, float* part, const Launch& L, bool split_q8 = false);
 // add16 (the generic ops of a pass with a bf16 residual, residual16_pass): the down or out projection into h (H

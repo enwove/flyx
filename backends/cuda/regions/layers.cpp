@@ -2345,7 +2345,6 @@ void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, boo
   }
 }
 
-namespace {
 void attn_out_project_fused(const Pass& ps, const AttnBlock& a, int R, int ldu, bool split, bool fused) {
   const RowView& rv = ps.v;
   const int H = a.hidden, w = a.nh * a.hd;
@@ -2365,8 +2364,6 @@ void attn_out_project_fused(const Pass& ps, const AttnBlock& a, int R, int ldu, 
   }
   attn_out_project(rv, a, R, ldu, split);
 }
-
-}  // namespace
 
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   const bool orig_fused = fused;
