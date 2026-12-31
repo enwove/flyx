@@ -172,6 +172,7 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom, std::optional<p
 }
 
 bool Generation::settle_next_home() {
+  decide_anew();
   std::lock_guard<std::recursive_mutex> lock(e_->resource_plan_mu());
   if (heat_ledger_.pending_transfer_ms) {
     // Refit on all completed routes only after the policy has paid for itself out of sample.
@@ -181,6 +182,8 @@ bool Generation::settle_next_home() {
     else
       heat_ledger_.pending_transfer_ms.reset();
   }
+  // A home for a waiting move alone keeps the routes the next heat check compares with: they stay true where the
+  // layout stays, and where it moves its epoch tells them apart (DecodeRoutes::since).
   if (!rehome_for_move_) heat_ledger_.routes = {};
   return require_decode_home();
 }
@@ -188,17 +191,18 @@ bool Generation::settle_next_home() {
 void Generation::check_home() {
   const int64_t live_pos = std::max<int64_t>(int64_t(s_->state_pos()), int64_t(s_->tokens().size()));
   if (unified_decode_replan_at_ > 0 && live_pos >= unified_decode_replan_at_) {
-    rehome_for_move_ = false;
     unified_replan_due_ = true;
-  } else if (e_->follow_device_memory()) {
     rehome_for_move_ = false;
+  } else if (e_->follow_device_memory()) {
     memory_moved_ = unified_replan_due_ = true;
+    rehome_for_move_ = false;
   } else if (e_->unified_planner().heat_check_due(&heat_ledger_, {.emitted = emitted_,
                                                                   .max_new = max_new_,
                                                                   .rounds = result_.usage.rounds,
                                                                   .batched = batched_,
                                                                   .replan_due = unified_replan_due_})) {
     check_heat_rebalance();
+    decide_anew();
   }
 }
 

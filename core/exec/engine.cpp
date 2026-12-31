@@ -14,7 +14,6 @@
 
 #include "core/exec/load_ask.h"
 #include "core/exec/plans.h"
-#include "core/exec/session_room.h"
 #include "core/interfaces/options.h"
 #include "core/interfaces/read_number.h"
 #include "core/os/env.h"

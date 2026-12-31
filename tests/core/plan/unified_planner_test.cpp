@@ -4392,6 +4392,35 @@ void test_sessions_weighing_with_drafter() {
           "a smaller session budget displaces weights before decoding and refreshes prices only once");
   }
 
+  // Another program gave memory back. A lone layout still fits, borrows nothing and has not run a round yet.
+  {
+    UnifiedPlanner changed;
+    changed.start_workload(true, 7, lookups, 0.0);
+    PreparedLayout only = first[in];
+    only.move_ms = {0.0};
+    changed.take_decode_layouts({only}, rounds, kSolveMs);
+    int asked = 0;
+    const auto weigh = [&](bool refresh) {
+      return changed.weigh_decode_layouts({.request = [&] {
+                                             ++asked;
+                                             PlanRequest req = base;
+                                             req.state.budgets.device_bytes = 8 * kGiB;
+                                             return req;
+                                           },
+                                           .rounds = [&] { return rounds; },
+                                           .prices_at = kPricesAt,
+                                           .cache_layers = cache_layers,
+                                           .refresh = refresh});
+    };
+    check(!only.graphs.borrowed && !weigh(false).taken && !asked,
+          "one layout with no borrowed room needs no snapshot before its first round");
+    const auto fresh = weigh(true);
+    const auto& p = changed.prepared_layouts()[size_t(changed.entered_layout())];
+    check(fresh.taken && fresh.install && !fresh.weighed() && asked == 1 && p.device_need > only.device_need &&
+              same_prices(*fresh.install, p.prices),
+          "returned device memory refreshes even a lone untimed layout and its prices");
+  }
+
   // A session's graphs can take back room a layout used for weights. Its prices and the room needed to
   // go back to it must both be those of the new solve. The other session counts have not changed.
   {

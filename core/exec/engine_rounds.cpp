@@ -4,18 +4,18 @@
 #include "core/exec/engine.h"
 
 #include <algorithm>
-#include <mutex>
+#include <cstdio>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
+#include "core/exec/generation.h"
 #include "core/interfaces/options.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
-#include "core/plan/decode_round_cost.h"
-#include "core/plan/resource_walk.h"
+#include "core/plan/dense_offload.h"
 #include "core/speculation/calibrate.h"
 
 namespace flyx {
@@ -132,18 +132,18 @@ plan::LayoutRounds Engine::layout_rounds() const {
   return rounds;
 }
 
-void Engine::install_round_prices(const plan::LayoutRoundPrices& p) {
-  prices_.ms = p.ms;
-  prices_.lookup_ms = p.lookup_ms;
-  prices_.finish(plans_, /*strict=*/true, opt_.learn_costs);
-  round_prices_epoch_.fetch_add(1);
-}
-
 double Engine::quoted_rate(const plan::UnifiedPlan& layout, int context) const {
   if (!layout.ok || !layout.manifest) return 0.0;
   const plan::LayoutRounds rounds = layout_rounds();
   const auto prices = plan::price_layout_rounds(rounds, layout, *layout.manifest, context, layout.expert_cache_layers);
   return plan::layout_rate(rounds, prices, {});
+}
+
+void Engine::install_round_prices(const plan::LayoutRoundPrices& p) {
+  prices_.ms = p.ms;
+  prices_.lookup_ms = p.lookup_ms;
+  prices_.finish(plans_, /*strict=*/true, opt_.learn_costs);
+  round_prices_epoch_.fetch_add(1);
 }
 
 plan::ReplyObjective Engine::reply_objective(const GenerateRequest& req) const {

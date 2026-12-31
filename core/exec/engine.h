@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -796,7 +797,7 @@ class Engine {
   plan::LayoutRounds layout_rounds() const;
   // prices_ from `p`: the controller's costs start over from them (RoundPrices::finish).
   void install_round_prices(const plan::LayoutRoundPrices& p);
-  // The same of a layout solved for a quote (plan::SetupQuote), by the acceptance a session starts from; 0: not solved.
+  // The best round's tokens a millisecond for --auto (plan::SetupQuote), at a session's initial acceptance.
   double quoted_rate(const plan::UnifiedPlan& layout, int context) const;
   void refresh_expert_cache_layers();
   void rebuild_dense_cpu_fits();

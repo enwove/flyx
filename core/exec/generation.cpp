@@ -2,7 +2,6 @@
 // A request's life on its session: its phases in turn, its failure and its end.
 #include "core/exec/generation.h"
 
-#include <algorithm>
 #include <utility>
 
 #include "core/os/log.h"

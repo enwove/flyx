@@ -1218,6 +1218,7 @@ struct DecodeHome {
   bool first_output_shown = true;        // its first output is shown
   int given = 0;                         // the tokens it has given
   std::optional<PromptTransfers> prompt;  // once per prompt, at the first return to decode
+  bool refresh = false;                  // another program took or returned device memory: solve even a lone layout
 };
 // Decode layouts taken (UnifiedPlanner::take_decode_layouts), with what the load's lines print of them.
 struct LayoutsTaken {

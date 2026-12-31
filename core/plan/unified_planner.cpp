@@ -2494,15 +2494,15 @@ ReplyEstimates UnifiedPlanner::reply_estimates() const {
 
 DecodeHomeChoice UnifiedPlanner::weigh_decode_layouts(const DecodeHome& home) {
   DecodeHomeChoice c;
-  if (home.move_waits && home.ended) {
+  if (home.move_waits && home.ended && !home.refresh) {
     c.once_shown = true;
     return c;
   }
   // Session arenas and K/V can take space from the steady budget independently of graph capture.
   // Read both from the same snapshot and reuse it if the session count needs weighing too.
-  bool displaced = false;
+  bool displaced = home.refresh;  // a larger budget can put weights back even where every layout still fits
   std::optional<PlanRequest> live;
-  if (std::any_of(choices_.prepared.begin(), choices_.prepared.end(), [&](const PreparedLayout& l) {
+  if (displaced || std::any_of(choices_.prepared.begin(), choices_.prepared.end(), [&](const PreparedLayout& l) {
         return l.graphs.borrowed || (choices_.prepared.size() > 1 && l.device_need);
       })) {
     live = home.request();

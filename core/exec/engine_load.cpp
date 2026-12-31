@@ -949,6 +949,7 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
   if (weights_on_disk && taken.solved) {
     load_quote_.start_ms = taken.solved->ms;
     load_quote_.start_off_gpu = taken.solved->off_gpu;
+    // Without measurements --auto rates the best round of the layout actually entered.
     load_quote_.start_rate = quoted_rate(decode, plan::kLayoutPriceContext);
   }
   unified_planner_.decode_round().stamp(work);
@@ -1344,16 +1345,14 @@ void Engine::take_device_memory() {
       device_budget_moved_.store(true, std::memory_order_release);
       const exec::LoopContext loop = make_unified_loop_context();
       const interfaces::BoundModelTree bound = full_context_binding();
-      plan::PlanRequest request = exec::make_plan_request(loop, &bound, make_unified_work_batch(1, 0, true));
-      request.state = exec::snapshot_runtime_state(loop, request.work);
-      plan::UnifiedPlan layout = unified_planner_.solve_decode_layout(request, /*post_ctx=*/1);
-      if (layout.ok && layout.manifest) {
-        const auto rounds = layout_rounds();
-        plan::UnifiedPlan entered;
-        unified_planner_.prepare_load_layouts(request, 1, std::move(layout), 0.0, rounds, &entered);
-        install_round_prices(unified_planner_.price_published_layouts(
-            rounds, entered, *entered.manifest, prices_.at, plan_allocator_.expert_cache_live_layers()));
-      }
+      plan::DecodeHome home;
+      home.refresh = true;
+      home.request = [&] {
+        plan::PlanRequest req = exec::make_plan_request(loop, &bound, make_unified_work_batch(1, 0, true));
+        req.state = exec::snapshot_runtime_state(loop, req.work);
+        return req;
+      };
+      weigh_decode_layouts(std::move(home));
     } else {
       budget = held;
       bump_decode_state_epoch();
