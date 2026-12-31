@@ -6898,9 +6898,7 @@ void test_batch_member_rows_size_paged_strata_scratch() {
     s.m = &bm;
     s.cap = kCap;
     s.position = 0;
-    s.paged_strata_nh = kNh;
-    s.paged_strata_nkv = kNkv;
-    s.paged_strata_hd = kHd;
+    s.paged_strata = {kNh, kNkv, kHd};
     KvBuf kb;
     kb.paged_visit = 0;
     kb.paged_k_id = tk;

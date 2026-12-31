@@ -2163,7 +2163,7 @@ struct flyx_seq {
   size_t paged_strata_buf_bytes = 0;
   std::unique_ptr<flyx::cuda::paged::PoolVmmBuf, flyx::cuda::paged::PoolVmmBufDeleter> paged_strata_vmm;
   size_t paged_strata_vmm_bytes = 0;
-  int paged_strata_nh = 0, paged_strata_nkv = 0, paged_strata_hd = 0, paged_strata_g_hd = 0;
+  flyx::cuda::StrataShape paged_strata;  // what it is sized for; nh 0: the paged runtime holds no copies
   std::unique_ptr<flyx::cuda::paged::SparseKvFetcher, flyx::cuda::paged::SparseKvFetcherDeleter> sparse_kv_fetcher;
   // Last decode-synced paged K/V, kv_draft, pageable-fetcher, strata-scratch, and ShortConv bindings on this sequence.
   // Updated ONLY inside sync_paged_kv_pointers (never by prefill's rebind_step_kv_pointers or
@@ -3071,11 +3071,10 @@ void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
 extern const SharedStack kRelStack;
 extern const SharedStack kHcStack;
 const SharedStack* shared_stack(const flyx_bmodel* m);
-// Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times
-// the head dim, at most; 0: nh / nkv * hd), its selection `st.how` set; s->strata's log-sum-exp bytes in
-// s->strata_lse_bytes.
-void strata_scratch(const flyx_bmodel* m, flyx_seq* s, flyx::cuda::StrataScratch& st, int rows, int nh, int nkv,
-                    int hd, int g_hd = 0);
+// Strata attention's scratch for `rows` rows of `shape` from the session's arena, its selection `st.how` set;
+// s->strata's log-sum-exp bytes in s->strata_lse_bytes.
+void strata_scratch(const flyx_bmodel* m, flyx_seq* s, flyx::cuda::StrataScratch& st,
+                    const flyx::cuda::StrataShape& shape, int rows);
 // Lazily allocate (or grow) standalone s->strata scratch when a paged kv_draft object first activates.
 // Returns true when the scratch buffer was newly allocated or reallocated (so captured graphs must recapture).
 bool ensure_paged_strata_scratch(const flyx_bmodel* m, flyx_seq* s, int want_rows = 0);

@@ -2903,7 +2903,7 @@ void strata_scratch_rows() {
     s.dry = true;
     s.cap = 1 << 20;
     s.strata.how = {16, 32, 0, 256};
-    strata_scratch(&m, &s, s.strata, rows, 24, 8, 128);
+    strata_scratch(&m, &s, s.strata, {24, 8, 128}, rows);
     return s.strata_lse_bytes;
   };
   require(lse(16) == size_t(16) * 24 * 524288 * 2 && lse(8) * 2 == lse(16),

@@ -6,6 +6,7 @@
 #include "backends/cuda/runtime/demand_slots.h"
 #include "backends/cuda/runtime/device_budget.h"
 #include "backends/cuda/runtime/kv_cache_rules.h"
+#include "backends/cuda/runtime/kv_tier_plan.h"
 #include "backends/cuda/runtime/prefill_width.h"
 #include "backends/cuda/runtime/state_parts.h"
 #include "backends/cuda/runtime/window_ring.h"
@@ -35,6 +36,7 @@
 #include <algorithm>
 #include <cmath>
 #include <exception>
+#include <utility>
 
 void flyx_seq::DemandBufDeleter::operator()(flyx::cuda::VmmDemandBuf* p) const noexcept { delete p; }
 
@@ -2398,13 +2400,20 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   return 0;
 }
 
-void strata_scratch(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st, int rows, int nh, int nkv, int hd,
-                    int g_hd) {
-  if (!g_hd) g_hd = nh / nkv * hd;
-  st.lse_stride = ((s->cap + 1) / 2 + 7) / 8 * 8;
-  st.sel_stride = std::max(1, st.how.groups(s->cap));
-  st.sel = s->alloc<int>(size_t(rows) * nkv * st.sel_stride);
-  st.sel_n = s->alloc<int>(size_t(rows) * nkv);
+namespace {
+// Where the arrays of a strata scratch lie in its one block, whoever allocates it.
+struct StrataScratchLayout {
+  size_t sel = 0, sel_n = 0, lse = 0, cand = 0, cand_key = 0, cand_n = 0, qr = 0, delta = 0;
+  size_t lse_bytes = 0;  // 0: no scores (StrataSel::recent_only)
+  size_t bytes = 0;
+};
+
+// The layout for `rows` rows of `shape` over `cap` positions, `st.how` and `st.slices` set; sets st's strides and
+// chunks.
+StrataScratchLayout lay_out_strata(const flyx_bmodel* m, int cap, const StrataShape& shape, int rows,
+                                    StrataScratch& st) {
+  st.lse_stride = ((cap + 1) / 2 + 7) / 8 * 8;
+  st.sel_stride = std::max(1, st.how.groups(cap));
   // the selection's chunks: about strata_chunk pairs each (default kStrataSelDefaultChunk = 4096),
   // capped at kStrataSelChunks so contexts past 1M scale up to kStrataSelChunk (4M positions max)
   const int per = m->opt.kernels.strata_chunk;
@@ -2412,75 +2421,58 @@ void strata_scratch(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st, int ro
   if ((st.lse_stride + st.chunks - 1) / st.chunks > kStrataSelChunk)  // past 4M positions
     throw std::runtime_error("flyx-cuda: strata attention takes contexts up to " +
                              std::to_string(2 * kStrataSelChunk * kStrataSelChunks) + " positions");
-  size_t lse_bytes = 0;
-  st.cand = nullptr;
-  st.cand_key = nullptr;
-  st.cand_n = nullptr;
+  StrataScratchLayout l;
+  const auto reserve = [&l](size_t bytes) {
+    return std::exchange(l.bytes, size_add(l.bytes, checkpoint_align(bytes)));
+  };
+  const size_t heads = size_t(rows) * shape.nkv;
+  l.sel = reserve(heads * st.sel_stride * sizeof(int));
+  l.sel_n = reserve(heads * sizeof(int));
   if (!st.how.recent_only()) {
-    const size_t lse_elems = size_t(rows) * nh * st.lse_stride;
-    lse_bytes = lse_elems * sizeof(__half);
-    st.lse = s->alloc<__half>(lse_elems);
-    if (&st == &s->strata) s->strata_lse_bytes = lse_bytes;
+    l.lse_bytes = size_t(rows) * shape.nh * st.lse_stride * sizeof(__half);
+    l.lse = reserve(l.lse_bytes);
     if (st.chunks > 1) {
-      const size_t ncand = size_t(rows) * nkv * st.chunks * st.sel_stride;
-      st.cand = s->alloc<int>(ncand);
-      st.cand_key = s->alloc<uint32_t>(ncand);
-      st.cand_n = s->alloc<int>(size_t(rows) * nkv * st.chunks);
+      const size_t candidates = heads * st.chunks * st.sel_stride;
+      l.cand = reserve(candidates * sizeof(int));
+      l.cand_key = reserve(candidates * sizeof(uint32_t));
+      l.cand_n = reserve(heads * st.chunks * sizeof(int));
     }
   }
-  st.qr = s->alloc<float>(size_t(rows) * nh * hd);
-  const size_t delta_floats = size_t(rows) * nkv * st.slices * (2 * size_t(g_hd) + 8);
+  l.qr = reserve(size_t(rows) * shape.nh * shape.hd * sizeof(float));
+  const int g_hd = shape.g_hd > 0 ? shape.g_hd : shape.nh / shape.nkv * shape.hd;
+  const size_t delta_bytes = heads * st.slices * (2 * size_t(g_hd) + 8) * sizeof(float);
   // k_strata_select_part is the last reader of st.lse; k_strata_delta only writes st.delta afterward.
-  if (st.lse && lse_bytes >= delta_floats * sizeof(float))
-    st.delta = reinterpret_cast<float*>(st.lse);
-  else
-    st.delta = s->alloc<float>(delta_floats);
+  l.delta = l.lse_bytes >= delta_bytes ? l.lse : reserve(delta_bytes);
+  return l;
+}
+
+void place_strata(const StrataScratchLayout& l, uint8_t* base, StrataScratch& st) {
+  const bool scores = l.lse_bytes > 0, candidates = scores && st.chunks > 1;
+  st.sel = reinterpret_cast<int*>(base + l.sel);
+  st.sel_n = reinterpret_cast<int*>(base + l.sel_n);
+  st.lse = scores ? reinterpret_cast<__half*>(base + l.lse) : nullptr;
+  st.cand = candidates ? reinterpret_cast<int*>(base + l.cand) : nullptr;
+  st.cand_key = candidates ? reinterpret_cast<uint32_t*>(base + l.cand_key) : nullptr;
+  st.cand_n = candidates ? reinterpret_cast<int*>(base + l.cand_n) : nullptr;
+  st.qr = reinterpret_cast<float*>(base + l.qr);
+  st.delta = reinterpret_cast<float*>(base + l.delta);
+}
+}  // namespace
+
+void strata_scratch(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st, const StrataShape& shape, int rows) {
+  const StrataScratchLayout l = lay_out_strata(m, s->cap, shape, rows, st);
+  place_strata(l, s->alloc<uint8_t>(l.bytes), st);
+  if (&st == &s->strata) s->strata_lse_bytes = l.lse_bytes;
 }
 
 namespace {
-// The lazy allocation is separate from the sequence arena. Use its exact layout for both the quote and activation.
-size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st, int rows) {
-  st.how.denom =
-      m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom : kv_storage::strata_default_denom(2);
-  st.how.least = m->opt.kernels.strata_least;
-  st.how.recent = m->opt.kernels.strata_recent;
-  st.how.most = m->opt.kernels.strata_most;
-  const int nh = s->paged_strata_nh;
-  const int nkv = s->paged_strata_nkv;
-  const int hd = s->paged_strata_hd;
-  const int g_hd = s->paged_strata_g_hd > 0 ? s->paged_strata_g_hd : (nh / nkv * hd);
-  st.lse_stride = ((s->cap + 1) / 2 + 7) / 8 * 8;
-  st.sel_stride = std::max(1, st.how.groups(s->cap));
-  const int per = m->opt.kernels.strata_chunk;
-  st.chunks = int(std::clamp<int64_t>((int64_t(st.lse_stride) + per - 1) / per, 1, kStrataSelChunks));
-  if ((st.lse_stride + st.chunks - 1) / st.chunks > kStrataSelChunk)
-    throw std::runtime_error("flyx-cuda: strata attention takes contexts up to " +
-                             std::to_string(2 * kStrataSelChunk * kStrataSelChunks) + " positions");
-  size_t total = 0;
-  auto reserve = [&](size_t bytes) -> size_t {
-    const size_t off = total;
-    total = size_add(total, checkpoint_align(bytes));
-    return off;
-  };
-  const size_t sel_off = reserve(size_t(rows) * nkv * st.sel_stride * sizeof(int));
-  const size_t sel_n_off = reserve(size_t(rows) * nkv * sizeof(int));
-  size_t lse_off = 0, lse_bytes = 0, cand_off = 0, cand_key_off = 0, cand_n_off = 0;
-  const bool need_cand = !st.how.recent_only() && st.chunks > 1;
-  if (!st.how.recent_only()) {
-    lse_bytes = size_t(rows) * nh * st.lse_stride * sizeof(__half);
-    lse_off = reserve(lse_bytes);
-    if (need_cand) {
-      const size_t ncand = size_t(rows) * nkv * st.chunks * st.sel_stride;
-      cand_off = reserve(ncand * sizeof(int));
-      cand_key_off = reserve(ncand * sizeof(uint32_t));
-      cand_n_off = reserve(size_t(rows) * nkv * st.chunks * sizeof(int));
-    }
-  }
-  const size_t qr_off = reserve(size_t(rows) * nh * hd * sizeof(float));
-  const size_t delta_bytes = size_t(rows) * nkv * st.slices * (2 * size_t(g_hd) + 8) * sizeof(float);
-  const bool alias_delta = !st.how.recent_only() && lse_bytes >= delta_bytes;
-  const size_t delta_off = alias_delta ? lse_off : reserve(delta_bytes);
-  if (s->dry) return total;
+// The scratch of low-bit copies the plan moves, allocated apart from the arena once one is active.
+StrataScratchLayout paged_strata_layout(const flyx_bmodel* m, const flyx_seq* s, int rows, StrataScratch& st) {
+  st.how = strata_selection(m, /*bits=*/2);
+  return lay_out_strata(m, s->cap, s->paged_strata, rows, st);
+}
+
+void allocate_paged_strata(const flyx_bmodel* m, flyx_seq* s, size_t total) {
   if (m->paged && vmm_supported()) {
     if (!s->paged_strata_vmm) s->paged_strata_vmm.reset(new paged::PoolVmmBuf());
     const size_t prev_mapped = s->paged_strata_vmm_bytes;
@@ -2493,40 +2485,15 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
     }
     s->paged_strata_vmm_bytes = now_mapped;
     s->paged_strata_buf = s->paged_strata_vmm->bytes_ptr();
-    s->paged_strata_buf_bytes = total;
   } else {
     CK(cuda_alloc_device(&s->paged_strata_buf, total));
-    s->paged_strata_buf_bytes = total;
   }
-  uint8_t* base = s->paged_strata_buf;
-  st.sel = reinterpret_cast<int*>(base + sel_off);
-  st.sel_n = reinterpret_cast<int*>(base + sel_n_off);
-  st.lse = nullptr;
-  st.cand = nullptr;
-  st.cand_key = nullptr;
-  st.cand_n = nullptr;
-  if (!st.how.recent_only()) {
-    st.lse = reinterpret_cast<__half*>(base + lse_off);
-    if (need_cand) {
-      st.cand = reinterpret_cast<int*>(base + cand_off);
-      st.cand_key = reinterpret_cast<uint32_t*>(base + cand_key_off);
-      st.cand_n = reinterpret_cast<int*>(base + cand_n_off);
-    }
-  }
-  st.qr = reinterpret_cast<float*>(base + qr_off);
-  st.delta = reinterpret_cast<float*>(base + delta_off);
-  s->strata_rows = rows;
-  s->strata_lse_bytes = lse_bytes;
-  if (m->verbose) {
-    std::fprintf(stderr, "flyx-cuda: lazy paged strata scratch allocated: %.1f MiB (rows=%d, cap=%d)\n",
-                 double(total) / double(1 << 20), rows, s->cap);
-  }
-  return total;
+  s->paged_strata_buf_bytes = total;
 }
 
 // Count separately from the arena. Adding this to the arena probe would allocate it twice.
 size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s) {
-  if (s->paged_strata_nh <= 0) return 0;
+  if (s->paged_strata.nh <= 0) return 0;
   int layers = 0;
   size_t row_most = 0, head_bytes_most = 0;
   bool scaled = false;
@@ -2544,8 +2511,8 @@ size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s) {
   auto round_vmm = [gran](size_t b) -> size_t {
     return (b > 0 && gran > 1) ? ((b + gran - 1) / gran * gran) : b;
   };
-  const size_t scratch = round_vmm(paged_strata_layout(m, s, st, rows));
-  const int nkv = s->paged_strata_nkv;
+  const size_t scratch = round_vmm(paged_strata_layout(m, s, rows, st).bytes);
+  const int nkv = s->paged_strata.nkv;
   // The fetcher's rings and gather, and the one staging its materializations reuse (at the session's capacity): the
   // device buffers sync_bindings and materialize_from_pageable allocate past the arena (each one PoolVmmBuf when VMM
   // is active, rounded up to a VMM granule).
@@ -2560,9 +2527,8 @@ size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s) {
 }  // namespace
 
 bool ensure_paged_strata_scratch(const flyx_bmodel* m, flyx_seq* s, int want_rows) {
-  if (!m || !s || s->dry || s->paged_strata_nh <= 0 || s->paged_strata_nkv <= 0 || s->paged_strata_hd <= 0) {
+  if (!m || !s || s->dry || s->paged_strata.nh <= 0 || s->paged_strata.nkv <= 0 || s->paged_strata.hd <= 0)
     return false;
-  }
   const int rows = std::clamp(std::max({want_rows, m->round_rows, 1}), 1, FLYX_MAX_ROWS);
   if (s->paged_strata_buf && s->strata_rows >= rows) return false;
   if (s->paged_strata_buf) {
@@ -2577,9 +2543,15 @@ bool ensure_paged_strata_scratch(const flyx_bmodel* m, flyx_seq* s, int want_row
     s->paged_strata_buf = nullptr;
     s->paged_strata_buf_bytes = 0;
   }
-  StrataScratch& st = s->strata;
-  st = {};
-  paged_strata_layout(m, s, st, rows);
+  s->strata = {};
+  const StrataScratchLayout l = paged_strata_layout(m, s, rows, s->strata);
+  allocate_paged_strata(m, s, l.bytes);
+  place_strata(l, s->paged_strata_buf, s->strata);
+  s->strata_rows = rows;
+  s->strata_lse_bytes = l.lse_bytes;
+  if (m->verbose)
+    std::fprintf(stderr, "flyx-cuda: lazy paged strata scratch allocated: %.1f MiB (rows=%d, cap=%d)\n",
+                 double(l.bytes) / double(1 << 20), rows, s->cap);
   return true;
 }
 
