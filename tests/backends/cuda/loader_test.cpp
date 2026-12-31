@@ -7086,7 +7086,9 @@ void nvfp4_experts_and_rates_keys() {
     require(gateless_mtp_bo.kernels.moe_a4_half,
             "gateless NVFP4 target + gated MTP MoE drafter keeps moe_a4_half (Gate 4)");
     gateless.moe.act = FLYX_MOE_GELU_TANH;
-    require(!nvfp4_expert_file(gateless_desc), "NVFP4 experts of another activation keep the tensor-core rounds");
+    require(nvfp4_expert_file(gateless_desc), "NVFP4 experts of GELU take the 8-bit rounds");
+    gateless.moe.down_b = 0;
+    require(!nvfp4_expert_file(gateless_desc), "NVFP4 experts with biases keep the tensor-core rounds");
   }
   // pack_expert_nvfp4's AVX2/SWAR path matches the scalar definition bit for bit, 0x7F -> 0 and 0xFF throwing.
   {
