@@ -255,7 +255,6 @@ class PlanTranslator {
     rt_.first_pack_candidates_ = std::move(load.first_pack);
     rt_.first_pack_planned_slots_ = std::move(load.first_pack_slots);
     rt_.dual_copy_host_tids_ = std::move(load.dual_copy);
-    rt_.load_arena_bytes_ = size_t(plan_.stream_arena_bytes);
   }
 
   // The decode layout after this plan, and how far each phase's part of the pool reaches.

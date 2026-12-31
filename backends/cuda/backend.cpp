@@ -1069,35 +1069,40 @@ size_t compute_live_pinned_ceiling(const flyx_bmodel* m) {
   return (bounded / gran) * gran;
 }
 
-static bool probe_layout_objects(flyx_bmodel* m, const flyx_res_layout& layout,
-                                 std::vector<flyx_res_object>* probed_objects,
-                                 std::vector<flyx_res_piece>* probed_resident_spans,
-                                 std::vector<flyx_res_slot>* probed_resident_slots,
-                                 flyx_res_layout* effective) {
-  *effective = layout;
-  if (!layout.objects || layout.n_objects == 0) return false;
-  probed_objects->assign(layout.objects, layout.objects + layout.n_objects);
-  paged::probe_packed_weight_bytes(m, probed_objects);
-  effective->objects = probed_objects->data();
+// A layout from the core with its objects as the backend packs them: a weight that packs smaller than the core thought
+// takes its size, and the slots and spans that hold it are cut to match.
+struct MeasuredLayout {
+  flyx_res_layout layout;  // reads the vectors below where they are filled
+  std::vector<flyx_res_object> objects;
+  std::vector<flyx_res_piece> spans;
+  std::vector<flyx_res_slot> slots;
+  MeasuredLayout(flyx_bmodel* m, const flyx_res_layout& given);
+  MeasuredLayout(const MeasuredLayout&) = delete;
+  MeasuredLayout& operator=(const MeasuredLayout&) = delete;
+};
+
+MeasuredLayout::MeasuredLayout(flyx_bmodel* m, const flyx_res_layout& given) : layout(given) {
+  if (!given.objects || given.n_objects == 0) return;
+  objects.assign(given.objects, given.objects + given.n_objects);
+  paged::probe_packed_weight_bytes(m, &objects);
+  layout.objects = objects.data();
   std::unordered_map<int32_t, uint64_t> shrunk_bytes;
-  for (uint32_t i = 0; i < layout.n_objects; ++i) {
-    if ((*probed_objects)[i].bytes < layout.objects[i].bytes) {
-      shrunk_bytes.emplace((*probed_objects)[i].id, (*probed_objects)[i].bytes);
-    }
+  for (uint32_t i = 0; i < given.n_objects; ++i) {
+    if (objects[i].bytes < given.objects[i].bytes) shrunk_bytes.emplace(objects[i].id, objects[i].bytes);
   }
   // Clip core-assigned resident slots alongside resident_spans so first-pack pool slots and fixed-VA checks match
   // the shrunken logical_bytes (shrinking a slot preserves alignment and cannot introduce slot overlaps).
-  if (!shrunk_bytes.empty() && layout.resident && layout.n_resident > 0) {
-    probed_resident_slots->assign(layout.resident, layout.resident + layout.n_resident);
-    for (flyx_res_slot& slot : *probed_resident_slots) {
+  if (!shrunk_bytes.empty() && given.resident && given.n_resident > 0) {
+    slots.assign(given.resident, given.resident + given.n_resident);
+    for (flyx_res_slot& slot : slots) {
       const auto it = shrunk_bytes.find(slot.object);
       if (it != shrunk_bytes.end() && slot.bytes > it->second) slot.bytes = it->second;
     }
-    effective->resident = probed_resident_slots->data();
+    layout.resident = slots.data();
   }
-  if (!shrunk_bytes.empty() && layout.resident_spans && layout.n_resident_spans > 0) {
-    probed_resident_spans->assign(layout.resident_spans, layout.resident_spans + layout.n_resident_spans);
-    for (flyx_res_piece& fp : *probed_resident_spans) {
+  if (!shrunk_bytes.empty() && given.resident_spans && given.n_resident_spans > 0) {
+    spans.assign(given.resident_spans, given.resident_spans + given.n_resident_spans);
+    for (flyx_res_piece& fp : spans) {
       const auto it = shrunk_bytes.find(fp.object);
       if (it == shrunk_bytes.end()) continue;
       const uint64_t new_b = it->second;
@@ -1108,9 +1113,8 @@ static bool probe_layout_objects(flyx_bmodel* m, const flyx_res_layout& layout,
         fp.bytes = new_b - fp.offset;
       }
     }
-    effective->resident_spans = probed_resident_spans->data();
+    layout.resident_spans = spans.data();
   }
-  return true;
 }
 
 // The CPU threads the model's staging copies take beside the GPU's DMA: its DDR envelope's, once plan_facts measured it
@@ -1120,11 +1124,17 @@ static void stage_beside_dma(flyx_bmodel* m) {
   m->paged->transfer_engine().set_stripes_beside_dma(size_t(threads_beside_gpu_reads(m->ddr)));
 }
 
-static int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout) {
-  if (!m) return fail("reserve_resources: null model");
-  if (!layout) return fail("reserve_resources: null layout");
+// reserve_resources and place_weights: `take` binds a layout from the core as the backend measures it, once `ready` (0, or
+// the call's error) has run.  The model's weight streams drain first where a plan of another phase than the call's is
+// bound.
+template <class Ready, class Take>
+static int take_layout(flyx_bmodel* m, const flyx_res_layout* given, const char* op, uint32_t phase, Ready&& ready,
+                       Take&& take) {
+  const std::string at = std::string(op) + ": ";
+  if (!m) return fail(at + "null model");
+  if (!given) return fail(at + "null layout");
   if (device_lost()) return fail_device_lost();
-  if (!vmm_supported()) return fail("reserve_resources: CUDA VMM is not supported on this device");
+  if (!vmm_supported()) return fail(at + "CUDA VMM is not supported on this device");
   // Both locks are held through the handler: launch, prefill, rewind and checkpoint read the plan it clears under
   // residency_mu shared, and every other user of the direct K/V holds it gives back takes prefill_mu.
   std::unique_lock<std::shared_mutex> residency(m->residency_mu);
@@ -1134,55 +1144,35 @@ static int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout) {
   m->layout_gen.fetch_add(1, std::memory_order_relaxed);
   try {
     paged::ensure_runtime(m);
-    if (paged::has_paged_weights(m) && m->paged->has_plan() && m->paged->plan_phase() != 3u) {
+    if (paged::has_paged_weights(m) && m->paged->has_plan() && m->paged->plan_phase() != phase)
       drain_model_weight_streams(m);
-    }
-    const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
-    std::vector<flyx_res_object> probed_objects;
-    std::vector<flyx_res_piece> probed_resident_spans;
-    std::vector<flyx_res_slot> probed_resident_slots;
-    flyx_res_layout effective{};
-    probe_layout_objects(m, *layout, &probed_objects, &probed_resident_spans, &probed_resident_slots, &effective);
-    m->paged->reserve(effective);
-    const uintptr_t arena_va_after = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
-    if (arena_va_before != 0 && arena_va_after != arena_va_before) {
-      throw std::logic_error("reserve_resources: fixed DevicePool VA unexpectedly relocated");
-    }
-    if (layout->out_object_bytes && !probed_objects.empty()) {
-      for (uint32_t i = 0; i < layout->n_objects; ++i) layout->out_object_bytes[i] = probed_objects[i].bytes;
-    }
-    if (layout->out_active_classes_mask) *layout->out_active_classes_mask = m->paged->active_classes_mask();
+    if (const int rc = ready()) return rc;
+    const void* arena = m->paged->objects().stream_arena_ptr();
+    const MeasuredLayout measured(m, *given);
+    take(measured.layout);
+    if (arena && m->paged->objects().stream_arena_ptr() != arena)
+      throw std::logic_error(at + "fixed DevicePool VA unexpectedly relocated");
+    if (given->out_object_bytes)
+      for (size_t i = 0; i < measured.objects.size(); ++i) given->out_object_bytes[i] = measured.objects[i].bytes;
+    if (given->out_active_classes_mask) *given->out_active_classes_mask = m->paged->active_classes_mask();
     return 0;
   } catch (const std::exception& e) {
-    if (m && m->paged && !paged::has_paged_weights(m)) {
+    if (m->paged && !paged::has_paged_weights(m)) {
       m->paged->clear();
       paged::on_paged_plan_cleared(m);
     }
-    return fail_exception(e, "reserve_resources: ");
+    return fail_exception(e, at);
   }
 }
 
+static int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout) {
+  return take_layout(m, layout, "reserve_resources", 3u, [] { return 0; },
+                     [&](const flyx_res_layout& measured) { m->paged->reserve(measured); });
+}
+
 static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
-  if (!m) return fail("place_weights: null model");
-  if (!layout) return fail("place_weights: null layout");
-  if (device_lost()) return fail_device_lost();
-  if (!vmm_supported()) return fail("place_weights: CUDA VMM is not supported on this device");
-  // Both locks are held through the handler, as in reserve_resources.
-  std::unique_lock<std::shared_mutex> residency(m->residency_mu);
-  std::lock_guard lock(m->prefill_mu);
-  m->layout_gen.fetch_add(1, std::memory_order_relaxed);  // as in reserve_resources
-  try {
-    // ABI 114: core's reader for deferred expert packing, scoped strictly to this call.
-    struct PackReads {
-      flyx_bmodel* m;
-      ~PackReads() { m->file_reads = nullptr; }
-    } pack_reads{m};
-    m->file_reads = layout->file_reads;
-    paged::ensure_runtime(m);
+  const auto ready = [&] {
     stage_beside_dma(m);
-    if (paged::has_paged_weights(m) && m->paged->has_plan() && m->paged->plan_phase() != 2u) {
-      drain_model_weight_streams(m);
-    }
     try {
       paged::prepare_cpu_cold_experts(m, layout->objects, layout->n_objects, layout->cold_splits,
                                       layout->n_cold_splits, "place_weights");
@@ -1190,33 +1180,21 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
       return fail_exception(e, "place_weights: ");
     }
     if (auto* pool = m->cpu_workers()) pool->quiesce();
-    const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
-    std::vector<flyx_res_object> probed_objects;
-    std::vector<flyx_res_piece> probed_resident_spans;
-    std::vector<flyx_res_slot> probed_resident_slots;
-    flyx_res_layout effective{};
-    probe_layout_objects(m, *layout, &probed_objects, &probed_resident_spans, &probed_resident_slots, &effective);
-    m->paged->place(effective);
-    const uintptr_t arena_va_after = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
-    if (arena_va_before != 0 && arena_va_after != arena_va_before) {
-      throw std::logic_error("place_weights: fixed DevicePool VA unexpectedly relocated");
-    }
+    return 0;
+  };
+  return take_layout(m, layout, "place_weights", 2u, ready, [&](const flyx_res_layout& measured) {
+    // ABI 114: core's reader for deferred expert packing, scoped strictly to this call.
+    struct PackReads {
+      flyx_bmodel* m;
+      ~PackReads() { m->file_reads = nullptr; }
+    } pack_reads{m};
+    m->file_reads = layout->file_reads;
+    m->paged->place(measured);
     paged::bind_active_class_objects(m, nullptr);
-    m->paged->fill_live_host_tier(effective.objects, effective.n_objects, effective.out_object_host_tier);
+    m->paged->fill_live_host_tier(measured.objects, measured.n_objects, measured.out_object_host_tier);
     paged::report_dense_parts(m, layout->objects, layout->n_objects, layout->out_object_cpu_mlp_bytes,
                               layout->out_object_lead_bytes);
-    if (layout->out_object_bytes && !probed_objects.empty()) {
-      for (uint32_t i = 0; i < layout->n_objects; ++i) layout->out_object_bytes[i] = probed_objects[i].bytes;
-    }
-    if (layout->out_active_classes_mask) *layout->out_active_classes_mask = m->paged->active_classes_mask();
-    return 0;
-  } catch (const std::exception& e) {
-    if (m && m->paged && !paged::has_paged_weights(m)) {
-      m->paged->clear();
-      paged::on_paged_plan_cleared(m);
-    }
-    return fail_exception(e, "place_weights: ");
-  }
+  });
 }
 
 static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool is_decode) {

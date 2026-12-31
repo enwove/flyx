@@ -176,8 +176,6 @@ struct KernelOptions {
                               // bits; 2 (the default), NVFP4 inputs (kMoeA4Terms FP4 terms) on the block-scaled FP4
                               // tensor cores where they run (moe_w4a4_supported: sm_120a), another arithmetic contract
                               // (numerics.md), else as 1
-  bool moe_a4_half = false;   // ... 2 also where an expert's K ends inside a 128-value stage (K % 128 == 64), else bf16
-                              // inputs there: on at load for gateless experts alone (resolve_nvfp4_decode)
   int moe_nvfp4_tile = 64;    // ... moe_nvfp4 1 (and 2 where its FP4 inputs do not run) on bf16 rows: tasks of this
                               // many rows an expert, 64 (k_moe_nvfp4_mma_wide) or 16 (k_moe_nvfp4_mma).  Same bits
   bool moe_gu_units2 = false; // the 8-bit rounds' NVFP4 gate|up of 2 to 16 rows (nvfp4_q8_gu_q8out): two units a

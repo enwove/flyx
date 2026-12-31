@@ -306,7 +306,7 @@ struct BackendOptions {
   bool hc_wide16 = true;
   bool moe_act16 = true;
   int moe_a4_gu_terms = 1;
-  int moe_a4_dn_terms = 1;
+  int moe_a4_dn_terms = 2;
   // How a thread waits for the device (runner.cpp; on WSL2 every CUDA wait spins a core, so the default polls).  On
   // Windows a sleep ends on a high-resolution timer, about 0.5 ms after it is asked to, so a round's result that the
   // last waits say comes within 1.5 ms (kSpinBelowUs) is spun for (auto).

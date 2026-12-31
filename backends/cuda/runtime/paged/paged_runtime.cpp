@@ -554,9 +554,6 @@ void PagedRuntime::place_first_pack_in_pool(const std::vector<std::pair<int, siz
   }
   const size_t gran = dev_pool_.granule();
   const size_t target = vmm::round_up(end, gran);
-  if (table_.stream_arena_mapped_bytes() == 0) {
-    table_.reserve_stream_arena_va(target + load_arena_bytes_);
-  }
   table_.ensure_stream_arena(target, &load_vmm_stats_);
   note_backing_change();
   std::vector<int> bound;

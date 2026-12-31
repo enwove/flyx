@@ -518,7 +518,6 @@ void nvfp4_case(int E, int top_k, int H, int I) {
   KernelOptions mma_opts = opts(TL), a4_opts = opts(TL);
   mma_opts.moe_nvfp4 = 1;
   a4_opts.moe_nvfp4 = 2;
-  a4_opts.moe_a4_half = true;
   auto f32 = [](double v) { return double(float(v)); };
   enum class Mode { tensor_cores, fp4_inputs };
   for (Mode mode : {Mode::tensor_cores, Mode::fp4_inputs}) {

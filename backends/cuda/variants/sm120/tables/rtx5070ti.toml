@@ -1479,7 +1479,10 @@ moe_gate_up = [
 #   * IQ2_XXS: 4x1 everywhere (-13.5% to -28.1% Qwen4, -2.8% to -24.5% Inkling).
 #   * IQ2_XS: 4x2 at 1 row (-6.8% Qwen4, -1.9% Inkling), 4x1 from 2 rows (-22.4% to -29.4% Qwen4, -17.3% to -24.7% Inkling).
 #   * IQ2_S: 4x2 everywhere (-12.3% to -16.7% Qwen4, -0.8% to -19.2% Inkling).
-#   * IQ4_NL keeps original (1x1/2x1 only gain 1.2..3.4% on Nemotron while regressing Qwen4 by +15..42%); Q8_0/NVFP4 keep original.
+#   * IQ4_NL keeps original (1x1/2x1 only gain 1.2..3.4% on Nemotron while regressing Qwen4 by +15..42%); Q8_0 keeps original.
+#   * NVFP4 (2026-12-31): 4x2 from 2 rows where 512 < K <= 1152: -12.0% / -16.8% / -20.2% / -22.6% at 2 / 4 / 8 / 16
+#     rows on Gemma 4 26B-A4B (E 128, top 8, H 2816, I 704), -1.6% / -7.8% / -14.3% / -15.3% on Inkling; within 3% of
+#     original on Nemotron (K 1856), which keeps it, as K <= 512 keeps half=2 and 1 row the original.
 moe_down = [
   { types = ["Q4_K"], rows = [1, 1], k_max = 512, half = 1 },
   { types = ["Q4_K"], rows = [2, 4], k_max = 512, half = 2 },
@@ -1506,5 +1509,8 @@ moe_down = [
   { types = ["IQ2_S"], rows = [1, 1], k_max = 512, half = 2 },
   { types = ["IQ2_S"], rows = [2, 16], k_max = 512, half = 4 },
   { types = ["IQ2_S"], columns = 4, units = 2 },
+  { types = ["NVFP4"], rows = [2, 16], k_max = 512, half = 2 },
+  { types = ["NVFP4"], rows = [2, 16], k_max = 1152, columns = 4, units = 2 },
+  { types = ["NVFP4"], columns = 0, units = 0 },
   { columns = 0, units = 0 },
 ]
