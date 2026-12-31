@@ -164,6 +164,32 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
   return true;
 }
 
+bool Generation::settle_next_home() {
+  std::lock_guard<std::recursive_mutex> lock(e_->resource_plan_mu());
+  if (pending_rebalance_transfer_ms_) {
+    // Refit on all completed routes only after the policy has paid for itself out of sample.
+    if (previous_routes_.generation_epoch == e_->generation_epoch() &&
+        previous_routes_.layout_epoch == e_->plan_allocator().epoch())
+      (void)e_->ingest_router_hits(/*is_decode=*/true, /*mid_decode=*/true);
+    else
+      pending_rebalance_transfer_ms_.reset();
+  }
+  previous_routes_ = {};
+  return require_decode_home();
+}
+
+void Generation::check_home() {
+  const int64_t live_pos = std::max<int64_t>(int64_t(s_->state_pos()), int64_t(s_->tokens().size()));
+  if (unified_decode_replan_at_ > 0 && live_pos >= unified_decode_replan_at_) {
+    unified_replan_due_ = true;
+  } else if (e_->follow_device_memory()) {
+    memory_moved_ = unified_replan_due_ = true;
+  } else if (!batched_ && !unified_replan_due_ && emitted_ >= unified_next_heat_check_tok_) {
+    unified_next_heat_check_tok_ = emitted_ + std::clamp((emitted_ * 2) / 5, 64, 256);
+    unified_check_mid_decode_heat_rebalance();
+  }
+}
+
 void Generation::unified_check_mid_decode_heat_rebalance() {
   if (!unified_active_ || !launching_ || batched_ || unified_replan_due_) return;
   const int64_t remaining_tok = (max_new_ > 0) ? std::max<int64_t>(0, max_new_ - int64_t(emitted_)) : 0;

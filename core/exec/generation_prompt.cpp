@@ -4,7 +4,6 @@
 #include "core/exec/generation.h"
 
 #include <algorithm>
-#include <cassert>
 #include <cstdio>
 #include <mutex>
 #include <utility>
@@ -251,41 +250,7 @@ bool Generation::finish_prefill() {
   if (!settle_after_prompt()) return false;
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   checkpoint_prompt_end();
-  decoding_ms_ = os::now_ms();
-  decode_alone_ = e_->generations() == 1 && !memory_moved_;
-  decode_generation_epoch_ = e_->generation_epoch();
-  decode_prices_epoch_ = e_->round_prices_epoch();
-
-  // Rounds.  Which one to launch, and how many may be in flight, is the
-  // session's RoundChooser's to say (core/speculation/chooser.h).
-  RoundChooser& rounds = s_->rounds();
-  // Bit-exact output hides a chooser running on stand-in costs (all widths 1.0 ms: every round the widest), so fail
-  // loudly in debug builds where the load did not time the rounds it may choose (Engine::time_load_rounds).
-  assert(e_->round_costs_timed() && "speculation chooser entered with untimed round costs");
-  if (!rounds.configured()) {
-    // Each drafter's trained chain, where its runs start (RoundChooser: a round that kept nearly all of it widens).
-    std::vector<int> trained_chains(size_t(std::max(e_->model().drafters(), 0)));
-    for (size_t d = 0; d < trained_chains.size(); ++d) trained_chains[d] = e_->model().block_drafts(int(d));
-    rounds.configure(&e_->widths(), &e_->round_drafters(), &e_->round_ms(), &e_->lookup_widths(), &e_->round_trunks(),
-                     &e_->lookup_ms(), &e_->adaptive_checkpoints(), e_->round_tokens(), e_->round_costs(),
-                     e_->lookup_costs(), &trained_chains);
-  }
-  // The reference for grammar tests masks every round's first token, one round at a time.
-  every_ = req_.grammar && req_.grammar_reference;
-  const std::vector<size_t>& cycle = e_->options().cycle;
-  if (!cycle.empty()) rounds.cycle(cycle);  // a measurement's rounds, from the reply's first on
-  // Wide lookup rounds only without penalties, relaxed acceptance or a grammar: their head chooses plain rows.
-  const bool wide = !req_.grammar && g_.presence_penalty == 0.f && g_.frequency_penalty == 0.f &&
-                    g_.accept_min_p <= 0.f && g_.accept_typical <= 0.f;
-  const bool adaptive = e_->options().adaptive && !every_ && g_.accept_min_p <= 0.f && g_.accept_typical <= 0.f;
-  rounds.begin(e_->options().lookup && !every_ && cycle.empty(), wide, adaptive);
-  sync_device_stops();
-  in_flight_ = 0;
-  read_ms_ = 0;
-  trace_read_ms_ = 0;
-  launching_ = more;
-  if (s_->disk_cache()) next_disk_stage_ = (int64_t(n_) / kAnchorTokens + 1) * kAnchorTokens;
-  phase_ = Phase::kRounds;
+  begin_rounds(more);
   return true;
 }
 

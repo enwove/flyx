@@ -283,11 +283,7 @@ class Generation {
   bool round_candidates(std::vector<RoundCandidate>* out);
   void commit_round(const RoundChoice& choice, NextRound* out, int room);
   void launched(const NextRound& r) {
-    launch_ms_[in_flight_] = kUntimed;  // batched: the time between reads is the batch's
-    launch_at_[in_flight_] = 0;
-    launch_idle_[in_flight_] = false;
-    launch_epoch_[in_flight_] = 0;
-    launched_[in_flight_++] = r.round;
+    launched_[in_flight_++] = {r.round, kUntimed, 0, false, 0};  // the time between reads is the batch's
     result_.adaptive_rounds += r.g.stop_policy != nullptr;  // prepare_round gives one with the adaptive plan only
   }
   void launch_failed(const std::string& why, bool oom = false) { fail("launch: " + why, true, oom); }
@@ -334,7 +330,40 @@ class Generation {
   // request's, by position, in held_rows_ and held_embeds_.  false (failed) where one does not encode as the session
   // holds it.
   bool encode_held(int from);
+  // The rounds' phase starts, the prompt's token delivered; more: the reply goes on past it.
+  void begin_rounds(bool more);
   bool round(bool wait, bool* busy);
+  // A round in flight: when it was launched (os::now_ms; kUntimed: never timed, the device not this generation's
+  // alone), the context it was launched at, whether none was in flight then, and Engine::generation_epoch() there.
+  static constexpr double kUntimed = 1e300;
+  struct LaunchedRound {
+    RoundChoice round;
+    double ms = kUntimed;
+    int at = 0;
+    bool idle = false;
+    uint64_t epoch = 0;
+  };
+  // A round read, and what the clock says of it.
+  struct ReadRound {
+    flyx_round_result r{};
+    flyx_token_logprob logprobs[FLYX_MAX_WIDE_ROWS]{};
+    LaunchedRound was;
+    long ran = -1;           // the round plan whose work it did (ran_as), a lookup round's its width's index
+    double took_ms = 0.0;    // 0: the clock tells none.  The fixed rounds' costs learn it, and the chooser holds a
+                             // drafter's adaptive rounds to plain decoding by it (RoundChooser::result)
+    double interval_ms = 0;  // since the round read before it
+  };
+  // round()'s steps.  Before a launch, with none in flight: the reply's state staged for the disk, and the decode home
+  // moved where one is due.
+  void stage_reply();
+  bool settle_next_home();
+  // The oldest round read: its cost learned, the reply's counts, the chooser told, and whether the next round needs
+  // another decode home.
+  bool read_round(ReadRound* out);
+  bool learn_cost(const ReadRound& read);
+  void count_round(const ReadRound& read);
+  void tell_chooser(const ReadRound& read, bool costs_learned);
+  void check_home();
   long ran_as(const RoundChoice& was, const flyx_round_result& r) const;
   bool finish_up();
   // The request is over with an error; reset: the device state is unknown; oom: backend memory exhaustion.
@@ -452,15 +481,8 @@ class Generation {
   bool stage_due_ = false;         // drain outstanding rounds before reading their state
   bool batched_ = false;           // the scheduler launches its rounds (round_candidates, commit_round)
   int in_flight_ = 0;
-  RoundChoice launched_[FLYX_MAX_IN_FLIGHT];  // the rounds in flight, oldest first
-  // ... when each was launched (os::now_ms; kUntimed: never timed, the device not this generation's alone), the
-  // context it was launched at and whether none was in flight then; when the last round was read (0: none since the
-  // rounds began or the device was last shared); alone: set_alone().
-  static constexpr double kUntimed = 1e300;
-  double launch_ms_[FLYX_MAX_IN_FLIGHT] = {};
-  int launch_at_[FLYX_MAX_IN_FLIGHT] = {};
-  bool launch_idle_[FLYX_MAX_IN_FLIGHT] = {};
-  uint64_t launch_epoch_[FLYX_MAX_IN_FLIGHT] = {};  // Engine::generation_epoch() at its launch
+  LaunchedRound launched_[FLYX_MAX_IN_FLIGHT];  // the rounds in flight, oldest first
+  // When the last round was read (0: none since the rounds began or the device was last shared); alone: set_alone().
   double read_ms_ = 0;
   double trace_read_ms_ = 0;  // last read timestamp for on_round_detail interval_ms (not cleared when untiming)
   bool alone_ = true;
