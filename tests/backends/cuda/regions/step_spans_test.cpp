@@ -1061,7 +1061,7 @@ void nemochonk_shaped_layers() {
     for (size_t i = 0; i < q.p.nodes.size(); ++i) check(plan.span_of[i] >= 0, "nemochonk: every node in a step");
   }
 
-  // Layer-major (plan.cpp forward_layer_major; it refuses NemoChonk's MTP, so no context): each span over the
+  // Layer-major (pass.cpp LayerMajorRun; it refuses NemoChonk's MTP, so no context): each span over the
   // sub-passes in turn.  The head's span holds the head's READ and the last row's head alone, so both run on the last
   // sub-pass alone (span_skips_collapse_before_last, as tree_steps.cpp's head step of the last slice).
   {
