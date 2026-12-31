@@ -21,7 +21,7 @@ namespace {
 void upload_expert_bases_async(ExpertLayer& el, const std::vector<const uint8_t*>& bases, cudaStream_t stream) {
   const int n_groups = int(el.groups.size());
   if (n_groups <= 0 || !el.dev_bases) return;
-  write_paged_ptr_table(el.dev_bases, bases.data(), n_groups, stream);
+  write_paged_ptr_table(el.dev_bases.get(), bases.data(), n_groups, stream);
 }
 
 void apply_expert_bases(flyx_bmodel* m, ExpertLayer& el, const std::vector<const uint8_t*>& bases,
@@ -33,7 +33,7 @@ void apply_expert_bases(flyx_bmodel* m, ExpertLayer& el, const std::vector<const
       const auto& ge = el.groups[size_t(gi)];
       auto& pg = moe.paged_groups[size_t(gi)];
       uint8_t* base = const_cast<uint8_t*>(bases[size_t(gi)]);
-      bind_paged_group_mats(pg, ge.layout, base, ge.count);
+      ge.layout.bind(pg, base, ge.count);
     }
     bind_paged_layer_mats(moe, el.n_experts);
   }
@@ -223,28 +223,23 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
       ge.count = ed.group_counts[size_t(gi)];
       ge.packed_bytes = ed.group_packed_bytes[size_t(gi)];
       ge.slab_bytes = ge.packed_bytes;
-      ge.layout.gu_template.q = reinterpret_cast<uint8_t*>(1);  // legacy template binds its q plane
-      ge.layout.dn_template.q = reinterpret_cast<uint8_t*>(1);
-      ge.layout.gu_data_off = 0;
-      ge.layout.dn_data_off = ge.packed_bytes / 2;
-      if (ed.separate_up) {
-        ge.layout.separate = true;
-        ge.layout.up_template.q = reinterpret_cast<uint8_t*>(1);
-        ge.layout.up_data_off = ge.packed_bytes / 4;
-      }
+      ge.layout.gate_up.format.planes.q = ge.layout.down.format.planes.q = true;
+      ge.layout.down.at.data_off = ge.packed_bytes / 2;
+      ge.layout.separate = ge.layout.up.format.planes.q = ed.separate_up;
+      if (ed.separate_up) ge.layout.up.at.data_off = ge.packed_bytes / 4;
       total_e += ge.count;
     }
     el.n_experts = total_e;
     el.group_experts = n_groups > 0 ? el.groups[0].count : 0;
 
-    CK(cuda_alloc_device(&el.dev_bases, size_t(n_groups) * sizeof(const uint8_t*)));
+    el.dev_bases = device_table<const uint8_t*>(size_t(n_groups));
     el.baseline_bases.resize(size_t(n_groups), nullptr);
     for (int gi = 0; gi < n_groups; ++gi) {
       el.baseline_bases[size_t(gi)] = tbl.get(el.groups[size_t(gi)].tid).fixed_device_ptr();
     }
     if (ed.moe_block_index >= 0) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(ed.moe_block_index)]);
-      moe.paged_group_bases_dev = el.dev_bases;
+      moe.paged_group_bases_dev = el.dev_bases.get();
       moe.paged_groups.resize(size_t(n_groups));
       for (int gi = 0; gi < n_groups; ++gi) {
         moe.paged_groups[size_t(gi)].first_expert = el.groups[size_t(gi)].first_expert;

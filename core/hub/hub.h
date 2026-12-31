@@ -15,6 +15,8 @@
 #include <string_view>
 #include <vector>
 
+#include "core/os/fs_ops.h"
+
 namespace flyx::hub {
 
 struct Name {
@@ -243,29 +245,24 @@ struct Cached {
   std::vector<std::string> architectures;  // its config.json's, when it has one
   std::vector<std::string> aliased;        // as Repo::aliased, read back from the cache
 };
-// Injectable filesystem operations for deterministic tests verifying cache policy, link handling, and identity errors.
-struct CacheFs {
-  std::function<bool(const std::filesystem::path&, std::error_code&)> is_symlink;
-  std::function<bool(const std::filesystem::path&, std::error_code&)> is_directory;
-  std::function<bool(const std::filesystem::path&, std::error_code&)> is_regular_file;
-  std::function<uint64_t(const std::filesystem::path&, std::error_code&)> file_size;
-  std::function<std::filesystem::file_time_type(const std::filesystem::path&, std::error_code&)> last_write_time;
-  std::function<void(const std::filesystem::path&, const std::function<bool(const std::filesystem::path&)>&,
-                     std::error_code&)>
-      for_each_dir_entry;
-  std::function<std::string(const std::filesystem::path&)> read_text;
-  std::function<std::filesystem::path(const std::filesystem::path&, std::error_code&)> weakly_canonical;
-  std::function<bool(const std::filesystem::path&, const std::filesystem::path&, std::error_code&)> equivalent;
-  std::string root_override;  // optional cache directory override for deterministic tests
+// A small file's text without the white space it ends in ("": no such file, or one larger than any config).
+std::string read_small_text(const std::filesystem::path& p);
+// The file system the cache is read through.
+struct CacheFs : os::FsOps {
+  std::function<bool(const path&, const path&, error&)> equivalent = [](const path& a, const path& b, error& ec) {
+    return std::filesystem::equivalent(a, b, ec);
+  };
+  std::function<std::string(const path&)> read_text = read_small_text;
+  std::string root;  // the cache's directory ("": cache_dir())
 };
-std::vector<Cached> cached(const PathAllowFn& allow_path = {}, const CacheFs* fs_ops = nullptr);
+std::vector<Cached> cached(const PathAllowFn& allow_path = {}, const CacheFs& ops = {});
 
 // Deletes files of a snapshot (paths in the repository): the snapshot's entries, and the blobs behind them that no
 // other entry of the repository's snapshots still refers to, by a link, a hard link or as the blob a copy was made
 // of.  Nothing outside the repository's directory in the cache is touched.  *freed: the bytes given back.
 bool remove_cached(const std::string& repo, const std::string& commit, const std::vector<std::string>& paths,
                    uint64_t* freed, std::string* err, const PathAllowFn& allow_path = {},
-                   const CacheFs* fs_ops = nullptr);
+                   const CacheFs& ops = {});
 
 struct ResolvedSetting {
   std::string value, source;

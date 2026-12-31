@@ -27,8 +27,7 @@
 namespace flyx::cuda::paged {
 
 // The compute step and the write-backs a background restore into a released slot follows (phase_copies.cpp); a decode
-// round's points the decode dense ring's layer copies follow (decode_dense_ring.cpp: a slot's last reader, the round's
-// end).
+// round's points the decode dense ring's copies follow, and the copies themselves (decode_dense_ring.cpp).
 enum class PassMark : uint8_t { kCompute = 0, kWriteBack = 1, kDecodeRing = 2 };
 
 class CudaTransferBackend final : public TransferBackend, public BackgroundDevice {
@@ -78,6 +77,7 @@ class CudaTransferBackend final : public TransferBackend, public BackgroundDevic
 
   void bg_thread_start() override;
   void bg_wait(const std::vector<void*>& events) override;
+  void bg_mark(void* event) override;
   void bg_chunk_start(int slot) override;
   void bg_copy(uint8_t* dst, const uint8_t* src, size_t bytes) override;
   void bg_chunk_end(int slot) override;

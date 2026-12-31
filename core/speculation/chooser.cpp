@@ -35,9 +35,7 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   priced_.drafters = drafters;
   priced_.trunks = trunks;
   priced_.owner = this;
-  priced_.scale.assign(size_t(n_drafters), 1.0);
-  ratio_sum_.assign(size_t(n_drafters), 0.0);
-  ratio_n_.assign(size_t(n_drafters), 0.0);
+  priced_.scale.assign(size_t(n_drafters), TimeRatio(SpecController::kPrior, SpecController::kAcceptKeep));
   spec_.reset(widths, drafters, cost_ms, trunks, shared, &priced_);
   narrowest_.assign(size_t(n_drafters), -1);
   unread_.assign(size_t(n_drafters), {});
@@ -142,6 +140,10 @@ const flyx_stop_policy* RoundChooser::stop_policy_at(RoundChoice& round, int con
 void RoundChooser::layout_changed() {
   copy_ms_ = 0;
   for (auto& st : stoppers_) st.clear_cost_observations();
+}
+
+void RoundChooser::forget_ratios() {
+  for (TimeRatio& r : priced_.scale) r.reset();
 }
 
 double RoundChooser::kept(int copied) const {
@@ -270,7 +272,7 @@ double RoundChooser::Priced::unscaled(size_t round, int context) const {
 double RoundChooser::Priced::cost(size_t round, int context) const {
   const int d = (*drafters)[round];
   const bool chain = !shared && d >= 0 && !(trunks && (*trunks)[round] != 0);
-  return unscaled(round, context) * (chain && size_t(d) < scale.size() ? scale[size_t(d)] : 1.0);
+  return unscaled(round, context) * (chain && size_t(d) < scale.size() ? scale[size_t(d)].value() : 1.0);
 }
 
 bool RoundChooser::Priced::learned(size_t round) const {
@@ -578,14 +580,9 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
       if (!none_verified && round.adaptive && ms > 0 && !costs_learned && round.drafter >= 0 &&
           size_t(round.drafter) < priced_.scale.size()) {
         // What the clock measured against the price of the plan of the drafts it verified, where it ran (Priced).
-        const size_t d = size_t(round.drafter);
-        const double was = priced_.scale[d], price = priced_.unscaled(obs_index, ran_at);
-        if (price > 0) {
-          const double ratio = std::clamp(ms / price, was / RoundCosts::kClip, was * RoundCosts::kClip);
-          ratio_sum_[d] = SpecController::kAcceptKeep * ratio_sum_[d] + ratio;
-          ratio_n_[d] = SpecController::kAcceptKeep * ratio_n_[d] + 1;
-          priced_.scale[d] = (SpecController::kPrior + ratio_sum_[d]) / (SpecController::kPrior + ratio_n_[d]);
-        }
+        TimeRatio& scale = priced_.scale[size_t(round.drafter)];
+        const double was = scale.value(), price = priced_.unscaled(obs_index, ran_at);
+        if (price > 0) scale.observe(std::clamp(ms / price, was / RoundCosts::kClip, was * RoundCosts::kClip));
       }
       // The stopper's throughput: the round's tokens over what the clock measured, where it tells it; else a fixed
       // round's own plan's cost at the context it ran at (tokens holds its own already; its width may lie past the

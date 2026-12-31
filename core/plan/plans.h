@@ -17,7 +17,7 @@ struct Plans {
   // (flyx_seq_layout::bound_pass_rows), in the sessions' own row buffers (flyx_program::bound); null: none.
   flyx_plan* bound = nullptr;
   // The rounds to choose from: plain decoding, then each drafter's widths, ascending, then the trees its drafter
-  // drafts (draft_tree_widths(), where the backend has them).
+  // drafts (tree_widths(), where the backend has them).
   std::vector<int> widths;           // drafts a round verifies (0 = plain decoding)
   std::vector<int> drafters;         // the drafter that drafts them (-1: none)
   std::vector<bool> drafter_trees;   // the drafter drafts them as a tree (FLYX_DRAFT_TREE)
@@ -60,18 +60,14 @@ inline const std::vector<int>& wide_given_widths() {
   return w;
 }
 
-// The drafts a tree round may verify (its nodes; rows past the tree a caller gives continue the last row's chain).
+// The drafts a tree round verifies (its nodes), whether a caller gives them (rows past the caller's tree continue the
+// last row's chain) or the drafter drafts them (EngineOptions::draft_trees: best first by its calibrated edge
+// probabilities, ops/draft/ref.h best_first_tree; EAGLE-4: its chain of 7 and a beam beside it, the widest only):
+// rounds of 4, 8 and 16 rows, as many as the rounds' kernels are built for, so a tree leaves no row they compute empty.
 // None wider: the given trees of more than FLYX_MAX_ROWS rows (on a backend's wide rows: the cuda option wide) are
 // lowered by those that run them (golden_test, tree_bench), not by every engine.
 inline const std::vector<int>& tree_widths() {
   static const std::vector<int> w = {3, 7, FLYX_MAX_ROWS - 1};
-  return w;
-}
-
-// The drafts of a round whose drafter drafts them as a tree (EngineOptions::draft_trees): best first by the drafter's
-// calibrated edge probabilities (ops/draft/ref.h best_first_tree; EAGLE-4: its chain of 7 and a beam beside it).
-inline const std::vector<int>& draft_tree_widths() {
-  static const std::vector<int> w = {9, 11, FLYX_MAX_ROWS - 1};
   return w;
 }
 

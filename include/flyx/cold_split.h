@@ -75,10 +75,15 @@ FLYX_SPLIT_HD inline int choose_cache(flyx_cold_split p, int rows, int misses, i
                                       const int* job_rows, int limit) {
   if (!cache_rates(p) || rows <= 0) return 0;
   p.gpu_route_ns = 0;
+  const uint32_t panel_route_ns = p.cpu_route_ns;
   int winner = 0, pairs = 0;
   uint64_t best = uint64_t(misses) * p.gpu_read_ns;
   for (int k = 1; k <= limit && k < misses; ++k) {
     pairs += job_rows ? job_rows[k - 1] : 1;
+    // The one-row probe streams an entire expert through both CPU projections. Each job in a
+    // distinct prefix does exactly that work, even when the round has many rows. Only a repeated
+    // expert needs the additional arithmetic bound from the panel probe.
+    p.cpu_route_ns = pairs == k ? 0 : panel_route_ns;
     const int inputs = pairs < rows ? pairs : rows;
     const uint64_t cpu = uint64_t(p.wake_ns) + p.serial_ns + uint64_t(inputs) * p.row_transfer_ns +
                          longer(uint64_t(k) * p.shared_cpu_ns, uint64_t(pairs) * p.cpu_route_ns);

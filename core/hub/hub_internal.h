@@ -35,14 +35,13 @@ std::string format_gb(uint64_t n);
 std::string hf_home();
 std::vector<std::string> auth_headers(const ResolvedSetting& ep);
 std::filesystem::path repo_dir(const std::string& repo);
-std::string read_text(const std::filesystem::path& p);
 bool has_size(const std::filesystem::path& path, uint64_t size);
 // Whether a and b hold the same first `size` bytes (a standalone copy has no link back to its blob).
 bool same_contents(const std::filesystem::path& a, const std::filesystem::path& b, uint64_t size);
 // A revision's snapshot as the cache holds it; false where there is none, or (*why says so) its record of the Hub's
 // paths that are one name on a case-insensitive file system (write_aliased's) cannot be read.
 bool from_cache(const std::string& repo, const std::string& revision, Repo* out, const PathAllowFn& allow_path = {},
-                const CacheFs* fs_ops = nullptr, std::string* why = nullptr);
+                const CacheFs& ops = {}, std::string* why = nullptr);
 void write_ref(const Repo& r);
 // r.aliased (from the Hub's listing) kept beside the repository's snapshots (flyx-aliased/<commit>, written whole or
 // not at all), for from_cache to read back offline; nothing written where the repository is not in the cache, and

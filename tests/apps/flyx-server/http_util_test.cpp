@@ -578,7 +578,9 @@ void test_remote_unc_and_device_paths() {
     if (s_path.find("evil.gguf") != std::string::npos) touched_evil.push_back(std::string(op) + ":" + s_path);
   };
   flyx::hub::CacheFs fake_cache;
-  fake_cache.root_override = cache_root;
+  fake_cache.root = cache_root;
+  // the paths are not on the disk
+  fake_cache.is_symlink = [](const std::filesystem::path&, std::error_code&) { return false; };
   fake_cache.is_directory = [&](const std::filesystem::path& p, std::error_code&) {
     track_evil(p, "is_directory");
     const std::string sp = norm(p);
@@ -613,7 +615,7 @@ void test_remote_unc_and_device_paths() {
     if (norm(p) == repo_dir + "/refs/main") return commit;
     return {};
   };
-  const auto cached = flyx::hub::cached(detached_policy, &fake_cache);
+  const auto cached = flyx::hub::cached(detached_policy, fake_cache);
   check(touched_evil.empty(),
         "hub::cached + remote_path_policy never performs target-following ops on UNC symlink entry");
   check(cached.size() == 1 && cached[0].files.size() == 1 && cached[0].files[0].path == "ok.gguf",

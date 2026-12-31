@@ -283,8 +283,9 @@ void dense_layers_where_they_run() {
   check(st4 > res4 && std::fabs((st16 - st4) - (res16 - res4)) < 0.25 * st4,
         "streamed layers: their copies, whatever the rows (" + ms(st4) + ", " + ms(st16) + " at 4, 16 rows)");
 
-  // Per-segment launch overhead under segmented CUDA graphs scales with offloaded segments (1 per streamed visit,
-  // 2 per CPU-MLP visit) at 2 * gpu_launch_overhead_ms per segment, rather than every step in the model.
+  // A round under segmented CUDA graphs pays 2 * gpu_launch_overhead_ms for each cut of its graph, not for every step
+  // of the model.  Layers 0 to 3 are off the device: streamed, the round is cut where each but the first begins; with
+  // their MLPs on the CPU, where the GPU goes on after each.
   // Use fast link rates and keep 3 * gpu_launch_overhead_ms <= 0.045 (so host_handoff_ms stays at its 0.045 ms floor
   // while step floor_ms >= 0.005 > 1e-4) to isolate step floors + segmented launch_ms cleanly.
   {
@@ -304,16 +305,16 @@ void dense_layers_where_they_run() {
     const double res_d = price_fast(wp_res, loc_res, delta) - price_fast(wp_res, loc_res, 0.0);
 
     const double st_d = price_fast(wp, locs, delta) - price_fast(wp, locs, 0.0);
-    check(std::fabs((st_d - res_d) - 4.0 * 2.0 * delta) < 1e-9,
-          "segmented launch cost: 4 streamed layers add 4 * 2 * delta launch overhead beyond step floors");
+    check(std::fabs((st_d - res_d) - 3.0 * 2.0 * delta) < 1e-9,
+          "segmented launch cost: 4 streamed layers cut the round 3 times (" + ms(st_d - res_d) + ")");
 
     for (int i = 0; i < 4; ++i) {
       wp.keep[size_t(ids[size_t(i)])] = Keep::host_read;
       locs[size_t(ids[size_t(i)])] = ObjectLocation::host_compute;
     }
     const double cpu_d = price_fast(wp, locs, delta) - price_fast(wp, locs, 0.0);
-    check(std::fabs((cpu_d - res_d) - 8.0 * 2.0 * delta) < 1e-9,
-          "segmented launch cost: 4 CPU-MLP layers add 2 * 4 * 2 * delta launch overhead beyond step floors");
+    check(std::fabs((cpu_d - res_d) - 4.0 * 2.0 * delta) < 1e-9,
+          "segmented launch cost: 4 MLPs on the CPU cut the round 4 times (" + ms(cpu_d - res_d) + ")");
 
     // When disable_own_graphs is set (planner lent graph_room.own to weights), launch overhead switches from
     // per-segment to per-step ungraphed launch cost (kLayers * delta) for both offloaded and all-resident layouts.

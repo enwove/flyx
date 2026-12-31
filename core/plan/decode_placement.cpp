@@ -10,6 +10,7 @@
 
 #include "core/plan/manifest_objects.h"
 #include "core/plan/pool_layout.h"
+#include "core/plan/sort_value.h"
 
 namespace flyx::plan {
 
@@ -258,18 +259,22 @@ void price_segments(PlacementIndex& index) {
   out.clear();
   for (size_t i = 0; i < index.weights.size(); ++i) {
     const double save = weight_saving_ms(index.weights[i], index.priced_reads[i], index.priced_rates);
-    if (save > 0.0) out.push_back({save / double(slot(index.weights[i].bytes)), int(i), 0, 0});
+    if (save > 0.0) out.push_back({save / double(index.weights[i].bytes), int(i), 0, 0});
   }
   Buffers buffers;
   for (size_t g = 0; g < index.groups.size(); ++g)
     add_group_segments(index.groups[g], ~int(g), index.priced_rows, index.priced_draft_share, index.priced_rates,
                        buffers, out);
   std::stable_sort(out.begin(), out.end(), [](const Segment& a, const Segment& b) {
-    const bool na = std::isnan(a.density), nb = std::isnan(b.density);
-    if (na != nb) return !na;
-    return !na && a.density > b.density;
+    return sort_value(a.density) > sort_value(b.density);
   });
 }
+
+// The turn a layer leaves the device at among layers whose weights save the same a byte, lowest first: its place on a
+// circle walked in steps of the golden ratio.  Any first few of the turns lie spread over the layers, however many
+// there are, so the copies that bring those layers back run beside the steps of the ones that stayed.  Layers that lay
+// together would wait for one another's copies.
+uint32_t leaving_turn(int layer) { return (uint32_t(layer) + 1u) * 0x9e3779b9u; }
 
 // ---- the fill ----
 
@@ -288,14 +293,14 @@ void fill(const PlacementIndex& index, int without, Fill& f) {
   for (const Segment& s : index.segments) {
     if (s.item >= 0) {
       if (f.weight_held[size_t(s.item)] || s.item == without) continue;
-      const uint64_t bytes = slot(index.weights[size_t(s.item)].bytes);
-      if (bytes > f.left) {
+      const uint64_t bytes = index.weights[size_t(s.item)].bytes;
+      if (slot(bytes) > f.left) {
         f.skipped = true;
         continue;
       }
       f.weight_held[size_t(s.item)] = 1;
       f.taken.push_back(s.item);
-      f.left -= bytes;
+      f.left -= slot(bytes);
       f.saved_ms += s.density * double(bytes);
       continue;
     }
@@ -383,6 +388,14 @@ PlacementIndex index_placement(const ResourceManifest& m, const std::vector<uint
   }
   for (const ResourceObject& o : m.objects)
     if (placed(o) && !routed_expert(o)) weight(o);
+  // The last to leave first.  The head and a drafter's weights leave after every layer's, which can stream beside the
+  // other layers' steps.
+  std::stable_sort(out.weights.begin(), out.weights.end(), [&](const Weight& a, const Weight& b) {
+    const ResourceObject &x = m.objects[size_t(a.id)], &y = m.objects[size_t(b.id)];
+    const bool layer_x = x.owner.kind == OwnerKind::layer, layer_y = y.owner.kind == OwnerKind::layer;
+    if (layer_x != layer_y) return layer_y;
+    return layer_x && leaving_turn(x.owner.index) > leaving_turn(y.owner.index);
+  });
   return out;
 }
 

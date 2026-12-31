@@ -84,8 +84,8 @@ bool ring_changed(PagedWeightsState& st) {
   objs.reserve(ring.objs.size());
   for (size_t idx : ring.objs) objs.emplace_back(idx, st.dense_objs[idx].cpu_split ? uint8_t(1) : uint8_t(0));
   const bool base = moved_on(st.last_decode_ring_base, ring.base);
-  const bool stride = moved_on(st.last_decode_ring_stride, ring.base ? ring.slot_stride() : size_t(0));
-  return moved_on(st.last_decode_ring_objs, std::move(objs)) || base || stride;
+  const bool slots = moved_on(st.last_decode_ring_slots, std::array<size_t, 2>{ring.slot_bytes[0], ring.slot_bytes[1]});
+  return moved_on(st.last_decode_ring_objs, std::move(objs)) || base || slots;
 }
 
 void report(const flyx_bmodel* m, const PagedWeightsState& st) {

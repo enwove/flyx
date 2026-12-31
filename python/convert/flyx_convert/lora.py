@@ -14,42 +14,15 @@ from __future__ import annotations
 import json
 import math
 import os
-import struct
 
 import numpy as np
 
-from .fileformat import NUMPY
+from .safetensors_reader import SafeTensors
 
 LINEARS = ("q", "k", "v", "o", "gate", "up", "down")
-ST_DTYPES = {"BF16": "bf16", "F16": "f16", "F32": "f32", "F64": "f64"}
 
 BLOCK = {"q": "attn", "k": "attn", "v": "attn", "o": "attn", "gate": "mlp", "up": "mlp", "down": "mlp"}
 FILES = ("vlora.safetensors", "vlora.json")
-
-
-class _SafeTensorsFile:
-    """One safetensors file's tensors as raw bytes (no dtype conversion)."""
-
-    def __init__(self, path: str):
-        self.path = path
-        with open(path, "rb") as f:
-            n = struct.unpack("<Q", f.read(8))[0]
-            hdr = json.loads(f.read(n))
-        self.index = {}
-        for name, rec in hdr.items():
-            if name == "__metadata__":
-                continue
-            if rec["dtype"] not in ST_DTYPES:
-                raise ValueError(f"{path}: {name} is {rec['dtype']}, not a float type")
-            self.index[name] = (8 + n + rec["data_offsets"][0], rec["data_offsets"][1] - rec["data_offsets"][0],
-                                ST_DTYPES[rec["dtype"]], rec["shape"])
-
-    def read(self, name: str):
-        off, size, dtype, shape = self.index[name]
-        with open(self.path, "rb") as f:
-            f.seek(off)
-            buf = f.read(size)
-        return np.frombuffer(buf, dtype=NUMPY[dtype]).reshape(shape), dtype
 
 
 def lora_shapes(cfg: dict, rank: int) -> dict:
@@ -89,24 +62,24 @@ def add_lora(w, lora_dir: str, cfg: dict, log=print) -> dict:
     if not math.isfinite(scale) or scale == 0.0:
         raise ValueError(f"{lora_dir}: scale {scale} (a finite number other than 0)")
     need = lora_shapes(cfg, rank)
-    st = _SafeTensorsFile(os.path.join(lora_dir, "vlora.safetensors"))
-    unknown = sorted(set(st.index) - set(need))
-    if unknown:
-        raise ValueError(f"unknown V-LoRA tensors: {unknown[:5]}")
-    missing = sorted(set(need) - set(st.index))
-    if missing:
-        raise ValueError(f"missing V-LoRA tensors: {missing[:10]}")
-    for name, shape in need.items():  # in a fixed order, whatever the file's
-        arr, dt = st.read(name)
-        layer, linear, part = name.split(".")
-        if arr.ndim == 2 and arr.shape[0 if part == "lora_a" else 1] != rank:
-            raise ValueError(f"V-LoRA tensor {name}: rank {arr.shape[0 if part == 'lora_a' else 1]} "
-                             f"({list(arr.shape)}), vlora.json says {rank}")
-        if list(arr.shape) != shape:
-            raise ValueError(f"V-LoRA tensor {name}: shape {list(arr.shape)}, the model needs {shape}")
-        if dt != "bf16":
-            raise ValueError(f"V-LoRA tensor {name} is {dt}, not bf16")
-        w.add_tensor(f"target.{layer}.{BLOCK[linear]}.{linear}.{part}", dt, arr.shape, np.ascontiguousarray(arr))
+    with SafeTensors([os.path.join(lora_dir, "vlora.safetensors")]) as st:
+        unknown = sorted(set(st.index) - set(need))
+        if unknown:
+            raise ValueError(f"unknown V-LoRA tensors: {unknown[:5]}")
+        missing = sorted(set(need) - set(st.index))
+        if missing:
+            raise ValueError(f"missing V-LoRA tensors: {missing[:10]}")
+        for name, shape in need.items():  # in a fixed order, whatever the file's
+            arr, dt = st.read(name)
+            layer, linear, part = name.split(".")
+            if arr.ndim == 2 and arr.shape[0 if part == "lora_a" else 1] != rank:
+                raise ValueError(f"V-LoRA tensor {name}: rank {arr.shape[0 if part == 'lora_a' else 1]} "
+                                 f"({list(arr.shape)}), vlora.json says {rank}")
+            if list(arr.shape) != shape:
+                raise ValueError(f"V-LoRA tensor {name}: shape {list(arr.shape)}, the model needs {shape}")
+            if dt != "bf16":
+                raise ValueError(f"V-LoRA tensor {name} is {dt}, not bf16")
+            w.add_tensor(f"target.{layer}.{BLOCK[linear]}.{linear}.{part}", dt, arr.shape, np.ascontiguousarray(arr))
     out = {"rank": rank, "scale": scale, "layers": cfg["layers"], "source": meta.get("source")}
     src = meta.get("source") or {}
     log(f"lora: the target's own adapters, rank {rank}, scale {scale}, on every linear of {cfg['layers']} layers "

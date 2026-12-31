@@ -174,61 +174,53 @@ class RoundPrice {
         w->moe_hidden > 0 ? 2.0 * std::min(rows, routes) * double(w->moe_hidden) * 2.0 : 4096.0;
   }
 
-  // What the ring copies of each object it carries (a streamed dense layer, or the rest of one whose MLP the CPU runs).
-  std::unordered_map<int, double> ring_copies() const {
-    std::unordered_map<int, double> copy_ms;
-    for (const ResourceObject& o : t_.manifest().objects) {
-      const uint64_t b = decode_ring_carried_bytes(o, d_.walk, t_.problem.req.dense_cpu_fits);
-      if (b == 0) continue;
-      copy_ms[o.id] = std::max(double(b) / rates_.h2d_bytes_per_ms,
-                               d_.pageable(o.id) ? double(b) / rates_.stage_bytes_per_ms : 0.0);
-    }
-    return copy_ms;
-  }
-
-  // Each copy lands before the first step of a run of its object's steps and shows where it outlasts what runs beside
-  // it (dense_ring_round_ms).  The round's graph is cut there and around each MLP on the CPU, a launch a segment,
-  // unless staging pageable experts, or the layout, leaves the round without graphs altogether.
-  void add_dense_ring(std::vector<DenseRingPiece> pieces, double* sum) const {
-    const std::unordered_map<int, double> copy_ms = ring_copies();
-    if (copy_ms.empty() && d_.cpu_dense.empty()) {
+  // The steps that read a layer the ring carries or run its MLP on the CPU, as the ring runs them: each copy shows
+  // where it outlasts what runs beside it (dense_ring_round).  The round's graph is cut where the ring turns and around
+  // each MLP on the CPU, a launch a segment, unless staging pageable experts, or the layout, leaves the round without
+  // graphs altogether.
+  void add_dense_ring(const std::vector<DenseRingPiece>& steps, double* sum) const {
+    const std::unordered_map<int, RingSlots::Parts> carried =
+        decode_ring_parts(t_.manifest(), d_.walk, t_.problem.req.dense_cpu_fits);
+    if (carried.empty() && d_.cpu_dense.empty()) {
       if (t_.variant.disable_own_graphs) *sum += t_.facts.graph_loss_ms;
       return;
     }
-    const auto& steps = t_.manifest().steps;
-    int segments = 0;
-    if (!copy_ms.empty()) {
-      double serial = 0.0;
-      int run = -1;
-      for (size_t s = 0; s < steps.size(); ++s) {
-        serial += pieces[s].serial_ms;
-        for (const auto& u : steps[s].uses) {
-          const auto it = copy_ms.find(u.object);
-          if (it == copy_ms.end()) continue;
-          if (u.object != run) {
-            pieces[s].copy_ms = it->second;
-            ++segments;
-          }
-          run = u.object;
-          break;
-        }
-      }
-      *sum += std::max(0.0, dense_ring_round_ms(pieces) - serial);
-    }
-    int run = -1;
-    for (const auto& step : steps) {
-      int on_cpu = -1;
-      for (const auto& u : step.uses) {
-        if (d_.cpu_dense.count(u.object) == 0) continue;
-        on_cpu = u.object;
+    std::vector<DenseRingPiece> pieces;
+    double serial = 0.0;
+    int held = -1;  // the last layer read, which the ring's slots hold until another takes them
+    for (size_t s = 0; s < steps.size(); ++s) {
+      serial += steps[s].serial_ms;
+      int id = -1;
+      for (const auto& u : t_.manifest().steps[s].uses) {
+        if (carried.count(u.object) == 0 && d_.cpu_dense.count(u.object) == 0) continue;
+        id = u.object;
         break;
       }
-      if (on_cpu >= 0 && on_cpu != run) segments += copy_ms.count(on_cpu) ? 1 : 2;
-      run = on_cpu;
+      if (id < 0) {
+        pieces.push_back(steps[s]);
+        continue;
+      }
+      const auto it = carried.find(id);
+      const RingSlots::Parts parts = it == carried.end() ? RingSlots::Parts{} : it->second;
+      const double b = double(parts.total());
+      const double copy_ms = std::max(b / rates_.h2d_bytes_per_ms,
+                                      d_.pageable(id) ? b / rates_.stage_bytes_per_ms : 0.0);
+      add_ring_layer(&pieces, parts, id == held ? 0.0 : copy_ms, steps[s].serial_ms, cpu_mlp_ms(id),
+                     steps[s].holds_link);
+      held = id;
     }
+    const DenseRingRound round = dense_ring_round(pieces);
+    *sum += std::max(0.0, round.ms - serial);
     *sum += walked_.pageable_stage_bytes > 0 || t_.variant.disable_own_graphs
                 ? t_.facts.graph_loss_ms
-                : double(segments) * t_.facts.graph_segment_ms;
+                : double(round.cuts) * t_.facts.graph_segment_ms;
+  }
+
+  // The CPU's time for the MLP of layer object `id` in one step (0: the GPU runs it).
+  double cpu_mlp_ms(int id) const {
+    const auto it = d_.cpu_dense.find(id);
+    if (it == d_.cpu_dense.end()) return 0.0;
+    return price_dense_paths(it->second, t_.problem.rows, speeds_, rates_).cpu_mlp_ms / std::max(it->second.visits, 1);
   }
 
   void add_kv_fetch(double* sum) const {

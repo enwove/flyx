@@ -174,8 +174,8 @@ void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int l
                               const Launch& L, bool stage = false, bool q8 = false, bool hi_only = false);
 // Candidate walk over k <= kWalkMax candidates a row; writes `width` drafts.  Uses oracle tokens when
 // P->oracle_len > 0.  Each step takes the best score, with G sampling (temperature > 0) of ops::couple_drafts' (the
-// draft's position: P->position + 1 + s).  When prob_out or
-// margin_out is non-null, writes each step's post-selector truncated softmax probability and top-2 score margin
+// draft's position: P->position + 1 + s).  When prob_out or margin_out is non-null, writes each step's draft's share of
+// the softmax of the selector's own scores over the candidates, and by how much it was picked over the next one
 // (for s < FLYX_MAX_ROWS).  pairs (walk_pair_floats(k) floats; null: none; a session's: flyx_seq::walk_table): where
 // rank > 0, k <= kWalkPairMax and width <= FLYX_MAX_ROWS, the scores of every step's candidates after each of the step
 // before's, all steps at once, then the walk over them: the same drafts, probabilities and margins, bit for bit.
@@ -192,16 +192,16 @@ constexpr size_t walk_pair_floats(int k) {
 }
 // The candidates (k <= kWalkMax a position) as a tree of `width` drafts, best first by the selector's scores as calib
 // (a device copy of the launch's flyx_tree_calibration; null: the identity) rates their edges (ops/draft/ref.h
-// best_first_tree; sampling, ops::couple_drafts' scores), candidates at `depths` positions: drafts in chain-first order (the
-// walk's chain as far as the tree reaches down it, selector_walk's), the round's TreeRows, and when not null each
-// draft's own edge probability (prob_out) and a margin of 0 (margin_out).  The oracle tokens as a chain when
+// best_first_tree), candidates at `depths` positions: drafts in chain-first order (the greedy walk's chain, as far as
+// the tree reaches down it), the round's TreeRows, and when not null each draft's own edge probability (prob_out) and a
+// margin of 0 (margin_out).  The oracle tokens as a chain when
 // P->oracle_len > 0.  pairs (walk_pair_floats(k) floats; null: none; a session's: flyx_seq::walk_table): where
 // rank > 0, k <= kWalkPairMax and depths > 0, precomputes every depth's calibrated edges after each candidate of the
 // depth before in parallel, then runs the best-first expansion over them: the same drafts, TreeRows, probabilities
 // and margins, bit for bit.
 void selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, int depths, const int* oracle, int* drafts,
-                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G,
+                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode,
                    const flyx_tree_calibration* calib = nullptr, float* prob_out = nullptr,
                    float* margin_out = nullptr, float* pairs = nullptr);
 // DSpine (kernels/dspine.cu, ops/dspine/ref.h; regions/layers.cpp's dspine_block runs them between its GEMMs).

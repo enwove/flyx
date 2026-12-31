@@ -1332,6 +1332,11 @@ class SimBackground final : public BackgroundDevice {
     std::lock_guard<std::mutex> lock(mu_);
     return started;
   }
+  // The events the lane recorded, each with the bytes it had copied by then.
+  std::vector<std::pair<void*, size_t>> marks() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return marked_;
+  }
   // The lane forgets its two slots when it goes idle (their copies are on the stream): so does the model.
   void lane_idle() {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1343,6 +1348,10 @@ class SimBackground final : public BackgroundDevice {
     std::lock_guard<std::mutex> lock(mu_);
     waited.insert(waited.end(), events.begin(), events.end());
     waits.fetch_add(1);
+  }
+  void bg_mark(void* event) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    marked_.emplace_back(event, bytes.load());
   }
   void bg_chunk_start(int slot) override {
     std::lock_guard<std::mutex> lock(mu_);
@@ -1404,6 +1413,7 @@ class SimBackground final : public BackgroundDevice {
   bool armed_[2] = {false, false};
   size_t open_[2] = {0, 0}, closed_[2] = {0, 0};
   std::map<const uint8_t*, int> names_;
+  std::vector<std::pair<void*, size_t>> marked_;
 };
 
 struct BgJobs {
@@ -1531,6 +1541,26 @@ void background_lane() {
     check(!lane.drain(false, &done) && done.size() == restores.jobs.size() &&
               std::all_of(done.begin(), done.end(), [](const RestoreDone& d) { return d.tid < 200; }),
           "background lane: drain lists the reported restores, none of the unreported copies (wait_idle left them)");
+    // Two in flight: each is waited for by its own id, its event recorded behind its last byte and no later one's.
+    lane.arm();
+    void* const landed[2] = {reinterpret_cast<void*>(uintptr_t(0x61)), reinterpret_cast<void*>(uintptr_t(0x62))};
+    const size_t before = sim.bytes.load();
+    uint64_t ids[2];
+    for (size_t i : {size_t(0), size_t(1)}) {
+      RestoreJob job = ring.jobs[i];
+      job.ticket = {};
+      job.issued = landed[i];
+      ids[i] = lane.submit({job});
+    }
+    for (size_t i : {size_t(0), size_t(1)}) {
+      check(ids[i] != 0 && !lane.wait_issued(ids[i]), "background lane: wait_issued returns once its copy is issued");
+      const auto marks = sim.marks();
+      check(marks.size() > i && marks[i].first == landed[i], "background lane: with its event recorded");
+    }
+    const auto marks = sim.marks();
+    check(marks.size() == 2 && marks[0].second == before + ring.jobs[0].bytes &&
+              marks[1].second == before + ring.jobs[0].bytes + ring.jobs[1].bytes,
+          "background lane: a copy's event follows its bytes and no later copy's");
     sim.fail_next.store(true);
     lane.arm();
     lane.submit({ring.jobs[0]});

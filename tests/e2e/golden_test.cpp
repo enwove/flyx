@@ -2771,7 +2771,7 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   for (size_t i = 0; i < trees->widths().size(); ++i)
     if (trees->round_trees()[i]) turns.push_back(i);
   // EAGLE-4's trees are of 15 drafts (its chain of 7 and branches; narrower ones its chains price better)
-  check(turns.size() == (g_block == "eagle4" ? 1 : plan::draft_tree_widths().size()),
+  check(turns.size() == (g_block == "eagle4" ? 1 : plan::tree_widths().size()),
         who + " drafts trees of every size it has");
   // Each tree's trunk bound (Engine::round_trunks: the most drafts SpecController learns the chain from): EAGLE-4's
   // chain of 7 (its kernel drafts it first), DFlash2's whole tree, whose trunk is its leading chain rows
@@ -2787,7 +2787,7 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   for (size_t i = 0; i < trees->widths().size(); ++i)  // and its chains
     if (!trees->round_trees()[i] && trees->widths()[i] > 0) turns.push_back(i);
   std::string err;
-  int tree_rounds = 0;
+  int tree_rounds = 0, oracle_whole = 0;
   // DFlash2's calibrated trees: rows chain first (the anchor's first-taken child, its first-taken child, ... to a
   // draft with none in the tree, then the rest), each draft's edge probability q in [0, 1] (0: a duplicate or an
   // oracle draft) and no margin. EAGLE-4's trees keep their own layout and report no confidence.
@@ -2811,11 +2811,20 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
     s.rounds().cycle(turns);
     std::vector<flyx_round_result> trace;
     const auto out = gen(s, prompt, N, &trace).tokens;
-    *tree_accepted = tree_rounds = 0;
+    *tree_accepted = tree_rounds = oracle_whole = 0;
+    int from = 0;  // the tokens before round r
     for (size_t r = 1; r < trace.size(); ++r) {
+      from += trace[r - 1].n_tokens;
       const size_t plan = turns[(r - 1) % turns.size()];
       if (!trees->round_trees()[plan]) continue;
       *tree_accepted += trace[r].n_accepted, ++tree_rounds;
+      if (with_oracle) {  // the oracle's drafts from there that are the reference's, as many as the tree holds
+        int right = 0;
+        while (right < trees->widths()[plan] && from + right < N &&
+               (*with_oracle)[prompt.size() + size_t(from + right)] == want[size_t(from + right)])
+          ++right;
+        oracle_whole += trace[r].n_accepted == right || r + 1 == trace.size();  // the token limit cuts the last round
+      }
       check_rows(trace[r], plan);
     }
     if (with_oracle) trees->api()->set_oracle(s.seq(), nullptr, 0);
@@ -2830,17 +2839,15 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
           "  its rows chain first, each draft's edge probability in [0, 1] and no margin (" +
               std::to_string(chain_first) + " and " + std::to_string(rated) + " of " + std::to_string(rounds_seen) +
               " tree rounds)");
-    // greedy rounds teach the greedy calibration (Engine::tree_calibration), sampled ones (below) the sampled
-    check(trees->tree_calibration()->samples(tree_drafter, false) > 0 &&
-              trees->tree_calibration()->samples(tree_drafter, true) == 0,
+    check(trees->tree_calibration()->samples(tree_drafter) > 0,
           "  the greedy rounds teach its calibration (" +
-              std::to_string(trees->tree_calibration()->samples(tree_drafter, false)) + " drafts)");
+              std::to_string(trees->tree_calibration()->samples(tree_drafter)) + " drafts)");
   }
   const bool same_oracle = turn_rounds(&oracle, &oracle_accepted) == want;
   // EAGLE-4's trees of 15 are 10 steps deep: the oracle's path whole (but in the last round, which the token limit
-  // cuts)
+  // cuts); DFlash2's take a chain of the oracle's drafts, each round accepting those before its first wrong one
   const bool long_runs = g_block == "eagle4" ? tree_rounds > 1 && oracle_accepted >= 10 * (tree_rounds - 1)
-                                             : oracle_accepted > N / 2;
+                                             : tree_rounds > 1 && oracle_accepted > 0 && oracle_whole == tree_rounds;
   check(same_oracle && long_runs,
         "  with oracle drafts: long accepted runs (" + std::to_string(oracle_accepted) + " in " +
             std::to_string(tree_rounds) + " tree rounds, " + std::to_string(N) + " tokens)");
@@ -2872,14 +2879,16 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   };
   auto plain = make(model, backend, false);
   const auto a = sampled(plain.get(), false);
+  const int64_t taught = trees->tree_calibration()->samples(tree_drafter);  // (the greedy rounds')
   check(static_cast<int>(a.size()) == N && sampled(trees.get(), true) == a,
         "  sampled (T=0.8): trees taking turns == plain for one seed");
   if (g_block != "eagle4") {
-    // ... and a calibration learned from the sampled rounds' coupled scores steers the next sampled reply's trees,
-    // whose tokens stay plain decoding's
-    check(trees->tree_calibration()->samples(tree_drafter, true) > 0 && sampled(trees.get(), true) == a,
-          "  sampled again with the calibration learned: plain decoding's tokens (" +
-              std::to_string(trees->tree_calibration()->samples(tree_drafter, true)) + " sampled drafts taught it)");
+    // ... and the sampled rounds teach the calibration too, which steers the next sampled reply's trees: its tokens
+    // stay plain decoding's
+    const int64_t more = trees->tree_calibration()->samples(tree_drafter) - taught;
+    check(more > 0 && sampled(trees.get(), true) == a,
+          "  sampled again with the calibration learned: plain decoding's tokens (" + std::to_string(more) +
+              " sampled drafts taught it)");
   }
   if (g_block != "eagle4" || backend != "cuda") return;
   // EAGLE-4's trunk is its chain, sampling and with penalties too (each trunk node's child the chain's draft there:

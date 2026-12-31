@@ -189,27 +189,47 @@ void test_prices_follow_formulas() {
   }
 }
 
-// The decode dense ring's round: with no copy the serial sum, bit for bit; a copy starts with the carried piece before
-// its own (the first with the round), runs beside what follows, and stalls its piece by what it outlasts them.
+// The decode dense ring's round: with no copy the serial sum, bit for bit; a slot's copies follow its reads, the link
+// takes them in turn beside what runs, and a piece stalls by what is left of the copies up to its own.
 void test_ring_round() {
   std::vector<DenseRingPiece> plain;
   for (double v : {0.1, 0.30000000000000004, 1e-17, 2.5, 0.7}) plain.push_back({v});
   double sum = 0.0;
   for (const DenseRingPiece& p : plain) sum += p.serial_ms;
-  check(dense_ring_round_ms(plain) == sum, "no copy: the round is the serial sum, bit for bit");
-  // 1 ms of other work, A (0.5 ms, landed by a 3 ms copy), 2 ms, B (0.25 ms, a 4 ms copy), 1 ms: A's copy runs
-  // beside the first 1 ms and stalls A by 2; B's starts with A and runs beside A and the 2 ms, stalling B by 1.5.
-  const std::vector<DenseRingPiece> two = {{1.0}, {0.5, 3.0}, {2.0}, {0.25, 4.0}, {1.0}};
-  check(near(dense_ring_round_ms(two), 1.0 + 2.0 + 0.5 + 2.0 + 1.5 + 0.25 + 1.0),
-        "a copy runs beside what runs from the start of the carried piece before it");
+  check(dense_ring_round(plain).ms == sum && dense_ring_round(plain).cuts == 0,
+        "no copy: the round is the serial sum, bit for bit, in one launch");
+  // Two layers of a 0.5 ms lead (a 3 ms copy) and a 2 ms rest (4 ms), 1 ms of other work before each.  A's lead lands
+  // 2 ms after the first work, its rest 3.5 ms after the lead ran; B's lead is copied from A's rest on and lands just
+  // as B starts, B's rest from the work between them on, 3.5 ms short.
+  const std::vector<DenseRingPiece> two = {{1.0}, {0.5, 3.0, 0}, {2.0, 4.0, 1}, {1.0}, {0.5, 3.0, 0}, {2.0, 4.0, 1}};
+  const double work = 1.0 + 0.5 + 2.0 + 1.0 + 0.5 + 2.0;
+  check(near(dense_ring_round(two).ms, work + 2.0 + 3.5 + 0.0 + 3.5), "a slot is filled again once its part is read");
+  check(dense_ring_round(two).cuts == 5, "a launch for each part, and one where a slot is free for a later part");
   std::vector<DenseRingPiece> held = two;
-  held[2].holds_link = true;
-  check(near(dense_ring_round_ms(held), 1.0 + 2.0 + 0.5 + 2.0 + 3.5 + 0.25 + 1.0),
+  held[3].holds_link = true;
+  check(near(dense_ring_round(held).ms, work + 2.0 + 3.5 + 1.0 + 3.5),
         "no copy advances beside a piece reading in place over the link");
-  // Two slots: the third copy waits for the second piece to start, however long the first runs.
-  const std::vector<DenseRingPiece> chain = {{5.0, 1.0}, {0.5, 1.0}, {0.5, 4.0}};
-  check(near(dense_ring_round_ms(chain), 1.0 + 5.0 + 0.5 + 3.5 + 0.5),
-        "a copy starts as the carried piece before it does, not earlier");
+  // An MLP on the CPU between two leads: the copy runs beside it, and the launch after it is the next lead's.
+  const std::vector<DenseRingPiece> cpu = {{1.0}, {0.5, 1.0, 0}, {3.0, -1.0, 1, false, true}, {0.5, 2.0, 0}, {1.0}};
+  check(near(dense_ring_round(cpu).ms, 1.0 + 0.5 + 3.0 + 0.5 + 1.0) && dense_ring_round(cpu).cuts == 2,
+        "a copy runs beside an MLP on the CPU, which is no launch");
+}
+
+// A layer's lead and rest take a slot each; layers of one part take the slots in turn, each the room of its largest.
+void test_ring_slots() {
+  const auto is = [](const RingSlots::Parts& p, uint64_t lead, uint64_t rest) {
+    return p.bytes[0] == lead && p.bytes[1] == rest;
+  };
+  RingSlots cut;
+  check(is(cut.take(1000, 300), 300, 700) && is(cut.take(900, 400), 400, 500) && cut.bytes() == 512 + 768,
+        "layers cut in two: a slot for the largest lead, one for the largest rest");
+  RingSlots whole;
+  check(is(whole.take(1000, 0), 1000, 0) && whole.bytes() == 1024, "one layer of one part: the room of that layer");
+  check(is(whole.take(500, 0), 0, 500) && is(whole.take(700, 0), 700, 0) && whole.bytes() == 1024 + 512,
+        "layers of one part take the slots in turn");
+  check(is(whole.take(1000, 300), 300, 700) && is(whole.take(600, 0), 600, 0) && is(whole.take(0, 0), 0, 0) &&
+            is(whole.take(600, 0), 0, 600),
+        "a layer of one part goes where the one before it does not end");
 }
 
 DenseChoice choose_one(const HardwareSpeeds& sp, int R, int n = 8, bool bit_exact = true, bool streaming = true,
@@ -294,14 +314,20 @@ double ring_round_of(const DenseChoice& c, const std::vector<DenseOffloadObject>
                      double tail) {
   const DenseRates r = DenseRates::of(sp);
   std::vector<DenseRingPiece> pieces;
+  RingSlots slots;
   for (size_t i = 0; i < objects.size(); ++i) {
-    const DensePathPrice p = price_dense_paths(objects[i], 1, sp, r);
-    if (c.path[i] == DensePath::streamed) pieces.push_back({p.gpu_ms, p.streamed_copy_ms()});
-    else if (c.path[i] == DensePath::cpu) pieces.push_back({p.cpu_ms, p.rest_dma_ms});
-    else pieces.push_back({p.host_read_ms, -1.0, true});
+    const DenseOffloadObject& o = objects[i];
+    const DensePathPrice p = price_dense_paths(o, 1, sp, r);
+    if (c.path[i] == DensePath::streamed)
+      add_ring_layer(&pieces, slots.take(o.bytes, o.lead_bytes), p.streamed_copy_ms(), p.gpu_ms, 0.0, false);
+    else if (c.path[i] == DensePath::cpu)
+      add_ring_layer(&pieces, slots.take(o.bytes - o.cpu.mlp_bytes, o.lead_bytes), p.rest_dma_ms, p.cpu_ms,
+                     p.cpu_mlp_ms, false);
+    else
+      pieces.push_back({.serial_ms = p.host_read_ms, .holds_link = true});
   }
   pieces.push_back({tail});
-  return dense_ring_round_ms(pieces);
+  return dense_ring_round(pieces).ms;
 }
 
 void test_cpu_rests_ride_the_ring() {
@@ -623,14 +649,15 @@ void test_measured_dense_rate() {
   check(count_path(c, DensePath::streamed) == 8, "a slow in-place read holds the link: every layer streams");
   check(c.round_ms >= link_ms * (1.0 - 1e-9) && c.round_ms < 0.6 * c.host_read_round_ms,
         "the streamed round is the copies' link time, about half the in-place reads'");
-  // The decode layout: unmeasured, an even link reads the overflow layers in place; measured, they stream, and the
+  // The decode layout: unmeasured, an even link reads most overflow layers in place; measured, they stream, and the
   // layout that reads them in place is priced at the same rate (else it would look twice as fast as it runs).
   DenseModel dm;
   DenseRig even(dm, machine(26.0, 26.0, 40.0, 200.0, false));
   even.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
   even.req.state.decode_streamed_weights = true;
   const UnifiedPlan e = even.solve();
-  check(e.ok && census(e).streamed == 0, "unmeasured even link: overflow layers are read in place");
+  const Census ce = census(e);
+  check(e.ok && ce.host_read > 4 * ce.streamed, "unmeasured even link: most overflow layers are read in place");
   HardwareSpeeds measured = machine(26.0, 26.0, 40.0, 200.0, false);
   measured.dense_host_read_bytes_per_ms = 13.0e6;
   DenseRig rig(dm, measured);
@@ -750,8 +777,8 @@ void check_30b_layout(const UnifiedPlan& p, uint64_t device, uint64_t pinned, ui
   if (mlp_bytes > 0)
     for (int l = 0; l < 52; ++l) fits.push_back({l, mlp_bytes, 0.0, 6656, true, true});
   const uint64_t ring = decode_ring_bytes(*p.manifest, p.walk_plan, fits);
-  std::printf("%s: resident %d host_read %d streamed %d cpu %d pageable %d | arena %.0f MiB, ring 2 x %.0f MiB, held "
-              "%.2f GiB (ring %.0f MiB of it), pinned peak %.2f GiB, %.2f ms a round\n",
+  std::printf("%s: resident %d host_read %d streamed %d cpu %d pageable %d | arena %.0f MiB, largest in the ring "
+              "%.0f MiB, held %.2f GiB (ring %.0f MiB of it), pinned peak %.2f GiB, %.2f ms a round\n",
               what.c_str(), c.resident, c.host_read, c.streamed, c.cpu, c.pageable,
               double(p.walk_result.stream_arena_bytes) / double(kMiB), double(largest) / double(kMiB),
               double(p.held_peak_bytes) / double(kGiB), double(ring) / double(kMiB),
@@ -763,11 +790,9 @@ void check_30b_layout(const UnifiedPlan& p, uint64_t device, uint64_t pinned, ui
   check(walk_device_need(p.walk_result) <= device && p.walk_result.held_peak_bytes == p.held_peak_bytes,
         what + ": the walk the engine admits a context with says the same device need");
   if (largest > 0) {
-    // The backend's ring: 2 slots of 256-byte strides of the largest streamed layer or CPU layer's rest, the decode
-    // plan's span of the pool.
-    const uint64_t slots = 2 * ((largest + 255) / 256 * 256);
-    check(ring == slots && p.held_peak_bytes >= ring,
-          what + ": the decode dense ring's two slots of the largest object it carries are in the device peak (" +
+    // The backend's ring, the decode plan's span of the pool: the room of one layer cut in two, of two of one part.
+    check(ring >= largest && ring <= 2 * ((largest + 255) / 256 * 256) && p.held_peak_bytes >= ring,
+          what + ": the decode dense ring's slots are in the device peak (" +
               std::to_string(ring >> 20) + " MiB)");
   } else {
     check(ring == 0, what + ": no streamed layer nor CPU layer, no ring");
@@ -1069,6 +1094,52 @@ void test_short_prompt_arena_in_bound_pool() {
     laid_plans_repack += !keeps_slots(as_laid, *holed);
   }
   check(laid_plans_repack > 0, "a plan made for the pool a fresh layout lays would move slots of the pool as bound");
+}
+
+// A short prompt's stream arena that is a little too large for the room above the decode's pool: the layers next to that
+// room make up what is missing, so no more of them leave than hold it (or than the pass's own workspace needs gone),
+// however much more the arena would take at the pool's bottom, below the head.
+void test_short_prompt_arena_takes_nearest_room() {
+  DenseModel muse = shape30b(260 * kMiB);
+  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+  HardwareSpeeds sp = machine(26.1, 24.8, 72.0, 1760.0, /*bit_exact=*/true);
+  sp.dense_host_read_bytes_per_ms = 14.6e6;
+  for (int step = 0; step < 8; ++step) {
+    DenseRig rig(muse, sp);
+    rig.budgets(9 * kGiB + uint64_t(step) * muse.layer_bytes / 8, 14 * kGiB, 30 * kGiB);
+    rig.req.state.decode_streamed_weights = true;
+    const UnifiedPlan home = rig.solve();
+    check(home.ok, "the decode layout solves: " + home.error);
+    if (!home.ok) return;
+    PlanRequest pf = rig.req;
+    pf.work.rows = 48;
+    pf.work.pos_begin = 0;
+    pf.work.is_decode_round = false;
+    const UnifiedPlan p = UnifiedPlanner().plan(pf);
+    const std::string what = "48-row prompt, " + std::to_string(step) + "/8 of a layer more memory";
+    check(p.ok && p.manifest, what + ": a prefill plan: " + p.error);
+    if (!p.ok || !p.manifest) continue;
+    uint64_t resident_bytes[2] = {0, 0};
+    int layers[2] = {0, 0};
+    for (const bool pass : {false, true}) {
+      const UnifiedPlan& plan = pass ? p : home;
+      for (const auto& o : plan.manifest->objects) {
+        if (plan.walk_plan.keep[size_t(o.id)] != Keep::resident || !is_weight_object_kind(o.kind)) continue;
+        resident_bytes[pass] += o.bytes;
+        layers[pass] += o.kind == ObjectKind::dense_weights;
+      }
+    }
+    const uint64_t need = walk_device_need(p.walk_result), budget = rig.req.state.budgets.device_bytes;
+    const uint64_t arena = p.walk_result.stream_arena_bytes;
+    // What the pass has for its arena and the weights together.
+    const uint64_t room = resident_bytes[1] + arena + (budget - std::min(budget, need));
+    const uint64_t missing = resident_bytes[0] + arena - std::min(resident_bytes[0] + arena, room);
+    const int fewest = int((missing + muse.layer_bytes - 1) / muse.layer_bytes);
+    std::printf("%s: %d dense layers of the decode's %d stay, arena %.0f MiB, %.0f MiB missing\n", what.c_str(),
+                layers[1], layers[0], double(arena) / double(kMiB), double(missing) / double(kMiB));
+    check(need <= budget && layers[0] - layers[1] == fewest,
+          what + ": " + std::to_string(layers[0] - layers[1]) + " layers leave, " + std::to_string(fewest) + " needed");
+  }
 }
 
 // A large-vocabulary dense model on a tight pinned budget: the embed and head (936 MiB each) and every dense layer
@@ -1393,12 +1464,15 @@ void test_graph_loss_and_pure_stream_sweep() {
           "pure host_read+streamed sweep beats CPU-poisoned sweep at wide drafted R=8");
   }
 
-  // (b2) Per-segment launch cost under segmented CUDA graphs: scales linearly with extra segments (1 per streamed
-  // visit, 2 per CPU-MLP visit) and charges 0 when every object stays host_read.
+  // (b2) Per-segment launch cost under segmented CUDA graphs: scales linearly with the launches the ring parts the round
+  // into (2 a streamed layer; 1 a layer with its MLP on the CPU and 1 after the last) and charges 0 when every object
+  // stays host_read.
   {
     const HardwareSpeeds fast_dma = machine(26.0, 13.0, 60.0, 400.0, /*bit_exact=*/true);
     DenseChoiceRequest base;
     for (int i = 0; i < 4; ++i) base.objects.push_back(layer_object(i, i));
+    for (DenseOffloadObject& o : base.objects) o.lead_bytes = o.bytes - o.cpu.mlp_bytes;
+    base.objects[0].serial_before_ms = 0.5;  // the embedding
     base.rows = 1;
     base.base_serial_ms = 2.0;
     base.streaming_allowed = true;
@@ -1408,8 +1482,8 @@ void test_graph_loss_and_pure_stream_sweep() {
     const DenseChoice s0 = choose_dense_paths(base, fast_dma);
     base.segment_launch_ms = 0.05;
     const DenseChoice s1 = choose_dense_paths(base, fast_dma);
-    check(count_path(s1, DensePath::streamed) == 4 && near(s1.round_ms - s0.round_ms, 4.0 * 0.05, 1e-9),
-          "segment_launch_ms: 4 streamed visits add 4 * segment_launch_ms");
+    check(count_path(s1, DensePath::streamed) == 4 && near(s1.round_ms - s0.round_ms, 8.0 * 0.05, 1e-9),
+          "segment_launch_ms: 4 streamed layers add 2 * 4 * segment_launch_ms");
 
     DenseChoiceRequest cpu_req = base;
     cpu_req.force_streamed = false;
@@ -1418,8 +1492,8 @@ void test_graph_loss_and_pure_stream_sweep() {
     const DenseChoice c0 = choose_dense_paths(cpu_req, fast_dma);
     cpu_req.segment_launch_ms = 0.05;
     const DenseChoice c1 = choose_dense_paths(cpu_req, fast_dma);
-    check(count_path(c1, DensePath::cpu) == 4 && near(c1.round_ms - c0.round_ms, 8.0 * 0.05, 1e-9),
-          "segment_launch_ms: 4 CPU-MLP visits add 2 * 4 * segment_launch_ms");
+    check(count_path(c1, DensePath::cpu) == 4 && near(c1.round_ms - c0.round_ms, 5.0 * 0.05, 1e-9),
+          "segment_launch_ms: 4 MLPs on the CPU add (4 + 1) * segment_launch_ms");
 
     DenseChoiceRequest hr_req = base;
     hr_req.force_streamed = false;
@@ -1433,7 +1507,8 @@ void test_graph_loss_and_pure_stream_sweep() {
   // (c) End-to-end UnifiedPlanner with segmented CUDA graphs: 30B dense model with 3 overflow layers at R=8 on
   // PCIe 5.0 (52 GB/s H2D vs 34.7 GB/s dense host_read) now selects segmented-graphed streaming (keeping
   // FLYX_ROUND_GRAPHS_OWN and clearing FLYX_ROUND_GRAPHS_BATCH) because per-segment launch overhead replaces the
-  // flat ~850-launch ungraphed penalty; an equal link still keeps all-host_read; force_host_compute honors CPU MLP.
+  // flat ~850-launch ungraphed penalty; a link copies cross at half the rate of the reads in place keeps
+  // all-host_read; force_host_compute honors CPU MLP.
   {
     DenseModel muse = shape30b(uint64_t(255.0 * double(kMiB)));
     muse.mlp_num = 864;
@@ -1463,20 +1538,20 @@ void test_graph_loss_and_pure_stream_sweep() {
     check(c.streamed > 0 && c.cpu == 0 && p.exec_ms < p_hr.exec_ms && round_graph_bits(p) == FLYX_ROUND_GRAPHS_OWN,
           "30B 3-overflow R=8 picks segmented-graphed streaming with FLYX_ROUND_GRAPHS_OWN kept");
 
-    HardwareSpeeds even = rtx;
-    even.pcie_h2d_bytes_per_ms = 34.7e6;
-    DenseRig even_rig(muse, even);
-    even_rig.budgets(uint64_t(13.2 * double(kGiB)), 14 * kGiB, 30 * kGiB);
-    even_rig.req.state.decode_streamed_weights = true;
-    even_rig.req.work.allow_host_compute = true;
-    even_rig.req.work.round_width = 7;
-    even_rig.req.work.speculation = true;
-    even_rig.req.dense_cpu_fits = rig.req.dense_cpu_fits;
-    const UnifiedPlan p_even = even_rig.solve();
-    const Census ce = census(p_even);
-    check(p_even.ok && ce.host_read > 0 && ce.streamed == 0 && ce.cpu == 0 &&
-              round_graph_bits(p_even) == (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH),
-          "30B 3-overflow R=8 on equal link keeps all-host_read with both OWN and BATCH graph bits");
+    HardwareSpeeds slow = rtx;
+    slow.pcie_h2d_bytes_per_ms = 17.4e6;
+    DenseRig slow_rig(muse, slow);
+    slow_rig.budgets(uint64_t(13.2 * double(kGiB)), 14 * kGiB, 30 * kGiB);
+    slow_rig.req.state.decode_streamed_weights = true;
+    slow_rig.req.work.allow_host_compute = true;
+    slow_rig.req.work.round_width = 7;
+    slow_rig.req.work.speculation = true;
+    slow_rig.req.dense_cpu_fits = rig.req.dense_cpu_fits;
+    const UnifiedPlan p_slow = slow_rig.solve();
+    const Census ce = census(p_slow);
+    check(p_slow.ok && ce.host_read > 0 && ce.streamed == 0 && ce.cpu == 0 &&
+              round_graph_bits(p_slow) == (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH),
+          "30B 3-overflow R=8 on a slow copy link keeps all-host_read with both OWN and BATCH graph bits");
 
     rig.req.work.force_host_compute = true;
     const UnifiedPlan p_forced = rig.solve();
@@ -1654,7 +1729,7 @@ void test_graph_room_lent() {
 void test_settled_cache_ignores_lent_own_graph_plan() {
   DenseModel dm = shape30b(280 * kMiB);
   dm.embed_bytes = 16 * kMiB;
-  HardwareSpeeds hw = machine(50.0, 20.0, 1.0, 1.0, /*bit_exact=*/false);
+  HardwareSpeeds hw = machine(25.0, 20.0, 1.0, 1.0, /*bit_exact=*/false);
   hw.dense_host_read_bytes_per_ms = 10.0e6;
   DenseRig rig(dm, hw);
   interfaces::BoundModelTree bound{&rig.tree, {}};
@@ -1682,7 +1757,7 @@ void test_settled_cache_ignores_lent_own_graph_plan() {
   UnifiedPlanner planner;
 
   // 1) Tight budget (full_need - 1000 MiB): lending graph_room.own promotes ALL weights to resident with
-  //    disable_own_graphs = true (saving ~19.2 ms over the 6-layer segmented-streamed layout).
+  //    disable_own_graphs = true (faster than streaming 5 layers over this link).
   const uint64_t tight_budget = full_need - 1000 * kMiB;
   rig.budgets(tight_budget, 20 * kGiB, 32 * kGiB);
   const UnifiedPlan plan1 = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true);
@@ -1804,9 +1879,16 @@ void test_decode_ring_bytes_table() {
   check(carried(streamed) == 100 * kMiB + 7 && carried(cpu) == 50 * kMiB && carried(resident) == 0 &&
             carried(unfit) == 0 && carried(experts) == 0 && carried(unowned) == 0,
         "the ring carries a streamed dense object whole, a CPU-MLP layer's rest, nothing else");
-  check(decode_ring_bytes(m, wp, fits) == 2 * (100 * kMiB + 256), "two slots of the largest, in 256-byte strides");
+  check(decode_ring_bytes(m, wp, fits) == 100 * kMiB + 256 + 50 * kMiB, "of one part: a slot each, 256-byte strides");
+  m.objects[size_t(streamed)].lead_bytes = 30 * kMiB;
+  m.objects[size_t(cpu)].lead_bytes = 45 * kMiB;
+  check(decode_ring_bytes(m, wp, fits) == 45 * kMiB + 70 * kMiB + 256, "cut in two: the largest lead and largest rest");
+  const auto parts = decode_ring_parts(m, wp, fits);
+  check(parts.size() == 2 && parts.at(cpu).bytes[0] == 45 * kMiB && parts.at(cpu).bytes[1] == 5 * kMiB &&
+            parts.at(streamed).total() == 100 * kMiB + 7,
+        "the parts of each object the ring carries");
   wp.keep[size_t(streamed)] = Keep::resident;
-  check(decode_ring_bytes(m, wp, fits) == 2 * 50 * kMiB, "without the streamed layer: two slots of the CPU rest");
+  check(decode_ring_bytes(m, wp, fits) == 50 * kMiB, "without the streamed layer: the CPU layer's rest");
   wp.compute_target[size_t(cpu)] = FLYX_RES_COMPUTE_GPU;
   check(decode_ring_bytes(m, wp, fits) == 0, "nothing streamed, no MLP on the CPU: no ring");
 }
@@ -1815,6 +1897,7 @@ int main() {
   test_prices_follow_formulas();
   test_cpu_price_follows_measured_widths();
   test_ring_round();
+  test_ring_slots();
   test_extreme_ratios_and_crossover();
   test_gate4();
   test_pageable_and_streaming();
@@ -1823,6 +1906,7 @@ int main() {
   test_unread_drafter_weights_give_the_ring_room();
   test_short_prompt_streams_cpu_layers();
   test_short_prompt_arena_in_bound_pool();
+  test_short_prompt_arena_takes_nearest_room();
   test_decode_8g16g();
   test_decode_8g32g();
   test_measured_dense_rate();

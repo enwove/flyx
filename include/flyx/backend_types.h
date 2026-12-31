@@ -250,7 +250,7 @@ typedef struct {
 /* A drafted tree's per-depth Platt calibration (ABI 135; ops/draft/ref.h best_first_tree, docs/design/
  * tree-verification.md): the edge from a node at depth d (0: the anchor) to its candidate c is worth
  * log sigmoid(a[d] * logit(q_c) + b[d]), q_c the candidate's share of the softmax of the node's candidates' scores
- * (sampling: of the scores ops::couple_drafts makes of them), and a node's value is its path's sum of them: the
+ * (the drafter's own, whether the reply samples or not), and a node's value is its path's sum of them: the
  * tree is the width most valuable nodes.  a[d] is taken within [FLYX_TREE_SLOPE_MIN, FLYX_TREE_SLOPE_MAX], so every
  * depth keeps its candidates in their scores' order, and b[d] within +-FLYX_TREE_BIAS_MAX (a NaN: the low end).
  * Identity (a = 1, b = 0): the edge is log q_c. */

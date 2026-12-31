@@ -64,8 +64,9 @@ void add_adapter_items(std::vector<WorkspaceItem>* items, uint64_t r, const Gene
 
 // The staging a step's GEMMs share.  Its input formats are the model's, whichever layer the step runs: the backend lays
 // out one form of it for every step.
-uint64_t gemm_staging_bytes(int rows, int k_max, const GenericWorkspaceDims& ws) {
-  return op_sizing::gemm_scratch_bytes(rows, k_max, ws.q8_parts, ws.f32_rows, /*need_glu=*/false, ws.f32_rows);
+uint64_t gemm_staging_bytes(int rows, int k_max, const GenericWorkspaceDims& ws, bool prefill) {
+  return op_sizing::gemm_scratch_bytes(rows, k_max, ws.q8_parts, ws.f32_rows, /*need_glu=*/false, ws.f32_rows, true, 0,
+                                       prefill ? 0 : ws.proj);
 }
 
 // Compute attention leaf workspace ops using shared op_sizing functions (zero magic constants).
@@ -109,7 +110,7 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
     if (global) attn_items.push_back({"dynamic shortconv taps", kd_b});
   }
   add_adapter_items(&attn_items, r, ws);
-  attn_items.push_back({"GEMM staging", gemm_staging_bytes(rows, int(attn_k_max), ws)});
+  attn_items.push_back({"GEMM staging", gemm_staging_bytes(rows, int(attn_k_max), ws, prefill)});
 
   std::vector<WorkspaceOp> ops;
   if (looped) {
@@ -146,7 +147,7 @@ WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_ra
       {"expert ids", align256(r * top_k * sizeof(int32_t))},
       {"expert weights", align256(r * top_k * sizeof(float))},
       {"MoE execution buffers (or loop control)", std::max(moe_exec_b, ctrl_total_b)},
-      {"GEMM staging", gemm_staging_bytes(rows, int(moe_k_max), ws)},
+      {"GEMM staging", gemm_staging_bytes(rows, int(moe_k_max), ws, prefill)},
   };
   if (!reuse_lm_dead) {
     moe_items.push_back({"router logits", rproj_b});

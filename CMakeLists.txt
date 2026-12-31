@@ -182,6 +182,7 @@ add_library(flyx_core STATIC
   core/os/cgroup_memory.cpp
   core/os/os.cpp
   core/os/disk_bytes.cpp
+  core/os/fs_ops.cpp
   core/os/http.cpp
   core/os/log.cpp
   core/hub/hub_names.cpp

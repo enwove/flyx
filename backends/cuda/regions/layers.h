@@ -6,6 +6,7 @@
 #pragma once
 
 #include <algorithm>
+#include <span>
 
 #include "backends/cuda/backend.h"
 #include "ops/sampling/sampling.h"
@@ -48,6 +49,19 @@ inline Scratch slice_scratch(const Scratch& sc, int row_offset, int K, bool q8) 
   }
   return out;
 }
+// A Launch whose scratch, enable set, is base's from a row on (slice_scratch).  Not copyable: L.scratch never dangles.
+struct SlicedLaunch {
+  Scratch sc;
+  Launch L;
+  SlicedLaunch(const Launch& base, bool enable, int row_offset, int K, bool q8) : L(base) {
+    if (enable) {
+      sc = slice_scratch(*base.scratch, row_offset, K, q8);
+      L.scratch = &sc;
+    }
+  }
+  SlicedLaunch(const SlicedLaunch&) = delete;
+  SlicedLaunch& operator=(const SlicedLaunch&) = delete;
+};
 bool can_stage_lin(const Lin& w, int K, int R, const Launch& L);
 // Whether a 1..16-row GEMM on w reads plane 0 (bf16 high part) alone (NVFP4 weights, gemm_fp4_presplit /
 // gemm_fp4_glu): producers can omit writing dead mid/lo planes with zero bit change on plane 0.
@@ -66,6 +80,9 @@ void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int l
 bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* index_proj, float* q,
                    float* out, float* part, const Launch& L, bool may_stage_q8, bool index_beside = false);
 void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool split);
+// The same for a pass whose next block's norm it may write too (next_sandwich_mlp_norm): a round's own, or a shared
+// round's as one pass over every row.
+void attn_out_project_fused(const Pass& ps, const AttnBlock& a, int R, int ldu, bool split, bool fused);
 void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_offset, const float* proj,
                          int ld_proj, float* q, float* out, float* part, const Launch& L, bool split_q8 = false);
 // add16 (the generic ops of a pass with a bf16 residual, residual16_pass): the down or out projection into h (H
@@ -83,6 +100,29 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in = nu
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16 = false, bool fused = false,
                  const HeadScreen* screen = nullptr);
 void head_score(const Pass& ps, const HeadBlock& h);
+// The sequences whose blocks a block drafter's layers run over together, one or several: sequence i's block is the B
+// rows from i * B of df's buffers.
+struct DraftGroup {
+  std::span<flyx_seq* const> seq;
+  int B;
+  const DFlashLayerScratch& df;
+  float* part;  // the attention's partials
+};
+// The norm after the last layer, one sequence's: its block's rows from .. from + rows into y and, stage given, into
+// that launch's scratch, where the selector's GEMM (DFlashBlock::sel_hid) reads them.
+struct DraftNorm {
+  int from, rows;
+  float* y;
+  const Launch* stage;
+};
+// Layer j of a block drafter (DFlash2's, DFlash's, DSpark's, DSpine's) over the group's blocks: attention to each
+// sequence's context and its block (both ways; causal: each row its own and those before it) and the MLP, the
+// token-conditioned convolutions around both where the block has them.  A GEMM takes every row at once; what reads a
+// sequence's state, or its block's other rows, launches a sequence each: the same bits for one sequence and several.
+// last: what the last layer writes, a DraftNorm a sequence (none: the caller norms the rows).  context_join: the first
+// layer's attention waits for it (kept_context_rows).
+void block_layer(const DraftGroup& g, const DFlashBlock& b, int j, const Launch& L, bool fused,
+                 std::span<const DraftNorm> last = {}, cudaEvent_t context_join = nullptr);
 // Where a draft head's pick keeps its scores and its choice's scratch: a sequence's own, or (logits given) a batch's
 // scores with one of its sequences' choice scratch, the batch's rows sharing a launch.
 struct DraftPickScratch {

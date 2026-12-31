@@ -1440,7 +1440,7 @@ void test_expert_cache_beside_the_dense_ring() {
   expert_cache_round(rig);
   WeightBlock& big = rig.tree.children[1].children[0].children[0].weights[0];  // layer 0's mixer
   check(big.name == "L0 mixer dense", "dense ring: layer 0's mixer weights");
-  big.bytes = 512 * kMiB;  // a ring of two such slots
+  big.bytes = 704 * kMiB;  // the ring's room
   rig.req.state.budgets.device_bytes = 1950 * kMiB;
   rig.req.state.decode_streamed_weights = true;
   rig.req.state.decode_stream_all = true;

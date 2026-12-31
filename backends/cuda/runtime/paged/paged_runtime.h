@@ -83,7 +83,7 @@ class PagedRuntime {
   bool is_resident_object(int tid) const;
   bool is_host_read_object(int tid) const { return host_read_tids_.count(tid) != 0; }
   // A decode plan's streamed dense weights (dense_weights kept streamed in phase 1): the decode rounds copy each into
-  // the dense decode ring a layer ahead (bind_weights.h decode_dense_*), outside the step lists.
+  // the dense decode ring ahead of its reads (bind_weights.h decode_dense_*), outside the step lists.
   bool is_decode_streamed_object(int tid) const { return decode_streamed_tids_.count(tid) != 0; }
   uint64_t kv_draft_epoch(int tid) const {
     const auto it = kv_draft_epoch_.find(tid);

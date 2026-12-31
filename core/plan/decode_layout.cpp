@@ -61,8 +61,8 @@ void state_plan(const DecodeTask& t, const DecodeDraft& d, WalkResult* walked, U
       decode_ring_held_bytes(t.manifest(), d.walk, *walked, p.req.dense_cpu_fits, p.walk.held_granule_bytes);
   if (p.unlimited_device || plan->held_peak_bytes <= t.budgets.device_bytes) return;
   plan->ok = false;
-  plan->error = "UnifiedPlanner::solve_decode_layout: the decode dense ring (2 x the largest dense layer or rest it "
-                "carries) does not fit the device budget beside the layout";
+  plan->error = "UnifiedPlanner::solve_decode_layout: the decode dense ring does not fit the device budget beside the "
+                "layout";
 }
 
 }  // namespace

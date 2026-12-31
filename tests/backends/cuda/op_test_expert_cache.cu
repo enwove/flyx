@@ -732,7 +732,9 @@ void test_expert_cache() {
   split_timing(policy);
   cache_trace("auto, all slots hit and four misses", 1, 8, 4, 4, 1024, 2, 4, 1, kInLine, true, 0, policy);
   cache_trace("fixed share, all slots hit and four misses", 1, 8, 4, 4, 1024, 2, 4, 1, kInLine, true, 500);
-  cache_trace("auto, one row", 1, 512, 64, 32, 4096, 1, 10, 60, kBeside, false, 0, policy, true);
+  auto one_row = policy;
+  one_row.cpu_route_ns = 1000;  // The panel rate alone would rule out every handoff.
+  cache_trace("auto, one row", 1, 512, 64, 32, 4096, 1, 10, 60, kBeside, false, 0, one_row, true);
   cache_trace("auto, captured, shared room", 4, 128, 80, 80, 1024, 16, 8, 60, kBeside, true, 0, policy, true);
   cache_trace("auto, maximum shared memory", kExpertCacheSlots / 1024, 1024, kExpertCacheSlots / 2,
               kExpertCacheSlots / 2, 48, 4, 16, 4, kBeside, true, 0, policy, true);

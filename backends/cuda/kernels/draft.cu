@@ -465,31 +465,51 @@ __device__ __forceinline__ float dflash2_score(float u, float e, float softcap, 
 // reading pred directly from global/host-mapped memory.
 constexpr int kMaxSelPredSmem = 16384;
 
-// Where the reply samples, a position's k scores (shared memory) made the ones a drafter picks by, as
-// ops::couple_drafts makes them (cand [k]: their tokens; pos: the draft's position).  Every thread of the block calls it
-// between two barriers, thread c for candidate c (at least k threads); mass [k]: shared room.
-__device__ void couple_scores(float* score, uint32_t* mass, int k, const int* cand, const DevGen& G, int64_t pos) {
+// Where the reply samples, what a chain picks by of a position's k scores: ops::couple_drafts of them into pick (all in
+// shared memory; cand [k]: their tokens; pos: the draft's position).  Every thread of the block calls it between two
+// barriers, thread c for candidate c (at least k threads); mass [k]: shared room.
+__device__ void couple_scores(const float* score, float* pick, uint32_t* mass, int k, const int* cand, const DevGen& G,
+                              int64_t pos) {
   __shared__ int last;  // the last candidate of any mass: those past it are read by none
   const int c = threadIdx.x;
   const float top = block_max(c < k ? score[c] : -INFINITY);
   if (c == 0) last = -1;
   __syncthreads();
   if (c < k) {
-    score[c] = (score[c] - top) / G.temperature;
-    if (score[c] > -ops::kDraftDropped) atomicMax(&last, c);
+    pick[c] = (score[c] - top) / G.temperature;
+    if (pick[c] > -ops::kDraftDropped) atomicMax(&last, c);
   }
   __syncthreads();
   const int n = last + 1;
-  if (c < k) mass[c] = c < n ? ops::draft_mass(score, n, c, G.top_k) : 0u;
+  if (c < k) mass[c] = c < n ? ops::draft_mass(pick, n, c, G.top_k) : 0u;
   __syncthreads();
-  const float pick = c < k ? ops::draft_pick_score(score, mass, n, c, G.top_p, G.seed, pos, cand[c]) : 0.f;
+  const float s = c < k ? ops::draft_pick_score(pick, mass, n, c, G.top_p, G.seed, pos, cand[c]) : 0.f;
   __syncthreads();
-  if (c < k) score[c] = pick;
+  if (c < k) pick[c] = s;
   __syncthreads();
 }
 
-// One block of 32 * min(k, 32) threads: warp w scores candidates w, w + 32, ...; thread 0 takes the best (the first
-// on ties).  Sampling (G's temperature > 0): of the scores couple_scores makes.
+// One thread takes a chain's draft at step s: the candidate of the best pick (the first on ties; greedy, pick is
+// score).  prob_out: its share of the softmax of the drafter's own scores; margin_out: its pick over the next one's.
+__device__ __forceinline__ int take_draft(const float* score, const float* pick, int k, int s, float* prob_out,
+                                          float* margin_out) {
+  int best = 0;
+  for (int c = 1; c < k; ++c)
+    if (pick[c] > pick[best]) best = c;
+  if ((prob_out || margin_out) && s < FLYX_MAX_ROWS) {
+    float zsum = 0.f, second = -INFINITY;
+    for (int c = 0; c < k; ++c) {
+      zsum += expf(score[c] - score[best]);
+      if (c != best && pick[c] > second) second = pick[c];
+    }
+    if (prob_out) prob_out[s] = zsum > 0.f ? (1.f / zsum) : 0.f;
+    if (margin_out) margin_out[s] = (k > 1 && isfinite(second)) ? fmaxf(0.f, pick[best] - second) : 12.f;
+  }
+  return best;
+}
+
+// One block of 32 * min(k, 32) threads: warp w scores candidates w, w + 32, ...; thread 0 takes the best (take_draft).
+// Sampling (G's temperature > 0): of the picks couple_scores makes.
 __global__ void k_selector_walk(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
                                 int rank, const bf16* pred, const bf16* succ, int width, const int* oracle,
                                 int* drafts, float softcap, int softcap_mode, const DevGen* G, float* prob_out,
@@ -499,7 +519,7 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
   extern __shared__ __align__(16) unsigned char walk_smem[];
   bf16* s_pr = reinterpret_cast<bf16*>(walk_smem);
   const bool cache_pr = rank > 0 && rank <= kMaxSelPredSmem && pred != nullptr;
-  __shared__ float score[kWalkMax];
+  __shared__ float score[kWalkMax], pick[kWalkMax];
   __shared__ uint32_t mass[kWalkMax];
   __shared__ int prev;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = blockDim.x >> 5;
@@ -535,23 +555,10 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
       if (lane == 0) score[c] = dflash2_score(unary[s * k + c], e, softcap, softcap_mode);
     }
     __syncthreads();
-    if (T > 0.f) couple_scores(score, mass, k, cand + s * k, *G, int64_t(P->position) + 1 + s);
+    if (T > 0.f) couple_scores(score, pick, mass, k, cand + s * k, *G, int64_t(P->position) + 1 + s);
     if (threadIdx.x == 0) {
-      int best = 0;
-      for (int c = 1; c < k; ++c)
-        if (score[c] > score[best]) best = c;
-      prev = cand[s * k + best];
+      prev = cand[s * k + take_draft(score, T > 0.f ? pick : score, k, s, prob_out, margin_out)];
       drafts[s] = prev;
-      if ((prob_out || margin_out) && s < FLYX_MAX_ROWS) {
-        const float s1 = score[best];
-        float zsum = 0.f, s2 = -INFINITY;
-        for (int c = 0; c < k; ++c) {
-          zsum += expf(score[c] - s1);
-          if (c != best && score[c] > s2) s2 = score[c];
-        }
-        if (prob_out) prob_out[s] = zsum > 0.f ? (1.f / zsum) : 0.f;
-        if (margin_out) margin_out[s] = (k > 1 && isfinite(s2)) ? fmaxf(0.f, s1 - s2) : 12.f;
-      }
     }
     __syncthreads();
   }
@@ -628,6 +635,7 @@ __global__ void k_selector_take(const DevParams* P, const int* cand, int k, cons
     return;
   }
   extern __shared__ __align__(16) unsigned char take_smem[];
+  __shared__ float pick[kWalkPairMax];
   __shared__ uint32_t mass[kWalkPairMax];
   __shared__ int row;  // the table's row of the step's scores
   const float T = G ? G->temperature : 0.f;
@@ -640,23 +648,11 @@ __global__ void k_selector_take(const DevParams* P, const int* cand, int k, cons
   __syncthreads();
   if (threadIdx.x != 0 && !(T > 0.f)) return;
   for (int s = 0; s < width; ++s) {
-    if (T > 0.f) couple_scores(tab + row * k, mass, k, s_cand + s * k, *G, int64_t(P->position) + 1 + s);
+    if (T > 0.f) couple_scores(tab + row * k, pick, mass, k, s_cand + s * k, *G, int64_t(P->position) + 1 + s);
     if (threadIdx.x == 0) {
       const float* score = tab + row * k;
-      int best = 0;
-      for (int c = 1; c < k; ++c)
-        if (score[c] > score[best]) best = c;
+      const int best = take_draft(score, T > 0.f ? pick : score, k, s, prob_out, margin_out);
       drafts[s] = s_cand[s * k + best];
-      if ((prob_out || margin_out) && s < FLYX_MAX_ROWS) {
-        const float s1 = score[best];
-        float zsum = 0.f, s2 = -INFINITY;
-        for (int c = 0; c < k; ++c) {
-          zsum += expf(score[c] - s1);
-          if (c != best && score[c] > s2) s2 = score[c];
-        }
-        if (prob_out) prob_out[s] = zsum > 0.f ? (1.f / zsum) : 0.f;
-        if (margin_out) margin_out[s] = (k > 1 && isfinite(s2)) ? fmaxf(0.f, s1 - s2) : 12.f;
-      }
       row = 1 + s * k + best;
     }
     if (T > 0.f) __syncthreads();  // (the same one for every thread: at two of them a block waits for ever)
@@ -723,14 +719,14 @@ __device__ __forceinline__ void tree_write_chain_first(int width, const int* row
 // ops/draft/ref.h's best_first_tree on the selector's scores: each edge rated by the launch's calibration (calib, a
 // device copy of flyx_tree_calibration; null: the identity), every draft the most valuable child not yet taken, then
 // the rows put chain first, the tree written as the round reads it (TreeRows).  One block of 32 * min(k, 32) threads:
-// warp w scores candidates w, w + 32, ... of the node being expanded (as k_selector_walk does, couple_scores' when
-// sampling), the block normalises them into edges, warp 0 picks the next node.  prob_out[i]: draft i's own
+// warp w scores candidates w, w + 32, ... of the node being expanded (as k_selector_walk does), the block normalises
+// them into edges, warp 0 picks the next node.  prob_out[i]: draft i's own
 // edge probability (inverted from its edge; 0 for a duplicate), margin_out 0.  With the test's drafts
 // (P->oracle_len), a chain of them.
 __global__ void k_selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
                                 int rank, const bf16* pred, const bf16* succ, int width, int depths,
                                 const int* oracle, int* drafts, TreeRows* tree, float softcap, int softcap_mode,
-                                const DevGen* G, bool cache_pr, const flyx_tree_calibration* calib, float* prob_out,
+                                bool cache_pr, const flyx_tree_calibration* calib, float* prob_out,
                                 float* margin_out) {
   pdl_trigger();
   constexpr int kRows = FLYX_MAX_ROWS;
@@ -738,9 +734,8 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
   // [kRows * k]: the edge from node n to its child c at n * k + c; -inf: none (a node at depth `depths` and a
   // duplicate keep their rows -inf), or taken.  A child's value is its parent's (row_val) plus its edge.
   float* val = tree_smem;
-  float* score = tree_smem + kRows * k;                     // [k]: the node being expanded, its candidates' pick scores
-  uint32_t* mass = reinterpret_cast<uint32_t*>(score + k);  // [k]: couple_scores'
-  bf16* s_pr = reinterpret_cast<bf16*>(mass + k);           // [rank] when cache_pr: cached pred[row_tok[n]]
+  float* score = tree_smem + kRows * k;             // [k]: the node being expanded, its candidates' scores
+  bf16* s_pr = reinterpret_cast<bf16*>(score + k);  // [rank] when cache_pr: cached pred[row_tok[n]]
   __shared__ int row_tok[kRows], row_parent[kRows], row_depth[kRows], order[kRows], at[kRows];
   __shared__ float row_val[kRows], row_q[kRows];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, warps = blockDim.x >> 5;
@@ -764,7 +759,6 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
         row_q[i + 1] = 0.f;
       }
   } else {
-    const float T = G ? G->temperature : 0.f;
     for (int n = 0; n < width; ++n) {
       const int d = row_depth[n];
       if (d < depths && row_val[n] > -INFINITY) {  // node n's children: their edges over the node's k candidates
@@ -784,7 +778,6 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
           if (lane == 0) score[c] = dflash2_score(unary[d * k + c], e, softcap, softcap_mode);
         }
         __syncthreads();
-        if (T > 0.f) couple_scores(score, mass, k, cand + d * k, *G, int64_t(P->position) + 1 + d);
         float m = -INFINITY;
         for (int c = threadIdx.x; c < k; c += blockDim.x) m = fmaxf(m, score[c]);
         m = block_max(m);
@@ -852,7 +845,7 @@ __global__ void k_selector_tree(const DevParams* P, const int* cand, const float
 // rank > 0, k <= kWalkPairMax.  grid (eff_depths, kWalkPairGroups), block 32 * k (warp c scores candidate c).
 __global__ void __launch_bounds__(32 * kWalkPairMax)
     k_selector_tree_pairs(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
-                          const bf16* pred, const bf16* succ, float softcap, int softcap_mode, const DevGen* G,
+                          const bf16* pred, const bf16* succ, float softcap, int softcap_mode,
                           const flyx_tree_calibration* calib, float* pairs, int per, int stage) {
   pdl_trigger();
   if (P->oracle_len > 0) return;  // the oracle's chain: k_selector_tree_take's
@@ -862,11 +855,9 @@ __global__ void __launch_bounds__(32 * kWalkPairMax)
   if (p0 >= p1) return;
   const int warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31), c = warp;
   const int warps = int(blockDim.x >> 5);
-  const float T = G ? G->temperature : 0.f;
   const float ca = tree_calib_a(calib, d);
   const float cb = tree_calib_b(calib, d);
   __shared__ float s_score[kWalkPairMax];
-  __shared__ uint32_t s_mass[kWalkPairMax];
   extern __shared__ __align__(16) unsigned char pair_smem[];
   float* s_hs = stage ? reinterpret_cast<float*>(pair_smem) : nullptr;
   bf16* s_sc = stage ? reinterpret_cast<bf16*>(s_hs + rank) : nullptr;
@@ -896,7 +887,6 @@ __global__ void __launch_bounds__(32 * kWalkPairMax)
     e = warp_sum(e);
     if (lane == 0) s_score[c] = dflash2_score(u, e, softcap, softcap_mode);
     __syncthreads();
-    if (T > 0.f) couple_scores(s_score, s_mass, k, cand + d * k, *G, int64_t(P->position) + 1 + d);
     const float sc_val = (warp == 0 && lane < k) ? s_score[lane] : -INFINITY;
     if (p + 1 < p1) __syncthreads();
     if (warp == 0) {
@@ -1548,11 +1538,11 @@ void selector_walk(const DevParams* P, const int* cand, const float* unary, int 
 
 namespace {
 
-// The dynamic shared memory a tree of k candidates a position takes (kWalkMax: 73 KB), plus rank bf16s for caching
+// The dynamic shared memory a tree of k candidates a position takes (kWalkMax: 68 KB), plus rank bf16s for caching
 // pred[row_tok[n]] once per expansion when it fits in the device's opt-in room beside static shared memory.
 size_t tree_shared_bytes(int k, int rank, bool has_pred, bool* cache_pr) {
   static const int room = optin_dynamic_smem(k_selector_tree);
-  const size_t base = (size_t(FLYX_MAX_ROWS) + 2) * size_t(k) * sizeof(float);
+  const size_t base = (size_t(FLYX_MAX_ROWS) + 1) * size_t(k) * sizeof(float);
   if (base > size_t(room)) throw std::runtime_error("selector_tree: the device takes no tree this wide");
   const size_t pr_bytes = (rank > 0 && has_pred) ? size_t(rank) * sizeof(bf16) : 0;
   if (pr_bytes > 0 && pr_bytes <= size_t(room) - base) {
@@ -1567,7 +1557,7 @@ size_t tree_shared_bytes(int k, int rank, bool has_pred, bool* cache_pr) {
 
 void selector_tree(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, int depths, const int* oracle, int* drafts,
-                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode, const DevGen* G,
+                   TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode,
                    const flyx_tree_calibration* calib, float* prob_out, float* margin_out, float* pairs) {
   if (k < 1 || k > kWalkMax || width < 1 || width >= FLYX_MAX_ROWS)
     throw std::runtime_error("selector_tree: candidates or width out of range");
@@ -1585,7 +1575,7 @@ void selector_tree(const DevParams* P, const int* cand, const float* unary, int 
       const size_t staged = size_t(rank) * sizeof(float) + size_t(k + per) * size_t(rank) * sizeof(bf16);
       const bool stage = staged <= kWalkPairStaged;
       k_selector_tree_pairs<<<dim3(unsigned(eff_depths), unsigned(kWalkPairGroups)), 32 * k, stage ? staged : 0, st>>>(
-          P, cand, unary, k, hid, rank, pred, succ, softcap, softcap_mode, G, calib, pairs, per, int(stage));
+          P, cand, unary, k, hid, rank, pred, succ, softcap, softcap_mode, calib, pairs, per, int(stage));
       k_selector_tree_take<<<1, 256, take_smem, st>>>(P, cand, k, pairs, width, eff_depths, oracle, drafts, tree, calib,
                                                       prob_out, margin_out);
       return;
@@ -1594,7 +1584,7 @@ void selector_tree(const DevParams* P, const int* cand, const float* unary, int 
   bool cache_pr = false;
   const size_t smem = tree_shared_bytes(k, rank, pred != nullptr, &cache_pr);
   k_selector_tree<<<1, 32 * std::min(k, 32), smem, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, depths,
-                                                         oracle, drafts, tree, softcap, softcap_mode, G, cache_pr,
+                                                         oracle, drafts, tree, softcap, softcap_mode, cache_pr,
                                                          calib, prob_out, margin_out);
 }
 

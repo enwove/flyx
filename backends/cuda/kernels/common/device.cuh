@@ -820,6 +820,24 @@ __device__ __forceinline__ uint2 ldg_stream2(const void* p) {
   return v;
 }
 
+// Stores of values that another block of the kernel reads soon: the L2 evicts them after everything else, so what
+// streams through it meanwhile (a layer's weights) does not write them out to the GPU's memory.
+__device__ __forceinline__ uint64_t l2_evict_last_policy() {
+  uint64_t policy;
+  asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(policy));
+  return policy;
+}
+__device__ __forceinline__ void st_keep_l2(float2* p, float2 v) {
+  asm volatile("st.global.L2::cache_hint.v2.f32 [%0], {%1,%2}, %3;"
+               ::"l"(p), "f"(v.x), "f"(v.y), "l"(l2_evict_last_policy())
+               : "memory");
+}
+__device__ __forceinline__ void st_keep_l2(float4* p, float4 v) {
+  asm volatile("st.global.L2::cache_hint.v4.f32 [%0], {%1,%2,%3,%4}, %5;"
+               ::"l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w), "l"(l2_evict_last_policy())
+               : "memory");
+}
+
 // cp.async into shared memory: 4 and 8 bytes through L1 (.ca), 16 around it (.cg).  With `pred` false the
 // destination gets zeros and nothing is read.
 __device__ __forceinline__ void cp_async4(void* smem, const void* gmem) {

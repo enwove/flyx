@@ -21,6 +21,7 @@ namespace flyx::hub {
 
 namespace fs = std::filesystem;
 using os::from_path;
+using os::is_symlink_or_junction;
 using os::to_path;
 
 namespace {
@@ -52,25 +53,6 @@ std::string token() {
   return t;
 }
 
-bool is_symlink_or_junction(const fs::path& p, std::error_code& ec) {
-  const fs::file_status st = fs::symlink_status(p, ec);
-  if (st.type() == fs::file_type::not_found) {
-    ec.clear();
-    return false;
-  }
-  if (ec) return false;
-  if (fs::is_symlink(st)) return true;
-#if defined(_MSC_VER)
-  if (st.type() == fs::file_type::junction) return true;
-#endif
-  // Fallback for Windows STLs where NTFS directory junctions report a non-directory, non-regular file_type.
-  if (st.type() != fs::file_type::directory && st.type() != fs::file_type::regular) {
-    std::error_code e2;
-    return fs::is_directory(p, e2) && !e2;
-  }
-  return false;
-}
-
 bool is_real_dir(const fs::path& p, const CacheFs& ops) {
   std::error_code ec;
   if (ops.is_symlink(p, ec) || ec) return false;
@@ -78,42 +60,7 @@ bool is_real_dir(const fs::path& p, const CacheFs& ops) {
   return ops.is_directory(p, ec) && !ec;
 }
 
-CacheFs resolve_cache_fs(const CacheFs* fs_ops) {
-  CacheFs ops;
-  ops.is_symlink = [](const fs::path& p, std::error_code& ec) { return is_symlink_or_junction(p, ec); };
-  ops.is_directory = [](const fs::path& p, std::error_code& ec) { return fs::is_directory(p, ec); };
-  ops.is_regular_file = [](const fs::path& p, std::error_code& ec) { return fs::is_regular_file(p, ec); };
-  ops.file_size = [](const fs::path& p, std::error_code& ec) { return uint64_t(fs::file_size(p, ec)); };
-  ops.last_write_time = [](const fs::path& p, std::error_code& ec) { return fs::last_write_time(p, ec); };
-  ops.for_each_dir_entry = [](const fs::path& p, const std::function<bool(const fs::path&)>& visit,
-                              std::error_code& ec) {
-    for (fs::directory_iterator it(p, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end;
-         it.increment(ec)) {
-      if (!visit(it->path())) break;
-    }
-  };
-  ops.read_text = [](const fs::path& p) { return detail::read_text(p); };
-  ops.weakly_canonical = [](const fs::path& p, std::error_code& ec) { return fs::weakly_canonical(p, ec); };
-  ops.equivalent = [](const fs::path& a, const fs::path& b, std::error_code& ec) { return fs::equivalent(a, b, ec); };
-  if (!fs_ops) return ops;
-  if (fs_ops->is_symlink) {
-    ops.is_symlink = fs_ops->is_symlink;
-  } else if (fs_ops->is_directory) {
-    // Mock-filesystem tests overriding is_directory on virtual paths do not exist on real disk.
-    ops.is_symlink = [](const fs::path&, std::error_code&) { return false; };
-  }
-  if (fs_ops->is_directory) ops.is_directory = fs_ops->is_directory;
-  if (fs_ops->is_regular_file) ops.is_regular_file = fs_ops->is_regular_file;
-  if (fs_ops->file_size) ops.file_size = fs_ops->file_size;
-  if (fs_ops->last_write_time) ops.last_write_time = fs_ops->last_write_time;
-  if (fs_ops->for_each_dir_entry) ops.for_each_dir_entry = fs_ops->for_each_dir_entry;
-  if (fs_ops->read_text) ops.read_text = fs_ops->read_text;
-  if (fs_ops->weakly_canonical) ops.weakly_canonical = fs_ops->weakly_canonical;
-  if (fs_ops->equivalent) ops.equivalent = fs_ops->equivalent;
-  ops.root_override = fs_ops->root_override;
-  return ops;
-}
-std::string cache_root(const CacheFs& ops) { return ops.root_override.empty() ? cache_dir() : ops.root_override; }
+std::string cache_root(const CacheFs& ops) { return ops.root.empty() ? cache_dir() : ops.root; }
 
 // The files of a snapshot on disk (file links followed, directory symlinks/junctions never descended into), sizes only.
 // Every child is authorized via allow_path BEFORE any target-following stat, size lookup, or directory descent.
@@ -238,16 +185,6 @@ std::vector<std::string> auth_headers(const ResolvedSetting& ep) {
 
 fs::path repo_dir(const std::string& repo) { return repo_dir_under(cache_dir(), repo); }
 
-std::string read_text(const fs::path& p) {
-  std::ifstream f(p, std::ios::binary | std::ios::ate);
-  const std::streamoff size = f.tellg();
-  if (size < 0 || uint64_t(size) > interfaces::kMaxConfigBytes) return {};
-  std::string s(size_t(size), '\0');
-  if (!f.seekg(0).read(s.data(), size)) return {};
-  while (!s.empty() && is_ascii_space(s.back())) s.pop_back();
-  return s;
-}
-
 bool has_size(const fs::path& path, uint64_t size) {
   std::error_code ec;
   return fs::is_regular_file(path, ec) && fs::file_size(path, ec) == size && !ec;
@@ -269,9 +206,8 @@ bool same_contents(const fs::path& a, const fs::path& b, uint64_t size) {
 }
 
 bool from_cache(const std::string& repo, const std::string& revision, Repo* out, const PathAllowFn& allow_path,
-                const CacheFs* fs_ops, std::string* why) {
+                const CacheFs& ops, std::string* why) {
   if (!valid_repo(repo) || !valid_word(revision)) return false;
-  const CacheFs ops = resolve_cache_fs(fs_ops);
   const std::string root_str = cache_root(ops);
   if (root_str.empty() || (allow_path && !allow_path(root_str))) return false;
   const fs::path dir = repo_dir_under(root_str, repo);
@@ -506,8 +442,17 @@ bool in_cache(const std::string& repo, const std::string& revision, Repo* out, c
   return true;
 }
 
-std::vector<Cached> cached(const PathAllowFn& allow_path, const CacheFs* fs_ops) {
-  const CacheFs ops = resolve_cache_fs(fs_ops);
+std::string read_small_text(const fs::path& p) {
+  std::ifstream f(p, std::ios::binary | std::ios::ate);
+  const std::streamoff size = f.tellg();
+  if (size < 0 || uint64_t(size) > interfaces::kMaxConfigBytes) return {};
+  std::string s(size_t(size), '\0');
+  if (!f.seekg(0).read(s.data(), size)) return {};
+  while (!s.empty() && is_ascii_space(s.back())) s.pop_back();
+  return s;
+}
+
+std::vector<Cached> cached(const PathAllowFn& allow_path, const CacheFs& ops) {
   const std::string root_str = cache_root(ops);
   if (root_str.empty() || (allow_path && !allow_path(root_str))) return {};
   std::vector<Cached> out;
@@ -575,11 +520,10 @@ std::vector<Cached> cached(const PathAllowFn& allow_path, const CacheFs* fs_ops)
 }
 
 bool remove_cached(const std::string& repo, const std::string& commit, const std::vector<std::string>& paths,
-                   uint64_t* freed, std::string* err, const PathAllowFn& allow_path, const CacheFs* fs_ops) {
+                   uint64_t* freed, std::string* err, const PathAllowFn& allow_path, const CacheFs& ops) {
   *freed = 0;
   if (!detail::valid_repo(repo) || !detail::is_commit(commit))
     return *err = "not a cached snapshot: " + repo + "@" + commit, false;
-  const CacheFs ops = resolve_cache_fs(fs_ops);
   const std::string root_str = cache_root(ops);
   if (root_str.empty()) return *err = "cache directory is not configured", false;
   auto check_allow = [&](const fs::path& p) -> bool {
@@ -652,15 +596,7 @@ bool remove_cached(const std::string& repo, const std::string& commit, const std
         if (e3 || resolved == target) return found = true, false;
         return true;
       };
-      if (fs_ops && fs_ops->for_each_dir_entry) {
-        ops.for_each_dir_entry(cur, inspect, e2);
-      } else {
-        fs::directory_iterator it(cur, e2), end;
-        if (e2) return true;
-        for (; !e2 && it != end; it.increment(e2)) {
-          if (!inspect(it->path())) break;
-        }
-      }
+      ops.for_each_dir_entry(cur, inspect, e2);
       if (found || e2) return true;
     }
     return false;

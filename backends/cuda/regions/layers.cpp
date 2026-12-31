@@ -561,130 +561,121 @@ void embed_block_rows(const EmbedBlock& E, const int* tok, float* tmp, float* ou
   }
 }
 
-namespace {
-
-struct NextDFlashNorm {
-  const Norm* norm = nullptr;
-  int from = 0;
-  int rows = 0;
-  float* y = nullptr;
-  bool stage = false;
-  bool q8 = false;
-  const Launch* stage_L = nullptr;  // null -> L
-  bool hi_only = false;
-};
-
-// One layer of a block drafter (DFlash2's, DSpine's) over the block's B rows in its dx: attention to its context
-// and the block (both ways; causal: each row its own and those before it) and the MLP, the token-conditioned
-// convolutions around both where the block has them.
-void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const KvRef& kvr, int B, bool causal,
-                 const Launch& L, bool fused, bool norm_ready = false, const NextDFlashNorm* next_norm = nullptr,
-                 cudaEvent_t context_join = nullptr) {
-  auto& df = s->drafter.block.dflash;
+void block_layer(const DraftGroup& g, const DFlashBlock& b, int j, const Launch& L, bool fused,
+                 std::span<const DraftNorm> last, cudaEvent_t context_join) {
+  const flyx_bmodel* m = g.seq[0]->m;
+  const auto& l = block<DFlashLayer>(m, b.first_layer + j);
+  const DFlashLayerScratch& df = g.df;
+  const int n = static_cast<int>(g.seq.size()), B = g.B, R = n * B;
   const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, I = b.inter;
-  const int Tp = b.conv_taps, TG = b.conv() ? Tp * (H / b.conv_group) : 0, nqkv = (nh + 2 * nkv) * hd;
-  cudaStream_t st = L.st;
-  // Token-conditioned convolutions around attention and MLP where the block has them; plain layers add straight back.
   const bool conv = b.conv();
-  if (!conv && fused && can_stage_lin(l.w_qkv, H, B, L)) {
-    norm_project(df.dx, df.dh, df.dproj, df.ld_dproj, B, l.norm, l.w_qkv, nqkv, H, L, true);
-  } else if (conv) {
-    if (fused && can_stage_lin(l.attn_proj, H, B, L)) {
-      if (!norm_ready)
-        rmsnorm_split(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, B, H, L, l.attn_proj.q8_inputs(), df.dh,
-                      lin_hi_only(l.attn_proj));
-      gemm_presplit(l.attn_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
-    } else {
-      if (!norm_ready) rmsnorm(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, df.dh, H, B, H, st);
-      gemm(df.dh, H, l.attn_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
+  const int Tp = b.conv_taps, TG = b.conv_cols();
+  const size_t out_conv = size_t(Tp) * H;  // a pair of convolutions' base weights: the one ahead, then the one after
+  cudaStream_t st = L.st;
+  const auto staged = [&](const Lin& w, int K) { return fused && can_stage_lin(w, K, R, L); };
+  // w's GEMM over every row of x (null: of the rows staged for it).
+  const auto project = [&](const float* x, const Lin& w, int N, float* y, int ldy) {
+    if (x) gemm(x, H, w, N, H, y, ldy, R, false, L);
+    else gemm_presplit(w, N, H, y, ldy, R, false, L);
+  };
+  // The normed rows of x that w's GEMM reads: into y (null: nowhere else) and stage's scratch, or into y alone.
+  const auto norm_rows = [&](const float* x, const Norm& norm, int rows, const Lin& w, const Launch* stage, float* y) {
+    if (stage) rmsnorm_split(x, H, norm.w, norm.offset, norm.eps, rows, H, *stage, w.q8_inputs(), y, lin_hi_only(w));
+    else rmsnorm(x, H, norm.w, norm.offset, norm.eps, y, H, rows, H, st);
+  };
+  // The convolution ahead of w's GEMM, of the normed rows: what the GEMM reads (null: staged).
+  const auto conv_in = [&](const float* base, const Lin& w) -> const float* {
+    const bool stage = staged(w, H);
+    for (int i = 0; i < n; ++i) {
+      const size_t r = size_t(i) * B;
+      const float *x = df.dh + r * H, *delta = df.ddelta + r * 2 * TG;
+      if (stage) {
+        const SlicedLaunch own(L, true, int(r), H, w.q8_inputs());
+        grouped_conv_split(x, H, delta, 2 * TG, base, H, Tp, b.conv_group, B, own.L, w.q8_inputs(), lin_hi_only(w));
+      } else {
+        grouped_conv(x, H, delta, 2 * TG, base, H, Tp, b.conv_group, df.dhc + r * H, H, B, false, st);
+      }
     }
-    if (fused && can_stage_lin(l.w_qkv, H, B, L)) {
-      grouped_conv_split(df.dh, H, df.ddelta, 2 * TG, l.attn_base, H, Tp, b.conv_group, B, L, l.w_qkv.q8_inputs(),
-                         lin_hi_only(l.w_qkv));
-      gemm_presplit(l.w_qkv, nqkv, H, df.dproj, df.ld_dproj, B, false, L);
-    } else {
-      grouped_conv(df.dh, H, df.ddelta, 2 * TG, l.attn_base, H, Tp, b.conv_group, df.dhc, H, B, false, st);
-      gemm(df.dhc, H, l.w_qkv, nqkv, H, df.dproj, df.ld_dproj, B, false, L);
+    return stage ? nullptr : df.dhc;
+  };
+  // Sequence i's rows of dtmp, convolved, into its residual (without convolutions they are there), and the sum's norm
+  // for w's GEMM.
+  const auto add_norm = [&](int i, const float* base, const Norm& norm, const Lin& w, const DraftNorm& to) {
+    const size_t r = size_t(i) * B;
+    float* const x = df.dx + r * H;
+    if (conv) {
+      const float *y = df.dtmp + r * H, *delta = df.ddelta + r * 2 * TG + TG;
+      if (fused)
+        return grouped_conv_add_rmsnorm(y, H, delta, 2 * TG, base, H, Tp, b.conv_group, x, H, B, norm.w, norm.offset,
+                                        norm.eps, to.from, to.rows, to.y, H, to.stage ? *to.stage : L,
+                                        to.stage != nullptr, w.q8_inputs(), lin_hi_only(w));
+      grouped_conv(y, H, delta, 2 * TG, base, H, Tp, b.conv_group, x, H, B, true, st);
     }
+    norm_rows(x + size_t(to.from) * H, norm, to.rows, w, to.stage, to.y);
+  };
+  // The same for every row of every sequence, normed into dh: what w's GEMM reads (null: staged).
+  const auto conv_out = [&](const float* base, const Norm& norm, const Lin& w) -> const float* {
+    const bool stage = staged(w, H);
+    for (int i = 0; i < n; ++i) {
+      const SlicedLaunch own(L, stage, i * B, H, w.q8_inputs());
+      add_norm(i, base, norm, w, {0, B, df.dh + size_t(i) * B * H, stage ? &own.L : nullptr});
+    }
+    return stage ? nullptr : df.dh;
+  };
+
+  const int nqkv = (nh + 2 * nkv) * hd;
+  if (conv) {
+    const bool stage = staged(l.attn_proj, H);
+    if (j == 0) norm_rows(df.dx, l.norm, R, l.attn_proj, stage ? &L : nullptr, df.dh);  // later: the layer before's
+    project(stage ? nullptr : df.dh, l.attn_proj, 2 * TG, df.ddelta, 2 * TG);
+    project(conv_in(l.attn_base, l.w_qkv), l.w_qkv, nqkv, df.dproj, df.ld_dproj);
   } else {
-    rmsnorm(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, df.dh, H, B, H, st);
-    gemm(df.dh, H, l.w_qkv, nqkv, H, df.dproj, df.ld_dproj, B, false, L);
+    norm_project(df.dx, df.dh, df.dproj, df.ld_dproj, R, l.norm, l.w_qkv, nqkv, H, L, staged(l.w_qkv, H));
   }
-  attn_prep(df.dproj, df.ld_dproj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset,
-            l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, df.dq, kvr, st, 0, nullptr, 0,
-            MRoPE{}, nullptr, nullptr, 0.f, nullptr, &L);
-  if (context_join) CK(cudaStreamWaitEvent(st, context_join, 0));  // the context's K and V (kept_context_rows)
-  const bool split_o_q8 = fused && l.w_o.q8_inputs() && hd % 32 == 0 && can_stage_lin(l.w_o, nh * hd, B, L);
+  const bool split_o_q8 = l.w_o.q8_inputs() && hd % 32 == 0 && staged(l.w_o, nh * hd);
   const bool split_o = (fused && !l.w_o.q8_inputs() && (nh * hd) % 64 == 0) || split_o_q8;
-  attention(df.dq, kvr, nh, nkv, hd, B, causal, causal ? 0 : B, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0,
-            split_o ? nullptr : df.dact, df.ld_dact, s->own.part, kRoundSplits, L, 0, b.window, nullptr,
-            nullptr, FlashForms{}, split_o_q8);
-  float* const o_out = conv ? df.dtmp : df.dx;  // without convolutions the projection adds into the residual
-  if (split_o) gemm_presplit(l.w_o, H, nh * hd, o_out, H, B, !conv, L);
-  else gemm(df.dact, df.ld_dact, l.w_o, H, nh * hd, o_out, H, B, !conv, L);
-  if (conv) {
-    if (fused) {
-      const bool stage_mlp_proj = can_stage_lin(l.mlp_proj, H, B, L);
-      grouped_conv_add_rmsnorm(df.dtmp, H, df.ddelta + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H, Tp, b.conv_group,
-                               df.dx, H, B, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, 0, B, df.dh, H, L,
-                               stage_mlp_proj, l.mlp_proj.q8_inputs(), lin_hi_only(l.mlp_proj));
-      if (stage_mlp_proj) gemm_presplit(l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
-      else gemm(df.dh, H, l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
-    } else {
-      grouped_conv(df.dtmp, H, df.ddelta + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H, Tp, b.conv_group, df.dx, H, B,
-                   true, st);
-      rmsnorm(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, df.dh, H, B, H, st);
-      gemm(df.dh, H, l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
-    }
+  for (int i = 0; i < n; ++i) {
+    flyx_seq* s = g.seq[size_t(i)];
+    const size_t r = size_t(i) * B;
+    const KvRef kvr = s->kv[size_t(b.kv)].draft_ref(j);
+    float* const q = df.dq + r * nh * hd;
+    attn_prep(df.dproj + r * df.ld_dproj, df.ld_dproj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w,
+              l.q_norm.offset, l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, q, kvr, st, 0,
+              nullptr, 0, MRoPE{}, nullptr, nullptr, 0.f, nullptr, &L);
+    if (j == 0 && context_join) CK(cudaStreamWaitEvent(st, context_join, 0));  // the context's K and V
+    const SlicedLaunch own(L, split_o, int(r), nh * hd, split_o_q8);
+    attention(q, kvr, nh, nkv, hd, B, b.causal, b.causal ? 0 : B, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0,
+              split_o ? nullptr : df.dact + r * df.ld_dact, df.ld_dact, g.part, kRoundSplits, own.L, 0, b.window,
+              nullptr, nullptr, FlashForms{}, split_o_q8);
   }
-  // The gate|up GEMM's input: the producer's rows staged in the scratch (null), else these; or its rows in dproj already
-  // (gu_done: norm_project's past the 16 rows mlp_glu_down fuses, whose norm may write them in NVFP4, norm_a4).
-  const float* gu_x = nullptr;
-  bool gu_done = false;
+  float* const y = conv ? df.dtmp : df.dx;  // without convolutions the projections add into the residual
+  if (split_o) gemm_presplit(l.w_o, H, nh * hd, y, H, R, !conv, L);
+  else gemm(df.dact, df.ld_dact, l.w_o, H, nh * hd, y, H, R, !conv, L);
+
+  const float* gu_x = nullptr;  // the gate|up GEMM's input (null: staged)
   if (conv) {
-    if (fused && can_stage_lin(l.w_gu, H, B, L)) {
-      grouped_conv_split(df.dh, H, df.ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, B, L, l.w_gu.q8_inputs(),
-                         lin_hi_only(l.w_gu));
-    } else {
-      grouped_conv(df.dh, H, df.ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, df.dhc, H, B, false, st);
-      gu_x = df.dhc;
-    }
-  } else if (fused && can_stage_lin(l.w_gu, H, B, L) && B > 16) {
-    norm_project(df.dx, df.dh, df.dproj, df.ld_dproj, B, l.post_norm, l.w_gu, 2 * I, H, L, true);
-    gu_done = true;
-  } else if (fused && can_stage_lin(l.w_gu, H, B, L)) {  // norm_project's rows of 16 or fewer: rmsnorm_split's
-    rmsnorm_split(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, B, H, L, l.w_gu.q8_inputs(), nullptr,
-                  lin_hi_only(l.w_gu));
+    project(conv_out(l.attn_base + out_conv, l.post_norm, l.mlp_proj), l.mlp_proj, 2 * TG, df.ddelta, 2 * TG);
+    gu_x = conv_in(l.mlp_base, l.w_gu);
   } else {
-    rmsnorm(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, df.dh, H, B, H, st);
-    gu_x = df.dh;
+    const bool stage = staged(l.w_gu, H);
+    if (!stage) gu_x = df.dh;
+    norm_rows(df.dx, l.post_norm, R, l.w_gu, stage ? &L : nullptr, stage ? nullptr : df.dh);
   }
-  if (gu_done) {
-    swiglu_split(df.dproj, df.ld_dproj, I, B, L, l.w_down.q8_inputs());
-    gemm_presplit(l.w_down, H, I, o_out, H, B, !conv, L);
-  } else if (fused) {
-    mlp_glu_down(gu_x, H, l.w_gu, l.w_down, H, I, df.dproj, df.ld_dproj, o_out, H, B, !conv, FLYX_MOE_SWIGLU, false,
-                 L);
+  if (fused) {
+    mlp_glu_down(gu_x, H, l.w_gu, l.w_down, H, I, df.dproj, df.ld_dproj, y, H, R, !conv, FLYX_MOE_SWIGLU, false, L);
   } else {
-    gemm(gu_x, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, B, false, L);
-    swiglu(df.dproj, df.ld_dproj, I, df.dact, df.ld_dact, B, st);
-    gemm(df.dact, df.ld_dact, l.w_down, H, I, o_out, H, B, !conv, L);
+    gemm(gu_x, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, R, false, L);
+    swiglu(df.dproj, df.ld_dproj, I, df.dact, df.ld_dact, R, st);
+    gemm(df.dact, df.ld_dact, l.w_down, H, I, y, H, R, !conv, L);
   }
-  if (conv) {
-    if (fused && next_norm && next_norm->norm) {
-      const Launch& norm_L = next_norm->stage_L ? *next_norm->stage_L : L;
-      grouped_conv_add_rmsnorm(df.dtmp, H, df.ddelta + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group,
-                               df.dx, H, B, next_norm->norm->w, next_norm->norm->offset, next_norm->norm->eps,
-                               next_norm->from, next_norm->rows, next_norm->y, H, norm_L, next_norm->stage,
-                               next_norm->q8, next_norm->hi_only);
-    } else {
-      grouped_conv(df.dtmp, H, df.ddelta + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group, df.dx, H, B,
-                   true, st);
-    }
+  if (j + 1 == b.layers()) {
+    for (int i = 0; i < static_cast<int>(last.size()); ++i)
+      add_norm(i, l.mlp_base + out_conv, b.norm, b.sel_hid, last[size_t(i)]);
+  } else if (conv) {
+    const auto& next = block<DFlashLayer>(m, b.first_layer + j + 1);
+    conv_out(l.mlp_base + out_conv, next.norm, next.attn_proj);
   }
 }
-
-}  // namespace
 
 // DSpine (backend_abi.h flyx_dspine_block, ops/dspine/ref.h): the rows the round's drafts need (no row reads a row
 // after it: a block of fewer rows drafts the same first drafts), each layer a Qwen3 layer attending causally (within
@@ -696,7 +687,6 @@ void dspine_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L,
   const auto* m = s->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
   const auto& head = block<HeadBlock>(m, b.head);
-  const KvBuf& kv = s->kv[size_t(b.kv)];
   const DSpineBridge& br = b.dspine;
   auto& d = s->drafter.block.dspine;
   const int B = std::min(b.block, width + 1), nr = B - 1;
@@ -706,7 +696,7 @@ void dspine_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L,
   embed_block_rows(E, s->dtok, df.dh, df.dx, H, B, st);
   for (int j = 0; j < b.layers(); ++j) {
     const auto& l = block<DFlashLayer>(m, b.first_layer + j);
-    block_layer(s, b, l, kv.draft_ref(j), B, b.causal, L, fused);  // causal within the block
+    block_layer({{&s, 1}, B, df, s->own.part}, b, j, L, fused);
     // The bridge's write; the last one's rows before it, their rms and gate projections are what the walk redoes.
     const bool last = j == b.layers() - 1;
     dspine_normalize(df.dx, H, br.eps, B, df.dh, d.rms, st);
@@ -750,7 +740,6 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   const auto* m = s->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
   const auto& head = block<HeadBlock>(m, b.head);
-  const KvBuf& kv = s->kv[size_t(b.kv)];
   // A chain wider than the block drafts from a wider block: width + 1 mask rows in one pass (basalt's wide block;
   // the drafter attends within its block both ways, or causally, at any count); from the anchor's row (draft_from 0)
   // every row drafts, so width rows.  Trees keep the block they were made for.
@@ -785,43 +774,11 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
                         : Scratch{};
   Launch L_sel_stage = L;
   if (sel_side) L_sel_stage.scratch = &sel_side_scr;
-  const bool conv_fuse = b.conv() && fused;
-  bool final_norm_done = false;
-  for (int j = 0; j < b.layers(); ++j) {
-    const auto& l = block<DFlashLayer>(m, b.first_layer + j);
-    NextDFlashNorm next{};
-    const NextDFlashNorm* next_ptr = nullptr;
-    if (conv_fuse) {
-      if (j + 1 < b.layers()) {
-        const auto& nl = block<DFlashLayer>(m, b.first_layer + j + 1);
-        next = {&nl.norm, 0, B, df.dh, can_stage_lin(nl.attn_proj, H, B, L), nl.attn_proj.q8_inputs(), nullptr,
-                lin_hi_only(nl.attn_proj)};
-        next_ptr = &next;
-      } else {
-        next = {&b.norm, off, nr, df.dh, sel_side || sel_presplit,
-                (sel_side || sel_presplit) && b.sel_hid.q8_inputs(), sel_side ? &L_sel_stage : nullptr,
-                (sel_side || sel_presplit) && lin_hi_only(b.sel_hid)};
-        next_ptr = &next;
-        final_norm_done = true;
-      }
-    }
-    block_layer(s, b, l, kv.draft_ref(j), B, b.causal, L, fused, conv_fuse && j > 0, next_ptr,
-                j == 0 ? context_join : nullptr);
-  }
-  // Rows draft_from.. predict tokens (width of them): unary top-k from the target head, then the
-  // selector walk (or tree).  The block's layers above run all B rows, the head only the rows whose drafts are
-  // used.
-  if (!final_norm_done) {
-    if (sel_side) {
-      rmsnorm_split(df.dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, nr, H, L_sel_stage,
-                    b.sel_hid.q8_inputs(), df.dh, lin_hi_only(b.sel_hid));
-    } else if (sel_presplit) {
-      rmsnorm_split(df.dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, nr, H, L,
-                    b.sel_hid.q8_inputs(), df.dh, lin_hi_only(b.sel_hid));
-    } else {
-      rmsnorm(df.dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, df.dh, H, nr, H, st);
-    }
-  }
+  // Rows draft_from.. predict tokens (width of them): unary top-k from the target head, then the selector walk (or
+  // tree).  The layers run all B rows, the norm after them and the head only the rows whose drafts are used.
+  const DraftNorm drafts{off, nr, df.dh, sel_side ? &L_sel_stage : sel_presplit ? &L : nullptr};
+  for (int j = 0; j < b.layers(); ++j)
+    block_layer({{&s, 1}, B, df, s->own.part}, b, j, L, fused, {&drafts, 1}, context_join);
   if (sel_presplit) gemm_presplit(b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
   if (sel_side) {
     Launch on = L_sel_stage;
@@ -844,7 +801,7 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
     gemm(df.dh, H, b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
   if (tree)
     selector_tree(s->P, s->cand, s->unary, b.sel_topk, hid, b.sel_rank, b.sel_pred, b.sel_succ, width, nr,
-                  s->oracle, s->drafts, s->tree, st, b.softcap, b.softcap_mode, s->G, s->tree_cal_dev, s->draft_prob,
+                  s->oracle, s->drafts, s->tree, st, b.softcap, b.softcap_mode, s->tree_cal_dev, s->draft_prob,
                   s->draft_margin, s->walk_table(b));
   else
     selector_walk(s->P, s->cand, s->unary, b.sel_topk, hid, b.sel_rank, b.sel_pred, b.sel_succ, width, s->oracle,
@@ -2388,7 +2345,6 @@ void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, boo
   }
 }
 
-namespace {
 void attn_out_project_fused(const Pass& ps, const AttnBlock& a, int R, int ldu, bool split, bool fused) {
   const RowView& rv = ps.v;
   const int H = a.hidden, w = a.nh * a.hd;
@@ -2408,8 +2364,6 @@ void attn_out_project_fused(const Pass& ps, const AttnBlock& a, int R, int ldu, 
   }
   attn_out_project(rv, a, R, ldu, split);
 }
-
-}  // namespace
 
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   const bool orig_fused = fused;
@@ -4558,13 +4512,17 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   const bool staged_up_i8 = !can_act_i8 && pass_up && w16 && skip_norm && hc.rank == 256 && opts(L).i8_row != 0 &&
                             sc->row_scale && gemm_i8_row_tma_supported();
   if (fused) {
-    const bool stage_down =
-        pass_up ? stage_rows : can_stage_lin(down_w, W, R, L) && (!down_w.q8_inputs() || H % 32 == 0);
-    const bool down_q8 = !fast_hc_down_i8 && stage_down && R <= FLYX_MAX_ROWS && hc.rank > 0 && W % 32 == 0 &&
-                         L.scratch->q8 && L.scratch->q8_scale && L.scratch->q8_sums &&
+    // The rows of a round, 16 or fewer and a wide round's alike, take hc_down_silu_q8 where the weights are Q8_0: it
+    // adds in an order of its own, so a wide round's rows through gemm would not have a narrow round's bits.
+    const bool down_q8 = !fast_hc_down_i8 && !pass_up && (R <= FLYX_MAX_ROWS || L.round_rows) && hc.rank > 0 &&
+                         H % 32 == 0 && L.scratch && L.scratch->q8 && L.scratch->q8_scale && L.scratch->q8_sums &&
+                         size_t(R) * size_t(W) <= L.scratch->q8_round_cap &&
                          (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0 && down_w.packed() &&
                          down_w.blk.size() == 1 && down_w.blk[0].dtype == FLYX_DT_GGML_Q8_0 && down_w.blk[0].q8 &&
                          (reinterpret_cast<uintptr_t>(down_w.blk[0].data) & 15u) == 0;
+    const bool stage_down = pass_up ? stage_rows
+                                    : down_q8 || (can_stage_lin(down_w, W, R, L) &&
+                                                  (!down_w.q8_inputs() || H % 32 == 0));
     const bool inj_q8 = down_q8 && hc.phase == FLYX_HC_MIX && !stacked_di && hc.inject.packed() &&
                         hc.inject.blk.size() == 1 && hc.inject.blk[0].dtype == FLYX_DT_GGML_Q8_0 &&
                         hc.inject.blk[0].q8 && (reinterpret_cast<uintptr_t>(hc.inject.blk[0].data) & 15u) == 0;
@@ -4619,25 +4577,26 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     if (fast_hc_down_i8) {
       // down_inject + split (+ optional act_i8) already ran above
     } else if (down_q8) {
-      if (stacked_di) {
-        hc_down_silu_q8(down_w.blk[0], nullptr, nullptr, nullptr, b.act, b.hc_inject, R, C, H, hc.rank, L);
-      } else if (hc.phase == FLYX_HC_MIX) {
-        const bool inj_bf16 = !hc.inject.packed() && !hc.inject.q && hc.inject.w != nullptr &&
-                              (reinterpret_cast<uintptr_t>(hc.inject.w) & 15u) == 0 &&
-                              (reinterpret_cast<uintptr_t>(b.hc_norm) & 15u) == 0;
-        if (inj_q8) {
-          hc_down_silu_q8(down_w.blk[0], &hc.inject.blk[0], nullptr, nullptr, b.act, b.hc_inject, R, C, H, hc.rank, L);
-        } else if (inj_bf16) {
-          hc_down_silu_q8(down_w.blk[0], nullptr, hc.inject.w, b.hc_norm, b.act, b.hc_inject, R, C, H, hc.rank, L);
-        } else {
-          hc_down_silu_q8(down_w.blk[0], nullptr, nullptr, nullptr, b.act, nullptr, R, C, H, hc.rank, L);
-          if (inject_staged_decode)
-            gemm_presplit(hc.inject, C, W, b.hc_inject, C, R, false, L);
-          else
-            gemm(b.hc_norm, W, hc.inject, C, W, b.hc_inject, C, R, false, L);
+      // The staged rows, 16 a launch.
+      const auto down_silu = [&](const BlockMat* inject_q8, const bf16* inject_bf16, float* inject_out) {
+        for (int at = 0; at < R; at += FLYX_MAX_ROWS) {
+          const Scratch staged = slice_scratch(*L.scratch, at, W, true);
+          Launch part = L;
+          part.scratch = &staged;
+          hc_down_silu_q8(down_w.blk[0], inject_q8, inject_bf16, inject_bf16 ? b.hc_norm + size_t(at) * W : nullptr,
+                          b.act + size_t(at) * hc.rank, inject_out ? inject_out + size_t(at) * C : nullptr,
+                          std::min(FLYX_MAX_ROWS, R - at), C, H, hc.rank, part);
         }
-      } else {
-        hc_down_silu_q8(down_w.blk[0], nullptr, nullptr, nullptr, b.act, nullptr, R, C, H, hc.rank, L);
+      };
+      const bool inj_bf16 = hc.phase == FLYX_HC_MIX && !stacked_di && !hc.inject.packed() && !hc.inject.q &&
+                            hc.inject.w != nullptr && (reinterpret_cast<uintptr_t>(hc.inject.w) & 15u) == 0 &&
+                            (reinterpret_cast<uintptr_t>(b.hc_norm) & 15u) == 0;
+      const bool with_inject = stacked_di || inj_q8 || inj_bf16;
+      down_silu(inj_q8 ? &hc.inject.blk[0] : nullptr, inj_bf16 ? hc.inject.w : nullptr,
+                with_inject ? b.hc_inject : nullptr);
+      if (hc.phase == FLYX_HC_MIX && !with_inject) {
+        if (inject_staged_decode) gemm_presplit(hc.inject, C, W, b.hc_inject, C, R, false, L);
+        else gemm(b.hc_norm, W, hc.inject, C, W, b.hc_inject, C, R, false, L);
       }
     } else if (stacked_di) {
       if (stage_down) gemm_presplit(down_w, down_n, W, b.proj, down_n, R, false, L);

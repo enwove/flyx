@@ -606,7 +606,7 @@ void test_slice_boundary() {
     return widths;
   };
   check(full_widths(1024, 256, {4, 16}) == std::vector<int>{256}, "exact power-of-two boundary appears once");
-  check(full_widths(1025, 512, {4, 16}) == std::vector<int>({512, 272}),
+  check(full_widths(1025, 512, {4, 16}) == std::vector<int>({512, 288}),
         "one extra row retains an aligned full-pass alternative");
   check(full_widths(1025, 256, {4, 16}) == std::vector<int>{256},
         "past the slice count at the cap: the pass is cut at the cap (5 sub-passes), alignment never past it");
@@ -614,8 +614,13 @@ void test_slice_boundary() {
   check(full_widths(1025, 512, {1, 16}).empty(), "pass-by-pass admission excludes multi-slice shapes");
   check(full_widths(1025, 512, {}) == std::vector<int>({512, 256, 128, 64, 32, 16}),
         "unrestricted search preserves the default width grid");
-  check(full_widths(813, 512, {3, 16}) == std::vector<int>({512, 272}),
+  check(full_widths(813, 512, {3, 16}) == std::vector<int>({512, 288}),
         "the boundary follows the slice count and row alignment");
+  check(full_widths(16542, 16384, {8, 1}) == std::vector<int>({16384, 8192, 4096, 2304}),
+        "the boundary is whole tiles of 256 rows, not 2,068 rows");
+  check(full_widths(16542, 16384, {8, 512}) == std::vector<int>({16384, 8192, 4096, 2560}),
+        "an alignment coarser than an eighth of the boundary is the grid");
+  check(full_widths(813, 512, {3, 1}) == std::vector<int>({512, 288}), "a narrow boundary has a grid of 32 rows");
 }
 
 // A long prompt's layer-major passes hold as many sub-passes as their rows need at the kernel cap (kSearchSlices bounds

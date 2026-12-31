@@ -55,7 +55,7 @@ class LayerBinding {
     pg.count = ge.count;
     pg.resident = resident;
     pg.host_read = host_read;
-    bind_paged_group_mats(pg, ge.layout, base, ge.count);
+    ge.layout.bind(pg, base, ge.count);
 
     if (resident) {
       resident_experts_ += ge.count;
@@ -162,10 +162,10 @@ class LayerBinding {
   }
 
   void upload_tables() {
-    upload(el_.dev_bases, el_.last_bases, bases_);
-    if (upload(el_.dev_hosts, el_.last_hosts, hosts_)) pub_.hosts_changed = true;
-    upload(el_.dev_resident, el_.last_resident, on_device_);
-    upload(el_.dev_cpu_ok, el_.last_cpu_ok, cpu_ok_);
+    upload(el_.dev_bases.get(), el_.last_bases, bases_);
+    if (upload(el_.dev_hosts.get(), el_.last_hosts, hosts_)) pub_.hosts_changed = true;
+    upload(el_.dev_resident.get(), el_.last_resident, on_device_);
+    upload(el_.dev_cpu_ok.get(), el_.last_cpu_ok, cpu_ok_);
   }
 
   WeightPublish& pub_;

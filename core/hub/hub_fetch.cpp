@@ -590,7 +590,7 @@ bool describe(const std::string& repo, const std::string& revision, Repo* out, s
     }
   }
   std::string untrusted;
-  if (detail::from_cache(repo, r.revision, &r, allow_path, nullptr, &untrusted)) {
+  if (detail::from_cache(repo, r.revision, &r, allow_path, {}, &untrusted)) {
     *out = std::move(r);
     return true;
   }

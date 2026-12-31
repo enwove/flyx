@@ -715,7 +715,7 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   m->paged_weights->last_decode_expert_bases.clear();
   m->paged_weights->last_decode_expert_gather.clear();
   m->paged_weights->last_decode_ring_base = nullptr;
-  m->paged_weights->last_decode_ring_stride = 0;
+  m->paged_weights->last_decode_ring_slots = {};
   m->paged_weights->last_decode_ring_objs.clear();
 }
 
@@ -801,7 +801,7 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
       },
       st);
   // Upload patched dev_bases table on `st` (same kernel stream, strictly ordered after staged copies).
-  write_paged_ptr_table(found->dev_bases, patched_bases.data(), int(patched_bases.size()), st);
+  write_paged_ptr_table(found->dev_bases.get(), patched_bases.data(), int(patched_bases.size()), st);
   found->last_bases = std::move(patched_bases);
 }
 

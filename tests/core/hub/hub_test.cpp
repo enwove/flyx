@@ -780,7 +780,8 @@ void cached_allow_path_guard() {
   const std::string snap_ok = snaps_ok + "/" + commit_ok;
 
   flyx::hub::CacheFs fake_fs;
-  fake_fs.root_override = root;
+  fake_fs.root = root;
+  fake_fs.is_symlink = [](const fs::path&, std::error_code&) { return false; };  // the paths are not on the disk
   fake_fs.is_directory = [&](const fs::path& p, std::error_code&) {
     record_if_blocked(p, "is_directory");
     const std::string s = norm(p);
@@ -827,7 +828,7 @@ void cached_allow_path_guard() {
   auto allow = [](std::string_view p) {
     return p.find("blocked") == std::string_view::npos && p.find("evil") == std::string_view::npos;
   };
-  const auto snaps = flyx::hub::cached(allow, &fake_fs);
+  const auto snaps = flyx::hub::cached(allow, fake_fs);
   check(touched_blocked.empty(),
         "hub::cached never invokes target-following fs ops on blocked repos/commits/entries (touched=" +
             std::to_string(touched_blocked.size()) + ")");
@@ -846,7 +847,7 @@ void cached_allow_path_guard() {
     std::replace(s.begin(), s.end(), '\\', '/');
     return allow(p) && s.find("refs/main") == std::string::npos && s.find("config.json") == std::string::npos;
   };
-  const auto snaps2 = flyx::hub::cached(deny_meta, &fake_fs);
+  const auto snaps2 = flyx::hub::cached(deny_meta, fake_fs);
   check(reads.empty() && snaps2.size() == 1 && !snaps2[0].current && snaps2[0].architectures.empty(),
         "hub::cached skips reading refs/main and config.json when blocked by allow_path");
 
@@ -880,7 +881,7 @@ void cached_allow_path_guard() {
     for (const auto& e : entries)
       if (!visit(e)) break;
   };
-  const auto sym_snaps = flyx::hub::cached({}, &sym_fs);
+  const auto sym_snaps = flyx::hub::cached({}, sym_fs);
   check(descended_links.empty() && sym_snaps.size() == 1 && sym_snaps[0].files.size() == 1 &&
             sym_snaps[0].files[0].path == "good-Q4_K_M.gguf",
         "hub::cached never descends into directory symlinks while preserving file symlinks to blobs");
@@ -905,10 +906,10 @@ void cached_allow_path_guard() {
       for (const auto& e : entries)
         if (!visit(e)) break;
     };
-    const auto listed = flyx::hub::cached({}, &root_link_fs);
+    const auto listed = flyx::hub::cached({}, root_link_fs);
     flyx::hub::Repo resolved;
-    const bool got_main = flyx::hub::detail::from_cache("acme/good", "main", &resolved, {}, &root_link_fs);
-    const bool got_commit = flyx::hub::detail::from_cache("acme/good", commit_ok, &resolved, {}, &root_link_fs);
+    const bool got_main = flyx::hub::detail::from_cache("acme/good", "main", &resolved, {}, root_link_fs);
+    const bool got_commit = flyx::hub::detail::from_cache("acme/good", commit_ok, &resolved, {}, root_link_fs);
     check(listed.empty() && !got_main && !got_commit && enumerated_under.empty(),
           "linked " + label + " root directory is rejected before enumerating snapshot entries");
   }
@@ -1037,12 +1038,12 @@ void secondary_cache_policy_and_traversal(const fs::path& tmp) {
     for (const auto& [label, target] : std::vector<std::pair<std::string, fs::path>>{
              {"repo", repo}, {"snapshots", snaps}, {"commit", snap}, {"blobs", blobs}}) {
       flyx::hub::CacheFs linked_fs;
-      linked_fs.root_override = from_path(cache);
+      linked_fs.root = from_path(cache);
       const std::string linked_norm = norm(from_path(target));
       linked_fs.is_symlink = [&](const fs::path& p, std::error_code&) { return norm(from_path(p)) == linked_norm; };
       uint64_t freed = 0;
       std::string err;
-      check(!flyx::hub::remove_cached("acme/rmroot", commit_a, {"victim.gguf"}, &freed, &err, {}, &linked_fs) &&
+      check(!flyx::hub::remove_cached("acme/rmroot", commit_a, {"victim.gguf"}, &freed, &err, {}, linked_fs) &&
                 fs::exists(snap / "victim.gguf") && fs::exists(blob),
             "remove_cached rejects linked " + label + " root without deleting files: " + err);
     }
@@ -1058,7 +1059,7 @@ void secondary_cache_policy_and_traversal(const fs::path& tmp) {
       bool canon_err_hit = false;
       const std::string other_entry = norm(from_path(snap_b / "model.gguf"));
       flyx::hub::CacheFs canon_err_fs;
-      canon_err_fs.root_override = from_path(cache);
+      canon_err_fs.root = from_path(cache);
       canon_err_fs.is_symlink = [&](const fs::path& p, std::error_code& ec) {
         if (norm(from_path(p)) == other_entry) return true;
         const auto st = fs::symlink_status(p, ec);
@@ -1078,7 +1079,7 @@ void secondary_cache_policy_and_traversal(const fs::path& tmp) {
       };
       uint64_t freed = 0;
       std::string err;
-      check(flyx::hub::remove_cached("acme/iderr-sym", commit_a, {"model.gguf"}, &freed, &err, {}, &canon_err_fs) &&
+      check(flyx::hub::remove_cached("acme/iderr-sym", commit_a, {"model.gguf"}, &freed, &err, {}, canon_err_fs) &&
                 canon_err_hit && !fs::exists(snap_a / "model.gguf") && fs::exists(blob) &&
                 read_all(snap_b / "model.gguf") == payload,
             "remove_cached retains blob when canonicalizing another snapshot symlink errors: " + err);
@@ -1089,7 +1090,7 @@ void secondary_cache_policy_and_traversal(const fs::path& tmp) {
       bool eq_err_hit = false;
       const std::string other_entry = norm(from_path(snap_b / "model.gguf"));
       flyx::hub::CacheFs eq_err_fs;
-      eq_err_fs.root_override = from_path(cache);
+      eq_err_fs.root = from_path(cache);
       eq_err_fs.equivalent = [&](const fs::path& a, const fs::path& b, std::error_code& ec) {
         if (norm(from_path(a)) == other_entry || norm(from_path(b)) == other_entry) {
           eq_err_hit = true;
@@ -1100,7 +1101,7 @@ void secondary_cache_policy_and_traversal(const fs::path& tmp) {
       };
       uint64_t freed = 0;
       std::string err;
-      check(flyx::hub::remove_cached("acme/iderr-eq", commit_a, {"model.gguf"}, &freed, &err, {}, &eq_err_fs) &&
+      check(flyx::hub::remove_cached("acme/iderr-eq", commit_a, {"model.gguf"}, &freed, &err, {}, eq_err_fs) &&
                 eq_err_hit && !fs::exists(snap_a / "model.gguf") && fs::exists(blob) &&
                 read_all(snap_b / "model.gguf") == payload,
             "remove_cached retains blob when fs::equivalent errors on another snapshot entry: " + err);

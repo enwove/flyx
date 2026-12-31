@@ -38,10 +38,6 @@ size_t pairs_values(int rows, int k_max) { return size_t(rows < 8 ? 2 * rows : 1
 // A prefill GEMM's runs of K side by side: 24 MB of their sums (the 4B's 2560-column layers at 512 rows in four runs
 // take 21 MB; a pass that needs more folds its runs onto y in order, fold_runs), and the tiles' counters.
 constexpr size_t kQ8PartsFloats = size_t(6) << 20;
-// A round's GEMM whose streams are split among blocks: the most columns a launch takes (a wider layer, an output head,
-// takes slices of them in turn): the 27B's MLP gate and up in one run, 34816.
-constexpr int kRoundPartsColumns = 36864;
-static_assert(kRoundCounts == kRoundPartsColumns / 8, "a counter for each tile of 8 of a split launch's columns");
 constexpr uintptr_t kScratchAlign = 256;
 
 }  // namespace
@@ -113,7 +109,9 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   // Dedicated zeroed tile counters and per-row scales (tiny, shared across paths).
   s->row_scale = c.take<float>(size_t(std::max(rows, 16) + 3) / 4 * 4, 16);
   // Shared by split Q8 round GEMMs (k_round_blocks_split) and fused relative-attention round combine (k_rel_round_gqa).
-  s->round_count_cap = kRoundCounts;
+  // A counter for each tile of 8 columns of a split launch: the model's widest layer in one (an output head, wider than
+  // any, takes slices of as many in turn).
+  s->round_count_cap = std::max(kRoundCounts, (size_t(room.columns) + 7) / 8);
   s->round_count = c.take<int>(s->round_count_cap, 16);
   // The NVFP4 TMA GEMM's split partial sums (ScratchRoom::fp4_parts): dedicated as the counters are, so no staging
   // area a launch's inputs may lie in (a wide round's rows, a GLU's) is ever written under them.
@@ -157,9 +155,9 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   s->q8_glu_scale = ca.take<float>(s->q8_glu_cap / 32, 256);
   s->q8_glu_sums = ca.take<float>(s->q8_glu_cap / 16, 256);
   s->q8_glu = ca.take<int8_t>(s->q8_glu_cap, 256);
-  if (q8_parts) {  // a round's split streams (k_round_blocks_split): 4 sets of 16 rows, kRoundPartsColumns a launch
+  if (q8_parts) {  // a round's split streams (k_round_blocks_split): 4 sets of 16 rows, round_count_cap tiles a launch
     // (a wide round's launch: of its rows, ScratchRoom::wide_rows)
-    s->round_parts_cap = size_t(4) * std::clamp(room.wide_rows, 16, kRoundWideRows) * kRoundPartsColumns;
+    s->round_parts_cap = size_t(4) * std::clamp(room.wide_rows, 16, kRoundWideRows) * 8 * s->round_count_cap;
     s->round_parts = ca.take<float>(s->round_parts_cap, 256);
     s->side_parts_cap = size_t(4) * 16 * kSideColumns;  // a launch on the side stream (side_scratch)
     s->side_parts = ca.take<float>(s->side_parts_cap, 256);

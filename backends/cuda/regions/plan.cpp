@@ -1416,9 +1416,9 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     row_scope.on_step_end(0);
     step_open = false;
   };
-  // A decode plan streaming dense weights or running dense MLPs on the CPU: each streamed layer, or a CPU layer's rest,
-  // copied a layer ahead into the decode dense ring, bound ahead of its first node (bind_weights.h decode_dense_*).
-  // Under segmented graph capture, the outer runner owns DecodeDenseRoundGuard and acquires strictly between segments.
+  // A decode plan streaming dense weights or running dense MLPs on the CPU: the decode dense ring copies each streamed
+  // layer, or a CPU layer's rest, ahead of the nodes that read it (bind_weights.h decode_dense_*).  Under segmented
+  // graph capture, the outer runner owns DecodeDenseRoundGuard and turns the ring strictly between segments.
   const bool dense_ring = ps.round && !carry && s->m->paged_streamed_dense_decode;
   paged::DecodeDenseRoundGuard dense_ring_guard(bm, ps.p, begin, end, cur.v.L.st, dense_ring);
   // A drafted round's start: the fold the round before it left, beside its drafting, joined ahead of its target's
@@ -1501,14 +1501,16 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     // a step that closes)
     size_t ahead = closes_step && row_scope.rows_active() ? kNoNode : next_run(ps, i, end);
     if (ahead != kNoNode && on_last_rows(ahead) != lasts) ahead = kNoNode;
+    if (dense_ring && ahead != kNoNode && paged::decode_dense_lands_at(bm, nd.block, ps.p->nodes[ahead].block))
+      ahead = kNoNode;
     before_node(at, i, ahead, carry ? end : kNoNode);
     // The next node in this node's step with no step boundary (and no paged rows' rebinding) between: what this node
     // leaves in the step's workspace is still bound when it runs (moe_layer's sum left for the HC SCATTER).
     at.res->next_in_step = ahead != kNoNode && sp && i + 1 < begin + sp->end && !row_scope.rows_active();
-    // Before switching ring slots: join any side-stream reads and flush all deferred cross-layer work so every
-    // kernel reading the previous layer's slot is submitted on cur.v.L.st ahead of its refill mark.
+    // Before the ring turns: join any side-stream reads and flush all deferred work, so every kernel reading the slot
+    // the ring fills next is submitted on cur.v.L.st ahead of its refill mark.
     if (dense_ring && nd.kind == FLYX_NODE_RUN && blk) {
-      if (paged::decode_dense_will_switch(bm, nd.block)) {
+      if (paged::decode_dense_turns(bm, nd.block)) {
         if (res_state.expert_work) {
           CK(cudaStreamWaitEvent(cur.v.L.st, s->expert_side.join, 0));
           res_state.expert_work = false;
@@ -1520,7 +1522,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
         flush_all_pending(cur);
         res_state.clear_staged();
       }
-      paged::decode_dense_acquire(bm, nd.block, cur.v.L.st);
+      paged::decode_dense_turn(bm, nd.block, cur.v.L.st);
     }
     if (lasts) {
       s->position = pass_at.position + last_first;

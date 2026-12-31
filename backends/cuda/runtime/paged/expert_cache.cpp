@@ -164,8 +164,8 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
         t.cpu_busy = busy++;
       }
       t.due = reinterpret_cast<uint32_t*>(device + l.image_at + due_at(el.n_experts));
-      mirror.layers[at] = {reinterpret_cast<int32_t*>(device + l.image_at), t.due, el.dev_bases, el.dev_hosts,
-                           el.dev_resident};
+      mirror.layers[at] = {reinterpret_cast<int32_t*>(device + l.image_at), t.due, el.dev_bases.get(),
+                           el.dev_hosts.get(), el.dev_resident.get()};
       t.head = im.head;
       t.slot_expert = im.slot_expert;
       t.slot_used = im.slot_used;
@@ -179,7 +179,7 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
       t.most_slots = cache.most_slots;
       t.room_experts = room_count;
       t.bytes = cache.bytes;
-      t.ahead = el.layout.dn_data_off;
+      t.ahead = el.layout.down.at.data_off;
       l.prompt_seen.assign(size_t(el.n_experts), 0);
     }
   }
@@ -378,7 +378,7 @@ void sync_expert_cache(flyx_bmodel* m) {
     copy_on_stream(c.host, c.device, c.image_bytes, cudaMemcpyDeviceToHost, s);
     for (size_t li = 0; li < c.layers.size(); ++li)
       if (c.layers[li].live)
-        copy_on_stream(c.places + li * kExpertCacheExperts, st.expert_layers[li].dev_hosts,
+        copy_on_stream(c.places + li * kExpertCacheExperts, st.expert_layers[li].dev_hosts.get(),
                        size_t(st.expert_layers[li].n_experts) * sizeof(const uint8_t*), cudaMemcpyDeviceToHost, s);
   });
   rt.lanes().sync(FenceStream::kD2H);
