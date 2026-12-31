@@ -900,7 +900,7 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
         if (lane < nb) {
           const int local_col = pass * WARPS + warp;
           s_act[lane][local_col] = moe_act_of<false>(mact, situ_beta, situ_linear_beta, my_g, my_u, e,
-                                                        col_base + local_col, I, exact_situ);
+                                                     col_base + local_col, I, exact_situ);
         }
         if (pass + 1 < PASSES) {
           wn0 += size_t(WARPS) * q_row_stride;
@@ -1057,7 +1057,7 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
         s_act[b][local_col] = relu2(my_g, mact.b);  // mact RELU2's: b its limit
       } else {
         s_act[b][local_col] = moe_act_of<false>(mact, situ_beta, situ_linear_beta, my_g, my_u, e,
-                                                   col_base + local_col, I, exact_situ);
+                                                col_base + local_col, I, exact_situ);
       }
     }
   }
@@ -1932,10 +1932,10 @@ __global__ void __launch_bounds__(512 / MT)
         float& o = out[size_t(pids[r]) * ld_out + col];
         if constexpr (FUSE_ACT && MT == 2)
           o = moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, vg[mi][e4], vu[mi][e4], e_global, col, I_or_H,
-                                  exact_situ != 0);
+                               exact_situ != 0);
         else if constexpr (FUSE_ACT)
           o = moe_act_call<MACT>(mact, situ_beta, situ_linear_beta, vg[mi][e4], vu[mi][e4], e_global, col,
-                                       I_or_H, exact_situ != 0);
+                                 I_or_H, exact_situ != 0);
         else
           o = vg[mi][e4];
       }
@@ -2229,8 +2229,7 @@ size_t moe_wide_room() {
 
 // The MMA kernels on tasks of `rows` rows (16, or 32 where moe_wide_rows gives them: always the wide kernel's two
 // tiles a task): a wide round's 17..64 rows, a pass's on a type without the prompt kernel or with option moe_mmq=0.
-// mact: the block's activation, as SiTU's two betas (moe.cuh moe_situ_beta) where MACT is not
-// set.
+// mact: the block's activation, as SiTU's two betas (moe.cuh moe_situ_beta) where MACT is not set.
 template <class F, bool FUSE_ACT, bool IS_DOWN, bool MACT = false>
 void launch_mma_q8(const ExpertMat& W, int I_or_H, int K, int top_k, MoeAct mact, float* out, int ld_out,
                    const MoeScratch* sc, int max_tiles, int rows, cudaStream_t st, bool exact_situ = false,
@@ -2633,7 +2632,7 @@ __global__ void __launch_bounds__(32 * kMmqWarps, kMmqTwoBlocks && sizeof(MoeMmq
         o[col] = v;
       } else if (fuse) {
         o[col] = moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, v, acc[NP - 1][sl][e4] * rs_u, e_global, col,
-                                     I_or_H, false);
+                                  I_or_H, false);
       } else {
         o[col] = v;
         if (col + I_or_H < N_exp) o[col + I_or_H] = acc[NP - 1][sl][e4] * rs_u;  // an odd count's last half is short
