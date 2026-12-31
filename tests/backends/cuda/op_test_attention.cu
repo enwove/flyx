@@ -3589,7 +3589,7 @@ void test_attention_tree(int hd, int nh, int nkv, int ctx) {
 namespace {
 
 // Sliding-window attention (k_attention_rows_mma for rounds R <= 16, k_flash_gqa EXT / k_flash_prefill_pipe /
-// k_flash_prefill512 for prefill R = 100): verifies Gate 1 (vs float64 ops::attend_range / ops::attend_range_sink),
+// k_flash_prefill512 for prefill R = 100): verifies Gate 1 (vs float64 ops::attend_range),
 // ring-buffer wrap-around bit-exactness (ring == window + 128 vs flat ring == 0), Gate 4 row-count independence (R = 1
 // vs R = 4, 8, 16), per-head fallback (rows_mma = false), and prefill chunk invariance (splitting R = 100 across tile
 // boundaries).
@@ -3637,11 +3637,8 @@ void swa_case(int nh, int nkv, int hd, int window, int pos, bool sinks) {
     const int from = std::max(0, qpos + 1 - window);
     for (int h = 0; h < nh; ++h) {
       double* o = &want_ref[(ri * nh + h) * hd];
-      if (sinks)
-        ops::attend_range_sink(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), from, qpos + 1, nkv, hd, h / G,
-                               scale, sink[size_t(h)], o);
-      else
-        ops::attend_range(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), from, qpos + 1, nkv, hd, h / G, scale, o);
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), from, qpos + 1, nkv, hd, h / G, scale, o,
+                        sinks ? sink[size_t(h)] : -INFINITY);
     }
   }
   const Vec want16(want_ref.begin(), want_ref.begin() + ptrdiff_t(size_t(R_round) * qw));
@@ -3839,11 +3836,8 @@ void swa_tree_case(int nh, int nkv, int hd, int window, int pos, bool sinks, boo
     }
     for (int h = 0; h < nh; ++h) {
       double* o = &want[(size_t(r) * nh + h) * hd];
-      if (sinks)
-        ops::attend_range_sink(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 0, len, nkv, hd, h / G, scale,
-                               sink[size_t(h)], o);
-      else
-        ops::attend_range(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 0, len, nkv, hd, h / G, scale, o);
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], Kr.data(), Vr.data(), 0, len, nkv, hd, h / G, scale, o,
+                        sinks ? sink[size_t(h)] : -INFINITY);
     }
   }
 
@@ -4280,11 +4274,8 @@ void flash_packed_case(int hd, int nh, int nkv, int rows, int ctx, bool fp8, int
       const int qpos = ctx + r, from = window > 0 ? std::max(0, qpos + 1 - window) : 0;
       const double* qr = &q[(size_t(r) * nh + h) * hd];
       double* o = &want[(size_t(r) * nh + h) * hd];
-      if (sinks)
-        ops::attend_range_sink(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale,
-                               sink[size_t(h)], o);
-      else
-        ops::attend_range(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale, o);
+      ops::attend_range(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale, o,
+                        sinks ? sink[size_t(h)] : -INFINITY);
       for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
     }
   float *dq = up(q), *dgate = up(gate), *dsink = sinks ? up(sink) : nullptr;
@@ -4408,11 +4399,8 @@ void flash_tiles_case(int hd, int nh, int nkv, int rows, int ctx, bool fp8, int 
       const int qpos = ctx + r, from = window > 0 ? std::max(0, qpos + 1 - window) : 0;
       const double* qr = &q[(size_t(r) * nh + h) * hd];
       double* o = &want[(size_t(r) * nh + h) * hd];
-      if (sinks)
-        ops::attend_range_sink(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale,
-                               sink[size_t(h)], o);
-      else
-        ops::attend_range(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale, o);
+      ops::attend_range(qr, cache.K.data(), cache.V.data(), from, qpos + 1, nkv, hd, h / G, scale, o,
+                        sinks ? sink[size_t(h)] : -INFINITY);
       for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
     }
   float *dq = up(q), *dgate = up(gate), *dsink = sinks ? up(sink) : nullptr;
@@ -4750,10 +4738,8 @@ void rows_packed_case(int hd, int G, int nkv, int ctx, bool fp8, int window, boo
       const int n = keys_of(r, &lo), end = lo + n;
       const double* qr = &q[(size_t(r) * nh + h) * hd];
       double* o = &want[(size_t(r) * nh + h) * hd];
-      if (sinks)
-        ops::attend_range_sink(qr, cache.K.data(), cache.V.data(), lo, end, nkv, hd, h / G, scale, sv[size_t(h)], o);
-      else
-        ops::attend_range(qr, cache.K.data(), cache.V.data(), lo, end, nkv, hd, h / G, scale, o);
+      ops::attend_range(qr, cache.K.data(), cache.V.data(), lo, end, nkv, hd, h / G, scale, o,
+                        sinks ? sv[size_t(h)] : -INFINITY);
       if (gate)
         for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gv[(size_t(r) * nh + h) * hd + d]);
     }

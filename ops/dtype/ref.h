@@ -208,40 +208,27 @@ inline uint8_t e4m3_nearest(float v) {
   const int up = q >= 16, m = int(q) - 8 * (1 + up);
   return uint8_t(std::min(((E + up + 7) << 3) | m, 0x7E));
 }
-// Round a row as NVFP4 weights hold their inputs in passes of more than FLYX_MAX_ROWS rows (FLYX_ACT_NVFP4_BF16,
-// the W4A4 kernels): from the float32 values the kernels hold, one rounding (bf16 first before, a
-// second rounding, coarser than llama.cpp's); a row scale g = 6 * 448 / m (m the row's largest magnitude: every
-// block scale stays within e4m3); per 16 values an e4m3 scale s = nearest((b / 6) g) (b their largest magnitude)
-// and each value the nearest e2m1 code c of value * (g / s); the value is then c * s * (1 / g).  Every step in
-// float32 as the kernels compute it.
-inline void round_nvfp4(double* row, int K) {
-  std::vector<float> a(static_cast<size_t>(K));
-  float m = 0.f;
-  for (int k = 0; k < K; ++k) {
-    a[size_t(k)] = static_cast<float>(row[k]);
-    m = std::max(m, std::fabs(a[size_t(k)]));
+// Puts `count` values into `a` as the float32 the kernels hold; returns their largest magnitude.
+inline float as_floats(const double* x, int count, float* a) {
+  float largest = 0.f;
+  for (int i = 0; i < count; ++i) {
+    a[i] = static_cast<float>(x[i]);
+    largest = std::max(largest, std::fabs(a[i]));
   }
-  const float g = m > 0.f ? (6.f * 448.f) / m : 1.f, inv = 1.f / g;
-  for (int b = 0; b < K / 16; ++b) {
-    float bm = 0.f;
-    for (int e = 0; e < 16; ++e) bm = std::max(bm, std::fabs(a[size_t(16 * b + e)]));
-    const float s = static_cast<float>(e4m3_to_double(e4m3_nearest((bm / 6.f) * g))), f = s > 0.f ? g / s : 0.f;
-    for (int e = 0; e < 16; ++e)
-      row[16 * b + e] = e2m1_to_double(e2m1_nearest(a[size_t(16 * b + e)] * f)) * s * double(inv);
-  }
+  return largest;
 }
 
-// Round a row as NVFP4 experts hold their inputs in prompt passes with NVFP4 inputs (moe_quant_a4): round_nvfp4's
-// first term, and with terms 2 also what it leaves, x g - c s in float32, rounded under the same row scale (per 16
-// values an e4m3 scale s2 = nearest(r / 6), r their largest magnitude, and the nearest e2m1 code of value * (1 / s2)):
-// the value is then (c s + c2 s2) * (1 / g).  Every step in float32 as the kernel computes it.
+// Round a row to `terms` FP4 terms a value, from the float32 values the kernels hold.  The first, one rounding (bf16
+// first before, a second rounding, coarser than llama.cpp's): a row scale g = 6 * 448 / m (m the row's largest
+// magnitude: every block scale stays within e4m3); per 16 values an e4m3 scale s = nearest((b / 6) g) (b their largest
+// magnitude) and each value the nearest e2m1 code c of value * (g / s); the value is then c * s * (1 / g).  With
+// terms 2 (NVFP4 experts' inputs in prompt passes with NVFP4 inputs, moe_quant_a4) also what the first leaves,
+// x g - c s in float32, rounded under the same row scale (per 16 values an e4m3 scale s2 = nearest(r / 6), r their
+// largest magnitude, and the nearest e2m1 code of value * (1 / s2)): the value is then (c s + c2 s2) * (1 / g).  Every
+// step in float32 as the kernels compute it.
 inline void round_nvfp4_terms(double* row, int K, int terms) {
   std::vector<float> a(static_cast<size_t>(K));
-  float m = 0.f;
-  for (int k = 0; k < K; ++k) {
-    a[size_t(k)] = static_cast<float>(row[k]);
-    m = std::max(m, std::fabs(a[size_t(k)]));
-  }
+  const float m = as_floats(row, K, a.data());
   const float g = m > 0.f ? (6.f * 448.f) / m : 1.f, inv = 1.f / g;
   for (int b = 0; b < K / 16; ++b) {
     float bm = 0.f;
@@ -266,6 +253,10 @@ inline void round_nvfp4_terms(double* row, int K, int terms) {
   }
 }
 
+// The one-term form: how NVFP4 weights hold their inputs in passes of more than FLYX_MAX_ROWS rows
+// (FLYX_ACT_NVFP4_BF16, the W4A4 kernels).
+inline void round_nvfp4(double* row, int K) { round_nvfp4_terms(row, K, 1); }
+
 // Round a row as NVFP4 experts hold their inputs in prompt passes on one FP4 term a value (moe_quant_a4_4over6): the
 // row scale g = 6 * 256 / m; per 16 values the e4m3 scale of (b / 6) g or of (1.5 b / 6) g (b their largest magnitude),
 // whichever leaves the smaller sum of squares of x g - c s (the first where they tie), and the nearest e2m1 codes c
@@ -276,11 +267,7 @@ inline void round_nvfp4_4over6(double* row, int K) {
   auto mul = [](float a, float b) { return static_cast<float>(double(a) * double(b)); };
   auto add = [](float a, float b) { return static_cast<float>(double(a) + double(b)); };
   std::vector<float> a(static_cast<size_t>(K));
-  float m = 0.f;
-  for (int k = 0; k < K; ++k) {
-    a[size_t(k)] = static_cast<float>(row[k]);
-    m = std::max(m, std::fabs(a[size_t(k)]));
-  }
+  const float m = as_floats(row, K, a.data());
   const float g = m > 0.f ? (6.f * 256.f) / m : 1.f, inv = 1.f / g;
   for (int b = 0; b < K / 16; ++b) {
     const float* x = &a[size_t(16 * b)];
@@ -344,11 +331,8 @@ inline uint8_t mxfp8_exponent(float m) {
 }
 inline void round_mxfp8(const double* x, int K, uint8_t* q, uint8_t* s) {
   for (int g = 0; g < K / 32; ++g) {
-    float a[32], m = 0.f;
-    for (int i = 0; i < 32; ++i) {
-      a[i] = static_cast<float>(x[32 * g + i]);
-      m = std::max(m, std::fabs(a[i]));
-    }
+    float a[32];
+    const float m = as_floats(x + 32 * g, 32, a);
     s[g] = mxfp8_exponent(m);
     for (int i = 0; i < 32; ++i) {
       const uint8_t c = e4m3_nearest(std::ldexp(std::fabs(a[i]), 127 - int(s[g])));

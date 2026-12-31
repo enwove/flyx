@@ -1011,12 +1011,9 @@ void attn_mixer(RefSeq* s, const flyx_attn_block& B, int block_idx = -1) {
       if (!selected.empty())
         attend(q.data(), selected_k.data(), selected_v.data(), int(selected.size()), nkv, hd, hh / (nh / nkv), scale,
                &o[size_t(hh) * hd]);
-      else if (sinks)
-        attend_range_sink(q.data(), KC.data(), VC.data(), from, pos + 1, nkv, hd, hh / (nh / nkv), scale, sinks[hh],
-                          &o[size_t(hh) * hd]);
       else
         attend_range(q.data(), KC.data(), VC.data(), from, pos + 1, nkv, hd, hh / (nh / nkv), scale,
-                     &o[size_t(hh) * hd]);
+                     &o[size_t(hh) * hd], sinks ? sinks[hh] : -INFINITY);
     }
     if (B.gate)
       for (int hh = 0; hh < nh; ++hh) {
@@ -1775,6 +1772,13 @@ const flyx_dspark_layer_block& dspark_layer(const RefModel* M, const flyx_dspark
   return M->block(d.first_layer + j).dspark_layer;
 }
 
+// The learned mix of a row's taps: the sum over them of mix[t] * tap t.
+void mix_taps(const double* taps, const Vec& mix, int n_taps, int H, Vec* out) {
+  std::fill(out->begin(), out->end(), 0.0);
+  for (int t = 0; t < n_taps; ++t)
+    for (int c = 0; c < H; ++c) (*out)[size_t(c)] += mix[size_t(t)] * taps[size_t(t) * size_t(H) + size_t(c)];
+}
+
 void dspark_context(RefSeq* s, const flyx_dspark_block& d, int n_rows) {
   const auto* M = s->m;
   const int H = d.hidden, nt = d.n_taps, nkv = d.n_kv, hd = d.head_dim;
@@ -1785,12 +1789,7 @@ void dspark_context(RefSeq* s, const flyx_dspark_block& d, int n_rows) {
   for (int r = 0; r < n_rows; ++r) {
     const int pos = s->start + r;
     const double* fr = &s->feats[size_t(r) * size_t(F_row) + size_t(F_off)];
-    std::fill(mixed.begin(), mixed.end(), 0.0);
-    for (int t = 0; t < nt; ++t) {
-      const double a = m_mix[size_t(t)];
-      const double* ft = fr + size_t(t) * size_t(H);
-      for (int c = 0; c < H; ++c) mixed[size_t(c)] += a * ft[c];
-    }
+    mix_taps(fr, m_mix, nt, H, &mixed);
     norm(M, d.markov_ctx_norm, mixed.data(), H, &s->hidden_at[size_t(pos) * size_t(H)]);
   }
   for (int j = 0; j < d.layers; ++j) {
@@ -1799,12 +1798,7 @@ void dspark_context(RefSeq* s, const flyx_dspark_block& d, int n_rows) {
     for (int r = 0; r < n_rows; ++r) {
       const int pos = s->start + r;
       const double* fr = &s->feats[size_t(r) * size_t(F_row) + size_t(F_off)];
-      std::fill(mixed.begin(), mixed.end(), 0.0);
-      for (int t = 0; t < nt; ++t) {
-        const double a = cmix[size_t(t)];
-        const double* ft = fr + size_t(t) * size_t(H);
-        for (int c = 0; c < H; ++c) mixed[size_t(c)] += a * ft[c];
-      }
+      mix_taps(fr, cmix, nt, H, &mixed);
       norm(M, l.ctx_norm, mixed.data(), H, cn.data());
       lin(M, l.k_ctx, cn.data(), 1, H, nkv * hd, k.data(), n_rows);
       lin(M, l.v_ctx, cn.data(), 1, H, nkv * hd, v.data(), n_rows);
@@ -1932,6 +1926,13 @@ void dspine_block(RefSeq* s, const flyx_dspine_block& d, int width) {
 
 // ---- MTP drafter (python/reference/flyx_ref/mtp.py) ----------------------------
 
+// The row of the embedding `tok` reads, or the one the caller gives in its place.
+void embed_token(const RefModel* M, const flyx_embed_block& e, int tok, const float* emb_override, double* out) {
+  const auto* E = M->w(e.table);
+  for (int c = 0; c < e.hidden; ++c)
+    out[c] = emb_override ? double(emb_override[c]) : load(E, size_t(tok) * e.hidden + c);
+}
+
 // x = fc([norm_emb(embed(tok)), norm_hidden(h)]); the engine's GEMM takes gemm_rows rows at once.
 void mtp_input(RefSeq* s, const flyx_mtp_block& B, const double* h, int tok, double* x, int gemm_rows,
                const float* emb_override = nullptr) {
@@ -1939,12 +1940,7 @@ void mtp_input(RefSeq* s, const flyx_mtp_block& B, const double* h, int tok, dou
   const auto& e = M->block(B.embed).embed;
   const int H = e.hidden;
   Vec emb(H), enorm(H);
-  if (emb_override) {
-    for (int c = 0; c < H; ++c) emb[c] = double(emb_override[c]);
-  } else {
-    const auto* E = M->w(e.table);
-    for (int c = 0; c < H; ++c) emb[c] = load(E, size_t(tok) * H + c);
-  }
+  embed_token(M, e, tok, emb_override, emb.data());
   norm(M, B.norm_emb, emb.data(), H, enorm.data());
   if (B.has_hc) {
     const int C = M->block(B.hc_attn).hc.streams;
@@ -2013,11 +2009,6 @@ void mtp_draft(RefSeq* s, const flyx_mtp_block& B, int width) {
   Vec x(H), q(size_t(nh) * hd), gate(size_t(nh) * hd), o(size_t(nh) * hd), y(H), tn(H), logits(V);
   Vec res_hc(W), inj(C), head_in(H), side(B.has_side ? H : 0), normed(dsa ? H : 0), beside(H);
   Vec selected_k, selected_v;
-  Vec g, u;
-  if (fblk.kind == FLYX_BLOCK_MLP) {
-    g.resize(size_t(fblk.mlp.inter));
-    u.resize(size_t(fblk.mlp.inter));
-  }
   int tok = s->anchor;
   s->drafts.assign(width, 0);
   for (int i = 0; i < width; ++i) {
@@ -2064,14 +2055,7 @@ void mtp_draft(RefSeq* s, const flyx_mtp_block& B, int width) {
         for (int c = 0; c < H; ++c) y[c] += beside[c];
       }
     } else {
-      const auto& F = fblk.mlp;
-      const int I = F.inter;
-      if (F.body_only) tn = x;
-      else norm(M, F.norm, x.data(), H, tn.data());
-      lin(M, F.gate, tn.data(), 1, H, I, g.data(), 1);
-      lin(M, F.up, tn.data(), 1, H, I, u.data(), 1);
-      for (int k = 0; k < I; ++k) g[k] = silu(g[k]) * u[k];
-      lin(M, F.down, g.data(), 1, I, H, y.data(), 1);
+      mlp_out(M, fblk.mlp, x.data(), 1, y.data());
     }
     if (B.has_hc) {
       hc_scatter_row(res_hc.data(), y.data(), inj.data(), C, H);
@@ -2102,35 +2086,20 @@ void mtp_context(RefSeq* s, const flyx_mtp_block& B, int rows) {
   const auto* M = s->m;
   const auto& head = M->block(B.head).head;
   const int H = head.hidden, base = s->start;
-  if (B.has_hc) {
-    const auto& hc_attn = M->block(B.hc_attn).hc;
-    const int C = hc_attn.streams, W = C * H;
-    Vec res_hc(W), x(H);
-    for (int r = 0; r < rows; ++r) {
-      const int pos = base - 1 + r;
-      if (pos < 0) continue;
-      const double* h = r == 0 ? &s->hidden_at[size_t(pos) * W] : &s->streams[size_t(r - 1) * W];
-      auto ov = s->embed_override.find(r);
-      const float* emb = ov != s->embed_override.end() ? ov->second : nullptr;
-      const int32_t* p3 = nullptr;
-      if (s->pos_3d) {
-        if (r > 0) p3 = s->pos_3d + size_t(r - 1) * 3;
-        else if (s->prev_pos3d_at == pos) p3 = s->prev_pos3d;
-      }
-      mtp_input(s, B, h, s->tok[r], res_hc.data(), rows, emb);
-      hc_mix_row(M, hc_attn, res_hc.data(), x.data(), nullptr, rows);
-      mtp_qkv(s, M->block(B.attn).attn, x.data(), pos, nullptr, nullptr, rows, p3);
-    }
-    for (int r = 0; r < rows; ++r)
-      std::copy_n(&s->streams[size_t(r) * W], W, &s->hidden_at[size_t(base + r) * W]);
-    return;
+  const flyx_hc_block* hc = B.has_hc ? &M->block(B.hc_attn).hc : nullptr;
+  const size_t W = size_t(H) * size_t(hc ? hc->streams : 1);
+  // What each row leaves the drafter.
+  Vec hn;
+  if (!hc) {
+    hn.resize(size_t(rows) * W);
+    for (int r = 0; r < rows; ++r) norm(M, head.norm, &s->x[size_t(r) * W], H, &hn[size_t(r) * W]);
   }
-  Vec hn(size_t(rows) * H), x(H);
-  for (int r = 0; r < rows; ++r) norm(M, head.norm, &s->x[size_t(r) * H], H, &hn[size_t(r) * H]);
+  const double* left = hc ? s->streams.data() : hn.data();
+  Vec in(W), mixed(static_cast<size_t>(H));
   for (int r = 0; r < rows; ++r) {
     const int pos = base - 1 + r;
     if (pos < 0) continue;
-    const double* h = r == 0 ? &s->hidden_at[size_t(pos) * H] : &hn[size_t(r - 1) * H];
+    const double* h = r == 0 ? &s->hidden_at[size_t(pos) * W] : left + size_t(r - 1) * W;
     auto ov = s->embed_override.find(r);
     const float* emb = ov != s->embed_override.end() ? ov->second : nullptr;
     const int32_t* p3 = nullptr;
@@ -2138,10 +2107,11 @@ void mtp_context(RefSeq* s, const flyx_mtp_block& B, int rows) {
       if (r > 0) p3 = s->pos_3d + size_t(r - 1) * 3;
       else if (s->prev_pos3d_at == pos) p3 = s->prev_pos3d;
     }
-    mtp_input(s, B, h, s->tok[r], x.data(), rows, emb);  // the pass's rows, as the engine runs the context
-    mtp_qkv(s, M->block(B.attn).attn, x.data(), pos, nullptr, nullptr, rows, p3);
+    mtp_input(s, B, h, s->tok[r], in.data(), rows, emb);  // the pass's rows, as the engine runs the context
+    if (hc) hc_mix_row(M, *hc, in.data(), mixed.data(), nullptr, rows);
+    mtp_qkv(s, M->block(B.attn).attn, hc ? mixed.data() : in.data(), pos, nullptr, nullptr, rows, p3);
   }
-  for (int r = 0; r < rows; ++r) std::copy(&hn[size_t(r) * H], &hn[size_t(r) * H] + H, &s->hidden_at[size_t(base + r) * H]);
+  std::copy_n(left, size_t(rows) * W, &s->hidden_at[size_t(base) * W]);
 }
 
 // ---- EAGLE-4 drafter (python/reference/flyx_ref/eagle4.py) ---------------------
@@ -2165,12 +2135,7 @@ void eagle4_qkv(RefSeq* s, const flyx_eagle4_block& B, const double* h, int tok,
   const auto& e = M->block(B.embed).embed;
   const int H = B.hidden, nh = B.n_heads, nkv = B.n_kv, hd = B.head_dim;
   Vec emb(H), x(2 * size_t(H)), k(size_t(nkv) * hd), v(size_t(nkv) * hd), qq(size_t(nh) * hd);
-  if (emb_override) {
-    for (int c = 0; c < H; ++c) emb[c] = double(emb_override[c]);
-  } else {
-    const auto* E = M->w(e.table);
-    for (int c = 0; c < H; ++c) emb[c] = load(E, size_t(tok) * H + c);
-  }
+  embed_token(M, e, tok, emb_override, emb.data());
   norm(M, B.in_norm, emb.data(), H, x.data());
   norm(M, B.hidden_norm, h, H, x.data() + H);
   lin(M, B.k, x.data(), 1, 2 * H, nkv * hd, k.data(), gemm_rows);
@@ -3628,6 +3593,12 @@ void run_vision_stem(const RefModel* M, const flyx_vision_stem_block& B, const f
   }
 }
 
+// x += y, each column times the block's layer scale where it has one (a weight, or -1).
+void add_scaled(const RefModel* M, int layer_scale, const Vec& y, int H, VisionState* vs) {
+  const double* scale = layer_scale >= 0 ? M->vec(layer_scale).data() : nullptr;
+  for (size_t i = 0; i < y.size(); ++i) vs->x[i] += scale ? y[i] * scale[i % size_t(H)] : y[i];
+}
+
 void run_vit_attn(const RefModel* M, const flyx_vit_attn_block& B, VisionState* vs) {
   const int N = vs->rows, H = B.hidden, nh = B.n_heads, hd = B.head_dim;
   const int proj_w = nh * hd;
@@ -3715,10 +3686,7 @@ void run_vit_attn(const RefModel* M, const flyx_vit_attn_block& B, VisionState* 
   Vec y(size_t(N) * H);
   lin(M, B.o, out.data(), N, proj_w, H, y.data(), N);
   if (B.o_b >= 0) add_bias(y.data(), H, M->vec(B.o_b).data(), N, H);
-  const double* ls = B.layer_scale >= 0 ? M->vec(B.layer_scale).data() : nullptr;
-  for (int r = 0; r < N; ++r)
-    for (int c = 0; c < H; ++c)
-      vs->x[size_t(r) * H + c] += ls ? y[size_t(r) * H + c] * ls[c] : y[size_t(r) * H + c];
+  add_scaled(M, B.layer_scale, y, H, vs);
 }
 
 void run_vit_mlp(const RefModel* M, const flyx_vit_mlp_block& B, VisionState* vs) {
@@ -3739,10 +3707,7 @@ void run_vit_mlp(const RefModel* M, const flyx_vit_mlp_block& B, VisionState* vs
   Vec y(size_t(N) * H);
   lin(M, B.fc2, mid.data(), N, I, H, y.data(), N);
   if (B.fc2_b >= 0) add_bias(y.data(), H, M->vec(B.fc2_b).data(), N, H);
-  const double* ls = B.layer_scale >= 0 ? M->vec(B.layer_scale).data() : nullptr;
-  for (int r = 0; r < N; ++r)
-    for (int c = 0; c < H; ++c)
-      vs->x[size_t(r) * H + c] += ls ? y[size_t(r) * H + c] * ls[c] : y[size_t(r) * H + c];
+  add_scaled(M, B.layer_scale, y, H, vs);
 }
 
 void run_vision_merge(const RefModel* M, const flyx_vision_merge_block& B, VisionState* vs) {
