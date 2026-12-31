@@ -567,7 +567,7 @@ void Inkling2::ensure_model_tree() const {
           {m.norm.w, m.router_bias, m.res_query, m.loop_ctrl_down, m.loop_ctrl_gain, m.loop_ctrl_forget});
       add(&ls.moe_dense_bytes, true, {m.router, m.post_conv});
       for (int w : {m.gate_up, m.down})
-        if (first(w)) ls.expert_bytes += common::tensor_bytes(d, w);
+        if (first(w)) ls.expert_bytes += interfaces::op_sizing::tensor_bytes(d, w);
       if (seen[size_t(p)]) continue;
       seen[size_t(p)] = true;
       ls.physical_layer = p;

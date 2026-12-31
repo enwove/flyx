@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Unified exact per-step geometry & compute/bandwidth work model derived once from flyx_model_desc + prefill_program.
+// What a manifest's step, a prompt's pass and a decode round compute and read, priced from the model's geometry
+// (step_geometry.h), read once from flyx_model_desc and the prefill program.
 #pragma once
 
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include "core/interfaces/model.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/step_geometry.h"
 #include "core/plan/unified_planner.h"
 #include "flyx/backend_abi.h"
 #include "flyx/kv_storage.h"
@@ -24,36 +26,6 @@ struct DecodeRoundReads {
   double host_read_bytes = 0.0;  // read over the link from host memory: weights placed there, K/V positions past the
                                  // device's part
   double cpu_cold_bytes = 0.0;   // cold expert weights the CPU reads (a layer whose cold experts run there)
-};
-
-struct LayerStepGeometry {
-  int physical_layer = -1;
-  double dense_weight_bytes = 0.0;
-  double dense_flops_per_row = 0.0;
-  int dense_launches = 0;
-
-  // Attention / recurrent geometry for this visit.
-  bool has_attn = false;
-  int n_heads = 0;
-  int n_kv = 0;
-  int head_dim = 0;
-  int sliding_window = 0;  // 0 = full context
-  double kv_bytes_per_token = 0.0;
-  // The attention's own K/V selection (the description's indexer: KvIndexerSpec::grouped_indexer_of_budget of its
-  // group and token budget), read where a manifest step names none (ResourceStep::kv_indexer).  `native` false: the
-  // visit reads every position it sees.  Priced on a full-context visit only (sliding_window 0).
-  interfaces::KvIndexerSpec native_indexer;
-
-  // Sparse MoE geometry (if present on this layer).
-  bool has_moe = false;
-  int moe_hidden = 0;
-  int moe_inter = 0;
-  int moe_n_experts = 0;
-  int moe_top_k = 0;
-  double moe_total_weight_bytes = 0.0;
-  double moe_flops_per_route = 0.0;  // 2 * matrices (3; latent experts' 2) * width (hidden; latent) * moe_inter
-  double moe_router_and_shared_bytes = 0.0;
-  double moe_router_and_shared_flops_per_row = 0.0;
 };
 
 // One prefill pass's work, split the way calibration holds or fits each part (ExecutionMetrics).
@@ -75,9 +47,9 @@ class ExactStepWorkModel : public std::enable_shared_from_this<ExactStepWorkMode
   static std::shared_ptr<ExactStepWorkModel> from_model(
       const interfaces::Model& model, kv_storage::KvFormat kv_format = kv_storage::KvFormat::binary16);
 
-  bool valid() const { return !visits_.empty() || head_bytes_ > 0.0 || embed_bytes_ > 0.0; }
-  int visit_count() const { return int(visits_.size()); }
-  const std::vector<LayerStepGeometry>& visits() const { return visits_; }
+  bool valid() const { return !geo_.visits.empty() || geo_.head_bytes > 0.0 || geo_.embed_bytes > 0.0; }
+  int visit_count() const { return int(geo_.visits.size()); }
+  const std::vector<LayerStepGeometry>& visits() const { return geo_.visits; }
 
   // Exact per-step work estimate for manifest step `step_index` at `rows` and starting context `ctx_pos`.
   StepWorkEstimate estimate_step(const interfaces::ResourceManifest& manifest, int step_index, int rows,
@@ -107,14 +79,10 @@ class ExactStepWorkModel : public std::enable_shared_from_this<ExactStepWorkMode
   EstimateWorkForStepFn make_planner_callback() const;
 
  private:
-  int hidden_ = 0;
-  double embed_bytes_ = 0.0;
-  int head_hidden_ = 0;
-  int head_vocab_out_ = 0;
-  double head_bytes_ = 0.0;
-  uint64_t total_unique_weight_bytes_ = 0;
-  std::vector<LayerStepGeometry> visits_;
-  std::vector<int> phys_to_visit_;  // physical_layer -> first visit index carrying its geometry
+  // The visit `step` runs: by its visit index, else the first of its physical layer.  Null: none of them.
+  const LayerStepGeometry* visit_of(const interfaces::ResourceStep& step) const;
+
+  ModelStepGeometry geo_;
 };
 
 }  // namespace flyx::plan

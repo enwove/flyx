@@ -42,7 +42,7 @@ class Reader {
   const std::string& error() const { return err_; }
   bool ok() const { return err_.empty(); }
 
-  uint64_t bytes(int w) const { return common::tensor_bytes(d_, w); }
+  uint64_t bytes(int w) const { return op_sizing::tensor_bytes(d_, w); }
   std::string name(int w) const {
     return w >= 0 && w < d_.n_weights && d_.weights[w].t && d_.weights[w].t->name ? d_.weights[w].t->name
                                                                                    : "#" + std::to_string(w);

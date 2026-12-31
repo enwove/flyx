@@ -1225,7 +1225,7 @@ int main() {
     const uint64_t moe_bytes = pbm(mf.norm.w) + pbm(mf.router) + pbm(mf.shared_gate) + pbm(mf.shared_up) +
                                pbm(mf.shared_down) + pbm(mf.shared_router);
     const uint64_t routed_bytes =
-        models::common::tensor_bytes(md, mf.gate_up) + models::common::tensor_bytes(md, mf.down);
+        op_sizing::tensor_bytes(md, mf.gate_up) + op_sizing::tensor_bytes(md, mf.down);
     std::vector<int> want_p1{xm.hc_ffn, xm.mlp, xm.hc_head};
     std::sort(want_p1.begin(), want_p1.end());
     check(models::drafters::mtp_routed_experts(md, xm.block) && mparts.size() == 2 && mparts[1].blocks == want_p1 &&
@@ -2549,7 +2549,7 @@ int main() {
                              (side ? pb(t.side_norm.w) : 0);
     const uint64_t layer = sum({e.norm.w, e.router, e.router_bias, e.latent_down, e.latent_up, e.latent_norm.w,
                                 f.norm.w, f.up, f.down});
-    const uint64_t routed = models::common::tensor_bytes(md, e.gate_up) + models::common::tensor_bytes(md, e.down);
+    const uint64_t routed = op_sizing::tensor_bytes(md, e.gate_up) + op_sizing::tensor_bytes(md, e.down);
     std::vector<int> want_context{attn, mtp}, want_layer{beside, moe};
     std::sort(want_context.begin(), want_context.end());
     std::sort(want_layer.begin(), want_layer.end());

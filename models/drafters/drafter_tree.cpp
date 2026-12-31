@@ -513,8 +513,7 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
         mn.dims.top_k = e.top_k;
         mn.dims.expert_inter = e.inter;
         const int gu = e.gate_up >= 0 ? e.gate_up : e.gate;
-        const uint64_t experts = common::tensor_bytes(d, gu) + common::tensor_bytes(d, e.gate_up >= 0 ? -1 : e.up) +
-                                 common::tensor_bytes(d, e.down);
+        const uint64_t experts = op_sizing::expert_bank_bytes(d, e);
         if (e.n_experts > 0) mn.dims.moe_expert_one_bytes = double(experts) / double(e.n_experts);
         const flyx_tensor_view* gu_t = d.weights[gu].t;
         const flyx_dtype expert_dt = gu_t ? static_cast<flyx_dtype>(gu_t->dtype) : FLYX_DT_GGML_Q8_0;

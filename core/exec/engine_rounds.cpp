@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "core/interfaces/options.h"
-#include "core/interfaces/target_blocks.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
@@ -41,75 +40,26 @@ int first_qsa_sink(const flyx_model_desc& d) {
 
 void Engine::rebuild_dense_cpu_fits() {
   dense_cpu_fits_.clear();
-  if (placement_.disable_dense_cpu || !model_ || hardware_speeds_.cold_layer_caps.empty()) return;
-  const flyx_model_desc& d = model_->desc();
-  if (d.n_blocks <= 0 || !d.blocks || d.n_weights <= 0 || !d.weights) return;
-
-  const std::vector<char> beside = interfaces::blocks_beside_target_layers(d);
-
-  std::vector<int32_t> run_blocks;
-  if (!prefill_nodes_.empty()) {
-    run_blocks.reserve(prefill_nodes_.size());
-    for (const flyx_node& n : prefill_nodes_) {
-      if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < d.n_blocks) run_blocks.push_back(n.block);
-    }
-  } else {
-    const std::vector<flyx_node> prog = model_->prefill_program();
-    run_blocks.reserve(prog.size());
-    for (const flyx_node& n : prog) {
-      if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < d.n_blocks) run_blocks.push_back(n.block);
-    }
-  }
-  if (run_blocks.empty()) {
-    run_blocks.reserve(size_t(d.n_blocks));
-    for (int32_t i = 0; i < d.n_blocks; ++i) run_blocks.push_back(i);
-  }
-
-  auto weight_bytes = [&](int w) -> uint64_t {
-    if (w < 0 || w >= d.n_weights || !d.weights[w].t) return 0;
-    uint64_t b = d.weights[w].t->nbytes;
-    if (d.weights[w].scale) b += d.weights[w].scale->nbytes;
-    if (d.weights[w].scale2) b += d.weights[w].scale2->nbytes;
-    return b;
-  };
-
-  std::unordered_map<int32_t, int> opener_to_phys;
-  std::unordered_set<int> seen_phys;
-  int next_phys = 0;
-  int cur_phys = -1;
   const auto& caps = hardware_speeds_.cold_layer_caps;
-  for (int32_t bi : run_blocks) {
-    const flyx_block& blk = d.blocks[bi];
-    if (blk.kind == FLYX_BLOCK_ATTN || blk.kind == FLYX_BLOCK_REL_ATTN || blk.kind == FLYX_BLOCK_GDN) {
-      auto [it, ins] = opener_to_phys.emplace(bi, next_phys);
-      if (ins) ++next_phys;
-      cur_phys = it->second;
-      continue;
-    }
-    if (blk.kind != FLYX_BLOCK_MLP || beside[size_t(bi)]) continue;
-    int p = cur_phys;
-    if (p < 0) {
-      auto [it, ins] = opener_to_phys.emplace(bi, next_phys);
-      if (ins) ++next_phys;
-      p = it->second;
-    }
-    if (p < 0 || size_t(p) >= caps.size() || !seen_phys.insert(p).second) continue;
+  if (placement_.disable_dense_cpu || !step_work_model_ || caps.empty()) return;
+  std::unordered_set<int> seen;
+  for (const plan::LayerStepGeometry& g : step_work_model_->visits()) {
+    const int p = g.physical_layer;
+    if (g.mlp_flops_per_row <= 0.0 || size_t(p) >= caps.size() || !seen.insert(p).second) continue;
     const uint32_t c = caps[size_t(p)];
     if ((c & FLYX_COLD_CAP_DENSE_MLP_CPU) == 0) continue;
-    const auto& f = blk.mlp;
-    uint64_t mlp_bytes = weight_bytes(f.gate) + weight_bytes(f.up) + weight_bytes(f.down);
+    plan::DenseCpuFit fit;
+    fit.physical_layer = p;
+    fit.mlp_bytes = uint64_t(g.mlp_bytes);
     // Once placed, the bytes its packing gives the MLP, which the decode dense ring leaves on the host
     // (flyx_res_layout::out_object_cpu_mlp_bytes): a layer whose packing has no such span has no CPU path.
     if (!packed_cpu_mlp_bytes_.empty()) {
       const auto packed = packed_cpu_mlp_bytes_.find(p);
-      mlp_bytes = packed == packed_cpu_mlp_bytes_.end() ? 0 : packed->second;
+      fit.mlp_bytes = packed == packed_cpu_mlp_bytes_.end() ? 0 : packed->second;
     }
-    if (mlp_bytes == 0 || f.hidden <= 0 || f.inter <= 0) continue;
-    plan::DenseCpuFit fit;
-    fit.physical_layer = p;
-    fit.mlp_bytes = mlp_bytes;
-    fit.mlp_flops_per_row = 6.0 * double(f.hidden) * double(f.inter);
-    fit.hidden = f.hidden;
+    if (fit.mlp_bytes == 0) continue;
+    fit.mlp_flops_per_row = g.mlp_flops_per_row;
+    fit.hidden = g.mlp_hidden;
     fit.executable = true;
     fit.bit_exact = (c & FLYX_COLD_CAP_DENSE_MLP_EXACT) != 0;
     dense_cpu_fits_.push_back(fit);
