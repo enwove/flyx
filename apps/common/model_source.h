@@ -244,26 +244,20 @@ std::string expand_user_path(const std::string& path);
 // Canonicalizes a configured --models-dir / FLYX_MODELS_DIR root (expands "~", resolves absolute, normalizes
 // native separators, strips trailing native separators except filesystem roots without collapsing ".." across symlinks).
 std::string canonical_model_dir(std::string_view raw);
-// Injectable filesystem operations for deterministic tests verifying scan_model_dirs checks allow_path first
-// and bounds streamed directory iteration.
-struct ScanFs {
-  std::function<bool(const std::filesystem::path&, std::error_code&)> is_directory;
-  std::function<bool(const std::filesystem::path&, std::error_code&)> is_regular_file;
-  std::function<uint64_t(const std::filesystem::path&, std::error_code&)> file_size;
-  std::function<std::filesystem::file_time_type(const std::filesystem::path&, std::error_code&)> last_write_time;
-  std::function<std::filesystem::path(const std::filesystem::path&, std::error_code&)> weakly_canonical;
-  // Streams directory entries one by one; stops immediately when `visit` returns false.
-  std::function<void(const std::filesystem::path&, const std::function<bool(const std::filesystem::path&)>& visit,
-                     std::error_code&)>
-      for_each_dir_entry;
+// The file system scan_model_dirs reads the directories through.
+struct ScanFs : os::FsOps {
   std::function<GgufClassification(const std::string&, const std::string&, uint64_t,
                                    std::filesystem::file_time_type)>
-      classify_gguf;
+      classify_gguf = [](const std::string& path, const std::string& rel_name, uint64_t size,
+                         std::filesystem::file_time_type modified) {
+        return apps::classify_gguf(path, rel_name, size, modified);
+      };
+  std::function<std::string(const std::string&)> root = canonical_model_dir;  // a directory as it was named -> its path
 };
 // `deepest`: how many directories down a file may be (1: only in the directory named).
 // `max_entries`: upper bound on entries inspected per root; enumeration stops immediately at the cap.
 std::vector<LocalModel> scan_model_dirs(const std::vector<std::string>& dirs, int deepest = 6,
-                                        const PathAllowFn& allow_path = {}, const ScanFs* fs_ops = nullptr,
+                                        const PathAllowFn& allow_path = {}, const ScanFs& ops = {},
                                         int max_entries = 200000);
 // FLYX_MODELS_DIR's directories: separated by ';' on Windows, ':' elsewhere (as PATH is).
 std::vector<std::string> models_dirs_from_env();

@@ -878,6 +878,7 @@ int main(int argc, char** argv) {
           touched_blocked.push_back(std::string(op) + ":" + s);
       };
       flyx::apps::ScanFs fake_fs;
+      fake_fs.root = [](const std::string& dir) { return dir; };
       fake_fs.is_directory = [&](const fs::path& p, std::error_code&) {
         record_if_blocked(p, "is_directory");
         const std::string s = from_path(p);
@@ -917,7 +918,7 @@ int main(int argc, char** argv) {
       auto allow = [](std::string_view p) {
         return p.find("to_unc") == std::string_view::npos && p.find("blocked_root") == std::string_view::npos;
       };
-      const auto gated = flyx::apps::scan_model_dirs({"/blocked_root", "/safe"}, 4, allow, &fake_fs);
+      const auto gated = flyx::apps::scan_model_dirs({"/blocked_root", "/safe"}, 4, allow, fake_fs);
       check(touched_blocked.empty(),
             "scan_model_dirs never invokes target-following fs ops on blocked roots/children (touched=" +
                 std::to_string(touched_blocked.size()) + ")");
@@ -929,6 +930,7 @@ int main(int argc, char** argv) {
     {
       int yielded = 0;
       flyx::apps::ScanFs cap_fs;
+      cap_fs.root = [](const std::string& dir) { return dir; };
       cap_fs.is_directory = [](const fs::path& p, std::error_code&) { return from_path(p) == "/big"; };
       cap_fs.weakly_canonical = [](const fs::path& p, std::error_code&) { return p; };
       cap_fs.for_each_dir_entry = [&](const fs::path& p, const std::function<bool(const fs::path&)>& visit,
@@ -942,7 +944,7 @@ int main(int argc, char** argv) {
       cap_fs.is_regular_file = [](const fs::path&, std::error_code&) { return true; };
       cap_fs.file_size = [](const fs::path&, std::error_code&) -> uint64_t { return 1; };
       cap_fs.last_write_time = [](const fs::path&, std::error_code&) { return fs::file_time_type::clock::now(); };
-      (void)flyx::apps::scan_model_dirs({"/big"}, 4, {}, &cap_fs, /*max_entries=*/10);
+      (void)flyx::apps::scan_model_dirs({"/big"}, 4, {}, cap_fs, /*max_entries=*/10);
       check(yielded == 10,
             "scan_model_dirs streams directory entries and halts at max_entries (yielded=" + std::to_string(yielded) + ")");
     }

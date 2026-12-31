@@ -349,41 +349,8 @@ std::string canonical_model_dir(std::string_view raw) {
   return s;
 }
 
-namespace {
-
-ScanFs resolve_scan_fs(const ScanFs* fs_ops) {
-  ScanFs ops;
-  ops.is_directory = [](const fs::path& p, std::error_code& ec) { return fs::is_directory(p, ec); };
-  ops.is_regular_file = [](const fs::path& p, std::error_code& ec) { return fs::is_regular_file(p, ec); };
-  ops.file_size = [](const fs::path& p, std::error_code& ec) { return uint64_t(fs::file_size(p, ec)); };
-  ops.last_write_time = [](const fs::path& p, std::error_code& ec) { return fs::last_write_time(p, ec); };
-  ops.weakly_canonical = [](const fs::path& p, std::error_code& ec) { return fs::weakly_canonical(p, ec); };
-  ops.for_each_dir_entry = [](const fs::path& p, const std::function<bool(const fs::path&)>& visit,
-                              std::error_code& ec) {
-    for (fs::directory_iterator it(p, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end;
-         it.increment(ec)) {
-      if (!visit(it->path())) break;
-    }
-  };
-  ops.classify_gguf = [](const std::string& p, const std::string& rel, uint64_t sz, fs::file_time_type mt) {
-    return classify_gguf(p, rel, sz, mt);
-  };
-  if (!fs_ops) return ops;
-  if (fs_ops->is_directory) ops.is_directory = fs_ops->is_directory;
-  if (fs_ops->is_regular_file) ops.is_regular_file = fs_ops->is_regular_file;
-  if (fs_ops->file_size) ops.file_size = fs_ops->file_size;
-  if (fs_ops->last_write_time) ops.last_write_time = fs_ops->last_write_time;
-  if (fs_ops->weakly_canonical) ops.weakly_canonical = fs_ops->weakly_canonical;
-  if (fs_ops->for_each_dir_entry) ops.for_each_dir_entry = fs_ops->for_each_dir_entry;
-  if (fs_ops->classify_gguf) ops.classify_gguf = fs_ops->classify_gguf;
-  return ops;
-}
-
-}  // namespace
-
 std::vector<LocalModel> scan_model_dirs(const std::vector<std::string>& dirs, int deepest,
-                                        const PathAllowFn& allow_path, const ScanFs* fs_ops, int max_entries) {
-  const ScanFs ops = resolve_scan_fs(fs_ops);
+                                        const PathAllowFn& allow_path, const ScanFs& ops, int max_entries) {
   const int entry_cap = std::max(0, max_entries);
 
   std::vector<LocalModel> out;
@@ -399,7 +366,7 @@ std::vector<LocalModel> scan_model_dirs(const std::vector<std::string>& dirs, in
   };
   std::map<std::pair<std::string, int>, SplitAcc> splits;
   for (const std::string& dir : dirs) {
-    const std::string root_str = fs_ops ? dir : canonical_model_dir(dir);
+    const std::string root_str = ops.root(dir);
     if (root_str.empty()) continue;
     if (allow_path && !allow_path(root_str)) continue;
     std::error_code ec;
