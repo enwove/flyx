@@ -28,6 +28,7 @@
 #include <type_traits>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/int8_tile.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/mbarrier.cuh"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
@@ -49,17 +50,6 @@ constexpr int kDecodeOnceWindow = 256;  // k_gemm_blocks_q8's window: runs start
 __host__ __device__ constexpr bool codes_in_blocks(int dtype) { return dtype == FLYX_DT_GGML_Q4_K; }
 constexpr int kQ4kBlockBytes = 144, kQ4kCodesAt = 16;
 static_assert(FQ4_K::kBytes == kQ4kBlockBytes, "Q4_K's block");
-
-size_t decode_once_l2_bytes() {
-  static const size_t l2 = [] {
-    int dev = 0, bytes = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess &&
-        cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, dev) == cudaSuccess && bytes > 0)
-      return size_t(bytes);
-    return size_t(0);
-  }();
-  return l2;
-}
 
 __device__ __forceinline__ void mma_s8_k16_zero(int* d, uint32_t a0, uint32_t a1, uint32_t b) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
@@ -150,38 +140,6 @@ struct DecodeOnceGlu {
   float* q8_d = nullptr;
   int act = 0;
 };
-
-template <int MI>
-__device__ __forceinline__ int do_row_slot(int r) {
-  const int o = r % (16 * MI);
-  return r - o + (o & 7) * 2 * MI + (o >> 3);
-}
-template <int NI>
-__device__ __forceinline__ int do_col_slot(int c) {
-  const int o = c % (8 * NI);
-  return c - o + ((o & 7) >> 1) * 2 * NI + (o >> 3) * 2 + (o & 1);
-}
-__device__ __forceinline__ void do_ldsm_x4(uint32_t* r, uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(addr));
-}
-template <int n>
-__device__ __forceinline__ void do_lds_floats(const float* p, float* v) {
-  if constexpr (n % 4 == 0) {
-#pragma unroll
-    for (int i = 0; i < n; i += 4) {
-      const float4 q = *reinterpret_cast<const float4*>(p + i);
-      v[i] = q.x, v[i + 1] = q.y, v[i + 2] = q.z, v[i + 3] = q.w;
-    }
-  } else {
-#pragma unroll
-    for (int i = 0; i < n; i += 2) {
-      const float2 q = *reinterpret_cast<const float2*>(p + i);
-      v[i] = q.x, v[i + 1] = q.y;
-    }
-  }
-}
 
 // Note: A, d_a, W, d_w are intentionally NOT __restrict__ (device.cuh pdl_wait rule: outputs of prior kernels
 // must not be hoisted ahead of pdl_wait() via read-only cache / __restrict__).
@@ -281,7 +239,7 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
         if (BN * PL * FWS % NTH == 0 || x < BN * PL * FWS) {
           const bool ok = n0 + r < N && u < n_fw;
           const size_t at = size_t(v / FWS) * N * w_units + size_t(w_row(r)) * w_units + size_t(FWS) * j + u;
-          cp_async4(&S.fw[v][do_col_slot<NI>(r)], d_w + (ok ? at : 0), ok);
+          cp_async4(&S.fw[v][col_slot<NI>(r)], d_w + (ok ? at : 0), ok);
         }
       }
 #pragma unroll
@@ -289,7 +247,7 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
         const int x = tid + i * NTH, r = x / SU, u = x % SU;
         if (BM * SU % NTH == 0 || x < BM * SU) {
           const bool ok = m0 + r < M && u < n_s;
-          cp_async4(&S.da[u][do_row_slot<MI>(r)], d_a + (ok ? size_t(m0 + r) * units + size_t(SU) * j + u : 0), ok);
+          cp_async4(&S.da[u][row_slot<MI>(r)], d_a + (ok ? size_t(m0 + r) * units + size_t(SU) * j + u : 0), ok);
         }
       }
     } else if (part == 1) {
@@ -395,7 +353,7 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
       Stage& span = sm.st[j % NS];
 #pragma unroll
       for (int x = wn * 32 + lane; x < 16 * MI * SU; x += 32 * WN) {
-        const int r = wm * 16 * MI + x / SU, u = x % SU, slot = do_row_slot<MI>(r);
+        const int r = wm * 16 * MI + x / SU, u = x % SU, slot = row_slot<MI>(r);
         const uint4 v0 = *reinterpret_cast<const uint4*>(&span.a[r][16 * ((2 * u) ^ (r & 7))]);
         const uint4 v1 = *reinterpret_cast<const uint4*>(&span.a[r][16 * ((2 * u + 1) ^ (r & 7))]);
         const int s0 = __dp4a(int(v0.x), 0x01010101, __dp4a(int(v0.y), 0x01010101,
@@ -414,29 +372,29 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
     [[maybe_unused]] float mw[MINS ? HALVES : 1][2 * NI], ds[MINS ? 2 * MI : 1];  // the minimums; each row's d sum p
     auto load = [&](int s) {
 #pragma unroll
-      for (int mi = 0; mi < MI; ++mi) do_ldsm_x4(af[mi], a_ld[mi] + so + 16 * ((2 * s + ha) ^ x7));
+      for (int mi = 0; mi < MI; ++mi) ldmatrix_x4_s(af[mi], a_ld[mi] + so + 16 * ((2 * s + ha) ^ x7));
 #pragma unroll
       for (int p = 0; p < NI / 2; ++p) {
         uint32_t q[4];
         if constexpr (BLOCKS) {  // unit s: the nibbles s & 1 of its pair's 32 bytes, codes 0 to 15 in place
-          do_ldsm_x4(q, b_ld[p] + so + 16 * ((2 * (s >> 1) + hb) ^ (x7 >> 1)));
+          ldmatrix_x4_s(q, b_ld[p] + so + 16 * ((2 * (s >> 1) + hb) ^ (x7 >> 1)));
 #pragma unroll
           for (int k = 0; k < 4; ++k) q[k] = (q[k] >> (4 * (s & 1))) & 0x0F0F0F0Fu;
         } else {
-          do_ldsm_x4(q, b_ld[p] + so + 16 * ((2 * s + hb) ^ x7));
+          ldmatrix_x4_s(q, b_ld[p] + so + 16 * ((2 * s + hb) ^ x7));
         }
         bf[2 * p][0] = q[0];
         bf[2 * p][1] = q[1];
         bf[2 * p + 1][0] = q[2];
         bf[2 * p + 1][1] = q[3];
       }
-      do_lds_floats<2 * MI>(&S.da[s][da_at], da);
+      lds_floats<2 * MI>(&S.da[s][da_at], da);
 #pragma unroll
-      for (int u = 0; u < HALVES; ++u) do_lds_floats<2 * NI>(&S.fw[HALVES * s + u][fw_at], fw[u]);
+      for (int u = 0; u < HALVES; ++u) lds_floats<2 * NI>(&S.fw[HALVES * s + u][fw_at], fw[u]);
       if constexpr (MINS) {
-        do_lds_floats<2 * MI>(&S.da[SU + s][da_at], ds);
+        lds_floats<2 * MI>(&S.da[SU + s][da_at], ds);
 #pragma unroll
-        for (int u = 0; u < HALVES; ++u) do_lds_floats<2 * NI>(&S.fw[FWS + HALVES * s + u][fw_at], mw[u]);
+        for (int u = 0; u < HALVES; ++u) lds_floats<2 * NI>(&S.fw[FWS + HALVES * s + u][fw_at], mw[u]);
       }
     };
     auto compute = [&] {
@@ -565,7 +523,7 @@ constexpr size_t kSwizzleL2Percent = 45;
 
 int choose_swizzle_m(int M, int K) {
   const int m_tiles = ceil_div(M, 128);
-  const size_t l2 = decode_once_l2_bytes();
+  const size_t l2 = device_l2_cache_bytes();
   if (l2 == 0) return 1;
   const size_t a_tile = size_t(128) * (size_t(K) + size_t(K / 32) * sizeof(float));
   const size_t budget = (l2 * kSwizzleL2Percent) / 100;

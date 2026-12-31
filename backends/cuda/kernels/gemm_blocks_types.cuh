@@ -127,20 +127,6 @@ __device__ __forceinline__ void mma_f16(float* c, const uint32_t* a, const uint3
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
-// D (+)= A B on mma.m16n8k32 and m16n8k16: int8 inputs, int32 sums (exact).
-__device__ __forceinline__ void mma_s8_k32(int* c, const uint32_t* a, const uint32_t* b) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
-}
-// D = A B on mma.m16n8k32 from zero (the sums alone, no accumulator to set first): int8 inputs, int32 sums.
-__device__ __forceinline__ void mma_s8_k32_zero(int* d, const uint32_t* a, const uint32_t* b) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(0));
-}
 // Integer sums of 8-bit products start from the bits of 1.5 * 2^23: what is added to them is then a float32's
 // integer part (|sum| < 2^22), read back with one exact subtraction.  From sm_86 on a sum from zero is converted
 // instead (I2FP, at the FMA pipe's rate there; sm_80's I2F runs at a quarter): the same float, exactly, since

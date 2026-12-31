@@ -46,6 +46,7 @@
 #include <cstdint>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/int8_tile.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/mbarrier.cuh"
 #include "backends/cuda/kernels/common/sm120a_probe.h"
@@ -60,11 +61,6 @@ namespace {
 
 constexpr int kBK = 128;         // values of K a stage: four Q8_0 blocks, one 128-byte swizzled row
 constexpr int kWindowK = 256;    // gemm_blocks_q8_runs's window: runs are whole windows (two stages)
-
-struct alignas(64) TmaMap {
-  unsigned long long w[16];
-};
-static_assert(sizeof(TmaMap) == sizeof(CUtensorMap), "a map argument is the driver's map");
 
 struct Params {
   TmaMap a, w;             // codes of A [M][K] and W [N][K], boxes of 64 rows x 128 bytes
@@ -95,31 +91,6 @@ __device__ __forceinline__ void cp_async_n(void* dst, const void* src, int bytes
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(saddr(dst)), "l"(src), "r"(ok ? 8 : 0)
                  : "memory");
 }
-__device__ __forceinline__ void mma_s8_zero(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
-      : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
-}
-// D += A B on mma.m16n8k32: signed 8-bit inputs, exact int32 sums.
-__device__ __forceinline__ void mma_s8_acc(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
-
-__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], unsigned addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(addr));
-}
-__device__ __forceinline__ void ldsm_x2(uint32_t (&r)[2], unsigned addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
-               : "=r"(r[0]), "=r"(r[1])
-               : "r"(addr));
-}
 
 constexpr int kGroupM = 8;  // row tiles a group of CTAs walks before the next group (L2 reuse of W's tiles)
 
@@ -137,36 +108,6 @@ struct USmem {
 template <int BT, int BN, int STAGES>
 constexpr size_t kUSmemBytes = sizeof(USmem<BT, BN, STAGES>) + 1024;
 static_assert(kUSmemBytes<128, 64, 3> <= 101376, "the 128 x 64 x 3-stage tile fits in sm_120a's shared memory");
-
-// A warp's 16 MI rows in the order of their scales' reads: lane group g's rows (g, g + 8 of each 16) together.
-template <int MI>
-__device__ __forceinline__ int row_slot(int r) {
-  const int o = r % (16 * MI);
-  return r - o + (o & 7) * 2 * MI + (o >> 3);
-}
-// A warp's 8 NI columns likewise: lane t's (2 t, 2 t + 1 of each 8) together.
-template <int NI>
-__device__ __forceinline__ int col_slot(int c) {
-  const int o = c % (8 * NI);
-  return c - o + ((o & 7) >> 1) * 2 * NI + (o >> 3) * 2 + (o & 1);
-}
-// n floats from shared memory at p (16-byte aligned when n % 4 == 0, else 8-byte).
-template <int n>
-__device__ __forceinline__ void lds_floats(const float* p, float* v) {
-  if constexpr (n % 4 == 0) {
-#pragma unroll
-    for (int i = 0; i < n; i += 4) {
-      const float4 q = *reinterpret_cast<const float4*>(p + i);
-      v[i] = q.x, v[i + 1] = q.y, v[i + 2] = q.z, v[i + 3] = q.w;
-    }
-  } else {
-#pragma unroll
-    for (int i = 0; i < n; i += 2) {
-      const float2 q = *reinterpret_cast<const float2*>(p + i);
-      v[i] = q.x, v[i + 1] = q.y;
-    }
-  }
-}
 
 // Unified-warp TMA Q8_0 GEMM: BT = 16 * MI * WM, BN = 8 * NI * WN (NI even), one CTA a BT x BN tile of y, stages of
 // 128 values of K (128-byte swizzle).  A 1D grid of tiles_m x tiles_n CTAs in groups of kGroupM row tiles.  Every warp
@@ -375,11 +316,11 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
     auto load = [&](int u, int buf) {  // block u's fragments
       const unsigned a_col = unsigned(((2 * u + ha) ^ x7) << 4), b_col = unsigned(((2 * u + hb) ^ x7) << 4);
 #pragma unroll
-      for (int mi = 0; mi < MI; ++mi) ldsm_x4(af[buf][mi], a_s + unsigned(mi * 16 * kBK) + a_col);
+      for (int mi = 0; mi < MI; ++mi) ldmatrix_x4_s(af[buf][mi], a_s + unsigned(mi * 16 * kBK) + a_col);
 #pragma unroll
       for (int np = 0; np < NI / 2; ++np) {
         uint32_t b4[4];
-        ldsm_x4(b4, b_s + unsigned(np * 16 * kBK) + b_col);
+        ldmatrix_x4_s(b4, b_s + unsigned(np * 16 * kBK) + b_col);
         bf[buf][2 * np][0] = b4[0], bf[buf][2 * np][1] = b4[1];
         bf[buf][2 * np + 1][0] = b4[2], bf[buf][2 * np + 1][1] = b4[3];
       }
@@ -391,8 +332,8 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
 #pragma unroll
         for (int np = 0; np < NI / 2; ++np) {
           int c[2][4];
-          mma_s8_zero(c[0], af[cur][mi], bf[cur][2 * np][0], bf[cur][2 * np][1]);
-          mma_s8_zero(c[1], af[cur][mi], bf[cur][2 * np + 1][0], bf[cur][2 * np + 1][1]);
+          mma_s8_k32_zero(c[0], af[cur][mi], bf[cur][2 * np]);
+          mma_s8_k32_zero(c[1], af[cur][mi], bf[cur][2 * np + 1]);
 #pragma unroll
           for (int j = 0; j < 2; ++j)
 #pragma unroll
@@ -456,8 +397,6 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
     store_y(!OUT_BF16 && p.accumulate, acc_at);
   }
 }
-
-
 
 // A Hyper-Connection block's up projection fused with its stream mix, for prefill passes (regions/layers.cpp
 // hc_layer): x [M][H] = (sum over c = 0, 1, ... of norm[r][c][i] / (1 + exp(-gain[r][c][i]))) / streams, where gain
@@ -632,7 +571,7 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
         const float dw0 = __half2float(__ushort_as_half(sm.ws[s][wn * (8 * NI) + ni * 8 + 2 * t][u]));
         const float dw1 = __half2float(__ushort_as_half(sm.ws[s][wn * (8 * NI) + ni * 8 + 2 * t + 1][u]));
         int cc[4];
-        mma_s8_zero(cc, af, bf[ni][0], bf[ni][1]);
+        mma_s8_k32_zero(cc, af, bf[ni]);
         acc[ni][0] = fmaf(__int2float_rn(cc[0]), da0 * dw0, acc[ni][0]);
         acc[ni][1] = fmaf(__int2float_rn(cc[1]), da0 * dw1, acc[ni][1]);
         acc[ni][2] = fmaf(__int2float_rn(cc[2]), da1 * dw0, acc[ni][2]);
@@ -1089,7 +1028,7 @@ __global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_
         }
       }
 #pragma unroll
-      for (int ni = 0; ni < NI; ++ni) mma_s8_acc(cacc[ni], af, bf[ni][0], bf[ni][1]);
+      for (int ni = 0; ni < NI; ++ni) mma_s8_k32(cacc[ni], af, bf[ni]);
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncwarp();
@@ -1502,7 +1441,6 @@ bool gemm_q8_0_tma_hc_mix(const int8_t* A, const float* a_scale, const uint8_t* 
   }
   return true;
 }
-
 
 bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale,
                                  const bf16* wide16, const float* norm_w, float norm_offset, const float* inv_rms,

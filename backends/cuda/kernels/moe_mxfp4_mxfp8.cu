@@ -221,14 +221,6 @@ struct PassSmem {
   float red[RED > 0 ? RED : 1];
 };
 
-__device__ __forceinline__ void ldsm_x4(uint32_t* r, uint32_t saddr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(saddr));
-}
-__device__ __forceinline__ void ldsm_x2(uint32_t* r, uint32_t saddr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(saddr));
-}
 // cp.async to a shared address: 4 or 8 bytes through L1, 16 around it (pred false: zeros, nothing read)
 template <int N>
 __device__ __forceinline__ void cp_async_s(uint32_t saddr, const void* gmem) {
@@ -452,8 +444,8 @@ __global__ void __launch_bounds__(32 * WMW * WT)
 #pragma unroll
       for (int p = 0; p < AP; ++p) {
         uint32_t r[4];
-        if constexpr (MT == 1) ldsm_x2(r, aaddr[p] + so + 16 * ul);
-        else ldsm_x4(r, aaddr[p] + so + 16 * ul);
+        if constexpr (MT == 1) ldmatrix_x2_s(r, aaddr[p] + so + 16 * ul);
+        else ldmatrix_x4_s(r, aaddr[p] + so + 16 * ul);
 #pragma unroll
         for (int h = 0; h < (MT == 1 ? 1 : 2); ++h) {  // rows g, g + 8: values 4 t4 .. (low nibbles), 16 + 4 t4 ..
           a[2 * p + h][0] = (r[2 * h] << 2) & 0x3C3C3C3Cu;
@@ -465,7 +457,7 @@ __global__ void __launch_bounds__(32 * WMW * WT)
 #pragma unroll
       for (int p = 0; p < NT / 2; ++p) {
         uint32_t r[4];
-        ldsm_x4(r, baddr[p] + so + 32 * ul);
+        ldmatrix_x4_s(r, baddr[p] + so + 32 * ul);
         b[2 * p][0] = r[0], b[2 * p][1] = r[1], b[2 * p + 1][0] = r[2], b[2 * p + 1][1] = r[3];
       }
 #pragma unroll

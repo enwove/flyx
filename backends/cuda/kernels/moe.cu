@@ -50,12 +50,6 @@ constexpr int kMoeKT = 1024;
 constexpr int kMaxGridY = 65535;
 constexpr int kRouteThreads = 128, kRouteTop = kMoeRouteMaxTopK;  // threads a row; the most experts a row takes
 
-__device__ __forceinline__ float warp_tree_sum(float v) {
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-  return v;
-}
-
 inline int max_work_tiles(int M, int E, int bm) {
   const int k_max = std::min(E, M);
   return k_max + (M - k_max) / bm;

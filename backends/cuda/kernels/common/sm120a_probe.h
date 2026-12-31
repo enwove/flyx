@@ -51,13 +51,17 @@ inline TmaEncodeTiledFn tma_encode_tiled_fn() {
   return f;
 }
 
+// A CUtensorMap as a kernel's argument.
+struct alignas(64) TmaMap {
+  unsigned long long w[16];
+};
+static_assert(sizeof(TmaMap) == sizeof(CUtensorMap), "a map argument is the driver's map");
+
 // 2D map of `outer` rows of `inner` elements (`pitch` bytes apart), boxes of `[box_outer][box_inner]`; out-of-bounds
 // reads return zeros.
-template <class TmaMapT>
-inline bool tma_encode_2d(TmaMapT* out, CUtensorMapDataType type, const void* base, uint64_t inner, uint64_t outer,
+inline bool tma_encode_2d(TmaMap* out, CUtensorMapDataType type, const void* base, uint64_t inner, uint64_t outer,
                           uint64_t pitch, uint32_t box_inner, uint32_t box_outer, CUtensorMapSwizzle swizzle,
                           CUtensorMapL2promotion l2) {
-  static_assert(sizeof(TmaMapT) == sizeof(CUtensorMap), "TMA descriptor size must match CUtensorMap");
   const TmaEncodeTiledFn f = tma_encode_tiled_fn();
   if (!f) return false;
   CUtensorMap cm{};
@@ -73,8 +77,7 @@ inline bool tma_encode_2d(TmaMapT* out, CUtensorMapDataType type, const void* ba
 }
 
 // Byte matrix [rows][cols] (cols bytes a row), boxes of [box_rows][box_cols].
-template <class TmaMapT>
-inline bool tma_encode_2d_u8(TmaMapT* out, const void* base, uint64_t cols, uint64_t rows, uint32_t box_cols,
+inline bool tma_encode_2d_u8(TmaMap* out, const void* base, uint64_t cols, uint64_t rows, uint32_t box_cols,
                              uint32_t box_rows, CUtensorMapSwizzle swizzle, CUtensorMapL2promotion l2) {
   return tma_encode_2d(out, CU_TENSOR_MAP_DATA_TYPE_UINT8, base, cols, rows, cols, box_cols, box_rows, swizzle, l2);
 }

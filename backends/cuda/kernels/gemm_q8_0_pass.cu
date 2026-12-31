@@ -44,6 +44,7 @@
 
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/int8_tile.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/mbarrier.cuh"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
@@ -104,42 +105,6 @@ struct PassGlu {
   float* q8_d = nullptr;
   int act = 0;
 };
-
-// A warp's 16 MI rows in the order of their scales' reads: lane group g's rows (g, g + 8 of each 16) together.
-template <int MI>
-__device__ __forceinline__ int row_slot(int r) {
-  const int o = r % (16 * MI);
-  return r - o + (o & 7) * 2 * MI + (o >> 3);
-}
-// A warp's 8 NI columns likewise: lane t's (2 t, 2 t + 1 of each 8) together.
-template <int NI>
-__device__ __forceinline__ int col_slot(int c) {
-  const int o = c % (8 * NI);
-  return c - o + ((o & 7) >> 1) * 2 * NI + (o >> 3) * 2 + (o & 1);
-}
-
-__device__ __forceinline__ void ldsm_x4(uint32_t* r, uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(addr));
-}
-// n floats at p (16-byte aligned when n % 4 == 0) into v.
-template <int n>
-__device__ __forceinline__ void lds_floats(const float* p, float* v) {
-  if constexpr (n % 4 == 0) {
-#pragma unroll
-    for (int i = 0; i < n; i += 4) {
-      const float4 q = *reinterpret_cast<const float4*>(p + i);
-      v[i] = q.x, v[i + 1] = q.y, v[i + 2] = q.z, v[i + 3] = q.w;
-    }
-  } else {
-#pragma unroll
-    for (int i = 0; i < n; i += 2) {
-      const float2 q = *reinterpret_cast<const float2*>(p + i);
-      v[i] = q.x, v[i + 1] = q.y;
-    }
-  }
-}
 
 template <class F, int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR, bool BIAS, bool PART, bool GLU>
 __global__ void __launch_bounds__(32 * WM * WN)
@@ -356,7 +321,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
     float da[2 * MI], fw[2 * NI];  // da[2 mi + h]: row g + 8 h of tile mi; fw[2 ni + jj]: column 2 t + jj of tile ni
     auto load = [&](int s) {  // block s's fragments and scales
 #pragma unroll
-      for (int mi = 0; mi < MI; ++mi) ldsm_x4(af[mi], a_ld[mi] + so + 16 * ((2 * s + ha) ^ x7));
+      for (int mi = 0; mi < MI; ++mi) ldmatrix_x4_s(af[mi], a_ld[mi] + so + 16 * ((2 * s + ha) ^ x7));
       if constexpr (PACKED) {
 #pragma unroll
         for (int ni = 0; ni < NI; ++ni) {
@@ -376,7 +341,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
 #pragma unroll
         for (int p = 0; p < NI / 2; ++p) {
           uint32_t q[4];
-          ldsm_x4(q, b_ld[p] + so + 16 * ((2 * s + hb) ^ x7));
+          ldmatrix_x4_s(q, b_ld[p] + so + 16 * ((2 * s + hb) ^ x7));
           bf[2 * p][0] = q[0], bf[2 * p][1] = q[1], bf[2 * p + 1][0] = q[2], bf[2 * p + 1][1] = q[3];
         }
       }

@@ -57,11 +57,6 @@ constexpr int kAlign = 512;     // the 64-byte swizzle's period (8 rows of 64 by
 constexpr int kGroupM = 8;      // row tiles a group of CTAs walks before the next group (L2 reuse of W's tiles)
 constexpr int kMaxK = 131008;   // the largest multiple of 64 with 128 * 128 * K <= INT32_MAX
 
-struct alignas(64) TmaMap {
-  unsigned long long w[16];
-};
-static_assert(sizeof(TmaMap) == sizeof(CUtensorMap), "a map argument is the driver's map");
-
 struct Params {
   TmaMap a, w;               // A [M][K] (boxes of BT rows x 64 bytes), W [N][K] (BN rows x 64 bytes)
   const float* a_rs;         // [M], written by the kernel before (plain loads after pdl_wait)
@@ -92,11 +87,6 @@ static_assert(kSmemBytes<128, 256, 4> <= 101376, "the 128 x 256 x 4-stage tile f
 static_assert(2 * (kSmemBytes<64, 128, 4> + 1024) <= 102400, "two 64 x 128 x 4-stage tiles fit on an SM");
 static_assert((128 * kBK) % kAlign == 0 && (64 * kBK) % kAlign == 0, "every stage starts on the swizzle's period");
 
-__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], unsigned addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(addr));
-}
 // threadIdx.x read where it is used, so values derived from it are not held (and spilled) across the K loop.
 __device__ __forceinline__ int tid_now() {
   int v;
@@ -110,13 +100,6 @@ __device__ __forceinline__ void half_bar(int wm) {
     asm volatile("bar.sync 1, 128;" ::: "memory");
   else
     asm volatile("bar.sync 2, 128;" ::: "memory");
-}
-// c += a b (16 x 32 int8 by 32 x 8 int8, int32 sums in place)
-__device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
 // One CTA's tiles of y: BT = 16 MI WM rows by BN = 8 NI WN columns a tile, WM x WN consumer warps and one producer warp.
@@ -279,7 +262,7 @@ __device__ __forceinline__ void gemm_i8_row_body(const Params& p) {
 #pragma unroll
           for (int np = 0; np < NI / 2; ++np) {
             uint32_t b4[4];
-            ldsm_x4(b4, b_s + unsigned(np * 16 * kBK));
+            ldmatrix_x4_s(b4, b_s + unsigned(np * 16 * kBK));
             bf[2 * np][0] = b4[0], bf[2 * np][1] = b4[1];
             bf[2 * np + 1][0] = b4[2], bf[2 * np + 1][1] = b4[3];
           }
@@ -294,7 +277,7 @@ __device__ __forceinline__ void gemm_i8_row_body(const Params& p) {
 #pragma unroll
           for (int mi = 0; mi < MI; ++mi) {
             uint32_t af[4];
-            ldsm_x4(af, a_s + unsigned(mi * 16 * kBK));
+            ldmatrix_x4_s(af, a_s + unsigned(mi * 16 * kBK));
             if (ks == 1 && mi == MI - 1) {
               // Every fragment of the stage is in registers: hand it back before its last MMAs, so the refill
               // overlaps them.  The generic-proxy reads are ordered before the next TMA's async-proxy writes.
@@ -303,7 +286,7 @@ __device__ __forceinline__ void gemm_i8_row_body(const Params& p) {
               if ((tid_now() & 31) == 0) mbar_arrive(&sm.empty[stage]);
             }
 #pragma unroll
-            for (int ni = 0; ni < NI; ++ni) mma_s8(acc[mi][ni], af, bf[ni][0], bf[ni][1]);
+            for (int ni = 0; ni < NI; ++ni) mma_s8_k32(acc[mi][ni], af, bf[ni]);
           }
         }
       } else {
@@ -538,20 +521,20 @@ __global__ void __launch_bounds__(320, 1) k_gemm_i8_row_hc_down_split(const __gr
         const unsigned stage = it & unsigned(STAGES - 1);
         mbar_wait(&sm.full[stage], (it / STAGES) & 1u);
         uint32_t b4[4];
-        ldsm_x4(b4, bi + stage * unsigned(kDownMaxStreams * kBK));
+        ldmatrix_x4_s(b4, bi + stage * unsigned(kDownMaxStreams * kBK));
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
           const unsigned a_s = (a0 + stage * unsigned(BT * kBK)) ^ unsigned(32 * ks);
 #pragma unroll
           for (int mi = 0; mi < 8; ++mi) {
             uint32_t af[4];
-            ldsm_x4(af, a_s + unsigned(mi * 16 * kBK));
+            ldmatrix_x4_s(af, a_s + unsigned(mi * 16 * kBK));
             if (ks == 1 && mi == 7) {
               asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
               __syncwarp();
               if ((tid_now() & 31) == 0) mbar_arrive(&sm.empty[stage]);
             }
-            mma_s8(acc[mi], af, b4[2 * ks], b4[2 * ks + 1]);
+            mma_s8_k32(acc[mi], af, b4 + 2 * ks);
           }
         }
       }
@@ -609,21 +592,21 @@ __global__ void __launch_bounds__(320, 1) k_gemm_i8_row_hc_down_split(const __gr
 #pragma unroll
           for (int np = 0; np < NI / 2; ++np) {
             uint32_t b4[4];
-            ldsm_x4(b4, b_s + unsigned(np * 16 * kBK));
+            ldmatrix_x4_s(b4, b_s + unsigned(np * 16 * kBK));
             bf[2 * np][0] = b4[0], bf[2 * np][1] = b4[1];
             bf[2 * np + 1][0] = b4[2], bf[2 * np + 1][1] = b4[3];
           }
 #pragma unroll
           for (int mi = 0; mi < MI; ++mi) {
             uint32_t af[4];
-            ldsm_x4(af, a_s + unsigned(mi * 16 * kBK));
+            ldmatrix_x4_s(af, a_s + unsigned(mi * 16 * kBK));
             if (ks == 1 && mi == MI - 1) {
               asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
               __syncwarp();
               if ((tid_now() & 31) == 0) mbar_arrive(&sm.empty[stage]);
             }
 #pragma unroll
-            for (int ni = 0; ni < NI; ++ni) mma_s8(acc[mi][ni], af, bf[ni][0], bf[ni][1]);
+            for (int ni = 0; ni < NI; ++ni) mma_s8_k32(acc[mi][ni], af, bf[ni]);
           }
         }
       } else {
