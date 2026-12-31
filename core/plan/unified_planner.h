@@ -778,6 +778,7 @@ enum class RoundKind : uint8_t { first, later };
 inline constexpr size_t kRoundKinds = 2;
 using MixByKind = std::array<DecodedMix, kRoundKinds>;
 DecodedMix whole_mix(const MixByKind& kinds);
+double mix_tokens(const MixByKind& kinds);
 struct TimedKind {
   int sessions = 1;  // decoding together
   RoundKind kind = RoundKind::later;
@@ -920,7 +921,7 @@ class LayoutTimes {
   // What of layout `i`'s trial has been paid, and what it costs.
   double paid_ms(int i) const { return layouts_[size_t(i)].trial.lost_ms(); }
   double trial_ms(int i) const { return layouts_[size_t(i)].trial_ms; }
-  bool in_trial() const { return trial_; }
+  bool in_trial() const { return here_ != home_ && !told(); }
   // In a trial, the rounds until this visit has told what it can.  0: in none.
   int rounds_to_tell() const;
   // No move to layout `to` (-1: to layouts prepared anew) is made now: a trial is under way, or one of another layout
@@ -938,7 +939,6 @@ class LayoutTimes {
   // The layout decoding is in but to try another: the one it last moved to for its rate, or whose trial rated it the
   // fastest.  Going back there is no trial.
   int home_ = 0;
-  bool trial_ = false;         // the entered one was entered to try it
   double visit_rounds_ = 0.0;  // timed since it was entered
 };
 
@@ -1137,11 +1137,6 @@ std::vector<double> prepared_rates(const std::vector<PreparedLayout>& layouts, c
                                    const DecodedMix& mix);
 // The layout rated highest, the first of equals, `but` left out; -1 where none is left.
 int fastest_layout(const std::vector<double>& rates, int but = -1);
-// The layout decoding starts in once `layouts` are prepared: the one whose best round gives the most tokens a
-// millisecond by the acceptance a session starts from (prepared_rates of no mix), the first of equals. When
-// refreshing a displaced layout, keep its newly solved class if the lead is within the move margin.
-int start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds,
-                 std::optional<ReplyClass> previous = {});
 // The context, in tokens, at which decode layouts' round prices are stated where layouts are compared or a load's round
 // prices seeded: a short one, where the weights a round reads (what layouts differ by) outweigh its K/V.  A prior: the
 // rounds read measure a round's growth with the context (RoundCosts) and what else the prices
@@ -1173,13 +1168,17 @@ struct LayoutChoice {
   double lost_ms = 0.0;                     // LayoutRental::lost_ms; the move's cost where it moves now
   double ahead = 0.0;                       // DecodeWeighing::ahead
 };
+struct LayoutRates {
+  std::vector<double> priced, timed;  // before and after correcting for measured round times
+};
 // The rounds `w` timed in prepared layout `here`, noted into `times`. Outside a trial their time can pay for one:
 // the move there, the move back, a solve and a cold start each, and what the rounds until it has told would lose
 // there: at the rate it is known to give, or, where nothing was timed there, at its prices (as far off as `here`'s
 // where that runs faster than priced; where it runs slower, that the other does too is not known).  A trial that ended
 // here has paid only the rental for returning home. Two layouts or more.
-void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, double solve_ms, const DecodeWeighing& w,
-                       const LayoutRounds& rounds, LayoutTimes* times, std::vector<LayoutRental>* rentals);
+LayoutRates note_layout_times(const std::vector<PreparedLayout>& layouts, int here, double solve_ms,
+                              const DecodeWeighing& w, const LayoutRounds& rounds, LayoutTimes* times,
+                              std::vector<LayoutRental>* rentals);
 // Prepared layout `here` against the others, the layouts rated at their prices for the sessions they are solved for,
 // corrected by what rounds took (LayoutTimes), once `w` is noted (note_layout_times).  First the trials: of those paid
 // that are to be made, now or once the first output is shown, the cheapest is the choice (LayoutTimes::try_out).  Then
@@ -1189,7 +1188,7 @@ void note_layout_times(const std::vector<PreparedLayout>& layouts, int here, dou
 // Else decoding stays and the choice names the fastest other.  A move made now forgets every rental's loss, which was
 // the layout's it leaves. A trial also spends the other layouts' credit (LayoutTimes::enter).
 LayoutChoice weigh_prepared_layouts(const std::vector<PreparedLayout>& layouts, int here, double solve_ms,
-                                    const DecodeWeighing& w, const LayoutRounds& rounds,
+                                    const DecodeWeighing& w, const LayoutRates& rates,
                                     LayoutTimes* times, std::vector<LayoutRental>* rentals);
 
 // The layout decoding is in and the one solved for the sessions measured, both priced for those sessions
@@ -1236,6 +1235,11 @@ struct LayoutsTaken {
   std::vector<Layout> layouts;
   std::optional<SolvedRound> solved;  // of a load's layouts (none: that solve failed)
 };
+// The layout decoding starts in once `layouts` are prepared: the one whose best round gives the most tokens a
+// millisecond by the acceptance a session starts from (prepared_rates of no mix), the first of equals. When
+// refreshing a displaced layout, keep its newly solved class if the lead is within the move margin.
+LayoutsTaken start_layout(const std::vector<PreparedLayout>& layouts, const LayoutRounds& rounds,
+                          std::optional<ReplyClass> previous = {});
 // What a weighing chose, with every number its lines print and what executing it installs.
 struct DecodeHomeChoice {
   DecodeWeighing weighing;                   // what was measured (no tokens: nothing weighed)
@@ -1246,7 +1250,7 @@ struct DecodeHomeChoice {
   // A move pays more once the reply's first output is shown: nothing is entered, and what was measured waits to be
   // weighed again then.
   bool once_shown = false;
-  bool weighed() const { return whole_mix(weighing.mix).tokens > 0.0; }
+  bool weighed() const { return mix_tokens(weighing.mix) > 0.0; }
   bool moved() const { return install.has_value(); }
   MoveTiming timing() const {
     return once_shown ? MoveTiming::once_shown : moved() ? MoveTiming::now : MoveTiming::stay;
@@ -2216,8 +2220,8 @@ class UnifiedPlanner {
   LayoutsTaken prepare_load_layouts(const PlanRequest& req, int64_t post_ctx, UnifiedPlan decode, double solve_ms,
                                     const LayoutRounds& rounds, UnifiedPlan* entered);
   // Decoding moves between `layouts` (one or more) from now on, no round timed in them yet, and enters the one
-  // start_layout names; a move's solve is taken to cost `solve_ms`.  What was lost against the sessions' layout stays,
-  // against the layouts before and the times of rounds in flight do not.
+  // start_layout names; a move's solve is taken to cost `solve_ms`.  Forget all rentals and the times of rounds
+  // in flight, which belonged to the previous layouts.
   LayoutsTaken take_decode_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds, double solve_ms);
   // The entered layout's round prices as published (`published`, `manifest`) at a context of `context` tokens on
   // `cache_layers`, the layers the published expert cache serves: what the chooser's costs start from.  Every prepared

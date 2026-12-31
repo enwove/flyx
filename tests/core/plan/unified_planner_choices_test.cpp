@@ -1110,8 +1110,10 @@ void test_a_rental_for_each_layout() {
     LayoutTimes times = nothing_timed(3, here);
     std::vector<LayoutRental> rentals = std::vector<LayoutRental>(3);
     LayoutChoice after(const DecodedMix& mix, double ahead) {
-      return weigh_prepared_layouts(load.layouts, here, solve_ms, {.mix = {mix}, .recent = {mix}, .ahead = ahead},
-                                    load.rounds(chain_tokens), &times, &rentals);
+      const DecodeWeighing w{.mix = {mix}, .recent = {mix}, .ahead = ahead};
+      const auto rates =
+          note_layout_times(load.layouts, here, solve_ms, w, load.rounds(chain_tokens), &times, &rentals);
+      return weigh_prepared_layouts(load.layouts, here, solve_ms, w, rates, &times, &rentals);
     }
     std::vector<double> lost() const {
       std::vector<double> ms;
@@ -2344,9 +2346,9 @@ void test_weighings_by_the_rule() {
     DecodeWeighing then = w;
     then.reply_tokens = w.ahead;
     for (int step = 0; step < 12; ++step) {
-      note_layout_times(layouts, here, solve_ms, then, r, &times, &rentals);
+      const auto rates = note_layout_times(layouts, here, solve_ms, then, r, &times, &rentals);
       noted_by_rule(layouts, solve_ms, then, r, &times_by_rule, &lost);
-      const LayoutChoice got = weigh_prepared_layouts(layouts, here, solve_ms, then, r, &times, &rentals);
+      const LayoutChoice got = weigh_prepared_layouts(layouts, here, solve_ms, then, rates, &times, &rentals);
       prepared_wrong +=
           !prepared_as_by_rule(got, layouts, here, solve_ms, then, r, &times_by_rule, &lost, &tight_cases);
       if (got.timing == MoveTiming::now) {

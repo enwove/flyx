@@ -1031,7 +1031,7 @@ void test_plain_rounds_have_their_layout() {
     }
     cpu_apart += plain && lookup && census(plain->plan).cpu > census(lookup->plan).cpu;
 
-    const int start = start_layout(layouts, poor);
+    const int start = start_layout(layouts, poor).entered;
     starts_plain += layouts[size_t(start)].round.cls == ReplyClass::plain;
     PlanRequest alone = rig.req;
     alone.work.speculation = false;
@@ -1043,7 +1043,7 @@ void test_plain_rounds_have_their_layout() {
     check(never.ok && drafting >= (1.0 / prices.ms[0]) * 0.99,
           what + ": decoding starts no slower than without a drafter (" + std::to_string(1000.0 * drafting) +
               " tokens/s, " + std::to_string(1000.0 / prices.ms[0]) + ")");
-    starts_drafted += layouts[size_t(start_layout(layouts, rich))].round.cls == ReplyClass::drafted;
+    starts_drafted += layouts[size_t(start_layout(layouts, rich).entered)].round.cls == ReplyClass::drafted;
   }
   std::printf("Muse-30B + drafter: %d budgets, plain rounds' own layout at %d (up to %.2fx the drafted one's speed), "
               "more MLPs on the CPU than the lookups' at %d; decoding starts in it at %d, in the drafted one at %d\n",

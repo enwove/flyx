@@ -3722,6 +3722,16 @@ void test_layout_round_prices() {
             close_to(five.lookup_ms[0], T(16) + T(4) + 5.0 * kContextMs) &&
             close_to(five.lookup_ms[1], 5.0 * T(16) + 5.0 * kContextMs),
         "round prices: five sessions whose rounds share a launch, as many together as its rows hold");
+  LayoutRounds plain_only = rounds;
+  plain_only.plans.resize(1);
+  plain_only.lookup_widths.clear();
+  int widest = 0;
+  plain_only.estimate = [&](const ResourceManifest& m, int step, int rows, int64_t context) {
+    widest = std::max(widest, rows);
+    return estimate(m, step, rows, context);
+  };
+  check(price(plain_only, held, 5).ms.front() == five.ms.front() && widest == 5,
+        "round prices: a partial launch never asks for the cost of a full one");
   // A lookup of 31 drafts, 32 rows, is wider than a launch: each session's round goes out on its own.
   LayoutRounds wide = rounds;
   wide.lookup_widths = {31};
@@ -3919,18 +3929,19 @@ void test_prepared_rates() {
   std::vector<PreparedLayout> layouts = {a, b};
   const std::vector<double> priced = prepared_rates(layouts, rounds, {});
   check(priced.size() == 2 && close_to(priced[0], 0.15) && close_to(priced[1], 0.125) &&
-            start_layout(layouts, rounds) == 0,
+            start_layout(layouts, rounds).entered == 0,
         "prepared rates: nothing decoded, each layout's best chain (3/20 and 1/8 tokens a ms); decoding starts in A");
   layouts[1].prices.ms[0] = layouts[1].together.ms[0] = 6.0;
-  check(start_layout(layouts, rounds) == 1, "start layout: B's plain round at 6 ms, a sixth of a token a ms: B");
-  check(start_layout(layouts, rounds, ReplyClass::drafted) == 1,
+  check(start_layout(layouts, rounds).entered == 1,
+        "start layout: B's plain round at 6 ms, a sixth of a token a ms: B");
+  check(start_layout(layouts, rounds, ReplyClass::drafted).entered == 1,
         "a fresh solve with a clear lead replaces the old class");
   layouts[1].prices.ms[0] = layouts[1].together.ms[0] = 6.65;
-  check(start_layout(layouts, rounds) == 1 && start_layout(layouts, rounds, ReplyClass::drafted) == 0 &&
-            start_layout(layouts, rounds, ReplyClass::plain) == 1,
+  check(start_layout(layouts, rounds).entered == 1 && start_layout(layouts, rounds, ReplyClass::drafted).entered == 0 &&
+            start_layout(layouts, rounds, ReplyClass::plain).entered == 1,
         "a budget refresh keeps the re-solved class within the move margin, only if still available");
   layouts[1].prices = layouts[1].together = a.prices;
-  check(start_layout(layouts, rounds) == 0 && start_layout({b}, rounds) == 0,
+  check(start_layout(layouts, rounds).entered == 0 && start_layout({b}, rounds).entered == 0,
         "start layout: equals, the first (the drafted one); one layout, that one");
 
   const double nan = std::numeric_limits<double>::quiet_NaN();
@@ -4041,7 +4052,7 @@ void test_prepared_decode_layouts() {
              same_prices(got[i].prices, w.prices) && same_prices(got[i].together, w.prices) &&
              got[i].move_ms == w.move_ms;
     }
-    return same && start_layout(got, rounds) == want.start;
+    return same && start_layout(got, rounds).entered == want.start;
   };
   check(held_round == DecodeLayoutRound{.sessions = 1, .round_width = 7, .cls = ReplyClass::drafted} &&
             class_round(workload, ReplyClass::plain) ==
@@ -4229,7 +4240,7 @@ void test_load_layouts() {
   const auto same_prices = [](const LayoutRoundPrices& a, const LayoutRoundPrices& b) {
     return a.ms == b.ms && a.lookup_ms == b.lookup_ms && a.stop_ms == b.stop_ms;
   };
-  const int start = start_layout(want, rounds);
+  const int start = start_layout(want, rounds).entered;
   const size_t in = size_t(start);
 
   UnifiedPlanner planner;
@@ -4521,7 +4532,7 @@ void test_sessions_weighing_with_drafter() {
         "sessions beside a drafter: the loss pays, no other weighing");
   if (!move.taken) return;
   const std::vector<PreparedLayout>& got = planner.prepared_layouts();
-  const int start = start_layout(want, rounds);
+  const int start = start_layout(want, rounds).entered;
   bool as_prepared = got.size() == want.size() && move.taken->layouts.size() == want.size();
   for (size_t i = 0; as_prepared && i < want.size(); ++i)
     as_prepared = got[i].round == want[i].round && same_prices(got[i].prices, want[i].prices) &&

@@ -293,8 +293,8 @@ LayoutRounds plain_rounds() {
 // `w` noted and weighed, as the planner does, a solve for free.
 LayoutChoice noted_and_weighed(const std::vector<PreparedLayout>& layouts, int here, const DecodeWeighing& w,
                                const LayoutRounds& rounds, LayoutTimes* times, std::vector<LayoutRental>* rentals) {
-  note_layout_times(layouts, here, 0.0, w, rounds, times, rentals);
-  return weigh_prepared_layouts(layouts, here, 0.0, w, rounds, times, rentals);
+  const auto rates = note_layout_times(layouts, here, 0.0, w, rounds, times, rentals);
+  return weigh_prepared_layouts(layouts, here, 0.0, w, rates, times, rentals);
 }
 
 // A drafter whose chains cost 31 ms for 7 drafts and 40 for 15, drafting a block whose rounds then verify none of it:
@@ -378,7 +378,7 @@ Rated rated(const RoundsTimed& first, const RoundsTimed& second, const std::vect
   LayoutTimes times(known, 0);
   std::vector<LayoutRental> rentals(2);
   const LayoutChoice c =
-      weigh_prepared_layouts(layouts, 0, 0.0, {.mix = mix, .recent = mix}, plain_rounds(), &times, &rentals);
+      noted_and_weighed(layouts, 0, {.mix = mix, .recent = mix}, plain_rounds(), &times, &rentals);
   return {1.0 / c.rate, 1.0 / c.other};
 }
 
@@ -468,8 +468,8 @@ void moves_do_not_change_the_ranking() {
   for (int here = 0; here < 3; ++here) {
     LayoutTimes times(known, here);
     std::vector<LayoutRental> rentals(3);
-    const LayoutChoice c = weigh_prepared_layouts(layouts, here, 0.0, {.mix = mix, .recent = mix},
-                                                  plain_rounds(), &times, &rentals);
+    const LayoutChoice c =
+        noted_and_weighed(layouts, here, {.mix = mix, .recent = mix}, plain_rounds(), &times, &rentals);
     // Even when staying, c.to names the fastest alternative.
     check(here == 1 ? c.timing == MoveTiming::stay && c.rate > c.other
                     : c.timing == MoveTiming::now && c.to == 1,
@@ -663,7 +663,12 @@ void only_a_layout_left_to_try_is_in_trial() {
   };
   check(told(true), "32 timed rounds tell");
   times.enter(1, true);
-  check(times.in_trial() && told(false), "  a trial is over once they do");
+  check(times.in_trial() && !times.note({{TimedKind{}, one_token(31.0, 31.0)}}) && times.in_trial() &&
+            times.rounds_to_tell() == 1 && times.holds_move(-1),
+        "  with one timed round left the trial still holds a session move");
+  check(times.note({{TimedKind{}, one_token(1.0, 1.0)}}) && !times.in_trial() && times.rounds_to_tell() == 0,
+        "  the last timed round ends the trial");
+  times.rated(false);
   times.enter(2, true);
   check(times.in_trial() && told(false), "a trial right after one of another layout");
   times.enter(0, true);
