@@ -120,28 +120,18 @@ size_t HostTransferEngine::own_pinned_buffers_for_test() {
 uint8_t* HostTransferEngine::register_own_pages(size_t bytes, cudaError_t* answer) {
   // Whole pages: a range the driver locks is made of them.
   const size_t page_bytes = vmm::round_up(bytes, size_t(4096));
-  for (int at = 0; at < kOwnPageAddresses; ++at) {
-    void* pages = own_pages(page_bytes);
-    if (!pages) {
-      *answer = cudaErrorMemoryAllocation;
-      return nullptr;
-    }
+  const auto lock = [&](void* pages) {
     const cudaError_t forced = g_register_fault.take();
-    *answer = forced != cudaSuccess ? forced : cuda_register_host(pages, page_bytes, cudaHostRegisterDefault);
-    if (*answer == cudaSuccess) {
-      std::lock_guard<std::mutex> lk(own_pinned_mu_);
-      own_pinned_.push_back({static_cast<uint8_t*>(pages), page_bytes});
-      return static_cast<uint8_t*>(pages);
-    }
-    (void)cudaGetLastError();
-    if (!cuda_address_refused(*answer)) {
-      free_own_pages(pages, page_bytes);
-      return nullptr;
-    }
-    set_aside_own_pages(pages, page_bytes);  // the address refused: the next pages elsewhere
+    return forced != cudaSuccess ? forced : cuda_register_host(pages, page_bytes, cudaHostRegisterDefault);
+  };
+  auto* pages = static_cast<uint8_t*>(locked_own_pages(page_bytes, lock, answer));
+  if (pages) {
+    std::lock_guard<std::mutex> lk(own_pinned_mu_);
+    own_pinned_.push_back({pages, page_bytes});
+  } else if (cuda_address_refused(*answer)) {
+    own_pages_refused_.store(true, std::memory_order_relaxed);
   }
-  own_pages_refused_.store(true, std::memory_order_relaxed);
-  return nullptr;
+  return pages;
 }
 
 uint8_t* HostTransferEngine::alloc_pinned(size_t bytes, bool write_combined, PinUse use, StagingFallback* why) {

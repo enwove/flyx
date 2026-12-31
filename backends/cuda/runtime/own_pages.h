@@ -4,20 +4,18 @@
 // at the address it picks again ("resource already mapped", Windows), which a retry of the same call meets again.
 #pragma once
 
+#include <cuda_runtime.h>
+
 #include <cstddef>
+#include <functional>
 
 namespace flyx::cuda {
 
-// The addresses own pages try after the driver refused its allocation's.
-inline constexpr int kOwnPageAddresses = 2;
-
-// Committed pages, zeroed by the system; null when it gives none.
-void* own_pages(size_t bytes);
-void free_own_pages(void* p, size_t bytes);
-
-// Pages at an address the driver would not register: their memory given back, the addresses kept for the process, so
-// that no later allocation lands there.  The addresses stay reserved for the life of the process, as intended: no
-// memory behind them, and at most kOwnPageAddresses buffer sizes of addresses for each refused buffer.
-void set_aside_own_pages(void* p, size_t bytes);
+// `bytes` of committed pages, zeroed by the system, that `lock` page-locked; null where none were, *answer then the
+// last refusal (cudaErrorMemoryAllocation where the system gave no pages).  Pages at an address the driver refuses
+// (cuda_address_refused) are set aside and pages at another address tried: their memory is given back, the addresses
+// stay reserved for the life of the process, so that no later allocation lands there.
+void* locked_own_pages(size_t bytes, const std::function<cudaError_t(void*)>& lock, cudaError_t* answer);
+void free_own_pages(void* p, size_t bytes);  // unlocked already
 
 }  // namespace flyx::cuda
