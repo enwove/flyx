@@ -7,7 +7,6 @@
 
 #include "core/interfaces/op_sizing.h"
 #include "models/common/decoder_tree.h"
-#include "models/common/kv_indexers.h"
 #include "models/common/model_tree_builder.h"
 #include "models/drafters/drafter_tree.h"
 
@@ -168,57 +167,6 @@ void drop_objects(interfaces::GeneratedManifest& gen, const std::vector<uint8_t>
   for (interfaces::ResourceStep& st : m.steps) {
     std::erase_if(st.uses, [&](const interfaces::StepUse& u) { return gone(u.object); });
     for (interfaces::StepUse& u : st.uses) u.object = to[size_t(u.object)];
-  }
-}
-
-// Each QSA layer's own selection on its visit's steps (ResourceStep::kv_indexer into kv_indexers, each distinct
-// selection once): KvIndexerSpec::grouped_indexer_of_budget of its group and token budget, whatever its cache's home
-// (a hosted or arena cache has no object; its step carries the selection alone, and the hosted fetch is the session's
-// quote, SessionKvGeometry::hosted_*_row_bytes).  On a paged full-context cache, each exact K/V use also states the
-// positions the step's rows read in place (read_in_place_bytes: their union, KvIndexerSpec::rows_read_tokens, at least
-// the bytes the step writes), only where fewer than the use's span: the read a host-memory plane costs on the link,
-// and the HBM credit the step's dedupe takes.  A layer whose budget is not whole groups (the backend refuses it)
-// claims nothing.
-void stamp_native_indexers(const Qwen4Trunk& trunk, const std::vector<Qwen4KvHome>& kv_home,
-                           kv_storage::KvFormat kv_format, interfaces::ResourceManifest* m) {
-  std::vector<int> spec_of(trunk.layers.size(), -1);
-  std::vector<const TrunkLayer*> layer_at(trunk.layers.size(), nullptr);
-  for (const TrunkLayer& L : trunk.layers) {
-    if (!L.attention || !L.qsa || L.layer < 0 || size_t(L.layer) >= spec_of.size()) continue;
-    layer_at[size_t(L.layer)] = &L;
-    const interfaces::KvIndexerSpec s =
-        interfaces::KvIndexerSpec::grouped_indexer_of_budget(L.index_group, L.index_budget);
-    if (!s.valid()) continue;
-    spec_of[size_t(L.layer)] = common::native_indexer_id(m, s);
-  }
-  if (m->kv_indexers.empty()) return;
-  for (interfaces::ResourceStep& st : m->steps) {
-    if (st.kind != interfaces::StepKind::layer || st.visit < 0 || size_t(st.visit) >= spec_of.size()) continue;
-    const int id = spec_of[size_t(st.visit)];
-    if (id < 0) continue;
-    st.kv_indexer = id;
-    const TrunkLayer& L = *layer_at[size_t(st.visit)];
-    st.indexed_cache = L.kv_cache;
-    if (L.window != 0 || size_t(st.visit) >= kv_home.size() || kv_home[size_t(st.visit)] != Qwen4KvHome::paged_object)
-      continue;
-    const interfaces::KvIndexerSpec& s = m->kv_indexers[size_t(id)];
-    // A plane's row as KvCache sizes it (reconcile_qwen4_manifest's kv_row): data, then the row scales.
-    const auto [prow, srow] = common::kv_plane_rows(L.n_kv, L.head_dim, kv_format);
-    if (prow == 0) continue;
-    for (interfaces::StepUse& use : st.uses) {
-      if (use.object < 0 || size_t(use.object) >= m->objects.size()) continue;
-      const interfaces::ResourceObject& o = m->objects[size_t(use.object)];
-      if (o.kind != ObjectKind::kv_exact || o.owner.kind != interfaces::OwnerKind::visit || o.owner.index != st.visit)
-        continue;
-      if (o.bytes % (prow + srow) != 0) continue;  // not this row's planes (reconcile_qwen4_manifest refuses it)
-      const uint64_t slots = o.bytes / (prow + srow);
-      const uint64_t row = srow > 0 && use.offset >= slots * prow ? srow : prow;
-      const int64_t seen = int64_t(use.bytes / row);
-      const int64_t read = s.rows_read_tokens(seen, std::max(st.rows, 1));
-      if (read >= seen) continue;
-      const uint64_t in_place = std::max<uint64_t>(use.write_bytes, uint64_t(read) * row);
-      if (in_place < use.bytes) use.read_in_place_bytes = in_place;
-    }
   }
 }
 
@@ -799,7 +747,6 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
       drop[i] = 1;
   }
   drop_objects(out.gen, drop);
-  stamp_native_indexers(trunk, out.kv_home, req.kv_format, &out.gen.manifest);
 
   // The session's own state as fixed objects: identity and floor, never planned (ResourceManifest::fixed_objects).
   add_stores();

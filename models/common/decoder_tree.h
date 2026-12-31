@@ -63,7 +63,8 @@ interfaces::LayerBlocks mixer_and_ffn(const flyx_model_desc& d, std::span<const 
 // 8-bit inputs on every linear: the dims build_decoder_tree sizes each step's workspace from.
 interfaces::op_sizing::GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8 = false);
 
-// Throws std::invalid_argument where a layer has no mixer, or a block is of a kind this tree does not size.
+// Throws std::invalid_argument where a layer has no mixer, a block is of a kind this tree does not size, or the K/V
+// states are not listed in the order of their layers.
 interfaces::ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& spec);
 
 // A model's tree, built once (and once more with 8-bit inputs when a manifest asks for force_q8_workspace), and its
@@ -72,9 +73,7 @@ interfaces::ModuleNode build_decoder_tree(const flyx_model_desc& d, const Decode
 // geometry only: each session owns the paged slots its own layout lays out, a sliding window's ring or an FP8 cache's
 // scale plane among them, which no static sizing matches.  An unbound request (the legacy loader's, before its fit
 // settles a session) is refused, as qwen4exp's tree refuses one; the load's weight view (target_weights_only), which
-// states no K/V, is not.  Each step of a layer whose attention has a DSA indexer names that layer's selection
-// (ResourceStep::kv_indexer, a native grouped indexer of one-token blocks keeping its token_budget; kv_indexers.h) and
-// the target cache it reads (ResourceStep::indexed_cache).
+// states no K/V, is not.
 class DecoderTree {
  public:
   const interfaces::ModuleNode* tree(const flyx_model_desc& d, const DecoderTreeSpec& spec) const;

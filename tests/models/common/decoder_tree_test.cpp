@@ -148,7 +148,7 @@ int attention(Desc& d, int window) {
   a.norm = d.norm(H), a.q_norm = kNoNorm, a.k_norm = kNoNorm;
   a.q = d.w({2 * kHeads * kHd, H}), a.k = d.w({kKv * kHd, H}), a.v = d.w({kKv * kHd, H}), a.o = d.w({H, kHeads * kHd});
   a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
-  a.window = window;
+  a.window = window, a.kv = -1;
   return d.add(b);
 }
 
@@ -226,6 +226,7 @@ void make(Model* m, int lora_rank, bool drafter) {
   m->global_attn = attention(d, 0);
   m->mixers = {gdn(d), m->global_attn, g1, window};
   m->ffns = {f3, f2, f1, f0};
+  d.blocks[size_t(m->global_attn)].attn.kv = 0, d.blocks[size_t(window)].attn.kv = 1;  // in the layers' order
   add_pass(m);
   const int embed = m->pass.embed_block, head = m->pass.head_block;
   if (lora_rank > 0) {
@@ -430,8 +431,8 @@ int latent_moe(Desc& d, int beside) {
 // A NemoChonk-like model: layers M (a gated delta product of 3 updates alone), ME (DSA attention keeping 64
 // positions, then latent experts beside an ungated MLP, routed from the side rows of the FFN's READ), M- (DSA attention
 // keeping 32, an ungated MLP) and M (DSA attention keeping 64 alone), each sublayer between a READ and a WRITE of the
-// wide residual; a tied head after a READ without a norm.  States: the M- layer's K/V, a drafter's K/V, a GDN state,
-// then the ME and last layer's K/V (target cache ordinals 0, -, -, 1 and 2).
+// wide residual; a tied head after a READ without a norm.  States: the ME layer's K/V, a drafter's K/V, a GDN state,
+// then the M- and last layer's K/V (target cache ordinals 0, -, -, 1 and 2).
 struct Chonk {
   int dsa64 = -1, dsa32 = -1, dsa_last = -1, moe = -1, beside = -1, read_head = -1;
 };
@@ -439,10 +440,10 @@ Chonk make_chonk(Model* m) {
   Desc& d = m->d;
   add_pass(m);
   Chonk c;
-  const int kv_m = d.add_state(FLYX_STATE_KV, false);
+  const int kv_me = d.add_state(FLYX_STATE_KV, false);
   d.add_state(FLYX_STATE_KV, true);
   d.add_state(FLYX_STATE_GDN, false);
-  const int kv_me = d.add_state(FLYX_STATE_KV, false), kv_last = d.add_state(FLYX_STATE_KV, false);
+  const int kv_m = d.add_state(FLYX_STATE_KV, false), kv_last = d.add_state(FLYX_STATE_KV, false);
   const auto sublayer = [&] {
     return std::vector<int>{wide_residual(d, FLYX_HC_READ), wide_residual(d, FLYX_HC_WRITE)};
   };
@@ -2285,7 +2286,7 @@ int main() {
     cr.phase = ManifestPhase::decode, cr.round_rows = 8, cr.context = 64, cr.kv_geometry = geo;
     ManifestGenOptions q8;
     q8.force_q8_workspace = true;
-    const int want_id[4] = {-1, 0, 1, 0}, want_cache[4] = {-1, 1, 0, 2};
+    const int want_id[4] = {-1, 0, 1, 0}, want_cache[4] = {-1, 0, 1, 2};
     struct Case {
       const char* what;
       ManifestRequest req;
@@ -2318,6 +2319,26 @@ int main() {
       check(stamped && layer_steps[0] > 0 && layer_steps[1] > 0 && layer_steps[2] > 0 && layer_steps[3] > 0,
             what + ": each DSA layer's steps name its selection (one-token blocks, its budget kept; the same budget "
                    "the same id) and the target cache it reads, the others none (" + m.refusal + ")");
+    }
+    // A round far past the budgets reads in place the positions its rows select of each DSA layer's K and V.
+    for (const int rows : {1, 8}) {
+      ManifestRequest far = cr;
+      far.round_rows = rows, far.context = 4096;
+      const ResourceManifest m = dt.manifest(cd, cs, far, {}).manifest;
+      bool sparse = m.refusal.empty();
+      int planes = 0;
+      for (const auto& st : m.steps) {
+        for (const auto& use : st.uses) {
+          const ResourceObject& o = m.objects[size_t(use.object)];
+          if (o.kind != ObjectKind::kv_exact || o.owner.kind != OwnerKind::visit) continue;
+          ++planes;
+          const uint64_t selected = uint64_t(rows) * (st.physical_layer == 2 ? 32 : 64);
+          sparse = sparse && use.bytes % 4096 == 0 && use.read_in_place_bytes == use.bytes / 4096 * selected;
+        }
+      }
+      check(sparse && planes >= 6, "a round of " + std::to_string(rows) +
+                                       " rows past the budgets: each DSA layer's K/V read in place where selected (" +
+                                       m.refusal + ")");
     }
     ManifestGenOptions weights_only;
     weights_only.target_weights_only = true;

@@ -11,7 +11,6 @@
 #include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/kv_indexer.h"
 #include "core/interfaces/op_sizing.h"
-#include "models/common/kv_indexers.h"
 #include "models/common/model_tree_builder.h"
 #include "models/drafters/drafter_tree.h"
 
@@ -261,40 +260,6 @@ uint64_t beside_bytes(const flyx_model_desc& d, int block, const std::string& at
   }
 }
 
-// The target cache ordinal of K/V state `s` (SessionKvGeometry::cache_home's index, flyx_seq_layout's per-cache
-// arrays'): its place among the description's K/V states that are not a drafter's; -1 for any other state.
-int target_cache_ordinal(const flyx_model_desc& d, int s) {
-  const auto target_kv = [&](int j) { return d.states[j].kind == FLYX_STATE_KV && !d.states[j].draft; };
-  if (s < 0 || s >= d.n_states || !target_kv(s)) return -1;
-  int ordinal = 0;
-  for (int j = 0; j < s; ++j) ordinal += target_kv(j) ? 1 : 0;
-  return ordinal;
-}
-
-// Each DSA layer's selection on its steps (ResourceStep::kv_indexer, each distinct selection once): the native grouped
-// indexer of one-token blocks keeping the layer's token_budget, whatever its cache's home, and the target cache it
-// reads (indexed_cache).  A budget that keeps nothing (the backends refuse it) claims no saving.  A manifest without
-// steps (the load's weight view) or refused states none.
-void stamp_dsa_indexers(const flyx_model_desc& d, std::span<const std::vector<int>> layers, ResourceManifest* m) {
-  if (!m->refusal.empty() || m->steps.empty()) return;
-  std::vector<int> spec_of(layers.size(), -1), cache_of(layers.size(), -1);
-  for (size_t p = 0; p < layers.size(); ++p) {
-    const flyx_block& b = d.blocks[mixer_and_ffn(d, layers[p]).mixer];
-    if (b.kind != FLYX_BLOCK_ATTN || !has_dsa_indexer(b.attn)) continue;
-    const KvIndexerSpec s = KvIndexerSpec::grouped_indexer_of_budget(1, b.attn.token_budget);
-    if (!s.valid()) continue;
-    spec_of[p] = native_indexer_id(m, s);
-    cache_of[p] = target_cache_ordinal(d, b.attn.kv);
-  }
-  for (ResourceStep& st : m->steps) {
-    if (st.kind != StepKind::layer || st.physical_layer < 0 || size_t(st.physical_layer) >= spec_of.size()) continue;
-    const size_t p = size_t(st.physical_layer);
-    if (spec_of[p] < 0) continue;
-    st.kv_indexer = spec_of[p];
-    st.indexed_cache = cache_of[p];
-  }
-}
-
 }  // namespace
 
 uint64_t norm_vector_bytes(const flyx_tensor_view* t) {
@@ -417,8 +382,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       an.dims.head_dim = a.head_dim;
       an.dims.sliding_window = a.window;
       if (dsa) {
-        // DSA: one-token groups, the layer's token_budget of them kept (DecoderTree::manifest stamps the
-        // same selection on the layer's steps).
+        // DSA: one-token groups, the layer's token_budget of them kept.
         an.dims.qsa_index_heads = a.index_heads;
         an.dims.qsa_index_dim = a.index_dim;
         an.dims.qsa_group = 1;
@@ -444,6 +408,11 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       } else {
         // A global layer's paged low-bit copy, where the model's sessions read it (DecoderTreeSpec::paged_copy).
         ModelTreeBuilder::add_kv_states(an, kv, /*attach_rebuildable_draft_2bit=*/spec.paged_copy && a.window == 0);
+        // A session states its caches' homes in the description's order of K/V states, a manifest its visits' caches in
+        // the order they run (UnfoldedVisit::kv_cache): one order.
+        if (a.kv >= 0 && !kv_layer.empty() && a.kv <= kv_layer.rbegin()->first)
+          throw std::invalid_argument("decoder tree: layer " + lp + "'s K/V state " + std::to_string(a.kv) +
+                                      " is listed before an earlier layer's");
         kv_layer[a.kv] = p;
       }
       an.scratch_fn = layer_ws;
@@ -559,9 +528,7 @@ GeneratedManifest DecoderTree::manifest(const flyx_model_desc& d, const DecoderT
   } else {
     t = tree(d, spec);
   }
-  GeneratedManifest gen = generate_tree_manifest(*t, request, o, /*hooks=*/nullptr);
-  stamp_dsa_indexers(d, spec.layers, &gen.manifest);
-  return gen;
+  return generate_tree_manifest(*t, request, o, /*hooks=*/nullptr);
 }
 
 }  // namespace flyx::models::common
