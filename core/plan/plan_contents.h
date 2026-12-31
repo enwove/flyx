@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
@@ -21,6 +22,9 @@ namespace flyx::plan {
 std::vector<LayerResidency2D> summarize_layers(const interfaces::ResourceManifest& m, const WalkPlan& wp,
                                                const std::vector<interfaces::ObjectLocation>& locs,
                                                const ExpertHeatTable* heat = nullptr);
+// Cached layers with a host route. The initial load knows these before it places the host mirrors.
+std::unordered_set<int> partial_cache_layers(const interfaces::ResourceManifest& m, const WalkPlan& wp,
+                                             const std::vector<int>& cached);
 void populate_key_sets(const interfaces::ResourceManifest& m, const WalkPlan& wp, UnifiedPlan* out);
 
 // A prompt plan of `shape` from its walk.  `walk_contract`: the options it was walked under, stamped into the plan so

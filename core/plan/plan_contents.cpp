@@ -109,18 +109,24 @@ std::vector<LayerResidency2D> summarize_layers(const ResourceManifest& m, const 
   return out;
 }
 
-void populate_key_sets(const ResourceManifest& m, const WalkPlan& wp, UnifiedPlan* out) {
+std::unordered_set<int> partial_cache_layers(const ResourceManifest& m, const WalkPlan& wp,
+                                             const std::vector<int>& cached) {
   // A shared cache can include fully resident layers. Only a layer with a cold route needs the
   // miss path. Derive this from the current walk, since exchanges can move slots between layers.
-  out->demand_fill_keys.clear();
-  const auto& cached = out->expert_cache_layers;
   std::unordered_set<int> partial;
-  if (out->is_decode_layout && !cached.empty()) {
+  if (!cached.empty()) {
     for (const ResourceObject& o : m.objects)
       if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer && size_t(o.id) < wp.keep.size() &&
           wp.keep[size_t(o.id)] == Keep::host_read && std::binary_search(cached.begin(), cached.end(), o.owner.index))
         partial.insert(o.owner.index);
   }
+  return partial;
+}
+
+void populate_key_sets(const ResourceManifest& m, const WalkPlan& wp, UnifiedPlan* out) {
+  out->demand_fill_keys.clear();
+  std::unordered_set<int> partial;
+  if (out->is_decode_layout) partial = partial_cache_layers(m, wp, out->expert_cache_layers);
   out->resident_keys.clear();
   out->host_read_keys.clear();
   out->host_compute_keys.clear();

@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/load_placement.h"
 #include "core/plan/manifest_objects.h"
+#include "core/plan/plan_contents.h"
 #include "core/plan/sort_value.h"
 #include "core/plan/walk_index.h"
 
@@ -336,7 +337,7 @@ class LoadPlacer {
       const ExpertOrder order(in_);
       place_state();
       if (decode_) seat_decode_weights(order);
-      if (lay_out_pool(order) && place_host_copies(order) && walked() && within_budgets()) name_weights();
+      if (place_weights(order) && walked() && within_budgets()) name_weights();
     }
     return std::move(out_);
   }
@@ -467,21 +468,23 @@ class LoadPlacer {
     return request;
   }
 
-  // The resident objects in the pool, layers in reverse (drafter < head < L_{N-1}..L_0 < embed).
-  bool lay_out_pool(const ExpertOrder& order) {
+  bool lay_out_pool(const PoolLayoutRequest& request) {
+    out_.pool_layout = build_pool_layout(m_, request);
+    return out_.pool_layout.valid || fail("load pool layout failed: " + out_.pool_layout.error);
+  }
+
+  // The prompt overwrites the low end first. Where every weight keeps a pinned mirror, give
+  // that end to experts a round can refill, preserving weights needed before the round can run.
+  bool place_weights(const ExpertOrder& order) {
     PoolLayoutRequest request = pool_request();
     if (in_.heat.has_any_signal()) {
       request.heat.assign(m_.objects.size(), 0.0);
       for (int id : request.objects)
         if (m_.objects[size_t(id)].kind == ObjectKind::expert_group) request.heat[size_t(id)] = order.density_of(id);
     }
-    out_.pool_layout = build_pool_layout(m_, request);
-    return out_.pool_layout.valid || fail("load pool layout failed: " + out_.pool_layout.error);
-  }
-
-  // The weights' host copies: pageable where nothing may be pinned, a pinned one of every weight where the host holds
-  // them all, else of a prefix of the pool's.
-  bool place_host_copies(const ExpertOrder& order) {
+    if (in_.explicit_pinned_mb != 0 && decode_ && decode_->manifest)
+      request.refill_layers = partial_cache_layers(*decode_->manifest, decode_->walk_plan, decode_->expert_cache_layers);
+    if (!lay_out_pool(request)) return false;
     if (in_.explicit_pinned_mb == 0) {
       tag_dual_copy(out_.pool_layout, 0);
       for (const auto& o : m_.objects) {
@@ -494,7 +497,13 @@ class LoadPlacer {
       return true;
     }
     const HostStateNeed other = other_phase_state(in_, decode_);
-    return mirror_every_weight(in_, index_, other, out_) || mirror_prefix(order, other);
+    if (mirror_every_weight(in_, index_, other, out_)) return true;
+    // With only a prefix mirrored, the order decides ownership. Keep the reverse-layer watermark.
+    if (!request.refill_layers.empty()) {
+      request.refill_layers.clear();
+      if (!lay_out_pool(request)) return false;
+    }
+    return mirror_prefix(order, other);
   }
 
   // The host memory for pinned copies of weights on the device: what the weights off it, and the ring a prompt pass

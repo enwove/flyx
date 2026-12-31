@@ -22,7 +22,7 @@ using interfaces::ResourceObject;
 namespace {
 
 // Watermark zones, lowest offset first.
-enum Zone : int { kDrafter = 0, kHead = 1, kLayer = 2, kEmbed = 3 };
+enum Zone : int { kRefill, kDrafter, kHead, kLayer, kEmbed };
 
 Zone zone_of(const ResourceObject& o) {
   switch (o.kind) {
@@ -77,7 +77,9 @@ std::string collect_entries(const ResourceManifest& m, const PoolLayoutRequest& 
     if (!is_weight_object_kind(o.kind)) return "object '" + o.name + "' is not a kind a decode phase pool holds";
     if (o.bytes == 0) continue;
     const Zone z = zone_of(o);
-    entries->push_back({id, z, z == kLayer ? o.owner.index : 0, o.kind == ObjectKind::expert_group ? 0 : 1,
+    const bool expert = o.kind == ObjectKind::expert_group;
+    const bool refill = expert && z == kLayer && req.refill_layers.contains(o.owner.index);
+    entries->push_back({id, refill ? kRefill : z, z == kLayer ? o.owner.index : 0, expert ? 0 : 1,
                         req.heat.empty() ? 0.0 : req.heat[size_t(id)], o.expert_first});
   }
   if (!std::is_sorted(fixed_objects->begin(), fixed_objects->end()))
