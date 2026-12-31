@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace flyx::cuda::paged {
@@ -136,6 +137,30 @@ inline PageDrainBytes page_drain_bytes(int ring_entries, int wide_rows, size_t r
   d.scale = fp8 ? sparse_align(size_t(ring_entries) * size_t(wide_rows) * size_t(nkv) * sizeof(float)) : 0;
   return d;
 }
+
+// The whole mapped block: the head, then the drain of each layer added, in turn.
+struct PageGatherBlock {
+  struct Drain {
+    size_t k = 0, v = 0, ks = 0, vs = 0;  // ks, vs 0: a cache without scales
+  };
+  size_t max_misses = 0;
+  PageGatherLayout head;
+  std::vector<Drain> drains;
+  size_t bytes = 0;
+
+  PageGatherBlock() = default;
+  PageGatherBlock(size_t misses, size_t head_bytes_most)
+      : max_misses(misses), head(page_gather_layout_head(misses, head_bytes_most)), bytes(head.drains_at) {}
+  void add(const PageDrainBytes& d) {
+    const auto take = [this](size_t n) { return n ? std::exchange(bytes, bytes + n) : 0; };
+    Drain at;
+    at.k = take(d.kv);
+    at.v = take(d.kv);
+    at.ks = take(d.scale);
+    at.vs = take(d.scale);
+    drains.push_back(at);
+  }
+};
 
 // The VRAM tail ring SparseKvFetcher gives a pageable_staged layer: `slots` positions of K and of V (and scales).
 struct TailRingBytes {
