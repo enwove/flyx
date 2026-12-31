@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // What the int8 tile kernels (32-wide steps of K on mma.m16n8k32) share: the order a warp's rows and columns read their
-// scales in.
+// scales in, and a gate|up tile's activated rows in 8 bits.
 #pragma once
 
 #include "backends/cuda/kernels/common/device.cuh"
@@ -35,6 +35,56 @@ __device__ __forceinline__ void lds_floats(const float* p, float* v) {
       v[i] = q.x, v[i + 1] = q.y;
     }
   }
+}
+
+// A gate|up tile's activated outputs as rows in 8 bits (swiglu_split's bits: a group of 32 outputs its largest
+// magnitude / 127 and the codes q8_of gives): the tile's columns are gate's and up's in 8-column groups that alternate
+// (glu_col), so a thread's sums acc[mi][ni] (gate) and acc[mi][ni + 1] (up) are one output's, and a warp has 16 of a
+// row, two warps a group.  row_max (shared memory): a tile's rows x WN, each warp's largest magnitude in each row.
+// q8 [M][I] and q8_d [M][I / 32], I whole tiles; the tile's first row m0 and column n0, the warp's place wm, wn in it,
+// the thread's g, t in the warp's 8 x 8 tiles.
+template <int WN, int MI, int NI>
+__device__ __forceinline__ void glu_tile_q8(float (&acc)[MI][NI][4], float (*row_max)[WN], int act, int m0, int n0,
+                                            int wm, int wn, int g, int t, int M, int I, int8_t* q8, float* q8_d) {
+  static_assert(NI == 4 && WN % 2 == 0, "a warp 16 outputs, two warps a group of 32");
+  float m[MI][2];
+#pragma unroll
+  for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+#pragma unroll
+      for (int p = 0; p < NI / 2; ++p)
+#pragma unroll
+        for (int jj = 0; jj < 2; ++jj)
+          acc[mi][2 * p][2 * h + jj] =
+              eval_glu_act(act, false, acc[mi][2 * p][2 * h + jj], acc[mi][2 * p + 1][2 * h + jj]);
+      float v = fmaxf(fabsf(acc[mi][0][2 * h]), fabsf(acc[mi][0][2 * h + 1]));
+#pragma unroll
+      for (int p = 1; p < NI / 2; ++p)
+        v = fmaxf(v, fmaxf(fabsf(acc[mi][2 * p][2 * h]), fabsf(acc[mi][2 * p][2 * h + 1])));
+      v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));  // the row's four lanes
+      v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+      m[mi][h] = v;
+      if (t == 0) row_max[wm * 16 * MI + mi * 16 + g + 8 * h][wn] = v;
+    }
+  __syncthreads();
+  const int c0 = glu_col(n0 + wn * 8 * NI);  // the warp's first output
+#pragma unroll
+  for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int rt = wm * 16 * MI + mi * 16 + g + 8 * h, r = m0 + rt;
+      const float dg = fmaxf(m[mi][h], row_max[rt][wn ^ 1]) / 127.f;  // the group's: this warp's and its pair's
+      if (r >= M) continue;
+#pragma unroll
+      for (int p = 0; p < NI / 2; ++p) {
+        const int c = c0 + 8 * p + 2 * t;
+        const int qa = q8_of(acc[mi][2 * p][2 * h], dg), qb = q8_of(acc[mi][2 * p][2 * h + 1], dg);
+        *reinterpret_cast<uint16_t*>(q8 + size_t(r) * I + c) =
+            static_cast<uint16_t>(static_cast<uint8_t>(qa) | (static_cast<uint16_t>(static_cast<uint8_t>(qb)) << 8));
+      }
+      if (t == 0 && !(wn & 1)) q8_d[size_t(r) * (I >> 5) + (c0 >> 5)] = dg;
+    }
 }
 
 }  // namespace flyx::cuda

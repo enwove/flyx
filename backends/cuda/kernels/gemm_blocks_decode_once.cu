@@ -454,46 +454,8 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
     }
   }
   if constexpr (GLU) {  // (one run: the launcher's)
-    // This thread's 2 MI rows x NI / 2 outputs (sums ni gate, ni + 1 up); a row's largest magnitude of the warp's 16.
     float(*row_max)[WN] = reinterpret_cast<float(*)[WN]>(smem_raw + sizeof(S_t));
-    float m[MI][2];
-#pragma unroll
-    for (int mi = 0; mi < MI; ++mi)
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-#pragma unroll
-        for (int p = 0; p < NI / 2; ++p)
-#pragma unroll
-          for (int jj = 0; jj < 2; ++jj)
-            acc[mi][2 * p][2 * h + jj] =
-                eval_glu_act(glu.act, false, acc[mi][2 * p][2 * h + jj], acc[mi][2 * p + 1][2 * h + jj]);
-        float v = fmaxf(fabsf(acc[mi][0][2 * h]), fabsf(acc[mi][0][2 * h + 1]));
-#pragma unroll
-        for (int p = 1; p < NI / 2; ++p)
-          v = fmaxf(v, fmaxf(fabsf(acc[mi][2 * p][2 * h]), fabsf(acc[mi][2 * p][2 * h + 1])));
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));  // the row's four lanes
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-        m[mi][h] = v;
-        if (t == 0) row_max[wm * 16 * MI + mi * 16 + g + 8 * h][wn] = v;
-      }
-    __syncthreads();
-    const int I = N >> 1, c0 = glu_col(n0 + wn * 8 * NI);  // the warp's first output
-#pragma unroll
-    for (int mi = 0; mi < MI; ++mi)
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int rt = wm * 16 * MI + mi * 16 + g + 8 * h, r = m0 + rt;
-        const float dg = fmaxf(m[mi][h], row_max[rt][wn ^ 1]) / 127.f;  // the group's: this warp's and its pair's
-        if (r >= M) continue;
-#pragma unroll
-        for (int p = 0; p < NI / 2; ++p) {
-          const int c = c0 + 8 * p + 2 * t;
-          const int qa = q8_of(acc[mi][2 * p][2 * h], dg), qb = q8_of(acc[mi][2 * p][2 * h + 1], dg);
-          *reinterpret_cast<uint16_t*>(glu.q8 + size_t(r) * I + c) =
-              static_cast<uint16_t>(static_cast<uint8_t>(qa) | (static_cast<uint16_t>(static_cast<uint8_t>(qb)) << 8));
-        }
-        if (t == 0 && !(wn & 1)) glu.q8_d[size_t(r) * (I >> 5) + (c0 >> 5)] = dg;
-      }
+    glu_tile_q8(acc, row_max, glu.act, m0, n0, wm, wn, g, t, M, N >> 1, glu.q8, glu.q8_d);
   }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   }

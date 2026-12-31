@@ -394,45 +394,8 @@ __global__ void __launch_bounds__(32 * WM * WN)
     }
   }
   if constexpr (GLU) {  // (one run: the launcher's)
-    // This thread's 2 MI rows x NI outputs (sums ni gate, ni + 1 up); a row's largest magnitude among the warp's 16.
-    float (*row_max)[WN] = reinterpret_cast<Q8PassGluSmem<F, BM, BN, WN, NS, SU>*>(smem_raw)->row_max;
-    float a[MI][2][NI / 2][2], m[MI][2];
-#pragma unroll
-    for (int mi = 0; mi < MI; ++mi)
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-#pragma unroll
-        for (int p = 0; p < NI / 2; ++p)
-#pragma unroll
-          for (int jj = 0; jj < 2; ++jj)
-            a[mi][h][p][jj] = eval_glu_act(glu.act, false, acc[mi][2 * p][2 * h + jj], acc[mi][2 * p + 1][2 * h + jj]);
-        float v = fmaxf(fabsf(a[mi][h][0][0]), fabsf(a[mi][h][0][1]));
-#pragma unroll
-        for (int p = 1; p < NI / 2; ++p) v = fmaxf(v, fmaxf(fabsf(a[mi][h][p][0]), fabsf(a[mi][h][p][1])));
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));  // the row's four lanes
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-        m[mi][h] = v;
-        if (t == 0) row_max[wm * 16 * MI + mi * 16 + g + 8 * h][wn] = v;
-      }
-    __syncthreads();
-    const int units_out = N >> 5, c0 = glu_col(n0 + wn * 8 * NI);  // the warp's first output
-#pragma unroll
-    for (int mi = 0; mi < MI; ++mi)
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int rt = wm * 16 * MI + mi * 16 + g + 8 * h, r = m0 + rt;
-        const float dg = fmaxf(m[mi][h], row_max[rt][wn ^ 1]) / 127.f;  // the group's: this warp's and its pair's
-        if (r >= M) continue;
-#pragma unroll
-        for (int p = 0; p < NI / 2; ++p) {
-          const int c = c0 + 8 * p + 2 * t;
-          if (c >= N) continue;
-          const int pa = q8_of(a[mi][h][p][0], dg), pb = q8_of(a[mi][h][p][1], dg);
-          *reinterpret_cast<uint16_t*>(glu.q8 + size_t(r) * N + c) =
-              static_cast<uint16_t>(static_cast<uint8_t>(pa) | (static_cast<uint16_t>(static_cast<uint8_t>(pb)) << 8));
-        }
-        if (t == 0 && !(wn & 1) && c0 < N) glu.q8_d[size_t(r) * units_out + (c0 >> 5)] = dg;
-      }
+    float(*row_max)[WN] = reinterpret_cast<Q8PassGluSmem<F, BM, BN, WN, NS, SU>*>(smem_raw)->row_max;
+    glu_tile_q8(acc, row_max, glu.act, m0, n0, wm, wn, g, t, M, N, glu.q8, glu.q8_d);
   }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   }
