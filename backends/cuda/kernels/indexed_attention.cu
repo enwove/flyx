@@ -4,7 +4,7 @@
 // (Split-K) + prefill (Tensor Core) selected attention, reading a QSA cache's cells where its K/V is in host memory
 // (qsa_cache.cu: group_to_slot, its spill cells, the ring).
 // DeepSeek's lightning indexer (DSA: SparseIndex::mode) runs on the same stages at group 1: its keys
-// (k_dsa_write_keys), its weighted scores (a prompt pass's chain at 128 dims on the lane-octet scorer's DSA instance,
+// (k_dsa_write_keys), its weighted scores (a chain at 128 dims on the lane-octet scorer's DSA instance,
 // every other launch on the vector scorer's: the same bits; under KernelOptions::flash_fp8 a prompt pass's on FP8
 // tensor cores, indexer_fp8.cu) and a select over a 32-bit key (DsaKey).
 
@@ -1635,27 +1635,41 @@ __global__ void __launch_bounds__(kSelectThreads, 2)
       n, ix.keep, [&](int i) { return Key::of(scores[i]); }, [&](int out_i, int i) { selected[out_i] = i; });
 }
 
+constexpr int kSelectStage2Threads = 1024;
+constexpr int kSelectMaxSlots = 32;
+
+// Use as many chunks as the merge can hold in registers, more only when the first stage needs them.
+// A captured graph has a fixed score stride but the number of groups it sees varies on every replay.
+__host__ __device__ int select_chunks(int groups, int keep) {
+  const int fit = kSelectStage2Threads * kSelectMaxSlots / keep;
+  const int need = 1 + (groups - 1) / (kSelectThreads * kSelectMaxSlots);
+  return min(kQsaSelectChunks, max(need, fit));
+}
+
 template <int MAXJ, class Key = QsaKey>
 __global__ void __launch_bounds__(kSelectThreads, 2)
     k_select_groups_stage1(SparseIndex ix, const float* scores, int stride, float* __restrict__ cand_scores,
-                           int* __restrict__ cand_ids, int* __restrict__ cand_counts, int first, const DevParams* p,
-                           const TreeRows* tree) {
+                           int* __restrict__ cand_ids, int first, const DevParams* p, const TreeRows* tree) {
   pdl_wait();
   pdl_trigger();
   const int c = blockIdx.x, lr = blockIdx.y;
   const int r = first + lr, n = (p->position + tree_depth(tree, r) + 1) / ix.group;
   if (n <= ix.keep) return;
-  const int chunk_sz = (n + kQsaSelectChunks - 1) / kQsaSelectChunks;
-  const int lo = min(n, c * chunk_sz), hi = min(n, lo + chunk_sz), len = hi - lo;
-  float* cs = cand_scores + (size_t(lr) * kQsaSelectChunks + c) * ix.keep;
-  int* ci = cand_ids + (size_t(lr) * kQsaSelectChunks + c) * ix.keep;
+  const int chunks = select_chunks(n, ix.keep);
+  if (c >= chunks) return;
+  // Lengths differ by at most one: either every chunk fits, or every chunk emits keep candidates.
+  // Both pack without gaps, in group order, so the merge's earliest tie is the row's earliest tie.
+  const int width = n / chunks, extra = n % chunks;
+  const int lo = c * width + min(c, extra), len = width + (c < extra);
+  const size_t base = size_t(lr) * kQsaSelectChunks * ix.keep + min(lo, c * ix.keep);
+  float* cs = cand_scores + base;
+  int* ci = cand_ids + base;
   const float* row_scores = scores + size_t(lr) * stride + lo;
   if (len <= ix.keep) {
     for (int i = threadIdx.x; i < len; i += kSelectThreads) {
       cs[i] = row_scores[i];
       ci[i] = lo + i;
     }
-    if (!threadIdx.x) cand_counts[lr * kQsaSelectChunks + c] = len;
     return;
   }
   select_top_ordered<kSelectThreads, MAXJ, Key>(
@@ -1664,16 +1678,12 @@ __global__ void __launch_bounds__(kSelectThreads, 2)
         cs[out_i] = row_scores[i];
         ci[out_i] = lo + i;
       });
-  if (!threadIdx.x) cand_counts[lr * kQsaSelectChunks + c] = ix.keep;
 }
-
-// A row's merge of its chunks' candidates is one block: as many threads as a block holds, each sweeping fewer keys.
-constexpr int kSelectStage2Threads = 1024;
 
 template <int MAXJ, class Key = QsaKey>
 __global__ void __launch_bounds__(kSelectStage2Threads, 1)
-    k_select_groups_stage2(SparseIndex ix, const float* cand_scores, const int* cand_ids, const int* cand_counts,
-                           int* __restrict__ selected, int first, const DevParams* p, const TreeRows* tree) {
+    k_select_groups_stage2(SparseIndex ix, const float* cand_scores, const int* cand_ids, int* __restrict__ selected,
+                           int first, const DevParams* p, const TreeRows* tree) {
   pdl_wait();
   pdl_trigger();
   const int lr = blockIdx.x;
@@ -1683,39 +1693,11 @@ __global__ void __launch_bounds__(kSelectStage2Threads, 1)
     for (int i = threadIdx.x; i < n; i += kSelectStage2Threads) selected[i] = i;
     return;
   }
-  __shared__ int c_off[kQsaSelectChunks + 1];
-  if (threadIdx.x < 32) {
-    const int cnt = cand_counts[lr * kQsaSelectChunks + threadIdx.x];
-    int incl = cnt;
-#pragma unroll
-    for (int o = 1; o < 32; o <<= 1) {
-      const int u = __shfl_up_sync(0xffffffffu, incl, o);
-      if (int(threadIdx.x) >= o) incl += u;
-    }
-    if (threadIdx.x == 0) c_off[0] = 0;
-    c_off[threadIdx.x + 1] = incl;
-  }
-  __syncthreads();
-  const int total = c_off[kQsaSelectChunks];
-  const float* row_cs = cand_scores + size_t(lr) * kQsaSelectChunks * ix.keep;
-  const int* row_ci = cand_ids + size_t(lr) * kQsaSelectChunks * ix.keep;
-
-  // Map flat index i in [0, total) to (chunk c, local offset) preserving ascending orig_group_id order: slot i itself
-  // where every chunk kept `keep`.
-  const bool full = total == kQsaSelectChunks * ix.keep;
-  auto locate = [&](int i) -> size_t {
-    if (full) return size_t(i);
-    int lo = 0, hi = kQsaSelectChunks - 1;
-    while (lo < hi) {
-      const int mid = (lo + hi + 1) >> 1;
-      if (c_off[mid] <= i) lo = mid;
-      else hi = mid - 1;
-    }
-    return size_t(lo) * ix.keep + (i - c_off[lo]);
-  };
+  const int total = min(n, select_chunks(n, ix.keep) * ix.keep);
+  const size_t base = size_t(lr) * kQsaSelectChunks * ix.keep;
   select_top_ordered<kSelectStage2Threads, MAXJ, Key>(
-      total, ix.keep, [&](int i) { return Key::of(row_cs[locate(i)]); },
-      [&](int out_i, int i) { selected[out_i] = row_ci[locate(i)]; });
+      total, ix.keep, [&](int i) { return Key::of(cand_scores[base + i]); },
+      [&](int out_i, int i) { selected[out_i] = cand_ids[base + i]; });
 }
 
 // ---- A long row's select (k_select_long) ----------------------------------------------------------------------
@@ -2620,37 +2602,36 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
   const int loader_tid = (SPLIT_WARPS == 2) ? lane : int(threadIdx.x);
   const int loader_n = (SPLIT_WARPS == 2) ? 32 : int(blockDim.x);
 
-  auto resolve_tile_slots = [&](int tile, int (&slots)[KT]) {
-    // Lane 0..15 compute the 16 cells of this tile (resolve_qsa_cell: -1 - cell for far's) and broadcast via
-    // shuffle (0 smem).
-    const int k_me = tile * KT + (lane & 15);
+  // Lanes 0..15 each keep one cell for both K and V. A masked key keeps slot zero.
+  static_assert(HD == 32 || HD % 64 == 0, "a tile's chunk shuffles use whole warps");
+  auto resolve_tile_slot = [&](int tile) {
+    const int k_me = tile * KT + lane;
     int my_s = 0;
     if (lane < KT && k_me < count)
       my_s = resolve_qsa_cell<false>(ix, selected, group_to_slot, kv, local_r, r, base, store_lo, store_len, groups,
                                      complete, k_me, nullptr);
-#pragma unroll
-    for (int j = 0; j < KT; ++j) slots[j] = __shfl_sync(0xffffffffu, my_s, j);
+    return my_s;
   };
 
   // This pass's K or V cells (kv's, far's) and their FP8/NVFP4 row scales.
   auto kv_bytes = [&](bool is_v, bool near) {
     return static_cast<const uint8_t*>(is_v ? (near ? kv.v : far.v) : (near ? kv.k : far.k));
   };
-  auto issue_load_kv = [&](int tile, bool is_v, int dst_buf) {
-    int slots[KT];
-    resolve_tile_slots(tile, slots);
+  auto issue_load_kv = [&](int tile, int slot, bool is_v, int dst_buf) {
+    // The loader stride is a whole number of warps. With at least two chunks per key the 16 keys
+    // fill whole warps too. Single-chunk and per-key scale reads already have the cell in their lane.
     if constexpr (FP8) {
       constexpr int chunks_per_key = HD / 16;
       for (int i = loader_tid; i < KT * chunks_per_key; i += loader_n) {
         const int j = i / chunks_per_key, c = (i % chunks_per_key) * 16;
         const bool ok = tile * KT + j < count;
-        const int s = ok ? slots[j] : 0;
+        const int s = __shfl_sync(0xffffffffu, slot, j);
         const size_t at = (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + c;
         cp_async16(&Rb_fp8[dst_buf][j][c], kv_bytes(is_v, s >= 0) + at, ok);
       }
       if (loader_tid < KT) {
         const bool ok = tile * KT + loader_tid < count;
-        const int s = ok ? slots[loader_tid] : 0;
+        const int s = slot;
         const float* scales = s >= 0 ? (is_v ? kv.vs : kv.ks) : (is_v ? far.vs : far.ks);
         cp_async4(&Sc[dst_buf][loader_tid], scales + size_t(s >= 0 ? s : -1 - s) * nkv + kvh, ok);
       }
@@ -2661,14 +2642,14 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
       for (int i = loader_tid; i < KT * chunks_per_key; i += loader_n) {
         const int j = i / chunks_per_key, c = (i % chunks_per_key) * 16;
         const bool ok = tile * KT + j < count;
-        const int s = ok ? slots[j] : 0;
+        const int s = chunks_per_key == 1 ? slot : __shfl_sync(0xffffffffu, slot, j);
         const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
         cp_async16(&Rb_nv[dst_buf][j][c], rowp + size_t(kvh) * (HD / 2) + c, ok);
       }
       if constexpr (HD == 256) {
         if (loader_tid < KT) {
           const bool ok = tile * KT + loader_tid < count;
-          const int s = ok ? slots[loader_tid] : 0;
+          const int s = slot;
           const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
           cp_async16(&Rbs[dst_buf][loader_tid][0], rowp + code_bytes + size_t(kvh) * 16, ok);
         }
@@ -2676,21 +2657,21 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
         for (int i = loader_tid; i < KT * 2; i += loader_n) {
           const int j = i >> 1, w = i & 1;
           const bool ok = tile * KT + j < count;
-          const int s = ok ? slots[j] : 0;
+          const int s = __shfl_sync(0xffffffffu, slot, j);
           const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
           cp_async4(&Rbs[dst_buf][j][w * 4], rowp + code_bytes + size_t(kvh) * 8 + w * 4, ok);
         }
       } else if constexpr (HD == 64) {
         if (loader_tid < KT) {
           const bool ok = tile * KT + loader_tid < count;
-          const int s = ok ? slots[loader_tid] : 0;
+          const int s = slot;
           const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
           cp_async4(&Rbs[dst_buf][loader_tid][0], rowp + code_bytes + size_t(kvh) * 4, ok);
         }
       } else {  // HD == 32: 2 scale bytes per key; odd kvh starts at 2 mod 4, align down within align16 row
         if (loader_tid < KT) {
           const bool ok = tile * KT + loader_tid < count;
-          const int s = ok ? slots[loader_tid] : 0;
+          const int s = slot;
           const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
           const size_t off = size_t(kvh) * 2;
           cp_async4(&Rbs[dst_buf][loader_tid][0], rowp + code_bytes + (off & ~size_t(3)), ok);
@@ -2698,7 +2679,7 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
       }
       if (loader_tid < KT) {
         const bool ok = tile * KT + loader_tid < count;
-        const int s = ok ? slots[loader_tid] : 0;
+        const int s = slot;
         const float* scales = s >= 0 ? (is_v ? kv.vs : kv.ks) : (is_v ? far.vs : far.ks);
         cp_async4(&Sc[dst_buf][loader_tid], scales + size_t(s >= 0 ? s : -1 - s) * nkv + kvh, ok);
       }
@@ -2708,7 +2689,7 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
       for (int i = loader_tid; i < KT * chunks_per_key; i += loader_n) {
         const int j = i / chunks_per_key, c = (i % chunks_per_key) * 8;
         const bool ok = tile * KT + j < count;
-        const int s = ok ? slots[j] : 0;
+        const int s = __shfl_sync(0xffffffffu, slot, j);
         const size_t at = (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + c;
         cp_async16(&dst[j][c], reinterpret_cast<const kv16*>(kv_bytes(is_v, s >= 0)) + at, ok);
       }
@@ -2760,10 +2741,11 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
   const int tile_step = (SPLIT_WARPS == 2) ? 2 : 1;
 
   if (tile_start < n_tiles) {
-    issue_load_kv(tile_start, false, 0);  // prefetch K of first tile into buf 0
+    int slot = resolve_tile_slot(tile_start);
+    issue_load_kv(tile_start, slot, false, 0);  // prefetch K of first tile into buf 0
     for (int tile = tile_start; tile < n_tiles; tile += tile_step) {
       // Prefetch V of current tile into buf 1 while waiting for K in buf 0.
-      issue_load_kv(tile, true, 1);
+      issue_load_kv(tile, slot, true, 1);
       cp_async_wait<1>();
       sync_loader();
       if constexpr (SCALED) {
@@ -2792,7 +2774,8 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
       sync_loader();  // ensure K reads from Tile0 / Rb[0] finished before overwriting buf 0
       const int next_tile = tile + tile_step;
       if (next_tile < n_tiles) {
-        issue_load_kv(next_tile, false, 0);
+        slot = resolve_tile_slot(next_tile);
+        issue_load_kv(next_tile, slot, false, 0);
         cp_async_wait<1>();
       } else {
         cp_async_wait<0>();
@@ -4685,7 +4668,7 @@ template <int THREADS = kSelectThreads, class Launch>
 void with_select_slots(int keys, Launch launch) {
   if (keys <= THREADS * 8) launch(std::integral_constant<int, 8>{});
   else if (keys <= THREADS * 16) launch(std::integral_constant<int, 16>{});
-  else launch(std::integral_constant<int, 32>{});
+  else launch(std::integral_constant<int, kSelectMaxSlots>{});
 }
 
 template <class Key>
@@ -4698,26 +4681,27 @@ void select_groups(SparseIndex ix, const float* scores, int stride, int* selecte
     const size_t cand_elems = size_t(n) * kQsaSelectChunks * ix.keep;
     float* cand_scores = static_cast<float*>(select_scratch);
     int* cand_ids = reinterpret_cast<int*>(cand_scores + cand_elems);
-    int* cand_counts = cand_ids + cand_elems;
-    with_select_slots((max_groups + kQsaSelectChunks - 1) / kQsaSelectChunks, [&](auto slots) {
+    // Cover even a tightly packed score row. A replay with fewer groups skips its spare blocks.
+    const int chunks = select_chunks(stride, ix.keep);
+    with_select_slots(ceil_div(stride, chunks), [&](auto slots) {
       constexpr int S = decltype(slots)::value;
       if (L)
-        launch_dependent(k_select_groups_stage1<S, Key>, dim3(kQsaSelectChunks, n), dim3(kSelectThreads),
-                         qsa_launch(*L, st), ix, scores, stride, cand_scores, cand_ids, cand_counts, first, p, tree);
+        launch_dependent(k_select_groups_stage1<S, Key>, dim3(chunks, n), dim3(kSelectThreads),
+                         qsa_launch(*L, st), ix, scores, stride, cand_scores, cand_ids, first, p, tree);
       else
-        k_select_groups_stage1<S, Key><<<dim3(kQsaSelectChunks, n), kSelectThreads, 0, st>>>(
-            ix, scores, stride, cand_scores, cand_ids, cand_counts, first, p, tree);
+        k_select_groups_stage1<S, Key><<<dim3(chunks, n), kSelectThreads, 0, st>>>(
+            ix, scores, stride, cand_scores, cand_ids, first, p, tree);
     });
-    with_select_slots<kSelectStage2Threads>(kQsaSelectChunks * ix.keep, [&](auto slots) {
+    with_select_slots<kSelectStage2Threads>(chunks * ix.keep, [&](auto slots) {
       constexpr int S = decltype(slots)::value;
       if (L)
         launch_dependent(k_select_groups_stage2<S, Key>, dim3(n), dim3(kSelectStage2Threads), qsa_launch(*L, st), ix,
-                         cand_scores, cand_ids, cand_counts, selected, first, p, tree);
+                         cand_scores, cand_ids, selected, first, p, tree);
       else
-        k_select_groups_stage2<S, Key><<<n, kSelectStage2Threads, 0, st>>>(ix, cand_scores, cand_ids, cand_counts,
-                                                                           selected, first, p, tree);
+        k_select_groups_stage2<S, Key><<<n, kSelectStage2Threads, 0, st>>>(ix, cand_scores, cand_ids, selected,
+                                                                           first, p, tree);
     });
-  } else if (max_groups > kSelectThreads * 32) {
+  } else if (max_groups > kSelectThreads * kSelectMaxSlots) {
     // Rows past the registers of k_select_groups_1stage's block: k_select_long's bracket and two sweeps.
     static const bool smem_set = set_dynamic_smem(k_select_long<Key>, kLongSmem);
     if (!smem_set) throw std::runtime_error("k_select_long: its shared memory");
@@ -4828,10 +4812,10 @@ void qsa_score_groups(SparseIndex ix, const float* proj, IndexCache cache, int f
   if (ix.mode == FLYX_INDEX_DSA) {
     if (dsa_fp8_takes(ix, proj, cache, tree, prefill_tc, L))
       return dsa_fp8_scores(ix, proj, cache, first, n, scores, stride, p, st);
-    // DSA in float32.  A prompt pass's chain (prefill_tc) at 128 dims, binary16 or float32 keys and 1, 2, 4 or 8
+    // DSA in float32.  A chain at 128 dims, binary16 or float32 keys and 1, 2, 4 or 8
     // heads on k_score_groups_oct, else the vector kernel: the same bits, so a row's scores are the same in a prompt
     // pass, a round and alone.
-    if (prefill_tc && tree == nullptr && ix.dim == 128 && cache.prec != kIndexFp8 &&
+    if (tree == nullptr && ix.dim == 128 && cache.prec != kIndexFp8 &&
         (ix.heads == 1 || ix.heads == 2 || ix.heads == 4 || ix.heads == 8) &&
         reinterpret_cast<uintptr_t>(proj) % 16 == 0) {
       auto run = [&](auto prec_tag) {
@@ -4877,12 +4861,14 @@ void qsa_select_groups(SparseIndex ix, const float* scores, int stride, int* sel
 
 void qsa_score_and_select(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
                           int stride, int* selected, const DevParams* p, const TreeRows* tree, cudaStream_t st,
-                          bool prefill_tc, void* select_scratch, const Launch* L, int tile) {
+                          bool prefill_tc, void* select_scratch, const Launch* L, int tile, void* key_scratch,
+                          size_t key_bytes) {
   if (n <= 0) return;
   if (tile <= 0) tile = n;
   // Rows that fit the registers of k_select_groups_1stage's block are read from memory once: scored whole.
-  if (stride - 1 > kSelectThreads * 32 && dsa_fp8_takes(ix, proj, cache, tree, prefill_tc, L) &&
-      dsa_fp8_select(ix, proj, cache, first, n, scores, size_t(tile) * stride, stride, selected, p, st))
+  if (stride - 1 > kSelectThreads * kSelectMaxSlots && dsa_fp8_takes(ix, proj, cache, tree, prefill_tc, L) &&
+      dsa_fp8_select(ix, proj, cache, first, n, scores, size_t(tile) * stride, stride, selected, p, st, key_scratch,
+                     key_bytes))
     return;
   for (int at = 0; at < n; at += tile) {
     const int m = std::min(tile, n - at);
@@ -5009,8 +4995,10 @@ void indexed_attention(SparseIndex ix, float* proj, IndexCache cache, float* sco
   const int att_step = std::max(score_step, attend_tile > 0 ? attend_tile : score_step);
   for (int first = 0; first < rows; first += att_step) {
     const int n = std::min(att_step, rows - first);
+    // The attention writes these rows only after selection, on this stream. Earlier tiles' outputs stay live.
+    float* const pending = out ? out + size_t(first) * nh * hd : nullptr;
     qsa_score_and_select(ix, proj, cache, first, n, scores, stride, selected, p, tree, st, prefill_tc, select_scratch, L,
-                         score_step);
+                         score_step, pending, size_t(n) * nh * hd * sizeof(float));
     if (!qsa) {
       qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, ld, out, first, n, p, tree, st, part, max_splits,
                              prefill_tc, nullptr, {}, {}, decode_tc_parts, L, stage_q8, rows);

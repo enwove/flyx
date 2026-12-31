@@ -20,6 +20,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include "backends/common/snapshot_format.h"
@@ -1965,6 +1966,21 @@ void copy_for(flyx_seq* s, int strata, int rows, int anchor) {
   if (!copy_only) s->staged(int(std::min<long long>(reach, s->cap)));
 }
 
+void RoundPass::set_head(const flyx_gen_params* g) {
+  ps.pen = penalized(g);
+  ps.relaxed = ps.p->width > 0 && relaxed(g);
+  ps.want_logprobs = g->want_logprobs != 0;
+  // A conditional graph can screen if its first (smallest) checkpoint fits. The head checks each branch's
+  // actual rows, so larger checkpoints and a whole round after capture failure still compute every logit.
+  const int least_rows = device_stops ? ps.p->checkpoints.front() + 1 : ps.rows;
+  ps.screen = ps.s->m->opt.head_screen && ps.p->has_draft && !ps.pen && !ps.relaxed && !ps.want_logprobs &&
+              least_rows <= kHeadScreenRows;
+  // A screened graph serves greedy and sampled requests alike, including when prewarmed. A wide round also
+  // needs both ways: choosing just one 16 rows at a time can differ from its plan's count by over kGraphHeadNodes.
+  ps.choose = ps.screen || ps.rows > FLYX_MAX_ROWS ? ChooseBy::either
+                                                  : g->temperature > 0.f ? ChooseBy::sampled : ChooseBy::greedy;
+}
+
 namespace {
 
 const flyx_stop_policy* set_stop_policy(flyx_seq* s, const flyx_plan* p, const flyx_gen_params* g) {
@@ -2036,18 +2052,10 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (p->tree) set_tree(s, p, g);
   if (p->drafted_tree) set_tree_calibration(s, g);
   const flyx_stop_policy* policy = p->adaptive() ? set_stop_policy(s, p, g) : nullptr;
-  RoundPass r{Pass{p, s, p->width + 1, true, false, penalized(g)}, {}, 0};
+  RoundPass r{Pass{p, s, p->width + 1, true, false}, {}, 0};
   r.policy = policy;
   r.device_stops = adaptive_graph::can_stop(s, p);
-  r.ps.relaxed = p->width > 0 && relaxed(g);
-  r.ps.want_logprobs = g->want_logprobs != 0;
-  r.ps.screen = p->has_draft && !r.ps.pen && !r.ps.relaxed && !r.ps.want_logprobs && r.ps.rows <= kHeadScreenRows;
-  // A narrow round's head chooses the request's way alone (set_gen's G->temperature), a wide one's either way: its
-  // 16 rows at a time would differ from its plan's count by more than kGraphHeadNodes.  Where a target's Q8_0 head is
-  // held as planes (BackendOptions::head_screen), a round that screens it (Pass::screen) chooses either way too: its
-  // one graph serves greedy and sampled requests alike, as seq_commit takes it ahead.
-  if (r.ps.rows <= FLYX_MAX_ROWS && !(r.ps.screen && s->m->opt.head_screen))
-    r.ps.choose = g->temperature > 0.f ? ChooseBy::sampled : ChooseBy::greedy;
+  r.set_head(g);
   // A drafted chain round under the plain rule, of gated delta nets gdn_fold_layers takes, leaves their fold to the
   // next round (gdn_fold_due).
   r.ps.fold_ahead = s->m->opt.kernels.fold_ahead && p->has_draft && p->width > 0 && !p->tree && !r.ps.relaxed &&
@@ -2257,6 +2265,40 @@ bool capture_whole_round(flyx_plan* p, flyx_seq* s, const RoundPass& r, bool use
   return true;
 }
 
+// A new layout still needs a fresh capture, including every conditional body. Once the old
+// launch has drained, CUDA may be able to install the capture in the same executable.
+struct RetiredRound {
+  cudaGraphExec_t exec = nullptr;
+  size_t bytes = 0;
+  RetiredRound() = default;
+  RetiredRound(const RetiredRound&) = delete;
+  RetiredRound& operator=(const RetiredRound&) = delete;
+  ~RetiredRound() {
+    if (exec) cudaGraphExecDestroy(exec);
+  }
+
+  void discard() {
+    if (exec) CK(cudaGraphExecDestroy(std::exchange(exec, nullptr)));
+  }
+
+  bool install(Captured& c, size_t cost, cudaGraphExec_t* out, const flyx_bmodel* m) {
+    if (exec && bytes == cost) {
+      cudaGraphExecUpdateResultInfo info{};
+      const cudaError_t rc = cudaGraphExecUpdate(exec, c.graph, &info);
+      if (rc == cudaSuccess) {
+        if (m->verbose) std::fprintf(stderr, "flyx-cuda: updated round graph in place\n");
+        *out = std::exchange(exec, nullptr);
+        return true;
+      }
+      // Equal charges do not guarantee matching topology or updatable parameters.
+      if (rc != cudaErrorGraphExecUpdateFailure) CK(rc);
+      cudaGetLastError();
+    }
+    discard();
+    return instantiate(c, out, m);
+  }
+};
+
 auto store_round_graph(flyx_seq* s, const std::pair<const flyx_plan*, int>& key, flyx_seq::RoundGraph rg,
                        int prefix, const GraphSize& size, uint64_t ggen, uint64_t direct_expert_epoch,
                        const char* what, int rows) {
@@ -2266,7 +2308,18 @@ auto store_round_graph(flyx_seq* s, const std::pair<const flyx_plan*, int>& key,
   rg.expert_base_epoch = direct_expert_epoch;
   rg.restart_gen = s->restart_gen;
   rg.layout_gen = s->m->layout_gen.load(std::memory_order_relaxed);
-  auto it = s->graph.emplace(key, std::move(rg)).first;
+  // Allocate the map node before handing over the executable (updated or new).
+  auto it = s->graph.end();
+  try {
+    const auto [pos, inserted] = s->graph.try_emplace(key);
+    if (!inserted) throw std::logic_error("duplicate round graph");
+    it = pos;
+  } catch (...) {
+    rg.destroy();
+    throw;
+  }
+  static_assert(std::is_nothrow_move_assignable_v<flyx_seq::RoundGraph>);
+  it->second = std::move(rg);
   s->graph_held += size.bytes;
   note_graph(s, size);
   say_graph(s->m, what, rows, key.second, size);
@@ -2460,11 +2513,12 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
                             (segmented && !s->page_layers.empty()) || !s->m->rounds_capture(FLYX_ROUND_GRAPHS_OWN);
     const uint64_t ggen = s->m->paged ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
+    RetiredRound retired;
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
     // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  A restart
     // since its capture, with a publish since (graph_restarted), captures it again too, as a relayout of paged weights
-    // or K/V does.  The old graph goes once its launches are done: destroyed in flight, what it holds would stay the
-    // driver's beside the new one's until they end.
+    // or K/V does. Drain the old launches before updating or replacing the executable. Destroyed
+    // in flight, its allocation would stay with the driver beside the new one until they end.
     if (it != s->graph.end() &&
         (prefix < it->second.copy_prefix || prefix - it->second.copy_prefix >= kCopyPrefixSpan ||
          it->second.gather_gen != ggen || graph_restarted(s, it->second.restart_gen, it->second.layout_gen) ||
@@ -2476,6 +2530,10 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       s->graph_held -= old.bytes;
       s->graph.erase(it);
       it = s->graph.end();
+      if (!segmented && s->failed_restart_gen <= old.restart_gen) {
+        retired.exec = std::exchange(old.exec, nullptr);
+        retired.bytes = old.bytes;
+      }
       CK(old.destroy_checked());
     }
     auto record = [&] {
@@ -2513,7 +2571,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
           } else {
             flyx_seq::RoundGraph rg{};
             if (segmented ? instantiate_segmented_round(captured_segs, &rg.segs, s->m)
-                          : instantiate(c, &rg.exec, s->m)) {
+                          : retired.install(c, size.bytes, &rg.exec, s->m)) {
               it = store_round_graph(s, key, std::move(rg), prefix, size, ggen, direct_expert_epoch,
                                      segmented ? "segmented round" : (use_cond ? "adaptive round" : "round"), ps.rows);
             } else {
@@ -2533,6 +2591,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         if (s->m->verbose) std::fprintf(stderr, "flyx-cuda: graph capture failed, running rounds eagerly\n");
       }
     }
+    retired.discard();  // No capture, failed capture, or no room: release before running eagerly.
     {
       paged::ExpertCacheTurn turn(s->m, s->st);
       if (it != s->graph.end()) {
@@ -2563,7 +2622,12 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         it->second.used = s->seq_no + 1;
         ++s->graph_stats.from_graph;
       } else {
-        record();
+        try {
+          record();
+        } catch (...) {
+          turn.recover(s->experts_in, s->experts_out);
+          throw;
+        }
         ++s->graph_stats.without_graph;
       }
     }

@@ -168,7 +168,7 @@ class Allocator {
   // The uncovered milliseconds at each deadline.  The pull before the pass is one job, whose wait counts once.
   void gather_waits() {
     wait_.assign(m_.steps.size(), 0.0);
-    for (const StepTiming& step : floor_.timing.steps) wait_[deadline(step.step_index)] += step.exposed_transfer_ms;
+    for (const StepTiming& step : p_.timing.steps) wait_[deadline(step.step_index)] += step.exposed_transfer_ms;
   }
 
   size_t deadline(int step) const { return prefill::deadline(step, pull_ahead_); }
@@ -223,7 +223,7 @@ class Allocator {
     const bool loads = source == kMoveInNoDeviceCopy || source == kMoveInUnknown;
     const bool retires = source == kMoveInDeviceOnly;
     const double d2h = in.speeds.pcie_d2h_bytes_per_ms > 0 ? in.speeds.pcie_d2h_bytes_per_ms : link_;
-    const PassTiming& t = floor_.timing;
+    const PassTiming& t = p_.timing;
     const bool returns = !in.decode_resident_in_other_phase.empty() && in.decode_resident_in_other_phase[w.id] &&
                          t.decode_only_weight_bytes > 0;
     const double load_ms = loads ? bytes / w.rate : 0.0;

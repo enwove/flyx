@@ -1,10 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Active paged object classes (incremental rollout mask) and class-binding hooks.
-//
-// Each class switch (Class 1 workspace, Class 2 K/V, Class 3 dense weights, Class 4 expert groups, Class 5 row
-// results) enables its bit in kActivePagedClasses, registers its objects' fixed-VA / host bindings in PagedRuntime,
-// and deletes its old allocation in the same commit. StepExecutor strictly executes every piece whose ObjectClass bit
-// is set in active_classes_mask and skips not-yet-migrated classes.
+// Object classes shared by the paged runtime and the step executor.
 #pragma once
 
 #include "backends/cuda/runtime/paged/bind_kv.h"
@@ -17,9 +12,6 @@ struct flyx_bmodel;
 
 namespace flyx::cuda::paged {
 
-// Classes 1-7 + kv_draft (workspace, K/V planes + ShortConv window, 2-bit KV draft indexer, dense weights,
-// expert groups, embed, head, row results, drafter weights, and feature taps) are live on the paged ObjectTable,
-// streaming arena, and StepExecutor.
 constexpr uint32_t kActivePagedClasses =
     object_class_bit(ObjectClass::workspace) | object_class_bit(ObjectClass::kv_exact) |
     object_class_bit(ObjectClass::kv_draft) | object_class_bit(ObjectClass::recurrent_state) |
@@ -34,11 +26,10 @@ void ensure_runtime(flyx_bmodel* m);
 // Called right after PagedRuntime place / enter_prefill / enter_decode. Sequence allocations bind
 // their fixed VAs at sequence creation (bind_kv.h paged_kv_planes / paged_recurrent_win); this hook
 // fills a decode plan's resident pins from the host write-backs, binds weight planes, and prepares row bindings.
-inline void bind_active_class_objects(flyx_bmodel* m, const flyx_cold_split* cold_splits = nullptr,
-                                      uint32_t n_cold_splits = 0) {
+inline void bind_active_class_objects(flyx_bmodel* m, const flyx_res_pass_plan* pass) {
   bool kv_copies_pending = false;
   bind_paged_kv(m, &kv_copies_pending);
-  bind_paged_weights(m, cold_splits, n_cold_splits);
+  bind_paged_weights(m, pass);
   if (kv_copies_pending) m->paged->lanes().sync(FenceStream::kH2DCritical);
 }
 

@@ -1052,7 +1052,7 @@ bool Generation::finish_prefill() {
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   checkpoint_prompt_end();
   decoding_ms_ = os::now_ms();
-  decode_alone_ = e_->generations() == 1;
+  decode_alone_ = e_->generations() == 1 && !memory_moved_;
   decode_generation_epoch_ = e_->generation_epoch();
   decode_prices_epoch_ = e_->round_prices_epoch();
 
@@ -1146,7 +1146,7 @@ void Generation::prepare_round(RoundChoice* chosen, bool masked, bool again, fly
     flyx_plan* ap = masked ? nullptr : e_->adaptive_plan(round.drafter);
     if (ap && e_->seq_stops_on_device(s_->seq(), ap)) {
       if (const flyx_stop_policy* sp =
-              s_->rounds().stop_policy_at(round.drafter, static_cast<int>(s_->tokens().size()))) {
+              s_->rounds().stop_policy_at(*chosen, static_cast<int>(s_->tokens().size()))) {
         params->stop_policy = sp;
         *plan = ap;
         return;
@@ -1157,7 +1157,7 @@ void Generation::prepare_round(RoundChoice* chosen, bool masked, bool again, fly
     chosen->width = e_->widths()[round.index];
   }
   if (e_->round_trees()[round.index]) {  // its edges rated as the drafter's verified rounds taught (TreeCalibration)
-    e_->tree_calibration()->get(round.drafter, g_.temperature > 0.f, &tree_cal_);
+    e_->tree_calibration()->get(round.drafter, &tree_cal_);
     params->tree_calibration = &tree_cal_;
   }
   *plan = e_->round_plan(round.index);
@@ -1393,12 +1393,11 @@ bool Generation::round(bool wait, bool* busy) {
   rounds.result(was, r.n_tokens > 0, r.n_accepted, s_->tokens(), in_flight_, !finish_, trunk_accepted,
                 was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin, took, costs_learned, trunk);
   // What the round's drafts were accepted for teaches its drafter's trees (TreeCalibration): its own tree's edges, or
-  // its chain's (each draft its walk's best candidate: a tree's chain).  Not a round its stop or limit ended (its
+  // its chain's (each draft its walk's choice).  Not a round its stop or limit ended (its
   // drafts past the stop went untested), nor relaxed acceptance (a draft accepted that is not the target's choice).
   if (r.n_tokens > 0 && !finish_ && !r.stopped && !was.lookup && was.drafter >= 0 && g_.accept_min_p <= 0.f &&
       g_.accept_typical <= 0.f && e_->drafts_trees(was.drafter))
-    e_->tree_calibration()->observe(was.drafter, g_.temperature > 0.f, r.drafts, r.parents, r.draft_prob, r.n_drafts,
-                                    r.tokens, r.n_accepted);
+    e_->tree_calibration()->observe(was.drafter, r.drafts, r.parents, r.draft_prob, r.n_drafts, r.tokens, r.n_accepted);
   if (finish_) return true;  // the reply has ended: the rounds still in flight are read, nothing more is shown
   const int bad = rejected(r, again);
   if (bad >= 0) return choose_again(r, bad, req_.logprobs ? lps : nullptr);
@@ -1408,6 +1407,8 @@ bool Generation::round(bool wait, bool* busy) {
     const int64_t live_pos = std::max<int64_t>(int64_t(s_->state_pos()), int64_t(s_->tokens().size()));
     if (unified_decode_replan_at_ > 0 && live_pos >= unified_decode_replan_at_) {
       unified_replan_due_ = true;
+    } else if (e_->follow_device_memory()) {
+      memory_moved_ = unified_replan_due_ = true;
     } else if (!batched_ && !unified_replan_due_ && emitted_ >= unified_next_heat_check_tok_) {
       unified_next_heat_check_tok_ = emitted_ + std::clamp((emitted_ * 2) / 5, 64, 256);
       unified_check_mid_decode_heat_rebalance();
@@ -1469,6 +1470,10 @@ bool Generation::finish_up() {
   if (decode_alone_ && u.rounds > 0 && e_->generation_epoch() == decode_generation_epoch_ &&
       e_->round_prices_epoch() == decode_prices_epoch_)
     decoded_.ms = u.decode_ms;
+  if (memory_moved_) {  // rounds that waited for the pages Windows moved
+    forget_round_times();
+    s_->rounds().forget_ratios();
+  }
   u.new_tokens = emitted_;
   u.finish_reason = finish_;
   if (unified_active_ && result_.usage.rounds > 0) {
@@ -1515,6 +1520,7 @@ interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, 
 }
 
 void Generation::unified_bind_session(int pos_begin) {
+  memory_moved_ = e_->follow_device_memory();  // before any layout is solved for the reply
   unified_loop_.bind(e_->make_unified_loop_context(s_->plan_session_id(), n_),
                      unified_session_binding(*e_, *s_, pos_begin));
   unified_active_ = true;
@@ -1552,6 +1558,14 @@ bool Generation::ensure_batch_decode_home(std::string* err, bool* oom) {
   return ensure_decode_home(err, oom);
 }
 
+void Generation::forget_round_times() {
+  read_ms_ = 0;
+  if (e_->generations() > 1 || result_.usage.rounds == 0) return;
+  if (RoundCosts* costs = e_->round_costs()) costs->layout_changed();
+  if (RoundCosts* lcosts = e_->lookup_costs()) lcosts->layout_changed();
+  s_->rounds().layout_changed();
+}
+
 bool Generation::ensure_decode_home(std::string* err, bool* oom) {
   if (oom) *oom = false;
   if (!unified_active_) return true;  // no resource plans to publish: rounds run under the load's plan
@@ -1566,7 +1580,7 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
       e_->weigh_decode_layouts([&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },
                                std::max(0, max_new_ - emitted_));
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
-  if (std::exchange(unified_prefill_on_bound_, false) && !moved) {
+  if (std::exchange(unified_prefill_on_bound_, false) && !moved && !e_->device_budget_moved()) {
     if (const auto kept = unified_loop_.try_bound_decode_launch(dec_work); kept && kept->ok && kept->already_active) {
       e_->note_resource_phase(kept->phase);
       unified_decode_bucket_pos_ = live_pos;
@@ -1584,6 +1598,7 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
     return false;
   }
   e_->note_resource_phase(prep.allocated.phase);
+  e_->decode_home_solved();
   unified_decode_bucket_pos_ = live_pos;
   unified_decode_replan_at_ = dec_work.decode_replan_at();
   unified_replan_due_ = false;
@@ -1596,12 +1611,7 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
     // bill the next round across it, and drop stale pre-rebalance observations so every width re-measures cleanly,
     // each keeping the context growth its rounds measured (RoundCosts::layout_changed): a tree read slow at a long
     // context is not priced at its short-context load again.
-    read_ms_ = 0;
-    if (e_->generations() <= 1 && result_.usage.rounds > 0) {
-      if (RoundCosts* costs = e_->round_costs()) costs->layout_changed();
-      if (RoundCosts* lcosts = e_->lookup_costs()) lcosts->layout_changed();
-      s_->rounds().clear_stopper_costs();
-    }
+    forget_round_times();
   }
   if (e_->options().verbose && !prep.allocated.already_active) {
     int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;

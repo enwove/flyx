@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "tests/backends/cuda/op_test.cuh"
 
 namespace flyx::optest {
@@ -642,7 +643,8 @@ Vec spread_of(const GdnBufs& tok, int tokens) {
 // What gdp_conv_prep writes for gdp_chunk: the values and betas of the tokens' u rows, their keys in bf16, and a row a
 // token of q (bf16) and g.
 Vec chunk_rows(const GdnBufs& ps, int tokens, int u) {
-  const Vec all = down(ps.base, ps.floats());
+  const auto packed = gdp_packed_rows(ps);
+  const Vec all = down(ps.base, packed.floats);
   const size_t n = size_t(u) * tokens, kd = size_t(ps.d.nk) * ps.d.dk, nv = size_t(ps.d.nv), vd = nv * ps.d.dv;
   Vec out;
   auto take = [&](size_t at, size_t count) { out.insert(out.end(), all.begin() + at, all.begin() + at + count); };
@@ -650,11 +652,11 @@ Vec chunk_rows(const GdnBufs& ps, int tokens, int u) {
     const Vec x = down_bf16(reinterpret_cast<const bf16*>(ps.base + at), count);
     out.insert(out.end(), x.begin(), x.end());
   };
-  take(ps.o_v(), n * vd);
-  take16(ps.o_qn(), size_t(tokens) * kd);
-  take16(ps.o_kn(), n * kd);
-  take(ps.o_beta(), n * nv);
-  take(ps.o_g(), size_t(tokens) * nv);
+  take(packed.v, n * vd);
+  take16(packed.q, size_t(tokens) * kd);
+  take16(packed.k, n * kd);
+  take(packed.beta, n * nv);
+  take(packed.g, size_t(tokens) * nv);
   return out;
 }
 
@@ -720,9 +722,9 @@ void gdp_prefill_case(GdnDims d, int rows, int pos0, int snap, bool steep, doubl
   GdnBufs tok = GdnBufs::prefill(Rg, d), ps = GdnBufs::pseudo(Rg, d), pf = ps;
   tok.base = dev<float>(tok.floats());
   ps.base = dev<float>(ps.floats());
-  pf.base = dev<float>(pf.floats());
+  pf.base = dev<float>(gdp_packed_rows(pf).floats);
   CK(cudaMemset(ps.base, 0xff, ps.floats() * sizeof(float)));  // poisoned apart: a value neither writes differs
-  CK(cudaMemset(pf.base, 0x7f, pf.floats() * sizeof(float)));
+  CK(cudaMemset(pf.base, 0x7f, gdp_packed_rows(pf).floats * sizeof(float)));
   const int snap_sel = snap >= 0 ? kSlotExplicit + 3 : -1;
   // fusion=0's way on slot 1: gdn_conv and gdn_prep on the token set, spread into the pseudo-rows
   gdn_conv(g.proj, L.ld, g.convw, g.W, ws, kSlotExplicit + 1, kSlotExplicit + 1, kSkipNever, tok, kSlotCur, P, rows, 0);
@@ -759,8 +761,8 @@ void gdp_prefill_case(GdnDims d, int rows, int pos0, int snap, bool steep, doubl
       const int n2 = rows - snap;
       GdnBufs pa = GdnBufs::pseudo(std::max(snap, gdn_chunk_rows()), d);
       GdnBufs pb = GdnBufs::pseudo(std::max(n2, gdn_chunk_rows()), d);
-      pa.base = dev<float>(pa.floats());
-      pb.base = dev<float>(pb.floats());
+      pa.base = dev<float>(gdp_packed_rows(pa).floats);
+      pb.base = dev<float>(gdp_packed_rows(pb).floats);
       float *oa = dev<float>(size_t(snap) * vd), *ob = dev<float>(size_t(n2) * vd);
       owned.insert(owned.end(), {pa.base, pb.base, oa, ob});
       const float* p2 = g.proj + size_t(snap) * L.ld;

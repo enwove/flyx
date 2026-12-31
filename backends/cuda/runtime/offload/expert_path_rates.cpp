@@ -3,17 +3,15 @@
 // options' resolution.
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <exception>
+#include <functional>
 #include <mutex>
 #include <new>
 #include <optional>
 #include <random>
 #include <string>
 #include <system_error>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -26,6 +24,7 @@
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
+#include "backends/cuda/runtime/row_pool.h"
 #include "core/interfaces/atomic_file.h"
 
 namespace flyx::cuda {
@@ -105,14 +104,6 @@ struct ScopedProbeCuda {
   }
 };
 
-struct JoinGuard {
-  std::vector<std::thread>& workers;
-  ~JoinGuard() {
-    for (auto& w : workers)
-      if (w.joinable()) w.join();
-  }
-};
-
 std::mutex g_probe_worker_hook_mu;
 std::atomic<ProbeWorkerHook> g_probe_worker_hook{nullptr};
 void* g_probe_worker_ctx = nullptr;
@@ -163,46 +154,17 @@ double measure_link() {
   return best;
 }
 
-// fn(first, last) over [0, n) on `threads` threads (the caller one of them), the best of three passes after one to
-// warm up: seconds.
+// The decode workers persist. Warm the same threads and their packing buffers before timing any pass.
 template <class Fn>
 double best_pass(int threads, size_t n, Fn fn) {
-  threads = std::max(1, threads);
-  double best = 0;
-  for (int pass = 0; pass < 4; ++pass) {
-    const auto start = std::chrono::steady_clock::now();
-    std::vector<std::thread> workers;
-    workers.reserve(size_t(threads - 1));
-    std::mutex err_mu;
-    std::exception_ptr first_err;
-    auto record_err = [&](std::exception_ptr ep) {
-      std::lock_guard lock(err_mu);
-      if (!first_err) first_err = ep;
-    };
-    {
-      JoinGuard join{workers};
-      for (int t = 1; t < threads; ++t) {
-        workers.emplace_back([&, t] {
-          try {
-            invoke_probe_worker_hook(0, t);
-            fn(n * size_t(t) / size_t(threads), n * size_t(t + 1) / size_t(threads));
-          } catch (...) {
-            record_err(std::current_exception());
-          }
-        });
-      }
-      try {
-        invoke_probe_worker_hook(0, 0);
-        fn(0, n / size_t(threads));
-      } catch (...) {
-        record_err(std::current_exception());
-      }
-    }
-    if (first_err) std::rethrow_exception(first_err);
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    if (pass && (best == 0 || s < best)) best = s;
-  }
-  return best;
+  if (!n) return 0;
+  const size_t parts = std::min(n, size_t(std::max(1, threads)));
+  RowPool pool(parts, /*spin=*/true);
+  const std::function<void(size_t, size_t)> run = [&](size_t worker, size_t next) {
+    invoke_probe_worker_hook(0, int(worker));
+    fn(n * worker / parts, n * next / parts);
+  };
+  return best_of_3([&] { pool.run(parts, run); });
 }
 
 // The CPU path's NVFP4 dot with its own fast kernels (ggml's Q8_0 inputs and integer dot where the type takes it,
@@ -290,7 +252,8 @@ double measure_mxfp4(uint8_t* plane, size_t bytes, int threads, CpuIsa isa, int 
   auto seconds_per_weight = [&](int width, bool up) {
     const size_t payload = size_t(width) / 2, scale = size_t(width) / 16;
     const size_t tiles = bytes / (tile * (payload + scale));
-    const size_t work = rows == 1 ? tiles : 128;
+    // Each worker repeats its own hot tile. Give them equal work and enough calls to amortize dispatch.
+    const size_t work = rows == 1 ? tiles : size_t(threads) * std::max(16, (128 + threads - 1) / threads);
     if (!tiles) return 0.0;
     uint8_t* scales = plane + tiles * tile * payload;
     // Random scale bits can be NaNs or denormals. Use a finite power of two for every group.
@@ -456,8 +419,8 @@ namespace {
 std::string path_rates_machine(const BackendOptions& o, int K, int inter) {
   std::string s = expert_path_machine(o);
   if (s.empty()) return s;
-  s += "|K" + std::to_string(K);
-  if (inter) s += "|mxfp4-1-I" + std::to_string(inter);
+  s += "|pooled-1-K" + std::to_string(K);
+  if (inter) s += "|mxfp4-I" + std::to_string(inter);
   return s;
 }
 

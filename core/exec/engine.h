@@ -471,6 +471,16 @@ class Engine {
   // The load solved a decode layout and published it (the paged weights path).
   bool has_paged_resource_plan() const { return decode_layout_published_; }
   std::recursive_mutex& resource_plan_mu() const { return resource_plan_mu_; }
+  // Where other programs took much of the device's memory since the decode layouts' budget was read, or gave it back,
+  // the budget follows (plan::device_budget_move): Windows pages memory out instead of refusing it, and the rounds
+  // would read the weights paged out over the link for as long as the other program runs.  It stays where the context
+  // served would not fit what is left (context_fits_after_weights): no request is refused for a move.  Asked where a
+  // reply starts and after each round; reads the device's memory only as often as costs kFollowShare of the time.
+  // Whether the decode layout bound was solved on a budget that has moved since (true until decode_home_solved()).
+  bool follow_device_memory();
+  void take_device_memory();  // that reading and what follows from it, now
+  bool device_budget_moved() const { return device_budget_moved_.load(std::memory_order_acquire); }
+  void decode_home_solved() { device_budget_moved_.store(false, std::memory_order_release); }
   // The phase of the resource plan just published (0 prefill, 1 decode); set at every publish through the loop.
   void note_resource_phase(int phase);
 
@@ -533,6 +543,7 @@ class Engine {
     int64_t explicit_pinned_mb = -1;
     uint64_t reclaimable_device_bytes = 0;
     uint64_t pending_session_device_bytes = 0;
+    bool quiet = false;  // one of many readings (follow_device_memory): not logged
   };
   bool capture_prefill_budget_snapshot(PrefillBudgetSnapshot* out, int fallback_ctx = 0,
                                        std::string* err = nullptr) const;
@@ -687,6 +698,9 @@ class Engine {
   // layout moved.
   bool weigh_decode_sessions(const plan::PlanRequest& request, int together, const plan::DecodedMix& mix,
                              double ahead);
+  // The drafters' two layouts for `request`'s sessions and budget, the one to decode in chosen as the load chose it,
+  // and the rounds priced as that layout's (`layout`: the request's own, solved).
+  void price_decode_layout(const plan::PlanRequest& request, int64_t post_ctx, plan::UnifiedPlan* layout);
   // `timed`: of `mix`, what generations decoded alone in the current layout, and the time its rounds took.
   bool weigh_draft_layout(const plan::DecodedMix& mix, const plan::DecodedMix& timed, double ahead);
   // The drafts a decode layout's round verifies (WorkBatch::round_width), what it is solved for: where it holds the
@@ -746,6 +760,7 @@ class Engine {
   bool settle_context(const char* when, plan::ContextFit (Engine::*check)(), std::string* err);
   plan::ContextFit context_fits_before_weights();
   plan::ContextFit context_fits_after_weights();
+  interfaces::BoundModelTree full_context_binding() const;  // a session of the load's own geometry and context
   // Reads through the copy (KvReadConfig::split_open): beside the context taken, the GPU keeps the most positions that
   // make a round no slower.  The context stays.
   bool split_load_kv(std::string* err);
@@ -1013,6 +1028,11 @@ class Engine {
   mutable std::vector<flyx_node> prefill_nodes_;  // the model's prefill program the temporary plans lower (prefill_program)
   uint64_t unified_prefill_plan_ws_bytes_ = 0;
   std::optional<plan::PrefillBudgets> steady_decode_budgets_;
+  static constexpr double kFollowShare = 1e-3;
+  // follow_device_memory: when to read the device's memory next (os::now_ms), never without a budget to follow it.
+  std::atomic<double> follow_at_ms_{HUGE_VAL};
+  std::atomic<bool> device_budget_moved_{false};
+  void forget_decode_budgets();  // steady_decode_budgets_ and what follows it: a load begins, or a model closes
   std::optional<uint64_t> decode_pool_fragment_room_override_;
   bool unified_manifest_ready_ = false;
   bool unified_manifest_load_ = false;  // unified_manifest_load()

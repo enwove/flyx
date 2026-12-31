@@ -353,6 +353,12 @@ int main(int argc, char** argv) {
       return host->place_weights(m, layout);
     };
 
+    // Whether the engine's decode budget follows the device's memory now, whenever its next reading is due.
+    const auto follows = [](Engine& e) {
+      e.take_device_memory();
+      return e.device_budget_moved();
+    };
+
     EngineOptions auto_opts = o;
     auto_opts.max_ctx = 0;
     auto_opts.ctx_max = true;
@@ -373,6 +379,35 @@ int main(int argc, char** argv) {
         check(baseline_ctx > 256 && baseline_ctx < 4096, "baseline --ctx max is bounded inside (256, 4096)");
         check(e->fits_shared_kv(baseline_ctx, nullptr, {}, &fc),
               "baseline full context passes fits_shared_kv");
+        // Other programs take memory with the context at the most the budget holds: moved, the budget would refuse it.
+        s_free_vram -= 512 * kMiB;
+        check(!follows(*e), "the budget stays where the context served would not fit the memory left");
+        check(e->fits_shared_kv(baseline_ctx, nullptr, {}, &fc), "  and the context is still admitted");
+      }
+    }
+
+    // The decode budget follows the device's memory while a model is loaded: taken by other programs or given back.
+    if (baseline_ctx > 0) {
+      s_free_vram = kInitialFree;
+      EngineOptions half = auto_opts;
+      half.ctx_max = false;
+      half.max_ctx = baseline_ctx / 2;
+      auto e = std::make_unique<Engine>();
+      err.clear();
+      const bool ok = e->load(argv[1], half, &err);
+      check(ok, "load at half the context: " + err);
+      if (ok) {
+        Engine::KvForecast fc{};
+        s_free_vram -= 128 * kMiB;
+        check(!follows(*e), "what flyx's own allocations take moves no budget");
+        s_free_vram -= 512 * kMiB;
+        check(follows(*e), "the budget follows what other programs took");
+        check(e->fits_shared_kv(half.max_ctx, nullptr, {}, &fc), "  and the context served is still admitted");
+        check(e->device_budget_moved(), "  the decode layout bound is of the budget before");
+        e->decode_home_solved();
+        check(!follows(*e), "  once");
+        s_free_vram += 512 * kMiB;
+        check(follows(*e), "the budget follows what they gave back");
       }
     }
 

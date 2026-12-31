@@ -77,7 +77,7 @@ struct IndexCache {
 };
 
 constexpr size_t qsa_select_scratch_bytes(int max_rows, int keep) {
-  return size_t(max_rows) * kQsaSelectChunks * (size_t(keep) * (sizeof(float) + sizeof(int)) + sizeof(int));
+  return size_t(max_rows) * kQsaSelectChunks * keep * (sizeof(float) + sizeof(int));
 }
 
 // Whether the sparse attention kernels take an indexer of `heads` heads of `dim` dims (at most 256; in a release build,
@@ -248,9 +248,9 @@ void qsa_select_groups(SparseIndex index, const float* scores, int score_stride,
 void qsa_score_and_select(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
                           int score_stride, int* selected, const DevParams* p, const TreeRows* tree, cudaStream_t st,
                           bool prefill_tc = false, void* select_scratch = nullptr, const Launch* L = nullptr,
-                          int tile = 0);
+                          int tile = 0, void* key_scratch = nullptr, size_t key_bytes = 0);
 // qsa_score_and_select's `scores` holds [tile, score_stride] (tile 0: n): the rows are scored and selected that many at
-// a time.  What it leaves there is the launchers' own.
+// a time.  A DSA pass may lend key_bytes bytes at key_scratch for its converted keys until the selection is done.
 // Stage 3: attend rows [first, first + n) over their selected groups and the trailing partial group (binary16 or FP8
 // K/V; `selected` those rows').  Where a position is: a selected group's position before P->position, with
 // `group_to_slot` (QsaCache::map; null: none), at group_to_slot[g] + pos % group in `kv` where that is >= 0 and at
@@ -306,10 +306,9 @@ void compact_index(SparseIndex index, IndexCache cache, const DevParams* p, cons
 //     tree, to cache.groups at once (the group of one is complete).  The queries stay as projected (no norm, no
 //     rotary).  compact_index moves a tree's accepted keys in the ring and caches them.
 //   * qsa_score_groups: score(r, s) = sum_h fmaf(w[r][h] w_scale, max(0, q_h . key_s), acc), h in order, each dot
-//     product float32 in QSA's lane order and tree (ops/qsa/ref.h dsa_score): signed.  A prompt
-//     pass's chain (prefill_tc, no tree) at 128 dims, 1, 2, 4 or 8 heads, binary16 or float32 keys and proj on 16
-//     bytes runs on k_score_groups_oct's DSA instance, every other launch on k_score_groups_vec's: the same bits, so
-//     a row's scores do not depend on its pass.
+//     product float32 in QSA's lane order and tree (ops/qsa/ref.h dsa_score): signed.  A chain at 128 dims,
+//     1, 2, 4 or 8 heads, binary16 or float32 keys and proj on 16 bytes runs on k_score_groups_oct's DSA instance,
+//     every other launch on k_score_groups_vec's: the same bits, so a row's scores do not depend on its pass.
 //     Under KernelOptions::flash_fp8 (L's), a prompt pass's chain (prefill_tc, no tree) at 128 dims, 4 heads (8 too
 //     in a build with the tuning candidates), binary16 keys and proj on 16 bytes runs on FP8 tensor cores instead
 //     (indexer_fp8.cu): each query head and each key times a power of two of its own, rounded to e4m3, the dot

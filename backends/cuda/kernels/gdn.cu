@@ -3020,7 +3020,8 @@ template <int CK, int U>
 __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
     k_gdp_conv_prep(const float* __restrict__ mixed, int ld_mixed, const float* __restrict__ b,
                     const float* __restrict__ a, int ld_ba, const float* __restrict__ conv_w, float* __restrict__ win,
-                    size_t win_stride, int win_sel, int win_out_sel, GdnDims d, GdnBufs pseudo,
+                    size_t win_stride, int win_sel, int win_out_sel, GdnDims d, float* __restrict__ B,
+                    interfaces::op_sizing::GdpPackedLayout packed,
                     const float* __restrict__ A_log, const float* __restrict__ dt_bias, const DevParams* P, int rows,
                     int r_step, int snap_sel, int snap_row) {
   pdl_trigger();
@@ -3029,12 +3030,11 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
   const int kd = d.nk * d.dk, vd = d.nv * d.dv, keys = U * d.nk, v_blocks = (U * vd + 127) / 128;
   const int bx = blockIdx.x, i = threadIdx.x;
   const int r0 = int(blockIdx.y) * r_step, n = min(r_step, rows - r0);
-  float* __restrict__ B = pseudo.base;
   if (bx == keys + v_blocks) {  // gates: (token, head) pairs across the block
     for (int e = i; e < n * d.nv; e += blockDim.x) {
       const int r = r0 + e / d.nv, h = e % d.nv;
-      float* beta = B + pseudo.o_beta() + size_t(U) * r * d.nv + h;  // row U r, head h
-      float* g = B + pseudo.o_g() + size_t(r) * d.nv + h;
+      float* beta = B + packed.beta + size_t(U) * r * d.nv + h;  // row U r, head h
+      float* g = B + packed.g + size_t(r) * d.nv + h;
       gdn_gates(in_value(b + size_t(r) * ld_ba + h), in_value(a + size_t(r) * ld_ba + h), A_log[h], dt_bias[h],
                 d.g_min, beta, g);
 #pragma unroll
@@ -3054,7 +3054,7 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
     GdnConvStream<CK> st;
     gdn_conv_start(st, mixed, ld_mixed, conv_w, w, C, ck, c, r0);
     if (snap_local == 0) st.store_window(ws, C, ck, c);
-    float* out = B + pseudo.o_v() + size_t(r0) * U * vd + v;
+    float* out = B + packed.v + size_t(r0) * U * vd + v;
     float xv[kPipe];
 #pragma unroll
     for (int k = 0; k < kPipe; ++k)
@@ -3095,9 +3095,9 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
       sk_st.store_window(ws, C, ck, ckey);
     }
   }
-  bf16* qn = reinterpret_cast<bf16*>(B + pseudo.o_qn()) + size_t(r0) * kd + cq;
+  bf16* qn = reinterpret_cast<bf16*>(B + packed.q) + size_t(r0) * kd + cq;
   // row U r + bx / nk, head bx % nk
-  bf16* kn = reinterpret_cast<bf16*>(B + pseudo.o_kn()) + size_t(r0) * U * kd + size_t(bx) * d.dk + i;
+  bf16* kn = reinterpret_cast<bf16*>(B + packed.k) + size_t(r0) * U * kd + size_t(bx) * d.dk + i;
   float xq[kPipe] = {}, xk[kPipe] = {};
 #pragma unroll
   for (int k = 0; k < kPipe; ++k)
@@ -3198,12 +3198,12 @@ void gdp_conv_prep(const float* mixed, int ld_mixed, const float* b, const float
   const dim3 grid(U * d.nk + ceil_div(U * d.nv * d.dv, 128) + 1, ceil_div(rows, r_step));
   if (d.ck == 4)
     k_gdp_conv_prep<4, U><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
-                                                win_out_sel, d, pseudo, A_log, dt_bias, P, rows, r_step, snap_sel,
-                                                snap_row);
+                                                win_out_sel, d, pseudo.base, gdp_packed_rows(pseudo), A_log,
+                                                dt_bias, P, rows, r_step, snap_sel, snap_row);
   else
     k_gdp_conv_prep<0, U><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
-                                                win_out_sel, d, pseudo, A_log, dt_bias, P, rows, r_step, snap_sel,
-                                                snap_row);
+                                                win_out_sel, d, pseudo.base, gdp_packed_rows(pseudo), A_log,
+                                                dt_bias, P, rows, r_step, snap_sel, snap_row);
 }
 
 void gdp_spread(GdnBufs tok, GdnBufs pseudo, int rows, cudaStream_t st) {

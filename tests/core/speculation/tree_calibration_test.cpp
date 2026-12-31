@@ -3,7 +3,7 @@
 // the identity (an uncalibrated best-first tree), learns a depth's bias from chains whose drafts are accepted more
 // (or less) often than their q says and a depth's slope from trees whose branches tell the probable from the
 // improbable, recovers a known per-depth law from its samples, counts as a sample only a draft whose parent the round
-// accepted, keeps greedy and sampled replies and drafters apart, and reads nothing from drafts with no q or from what
+// accepted, keeps drafters apart, and reads nothing from drafts with no q or from what
 // is not a tree; the slope never falls below FLYX_TREE_SLOPE_MIN (each depth keeps its candidates in their order).
 // tree_chain_rows reads a calibrated tree's trunk from its result's parents.  No model.
 #include <cmath>
@@ -22,9 +22,9 @@ namespace {
 
 double sigmoid(double z) { return 1.0 / (1.0 + std::exp(-z)); }
 
-flyx_tree_calibration get(const TreeCalibration& t, int drafter, bool sampled) {
+flyx_tree_calibration get(const TreeCalibration& t, int drafter) {
   flyx_tree_calibration c{};
-  t.get(drafter, sampled, &c);
+  t.get(drafter, &c);
   return c;
 }
 
@@ -56,19 +56,19 @@ void logits() {
 void cold_start() {
   TreeCalibration t;
   t.resize(2);
-  check(identity(get(t, 0, false)) && identity(get(t, 1, true)), "every depth starts at the identity (a = 1, b = 0)");
-  check(identity(get(t, 7, false)) && identity(get(t, -1, true)), "a drafter it was not sized for: the identity");
-  check(t.samples(0, false) == 0, "no samples yet");
+  check(identity(get(t, 0)) && identity(get(t, 1)), "every depth starts at the identity (a = 1, b = 0)");
+  check(identity(get(t, 7)) && identity(get(t, -1)), "a drafter it was not sized for: the identity");
+  check(t.samples(0) == 0, "no samples yet");
 }
 
 // A chain round of n drafts with edge probability q each, the first `accepted` of them accepted.
-void chain_round(TreeCalibration* t, int drafter, bool sampled, int n, float q, int accepted) {
+void chain_round(TreeCalibration* t, int drafter, int n, float q, int accepted) {
   const size_t rows = static_cast<size_t>(n);
   std::vector<int32_t> drafts(rows), parents(rows), tokens(rows + 1);
   std::vector<float> prob(rows, q);
   for (int i = 0; i < n; ++i) drafts[size_t(i)] = 100 + i, parents[size_t(i)] = i - 1;
   for (int i = 0; i <= n; ++i) tokens[size_t(i)] = i < accepted ? 100 + i : 9;  // then the target's own token
-  t->observe(drafter, sampled, drafts.data(), parents.data(), prob.data(), n, tokens.data(), accepted);
+  t->observe(drafter, drafts.data(), parents.data(), prob.data(), n, tokens.data(), accepted);
 }
 
 // Chains whose drafts are accepted 90% of the time at q = 0.3 (a drafter whose softmax is too flat): each depth the
@@ -81,9 +81,9 @@ void chain_bias() {
   for (int r = 0; r < 3000; ++r) {
     int accepted = 0;
     while (accepted < 7 && accept(rng)) ++accepted;
-    chain_round(&t, 0, false, 7, 0.3f, accepted);
+    chain_round(&t, 0, 7, 0.3f, accepted);
   }
-  const flyx_tree_calibration c = get(t, 0, false);
+  const flyx_tree_calibration c = get(t, 0);
   bool biased = true;
   for (int d = 0; d < 7; ++d) {
     const double p = sigmoid(c.a[d] * std::log(0.3 / 0.7) + c.b[d]);
@@ -91,8 +91,7 @@ void chain_bias() {
   }
   check(biased, "chains accepted 90% at q = 0.3: each depth they reach rates them near 0.9 (a positive bias)");
   check(identity(c, 7), "depths no chain reached stay at the identity");
-  check(identity(get(t, 0, true)), "a greedy reply's rounds leave the sampled replies' calibration alone");
-  check(t.samples(0, false) > 3000, "each tested draft a sample");
+  check(t.samples(0) > 3000, "each tested draft a sample");
 }
 
 // Samples drawn from a known law at depth 0, p = sigmoid(2.5 x - 1.5) on x = logit(q) over [-4, 4]: the fit, averaged
@@ -108,7 +107,7 @@ void known_law() {
   int snapshots = 0;
   for (int r = 0; r < 20000; ++r) {
     if (r >= 10000 && r % 50 == 0) {
-      const flyx_tree_calibration now = get(t, 0, false);
+      const flyx_tree_calibration now = get(t, 0);
       a += now.a[0], b += now.b[0], ++snapshots;
     }
     const double xi = x(rng);
@@ -116,7 +115,7 @@ void known_law() {
     const bool hit = u(rng) < sigmoid(2.5 * xi - 1.5);
     const int32_t drafts[] = {100}, parents[] = {-1}, tokens[] = {hit ? 100 : 9, 0};
     const float prob[] = {q};
-    t.observe(0, false, drafts, parents, prob, 1, tokens, hit ? 1 : 0);
+    t.observe(0, drafts, parents, prob, 1, tokens, hit ? 1 : 0);
   }
   a /= snapshots, b /= snapshots;
   double worst = 0;
@@ -135,18 +134,18 @@ void tested_only() {
   t.resize(1);
   const int32_t drafts[] = {11, 12, 13, 14}, parents[] = {-1, -1, 1, 0}, tokens[] = {11, 99};
   const float prob[] = {0.6f, 0.3f, 0.9f, 0.5f};
-  t.observe(0, true, drafts, parents, prob, 4, tokens, 1);
-  check(t.samples(0, true) == 3, "the anchor's children and the accepted draft's: 3 samples, not the rejected's child");
-  const flyx_tree_calibration c = get(t, 0, true);
+  t.observe(0, drafts, parents, prob, 4, tokens, 1);
+  check(t.samples(0) == 3, "the anchor's children and the accepted draft's: 3 samples, not the rejected's child");
+  const flyx_tree_calibration c = get(t, 0);
   check(!identity(c) && identity(c, 2), "depths 0 and 1 learned, deeper ones not");
   const float none[] = {0.f, 0.f, 0.f, 0.f};
-  t.observe(0, true, drafts, parents, none, 4, tokens, 1);
-  check(t.samples(0, true) == 3, "drafts with no edge probability teach nothing");
+  t.observe(0, drafts, parents, none, 4, tokens, 1);
+  check(t.samples(0) == 3, "drafts with no edge probability teach nothing");
   const int32_t bad[] = {-1, 2, 0, 1};  // row 1's parent after it
-  t.observe(0, true, drafts, bad, prob, 4, tokens, 1);
-  check(t.samples(0, true) == 3, "parents that make no tree: nothing read");
-  t.observe(3, true, drafts, parents, prob, 4, tokens, 1);
-  check(t.samples(0, true) == 3, "a drafter it was not sized for: nothing read");
+  t.observe(0, drafts, bad, prob, 4, tokens, 1);
+  check(t.samples(0) == 3, "parents that make no tree: nothing read");
+  t.observe(3, drafts, parents, prob, 4, tokens, 1);
+  check(t.samples(0) == 3, "a drafter it was not sized for: nothing read");
 }
 
 // Trees whose likely branches (q 0.6) are accepted and unlikely ones (q 0.05) not, sharper than q: the slope rises
@@ -163,9 +162,9 @@ void slopes() {
       const int32_t drafts[] = {21, 22}, parents[] = {-1, -1};
       const float prob[] = {0.6f, 0.05f};
       const int32_t tokens[] = {likely_taken ? 21 : 22, 0};
-      t.observe(0, false, drafts, parents, prob, 2, tokens, 1);
+      t.observe(0, drafts, parents, prob, 2, tokens, 1);
     }
-    const flyx_tree_calibration c = get(t, 0, false);
+    const flyx_tree_calibration c = get(t, 0);
     if (sharp)
       check(c.a[0] > 1.5f, "branches sharper than their q: a slope above 1 (" + std::to_string(c.a[0]) + ")");
     else
@@ -179,10 +178,10 @@ void slopes() {
 void drafters() {
   TreeCalibration t;
   t.resize(2);
-  for (int r = 0; r < 200; ++r) chain_round(&t, 1, false, 3, 0.2f, 3);
-  check(identity(get(t, 0, false)) && !identity(get(t, 1, false)), "each drafter its own calibration");
+  for (int r = 0; r < 200; ++r) chain_round(&t, 1, 3, 0.2f, 3);
+  check(identity(get(t, 0)) && !identity(get(t, 1)), "each drafter its own calibration");
   t.resize(2);
-  check(identity(get(t, 1, false)) && t.samples(1, false) == 0, "resize starts over");
+  check(identity(get(t, 1)) && t.samples(1) == 0, "resize starts over");
 }
 
 }  // namespace

@@ -370,13 +370,17 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
   pdl_wait();
   pdl_trigger();
   constexpr int BT = DIRECT_R1 ? 1 : 4;
-  if constexpr (kNoLocalTable<F>) {
-    constexpr int WARPS = DIRECT_R1 ? 4 : kMoeDp4aWarps;
+  // MXFP4's unit_codes unpacks both nibbles in registers. Keep its columns on grid.x:
+  // a wide projection can exceed grid.y's limit even though it needs no table here.
+  if constexpr (kNoLocalTable<F> || std::is_same_v<F, FMXFP4>) {
+    constexpr bool swap_grid = kNoLocalTable<F>;
+    const int task = int(swap_grid ? blockIdx.x : blockIdx.y);
+    constexpr int WARPS = swap_grid && DIRECT_R1 ? 4 : kMoeDp4aWarps;
     EmptyLocal local{};
     int pids[BT], rids[BT];
     int e, nb;
     if constexpr (DIRECT_R1) {
-      const int by = int(blockIdx.x);
+      const int by = task;
       e = eidx[by];
       if (e < 0) return;  // a pair the hybrid cold experts hand the CPU (hybrid_publish)
       if (bank_count > 0) {
@@ -388,7 +392,7 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
       rids[0] = IS_DOWN ? by : 0;
       resolve_expert_group_gu<MACT, FUSE_ACT>(gt, gt_up, e, W, D, RS, W_up, D_up, RS_up, mact, I_or_H);
     } else {
-      const int tid_y = int(blockIdx.x);
+      const int tid_y = task;
       if (tid_y >= *n_tasks) return;
       const MoeTask tk = tasks[tid_y];
       e = tk.expert;
@@ -398,7 +402,7 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
         const int pid = __ldg(pairs + tk.p0);
         pids[0] = pid;
         rids[0] = IS_DOWN ? pid : (pid / top_k);
-        moe_dp4a_tile<F, FUSE_ACT, C, U, 1, true, WARPS, MACT>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up,
+        moe_dp4a_tile<F, FUSE_ACT, C, U, 1, swap_grid, WARPS, MACT>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up,
                                                                N_exp, I_or_H, K, e, 1, pids, rids, situ_beta,
                                                                situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0,
                                                                mact);
@@ -411,7 +415,7 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
         rids[b] = IS_DOWN ? pid : (pid / top_k);
       }
     }
-    moe_dp4a_tile<F, FUSE_ACT, C, U, BT, true, WARPS, MACT>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up,
+    moe_dp4a_tile<F, FUSE_ACT, C, U, BT, swap_grid, WARPS, MACT>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up,
                                                             N_exp, I_or_H, K, e, nb, pids, rids, situ_beta,
                                                             situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0,
                                                             mact);

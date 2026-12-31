@@ -9,7 +9,6 @@ namespace flyx {
 namespace {
 // Platt scaling starts at the identity, sigmoid(0 + 1 * logit(p)) == p, before any draft is observed (PlattScaler's
 // bias 0, slope 1 and curvature 2 I).
-constexpr float kInitMargin = 0.0f;
 constexpr float kReg = 2.0f;
 constexpr float kCurvDecay = 0.985f;
 constexpr float kPriorPull = 0.01f;  // gentle pull toward identity (0, 1); likelihood overrides on miscalibrated heads
@@ -21,9 +20,9 @@ constexpr float kTotCountDecay = 0.96f;
 constexpr double kLamDecay = 0.95;
 constexpr double kLamPriorRounds = 4.0;
 constexpr double kCostDecay = 0.94;
-constexpr double kIdleCostDecay = 0.975;
+constexpr double kIdleDecay = 0.975;
 constexpr double kCostPriorN = 1.0;
-constexpr double kGlobalScalePriorN = 4.0;
+constexpr double kCostRatioPriorN = 4.0;
 constexpr double kCostClip = 1.35;
 constexpr PlattScaler::Limits kHeadLimits{0.f, 4.f, -4.f, 4.f};
 
@@ -65,12 +64,13 @@ void PlattScaler::observe(float x, float y, const Limits& limits) {
   }
 }
 
+ConfidenceStopper::ConfidenceStopper() : cost_ratio_(kCostRatioPriorN, kCostDecay) {}
+
 void ConfidenceStopper::configure(const std::vector<int>& widths, const std::vector<double>& costs_ms,
                                   double plain_ms) {
   policy_ = {};
   base_costs_.fill(0.0);
-  cost_sum_.fill(0.0);
-  cost_n_.fill(0.0);
+  forget_costs();
   plain_ms_ = plain_ms > 1e-6 ? plain_ms : 1.0;
   platt_ = PlattScaler{};
   const int n = static_cast<int>(std::min<size_t>({widths.size(), costs_ms.size(), FLYX_MAX_STOP_BUCKETS}));
@@ -80,7 +80,6 @@ void ConfidenceStopper::configure(const std::vector<int>& widths, const std::vec
   for (int i = 0; i < n; ++i) policy_.widths[i] = widths[size_t(i)];
   set_costs(costs_ms, n);
   policy_.w_bias = platt_.bias();
-  policy_.w_margin = kInitMargin;
   policy_.w_logit_p = platt_.slope();
   init_rates();
 }
@@ -93,19 +92,18 @@ void ConfidenceStopper::set_costs(const std::vector<double>& costs_ms, int n) {
   refresh_costs();
 }
 
+void ConfidenceStopper::forget_costs() {
+  cost_ratio_.reset();
+  cost_sum_.fill(0.0);
+  cost_n_.fill(0.0);
+  retry_ms_.fill(0.0);
+}
+
 void ConfidenceStopper::refresh_costs() {
   const int n = policy_.n_buckets;
   if (n < 2) return;
   const int start = policy_.widths[0] == 0 ? 1 : 0;
-  double obs_sum = 0.0, base_sum = 0.0, n_sum = 0.0;
-  for (int i = start; i < n; ++i) {
-    if (cost_n_[size_t(i)] > 0.0) {
-      obs_sum += cost_sum_[size_t(i)];
-      base_sum += cost_n_[size_t(i)] * base_costs_[size_t(i)];
-      n_sum += cost_n_[size_t(i)];
-    }
-  }
-  if (n_sum <= 0.0) {
+  if (std::none_of(cost_n_.begin() + start, cost_n_.begin() + n, [](double seen) { return seen > 0.0; })) {
     for (int i = start; i < n; ++i) {
       const double raw = base_costs_[size_t(i)];
       float c = static_cast<float>(raw > 1e-6 && std::isfinite(raw) ? raw : plain_ms_);
@@ -114,11 +112,6 @@ void ConfidenceStopper::refresh_costs() {
       policy_.costs[i] = c;
     }
   } else {
-    double scale = 1.0;
-    if (base_sum > 1e-9) {
-      const double prior_ms = kGlobalScalePriorN * (base_sum / n_sum);
-      scale = std::clamp((prior_ms + obs_sum) / (prior_ms + base_sum), 1.0 / kCostClip, kCostClip);
-    }
     // Weighted Pool-Adjacent-Violators (PAVA): keeps costs monotonically increasing without letting a noisy low-count
     // bucket spike drag high-count wider buckets upward or starve itself.
     struct Block {
@@ -128,7 +121,7 @@ void ConfidenceStopper::refresh_costs() {
     Block stk[FLYX_MAX_STOP_BUCKETS];
     int top = 0;
     for (int i = start; i < n; ++i) {
-      const double prior = scale * base_costs_[size_t(i)];
+      const double prior = cost_ratio_.value() * base_costs_[size_t(i)];
       const double cn = cost_n_[size_t(i)];
       const double raw = cn > 0.0 ? (kCostPriorN * prior + cost_sum_[size_t(i)]) / (kCostPriorN + cn) : prior;
       const double val = (raw > 1e-6 && std::isfinite(raw)) ? raw : plain_ms_;
@@ -221,16 +214,14 @@ void ConfidenceStopper::init_rates() {
 
 void ConfidenceStopper::begin() {
   if (!ready()) return;
-  cost_sum_.fill(0.0);
-  cost_n_.fill(0.0);
+  forget_costs();
   refresh_costs();
   init_rates();
 }
 
 void ConfidenceStopper::clear_cost_observations() {
   if (!ready()) return;
-  cost_sum_.fill(0.0);
-  cost_n_.fill(0.0);
+  forget_costs();
   refresh_costs();
   // Reduce throughput inertia so post-rebalance latency changes move lambda quickly while preserving scale.
   const double cap = kLamPriorRounds * plain_ms_;
@@ -240,6 +231,26 @@ void ConfidenceStopper::clear_cost_observations() {
   }
 }
 
+const flyx_stop_policy& ConfidenceStopper::launch_policy(int& retry_width) {
+  retry_width = 0;
+  if (!(policy_.lambda > 0)) return policy_;
+  for (int b = 1; b < policy_.n_buckets; ++b) {
+    const float prev = policy_.costs[b - 1], extra = policy_.costs[b] - prev;
+    if (retry_ms_[size_t(b)] < std::max(prev, extra)) continue;
+    // Charge at launch so two in-flight rounds cannot spend the same time. Even the first unseen
+    // position alone should pay if the prefix is likely to survive. The device can still stop early.
+    retry_ms_[size_t(b)] = 0;
+    const int next = std::clamp(policy_.widths[b - 1], 0, FLYX_MAX_ROWS - 1);
+    const float probe = prev + 0.5f * policy_.p_pos[next] / policy_.lambda;
+    if (probe >= policy_.costs[b]) continue;
+    retry_width = policy_.widths[b];
+    trial_ = policy_;
+    trial_.costs[b] = probe;
+    return trial_;
+  }
+  return policy_;
+}
+
 double ConfidenceStopper::bucket_cost(int width) const {
   if (policy_.n_buckets <= 0) return plain_ms_;
   for (int i = 0; i < policy_.n_buckets; ++i)
@@ -247,9 +258,8 @@ double ConfidenceStopper::bucket_cost(int width) const {
   return double(policy_.costs[policy_.n_buckets - 1]);
 }
 
-void ConfidenceStopper::observe(int width, int accepted, const float* draft_prob, const float* draft_margin,
-                                double cost_ms, bool measured_clock) {
-  (void)draft_margin;
+void ConfidenceStopper::observe(int width, int accepted, const float* draft_prob, double cost_ms, bool measured_clock,
+                                StepRetry retry) {
   // A round of no drafts counts only where a stop may verify none (FLYX_STOP_BLOCK's checkpoint 0): its throughput
   // moves lambda (and checkpoint 0's adaptive bucket cost when timed), and it puts no draft to the test, so neither
   // the acceptance by position nor the head's calibration learns from it (obs is 0).
@@ -259,16 +269,26 @@ void ConfidenceStopper::observe(int width, int accepted, const float* draft_prob
     for (int b = 0; b < policy_.n_buckets; ++b) {
       if (policy_.widths[b] == width) {
         const double ref = double(policy_.costs[b]);
+        // Only a timed early stop that did exactly the work of its fixed plan can fund a wider try.
+        // A block or earlier-prefix stop teaches that plan only at full width, where no wider try exists.
+        if (retry.share > 0 && width > 0 && accepted == width && b + 1 < policy_.n_buckets)
+          retry_ms_[size_t(b + 1)] += retry.share * std::min(cost_ms, ref);
+        // One fast reading may be clipped far above its time. Keep checking while it beats the
+        // live throughput and the price still clips it. A failed check must earn another attempt.
+        const bool again = retry.share > 0 && retry.width == width && width > 0 && cost_ms * kCostClip < ref &&
+                           cost_ms * policy_.lambda < accepted + 1;
+        retry_ms_[size_t(b)] = again ? ref : 0.0;
         const double y = ref > 1e-6 ? std::clamp(cost_ms, ref / kCostClip, ref * kCostClip) : cost_ms;
         // Gently decay unobserved buckets so a stale cold-expert spike cannot permanently starve an unselected width.
         for (int j = 0; j < policy_.n_buckets; ++j) {
           if (j != b && cost_n_[size_t(j)] > 0.0) {
-            cost_sum_[size_t(j)] *= kIdleCostDecay;
-            cost_n_[size_t(j)] *= kIdleCostDecay;
+            cost_sum_[size_t(j)] *= kIdleDecay;
+            cost_n_[size_t(j)] *= kIdleDecay;
           }
         }
         cost_sum_[size_t(b)] = kCostDecay * cost_sum_[size_t(b)] + y;
         cost_n_[size_t(b)] = kCostDecay * cost_n_[size_t(b)] + 1.0;
+        if (width > 0) cost_ratio_.observe(y / base_costs_[size_t(b)]);
         refresh_costs();
         break;
       }
@@ -294,6 +314,12 @@ void ConfidenceStopper::observe(int width, int accepted, const float* draft_prob
     policy_.w_bias = platt_.bias();
     policy_.w_logit_p = platt_.slope();
   }
+  // Every draft accepted: the next would have been put to the test had the round gone on.  What the positions past the
+  // last one showed fades, toward the reply's own rate (refresh_pos_probs), or a few early misses there would keep every
+  // later round from trying them again (Inkling-2 Mini + DSpark on structured text: the first 5 drafts accepted for
+  // 1,200 rounds on end, the sixth held at the 0.51 of the one stretch that had tested it).
+  if (width > 0 && accepted >= width)
+    for (size_t k = size_t(width); k < FLYX_MAX_ROWS; ++k) pos_hits_[k] *= kIdleDecay, pos_trials_[k] *= kIdleDecay;
   refresh_pos_probs();
 }
 

@@ -91,6 +91,12 @@ uint64_t session_room_device_reserve(uint64_t kept_reserve, bool wddm);
 // never wraps.
 uint64_t steady_headroom_pad(uint64_t kept_reserve, bool wddm, bool decode_shape);
 
+// How far the device budget the decode layouts are solved on (`solved`) is to move for the device's memory as it is:
+// `live`, the same budget off the free memory read now.  Within the pad's dynamic part, which flyx's own allocations
+// take and give back, not at all; past it other programs took memory or gave some back, and the budget moves by the
+// whole difference.  0 as well where either budget is unknown (0).
+int64_t device_budget_move(uint64_t solved, uint64_t live);
+
 // Additional device room for a new prefill plan, after releasing the previous temporary workspace.
 // A plan already live in device memory needs no reservation, including the remapping pad (WDDM memory only:
 // wddm_device_memory).
