@@ -503,7 +503,8 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     const size_t unsplit = g.counted && cacheable.split > g.split_at_count ? cacheable.split - g.split_at_count : 0;
     const size_t plan_kernels = kernels + ungathered * 10 + qsa_split_k + qsa_host_k +
                                 uncached * paged::kExpertCacheKernels + unsplit * paged::kExpertCacheSplitKernels;
-    const size_t plan_forks = forks + ungathered * 3 + uncached * kExpertCacheForks;
+    const size_t plan_forks =
+        forks + ungathered * 3 + uncached * kExpertCacheForks + unsplit * paged::kExpertCacheSplitForks;
     // a graph's first branch kGraphForkBytes (the plan's count may hold none), each other kGraphForkMoreBytes
     const size_t plan_fork_bytes = plan_forks ? kGraphForkBytes + (plan_forks - 1) * kGraphForkMoreBytes : 0;
     size_t round = 0;

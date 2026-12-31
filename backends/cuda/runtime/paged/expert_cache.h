@@ -135,8 +135,10 @@ class ExpertCacheTurn {
 // launch adds at most kExpertCacheKernels kernels (the plan, the copies in and out, the two that settle them, and the
 // grouping that a routing ahead of its layer's mixer leaves to a launch of its own) and kExpertCacheForks branches.
 // A split can also stage the CPU rows, publish and wait, separate the activation and pair grouping,
-// and finish late experts on the GPU.
+// and finish late experts on the GPU. A latent block can fork the handoff and GPU products onto the eviction
+// stream after projecting the side rows, then rejoin the main stream before finishing late pairs.
 constexpr size_t kExpertCacheKernels = 6, kExpertCacheSplitKernels = 9;
+constexpr size_t kExpertCacheSplitForks = 2;
 struct ExpertCacheBlocks {
   size_t blocks = 0, split = 0;  // split counts blocks that can hand misses to the CPU
 };

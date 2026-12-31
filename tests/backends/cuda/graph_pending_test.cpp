@@ -312,7 +312,8 @@ void cached() {
   {
     static uint8_t handed[8];
     cache.layers[1].handed = handed;
-    const size_t split = paged::kExpertCacheSplitKernels * m.graph_prices.kernel;
+    const size_t split = paged::kExpertCacheSplitKernels * m.graph_prices.kernel +
+                         paged::kExpertCacheSplitForks * kGraphForkMoreBytes;
     plan_lowered(&m, &round);
     plan_counted(&m, &round, first, m.gather_flips.load());
     require(graph_keep(s, false) == first + heads + cache_room(2) + split,
@@ -321,7 +322,8 @@ void cached() {
     cache.live_layers = 2;
     m.gather_flips.fetch_add(1);
     plan_counted(&m, &round, next, m.gather_flips.load());
-    require(graph_keep(s, false) == next + heads + split, "cached: a mask without a split still needs room for it");
+    require(graph_keep(s, false) == next + heads + split + kGraphForkBytes - kGraphForkMoreBytes,
+            "cached: a mask without a split still needs room for it, including the first fork");
     auto& moe = std::get<MoeBlock>(m.blocks[2]);
     moe.paged_cache_handed = handed;
     m.gather_flips.fetch_add(1);

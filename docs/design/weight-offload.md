@@ -547,7 +547,16 @@ The plan and the first copy run right after the router, so a latent block (NemoC
 MLP beside its experts, which read none of what the copies write, beside them. A block that routes from its layer's side
 rows, on a router that reads them as they are (`router_f32`) and a routing that writes nothing the mixer reads, launches
 its router, its routing and the plan as soon as those rows are written (the layer's side READ, the MTP layer's side
-norm), so that its copies run beside the layer's mixer too. With `expert_overlap=0`, and in a round of several sessions'
+norm), so that its copies run beside the layer's mixer too.
+
+When a fused latent block splits cache misses with the CPU, the side rows can also start the expert computations.
+The Q8 projection uses a second group of input rows so the mixer keeps its staged input. Between two layers'
+writebacks, the eviction stream hands misses to the CPU and computes the GPU pairs in the round's separate
+expert buffers. After the mixer and dense MLP the main stream joins those products, recovers
+late CPU pairs and sums all pairs in their original order. If the second group does not fit, only routing and
+copies run ahead. Neither path needs additional workspace.
+
+With `expert_overlap=0`, and in a round of several sessions'
 rows, the same launches run in line, each layer's settled at once. All are nodes of the round's captured graph, whose
 addresses do not change; the room kept for the round graphs counts them, and the branches they add, for every MoE block
 whose layer some layout may give the cache, whatever the bound layout leaves its cold experts to, also in a graph counted
