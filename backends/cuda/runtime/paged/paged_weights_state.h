@@ -38,6 +38,19 @@ inline void free_device_ptr(void* p) noexcept {
   if (p) (void)cudaFree(p);
 }
 
+// A device array its holder owns.
+struct DeviceFree {
+  void operator()(void* p) const noexcept { free_device_ptr(p); }
+};
+template <class T>
+using DeviceTable = std::unique_ptr<T[], DeviceFree>;
+template <class T>
+DeviceTable<T> device_table(size_t n) {
+  T* p = nullptr;
+  CK(cuda_alloc_device(&p, n * sizeof(T)));
+  return DeviceTable<T>(p);
+}
+
 // Growable page-locked uint32_t host buffer (route histogram D2H staging for gather/router-hits and profile).
 struct PinnedU32Buf {
   uint32_t* data = nullptr;
@@ -108,10 +121,10 @@ struct ExpertLayer {
   bool biased = false;
   PagedGroupLayout layout;
   std::vector<ExpertGroupEntry> groups;
-  const uint8_t** dev_bases = nullptr;   // device [n_groups]
-  const uint8_t** dev_hosts = nullptr;   // device [n_groups]
-  uint8_t* dev_resident = nullptr;       // device [n_experts]
-  uint8_t* dev_cpu_ok = nullptr;         // device [n_experts] 0/1: off-GPU & CPU-readable pinned host slab
+  DeviceTable<const uint8_t*> dev_bases;  // [n_groups]
+  DeviceTable<const uint8_t*> dev_hosts;  // [n_groups]
+  DeviceTable<uint8_t> dev_resident;      // [n_experts]
+  DeviceTable<uint8_t> dev_cpu_ok;        // [n_experts] 0/1: off-GPU & CPU-readable pinned host slab
   std::vector<const uint8_t*> baseline_bases;  // fixed-VA / host_read baseline set by bind_paged_weights
   std::vector<const uint8_t*> last_bases;
   std::vector<const uint8_t*> last_hosts;
@@ -120,41 +133,8 @@ struct ExpertLayer {
   uint32_t* route_histogram = nullptr;  // device [2 * n_experts]: [0..E-1] prefill, [E..2*E-1] decode
   std::vector<double> prior_scores;     // normalized logical expert prior probabilities [n_experts] (empty if uniform)
   int resident_experts = 0;
-
-  ExpertLayer() = default;
-  ExpertLayer(const ExpertLayer&) = delete;
-  ExpertLayer& operator=(const ExpertLayer&) = delete;
-  ExpertLayer(ExpertLayer&& o) noexcept
-      : physical_layer(o.physical_layer),
-        weight_layers(std::move(o.weight_layers)),
-        moe_blocks(std::move(o.moe_blocks)),
-        n_experts(o.n_experts),
-        top_k(o.top_k),
-        group_experts(o.group_experts),
-        biased(o.biased),
-        layout(std::move(o.layout)),
-        groups(std::move(o.groups)),
-        dev_bases(std::exchange(o.dev_bases, nullptr)),
-        dev_hosts(std::exchange(o.dev_hosts, nullptr)),
-        dev_resident(std::exchange(o.dev_resident, nullptr)),
-        dev_cpu_ok(std::exchange(o.dev_cpu_ok, nullptr)),
-        baseline_bases(std::move(o.baseline_bases)),
-        last_bases(std::move(o.last_bases)),
-        last_hosts(std::move(o.last_hosts)),
-        last_resident(std::move(o.last_resident)),
-        last_cpu_ok(std::move(o.last_cpu_ok)),
-        route_histogram(std::exchange(o.route_histogram, nullptr)),
-        prior_scores(std::move(o.prior_scores)),
-        resident_experts(o.resident_experts) {}
-  ~ExpertLayer() {
-    for (void* p : {static_cast<void*>(dev_bases), static_cast<void*>(dev_hosts), static_cast<void*>(dev_resident),
-                    static_cast<void*>(dev_cpu_ok)}) {
-      free_device_ptr(p);
-    }
-  }
 };
 
-void bind_paged_group_mats(PagedExpertGroup& pg, const PagedGroupLayout& lo, uint8_t* base, int count);
 void bind_paged_layer_mats(MoeBlock& moe, int n_experts);
 bool is_object_resident(const PagedRuntime& rt, int tid);
 

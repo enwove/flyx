@@ -18,72 +18,22 @@ namespace flyx::cuda {
 
 // One expert_group object's planes of one projection: logical experts [first_expert, first_expert + count) of the
 // layer, laid at base (host memory the CPU writes; device memory when device, written by copies on the loader's
-// staging stream).  The offsets are the object's planes of this projection (PagedGroupOffsets' gu_*, up_* or dn_*).
+// staging stream), and where the projection's planes start in it.
 struct ExpertGroupTarget {
   uint8_t* base = nullptr;
   bool device = false;
   int first_expert = 0, count = 0;
-  size_t data_off = 0, scales_off = 0, rs_off = 0;
+  PagedPlaneOffsets at;
 };
 
 // One projection's destination: every expert of the layer, in groups that follow one another from expert 0 (the last
 // one may hold fewer); bytes an expert of its payload and of its block scales (ExpertLayout's rows of an expert times
-// payload_row and scales_row: describe_paged_group's strides), and whether it takes a float32 scale an expert at rs_off.
+// payload_row and scales_row), and whether it takes a float32 scale an expert.
 struct ExpertDestination {
   size_t data_stride = 0, scales_stride = 0;
   bool rs = false;
   std::vector<ExpertGroupTarget> groups;
 };
-
-// The projection of a layer's group object a destination names: gate|up (or a separately stored gate), a separately
-// stored up, or down.
-enum class GroupProjection { gate_up, up, down };
-
-// A group object's start, in host memory or (device) in device memory.
-struct ExpertGroupBase {
-  uint8_t* base = nullptr;
-  bool device = false;
-};
-
-// One projection's destination in the objects of a layer of n_experts experts split in groups of group_experts (the
-// last one holding the rest): group g's experts g x group_experts on, at bases[g], its offsets paged_group_offsets'
-// of its own count, as bind_weights lays a short last group (describe_paged_group(count)).  up: a separately stored
-// up's bytes (null for a gate|up layer; GroupProjection::up needs it).
-inline ExpertDestination expert_group_destination(int n_experts, int group_experts,
-                                                  const std::vector<ExpertGroupBase>& bases,
-                                                  const PagedProjectionBytes& gu, const PagedProjectionBytes* up,
-                                                  const PagedProjectionBytes& dn, GroupProjection which) {
-  if (n_experts <= 0 || group_experts <= 0)
-    throw std::invalid_argument("expert destination: invalid expert or group count");
-  const size_t groups = (size_t(n_experts) + size_t(group_experts) - 1) / size_t(group_experts);
-  if (bases.size() != groups)
-    throw std::invalid_argument("expert destination: " + std::to_string(bases.size()) + " group bases for " +
-                                std::to_string(groups) + " groups");
-  if (which == GroupProjection::up && !up)
-    throw std::invalid_argument("expert destination: an up projection of a layer without a separately stored up");
-  const PagedProjectionBytes& p = which == GroupProjection::gate_up ? gu : which == GroupProjection::up ? *up : dn;
-  ExpertDestination d;
-  d.data_stride = p.data;
-  d.scales_stride = p.scales;
-  d.rs = p.rs;
-  for (size_t g = 0; g < groups; ++g) {
-    const int first = int(g) * group_experts;
-    const int count = std::min(group_experts, n_experts - first);
-    const PagedGroupOffsets o = paged_group_offsets(count, gu, up, dn);
-    ExpertGroupTarget t;
-    t.base = bases[g].base;
-    t.device = bases[g].device;
-    t.first_expert = first;
-    t.count = count;
-    switch (which) {
-      case GroupProjection::gate_up: t.data_off = o.gu_data, t.scales_off = o.gu_scales, t.rs_off = o.gu_rs; break;
-      case GroupProjection::up: t.data_off = o.up_data, t.scales_off = o.up_scales, t.rs_off = o.up_rs; break;
-      case GroupProjection::down: t.data_off = o.dn_data, t.scales_off = o.dn_scales, t.rs_off = o.dn_rs; break;
-    }
-    d.groups.push_back(t);
-  }
-  return d;
-}
 
 // Refuses a destination that does not take the projection as the loader packs it: every one of n_experts experts in
 // exactly one group, the groups in ascending order back to back from expert 0, each with an object; the strides the

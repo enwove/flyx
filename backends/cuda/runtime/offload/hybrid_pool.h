@@ -148,6 +148,35 @@ class HybridPool {
     size_t count = 0;
     size_t capacity = 0;
   };
+  // Input rows in the forms the kernels read: float32 (packed for the pool's instruction set where bf16 rows read
+  // them), ColdQ8 (Q8_0, GGML_NVFP4, MXFP4, IQ*) and Q8CudaSB (Q4_K).
+  struct InputSizes {
+    size_t f32 = 0, q8 = 0, q8_cuda = 0;
+  };
+  struct Inputs {
+    std::vector<float> f32;
+    std::vector<ColdQ8> q8;
+    std::vector<Q8CudaSB> q8_cuda;
+    bool holds(const InputSizes& n) const {
+      return f32.size() >= n.f32 && q8.size() >= n.q8 && q8_cuda.size() >= n.q8_cuda;
+    }
+    void grow(const InputSizes& n) {
+      f32.resize(std::max(f32.size(), n.f32));
+      q8.resize(std::max(q8.size(), n.q8));
+      q8_cuda.resize(std::max(q8_cuda.size(), n.q8_cuda));
+    }
+  };
+  // One matrix of a job's expert (N rows of K values) and the inputs its rows take: rows[r] of x for the job's row r.
+  struct Product {
+    int dtype = 0, K = 0, N = 0;
+    uint64_t payload = 0, scales = 0;
+    float gain = 1.f;
+    const Q4KPanelMatrix* panel = nullptr;
+    const Inputs* x = nullptr;
+    const int32_t* rows = nullptr;
+    float* out = nullptr;
+    size_t ld_out = 0;
+  };
   struct Visit {
     HybridMailbox* box = nullptr;
     uint32_t gen = 0;
@@ -164,17 +193,10 @@ class HybridPool {
     // Set after its ticket is written: only then does the leader start another visit, so no slot is reused while a
     // worker still reads it.
     std::atomic<bool> answered{false};
-    // Whole-expert scratch + staged inputs (resized in start() under lead_mu_, reused across visits): gate|up float
-    // outputs, SiTU/SwiGLU/relu2 float outputs, quantized q8 inputs/activations (ColdQ8 for Q8_0 / NVFP4 / MXFP4 / IQ*;
-    // Q8CudaSB for Q4_K 16-row panel SIMD), and float inputs (bf16 rows').  A bf16
-    // down's float outputs and a bf16 gate|up's float inputs are packed for the pool's instruction set.
+    // Resized in start() under lead_mu_, reused across visits: the gate|up outputs, the gate|up's staged inputs and
+    // the activations a down reads.
     std::vector<float> gu_scratch;
-    std::vector<float> act_float;
-    std::vector<ColdQ8> act_q8;
-    std::vector<Q8CudaSB> act_q8_cuda;
-    std::vector<float> in_float;
-    std::vector<ColdQ8> in_q8;
-    std::vector<Q8CudaSB> in_q8_cuda;
+    Inputs in, act;
     // Pre-repacked Q4_K panel pointers resolved in start() under lead_mu_ (null -> on-the-fly split fallback).
     const Q4KPanelMatrix* q4k_gu_panel[kHybridMaxJobs]{};
     const Q4KPanelMatrix* q4k_up_panel[kHybridMaxJobs]{};
@@ -195,6 +217,7 @@ class HybridPool {
   bool start(Box& box, uint32_t bell);  // under lead_mu_
   void run_chunk(Visit& v, int chunk, int worker_index);
   void run_down_chunk(Visit& v, int chunk, int worker_index);
+  bool project(const Product& p, const HybridJob& job, int c0, int c1, int worker_index) noexcept;
   bool current_done() const;
   void wait_current();                  // under lead_mu_
 

@@ -248,10 +248,10 @@ class WeightLoader {
   // them elsewhere.
   ExpertMat expert_mat(const std::vector<int>& ws, bool first_scales = false);
   // The same experts (NVFP4, GGML blocks or bf16 rows, every one of the layer, one weight or a stack as expert_mat's)
-  // laid straight into the paged expert_group objects `dest` names (expert_group_destination: paged_group_offsets'
+  // laid straight into the paged expert_group objects `dest` names (deferred_layer_destinations: paged_group_offsets'
   // planes, each group's experts at its plane + (e - first) x stride, logical order), without a whole-layer plane:
   // expert_mat's packing and file reads (queue them ahead with expert_ahead(ws, E, false)), the per-expert scales at
-  // rs_off.  Refuses E8M0 planes, a load order other than the identity, a destination that does not take
+  // their plane.  Refuses E8M0 planes, a load order other than the identity, a destination that does not take
   // the packed layout (check_expert_destination) and weights expert_mat uploaded already; keeps nothing (a later
   // expert_mat of ws reads the file again).  Host groups are written when it returns, device groups' copies done.
   void expert_into(const std::vector<int>& ws, const ExpertDestination& dest, bool first_scales = false,

@@ -40,12 +40,6 @@ using flyx::cuda::PagedGroupOffsets;
 using flyx::cuda::PagedProjectionBytes;
 using flyx::test::check;
 
-bool same(const PagedGroupOffsets& a, const PagedGroupOffsets& b) {
-  return a.gu_data == b.gu_data && a.gu_scales == b.gu_scales && a.gu_rs == b.gu_rs && a.up_data == b.up_data &&
-         a.up_scales == b.up_scales && a.up_rs == b.up_rs && a.dn_data == b.dn_data && a.dn_scales == b.dn_scales &&
-         a.dn_rs == b.dn_rs && a.bytes == b.bytes && a.has_rs == b.has_rs;
-}
-
 struct Range {
   size_t off, bytes;
   size_t align = 16;  // the payloads' and scales' vector loads; a float an expert's scales: 4
@@ -166,7 +160,7 @@ flyx_moe_block moe_block(int experts) {
 }
 
 bool geometry_is(const PagedGroupGeometry& g, const ReferenceGroup& r) {
-  return same_bytes(g.gu, r.gu) && same_bytes(g.up, r.up) && same_bytes(g.dn, r.dn) && same(g.offsets, r.o);
+  return same_bytes(g.gu, r.gu) && same_bytes(g.up, r.up) && same_bytes(g.dn, r.dn) && g.offsets == r.o;
 }
 
 }  // namespace
@@ -180,17 +174,17 @@ int main() {
   for (int G : {1, 2, 8, 32, 256}) {
     const PagedGroupOffsets o = paged_group_offsets(G, gate, &up, down);
     check(o.bytes == size_t(G) * 1703936, "Qwen4-35B-A3B's experts take 1,703,936 bytes each in a group");
-    check(o.gu_data == 0 && o.gu_scales == size_t(G) * gate.data &&
-              o.up_data == size_t(G) * (gate.data + gate.scales) &&
-              o.up_scales == o.up_data + size_t(G) * up.data && o.dn_data == o.up_scales + size_t(G) * up.scales &&
-              o.dn_scales == o.dn_data + size_t(G) * down.data && !o.has_rs,
+    check(o.gu.data == 0 && o.gu.scales == size_t(G) * gate.data &&
+              o.up.data == size_t(G) * (gate.data + gate.scales) &&
+              o.up.scales == o.up.data + size_t(G) * up.data && o.dn.data == o.up.scales + size_t(G) * up.scales &&
+              o.dn.scales == o.dn.data + size_t(G) * down.data && !o.has_rs,
           "a separate layer's group holds gate's planes, then up's, then down's");
-    check(ordered({{o.gu_data, G * gate.data},
-                   {o.gu_scales, G * gate.scales},
-                   {o.up_data, G * up.data},
-                   {o.up_scales, G * up.scales},
-                   {o.dn_data, G * down.data},
-                   {o.dn_scales, G * down.scales}},
+    check(ordered({{o.gu.data, G * gate.data},
+                   {o.gu.scales, G * gate.scales},
+                   {o.up.data, G * up.data},
+                   {o.up.scales, G * up.scales},
+                   {o.dn.data, G * down.data},
+                   {o.dn.scales, G * down.scales}},
                   o.bytes),
           "Qwen4-35B-A3B's planes are disjoint, aligned and inside the object");
   }
@@ -199,7 +193,7 @@ int main() {
   // The up's planes never alias gate's: an up of the gate's strides lands one whole gate plane set later.
   {
     const PagedGroupOffsets o = paged_group_offsets(4, gate, &up, down);
-    check(o.up_data >= o.gu_scales + 4 * gate.scales, "the up's payload starts after the gate's scales");
+    check(o.up.data >= o.gu.scales + 4 * gate.scales, "the up's payload starts after the gate's scales");
   }
 
   // Odd strides, separate layers and gate|up ones, per-expert scales on every projection, on none or (gate|up) on
@@ -218,15 +212,15 @@ int main() {
     const size_t n = size_t(G), up = separate ? n : 0;
     const auto gains = [n](bool present) { return present ? n * sizeof(float) : 0; };
     in_order = in_order && o.has_rs == (g.rs || dn.rs) &&
-               ordered({{o.gu_data, n * g.data},
-                        {o.gu_scales, n * g.scales},
-                        {o.up_data, up * u.data},
-                        {o.up_scales, up * u.scales},
-                        {o.gu_rs, gains(g.rs)},
-                        {o.up_rs, separate ? gains(u.rs) : 0, 4},
-                        {o.dn_rs, gains(dn.rs), 4},
-                        {o.dn_data, n * dn.data, o.has_rs ? size_t(256) : size_t(16)},
-                        {o.dn_scales, n * dn.scales}},
+               ordered({{o.gu.data, n * g.data},
+                        {o.gu.scales, n * g.scales},
+                        {o.up.data, up * u.data},
+                        {o.up.scales, up * u.scales},
+                        {o.gu.rs, gains(g.rs)},
+                        {o.up.rs, separate ? gains(u.rs) : 0, 4},
+                        {o.dn.rs, gains(dn.rs), 4},
+                        {o.dn.data, n * dn.data, o.has_rs ? size_t(256) : size_t(16)},
+                        {o.dn.scales, n * dn.scales}},
                        o.bytes);
   }
   check(in_order, "a group's planes are in order, disjoint, aligned and inside a 256-byte object");
@@ -302,9 +296,9 @@ int main() {
       const PagedGroupGeometry g = l.group(G);
       const size_t g0 = 0, g1 = size_t(G) * 8192, rs = (g1 + size_t(G) * 1024 + 15) / 16 * 16;
       const size_t d0 = (rs + size_t(G) * 8 + 255) / 256 * 256, d1 = d0 + size_t(G) * 4096;
-      check(same_bytes(g.gu, {8192, 1024, true}) && same_bytes(g.dn, {4096, 512, true}) && g.offsets.gu_data == g0 &&
-                g.offsets.gu_scales == g1 && g.offsets.dn_data == d0 && g.offsets.dn_scales == d1 &&
-                g.offsets.has_rs && g.offsets.gu_rs == rs && g.offsets.dn_rs == rs + size_t(G) * 4 &&
+      check(same_bytes(g.gu, {8192, 1024, true}) && same_bytes(g.dn, {4096, 512, true}) && g.offsets.gu.data == g0 &&
+                g.offsets.gu.scales == g1 && g.offsets.dn.data == d0 && g.offsets.dn.scales == d1 &&
+                g.offsets.has_rs && g.offsets.gu.rs == rs && g.offsets.dn.rs == rs + size_t(G) * 4 &&
                 g.offsets.bytes == (d1 + size_t(G) * 512 + 255) / 256 * 256,
             "an NVFP4 group's planes, its per-expert scales ahead of the down planes");
     }
@@ -328,7 +322,7 @@ int main() {
       const PagedGroupGeometry geo = l.group(G);
       check(same_bytes(geo.gu, {512 * 8 * 128, 512 * 8 * 8, false}) && same_bytes(geo.up, geo.gu) &&
                 same_bytes(geo.dn, {2048 * 2 * 144, 0, false}) &&
-                geo.offsets.bytes == size_t(G) * 1703936 && geo.offsets.up_data == size_t(G) * (4096 * 128 + 4096 * 8),
+                geo.offsets.bytes == size_t(G) * 1703936 && geo.offsets.up.data == size_t(G) * (4096 * 128 + 4096 * 8),
             "Qwen4-35B-A3B's separate group from its description");
     }
     // Unpacked (packed_blocks off): every projection in bf16 rows, no scales.
@@ -347,9 +341,9 @@ int main() {
     const PagedExpertLayer l = paged_expert_layer(m.weights.data(), int(m.weights.size()), f, true);
     const PagedGroupGeometry g = l.group(2);
     check(same_bytes(g.gu, {64 * 144, 0, true}) && same_bytes(g.dn, {256 * 32, 256 * 2, false}) &&
-              g.offsets.has_rs && g.offsets.dn_rs == g.offsets.gu_rs + 8,
+              g.offsets.has_rs && g.offsets.dn.rs == g.offsets.gu.rs + 8,
           "a Q4_K gate|up with per-expert scales over a Q8_0 down without");
-    check(same(l.group(1).offsets, paged_group_offsets(1, g.gu, nullptr, g.dn)), "the last group of one expert");
+    check(l.group(1).offsets == paged_group_offsets(1, g.gu, nullptr, g.dn), "the last group of one expert");
   }
   {
     // Gate and up stored apart and stacked at load (gpt-oss's), with biases and MXFP4 blocks that take MXFP8 inputs:

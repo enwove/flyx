@@ -784,7 +784,7 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
       },
       st);
   // Upload patched dev_bases table on `st` (same kernel stream, strictly ordered after staged copies).
-  write_paged_ptr_table(found->dev_bases, patched_bases.data(), int(patched_bases.size()), st);
+  write_paged_ptr_table(found->dev_bases.get(), patched_bases.data(), int(patched_bases.size()), st);
   found->last_bases = std::move(patched_bases);
 }
 

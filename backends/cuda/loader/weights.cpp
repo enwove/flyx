@@ -1218,8 +1218,8 @@ void WeightLoader::expert_into(const std::vector<int>& ws, const ExpertDestinati
   pack_expert_chunks(
       ws, copy, layout, part_rows, part_views, [&](size_t r0, size_t nr, std::vector<ExpertChunkRun>& runs) {
         for_each_group_run(dest, N, r0, nr, [&](const ExpertGroupTarget& g, size_t at, size_t from, size_t rows) {
-          runs.push_back({from, rows, g.device, g.base + g.data_off + at * q_row,
-                          s_row ? g.base + g.scales_off + at * s_row : nullptr, nullptr});
+          runs.push_back({from, rows, g.device, g.base + g.at.data + at * q_row,
+                          s_row ? g.base + g.at.scales + at * s_row : nullptr, nullptr});
         });
       });
 
@@ -1235,10 +1235,10 @@ void WeightLoader::expert_into(const std::vector<int>& ws, const ExpertDestinati
       const size_t bytes = size_t(g.count) * sizeof(float);
       if (!bytes) continue;
       if (g.device) {
-        CK(cudaMemcpyAsync(g.base + g.rs_off, dev_gains + g.first_expert, bytes, cudaMemcpyHostToDevice,
+        CK(cudaMemcpyAsync(g.base + g.at.rs, dev_gains + g.first_expert, bytes, cudaMemcpyHostToDevice,
                            staging_->st));
       } else {
-        std::memcpy(g.base + g.rs_off, gains.data() + g.first_expert, bytes);
+        std::memcpy(g.base + g.at.rs, gains.data() + g.first_expert, bytes);
       }
     }
   }

@@ -100,18 +100,9 @@ bool upload_layer_dev_hosts(TransferLanes& lanes, ExpertLayer& el) {
   if (!el.dev_hosts) return false;
   std::vector<const uint8_t*> host_ptrs(el.groups.size(), nullptr);
   for (size_t gi = 0; gi < el.groups.size(); ++gi) host_ptrs[gi] = el.groups[gi].host_ptr;
-  upload_h2d_vec(lanes, el.dev_hosts, host_ptrs);
+  upload_h2d_vec(lanes, el.dev_hosts.get(), host_ptrs);
   el.last_hosts = std::move(host_ptrs);
   return true;
-}
-
-// A group's matrices of `count` experts bound to its object at `base` (its layout describe_paged_group's, or
-// paged_group_layout's from the model description): gate|up (or a separately stored gate), down, and a separately
-// stored up on planes of its own (else none).  Every binding of a group (publish, a step's rebind, restore) goes
-// through here, so the up moves with its object like gate and down.
-void bind_paged_group_mats(PagedExpertGroup& pg, const PagedGroupLayout& lo, uint8_t* base,
-                           int count) {
-  lo.bind(pg, base, count);
 }
 
 // The layer's whole-layer matrices (every expert, group 0's pointers): the shape and dtype the predicates and the

@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -118,29 +119,27 @@ bool HybridPool::reserve_scratch(const HybridScratchShape& s) noexcept {
   if (s.max_K < 0 || (s.max_K > 0 && (s.max_K & 31)) || s.max_down_I < 0 || (s.max_down_I > 0 && (s.max_down_I & 31)) ||
       s.worker_K < 0)
     return false;
-  const size_t in_f32_need =
-      s.max_K > 0 && s.bf16 ? size_t(kHybridMaxRows) * cold_bf16_packed_values(s.max_K) : 0;
-  const size_t in_q8_need = s.max_K > 0 && s.need_q8 ? size_t(kHybridMaxRows) * size_t(s.max_K / 32) : 0;
-  const size_t in_q8_cu_need =
-      s.max_K >= 256 && s.need_q8 ? size_t(kHybridMaxRows) * size_t(s.max_K / 256) : 0;
+  InputSizes in_need, act_need;
+  if (s.max_K > 0) {
+    if (s.bf16) in_need.f32 = size_t(kHybridMaxRows) * cold_bf16_packed_values(s.max_K);
+    if (s.need_q8) in_need.q8 = size_t(kHybridMaxRows) * size_t(s.max_K / 32);
+    if (s.need_q8) in_need.q8_cuda = size_t(kHybridMaxRows) * size_t(s.max_K / 256);
+  }
+  if (s.max_down_I > 0) {
+    act_need.f32 = size_t(kHybridMaxPairs) * hybrid_float_row(s.max_down_I, s.bf16);
+    act_need.q8 = size_t(kHybridMaxPairs) * size_t(s.max_down_I / 32);
+    if (s.need_down_q4k) act_need.q8_cuda = size_t(kHybridMaxPairs) * size_t(s.max_down_I / 256);
+  }
   const size_t gu_need = s.max_down_I > 0 ? size_t(kHybridMaxPairs) * size_t(2) * size_t(s.max_down_I) : 0;
-  const size_t act_need = s.max_down_I > 0 ? size_t(kHybridMaxPairs) * hybrid_float_row(s.max_down_I, s.bf16) : 0;
-  const size_t q8_need = s.max_down_I > 0 ? size_t(kHybridMaxPairs) * size_t(s.max_down_I / 32) : 0;
-  const size_t q8_cu_need =
-      s.need_down_q4k && s.max_down_I >= 256 ? size_t(kHybridMaxPairs) * size_t(s.max_down_I / 256) : 0;
   const size_t worker_need = s.worker_K > 0 ? cold_split_scratch_bytes(s.worker_K) : 0;
   std::lock_guard lock(lead_mu_);
   wait_current();
   try {
     if (fail_scratch_for_test.load(std::memory_order_relaxed)) throw std::bad_alloc();
     for (auto& v : visits_) {
-      if (v.in_float.size() < in_f32_need) v.in_float.resize(in_f32_need);
-      if (v.in_q8.size() < in_q8_need) v.in_q8.resize(in_q8_need);
-      if (v.in_q8_cuda.size() < in_q8_cu_need) v.in_q8_cuda.resize(in_q8_cu_need);
+      v.in.grow(in_need);
       if (v.gu_scratch.size() < gu_need) v.gu_scratch.resize(gu_need);
-      if (v.act_float.size() < act_need) v.act_float.resize(act_need);
-      if (v.act_q8.size() < q8_need) v.act_q8.resize(q8_need);
-      if (v.act_q8_cuda.size() < q8_cu_need) v.act_q8_cuda.resize(q8_cu_need);
+      v.act.grow(act_need);
     }
     if (worker_need > 0) {
       for (auto& ws : worker_scratch_)
@@ -149,14 +148,8 @@ bool HybridPool::reserve_scratch(const HybridScratchShape& s) noexcept {
   } catch (const std::bad_alloc&) {
     if (s.max_down_I > 0) {
       for (auto& v : visits_) {
-        v.gu_scratch.clear();
-        v.gu_scratch.shrink_to_fit();
-        v.act_float.clear();
-        v.act_float.shrink_to_fit();
-        v.act_q8.clear();
-        v.act_q8.shrink_to_fit();
-        v.act_q8_cuda.clear();
-        v.act_q8_cuda.shrink_to_fit();
+        v.gu_scratch = std::vector<float>();
+        v.act = Inputs();
       }
     }
     return false;
@@ -568,10 +561,10 @@ bool HybridPool::take_chunk(int worker_index) {
             float* gu = v.gu_scratch.data() + q * v.N;
             if (v.down_dtype == kColdBf16Rows) {
               cold_situ_exact(gu, gu + v.I, v.I, v.situ_beta, v.situ_linear_beta, gu);
-              cold_bf16_pack(gu, v.I, v.act_float.data() + q * cold_bf16_packed_values(v.I), isa_);
+              cold_bf16_pack(gu, v.I, v.act.f32.data() + q * cold_bf16_packed_values(v.I), isa_);
               continue;
             }
-            float* act = v.act_float.data() + q * size_t(v.I);
+            float* act = v.act.f32.data() + q * size_t(v.I);
             if (!v.gateless) {
               cold_situ_exact(gu, gu + v.I, v.I, v.situ_beta, v.situ_linear_beta, act);
             } else if (!cold_relu2(gu, v.I, v.act_limit, act, isa_)) {
@@ -579,9 +572,9 @@ bool HybridPool::take_chunk(int worker_index) {
               break;
             }
             if (v.down_dtype == FLYX_DT_GGML_Q4_K)
-              quantize_q8_cuda(act, v.act_q8_cuda.data() + q * size_t(v.I / 256), v.I, isa_);
+              quantize_q8_cuda(act, v.act.q8_cuda.data() + q * size_t(v.I / 256), v.I, isa_);
             else
-              prepare_cold_q8(act, v.act_q8.data() + q * size_t(v.I / 32), v.I, isa_);
+              prepare_cold_q8(act, v.act.q8.data() + q * size_t(v.I / 32), v.I, isa_);
           }
         }
         if (v.jobs_ready.fetch_add(1, std::memory_order_acq_rel) + 1 == jobs) {
@@ -616,133 +609,75 @@ void HybridPool::run_chunk(Visit& v, int chunk, int worker_index) {
   const int j = chunk / v.per_job, local = chunk % v.per_job;
   const bool is_up = v.up_dtype != 0 && local >= v.half_per_job;
   const int half = v.up_dtype ? v.N / 2 : v.N;
-  const int c0 = (is_up ? local - v.half_per_job : local) * v.columns, c1 = std::min(half, c0 + v.columns);
   const HybridJob& hj = v.job[j];
-  const int dtype = is_up ? v.up_dtype : v.dtype;
-  const uint8_t* payload = reinterpret_cast<const uint8_t*>(uintptr_t(is_up ? hj.up_payload : hj.payload));
-  const uint8_t* scales = reinterpret_cast<const uint8_t*>(uintptr_t(is_up ? hj.up_scales : hj.scales));
-  const float gain = is_up ? hj.up_gain : hj.gain;
-  const size_t p_row = cold_row_payload_bytes(dtype, v.K), s_row = cold_row_scale_bytes(dtype, v.K);
-  float* out = (v.down_dtype ? v.gu_scratch.data() : v.box->out()) + (is_up ? half : 0);
-  const size_t ld_out = v.down_dtype ? size_t(v.N) : size_t(v.box->ld_out);
-  try {
-    bool ok = false;
-    if (dtype == FLYX_DT_GGML_Q4_K) {
-      const Q8CudaSB* q8_cu[kHybridMaxRows]{};
-      const int n_sb = v.K / 256;
-      for (int r = 0; r < hj.rows; ++r) q8_cu[r] = v.in_q8_cuda.data() + size_t(hj.x_rows[r]) * size_t(n_sb);
-      const Q4KPanelMatrix* panel = is_up ? v.q4k_up_panel[j] : v.q4k_gu_panel[j];
-      const Q4KPanelIsa p_isa = active_q4k_isa();
-      if (panel) {
-        q4k_panel_project_cuda_exact(*panel, q8_cu, hj.out_rows, hj.rows, gain, out, ld_out, c0, c1, p_isa);
-        ok = true;
-      } else {
-        ok = q4k_raw_project_cuda_exact(payload, p_row, half, v.K, q8_cu, hj.out_rows, hj.rows, gain, out, ld_out, c0,
-                                        c1, p_isa);
-      }
-    } else if (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_MXFP4) {
-      const ColdQ8* q8_in[kHybridMaxRows]{};
-      const int q8_units = v.K / 32;
-      for (int r = 0; r < hj.rows; ++r) q8_in[r] = v.in_q8.data() + size_t(hj.x_rows[r]) * size_t(q8_units);
-      ok = cold_split_q8_project(dtype, payload, p_row, scales, s_row, c0, c1, v.K, q8_in, hj.out_rows, hj.rows, gain,
-                                 out, ld_out, isa_);
-    } else if (dtype == kColdBf16Rows) {
-      const float* f32_in[kHybridMaxRows]{};
-      for (int r = 0; r < hj.rows; ++r)
-        f32_in[r] = v.in_float.data() + size_t(hj.x_rows[r]) * cold_bf16_packed_values(v.K);
-      cold_bf16_project(payload, p_row, c0, c1, v.K, f32_in, hj.out_rows, hj.rows, gain, out, ld_out, isa_);
-      ok = true;
-    } else {
-      const ColdQ8* q8_in[kHybridMaxRows]{};
-      const int q8_units = v.K / 32;
-      for (int r = 0; r < hj.rows; ++r) q8_in[r] = v.in_q8.data() + size_t(hj.x_rows[r]) * size_t(q8_units);
-      std::vector<uint8_t>& row_tmp = worker_scratch_[size_t(worker_index)];
-      const size_t need = cold_split_scratch_bytes(v.K);
-      if (row_tmp.size() < need) {
-        if (fail_scratch_for_test.load(std::memory_order_relaxed)) throw std::bad_alloc();
-        row_tmp.resize(need);
-      }
-      ok = cold_split_project(dtype, payload, p_row, scales, s_row, c0, c1, v.K, q8_in, nullptr, hj.out_rows,
-                              hj.rows, gain, out, ld_out, row_tmp.data(), isa_);
-    }
-    // A gateless up chunk owns whole 32-value input groups for the down projection, even in the last chunk.
-    // Stage them here, before job_done releases them, rather than serializing a whole row on the last worker.
-    if (ok && v.stage_in_chunk()) {
-      for (int r = 0; r < hj.rows; ++r) {
-        const size_t at = size_t(hj.out_rows[r]) * size_t(v.I) + size_t(c0);
-        float* act = v.act_float.data() + at;
-        if (!cold_relu2(v.gu_scratch.data() + at, c1 - c0, v.act_limit, act, isa_)) {
-          ok = false;
-          break;
-        }
-        prepare_cold_q8(act, v.act_q8.data() + at / 32, c1 - c0, isa_);
-      }
-    }
-    if (!ok) v.failed.store(true, std::memory_order_relaxed);
-  } catch (...) {
-    v.failed.store(true, std::memory_order_relaxed);
+  Product p{is_up ? v.up_dtype : v.dtype, v.K, half, is_up ? hj.up_payload : hj.payload,
+            is_up ? hj.up_scales : hj.scales, is_up ? hj.up_gain : hj.gain,
+            is_up ? v.q4k_up_panel[j] : v.q4k_gu_panel[j], &v.in, hj.x_rows};
+  p.out = (v.down_dtype ? v.gu_scratch.data() : v.box->out()) + (is_up ? half : 0);
+  p.ld_out = v.down_dtype ? size_t(v.N) : size_t(v.box->ld_out);
+  const int c0 = (is_up ? local - v.half_per_job : local) * v.columns, c1 = std::min(half, c0 + v.columns);
+  bool ok = project(p, hj, c0, c1, worker_index);
+  // A gateless up chunk owns whole 32-value input groups for the down projection, even in the last chunk.
+  // Stage them here, before job_done releases them, rather than serializing a whole row on the last worker.
+  for (int r = 0; ok && v.stage_in_chunk() && r < hj.rows; ++r) {
+    const size_t at = size_t(hj.out_rows[r]) * size_t(v.I) + size_t(c0);
+    float* act = v.act.f32.data() + at;
+    ok = cold_relu2(v.gu_scratch.data() + at, c1 - c0, v.act_limit, act, isa_);
+    if (ok) prepare_cold_q8(act, v.act.q8.data() + at / 32, c1 - c0, isa_);
   }
+  if (!ok) v.failed.store(true, std::memory_order_relaxed);
 }
 
 void HybridPool::run_down_chunk(Visit& v, int chunk, int worker_index) {
-  const int j = chunk / v.down_per_job, c0 = (chunk % v.down_per_job) * v.down_columns,
-            c1 = std::min(v.down_N, c0 + v.down_columns);
+  const int j = chunk / v.down_per_job, c0 = (chunk % v.down_per_job) * v.down_columns;
   const HybridJob& hj = v.job[j];
-  const uint8_t* payload = reinterpret_cast<const uint8_t*>(uintptr_t(hj.down_payload));
-  const uint8_t* scales = reinterpret_cast<const uint8_t*>(uintptr_t(hj.down_scales));
-  const size_t p_row = cold_row_payload_bytes(v.down_dtype, v.I), s_row = cold_row_scale_bytes(v.down_dtype, v.I);
-  float* out = v.box->out();
-  const size_t ld_out = v.box->ld_out;
-  try {
-    bool ok = false;
-    if (v.down_dtype == FLYX_DT_GGML_Q4_K) {
-      const Q8CudaSB* q8_cu[kHybridMaxRows]{};
-      const int n_sb = v.I / 256;
-      for (int r = 0; r < hj.rows; ++r) q8_cu[r] = v.act_q8_cuda.data() + size_t(hj.out_rows[r]) * size_t(n_sb);
-      const Q4KPanelMatrix* panel = v.q4k_down_panel[j];
-      const Q4KPanelIsa p_isa = active_q4k_isa();
-      if (panel) {
-        q4k_panel_project_cuda_exact(*panel, q8_cu, hj.out_rows, hj.rows, hj.down_gain, out, ld_out, c0, c1, p_isa);
-        ok = true;
-      } else {
-        ok = q4k_raw_project_cuda_exact(payload, p_row, v.down_N, v.I, q8_cu, hj.out_rows, hj.rows, hj.down_gain, out,
-                                        ld_out, c0, c1, p_isa);
-      }
-    } else if (v.down_dtype == FLYX_DT_GGML_Q8_0 || v.down_dtype == FLYX_DT_GGML_NVFP4 ||
-               v.down_dtype == FLYX_DT_GGML_MXFP4) {
-      const ColdQ8* q8_in[kHybridMaxRows]{};
-      const int q8_units = v.I / 32;
-      for (int r = 0; r < hj.rows; ++r) q8_in[r] = v.act_q8.data() + size_t(hj.out_rows[r]) * size_t(q8_units);
-      ok = cold_split_q8_project(v.down_dtype, payload, p_row, scales, s_row, c0, c1, v.I, q8_in, hj.out_rows, hj.rows,
-                                 hj.down_gain, out, ld_out, isa_);
-    } else if (v.down_dtype == kColdBf16Rows) {
-      const float* f32_in[kHybridMaxRows]{};
-      for (int r = 0; r < hj.rows; ++r)
-        f32_in[r] = v.act_float.data() + size_t(hj.out_rows[r]) * cold_bf16_packed_values(v.I);
-      cold_bf16_project(payload, p_row, c0, c1, v.I, f32_in, hj.out_rows, hj.rows, hj.down_gain, out, ld_out, isa_);
-      ok = true;
-    } else {
-      const ColdQ8* q8_in[kHybridMaxRows]{};
-      const float* f32_in[kHybridMaxRows]{};
-      const int q8_units = v.I / 32;
-      for (int r = 0; r < hj.rows; ++r) {
-        const size_t q = size_t(hj.out_rows[r]);
-        q8_in[r] = v.act_q8.data() + q * size_t(q8_units);
-        f32_in[r] = v.act_float.data() + q * size_t(v.I);
-      }
-      std::vector<uint8_t>& row_tmp = worker_scratch_[size_t(worker_index)];
-      const size_t need = cold_split_scratch_bytes(v.I);
-      if (row_tmp.size() < need) {
-        if (fail_scratch_for_test.load(std::memory_order_relaxed)) throw std::bad_alloc();
-        row_tmp.resize(need);
-      }
-      ok = cold_split_project(v.down_dtype, payload, p_row, scales, s_row, c0, c1, v.I, q8_in, f32_in, hj.out_rows,
-                              hj.rows, hj.down_gain, out, ld_out, row_tmp.data(), isa_);
-    }
-    if (!ok) v.failed.store(true, std::memory_order_relaxed);
-  } catch (...) {
+  Product p{v.down_dtype, v.I, v.down_N, hj.down_payload, hj.down_scales, hj.down_gain, v.q4k_down_panel[j], &v.act,
+            hj.out_rows};
+  p.out = v.box->out();
+  p.ld_out = v.box->ld_out;
+  if (!project(p, hj, c0, std::min(v.down_N, c0 + v.down_columns), worker_index))
     v.failed.store(true, std::memory_order_relaxed);
+}
+
+// Columns [c0, c1) of a job's rows through one matrix, by the kernel of its format; false where that refuses.
+bool HybridPool::project(const Product& p, const HybridJob& hj, int c0, int c1, int worker_index) noexcept try {
+  const uint8_t* const payload = reinterpret_cast<const uint8_t*>(uintptr_t(p.payload));
+  const uint8_t* const scales = reinterpret_cast<const uint8_t*>(uintptr_t(p.scales));
+  const size_t p_row = cold_row_payload_bytes(p.dtype, p.K), s_row = cold_row_scale_bytes(p.dtype, p.K);
+  // Each row's inputs, `stride` values of `from` a row.
+  const auto rows_of = [&]<class T>(const std::vector<T>& from, size_t stride) {
+    std::array<const T*, kHybridMaxRows> at{};
+    for (int r = 0; r < hj.rows; ++r) at[size_t(r)] = from.data() + size_t(p.rows[r]) * stride;
+    return at;
+  };
+  if (p.dtype == FLYX_DT_GGML_Q4_K) {
+    const auto x = rows_of(p.x->q8_cuda, size_t(p.K / 256));
+    if (!p.panel)
+      return q4k_raw_project_cuda_exact(payload, p_row, p.N, p.K, x.data(), hj.out_rows, hj.rows, p.gain, p.out,
+                                        p.ld_out, c0, c1, active_q4k_isa());
+    q4k_panel_project_cuda_exact(*p.panel, x.data(), hj.out_rows, hj.rows, p.gain, p.out, p.ld_out, c0, c1,
+                                 active_q4k_isa());
+    return true;
   }
+  if (p.dtype == kColdBf16Rows) {
+    const auto x = rows_of(p.x->f32, cold_bf16_packed_values(p.K));
+    cold_bf16_project(payload, p_row, c0, c1, p.K, x.data(), hj.out_rows, hj.rows, p.gain, p.out, p.ld_out, isa_);
+    return true;
+  }
+  const auto x = rows_of(p.x->q8, size_t(p.K / 32));
+  if (p.dtype == FLYX_DT_GGML_Q8_0 || p.dtype == FLYX_DT_GGML_NVFP4 || p.dtype == FLYX_DT_GGML_MXFP4)
+    return cold_split_q8_project(p.dtype, payload, p_row, scales, s_row, c0, c1, p.K, x.data(), hj.out_rows, hj.rows,
+                                 p.gain, p.out, p.ld_out, isa_);
+  std::vector<uint8_t>& row_tmp = worker_scratch_[size_t(worker_index)];
+  const size_t need = cold_split_scratch_bytes(p.K);
+  if (row_tmp.size() < need) {
+    if (fail_scratch_for_test.load(std::memory_order_relaxed)) throw std::bad_alloc();
+    row_tmp.resize(need);
+  }
+  return cold_split_project(p.dtype, payload, p_row, scales, s_row, c0, c1, p.K, x.data(), nullptr, hj.out_rows,
+                            hj.rows, p.gain, p.out, p.ld_out, row_tmp.data(), isa_);
+} catch (...) {
+  return false;
 }
 
 bool HybridPool::lead() {
@@ -850,26 +785,19 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   const bool need_q8 = !bf16 && (dtype != FLYX_DT_GGML_Q4_K || (up_dtype != 0 && up_dtype != FLYX_DT_GGML_Q4_K));
   {
     const size_t gu_need = down_dtype ? size_t(kHybridMaxPairs) * size_t(N) : 0;
-    const size_t act_need = down_dtype ? size_t(kHybridMaxPairs) * hybrid_float_row(I, bf16) : 0;
-    const size_t act_q8_need =
-        down_dtype && down_dtype != FLYX_DT_GGML_Q4_K && !bf16 ? size_t(kHybridMaxPairs) * size_t(I / 32) : 0;
-    const size_t act_q8_cu_need =
-        down_dtype == FLYX_DT_GGML_Q4_K ? size_t(kHybridMaxPairs) * size_t(I / 256) : 0;
-    const size_t in_float_need = bf16 ? size_t(active_rows) * cold_bf16_packed_values(K) : 0;
-    const size_t in_q8_need = need_q8 ? size_t(active_rows) * size_t(K / 32) : 0;
-    const size_t in_q8_cu_need = need_q8_cuda ? size_t(active_rows) * size_t(K / 256) : 0;
-    if (v.gu_scratch.size() < gu_need || v.act_float.size() < act_need || v.act_q8.size() < act_q8_need ||
-        v.act_q8_cuda.size() < act_q8_cu_need || v.in_float.size() < in_float_need || v.in_q8.size() < in_q8_need ||
-        v.in_q8_cuda.size() < in_q8_cu_need) {
+    InputSizes in_need, act_need;
+    if (bf16) in_need.f32 = size_t(active_rows) * cold_bf16_packed_values(K);
+    if (need_q8) in_need.q8 = size_t(active_rows) * size_t(K / 32);
+    if (need_q8_cuda) in_need.q8_cuda = size_t(active_rows) * size_t(K / 256);
+    if (down_dtype) act_need.f32 = size_t(kHybridMaxPairs) * hybrid_float_row(I, bf16);
+    if (down_dtype == FLYX_DT_GGML_Q4_K) act_need.q8_cuda = size_t(kHybridMaxPairs) * size_t(I / 256);
+    else if (down_dtype && !bf16) act_need.q8 = size_t(kHybridMaxPairs) * size_t(I / 32);
+    if (v.gu_scratch.size() < gu_need || !v.in.holds(in_need) || !v.act.holds(act_need)) {
       try {
         if (fail_scratch_for_test.load(std::memory_order_relaxed)) throw std::bad_alloc();
         if (v.gu_scratch.size() < gu_need) v.gu_scratch.resize(gu_need);
-        if (v.act_float.size() < act_need) v.act_float.resize(act_need);
-        if (v.act_q8.size() < act_q8_need) v.act_q8.resize(act_q8_need);
-        if (v.act_q8_cuda.size() < act_q8_cu_need) v.act_q8_cuda.resize(act_q8_cu_need);
-        if (v.in_float.size() < in_float_need) v.in_float.resize(in_float_need);
-        if (v.in_q8.size() < in_q8_need) v.in_q8.resize(in_q8_need);
-        if (v.in_q8_cuda.size() < in_q8_cu_need) v.in_q8_cuda.resize(in_q8_cu_need);
+        v.in.grow(in_need);
+        v.act.grow(act_need);
       } catch (const std::bad_alloc&) {
         return false;
       }
@@ -882,7 +810,7 @@ bool HybridPool::start(Box& b, uint32_t bell) {
     const int units = K / 32;
     for (int r = 0; r < active_rows; ++r) {
       for (int g = 0; g < units; ++g) {
-        ColdQ8& dst = v.in_q8[size_t(r) * size_t(units) + size_t(g)];
+        ColdQ8& dst = v.in.q8[size_t(r) * size_t(units) + size_t(g)];
         dst.d = dx[size_t(r) * size_t(units) + size_t(g)];
         std::memcpy(dst.q, x + size_t(r) * size_t(K) + size_t(g) * 32, 32);
       }
@@ -896,14 +824,14 @@ bool HybridPool::start(Box& b, uint32_t bell) {
     const int n_sb = K / 256;
     for (int r = 0; r < active_rows; ++r) {
       pack_q8_cuda_from_staged(x + size_t(r) * size_t(K), dx + size_t(r) * size_t(units),
-                               v.in_q8_cuda.data() + size_t(r) * size_t(n_sb), K);
+                               v.in.q8_cuda.data() + size_t(r) * size_t(n_sb), K);
     }
   }
   if (bf16) {
     const float* xf = reinterpret_cast<const float*>(m.x());
     const size_t packed = cold_bf16_packed_values(K);
     for (int r = 0; r < active_rows; ++r)
-      cold_bf16_pack(xf + size_t(r) * size_t(K), K, v.in_float.data() + size_t(r) * packed, isa_);
+      cold_bf16_pack(xf + size_t(r) * size_t(K), K, v.in.f32.data() + size_t(r) * packed, isa_);
   }
   for (int j = 0; j < jobs; ++j) {
     const HybridJob& job = v.job[j];
