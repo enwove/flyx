@@ -221,6 +221,12 @@ bool HardwareSpeeds::cold_cpu_executable(int physical_layer) const {
   return (cold_layer_caps[size_t(physical_layer)] & FLYX_COLD_CAP_CPU_GATE_UP) != 0;
 }
 
+bool HardwareSpeeds::plans_no_cpu_work() const {
+  return !cold_layer_caps.empty() && std::none_of(cold_layer_caps.begin(), cold_layer_caps.end(), [](uint32_t caps) {
+    return caps & (FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_DENSE_MLP_CPU);
+  });
+}
+
 bool HardwareSpeeds::cold_cpu_auto_eligible(int physical_layer) const {
   constexpr uint32_t kNeed = FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT;
   if (!cpu_cold_bit_exact_with_gpu || physical_layer < 0 || size_t(physical_layer) >= cold_layer_caps.size()) {
@@ -1090,13 +1096,21 @@ bool append_step_hbm_credits(const interfaces::ResourceManifest& m, const interf
     interfaces::ObjectKind k;
     if (kind_of(st.uses[i], &k)) order->push_back(i);
   }
-  std::sort(order->begin(), order->end(), [&](size_t a, size_t b) {
+  const auto earlier = [&](size_t a, size_t b) {
     const auto& x = st.uses[a];
     const auto& y = st.uses[b];
     if (x.object != y.object) return x.object < y.object;
     if (x.slice != y.slice) return x.slice < y.slice;
     return a < b;
-  });
+  };
+  // A layer lists its dense weights and often hundreds of expert groups in order, before its state and rows.
+  const auto tail = std::is_sorted_until(order->begin(), order->end(), earlier);
+  if (tail - order->begin() < order->end() - tail) {
+    std::sort(order->begin(), order->end(), earlier);
+  } else if (tail != order->end()) {
+    std::sort(tail, order->end(), earlier);
+    std::inplace_merge(order->begin(), tail, order->end(), earlier);
+  }
   for (size_t j = 0; j < order->size();) {
     const int object = st.uses[(*order)[j]].object;
     PrefillStepSpeeds::HbmCredit c;

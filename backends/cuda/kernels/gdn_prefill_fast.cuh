@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A gated delta net's prefill pass in fewer bytes (fused passes of more than FLYX_MAX_ROWS rows only; rounds and
-// fusion=0 never call these): the Q8_0 in-projection's rows written in bf16 by option q8_tma's kernel, and q and k
-// between the convolution and the chunked recurrence in bf16 (the rounding the chunk kernels' products take anyway).
+// Fused prefill storage for gated delta products and wide gated delta net passes. The latter can write
+// Q8_0 in-projection rows in bf16 (q8_tma) and keep q and k in bf16 between convolution and the chunked
+// recurrence (the rounding the chunk kernels' products take anyway).
 // Kept apart from launchers/gdn.cuh so its users alone rebuild.
 #pragma once
 
@@ -10,8 +10,15 @@
 
 #include "backends/cuda/kernels/launchers/gdn.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
+#include "core/interfaces/gdn_sizing.h"
 
 namespace flyx::cuda {
+
+// The pseudo set describes the capacity in updates. The two fused launches share the packed token layout.
+inline interfaces::op_sizing::GdpPackedLayout gdp_packed_rows(const GdnBufs& pseudo) {
+  const auto& d = pseudo.d;
+  return interfaces::op_sizing::gdp_packed_layout(pseudo.rows_cap / kGdpUpdates, d.nk, d.nv, d.dk, d.dv, kGdpUpdates);
+}
 
 // ---- Q8_0 GEMM with bf16 outputs (sm_120a; KernelOptions::q8_tma) ----
 // y16 [M][ld_y] = bf16(A W^T): gemm_q8_0_tma's float32 sums at the same runs (not onto y), each rounded once to

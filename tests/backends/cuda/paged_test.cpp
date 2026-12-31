@@ -19,6 +19,7 @@
 #include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
+#include "backends/cuda/runtime/paged/weight_publish.h"
 #include "backends/cuda/runtime/paged/phase_switch.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
@@ -7759,6 +7760,13 @@ void test_paged_separate_gate_up(bool swap_groups) {
     const auto table_logits = run1(s_gpu.get(), 0, 0);  // at position 1, the same graph
     const auto bank_logits = bank_round();
     EXPECT(s_gpu->graph_stats.captured == 1 && s_cpu->graph_stats.captured == 1);
+    // A recapture can update the old executable or replace it. Either way the session
+    // must own and charge exactly the current graph, even after repeated restarts.
+    auto one_graph = [](const flyx_seq& seq) {
+      return seq.graph.size() == 1 && seq.graph.begin()->second.exec &&
+             seq.graph_held == seq.graph.begin()->second.bytes;
+    };
+    EXPECT(one_graph(*s_gpu) && one_graph(*s_cpu));
     const auto* previous = moe.paged_groups.front().gate_up.q;
     place(2);
     EXPECT(previous != moe.paged_groups.front().gate_up.q);
@@ -7769,6 +7777,7 @@ void test_paged_separate_gate_up(bool swap_groups) {
     EXPECT(run1(s_gpu.get(), 0, 0) == table_logits);
     EXPECT(bank_round() == bank_logits);
     EXPECT(s_gpu->graph_stats.captured == 1 && s_cpu->graph_stats.captured == 2);
+    EXPECT(one_graph(*s_cpu));
     // A restart with a publish since the capture captures every graph again, though no epoch moved (graph_restarted,
     // #431), the one captured at position 0 included: a rewind to 0, the swap's publish since.
     EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
@@ -7808,6 +7817,30 @@ void test_paged_separate_gate_up(bool swap_groups) {
     EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
     EXPECT(run1(s_gpu.get(), 0, 0) == table_first);
     EXPECT(s_gpu->graph_stats.captured == 4);
+    EXPECT(one_graph(*s_gpu));
+    // A stale graph cannot run or keep its charge while capturing is on hold.
+    place(2);
+    EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
+    s_gpu->graph_retry = s_gpu->seq_no + 1;
+    EXPECT(run1(s_gpu.get(), 0, 0) == table_first);
+    EXPECT(s_gpu->graph.empty() && s_gpu->graph_held == 0 && s_gpu->graph_stats.captured == 4);
+    EXPECT(run1(s_gpu.get(), 0, 0) == table_logits);
+    EXPECT(one_graph(*s_gpu) && s_gpu->graph_stats.captured == 5);
+    // Keep the charge but force a topology mismatch. CUDA must reject the update,
+    // and the replacement must run the real round, not this empty graph.
+    CK(cudaStreamSynchronize(s_gpu->st));
+    auto& old = s_gpu->graph.begin()->second;
+    CK(old.destroy_checked());
+    cudaGraph_t empty = nullptr;
+    cudaGraphNode_t node = nullptr;
+    CK(cudaGraphCreate(&empty, 0));
+    CK(cudaGraphAddEmptyNode(&node, empty, nullptr, 0));
+    CK(cudaGraphInstantiateWithFlags(&old.exec, empty, 0));
+    CK(cudaGraphDestroy(empty));
+    place(2);
+    EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
+    EXPECT(run1(s_gpu.get(), 0, 0) == table_first);
+    EXPECT(one_graph(*s_gpu) && s_gpu->graph_stats.captured == 6);
     return;
   }
 
@@ -10531,7 +10564,7 @@ void test_decode_moves_keep_dual_copy_weights() {
 
 // Rounds of several sequences run on streams of their own, and while an expert cache is live each may move the experts
 // the next one reads: what a stream launches inside an ExpertCacheTurn runs after all that the last stream launched in
-// its own, also when that stream is given up since.  The first stream's work here is a host function that waits.
+// its own, even after an eager round failed with work outstanding on either copy stream.
 void test_expert_cache_turns_follow_one_another() {
   flyx_bmodel bm;
   bm.paged_weights.reset(new PagedWeightsState);
@@ -10541,8 +10574,9 @@ void test_expert_cache_turns_follow_one_another() {
   CK(cudaMalloc(&word, sizeof(int)));
   cudaEvent_t second_done = nullptr;
   CK(cudaEventCreateWithFlags(&second_done, cudaEventDisableTiming));
+  enum class End { normal, gone, failed_in, failed_out };
   for (const bool live : {true, false})
-    for (const bool gone : {false, true}) {
+    for (const auto end : {End::normal, End::gone, End::failed_in, End::failed_out}) {
       cache.live_layers = live ? 3 : 0;
       cache.last = nullptr;
       cache.dirty = false;
@@ -10550,13 +10584,18 @@ void test_expert_cache_turns_follow_one_another() {
       cudaStream_t a = nullptr, b = nullptr;
       CK(cudaStreamCreateWithFlags(&a, cudaStreamNonBlocking));
       CK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking));
+      SideStream in, out;
+      if (end == End::failed_in) create_side(&in);
+      if (end == End::failed_out) create_side(&out);
+      const cudaStream_t stalled = in.st ? in.st : out.st ? out.st : a;
       {
         ExpertCacheTurn turn(&bm, a);
         CK(cudaLaunchHostFunc(
-            a, [](void* p) { while (!*static_cast<std::atomic<bool>*>(p)) std::this_thread::yield(); }, &open));
+            stalled, [](void* p) { while (!*static_cast<std::atomic<bool>*>(p)) std::this_thread::yield(); }, &open));
+        if (stalled != a) turn.recover(in, out);
       }
       EXPECT(cache.dirty == live && expert_cache_dirty(&bm) == live);
-      if (gone) leave_expert_cache(&bm, a);
+      if (end == End::gone) leave_expert_cache(&bm, a);
       {
         ExpertCacheTurn turn(&bm, b);
         CK(cudaMemsetAsync(word, 1, sizeof(int), b));
@@ -10565,17 +10604,24 @@ void test_expert_cache_turns_follow_one_another() {
       const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(live ? 100 : 5000);
       bool ran = false;
       while (!ran && std::chrono::steady_clock::now() < until) {
-        (void)cudaStreamQuery(a);  // (a query hands what is batched to the GPU)
+        (void)cudaStreamQuery(stalled);  // (a query hands what is batched to the GPU)
         ran = cudaEventQuery(second_done) == cudaSuccess;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
       EXPECT(ran == !live);  // no cache: the streams run on their own
       open = true;
       CK(cudaStreamSynchronize(b));
-      CK(cudaStreamSynchronize(a));
+      CK(cudaStreamSynchronize(stalled));
+      if (stalled != a) CK(cudaStreamSynchronize(a));
+      destroy_side(in);
+      destroy_side(out);
       CK(cudaStreamDestroy(a));
       CK(cudaStreamDestroy(b));
     }
+  cache.live_layers = 1;
+  cache.needs_sync = true;
+  EXPECT(throws_type<std::runtime_error>([&] { ExpertCacheTurn refused(&bm, nullptr); }));
+  cache.needs_sync = false;
   CK(cudaEventDestroy(second_done));
   CK(cudaFree(word));
   cache.live_layers = 0;
@@ -10625,10 +10671,8 @@ void test_expert_cache_turn_beside_a_capture() {
   cache.dirty = false;
 }
 
-// Rounds of blocks whose cache copies run beside their GEMMs (MoeRun::experts_in and experts_out): a graph captured over
-// n of them has at most the kExpertCacheForks branches a block that the round graphs' room counts (graph_keep), and at
-// least one less a block: CUDA may leave out an edge between two copies that the main stream orders already.  Captured
-// only: the tables point at scratch, and the graph is never launched.
+// Capture both inline and early products. CUDA can omit edges already ordered by the main stream.
+// The tables point at scratch, so the graphs are never launched.
 void test_expert_cache_beside_forks() {
   constexpr int kBlocks = 6;
   prepare_expert_cache();
@@ -10650,24 +10694,44 @@ void test_expert_cache_beside_forks() {
     CK(cudaEventRecord(e, before));
     CK(cudaStreamWaitEvent(after, e, 0));
   };
-  cudaGraph_t graph = nullptr;
-  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-  for (int b = 0; b < kBlocks; ++b) {
-    expert_cache_plan(t, ids, 2, {st});
-    follow(in.st, in.fork, st);
-    expert_cache_in(t, in.st);
-    CK(cudaMemsetAsync(scratch + 3600, 0, 16, st));  // (its gate|up GEMM)
-    CK(cudaMemsetAsync(scratch + 3616, 0, 16, st));  // (its down GEMM)
-    follow(out.st, out.fork, st);
-    follow(out.st, in.join, in.st);
-    expert_cache_out(t, out.st);
+  size_t inline_forks = 0;
+  for (bool early : {false, true}) {
+    cudaGraph_t graph = nullptr;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    for (int b = 0; b < kBlocks; ++b) {
+      expert_cache_plan(t, ids, 2, {st});
+      follow(in.st, in.fork, st);
+      expert_cache_in(t, in.st);
+      if (early) {
+        CK(cudaMemsetAsync(scratch + 3584, 0, 16, st));  // side projection
+        follow(out.st, out.fork, st);
+        CK(cudaMemsetAsync(scratch + 3632, 0, 16, st));  // mixer
+      }
+      const cudaStream_t products = early ? out.st : st;
+      CK(cudaMemsetAsync(scratch + 3600, 0, 16, products));
+      CK(cudaMemsetAsync(scratch + 3616, 0, 16, products));
+      if (early) {
+        follow(st, out.join, out.st);
+        CK(cudaMemsetAsync(scratch + 3648, 0, 16, st));  // late pairs
+      }
+      follow(out.st, out.fork, st);
+      follow(out.st, in.join, in.st);
+      expert_cache_out(t, out.st);
+    }
+    follow(st, out.join, out.st);
+    expert_cache_settle(t, st);
+    CK(cudaStreamEndCapture(st, &graph));
+    const size_t forks = graph_size(graph, graph_prices(120)).forks;
+    const size_t budget = kExpertCacheForks + (early ? kExpertCacheSplitForks : 0);
+    EXPECT(forks <= budget * kBlocks);
+    if (early) {
+      EXPECT(forks > inline_forks);
+    } else {
+      EXPECT(forks >= (kExpertCacheForks - 1) * kBlocks);
+      inline_forks = forks;
+    }
+    (void)cudaGraphDestroy(graph);
   }
-  follow(st, out.join, out.st);
-  expert_cache_settle(t, st);
-  CK(cudaStreamEndCapture(st, &graph));
-  const size_t forks = graph_size(graph, graph_prices(120)).forks;
-  EXPECT(forks >= (kExpertCacheForks - 1) * kBlocks && forks <= kExpertCacheForks * kBlocks);
-  (void)cudaGraphDestroy(graph);
   for (SideStream* side : {&in, &out}) destroy_side(*side);
   (void)cudaStreamDestroy(st);
   (void)cudaFree(scratch);
@@ -10722,6 +10786,13 @@ void test_expert_cache_seeds_single_copies() {
     rt.objects().add_host_valid_range(tid[e], 0, g);
   }
 
+  req.phase = ManifestPhase::decode;
+  wp.keep[size_t(ex[0])] = wp.keep[size_t(ex[1])] = Keep::resident;
+  wp.ownership.assign(m.objects.size(), OwnershipPolicy::keep_host_for_streaming);
+  wp.host_tier.assign(m.objects.size(), FLYX_RES_HOST_PINNED);
+  FlatResourcePlan decode = flatten_resource_plan(m, walk(m, wp), req, 0, nullptr, &wp);
+  publish_flat(rt, decode);
+
   // The layer: one MoE block that reads its experts through the group tables.
   static uint8_t page;  // an address the host never reads
   static const uint8_t* const bases_dev[1] = {&page};
@@ -10760,29 +10831,51 @@ void test_expert_cache_seeds_single_copies() {
   cache.caches.resize(1);
   cache.caches[0].bytes = g;
   cache.caches[0].layers = {0};
-  std::vector<const uint8_t*> bases(kExperts);
-  for (int e = 0; e < kExperts; ++e) bases[size_t(e)] = rt.objects().get(tid[e]).host_ptr();
-  const std::vector<uint8_t> resident = {1, 1, 0, 0};
-  auto seeds = [&](bool cold) {
+  std::vector<uint8_t> fills(m.objects.size(), FLYX_EXPERT_EAGER);
+  flyx_res_pass_plan pass = *decode.c_pass();
+  pass.expert_fill = fills.data();
+  auto seeds = [&](int pulled = -1) {
     retire_expert_cache(st);
-    const bool live = seed_expert_cache_layer(&bm, st, 0, bases, resident, cold);
+    WeightPublish pub(&bm, st, &pass);
+    if (pulled >= 0) {
+      pub.pulled.resize(pub.tbl.size());
+      pub.pulled[size_t(pulled)] = 1;
+    }
+    const bool live = seed_expert_cache_layer(pub, 0);
     EXPECT(live == expert_cache_live(st, 0) && cache.live_layers == int(live));
+    EXPECT(pub.vacant(tid[0]) == (fills[size_t(ex[0])] == FLYX_EXPERT_VACANT));
     return live;
   };
 
   // Experts 0 and 1 on the device: with their host copies, 1's released with the bind, and 1 without one.
-  EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
-  EXPECT(!seeds(false));
+  EXPECT(seeds() && cache.caches[0].slots.size() == 2);
+  EXPECT(!seeds(tid[2]));  // a streamed expert cannot lend its temporary address
+  const auto target = rt.objects().get(tid[2]).compute_target;
+  rt.objects().set_compute_target(tid[2], FLYX_RES_COMPUTE_CPU);
+  EXPECT(!seeds());
+  rt.objects().set_compute_target(tid[2], target);
+  // Permission alone cannot evict a restored slot. Only a lost slot with a complete pinned mirror can defer.
+  uint8_t& fill = fills[size_t(ex[0])];
+  fill = FLYX_EXPERT_ON_DEMAND;
+  rt.mark_pool_contents_valid(tid[0], rt.objects().get(tid[0]).resident_pool_offset, g);
+  EXPECT(seeds() && fill == FLYX_EXPERT_ON_DEMAND);
+  rt.forget_contents(tid[0]);
+  EXPECT(seeds() && fill == FLYX_EXPERT_VACANT && cache.deferred_bytes == g);
+  fill = FLYX_EXPERT_ON_DEMAND;
+  rt.objects().set_release_host_on_move(tid[0], true);
+  EXPECT(seeds() && fill == FLYX_EXPERT_ON_DEMAND && cache.deferred_bytes == 0);
+  rt.objects().set_release_host_on_move(tid[0], false);
+  fill = FLYX_EXPERT_EAGER;
   rt.objects().set_release_host_on_move(tid[1], true);
-  EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
+  EXPECT(seeds() && cache.caches[0].slots.size() == 2);
   rt.objects().release_host_backing(tid[1]);
-  EXPECT(seeds(true) && cache.caches[0].slots.size() == 2);
+  EXPECT(seeds() && cache.caches[0].slots.size() == 2);
   // Half of 0's copy valid; then half of the cold expert 2's.
   for (const int e : {0, 2}) {
     rt.objects().clear_host_valid_range(tid[e], 0, g / 2);
-    EXPECT(!seeds(true));
+    EXPECT(!seeds());
     rt.objects().add_host_valid_range(tid[e], 0, g / 2);
-    EXPECT(seeds(true));
+    EXPECT(seeds());
   }
   retire_expert_cache(st);
   cache.host = nullptr;

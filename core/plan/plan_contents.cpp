@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <map>
+#include <unordered_set>
 
 #include "core/plan/manifest_objects.h"
 #include "core/plan/request_walk.h"
@@ -109,6 +110,17 @@ std::vector<LayerResidency2D> summarize_layers(const ResourceManifest& m, const 
 }
 
 void populate_key_sets(const ResourceManifest& m, const WalkPlan& wp, UnifiedPlan* out) {
+  // A shared cache can include fully resident layers. Only a layer with a cold route needs the
+  // miss path. Derive this from the current walk, since exchanges can move slots between layers.
+  out->demand_fill_keys.clear();
+  const auto& cached = out->expert_cache_layers;
+  std::unordered_set<int> partial;
+  if (out->is_decode_layout && !cached.empty()) {
+    for (const ResourceObject& o : m.objects)
+      if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer && size_t(o.id) < wp.keep.size() &&
+          wp.keep[size_t(o.id)] == Keep::host_read && std::binary_search(cached.begin(), cached.end(), o.owner.index))
+        partial.insert(o.owner.index);
+  }
   out->resident_keys.clear();
   out->host_read_keys.clear();
   out->host_compute_keys.clear();
@@ -125,6 +137,10 @@ void populate_key_sets(const ResourceManifest& m, const WalkPlan& wp, UnifiedPla
     const bool is_cpu_compute = (id < wp.compute_target.size() && wp.compute_target[id] == FLYX_RES_COMPUTE_CPU);
     if (keep == Keep::resident) {
       out->resident_keys.insert(k);
+      if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer && partial.contains(o.owner.index) &&
+          id < wp.host_tier.size() && wp.host_tier[id] == FLYX_RES_HOST_PINNED &&
+          (id >= wp.ownership.size() || wp.ownership[id] != OwnershipPolicy::single_copy))
+        out->demand_fill_keys.insert(k);
     } else if (keep == Keep::host_read) {
       out->host_read_keys.insert(k);
       if (is_cpu_compute) out->host_compute_keys.insert(k);

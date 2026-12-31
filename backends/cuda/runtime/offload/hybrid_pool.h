@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The CPU side of the hybrid cold experts (weight-offload.md).  Worker threads watch the sequences' mailboxes while
 // rounds run: a visit's jobs split into column chunks that the workers take in turn, each computing its columns' raw
-// gate|up (and, whole-expert mode, down) using exact 32-stream CUDA-order SIMD on GGML_NVFP4 / Q8_0 (cold_q8.cpp),
+// gate|up (and, whole-expert mode, down) using exact 32-stream CUDA-order SIMD on NVFP4 / Q8_0 / MXFP4 (cold_q8.cpp),
 // 16-row panel Q4_K (q4k_panel.cpp) and bf16 rows (cold_bf16.cpp), or float32 dots on IQ* (cold_dot.cpp),
 // and the worker finishing the last chunk answers with the visit's generation.  The GPU rings a mailbox only once its
 // last generation is answered, so a mailbox never changes under the workers, and it waits a bounded time for each answer
@@ -39,7 +39,7 @@ struct HybridScratchShape {
   bool bf16 = false;        // any eligible gate|up or down is bf16 rows, whose float inputs are packed
   bool need_q8 = false;     // any eligible gate|up takes 8-bit mailbox inputs
   int max_down_I = 0;       // widest whole-expert down intermediate width (0: none)
-  int worker_K = 0;         // widest cols passed to cold_split_project (0: Q8_0 / GGML_NVFP4 / Q4_K / bf16 only)
+  int worker_K = 0;         // widest cols passed to cold_split_project (0: Q8_0 / NVFP4 / MXFP4 / Q4_K / bf16 only)
   bool need_down_q4k = false;  // any eligible whole-expert down is Q4_K (needs act_q8_cuda scratch)
 };
 
@@ -53,7 +53,7 @@ class HybridPool {
   ~HybridPool();
   // Testing: the worker of this index fails to start, as if the system refused its thread (-1: none).
   static inline std::atomic<int> fail_worker_for_test{-1};
-  // Testing: whole-expert scratch allocation throws std::bad_alloc (reserve_whole and start).
+  // Testing: scratch allocation throws std::bad_alloc during reservation or dispatch.
   static inline std::atomic<bool> fail_scratch_for_test{false};
   HybridPool(const HybridPool&) = delete;
   HybridPool& operator=(const HybridPool&) = delete;
@@ -61,7 +61,6 @@ class HybridPool {
   // Pre-size both visit slots' input + whole-expert scratch and all per-worker row scratch up front before dispatch,
   // so workers do not allocate on the hot path and allocation failure is handled cleanly at load time.
   bool reserve_scratch(const HybridScratchShape& s) noexcept;
-  bool reserve_whole(int max_I) noexcept;
 
   // A plane of expert pages the CPU may read once marked readable: `pages` pages of `granule` bytes from `base`.
   // Pages change between readable and not only while quiesced.
@@ -115,15 +114,6 @@ class HybridPool {
   int64_t awake_until_for_test() const { return awake_until_.load(std::memory_order_acquire); }
   int threads() const { return int(workers_.size()); }
   CpuIsa isa() const { return isa_; }
-  // Tag submissions with the current arm. An older in-flight round may span a change and is discarded.  Bit 1 says
-  // whether rounds of that row class run whole-pair visits (gate|up + exact SiTU + down): one value, read once a
-  // round, so a round's graph and wake agree.
-  uint64_t revision(int rows) const { return revision_[rows >= kHybridTakeWideRows].load(std::memory_order_acquire); }
-  static bool down_arm(uint64_t revision) { return (revision & 2) != 0; }
-  // Per-row-class visit mode (rows < kHybridTakeWideRows: narrow; >=: wide): false = gate|up-only (mode 1),
-  // true = whole-pair (mode 2).  Changes bump revision(rows) so the next round's graph agrees.
-  void set_mode(int rows, bool whole_pair);
-  bool down_mode(int rows) const { return down_arm(revision(rows)); }
 
   static constexpr int kAwakeMs = 50, kRoundMaxMs = 1000;
   // The pool's own ceiling (a visit's chunks and the job budget are sized for it), for a count given or the default.
@@ -163,7 +153,9 @@ class HybridPool {
     uint32_t gen = 0;
     int dtype = 0, up_dtype = 0, K = 0, N = 0, jobs = 0, columns = 0, half_per_job = 0, per_job = 0;
     int down_dtype = 0, down_N = 0, I = 0, down_columns = 0, down_per_job = 0, gu_chunks = 0, down_chunks = 0;
-    float situ_beta = 0.f, situ_linear_beta = 0.f;
+    float situ_beta = 0.f, situ_linear_beta = 0.f, act_limit = 0.f;
+    bool gateless = false;
+    bool stage_in_chunk() const { return gateless && down_dtype == FLYX_DT_GGML_MXFP4; }
     HybridJob job[kHybridMaxJobs];
     std::atomic<int> chunks{0}, done{0};
     std::atomic<int> job_done[kHybridMaxJobs]{};
@@ -173,7 +165,7 @@ class HybridPool {
     // worker still reads it.
     std::atomic<bool> answered{false};
     // Whole-expert scratch + staged inputs (resized in start() under lead_mu_, reused across visits): gate|up float
-    // outputs, SiTU/SwiGLU float outputs, quantized q8 inputs/activations (ColdQ8 for Q8_0 / GGML_NVFP4 / IQ*;
+    // outputs, SiTU/SwiGLU/relu2 float outputs, quantized q8 inputs/activations (ColdQ8 for Q8_0 / NVFP4 / MXFP4 / IQ*;
     // Q8CudaSB for Q4_K 16-row panel SIMD), and float inputs (bf16 rows').  A bf16
     // down's float outputs and a bf16 gate|up's float inputs are packed for the pool's instruction set.
     std::vector<float> gu_scratch;
@@ -239,9 +231,6 @@ class HybridPool {
   std::atomic<int> helpers_waiting_{0};
   std::mutex visit_mu_;
   std::condition_variable visit_cv_;
-  void publish_arm(int wide);  // under lead_mu_: the class's revision with its whole-pair bit
-  std::atomic<uint64_t> revision_[2]{};
-  bool down_mode_[2]{false, false};  // under lead_mu_: whole-pair mode per row class (narrow, wide)
 };
 
 }  // namespace flyx::cuda

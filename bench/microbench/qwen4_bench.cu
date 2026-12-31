@@ -292,12 +292,17 @@ void bench_q8_prefill(const Args& a) {
       const char* name;
       std::function<bool(const BlockMat&, int)> run;  // false: it does not take this shape (nothing launched)
       bool y = true;                                  // y its output (its bits compared)
+      std::function<bool(const BlockMat&, int)> prepare{};  // once, before both the comparison and the timer
     };
     const bool hc_down = std::string(sh.name) == "hc_down_inj";
     const auto hc_route = [&](const BlockMat& W, int R, int route) {
       return hc_down && i8_ok &&
              gemm_i8_row_tma_hc_down(a_row, a_rs, W.data, W.scales, kRank, kStreams, sh.K, w_row, w_rs, y, q8w_split,
                                      nullptr, act_i8, act_rs, inject, R, b.st, route);
+    };
+    const auto repack_i8 = [&](const BlockMat& W, int R) {
+      return i8_ok && i8_row_repack_a_q8_0(b.scratch.q8, b.scratch.q8_scale, R, sh.K, a_row, a_rs, b.st) &&
+             i8_row_repack_w_q8_0(W.data, W.scales, sh.N, sh.K, w_row, w_rs, b.st);
     };
     const Launch L = b.launch(), LB = b.launch(&blocks_opt);
     const std::vector<Path> paths = {
@@ -338,8 +343,7 @@ void bench_q8_prefill(const Args& a) {
          }},
         {"i8_row",
          [&](const BlockMat& W, int R) {
-           return i8_ok && i8_row_repack_a_q8_0(b.scratch.q8, b.scratch.q8_scale, R, sh.K, a_row, a_rs, b.st) &&
-                  i8_row_repack_w_q8_0(W.data, W.scales, sh.N, sh.K, w_row, w_rs, b.st) &&
+           return repack_i8(W, R) &&
                   gemm_i8_row_tma(a_row, a_rs, w_row, w_rs, sh.N, sh.K, y, sh.N, R, false, b.st);
          }},
         {"i8_row_f32",
@@ -361,8 +365,10 @@ void bench_q8_prefill(const Args& a) {
          }},
         {"i8_row_gemm",
          [&](const BlockMat&, int R) {
-           return i8_ok && gemm_i8_row_tma(a_row, a_rs, w_row, w_rs, sh.N, sh.K, y, sh.N, R, false, b.st);
-         }},
+           return gemm_i8_row_tma(a_row, a_rs, w_row, w_rs, sh.N, sh.K, y, sh.N, R, false, b.st);
+         }, true,
+         // The preceding timers rotate through weight copies. Repack the first one for a reproducible hash.
+         repack_i8},
         {"i8_row_q8w64",
          [&](const BlockMat& W, int R) {
            return i8_ok && gemm_i8_row_tma_q8w(a_row, a_rs, W.data, W.scales, sh.N, sh.K, y, nullptr, sh.N, R, false,
@@ -390,7 +396,7 @@ void bench_q8_prefill(const Args& a) {
       double pass_us = -1;
       for (const Path& p : paths) {
         CK(cudaMemsetAsync(y, 0xff, size_t(R) * sh.N * sizeof(float), b.st));
-        if (!p.run(w[0], R)) {
+        if ((p.prepare && !p.prepare(w[0], R)) || !p.run(w[0], R)) {
           std::fprintf(stderr, "qwen4 q8_prefill: %s does not take %s (%d x %d) at %d rows\n", p.name, sh.name, sh.N,
                        sh.K, R);
           continue;

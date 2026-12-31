@@ -141,19 +141,8 @@ class Candidate {
     }
     ev.walk = walk(index_, plan, pricer_.options);
     if (!ev.walk.valid) return ev;
-    if (pricer_.source_timing) ev.timing = time_walk(plan, ev.walk);
     quote_passes(&ev);
     return ev;
-  }
-
-  PassTiming time_walk(const WalkPlan& plan, const WalkResult& walked) const {
-    DecodeTransitionContext decode;
-    decode.decode_resident_in_other_phase = input_.decode_resident_in_other_phase;
-    decode.decode_held_peak_bytes = input_.decode_held_peak_bytes;
-    decode.held_granule_bytes = pricer_.options.held_granule_bytes;
-    decode.pack_resident_weights_in_pool = pricer_.options.pack_resident_weights_in_pool;
-    return price_walk_pass(m_, plan, walked, input_.speeds,
-                           input_.decode_resident_in_other_phase.empty() ? nullptr : &decode);
   }
 
   // Every pass of the work, before anything compares the candidate.  A one-pass split whose manifest is this one

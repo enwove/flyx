@@ -157,9 +157,12 @@ struct MockBackend {
   uint64_t last_pinned_peak_bytes = 0;
   uint64_t pool_end = 0;
   uint64_t arena_offset = 0, arena_bytes = 0;  // the last plan's stream arena
+  uint32_t clobbers = 0;
+  int promotions = 0, pull_groups = 0;
   uint32_t round_graphs = 0;                     // the last plan's (flyx_res_pass_plan::round_graphs)
   uint64_t held_peak = 0;                        // the last plan's held_peak_bytes
   std::unordered_map<uint64_t, uint8_t> live_host_tiers;  // optional ABI 120 post-publish live host tier per key
+  KeySet on_demand, leave_vacant;  // slots offered by the last publish, and those the mock may leave empty
   std::unordered_set<uint64_t> bound_resident_weights;  // what the last non-seed plan actually bound
   std::unordered_map<uint64_t, BoundObject> bound;      // the last plan's objects by key
 };
@@ -187,6 +190,14 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   mock->pool_end = plan->stream_arena_offset + plan->stream_arena_bytes;
   mock->arena_offset = plan->stream_arena_offset;
   mock->arena_bytes = plan->stream_arena_bytes;
+  mock->clobbers = plan->n_clobbers;
+  mock->promotions = mock->pull_groups = 0;
+  auto note_piece = [&](const flyx_res_piece& p) {
+    mock->promotions += (p.flags & FLYX_RES_PIECE_PROMOTE) != 0;
+    mock->pull_groups = std::max(mock->pull_groups, p.copy_group + 1);
+  };
+  for (uint32_t i = 0; i < plan->n_pull_before_first; ++i) note_piece(plan->pull_before_first[i]);
+  for (uint32_t i = 0; i < plan->n_pieces; ++i) note_piece(plan->pieces[i]);
   mock->round_graphs = plan->round_graphs;
   mock->held_peak = plan->held_peak_bytes;
   mock->bound.clear();
@@ -208,8 +219,17 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
     }
   }
   mock->bound_resident_weights.clear();
+  mock->on_demand.clear();
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
     const flyx_res_object& o = plan->objects[i];
+    if (plan->expert_fill && plan->expert_fill[i] != FLYX_EXPERT_EAGER) {
+      CHECK(plan->expert_fill[i] == FLYX_EXPERT_ON_DEMAND);
+      mock->on_demand.insert(o.key);
+      if (mock->leave_vacant.count(o.key)) {
+        plan->expert_fill[i] = FLYX_EXPERT_VACANT;
+        continue;
+      }
+    }
     if (o.resident && (kWeightBits & (1u << uint32_t(o.kind))) != 0) mock->bound_resident_weights.insert(o.key);
   }
   if (mock->write_mask && plan->out_active_classes_mask) *plan->out_active_classes_mask = mock->mask_to_write;
@@ -491,6 +511,38 @@ void test_pos_invariance() {
   CHECK(moved.ok && !moved.already_active && !moved.cache_hit);
   CHECK(g.mock.calls == 2);
   CHECK(g.alloc.compile_cache_misses() == 2);
+}
+
+// A shared width can end the prompt or leave a tail. Even a position-invariant
+// bind must distinguish them: the decode slots split a contiguous pull only where the pass can return to decode.
+void test_shared_bind_promotions() {
+  Fixture f;
+  const UnifiedPlan pf = make_plan(0, 512, {}, true, 0x13);
+  const Ids ids = tiny_ids();
+  PoolLayout pool;
+  pool.slots = {{ids.exp[0], 0, 8 * kMiB, true}, {ids.exp[3], 8 * kMiB, 8 * kMiB, true}};
+  pool.end_bytes = 16 * kMiB;
+  f.alloc.seed_decode_pool_layout(*pf.manifest, pool);
+  auto req = [&](int pos, int end) {
+    auto r = f.req(&pf, pos);
+    r.prompt_end = end;
+    return r;
+  };
+  auto first = req(0, 1152);
+  first.build_manifest_ahead = first.build_manifest;
+  (void)f.alloc.compile_ahead(first);  // join before preparing
+  CHECK(f.alloc.prepare(first).ok && f.alloc.ahead_hits() == 1);
+  CHECK(f.mock.clobbers == 2 && f.mock.promotions == 0 && f.mock.pull_groups == 1);
+  CHECK(f.alloc.prepare(req(512, 1152)).already_active);
+
+  CHECK(f.alloc.prepare(req(0, 1024)).ok);
+  CHECK(f.mock.clobbers == 2 && f.mock.promotions == 2 && f.mock.pull_groups > 1);
+  CHECK(f.alloc.prepare(req(512, 1024)).already_active);
+  CHECK(f.alloc.prepare(req(0, 1152)).cache_hit && f.mock.promotions == 0);
+  // A cut at 640 shifts the grid. The full pass after the cut now reaches the same prompt's end.
+  CHECK(f.alloc.prepare(req(640, 1152)).cache_hit && f.mock.promotions == 2);
+  const UnifiedPlan tail = make_plan(0, 128, {}, true, 0x14);
+  CHECK(f.alloc.prepare(f.req(&tail, 1024)).ok && f.mock.promotions == 2);
 }
 
 // A pass projected from another shape's plan names its own layout and is re-checked against its pass budget before
@@ -1524,6 +1576,30 @@ void test_device_budget_bytes_forwarded_to_backend() {
   CHECK(r2.ok && f.mock.last_device_budget_bytes == 80 * kMiB);
 }
 
+// The shorter pass has its own 2 MiB arena. With room for the full pass, its weights stay above 4 MiB.
+// The gap counts against the live budget even on a fast-path or cache hit.
+void test_prefill_weights_stay_across_widths() {
+  Fixture f;
+  const UnifiedPlan pf = make_plan(0, 512, {0, 1, 2, 3}, true, 0xF001);
+  BudgetProbe probe;
+  probe.answer = device_budget(56 * kMiB);
+  AllocateRequest r = f.req(&pf);
+  r.budget_for_shape = probe.fn();
+  CHECK(f.alloc.prepare(r).ok && f.mock.arena_bytes == 4 * kMiB);
+  const auto wide = f.mock.bound;
+  r.work.pos_begin = 512;
+  r.work.rows = 256;
+  r.pass_shape = HandPlanShape{256, ManifestOrder::pass_by_pass, 0, 256};
+  CHECK(f.alloc.prepare(r).ok && f.mock.arena_bytes == 2 * kMiB);
+  for (const auto& [key, o] : wide)
+    if (o.pool_offset != FLYX_RES_FIXED_VA) CHECK(f.mock.bound.at(key).pool_offset == o.pool_offset);
+  CHECK(f.alloc.prepare(r).already_active);
+  probe.answer = device_budget(54 * kMiB);
+  const auto tight = f.alloc.prepare(r);
+  CHECK(tight.ok && !tight.already_active && !tight.cache_hit);
+  CHECK(f.mock.pool_end == 46 * kMiB);  // weights and the smaller arena beside 8 MiB of fixed K/V
+}
+
 // A previous decode kept one weight high in the pool. Its offset fits in the new device budget when viewed
 // alone, but retaining it alongside the bound session's fixed KV would exceed that budget.
 void test_pool_padding_obeys_live_budget() {
@@ -1887,6 +1963,101 @@ void test_exchange_residents_transposition() {
   CHECK(f.mock.bound.at(e1).pool_offset == at0 && f.mock.bound.at(e0).pool_offset == at1);
 }
 
+// A vacant slot keeps its name and pool bytes for the next solve. Only a fill makes it a physical resident.
+void test_vacant_expert_slots() {
+  Fixture f;
+  const Ids ids = tiny_ids();
+  const uint64_t e0 = key_at(ids.exp[0]), e1 = key_at(ids.exp[1]), e2 = key_at(ids.exp[2]);
+  constexpr uint64_t bytes = 8 * kMiB;
+  UnifiedPlan d = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0xE4);
+  d.expert_cache_layers = {0};
+  d.demand_fill_keys = {e0, e1};
+  const UnifiedPlan pf = make_plan(0, 512, {}, /*kv_resident=*/false, 0xE5);
+  AllocateRequest decode = f.req(&d);
+  decode.expert_cache = true;
+  f.mock.leave_vacant = {e0};
+  auto eager = [&](const AllocateRequest& req) {
+    CHECK(f.alloc.prepare(req).ok && f.mock.on_demand.empty());
+    CHECK(f.alloc.active_weights() && f.alloc.active_weights()->resident.count(e0));
+  };
+  eager(decode);  // cold publish
+  AllocateRequest other = decode;
+  other.work.session_id = 9;
+  eager(other);  // a new session joining decode
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  eager(f.req(&d));  // cache disabled
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  d.demand_fill_keys.clear();  // the solve kept the layer warm
+  eager(decode);
+  d.demand_fill_keys = {e0, e1};
+
+  UnifiedPlan single = make_plan(1, 1, {0}, true, 0xE6, /*weights_resident=*/true, /*single_copy_expert=*/0);
+  single.expert_cache_layers = {0};
+  single.demand_fill_keys = {e0};  // a projected slot acquired single-copy ownership
+  AllocateRequest sole = f.req(&single);
+  sole.expert_cache = true;
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  eager(sole);
+
+  // Switch sessions before the first route. The pool layout matches but the bytes are still missing.
+  CHECK(f.alloc.prepare(f.req(&pf)).ok && f.alloc.prepare(decode).ok);
+  CHECK(!f.alloc.active_weights()->resident.count(e0));
+  eager(other);
+
+  CHECK(f.alloc.prepare(f.req(&pf)).ok && f.alloc.prepare(decode).ok);
+  CHECK(f.mock.on_demand == (KeySet{e0, e1}));  // excludes streamed experts and other resident weights
+  const uint64_t at0 = f.mock.bound.at(e0).pool_offset, at1 = f.mock.bound.at(e1).pool_offset;
+  auto slot_at = [](const RuntimeStateSnapshot& st, uint64_t offset, uint64_t key) {
+    return st.decode_pool && std::any_of(st.decode_pool->slots.begin(), st.decode_pool->slots.end(),
+                                         [&](const auto& s) { return s.offset == offset && s.key == key; });
+  };
+  RuntimeStateSnapshot before;
+  f.alloc.fill_snapshot(&before);
+  CHECK(before.prev_decode_resident_keys == d.resident_keys && slot_at(before, at0, e0) && slot_at(before, at1, e1));
+  CHECK(before.active_weights && before.active_weights->known_classes_mask == kWeightBits &&
+        resident_keys(*before.active_weights) == f.mock.bound_resident_weights &&
+        !before.active_weights->resident.count(e0) && before.active_weights->resident.count(e1));
+  CHECK(f.alloc.prepare(decode).already_active && f.alloc.active_weights() == before.active_weights);
+
+  // A fill without a rename changes only the physical facts, even when the backend reported no host tiers.
+  const uint64_t epoch = f.alloc.epoch();
+  const flyx_expert_move fill{e0, e0};
+  CHECK(f.alloc.exchange_residents(&fill, 1) && f.alloc.epoch() != epoch);
+  RuntimeStateSnapshot full;
+  f.alloc.fill_snapshot(&full);
+  CHECK(full.prev_decode_resident_keys == d.resident_keys && same_bound_pool(full.decode_pool, before.decode_pool));
+  const ActiveWeightLayout::Entry dual{bytes, false};
+  CHECK(full.active_weights && full.active_weights->resident.count(e0) && full.active_weights->resident.at(e0) == dual);
+  CHECK(before.active_weights && !before.active_weights->resident.count(e0));
+
+  // This time both slots start vacant. The first fill wants the second slot's name, not its bytes.
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  f.mock.leave_vacant = {e0, e1};
+  f.mock.live_host_tiers = {{e0, 0}, {e1, 0}, {e2, 0}, {key_at(ids.exp[3]), 1}};
+  CHECK(f.alloc.prepare(decode).ok && f.mock.on_demand == (KeySet{e0, e1}));
+  const auto empty = f.alloc.active_weights();
+  CHECK(empty && !empty->resident.count(e0) && !empty->resident.count(e1));
+  const flyx_expert_move crossed{e0, e1};
+  CHECK(f.alloc.exchange_residents(&crossed, 1));
+  RuntimeStateSnapshot one;
+  f.alloc.fill_snapshot(&one);
+  CHECK(one.prev_decode_resident_keys == d.resident_keys && slot_at(one, at0, e1) && slot_at(one, at1, e0));
+  CHECK(one.active_weights && !one.active_weights->resident.count(e0) && one.active_weights->resident.count(e1) &&
+        one.active_weights->resident.at(e1) == dual);
+
+  // Fill the renamed vacancy with a streamed expert, then replace the first slot's resident as usual.
+  const flyx_expert_move moves[] = {{e0, e2}, {e1, e0}};
+  CHECK(f.alloc.exchange_residents(moves, 2));
+  RuntimeStateSnapshot after;
+  f.alloc.fill_snapshot(&after);
+  CHECK(after.prev_decode_resident_keys.count(e0) && after.prev_decode_resident_keys.count(e2) &&
+        !after.prev_decode_resident_keys.count(e1) && slot_at(after, at0, e0) && slot_at(after, at1, e2));
+  CHECK(after.active_weights && after.active_weights->resident.count(e0) && after.active_weights->resident.count(e2) &&
+        !after.active_weights->resident.count(e1) && after.active_weights->resident.at(e0) == dual &&
+        after.active_weights->resident.at(e2) == dual);
+  CHECK(f.alloc.prepare(decode).already_active);
+}
+
 // PlanAllocator::cache_ uses LRU eviction (retaining hot entries past 64 inserts and protecting active entries)
 // rather than cliff-clearing the entire cache at capacity.
 void test_compile_cache_lru_eviction() {
@@ -2177,6 +2348,7 @@ int main() {
   test_same_count_different_keys();
   test_fast_path_and_compile_key();
   test_pos_invariance();
+  test_shared_bind_promotions();
   test_projection_budget_recheck();
   test_single_snapshot_producer();
   test_prefill_facts_snapshot();
@@ -2195,6 +2367,7 @@ int main() {
   test_live_host_tier_feedback_prevents_tier_mismatch();
   test_live_host_tier_reconciles_single_copy();
   test_device_budget_bytes_forwarded_to_backend();
+  test_prefill_weights_stay_across_widths();
   test_pool_padding_obeys_live_budget();
   test_decode_pool_room_counts_against_padding();
   test_decode_pool_room_published_to_backend();
@@ -2203,6 +2376,7 @@ int main() {
   test_multi_session_batched_decode_fast_path();
   test_exchange_residents();
   test_exchange_residents_transposition();
+  test_vacant_expert_slots();
   test_compile_cache_lru_eviction();
   test_typed_oom_classification_and_tier_reconcile();
   test_decode_ring_span();

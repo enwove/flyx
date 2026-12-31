@@ -5,7 +5,8 @@
 // of its experts on the device: in replies, continued and edited conversations, sessions taking turns round by round,
 // rounds of several sessions at once, rewinds, checkpoints, lookup rounds (wide ones too) and MTP rounds, with and
 // without graphs and fused layers, and with residents whose only copy is the device's.  The backend's counters say that
-// the rounds did replace experts (or, where a case turns the cache off, that none did).  A server's requests
+// the rounds did replace experts (or, where a case turns the cache off, that none did).
+// Latent experts also run with timely and late CPU answers for cache misses. A server's requests
 // (the scheduler's sessions) publish about as many layouts as with every expert on the device.  A plain reply's
 // rounds run from their graph, and so do an MTP reply's with the cache live.
 //   expert_cache_test <qwen4exp dir> <gguf assets dir> <nemochonk dir> [<one model's name> [<its one case's options>]]
@@ -22,6 +23,7 @@
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/exec/scheduler.h"
+#include "core/interfaces/options.h"
 #include "core/session/session.h"
 #include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
@@ -43,9 +45,11 @@ struct Model {
   int experts;  // the most of a layer's experts its decode layout keeps on the device
   bool mtp;     // it has an MTP layer
   std::string sidecar;  // the file of its MTP layer (none: the model's own)
-  bool cpu = true;      // expert_hybrid=1 loads (squared-ReLU experts have no CPU path)
   bool shares_rounds = false;  // its rounds of several sequences run their rows together (one launch, BatchRounds)
-  bool loop_bits = true;  // the per-group loop (moe_tables=0) gives the table kernels' bits
+  bool loop_bits = true;  // its rounds through the per-group loop (moe_tables=0) give the table kernels' bits
+  // Its MoE blocks run on latent rows. With expert_path=hybrid the CPU takes a share of the cache's misses
+  // (expert_cache_cpu_share) alongside the cache's copies and the block's projections.
+  bool latent = false;
   // Its rounds route their latent experts from the side rows ahead of the mixer (a router of more than 256 experts):
   // it runs only the cases whose rounds do, each checking in the backend's verbose report as the model closes that
   // they did.
@@ -56,17 +60,45 @@ struct Model {
 // (its verbose report as the model closes; -1 where it does not say).
 long routed_ahead(const std::string& log) { return test::reported_before(log, " latent MoE blocks routed ahead"); }
 
-// The process's stderr from construction to check_ran: the verbose report of the engines closed by then.  `part`
-// names its file, one for each that may be open at once.
-struct AheadLog {
-  AheadLog(const Model& m, const char* part)
-      : log(std::filesystem::temp_directory_path() / ("expert_cache_test_ahead_" + m.name + "_" + part + ".log")) {}
-  void check_ran(const std::string& what) {
-    const long n = routed_ahead(log.finish());
-    check(n > 0, what + ": its rounds routed their latent experts ahead of the mixer (" + std::to_string(n) +
-                     " blocks)");
+// What the backend's verbose report must say of a case's rounds, from construction to check_ran, the engines closed
+// by then.  `part` names its file, one for each that may be open at once.  A case with no checks captures nothing.
+struct RoundsLog {
+  RoundsLog(const Model& m, const std::string& backend_options, const char* part) : ahead(m.routes_ahead) {
+    const auto path = interfaces::backend_opt_get(backend_options, "expert_path");
+    const auto share = interfaces::backend_opt_get(backend_options, "expert_cache_cpu_share");
+    split = m.latent && path == "hybrid" && share != "0";
+    late = interfaces::backend_opt_get(backend_options, "expert_hybrid_wait_us") == "0";
+    all_misses = split && share == "1000";
+    gpu_only = m.latent && (path == "mapped" || path == "exact" || (path == "hybrid" && share == "0"));
+    if (reported())
+      log = std::make_unique<StderrCapture>(std::filesystem::temp_directory_path() /
+                                            ("expert_cache_test_rounds_" + m.name + "_" + part + ".log"));
   }
-  StderrCapture log;
+  bool reported() const { return ahead || split || gpu_only; }
+  void check_ran(const std::string& what) {
+    if (!reported()) return;
+    const std::string said = log->finish();
+    if (gpu_only)
+      check(said.find("experts taken by the CPU") == std::string::npos &&
+                said.find("automatic CPU split of cache misses") == std::string::npos,
+            what + ": GPU-only override");
+    if (ahead) {
+      const long n = routed_ahead(said);
+      check(n > 0, what + ": its rounds routed their latent experts ahead of the mixer (" + std::to_string(n) +
+                       " blocks)");
+    }
+    if (split) {
+      const long cpu = test::reported_before(said, " experts taken by the CPU");
+      const long missed = test::reported_before(said, " of them late or refused");
+      const long copied = test::reported_before(said, " experts copied");
+      // With the full share, every miss can fit the mailbox. A busy mailbox can still leave copies to the GPU.
+      check(cpu > 0 && copied >= (all_misses ? 0 : 1) && missed >= (late ? 1 : 0) && missed <= cpu,
+            what + ": the CPU took " + std::to_string(cpu) + " missing experts (" + std::to_string(missed) +
+                " late or refused), the link " + std::to_string(copied));
+    }
+  }
+  bool ahead, split, late, all_misses, gpu_only;
+  std::unique_ptr<StderrCapture> log;
 };
 
 EngineOptions options(const std::string& extra, int experts, const std::string& drafter = "none") {
@@ -277,12 +309,12 @@ void turns(Engine& whole, Engine& cached, int drafts, const std::string& what) {
 // beside a third's round alone, launched in either order before any is read.  Every token, entry and row of logits is
 // the one of every expert on the device.  Returns the rounds the backend ran with their rows together (its verbose
 // report as the model closes).
-long batched(const Model& m, Engine& whole, const std::string& what) {
+long batched(const Model& m, Engine& whole, const std::string& extra, const std::string& what) {
   const std::filesystem::path log_file =
       std::filesystem::temp_directory_path() / ("expert_cache_test_batched_" + m.name + ".log");
   StderrCapture log(log_file);
   {
-    EngineOptions o = options("", m.experts);
+    EngineOptions o = options(extra, m.experts);
     o.verbose = 1;
     auto e = load(m, o, what);
     auto open = [](Engine& on) {
@@ -413,13 +445,12 @@ void served(const Model& m, const std::string& what) {
 // holds their graph and no other; no gathers, whose flags would have the rounds counted again.  And the MTP layer's
 // rounds (mtp), with the cache live on the target's layers (the MTP layer's experts are part of the drafter's weights,
 // whose draft steps replace none).
-void graphed(const Model& m, const std::string& what, bool mtp = false) {
-  std::unique_ptr<AheadLog> ahead;
-  if (m.routes_ahead) ahead = std::make_unique<AheadLog>(m, "graphed");
-  EngineOptions o = options("expert_gather=0", m.experts, mtp ? "mtp" : "none");
+void graphed(const Model& m, const std::string& what, const std::string& extra, bool mtp = false) {
+  RoundsLog log(m, extra, "graphed");
+  EngineOptions o = options("expert_gather=0" + (extra.empty() ? "" : "," + extra), m.experts, mtp ? "mtp" : "none");
   o.lookup = false;
   o.lookup_given = true;
-  o.verbose = m.routes_ahead ? 1 : o.verbose;
+  o.verbose = log.reported() ? 1 : o.verbose;
   if (mtp && !m.sidecar.empty()) o.drafter_files = {m.sidecar};
   auto engine = load(m, o, what);
   Engine& e = *engine;
@@ -445,7 +476,7 @@ void graphed(const Model& m, const std::string& what, bool mtp = false) {
   }
   s.reset();
   engine.reset();
-  if (ahead) ahead->check_ran(what + ", a reply's rounds from their graph");
+  log.check_ran(what + ", a reply's rounds from their graph");
 }
 
 // Wide lookup rounds (wide=1: up to FLYX_MAX_WIDE_ROWS rows, which may route to more experts than a layer has slots):
@@ -489,11 +520,24 @@ void model_cases(const Model& m, const char* only) {
                                    // Rounds that read each expert at an address of its own: no layer has a cache.
                                    {"moe_tables=0", Case::kNone},
                                    // The copies in line, before the experts.
-                                   {"expert_overlap=0", Case::kCache},
-                                   // The CPU computes the cold experts it has kernels for; the others are cached.
-                                   {"expert_hybrid=1", Case::kEither}};
+                                   {"expert_overlap=0", Case::kCache}};
   if (only) cases = {{only, Case::kEither}};
   else if (m.routes_ahead) cases.erase(cases.begin() + 5, cases.end());  // plain, graphs=0, fusion=0 and pdl
+  if (!only && m.latent) {
+    cases.push_back({"expert_path=mapped", Case::kCache});
+    cases.push_back({"expert_path=hybrid,expert_cache_cpu_share=0", Case::kCache});
+    // The CPU computes part of each layer's missing experts, or every one it may; answers no round waits for, which
+    // the GPU computes itself (and the next visit leaves the CPU nothing where the last is still unanswered).
+    for (const Case& c : {Case{"expert_path=hybrid", Case::kCache},
+                          Case{"expert_path=hybrid,graphs=0", Case::kCache},
+                          Case{"expert_path=hybrid,fusion=0", Case::kCache, true},
+                          Case{"expert_path=hybrid,expert_cache_cpu_share=1000", Case::kCache},
+                          Case{"expert_path=hybrid,expert_hybrid_wait_us=0", Case::kCache}})
+      cases.push_back(c);
+  } else if (!only) {
+    // The CPU computes the cold experts it has kernels for; the others are cached.
+    cases.push_back({"expert_path=hybrid", Case::kEither});
+  }
   auto whole = load(m, options("", -1), m.name);
   const auto want = conversations(*whole);
   const auto ws = stats_of(*whole);
@@ -501,42 +545,48 @@ void model_cases(const Model& m, const char* only) {
         m.name + ": no cache, nor a wait for its order, where the device holds every expert (" + counted(ws) + ")");
   if (!only && !m.routes_ahead) {
     const std::string what = m.name + ", " + std::to_string(m.experts) + " experts a layer, rounds at once";
-    const long together = batched(m, *whole, what);
+    const long together = batched(m, *whole, "", what);
     check(together > 0 || !m.shares_rounds,
           what + ": " + std::to_string(together) + " of them with their rows together");
+    if (m.latent) {
+      // Shared rounds leave the CPU none of their misses, the same sessions' rounds alone some.
+      const std::string split = what + ", expert_path=hybrid";
+      check(batched(m, *whole, "expert_path=hybrid", split) > 0 || !m.shares_rounds,
+            split + ": rounds with their rows together");
+    }
     served(m, m.name + ", " + std::to_string(m.experts) + " experts a layer, a server's requests");
     wide_rounds(m, *whole, m.name + ", " + std::to_string(m.experts) + " experts a layer, wide rounds");
   }
   for (const Case& c : cases) {
-    if ((c.options == "expert_hybrid=1" && !m.cpu) || (c.options == "moe_tables=0" && !m.loop_bits)) continue;
+    if (c.options == "moe_tables=0" && !m.loop_bits) continue;
     const std::string what =
         m.name + ", " + std::to_string(m.experts) + " experts a layer" + (c.options.empty() ? "" : ", " + c.options);
-    std::unique_ptr<AheadLog> ahead;
-    if (m.routes_ahead) ahead = std::make_unique<AheadLog>(m, "case");
+    RoundsLog log(m, c.options, "case");
     EngineOptions o = options(c.options, m.experts);
-    o.verbose = m.routes_ahead ? 1 : o.verbose;
+    o.verbose = log.reported() ? 1 : o.verbose;
     auto e = load(m, o, what);
     const auto got = conversations(*e);
     const auto s = stats_of(*e);
     check(same_replies(got, want), what + ": the replies of every expert on the device");
     if (c.options.empty()) {
       check(same_replies(conversations(*e), want), what + ": and again, from the experts the first ones left there");
-      graphed(m, what);
+      graphed(m, what, "");
     }
     if (c.layers == Case::kCache)
-      check(s.layers > 0 && s.fills > 0 && s.hits > 0 && s.route_reads > 0,
-            what + ": rounds replaced experts (" + counted(s) + ")");
+      check(s.layers > 0 && (s.fills > 0 || (log.all_misses && s.mapped > 0)) && s.hits > 0 && s.route_reads > 0,
+            what + ": rounds served cache misses (" + counted(s) + ")");
     else if (c.layers == Case::kNone)
       check(s.layers == 0 && s.fills == 0 && s.route_reads == 0,
             what + ": no round replaced an expert (" + counted(s) + ")");
     if (only) std::printf("%s: %s\n", what.c_str(), counted(s).c_str());
     // (turns' prompt passes run under a decode layout: the GPU must reach every expert from there.)
-    if (c.options.find("expert_hybrid") != std::string::npos) continue;
+    if (!m.latent && interfaces::backend_opt_get(c.options, "expert_path") == "hybrid") continue;
     std::unique_ptr<Engine> same;
     if (c.own) same = load(m, options(c.options, -1), what);
     turns(same ? *same : *whole, *e, 0, what);
     e.reset();
-    if (ahead) ahead->check_ran(what);
+    log.check_ran(what);
+    if (c.options == "expert_path=hybrid") graphed(m, what, c.options);
   }
   if (!only && !m.routes_ahead) {
     // A load whose plan leaves each layer's residents no host copy: a round that replaces one puts its bytes in the
@@ -560,28 +610,39 @@ void model_cases(const Model& m, const char* only) {
     check(s.layers > 0 && s.fills > 0, what + ": rounds replaced experts (" + counted(s) + ")");
     turns(*whole, *e, 0, what);
   }
-  // Drafted rounds: lookup's and the MTP layer's (whose experts are a layer of their own).
-  for (const bool mtp : {false, true}) {
+  // Drafted rounds, of several rows: lookup's and the MTP layer's (whose experts are a layer of their own); a latent
+  // model's also with part of the misses the CPU's, all it may take, and its answers late.
+  struct Drafted {
+    bool mtp;
+    std::string options;
+  };
+  std::vector<Drafted> drafted = {{false, ""}, {true, ""}};
+  if (m.latent)
+    for (const char* split : {"expert_path=hybrid", "expert_path=hybrid,expert_cache_cpu_share=1000",
+                              "expert_path=hybrid,expert_hybrid_wait_us=0"})
+      drafted.push_back({true, split});
+  for (const auto& [mtp, extra] : drafted) {
     if (only || (mtp && !m.mtp) || (!mtp && m.routes_ahead)) continue;
     const std::string what = m.name + ", " + std::to_string(m.experts) + " experts a layer, " +
-                             (mtp ? "the MTP layer's rounds" : "prompt lookup's rounds");
-    std::unique_ptr<AheadLog> ahead;
-    if (m.routes_ahead) ahead = std::make_unique<AheadLog>(m, "drafted");
-    EngineOptions o = options("", m.experts, mtp ? "mtp" : "none"), full = options("", -1, mtp ? "mtp" : "none");
+                             (mtp ? "the MTP layer's rounds" : "prompt lookup's rounds") +
+                             (extra.empty() ? "" : ", " + extra);
+    RoundsLog log(m, extra, "drafted");
+    EngineOptions o = options(extra, m.experts, mtp ? "mtp" : "none"), full = options("", -1, mtp ? "mtp" : "none");
     o.lookup = o.lookup_given = full.lookup = full.lookup_given = true;
-    o.verbose = m.routes_ahead ? 1 : o.verbose;
+    o.verbose = log.reported() ? 1 : o.verbose;
     if (mtp && !m.sidecar.empty()) o.drafter_files = full.drafter_files = {m.sidecar};
     auto e = load(m, o, what);
     check(same_replies(conversations(*e), want), what + ": plain decoding's replies");
-    if (mtp) graphed(m, what, /*mtp=*/true);
     const auto s = stats_of(*e);
-    check(s.layers > 0 && s.fills > 0, what + ": rounds replaced experts (" + counted(s) + ")");
+    check(s.layers > 0 && (s.fills > 0 || (log.all_misses && s.mapped > 0)),
+          what + ": rounds served cache misses (" + counted(s) + ")");
     if (mtp) {
       auto all = load(m, full, what);
       turns(*all, *e, 3, what);
     }
     e.reset();
-    if (ahead) ahead->check_ran(what);
+    log.check_ran(what);
+    if (mtp) graphed(m, what, extra, /*mtp=*/true);
   }
 }
 
@@ -598,20 +659,20 @@ int main(int argc, char** argv) {
   try {
     const std::vector<Model> models = {
         {qwen + "/qwen4_35b_q8.gguf", "qwen4_35b_q8", 24, true, {}},  // 256 experts, 8 a token, blocks of 8 bits
-        {qwen + "/qwen4exp_nvfp4.gguf", "qwen4exp_nvfp4", 8, false, {}, true, false, false},  // 64, 4 a token, mma
-        {gguf + "/tiny_gemma4_moe_nvfp4.gguf", "tiny_gemma4_moe_nvfp4", 3, false, {}, true, true},
-        {gguf + "/tiny_gpt_oss.gguf", "tiny_gpt_oss", 3, false, {}, true, true},
+        {qwen + "/qwen4exp_nvfp4.gguf", "qwen4exp_nvfp4", 8, false, {}, false, false},  // 64, 4 a token, mma
+        {gguf + "/tiny_gemma4_moe_nvfp4.gguf", "tiny_gemma4_moe_nvfp4", 3, false, {}, true},
+        {gguf + "/tiny_gpt_oss.gguf", "tiny_gpt_oss", 3, false, {}, true},
         // Experts held as rows of bf16 that the CPU leaves to the GPU: GELU ones, and biased ones.
-        {gguf + "/tiny_gemma4_moe_f32.gguf", "tiny_gemma4_moe_f32", 3, false, {}, true, true, false},
-        {gguf + "/tiny_gpt_oss_f32.gguf", "tiny_gpt_oss_f32", 3, false, {}, true, true, false},
+        {gguf + "/tiny_gemma4_moe_f32.gguf", "tiny_gemma4_moe_f32", 3, false, {}, true, false},
+        {gguf + "/tiny_gpt_oss_f32.gguf", "tiny_gpt_oss_f32", 3, false, {}, true, false},
         // Squared-ReLU experts on latent rows, in MXFP4.
         {nemo + "/nemochonk-nano-MXFP4.gguf", "nemochonk_nano", 6, true, nemo + "/mtp-nemochonk-nano-MXFP4.gguf",
-         false, false, true},
+         false, true, true},
         {nemo + "/nemochonk-flash-MXFP4.gguf", "nemochonk_flash", 8, true, nemo + "/mtp-nemochonk-flash-MXFP4.gguf",
-         false, false, true},
+         false, true, true},
         // A router of 512 experts, as the real models': its rounds route ahead of the mixer.
         {nemo + "/nemochonk-wide-MXFP4.gguf", "nemochonk_wide", 6, true, nemo + "/mtp-nemochonk-wide-MXFP4.gguf",
-         false, false, true, true},
+         false, true, true, true},
     };
     for (const Model& m : models)
       if (argc < 5 || m.name == argv[4]) model_cases(m, argc > 5 ? argv[5] : nullptr);

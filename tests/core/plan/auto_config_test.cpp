@@ -222,40 +222,77 @@ void test_prompt_e4m3() {
   const auto kD = AutoLevel::kDefault, kA = AutoLevel::kAggressive;
   const std::vector<PrecisionRecord> records = {
       {kModel, kFp8, 0.014, 0.008, kFull, kFull, "code"},
-      {kModel, kFp8, 0.032, 0.008, kFull, 0, "code", true},
+      {kModel, kFp8, 0.032, 0.008, kFull, 0, "code", PromptInputs::kE4m3},
       {kModel, kFp8, 0.002, 0.002, kFull, kFull, "prose"},
-      {kModel, kFp8, 0.006, 0.002, kFull, 0, "prose", true}};
-  const PrecisionVerdict a = prompt_e4m3_precision(kA, kModel, kFp8, kFp8, 1024, records);
-  check(a.allowed && a.why.find("0.0180 more than FP8 K/V on code") != std::string::npos,
+      {kModel, kFp8, 0.006, 0.002, kFull, 0, "prose", PromptInputs::kE4m3}};
+  const PromptPrecision a = prompt_precision(kA, kModel, kFp8, kFp8, 1024, {}, records);
+  check(a.e4m3 && a.why.find("0.0180 more than FP8 K/V on code") != std::string::npos,
         "aggressive: 0.018 over FP8 read with the backend's rounding, the larger text's");
-  check(!prompt_e4m3_precision(kD, kModel, kFp8, kFp8, 1024, records).allowed, "default: not verified");
-  check(!prompt_e4m3_precision(kA, kModel, kNvfp4, kFp8, 1024, records).allowed, "over other K/V: not measured");
+  check(!prompt_precision(kD, kModel, kFp8, kFp8, 1024, {}, records).e4m3, "default: not verified");
+  check(!prompt_precision(kA, kModel, kNvfp4, kFp8, 1024, {}, records).e4m3, "over other K/V: not measured");
   check(!kv_precision(kA, kModel, kNvfp4, kFp8, 1024, records).allowed &&
             kv_precision(kA, kModel, kFp8, kFp8, 1024, records).why.find("e4m3") == std::string::npos,
         "a K/V setup's own verdict reads no record of e4m3 prompts");
   const std::vector<PrecisionRecord> worse = {{kModel, kFp8, 0.002, 0.002, kFull, kFull, "code"},
-                                              {kModel, kFp8, 0.035, 0.002, kFull, 0, "code", true}};
-  check(!prompt_e4m3_precision(kA, kModel, kFp8, kFp8, 1024, worse).allowed, "aggressive's is under 0.03");
-  check(prompt_e4m3_precision(kD, kQwen38, kFp8, kFp8, 262144).allowed,
+                                              {kModel, kFp8, 0.035, 0.002, kFull, 0, "code", PromptInputs::kE4m3}};
+  check(!prompt_precision(kA, kModel, kFp8, kFp8, 1024, {}, worse).e4m3, "aggressive's is under 0.03");
+  check(prompt_precision(kD, kQwen38, kFp8, kFp8, 262144).e4m3,
         "Qwen3.8-27B's records: e4m3 prompts over FP8 K/V, verified at its whole context");
-  const PrecisionVerdict qwen = prompt_e4m3_precision(kD, kQwen38, kNvfp4, kFp8, 262144);
-  check(qwen.allowed && qwen.why.find("0.0025 more than FP8 K/V on prose") != std::string::npos,
+  const PromptPrecision qwen = prompt_precision(kD, kQwen38, kNvfp4, kFp8, 262144);
+  check(qwen.e4m3 && qwen.why.find("0.0025 more than FP8 K/V on prose") != std::string::npos,
         "and over NVFP4 K/V, their loss counted from FP8's");
-  check(prompt_e4m3_precision(kA, kQwen38, kCopy, kFp8, 262144).allowed &&
-            !prompt_e4m3_precision(kD, kQwen38, kCopy, kFp8, 262144).allowed,
+  check(prompt_precision(kA, kQwen38, kCopy, kFp8, 262144).e4m3 &&
+            !prompt_precision(kD, kQwen38, kCopy, kFp8, 262144).e4m3,
         "and through the 2-bit copy, whose recall and tasks were not run with them: aggressive only");
-  const PrecisionVerdict inkling = prompt_e4m3_precision(kA, kInkling2Mini, kFp8, kFp8, 262144);
-  check(inkling.allowed && inkling.why.find("0.0003 less than FP8 K/V on prose") != std::string::npos &&
-            !prompt_e4m3_precision(kD, kInkling2Mini, kFp8, kFp8, 262144).allowed,
+  const PromptPrecision inkling = prompt_precision(kA, kInkling2Mini, kFp8, kFp8, 262144);
+  check(inkling.e4m3 && inkling.why.find("0.0003 less than FP8 K/V on prose") != std::string::npos &&
+            !prompt_precision(kD, kInkling2Mini, kFp8, kFp8, 262144).e4m3,
         "Inkling-2-Mini's records: e4m3 prompts over FP8 K/V, closer to exact than FP8 alone, aggressive only");
-  const PrecisionVerdict muse = prompt_e4m3_precision(kA, kMuse, kNvfp4, kNvfp4, 262144);
-  check(muse.allowed && muse.why.find("0.0007 more than NVFP4 K/V on prose") != std::string::npos,
+  const PromptPrecision muse = prompt_precision(kA, kMuse, kNvfp4, kNvfp4, 262144);
+  check(muse.e4m3 && muse.why.find("0.0007 more than NVFP4 K/V on prose") != std::string::npos,
         "Muse-Glimmer-1.5-30B's records: e4m3 prompts over its own NVFP4 K/V");
   const KvSetup own{KvFormat::binary16, false};
-  const PrecisionVerdict nano = prompt_e4m3_precision(kA, kNano, own, own, 262144);
-  check(nano.allowed && nano.why.find("KL 0.0022 on code") != std::string::npos &&
-            !prompt_e4m3_precision(kD, kNano, own, own, 262144).allowed,
+  const auto nano = prompt_precision(kA, kNano, own, own, 262144, {std::nullopt, false});
+  check(nano.e4m3 && !nano.mxfp8 && nano.why.find("KL 0.0022 on code") != std::string::npos &&
+            !prompt_precision(kD, kNano, own, own, 262144).e4m3,
         "Mistral 5 Nano's records: its index scores in e4m3 over its own binary16 K/V, aggressive only");
+}
+
+// ... and the routed experts' inputs in MXFP8 beside them: by the records of the two together alone.
+void test_prompt_mxfp8() {
+  const auto kD = AutoLevel::kDefault, kA = AutoLevel::kAggressive;
+  const std::vector<PrecisionRecord> records = {
+      {kModel, kFp8, 0.014, 0.008, kFull, kFull, "code"},
+      {kModel, kFp8, 0.020, 0.008, kFull, 0, "code", PromptInputs::kE4m3},
+      {kModel, kFp8, 0.026, 0.008, kFull, 0, "code", PromptInputs::kE4m3Mxfp8}};
+  const auto a = prompt_precision(kA, kModel, kFp8, kFp8, 1024, {}, records);
+  check(a.e4m3 && a.mxfp8 && a.why.find("0.0120 more than FP8 K/V on code") != std::string::npos,
+        "aggressive: the joint rounding's loss over FP8 read with the backend's rounding");
+  check(!prompt_precision(kD, kModel, kFp8, kFp8, 1024, {}, records).mxfp8, "default: not verified");
+  const auto attention = prompt_precision(kA, kModel, kFp8, kFp8, 1024, {}, std::span(records).first(2));
+  check(attention.e4m3 && !attention.mxfp8 && attention.why.find("0.0060 more") != std::string::npos,
+        "e4m3 attention's records say nothing of MXFP8 experts");
+  const auto joint_only = std::span(records).last(1);
+  const auto unmeasured = prompt_precision(kA, kModel, kFp8, kFp8, 1024, {}, joint_only);
+  check(!unmeasured.e4m3 && !unmeasured.mxfp8 && unmeasured.why.empty(),
+        "a joint record alone allows neither automatic rounding");
+  const auto forced = prompt_precision(kA, kModel, kFp8, kFp8, 1024, {true, std::nullopt}, joint_only);
+  check(forced.e4m3 && forced.mxfp8 && forced.why.find("KL 0.0260") != std::string::npos,
+        "named e4m3 lets the joint record decide MXFP8");
+
+  const KvSetup own{KvFormat::binary16, false};
+  const auto nano = prompt_precision(kA, kNano, own, own, kFull);
+  check(nano.e4m3 && nano.mxfp8 && nano.why.find("KL 0.0023 on code") != std::string::npos &&
+            !prompt_precision(kD, kNano, own, own, kFull).mxfp8,
+        "Mistral 5 Nano's records: MXFP8 experts over its own binary16 K/V, aggressive only");
+  const auto nano_fp8 = prompt_precision(kA, kNano, kFp8, own, kFull);
+  check(nano_fp8.e4m3 && nano_fp8.mxfp8 && nano_fp8.why.find("KL 0.0030 on code") != std::string::npos &&
+            !prompt_precision(kD, kNano, kFp8, own, kFull).mxfp8,
+        "and over FP8 K/V");
+  const auto off = prompt_precision(kA, kNano, kFp8, own, kFull, {false, std::nullopt});
+  check(!off.e4m3 && !off.mxfp8 && off.why.empty(), "disabling e4m3 also disables automatic MXFP8");
+  const auto experts = prompt_precision(kA, kNano, kFp8, own, kFull, {false, true});
+  check(!experts.e4m3 && experts.mxfp8 && experts.why.empty(), "explicit MXFP8 alone wins without a joint KL claim");
 }
 
 void test_setups() {
@@ -290,6 +327,14 @@ void test_setups() {
   f.kv = KvFormat::nvfp4;
   check(names(load_setups(f, kBoth)) == "NVFP4 K/V | FP8 K/V? | binary16 K/V?",
         "a model that starts from 4-bit K/V: the finer formats where it does not open");
+  f = facts(AutoLevel::kAggressive);
+  f.kv = KvFormat::binary16;
+  f.model = kNano;
+  f.copy_allowed = false;
+  check(names(load_setups(f)) == "binary16 K/V | FP8 K/V",
+        "Mistral 5 Nano, whose own K/V are binary16, aggressive: FP8, by its records");
+  f.level = AutoLevel::kDefault;
+  check(names(load_setups(f)) == "binary16 K/V", "and default: FP8 not verified");
   f = facts();
   f.draft_trees = true;
   f.kv_given = true;
@@ -338,6 +383,34 @@ LoadSetup walk(SetupSearch& search, const std::vector<std::pair<LoadSetup, Setup
     else if (search.undecided()) search.refuse(SetupSearch::Refusal::kLoad, "another setup is tried");
   }
   return {};
+}
+
+// FP8 K/V in place of a model's own binary16: cheaper prompts, taken where its rounds are no slower.
+void test_cheaper_prompts() {
+  const LoadSetup own{{KvFormat::binary16, false}}, fp8{kFp8};
+  const auto search = [](AutoLevel level, double loss) {
+    SetupFacts f = facts(level);
+    f.kv = KvFormat::binary16;
+    f.copy_allowed = false;
+    return SetupSearch(load_setups(f, std::vector<PrecisionRecord>{{kModel, kFp8, loss, 0, kFull, kFull, "code"}}), f.ctx);
+  };
+  const auto kA = AutoLevel::kAggressive;
+  const SetupQuote base = quote(kFull, 10, 12, false);
+  SetupSearch same = search(kA, 0.003);
+  check(walk(same, {{own, base}, {fp8, quote(kFull, 10, 12, false)}}) == fp8, "rounds as fast: FP8");
+  SetupSearch slower = search(kA, 0.003);
+  check(walk(slower, {{own, base}, {fp8, quote(kFull, 10, 12.1, false)}}) == own, "rounds slower: the model's own");
+  SetupSearch shorter = search(kA, 0.003);
+  check(walk(shorter, {{own, base}, {fp8, quote(kFull / 2, 9, 11, false)}}) == own, "a shorter context: the model's own");
+  SetupSearch lossy = search(kA, 0.02);
+  check(walk(lossy, {{own, base}, {fp8, quote(kFull, 10, 12, false)}}) == own, "a loss past 0.01: faster rounds alone");
+  SetupSearch by_default = search(AutoLevel::kDefault, 0.003);
+  check(walk(by_default, {{own, base}, {fp8, quote(kFull, 10, 12, false)}}) == own, "default: faster rounds alone");
+  SetupFacts qwen = facts(kA);
+  qwen.model = kQwen38;
+  const auto options = load_setups(qwen);
+  check(std::none_of(options.begin(), options.end(), [](const SetupOption& o) { return o.cheaper_prompts; }),
+        "a model whose own K/V are FP8: no setup is taken for its prompts");
 }
 
 void test_search() {
@@ -1202,7 +1275,9 @@ int main() {
   test_model_shape();
   test_levels();
   test_prompt_e4m3();
+  test_prompt_mxfp8();
   test_setups();
+  test_cheaper_prompts();
   test_search();
   test_block_drafters();
   test_unmeasured_beside_mtp_layer();

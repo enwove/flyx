@@ -38,9 +38,23 @@ size_t find_expert_layer_for_moe(const flyx_bmodel* m, const PagedWeightsState& 
 }
 }  // namespace
 
-flyx_cold_split split_for(const flyx_cold_split* cold_splits, uint32_t n_cold_splits, int physical_layer) {
-  if (cold_splits && uint32_t(physical_layer) < n_cold_splits) return cold_splits[physical_layer];
+flyx_cold_split split_for(const flyx_res_pass_plan* pass, int physical_layer) {
+  if (pass && pass->cold_splits && uint32_t(physical_layer) < pass->n_cold_splits)
+    return pass->cold_splits[physical_layer];
   return {};
+}
+
+WeightPublish::WeightPublish(flyx_bmodel* model, PagedWeightsState& state, const flyx_res_pass_plan* plan)
+    : m(model), rt(*model->paged), tbl(rt.objects()), lanes(rt.lanes()), st(state), pass(plan),
+      has_steps(!rt.lists().steps.empty()) {
+  if (!decode() || !pass || !pass->expert_fill) return;
+  const auto& table = rt.manifest_to_table();
+  if (pass->n_objects != table.size()) throw std::logic_error("expert fills do not match the published manifest");
+  demand.resize(tbl.size());
+  for (size_t i = 0; i < table.size(); ++i) {
+    const int tid = table[i];
+    if (tid >= 0 && pass->expert_fill[i] == FLYX_EXPERT_ON_DEMAND) demand[size_t(tid)] = &pass->expert_fill[i];
+  }
 }
 
 // Binds a plan whose publish left every weight in its decode slot (PagedRuntime::weights_stayed): each block reads it
@@ -57,6 +71,7 @@ static void bind_stayed_weights(flyx_bmodel* m, PagedWeightsState& st) {
   }
   m->paged_any_cpu_dense_decode = false;
   m->paged_any_cpu_decode = false;
+  m->paged_cache_split_decode = false;
   if (st.from_test) return;
   m->pinned_weight_bytes.store(rt.objects().weight_pinned_host_bytes(), std::memory_order_relaxed);
   m->paged_any_pageable_decode = false;
@@ -217,7 +232,10 @@ class CacheRebind {
     if (bound_) return;
     retire_expert_cache(st_);
     for (Block& b : m_->blocks)
-      if (auto* moe = std::get_if<MoeBlock>(&b)) moe->paged_cache = nullptr;
+      if (auto* moe = std::get_if<MoeBlock>(&b)) {
+        moe->paged_cache = nullptr;
+        moe->paged_cache_handed = nullptr;
+      }
   }
   CacheRebind(const CacheRebind&) = delete;
   CacheRebind& operator=(const CacheRebind&) = delete;
@@ -307,6 +325,7 @@ void publish_facts(WeightPublish& pub, const ColdExperts& cold) {
   flyx_bmodel* const m = pub.m;
   PagedWeightsState& st = pub.st;
   m->paged_any_cpu_decode = pub.decode() && cold.any_cpu;
+  m->paged_cache_split_decode = pub.decode() && cold.cache_split;
   if (st.from_test) return;
   m->pinned_weight_bytes.store(pub.tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   m->paged_any_pageable_decode = pub.decode() && cold.any_pageable;
@@ -371,7 +390,7 @@ void report_population(WeightPublish& pub, const ResidentWeights& residents, con
 
 }  // namespace
 
-void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint32_t n_cold_splits) {
+void bind_paged_weights(flyx_bmodel* m, const flyx_res_pass_plan* pass) {
   if (!m || !m->paged || !m->paged->has_plan()) return;
   PagedRuntime& rt = *m->paged;
   // Phase 3 (early load VA reservation + VMM cost probe) populates ObjectTable fixed VAs only: defer
@@ -389,7 +408,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     return;
   }
 
-  WeightPublish pub(m, st, cold_splits, n_cold_splits);
+  WeightPublish pub(m, st, pass);
   find_pulled(pub);
   forget_lost_residents(pub);
   // The checks and the moves between host tiers come before any resident object or baseline pointer changes, so a
@@ -405,6 +424,9 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   st.hybrid_planes_pending = false;
   CacheRebind cache(m, st);
   const ColdExperts cold = bind_expert_weights(pub, residents);
+  if (m->verbose && st.expert_cache.deferred_bytes)
+    std::fprintf(stderr, "flyx-cuda: decode expert cache deferred %.1f MiB until routed\n",
+                 double(st.expert_cache.deferred_bytes) / double(1 << 20));
 
   const HighZone zone = fill_high_zone(pub);
   cache.upload(pub);
@@ -531,7 +553,7 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
   for (const auto& el : st.expert_layers) {
     if (phase == 1u && !el.moe_blocks.empty()) {
       const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
-      const auto next = split_for(plan->cold_splits, plan->n_cold_splits, el.physical_layer);
+      const auto next = split_for(plan, el.physical_layer);
       if (std::memcmp(&moe.paged_split, &next, sizeof(next))) return true;
     }
     const int n_groups = int(el.groups.size());
@@ -667,6 +689,7 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   m->paged_any_pageable_decode = false;
   m->paged_pass_unread = false;
   m->paged_any_cpu_decode = false;
+  m->paged_cache_split_decode = false;
   m->paged_streamed_dense_decode = false;
   m->paged_any_cpu_dense_decode = false;
   for (auto& obj : m->paged_weights->dense_objs) {
