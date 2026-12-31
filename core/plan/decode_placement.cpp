@@ -58,9 +58,6 @@ bool routed_expert(const ResourceObject& o) {
   return o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer;
 }
 
-// The bytes an object takes in the pool.
-uint64_t slot(uint64_t bytes) { return (bytes + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1); }
-
 // Sorts the group by its experts' shares and bonuses.  The order is unique (ids differ), whatever it was before.
 // NaN keys sort deterministically after all non-NaN keys by id so std::sort always sees a strict weak ordering.
 void sort_experts(Group& g) {
@@ -114,7 +111,7 @@ bool order_experts(Group& g, std::span<const double> share, std::span<const doub
   g.packed.assign(1, 0);
   g.routes_per_row = 0.0;
   for (const Expert& e : g.experts) {
-    g.packed.push_back(g.packed.back() + slot(e.bytes));
+    g.packed.push_back(g.packed.back() + align_pool_slot(e.bytes));
     g.routes_per_row += double(g.top_k) * e.share;
   }
   return true;
@@ -294,13 +291,13 @@ void fill(const PlacementIndex& index, int without, Fill& f) {
     if (s.item >= 0) {
       if (f.weight_held[size_t(s.item)] || s.item == without) continue;
       const uint64_t bytes = index.weights[size_t(s.item)].bytes;
-      if (slot(bytes) > f.left) {
+      if (align_pool_slot(bytes) > f.left) {
         f.skipped = true;
         continue;
       }
       f.weight_held[size_t(s.item)] = 1;
       f.taken.push_back(s.item);
-      f.left -= slot(bytes);
+      f.left -= align_pool_slot(bytes);
       f.saved_ms += s.density * double(bytes);
       continue;
     }
@@ -436,8 +433,8 @@ DecodePlacement place_decode_weights(PlacementIndex& index, const DecodeStep& st
     const Weight& w = index.weights[i];
     reads.push_back(step.read_bytes[size_t(w.id)]);
     if (reads[i] > 0.0 && pageable(w.id)) {
-      if (slot(w.bytes) > held.left) return out;
-      held.left -= slot(w.bytes);
+      if (align_pool_slot(w.bytes) > held.left) return out;
+      held.left -= align_pool_slot(w.bytes);
       held.weight_held[i] = 1;
     }
   }

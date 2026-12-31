@@ -28,11 +28,16 @@ interfaces::ManifestRequest decode_request(const PlanRequest& req, int width, in
 
 // The walk's held granule for this state (the solver's ResidencySolverInput::held_granule_bytes too).
 uint64_t held_granule_of(const RuntimeStateSnapshot& st);
-inline uint64_t align_pool_slot(uint64_t v) { return (v + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1); }
 
 PassWalkContract walk_contract_of(const RuntimeStateSnapshot& st, int phase, uint64_t carried_prefill_bytes = 0);
 WalkOptions state_walk_options(const RuntimeStateSnapshot& st, int phase, uint64_t carried_prefill_bytes = 0);
 void stamp_walk_contract(UnifiedPlan* out, const WalkOptions& wopt, uint64_t carried_prefill_bytes);
+// A plan's decisions as every bind of it reads them, and so every quote: its manifest's ids when it carries one, else
+// its layout hash over `shape` (the pass asked for), a manual plan's rules or its key sets; a manual plan's rules also
+// with a manifest, where they leave its residents' moves_off open to completion by key (walk_projection.h).  Manual is
+// the plan's explicit origin (manual_origin, set only by the hand-plan entry), never inferred from its hand_plan
+// content: an automatic winner's exported hand_plan is a serialization, and an all-default manual plan is still manual.
+WalkSource bind_source_of(const UnifiedPlan& p, const HandPlanShape& shape, uint32_t active_classes_mask);
 // Where the host copies of this state's weights are.  Refers to `st`.
 HostTierFacts host_tier_facts_of(const RuntimeStateSnapshot& st);
 

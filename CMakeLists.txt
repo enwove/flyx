@@ -291,7 +291,10 @@ add_library(flyx_core STATIC
   core/exec/execution_loop.cpp
   core/exec/budget.cpp
   core/exec/plans.cpp
+  core/exec/bound_weights.cpp
   core/exec/plan_allocator.cpp
+  core/exec/plan_compile.cpp
+  core/exec/plan_publish.cpp
   core/exec/hardware_probe_registry.cpp
   core/exec/generation.cpp
   core/exec/activations.cpp
@@ -337,7 +340,7 @@ flyx_for_size(flyx_core FAST
   core/plan/move_in_source.cpp core/plan/plan_contents.cpp core/plan/prefill_pricer.cpp
   core/plan/prefill_by_hand.cpp core/plan/prefill_home_pool.cpp core/plan/prefill_stay_home.cpp
   core/plan/prefill_shapes.cpp core/plan/prefill_search.cpp core/plan/prefill_layout.cpp
-  core/exec/plan_allocator.cpp)
+  core/exec/bound_weights.cpp core/exec/plan_allocator.cpp core/exec/plan_compile.cpp core/exec/plan_publish.cpp)
 
 # ---- model definitions and chat formats: core reaches them only through core/interfaces/
 # (interfaces::open_model, interfaces::open_chat); their objects go into the core library, so whatever links

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "core/plan/manifest_objects.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/stream_arena.h"
 
 namespace flyx::plan {
@@ -110,7 +111,7 @@ void measure_held(const WalkIndex& index, const WalkPlan& plan, const WalkOption
   for_each_resident(m, plan, [&](const ResourceObject& o) {
     if (!in_pool(o)) return;
     if (options.pack_resident_weights_in_pool && is_weight_object_kind(o.kind)) {
-      packed_weights = ((packed_weights + 255ull) & ~255ull) + o.bytes;
+      packed_weights = align_pool_slot(packed_weights) + o.bytes;
     } else if (index.partial_state(size_t(o.id))) {
       for (const ByteSpan& s : index.state_spans(size_t(o.id))) {
         held += refs.acquire({o.id, 0, s.second - s.first, s.first}).granules * granule;

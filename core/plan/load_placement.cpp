@@ -447,7 +447,7 @@ class LoadPlacer {
     const uint64_t room = weight_room();
     uint64_t pool = 0;
     for (int id : candidates) {
-      const uint64_t with = pool + ((packed_bytes(m_.objects[size_t(id)]) + 255) & ~uint64_t(255));
+      const uint64_t with = pool + align_pool_slot(packed_bytes(m_.objects[size_t(id)]));
       if ((granule > 1 ? ceil_granules(with, granule) * granule : with) > room) continue;
       pool = with;
       out_.plan.keep[size_t(id)] = Keep::resident;
