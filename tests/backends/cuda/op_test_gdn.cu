@@ -8025,10 +8025,10 @@ void test_hc_prefill_tma_mix() {
                      std::memcmp(inv_a.data(), inv_b.data(), inv_a.size() * 4) == 0,
                  "hc_scatter_rmsnorm_bf16_row_i8 == hc_scatter_rmsnorm_bf16 + i8_row_quant_f32 (bit-identical)");
 
-      // gemm_i8_row_tma_hc_mix_wide16 on act's rows staged and repacked to their per-row form (hc_layer's
-      // staged_up_i8) and W's Q8_0 codes: the rows as one launch on W converted in registers, as launches of 17 rows
-      // so and 50 on W repacked, give the same bits (class K), x dead under STAGE_Q8 the same q8_out on either form
-      // of W, no q8_out the same x, q8_out blocks_stage's bits on x, and x within float64's on W's per-row form
+      // gemm_i8_row_tma_hc_mix_wide16 on act's rows staged and repacked to their per-row form (regions/hc.cpp HcMix's
+      // act_repacked) and W's Q8_0 codes: the rows as one launch on W converted in registers, as launches of 17 rows so
+      // and 50 on W repacked, give the same bits (class K), x dead under STAGE_Q8 the same q8_out on either form of W,
+      // no q8_out the same x, q8_out blocks_stage's bits on x, and x within float64's on W's per-row form
       // (i8_row_repack_w_q8_0's).
       uint8_t* d_uppay = dev<uint8_t>(uppay.size());
       uint16_t* d_upsc = dev<uint16_t>(upsc.size());

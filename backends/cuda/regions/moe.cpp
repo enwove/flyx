@@ -363,9 +363,8 @@ struct MoeRun {
   // A fused round's kernels write what the next one reads, where the generic layer stages it from float32 rows in
   // a launch between them: the norm the gate|up GEMM's 8-bit rows beside the router's float32 ones, and that GEMM
   // the down GEMM's bf16 rows (in moe_act: the scratch's own bf16 rows lie over the 8-bit ones it is reading).
-  bool x_staged_lin = false, x_staged_lin_q8 = false;
-  bool x_staged_moe_q8 = false, x_staged_moe_mins = false;
-  // x staged in 8 bits by the HC MIX before (x_staged_pass_q8): the shared expert's gate|up reads it where nothing
+  StagedX x_in{};
+  // x staged in 8 bits by the HC MIX before (staged_pass_q8): the shared expert's gate|up reads it where nothing
   // writes L.scratch before that GEMM (shexp_pass_q8, below).
   bool x_pass_q8 = false;
   const MoeScratch* msc = rv.b.moe_sc.pairs ? &rv.b.moe_sc : nullptr;
@@ -384,10 +383,9 @@ struct MoeRun {
   float* residual = nullptr;
   float* down_out = nullptr;
   bool gate_up_mins() const { return moe_q8_mins(f.gate_up) || (f.separate_gate_up && moe_q8_mins(f.up)); }
-  // The router reads x as the kernel before staged it (x_staged_lin), not its float32 rows.
+  // The router reads x as the kernel before staged it, not its float32 rows.
   bool router_staged() const {
-    return staged_ok && x_staged_lin && x_staged_lin_q8 == f.router.q8_inputs() && can_stage_lin(f.router, H, R, L) &&
-           !f.router_in && !f.from_side;
+    return staged_ok && staged_for(x_in, f.router, H, R, L) && !f.router_in && !f.from_side;
   }
   // The router's launch leaves L.scratch's staged rows as they are: it reads them, or x's float32 rows (a float32 or
   // bf16 router on 16 rows or fewer, or a round's: router_f32, linear_f32).
@@ -508,7 +506,8 @@ struct MoeRun {
            (!f.separate_gate_up || moe_round_q8(f.up, rows, K, Hx, msc, L));
   }
   bool staged_before() const {
-    return staged_ok && ps.round && x_staged_moe_q8 && (x_staged_moe_mins || !gate_up_mins());
+    // (never for latent experts, which read latent_in)
+    return staged_ok && ps.round && x_in.moe_q8 && !latent && (x_in.moe_mins || !gate_up_mins());
   }
   bool rows_staged() const { return round_q8 || (staged_before() && rounds_q8(R)); }
   // Whether a gate and up stored apart can run as one GEMM: halves of I rows in one format.
@@ -614,15 +613,8 @@ void MoeRun::enter() {
   if (ps.round && R > FLYX_MAX_ROWS && fused_boundary)
     throw std::logic_error("moe_layer: a wide round on the fused layer (plan.cpp fused_takes_wide)");
 
-  x_pass_q8 = x_staged_pass_q8(ps, fused, L);
-  if (ps.res) {
-    x_staged_lin = ps.res->x_staged;
-    x_staged_lin_q8 = ps.res->x_staged_q8;
-    x_staged_moe_q8 = ps.res->x_staged_moe_q8 && !latent;  // (x staged for experts that read latent_in)
-    x_staged_moe_mins = ps.res->x_staged_moe_mins;
-    ps.res->x_staged = false;
-    ps.res->x_staged_moe_q8 = false;
-  }
+  x_in = take_staged(ps);
+  x_pass_q8 = staged_pass_q8(x_in, ps, fused, L);
   // (the norm staging the experts' 8-bit rows: not where they read latent_in)
   round_q8 = !f.body_only && !f.separate_gate_up && !latent && fused && ps.round &&
              moe_round_q8(f.gate_up, R, K, H, msc, L);
@@ -720,7 +712,7 @@ void MoeRun::enter() {
   if (mlp_y && !mlp_into_x) {
     const auto& sm = block<MlpBlock>(s->m, f.mlp);
     const bool sm_norm_staged = !f.body_only && !f.res_query && f.loop_rank == 0 && cur == rv.b.x && fused &&
-                                x_staged_lin && x_staged_lin_q8 == sm.w_gu.q8_inputs();
+                                x_in.rows && x_in.q8 == sm.w_gu.q8_inputs();
     mlp_body_impl(const_cast<float*>(cur), sm, R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, L, fused, false,
                   mlp_y, nullptr, 0, sm_norm_staged, nullptr, false);
   }
@@ -751,12 +743,10 @@ void MoeRun::route() {
   // read, or an MTP's side norm, written before this block in its layer: open's rule), else the experts' rows
   if (f.from_side && !rv.b.side) throw std::logic_error("cuda: an MoE block routed from side rows the pass has not");
   const float* const r_rows = f.from_side ? rv.b.side : moe_in;
-  const bool staged_mlp = ps.res && ps.res->x_staged_i8_row;
-  if (staged_mlp) {
+  if (x_in.i8_row) {
     // Consume the READ's rows before routing or latent_down reuses the scratch. Both take r_rows from side.
     if (!mlp_into_x || !f.from_side || cur != residual)
       throw std::logic_error("cuda: staged MLP input requires latent experts on separate side rows");
-    ps.res->x_staged_i8_row = false;
     relu2_body(residual, block<MlpBlock>(s->m, f.mlp), R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, L,
                fused, nullptr, false, Relu2Rows::i8_row);
   }
@@ -767,7 +757,7 @@ void MoeRun::route() {
     products_ahead = ps.routed_ahead == &f && overlaps_split();
     if (!products_ahead) gemm(r_rows, H, f.latent_down, Hx, H, rv.b.latent_in, Hx, R, false, L);
     moe_in = rv.b.latent_in;
-    if (mlp_into_x && !staged_mlp) {
+    if (mlp_into_x && !x_in.i8_row) {
       if (cur != residual) throw std::logic_error("cuda: latent experts' MLP body beside rows other than x");
       mlp_body_impl(residual, block<MlpBlock>(s->m, f.mlp), R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, L,
                     fused, false, nullptr, nullptr, 0, false, nullptr, false);
@@ -916,8 +906,7 @@ void MoeRun::run_shared_body_on(const Launch& L_sh) {
   Launch first = L_sh;
   first.opt = &in_order;
   if (fused) {
-    const bool sh_staged = (staged_ok && x_staged_lin && router_keeps_scratch() &&
-                            x_staged_lin_q8 == f.shared_gu.q8_inputs() && can_stage_lin(f.shared_gu, H, R, L_sh)) ||
+    const bool sh_staged = (staged_ok && router_keeps_scratch() && staged_for(x_in, f.shared_gu, H, R, L_sh)) ||
                            (shexp_pass_q8 && L_sh.scratch == L.scratch && f.shared_gu.q8_inputs());
     if (!gateless && sh_staged && R <= 16 && f.shared_gu.packed() && f.shared_down.q8_inputs() &&
         gemm_blocks_round_glu_takes(f.shared_gu.blk.data(), int(f.shared_gu.blk.size()), R, I_shared, L_sh)) {
@@ -1511,7 +1500,7 @@ bool MoeRun::stage_x_both() {
   const ExpertMat &gate = f.gate_up, &up = f.up;
   const Scratch* sc = L.scratch;
   const int I_sh = f.shared_inter, gu_n = gateless ? I_sh : 2 * I_sh;
-  if (!fused || ps.round || L.round_rows || R <= FLYX_MAX_ROWS || x_staged_lin || !f.separate_gate_up || gateless ||
+  if (!fused || ps.round || L.round_rows || R <= FLYX_MAX_ROWS || x_in.rows || !f.separate_gate_up || gateless ||
       slice_rows() < R || !tables || biased || !act16_pass(R) || s->m->opt.moe_a4_gu_terms != 1 || gate.N != I ||
       up.N != I || !moe_grouped_nvfp4_takes(gate, R, K, H, msc, L) || !moe_grouped_nvfp4_takes(up, R, K, H, msc, L) ||
       !moe_nvfp4_gu_planes_whole(L, R, gate.n_experts, K, H, msc, 1) || !lin_i8_row_f32_takes(f.shared_gu, H, R, L) ||

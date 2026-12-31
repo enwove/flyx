@@ -457,21 +457,16 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
       mp.next_block = &m->blocks[size_t(b.attn)];
       mp.next_fused = fused;
       hc_layer(mp, hc_attn, fused);
-      if (fused && mres.x_staged && mres.x_staged_q8 == a.w_in.q8_inputs() && can_stage_lin(a.w_in, H, 1, L))
+      if (const StagedX x_in = take_staged(mp); fused && staged_for(x_in, a.w_in, H, 1, L))
         gemm_presplit(a.w_in, a.n_in(), H, own.proj, s->ld_proj, 1, false, L);
       else
         gemm(own.x, H, a.w_in, a.n_in(), H, own.proj, s->ld_proj, 1, false, L);
-      mres.x_staged = false;
-      mres.x_staged_moe_q8 = false;
       mtp_draft_attention(s, a, kv, i - 1, own.proj, s->ld_proj, own.qbuf, split_o ? nullptr : own.act, own.part, L,
                           split_o_q8);
       if (split_o) gemm_presplit(a.w_out, H, nh * hd, own.x, H, 1, false, L);
       else gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.x, H, 1, false, L);
       if (fused) {
-        mres.pending_hc_scatter = true;
-        mres.pending_hc_streams = C;
-        mres.pending_hc_hidden = H;
-        mres.pending_hc_wide_copy = nullptr;
+        mres.pending_hc_scatter = {C, H};
       } else {
         hc_rows(FLYX_HC_SCATTER, own.x, own.hc_wide, nullptr, own.hc_inject, nullptr, 1, C, H, st);
       }
@@ -484,21 +479,16 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
         mp.cur_block = -1;
       } else {
         const auto& f = block<MlpBlock>(m, b.mlp);
-        if (fused && mres.x_staged && mres.x_staged_q8 == f.w_gu.q8_inputs() && can_stage_lin(f.w_gu, H, 1, L))
+        if (const StagedX x_in = take_staged(mp); fused && staged_for(x_in, f.w_gu, H, 1, L))
           gemm_presplit(f.w_gu, 2 * f.inter, H, own.proj, s->ld_proj, 1, false, L);
         else
           gemm(own.x, H, f.w_gu, 2 * f.inter, H, own.proj, s->ld_proj, 1, false, L);
-        mres.x_staged = false;
-        mres.x_staged_moe_q8 = false;
         swiglu(own.proj, s->ld_proj, f.inter, own.act, s->ld_act, 1, st);
         gemm(own.act, s->ld_act, f.w_down, H, f.inter, own.x, H, 1, false, L);
       }
       // Update sd.mg unconditionally: adaptive rounds invoke mtp_draft in segments and the next segment reads sd.mg.
       if (fused) {
-        mres.pending_hc_scatter = true;
-        mres.pending_hc_streams = C;
-        mres.pending_hc_hidden = H;
-        mres.pending_hc_wide_copy = sd.mg;
+        mres.pending_hc_scatter = {C, H, sd.mg};
       } else {
         hc_rows(FLYX_HC_SCATTER, own.x, own.hc_wide, nullptr, own.hc_inject, nullptr, 1, C, H, st, sd.mg);
       }
@@ -846,12 +836,7 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
     const bool stacked_di = lin_present(hc_attn.down_inject);
     const Lin& down_w = stacked_di ? hc_attn.down_inject : hc_attn.down;
     const int down_n = stacked_di ? (hc_attn.rank + C) : hc_attn.rank;
-    const bool up_bf16 = !hc_attn.up.packed() && !hc_attn.up.q && hc_attn.up.w;
-    const bool up_q8 = hc_attn.up.packed() && hc_attn.up.blk.size() == 1 &&
-                       hc_attn.up.blk[0].dtype == FLYX_DT_GGML_Q8_0 && hc_attn.up.blk[0].q8 && hc_attn.rank > 0 &&
-                       hc_attn.rank % 32 == 0;
-    const bool use_up_mix = fused && (R <= FLYX_MAX_ROWS || L.round_rows) && rv.b.mx != rv.b.act &&
-                            (up_bf16 || up_q8) && hc_attn.rank <= 1024;
+    const HcUpMix up_mix = hc_up_mix_of(hc_attn, R, L);
     if (fused) {
       hc_rmsnorm(rv.b.hc_norm, W, hc_attn.norm.w, hc_attn.norm.offset, hc_attn.norm.eps, rv.b.hc_wide, W, R, C, H, st);
     } else {
@@ -866,9 +851,9 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
       gemm(rv.b.hc_wide, W, down_w, hc_attn.rank, W, rv.b.act, hc_attn.rank, R, false, L);
       hc_down_silu(rv.b.act, int64_t(R) * hc_attn.rank, C, st);
     }
-    if (use_up_mix) {
+    if (fused && up_mix && rv.b.mx != rv.b.act) {
       const bool stage_in = can_stage_lin(a.w_in, H, R, L);
-      if (up_bf16)
+      if (up_mix.bf16)
         hc_up_mix(rv.b.act, hc_attn.up.w, rv.b.hc_wide, rv.b.mx, R, C, H, hc_attn.rank, L, stage_in,
                   a.w_in.q8_inputs());
       else

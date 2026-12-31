@@ -357,9 +357,7 @@ void attn_out_project_fused(const Pass& ps, const AttnBlock& a, int R, int ldu, 
     else gemm(rv.b.act, w, a.w_out, H, w, rv.b.h, H, R, false, L, a.o_b);
     norm_add_rmsnorm_split(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr,
                            next_norm->w, next_norm->offset, next_norm->eps, R, H, L, next_q8, nullptr, next_hi_only);
-    ps.res->x_staged = true;
-    ps.res->x_staged_q8 = next_q8;
-    ps.res->x_staged_moe_q8 = false;
+    ps.res->x_staged = {.rows = true, .q8 = next_q8};
     return;
   }
   attn_out_project(rv, a, R, ldu, split);
@@ -381,17 +379,12 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   const int ldu = s->m->need.lora;
   bool index_proj_done = false, index_beside = false;
   if (a.body_only) {
-    const bool staged = fused && ps.res && ps.res->x_staged && ps.res->x_staged_q8 == a.w_in.q8_inputs() &&
-                        can_stage_lin(a.w_in, H, R, L);
-    const bool staged_pass = a.w_in.q8_inputs() && x_staged_pass_q8(ps, fused, L);  // by the HC MIX before
+    const StagedX x_in = take_staged(ps);
+    const bool staged = fused && staged_for(x_in, a.w_in, H, R, L);
+    const bool staged_pass = a.w_in.q8_inputs() && staged_pass_q8(x_in, ps, fused, L);  // by the HC MIX before
     const bool staged_ix = a.index_state >= 0 && a.index_mode == FLYX_INDEX_QSA &&
-                           ((staged && ps.res->x_staged_q8 == a.index_in.q8_inputs() &&
-                             can_stage_lin(a.index_in, H, R, L)) ||
+                           ((staged && staged_for(x_in, a.index_in, H, R, L)) ||
                             (staged_pass && a.index_in.q8_inputs()));
-    if (ps.res) {
-      ps.res->x_staged = false;
-      ps.res->x_staged_moe_q8 = false;
-    }
     // A round's indexer from the staged rows on the side stream, q|k|v's GEMM beside it on L's alone (its narrow runs
     // too, gemm_blocks_staged_runs: the side stream is the indexer's until qsa_round_seq joins it).
     index_beside = staged_ix && qsa_index_beside(ps, a, L, fused);

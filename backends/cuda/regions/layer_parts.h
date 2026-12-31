@@ -38,12 +38,16 @@ Launch norm_a4_rows(const TIn* x, int ldx, const Norm& n, int R, int H, const La
 // the float32 rows fusion=0's producer writes, and runs gemm (Gate 2).
 bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L);
 bool lin_present(const Lin& w);
-// A fused prefill pass's x left staged in 8 bits by the HC MIX right before this block (hc_layer's pass_up with
+// A fused prefill pass's x left staged in 8 bits by the HC MIX right before this block (HcMix's pass_up with
 // next_reads_pass_q8): L.scratch's q8 [rows][hidden] and q8_scale [rows][hidden / 32] hold what blocks_stage(x, ...,
 // true) would write there (k_stage_q8's bits), so the block's first GEMM on x, of 8-bit inputs, reads them as they are
-// (gemm_presplit, or the staged q8_0 kernels) instead of staging x again.  (x_staged with x_staged_q8 on more than
+// (gemm_presplit, or the staged q8_0 kernels) instead of staging x again.  (8-bit rows on more than
 // FLYX_MAX_ROWS rows: rounds and the skinny producers stage only up to FLYX_MAX_ROWS, can_stage_lin.)
-bool x_staged_pass_q8(const Pass& ps, bool fused, const Launch& L);
+bool staged_pass_q8(const StagedX& x, const Pass& ps, bool fused, const Launch& L);
+// What the node before left of x, taken: this block reads it or nothing does.
+StagedX take_staged(const Pass& ps);
+// Whether w's GEMM on x (K values a row) reads the rows the node before staged: in w's own form, where it takes them.
+bool staged_for(const StagedX& x, const Lin& w, int K, int R, const Launch& L);
 // W's per-row form (w_bytes of codes, then ws_bytes of scales) in the room past q8_scale's staged scales
 // (i8_row_room): false where it does not hold them.
 bool carve_i8_row_w(const Scratch& sc, size_t w_bytes, size_t ws_bytes, int8_t*& w_row, float*& w_rs);
@@ -79,7 +83,7 @@ void lora_after(const RowView& rv, const Adapters& l, LoraDownMat a, int first, 
 
 // mlp.cpp
 // Next block after an attention post_norm: a non-body, non-adapted MLP (or Gemma 4's MoE whose parallel MLP runs
-// first on rv.b.x), compatible with norm_add_rmsnorm_split -> ps.res->x_staged.
+// first on rv.b.x), compatible with norm_add_rmsnorm_split -> ResState::x_staged.
 bool next_sandwich_mlp_norm(const Pass& ps, int H, int R, const Launch& L, bool fused, const Norm** out_norm,
                             bool* out_q8, bool* out_hi_only = nullptr);
 // Next block after an MLP or Gemma 4 MoE post_norm: a non-body, non-adapted fused AttnBlock, compatible with
@@ -184,6 +188,16 @@ void sublayer_boundary(const Pass& ps, int sconv, const SublayerPostConv& sc, co
                        const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
                        const float* norm_w, float norm_offset, float norm_eps, float* norm_y, const MoeScratch* msc,
                        bool moe_mins);
+
+// hc.cpp
+// The kernel that runs a hyper-connection's up projection and the mix behind it in one launch, for a round's rows or
+// as few, by the weights' format: hc_up_mix (bf16) or hc_up_mix_q8 (Q8_0).  Neither: the projection's GEMM, then the
+// mix.
+struct HcUpMix {
+  bool bf16 = false, q8 = false;
+  explicit operator bool() const { return bf16 || q8; }
+};
+HcUpMix hc_up_mix_of(const HcBlock& hc, int R, const Launch& L);
 
 // moe.cpp
 // The table of a paged layer's expert groups for one of its projections, with the arrivals of a pass's expert cache.

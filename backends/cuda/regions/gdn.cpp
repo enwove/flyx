@@ -189,17 +189,11 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     if (!gd.ssm) capture_gather(ps, FLYX_PROJ_GDN_A, true, rv.b.proj, rv.ld_proj, C + vd + b_cols, gd.nv);
   };
   if (g.body_only) {
-    const bool staged = fused && ps.res && ps.res->x_staged && ps.res->x_staged_q8 == g.w_in.q8_inputs() &&
-                        can_stage_lin(g.w_in, H, R, L);
-    // more than 16 rows: staged by the HC MIX before (x_staged_pass_q8), else here
-    const bool staged_pass = g.w_in.q8_inputs() && x_staged_pass_q8(ps, fused, L);
-    const bool staged_i8_row = ps.res && ps.res->x_staged_i8_row;
-    if (ps.res) {
-      ps.res->x_staged = false;
-      ps.res->x_staged_moe_q8 = false;
-      ps.res->x_staged_i8_row = false;
-    }
-    if (staged_i8_row) {
+    const StagedX x_in = take_staged(ps);
+    const bool staged = fused && staged_for(x_in, g.w_in, H, R, L);
+    // more than 16 rows: staged by the HC MIX before, else here
+    const bool staged_pass = g.w_in.q8_inputs() && staged_pass_q8(x_in, ps, fused, L);
+    if (x_in.i8_row) {
       gemm_blocks_i8_row_staged(g.w_in.blk[0], H, rv.b.proj, rv.ld_proj, R, false, L);
     } else if (q8_in16) {
       if (!staged_pass) blocks_stage(rv.b.x, H, H, R, L, true);

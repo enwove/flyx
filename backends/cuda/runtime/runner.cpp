@@ -696,11 +696,7 @@ bool capture_segmented_round(flyx_seq* s, const RoundPass& r,
     cs.plan = ps_seg;
     if (ps_seg.eager_cpu_mlp) {
       cs.has_x_post = (carry.x_cur && carry.x_cur == r.ps.v.b.post_out);
-      carry.x_staged = false;
-      carry.x_staged_q8 = false;
-      carry.x_staged_moe_q8 = false;
-      carry.x_staged_moe_mins = false;
-      carry.normed = nullptr;
+      carry.clear_staged();
       started = true;
       segs.push_back(std::move(cs));
       continue;

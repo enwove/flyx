@@ -2578,6 +2578,17 @@ struct PendingPostConv {
 
 struct PagedRowState;
 
+// x as the node before a block left it for that block's first GEMM on it, beside x's float32 rows or in their place.
+struct StagedX {
+  bool rows = false;      // in L.scratch: the 8-bit round layout (q8), else the skinny and prefill kernels' split
+  bool q8 = false;
+  bool moe_q8 = false;    // in rv.b.moe_sc: the contiguous 8-bit expert layout (moe_mins: with its minima)
+  bool moe_mins = false;
+  // In L.scratch's q8 and row_scale, per-row INT8, for the GDN or squared-ReLU MLP right after an HC READ
+  // (gemm_blocks_i8_row_staged): x's float32 rows are then not written, and the body overwrites them unread.
+  bool i8_row = false;
+};
+
 // Pass-local host counters for Inkling-2 Block Attention Residuals / loop passes (compile-time constants per node,
 // safe during CUDA graph capture).
 struct ResState {
@@ -2593,10 +2604,14 @@ struct ResState {
   // forward_nodes' round on a session with PLE rows off the device: its embedding begins their reads (begin_round),
   // and the pass's end joins any it did not use (end_pass), so that a capture ends joined.
   bool ple_fetch = false;
-  // Deferred HC scatter (fused into the following HC MIX/COLLAPSE/PLE rmsnorm) and pre-staged x from hc_up_mix.
-  bool pending_hc_scatter = false;
-  int pending_hc_streams = 0, pending_hc_hidden = 0;
-  float* pending_hc_wide_copy = nullptr;
+  // An HC SCATTER of x left for the norm of the HC MIX or COLLAPSE or the PLE block after it, which does both in one
+  // launch; any other node first writes it (flush_pending_hc_scatter).
+  struct PendingHcScatter {
+    int streams = 0, hidden = 0;
+    float* wide_copy = nullptr;  // the streams written here too
+    explicit operator bool() const { return streams > 0; }
+  };
+  PendingHcScatter pending_hc_scatter{};
   // A static HC WRITE of x left for the following READ (hc_write_read). Within a step its vectors
   // belong to the layer. Across layer-major steps carry_hc_write saves them with the sub-pass.
   // Any other node first writes it (flush_pending_hc_write).
@@ -2624,20 +2639,10 @@ struct ResState {
     explicit operator bool() const { return down_buf != nullptr; }
   };
   PendingMoeSumShared pending_moe_sum{};
-  bool x_staged = false;        // L.scratch holds rv.b.x staged for the immediate next body block
-  bool x_staged_q8 = false;     // true: 8-bit round layout in L.scratch; false: skinny/prefill split
-  bool x_staged_moe_q8 = false; // rv.b.moe_sc holds rv.b.x staged in contiguous 8-bit expert layout
-  bool x_staged_moe_mins = false;
-  // L.scratch's q8 and row_scale hold x in per-row INT8 for the GDN or squared-ReLU MLP right after an HC READ
-  // (gemm_blocks_i8_row_staged). The body overwrites rv.b.x without reading it.
-  bool x_staged_i8_row = false;
+  StagedX x_staged{};  // for the block right after the node that staged it, which takes it (take_staged)
   const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
   void clear_staged() {
-    x_staged = false;
-    x_staged_q8 = false;
-    x_staged_moe_q8 = false;
-    x_staged_moe_mins = false;
-    x_staged_i8_row = false;
+    x_staged = {};
     normed = nullptr;
   }
   // A prefill pass of more than FLYX_MAX_ROWS rows whose program reads its streams only through the bf16 launchers of

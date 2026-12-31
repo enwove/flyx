@@ -1111,10 +1111,7 @@ void before_node(Pass& cur, size_t i, size_t next, size_t mixer_end) {
   if (!node_takes_hc_scatter(p, i)) flush_pending_hc_scatter(cur);
   if (!node_takes_moe_sum(p, i)) flush_pending_moe_sum(cur);
   if (!node_takes_hc_write(p, i)) flush_pending_hc_write(cur);
-  if (!node_takes_staged_x(p, i)) {
-    cur.res->x_staged = false;
-    cur.res->x_staged_moe_q8 = false;
-  }
+  if (!node_takes_staged_x(p, i)) cur.res->x_staged = {};
   const Block* nb = next != kNoNode ? p->block[next] : nullptr;
   // (a block whose weights a decode plan streams in is read where it lands: nothing of it is asked for ahead)
   const bool streamed =

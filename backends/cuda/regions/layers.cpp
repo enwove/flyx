@@ -61,9 +61,14 @@ bool can_stage_lin(const Lin& w, int K, int R, const Launch& L) {
 
 bool lin_present(const Lin& w) { return w.w != nullptr || w.q != nullptr || w.packed(); }
 
-bool x_staged_pass_q8(const Pass& ps, bool fused, const Launch& L) {
-  return fused && ps.res && ps.res->x_staged && ps.res->x_staged_q8 && !ps.round && ps.rows > FLYX_MAX_ROWS &&
-         !L.round_rows;
+bool staged_pass_q8(const StagedX& x, const Pass& ps, bool fused, const Launch& L) {
+  return fused && x.rows && x.q8 && !ps.round && ps.rows > FLYX_MAX_ROWS && !L.round_rows;
+}
+
+StagedX take_staged(const Pass& ps) { return ps.res ? std::exchange(ps.res->x_staged, {}) : StagedX{}; }
+
+bool staged_for(const StagedX& x, const Lin& w, int K, int R, const Launch& L) {
+  return x.rows && x.q8 == w.q8_inputs() && can_stage_lin(w, K, R, L);
 }
 
 bool carve_i8_row_w(const Scratch& sc, size_t w_bytes, size_t ws_bytes, int8_t*& w_row, float*& w_rs) {

@@ -231,11 +231,7 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
 void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
   const RowView& rv = ps.v;
   if (ps.capture && ps.capture->has_block(ps.cur_block)) {
-    if (ps.res) {
-      ps.res->x_staged = false;
-      ps.res->x_staged_moe_q8 = false;
-      ps.res->normed = nullptr;
-    }
+    if (ps.res) ps.res->clear_staged();
     const int H = f.hidden, I = f.inter, R = ps.rows, ldu = ps.s->m->need.lora;
     const Launch& L = rv.L;
     cudaStream_t st = L.st;
@@ -347,27 +343,16 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
       throw std::logic_error("cuda: a bf16 residual's down projection is a W4A4 GEMM");
     return;
   }
+  const StagedX x_in = take_staged(ps);
   if (!f.lora) {
     if (ps.round && f.paged_cpu_mlp && ps.rows >= 1 && ps.rows <= FLYX_MAX_ROWS) {
-      if (ps.res) {
-        ps.res->x_staged = false;
-        ps.res->x_staged_moe_q8 = false;
-      }
       paged::execute_dense_cpu_mlp(ps.s->m, f, rv.b.x, ps.rows, rv.b.h, rv.L);
       return;
     }
-    const bool staged = f.body_only && fused && ps.res && ps.res->x_staged &&
-                        ps.res->x_staged_q8 == f.w_gu.q8_inputs() && can_stage_lin(f.w_gu, f.hidden, ps.rows, rv.L);
-    const bool norm_staged =
-        !f.body_only && fused && ps.res && ps.res->x_staged && ps.res->x_staged_q8 == f.w_gu.q8_inputs();
-    const bool staged_i8_row = ps.res && ps.res->x_staged_i8_row;
-    if (ps.res) {
-      ps.res->x_staged = false;
-      ps.res->x_staged_moe_q8 = false;
-      ps.res->x_staged_i8_row = false;
-    }
+    const bool staged = f.body_only && fused && staged_for(x_in, f.w_gu, f.hidden, ps.rows, rv.L);
+    const bool norm_staged = !f.body_only && fused && x_in.rows && x_in.q8 == f.w_gu.q8_inputs();
     if (f.act == FLYX_MOE_RELU2) {
-      const auto input = staged_i8_row ? Relu2Rows::i8_row : staged ? Relu2Rows::split : Relu2Rows::f32;
+      const auto input = x_in.i8_row ? Relu2Rows::i8_row : staged ? Relu2Rows::split : Relu2Rows::f32;
       relu2_body(rv.b.x, f, ps.rows, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, rv.L, fused, nullptr,
                  norm_staged, input);
       return;
@@ -407,10 +392,6 @@ void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused) {
                   next_attn && lin_hi_only(next_attn->w_in));
     if (next_attn) ps.res->normed = next_attn;
     return;
-  }
-  if (ps.res) {
-    ps.res->x_staged = false;
-    ps.res->x_staged_moe_q8 = false;
   }
   // The block's own adapters (ABI 43): down-only blocks (in_rank == 0) may fuse RoundGlu with Out::also into rv.b.act;
   // gate/up-adapted blocks fuse LoraGlu into swiglu_split for max(rank[0], rank[1]) <= 32, or run lora_in_end + swiglu.
