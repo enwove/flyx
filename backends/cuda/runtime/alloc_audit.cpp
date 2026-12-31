@@ -76,6 +76,14 @@ std::string repo_path(const char* file) {
   return f;
 }
 
+// An allocation under what the thread's tags name now.
+Live tagged(size_t bytes, bool runtime, std::function<size_t()> measure, const char* api,
+            const std::source_location& where) {
+  const bool scoped = !t_tag.scopes.empty();
+  return {bytes, runtime, std::move(measure), api, scoped ? t_tag.scopes.back().first : std::string(),
+          scoped ? t_tag.scopes.back().second : t_tag.weight, repo_path(where.file_name()), where.line()};
+}
+
 void drop_dead(Recorder& r) {
   for (auto it = r.live.begin(); it != r.live.end();) {
     bool dead = false;
@@ -107,13 +115,11 @@ void alloc_slow(const void* p, size_t bytes, const char* api, const std::source_
   Recorder& r = recorder();
   std::lock_guard<std::mutex> lock(r.mu);
   if (!r.out) return;
-  const std::string scope = t_tag.scopes.empty() ? std::string() : t_tag.scopes.back().first;
-  const std::string name = t_tag.scopes.empty() ? t_tag.weight : t_tag.scopes.back().second;
-  r.live[reinterpret_cast<uintptr_t>(p)] = {bytes, std::string(api) == "cudaMalloc", {}, api, scope, name,
-                                            repo_path(where.file_name()), where.line()};
+  const Live e = tagged(bytes, std::string(api) == "cudaMalloc", {}, api, where);
+  r.live[reinterpret_cast<uintptr_t>(p)] = e;
   std::fprintf(r.out, "{\"ev\":\"alloc\",\"p\":%llu,\"bytes\":%llu,\"api\":\"%s\",\"scope\":\"%s\",\"name\":\"%s\",\"file\":\"%s\",\"line\":%u}\n",
-               (unsigned long long)reinterpret_cast<uintptr_t>(p), (unsigned long long)bytes, api, escaped(scope).c_str(),
-               escaped(name).c_str(), escaped(repo_path(where.file_name())).c_str(), where.line());
+               (unsigned long long)reinterpret_cast<uintptr_t>(p), (unsigned long long)bytes, api,
+               escaped(e.scope).c_str(), escaped(e.name).c_str(), escaped(e.file).c_str(), e.line);
 }
 
 void free_slow(const void* p) {
@@ -178,10 +184,7 @@ void dynamic_slow(const void* id, const char* api, std::function<size_t()> bytes
   Recorder& r = recorder();
   std::lock_guard<std::mutex> lock(r.mu);
   if (!r.out) return;
-  const std::string scope = t_tag.scopes.empty() ? std::string() : t_tag.scopes.back().first;
-  const std::string name = t_tag.scopes.empty() ? t_tag.weight : t_tag.scopes.back().second;
-  Live e{0, false, std::move(bytes), api, scope, name, repo_path(where.file_name()), where.line()};
-  r.live[reinterpret_cast<uintptr_t>(id)] = std::move(e);
+  r.live[reinterpret_cast<uintptr_t>(id)] = tagged(0, false, std::move(bytes), api, where);
 }
 
 void dynamic_drop_slow(const void* id) {

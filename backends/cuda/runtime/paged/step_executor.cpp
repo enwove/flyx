@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/step_executor.h"
 
 #include "backends/cuda/runtime/paged/host_copy.h"
+#include "backends/cuda/runtime/paged/intervals.h"
 #include "backends/cuda/runtime/paged/span_overlap.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "backends/cuda/runtime/working_set.h"
@@ -609,25 +610,10 @@ void StepExecutor::release_pass_acquisitions() noexcept {
 
 void StepExecutor::forget_acquisition(const StepPiece& piece) {
   if (piece.bytes == 0) return;
-  using Interval = std::pair<size_t, size_t>;
-  auto subtract_one = [](std::vector<Interval>& list, size_t begin, size_t end) {
-    std::vector<Interval> next;
-    next.reserve(list.size() + 1);
-    for (const auto& iv : list) {
-      if (iv.second <= begin || iv.first >= end) {
-        next.push_back(iv);
-      } else {
-        if (iv.first < begin) next.push_back({iv.first, begin});
-        if (iv.second > end) next.push_back({end, iv.second});
-      }
-    }
-    list.swap(next);
-  };
-
   // The release cancels one layer of tracked references over its range, newest contributions first (M-2): walk
   // entries backwards, carving the still-unconsumed part of the release interval out of each entry (splitting
   // entries on partial overlaps) so what remains tracked matches active bindings/refcounts exactly.
-  std::vector<Interval> remaining{{piece.offset, piece.offset + piece.bytes}};
+  Intervals remaining{{piece.offset, piece.offset + piece.bytes}};
   std::vector<PassAcquisition> reversed;
   reversed.reserve(pass_acquisitions_.size());
   for (auto it = pass_acquisitions_.rbegin(); it != pass_acquisitions_.rend(); ++it) {
@@ -638,9 +624,9 @@ void StepExecutor::forget_acquisition(const StepPiece& piece) {
     }
     const size_t begin = entry.piece.offset;
     const size_t end = begin + entry.piece.bytes;
-    std::vector<Interval> fragments{{begin, end}};
-    for (const auto& iv : remaining) subtract_one(fragments, iv.first, iv.second);
-    subtract_one(remaining, begin, end);
+    Intervals fragments{{begin, end}};
+    for (const auto& iv : remaining) subtract_interval(fragments, iv.first, iv.second);
+    subtract_interval(remaining, begin, end);
     for (const auto& frag : fragments) {
       PassAcquisition kept = entry;
       kept.piece.offset = frag.first;
@@ -748,36 +734,22 @@ void StepExecutor::sync_and_commit_pulls_for(const std::vector<StepPiece>& piece
 bool StepExecutor::dirty_covered_by_pending(int object, size_t offset, size_t bytes) const {
   if (bytes == 0) return true;
   const auto& rec = table_.get(object);
-  using Interval = std::pair<size_t, size_t>;
-  std::vector<Interval> uncovered;
+  Intervals uncovered;
   const size_t lo = offset, hi = offset + bytes;
   for (const auto& iv : rec.dirty_ranges) {
     const size_t a = std::max(iv.first, lo), b = std::min(iv.second, hi);
     if (a < b) uncovered.push_back({a, b});
   }
   if (uncovered.empty()) return true;
-  auto subtract = [&](size_t begin, size_t end) {
-    if (end <= begin || uncovered.empty()) return;
-    std::vector<Interval> next;
-    for (const auto& iv : uncovered) {
-      if (iv.second <= begin || iv.first >= end) {
-        next.push_back(iv);
-      } else {
-        if (iv.first < begin) next.push_back({iv.first, begin});
-        if (iv.second > end) next.push_back({end, iv.second});
-      }
-    }
-    uncovered.swap(next);
-  };
   for (size_t slot = 0; slot < wb_pending_.size(); ++slot) {
     if (!wb_pending_[slot]) continue;
     for (const auto& wb : pending_wb_[slot]) {
-      if (wb.object == object) subtract(wb.offset, wb.offset + wb.bytes);
+      if (wb.object == object) subtract_interval(uncovered, wb.offset, wb.offset + wb.bytes);
     }
   }
   for (size_t slot = 0; slot < pending_pull_clears_.size(); ++slot) {
     for (const auto& p : pending_pull_clears_[slot]) {
-      if (p.object == object) subtract(p.offset, p.offset + p.bytes);
+      if (p.object == object) subtract_interval(uncovered, p.offset, p.offset + p.bytes);
     }
   }
   return uncovered.empty();
@@ -1730,23 +1702,12 @@ void StepExecutor::finish_pass(bool return_to_decode) {
   // Whatever this pass acquired that its steps never released is a walk bug on this success path (M-2): retire the
   // ranges so nothing leaks, but refuse loudly below after the pass state has been reset. Resident holds are
   // runtime-owned and not tracked here.
-  std::vector<PassAcquisition> leftover = pass_acquisitions_;
-  pass_acquisitions_.clear();
+  const std::vector<PassAcquisition> leftover = pass_acquisitions_;
+  release_pass_acquisitions();
   std::vector<PromotedArenaSlot> promoted = std::move(pass_promoted_);
   pass_promoted_.clear();
   uint64_t leftover_bytes = 0;
-  for (auto it = leftover.rbegin(); it != leftover.rend(); ++it) {
-    leftover_bytes += it->piece.bytes;
-    try {
-      if (it->piece.arena_offset != kNoArenaOffset) {
-        table_.unbind_arena_range(it->piece.object, it->piece.offset, it->piece.bytes, it->piece.arena_offset);
-      } else {
-        table_.release_device_range(it->piece.object, it->piece.offset, it->piece.bytes, &stats_.vmm);
-      }
-      ++stats_.release_ops;
-    } catch (...) {
-    }
-  }
+  for (const auto& acquired : leftover) leftover_bytes += acquired.piece.bytes;
   if (!leftover.empty()) {
     stats_.unreleased_pass_acquisitions += leftover.size();
     stats_.unreleased_pass_bytes += leftover_bytes;

@@ -361,6 +361,11 @@ class WeightLoader {
   void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
   void parallel_memcpy(void* dst, const void* src, size_t bytes);
   void copy_host_from_file(void* dst, const void* src, size_t bytes, bool use_reads);
+  // A tensor's bytes in the file a staging slot's worth at a time: all pieces asked for ahead; and that, then each
+  // taken in order by fn(offset, bytes, data).
+  void pieces_ahead(const void* file, size_t bytes);
+  template <class Fn>
+  void each_piece(const void* file, size_t bytes, Fn&& fn);
   void upload_f32_fill(float* dst, size_t count, float value, bool to_host);
   void upload_nvfp4_planes(int w, const RowOrder& order, uint8_t* dst_q, uint8_t* dst_s, float* dst_rs, bool to_host);
 

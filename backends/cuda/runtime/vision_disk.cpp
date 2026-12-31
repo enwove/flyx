@@ -37,6 +37,44 @@ std::string win_err(DWORD code) {
 }
 #endif
 
+// One transfer of at most n bytes between p and the file from byte `at` on: the bytes moved (0: past its end), or -1
+// and what failed.
+int64_t transfer(intptr_t handle, bool write, char* p, size_t n, uint64_t at, std::string* err) {
+#ifdef _WIN32
+  OVERLAPPED ov{};
+  ov.Offset = static_cast<DWORD>(at);
+  ov.OffsetHigh = static_cast<DWORD>(at >> 32);
+  const HANDLE h = reinterpret_cast<HANDLE>(handle);
+  const DWORD want = static_cast<DWORD>(std::min<size_t>(n, 1u << 30));
+  DWORD moved = 0;
+  if (write ? WriteFile(h, p, want, &moved, &ov) : ReadFile(h, p, want, &moved, &ov)) return moved;
+  *err = win_err(GetLastError());
+#else
+  const int fd = static_cast<int>(handle);
+  ssize_t moved = 0;
+  do {
+    moved = write ? ::pwrite(fd, p, n, static_cast<off_t>(at)) : ::pread(fd, p, n, static_cast<off_t>(at));
+  } while (moved < 0 && errno == EINTR);
+  if (moved >= 0) return moved;
+  *err = std::strerror(errno);
+#endif
+  return -1;
+}
+
+void transfer_all(intptr_t handle, bool write, void* data, size_t bytes, uint64_t at) {
+  auto* p = static_cast<char*>(data);
+  while (bytes > 0) {
+    std::string why = "unexpected end of file";
+    const int64_t moved = transfer(handle, write, p, bytes, at, &why);
+    if (moved <= 0)
+      throw std::runtime_error("vision disk store: " + std::string(write ? "write" : "read") + " failed: " + why +
+                               (write ? " (check temp disk space or use --vision-device host)" : ""));
+    p += moved;
+    at += static_cast<uint64_t>(moved);
+    bytes -= static_cast<size_t>(moved);
+  }
+}
+
 }  // namespace
 
 VisionDiskStore::~VisionDiskStore() { close(); }
@@ -112,37 +150,7 @@ uint64_t VisionDiskStore::append(const void* data, size_t nbytes) {
   if (nbytes == 0) return size_;
   ensure_open();
   const uint64_t off = (size_ + 255) & ~uint64_t(255);
-  const auto* p = static_cast<const char*>(data);
-  uint64_t cur = off;
-  size_t left = nbytes;
-#ifdef _WIN32
-  HANDLE h = reinterpret_cast<HANDLE>(handle_);
-  while (left > 0) {
-    OVERLAPPED ov{};
-    ov.Offset = static_cast<DWORD>(cur);
-    ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
-    DWORD wrote = 0;
-    const DWORD want = static_cast<DWORD>(std::min<size_t>(left, 1u << 30));
-    if (!WriteFile(h, p, want, &wrote, &ov) || wrote == 0)
-      throw std::runtime_error("vision disk store: WriteFile failed: " + win_err(GetLastError()) +
-                               " (check temp disk space or use --vision-device host)");
-    p += wrote;
-    cur += wrote;
-    left -= wrote;
-  }
-#else
-  const int fd = static_cast<int>(handle_);
-  while (left > 0) {
-    const ssize_t wrote = ::pwrite(fd, p, left, static_cast<off_t>(cur));
-    if (wrote < 0 && errno == EINTR) continue;
-    if (wrote <= 0)
-      throw std::runtime_error("vision disk store: pwrite failed: " + std::string(std::strerror(errno)) +
-                               " (check temp disk space or use --vision-device host)");
-    p += wrote;
-    cur += static_cast<uint64_t>(wrote);
-    left -= static_cast<size_t>(wrote);
-  }
-#endif
+  transfer_all(handle_, /*write=*/true, const_cast<void*>(data), nbytes, off);
   size_ = off + nbytes;
   return off;
 }
@@ -219,36 +227,7 @@ void VisionDiskStore::read_at(uint64_t offset, void* dst, size_t nbytes) const {
     std::memcpy(dst, map_base_ + offset, nbytes);
     return;
   }
-  auto* p = static_cast<char*>(dst);
-  uint64_t cur = offset;
-  size_t left = nbytes;
-#ifdef _WIN32
-  HANDLE h = reinterpret_cast<HANDLE>(handle_);
-  while (left > 0) {
-    OVERLAPPED ov{};
-    ov.Offset = static_cast<DWORD>(cur);
-    ov.OffsetHigh = static_cast<DWORD>(cur >> 32);
-    DWORD got = 0;
-    const DWORD want = static_cast<DWORD>(std::min<size_t>(left, 1u << 30));
-    if (!ReadFile(h, p, want, &got, &ov) || got == 0)
-      throw std::runtime_error("vision disk store: ReadFile failed: " + win_err(GetLastError()));
-    p += got;
-    cur += got;
-    left -= got;
-  }
-#else
-  const int fd = static_cast<int>(handle_);
-  while (left > 0) {
-    const ssize_t got = ::pread(fd, p, left, static_cast<off_t>(cur));
-    if (got < 0 && errno == EINTR) continue;
-    if (got <= 0)
-      throw std::runtime_error("vision disk store: pread failed: " +
-                               std::string(got == 0 ? "unexpected EOF" : std::strerror(errno)));
-    p += got;
-    cur += static_cast<uint64_t>(got);
-    left -= static_cast<size_t>(got);
-  }
-#endif
+  transfer_all(handle_, /*write=*/false, dst, nbytes, offset);
 }
 
 }  // namespace flyx::cuda

@@ -289,6 +289,26 @@ void* flyx_seq::pageable_alloc_raw(size_t bytes) {
   return p;
 }
 
+void* flyx_seq::host_piece(size_t bytes, unsigned flags) {
+  const size_t aligned = flyx::cuda::checkpoint_align(bytes);
+  if (dry) {
+    arena_host_bytes = flyx::cuda::size_add(arena_host_bytes, aligned);
+    return reinterpret_cast<void*>(uintptr_t(256));
+  }
+  if (bytes == 0) return nullptr;
+  if (host_arena && aligned <= host_arena_cap - host_arena_off) {
+    unsigned char* p = host_arena + host_arena_off;
+    host_arena_off += aligned;
+    return p;  // zeroed once with the arena
+  }
+  void* p = nullptr;
+  host_allocs.reserve(host_allocs.size() + 1);
+  CK(flyx::cuda::cuda_alloc_pinned(&p, bytes, flags));
+  host_allocs.push_back(p);
+  std::memset(p, 0, bytes);
+  return p;
+}
+
 // The driver's allocation first.  A refused call leaves nothing behind: what it returned is freed, and its error
 // cleared (the runtime keeps it as the last error, which a later check would read as its own).  After a refused mapped
 // allocation the driver can refuse the next one at the address it picks again ("resource already mapped": Windows,

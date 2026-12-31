@@ -20,11 +20,6 @@ namespace {
 // failed may hold a round's back for long.
 constexpr auto kWatchFor = std::chrono::milliseconds(50);
 
-PleWindow window_of(const flyx_seq* s, const PleBlock& b) {
-  const auto& sc = s->sconv.at(size_t(b.state));
-  return PleWindow{sc.win, sc.replay, sc.w_stride, sc.r_stride};
-}
-
 // 2048-row slices refine every power-of-2 layer-major sub-pass width (2048, 4096, 8192, 16384), so materialize()
 // waits only for slices up to each sub-pass's end while later slices keep reading in parallel; <= 2048 stays one.
 std::vector<int> build_early_ends(int32_t n) {
@@ -560,7 +555,7 @@ bool PlePrefetcher::fetch_on_device(const Pass& ps, Lane& lane, const PleBlock& 
   if (capturing != cudaStreamCaptureStatusNone)
     throw std::logic_error("cuda: a captured prefill pass reads PLE rows it did not fetch ahead");
   const int R = ps.rows;
-  ple_hash(b.dims, window_of(s, b), buf.tokens, buf.ple_ids, R, s->P, nullptr, st);
+  ple_hash(b.dims, ple_window(s, b), buf.tokens, buf.ple_ids, R, s->P, nullptr, st);
   ids_.resize(size_mul(size_t(R), size_t(lane.heads)));
   CK(cudaMemcpyAsync(ids_.data(), buf.ple_ids, ids_.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
   CK(cudaStreamSynchronize(st));
@@ -633,7 +628,7 @@ void PlePrefetcher::ask(const Pass& ps, Lane& lane, int rows, bool last) {
   if (rows < 1 || rows > kPleRoundRows)
     throw std::logic_error("cuda: a round of " + std::to_string(rows) + " PLE rows");
   const auto& b = std::get<PleBlock>(ps.s->m->blocks[size_t(lane.block)]);
-  ple_hash(b.dims, window_of(ps.s, b), last ? ps.v.b.tokens : nullptr, lane.round_ids, rows, ps.s->P,
+  ple_hash(b.dims, ple_window(ps.s, b), last ? ps.v.b.tokens : nullptr, lane.round_ids, rows, ps.s->P,
            last ? tree_of(ps) : nullptr, ps.v.L.st, nullptr, {lane.words, last});
   if (!last) return;
   lane.asked_rows = rows;

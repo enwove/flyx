@@ -336,20 +336,13 @@ void WeightLoader::tensor_ahead(int w, bool to_host) {
     return;
   }
   if (v->dtype == FLYX_DT_BF16 && scale_of(w) == 1.0 && v->nbytes >= (size_t(1) << 20)) {
-    const auto* in = static_cast<const uint8_t*>(v->data);
-    for (size_t off = 0; off < v->nbytes; off += LoadStaging::kBytes)
-      reads_.ahead(in, in + off, std::min<size_t>(LoadStaging::kBytes, size_t(v->nbytes) - off));
+    pieces_ahead(v->data, v->nbytes);
     return;
   }
   if (v->dtype == FLYX_DT_NVFP4 && v->nbytes >= (size_t(1) << 20)) {
-    const auto* in = static_cast<const uint8_t*>(v->data);
-    for (size_t off = 0; off < v->nbytes; off += LoadStaging::kBytes)
-      reads_.ahead(in, in + off, std::min<size_t>(LoadStaging::kBytes, size_t(v->nbytes) - off));
-    if (const auto* sc = weights_[w].scale; sc && sc->data && sc->nbytes >= (size_t(1) << 20)) {
-      const auto* sin = static_cast<const uint8_t*>(sc->data);
-      for (size_t off = 0; off < sc->nbytes; off += LoadStaging::kBytes)
-        reads_.ahead(sin, sin + off, std::min<size_t>(LoadStaging::kBytes, size_t(sc->nbytes) - off));
-    }
+    pieces_ahead(v->data, v->nbytes);
+    if (const auto* sc = weights_[w].scale; sc && sc->data && sc->nbytes >= (size_t(1) << 20))
+      pieces_ahead(sc->data, sc->nbytes);
   }
 }
 
@@ -431,21 +424,31 @@ void WeightLoader::parallel_memcpy(void* dst, const void* src, size_t bytes) {
   });
 }
 
+void WeightLoader::pieces_ahead(const void* file, size_t bytes) {
+  const auto* in = static_cast<const uint8_t*>(file);
+  for (size_t off = 0; off < bytes; off += LoadStaging::kBytes)
+    reads_.ahead(in, in + off, std::min(LoadStaging::kBytes, bytes - off));
+}
+
+template <class Fn>
+void WeightLoader::each_piece(const void* file, size_t bytes, Fn&& fn) {
+  pieces_ahead(file, bytes);
+  for (size_t off = 0; off < bytes; off += LoadStaging::kBytes) {
+    const size_t n = std::min(LoadStaging::kBytes, bytes - off);
+    auto piece = reads_.get(static_cast<const uint8_t*>(file) + off, n);
+    fn(off, n, piece.data());
+  }
+}
+
 void WeightLoader::copy_host_from_file(void* dst, const void* src, size_t bytes, bool use_reads) {
   if (bytes == 0) return;
   if (!use_reads || !reads_.active()) {
     parallel_memcpy(dst, src, bytes);
     return;
   }
-  const auto* in = static_cast<const uint8_t*>(src);
-  auto* out = static_cast<uint8_t*>(dst);
-  for (size_t off = 0; off < bytes; off += LoadStaging::kBytes)
-    reads_.ahead(in, in + off, std::min(LoadStaging::kBytes, bytes - off));
-  for (size_t off = 0; off < bytes; off += LoadStaging::kBytes) {
-    const size_t n = std::min(LoadStaging::kBytes, bytes - off);
-    auto piece = reads_.get(in + off, n);
-    parallel_memcpy(out + off, piece.data(), n);
-  }
+  each_piece(src, bytes, [&](size_t off, size_t n, const uint8_t* piece) {
+    parallel_memcpy(static_cast<uint8_t*>(dst) + off, piece, n);
+  });
 }
 
 void WeightLoader::upload_f32_fill(float* dst, size_t count, float value, bool to_host) {
@@ -562,18 +565,12 @@ void WeightLoader::upload_staged(void* dst, const void* src, size_t bytes) {
     return;
   }
   LoadStaging& S = staging();
-  const auto* in = static_cast<const uint8_t*>(src);
-  auto* out = static_cast<uint8_t*>(dst);
-  for (size_t off = 0; off < bytes; off += LoadStaging::kBytes)
-    reads_.ahead(in, in + off, std::min(LoadStaging::kBytes, bytes - off));
-  for (size_t off = 0; off < bytes; off += LoadStaging::kBytes) {
-    const size_t n = std::min(LoadStaging::kBytes, bytes - off);
+  each_piece(src, bytes, [&](size_t off, size_t n, const uint8_t* piece) {
     LoadStaging::Slot& slot = S.take();
-    auto piece = reads_.get(in + off, n);
-    parallel_memcpy(slot.buf, piece.data(), n);
-    S.send(out + off, slot.buf, n);
+    parallel_memcpy(slot.buf, piece, n);
+    S.send(static_cast<uint8_t*>(dst) + off, slot.buf, n);
     S.sent(slot);
-  }
+  });
 }
 
 void WeightLoader::put_bf16(bf16* dst, int w, const RowOrder& order, bool host) {

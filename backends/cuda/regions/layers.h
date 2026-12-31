@@ -319,6 +319,7 @@ inline int eagle4_tree_cands(int beam, int vocab) { return std::max(beam, std::m
 void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused = false);
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused = false);
 void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused = false);
+PleWindow ple_window(const flyx_seq* s, const PleBlock& b);  // the block's token window in the sequence's state
 void ple_layer(const Pass& ps, const PleBlock& b, bool fused = false);
 void hc_layer(const Pass& ps, const HcBlock& hc, bool fused = false);
 void flush_pending_hc_scatter(const Pass& ps);
