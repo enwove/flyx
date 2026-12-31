@@ -85,7 +85,8 @@ void cold_bf16_project(const uint8_t* rows, size_t stride, int c0, int c1, int c
 inline size_t cold_split_scratch_bytes(int cols) { return size_t((cols + 31) / 32) * 34 + 32; }
 // The CPU path's gate|up activation of n columns as situ_exact.h computes it (moe_situ=exact: within 8 ulp of float64);
 // built where nothing fuses its roundings (cold_q8.cpp).
-void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out);
+void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out,
+                     CpuIsa isa = CpuIsa::avx512);
 // A gateless expert's activation of n up columns: situ_exact::relu2, the GPU's (limit 0: the plain square), bit for
 // bit.  False where a result is not finite: HybridPool refuses such a visit.
 bool cold_relu2(const float* up, int n, float limit, float* out, CpuIsa isa = CpuIsa::avx512);

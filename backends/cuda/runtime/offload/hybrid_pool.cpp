@@ -560,13 +560,13 @@ bool HybridPool::take_chunk(int worker_index) {
             const size_t q = size_t(hj.out_rows[r]);
             float* gu = v.gu_scratch.data() + q * v.N;
             if (v.down_dtype == kColdBf16Rows) {
-              cold_situ_exact(gu, gu + v.I, v.I, v.situ_beta, v.situ_linear_beta, gu);
+              cold_situ_exact(gu, gu + v.I, v.I, v.situ_beta, v.situ_linear_beta, gu, isa_);
               cold_bf16_pack(gu, v.I, v.act.f32.data() + q * cold_bf16_packed_values(v.I), isa_);
               continue;
             }
             float* act = v.act.f32.data() + q * size_t(v.I);
             if (!v.gateless) {
-              cold_situ_exact(gu, gu + v.I, v.I, v.situ_beta, v.situ_linear_beta, act);
+              cold_situ_exact(gu, gu + v.I, v.I, v.situ_beta, v.situ_linear_beta, act, isa_);
             } else if (!cold_relu2(gu, v.I, v.act_limit, act, isa_)) {
               v.failed.store(true, std::memory_order_relaxed);  // not finite: the GPU computes the visit
               break;

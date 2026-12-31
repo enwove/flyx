@@ -314,7 +314,7 @@ const Q8Set* avx512_set() {
   static constexpr SplitTiles q8_split = q8_0_split512_tiles<Dot>(std::make_index_sequence<kMaxTile>());
   static constexpr SplitTiles mx_split = mxfp4_split512_tiles<Dot>(std::make_index_sequence<kMaxTile>());
   static constexpr Q8Set set{&nvfp4_ggml512<Dot>, &q8_0_ggml512<Dot>, &nv_split, &q8_split, &mx_split, &pack_rows,
-                             &relu2_rows};
+                             &situ_values, &relu2_rows};
   return &set;
 }
 

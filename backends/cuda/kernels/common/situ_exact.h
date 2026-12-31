@@ -99,8 +99,11 @@ constexpr float kHalfLn2 = 0.346573591f;           // ln2 / 2, rounded
 constexpr float kInvFact9 = 2.75573188e-06f, kInvFact8 = 2.48015876e-05f, kInvFact7 = 0.000198412701f;
 constexpr float kInvFact6 = 0.00138888892f, kInvFact5 = 0.00833333377f, kInvFact4 = 0.0416666679f;
 constexpr float kInvFact3 = 0.166666672f;
+constexpr float kExpHighest = 88.7228394f;    // past it e^x is over FLT_MAX
+constexpr float kExpLowest = -103.972084f;    // below it e^x is under half the smallest subnormal
 constexpr float kTanhLinear = 2.44140625e-4f;  // 2^-12: tanh(z) = z within half an ulp below it
 constexpr float kTanhOne = 9.1f;               // tanh rounds to 1 from 9.01 on
+constexpr float kGeluCube = 0.044715f, kGeluScale = 1.5957691f;  // 2 z = kGeluScale (g + kGeluCube g^3): situ
 // e^r - 1 for |r| <= ln2 / 2: r (1 + r (1/2! + r (1/3! + ... + r / 9!))).
 FLYX_SITU_FN float expm1_small(float r) {
   float p = kInvFact9;
@@ -123,8 +126,8 @@ FLYX_SITU_FN float reduced_expm1(float x, float k) {
 // e^x, the sequence above; NaN stays NaN.
 FLYX_SITU_FN float exp(float x) {
   if (!(x == x)) return x;
-  if (x > 88.7228394f) return from_bits(0x7f800000u);  // past FLT_MAX's log
-  if (x < -103.972084f) return 0.f;                     // under half the smallest subnormal
+  if (x > kExpHighest) return from_bits(0x7f800000u);
+  if (x < kExpLowest) return 0.f;
   const float kf = nearest(mul(x, kLog2e));
   const float p = add(1.f, reduced_expm1(x, kf));
   int k = int(kf);
@@ -171,7 +174,7 @@ FLYX_SITU_FN float situ(float g, float u, float beta, float linear_beta) {
     const float lin = linear_beta > 0.f ? mul(linear_beta, tanh(div(u, linear_beta))) : u;
     return mul(act, lin);
   }
-  const float z2 = beta < 0.f ? mul(1.5957691f, fma(mul(mul(0.044715f, g), g), g, g)) : g;
+  const float z2 = beta < 0.f ? mul(kGeluScale, fma(mul(mul(kGeluCube, g), g), g, g)) : g;
   return mul(div(g, add(1.f, exp(-z2))), u);
 }
 

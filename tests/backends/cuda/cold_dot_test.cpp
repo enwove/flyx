@@ -30,6 +30,7 @@
 #include "backends/cuda/runtime/row_pool.h"
 #include <vector>
 
+#include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include <atomic>
@@ -1120,6 +1121,31 @@ int main() {
       cuda::cold_situ_exact(gelu4, u4, 4, -1.f, 0.f, out);
       test::check(std::isnan(out[0]) && out[1] == inf && out[2] == 0.f && out[3] == 0.f,
                   "exact GELU: NaN, infinity, a value far below 0 and zeros");
+      // Every instruction set's bits are the scalar form's, over exp's and tanh's ranges and their ends, a tail of
+      // fewer than eight values too, and in place.
+      std::vector<float> g = {nan, inf, -inf, 0.f, -0.f, 1e-40f, -1e-40f, 2.44140625e-4f, 0.17f, 0.18f, 9.1f, 88.722f,
+                              88.723f, 87.3f, -87.4f, -88.7f, -103.9f, -103.98f, 104.f, 1e30f, -1e30f, 54.6f};
+      while (g.size() < 4003)
+        g.push_back(std::ldexp(float(int(rng() % 2000001) - 1000000) / 1e6f, int(rng() % 16) - 8));
+      std::vector<float> u = g, r(g.size());
+      std::shuffle(u.begin(), u.end(), rng);
+      for (const CpuIsa isa : {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512})
+        for (const auto& [beta, lb] :
+             {std::pair{6.f, 8.f}, std::pair{6.f, 0.f}, std::pair{0.f, 0.f}, std::pair{-1.f, 0.f}}) {
+          const auto same = [&] {
+            for (size_t i = 0; i < g.size(); ++i) {
+              const float want = cuda::situ_exact::situ(g[i], u[i], beta, lb);
+              if (std::isnan(want) ? !std::isnan(r[i]) : std::memcmp(&want, &r[i], 4) != 0) return false;
+            }
+            return true;
+          };
+          cuda::cold_situ_exact(g.data(), u.data(), int(g.size()), beta, lb, r.data(), isa);
+          const bool apart = same();
+          r = g;
+          cuda::cold_situ_exact(r.data(), u.data(), int(g.size()), beta, lb, r.data(), isa);
+          test::check(apart && same(), "exact activation, beta " + std::to_string(beta) + ", instruction set " +
+                                           std::to_string(int(isa)) + ": the scalar form's bits");
+        }
     }
 
     // HybridPool::start() with small column counts (half < 32 and down_N < 32): must clamp cleanly without UB and

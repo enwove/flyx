@@ -45,6 +45,8 @@ using SplitTile = void (*)(const uint8_t* codes, const uint8_t* scales, const Pa
 using SplitTiles = std::array<SplitTile, kMaxTile>;
 using Pack = void (*)(const ColdQ8* const* in, int n, int cols, uint8_t* buffer, Packed* out);
 
+// situ_exact::situ of n gate and up values (whole eights; cold_situ_exact).
+using Situ = void (*)(const float* gate, const float* up, int n, float beta, float linear_beta, float* out);
 // situ_exact::relu2 of n values (whole eights); false where a result is not finite (cold_relu2).
 using Relu2 = bool (*)(const float* v, int n, float limit, float* out);
 
@@ -60,6 +62,7 @@ struct Q8Set {
   const SplitTiles* q8_0_split;
   const SplitTiles* mxfp4_split;
   Pack pack;
+  Situ situ;
   Relu2 relu2;
   Mxfp4Nonnegative mxfp4_nonnegative = nullptr;
 };

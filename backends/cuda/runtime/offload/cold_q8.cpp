@@ -374,8 +374,12 @@ float cold_split_q8_dot(int dtype, const uint8_t* codes, const uint8_t* scales, 
   return sum;
 }
 
-void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out) {
-  for (int i = 0; i < n; ++i) out[i] = situ_exact::situ(gate[i], up[i], beta, linear_beta);
+void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out,
+                     CpuIsa isa) {
+  const Q8Set* set = simd_set(isa, true);
+  const int whole = set ? n / 8 * 8 : 0;
+  if (whole) set->situ(gate, up, whole, beta, linear_beta, out);
+  for (int i = whole; i < n; ++i) out[i] = situ_exact::situ(gate[i], up[i], beta, linear_beta);
 }
 
 bool cold_relu2(const float* up, int n, float limit, float* out, CpuIsa isa) {

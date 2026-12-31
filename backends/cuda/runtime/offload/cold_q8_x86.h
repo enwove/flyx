@@ -9,6 +9,7 @@
 #include <immintrin.h>
 
 #include <cstring>
+#include <limits>
 #include <utility>
 
 #include "backends/cuda/kernels/common/situ_exact.h"  // its constants alone: its functions are the baseline's
@@ -416,32 +417,83 @@ bool mxfp4_nonnegative(const uint8_t* codes, size_t code_stride, const uint8_t* 
   return true;
 }
 
-// ---- the squared ReLU (cold_q8.cpp relu2_scalar) --------------------------------------------------------------------
+// ---- the experts' activations (situ_exact.h) ------------------------------------------------------------------------
+// Eight values at a time through situ_exact.h's operations in its order, every branch computed and each value's own
+// taken: the scalar form's bits.
 
-// situ_exact::tanh of eight values (a NaN stays one; relu2_rows uses no result of a value <= 0): its operations in its
-// order, every branch computed and each value's own taken.  2 a below ln2 / 2 goes through the series as it is, without
-// exp's reduction and scaling.
-FLYX_SIMD_INLINE __m256 tanh_positive(__m256 a) {
+FLYX_SIMD_INLINE __m256 all(float c) { return _mm256_set1_ps(c); }
+FLYX_SIMD_INLINE __m256 power_of_two(__m256i k) {
+  return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(k, _mm256_set1_epi32(127)), 23));
+}
+FLYX_SIMD_INLINE __m256 nearest_log2(__m256 x) {
+  return _mm256_round_ps(_mm256_mul_ps(x, all(situ_exact::kLog2e)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+}
+// x less k ln2.
+FLYX_SIMD_INLINE __m256 reduced(__m256 x, __m256 k) {
+  return _mm256_fnmadd_ps(k, all(situ_exact::kLn2Lo), _mm256_fnmadd_ps(k, all(situ_exact::kLn2Hi), x));
+}
+FLYX_SIMD_INLINE __m256 expm1_small(__m256 r) {
   namespace se = situ_exact;
-  const auto all = [](float c) { return _mm256_set1_ps(c); };
-  const __m256 x = _mm256_add_ps(a, a), one = all(1.f);
-  const __m256 k = _mm256_round_ps(_mm256_mul_ps(x, all(se::kLog2e)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-  const __m256 reduced = _mm256_fnmadd_ps(k, all(se::kLn2Lo), _mm256_fnmadd_ps(k, all(se::kLn2Hi), x));
-  const __m256 small = _mm256_cmp_ps(x, all(se::kHalfLn2), _CMP_LT_OQ);
-  const __m256 r = _mm256_blendv_ps(reduced, x, small);
   __m256 p = all(se::kInvFact9);
   for (const float c : {se::kInvFact8, se::kInvFact7, se::kInvFact6, se::kInvFact5, se::kInvFact4, se::kInvFact3, 0.5f,
                         1.f})
     p = _mm256_fmadd_ps(p, r, all(c));
-  p = _mm256_mul_ps(p, r);
+  return _mm256_mul_ps(p, r);
+}
+
+// situ_exact::exp.  2^k in two halves whatever k is: only the second product rounds, and only a subnormal result.
+FLYX_SIMD_INLINE __m256 exp_of(__m256 x) {
+  const __m256 kf = nearest_log2(x), p = _mm256_add_ps(all(1.f), expm1_small(reduced(x, kf)));
+  const __m256i k = _mm256_cvtps_epi32(kf), half = _mm256_srai_epi32(k, 1);
+  __m256 y = _mm256_mul_ps(_mm256_mul_ps(p, power_of_two(half)), power_of_two(_mm256_sub_epi32(k, half)));
+  y = _mm256_blendv_ps(y, all(std::numeric_limits<float>::infinity()),
+                       _mm256_cmp_ps(x, all(situ_exact::kExpHighest), _CMP_GT_OQ));
+  y = _mm256_andnot_ps(_mm256_cmp_ps(x, all(situ_exact::kExpLowest), _CMP_LT_OQ), y);
+  return _mm256_blendv_ps(y, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
+}
+FLYX_SIMD_INLINE __m256 one_plus_exp_minus(__m256 x) {
+  return _mm256_add_ps(all(1.f), exp_of(_mm256_xor_ps(x, all(-0.f))));
+}
+
+// situ_exact::tanh of values of 0 or above (a NaN stays one).  2 a below ln2 / 2 goes through the series as it is,
+// without exp's reduction and scaling.
+FLYX_SIMD_INLINE __m256 tanh_positive(__m256 a) {
+  namespace se = situ_exact;
+  const __m256 x = _mm256_add_ps(a, a), one = all(1.f), k = nearest_log2(x);
+  const __m256 small = _mm256_cmp_ps(x, all(se::kHalfLn2), _CMP_LT_OQ);
+  const __m256 p = expm1_small(_mm256_blendv_ps(reduced(x, k), x, small));
   // 2^k: k is 0 .. 26 below kTanhOne, and no value above it takes the result.
-  const __m256 scale =
-      _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k), _mm256_set1_epi32(127)), 23));
-  const __m256 wide = _mm256_sub_ps(_mm256_mul_ps(_mm256_add_ps(one, p), scale), one);
+  const __m256 wide =
+      _mm256_sub_ps(_mm256_mul_ps(_mm256_add_ps(one, p), power_of_two(_mm256_cvtps_epi32(k))), one);
   const __m256 e = _mm256_blendv_ps(wide, p, small);
   __m256 t = _mm256_div_ps(e, _mm256_add_ps(e, all(2.f)));
   t = _mm256_blendv_ps(t, a, _mm256_cmp_ps(a, all(se::kTanhLinear), _CMP_LT_OQ));
   return _mm256_blendv_ps(t, one, _mm256_cmp_ps(a, all(se::kTanhOne), _CMP_GE_OQ));
+}
+FLYX_SIMD_INLINE __m256 tanh_of(__m256 z) {
+  const __m256 sign = _mm256_and_ps(z, all(-0.f));
+  return _mm256_or_ps(tanh_positive(_mm256_xor_ps(z, sign)), sign);
+}
+
+void situ_values(const float* gate, const float* up, int n, float beta, float linear_beta, float* out) {
+  const __m256 b = all(beta), lb = all(linear_beta);
+  for (int i = 0; i < n; i += 8) {
+    const __m256 g = _mm256_loadu_ps(gate + i);
+    __m256 u = _mm256_loadu_ps(up + i), act;
+    if (beta > 0.f) {
+      const __m256 bent = _mm256_mul_ps(b, tanh_of(_mm256_div_ps(g, b)));
+      act = _mm256_mul_ps(bent, _mm256_div_ps(all(1.f), one_plus_exp_minus(g)));
+      if (linear_beta > 0.f) u = _mm256_mul_ps(lb, tanh_of(_mm256_div_ps(u, lb)));
+    } else {
+      __m256 z2 = g;
+      if (beta < 0.f) {
+        const __m256 square = _mm256_mul_ps(_mm256_mul_ps(all(situ_exact::kGeluCube), g), g);
+        z2 = _mm256_mul_ps(all(situ_exact::kGeluScale), _mm256_fmadd_ps(square, g, g));
+      }
+      act = _mm256_div_ps(g, one_plus_exp_minus(z2));
+    }
+    _mm256_storeu_ps(out + i, _mm256_mul_ps(act, u));
+  }
 }
 
 bool relu2_rows(const float* v, int n, float limit, float* out) {
@@ -489,7 +541,7 @@ const Q8Set* avx2_set() {
   static constexpr SplitTiles q8_split = q8_0_split_tiles<Dot>(std::make_index_sequence<kMaxTile>());
   static constexpr SplitTiles mx_split = mxfp4_split_tiles<Dot>(std::make_index_sequence<kMaxTile>());
   static constexpr Q8Set set{&nvfp4_ggml<Dot>, &q8_0_ggml<Dot>, &nv_split, &q8_split, &mx_split, &pack_rows,
-                             &relu2_rows, &mxfp4_nonnegative<Dot>};
+                             &situ_values, &relu2_rows, &mxfp4_nonnegative<Dot>};
   return &set;
 }
 
