@@ -604,7 +604,7 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
   }
   // Multi-row gather reserves a per-session bounce buffer (multi_cap * K experts), displacing resident experts or
   // eating post-publish VRAM slack. Shrink multi_cap once against post-publish VRAM headroom (before sessions allocate,
-  // since layers.cpp supports copy_slots < M with per-expert in-place fallback) and disable multi-row gather unless its
+  // since moe.cpp supports copy_slots < M with per-expert in-place fallback) and disable multi-row gather unless its
   // aggregate per-round saving exceeds the conservative PCIe opportunity cost of the experts that bounce buffer
   // displaces.
   const int planned_multi = std::min(FLYX_MAX_ROWS, std::max(1, m->round_rows));
@@ -691,7 +691,7 @@ namespace {
 // (gather_reserve.h).  Neither the moe's enabled flags (false until the first decode publish enables them, after a
 // first session's sequence is built) nor its paged_all_resident (the prefill plan's, at that build) decides here:
 // both are phase=1 / decode facts the build cannot read yet, and update_paged_gather_flags prices the layer again
-// for the decode plan when it publishes.  The structural checks are the round's own (layers.cpp sep_gather, via
+// for the decode plan when it publishes.  The structural checks are the round's own (moe.cpp sep_gather, via
 // paged_gather_shape_refusal) and update's fits (separate_gather_fits against the sequences' scratch).
 int reserve_separate_gather_rows_for(const flyx_bmodel* m, const PagedWeightsState& st, const ExpertLayer& el,
                                      int planned_rows) {
@@ -750,7 +750,7 @@ int max_paged_gather_rows(const flyx_bmodel* m, int planned_rows) {
   }
   if (best > 0 && m->verbose && !st.from_test) {
     // Reserved (this sizing) is not enabled (update_paged_gather_flags at the decode publish, printed there) and
-    // not run (layers.cpp's round): the three lines are told apart by their wording.
+    // not run (moe.cpp's round): the three lines are told apart by their wording.
     static std::atomic<bool> told_reserve{false};
     if (!told_reserve.exchange(true))
       std::fprintf(stderr, "flyx-cuda: paged gather scratch reserved rows=%d (flags publish at decode)\n", best);

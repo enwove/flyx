@@ -875,7 +875,7 @@ void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool ca
 }
 
 // The out projection's input at head dim 512 (Gemma 4's global layers), which an attention layer has attention()
-// write itself in a pass that attention_flash_takes says the tensor-core prefill takes (regions/layers.cpp): with no
+// write itself in a pass that attention_flash_takes says the tensor-core prefill takes (regions/attention.cpp): with no
 // output attention() leaves the rows where split_out puts them, in bf16 the bits the prefill GEMM stages from its
 // float32 rows, in float32 (a scratch that keeps them for NVFP4 inputs) those rows' bits, and gemm_presplit on them
 // gives gemm's bits on those rows; passes of 17 to 100 rows (part of a tile of 64, a tile, a tile and part of the
@@ -3394,7 +3394,7 @@ void test_pageable_kv_ops() {
         CK(cudaMemset(dgot, 0, size_t(rows) * nh * hd * sizeof(float)));
         SplitWindow sw;
         int launches = 0;
-        auto swap_state = [&] {  // as regions/layers.cpp attn_windows does before every launch
+        auto swap_state = [&] {  // as regions/attention.cpp attn_windows does before every launch
           sw.state = split_st + size_t(launches & 1) * plane;
           sw.carry = split_st + size_t((launches + 1) & 1) * plane;
           ++launches;

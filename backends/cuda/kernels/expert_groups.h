@@ -81,7 +81,7 @@ void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& 
                                  int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped = 0,
                                  SharedExpertSum shared = {}, int terms = kMoeA4Terms);
 // moe_bank_down_grouped_nvfp4 with `shared` for a prefill pass whose next node, in the same step, takes the sum
-// (regions/layers.cpp: the HC SCATTER after the MoE, hc_moe_scatter): where one chunk of the W4A4 path holds every
+// (regions/hc.cpp: the HC SCATTER after the MoE, hc_moe_scatter): where one chunk of the W4A4 path holds every
 // row, its binary16 pairs stay in sc->down16 and nothing is summed (true: the caller owes moe_sum_slots_shared's sum
 // of them, or a fused consumer's of the same bits); else the sum is done as moe_bank_down_grouped_nvfp4 does it (false).
 bool moe_bank_down_grouped_nvfp4_keep(const float* act, int ld_act, const ExpertMat& W_meta,

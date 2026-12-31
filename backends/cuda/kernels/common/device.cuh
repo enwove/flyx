@@ -383,7 +383,7 @@ struct Out {
   // W4A4 kernels round once from these values
   float* f32 = nullptr;
   // [rows][K] in float32 beside whichever form the GEMM reads (null: none): the rows a block's adapters read
-  // (regions/layers.cpp norm_project_adapted, lora_begin) when the GEMM's own input is in 8 bits or bf16 pairs.
+  // (regions/adapters.cpp norm_project_adapted, lora_begin) when the GEMM's own input is in 8 bits or bf16 pairs.
   // Written by put, put_q8, put_q8_groups and put_q8_pairs where their ALSO is true: the producers handed it
   // (rmsnorm_split, swiglu_split, gdn_round's gated norm, k_attention_combine, round_glu) take those; every other
   // kernel leaves the store out of its code.

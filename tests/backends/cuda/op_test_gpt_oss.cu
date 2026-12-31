@@ -695,7 +695,7 @@ void moe_tiles_case(int E, int top_k, int H, int I, int R, In in, int tile) {
   free_experts(w_dn);
 }
 
-// A paged layer's experts as its rounds read them (layers.cpp moe_layer's paged groups): groups of G experts, the
+// A paged layer's experts as its rounds read them (moe.cpp moe_layer's paged groups): groups of G experts, the
 // first dev_groups in device memory and the others read in place from mapped host memory, through an
 // ExpertGroupTable.  The grouped dp4a GEMMs read the experts' biases by the layer's expert ids (the gate|up ones in
 // the activation, fused in the GEMM or by moe_act_rows after it; the down ones in the weighted sum), and give the

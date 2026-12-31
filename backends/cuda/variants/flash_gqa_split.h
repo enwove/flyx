@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Shared split-KV reachability and partial-workspace sizing helpers shared across execution (layers.cpp)
+// Shared split-KV reachability and partial-workspace sizing helpers shared across execution (attention.cpp)
 // and allocation (state.cpp).
 #pragma once
 

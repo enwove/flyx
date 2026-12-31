@@ -103,14 +103,14 @@ every projection is NVFP4 (those GEMMs read the high plane alone):
 ``nvfp4_planes_kib = 16``, KiB into the round set's scratch, inherited the same
 way, else 0 (lay_out in kernels/common/launch.cu); it changes no bit either.
 And how many guessed experts a round asks L2 for before a sparse MoE
-(regions/layers.cpp: rel_attn_layer), a
+(regions/rel_attention.cpp: rel_attn_layer), a
 one-row round ``guess_experts = 5`` and a round of more rows ``prefetch_experts
 = 6``; and from how many blocks at once a launch's weights are asked of L2 ahead
 of it (blocks_ahead in kernels/moe.cu: a block's requests reach L2
 one after another, so the blocks set the rate the bytes are asked at), a
 relative attention group's input projections ``ahead_blocks = 8`` (as the
 block starts), a gated delta net's output projection in GGML blocks
-``gdn_ahead_blocks = 8`` (as its mixer starts: regions/layers.cpp: gdn_layer)
+``gdn_ahead_blocks = 8`` (as its mixer starts: regions/gdn.cpp: gdn_layer)
 and a gated delta net or attention block's input projection in GGML blocks
 ``mixer_ahead_blocks = 8`` (as the MoE block before it ends: regions/plan.cpp:
 before_node): each the table's own alone (a count is one GPU's
@@ -162,7 +162,7 @@ And whether a round's side stream goes ahead of the stream it forks from,
 ``side_ahead = true`` (BackendOptions::side_ahead: the side stream at the
 device's greatest priority, a round's graphs with their kernels' priorities,
 and a MoE round's shared expert on it from the layer's input read, beside the
-router; backend.h create_side, regions/layers.cpp MoeRun::shared_from_read): a
+router; backend.h create_side, regions/moe.cpp MoeRun::shared_from_read): a
 table's own, which no table inherits and no GPU that runs the table as its
 architecture's takes, else off (the side stream at the default priority, and
 the shared expert after the routing); it changes no bit.
@@ -192,7 +192,7 @@ And whether a MoE round's Hyper-Connection scatter after the routed experts
 reads its inputs but their rows, and computes the shared expert's gate, before
 it waits for their down projection (kernels/hyper_connection.cu:
 hc_moe_scatter_rmsnorm's inputs_ahead; BackendOptions::scatter_ahead,
-regions/layers.cpp MoeRun::leave), ``scatter_ahead = true``: a table's own,
+regions/moe.cpp MoeRun::leave), ``scatter_ahead = true``: a table's own,
 which no table inherits and no GPU that runs the table as its architecture's
 takes (a GPU without it reads them after the wait); it changes no bit.
 And whether a DFlash2 drafter's round runs its context step on the rows kept

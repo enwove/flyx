@@ -12,8 +12,9 @@
 //   runtime/runner.cpp  rounds (graphs, the token ring), waiting, rollback, checkpoints
 //   runtime/adaptive_graph.cpp  an adaptive round's conditional graph: drafting, the device's stop, its verify branch
 //   runtime/graphs.cpp  what the round graphs take of the device's memory, a session's room for them
-//   regions/            what each node runs on its block (layers.cpp), a GEMM on a weight (linear.cpp),
-//                       plans: which blocks the kernels take, lower() and running a plan (plan.cpp)
+//   regions/            what each node runs on its block (layers.h; a file a kind of layer: attention.cpp, moe.cpp,
+//                       drafters.cpp, ...; layers.cpp what they share), a GEMM on a weight (linear.cpp), plans: which
+//                       blocks the kernels take, lower() and running a plan (plan.cpp)
 // The kernels they launch are declared in kernels/launchers/ (built by nvcc into a static library).
 #pragma once
 
@@ -214,7 +215,7 @@ inline void destroy_side(SideStream& s) {
 //                         stage_window=N: with strata or auto, a staging's positions (16384)
 //   stage_dma=0           use staging kernels for host Strata prefixes and historical prefill KV windows
 //   hc_wide16=0           a prefill pass of more than 16 rows keeps its hyper-connection streams (hc_wide) in
-//                         float32, not bf16 (regions/layers.cpp hc_wide16_pass): an off switch for measurement
+//                         float32, not bf16 (regions/hc.cpp hc_wide16_pass): an off switch for measurement
 //   strata_copy_slots=2|3 host Strata copies staged at once with stage_ahead=1 (default 2, no more than there are): the
 //                         copy ring's bytes, this many whole copies' or twice as many chunks' (and more where the pool
 //                         holds them anyway)
@@ -280,13 +281,13 @@ struct BackendOptions {
   bool profile = false, graphs = true, fusion = true;
   // A round's side stream ahead of the stream it forks from (create_side's `ahead`): at the device's greatest priority,
   // its graphs instantiated with their kernels' priorities (runner.cpp instantiate), and a MoE round's shared expert on
-  // it from the layer's input read on, beside the router and the routing (regions/layers.cpp MoeRun::shared_from_read).
+  // it from the layer's input read on, beside the router and the routing (regions/moe.cpp MoeRun::shared_from_read).
   // The same kernels on the same inputs, so the same bits.  The GPU's own table's side_ahead (the schedule its rounds
   // were timed with; take_table_counts) unless option side_ahead says.
   bool side_ahead = false;
   // A MoE round's Hyper-Connection scatter after the routed experts (hc_moe_scatter_rmsnorm, where the shared expert
   // ran on the side stream and the routed experts' grouped dp4a down projection, which waits before it triggers, is
-  // the last kernel before it: regions/layers.cpp MoeRun::leave) reads its inputs but the experts' rows, and computes
+  // the last kernel before it: regions/moe.cpp MoeRun::leave) reads its inputs but the experts' rows, and computes
   // the shared expert's gate, before it waits for that projection (its inputs_ahead).  The same operations in the
   // same order, so the same bits.  The GPU's own table's scatter_ahead (the schedule its rounds were timed with;
   // take_table_counts) unless option scatter_ahead says.
@@ -2351,7 +2352,7 @@ struct flyx_seq {
   void qsa_copy_packed(const flyx::cuda::QsaCache& c, const flyx::cuda::KvRef& r, int lo, int hi, cudaStream_t on);
   void *qsa_enc_k = nullptr, *qsa_enc_v = nullptr;
   int qsa_enc_cap = 0;
-  // A prompt pass's QSA rows go to host memory on qsa_side (layers.cpp; a session that runs passes has it), copies
+  // A prompt pass's QSA rows go to host memory on qsa_side (attention.cpp; a session that runs passes has it), copies
   // qsa_join puts the session's stream after (when the pass ends, and before anything else touches those cells).
   flyx::cuda::SideStream qsa_side{};
   bool qsa_copying = false;

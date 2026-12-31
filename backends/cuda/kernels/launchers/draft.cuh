@@ -204,7 +204,7 @@ void selector_tree(const DevParams* P, const int* cand, const float* unary, int 
                    TreeRows* tree, cudaStream_t st, float softcap, int softcap_mode,
                    const flyx_tree_calibration* calib = nullptr, float* prob_out = nullptr,
                    float* margin_out = nullptr, float* pairs = nullptr);
-// DSpine (kernels/dspine.cu, ops/dspine/ref.h; regions/layers.cpp's dspine_block runs them between its GEMMs).
+// DSpine (kernels/dspine.cu, ops/dspine/ref.h; regions/drafters.cpp's dspine_block runs them between its GEMMs).
 // The bridge's write after a layer: per row rms = sqrt(mean(x^2)) and xn = x / (rms + eps) (the read GEMM's input);
 // the read rows' codes in place (row 0: sqrt(C) codebook[P->anchor]; else sqrt(C) u / (|u| + eps)); the messages
 // from the gate | pred | prev rows [rows][3R] (m_0 = 0, m_r = sigmoid(q_r + s_{r-1} + bias) * v_{r-1}; g, when not

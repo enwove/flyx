@@ -167,7 +167,7 @@ void test_prefill_tc(int tuned, const KernelOptions& base, const Scratch& scratc
           run(tuned) == run(-1));
   }
   // This GEMM is a controller's own launch.  Where the table names its configuration, a block's controllers take
-  // it one after the other (regions/layers.cpp, apply_loop_ctrls through loop_ctrl_down_takes) and not the kernel of
+  // it one after the other (regions/rel_attention.cpp apply_loop_ctrls, loop_ctrl_down_takes) and not the kernel of
   // all their down projections together (loop_ctrl_down, option loop_ctrl_stack), which no table configures.
   {
     KernelOptions o = base;

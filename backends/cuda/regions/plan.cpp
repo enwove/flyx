@@ -98,7 +98,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
         m->opt.qsa_host_store != kQsaStoreExact)
       return no("qsa_host_store other than auto/exact is not supported with --kv nvfp4 "
                 "(NVFP4 K/V is already 4-bit packed in host memory)");
-    // A QSA layer reads NVFP4 and FP8 caches of any shape (qsa_selected_attention, in prompt passes too: layers.cpp).
+    // A QSA layer reads NVFP4 and FP8 caches of any shape (qsa_selected_attention; prompt passes too: attention.cpp).
     if (kv_spec.nvfp4() && a->index_state < 0 && !kv_nvfp4_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
       return no(m->opt.kernels.attention == kAttnPerHead
                     ? "the option attention=head reads binary16 K/V caches only (--kv 16)"
@@ -107,7 +107,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
                       "block has " + std::to_string(a->nh / a->nkv) + " (" + std::to_string(a->nh) + " over " +
                       std::to_string(a->nkv) + ") at head dim " + std::to_string(a->hd) +
                       " (--kv fp8 or 16)" + more_shapes());
-    // A QSA layer reads FP8 caches of any shape (qsa_selected_attention, in prompt passes too: layers.cpp).  A plain
+    // A QSA layer reads FP8 caches of any shape (qsa_selected_attention, in prompt passes too: attention.cpp).  A plain
     // refusal (fail: -1), which the engine's default K/V answers by opening the model again with binary16 caches; an
     // explicit --kv fp8 is refused with it.
     if (kv_spec.fp8() && a->index_state < 0 && !kv_fp8_supported(m->opt.kernels, a->nh, a->nkv, a->hd))
@@ -435,7 +435,7 @@ const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err
 // The 1..16-row GEMMs need K % 64 (NVFP4) / % 32 (bf16) for every input the producers split.  GGML block weights
 // with 8-bit inputs take them from the producers in 8 bits, rounded once from the float32 values, a
 // warp a group of 32: the gated norm's heads must be whole groups.  (The attention's output for them stays float32
-// and is staged: layers.cpp.)
+// and is staged: attention.cpp.)
 bool fused_attn(const flyx_bmodel*, const Block& blk) {
   const auto* a = std::get_if<AttnBlock>(&blk);
   return a && a->hidden % 64 == 0 && a->nh * a->hd % 64 == 0;

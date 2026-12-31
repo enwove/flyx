@@ -149,7 +149,7 @@ void test_penalize() {
   }
 }
 
-// A wide round's head chooses 16 rows at a time (regions/layers.cpp, head): the penalties, the choice, the relaxed
+// A wide round's head chooses 16 rows at a time (regions/head.cpp, head): the penalties, the choice, the relaxed
 // rules' statistics on rows a .. a + 15 of the round (tree_from), and each draft's logit in its parent's row gathered
 // (child_logits).  Against one call over all 64 rows, bit for bit: a tree's rows at their depths, its penalties its
 // ancestors' drafts, the grammar mask on the round's first row, greedy and sampled; and a chain's.

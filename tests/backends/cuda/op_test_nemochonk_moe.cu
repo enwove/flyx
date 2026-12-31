@@ -649,7 +649,7 @@ void test_relu2() {
   free_all({du, out, bw, fq, fs, frs, act, also, y1, y2, qw.data, qw.scales});
 }
 
-// The squared-ReLU MLP (regions/layers.cpp mlp_body, relu2_body: x += down(relu2(up(rmsnorm(x))))) of NemoChonk's
+// The squared-ReLU MLP (regions/mlp.cpp mlp_body, relu2_body: x += down(relu2(up(rmsnorm(x))))) of NemoChonk's
 // widths (3,072 wide, 4,096 inner, act_limit 16) on Q8_0 up and down in 8 bits.  F: fusion=0's rmsnorm, gemm, relu2,
 // gemm onto x and the fused rmsnorm_split, gemm_presplit, swiglu_split, gemm_presplit give the same bits, in 1, 4, 16,
 // 17 and 300 rows, and in 520 with q8_tma on (on sm_120 both GEMMs on per-row INT8 from float32 rows, fused too).
@@ -2296,7 +2296,7 @@ void latent_case(const LatentCase& c) {
       moe_bank_down(a, F, wd.w, idx, w, R, K, Lt, F, lout, Lt, false, &msc, TL, nullptr, g, {BankRange{}, false},
                     nullptr, false, &dn_gt);
   };
-  // The MLP beside the experts (regions/layers.cpp mlp_body: relu2_body): a body (x = mlp(x)) or normed
+  // The MLP beside the experts (regions/mlp.cpp mlp_body: relu2_body): a body (x = mlp(x)) or normed
   MlpBlock mlp_block;
   mlp_block.hidden = H;
   mlp_block.inter = I;

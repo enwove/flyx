@@ -1166,7 +1166,7 @@ void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
     s->copy_chunks_cap = 1;
     s->copy_ring = m->opt.kernels.stage_ahead ? std::max(1, std::min(slots, hosted)) : 1;
   };
-  // A wide round reads the copy 16 rows at a time: of one chunk, it is copied once for all of them (layers.cpp
+  // A wide round reads the copy 16 rows at a time: of one chunk, it is copied once for all of them (attention.cpp
   // wide_strip); of more, every 16 rows would copy every chunk again, its whole copy over the bus each time.
   const int asked = m->opt.strata_copy_chunks;
   if (m->wide_round || asked == 1) return whole();

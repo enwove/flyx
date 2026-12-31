@@ -366,7 +366,7 @@ struct MtpBlock {
   Norm side_norm;
 };
 
-// EAGLE-4 (flyx_eagle4_block): MTP's step loop (regions/layers.cpp eagle4_draft) over its own layer.  A step's input
+// EAGLE-4 (flyx_eagle4_block): MTP's step loop (regions/drafters.cpp eagle4_draft) over its own layer.  A step's input
 // [in_norm(embed[token]) | hidden_norm(h)] (mtp_gather's pair) goes through attn's q|k|v [n_in, 2 hidden] with no
 // norm of attn's own and no q/k norms, h is the residual, mlp's norm is its post_norm; norm's output the next step's h
 // and the candidate head's input: the n_cands best of cand_up (cand_down g), scored exactly by head.  Its context
@@ -382,7 +382,7 @@ struct Eagle4Block {
   const bf16* head = nullptr;                      // [rows, hidden], bf16
 };
 
-// MTP on the target's K/V (flyx_kv_shared_mtp_block, Gemma 4's assistant; regions/layers.cpp kv_shared_mtp_draft):
+// MTP on the target's K/V (flyx_kv_shared_mtp_block, Gemma 4's assistant; regions/drafters.cpp kv_shared_mtp_draft):
 // its layers (blocks first_layer + 2 i: an AttnBlock reading the target's K/V, kv_shared; + 2 i + 1: an MlpBlock) a
 // step a draft at the anchor's position, from [embed(t) | h] through pre_proj; its own head (a HeadBlock of its
 // width), whose norm's output post_proj takes to the next step's h.  Its ring (MTP's) keeps the target's
@@ -402,7 +402,7 @@ struct KvSharedMtpBlock {
 // DFlash2: a block of `block` rows (the anchor, then mask tokens) through its
 // layers attending to the context K/V, then unary top-k from the head and the
 // selector walk.  Its layers wrap attention and MLP in grouped dynamic convs.
-// DSpine (flyx_dspine_block, regions/layers.cpp dspine_block) is the same block with causal attention, no convs, the
+// DSpine (flyx_dspine_block, regions/drafters.cpp dspine_block) is the same block with causal attention, no convs, the
 // code bridge's write after every layer (read and write) and its walk in place of the selector's (DSpineBridge).
 struct DFlashLayer {
   Norm norm, post_norm, q_norm, k_norm;

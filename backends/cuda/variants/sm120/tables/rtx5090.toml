@@ -23,7 +23,7 @@ moe_q8_l1 = true
 # The table of every sm_120 GPU without one of its own.
 architectures = ["12.0"]
 # A round of more than one row asks L2 for its six best-guessed experts ahead of a sparse MoE (prefetch_k;
-# regions/layers.cpp: rel_attn_layer), where the option's own is every top_k expert (eight of this model's) and stays so
+# regions/rel_attention.cpp), where the option's own is every top_k expert (eight of this model's) and stays so
 # on a GPU that runs this table as its architecture's; a one-row round keeps the option's four guesses.  The settings
 # are timed on Inkling-2-Mini NVFP4 (ggml-org's GGUF) with its DSpark drafter: `FLYX_ADAPTIVE=0 flyx bench MODEL
 # --backend cuda --no-vision --ctx 131072 --prompts SET -n 256 --temperature 0 --cycle K --backend-opt OPTION=N`, SET
@@ -38,14 +38,14 @@ architectures = ["12.0"]
 # until the output projection is done (expert_prefetch=1); this table names no count for them.
 prefetch_experts = 6
 # Eight blocks ask a relative attention block's input projections of L2 as the block starts (blocks_ahead;
-# regions/layers.cpp: rel_attn_layer): the RTX 5090's own count, which a GPU that runs this table as its
+# regions/rel_attention.cpp: rel_attn_layer): the RTX 5090's own count, which a GPU that runs this table as its
 # architecture's does not take (it asks none).  Of 0, 4, 6, 8 and 10 the count whose rounds were the shortest on
 # Inkling-2-Mini NVFP4 (ggml-org's GGUF) with its DSpark drafter: `FLYX_ADAPTIVE=0 flyx bench MODEL --ctx max
 # --prompts SET -n 256 --temperature 0 --cycle K --backend-opt ahead_blocks=N` (SET and K as rtxpro6000.toml's
 # ahead_blocks says; the counts in turns, the same answers), ms a round of 1, 2, 4 and 8 rows.
 ahead_blocks = 8
 # Eight blocks ask a gated delta net block's output projection (GGML blocks) of L2 as its mixer starts (blocks_ahead;
-# regions/layers.cpp: gdn_layer): the RTX 5090's own count, which a GPU that runs this table as its architecture's
+# regions/gdn.cpp: gdn_layer): the RTX 5090's own count, which a GPU that runs this table as its architecture's
 # does not take (it asks none).  Of 0, 4, 8 and 16, 8 and 16 gave the shortest rounds (of the two, 8 decoded faster)
 # on Qwen4-35B-A3B NVFP4 (its ple- file) with the DFlash2 drafter MTP/dflash-Qwen4-35B-A3B-Q8_0: docs/benchmarks.md's
 # request with `--auto aggressive --backend-opt gdn_ahead_blocks=N` (the counts in turns, two runs each, the same

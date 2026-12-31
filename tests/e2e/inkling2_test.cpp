@@ -3879,7 +3879,7 @@ void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std
 // ---- --lora on wide rounds, the far key tiles, the loop controllers and rounds of several sequences ----------------
 //
 // A block with an adapter runs the generic layer of its linears, the adapters' kernels beside them, whatever the
-// rows (regions/layers.cpp rel_attn_layer and moe_layer): a wide round's 17 to FLYX_MAX_WIDE_ROWS rows too, where
+// rows (regions/: rel_attn_layer and moe_layer): a wide round's 17 to FLYX_MAX_WIDE_ROWS rows too, where
 // the blocks without one keep their fused layers and a head that scores such a round's rows at once adds its
 // adapter to them at once (head_gemm).  What the attention's kernels do with a row's keys does not ask for the
 // block's layer: an adapted attention's rows take their far key tiles on tensor cores as option attn_round_far says.

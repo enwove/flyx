@@ -1,0 +1,198 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Adapters: what a block's layers launch beside their linears for the adapters a request runs with.
+#include "backends/cuda/regions/layer_parts.h"
+
+namespace flyx::cuda {
+
+// A block's own adapters (ABI 43, Adapters) beside its linears, on the float32 rows the linears read: u = scale (a x),
+// then each linear's y += b u.  The a's of the linears that read one input are one GEMM (q|k|v, gate|up).  A round's
+// rows, and a prefill pass's up to kLoraEarlyRows: u before the linear's own GEMM, by lora_down_rows (256-K slices,
+// 0-ULP bit-identical across all R) on the side stream beside that GEMM where there is one (it needs no scratch).
+// More rows: u after the linear's GEMM, by gemm (tensor cores; gemm() stages its input in the scratch the linear's
+// staged input is in).  Then every b: grouped by lora_lanes(rank_i) in minimal launches for a round (lora_up), a
+// launch a linear for a prefill pass (lora_up_rows), either taking the per-linear scale step; an MLP's gate and/or up
+// in its SwiGLU where the rank allows (mlp_layer).
+
+bool round_adapters(int R, const Launch& L) { return R <= 16 || L.round_rows; }
+
+namespace {
+
+// u before the linear's GEMM (lora_begin), else after it (lora_*_end): a round's and up to kLoraEarlyRows
+bool down_early(int R, const Launch& L) { return round_adapters(R, L) || R <= kLoraEarlyRows; }
+
+bool adapters_beside(int R, const Launch& L) {
+  return down_early(R, L) && L.side && L.side->st && (!L.opt || L.opt->side_stream);
+}
+
+}  // namespace
+
+void lora_ready(const RowView& rv, LoraDownMat a, int n, const float* x, int ldx, int K, int R, int ldu,
+                const Launch& L) {
+  if (n <= 0) return;
+  if (!down_early(R, L)) lora_down(x, ldx, a, n, K, 1.f, rv.b.lora, ldu, R, L);
+  if (adapters_beside(R, L)) CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
+}
+
+void lora_up_any(const RowView& rv, const LoraUp& up, float* y, int ldy, int R, int ldu, const Launch& L) {
+  if (round_adapters(R, L)) lora_up(rv.b.lora, ldu, up, y, ldy, R, L);
+  else lora_up_rows(rv.b.lora, ldu, up, y, ldy, R, L);
+}
+
+namespace {
+
+// Groups active linears in [first, first + count):
+// - Packed (ABI 146): ALL active linears in [first, first + count) fuse into ONE single LoraUp launch with exact
+//   unpadded (rank4, rank8) per segment (0-ULP Gate 2 identical to fusion=0).
+// - Dense BF16: grouped ONLY by lane count G = lora_lanes(rank_i, want) so heterogeneous (rank, scale) blocks sharing
+//   G fuse into one k_lora_up<G> launch while keeping each linear's exact reduction tree.
+void lora_up_grouped(const RowView& rv, const Adapters& l, int first, int count, const int* out, const int* y_col,
+                     float* y, int ldy, int R, int ldu, const Launch& L) {
+  if (l.packed) {
+    int sub_n4 = 0;
+    for (int i = 0; i < count; ++i) sub_n4 += l.rank4[first + i];
+    const int base4 = l.u_off4[first];
+    const int base8 = l.u_off8[first];
+    LoraUp up;
+    up.packed = true;
+    for (int i = 0; i < count; ++i) {
+      const int idx = first + i;
+      if (l.rank[idx] <= 0) continue;
+      const int slot = up.linears++;
+      up.n[slot] = out[i];
+      up.y_col[slot] = y_col[i];
+      up.rank[slot] = l.rank[idx];
+      up.scale[slot] = l.scale[idx];
+      up.q4[slot] = l.b_p[idx].q4;
+      up.s4[slot] = l.b_p[idx].s4;
+      up.rank4[slot] = l.rank4[idx];
+      up.u_col4[slot] = l.u_off4[idx] - base4;
+      up.q8[slot] = l.b_p[idx].q8;
+      up.s8[slot] = l.b_p[idx].s8;
+      up.rank8[slot] = l.rank8[idx];
+      up.u_col8[slot] = sub_n4 + (l.u_off8[idx] - base8);
+    }
+    if (up.linears > 0) lora_up_any(rv, up, y, ldy, R, ldu, L);
+    return;
+  }
+  const int u_base = l.u_off[first];
+  const int want = opts(L).lora_lanes;
+  bool done[6] = {};
+  for (int i = 0; i < count; ++i) {
+    const int idx = first + i;
+    if (done[i] || l.rank[idx] <= 0) continue;
+    const int g = lora_lanes(l.rank[idx], want);
+    LoraUp up;
+    for (int j = i; j < count; ++j) {
+      const int jdx = first + j;
+      if (done[j] || l.rank[jdx] <= 0 || lora_lanes(l.rank[jdx], want) != g) continue;
+      done[j] = true;
+      const int slot = up.linears++;
+      up.b[slot] = l.b[jdx];
+      up.n[slot] = out[j];
+      up.u_col[slot] = l.u_off[jdx] - u_base;
+      up.y_col[slot] = y_col[j];
+      up.rank[slot] = l.rank[jdx];
+      up.scale[slot] = l.scale[jdx];
+    }
+    lora_up_any(rv, up, y, ldy, R, ldu, L);
+  }
+}
+
+}  // namespace
+
+Launch lora_base_launch(const Launch& L, int rank, int R) {
+  Launch base = L;
+  if (rank > 0 && adapters_beside(R, L)) base.side = nullptr;
+  return base;
+}
+
+void lora_begin(const RowView& rv, LoraDownMat a, int n, const float* x, int ldx, int K, int R, int ldu,
+                const Launch& L) {
+  if (n <= 0 || !down_early(R, L)) return;  // lora_*_end's
+  // Unified 256-K slice kernel for both rounds and early prefill (R <= kLoraEarlyRows): SMEM x reuse across 32
+  // outputs + K-split SM saturation + 0-ULP Gate 4 bit-identity across all R.
+  auto down = [&](cudaStream_t st) {
+    lora_down_rows(x, ldx, a, n, K, rv.b.lora, ldu, R, rv.b.lora_part, kLoraEarlyRows, st);
+  };
+  if (adapters_beside(R, L)) {
+    CK(cudaEventRecord(L.side->fork, L.st));
+    CK(cudaStreamWaitEvent(L.side->st, L.side->fork, 0));
+    down(L.side->st);
+    CK(cudaEventRecord(L.side->join, L.side->st));
+  } else {
+    down(L.st);
+  }
+}
+
+void lora_in_end(const RowView& rv, const Adapters& l, int linears, const int* out, const float* x, int ldx, int K,
+                 int R, int ldu, const Launch& L) {
+  if (l.in_rank <= 0) return;
+  lora_ready(rv, l.down_in(), l.in_rank, x, ldx, K, R, ldu, L);
+  int y_col[5] = {};
+  for (int i = 0, col = 0; i < linears; col += out[i], ++i) y_col[i] = col;
+  lora_up_grouped(rv, l, 0, linears, out, y_col, rv.b.proj, rv.ld_proj, R, ldu, L);
+}
+
+void lora_out_end(const RowView& rv, const Adapters& l, int linear, const float* x, int ldx, int K, int H, int R,
+                  int ldu, const Launch& L, float* dst) {
+  if (l.out_rank <= 0) return;
+  lora_ready(rv, l.down_out(), l.out_rank, x, ldx, K, R, ldu, L);
+  LoraUp up;
+  up.linears = 1;
+  up.n[0] = H;
+  up.rank[0] = l.out_rank;
+  up.scale[0] = l.scale[linear];
+  if (l.packed) {
+    up.packed = true;
+    up.q4[0] = l.b_p[linear].q4;
+    up.s4[0] = l.b_p[linear].s4;
+    up.rank4[0] = l.rank4[linear];
+    up.u_col4[0] = 0;
+    up.q8[0] = l.b_p[linear].q8;
+    up.s8[0] = l.b_p[linear].s8;
+    up.rank8[0] = l.rank8[linear];
+    up.u_col8[0] = l.rank4[linear];
+  } else {
+    up.b[0] = l.b[linear];
+  }
+  lora_up_any(rv, up, dst ? dst : rv.b.x, H, R, ldu, L);
+}
+
+// The last linear's (o, down), whose product goes to the residual rows.
+void lora_out(const RowView& rv, const Adapters& l, int linear, const float* x, int ldx, int K, int H, int R, int ldu,
+              const Launch& L) {
+  if (l.out_rank <= 0) return;
+  lora_begin(rv, l.down_out(), l.out_rank, x, ldx, K, R, ldu, L);
+  lora_out_end(rv, l, linear, x, ldx, K, H, R, ldu, L);
+}
+
+// A block's norm and in-projection (norm_project), its adapters' first product beside the projection, from the
+// producer's float32 rows (rv.b.h).
+void norm_project_adapted(const RowView& rv, int R, const Norm& n, const Lin& w, int N, int H, bool fused,
+                          const Adapters& l, int ldu) {
+  if (l.in_rank <= 0) {
+    norm_and_project(rv, R, n, w, N, H, fused);
+    return;
+  }
+  const Launch& L = rv.L;
+  if (fused && lin_i8_row_f32_takes(w, H, R, L)) fused = false;  // the GEMM reads the norm's float32 rows
+  if (fused) rmsnorm_split(rv.b.x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs(), rv.b.h, lin_hi_only(w));
+  else rmsnorm(rv.b.x, H, n.w, n.offset, n.eps, rv.b.h, H, R, H, L.st);
+  lora_begin(rv, l.down_in(), l.in_rank, rv.b.h, H, H, R, ldu, L);
+  const Launch base = lora_base_launch(L, l.in_rank, R);
+  if (fused) gemm_presplit(w, N, H, rv.b.proj, rv.ld_proj, R, false, base);
+  else gemm(rv.b.h, H, w, N, H, rv.b.proj, rv.ld_proj, R, false, base);
+}
+
+void lora_after(const RowView& rv, const Adapters& l, LoraDownMat a, int first, int linears, const int* out,
+                const int* y_col, const float* x, int K, float* y, int ldy, int R, int ldu) {
+  int total_r = 0;
+  for (int i = 0; i < linears; ++i) total_r += l.rank[first + i];
+  if (total_r <= 0) return;
+  const Launch& L = rv.L;
+  lora_begin(rv, a, total_r, x, K, K, R, ldu, L);
+  lora_ready(rv, a, total_r, x, K, K, R, ldu, L);
+  lora_up_grouped(rv, l, first, linears, out, y_col, y, ldy, R, ldu, L);
+}
+
+}  // namespace flyx::cuda

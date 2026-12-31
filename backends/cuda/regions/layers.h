@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// What each program node runs on its block (regions/layers.cpp).  fused = the
+// What each program node runs on its block (a file a kind of layer, layers.cpp names them).  fused = the
 // override plan.cpp may pick: the producers write the next GEMM's input already
 // rounded (split for 1..16 rows, bf16 for more), so the GEMM reads it as is; the
 // result is the generic one bit for bit.
@@ -13,7 +13,7 @@
 
 namespace flyx::cuda {
 
-// Shared layer building blocks used by both single-sequence (layers.cpp) and multi-sequence batch (batch.cpp) paths.
+// Shared layer building blocks used by both the single-sequence layers and the multi-sequence batch (batch.cpp).
 inline void embed_tokens(const EmbedBlock& e, const int* tokens, float* x, int rows, cudaStream_t st) {
   if (e.blk.data) embed_blocks(tokens, e.blk, e.hidden, x, rows, st);
   else embed(tokens, e.table, e.hidden, x, rows, st);
@@ -212,7 +212,7 @@ void flush_pending_hc_write(const Pass& ps);
 // A pending MoE sum left for the HC SCATTER / MIX after it (ResState::pending_moe for prefill down16, or
 // ResState::pending_moe_sum for decode down_buf), written to x (moe_sum_slots_shared); nothing where none is pending.
 void flush_pending_moe_sum(const Pass& ps);
-// Whether a pass of plan p may keep its hyper-connection streams in bf16 (regions/layers.cpp hc_wide16_pass): the
+// Whether a pass of plan p may keep its hyper-connection streams in bf16 (regions/hc.cpp hc_wide16_pass): the
 // model has HC blocks, and every HC and PLE block of the plan is within the one-CTA-a-row kernels' shapes
 // (hc_row_kernel_takes).
 bool plan_takes_hc_wide16(const flyx_bmodel* m, const flyx_plan* p);
@@ -300,8 +300,8 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 // DSpark), kHcStack (regions/batch_hc.cpp: hyper-connections, and their MTP layer).  shared_stack gives a model the
 // first whose model hook takes it, once, at open (alloc_batch keeps it: BatchRounds::stack, with what the stack's
 // rounds need of the model); run_batch reaches the hooks through SharedRows, launch_batch through shares_round and
-// one_launch.  Beside its hooks a stack has where its layers hand a round's rows over (Pass::batch,
-// regions/layers.cpp: to the stack's *_seqs functions above), in launch_batch a sequence's rows of its buffers
+// one_launch.  Beside its hooks a stack has where its layers hand a round's rows over (Pass::batch: to
+// the stack's *_seqs functions above), in launch_batch a sequence's rows of its buffers
 // (slice) and its tables of a round (seq_tables).
 //   model: whether a model's rounds of several sequences share on this stack: what its layers and drafter take of
 //     the model's blocks.  A model with what only a stack runs (needs_stack) and no stack runs its rounds one after

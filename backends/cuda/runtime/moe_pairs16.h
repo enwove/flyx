@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Whether a prompt pass's MoE layer sums binary16 down pairs (option moe_pairs_f16), and in which down format the
-// kernel predicate (moe_down_pairs16) is then asked.  One decision for the layer's pass (layers.cpp moe_pairs16_view)
+// kernel predicate (moe_down_pairs16) is then asked.  One decision for the layer's pass (moe.cpp moe_pairs16_view)
 // and for the startup probe's moe_merge, so the probe times the sum the pass runs: k_moe_weighted_sum_vec4<true> on
 // binary16 pairs, not the float32 pairs' kernel.  Host only (tests/backends/cuda/moe_pairs16_test.cpp).
 #pragma once

@@ -6736,7 +6736,7 @@ void test_sparse_kv_home_moves_share_one_path() {
     EXPECT(home_moves_for_test(SparseKvTier::pinned_zero_copy) == pinned0 + 2);
     EXPECT(home_moves_for_test(SparseKvTier::pageable_staged) == paged0);
 
-    // A prompt pass's rows [40, 46) from their ring cells to the home (layers.cpp's qsa_copy on the copy stream).
+    // A prompt pass's rows [40, 46) from their ring cells to the home (attention.cpp's qsa_copy on the copy stream).
     std::vector<uint8_t> rk = gk, rv = gv;
     for (int p = 40; p < 46; ++p) {
       const size_t cell = size_t(cells.slot_of(p));

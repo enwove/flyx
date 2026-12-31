@@ -2863,7 +2863,7 @@ void split_shards(const std::string& dir, const std::string& backend) {
 
 // Packed block weights beside a PEFT LoRA adapter (--lora: peft_quant/, on some of the linears) against the float64
 // backend on the same file and adapter, as packed() holds them alone: the adapters' GEMMs read the float32 rows the
-// block GEMMs round to 8 bits (backends/cuda/regions/layers.cpp attn_layer).  The adapter changes the tokens.
+// block GEMMs round to 8 bits (backends/cuda/regions/attention.cpp attn_layer).  The adapter changes the tokens.
 void packed_lora(const std::string& dir, const std::string& backend) {
   std::vector<int32_t> prompt;
   for (int i = 0; i < 80; ++i) prompt.push_back(i + 20);

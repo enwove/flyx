@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The CUDA backend's production drafters by paradigm.  Step drafters (MTP, KV-shared MTP, EAGLE-4) draft one token a
-// step through their layer, the step's output the next step's input (regions/layers.cpp mtp_draft, eagle4_draft,
+// step through their layer, the step's output the next step's input (regions/drafters.cpp mtp_draft, eagle4_draft,
 // kv_shared_mtp_draft); block drafters (DFlash2, DSpark, DSpine) draft a block of rows in one pass over their layers
 // (draft_block, dspark_draft, dspine_block).  ModelDrafters is the model's table of their head blocks
 // (flyx_bmodel::drafters, filled by loader/bind.cpp bind_unplaced), SeqDrafterState a sequence's scratch for them
@@ -156,7 +156,7 @@ struct DFlashLayerScratch {
   }
 };
 
-// DSpine's bridge and walk (regions/layers.cpp dspine_block); null without a DSpine drafter.  n = the block's rows,
+// DSpine's bridge and walk (regions/drafters.cpp dspine_block); null without a DSpine drafter.  n = the block's rows,
 // c = topk of the walk's candidates a row, senders = 1 + (n - 2) c (the anchor, then each candidate of a row but
 // the last's).
 struct DSpineRows {
@@ -172,7 +172,7 @@ struct DSpineRows {
   int* pick = nullptr;      // each sender's best candidate of the row after it [senders]
 };
 
-// DSpark's block pass and its Markov head (regions/layers.cpp dspark_draft); null without a DSpark drafter.
+// DSpark's block pass and its Markov head (regions/drafters.cpp dspark_draft); null without a DSpark drafter.
 struct DSparkRows {
   float *x = nullptr, *h = nullptr, *proj = nullptr, *act = nullptr, *q = nullptr;
   float *hn = nullptr, *state = nullptr, *joint = nullptr, *jout = nullptr, *markov = nullptr, *bias = nullptr;

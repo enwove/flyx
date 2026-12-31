@@ -7274,7 +7274,7 @@ void test_inkling2_moe() {
             if (use_down16) {
               // Fused binary16 prefill routed sum + scalar-gated shared expert add through actual
               // moe_bank_down_grouped_nvfp4 dispatch: in-place (x == input), out-of-place, internal multi-chunk
-              // (reusing down16 at offset 0), and multi-slice (matching layers.cpp slice loop).
+              // (reusing down16 at offset 0), and multi-slice (matching moe.cpp slice loop).
               const std::mt19937 saved_rng = rng;
               seed("grouped_nvfp4_down16_shared", R, H, G);
               const Vec s_in = randv(size_t(R) * H), s_rot = randv(H, 0.25), s_exp = randv(size_t(R) * H);
@@ -7528,7 +7528,7 @@ void test_inkling2_moe() {
                   const std::string tag = std::string(kind_tag) + " separate R=" + std::to_string(ps.rows) +
                                           " n=" + std::to_string(n) + " G=" + std::to_string(G) +
                                           (own_rs ? " own up scales" : "");
-                  // Apart: gate and up raw into one [M, 2n] (shared staging and tasks, as layers.cpp runs them).
+                  // Apart: gate and up raw into one [M, 2n] (shared staging and tasks, as moe.cpp runs them).
                   float* raw_s = dev<float>(M * 2 * n);
                   MoeStaged staged = MoeStaged::none;
                   const int g_gu = moe_bank_gate_up_grouped_nvfp4(ps.x, H, wg, gt_g, ps.eidx, ps.rows, top_k, n, H,
@@ -7555,7 +7555,7 @@ void test_inkling2_moe() {
                     const std::string at = tag + " " + act_names[ai];
                     expect_bits("fused == apart + moe_act_rows " + at, fused, down(act_apart, M * n));
                     if (!own_rs) expect_bits("fused == stacked fused " + at, fused, down(act_p[ai], M * n));
-                    // The down GEMM on the fused call's tasks (grouped_blocks, as layers.cpp passes them on).
+                    // The down GEMM on the fused call's tasks (grouped_blocks, as moe.cpp passes them on).
                     if (down_check) {
                       float* y_f = dev<float>(size_t(ps.rows) * H);
                       // nvfp4_down as G = E groups of one expert (each its own object).
@@ -9582,7 +9582,7 @@ void test_moe_prompt_fast() {
         expect("moe_w4a4_fast_grouped down after " + kind + " " + std::to_string(terms) + "-term act16 vs float64",
                down(dy4, size_t(R4) * H4), want_y, 2e-4);
         if (ac.gateless) {
-          // fusion=0 where moe_act16 applies (regions/layers.cpp): the raw up rows, relu^2 by moe_act_rows,
+          // fusion=0 where moe_act16 applies (regions/moe.cpp): the raw up rows, relu^2 by moe_act_rows,
           // round_rows_bf16, then the down on those float32 rows, all on the same inputs: act16's bits (Gate 2).
           float *d_raw = dev<float>(size_t(M4) * 2 * I4), *d_actf = dev<float>(size_t(M4) * I4),
                 *dyu = dev<float>(size_t(R4) * H4);

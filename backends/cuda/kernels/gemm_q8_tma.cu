@@ -398,7 +398,7 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
   }
 }
 
-// A Hyper-Connection block's up projection fused with its stream mix, for prefill passes (regions/layers.cpp
+// A Hyper-Connection block's up projection fused with its stream mix, for prefill passes (regions/hc.cpp
 // hc_layer): x [M][H] = (sum over c = 0, 1, ... of norm[r][c][i] / (1 + exp(-gain[r][c][i]))) / streams, where gain
 // is column c H + i of A W^T (W [streams H][K]) and norm is hc_norm's value, or wide * inv_rms * (offset + w) rounded
 // as k_hc_scatter_rmsnorm rounds hc_norm.  The bits of k_gemm_q8_0_tma_u at the same runs (the same MMAs, the same

@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A round's experts held as bf16 rows with the CPU's workers beside the GPU (hybrid.cu, moe.cu k_hybrid_finish_bf16,
-// hybrid_pool.h, cold_bf16.cpp), as moe_layer runs it (regions/layers.cpp hybrid_experts): hybrid_publish hands the
+// hybrid_pool.h, cold_bf16.cpp), as moe_layer runs it (regions/moe.cpp hybrid_experts): hybrid_publish hands the
 // workers part of the experts whose groups stand in host memory, the round's kernels take the other pairs through the
 // groups' tables, and hybrid_wait and hybrid_finish land the workers'.  The activations, the down pairs and the round's
 // sum are bit for bit those of the round run on the GPU alone, whether the workers answer in time, refuse, or never

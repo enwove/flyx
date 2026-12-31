@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Qwen4-35B-A3B NVFP4's hotspots, the dense ones and a round's routed experts, each at its shape and called as the
-// backend's regions call it (regions/layers.cpp), over a sweep of row counts:
+// backend's regions call it (regions/), over a sweep of row counts:
 //
 //   cuda_bench qwen4 [--ops a,b,...] [--rows r,r,...] [--reps N] [--routes FILE] [--list]
 //

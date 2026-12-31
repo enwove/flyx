@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// DSpine's kernels (ops/dspine/ref.h), which regions/layers.cpp's dspine_block runs between its GEMMs: the code
+// DSpine's kernels (ops/dspine/ref.h), which regions/drafters.cpp's dspine_block runs between its GEMMs: the code
 // bridge's row norms, codes, messages and write, and the walk's candidate head rows and base scores, senders' codes,
 // scores and chain.  Float32 throughout; a row's sums in a fixed order (block_sum, warp_sum), so a row's values are its
 // own whatever else the launch holds.

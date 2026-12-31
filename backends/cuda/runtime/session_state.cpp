@@ -66,7 +66,7 @@ void write_table(const flyx_seq* s, T* dev, const std::vector<T>& host) {
   CK(cudaStreamSynchronize(s->st));
 }
 
-// Whether one table of layers serves the commit (layers.cpp: commit): every gated delta net has the first's dims,
+// Whether one table of layers serves the commit (head.cpp: commit): every gated delta net has the first's dims,
 // strides and rows, and the lanes kernels' alignment.
 bool gdn_alike(const flyx_seq* s) {
   return !s->gdn.empty() && std::all_of(s->gdn.begin(), s->gdn.end(), [&](const GdnBuf& g) {

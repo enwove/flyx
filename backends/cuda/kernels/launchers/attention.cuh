@@ -39,7 +39,7 @@ struct StrataSel {
 // The correction's slices: a row's selected positions split among this many blocks a KV head, their changes summed in
 // order after ([rows][nkv][slices][G][2 hd + 1] floats in `delta`).  A round's caches take kStrataSlices.  The MTP
 // layer's copy, read by one row a draft step over few KV heads, takes kMtpStrataSlices, and kMtpStrataSplits key
-// splits for its scan (regions/layers.cpp mtp_draft_attention), so that the step keeps the GPU busy.  A cache's
+// splits for its scan (regions/drafters.cpp mtp_draft_attention), so that the step keeps the GPU busy.  A cache's
 // slices and splits never change with the rows, so a row's result does not (rule 4).
 constexpr int kStrataSlices = 16;
 constexpr int kMtpStrataSlices = 128;

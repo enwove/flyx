@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Inkling-2-Mini NVFP4's prompt-pass ops, each at its shape and called as the backend's regions call it
-// (regions/layers.cpp, runtime/offload/hybrid_moe.cpp), over a sweep of row counts:
+// (regions/, runtime/offload/hybrid_moe.cpp), over a sweep of row counts:
 //
 //   cuda_bench inkling [--ops a,b,...] [--rows r,r,...] [--reps N] [--ctx N] [--list]
 //

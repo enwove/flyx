@@ -140,8 +140,9 @@ set(FLYX_CUDA_HOST_SOURCES
   runtime/vision_disk.cpp runtime/ple_prefetch.cpp
   runtime/session_state.cpp runtime/kv_tier_plan.cpp runtime/kv_cache_rules.cpp runtime/kv_cache_alloc.cpp
   runtime/kv_spill_buffers.cpp runtime/demand_slots.cpp
-  regions/batch.cpp regions/batch_hc.cpp regions/batch_rel.cpp regions/layers.cpp regions/linear.cpp
-  regions/paged_row_banks.cpp regions/plan.cpp)
+  regions/adapters.cpp regions/attention.cpp regions/batch.cpp regions/batch_hc.cpp regions/batch_rel.cpp
+  regions/drafters.cpp regions/gdn.cpp regions/hc.cpp regions/head.cpp regions/layers.cpp regions/linear.cpp
+  regions/mlp.cpp regions/moe.cpp regions/paged_row_banks.cpp regions/plan.cpp regions/rel_attention.cpp)
 set(FLYX_CUDA_BIND_SOURCES
   loader/bind.cpp runtime/state.cpp runtime/startup_probe.cpp
   runtime/paged/paged_weights_state.cpp runtime/paged/cold_cpu_experts.cpp runtime/paged/gather_probe.cpp

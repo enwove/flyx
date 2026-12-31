@@ -9,7 +9,7 @@
 // not dense attention's).  Then the out projection in Q8_0, whose inputs are 8 bits (the attention's output rounded
 // as ops/linear/ref.h's linear_a8 rounds it), without and with its bias, over 24 rows in one pass and in passes of 4
 // and 20: the CUDA backend's pass of more than FLYX_MAX_ROWS rows, every one past the budget, has the attention write
-// those 8 bits in its epilogue and the projection add its bias after them (layers.cpp's qsa_stage_q8); each pass's
+// those 8 bits in its epilogue and the projection add its bias after them (attention.cpp's qsa_stage_q8); each pass's
 // last row's logits are checked (the CUDA backend's logits hold 16 rows).  On a float32 backend V is zero there: its
 // attention's output, summed in float32 in its own order from a V rounded to binary16 from a float32 projection,
 // rounds a value at a half step to the other 8 bits than the float64 one does, a step far past the tolerance; with V
