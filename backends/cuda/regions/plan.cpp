@@ -148,8 +148,8 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
       return no("MoE routing outside what the CUDA kernels take (top_k up to " + std::to_string(kMoeRouteMaxTopK) +
                 ", up to " + std::to_string(kMoeRouteMaxExperts) + " experts)");
   } else if (const auto* f = std::get_if<MlpBlock>(&blk)) {
-    // a body's rows are its down projection's alone (mlp_body, mlp_layer): its paths run SwiGLU and nothing after it,
-    // which would add to a residual a body does not write (backend_abi.h); or squared ReLU (relu2_body), beside which
+    // a body's rows are its down projection's alone (mlp): it runs SwiGLU and nothing after it,
+    // which would add to a residual a body does not write (backend_abi.h); or squared ReLU, beside which
     // open's rules allow nothing after down (abi_checks.h relu2_mlp_rule)
     if (f->body_only && !f->plain() && f->act != FLYX_MOE_RELU2)
       return no("an MLP body (body_only) of another activation, a post-norm or an out scale");
@@ -184,7 +184,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
     // (the hyper-connection steps and context run no indexer: mtp_draft's, mtp_context's)
     if (t->has_hc && ta.dsa()) return no("an MTP layer with hyper-connections and a DSA indexer");
     // A step's MLP is SwiGLU and nothing after it: the hyper-connection steps run it so (mtp_draft's swiglu), as the
-    // reference's steps do, and a per-layer stage has no inputs in a draft step (mlp_body).  An MoE block is
+    // reference's steps do, and a per-layer stage has no inputs in a draft step (mlp).  An MoE block is
     // moe_layer's of one row, without the residual bank or loop state of a pass's.  Without hyper-connections either
     // adds to the step's residual, which the output norm then reads (open's rule: abi_checks.h mtp_rule).
     const auto* tf = t->mlp >= 0 ? std::get_if<MlpBlock>(&m->blocks[size_t(t->mlp)]) : nullptr;

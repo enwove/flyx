@@ -3023,7 +3023,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
       if (k == FLYX_BLOCK_MOE && b.moe.has_router_norm && b.moe.router_norm.w < 0 && b.moe.router_norm.offset != 0.0)
         throw std::runtime_error("an MoE block's weightless router norm with an offset");
       // an MoE block's MLP beside its experts: an MLP block of its width whose output (mlp_out, normed after down) is
-      // added to theirs, as the CUDA backend's mlp_body gives it there: never a layer scalar, a per-layer stage or
+      // added to theirs, as the CUDA backend's mlp gives it there: never a layer scalar, a per-layer stage or
       // adapters.  Beside latent experts (NemoChonk's shared expert) it may come without its norm after down.
       if (k == FLYX_BLOCK_MOE && b.moe.has_mlp) {
         const int j = b.moe.mlp;

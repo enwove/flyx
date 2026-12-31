@@ -160,7 +160,7 @@ struct KernelOptions {
   int loop_gate_four = 0;     // two outputs, and four (0: no count); the backend: the GPU's own table's
                               // (gemm_tuning_loop_gate)
   int moe_situ = kSituFast;   // the experts' and a dense SwiGLU MLP's activation in the 8-bit (and bf16 experts')
-                              // rounds and passes of 16 rows or fewer (moe_situ_exact, mlp_body_impl): tanhf and
+                              // rounds and passes of 16 rows or fewer (moe_situ_exact, MlpWeights): tanhf and
                               // __expf, or the CPU-reproducible sequence (kSituExact)
   int moe_nvfp4_rounds = kNvfp4RoundsMma;  // NVFP4 experts in rounds and in passes of 16 rows or fewer: which kernels
                               // (kNvfp4Rounds*: moe_nvfp4_rounds_kind); longer prompt passes keep the

@@ -1088,7 +1088,7 @@ Trail trail(Engine* e, const std::vector<int32_t>& prompt, int rounds, int pass 
 }
 
 // Gate 2: the generic regions (fusion=0: hc_read and hc_write apart, the gated delta product's token set spread into
-// its pseudo-rows, relu2_body's and moe_layer's unfused launches) give the fused regions' bits, on the first case's
+// its pseudo-rows, the MLP's and moe_layer's unfused launches) give the fused regions' bits, on the first case's
 // prompt and the long one's (past a pass and the indexer's top_k), and that one over and over past 1,024 tokens in one
 // pass under i8_row=2 (sm_120 takes every Q8_0 projection's rows to per-row INT8, the files' being narrower than the
 // default's rule: the fused producers leave them as fusion=0's GEMMs read them), and so their tokens; and the MTP's

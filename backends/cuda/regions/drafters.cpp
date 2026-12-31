@@ -107,6 +107,26 @@ void embed_block_rows(const EmbedBlock& E, const int* tok, float* tmp, float* ou
   }
 }
 
+// The rows x of a block drafter's MLP, in its layers' buffers.
+static RowView draft_view(float* x, float* h, float* proj, int ld_proj, float* act, int ld_act, const Launch& L) {
+  RowView v;
+  v.b.x = x;
+  v.b.h = h;
+  v.b.proj = proj;
+  v.b.act = act;
+  v.ld_proj = ld_proj;
+  v.ld_act = ld_act;
+  v.L = L;
+  return v;
+}
+// The row of a draft step that adds to its residual mx, in the sequence's own buffers.
+static RowView step_view(flyx_seq* s, const Launch& L) {
+  RowView v = rows_of(s);
+  v.b.x = s->own.mx;
+  v.L = L;
+  return v;
+}
+
 void block_layer(const DraftGroup& g, const DFlashBlock& b, int j, const Launch& L, bool fused,
                  std::span<const DraftNorm> last, cudaEvent_t context_join) {
   const flyx_bmodel* m = g.seq[0]->m;
@@ -207,13 +227,11 @@ void block_layer(const DraftGroup& g, const DFlashBlock& b, int j, const Launch&
     if (!stage) gu_x = df.dh;
     norm_rows(df.dx, l.post_norm, R, l.w_gu, stage ? &L : nullptr, stage ? nullptr : df.dh);
   }
-  if (fused) {
-    mlp_glu_down(gu_x, H, l.w_gu, l.w_down, H, I, df.dproj, df.ld_dproj, y, H, R, !conv, FLYX_MOE_SWIGLU, false, L);
-  } else {
-    gemm(gu_x, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, R, false, L);
-    swiglu(df.dproj, df.ld_dproj, I, df.dact, df.ld_dact, R, st);
-    gemm(df.dact, df.ld_dact, l.w_down, H, I, y, H, R, !conv, L);
-  }
+  const RowView v = draft_view(const_cast<float*>(gu_x), df.dh, df.dproj, df.ld_dproj, df.dact, df.ld_dact, L);
+  MlpRun run{v, {l.w_gu, l.w_down, H, I}, R, fused, y, !conv};
+  run.input = gu_x ? MlpRows::f32 : MlpRows::staged;
+  run.any_rows = true;
+  run.run();
   if (j + 1 == b.layers()) {
     for (int i = 0; i < static_cast<int>(last.size()); ++i)
       add_norm(i, l.mlp_base + out_conv, b.norm, b.sel_hid, last[size_t(i)]);
@@ -473,13 +491,7 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
         moe_layer(mp, *f_moe, fused);
         mp.cur_block = -1;
       } else {
-        const auto& f = block<MlpBlock>(m, b.mlp);
-        if (const StagedX x_in = take_staged(mp); fused && staged_for(x_in, f.w_gu, H, 1, L))
-          gemm_presplit(f.w_gu, 2 * f.inter, H, own.proj, s->ld_proj, 1, false, L);
-        else
-          gemm(own.x, H, f.w_gu, 2 * f.inter, H, own.proj, s->ld_proj, 1, false, L);
-        swiglu(own.proj, s->ld_proj, f.inter, own.act, s->ld_act, 1, st);
-        gemm(own.act, s->ld_act, f.w_down, H, f.inter, own.x, H, 1, false, L);
+        mlp_layer(mp, block<MlpBlock>(m, b.mlp), fused);
       }
       // Update sd.mg unconditionally: adaptive rounds invoke mtp_draft in segments and the next segment reads sd.mg.
       if (fused) {
@@ -532,7 +544,7 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
       moe_layer(mp, *f_moe, fused);
       mp.cur_block = -1;
     } else {
-      mlp_body(own.mx, *f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
+      mlp(mp.v, *f, 1, fused);
     }
     mp.routed_ahead = nullptr;
     rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, sd.mg, H, 1, H, st);
@@ -575,7 +587,7 @@ void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L,
     attention(own.qbuf, kv.staged(), nh, nkv, hd, 1, true, 0, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0, own.act,
               nh * hd, own.part, kRoundSplits, L, i - 1, b.window);
     gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, 1, true, L);
-    mlp_body(own.mx, b.mlp, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
+    mlp(step_view(s, L), b.mlp, 1, fused);
     rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, sd.mg, H, 1, H, st);
     // The candidate head: its low-rank scores over the vocabulary, their n_cands best scored exactly by the head, the
     // best kMtpCands of those; then the draft as MTP's (mtp_choose).
@@ -625,7 +637,7 @@ static void eagle4_tree_step(flyx_seq* s, const Eagle4Block& b, const int* tok, 
   attention(own.qbuf, kv.ref(), nh, nkv, hd, rows, true, 0, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0, own.act,
             nh * hd, own.part, kRoundSplits, L, att ? -1 : f0 - 1, b.window, att);
   gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, rows, true, L);
-  mlp_body(own.mx, b.mlp, rows, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
+  mlp(step_view(s, L), b.mlp, rows, fused);
   rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, g, H, rows, H, st);
   gemm(g, H, b.cand_down, b.cand_rank, H, sd.ez, b.cand_rank, rows, false, L);
   gemm(sd.ez, b.cand_rank, b.cand_up, V, b.cand_rank, s->logits, ld, rows, false, L);
@@ -690,23 +702,21 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
       attention(own.qbuf, kb.staged(), nh, a.nkv, hd, 1, true, 0, a.scale, s->P, nullptr, 0, own.act, nh * hd,
                 own.part, round_splits(opts(L), nh, a.nkv, hd), L, -1, a.window > 0 ? a.window - 1 : 0);
       gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.h, H, 1, false, L);
-      const bool fuse_mlp = fused && L.scratch && a.post_norm.w && !f.body_only && !f.lora && f.hidden == H &&
-                            f.norm.w && !(f.w_gu.q8_inputs() && !sandwich_q8_takes(H, 0, 0));
-      if (fuse_mlp)
-        norm_add_rmsnorm_split(own.mx, H, own.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr,
-                               f.norm.w, f.norm.offset, f.norm.eps, 1, H, L, f.w_gu.q8_inputs(), nullptr,
-                               lin_hi_only(f.w_gu));
-      else
-        norm_add(own.mx, H, own.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, 1, H, st);
-      const AttnBlock* next_a =
-          (j + 1 < b.layers) ? &block<AttnBlock>(m, b.first_layer + 2 * (j + 1)) : nullptr;
-      const bool fuse_next_a = fused && L.scratch && next_a && f.post_norm.w && f.per_layer < 0 && !next_a->body_only &&
-                               !next_a->lora && next_a->hidden == H && next_a->norm.w &&
-                               !(next_a->w_in.q8_inputs() && !sandwich_q8_takes(H, 0, 0));
-      mlp_body_impl(own.mx, f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused, false, nullptr, nullptr, 0,
-                    fuse_mlp, fuse_next_a ? &next_a->norm : nullptr, fuse_next_a && next_a->w_in.q8_inputs(),
-                    fuse_next_a && lin_hi_only(next_a->w_in));
-      attn_norm_staged = fuse_next_a;
+      // Each norm after a projection writes the next block's norm too, where that block's GEMM takes it staged
+      const auto staged = [&](const auto& next, const Lin& w) {
+        return fused && L.scratch && !next.body_only && !next.lora && next.hidden == H
+                   ? staged_norm(next.norm, w, H, 1, 0, L)
+                   : NormAhead{};
+      };
+      const NormAhead mlp_norm = a.post_norm.w ? staged(f, f.w_gu) : NormAhead{};
+      add_normed(own.mx, own.h, H, a.post_norm, nullptr, 1, mlp_norm, L);
+      NormAhead attn_norm;
+      if (j + 1 < b.layers && f.post_norm.w && f.per_layer < 0) {
+        const auto& next = block<AttnBlock>(m, b.first_layer + 2 * (j + 1));
+        attn_norm = staged(next, next.w_in);
+      }
+      mlp(step_view(s, L), f, 1, fused, {.input = mlp_norm ? MlpRows::staged : MlpRows::f32, .next = attn_norm});
+      attn_norm_staged = bool(attn_norm);
     }
     rmsnorm(own.mx, H, head.norm.w, head.norm.offset, head.norm.eps, own.h, H, 1, H, st);
     gemm(own.h, H, b.post_proj, Ht, H, sd.mg, Ht, 1, false, L);  // the next step's h
@@ -962,6 +972,7 @@ void dspark_layers(const flyx_bmodel* m, const DSparkBlock& b, const DSparkLayer
   const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, I = b.inter, R = r.rows;
   const int q_dim = nh * hd, nqkv = (nh + 2 * nkv) * hd;
   cudaStream_t st = L.st;
+  const RowView v = draft_view(r.x, r.h, r.proj, r.ld_proj, r.act, r.ld_act, L);
   for (int j = 0; j < b.layers(); ++j) {
     const auto& l = block<DSparkLayer>(m, b.first_layer + j);
     if (l.stacked_qkv) {
@@ -974,19 +985,16 @@ void dspark_layers(const flyx_bmodel* m, const DSparkBlock& b, const DSparkLayer
     }
     attend(l);
     gemm(r.act, q_dim, l.w_o, H, q_dim, r.x, H, R, true, L);
+    MlpRun run{v, {l.w_gu, l.w_down, H, I}, R, fused, r.x, true};
+    run.any_rows = true;
     if (l.stacked_gu) {
-      norm_project(r.x, r.h, r.proj, r.ld_proj, R, l.post_norm, l.w_gu, 2 * I, H, L, fused);
+      run.norm = &l.post_norm;
+      run.run();
     } else {
       rmsnorm(r.x, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, r.h, H, R, H, st);
       gemm(r.h, H, l.w_gate, I, H, r.proj, r.ld_proj, R, false, L);
       gemm(r.h, H, l.w_up, I, H, r.proj + I, r.ld_proj, R, false, L);
-    }
-    if (fused) {
-      swiglu_split(r.proj, r.ld_proj, I, R, L, l.w_down.q8_inputs());
-      gemm_presplit(l.w_down, H, I, r.x, H, R, true, L);
-    } else {
-      swiglu(r.proj, r.ld_proj, I, r.act, r.ld_act, R, st);
-      gemm(r.act, r.ld_act, l.w_down, H, I, r.x, H, R, true, L);
+      run.activate_down();
     }
   }
 }

@@ -64,6 +64,9 @@ struct SlicedLaunch {
   SlicedLaunch& operator=(const SlicedLaunch&) = delete;
 };
 bool can_stage_lin(const Lin& w, int K, int R, const Launch& L);
+// Whether gemm takes w's float32 rows to per-row INT8 (layer_parts.h).
+bool lin_i8_row_f32_takes(const Lin& w, int K, int R, const Launch& L);
+inline const Adapters kNoAdapters{};
 // Whether a 1..16-row GEMM on w reads plane 0 (bf16 high part) alone (NVFP4 weights, gemm_fp4_presplit /
 // gemm_fp4_glu): producers can omit writing dead mid/lo planes with zero bit change on plane 0.
 inline bool lin_hi_only(const Lin& w) { return w.q != nullptr && !w.packed() && !w.round.f32 && !w.round.b16; }
@@ -101,17 +104,98 @@ struct OutRows {
 };
 OutRows attn_round_out_rows(const AttnBlock& a, int R, const Launch& L, bool fused, bool reads_copy);
 // The out projection of a pass's rows, or of a shared round's as one pass over every row, into the residual; fused: it
-// may write the next block's norm too (next_sandwich_mlp_norm).
+// may write the next block's norm too (next_mlp_norm).
 void attn_out_project(const Pass& ps, const AttnBlock& a, int R, bool staged, bool fused);
 void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_offset, const float* proj,
                          int ld_proj, float* q, float* out, float* part, const Launch& L, bool split_q8 = false);
-// add16 (the generic ops of a pass with a bf16 residual, residual16_pass): the down or out projection into h (H
-// wide), then added to x with the sum rounded once to bf16 (add_rows_bf16), as the fused producers add it.
-// branch (Gemma 4's MLP beside its experts): post_norm(down's output) written there, x read alone.  pli (Gemma 4's
-// E2B / E4B): the pass's per-layer inputs, ld_pli a row, which a block's per-layer stage reads.
-void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
-              const Launch& L, bool fused, bool add16 = false, float* branch = nullptr, const float* pli = nullptr,
-              int ld_pli = 0);
+// The norm of the next block's input, which the last add before that block may write too, staged for its first GEMM
+// (q8: in 8 bits; hi_only: one plane, that GEMM's weights reading no other).
+struct NormAhead {
+  const Norm* norm = nullptr;
+  bool q8 = false, hi_only = false;
+  explicit operator bool() const { return norm != nullptr; }
+};
+// n's rows as w's GEMM reads them, where the add before may write them in its launch: round_rows as sandwich_q8_takes.
+NormAhead staged_norm(const Norm& n, const Lin& w, int H, int R, int round_rows, const Launch& L);
+// x = (x + n(y)) scale (null: 1), and next's rows of it (norm_add, norm_add_rmsnorm_split).
+void add_normed(float* x, const float* y, int H, const Norm& n, const float* scale, int R, const NormAhead& next,
+                const Launch& L);
+
+// How an MLP's first GEMM finds its rows: in float32 alone; as that GEMM reads them staged (its norm's or a body's, by
+// the node before); in 8 bits a row, in L.scratch's q8 and row_scale.
+enum class MlpRows : uint8_t { f32, staged, i8_row };
+// An MLP's weights, whoever holds them: gate | up (up alone without a gate: RELU2, limit its limit) and down.
+struct MlpWeights {
+  const Lin &gu, &down;
+  int H = 0, I = 0;
+  int act = FLYX_MOE_SWIGLU;
+  float limit = 0.f;
+  bool exact = false;  // SwiGLU by situ_exact.h's sequence
+  const Adapters& lora = kNoAdapters;
+};
+// y (+)= down(act(gate(in)) up(in)), without a gate down(act(up(in))), in = the rows rv.b.x, by norm where there is
+// one: an MLP block, a MoE's shared expert and the drafters' MLPs, each in its rv's buffers (h: the normed rows; proj:
+// gate|up's; act: the activated ones).  Fused: the kernels that do two of the steps, and rows left as the next GEMM
+// reads them.  A GEMM that gemm takes from float32 rows to per-row INT8 (lin_i8_row_f32_takes) gets those rows, or
+// float32 ones, fused too: rows staged in 8 bits would reach it quantized twice.  The bits are the unfused calls'.
+struct MlpRun {
+  const RowView& rv;
+  const MlpWeights w;
+  const int R;
+  const bool fused;
+  float* y;
+  bool add;
+  const Norm* norm = nullptr;
+  MlpRows input = MlpRows::f32;
+  // The activated rows staged however many they are (the launch's scratch is sized for them); else where can_stage_lin
+  // takes them.
+  bool any_rows = false;
+  bool block_mlp = false;  // a prompt pass's activated rows are bf16 ones, as the GLU epilogue leaves them (glu_bf16)
+  bool x16 = false;        // rv.b.x holds a bf16 residual (residual16), which down's rows are added to
+  const Launch& L = rv.L;
+  Launch first = L;  // of the first GEMM
+
+  const int H = w.H, I = w.I;
+  const bool gateless = w.act == FLYX_MOE_RELU2;
+  const bool gu_row = fused && lin_i8_row_f32_takes(w.gu, H, R, L);
+  const bool down_row = fused && lin_i8_row_f32_takes(w.down, I, R, L);
+
+  void run();
+  // Its steps
+  bool in_one_gemm();    // all of it, where a kernel activates in the gate|up GEMM's epilogue
+  void project();        // gate | up's rows into proj, their adapters' first product begun
+  void adapters_in();    // ... their adapters' second
+  void activate_down();  // the rest, from proj
+  void activate();       // proj's rows activated into act, in float32
+  LastLin last(int ld_act) const;
+
+ private:
+  bool pass_in_one_gemm();
+  bool round_in_one_gemm();
+  void stage_norm();
+  void down(bool staged, const Launch& on);
+  // swiglu_split's 8-bit rows hold a warp's 64 values
+  bool down_splits() const {
+    if (!fused || down_row) return false;
+    return any_rows ? !w.down.q8_inputs() || I % 64 == 0 : can_stage_lin(w.down, I, R, L) && I % 64 == 0;
+  }
+  bool glu_bf16() const {
+    return R > FLYX_MAX_ROWS && I % 8 == 0 && !gateless && !w.lora && !w.gu.packed() && !w.down.packed();
+  }
+  float* act_beside() const { return w.lora.out_rank > 0 ? rv.b.act : nullptr; }  // the float32 rows an adapter reads
+};
+// What an MLP block runs with beside its rows.
+struct MlpWith {
+  MlpRows input = MlpRows::f32;
+  // The generic ops of a pass with a bf16 residual (residual16_pass): the sum with x is rounded once to bf16
+  // (add_rows_bf16), as the fused producers add it.
+  bool add16 = false;
+  float* branch = nullptr;     // beside experts: its rows (normed by post_norm) go here, x is read alone
+  NormAhead next;               // written with the block's last add
+  const float* pli = nullptr;  // Gemma 4's E2B / E4B: the pass's per-layer inputs, ld_pli a row
+  int ld_pli = 0;
+};
+void mlp(const RowView& rv, const MlpBlock& f, int R, bool fused, const MlpWith& with = {});
 // Its norm and in-projection, with its adapters: they read the producer's float32 rows, beside a fused one's staged
 // ones.
 void gdn_in_project(const RowView& v, const GdnBlock& g, int R, bool fused);
@@ -484,6 +568,8 @@ Launch lora_base_launch(const Launch& L, int rank, int R);
 void lora_begin(const RowView& rv, LoraDownMat a, int n, const float* x, int ldx, int K, int R, const Launch& L);
 void lora_in_end(const RowView& rv, const Adapters& l, int linears, const int* out, const float* x, int ldx, int K,
                  int R, const Launch& L);
+// gate's and up's second products in the activation's launch (swiglu_split's lora), where it takes them.
+std::optional<LoraGlu> lora_in_glu(const RowView& rv, const Adapters& l, int H, int R, const Launch& L);
 void mlp_layer(const Pass& ps, const MlpBlock& f, bool fused = false);
 // Gemma 4's E2B / E4B: every layer's input of its own into RowBufs::pli.
 void per_layer_input_layer(const Pass& ps, const PerLayerInputBlock& q);

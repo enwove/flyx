@@ -1062,7 +1062,7 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
   f.act = b.act;
   if (relu2) f.act_limit = b.act_limit;
   if (b.has_post_norm) f.post_norm = norm(L, b.post_norm);
-  if (b.has_out_scale) {  // mlp_body applies it with the norm after down (norm_add), which it comes with
+  if (b.has_out_scale) {  // mlp applies it with the norm after down (norm_add), which it comes with
     expect(b.has_post_norm && L.t(b.out_scale)->ndim >= 1 && L.t(b.out_scale)->shape[0] == 1,
            "an MLP block's out scale is not [1], or comes without its norm after down");
     f.out_scale = L.vec(b.out_scale);
@@ -1081,7 +1081,7 @@ MlpBlock mlp(WeightLoader& L, const flyx_mlp_block& b, AdapterCarve& carve, Draf
     f.w_pl_proj = L.lin(b.per_layer_proj);
     f.pl_norm = norm(L, b.per_layer_norm);
   }
-  // mlp_body's body path runs SwiGLU or RELU2 and writes down's rows: nothing after it (backend_abi.h; cpu_ref refuses
+  // a body's MLP runs SwiGLU or RELU2 and writes down's rows: nothing after it (backend_abi.h; cpu_ref refuses
   // it too; RELU2's stages: relu2_mlp_rule)
   expect(!f.body_only || f.plain() || relu2,
          "an MLP body (body_only) of another activation, a post-norm or an out scale");
@@ -1605,7 +1605,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
            "an MoE block with some but not all of an MLP beside its experts, the norm after them and the norm after "
            "their sum (CUDA takes the three together), or with them beside a ShortConv, a depth-residual mix, a loop "
            "controller, down biases or shared experts");
-    // what mlp_body runs beside experts (its branch): an MLP block of this width with its norm after down, without a
+    // what mlp runs beside experts (its branch): an MLP block of this width with its norm after down, without a
     // layer scalar, a per-layer stage or adapters
     const bool is_mlp = b.mlp >= 0 && b.mlp < d.n_blocks && d.blocks[b.mlp].kind == FLYX_BLOCK_MLP;
     const flyx_mlp_block* g = is_mlp ? &d.blocks[b.mlp].mlp : nullptr;

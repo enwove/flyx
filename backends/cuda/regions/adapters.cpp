@@ -125,6 +125,53 @@ void lora_in_end(const RowView& rv, const Adapters& l, int linears, const int* o
   lora_up_grouped(rv, l, 0, linears, out, y_col, rv.b.proj, rv.ld_proj, R, L);
 }
 
+// - Packed (ABI 146): ALL ranks (no rank cap!) for rounds and short prefill (R <= 64), 0-ULP identical to
+//   k_lora_up_packed / k_lora_up_tile_packed + swiglu_split; larger prefills (> 64 rows) stay on tiled
+//   k_lora_up_tile_packed (64-row B^T reuse) + swiglu_split.
+// - Dense BF16: ranks <= 32 (G in {1, 2, 4}, including heterogeneous (rank, scale), one-sided adapters, and
+//   exact_glu).  Larger ranks (> 32, G = 8) stay on coalesced k_lora_up<8>; prefill restricted to G <= 1 (Gate 2).
+std::optional<LoraGlu> lora_in_glu(const RowView& rv, const Adapters& l, int H, int R, const Launch& L) {
+  if (l.in_rank <= 0 || (L.opt && !L.opt->lora_glu)) return {};
+  const int want = L.opt ? L.opt->lora_lanes : 0;
+  const auto lanes = [&](int i) { return lora_lanes(l.rank[i], want); };
+  if (l.packed ? !round_adapters(R, L) && R > 64
+               : std::max(l.rank[0], l.rank[1]) > 32 || (!round_adapters(R, L) && std::max(lanes(0), lanes(1)) > 1))
+    return {};
+  lora_ready(rv, l.down_in(), l.in_rank, rv.b.h, H, H, R, L);
+  LoraGlu g;
+  g.u = rv.b.lora;
+  g.ldu = rv.ld_lora;
+  g.gate_scale = l.scale[0];
+  g.up_scale = l.scale[1];
+  if (l.packed) {
+    g.packed = true;
+    g.gate_q4 = l.b_p[0].q4;
+    g.gate_s4 = l.b_p[0].s4;
+    g.gate_rank4 = l.rank4[0];
+    g.gate_u_col4 = l.u_off4[0];
+    g.gate_q8 = l.b_p[0].q8;
+    g.gate_s8 = l.b_p[0].s8;
+    g.gate_rank8 = l.rank8[0];
+    g.gate_u_col8 = l.in_rank4 + l.u_off8[0];
+    g.up_q4 = l.b_p[1].q4;
+    g.up_s4 = l.b_p[1].s4;
+    g.up_rank4 = l.rank4[1];
+    g.up_u_col4 = l.u_off4[1];
+    g.up_q8 = l.b_p[1].q8;
+    g.up_s8 = l.b_p[1].s8;
+    g.up_rank8 = l.rank8[1];
+    g.up_u_col8 = l.in_rank4 + l.u_off8[1];
+  } else {
+    g.gate_b = l.b[0];
+    g.gate_rank = l.rank[0];
+    g.gate_u_col = l.u_off[0];
+    g.up_b = l.b[1];
+    g.up_rank = l.rank[1];
+    g.up_u_col = l.u_off[1];
+  }
+  return g;
+}
+
 namespace {
 
 // y [R][H] += the adapter's product of the block's last linear on x [R][K], after that linear's GEMM.

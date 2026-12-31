@@ -2750,8 +2750,8 @@ int round_glu_inter() {
 
 // Gate 4 GPU-vs-CPU verification for dense Q4_K SwiGLU MLP (1..FLYX_MAX_ROWS, stacked & separate gate/up,
 // with and without post_norm + out_scale): verifies CPU dense_cpu_mlp_run (weights read in place) + GPU norm_add /
-// vision_residual_add matches BOTH fused GPU mlp_body (RoundGlu at wide I and swiglu_split at narrow I,
-// moe_situ=exact) AND unfused GPU mlp_body (fusion=0, moe_situ=exact) bit-for-bit (0 ULP).
+// vision_residual_add matches BOTH fused GPU mlp (RoundGlu at wide I and swiglu_split at narrow I,
+// moe_situ=exact) AND unfused GPU mlp (fusion=0, moe_situ=exact) bit-for-bit (0 ULP).
 // The wide I is the GPU's (round_glu_inter): I = 4096's 128 groups fill an RTX 5070 Ti's 70 SMs but not an RTX 5090's
 // 170 or an RTX PRO 6000's 188, where both sizes took swiglu_split and RoundGlu went untested (its check failed).
 void test_dense_cpu_mlp_exact() {

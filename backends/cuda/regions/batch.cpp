@@ -233,7 +233,9 @@ void mtp_draft_rows(const BatchPass& bp, const MtpBlock& b, const std::vector<si
     }
     if (split_o) gemm_presplit(a.w_out, H, q_w, v.b.mx, H, A, true, L);
     else gemm(v.b.act, q_w, a.w_out, H, q_w, v.b.mx, H, A, true, L);
-    mlp_body(v.b.mx, f, A, v.b.h, v.b.proj, v.ld_proj, v.b.act, v.ld_act, L, fused);
+    RowView step = v;
+    step.b.x = v.b.mx;
+    mlp(step, f, A, fused);
     rmsnorm(v.b.mx, H, b.norm.w, b.norm.offset, b.norm.eps, v.b.h, H, A, H, st);
     if (A >= 2) {
       // Read the 1-bit or full draft head once across all A active sequences while keeping rough scores bit-identical

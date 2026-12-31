@@ -703,10 +703,11 @@ void MoeRun::enter() {
   // Gemma 4's MLP beside the experts, first: its scratch (h, proj, act) is theirs after it (but mlp_into_x's, route).
   if (mlp_y && !mlp_into_x) {
     const auto& sm = block<MlpBlock>(s->m, f.mlp);
-    const bool sm_norm_staged = !f.body_only && !f.res_query && f.loop_rank == 0 && cur == rv.b.x && fused &&
-                                x_in.rows && x_in.q8 == sm.w_gu.q8_inputs();
-    mlp_body_impl(const_cast<float*>(cur), sm, R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, L, fused, false,
-                  mlp_y, nullptr, 0, sm_norm_staged, nullptr, false);
+    const bool staged = !f.body_only && !f.res_query && f.loop_rank == 0 && cur == rv.b.x && fused && x_in.rows &&
+                        x_in.q8 == sm.w_gu.q8_inputs();
+    RowView v = rv;
+    v.b.x = const_cast<float*>(cur);  // (read alone)
+    mlp(v, sm, R, fused, {.input = staged ? MlpRows::staged : MlpRows::f32, .branch = mlp_y});
   }
   if (zero_copy_body) {
     moe_in = cur;
@@ -739,8 +740,9 @@ void MoeRun::route() {
     // Consume the READ's rows before routing or latent_down reuses the scratch. Both take r_rows from side.
     if (!mlp_into_x || !f.from_side || cur != residual)
       throw std::logic_error("cuda: staged MLP input requires latent experts on separate side rows");
-    relu2_body(residual, block<MlpBlock>(s->m, f.mlp), R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, L,
-               fused, nullptr, false, Relu2Rows::i8_row);
+    RowView v = rv;
+    v.b.x = residual;
+    mlp(v, block<MlpBlock>(s->m, f.mlp), R, fused, {.input = MlpRows::i8_row});
   }
   if (ps.routed_ahead != &f) route_experts(r_rows);
   if (latent) {
@@ -751,8 +753,9 @@ void MoeRun::route() {
     moe_in = rv.b.latent_in;
     if (mlp_into_x && !x_in.i8_row) {
       if (cur != residual) throw std::logic_error("cuda: latent experts' MLP body beside rows other than x");
-      mlp_body_impl(residual, block<MlpBlock>(s->m, f.mlp), R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act, rv.ld_act, L,
-                    fused, false, nullptr, nullptr, 0, false, nullptr, false);
+      RowView v = rv;
+      v.b.x = residual;
+      mlp(v, block<MlpBlock>(s->m, f.mlp), R, fused);
     }
   }
   // Option moe_pairs_f16: a prompt pass's down pairs in binary16 where every expert kernel of the pass writes them
@@ -885,48 +888,32 @@ void MoeRun::place_shared_expert() {
 void MoeRun::run_shared_body_on(const Launch& L_sh) {
   if (!f.shared_inter || shared_body_done) return;
   shared_body_done = true;
-  const int I_shared = f.shared_inter, gu_n = gateless ? I_shared : 2 * I_shared;
-  const int act = gateless ? FLYX_MOE_RELU2 : FLYX_MOE_SWIGLU;
-  const float limit = moe_relu2_limit(f.act);
-  float* const gu_rows = shared_from_read ? rv.b.shared_proj : rv.b.proj;
+  RowView v = rv;
+  v.L = L_sh;
+  v.b.x = const_cast<float*>(moe_in);  // (read alone)
+  v.b.proj = shared_from_read ? rv.b.shared_proj : rv.b.proj;
+  v.ld_proj = gateless ? f.shared_inter : 2 * f.shared_inter;
+  v.ld_act = f.shared_inter;
+  MlpRun run{v,
+             {f.shared_gu, f.shared_down, H, f.shared_inter, gateless ? FLYX_MOE_RELU2 : FLYX_MOE_SWIGLU,
+              moe_relu2_limit(f.act)},
+             R,
+             fused,
+             rv.b.post_raw,
+             false};
   // Beside the router its first launch starts once the read has ended, not as a programmatic dependent of it: the
   // layer waits for the router, and blocks of a stream that goes ahead held the router's back while they waited for
   // the read too (RTX 5070 Ti, Qwen4-35B-A3B: it ended 9 us after the read where 3.3 do).
   KernelOptions in_order = opts(L_sh);
   in_order.pdl = in_order.pdl && !shared_from_read;
-  Launch first = L_sh;
-  first.opt = &in_order;
-  if (fused) {
-    const bool sh_staged = (staged_ok && router_keeps_scratch() && staged_for(x_in, f.shared_gu, H, R, L_sh)) ||
-                           (shexp_pass_q8 && L_sh.scratch == L.scratch && f.shared_gu.q8_inputs());
-    if (!gateless && sh_staged && R <= 16 && f.shared_gu.packed() && f.shared_down.q8_inputs() &&
-        gemm_blocks_round_glu_takes(f.shared_gu.blk.data(), int(f.shared_gu.blk.size()), R, I_shared, L_sh)) {
-      const RoundGlu glu{gu_rows, 2 * I_shared, I_shared};
-      Launch gu = first;
-      gu.glu = &glu;
-      gemm_presplit(f.shared_gu, 2 * I_shared, H, gu_rows, 2 * I_shared, R, false, gu);
-      const Scratch act_q8 = glu_inputs(*L_sh.scratch);
-      Launch down = L_sh;
-      down.scratch = &act_q8;
-      gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, down);
-    } else {
-      if (sh_staged) gemm_presplit(f.shared_gu, gu_n, H, gu_rows, gu_n, R, false, first);
-      else if (shexp_x_i8 && L_sh.scratch == L.scratch)
-        gemm_blocks_i8_row_staged(f.shared_gu.blk[0], H, gu_rows, gu_n, R, false, first);
-      else gemm(moe_in, H, f.shared_gu, gu_n, H, gu_rows, gu_n, R, false, first);
-      if (can_stage_lin(f.shared_down, I_shared, R, L_sh) && I_shared % 64 == 0) {
-        swiglu_split(gu_rows, gu_n, I_shared, R, L_sh, f.shared_down.q8_inputs(), nullptr, {}, act, false, limit);
-        gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);
-      } else {
-        swiglu(gu_rows, gu_n, I_shared, rv.b.act, I_shared, R, L_sh.st, act, false, limit);
-        gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);
-      }
-    }
-  } else {
-    gemm(moe_in, H, f.shared_gu, gu_n, H, gu_rows, gu_n, R, false, L_sh);
-    swiglu(gu_rows, gu_n, I_shared, rv.b.act, I_shared, R, L_sh.st, act, false, limit);
-    gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);
-  }
+  if (fused) run.first.opt = &in_order;
+  const bool own_scratch = L_sh.scratch == L.scratch;  // (the rows staged there)
+  if (fused && ((staged_ok && router_keeps_scratch() && staged_for(x_in, f.shared_gu, H, R, L_sh)) ||
+                (shexp_pass_q8 && own_scratch && f.shared_gu.q8_inputs())))
+    run.input = MlpRows::staged;
+  else if (fused && shexp_x_i8 && own_scratch)
+    run.input = MlpRows::i8_row;
+  run.run();
 }
 
 void MoeRun::start_shared_side() {
@@ -1670,16 +1657,12 @@ void MoeRun::leave() {
   } else if (mlp_y) {
     // Gemma 4's: the experts' output (in h: down_out) normed and added to the MLP's, the sum normed and added to x,
     // x then times the layer's scalar
-    norm_add(mlp_y, H, rv.b.h, H, f.post_norm.w, f.post_norm.offset, f.post_norm.eps, nullptr, R, H, st);
-    if (const AttnBlock* na = next_sandwich_attn(ps, H, R, L, fused);
-        na && !f.shared_inter && residual == rv.b.x && f.out_norm.w) {
-      norm_add_rmsnorm_split(residual, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale,
-                             na->norm.w, na->norm.offset, na->norm.eps, R, H, L, na->w_in.q8_inputs(), nullptr,
-                             lin_hi_only(na->w_in));
-      ps.res->normed = na;
-    } else {
-      norm_add(residual, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale, R, H, st);
-    }
+    add_normed(mlp_y, rv.b.h, H, f.post_norm, nullptr, R, {}, L);
+    const AttnBlock* const next = f.shared_inter || residual != rv.b.x || !f.out_norm.w
+                                      ? nullptr
+                                      : next_sandwich_attn(ps, H, R, L, fused);
+    add_normed(residual, mlp_y, H, f.out_norm, f.out_scale, R, input_norm(next), L);
+    if (next) ps.res->normed = next;
   }
   if (f.shared_inter && !shared_pass) {
     if (shared_side_active) join_side(*L.side, st);

@@ -345,15 +345,9 @@ void attn_out_project(const Pass& ps, const AttnBlock& a, int R, bool staged, bo
   // Gemma's / Muse Glimmer's: o's output (and bias, adapter) into h, free here, normed and added to x
   if (a.body_only) throw std::logic_error("cuda: an attention body (body_only) with a norm after o");
   last_linear(rv, o, R, staged, rv.b.h, false, L);
-  const Norm* next = nullptr;
-  bool next_q8 = false, next_hi_only = false;
-  if (!a.lora && next_sandwich_mlp_norm(ps, H, R, L, fused, &next, &next_q8, &next_hi_only)) {
-    norm_add_rmsnorm_split(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, next->w,
-                           next->offset, next->eps, R, H, L, next_q8, nullptr, next_hi_only);
-    ps.res->x_staged = {.rows = true, .q8 = next_q8};
-  } else {
-    norm_add(rv.b.x, H, rv.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr, R, H, L.st);
-  }
+  const NormAhead next = a.lora ? NormAhead{} : next_mlp_norm(ps, H, R, L, fused);
+  add_normed(rv.b.x, rv.b.h, H, a.post_norm, nullptr, R, next, L);
+  if (next) ps.res->x_staged = {.rows = true, .q8 = next.q8};
 }
 
 namespace {

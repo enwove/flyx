@@ -649,7 +649,7 @@ void test_relu2() {
   free_all({du, out, bw, fq, fs, frs, act, also, y1, y2, qw.data, qw.scales});
 }
 
-// The squared-ReLU MLP (regions/mlp.cpp mlp_body, relu2_body: x += down(relu2(up(rmsnorm(x))))) of NemoChonk's
+// The squared-ReLU MLP (regions/mlp.cpp mlp: x += down(relu2(up(rmsnorm(x))))) of NemoChonk's
 // widths (3,072 wide, 4,096 inner, act_limit 16) on Q8_0 up and down in 8 bits.  F: fusion=0's rmsnorm, gemm, relu2,
 // gemm onto x and the fused rmsnorm_split, gemm_presplit, swiglu_split, gemm_presplit give the same bits, in 1, 4, 16,
 // 17 and 300 rows, and in 520 with q8_tma on (on sm_120 both GEMMs on per-row INT8 from float32 rows, fused too).
@@ -693,7 +693,7 @@ void test_mlp_relu2() {
   // fusion=0 writes them)
   auto run = [&](bool fused, const float* x0, int rows, float* xo, float* proj) {
     CK(cuda_copy(xo, x0, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice));
-    region_mlp_body(xo, mlp, rows, h, proj, I, act, I, TL, fused);
+    region_mlp(xo, mlp, rows, h, proj, I, act, I, TL, fused);
   };
   auto unfused = [&](const float* x0, int rows, float* xo, float* proj) { run(false, x0, rows, xo, proj); };
   auto fused = [&](const float* x0, int rows, float* xo, float* proj) { run(true, x0, rows, xo, proj); };
@@ -784,7 +784,7 @@ void test_mlp_relu2() {
   float* wact = poisoned(size_t(kWide) * I);
   for (const bool f : {false, true}) {
     CK(cuda_copy(f ? wb : wa, dxw, size_t(kWide) * H * sizeof(float), cudaMemcpyDeviceToDevice));
-    region_mlp_body(f ? wb : wa, mlp, kWide, wh, f ? wpb : wpa, I, wact, I, wide, f);
+    region_mlp(f ? wb : wa, mlp, kWide, wh, f ? wpb : wpa, I, wact, I, wide, f);
   }
   expect_device_bits("mlp_relu2 fused up = fusion=0's rows 520 (q8_tma)", wpb, wpa, size_t(kWide) * I);
   expect_device_bits("mlp_relu2 fused = fusion=0 rows 520 (q8_tma)", wb, wa, size_t(kWide) * H);
@@ -2296,7 +2296,7 @@ void latent_case(const LatentCase& c) {
       moe_bank_down(a, F, wd.w, idx, w, R, K, Lt, F, lout, Lt, false, &msc, TL, nullptr, g, {BankRange{}, false},
                     nullptr, false, &dn_gt);
   };
-  // The MLP beside the experts (regions/mlp.cpp mlp_body: relu2_body): a body (x = mlp(x)) or normed
+  // The MLP beside the experts (regions/mlp.cpp mlp): a body (x = mlp(x)) or normed
   MlpBlock mlp_block;
   mlp_block.hidden = H;
   mlp_block.inter = I;
@@ -2320,7 +2320,7 @@ void latent_case(const LatentCase& c) {
     const bool fused = run.fused;
     // the MLP: normed rows into post_raw first (its branch), or a body's x = mlp(x) after latent_down
     auto mlp = [&](float* branch) {
-      region_mlp_body(xo, mlp_block, R, mh, proj, I, mact, I, TL, fused, branch);
+      region_mlp(xo, mlp_block, R, mh, proj, I, mact, I, TL, fused, branch);
       if (st) {
         st->mlp = down(branch ? branch : xo, size_t(R) * H);
         st->mlp_act = down(mact, size_t(R) * I);
@@ -2526,7 +2526,7 @@ void latent_case(const LatentCase& c) {
 }  // namespace
 
 // A latent MoE layer (latent experts, NemoChonk's: moe_layer's latent path) in the launchers moe_layer calls
-// (it runs on a whole Pass) and the MLP's region (mlp_body): the router (FLYX_ACT_F32, sigmoid gating, the bias on the
+// (it runs on a whole Pass) and the MLP's region (mlp): the router (FLYX_ACT_F32, sigmoid gating, the bias on the
 // scores or the logits) and latent_down on side rows (routed_from_side) or the block's normed rows; RELU2 experts
 // latent wide (MXFP4 up and down, in 8 bits) into their sum; latent_norm and latent_up added to x beside a squared-ReLU
 // MLP (Q8_0): both bodies (an HC layer's, x = mlp(x) + routed, the MLP after latent_down) or not (the MLP first into

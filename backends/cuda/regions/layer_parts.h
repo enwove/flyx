@@ -86,24 +86,13 @@ void lora_after(const RowView& rv, const Adapters& l, LoraDownMat a, int first, 
 // mlp.cpp
 // Next block after an attention post_norm: a non-body, non-adapted MLP (or Gemma 4's MoE whose parallel MLP runs
 // first on rv.b.x), compatible with norm_add_rmsnorm_split -> ResState::x_staged.
-bool next_sandwich_mlp_norm(const Pass& ps, int H, int R, const Launch& L, bool fused, const Norm** out_norm,
-                            bool* out_q8, bool* out_hi_only = nullptr);
+NormAhead next_mlp_norm(const Pass& ps, int H, int R, const Launch& L, bool fused);
 // Next block after an MLP or Gemma 4 MoE post_norm: a non-body, non-adapted fused AttnBlock, compatible with
 // norm_add_rmsnorm_split -> ps.res->normed.
 const AttnBlock* next_sandwich_attn(const Pass& ps, int H, int R, const Launch& L, bool fused);
-enum class Relu2Rows { f32, split, i8_row };
-// A squared-ReLU MLP (gateless: w_gu holds up alone): x += down(relu2(up(norm(x)))); a body's
-// x = down(relu2(up(x))), written, not added; beside experts down's rows into branch (x read alone, a body's too), not
-// added.  Fused: the norm's rows staged for the up GEMM (norm_staged: by the block before; a body's x: the MIX
-// or READ before), swiglu_split's RELU2 rows for the down GEMM (a body's where can_stage_lin takes them, as its
-// SwiGLU's), the bits of the unfused calls.  A GEMM that gemm takes from float32 rows to per-row INT8
-// (lin_i8_row_f32_takes) gets them fused too: rows staged in 8 bits would reach it quantized otherwise.  Never the
-// GLU epilogue or the round GLU (SwiGLU's), nothing after down (open's rules).
-void relu2_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
-                const Launch& L, bool fused, float* branch, bool norm_staged, Relu2Rows input);
-void mlp_body_impl(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_proj, float* act, int ld_act,
-                   const Launch& L, bool fused, bool add16, float* branch, const float* pli, int ld_pli,
-                   bool norm_staged, const Norm* next_norm, bool next_q8, bool next_hi_only = false);
+inline NormAhead input_norm(const AttnBlock* a) {
+  return a ? NormAhead{&a->norm, a->w_in.q8_inputs(), lin_hi_only(a->w_in)} : NormAhead{};
+}
 
 // gdn.cpp
 // Whether a GDN block's in-projection, in a prefill pass of R rows, writes its rows in bf16 from a Q8_0 pass

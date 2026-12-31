@@ -541,13 +541,14 @@ void gemm_presplit(const Lin& W, int N, int K, float* y, int ldy, int rows, bool
                    const float* bias = nullptr);
 // Whether gemm reads a round's 1..16 rows of x as three bf16 parts, which a producer may then write itself.
 bool gemm_reads_split(const float* x, int ldx, const Lin& W, int K, const Launch& L);
-// A fused MLP's gate|up GEMM, its GLU act(g) u and its down GEMM: y (+)= down(act(gate(x)) up(x)), x the rows
-// (null: the launch's scratch, a fused producer's, as gemm_presplit reads them), proj [rows][ld_proj] (ld_proj >= 2 I)
-// the gate|up rows.  gemm (or gemm_presplit), swiglu_split (act, exact) and gemm_presplit, or for NVFP4 weights on both
-// sides where gemm_fp4_glu_takes says (1..16 rows, option round_glu) the GLU in the gate|up GEMM's epilogue, its bf16
-// rows in proj, and the down GEMM on them: the same bits, a launch and the float32 rows fewer.
-void mlp_glu_down(const float* x, int ldx, const Lin& w_gu, const Lin& w_down, int H, int I, float* proj, int ld_proj,
-                  float* y, int ldy, int rows, bool accumulate, int act, bool exact, const Launch& L);
+// A fused MLP's round (1..16 rows, option round_glu) with NVFP4 weights on both sides: the GLU act(gate(x)) up(x) in
+// the gate|up GEMM's epilogue, x the rows (H apart; null: the launch's scratch, a fused producer's), its bf16 rows in
+// proj (which would hold the gate|up rows, ld_proj >= 2 I apart): the scratch the down GEMM reads them from.  The bits
+// of gemm (or gemm_presplit) and swiglu_split, a launch and the float32 rows fewer.
+bool nvfp4_glu_takes(const Lin& w_gu, const Lin& w_down, const float* x, int H, int I, const float* proj, int ld_proj,
+                     int rows, const Launch& L);
+Scratch nvfp4_glu(const Lin& w_gu, const float* x, int H, int I, float* proj, int rows, int act, bool exact,
+                  const Launch& L);
 // A fused MLP's pass (more than 16 rows) on block weights that take 8-bit inputs on both sides, where the gate|up
 // GEMM goes to gemm_q8_0_pass's tiles or decode-once's: the GLU in that GEMM's epilogue (gemm_blocks_pass_glu), which
 // writes the activated rows in 8 bits where the down GEMM reads a pass's, in the launch's scratch, and no float32
