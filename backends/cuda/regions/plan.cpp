@@ -74,13 +74,8 @@ const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err
   bool fits = false;
   switch (n.kind) {
     case FLYX_NODE_RUN:
-      fits = std::holds_alternative<EmbedBlock>(*b) || std::holds_alternative<AttnBlock>(*b) ||
-             std::holds_alternative<GdnBlock>(*b) || std::holds_alternative<MlpBlock>(*b) ||
-             std::holds_alternative<HeadBlock>(*b) || std::holds_alternative<VisionStemBlock>(*b) ||
-             std::holds_alternative<VitAttnBlock>(*b) || std::holds_alternative<VitMlpBlock>(*b) ||
-             std::holds_alternative<VisionMergeBlock>(*b) || std::holds_alternative<RelAttnBlock>(*b) ||
-             std::holds_alternative<MoeBlock>(*b) || std::holds_alternative<HcBlock>(*b) ||
-             std::holds_alternative<PleBlock>(*b) || std::holds_alternative<PerLayerInputBlock>(*b);
+      fits = is_a<EmbedBlock, AttnBlock, GdnBlock, MlpBlock, HeadBlock, VisionStemBlock, VitAttnBlock, VitMlpBlock,
+                  VisionMergeBlock, RelAttnBlock, MoeBlock, HcBlock, PleBlock, PerLayerInputBlock>(b);
       break;
     case FLYX_NODE_TAP: {
       const bool ok_flag = n.arg1 == 0 || n.arg1 == FLYX_TAP_NORMED ||
@@ -214,9 +209,7 @@ bool plan_takes_hc_wide16(const flyx_bmodel* m, const flyx_plan* p) {
   };
   bool any_hc = false;
   for (size_t i = 0; i < p->nodes.size(); ++i) {
-    const flyx_node& nd = p->nodes[i];
-    const Block* blk = p->block[i];
-    if (!blk || nd.kind != FLYX_NODE_RUN) continue;
+    const Block* blk = p->run_block(i);
     if (const auto* hc = std::get_if<HcBlock>(blk)) {
       if (!row_kernel_shape(hc->streams, hc->hidden)) return false;
       any_hc = true;
@@ -235,11 +228,10 @@ bool plan_takes_hc_wide16(const flyx_bmodel* m, const flyx_plan* p) {
 // a row a block, its GEMMs on them a part of the rows a launch).  A MoE's fused layer reads its paged expert groups
 // on FLYX_MAX_ROWS rows at most (moe_layer): the generic layer runs a wide round's.
 static bool fused_takes_wide(const flyx_node& n, const Block* b) {
-  if (!b) return false;
-  if (n.kind == FLYX_NODE_CONTEXT) return std::holds_alternative<MtpBlock>(*b) && std::get<MtpBlock>(*b).has_hc;
+  if (n.kind == FLYX_NODE_CONTEXT) return is_a<MtpBlock>(b) && std::get<MtpBlock>(*b).has_hc;
   if (n.kind != FLYX_NODE_RUN) return false;
   if (const auto* a = std::get_if<RelAttnBlock>(b)) return !a->lora;
-  return std::holds_alternative<HcBlock>(*b) || std::holds_alternative<PleBlock>(*b);
+  return is_a<HcBlock, PleBlock>(b);
 }
 
 const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block* b, int max_rows) {
@@ -271,7 +263,7 @@ int layer_major_depths(flyx_bmodel* m, const flyx_program& prog, LayerMajor* lm)
       std::string err;
       const Block* block = block_of(m, n, &err);
       if (!err.empty()) return fail("prefill layout: " + err);
-      if (const auto* a = block ? std::get_if<RelAttnBlock>(block) : nullptr; a && a->res_push) ++res;
+      if (const auto* a = std::get_if<RelAttnBlock>(block); a && a->res_push) ++res;
     }
     lm->res_depth = std::max(lm->res_depth, res);
     lm->prelude_depth = std::max(lm->prelude_depth, prelude);
@@ -386,10 +378,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       std::string err;
       const Block* b = block_of(m, n, &err);
       if (!err.empty()) return fail("lower: " + err);
-      const bool ok = n.kind == FLYX_NODE_RUN && b &&
-                      (std::holds_alternative<VisionStemBlock>(*b) || std::holds_alternative<VitAttnBlock>(*b) ||
-                       std::holds_alternative<VitMlpBlock>(*b) || std::holds_alternative<VisionMergeBlock>(*b));
-      if (!ok) return fail("lower: vision plan contains non-vision node");
+      if (n.kind != FLYX_NODE_RUN || !is_a<VisionStemBlock, VitAttnBlock, VitMlpBlock, VisionMergeBlock>(b))
+        return fail("lower: vision plan contains non-vision node");
       if (const auto* stem = std::get_if<VisionStemBlock>(b)) {
         has_class = stem->cls_token.present();
         if (!ops::vision_pos_supported(stem->pos_mode, has_class)) return fail("lower: unsupported stem position mode");
@@ -447,13 +437,9 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     // A wide round's drafts are given (a chain or a tree).
     if (wide && n.kind == FLYX_NODE_DRAFT) return fail("lower: a wide round verifies given drafts");
     if (n.kind == FLYX_NODE_GIVEN && n.arg1 == FLYX_GIVEN_TREE) p->tree = true;
-    if (n.kind == FLYX_NODE_RUN && b) {
-      if (const auto* a = std::get_if<AttnBlock>(b)) {
-        if (std::find(p->tree_kv.begin(), p->tree_kv.end(), a->kv) == p->tree_kv.end()) p->tree_kv.push_back(a->kv);
-      } else if (const auto* r = std::get_if<RelAttnBlock>(b)) {
-        if (std::find(p->tree_kv.begin(), p->tree_kv.end(), r->kv) == p->tree_kv.end()) p->tree_kv.push_back(r->kv);
-      }
-    }
+    if (const int kv = n.kind == FLYX_NODE_RUN ? attention_kv(b) : -1;
+        kv >= 0 && std::find(p->tree_kv.begin(), p->tree_kv.end(), kv) == p->tree_kv.end())
+      p->tree_kv.push_back(kv);
     if (n.kind == FLYX_NODE_DRAFT && n.arg1 == FLYX_DRAFT_TREE) {
       // The DFlash2 block's candidates make a tree (ops/draft/ref.h); MTP drafts one token a step, DSpine and DFlash
       // (one candidate a row) chains.
@@ -520,14 +506,14 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   // plain rounds, chains (its drafters' and lookup's) only.
   if (p->tree)
     for (const Block* b : p->block) {
-      if (b && std::holds_alternative<RelAttnBlock>(*b))
+      if (is_a<RelAttnBlock>(b))
         return fail("lower: tree rounds on relative-position attention (its rows are consecutive, not a tree's)");
-      if (const auto* e = b ? std::get_if<MoeBlock>(b) : nullptr; e && e->sconv >= 0)
+      if (const auto* e = std::get_if<MoeBlock>(b); e && e->sconv >= 0)
         return fail("lower: tree rounds on a ShortConv state (it folds the rows in order, no fork replay)");
     }
   if (wide && p->tree)  // a wide chain runs on a gated delta net (its replay holds the rows); a wide tree does not
     for (const Block* b : p->block)
-      if (b && std::holds_alternative<GdnBlock>(*b))
+      if (is_a<GdnBlock>(b))
         return fail("lower: tree rounds of more than " + std::to_string(FLYX_MAX_ROWS) +
                     " rows on a gated delta net (its tree recurrence stages 16 rows)");
   if (prog->phase == FLYX_PHASE_PREFILL) {

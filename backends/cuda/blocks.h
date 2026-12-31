@@ -762,6 +762,19 @@ using Block = std::variant<EmbedBlock, AttnBlock, GdnBlock, MlpBlock, HeadBlock,
                            DSparkBlock, DSparkLayer, Eagle4Block, HcBlock, PleBlock, KvSharedMtpBlock,
                            PerLayerInputBlock>;
 
+// Whether b is a block of one of these kinds; none (null) is of no kind.
+template <class... Kinds>
+bool is_a(const Block* b) {
+  return b && (std::holds_alternative<Kinds>(*b) || ...);
+}
+
+// The K/V cache the attention b reads and writes; -1: b is no attention of a target's layer.
+inline int attention_kv(const Block* b) {
+  if (const auto* a = std::get_if<AttnBlock>(b)) return a->kv;
+  if (const auto* r = std::get_if<RelAttnBlock>(b)) return r->kv;
+  return -1;
+}
+
 // ---- a sequence's state, as the table declares it -------------------------------------------
 struct KvBuf {
   void *k = nullptr, *v = nullptr;  // [layers][cap][nkv][hd]: binary16 (kv16), FP8 (e4m3), or NVFP4 (packed row)

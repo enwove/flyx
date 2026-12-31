@@ -344,7 +344,7 @@ void decode_dense_round_begin(flyx_bmodel* m, const flyx_plan* p, size_t begin, 
     throw std::logic_error("paged decode dense ring: a round of a plan streaming dense weights without its ring");
   r.order.clear();
   for (size_t i = begin; i < end && i < p->nodes.size(); ++i) {
-    if (p->nodes[i].kind != FLYX_NODE_RUN || !p->block[i]) continue;
+    if (!p->run_block(i)) continue;
     const Part part = part_of(wst, p->nodes[i].block);
     if (part.obj >= 0 && (r.order.empty() || !(r.order.back() == part))) r.order.push_back(part);
   }
@@ -465,19 +465,16 @@ std::vector<DecodeDenseSegment> decode_dense_plan_segments(const flyx_bmodel* m,
   std::vector<DecodeDenseSegment> segs;
   if (!m || !p) return segs;
   const size_t n = p->nodes.size();
-  const auto run_block = [&](size_t i) -> const Block* {
-    return p->nodes[i].kind == FLYX_NODE_RUN && i < p->block.size() ? p->block[i] : nullptr;
-  };
   std::vector<Part> parts(n);
   if (m->paged_streamed_dense_decode && has_paged_weights(m))
     for (size_t i = 0; i < n; ++i)
-      if (run_block(i)) parts[i] = part_of(*m->paged_weights, p->nodes[i].block);
+      if (p->run_block(i)) parts[i] = part_of(*m->paged_weights, p->nodes[i].block);
   const std::vector<uint8_t> turns = turns_of(parts);
   const bool cpu_mlps = m->paged_any_cpu_dense_decode && rows >= 1 && rows <= FLYX_MAX_ROWS;
   bool open = false;
   for (size_t i = 0; i < n; ++i) {
-    const Block* blk = run_block(i);
-    const auto* f = cpu_mlps && blk ? std::get_if<MlpBlock>(blk) : nullptr;
+    const Block* blk = p->run_block(i);
+    const auto* f = cpu_mlps ? std::get_if<MlpBlock>(blk) : nullptr;
     const bool eager_mlp = f && !f->lora && f->paged_cpu_mlp;
     if (open && !eager_mlp && !turns[i]) {
       segs.back().end = i + 1;

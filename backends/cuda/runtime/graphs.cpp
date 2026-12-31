@@ -247,7 +247,7 @@ void load_graph_kernels(cudaGraph_t g) {
 void plan_lowered(flyx_bmodel* m, const flyx_plan* p) {
   PlanGraph g;
   for (size_t i = 0; i < p->nodes.size(); ++i)
-    if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->block[i] && std::holds_alternative<MtpBlock>(*p->block[i]))
+    if (p->nodes[i].kind == FLYX_NODE_DRAFT && is_a<MtpBlock>(p->block[i]))
       g.mtp_steps += std::max(0, p->nodes[i].arg0);
   std::lock_guard<std::mutex> lock(m->graph_mu);
   m->round_graphs[p] = g;
@@ -366,7 +366,7 @@ size_t pending_round_graph_bytes(const flyx_bmodel* m, const flyx_plan* p, const
     if (n.block >= 0 && size_t(n.block) < run.size()) run[size_t(n.block)] = 1;
     if (n.kind != FLYX_NODE_DRAFT) continue;
     ++drafting;
-    drafter_layers = drafter_layers || !(p->block[i] && std::holds_alternative<MtpBlock>(*p->block[i]));
+    drafter_layers = drafter_layers || !is_a<MtpBlock>(p->block[i]);
   }
   if (drafter_layers) nodes += size_t(std::count(run.begin(), run.end(), char(0)));
   nodes = std::max<size_t>(nodes, 1);

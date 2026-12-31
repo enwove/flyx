@@ -402,7 +402,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
     if (const auto* g = std::get_if<GdnBlock>(&b)) n.fp4 = n.fp4 && planes(g->w_in) && planes(g->w_out);
     else if (const auto* a = std::get_if<AttnBlock>(&b)) n.fp4 = n.fp4 && planes(a->w_in) && planes(a->w_out);
     else if (const auto* f = std::get_if<MlpBlock>(&b)) n.fp4 = n.fp4 && planes(f->w_gu) && planes(f->w_down);
-    else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) n.fp4 = false;
+    else if (is_a<RelAttnBlock, MoeBlock>(&b)) n.fp4 = false;
   }
   // Settled here once, so a prefill workspace quote reads them without a look over the blocks.
   n.load_q8 = hc_made_q8(m, n) || (n.q8_drafter && !n.q8_target);

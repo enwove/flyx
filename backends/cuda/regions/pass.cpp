@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <initializer_list>
 #include <map>
 #include <string>
 
@@ -14,66 +15,42 @@ namespace flyx::cuda {
 
 namespace {
 
-// The allocation audit's name for the step a node starts (alloc_audit.h).
-const char* audit_step_kind(const flyx_node& n, const Block* b) {
-  if (n.kind == FLYX_NODE_RES_MIX) return "head";  // the final bank mix starts the head's step (every sub-pass's)
-  if (n.kind != FLYX_NODE_RUN || !b) return nullptr;
-  if (std::holds_alternative<RelAttnBlock>(*b)) return "attn";
-  if (std::holds_alternative<MoeBlock>(*b)) return "moe";
-  if (std::holds_alternative<EmbedBlock>(*b)) return "embed";
-  if (std::holds_alternative<HeadBlock>(*b)) return "headrun";  // the last row's logits: inside the head's step
+// The allocation audit's name for the step node i starts (alloc_audit.h).
+const char* audit_step_kind(const flyx_plan* p, size_t i) {
+  if (p->nodes[i].kind == FLYX_NODE_RES_MIX) return "head";  // the final bank mix starts the head's step
+  const Block* b = p->run_block(i);
+  if (is_a<RelAttnBlock>(b)) return "attn";
+  if (is_a<MoeBlock>(b)) return "moe";
+  if (is_a<EmbedBlock>(b)) return "embed";
+  if (is_a<HeadBlock>(b)) return "headrun";  // the last row's logits: inside the head's step
   return nullptr;
 }
 
-// Deferred-work predicates shared by forward_nodes and forward_layer_major.
-bool node_takes_post_conv(const flyx_plan* p, size_t i) {
-  const flyx_node& nd = p->nodes[i];
-  const Block* blk = p->block[i];
-  return nd.kind == FLYX_NODE_RUN && blk &&
-         (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
+bool hc_in(const Block* b, std::initializer_list<int> phases) {
+  const auto* hc = std::get_if<HcBlock>(b);
+  return hc && std::find(phases.begin(), phases.end(), hc->phase) != phases.end();
 }
 
+// What a node takes of the work the node before it left pending, shared by the two traversals.
+bool node_takes_post_conv(const flyx_plan* p, size_t i) { return is_a<RelAttnBlock, MoeBlock>(p->run_block(i)); }
+
 bool node_takes_hc_scatter(const flyx_plan* p, size_t i) {
-  const flyx_node& nd = p->nodes[i];
-  const Block* blk = p->block[i];
-  if (nd.kind != FLYX_NODE_RUN || !blk || p->impl[i] == &kGeneric) return false;
-  if (const auto* hc = std::get_if<HcBlock>(blk))
-    return hc->phase == FLYX_HC_MIX || hc->phase == FLYX_HC_COLLAPSE;
-  return std::holds_alternative<PleBlock>(*blk);
+  const Block* b = fused_block(p, i);
+  return is_a<PleBlock>(b) || hc_in(b, {FLYX_HC_MIX, FLYX_HC_COLLAPSE});
 }
 
 bool node_takes_moe_sum(const flyx_plan* p, size_t i) {
-  const flyx_node& nd = p->nodes[i];
-  const Block* blk = p->block[i];
-  if (nd.kind != FLYX_NODE_RUN || !blk || p->impl[i] == &kGeneric) return false;
-  const auto* hc = std::get_if<HcBlock>(blk);
-  return hc && (hc->phase == FLYX_HC_SCATTER || hc->phase == FLYX_HC_MIX || hc->phase == FLYX_HC_COLLAPSE);
+  return hc_in(fused_block(p, i), {FLYX_HC_SCATTER, FLYX_HC_MIX, FLYX_HC_COLLAPSE});
 }
 
 // A fused HC READ can run a pending WRITE in its own launch.
-bool node_takes_hc_write(const flyx_plan* p, size_t i) {
-  const flyx_node& nd = p->nodes[i];
-  const Block* blk = p->block[i];
-  if (nd.kind != FLYX_NODE_RUN || !blk || p->impl[i] == &kGeneric) return false;
-  const auto* hc = std::get_if<HcBlock>(blk);
-  return hc && hc->phase == FLYX_HC_READ;
-}
+bool node_takes_hc_write(const flyx_plan* p, size_t i) { return hc_in(fused_block(p, i), {FLYX_HC_READ}); }
 
 bool node_takes_staged_x(const flyx_plan* p, size_t i) {
-  const flyx_node& nd = p->nodes[i];
-  const Block* blk = p->block[i];
-  return nd.kind == FLYX_NODE_RUN && blk &&
-         (std::holds_alternative<GdnBlock>(*blk) || std::holds_alternative<AttnBlock>(*blk) ||
-          std::holds_alternative<MlpBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
+  return is_a<GdnBlock, AttnBlock, MlpBlock, MoeBlock>(p->run_block(i));
 }
 
-bool node_is_hc_scatter(const flyx_plan* p, size_t i) {
-  const flyx_node& nd = p->nodes[i];
-  const Block* blk = p->block[i];
-  if (nd.kind != FLYX_NODE_RUN || !blk) return false;
-  const auto* hc = std::get_if<HcBlock>(blk);
-  return hc && hc->phase == FLYX_HC_SCATTER;
-}
+bool node_is_hc_scatter(const flyx_plan* p, size_t i) { return hc_in(p->run_block(i), {FLYX_HC_SCATTER}); }
 
 // A round's HC READ with side rows at node i: the MoE of its layer that routes from them (MoeBlock::from_side), the
 // first MoE after it before the next such READ and before `end` (the part of the round that runs), with its node's
@@ -83,17 +60,16 @@ bool node_is_hc_scatter(const flyx_plan* p, size_t i) {
 const MoeBlock* side_rows_moe(const Pass& ps, size_t i, size_t end, bool* fused) {
   const flyx_plan* p = ps.p;
   const flyx_bmodel* m = ps.s->m;
-  const auto run_block = [&](size_t k) { return p->nodes[k].kind == FLYX_NODE_RUN ? p->block[k] : nullptr; };
-  if (!ps.round || ps.audit || !hc_side_read(run_block(i))) return nullptr;
+  if (!ps.round || ps.audit || !hc_side_read(p->run_block(i))) return nullptr;
   for (size_t k = i + 1; k < end; ++k) {
-    const Block* b = run_block(k);
+    const Block* b = p->run_block(k);
     if (!b || hc_side_read(b)) return nullptr;
     const auto* f = std::get_if<MoeBlock>(b);
     if (!f) continue;
     if (!f->from_side ||
         (paged::has_paged_weights(m) && !paged::is_paged_block_dense_resident(m, p->nodes[k].block)))
       return nullptr;
-    *fused = p->impl[k] != &kGeneric;
+    *fused = !generic_impl(p->impl[k]);
     return f;
   }
   return nullptr;
@@ -150,11 +126,8 @@ struct PassProfiler {
 // the first two rows of this sub-pass's injection buffer (static streams never use injection).
 ResState::PendingHcWrite carry_hc_write(const Pass& ps, size_t i) {
   const auto* p = ps.p;
-  if (ps.rows < 2 || !ps.v.b.hc_inject || p->nodes[i].kind != FLYX_NODE_RUN ||
-      p->impl[i] == &kGeneric || !node_takes_hc_write(p, i + 1))
-    return {};
-  const auto* w = std::get_if<HcBlock>(p->block[i]);
-  if (!w || w->phase != FLYX_HC_WRITE) return {};
+  const auto* w = std::get_if<HcBlock>(fused_block(p, i));
+  if (ps.rows < 2 || !ps.v.b.hc_inject || !w || w->phase != FLYX_HC_WRITE || !node_takes_hc_write(p, i + 1)) return {};
   const auto& read = std::get<HcBlock>(*p->block[i + 1]);
   if (read.streams != w->streams || read.hidden != w->hidden) return {};
   float* const saved = ps.v.b.hc_inject;
@@ -205,11 +178,11 @@ void before_node(Pass& cur, size_t i, size_t next, size_t mixer_end) {
   // (a block whose weights a decode plan streams in is read where it lands: nothing of it is asked for ahead)
   const bool streamed =
       nb && paged::has_paged_weights(m) && !paged::is_paged_block_dense_resident(m, p->nodes[next].block);
-  const bool fused = nb && p->impl[next] != &kGeneric;
+  const bool fused = nb && !generic_impl(p->impl[next]);
   cur.next_block = nb;
   cur.next_fused = fused;
-  cur.next_moe = nb && !streamed ? std::get_if<MoeBlock>(nb) : nullptr;
-  cur.next_attn = nb && !streamed ? std::get_if<RelAttnBlock>(nb) : nullptr;
+  cur.next_moe = streamed ? nullptr : std::get_if<MoeBlock>(nb);
+  cur.next_attn = streamed ? nullptr : std::get_if<RelAttnBlock>(nb);
   cur.next_fused_attn = fused && !streamed ? std::get_if<AttnBlock>(nb) : nullptr;
   // As a MoE block ends (node i the first after it): the input projection in GGML blocks of the gated delta net or
   // attention block after it asked of L2 (warm_mixer_in).  The kernels between the two (a hyper-connection's scatter
@@ -218,14 +191,11 @@ void before_node(Pass& cur, size_t i, size_t next, size_t mixer_end) {
   // variants/sm120/tables/rtx5090.toml says; option mixer_ahead_blocks); none for a block a decode plan streams in.
   const int ahead = opts(cur.v.L).mixer_ahead_blocks;
   const size_t limit = mixer_end != kNoNode ? mixer_end : p->nodes.size();
-  if (ahead > 0 && cur.round && i > 0 && p->nodes[i - 1].kind == FLYX_NODE_RUN && p->block[i - 1] &&
-      std::holds_alternative<MoeBlock>(*p->block[i - 1]))
+  if (ahead > 0 && cur.round && i > 0 && is_a<MoeBlock>(p->run_block(i - 1)))
     for (size_t j = i; j < limit; ++j) {
-      const Block* b = p->nodes[j].kind == FLYX_NODE_RUN ? p->block[j] : nullptr;
-      if (!b || !(std::holds_alternative<GdnBlock>(*b) || std::holds_alternative<AttnBlock>(*b) ||
-                  std::holds_alternative<MoeBlock>(*b)))
-        continue;
-      if (!std::holds_alternative<MoeBlock>(*b) &&
+      const Block* b = p->run_block(j);
+      if (!is_a<GdnBlock, AttnBlock, MoeBlock>(b)) continue;
+      if (!is_a<MoeBlock>(b) &&
           (!paged::has_paged_weights(m) || paged::is_paged_block_dense_resident(m, p->nodes[j].block)))
         warm_mixer_in(cur, *b, ahead);
       break;
@@ -234,7 +204,7 @@ void before_node(Pass& cur, size_t i, size_t next, size_t mixer_end) {
 
 size_t next_run(const Pass& ps, size_t i, size_t end) {
   const size_t k = i + 1;
-  return k < end && ps.p->nodes[k].kind == FLYX_NODE_RUN && ps.p->block[k] && !skipped_node(ps, k) ? k : kNoNode;
+  return k < end && ps.p->run_block(k) && !skipped_node(ps, k) ? k : kNoNode;
 }
 
 namespace {
@@ -257,17 +227,9 @@ struct SequenceAt {
   }
 };
 
-// The K/V cache of the attention node i runs; -1: it runs none.
-int attention_kv(const flyx_plan* p, size_t i) {
-  const Block* b = p->nodes[i].kind == FLYX_NODE_RUN ? p->block[i] : nullptr;
-  if (const auto* a = b ? std::get_if<AttnBlock>(b) : nullptr) return a->kv;
-  if (const auto* r = b ? std::get_if<RelAttnBlock>(b) : nullptr) return r->kv;
-  return -1;
-}
-
-void audit_node(const flyx_node& nd, const Block* blk, int rows) {
+void audit_node(const flyx_plan* p, size_t i, int rows) {
   if (!audit::on()) return;
-  if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, rows);
+  if (const char* kind = audit_step_kind(p, i)) audit::step(kind, p->nodes[i].block, rows);
 }
 
 // ---- one node after the other --------------------------------------------------------------------------------------
@@ -310,7 +272,7 @@ void stage_caches(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   std::vector<flyx_seq::StageItem> staged;
   int parity = 0;
   for (size_t i = begin; i < end && !ps.audit; ++i) {
-    const int kv = skipped_node(ps, i) ? -1 : attention_kv(ps.p, i);
+    const int kv = skipped_node(ps, i) ? -1 : attention_kv(ps.p->run_block(i));
     if (kv < 0) continue;
     const KvBuf& kb = s->kv[size_t(kv)];
     const int windows = kb.vk && ps.reads_cache(kb) && !ps.round ? s->windows(kb, ps.rows) : 0;
@@ -334,9 +296,8 @@ void stage_indexed(const Pass& ps, size_t begin, size_t end) {
   const bool stages = !ps.round && !s->qsa_layers.empty() && m->qsa_stage_ready() && ps.rows > FLYX_MAX_ROWS;
   std::vector<int> staged;
   for (size_t i = begin; i < end && stages; ++i) {
-    const Block* b = ps.p->nodes[i].kind == FLYX_NODE_RUN && !skipped_node(ps, i) ? ps.p->block[i] : nullptr;
-    const auto* a = b ? std::get_if<AttnBlock>(b) : nullptr;
-    if (!a || a->index_state < 0 || a->kv < 0) continue;
+    const auto* a = std::get_if<AttnBlock>(ps.p->run_block(i));
+    if (!a || a->index_state < 0 || a->kv < 0 || skipped_node(ps, i)) continue;
     const KvBuf& kb = s->kv[size_t(a->kv)];
     const QsaCache& c = kb.qsa;
     if (kb.qsa_host() && s->position > c.sink && s->position - c.sink <= m->qsa_stage_positions &&
@@ -479,8 +440,6 @@ class NodeRun {
   }
 
   void run_one(size_t i, const StepSpan* sp, bool closes) {
-    const flyx_node& nd = p_->nodes[i];
-    const Block* blk = p_->block[i];
     const bool lasts = on_last_rows(i);
     Pass& at = lasts ? last_ : cur_;
     if (!ps_.round) bind_workspace(i, sp, lasts, at);
@@ -491,15 +450,15 @@ class NodeRun {
         last_.v.L.opt = &in_order_;
       }
     }
-    audit_node(nd, blk, at.rows);
+    audit_node(p_, i, at.rows);
     look_ahead(i, sp, closes, lasts, at);
-    if (dense_ring_ && nd.kind == FLYX_NODE_RUN && blk) turn_ring(nd.block);
+    if (dense_ring_ && p_->run_block(i)) turn_ring(p_->nodes[i].block);
     if (lasts) {
       s_->position = at_.position + last_first_;
       s_->P = s_->P_shift;
     }
     exec_node(at, i);
-    if (blk && at.routed_ahead == std::get_if<MoeBlock>(blk)) at.routed_ahead = nullptr;
+    if (at.routed_ahead == std::get_if<MoeBlock>(p_->block[i])) at.routed_ahead = nullptr;
     bool fused = false;
     if (const MoeBlock* moe = side_rows_moe(at, i, end_, &fused); moe && moe_route_ahead(at, *moe, fused))
       at.routed_ahead = moe;
@@ -755,8 +714,7 @@ class LayerMajorRun {
     const LayerMajorLookahead la = layer_major_lookahead(
         i, p_->nodes.size(), steps_.plan.span_of, allow_same_span, rows_.rows_active(), node_is_hc_scatter(p_, i),
         [&](size_t k) { return runs(k, j); }, [&](size_t k) { return node_takes_hc_scatter(p_, k); });
-    const bool run = la.kind != LayerMajorLookaheadKind::none && p_->nodes[la.next_node].kind == FLYX_NODE_RUN &&
-                     p_->block[la.next_node];
+    const bool run = la.kind != LayerMajorLookaheadKind::none && p_->run_block(la.next_node);
     const bool same_span = run && la.kind == LayerMajorLookaheadKind::same_span;
     before_node(cur, i, same_span ? la.next_node : kNoNode);
     cur.res->next_in_step = same_span && !rows_.rows_active();
@@ -773,7 +731,7 @@ class LayerMajorRun {
   // A session with pageable K/V: the rows sub-pass `cur` wrote, on to host memory right after its attention.
   void flush_pages(size_t i, const Pass& cur) {
     if (s_->page_layers.empty()) return;
-    if (const int kv = attention_kv(p_, i); kv >= 0) s_->flush_page_layer(kv, s_->position, cur.rows);
+    if (const int kv = attention_kv(p_->run_block(i)); kv >= 0) s_->flush_page_layer(kv, s_->position, cur.rows);
   }
 
   // A node outside every step, over the sub-passes in turn.
@@ -791,7 +749,7 @@ class LayerMajorRun {
         cur.v.b.x = cur.res->x_cur;
       }
       before(cur, i, j, /*allow_same_span=*/false);
-      audit_node(nd, blk, cur.rows);
+      audit_node(p_, i, cur.rows);
       exec_node(cur, i);
       flush_pending_hc_write(cur);  // the next sub-pass's rows run next
       if (rows_.rows_active()) {
@@ -832,7 +790,7 @@ class LayerMajorRun {
       if (!op.leave) bind_op(op, cur);
       before(cur, i, j, /*allow_same_span=*/true);
       if (nd.kind == FLYX_NODE_TAP && audit::on()) audit::step("tap", nd.block, cur.rows);
-      else audit_node(nd, blk, cur.rows);
+      else audit_node(p_, i, cur.rows);
       if (i + 1 == sp.end && writes_across(sp.end, j)) next_write = carry_hc_write(cur, i);
       if (!next_write) exec_node(cur, i);
       flush_pages(i, cur);

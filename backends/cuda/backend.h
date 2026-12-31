@@ -1589,6 +1589,10 @@ struct flyx_plan {
   std::vector<flyx_node> nodes;
   std::vector<const flyx::cuda::Block*> block;      // per node: the block it runs (null: none)
   std::vector<const flyx::cuda::RegionImpl*> impl;  // per node
+  // The block node i runs as a layer of the pass (FLYX_NODE_RUN); null: another kind of node.
+  const flyx::cuda::Block* run_block(size_t i) const {
+    return nodes[i].kind == FLYX_NODE_RUN && i < block.size() ? block[i] : nullptr;
+  }
   // A round of a tree of given drafts (FLYX_GIVEN_TREE) or of its drafter's (FLYX_DRAFT_TREE): its rows by the
   // session's TreeRows, the accepted path compacted after the accept; tree_kv: the K/V caches its attention layers
   // write (flyx_seq::kv indices).  drafted: the drafter writes the TreeRows in the round, the launch does not;
@@ -2882,6 +2886,10 @@ void fold_left(flyx_seq* s, cudaStream_t st);
 void settle_fold(flyx_seq* s);
 void run_node(const Pass& ps, const flyx_node& n, const Block* b);  // the generic implementation of a node
 bool generic_impl(const RegionImpl* r);                                // r is the generic one (not a fused override)
+// The block node i runs with a fused override; null: with the generic implementation, or none (flyx_plan::run_block).
+inline const Block* fused_block(const flyx_plan* p, size_t i) {
+  return generic_impl(p->impl[i]) ? nullptr : p->run_block(i);
+}
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out);
 void plan_free(flyx_plan* p);
 
