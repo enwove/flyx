@@ -98,27 +98,6 @@ void share_prompt_bind(const plan::PrefillPassSplit& split, int rows, AllocateRe
   req->prompt_end = split.inputs().end;
 }
 
-// Copy only the scalar fields read by UnifiedPlanner::active_decode() and PlanAllocator::try_active_decode(),
-// avoiding hash-set and layer-vector copies on steady decode rounds.
-plan::RuntimeStateSnapshot copy_light_decode_state(const plan::RuntimeStateSnapshot& src) {
-  plan::RuntimeStateSnapshot dst;
-  dst.budgets = src.budgets;
-  dst.decode_budgets = src.decode_budgets;
-  dst.active_classes_mask = src.active_classes_mask;
-  dst.vmm_cost = src.vmm_cost;
-  dst.held_granule_bytes = src.held_granule_bytes;
-  dst.include_lent_in_arena = src.include_lent_in_arena;
-  dst.pageable_weights_only = src.pageable_weights_only;
-  dst.decode_streamed_weights = src.decode_streamed_weights;
-  dst.decode_stream_all = src.decode_stream_all;
-  dst.expert_cache = src.expert_cache;
-  dst.expert_cache_layers = src.expert_cache_layers;  // (a few entries: the decode layout key's)
-  dst.decode_experts = src.decode_experts;
-  dst.decode_sessions = src.decode_sessions;
-  dst.graph_room = src.graph_room;
-  return dst;
-}
-
 // What UnifiedPlanner::active_decode reads of a request beside its state: enough to find the active decode layout, with
 // none of the callbacks copied that a steady round would not call.
 plan::PlanRequest active_decode_request(const LoopContext& ctx, const interfaces::BoundModelTree* bound_model,
@@ -130,22 +109,6 @@ plan::PlanRequest active_decode_request(const LoopContext& ctx, const interfaces
   req.work = work;
   req.dense_cpu_fits = ctx.dense_cpu_fits;
   return req;
-}
-
-// The rest of make_plan_request's: what a solve needs beyond that.
-void complete_plan_request(const LoopContext& ctx, plan::PlanRequest* req) {
-  req->build_manifest = manifest_builder(ctx, req->bound_model ? req->bound_model->session.kv_geometry : nullptr);
-  req->build_manifest_ahead =
-      manifest_builder_ahead(ctx, req->bound_model ? req->bound_model->session.kv_geometry : nullptr);
-  req->reusable_tree_manifest = ctx.reusable_tree_manifest;
-  req->manifest_revision = ctx.prompt_touch->version();
-  req->estimate_step_work = ctx.estimate_step_work;
-  req->budget_for_shape = ctx.budget_for_shape;
-  req->hand_plan_override = req->work.is_decode_round ? nullptr : ctx.hand_plan_override;
-  req->model_name = ctx.model_name;
-  // A prompt's solve is on its way to the first token: its quotes compute their passes on as many threads as the CPU
-  // pools may keep busy now (the plan is the same for any count).
-  req->quote_threads = resources::CoreLedger::process().pools();
 }
 
 struct PrefillBudgetScopeGuard {
@@ -174,6 +137,37 @@ bool split_may_read_limits(const plan::PrefillPassInputs& in) {
   return false;
 }
 
+// A prompt whose passes the loop splits (WorkBatch::prefill_passes).
+bool has_split(const plan::WorkBatch& work) { return work.prefill_passes && !work.is_decode_round; }
+
+// The solve prices and the bind follows one split, so seq_limits any split of the solve may read are read here, at most
+// once, before the solve, and frozen into the work both see; none is read after it, and a decode round reads none.
+// Returns what is refused, before anything is solved: inputs that do not describe the work's rows.
+std::string freeze_split_limits(const plan::PrefillPassLimitsReader& read_limits, plan::WorkBatch* work) {
+  if (!has_split(*work)) return {};
+  plan::PrefillPassInputs& in = *work->prefill_passes;
+  if (work->rows <= 0 || in.begin != work->pos_begin || in.end != work->pos_begin + int64_t(work->rows))
+    return "prefill passes: inputs do not describe the work's rows";
+  if (!in.limits && read_limits && split_may_read_limits(in)) in.limits = read_limits();
+  return {};
+}
+
+// A preview's constraints on the solve, and where it records the shapes evaluated; what is refused.
+std::string constrain_to(PrefillPreview* preview, plan::PlanRequest* req) {
+  preview->evaluated_shapes.clear();
+  req->evaluated_shapes = &preview->evaluated_shapes;
+  req->candidate_shapes = preview->candidates;
+  if (preview->quote_threads > 0) req->quote_threads = preview->quote_threads;
+  for (const auto& shape : req->candidate_shapes)
+    if (!req->state.allow_layer_by_layer && shape.order == interfaces::ManifestOrder::layer_by_layer)
+      return "backend does not support layer-by-layer prefill";
+  int& cap = req->state.max_prefill_rows;
+  if (preview->max_sub_rows > 0 && (cap <= 0 || cap > preview->max_sub_rows)) cap = preview->max_sub_rows;
+  if (req->hand_plan_override && (!req->candidate_shapes.empty() || preview->max_sub_rows > 0))
+    return "cannot combine a resource plan file with solve-plan shape constraints";
+  return {};
+}
+
 }  // namespace
 
 plan::RuntimeStateSnapshot snapshot_runtime_state(const LoopContext& ctx, const plan::WorkBatch& work) {
@@ -187,7 +181,18 @@ plan::RuntimeStateSnapshot snapshot_runtime_state(const LoopContext& ctx, const 
 plan::PlanRequest make_plan_request(const LoopContext& ctx, const interfaces::BoundModelTree* bound_model,
                                     const plan::WorkBatch& work) {
   plan::PlanRequest req = active_decode_request(ctx, bound_model, work);
-  complete_plan_request(ctx, &req);
+  const auto geometry = bound_model ? bound_model->session.kv_geometry : nullptr;
+  req.build_manifest = manifest_builder(ctx, geometry);
+  req.build_manifest_ahead = manifest_builder_ahead(ctx, geometry);
+  req.reusable_tree_manifest = ctx.reusable_tree_manifest;
+  req.manifest_revision = ctx.prompt_touch->version();
+  req.estimate_step_work = ctx.estimate_step_work;
+  req.budget_for_shape = ctx.budget_for_shape;
+  req.hand_plan_override = work.is_decode_round ? nullptr : ctx.hand_plan_override;
+  req.model_name = ctx.model_name;
+  // A prompt's solve is on its way to the first token: its quotes compute their passes on as many threads as the CPU
+  // pools may keep busy now (the plan is the same for any count).
+  req.quote_threads = resources::CoreLedger::process().pools();
   return req;
 }
 
@@ -199,113 +204,76 @@ void UnifiedExecutionLoop::bind(const LoopContext& ctx, const interfaces::Sessio
     bound_model_ = {nullptr, session};
   }
   decode_cadence_.configure(/*measured_event_overhead_ms=*/0.02, /*initial_round_ms=*/5.0);
-  steady_decode_ = {};
+  steady_decode_.reset();
   decode_round_counter_ = 0;
   decode_drain_due_ = false;
 }
 
-bool UnifiedExecutionLoop::matches_steady_decode(const plan::WorkBatch& work) const {
-  if (!steady_decode_.valid || !ctx_.decode_state_epoch || !ctx_.allocator) return false;
-  if (ctx_.allocator->active_phase() != 1) return false;
-  const uint64_t live_state_epoch = ctx_.decode_state_epoch();
-  if (live_state_epoch == 0 || live_state_epoch != steady_decode_.state_epoch) return false;
-  if (ctx_.allocator->epoch() != steady_decode_.allocator_epoch ||
-      ctx_.allocator->inputs_version() != steady_decode_.inputs_version ||
-      ctx_.allocator->active_kv_indexed() != steady_decode_.active_kv_indexed ||
-      ctx_.allocator->active_decode_resident_hash(work.session_id) != steady_decode_.last_decode_resident_hash) {
-    return false;
-  }
-  const uint64_t session_hash = ctx_.allocator->active_decode_layout_hash(work.session_id);
-  if (session_hash == 0 || session_hash != steady_decode_.session_layout_hash) return false;
-  const uint64_t speeds_ver = ctx_.speeds ? ctx_.speeds->version : 0;
-  const uint64_t heat_ver = ctx_.expert_heat ? ctx_.expert_heat->version() : 0;
-  if (speeds_ver != steady_decode_.speeds_version || heat_ver != steady_decode_.heat_version) return false;
-  const int64_t post_ctx = work.post_ctx();
-  const int64_t alloc_ctx = std::max<int64_t>({post_ctx, work.max_ctx, 1});
-  const int64_t active_ctx = std::clamp<int64_t>(post_ctx, 1, alloc_ctx);
-  const int64_t bucket_end = work.decode_bucket_end(active_ctx, alloc_ctx);
-  return work.session_id == steady_decode_.session_id && bucket_end == steady_decode_.bucket_end &&
-         alloc_ctx == steady_decode_.max_ctx && bound_model_.session.kv_geometry == steady_decode_.kv_geometry &&
-         work.round_width == steady_decode_.round_width && work.widest_round_rows == steady_decode_.widest_round_rows &&
-         work.kv_format == steady_decode_.kv_format && work.kv_draft == steady_decode_.kv_draft &&
-         work.force_kv_indexed == steady_decode_.force_kv_indexed && work.speculation == steady_decode_.speculation &&
-         work.allow_host_compute == steady_decode_.allow_host_compute &&
-         work.force_host_compute == steady_decode_.force_host_compute &&
-         work.expert_group_size == steady_decode_.expert_group_size;
+std::optional<UnifiedExecutionLoop::SteadyKey> UnifiedExecutionLoop::steady_key(const plan::WorkBatch& work) const {
+  if (!work.is_decode_round || !ctx_.decode_state_epoch || ctx_.allocator->active_phase() != 1) return std::nullopt;
+  SteadyKey k;
+  k.state_epoch = ctx_.decode_state_epoch();
+  if (k.state_epoch == 0) return std::nullopt;
+  k.allocator_epoch = ctx_.allocator->epoch();
+  k.inputs_version = ctx_.allocator->inputs_version();
+  k.session_id = work.session_id;
+  k.max_ctx = std::max(work.post_ctx(), work.max_ctx);
+  k.bucket_end = work.decode_bucket_end(work.post_ctx(), k.max_ctx);
+  return k;
 }
 
-void UnifiedExecutionLoop::record_steady_decode(const plan::WorkBatch& work, const plan::RuntimeStateSnapshot& state) {
-  steady_decode_.valid = false;
-  if (!work.is_decode_round || !ctx_.decode_state_epoch || !ctx_.allocator || ctx_.allocator->active_phase() != 1) {
-    return;
+void UnifiedExecutionLoop::keep_steady_state(const plan::WorkBatch& work, plan::RuntimeStateSnapshot state) {
+  steady_decode_.reset();
+  if (const auto key = steady_key(work)) steady_decode_ = SteadyDecode{*key, std::move(state)};
+}
+
+UnifiedExecutionLoop::ActiveDecode UnifiedExecutionLoop::active_decode(const plan::WorkBatch& work) {
+  ActiveDecode a{active_decode_request(ctx_, &bound_model_, work), nullptr, false};
+  if (steady_decode_ && steady_key(work) == steady_decode_->key) {
+    a.request.state = steady_decode_->state;
+    ctx_.allocator->fill_decode_identity(&a.request.state, work.session_id);
+  } else {
+    read_state(&a);
   }
-  const uint64_t live_state_epoch = ctx_.decode_state_epoch();
-  const uint64_t session_hash = ctx_.allocator->active_decode_layout_hash(work.session_id);
-  if (live_state_epoch == 0 || session_hash == 0) return;
-  const int64_t post_ctx = work.post_ctx();
-  const int64_t alloc_ctx = std::max<int64_t>({post_ctx, work.max_ctx, 1});
-  const int64_t active_ctx = std::clamp<int64_t>(post_ctx, 1, alloc_ctx);
-  steady_decode_.valid = true;
-  steady_decode_.state_epoch = live_state_epoch;
-  steady_decode_.allocator_epoch = ctx_.allocator->epoch();
-  steady_decode_.inputs_version = ctx_.allocator->inputs_version();
-  steady_decode_.session_layout_hash = session_hash;
-  steady_decode_.active_kv_indexed = ctx_.allocator->active_kv_indexed();
-  steady_decode_.last_decode_resident_hash = ctx_.allocator->active_decode_resident_hash(work.session_id);
-  steady_decode_.speeds_version = ctx_.speeds ? ctx_.speeds->version : 0;
-  steady_decode_.heat_version = ctx_.expert_heat ? ctx_.expert_heat->version() : 0;
-  steady_decode_.session_id = work.session_id;
-  steady_decode_.bucket_end = work.decode_bucket_end(active_ctx, alloc_ctx);
-  steady_decode_.max_ctx = alloc_ctx;
-  steady_decode_.kv_geometry = bound_model_.session.kv_geometry;
-  steady_decode_.round_width = work.round_width;
-  steady_decode_.widest_round_rows = work.widest_round_rows;
-  steady_decode_.kv_format = work.kv_format;
-  steady_decode_.kv_draft = work.kv_draft;
-  steady_decode_.force_kv_indexed = work.force_kv_indexed;
-  steady_decode_.speculation = work.speculation;
-  steady_decode_.allow_host_compute = work.allow_host_compute;
-  steady_decode_.force_host_compute = work.force_host_compute;
-  steady_decode_.expert_group_size = work.expert_group_size;
-  steady_decode_.light_state = copy_light_decode_state(state);
+  a.layout = ctx_.planner->active_decode(a.request, ctx_.allocator->active_decode_resident_hash(work.session_id));
+  return a;
+}
+
+void UnifiedExecutionLoop::read_state(ActiveDecode* a) const {
+  if (std::exchange(a->state_read, true)) return;
+  if (ctx_.snapshot_state) a->request.state = ctx_.snapshot_state(a->request.work);
+  ctx_.allocator->fill_decode_identity(&a->request.state, a->request.work.session_id);
+}
+
+bool UnifiedExecutionLoop::borrow(const plan::UnifiedPlan& layout, const plan::WorkBatch& work,
+                                  const plan::RuntimeStateSnapshot& state, PreparedExecution* out) {
+  if (!ctx_.allocator->try_active_decode(allocate_request(ctx_, &bound_model_, &layout, work, state, {}), out))
+    return false;
+  ++steps_planned_;
+  ++borrowed_decode_launches_;
+  if (out->already_active) ++steady_fast_path_hits_;
+  return true;
+}
+
+bool UnifiedExecutionLoop::launch_active(ActiveDecode* a, PreparedExecution* out) {
+  if (!a->layout || !borrow(*a->layout, a->request.work, a->request.state, out)) return false;
+  ctx_.planner->count_kept_round(*a->layout);
+  if (a->state_read) keep_steady_state(a->request.work, std::move(a->request.state));
+  return true;
 }
 
 std::optional<PreparedExecution> UnifiedExecutionLoop::try_steady_decode_launch(const plan::WorkBatch& work) {
   if (!bound() || !work.is_decode_round || ctx_.allocator->active_phase() != 1) return std::nullopt;
-  sync_session(work, &bound_model_.session);
-  drain_feedback(/*decode_round=*/true);
-
-  plan::PlanRequest preq = active_decode_request(ctx_, &bound_model_, work);
-  const bool reused_light = matches_steady_decode(work);
-  if (reused_light) {
-    preq.state = steady_decode_.light_state;
-  } else if (ctx_.snapshot_state) {
-    preq.state = ctx_.snapshot_state(work);
-  }
-  ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
-  auto active = ctx_.planner->active_decode(preq, ctx_.allocator->active_decode_resident_hash(work.session_id));
-  if (!active) return std::nullopt;
-  PreparedExecution allocated;
-  if (!ctx_.allocator->try_active_decode(
-          allocate_request(ctx_, &bound_model_, active.get(), work, preq.state, {}), &allocated)) {
-    return std::nullopt;
-  }
-  ctx_.planner->count_kept_round(*active);
-  ++steps_planned_;
-  ++borrowed_decode_launches_;
-  if (allocated.already_active) ++steady_fast_path_hits_;
-  if (!reused_light) record_steady_decode(work, preq.state);
-  return allocated;
+  begin_step(work);
+  ActiveDecode active = active_decode(work);
+  PreparedExecution launched;
+  if (!launch_active(&active, &launched)) return std::nullopt;
+  return launched;
 }
 
 plan::PlanRequest UnifiedExecutionLoop::bound_request(const plan::WorkBatch& work) {
   sync_session(work, &bound_model_.session);
-  plan::PlanRequest preq;
-  preq.work = work;
-  preq.bound_model = &bound_model_;
-  preq.speeds = ctx_.speeds;
-  preq.expert_heat = ctx_.expert_heat;
-  preq.dense_cpu_fits = ctx_.dense_cpu_fits;
+  plan::PlanRequest preq = active_decode_request(ctx_, &bound_model_, work);
   preq.reusable_tree_manifest = ctx_.reusable_tree_manifest;
   preq.manifest_revision = ctx_.prompt_touch->version();
   preq.hand_plan_override = work.is_decode_round ? nullptr : ctx_.hand_plan_override;
@@ -347,7 +315,7 @@ bool UnifiedExecutionLoop::prompt_on_bound_decode(const plan::WorkBatch& work, c
   const PreparedExecution allocated =
       ctx_.allocator->prepare(allocate_request(ctx_, &bound_model_, joined.get(), *first_round, state,
                                                manifest_builder(ctx_, bound_model_.session.kv_geometry)));
-  steady_decode_.valid = false;
+  steady_decode_.reset();
   if (!allocated.ok || !ctx_.allocator->has_active_decode_session(work.session_id)) return false;
   ++steps_planned_;
   if (!allocated.already_active) {
@@ -362,31 +330,61 @@ std::optional<PreparedExecution> UnifiedExecutionLoop::try_bound_decode_launch(c
       !ctx_.allocator->has_active_decode_session(work.session_id))
     return std::nullopt;
   drain_feedback(/*decode_round=*/true);
-  const plan::PlanRequest preq = bound_request(work);
+  plan::PlanRequest preq = bound_request(work);
   const auto kept = ctx_.planner->bound_decode(preq);
-  if (!kept) return std::nullopt;
   PreparedExecution allocated;
-  if (!ctx_.allocator->try_active_decode(allocate_request(ctx_, &bound_model_, kept.get(), work, preq.state, {}),
-                                         &allocated))
-    return std::nullopt;
-  ++steps_planned_;
-  ++borrowed_decode_launches_;
-  if (allocated.already_active) ++steady_fast_path_hits_;
+  if (!kept || !borrow(*kept, work, preq.state, &allocated)) return std::nullopt;
   // The rounds after it ask for the layout of the heat and prices as the prompt left them (active_decode): this one.
   ctx_.planner->keep_decode_layout(preq, ctx_.allocator->active_decode_resident_hash(work.session_id), kept,
                                    publish_overhead().ms);
-  record_steady_decode(work, preq.state);
+  keep_steady_state(work, std::move(preq.state));
   return allocated;
+}
+
+void UnifiedExecutionLoop::begin_step(const plan::WorkBatch& work) {
+  sync_session(work, &bound_model_.session);
+  drain_feedback(work.is_decode_round);
 }
 
 PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
                                                 const plan::PrefillPassLimitsReader& read_limits,
                                                 PrefillPreview* preview) {
-  return prepare(work, read_limits, preview, false);
+  if (!bound()) {
+    PreparedStep out;
+    out.error = "UnifiedExecutionLoop::prepare_step: loop is not bound";
+    return out;
+  }
+  begin_step(work);
+  return solve_step(work, read_limits, preview, std::nullopt);
 }
 
 PreparedExecution UnifiedExecutionLoop::prepare_decode_launch(const plan::WorkBatch& work) {
-  auto step = prepare(work, {}, nullptr, true);
+  std::optional<plan::RuntimeStateSnapshot> live;
+  if (bound() && work.is_decode_round && ctx_.allocator->active_phase() == 1) {
+    begin_step(work);
+    ActiveDecode active = active_decode(work);
+    PreparedExecution launched;
+    if (launch_active(&active, &launched)) return launched;
+    read_state(&active);
+    // The bound layout does not serve this round.  One solved before the rounds since replaced its experts names others
+    // than the device holds: it is solved anew.
+    if (active.layout && !learn_expert_moves()) {
+      ++steps_planned_;
+      ++borrowed_decode_launches_;
+      launched = ctx_.allocator->prepare(
+          allocate_request(ctx_, &bound_model_, active.layout.get(), work, active.request.state,
+                           manifest_builder(ctx_, bound_model_.session.kv_geometry)));
+      if (launched.already_active) ++steady_fast_path_hits_;
+      steady_decode_.reset();
+      if (launched.ok) {
+        ctx_.planner->count_kept_round(*active.layout);
+        keep_steady_state(work, std::move(active.request.state));
+      }
+      return launched;
+    }
+    live = std::move(active.request.state);
+  }
+  PreparedStep step = live ? solve_step(work, {}, nullptr, std::move(live)) : prepare_step(work);
   if (!step.ok) {
     step.allocated.failure = step.failure;
     step.allocated.error = std::move(step.error);
@@ -394,220 +392,111 @@ PreparedExecution UnifiedExecutionLoop::prepare_decode_launch(const plan::WorkBa
   return std::move(step.allocated);
 }
 
-PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits,
-                                           PrefillPreview* preview, bool launch_only) {
+// min [ move(bound -> plan) + exec(plan, work) + move(plan -> the decode layout after it) ], then the plan bound.
+PreparedStep UnifiedExecutionLoop::solve_step(const plan::WorkBatch& work,
+                                              const plan::PrefillPassLimitsReader& read_limits, PrefillPreview* preview,
+                                              std::optional<plan::RuntimeStateSnapshot> live) {
   PreparedStep out;
-  if (!bound()) {
-    out.error = "UnifiedExecutionLoop::prepare_step: loop is not bound";
-    return out;
-  }
+  const auto refused = [&out](std::string why) {
+    out.failure = PrepareFailure::rejected;
+    out.error = std::move(why);
+    return std::move(out);
+  };
+  plan::PlanRequest preq = make_plan_request(ctx_, &bound_model_, work);
+  if (std::string why = freeze_split_limits(read_limits, &preq.work); !why.empty()) return refused(std::move(why));
 
-  // Keep BoundModelTree's SessionBinding synchronized with the active WorkBatch position & flags.
-  sync_session(work, &bound_model_.session);
-
-  // Stage 0: drain asynchronously collected ExecutionMetrics into HardwareSpeeds.
-  drain_feedback(work.is_decode_round);
-
-  // Stage 1: Read-only snapshot of live RuntimeState (current weights/KV layout + real VRAM/Pinned/RAM budgets).
-  // Stage 2: Unified 2D offload planner — min [ move(R_cur -> P) + exec(P, work) + move(P -> decode_layout(post_ctx)) ].
-  plan::PlanRequest preq = active_decode_request(ctx_, &bound_model_, work);
-  // A prompt's split: the solve prices and Stage 2b binds one split, so seq_limits any split of the solve may read are
-  // read here, at most once, before the solve, and frozen into the work both see; none is read after the solve, and a
-  // decode round reads none.  Inputs that do not describe the work's rows are refused before anything is solved.
-  const bool prompt_passes = work.prefill_passes && !work.is_decode_round;
-  if (prompt_passes) {
-    plan::PrefillPassInputs& in = *preq.work.prefill_passes;
-    if (work.rows <= 0 || in.begin != work.pos_begin || in.end != work.pos_begin + int64_t(work.rows)) {
-      out.failure = PrepareFailure::rejected;
-      out.error = "prefill passes: inputs do not describe the work's rows";
-      return out;
-    }
-    if (!in.limits && read_limits && split_may_read_limits(in)) in.limits = read_limits();
-  }
-
-  // Borrow only for a launch. Preview, metrics and general callers require a complete owning result.
-  // Check the steady decode fast path BEFORE invoking expensive snapshot_state() (which calls kv_pool_usage() and
-  // locks ledger_) whenever decode_state_epoch confirms engine-owned decode state is steady.
-  bool snapshot_taken = false;
-  if (launch_only && work.is_decode_round && ctx_.allocator->active_phase() == 1) {
-    const bool reused_light = matches_steady_decode(work);
-    if (reused_light) {
-      preq.state = steady_decode_.light_state;
-    } else {
-      if (ctx_.snapshot_state) preq.state = ctx_.snapshot_state(work);
-      snapshot_taken = true;
-    }
-    ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
-    const auto active =
-        ctx_.planner->active_decode(preq, ctx_.allocator->active_decode_resident_hash(work.session_id));
-    if (active) {
-      PreparedExecution fast_exec;
-      if (ctx_.allocator->try_active_decode(
-              allocate_request(ctx_, &bound_model_, active.get(), work, preq.state, {}), &fast_exec)) {
-        ctx_.planner->count_kept_round(*active);
-        ++steps_planned_;
-        ++borrowed_decode_launches_;
-        if (fast_exec.already_active) ++steady_fast_path_hits_;
-        if (!reused_light) record_steady_decode(work, preq.state);
-        out.allocated = std::move(fast_exec);
-        out.ok = true;
-        return out;
-      }
-      if (!snapshot_taken && ctx_.snapshot_state) {
-        preq.state = ctx_.snapshot_state(work);
-        snapshot_taken = true;
-        ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
-      }
-    }
-    // The bound layout does not serve this round.  One solved before the rounds since replaced its experts names others
-    // than the device holds: it is solved anew.
-    if (active && !learn_expert_moves()) {
-      const plan::BuildManifestForRequestFn build_manifest =
-          manifest_builder(ctx_, bound_model_.session.kv_geometry);
-      ++steps_planned_;
-      ++borrowed_decode_launches_;
-      out.allocated = ctx_.allocator->prepare(
-          allocate_request(ctx_, &bound_model_, active.get(), work, preq.state, build_manifest));
-      if (out.allocated.already_active) ++steady_fast_path_hits_;
-      out.ok = out.allocated.ok;
-      out.error = out.allocated.error;
-      out.failure = out.allocated.failure;
-      if (out.ok) {
-        ctx_.planner->count_kept_round(*active);
-        record_steady_decode(work, preq.state);
-      } else {
-        steady_decode_.valid = false;
-      }
-      return out;
-    }
-  }
-
-  // Capture shape-independent OS/driver memory facts once for this prefill prepare_step() scope so evaluating
-  // candidate shapes in UnifiedPlanner::plan() and binding the first pass only queries prefill_carried_workspace(sh).
-  PrefillBudgetScopeGuard prefill_budget_scope(ctx_.set_prefill_budget_scope, !work.is_decode_round);
-
-  if (!snapshot_taken) {
-    if (ctx_.snapshot_state) preq.state = ctx_.snapshot_state(work);
-    snapshot_taken = true;
-  }
+  // What the solve's candidate shapes and the first pass's bind ask of the OS and the driver is captured once.
+  const PrefillBudgetScopeGuard prefill_budget_scope(ctx_.set_prefill_budget_scope, !work.is_decode_round);
+  if (!live) live = ctx_.snapshot_state ? ctx_.snapshot_state(work) : plan::RuntimeStateSnapshot{};
+  preq.state = *live;
   // A decode layout is first solved from the bound layout's own facts, as without the cache: where it is the bound
   // one, the round runs on it and what the rounds exchanged stays the backend's to tell (each ask waits for every round
   // in flight).  Only a layout to publish learns the exchanges first, and is solved from what the device holds.
   const bool moves_later = !preview && work.is_decode_round && ctx_.allocator->expert_cache_live() &&
                            ctx_.allocator->active_phase() == 1;
   if (!preview && !moves_later) (void)learn_expert_moves();
-  const plan::RuntimeStateSnapshot& state = preq.state;
   ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/!work.is_decode_round);
-  complete_plan_request(ctx_, &preq);
+  if (preview)
+    if (std::string why = constrain_to(preview, &preq); !why.empty()) return refused(std::move(why));
 
-  if (preview) {
-    preview->evaluated_shapes.clear();
-    preq.evaluated_shapes = &preview->evaluated_shapes;
-    preq.candidate_shapes = preview->candidates;
-    if (preview->quote_threads > 0) preq.quote_threads = preview->quote_threads;
-    for (const auto& shape : preq.candidate_shapes) {
-      if (!state.allow_layer_by_layer && shape.order == interfaces::ManifestOrder::layer_by_layer) {
-        out.error = "backend does not support layer-by-layer prefill";
-        out.failure = PrepareFailure::rejected;
-        return out;
-      }
-    }
-    int& cap = preq.state.max_prefill_rows;
-    if (preview->max_sub_rows > 0 && (cap <= 0 || cap > preview->max_sub_rows)) cap = preview->max_sub_rows;
-    if (preq.hand_plan_override && (!preq.candidate_shapes.empty() || preview->max_sub_rows > 0)) {
-      out.error = "cannot combine a resource plan file with solve-plan shape constraints";
-      out.failure = PrepareFailure::rejected;
-      return out;
-    }
-  }
-
-  const double t_plan0 = os::now_ms();
-  out.plan = ctx_.planner->plan(preq);
-  out.plan_ms = std::max(0.0, os::now_ms() - t_plan0);
+  const double t0 = os::now_ms();
+  const auto solve = [&] {
+    out.plan = ctx_.planner->plan(preq);
+    out.plan_ms = std::max(0.0, os::now_ms() - t0);
+  };
+  solve();
   ++steps_planned_;
   if (moves_later && out.plan.ok) {
-    PreparedExecution bound;
-    if (ctx_.allocator->try_active_decode(allocate_request(ctx_, &bound_model_, &out.plan, preq.work, state, {}),
-                                          &bound)) {
-      out.allocated = std::move(bound);
+    if (ctx_.allocator->try_active_decode(allocate_request(ctx_, &bound_model_, &out.plan, preq.work, preq.state, {}),
+                                          &out.allocated)) {
       if (out.plan.cache_hit) ++steady_fast_path_hits_;
-      record_steady_decode(work, state);
+      keep_steady_state(work, std::move(*live));
       out.ok = true;
       return out;
     }
     if (learn_expert_moves()) {
       ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/false);
-      out.plan = ctx_.planner->plan(preq);
-      out.plan_ms = std::max(0.0, os::now_ms() - t_plan0);
+      solve();
     }
   }
-  if (!out.plan.ok) {
-    out.failure = PrepareFailure::rejected;
-    out.error = out.plan.error;
-    return out;
-  }
+  if (!out.plan.ok) return refused(out.plan.error);
 
-  // Stage 2b: a prompt's passes (the split Generation executes): the real first pass binds, checked with the whole
-  // cover first; a first pass narrower than the plan's binds alone, never the plan's width to be republished.
-  // The work bound is the work solved (preq.work: the frozen limits included).
   out.bound_shape = out.plan.shape;
-  if (prompt_passes) {
-    const plan::PrefillPassInputs& in = *preq.work.prefill_passes;
-    plan::PrefillPassSplit split;
-    std::string err;
-    // No reader: the limits a split of this solve may read were frozen above, so one that still needs them had no
-    // reader and is refused (needs_limits), as without the freeze.
-    const plan::PrefillSplitStatus st =
-        plan::PrefillPassSplit::make(in, out.plan.shape, plan::PrefillPassLimitsReader{}, &split, &err);
-    if (st != plan::PrefillSplitStatus::ok) {
-      out.failure = PrepareFailure::rejected;
-      out.error = err.empty() ? "prefill passes refused" : err;
-      return out;
-    }
-    const plan::PrefillPass first = split.first();
-    if (first.narrowed || first.order != out.plan.shape.order) {
-      out.bound_shape = plan::prefill_pass_shape(first);
-      preq.work.rows = first.rows;
-      preq.work.prefill_passes.reset();
-      sync_session(preq.work, &bound_model_.session);
-    }
-    out.passes = std::move(split);
-  }
+  if (std::string why = split_prompt(&preq, &out); !why.empty()) return refused(std::move(why));
   if (preview) {
     out.ok = true;
     return out;
   }
+  publish(preq, &out);
+  steady_decode_.reset();
+  if (out.ok) keep_steady_state(work, std::move(*live));
+  return out;
+}
 
-  // Stage 3: PlanAllocator — resident delta migration + cached walk/StreamArena compilation (0 VMM in-pass).
-  auto areq = allocate_request(ctx_, &bound_model_, &out.plan, preq.work, state, preq.build_manifest);
-  areq.pass_shape = out.bound_shape;
-  if (out.passes) {
-    share_prompt_bind(*out.passes, out.passes->first().rows, &areq);
-    ctx_.allocator->forget_refused_share(preq.work.session_id);
+// A prompt's passes (the split Generation executes): the real first pass binds, checked with the whole cover first; a
+// first pass narrower than the plan's binds alone, never the plan's width to be republished.
+std::string UnifiedExecutionLoop::split_prompt(plan::PlanRequest* req, PreparedStep* step) {
+  if (!has_split(req->work)) return {};
+  plan::PrefillPassSplit split;
+  std::string err;
+  // No reader: the limits a split of this solve may read are frozen in the work (freeze_split_limits), so one that
+  // still needs them had no reader and is refused (needs_limits), as without the freeze.
+  if (plan::PrefillPassSplit::make(*req->work.prefill_passes, step->plan.shape, plan::PrefillPassLimitsReader{}, &split,
+                                   &err) != plan::PrefillSplitStatus::ok)
+    return err.empty() ? "prefill passes refused" : err;
+  const plan::PrefillPass first = split.first();
+  if (first.narrowed || first.order != step->plan.shape.order) {
+    step->bound_shape = plan::prefill_pass_shape(first);
+    req->work.rows = first.rows;
+    req->work.prefill_passes.reset();
+    sync_session(req->work, &bound_model_.session);
   }
-  const double t_alloc0 = os::now_ms();
-  out.allocated = ctx_.allocator->prepare(areq);
-  out.allocate_ms = std::max(0.0, os::now_ms() - t_alloc0);
-  if (!out.allocated.ok) {
-    steady_decode_.valid = false;
-    out.failure = out.allocated.failure;
-    out.error = out.allocated.error;
-    return out;
+  step->passes = std::move(split);
+  return {};
+}
+
+// The plan bound: the residents it moves, its compiled walk and arena (PlanAllocator), nothing mapped inside a pass.
+void UnifiedExecutionLoop::publish(const plan::PlanRequest& req, PreparedStep* step) {
+  AllocateRequest areq = allocate_request(ctx_, &bound_model_, &step->plan, req.work, req.state, req.build_manifest);
+  areq.pass_shape = step->bound_shape;
+  if (step->passes) {
+    share_prompt_bind(*step->passes, step->passes->first().rows, &areq);
+    ctx_.allocator->forget_refused_share(req.work.session_id);
+  }
+  const double t0 = os::now_ms();
+  step->allocated = ctx_.allocator->prepare(areq);
+  step->allocate_ms = std::max(0.0, os::now_ms() - t0);
+  step->ok = step->allocated.ok;
+  if (!step->ok) {
+    step->failure = step->allocated.failure;
+    step->error = step->allocated.error;
+    return;
   }
   // The first swap also needs a solve. Until a swap has run, use the last decode solve
   // without charging it for the unrelated prefill-to-decode migration.
-  if (work.is_decode_round && !out.allocated.already_active && publish_overhead().observed_swaps == 0)
-    publish_overhead().ms = out.plan_ms;
-  if (out.plan.cache_hit && out.allocated.already_active) {
-    ++steady_fast_path_hits_;
-  }
-  if (work.is_decode_round) {
-    record_steady_decode(work, state);
-  } else {
-    steady_decode_.valid = false;
-  }
-  out.ok = true;
-  return out;
+  if (req.work.is_decode_round && !step->allocated.already_active && publish_overhead().observed_swaps == 0)
+    publish_overhead().ms = step->plan_ms;
+  if (step->plan.cache_hit && step->allocated.already_active) ++steady_fast_path_hits_;
 }
 
 bool UnifiedExecutionLoop::learn_expert_moves() {
@@ -662,7 +551,7 @@ PreparedExecution UnifiedExecutionLoop::prepare_prefill_pass(const plan::WorkBat
     return out;
   }
   sync_session(work, &bound_model_.session);
-  steady_decode_.valid = false;
+  steady_decode_.reset();
   return ctx_.allocator->prepare(prefill_pass_request(work, solved, pass, split, bound_model_));
 }
 
