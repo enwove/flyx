@@ -4544,13 +4544,17 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   const bool staged_up_i8 = !can_act_i8 && pass_up && w16 && skip_norm && hc.rank == 256 && opts(L).i8_row != 0 &&
                             sc->row_scale && gemm_i8_row_tma_supported();
   if (fused) {
-    const bool stage_down =
-        pass_up ? stage_rows : can_stage_lin(down_w, W, R, L) && (!down_w.q8_inputs() || H % 32 == 0);
-    const bool down_q8 = !fast_hc_down_i8 && stage_down && R <= FLYX_MAX_ROWS && hc.rank > 0 && W % 32 == 0 &&
-                         L.scratch->q8 && L.scratch->q8_scale && L.scratch->q8_sums &&
+    // The rows of a round, 16 or fewer and a wide round's alike, take hc_down_silu_q8 where the weights are Q8_0: it
+    // adds in an order of its own, so a wide round's rows through gemm would not have a narrow round's bits.
+    const bool down_q8 = !fast_hc_down_i8 && !pass_up && (R <= FLYX_MAX_ROWS || L.round_rows) && hc.rank > 0 &&
+                         H % 32 == 0 && L.scratch && L.scratch->q8 && L.scratch->q8_scale && L.scratch->q8_sums &&
+                         size_t(R) * size_t(W) <= L.scratch->q8_round_cap &&
                          (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0 && down_w.packed() &&
                          down_w.blk.size() == 1 && down_w.blk[0].dtype == FLYX_DT_GGML_Q8_0 && down_w.blk[0].q8 &&
                          (reinterpret_cast<uintptr_t>(down_w.blk[0].data) & 15u) == 0;
+    const bool stage_down = pass_up ? stage_rows
+                                    : down_q8 || (can_stage_lin(down_w, W, R, L) &&
+                                                  (!down_w.q8_inputs() || H % 32 == 0));
     const bool inj_q8 = down_q8 && hc.phase == FLYX_HC_MIX && !stacked_di && hc.inject.packed() &&
                         hc.inject.blk.size() == 1 && hc.inject.blk[0].dtype == FLYX_DT_GGML_Q8_0 &&
                         hc.inject.blk[0].q8 && (reinterpret_cast<uintptr_t>(hc.inject.blk[0].data) & 15u) == 0;
@@ -4605,25 +4609,26 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     if (fast_hc_down_i8) {
       // down_inject + split (+ optional act_i8) already ran above
     } else if (down_q8) {
-      if (stacked_di) {
-        hc_down_silu_q8(down_w.blk[0], nullptr, nullptr, nullptr, b.act, b.hc_inject, R, C, H, hc.rank, L);
-      } else if (hc.phase == FLYX_HC_MIX) {
-        const bool inj_bf16 = !hc.inject.packed() && !hc.inject.q && hc.inject.w != nullptr &&
-                              (reinterpret_cast<uintptr_t>(hc.inject.w) & 15u) == 0 &&
-                              (reinterpret_cast<uintptr_t>(b.hc_norm) & 15u) == 0;
-        if (inj_q8) {
-          hc_down_silu_q8(down_w.blk[0], &hc.inject.blk[0], nullptr, nullptr, b.act, b.hc_inject, R, C, H, hc.rank, L);
-        } else if (inj_bf16) {
-          hc_down_silu_q8(down_w.blk[0], nullptr, hc.inject.w, b.hc_norm, b.act, b.hc_inject, R, C, H, hc.rank, L);
-        } else {
-          hc_down_silu_q8(down_w.blk[0], nullptr, nullptr, nullptr, b.act, nullptr, R, C, H, hc.rank, L);
-          if (inject_staged_decode)
-            gemm_presplit(hc.inject, C, W, b.hc_inject, C, R, false, L);
-          else
-            gemm(b.hc_norm, W, hc.inject, C, W, b.hc_inject, C, R, false, L);
+      // The staged rows, 16 a launch.
+      const auto down_silu = [&](const BlockMat* inject_q8, const bf16* inject_bf16, float* inject_out) {
+        for (int at = 0; at < R; at += FLYX_MAX_ROWS) {
+          const Scratch staged = slice_scratch(*L.scratch, at, W, true);
+          Launch part = L;
+          part.scratch = &staged;
+          hc_down_silu_q8(down_w.blk[0], inject_q8, inject_bf16, inject_bf16 ? b.hc_norm + size_t(at) * W : nullptr,
+                          b.act + size_t(at) * hc.rank, inject_out ? inject_out + size_t(at) * C : nullptr,
+                          std::min(FLYX_MAX_ROWS, R - at), C, H, hc.rank, part);
         }
-      } else {
-        hc_down_silu_q8(down_w.blk[0], nullptr, nullptr, nullptr, b.act, nullptr, R, C, H, hc.rank, L);
+      };
+      const bool inj_bf16 = hc.phase == FLYX_HC_MIX && !stacked_di && !hc.inject.packed() && !hc.inject.q &&
+                            hc.inject.w != nullptr && (reinterpret_cast<uintptr_t>(hc.inject.w) & 15u) == 0 &&
+                            (reinterpret_cast<uintptr_t>(b.hc_norm) & 15u) == 0;
+      const bool with_inject = stacked_di || inj_q8 || inj_bf16;
+      down_silu(inj_q8 ? &hc.inject.blk[0] : nullptr, inj_bf16 ? hc.inject.w : nullptr,
+                with_inject ? b.hc_inject : nullptr);
+      if (hc.phase == FLYX_HC_MIX && !with_inject) {
+        if (inject_staged_decode) gemm_presplit(hc.inject, C, W, b.hc_inject, C, R, false, L);
+        else gemm(b.hc_norm, W, hc.inject, C, W, b.hc_inject, C, R, false, L);
       }
     } else if (stacked_di) {
       if (stage_down) gemm_presplit(down_w, down_n, W, b.proj, down_n, R, false, L);
