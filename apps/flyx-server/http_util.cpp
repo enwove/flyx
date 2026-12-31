@@ -144,8 +144,9 @@ bool read_ignore_eos(const ojson& body, Request* in, std::string* err) {
   return read_optional_bool(body, "ignore_eos", &in->gen.ignore_eos, err);
 }
 
-bool read_workload(const ojson& body, plan::WorkloadChoice* out, std::string* err) {
-  plan::WorkloadChoice read;
+bool read_workload(const ojson& body, plan::WorkloadChoice* out, std::string* err,
+                   const plan::WorkloadChoice* load_defaults) {
+  plan::WorkloadChoice read = load_defaults ? *load_defaults : plan::WorkloadChoice{};
   if (const auto kind = body.find("workload"); kind != body.end() && !kind->is_null()) {
     plan::WorkloadKind parsed;
     if (!kind->is_string() || !plan::parse_workload_kind(kind->get<std::string>(), &parsed))
@@ -153,9 +154,12 @@ bool read_workload(const ojson& body, plan::WorkloadChoice* out, std::string* er
     read.kind = parsed;
   }
   if (const auto weight = body.find("first_output_weight"); weight != body.end() && !weight->is_null()) {
-    if (!weight->is_number() || !plan::valid_first_output_weight(weight->get<double>()))
+    if (load_defaults && *weight == "auto")
+      read.first_output_weight.reset();
+    else if (weight->is_number() && plan::valid_first_output_weight(weight->get<double>()))
+      read.first_output_weight = weight->get<double>();
+    else
       return *err = plan::kFirstOutputWeightRefusal, false;
-    read.first_output_weight = weight->get<double>();
   }
   *out = read;
   return true;

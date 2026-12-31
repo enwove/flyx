@@ -448,19 +448,8 @@ class WantReader {
   }
 
   bool workload() {
-    const auto weight = j_.find("first_output_weight");
-    plan::WorkloadChoice posted;
-    if (weight != j_.end() && *weight == "auto") {
-      ojson kind_only = ojson::object();
-      if (const auto kind = j_.find("workload"); kind != j_.end()) kind_only["workload"] = *kind;
-      if (!read_workload(kind_only, &posted, err_)) return false;
-      eo_.workload.first_output_weight.reset();
-    } else if (!read_workload(j_, &posted, err_)) {
-      return false;
-    }
-    if (posted.kind) eo_.workload.kind = posted.kind;
-    if (posted.first_output_weight) eo_.workload.first_output_weight = posted.first_output_weight;
-    return true;
+    const auto defaults = eo_.workload;
+    return read_workload(j_, &eo_.workload, err_, &defaults);
   }
 
   bool memory() {

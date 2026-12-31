@@ -872,14 +872,19 @@ void test_read_workload() {
               unchanged(),
           "a workload that is none of the four kinds is refused: " + bad.dump());
   }
-  for (const ojson& bad : {ojson(-1), ojson(-0.5), ojson(1000001), ojson(1e300), ojson("2"), ojson(true),
-                           ojson::array(), ojson::object()}) {
+  for (const ojson& bad : {ojson(-1), ojson(-0.5), ojson(1000001), ojson(1e300), ojson("2"), ojson("auto"),
+                           ojson(true), ojson::array(), ojson::object()}) {
     err.clear();
     check(!read_workload({{"workload", "chat"}, {"first_output_weight", bad}}, &choice, &err) &&
               err == "first_output_weight must be a number from 0 to 1e6" && unchanged(),
           "a first_output_weight that is no number from 0 to 1e6 is refused, the kind beside it not taken: " +
               bad.dump());
   }
+  const WorkloadChoice defaults{.kind = Kind::chat, .first_output_weight = 3.0};
+  err.clear();
+  check(!read_workload({{"workload", "agent"}, {"first_output_weight", "Auto"}}, &choice, &err, &defaults) &&
+            err == "first_output_weight must be a number from 0 to 1e6" && unchanged(),
+        "a refused load takes neither the server defaults nor the valid field");
 }
 
 void test_read_sampling() {
