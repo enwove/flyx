@@ -511,13 +511,13 @@ void test_shadow_copy() {
   const std::vector<int> widths = {0, 3}, drafters = {-1, 0}, lookup = {3, 7, 15}, narrower = {-1, 0, 1};
   const std::vector<double> costs = {8., 10.};
   const auto source = range(1000, 512);
-  enum class Trial { queued, warm, layout, untimed, dear, risky, shared, fixed, cut, miss };
+  enum class Trial { queued, warm, layout, untimed, dear, risky, shared, fixed, frozen, cut, miss };
   for (Trial trial : {Trial::queued, Trial::warm, Trial::layout, Trial::untimed, Trial::dear, Trial::risky,
-                      Trial::shared, Trial::fixed, Trial::cut, Trial::miss}) {
+                      Trial::shared, Trial::fixed, Trial::frozen, Trial::cut, Trial::miss}) {
     const bool warm = trial == Trial::warm || trial == Trial::layout;
     const std::vector<double> prices = {30., 42., trial == Trial::dear ? 56. : 46.};
     RoundCosts clock;
-    clock.reset(prices, 0, &narrower);
+    clock.reset(prices, 0, &narrower, trial != Trial::frozen);
     clock.observe(2, int(source.size()), prices[2]);
     SharedTokens seen;
     seen.resize(widths.size());
@@ -538,7 +538,8 @@ void test_shadow_copy() {
       if (i == 1 && trial == Trial::miss) seq.back() = 0;
       c.result(r, true, 3, seq, queued ? 1 : 0, true);
       if (queued) {
-        check(c.in_flight_limit() == 1, "shadow: drain the round ahead before launching the measurement");
+        check(plan::in_flight_choice(behind(c, ahead), {.turn_ms = 1.0}).limit == 1,
+              "shadow: drain the round ahead before launching the measurement");
         append(&seq, source, seq.size() - source.size(), size_t(ahead.width + 1));
         c.result(ahead, true, ahead.width, seq, 0, true);
       }
@@ -550,6 +551,8 @@ void test_shadow_copy() {
       continue;
     }
     check(r.lookup && r.width == 15, "shadow: measure the best losing lookup on the verified continuation");
+    check(plan::in_flight_choice(behind(c, r), {.turn_ms = 1.0}).limit == 1,
+          "shadow: no launch behind a timing trial can obscure its reading");
     const bool timed = trial != Trial::untimed;
     const double ms = trial == Trial::layout ? 1. : warm ? prices[2] / 2 : timed ? prices[2] : 0.;
     if (timed) clock.observe(r.index, int(seq.size()), ms);

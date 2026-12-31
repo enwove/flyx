@@ -1326,6 +1326,7 @@ ReplyEstimates reply_estimates(const DecodeMeasurements& m);
 
 // A reply's facts where it may launch a round behind the one it has in flight.
 struct LaunchState {
+  bool measure_lookup = false;      // time a verified copy with no other launch in flight
   bool masks_every_round = false;   // GenerateRequest::grammar_reference: every round's first token is masked
   bool first_output_shown = false;  // the client has been shown the reply's first output
   bool decode_ring = false;         // the decode layout carries a dense ring (exec::PlanAllocator::decode_ring)
@@ -1366,7 +1367,8 @@ struct InFlightChoice {
   double first_ms = 0.0, whole_ms = 0.0;  // the first output's time and the reply's
   double cost_ms = 0.0;                   // less what the sessions in step gain
 };
-// One round where every round's first token is masked: the mask is of the tokens before it.  Else the round behind is
+// Keep a verified copy's timing trial alone: a later graph capture could mask its time. One round also where every
+// round's first token is masked: the mask is of the tokens before it. Else the round behind is
 // priced: the host's turn hidden, against the read of the round ahead held back, a lookup round put off and a round
 // past the reply's end.  A lookup round goes out with none in flight, after a turn of its own: where one is due no turn
 // is hidden, and the round behind holds it back for its own time, or the turn's where that is longer.  Before the first

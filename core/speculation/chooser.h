@@ -83,6 +83,8 @@
 
 namespace flyx {
 
+class RoundCosts;
+
 namespace plan {
 struct BatchOption;  // core/plan/unified_planner.h
 struct FirstOutputWait;
@@ -97,6 +99,7 @@ struct RoundChoice {
   int drafter = -1;       // the drafter that drafts them (-1: none, or looked up)
   bool adaptive = false;  // run the drafter's intra-round adaptive stopping plan
   int retry_width = 0;    // checkpoint offered a lower price on this launch only
+  bool measure_lookup = false;  // time this width on a verified copy
 
   // An adaptive round's work is the fixed plan's of the drafts it verified where it drafted those only: a step
   // drafter's (FLYX_STOP_STEP).  A block drafter's pays for its whole block whatever it verifies (none of it
@@ -153,7 +156,7 @@ class RoundChooser {
                  const std::vector<double>* lookup_cost_ms = nullptr,
                  const std::vector<std::vector<int>>* adaptive_checkpoints = nullptr,
                  SharedTokens* shared = nullptr, const RoundCostModel* costs = nullptr,
-                 const RoundCostModel* lookup_costs = nullptr, const std::vector<int>* trained_chains = nullptr);
+                 const RoundCosts* lookup_costs = nullptr, const std::vector<int>* trained_chains = nullptr);
   bool configured() const { return widths_ != nullptr; }
   // Diagnostics: writes one JSON record per decision and result to this stream.
   void trace_to(std::FILE* stream) { trace_ = stream; }
@@ -257,6 +260,7 @@ class RoundChooser {
     clear_run_in_flight();
     shadow_at_ = 0;
     confirmed_copy_ = 0;
+    measure_due_ = false;
   }
   // The sequence is gone (after an error).
   void forget() {
@@ -265,6 +269,7 @@ class RoundChooser {
     clear_run_in_flight();
     shadow_at_ = 0;
     confirmed_copy_ = 0;
+    measure_due_ = false;
   }
   // The session's rounds go out with other sessions' (the scheduler's rounds of several sessions) or alone again:
   // the session's rounds are priced at the engine's costs, without what its own clock measured alone (Priced).
@@ -328,7 +333,7 @@ class RoundChooser {
   const std::vector<int>* drafters_ = nullptr;
   const std::vector<int>* lookup_widths_ = nullptr;
   const std::vector<double>* lookup_cost_ = nullptr;
-  const RoundCostModel* lookup_costs_ = nullptr;
+  const RoundCosts* lookup_costs_ = nullptr;
   bool lookup_on_ = false;       // this reply may use lookup rounds
   SharedTokens* shared_ = nullptr;  // the engine's lookup acceptance (null: each reply's own from the prior)
   // The text just written appears earlier: the round after those in flight is
@@ -336,6 +341,7 @@ class RoundChooser {
   // is in flight and at every read with a round in flight (where none may be
   // looked up, it is cleared); a rest clears it.
   bool lookup_mode_ = false;
+  bool measure_due_ = false;  // a verified copy is waiting for a solo timing behind the round in flight
   bool offered_lookup_ = false;  // the last candidates() held lookup rounds (commit())
   int passed_ = 0;               // lookup rounds passed over since the last one taken or the reply's start
   int room_ = kAnyRoom;          // commit()'s room of the session's last round
@@ -426,9 +432,13 @@ class RoundChooser {
   int lookup_pick(int max_lookup, bool before_read = false) const;
   // One width to time on a confirmed copy, or -1 to keep the best round at current prices.
   int lookup_price_probe(int look, int max_lookup, double rate, double drafted) const;
-  // The lookup width to launch at context_ where the proposal fills widths up to max_lookup: lookup_pick's where it
-  // pays, else the widest narrow one where the reply's probe is due (*probe), else none (-1).
-  int lookup_due(int max_lookup, bool* probe) const;
+  // A timing trial on a verified copy, else the fastest paying lookup, else the first copy's probe.
+  struct LookupChoice {
+    int index = -1;
+    bool probe = false;    // first copy, quote it as a long run
+    bool measure = false;  // verified copy, time this width even if it currently loses
+  };
+  LookupChoice lookup_due(int max_lookup) const;
   // The probe: the engine had put no lookup draft to the test when the reply began, nor has the reply since.
   bool probe_due_ = false;
   // A drafter round that kept almost all of the chain its drafter was trained to draft (run_width: at least that many

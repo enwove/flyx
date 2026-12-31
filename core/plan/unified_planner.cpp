@@ -3272,7 +3272,7 @@ static_assert(FLYX_MAX_IN_FLIGHT == 2, "in_flight_choice prices one round behind
 
 InFlightChoice in_flight_choice(const LaunchState& at, const InFlightTimes& times) {
   InFlightChoice c;
-  if (at.masks_every_round) return c;
+  if (at.masks_every_round || at.measure_lookup) return c;
   const double turn = times.turn_among(at.host_turn_ms);
   const double round = at.behind.ms;
   c.gain_ms = std::min(turn, round);

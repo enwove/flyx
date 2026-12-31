@@ -824,7 +824,6 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
   eo.kv_gpu = 1024;
   eo.max_new_tokens = 0;
   eo.workload = {plan::WorkloadKind::batch, 3.0};
-  const plan::ReplyObjective chosen{3.0, false};  // what a request with no choice of its own gets under that load
   SchedulerOptions so;
   so.idle_unload_ms = 1000;
   so.keep_alive_ms = 3500;
@@ -843,7 +842,9 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
   constexpr uint64_t kModel = kWeights + kWorkspace;
   const auto initial = state();
   const uint64_t loaded = initial.ledger_used;
-  const bool chosen_at_load = sched.engine()->reply_objective(GenerateRequest{}) == chosen;
+  auto chosen = [](const TelemetrySnapshot& t) {
+    return t.loaded && t.model.workload == "batch" && t.model.first_output_weight == 3.0;
+  };
   // The idle unload's tick is the scheduler's second; the keep-alive unload comes 2.5 s after it.
   const double t0 = os::now_ms();
   auto idle = initial;
@@ -879,7 +880,7 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
             reloaded.sessions.empty(),
         "a keep-alive reload holds that memory again: " + r->error);
   check(consistent, "the model and device agree in every snapshot through a keep-alive unload and reload");
-  check(chosen_at_load && unloaded && sched.is_loaded() && sched.engine()->reply_objective(GenerateRequest{}) == chosen,
+  check(chosen(initial) && unloaded && chosen(reloaded),
         "a keep-alive reload: the load's workload and first output weight in force again");
   // A session made with host K/V (no max_tokens: the context's, 3,072 of its positions in host memory): what a switch
   // gives back grows by its host lease.  Before, the figure was the load's, taken before any session was made.
