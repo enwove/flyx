@@ -449,7 +449,7 @@ bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool p
 bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err);
 
 // Whether DFlash2 / DSpine's stacked context K/V cache supports a scaled format (FP8 or NVFP4):
-// block_layer and draft_block_rows run attention_split with rows <= FLYX_MAX_ROWS (never attention_flash);
+// block_layer runs attention_split with rows <= FLYX_MAX_ROWS (never attention_flash);
 // attention_rows_mma supports FP8 and NVFP4 at attention_rows_head_dim's head dims, G <= 8 * max_warps (64),
 // causal/non-causal, and full-context or sliding-window rings (sink == 0, ring_pad == 0); when window == 0 and
 // rows_mma is off (rows_attention=cores), k_attention_gqa covers kv_fp8_supported / kv_nvfp4_supported shapes.
