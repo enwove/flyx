@@ -904,6 +904,24 @@ void scratch_group_room() {
     }
 }
 
+// A round's scratch holds the partial sums and counters of the model's widest layer in one launch
+// (ScratchRoom::columns), and the core sizes it to the byte (op_sizing::gemm_scratch_bytes).
+void scratch_round_columns() {
+  namespace os = flyx::interfaces::op_sizing;
+  for (int k_max : {4608, 17408})
+    for (int columns : {0, 34816, 39936, 53250}) {
+      ScratchRoom room;
+      room.columns = columns;
+      const size_t bytes = scratch_bytes(16, k_max, true, false, false, false, kPlanesStaged, room);
+      require(bytes == os::gemm_scratch_bytes(16, k_max, true, false, false, false, true, 0, columns),
+              "a round's scratch is what the core sized for its widest layer");
+      unsigned char* base = reinterpret_cast<unsigned char*>(uintptr_t(1) << 40);
+      const Scratch s = scratch_carve(base, bytes, 16, k_max, true, false, false, false, kPlanesStaged, room);
+      require(s.round_count_cap * 8 >= size_t(columns) && s.round_parts_cap == 4 * 16 * 8 * s.round_count_cap,
+              "a split launch takes the widest layer's columns at once");
+    }
+}
+
 // The table a launch asks a table's own counts by (own_table) on a GPU that runs `tuning` as the table of compute
 // capability arch_cc (0: its own table, or the one the options name).
 int own_table_of(int tuning, int arch_cc) {
@@ -8677,6 +8695,7 @@ int main(int argc, char** argv) {
     residual_query_extent();
     scratch_planes();
     scratch_group_room();
+    scratch_round_columns();
     tuning_ahead_blocks();
     tuning_resolved();
     tuning_attn_far();

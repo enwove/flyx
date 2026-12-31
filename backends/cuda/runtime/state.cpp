@@ -961,6 +961,7 @@ static_assert(kMoeTaskClasses == ws_sizing::kMoeTaskClasses, "kMoeTaskClasses mu
 static_assert(kLoopGates == ws_sizing::kLoopControlGates, "kLoopGates must match op_sizing");
 static_assert(kLoraEarlyRows == ws_sizing::kLoraEarlyRows, "kLoraEarlyRows must match op_sizing");
 static_assert(kQ8Tiles == ws_sizing::detail::kQ8PrefillTiles, "kQ8Tiles must match op_sizing");
+static_assert(8 * kRoundCounts == ws_sizing::detail::kRoundPartsColumns, "kRoundCounts must match op_sizing");
 static_assert(kSideColumns == ws_sizing::detail::kSideStreamColumns, "kSideColumns must match op_sizing");
 static_assert(kPrefillSplits == ws_sizing::detail::kPrefillAttentionSplits, "kPrefillSplits must match op_sizing");
 static_assert(kRoundSplits == ws_sizing::detail::kRoundAttentionSplits, "kRoundSplits must match op_sizing");
