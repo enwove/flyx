@@ -561,9 +561,15 @@ skip the split. `expert_cache_plan_split` ranks misses by increasing row count, 
 - **Automatic.** The target's routed layers must share a supported shape. The planner uses measured CPU
   projection and GPU read rates, plus the shared bandwidth sample nearest the worker count. It enables the
   mailbox only if a row missing all its experts could benefit. Missing rates or workers keep work on the GPU.
-  At each visit the router takes the prefix that saves the most time including contention and handoff.
-  GPU copies at the solo rate must cover the CPU work. Only slots left after hits count toward overlap.
-  A lone miss stays on the GPU.
+  The router first prices prefixes of that order, including contention and handoff. GPU copies at the
+  solo rate must cover the CPU work. Only slots left after hits count toward overlap.
+  When all the misses fit and there are at most eight, the device can compare that split with handing
+  one more single-row expert to the CPU. It times both from the split through the wait on the GPU clock.
+  Each sequence keeps separate averages by row and miss count, starting over when the priced prefix
+  changes. After four pairs it uses the faster split and rechecks a pair every 32 visits. A late or
+  refused extra job needs a successful probe before it can win again. The comparison leaves at least
+  one miss for the GPU when there are several. A lone miss handed to the CPU stays in host memory
+  but skips automatic handoff on reuse so it can fill a slot when one is available.
 - **Forced hybrid.** `expert_cache_cpu_share` sets the fraction of misses in thousandths (0 to 1000,
   default 500), rounded to the nearest expert. Setting the share alone disables automatic splitting.
   Zero keeps all misses on the GPU.

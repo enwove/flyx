@@ -11,6 +11,7 @@
 
 #include "backends/cuda/kernels/expert_base.cuh"
 #include "backends/cuda/kernels/launchers/expert_cache.cuh"
+#include "backends/cuda/kernels/launchers/moe.cuh"
 #include "flyx/cold_split.h"
 #include "tests/backends/cuda/op_test.cuh"
 
@@ -499,7 +500,7 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
     bad = rig.differs(at % 8 == 7 || at + 1 == rounds);
     if (box && bad.empty()) {
       if (rig.read(split.handed, size_t(rig.experts)) != rig.model.handed) bad = "the CPU's experts";
-      if (rig.read(split.visit, 1)[0].cache.copied != rig.model.fills) bad = "the visit's copies";
+      if (rig.read(&split.visit->cache.copied, 1)[0] != rig.model.fills) bad = "the visit's copies";
     }
     const auto got = rig.read(sums, n_sums);
     const uint32_t ahead = uint32_t(rig.t[0].ahead / 4), words = uint32_t(B / 4);
@@ -532,6 +533,113 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
   }
 }
 
+void split_timing(flyx_cold_split policy) {
+  const auto check = [](bool ok, const char* what) {
+    if (ok) return;
+    std::printf("  FAIL cache split timing: %s\n", what);
+    ++g_fail;
+  };
+  CacheSplitTiming t;
+  const int paired[] = {0, 1, 1, 0, 0, 1, 1, 0};
+  for (int expected : paired) {
+    const int take = t.begin(1, 1, 0, 100);
+    check(take == expected, "paired observations");
+    t.finish(take ? 120 : 200, take, false);
+  }
+  check(t.begin(2, 1, 0, 100) == 0, "independent row counts");
+  t.finish(200, 0, false);
+  check(t.begin(1, 3, 0, 100) == 0, "independent miss counts");
+  t.finish(200, 0, false);
+  check(t.begin(1, 3, 1, 100) == 1, "restart the pair when the priced split changes");
+  t.finish(200, 1, false);
+  check(t.begin(1, 1, 0, 100) == 1, "prefer the faster handoff");
+  t.finish(101, 0, false);
+  check(!t.start && t.samples[0][0].visits == 8 && t.samples[0][0].ns[1] == 20, "ignore an unsent job");
+  CacheSplitTiming refused = t;
+  check(refused.begin(1, 1, 0, 100) == 1, "retry an unsent job");
+  refused.finish(101, 1, true);
+  for (int i = 9; i < 32; ++i) {
+    check(refused.begin(1, 1, 0, 100) == 0, "a refusal cannot win even when copying slows down");
+    refused.finish(2000, 0, false);
+  }
+  check(refused.begin(1, 1, 0, 100) == 1, "recheck the handoff");
+  for (int i = 0; i < 8; ++i) {
+    const int take = t.begin(1, 1, 0, 100);
+    t.finish(take ? 500 : 200, take, false);
+  }
+  check(t.begin(1, 1, 0, 100) == 0, "switch back when the handoff slows down");
+
+  // Replay the same graph: first a GPU fill, then a handoff without an answer, then a repeat
+  // of that expert. No worker reads the mailbox. Retire the timeout between replays.
+  CacheRig rig(1, 2, 2, 64, 0, 2, /*vacant=*/2);
+  HybridMailbox layout{}, *box = nullptr;
+  const size_t bytes = hybrid_mailbox_layout(32, 2, &layout);
+  CK(cudaHostAlloc(&box, bytes, cudaHostAllocMapped));
+  std::memcpy(box, &layout, sizeof(layout));
+  ExpertCacheSplit split{box, rig.put(std::vector<HybridVisit>(1)), rig.put(std::vector<uint8_t>(2)), 0, policy, 1};
+  auto* id = rig.put(std::vector<int>{0});
+  auto* busy = rig.put(std::vector<uint32_t>{0});
+  auto& cache = rig.t[0];
+  cache.cpu_busy = busy;
+  HybridPublish a;
+  a.slots = id;
+  a.rows = a.top_k = 1;
+  a.experts = 2;
+  a.cpu_ok = split.handed;
+  a.q8_a = rig.put(std::vector<int8_t>(32));
+  a.q8_d = rig.put(std::vector<float>{1.f});
+  a.K = a.box_K = 32;
+  a.N = a.box_N = 2;
+  a.dtype = FLYX_DT_GGML_Q8_0;
+  a.payload = rig.host_dev;
+  a.scales = rig.host_dev;
+  a.box = box;
+  a.visit = split.visit;
+  a.ids_out = rig.put(std::vector<int>{0});
+  a.cache_busy = busy;
+  cudaGraph_t g = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  cudaStream_t st = nullptr;
+  CK(cudaStreamCreate(&st));
+  KernelOptions opts;
+  Launch on;
+  on.st = st;
+  on.opt = &opts;
+  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  expert_cache_plan_split(cache, split, id, 1, on);
+  expert_cache_in(cache, st);
+  hybrid_publish(a, st);
+  hybrid_wait(box, split.visit, 0, st);
+  expert_cache_out(cache, st, 4);
+  expert_cache_settle(cache, st);
+  CK(cudaStreamEndCapture(st, &g));
+  CK(cudaGraphInstantiate(&exec, g, 0));
+  for (int i = 0; i < 3; ++i) {
+    if (i == 1) {
+      const int one = 1;
+      CK(cuda_copy(id, &one, sizeof(one), cudaMemcpyHostToDevice));
+    }
+    CK(cudaGraphLaunch(exec, st));
+    CK(cudaStreamSynchronize(st));
+    HybridVisit v;
+    CK(cuda_copy(&v, split.visit, sizeof(v), cudaMemcpyDeviceToHost));
+    const auto& p = v.timing.samples[0][0];
+    check(!v.timing.start && p.visits == (i ? 2u : 1u) && p.ns[0] && !p.ns[1], "time only completed visits");
+    const auto slots = rig.read(rig.layer_tables[0].expert_slot, 2);
+    check(slots[0] == 0 && slots[1] == (i == 0 ? kExpertCacheHost : i == 1 ? kExpertCacheDeferred : 1),
+          "promote a repeated lone miss");
+    if (i == 1) {
+      check(v.count == 1 && v.late, "unanswered handoff");
+      box->ticket = v.gen | kHybridRefused;
+      CK(cudaMemset(busy, 0, sizeof(*busy)));
+    }
+  }
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(g);
+  cudaStreamDestroy(st);
+  cudaFreeHost(box);
+}
+
 }  // namespace
 
 void test_expert_cache() {
@@ -562,6 +670,7 @@ void test_expert_cache() {
   cache_trace("... no share", 1, 128, 40, 40, 4096, 2, 8, 40, kInLine, false, 0);
   cache_trace("... 2 per thousand rounds to one", 1, 256, 1, 1, 1024, 16, 16, 1, kInLine, true, 2);
   flyx_cold_split policy{100, 130, 110, 140, 10, 1, 110, 15, 1, 10};
+  split_timing(policy);
   cache_trace("auto, all slots hit and four misses", 1, 8, 4, 4, 1024, 2, 4, 1, kInLine, true, 0, policy);
   cache_trace("fixed share, all slots hit and four misses", 1, 8, 4, 4, 1024, 2, 4, 1, kInLine, true, 500);
   cache_trace("auto, one row", 1, 512, 64, 32, 4096, 1, 10, 60, kBeside, false, 0, policy, true);

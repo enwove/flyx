@@ -2866,7 +2866,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   if (H > 0) s->head_h = s->alloc<float>(size_t(H));
   alloc_state(m, s);
 
-  // Reserve the tiny (< 2 KiB) device-side hybrid records in seq_bytes whenever MoE offload is active so a later
+  // Reserve the device-side hybrid records in seq_bytes whenever MoE offload is active so a later
   // prefill -> decode phase switch that lazily activates the hybrid worker pool never allocates VRAM outside seq_bytes.
   if (m->cpu_execution && m->need.moe_topk > 0) {
     s->own.hybrid_visit = s->alloc<HybridVisit>(1);

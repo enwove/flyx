@@ -35,6 +35,7 @@ constexpr int kExpertCacheSlots = 22528;
 
 // expert_slot of an expert that no slot holds: in host memory, or in the cache's room until the pass settles.
 constexpr int32_t kExpertCacheHost = -1, kExpertCacheRoom = -2;
+constexpr int32_t kExpertCacheDeferred = -3;  // still on the host after a lone CPU handoff, due for promotion
 
 // A cache's counts since its tables were written, in distinct routed experts of a plan: found on the device, brought
 // there, and left in host memory for the CPU or because the cache had no free place for them.
@@ -71,7 +72,7 @@ struct ExpertCacheVisit {
 
 // What a move changes of a layer whose expert comes or goes.
 struct ExpertCacheLayerTables {
-  int32_t* expert_slot = nullptr;       // [experts]: expert e's slot, kExpertCacheHost or kExpertCacheRoom
+  int32_t* expert_slot = nullptr;       // [experts]: expert e's slot or one of the negative states above
   uint32_t* due = nullptr;              // [experts]: ExpertArrivals::due
   const uint8_t** bases = nullptr;      // [experts]: the layer's base table, what its GEMMs read (ExpertGroupTable)
   const uint8_t** hosts = nullptr;      // [experts]: the experts' pinned host copies (null: on the device alone)

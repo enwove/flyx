@@ -39,7 +39,8 @@ __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const Ex
   const int p = threadIdx.x;
   for (int e = p; e < t.experts; e += kPlanThreads) split.handed[e] = 0;
   if (p == 0) {
-    int take = min(kHybridMaxJobs, automatic ? max(0, misses - 1) : (misses * split.share_milli + 500) / 1000);
+    split.visit->timing.start = 0;
+    int take = min(kHybridMaxJobs, automatic ? misses : (misses * split.share_milli + 500) / 1000);
     // The ticket is in host memory. Read it only when there is CPU work.
     if (take > 0 && (split.box->ticket & ~kHybridRefused) != split.visit->gen) take = 0;
     s_take = take;
@@ -51,7 +52,8 @@ __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const Ex
   int rows = 0;
   if (p < pairs) {
     const int e = s_id[p];
-    if (unsigned(e) < unsigned(t.experts) && ((miss[e >> 5] >> (e & 31)) & 1u) && t.layers[t.layer].hosts[e]) {
+    if (unsigned(e) < unsigned(t.experts) && ((miss[e >> 5] >> (e & 31)) & 1u) && t.layers[t.layer].hosts[e] &&
+        !(automatic && t.layers[t.layer].expert_slot[e] == kExpertCacheDeferred)) {
       bool first = true;
       for (int q = 0; q < pairs; ++q) {
         if (s_id[q] != e) continue;
@@ -81,6 +83,13 @@ __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const Ex
       int total = 0;
       for (int w = 0; w < kPlanThreads / 32; ++w) total += s_available[w];
       s_take = cold_split::choose_cache(split.policy, split.rows, misses, min(total, room), s_jobs, jobs);
+      // Compare adjacent splits only for single-row work with room to copy every miss. Keep warming
+      // the cache even when the CPU wins: leave a fill, or promote a lone miss on its next use.
+      if (cold_split::cache_rates(split.policy) && misses <= kHybridMaxJobs &&
+          split.rows > 0 && split.rows <= kHybridMaxRows &&
+          min(total, room) >= misses && s_take < jobs && s_jobs[s_take] == 1 &&
+          (misses == 1 || s_take + 1 < misses))
+        s_take = split.visit->timing.begin(split.rows, misses, s_take, global_ns());
     }
     __syncthreads();
     take = s_take;
@@ -88,6 +97,7 @@ __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const Ex
   if (rank < take) {
     const int e = s_id[p];
     split.handed[e] = 1;
+    if (automatic && misses == 1) t.layers[t.layer].expert_slot[e] = kExpertCacheDeferred;
     atomicAnd(&miss[e >> 5], ~(1u << (e & 31)));
   }
   return __syncthreads_count(rank < take);
@@ -144,8 +154,9 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
       t.slot_used[slot] = tick;
       s_turn[slot] = kTaken;
     }
-    const uint32_t hit = __ballot_sync(~0u, slot != kExpertCacheHost);
-    const uint32_t miss = __ballot_sync(~0u, routed && slot == kExpertCacheHost);
+    const bool host = slot == kExpertCacheHost || slot == kExpertCacheDeferred;
+    const uint32_t hit = __ballot_sync(~0u, !host);
+    const uint32_t miss = __ballot_sync(~0u, routed && host);
     if (lane == 0) {
       s_hit[w] = hit;
       s_miss[w] = miss;
