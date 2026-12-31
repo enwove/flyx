@@ -113,8 +113,8 @@ int main(int argc, char** argv) {
       flyx_bmodel* m = nullptr;
       const int rc = host->open(&desc, &oo, &m);
       const std::string why = host->last_error();
-      check(rc != 0 && !m && why.find("bad value") != std::string::npos &&
-                why.find("expert_path") != std::string::npos,
+      check(rc != 0 && !m && why.find("expert_path takes ") != std::string::npos &&
+                why.find("not \"cpu\"") != std::string::npos,
             "CUDA rejects expert_path=cpu: " + why);
       if (m) host->close(m);
     }
