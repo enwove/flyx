@@ -66,6 +66,7 @@ struct JobEvent {
   bool unavailable = false;
   // Per-token logprobs belonging to this kContent event (empty when logprobs disabled).
   std::vector<TokenLogprobEntry> logprobs;
+  std::vector<int32_t> token_ids;  // kContent, when the request streams raw token IDs
 };
 
 class Scheduler;
@@ -256,8 +257,8 @@ class Scheduler {
   SchedulerOptions opt_;
   int full_context_sessions_ = 0;
   int max_sessions_ = 1;  // configured active and resident ceiling; admission also leases both byte budgets
-  // Set and reset by the scheduler thread (or the constructor) under unique engine_mu_; other threads hold a shared
-  // lock while asking the engine for device figures or compiling a request's grammar so readers never block each other.
+  // Publish the engine and telemetry's loaded state together under unique engine_mu_. Readers take a shared lock
+  // across the snapshot and device figures, or while compiling a request's grammar.
   std::unique_ptr<Engine> engine_;
   std::shared_ptr<const interfaces::VisionAdapter> vision_adapter_;  // kept across idle unload for count_tokens()
   std::atomic<bool> has_vision_{false};

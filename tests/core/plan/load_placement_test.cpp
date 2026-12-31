@@ -94,16 +94,17 @@ void test_monotonic_dual_and_single_copy_split() {
   dec.resident_keys = {drafter, head, d0, e0_hot, d1, e1_hot};  // 24 MiB on GPU; e0_cold (4M) host-only
 
   // Max single-layer weight = layer 0 (d0 + e0_hot + e0_cold = 12M).
-  // With pinned_bytes = 28M: host_only (4M) + headroom (12M) = 16M => D_dual = 12M!
-  // Monotonic eviction order from offset 0: drafter (4M) -> head (4M) -> layer 1 e1_hot (4M) | layer 1 d1 -> layer 0.
-  f.input.budgets = {64 * MiB, 28 * MiB, 128 * MiB};
+  // With pinned_bytes = 27M, a copy of all 28M does not fit: host_only (4M) + headroom (12M) = 16M => D_dual = 11M.
+  // Monotonic eviction order from offset 0: drafter (4M) -> head (4M) | layer 1 -> layer 0.
+  f.input.budgets = {64 * MiB, 27 * MiB, 128 * MiB};
   auto r = f.solve(&dec);
-  check(r.error.empty() && r.direct_weights == 6 && r.dual_copy_weights == 3 && r.single_copy_keys.size() == 3,
-        "monotonic split assigns exactly D_dual=12M prefix as dual-copy and remaining 3 as single-copy: " + r.error);
-  check(r.dual_copy_keys.count(drafter) && r.dual_copy_keys.count(head) && r.dual_copy_keys.count(e1_hot),
-        "dual-copy prefix covers drafter -> head -> tail layer 1 first");
-  check(r.single_copy_keys.count(d1) && r.single_copy_keys.count(e0_hot) && r.single_copy_keys.count(d0),
-        "early layer 0 and remaining suffix stay single-copy on GPU (zero VRAM/4 fixed lock)");
+  check(r.error.empty() && r.direct_weights == 6 && r.dual_copy_weights == 2 && r.single_copy_keys.size() == 4,
+        "the whole weights of the D_dual=11M prefix are dual-copy and the other 4 single-copy: " + r.error);
+  check(r.dual_copy_keys.count(drafter) && r.dual_copy_keys.count(head),
+        "dual-copy prefix covers drafter -> head first");
+  check(r.single_copy_keys.count(e1_hot) && r.single_copy_keys.count(d1) && r.single_copy_keys.count(e0_hot) &&
+            r.single_copy_keys.count(d0),
+        "the layers past the prefix stay single-copy on GPU (zero VRAM/4 fixed lock)");
   check(!r.pageable.count(e0_cold) && r.pageable.count(e0_hot),
         "host-only cold expert stays pinned; single-copy expert seeds pageable spill home");
 
@@ -117,7 +118,7 @@ void test_monotonic_dual_and_single_copy_split() {
   check(dec_wp.ownership[0] == plan::OwnershipPolicy::keep_host_for_streaming &&
             dec_wp.moves_off_device_in_other_phase[0] == 1 &&
             dec_wp.ownership[1] == plan::OwnershipPolicy::keep_host_for_streaming &&
-            dec_wp.ownership[6] == plan::OwnershipPolicy::keep_host_for_streaming &&
+            dec_wp.ownership[6] == plan::OwnershipPolicy::single_copy &&
             dec_wp.ownership[2] == plan::OwnershipPolicy::single_copy &&
             dec_wp.ownership[3] == plan::OwnershipPolicy::single_copy &&
             dec_wp.ownership[5] == plan::OwnershipPolicy::single_copy,
@@ -218,8 +219,9 @@ void test_monotonic_dual_and_single_copy_split() {
     const auto d1 = dc.add(ObjectKind::head_weights, 4 * MiB);
     const auto d2 = dc.add(ObjectKind::dense_weights, 4 * MiB, /*layer=*/0);
     const auto d3 = dc.add(ObjectKind::expert_group, 4 * MiB, /*layer=*/0);
-    const auto d4 = dc.add(ObjectKind::expert_group, 4 * MiB, /*layer=*/1);  // host-only (4 MiB)
-    (void)d4;
+    dc.add(ObjectKind::expert_group, 4 * MiB, /*layer=*/1);  // host-only (4 MiB)
+    const auto d5 = dc.add(ObjectKind::drafter_weights, 4 * MiB);
+    const auto d6 = dc.add(ObjectKind::drafter_weights, 4 * MiB);
     // Pass-by-pass manifest has a pinned 8 MiB feature_tap (Access::write -> read across two steps -> pinned host).
     interfaces::ResourceObject pbp_tap;
     pbp_tap.owner = {OwnerKind::model, 0};
@@ -236,7 +238,7 @@ void test_monotonic_dual_and_single_copy_split() {
     plan::UnifiedPlan ddec;
     ddec.ok = true;
     ddec.phase = 1;
-    ddec.resident_keys = {d0, d1, d2, d3};
+    ddec.resident_keys = {d0, d1, d2, d3, d5, d6};
 
     ResourceManifest lbl_dc = dc.manifest;
     interfaces::ResourceObject lbl_rows;
@@ -250,7 +252,7 @@ void test_monotonic_dual_and_single_copy_split() {
     // LBL pinned headroom = 12 MiB non-weight (8 MiB tap + 4 MiB row_result) + 12 MiB stage_ring (stage_ahead=2 ->
     // 3 steps * 4 MiB) = 24 MiB; host-only = 4 MiB; with pin_cap = 36 MiB, D_dual = 8 MiB (2 dual-copy weights).
     // Double-counting the 8 MiB pbp tap on top of LBL headroom would drop D_dual to 0; dropping stage_ring would
-    // over-pin all 4 weights.
+    // over-pin 5 weights.  (A copy of all 28 MiB of weights beside the 12 MiB non-weight is past the cap.)
     dc.input.budgets = {64 * MiB, 36 * MiB, 256 * MiB};
     auto res = dc.solve(&ddec);
     check(res.error.empty() && res.spilled == 0 && res.dual_copy_weights == 2,
@@ -258,6 +260,169 @@ void test_monotonic_dual_and_single_copy_split() {
               res.error);
   }
   f.input.lbl_manifest = nullptr;
+}
+
+// Three layers of two 4 MiB experts, all but the last expert on the GPU: 24 MiB of weights, whose stage-ring headroom
+// is a layer's 8 MiB.
+struct MirrorFixture : Fixture {
+  plan::UnifiedPlan decode;
+
+  MirrorFixture() {
+    input.mirror_pinned_reserve = 0;
+    decode.ok = true;
+    decode.phase = 1;
+    for (int layer = 0; layer < 3; ++layer)
+      for (int e = 0; e < 2; ++e) decode.resident_keys.insert(add(ObjectKind::expert_group, 4 * MiB, layer));
+    decode.resident_keys.erase(manifest.objects.back().key);
+  }
+
+  plan::LoadPlacement solve_host(uint64_t pinned, uint64_t ram) {
+    input.budgets = {64 * MiB, pinned, ram};
+    return solve(&decode);
+  }
+
+  // A state object `m` writes in its first step and reads in its last: in host memory between them.
+  static int add_state(ResourceManifest& m, ObjectKind kind, uint64_t bytes) {
+    interfaces::ResourceObject o;
+    o.owner = {OwnerKind::model, 0};
+    o.part = int(m.objects.size());
+    o.kind = kind;
+    o.bytes = bytes;
+    const int id = m.add_object(o);
+    m.steps.front().uses.push_back({id, 0, bytes, Access::write});
+    m.steps.back().uses.push_back({id, 0, bytes, Access::read});
+    return id;
+  }
+};
+
+bool all_mirrored(const plan::LoadPlacement& r) {
+  return r.error.empty() && r.direct_weights == 5 && r.dual_copy_weights == 5 && r.single_copy_keys.empty() &&
+         !r.single_copy_experts && r.pageable.empty() && r.spilled == 0 && r.walk.stage_ring_bytes == 0;
+}
+
+bool some_single_copy(const plan::LoadPlacement& r) {
+  return r.error.empty() && r.direct_weights == 5 && r.dual_copy_weights < 5 && !r.single_copy_keys.empty();
+}
+
+void test_every_weight_mirrored() {
+  constexpr uint64_t kWeights = 24 * MiB, kRing = 8 * MiB;
+  {
+    MirrorFixture f;
+    const auto roomy = f.solve_host(kWeights + kRing, kWeights + kRing);
+    check(all_mirrored(roomy), "every weight has a pinned copy where the ring would fit too: " + roomy.error);
+    const auto r = f.solve_host(kWeights, kWeights);
+    check(all_mirrored(r) && r.walk.host_peak_bytes == kWeights,
+          "every weight has a pinned copy where only the ring does not fit: " + r.error);
+    const auto uncapped_pin = f.solve_host(0, kWeights);
+    check(all_mirrored(uncapped_pin), "the RAM budget alone holds every copy: " + uncapped_pin.error);
+
+    const auto ram_short = f.solve_host(0, kWeights - 1);
+    check(some_single_copy(ram_short) && ram_short.walk.host_peak_bytes + kRing <= kWeights - 1,
+          "a byte of RAM short, the copies leave room for the ring: " + ram_short.error);
+    const auto pin_short = f.solve_host(kWeights - 1, 4 * kWeights);
+    check(some_single_copy(pin_short) && pin_short.walk.host_peak_bytes + kRing <= kWeights - 1,
+          "a pinned budget below the RAM budget binds alone: " + pin_short.error);
+
+    f.input.explicit_pinned_mb = 23;
+    const auto limited = f.solve_host(4 * kWeights, 4 * kWeights);
+    check(some_single_copy(limited), "the user's pinned limit binds as the system's does: " + limited.error);
+    f.input.explicit_pinned_mb = -1;
+    f.input.dual_copy_cap_bytes = 8 * MiB;
+    const auto capped = f.solve_host(4 * kWeights, 4 * kWeights);
+    check(some_single_copy(capped) && capped.dual_copy_weights == 2,
+          "a bound on the dual-copy prefix holds where every copy would fit: " + capped.error);
+  }
+  {
+    MirrorFixture f;
+    f.input.mirror_pinned_reserve = 2 * MiB;
+    const auto fits = f.solve_host(kWeights + 2 * MiB, kWeights);
+    check(all_mirrored(fits), "the copies leave the pinned reserve, and none of the RAM: " + fits.error);
+    const auto pin = f.solve_host(kWeights + 2 * MiB - 1, 4 * kWeights);
+    check(some_single_copy(pin), "a byte into the pinned reserve, not every weight is copied: " + pin.error);
+    f.input.mirror_pinned_reserve = 16 * MiB;
+    const auto large = f.solve_host(kWeights + 16 * MiB - 1, 4 * kWeights);
+    check(some_single_copy(large) && large.dual_copy_weights == 4,
+          "a reserve larger than the ring still limits the prefix: " + large.error);
+    check(Fixture().input.mirror_pinned_reserve > 0, "a load keeps a pinned reserve unless told otherwise");
+  }
+  {
+    // A layer's experts are pinned in whole granules, the dense weights in granules of their own.
+    MirrorFixture f;
+    f.decode.resident_keys.insert(f.add(ObjectKind::dense_weights, 100, /*layer=*/0));
+    f.add(ObjectKind::expert_group, 100, /*layer=*/1);
+    const auto fits = f.solve_host(kWeights + 4 * MiB, 4 * kWeights);
+    check(fits.error.empty() && fits.dual_copy_weights == 6 && fits.single_copy_keys.empty(),
+          "the copies fit in whole granules: " + fits.error);
+    const auto pin = f.solve_host(kWeights + 4 * MiB - 1, 4 * kWeights);
+    check(pin.error.empty() && !pin.single_copy_keys.empty(),
+          "the copies' bytes fit, their granules do not: " + pin.error);
+  }
+  {
+    MirrorFixture f;
+    ResourceManifest lbl = f.manifest;
+    MirrorFixture::add_state(lbl, ObjectKind::row_result, 2 * MiB);
+    f.input.lbl_manifest = &lbl;
+    const auto fits = f.solve_host(kWeights + 2 * MiB, kWeights + 2 * MiB);
+    check(all_mirrored(fits), "the copies fit beside a layer-by-layer pass's rows: " + fits.error);
+    const auto pin = f.solve_host(kWeights + 2 * MiB - 1, 4 * kWeights);
+    const auto ram = f.solve_host(0, kWeights + 2 * MiB - 1);
+    check(some_single_copy(pin) && some_single_copy(ram),
+          "a layer-by-layer pass's rows keep their host memory: " + pin.error + ram.error);
+  }
+  {
+    MirrorFixture f;
+    auto dm = std::make_shared<ResourceManifest>(f.manifest);
+    const int rows = MirrorFixture::add_state(*dm, ObjectKind::row_result, 2 * MiB);
+    f.decode.manifest = dm;
+    f.decode.walk_plan = plan::floor_plan(*dm);
+    f.decode.walk_plan.host_pageable.assign(dm->objects.size(), 1);  // weights the layout had left pageable: no ring
+    f.decode.walk_plan.host_pageable[size_t(rows)] = 0;
+    const auto fits = f.solve_host(kWeights + 2 * MiB, kWeights + 2 * MiB);
+    check(all_mirrored(fits), "the copies fit beside the decode layout's own host memory: " + fits.error);
+    const auto pin = f.solve_host(kWeights + 2 * MiB - 1, 4 * kWeights);
+    check(some_single_copy(pin), "the decode layout's pinned state keeps its room: " + pin.error);
+    f.decode.walk_plan.host_pageable[size_t(rows)] = 1;
+    const auto ram = f.solve_host(4 * kWeights, kWeights + 2 * MiB - 1);
+    check(some_single_copy(ram), "the decode layout's pageable state counts against the RAM: " + ram.error);
+  }
+  {
+    // The decode state is larger than a layer. Even dropping one copy would still exceed the budget.
+    MirrorFixture f;
+    auto dm = std::make_shared<ResourceManifest>(f.manifest);
+    const int rows = MirrorFixture::add_state(*dm, ObjectKind::row_result, 16 * MiB);
+    f.decode.manifest = dm;
+    f.decode.walk_plan = plan::floor_plan(*dm);
+    f.decode.walk_plan.host_pageable.assign(dm->objects.size(), 0);
+    const auto pin = f.solve_host(35 * MiB, 4 * kWeights);
+    check(some_single_copy(pin) && pin.dual_copy_weights == 3,
+          "the prefix leaves room for decode's pinned state beyond the ring: " + pin.error);
+    f.decode.walk_plan.host_pageable[size_t(rows)] = 1;
+    // A pageable row result also needs a pinned staging ring. Keep its bytes separate from the 16 MiB of rows.
+    f.decode.walk_plan.pull_ahead = 1;
+    const uint64_t ring = plan::walk(*dm, f.decode.walk_plan).stage_ring_bytes;
+    check(ring == 2 * 16 * MiB, "the pageable decode rows stage through two slots");
+    const auto ram = f.solve_host(4 * kWeights, ring + 35 * MiB);
+    check(some_single_copy(ram) && ram.dual_copy_weights == 3,
+          "the prefix leaves RAM for decode's pageable state beyond the ring: " + ram.error);
+    ResourceManifest lbl = f.manifest;
+    MirrorFixture::add_state(lbl, ObjectKind::row_result, ring + 16 * MiB);
+    f.input.lbl_manifest = &lbl;
+    const auto separate = f.solve_host(ring + 40 * MiB, ring + 40 * MiB);
+    check(all_mirrored(separate), "a pass's pinned rows and decode's pageable rows do not coexist: " + separate.error);
+  }
+  {
+    MirrorFixture f;
+    const auto kv = f.add(ObjectKind::kv_exact, MiB);
+    f.input.full_device_kv = true;
+    const auto host_kv = f.solve_host(kWeights + 2 * MiB, kWeights + 2 * MiB);
+    check(some_single_copy(host_kv), "K/V in host memory keeps the headroom it grows into: " + host_kv.error);
+    const auto roomy = f.solve_host(4 * kWeights, 4 * kWeights);
+    check(roomy.error.empty() && roomy.dual_copy_weights == 5,
+          "a prefix beside host K/V can still cover every weight where the ring fits: " + roomy.error);
+    f.decode.resident_keys.insert(kv);
+    const auto device_kv = f.solve_host(kWeights, kWeights);
+    check(all_mirrored(device_kv), "K/V on the device takes no host memory: " + device_kv.error);
+  }
 }
 
 void test_kv_follows_decode_without_quarter_rule() {
@@ -283,6 +448,33 @@ void test_kv_follows_decode_without_quarter_rule() {
         "kv_exact offloaded in decode_plan stays pageable while recurrent_state stays resident");
 }
 
+void test_host_only_granules() {
+  Fixture f;
+  // The four 1 MiB groups belong to separate layers. Each pinned group occupies a whole 2 MiB granule.
+  for (int layer = 0; layer < 4; ++layer) f.add(ObjectKind::expert_group, MiB, layer);
+  f.input.budgets = {64 * MiB, 6 * MiB, 8 * MiB};
+  auto r = f.solve();
+  check(r.error.empty() && r.spilled == 2 && r.walk.stage_ring_bytes == 2 * MiB &&
+            r.walk.private_pageable_bytes == 2 * MiB,
+        "without a dual-copy prefix, two pinned granules and the staging ring fit: " + r.error);
+
+  f.input.budgets.ram_bytes = 7 * MiB;
+  r = f.solve();
+  check(r.error.empty() && r.spilled == 3 && r.walk.private_pageable_bytes == 3 * MiB,
+        "private pageable copies share RAM with the pinned granules and staging ring: " + r.error);
+
+  f.input.budgets = {64 * MiB, MiB, 64 * MiB};
+  r = f.solve();
+  check(!r.error.empty(), "a pinned limit below even the staging ring fails the placement");
+
+  // Staging the dense weight would need an 8 MiB ring. Only spilling the experts fits in RAM.
+  const auto dense = f.add(ObjectKind::dense_weights, 4 * MiB);
+  f.input.budgets = {64 * MiB, 10 * MiB, 12 * MiB};
+  r = f.solve();
+  check(r.error.empty() && !r.pageable.count(dense) && r.spilled == 2 && r.walk.stage_ring_bytes == 2 * MiB,
+        "a narrower staging ring fits even when spilling all weights fails: " + r.error);
+}
+
 void test_host_tiers_and_caps() {
   Fixture f;
   for (int i = 0; i < 12; ++i) f.add(ObjectKind::expert_group, 4 * MiB);
@@ -294,7 +486,7 @@ void test_host_tiers_and_caps() {
   f.heat.set_layer_prior(0, prior);
   f.input.budgets = {256 * MiB, 32 * MiB, 128 * MiB};
 
-  // Without decode_plan (legacy fallback): spills coldest host-only experts to fit pin_cap, preserving protected pin.
+  // Without a decode plan, spill the coldest host-only experts to fit pin_cap, preserving the protected pin.
   auto r = f.solve(nullptr);
   check(r.error.empty() && r.spilled >= 4 && r.walk.host_peak_bytes <= 32 * MiB && r.pageable.count(last) &&
             !r.pageable.count(first) && r.pinned.count(first),
@@ -372,7 +564,9 @@ int main() {
   test_load_reservation();
   test_decode_pinned_reads();
   test_monotonic_dual_and_single_copy_split();
+  test_every_weight_mirrored();
   test_kv_follows_decode_without_quarter_rule();
+  test_host_only_granules();
   test_host_tiers_and_caps();
   test_manual_projection();
   return test::finish("load_placement");

@@ -1541,7 +1541,7 @@ void test_mapped_separate(const std::string& dir, bool fused) {
       check(reference == std::pair{want, want_sampled}, stem + ": automatic and resident match");
     for (int first : {0, 1, groups / 2, groups - 1}) {
       const auto rules = placement(false, true, first, groups);
-      for (const std::string mode : {",expert_path=mapped", ",expert_hybrid=1", ",expert_hybrid=2"})
+      for (const std::string mode : {",expert_path=mapped", ",expert_path=hybrid"})
         check(run(rules, mode) == reference, stem + mode + rules.dump() + ": greedy and sampled match resident");
     }
   }
@@ -3613,7 +3613,7 @@ void test_official_moe(const std::string& dir, const std::string& backend, bool 
       options.lookup_given = options.adaptive_given = true;
       if (backend == "cuda") {
         options.backend_options += ",expert_profile=0,qsa_host=0";
-        options.backend_options += hybrid ? ",expert_hybrid=1" : ",expert_path=mapped";
+        options.backend_options += hybrid ? ",expert_path=hybrid" : ",expert_path=mapped";
         if (!graphs) options.backend_options += ",graphs=0";
       }
       Engine engine;

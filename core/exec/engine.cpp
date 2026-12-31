@@ -882,15 +882,16 @@ bool Engine::weigh_draft_layout(const plan::DecodedMix& mix, const plan::Decoded
   const DraftLayout& out = draft_layouts_[there];
   // A generation timed decoded alone: its rounds at a session's prices of them.
   in.times.note(timed.ms, plan::rounds_ms(timed, in.prices.ms, in.prices.lookup_ms, 1));
-  const double rate = in.times.rate(draft_layout_rate(in, mix));
-  const double other = out.times.rate(draft_layout_rate(out, mix));
+  const double here_factor = in.times.factor(out.times), there_factor = out.times.factor(in.times);
+  const double rate = draft_layout_rate(in, mix) / here_factor;
+  const double other = draft_layout_rate(out, mix) / there_factor;
   const double move_ms = in.move_ms + layout_solve_ms_;
   const bool move = draft_rental_.leave(mix.tokens, rate, other, move_ms, ahead);
   if (opt_.verbose)
     log::info("flyx: drafter weights %s (%.1f tokens/s, %.2fx its prices), else %s (%.1f tokens/s, %.2fx): lost %.1f "
               "of a %.1f ms move, %.0f tokens ahead%s",
-              here ? "held" : "in host memory", 1000.0 * rate, in.times.factor(), here ? "in host memory" : "held",
-              1000.0 * other, out.times.factor(), move ? move_ms : draft_rental_.lost_ms(), move_ms, ahead,
+              here ? "held" : "in host memory", 1000.0 * rate, here_factor, here ? "in host memory" : "held",
+              1000.0 * other, there_factor, move ? move_ms : draft_rental_.lost_ms(), move_ms, ahead,
               move ? ": moving" : "");
   if (!move) return false;
   draft_share_ = double(there);
@@ -1237,7 +1238,13 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // Each setup --auto may take is opened and solved, no weight read, until one is taken: that one loads.
   const EngineOptions opened_with = opt_;  // what load_unified starts from (it settles the context)
   bool loaded = false;
-  plan::PrecisionVerdict prompt_e4m3;
+  const auto named_flag = [&](const char* key) -> std::optional<bool> {
+    const auto value = interfaces::backend_opt_get(clean_backend_opts, key);
+    if (value.empty()) return std::nullopt;
+    return value == "1";  // the backend validates the option
+  };
+  const plan::PromptOverrides overrides{named_flag("flash_fp8"), named_flag("moe_pass_mxfp8")};
+  plan::PromptPrecision prompt;
   while (const plan::LoadSetup* setup = loaded ? nullptr : setups.next()) {
     setup_models.swap_in(*setup, model_);
     decode_shape_.pool_fragment_room = compute_decode_pool_fragment_room();  // a setup passed over cleared it
@@ -1246,24 +1253,21 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
               : setup->kv.format == kv_storage::KvFormat::fp8 ? FLYX_KV_FP8
                                                               : FLYX_KV_16;
     opt_.draft_trees = setup->draft_trees;
-    prompt_e4m3 = plan::prompt_e4m3_precision(facts.level, facts.model, setup->kv, {facts.kv, false}, facts.ctx);
-    prompt_attention_ = prompt_e4m3.allowed ? FLYX_PROMPT_ATTENTION_E4M3 : FLYX_PROMPT_ATTENTION_OWN;
+    prompt = plan::prompt_precision(facts.level, facts.model, setup->kv, {facts.kv, false}, facts.ctx, overrides);
     load_kv_geometry_.clear();
     configure_kv(setup->kv.copy);
     std::string why;
     loaded = load_unified(clean_backend_opts, to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
-                          to_abi_draft_weights(cur_dw), ahead.started(), &setups, &why);
+                          to_abi_draft_weights(cur_dw), prompt, ahead.started(), &setups, &why);
     if (!loaded && setups.undecided()) setups.refuse(plan::SetupSearch::Refusal::kLoad, std::move(why));
   }
   if (!loaded) *err = setups.refusal();
   else if (const std::string reason = setups.reason(); !reason.empty())
     log::info("flyx: --auto %s: %s", plan::auto_level_name(opt_.auto_level), reason.c_str());
-  // A backend option naming how prompt passes round their attention's inputs (flash_fp8) wins over --auto
-  // (flyx_open_options::prompt_attention).
-  const bool prompt_named = !interfaces::backend_opt_get(clean_backend_opts, "flash_fp8").empty();
-  if (loaded && prompt_e4m3.allowed && !prompt_named)
-    log::info("flyx: --auto %s: prompt attention's q and probabilities in e4m3 where the GPU's tensor cores take them, "
-              "%s", plan::auto_level_name(opt_.auto_level), prompt_e4m3.why.c_str());
+  if (loaded && !prompt.why.empty())
+    log::info("flyx: --auto %s: prompt attention in e4m3%s where the GPU and backend options allow it, %s",
+              plan::auto_level_name(opt_.auto_level), prompt.mxfp8 ? " and prompt experts' inputs in MXFP8" : "",
+              prompt.why.c_str());
   if (loaded && setup_models.in() == plan::SetupDrafters::kNoBlockDrafters)
     log::info("flyx: drafter %s left out by --auto, as its line says (naming it with --drafter keeps it)",
               block_drafters_of(*setup_models.parked(plan::SetupDrafters::kEvery)).c_str());
@@ -1304,18 +1308,20 @@ void debit_extra_arenas(plan::PrefillBudgets& budget, const flyx_seq_size& size,
 }  // namespace
 
 // A solved decode layout against the budgets it was solved in.
-static plan::ContextFit decode_layout_fit(const plan::UnifiedPlan& layout, const plan::PrefillBudgets& budget) {
+static plan::ContextFit decode_layout_fit(const plan::UnifiedPlan& layout, const plan::PrefillBudgets& budget,
+                                           bool before_weights = false) {
   using plan::ContextFit;
   using plan::CtxLimit;
   const auto& walk = layout.walk_result;
   if (!layout.manifest || !walk.valid)
     return ContextFit::unsized(layout.error.empty() ? "cannot size the full decode layout" : layout.error);
-  const uint64_t device = plan::walk_device_need(walk), pinned = walk.host_peak_bytes;
+  const uint64_t device = plan::walk_device_need(walk);
   // With the sessions' graph room the solve lent it: its rounds capture no graphs of it.
   const uint64_t device_budget = budget.device_bytes ? budget.device_bytes + layout.lent_graph_bytes : 0;
   if (device_budget && device > device_budget)
     return ContextFit::shortage(CtxLimit::kGpu, "decode VRAM", device, device_budget);
   if (!layout.ok) return ContextFit::unsized(layout.error.empty() ? "cannot solve decode layout" : layout.error);
+  const uint64_t pinned = before_weights ? plan::quoted_load_pinned_bytes(layout) : walk.host_peak_bytes;
   if (budget.pinned_bytes && pinned > budget.pinned_bytes)
     return ContextFit::shortage(CtxLimit::kHost, "pinned decode RAM", pinned, budget.pinned_bytes);
   const uint64_t ram = pinned + std::min(UINT64_MAX - pinned, walk.private_pageable_bytes);
@@ -2114,12 +2120,6 @@ namespace {
 // Check typed options and effective backend options (environment first, last key wins).
 std::string unsupported_load_option(const EngineOptions& opt) {
   const auto value = [&](const char* key) { return interfaces::backend_opt_get(opt.backend_options, key); };
-  const auto hybrid = value("expert_hybrid");
-  const auto path = value("expert_path");
-  if (!hybrid.empty() && hybrid != "0" && hybrid != "1" && hybrid != "2")
-    return "expert_hybrid expects 0 (GPU), 1 or 2 (hybrid). Remove it for automatic scheduling.";
-  if ((path == "hybrid" && hybrid == "0") || (path == "mapped" && (hybrid == "1" || hybrid == "2")))
-    return "expert_path and expert_hybrid conflict. Set only one to choose GPU or hybrid computation.";
   if (const auto v = value("expert_profile"); !v.empty() && v != "0")
     return "expert_profile expects 0 (keep no record of this machine's expert routes). Remove it to keep one.";
   return {};
@@ -2251,7 +2251,7 @@ plan::ContextFit Engine::context_fits_before_weights() {
                                 "no decode VRAM remains after reserving session memory and device headroom");
   }
   const plan::UnifiedPlan end = unified_planner_.solve_decode_layout(request, opt_.max_ctx, /*use_cache=*/false);
-  plan::ContextFit fit = decode_layout_fit(end, budget);
+  plan::ContextFit fit = decode_layout_fit(end, budget, /*before_weights=*/true);
   if (!fit.fits()) return fit;
   // What the setup being opened does at the end of the context, for --auto (plan::SetupSearch::take).
   const int ctx = opt_.max_ctx, on_gpu = std::min(ctx, full_session_.layout.device_positions);
@@ -2341,8 +2341,9 @@ struct Engine::LoadRoom {
   exec::CommittedRoom committed;
 };
 
-bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                          int dw_abi, bool ahead_started, plan::SetupSearch* setups, std::string* err) {
+bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi, int dw_abi,
+                          const plan::PromptPrecision& prompt, bool ahead_started, plan::SetupSearch* setups,
+                          std::string* err) {
   const auto& tiers = kv_config_;
   const double t_load0 = os::now_ms();
   load_reads_ = LoadReads::Record{};
@@ -2410,10 +2411,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   // The selected model, including its drafters, is fixed before backend open.
   std::string open_text = clean_backend_opts;
   if (unified_manifest_load_) {
-    // Paged plans choose CPU work per expert group, independently of the legacy open-time split.
-    if (interfaces::backend_opt_get(open_text, "expert_path").empty() &&
-        interfaces::backend_opt_get(open_text, "expert_hybrid").empty())
-      open_text += ",expert_path=mapped,expert_hybrid=0";
+    // Leave omitted expert options unset. The planner can use measured CPU work on cache misses,
+    // while an explicit mapped path must keep them on the GPU.
     // Honor an explicit --prefill-chunk (including 256) by keeping the lowered prefill width on hosted QSA sessions.
     if (opt_.prefill_chunk > 0 && interfaces::backend_opt_get(open_text, "qsa_rows_cap").empty())
       open_text += ",qsa_rows_cap=0";
@@ -2436,7 +2435,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.vision_device = vdev_abi;
   open_oo.vision_quant = vquant_abi;
   open_oo.draft_weights = dw_abi;
-  open_oo.prompt_attention = prompt_attention_;
+  open_oo.prompt_attention = prompt.e4m3 ? FLYX_PROMPT_ATTENTION_E4M3 : FLYX_PROMPT_ATTENTION_OWN;
+  open_oo.prompt_experts = prompt.mxfp8 ? FLYX_PROMPT_EXPERTS_MXFP8 : FLYX_PROMPT_EXPERTS_OWN;
   // The backend's CPU pools follow the process's core ledger (its quota and the leases beside them); the ledger is
   // process-lived, so its cap word and brand outlive the model.
   const resources::CoreLedger& cores = resources::CoreLedger::process();
@@ -4214,7 +4214,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   if (wb.speculation) wb.draft_steps = std::max(wb.draft_steps, decode_shape_.sequential_draft_steps);
   wb.expert_group_size = default_expert_group_size();
   wb.allow_host_compute = placement_.allow_host_compute;
-  wb.force_host_compute = placement_.force_host_compute;
+  wb.force_host_compute = placement_.force_host_compute && !hardware_speeds_.plans_no_cpu_work();
   return wb;
 }
 

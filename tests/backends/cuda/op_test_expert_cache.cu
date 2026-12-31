@@ -3,6 +3,7 @@
 // round, the bytes at every expert's places to the expert's own, and what a layer's kernels read of its routed experts
 // while the copies run beside them (its times: cuda_bench expert_cache).
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <numeric>
@@ -10,6 +11,8 @@
 
 #include "backends/cuda/kernels/expert_base.cuh"
 #include "backends/cuda/kernels/launchers/expert_cache.cuh"
+#include "backends/cuda/kernels/launchers/moe.cuh"
+#include "flyx/cold_split.h"
 #include "tests/backends/cuda/op_test.cuh"
 
 namespace flyx::optest {
@@ -24,12 +27,17 @@ struct CacheModel {
   int per_layer = 0, room = 0;
   uint32_t layers = 1, tick = 0;
   uint64_t hits = 0, fills = 0, mapped = 0;
-  std::vector<int> slot_expert, expert_slot;
+  std::vector<int> slot_expert, expert_slot;  // slot_expert is -1 for a vacant slot
   std::vector<int> place;  // an expert's host place (-1: it is on the device alone)
   std::vector<uint32_t> used;
+  std::vector<uint8_t> reused;
   std::vector<Move> moves;
 
-  void plan(int layer, const std::vector<int>& ids) {
+  std::vector<uint8_t> handed;
+  std::vector<uint32_t> decode_counts;
+  uint64_t taken = 0;
+
+  void plan(int layer, const std::vector<int>& ids, const ExpertCacheSplit* split, bool answered, bool busy) {
     ++tick;
     std::vector<char> routed(size_t(per_layer), 0);
     for (int e : ids)
@@ -40,17 +48,62 @@ struct CacheModel {
       const int s = expert_slot[size_t(layer * per_layer + e)];
       if (s == kExpertCacheHost) misses.push_back(layer * per_layer + e);
       else ++hits;
-      if (s >= 0) used[size_t(s)] = tick;
+      if (s >= 0) {
+        used[size_t(s)] = tick;
+        reused[size_t(s)] = 1;
+      }
+    }
+    const auto available = [&](int s) {
+      return (slot_expert[size_t(s)] < 0 || tick - used[size_t(s)] >= layers) &&
+             std::none_of(moves.begin(), moves.end(), [&](Move m) { return m.slot == s; });
+    };
+    const auto age = [&](int s) -> uint64_t {
+      if (slot_expert[size_t(s)] < 0) return UINT64_MAX;
+      const uint64_t elapsed = tick - used[size_t(s)];
+      return reused[size_t(s)] ? (elapsed + 1) / 2 : elapsed;
+    };
+    const int offset = layer * per_layer;
+    if (split) std::fill_n(handed.begin() + offset, per_layer, uint8_t(0));
+    if (busy) {
+      mapped += misses.size();
+      return;
+    }
+    const int places = room + int(std::count(slot_expert.begin(), slot_expert.end(), -1));
+    if (split && answered) {
+      std::vector<int> order;
+      for (int e : ids)
+        if (std::find(misses.begin(), misses.end(), e + offset) != misses.end() &&
+            std::find(order.begin(), order.end(), e) == order.end())
+          order.push_back(e);
+      const auto rows = [&](int e) { return std::count(ids.begin(), ids.end(), e); };
+      order.erase(std::remove_if(order.begin(), order.end(), [&](int e) { return rows(e) > kHybridMaxRows; }),
+                  order.end());
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        if (rows(a) != rows(b)) return rows(a) < rows(b);
+        return split->policy.gpu_read_ns && !decode_counts.empty() &&
+               decode_counts[size_t(offset + a)] < decode_counts[size_t(offset + b)];
+      });
+      int most = std::min(int(std::lround(double(misses.size()) * split->share_milli / 1000.0)), kHybridMaxJobs);
+      if (split->policy.gpu_read_ns) {
+        std::vector<int> jobs;
+        for (int e : order) jobs.push_back(int(rows(e)));
+        int free = 0;
+        for (int s = 0; s < int(used.size()); ++s) free += available(s);
+        most = cold_split::choose_cache(split->policy, split->rows, int(misses.size()),
+                                        std::min(free, places - int(moves.size())), jobs.data(),
+                                        std::min(int(jobs.size()), kHybridMaxJobs));
+      }
+      for (int i = 0; i < std::min(most, int(order.size())); ++i) handed[size_t(offset + order[size_t(i)])] = 1;
     }
     for (int e : misses) {
+      if (split && handed[size_t(e)]) {
+        ++mapped;
+        ++taken;
+        continue;
+      }
       int victim = -1;
-      const auto taken = [&](int s) {
-        return std::any_of(moves.begin(), moves.end(), [&](Move m) { return m.slot == s; });
-      };
-      for (int s = 0; s < int(used.size()) && int(moves.size()) < room; ++s)
-        if (tick - used[size_t(s)] >= layers && (victim < 0 || tick - used[size_t(s)] > tick - used[size_t(victim)]) &&
-            !taken(s))
-          victim = s;
+      for (int s = 0; s < int(used.size()) && int(moves.size()) < places; ++s)
+        if ((victim < 0 || age(s) > age(victim)) && available(s)) victim = s;
       if (victim < 0) {
         ++mapped;
         continue;
@@ -66,12 +119,15 @@ struct CacheModel {
   void settle(int cut = -1) {
     for (const Move m : moves) {
       if (m.expert / per_layer == cut) {
+        if (slot_expert[size_t(m.slot)] < 0) used[size_t(m.slot)] = 0;
         expert_slot[size_t(m.expert)] = kExpertCacheHost;
         continue;
       }
       const int out = std::exchange(slot_expert[size_t(m.slot)], m.expert);
-      expert_slot[size_t(out)] = kExpertCacheHost;
+      reused[size_t(m.slot)] = 0;
       expert_slot[size_t(m.expert)] = m.slot;
+      if (out < 0) continue;
+      expert_slot[size_t(out)] = kExpertCacheHost;
       if (place[size_t(out)] < 0) std::swap(place[size_t(out)], place[size_t(m.expert)]);
     }
     moves.clear();
@@ -96,8 +152,8 @@ uint32_t words_sum(const uint32_t* words, uint32_t lo, uint32_t hi) {
   return sum;
 }
 
-// A cache as the backend lays it out: `layers` layers of E experts, S of them in the slots, and in pinned host memory
-// the others and the copies of all but `alone` of the experts the slots hold.
+// A cache as the backend lays it out: `layers` layers of E experts, S slots of which the last `vacant` are empty,
+// and in pinned host memory the copies of all but `alone` of the experts.
 struct CacheRig {
   std::vector<ExpertCacheTables> t;  // by layer
   CacheModel model;
@@ -108,7 +164,7 @@ struct CacheRig {
   std::vector<ExpertCacheLayerTables> layer_tables;
   std::vector<void*> held;
 
-  CacheRig(int layers, int E, int S, size_t B, int alone, int room)
+  CacheRig(int layers, int E, int S, size_t B, int alone, int room, int vacant = 0)
       : t(size_t(layers)), experts(layers * E), slots(S), bytes(B), own(size_t(layers * E) * B / 4) {
     const size_t N = size_t(experts);
     CK(cudaHostAlloc(&host, N * B, cudaHostAllocMapped));
@@ -120,7 +176,7 @@ struct CacheRig {
     model.per_layer = E;
     model.room = room;
     model.layers = uint32_t(layers);
-    model.tick = ~0u - 3 * model.layers;  // (the clock wraps round in the fourth round)
+    model.tick = vacant ? uint32_t(S) : ~0u - 3 * model.layers;  // full: wrap in the fourth round
     model.expert_slot.assign(N, kExpertCacheHost);
     std::vector<int> order(N);
     std::iota(order.begin(), order.end(), 0);
@@ -140,12 +196,18 @@ struct CacheRig {
     for (int s = 0; s < S; ++s) {
       const int e = order[size_t(s)];
       slot_base.push_back(pool + size_t(s) * B);
+      if (s >= S - vacant) {
+        model.slot_expert.push_back(-1);
+        model.used.push_back(0);
+        names.push_back({UINT16_MAX, 0});
+        continue;
+      }
       CK(cuda_copy(slot_base.back(), of(e), B, cudaMemcpyHostToDevice));
       bases[size_t(e)] = slot_base.back();
       resident[size_t(e)] = 1;
       model.expert_slot[size_t(e)] = s;
       model.slot_expert.push_back(e);
-      model.used.push_back(model.tick - uint32_t(s));
+      model.used.push_back(vacant ? uint32_t(s + 1) : model.tick - uint32_t(s));
       names.push_back({uint16_t(e / E), uint16_t(e % E)});
     }
     int32_t* const expert_slot = put(model.expert_slot);
@@ -156,12 +218,15 @@ struct CacheRig {
       layer_tables.push_back({expert_slot + l * E, due + l * E, base_at + l * E, host_at + l * E, resident_at + l * E});
     ExpertCacheHead head;
     head.slots = S;
+    head.vacant = vacant;
     head.layers = model.layers;
     head.tick = model.tick;
     ExpertCacheTables all;
     all.head = put(std::vector{head});
     all.slot_expert = put(names, N);
-    all.slot_used = put(model.used, N);
+    all.slot_used = put(model.used, (N + 3) / 4 * 4);  // the planner reads four ages per thread
+    model.reused.assign(size_t(S), 0);
+    all.slot_reused = put(model.reused);
     all.slot_base = put(slot_base, N);
     all.layers = put(layer_tables);
     all.experts = E;
@@ -169,7 +234,7 @@ struct CacheRig {
     all.bytes = B;
     all.ahead = std::max<size_t>(16, B / 32 * 16);
     all.room_experts = room;
-    all.moves = put(std::vector<ExpertCacheMove>(size_t(room)));
+    all.moves = put(std::vector<ExpertCacheMove>(N));
     all.room = put(std::vector<uint8_t>(size_t(room) * B));
     for (int l = 0; l < layers; ++l) {
       all.layer = l;
@@ -221,17 +286,20 @@ struct CacheRig {
     const ExpertCacheHead head = read(t[0].head, 1)[0];
     const auto names = read(t[0].slot_expert, size_t(slots));
     const auto used = read(t[0].slot_used, size_t(slots));
+    if (read(t[0].slot_reused, size_t(slots)) != model.reused) return "slot reuse";
     const auto at_slot = read(layer_tables[0].expert_slot, N);
     const auto res = read(layer_tables[0].resident, N);
     const auto due = read(layer_tables[0].due, N);
     const auto base = read(layer_tables[0].bases, N), hosts = read(layer_tables[0].hosts, N);
+    if (head.vacant != std::count(model.slot_expert.begin(), model.slot_expert.end(), -1)) return "vacancies";
     if (head.slots != slots || head.tick != model.tick || head.moves) return "slots, tick or moves";
     if (head.hits != model.hits || head.fills != model.fills || head.mapped != model.mapped)
       return "counts: hits " + std::to_string(head.hits) + "/" + std::to_string(model.hits) + " fills " +
              std::to_string(head.fills) + "/" + std::to_string(model.fills) + " mapped " +
              std::to_string(head.mapped) + "/" + std::to_string(model.mapped);
     for (int s = 0; s < slots; ++s) {
-      const int e = names[size_t(s)].layer * model.per_layer + names[size_t(s)].expert;
+      const ExpertCacheName name = names[size_t(s)];
+      const int e = name.vacant() ? -1 : name.layer * model.per_layer + name.expert;
       if (e != model.slot_expert[size_t(s)] || used[size_t(s)] != model.used[size_t(s)])
         return "slot " + std::to_string(s) + " holds " + std::to_string(e) + " not " +
                std::to_string(model.slot_expert[size_t(s)]);
@@ -271,6 +339,85 @@ std::vector<int> routes(int E, int rows, int top_k, double skew) {
   return ids;
 }
 
+// An older resident with a hit can beat a newer one-off fill, but ages out if the text changes.
+void reuse_across_wrap() {
+  seed("expert_cache_reuse");
+  CacheRig rig(1, 8, 2, 48, /*alone=*/0, /*room=*/1);
+  CacheModel& m = rig.model;
+  const auto& t = rig.t[0];
+  const int hot = m.slot_expert[0];
+  std::vector<int> cold;
+  for (int e = 0; e < m.per_layer; ++e)
+    if (m.expert_slot[size_t(e)] == kExpertCacheHost) cold.push_back(e);
+  const auto visit = [&](int e) {
+    m.plan(0, {e}, nullptr, false, false);
+    expert_cache_plan(t, rig.put(std::vector<int>{e}), 1, TL);
+    expert_cache_in(t, TL.st);
+    expert_cache_out(t, TL.st);
+    expert_cache_settle(t, TL.st);
+    m.settle();
+  };
+  visit(hot);
+  visit(cold[0]);
+  visit(-1);
+  visit(-1);
+  visit(cold[1]);  // ages 4 and 3 across clock wrap, effective ages 2 and 3
+  const bool kept = m.slot_expert[0] == hot && rig.differs(true).empty();
+  visit(cold[2]);  // effective ages 3 and 1
+  if (!kept || m.slot_expert[0] != cold[2] || !rig.differs(true).empty()) {
+    std::printf("  FAIL expert cache reuse across clock wrap\n");
+    ++g_fail;
+  }
+}
+
+// Fewer slots than layers. Every visit asks for one host expert. Two layers may reserve slots
+// before either settles, and a failed visit must leave a vacancy available to the next one.
+void vacant_slots() {
+  seed("expert_cache_vacant");
+  constexpr int E = 33;
+  CacheRig rig(5, E, 3, 48, /*alone=*/1, /*room=*/1, /*vacant=*/2);
+  CacheModel& m = rig.model;
+  enum class Visit { complete, busy, no_in, no_out };
+  const auto visit = [&](int layer, Visit how) {
+    ExpertCacheTables t = rig.t[size_t(layer)];
+    if (how == Visit::busy) t.cpu_busy = rig.put(std::vector<uint32_t>{1});
+    int e = 0;
+    while (m.expert_slot[size_t(layer * E + e)] != kExpertCacheHost) ++e;
+    m.plan(layer, {e}, nullptr, false, how == Visit::busy);
+    expert_cache_plan(t, rig.put(std::vector<int>{e}), 1, TL);
+    if (how == Visit::no_in) return;
+    expert_cache_in(t, TL.st);
+    if (how != Visit::no_out) expert_cache_out(t, TL.st);
+  };
+  const auto settle = [&](const char* what, int cut = -1) {
+    m.settle(cut);
+    expert_cache_settle(rig.t[0], TL.st);
+    const std::string bad = rig.differs(true);
+    if (!bad.empty()) {
+      std::printf("  FAIL vacant slots: %s: %s\n", what, bad.c_str());
+      ++g_fail;
+    }
+  };
+  visit(0, Visit::no_in);  // tick 4: no occupied slot is old enough
+  settle("cut before in", 0);
+  visit(1, Visit::complete);
+  visit(2, Visit::no_out);
+  settle("two reservations, cut before out", 2);
+  visit(3, Visit::busy);
+  settle("CPU still reading");
+
+  // The next tick wraps to zero. Slot 0's age is UINT32_MAX (turn zero), slot 1 is
+  // occupied at tick zero, and slot 2 is vacant. Only slot 2 should be filled.
+  ExpertCacheHead head = rig.read(rig.t[0].head, 1)[0];
+  head.tick = m.tick = UINT32_MAX;
+  m.used = {1, 0, 0};
+  CK(cuda_copy(rig.t[0].head, &head, sizeof(head), cudaMemcpyHostToDevice));
+  CK(cuda_copy(rig.t[0].slot_used, m.used.data(), m.used.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+  visit(4, Visit::complete);
+  visit(0, Visit::complete);
+  settle("vacant before oldest at clock wrap");
+}
+
 // How a trace's rounds launch their copies: in line, each layer's settled at once; on streams of their own beside the
 // kernels that read the experts; or held back until those are done, which then find every copy stalled.
 enum Copies { kInLine, kBeside, kStalled };
@@ -278,11 +425,31 @@ enum Copies { kInLine, kBeside, kStalled };
 // `rounds` rounds of a visit a layer, the layers in order, held to the model after each round.  One in seven of those
 // launched kernel by kernel ends halfway through a layer, as a round that fails does, before or after its copies in.
 void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B, int rows, int top_k, int rounds,
-                 Copies copies, bool graph) {
+                 Copies copies, bool graph, int share = -1, flyx_cold_split policy = {}, bool expect_auto_cpu = false,
+                 int vacant = 0) {
   seed("expert_cache", layers, E, S, alone, int(B), rows, top_k, int(copies) * 2 + int(graph));
-  CacheRig rig(layers, E, S, B, alone, std::max(8, layers * 3 / 2));
+  CacheRig rig(layers, E, S, B, alone, std::max(8, layers * 3 / 2), vacant);
   const int pairs = rows * std::min(top_k, E);
   const size_t n_ids = size_t(pairs) * size_t(layers);
+  ExpertCacheSplit split;
+  HybridMailbox* box = nullptr;
+  uint32_t* busy = nullptr;
+  uint32_t *counts = nullptr, *counts_late = nullptr;
+  if (share >= 0) {
+    CK(cudaHostAlloc(&box, sizeof(HybridMailbox), cudaHostAllocMapped));
+    std::memset(box, 0, sizeof(*box));
+    CK(cudaHostAlloc(&busy, size_t(layers) * sizeof(uint32_t), cudaHostAllocMapped));
+    for (int l = 0; l < layers; ++l) rig.t[size_t(l)].cpu_busy = busy + l;
+    rig.model.handed.resize(size_t(rig.experts));
+    split = {box, rig.put(std::vector<HybridVisit>(1)), rig.put(rig.model.handed), share, policy, rows};
+    if (graph) {
+      // Ties and saturated counters. Fixed shares must still ignore these counts.
+      for (int e = 0; e < rig.experts; ++e)
+        rig.model.decode_counts.push_back(e % 5 ? uint32_t(e % 3) : UINT32_MAX);
+      counts_late = rig.put(rig.model.decode_counts);
+      counts = rig.put(rig.model.decode_counts);
+    }
+  }
   int *ids = dev<int>(n_ids), *ids_late = dev<int>(n_ids);
   const size_t n_sums = n_ids * 2;
   uint32_t* sums = dev<uint32_t>(n_sums);
@@ -303,14 +470,25 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
   on.st = st;
   on.opt = &early;
   // `wide`: copies of more blocks than chunks, or than a few; `cut`: the round ends here.
+  bool split_plan = box != nullptr;
   const auto visit = [&](int l, bool wide, bool cut) {
     const ExpertCacheTables& t = rig.t[size_t(l)];
     int* const mine = ids + l * pairs;
     const uint32_t ahead = uint32_t(t.ahead / 4), words = uint32_t(t.bytes / 4);
-    // In a graph the ids are written late, as by the router before it: a plan that starts early waits for them.
-    const LateSpan routed{mine, ids_late + l * pairs, size_t(pairs) * sizeof(int)};
-    if (graph) write_late(&routed, 1, st, 2000);
-    expert_cache_plan(t, mine, pairs, on);
+    // A plan that starts early must wait for both the router's ids and its decode counts.
+    if (graph) {
+      LateSpan routed[2]{{mine, ids_late + l * pairs, size_t(pairs) * sizeof(int)}};
+      if (counts) routed[1] = {counts + l * E, counts_late + l * E, size_t(E) * sizeof(uint32_t)};
+      write_late(routed, counts ? 2 : 1, st, 2000);
+    }
+    if (split_plan) {
+      ExpertCacheSplit layer_split = split;
+      layer_split.handed += l * E;
+      if (counts) layer_split.decode_counts = counts + l * E;
+      expert_cache_plan_split(t, layer_split, mine, pairs, on);
+    } else {
+      expert_cache_plan(t, mine, pairs, on);
+    }
     if (cut && wide) return;
     const auto copy_in = [&](cudaStream_t on) { wide ? expert_cache_in(t, on, 128) : expert_cache_in(t, on); };
     if (in_line) copy_in(st);
@@ -354,11 +532,22 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
   int at = 0;
   for (; at < rounds && bad.empty(); ++at) {
     std::vector<int> all;
+    const bool answered = at % 7 != 3;
+    if (box) {
+      const uint32_t gen = uint32_t(at) + 1;
+      CK(cuda_copy(&split.visit->gen, &gen, sizeof gen, cudaMemcpyHostToDevice));
+      box->ticket = !answered ? gen - 1 : at % 7 == 5 ? gen | kHybridRefused : gen;
+      // A late job on another sequence can still own this layer's host places. Test that a plan with no
+      // split also respects that hold, and that the next visit can copy again.
+      split_plan = graph || at % 11 != 7;
+      for (int l = 0; l < layers; ++l) busy[l] = !split_plan || (at % 11 == 6 && at % layers == l);
+    }
     const int cut = copies == kBeside && !graph && at % 7 == 6 ? at % layers : -1;
     for (int l = 0; l < layers; ++l) {
       auto r = routes(E, rows, top_k, l % 3 == 2 ? 1.0 : 3.0);  // (a layer in three routes to all alike)
+      if (box && at == 0 && pairs == E) std::iota(r.begin(), r.end(), 0);
       if (at % 5 == 4) r[size_t(at) % r.size()] = at % 2 ? -1 : E + 7;  // what an invalid row's router may leave
-      if (cut < 0 || l <= cut) rig.model.plan(l, r);
+      if (cut < 0 || l <= cut) rig.model.plan(l, r, split_plan ? &split : nullptr, answered, busy && busy[l]);
       if (in_line) rig.model.settle();
       all.insert(all.end(), r.begin(), r.end());
     }
@@ -367,6 +556,10 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
     if (graph) CK(cudaGraphLaunch(exec, st));
     else round(at % 3 == 0, cut);
     bad = rig.differs(at % 8 == 7 || at + 1 == rounds);
+    if (box && bad.empty()) {
+      if (rig.read(split.handed, size_t(rig.experts)) != rig.model.handed) bad = "the CPU's experts";
+      if (rig.read(&split.visit->cache.copied, 1)[0] != rig.model.fills) bad = "the visit's copies";
+    }
     const auto got = rig.read(sums, n_sums);
     const uint32_t ahead = uint32_t(rig.t[0].ahead / 4), words = uint32_t(B / 4);
     for (size_t p = 0; p < all.size() && bad.empty(); ++p) {
@@ -378,6 +571,8 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
     }
   }
   const CacheModel& m = rig.model;
+  const bool expect_cpu = policy.gpu_read_ns ? expect_auto_cpu : share > 0;
+  if (bad.empty() && expect_cpu != (m.taken > 0)) bad = "no expert, or one, for the CPU";
   std::printf("  %-4s %-48s %d rounds: %llu found, %llu copied, %llu left%s%s\n", bad.empty() ? "ok" : "FAIL", what, at,
               (unsigned long long)m.hits, (unsigned long long)m.fills, (unsigned long long)m.mapped,
               bad.empty() ? "" : "; round ", bad.c_str());
@@ -390,6 +585,117 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
   }
   for (cudaEvent_t e : {planned, landed, read, left}) cudaEventDestroy(e);
   for (void* p : std::initializer_list<void*>{ids, ids_late, sums}) cudaFree(p);
+  if (box) {
+    CK(cudaFreeHost(busy));
+    CK(cudaFreeHost(box));
+  }
+}
+
+void split_timing(flyx_cold_split policy) {
+  const auto check = [](bool ok, const char* what) {
+    if (ok) return;
+    std::printf("  FAIL cache split timing: %s\n", what);
+    ++g_fail;
+  };
+  CacheSplitTiming t;
+  const int paired[] = {0, 1, 1, 0, 0, 1, 1, 0};
+  for (int expected : paired) {
+    const int take = t.begin(1, 1, 0, 100);
+    check(take == expected, "paired observations");
+    t.finish(take ? 120 : 200, take, false);
+  }
+  check(t.begin(2, 1, 0, 100) == 0, "independent row counts");
+  t.finish(200, 0, false);
+  check(t.begin(1, 3, 0, 100) == 0, "independent miss counts");
+  t.finish(200, 0, false);
+  check(t.begin(1, 3, 1, 100) == 1, "restart the pair when the priced split changes");
+  t.finish(200, 1, false);
+  check(t.begin(1, 1, 0, 100) == 1, "prefer the faster handoff");
+  t.finish(101, 0, false);
+  check(!t.start && t.samples[0][0].visits == 8 && t.samples[0][0].ns[1] == 20, "ignore an unsent job");
+  CacheSplitTiming refused = t;
+  check(refused.begin(1, 1, 0, 100) == 1, "retry an unsent job");
+  refused.finish(101, 1, true);
+  for (int i = 9; i < 32; ++i) {
+    check(refused.begin(1, 1, 0, 100) == 0, "a refusal cannot win even when copying slows down");
+    refused.finish(2000, 0, false);
+  }
+  check(refused.begin(1, 1, 0, 100) == 1, "recheck the handoff");
+  for (int i = 0; i < 8; ++i) {
+    const int take = t.begin(1, 1, 0, 100);
+    t.finish(take ? 500 : 200, take, false);
+  }
+  check(t.begin(1, 1, 0, 100) == 0, "switch back when the handoff slows down");
+
+  // Replay the same graph: first a GPU fill, then a handoff without an answer, then a repeat
+  // of that expert. No worker reads the mailbox. Retire the timeout between replays.
+  CacheRig rig(1, 2, 2, 64, 0, 2, /*vacant=*/2);
+  HybridMailbox layout{}, *box = nullptr;
+  const size_t bytes = hybrid_mailbox_layout(32, 2, &layout);
+  CK(cudaHostAlloc(&box, bytes, cudaHostAllocMapped));
+  std::memcpy(box, &layout, sizeof(layout));
+  ExpertCacheSplit split{box, rig.put(std::vector<HybridVisit>(1)), rig.put(std::vector<uint8_t>(2)), 0, policy, 1};
+  auto* id = rig.put(std::vector<int>{0});
+  auto* busy = rig.put(std::vector<uint32_t>{0});
+  auto& cache = rig.t[0];
+  cache.cpu_busy = busy;
+  HybridPublish a;
+  a.slots = id;
+  a.rows = a.top_k = 1;
+  a.experts = 2;
+  a.cpu_ok = split.handed;
+  a.q8_a = rig.put(std::vector<int8_t>(32));
+  a.q8_d = rig.put(std::vector<float>{1.f});
+  a.K = a.box_K = 32;
+  a.N = a.box_N = 2;
+  a.dtype = FLYX_DT_GGML_Q8_0;
+  a.payload = rig.host_dev;
+  a.scales = rig.host_dev;
+  a.box = box;
+  a.visit = split.visit;
+  a.ids_out = rig.put(std::vector<int>{0});
+  a.cache_busy = busy;
+  cudaGraph_t g = nullptr;
+  cudaGraphExec_t exec = nullptr;
+  cudaStream_t st = nullptr;
+  CK(cudaStreamCreate(&st));
+  KernelOptions opts;
+  Launch on;
+  on.st = st;
+  on.opt = &opts;
+  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+  expert_cache_plan_split(cache, split, id, 1, on);
+  expert_cache_in(cache, st);
+  hybrid_publish(a, st);
+  hybrid_wait(box, split.visit, 0, st);
+  expert_cache_out(cache, st, 4);
+  expert_cache_settle(cache, st);
+  CK(cudaStreamEndCapture(st, &g));
+  CK(cudaGraphInstantiate(&exec, g, 0));
+  for (int i = 0; i < 3; ++i) {
+    if (i == 1) {
+      const int one = 1;
+      CK(cuda_copy(id, &one, sizeof(one), cudaMemcpyHostToDevice));
+    }
+    CK(cudaGraphLaunch(exec, st));
+    CK(cudaStreamSynchronize(st));
+    HybridVisit v;
+    CK(cuda_copy(&v, split.visit, sizeof(v), cudaMemcpyDeviceToHost));
+    const auto& p = v.timing.samples[0][0];
+    check(!v.timing.start && p.visits == (i ? 2u : 1u) && p.ns[0] && !p.ns[1], "time only completed visits");
+    const auto slots = rig.read(rig.layer_tables[0].expert_slot, 2);
+    check(slots[0] == 0 && slots[1] == (i == 0 ? kExpertCacheHost : i == 1 ? kExpertCacheDeferred : 1),
+          "promote a repeated lone miss");
+    if (i == 1) {
+      check(v.count == 1 && v.late, "unanswered handoff");
+      box->ticket = v.gen | kHybridRefused;
+      CK(cudaMemset(busy, 0, sizeof(*busy)));
+    }
+  }
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(g);
+  cudaStreamDestroy(st);
+  cudaFreeHost(box);
 }
 
 }  // namespace
@@ -397,12 +703,16 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
 void test_expert_cache() {
   std::printf("expert cache\n");
   prepare_expert_cache();
+  vacant_slots();
+  reuse_across_wrap();
   cache_trace("one layer, a round of one row", 1, 128, 40, 0, 4096, 1, 8, 200, kInLine, false);
   cache_trace("... experts on the device alone", 1, 128, 40, 40, 4096, 1, 8, 200, kInLine, true);
   cache_trace("... copied beside its reads", 1, 128, 40, 40, 1 << 18, 1, 8, 60, kBeside, true);
   cache_trace("... no copy under way", 1, 128, 40, 40, 4096, 1, 8, 40, kStalled, false);
   cache_trace("five layers share the slots", 5, 64, 90, 0, 4096, 1, 8, 120, kBeside, false);
   cache_trace("... from a captured graph, half of them alone", 5, 64, 90, 45, 4096, 1, 8, 120, kBeside, true);
+  cache_trace("... direct fills and replacements in one graph", 5, 64, 90, 45, 4096, 4, 8, 12, kBeside, true,
+              /*share=*/-1, {}, false, /*vacant=*/32);
   cache_trace("... every slot's alone, 4 rows", 5, 64, 160, 160, 1040, 4, 8, 60, kBeside, true);
   cache_trace("... experts of 1 MiB", 5, 64, 160, 160, 1 << 20, 2, 8, 24, kBeside, true);
   cache_trace("... no copy under way", 5, 64, 160, 160, 1040, 4, 8, 12, kStalled, true);
@@ -412,6 +722,24 @@ void test_expert_cache() {
               kExpertCacheSlots - 500, 48, 4, 16, 4, kBeside, true);
   cache_trace("fewer slots than a round's experts", 3, 128, 12, 6, 4096, 8, 8, 40, kBeside, false);
   cache_trace("33 experts, one slot", 1, 33, 1, 0, 48, 1, 4, 40, kInLine, false);
+  cache_trace("split with the CPU: a round of one row", 1, 512, 200, 200, 4096, 1, 10, 120, kInLine, false, 500);
+  cache_trace("... from a captured graph, 16 rows", 1, 512, 260, 260, 2064, 16, 10, 60, kBeside, true, 400);
+  cache_trace("... every miss, multiple layers", 3, 128, 42, 21, 1040, 4, 10, 60, kBeside, false, 1000);
+  cache_trace("... fewer slots than a round's experts", 3, 128, 12, 6, 4096, 8, 8, 40, kBeside, false, 300);
+  cache_trace("... no share", 1, 128, 40, 40, 4096, 2, 8, 40, kInLine, false, 0);
+  cache_trace("... 2 per thousand rounds to one", 1, 256, 1, 1, 1024, 16, 16, 1, kInLine, true, 2);
+  flyx_cold_split policy{100, 130, 110, 140, 10, 1, 110, 15, 1, 10};
+  split_timing(policy);
+  cache_trace("auto, all slots hit and four misses", 1, 8, 4, 4, 1024, 2, 4, 1, kInLine, true, 0, policy);
+  cache_trace("fixed share, all slots hit and four misses", 1, 8, 4, 4, 1024, 2, 4, 1, kInLine, true, 500);
+  auto one_row = policy;
+  one_row.cpu_route_ns = 1000;  // The panel rate alone would rule out every handoff.
+  cache_trace("auto, one row", 1, 512, 64, 32, 4096, 1, 10, 60, kBeside, false, 0, one_row, true);
+  cache_trace("auto, captured, shared room", 4, 128, 80, 80, 1024, 16, 8, 60, kBeside, true, 0, policy, true);
+  cache_trace("auto, maximum shared memory", kExpertCacheSlots / 1024, 1024, kExpertCacheSlots / 2,
+              kExpertCacheSlots / 2, 48, 4, 16, 4, kBeside, true, 0, policy, true);
+  policy.shared_gpu_ns = 0;
+  cache_trace("auto, no DDR sample", 1, 512, 64, 0, 4096, 1, 10, 40, kBeside, true, 1000, policy);
 }
 
 }  // namespace flyx::optest

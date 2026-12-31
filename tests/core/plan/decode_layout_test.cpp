@@ -4,6 +4,7 @@
 // rest holds, the host copies a pinned budget spills, the dense layers' paths, and the round's price following them.
 // The whole solve's plans: unified_planner_test.  Pure CPU.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -181,7 +182,9 @@ void price_follows_the_placement() {
   Solve s(0);
   DecodeDraft d = s.with_weights();
   place_host_copies(s.task(), &d);
-  const auto price = [&](const DecodeDraft& at) { return price_layout_round(s.task(), at, s.task().walk(at.walk)); };
+  const auto price = [&](const DecodeDraft& at) {
+    return price_layout_round(s.task(), at, s.task().walk(at.walk)).total_ms;
+  };
   const double held = price(d);
   DecodeDraft read = d;
   read.place(s.x.dense[0], ObjectLocation::host_read, false);
@@ -190,6 +193,34 @@ void price_follows_the_placement() {
   pinned.place(s.x.experts[0][0], ObjectLocation::host_read, false);
   staged.place(s.x.experts[0][0], ObjectLocation::host_read, true);
   check(price(pinned) > held && price(staged) > held, "so does an expert, read in place or staged");
+}
+
+void cache_misses_follow_the_experts() {
+  for (bool drafter : {false, true}) {
+    Solve s(0, [&](Solve& w) {
+      w.speeds.dense_host_read_bytes_per_ms = 0;
+      w.speeds.gather_overhead_ms = 0;
+      if (drafter) {
+        auto& step = w.x.m->steps[1];
+        step.kind = interfaces::StepKind::drafter_round;
+        step.physical_layer = step.visit = -1;
+        // Include an expert from a second layer, with no cache.
+        step.uses.push_back(w.x.m->steps[2].uses[1]);
+      }
+    });
+    DecodeDraft d = s.with_weights();
+    place_host_copies(s.task(), &d);
+    d.caches.emplace(0, 2);
+    d.place(s.x.experts[0][0], ObjectLocation::host_read, false);
+    const auto price = [&] { return price_layout_round(s.task(), d, s.task().walk(d.walk)); };
+    const auto expert = price();
+    check(expert.cached_miss_ms > 0, drafter ? "a drafter reads a cached layer's expert" : "a cached expert misses");
+    d.place(s.x.dense[0], ObjectLocation::host_read, false);
+    if (drafter) d.place(s.x.experts[1][0], ObjectLocation::host_read, false);
+    const auto mixed = price();
+    check(mixed.total_ms > expert.total_ms && std::abs(mixed.cached_miss_ms - expert.cached_miss_ms) < 1e-10,
+          "dense and uncached reads add to the round, never to the cache misses");
+  }
 }
 
 }  // namespace
@@ -202,5 +233,6 @@ int main() {
   pinned_budget_spills_the_coldest();
   dense_layers_take_a_path();
   price_follows_the_placement();
+  cache_misses_follow_the_experts();
   return test::finish("decode_layout_test");
 }

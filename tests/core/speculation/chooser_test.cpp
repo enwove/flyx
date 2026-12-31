@@ -41,6 +41,11 @@ void append(std::vector<int32_t>* to, const std::vector<int32_t>& more, size_t f
   for (size_t i = from; i < more.size() && i - from < n; ++i) to->push_back(more[i]);
 }
 
+nlohmann::json read_event(std::FILE* trace) {
+  char line[4096];
+  return std::fgets(line, sizeof(line), trace) ? nlohmann::json::parse(line) : nlohmann::json::object();
+}
+
 const std::vector<int> kWidths = {0, 1, 3, 7};
 const std::vector<int> kDrafters = {-1, 0, 0, 0};          // plain decoding, then the drafter's rounds
 const std::vector<double> kCost = {5.0, 5.6, 6.3, 8.4};  // ms a round, as measured at load
@@ -214,7 +219,7 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
     bool first = true;
     for (int made = 0; made < w.tokens;) {
       const int n = made, context = int(tokens.size());
-      const RoundChoice r = c.next(tokens, 0);
+      RoundChoice r = c.next(tokens, 0);
       const bool tree = pl.trunks[r.index] > 0;
       int accepted = 0, actual = -1, trunk = -1, trunk_accepted = 0;
       double ms = 0;
@@ -273,7 +278,7 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
           dprob[d] = q[0];
         }
         if (r.adaptive) {
-          const flyx_stop_policy* sp = c.stop_policy_at(r.drafter, context);
+          const flyx_stop_policy* sp = c.stop_policy_at(r, context);
           width = actual = sp->widths[ops::stop_decide_block_ref(dprob, dmargin, *sp)];
           ms = (width == 0 ? kPlainMs + kDraftMs : chain_ms(width)) + kAdaptiveMs;
         } else {
@@ -317,9 +322,265 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
 
 }  // namespace decode_sim
 
+// The first few readings at a long context can make a wider checkpoint look too expensive even at perfect
+// confidence. Only the width the step drafter actually verifies teaches the clock, just as in Generation::round.
+void test_step_prices() {
+  const std::vector<int> widths = {0, 1, 3}, drafters = {-1, 0, 0}, narrower = {-1, 0, 1}, lookup;
+  const std::vector<double> load = {10., 12., 16.};
+  const std::vector<std::vector<int>> checkpoints = {{1, 3}};
+  constexpr int prompt = 260000, rounds = 200;
+  enum class Trial { faster, next_reply, expensive, weak, untimed };
+  for (Trial trial : {Trial::faster, Trial::next_reply, Trial::expensive, Trial::weak, Trial::untimed}) {
+    RoundCosts clock;
+    clock.reset(load, 64, &narrower);
+    // A previous cold reply timed both plans here. A fresh chooser sees those readings through the shared clock.
+    clock.observe(1, prompt, 16.);
+    clock.observe(2, prompt, 32.);
+    RoundChooser c;
+    c.configure(&widths, &drafters, &load, &lookup, nullptr, nullptr, &checkpoints, nullptr, &clock);
+    c.begin(false, false, true);
+    std::vector<int32_t> tokens(prompt, 7);
+    int wide = 0, tail = 0, made = 0;
+    double elapsed = 0;
+    const bool faster = trial == Trial::faster || trial == Trial::next_reply;
+    bool traced_retry = false;
+    for (int i = -24; i < rounds; ++i) {
+      if (i == 0 && trial == Trial::next_reply) {
+        c.begin(false, false, true);
+        tokens.resize(prompt);
+      }
+      const int context = int(tokens.size());
+      RoundChoice r = c.next(tokens, 0);
+      const bool weak = i >= 0 && trial == Trial::weak;
+      const float p = weak ? 0.01f : 0.99f;
+      const float prob[] = {p, p, p}, margin[3] = {};
+      size_t ran = r.index;
+      if (r.adaptive) {
+        const auto& policy = *c.stop_policy_at(r, context);
+        const double probs[] = {p, p, p}, margins[3] = {};
+        double survival = 0;
+        const int more = ops::stop_decide_step_ref(probs, margins, policy, 0, 1, false, &survival);
+        ran = size_t(1 + more);  // the fixed plan corresponding to this checkpoint
+      }
+      const int width = widths[ran], accepted = weak ? 0 : width;
+      const double ms = width == 0 ? load[0] : width == 1 ? (i < 0 ? 16. : 8.) : (i >= 0 && faster ? 10.5 : 32.);
+      const bool timed = context != prompt && (i < 0 || trial != Trial::untimed);
+      if (timed) clock.observe(ran, context, ms);
+      tokens.insert(tokens.end(), size_t(accepted + 1), 7);
+      // A retry is offered at launch, after the choice was traced. Read one real launch's result.
+      std::FILE* trace = trial == Trial::faster && r.retry_width && !traced_retry ? std::tmpfile() : nullptr;
+      if (trace) c.trace_to(trace);
+      c.result(r, true, accepted, tokens, 0, true, 0, r.adaptive ? width : -1, prob, margin, timed ? ms : 0., timed);
+      if (trace) {
+        c.trace_to(nullptr);
+        std::rewind(trace);
+        const auto event = read_event(trace);
+        std::fclose(trace);
+        traced_retry = true;
+        check(event.value("retry_width", 0) == r.retry_width && event.value("actual_width", -1) == width,
+              "step pricing: trace both the retry offered and the width verified");
+      }
+      if (i < 0) continue;
+      wide += width == 3;
+      tail += i >= rounds * 3 / 4 && r.adaptive && width == 3;
+      made += accepted + 1;
+      elapsed += ms;
+    }
+    if (trial == Trial::faster) check(traced_retry, "step pricing: traced a retry");
+    if (faster) {
+      check(tail > rounds / 8, std::string("step pricing: recover the faster checkpoint ") +
+                                   (trial == Trial::next_reply ? "in a new reply" : "within the reply") +
+                                   " (" + std::to_string(tail) + " of the last 50 rounds)");
+    } else if (trial == Trial::expensive) {
+      // The narrow checkpoint makes two tokens in 8 ms. Charge only the excess over the same number of tokens.
+      check(elapsed <= 1.10 * made * 4., "step pricing: costly probes add at most 10% (" +
+                                             std::to_string(elapsed) + " ms for " + std::to_string(made) + " tokens)");
+    } else {
+      check(wide <= 1, std::string("step pricing: no repeated wide probes ") +
+                           (trial == Trial::weak ? "on weak drafts" : "without timings") +
+                           " (" + std::to_string(wide) + " wide rounds)");
+    }
+  }
+}
+
+// A repeated suffix alone says nothing about the reply. Once enough of the reply actually continues it,
+// measure a neighbouring width even when the load price slightly favours the shorter one.
+void test_lookup_prices() {
+  const std::vector<int> widths = {0, 3}, drafters = {-1, 0}, lookup = {3, 7}, narrower = {-1, 0};
+  const std::vector<double> costs = {8., 10.};
+  const auto source = range(1000, 512);
+  enum class Trial { cheap, expensive, untimed, fixed, shared, offload, stale, losing };
+  for (Trial trial : {Trial::cheap, Trial::expensive, Trial::untimed, Trial::fixed, Trial::shared, Trial::offload,
+                      Trial::stale, Trial::losing}) {
+    const std::vector<double> prices = {4., trial == Trial::offload ? 80. : trial == Trial::losing ? 14. : 7.85};
+    RoundCosts clock;
+    clock.reset(prices, 0, &narrower);
+    if (trial == Trial::stale) clock.observe(1, int(source.size()), 9.);
+    if (trial == Trial::losing) clock.observe(1, int(source.size()), prices[1]);
+    RoundChooser c;
+    c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, nullptr, nullptr,
+                trial == Trial::fixed ? nullptr : &clock);
+    c.begin(true);
+    c.batched(trial == Trial::shared);
+    auto seq = source;
+    append(&seq, source, 0, 64);
+    auto step = [&]() {
+      const RoundChoice r = c.next(seq, 0);
+      if (!r.lookup) return -1;
+      const bool timed = trial != Trial::fixed && trial != Trial::shared && !(trial == Trial::untimed && r.width == 7);
+      const double ms = r.width == 3 || trial == Trial::cheap ? 4. : 24.;
+      if (timed) clock.observe(r.index, int(seq.size()), ms);
+      append(&seq, source, seq.size() - source.size(), size_t(r.width + 1));
+      c.result(r, true, r.width, seq, 0, true, 0, -1, nullptr, nullptr, timed ? ms : 0., timed);
+      return r.width;
+    };
+    bool narrow = true;
+    for (int i = 0; i < 6; ++i) narrow &= step() == 3;
+    check(narrow, "lookup pricing: verify the reply before probing a wider round");
+    const bool probe = trial == Trial::cheap || trial == Trial::expensive || trial == Trial::untimed ||
+                       trial == Trial::stale;
+    check(step() == (probe ? 7 : 3), "lookup pricing: try a stale or unseen width only at an affordable solo price");
+    check(step() == (trial == Trial::cheap ? 7 : 3), "lookup pricing: keep a saving, no repeated costly or untimed probe");
+  }
+
+  // No lookup round pays at the load prices. A model drafter's rounds can still verify a copy by the shadow.
+  const std::vector<int> one = {3};
+  const std::vector<double> dear = {18.};
+  RoundCosts clock;
+  clock.reset(dear, 0);
+  SharedTokens seen;
+  seen.resize(widths.size());
+  seen.lookup_add(0, 0, 1., 16, 16 * 0.4);  // no cold-start probe
+  RoundChooser c;
+  c.configure(&widths, &drafters, &costs, &one, nullptr, &dear, nullptr, &seen, nullptr, &clock);
+  c.begin(true);
+  auto seq = source;
+  append(&seq, source, 0, 64);
+  // The shadow holds three proposals per round. Its fourth emitted token is unseen.
+  for (int i = 0; i < 6; ++i) {
+    const RoundChoice r = c.next(seq, 0);
+    check(!r.lookup && r.width == 3, "lookup pricing: a short shadow leaves the drafter in charge");
+    append(&seq, source, seq.size() - source.size(), 4);
+    c.result(r, true, 3, seq, 0, true);
+  }
+  std::vector<RoundCandidate> offered;
+  c.candidates(seq, 0, &offered);
+  check(offered.front().choice.lookup, "lookup pricing: a long verified shadow earns a measurement");
+  c.cut(seq.size());
+  check(!c.next(seq, 0).lookup, "lookup pricing: a rollback clears the verified run");
+
+  // A previous reply timed the best lookup. If the clock gives no reading on its retry,
+  // the next wider lookup cannot earn a measurement either.
+  const std::vector<double> old = {16.5, 34.};
+  RoundCosts previous;
+  previous.reset(old, 0);
+  previous.observe(0, int(source.size()), old.front());
+  RoundChooser retry;
+  retry.configure(&widths, &drafters, &costs, &lookup, nullptr, &old, nullptr, &seen, nullptr, &previous);
+  retry.begin(true);
+  seq = source;
+  append(&seq, source, 0, 64);
+  bool retried = false;
+  for (int i = 0; i < 24; ++i) {
+    const RoundChoice r = retry.next(seq, 0);
+    append(&seq, source, seq.size() - source.size(), size_t(r.width + 1));
+    retry.result(r, true, r.width, seq, 0, true, 0, -1, nullptr, nullptr, 0., false);
+    if (r.lookup) {
+      retried = r.width == 3 && i >= 4;
+      break;
+    }
+  }
+  check(retried && !retry.next(seq, 0).lookup, "lookup pricing: a stale width gets one try without a clock");
+}
+
+// A model drafter confirms eight tokens against the shadow. The best lookup (15) loses at its old
+// price, but a full copy could pay. Wait for any round ahead, then measure it just once.
+void test_shadow_copy() {
+  const std::vector<int> widths = {0, 3}, drafters = {-1, 0}, lookup = {3, 7, 15}, narrower = {-1, 0, 1};
+  const std::vector<double> costs = {8., 10.};
+  const auto source = range(1000, 512);
+  enum class Trial { queued, warm, layout, untimed, dear, risky, shared, fixed, cut, miss };
+  for (Trial trial : {Trial::queued, Trial::warm, Trial::layout, Trial::untimed, Trial::dear, Trial::risky,
+                      Trial::shared, Trial::fixed, Trial::cut, Trial::miss}) {
+    const bool warm = trial == Trial::warm || trial == Trial::layout;
+    const std::vector<double> prices = {30., 42., trial == Trial::dear ? 56. : 46.};
+    RoundCosts clock;
+    clock.reset(prices, 0, &narrower);
+    clock.observe(2, int(source.size()), prices[2]);
+    SharedTokens seen;
+    seen.resize(widths.size());
+    seen.lookup_add(0, 0, 1., 16, 16 * (trial == Trial::risky ? 0.7 : 0.4));  // no cold-start probe
+    RoundChooser c;
+    c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, &seen, nullptr,
+                trial == Trial::fixed ? nullptr : &clock);
+    c.begin(true);
+    c.batched(trial == Trial::shared);
+    auto seq = source;
+    append(&seq, source, 0, 8);
+    for (int i = 0; i < 2; ++i) {
+      const RoundChoice r = c.next(seq, 0);
+      check(!r.lookup && r.width == 3, "shadow: a prompt match and a partial continuation do not buy a probe");
+      const bool queued = i == 1 && trial == Trial::queued;
+      const RoundChoice ahead = queued ? c.next(seq, 1) : RoundChoice{};
+      append(&seq, source, seq.size() - source.size(), 4);
+      if (i == 1 && trial == Trial::miss) seq.back() = 0;
+      c.result(r, true, 3, seq, queued ? 1 : 0, true);
+      if (queued) {
+        check(c.in_flight_limit() == 1, "shadow: drain the round ahead before launching the measurement");
+        append(&seq, source, seq.size() - source.size(), size_t(ahead.width + 1));
+        c.result(ahead, true, ahead.width, seq, 0, true);
+      }
+    }
+    if (trial == Trial::cut) c.cut(seq.size());
+    const RoundChoice r = c.next(seq, 0);
+    if (trial != Trial::queued && !warm && trial != Trial::untimed) {
+      check(!r.lookup, "shadow: require an unbroken match, solo timing, an affordable full price and limited loss");
+      continue;
+    }
+    check(r.lookup && r.width == 15, "shadow: measure the best losing lookup on the verified continuation");
+    const bool timed = trial != Trial::untimed;
+    const double ms = trial == Trial::layout ? 1. : warm ? prices[2] / 2 : timed ? prices[2] : 0.;
+    if (timed) clock.observe(r.index, int(seq.size()), ms);
+    append(&seq, source, seq.size() - source.size(), 16);
+    c.result(r, true, 15, seq, 0, true, 0, -1, nullptr, nullptr, ms, timed);
+    if (warm) {
+      std::vector<RoundCandidate> choices;
+      c.candidates(seq, 0, &choices);
+      const auto priced_at = [&](double cost) {
+        return std::any_of(choices.begin(), choices.end(), [&](const RoundCandidate& x) {
+          return x.choice.lookup && x.choice.index == r.index && x.solo_ms == cost;
+        });
+      };
+      const double engine = clock.cost(r.index, int(seq.size()));
+      const double local = trial == Trial::layout ? engine / RoundCosts::kClip : ms;
+      check(priced_at(local) && local < engine, "shadow: use the bounded cost of the last full lookup");
+      if (trial == Trial::layout) {
+        clock.layout_changed();
+        c.layout_changed();
+        choices.clear();
+        c.candidates(seq, 0, &choices);
+        check(!priced_at(local), "shadow: a layout change clears the previous copy's price");
+        continue;
+      }
+      const RoundChoice next = c.next(seq, 0);
+      check(next.lookup && next.width == 15, "shadow: repeat the full copy at its measured price");
+      append(&seq, source, seq.size() - source.size(), 16);
+      c.result(next, true, 15, seq, 0, true);
+      choices.clear();
+      c.candidates(seq, 0, &choices);
+      check(priced_at(clock.cost(r.index, int(seq.size()))), "shadow: an untimed round restores the engine price");
+    } else {
+      check(!c.next(seq, 0).lookup, "shadow: a losing or untimed early measurement gets no second probe");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
+  test_step_prices();
+  test_lookup_prices();
+  test_shadow_copy();
   const std::vector<int32_t> passage = range(100, 20), filler = range(200, 10);
 
   // The lookup drafter's cursor: a reply copying its source keeps drafting from there; past an edit, kLocalN tokens
@@ -503,17 +764,15 @@ int main() {
       c.result(drafted, true, 2, text, 0, true, 0, -1, nullptr, nullptr, 6.75);
       check(c.next(text, 0).index == 0, "traced cycle continues in order");
       std::rewind(trace);
-      auto read_event = [&]() {
-        char line[4096];
-        return std::fgets(line, sizeof(line), trace) ? nlohmann::json::parse(line) : nlohmann::json{};
-      };
-      const auto first = read_event(), second = read_event(), read_plain = read_event(), read_draft = read_event();
+      const auto first = read_event(trace), second = read_event(trace);
+      const auto read_plain = read_event(trace), read_draft = read_event(trace);
       check(first["event"] == "spec_choice" && first["context"] == 25 && first["round"] == 0 &&
                 first["plans"][2]["cost_ms"] == kCost[2] && first["plans"][2]["load_ms"] == kCost[2] &&
                 first["plans"][2]["tokens"].get<double>() > 1.0 &&
                 second["round"] == 2 && second["width"] == 3 && second["in_flight"] == 1 &&
                 read_plain["event"] == "spec_result" && read_plain["ms"] == 5.25 && read_plain["accepted"] == 0 &&
-                read_draft["round"] == 2 && read_draft["accepted"] == 2 && read_draft["ms"] == 6.75,
+                read_draft["round"] == 2 && read_draft["accepted"] == 2 && read_draft["ms"] == 6.75 &&
+                !read_draft.contains("retry_width"),
             "trace preserves exact pricing, decision, pipeline depth, acceptance and timing");
       std::fclose(trace);
     }
@@ -2022,8 +2281,8 @@ int main() {
     ConfidenceStopper ref_own, ref_three;
     ref_own.configure({1, 3}, {10.05, 10.1}, 10.0);
     ref_three.configure({1, 3}, {10.05, 10.1}, 10.0);
-    ref_own.observe(7, 7, nullptr, nullptr, 10.2);
-    ref_three.observe(7, 7, nullptr, nullptr, 10.1);
+    ref_own.observe(7, 7, nullptr, 10.2);
+    ref_three.observe(7, 7, nullptr, 10.1);
     const RoundChoice seven{false, 3, 7, 0, false};
     rc.commit(seven, 0);
     rc.result(seven, true, 7, std::vector<int32_t>(8, 1), 0, true);
@@ -2060,21 +2319,19 @@ int main() {
     ConfidenceStopper small_m;
     small_m.configure({1, 3, 5, 7}, {17.5, 20.7, 23.8, 26.8}, 15.6);
     const float lo_p[FLYX_MAX_ROWS] = {0.55f, 0.55f, 0.55f};
-    const float lo_m[FLYX_MAX_ROWS] = {0.2f, 0.2f, 0.2f};
     const float hi_p[FLYX_MAX_ROWS] = {0.92f, 0.92f, 0.92f};
-    const float hi_m[FLYX_MAX_ROWS] = {1.5f, 1.5f, 1.5f};
     const float wl_init = small_m.policy().w_logit_p;
     for (int i = 0; i < 30; ++i) {
-      small_m.observe(3, 3, hi_p, hi_m);
-      small_m.observe(3, 0, lo_p, lo_m);
+      small_m.observe(3, 3, hi_p);
+      small_m.observe(3, 0, lo_p);
     }
     check(small_m.policy().w_logit_p > wl_init, "2x2 Newton Platt adapts w_logit_p up for flat-logit model families");
 
     ConfidenceStopper noisy;
     noisy.configure({1, 3, 5, 7}, {17.5, 20.7, 23.8, 26.8}, 15.6);
     for (int i = 0; i < 60; ++i) {
-      noisy.observe(3, 0, hi_p, hi_m);  // high confidence rejected, low confidence accepted -> zero signal
-      noisy.observe(3, 3, lo_p, lo_m);
+      noisy.observe(3, 0, hi_p);  // high confidence rejected, low confidence accepted -> zero signal
+      noisy.observe(3, 3, lo_p);
     }
     check(noisy.policy().w_logit_p < wl_init && noisy.policy().w_logit_p >= 0.f,
           "uncalibrated drafter decays w_logit_p cleanly toward zero");
@@ -2264,7 +2521,9 @@ int main() {
       engine.observe(0, 64, 8.0);
       engine.observe(2, 64, 20.0);
     }
-    const flyx_stop_policy* live = rc.stop_policy_at(0, 64);
+    RoundChoice launch;
+    launch.drafter = 0;
+    const flyx_stop_policy* live = rc.stop_policy_at(launch, 64);
     check(live && std::fabs(live->costs[1] - float(engine.cost(2, 64))) < 1e-3f &&
               std::fabs(live->costs[2] - float(engine.cost(3, 64))) < 1e-3f,
           "stop_policy_at: the checkpoints at the engine's learned costs (" + std::to_string(live->costs[1]) + " ms " +
@@ -2328,7 +2587,9 @@ int main() {
               sp->costs[0] > 7.24f && sp->costs[0] < sp->costs[1],
           "checkpoint 0 priced with the drafted block, above plain decoding and below one draft (" +
               std::to_string(sp ? sp->costs[0] : 0.f) + ")");
-    const flyx_stop_policy* at = rc.stop_policy_at(0, 32768);
+    RoundChoice launch;
+    launch.drafter = 0;
+    const flyx_stop_policy* at = rc.stop_policy_at(launch, 32768);
     check(at && std::fabs(at->costs[0] - want) < 1e-3, "stop_policy_at: checkpoint 0 priced the same way");
 
     std::vector<int32_t> text = range(1, 32768);

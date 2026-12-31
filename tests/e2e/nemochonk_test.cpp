@@ -37,14 +37,18 @@
 //                  and in rounds, give the resident ones' tokens, the logits of each pass's last row and of the rounds,
 //                  and the MTP rounds bit for bit, each pass placed as its rules ask; with an expert an object and a
 //                  few of a layer's in rounds, the decode expert cache's rounds too, and the same with the cache off;
+//   test_prompt_mxfp8  CUDA, the nano's MXFP4 set with its prompt passes' experts on MXFP8 inputs (moe_pass_mxfp8=1):
+//                  its passes give other bits than 8-bit inputs do where the GPU has the kernels (sm_120), and the
+//                  same bits elsewhere and with moe_mmq=0; the MTP's tokens plain decoding's, greedy and sampled;
+//                  fusion=0 and paged groups the bits of the resident fused passes and of the rounds after them;
 //   test_vision    the image case, the flavour's mmproj beside each file set: the tower's rows transformers'; the
 //                  tokens of a prompt that holds the image, in one pass and in passes of 16 that part inside it, the
 //                  golden's, plain and with the MTP (on cpu_ref its rounds from the golden's own rows the set's
 //                  engine copy's), and the MTP's sampled ones plain decoding's; a prompt that spells [IMG] with no
 //                  image takes none of its rows; a chat's images, a user turn's beside text that spells [IMG] and
 //                  those of parallel calls' results in any order, each where its own message is written;
-//   test_refusals  --lora and --drafter dflash2 through Engine, and on CUDA the expert paths that hand experts to
-//                  the CPU; binary16 K/V by default.
+//   test_refusals  --lora and --drafter dflash2 through Engine; binary16 K/V by default.
+//   test_hybrid_options  CUDA, forced hybrid execution on latent experts, accepted for MXFP4 and refused for F32.
 // The file-level refusals are nemochonk_open's (tests/models/nemochonk_open_test.cpp).
 //
 //   nemochonk_e2e_test <nemochonk assets dir> [cpu_ref [nano|flash [F32|BF16|MXFP4]] | cuda [unfused|offload]]
@@ -71,6 +75,7 @@
 #include "core/exec/plans.h"
 #include "core/exec/request.h"
 #include "core/exec/unified_session_capacity.h"
+#include "core/interfaces/options.h"
 #include "core/os/os.h"
 #include "core/plan/unified_planner.h"
 #include "core/session/session.h"
@@ -79,6 +84,7 @@
 #include "tests/common/check.h"
 #include "tests/common/decode_home.h"
 #include "tests/common/placement_plan.h"
+#include "tests/common/stderr_capture.h"
 #include "tests/common/unified_pass.h"
 #include "tests/e2e/e2e_common.h"
 #include "tests/common/mistral_template.h"
@@ -1147,6 +1153,7 @@ struct Residency {
   Json rules = Json::array();
   int group = 8;
   bool few = false;
+  bool per_group = false;  // the passes run a bank at a time without the experts' group table
 };
 
 // A prompt and its passes: `rows` each, run whole, or layer by layer in sub-batches of `sub_rows`.
@@ -1353,6 +1360,8 @@ std::string placement_refusal(const Json& rules, const plan::UnifiedPlan& p, boo
 // of bf16, which rounds read through the layer's group tables) take the decode expert cache: its rounds copy the cold
 // experts they route to over resident ones, and give the same bits, and so do the same placements with the cache off
 // (expert_cache=0), whose rounds copy none.
+// On the MXFP4 experts the CPU also computes part of the cache's misses (expert_path=hybrid), in time or late,
+// as checked in the backend's verbose report. The F32 sets refuse this option (test_hybrid_options).
 void test_offload(const FileSet& set) {
   const Json host = {{"kind", "expert_group"}, {"keep", "host_read"}};
   const Json streamed = {{"kind", "expert_group"}, {"keep", "streamed"}};
@@ -1362,6 +1371,7 @@ void test_offload(const FileSet& set) {
   const Json head = {{"kind", "head_weights"}, {"keep", "streamed"}};
   const Residency placements[] = {
       {"resident", ""},
+      {"resident, moe_tables=0", "moe_tables=0", Json::array(), 8, false, true},
       {"resident, the dense and head weights streamed", "", Json::array({dense, head})},
       {"mapped", "expert_path=mapped", Json::array({host})},
       {"mapped but for a group a layer, the dense weights streamed", "expert_path=mapped",
@@ -1369,11 +1379,17 @@ void test_offload(const FileSet& set) {
       {"paged", "", Json::array({streamed})},
       {"paged but for a group a layer", "", Json::array({streamed, one})},
       {"paged, fusion=0", "fusion=0", Json::array({streamed})},
+      {"paged, moe_tables=0", "moe_tables=0", Json::array({streamed}), 8, false, true},
+      {"paged, a layer's last group smaller (no group table)", "", Json::array({streamed}), 5, false, true},
       {"paged from pageable memory", "pinned_host_mb=0", Json::array({pageable})},
       {"mapped, an expert an object, a few in rounds (the decode expert cache)", "expert_path=mapped",
        Json::array({host}), 1, true},
       {"mapped, an expert an object, a few in rounds, the cache off", "expert_path=mapped,expert_cache=0",
        Json::array({host}), 1, true},
+      {"hybrid, an expert an object, a few in rounds, the CPU computing part of the misses", "expert_path=hybrid",
+       Json::array({host}), 1, true},
+      {"hybrid, an expert an object, a few in rounds, the CPU computing misses, its answers late",
+       "expert_path=hybrid,expert_cache_cpu_share=1000,expert_hybrid_wait_us=0", Json::array({host}), 1, true},
   };
   const int few = set.flavour == "nano" ? 6 : 8;  // of 16 and 24 experts, 4 and 6 of them a token's
   const auto start = ints(long_case(set).at("prompt"));
@@ -1385,11 +1401,23 @@ void test_offload(const FileSet& set) {
   for (const Passes& passes : {Passes{64, 32}, Passes{320, 320, 160}}) {
     std::vector<int32_t> prompt;
     for (size_t i = 0; i < size_t(passes.prompt); ++i) prompt.push_back(start[i % start.size()]);
-    Placed want;
+    Placed resident, bank_resident;
     std::vector<int32_t> greedy, sampled;
     for (const Residency& r : placements) {
+      // The F32 sets store the experts in bf16. A bank keeps its inputs in float32, while
+      // a pass through the table rounds them to bf16 (moe_bf16_pass). Match arithmetic
+      // across placements. MXFP4 always has the same reference, with or without a table.
+      const bool bank_inputs = r.per_group && set.name == "F32";
+      if (r.rules.empty() && r.per_group && !bank_inputs) continue;
+      Placed& want = bank_inputs ? bank_resident : resident;
       const std::string what = set.label() + ", " + (passes.sub_rows ? "layer by layer, " : "") + "experts " + r.name;
       const bool from_pageable = r.options.find("pinned_host_mb") != std::string::npos;
+      const bool split = interfaces::backend_opt_get(r.options, "expert_path") == "hybrid";
+      if (split && set.name == "F32") continue;
+      std::unique_ptr<flyx::test::StderrCapture> log;
+      if (split)
+        log = std::make_unique<flyx::test::StderrCapture>(std::filesystem::temp_directory_path() /
+                                                          "nemochonk_test_split.log");
       try {
         test::PlacementPlan plan(passes.rows, r.rules, r.group, passes.sub_rows);
         EngineOptions o = options(set, "cuda", true, Mode::kGivenMtp);
@@ -1398,17 +1426,21 @@ void test_offload(const FileSet& set) {
         o.max_ctx = 512;
         o.resource_plan_file = plan.path();
         if (r.few) o.decode_experts = few;
+        if (split) o.verbose = 1;
         auto e = load(set, o);
         check(mtp_round(e.get()) != nullptr, what + ": the MTP's rounds");
         const auto g = fresh(e.get(), prompt, 24).tokens, p = fresh(e.get(), prompt, 24, sampling).tokens;
-        if (r.rules.empty()) {
-          want = placed(e.get(), prompt, passes, kRoomy, what);
+        if (r.rules.empty() && !r.per_group) {
           greedy = g;
           sampled = p;
+        } else {
+          check(g == greedy && p == sampled, what + ": the resident experts' greedy and sampled tokens");
+        }
+        if (r.rules.empty()) {
+          want = placed(e.get(), prompt, passes, kRoomy, what);
           check(want.cold_in_passes == 0 && want.cold_in_rounds == 0, what + ": every expert on the device");
           continue;
         }
-        check(g == greedy && p == sampled, what + ": the resident experts' greedy and sampled tokens");
         const bool experts_off = cold_layers_asked(r.rules);
         std::string homes;
         for (const uint64_t from : {kRoomy, want.held / 2, kGranule}) {
@@ -1464,9 +1496,20 @@ void test_offload(const FileSet& set) {
                       what.c_str(), named, static_cast<unsigned long long>(cache.hits),
                       static_cast<unsigned long long>(cache.fills));
           check((named > 0) == on, what + ": " + std::to_string(named) + " layers take the cache");
-          check(named > 0 ? cache.fills > 0 : cache.hits + cache.fills == 0,
-                what + (named > 0 ? ": its rounds copied cold experts into the cache's slots"
+          const bool all_misses = r.options.find("expert_cache_cpu_share=1000") != std::string::npos;
+          const bool served = cache.fills > 0 || (all_misses && cache.mapped > 0);
+          check(named > 0 ? served : cache.hits + cache.fills == 0,
+                what + (named > 0 ? ": its rounds served cache misses"
                                   : ": no round found or copied an expert in a cache"));
+        }
+        if (split) {
+          e.reset();
+          const std::string said = log->finish();
+          const long cpu = flyx::test::reported_before(said, " experts taken by the CPU");
+          const long missed = flyx::test::reported_before(said, " of them late or refused");
+          check(cpu > 0 && (r.options.find("wait_us=0") == std::string::npos || missed > 0),
+                what + ": the CPU took " + std::to_string(cpu) + " missing experts, " + std::to_string(missed) +
+                    " late or refused");
         }
       } catch (const std::exception& err) {
         check(false, what + ": " + err.what());
@@ -1475,6 +1518,55 @@ void test_offload(const FileSet& set) {
   }
   check(pageable_cold > 0, set.label() + ": experts in pageable memory off the device in rounds (" +
                                std::to_string(pageable_cold) + " layouts)");
+}
+
+// The prompt passes' experts on MXFP8 inputs (moe_pass_mxfp8=1), the rounds' on 8-bit ones: taken where the GPU has the
+// kernels, and speculation, fusion and residency change no bit.
+void test_prompt_mxfp8(const FileSet& set) {
+  const std::string who = set.label() + " moe_pass_mxfp8";
+  const Passes passes{64, 32};
+  const auto start = ints(long_case(set).at("prompt"));
+  std::vector<int32_t> prompt;
+  for (size_t i = 0; i < size_t(passes.prompt); ++i) prompt.push_back(start[i % start.size()]);
+  auto run_of = [&](const std::string& backend_options, const Json& rules) {
+    test::PlacementPlan plan(passes.rows, rules, 8, passes.sub_rows);
+    EngineOptions o = options(set, "cuda", true, Mode::kGivenMtp);
+    o.backend_options = backend_options;
+    o.prefill_chunk = passes.rows;
+    o.max_ctx = 512;
+    o.resource_plan_file = plan.path();
+    auto e = load(set, o);
+    return placed(e.get(), prompt, passes, kRoomy, who + " (" + backend_options + ")");
+  };
+  auto same = [](const Placed& a, const Placed& b) {
+    bool rounds = a.drafted.size() == b.drafted.size();
+    for (size_t i = 0; rounds && i < a.drafted.size(); ++i) rounds = same_round(a.drafted[i], b.drafted[i]);
+    return rounds && a.tokens == b.tokens && a.logits.size() == b.logits.size() &&
+           std::memcmp(a.logits.data(), b.logits.data(), a.logits.size() * sizeof(float)) == 0;
+  };
+  const Json none = Json::array(), streamed = {{"kind", "expert_group"}, {"keep", "streamed"}};
+  flyx_device_info device{};
+  require(load(set, options(set, "cuda", true, Mode::kPlain))->api()->probe(&device) == 0, who + ": the device");
+  const bool kernels = device.fp4_inputs != 0;  // sm_120's block-scaled tensor cores, in a build with their kernels
+  const Placed q8 = run_of("", none), mxfp8 = run_of("moe_pass_mxfp8=1", none);
+  check(same(q8, mxfp8) != kernels, who + (kernels ? ": other bits than 8-bit inputs give, on a GPU with the kernels"
+                                                   : ": the 8-bit inputs' bits, on a GPU without the kernels"));
+  check(same(run_of("moe_mmq=0", none), run_of("moe_mmq=0,moe_pass_mxfp8=1", none)),
+        who + ": with moe_mmq=0 the bits of moe_mmq=0 alone");
+  check(same(mxfp8, run_of("moe_pass_mxfp8=1,fusion=0", none)), who + ": fusion=0 gives the fused bits");
+  check(same(mxfp8, run_of("moe_pass_mxfp8=1", Json::array({streamed}))), who + ": paged experts give the resident ones' bits");
+
+  SamplingParams sampling;
+  sampling.temperature = 0.8f;
+  sampling.top_p = 0.95f;
+  sampling.seed = 11;
+  auto tokens = [&](Mode mode) {
+    EngineOptions o = options(set, "cuda", true, mode);
+    o.backend_options += std::string(o.backend_options.empty() ? "" : ",") + "moe_pass_mxfp8=1";
+    auto e = load(set, o);
+    return std::pair(fresh(e.get(), prompt, 24).tokens, fresh(e.get(), prompt, 24, sampling).tokens);
+  };
+  check(tokens(Mode::kMtp) == tokens(Mode::kPlain), who + ": the MTP's tokens are plain decoding's, greedy and sampled");
 }
 
 // Gate 4 for a layer-major pass beside the MTP: a prompt of 320 rows in one pass layer by layer, its sub-passes of 160
@@ -1802,13 +1894,21 @@ void test_refusals(const FileSet& set, const std::string& backend, bool fused) {
     o.drafter = "dflash2";
     refused(o, "the model file has no DFlash2 drafter", "--drafter dflash2");
   }
-  // The expert paths that hand experts to the CPU, which has none for NemoChonk's: each refused, naming the one that
-  // runs them.
-  for (const char* given : {"expert_path=hybrid", "expert_hybrid=1"}) {
-    if (backend != "cuda") break;
-    EngineOptions o = options(set, backend, fused, Mode::kPlain);
-    o.backend_options += std::string(o.backend_options.empty() ? "" : ",") + given;
-    refused(o, std::string("Use expert_path=mapped instead of ") + given + ".", given);
+}
+
+void test_hybrid_options(const FileSet& s, bool fused) {
+  if (s.flavour != "nano" || s.name == "BF16") return;
+  EngineOptions o = options(s, "cuda", fused, Mode::kPlain);
+  if (!o.backend_options.empty()) o.backend_options += ",";
+  o.backend_options += "expert_path=hybrid";
+  if (s.name == "F32") {
+    Engine e;
+    std::string err;
+    const bool loaded = e.load(s.model, o, &err);
+    check(!loaded && err.find("Use expert_path=mapped instead of expert_path=hybrid.") != std::string::npos,
+          s.label() + ", expert_path=hybrid: refused, naming expert_path=mapped (" + err + ")");
+  } else {
+    check(load(s, o) != nullptr, s.label() + ", expert_path=hybrid: loads");
   }
 }
 
@@ -1843,12 +1943,14 @@ int main(int argc, char** argv) {
     for (const FileSet& set : sets) {
       test_logits(set, backend, fused);
       if (backend == "cuda") {
+        test_hybrid_options(set, fused);
         test_passes(set, fused);
         test_alone(set, fused);
       }
       test_decode(set, backend, fused);
       test_state(set, backend, fused);
       if (backend == "cuda" && fused) test_fusion(set);
+      if (backend == "cuda" && fused && set.flavour == "nano" && set.name == "MXFP4") test_prompt_mxfp8(set);
     }
     test_vision(sets, backend, fused);
     if (refusals) test_refusals(sets.front(), backend, fused);

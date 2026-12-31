@@ -294,6 +294,20 @@ void test_memory_bound_step_mixed_host_and_device() {
   const auto& cr = p.sp.hbm_credits;
   CHECK(cr.size() == 4 && cr[0].credit_bytes == double(MiB(8)) && cr[1].credit_bytes == double(MiB(32)) &&
         cr[2].credit_bytes == double(MiB(24)) && cr[3].credit_bytes == 0.0 && cr[3].mapped_bytes == MiB(4));
+  // A short out-of-order tail and a disorder starting at the first use must both preserve the credit order.
+  for (int i : {2, 0}) {
+    Case shuffled = c;
+    auto work = w;
+    std::swap(shuffled.m.steps[0].uses[i], shuffled.m.steps[0].uses[i + 1]);
+    std::swap(work.use_read_bytes[i], work.use_read_bytes[i + 1]);
+    const Priced q = price(shuffled, hs, fixed_work({work}));
+    CHECK(same_timing(p.t, q.t) && q.sp.hbm_credits.size() == cr.size());
+    for (size_t j = 0; j < cr.size(); ++j) {
+      const auto& other = q.sp.hbm_credits.at(j);
+      CHECK(other.object == cr[j].object && other.mapped_bytes == cr[j].mapped_bytes &&
+            same_bits(other.credit_bytes, cr[j].credit_bytes));
+    }
+  }
   // Dense also in place: 40 MiB leave, 40 MiB cross the link.
   const Priced both = price(mixed_step_case(Keep::host_read, Keep::host_read), hs, fixed_work({w}));
   CHECK(both.wr.steps[0].host_read_bytes == MiB(40));

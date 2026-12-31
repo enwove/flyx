@@ -93,6 +93,7 @@ struct DecodeFacts {
   std::optional<ExpertGroupShares> shares;
   std::vector<double> share;  // per object: an expert group's part of its layer's routes
   std::vector<double> bonus;  // per object: what holding it on is worth besides, in share units (order only)
+  std::map<int, std::vector<double>> cache_gains;  // expected additional hits per slot, weighted by layer visits
   bool has_heat = false;
 
   std::vector<StepWorkEstimate> step_work;              // per step, at the round's rows
@@ -121,6 +122,7 @@ struct DecodeFacts {
   void read_weights();
   void rank_experts();
   void read_step_costs();
+  void read_cache_gains();
 };
 
 // One way to run the rounds.
@@ -187,7 +189,11 @@ void place_dense_paths(const DecodeTask& t, DecodeDraft* d);
 void confirm_expert_caches(const DecodeTask& t, DecodeDraft* d);
 void place_cold_experts(const DecodeTask& t, DecodeDraft* d);
 WalkResult keep_host_mirrors(const DecodeTask& t, DecodeDraft* d);  // the finished layout's walk
-double price_layout_round(const DecodeTask& t, const DecodeDraft& d, const WalkResult& walked);
+struct LayoutRoundPrice {
+  double total_ms = 0.0;
+  double cached_miss_ms = 0.0;
+};
+LayoutRoundPrice price_layout_round(const DecodeTask& t, const DecodeDraft& d, const WalkResult& walked);
 
 // Object `o` as dense_offload.h prices its paths.
 DenseOffloadObject dense_offload_object(const DecodeTask& t, const DecodeDraft& d,
@@ -204,6 +210,7 @@ struct DecodeCandidate {
   bool kv_demoted = false;
   bool draft_demoted = false;
   double indexed_kv_worth_ms = 0.0;
+  double cached_miss_ms = 0.0;
   bool any_streamed = false;
   bool any_dense_cpu = false;
 };
@@ -237,7 +244,7 @@ class DecodeLayoutSolver {
   DecodeCandidate solve_with_graph_room(const DecodeVariant& v);
   DecodeCandidate solve_mode(bool kv_indexed, bool native_kv_host);
   bool host_fits(const UnifiedPlan& plan) const;
-  bool prefers(const UnifiedPlan& base, const UnifiedPlan& alt, bool was_alt, uint64_t live_kv_bytes) const;
+  bool prefers(const DecodeCandidate& base, const DecodeCandidate& alt, bool was_alt, uint64_t live_kv_bytes) const;
 
   const DecodeProblem& p_;
   ManifestFn manifest_;

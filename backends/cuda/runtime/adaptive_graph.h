@@ -17,13 +17,15 @@ struct RoundPass {
   Pass ps;
   std::pair<const flyx_plan*, int> key;
   int prefix;
-  uint64_t hybrid_arm[2]{};  // the hybrid's revision a row class (HybridPool::revision), read once
   const flyx_stop_policy* policy = nullptr;  // an adaptive round's, as uploaded (set_stop_policy)
   // An adaptive round whose stopping the device decides (its conditional graph: adaptive_graph::can_stop).  An
   // adaptive round that does not runs whole, its widest checkpoint drafted and verified: the core launches fixed widths
   // in its place (seq_stops_on_device), so only a round launched as the answer changed (a capture the driver refused)
   // runs so.
   bool device_stops = false;
+
+  // Set the head flags before shape_round builds the graph key, for every branch of this capture.
+  void set_head(const flyx_gen_params* g);
 };
 
 // An adaptive round plan's conditional graph: the round drafts, the device decides where it stops (stop_decide.cu),

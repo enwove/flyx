@@ -15,6 +15,15 @@ using interfaces::ResourceObject;
 
 namespace {
 
+// The part of a cached layer's priced misses that a layout's choice of the K/V's place counts.  The price draws every
+// round's experts anew from the heat; the expert cache keeps those of the last rounds, so rounds copy fewer: 0.3 of the
+// price on Qwen4-35B-A3B and 0.8 to 0.9 on Mistral 5 Nano (RTX 5080, 260,000 tokens).  Half lies between the two.
+constexpr double kExpertCacheMissShare = 0.5;
+
+double kv_round_ms(const DecodeCandidate& c) {
+  return c.plan.exec_ms - (1.0 - kExpertCacheMissShare) * c.cached_miss_ms;
+}
+
 // Under a session with paging off (paged_kv_off(): only a successful FLYX_PAGED_KV_OFF quote freezes it) the builder
 // states no low-bit K/V object and refuses an indexed request, so no indexed layout is tried, forced or not.  A forced
 // strata mode still runs there, as the session's private eager copy: the backend's layout decides that, and the quote
@@ -160,18 +169,19 @@ DecodeCandidate DecodeLayoutSolver::solve_mode(bool kv_indexed, bool native_kv_h
 // Whether `alt`'s rounds are the faster.  Between decode rounds a change of mode moves the live K/V, so there the mode
 // changes only where what it saves over kv_switch_rounds passes that (never at the load or after a prompt, where a
 // fresh layout is published anyway).
-bool DecodeLayoutSolver::prefers(const UnifiedPlan& base, const UnifiedPlan& alt, bool was_alt,
+bool DecodeLayoutSolver::prefers(const DecodeCandidate& base, const DecodeCandidate& alt, bool was_alt,
                                  uint64_t live_kv_bytes) const {
   const PlanRequest& req = p_.req;
-  if (!req.speeds || !req.speeds->valid() || !(base.exec_ms > 0.0) || !(alt.exec_ms > 0.0)) return false;
-  const bool faster = alt.exec_ms < base.exec_ms;
+  const double base_ms = kv_round_ms(base), alt_ms = kv_round_ms(alt);
+  if (!req.speeds || !req.speeds->valid() || !(base_ms > 0.0) || !(alt_ms > 0.0)) return false;
+  const bool faster = alt_ms < base_ms;
   if (!req.work.is_decode_round || req.state.active_phase != 1 || faster == was_alt) return faster;
   const auto& vmm = req.speeds->vmm;
   TransitionBytes moved{};
   moved.h2d_pinned_bytes = live_kv_bytes;
   moved.d2h_bytes = live_kv_bytes;
   moved.vmm_granules = ceil_granules(live_kv_bytes, vmm && vmm->granule_bytes > 0 ? vmm->granule_bytes : 2ull << 20);
-  const double saved_ms = std::fabs(base.exec_ms - alt.exec_ms) * double(req.amortization.kv_switch_rounds);
+  const double saved_ms = std::fabs(base_ms - alt_ms) * double(req.amortization.kv_switch_rounds);
   return saved_ms <= req.speeds->price_transition_ms(moved) ? was_alt : faster;
 }
 
@@ -201,7 +211,7 @@ DecodeLayoutSolver::Answer DecodeLayoutSolver::solve() {
     if (!exact.plan.ok) take = indexed.plan.ok;
     else if (!indexed.plan.ok || (!exact.kv_demoted && !host_fits(indexed.plan))) take = false;
     else if (exact.kv_demoted && !indexed.draft_demoted) take = true;
-    else take = prefers(exact.plan, indexed.plan, state.active_kv_indexed, std::min(freed, f.indexed_kv_read_bytes));
+    else take = prefers(exact, indexed, state.active_kv_indexed, std::min(freed, f.indexed_kv_read_bytes));
     return {take ? std::move(indexed) : std::move(exact), false};
   }
 
@@ -214,12 +224,11 @@ DecodeLayoutSolver::Answer DecodeLayoutSolver::solve() {
   // faster than device memory the hosted K/V reads more at every position, not only at this one.
   const HardwareSpeeds* sp = p_.req.speeds;
   const bool hosted_reads_more = sp && sp->valid() && sp->mapped_read_bytes_per_ms() <= hbm &&
-                                 exact.plan.exec_ms > 0.0 && hosted.plan.exec_ms >= exact.plan.exec_ms;
+                                 kv_round_ms(exact) > 0.0 && kv_round_ms(hosted) >= kv_round_ms(exact);
   const bool settles = !indexable && hosted.plan.ok && !hosted.plan.walk_plan.disable_own_graphs &&
                        hosted.plan.lent_graph_bytes == 0 && holds_every_weight(hosted.plan) &&
                        (!hosted_ok || hosted_reads_more);
-  const bool take =
-      hosted_ok && (!kv_fits || prefers(exact.plan, hosted.plan, f.native_kv_was_on_host, freed));
+  const bool take = hosted_ok && (!kv_fits || prefers(exact, hosted, f.native_kv_was_on_host, freed));
   return {take ? std::move(hosted) : std::move(exact), settles};
 }
 

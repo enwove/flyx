@@ -31,7 +31,7 @@ bool is_oom_rc(int rc) noexcept { return rc == FLYX_ERR_OOM || rc == FLYX_ERR_HO
 
 Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
     : s_(s), e_(s->engine()), api_(s->engine()->api()), req_(req),
-      reply_(s->engine()->tokenizer(), req.stop, std::move(sink)) {
+      reply_(s->engine()->tokenizer(), req.stop, std::move(sink), req.stream_token_ids) {
   s_->set_in_use(true);
   e_->generation_began();
 }
@@ -1146,7 +1146,7 @@ void Generation::prepare_round(RoundChoice* chosen, bool masked, bool again, fly
     flyx_plan* ap = masked ? nullptr : e_->adaptive_plan(round.drafter);
     if (ap && e_->seq_stops_on_device(s_->seq(), ap)) {
       if (const flyx_stop_policy* sp =
-              s_->rounds().stop_policy_at(round.drafter, static_cast<int>(s_->tokens().size()))) {
+              s_->rounds().stop_policy_at(*chosen, static_cast<int>(s_->tokens().size()))) {
         params->stop_policy = sp;
         *plan = ap;
         return;
@@ -1599,7 +1599,7 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
     if (e_->generations() <= 1 && result_.usage.rounds > 0) {
       if (RoundCosts* costs = e_->round_costs()) costs->layout_changed();
       if (RoundCosts* lcosts = e_->lookup_costs()) lcosts->layout_changed();
-      s_->rounds().clear_stopper_costs();
+      s_->rounds().layout_changed();
     }
   }
   if (e_->options().verbose && !prep.allocated.already_active) {

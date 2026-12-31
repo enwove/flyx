@@ -117,8 +117,8 @@ struct MoeScratch {
   int* pairs = nullptr;        // [max(chunk_rows, group_rows) * max_top_k]
   MoeTask* tasks = nullptr;    // [moe_task_room(the table, that many pairs, max_experts, those rows)] (compacted tasks)
   int* n_tasks = nullptr;      // [kMoeTaskClasses]
-  float* down_buf = nullptr;   // [max(chunk_rows, group_rows) * max_top_k * max(H, 2 I)]: the down GEMM's outputs, and
-                               // a bf16 experts' pass's gate | up ahead of their activation
+  float* down_buf = nullptr;   // [max(chunk_rows, group_rows) * max_top_k * H]: the down GEMM's outputs; 2 I a pair
+                               // where wider for a gated bf16 experts' pass, its gate | up ahead of their activation
   // A prompt pass's down pairs in binary16 (option moe_pairs_f16; null: float32 in down_buf): at down_buf's address,
   // pair element i at half i.  Every producer of the pass writes them so and its sum reads them so.
   __half* down16 = nullptr;
@@ -140,6 +140,9 @@ struct MoeScratch {
   // 64-row kernel of every moe_mmq_type, with option moe_mmq=0 the kernels with the rounds' bits (tasks of 16 or 32
   // rows).
   bool mxfp4_passes = false;
+  // Those passes take MXFP8 inputs in place of 8-bit ones (moe_mxfp4_mxfp8_pass; option moe_pass_mxfp8): the model's
+  // gateless experts, each block's up and down MXFP4 of shapes that kernel takes (need.moe_mxfp4_mxfp8_passes).
+  bool mxfp8_passes = false;
   // Rows whose pairs and tasks the scratch holds at once (0: chunk_rows): pairs, tasks and down_buf are sized for
   // group_rows * max_top_k pairs.  The prompt passes' NVFP4 kernels group that many rows at a time.
   int group_rows = 0;
@@ -347,17 +350,24 @@ void moe_mxfp4_mxfp8_mma(bool fuse_act, bool is_down, int bm, const uint8_t* xa,
 // has (moe_mxfp4_mxfp8_pass_rows), the tasks grouped so; offsets in 32 bits (kernel_limits).
 // oq, os (gate|up with its activation alone, I_or_H % 32 == 0): the activations staged for the down pass as
 // k_moe_stage_mxfp8 stages them (e4m3 codes [pairs][I_or_H], ue8m0 exponents [pairs][I_or_H / 32]), in place of out.
+// Experts without the exponents' plane (W.blk.e8 null: 8-bit rounds' experts, MoeScratch::mxfp8_passes) give them by
+// their blocks' scales, the same bits: gateless ones alone (mact FLYX_MOE_RELU2: staged so alone, fuse_act without oq
+// is refused), at shapes moe_mxfp4_mxfp8_scales_fit takes, a paged layer's through its table gt.
+struct ExpertGroupTable;
 void moe_mxfp4_mxfp8_pass(bool fuse_act, bool is_down, int tok, const uint8_t* xa, const uint8_t* xs,
                           const ExpertMat& W, int N_work, int I_or_H, int K, const MoeScratch& sc, int max_tiles,
                           int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, uint8_t* oq = nullptr,
-                          uint8_t* os = nullptr);
+                          uint8_t* os = nullptr, const ExpertGroupTable* gt = nullptr);
+// The scales read in pairs of blocks, the codes (K / 2 bytes a row) by 32-bit offsets.
+inline bool moe_mxfp4_mxfp8_scales_fit(int64_t n_experts, int64_t N, int64_t K) {
+  return n_experts > 0 && N > 0 && K > 0 && K % 64 == 0 && n_experts <= UINT32_MAX && N <= UINT32_MAX / n_experts &&
+         n_experts * N <= int64_t(UINT32_MAX) / (K / 2);
+}
 // MXFP4 experts with bf16 inputs (FLYX_ACT_BF16) on the bf16 tensor cores (moe_mxfp4_bf16.cu): float32 rows staged as
 // bf16 with each 32-value block's values in the pairs (c, c + 16) (K a multiple of 32); the rows a task of the MXFP4
 // expert GEMMs (these and moe_mxfp4_mxfp8_mma) for `pairs` (row, expert) pairs over n_experts (16 or 32: the same
 // bits); and the expert GEMM over the tasks sc holds (grouped bm rows a task) of the staged rows xa [rows][K]: is_down
 // the down projection, else gate | up, fuse_act its activation.
-struct ExpertGroupTable;
-
 void moe_mxfp4_bf16_stage(const float* x, int ldx, int K, int rows, bf16* out, const Launch& L);
 int moe_mxfp4_bm(int pairs, int n_experts);
 void moe_mxfp4_bf16_mma(bool fuse_act, bool is_down, int bm, const bf16* xa, const ExpertMat& W, int N_work, int I_or_H,
@@ -495,15 +505,11 @@ void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int ex
 // sequence's mailbox: hybrid_publish picks them and rings, the GPU's gate|up GEMM runs on ids_out (their pairs -1),
 // hybrid_wait takes the CPU's answer or, past wait_us, gives up on it, and hybrid_finish writes those pairs' gate|up
 // (the CPU's sums, or its own) where the GEMM writes the others'.
-constexpr int kHybridPublishPairs = 256;  // a round's pairs a publish takes: its block's threads
 struct HybridPublish {
   const int* slots = nullptr;   // the round's pairs' expert slots (moe_idx), rows * top_k
-  const int* ids = nullptr;     // the gate|up GEMM's expert ids for them (the slots, or gather_plan's)
-  const int* copies = nullptr;  // gather_plan's copy slots (null: no gather)
   int rows = 0, top_k = 0, experts = 0;
   const uint8_t* cpu_ok = nullptr;  // [experts] by slot: the CPU can read the expert's gate|up pages
   flyx_cold_split split{};  // optional post-routing policy, by value for graph capture
-  HybridTake take;  // how many of a visit's candidates the CPU takes, by their count
   const int8_t* q8_a = nullptr;     // the round's staged 8-bit inputs and their groups' scales (MoeScratch)
   const float* q8_d = nullptr;
   const float* q8_s = nullptr;      // [rows][K / 16] sub-block sums, saved into box->ds() for late whole-expert Q4_K
@@ -523,6 +529,8 @@ struct HybridPublish {
   // Whole-expert mode (down_dtype != 0): CPU computes gate|up -> exact SiTU -> q8 -> down into box->out().
   int down_dtype = 0, down_N = 0, I = 0;
   float situ_beta = 0.f, situ_linear_beta = 0.f;
+  bool gateless = false;  // whole experts of up alone (N == I), relu2 of act_limit (0: the plain square) for SiTU
+  float act_limit = 0.f;
   const uint8_t* down_payload = nullptr;
   const void* down_scales = nullptr;
   size_t down_expert_payload = 0, down_expert_scales = 0;
@@ -540,7 +548,7 @@ struct HybridPublish {
   uint32_t box_K = 0, box_N = 0;      // the widest layer it takes
   HybridVisit* visit = nullptr;
   int* ids_out = nullptr;
-  int* copies_out = nullptr;          // gather_plan's copy slots without the CPU's (with copies)
+  volatile uint32_t* cache_busy = nullptr;  // the cache layer's host places, until the CPU answers
 };
 void hybrid_publish(const HybridPublish& a, cudaStream_t st);
 void hybrid_wait(HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st);
@@ -587,9 +595,8 @@ struct HybridFinish {
   float situ_beta = 0.f, situ_linear_beta = 0.f;
   bool exact_situ = false;       // the activation as the round's GEMM computes it (moe_situ_exact)
   bool only_if_late = false;     // whole-expert mode: skip when !visit->late (CPU already computed down into box->out)
-  float* out = nullptr;          // as the gate|up GEMM writes: fused moe_act (or act_bf16), else the raw rows
+  float* out = nullptr;          // the gate|up GEMM's fused moe_act or raw rows, or the down GEMM's pairs
   int ld_out = 0;
-  bf16* act_bf16 = nullptr;
   // Optional paged Class 4 expert_group table (group_base != nullptr: late GPU fallback resolves per-group pointers).
   ExpertGroupTable gt{};
   ExpertGroupTable gt_up{};
@@ -597,9 +604,10 @@ struct HybridFinish {
 // pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the pool takes (cold_split_dot_type).
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st);
 // Whole-expert mode late fallback: stage moe_act[visit->pair[q]] into sc.q8_a/q8_d (and q8_s when mins) only when
-// visit->late != 0.
+// visit->late != 0.  gateless: act holds the raw up rows of experts with no gate (hybrid_finish unfused, N == I), and
+// relu2 of act_limit of them is staged, as swiglu_moe_q8 stages the round's.
 void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act, int K, const MoeScratch& sc,
-                          int pairs, cudaStream_t st, bool mins = false);
+                          int pairs, cudaStream_t st, bool mins = false, bool gateless = false, float act_limit = 0.f);
 // Whole-expert mode down landing: copy box->out()[q] into down_buf[pair] when !late, else compute down from sc.q8.
 void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st);
 
@@ -617,8 +625,8 @@ bool moe_group_cluster_takes(int E);
 
 // What a MoE stage buffer (MoeScratch's aliased q8_a / bf16_a / a4 views) holds of one projection's inputs, whole:
 // nothing, the two-term FP4 planes (moe_quant_a4), the one-term ones (moe_quant_a4_4over6), the bf16 rows, or the
-// 8-bit rows without or with their 16-value sums.
-enum class MoeStaged : int { none = 0, a4, a4_one, bf16, q8, q8_mins };
+// 8-bit rows without or with their 16-value sums, or the MXFP8 rows.
+enum class MoeStaged : int { none = 0, a4, a4_one, bf16, q8, q8_mins, mxfp8 };
 // For a bank, group just its routed pairs and leave down rows in sc->down_buf for one final ordered reduction.
 struct BankRange {
   int first = -1, count = 0;

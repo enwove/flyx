@@ -28,9 +28,9 @@ constexpr int kMaxTile = 8;  // input rows that share one decode of a weight row
 
 // A tile's input rows as the split-plane kernels read them, packed once a call (Q8Set::pack): each row's bytes back to
 // back, its group scales, and the sums of each group's two halves.  The kernels read weight codes with an unsigned
-// offset (NVFP4 as code + 12, Q8_0 on VNNI as code + 128) and subtract offset x the halves' sums, so every integer sum
-// stays exact.  Groups past the row are zeros up to a whole kPackUnits: a kernel's last step reads no input past the
-// buffer, and its zero sums times zero scales leave the float32 streams as they were (no stream is ever -0).
+// offset (NVFP4 and MXFP4 as code + 12, Q8_0 on VNNI as code + 128) and subtract offset x the halves' sums, so every
+// integer sum stays exact.  Groups past the row are zeros up to a whole kPackUnits: a kernel's last step reads no input
+// past the buffer, and its zero sums times zero scales leave the float32 streams as they were (no stream is ever -0).
 constexpr int kPackUnits = 16;
 struct Packed {
   const int8_t* q[kMaxTile];    // 32 bytes a group
@@ -45,14 +45,23 @@ using SplitTile = void (*)(const uint8_t* codes, const uint8_t* scales, const Pa
 using SplitTiles = std::array<SplitTile, kMaxTile>;
 using Pack = void (*)(const ColdQ8* const* in, int n, int cols, uint8_t* buffer, Packed* out);
 
-// One instruction set's NVFP4 and Q8_0 kernels (cold_q8*.cpp), each with the scalar forms' bits: ggml file blocks one
-// input row at a time (cold_ggml_kernel), split planes in tiles.
+// situ_exact::relu2 of n values (whole eights); false where a result is not finite (cold_relu2).
+using Relu2 = bool (*)(const float* v, int n, float limit, float* out);
+
+// A single MXFP4 input row. Returns false without writing the output when it needs the general signed Q8 tile.
+using Mxfp4Nonnegative = bool (*)(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,
+                                  int count, const ColdQ8* x, int cols, uint8_t* buffer, float gain, float* out);
+
+// One instruction set's kernels (cold_q8*.cpp): every tile gives each row the scalar forms' bits.
 struct Q8Set {
   QuantDot nvfp4;
   QuantDot q8_0;
   const SplitTiles* nvfp4_split;
   const SplitTiles* q8_0_split;
+  const SplitTiles* mxfp4_split;
   Pack pack;
+  Relu2 relu2;
+  Mxfp4Nonnegative mxfp4_nonnegative = nullptr;
 };
 
 // The cold_dot.cpp kernels of one instruction set: one row, or 2, 4 or 8 rows sharing one decode of a weight row.

@@ -196,10 +196,9 @@ void hybrid_bf16_case(const Shape& s, const Kind& kind, int R, bool fused, Part 
     if (hybrid) {
       pool.wake();
       HybridPublish a;
-      a.slots = a.ids = eidx;
+      a.slots = eidx;
       a.rows = R, a.top_k = top_k, a.experts = E;
       a.cpu_ok = groups.cpu_ok;
-      a.take = hybrid_share_take(700);
       a.xf = x;
       a.K = K, a.N = 2 * I, a.dtype = kColdBf16Rows;
       a.paged_group_hosts = groups.hosts, a.paged_group_experts = G;
@@ -286,8 +285,8 @@ void hybrid_bf16_case(const Shape& s, const Kind& kind, int R, bool fused, Part 
   HybridVisit v{};
   CK(cuda_copy(&v, visit, sizeof(v), cudaMemcpyDeviceToHost));
   // A round may route to no expert the CPU can read: its visit is then empty, the round the GPU's alone.
-  const bool any_host = std::any_of(ids.begin(), ids.end(), [&](int e) { return e / G % 2; });
-  const bool state = any_host ? v.count > 0 && (v.late != 0) == (end != End::in_time) : v.count == 0;
+  const int host_pairs = int(std::count_if(ids.begin(), ids.end(), [&](int e) { return e / G % 2; }));
+  const bool state = v.count == host_pairs && (!host_pairs || (v.late != 0) == (end != End::in_time));
   // (the activations of the pairs whose down the workers computed never come to the GPU)
   bool same = want.pairs == got.pairs && want.out == got.out;
   std::vector<bool> theirs(static_cast<size_t>(M), false);

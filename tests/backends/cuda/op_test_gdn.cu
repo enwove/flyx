@@ -7774,10 +7774,11 @@ void test_hc_prefill_tma_mix() {
 
   // Gate 1 tests for the per-row INT8 prefill kernels against float64 references.
   if (gemm_i8_row_tma_supported()) {
-    seed("i8_row_prefill");
-    // 1. gemm_i8_row_tma (tile 128 vs 64, accumulate false/true) & gemm_i8_row_tma_bf16 + quant/repack
-    {
-      const int M = 131, N = 263, K = 192;
+    // 1. A full, aligned output tile and an odd stride with partial pairs. Check overwrite
+    // and accumulation on both tile sizes, bf16 output, and the quantization and repack.
+    for (const int N : {256, 263}) {
+      seed("i8_row_prefill");
+      const int M = 131, K = 192;
       const Vec xf = randv(size_t(M) * K), wf = randv(size_t(N) * K), y0f = randv(size_t(M) * N);
       float* d_xf = up(xf);
       float* d_wf = up(wf);

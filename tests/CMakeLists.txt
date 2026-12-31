@@ -471,6 +471,12 @@ if(NOT MSVC)
   target_compile_options(hybrid_bf16_test PRIVATE -ffp-contract=off)
 endif()
 flyx_register_test(hybrid_bf16 hybrid_bf16_test)
+# The hybrid workers' MXFP4 projections and gateless experts against the GPU round kernels' operations written out.
+flyx_add_unit_test(cold_mxfp4_test backends/cuda/cold_mxfp4_test.cpp flyx_cuda_cold_cpu NO_PCH)
+if(NOT MSVC)
+  target_compile_options(cold_mxfp4_test PRIVATE -ffp-contract=off)
+endif()
+flyx_register_test(cold_mxfp4 cold_mxfp4_test)
 # Q4_K 16-row panel SIMD kernels against float64 reference, scalar panel, and CUDA 32-stream oracle (q4k_panel.h).
 flyx_add_unit_test(q4k_panel_simd_test backends/cuda/q4k_panel_simd_test.cpp flyx_cuda_cold_cpu NO_PCH)
 if(NOT MSVC)
@@ -1070,6 +1076,9 @@ flyx_add_py_test(converter ${CMAKE_SOURCE_DIR}/tests/python/convert/convert_test
 flyx_add_py_test(bench_prompts ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_prompts_test.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS} ${CMAKE_SOURCE_DIR}/tests/core/render/templates/qwen3.5.jinja
                  FIXTURES assets)
+# Client clocks and strict token accounting over fragmented SSE, with no GPU or model files.
+flyx_add_py_test(bench_url ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_url_test.py ARGS $<TARGET_FILE:flyx-cli>)
+flyx_add_py_test(basalt_server ${CMAKE_SOURCE_DIR}/tests/bench/ab/basalt_server_test.py)
 # flyx bench --prompts per-request controls (CPU-only side lane): "prefill_chunk" and "prefix_reuse" parsed with
 # line numbers, recorded per prompt, bad values refused before anything runs.
 flyx_add_py_test(bench_per_request_width_cli ${CMAKE_SOURCE_DIR}/tests/apps/flyx-cli/bench_per_request_width_test.py

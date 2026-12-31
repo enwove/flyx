@@ -133,12 +133,8 @@ inline double mixed_rate(const DecodedMix& mix, double chain, const std::vector<
   return ms > 0.0 ? mix.tokens / ms : chain;
 }
 
-// What the replies decoded in a layout took against what its prices say their rounds cost: the factor its prices are
-// off by, 1 until a reply decoded there alone.  Prices are the planner's model of a round; they miss what it does not
-// see, and what they miss differs by layout: the rounds the chooser's clock leaves untimed (a reply's first ones, those
-// beside the scheduler's work), the host's other work beside rounds that run their MLPs on its CPU, the context a
-// reply decodes at.  Each layout is weighed at its prices by its factor: one whose replies took longer than its prices
-// say is rated at what they took.
+// Scale the planner's round costs by observed wall time. Context length can affect both layouts,
+// while contention with other CPU work can cost more in the layout that runs MLPs on the host.
 class LayoutTimes {
  public:
   // Rounds that took `took_ms` and cost `priced_ms` at the layout's prices (either not above 0: not timed).
@@ -147,9 +143,12 @@ class LayoutTimes {
     took_ms_ += took_ms;
     priced_ms_ += priced_ms;
   }
-  double factor() const { return priced_ms_ > 0.0 ? took_ms_ / priced_ms_ : 1.0; }
-  // A rate at the layout's prices, at what its rounds took.
-  double rate(double priced_rate) const { return priced_rate / factor(); }
+  // Until both layouts have run, compare them on the one observed scale. Borrowing a
+  // factor must leave the untimed layout's own sample count at zero.
+  double factor(const LayoutTimes& peer) const {
+    const auto& sample = priced_ms_ > 0.0 ? *this : peer;
+    return sample.priced_ms_ > 0.0 ? sample.took_ms_ / sample.priced_ms_ : 1.0;
+  }
 
  private:
   double took_ms_ = 0.0, priced_ms_ = 0.0;

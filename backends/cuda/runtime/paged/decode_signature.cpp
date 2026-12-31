@@ -18,6 +18,7 @@ enum ExpertGatherBit : uint8_t {
   kGatherCpuCompute = 1u << 3,
   kGatherPageableCold = 1u << 4,
   kGatherCache = 1u << 5,
+  kGatherCacheSplit = 1u << 6,
 };
 
 uint8_t expert_modes(const flyx_bmodel* m, const ExpertLayer& el) {
@@ -30,6 +31,7 @@ uint8_t expert_modes(const flyx_bmodel* m, const ExpertLayer& el) {
   if (moe.paged_any_cpu_compute) bits |= kGatherCpuCompute;
   if (moe.paged_any_pageable_cold) bits |= kGatherPageableCold;
   if (moe.paged_cache) bits |= kGatherCache;
+  if (moe.paged_cache_handed) bits |= kGatherCacheSplit;
   return bits;
 }
 
@@ -86,16 +88,19 @@ bool ring_changed(PagedWeightsState& st) {
   return moved_on(st.last_decode_ring_objs, std::move(objs)) || base || stride;
 }
 
-void report(const PagedWeightsState& st) {
-  int r1 = 0, multi = 0, all_resident = 0;
+void report(const flyx_bmodel* m, const PagedWeightsState& st) {
+  int r1 = 0, multi = 0, all_resident = 0, splits = 0;
   for (const uint8_t modes : st.last_decode_expert_gather) {
     r1 += (modes & kGatherR1) != 0;
     multi += (modes & kGatherMulti) != 0;
     all_resident += (modes & kGatherAllResident) != 0;
+    splits += (modes & kGatherCacheSplit) != 0;
   }
   const size_t layers = st.expert_layers.size();
   std::fprintf(stderr, "flyx-cuda: paged decode gather: r1=%d/%zu multi=%d/%zu all_resident=%d/%zu\n", r1, layers,
                multi, layers, all_resident, layers);
+  if (splits && cache_split_auto(m))
+    std::fprintf(stderr, "flyx-cuda: automatic CPU split of cache misses enabled in %d layers\n", splits);
 }
 
 }  // namespace
@@ -111,7 +116,7 @@ void publish_decode_signature(WeightPublish& pub) {
   if (!changed) return;
   st.has_decode_sig = true;
   m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
-  if (m->verbose && !st.expert_layers.empty()) report(st);
+  if (m->verbose && !st.expert_layers.empty()) report(m, st);
 }
 
 }  // namespace flyx::cuda::paged

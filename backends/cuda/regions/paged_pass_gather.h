@@ -51,7 +51,8 @@ constexpr size_t kPassGatherLaneEvents = 2;
 
 // A pass's slice of rows.  x [rows, hidden] (the experts' input rows), ids and weights [rows, K] (the router's);
 // fuse_act: the gate|up GEMM writes the activations into act (else its raw rows into gu, ld_gu wide, and moe_act_rows
-// takes them to act); out [rows, hidden] (accumulate: moe_sum_adds), or the down pairs left in sc->down_buf for the
+// takes them to act), or act8: stages them there in 8 bits, which the down GEMM reads (moe_mxfp4_act8_staged; gu
+// unused); out [rows, hidden] (accumulate: moe_sum_adds), or the down pairs left in sc->down_buf for the
 // caller's sum (defer_reduce: the shared expert's product goes in with it).  ring (ring_bytes): the copies' scratch;
 // lane: the stage lane the copies run on (kPassGatherLaneEvents pairs of events, one a half of the ring).  count_host
 // (pinned) and counted: where the plan's count of copies comes back to the host and the event after its copy, so that
@@ -66,6 +67,7 @@ struct PassGatherSlice {
   float* gu = nullptr;
   int ld_gu = 0;
   float* act = nullptr;
+  uint8_t* act8 = nullptr;
   float* out = nullptr;
   bool accumulate = false, defer_reduce = false;
   const MoeScratch* sc = nullptr;
@@ -219,11 +221,12 @@ inline bool run_paged_pass_gather(const PassGatherLayer& pl, const PassGatherSli
 
   const ExpertGroupTable gt_gu = paged_gather_detail::table(l, l.gate, l.gate_planes),
                          gt_dn = paged_gather_detail::table(l, l.down, l.down_planes);
-  float* gu_out = r.fuse_act ? r.act : r.gu;
-  const int gu_ld = r.fuse_act ? I : r.ld_gu;
+  const bool activated = r.fuse_act || r.act8;
+  float* gu_out = activated ? r.act : r.gu;
+  const int gu_ld = activated ? I : r.ld_gu;
   MoeStaged x_staged = MoeStaged::none, act_staged = MoeStaged::none;
-  moe_bank_gate_up(r.x, H, l.gate, gids, R, K, I, H, l.act, r.fuse_act, gu_out, gu_ld, r.sc, r.L,
-                   /*q8_ready=*/false, nullptr, BankRange{0, E, &x_staged}, nullptr, nullptr, &gt_gu);
+  moe_bank_gate_up(r.x, H, l.gate, gids, R, K, I, H, l.act, activated, gu_out, gu_ld, r.sc, r.L,
+                   /*q8_ready=*/false, nullptr, BankRange{0, E, &x_staged}, r.act8, nullptr, &gt_gu);
   int waves = (most + S - 1) / S;
   if (read_count) {
     check(cudaEventSynchronize(r.counted), "count wait");
@@ -249,16 +252,16 @@ inline bool run_paged_pass_gather(const PassGatherLayer& pl, const PassGatherSli
   };
   for (int w = 0; w < waves; ++w)
     wave([&](int h) {
-      moe_bank_gate_up(r.x, H, gu_copies[h], gids, R, K, I, H, l.act, r.fuse_act, gu_out, gu_ld, r.sc, r.L,
-                       /*q8_ready=*/false, nullptr, BankRange{E + w * S, S, &x_staged});
+      moe_bank_gate_up(r.x, H, gu_copies[h], gids, R, K, I, H, l.act, activated, gu_out, gu_ld, r.sc, r.L,
+                       /*q8_ready=*/false, nullptr, BankRange{E + w * S, S, &x_staged}, r.act8);
     });
-  if (!r.fuse_act) moe_act_rows(r.gu, r.ld_gu, I, l.act, r.ids, r.act, I, M, st, r.exact_situ);
+  if (!activated) moe_act_rows(r.gu, r.ld_gu, I, l.act, r.ids, r.act, I, M, st, r.exact_situ);
   moe_bank_down(r.act, I, l.down, gids, r.weights, R, K, H, I, r.out, H, false, r.sc, r.L, nullptr, 0,
-                {BankRange{0, E, &act_staged}, true}, nullptr, /*q8_ready=*/false, &gt_dn);
+                {BankRange{0, E, &act_staged}, true}, nullptr, /*q8_ready=*/false, &gt_dn, r.act8);
   for (int w = 0; w < waves; ++w)
     wave([&](int h) {
       moe_bank_down(r.act, I, dn_copies[h], gids, r.weights, R, K, H, I, r.out, H, false, r.sc, r.L, nullptr, 0,
-                    {BankRange{E + w * S, S, &act_staged}, true});
+                    {BankRange{E + w * S, S, &act_staged}, true}, nullptr, /*q8_ready=*/false, nullptr, r.act8);
     });
   check(lane.end(st), "join");
   if (!r.defer_reduce) moe_sum_slots(r.sc->down_buf, r.weights, R, K, H, r.out, r.accumulate, st, /*fast=*/true);
