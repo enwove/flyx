@@ -1671,6 +1671,8 @@ typedef struct {
 #define FLYX_ERR_OOM (-2)
 #define FLYX_ERR_DEVICE (-3)
 #define FLYX_ERR_HOST_OOM (-4)
+/* Whether a call was refused for want of memory, the device's or the host's. */
+static inline int flyx_is_oom(int rc) { return rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM; }
 
 /* narrow startup measurement probe result (event overhead and PCIe/HBM bandwidth). */
 typedef struct {

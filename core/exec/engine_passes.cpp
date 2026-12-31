@@ -833,12 +833,12 @@ bool Engine::lower_temporary_prefill(int width, interfaces::PrefillOrder order, 
   if (api_->prefill_workspace && api_->memory) {
     uint64_t workspace = 0, carried_per_row = 0;
     if (const int rc = api_->prefill_workspace(bm_, &prog, &workspace, &carried_per_row); rc != 0) {
-      if (oom) *oom = (rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM);
+      if (oom) *oom = flyx_is_oom(rc);
       return refuse(backend_error("prefill_workspace"));
     }
     flyx_memory_info live{};
     if (const int rc = api_->memory(bm_, &live); rc != 0) {
-      if (oom) *oom = (rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM);
+      if (oom) *oom = flyx_is_oom(rc);
       return refuse(backend_error("prefill device memory"));
     }
     if (live.total) {
@@ -854,7 +854,7 @@ bool Engine::lower_temporary_prefill(int width, interfaces::PrefillOrder order, 
     }
   }
   if (const int rc = api_->lower(bm_, &prog, out); rc != 0) {
-    if (oom) *oom = (rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM);
+    if (oom) *oom = flyx_is_oom(rc);
     return refuse(backend_error("lower prefill"));
   }
   return true;

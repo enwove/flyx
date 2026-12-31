@@ -42,7 +42,7 @@ std::string Session::build_refusal(int rc, InitFailure* failure) const {
   const char* detail = e_->api()->last_error();
   std::string seq_err = detail && *detail ? detail : "backend allocation failed";
   if (seq_err.starts_with("seq_new: ")) seq_err.erase(0, 9);  // the backend's own: said once, below
-  if (rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM) {
+  if (flyx_is_oom(rc)) {
     if (failure) *failure = rc == FLYX_ERR_OOM ? InitFailure::kBackendOom : InitFailure::kHostOom;
     // Which memory the device was short of when it refused: the process's page-locked memory beside its cap (at the
     // cap, the process's own pins fill it), and the device's free memory beside its floor (Windows' budget for the
@@ -527,7 +527,7 @@ bool Session::take_checkpoint(const std::vector<int32_t>& prompt, int pos, bool 
   const auto* api = e_->api();
   const int at = api->checkpoint(seq_, slot);
   if (at < 0 || at > pos || vision::inside_media_span(pm, at)) {
-    if (oom && (at == FLYX_ERR_OOM || at == FLYX_ERR_HOST_OOM)) *oom = true;
+    if (oom && flyx_is_oom(at)) *oom = true;
     ck_[slot] = {};
     return false;
   }
@@ -799,7 +799,7 @@ std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, in
     const int32_t anchor = size_t(pos) < prompt.size() ? prompt[size_t(pos)] : 0;
     const int loaded = store_->load(e_->api(), seq_, *e, anchor, &why, &failed_end);
     if (loaded == pos) break;
-    if (loaded == FLYX_ERR_OOM || loaded == FLYX_ERR_HOST_OOM || loaded == FLYX_ERR_DEVICE) {
+    if (flyx_is_oom(loaded) || loaded == FLYX_ERR_DEVICE) {
       needs_reset_ = true;
       clear_live_state();
       *err = "snapshot_load: " + (why.empty() ? "snapshot load failed" : why);
@@ -953,7 +953,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     return r < 0 ? r : -1;
   };
   auto restore_fatal = [&](int r) {
-    return r == FLYX_ERR_OOM || r == FLYX_ERR_HOST_OOM || r == FLYX_ERR_DEVICE;
+    return flyx_is_oom(r) || r == FLYX_ERR_DEVICE;
   };
   auto restore_failed = [&](int r) {
     needs_reset_ = true;

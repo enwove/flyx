@@ -303,6 +303,11 @@ add_library(flyx_core STATIC
   core/exec/plan_publish.cpp
   core/exec/hardware_probe_registry.cpp
   core/exec/generation.cpp
+  core/exec/generation_admit.cpp
+  core/exec/generation_home.cpp
+  core/exec/generation_prompt.cpp
+  core/exec/generation_rounds.cpp
+  core/exec/generation_score.cpp
   core/exec/activations.cpp
   core/exec/score.cpp
   core/exec/input_prep.cpp
