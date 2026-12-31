@@ -85,6 +85,7 @@ struct ExpertCacheTables {
   ExpertCacheHead* head = nullptr;
   ExpertCacheName* slot_expert = nullptr;           // [slots]: whose bytes slot s holds
   uint32_t* slot_used = nullptr;                    // [slots, padded to four]: last use tick, zero while vacant
+  uint8_t* slot_reused = nullptr;                   // [slots]: the current resident has served a hit
   uint8_t** slot_base = nullptr;                    // [slots]: slot s's device address
   const ExpertCacheLayerTables* layers = nullptr;   // the cache's layers
   ExpertCacheMove* moves = nullptr;                 // min(slots, vacant + room_experts) entries or more
@@ -103,7 +104,7 @@ struct ExpertCacheTables {
 void prepare_expert_cache();
 
 // Gives every expert of `ids` [pairs] that lies in host memory a place in the room and a slot: vacant slots first, then
-// the least recently used (slot_used, lower slot on a tie), never one that a move has already, nor one routed to
+// the oldest (age halved, rounded up, after a hit, lower slot on a tie), never one that a move has, nor one routed to
 // within the last round (this plan's own, and those of fewer plans ago than the cache has layers: a round that routes
 // to more experts than there are slots would otherwise have each layer throw out what the next ones are about to read,
 // and find none).  An expert past the slots or the room stays in host memory, where its base goes on pointing: the

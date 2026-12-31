@@ -124,8 +124,8 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
   const uint32_t tick = t.head->tick + 1;
   const uint32_t layers = t.head->layers;
   const int slots = t.head->slots, moves = t.head->moves;
-  // The slots' turns: the plans since the last that routed to it, the most first (the clock may wrap round), and none
-  // for one routed to within the last round, nor (below) for one this plan routes to or a move has.
+  // Protect the last round by actual age, even across clock wrap. Among eligible slots, age a reused expert
+  // half as fast as one seen only at admission. A stream of one-off routes then displaces fewer hot experts.
   for (int s = 4 * tid; s < slots; s += 4 * kPlanThreads) {
     const uint4 used = *reinterpret_cast<const uint4*>(t.slot_used + s);
     const auto turn = [&](int i, uint32_t u) {
@@ -133,7 +133,9 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
       // Even a cache smaller than a round's layer count can fill its vacant slots immediately.
       // Zero is also a valid timestamp after wraparound, so confirm the name.
       if (!u && t.slot_expert[s + i].vacant()) return 0u;
-      return tick - u >= layers ? u - tick - 1 : kTaken;
+      const uint32_t age = tick - u;
+      if (age < layers) return kTaken;
+      return ~(t.slot_reused[s + i] ? age - age / 2 : age);
     };
     *reinterpret_cast<uint4*>(s_turn + s) = make_uint4(turn(0, used.x), turn(1, used.y), turn(2, used.z), turn(3, used.w));
   }
@@ -152,6 +154,7 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
     const int32_t slot = routed ? mine.expert_slot[e] : kExpertCacheHost;
     if (slot >= 0) {
       t.slot_used[slot] = tick;
+      t.slot_reused[slot] = 1;
       s_turn[slot] = kTaken;
     }
     const bool host = slot == kExpertCacheHost || slot == kExpertCacheDeferred;
@@ -344,6 +347,8 @@ __global__ void k_expert_cache_moved(ExpertCacheTables t) {
       from.expert_slot[out.expert] = kExpertCacheHost;
     }
     t.slot_expert[move.slot] = in;
+    // A hit while the move was pending belonged to the outgoing expert.
+    t.slot_reused[move.slot] = 0;
     to.expert_slot[in.expert] = move.slot;
     to.bases[in.expert] = t.slot_base[move.slot];
     to.resident[in.expert] = 1;

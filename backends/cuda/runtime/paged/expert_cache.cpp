@@ -23,6 +23,7 @@ struct Image {
   ExpertCacheHead* head = nullptr;
   ExpertCacheName* slot_expert = nullptr;
   uint32_t* slot_used = nullptr;
+  uint8_t* slot_reused = nullptr;
   uint8_t** slot_base = nullptr;
   ExpertCacheLayerTables* layers = nullptr;
   size_t bytes = 0;
@@ -39,6 +40,7 @@ Image image_of(uint8_t* base, const ExpertCache& c) {
   take(im.head, 1);
   take(im.slot_expert, size_t(c.most_slots));
   take(im.slot_used, size_t(c.most_slots));
+  take(im.slot_reused, size_t(c.most_slots));
   take(im.slot_base, size_t(c.most_slots));
   take(im.layers, c.layers.size());
   im.bytes = at;
@@ -167,6 +169,7 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
       t.head = im.head;
       t.slot_expert = im.slot_expert;
       t.slot_used = im.slot_used;
+      t.slot_reused = im.slot_reused;
       t.slot_base = im.slot_base;
       t.layers = im.layers;
       t.moves = moves;
@@ -277,6 +280,7 @@ bool upload_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
     head.tick = uint32_t(cache.slots.size());
     head.vacant = int(std::count_if(cache.slots.begin(), cache.slots.end(), [](const auto& s) { return s.vacant; }));
     *im.head = cache.seen = head;
+    std::fill_n(im.slot_reused, cache.slots.size(), uint8_t(0));
     for (size_t s = 0; s < cache.slots.size(); ++s) {
       ExpertCache::Slot& slot = cache.slots[s];
       im.slot_base[s] = slot.base;

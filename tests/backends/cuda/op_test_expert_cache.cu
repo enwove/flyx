@@ -30,6 +30,7 @@ struct CacheModel {
   std::vector<int> slot_expert, expert_slot;  // slot_expert is -1 for a vacant slot
   std::vector<int> place;  // an expert's host place (-1: it is on the device alone)
   std::vector<uint32_t> used;
+  std::vector<uint8_t> reused;
   std::vector<Move> moves;
 
   std::vector<uint8_t> handed;
@@ -46,14 +47,19 @@ struct CacheModel {
       const int s = expert_slot[size_t(layer * per_layer + e)];
       if (s == kExpertCacheHost) misses.push_back(layer * per_layer + e);
       else ++hits;
-      if (s >= 0) used[size_t(s)] = tick;
+      if (s >= 0) {
+        used[size_t(s)] = tick;
+        reused[size_t(s)] = 1;
+      }
     }
     const auto available = [&](int s) {
       return (slot_expert[size_t(s)] < 0 || tick - used[size_t(s)] >= layers) &&
              std::none_of(moves.begin(), moves.end(), [&](Move m) { return m.slot == s; });
     };
     const auto age = [&](int s) -> uint64_t {
-      return slot_expert[size_t(s)] < 0 ? UINT64_MAX : tick - used[size_t(s)];
+      if (slot_expert[size_t(s)] < 0) return UINT64_MAX;
+      const uint64_t elapsed = tick - used[size_t(s)];
+      return reused[size_t(s)] ? (elapsed + 1) / 2 : elapsed;
     };
     const int offset = layer * per_layer;
     if (split) std::fill_n(handed.begin() + offset, per_layer, uint8_t(0));
@@ -113,6 +119,7 @@ struct CacheModel {
         continue;
       }
       const int out = std::exchange(slot_expert[size_t(m.slot)], m.expert);
+      reused[size_t(m.slot)] = 0;
       expert_slot[size_t(m.expert)] = m.slot;
       if (out < 0) continue;
       expert_slot[size_t(out)] = kExpertCacheHost;
@@ -213,6 +220,8 @@ struct CacheRig {
     all.head = put(std::vector{head});
     all.slot_expert = put(names, N);
     all.slot_used = put(model.used, (N + 3) / 4 * 4);  // the planner reads four ages per thread
+    model.reused.assign(size_t(S), 0);
+    all.slot_reused = put(model.reused);
     all.slot_base = put(slot_base, N);
     all.layers = put(layer_tables);
     all.experts = E;
@@ -272,6 +281,7 @@ struct CacheRig {
     const ExpertCacheHead head = read(t[0].head, 1)[0];
     const auto names = read(t[0].slot_expert, size_t(slots));
     const auto used = read(t[0].slot_used, size_t(slots));
+    if (read(t[0].slot_reused, size_t(slots)) != model.reused) return "slot reuse";
     const auto at_slot = read(layer_tables[0].expert_slot, N);
     const auto res = read(layer_tables[0].resident, N);
     const auto due = read(layer_tables[0].due, N);
@@ -322,6 +332,37 @@ std::vector<int> routes(int E, int rows, int top_k, double skew) {
     ids.insert(ids.end(), row.begin(), row.end());
   }
   return ids;
+}
+
+// An older resident with a hit can beat a newer one-off fill, but ages out if the text changes.
+void reuse_across_wrap() {
+  seed("expert_cache_reuse");
+  CacheRig rig(1, 8, 2, 48, /*alone=*/0, /*room=*/1);
+  CacheModel& m = rig.model;
+  const auto& t = rig.t[0];
+  const int hot = m.slot_expert[0];
+  std::vector<int> cold;
+  for (int e = 0; e < m.per_layer; ++e)
+    if (m.expert_slot[size_t(e)] == kExpertCacheHost) cold.push_back(e);
+  const auto visit = [&](int e) {
+    m.plan(0, {e}, nullptr, false, false);
+    expert_cache_plan(t, rig.put(std::vector<int>{e}), 1, TL);
+    expert_cache_in(t, TL.st);
+    expert_cache_out(t, TL.st);
+    expert_cache_settle(t, TL.st);
+    m.settle();
+  };
+  visit(hot);
+  visit(cold[0]);
+  visit(-1);
+  visit(-1);
+  visit(cold[1]);  // ages 4 and 3 across clock wrap, effective ages 2 and 3
+  const bool kept = m.slot_expert[0] == hot && rig.differs(true).empty();
+  visit(cold[2]);  // effective ages 3 and 1
+  if (!kept || m.slot_expert[0] != cold[2] || !rig.differs(true).empty()) {
+    std::printf("  FAIL expert cache reuse across clock wrap\n");
+    ++g_fail;
+  }
 }
 
 // Fewer slots than layers. Every visit asks for one host expert. Two layers may reserve slots
@@ -646,6 +687,7 @@ void test_expert_cache() {
   std::printf("expert cache\n");
   prepare_expert_cache();
   vacant_slots();
+  reuse_across_wrap();
   cache_trace("one layer, a round of one row", 1, 128, 40, 0, 4096, 1, 8, 200, kInLine, false);
   cache_trace("... experts on the device alone", 1, 128, 40, 40, 4096, 1, 8, 200, kInLine, true);
   cache_trace("... copied beside its reads", 1, 128, 40, 40, 1 << 18, 1, 8, 60, kBeside, true);

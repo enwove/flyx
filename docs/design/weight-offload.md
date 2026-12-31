@@ -487,9 +487,9 @@ prompt displaced, then the decode layout again).
 ### Decode expert cache
 
 Where a decode layout leaves some experts in pinned host memory, the experts it keeps on the device are a cache the
-layers share: a round that routes to a cold expert copies it over the one any layer used longest ago, and the layer's
+layers share. When a round routes to a cold expert, the cache can replace a resident of any layer. The layer's
 GEMMs read it from the device. The output is that of full residency bit for bit, since every expert's bytes are its own
-wherever they lie. The cache takes no memory of its own. Its slots are the pool bytes the plan gave the resident
+wherever they lie. The cache needs no separate pool for resident weights. Its slots are the bytes the plan gave the resident
 experts, and an expert that leaves the device with no copy in host memory takes the place there of the one that came in:
 every expert needs one home, on the device or in host memory. So the device budget, the host budget and the prompt
 passes see what they see without it.
@@ -515,8 +515,11 @@ round's too (`GroupedMoe::wide`), since no address an expert had when the layout
 layers run as [routed experts](#routed-experts) do.
 
 **A round.** After the router, `expert_cache_plan` (one block) looks the round's distinct experts up in the cache's
-slots and gives each missing one the slot whose expert was routed to longest ago, whichever layer's it is, never one
-routed to within the last round (this plan's own, and those of fewer plans ago than the cache has layers). A round that
+slots and fills vacancies first. It protects every slot used within the last round (this plan and those of fewer
+plans ago than the cache has layers). Among the rest it evicts the expert with the greatest age in layer visits,
+breaking ties by lower slot. An expert that has served a hit since admission ages at half speed for this comparison
+(rounded up). This gives reused experts more time to serve another hit without pinning them across a change in text.
+The cache keeps one byte per slot for reuse and clears it on replacement or reseeding. A round that
 routes to more experts than there are slots therefore keeps what the other layers just used and reads the rest in host
 memory, where last use alone would have every layer throw out what the next ones are about to read. A layer whose
 routes move about so holds more experts than one whose routes keep to a few, and the split follows the text.
