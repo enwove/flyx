@@ -618,6 +618,7 @@ void test_fp4();
 void sweep_hybrid_split();
 void test_expert_cache();
 void test_hybrid_gate_up();  // op_test_hybrid.cu
+void test_hybrid_gateless();  // op_test_hybrid.cu
 void test_dense_cpu_mlp_exact();  // op_test_hybrid.cu
 void test_penalize();
 void test_wide_rows_choice();
@@ -694,6 +695,7 @@ void test_dsa_attention();
 void test_dsa_context();
 // ---- RELU2, latent MoE, F32 (op_test_nemochonk_moe.cu) ----
 void test_linear_f32_act();
+void test_router_f32_pass();
 void test_moe_route_logit_bias();
 void test_relu2();
 void test_mlp_relu2();

@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "core/plan/manifest_objects.h"
+#include "core/plan/pass_timing.h"
 #include "core/plan/residency_allocation.h"
 #include "core/plan/residency_candidate.h"
 #include "core/plan/row_holds.h"
@@ -147,7 +148,6 @@ class ShapeSearch {
         return uses_[size_t(a)].pulls.front() < uses_[size_t(b)].pulls.front();
       });
     }
-    pricer_.source_timing = !certify_;
     set_limits();
   }
 
@@ -262,13 +262,25 @@ class ShapeSearch {
 
   // ---- Any domain: one placement, worked out from the plan that keeps nothing ----
 
+  // Only the allocation uses the source walk's uncovered waits. Candidates compete on the actual passes.
+  PassTiming price_floor(const EvaluatedPlan& floor) const {
+    DecodeTransitionContext decode;
+    decode.decode_resident_in_other_phase = in_.decode_resident_in_other_phase;
+    decode.decode_held_peak_bytes = in_.decode_held_peak_bytes;
+    decode.held_granule_bytes = pricer_.options.held_granule_bytes;
+    decode.pack_resident_weights_in_pool = pricer_.options.pack_resident_weights_in_pool;
+    return price_walk_pass(m_, floor.plan, floor.walk, in_.speeds,
+                           in_.decode_resident_in_other_phase.empty() ? nullptr : &decode);
+  }
+
   EvaluatedPlan allocate(int pull, int stage) const {
     // Pinned weights are not demoted yet: keeping weights on the device may close the pinned deficit first.
     ResidencyChoice choice = nothing_kept(pull, stage);
     EvaluatedPlan floor = evaluate(choice, FixedTiers::keep);
     if (floor.budget_truncated || !floor.measure.walked) return floor;
+    const PassTiming timing = price_floor(floor);
     Allocation kept =
-        allocate_residency({in_, weights_, uses_, rows_, floor, resident_limit_, pricing_.passes()}, &choice);
+        allocate_residency({in_, weights_, uses_, rows_, floor, timing, resident_limit_, pricing_.passes()}, &choice);
     if (kept.changed) {
       EvaluatedPlan placed = fit_device(evaluate(choice, FixedTiers::demote), std::move(kept.promoted), &choice);
       if (placed.feasible && better_than_floor(placed, floor)) floor = std::move(placed);

@@ -5,15 +5,16 @@
 
 namespace flyx {
 
-ReplyText::ReplyText(const Tokenizer& tok, std::vector<std::string> stop, TextSink sink)
+ReplyText::ReplyText(const Tokenizer& tok, std::vector<std::string> stop, TextSink sink, bool eager_tokens)
     : tok_(tok), stop_(std::move(stop)), sink_(std::move(sink)), decoder_(&tok) {
   for (const auto& s : stop_) longest_stop_ = std::max(longest_stop_, s.size());
+  eager_tokens_ = eager_tokens && longest_stop_ == 0;
 }
 
 void ReplyText::show(std::string_view text) {
-  if (text.empty()) return;
+  if (text.empty() && (!eager_tokens_ || published_ == tokens_.size())) return;
   shown_bytes_ += text.size();
-  size_t k = published_;
+  size_t k = eager_tokens_ ? tokens_.size() : published_;
   while (k < tokens_.size() && token_end_[k] <= shown_bytes_) ++k;
   const int count = static_cast<int>(k - published_);
   if (lp_sink_)

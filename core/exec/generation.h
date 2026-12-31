@@ -77,6 +77,7 @@ struct GenerateRequest {
   bool park_previous = false;             // another conversation is giving up this slot
   int share_system_prefix = -1;           // last client-marked system boundary another resident slot can use
   bool ignore_eos = false;
+  bool stream_token_ids = false;  // deliver IDs immediately even when their text needs more bytes
   SamplingParams sampling;
   std::vector<std::string> stop;          // stop strings: generation ends before the first one
   std::vector<int32_t> stop_tokens;       // extra stop tokens (besides the model's end-of-sequence)

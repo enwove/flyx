@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The AVX-512 kernels of cold_q8.cpp's NVFP4 and Q8_0 dots, written once for their 4-product sum (Dot512: vpmaddubsw +
-// vpmaddwd, or AVX-512 VNNI's vpdpbusd) and instantiated by cold_q8_avx512.cpp and cold_q8_avx512vnni.cpp.  Included
-// only by those files, built for AVX-512 F/BW/DQ/VL; internal linkage throughout (cold_simd.h says why).  Every kernel
-// gives each input row the bits of its scalar form in cold_q8.cpp.
+// The AVX-512 kernels of cold_q8.cpp's NVFP4, Q8_0 and MXFP4 dots, written once for their 4-product sum (Dot512:
+// vpmaddubsw + vpmaddwd, or AVX-512 VNNI's vpdpbusd) and instantiated by cold_q8_avx512.cpp and cold_q8_avx512vnni.cpp.
+// Included only by those files, built for AVX-512 F/BW/DQ/VL; internal linkage throughout (cold_simd.h says why).
+// Every kernel gives each input row the bits of its scalar form in cold_q8.cpp.
 #pragma once
 
 #include "backends/cuda/runtime/offload/cold_q8_x86.h"
@@ -239,6 +239,61 @@ void q8_0_split512(const uint8_t* codes, const uint8_t* scales, const Packed& in
   for (int r = 0; r < M; ++r) out[r] = tree32_warp512(acc[r][0], acc[r][1]);
 }
 
+// One step of MXFP4 split planes: groups u..u+15, two a register, codes read as code + 12, one bfloat16 scale a group.
+template <int M, class Dot, int A>
+FLYX_SIMD_INLINE void mxfp4_split_step512(const uint8_t* codes, const uint8_t* scales, const Packed& in, int u,
+                                          int units, __m512i table, __m512 (*acc)[2]) {
+  // A group's 16 code bytes twice: the low nibbles are its first 16 weights, the high ones its last 16.
+  const __m512i twice = _mm512_setr_epi64(0, 1, 0, 1, 2, 3, 2, 3), high = _mm512_setr_epi64(0, 0, 4, 4, 0, 0, 4, 4);
+  const __m512i nibble = _mm512_set1_epi8(15);
+  __m512i w[8];
+  for (int i = 0; i < 8; ++i) {
+    const int g = u + 2 * i;
+    const uint8_t* at = codes + 16 * size_t(g);
+    __m512i q;
+    if (g + 1 < units)
+      q = _mm512_castsi256_si512(load256(at));
+    else if (g < units)
+      q = _mm512_zextsi128_si512(_mm_loadu_si128(reinterpret_cast<const __m128i*>(at)));
+    else
+      q = _mm512_setzero_si512();
+    const __m512i both = _mm512_srlv_epi64(_mm512_permutexvar_epi64(twice, q), high);
+    w[i] = _mm512_shuffle_epi8(table, _mm512_and_si512(both, nibble));
+  }
+  const __m512 dw =
+      _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(scale_bytes(scales, u, units)), 16));
+  const __m512i first = first_chunks(), second = second_chunks();
+  for (int r = 0; r < M; ++r) {
+    const int8_t* y = in.q[r] + 32 * size_t(u);
+    __m512i z[8];
+    for (int i = 0; i < 8; ++i) z[i] = Dot::sum4(w[i], load512(y + 64 * i));
+    const __m512i a = reduce4(z[0], z[1], z[2], z[3]), b = reduce4(z[4], z[5], z[6], z[7]);
+    const __m512i sum =
+        _mm512_add_epi32(_mm512_permutex2var_epi32(a, first, b), _mm512_permutex2var_epi32(a, second, b));
+    const __m512i s =
+        _mm512_sub_epi32(sum, times12_512(_mm512_add_epi32(load512(in.lo[r] + u), load512(in.hi[r] + u))));
+    const __m512 d = _mm512_loadu_ps(in.d[r] + u);
+    acc[r][A] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s), _mm512_mul_ps(d, dw), acc[r][A]);
+  }
+}
+
+template <int M, class Dot>
+void mxfp4_split512(const uint8_t* codes, const uint8_t* scales, const Packed& in, int cols, float* out) {
+  const __m512i table = _mm512_add_epi8(
+      _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4))), _mm512_set1_epi8(12));
+  __m512 acc[M][2];
+  for (int r = 0; r < M; ++r) acc[r][0] = acc[r][1] = _mm512_setzero_ps();
+  const int units = cols / 32;
+  int u = 0;
+  for (; u + 32 <= units; u += 32) {
+    mxfp4_split_step512<M, Dot, 0>(codes, scales, in, u, units, table, acc);
+    mxfp4_split_step512<M, Dot, 1>(codes, scales, in, u + 16, units, table, acc);
+  }
+  if (u < units) mxfp4_split_step512<M, Dot, 0>(codes, scales, in, u, units, table, acc);
+  if (u + 16 < units) mxfp4_split_step512<M, Dot, 1>(codes, scales, in, u + 16, units, table, acc);
+  for (int r = 0; r < M; ++r) out[r] = tree32_warp512(acc[r][0], acc[r][1]);
+}
+
 template <class Dot, size_t... I>
 constexpr SplitTiles nvfp4_split512_tiles(std::index_sequence<I...>) {
   return {&nvfp4_split512<int(I) + 1, Dot>...};
@@ -248,11 +303,18 @@ constexpr SplitTiles q8_0_split512_tiles(std::index_sequence<I...>) {
   return {&q8_0_split512<int(I) + 1, Dot>...};
 }
 
+template <class Dot, size_t... I>
+constexpr SplitTiles mxfp4_split512_tiles(std::index_sequence<I...>) {
+  return {&mxfp4_split512<int(I) + 1, Dot>...};
+}
+
 template <class Dot>
 const Q8Set* avx512_set() {
   static constexpr SplitTiles nv_split = nvfp4_split512_tiles<Dot>(std::make_index_sequence<kMaxTile>());
   static constexpr SplitTiles q8_split = q8_0_split512_tiles<Dot>(std::make_index_sequence<kMaxTile>());
-  static constexpr Q8Set set{&nvfp4_ggml512<Dot>, &q8_0_ggml512<Dot>, &nv_split, &q8_split, &pack_rows};
+  static constexpr SplitTiles mx_split = mxfp4_split512_tiles<Dot>(std::make_index_sequence<kMaxTile>());
+  static constexpr Q8Set set{&nvfp4_ggml512<Dot>, &q8_0_ggml512<Dot>, &nv_split, &q8_split, &mx_split, &pack_rows,
+                             &relu2_rows};
   return &set;
 }
 

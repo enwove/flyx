@@ -110,18 +110,9 @@ __device__ __forceinline__ float gelu_tanh(float v) {
 __device__ __forceinline__ float glu_act(int act, float v) {
   return act == FLYX_MOE_GELU_TANH ? gelu_tanh(v) : silu(v);
 }
-// FLYX_MOE_RELU2, relu(v)^2 (ops::relu2): no gate's half beside v.  limit > 0 (an act_limit):
-// (limit tanh(max(v, 0) / limit))^2, float32 tanhf then the square; a v <= 0 gives the +0 its product would, without
-// the quotient of a 0, which takes the division's slow path (half of the values are such).  A NaN stays one, as
-// ops::relu2's std::max keeps it (fmaxf would make it 0).
-__device__ __forceinline__ float relu2(float v, float limit = 0.f) {
-  if (limit > 0.f) {
-    const bool off = v <= 0.f;
-    const float t = limit * tanhf((off ? limit : v) / limit);
-    return off ? 0.f : __fmul_rn(t, t);
-  }
-  return v < 0.f ? 0.f : __fmul_rn(v, v);
-}
+// FLYX_MOE_RELU2, relu(v)^2 (ops::relu2): no gate's half beside v.  limit > 0: an act_limit.  situ_exact.h's sequence
+// in every kernel, whatever moe_situ says: the bits the CPU's experts have (cold_relu2).
+__device__ __forceinline__ float relu2(float v, float limit = 0.f) { return situ_exact::relu2(v, limit); }
 // A GLU's output from its gate g and up u, as swiglu_split computes it: situ_exact::situ(g, u, 0, 0) where `exact`
 // (moe_situ=exact) and the act is SiLU, else __fmul_rn(glu_act(act, g), u) (rounded to float32 before any bf16
 // split3 subtraction so fused producers cannot contract into FMA: numerics.md rule 2).  The NVFP4 gate|up GEMMs'

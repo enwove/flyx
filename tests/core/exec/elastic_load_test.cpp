@@ -121,18 +121,13 @@ int request_layout_tests(const std::string& path, EngineOptions options, bool mo
   options.kv_method = "exact";
   options.kv_ram = 0;
   std::string err;
-  auto rejects = [&](EngineOptions bad, const char* reason) {
+  {
+    auto bad = options;
+    bad.backend_options = qsa ? "expert_profile=1,qsa_stage=0" : "expert_profile=1";
     Engine engine;
-    err.clear();
-    const bool ok = engine.load(path, bad, &err);
-    check(!ok && !engine.bmodel() && err.find(reason) != std::string::npos,
-          std::string("reject before opening: ") + reason + " (" + err + ")");
-  };
-  auto bad = options;
-  bad.backend_options = qsa ? "expert_hybrid=3,qsa_stage=0" : "expert_hybrid=3";
-  rejects(bad, "expert_hybrid");
-  bad.backend_options = "expert_hybrid=0,expert_path=hybrid";
-  rejects(bad, "conflict");
+    check(!engine.load(path, bad, &err) && !engine.bmodel() && err.find("expert_profile") != std::string::npos,
+          "reject invalid profiling option before opening");
+  }
 
   std::vector<int32_t> greedy, sampled;
   for (const int width : {32, 64}) {

@@ -164,13 +164,6 @@ bool HybridPool::reserve_scratch(const HybridScratchShape& s) noexcept {
   return true;
 }
 
-bool HybridPool::reserve_whole(int max_I) noexcept {
-  if (max_I <= 0 || (max_I & 31)) return false;
-  HybridScratchShape s;
-  s.max_down_I = max_I;
-  return reserve_scratch(s);
-}
-
 void HybridPool::insert_plane_locked(Plane&& plane) {
   const uintptr_t p_base = reinterpret_cast<uintptr_t>(plane.base);
   const auto it = std::lower_bound(planes_.begin(), planes_.end(), p_base, [](const Plane& p, uintptr_t a) {
@@ -454,6 +447,12 @@ void HybridPool::remove(HybridMailbox* box) {
   std::lock_guard lead(lead_mu_);
   const uint64_t vid = visit_id_.load(std::memory_order_relaxed);
   if (vid != 0 && visits_[vid & 1].box == box) wait_current();
+  // A visit still waiting for a worker may hold a cache layer's host places.
+  const uint32_t bell = box->doorbell;
+  if ((box->ticket & ~kHybridRefused) != bell) {
+    std::atomic_thread_fence(std::memory_order_acquire);
+    hybrid_answer(box, bell | kHybridRefused);
+  }
   boxes_.erase(std::remove_if(boxes_.begin(), boxes_.end(), [&](const Box& b) { return b.box == box; }),
                boxes_.end());
   next_box_ = 0;
@@ -515,7 +514,8 @@ void HybridPool::quiesce() {
     if (active_snap_ && i < active_snap_->count) {
       active_snap_->items[i].seen.store(bell, std::memory_order_release);
     }
-    b.box->ticket = bell | kHybridRefused;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    hybrid_answer(b.box, bell | kHybridRefused);
   }
 }
 
@@ -547,7 +547,7 @@ bool HybridPool::take_chunk(int worker_index) {
       // marks the visit answered: until then the visit, and so its slot, stays the current one.
       if (v.done.fetch_add(1, std::memory_order_acq_rel) + 1 == gu_chunks) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        v.box->ticket = v.failed.load(std::memory_order_relaxed) ? (v.gen | kHybridRefused) : v.gen;
+        hybrid_answer(v.box, v.failed.load(std::memory_order_relaxed) ? (v.gen | kHybridRefused) : v.gen);
         v.answered.store(true, std::memory_order_release);
       }
       return true;
@@ -559,10 +559,9 @@ bool HybridPool::take_chunk(int worker_index) {
       const int j = next / per_job;
       run_chunk(v, next, worker_index);
       if (v.job_done[j].fetch_add(1, std::memory_order_acq_rel) + 1 == per_job) {
-        if (!v.failed.load(std::memory_order_relaxed)) {
-          // Exact IEEE-754 float32 SiTU (matching GPU moe_situ) or SwiGLU, then full float32-scaled 8-bit
-          // quantization (quantize_q8_cuda for Q4_K, prepare_cold_q8 otherwise; both matching GPU k_moe_stage_q8 0 ULP),
-          // or for a down of bf16 rows the values as they are, packed for its kernel.
+        if (!v.stage_in_chunk() && !v.failed.load(std::memory_order_relaxed)) {
+          // Exact SiTU, SwiGLU or gateless relu2, then the GPU's 8-bit quantization (quantize_q8_cuda for Q4_K,
+          // prepare_cold_q8 otherwise), or for a down of bf16 rows the values as they are, packed for its kernel.
           const HybridJob& hj = v.job[j];
           for (int r = 0; r < hj.rows; ++r) {
             const size_t q = size_t(hj.out_rows[r]);
@@ -573,7 +572,12 @@ bool HybridPool::take_chunk(int worker_index) {
               continue;
             }
             float* act = v.act_float.data() + q * size_t(v.I);
-            cold_situ_exact(gu, gu + v.I, v.I, v.situ_beta, v.situ_linear_beta, act);
+            if (!v.gateless) {
+              cold_situ_exact(gu, gu + v.I, v.I, v.situ_beta, v.situ_linear_beta, act);
+            } else if (!cold_relu2(gu, v.I, v.act_limit, act, isa_)) {
+              v.failed.store(true, std::memory_order_relaxed);  // not finite: the GPU computes the visit
+              break;
+            }
             if (v.down_dtype == FLYX_DT_GGML_Q4_K)
               quantize_q8_cuda(act, v.act_q8_cuda.data() + q * size_t(v.I / 256), v.I, isa_);
             else
@@ -583,7 +587,7 @@ bool HybridPool::take_chunk(int worker_index) {
         if (v.jobs_ready.fetch_add(1, std::memory_order_acq_rel) + 1 == jobs) {
           if (v.failed.load(std::memory_order_relaxed)) {
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            v.box->ticket = v.gen | kHybridRefused;
+            hybrid_answer(v.box, v.gen | kHybridRefused);
             v.answered.store(true, std::memory_order_release);
           } else {
             v.chunks.store(gu_chunks + v.down_chunks, std::memory_order_release);
@@ -600,7 +604,7 @@ bool HybridPool::take_chunk(int worker_index) {
       run_down_chunk(v, next - gu_chunks, worker_index);
       if (v.done.fetch_add(1, std::memory_order_acq_rel) + 1 == down_chunks) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        v.box->ticket = v.failed.load(std::memory_order_relaxed) ? (v.gen | kHybridRefused) : v.gen;
+        hybrid_answer(v.box, v.failed.load(std::memory_order_relaxed) ? (v.gen | kHybridRefused) : v.gen);
         v.answered.store(true, std::memory_order_release);
       }
     }
@@ -636,7 +640,7 @@ void HybridPool::run_chunk(Visit& v, int chunk, int worker_index) {
         ok = q4k_raw_project_cuda_exact(payload, p_row, half, v.K, q8_cu, hj.out_rows, hj.rows, gain, out, ld_out, c0,
                                         c1, p_isa);
       }
-    } else if (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4) {
+    } else if (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_MXFP4) {
       const ColdQ8* q8_in[kHybridMaxRows]{};
       const int q8_units = v.K / 32;
       for (int r = 0; r < hj.rows; ++r) q8_in[r] = v.in_q8.data() + size_t(hj.x_rows[r]) * size_t(q8_units);
@@ -660,6 +664,19 @@ void HybridPool::run_chunk(Visit& v, int chunk, int worker_index) {
       }
       ok = cold_split_project(dtype, payload, p_row, scales, s_row, c0, c1, v.K, q8_in, nullptr, hj.out_rows,
                               hj.rows, gain, out, ld_out, row_tmp.data(), isa_);
+    }
+    // A gateless up chunk owns whole 32-value input groups for the down projection, even in the last chunk.
+    // Stage them here, before job_done releases them, rather than serializing a whole row on the last worker.
+    if (ok && v.stage_in_chunk()) {
+      for (int r = 0; r < hj.rows; ++r) {
+        const size_t at = size_t(hj.out_rows[r]) * size_t(v.I) + size_t(c0);
+        float* act = v.act_float.data() + at;
+        if (!cold_relu2(v.gu_scratch.data() + at, c1 - c0, v.act_limit, act, isa_)) {
+          ok = false;
+          break;
+        }
+        prepare_cold_q8(act, v.act_q8.data() + at / 32, c1 - c0, isa_);
+      }
     }
     if (!ok) v.failed.store(true, std::memory_order_relaxed);
   } catch (...) {
@@ -691,7 +708,8 @@ void HybridPool::run_down_chunk(Visit& v, int chunk, int worker_index) {
         ok = q4k_raw_project_cuda_exact(payload, p_row, v.down_N, v.I, q8_cu, hj.out_rows, hj.rows, hj.down_gain, out,
                                         ld_out, c0, c1, p_isa);
       }
-    } else if (v.down_dtype == FLYX_DT_GGML_Q8_0 || v.down_dtype == FLYX_DT_GGML_NVFP4) {
+    } else if (v.down_dtype == FLYX_DT_GGML_Q8_0 || v.down_dtype == FLYX_DT_GGML_NVFP4 ||
+               v.down_dtype == FLYX_DT_GGML_MXFP4) {
       const ColdQ8* q8_in[kHybridMaxRows]{};
       const int q8_units = v.I / 32;
       for (int r = 0; r < hj.rows; ++r) q8_in[r] = v.act_q8.data() + size_t(hj.out_rows[r]) * size_t(q8_units);
@@ -763,24 +781,10 @@ bool HybridPool::lead() {
     // Awake until kAwakeMs past the last visit too, never shortening the launch's window (wake).
     awake_at_least(now_ns() + int64_t(kAwakeMs) * 1000000);
     std::atomic_thread_fence(std::memory_order_acquire);  // the visit's contents after its doorbell
-    if (!start(b, bell)) b.box->ticket = bell | kHybridRefused;
+    if (!start(b, bell)) hybrid_answer(b.box, bell | kHybridRefused);
     return true;
   }
   return false;
-}
-
-void HybridPool::set_mode(int rows, bool whole_pair) {
-  std::lock_guard lead(lead_mu_);
-  const int wide = rows >= kHybridTakeWideRows;
-  if (down_mode_[wide] == whole_pair) return;
-  down_mode_[wide] = whole_pair;
-  publish_arm(wide);
-}
-
-void HybridPool::publish_arm(int wide) {
-  const uint64_t prev = revision_[wide].load(std::memory_order_relaxed);
-  const uint64_t next = (((prev >> 2) + 1) << 2) | (uint64_t(down_mode_[wide]) << 1);
-  revision_[wide].store(next, std::memory_order_release);
 }
 
 bool HybridPool::start(Box& b, uint32_t bell) {
@@ -801,11 +805,14 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   if (up_dtype) {
     if (!block_ok(up_dtype, K) || !cold_hybrid_same_inputs(dtype, up_dtype) || N % 2 != 0) return false;
   }
+  const bool gateless = m.gateless != 0;
+  if (gateless && !cold_hybrid_gateless(dtype, up_dtype, down_dtype, m.act_limit)) return false;
   if (!down_dtype) {
     if (uint32_t(N) > m.N_max || uint32_t(N) > m.ld_out) return false;
   } else {
-    if (!cold_hybrid_whole_pair(dtype, down_dtype) || I <= 0 || 2 * I != N || !block_ok(down_dtype, I) ||
-        I > kColdSplitMaxK || down_N <= 0 || uint32_t(down_N) > m.N_max || uint32_t(down_N) > m.ld_out)
+    if (!cold_hybrid_whole_pair(dtype, down_dtype) || I <= 0 || I > kColdSplitMaxK ||
+        (gateless ? I : 2 * I) != N || !block_ok(down_dtype, I) || down_N <= 0 ||
+        uint32_t(down_N) > m.N_max || uint32_t(down_N) > m.ld_out)
       return false;
   }
   const uint64_t next_vid = visit_id_.load(std::memory_order_relaxed) + 1;
@@ -927,6 +934,8 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   v.I = I;
   v.situ_beta = m.situ_beta;
   v.situ_linear_beta = m.situ_linear_beta;
+  v.gateless = gateless;
+  v.act_limit = m.act_limit;
   if (down_dtype) {
     const int dcols = std::clamp(((down_N * jobs + target - 1) / target + 31) / 32 * 32, std::min(32, down_N), down_N);
     v.down_columns = dcols;

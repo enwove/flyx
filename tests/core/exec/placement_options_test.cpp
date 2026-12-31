@@ -9,11 +9,10 @@ int main() {
   const auto none = placement_options("");
   check(none.allow_host_compute && !none.force_host_compute && !none.disable_dense_cpu && none.pinned_host_mb == -1,
         "no option: the planner decides");
-  check(!placement_options("expert_hybrid=0").allow_host_compute, "expert_hybrid=0 forbids host compute");
-  check(!placement_options("expert_path=mapped").allow_host_compute, "... and expert_path=mapped");
-  for (const char* on : {"expert_hybrid=1", "expert_hybrid=2", "expert_path=hybrid", "dense_cpu=1"})
+  check(!placement_options("expert_path=mapped").allow_host_compute, "expert_path=mapped forbids host compute");
+  for (const char* on : {"expert_path=hybrid", "dense_cpu=1"})
     check(placement_options(on).force_host_compute, on);
-  check(!placement_options("expert_hybrid=auto").force_host_compute, "expert_hybrid=auto leaves it to the planner");
+  check(!placement_options("expert_path=auto").force_host_compute, "expert_path=auto leaves it to the planner");
   const auto off = placement_options("fusion=0,dense_cpu=0");
   check(off.disable_dense_cpu && off.allow_host_compute, "dense_cpu=0 concerns dense layers alone");
   check(placement_options("pinned_host_mb=2048").pinned_host_mb == 2048, "pinned_host_mb as given");

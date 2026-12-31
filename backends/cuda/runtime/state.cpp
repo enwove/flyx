@@ -105,6 +105,26 @@ bool mxfp4_block(const MoeBlock& f) {
   const std::vector<ExpertMatFormat> mats = expert_formats(f);
   return std::any_of(mats.begin(), mats.end(), [](const ExpertMatFormat& w) { return w.blocks(FLYX_DT_GGML_MXFP4); });
 }
+// Whether a MoE block's experts are gateless, both projections MXFP4 blocks with 8-bit inputs: what the models' sizing
+// (GenericWorkspaceDims::moe_pair) sees of gateless_passes_stage_up.
+bool gateless_q8_mxfp4(const MoeBlock& f) {
+  if (!f.gateless()) return false;
+  const auto takes = [](const ExpertMat& w) {
+    return w.blk.dtype == FLYX_DT_GGML_MXFP4 && w.blk.q8 && !w.blk.bf16 && !w.blk.mxfp8 && !w.blk.mxfp8_q8;
+  };
+  // A bound pass asks this on every launch. Only sizing can need a layer's description in place of its addresses.
+  if (f.gate_up.packed() && f.down.packed()) return takes(f.gate_up) && takes(f.down);
+  if (!f.described_experts) return false;
+  const auto mats = expert_formats(f);
+  return std::all_of(mats.begin(), mats.end(), [&](const ExpertMatFormat& w) { return w.planes.blk_data && takes(w.mat); });
+}
+// Whether moe_mxfp4_mxfp8_pass takes a gateless block's up and down by their blocks' scales.
+bool mxfp8_pass_block(const MoeBlock& f, const std::vector<ExpertMatFormat>& mats) {
+  const auto takes = [](const ExpertMatFormat& w) { return w.blocks(FLYX_DT_GGML_MXFP4) && w.mat.blk.q8; };
+  return std::all_of(mats.begin(), mats.end(), takes) &&
+         moe_mxfp4_mxfp8_scales_fit(f.n_experts, f.inter, f.expert_in()) &&
+         moe_mxfp4_mxfp8_scales_fit(f.n_experts, f.expert_in(), f.inter);
+}
 // A MoE block one of whose kernels takes stage_elems values of a whole chunk (moe.cu): MXFP4 pass experts (their 8-bit,
 // MXFP8 and bf16 rows) and experts in bf16 (moe_bf16_pass, from bf16_a).  GGML blocks of other types stage a chunk in
 // the 8-bit views alone (MoeScratch::q8_capacity) and NVFP4 experts keep chunks of 256.  By the experts' format, on
@@ -237,6 +257,10 @@ std::vector<PassRingCache> window_pass_ring_caches(const flyx_bmodel* m) {
   return out;
 }
 
+bool gateless_passes_stage_up(const flyx_bmodel* m, const MoeBlock& f, bool q8_passes) {
+  return q8_passes && m->opt.fusion && m->opt.kernels.moe_mmq && gateless_q8_mxfp4(f);
+}
+
 RowNeeds row_needs(const flyx_bmodel* m) {
   RowNeeds n;
   int k = 0;         // largest GEMM K
@@ -245,6 +269,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   bool has_rel_attn = false;
   bool mxfp4_moe = false, other_moe = false;         // sparse MoEs of MXFP4 pass experts, and the others
   bool gateless_mxfp4 = false, gated_mxfp4 = false;  // MoEs with MXFP4 experts, by their experts' gate
+  // (moe_mmq=0 asks for the kernels with the rounds' bits, in place of every pass kernel)
+  bool gateless_mxfp8 = m->opt.kernels.moe_pass_mxfp8 && m->opt.kernels.moe_mmq;
   bool nvfp4_moe = false;                            // ... with NVFP4 experts (not GGML blocks), on the device or cold
   bool cur_drafter = false;
   auto ks = [&](std::initializer_list<int> l) {
@@ -371,7 +397,10 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       }
       n.moe_nvfp4 |= has_nvfp4;
       (mxfp4_pass_block(*e) ? mxfp4_moe : other_moe) = true;
-      if (mxfp4_block(*e)) (e->gateless() ? gateless_mxfp4 : gated_mxfp4) = true;
+      if (mxfp4_block(*e)) {
+        (e->gateless() ? gateless_mxfp4 : gated_mxfp4) = true;
+        gateless_mxfp8 = gateless_mxfp8 && e->gateless() && mxfp8_pass_block(*e, mats);
+      }
       if (has_nvfp4) nvfp4_moe = true;
       if (e->router_in) n.act = std::max(n.act, e->hidden);  // the router's own input rows (moe_layer)
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
@@ -427,7 +456,19 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   n.target_k_max = target_k ? (target_k + 63) / 64 * 64 : n.k_max;
   n.moe_mxfp4 = mxfp4_moe && !other_moe;
   n.moe_mxfp4_q8_passes = n.moe_mxfp4 || (gateless_mxfp4 && !gated_mxfp4);
+  n.moe_mxfp4_mxfp8_passes = gateless_mxfp4 && gateless_mxfp8;
   n.moe_pass = (mxfp4_moe || other_moe) && !nvfp4_moe;
+  ws_sizing::MoePairWidths quoted{};  // the models' sizing, which sees no option
+  for (const Block& b : m->blocks)
+    if (const auto* e = std::get_if<MoeBlock>(&b)) {
+      n.moe_pair.take(e->hidden, e->latent, e->inter, e->gateless(),
+                      gateless_passes_stage_up(m, *e, n.moe_mxfp4_q8_passes));
+      // blocks=bf16 leaves no trace of the file's format in the bound matrices: such experts count as quoted staged,
+      // so that the floor names their carve.
+      quoted.take(e->hidden, e->latent, e->inter, e->gateless(),
+                  !m->opt.packed_blocks || (n.moe_mxfp4_q8_passes && gateless_q8_mxfp4(*e)));
+    }
+  n.moe_raw_up = n.moe_pair.pass_up > quoted.pass_up;
   const auto planes = [](const Lin& l) { return l.q != nullptr; };
   n.fp4 = true;
   for (size_t i = 0; i < m->blocks.size(); ++i) {
@@ -467,6 +508,7 @@ void bind_moe_stage(MoeScratch& sc, const MoeStageLayout& stage, uint8_t* base, 
   sc.prompt_q8_elems = stage.q8_elems;
   sc.chunk_rows = stage.chunk_rows;
   sc.mxfp4_passes = m->need.moe_mxfp4_q8_passes;
+  sc.mxfp8_passes = m->need.moe_mxfp4_mxfp8_passes;
   sc.group_rows = R;
   if (stage.a4) {
     sc.a4 = base;
@@ -506,8 +548,8 @@ MoeStageLayout moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
   return compute_moe_stage_layout(moe_stage_spec(m, R, prefill), R, prefill);
 }
 
-// Row buffers for R rows; `prefill`: ONLY the carried buffers that survive across layers (Class 5). All per-step
-// temporary buffers for prefill live in the fixed-VA paged workspace (carve_prefill_workspace / PagedRuntime).
+// Row buffers for R rows; prefill keeps the carried rows and buffers shared across nodes here. Each node's
+// temporaries live in the fixed-VA paged workspace (carve_prefill_workspace / PagedRuntime).
 // When !prefill (decode rounds), lays out the full round buffer set in the session arena.
 template <class Alloc>
 void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& alloc, const LayerMajor* lm = nullptr,
@@ -532,8 +574,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   const size_t loop_depth = lm ? size_t(std::max(lm->loop_depth, 1)) : size_t(n.max_bank);
 
   if (prefill) {
-    // Carried prefill buffers only; all per-step temporaries (including loop_msg) live in the paged workspace
-    // (carve_prefill_workspace). Class 5 (row_result) owns prefill x and every AttnRes/loop bank entry via the
+    // Class 5 (row_result) owns prefill x and every AttnRes/loop bank entry via the
     // streaming arena / ObjectTable (bind_rows.h / paged_row_banks.h), so carried row-bank slabs (res_bank,
     // prelude_*, loop_bank*) are deleted from prefill with no fallback; b->x is skipped iff Class 5 is active (S1).
     const bool paged_rows = paged::has_paged_row_results(m);
@@ -550,9 +591,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->hc_wide = carry_floats(size_t(n.hc_streams) * H);
       b->hc_inject = carry_floats(size_t(n.hc_streams));
     }
-    // An HC READ's side rows, which an MoE of its layer reads after other nodes (never the op workspace, which
-    // bind_op carves again for every node)
-    if (n.side) b->side = carry_floats(H);
+    // The side rows survive intervening nodes (bind_op carves the workspace anew), but the HC READ and
+    // its MoE run in the same step. The next sub-pass can reuse these R rows.
+    if (n.side) b->side = f(size_t(R) * H);
     if (n.feats && !paged_taps) b->feats = carry_floats(n.feats);  // DFlash2/DSpark taps live in feature_tap when paged
     if (n.per_layer) b->pli = carry_floats(n.per_layer);  // every layer reads its slice
     return;
@@ -663,9 +704,8 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     }
     // The experts' scores moe_prefetch guesses from, then the mixed rows moe_guess_scores reads the first of.
     b->moe_guess = f(size_t(n.moe_experts) + size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(H));
-    const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
-    const size_t gu_floats = size_t(R) * size_t(n.moe_topk) * gu_or_down;
-    b->moe_gu = f(gu_floats);
+    b->moe_gu_floats = size_t(ws_sizing::moe_pair_floats(R, n.moe_topk, n.moe_pair, /*prefill=*/false));
+    b->moe_gu = f(b->moe_gu_floats);
     b->moe_act = f(size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter));
     b->moe_sc.pairs = static_cast<int*>(alloc(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
     b->moe_sc.tasks = static_cast<MoeTask*>(
@@ -758,7 +798,6 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBu
   if (b.ple_ids) v.ple_ids = b.ple_ids + off * size_t(n.ple_heads);
   if (b.hc_wide) v.hc_wide = b.hc_wide + off * size_t(n.hc_streams) * H;
   if (b.hc_inject) v.hc_inject = b.hc_inject + off * size_t(n.hc_streams);
-  if (b.side) v.side = b.side + off * H;
   if (b.loop_msg) v.loop_msg = b.loop_msg + off * size_t(4) * H;
   return v;
 }
@@ -904,14 +943,10 @@ size_t prefill_part_floats(const flyx_bmodel* m, int R, int enclosing_rows) {
   return part;
 }
 
-// Whether a gated delta product's prefill passes spread a token set into gdn_chunk's pseudo-rows (gdn_layer):
-// fusion=0, where gdn_chunk takes them.  The fused pass writes the pseudo-rows from the in-projection's rows, and
-// without the chunked prefill the recurrence reads the token set at slot a's start.
-bool gdp_spreads(const flyx_bmodel* m) {
-  if (!m->need.gdp || m->opt.fusion) return false;
-  for (const GdnDims& gd : m->states.gdn)
-    if (gd.updates > 1 && gdn_chunk_takes(gd.one_update())) return true;
-  return false;
+// Only the fused chunked pass reads packed rows directly. A scalar recurrence needs its full token set,
+// and the unfused chunked pass also spreads those tokens into float32 pseudo-rows.
+bool gdp_packs(const flyx_bmodel* m, const GdnDims& gd) {
+  return gd.updates > 1 && m->opt.fusion && gdn_chunk_takes(gd.one_update());
 }
 
 static_assert(sizeof(MoeTask) == ws_sizing::kMoeTaskBytes, "MoeTask size must match op_sizing::kMoeTaskBytes");
@@ -964,6 +999,7 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   spec.moe_experts = n.moe_experts;
   spec.moe_topk = n.moe_topk;
   spec.moe_inter = n.moe_inter;
+  spec.moe_pair = n.moe_pair;
   spec.moe_latent = n.latent;
   spec.rows = R;
   spec.kind = kind;
@@ -984,18 +1020,19 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   }
   if (kind == WorkspaceOpKind::generic && !m->states.gdn.empty()) {
     const int Rg = std::max(R, gdn_chunk_rows());
-    const bool spread = gdp_spreads(m);
     for (const GdnDims& gd : m->states.gdn) {
+      if (gdp_packs(m, gd)) {
+        const size_t packed = ws_sizing::gdp_packed_layout(Rg, gd.nk, gd.nv, gd.dk, gd.dv, gd.updates).floats;
+        spec.gdp_pseudo_floats = std::max(spec.gdp_pseudo_floats, packed);
+        continue;
+      }
       const size_t set = GdnBufs::prefill(Rg, gd).floats();
       spec.gdn_pre_floats = std::max(spec.gdn_pre_floats, set);
-      if (spread) spec.gdp_token_floats = std::max(spec.gdp_token_floats, set);
-      if (gd.updates > 1) {
-        // a gated delta product's pseudo set and outputs; their sum is core's term (op_sizing::gdn_prefill_floats)
+      if (gd.updates > 1 && gdn_chunk_takes(gd.one_update())) {
         const GdnBufs pseudo = GdnBufs::pseudo(Rg, gd);
+        spec.gdp_token_floats = std::max(spec.gdp_token_floats, set);
         spec.gdp_pseudo_floats = std::max(spec.gdp_pseudo_floats, pseudo.floats());
         spec.gdp_out_floats = std::max(spec.gdp_out_floats, size_t(pseudo.rows_cap) * size_t(gd.nv) * size_t(gd.dv));
-        spec.gdn_pre_floats = std::max(
-            spec.gdn_pre_floats, size_t(ws_sizing::gdn_prefill_floats(R, gd.nk, gd.nv, gd.dk, gd.dv, gd.updates)));
       }
     }
   }
@@ -1106,6 +1143,7 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
   if (lay.latent_out.valid()) b->latent_out = lay.latent_out.ptr<float>(base);
   if (lay.bind_moe_stage) {
     b->moe_gu = lay.moe_gu.ptr<float>(base);
+    b->moe_gu_floats = lay.moe_gu.bytes / sizeof(float);
     b->moe_act = lay.moe_act.ptr<float>(base);
     b->moe_sc.pairs = lay.moe_pairs.ptr<int>(base);
     b->moe_sc.tasks = lay.moe_tasks.ptr<MoeTask>(base);
@@ -1206,7 +1244,7 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   if (enclosing_rows < 0) return fail("prefill_workspace_minimum: enclosing rows must not be negative");
   if (step_kind < -1 || step_kind > FLYX_RES_STEP_DRAFTER_ROUND)
     return fail("prefill_workspace_minimum: unknown step kind");
-  // Five of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
+  // Six of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
   // other mode, model and width names 0 (the manifest stands).  Whether one applies is read from what the load
   // settled (RowNeeds::load_q8, decode_once_from) in O(1); how much is the real carve of the step's ops at its rows
   // (carve_prefill_workspace, the function the pass carves by), never an estimate.
@@ -1232,10 +1270,11 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   //   without sm_120a's FP4 tensor cores), where the models' sizing, which cannot see the GPU, quotes the FP4
   //   planes and 256-row chunks of sm_120a (op_sizing::moe_stage_bytes): the stage lands in the carve of every op
   //   that takes the MoE's scratch, so the same kinds as decode-once name their carve.
-  // * A gated delta product's fusion=0 passes (gdp_spreads): gdn_conv and gdn_prep's token set beside the pseudo set
-  //   it is spread into, where the models' sizing quotes the fused pass's (the pseudo set and its outputs).  It lands
-  //   in the generic carve, so a layer step names its widest carve, and the embedding's and the head's steps their HC
-  //   generic carve.
+  // * A gated delta product without the packed scan needs its float32 token set. An unfused scan also
+  //   holds every pseudo-row and its output. The layer and any HC generic steps need their actual carve.
+  // * Gateless MXFP4 experts' raw up rows (RowNeeds::moe_raw_up) in a pass past a round's rows: the models' sizing
+  //   quotes passes that stage the activations in 8 bits, which fusion=0, moe_mmq=0 and blocks=bf16
+  //   passes do not (gateless_passes_stage_up).  The rows land in the same carves as the token set, so the same kinds name theirs.
   // -1 (any step) names the largest of its kinds' floors.
   PrefillStepFloorPolicy policy;
   policy.split_attention = m->opt.kernels.attention == kAttnSplit;
@@ -1247,7 +1286,10 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   policy.has_paged_drafter_context = has_paged_drafter_context(m);
   policy.has_generic_drafter_context =
       paged::paged_mtp_part_block(m) >= 0 || m->drafters.has(DrafterKind::kEagle4);
-  policy.gdp_token_set = gdp_spreads(m);
+  policy.gdp_token_set = m->need.gdp && std::any_of(m->states.gdn.begin(), m->states.gdn.end(), [&](const GdnDims& gd) {
+    return gd.updates > 1 && !gdp_packs(m, gd);
+  });
+  policy.moe_raw_up = m->need.moe_raw_up;
   *out_bytes = compute_prefill_workspace_minimum(
       rows, step_kind, policy, [&] { return uint64_t(prefill_max_workspace_bytes(m, rows, enclosing_rows)); },
       [&] {
@@ -2631,6 +2673,7 @@ static HybridMailbox* allocate_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   box->rows = layout.rows;
   box->K_max = layout.K_max;
   box->N_max = layout.N_max;
+  box->cache_busy = nullptr;
   box->doorbell = box->ticket = 0;
   return box;
 }
@@ -2823,13 +2866,12 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   if (H > 0) s->head_h = s->alloc<float>(size_t(H));
   alloc_state(m, s);
 
-  // Reserve the tiny (< 2 KiB) device-side hybrid records in seq_bytes whenever MoE offload is active so a later
+  // Reserve the device-side hybrid records in seq_bytes whenever MoE offload is active so a later
   // prefill -> decode phase switch that lazily activates the hybrid worker pool never allocates VRAM outside seq_bytes.
   if (m->cpu_execution && m->need.moe_topk > 0) {
     s->own.hybrid_visit = s->alloc<HybridVisit>(1);
     const int pairs = FLYX_MAX_ROWS * m->need.moe_topk;
     s->own.hybrid_ids = s->alloc<int>(size_t(pairs));
-    s->own.hybrid_copy = s->alloc<int>(size_t(pairs));
     if (!s->dry) CK(cudaMemset(s->own.hybrid_visit, 0, sizeof(HybridVisit)));
   }
   // Charge the mapped mailbox to the host arena even if a later plan first enables CPU work.
@@ -3195,7 +3237,7 @@ void seq_free(flyx_seq* s) {
 void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   if (!m || !s || s->dry || s->own.hybrid_box || !m->cpu_workers() || m->need.moe_topk <= 0) return;
   // build_seq charged the device records even if the first CPU work arrived on a later plan.
-  if (!s->own.hybrid_visit || !s->own.hybrid_ids || !s->own.hybrid_copy)
+  if (!s->own.hybrid_visit || !s->own.hybrid_ids)
     throw std::logic_error("missing per-session CPU work buffers");
   auto* box = allocate_hybrid_box(m, s);
   m->cpu_workers()->add(box);

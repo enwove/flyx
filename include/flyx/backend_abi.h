@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 154u
+#define FLYX_BACKEND_ABI_VERSION 156u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -95,12 +95,13 @@ typedef enum {
   FLYX_ACT_MXFP8 = 4,     /* MXFP4 weights, mxfp8/mxfp8: e4m3 values with a power-of-two scale per 32 (ops/dtype/ref.h:
                              round_mxfp8) on block-scaled tensor cores (SGLang's, FlashInfer's CUTLASS kernels) */
   FLYX_ACT_MXFP8_Q8 = 5,  /* MXFP4 weights, mxfp8/q8: FLYX_ACT_MXFP8's in prefill, FLYX_ACT_Q8's in rounds */
-  FLYX_ACT_F32 = 6,       /* float32 inputs in both, as they are (F32 or BF16 weights alone; the backends refuse
-                             it on any other dtype): routers and the small linears llama.cpp keeps in float32 (NemoChonk's
-                             router and indexer head weights).  Only on the weights read with float32 inputs: an MoE
-                             block's router, a DSA attention's index_w, a rel_attn block's sink_proj, k_conv_proj or
-                             v_conv_proj; the backends refuse it on any other weight.  models/ sets it; --activations
-                             never names it. */
+  FLYX_ACT_F32 = 6,       /* float32 inputs in both, as they are in rounds; a pass of more than FLYX_MAX_ROWS rows may
+                             take each as two bf16 parts, their sum within 2^-17 of it, never rounded to one (F32 or
+                             BF16 weights alone; the backends refuse it on any other dtype): routers and the small
+                             linears llama.cpp keeps in float32 (NemoChonk's router and indexer head weights).  Only on
+                             the weights read with float32 inputs: an MoE block's router, a DSA attention's index_w, a
+                             rel_attn block's sink_proj, k_conv_proj or v_conv_proj; the backends refuse it on any
+                             other weight.  models/ sets it; --activations never names it. */
 } flyx_activations;
 
 /* Host memory in pieces of one size: bytes go piece after piece, so
@@ -1293,6 +1294,14 @@ typedef enum {
                                     their sums in binary16); elsewhere its own */
 } flyx_prompt_attention;
 
+/* How prompt passes round the inputs of the target's and its MTP layer's routed experts. */
+typedef enum {
+  FLYX_PROMPT_EXPERTS_OWN = 0,  /* as the weights ask (flyx_weight::activations) */
+  FLYX_PROMPT_EXPERTS_MXFP8 = 1 /* e4m3 values with a power-of-two scale per 32 in place of 8-bit ones, where the
+                                   backend has kernels for it (CUDA: gateless MXFP4 experts on sm_120); elsewhere, and
+                                   in rounds, as the weights ask */
+} flyx_prompt_experts;
+
 typedef enum {
   FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST,
   FLYX_PLE_DISK /* rows read from the file on demand, through a row cache of ple_hot_bytes (none at 0) */
@@ -1354,6 +1363,7 @@ typedef struct {
   /* the core's reads of the model file during open() (NULL: read the mapping); valid until open() returns. */
   const flyx_file_reads* file_reads;
   int32_t prompt_attention; /* flyx_prompt_attention (0 = the backend's own); a backend option naming it wins */
+  int32_t prompt_experts;   /* flyx_prompt_experts (0 = as the weights ask); a backend option naming it wins */
 } flyx_open_options;
 
 /* What a session's own state lets one prefill pass take
@@ -1877,6 +1887,15 @@ typedef struct {
 #define FLYX_ROUND_GRAPHS_OWN 1u   /* a sequence's own rounds */
 #define FLYX_ROUND_GRAPHS_BATCH 2u /* rounds of several sequences in one launch */
 
+/* A decode cache may start with vacant slots. Only a complete, pinned host mirror retained across the move
+ * can stand in for a slot. A single-copy move or an expert already present on device stays eager.
+ * The caller permits demand fills. The backend reports which slots it actually left vacant. */
+typedef enum {
+  FLYX_EXPERT_EAGER = 0,
+  FLYX_EXPERT_ON_DEMAND = 1,
+  FLYX_EXPERT_VACANT = 2
+} flyx_expert_fill;
+
 /* executable pass publication for enter_prefill and enter_decode. */
 typedef struct {
   uint32_t struct_size;
@@ -1926,6 +1945,7 @@ typedef struct {
    * leaves out as room for the plan's weights: while the plan is bound the backend captures no graph of it, and it
    * destroys those it holds before the plan's weights move in.  enter_prefill: ignored. */
   uint32_t round_graphs;
+  uint8_t* expert_fill;               /* in/out flyx_expert_fill[n_objects] by manifest id, NULL = all eager */
 } flyx_res_pass_plan;
 
 /* separated GPU compute, H2D/D2H copy, and CPU stage telemetry from the last paged pass. */
@@ -1966,8 +1986,8 @@ typedef struct flyx_prefetch_req {
   int32_t n_prev;
 } flyx_prefetch_req;
 
-/* Two experts of one layer that changed places (expert_cache_moves): the resource plan keys (flyx_res_object::key) of
- * the one that left its device bytes (for host memory, or for the other's slot), and of the one that took them. */
+/* A cache slot's old and new assignments (flyx_res_object::key), in exchange order. A vacancy has an assignment
+ * too. Its first fill may leave the assignment unchanged (equal keys). */
 typedef struct flyx_expert_move {
   uint64_t out_key, in_key;
 } flyx_expert_move;
@@ -1982,7 +2002,7 @@ typedef struct flyx_expert_cache_stats {
   uint64_t rounds;            /* layer visits that planned the cache */
   uint64_t hits;              /* routed experts found in a slot */
   uint64_t fills;             /* ... copied into one */
-  uint64_t mapped;            /* ... read from host memory: more of them than there are slots */
+  uint64_t mapped;            /* ... read from host memory: no slot available or assigned to the CPU */
   uint64_t route_reads;       /* binds that waited for the prompt's routes to order a layer's slots */
 } flyx_expert_cache_stats;
 

@@ -31,6 +31,7 @@
 #include "core/session/session.h"
 #include "tests/common/check.h"
 #include "tests/common/decode_home.h"
+#include "tests/common/stderr_capture.h"
 
 namespace flyx::test {
 
@@ -185,18 +186,6 @@ inline std::unique_ptr<Session> prompted_session(Engine* e, const std::vector<in
   *position = r.position;
   *next = r.tokens[0];
   return s;
-}
-
-// The number the backend's report (verbose, as a model closes) gives right before `key`, summed over the report's
-// lines that have it; -1 where none does.
-inline long reported_before(const std::string& log, const std::string& key) {
-  long total = -1;
-  for (size_t at = log.find(key); at != std::string::npos; at = log.find(key, at + 1)) {
-    size_t b = at;
-    while (b > 0 && log[b - 1] >= '0' && log[b - 1] <= '9') --b;
-    if (b < at) total = std::max(total, 0L) + std::stol(log.substr(b, at - b));
-  }
-  return total;
 }
 
 // What a model is to report of the DSpark drafting of its rounds of several sequences on the two-stage head
@@ -818,7 +807,6 @@ using flyx::test::same_round;
 using flyx::test::DecodeHome;
 using flyx::test::prompt_passes;
 using flyx::test::prompted_session;
-using flyx::test::reported_before;
 using flyx::test::DraftTally;
 using flyx::test::g_draft_tally;
 using flyx::test::tally_drafts;

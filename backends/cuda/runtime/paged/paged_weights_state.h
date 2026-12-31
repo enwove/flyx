@@ -487,6 +487,15 @@ struct ColdCpuLayerFit {
 void sync_hybrid_planes(PagedWeightsState& st, const ObjectTable& tbl);
 ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& moe, const PagedGroupLayout& lo,
                                         HybridScratchShape* scratch, int* max_K, int* max_N);
+// Whether the CPU can compute, whole and to the GPU's bits, part of the experts a round's cache plan misses in such a
+// layer (ExpertCacheSplit): latent experts with no gate, MXFP4 on 8-bit inputs.  Independent of cold_cpu_projection_fit:
+// these layers' cold experts stay the GPU's in every plan.  Adds what they need of the scratch as that does.
+bool cache_split_fit(const MoeBlock& moe, const PagedGroupLayout& lo, HybridScratchShape* scratch, int* max_K,
+                     int* max_N);
+// Whether the options allow that split (automatic or explicit hybrid, with copies beside the rounds),
+// and whether layer `li`'s rounds then make it: never the drafter's own layer.
+bool cache_split_asked(const flyx_bmodel* m);
+bool layer_splits_misses(const flyx_bmodel* m, const PagedWeightsState& st, size_t li);
 bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string* why = nullptr);
 
 // weight_bind.cpp

@@ -6,8 +6,10 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/interfaces/hybrid_limits.h"
 #include "core/plan/decode_layout.h"
 #include "core/plan/pageable_stage.h"
+#include "flyx/cold_split.h"
 
 namespace flyx::plan {
 
@@ -38,6 +40,8 @@ class ColdSplits {
 
   // The layers whose split wins, their costs stated in the plan.
   std::unordered_set<int> choose() {
+    if (speeds_.cache_split_measured)
+      for (const auto& [layer, top_k] : d_->caches) price_cache_misses(layer, top_k);
     for (size_t s = 0; s < t_.manifest().steps.size(); ++s) price_step(s);
     std::unordered_set<int> won;
     for (const auto& [layer, l] : layers_) {
@@ -45,14 +49,34 @@ class ColdSplits {
                         (t_.problem.rows == 1 || l.split_round_ms <= l.gpu_round_ms * 1.02);
       if (!wins) continue;
       won.insert(layer);
-      auto& stated = d_->walk.cold_splits;
-      if (size_t(layer) >= stated.size()) stated.resize(size_t(layer) + 1);
-      stated[size_t(layer)] = l.costs;
+      state_split(layer, l.costs);
     }
     return won;
   }
 
  private:
+  void state_split(int layer, const flyx_cold_split& costs) {
+    auto& stated = d_->walk.cold_splits;
+    if (size_t(layer) >= stated.size()) stated.resize(size_t(layer) + 1);
+    stated[size_t(layer)] = costs;
+  }
+
+  // A cached layer hands off whole misses while retaining the GPU addresses of its experts.
+  // Skip the mailbox if even a full set of distinct misses cannot benefit.
+  void price_cache_misses(int layer, int top_k) {
+    constexpr uint32_t need = FLYX_COLD_CAP_GPU_MAPPED | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT;
+    if (size_t(layer) >= speeds_.cold_layer_caps.size()) return;
+    if ((speeds_.cold_layer_caps[size_t(layer)] & (need | FLYX_COLD_CAP_CPU_GATE_UP)) != need) return;
+    const auto it = t_.facts.layer_work.find(layer);
+    if (it == t_.facts.layer_work.end()) return;
+    const auto& w = it->second;
+    const auto& group = t_.object(t_.facts.experts.at(layer).front());
+    if (group.expert_count != 1 || w.moe_flops_per_route <= 0.0) return;
+    const auto policy = speeds_.cold_split_costs(double(group.bytes), w.moe_flops_per_route, w.moe_hidden);
+    if (cold_split::choose_cache(policy, 1, top_k, top_k, nullptr, std::min(top_k, interfaces::kHybridMaxJobs)))
+      state_split(layer, policy);
+  }
+
   struct Layer {
     flyx_cold_split costs{};
     double gpu_one_ms = 0.0, split_one_ms = 0.0;      // at one row

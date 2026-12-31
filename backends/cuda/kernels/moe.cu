@@ -3931,7 +3931,7 @@ void pass_gather_copy(const GroupedGatherPlanes& planes, const int* order, const
 }
 
 static void hybrid_finish_bf16(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st) {
-  if (a.act_bf16 || !a.xf || !a.out || (!a.gt.group_base && !a.W))
+  if (!a.xf || !a.out || (!a.gt.group_base && !a.W))
     throw std::logic_error("hybrid_finish: bf16 experts take and give float32 rows");
   if (pairs <= 0) return;
   const dim3 grid(ceil_div(fuse_act ? a.I : a.N, kMoeWarps * (fuse_act ? kBf16GuCols : kBf16DownCols)), pairs);
@@ -3947,10 +3947,11 @@ void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, c
   if (pairs > 0) ops->hybrid_finish(a, fuse_act, pairs, st);
 }
 
-template <bool MINS>
+template <bool MINS, bool RELU2>
 __global__ void __launch_bounds__(256)
     k_hybrid_stage_q8_late(const HybridVisit* __restrict__ visit, const float* __restrict__ x, int ldx, int K,
-                           int8_t* __restrict__ q8_a, float* __restrict__ q8_d, float* __restrict__ q8_s) {
+                           int8_t* __restrict__ q8_a, float* __restrict__ q8_d, float* __restrict__ q8_s,
+                           float limit) {
   const HybridVisit& v = *visit;
   const int q = int(blockIdx.x);
   if (!v.late || q >= v.count) return;
@@ -3966,6 +3967,8 @@ __global__ void __launch_bounds__(256)
       const float* src = x + row_at + size_t(grp) * 32 + 4 * sub;
       if (aligned4) val = *reinterpret_cast<const float4*>(src);
       else val = make_float4(src[0], src[1], src[2], src[3]);
+      if constexpr (RELU2)
+        val = make_float4(relu2(val.x, limit), relu2(val.y, limit), relu2(val.z, limit), relu2(val.w, limit));
     }
     float m = fmaxf(fmaxf(fabsf(val.x), fabsf(val.y)), fmaxf(fabsf(val.z), fabsf(val.w)));
 #pragma unroll
@@ -3990,12 +3993,12 @@ __global__ void __launch_bounds__(256)
 }
 
 void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act, int K, const MoeScratch& sc,
-                          int pairs, cudaStream_t st, bool mins) {
+                          int pairs, cudaStream_t st, bool mins, bool gateless, float act_limit) {
   if (pairs <= 0) return;
-  if (mins && sc.q8_s)
-    k_hybrid_stage_q8_late<true><<<pairs, 256, 0, st>>>(visit, act, ld_act, K, sc.q8_a, sc.q8_d, sc.q8_s);
-  else
-    k_hybrid_stage_q8_late<false><<<pairs, 256, 0, st>>>(visit, act, ld_act, K, sc.q8_a, sc.q8_d, nullptr);
+  const bool sums = mins && sc.q8_s;
+  const auto kernel = gateless ? (sums ? k_hybrid_stage_q8_late<true, true> : k_hybrid_stage_q8_late<false, true>)
+                               : (sums ? k_hybrid_stage_q8_late<true, false> : k_hybrid_stage_q8_late<false, false>);
+  kernel<<<pairs, 256, 0, st>>>(visit, act, ld_act, K, sc.q8_a, sc.q8_d, sums ? sc.q8_s : nullptr, act_limit);
 }
 
 void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st) {
@@ -4192,6 +4195,17 @@ size_t act8_values(int r0, int top_k, int K) { return size_t(r0) * top_k * K; }
 size_t act8_scales(int rows, int r0, int top_k, int K, size_t sb) {
   return size_t(rows) * top_k * K + size_t(r0) * top_k * (K / 32) * sb;
 }
+
+void stage_mxfp8(const float* x, int ldx, int K, int rows, const MoeScratch& sc, const Launch& L) {
+  launch_dependent(k_moe_stage_mxfp8, dim3(rows), dim3(256), L, x, ldx, K, reinterpret_cast<uint8_t*>(sc.q8_a),
+                   reinterpret_cast<uint8_t*>(sc.q8_d));
+}
+// act8 in MXFP8 a chunk at a time: each chunk's scales from a 4-byte word, as the down pass reads them
+void check_mxfp8_chunks(int rows, int chunk, int top_k, int K) {
+  if (rows > chunk && size_t(chunk) * size_t(top_k) * size_t(K / 32) % 4)
+    throw std::runtime_error("moe_gate_up, moe_down: MXFP8 inputs staged for the down GEMM in chunks whose scales start "
+                             "off 4-byte words");
+}
 }  // namespace
 
 // Bank calls operate on grouped tiles of up to a whole pass (or a single-row direct dp4a pass with bank bounds;
@@ -4228,8 +4242,8 @@ void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch
 }
 
 // moe_bank_gate_up's and moe_down_rows's packed path, ahead of which no other path takes W in a pass (NVFP4's 8-bit
-// view, MXFP8 or bf16) but the 8-bit MXFP4 pass kernels, whose sums are the prompt MMQ kernel's bits at every tile
-// shape: neither's bits depend on a count of experts.
+// view, MXFP8 or bf16) but the MXFP4 pass kernels of 8-bit experts, whose sums are the same bits at every tile shape
+// (with 8-bit inputs the prompt MMQ kernel's): none's bits depend on a count of experts.
 bool moe_pass_mmq_weights(const ExpertMat& W, const KernelOptions& o) {
   if (!W.packed() || !W.blk.q8 || W.blk.mxfp8 || W.blk.mxfp8_q8 || W.blk.bf16 || !o.moe_mmq) return false;
   blocks_init();
@@ -4286,10 +4300,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
         W.n_experts > sc->max_experts || top_k > sc->max_top_k)
       throw std::runtime_error("moe_gate_up: MXFP8 inputs on MXFP4 experts with the MoE scratch alone");
     const int chunk = std::max(1, sc->chunk_rows);
-    // act8 a chunk at a time: each chunk's scales from a 4-byte word, as the down pass reads them
-    if (act8 && rows > chunk && size_t(chunk) * size_t(top_k) * size_t(I / 32) % 4)
-      throw std::runtime_error("moe_gate_up: MXFP8 inputs staged for the down GEMM in chunks whose scales start off "
-                               "4-byte words");
+    if (act8) check_mxfp8_chunks(rows, chunk, top_k, I);
     int grouped = 0;
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0), M = rc * top_k;
@@ -4297,7 +4308,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
         throw std::runtime_error("moe_gate_up: MXFP8 rows past the scratch");
       auto* xa = reinterpret_cast<uint8_t*>(sc->q8_a);
       auto* xs = reinterpret_cast<uint8_t*>(sc->q8_d);
-      launch_dependent(k_moe_stage_mxfp8, dim3(rc), dim3(256), L, x + size_t(r0) * ldx, ldx, K, xa, xs);
+      stage_mxfp8(x + size_t(r0) * ldx, ldx, K, rc, *sc, L);
       const int* ec = eidx + size_t(r0) * top_k;
       // a prefill pass the pass kernels (one sum an output in K's order, any tile), a round the K-split ones
       const int bm = pass ? moe_mxfp4_mxfp8_pass_rows(M, W.n_experts) : moe_mxfp4_bm(M, W.n_experts);
@@ -4345,25 +4356,38 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     return grouped;
   }
   // MXFP4 experts with 8-bit inputs in a prefill pass of a scratch of mxfp4_passes: the pass kernels (one sum an output
-  // in K's order, any tile)
+  // in K's order, any tile), in MXFP8 where the scratch says so (mxfp8_passes)
   if (W.packed() && pass && W.blk.dtype == FLYX_DT_GGML_MXFP4 && W.blk.q8 && !q8_ready && !act_bf16 &&
       moe_mxfp4_q8_passes(L, sc)) {
     if (!sc || !sc->tasks || !sc->pairs || !sc->q8_a || !sc->q8_d || W.n_experts > sc->max_experts ||
         top_k > sc->max_top_k)
       throw std::runtime_error("moe_gate_up: 8-bit inputs on MXFP4 experts in a pass with the MoE scratch alone");
     const int chunk = std::max(1, sc->chunk_rows);
+    const bool mxfp8 = sc->mxfp8_passes;
+    if (act8 && mxfp8) check_mxfp8_chunks(rows, chunk, top_k, I);
     int grouped = 0;
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0), M = rc * top_k;
       if (sc->q8_capacity() < size_t(rc) * size_t(K))
         throw std::runtime_error("moe_gate_up: 8-bit rows past the scratch");
       // the rows in 8 bits as the GGML experts' packed path stages them (BankRange::staged: once for a pass's banks)
-      if (stage_inputs(bank.staged, MoeStaged::q8, rc, rows))
-        moe_stage_q8(x + size_t(r0) * ldx, ldx, K, rc, *sc, false, st);
-      const int bm = moe_mxfp4_q8_pass_rows(M, W.n_experts, !act8);
+      if (stage_inputs(bank.staged, mxfp8 ? MoeStaged::mxfp8 : MoeStaged::q8, rc, rows)) {
+        if (mxfp8) stage_mxfp8(x + size_t(r0) * ldx, ldx, K, rc, *sc, L);
+        else moe_stage_q8(x + size_t(r0) * ldx, ldx, K, rc, *sc, false, st);
+      }
+      const int bm = mxfp8 ? moe_mxfp4_mxfp8_pass_rows(M, W.n_experts)
+                           : moe_mxfp4_q8_pass_rows(M, W.n_experts, !act8);
       group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, bm, sc, st, first, opts(L).moe_group_wide);
       grouped = rc == rows ? bm : 0;
       float* oc = act8 ? nullptr : out + size_t(r0) * top_k * ld_out;
+      if (mxfp8) {
+        moe_mxfp4_mxfp8_pass(fuse_act, false, bm, reinterpret_cast<const uint8_t*>(sc->q8_a),
+                             reinterpret_cast<const uint8_t*>(sc->q8_d), W, N_work, I, K, *sc,
+                             max_work_tiles(M, W.n_experts, bm), top_k, mact, oc, ld_out, L,
+                             act8 ? act8 + act8_values(r0, top_k, I) : nullptr,
+                             act8 ? act8 + act8_scales(rows, r0, top_k, I, 1) : nullptr, gt);
+        continue;
+      }
       // act8: the down GEMM's inputs, int8 values and float32 scales
       int8_t* oq = act8 ? reinterpret_cast<int8_t*>(act8 + act8_values(r0, top_k, I)) : nullptr;
       float* os = act8 ? reinterpret_cast<float*>(act8 + act8_scales(rows, r0, top_k, I, sizeof(float))) : nullptr;
@@ -4538,10 +4562,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
     if (W.blk.dtype != FLYX_DT_GGML_MXFP4 || !has_down)
       throw std::runtime_error("moe_down: MXFP8 inputs on MXFP4 experts with the MoE scratch alone");
     const int chunk = std::max(1, sc->chunk_rows);
-    // act8 a chunk at a time: each chunk's scales from a 4-byte word, as the pass kernel reads them
-    if (act8 && rows > chunk && size_t(chunk) * size_t(top_k) * size_t(K / 32) % 4)
-      throw std::runtime_error("moe_down: MXFP8 inputs staged by the gate|up GEMM in chunks whose scales start off "
-                               "4-byte words");
+    if (act8) check_mxfp8_chunks(rows, chunk, top_k, K);
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0), M = rc * top_k;
       if (sc->stage_elems < size_t(M) * size_t(K)) throw std::runtime_error("moe_down: MXFP8 rows past the scratch");
@@ -4551,9 +4572,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       auto* ss = reinterpret_cast<uint8_t*>(sc->q8_d);
       const uint8_t* xa = act8 ? act8 + act8_values(r0, top_k, K) : sq;
       const uint8_t* xs = act8 ? act8 + act8_scales(rows, r0, top_k, K, 1) : ss;
-      if (!act8)
-        launch_dependent(k_moe_stage_mxfp8, dim3(M), dim3(256), L, act + size_t(r0) * top_k * ld_act, ld_act, K, sq,
-                         ss);
+      if (!act8) stage_mxfp8(act + size_t(r0) * top_k * ld_act, ld_act, K, M, *sc, L);
       const int bm = pass ? moe_mxfp4_mxfp8_pass_rows(M, W.n_experts) : moe_mxfp4_bm(M, W.n_experts);
       if (rc != rows || !tiles_serve(grouped, bm, rc)) group_tasks(ec, M, W.n_experts, bm, sc, st, first);
       const int mt = max_work_tiles(M, W.n_experts, bm);
@@ -4603,6 +4622,9 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
     if (sc->down16) throw std::logic_error("moe_pairs_f16: MXFP4 experts' pass kernels write float32 pairs");
     const int chunk = std::max(1, sc->chunk_rows);
     if (q8_ready && rows > chunk) throw std::runtime_error("moe_down: q8_ready requires a single staged Q8 chunk");
+    const bool mxfp8 = sc->mxfp8_passes;
+    if (q8_ready && mxfp8) throw std::logic_error("moe_down: int8 rows staged for a pass of MXFP8 inputs");
+    if (act8 && mxfp8) check_mxfp8_chunks(rows, chunk, top_k, K);
     for (int r0 = 0; r0 < rows; r0 += chunk) {
       const int rc = std::min(chunk, rows - r0), M = rc * top_k;
       if (!act8 && sc->q8_capacity() < size_t(M) * size_t(K))
@@ -4610,19 +4632,29 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       const int* ec = eidx + size_t(r0) * top_k;
       // the rows in 8 bits: as moe_gate_up (act8) or swiglu_moe_q8 (q8_ready) staged them, else staged here
       // (BankRange::staged: once for a pass's banks)
-      const int8_t* xa = act8 ? reinterpret_cast<const int8_t*>(act8 + act8_values(r0, top_k, K)) : sc->q8_a;
-      const float* xs =
-          act8 ? reinterpret_cast<const float*>(act8 + act8_scales(rows, r0, top_k, K, sizeof(float))) : sc->q8_d;
-      if (!act8 && !q8_ready && stage_inputs(dispatch.range.staged, MoeStaged::q8, rc, rows))
-        moe_stage_q8(act + size_t(r0) * top_k * ld_act, ld_act, K, M, *sc, false, st);
-      const int bm = moe_mxfp4_q8_pass_rows(M, W.n_experts, false);
+      const void* xa = act8 ? static_cast<const void*>(act8 + act8_values(r0, top_k, K)) : sc->q8_a;
+      const void* xs = act8 ? static_cast<const void*>(
+                                  act8 + act8_scales(rows, r0, top_k, K, mxfp8 ? sizeof(uint8_t) : sizeof(float)))
+                            : sc->q8_d;
+      if (!act8 && !q8_ready &&
+          stage_inputs(dispatch.range.staged, mxfp8 ? MoeStaged::mxfp8 : MoeStaged::q8, rc, rows)) {
+        const float* a = act + size_t(r0) * top_k * ld_act;
+        if (mxfp8) stage_mxfp8(a, ld_act, K, M, *sc, L);
+        else moe_stage_q8(a, ld_act, K, M, *sc, false, st);
+      }
+      const int bm = mxfp8 ? moe_mxfp4_mxfp8_pass_rows(M, W.n_experts) : moe_mxfp4_q8_pass_rows(M, W.n_experts, false);
       if (rc != rows || !tiles_serve(grouped, bm, rc))
         group_tasks(ec, M, W.n_experts, bm, sc, st, first, opts(L).moe_group_wide);
       // A deferred reduction (a bank of a staged pass) reads every pair of the call's rows from down_buf: this chunk's
       // at their own place.
       float* pairs = sc->down_buf + (dispatch.defer_reduce ? size_t(r0) * top_k * H : 0);
-      moe_mxfp4_q8_pass(false, true, bm, xa, xs, W, H, H, K, *sc, max_work_tiles(M, W.n_experts, bm), top_k,
-                        MoeAct{}, pairs, H, L, nullptr, nullptr, gt);
+      const int mt = max_work_tiles(M, W.n_experts, bm);
+      if (mxfp8)
+        moe_mxfp4_mxfp8_pass(false, true, bm, static_cast<const uint8_t*>(xa), static_cast<const uint8_t*>(xs), W, H, H,
+                             K, *sc, mt, top_k, MoeAct{}, pairs, H, L, nullptr, nullptr, gt);
+      else
+        moe_mxfp4_q8_pass(false, true, bm, static_cast<const int8_t*>(xa), static_cast<const float*>(xs), W, H, H, K,
+                          *sc, mt, top_k, MoeAct{}, pairs, H, L, nullptr, nullptr, gt);
       if (dispatch.defer_reduce) continue;
       if (sum_norm)
         weighted_sum(r0, rc, ec);

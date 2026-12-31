@@ -1532,6 +1532,7 @@ int mock_plan_facts(flyx_bmodel* /*m*/, flyx_plan_facts* out) {
   if (g_mock_probe->plan_facts_ret != 0) return g_mock_probe->plan_facts_ret;
   *out = {};
   out->cpu_gpu_order = g_mock_probe->pf_cpu_gpu_order;
+  out->cold_worker_threads = 8;
   out->exact_situ = g_mock_probe->pf_exact_situ;
   out->link = 52.0e9;
   out->link_mapped = g_mock_probe->pf_link_mapped;
@@ -1694,11 +1695,16 @@ void test_p1_single_probe_audit() {
   {
     const auto sp_both = probe_hardware(req);
     CHECK(sp_both.cpu_cold_bit_exact_with_gpu);
+    CHECK(sp_both.cache_split_measured);
+    st.pf_link_mapped = 0.0;
+    CHECK(!probe_hardware(req).cache_split_measured);
+    st.pf_link_mapped = 53.0e9;
   }
   st.pf_exact_situ = 0;
   {
     const auto sp_order_only = probe_hardware(req);
     CHECK(!sp_order_only.cpu_cold_bit_exact_with_gpu);
+    CHECK(!sp_order_only.cache_split_measured);
   }
   st.pf_cpu_gpu_order = 0;
   st.pf_exact_situ = 1;
@@ -1727,6 +1733,8 @@ void test_backend_facts_read_one_way() {
   req.api = &api;
   req.bmodel = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));
 
+  st.pf_cpu_gpu_order = 1;
+  st.pf_exact_situ = 1;
   st.pf_hybrid_dot = 90.0e9;  // the kernel alone, out of a large L3; beside the GPU the CPU reads 30 GB/s of the DDR
   const auto at_once = probe_hardware(req);
   CHECK(at_once.cpu_cold_bytes_per_ms == 30.0e6 && at_once.probed(SpeedParam::cpu_cold));
@@ -1735,10 +1743,12 @@ void test_backend_facts_read_one_way() {
   st.pf_hybrid_dot = 0.0, st.pf_gather_overhead_ms = 0.0, st.pf_gather_save_ms = 0.0;
   auto later = probe_hardware(req);
   CHECK(!later.probed(SpeedParam::cpu_cold) && later.gather_overhead_ms == 0.0);
+  CHECK(!later.cache_split_measured && at_once.cache_split_measured);
   const uint64_t version = later.version;
   st.pf_hybrid_dot = 90.0e9, st.pf_gather_overhead_ms = 0.057, st.pf_gather_save_ms = 0.012;
   read_backend_facts(api, req.bmodel, &later);
   CHECK(later.cpu_cold_bytes_per_ms == at_once.cpu_cold_bytes_per_ms && later.probed(SpeedParam::cpu_cold));
+  CHECK(later.cache_split_measured);
   CHECK(later.gather_overhead_ms == at_once.gather_overhead_ms);
   CHECK(later.gather_save_per_cold_ms == at_once.gather_save_per_cold_ms);
   CHECK(later.version == version + 1);

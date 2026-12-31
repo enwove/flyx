@@ -300,12 +300,19 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
   in.session_key = session_key(req, &body);
   std::string err;
   bool stream = false, include_usage = false;
-  if (!body.contains("prompt") || !body["prompt"].is_string())
-    return send_openai_error(res, 400, "prompt must be a string (lists of prompts are not supported)");
-  in.text = body["prompt"].get<std::string>();
+  const auto prompt = body.find("prompt");
+  if (prompt == body.end() || !(prompt->is_string() || prompt->is_array()))
+    return send_openai_error(res, 400, "prompt must be a string or an array of token IDs");
+  if (prompt->is_string()) in.text = prompt->get<std::string>();
+  else if (!parse_token_array(*prompt, "prompt", 0, &in.tokens, &err)) return send_openai_error(res, 400, err);
   in.gen.max_new_tokens = 16;  // the legacy Completions default, also used for max_tokens: null
   if (!read_common(body, &in, &stream, &include_usage, &err)) return send_openai_error(res, 400, err);
   if (!read_completions_logprobs(body, &in, &err)) return send_openai_error(res, 400, err);
+  if (!read_optional_bool(body, "prefix_reuse", &in.prefix_reuse, &err) ||
+      !read_optional_bool(body, "return_token_ids", &in.gen.stream_token_ids, &err))
+    return send_openai_error(res, 400, err);
+  const bool token_ids = in.gen.stream_token_ids;
+  if (token_ids && !stream) return send_openai_error(res, 400, "return_token_ids requires stream=true");
   const bool want_logprobs = in.gen.logprobs;
 
   AdmittedJob ad;
@@ -332,27 +339,28 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
   }
   auto sched_for_tok = ad.served.sched;
   stream_events(res, ad.job, ad.served.sched, ad.rec, kKeepAlive,
-                [id, created, model, include_usage, want_logprobs, sched_for_tok](httplib::DataSink& sink, auto& next) {
-                  auto chunk = [&](const std::string& text, const ojson& finish, const ojson& lp = nullptr) {
+                [id, created, model, include_usage, want_logprobs, token_ids, sched_for_tok](httplib::DataSink& sink,
+                                                                                          auto& next) {
+                  int text_offset = 0;
+                  auto chunk = [&](const JobEvent& ev, const ojson& finish) {
+                    ojson choice{{"index", 0}, {"text", ev.text}, {"logprobs", nullptr}, {"finish_reason", finish}};
+                    if (token_ids) choice["token_ids"] = ev.token_ids;
+                    if (want_logprobs && !ev.logprobs.empty())
+                      choice["logprobs"] = completions_logprobs_json(sched_for_tok->tokenizer(), ev.logprobs, &text_offset);
                     return sse_data(sink, completion_object(id, "text_completion", created, model,
-                                                            ojson::array({{{"index", 0},
-                                                                           {"text", text},
-                                                                           {"logprobs", lp},
-                                                                           {"finish_reason", finish}}})));
+                                                            ojson::array({std::move(choice)})));
                   };
                   const std::string text_prefix =
                       make_sse_prefix(id, "text_completion", created, model, "\"text\":");
                   constexpr std::string_view kTextSuffix = ",\"logprobs\":null,\"finish_reason\":null}]}\n\n";
                   std::string frame;
                   frame.reserve(text_prefix.size() + 128);
-                  int text_offset = 0;
                   JobEvent ev;
                   bool ok = true;
                   while (ok && next(&ev)) {
                     if (ev.kind == JobEvent::kContent) {
-                      if (want_logprobs && !ev.logprobs.empty()) {
-                        ok = chunk(ev.text, nullptr,
-                                   completions_logprobs_json(sched_for_tok->tokenizer(), ev.logprobs, &text_offset));
+                      if (token_ids || (want_logprobs && !ev.logprobs.empty())) {
+                        ok = chunk(ev, nullptr);
                       } else {
                         frame.assign(text_prefix);
                         append_json_string(&frame, ev.text);
@@ -362,7 +370,7 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
                     } else if (ev.kind == JobEvent::kError || ev.kind == JobEvent::kDone) {
                       return finish_openai_stream(
                           sink, ev, "prompt", "text_completion", id, created, model, include_usage,
-                          [&](const GenerateResult& r) { return chunk("", finish_reason(r, 0)); });
+                          [&](const GenerateResult& r) { return chunk(ev, finish_reason(r, 0)); });
                     }
                   }
                   return false;  // the client went away

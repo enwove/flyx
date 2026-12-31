@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The AVX2 kernels of cold_q8.cpp's NVFP4 and Q8_0 dots, written once for their 4-product sum (Dot: vpmaddubsw +
+// The AVX2 kernels of cold_q8.cpp's NVFP4, Q8_0 and MXFP4 dots, written once for their 4-product sum (Dot: vpmaddubsw +
 // vpmaddwd, or AVX-VNNI's vpdpbusd) and instantiated by cold_q8_avx2.cpp and cold_q8_avxvnni.cpp; the AVX-512 files
 // take the reductions and the packing from here.  Included only by those files, each built for AVX2 at least, and
 // everything here has internal linkage (cold_simd.h says why).  Every kernel gives each input row the bits of its
@@ -11,6 +11,7 @@
 #include <cstring>
 #include <utility>
 
+#include "backends/cuda/kernels/common/situ_exact.h"  // its constants alone: its functions are the baseline's
 #include "backends/cuda/runtime/offload/cold_simd.h"
 #include "ops/dtype/ggml.h"
 
@@ -282,6 +283,190 @@ void q8_0_split(const uint8_t* codes, const uint8_t* scales, const Packed& in, i
   for (int r = 0; r < M; ++r) out[r] = tree32_warp(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
 }
 
+// One step of MXFP4 split planes: groups u..u+7 (16 code bytes each: the low nibbles its first 16 weights, the high
+// ones its last 16) into streams 8A..8A+7, codes read as code + 12, one bfloat16 scale a group.
+template <int M, class Dot, int A>
+FLYX_SIMD_INLINE void mxfp4_split_step(const uint8_t* codes, const uint8_t* scales, const Packed& in, int u, int units,
+                                       __m256i table, __m256 (*acc)[4]) {
+  const __m256i nibble = _mm256_set1_epi8(15), high = _mm256_setr_epi64x(0, 0, 4, 4);
+  const bool whole = u + 8 <= units;
+  __m256i w[8];
+  for (int i = 0; i < 8; ++i) {
+    if (!whole && u + i >= units) {
+      w[i] = _mm256_setzero_si256();
+      continue;
+    }
+    const __m256i q = _mm256_broadcastsi128_si256(
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(codes + 16 * size_t(u + i))));
+    w[i] = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srlv_epi64(q, high), nibble));
+  }
+  __m128i bits;  // the 8 groups' scales
+  if (whole) {
+    bits = _mm_loadu_si128(reinterpret_cast<const __m128i*>(scales + 2 * size_t(u)));
+  } else {
+    alignas(16) uint8_t tail[16] = {};
+    std::memcpy(tail, scales + 2 * size_t(u), size_t(units - u) * 2);
+    bits = _mm_load_si128(reinterpret_cast<const __m128i*>(tail));
+  }
+  const __m256 dw = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(bits), 16));
+  for (int r = 0; r < M; ++r) {
+    const int8_t* y = in.q[r] + 32 * size_t(u);
+    __m256i p[8];
+    for (int i = 0; i < 8; ++i) p[i] = Dot::sum4(w[i], load256(y + 32 * i));
+    __m256i s0, s1;
+    half_sums(p, &s0, &s1);
+    const __m256i offset = times12(_mm256_add_epi32(load256(in.lo[r] + u), load256(in.hi[r] + u)));
+    const __m256i s = _mm256_sub_epi32(_mm256_add_epi32(s0, s1), offset);
+    const __m256 d = _mm256_loadu_ps(in.d[r] + u);
+    acc[r][A] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_mul_ps(d, dw), acc[r][A]);
+  }
+}
+
+template <int M, class Dot>
+void mxfp4_split(const uint8_t* codes, const uint8_t* scales, const Packed& in, int cols, float* out) {
+  const __m256i table = _mm256_add_epi8(
+      _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4))),
+      _mm256_set1_epi8(12));
+  __m256 acc[M][4];
+  for (int r = 0; r < M; ++r) acc[r][0] = acc[r][1] = acc[r][2] = acc[r][3] = _mm256_setzero_ps();
+  const int units = cols / 32;
+  int u = 0;
+  for (; u + 32 <= units; u += 32) {
+    mxfp4_split_step<M, Dot, 0>(codes, scales, in, u, units, table, acc);
+    mxfp4_split_step<M, Dot, 1>(codes, scales, in, u + 8, units, table, acc);
+    mxfp4_split_step<M, Dot, 2>(codes, scales, in, u + 16, units, table, acc);
+    mxfp4_split_step<M, Dot, 3>(codes, scales, in, u + 24, units, table, acc);
+  }
+  if (u < units) mxfp4_split_step<M, Dot, 0>(codes, scales, in, u, units, table, acc);
+  if (u + 8 < units) mxfp4_split_step<M, Dot, 1>(codes, scales, in, u + 8, units, table, acc);
+  if (u + 16 < units) mxfp4_split_step<M, Dot, 2>(codes, scales, in, u + 16, units, table, acc);
+  if (u + 24 < units) mxfp4_split_step<M, Dot, 3>(codes, scales, in, u + 24, units, table, acc);
+  for (int r = 0; r < M; ++r) out[r] = tree32_warp(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+}
+
+// One nonnegative Q8 row (the usual case after squared ReLU) can be the unsigned operand. Keep the E2M1 values
+// signed, with no offset to remove. A 128-bit lane holds one group's low or high nibbles, two groups per load.
+template <class Dot, bool Dense>
+FLYX_SIMD_INLINE __m256i mxfp4_pair_sums(const uint8_t* codes, const uint8_t* q, unsigned live, __m256i table) {
+  const __m256i mask = _mm256_set1_epi8(15);
+  __m256i p[4];
+  for (int i = 0; i < 4; ++i) {
+    if (!Dense && !(live & (1u << i))) {
+      p[i] = _mm256_setzero_si256();
+      continue;
+    }
+    const __m256i w = load256(codes + 32 * i);
+    const __m256i lo = _mm256_shuffle_epi8(table, _mm256_and_si256(w, mask));
+    const __m256i hi = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16(w, 4), mask));
+    const __m256i x = load256(q + 64 * i), y = load256(q + 64 * i + 32);
+    if constexpr (Dot::kInt32) {
+      p[i] = _mm256_add_epi32(Dot::sum4(x, lo), Dot::sum4(y, hi));
+    } else {
+      // Four products per int16, at most 4 * 127 * 12 in magnitude.
+      const __m256i s = _mm256_add_epi16(_mm256_maddubs_epi16(x, lo), _mm256_maddubs_epi16(y, hi));
+      p[i] = _mm256_madd_epi16(s, _mm256_set1_epi16(1));
+    }
+  }
+  const __m256i sums = _mm256_hadd_epi32(_mm256_hadd_epi32(p[0], p[1]), _mm256_hadd_epi32(p[2], p[3]));
+  return _mm256_permutevar8x32_epi32(sums, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+}
+
+template <class Dot>
+bool mxfp4_nonnegative(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,
+                       int count, const ColdQ8* x, int cols, uint8_t* buffer, float gain, float* out) {
+  // Eight groups at a time. The packed row's two sum arrays are unused here, leaving room for the live pair masks.
+  const int units = cols / 32;
+  auto* d = reinterpret_cast<float*>(buffer + size_t(units) * 32);
+  auto* live = reinterpret_cast<uint8_t*>(d + units);
+  for (int u = 0; u < units; u += 8) {
+    unsigned bits = 0;
+    for (int i = 0; i < 4; ++i) {
+      const int g = u + 2 * i;
+      const __m256i a = load256(x[g].q), b = load256(x[g + 1].q), both = _mm256_or_si256(a, b);
+      if (_mm256_movemask_epi8(both)) return false;
+      d[g] = x[g].d;
+      d[g + 1] = x[g + 1].d;
+      if (_mm256_testz_si256(both, both)) continue;
+      bits |= 1u << i;
+      auto* pair = reinterpret_cast<__m256i*>(buffer + size_t(g) * 32);
+      _mm256_storeu_si256(pair, _mm256_permute2x128_si256(a, b, 0x20));
+      _mm256_storeu_si256(pair + 1, _mm256_permute2x128_si256(a, b, 0x31));
+    }
+    live[u / 8] = uint8_t(bits);
+  }
+  const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4)));
+  for (int c = 0; c < count; ++c) {
+    const uint8_t* row = codes + size_t(c) * code_stride;
+    const uint8_t* scale = scales + size_t(c) * scale_stride;
+    __m256 acc[4]{};
+    for (int u = 0; u < units; u += 8) {
+      const uint8_t* w = row + size_t(u) * 16;
+      const uint8_t* q = buffer + size_t(u) * 32;
+      const unsigned bits = live[u / 8];
+      const __m256i s = bits == 15 ? mxfp4_pair_sums<Dot, true>(w, q, bits, table)
+                                   : mxfp4_pair_sums<Dot, false>(w, q, bits, table);
+      // Only skip the integer dot. Even a zero sum needs the original scale multiplication and FMA (0 * inf).
+      const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(scale + size_t(u) * 2));
+      const __m256 dw = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(b), 16));
+      __m256& a = acc[(u / 8) & 3];
+      a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_mul_ps(_mm256_loadu_ps(d + u), dw), a);
+    }
+    out[c] = gain * tree32_warp(acc[0], acc[1], acc[2], acc[3]);
+  }
+  return true;
+}
+
+// ---- the squared ReLU (cold_q8.cpp relu2_scalar) --------------------------------------------------------------------
+
+// situ_exact::tanh of eight values (a NaN stays one; relu2_rows uses no result of a value <= 0): its operations in its
+// order, every branch computed and each value's own taken.  2 a below ln2 / 2 goes through the series as it is, without
+// exp's reduction and scaling.
+FLYX_SIMD_INLINE __m256 tanh_positive(__m256 a) {
+  namespace se = situ_exact;
+  const auto all = [](float c) { return _mm256_set1_ps(c); };
+  const __m256 x = _mm256_add_ps(a, a), one = all(1.f);
+  const __m256 k = _mm256_round_ps(_mm256_mul_ps(x, all(se::kLog2e)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256 reduced = _mm256_fnmadd_ps(k, all(se::kLn2Lo), _mm256_fnmadd_ps(k, all(se::kLn2Hi), x));
+  const __m256 small = _mm256_cmp_ps(x, all(se::kHalfLn2), _CMP_LT_OQ);
+  const __m256 r = _mm256_blendv_ps(reduced, x, small);
+  __m256 p = all(se::kInvFact9);
+  for (const float c : {se::kInvFact8, se::kInvFact7, se::kInvFact6, se::kInvFact5, se::kInvFact4, se::kInvFact3, 0.5f,
+                        1.f})
+    p = _mm256_fmadd_ps(p, r, all(c));
+  p = _mm256_mul_ps(p, r);
+  // 2^k: k is 0 .. 26 below kTanhOne, and no value above it takes the result.
+  const __m256 scale =
+      _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(k), _mm256_set1_epi32(127)), 23));
+  const __m256 wide = _mm256_sub_ps(_mm256_mul_ps(_mm256_add_ps(one, p), scale), one);
+  const __m256 e = _mm256_blendv_ps(wide, p, small);
+  __m256 t = _mm256_div_ps(e, _mm256_add_ps(e, all(2.f)));
+  t = _mm256_blendv_ps(t, a, _mm256_cmp_ps(a, all(se::kTanhLinear), _CMP_LT_OQ));
+  return _mm256_blendv_ps(t, one, _mm256_cmp_ps(a, all(se::kTanhOne), _CMP_GE_OQ));
+}
+
+bool relu2_rows(const float* v, int n, float limit, float* out) {
+  const __m256 zero = _mm256_setzero_ps(), inf = _mm256_castsi256_ps(_mm256_set1_epi32(0x7f800000));
+  __m256 bad = zero;
+  if (limit > 0.f) {
+    const __m256 lim = _mm256_set1_ps(limit);
+    for (int i = 0; i < n; i += 8) {
+      const __m256 y = _mm256_loadu_ps(v + i), off = _mm256_cmp_ps(y, zero, _CMP_LE_OQ);
+      const __m256 t = _mm256_mul_ps(lim, tanh_positive(_mm256_div_ps(y, lim)));
+      const __m256 r = _mm256_andnot_ps(off, _mm256_mul_ps(t, t));
+      _mm256_storeu_ps(out + i, r);
+      bad = _mm256_or_ps(bad, _mm256_cmp_ps(r, inf, _CMP_NLT_UQ));
+    }
+  } else {
+    for (int i = 0; i < n; i += 8) {
+      const __m256 y = _mm256_loadu_ps(v + i);
+      const __m256 r = _mm256_andnot_ps(_mm256_cmp_ps(y, zero, _CMP_LT_OQ), _mm256_mul_ps(y, y));
+      _mm256_storeu_ps(out + i, r);
+      bad = _mm256_or_ps(bad, _mm256_cmp_ps(r, inf, _CMP_NLT_UQ));
+    }
+  }
+  return _mm256_movemask_ps(bad) == 0;
+}
+
 // ---- one instruction set's tables ------------------------------------------------------------------------------------
 
 template <class Dot, size_t... I>
@@ -293,11 +478,18 @@ constexpr SplitTiles q8_0_split_tiles(std::index_sequence<I...>) {
   return {&q8_0_split<int(I) + 1, Dot>...};
 }
 
+template <class Dot, size_t... I>
+constexpr SplitTiles mxfp4_split_tiles(std::index_sequence<I...>) {
+  return {&mxfp4_split<int(I) + 1, Dot>...};
+}
+
 template <class Dot>
 const Q8Set* avx2_set() {
   static constexpr SplitTiles nv_split = nvfp4_split_tiles<Dot>(std::make_index_sequence<kMaxTile>());
   static constexpr SplitTiles q8_split = q8_0_split_tiles<Dot>(std::make_index_sequence<kMaxTile>());
-  static constexpr Q8Set set{&nvfp4_ggml<Dot>, &q8_0_ggml<Dot>, &nv_split, &q8_split, &pack_rows};
+  static constexpr SplitTiles mx_split = mxfp4_split_tiles<Dot>(std::make_index_sequence<kMaxTile>());
+  static constexpr Q8Set set{&nvfp4_ggml<Dot>, &q8_0_ggml<Dot>, &nv_split, &q8_split, &mx_split, &pack_rows,
+                             &relu2_rows, &mxfp4_nonnegative<Dot>};
   return &set;
 }
 

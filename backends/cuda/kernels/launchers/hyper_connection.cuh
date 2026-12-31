@@ -121,9 +121,12 @@ struct HcRead {
   const float* w = nullptr;       // [streams], on the device
   const float* norm_w = nullptr;  // [hidden]; null: no norm
   float offset = 0.f, eps = 0.f;
-  float* out = nullptr;           // [rows][ld_out]; may be null where stage is set
+  float* out = nullptr;           // [rows][ld_out]; may be null where stage or i8_row is set
   int ld_out = 0;
   bool stage = false, q8 = false;
+  // The rows in per-row INT8 in the scratch's q8 and row_scale, i8_row_quant_f32's bytes of the float32 ones (not with
+  // stage; where hc_read_i8_row_takes says so).
+  bool i8_row = false;
 };
 // The read `main` and, where side is non-null (an HC READ with has_side), the second read of the same streams into
 // side->out (its stage not taken), in one launch that reads the streams once: the bits of two reads.
@@ -139,5 +142,8 @@ void hc_write(float* wide, const float* x, int ldx, const float* w, const float*
 // (kNormCache values a thread); false where it does not take the shape (nothing launched).
 bool hc_write_read(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams,
                    int hidden, const HcRead& main, const HcRead* side, const Launch& L);
+// Whether hc_read (x null) or hc_write_read (x, rows ldx apart) takes these reads with main.i8_row.
+bool hc_read_i8_row_takes(const float* wide, const float* x, int ldx, int hidden, const HcRead& main,
+                          const HcRead* side, const Launch& L);
 
 }  // namespace flyx::cuda

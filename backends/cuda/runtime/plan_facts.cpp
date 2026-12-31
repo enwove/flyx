@@ -108,10 +108,19 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     bool has_q4k_moe = false;
     bool has_nvfp4_moe = false;
     bool has_bf16_moe = false;
+    bool cache_mxfp4 = paged::cache_split_auto(m);
+    int latent = 0, inter = 0;
     int expert_k = 0;  // the first target MoE block's hidden size: the K of its cold experts' gate|up dots
     for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
       if (beside[bi] || m->of_drafter(bi) || !std::holds_alternative<MoeBlock>(m->blocks[bi])) continue;
       const auto& moe = std::get<MoeBlock>(m->blocks[bi]);
+      if (!any_moe) {
+        latent = moe.latent;
+        inter = moe.inter;
+      }
+      // The hardware registry has a single pair of active CPU rates. A mixed target
+      // must not price its cache with another layer's arithmetic or dimensions.
+      cache_mxfp4 = cache_mxfp4 && moe.latent == latent && moe.inter == inter && paged::cache_split_shape(moe);
       if (!any_moe) expert_k = moe.hidden;
       any_moe = true;
       scan_moe_dtypes(moe, &has_q4k_moe, &has_nvfp4_moe, &has_bf16_moe);
@@ -120,11 +129,18 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       }
     }
     out->cpu_gpu_order = any_moe && all_moe_bit_exact;
+    cache_mxfp4 = cache_mxfp4 && any_moe;
+    if (cache_mxfp4) {
+      // Squared ReLU always uses the shared exact sequence regardless of moe_situ.
+      out->exact_situ = out->cpu_gpu_order = 1;
+      out->rounds = kNvfp4RoundsQ8;
+      expert_k = latent;
+    }
     PathRates r{};
     {
       std::lock_guard<std::mutex> lock(m->plan_rates_mu);
       if (!m->plan_rates_ready) {
-        m->plan_rates = expert_path_rates(m->opt, nullptr, expert_k);
+        m->plan_rates = expert_path_rates(m->opt, nullptr, expert_k, cache_mxfp4 ? inter : 0);
         m->plan_rates_ready = true;
       }
       if (has_paged_moe && m->ddr.points.empty()) {

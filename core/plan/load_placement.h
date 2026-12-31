@@ -31,6 +31,10 @@ struct HandLoadPlacement {
 HandLoadPlacement hand_load_placement(const interfaces::ResourceManifest& manifest, const WalkPlan& walk,
                                       bool decode_known, const KeySet& decode_off_gpu);
 
+// The pre-load context quote uses the same host allocations as placement. Once loaded, the live budget
+// already accounts for the allocation granules.
+uint64_t quoted_load_pinned_bytes(const UnifiedPlan& layout);
+
 struct LoadPlacementInput {
   const interfaces::ResourceManifest& manifest;
   const std::unordered_map<uint64_t, uint64_t>& capacity;
@@ -42,6 +46,9 @@ struct LoadPlacementInput {
   PrefillBudgets budgets{};
   bool full_device_kv = false;
   int64_t explicit_pinned_mb = -1;
+  // The pinned budget a copy of every weight leaves unused.  The backend reads its budget again as it pins each layer,
+  // by when this process or another may have pinned more, and an expert group it finds no room for fails the load.
+  uint64_t mirror_pinned_reserve = 128ull << 20;
   uint64_t dual_copy_cap_bytes = 0;  // optional W_max upper bound on dual-copy prefix (0 = bounded only by host RAM)
   const interfaces::ResourceManifest* lbl_manifest = nullptr;  // optional LBL prefill manifest for exact pinned headroom
   const HandLoadPlacement* hand = nullptr;
@@ -63,8 +70,10 @@ struct LoadPlacement {
 };
 
 // Pure phase-2 monotonic load placement: places decode-resident weights directly into the shared GPU pool ordered
-// drafter -> head -> embed -> tail layers (N-1..0), assigning a dynamic dual-copy pinned prefix [0 .. D_dual) sized
-// from remaining physical pinned/RAM headroom and a single-copy protected suffix [D_dual .. End].
+// drafter -> head -> embed -> tail layers (N-1..0).  Where the pinned and RAM budgets hold a pinned host copy of every
+// weight beside each phase's own host memory and mirror_pinned_reserve, each has one; else a dynamic dual-copy pinned
+// prefix [0 .. D_dual), sized from the physical pinned/RAM headroom left beside a stage ring, and a single-copy
+// protected suffix [D_dual .. End].
 LoadPlacement plan_load_placement(const LoadPlacementInput& input, const UnifiedPlan* decode_plan);
 
 // Stamp Stage 1's dual-copy prefix [0 .. D_dual) and single-copy suffix [D_dual .. End] onto a solved decode WalkPlan

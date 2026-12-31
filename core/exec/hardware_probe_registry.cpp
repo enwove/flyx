@@ -222,8 +222,11 @@ void read_backend_facts(const flyx_backend_api& api, flyx_bmodel* bm, plan::Hard
     take(out.ddr_contention_curve, std::move(curve));
   }
   measured(plan::SpeedParam::cpu_cold, out.cpu_cold_bytes_per_ms, cold_read_rate(pf, out.ddr_contention_curve));
-  if (pf.rounds >= 0 && pf.rounds < 2 && pf.cpu_cold_flops[pf.rounds] > 0.0)
-    take(out.cpu_cold_flops_per_ms, pf.cpu_cold_flops[pf.rounds] / 1000.0);
+  const bool measured_flops = pf.rounds >= 0 && pf.rounds < 2 && pf.cpu_cold_flops[pf.rounds] > 0.0;
+  if (measured_flops) take(out.cpu_cold_flops_per_ms, pf.cpu_cold_flops[pf.rounds] / 1000.0);
+  // Fallback rates can price a plan but cannot justify starting CPU work on a cache miss.
+  take(out.cache_split_measured, out.cpu_cold_bit_exact_with_gpu && pf.link_mapped > 0.0 && measured_flops &&
+                                     pf.hybrid_dot[pf.rounds] > 0.0 && pf.cold_worker_threads > 0);
   take(out.dense_cpu_widths, plan::dense_cpu_widths_of(pf));
   take(out.dense_cpu_repack_bytes_per_ms, std::max(0.0, pf.dense_cpu_repack / 1000.0));
   take(out.cold_worker_threads, int(pf.cold_worker_threads));

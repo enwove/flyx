@@ -49,6 +49,7 @@ struct CacheLayer {
     t.head = mem.copy(std::vector<ExpertCacheHead>{head});
     t.slot_expert = mem.copy(slot_expert);
     t.slot_used = mem.copy(used);
+    t.slot_reused = mem.zeroed<uint8_t>(size_t(E));
     t.slot_base = mem.copy(slot_base);
     t.due = mem.zeroed<uint32_t>(size_t(E));
     t.layers = mem.copy(std::vector<ExpertCacheLayerTables>{
