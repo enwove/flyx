@@ -1830,7 +1830,8 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
                           "description's (the manifest's rule)");
 
   const double sdpa = 4.0 * double(probe->n_heads) * double(probe->head_dim);  // a row's SDPA FLOPs a position
-  const double bpt = 2.0 * double(probe->n_kv) * double(probe->head_dim);       // K and V a position (FP8: a byte)
+  const double bpt = double(interfaces::op_sizing::kv_exact_row_bytes(probe->n_kv, probe->head_dim,
+                                                                      kv_storage::KvFormat::fp8));  // K and V a position
   {
     bool ok = true;
     for (int64_t v : {sink - 1, sink, sink + 1, 2 * sink, late}) {

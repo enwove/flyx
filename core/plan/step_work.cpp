@@ -76,12 +76,6 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
     for (int32_t i = 0; i < d.n_blocks; ++i) run_blocks.push_back(i);
   }
 
-  auto kv_tok_bytes = [&](int n_kv, int hd) -> double {
-    const uint64_t data = 2ull * kv_storage::row_bytes(n_kv, hd, kv_format);
-    const uint64_t extra = kv_format == kv_storage::KvFormat::nvfp4 ? 2ull * kv_storage::scale_row_bytes(n_kv, kv_format) : 0ull;
-    return double(data + extra);
-  };
-
   // Map distinct opener/FFN blocks to canonical physical layer indices (first-seen order of distinct layer blocks).
   std::unordered_map<int32_t, int> opener_to_phys;
   int next_phys = 0;
@@ -165,7 +159,9 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         cur->n_kv = a.n_kv;
         cur->head_dim = a.head_dim;
         cur->sliding_window = a.window;
-        cur->kv_bytes_per_token = kv_tok_bytes(a.n_kv, a.head_dim);
+        // a window's cache stays binary16 whatever the others keep (the per-head kernel reads it)
+        cur->kv_bytes_per_token = double(interfaces::op_sizing::kv_exact_row_bytes(
+            a.n_kv, a.head_dim, a.window > 0 ? kv_storage::KvFormat::binary16 : kv_format));
         if (a.has_indexer) {
           cur->native_indexer = interfaces::KvIndexerSpec::grouped_indexer_of_budget(a.group_size, a.token_budget);
         }
@@ -201,7 +197,8 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         cur->n_kv = a.n_kv;
         cur->head_dim = a.head_dim;
         cur->sliding_window = a.window;
-        cur->kv_bytes_per_token = kv_tok_bytes(a.n_kv, a.head_dim);
+        cur->kv_bytes_per_token =
+            double(interfaces::op_sizing::kv_exact_row_bytes(a.n_kv, a.head_dim, kv_format));
         break;
       }
       case FLYX_BLOCK_GDN: {
