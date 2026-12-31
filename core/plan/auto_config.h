@@ -23,8 +23,11 @@
 //      same caches are quoted without it): it costs every prompt its context pass and the prompt passes the room of
 //      its bytes, which no quote of a round sees.  Where the two's records give at most 5% more tokens a round than
 //      the block drafter's alone, the setup with both is not opened: a round with the MTP layer costs no less, so no
-//      quote makes it pay.  Past a setup that holds everything without the block drafter, the lossier caches are
-//      opened for its room alone: one that leaves it out too is not taken;
+//      quote makes it pay.  Draft trees nobody asked for stay where everything is on the GPU beside them; else the
+//      same caches are quoted with chains, taken where they leave nothing off the GPU or are the better setup (the
+//      room the trees' rounds take can put a layer off the GPU that chains keep there).  Past a setup that holds
+//      everything without the block drafter, the lossier caches are opened for its room alone: one that leaves it out
+//      too is not taken;
 //   4. the setup taken rounds its prompt passes' attention inputs to e4m3 where that is allowed over its K/V
 //      and beside them its routed experts' inputs to MXFP8 where the two together are (prompt_precision).
 //      They change neither what fits nor a round's cost, so no quote weighs them.
@@ -196,7 +199,8 @@ struct SetupFacts {
 struct SetupOption {
   LoadSetup setup;
   bool fallback = false;       // tried only where the format before it does not open: the next finer one
-  bool needs_weights = false;  // taken only with every layer on the GPU: draft trees nobody asked for
+  // Draft trees nobody asked for: where they leave something off the GPU, weighed against the same caches with chains
+  bool trees_offered = false;
   // its block drafters stay where the model drafts nothing without them and they cost it nothing (drafters_cost), or
   // where the rounds of both pay for them
   bool drafters_offered = false;
@@ -285,8 +289,16 @@ class SetupSearch {
   // Of the twins quoted, the one kept: the one with the MTP layer where it beats the one without (a longer context, or
   // rounds that give more tokens a second), else the one without.
   Tried choose_twin(const Tried& with, Tried without) const;
-  // What came of a setup quoted (or of the twin kept): take()'s answer.
+  // Chains with the same caches and block drafters come next: the setup next() gave drafts trees, or chains whose twin
+  // is left.
+  bool chains_next() const;
+  // Of draft trees nobody asked for that leave something off the GPU and the same caches with chains, the one kept:
+  // the chains where they leave nothing, or are the better setup (beats: a longer context or faster rounds), else the
+  // trees.
+  Tried choose_trees(Tried trees, const Tried& chains);
+  // What came of a setup quoted (or of the twin kept), and of the better of trees and chains: take()'s answer.
   bool settle(Tried tried);
+  bool settle_drafters(Tried tried);
   // Quoted: `tried`, or the setup with the block drafters (drafted_) where they stay: the model drafts nothing without
   // them and they cost the same caches nothing, or the rounds of both pay for them (tokens_a_ms).
   void enter(Tried tried);
@@ -301,9 +313,11 @@ class SetupSearch {
   std::vector<Tried> quoted_;
   size_t best_ = 0;  // of quoted_
   // A setup whose block drafters leave something off the GPU, or stand beside the model's MTP layer, until the same
-  // caches are quoted without them; beside draft trees nobody asked for that leave something off the GPU, first with
-  // them in chains, taken where those leave nothing.
+  // caches are quoted without them.
   std::optional<Tried> drafted_;
+  // A setup whose draft trees nobody asked for leave something off the GPU, until the same caches are quoted with
+  // chains.
+  std::optional<Tried> trees_;
   // A setup with the MTP layer beside the block drafters, until its twin without it is quoted.
   std::optional<Tried> twin_;
   bool open_ = false;  // next() gave a setup that neither take() nor refuse() answered

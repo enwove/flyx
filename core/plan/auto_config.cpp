@@ -230,9 +230,9 @@ std::vector<SetupOption> load_setups(const SetupFacts& facts, std::span<const Pr
   const bool offered = facts.block_drafters_offered, twins = offered && facts.mtp_layer_offered;
   const auto add = [&](KvSetup kv, bool fallback, const std::string& why) {
     // With the block drafters, and where the MTP layer beside them is offered, its twin without it right after.
-    const auto drafted = [&](bool trees, bool needs_weights) {
-      out.push_back({{kv, trees}, fallback, needs_weights, offered, why});
-      if (twins) out.push_back({{kv, trees, true, false}, fallback, needs_weights, offered, why});
+    const auto drafted = [&](bool trees, bool trees_offered) {
+      out.push_back({{kv, trees}, fallback, trees_offered, offered, why});
+      if (twins) out.push_back({{kv, trees, true, false}, fallback, trees_offered, offered, why});
     };
     // A tree round reads its context exactly.
     if (facts.draft_trees && !kv.copy) drafted(true, trees_optional);
@@ -361,11 +361,6 @@ SetupSearch::Tried SetupSearch::choose_twin(const Tried& with, Tried without) co
 bool SetupSearch::take(const SetupQuote& quote) {
   open_ = false;
   if (state_ == State::kReopening) return state_ = State::kChosen, true;
-  if (options_[at_].needs_weights && quote.start_off_gpu && !twin_) {
-    left_out_ = "draft trees left out: beside them part of the model is read over the link";
-    ++at_;
-    return false;
-  }
   // Beside the block drafters, the MTP layer: the same caches are quoted without it, its twin next.
   if (twin_next()) {
     twin_ = Tried{at_++, quote, ""};
@@ -384,25 +379,40 @@ bool SetupSearch::take(const SetupQuote& quote) {
   return settle(std::move(tried));
 }
 
+bool SetupSearch::chains_next() const {
+  if (at_ + 1 >= options_.size()) return false;
+  const LoadSetup &s = options_[at_].setup, &next = options_[at_ + 1].setup;
+  return next.block_drafters && !next.draft_trees && next.kv == s.kv;
+}
+
+SetupSearch::Tried SetupSearch::choose_trees(Tried trees, const Tried& chains) {
+  if (!holds_all(chains.quote) && !beats(chains, trees)) return trees;
+  const std::string cost = drafters_cost(trees.quote, chains.quote);
+  left_out_ = "draft trees left out: " +
+              (!cost.empty()              ? "with them " + cost
+               : holds_all(chains.quote) ? std::string("with them not all of the model and its context on the GPU")
+                                         : text("rounds of %.1f ms with chains against %.1f", mean_ms(chains.quote),
+                                                mean_ms(trees.quote)));
+  return chains;
+}
+
 bool SetupSearch::settle(Tried tried) {
-  const SetupOption& option = options_[tried.option];
-  const bool holds = holds_all(tried.quote);
-  // Draft trees nobody asked for that leave something off the GPU beside the block drafters: the same caches with
-  // them in chains are taken where those leave nothing.
-  if (drafted_ && option.drafters_offered && holds) {
-    const std::string cost = drafters_cost(drafted_->quote, tried.quote);
-    left_out_ = "draft trees left out: with them " +
-                (cost.empty() ? std::string("not all of the model and its context on the GPU") : cost);
-    drafted_.reset();
+  if (options_[tried.option].trees_offered && !holds_all(tried.quote) && chains_next()) {
+    trees_ = std::move(tried);
+    ++at_;
+    return false;
   }
+  return settle_drafters(trees_ ? choose_trees(*std::exchange(trees_, std::nullopt), tried) : std::move(tried));
+}
+
+bool SetupSearch::settle_drafters(Tried tried) {
+  const SetupOption& option = options_[tried.option];
   // Block drafters that leave anything off the GPU, or that stand beside the model's MTP layer: the same caches are
-  // quoted without them, the next of them (beside draft trees nobody asked for that leave something off the GPU, the
-  // same caches with them in chains first, and the better of the two is weighed against the caches without them).
-  if (option.drafters_offered && (!holds || tokens_.mtp_layer)) {
-    if (!drafted_ || beats(tried, *drafted_)) drafted_ = std::move(tried);
+  // quoted without them, the next of them.
+  if (option.drafters_offered && (!holds_all(tried.quote) || tokens_.mtp_layer)) {
+    drafted_ = std::move(tried);
     do ++at_;
-    while (at_ < options_.size() && options_[at_].drafters_offered &&
-           (holds || options_[at_].needs_weights || !option.needs_weights));
+    while (at_ < options_.size() && options_[at_].drafters_offered);
     return false;
   }
   // The block drafters held everything and were weighed by their rounds: a lossier setup holds them no better.
@@ -481,9 +491,13 @@ void SetupSearch::refuse(Refusal kind, std::string why) {
     settle(*std::exchange(twin_, std::nullopt));
     return;
   }
-  // The same caches without the block drafters do not load: the setup with them stands (draft trees, where their
-  // chains with the block drafters do not load, are weighed against the same caches without them next), and where it
-  // holds everything and is the best so far, the search stops there as settle() stops it: next() opens it again.
+  // The same caches with chains do not load, in any of their setups: the draft trees stand.
+  if (trees_ && (kind == Refusal::kFormat || !chains_next())) {
+    settle_drafters(*std::exchange(trees_, std::nullopt));
+    return;
+  }
+  // The same caches without the block drafters do not load: the setup with them stands, and where it holds everything
+  // and is the best so far, the search stops there as settle() stops it: next() opens it again.
   if (!options_[at_].drafters_offered && drafted_) {
     keep_drafted();
     if (best_ + 1 == quoted_.size() && holds_all(quoted_.back().quote)) {

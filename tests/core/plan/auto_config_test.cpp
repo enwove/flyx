@@ -523,7 +523,42 @@ void test_search() {
     SetupSearch s = search(with_trees);
     check(walk(s, {{trees, quote(kFull, 10, 12, false, 512 * kMiB)}, {fp8, quote(kFull, 8, 9, true)}}) == fp8 &&
               s.reason().find("draft trees left out") != std::string::npos,
-          "weights off the GPU beside the trees: chains");
+          "weights off the GPU beside the trees, none with chains: chains");
+  }
+  // Some off the GPU with chains as well: whichever has the longer context or the faster rounds, the trees where
+  // neither is better by 5%.
+  const SetupQuote trees_off = quote(kFull, 10, 14, false, 500 * kMiB, 900 * kMiB);
+  {
+    SetupSearch s = search(with_trees, {});
+    check(walk(s, {{trees, trees_off}, {fp8, quote(kFull, 10, 13, false, 400 * kMiB, 800 * kMiB)}}) == trees &&
+              s.opened() == 3 && s.reason().find("draft trees left out") == std::string::npos,
+          "weights off the GPU with chains too, their rounds 4% faster: trees, opened again");
+  }
+  {
+    SetupSearch s = search(with_trees, {});
+    check(walk(s, {{trees, trees_off}, {fp8, quote(kFull, 9, 12, false, 0, 400 * kMiB)}}) == fp8 && s.opened() == 2 &&
+              s.reason().find("draft trees left out: with them 500 MiB more read over the link a round where a "
+                              "conversation starts") != std::string::npos,
+          "weights off the GPU with chains too, their rounds 12% faster: chains, the line saying what trees cost");
+  }
+  {
+    SetupSearch s = search(with_trees, {});
+    check(walk(s, {{trees, trees_off}, {fp8, quote(kFull, 9, 12, false, 500 * kMiB, 900 * kMiB)}}) == fp8 &&
+              s.reason().find("draft trees left out: rounds of 10.5 ms with chains against 12.0") != std::string::npos,
+          "as much off the GPU with chains, their rounds faster: chains, the line saying so");
+  }
+  {
+    SetupSearch s = search(with_trees, {});
+    check(walk(s, {{trees, trees_off}}) == trees && s.opened() == 3 && s.chosen(),
+          "chains that do not load: the trees stand");
+  }
+  {
+    SetupSearch s = search(with_trees);
+    check(walk(s, {{trees, trees_off}, {fp8, quote(kFull, 10, 14, false, 500 * kMiB, 900 * kMiB)},
+                   {{kNvfp4, true}, quote(kFull, 9, 9, false, 100 * kMiB, 200 * kMiB)},
+                   {nvfp4, quote(kFull, 9, 9, true)}}) == nvfp4 &&
+              s.opened() == 4 && s.chosen(),
+          "the trees kept in FP8, chains in NVFP4 holding everything and faster: those");
   }
 }
 

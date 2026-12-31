@@ -187,8 +187,8 @@ struct EngineOptions {
   // and acceptance; with a pinned width, the drafter's tree of that many drafts in place of its chain.  FLYX_DRAFT_TREES
   // says too.  Not given: --auto's choice, on where the model's drafter takes them by default and no width is pinned
   // (Model::draft_trees_by_default: DFlash2, DSpark and EAGLE-4 on attention-only targets, EAGLE-4 beside a gated
-  // delta net too) and the device holds every layer beside them (plan::SetupOption::needs_weights: else chains).  The
-  // output is the same either way.
+  // delta net too) and chains, where the device does not hold every layer beside the trees, would do no better
+  // (plan::SetupOption::trees_offered).  The output is the same either way.
   bool draft_trees = false;
   bool draft_trees_given = false;
   // Intra-round confidence optimal stopping on drafters that support adaptive plans; FLYX_ADAPTIVE=0 turns it off.
