@@ -3025,8 +3025,7 @@ bool resolve_tuning(BackendOptions* r, std::string* why);
 // every such GPU.  open_model calls it ahead of settle_rows.
 void take_table_counts(BackendOptions* r);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open).
-void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,
-                 std::optional<uint64_t> free_after_weights = std::nullopt);
+void settle_rows(flyx_bmodel* m, const flyx_model_desc& d);
 // QSA prefill staging shape and lifetime (runtime/state.cpp; ensure/release require m->prefill_mu held).
 void init_qsa_stage_shape(flyx_bmodel* m);
 bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom);

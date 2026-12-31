@@ -1518,12 +1518,11 @@ static int head_wide_rows(const flyx_bmodel* m) {
 // The rows a model's passes and rounds size their buffers by, from its bound blocks (their weights placed or not:
 // bind.cpp bind_unplaced): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
 // passes' alignment, the rounds' widest rows, and those of them the head scores at once.
-void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_after_weights) {
-  const flyx_model_desc* desc = &d;
+void settle_rows(flyx_bmodel* m, const flyx_model_desc& d) {
   m->need = row_needs(m);
-  for (int i = 0; i < desc->n_weights; ++i)
-    m->need.q8 = m->need.q8 || desc->weights[i].activations == FLYX_ACT_Q8 ||
-                 desc->weights[i].activations == FLYX_ACT_MXFP8_Q8;
+  for (int i = 0; i < d.n_weights; ++i)
+    m->need.q8 = m->need.q8 || d.weights[i].activations == FLYX_ACT_Q8 ||
+                 d.weights[i].activations == FLYX_ACT_MXFP8_Q8;
   // Prefill passes must start at multiples of the chunk to reproduce a longer pass (numerics.md: K).  A gated delta
   // product's pass runs the chunks (gdp_chunk, under fusion=0 gdn_chunk) on u rows a token from position u pos0: a
   // chunk boundary exactly where pos0 is one (u 3, coprime to the chunk).
@@ -1535,9 +1534,7 @@ void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_
   // free for the sequences' wider round buffers.
   if (m->opt.wide != 1) {
     size_t free_b = 0, total_b = 0;
-    const bool have_free =
-        free_after_weights ? (free_b = size_t(*free_after_weights), true) : gpu_memory(&free_b, &total_b);
-    const bool roomy = have_free && free_b >= size_t(24) * 1000000000;
+    const bool roomy = gpu_memory(&free_b, &total_b) && free_b >= size_t(24) * 1000000000;
     if (m->opt.wide == 2 || (m->need.fp4 && roomy)) m->wide_rows = FLYX_MAX_WIDE_ROWS;  // RowNeeds::fp4
   }
   m->head_once_rows = head_wide_rows(m);
