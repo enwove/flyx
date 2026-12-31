@@ -512,8 +512,8 @@ static int head_wide_rows(const flyx_bmodel* m) {
 }
 
 // The rows a model's passes and rounds size their buffers by, from its bound blocks (their weights placed or not:
-// bind.cpp bind_unplaced): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
-// passes' alignment, the rounds' widest rows, and those of them the head scores at once.
+// bind_skeleton.cpp bind_unplaced): what the kernels need of a row (row_needs, 8-bit inputs as the file declares
+// them), the passes' alignment, the rounds' widest rows, and those of them the head scores at once.
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d) {
   m->need = row_needs(m);
   for (int i = 0; i < d.n_weights; ++i)

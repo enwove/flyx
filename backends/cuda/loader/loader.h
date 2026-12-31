@@ -108,6 +108,8 @@ struct SlabSinkGuard {
   SlabSinkGuard& operator=(const SlabSinkGuard&) = delete;
 };
 
+class AdapterCarve;
+
 // Metadata retained by bind_skeleton() until materialize_from_disk() writes all paged weight objects directly from
 // disk into their final ObjectTable slabs (then freed immediately).
 struct SkeletonData {
@@ -130,7 +132,7 @@ struct SkeletonData {
   int drafter_expert_layer = -1;
   int drafter_expert_block = -1;
   std::vector<char> block_is_paged;
-  std::shared_ptr<void> adapter_carve;
+  std::shared_ptr<AdapterCarve> adapter_carve;  // the room of every block's adapters (null: no block has any)
 };
 
 inline bool linear_stack_compatible(const flyx_weight& a, const flyx_weight& b, bool packed_blocks) {

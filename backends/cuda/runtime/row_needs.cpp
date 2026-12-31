@@ -126,8 +126,8 @@ bool takes_q8(const Block& blk) {
 }
 
 // Hyper-connection projections the load made Q8_0 (BackendOptions::hc_quant: 1, or auto on a quantized model;
-// loader/bind.cpp resolve_hc_quant). Their 8-bit inputs set RowNeeds::q8 for the whole model, so every op's carve
-// stages 8-bit rows (scratch_bytes' q8 parts: past 16 rows the prefill GEMMs' 24 MiB of partial sums). A model's
+// loader/bind_drafters.cpp resolve_hc_quant). Their 8-bit inputs set RowNeeds::q8 for the whole model, so every op's
+// carve stages 8-bit rows (scratch_bytes' q8 parts: past 16 rows the prefill GEMMs' 24 MiB of partial sums). A model's
 // generic sizing takes q8 from its file's weight activations (FLYX_ACT_Q8), which say nothing of a conversion the
 // backend chose. The test is the effective quantization, not the option: auto keeping a float file's projections,
 // or a model without hyper-connections, made none.

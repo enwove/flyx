@@ -374,7 +374,7 @@ void contents_matrices(const ModelFile::Contents& contents, std::vector<FileMatr
     }
   }
 
-  // 2. DFlash2 / DFlash / DSpine cross-layer context k|v GEMM (bind.cpp block_common: every draft layer's k and v
+  // 2. DFlash2 / DFlash / DSpine cross-layer context k|v GEMM (bind_drafters.cpp block_common: every draft layer's k and v
   // stacked into one projection, executed in addition to each layer's own q|k|v).
   if (is_dflash_ctx_drafter(*c)) {
     std::vector<const LayerInfo*> draft_layers;

@@ -155,7 +155,8 @@ void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, si
 
 // The MTP layer whose weights are drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal):
 // every valid MTP block (HC or non-HC, dense MLP or MoE, shared or own embed/head).  The CUDA bind unpacks the same
-// blocks (loader/bind.cpp, mtp_part_blocks_of), and the prefill traversal opens its context as a drafter context step.
+// blocks (loader/bind_drafters.cpp, mtp_part_blocks_of), and the prefill traversal opens its context as a drafter
+// context step.
 int mtp_part_block(const flyx_bmodel* m) {
   const int at = m ? m->drafters.block_of(DrafterKind::kMtp) : -1;
   if (at < 0 || size_t(at) >= m->blocks.size()) return -1;

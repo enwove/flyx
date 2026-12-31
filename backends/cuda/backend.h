@@ -3,7 +3,7 @@
 //   backend.cpp         the ABI table, probe, open, close
 //   options.cpp         the table of the options (BackendOptions), its parser and description
 //   blocks.h the model as blocks and the state table
-//   loader/bind.cpp     the description's tables -> blocks and state, weights laid out for the kernels
+//   loader/bind*.cpp    the description's tables -> blocks and state, weights laid out for the kernels
 //   loader/weights.cpp  weights onto the device, the NVFP4 copies drafting reads
 //   runtime/state.cpp   building and sizing a sequence, row buffers (sizes, layout), the shared prefill buffers
 //   runtime/session_state.cpp  a sequence's state: its K/V caches (kv_cache_rules.h what each is, kv_tier_plan.h where
@@ -1298,8 +1298,8 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::StateTable states;
   int hidden = 0, vocab = 0;  // the residual stream's width, the vocabulary
   flyx::cuda::ModelDrafters drafters;  // the step and block drafters' head blocks (drafter_family.h)
-  // By block: whether it is a drafter's: its head block, or a layer of its own (loader/bind.cpp drafter_blocks).  The
-  // embedding and head a drafter shares are the target's.
+  // By block: whether it is a drafter's: its head block, or a layer of its own (loader/bind_drafters.cpp
+  // drafter_blocks).  The embedding and head a drafter shares are the target's.
   std::vector<char> drafter_blocks;
   bool of_drafter(size_t block) const { return block < drafter_blocks.size() && drafter_blocks[block]; }
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
