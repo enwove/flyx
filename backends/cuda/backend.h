@@ -849,6 +849,7 @@ struct PlanGraph {
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
   size_t cached_at_count = 0;     // MoE block launches that ran the expert cache when bytes was counted
   size_t split_at_count = 0;      // ... and that split its misses with the CPU
+  size_t side_at_count = 0;       // ... and could fork the split products at the side read
   size_t extra_segs_at_count = 0;       // extra graphed segments already priced inside bytes (0 if whole-round)
   size_t extra_fork_segs_at_count = 0;  // extra forked graphed segments already priced inside bytes
   size_t forks_at_count = 0;            // total forks (GraphSize::forks) when bytes was counted

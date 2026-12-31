@@ -10671,10 +10671,8 @@ void test_expert_cache_turn_beside_a_capture() {
   cache.dirty = false;
 }
 
-// Rounds of blocks whose cache copies run beside their GEMMs (MoeRun::experts_in and experts_out): a graph captured over
-// n of them has at most the kExpertCacheForks branches a block that the round graphs' room counts (graph_keep), and at
-// least one less a block: CUDA may leave out an edge between two copies that the main stream orders already.  Captured
-// only: the tables point at scratch, and the graph is never launched.
+// Capture both inline and early products. CUDA can omit edges already ordered by the main stream.
+// The tables point at scratch, so the graphs are never launched.
 void test_expert_cache_beside_forks() {
   constexpr int kBlocks = 6;
   prepare_expert_cache();
@@ -10696,24 +10694,44 @@ void test_expert_cache_beside_forks() {
     CK(cudaEventRecord(e, before));
     CK(cudaStreamWaitEvent(after, e, 0));
   };
-  cudaGraph_t graph = nullptr;
-  CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-  for (int b = 0; b < kBlocks; ++b) {
-    expert_cache_plan(t, ids, 2, {st});
-    follow(in.st, in.fork, st);
-    expert_cache_in(t, in.st);
-    CK(cudaMemsetAsync(scratch + 3600, 0, 16, st));  // (its gate|up GEMM)
-    CK(cudaMemsetAsync(scratch + 3616, 0, 16, st));  // (its down GEMM)
-    follow(out.st, out.fork, st);
-    follow(out.st, in.join, in.st);
-    expert_cache_out(t, out.st);
+  size_t inline_forks = 0;
+  for (bool early : {false, true}) {
+    cudaGraph_t graph = nullptr;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    for (int b = 0; b < kBlocks; ++b) {
+      expert_cache_plan(t, ids, 2, {st});
+      follow(in.st, in.fork, st);
+      expert_cache_in(t, in.st);
+      if (early) {
+        CK(cudaMemsetAsync(scratch + 3584, 0, 16, st));  // side projection
+        follow(out.st, out.fork, st);
+        CK(cudaMemsetAsync(scratch + 3632, 0, 16, st));  // mixer
+      }
+      const cudaStream_t products = early ? out.st : st;
+      CK(cudaMemsetAsync(scratch + 3600, 0, 16, products));
+      CK(cudaMemsetAsync(scratch + 3616, 0, 16, products));
+      if (early) {
+        follow(st, out.join, out.st);
+        CK(cudaMemsetAsync(scratch + 3648, 0, 16, st));  // late pairs
+      }
+      follow(out.st, out.fork, st);
+      follow(out.st, in.join, in.st);
+      expert_cache_out(t, out.st);
+    }
+    follow(st, out.join, out.st);
+    expert_cache_settle(t, st);
+    CK(cudaStreamEndCapture(st, &graph));
+    const size_t forks = graph_size(graph, graph_prices(120)).forks;
+    const size_t budget = kExpertCacheForks + (early ? kExpertCacheSplitForks : 0);
+    EXPECT(forks <= budget * kBlocks);
+    if (early) {
+      EXPECT(forks > inline_forks);
+    } else {
+      EXPECT(forks >= (kExpertCacheForks - 1) * kBlocks);
+      inline_forks = forks;
+    }
+    (void)cudaGraphDestroy(graph);
   }
-  follow(st, out.join, out.st);
-  expert_cache_settle(t, st);
-  CK(cudaStreamEndCapture(st, &graph));
-  const size_t forks = graph_size(graph, graph_prices(120)).forks;
-  EXPECT(forks >= (kExpertCacheForks - 1) * kBlocks && forks <= kExpertCacheForks * kBlocks);
-  (void)cudaGraphDestroy(graph);
   for (SideStream* side : {&in, &out}) destroy_side(*side);
   (void)cudaStreamDestroy(st);
   (void)cudaFree(scratch);

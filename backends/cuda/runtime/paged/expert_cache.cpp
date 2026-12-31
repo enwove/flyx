@@ -498,8 +498,13 @@ ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only, int 
     const size_t launches = drafter ? size_t(std::max(mtp_steps, 0)) : 1;
     n.blocks += el.moe_blocks.size() * launches;
     // A reserved mask can outlive a decode policy. Only a published mask counts toward the captured graph.
-    for (int b : el.moe_blocks)
-      if (live_only ? std::get<MoeBlock>(m->blocks[size_t(b)]).paged_cache_handed : l.handed) n.split += launches;
+    for (int b : el.moe_blocks) {
+      const auto& moe = std::get<MoeBlock>(m->blocks[size_t(b)]);
+      if (!(live_only ? moe.paged_cache_handed : l.handed)) continue;
+      n.split += launches;
+      // With streamed dense weights the MoE waits for its own node. Its split adds no side branch yet.
+      if (moe.from_side && (!live_only || is_paged_block_dense_resident(m, b))) n.side += launches;
+    }
   }
   return n;
 }

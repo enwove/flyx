@@ -244,6 +244,8 @@ void cache_model(flyx_bmodel& m) {
   }
 }
 
+constexpr size_t kSegForkSurcharge = kGraphForkBytes - kGraphForkMoreBytes;
+
 void cached() {
   BackendOptions options;
   options.graphs = true;
@@ -313,6 +315,8 @@ void cached() {
   // The latent block's layer splits its misses with the CPU: its kernels for that besides, once a count holds none.
   {
     static uint8_t handed[8];
+    auto& moe = std::get<MoeBlock>(m.blocks[2]);
+    moe.from_side = true;
     cache.layers[1].handed = handed;
     const size_t split = paged::kExpertCacheSplitKernels * m.graph_prices.kernel +
                          paged::kExpertCacheSplitForks * kGraphForkMoreBytes;
@@ -326,11 +330,29 @@ void cached() {
     plan_counted(&m, &round, next, m.gather_flips.load());
     require(graph_keep(s, false) == next + heads + split + kGraphForkBytes - kGraphForkMoreBytes,
             "cached: a mask without a split still needs room for it, including the first fork");
-    auto& moe = std::get<MoeBlock>(m.blocks[2]);
     moe.paged_cache_handed = handed;
+    // With streamed dense weights the split runs inline. The next layout can run it from the side read.
+    auto& st = *m.paged_weights;
+    st.migrated = true;
+    st.block_to_dense[2] = st.dense_objs.size();
+    st.dense_objs.emplace_back().currently_resident = false;
     m.gather_flips.fetch_add(1);
     plan_counted(&m, &round, next, m.gather_flips.load());
-    require(count_of(m, &round) == next && graph_keep(s, false) == next + heads, "cached: the split counted");
+    const size_t streamed = graph_keep(s, false);
+    const size_t side = kGraphForkBytes + (paged::kExpertCacheSplitForks - 1) * kGraphForkMoreBytes;
+    // Block 2 can start a second segment. Its first fork costs more than another fork in the same segment.
+    require(paged::paged_dense_max_extra_segments(&m, &round) == 1 &&
+                streamed == next + heads + side + kGraphBytes + kSegForkSurcharge,
+            "cached: the inline split leaves room for early products after a dense rebind");
+    st.dense_objs.back().currently_resident = true;
+    m.gather_flips.fetch_add(1);
+    plan_counted(&m, &round, next + side, m.gather_flips.load(), false, 0, 0, paged::kExpertCacheSplitForks);
+    require(count_of(m, &round) == next + side && graph_keep(s, false) == streamed,
+            "cached: a split counted with early products needs no additional room");
+    st.block_to_dense.clear();
+    st.dense_objs.clear();
+    st.migrated = false;
+    moe.from_side = false;
     moe.paged_cache_handed = nullptr;
     forget_graphs(&m, &round);
     for (auto& l : cache.layers) l.live = false;
@@ -452,7 +474,6 @@ void dense_ring_headroom() {
   make_dry(s, &m);
   const size_t heads = kGraphHeadNodes * m.graph_prices.kernel;
   const size_t count = size_t(1) << 20;
-  constexpr size_t kSegForkSurcharge = kGraphForkBytes - kGraphForkMoreBytes;
   constexpr size_t kPerSeg = kGraphBytes + kSegForkSurcharge;
 
   flyx_plan flat_plain{}, flat_wide{}, flat_over_max{}, adaptive{};

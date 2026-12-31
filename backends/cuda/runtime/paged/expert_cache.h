@@ -137,7 +137,7 @@ class ExpertCacheTurn {
 constexpr size_t kExpertCacheKernels = 6, kExpertCacheSplitKernels = 9;
 constexpr size_t kExpertCacheSplitForks = 2;
 struct ExpertCacheBlocks {
-  size_t blocks = 0, split = 0;  // split counts blocks that can hand misses to the CPU
+  size_t blocks = 0, split = 0, side = 0;  // cache launches, CPU splits, splits eligible to start at the side read
 };
 ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps);
 
