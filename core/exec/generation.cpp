@@ -66,6 +66,24 @@ bool Generation::fail(std::string msg, bool reset, bool oom) {
   return false;
 }
 
+bool Generation::refused(const char* call, int rc, const char* otherwise) {
+  const char* detail = api_->last_error();
+  return fail(std::string(call) + ": " + (detail && *detail ? detail : otherwise), true, flyx_is_oom(rc));
+}
+
+bool Generation::ended(int finish_reason) {
+  result_.usage.finish_reason = finish_reason;
+  restore_forced_width();
+  phase_ = Phase::kDone;
+  return false;
+}
+
+void Generation::keep_conversation(const std::vector<int32_t>& reply, size_t published, int32_t stop_token) {
+  s_->publish(req_.prompt, reply, published, stop_token, media(),
+              req_.rendered_text.empty() ? nullptr : &req_.rendered_text,
+              req_.rendered_images.empty() ? nullptr : &req_.rendered_images, &req_.prompt_encoding);
+}
+
 void Generation::restore_forced_width() {
   const int rows = std::exchange(saved_prefill_chunk_, 0);
   if (!rows) return;

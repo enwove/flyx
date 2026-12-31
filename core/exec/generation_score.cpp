@@ -82,7 +82,7 @@ bool Generation::run_score_prompt_tail(int start_pos, int32_t target_id, int top
     }
     const int rc = api_->prefill_ex(pass_plan, s_->seq(), &in, nullptr);
     if (resource_lock.owns_lock()) resource_lock.unlock();
-    if (rc != 0) return fail(std::string("prefill_ex (score prompt tail): ") + api_->last_error(), true, flyx_is_oom(rc));
+    if (rc != 0) return refused("prefill_ex (score prompt tail)", rc);
     s_->prefilled(cur, cur + chunk_rows);
     cur += chunk_rows;
     if (pass.last) *out_lp = lp_buf.back();
@@ -130,7 +130,7 @@ bool Generation::run_score_continuation(const std::vector<int32_t>& cont, int to
     in.score = &sc;
     const int rc = api_->prefill_ex(pass_plan, s_->seq(), &in, nullptr);
     if (resource_lock.owns_lock()) resource_lock.unlock();
-    if (rc != 0) return fail(std::string("prefill_ex (score): ") + api_->last_error(), true, flyx_is_oom(rc));
+    if (rc != 0) return refused("prefill_ex (score)", rc);
     s_->prefilled(seq_pos, seq_pos + chunk_rows);
     off += chunk_rows;
   }
@@ -138,6 +138,45 @@ bool Generation::run_score_continuation(const std::vector<int32_t>& cont, int to
   full.insert(full.end(), cont.begin(), cont.begin() + total);
   s_->advanced(full, static_cast<int>(full.size()), media());
   return true;
+}
+
+bool Generation::score_head(int32_t target, flyx_token_logprob* out, bool* scored) {
+  const int rc = api_->score_head(e_->prefill_plan(), s_->seq(), target, req_.score->top_logprobs, out);
+  if (rc < 0) return refused("score_head", rc);
+  *scored = rc == 0;
+  return true;
+}
+
+bool Generation::rewind_prompt(bool allow_replay, int* pos) {
+  std::string how, err;
+  *pos = s_->prepare(req_.prompt, &how, &err, media(), allow_replay, fresh_, /*allow_reuse=*/true,
+                     /*allow_divergence=*/false, INT_MAX);
+  return *pos >= 0 || fail(err, true, flyx_is_oom(*pos));
+}
+
+bool Generation::score_first_token(int32_t target, flyx_token_logprob* out) {
+  bool scored = false;
+  int pos = s_->state_pos();
+  if (pos == n_ && !(require_decode_home() && score_head(target, out, &scored))) return false;
+  if (scored) return true;
+  if (!require_decode_home() || !rewind_prompt(/*allow_replay=*/true, &pos)) return false;
+  if (pos == n_ && !(require_decode_home() && score_head(target, out, &scored))) return false;
+  if (scored) return true;
+  if (pos == n_ && !rewind_prompt(/*allow_replay=*/false, &pos)) return false;
+  return encode_held(pos) && run_score_prompt_tail(pos, target, req_.score->top_logprobs, out);
+}
+
+bool Generation::score_continuation(size_t k, std::vector<flyx_token_logprob>* lps) {
+  const std::vector<int32_t>& cont = req_.score->continuations[k];
+  lps->assign(cont.size(), {});
+  if (k == 0) {
+    if (!score_first_ready_) return fail("score: prompt-end logprob was not computed", true);
+    (*lps)[0] = score_first_lp_;
+  } else if (!score_first_token(cont[0], lps->data())) {
+    return false;
+  }
+  const bool last = k + 1 == req_.score->continuations.size();
+  return run_score_continuation(cont, req_.score->top_logprobs, lps->data(), /*return_to_decode=*/last);
 }
 
 bool Generation::run_score() {
@@ -150,108 +189,41 @@ bool Generation::run_score() {
       }
     }
   } reply_guard{this};
-  auto cancel_score = [&]() -> bool {
-    result_.usage.prefill_ms = os::now_ms() - started_ms_;
-    result_.usage.finish_reason = FLYX_FINISH_CANCEL;
-    restore_forced_width();
-    phase_ = Phase::kDone;
-    return false;
-  };
-  const ScoreSpec& spec = *req_.score;
-  const int top_k = spec.top_logprobs;
-  // Returns true if scored (rc == 0), false if missed (rc > 0) or failed (failed_ == true).
-  auto try_score_head = [&](int32_t target, flyx_token_logprob* out_lp) -> bool {
-    if (!require_decode_home()) return false;
-    const int rc = api_->score_head(e_->prefill_plan(), s_->seq(), target, top_k, out_lp);
-    if (rc < 0) {
-      const char* detail = api_->last_error();
-      return fail(std::string("score_head: ") + (detail && *detail ? detail : "failed"), true, flyx_is_oom(rc));
-    }
-    return rc == 0;
-  };
-  auto rewind_prompt = [&](bool allow_replay, int* out_pos) -> bool {
-    std::string how, err;
-    const int rpos = s_->prepare(req_.prompt, &how, &err, media(), allow_replay, fresh_, /*allow_reuse=*/true,
-                                 /*allow_divergence=*/false, INT_MAX);
-    if (rpos < 0) return fail(err, true, flyx_is_oom(rpos));
-    if (out_pos) *out_pos = rpos;
-    return true;
-  };
-
-  if (result_.usage.reused_tokens < n_) {
-    const int new_rows = n_ - result_.usage.reused_tokens;
-    if (unified_active_ && new_rows > 0)
-      e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, ran_ && ran_->rows == new_rows ? new_rows : 0);
-    if (!require_decode_home()) return false;
-  }
+  if (result_.usage.reused_tokens < n_ && !settle_after_prompt()) return false;
   bool ckpt_oom = false;
   if (!checkpoint_prompt_end(&ckpt_oom)) return fail("could not checkpoint the prefilled prompt", true, ckpt_oom);
 
   ScoreResult out;
   out.prompt_tokens = n_;
   out.cached_tokens = result_.usage.reused_tokens;
-  out.results.resize(spec.continuations.size());
-
-  const size_t M = spec.continuations.size();
-  for (size_t k = 0; k < M; ++k) {
-    if (cancelled()) return cancel_score();
-    const std::vector<int32_t>& cont = spec.continuations[k];
-    const size_t C = cont.size();
-    std::vector<flyx_token_logprob> lps(C);
-    if (k == 0) {
-      if (!score_first_ready_) return fail("score: prompt-end logprob was not computed", true);
-      lps[0] = score_first_lp_;
-    } else {
-      bool first_done = false;
-      if (s_->state_pos() == n_) {
-        first_done = try_score_head(cont[0], &lps[0]);
-        if (failed_) return false;
-      }
-      if (!first_done) {
-        if (!require_decode_home()) return false;
-        int rpos = 0;
-        if (!rewind_prompt(/*allow_replay=*/true, &rpos)) return false;
-        if (rpos == n_) {
-          first_done = try_score_head(cont[0], &lps[0]);
-          if (failed_) return false;
-          if (!first_done && !rewind_prompt(/*allow_replay=*/false, &rpos)) return false;
-        }
-        if (!first_done) {
-          if (!encode_held(rpos)) return false;
-          if (!run_score_prompt_tail(rpos, cont[0], top_k, &lps[0])) return failed_ ? false : cancel_score();
-        }
-      }
+  for (size_t k = 0; k < req_.score->continuations.size(); ++k) {
+    std::vector<flyx_token_logprob> lps;
+    if (cancelled() || !score_continuation(k, &lps)) {
+      if (failed_) return false;
+      result_.usage.prefill_ms = os::now_ms() - started_ms_;
+      return ended(FLYX_FINISH_CANCEL);
     }
-    if (C > 1 && !run_score_continuation(cont, top_k, lps.data(), /*return_to_decode=*/k + 1 == M))
-      return failed_ ? false : cancel_score();
-    ScoreContinuationResult cr;
-    cr.tokens.reserve(C);
-    double sum = 0.0;
-    for (size_t j = 0; j < C; ++j) {
-      sum += static_cast<double>(lps[j].logprob);
-      cr.tokens.push_back({cont[j], lps[j]});
-    }
-    cr.sum_logprob = sum;
-    cr.mean_logprob = C > 0 ? sum / static_cast<double>(C) : 0.0;
-    if (C > static_cast<size_t>(INT32_MAX - out.scored_tokens))
+    if (lps.size() > static_cast<size_t>(INT32_MAX - out.scored_tokens))
       return fail("score: total scored token count overflow", false);
-    out.scored_tokens += static_cast<int>(C);
-    out.results[k] = std::move(cr);
+    ScoreContinuationResult& cr = out.results.emplace_back();
+    cr.tokens.reserve(lps.size());
+    for (size_t j = 0; j < lps.size(); ++j) {
+      cr.sum_logprob += static_cast<double>(lps[j].logprob);
+      cr.tokens.push_back({req_.score->continuations[k][j], lps[j]});
+    }
+    cr.mean_logprob = lps.empty() ? 0.0 : cr.sum_logprob / static_cast<double>(lps.size());
+    out.scored_tokens += static_cast<int>(lps.size());
   }
 
   // Ensure decode KV/ShortConv pins are resident BEFORE restoring to prompt end on paged backends.
   if (!require_decode_home()) return false;
   // Leave the session cleanly positioned at prompt end so follow-up score requests reuse 100% of the prompt.
-  if (s_->state_pos() > n_ && !rewind_prompt(/*allow_replay=*/true, nullptr)) return false;
+  if (int pos = 0; s_->state_pos() > n_ && !rewind_prompt(/*allow_replay=*/true, &pos)) return false;
   result_.score = std::move(out);
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
-  result_.usage.finish_reason = cancelled() ? FLYX_FINISH_CANCEL : FLYX_FINISH_STOP;
-  s_->publish(req_.prompt, {}, 0, -1, req_.media_spans.empty() ? nullptr : &req_.media_spans,
-              req_.rendered_text.empty() ? nullptr : &req_.rendered_text,
-              req_.rendered_images.empty() ? nullptr : &req_.rendered_images, &req_.prompt_encoding);
-  restore_forced_width();
-  phase_ = Phase::kDone;
-  return false;
+  const int finish = cancelled() ? FLYX_FINISH_CANCEL : FLYX_FINISH_STOP;
+  keep_conversation({}, 0, -1);
+  return ended(finish);
 }
 
 }  // namespace flyx

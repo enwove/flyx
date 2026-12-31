@@ -63,13 +63,7 @@ int Generation::rejected(const flyx_round_result& r, bool again) {
 bool Generation::read_round_logprobs(const flyx_round_result& r, flyx_token_logprob* lps) {
   if (!req_.logprobs || r.n_tokens <= 0) return true;
   const int n = api_->read_logprobs(s_->seq(), r.seq_no, lps, FLYX_MAX_WIDE_ROWS);
-  if (n < r.n_tokens) {
-    const char* detail = api_->last_error();
-    return fail(std::string("read_logprobs: ") +
-                    (detail && *detail ? detail : "returned fewer logprobs than emitted tokens"),
-                true, flyx_is_oom(n));
-  }
-  return true;
+  return n >= r.n_tokens || refused("read_logprobs", n, "returned fewer logprobs than emitted tokens");
 }
 
 bool Generation::deliver(const flyx_round_result& r, const flyx_token_logprob* lps) {
@@ -218,10 +212,7 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
     launch_epoch_[in_flight_] = e_->generation_epoch();
     launch_rc = api_->launch(plan, s_->seq(), &params);
   }
-  if (launch_rc != 0) {
-    fail(std::string("launch: ") + api_->last_error(), true, flyx_is_oom(launch_rc));
-    return false;
-  }
+  if (launch_rc != 0) return refused("launch", launch_rc);
   // A launch that captured its round's graph held the host while the round in flight ran out (that one is not timed);
   // its own round starts on the device as the launch returns, the capture done.
   const bool captured_graph = graph_captures() != captures_before;
@@ -335,8 +326,7 @@ bool Generation::round(bool wait, bool* busy) {
   const bool timed = alone_ && !batched_ && (behind || idle);
   const uint64_t epoch_at_launch = launch_epoch_[0];
   flyx_round_result r{};
-  if (const int rc = api_->read(s_->seq(), &r); rc != 0)
-    return fail(std::string("read: ") + api_->last_error(), true, flyx_is_oom(rc));
+  if (const int rc = api_->read(s_->seq(), &r); rc != 0) return refused("read", rc);
   flyx_token_logprob lps[FLYX_MAX_WIDE_ROWS]{};
   if (!read_round_logprobs(r, lps)) return false;
   const double read_at = os::now_ms();
@@ -447,20 +437,15 @@ bool Generation::choose_again(const flyx_round_result& r, int bad, const flyx_to
   const bool more = deliver(head, lps);
   for (int k = 0; k < in_flight_; ++k) {  // the rounds behind it ran on what is now undone
     flyx_round_result behind{};
-    if (const int rc = api_->read(s_->seq(), &behind); rc != 0)
-      return fail(std::string("read: ") + api_->last_error(), true, flyx_is_oom(rc));
+    if (const int rc = api_->read(s_->seq(), &behind); rc != 0) return refused("read", rc);
     s_->record(behind, launched_[k].lookup ? -1 : static_cast<int>(launched_[k].index));
   }
   in_flight_ = 0;
   if (const int rc = api_->rewind(s_->seq(), at, s_->tokens()[size_t(at)]); rc != 1)
-    return fail(std::string("grammar rollback: ") + (api_->last_error() ? api_->last_error() : "outside the window"),
-                true, flyx_is_oom(rc));
+    return refused("grammar rollback", rc, "outside the window");
   s_->rolled_back(at);
   // The reply is shorter now: what the penalties count is its tokens up to the one at `at`.
-  if (penalized()) {
-    if (const int rc = api_->set_reply(s_->seq(), s_->tokens().data() + n_, at + 1 - n_); rc != 0)
-      return fail(std::string("set_reply: ") + api_->last_error(), true, flyx_is_oom(rc));
-  }
+  if (!penalize(s_->tokens().data() + n_, at + 1 - n_)) return false;
   ++(thinking_.allows(r.tokens[bad]) ? result_.grammar_fixes : result_.thinking_fixes);  // which refused it (rejected)
   if (!more || !flyx_room(at, e_->options().max_ctx)) return finish_up();
   if (!launch(s_->rounds().next_drafted(static_cast<int>(s_->tokens().size())), true, true)) return false;
@@ -496,7 +481,6 @@ bool Generation::finish_up() {
     s_->rounds().forget_ratios();
   }
   u.new_tokens = emitted_;
-  u.finish_reason = finish_;
   if (unified_active_ && result_.usage.rounds > 0) {
     e_->ingest_router_hits(/*is_decode=*/true);
   }
@@ -505,13 +489,8 @@ bool Generation::finish_up() {
     unified_loop_.reply_ended();
   }
   e_->host_keep().first_request_done(s_->snapshot_store_reserved());
-  s_->publish(req_.prompt, reply_.tokens(), reply_.published(), result_.stop_token,
-              req_.media_spans.empty() ? nullptr : &req_.media_spans,
-              req_.rendered_text.empty() ? nullptr : &req_.rendered_text,
-              req_.rendered_images.empty() ? nullptr : &req_.rendered_images, &req_.prompt_encoding);
-  restore_forced_width();
-  phase_ = Phase::kDone;
-  return false;
+  keep_conversation(reply_.tokens(), reply_.published(), result_.stop_token);
+  return ended(finish_);
 }
 
 void Generation::unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms) {

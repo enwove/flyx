@@ -85,15 +85,28 @@ bool Generation::start() {
     return fail("the session has no sequence (" +
                     (s_->init_error().empty() ? std::string("Session::init was not called") : s_->init_error()) + ")",
                 false);
-  const auto& prompt = req_.prompt;
-  n_ = static_cast<int>(prompt.size());
-  const int max_ctx = e_->options().max_ctx;
+  n_ = static_cast<int>(req_.prompt.size());
+  if (!check_request() || !set_parameters()) return false;
+
+  // Park and restore in one scheduler step. Time the incoming prefill from its own preparation.
+  if (req_.park_previous) s_->park_for(req_.prompt, &result_.parked, media());
+  started_ms_ = os::now_ms();
+  fresh_ = fresh_passes();
+  int reused = 0;
+  if (!reuse_state(/*allow_replay=*/!req_.capture, req_.divergence_checkpoints, &reused)) return false;
+  result_.plan = e_->plan_facts(s_->plan());
+  pos_ = reused;
+  phase_ = Phase::kAdmission;
+  return true;
+}
+
+bool Generation::check_request() {
   std::string why;
-  if (!prompt_runs(*e_, prompt, &why)) return fail(why, false);
+  if (!prompt_runs(*e_, req_.prompt, &why)) return fail(why, false);
   if (req_.top_logprobs < 0 || req_.top_logprobs > FLYX_MAX_TOP_LOGPROBS)
     return fail("top_logprobs must be between 0 and " + std::to_string(FLYX_MAX_TOP_LOGPROBS), false);
   if (req_.top_logprobs > 0 && !req_.logprobs) return fail("top_logprobs requires logprobs=true", false);
-  if (req_.score && !validate_score_spec(*req_.score, e_->model().desc().vocab, n_, max_ctx, &why))
+  if (req_.score && !validate_score_spec(*req_.score, e_->model().desc().vocab, n_, e_->options().max_ctx, &why))
     return fail(why, false);
   // A thinking budget of 0 in a GenerateRequest given to generate() directly (a chat Request's is refused by
   // prepare_request, the request's fault, before it comes here): the first token, which the prompt's last pass
@@ -106,8 +119,10 @@ bool Generation::start() {
     saved_prefill_chunk_ = e_->prefill_chunk();
     if (!e_->apply_per_request_prefill_chunk(rows, &why)) return fail(why, false);
   }
+  return true;
+}
 
-  const bool no_decode = req_.prefill_only || req_.score != nullptr;
+bool Generation::set_parameters() {
   auto finite = [](float v, float fallback = 0.f) { return std::isfinite(v) ? v : fallback; };
   g_ = {};
   const float temp = finite(req_.sampling.temperature);
@@ -120,12 +135,13 @@ bool Generation::start() {
   g_.frequency_penalty = finite(req_.sampling.frequency_penalty);
   g_.accept_min_p = std::max(0.f, finite(req_.sampling.accept_min_p));
   g_.accept_typical = std::max(0.f, finite(req_.sampling.accept_typical));
-  if (!no_decode && req_.logprobs && (g_.accept_min_p > 0.f || g_.accept_typical > 0.f))
+  const bool logprobs = replies() && req_.logprobs;
+  if (logprobs && (g_.accept_min_p > 0.f || g_.accept_typical > 0.f))
     return fail("logprobs cannot be combined with accept_min_p or accept_typical", false);
-  g_.want_logprobs = (!no_decode && req_.logprobs) ? 1 : 0;
-  g_.top_logprobs = (!no_decode && req_.logprobs) ? req_.top_logprobs : 0;
+  g_.want_logprobs = logprobs ? 1 : 0;
+  g_.top_logprobs = logprobs ? req_.top_logprobs : 0;
   if (req_.on_logprobs) reply_.set_logprob_sink(req_.on_logprobs);
-  if (!no_decode && g_.temperature > 0 && g_.seed == 0)
+  if (replies() && g_.temperature > 0 && g_.seed == 0)
     g_.seed = (uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
   auto add_stop = [&](int32_t id) {
     for (int i = 0; i < g_.n_stop_ids; ++i)
@@ -137,38 +153,39 @@ bool Generation::start() {
   for (int32_t id : req_.stop_tokens) add_stop(id);
   // A request naming no limit takes the engine's (serve --max-tokens, the model's own), else the context's end.
   max_new_ = output_limit(*e_, req_);
-  g_.limit = static_cast<int32_t>(std::min<long long>(static_cast<long long>(n_) + max_new_ - 1, max_ctx));
+  g_.limit = static_cast<int32_t>(
+      std::min<long long>(static_cast<long long>(n_) + max_new_ - 1, e_->options().max_ctx));
   std::vector<int32_t> stops(g_.stop_ids, g_.stop_ids + g_.n_stop_ids);
   std::sort(stops.begin(), stops.end());
   thinking_ = ThinkingBudget(req_.thinking_open, req_.thinking_close, req_.thinking_refusals, req_.thinking_budget,
-                             req_.thinking_inside, prompt, std::move(stops));
+                             req_.thinking_inside, req_.prompt, std::move(stops));
   // A grammar: the first token is chosen under its mask (nothing to undo before it); later tokens are checked after
   // each round.  A thinking budget, at least 1, is not spent before the first token: it has no say in it.
-  if (!no_decode && constrained()) {
+  if (replies() && constrained()) {
     mask_.resize(size_t((e_->model().desc().vocab + 31) / 32));
     if (req_.grammar) {
       fill_mask(false);
       g_.mask = mask_.data();
     }
   }
-
-  // Park and restore in one scheduler step. Time the incoming prefill from its own preparation.
-  const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
-  if (req_.park_previous) s_->park_for(prompt, &result_.parked, media);
-  started_ms_ = os::now_ms();
-  std::string err;
-  fresh_ = fresh_passes();
-  const int max_reuse = req_.capture ? (req_.capture->no_prefix_reuse ? 0 : req_.capture->min_position()) : INT_MAX;
-  const bool allow_reuse = req_.prefix_reuse && (!req_.capture || !req_.capture->no_prefix_reuse) &&
-                           (!req_.score || !req_.score->no_prefix_reuse);
-  int reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/!req_.capture, fresh_, allow_reuse,
-                           req_.divergence_checkpoints, max_reuse);
-  if (reused < 0) return fail(err, true, flyx_is_oom(reused));
-  if (!encode_held(reused)) return false;
-  result_.plan = e_->plan_facts(s_->plan());
-  pos_ = reused;
-  phase_ = Phase::kAdmission;
   return true;
+}
+
+bool Generation::penalize(const int32_t* reply, int n) {
+  if (g_.presence_penalty == 0.f && g_.frequency_penalty == 0.f) return true;
+  const int rc = api_->set_reply(s_->seq(), reply, n);
+  return rc == 0 || refused("set_reply", rc);
+}
+
+bool Generation::reuse_state(bool allow_replay, bool allow_divergence, int* reused) {
+  const bool reuse = req_.prefix_reuse && !(req_.capture && req_.capture->no_prefix_reuse) &&
+                     !(req_.score && req_.score->no_prefix_reuse);
+  const int most = !req_.capture ? INT_MAX : req_.capture->no_prefix_reuse ? 0 : req_.capture->min_position();
+  std::string err;
+  *reused = s_->prepare(req_.prompt, &result_.reuse, &err, media(), allow_replay, fresh_, reuse, allow_divergence,
+                        most);
+  if (*reused < 0) return fail(err, true, flyx_is_oom(*reused));
+  return encode_held(*reused);
 }
 
 bool Generation::admit(bool wait) {
@@ -182,21 +199,63 @@ bool Generation::admit(bool wait) {
     return fail(detail && *detail ? detail : "open_request failed", false, flyx_is_oom(*opened));
   }
   request_started_ = api_->request_boundary != nullptr;
-  int reused = pos_;
-  const auto& prompt = req_.prompt;
-  const bool no_decode = req_.prefill_only || req_.score != nullptr;
   // Penalties count the reply's tokens, and a reply starts here with none.
-  if (!no_decode && penalized()) {
-    if (const int rc = api_->set_reply(s_->seq(), nullptr, 0); rc != 0)
-      return fail(std::string("set_reply: ") + api_->last_error(), true, flyx_is_oom(rc));
+  if (replies() && !penalize(nullptr, 0)) return false;
+  int reused = pos_;
+  bool replayed = false;
+  if (reused == n_) {
+    if (!replay_prompt_end(&replayed)) return false;
+    // The prompt's end is prefilled again where the backend has no state to replay it from.
+    if (!replayed && (!reuse_state(/*allow_replay=*/false, /*allow_divergence=*/false, &reused) ||
+                      (replies() && !penalize(nullptr, 0))))
+      return false;
   }
+  s_->set_prompt_boundaries(req_.checkpoints, req_.system_end);
+  result_.usage.prompt_tokens = n_;
+  result_.usage.reused_tokens = reused;
+  pos_ = reused;
+  if (!replayed) {
+    // From here on: the request owns its slot (request_boundary(0) ends the reads on every way out), and they run
+    // beside the session's binding, the cuts below and the prompt's planning.
+    read_ahead(reused);
+    if (e_->unified_loop_available()) unified_bind_session(reused);
+  }
+  if (req_.on_prefill) req_.on_prefill(reused, n_);
+  place_checkpoints(reused);
+  if (replayed) warm_lookup();
+  phase_ = replayed ? Phase::kFinishPrefill : Phase::kPrefill;
+  return true;
+}
 
-  // The rest of the prompt goes in passes cut at the checkpoint positions
-  // (the last two message boundaries past the reused part); the last pass
-  // chooses the first token when a reply is requested. Cuts and pass ends sit on multiples of the
-  // backend's prefill alignment, so every pass after the first starts where a
-  // fresh prefill would reproduce it bit for bit (numerics.md: K); a
-  // checkpoint at a message boundary keeps the boundary before it.
+bool Generation::replay_prompt_end(bool* replayed) {
+  // No pass runs, so nothing after this would publish this session's plan before the replayed head, the read, the
+  // prompt-end checkpoint and the first round.  The backend's bound plan is whatever the last request published,
+  // possibly another session's.  Bind this session and settle its own decode_layout(n_) first: the allocator keys its
+  // bound state by the binding's geometry and capacity, so the same session's replay again is its fast path (no
+  // publish), and finish_prefill's own ensure_decode_home then is too.
+  // (No replay_head: the request falls back to a prefill, whose passes bind and publish as any other.)
+  if ((!replies() || api_->replay_head) && e_->unified_loop_available()) {
+    unified_bind_session(n_);
+    if (!require_decode_home("the replayed prompt's decode resource plan failed")) return false;
+  }
+  *replayed = true;
+  if (req_.score) {
+    if (!score_head(req_.score->continuations[0][0], &score_first_lp_, replayed)) return false;
+    score_first_ready_ = *replayed;
+  } else if (!req_.prefill_only) {
+    const int rc = api_->replay_head ? api_->replay_head(e_->prefill_plan(), s_->seq(), &g_) : 1;
+    if (rc < 0) return refused("replay_head", rc);
+    *replayed = rc == 0;  // ABI 58: 1, no valid pre-head vector matches the current position (state untouched)
+    if (*replayed) g_.mask = nullptr;
+  }
+  return true;
+}
+
+// The prompt goes in passes cut at the checkpoint positions (the last two message boundaries past the reused part);
+// the last pass chooses the first token when a reply is requested.  Cuts and pass ends sit on multiples of the
+// backend's prefill alignment, so every pass after the first starts where a fresh prefill would reproduce it bit for
+// bit (numerics.md: K); a checkpoint at a message boundary keeps the boundary before it.
+void Generation::place_checkpoints(int reused) {
   const int align = e_->prefill_align();
   ckpts_.reused = reused;
   ckpts_.n = n_;
@@ -213,89 +272,16 @@ bool Generation::admit(bool wait) {
   // A boundary at the prompt's very end: a template that opens the reply with nothing of its own (Inkling-2's), so
   // that the conversation ends where the prompt does.  No pass is cut there.
   ckpts_.keeps_last_start =
-      no_decode || std::find(req_.checkpoints.begin(), req_.checkpoints.end(), n_) != req_.checkpoints.end();
-  if (reused == n_) {
-    bool replay_ok = true;
-    // The whole prompt is reused: no pass runs, so nothing below would publish this session's plan before the replayed
-    // head, the read, the prompt-end checkpoint and the first round.  The backend's bound plan is whatever the last
-    // request published, possibly another session's.  Bind this session and settle its own decode_layout(n_) first:
-    // the allocator keys its bound state by the binding's geometry and capacity, so the same session's replay again is
-    // its fast path (no publish), and finish_prefill's own ensure_decode_home then is too.
-    // (No replay_head: the request falls back to a prefill below, whose passes bind and publish as any other.)
-    if ((no_decode || api_->replay_head) && e_->unified_loop_available()) {
-      unified_bind_session(n_);
-      if (!require_decode_home("the replayed prompt's decode resource plan failed")) return false;
-    }
-    if (req_.score) {
-      const int rc = api_->score_head(e_->prefill_plan(), s_->seq(), req_.score->continuations[0][0],
-                                      req_.score->top_logprobs, &score_first_lp_);
-      if (rc < 0) {
-        const char* detail = api_->last_error();
-        return fail(std::string("score_head: ") + (detail && *detail ? detail : "failed"), true, flyx_is_oom(rc));
-      }
-      if (rc == 0) {
-        score_first_ready_ = true;
-      } else {
-        replay_ok = false;
-      }
-    } else if (!req_.prefill_only) {
-      if (!api_->replay_head) {
-        replay_ok = false;
-      } else {
-        const int rc = api_->replay_head(e_->prefill_plan(), s_->seq(), &g_);
-        if (rc < 0) {
-          const char* detail = api_->last_error();
-          return fail(std::string("replay_head: ") + (detail && *detail ? detail : "failed"), true, flyx_is_oom(rc));
-        }
-        if (rc == 0) {
-          g_.mask = nullptr;
-        } else {
-          // ABI 58: rc == 1 means no valid pre-head vector matches the current position (state untouched).
-          replay_ok = false;
-        }
-      }
-    }
-    if (replay_ok) {
-      s_->set_prompt_boundaries(req_.checkpoints, req_.system_end);
-      result_.usage.prompt_tokens = n_;
-      result_.usage.reused_tokens = n_;
-      if (req_.on_prefill) req_.on_prefill(n_, n_);
-      pos_ = n_;
-      if (e_->options().lookup && !e_->lookup_widths().empty() && !no_decode &&
-          !(req_.grammar && req_.grammar_reference) && e_->options().cycle.empty())
-        s_->rounds().warm_lookup(s_->tokens());
-      phase_ = Phase::kFinishPrefill;
-      return true;
-    }
-    std::string err;
-    const int max_reuse = req_.capture ? (req_.capture->no_prefix_reuse ? 0 : req_.capture->min_position()) : INT_MAX;
-    const bool allow_reuse = req_.prefix_reuse && (!req_.capture || !req_.capture->no_prefix_reuse) &&
-                             (!req_.score || !req_.score->no_prefix_reuse);
-    reused = s_->prepare(prompt, &result_.reuse, &err, media(), /*allow_replay=*/false, fresh_, allow_reuse,
-                         /*allow_divergence=*/false, max_reuse);
-    if (reused < 0) return fail(err, true, flyx_is_oom(reused));
-    if (!encode_held(reused)) return false;
-    if (!no_decode && penalized()) {
-      if (const int rc = api_->set_reply(s_->seq(), nullptr, 0); rc != 0)
-        return fail(std::string("set_reply: ") + api_->last_error(), true, flyx_is_oom(rc));
-    }
-  }
-  s_->set_prompt_boundaries(req_.checkpoints, req_.system_end);
-  result_.usage.prompt_tokens = n_;
-  result_.usage.reused_tokens = reused;
-  // From here on: the request owns its slot (request_boundary(0) ends the reads on every way out), and they run beside
-  // the session's binding, the cuts below and the prompt's planning.
-  read_ahead(reused);
-  if (e_->unified_loop_available()) unified_bind_session(reused);
-  if (req_.on_prefill) req_.on_prefill(reused, n_);
-  ckpts_.reused = reused;
+      !replies() || std::find(req_.checkpoints.begin(), req_.checkpoints.end(), n_) != req_.checkpoints.end();
+  if (reused == n_) return;  // no pass runs
+
   std::vector<int>& cuts = ckpts_.cuts;
   cuts = message_cuts(req_.checkpoints, reused, n_, align, req_.media_spans);
   // A fresh prefill that ends in a pass of a round's rows keeps that pass (Session::round_tail): no learned cut moves
   // its start.
   if (fresh_.round_tail() < 0 && req_.prefix_reuse && req_.divergence_checkpoints &&
       !s_->divergence_signatures().empty()) {
-    const auto matches = s_->divergence_signatures().find_last_matches(prompt, reused, n_);
+    const auto matches = s_->divergence_signatures().find_last_matches(req_.prompt, reused, n_);
     if (!matches.empty()) {
       const int floor = !s_->disk_cache() ? prefill_limits().checkpoint_floor : 0;
       ckpts_.divergences =
@@ -312,9 +298,6 @@ bool Generation::admit(bool wait) {
       return at < floor && at != ckpts_.keep && at > req_.share_system_prefix;
     });
   }
-  pos_ = reused;
-  phase_ = Phase::kPrefill;
-  return true;
 }
 
 bool Generation::encode_held(int from) {

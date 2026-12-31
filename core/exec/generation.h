@@ -296,9 +296,21 @@ class Generation {
   enum class Phase { kStart, kAdmission, kPrefill, kFinishPrefill, kRounds, kDone };
 
   bool start();
+  // Its steps: what the request may not ask, the rounds' parameters (g_, its stops, the thinking budget, the mask).
+  bool check_request();
+  bool set_parameters();
   bool admit(bool wait);
+  // The session's state brought to the prompt's longest reusable prefix, the held images past it encoded again.
+  bool reuse_state(bool allow_replay, bool allow_divergence, int* reused);
+  // The first token chosen from the state at the prompt's end, the whole prompt reused; *replayed false: the backend
+  // keeps none there, and nothing was touched.
+  bool replay_prompt_end(bool* replayed);
+  // Where the prompt's passes from `reused` take checkpoints (ckpts_), and so where they are cut.
+  void place_checkpoints(int reused);
   bool prefill();
   bool finish_prefill();
+  // The routes of the prompt's rows learned, and the decode home for what follows it.
+  bool settle_after_prompt();
   // Takes them of the state at pos_, in their order; false where one the prompt needs was not taken.
   bool take_checkpoints(const std::vector<CheckpointTake>& takes, bool* oom = nullptr);
   bool checkpoint_prompt_end(bool* oom = nullptr);
@@ -327,8 +339,19 @@ class Generation {
   bool finish_up();
   // The request is over with an error; reset: the device state is unknown; oom: backend memory exhaustion.
   bool fail(std::string msg, bool reset, bool oom = false);
+  // ... a backend call's, which returned `rc`: what the backend says of it, `otherwise` where it says nothing.
+  bool refused(const char* call, int rc, const char* otherwise = "failed");
+  // The request is over as it should be.  False, as fail().
+  bool ended(int finish_reason);
+  // The prompt and what the client saw of the reply become the session's conversation (Session::publish).
+  void keep_conversation(const std::vector<int32_t>& reply, size_t published, int32_t stop_token);
+  // Whether rounds follow the prompt.
+  bool replies() const { return !req_.prefill_only && !req_.score; }
   bool cancelled() const;
-  bool penalized() const { return g_.presence_penalty != 0.f || g_.frequency_penalty != 0.f; }
+  // The penalties, where the request has any, count these `n` tokens as the reply's.
+  bool penalize(const int32_t* reply, int n);
+  // The lookup rounds' index of the prompt, made while its last pass runs.
+  void warm_lookup();
   // masked: the round's first token is chosen under the mask (fill_mask); again: that token is chosen again, the
   // model's choice there refused.  An adaptive choice the session's device cannot stop now (masked, or the backend's
   // seq_stops_on_device says no) is launched as the fixed round it names, and *round says so (adaptive false, its
@@ -360,6 +383,13 @@ class Generation {
                            std::unique_lock<std::recursive_mutex>* resource_lock, flyx_plan** pass_plan,
                            int* chunk_rows);
   bool run_score();
+  bool score_continuation(size_t k, std::vector<flyx_token_logprob>* lps);
+  // A later continuation's first token: from the state at the prompt's end where the backend holds it, else that end
+  // run again.
+  bool score_first_token(int32_t target, flyx_token_logprob* out);
+  // The log-probability of `target` after the state at the prompt's end; *scored false: the backend holds none.
+  bool score_head(int32_t target, flyx_token_logprob* out, bool* scored);
+  bool rewind_prompt(bool allow_replay, int* pos);
   bool run_score_prompt_tail(int start_pos, int32_t target_id, int top_k, flyx_token_logprob* out_lp);
   bool run_score_continuation(const std::vector<int32_t>& cont, int top_k, flyx_token_logprob* out_lps,
                               bool return_to_decode);

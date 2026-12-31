@@ -102,9 +102,7 @@ bool Generation::prefill() {
       if (ran_) take_checkpoints(ckpts_.before(*ran_, nullptr, -1));
     }
     result_.usage.prefill_ms = os::now_ms() - started_ms_;
-    result_.usage.finish_reason = FLYX_FINISH_CANCEL;
-    phase_ = Phase::kDone;
-    return false;
+    return ended(FLYX_FINISH_CANCEL);
   }
   read_ahead(pos_);
   // Held until the pass is submitted: no other session's resource plan comes between this pass's and the pass.
@@ -136,7 +134,7 @@ bool Generation::prefill() {
   const PassSnapshot kept = ckpts_.inside(pass, [this] { return prefill_limits().max_snap_lag; });
   if (kept.tell && api_->prefill_snapshot) {
     if (const int snap_rc = api_->prefill_snapshot(s_->seq(), *kept.tell); snap_rc != 0)
-      return fail(std::string("prefill_snapshot: ") + api_->last_error(), true, flyx_is_oom(snap_rc));
+      return refused("prefill_snapshot", snap_rc);
   }
   if (unified_active_) {
     unified_prefill_pass_t0_ = os::now_ms();
@@ -156,7 +154,7 @@ bool Generation::prefill() {
     score_spec = {score_targets.data(), req_.score->top_logprobs, score_out.data()};
     in.score = &score_spec;
   }
-  const bool sample = pass.last && !req_.prefill_only && !req_.score;
+  const bool sample = pass.last && replies();
   int rc = 0;
   {
     // The next pass's bind compiles while this pass runs, reading this generation's plan and the allocator that
@@ -167,7 +165,7 @@ bool Generation::prefill() {
     rc = api_->prefill_ex(pass_plan, s_->seq(), &in, sample ? &g_ : nullptr);
   }
   if (resource_lock.owns_lock()) resource_lock.unlock();
-  if (rc != 0) return fail(std::string("prefill_ex: ") + api_->last_error(), true, flyx_is_oom(rc));
+  if (rc != 0) return refused("prefill_ex", rc);
   if (pass.last && req_.score) {
     score_first_lp_ = score_out.back();
     score_first_ready_ = true;
@@ -180,12 +178,16 @@ bool Generation::prefill() {
 
   s_->advanced(prompt, n_, media());
   if (tail_start_ >= 0) s_->round_tail(tail_start_, n_);
-  if (e_->options().lookup && !e_->lookup_widths().empty() && !req_.prefill_only && !req_.score &&
-      !(req_.grammar && req_.grammar_reference) && e_->options().cycle.empty())
-    s_->rounds().warm_lookup(s_->tokens());
+  warm_lookup();
   g_.mask = nullptr;  // rounds run unmasked unless a token has to be chosen again
   phase_ = Phase::kFinishPrefill;
   return true;
+}
+
+void Generation::warm_lookup() {
+  if (replies() && e_->options().lookup && !e_->lookup_widths().empty() && !(req_.grammar && req_.grammar_reference) &&
+      e_->options().cycle.empty())
+    s_->rounds().warm_lookup(s_->tokens());
 }
 
 bool Generation::checkpoint_prompt_end(bool* oom) {
@@ -205,6 +207,14 @@ bool Generation::checkpoint_prompt_end(bool* oom) {
   return take_checkpoints(ckpts_.at_end(ran_ ? &*ran_ : nullptr, tail_start_, s_->system_checkpoint()), oom);
 }
 
+bool Generation::settle_after_prompt() {
+  // The touch table keeps what one pass of a size touched: a prompt that ran in several passes is no observation.
+  const int new_rows = n_ - result_.usage.reused_tokens;
+  if (unified_active_ && new_rows > 0)
+    e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, ran_ && ran_->rows == new_rows ? new_rows : 0);
+  return require_decode_home();
+}
+
 bool Generation::finish_prefill() {
   if (req_.capture) {
     req_.capture->canonicalize(e_->model().desc());
@@ -220,16 +230,12 @@ bool Generation::finish_prefill() {
     bool ckpt_oom = false;
     if (!checkpoint_prompt_end(&ckpt_oom)) return fail("could not checkpoint the prefilled prompt", true, ckpt_oom);
     result_.usage.prefill_ms = os::now_ms() - started_ms_;
-    result_.usage.finish_reason = cancelled() ? FLYX_FINISH_CANCEL : FLYX_FINISH_LENGTH;
-    s_->publish(req_.prompt, {}, 0, -1, req_.media_spans.empty() ? nullptr : &req_.media_spans,
-                req_.rendered_text.empty() ? nullptr : &req_.rendered_text,
-                req_.rendered_images.empty() ? nullptr : &req_.rendered_images, &req_.prompt_encoding);
-    phase_ = Phase::kDone;
-    return false;
+    const int finish = cancelled() ? FLYX_FINISH_CANCEL : FLYX_FINISH_LENGTH;
+    keep_conversation({}, 0, -1);
+    return ended(finish);
   }
   flyx_round_result r{};
-  if (const int rc = api_->read(s_->seq(), &r); rc != 0)
-    return fail(std::string("read: ") + api_->last_error(), true, flyx_is_oom(rc));
+  if (const int rc = api_->read(s_->seq(), &r); rc != 0) return refused("read", rc);
   flyx_token_logprob lps[FLYX_MAX_WIDE_ROWS]{};
   if (!read_round_logprobs(r, lps)) return false;
   end_prefill_timing();
@@ -239,16 +245,10 @@ bool Generation::finish_prefill() {
   // both find the same state after it, and their copies (the weights the prefill displaced; a slot's first use pins its
   // host memory, ~30 ms on the 27B) stay off the time to the first token.
   const bool more = deliver(r, req_.logprobs ? lps : nullptr);
-  {
-    // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
-    // them again. Transition to the canonical steady decode layout(n_) via the unified loop so its cost rides in
-    // prefill_ms (off the unified loop there is no resource plan to publish).
-    // The touch table keeps what one pass of a size touched: a prompt that ran in several passes is no observation.
-    const int new_rows = n_ - result_.usage.reused_tokens;
-    if (unified_active_ && new_rows > 0)
-      e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, ran_ && ran_->rows == new_rows ? new_rows : 0);
-    if (!require_decode_home()) return false;
-  }
+  // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
+  // them again. Transition to the canonical steady decode layout(n_) via the unified loop so its cost rides in
+  // prefill_ms (off the unified loop there is no resource plan to publish).
+  if (!settle_after_prompt()) return false;
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   checkpoint_prompt_end();
   decoding_ms_ = os::now_ms();
