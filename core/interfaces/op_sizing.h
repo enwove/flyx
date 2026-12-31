@@ -364,7 +364,7 @@ inline uint64_t gemm_scratch_bytes(int rows, int k_max, bool q8_parts = true, bo
   return align_up(end, kBufferAlignBytes);
 }
 
-// ---- Attention, GDN, decode-once, & loop control primitives -------------------------------------
+// ---- Attention, GDN & loop control primitives --------------------------------------------------
 
 inline uint64_t attention_partial_floats(int rows, int n_heads, int head_dim, int splits) {
   if (rows <= 0 || n_heads <= 0 || head_dim <= 0 || splits <= 0) return 0;
@@ -391,23 +391,6 @@ inline uint64_t flash_state_bytes(int rows, int n_heads, int head_dim) {
 }
 
 inline uint64_t split_state_floats(int head_dim) { return head_dim > 0 ? 4ull * uint64_t(head_dim + 40) : 0; }
-
-// Decode-once weight staging's sub-block for the types whose staging the models' manifests quote, 0 for any other
-// type: the backend's prefill_workspace_minimum floor sizes the staging of the other types it decodes once.
-inline int decode_once_sub(int dtype) {
-  switch (dtype) {
-    case FLYX_DT_GGML_IQ3_XXS:
-    case FLYX_DT_GGML_IQ3_S:
-    case FLYX_DT_GGML_IQ4_XS:
-    case FLYX_DT_GGML_IQ2_XXS:
-    case FLYX_DT_GGML_IQ1_S: return 32;
-    case FLYX_DT_GGML_IQ2_S:
-    case FLYX_DT_GGML_IQ2_XS:
-    case FLYX_DT_GGML_Q3_K:
-    case FLYX_DT_GGML_IQ1_M: return 16;
-    default: return 0;
-  }
-}
 
 // LoRA down-projection split-K partial buffer floats.
 inline int lora_down_part_floats(int n, int k, int rows = 1) {
@@ -552,8 +535,6 @@ struct GenericWorkspaceDims {
   int lora_part = 0;
   int cx = 0;
   int ckv = 0;
-  uint64_t decode_once_codes_bytes = 0;
-  uint64_t decode_once_scales_bytes = 0;
   bool q8_parts = false;
   bool need_glu = false;
   bool f32_rows = false;
@@ -603,8 +584,7 @@ inline int scratch_rows(int rows, const GenericWorkspaceDims& d) {
 
 // Pieces of the generic workspace at `rows`, each a sum of 256-byte aligned buffers.
 struct GenericWorkspaceParts {
-  uint64_t prefix = 0;    // GEMM staging, decode-once staging, adapters (without overlay: index_proj, a pass's
-                          // selections; round: PLE)
+  uint64_t prefix = 0;    // GEMM staging, adapters (without overlay: index_proj, a pass's selections; round: PLE)
   uint64_t moe_kept = 0;  // post_raw, routed expert ids, adapter ids, routing weights, latent rows in and out
   uint64_t moe_exec = 0;  // gate|up/down, activations, pairs, tasks, task classes, input stage
   uint64_t h = 0;         // normed rows apart from slot b when MoE execution overlays the slots
@@ -633,8 +613,6 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
   const int s_rows = op_sizing::scratch_rows(rows, d);
   out.prefix = a(gemm_scratch_bytes(s_rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows, true, 0,
                                     prefill ? 0 : d.proj));
-  if (prefill && s_rows > FLYX_MAX_ROWS && d.decode_once_scales_bytes > 0)
-    out.prefix += a(d.decode_once_codes_bytes) + a(d.decode_once_scales_bytes);
   const int index = index_rows(d);
   if (index > 0 && !overlay) out.prefix += a(r * uint64_t(index) * sizeof(float));
   if (prefill && d.index_keep > 0 && !overlay) out.prefix += a(r * uint64_t(d.index_keep) * sizeof(int32_t));
@@ -715,8 +693,6 @@ inline uint64_t head_op_workspace_bytes(int rows, int hidden, const GenericWorks
   const int km = d.k_max > 0 ? std::max(64, std::min(round_up_64(d.k_max), round_up_64(hidden))) : round_up_64(hidden);
   uint64_t b = a(gemm_scratch_bytes(rows, km, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows, true, 0,
                                     prefill ? 0 : d.proj));
-  if (prefill && rows > FLYX_MAX_ROWS && d.decode_once_scales_bytes > 0)
-    b += a(d.decode_once_codes_bytes) + a(d.decode_once_scales_bytes);
   b += a(uint64_t(rows) * uint64_t(hidden) * sizeof(float));
   if (d.lora > 0) b += a(uint64_t(rows) * uint64_t(d.lora) * sizeof(float));
   if (d.lora_part > 0) b += a(uint64_t(std::min(rows, kLoraEarlyRows)) * uint64_t(d.lora_part) * sizeof(float));
@@ -744,10 +720,6 @@ inline uint64_t drafter_context_workspace_bytes(int rows, const GenericWorkspace
   const uint64_t r = uint64_t(rows);
   const int s_rows = scratch_rows(rows, d);
   uint64_t off = gemm_scratch_bytes(s_rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows);
-  if (s_rows > FLYX_MAX_ROWS && d.decode_once_scales_bytes > 0) {
-    off = align_up(off, kBufferAlignBytes) + align_up(d.decode_once_codes_bytes, kBufferAlignBytes) +
-          align_up(d.decode_once_scales_bytes, kBufferAlignBytes);
-  }
   auto take_f = [&](uint64_t floats) {
     if (floats == 0) return;
     off = align_up(off, kBufferAlignBytes) + floats * sizeof(float);

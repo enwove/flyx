@@ -184,7 +184,6 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_mode
   // What the backend sizes for the whole model, whichever layer runs: input formats, the widest GEMM input, adapters.
   GenericWorkspaceDims ws = common::target_workspace(desc);
   drafters::widen_workspace(desc, &ws);
-  ws.decode_once_codes_bytes = ws.decode_once_scales_bytes = 0;  // the backend names what it stages of these itself
   for (const PhysicalLayerSpec& l : spec.layers) ws.q8_parts |= l.has_q8_dense;
 
   ModuleNode root = tb.make_node("Inkling-2", ModuleKind::model);

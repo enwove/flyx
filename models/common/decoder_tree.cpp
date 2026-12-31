@@ -69,39 +69,6 @@ void add_lora_part(GenericWorkspaceDims& ws, const flyx_model_desc& d, const as:
   add_lora_part(ws, as::uploaded_ranks(d, l), l.in[0], l.in[l.n - 1]);
 }
 
-// Decode-once staging for linears over K inputs: consecutive matrices of one format stack into one run.  A weight the
-// block does not have (-1) is not in the stack: the matrices around it are consecutive.
-void add_decode_once(GenericWorkspaceDims& ws, const flyx_model_desc& d, std::initializer_list<int> weights, int K) {
-  if (K <= 0 || K % 256 != 0) return;
-  int run_dt = -1;
-  uint64_t run_rows = 0;
-  auto flush_run = [&]() {
-    const int sub = op_sizing::decode_once_sub(run_dt);
-    if (sub > 0 && run_rows > 0) {
-      ws.decode_once_codes_bytes = std::max(ws.decode_once_codes_bytes, run_rows * uint64_t(K));
-      ws.decode_once_scales_bytes = std::max(ws.decode_once_scales_bytes, run_rows * uint64_t(K / sub) * sizeof(float));
-    }
-    run_dt = -1;
-    run_rows = 0;
-  };
-  for (int wi : weights) {
-    if (wi < 0) continue;
-    const flyx_tensor_view* t = tensor(d, wi);
-    if (!t || t->ndim < 2) {
-      flush_run();
-      continue;
-    }
-    if (t->dtype == run_dt) {
-      run_rows += uint64_t(t->shape[0]);
-    } else {
-      flush_run();
-      run_dt = t->dtype;
-      run_rows = uint64_t(t->shape[0]);
-    }
-  }
-  flush_run();
-}
-
 }  // namespace
 
 GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
@@ -137,9 +104,6 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       ws.k_max = std::max({ws.k_max, a.hidden, q_dim});
       // Even the dense prefix of a DSA layer skips the wide global split-KV pass.
       if (a.window == 0 && !dsa) ws.has_global_attn = true;
-      add_decode_once(ws, d,
-                      {a.q, a.k, a.v, a.gate == FLYX_GATE_SEPARATE ? a.gate_w : -1, dsa ? a.index_k : -1}, a.hidden);
-      add_decode_once(ws, d, {a.o}, q_dim);
       add_lora_part(ws, d, as::linears(a));
       if (dsa) {
         // DSA: the indexer's query heads and head weights (op_sizing's index rows) and its query input's
@@ -150,8 +114,6 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
         ws.index_keep = std::max(ws.index_keep, a.token_budget / std::max(1, a.group_size));
         ws.act = std::max(ws.act, a.hidden);
         ws.k_max = std::max(ws.k_max, a.index_heads * a.index_dim);
-        add_decode_once(ws, d, {a.index_q}, a.hidden);
-        add_decode_once(ws, d, {a.index_w}, a.hidden);
       } else if (a.has_indexer) {  // QSA: q's heads and the key beside them, a selection of whole groups a row
         ws.index_proj = std::max(ws.index_proj, (1 + a.index_heads) * a.index_dim);
         ws.index_keep = std::max(ws.index_keep, a.token_budget / std::max(1, a.group_size));
@@ -183,11 +145,6 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       ws.gdn_dv = std::max(ws.gdn_dv, g.dv);
       ws.gdn_updates = std::max(ws.gdn_updates, u);
       ws.k_max = std::max({ws.k_max, g.hidden, vw});
-      if (g.qkv < 0)  // q, k and v apart, the convolved channels' rows in that order
-        add_decode_once(ws, d, {g.q, g.k, g.v, g.z, g.b, g.a}, g.hidden);
-      else
-        add_decode_once(ws, d, {g.qkv, g.z, g.b, g.a}, g.hidden);
-      add_decode_once(ws, d, {g.out}, vw);
       add_lora_part(ws, d, as::linears(g));
     } else if (blk.kind == FLYX_BLOCK_MLP) {
       const auto& f = blk.mlp;
@@ -202,8 +159,6 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
         const flyx_tensor_view* pl_gate = tensor(d, f.per_layer_gate);
         if (pl_gate && pl_gate->ndim == 2) ws.k_max = std::max(ws.k_max, int(pl_gate->shape[0]));
       }
-      add_decode_once(ws, d, {f.gate, f.up}, f.hidden);
-      add_decode_once(ws, d, {f.down}, f.inter);
       add_lora_part(ws, d, as::linears(f));
     } else if (blk.kind == FLYX_BLOCK_PER_LAYER_INPUT) {
       // Every layer's input of a row at once: the embedded rows' projection into them, in the projection slot.
@@ -235,16 +190,8 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       ws.moe_topk = std::max(ws.moe_topk, e.top_k);
       ws.moe_inter = std::max(ws.moe_inter, e.inter);
       ws.k_max = std::max({ws.k_max, e.hidden, e.inter, 2 * e.hidden, e.loop_rank, e.shared_inter, e.latent});
-      if (e.has_shared) {
-        add_decode_once(ws, d, {e.shared_gate, e.shared_up}, e.hidden);
-        add_decode_once(ws, d, {e.shared_down}, e.shared_inter);
-      }
-      if (e.latent > 0) {
-        // Latent experts: the routed rows projected to the latent width, the experts' sum back to hidden.
-        ws.moe_latent = std::max(ws.moe_latent, e.latent);
-        add_decode_once(ws, d, {e.latent_down}, e.hidden);
-        add_decode_once(ws, d, {e.latent_up}, e.latent);
-      }
+      // Latent experts: the routed rows projected to the latent width, the experts' sum back to hidden.
+      ws.moe_latent = std::max(ws.moe_latent, e.latent);
       const int gu = e.gate_up >= 0 ? e.gate_up : e.gate;
       const int32_t gu_dt = dtype(d, gu), up_dt = dtype(d, e.up), dn_dt = dtype(d, e.down);
       // The MXFP4 pass experts are gpt-oss's gated ones (CUDA's mxfp4_pass_block): others, squared-ReLU experts among
@@ -267,8 +214,6 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
         ws.lora = as::align4(std::max(ws.lora, rank));
         ws.k_max = std::max(ws.k_max, rank);
       }
-      // The backend stages a GGML head's inputs once with the layers' (for_each_decode_once_candidate).
-      add_decode_once(ws, d, {h.w}, h.hidden);
     }
   }
   ws.moe_stage.mxfp4_only = ws.moe_experts > 0 && moe_mxfp4;

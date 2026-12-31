@@ -577,7 +577,7 @@ void test_kv_slot_size_matches_backend_layout() {
 
 void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
   // Verify ModelTreeBuilder + generate_tree_manifest(hooks=nullptr) on a Qwen3.5/Qwen3.8-style hybrid
-  // 3xGDN + 1xGlobalAttn linear-residual architecture, plus generic_workspace_bytes decode-once & split-KV sizing.
+  // 3xGDN + 1xGlobalAttn linear-residual architecture.
   op_sizing::GenericWorkspaceDims ws{};
   ws.hidden = 5120;
   ws.k_max = 17408;
@@ -593,22 +593,6 @@ void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
   ws.gdn_dv = 128;
   ws.q8_parts = true;
   ws.has_global_attn = true;
-  check(op_sizing::decode_once_sub(FLYX_DT_GGML_IQ3_XXS) == 32, "IQ3_XXS decode-once sub-block is 32");
-  check(op_sizing::decode_once_sub(FLYX_DT_GGML_IQ2_S) == 16, "IQ2_S decode-once sub-block is 16");
-  check(op_sizing::decode_once_sub(FLYX_DT_GGML_Q4_K) == 0,
-        "the manifests quote no Q4_K decode-once staging (the backend's floor sizes it)");
-  const uint64_t ws_no_do = op_sizing::generic_workspace_bytes(16384, ws, /*prefill=*/true);
-  ws.decode_once_codes_bytes = 34816ull * 5120ull;
-  ws.decode_once_scales_bytes = 34816ull * (5120ull / 16ull) * sizeof(float);
-  const uint64_t ws_with_do = op_sizing::generic_workspace_bytes(16384, ws, /*prefill=*/true);
-  check(ws_with_do == ws_no_do + ws.decode_once_codes_bytes + ws.decode_once_scales_bytes,
-        "generic_workspace_bytes adds exact decode-once codes + scales staging for prefill (>16 rows)");
-  const uint64_t ws_dec = op_sizing::generic_workspace_bytes(1, ws, /*prefill=*/false);
-  op_sizing::GenericWorkspaceDims ws_dec_no_do = ws;
-  ws_dec_no_do.decode_once_codes_bytes = 0;
-  ws_dec_no_do.decode_once_scales_bytes = 0;
-  check(ws_dec == op_sizing::generic_workspace_bytes(1, ws_dec_no_do, /*prefill=*/false),
-        "generic_workspace_bytes omits decode-once staging on decode rows (<=16)");
 
   auto layer_ws_fn = [ws](int rows, bool prefill) -> std::vector<interfaces::WorkspaceOp> {
     const uint64_t b = op_sizing::generic_workspace_bytes(rows, ws, prefill);

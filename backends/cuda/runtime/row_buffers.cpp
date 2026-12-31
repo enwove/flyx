@@ -790,10 +790,10 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   //   GEMM on the pass's last row (classify_node_workspace: a prefill head is arg0's one row), a drafter's paged
   //   context its context carve.  A target with 8-bit inputs of its own names none for a drafter's: the generic
   //   sizing has q8 from the target's activations already.
-  // * Decode-once weight staging (decode_once_stage_need), from the width the GPU's tuning table first takes it
-  //   for one of the model's matrices: every op's scratch at these rows holds it, so the same kinds as load_q8 name
-  //   their carve, the head's own one-row GEMM aside (decode-once never takes a round's rows).  Below that width,
-  //   on a GPU without such a rule, or under tuning=defaults, nothing.
+  // * Decode-once weight staging (decode_once_stage_need), which no model's sizing knows, from the width the GPU's
+  //   tuning table first takes it for one of the model's matrices: every op's scratch at these rows holds it, so the
+  //   same kinds as load_q8 name their carve, the head's own one-row GEMM aside (decode-once never takes a round's
+  //   rows).  Below that width, on a GPU without such a rule, or under tuning=defaults, nothing.
   // * NVFP4 experts' inputs staged as bf16 rows of the whole pass (nvfp4_pass_stage_bf16: moe_nvfp4=1, or 2 on a GPU
   //   without sm_120a's FP4 tensor cores), where the models' sizing, which cannot see the GPU, quotes the FP4
   //   planes and 256-row chunks of sm_120a (op_sizing::moe_stage_bytes): the stage lands in the carve of every op

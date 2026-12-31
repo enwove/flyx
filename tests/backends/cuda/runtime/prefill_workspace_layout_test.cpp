@@ -209,8 +209,6 @@ PrefillWorkspaceSpec spec_from_generic_dims(const os::GenericWorkspaceDims& d, i
   s.moe_inter = d.moe_inter;
   s.moe_pair = d.moe_pair;
   s.moe_latent = d.moe_latent;
-  s.decode_once_codes_bytes = size_t(d.decode_once_codes_bytes);
-  s.decode_once_scales_bytes = size_t(d.decode_once_scales_bytes);
   s.part_floats = manifest_prefill_part_floats(rows, d);
   const size_t gdn = os::gdn_prefill_floats(rows, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv, d.gdn_updates);
   if (d.gdn_updates > 1) s.gdp_pseudo_floats = gdn;
@@ -277,10 +275,15 @@ void test_dense_qwen3_family() {
             d.lora = 3 * 16;
             d.lora_part = os::lora_down_part_floats(3 * 16, d.hidden, 1);
           }
-          if (decode_once) {
-            d.decode_once_codes_bytes = 24576ull * 4096;
-            d.decode_once_scales_bytes = 24576ull * (4096 / 32) * 4;
-          }
+          // The staging the backend alone knows of: its layouts hold it past a round's rows, beside what op_sizing
+          // states (a drafter's context included).
+          const size_t codes = decode_once ? 24576ull * 4096 : 0, scales = codes / 32 * sizeof(float);
+          const auto spec_of = [&](int rows, WorkspaceOpKind kind, int stage_taps = 0) {
+            PrefillWorkspaceSpec s = spec_from_generic_dims(d, rows, kind, stage_taps);
+            s.decode_once_codes_bytes = codes;
+            s.decode_once_scales_bytes = scales;
+            return s;
+          };
           d.has_mtp = true;
           d.has_feats = true;
           d.cx = 2048;
@@ -290,10 +293,13 @@ void test_dense_qwen3_family() {
             const std::string tag = "qwen3[q8=" + std::to_string(q8) + ",fp4=" + std::to_string(f32_rows) +
                                     ",lora=" + std::to_string(adapters) + ",do=" + std::to_string(decode_once) +
                                     ",R=" + std::to_string(R) + "]";
+            const uint64_t staged = os::scratch_rows(R, d) > FLYX_MAX_ROWS
+                                        ? WorkspaceCursor::align256(codes) + WorkspaceCursor::align256(scales)
+                                        : 0;
             // Generic layer carve vs op_sizing::generic_workspace_bytes
-            const PrefillWorkspaceSpec gspec = spec_from_generic_dims(d, R, WorkspaceOpKind::generic);
+            const PrefillWorkspaceSpec gspec = spec_of(R, WorkspaceOpKind::generic);
             const PrefillWorkspaceLayout glay = verify_layout(gspec, tag + ".generic");
-            const uint64_t expected_generic = os::generic_workspace_bytes(R, d, /*prefill=*/true);
+            const uint64_t expected_generic = os::generic_workspace_bytes(R, d, /*prefill=*/true) + staged;
             check(glay.total_bytes == expected_generic,
                   tag + ": generic layout (" + std::to_string(glay.total_bytes) + ") == op_sizing (" +
                       std::to_string(expected_generic) + ")");
@@ -306,27 +312,27 @@ void test_dense_qwen3_family() {
                   tag + ": generic buffers disjoint (" + ov + ")");
 
             // Head op carve vs op_sizing::head_op_workspace_bytes
-            const PrefillWorkspaceSpec hspec = spec_from_generic_dims(d, R, WorkspaceOpKind::head);
+            const PrefillWorkspaceSpec hspec = spec_of(R, WorkspaceOpKind::head);
             const PrefillWorkspaceLayout hlay = verify_layout(hspec, tag + ".head");
-            const uint64_t expected_head = os::head_op_workspace_bytes(R, d.hidden, d, /*prefill=*/true);
+            const uint64_t expected_head = os::head_op_workspace_bytes(R, d.hidden, d, /*prefill=*/true) + staged;
             check(hlay.total_bytes == expected_head,
                   tag + ": head layout (" + std::to_string(hlay.total_bytes) + ") == op_sizing (" +
                       std::to_string(expected_head) + ")");
 
             // Drafter context op carve vs op_sizing::drafter_context_workspace_bytes
-            const PrefillWorkspaceSpec dspec = spec_from_generic_dims(d, R, WorkspaceOpKind::drafter_context, 4);
+            const PrefillWorkspaceSpec dspec = spec_of(R, WorkspaceOpKind::drafter_context, 4);
             const PrefillWorkspaceLayout dlay = verify_layout(dspec, tag + ".drafter_ctx");
-            const uint64_t expected_ctx = os::drafter_context_workspace_bytes(R, d, 4);
+            const uint64_t expected_ctx = os::drafter_context_workspace_bytes(R, d, 4) + staged;
             check(dlay.total_bytes == expected_ctx,
                   tag + ": drafter_context layout (" + std::to_string(dlay.total_bytes) + ") == op_sizing (" +
                       std::to_string(expected_ctx) + ")");
 
             // Embed, res_mix, tap
-            verify_layout(spec_from_generic_dims(d, R, WorkspaceOpKind::embed), tag + ".embed");
+            verify_layout(spec_of(R, WorkspaceOpKind::embed), tag + ".embed");
             const PrefillWorkspaceLayout rlay =
-                verify_layout(spec_from_generic_dims(d, R, WorkspaceOpKind::res_mix), tag + ".res_mix");
+                verify_layout(spec_of(R, WorkspaceOpKind::res_mix), tag + ".res_mix");
             const PrefillWorkspaceLayout tlay =
-                verify_layout(spec_from_generic_dims(d, R, WorkspaceOpKind::tap), tag + ".tap");
+                verify_layout(spec_of(R, WorkspaceOpKind::tap), tag + ".tap");
             const size_t want_h = WorkspaceCursor::align256(size_t(R) * size_t(d.hidden) * sizeof(float));
             check(rlay.total_bytes == want_h && tlay.total_bytes == want_h,
                   tag + ": res_mix and tap carve exact R*H floats");
@@ -735,8 +741,6 @@ void test_prefill_workspace_minimum_exactness() {
   d.has_feats = true;
   d.cx = 2048;
   d.ckv = 2 * 2 * 256;
-  d.decode_once_codes_bytes = 16384ull * 2048;
-  d.decode_once_scales_bytes = 16384ull * (2048 / 32) * 4;
 
   auto eval = [&](int32_t R, int32_t step_kind, const PrefillStepFloorPolicy& pol) -> uint64_t {
     const auto generic_fn = [&]() -> uint64_t {

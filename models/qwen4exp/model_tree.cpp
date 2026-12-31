@@ -230,7 +230,6 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
   t.hidden = d.hidden;
   t.vocab = d.vocab;
   t.workspace = common::target_workspace(d);
-  t.workspace.decode_once_codes_bytes = t.workspace.decode_once_scales_bytes = 0;
   Reader rd(d);
   if (d.n_states > 0 && d.states) t.states.assign(d.states, d.states + d.n_states);
   auto done = [&](bool ok) {

@@ -1923,35 +1923,6 @@ int main() {
           "FLYX_GATE_SEPARATE: gate_lora-only widens workspace, and 4 active input linears widen it further");
   }
 
-  // FLYX_GATE_SEPARATE stacks w_in as [q, k, v, gate]: q/k/v in a decode-once dtype (IQ3_XXS, sub=32) with gate_w in
-  // Q4_K merge into one contiguous (q + 2*kv)-row decode-once run rather than splitting q from k+v.
-  {
-    Model sm;
-    add_pass(&sm);
-    const int attn = attention(sm.d, 0);
-    const uint64_t iq3_block = uint64_t(flyx_block_bytes(FLYX_DT_GGML_IQ3_XXS));
-    const uint64_t q4k_block = uint64_t(flyx_block_bytes(FLYX_DT_GGML_Q4_K));
-    const auto iq3 = [&](int rows) {
-      return sm.d.w_of(FLYX_DT_GGML_IQ3_XXS, {rows, H}, uint64_t(rows) * H / 256 * iq3_block);
-    };
-    const auto q4k = [&](int rows) {
-      return sm.d.w_of(FLYX_DT_GGML_Q4_K, {rows, H}, uint64_t(rows) * H / 256 * q4k_block);
-    };
-    flyx_attn_block& a = sm.d.blocks[size_t(attn)].attn;
-    a.gate = FLYX_GATE_SEPARATE;
-    a.q = iq3(kHeads * kHd);
-    a.k = iq3(kKv * kHd);
-    a.v = iq3(kKv * kHd);
-    a.gate_w = q4k(kHeads * kHd);
-    sm.mixers = {attn};
-    sm.ffns = {-1};
-    const op_sizing::GenericWorkspaceDims w = models::common::target_workspace(sm.d.view());
-    const uint64_t merged_rows = uint64_t(kHeads * kHd + 2 * kKv * kHd);
-    check(w.decode_once_codes_bytes == merged_rows * H &&
-              w.decode_once_scales_bytes == merged_rows * (H / 32) * sizeof(float),
-          "FLYX_GATE_SEPARATE decode-once staging merges q+k+v ahead of gate_w");
-  }
-
   // gpt-oss's layers: sinks, a window, routed experts with biases.
   {
     Model oss, oss_dense;
@@ -2384,11 +2355,10 @@ int main() {
                     std::to_string(want.proj) + " projected floats a row");
   }
 
-  // The workspace of a DSA attention layer alone, its projections in Q3_K (8-bit inputs decode-once stages): the
-  // backend stacks q, k, v and the indexer's key projection as one linear over the layer's input (loader/bind.cpp
-  // attention()), so the projections' slot and decode-once's run are their rows together; the indexer's query
-  // projection is a linear of its own, narrower here.  Its query input's LayerNorm rows are hidden wide (state.cpp's
-  // act), wider than q with two heads.
+  // The workspace of a DSA attention layer alone, its projections in Q3_K (8-bit inputs): the backend stacks q, k, v
+  // and the indexer's key projection as one linear over the layer's input (loader/bind.cpp attention()), so the
+  // projections' slot is their rows together; the indexer's query projection is a linear of its own, narrower here.
+  // Its query input's LayerNorm rows are hidden wide (state.cpp's act), wider than q with two heads.
   for (const int heads : {kHeads, 2}) {
     Model am;
     add_pass(&am);
@@ -2410,8 +2380,6 @@ int main() {
     want.hidden = H, want.k_max = H, want.proj = stacked, want.act = H, want.q = q_dim;
     want.n_heads = heads, want.head_dim = kHd, want.q8_parts = true;
     want.dsa_heads = kIndexHeads, want.dsa_dim = kIndexDim, want.index_keep = 64;  // a prompt pass's selections
-    want.decode_once_codes_bytes = uint64_t(stacked) * H;
-    want.decode_once_scales_bytes = uint64_t(stacked) * (H / 16) * sizeof(float);
     bool same = ta.children[1].children.size() == 1;
     for (int rows : {1, 64, 4096})
       for (bool prefill : {false, true})
@@ -2419,7 +2387,7 @@ int main() {
                            op_sizing::generic_workspace_bytes(rows, want, prefill);
     check(same, "DSA attention of " + std::to_string(heads) +
                     " heads: q, k, v and the indexer's key projection stacked, the workspace of " +
-                    std::to_string(stacked) + " projected floats a row and one decode-once run of them");
+                    std::to_string(stacked) + " projected floats a row");
     // Its index rows (the query heads and the head weights, one more head at the key width) and its indexed
     // attention's partials, beside what a dense attention of the same linears takes.
     op_sizing::GenericWorkspaceDims dense = want;
