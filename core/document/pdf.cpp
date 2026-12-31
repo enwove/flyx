@@ -9,23 +9,17 @@
 // scanning the file for its objects.  Encrypted files are refused.
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cmath>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#include <emmintrin.h>
-#define FLYX_PDF_SSE2 1
-#else
-#define FLYX_PDF_SSE2 0
-#endif
 
 #include "core/document/formats.h"
 #include "core/document/inflate.h"
 #include "core/document/pdf_glyphs.h"
 #include "core/document/text.h"
+#include "core/interfaces/byte_scan.h"
 #include "core/interfaces/hex_digit.h"
 #include "core/vision/image.h"
 
@@ -165,31 +159,9 @@ void decode_hex_bytes(const uint8_t* p, size_t end, std::string* out) {
   flush();
 }
 
+// The bytes of a literal string that stand for themselves: up to a backslash or a parenthesis.
 inline size_t scan_literal_run(const uint8_t* p, size_t n) noexcept {
-  // Fast inline check for the very common 1..7-byte PDF TJ kerning literal strings before touching SSE2.
-  const size_t short_lim = n < 8 ? n : 8;
-  for (size_t k = 0; k < short_lim; ++k) {
-    const uint8_t c = p[k];
-    if (c == '\\' || c == '(' || c == ')') return k;
-  }
-  size_t run = short_lim;
-#if FLYX_PDF_SSE2
-  if (n - run >= 16) {
-    const __m128i v_bs = _mm_set1_epi8('\\');
-    const __m128i v_lp = _mm_set1_epi8('(');
-    const __m128i v_rp = _mm_set1_epi8(')');
-    while (run + 16 <= n) {
-      const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + run));
-      const __m128i m =
-          _mm_or_si128(_mm_cmpeq_epi8(v, v_bs), _mm_or_si128(_mm_cmpeq_epi8(v, v_lp), _mm_cmpeq_epi8(v, v_rp)));
-      const unsigned mask = unsigned(_mm_movemask_epi8(m));
-      if (mask != 0) return run + size_t(std::countr_zero(mask));
-      run += 16;
-    }
-  }
-#endif
-  while (run < n && p[run] != '\\' && p[run] != '(' && p[run] != ')') ++run;
-  return run;
+  return interfaces::find_byte<interfaces::AnyOf<'\\', '(', ')'>>(reinterpret_cast<const char*>(p), 0, n);
 }
 
 const uint8_t* find_bytes(const uint8_t* p, const uint8_t* end, const char* needle, size_t nlen) {

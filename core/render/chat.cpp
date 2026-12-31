@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -15,13 +14,8 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#include <emmintrin.h>
-#define FLYX_CHAT_SSE2 1
-#else
-#define FLYX_CHAT_SSE2 0
-#endif
 
+#include "core/interfaces/byte_scan.h"
 #include "core/modelfile/modelfile.h"
 #include "core/tokenizer/utf8.h"
 #include "jinja/lexer.h"
@@ -1188,10 +1182,6 @@ namespace {
 
 constexpr char kJsonHex[] = "0123456789abcdef";
 
-inline bool json_needs_special(uint8_t c) noexcept {
-  return static_cast<int8_t>(c) < 0x20 || c == '"' || c == '\\';
-}
-
 #if defined(_MSC_VER)
 __declspec(noinline)
 #elif defined(__GNUC__) || defined(__clang__)
@@ -1202,33 +1192,9 @@ void append_json_slow(std::string* out, const char* data, size_t n, bool quotes,
   const auto* p = reinterpret_cast<const uint8_t*>(data);
   out->reserve(orig + n + (quotes ? 2 : 0));
   if (quotes) out->push_back('"');
-#if FLYX_CHAT_SSE2
-  const __m128i v_sp = _mm_set1_epi8(0x20);
-  const __m128i v_quote = _mm_set1_epi8('"');
-  const __m128i v_slash = _mm_set1_epi8('\\');
-#endif
   size_t i = 0;
   size_t run = 0;
-  while (i < n) {
-#if FLYX_CHAT_SSE2
-    while (i + 16 <= n) {
-      const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
-      // Signed int8: 0x00..0x1F (0..31) and 0x80..0xFF (-128..-1) are all strictly < 0x20 (32).
-      const __m128i m =
-          _mm_or_si128(_mm_cmpgt_epi8(v_sp, v), _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_slash)));
-      const int mask = _mm_movemask_epi8(m);
-      if (mask != 0) {
-        i += size_t(std::countr_zero(unsigned(mask)));
-        goto handle_special;
-      }
-      i += 16;
-    }
-#endif
-    while (i < n && !json_needs_special(p[i])) ++i;
-#if FLYX_CHAT_SSE2
-  handle_special:
-#endif
-    if (i >= n) break;
+  while ((i = find_byte<JsonSpecial>(data, i, n)) < n) {
     const uint8_t c = p[i];
     if (c < 0x80) {
       if (i > run) out->append(data + run, i - run);
@@ -1272,18 +1238,13 @@ void append_json_slow(std::string* out, const char* data, size_t n, bool quotes,
 void append_json_string(std::string* out, std::string_view s) {
   const size_t n = s.size();
   const char* data = s.data();
-  if (n < 16) {
-    const auto* p = reinterpret_cast<const uint8_t*>(data);
-    size_t i = 0;
-    while (i < n && !json_needs_special(p[i])) ++i;
-    if (i == n) {
-      char buf[18];
-      buf[0] = '"';
-      if (n) std::memcpy(buf + 1, data, n);
-      buf[n + 1] = '"';
-      out->append(buf, n + 2);
-      return;
-    }
+  if (n < 16 && find_byte<JsonSpecial>(data, 0, n) == n) {
+    char buf[18];
+    buf[0] = '"';
+    if (n) std::memcpy(buf + 1, data, n);
+    buf[n + 1] = '"';
+    out->append(buf, n + 2);
+    return;
   }
   append_json_slow(out, data, n, /*quotes=*/true, nullptr);
 }
@@ -1291,14 +1252,9 @@ void append_json_string(std::string* out, std::string_view s) {
 void append_json_escaped(std::string* out, std::string_view s, bool* replaced) {
   const size_t n = s.size();
   const char* data = s.data();
-  if (n < 16) {
-    const auto* p = reinterpret_cast<const uint8_t*>(data);
-    size_t i = 0;
-    while (i < n && !json_needs_special(p[i])) ++i;
-    if (i == n) {
-      if (n) out->append(data, n);
-      return;
-    }
+  if (n < 16 && find_byte<JsonSpecial>(data, 0, n) == n) {
+    out->append(data, n);
+    return;
   }
   append_json_slow(out, data, n, /*quotes=*/false, replaced);
 }

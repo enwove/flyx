@@ -5,20 +5,14 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <charconv>
 #include <cstdint>
 #include <optional>
 #include <string_view>
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#include <emmintrin.h>
-#define FLYX_REQLOG_SSE2 1
-#else
-#define FLYX_REQLOG_SSE2 0
-#endif
 
 #include "apps/flyx-server/server.h"
 #include "core/ascii.h"
+#include "core/interfaces/byte_scan.h"
 #include "core/os/os.h"
 #include "core/tokenizer/utf8.h"
 
@@ -57,30 +51,6 @@ size_t decimal_digits(size_t n) {
   return d;
 }
 
-// Skip a run of unescaped printable ASCII bytes in [i, limit) directly; returns bytes skipped.
-inline size_t skip_plain_json_ascii(const uint8_t* p, size_t i, size_t limit) noexcept {
-  const size_t start = i;
-#if FLYX_REQLOG_SSE2
-  const __m128i v_sp = _mm_set1_epi8(0x20);
-  const __m128i v_quote = _mm_set1_epi8('"');
-  const __m128i v_slash = _mm_set1_epi8('\\');
-  while (i + 16 <= limit) {
-    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
-    const __m128i m =
-        _mm_or_si128(_mm_cmpgt_epi8(v_sp, v), _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_slash)));
-    const int mask = _mm_movemask_epi8(m);
-    if (mask != 0) return (i - start) + size_t(std::countr_zero(unsigned(mask)));
-    i += 16;
-  }
-#endif
-  while (i < limit) {
-    const uint8_t c = p[i];
-    if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') break;
-    ++i;
-  }
-  return i - start;
-}
-
 // Validate one UTF-8 character starting at s[i], adding its compact JSON escaped length
 // (matching nlohmann::json::dump(-1, ' ', false, replace)) to *acc and advancing *i.  Returns false on invalid UTF-8.
 bool step_json_utf8(const uint8_t* p, size_t limit, size_t* i, size_t* acc) {
@@ -105,9 +75,9 @@ size_t escaped_key_bytes(const std::string& key) {
   const size_t n = key.size();
   size_t i = 0, acc = 0;
   while (i < n) {
-    const size_t run = skip_plain_json_ascii(p, i, n);
-    i += run;
-    acc += run;
+    const size_t at = interfaces::find_byte<interfaces::JsonSpecial>(key.data(), i, n);
+    acc += at - i;
+    i = at;
     if (i < n && !step_json_utf8(p, n, &i, &acc)) return dump_json(ojson(key)).size();
   }
   return 2 + acc;
@@ -125,9 +95,9 @@ void escaped_clipped_bytes(const std::string& s, std::array<size_t, 4>& out) {
   bool ok = true;
   while (i < ends[0]) {
     const size_t seg_end = next_k >= 0 ? ends[size_t(next_k)] : ends[0];
-    const size_t run = skip_plain_json_ascii(p, i, seg_end);
-    i += run;
-    acc += run;
+    const size_t at = interfaces::find_byte<interfaces::JsonSpecial>(s.data(), i, seg_end);
+    acc += at - i;
+    i = at;
     if (i < seg_end) {
       if (!step_json_utf8(p, ends[0], &i, &acc)) {
         ok = false;

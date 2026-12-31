@@ -3,20 +3,13 @@
 // cut for an error message without splitting a character, and markup in the <document> wrapper made inert.
 #pragma once
 
-#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <string_view>
 
 #include "core/ascii.h"
-
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#include <emmintrin.h>
-#define FLYX_DOC_TEXT_SSE2 1
-#else
-#define FLYX_DOC_TEXT_SSE2 0
-#endif
+#include "core/interfaces/byte_scan.h"
 
 namespace flyx::document {
 
@@ -94,81 +87,34 @@ inline void append_escaped_char(uint8_t cls, std::string* out) {
   else out->push_back(' ');
 }
 
-template <bool Attribute>
-inline std::string escape_markup_impl(std::string_view s) {
-  const uint8_t* tbl = Attribute ? kEscapeAttr.cls : kEscapeText.cls;
-  const char* p = s.data();
-  const size_t n = s.size();
-  std::string out;
-  size_t i = 0, run = 0;  // s[0, run) is in `out`, escaped
-  const auto escape_at = [&](size_t hit) {
-    if (run == 0) out.reserve(n + 16);
-    out.append(p + run, hit - run);
-    append_escaped_char(tbl[static_cast<unsigned char>(p[hit])], &out);
-    run = hit + 1;
-  };
-#if FLYX_DOC_TEXT_SSE2
-  const __m128i v_sign = _mm_set1_epi8(char(-128));
-  const __m128i v_ctrl_lim = _mm_set1_epi8(char(-128 + 0x20));
-  const __m128i v_amp = _mm_set1_epi8('&');
-  const __m128i v_quot = _mm_set1_epi8('"');
-  const __m128i v_lt = _mm_set1_epi8('<');
-  const __m128i v_gt = _mm_set1_epi8('>');
-  const __m128i v_nl = _mm_set1_epi8('\n');
-  const __m128i v_tab = _mm_set1_epi8('\t');
-  auto chunk_mask = [&](const char* q) noexcept -> unsigned {
-    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q));
-    __m128i ctrl = _mm_cmpgt_epi8(v_ctrl_lim, _mm_xor_si128(v, v_sign));
-    if constexpr (!Attribute)
-      ctrl = _mm_andnot_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v_nl), _mm_cmpeq_epi8(v, v_tab)), ctrl);
-    const __m128i ent = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v_amp), _mm_cmpeq_epi8(v, v_quot)),
-                                     _mm_or_si128(_mm_cmpeq_epi8(v, v_lt), _mm_cmpeq_epi8(v, v_gt)));
-    return unsigned(_mm_movemask_epi8(_mm_or_si128(ctrl, ent)));
-  };
-  for (; i + 16 <= n; i += 16)
-    for (unsigned mask = chunk_mask(p + i); mask != 0; mask &= mask - 1) escape_at(i + size_t(std::countr_zero(mask)));
-#endif
-  for (; i < n; ++i)
-    if (tbl[static_cast<unsigned char>(p[i])]) escape_at(i);
-  if (run == 0) return std::string(s);
-  out.append(p + run, n - run);
-  return out;
-}
+using MarkupChar = interfaces::AnyOf<'&', '"', '<', '>'>;
 
 }  // namespace detail
 
 // The bytes escape_markup(s, attribute) gives, counted without building it.
 inline size_t escaped_size(std::string_view s) {
-  const auto* p = reinterpret_cast<const unsigned char*>(s.data());
-  const size_t len = s.size();
-  size_t n = len;
-  size_t i = 0;
-#if FLYX_DOC_TEXT_SSE2
-  const __m128i v_amp = _mm_set1_epi8('&');
-  const __m128i v_quot = _mm_set1_epi8('"');
-  const __m128i v_lt = _mm_set1_epi8('<');
-  const __m128i v_gt = _mm_set1_epi8('>');
-  while (i + 16 <= len) {
-    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
-    const __m128i m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v_amp), _mm_cmpeq_epi8(v, v_quot)),
-                                   _mm_or_si128(_mm_cmpeq_epi8(v, v_lt), _mm_cmpeq_epi8(v, v_gt)));
-    int mask = _mm_movemask_epi8(m);
-    while (mask != 0) {
-      const int bit = std::countr_zero(unsigned(mask));
-      n += detail::kEscapedExtra.extra[p[i + size_t(bit)]];
-      mask &= mask - 1;
-    }
-    i += 16;
-  }
-#endif
-  for (; i < len; ++i) n += detail::kEscapedExtra.extra[p[i]];
+  size_t n = s.size();
+  interfaces::each_byte<detail::MarkupChar>(
+      s.data(), s.size(), [&](size_t i) { n += detail::kEscapedExtra.extra[static_cast<unsigned char>(s[i])]; });
   return n;
 }
 
 // Text that goes inside the wrapper's markup (a name attribute, the context, a sheet's name): &, <, > and " as
 // entities; control characters as spaces (in an attribute, line breaks and tabs too).
 inline std::string escape_markup(std::string_view s, bool attribute = false) {
-  return attribute ? detail::escape_markup_impl<true>(s) : detail::escape_markup_impl<false>(s);
+  const auto& cls = (attribute ? detail::kEscapeAttr : detail::kEscapeText).cls;
+  std::string out;
+  size_t run = 0;  // s[0, run) is in `out`, escaped
+  interfaces::each_byte<interfaces::Either<interfaces::Control, detail::MarkupChar>>(
+      s.data(), s.size(), [&](size_t i) {
+        const uint8_t c = cls[static_cast<unsigned char>(s[i])];
+        if (!c) return;
+        if (run == 0) out.reserve(s.size() + 16);
+        out.append(s, run, i - run);
+        detail::append_escaped_char(c, &out);
+        run = i + 1;
+      });
+  return run == 0 ? std::string(s) : out.append(s, run);
 }
 
 // Where the next "</document" (in any case) starts at or after `from` in s; npos where there is none.
@@ -214,6 +160,5 @@ inline void defuse_wrapper(std::string* text) {
   *text = std::move(out);
 }
 
-#undef FLYX_DOC_TEXT_SSE2
 
 }  // namespace flyx::document
