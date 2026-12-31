@@ -637,7 +637,8 @@ struct RowBufs {
   float* moe_guess = nullptr;  // rounds: the experts' scores moe_prefetch guesses from (n_experts floats), then
                               // the rows' mixed residual, the first of which moe_guess_scores reads (hidden floats
                               // a row, up to FLYX_MAX_ROWS rows)
-  // moe_act: the activations in float32, or in bf16 where a fused round's gate|up GEMM writes the down GEMM's input
+  // moe_act: float32 activations or staged inputs for down (bf16, Q8 or MXFP8). A pass reserves the space
+  // op_sizing::moe_activation_bytes gives them, including the float32 tail of a staged pass.
   // moe_gu: the pairs' raw gate|up rows, then the experts' output rows (MoeScratch::down_buf); moe_gu_floats its size
   // (op_sizing::moe_pair_floats), against which moe_layer checks what it is about to write
   float *moe_w = nullptr, *moe_gu = nullptr, *moe_act = nullptr;
@@ -651,14 +652,14 @@ struct RowBufs {
   // NemoChonk's blocks', null (none carved) in a model without the blocks that use them.
   // side: the pass's side rows [rows][hidden] (RowNeeds::side; carved by alloc_rows), an HC READ's second read
   // (has_side) or an MTP's side norm (a session's own rows: its drafting rows'), which an MoE with routed_from_side
-  // reads later in the same layer visit.  A carried row buffer, like x (a layer-major sub-pass's slice of the pass's,
-  // layer_major_slot): never op workspace, never saved, rewound or paged.
+  // reads later in the same layer visit. Shared across nodes of a step and reused by the next layer-major sub-pass;
+  // never op workspace, never saved, rewound or paged.
   float* side = nullptr;
   // latent_in, latent_out: a latent MoE's latent_down rows and routed sum [rows][latent] (RowNeeds::latent).
   float *latent_in = nullptr, *latent_out = nullptr;
   // gdp_pseudo, gdp_out: a gated delta product's prefill on gdn_chunk's pseudo-rows (RowNeeds::gdp; prefill set only):
-  // their GDN set (rows_cap >= 3 Rg, slot_stride 0) and outputs [3 Rg][nv dv] (a fused pass's: [Rg][nv dv]), in slot a
-  // after the pseudo set.
+  // their GDN set (rows_cap >= 3 Rg, slot_stride 0) and outputs. gdp_chunk writes [R][nv dv] to gdn_o. On the
+  // spread set gdn_chunk writes [3 R][nv dv] after the pseudo set in slot a.
   GdnBufs gdp_pseudo{};
   float* gdp_out = nullptr;
 };
@@ -848,6 +849,7 @@ struct PlanGraph {
   size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
   size_t cached_at_count = 0;     // MoE block launches that ran the expert cache when bytes was counted
   size_t split_at_count = 0;      // ... and that split its misses with the CPU
+  size_t side_at_count = 0;       // ... and could fork the split products at the side read
   size_t extra_segs_at_count = 0;       // extra graphed segments already priced inside bytes (0 if whole-round)
   size_t extra_fork_segs_at_count = 0;  // extra forked graphed segments already priced inside bytes
   size_t forks_at_count = 0;            // total forks (GraphSize::forks) when bytes was counted
@@ -2593,9 +2595,9 @@ struct ResState {
   bool pending_hc_scatter = false;
   int pending_hc_streams = 0, pending_hc_hidden = 0;
   float* pending_hc_wide_copy = nullptr;
-  // A mixer's HC WRITE of x into the streams, left by hc_layer for its layer's FFN READ right after it in the
-  // same step (a round's next node), which runs both in one launch (hc_write_read).  Any other node first writes it
-  // (flush_pending_hc_write: hc_write).
+  // A static HC WRITE of x left for the following READ (hc_write_read). Within a step its vectors
+  // belong to the layer. Across layer-major steps carry_hc_write saves them with the sub-pass.
+  // Any other node first writes it (flush_pending_hc_write).
   struct PendingHcWrite {
     const float* w = nullptr;  // [streams]
     const float* r = nullptr;  // [streams]: the retention's diagonal
@@ -2624,8 +2626,8 @@ struct ResState {
   bool x_staged_q8 = false;     // true: 8-bit round layout in L.scratch; false: skinny/prefill split
   bool x_staged_moe_q8 = false; // rv.b.moe_sc holds rv.b.x staged in contiguous 8-bit expert layout
   bool x_staged_moe_mins = false;
-  // L.scratch's q8 and row_scale hold x in per-row INT8 for the in-projection of the GDN block right after an HC READ
-  // (gemm_blocks_i8_row_staged); rv.b.x may be left unwritten.
+  // L.scratch's q8 and row_scale hold x in per-row INT8 for the GDN or squared-ReLU MLP right after an HC READ
+  // (gemm_blocks_i8_row_staged). The body overwrites rv.b.x without reading it.
   bool x_staged_i8_row = false;
   const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
   void clear_staged() {
@@ -2720,9 +2722,9 @@ struct Pass {
   // The head's choice: both ways (each kernel returns early where G chooses the other), or a narrow round's
   // request's alone (greedy or sampled: its graph's key says which) where it screens no head held as planes.
   ChooseBy choose = ChooseBy::either;
-  // A round with a drafter of at most kHeadScreenRows rows and no penalty, relaxed acceptance or logprobs: a head held
-  // as planes (HeadBlock::screen) screens its logits where the request chooses among its few largest
-  // (head_screen_logits), else computes every one, both in the round's one graph
+  // A drafted round with no penalty, relaxed acceptance or logprobs and at least one verification branch
+  // of at most kHeadScreenRows rows. Only those branches can screen a head held as planes (HeadBlock::screen).
+  // The graph includes full scoring for requests that need it (head_screen_logits).
   bool screen = false;
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,

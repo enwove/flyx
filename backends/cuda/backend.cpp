@@ -2208,7 +2208,7 @@ static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
     if (arena_va_before != 0 && arena_va_after != arena_va_before) {
       throw std::logic_error("place_weights: fixed DevicePool VA unexpectedly relocated");
     }
-    paged::bind_active_class_objects(m, effective.cold_splits, effective.n_cold_splits);
+    paged::bind_active_class_objects(m, nullptr);
     m->paged->fill_live_host_tier(effective.objects, effective.n_objects, effective.out_object_host_tier);
     paged::report_cpu_mlp_bytes(m, layout->objects, layout->n_objects, layout->out_object_cpu_mlp_bytes);
     if (layout->out_object_bytes && !probed_objects.empty()) {
@@ -2337,7 +2337,7 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     }
     const paged::VmmStats vmm_load = m->paged->load_vmm_stats();
     const auto pub_t2 = std::chrono::steady_clock::now();
-    paged::bind_active_class_objects(m, plan->cold_splits, plan->n_cold_splits);
+    paged::bind_active_class_objects(m, plan);
     if (is_decode) paged::settle_paged_weights(m, *plan);
     if (is_decode && (m->paged_any_cpu_decode || m->paged_cache_split_decode)) {
       if (auto* pool = m->cpu_workers()) pool->resume();

@@ -135,7 +135,8 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       ws.n_heads = std::max(ws.n_heads, a.n_heads);
       ws.head_dim = std::max(ws.head_dim, a.head_dim);
       ws.k_max = std::max({ws.k_max, a.hidden, q_dim});
-      if (a.window == 0) ws.has_global_attn = true;
+      // Even the dense prefix of a DSA layer skips the wide global split-KV pass.
+      if (a.window == 0 && !dsa) ws.has_global_attn = true;
       add_decode_once(ws, d,
                       {a.q, a.k, a.v, a.gate == FLYX_GATE_SEPARATE ? a.gate_w : -1, dsa ? a.index_k : -1}, a.hidden);
       add_decode_once(ws, d, {a.o}, q_dim);

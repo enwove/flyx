@@ -669,7 +669,7 @@ bool head_read(const flyx_bmodel* m, int block) {
   return false;
 }
 
-// Whether an HC block of a static wide residual runs on the carried rows alone (x, the side rows and the streams), no
+// Whether an HC block of a static wide residual runs on the row buffers alone (x, the side rows and the streams), no
 // workspace of its step's: the EXPAND, a WRITE, and the head's READ.  A body's READ stages that body's input in the
 // GEMM scratch (hc_read_stages), so it binds the workspace the body does.
 bool hc_carried_rows_alone(const flyx_bmodel* m, const HcBlock& hc, int block) {
@@ -877,6 +877,11 @@ bool head_weights_read(const flyx_bmodel* m, const flyx_node& nd, const Block* b
   return h && h->phase == FLYX_HC_READ && head_read(m, nd.block);
 }
 
+bool hc_side_read(const Block* b) {
+  const auto* hc = b ? std::get_if<HcBlock>(b) : nullptr;
+  return hc && hc->phase == FLYX_HC_READ && hc->has_side;
+}
+
 // A prefill pass's steps: its spans (node indices relative to the pass's first node) and, in the order the traversal
 // opens them, every step's identity and the workspace its nodes carve at their widest (carve_prefill_workspace, as
 // classify_node_workspace sorts them).  PagedPassScope::admit checks the list against the plan before any of the pass's
@@ -995,12 +1000,21 @@ PrefillSteps layer_major_prefill_steps(const Pass& ps, const std::vector<Pass>& 
                                        const PagedTapWindow& taps) {
   const flyx_bmodel* m = ps.s->m;
   const size_t nodes = ps.p->nodes.size();
+  PrefillSteps out = plan_prefill_steps(m, ps.p, 0, nodes);
+  // The descriptor pairs the blocks, but a program can revisit a layer without its READ. Each sub-pass
+  // overwrites the previous one's side rows, so the actual writer must precede the MoE in the same span.
+  int side_span = -1;
   for (size_t i = 0; i < nodes; ++i) {
     const Block* blk = ps.p->block[i];
-    if (ps.p->nodes[i].kind == FLYX_NODE_RUN && blk && std::holds_alternative<PerLayerInputBlock>(*blk))
+    if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !blk) continue;
+    if (std::holds_alternative<PerLayerInputBlock>(*blk))
       throw std::logic_error("cuda: a layer-major pass over per-layer inputs");
+    if (hc_side_read(blk)) side_span = out.plan.span_of[i];
+    if (const auto* f = std::get_if<MoeBlock>(blk);
+        f && f->from_side && (side_span < 0 || side_span != out.plan.span_of[i]))
+      throw std::logic_error("cuda: layer-major MoE at node " + std::to_string(i) +
+                             " requires an HC side READ in the same step");
   }
-  PrefillSteps out = plan_prefill_steps(m, ps.p, 0, nodes);
   const int subs = int(sub.size());
   for (size_t k = 0; k < out.plan.spans.size(); ++k) {
     const StepSpan& sp = out.plan.spans[k];
@@ -1063,7 +1077,7 @@ bool node_takes_moe_sum(const flyx_plan* p, size_t i) {
   return hc && (hc->phase == FLYX_HC_SCATTER || hc->phase == FLYX_HC_MIX || hc->phase == FLYX_HC_COLLAPSE);
 }
 
-// A fused HC READ: it runs the WRITE its layer's mixer left for it (ResState::pending_hc_write) in its own launch.
+// A fused HC READ can run a pending WRITE in its own launch.
 bool node_takes_hc_write(const flyx_plan* p, size_t i) {
   const flyx_node& nd = p->nodes[i];
   const Block* blk = p->block[i];
@@ -1148,14 +1162,10 @@ const MoeBlock* side_rows_moe(const Pass& ps, size_t i, size_t end, bool* fused)
   const flyx_plan* p = ps.p;
   const flyx_bmodel* m = ps.s->m;
   const auto run_block = [&](size_t k) { return p->nodes[k].kind == FLYX_NODE_RUN ? p->block[k] : nullptr; };
-  const auto side_read = [](const Block* b) {
-    const auto* hc = b ? std::get_if<HcBlock>(b) : nullptr;
-    return hc && hc->phase == FLYX_HC_READ && hc->has_side;
-  };
-  if (!ps.round || ps.audit || !side_read(run_block(i))) return nullptr;
+  if (!ps.round || ps.audit || !hc_side_read(run_block(i))) return nullptr;
   for (size_t k = i + 1; k < end; ++k) {
     const Block* b = run_block(k);
-    if (!b || side_read(b)) return nullptr;
+    if (!b || hc_side_read(b)) return nullptr;
     const auto* f = std::get_if<MoeBlock>(b);
     if (!f) continue;
     if (!f->from_side ||
@@ -1212,6 +1222,25 @@ struct PassProfiler {
     ++s->prof[phase + "(passes)"].calls;
   }
 };
+
+// A static HC WRITE followed immediately by a fused READ can cross a layer step. The sub-pass
+// keeps x and the wide streams, but the step releases its weights. Keep just the two vectors in
+// the first two rows of this sub-pass's injection buffer (static streams never use injection).
+ResState::PendingHcWrite carry_hc_write(const Pass& ps, size_t i) {
+  const auto* p = ps.p;
+  if (ps.rows < 2 || !ps.v.b.hc_inject || p->nodes[i].kind != FLYX_NODE_RUN ||
+      p->impl[i] == &kGeneric || !node_takes_hc_write(p, i + 1))
+    return {};
+  const auto* w = std::get_if<HcBlock>(p->block[i]);
+  if (!w || w->phase != FLYX_HC_WRITE) return {};
+  const auto& read = std::get<HcBlock>(*p->block[i + 1]);
+  if (read.streams != w->streams || read.hidden != w->hidden) return {};
+  float* const saved = ps.v.b.hc_inject;
+  const size_t bytes = size_t(w->streams) * sizeof(float);
+  CK(cudaMemcpyAsync(saved, w->w_write, bytes, cudaMemcpyDefault, ps.v.L.st));
+  CK(cudaMemcpyAsync(saved + w->streams, w->r_diag, bytes, cudaMemcpyDefault, ps.v.L.st));
+  return {saved, saved + w->streams, w->streams, w->hidden};
+}
 
 void flush_step_pending(const Pass& ps, bool rows_active) {
   flush_pending_post_conv(ps, false);
@@ -1729,6 +1758,7 @@ void forward_layer_major(const Pass& ps) {
       const paged::StepNeed& need = take_need(steps, &need_cursor, sp, j);
       paged_pass.begin_step(need.kind, need.visit, need.slice, need.workspace_bytes);
       row_scope.bind_step(need.kind, need.visit, need.slice, steps.need_loop[k] != 0, &cur);
+      ResState::PendingHcWrite next_write{};
       size_t pull_after = sp.begin;
       for (size_t i = sp.begin; i <= sp.last_member; ++i)
         if (node_runs_for_sub(i, j)) pull_after = i;
@@ -1745,11 +1775,15 @@ void forward_layer_major(const Pass& ps) {
           if (nd.kind == FLYX_NODE_TAP) audit::step("tap", nd.block, cur.rows);
           else if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
         }
-        exec_node(cur, i);
+        if (i + 1 == sp.end && sp.end < nodes && !row_scope.rows_active() && m->hc_static &&
+            steps.plan.span_of[sp.end] >= 0 && node_runs_for_sub(sp.end, j))
+          next_write = carry_hc_write(cur, i);
+        if (!next_write) exec_node(cur, i);
         if (const int kv = pageable ? kv_of(i) : -1; kv >= 0) s->flush_page_layer(kv, s->position, cur.rows);
         if (i == pull_after) paged_pass.issue_next_pull();
       }
       flush_step_pending(cur, row_scope.rows_active());
+      cur.res->pending_hc_write = next_write;
       cur.res->clear_staged();
       paged_pass.end_step();
       row_scope.on_step_end(j);

@@ -2968,8 +2968,8 @@ __global__ void __launch_bounds__(128 * Q) k_hc_read4(HcStreams d, HcReadArgs a,
   const int strand = int(threadIdx.x) / (8 * Q), n = d.n, streams = d.streams;
   const int at = 32 * strand + 4 * (lane & 7) + 512 * U * part;
   auto has = [&](int u) { return at + 512 * u < n; };
-  // a unit's four values; past n the row's first (its sums take none of them)
-  auto load = [&](const float* p, int u) { return hc_load4(p + (has(u) ? at + 512 * u : 0)); };
+  // Invalid lanes must not read another lane's cells: a WRITE can update those in place.
+  auto load = [&](const float* p, int u) { return has(u) ? hc_load4(p + at + 512 * u) : Hc4{}; };
 
   Hc4 ga[U], gb[U];  // the norms' weights
   auto norm_weights = [&](const HcReadArgs& a, Hc4(&g)[U]) {
@@ -3129,12 +3129,12 @@ __global__ void __launch_bounds__(128 * Q) k_hc_read4(HcStreams d, HcReadArgs a,
 }
 
 // Whether k_hc_read4 takes the shape: n % 4 == 0 and at most 8192, fours aligned to 16 bytes in every row (x, the
-// streams, out, the norm weights; 8-bit rows of 32 n' to 4), no side read after a write.
+// streams, both outputs, the norm weights; 8-bit rows of 32 n' to 4).
 template <bool WRITE>
 bool hc_read4_takes(const HcStreams& d, const HcReadArgs& a, const HcReadArgs& b, bool side) {
   auto fours = [](const float* p, int ld) { return norm_aligned(p, 16) && ld % 4 == 0; };
   return !(d.n % 4 || d.n > 8192 || !fours(d.wide, 0) || !fours(a.norm_w, 0) || !fours(a.out, a.ld_out) ||
-           (WRITE && (side || !fours(d.x, d.ldx))) || (a.stage && a.o.q8 && (d.n % 32 || !norm_aligned(a.o.q8, 4))) ||
+           (WRITE && !fours(d.x, d.ldx)) || (a.stage && a.o.q8 && (d.n % 32 || !norm_aligned(a.o.q8, 4))) ||
            !norm_aligned(a.codes, 4) || (side && (!fours(b.norm_w, 0) || !fours(b.out, b.ld_out))));
 }
 
@@ -3162,8 +3162,7 @@ bool launch_hc_read4(const HcStreams& d, const HcReadArgs& a, const HcReadArgs& 
     else if (a.o.q8) launch(has_side, std::integral_constant<HcStage, HcStage::Q8>{});
     else launch(has_side, std::integral_constant<HcStage, HcStage::Parts>{});
   };
-  if constexpr (!WRITE)
-    if (side) return staged(std::true_type{}), true;
+  if (side) return staged(std::true_type{}), true;
   return staged(std::false_type{}), true;
 }
 

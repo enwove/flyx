@@ -613,10 +613,7 @@ struct FMXFP4 {
   template <class L>
   static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int, uint32_t* w) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      w[i] = mxfp4_s8(word(u.q, i));
-      w[4 + i] = mxfp4_s8(word(u.q, i) >> 4);
-    }
+    for (int i = 0; i < 4; ++i) mxfp4_s8_pair(word(u.q, i), w[i], w[4 + i]);
   }
   static __device__ __forceinline__ void unit_factors(const Unit&, int, float d0, float, float* f, float* m) {
     f[0] = d0, m[0] = 0.f;

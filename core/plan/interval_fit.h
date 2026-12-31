@@ -95,7 +95,7 @@ inline uint64_t lowest_free_aligned_three_sorted(const Interval* a, size_t na, c
 }
 
 // Past this many lists, gathering and sorting them all (the first fit of a wide span visits nearly every interval)
-// is quicker than choosing each next interval among the lists.
+// bounds the number of lists revisited whenever the candidate advances.
 inline constexpr size_t kMaxMergedLists = 16;
 
 // `k` <= kMaxMergedLists lists, each sorted by begin, without copying or sorting: stops at the first gap that fits.
@@ -106,15 +106,17 @@ inline uint64_t lowest_free_aligned_merged(const Interval* const* lists, const s
   std::fill(pos, pos + k, size_t(0));
   FirstFit fit(size, align);
   for (;;) {
-    size_t best = k;
-    uint64_t best_first = UINT64_MAX;
+    // Consume a list until the block fits before its next interval. A later list can advance the candidate
+    // across that gap, so check the earliest unconsumed start before accepting it.
+    uint64_t next = UINT64_MAX;
     for (size_t l = 0; l < k; ++l) {
-      if (pos[l] < sizes[l] && (best == k || lists[l][pos[l]].first < best_first)) {
-        best = l;
-        best_first = lists[l][pos[l]].first;
-      }
+      const Interval* list = lists[l];
+      size_t i = pos[l];
+      while (i < sizes[l] && !fit.fits_before(list[i])) ++i;
+      pos[l] = i;
+      if (i < sizes[l]) next = std::min(next, list[i].first);
     }
-    if (best == k || fit.fits_before(lists[best][pos[best]++])) return fit.candidate;
+    if (fit.candidate + size <= next) return fit.candidate;
   }
 }
 

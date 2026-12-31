@@ -802,6 +802,7 @@ constexpr int kOutRows = 16;                                       // rows of Q'
 constexpr int kOutMost = (kChunk + kGdpUpdates - 1) / kGdpUpdates;  // output rows a chunk holds at most
 static_assert(kOutMost <= kOutRows, "a chunk's output rows are one tile");
 struct GdpChunkScratch {
+  interfaces::op_sizing::GdpPackedLayout packed;
   bf16 *T, *A;  // per (chunk, value head): [32][32] and [16][32]
   float *gam, *beta;
 };
@@ -829,8 +830,8 @@ __global__ void __launch_bounds__(128) k_gdp_chunk_tri(GdnBufs bufs, int rows, i
   int t0, token0;
   out_rows(r0, t0, token0);
   const float* B = bufs.base;
-  stage_rows<128>(u.in.k, qk_rows<true>(B, bufs.o_kn()), d.nk, kh, r0, rows, tid);
-  const bf16* qsrc = qk_rows<true>(B, bufs.o_qn());
+  stage_rows<128>(u.in.k, qk_rows<true>(B, cs.packed.k), d.nk, kh, r0, rows, tid);
+  const bf16* qsrc = qk_rows<true>(B, cs.packed.q);
   for (int idx = tid; idx < kOutRows * kDK / 8; idx += 128) {
     const int i = idx / (kDK / 8), e = (idx % (kDK / 8)) * 8, r = token0 + i;
     const bool in = t0 + kGdpUpdates * i < kChunk && r >= 0 && r < tokens;
@@ -848,8 +849,8 @@ __global__ void __launch_bounds__(128) k_gdp_chunk_tri(GdnBufs bufs, int rows, i
     if (tid < kChunk) {
       const int r = r0 + tid;
       const bool in = r >= 0 && r < rows;
-      sg[tid] = in && r % kGdpUpdates == 0 ? B[bufs.o_g() + size_t(r / kGdpUpdates) * d.nv + h] : 0.f;
-      sb[tid] = in ? B[bufs.o_beta() + size_t(r) * d.nv + h] : 0.f;
+      sg[tid] = in && r % kGdpUpdates == 0 ? B[cs.packed.g + size_t(r / kGdpUpdates) * d.nv + h] : 0.f;
+      sb[tid] = in ? B[cs.packed.beta + size_t(r) * d.nv + h] : 0.f;
     }
     __syncthreads();
     if (warp == 0) chunk_cumsum(sg, lane);
@@ -917,9 +918,9 @@ __global__ void __launch_bounds__(32 * kAllWarps, STAGES == kDeepStages ? 1 : 2)
   const float* B = bufs.base;
   float* Sh = S + size_t(slot_of(P, sel)) * s_stride + size_t(h) * d.dv * kDK;
   float* Ssnap = snap_sel >= 0 ? S + size_t(slot_of(P, snap_sel)) * s_stride + size_t(h) * d.dv * kDK : nullptr;
-  const bf16* ksrc = qk_rows<true>(B, bufs.o_kn());
-  const bf16* qsrc = qk_rows<true>(B, bufs.o_qn());
-  const float* vsrc = B + bufs.o_v() + h * d.dv + j0;
+  const bf16* ksrc = qk_rows<true>(B, cs.packed.k);
+  const bf16* qsrc = qk_rows<true>(B, cs.packed.q);
+  const float* vsrc = B + cs.packed.v + h * d.dv + j0;
   constexpr int KC = kChunk * kDK / 8 / NT, VC = kChunk * kBV / 4 / NT, TC = kChunk * kChunk / 8 / NT;
   static_assert(KC * NT * 8 == kChunk * kDK && VC * NT * 4 == kChunk * kBV && TC * NT * 8 == kChunk * kChunk,
                 "a chunk's copies spread evenly over the threads");
@@ -1535,6 +1536,7 @@ bool gdp_chunk(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams
   const int snap_slot = snap ? snap_sel : -1, snap_chunks = snap ? (off + snap_row) / kChunk : -1;
   const size_t ph = size_t(chunks) * d.nv;
   GdpChunkScratch cs;
+  cs.packed = gdp_packed_rows(bufs);
   cs.T = reinterpret_cast<bf16*>(bufs.base);
   cs.A = cs.T + ph * kChunk * kChunk;
   cs.gam = reinterpret_cast<float*>(cs.A + ph * kOutRows * kChunk);

@@ -249,9 +249,8 @@ void gdp_gated_norm_split(const float* o, int ld_o, const float* z, int ld_z, co
 // gdp_spread: gdn_conv and gdn_prep's prefill set at d (`tok`, slot_stride 0) copied into `pseudo` as those rows: keys,
 // values and betas as they are (a token's u of each are already its u rows' in order), g and q to their rows.  Exact.
 void gdp_spread(GdnBufs tok, GdnBufs pseudo, int rows, cudaStream_t st);
-// The same rows for gdp_chunk, without the zeros: keys and q in bf16 (each value the float32 one rounded to nearest) in
-// the first part of their regions, q and g a row a token ([rows][nk dk] from o_qn(), [rows][nv] from o_g()), values and
-// betas as gdp_spread's.
+// The same rows for gdp_chunk, without the zeros (gdp_packed_rows): q and g once per token, keys and q in
+// adjacent bf16 planes (each value the float32 one rounded to nearest), values and betas as gdp_spread's.
 // gdp_conv_prep: the conv (+SiLU) of the rows' d.C() channels against win (slot win_sel; the advanced window to
 // win_out_sel; with snap_sel >= 0 the window before row snap_row also to that slot), then gdn_prep's arithmetic,
 // written so.  d at kGdpUpdates updates, dk <= 128 and ck <= 8 (plan.cpp's supported()); `pseudo` a set without slots

@@ -115,15 +115,18 @@ FLYX_SITU_FN float expm1_small(float r) {
   return mul(p, r);
 }
 
+FLYX_SITU_FN float reduced_expm1(float x, float k) {
+  const float r = fma(-k, kLn2Hi, x);
+  return expm1_small(fma(-k, kLn2Lo, r));
+}
+
 // e^x, the sequence above; NaN stays NaN.
 FLYX_SITU_FN float exp(float x) {
   if (!(x == x)) return x;
   if (x > 88.7228394f) return from_bits(0x7f800000u);  // past FLT_MAX's log
   if (x < -103.972084f) return 0.f;                     // under half the smallest subnormal
   const float kf = nearest(mul(x, kLog2e));
-  float r = fma(-kf, kLn2Hi, x);
-  r = fma(-kf, kLn2Lo, r);
-  const float p = add(1.f, expm1_small(r));
+  const float p = add(1.f, reduced_expm1(x, kf));
   int k = int(kf);
   if (k > 127) return mul(mul(p, from_bits(uint32_t(127 + 127) << 23)), from_bits(uint32_t(k - 127 + 127) << 23));
   if (k >= -126) return mul(p, from_bits(uint32_t(k + 127) << 23));
@@ -131,9 +134,13 @@ FLYX_SITU_FN float exp(float x) {
   return mul(mul(p, from_bits(uint32_t(k + 64 + 127) << 23)), from_bits(uint32_t(-64 + 127) << 23));
 }
 
-FLYX_SITU_FN float expm1(float x) {
-  if (x > -kHalfLn2 && x < kHalfLn2) return expm1_small(x);
-  return sub(exp(x), 1.f);
+// tanh only needs expm1 for 2^-11 <= x < 18.2, so 2^k is normal. Reduce both ranges together:
+// for small x the two FMAs with k = 0 return x exactly, and a warp evaluates the polynomial once.
+FLYX_SITU_FN float tanh_expm1(float x) {
+  const bool direct = x < kHalfLn2;
+  const float k = direct ? 0.f : nearest(mul(x, kLog2e));
+  const float p = reduced_expm1(x, k);
+  return direct ? p : sub(mul(add(1.f, p), from_bits(uint32_t(int(k) + 127) << 23)), 1.f);
 }
 
 FLYX_SITU_FN float tanh(float z) {
@@ -146,7 +153,7 @@ FLYX_SITU_FN float tanh(float z) {
   } else if (a >= kTanhOne) {
     t = 1.f;
   } else {
-    const float e = expm1(add(a, a));
+    const float e = tanh_expm1(add(a, a));
     t = div(e, add(e, 2.f));
   }
   return from_bits(to_bits(t) | sign);

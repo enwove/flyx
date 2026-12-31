@@ -286,6 +286,7 @@ void record_plan_count(const flyx_bmodel* m, const flyx_plan* p, PlanGraph& g, s
   const paged::ExpertCacheBlocks cached = paged::expert_cache_blocks(m, /*live_only=*/true, g.mtp_steps);
   g.cached_at_count = cached.blocks;
   g.split_at_count = cached.split;
+  g.side_at_count = cached.side;
   g.extra_segs_at_count = extra_segs;
   g.extra_fork_segs_at_count = extra_fork_segs;
   g.forks_at_count = std::max(forks, extra_fork_segs > 0 ? extra_fork_segs + 1 : size_t(0));
@@ -498,12 +499,16 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     // And for the MoE blocks whose rounds ran no expert cache when it was counted: a later decode plan may give their
     // layers one, or start splitting their cache misses with the CPU.
     const paged::ExpertCacheBlocks cacheable = paged::expert_cache_blocks(m, /*live_only=*/false, g.mtp_steps);
-    const size_t uncached =
-        g.counted && cacheable.blocks > g.cached_at_count ? cacheable.blocks - g.cached_at_count : 0;
-    const size_t unsplit = g.counted && cacheable.split > g.split_at_count ? cacheable.split - g.split_at_count : 0;
+    const auto missing = [&](size_t possible, size_t counted) {
+      return g.counted && possible > counted ? possible - counted : size_t(0);
+    };
+    const size_t uncached = missing(cacheable.blocks, g.cached_at_count);
+    const size_t unsplit = missing(cacheable.split, g.split_at_count);
+    const size_t inline_splits = missing(cacheable.side, g.side_at_count);
     const size_t plan_kernels = kernels + ungathered * 10 + qsa_split_k + qsa_host_k +
                                 uncached * paged::kExpertCacheKernels + unsplit * paged::kExpertCacheSplitKernels;
-    const size_t plan_forks = forks + ungathered * 3 + uncached * kExpertCacheForks;
+    const size_t plan_forks =
+        forks + ungathered * 3 + uncached * kExpertCacheForks + inline_splits * paged::kExpertCacheSplitForks;
     // a graph's first branch kGraphForkBytes (the plan's count may hold none), each other kGraphForkMoreBytes
     const size_t plan_fork_bytes = plan_forks ? kGraphForkBytes + (plan_forks - 1) * kGraphForkMoreBytes : 0;
     size_t round = 0;

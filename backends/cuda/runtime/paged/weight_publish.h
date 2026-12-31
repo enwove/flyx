@@ -12,20 +12,18 @@
 namespace flyx::cuda::paged {
 
 struct WeightPublish {
-  WeightPublish(flyx_bmodel* model, PagedWeightsState& state, const flyx_cold_split* splits, uint32_t n)
-      : m(model), rt(*model->paged), tbl(rt.objects()), lanes(rt.lanes()), st(state), cold_splits(splits),
-        n_cold_splits(n), has_steps(!rt.lists().steps.empty()) {}
+  WeightPublish(flyx_bmodel* model, PagedWeightsState& state, const flyx_res_pass_plan* pass);
 
   flyx_bmodel* const m;
   PagedRuntime& rt;
   ObjectTable& tbl;
   TransferLanes& lanes;  // every copy goes on its critical lane (h2d): the weights have no copy stream
   PagedWeightsState& st;
-  const flyx_cold_split* const cold_splits;  // by physical layer
-  const uint32_t n_cold_splits;
+  const flyx_res_pass_plan* const pass;
   const bool has_steps;
 
   std::vector<uint8_t> pulled;  // by table id: a step of the plan pulls the object
+  std::vector<uint8_t*> demand;  // by table id: a cache slot the planner lets the router fill (expert_fill)
   bool any_copy = false;        // a copy was queued on the critical lane
   bool pointers_changed = false;  // what a captured graph may hold: an address, or a mode the blocks run in
   bool hosts_changed = false;     // the host copies the CPU's workers read
@@ -33,6 +31,9 @@ struct WeightPublish {
 
   bool decode() const { return rt.plan_phase() == 1u; }
   bool resident(int tid) const { return is_object_resident(rt, tid); }
+  bool vacant(int tid) const {
+    return !demand.empty() && demand[size_t(tid)] && *demand[size_t(tid)] == FLYX_EXPERT_VACANT;
+  }
   // Streamed: not kept on the device, and pulled there by a step.
   bool streamed(int tid) const {
     return !resident(tid) && tid >= 0 && size_t(tid) < pulled.size() && pulled[size_t(tid)] != 0;
@@ -117,6 +118,6 @@ ColdExperts bind_expert_weights(WeightPublish& pub, ResidentWeights& residents);
 void publish_decode_signature(WeightPublish& pub);
 
 // weight_bind.cpp
-flyx_cold_split split_for(const flyx_cold_split* cold_splits, uint32_t n_cold_splits, int physical_layer);
+flyx_cold_split split_for(const flyx_res_pass_plan* pass, int physical_layer);
 
 }  // namespace flyx::cuda::paged

@@ -77,7 +77,7 @@ constexpr size_t kStageSmem = size_t(kWarps) * kRows<H> * (kStaged * sizeof(uint
 __device__ __forceinline__ __half2 as_half2(uint32_t w) { return *reinterpret_cast<const __half2*>(&w); }
 __device__ __forceinline__ uint32_t bits_of(__half2 v) { return *reinterpret_cast<const uint32_t*>(&v); }
 
-// Sixteen lanes' part of a key: lane c's dims [8 c, 8 c + 8) in `w`, into row r of a tile in shared memory (its 16-byte
+// Sixteen lanes' part of a key: lane c's dims [8 c, 8 c + 8) in `w`, into row r of a tile (its 16-byte
 // chunks swizzled by r & 7).  Every lane of the warp calls it, for two keys.
 __device__ __forceinline__ void put_key(unsigned char* tile, int r, int c, uint4 w) {
   auto top = [](uint32_t x) { return max(x & 0x7fffu, x >> 16 & 0x7fffu); };
@@ -92,6 +92,21 @@ __device__ __forceinline__ void put_key(unsigned char* tile, int r, int c, uint4
   *reinterpret_cast<uint2*>(tile + r * kDims + 16 * ((c >> 1) ^ (r & 7)) + 8 * (c & 1)) =
       make_uint2(pack(w.x) | pack(w.y) << 16, pack(w.z) | pack(w.w) << 16);
   if (!c) reinterpret_cast<float*>(tile + kKeys * kDims)[r] = __uint_as_float((142u - power) << 23);
+}
+
+// Where the pass can lend its attention output, convert the filter's keys just once for all the blocks of rows.
+// The tile includes the inverse powers and has exactly the layout put_key gives it in shared memory. Only the
+// last tile needs padding: a block that sees fewer keys ignores the scores of those past its rows.
+__global__ void k_dsa_fp8_pack(const kv16* __restrict__ keys, unsigned char* __restrict__ tiles, int end,
+                               const DevParams* p) {
+  const int k0 = blockIdx.x * kKeys, n = p->position + end;
+  if (k0 >= n) return;
+  const int c = threadIdx.x % kKeyChunks;
+  for (int r = threadIdx.x / kKeyChunks; r < kKeys; r += blockDim.x / kKeyChunks) {
+    const uint4 w = k0 + r < n ? *reinterpret_cast<const uint4*>(keys + size_t(k0 + r) * kDims + 8 * c)
+                               : make_uint4(0u, 0u, 0u, 0u);
+    put_key(tiles + size_t(blockIdx.x) * kTileBytes, r, c, w);
+  }
 }
 
 // A warp's 16 queries, the heads of rows [row0, row0 + 16 / H) in order (a row past `rows`: zeros), as A fragments: a
@@ -179,16 +194,16 @@ __device__ __forceinline__ void tile_scores(const unsigned char* tile, const Que
 }
 
 // Rows [first, first + rows) against their keys, 64 rows (H = 4) and an even share of their key tiles a block; a tile
-// is 64 keys on absolute positions (kSample: of the keys step apart), converted once a block.  The next tile's keys are
-// read into registers ahead of a tile's MMAs and written, as e4m3, to the other buffer after them.
+// is 64 keys on absolute positions (kSample: of the keys step apart).  The next tile goes straight to the other
+// buffer where it is already converted, else through registers and put_key after this tile's MMAs.
 //   kDense: scores[row][key].
 //   kSample: out[row][j], key j step's score over the row's power of two.
 //   kFilter: the keys that reach the row's bound, (position, score over the row's power of two) in any order in
 //   out[row], their number added to lists[row].count.  A warp stages its rows' in shared memory: a global atomic every
 //   kStaged - kKeys of them or more, and one at the end.
-template <int H, Mode MODE>
+template <int H, Mode MODE, bool Packed>
 __global__ void __launch_bounds__(32 * kWarps, 1)
-    k_dsa_fp8(SparseIndex ix, const float* __restrict__ proj, const kv16* __restrict__ keys, int first, int rows,
+    k_dsa_fp8(SparseIndex ix, const float* __restrict__ proj, const void* __restrict__ input, int first, int rows,
               float* __restrict__ out, int stride, RowList* __restrict__ lists, const DevParams* p) {
   constexpr int kBlockRows = kWarps * kRows<H>;
   const int before = p->position + first;  // row r sees before + r + 1 positions
@@ -206,19 +221,29 @@ __global__ void __launch_bounds__(32 * kWarps, 1)
   const int row0 = block0 + warp * kRows<H>;
 
   uint4 next[2];
-  auto fetch = [&](int tile) {
+  auto fetch = [&](int tile, int buf) {
+    if constexpr (Packed) {
+      const auto* from = static_cast<const unsigned char*>(input) + size_t(tile) * kTileBytes;
+      for (int i = 16 * tid; i < int(kTileBytes); i += 16 * 32 * kWarps)
+        cp_async16(smem + buf * kTileBytes + i, from + i);
+      cp_async_commit();
+    } else {
+      const auto* keys = static_cast<const kv16*>(input);
 #pragma unroll
-    for (int v = 0; v < 2; ++v) {
-      const int j = tile * kKeys + 32 * v + 2 * warp + (lane >> 4);
-      next[v] = j < seen ? *reinterpret_cast<const uint4*>(keys + size_t(j) * step * kDims + 8 * (lane & 15))
-                         : make_uint4(0u, 0u, 0u, 0u);
+      for (int v = 0; v < 2; ++v) {
+        const int j = tile * kKeys + 32 * v + 2 * warp + (lane >> 4);
+        next[v] = j < seen ? *reinterpret_cast<const uint4*>(keys + size_t(j) * step * kDims + 8 * (lane & 15))
+                           : make_uint4(0u, 0u, 0u, 0u);
+      }
     }
   };
   auto store = [&](int buf) {
+    if constexpr (!Packed) {
 #pragma unroll
-    for (int v = 0; v < 2; ++v) put_key(smem + buf * kTileBytes, 32 * v + 2 * warp + (lane >> 4), lane & 15, next[v]);
+      for (int v = 0; v < 2; ++v) put_key(smem + buf * kTileBytes, 32 * v + 2 * warp + (lane >> 4), lane & 15, next[v]);
+    }
   };
-  fetch(tile0);
+  fetch(tile0, 0);
   Queries<H> q;
   q.load(ix, proj, first, row0, rows);
   store(0);
@@ -261,9 +286,10 @@ __global__ void __launch_bounds__(32 * kWarps, 1)
 
   int buf = 0;
   for (int tile = tile0; tile < tile1; ++tile, buf ^= 1) {
+    if constexpr (Packed) cp_async_wait<0>();
     __syncthreads();  // the tile's keys written, and every warp done with the other buffer
     const bool more = tile + 1 < tile1;
-    if (more) fetch(tile + 1);
+    if (more) fetch(tile + 1, buf ^ 1);
     const unsigned char* const kt = smem + buf * kTileBytes;
     const float* const undo = reinterpret_cast<const float*>(kt + kKeys * kDims);
     uint32_t z[2][8 / H];
@@ -587,10 +613,10 @@ void with_heads([[maybe_unused]] int heads, Run run) {
 }
 
 // About two waves of resident blocks, each block row's `tiles` key tiles split over them.
-template <int H, Mode MODE>
-void launch_scores(const SparseIndex& ix, const float* proj, const IndexCache& cache, int first, int n, float* out,
+template <int H, Mode MODE, bool Packed = false>
+void launch_scores(const SparseIndex& ix, const float* proj, const void* input, int first, int n, float* out,
                    int stride, int keys, RowList* lists, const DevParams* p, cudaStream_t st) {
-  auto kernel = k_dsa_fp8<H, MODE>;
+  auto kernel = k_dsa_fp8<H, MODE, Packed>;
   constexpr size_t smem = kKeysSmem + (MODE == kFilter ? kStageSmem<H> : 0);
   static const bool ready = (need_smem(kernel, smem), true);
   (void)ready;
@@ -598,18 +624,21 @@ void launch_scores(const SparseIndex& ix, const float* proj, const IndexCache& c
   const int gy = ceil_div(n, kWarps * kRows<H>);
   const int gx = std::clamp(ceil_div(2 * resident.get(kernel, 32 * kWarps, smem), gy), 1,
                             std::max(1, ceil_div(keys, kKeys)));
-  kernel<<<dim3(gx, gy), 32 * kWarps, smem, st>>>(ix, proj, static_cast<const kv16*>(cache.groups), first, n, out,
-                                                  stride, lists, p);
+  kernel<<<dim3(gx, gy), 32 * kWarps, smem, st>>>(ix, proj, input, first, n, out, stride, lists, p);
 }
 
 template <int H>
 void launch_select(const SparseIndex& ix, const float* proj, const IndexCache& cache, int first, int n, float* out,
-                   int stride, RowList* lists, int* selected, const DevParams* p, cudaStream_t st) {
+                   int stride, RowList* lists, int* selected, const DevParams* p, cudaStream_t st, const void* packed) {
   static const bool ready = (need_smem(k_dsa_fp8_rescan<H>, kRescanSmem), true);
   (void)ready;
-  launch_scores<H, kSample>(ix, proj, cache, first, n, out, kRowFloats, std::min(stride, kRowFloats), nullptr, p, st);
+  launch_scores<H, kSample>(ix, proj, cache.groups, first, n, out, kRowFloats, std::min(stride, kRowFloats), nullptr,
+                             p, st);
   k_dsa_fp8_cut<<<n, kPickThreads, 0, st>>>(ix, out, first, lists, p);
-  launch_scores<H, kFilter>(ix, proj, cache, first, n, out, kRowFloats, stride, lists, p, st);
+  if (packed)
+    launch_scores<H, kFilter, true>(ix, proj, packed, first, n, out, kRowFloats, stride, lists, p, st);
+  else
+    launch_scores<H, kFilter>(ix, proj, cache.groups, first, n, out, kRowFloats, stride, lists, p, st);
   k_dsa_fp8_pick<<<n, kPickThreads, 0, st>>>(ix, out, lists, selected, first, p);
   k_dsa_fp8_rescan<H><<<n, 32 * kRescanWarps, kRescanSmem, st>>>(
       ix, proj, static_cast<const kv16*>(cache.groups), lists, selected, first, p);
@@ -627,17 +656,24 @@ bool dsa_fp8_takes(const SparseIndex& ix, const float* proj, const IndexCache& c
 void dsa_fp8_scores(const SparseIndex& ix, const float* proj, const IndexCache& cache, int first, int n, float* scores,
                     int stride, const DevParams* p, cudaStream_t st) {
   with_heads(ix.heads, [&](auto h) {
-    launch_scores<decltype(h)::value, kDense>(ix, proj, cache, first, n, scores, stride, stride, nullptr, p, st);
+    launch_scores<decltype(h)::value, kDense>(ix, proj, cache.groups, first, n, scores, stride, stride, nullptr, p, st);
   });
 }
 
 bool dsa_fp8_select(const SparseIndex& ix, const float* proj, const IndexCache& cache, int first, int n, float* work,
-                    size_t floats, int stride, int* selected, const DevParams* p, cudaStream_t st) {
+                    size_t floats, int stride, int* selected, const DevParams* p, cudaStream_t st, void* key_scratch,
+                    size_t key_bytes) {
   if (ix.keep > kMaxKeep || stride > int(kLastIndex)) return false;
   const int fit =
       int(std::min({floats / (kRowFloats + sizeof(RowList) / sizeof(float)), size_t(n), size_t(kLaunchRows)}));
   if (fit < 1) return false;
   const int block = kWarps * 16 / ix.heads;  // launches of whole blocks' rows, about as many each
+  const int tiles = ceil_div(stride, kKeys);
+  const bool pack = n > block && key_scratch && reinterpret_cast<uintptr_t>(key_scratch) % 16 == 0 &&
+                    key_bytes >= size_t(tiles) * kTileBytes;
+  if (pack)
+    k_dsa_fp8_pack<<<tiles, 256, 0, st>>>(static_cast<const kv16*>(cache.groups),
+                                          static_cast<unsigned char*>(key_scratch), first + n, p);
   const int most = fit >= n ? n : fit >= block ? fit / block * block : fit;
   const int launches = ceil_div(n, most), even = ceil_div(n, launches);
   const int tile = most >= block ? std::min(most, ceil_div(even, block) * block) : even;
@@ -646,7 +682,8 @@ bool dsa_fp8_select(const SparseIndex& ix, const float* proj, const IndexCache& 
     const int m = std::min(tile, n - at);
     int* const to = selected + size_t(at) * ix.keep;
     with_heads(ix.heads, [&](auto h) {
-      launch_select<decltype(h)::value>(ix, proj, cache, first + at, m, work, stride, lists, to, p, st);
+      launch_select<decltype(h)::value>(ix, proj, cache, first + at, m, work, stride, lists, to, p, st,
+                                        pack ? key_scratch : nullptr);
     });
   }
   return true;

@@ -1096,8 +1096,8 @@ void nemochonk_shaped_layers() {
       auto runs_j = [&](size_t k) { return runs(k, j); };
       auto takes = [](size_t) { return true; };
       for (size_t l = 0; l < 4; ++l) {
-        // The mixer's WRITE sees the FFN's READ next in its step on every sub-pass, as pass by pass (the fused WRITE
-        // and READ); a visit's last WRITE leaves nothing pending past its step (no SCATTER: it runs unfused there).
+        // The mixer's WRITE sees the FFN's READ in the same step. Ordinary lookahead stops at
+        // the last WRITE. Only carry_hc_write can preserve its weights across a step boundary.
         if (q.has_ffn[l]) {
           const LayerMajorLookahead mid =
               layer_major_lookahead(q.write_a[l], n, plan.span_of, true, false, false, runs_j, takes);

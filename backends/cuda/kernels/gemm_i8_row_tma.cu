@@ -39,6 +39,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
@@ -370,46 +371,59 @@ __device__ __forceinline__ void gemm_i8_row_body(const Params& p) {
 #pragma unroll
         for (int j = 0; j < 2; ++j) dwq[ni][j] = __shfl_sync(0xffffffffu, dmine, 8 * ni + 2 * t + j);
     }
-    // Column by column: a fragment's sums are stored (their registers free) before the next column's scales load.
+    // A full, aligned tile overwriting y needs no per-pair checks.  Every c is even, so an even
+    // stride preserves the base alignment.  Keep the column order to free each fragment's registers.
+    auto store = [&](auto full) {
+      constexpr bool Full = decltype(full)::value;
 #pragma unroll
-    for (int ni = 0; ni < NI; ++ni) {
-      const int c = c0 + ni * 8;
-      if (c >= p.N) continue;
-      const bool pair = c + 1 < p.N;
-      // Plain loads, never __ldg: w_rs may come from the kernel before (i8_row_repack_w_q8_0 in the same stream).
-      const float dw0 = WQ8 ? dwq[ni][0] : p.w_rs[c], dw1 = pair ? (WQ8 ? dwq[ni][1] : p.w_rs[c + 1]) : 0.f;
+      for (int ni = 0; ni < NI; ++ni) {
+        const int c = c0 + ni * 8;
+        if (!Full && c >= p.N) continue;
+        const bool pair = Full || c + 1 < p.N;
+        // Plain loads, never __ldg: w_rs may come from the kernel before (i8_row_repack_w_q8_0 in the same stream).
+        const float dw0 = WQ8 ? dwq[ni][0] : p.w_rs[c], dw1 = pair ? (WQ8 ? dwq[ni][1] : p.w_rs[c + 1]) : 0.f;
 #pragma unroll
-      for (int mi = 0; mi < MI; ++mi)
+        for (int mi = 0; mi < MI; ++mi)
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-          const int r = r0 + mi * 16 + 8 * h;
-          if (r >= p.M) continue;
-          const float v0 = __fmul_rn(__int2float_rn(acc[mi][ni][2 * h]), __fmul_rn(da[mi][h], dw0));
-          const float v1 = __fmul_rn(__int2float_rn(acc[mi][ni][2 * h + 1]), __fmul_rn(da[mi][h], dw1));
-          if constexpr (OUT_BF16) {
-            bf16* dst = p.y16 + size_t(r) * p.ldy + c;
-            if (pair && (reinterpret_cast<uintptr_t>(dst) & 3) == 0) {
-              *reinterpret_cast<uint32_t*>(dst) = pack_bf16(v0, v1);
-            } else {
-              dst[0] = __float2bfloat16_rn(v0);
-              if (pair) dst[1] = __float2bfloat16_rn(v1);
-            }
-          } else {
-            float* dst = p.y + size_t(r) * p.ldy + c;
-            if (pair && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
-              float2 o = make_float2(v0, v1);
-              if (p.accumulate) {
-                const float2 y0 = *reinterpret_cast<const float2*>(dst);
-                o.x = __fadd_rn(y0.x, v0), o.y = __fadd_rn(y0.y, v1);
+          for (int h = 0; h < 2; ++h) {
+            const int r = r0 + mi * 16 + 8 * h;
+            if (!Full && r >= p.M) continue;
+            // Round each pair's scales first, then multiply by the rounded integer dots, lane by lane.
+            const float a = da[mi][h];
+            const float2 scale = __fmul2_rn(make_float2(a, a), make_float2(dw0, dw1));
+            const float2 dot = make_float2(__int2float_rn(acc[mi][ni][2 * h]), __int2float_rn(acc[mi][ni][2 * h + 1]));
+            const float2 v = __fmul2_rn(dot, scale);
+            if constexpr (OUT_BF16) {
+              bf16* dst = p.y16 + size_t(r) * p.ldy + c;
+              if (Full || (pair && (reinterpret_cast<uintptr_t>(dst) & 3) == 0)) {
+                *reinterpret_cast<uint32_t*>(dst) = pack_bf16(v.x, v.y);
+              } else {
+                dst[0] = __float2bfloat16_rn(v.x);
+                if (pair) dst[1] = __float2bfloat16_rn(v.y);
               }
-              *reinterpret_cast<float2*>(dst) = o;
             } else {
-              dst[0] = p.accumulate ? __fadd_rn(dst[0], v0) : v0;
-              if (pair) dst[1] = p.accumulate ? __fadd_rn(dst[1], v1) : v1;
+              float* dst = p.y + size_t(r) * p.ldy + c;
+              if (Full || (pair && (reinterpret_cast<uintptr_t>(dst) & 7) == 0)) {
+                float2 o = v;
+                if (!Full && p.accumulate) {
+                  const float2 y0 = *reinterpret_cast<const float2*>(dst);
+                  o.x = __fadd_rn(y0.x, v.x), o.y = __fadd_rn(y0.y, v.y);
+                }
+                *reinterpret_cast<float2*>(dst) = o;
+              } else {
+                dst[0] = p.accumulate ? __fadd_rn(dst[0], v.x) : v.x;
+                if (pair) dst[1] = p.accumulate ? __fadd_rn(dst[1], v.y) : v.y;
+              }
             }
           }
-        }
-    }
+      }
+    };
+    const bool aligned = OUT_BF16 ? (reinterpret_cast<uintptr_t>(p.y16) & 3) == 0
+                                  : (reinterpret_cast<uintptr_t>(p.y) & 7) == 0;
+    if (!WQ8 && p.M - t0 >= BT && p.N - n0 >= BN && (p.ldy & 1) == 0 && aligned && !p.accumulate)
+      store(std::true_type{});
+    else
+      store(std::false_type{});
   }
 }
 

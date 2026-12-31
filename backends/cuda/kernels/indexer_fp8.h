@@ -19,6 +19,7 @@ void dsa_fp8_scores(const SparseIndex& ix, const float* proj, const IndexCache& 
 // What qsa_select_groups selects over those scores, without storing them; `work` holds `floats` floats.  False (nothing
 // launched) where that is less than a row's work, or keep or stride is past what the kernels take.
 bool dsa_fp8_select(const SparseIndex& ix, const float* proj, const IndexCache& cache, int first, int n, float* work,
-                    size_t floats, int stride, int* selected, const DevParams* p, cudaStream_t st);
+                    size_t floats, int stride, int* selected, const DevParams* p, cudaStream_t st, void* key_scratch,
+                    size_t key_bytes);
 
 }  // namespace flyx::cuda

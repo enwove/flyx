@@ -204,8 +204,8 @@ struct RuntimeStateSnapshot {
   // True during initial cold load when weights reside on Tier::Disk before first materialization (zero move-in bias).
   bool weights_on_disk = false;
   KeySet fixed_host_pageable_keys;
-  // Resident weight keys of the previous steady decode layout (already valid in shared-pool high_zone or
-  // tail_preload), used for physics-derived swap hysteresis when prompt expert heat refreshes decode residency.
+  // Slot assignments of the previous steady decode layout, including cache slots awaiting a first fill. Only
+  // active_weights says which contents are physically available for move-in pricing.
   KeySet prev_decode_resident_keys;
   // Optional steady-state decode budgets for decode layout so wide prefill solves decode layout against the exact decode budget.
   std::optional<PrefillBudgets> decode_budgets;
@@ -268,6 +268,9 @@ struct UnifiedPlan {
   // backend's cache goes live on them (PlanAllocator::expert_cache_live_layers) and their rounds bring the experts they
   // miss to the device.  None for a prefill plan.
   std::vector<int> expert_cache_layers;
+  // Resident slots the solver permits to start vacant on return from prefill. A slot's name is stable across
+  // manifest projections. Its bytes may still be present, which only the publishing backend can determine.
+  KeySet demand_fill_keys;
   // Of the sessions' room for round graphs, what this decode layout's weights take past its device budget, at most what
   // the solve lent it (RuntimeStateSnapshot::GraphRoom::lent): its rounds capture no graph of those kinds
   // (round_graph_bits).
