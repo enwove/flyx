@@ -20,9 +20,12 @@ namespace {
 class DensePaths {
  public:
   DensePaths(const DecodeTask& t, DecodeDraft* d)
-      : t_(t), d_(d), speeds_(*t.problem.req.speeds), rates_(DenseRates::of(speeds_)), by_value_(d->held) {
-    std::stable_sort(by_value_.begin(), by_value_.end(),
-                     [](const HeldWeight& a, const HeldWeight& b) { return a.density < b.density; });
+      : t_(t),
+        d_(d),
+        speeds_(*t.problem.req.speeds),
+        rates_(DenseRates::of(speeds_)),
+        by_value_(d->held.rbegin(), d->held.rend()) {
+    std::stable_sort(by_value_.begin(), by_value_.end(), worth_less);
   }
 
   void place() {

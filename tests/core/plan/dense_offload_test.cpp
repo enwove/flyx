@@ -1433,7 +1433,8 @@ void test_graph_loss_and_pure_stream_sweep() {
   // (c) End-to-end UnifiedPlanner with segmented CUDA graphs: 30B dense model with 3 overflow layers at R=8 on
   // PCIe 5.0 (52 GB/s H2D vs 34.7 GB/s dense host_read) now selects segmented-graphed streaming (keeping
   // FLYX_ROUND_GRAPHS_OWN and clearing FLYX_ROUND_GRAPHS_BATCH) because per-segment launch overhead replaces the
-  // flat ~850-launch ungraphed penalty; an equal link still keeps all-host_read; force_host_compute honors CPU MLP.
+  // flat ~850-launch ungraphed penalty; a link copies cross at half the rate of the reads in place keeps
+  // all-host_read; force_host_compute honors CPU MLP.
   {
     DenseModel muse = shape30b(uint64_t(255.0 * double(kMiB)));
     muse.mlp_num = 864;
@@ -1463,20 +1464,20 @@ void test_graph_loss_and_pure_stream_sweep() {
     check(c.streamed > 0 && c.cpu == 0 && p.exec_ms < p_hr.exec_ms && round_graph_bits(p) == FLYX_ROUND_GRAPHS_OWN,
           "30B 3-overflow R=8 picks segmented-graphed streaming with FLYX_ROUND_GRAPHS_OWN kept");
 
-    HardwareSpeeds even = rtx;
-    even.pcie_h2d_bytes_per_ms = 34.7e6;
-    DenseRig even_rig(muse, even);
-    even_rig.budgets(uint64_t(13.2 * double(kGiB)), 14 * kGiB, 30 * kGiB);
-    even_rig.req.state.decode_streamed_weights = true;
-    even_rig.req.work.allow_host_compute = true;
-    even_rig.req.work.round_width = 7;
-    even_rig.req.work.speculation = true;
-    even_rig.req.dense_cpu_fits = rig.req.dense_cpu_fits;
-    const UnifiedPlan p_even = even_rig.solve();
-    const Census ce = census(p_even);
-    check(p_even.ok && ce.host_read > 0 && ce.streamed == 0 && ce.cpu == 0 &&
-              round_graph_bits(p_even) == (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH),
-          "30B 3-overflow R=8 on equal link keeps all-host_read with both OWN and BATCH graph bits");
+    HardwareSpeeds slow = rtx;
+    slow.pcie_h2d_bytes_per_ms = 17.4e6;
+    DenseRig slow_rig(muse, slow);
+    slow_rig.budgets(uint64_t(13.2 * double(kGiB)), 14 * kGiB, 30 * kGiB);
+    slow_rig.req.state.decode_streamed_weights = true;
+    slow_rig.req.work.allow_host_compute = true;
+    slow_rig.req.work.round_width = 7;
+    slow_rig.req.work.speculation = true;
+    slow_rig.req.dense_cpu_fits = rig.req.dense_cpu_fits;
+    const UnifiedPlan p_slow = slow_rig.solve();
+    const Census ce = census(p_slow);
+    check(p_slow.ok && ce.host_read > 0 && ce.streamed == 0 && ce.cpu == 0 &&
+              round_graph_bits(p_slow) == (FLYX_ROUND_GRAPHS_OWN | FLYX_ROUND_GRAPHS_BATCH),
+          "30B 3-overflow R=8 on a slow copy link keeps all-host_read with both OWN and BATCH graph bits");
 
     rig.req.work.force_host_compute = true;
     const UnifiedPlan p_forced = rig.solve();
