@@ -751,9 +751,9 @@ std::vector<std::string> names_of(const ArchEntry& entry) {
 
 }  // namespace
 
-std::string canonical_architecture(std::string_view name) {
+std::string_view canonical_architecture(std::string_view name) {
   const ArchEntry* entry = find_architecture(name);
-  return entry ? entry->name : std::string(name);
+  return entry ? std::string_view(entry->name) : name;
 }
 
 int32_t find_added_token(const ModelFile& file, std::string_view content) {
@@ -999,6 +999,6 @@ std::unique_ptr<Model> open_model(const ModelFile& file, const ModelOptions& o, 
 
 std::vector<std::string> model_architectures() { return models::architectures(); }
 std::vector<std::string> vision_architectures() { return models::vision_architectures(); }
-std::string canonical_architecture(std::string_view arch) { return models::canonical_architecture(arch); }
+std::string_view canonical_architecture(std::string_view arch) { return models::canonical_architecture(arch); }
 
 }  // namespace flyx::interfaces

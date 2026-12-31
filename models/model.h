@@ -296,7 +296,8 @@ std::vector<std::string> architectures();
 // The architectures open() opens with a vision projector (--mmproj).
 std::vector<std::string> vision_architectures();
 // The architecture whose model open() builds for a file of architecture `name` (`name` for an architecture it
-// does not know): files of one model under two names (a target and its MTP layer's file) compare by it.
-std::string canonical_architecture(std::string_view name);
+// does not know): files of one model under two names (a target and its MTP layer's file) compare by it.  A name it
+// knows is the table's own, which lasts; any other is `name` itself.
+std::string_view canonical_architecture(std::string_view name);
 
 }  // namespace flyx::models

@@ -169,7 +169,8 @@ std::vector<std::string> model_architectures();
 std::vector<std::string> vision_architectures();
 // The architecture whose model open_model builds for a file that names its architecture `arch` (`arch` for one it does
 // not know).  What is measured on a model (plan::precision_records, plan::draft_records) is kept under it: a file may
-// name its architecture otherwise (Qwen4-35B-A3B's GGUF: qwen4moe, which opens as qwen4exp).
-std::string canonical_architecture(std::string_view arch);
+// name its architecture otherwise (Qwen4-35B-A3B's GGUF: qwen4moe, which opens as qwen4exp).  A name it knows lasts as
+// long as the program (plan::ModelShape keeps it); any other is `arch` itself.
+std::string_view canonical_architecture(std::string_view arch);
 
 }  // namespace flyx::interfaces

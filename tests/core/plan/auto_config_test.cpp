@@ -1331,9 +1331,10 @@ void test_record_names() {
     check(canonical_architecture(r.model.arch) == r.model.arch, std::string(r.model.arch) + ": a loss's record");
   for (const DraftRecord& r : draft_records())
     check(canonical_architecture(r.model.arch) == r.model.arch, std::string(r.model.arch) + ": a round's record");
-  const std::string qwen4moe = canonical_architecture("qwen4moe");
   ModelShape file = kQwen4;
-  file.arch = qwen4moe;
+  std::string named = "qwen4moe";
+  file.arch = canonical_architecture(named);
+  named.assign("another");  // a shape keeps the name, not the text it was asked by
   check(draft_tokens(file, "mtp+dflash2") > 0 && draft_tokens(file, "dflash2") > 0 && draft_tokens(file, "mtp") > 0,
         "Qwen4-35B-A3B's rounds for a file of qwen4moe");
 }

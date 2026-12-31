@@ -1218,7 +1218,7 @@ void run_sweep(const std::string& dir) {
       ++other;
       continue;
     }
-    const std::string arch = models::canonical_architecture(file.arch());
+    const std::string_view arch = models::canonical_architecture(file.arch());
     if (arch != "qwen4exp") continue;
     interfaces::ModelOptions mo;
     mo.speculative = false;
