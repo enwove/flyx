@@ -197,7 +197,11 @@ add_library(flyx_core STATIC
   core/modelfile/gguf_format.cpp
   core/modelfile/drafter_dir.cpp
   core/modelfile/peft_dir.cpp
+  core/tokenizer/added_tokens.cpp
+  core/tokenizer/piece_cache.cpp
+  core/tokenizer/pretokenize.cpp
   core/tokenizer/tokenizer.cpp
+  core/tokenizer/tokenizer_load.cpp
   core/grammar/grammar.cpp
   core/render/chat.cpp
   core/render/chat_json.cpp
@@ -324,7 +328,9 @@ target_include_directories(flyx_core PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_D
 target_link_libraries(flyx_core PUBLIC flyx_utf8proc ${CMAKE_DL_LIBS} Threads::Threads)
 target_link_libraries(flyx_core PRIVATE flyx_jinja flyx_xgrammar)
 flyx_for_size(flyx_core FAST
-  core/hub/sha256.cpp core/tokenizer/tokenizer.cpp core/grammar/grammar.cpp core/document/inflate.cpp
+  core/hub/sha256.cpp core/grammar/grammar.cpp core/document/inflate.cpp
+  core/tokenizer/added_tokens.cpp core/tokenizer/piece_cache.cpp core/tokenizer/pretokenize.cpp
+  core/tokenizer/tokenizer.cpp core/tokenizer/tokenizer_load.cpp
   core/vision/image.cpp core/speculation/lookup.cpp
   core/plan/byte_spans.cpp core/plan/piece_runs.cpp core/plan/stage_ring.cpp core/plan/walk_host.cpp
   core/plan/walk_device.cpp core/plan/flat_plan.cpp
