@@ -22,29 +22,10 @@
 #include <vector>
 
 #include "core/interfaces/kv_indexer.h"
+#include "core/interfaces/object_kind.h"
 #include "flyx/kv_storage.h"
 
 namespace flyx::interfaces {
-
-enum class ObjectKind {
-  dense_weights,    // a physical layer's attention projections, router, norms, shortconv, loop controllers
-  expert_group,     // a residency group of a layer's routed experts (today 8 experts)
-  embed_weights,
-  head_weights,
-  drafter_weights,
-  kv_exact,         // a visit's K/V pages (a sliding-window layer: its ring)
-  kv_draft,         // a visit's 2-bit draft of the K/V (strata), where used
-  recurrent_state,  // a visit's ShortConv window
-  row_result,       // a visit's output rows (hidden) and pending post-convolution rows
-  feature_tap,      // rows tapped for the drafter: read by the drafter step only
-  staging,          // the mover's: expert gather buffer, layer streaming ring
-  graph,            // a region's or a round's CUDA graph
-};
-
-// FLYX_RES_OWNER_*'s values.  drafter: a drafter's K/V cache in the paged slots, its index the cache's place among the
-// description's drafter caches (drafter_kv_ordinal in core/interfaces/drafter_kv.h); a drafter cache the session keeps
-// in its own memory is the model's.
-enum class OwnerKind { model, layer, visit, region, mover, drafter };
 
 // Lifecycle & ownership scope of a resource object declared on a ModelTree node:
 //   shared  - model-global immutable weights & compiled graphs (shared across all sessions)
@@ -68,6 +49,7 @@ inline ObjectScope default_object_scope(ObjectKind kind) {
     case ObjectKind::row_result:
     case ObjectKind::feature_tap:
     case ObjectKind::staging:
+    case ObjectKind::workspace:
       return ObjectScope::pass;
   }
   return ObjectScope::shared;

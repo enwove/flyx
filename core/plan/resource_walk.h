@@ -255,22 +255,10 @@ inline uint64_t walk_held_vram(const WalkResult& w) {
 WalkResult walk(const WalkIndex& index, const WalkPlan& plan, const WalkOptions& options = {});
 WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkOptions& options = {});
 
-// True for state the session keeps in its own memory in every phase, never a plane of the paged slots: kv_exact or
-// recurrent_state owned neither by a target visit nor by a drafter's paged planes (OwnerKind::drafter) -- a drafter
-// cache the session holds itself (OwnerKind::model), its other state.  walk() gives it no piece and no resident bytes
-// whatever its Keep, and flatten_resource_plan lends it with nothing to lend.  The backend states the same rule
-// (backends/cuda/runtime/paged/object_table.h held_by_sequence).
-bool held_by_session(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
-
 // True for a drafter cache's paged planes (kv_exact owned by OwnerKind::drafter): every drafted round reads and writes
 // them at the addresses its graphs hold, and the slots commit only the rows in use, so every plan the planner makes
 // keeps them on the card (floor_plan, every decode layout, a prompt's).
 bool always_resident(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
-
-// True for an object a decode plan keeps in the sequence's unpaged allocation rather than the paged device pool:
-// row_result, feature_tap, and the state the session holds (held_by_session).  The one rule walk()
-// (WalkOptions::exclude_decode_lent_rows), the backend's publish simulation and its plan translation share.
-bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
 
 // C strings kept one after another in one buffer: a plan names every object of its manifest, ~10^4 on a model with many
 // experts.  emplace_back moves them; get pointers once the list is complete.

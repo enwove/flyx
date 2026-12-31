@@ -3267,7 +3267,7 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
     const uint8_t live = actual_host_pageable[i];
     if (live > 1u) continue;
     const flyx_res_object& fo = flat.objects[i];
-    if (!plan::is_weight_object_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
+    if (!is_weight_object_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
     if (live == 1u) {
       placement.pinned.erase(fo.key);
       placement.pageable.insert(fo.key);

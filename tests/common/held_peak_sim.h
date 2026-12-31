@@ -64,7 +64,7 @@ inline uint64_t simulate_flat_plan_held_peak(const flyx_res_pass_plan& plan, boo
   auto skip_decode_seq_object = [&](int32_t obj_idx) {
     if (!is_decode || obj_idx < 0 || uint32_t(obj_idx) >= plan.n_objects) return false;
     const flyx_res_object& fo = plan.objects[obj_idx];
-    return plan::lives_in_decode_seq_allocation(interfaces::ObjectKind(fo.kind), interfaces::OwnerKind(fo.owner_kind));
+    return lives_in_decode_seq_allocation(interfaces::ObjectKind(fo.kind), interfaces::OwnerKind(fo.owner_kind));
   };
   auto sim_add = [&](int32_t obj_idx, uint64_t offset, uint64_t bytes, uint64_t arena_off) {
     if (bytes == 0 || !obj_active(obj_idx) || arena_off != FLYX_RES_NO_ARENA_OFFSET) return;

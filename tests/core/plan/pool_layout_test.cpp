@@ -43,7 +43,7 @@ std::string validate_pool_layout(const ResourceManifest& m, const PoolLayout& la
     if (seen[size_t(s.object_id)]++) return at + " repeats object " + std::to_string(s.object_id);
     const ResourceObject& o = m.objects[size_t(s.object_id)];
     if (plan::pool_layout_fixed_kind(o.kind)) return at + " packs persistent state '" + o.name + "' that keeps a fixed VA";
-    if (!plan::is_weight_object_kind(o.kind)) return at + " packs '" + o.name + "', not a decode pool kind";
+    if (!is_weight_object_kind(o.kind)) return at + " packs '" + o.name + "', not a decode pool kind";
     if (s.bytes != o.bytes || s.bytes == 0) return at + " bytes differ from object '" + o.name + "'";
     if (s.offset % alignment != 0) return at + " is not aligned";
     if (s.offset < prev_end) return at + " overlaps or precedes the slot before it";

@@ -119,7 +119,7 @@ void weights_fill_the_room_left() {
   Solve all(0);
   const DecodeDraft whole = all.with_weights();
   for (const ResourceObject& o : all.x.m->objects)
-    if (plan::is_weight_object_kind(o.kind)) check(whole.resident(o.id), "an unlimited device holds every weight");
+    if (is_weight_object_kind(o.kind)) check(whole.resident(o.id), "an unlimited device holds every weight");
   Solve some(200 * kMiB);
   const DecodeDraft d = some.with_weights();
   check(some.held(d) <= 200 * kMiB, "the weights held fit the device");

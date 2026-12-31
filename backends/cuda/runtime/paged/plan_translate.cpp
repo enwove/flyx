@@ -386,7 +386,7 @@ class PlanTranslator {
 
   // A weight whose bytes are nowhere but in the pool.
   static bool only_in_pool(const ObjectRecord& rec) {
-    return is_weight_object_class(rec.kind) && !rec.has_host_copy() && !rec.has_host_backing();
+    return is_weight_object_kind(rec.kind) && !rec.has_host_copy() && !rec.has_host_backing();
   }
 
   // What the pool holds before the publish: the objects bound to a slot, and the weights left in it by an earlier plan

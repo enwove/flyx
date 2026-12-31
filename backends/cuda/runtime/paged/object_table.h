@@ -18,6 +18,7 @@
 #include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/paged/pinned_opener.h"
 #include "backends/cuda/runtime/working_set.h"
+#include "core/interfaces/object_kind.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -41,45 +42,9 @@ enum class HostTier : uint8_t {
 // An object's host copy as flyx_res_pass_plan::out_object_host_tier codes it (PagedRuntime::fill_live_host_tier).
 inline constexpr uint8_t kLiveHostPinned = 0, kLiveHostPageable = 1, kLiveHostNone = 2;
 
-enum class ObjectClass : uint8_t {
-  dense_weights = 0,
-  expert_group = 1,
-  embed_weights = 2,
-  head_weights = 3,
-  drafter_weights = 4,
-  kv_exact = 5,
-  kv_draft = 6,
-  recurrent_state = 7,
-  row_result = 8,
-  feature_tap = 9,
-  staging = 10,
-  graph = 11,
-  workspace = 12,
-};
+using ObjectClass = interfaces::ObjectKind;
 
 constexpr int kMaxObjectClass = int(ObjectClass::workspace);
-
-inline bool is_weight_object_class(ObjectClass k) {
-  return k == ObjectClass::dense_weights || k == ObjectClass::expert_group || k == ObjectClass::embed_weights ||
-         k == ObjectClass::head_weights || k == ObjectClass::drafter_weights;
-}
-
-// A state object the sequence keeps in its own memory, never a plane of the paged slots: K/V or recurrent state owned
-// neither by a target visit (FLYX_RES_OWNER_VISIT) nor by a drafter's planes (FLYX_RES_OWNER_DRAFTER).  No binding maps
-// its pieces, and no pass pulls, writes back or rebinds them.
-inline bool held_by_sequence(ObjectClass kind, int owner_kind) {
-  return (kind == ObjectClass::kv_exact || kind == ObjectClass::recurrent_state) &&
-         owner_kind != FLYX_RES_OWNER_VISIT && owner_kind != FLYX_RES_OWNER_DRAFTER;
-}
-
-// What a decode plan leaves in the sequence's own allocation (fixed addresses its round graphs hold, paid by seq_size's
-// unpaged_device): its rows, its taps and the state it holds.  The core's walk states the same rule
-// (core/plan/resource_walk.h lives_in_decode_seq_allocation).
-inline bool lives_in_decode_seq_allocation(ObjectClass kind, int owner_kind) {
-  return kind == ObjectClass::row_result || kind == ObjectClass::feature_tap || held_by_sequence(kind, owner_kind);
-}
-
-const char* object_class_scope(ObjectClass kind);
 
 struct ObjectDesc {
   int id = -1;            // manifest object id (-1: assign next sequential id)

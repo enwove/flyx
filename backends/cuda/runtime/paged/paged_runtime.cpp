@@ -204,7 +204,7 @@ bool PagedRuntime::reclaim_pinned_weights(size_t target, const TranslatedPlan* i
     const int tid = int(i);
     if (priority[i] < 0 || has_pending_eviction_for_object(tid)) continue;
     const auto& rec = table_.get(tid);
-    if (!is_weight_object_class(rec.kind) || rec.host_tier != HostTier::pinned ||
+    if (!is_weight_object_kind(rec.kind) || rec.host_tier != HostTier::pinned ||
         !rec.logical_bytes || rec.is_dirty() || !rec.host_range_valid(0, rec.logical_bytes)) continue;
     candidates.push_back(tid);
   }
@@ -532,7 +532,7 @@ void PagedRuntime::place_first_pack_in_pool(const std::vector<std::pair<int, siz
                              " is not an open first-pack candidate");
     }
     const ObjectRecord& rec = table_.get(tid);
-    if (!is_weight_object_class(rec.kind) || bytes == 0 || bytes > rec.va_bytes || rec.has_host_backing() ||
+    if (!is_weight_object_kind(rec.kind) || bytes == 0 || bytes > rec.va_bytes || rec.has_host_backing() ||
         rec.mapped_bytes > 0 || rec.is_pool_resident() || !rec.arena_bindings.empty()) {
       throw std::logic_error("paged PagedRuntime::place_first_pack_in_pool: object '" + rec.name +
                              "' is not an unplaced weight of " + std::to_string(bytes) + " B");
@@ -709,7 +709,7 @@ std::vector<PagedRuntime::PoolSlot> PagedRuntime::high_zone_decode_pool_weights(
   }
   const KeyedSpanOverlapExcept active_index(std::move(active_other));
   for (const auto& [tid, slot] : decode_pool_layout_) {
-    if (!is_weight_object_class(table_.get(tid).kind)) continue;
+    if (!is_weight_object_kind(table_.get(tid).kind)) continue;
     if (slot.offset + slot.bytes > mapped) continue;
     if (slot.offset < prefill_arena_end_ && prefill_arena_begin_ < slot.offset + slot.bytes) continue;
     // Any active pool resident of another object on this slot (the object's own residency never collides).
@@ -727,7 +727,7 @@ std::vector<PagedRuntime::PoolSlot> PagedRuntime::decode_pool_weights() const {
   const size_t mapped = table_.stream_arena_mapped_bytes();
   out.reserve(decode_pool_layout_.size());
   for (const auto& [tid, slot] : decode_pool_layout_) {
-    if (!is_weight_object_class(table_.get(tid).kind)) continue;
+    if (!is_weight_object_kind(table_.get(tid).kind)) continue;
     if (slot.bytes > 0 && slot.offset + slot.bytes <= mapped) out.push_back(slot);
   }
   std::sort(out.begin(), out.end(), [](const PoolSlot& a, const PoolSlot& b) { return a.offset < b.offset; });
@@ -946,7 +946,7 @@ void PagedRuntime::settle_weights(const flyx_res_pass_plan& plan) {
       !decode_streamed_tids_.empty() || !plan.objects || plan.n_objects != manifest_to_table_.size()) {
     return;
   }
-  auto is_weight = [&](int tid) { return is_weight_object_class(table_.get(tid).kind); };
+  auto is_weight = [&](int tid) { return is_weight_object_kind(table_.get(tid).kind); };
   if (std::any_of(fixed_resident_holds_.begin(), fixed_resident_holds_.end(),
                   [&](const StepPiece& p) { return is_weight(p.object); }) ||
       std::any_of(host_read_tids_.begin(), host_read_tids_.end(), is_weight)) {
@@ -961,7 +961,7 @@ void PagedRuntime::settle_weights(const flyx_res_pass_plan& plan) {
     const int tid = manifest_to_table_[i];
     if (tid < 0) return;
     const ObjectRecord& rec = table_.get(tid);
-    if (!is_weight_object_class(rec.kind)) continue;
+    if (!is_weight_object_kind(rec.kind)) continue;
     const auto slot = decode_pool_layout_.find(tid);
     // Resident at its slot of the decode layout, every byte valid there; no host copy still to release or to demote.
     if (int32_t(rec.kind) != fo.kind || fo.resident == 0 || fo.keep != FLYX_RES_KEEP_RESIDENT || fo.bytes == 0 ||

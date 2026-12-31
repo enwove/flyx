@@ -97,7 +97,7 @@ class ResidentReader {
   void place_at_load(const PoolSlot& slot, const ObjectRecord& rec, bool dual_copy) {
     if (dual_copy) load_->dual_copy.insert(slot.tid);
     if (packed_.count(slot.tid) != 0) return;
-    if (is_weight_object_class(rec.kind) && !rec.has_host_backing() && rec.mapped_bytes == 0 &&
+    if (is_weight_object_kind(rec.kind) && !rec.has_host_backing() && rec.mapped_bytes == 0 &&
         !rec.is_pool_resident() && rec.arena_bindings.empty()) {
       load_->first_pack.insert(slot.tid);
       load_->first_pack_slots[slot.tid] = slot;
@@ -176,7 +176,7 @@ size_t fixed_resident_bytes(const std::vector<StepPiece>& fixed, const PlanInput
   for (const StepPiece& piece : fixed) {
     if (piece.bytes == 0 || !objects.active(piece.object)) continue;
     const ObjectRecord& rec = objects[piece.object];
-    if (plan.decodes() && lives_in_decode_seq_allocation(rec.kind, rec.owner_kind)) continue;
+    if (plan.decodes() && lives_in_decode_seq_allocation(rec.kind, interfaces::OwnerKind(rec.owner_kind))) continue;
     const size_t end = (piece.offset + piece.bytes + granule - 1) / granule;
     std::vector<uint8_t>& granules = touched[piece.object];
     if (granules.size() < end) granules.resize(end, 0);

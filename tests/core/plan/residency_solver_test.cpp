@@ -1082,7 +1082,7 @@ void test_real_inkling_model(const std::string& plans_dir) {
   uint64_t total_model_weight_bytes = 0;
   uint64_t decode_off_gpu_total_bytes = 0;
   for (const auto& o : m.objects) {
-    if (!plan::is_weight_object_kind(o.kind)) continue;
+    if (!is_weight_object_kind(o.kind)) continue;
     total_model_weight_bytes += o.bytes;
     bool off_in_decode = false;
     if (o.kind == ObjectKind::embed_weights) {

@@ -8,6 +8,7 @@
 
 #include "core/plan/dense_offload.h"
 #include "core/plan/manifest_keys.h"
+#include "core/plan/manifest_objects.h"
 
 namespace flyx::exec {
 namespace {
@@ -19,23 +20,6 @@ uint64_t mix(uint64_t h, uint64_t v) {
   v = (v ^ (v >> 27)) * 0x94d049bb133111ebull;
   v ^= v >> 31;
   return (h ^ v) * 0x100000001b3ull + (h >> 29);
-}
-
-uint64_t key_of(const interfaces::ResourceObject& o) {
-  return o.key ? o.key : interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, o.session_id);
-}
-
-bool is_weight_kind(interfaces::ObjectKind k) {
-  switch (k) {
-    case interfaces::ObjectKind::dense_weights:
-    case interfaces::ObjectKind::expert_group:
-    case interfaces::ObjectKind::embed_weights:
-    case interfaces::ObjectKind::head_weights:
-    case interfaces::ObjectKind::drafter_weights:
-      return true;
-    default:
-      return false;
-  }
 }
 
 uint32_t kind_bit(int32_t kind) { return (kind >= 0 && kind < 32) ? (1u << uint32_t(kind)) : 0u; }
@@ -86,7 +70,7 @@ std::shared_ptr<const plan::ActiveWeightLayout> bound_weights(
   uint32_t declared = 0;
   uint32_t unprovable = 0;
   for (const auto& o : m.objects) {
-    if (!is_weight_kind(o.kind)) continue;
+    if (!is_weight_object_kind(o.kind)) continue;
     const uint32_t bit = kind_bit(int32_t(o.kind));
     declared |= bit;
     if (o.scope != interfaces::ObjectScope::shared) unprovable |= bit;
@@ -269,7 +253,7 @@ bool keeps_state_on_device(const interfaces::ResourceManifest& manifest, const p
     const bool state = o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::kv_draft ||
                        o.kind == interfaces::ObjectKind::recurrent_state;
     const size_t id = size_t(o.id);
-    if (!state || plan::held_by_session(o.kind, o.owner.kind)) continue;
+    if (!state || held_by_session(o.kind, o.owner.kind)) continue;
     if (o.bytes > 0 && id < wp.keep.size() && wp.keep[id] != plan::Keep::resident) return false;
   }
   return true;
@@ -313,7 +297,7 @@ bool reconcile_host_tiers(std::span<const flyx_res_object> objects, std::span<co
     const uint8_t live = live_host_tier[i];
     if (live > 1u) continue;  // 2 = no host backing (single_copy GPU resident keeps its seeded spill tier)
     const flyx_res_object& fo = objects[i];
-    if (!is_weight_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
+    if (!is_weight_object_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
     const uint64_t k = fo.key;
     if (live == 1u) {
       mutate(base_pinned, *next_pinned, k, false);
@@ -673,7 +657,7 @@ void PlanAllocator::seed_decode_pool_layout(const interfaces::ResourceManifest& 
   for (int oid : layout.fixed_objects) {
     if (oid < 0 || size_t(oid) >= manifest.objects.size()) continue;
     const auto& o = manifest.objects[size_t(oid)];
-    if (is_weight_kind(o.kind)) fixed_va_weight_keys_.insert(key_of(o));
+    if (is_weight_object_kind(o.kind)) fixed_va_weight_keys_.insert(plan::object_key_of(o));
   }
   auto pool = std::make_shared<DecodePool>();
   pool->slots.reserve(layout.slots.size());
@@ -684,7 +668,7 @@ void PlanAllocator::seed_decode_pool_layout(const interfaces::ResourceManifest& 
       if (ab > 0 && ab != s.bytes) continue;
     }
     pool->slots.push_back(
-        {key_of(manifest.objects[size_t(s.object_id)]), s.offset, s.bytes, s.object_id, s.dual_copy});
+        {plan::object_key_of(manifest.objects[size_t(s.object_id)]), s.offset, s.bytes, s.object_id, s.dual_copy});
     pool->end_bytes = std::max(pool->end_bytes, s.offset + s.bytes);
   }
   pool->seal();
@@ -1302,9 +1286,9 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
     const size_t id = size_t(o.id);
     if (id >= wp.keep.size() || wp.keep[id] != plan::Keep::resident || o.bytes == 0) continue;
     lreq.objects.push_back(o.id);
-    if (!is_weight_kind(o.kind) || fixed_va_weight_keys_.count(key_of(o)) != 0) {
+    if (!is_weight_object_kind(o.kind) || fixed_va_weight_keys_.count(plan::object_key_of(o)) != 0) {
       lreq.fixed_va[id] = 1;
-      if (is_weight_kind(o.kind)) fixed_weights += round_up(o.bytes);
+      if (is_weight_object_kind(o.kind)) fixed_weights += round_up(o.bytes);
     } else {
       packable_sum += (o.bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
     }
@@ -1436,7 +1420,7 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
     pool->slots.reserve(active_pool_layout.slots.size());
     for (const plan::PoolSlotLayout& s : active_pool_layout.slots)
       pool->slots.push_back(
-          {key_of(manifest.objects[size_t(s.object_id)]), s.offset, s.bytes, s.object_id, s.dual_copy});
+          {plan::object_key_of(manifest.objects[size_t(s.object_id)]), s.offset, s.bytes, s.object_id, s.dual_copy});
     pool->end_bytes = std::max(active_pool_layout.end_bytes, arena_plan.pool_offset + arena_plan.arena_bytes);
     pool->seal();
     compiled.decode_pool = std::move(pool);
@@ -1460,8 +1444,8 @@ PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const 
   for (const auto& o : manifest.objects) {
     const size_t id = size_t(o.id);
     if (id < wp.keep.size() && wp.keep[id] == plan::Keep::host_read) {
-      if (plan::host_copy_pageable(wp, id)) compiled.pageable_host_keys.push_back(key_of(o));
-      else compiled.host_read_keys.push_back(key_of(o));
+      if (plan::host_copy_pageable(wp, id)) compiled.pageable_host_keys.push_back(plan::object_key_of(o));
+      else compiled.host_read_keys.push_back(plan::object_key_of(o));
     }
   }
 

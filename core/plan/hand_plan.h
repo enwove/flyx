@@ -70,8 +70,6 @@ struct HandPlan {
   std::vector<HandPlanRule> rules;
 };
 
-// The canonical name of an object kind in a plan file (core/interfaces/resource_manifest.h's kinds), for messages.
-const char* hand_plan_object_kind_name(interfaces::ObjectKind kind);
 // The word a plan file spells an ownership policy with ("single_copy", "keep_host_for_streaming").
 const char* hand_plan_ownership_name(OwnershipPolicy ownership);
 

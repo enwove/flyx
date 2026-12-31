@@ -4,7 +4,6 @@
 
 #include "backends/cuda/runtime/alloc_audit.h"
 #include "backends/cuda/runtime/paged/vmm.h"
-#include "core/interfaces/resource_manifest.h"
 
 #include <algorithm>
 #include <cstring>
@@ -13,22 +12,6 @@
 #include <utility>
 
 namespace flyx::cuda::paged {
-
-// Pin ObjectClass bit positions to core/interfaces/resource_manifest.h ObjectKind so active_classes_mask
-// bitmasks passed across the ABI never drift silently if an enum gains a mid-list entry.
-static_assert(int(ObjectClass::dense_weights) == int(interfaces::ObjectKind::dense_weights));
-static_assert(int(ObjectClass::expert_group) == int(interfaces::ObjectKind::expert_group));
-static_assert(int(ObjectClass::embed_weights) == int(interfaces::ObjectKind::embed_weights));
-static_assert(int(ObjectClass::head_weights) == int(interfaces::ObjectKind::head_weights));
-static_assert(int(ObjectClass::drafter_weights) == int(interfaces::ObjectKind::drafter_weights));
-static_assert(int(ObjectClass::kv_exact) == int(interfaces::ObjectKind::kv_exact));
-static_assert(int(ObjectClass::kv_draft) == int(interfaces::ObjectKind::kv_draft));
-static_assert(int(ObjectClass::recurrent_state) == int(interfaces::ObjectKind::recurrent_state));
-static_assert(int(ObjectClass::row_result) == int(interfaces::ObjectKind::row_result));
-static_assert(int(ObjectClass::feature_tap) == int(interfaces::ObjectKind::feature_tap));
-static_assert(int(ObjectClass::staging) == int(interfaces::ObjectKind::staging));
-static_assert(int(ObjectClass::graph) == int(interfaces::ObjectKind::graph));
-static_assert(int(ObjectClass::workspace) == 12);  // matches kWorkspaceClassBit in core/plan/stream_arena.h
 
 namespace {
 
@@ -384,25 +367,6 @@ size_t count_idle_span_bytes(const HostSpanPool* pool, size_t gran, size_t backe
 
 }  // namespace
 
-const char* object_class_scope(ObjectClass kind) {
-  switch (kind) {
-    case ObjectClass::dense_weights: return "dense_weights";
-    case ObjectClass::expert_group: return "expert_group";
-    case ObjectClass::embed_weights: return "embed_weights";
-    case ObjectClass::head_weights: return "head_weights";
-    case ObjectClass::drafter_weights: return "drafter_weights";
-    case ObjectClass::kv_exact: return "kv_exact";
-    case ObjectClass::kv_draft: return "kv_draft";
-    case ObjectClass::recurrent_state: return "recurrent_state";
-    case ObjectClass::row_result: return "row_result";
-    case ObjectClass::feature_tap: return "feature_tap";
-    case ObjectClass::staging: return "staging";
-    case ObjectClass::graph: return "graph";
-    case ObjectClass::workspace: return "workspace";
-  }
-  return "other";
-}
-
 bool ObjectRecord::host_range_backed(size_t offset, size_t bytes) const {
   if (bytes == 0) return true;
   if (!host_ptr()) return false;
@@ -594,7 +558,7 @@ void ObjectTable::register_audit_for(int id) {
   const auto& rec = objects_[size_t(id)];
   auto token = std::make_unique<int>(id);
   const void* token_ptr = token.get();
-  const audit::Scope scope(object_class_scope(rec.kind), rec.name);
+  const audit::Scope scope(object_kind_name(rec.kind), rec.name);
   audit::dynamic(token_ptr, "paged_object", [this, id]() -> size_t {
     return size_t(id) < objects_.size() ? objects_[size_t(id)].mapped_bytes : 0;
   });
@@ -665,7 +629,7 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
         backed_va_counts_[KindOwnerKey{rec.kind, rec.owner_kind}] += 1;
         counted_va = true;
       }
-      if (!is_weight_object_class(rec.kind)) {
+      if (!is_weight_object_kind(rec.kind)) {
         non_weight_ids_.insert(std::lower_bound(non_weight_ids_.begin(), non_weight_ids_.end(), id), id);
       }
       const OwnerKey ok{rec.kind, rec.owner_kind, rec.owner_index, rec.part};
@@ -697,7 +661,7 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     rec = ObjectRecord{};
     throw;
   }
-  if (is_weight_object_class(rec.kind)) ++weight_changes_;
+  if (is_weight_object_kind(rec.kind)) ++weight_changes_;
   return id;
 }
 
@@ -877,7 +841,7 @@ bool ObjectTable::uses_host_span_pool(const ObjectRecord& rec) noexcept {
 }
 
 HostSpanLifetime ObjectTable::host_span_lifetime_for(const ObjectRecord& rec) noexcept {
-  return is_weight_object_class(rec.kind) ? HostSpanLifetime::persistent : HostSpanLifetime::transient;
+  return is_weight_object_kind(rec.kind) ? HostSpanLifetime::persistent : HostSpanLifetime::transient;
 }
 
 void ObjectTable::ensure_span_arena_initialized(HostTier tier, size_t min_bytes) {
@@ -2123,7 +2087,7 @@ void ObjectTable::clear_all_arena_bindings() noexcept {
   if (pool_arena_span_count_ == 0) return;  // each binding has its span
   for (auto& rec : objects_) {
     if (rec.arena_bindings.empty()) continue;
-    if (is_weight_object_class(rec.kind)) ++weight_changes_;
+    if (is_weight_object_kind(rec.kind)) ++weight_changes_;
     rec.arena_bindings.clear();
   }
   if (pool_resident_span_count_ == 0) {
@@ -2192,7 +2156,7 @@ void ObjectTable::unbind_resident_pool_range(int id) noexcept {
   auto& rec = objects_[size_t(id)];
   if (rec.is_pool_resident()) {
     if (pool_spans_.erase(rec.resident_pool_offset) > 0 && pool_resident_span_count_ > 0) --pool_resident_span_count_;
-    if (is_weight_object_class(rec.kind)) ++weight_changes_;
+    if (is_weight_object_kind(rec.kind)) ++weight_changes_;
   }
   rec.resident_pool_offset = ObjectRecord::kNoPoolOffset;
   rec.resident_pool_bytes = 0;
@@ -2348,7 +2312,7 @@ ObjectRecord& ObjectTable::change(int id) {
   if (id < 0 || size_t(id) >= objects_.size() || !objects_[size_t(id)].active)
     throw std::out_of_range("paged ObjectTable: invalid object id " + std::to_string(id));
   ObjectRecord& rec = objects_[size_t(id)];
-  if (is_weight_object_class(rec.kind)) ++weight_changes_;
+  if (is_weight_object_kind(rec.kind)) ++weight_changes_;
   return rec;
 }
 
