@@ -247,7 +247,10 @@ add_library(flyx_core STATIC
   core/plan/walk_host.cpp
   core/plan/walk_device.cpp
   core/plan/flat_plan.cpp
+  core/plan/pool_entries.cpp
+  core/plan/pool_gaps.cpp
   core/plan/pool_layout.cpp
+  core/plan/prefill_slots.cpp
   core/plan/walk_projection.cpp
   core/plan/arena_blocks.cpp
   core/plan/arena_packer.cpp
@@ -346,7 +349,8 @@ flyx_for_size(flyx_core FAST
   core/plan/move_in.cpp core/plan/candidate_measure.cpp core/plan/tier_demotion.cpp core/plan/residency_candidate.cpp
   core/plan/row_holds.cpp core/plan/residency_allocation.cpp core/plan/shape_search.cpp
   core/plan/steady_knapsack_dp.cpp core/plan/residency_solver.cpp core/plan/walk_index.cpp core/plan/resource_walk.cpp
-  core/plan/pool_layout.cpp core/plan/walk_projection.cpp core/plan/arena_blocks.cpp core/plan/arena_packer.cpp
+  core/plan/pool_entries.cpp core/plan/pool_gaps.cpp core/plan/pool_layout.cpp core/plan/prefill_slots.cpp
+  core/plan/walk_projection.cpp core/plan/arena_blocks.cpp core/plan/arena_packer.cpp
   core/plan/arena_promotion.cpp core/plan/stream_arena.cpp core/plan/stream_arena_check.cpp core/plan/unified_planner.cpp
   core/plan/request_walk.cpp core/plan/decode_facts.cpp core/plan/decode_residency.cpp
   core/plan/decode_host_copies.cpp core/plan/decode_dense_paths.cpp core/plan/decode_cold_experts.cpp
