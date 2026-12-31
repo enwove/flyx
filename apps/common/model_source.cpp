@@ -1322,8 +1322,9 @@ hub::ProgressFn make_progress_logger(const char* prefix, double interval_ms, hub
     const double now = os::now_ms();
     if (now - *last < interval_ms && p.done < p.total) return;
     *last = now;
-    std::fprintf(stderr, "%s: fetching %s: %s of %s, %.0f MB/s%s\n", prefix, p.file.c_str(), hub::format_gb(p.done).c_str(),
-                 hub::format_gb(p.total).c_str(), p.bytes_per_s / 1e6, p.checking ? ", checking" : "");
+    std::fprintf(stderr, "%s: fetching %s: %s of %s, %.0f MB/s%s\n", prefix, p.file.c_str(),
+                 hub::format_gb(p.done).c_str(), hub::format_gb(p.total).c_str(), p.bytes_per_s / 1e6,
+                 p.checking ? ", checking" : "");
   };
 }
 
