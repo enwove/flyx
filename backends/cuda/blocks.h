@@ -5,7 +5,7 @@
 // description's tables (backend_abi.h), one block here per block there, with
 // the weights laid out as the kernels want them (q|k|v and gate|up stacked);
 // the regions, row buffers, sequence state, commit, rollback and checkpoints
-// read only these.  supported() (regions/plan.cpp) says which blocks the kernels take.
+// read only these.  supported() (regions/supported.cpp) says which blocks the kernels take.
 #pragma once
 
 #include <memory>

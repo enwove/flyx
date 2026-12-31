@@ -789,7 +789,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   // else follows the experts).  Beside latent experts the MLP alone, without those norms (open's rules: their
   // MLP RELU2 or SwiGLU), its output added after their routed value: an MLP block of their width, with or without its
   // norm after down, without a layer scalar, a per-layer stage or adapters; run as a body where both are bodies
-  // (MoeRun's mlp_into_x), else into post_raw (plan.cpp's supported() checks its width and adapters again on the bound
+  // (MoeRun's mlp_into_x), else into post_raw (supported.cpp checks its width and adapters again on the bound
   // blocks).
   const bool beside_mlp = b.has_mlp || b.has_post_norm || b.has_out_norm;
   if (b.latent > 0) {

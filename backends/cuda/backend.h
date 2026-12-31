@@ -18,7 +18,8 @@
 //   runtime/graphs.cpp  what the round graphs take of the device's memory, a session's room for them
 //   regions/            what each node runs on its block (layers.h; a file a kind of layer: attention.cpp, moe.cpp,
 //                       drafters.cpp, ...; layers.cpp what they share), a GEMM on a weight (linear.cpp), plans: which
-//                       blocks the kernels take, lower() and running a plan (plan.cpp)
+//                       blocks the kernels take (supported.cpp), lower() (plan.cpp), a prefill pass's steps
+//                       (pass_steps.cpp), running a plan (pass.cpp) and a node (nodes.cpp)
 // The kernels they launch are declared in kernels/launchers/ (built by nvcc into a static library).
 #pragma once
 
@@ -2783,7 +2784,7 @@ struct Pass {
   const CaptureRun* capture = nullptr;      // prefill activation capture (null: disabled, zero overhead)
   const ScoreRun* score = nullptr;          // prefill teacher-forcing scoring (null: disabled, zero overhead)
   bool want_logprobs = false;               // compute logprobs_rows + gather_accepted_logprobs (ABI 145)
-  int cur_block = -1;                       // current FLYX_NODE_RUN block index (set by plan.cpp)
+  int cur_block = -1;                       // current FLYX_NODE_RUN block index (set by pass.cpp)
   // A latent MoE whose router, routing and expert-cache copies this pass launched as its side rows were written
   // (moe_route_ahead), before the mixer that comes first in its layer: its moe_layer takes them as they are.
   const MoeBlock* routed_ahead = nullptr;
@@ -2841,7 +2842,7 @@ bool build_sign_head_into(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int
 // regions/linear.cpp (gemm and gemm_presplit above)
 void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int rows, const Launch& L);
 
-// regions/plan.cpp: which blocks the kernels take, the block a node runs, the
+// regions/supported.cpp, plan.cpp, nodes.cpp and pass.cpp: which blocks the kernels take, the block a node runs, the
 // implementation lower() picks for it, and running a plan's nodes.
 bool supported(const flyx_bmodel* m, const Block& b, std::string* why);
 // The end of a refusal of a shape that a release build, which has the kernels of the released models' shapes alone

@@ -73,7 +73,8 @@ int drafter_expert_block(const flyx_bmodel* m);
 
 // The MTP block whose layer is two drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal:
 // hyper-connections, the model's only embedding and head), -1 for none.  Its prefill context is a drafter context
-// step (regions/plan.cpp), whatever the weights' migration: the manifest names that step whenever it names the parts.
+// step (regions/pass_steps.cpp), whatever the weights' migration: the manifest names that step whenever it names the
+// parts.
 int paged_mtp_part_block(const flyx_bmodel* m);
 
 // Read per-logical-expert routing hits from a migrated paged MoE layer's route_histogram (prefill + decode counters).

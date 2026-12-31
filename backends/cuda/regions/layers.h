@@ -331,7 +331,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);
 // which moe_layer then takes as they are (Pass::routed_ahead): the launches it makes itself, on the same rows.
 bool moe_route_ahead(const Pass& ps, const MoeBlock& f, bool fused);
 void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
-// The steps of every pass ahead of node i of its plan (regions/plan.cpp: forward_nodes, forward_layer_major, a shared
+// The steps of every pass ahead of node i of its plan (regions/pass.cpp: forward_nodes, forward_layer_major, a shared
 // round's SharedRows::before) on the pass cur, whose residual's state is cur.res: what an earlier node left for a
 // later one lands (a sublayer's pending ShortConv, a deferred scatter of the hyper-connections, a MoE layer's deferred
 // sum of its routed experts' outputs and its shared expert's, a mixer's deferred WRITE) or is dropped (the rows a mix
@@ -615,7 +615,7 @@ void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const
 // attn_layer and the hyper-connection stack's attn_seq (regions/batch_hc.cpp) both ask it: a sequence's rows take
 // one kernel in a round of its own and in a round of several sequences.
 int qsa_decode_tc(const Launch& L);
-// regions/plan.cpp: copy a drafter tap node's rows (residual, final-normed residual, or hyper-connection stream mean)
+// regions/nodes.cpp: copy a drafter tap node's rows (residual, final-normed residual, or hyper-connection stream mean)
 // from `rv` into `paged_dst` (if non-null, with leading dimension `m->hidden` and slot 0) or `rv.b.feats +
 // feats_offset` (with leading dimension `rv.ld_feats` and slot `n.arg0`), starting at row `skip` for `count` rows.
 void run_tap(const flyx_bmodel* m, const RowView& rv, const flyx_node& n, const Block* b, int skip, int count,

@@ -103,7 +103,7 @@ void restore_fixed_row_pointers(const flyx_bmodel* m, ResState* res, size_t slic
 // keeps more rows than they hold (a flat cache, dflash_ring=0, keeps every row).
 // Without paged taps (ids empty; RowBufs::feats holds every row of the pass) the window still says the rows the block
 // drafter's context runs on, the same rule (op_sizing::ring_context_rows of its cache's ring) the manifest prices its
-// context steps by: regions/plan.cpp node_rows sizes the steps' needs and runs from it.
+// context steps by: regions/pass_steps.cpp node_rows sizes the steps' needs and runs from it.
 struct PagedTapWindow {
   std::vector<int> ids;  // empty: no paged taps
   int chunk = 0;

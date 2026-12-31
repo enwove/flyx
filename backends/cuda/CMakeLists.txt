@@ -143,7 +143,8 @@ set(FLYX_CUDA_HOST_SOURCES
   runtime/kv_spill_buffers.cpp runtime/demand_slots.cpp
   regions/adapters.cpp regions/attention.cpp regions/batch.cpp regions/batch_hc.cpp regions/batch_rel.cpp
   regions/drafters.cpp regions/gdn.cpp regions/hc.cpp regions/head.cpp regions/layers.cpp regions/linear.cpp
-  regions/mlp.cpp regions/moe.cpp regions/paged_row_banks.cpp regions/plan.cpp regions/rel_attention.cpp)
+  regions/mlp.cpp regions/moe.cpp regions/nodes.cpp regions/paged_row_banks.cpp regions/pass.cpp regions/pass_steps.cpp
+  regions/plan.cpp regions/rel_attention.cpp regions/supported.cpp)
 set(FLYX_CUDA_BIND_SOURCES
   open_model.cpp layouts.cpp loader/bind.cpp loader/bind_drafters.cpp loader/bind_vision.cpp loader/bind_skeleton.cpp
   loader/adapters.cpp

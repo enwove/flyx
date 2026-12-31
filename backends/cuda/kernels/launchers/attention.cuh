@@ -98,7 +98,7 @@ constexpr int kRoundSplits = 64;
 constexpr int kRoundSplitsWide = 128;
 int round_splits(const KernelOptions& o, int nh, int nkv, int hd);
 // The head dims every attention kernel takes (split, grouped, flash; binary16 or FP8 caches): 32, 64, 128 and 256.
-// The backend refuses blocks with others at load (regions/plan.cpp), an attention block's 512 excepted.
+// The backend refuses blocks with others at load (regions/supported.cpp), an attention block's 512 excepted.
 bool attention_head_dim(int hd);
 // The head dims an attention block (FLYX_BLOCK_ATTN) may have: attention_head_dim's, and 512 (Gemma 4's global
 // layers) on binary16 caches, which no float32 grouped kernel takes: a prefill pass on the tensor-core kernel

@@ -2607,8 +2607,8 @@ void lanes_carveout() {
   (void)done;
 }
 
-// Calls f with std::integral_constant<int, U> for d's delta steps a row, U one of GdnDims::UpdatesBuilt (plan.cpp's
-// supported() refuses the others).
+// Calls f with std::integral_constant<int, U> for d's delta steps a row, U one of GdnDims::UpdatesBuilt
+// (supported() refuses the others).
 template <class F, int... U>
 void with_updates_in(const GdnDims& d, F&& f, std::integer_sequence<int, U...>) {
   (void)((d.updates == U && (f(std::integral_constant<int, U>{}), true)) || ...);

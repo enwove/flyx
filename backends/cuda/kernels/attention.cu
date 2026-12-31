@@ -1049,7 +1049,7 @@ size_t attention_partial_floats(int rows, int nh, int hd, int splits) {
 }
 
 // Every attention kernel (split, grouped, flash; binary16 or FP8 caches) has an instance for each of these: a block
-// with another head dim is refused at load (regions/plan.cpp), never run on the wrong strides.
+// with another head dim is refused at load (regions/supported.cpp), never run on the wrong strides.
 bool attention_head_dim(int hd) { return hd == 32 || hd == 64 || hd == 128 || hd == 256; }
 // An attention block's may be 512 too (binary16 caches): the per-head kernel, attention_rows_mma and
 // k_flash_prefill512 have its instances, no grouped kernel.

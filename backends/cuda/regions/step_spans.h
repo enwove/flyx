@@ -16,11 +16,11 @@
 // norm or the head), or in the drafters' contexts' where they follow it right away and read the head object too (an
 // MTP's context takes the rows through the target head's norm: context_reads_head), so that the step binds it and the
 // rows are there for every sub-pass's context; one that neither takes runs outside every step, where the head's weights
-// are not bound, which leads_outside_steps names (plan.cpp refuses a pass that leaves the head's READ there).  A PLE no
-// weight layer takes, and the block that makes every layer's input of its own (Gemma 4's E2B / E4B), which none takes
-// either (a layer_lead), runs in the step of the visit whose first node follows it right away.  Every other node, and a
-// lead no such step follows, runs outside every step (plan.cpp maps its workspace apart: map_workspace_only).  The
-// manifests price the PLE in its layer's step and the COLLAPSE in the head's (models/qwen4exp/model_tree.cpp).
+// are not bound, which leads_outside_steps names (pass_steps.cpp refuses a pass that leaves the head's READ there).  A
+// PLE no weight layer takes, and the block that makes every layer's input of its own (Gemma 4's E2B / E4B), which none
+// takes either (a layer_lead), runs in the step of the visit whose first node follows it right away.  Every other node,
+// and a lead no such step follows, runs outside every step (pass.cpp maps its workspace apart: map_workspace_only).
+// The manifests price the PLE in its layer's step and the COLLAPSE in the head's (models/qwen4exp/model_tree.cpp).
 //
 // Plain C++ on block and node shapes: tests/backends/cuda/regions/step_spans_test.cpp checks it without a GPU.
 #pragma once
@@ -292,7 +292,7 @@ inline std::vector<size_t> leads_outside_steps(const std::vector<ProgramNode>& n
   return out;
 }
 
-// Lookahead for node `i` on one sub-pass of a layer-major pass (regions/plan.cpp forward_layer_major):
+// Lookahead for node `i` on one sub-pass of a layer-major pass (regions/pass.cpp forward_layer_major):
 //   none        clear every lookahead field (no valid next node, or crossing a boundary where nothing carries);
 //   same_span   the next node executing on this sub-pass runs immediately next inside the same StepSpan with no other
 //               sub-pass in between, so full lookahead applies (matching forward_nodes);

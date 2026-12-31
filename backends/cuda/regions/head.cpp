@@ -121,7 +121,7 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
   // (backend_abi.h: a round with a drafter may reuse them as scratch).  The screen's scratch is choose_rows' cz.
   const HeadScreen screen{s->cz, s->G};
   const bool screened = ps.screen && h.screen && !last_only && !h.lora && n <= kHeadScreenRows;
-  // When last_only is set (prefill head), plan.cpp copies rv.b.h into s->head_h for prompt-end replay, so keep the
+  // When last_only is set (prefill head), nodes.cpp copies rv.b.h into s->head_h for prompt-end replay, so keep the
   // non-fused head_norm -> rv.b.h path there; decode rounds (last_only=false) take the fused Q8 head path.
   head_logits(h, rv, r0, n, residual16(ps), s->m->opt.fusion && !last_only, screened ? &screen : nullptr);
   if (h.softcap > 0.f || h.logit_scale != 1.f) softcap_rows(rv.logits, V, V, n, h.softcap, st, h.logit_scale);

@@ -738,7 +738,7 @@ bool hc_phase_in_step(const flyx_bmodel* m, int phase) {
   return false;
 }
 
-// A drafter whose context runs as a paged prefill step (regions/plan.cpp is_paged_drafter_context).
+// A drafter whose context runs as a paged prefill step (regions/pass_steps.cpp is_paged_drafter_context).
 bool has_paged_drafter_context(const flyx_bmodel* m) {
   for (const Block& blk : m->blocks) {
     if (std::holds_alternative<DSparkBlock>(blk) || std::holds_alternative<DFlashBlock>(blk)) return true;

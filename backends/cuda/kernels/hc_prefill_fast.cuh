@@ -3,7 +3,7 @@
 // bf16 (ResState::hc_wide16, regions/hc.cpp hc_wide16_pass), one CTA a row for the scatter + per-stream norm, and
 // a prefill MoE's sum folded into the scatter after it.  Kept outside launchers/hyper_connection.cuh so only the
 // translation units that use them include it (hyper_connection.cu, ple.cu, gemm_q8_tma.cu, regions/hc.cpp,
-// regions/moe.cpp, regions/drafters.cpp, regions/plan.cpp).
+// regions/moe.cpp, regions/drafters.cpp, regions/nodes.cpp).
 //
 // The streams in bf16: wide16 is [rows][streams][hidden] bf16 values from RowBufs::hc_wide's first byte (half the
 // floats it holds).  A value is rounded to bf16 once where it is written (EXPAND's copy, SCATTER's sum, PLE's
