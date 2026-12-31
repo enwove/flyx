@@ -3296,9 +3296,8 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
   }
 }
 
-// A prompt pass's BlockUnion (HD 256, G <= 8, FP8 K/V, groups of 4, no rounded host store, kQsaUnionMinRows rows a
-// pass or more: launch_prefill_tc): a block takes 8 adjacent rows, warp w row w with its <= 8 query heads over all 256
-// columns.  Adjacent rows select mostly the same groups, so the block walks the ascending union of its rows' groups
+// A prompt pass's BlockUnion (HD 256, G <= 8, FP8 K/V, groups of 4, no rounded host store: launch_prefill_tc): a block
+// takes the 8 rows at positions 8 b .. 8 b + 7, warp w row w with its <= 8 query heads over all 256 columns.  Adjacent rows select mostly the same groups, so the block walks the ascending union of its rows' groups
 // once, copying each union tile's K and V bytes into shared memory a single time for all 8 warps; a warp masks to
 // -inf the keys its row did not select.
 //
@@ -3325,13 +3324,12 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 // columns of a step in the order ldmatrix leaves them, Q's B fragment in the same order), P times the V scales in
 // binary16 with a power-of-two scale a tile and head.
 //
-// Not Contract K: a row's tiles, the order of its sums and its probabilities' scales follow the rows beside it (the
-// owner accepts this for prompt passes on KL: a pass's chunks of kQsaUnionMinRows rows or more; a short last chunk,
-// rounds and every other shape keep k_qsa_attend_prefill_tc_cols).
-constexpr int kQsaUnionRows = 8;       // a block's rows, a warp each
-constexpr int kQsaUnionChunk = 512;    // a pass's rows in chunks of this many from its first (launch_prefill_tc)
-constexpr int kQsaUnionMinRows = 128;  // a chunk's rows from which launch_prefill_tc takes the union kernel
-static_assert(kQsaCacheTile % kQsaUnionRows == 0, "a hosted pass's tiles of kQsaCacheTile rows start union blocks");
+// A row's tiles, the order of its sums and its probabilities' scales follow the rows beside it.  Contract K holds all
+// the same: those rows are the same 8 positions in every pass that has them all, and a model with these layers starts its
+// passes and keeps their states at multiples of its GDN's chunk (gdn_chunk_align: 32).  So every prompt pass takes these
+// blocks, however few its rows.
+constexpr int kQsaUnionRows = 8;  // a block's rows, a warp each
+static_assert(kQsaCacheTile % kQsaUnionRows == 0, "a hosted pass's tiles of kQsaCacheTile rows hold whole blocks");
 constexpr int kQsaUnionGroup = 4;      // positions a group
 constexpr int kQsaUnionWindow = 256;   // group IDs a merge window spans (a bitmap word, two groups, a thread)
 constexpr int kQsaUnionRing = 1024;    // union entries kept: a window's 2 * 256 past the tile being resolved
@@ -3346,11 +3344,6 @@ __device__ __forceinline__ float qsa_union_exp2(float x) {
 }
 // A special register read afresh (asm volatile: never merged with an earlier read), so that values the epilogue
 // derives from it are not held in registers over the union kernel's loop.
-__device__ __forceinline__ int qsa_union_ctaid_x() {
-  int v;
-  asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(v));
-  return v;
-}
 __device__ __forceinline__ int qsa_union_ctaid_y() {
   int v;
   asm volatile("mov.u32 %0, %%ctaid.y;" : "=r"(v));
@@ -3407,14 +3400,14 @@ __global__ void __launch_bounds__(kQsaUnionRows * 32, 2) k_qsa_attend_prefill_un
     float2 kvs[4][KT];
     float2 cs[kQsaUnionRows][4];        // warp w, lane (g, t): its heads' score scales (log2 domain)
     // Values the loop reads rarely, kept here rather than in registers (the loop holds o's 64): row w's selection,
-    // its length (~length: read in place), groups taken and next group; the pass's first position, row 0's, the
-    // rows, a tail tile.
+    // its length (~length: read in place), groups taken and next group; the pass's first position, row 0's, the rows
+    // the launch holds (a bit each), a tail tile.
     const int* wsel[kQsaUnionRows];
     int wlen[kQsaUnionRows];
     int wcur[kQsaUnionRows];
     int next[kQsaUnionRows];
     int wsum[kQsaUnionRows];
-    int base, pos0, rows, has_tail;
+    int base, pos0, held, has_tail;
     uint8_t kmask[4][KT];
   };
   __shared__ __align__(16) Smem sm;
@@ -3423,13 +3416,12 @@ __global__ void __launch_bounds__(kQsaUnionRows * 32, 2) k_qsa_attend_prefill_un
   const int g_lane = lane >> 2, t_lane = lane & 3;
   const int kvh = blockIdx.y;
   const int G = nh / nkv;
-  const int r0 = blockIdx.x * kQsaUnionRows;
-  const int local_r = r0 + warp, r = first + local_r;
-  const bool my_ok = local_r < n;
+  const int base = p->position;
+  // Row 0's position (row w's is pos0 + w): blocks lie at multiples of 8, so the launch's first may start before it.
+  const int pos0 = (base + first) / kQsaUnionRows * kQsaUnionRows + int(blockIdx.x) * kQsaUnionRows;
+  const int r = pos0 - base + warp, local_r = r - first;
+  const bool my_ok = local_r >= 0 && local_r < n;
   {
-    const int base = p->position;
-    const int pos0 = base + first + r0;  // row 0's position; row w's is pos0 + w
-    const int rows = min(kQsaUnionRows, n - r0);
     const int my_groups = (pos0 + warp + 1) / kQsaUnionGroup;
     const bool in_place = my_groups <= ix.keep;
     const int my_len = my_ok ? min(my_groups, ix.keep) : 0;
@@ -3441,12 +3433,18 @@ __global__ void __launch_bounds__(kQsaUnionRows * 32, 2) k_qsa_attend_prefill_un
       sm.next[warp] = my_len > 0 ? (in_place ? 0 : __ldg(my_sel)) : INT_MAX;
     }
     if (tid == 0) {
+      const int from = max(base + first - pos0, 0), to = min(base + first + n - pos0, kQsaUnionRows);
+      int held = 0;
       bool has_tail = false;
 #pragma unroll
-      for (int w = 0; w < kQsaUnionRows; ++w) has_tail |= w < rows && (pos0 + w + 1) % kQsaUnionGroup != 0;
+      for (int w = 0; w < kQsaUnionRows; ++w) {
+        const bool here = w >= from && w < to;
+        held |= int(here) << w;
+        has_tail |= here && (pos0 + w + 1) % kQsaUnionGroup != 0;
+      }
       sm.base = base;
       sm.pos0 = pos0;
-      sm.rows = rows;
+      sm.held = held;
       sm.has_tail = has_tail;
     }
   }
@@ -3606,12 +3604,12 @@ __global__ void __launch_bounds__(kQsaUnionRows * 32, 2) k_qsa_attend_prefill_un
         if (id >= 0 && group_to_slot && R.pos < sm.base) R.at = __ldg(group_to_slot + g);
       }
     } else {
-      const int pos0 = sm.pos0, rows = sm.rows;
+      const int pos0 = sm.pos0, held = sm.held;
       R.pos = (pos0 + 1) / kQsaUnionGroup * kQsaUnionGroup + lane;
 #pragma unroll
       for (int w = 0; w < kQsaUnionRows; ++w) {
         const int qw = pos0 + w;
-        if (w < rows && R.pos >= (qw + 1) / kQsaUnionGroup * kQsaUnionGroup && R.pos <= qw) R.rows |= 1u << w;
+        if (R.pos >= (qw + 1) / kQsaUnionGroup * kQsaUnionGroup && R.pos <= qw) R.rows |= uint32_t(held) & (1u << w);
       }
     }
   };
@@ -3855,8 +3853,8 @@ __global__ void __launch_bounds__(kQsaUnionRows * 32, 2) k_qsa_attend_prefill_un
 #pragma unroll
     for (int x = 4; x < 32; x <<= 1) l[j] += __shfl_xor_sync(kAll, l[j], x);
   // The row, its heads and their gate, from the block's indices read again (not held over the loop).
-  const int er = first + qsa_union_ctaid_x() * kQsaUnionRows + warp;
-  if (er - first >= n) return;
+  const int er = sm.pos0 - sm.base + warp;
+  if (er < first || er - first >= n) return;
   const int eG = nh / nkv, ekvh = qsa_union_ctaid_y();
   if constexpr (Q8) {
     // Every lane of the warp shuffles (a head past G computes and stores nothing of its own).
@@ -4559,8 +4557,7 @@ void launch_union(bool q8_out, dim3 grid, cudaStream_t st, SparseIndex ix, const
 template <int HD, kv_storage::KvFormat F>
 void launch_prefill_tc(SparseIndex ix, const int* selected, const float* q, KvRef kv, const int* group_to_slot,
                        const KvRef& far, int nh, int nkv, const float* gate, int ld, float* out, int first, int n,
-                       int total, const DevParams* p, QsaExactWindow ew, cudaStream_t st, int union_option,
-                       const Out& q8) {
+                       const DevParams* p, QsaExactWindow ew, cudaStream_t st, int union_option, const Out& q8) {
   constexpr size_t kUnitBytes = qsa_prefill_tc_unit_bytes<HD, F>();
   const int G = nh / nkv;
   const int HT = (G + 7) / 8;
@@ -4568,27 +4565,19 @@ void launch_prefill_tc(SparseIndex ix, const int* selected, const float* q, KvRe
   const bool q8_out = q8.q8 != nullptr;
   if (HT == 1) {
     if constexpr (HD == 256 && F == kv_storage::KvFormat::fp8) {
-      // A prompt pass's rows 8 a block on the union of their keys (k_qsa_attend_prefill_union: not Contract K), on
-      // the e4m3 tensor cores where the loaded code is sm_90's, or the binary16 ones by option (qsa_union_form).  The
-      // pass's `total` rows in chunks of kQsaUnionChunk from its first: the union kernel takes every chunk but a last
-      // one of fewer than kQsaUnionMinRows rows, which the kernels below take, whichever launches take the rows.
+      // A prompt pass's rows 8 a block on the union of their keys (k_qsa_attend_prefill_union), on the e4m3 tensor
+      // cores where the loaded code is sm_90's, or the binary16 ones by option (qsa_union_form).
       const int form = qsa_union_form(union_option);
-      const int short_from = total % kQsaUnionChunk < kQsaUnionMinRows ? total - total % kQsaUnionChunk : total;
-      const int union_rows = std::clamp(short_from - first, 0, n);
-      if (union_rows > 0 && ix.group == kQsaUnionGroup && !ew.host_store && form != kQsaUnionOff) {
-        const dim3 grid((union_rows + kQsaUnionRows - 1) / kQsaUnionRows, nkv);
+      if (ix.group == kQsaUnionGroup && !ew.host_store && form != kQsaUnionOff) {
+        // The blocks of n rows from any position (one of them may hold none: only the device knows where they start).
+        const dim3 grid((n + 2 * (kQsaUnionRows - 1)) / kQsaUnionRows, nkv);
         if constexpr (kEveryIndex) {  // qsa_union=f16, which a release build refuses
           if (form == kQsaUnionF16)
-            launch_union<HD, false>(q8_out, grid, st, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
-                                    first, union_rows, p, q8);
+            return launch_union<HD, false>(q8_out, grid, st, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld,
+                                           out, first, n, p, q8);
         }
-        if (form == kQsaUnionE4m3)
-          launch_union<HD, true>(q8_out, grid, st, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
-                                 first, union_rows, p, q8);
-        if (union_rows == n) return;
-        selected += size_t(union_rows) * ix.keep;
-        first += union_rows;
-        n -= union_rows;
+        return launch_union<HD, true>(q8_out, grid, st, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
+                                      first, n, p, q8);
       }
     }
     if constexpr (HD >= 128) {
@@ -4612,11 +4601,11 @@ void launch_prefill_tc(SparseIndex ix, const int* selected, const float* q, KvRe
 template <kv_storage::KvFormat F>
 void launch_prefill_tc_hd(int hd, SparseIndex ix, const int* selected, const float* q, KvRef kv,
                           const int* group_to_slot, const KvRef& far, int nh, int nkv, const float* gate, int ld,
-                          float* out, int first, int n, int total, const DevParams* p, QsaExactWindow ew,
-                          cudaStream_t st, int union_option, const Out& q8) {
+                          float* out, int first, int n, const DevParams* p, QsaExactWindow ew, cudaStream_t st,
+                          int union_option, const Out& q8) {
   auto run = [&](auto hd_tag) {
     launch_prefill_tc<decltype(hd_tag)::value, F>(ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
-                                                  first, n, total, p, ew, st, union_option, q8);
+                                                  first, n, p, ew, st, union_option, q8);
   };
   with_qsa_head_dim(hd, run);
 }
@@ -4923,13 +4912,13 @@ void qsa_selected_attention(SparseIndex ix, const int* selected, const float* q,
     const int union_option = L ? opts(*L).qsa_union : kQsaUnionAuto;
     if (fmt == KvFormat::nvfp4)
       launch_prefill_tc_hd<KvFormat::nvfp4>(hd, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, first,
-                                            n, eff_rows, p, exact_win, st, union_option, q8);
+                                            n, p, exact_win, st, union_option, q8);
     else if (fmt == KvFormat::fp8)
       launch_prefill_tc_hd<KvFormat::fp8>(hd, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, first, n,
-                                          eff_rows, p, exact_win, st, union_option, q8);
+                                          p, exact_win, st, union_option, q8);
     else
       launch_prefill_tc_hd<KvFormat::binary16>(hd, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
-                                               first, n, eff_rows, p, exact_win, st, union_option, q8);
+                                               first, n, p, exact_win, st, union_option, q8);
     return;
   }
   // The decode / narrow kernel: its splits by the layer's keep alone, and FLYX_MAX_ROWS rows a launch where it splits
@@ -4988,7 +4977,7 @@ void indexed_attention(SparseIndex ix, float* proj, IndexCache cache, float* sco
                        const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate, int ld, float* out,
                        int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st, int tile, float* part,
                        int max_splits, bool prefill_tc, void* select_scratch, const QsaCache* qsa, int decode_tc_parts,
-                       int attend_tile, const Launch* L, bool stage_q8) {
+                       int attend_tile, const Launch* L, bool stage_q8, int position) {
   if (rows <= 0) return;
   qsa_write_index(ix, proj, cache, rows, p, tree, st, L);
   const int score_step = std::max(1, tile);
@@ -5012,9 +5001,9 @@ void indexed_attention(SparseIndex ix, float* proj, IndexCache cache, float* sco
       ew.round_fallback = rows > qsa->exact_window - ix.group + 1;
     }
     // K/V in host memory: the cache's slots and spill cells hold kQsaCacheTile rows' groups at a time.  The same
-    // kernels as on the device, the same rows to each launch's bits (they depend on a row's own positions alone).
-    for (int at = 0; at < n; at += kQsaCacheTile) {
-      const int m = std::min(kQsaCacheTile, n - at);
+    // kernels as on the device, cut at multiples of kQsaCacheTile positions as their blocks are: the same bits.
+    for (int at = 0, m; at < n; at += m) {
+      m = std::min(kQsaCacheTile - (position + first + at) % kQsaCacheTile, n - at);
       const int* rows_selected = selected + size_t(at) * ix.keep;
       qsa_prepare(*qsa, rows_selected, first + at, m, rows, kv, p, tree, st);
       qsa_selected_attention(ix, rows_selected, q, kv, nh, nkv, hd, gate, ld, out, first + at, m, p, tree, st, part,

@@ -274,9 +274,9 @@ void qsa_selected_attention(SparseIndex index, const int* selected, const float*
                             bool stage_q8 = false, int total_rows = 0);
 // total_rows: the rows of the pass that rows [first, first + n) belong to (eff_rows; 0: first + n), passed by callers
 // that attend a pass in tiles (a hosted QSA layer's kQsaCacheTile rows, qsa_stage's tiles, launches of attend_tile
-// rows).  With prefill_tc it fixes the rows the BlockUnion kernel takes: the pass's rows in chunks of 512 from its
-// first, but a last chunk of fewer than 128 rows, which the per-row kernels take, so that a row's bits do not depend on
-// the tiles.  stage_q8 with prefill_tc (a prompt pass of more than FLYX_MAX_ROWS rows): the rows also in 8 bits where
+// rows).  With prefill_tc the BlockUnion kernel takes the rows at positions 8 b .. 8 b + 7 together: tiles cut at
+// multiples of 8 positions give the whole pass's bits.
+// stage_q8 with prefill_tc (a prompt pass of more than FLYX_MAX_ROWS rows): the rows also in 8 bits where
 // split_out(*L, eff_rows, nh hd, true) puts them, k_stage_q8's bits (the BlockUnion kernel writes them in place of
 // `out`, which is then scratch; the others write `out` and stage it).
 // The binary16 parts the QSA decode / narrow tensor-core kernel takes q and p in for `decode_tc_parts` (as
@@ -286,13 +286,13 @@ int qsa_decode_tc_parts(int decode_tc_parts, int nh, int nkv, int hd);
 // Stages 1-3: scores and selects in mini-tiles of `tile` rows into `selected[attend_tile, keep]`, then attends each
 // `attend_tile` batch at once (defaulting `attend_tile` to `tile` when 0).  With `qsa` (a QSA layer's K/V in host
 // memory): `kv` is the cache's cells, each batch's rows prepared (qsa_prepare) and attended kQsaCacheTile at a time,
-// its groups found through qsa->map and qsa->spill.
+// its groups found through qsa->map and qsa->spill; `position` is then P->position, row 0's.
 void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* scores, int score_stride,
                        int* selected, const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate,
                        int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st,
                        int tile = kIndexTile, float* part = nullptr, int max_splits = 0, bool prefill_tc = false,
                        void* select_scratch = nullptr, const QsaCache* qsa = nullptr, int decode_tc_parts = 0,
-                       int attend_tile = 0, const Launch* L = nullptr, bool stage_q8 = false);
+                       int attend_tile = 0, const Launch* L = nullptr, bool stage_q8 = false, int position = 0);
 // Writes raw keys, materializes completed groups, and rotates queries for dense prefix rows (no tree).
 void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
 // Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.

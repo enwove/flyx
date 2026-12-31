@@ -2698,7 +2698,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                           a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + a.gate_off() : nullptr, rv.ld_proj,
                           rv.b.act + dense * q_row, R - dense, P, tree, st, tiling.score_tile, rv.b.part, max_splits,
                           prefill_tc, s->index_select_scratch, qsa, decode_tc, tiling.attend_tile, qsa_L,
-                          qsa_stage_q8);
+                          qsa_stage_q8, s->position + dense);
       }
     }
     if (capturing) {
@@ -4114,9 +4114,9 @@ bf16* wide16_of(const RowBufs& b) { return reinterpret_cast<bf16*>(b.hc_wide); }
 bool wide16(const Pass& ps) { return ps.res && ps.res->hc_wide16; }
 
 // Whether a pass keeps its hyper-connection streams in bf16 from its FLYX_HC_EXPAND on: a prefill pass of more
-// than FLYX_MAX_ROWS rows of its own (no round, no layer-major sub-pass, no round_rows bits) whose model and plan
-// read the streams only through the bf16 launchers (plan_takes_hc_wide16), under option hc_wide16.  Every row of such a
-// pass rounds the streams the same way, whatever drafter the session has.
+// than FLYX_MAX_ROWS rows, a layer-major pass's sub-passes among them (no round, no round_rows bits), whose model and
+// plan read the streams only through the bf16 launchers (plan_takes_hc_wide16), under option hc_wide16.  Every row of
+// such a pass rounds the streams the same way, whatever drafter the session has.
 // Never a model of static reads and writes (hc_static): hc_read and hc_write keep the streams in float32.
 bool hc_wide16_pass(const Pass& ps, int streams, int hidden) {
   return ps.res && !ps.round && ps.rows > FLYX_MAX_ROWS && !ps.v.L.round_rows && ps.s->m->opt.hc_wide16 &&

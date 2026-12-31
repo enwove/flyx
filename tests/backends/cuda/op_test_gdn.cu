@@ -674,6 +674,18 @@ void test_sparse_index_indirection() {
 
 static void test_qsa_prefill_tc_cols_bits();
 
+// A launch whose prompt passes take the per-row kernels at every shape (option qsa_union=off).
+static Launch per_row_launch() {
+  static const KernelOptions off = [] {
+    KernelOptions o = opts(TL);
+    o.qsa_union = kQsaUnionOff;
+    return o;
+  }();
+  Launch L = TL;
+  L.opt = &off;
+  return L;
+}
+
 // Wide prefill TC (k_score_groups_tc + k_qsa_attend_prefill_tc / _cols) against float64 ref, Contract K chunk
 // invariance, and Gate 4 decode row-count invariance (R=8 vs R=1 bit-identical).  Shapes: G = 1, 2, 4, 6, 8 (the column
 // split at HD 128 and 256, the split-tile kernel at HD 64), 12 and 40 (one and five blocks a KV head), with and without
@@ -685,6 +697,7 @@ void test_sparse_index_prefill_tc() {
   const double theta = 10000000.0;
   auto* ones = up(Vec(D, 1));
   SparseIndex ix{D, Q, G, keep, rot, theta, MRoPE{{sec[0], sec[1], sec[2]}, 1, nullptr}, ones, ones, 1e-6f, 0.f};
+  const Launch per_row = per_row_launch();
   using kv_storage::KvFormat;
   struct Shape {
     int nh, nkv, hd;
@@ -735,7 +748,8 @@ void test_sparse_index_prefill_tc() {
     int* selected = dev<int>(size_t(kIndexTile) * keep);
     float* part = dev<float>(size_t(kIndexTile) * s.nh * kQsaDecodeSplits * (s.hd + 2));
     indexed_attention(ix, up(packed), cache, scores, max_groups, selected, up(q), tkv.ref, s.nh, s.nkv, s.hd, up_gate(),
-                      ld, out_tc, R, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true);
+                      ld, out_tc, R, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr,
+                      nullptr, 0, 0, &per_row);
     const Vec got_tc = down(out_tc, size_t(R) * s.nh * s.hd);
 
     // Contract K: split R=48 into 16 + 32 on a fresh cache -> bit-identical output.
@@ -745,11 +759,12 @@ void test_sparse_index_prefill_tc() {
     float* d_packed2 = up(packed);
     float *dq2 = up(q), *dg2 = up_gate();
     indexed_attention(ix, d_packed2, cache_split, scores, max_groups, selected, dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2,
-                      ld, out_split, 16, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true);
+                      ld, out_split, 16, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr,
+                      nullptr, 0, 0, &per_row);
     indexed_attention(ix, d_packed2 + size_t(16) * (Q + 1) * D, cache_split, scores, max_groups, selected,
                       dq2 + size_t(16) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, gate_rows(dg2, 16), ld,
                       out_split + size_t(16) * s.nh * s.hd, R - 16, params(base + 16), nullptr, 0, kIndexTile, part,
-                      kQsaDecodeSplits, true);
+                      kQsaDecodeSplits, true, nullptr, nullptr, 0, 0, &per_row);
     const std::string tag = std::to_string(s.nh) + "/" + std::to_string(s.nkv) + " hd=" + std::to_string(s.hd) + " " +
                             kv_fmt_tag(s.fmt) + (s.gated ? "" : " no gate") +
                             (s.ld_pad ? " ld=" + std::to_string(ld) : "");
@@ -880,15 +895,15 @@ void test_sparse_index_prefill_tc() {
       if (p) cudaFree(p);
   }
 
-  // A pass's rows in one launch against launches of 512 rows and of 264 (the union kernel's blocks of 8 from the pass's
-  // first row, its last chunk of 512 on the per-row kernels where it is short), and against the pass as a hosted QSA
-  // layer attends it (its K/V in a QSA cache's cells, qsa_cells: kQsaCacheTile rows a launch, the pass's rows in
-  // total_rows): bit for bit, where the last chunk is short (1100 rows: 76) and where it is not (1300: 276), in each
-  // form of the union kernel (e4m3 from sm_90, binary16 on every GPU).
-  for (const int RW : {1100, 1300})
+  // A pass's rows in one launch against launches of 512 rows and of 264 (whole blocks of the union kernel: 8 rows from
+  // a multiple of 8 positions), against the pass as a hosted QSA layer attends it (its K/V in a QSA cache's cells,
+  // qsa_cells: kQsaCacheTile rows a launch, the pass's rows in total_rows), and against passes that start and end
+  // elsewhere (Contract K): bit for bit, in each form of the union kernel (e4m3 from sm_90, binary16 on every GPU).
+  for (const int RW : {100, 1100})
     for (const int form : {kQsaUnionE4m3, kQsaUnionF16}) {
       if (form == kQsaUnionE4m3 ? !sm90_or_newer() : !kEveryKernel) continue;
       constexpr int nh = 16, nkv = 2, hd = 256, keep_u = 64;
+      constexpr int base = 512;
       seed("qsa prefill union launches", nh, nkv, hd, RW, form);
       const int positions = base + RW, max_groups = positions / G + 2, ld = nh * hd;
       const SparseIndex ixu{D, Q, G, keep_u, rot, theta, MRoPE{{sec[0], sec[1], sec[2]}, 1, nullptr}, ones, ones,
@@ -941,6 +956,22 @@ void test_sparse_index_prefill_tc() {
       if (!cells.slotted || !cells.spilled) {
         std::printf("  FAIL %s hosted: no group in slots or in spill\n", tag.c_str());
         ++g_fail;
+      }
+      // Rows [from, to) as a pass of their own: the long pass's bits in every block of 8 positions they fill.
+      const int passes[][2] = {{0, 64}, {8, 75}, {35, 91}, {40, RW}, {RW - 20, RW}};
+      for (const auto& [from, to] : passes) {
+        const size_t row = size_t(nh) * hd, whole_from = size_t(from + 7) / 8 * 8;
+        const size_t whole_to = to == RW ? size_t(RW) : size_t(to) / 8 * 8;
+        DevParams* pp = params(base + from);
+        CK(cudaMemset(out_h, 0xff, size_t(RW) * row * sizeof(float)));
+        qsa_selected_attention(ixu, dsel + size_t(from) * keep_u, dq + size_t(from) * row, tkv.ref, nh, nkv, hd,
+                               dg + size_t(from) * ld, ld, out_h + size_t(from) * row, 0, to - from, pp, nullptr, 0,
+                               part, kQsaDecodeSplits, true, nullptr, {}, {}, 0, &RL);
+        const Vec own = down(out_h, size_t(RW) * row);
+        expect(tag + ": rows " + std::to_string(from) + ".." + std::to_string(to) + " as their own pass",
+               Vec(own.begin() + ptrdiff_t(whole_from * row), own.begin() + ptrdiff_t(whole_to * row)),
+               Vec(got[0].begin() + ptrdiff_t(whole_from * row), got[0].begin() + ptrdiff_t(whole_to * row)), 0);
+        CK(cudaFree(pp));
       }
       for (void* p : {(void*)scores, (void*)selected, (void*)part, (void*)dq, (void*)dg, (void*)pb, (void*)dsel,
                       (void*)out_h})
@@ -1140,6 +1171,7 @@ static void expect_bits(const std::string& what, const float* got, const float* 
 // Contract K slices/splits, QSA cache cells (slots, spill, ring), and float64 reference (3e-3).
 static void test_qsa_prefill_tc_cols_bits() {
   std::printf("QSA prefill TC cols direct FP8 & scale-ring bitwise checks\n");
+  const Launch per_row = per_row_launch();
   constexpr int D = 128, Q = 4, nkv = 2;
   float* ones = up(Vec(D, 1));
   auto make_ix = [&](int group, int keep) {
@@ -1204,7 +1236,7 @@ static void test_qsa_prefill_tc_cols_bits() {
       CK(cudaMemset(out_tc, 0xff, n * sizeof(float)));
       CK(cudaMemset(out_ref, 0xff, n * sizeof(float)));
       qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_tc, 0, c.R, p, nullptr, 0, nullptr, 1,
-                             true);
+                             true, nullptr, {}, {}, 0, &per_row);
       // Untouched 1-part single-split decode TC kernel shares the exact 16-key tile arithmetic.
       qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_ref, 0, c.R, p, nullptr, 0, nullptr, 1,
                              false, nullptr, {}, {}, 1);
@@ -1280,7 +1312,8 @@ static void test_qsa_prefill_tc_cols_bits() {
 
     CK(cudaMemset(out_full, 0xff, n * sizeof(float)));
     CK(cudaMemset(out_ref, 0xff, n * sizeof(float)));
-    qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_full, 0, R, p, nullptr, 0, nullptr, 1, true);
+    qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_full, 0, R, p, nullptr, 0, nullptr, 1, true,
+                           nullptr, {}, {}, 0, &per_row);
     qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_ref, 0, R, p, nullptr, 0, nullptr, 1, false,
                            nullptr, {}, {}, 1);
     if (kEveryKernel) expect_bits("prefill TC cols keep=512 == 1-part ref (" + tag + ")", out_full, out_ref, n);
@@ -1289,21 +1322,21 @@ static void test_qsa_prefill_tc_cols_bits() {
     for (int r : {0, 1, 2, 3, 15, 16, 33, R - 1}) {
       CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
       qsa_selected_attention(ix, dsel + size_t(r) * keep, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, r, 1, p, nullptr,
-                             0, nullptr, 1, true);
+                             0, nullptr, 1, true, nullptr, {}, {}, 0, &per_row);
       slice_bad += differing_bits(out_other + size_t(r) * row, out_full + size_t(r) * row, row);
     }
     const int slices[][2] = {{0, 17}, {3, 19}, {17, 29}, {46, 21}};
     for (const auto& sl : slices) {
       CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
       qsa_selected_attention(ix, dsel + size_t(sl[0]) * keep, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, sl[0], sl[1],
-                             p, nullptr, 0, nullptr, 1, true);
+                             p, nullptr, 0, nullptr, 1, true, nullptr, {}, {}, 0, &per_row);
       slice_bad += differing_bits(out_other + size_t(sl[0]) * row, out_full + size_t(sl[0]) * row, size_t(sl[1]) * row);
     }
     CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
     qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, 0, 32, p, nullptr, 0, nullptr, 1,
-                           true);
+                           true, nullptr, {}, {}, 0, &per_row);
     qsa_selected_attention(ix, dsel + size_t(32) * keep, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, 32, R - 32, p,
-                           nullptr, 0, nullptr, 1, true);
+                           nullptr, 0, nullptr, 1, true, nullptr, {}, {}, 0, &per_row);
     slice_bad += differing_bits(out_other, out_full, n);
     std::printf("  %-4s %-64s %zu differ\n", slice_bad ? "FAIL" : "ok",
                 ("prefill TC cols slices/splits 1..67 (" + tag + ")").c_str(), slice_bad);
@@ -1312,7 +1345,7 @@ static void test_qsa_prefill_tc_cols_bits() {
     QsaCells cells = qsa_cells(tkv, nkv, hd, group, (keep + 1) * group, 2 * group, base, R, sel);
     CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
     qsa_selected_attention(ix, dsel, dq, cells.kv, nh, nkv, hd, dg, ld, out_other, 0, R, p, nullptr, 0, nullptr, 1,
-                           true, cells.map, cells.far);
+                           true, cells.map, cells.far, {}, 0, &per_row);
     expect_bits("prefill TC cols cache cells (" + tag + ": " + std::to_string(cells.slotted) + " slots " +
                     std::to_string(cells.spilled) + " spill " + std::to_string(cells.ringed) + " ring)",
                 out_other, out_full, n);
