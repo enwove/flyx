@@ -14,29 +14,11 @@
 // row buffers (rel_draft, dspark_draft_group), and its context runs on every row (dspark_context_rows), so its
 // weights too are read once for the sequences; what reads or writes a sequence's own position, hidden ring and caches
 // is a launch for the group's sequences, each from and into its own.
-#include "backends/cuda/regions/layers.h"
+#include "backends/cuda/regions/layer_parts.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
 namespace flyx::cuda {
 namespace {
-
-// A sequence's ShortConv state as its round's kernels take it (rel_attn_layer): plain decoding writes the next
-// window in the pass, a round with drafts leaves its rows in the replay its commit folds.
-struct RoundConv {
-  float* win;
-  size_t w_stride;
-  int next_sel, skip;
-  float* replay;
-  size_t r_stride;
-  int channels;
-};
-
-RoundConv round_conv(const Pass& q, int sconv) {
-  const ShortConvBuf& sc = q.s->sconv[size_t(sconv)];
-  const bool direct = q.p->width == 0;
-  return {sc.win, sc.w_stride, direct ? kSlotNext : -1, direct ? kSkipIfStopped : kSkipNever, sc.replay, sc.r_stride,
-          sc.channels};
-}
 
 // A round's table for ShortConv state `sconv` (a block's visit), an entry a row.
 const RelSeq* table_of(const RelSeq* tables, int sconv) {
@@ -54,9 +36,9 @@ void seq_tables(BatchRounds& B, BatchPass* bp) {
   // shortconv_res_mix_norm_seqs, rel_attn_prep_seqs, whose launches take the strides and channels from the first
   // sequence).  The launches' other refusals are of the model's blocks, the same for any sequences.
   for (size_t state = 0; state < m->states.sconv.size(); ++state) {
-    const RoundConv c0 = round_conv(bp->seq[0], int(state));
+    const ConvState c0 = conv_state(bp->seq[0], int(state));
     for (const Pass& q : bp->seq) {
-      const RoundConv c = round_conv(q, int(state));
+      const ConvState c = conv_state(q, int(state));
       if (!q.s->P || !c.win)
         throw std::logic_error("seq_tables: a sequence without its parameters or a ShortConv window");
       if (c.w_stride != c0.w_stride || c.r_stride != c0.r_stride || c.channels != c0.channels)
@@ -77,7 +59,7 @@ void seq_tables(BatchRounds& B, BatchPass* bp) {
     RelSeq* t = host + state * stride;
     for (size_t i = 0; i < bp->seq.size(); ++i) {
       const Pass& q = bp->seq[i];
-      const RoundConv c = round_conv(q, int(state));
+      const ConvState c = conv_state(q, int(state));
       const RelSeq e{KvRef{}, q.s->P, c.win, c.replay, bp->first[i], q.rows, c.next_sel, c.skip};
       for (int r = 0; r < q.rows; ++r) t[bp->first[i] + r] = e;
     }
@@ -110,7 +92,7 @@ void shortconv_seqs(const Pass& ps, int sconv, const float* x, int ldx, const fl
                     bool one_launch) {
   const BatchPass& bp = *ps.batch;
   if (one_launch) {
-    const RoundConv c = round_conv(bp.seq[0], sconv);  // every sequence's strides and channels (seq_tables)
+    const ConvState c = conv_state(bp.seq[0], sconv);  // every sequence's strides and channels (seq_tables)
     shortconv_pass_seqs(table_of(bp.seqs, sconv), table_of(bp.seqs_dev, sconv), ps.rows, x, ldx, w, dyn,
                         c.w_stride, kSlotCur, c.r_stride, kSlotCur, ch_off, c.channels, C, conv, n_heads, out, ldo,
                         ps.v.L.st, accumulate, res_src);
@@ -120,7 +102,7 @@ void shortconv_seqs(const Pass& ps, int sconv, const float* x, int ldx, const fl
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& q = bp.seq[i];
     const size_t first = size_t(bp.first[i]);
-    const RoundConv c = round_conv(q, sconv);
+    const ConvState c = conv_state(q, sconv);
     shortconv_pass(x + first * size_t(ldx), ldx, w, dyn ? dyn + first * size_t(n_heads) * size_t(conv) : nullptr,
                    c.win, c.w_stride, kSlotCur, c.next_sel, c.skip, c.replay, c.r_stride, kSlotCur, ch_off, c.channels,
                    C, conv, n_heads, q.s->P, q.rows, out + first * size_t(ldo), ldo, ps.v.L.st, accumulate,
@@ -150,7 +132,7 @@ bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, co
   const RelSeq* dev = table_of(bp.seqs_dev, a.sconv);
   bool prepped = false, attended = false;
   if (seqs) {  // one launch for every sequence's rows, where one launch takes their caches together
-    const RoundConv c = round_conv(bp.seq[0], a.sconv);  // every sequence's strides and channels (seq_tables)
+    const ConvState c = conv_state(bp.seq[0], a.sconv);  // every sequence's strides and channels (seq_tables)
     const KvShortConv kv_sc{a.k_conv, a.v_conv, k_dyn, v_dyn, nullptr, c.w_stride, kSlotCur, -1, kSkipNever, nullptr,
                             c.r_stride, kSlotCur, c.channels, a.conv};
     prepped = rel_attn_prep_seqs(seqs, dev, ps.rows, rv.b.proj, rv.ld_proj, rv.b.kv_conv, kv_dim, v_rows, kv_dim,
@@ -163,16 +145,12 @@ bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, co
     for (size_t i = 0; i < bp.seq.size(); ++i) {
       const Pass& q = bp.seq[i];
       const size_t first = size_t(bp.first[i]);
-      const RoundConv c = round_conv(q, a.sconv);
+      const ConvState c = conv_state(q, a.sconv);
       const KvShortConv kv_sc{a.k_conv, a.v_conv, k_dyn ? k_dyn + first * taps : nullptr,
                               v_dyn ? v_dyn + first * taps : nullptr, c.win, c.w_stride, kSlotCur, c.next_sel, c.skip,
                               c.replay, c.r_stride, kSlotCur, c.channels, a.conv};
-      const float* proj = rv.b.proj + first * size_t(rv.ld_proj);  // q | gate | rel
-      rel_attn_prep(proj, rv.ld_proj, rv.b.kv_conv + first * kv_dim, kv_dim, v_rows + first * kv_dim, kv_dim,
-                    proj + 2 * q_dim, rv.ld_proj, a.q_clip_w, a.rel_clip_w, a.qk_clip, a.rel_clip, a.eps,
-                    a.log_scale_floor, a.log_scale_alpha, nh, nkv, hd, dr, q.rows, q.s->P, kPosPosition, a.window > 0,
-                    rv.b.qbuf + first * q_dim, rv.b.rel_q + first * size_t(nh) * dr, q.s->kv[size_t(a.kv)].ref(),
-                    rv.L.st, 0, 0, kv_conv ? &kv_sc : nullptr);
+      RelRows{rv, a, ps.rows, q.s->P, bp.first[i], q.rows}.prep(q.s->kv[size_t(a.kv)].ref(),
+                                                                kv_conv ? &kv_sc : nullptr);
     }
   }
   // The out projection's input rows from the attention's last kernel (8 bits, or the three bf16 parts) where one
@@ -186,11 +164,7 @@ bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, co
   bp.own_launch();
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& q = bp.seq[i];
-    const size_t first = size_t(bp.first[i]);
-    const float* proj = rv.b.proj + first * size_t(rv.ld_proj);
-    rel_attention(rv.b.qbuf + first * q_dim, rv.b.rel_q + first * size_t(nh) * dr, q.s->kv[size_t(a.kv)].ref(),
-                  a.rel_bias, rv.b.sink + first * nh, nh, proj + q_dim, rv.ld_proj, nh, nkv, hd, dr, a.rel_extent,
-                  a.window, q.rows, q.s->P, rv.b.act + first * q_dim, q_dim, rv.b.part, kRoundSplits, rv.L);
+    RelRows{rv, a, ps.rows, q.s->P, bp.first[i], q.rows}.attend(q.s->kv[size_t(a.kv)].ref(), true, kRoundSplits);
   }
   return false;
 }

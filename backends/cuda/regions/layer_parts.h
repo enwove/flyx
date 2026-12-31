@@ -171,6 +171,17 @@ void apply_loop_ctrl(const float* cur, const float* msg, int rows, int H, int ra
 void apply_loop_ctrl_norm(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
                           const Norm& n, float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* y, int ldy,
                           const Launch& L, bf16* abuf = nullptr);
+// A sequence's ShortConv state as a pass's kernels take it: a prompt pass writes the window it reads, plain decoding
+// the next window, a round with drafts leaves its rows in the replay, which its commit folds.
+struct ConvState {
+  float* win;
+  size_t w_stride;
+  int next_sel, skip;
+  float* replay;
+  size_t r_stride;
+  int channels;
+};
+ConvState conv_state(const Pass& ps, int sconv);
 SublayerPostConv make_sublayer_post_conv(const Pass& ps, const PendingPostConv& pend);
 // The ShortConv of the pass's rows x (ldx apart; C channels from ch_off of ShortConv state `sconv`; dyn: a global
 // layer's taps, n_heads x conv a row) into out, through the sequence's window and replay: a prompt pass writes the
@@ -181,6 +192,28 @@ SublayerPostConv make_sublayer_post_conv(const Pass& ps, const PendingPostConv& 
 void shortconv_rows(const Pass& ps, int sconv, const float* x, int ldx, const float* w, const float* dyn, int n_heads,
                     int ch_off, int C, int conv, float* out, int ldo, bool accumulate, const float* res_src, bool fast,
                     bool one_launch);
+// The residual's rows [rows][hidden] where the pass has them now (ResState::x_cur, else x).
+float* residual_rows(const Pass& ps);
+// The attention residuals' mix of x with the bank's states (ResState::res_n of them, a paged pass's at their own
+// addresses) by each of n queries, into out [n][rows][hidden], on st.
+void residual_mix(const Pass& ps, const float* x, const float* queries, int n, float* out, cudaStream_t st);
+// A sublayer's end: its output `out` through its ShortConv into dst, added to the residual x, or (res_push) in its
+// place once x is one of the bank's states; dst is the residual's rows from then on.
+void end_sublayer(const Pass& ps, const PendingPostConv& out, float* x, float* dst, bool fast, bool one_launch);
+// The rows [first, first + rows) of the pass's `total`, one sequence's, through a relative attention block's two
+// kernels: q | gate | rel in proj, K's then V's rows in kv_conv, qbuf, rel_q and sink between them; at the position P
+// holds + pos_add.
+struct RelRows {
+  const RowView& rv;
+  const RelAttnBlock& a;
+  int total;
+  const DevParams* P;
+  int first, rows;
+  int pos_add = 0;
+  void prep(KvRef kv, const KvShortConv* conv, int strata_base = 0, bool warp_heads = false) const;
+  // The gated outputs in act (to_act), or staged for the out projection (rel_attention's null out, its q8).
+  void attend(const KvRef& kv, bool to_act, int splits, const RelWindow& win = {}, bool q8 = false) const;
+};
 // The fused sublayer boundary of a round's rows (shortconv_res_mix_norm: the pending ShortConv `sc` of state `sconv`,
 // the residual's step from x_src to x_dst, the bank's push, the mix by `queries` and the norm).  A round of several
 // sequences: each one's rows through its own window and replay (sublayer_seqs, regions/batch_rel.cpp).

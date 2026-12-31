@@ -627,7 +627,7 @@ void MoeRun::enter() {
   if (can_fuse_sub) {
     const PendingPostConv pend = ps.res->pending;
     const SublayerPostConv spc = make_sublayer_post_conv(ps, pend);
-    float* x_src = ps.res->x_cur ? ps.res->x_cur : rv.b.x;
+    float* x_src = residual_rows(ps);
     float* x_dst = (x_src == rv.b.x) ? rv.b.post_out : rv.b.x;
     SublayerNorm nmode = SublayerNorm::None;
     if (f.loop_rank == 0) nmode = (round_q8 && H % 32 == 0) ? SublayerNorm::MoeQ8 : SublayerNorm::F32;
@@ -641,16 +641,9 @@ void MoeRun::enter() {
     cur = rv.b.attn_in;
   } else {
     if (has_pending) flush_pending_post_conv(ps, false);
-    const float* cur_x = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
-    cur = cur_x;
+    cur = residual_rows(ps);
     if (f.res_query) {
-      if (ps.res && ps.res->paged_rows) {
-        attn_res_mix_ptrs(ps.res->paged_rows->res_ptrs, ps.res->res_n, cur_x, f.res_query, 1, R, H, rv.b.attn_in, st,
-                          !ps.round && opts(L).attn_res_lean);
-      } else {
-        attn_res_mix(rv.b.res_bank, ps.res->res_n, cur_x, f.res_query, 1, R, H, rv.b.attn_in, st,
-                     !ps.round && opts(L).attn_res_lean);
-      }
+      residual_mix(ps, cur, f.res_query, 1, rv.b.attn_in, st);
       cur = rv.b.attn_in;
     }
   }
@@ -729,7 +722,7 @@ void MoeRun::enter() {
       rmsnorm(cur, H, f.norm.w, f.norm.offset, f.norm.eps, rv.b.h, H, R, H, st);
   }
   staged_ok = fused && f.body_only && cur == rv.b.x && !norm_done;
-  residual = ps.res && ps.res->x_cur ? ps.res->x_cur : rv.b.x;
+  residual = residual_rows(ps);
   // (Gemma 4's experts beside an MLP: their sum into h, free past their gate|up GEMMs, for the norm after them; latent
   // experts': into latent_out, Hx wide, for latent_norm)
   down_out = latent      ? rv.b.latent_out
@@ -1666,14 +1659,13 @@ void MoeRun::leave() {
     return;
   }
   if (f.post_conv) {
+    const PendingPostConv out{rv.b.post_raw, f.post_conv, f.sconv, f.sconv_offset, f.conv, false};
     if (fused_boundary && ps.round && ps.res && post_conv_pends(rv.b, H)) {
-      ps.res->pending = PendingPostConv{rv.b.post_raw, f.post_conv, f.sconv, f.sconv_offset, f.conv, false};
+      ps.res->pending = out;
       return;
     }
-    float* x_cur = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
-    const bool fast_sc = !ps.round && fused && opts(L).prefill_proj_fuse;
-    shortconv_rows(ps, f.sconv, rv.b.post_raw, H, f.post_conv, nullptr, 0, f.sconv_offset, H, f.conv, x_cur, H, true,
-                   nullptr, fast_sc, false);
+    float* const x = residual_rows(ps);
+    end_sublayer(ps, out, x, x, !ps.round && fused && opts(L).prefill_proj_fuse, false);
   } else if (mlp_y) {
     // Gemma 4's: the experts' output (in h: down_out) normed and added to the MLP's, the sum normed and added to x,
     // x then times the layer's scalar

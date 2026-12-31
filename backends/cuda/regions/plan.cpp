@@ -4,7 +4,7 @@
 // lower() resolves a program into a plan, forward() executes its nodes on a sequence (a prefill pass or a round).
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/attn_res_paged.h"
-#include "backends/cuda/regions/layers.h"
+#include "backends/cuda/regions/layer_parts.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/regions/paged_row_banks.h"
 #include "backends/cuda/regions/step_spans.h"
@@ -2103,19 +2103,12 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       break;
     }
     case FLYX_NODE_RES_MIX: {
-      const int H = s->m->hidden;
-      if (ps.res && ps.res->paged_rows) {
-        float* cur_x = ps.res->x_cur ? ps.res->x_cur : rv.b.x;
-        attn_res_mix_ptrs(ps.res->paged_rows->res_ptrs, ps.res->res_n, cur_x, s->m->vec_weights.at(n.arg0), 1,
-                          ps.rows, H, rv.b.h, st);
-        CK(cudaMemcpyAsync(cur_x, rv.b.h, size_t(ps.rows) * size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-        break;
-      }
-      if (!ps.round) {
+      if (!ps.round && !(ps.res && ps.res->paged_rows))
         throw std::logic_error("cuda: prefill RES_MIX requires paged row_result state (no carried-row slab fallback)");
-      }
-      attn_res_mix(rv.b.res_bank, ps.res->res_n, rv.b.x, s->m->vec_weights.at(n.arg0), 1, ps.rows, H, rv.b.h, st);
-      CK(cudaMemcpyAsync(rv.b.x, rv.b.h, size_t(ps.rows) * size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+      float* const x = residual_rows(ps);
+      residual_mix(ps, x, s->m->vec_weights.at(n.arg0), 1, rv.b.h, st);
+      CK(cudaMemcpyAsync(x, rv.b.h, size_t(ps.rows) * size_t(s->m->hidden) * sizeof(float), cudaMemcpyDeviceToDevice,
+                         st));
       break;
     }
     default: throw std::runtime_error("cuda: unknown node kind " + std::to_string(n.kind));
