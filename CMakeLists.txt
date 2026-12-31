@@ -195,6 +195,7 @@ add_library(flyx_core STATIC
   core/modelfile/flyx_format.cpp
   core/modelfile/flyx_pack.cpp
   core/modelfile/gguf_format.cpp
+  core/modelfile/gguf_tokenizer.cpp
   core/modelfile/drafter_dir.cpp
   core/modelfile/peft_dir.cpp
   core/tokenizer/added_tokens.cpp

@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The hashes of the tokenizer's tables (flat_table.h).
+// The hashes of a vocabulary's tables (flat_table.h).
 #pragma once
 
 #include <cstddef>

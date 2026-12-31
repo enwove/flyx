@@ -6,7 +6,8 @@
 
 | Component | Owns | Does Not Own |
 |---|---|---|
-| `core/modelfile/gguf_format.cpp` | GGUF container: header, metadata, tokenizer tables, tensor offsets and validation | Model architecture semantics; tensor rewriting |
+| `core/modelfile/gguf_format.cpp` | GGUF container: header, metadata, tensor offsets and validation | Model architecture semantics; tensor rewriting |
+| `core/modelfile/gguf_tokenizer.cpp` | The tokenizer keys made the tables, stop tokens and chat template a `.flyx` file has | Encoding text (`core/tokenizer/`) |
 | `models/gguf.h`, `models/<arch>/` | `llama.cpp` metadata keys, tensor names, and architecture layout flags; an architecture's own drafter GGUF (Gemma 4's assistant, `general.architecture=gemma4-assistant`: `models/gemma4/assistant.cpp`) | Data movement or dequantization |
 | `models/drafters/` | A drafter GGUF's keys and tensor names (`general.architecture=dflash`), mapped from the names the engine gives the same drafter as published (`directory.h`) | A target architecture's keys or layout |
 | `ops/dtype/ggml.h` | Exact float64 definition of element `i` in every supported GGML block type | GPU kernel layout |
@@ -15,7 +16,7 @@
 
 ---
 
-## Container Reader (`core/modelfile/gguf_format.cpp`)
+## Container Reader (`core/modelfile/gguf_format.cpp`, `gguf_tokenizer.cpp`)
 
 Produces the same internal representation exposed for `.flyx` files:
 - `header["arch"]`: `general.architecture`.

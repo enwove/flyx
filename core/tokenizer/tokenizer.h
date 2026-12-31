@@ -27,10 +27,10 @@
 #include <vector>
 
 #include "core/tokenizer/added_tokens.h"
-#include "core/tokenizer/flat_table.h"
+#include "core/flat_table.h"
 #include "core/tokenizer/piece_cache.h"
 #include "core/tokenizer/pretokenize.h"
-#include "core/tokenizer/text_hash.h"
+#include "core/text_hash.h"
 
 namespace flyx {
 

@@ -5,10 +5,10 @@
 // backend_abi.h names them.  Which tensor is which weight of an architecture,
 // and how that architecture's GGUF lays them out, is for models/<arch>;
 // nothing here knows a model.
+#include "core/modelfile/gguf_tokenizer.h"
 #include "core/modelfile/readers.h"
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <climits>
 #include <cmath>
@@ -22,14 +22,11 @@
 
 #include "core/ascii.h"
 #include "core/os/path.h"
-#include "core/prefetch.h"
 
 namespace flyx::modelfile {
 namespace {
 
 using json = nlohmann::json;
-
-[[noreturn]] void invalid(const std::string& message) { throw std::runtime_error(message); }
 
 // The header, read front to back with every length checked against the file.
 class Cursor {
@@ -185,14 +182,6 @@ class Cursor {
   size_t size_, position_ = 0;
 };
 
-int64_t integer(const json& v, const std::string& name, int64_t minimum, int64_t maximum) {
-  if (!v.is_number_integer() || (v.is_number_unsigned() && v.get<uint64_t>() > uint64_t(maximum)))
-    invalid("GGUF " + name + ": expected an integer in range");
-  const int64_t n = v.get<int64_t>();
-  if (n < minimum || n > maximum) invalid("GGUF " + name + ": integer out of range");
-  return n;
-}
-
 // GGML's tensor type numbers -> ours; -1 for the ones no backend reads.
 int dtype_of(uint32_t ggml_type) {
   switch (ggml_type) {
@@ -227,385 +216,6 @@ int dtype_of(uint32_t ggml_type) {
   }
 }
 
-void add_blob(ModelFile::Contents* out, const std::string& name, const std::string& bytes) {
-  auto& buffer = out->owned[name];
-  buffer.assign(bytes.begin(), bytes.end());
-  out->blobs[name] = std::string_view(reinterpret_cast<const char*>(buffer.data()), buffer.size());
-}
-
-// Zero-copy views of the large GGUF tokenizer arrays parsed directly out of the mapped file
-// without building hundreds of thousands of transient nlohmann::json nodes.
-struct RawTokenizer {
-  bool seen_tokens = false, seen_types = false, seen_merges = false, seen_scores = false;
-  bool has_tokens = false, has_types = false, has_merges = false;
-  std::vector<std::string_view> tokens;
-  std::vector<int32_t> types;
-  std::vector<std::string_view> merges;
-};
-
-constexpr std::array<int16_t, 324> make_gpt2_byte_table() {
-  std::array<int16_t, 324> table{};
-  for (auto& v : table) v = -1;
-  int extra = 256;
-  for (int b = 0; b < 256; ++b) {
-    const bool printable = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174;
-    table[size_t(printable ? b : extra++)] = int16_t(b);
-  }
-  return table;
-}
-
-constexpr std::array<int16_t, 324> kGpt2ByteTable = make_gpt2_byte_table();
-
-// Decodes a vocabulary entry of a byte-level BPE directly into `dst`: GGUF stores it in
-// GPT-2's printable alphabet, one Unicode scalar (code points 33..323, 1 or 2 UTF-8 bytes) per byte.
-// Writes at most `encoded.size()` bytes and returns the advanced output pointer.
-uint8_t* decode_gpt2_token_bytes(std::string_view encoded, uint8_t* dst) {
-  const auto* p = reinterpret_cast<const uint8_t*>(encoded.data());
-  const size_t n = encoded.size();
-  for (size_t i = 0; i < n;) {
-    const uint8_t c0 = p[i];
-    if (c0 < 0x80) {
-      if (c0 < 33 || c0 > 126) invalid("GGUF token is outside the GPT-2 byte alphabet");
-      *dst++ = c0;
-      ++i;
-    } else if (c0 >= 0xC2 && c0 <= 0xC5 && i + 1 < n) {
-      const uint8_t c1 = p[i + 1];
-      if ((c1 & 0xC0) != 0x80) invalid("GGUF token is outside the GPT-2 byte alphabet");
-      const int cp = ((c0 & 0x1F) << 6) | (c1 & 0x3F);
-      if (cp >= int(kGpt2ByteTable.size()) || kGpt2ByteTable[size_t(cp)] < 0)
-        invalid("GGUF token is outside the GPT-2 byte alphabet");
-      *dst++ = static_cast<uint8_t>(kGpt2ByteTable[size_t(cp)]);
-      i += 2;
-    } else {
-      invalid("GGUF token is outside the GPT-2 byte alphabet");
-    }
-  }
-  return dst;
-}
-
-void write_u32(uint8_t* dst, uint32_t v) { std::memcpy(dst, &v, 4); }
-
-// The byte a SentencePiece byte token names ("<0x0A>": 10): "<0x", two hexadecimal digits, ">"; -1 for any other text.
-int byte_token_value(std::string_view s) {
-  auto digit = [](char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-  };
-  if (s.size() != 6 || s.substr(0, 3) != "<0x" || s[5] != '>') return -1;
-  const int hi = digit(s[3]), lo = digit(s[4]);
-  return hi < 0 || lo < 0 ? -1 : hi * 16 + lo;
-}
-
-// A gpt2 file's pre-tokenizer.  Two models can share a split, and a converter names it by either:
-//   pixtral  Mistral's Tekken (Nemotron-3-Nano's files); llama.cpp reads both names as one.
-//   llama4   o200k's letter runs, inkling2 here.  Muse Glimmer has Llama 4's vocabulary, merges and split (both
-//            tokenizer.json files: the same expression, no normalizer, ignore_merges), and its GGUFs carry either name.
-std::string pre_tokenizer(const json& meta) {
-  const std::string pre = meta.value("tokenizer.ggml.pre", "");
-  return pre == "pixtral" ? "tekken" : pre == "llama4" ? "inkling2" : pre;
-}
-
-// The tokenizer tables core/tokenizer reads (the layout python/convert
-// writes), the stop tokens and the chat template, from GGUF's tokenizer keys.
-// GGUF's tokenizer models read here: gpt2 (byte-level BPE, its tokens in GPT-2's byte alphabet) and gemma4
-// (SentencePiece's BPE: tokens as text with spaces written U+2581, the bytes as tokens <0x00>..<0xFF>; llama.cpp's
-// converter for Gemma 4 writes it, with add_bos_token.  A raw prompt takes transformers' tokens all the same, which
-// begin with no <bos> (the chat template writes it): the model's .flyx and GGUF files give it the same tokens).
-// A gpt2 file's add_bos_token is its tokenizer's post-processor (Muse Glimmer's TemplateProcessing puts
-// <|begin_of_text|> before every text, Cascade-3's <s>): a raw prompt begins with the bos token, the .flyx file's
-// prefix_ids.
-// A gpt2 vocabulary split as tekken-num3 (Mistral's Tekken) has no transformers tokenizer to match: its raw prompt
-// begins with <s>, as mistral_common's and llama.cpp's do (add_bos_token, on unless the file turns it off); a chat
-// template writes its own <s>, so a chat prompt has one.
-void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* out) {
-  const std::string model = meta.value("tokenizer.ggml.model", "");
-  const bool metaspace = model == "gemma4";
-  if (model != "gpt2" && !metaspace) invalid("unsupported GGUF tokenizer model (need gpt2 or gemma4 BPE)");
-  const std::string pre = metaspace ? "gemma4" : pre_tokenizer(meta);
-  const bool is_tekken_num3 = pre == "tekken-num3";
-  for (const char* key :
-       {"tokenizer.ggml.add_eos_token", "tokenizer.ggml.add_prefix_space", "tokenizer.ggml.clean_spaces"})
-    if (meta.value(key, false)) invalid(std::string("unsupported GGUF tokenizer option ") + key);
-  const bool bos_prefix = !metaspace && meta.value("tokenizer.ggml.add_bos_token", is_tekken_num3);
-  if (!raw.seen_tokens || !raw.seen_types || !raw.seen_merges)
-    invalid("GGUF tokenizer without tokens, token types or merges");
-  if (!raw.has_tokens || raw.tokens.empty() || !raw.has_types || raw.types.size() != raw.tokens.size())
-    invalid("invalid GGUF tokenizer vocabulary/types");
-  if (!raw.has_merges) invalid("invalid GGUF BPE merges");
-
-  const int n = int(raw.tokens.size());
-  // Flat open-addressed string_view -> token id table (single allocation, stores hash32 + id).
-  size_t id_cap = 16;
-  while (id_cap < size_t(n) * 2) id_cap <<= 1;
-  struct IdSlot {
-    uint32_t hash = 0;
-    uint32_t id = UINT32_MAX;
-  };
-  std::vector<IdSlot> id_table(id_cap);
-  const size_t id_mask = id_cap - 1;
-  static constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
-  static constexpr uint64_t kFnvPrime = 1099511628211ULL;
-  auto fnv_step = [](uint64_t h, std::string_view sv) -> uint64_t {
-    for (unsigned char c : sv) h = (h ^ c) * kFnvPrime;
-    return h;
-  };
-  auto mix_hash = [](uint64_t h) -> uint64_t { return h ^ (h >> 33); };
-  auto insert_id = [&](std::string_view sv, uint32_t id, uint64_t h) -> bool {
-    const uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
-    size_t slot = size_t(h) & id_mask;
-    for (;;) {
-      IdSlot& e = id_table[slot];
-      if (e.id == UINT32_MAX) {
-        e = {tag, id};
-        return true;
-      }
-      if (e.hash == tag && raw.tokens[e.id] == sv) return false;
-      slot = (slot + 1) & id_mask;
-    }
-  };
-  auto find_id_hashed = [&](std::string_view sv, uint64_t h) -> uint32_t {
-    const uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
-    size_t slot = size_t(h) & id_mask;
-    for (;;) {
-      const IdSlot& e = id_table[slot];
-      if (e.id == UINT32_MAX) return UINT32_MAX;
-      if (e.hash == tag && raw.tokens[e.id] == sv) return e.id;
-      slot = (slot + 1) & id_mask;
-    }
-  };
-  auto find_id = [&](std::string_view sv) -> uint32_t {
-    return find_id_hashed(sv, mix_hash(fnv_step(kFnvOffset, sv)));
-  };
-  auto find_pair_hashed = [&](std::string_view left, std::string_view right, uint64_t h) -> uint32_t {
-    const uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
-    const size_t total = left.size() + right.size();
-    size_t slot = size_t(h) & id_mask;
-    for (;;) {
-      const IdSlot& e = id_table[slot];
-      if (e.id == UINT32_MAX) return UINT32_MAX;
-      if (e.hash == tag) {
-        const std::string_view tok = raw.tokens[e.id];
-        if (tok.size() == total && std::memcmp(tok.data(), left.data(), left.size()) == 0 &&
-            std::memcmp(tok.data() + left.size(), right.data(), right.size()) == 0)
-          return e.id;
-      }
-      slot = (slot + 1) & id_mask;
-    }
-  };
-  json added = json::array();
-  json byte_ids = json::array();  // gemma4: the token of each byte, <0x00>..<0xFF>
-  std::vector<int> byte_token(256, -1);
-
-  auto& vocab_buf = out->owned["tokenizer.vocab"];
-  const size_t offsets_bytes = (size_t(n) + 1) * 4;
-  // Every decoded token writes <= s.size() bytes (raw added: s.size(), <0xNN> byte: 1 <= 6, metaspace/GPT-2: <= s.size()).
-  size_t max_data_bytes = 0;
-  for (const std::string_view s : raw.tokens) {
-    if (s.size() > size_t(UINT32_MAX) * 3 || max_data_bytes > size_t(UINT32_MAX) * 3 - s.size())
-      invalid("GGUF tokenizer byte table is too large");
-    max_data_bytes += s.size();
-  }
-  vocab_buf.clear();
-  vocab_buf.resize(offsets_bytes + max_data_bytes);
-  uint8_t* const offsets = vocab_buf.data();
-  uint8_t* const data_base = offsets + offsets_bytes;
-  uint8_t* dst = data_base;
-  write_u32(offsets, 0);
-  constexpr int kTokPrefetch = 8;
-  uint64_t tok_hashes[kTokPrefetch];
-  const int tok_pre = std::min(n, kTokPrefetch);
-  for (int i = 0; i < tok_pre; ++i) {
-    tok_hashes[i] = mix_hash(fnv_step(kFnvOffset, raw.tokens[size_t(i)]));
-    prefetch_write(id_table.data() + (size_t(tok_hashes[i]) & id_mask));
-  }
-  for (int i = 0; i < n; ++i) {
-    const uint64_t h = tok_hashes[i & (kTokPrefetch - 1)];
-    if (i + kTokPrefetch < n) {
-      const uint64_t nh = mix_hash(fnv_step(kFnvOffset, raw.tokens[size_t(i + kTokPrefetch)]));
-      tok_hashes[i & (kTokPrefetch - 1)] = nh;
-      prefetch_write(id_table.data() + (size_t(nh) & id_mask));
-    }
-    const std::string_view s = raw.tokens[size_t(i)];
-    if (!insert_id(s, uint32_t(i), h)) invalid("duplicate GGUF tokenizer token");
-    // GGUF token types: 1 normal, 3 control (special), 4 user defined (added, not special), 6 byte.  Gemma 4's <eos>,
-    // which some of its GGUF files name a normal token (unsloth's, converted from a tokenizer_config.json that names
-    // <turn|> the eos token; a file converted from Google's own names <eos> a control token already, and this changes
-    // nothing there): the special added token its tokenizer.json has, so a raw prompt's <eos> is that token, as in
-    // transformers and the model's .flyx file.
-    const int type = metaspace && s == "<eos>" ? 3 : raw.types[size_t(i)];
-    const bool is_added = type != 1 && type != 6;
-    if (is_added) {
-      if (!s.empty()) {
-        std::memcpy(dst, s.data(), s.size());
-        dst += s.size();
-      }
-      added.push_back({{"id", i}, {"content", std::string(s)}, {"special", type != 4}});
-    } else if (metaspace && type == 6) {  // <0xNN>: the byte
-      const int v = byte_token_value(s);
-      if (v < 0) invalid("GGUF gemma4 byte token is not <0xNN>");
-      if (byte_token[size_t(v)] >= 0) invalid("GGUF gemma4 byte token twice");
-      byte_token[size_t(v)] = i;
-      *dst++ = uint8_t(v);
-    } else if (metaspace) {  // its text, spaces written U+2581 as SentencePiece writes them
-      const auto* p = reinterpret_cast<const uint8_t*>(s.data());
-      const size_t sn = s.size();
-      for (size_t k = 0; k < sn;) {
-        const uint8_t c = p[k];
-        if (c == 0xE2 && k + 2 < sn && p[k + 1] == 0x96 && p[k + 2] == 0x81) {
-          *dst++ = ' ';
-          k += 3;
-        } else {
-          if (c == ' ') invalid("GGUF gemma4 token with a space in it");
-          *dst++ = c;
-          ++k;
-        }
-      }
-    } else {
-      dst = decode_gpt2_token_bytes(s, dst);
-    }
-    const size_t data_bytes = size_t(dst - data_base);
-    if (data_bytes > UINT32_MAX) invalid("GGUF tokenizer byte table is too large");
-    write_u32(offsets + size_t(i + 1) * 4, uint32_t(data_bytes));
-  }
-  vocab_buf.resize(offsets_bytes + size_t(dst - data_base));
-  out->blobs["tokenizer.vocab"] = std::string_view(reinterpret_cast<const char*>(vocab_buf.data()), vocab_buf.size());
-
-  const size_t n_merges = raw.merges.size();
-  auto& merges_buf = out->owned["tokenizer.merges"];
-  merges_buf.resize(n_merges * 12);
-  size_t cap = 16;
-  while (cap < n_merges * 2) cap <<= 1;
-  std::vector<uint64_t> seen(cap, UINT64_MAX);
-  const size_t mask = cap - 1;
-  struct PendingMerge {
-    std::string_view left, right;
-    uint64_t hl = 0, hr = 0, hc = 0;
-    bool bad_format = false;
-  };
-  auto prep_merge = [&](size_t idx, PendingMerge* pm) {
-    const std::string_view s = raw.merges[idx];
-    const auto at = s.find(' ');
-    if (at == std::string_view::npos || at == 0 || at + 1 == s.size()) {
-      pm->bad_format = true;
-      return;
-    }
-    pm->bad_format = false;
-    pm->left = s.substr(0, at);
-    pm->right = s.substr(at + 1);
-    const uint64_t hl_raw = fnv_step(kFnvOffset, pm->left);
-    uint64_t hc_raw = hl_raw;
-    uint64_t hr_raw = kFnvOffset;
-    for (unsigned char ch : pm->right) {
-      hc_raw = (hc_raw ^ ch) * kFnvPrime;
-      hr_raw = (hr_raw ^ ch) * kFnvPrime;
-    }
-    pm->hl = mix_hash(hl_raw);
-    pm->hr = mix_hash(hr_raw);
-    pm->hc = mix_hash(hc_raw);
-    prefetch_read(id_table.data() + (size_t(pm->hl) & id_mask));
-    prefetch_read(id_table.data() + (size_t(pm->hr) & id_mask));
-    prefetch_read(id_table.data() + (size_t(pm->hc) & id_mask));
-  };
-  auto commit_merge = [&](size_t idx, const PendingMerge& pm) {
-    if (pm.bad_format) invalid("invalid GGUF BPE merge");
-    const uint32_t a = find_id_hashed(pm.left, pm.hl);
-    const uint32_t b = find_id_hashed(pm.right, pm.hr);
-    const uint32_t c = find_pair_hashed(pm.left, pm.right, pm.hc);
-    if (a == UINT32_MAX || b == UINT32_MAX || c == UINT32_MAX)
-      invalid("GGUF BPE merge has missing tokens or duplicates");
-    const uint64_t key = (uint64_t(a) << 32) | uint64_t(b);
-    uint64_t h = key * 0x9e3779b97f4a7c15ULL;
-    h ^= h >> 30;
-    size_t slot = size_t(h) & mask;
-    for (;;) {
-      const uint64_t cur = seen[slot];
-      if (cur == UINT64_MAX) {
-        seen[slot] = key;
-        break;
-      }
-      if (cur == key) invalid("GGUF BPE merge has missing tokens or duplicates");
-      slot = (slot + 1) & mask;
-    }
-    uint8_t* dst = merges_buf.data() + idx * 12;
-    write_u32(dst, a);
-    write_u32(dst + 4, b);
-    write_u32(dst + 8, c);
-  };
-  constexpr size_t kMergePrefetch = 16;
-  if (n_merges >= kMergePrefetch * 2) {
-    PendingMerge ring[kMergePrefetch];
-    for (size_t i = 0; i < kMergePrefetch; ++i) prep_merge(i, &ring[i]);
-    for (size_t i = 0; i < n_merges; ++i) {
-      const PendingMerge cur = ring[i & (kMergePrefetch - 1)];
-      if (i + kMergePrefetch < n_merges) prep_merge(i + kMergePrefetch, &ring[i & (kMergePrefetch - 1)]);
-      commit_merge(i, cur);
-    }
-  } else {
-    for (size_t i = 0; i < n_merges; ++i) {
-      PendingMerge pm;
-      prep_merge(i, &pm);
-      commit_merge(i, pm);
-    }
-  }
-  out->blobs["tokenizer.merges"] =
-      std::string_view(reinterpret_cast<const char*>(merges_buf.data()), merges_buf.size());
-  const bool is_inkling2 = pre == "inkling2";
-  const bool is_gpt4o = pre == "gpt-4o";
-  const bool is_qwen4 = pre == "qwen4";
-  const bool is_tekken = pre == "tekken";  // no normalizer, and a piece that is a token whole is that token
-  // gemma4's normalizer none: its pre-tokenizer writes the spaces U+2581 (core/tokenizer), its byte_ids below
-  const bool nfc = !metaspace && meta.value("tokenizer.ggml.normalizer.nfc", !(is_inkling2 || is_gpt4o || is_qwen4 ||
-                                                                               is_tekken || is_tekken_num3));
-  out->header["tokenizer"] = {
-      {"pretokenizer", pre},
-      {"normalizer", nfc ? "nfc" : "none"},
-      {"ignore_merges",
-       meta.value("tokenizer.ggml.ignore_merges", is_inkling2 || is_qwen4 || is_tekken || is_tekken_num3)},
-      {"n_tokens", n},
-      {"n_merges", n_merges}};
-  if (metaspace) {
-    for (int b = 0; b < 256; ++b) {
-      if (byte_token[size_t(b)] < 0) invalid("GGUF gemma4 tokenizer without the token of byte " + std::to_string(b));
-      byte_ids.push_back(byte_token[size_t(b)]);
-    }
-    out->header["tokenizer"]["byte_ids"] = byte_ids;
-  }
-  add_blob(out, "tokenizer.added", added.dump());
-
-  // Where generation ends: the ids the file names, and ChatML's turn end and
-  // GPT-2's text end when the vocabulary has them (files often name only
-  // one; llama.cpp's loader adds the well-known ones by their text too).
-  json eos = json::array();
-  auto stop = [&](int id) {
-    if (std::find(eos.begin(), eos.end(), json(id)) == eos.end()) eos.push_back(id);
-  };
-  // Gemma 4's turn end and the tool response a call stops at (its generation_config's eos ids with <eos>)
-  for (std::string_view s : {"<|im_end|>", "<|endoftext|>", "<turn|>", "<|tool_response>"})
-    if (const uint32_t id = find_id(s); id != UINT32_MAX) stop(int(id));
-  // Gemma 4's <eos>: a file that names <turn|> the eos id (unsloth's) names <eos> a normal token; one that names
-  // <eos> the eos id (converted from Google's own tokenizer_config.json) ends a turn at <turn|> by the list above alone
-  if (metaspace)
-    if (const uint32_t id = find_id("<eos>"); id != UINT32_MAX) stop(int(id));
-  if (is_tekken)  // beside the turn's end, the text's (Nemotron-H's generation_config names both)
-    if (const uint32_t id = find_id("</s>"); id != UINT32_MAX) stop(int(id));
-  for (const char* kind : {"eos", "eot", "eom", "bos"}) {
-    const std::string key = std::string("tokenizer.ggml.") + kind + "_token_id";
-    if (!meta.contains(key)) continue;
-    const int id = int(integer(meta.at(key), key, 0, n - 1));
-    const std::string k = kind;
-    if (k != "bos") stop(id);
-    if (k == "bos" || k == "eos") out->header["chat"][k + "_token"] = std::string(raw.tokens[size_t(id)]);
-    if (k == "bos" && bos_prefix) out->header["tokenizer"]["prefix_ids"] = json::array({id});
-  }
-  if (bos_prefix && !meta.contains("tokenizer.ggml.bos_token_id"))
-    invalid("GGUF tokenizer with add_bos_token but no bos_token_id");
-  if (eos.empty()) invalid("GGUF has no end-of-sequence token");
-  out->header["generation"] = {{"eos_ids", eos}};
-  if (meta.contains("tokenizer.chat_template") && meta.at("tokenizer.chat_template").is_string())
-    add_blob(out, "chat_template.jinja", meta.at("tokenizer.chat_template").get<std::string>());
-}
-
 std::string shard_path(const SplitGguf& sp, int index_0based) {
   auto pad = [&](int n) {
     std::string s = std::to_string(n);
@@ -620,7 +230,7 @@ struct ShardHeader {
   uint64_t n_tensors = 0;
   size_t alignment = 32;
   json meta = json::object();
-  RawTokenizer tok{};
+  GgufVocabulary tok{};
   size_t tensor_pos = 0;
 };
 
@@ -789,7 +399,7 @@ void append_shard_tensors(const uint8_t* data, size_t size, const ShardHeader& h
     if (ranges[i].first < ranges[i - 1].second) invalid("overlapping GGUF tensor data");
 }
 
-void finalize_contents(json&& meta, const RawTokenizer& raw_tok, uint32_t version, int shards, bool quantized,
+void finalize_contents(json&& meta, const GgufVocabulary& vocabulary, uint32_t version, int shards, bool quantized,
                        bool need_tokenizer, ModelFile::Contents* result) {
   if (result->tensors.empty()) invalid("GGUF has no tensors");
   if (quantized && (!meta.contains("general.quantization_version") ||
@@ -803,7 +413,7 @@ void finalize_contents(json&& meta, const RawTokenizer& raw_tok, uint32_t versio
   result->header["arch"] = result->arch;
   result->header["source"] = {{"format", "gguf"}, {"version", version}};
   if (shards > 1) result->header["source"]["shards"] = shards;
-  if (need_tokenizer) tokenizer(meta, raw_tok, result);
+  if (need_tokenizer) write_gguf_tokenizer(meta, vocabulary, result);
   // What a model reads: every key but the tokenizer's tables, which are blobs now.
   meta.erase("tokenizer.chat_template");
   result->header["gguf"] = std::move(meta);
