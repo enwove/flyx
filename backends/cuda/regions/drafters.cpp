@@ -304,7 +304,7 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   //   clears fp4_parts so NVFP4 TMA runs whole tiles with bit-identical results; neither uses side_parts/side_count).
   // - Otherwise when stageable, stage alongside b.norm and run gemm_presplit before draft_head_pick.
   const bool has_sel_hid = b.selector() && !b.unit_hid;
-  const bool sel_side_base = fused && has_sel_hid && L.side && L.side->st && opts(L).side_stream && L.scratch &&
+  const bool sel_side_base = fused && has_sel_hid && has_side(L) && L.scratch &&
                              can_stage_lin(b.sel_hid, H, nr, L);
   const bool sel_side_q8 = sel_side_base && b.sel_hid.q8_inputs() && b.sel_rank <= kSideColumns &&
                            L.scratch->q8_glu && L.scratch->side_parts;
@@ -326,21 +326,16 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   for (int j = 0; j < b.layers(); ++j)
     block_layer({{&s, 1}, B, df, s->own.part}, b, j, L, fused, {&drafts, 1}, context_join);
   if (sel_presplit) gemm_presplit(b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
-  if (sel_side) {
-    Launch on = L_sel_stage;
-    on.st = L.side->st;
-    on.side = nullptr;
-    CK(cudaEventRecord(L.side->fork, st));
-    CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
-    gemm_presplit(b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, on);
-    CK(cudaEventRecord(L.side->join, on.st));
-  }
+  if (sel_side)
+    launch_beside(*L.side, L, &sel_side_scr, [&](const Launch& on) {
+      gemm_presplit(b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, on);
+    });
   // The selector's walk and tree write each draft's confidence (a tree's: its edge probability); the head's own pick
   // writes it where no selector follows.
   const bool sel_prob = tree || b.selector();
   draft_head_pick(head, df.dh, nr, b.sel_topk, s->cand, s->unary, s, L, sel_prob ? nullptr : s->draft_prob,
                   sel_prob ? nullptr : s->draft_margin);
-  if (sel_side) CK(cudaStreamWaitEvent(st, L.side->join, 0));
+  if (sel_side) join_side(*L.side, st);
   // no sel_hid: the selector's score with a unit gate; no selector (rank 0): the head's logits alone
   const float* hid = b.unit_hid ? b.unit_hid : s->hid;
   if (has_sel_hid && !sel_side && !sel_presplit)
@@ -1193,12 +1188,8 @@ bool kept_context_rows(const Pass& ps, const DFlashBlock& b, bool fused, int lea
   L.side = nullptr;
   beside = beside && !b.dspine && fused && !ps.capture && L.st && opts(rv.L).side_stream && rv.L.scratch && q8_room &&
            plane_room && can_stage_lin(b.fc, F, n, L) && can_stage_lin(b.ctx, H, n, L);
-  if (beside) {
-    CK(cudaEventRecord(rv.L.side->fork, rv.L.st));
-    CK(cudaStreamWaitEvent(L.st, rv.L.side->fork, 0));
-  } else {
-    L = rv.L;
-  }
+  if (beside) fork_side(*rv.L.side, rv.L.st);
+  else L = rv.L;
   cudaStream_t st = L.st;
   float* taps = rv.b.feats + b.feats_offset;
   // A chunk: the rows of positions P->position - back + [0, n), as a round of n rows runs its context step on them.
@@ -1211,7 +1202,7 @@ bool kept_context_rows(const Pass& ps, const DFlashBlock& b, bool fused, int lea
                  kPosKept, false, kv.draft_ctx_cache(), st, &L);
   }
   kept_context_end(s->P, leave, st);
-  if (beside) CK(cudaEventRecord(rv.L.side->join, st));
+  if (beside) end_side(*rv.L.side);
   return beside;
 }
 

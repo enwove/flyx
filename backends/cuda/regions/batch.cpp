@@ -41,9 +41,9 @@ void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<voi
     const cudaStream_t own = j == 0 ? st : B.seq_sides[j - 1].st;
     if (j > 0) CK(cudaStreamWaitEvent(own, B.seq_sides[0].fork, 0));
     each(j, own);
-    if (j > 0) CK(cudaEventRecord(B.seq_sides[j - 1].join, own));
+    if (j > 0) end_side(B.seq_sides[j - 1]);
   }
-  for (size_t j = 1; j < n; ++j) CK(cudaStreamWaitEvent(st, B.seq_sides[j - 1].join, 0));
+  for (size_t j = 1; j < n; ++j) join_side(B.seq_sides[j - 1], st);
 }
 
 bool gdn_rounds_fit(const BatchPass& bp, const GdnBlock& g) {

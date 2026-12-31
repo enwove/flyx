@@ -1423,10 +1423,9 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   const size_t target_at = target_start(ps.p);
   bool fold_forked = ps.round && begin == 0 && ps.fold_ahead && target_at < end;
   if (fold_forked) {
-    CK(cudaEventRecord(s->fold_side.fork, ps.v.L.st));
-    CK(cudaStreamWaitEvent(s->fold_side.st, s->fold_side.fork, 0));
+    fork_side(s->fold_side, ps.v.L.st);
     fold_left(s, s->fold_side.st);
-    CK(cudaEventRecord(s->fold_side.join, s->fold_side.st));
+    end_side(s->fold_side);
   }
   // ahead of the round's drafts or beside them (an adaptive round's: draft_step_range)
   if (ps.round && begin == 0) kept_context(ps, 0, opts(ps.v.L).context_beside);
@@ -1434,7 +1433,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
     if (fold_forked && i == target_at) {
-      CK(cudaStreamWaitEvent(ps.v.L.st, s->fold_side.join, 0));
+      join_side(s->fold_side, ps.v.L.st);
       fold_forked = false;
     }
     if (i == target_at) kept_context_join(ps);  // its staging is the row buffers the target fills
@@ -1509,11 +1508,11 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     if (dense_ring && nd.kind == FLYX_NODE_RUN && blk) {
       if (paged::decode_dense_turns(bm, nd.block)) {
         if (res_state.expert_work) {
-          CK(cudaStreamWaitEvent(cur.v.L.st, s->expert_side.join, 0));
+          join_side(s->expert_side, cur.v.L.st);
           res_state.expert_work = false;
         }
         if (res_state.ahead_work) {
-          CK(cudaStreamWaitEvent(cur.v.L.st, s->ahead_side.join, 0));
+          join_side(s->ahead_side, cur.v.L.st);
           res_state.ahead_work = false;
         }
         flush_all_pending(cur);
@@ -1543,10 +1542,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
     prof.mark(i);
   }
   if (res_state.ple_fetch) s->ple_prefetch.end_pass(cur);
-  if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
+  if (res_state.expert_work) join_side(s->expert_side, ps.v.L.st);
   settle_experts(cur);
-  if (res_state.ahead_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->ahead_side.join, 0));
-  if (res_state.fold_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->fold_side.join, 0));
+  if (res_state.ahead_work) join_side(s->ahead_side, ps.v.L.st);
+  if (res_state.fold_work) join_side(s->fold_side, ps.v.L.st);
   kept_context_join(ps);
   flush_all_pending(cur);
   s->qsa_stage_end(ps.v.L.st);
@@ -1811,8 +1810,8 @@ void forward_layer_major(const Pass& ps) {
   }
   s->position = pos0;
   s->P = P0;
-  if (expert_work) CK(cudaStreamWaitEvent(st, s->expert_side.join, 0));
-  if (ahead_work) CK(cudaStreamWaitEvent(st, s->ahead_side.join, 0));
+  if (expert_work) join_side(s->expert_side, st);
+  if (ahead_work) join_side(s->ahead_side, st);
   s->stage_end(st);
   if (pageable && ps.pages_flushed) *ps.pages_flushed = true;
   prof.finish();
@@ -1851,7 +1850,7 @@ void kept_context(const Pass& ps, int leave, bool beside) {
 
 void kept_context_join(const Pass& ps) {
   if (!ps.s->kept_beside) return;
-  CK(cudaStreamWaitEvent(ps.v.L.st, ps.v.L.side->join, 0));
+  join_side(*ps.v.L.side, ps.v.L.st);
   ps.s->kept_beside = false;
 }
 
@@ -1863,8 +1862,8 @@ void settle_experts(const Pass& ps) {
   if (!ps.res || ps.res->experts_moving.empty()) return;
   const cudaStream_t st = ps.v.L.st;
   const SideStream& side = ps.s->experts_out;
-  CK(cudaEventRecord(side.join, side.st));
-  CK(cudaStreamWaitEvent(st, side.join, 0));
+  end_side(side);
+  join_side(side, st);
   std::map<const ExpertCacheHead*, const ExpertCacheTables*> caches;
   for (const ExpertCacheTables* t : std::exchange(ps.res->experts_moving, {})) caches.emplace(t->head, t);
   for (const auto& [head, t] : caches) expert_cache_settle(*t, st);

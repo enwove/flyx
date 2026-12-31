@@ -21,7 +21,7 @@ namespace {
 bool down_early(int R, const Launch& L) { return round_adapters(R, L) || R <= kLoraEarlyRows; }
 
 bool adapters_beside(int R, const Launch& L) {
-  return down_early(R, L) && L.side && L.side->st && (!L.opt || L.opt->side_stream);
+  return down_early(R, L) && has_side(L);
 }
 
 }  // namespace
@@ -30,7 +30,7 @@ void lora_ready(const RowView& rv, LoraDownMat a, int n, const float* x, int ldx
                 const Launch& L) {
   if (n <= 0) return;
   if (!down_early(R, L)) lora_down(x, ldx, a, n, K, 1.f, rv.b.lora, ldu, R, L);
-  if (adapters_beside(R, L)) CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
+  if (adapters_beside(R, L)) join_side(*L.side, L.st);
 }
 
 void lora_up_any(const RowView& rv, const LoraUp& up, float* y, int ldy, int R, int ldu, const Launch& L) {
@@ -111,17 +111,11 @@ void lora_begin(const RowView& rv, LoraDownMat a, int n, const float* x, int ldx
   if (n <= 0 || !down_early(R, L)) return;  // lora_*_end's
   // Unified 256-K slice kernel for both rounds and early prefill (R <= kLoraEarlyRows): SMEM x reuse across 32
   // outputs + K-split SM saturation + 0-ULP Gate 4 bit-identity across all R.
-  auto down = [&](cudaStream_t st) {
-    lora_down_rows(x, ldx, a, n, K, rv.b.lora, ldu, R, rv.b.lora_part, kLoraEarlyRows, st);
+  auto down = [&](const Launch& on) {
+    lora_down_rows(x, ldx, a, n, K, rv.b.lora, ldu, R, rv.b.lora_part, kLoraEarlyRows, on.st);
   };
-  if (adapters_beside(R, L)) {
-    CK(cudaEventRecord(L.side->fork, L.st));
-    CK(cudaStreamWaitEvent(L.side->st, L.side->fork, 0));
-    down(L.side->st);
-    CK(cudaEventRecord(L.side->join, L.side->st));
-  } else {
-    down(L.st);
-  }
+  if (adapters_beside(R, L)) launch_beside(*L.side, L, L.scratch, down);
+  else down(L);
 }
 
 void lora_in_end(const RowView& rv, const Adapters& l, int linears, const int* out, const float* x, int ldx, int K,

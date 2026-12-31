@@ -295,8 +295,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     if (!guessed.planes || guessed.late != late) return;
     const MoeBlock& f = *ps.next_moe;
     const SideStream& es = s->expert_side;
-    CK(cudaEventRecord(es.fork, st));
-    CK(cudaStreamWaitEvent(es.st, es.fork, 0));
+    fork_side(es, st);
     if (!f.paged_groups.empty()) {
       const ExpertGroupTable gt_gu = group_table(f, f.gate_up, f.paged_gu);
       const ExpertGroupTable gt_dn = group_table(f, f.down, f.paged_dn);
@@ -306,7 +305,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       moe_prefetch(rv.b.moe_guess, f.n_experts, f.top_k, H, f.inter, f.gate_up, f.down, guessed.planes, guessed.n,
                    es.st);
     }
-    CK(cudaEventRecord(es.join, es.st));
+    end_side(es);
     guessed = {};
   };
   // x [R][H]: the rows' residual (mix: to go through the MoE's residual mix first).
@@ -329,8 +328,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
         (mix && !f.res_query))
       return;
     const SideStream& es = s->expert_side;
-    CK(cudaEventRecord(es.fork, st));
-    CK(cudaStreamWaitEvent(es.st, es.fork, 0));
+    fork_side(es, st);
     if (mix) {
       float* mixed = rv.b.moe_guess + f.n_experts;
       if (ps.res->paged_rows)
@@ -344,7 +342,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
                      f.router_bias, f.gating_sigmoid, f.n_experts, H, rv.b.moe_guess, es.st);
     if (!mix) CK(cudaEventRecord(s->expert_read, es.st));
     expert_read_pending = true;
-    CK(cudaEventRecord(es.join, es.st));
+    end_side(es);
     ps.res->expert_work = true;
     guessed = {planes, rows_rule ? ko.prefetch_k : ko.guess_k, rows_rule};
   };
@@ -357,12 +355,11 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // sublayer's mix, joined before the controllers read them (option side_loop_msg=0: in turn).  Same bits.
   bool loop_msg_side = false;
   if (a.loop_msg_query) {
-    if (ko.side_loop_msg && ps.round && L.side && L.side->st && ko.side_stream) {
-      CK(cudaEventRecord(L.side->fork, st));
-      CK(cudaStreamWaitEvent(L.side->st, L.side->fork, 0));
-      attn_res_mix(rv.b.loop_bank, ps.res->loop_n, rv.b.loop_bank_out, a.loop_msg_query, 4, R, H, rv.b.loop_msg,
-                   L.side->st);
-      CK(cudaEventRecord(L.side->join, L.side->st));
+    if (ko.side_loop_msg && ps.round && has_side(L)) {
+      launch_beside(*L.side, L, L.scratch, [&](const Launch& on) {
+        attn_res_mix(rv.b.loop_bank, ps.res->loop_n, rv.b.loop_bank_out, a.loop_msg_query, 4, R, H, rv.b.loop_msg,
+                     on.st);
+      });
       loop_msg_side = true;
     } else if (ps.res && ps.res->paged_rows) {
       const auto* pr = ps.res->paged_rows;
@@ -494,7 +491,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       in_raw[2] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(2) * R * H;
     }
   }
-  if (loop_msg_side) CK(cudaStreamWaitEvent(st, L.side->join, 0));
+  if (loop_msg_side) join_side(*L.side, st);
   if (a.loop_rank > 0 && loop_as_round(ps)) {
     // The q, k and v controllers at once, each writing where its input was mixed (attn_in + j R H).  An SWA block
     // mixes one input for all three there, which the first would write over while the others read it: that one
@@ -552,18 +549,13 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // available: both read the already-staged input rows and write disjoint outputs (same bits as sequential).
   auto launch_pair_presplit = [&](const Lin& w, int cols, float* out, int ld_out,
                                   const Lin& companion, int companion_cols, float* companion_out) {
-    if (ko.side_companion && ps.round && L.side && L.side->st && ko.side_stream && L.scratch) {
-      Scratch side_scr = side_scratch(*L.scratch);
-      Launch on = L;
-      on.st = L.side->st;
-      on.scratch = &side_scr;
-      on.side = nullptr;
-      CK(cudaEventRecord(L.side->fork, L.st));
-      CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
-      gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, on);
-      CK(cudaEventRecord(L.side->join, on.st));
+    if (ko.side_companion && ps.round && has_side(L) && L.scratch) {
+      const Scratch side_scr = side_scratch(*L.scratch);
+      launch_beside(*L.side, L, &side_scr, [&](const Launch& on) {
+        gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, on);
+      });
       gemm_presplit(w, cols, H, out, ld_out, R, false, L);
-      CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
+      join_side(*L.side, L.st);
     } else {
       gemm_presplit(w, cols, H, out, ld_out, R, false, L);
       gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, L);
@@ -607,22 +599,17 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // K and V weights in 8 bits only: their norms then write the side scratch's q8 rows, never the bf16 split rows
   // the q path's GEMMs share (rmsnorm_split of other weights writes the scratch's planes).
   const bool kv_beside = ko.side_kv && ps.round && is_swa && fused && H % 64 == 0 && round_q8 && !wide &&
-                         a.w_k.q8_inputs() && a.w_v.q8_inputs() && !grouped && !kv_shares_q && L.side &&
-                         L.side->st && ko.side_stream && !q_normed;
+                         a.w_k.q8_inputs() && a.w_v.q8_inputs() && !grouped && !kv_shares_q &&
+                         has_side(L) && !q_normed;
   if (kv_beside) {
     // The side's 8-bit rows in the GLU's buffers (Launch::glu), which no attention block uses: the q path's
     // rows stay in q8 while the K and V norms write theirs.
-    Scratch side_scr = glu_inputs(side_scratch(*L.scratch));
-    Launch on = L;
-    on.st = L.side->st;
-    on.scratch = &side_scr;
-    on.side = nullptr;
-    CK(cudaEventRecord(L.side->fork, L.st));
-    CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
-    norm_project(in_raw[1], rv.b.h, rv.b.kv_conv, kv_dim, R, a.k_norm_in, a.w_k, kv_dim, H, on, true);
-    norm_project(in_raw[2], rv.b.h, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim, R, a.v_norm_in, a.w_v, kv_dim, H, on,
-                 true);
-    CK(cudaEventRecord(L.side->join, on.st));
+    const Scratch side_scr = glu_inputs(side_scratch(*L.scratch));
+    launch_beside(*L.side, L, &side_scr, [&](const Launch& on) {
+      norm_project(in_raw[1], rv.b.h, rv.b.kv_conv, kv_dim, R, a.k_norm_in, a.w_k, kv_dim, H, on, true);
+      norm_project(in_raw[2], rv.b.h, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim, R, a.v_norm_in, a.w_v, kv_dim, H, on,
+                   true);
+    });
   }
 
   if (grouped) {
@@ -716,22 +703,16 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   float* k_dyn = is_swa ? nullptr : rv.b.kv_dyn;
   float* v_dyn = is_swa ? nullptr : (fuse_kv_sc ? rv.b.kv_dyn + size_t(R) * nkv * a.conv : rv.b.kv_dyn);
   if (kv_beside) {
-    CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
-  } else if (!grouped && reuse_q && fuse_kv_sc && !a.lora && ko.side_kv && ps.round && L.side && L.side->st &&
-             ko.side_stream && L.scratch) {
+    join_side(*L.side, L.st);
+  } else if (!grouped && reuse_q && fuse_kv_sc && !a.lora && ko.side_kv && ps.round && has_side(L) && L.scratch) {
     // Both K and V (each narrow, e.g. 1024 cols) read the same staged q8 rows and write disjoint kv_conv slices:
     // running V on the side stream beside K (with side_scratch's own split counters) saturates the GPU in one wave.
-    Scratch side_scr = side_scratch(*L.scratch);
-    Launch on = L;
-    on.st = L.side->st;
-    on.scratch = &side_scr;
-    on.side = nullptr;
-    CK(cudaEventRecord(L.side->fork, L.st));
-    CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
-    gemm_presplit(a.w_v, kv_dim, H, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim, R, false, on);
-    CK(cudaEventRecord(L.side->join, on.st));
+    const Scratch side_scr = side_scratch(*L.scratch);
+    launch_beside(*L.side, L, &side_scr, [&](const Launch& on) {
+      gemm_presplit(a.w_v, kv_dim, H, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim, R, false, on);
+    });
     gemm_presplit(a.w_k, kv_dim, H, rv.b.kv_conv, kv_dim, R, false, L);
-    CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
+    join_side(*L.side, L.st);
   } else if (!grouped) {
     project_kv(in_raw[1], a.k_norm_in, a.w_k, a.w_k_conv_proj, a.k_conv, 0, k_dyn, kRelLoraK);
     project_kv(in_raw[2], a.v_norm_in, a.w_v, a.w_v_conv_proj, a.v_conv, kv_dim, v_dyn, kRelLoraV);

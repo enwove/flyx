@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/expert_cache.h"
 
 #include "backends/cuda/runtime/paged/weight_publish.h"
+#include "backends/cuda/runtime/side_stream.h"
 
 #include <algorithm>
 #include <cstring>
@@ -528,8 +529,8 @@ void ExpertCacheTurn::recover(const SideStream& in, const SideStream& out) {
   c_->needs_sync = true;
   for (const SideStream* side : {&in, &out}) {
     if (!side->st) continue;
-    CK(cudaEventRecord(side->join, side->st));
-    CK(cudaStreamWaitEvent(st_, side->join, 0));
+    end_side(*side);
+    join_side(*side, st_);
   }
   settle_moves(*c_, st_);
   CK(cudaGetLastError());

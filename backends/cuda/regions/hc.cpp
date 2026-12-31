@@ -192,7 +192,7 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   // ple_decode onto L.side so its PCIe/VRAM decode overlaps the deferred HC scatter + query RMSNorm on st.  Both
   // branches touch strictly disjoint buffers (ple_ids/ple_embed vs hc_wide/hc_norm/wide_copy; neither touches
   // L.scratch) and L.side joins before gemm(key)/gemm(value) consume ple_embed (fusion=0 stays sequential).
-  const bool ple_side = fused && b.table && rv.L.side && rv.L.side->st && opts(rv.L).side_stream;
+  const bool ple_side = fused && b.table && has_side(rv.L);
   auto run_query_norm = [&] {
     if (scatter && w16)
       hc_scatter_rmsnorm_bf16(buf.x, buf.hc_inject, wide16_of(buf), b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C, H,
@@ -207,23 +207,14 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
       hc_rmsnorm(buf.hc_wide, W, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, W, R, C, H, st, &rv.L);
   };
   if (ple_side) {
-    Launch on = rv.L;
-    on.st = rv.L.side->st;
-    on.side = nullptr;
-    CK(cudaEventRecord(rv.L.side->fork, st));
-    CK(cudaStreamWaitEvent(on.st, rv.L.side->fork, 0));
-    if (ps.batch) ple_hash_seqs(ps, b, &on);
-    else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, on.st, &on);
-    ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, on.st, b.scale, &on);
-    CK(cudaEventRecord(rv.L.side->join, on.st));
-    // Release the side stream's capture tail once join holds it (matching MoeRun::start_shared_side) so the next
-    // L.side branch starts cleanly from its own fork without a redundant edge out of ple_decode.
-    cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
-    CK(cudaStreamIsCapturing(on.st, &capturing));
-    if (capturing == cudaStreamCaptureStatusActive)
-      CK(cudaStreamUpdateCaptureDependencies(on.st, nullptr, nullptr, 0, cudaStreamSetCaptureDependencies));
+    launch_beside(*rv.L.side, rv.L, rv.L.scratch, [&](const Launch& on) {
+      if (ps.batch) ple_hash_seqs(ps, b, &on);
+      else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, on.st, &on);
+      ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, on.st, b.scale, &on);
+    });
+    drop_side_tail(*rv.L.side);  // no edge out of ple_decode into the side stream's next branch
     run_query_norm();
-    CK(cudaStreamWaitEvent(st, rv.L.side->join, 0));
+    join_side(*rv.L.side, st);
   } else {
     if (b.table) {
       // (A round of several sequences: each one's rows through its own token window, regions/batch_hc.cpp.)

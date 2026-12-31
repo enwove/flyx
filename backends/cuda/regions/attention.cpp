@@ -273,7 +273,7 @@ static bool qsa_index_beside(const Pass& ps, const AttnBlock& a, const Launch& L
       ps.s->kv[size_t(a.kv)].qsa_host() || !a.index_in.q8_inputs() ||
       (a.index_heads + 1) * a.index_dim > kSideColumns)
     return false;
-  if (!(L.side && L.side->st && opts(L).side_stream && L.scratch && L.scratch->side_parts)) return false;
+  if (!(has_side(L) && L.scratch && L.scratch->side_parts)) return false;
   const QsaPassTiling tiling = round_tiling(ps, sparse_index(a, ps.pos_3d));
   return tiling.score_tile >= ps.rows && tiling.attend_tile >= ps.rows;
 }
@@ -289,17 +289,12 @@ static void qsa_round_index_beside(const Pass& ps, const AttnBlock& a, const Lau
   const QsaPassTiling tiling = round_tiling(ps, ix);
   const IndexCache cache = s->index_bufs.at(a.index_state).ref();
   const Scratch side_scr = side_scratch(*L.scratch);
-  Launch on = L;
-  on.st = L.side->st;
-  on.scratch = &side_scr;
-  on.side = nullptr;
-  CK(cudaEventRecord(L.side->fork, L.st));
-  CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
-  gemm_presplit(a.index_in, width, H, ps.v.b.index_proj, width, R, false, on);
-  qsa_write_index(ix, ps.v.b.index_proj, cache, R, s->P, nullptr, on.st, &on);
-  qsa_score_and_select(ix, ps.v.b.index_proj, cache, 0, R, s->index_scores, tiling.stride, s->index_selected, s->P,
-                       nullptr, on.st, false, s->index_select_scratch, &on);
-  CK(cudaEventRecord(L.side->join, on.st));
+  launch_beside(*L.side, L, &side_scr, [&](const Launch& on) {
+    gemm_presplit(a.index_in, width, H, ps.v.b.index_proj, width, R, false, on);
+    qsa_write_index(ix, ps.v.b.index_proj, cache, R, s->P, nullptr, on.st, &on);
+    qsa_score_and_select(ix, ps.v.b.index_proj, cache, 0, R, s->index_scores, tiling.stride, s->index_selected, s->P,
+                         nullptr, on.st, false, s->index_select_scratch, &on);
+  });
 }
 
 bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* index_proj, float* q,
@@ -312,7 +307,7 @@ bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld
   const bool stage_q8 = may_stage_q8 && splits > 1;
   const float* gate = a.gate ? proj + a.gate_off() : nullptr;
   if (index_beside) {
-    CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
+    join_side(*L.side, L.st);
     qsa_selected_attention(ix, s->index_selected, q, kb.ref(), nh, nkv, hd, gate, ld_proj, out, 0, R, s->P, nullptr,
                            L.st, part, kQsaDecodeSplits, false, nullptr, {}, {}, qsa_decode_tc(L), &L, stage_q8, R);
     return stage_q8;
@@ -511,8 +506,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // s->qsa_side.st onto compute stream st before writing new ring cells in attn_prep or fetching committed groups from
   // host_k/host_v in qsa_prepare (device event wait, zero CPU stall; never during graph capture because !ps.round).
   if (qsa && !ps.round && (ps.sub > 0 || a.kv_shared) && s->qsa_copying) {
-    CK(cudaEventRecord(s->qsa_side.join, s->qsa_side.st));
-    CK(cudaStreamWaitEvent(st, s->qsa_side.join, 0));
+    end_side(s->qsa_side);
+    join_side(s->qsa_side, st);
     s->qsa_copying = false;
   }
   if (qsa) qsa_flush(*qsa, kv, s->P, 0, qsa_copies ? R : 0, st);
@@ -534,8 +529,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   }
   const float* q_rows = forms.cs ? rv.b.proj : rv.b.qbuf;
   if (qsa_copies) {
-    CK(cudaEventRecord(s->qsa_side.fork, st));
-    CK(cudaStreamWaitEvent(s->qsa_side.st, s->qsa_side.fork, 0));
+    fork_side(s->qsa_side, st);
     if (qsa->packed_host()) {
       const int step = std::max(1, s->qsa_enc_cap);
       for (int off = 0; off < R; off += step) {

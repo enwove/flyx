@@ -835,10 +835,9 @@ void MoeRun::experts_in() {
     expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, L);
   }
   if (!cache_beside) return expert_cache_in(*f.paged_cache, st);
-  CK(cudaEventRecord(s->experts_in.fork, st));
-  CK(cudaStreamWaitEvent(s->experts_in.st, s->experts_in.fork, 0));
+  fork_side(s->experts_in, st);
   expert_cache_in(*f.paged_cache, s->experts_in.st);
-  CK(cudaEventRecord(s->experts_in.join, s->experts_in.st));
+  end_side(s->experts_in);
 }
 
 void MoeRun::experts_out() {
@@ -846,8 +845,8 @@ void MoeRun::experts_out() {
     expert_cache_out(*f.paged_cache, st);
     return expert_cache_settle(*f.paged_cache, st);
   }
-  CK(cudaEventRecord(s->experts_out.fork, st));
-  for (cudaEvent_t e : {s->experts_out.fork, s->experts_in.join}) CK(cudaStreamWaitEvent(s->experts_out.st, e, 0));
+  fork_side(s->experts_out, st);
+  join_side(s->experts_in, s->experts_out.st);
   expert_cache_out(*f.paged_cache, s->experts_out.st);
   ps.res->experts_moving.push_back(f.paged_cache);
 }
@@ -862,7 +861,7 @@ void MoeRun::place_shared_expert() {
   // scratch (side_scratch q8/side_parts/side_count vs MoeScratch/round_count) are disjoint, hiding the shared expert
   // inside routed MoE launch/PCIe stalls with bit-identical results (Gate 4; fusion=0 stays sequential for Gate 2).
   shared_on_side =
-      fused && can_overlap_shared && R <= FLYX_MAX_ROWS && L.side && L.side->st && opts(L).side_stream && L.scratch &&
+      fused && can_overlap_shared && R <= FLYX_MAX_ROWS && has_side(L) && L.scratch &&
       down_out != moe_in && rv.b.post_raw != down_out && rv.b.proj != down_out && rv.b.act != down_out &&
       f.shared_gu.q8_inputs() && f.shared_down.q8_inputs();
   // From the HC read on, beside the router, routing and any expert-cache plan and copies too, where the side stream goes
@@ -941,23 +940,12 @@ void MoeRun::run_shared_body_on(const Launch& L_sh) {
 void MoeRun::start_shared_side() {
   if (!shared_on_side || shared_body_done) return;
   const Scratch side_scr = side_scratch(*L.scratch);
-  Launch on = L;
-  on.st = L.side->st;
-  on.scratch = &side_scr;
-  on.side = nullptr;
-  CK(cudaEventRecord(L.side->fork, st));
-  CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
-  run_shared_body_on(on);
-  CK(cudaEventRecord(L.side->join, on.st));
-  // In a capture the side stream lets go of the branch's last kernel once the join holds it (leave() waits on the
-  // join; every branch forked onto the side stream waits on its own fork first).  Kept, it would be a dependency of
-  // the next branch too, and with that second edge out the graph runs the HC block's scatter after the join on
-  // another stream than the routed experts' down projection: its programmatic dependency on that projection becomes
-  // a full one (the scatter starts only once the projection has ended).
-  cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
-  CK(cudaStreamIsCapturing(on.st, &capturing));
-  if (capturing == cudaStreamCaptureStatusActive)
-    CK(cudaStreamUpdateCaptureDependencies(on.st, nullptr, nullptr, 0, cudaStreamSetCaptureDependencies));
+  launch_beside(*L.side, L, &side_scr, [&](const Launch& on) { run_shared_body_on(on); });
+  // (leave() waits on the join.)  Kept, the branch's last kernel would be a dependency of the next branch too, and with
+  // that second edge out the graph runs the HC block's scatter after the join on another stream than the routed
+  // experts' down projection: its programmatic dependency on that projection becomes a full one (the scatter starts
+  // only once the projection has ended).
+  drop_side_tail(*L.side);
   shared_side_active = true;
 }
 
@@ -1293,15 +1281,7 @@ void MoeRun::start_split() {
   gemm(rv.b.side, H, f.latent_down, Hx, H, rv.b.latent_in, Hx, R, false, projection);
   moe_in = rv.b.latent_in;
   down_out = rv.b.latent_out;
-  const SideStream& side = s->experts_out;
-  CK(cudaEventRecord(side.fork, st));
-  CK(cudaStreamWaitEvent(side.st, side.fork, 0));
-  Launch on = L;
-  on.st = side.st;
-  on.side = nullptr;
-  on.scratch = nullptr;
-  split_products(on);
-  CK(cudaEventRecord(side.join, side.st));
+  launch_beside(s->experts_out, L, nullptr, [&](const Launch& on) { split_products(on); });
 }
 
 void MoeRun::split_products(const Launch& on) {
@@ -1320,7 +1300,7 @@ void MoeRun::split_products(const Launch& on) {
 
 // Complete late or refused CPU pairs from the host copies, then sum in the round's original order.
 void MoeRun::split_experts() {
-  if (products_ahead) CK(cudaStreamWaitEvent(st, s->experts_out.join, 0));
+  if (products_ahead) join_side(s->experts_out, st);
   else split_products(L);
   const Slice x = slice(0, R);
   hybrid_land_down(ps, f, *msc, x.in);
@@ -1709,7 +1689,7 @@ void MoeRun::leave() {
     }
   }
   if (f.shared_inter && !shared_pass) {
-    if (shared_side_active) CK(cudaStreamWaitEvent(st, L.side->join, 0));
+    if (shared_side_active) join_side(*L.side, st);
     else run_shared_body();
     if (shared_sum_deferred) {
       const auto* next_hc = (fused && ps.round && R <= FLYX_MAX_ROWS && !msc->down16 && !moe_sum_adds(f) &&

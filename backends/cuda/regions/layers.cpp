@@ -126,12 +126,10 @@ bool warm_side(const Pass& ps, const L2Ranges& r, bool ahead, int blocks) {
   const SideStream& side = ahead ? s->ahead_side : s->expert_side;
   if (!r.count || !ps.res || !side.st || st != s->st) return false;  // a sequence's own stream (batched passes: not)
   if (ahead && blocks <= 0) return false;
-  CK(cudaEventRecord(side.fork, st));
-  CK(cudaStreamWaitEvent(side.st, side.fork, 0));
-  Launch on = ps.v.L;
-  on.st = side.st;
-  const bool asked = ahead ? blocks_ahead(r, on, blocks) : l2_warm(r, side.st);
-  CK(cudaEventRecord(side.join, side.st));
+  bool asked = false;
+  launch_beside(side, ps.v.L, ps.v.L.scratch, [&](const Launch& on) {
+    asked = ahead ? blocks_ahead(r, on, blocks) : l2_warm(r, on.st);
+  });
   (ahead ? ps.res->ahead_work : ps.res->expert_work) = true;
   return asked;
 }

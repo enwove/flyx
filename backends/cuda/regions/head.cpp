@@ -229,11 +229,10 @@ void commit(const Pass& ps) {
                         std::none_of(s->sconv.begin(), s->sconv.end(), [](const ShortConvBuf& b) { return b.paged; });
     if (beside) {
       const ShortConvBuf& f = s->sconv[0];
-      CK(cudaEventRecord(s->fold_side.fork, rv.L.st));
-      CK(cudaStreamWaitEvent(s->fold_side.st, s->fold_side.fork, 0));
+      fork_side(s->fold_side, rv.L.st);
       shortconv_fold(s->sconv_layers, int(s->sconv.size()), f.w_stride, f.r_stride, kSlotLast, kSlotAfterLast,
                      kSlotLast, f.channels, f.conv, s->P, 0, &s->P->last_n, true, s->fold_side.st);
-      CK(cudaEventRecord(s->fold_side.join, s->fold_side.st));
+      end_side(s->fold_side);
       ps.res->fold_work = true;
     } else if (s->sconv_alike) {
       const ShortConvBuf& f = s->sconv[0];
