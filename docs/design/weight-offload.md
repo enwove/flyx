@@ -531,7 +531,8 @@ bytes while each outgoing expert remains readable in its slot until the round en
 1. `expert_cache_in` brings the missing experts to the vacancies or the room, on a stream of its own, the gate and
    up planes of all of them first (an expert's object holds them ahead of its down planes).
 2. `expert_cache_out`, after the layer's down GEMM and on a third stream, takes the experts that leave, where they have
-   no host copy, to the host places the new ones came from.
+   no host copy, to the host places the new ones came from. If every slot was vacant or had a host copy, the
+   kernel still marks the moves complete for settlement but skips the walk over chunks and the host write fence.
 3. `expert_cache_settle`, once at the round's end, copies the room's experts to their slots and changes the tables of
    every layer that got or gave one.
 

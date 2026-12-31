@@ -277,8 +277,17 @@ __global__ void __launch_bounds__(kCopyThreads) k_expert_cache_copy(ExpertCacheT
   const int first = kStep == Step::settle ? vacant : t.visit->first;
   const int n = kStep == Step::settle ? t.head->moves - first : t.visit->n;
   if (n <= 0) return;
-  if (kStep == Step::out && blockIdx.x == 0)
-    for (int i = threadIdx.x; i < n; i += kCopyThreads) t.moves[first + i].out = true;
+  if constexpr (kStep == Step::out) {
+    // Even a move with a host mirror must be marked complete for settlement. If every
+    // victim has a mirror, there are no chunks to walk or host writes to fence.
+    bool write_back = false;
+    for (int i = threadIdx.x; i < n; i += kCopyThreads) {
+      ExpertCacheMove& move = t.moves[first + i];
+      if (blockIdx.x == 0) move.out = true;
+      write_back |= move.back != nullptr;
+    }
+    if (!__syncthreads_or(write_back)) return;
+  }
   const Parts parts(t);
   const uint32_t aheads = uint32_t(n) * parts.chunks[0], total = aheads + uint32_t(n) * parts.chunks[1];
   // Chunk `at` of the step: the parts ahead of the down planes of every move, then their down planes.
