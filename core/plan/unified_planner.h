@@ -169,9 +169,9 @@ struct RuntimeStateSnapshot {
   }
   // The load delivered resident groups without host copies. Returning to decode must preserve that policy.
   bool single_copy_experts = false;
-  // The decode layouts may stream the dense layers the device does not hold (Keep::streamed: the backend's decode
-  // dense ring copies each a layer ahead, pageable host copies through its pinned ring; such rounds run eagerly,
-  // without captured graphs).  Off: a decode layout never streams a weight (core/plan/dense_offload.h).
+  // The decode layouts may stream the dense layers the device does not hold (Keep::streamed: the backend's decode dense
+  // ring copies each ahead of its reads, pageable host copies through its pinned ring).  Off: a decode layout never
+  // streams a weight (core/plan/dense_offload.h).
   bool decode_streamed_weights = false;
   // With decode_streamed_weights, every dense layer is streamed in decode, resident or not (FLYX_DECODE_STREAM=all: the
   // tests' way to run the streamed rounds on models the device holds whole).
@@ -260,9 +260,9 @@ struct UnifiedPlan {
   KeySet off_gpu_keys;
   // The walk's device peak; a decode plan's with its dense ring in place of the walk's arena share.
   uint64_t held_peak_bytes = 0;
-  // A decode plan's dense ring as the planner prices it (dense_offload.h decode_ring_bytes: two slots of the largest
-  // streamed dense object or CPU layer's rest it carries; PlanAllocator places that size in the pool as the plan's
-  // stream arena); 0 without one.
+  // A decode plan's dense ring as the planner prices it (dense_offload.h decode_ring_bytes: a slot for the largest lead
+  // and one for the largest rest of the streamed dense objects and CPU layers' rests it carries; PlanAllocator places
+  // that size in the pool as the plan's stream arena); 0 without one.
   uint64_t decode_ring_bytes = 0;
   // A decode plan's physical layers the solve gave the expert cache, ascending: once the plan is published, the
   // backend's cache goes live on them (PlanAllocator::expert_cache_live_layers) and their rounds bring the experts they

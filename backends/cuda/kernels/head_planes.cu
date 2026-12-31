@@ -231,6 +231,26 @@ __global__ void __launch_bounds__(kThreads)
 // 16 half + 15) its codes 8 t .. 8 t + 7, the MMA's second operand, are in.
 __host__ __device__ constexpr int pair_of_lane(int t) { return (((t & 1) << 1) | (t >> 1)) ^ 1; }     // 1, 3, 0, 2
 __host__ __device__ constexpr int lane_of_pair(int p) { return (((p ^ 1) & 1) << 1) | ((p ^ 1) >> 1); }  // 2, 0, 3, 1
+// Group s's codes 8 t .. 8 t + 7, the MMA's second operand, from the planes a quad's lanes loaded (r, above).
+__device__ __forceinline__ void group_words(const uint4* r, int s, int t, int quad, int half, int odd,
+                                            uint32_t (&w)[2]) {
+  // Group s's h0 .. h3 are lane o1's, its h4 h5 and low words lane o2's (o1 != o2): half 0 takes h0, h1, h2
+  // from o1 and l0 from o2, half 1 h4, h5, l1 from o2 and h3 from o1, a shuffle each.
+  const int o1 = s & 3, o2 = lane_of_pair(s >> 1);
+  const uint4 h = r[s >> 2];
+  const uint32_t h4 = s & 1 ? r[2].z : r[2].x, h5 = s & 1 ? r[2].w : r[2].y;
+  const uint32_t l0 = s & 1 ? r[3].z : r[3].x, l1 = s & 1 ? r[3].w : r[3].y;
+  const bool mine = t == o1;
+  const int a = quad + (half ? o2 : o1), b = quad + (half ? o1 : o2);
+  const uint32_t s1 = __shfl_sync(0xffffffffu, mine ? h.x : h4, a);  // h0 | h4
+  const uint32_t s2 = __shfl_sync(0xffffffffu, mine ? h.y : h5, a);  // h1 | h5
+  const uint32_t s3 = __shfl_sync(0xffffffffu, mine ? h.z : l1, a);  // h2 | l1
+  const uint32_t s4 = __shfl_sync(0xffffffffu, mine ? h.w : l0, b);  // l0 | h3
+  const uint32_t ha = half ? s4 : s1, hb = half ? s1 : s2, hc = half ? s2 : s3, lw = half ? s3 : s4;
+  w[0] = ((odd ? hc : ha) & kHighBits) | ((lw >> (odd ? 4 : 0)) & kLowBits);
+  w[1] = odd ? (ha & kLowBits) << 2 | (hb & kLowBits) << 4 | (hc & kLowBits) << 6 | ((lw >> 6) & kLowBits)
+             : (hb & kHighBits) | ((lw >> 2) & kLowBits);
+}
 template <int CT>
 __global__ void __launch_bounds__(32 * kTileWarps * CT)
     k_planes_mma(const int8_t* A, const float* dA, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D, int N,
@@ -269,23 +289,8 @@ __global__ void __launch_bounds__(32 * kTileWarps * CT)
       for (int s = 0; s < 8; ++s) {
         const int ul = 8 * wi + s;            // the warp's stream s: the group within the span
         if (32 * j + ul >= units) continue;  // past K: the same for the whole warp
-        // Group s's h0 .. h3 are lane o1's, its h4 h5 and low words lane o2's (o1 != o2): half 0 takes h0, h1, h2
-        // from o1 and l0 from o2, half 1 h4, h5, l1 from o2 and h3 from o1, a shuffle each.
-        const int o1 = s & 3, o2 = lane_of_pair(s >> 1);
-        const uint4 h = r[s >> 2];
-        const uint32_t h4 = s & 1 ? r[2].z : r[2].x, h5 = s & 1 ? r[2].w : r[2].y;
-        const uint32_t l0 = s & 1 ? r[3].z : r[3].x, l1 = s & 1 ? r[3].w : r[3].y;
-        const bool mine = t == o1;
-        const int a = quad + (half ? o2 : o1), b = quad + (half ? o1 : o2);
-        const uint32_t s1 = __shfl_sync(0xffffffffu, mine ? h.x : h4, a);  // h0 | h4
-        const uint32_t s2 = __shfl_sync(0xffffffffu, mine ? h.y : h5, a);  // h1 | h5
-        const uint32_t s3 = __shfl_sync(0xffffffffu, mine ? h.z : l1, a);  // h2 | l1
-        const uint32_t s4 = __shfl_sync(0xffffffffu, mine ? h.w : l0, b);  // l0 | h3
-        const uint32_t ha = half ? s4 : s1, hb = half ? s1 : s2, hc = half ? s2 : s3, lw = half ? s3 : s4;
-        const uint32_t w[2] = {
-            ((odd ? hc : ha) & kHighBits) | ((lw >> (odd ? 4 : 0)) & kLowBits),
-            odd ? (ha & kLowBits) << 2 | (hb & kLowBits) << 4 | (hc & kLowBits) << 6 | ((lw >> 6) & kLowBits)
-                : (hb & kHighBits) | ((lw >> 2) & kLowBits)};
+        uint32_t w[2];
+        group_words(r, s, t, quad, half, odd, w);
         // The scales of columns 2 t and 2 t + 1 (every lane of a quad holds its column's).
         const float fc[2] = {__shfl_sync(0xffffffffu, f[s], 8 * t), __shfl_sync(0xffffffffu, f[s], 8 * t + 4)};
         // rows g and g + 8, the lane's 8 values of the group: k 4 t .. and 16 + 4 t .. of the MMA
@@ -381,22 +386,8 @@ __global__ void __launch_bounds__(32 * NW, 1)
     for (int s = 0; s < 8; ++s) {
       const int u = 32 * j + 8 * q + s, col = 8 * j + s;  // the group; the group among the set's
       if (u >= units) continue;                           // past K: the same for the whole warp
-      // Group s's codes 8 t .. 8 t + 7 (k_planes_mma's shuffles: h0 .. h3 lane o1's, h4 h5 and the low words o2's).
-      const int o1 = s & 3, o2 = lane_of_pair(s >> 1);
-      const uint4 h = r[s >> 2];
-      const uint32_t h4 = s & 1 ? r[2].z : r[2].x, h5 = s & 1 ? r[2].w : r[2].y;
-      const uint32_t l0 = s & 1 ? r[3].z : r[3].x, l1 = s & 1 ? r[3].w : r[3].y;
-      const bool mine = t == o1;
-      const int a = quad + (half ? o2 : o1), b = quad + (half ? o1 : o2);
-      const uint32_t s1 = __shfl_sync(0xffffffffu, mine ? h.x : h4, a);  // h0 | h4
-      const uint32_t s2 = __shfl_sync(0xffffffffu, mine ? h.y : h5, a);  // h1 | h5
-      const uint32_t s3 = __shfl_sync(0xffffffffu, mine ? h.z : l1, a);  // h2 | l1
-      const uint32_t s4 = __shfl_sync(0xffffffffu, mine ? h.w : l0, b);  // l0 | h3
-      const uint32_t ha = half ? s4 : s1, hb = half ? s1 : s2, hc = half ? s2 : s3, lw = half ? s3 : s4;
-      const uint32_t w[2] = {
-          ((odd ? hc : ha) & kHighBits) | ((lw >> (odd ? 4 : 0)) & kLowBits),
-          odd ? (ha & kLowBits) << 2 | (hb & kLowBits) << 4 | (hc & kLowBits) << 6 | ((lw >> 6) & kLowBits)
-              : (hb & kHighBits) | ((lw >> 2) & kLowBits)};
+      uint32_t w[2];
+      group_words(r, s, t, quad, half, odd, w);
       // The scales of columns 2 t and 2 t + 1 (every lane of a quad holds its column's).
       const float fc[2] = {__shfl_sync(0xffffffffu, f[s], 8 * t), __shfl_sync(0xffffffffu, f[s], 8 * t + 4)};
 #pragma unroll

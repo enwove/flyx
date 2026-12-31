@@ -39,6 +39,7 @@
 #include "core/plan/expert_heat.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/resource_walk.h"
+#include "core/plan/sort_value.h"
 #include "core/plan/unified_planner.h"
 #include "core/plan/walk_index.h"
 
@@ -153,6 +154,10 @@ struct HeldWeight {
   int id = -1;
   double density = 0.0;  // ms / byte
 };
+// Whether `a` saves less a byte than `b`: neither where they are equal but for rounding.
+inline bool worth_less(const HeldWeight& a, const HeldWeight& b) {
+  return sort_value(a.density) < sort_value(b.density);
+}
 
 // A layout as far as it is decided.
 struct DecodeDraft {

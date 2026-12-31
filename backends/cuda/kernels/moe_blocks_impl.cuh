@@ -96,12 +96,6 @@ __device__ __forceinline__ float moe_a16h_scale(float m) {
   return __uint_as_float(uint32_t(se + 127) << 23);
 }
 
-// Fixed balanced binary tree over 32 streams: (((0+1)+(2+3))+((4+5)+(6+7))) + ... (matches k_moe_blocks_q8_mma).
-__device__ __forceinline__ float warp_tree_sum(float v) {
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-  return v;
-}
 // warp_tree_sum of 16 streams in a half-warp whose other 16 hold +0.f: the tree 1, 2, 4, 8 within the half (lanes
 // 0..15 and 16..31 alike), then the xor-16 step's addition of the other half's +0.f sum (-0.f becomes +0.f there, as in
 // warp_tree_sum), so moe_dp4a_tile_half gives moe_dp4a_tile's bits.

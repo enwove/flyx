@@ -44,6 +44,7 @@
 
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/int8_tile.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/mbarrier.cuh"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
@@ -104,42 +105,6 @@ struct PassGlu {
   float* q8_d = nullptr;
   int act = 0;
 };
-
-// A warp's 16 MI rows in the order of their scales' reads: lane group g's rows (g, g + 8 of each 16) together.
-template <int MI>
-__device__ __forceinline__ int row_slot(int r) {
-  const int o = r % (16 * MI);
-  return r - o + (o & 7) * 2 * MI + (o >> 3);
-}
-// A warp's 8 NI columns likewise: lane t's (2 t, 2 t + 1 of each 8) together.
-template <int NI>
-__device__ __forceinline__ int col_slot(int c) {
-  const int o = c % (8 * NI);
-  return c - o + ((o & 7) >> 1) * 2 * NI + (o >> 3) * 2 + (o & 1);
-}
-
-__device__ __forceinline__ void ldsm_x4(uint32_t* r, uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(addr));
-}
-// n floats at p (16-byte aligned when n % 4 == 0) into v.
-template <int n>
-__device__ __forceinline__ void lds_floats(const float* p, float* v) {
-  if constexpr (n % 4 == 0) {
-#pragma unroll
-    for (int i = 0; i < n; i += 4) {
-      const float4 q = *reinterpret_cast<const float4*>(p + i);
-      v[i] = q.x, v[i + 1] = q.y, v[i + 2] = q.z, v[i + 3] = q.w;
-    }
-  } else {
-#pragma unroll
-    for (int i = 0; i < n; i += 2) {
-      const float2 q = *reinterpret_cast<const float2*>(p + i);
-      v[i] = q.x, v[i + 1] = q.y;
-    }
-  }
-}
 
 template <class F, int BM, int BN, int WM, int WN, int NS, int SU, bool MBAR, bool BIAS, bool PART, bool GLU>
 __global__ void __launch_bounds__(32 * WM * WN)
@@ -356,7 +321,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
     float da[2 * MI], fw[2 * NI];  // da[2 mi + h]: row g + 8 h of tile mi; fw[2 ni + jj]: column 2 t + jj of tile ni
     auto load = [&](int s) {  // block s's fragments and scales
 #pragma unroll
-      for (int mi = 0; mi < MI; ++mi) ldsm_x4(af[mi], a_ld[mi] + so + 16 * ((2 * s + ha) ^ x7));
+      for (int mi = 0; mi < MI; ++mi) ldmatrix_x4_s(af[mi], a_ld[mi] + so + 16 * ((2 * s + ha) ^ x7));
       if constexpr (PACKED) {
 #pragma unroll
         for (int ni = 0; ni < NI; ++ni) {
@@ -376,7 +341,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
 #pragma unroll
         for (int p = 0; p < NI / 2; ++p) {
           uint32_t q[4];
-          ldsm_x4(q, b_ld[p] + so + 16 * ((2 * s + hb) ^ x7));
+          ldmatrix_x4_s(q, b_ld[p] + so + 16 * ((2 * s + hb) ^ x7));
           bf[2 * p][0] = q[0], bf[2 * p][1] = q[1], bf[2 * p + 1][0] = q[2], bf[2 * p + 1][1] = q[3];
         }
       }
@@ -429,45 +394,8 @@ __global__ void __launch_bounds__(32 * WM * WN)
     }
   }
   if constexpr (GLU) {  // (one run: the launcher's)
-    // This thread's 2 MI rows x NI outputs (sums ni gate, ni + 1 up); a row's largest magnitude among the warp's 16.
-    float (*row_max)[WN] = reinterpret_cast<Q8PassGluSmem<F, BM, BN, WN, NS, SU>*>(smem_raw)->row_max;
-    float a[MI][2][NI / 2][2], m[MI][2];
-#pragma unroll
-    for (int mi = 0; mi < MI; ++mi)
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-#pragma unroll
-        for (int p = 0; p < NI / 2; ++p)
-#pragma unroll
-          for (int jj = 0; jj < 2; ++jj)
-            a[mi][h][p][jj] = eval_glu_act(glu.act, false, acc[mi][2 * p][2 * h + jj], acc[mi][2 * p + 1][2 * h + jj]);
-        float v = fmaxf(fabsf(a[mi][h][0][0]), fabsf(a[mi][h][0][1]));
-#pragma unroll
-        for (int p = 1; p < NI / 2; ++p) v = fmaxf(v, fmaxf(fabsf(a[mi][h][p][0]), fabsf(a[mi][h][p][1])));
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));  // the row's four lanes
-        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-        m[mi][h] = v;
-        if (t == 0) row_max[wm * 16 * MI + mi * 16 + g + 8 * h][wn] = v;
-      }
-    __syncthreads();
-    const int units_out = N >> 5, c0 = glu_col(n0 + wn * 8 * NI);  // the warp's first output
-#pragma unroll
-    for (int mi = 0; mi < MI; ++mi)
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int rt = wm * 16 * MI + mi * 16 + g + 8 * h, r = m0 + rt;
-        const float dg = fmaxf(m[mi][h], row_max[rt][wn ^ 1]) / 127.f;  // the group's: this warp's and its pair's
-        if (r >= M) continue;
-#pragma unroll
-        for (int p = 0; p < NI / 2; ++p) {
-          const int c = c0 + 8 * p + 2 * t;
-          if (c >= N) continue;
-          const int pa = q8_of(a[mi][h][p][0], dg), pb = q8_of(a[mi][h][p][1], dg);
-          *reinterpret_cast<uint16_t*>(glu.q8 + size_t(r) * N + c) =
-              static_cast<uint16_t>(static_cast<uint8_t>(pa) | (static_cast<uint16_t>(static_cast<uint8_t>(pb)) << 8));
-        }
-        if (t == 0 && !(wn & 1) && c0 < N) glu.q8_d[size_t(r) * units_out + (c0 >> 5)] = dg;
-      }
+    float(*row_max)[WN] = reinterpret_cast<Q8PassGluSmem<F, BM, BN, WN, NS, SU>*>(smem_raw)->row_max;
+    glu_tile_q8(acc, row_max, glu.act, m0, n0, wm, wn, g, t, M, N, glu.q8, glu.q8_d);
   }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   }

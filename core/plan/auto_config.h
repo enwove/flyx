@@ -14,15 +14,20 @@
 //      block drafters, or without them where they held it too and their rounds were weighed or where no setup keeps
 //      them; else it takes the best of all quoted.  A block drafter nobody named stays where the model drafts nothing
 //      without it and it costs the model nothing on the GPU (the same caches are quoted without it), or where the
-//      rounds of both, as measured on the model (draft_records), give more tokens a second with it.  Beside the model's
-//      MTP layer a setup that holds everything with it is weighed by those rounds too, and where they were not measured
-//      no setup keeps it: none with it is opened, and the search runs as the load without it would.  Beside it, the
-//      model's MTP layer stays only where the rounds of the two, as measured, give more tokens a second than the block
-//      drafter's alone (the same caches are quoted without it): it costs every prompt its context pass and the prompt
-//      passes the room of its bytes, which no quote of a round sees.  Where the two's records give at most 5% more
-//      tokens a round than the block drafter's alone, the setup with both is not opened: a round with the MTP layer
-//      costs no less, so no quote makes it pay.  Past a setup that holds everything without the block drafter, the
-//      lossier caches are opened for its room alone: one that leaves it out too is not taken;
+//      rounds of both give more tokens a second with it: as measured on the model (draft_records), else, where it
+//      drafts nothing without them, as the quotes rate them by the acceptance a session starts from (what the engine
+//      itself weighs its decode layouts by until replies tell).  Beside the model's MTP layer a setup that holds
+//      everything with it is weighed by those rounds too, and where they were not measured no setup keeps it: none
+//      with it is opened, and the search runs as the load without it would.  Beside it, the model's MTP layer stays
+//      only where the rounds of the two, as measured, give more tokens a second than the block drafter's alone (the
+//      same caches are quoted without it): it costs every prompt its context pass and the prompt passes the room of
+//      its bytes, which no quote of a round sees.  Where the two's records give at most 5% more tokens a round than
+//      the block drafter's alone, the setup with both is not opened: a round with the MTP layer costs no less, so no
+//      quote makes it pay.  Draft trees nobody asked for stay where everything is on the GPU beside them; else the
+//      same caches are quoted with chains, taken where they leave nothing off the GPU or are the better setup (the
+//      room the trees' rounds take can put a layer off the GPU that chains keep there).  Past a setup that holds
+//      everything without the block drafter, the lossier caches are opened for its room alone: one that leaves it out
+//      too is not taken;
 //   4. the setup taken rounds its prompt passes' attention inputs to e4m3 where that is allowed over its K/V
 //      and beside them its routed experts' inputs to MXFP8 where the two together are (prompt_precision).
 //      They change neither what fits nor a round's cost, so no quote weighs them.
@@ -194,9 +199,10 @@ struct SetupFacts {
 struct SetupOption {
   LoadSetup setup;
   bool fallback = false;       // tried only where the format before it does not open: the next finer one
-  bool needs_weights = false;  // taken only with every layer on the GPU: draft trees nobody asked for
+  // Draft trees nobody asked for: where they leave something off the GPU, weighed against the same caches with chains
+  bool trees_offered = false;
   // its block drafters stay where the model drafts nothing without them and they cost it nothing (drafters_cost), or
-  // where the measured rounds of both pay for them
+  // where the rounds of both pay for them
   bool drafters_offered = false;
   std::string why;                // the measurement a lossier setup rests on; "" for the first
   // aggressive's FP8 K/V in place of a model's own binary16, at a loss nobody notices (kDefaultMostKl): a prompt pass's
@@ -218,6 +224,9 @@ struct SetupQuote {
   // Where the context ends, every weight but the embedding table and all of the K/V are on the GPU
   // (plan::holds_weights_and_kv)
   bool all_on_gpu = true;
+  // The tokens a millisecond of the best round where a conversation starts and where the context ends, by the
+  // acceptance a session starts from (Engine::layout_rate; 0: not rated)
+  double start_rate = 0, end_rate = 0;
 };
 
 // The walk over a load's setups.  next() is the setup to open; the engine then says what came of it: take() with its
@@ -261,7 +270,10 @@ class SetupSearch {
   };
   bool beats(const Tried& later, const Tried& best) const;
   double tokens(const Tried& t) const;       // a round's, as measured with the setup's drafters
-  double tokens_a_ms(const Tried& t) const;  // a round's tokens over its mean cost
+  // The tokens a millisecond: a round's as measured over its mean cost, else as the quote rates its rounds (0:
+  // neither).
+  double tokens_a_ms(const Tried& t) const;
+  bool rated(const Tried& a, const Tried& b) const;  // both have a tokens_a_ms
   bool more_to_try() const;
   // The quote holds the whole context with nothing off the GPU but the embedding table.
   bool holds_all(const SetupQuote& q) const { return q.all_on_gpu && q.ctx >= ctx_; }
@@ -277,10 +289,18 @@ class SetupSearch {
   // Of the twins quoted, the one kept: the one with the MTP layer where it beats the one without (a longer context, or
   // rounds that give more tokens a second), else the one without.
   Tried choose_twin(const Tried& with, Tried without) const;
-  // What came of a setup quoted (or of the twin kept): take()'s answer.
+  // Chains with the same caches and block drafters come next: the setup next() gave drafts trees, or chains whose twin
+  // is left.
+  bool chains_next() const;
+  // Of draft trees nobody asked for that leave something off the GPU and the same caches with chains, the one kept:
+  // the chains where they leave nothing, or are the better setup (beats: a longer context or faster rounds), else the
+  // trees.
+  Tried choose_trees(Tried trees, const Tried& chains);
+  // What came of a setup quoted (or of the twin kept), and of the better of trees and chains: take()'s answer.
   bool settle(Tried tried);
+  bool settle_drafters(Tried tried);
   // Quoted: `tried`, or the setup with the block drafters (drafted_) where they stay: the model drafts nothing without
-  // them and they cost the same caches nothing, or the measured rounds of both pay for them.
+  // them and they cost the same caches nothing, or the rounds of both pay for them (tokens_a_ms).
   void enter(Tried tried);
   // The same caches without the block drafters are not quoted: the setup with them stands.
   void keep_drafted();
@@ -293,9 +313,11 @@ class SetupSearch {
   std::vector<Tried> quoted_;
   size_t best_ = 0;  // of quoted_
   // A setup whose block drafters leave something off the GPU, or stand beside the model's MTP layer, until the same
-  // caches are quoted without them; beside draft trees nobody asked for that leave something off the GPU, first with
-  // them in chains, taken where those leave nothing.
+  // caches are quoted without them.
   std::optional<Tried> drafted_;
+  // A setup whose draft trees nobody asked for leave something off the GPU, until the same caches are quoted with
+  // chains.
+  std::optional<Tried> trees_;
   // A setup with the MTP layer beside the block drafters, until its twin without it is quoted.
   std::optional<Tried> twin_;
   bool open_ = false;  // next() gave a setup that neither take() nor refuse() answered

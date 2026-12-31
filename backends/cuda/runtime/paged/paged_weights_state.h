@@ -38,6 +38,19 @@ inline void free_device_ptr(void* p) noexcept {
   if (p) (void)cudaFree(p);
 }
 
+// A device array its holder owns.
+struct DeviceFree {
+  void operator()(void* p) const noexcept { free_device_ptr(p); }
+};
+template <class T>
+using DeviceTable = std::unique_ptr<T[], DeviceFree>;
+template <class T>
+DeviceTable<T> device_table(size_t n) {
+  T* p = nullptr;
+  CK(cuda_alloc_device(&p, n * sizeof(T)));
+  return DeviceTable<T>(p);
+}
+
 // Growable page-locked uint32_t host buffer (route histogram D2H staging for gather/router-hits and profile).
 struct PinnedU32Buf {
   uint32_t* data = nullptr;
@@ -77,8 +90,25 @@ struct DenseObject {
   size_t cpu_lo = 0, cpu_hi = 0;
   bool cpu_split = false;
   bool last_bound_split = false;
-  size_t rest_bytes() const { return packed_bytes - (cpu_hi - cpu_lo); }
-  size_t ring_bytes() const { return cpu_split ? rest_bytes() : packed_bytes; }
+  // The object's first blocks (a layer's attention), whose weights are its first bytes and no other block's: a decode
+  // round reads them, then the rest (its MLP), so the ring copies the two apart (0: one piece).  Never past cpu_lo.
+  size_t lead_blocks = 0;
+  size_t lead_bytes = 0;
+  int lead_slot_of(int block) const {
+    const auto at = std::find(blocks.begin(), blocks.end(), block);
+    return size_t(at - blocks.begin()) < lead_blocks ? 0 : 1;
+  }
+  // As the bound decode plan's ring carries it: ring_bytes() of it, the first ring_lead in slot 0, the others in slot
+  // 1.  An object of one piece lies whole in the slot that the object before it does not end in (take_slots: `last`
+  // that one's slot; returns the one this ends in).
+  size_t ring_lead = 0;
+  size_t ring_bytes() const { return packed_bytes - (cpu_split ? cpu_hi - cpu_lo : 0); }
+  size_t part_bytes(int slot) const { return slot == 0 ? ring_lead : ring_bytes() - ring_lead; }
+  int slot_of(int block) const { return lead_blocks > 0 ? lead_slot_of(block) : ring_lead > 0 ? 0 : 1; }
+  int take_slots(int last) {
+    ring_lead = lead_blocks > 0 ? lead_bytes : last == 1 ? ring_bytes() : 0;
+    return part_bytes(1) > 0 ? 1 : 0;
+  }
   bool currently_resident = false;
   bool currently_cpu_mlp = false;
   bool test_gpu_accessible = false;  // used only by synthetic from_test fixtures
@@ -108,10 +138,10 @@ struct ExpertLayer {
   bool biased = false;
   PagedGroupLayout layout;
   std::vector<ExpertGroupEntry> groups;
-  const uint8_t** dev_bases = nullptr;   // device [n_groups]
-  const uint8_t** dev_hosts = nullptr;   // device [n_groups]
-  uint8_t* dev_resident = nullptr;       // device [n_experts]
-  uint8_t* dev_cpu_ok = nullptr;         // device [n_experts] 0/1: off-GPU & CPU-readable pinned host slab
+  DeviceTable<const uint8_t*> dev_bases;  // [n_groups]
+  DeviceTable<const uint8_t*> dev_hosts;  // [n_groups]
+  DeviceTable<uint8_t> dev_resident;      // [n_experts]
+  DeviceTable<uint8_t> dev_cpu_ok;        // [n_experts] 0/1: off-GPU & CPU-readable pinned host slab
   std::vector<const uint8_t*> baseline_bases;  // fixed-VA / host_read baseline set by bind_paged_weights
   std::vector<const uint8_t*> last_bases;
   std::vector<const uint8_t*> last_hosts;
@@ -120,41 +150,8 @@ struct ExpertLayer {
   uint32_t* route_histogram = nullptr;  // device [2 * n_experts]: [0..E-1] prefill, [E..2*E-1] decode
   std::vector<double> prior_scores;     // normalized logical expert prior probabilities [n_experts] (empty if uniform)
   int resident_experts = 0;
-
-  ExpertLayer() = default;
-  ExpertLayer(const ExpertLayer&) = delete;
-  ExpertLayer& operator=(const ExpertLayer&) = delete;
-  ExpertLayer(ExpertLayer&& o) noexcept
-      : physical_layer(o.physical_layer),
-        weight_layers(std::move(o.weight_layers)),
-        moe_blocks(std::move(o.moe_blocks)),
-        n_experts(o.n_experts),
-        top_k(o.top_k),
-        group_experts(o.group_experts),
-        biased(o.biased),
-        layout(std::move(o.layout)),
-        groups(std::move(o.groups)),
-        dev_bases(std::exchange(o.dev_bases, nullptr)),
-        dev_hosts(std::exchange(o.dev_hosts, nullptr)),
-        dev_resident(std::exchange(o.dev_resident, nullptr)),
-        dev_cpu_ok(std::exchange(o.dev_cpu_ok, nullptr)),
-        baseline_bases(std::move(o.baseline_bases)),
-        last_bases(std::move(o.last_bases)),
-        last_hosts(std::move(o.last_hosts)),
-        last_resident(std::move(o.last_resident)),
-        last_cpu_ok(std::move(o.last_cpu_ok)),
-        route_histogram(std::exchange(o.route_histogram, nullptr)),
-        prior_scores(std::move(o.prior_scores)),
-        resident_experts(o.resident_experts) {}
-  ~ExpertLayer() {
-    for (void* p : {static_cast<void*>(dev_bases), static_cast<void*>(dev_hosts), static_cast<void*>(dev_resident),
-                    static_cast<void*>(dev_cpu_ok)}) {
-      free_device_ptr(p);
-    }
-  }
 };
 
-void bind_paged_group_mats(PagedExpertGroup& pg, const PagedGroupLayout& lo, uint8_t* base, int count);
 void bind_paged_layer_mats(MoeBlock& moe, int n_experts);
 bool is_object_resident(const PagedRuntime& rt, int tid);
 
@@ -236,34 +233,41 @@ struct PagedProfileRecorder {
   bool failed = false;  // a read failed: no more recording for this model, its requests untouched
 };
 
-// The decode dense ring (decode_dense_ring.cpp): two device slots the decode rounds copy a streamed dense object, or the
-// rest of a layer whose MLP the CPU computes, into a layer ahead of its nodes.  The slots are the span of the shared
-// phase pool the bound decode plan names (its stream arena: PagedRuntime::decode_ring_span), so no publish maps or
-// unmaps them: a prompt's arena takes the same granules while no decode plan is bound.  The copies are the paged
-// runtime's TransferEngine's: restores on its background lane (pinned sources chunked on the tail stream, pageable ones
-// staged through the host on the lane's thread), after the compute-stream marks (PassMark::kDecodeRing) of the slot's
-// last reader and of the last round's end.
+// The decode dense ring (decode_dense_ring.cpp): the device room of one layer, in two slots, which the decode rounds
+// copy the streamed dense objects through, and the layers whose MLP the CPU computes without that MLP.  Slot 0 takes
+// their leads (DenseObject::lead_bytes), slot 1 what follows them, each as soon as its last reader is done.  The slots
+// are the span of the shared phase pool the bound decode plan names (its stream arena: PagedRuntime::decode_ring_span),
+// so no publish maps or unmaps them: a prompt's arena takes the same granules while no decode plan is bound.  The
+// copies are the paged runtime's TransferEngine's: restores on its background lane (pinned sources chunked on the tail
+// stream, pageable ones staged through the host on the lane's thread), after the compute-stream marks
+// (PassMark::kDecodeRing) of the slot's last reader and of the last round's end.
 struct DecodeDenseRing {
   static constexpr size_t kSlotAlign = 256;
+  // A part of an object, as a slot holds it.
+  struct Part {
+    int obj = -1;  // dense_objs index (-1: none, a node the ring has nothing to do with)
+    int slot = 0;
+    friend bool operator==(const Part&, const Part&) = default;
+  };
   std::vector<size_t> objs;             // dense_objs indices the bound decode plan streams, and the CPU layers' rests
   std::unordered_set<size_t> member;
-  size_t slot_bytes = 0;                // the largest object of objs (DenseObject::ring_bytes)
-  size_t slot_stride() const { return align_up_256(slot_bytes); }
+  size_t slot_bytes[2] = {0, 0};        // the largest part each slot takes, in kSlotAlign strides
   uint8_t* base = nullptr;              // the plan's span (null: the bound plan has no ring)
+  // Where an object of the ring is bound for as long as the plan is: its lead ends where slot 1 begins.
+  uint8_t* base_of(const DenseObject& obj) const { return base + slot_bytes[0] - obj.ring_lead; }
   // The span was bound by this publish: its first copy follows what the publish issued on the copy lanes over it (a
   // promotion, an eviction's read, the switch's scratch copies).
-  bool fresh = false;
+  bool fresh[2] = {false, false};
   // The last round's end was marked (sequences' rounds run on their own streams: a round's copies follow it).
   bool round_marked = false;
-  int slot_obj[2] = {-1, -1};
-  bool queued = false;                  // a copy submitted to the lane and not yet waited for
-  // The round in flight: its streamed objects in node order and the next one to acquire.
-  std::vector<size_t> order;
-  size_t cursor = 0;
-  int current = -1;
-  int current_slot = -1;
+  uint64_t queued[2] = {0, 0};          // the copy into each slot the compute stream does not follow yet (its lane id)
+  // The round in flight: the parts its nodes read, in their order; the next one to read; what each slot holds or is
+  // being filled with (its place in the order); the part being read (its slot -1: none).
+  std::vector<Part> order;
+  size_t next = 0;
+  size_t held[2] = {0, 0};
+  Part reading;
   bool in_round = false;
-  bool fallback = false;
   uint64_t copies = 0;
   uint64_t copied_bytes = 0;
   uint64_t pageable_copies = 0;
@@ -272,7 +276,7 @@ struct DecodeDenseRing {
     if (base) (void)cudaDeviceSynchronize();
     base = nullptr;
     round_marked = false;
-    queued = false;
+    queued[0] = queued[1] = 0;
   }
 };
 
@@ -316,7 +320,7 @@ struct PagedWeightsState {
   std::vector<const uint8_t*> last_decode_expert_bases;
   std::vector<uint8_t> last_decode_expert_gather;
   uint8_t* last_decode_ring_base = nullptr;
-  size_t last_decode_ring_stride = 0;
+  std::array<size_t, 2> last_decode_ring_slots{};
   std::vector<std::pair<size_t, uint8_t>> last_decode_ring_objs;  // {dense_objs idx, cpu_split}
   bool paged_gather_measured = false;
   PagedGatherRates fused_gather;
@@ -471,6 +475,13 @@ void quiesce_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st);
 // The bytes of a packed dense object (at `base`, its blocks bound there) that hold the MLP the CPU can compute
 // (DenseObject::cpu_lo, cpu_hi): the object's packing, whichever path a plan gives it.
 void note_cpu_mlp(const flyx_bmodel* m, DenseObject& obj, const uint8_t* base);
+// The lead of `obj` (DenseObject::lead_bytes): the cut between two of its blocks that leaves the smaller larger part,
+// among those no block's weights straddle.  `first`: where each block's weights begin, `fixups` how many addresses the
+// blocks before it hold.
+struct BlockStart {
+  size_t offset = 0, fixups = 0;
+};
+void note_ring_lead(DenseObject& obj, const std::vector<BlockStart>& first);
 
 // Cross-TU internal helpers implemented in sibling TUs:
 // cold_cpu_experts.cpp

@@ -2,8 +2,6 @@
 #include "models/inkling2/model_tree.h"
 
 #include <algorithm>
-#include <cstdlib>
-#include <cstring>
 #include <map>
 #include <string>
 #include <utility>
@@ -64,8 +62,9 @@ void add_adapter_items(std::vector<WorkspaceItem>* items, uint64_t r, const Gene
 
 // The staging a step's GEMMs share.  Its input formats are the model's, whichever layer the step runs: the backend lays
 // out one form of it for every step.
-uint64_t gemm_staging_bytes(int rows, int k_max, const GenericWorkspaceDims& ws) {
-  return op_sizing::gemm_scratch_bytes(rows, k_max, ws.q8_parts, ws.f32_rows, /*need_glu=*/false, ws.f32_rows);
+uint64_t gemm_staging_bytes(int rows, int k_max, const GenericWorkspaceDims& ws, bool prefill) {
+  return op_sizing::gemm_scratch_bytes(rows, k_max, ws.q8_parts, ws.f32_rows, /*need_glu=*/false, ws.f32_rows, true, 0,
+                                       prefill ? 0 : ws.proj);
 }
 
 // Compute attention leaf workspace ops using shared op_sizing functions (zero magic constants).
@@ -109,7 +108,7 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
     if (global) attn_items.push_back({"dynamic shortconv taps", kd_b});
   }
   add_adapter_items(&attn_items, r, ws);
-  attn_items.push_back({"GEMM staging", gemm_staging_bytes(rows, int(attn_k_max), ws)});
+  attn_items.push_back({"GEMM staging", gemm_staging_bytes(rows, int(attn_k_max), ws, prefill)});
 
   std::vector<WorkspaceOp> ops;
   if (looped) {
@@ -146,7 +145,7 @@ WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_ra
       {"expert ids", align256(r * top_k * sizeof(int32_t))},
       {"expert weights", align256(r * top_k * sizeof(float))},
       {"MoE execution buffers (or loop control)", std::max(moe_exec_b, ctrl_total_b)},
-      {"GEMM staging", gemm_staging_bytes(rows, int(moe_k_max), ws)},
+      {"GEMM staging", gemm_staging_bytes(rows, int(moe_k_max), ws, prefill)},
   };
   if (!reuse_lm_dead) {
     moe_items.push_back({"router logits", rproj_b});
@@ -177,46 +176,6 @@ PhysicalLayerSpec layer_spec_from_nodes(const ModuleNode& attn, const ModuleNode
 }
 
 }  // namespace
-
-bool classify_layer_tensor(const char* name, int n_phys, LayerTensorInfo* out) {
-  if (!name || !out || std::strncmp(name, "blk.", 4) != 0) return false;
-  const char* after_blk = name + 4;
-  char* dot = nullptr;
-  const long p = std::strtol(after_blk, &dot, 10);
-  if (!dot || dot == after_blk || *dot != '.' || p < 0 || p >= n_phys) return false;
-  const char* suffix = dot + 1;
-  out->layer = int(p);
-  out->suffix = suffix;
-  if (std::strstr(suffix, "_exps") != nullptr) {
-    out->kind = LayerWeightKind::expert;
-    out->is_primary_expert_weight = std::strstr(suffix, "gate_up_exps.weight") != nullptr ||
-                                    std::strstr(suffix, "gate_exps.weight") != nullptr;
-  } else if (std::strncmp(suffix, "ffn_", 4) == 0 || std::strncmp(suffix, "exp_probs_", 10) == 0 ||
-             std::strncmp(suffix, "loop_ffn_", 9) == 0) {
-    out->kind = LayerWeightKind::moe_dense;
-    out->is_primary_expert_weight = false;
-  } else {
-    out->kind = LayerWeightKind::attn_dense;
-    out->is_primary_expert_weight = false;
-  }
-  return true;
-}
-
-void account_layer_tensor(const LayerTensorInfo& info, int32_t dtype, uint64_t bytes, PhysicalLayerSpec* layer) {
-  if (!layer) return;
-  switch (info.kind) {
-    case LayerWeightKind::expert:
-      layer->expert_bytes += bytes;
-      if (info.is_primary_expert_weight) layer->expert_dtype = static_cast<flyx_dtype>(dtype);
-      break;
-    case LayerWeightKind::moe_dense:
-      layer->moe_dense_bytes += bytes;
-      break;
-    case LayerWeightKind::attn_dense:
-      layer->attn_dense_bytes += bytes;
-      break;
-  }
-}
 
 ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_model_desc& desc) {
   common::ModelTreeBuilder tb;

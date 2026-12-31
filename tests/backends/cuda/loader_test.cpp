@@ -61,6 +61,7 @@
 #include "models/drafters/drafter_tree.h"
 #include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
+#include "tests/backends/cuda/expert_destinations.h"
 #include "tests/common/latent_experts.h"
 #include "tests/common/one_block.h"
 
@@ -68,6 +69,12 @@ extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
 namespace flyx::cuda {
 namespace {
+// What one allocation keeps free covers what the driver was measured to need for its size (device_stats.cpp).
+static_assert(allocation_floor(2ull << 20) > 73ull << 20 && allocation_floor(8ull << 20) > 137ull << 20 &&
+              allocation_floor(32ull << 20) > 270ull << 20 && allocation_floor(256ull << 20) > 633ull << 20);
+static_assert(allocation_floor(0) == kPiecesFloor && allocation_floor(255ull << 20) <= kPagedFloor &&
+              allocation_floor(256ull << 20) == kPagedFloor && allocation_floor(SIZE_MAX) == kPagedFloor);
+
 bool refuse_room = false;
 bool room_error = false;  // the room check fails otherwise than for want of memory
 size_t room_calls = 0;    // device_room's checks: device memory asked of the driver
@@ -901,6 +908,24 @@ void scratch_group_room() {
       const Scratch in = group_input(s, 2, 16, int(q8 / 48));
       require(in.q8 == s.q8 + 2 * 16 * (q8 / 48) && in.q8_round_cap == q8 - 2 * 16 * (q8 / 48),
               "group_input: an input's rows after the inputs before it, the room left");
+    }
+}
+
+// A round's scratch holds the partial sums and counters of the model's widest layer in one launch
+// (ScratchRoom::columns), and the core sizes it to the byte (op_sizing::gemm_scratch_bytes).
+void scratch_round_columns() {
+  namespace os = flyx::interfaces::op_sizing;
+  for (int k_max : {4608, 17408})
+    for (int columns : {0, 34816, 39936, 53250}) {
+      ScratchRoom room;
+      room.columns = columns;
+      const size_t bytes = scratch_bytes(16, k_max, true, false, false, false, kPlanesStaged, room);
+      require(bytes == os::gemm_scratch_bytes(16, k_max, true, false, false, false, true, 0, columns),
+              "a round's scratch is what the core sized for its widest layer");
+      unsigned char* base = reinterpret_cast<unsigned char*>(uintptr_t(1) << 40);
+      const Scratch s = scratch_carve(base, bytes, 16, k_max, true, false, false, false, kPlanesStaged, room);
+      require(s.round_count_cap * 8 >= size_t(columns) && s.round_parts_cap == 4 * 16 * 8 * s.round_count_cap,
+              "a split launch takes the widest layer's columns at once");
     }
 }
 
@@ -2903,7 +2928,7 @@ void strata_scratch_rows() {
     s.dry = true;
     s.cap = 1 << 20;
     s.strata.how = {16, 32, 0, 256};
-    strata_scratch(&m, &s, s.strata, rows, 24, 8, 128);
+    strata_scratch(&m, &s, s.strata, {24, 8, 128}, rows);
     return s.strata_lse_bytes;
   };
   require(lse(16) == size_t(16) * 24 * 524288 * 2 && lse(8) * 2 == lse(16),
@@ -5960,6 +5985,19 @@ void env_aliases() {
     std::string err;
     require(parse_options(text, &o, &err) == (want >= 0) && (want < 0 || o.expert_cache_cpu_share == want), text);
   }
+  // A value an option does not take is refused with those it does; a name of the same value reads back as the first
+  // one, and an option a load may set is described wherever it was given.
+  for (const auto& [text, why] :
+       {std::pair{"embed=disk", "embed takes auto, host or gpu, not \"disk\""},
+        std::pair{"graphs=2", "graphs takes 0 or 1, not \"2\""},
+        std::pair{"stage_blocks=0", "stage_blocks takes 1 or more"}, std::pair{"guess=16", "guess takes 0 to 15"}}) {
+    BackendOptions o;
+    std::string err;
+    require(!parse_options(text, &o, &err) && err == why, err.c_str());
+  }
+  require(describe(resolved("vision=cpu,qsa_host_store=0,pdl=0,moe_pairs_f16=0", {})) ==
+              "pdl=0,vision=host,moe_pairs_f16=0,qsa_host_store=exact",
+          "options are described by one name a value, and those given at their default too");
   // ple_unpinned names what a PLE table placed in host memory becomes where it finds no page-locked room; unset, the
   // open's placement decides (bind.cpp: read from its file under FLYX_PLE_AUTO, a copy under FLYX_PLE_HOST).
   require(BackendOptions{}.ple_unpinned == -1, "ple_unpinned left to the open's placement by default");
@@ -8392,6 +8430,9 @@ void capture_only_seq_not_in_active_seqs() {
 // expert_into allocates no plane (the model's device and host bytes stay 0); it refuses MXFP4 with MXFP8 inputs, a
 // destination of other strides, and weights expert_mat uploaded already.
 void expert_group_delivery() {
+  using test::expert_destinations;
+  using test::ExpertDestinations;
+  using test::ExpertGroupBase;
   struct WeightSpec {
     const char* name;
     int dtype;
@@ -8400,7 +8441,7 @@ void expert_group_delivery() {
   };
   struct ProjSpec {
     std::vector<int> ws;
-    GroupProjection role;
+    ExpertDestination ExpertDestinations::*role;
   };
   uint32_t h = 2166136261u;
   auto next = [&] { return h = h * 1664525u + 1013904223u; };
@@ -8477,7 +8518,9 @@ void expert_group_delivery() {
     const Planes* up = nullptr;
     const Planes* dn = nullptr;
     for (size_t j = 0; j < projs.size(); ++j)
-      (projs[j].role == GroupProjection::gate_up ? gu : projs[j].role == GroupProjection::up ? up : dn) = &ref[j];
+      (projs[j].role == &ExpertDestinations::gate_up ? gu
+       : projs[j].role == &ExpertDestinations::up    ? up
+                                                     : dn) = &ref[j];
     require(gu && dn, "a layer of gate|up (or gate) and down");
     const PagedProjectionBytes* up_bytes = up ? &up->bytes : nullptr;
     // The group objects: expected bytes as copy_group_to_host lays them, and the objects expert_into fills (odd groups
@@ -8490,18 +8533,18 @@ void expert_group_delivery() {
       const int first = int(g * G), count = int(std::min(G, E - g * G));
       const PagedGroupOffsets o = paged_group_offsets(count, gu->bytes, up_bytes, dn->bytes);
       expected[g].assign(o.bytes, 0xA5);
-      auto lay = [&](const Planes& p, size_t data_off, size_t scales_off, size_t rs_off) {
-        std::memcpy(expected[g].data() + data_off, p.data.data() + size_t(first) * p.bytes.data,
+      auto lay = [&](const Planes& p, const PagedPlaneOffsets& at) {
+        std::memcpy(expected[g].data() + at.data, p.data.data() + size_t(first) * p.bytes.data,
                     size_t(count) * p.bytes.data);
         if (p.bytes.scales)
-          std::memcpy(expected[g].data() + scales_off, p.scales.data() + size_t(first) * p.bytes.scales,
+          std::memcpy(expected[g].data() + at.scales, p.scales.data() + size_t(first) * p.bytes.scales,
                       size_t(count) * p.bytes.scales);
         if (o.has_rs && p.bytes.rs)
-          std::memcpy(expected[g].data() + rs_off, p.rs.data() + first, size_t(count) * sizeof(float));
+          std::memcpy(expected[g].data() + at.rs, p.rs.data() + first, size_t(count) * sizeof(float));
       };
-      lay(*gu, o.gu_data, o.gu_scales, o.gu_rs);
-      if (up) lay(*up, o.up_data, o.up_scales, o.up_rs);
-      lay(*dn, o.dn_data, o.dn_scales, o.dn_rs);
+      lay(*gu, o.gu);
+      if (up) lay(*up, o.up);
+      lay(*dn, o.dn);
       if (g % 2) {
         CK(cudaMalloc(&device[g], o.bytes));
         CK(cudaMemset(device[g], 0xA5, o.bytes));
@@ -8520,8 +8563,8 @@ void expert_group_delivery() {
       for (const ProjSpec& p : projs) loader.expert_ahead(p.ws, int(E), false);
       ahead = fake.begun;
     }
-    for (const ProjSpec& p : projs)
-      loader.expert_into(p.ws, expert_group_destination(int(E), int(G), bases, gu->bytes, up_bytes, dn->bytes, p.role));
+    const ExpertDestinations dest = expert_destinations(int(E), int(G), bases, gu->bytes, up_bytes, dn->bytes);
+    for (const ProjSpec& p : projs) loader.expert_into(p.ws, dest.*p.role);
     require(m.bytes == 0 && m.host_bytes == 0, (std::string(what) + ": expert_into allocates no plane").c_str());
     loader.finish();
     bool same = true;
@@ -8554,45 +8597,45 @@ void expert_group_delivery() {
 
   run("Q4_K experts with a scale an expert, 6 in groups of 4", 6, 4,
       {{"gate_up", FLYX_DT_GGML_Q4_K, 40, 512, true}, {"down", FLYX_DT_GGML_Q4_K, 24, 256, true}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, false);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, false);
   run("IQ4_XS experts, 5 in groups of 2", 5, 2,
       {{"gate_up", FLYX_DT_GGML_IQ4_XS, 24, 256, false}, {"down", FLYX_DT_GGML_IQ4_XS, 16, 512, false}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);
   run("GGML NVFP4 experts, 7 in groups of 3 (down without a scale tensor)", 7, 3,
       {{"gate_up", FLYX_DT_GGML_NVFP4, 32, 128, true}, {"down", FLYX_DT_GGML_NVFP4, 16, 192, false}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);
   run("Q4_K gate and up stacked expert by expert, 5 in groups of 2", 5, 2,
       {{"gate", FLYX_DT_GGML_Q4_K, 16, 256, false},
        {"up", FLYX_DT_GGML_Q4_K, 16, 256, false},
        {"down", FLYX_DT_GGML_Q4_K, 24, 256, false}},
-      {{{0, 1}, GroupProjection::gate_up}, {{2}, GroupProjection::down}}, true);
+      {{{0, 1}, &ExpertDestinations::gate_up}, {{2}, &ExpertDestinations::down}}, true);
   run("NVFP4 gate, up and down stored apart, 9 in groups of 4", 9, 4,
       {{"gate", FLYX_DT_GGML_NVFP4, 24, 128, true},
        {"up", FLYX_DT_GGML_NVFP4, 24, 128, true},
        {"down", FLYX_DT_GGML_NVFP4, 16, 256, true}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::up}, {{2}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::up}, {{2}, &ExpertDestinations::down}}, true);
   // 16 x 2048 rows of 2304 payload and 192 scale bytes: about 2.3 staging slots, chunks ending inside groups.
   run("Q4_K experts over two staging slots, 16 in groups of 6", 16, 6,
       {{"gate_up", FLYX_DT_GGML_Q4_K, 2048, 4096, true}, {"down", FLYX_DT_GGML_Q4_K, 64, 256, false}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);
   run("BF16 experts with a scale an expert, 6 in groups of 4", 6, 4,
       {{"gate_up", FLYX_DT_BF16, 40, 136, true}, {"down", FLYX_DT_BF16, 24, 72, false}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);
   run("F32 gate|up beside an F16 down, one a group", 5, 1,
       {{"gate_up", FLYX_DT_F32, 24, 128, false}, {"down", FLYX_DT_F16, 16, 96, true}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);
   run("BF16 gate and up stacked expert by expert beside an NVFP4 down, 7 in groups of 3", 7, 3,
       {{"gate", FLYX_DT_BF16, 16, 128, false},
        {"up", FLYX_DT_BF16, 16, 128, false},
        {"down", FLYX_DT_GGML_NVFP4, 24, 128, false}},
-      {{{0, 1}, GroupProjection::gate_up}, {{2}, GroupProjection::down}}, true);
+      {{{0, 1}, &ExpertDestinations::gate_up}, {{2}, &ExpertDestinations::down}}, true);
   run("F32 gate, up and down stored apart, 9 in groups of 4", 9, 4,
       {{"gate", FLYX_DT_F32, 24, 64, true}, {"up", FLYX_DT_F32, 24, 64, true}, {"down", FLYX_DT_F32, 16, 96, true}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::up}, {{2}, GroupProjection::down}}, false);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::up}, {{2}, &ExpertDestinations::down}}, false);
   // 16 x 512 rows of 8,192 payload bytes, of 16,384 in the file: a chunk is as many rows as one read holds.
   run("F32 experts over staging slots, 16 in groups of 6", 16, 6,
       {{"gate_up", FLYX_DT_F32, 512, 4096, true}, {"down", FLYX_DT_BF16, 64, 256, false}},
-      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+      {{{0}, &ExpertDestinations::gate_up}, {{1}, &ExpertDestinations::down}}, true);
 
   // Refusals: MXFP4 with MXFP8 inputs, other strides (of blocks and of bf16 rows), weights expert_mat uploaded.
   {
@@ -8722,6 +8765,7 @@ int main(int argc, char** argv) {
     residual_query_extent();
     scratch_planes();
     scratch_group_room();
+    scratch_round_columns();
     tuning_ahead_blocks();
     tuning_resolved();
     tuning_attn_far();

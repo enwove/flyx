@@ -251,7 +251,7 @@ constexpr int kLoopControlGates = 3;
 
 namespace detail {
 constexpr uint64_t kQ8PrefillTiles = 4096;
-constexpr uint64_t kRoundPartsColumns = 36864;
+constexpr uint64_t kRoundPartsColumns = 36864;  // at least: a round's widest layer has its own
 constexpr uint64_t kSideStreamColumns = 2048;
 constexpr int kPrefillAttentionSplits = 8;
 constexpr int kRoundAttentionSplits = 64;
@@ -272,10 +272,12 @@ inline uint64_t gemm_plane_gap_elems(int k) {
 // ---- GEMM staging scratch -----------------------------------------------------------------------
 
 // Exact 256-aligned size of GEMM staging scratch (handles both >16-row prefill and <=16-row decode).
+// round_columns: a round's widest layer, its head aside (ScratchRoom::columns; 0: a prompt pass's scratch).
 inline uint64_t gemm_scratch_bytes(int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
                                    bool need_glu = false, bool need_q4 = false, bool planes_staged = true,
-                                   uint64_t planes_at = 0) {
+                                   uint64_t planes_at = 0, int round_columns = 0) {
   if (rows <= 0 || k_max <= 0) return 0;
+  const uint64_t split_columns = std::max(detail::kRoundPartsColumns, align_up(uint64_t(round_columns), 8));
   const uint64_t km = uint64_t(std::max(64, round_up_64(k_max)));
   const uint64_t r = uint64_t(rows);
   const uint64_t planes_rows = std::min<uint64_t>(r, FLYX_MAX_ROWS);
@@ -297,7 +299,7 @@ inline uint64_t gemm_scratch_bytes(int rows, int k_max, bool q8_parts = true, bo
     c.take(planes_elems, sizeof(uint16_t), kBufferAlignBytes);
   }
   c.take(align_up(std::max<uint64_t>(r, FLYX_MAX_ROWS), 4), sizeof(float), 16);
-  c.take(detail::kRoundPartsColumns / 8, sizeof(int32_t), 16);
+  c.take(split_columns / 8, sizeof(int32_t), 16);
   if (rows > FLYX_MAX_ROWS && q8_parts) c.take(detail::kQ8PrefillTiles, sizeof(int32_t), 16);
   if (q8_parts) c.take(detail::kSideStreamColumns / 8, sizeof(int32_t), 16);
   const uint64_t work = align_up(c.at, kBufferAlignBytes);
@@ -321,7 +323,7 @@ inline uint64_t gemm_scratch_bytes(int rows, int k_max, bool q8_parts = true, bo
   ca.take(km, sizeof(float), 256);                                  // q8_glu_sums
   ca.take(uint64_t(FLYX_MAX_ROWS) * km, sizeof(int8_t), 256);       // q8_glu
   if (q8_parts) {
-    ca.take(uint64_t(4) * FLYX_MAX_ROWS * detail::kRoundPartsColumns, sizeof(float), kBufferAlignBytes);
+    ca.take(uint64_t(4) * FLYX_MAX_ROWS * split_columns, sizeof(float), kBufferAlignBytes);
     ca.take(uint64_t(4) * FLYX_MAX_ROWS * detail::kSideStreamColumns, sizeof(float), kBufferAlignBytes);
   }
   uint64_t end = std::max(cb.at, ca.at);
@@ -617,7 +619,8 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
   const auto a = [](uint64_t bytes) { return align_up(bytes, kBufferAlignBytes); };
   const bool overlay = prefill && d.moe_experts > 0;
   const int s_rows = op_sizing::scratch_rows(rows, d);
-  out.prefix = a(gemm_scratch_bytes(s_rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows));
+  out.prefix = a(gemm_scratch_bytes(s_rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows, true, 0,
+                                    prefill ? 0 : d.proj));
   if (prefill && s_rows > FLYX_MAX_ROWS && d.decode_once_scales_bytes > 0)
     out.prefix += a(d.decode_once_codes_bytes) + a(d.decode_once_scales_bytes);
   const int index = index_rows(d);
@@ -698,7 +701,8 @@ inline uint64_t head_op_workspace_bytes(int rows, int hidden, const GenericWorks
   if (rows <= 0 || hidden <= 0) return 0;
   const auto a = [](uint64_t bytes) { return align_up(bytes, kBufferAlignBytes); };
   const int km = d.k_max > 0 ? std::max(64, std::min(round_up_64(d.k_max), round_up_64(hidden))) : round_up_64(hidden);
-  uint64_t b = a(gemm_scratch_bytes(rows, km, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows));
+  uint64_t b = a(gemm_scratch_bytes(rows, km, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows, true, 0,
+                                    prefill ? 0 : d.proj));
   if (prefill && rows > FLYX_MAX_ROWS && d.decode_once_scales_bytes > 0)
     b += a(d.decode_once_codes_bytes) + a(d.decode_once_scales_bytes);
   b += a(uint64_t(rows) * uint64_t(hidden) * sizeof(float));

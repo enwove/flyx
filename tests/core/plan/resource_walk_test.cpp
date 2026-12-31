@@ -2093,18 +2093,18 @@ int main() {
               pflat.objects[size_t(dkv)].keep == FLYX_RES_KEEP_LENT && pflat.objects[size_t(dkv)].resident == 0 &&
               sflat.objects[size_t(mst)].keep == FLYX_RES_KEEP_LENT,
           "the flat plan lends the session's state with nothing to lend, never a resident slot");
-    check(plan::lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::model) &&
-              plan::lives_in_decode_seq_allocation(ObjectKind::recurrent_state, OwnerKind::layer) &&
-              !plan::lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::visit) &&
-              !plan::lives_in_decode_seq_allocation(ObjectKind::kv_draft, OwnerKind::model) &&
-              !plan::lives_in_decode_seq_allocation(ObjectKind::dense_weights, OwnerKind::model),
+    check(lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::model) &&
+              lives_in_decode_seq_allocation(ObjectKind::recurrent_state, OwnerKind::layer) &&
+              !lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::visit) &&
+              !lives_in_decode_seq_allocation(ObjectKind::kv_draft, OwnerKind::model) &&
+              !lives_in_decode_seq_allocation(ObjectKind::dense_weights, OwnerKind::model),
           "the decode sequence allocation holds rows, taps and non-visit K/V and state only");
-    check(!plan::lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::drafter) &&
-              !plan::held_by_session(ObjectKind::kv_exact, OwnerKind::drafter) &&
-              plan::held_by_session(ObjectKind::kv_exact, OwnerKind::model) &&
-              plan::held_by_session(ObjectKind::recurrent_state, OwnerKind::layer) &&
-              !plan::held_by_session(ObjectKind::kv_exact, OwnerKind::visit) &&
-              !plan::held_by_session(ObjectKind::row_result, OwnerKind::model),
+    check(!lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::drafter) &&
+              !held_by_session(ObjectKind::kv_exact, OwnerKind::drafter) &&
+              held_by_session(ObjectKind::kv_exact, OwnerKind::model) &&
+              held_by_session(ObjectKind::recurrent_state, OwnerKind::layer) &&
+              !held_by_session(ObjectKind::kv_exact, OwnerKind::visit) &&
+              !held_by_session(ObjectKind::row_result, OwnerKind::model),
           "a drafter's paged K/V planes are the plan's, like a visit's; the session holds the rest of K/V and state");
   }
   {

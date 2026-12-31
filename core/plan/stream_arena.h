@@ -29,9 +29,8 @@ namespace flyx::plan {
 inline constexpr uint64_t kStreamArenaAlignBytes = 256;
 // Windows/CUDA WDDM VMM granule size used when reporting legacy map/unmap granule counts avoided by the arena.
 inline constexpr uint64_t kLegacyVmmGranuleBytes = 2ull << 20;
-// Bit position for per-step workspace in active_classes_mask (matches backends/cuda/runtime/paged/object_table.h
-// ObjectClass::workspace == 12; pinned by static_assert there).
-inline constexpr uint32_t kWorkspaceClassBit = 1u << 12;
+// The steps' workspace in active_classes_mask.
+inline constexpr uint32_t kWorkspaceClassBit = 1u << int(interfaces::ObjectKind::workspace);
 
 enum class StreamArenaStrategy : uint8_t {
   // Offline static interval packing: sort all lifetime blocks by (bytes desc, duration desc, first_live_step asc) and

@@ -494,7 +494,7 @@ uint64_t ws(const ModuleNode& n, int rows, bool prefill) { return n.scratch_fn(r
 void check_session_drafter_kv_unplanned(const ResourceManifest& m, int planes, const std::string& drafter) {
   const auto held = [&](int id) {
     const ResourceObject& o = m.objects[size_t(id)];
-    return plan::held_by_session(o.kind, o.owner.kind);
+    return held_by_session(o.kind, o.owner.kind);
   };
   ResourceManifest bare = m;
   for (auto& st : bare.steps) std::erase_if(st.uses, [&](const StepUse& u) { return held(u.object); });
@@ -612,7 +612,7 @@ void check_paged_drafter_kv() {
       const ResourceObject& o = dm.objects[size_t(dp[side])];
       shaped = o.name == std::string("drafter K/V 0 ") + (side == 0 ? "K" : "V") && o.owner.index == 0 &&
                o.part == interfaces::drafter_kv_part(0, int(side)) && o.bytes == kPlaneBytes && o.persistent &&
-               !plan::held_by_session(o.kind, o.owner.kind);
+               !held_by_session(o.kind, o.owner.kind);
     }
     check(shaped, tag + "a paged drafter cache: the drafter's K and V planes, part 2 x ordinal + side, both layers stacked");
     check(layer_uses(dm, StepKind::drafter_round, lead),

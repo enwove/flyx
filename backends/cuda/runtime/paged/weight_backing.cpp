@@ -51,7 +51,7 @@ void place_group(WeightLoad& load, ExpertItem& it, int gi) {
   g.first_expert = int(rec.expert_first);
   g.count = int(rec.expert_count);
   g.layout = g.count == it.layer.group_experts ? it.layer.layout : paged_group_layout(*it.described, g.count);
-  g.packed_bytes = g.layout.group_bytes;
+  g.packed_bytes = g.layout.bytes;
   g.slab_bytes = rec.logical_bytes;
   if (g.packed_bytes > g.slab_bytes) {
     throw std::out_of_range("paged bind_weights: " + rec.name + " packed bytes (" + std::to_string(g.packed_bytes) +

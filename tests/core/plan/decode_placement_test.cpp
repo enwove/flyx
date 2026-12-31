@@ -22,6 +22,7 @@
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/decode_placement.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/sort_value.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -194,14 +195,14 @@ void test_index() {
   const PlacementIndex t = plan::index_placement(x.m, all_weights(x.m), moe_of);
   check(t.weights.size() == size_t(kLayers) + 3 && t.groups.size() == size_t(kLayers),
         "one entry a movable weight, a layer's expert objects one group, K/V not placed");
-  const auto visits = [&](int id) {
-    for (const PlacementIndex::Weight& w : t.weights)
+  const auto visits = [](const PlacementIndex& index, int id) {
+    for (const PlacementIndex::Weight& w : index.weights)
       if (w.id == id) return w.visits;
     return -1;
   };
-  check(visits(x.embed) == 2, "the tied head's read is the embedding's 2nd visit");
-  check(visits(x.head) == 1 && visits(x.dense[2]) == 1, "a weight one step reads has one visit");
-  check(visits(x.drafter) == 0, "a weight no step reads is indexed, read 0 times");
+  check(visits(t, x.embed) == 2, "the tied head's read is the embedding's 2nd visit");
+  check(visits(t, x.head) == 1 && visits(t, x.dense[2]) == 1, "a weight one step reads has one visit");
+  check(visits(t, x.drafter) == 0, "a weight no step reads is indexed, read 0 times");
   bool groups_ok = true;
   for (const PlacementIndex::Group& g : t.groups) {
     groups_ok = groups_ok && g.experts.size() == size_t(kExpertObjects) && g.top_k == 2 && g.visits == 1 &&
@@ -215,7 +216,7 @@ void test_index() {
   for (int r = 0; r < 3; ++r) loop.m.steps.push_back(loop.m.steps[1]);
   const PlacementIndex l = plan::index_placement(loop.m, all_weights(loop.m), moe_of);
   check(l.weights.size() == t.weights.size() && l.groups.size() == t.groups.size() && l.groups[0].visits == 4 &&
-            l.weights[1].id == loop.dense[0] && l.weights[1].visits == 4,
+            visits(l, loop.dense[0]) == 4,
         "a looped layer's weights are indexed once, read every time round");
 }
 
@@ -247,7 +248,8 @@ void test_round() {
   r.granule = 2 * kMiB;
   const DecodePlacement one = r.place(t);
   check(one.ok && !one.resident.empty() && r.held_bytes(one) <= r.room, "residents fit the room");
-  check(std::is_sorted(one.density.rbegin(), one.density.rend()) && one.density.back() > 0.0,
+  const auto less = [](double a, double b) { return plan::sort_value(a) < plan::sort_value(b); };
+  check(std::is_sorted(one.density.rbegin(), one.density.rend(), less) && one.density.back() > 0.0,
         "residents densest first (the least valuable trimmed first), each worth something");
   check(!holds(one, x.drafter), "the unread drafter is not held");
 
@@ -289,11 +291,31 @@ ResourceManifest dense_manifest(const std::vector<uint64_t>& bytes) {
 }
 
 void test_whole_weights() {
-  // Equal savings: the first read are held, in that order.
+  // Equal savings: the layers left out lie spread over the round, whatever their number and sizes (their slots'
+  // padding is no reason to hold one before another), and less room leaves out the same ones and more.
   const ResourceManifest same = dense_manifest(std::vector<uint64_t>(6, 4 * kMiB));
   PlacementIndex t = plan::index_placement(same, all_weights(same), moe_of);
-  check(Round(same, 14 * kMiB).place(t).resident == std::vector<int>({0, 1, 2}),
-        "equal savings: first read, first held");
+  const std::vector<int> three = Round(same, 14 * kMiB).place(t).resident;
+  const std::vector<int> five = Round(same, 20 * kMiB).place(t).resident;
+  check(three.size() == 3 && five.size() == 5 && std::equal(three.begin(), three.end(), five.begin()),
+        "equal savings: what a smaller room holds, a larger one holds first");
+  for (const int layers : {24, 52, 65}) {
+    std::vector<uint64_t> bytes;
+    for (int l = 0; l < layers; ++l) bytes.push_back(200 * kMiB + uint64_t(l * 37 % 11) * 100003);
+    const ResourceManifest m = dense_manifest(bytes);
+    PlacementIndex index = plan::index_placement(m, all_weights(m), moe_of);
+    const DecodePlacement a = Round(m, uint64_t(layers - 5) * 202 * kMiB).place(index);
+    std::vector<uint8_t> held(size_t(layers), 0);
+    for (int id : a.resident) held[size_t(m.objects[size_t(id)].owner.index)] = 1;
+    int nearest = layers;
+    for (int l = 0, before = -layers; l < layers; ++l) {
+      if (held[size_t(l)]) continue;
+      nearest = std::min(nearest, l - before);
+      before = l;
+    }
+    check(a.ok && int(a.resident.size()) < layers && nearest >= layers / 10,
+          "the layers left out lie spread over the round");
+  }
 
   // The denser weight leaves room that the larger one beside it cannot use: the larger one alone saves more.
   const ResourceManifest two = dense_manifest({6 * kMiB, 10 * kMiB, 1 * kMiB});
@@ -647,8 +669,8 @@ void test_qwen_scale() {
     const ResourceObject& a = m.objects[size_t(steady.resident[i - 1])];
     const ResourceObject& b = m.objects[size_t(steady.resident[i])];
     const bool same_layer = a.owner.kind == b.owner.kind && a.owner.index == b.owner.index;
-    ranked = ranked && (steady.density[i] < steady.density[i - 1] ||
-                        (steady.density[i] == steady.density[i - 1] && (!same_layer || b.prior_heat <= a.prior_heat)));
+    const float before = plan::sort_value(steady.density[i - 1]), here = plan::sort_value(steady.density[i]);
+    ranked = ranked && (here < before || (here == before && (!same_layer || b.prior_heat <= a.prior_heat)));
   }
   check(ranked, "residents by density, a segment's experts hottest first");
   const auto [update_ms, update] = timed(true);

@@ -1636,7 +1636,7 @@ void paged_draft_scratch_case(const flyx_backend_api* api, const flyx::interface
   if (!s) return;
   const bool draft_bound =
       std::any_of(s->kv.begin(), s->kv.end(), [](const KvBuf& kb) { return kb.paged_draft_id >= 0; });
-  check(draft_bound && s->paged_strata_nh > 0, at + ": the sequence binds a paged draft its strata attention reads");
+  check(draft_bound && s->paged_strata.nh > 0, at + ": the sequence binds a paged draft its strata attention reads");
   check(s->paged_strata_buf == nullptr && s->paged_strata_buf_bytes == 0 && !s->sparse_kv_fetcher,
         at + ": the live build allocates neither the scratch nor a sparse fetcher before the draft activates");
   check(s->dev_arena_off == s->dev_arena_cap, at + ": the live arena reserves no space for the lazy buffers");

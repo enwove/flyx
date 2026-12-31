@@ -376,7 +376,7 @@ void hold_within_budget(const DecodeTask& t, std::vector<HeldWeight> chosen, Dec
   WalkResult walked = t.walk(trial);
   if (!fits_device(t, walked)) {
     std::stable_sort(chosen.begin(), chosen.end(),
-                     [](const HeldWeight& a, const HeldWeight& b) { return a.density > b.density; });
+                     [](const HeldWeight& a, const HeldWeight& b) { return worth_less(b, a); });
     while (walked.valid && !chosen.empty() && !fits_device(t, walked)) {
       uint64_t over = walk_held_vram(walked) - t.budgets.device_bytes;
       while (over && !chosen.empty()) {

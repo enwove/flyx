@@ -29,9 +29,9 @@ bool layer_separate(const flyx_bmodel* m, const ExpertLayer& el) {
 // A layer as the probe runs it: the block's own (paged_gather_layer), on the layer's tables.
 PagedGatherLayer probe_layer(const ExpertLayer& el, const MoeBlock& moe) {
   PagedGatherLayer l = paged_gather_layer(moe);
-  l.group_bases = el.dev_bases;
-  l.group_hosts = el.dev_hosts;
-  l.resident = el.dev_resident;
+  l.group_bases = el.dev_bases.get();
+  l.group_hosts = el.dev_hosts.get();
+  l.resident = el.dev_resident.get();
   l.group_experts = el.group_experts;
   return l;
 }
@@ -102,8 +102,9 @@ struct ProbeResources {
 void upload_probe_tables(TransferLanes& lanes, const ExpertLayer& el, const std::vector<const uint8_t*>& bases,
                          const std::vector<uint8_t>& resident) {
   (void)lanes.h2d([&](cudaStream_t s) {
-    copy_on_stream(el.dev_bases, bases.data(), bases.size() * sizeof(const uint8_t*), cudaMemcpyHostToDevice, s);
-    copy_on_stream(el.dev_resident, resident.data(), resident.size() * sizeof(uint8_t), cudaMemcpyHostToDevice, s);
+    copy_on_stream(el.dev_bases.get(), bases.data(), bases.size() * sizeof(const uint8_t*), cudaMemcpyHostToDevice, s);
+    copy_on_stream(el.dev_resident.get(), resident.data(), resident.size() * sizeof(uint8_t), cudaMemcpyHostToDevice,
+                   s);
   });
   lanes.sync(FenceStream::kH2DCritical);
 }

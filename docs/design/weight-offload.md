@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 156. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 157. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -87,6 +87,8 @@ the optional `trim` callback null. The shared KV pools still reclaim idle pages 
 The head and the dense layers compete for the device's room by the time a round saves for each byte held there. Off the
 device the head is read in place on every round. A dense layer whose MLP the CPU may run costs what that path costs, not
 its read over the link, so where layers' MLPs run on the CPU the head stays on the device ahead of them.
+The CPU reads those weights beside the ring's copies of other layers, so its rate is at most what the machine's DDR
+envelope (`runtime/offload/ddr_envelope.h`) shows the CPU reading beside the GPU's reads.
 
 ## Drafter weights
 
@@ -751,20 +753,26 @@ machine's measured rates and no row threshold (`core/plan/dense_offload.h`):
   `rest bytes / H2D rate`. An automatic choice needs both the layer's and the machine's evidence that the CPU's sums
   are the GPU's bits (Gate 4); `force_host_compute` takes it wherever it runs.
 
-The ring has two device slots, each the size of the largest object it carries. A round starts by copying its first
-object; each object waits for its copy before its first node, and the next object's copy then starts into the other
-slot, whose last reader, the object before, is done. A copy so runs beside whatever runs from one ring object's start
-to the next one's: a CPU layer's MLP hides the next layer's rest, and a whole layer's copy hides only where the layer
-before it takes as long. The planner prices a round as that timeline (`dense_ring_round_ms`): the steps' serial times
-in order, each ring object waiting for its copy, no copy advancing beside a step that reads weights in place over the
-link. It takes the cheapest round: every prefix of the overflow layers sorted by what streaming saves a copy
-millisecond is priced, the streamed ones of the group of equal layers at the cut spread evenly through it (each then
-copies beside a layer that is not streamed), plus the ring's room, what the least valuable residents of two slots save
-a round (two of the largest layer when anything streams, else two of the largest rest). A pinned budget too small for
+The ring holds the room of about one layer, in two device slots. A layer is copied in two parts, each into a slot of
+its own: the weights its first blocks read (its attention, `DenseObject::lead_bytes`) and the rest (its MLP). While a
+layer's MLP runs from the one slot, the next streamed layer's attention lands in the other, and its MLP follows once
+this one's is done: a slot is filled again as soon as the part it held is read, so whatever runs until the next
+streamed layer hides its copies. A slot is the largest part it takes, and a layer lies whole across the two, its
+attention ending where the MLP's slot begins, so its blocks keep one address. A layer that cannot be cut (one block, or
+blocks that share weights) is copied whole into the slot that the ring's layer before it does not end in, and two such
+layers take the room of two.
+
+The planner prices a round as that timeline (`dense_ring_round`): the steps' serial times in order, each part waiting
+for its copy, the copies one after the other on the link, none advancing beside a step that reads weights in place over
+it. It takes the cheapest round: every prefix of the overflow layers sorted by what streaming saves a copy millisecond
+is priced, the streamed ones of the group of equal layers at the cut spread evenly through it (each then copies beside
+layers that are not streamed), plus the ring's room, what the least valuable residents of that many bytes save a round
+(the streamed layers' slots when anything streams, else those of the CPU layers' rests). A pinned budget too small for
 every overflow copy puts the rest in pageable memory, and a pageable dense copy is always streamed (no kernel reads
 pageable memory in place). With nothing dense off the device, or `FLYX_DECODE_STREAM` off and no CPU path, the
 layout is the solve's that reads every overflow weight in place. Rounds of a plan whose ring carries anything run
-eagerly (no captured graph) and one sequence at a time. A launch issues each object the ring carries once its copy
+one sequence at a time, their graph cut into segments where the ring turns: ahead of each part, and after one whose slot
+a later layer takes. A launch issues each part the ring carries once its copy
 lands, so it keeps pace with the device's progress through the round ahead, and a round launched behind another holds
 the read of the one ahead until it is issued, a round late. A reply's rounds so go out one at a time until the client
 has been shown its first output (`PlanAllocator::decode_ring`, `GenerateRequest::shown`); past it two in flight keep the
@@ -785,19 +793,19 @@ costs (`plan::LayoutRental`, as for the drafters' layouts), weighing the drafter
 
 The ring's copies are the paged runtime's `TransferEngine`'s: restore jobs on its background lane that report no
 completion (`RestoreJob::report`), a pinned source in paced chunks on the tail stream and a pageable one staged
-through the host's ring on the lane's own thread, so the compute thread launches layer `i` while layer `i + 1`
-copies and waits (`BackgroundLane::wait_idle`, then a stream wait) only when it reaches it. Each copy follows the
+through the host's ring on the lane's own thread, so the compute thread launches a layer while the next one's parts
+copy and waits (`BackgroundLane::wait_issued`, then a stream wait on the copy's event) only when it reaches one. Each copy follows the
 compute stream's marks of its slot's last reader and of the last round's end (`PassMark::kDecodeRing`), whichever
 sequence's stream ran it. On the device the ring takes the walk's arena share of the decode peak (a decode plan
-streams nothing else and keeps its workspace out of its arena): `decode_ring_bytes` (`core/plan/dense_offload.h`), two
-256-byte strides of the largest object it carries, is inside `held_peak_bytes`, so the device budget holds it. The
+streams nothing else and keeps its workspace out of its arena): `decode_ring_bytes` (`core/plan/dense_offload.h`), the
+two slots in 256-byte strides, is inside `held_peak_bytes`, so the device budget holds it. The
 ring's slots are the decode plan's stream arena, a span of the shared phase pool that `PlanAllocator` places above
 the decode slots, where a prompt's arena lands too when no hole between the slots is as wide: a prompt and the decode
-after it take the same mapped granules, and neither publish maps or unmaps the ring. Its first copy after a publish
-follows what that publish issued on the critical H2D and D2H lanes (an eviction reading the span, the switch's
+after it take the same mapped granules, and neither publish maps or unmaps the ring. Each slot's first copy after a
+publish follows what that publish issued on the critical H2D and D2H lanes (an eviction reading the span, the switch's
 scratch copies). A layer whose MLP the CPU computes is priced by its packing's own split, which `place_weights`
-reports (`flyx_res_layout::out_object_cpu_mlp_bytes`): the core sizes the span from the bytes the backend's slots
-take. The residents that make the ring's room go least valuable first, a drafter's part among them: the rounds of a
+reports (`flyx_res_layout::out_object_cpu_mlp_bytes`), as are the two parts of a layer (`out_object_lead_bytes`): the
+core sizes the span from the bytes the backend's slots take. The residents that make the ring's room go least valuable first, a drafter's part among them: the rounds of a
 layout that seldom drafts read it in place for less than a layer's MLP costs on the CPU, and a move off the device
 copies a weight a single-copy load held back to host memory, as it does any weight. A dense layer giving its room up
 runs its MLP on the CPU where the plan runs CPU MLPs and its own may run, else it streams. When the pinned budget cannot
@@ -807,7 +815,7 @@ past the budget.
 
 Every layer whose MLP the CPU computes rides the ring. Packing records where its gate|up and down blocks lie in the
 object (`DenseObject::cpu_lo`, `cpu_hi`: nothing else a pointer reaches among them); the ring copies the bytes before
-and after them, one after the other, into a slot, and binds those blocks to the pinned host copy the CPU reads them
+and after them, one after the other, into its slots, and binds those blocks to the pinned host copy the CPU reads them
 from.
 
 A coalesced stream over host pages is no measure of what a GEMV reading them in place gets. On an RTX 5060 Ti 8 GB

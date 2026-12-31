@@ -132,8 +132,8 @@ class SparseKvFetcher {
   };
 
   void set_session_ext_bytes(std::atomic<size_t>* counter, size_t& slot, size_t next) noexcept;
-  // The gather's head (page_gather_layout_head) and each bound layer's drain (page_drain_bytes), in one mapped block.
-  void ensure_gather_pinned(size_t max_misses, size_t head_bytes_most, const std::vector<PageDrainBytes>& drains);
+  // Lays the gather out as `block` in mapped memory, a larger one where the last does not hold it.
+  void ensure_gather_pinned(PageGatherBlock block);
 
   struct PoolBufDeleter {
     void operator()(PoolVmmBuf* p) const noexcept;
@@ -160,15 +160,7 @@ class SparseKvFetcher {
   size_t pinned_bytes_ = 0;
   size_t dev_bytes_ = 0;
 
-  size_t req_off_ = 0;
-  size_t cnt_off_ = 0;
-  size_t bkv_off_ = 0;
-  size_t bsc_off_ = 0;
-  size_t max_misses_ = 0;
-  std::vector<size_t> drain_k_offs_;
-  std::vector<size_t> drain_v_offs_;
-  std::vector<size_t> drain_ks_offs_;
-  std::vector<size_t> drain_vs_offs_;
+  PageGatherBlock gather_;  // in the pinned block, for bound_layers_
 
   std::vector<int> bound_layers_;  // s->kv indices currently bound as pageable_staged
 };

@@ -27,31 +27,30 @@ struct ExpertMatPlanes {
   bool operator==(const ExpertMatPlanes&) const = default;
 };
 
+// An expert matrix and the planes it has: `mat` alone does not say them where it has no address yet.
+struct ExpertMatFormat {
+  ExpertMat mat;
+  ExpertMatPlanes planes;
+  bool blocks(int dtype) const { return planes.blk_data && mat.blk.dtype == dtype; }
+  bool same_kernel(const ExpertMatFormat& o) const {
+    return planes.blk_data == o.planes.blk_data && planes.q == o.planes.q && planes.w == o.planes.w &&
+           (!planes.blk_data || mat.blk.dtype == o.mat.blk.dtype);
+  }
+};
+
+// How a group of a paged layer's experts lies in its object (paged_group_layout, from the model description before any
+// open): each projection's matrix with every field but an address, and where its planes start.
 struct PagedGroupLayout {
-  ExpertMat gu_template, dn_template;
-  size_t gu_data_stride = 0, gu_scales_stride = 0;
-  size_t dn_data_stride = 0, dn_scales_stride = 0;
-  size_t gu_data_off = 0, gu_scales_off = 0, gu_rs_off = 0;
-  size_t dn_data_off = 0, dn_scales_off = 0, dn_rs_off = 0;
-  size_t group_bytes = 0;
-  bool has_rs = false;
-  bool biased = false;
-  // separate: gate (gu_*) and up (up_*) are stored apart (MappedExpertPair::separate), each with planes of its own
-  // in the group (paged_group_offsets: gate's, then up's, then down's), up never read as the second half of a
-  // gate|up matrix.  A gate|up layer's offsets are those of a layout without up's planes.
+  struct Projection {
+    ExpertMatFormat format;
+    PagedProjectionPlanes at;
+  };
+  // up: stored and read apart from the gate (separate), never as the second half of a gate|up matrix; else none.
+  Projection gate_up, up, down;
   bool separate = false;
-  ExpertMat up_template;
-  size_t up_data_stride = 0, up_scales_stride = 0;
-  size_t up_data_off = 0, up_scales_off = 0, up_rs_off = 0;
-  // How bind() places the templates' planes in a group's object.  Not described (describe_paged_group's templates,
-  // the opened layer's matrices): every plane a template points at.  described (paged_group_layout, from the model
-  // description before any open): the templates carry every field but no address; their planes are *_planes, the
-  // ones expert_mat would have set (expert_mat_planes).  Readers that test a template's pointers for its kind
-  // (bind_weights' cold_cpu_mat_dtype) read the bound group's matrices or *_planes on a described layout.
-  bool described = false;
-  ExpertMatPlanes gu_planes, up_planes, dn_planes;
-  // A group's matrices of `count` experts bound to its object at `base`: gate|up (or a separately stored gate),
-  // down, and a separately stored up on planes of its own (else none).  bind_weights' bind_paged_group_mats.
+  bool has_rs = false;
+  size_t bytes = 0;
+  // A group's matrices of `count` experts bound to its object at `base`.
   void bind(PagedExpertGroup& pg, uint8_t* base, int count) const;
 };
 

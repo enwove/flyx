@@ -230,7 +230,7 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
         ms = pl.cost[r.index];
       } else if (tree) {
         flyx_tree_calibration cal{};
-        calibration.get(0, false, &cal);
+        calibration.get(0, &cal);
         std::vector<int32_t> cand(size_t(kDepths) * kCand);
         std::vector<double> lq(size_t(kDepths) * kCand);
         for (int d = 0; d < kDepths; ++d) {
@@ -246,7 +246,7 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
         std::vector<double> ep(static_cast<size_t>(r.width));
         ops::best_first_tree(r.width, kChain, kCand, 0, cand.data(),
                              [&](int32_t, int d, int k) { return lq[size_t(d * kCand + k)]; }, drafts.data(),
-                             parents.data(), &cal, {}, ep.data());
+                             parents.data(), &cal, ep.data());
         for (const double q : ep) edge.push_back(float(q));
         // The target walks the tree.
         int at = -1;
@@ -310,7 +310,7 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
       c.result(r, true, accepted, tokens, 0, true, trunk_accepted, r.adaptive ? actual : -1, prob, margin,
                timed ? ms : 0.0, learned, trunk);
       if (r.drafter >= 0 && !drafts.empty())
-        calibration.observe(0, false, drafts.data(), parents.data(), edge.data(), int(drafts.size()), emitted.data(),
+        calibration.observe(0, drafts.data(), parents.data(), edge.data(), int(drafts.size()), emitted.data(),
                             accepted);
       res.tokens += accepted + 1;
       res.ms += ms;
@@ -1137,6 +1137,40 @@ int main() {
     }
     check(told.round_tokens(2) == untold.round_tokens(2) && told.expected_tokens(0, 7) == untold.expected_tokens(0, 7),
           "a static trunk: its rounds' account whether the trunk is told or not");
+  }
+
+  // Adaptive rounds that something else held up (the pages another program's memory moved) read ten times their price
+  // and end the drafting: no later round reads the ratio again.  Forgotten, the drafter is priced as loaded and drafts.
+  {
+    const std::vector<int> widths = {0, 1, 3, 7}, drafters = {-1, 0, 0, 0}, lookup = {};
+    const std::vector<double> load = {6.0, 7.0, 9.0, 13.0};
+    const std::vector<std::vector<int>> checkpoints = {{1, 3, 7}};
+    RoundChooser c;
+    c.configure(&widths, &drafters, &load, &lookup, nullptr, nullptr, &checkpoints);
+    c.begin(false, true, true);
+    std::vector<int32_t> text = range(1, 100);
+    const auto drafted = [&](int rounds, double slower) {
+      int n = 0;
+      for (int k = 0; k < rounds; ++k) {
+        const RoundChoice r = c.next(text, 0);
+        const bool drafts = r.drafter >= 0;
+        const int accepted = drafts ? 2 : 0;
+        for (int t = 0; t <= accepted; ++t) text.push_back(7);
+        c.result(r, true, accepted, text, 0, true, 0, r.adaptive ? 3 : -1, nullptr, nullptr,
+                 slower * (r.adaptive ? 9.0 : load[r.index]), !r.adaptive);
+        n += drafts;
+      }
+      return n;
+    };
+    const int before = drafted(64, 1.0);
+    (void)drafted(64, 10.0);
+    const int held_up = drafted(64, 1.0);
+    c.forget_ratios();
+    c.layout_changed();
+    const int after = drafted(64, 1.0);
+    check(before > 48 && held_up < 16 && after > 48,
+          "rounds held up end the drafting until their ratio is forgotten (" + std::to_string(before) + ", " +
+              std::to_string(held_up) + ", " + std::to_string(after) + " of 64 rounds drafted)");
   }
 
   // A tree slower at a long context than the load priced it: the drafter's chain of 7 and its tree of 15 priced at 30

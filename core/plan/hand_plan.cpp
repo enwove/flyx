@@ -65,21 +65,13 @@ bool parse_ownership(const std::string& s, OwnershipPolicy* out) {
 bool single_copy_allowed(Keep k) { return k == Keep::resident || k == Keep::host_read; }
 
 bool parse_kind(const std::string& s, ObjectKind* out) {
-  // The canonical names are the manifest kinds' own (hand_plan_object_kind_name).  Two words the owner wrote in
-  // the plan sketch are aliases: "dense" is dense_weights and "workspace" is staging (the mover's buffers; a
-  // step's workspace is not an object and the walk always counts it, lent from the pool for that step).
-  if (s == "dense_weights" || s == "dense") return *out = ObjectKind::dense_weights, true;
-  if (s == "expert_group") return *out = ObjectKind::expert_group, true;
-  if (s == "embed_weights") return *out = ObjectKind::embed_weights, true;
-  if (s == "head_weights") return *out = ObjectKind::head_weights, true;
-  if (s == "drafter_weights") return *out = ObjectKind::drafter_weights, true;
-  if (s == "kv_exact") return *out = ObjectKind::kv_exact, true;
-  if (s == "kv_draft") return *out = ObjectKind::kv_draft, true;
-  if (s == "recurrent_state") return *out = ObjectKind::recurrent_state, true;
-  if (s == "row_result") return *out = ObjectKind::row_result, true;
-  if (s == "feature_tap") return *out = ObjectKind::feature_tap, true;
-  if (s == "staging" || s == "workspace") return *out = ObjectKind::staging, true;
-  if (s == "graph") return *out = ObjectKind::graph, true;
+  // The names are the kinds' own (object_kind_name).  Two words the owner wrote in the plan sketch are aliases: "dense"
+  // is dense_weights and "workspace" is staging (the mover's buffers; a step's workspace is not an object and the walk
+  // always counts it, lent from the pool for that step).
+  if (s == "dense") return *out = ObjectKind::dense_weights, true;
+  if (s == "workspace") return *out = ObjectKind::staging, true;
+  for (int k = 0; k < int(ObjectKind::workspace); ++k)
+    if (s == object_kind_name(ObjectKind(k))) return *out = ObjectKind(k), true;
   return false;
 }
 
@@ -182,7 +174,7 @@ std::string live_at_step(const WalkResult& wr, const ResourceManifest& m, int st
   if (!w.live.empty()) {
     std::map<std::string, uint64_t> by_kind;
     for (const auto& item : w.live)
-      by_kind[item.object < 0 ? "workspace" : hand_plan_object_kind_name(item.kind)] += item.bytes;
+      by_kind[item.object < 0 ? "workspace" : object_kind_name(item.kind)] += item.bytes;
     ss << "; by kind:";
     for (const auto& [kind, bytes] : by_kind) ss << " " << kind << " " << fmt_bytes(bytes) << ";";
   }
@@ -190,24 +182,6 @@ std::string live_at_step(const WalkResult& wr, const ResourceManifest& m, int st
 }
 
 }  // namespace
-
-const char* hand_plan_object_kind_name(ObjectKind kind) {
-  switch (kind) {
-    case ObjectKind::dense_weights: return "dense_weights";
-    case ObjectKind::expert_group: return "expert_group";
-    case ObjectKind::embed_weights: return "embed_weights";
-    case ObjectKind::head_weights: return "head_weights";
-    case ObjectKind::drafter_weights: return "drafter_weights";
-    case ObjectKind::kv_exact: return "kv_exact";
-    case ObjectKind::kv_draft: return "kv_draft";
-    case ObjectKind::recurrent_state: return "recurrent_state";
-    case ObjectKind::row_result: return "row_result";
-    case ObjectKind::feature_tap: return "feature_tap";
-    case ObjectKind::staging: return "staging";
-    case ObjectKind::graph: return "graph";
-  }
-  return "?";
-}
 
 const char* hand_plan_ownership_name(OwnershipPolicy ownership) {
   return ownership == OwnershipPolicy::single_copy ? "single_copy" : "keep_host_for_streaming";
@@ -391,7 +365,7 @@ bool build_hand_plan_walk(const HandPlan& plan, const ResourceManifest& manifest
   for (size_t i = 0; i < plan.rules.size(); ++i) {
     const HandPlanRule& rule = plan.rules[i];
     const std::string where =
-        "hand plan rule " + std::to_string(i) + " for kind '" + hand_plan_object_kind_name(rule.kind) + "'";
+        "hand plan rule " + std::to_string(i) + " for kind '" + object_kind_name(rule.kind) + "'";
     const auto has_object = [&](auto&& pred) {
       for (const auto& o : manifest.objects)
         if (o.kind == rule.kind && pred(o)) return true;
@@ -534,7 +508,7 @@ const char* owner_word(OwnerKind k) {
 }
 
 std::string object_label(const interfaces::ResourceObject& o) {
-  return "'" + o.name + "' (id " + std::to_string(o.id) + ": " + hand_plan_object_kind_name(o.kind) + ", " +
+  return "'" + o.name + "' (id " + std::to_string(o.id) + ": " + object_kind_name(o.kind) + ", " +
          owner_word(o.owner.kind) + " " + std::to_string(o.owner.index) + ", part " + std::to_string(o.part) + ")";
 }
 

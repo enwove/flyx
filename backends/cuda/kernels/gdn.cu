@@ -182,6 +182,33 @@ __device__ __forceinline__ void gdn_conv_advance(const GdnConvStream<CK>& st, fl
   }
 }
 
+// Rows r0 .. r0 + n - 1 of channel c through its stream: row(r, x) takes each one's step (x its input) and stores the
+// output.  The window after snap_local rows goes to ws.  PIPE rows' inputs load while the PIPE before them compute.
+template <int PIPE, int CK, class TIn, class Row>
+__device__ __forceinline__ void gdn_conv_rows(GdnConvStream<CK>& st, const TIn* mixed, int ld_mixed, int C, int ck,
+                                              int c, int r0, int n, int snap_local, float* ws, const Row& row) {
+  float xv[PIPE];
+#pragma unroll
+  for (int k = 0; k < PIPE; ++k)
+    if (k < n) xv[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + c);
+  for (int rb = 0; rb < n; rb += PIPE) {
+    float nx[PIPE];
+#pragma unroll
+    for (int k = 0; k < PIPE; ++k)
+      if (rb + PIPE + k < n) nx[k] = in_value(mixed + size_t(r0 + rb + PIPE + k) * ld_mixed + c);
+#pragma unroll
+    for (int k = 0; k < PIPE; ++k) {
+      const int r = rb + k;
+      if (r < n) {
+        row(r, xv[k]);
+        if (r + 1 == snap_local) st.store_window(ws, C, ck, c);
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < PIPE; ++k) xv[k] = nx[k];
+  }
+}
+
 // Where a conv channel's outputs go: row r's to at[r * stride].  The channels are q | k | v, Mamba-2's v | k | q; a
 // gated delta product's q | its d.updates keys | its d.updates values (GdnDims::C()), a row's keys and values
 // update-major.
@@ -473,26 +500,9 @@ __global__ void __launch_bounds__(256)
   float* out_dst = dst.at;
   const size_t out_stride = dst.stride;
   const float bias = bufs.conv_b ? bufs.conv_b[c] : 0.f;
-  float xv[kPipe];
-#pragma unroll
-  for (int k = 0; k < kPipe; ++k)
-    if (k < n) xv[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + c);
-  for (int rb = 0; rb < n; rb += kPipe) {
-    float nx[kPipe];
-#pragma unroll
-    for (int k = 0; k < kPipe; ++k)
-      if (rb + kPipe + k < n) nx[k] = in_value(mixed + size_t(r0 + rb + kPipe + k) * ld_mixed + c);
-#pragma unroll
-    for (int k = 0; k < kPipe; ++k) {
-      const int r = rb + k;
-      if (r < n) {
-        out_dst[size_t(r0 + r) * out_stride] = st.template step<false, true>(xv[k], ck, bias);
-        if (r + 1 == snap_local) st.store_window(ws, C, ck, c);
-      }
-    }
-#pragma unroll
-    for (int k = 0; k < kPipe; ++k) xv[k] = nx[k];
-  }
+  gdn_conv_rows<kPipe>(st, mixed, ld_mixed, C, ck, c, r0, n, snap_local, ws, [&](int r, float x) {
+    out_dst[size_t(r0 + r) * out_stride] = st.template step<false, true>(x, ck, bias);
+  });
   if (w_out) gdn_conv_advance(st, w_out, mixed, ld_mixed, C, ck, c, rows, r_step);
 }
 
@@ -543,27 +553,10 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
     if (snap_local == 0) st.store_window(ws, C, ck, c);
     using VOut = std::conditional_t<V16, bf16, float>;
     VOut* out = reinterpret_cast<VOut*>(B + bufs.o_v()) + size_t(r0) * vd + v;
-    float xv[kPipe];
-#pragma unroll
-    for (int k = 0; k < kPipe; ++k)
-      if (k < n) xv[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + c);
-    for (int rb = 0; rb < n; rb += kPipe) {
-      float nx[kPipe];  // the next rows' inputs load while these compute
-#pragma unroll
-      for (int k = 0; k < kPipe; ++k)
-        if (rb + kPipe + k < n) nx[k] = in_value(mixed + size_t(r0 + rb + kPipe + k) * ld_mixed + c);
-#pragma unroll
-      for (int k = 0; k < kPipe; ++k) {
-        const int r = rb + k;
-        if (r < n) {
-          if constexpr (V16) out[size_t(r) * vd] = __float2bfloat16_rn(st.template step<true>(xv[k], ck));
-          else out[size_t(r) * vd] = st.step(xv[k], ck);
-          if (r + 1 == snap_local) st.store_window(ws, C, ck, c);
-        }
-      }
-#pragma unroll
-      for (int k = 0; k < kPipe; ++k) xv[k] = nx[k];
-    }
+    gdn_conv_rows<kPipe>(st, mixed, ld_mixed, C, ck, c, r0, n, snap_local, ws, [&](int r, float x) {
+      if constexpr (V16) out[size_t(r) * vd] = __float2bfloat16_rn(st.template step<true>(x, ck));
+      else out[size_t(r) * vd] = st.step(x, ck);
+    });
     if (w_out) gdn_conv_advance(st, w_out, mixed, ld_mixed, C, ck, c, rows, r_step);
     return;
   }
@@ -3055,26 +3048,9 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
     gdn_conv_start(st, mixed, ld_mixed, conv_w, w, C, ck, c, r0);
     if (snap_local == 0) st.store_window(ws, C, ck, c);
     float* out = B + packed.v + size_t(r0) * U * vd + v;
-    float xv[kPipe];
-#pragma unroll
-    for (int k = 0; k < kPipe; ++k)
-      if (k < n) xv[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + c);
-    for (int rb = 0; rb < n; rb += kPipe) {
-      float nx[kPipe];  // the next rows' inputs load while these compute
-#pragma unroll
-      for (int k = 0; k < kPipe; ++k)
-        if (rb + kPipe + k < n) nx[k] = in_value(mixed + size_t(r0 + rb + kPipe + k) * ld_mixed + c);
-#pragma unroll
-      for (int k = 0; k < kPipe; ++k) {
-        const int r = rb + k;
-        if (r < n) {
-          out[size_t(r) * U * vd] = st.step(xv[k], ck);
-          if (r + 1 == snap_local) st.store_window(ws, C, ck, c);
-        }
-      }
-#pragma unroll
-      for (int k = 0; k < kPipe; ++k) xv[k] = nx[k];
-    }
+    gdn_conv_rows<kPipe>(st, mixed, ld_mixed, C, ck, c, r0, n, snap_local, ws, [&](int r, float x) {
+      out[size_t(r) * U * vd] = st.step(x, ck);
+    });
     if (w_out) gdn_conv_advance(st, w_out, mixed, ld_mixed, C, ck, c, rows, r_step);
     return;
   }

@@ -113,8 +113,8 @@ int main(int argc, char** argv) {
       flyx_bmodel* m = nullptr;
       const int rc = host->open(&desc, &oo, &m);
       const std::string why = host->last_error();
-      check(rc != 0 && !m && why.find("bad value") != std::string::npos &&
-                why.find("expert_path") != std::string::npos,
+      check(rc != 0 && !m && why.find("expert_path takes ") != std::string::npos &&
+                why.find("not \"cpu\"") != std::string::npos,
             "CUDA rejects expert_path=cpu: " + why);
       if (m) host->close(m);
     }
@@ -353,6 +353,12 @@ int main(int argc, char** argv) {
       return host->place_weights(m, layout);
     };
 
+    // Whether the engine's decode budget follows the device's memory now, whenever its next reading is due.
+    const auto follows = [](Engine& e) {
+      e.take_device_memory();
+      return e.device_budget_moved();
+    };
+
     EngineOptions auto_opts = o;
     auto_opts.max_ctx = 0;
     auto_opts.ctx_max = true;
@@ -373,6 +379,35 @@ int main(int argc, char** argv) {
         check(baseline_ctx > 256 && baseline_ctx < 4096, "baseline --ctx max is bounded inside (256, 4096)");
         check(e->fits_shared_kv(baseline_ctx, nullptr, {}, &fc),
               "baseline full context passes fits_shared_kv");
+        // Other programs take memory with the context at the most the budget holds: moved, the budget would refuse it.
+        s_free_vram -= 512 * kMiB;
+        check(!follows(*e), "the budget stays where the context served would not fit the memory left");
+        check(e->fits_shared_kv(baseline_ctx, nullptr, {}, &fc), "  and the context is still admitted");
+      }
+    }
+
+    // The decode budget follows the device's memory while a model is loaded: taken by other programs or given back.
+    if (baseline_ctx > 0) {
+      s_free_vram = kInitialFree;
+      EngineOptions half = auto_opts;
+      half.ctx_max = false;
+      half.max_ctx = baseline_ctx / 2;
+      auto e = std::make_unique<Engine>();
+      err.clear();
+      const bool ok = e->load(argv[1], half, &err);
+      check(ok, "load at half the context: " + err);
+      if (ok) {
+        Engine::KvForecast fc{};
+        s_free_vram -= 128 * kMiB;
+        check(!follows(*e), "what flyx's own allocations take moves no budget");
+        s_free_vram -= 512 * kMiB;
+        check(follows(*e), "the budget follows what other programs took");
+        check(e->fits_shared_kv(half.max_ctx, nullptr, {}, &fc), "  and the context served is still admitted");
+        check(e->device_budget_moved(), "  the decode layout bound is of the budget before");
+        e->decode_home_solved();
+        check(!follows(*e), "  once");
+        s_free_vram += 512 * kMiB;
+        check(follows(*e), "the budget follows what they gave back");
       }
     }
 
@@ -468,7 +503,7 @@ int main(int argc, char** argv) {
       };
 
       s_zero_demand = true;
-      const uint64_t pad = plan::steady_headroom_pad(256ull * kMiB, os::gpu_memory_paged(), /*decode_shape=*/true);
+      const uint64_t pad = plan::steady_headroom_pad(256ull * kMiB, os::gpu_memory_paged(), /*asked=*/true);
       // Keep device room below all-weights + 4K KV so strata:2 keeps kv_exact on host RAM.
       s_free_vram = 256ull * kMiB + pad + 1024ull * 1024;
       s_drop_vram = 0;
@@ -1600,7 +1635,7 @@ int main(int argc, char** argv) {
     EngineOptions grow_opts = o;
     grow_opts.max_ctx = 512;
     grow_opts.vram_reserve = 256 * kMiB;
-    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), true);
+    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), /*asked=*/true);
     constexpr uint64_t kRoom = 32 * kMiB;
     auto load_with = [&](uint64_t growth) {
       s_room = kept + kRoom;
@@ -1618,6 +1653,26 @@ int main(int argc, char** argv) {
     check(!grown && s_entered.size() == 2 && s_entered[0] == first && s_entered[1] < first,
           "sessions grown at the decode publish past their room: the layout solved again at their bills, holding "
           "less (" + std::to_string(s_entered.size()) + " publishes), and the load refused: " + err);
+
+    // Windows counts a mapping a while after it returns, the process's own use at once: the free memory read right after
+    // the publish still holds the layout's bytes.  The load reads it once they are counted: sessions grown to all that
+    // is free without the layout (less the reserve and the 16 MiB kept for the load's end) get it solved again.
+    static int s_uncounted = 0;  // readings after the publish that do not count its mapping yet
+    probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      *out = {};
+      out->total = 4096 * kMiB;
+      out->paged_device = s_held;
+      out->process = 64 * kMiB + s_held;
+      const uint64_t counted = !s_entered.empty() && s_uncounted > 0 ? (--s_uncounted, 0) : s_held;
+      out->free = s_room > counted ? s_room - counted : 0;
+      out->granularity = 4096;
+      return 0;
+    };
+    s_uncounted = 5;
+    const bool late = load_with(kept + kRoom - (256 + 16) * kMiB);
+    check(!late && s_entered.size() == 2 && s_uncounted == 0,
+          "a mapping counted late is waited for (" + std::to_string(s_entered.size()) + " publishes, " +
+              std::to_string(s_uncounted) + " readings left): " + err);
     probe = saved;
   }
 
@@ -1671,7 +1726,7 @@ int main(int argc, char** argv) {
     EngineOptions room_opts = o;
     room_opts.max_ctx = 512;
     room_opts.vram_reserve = 256 * kMiB;
-    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), true);
+    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), /*asked=*/true);
     // The rows of the room the load keeps, -1 where it fails, with `free` bytes past the reserve and the pad.
     const auto rows_kept = [&](uint64_t free, uint64_t demand) {
       s_room = kept + free;

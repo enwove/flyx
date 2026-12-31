@@ -16,14 +16,19 @@ struct PagedProjectionBytes {
   bool rs = false;
 };
 
-// Where each plane of `group_experts` experts starts in one expert_group object, and the object's bytes.  up_*: a
+// Where one projection's planes start in an expert_group object.
+struct PagedPlaneOffsets {
+  size_t data = 0, scales = 0, rs = 0;
+  bool operator==(const PagedPlaneOffsets&) const = default;
+};
+
+// Where each plane of `group_experts` experts starts in one expert_group object, and the object's bytes.  up: a
 // separately stored up's planes (zero where the layer stacks gate|up in one matrix).
 struct PagedGroupOffsets {
-  size_t gu_data = 0, gu_scales = 0, gu_rs = 0;
-  size_t up_data = 0, up_scales = 0, up_rs = 0;
-  size_t dn_data = 0, dn_scales = 0, dn_rs = 0;
+  PagedPlaneOffsets gu, up, dn;
   size_t bytes = 0;
   bool has_rs = false;
+  bool operator==(const PagedGroupOffsets&) const = default;
 };
 
 // The planes in the order gate|up (or gate) payload, its scales, [up payload, up scales,] the per-expert scales
@@ -46,11 +51,11 @@ inline PagedGroupOffsets paged_group_offsets(int group_experts, const PagedProje
     at = off;
     off = size_add(off, size_mul(G, stride));
   };
-  plane(gu.data, o.gu_data);
-  plane(gu.scales, o.gu_scales);
+  plane(gu.data, o.gu.data);
+  plane(gu.scales, o.gu.scales);
   if (up) {
-    plane(up->data, o.up_data);
-    plane(up->scales, o.up_scales);
+    plane(up->data, o.up.data);
+    plane(up->scales, o.up.scales);
   }
   o.has_rs = gu.rs || dn.rs || (up && up->rs);
   if (o.has_rs) {
@@ -59,20 +64,19 @@ inline PagedGroupOffsets paged_group_offsets(int group_experts, const PagedProje
       at = off;
       if (present) off = size_add(off, G * sizeof(float));
     };
-    gains(gu.rs, o.gu_rs);
-    if (up) gains(up->rs, o.up_rs);
-    gains(dn.rs, o.dn_rs);
+    gains(gu.rs, o.gu.rs);
+    if (up) gains(up->rs, o.up.rs);
+    gains(dn.rs, o.dn.rs);
     off = align_up(off, 256);
   }
-  plane(dn.data, o.dn_data);
-  plane(dn.scales, o.dn_scales);
+  plane(dn.data, o.dn.data);
+  plane(dn.scales, o.dn.scales);
   o.bytes = align_up(off, 256);
   return o;
 }
 
-// One projection of a mapped MoE layer, every expert's planes, as the paged group reads it: from an opened layer's
-// matrices and mapped planes (ExpertAddressSpace::describe_paged_group) or from the model description before any open
-// (paged_expert_layout.h).  Both reach the strides, offsets and refusals below through paged_group_geometry alone.
+// One projection of a paged MoE layer, every expert's planes, as the model description gives them before any open
+// (paged_expert_layout.h).
 struct PagedProjectionShape {
   int experts = 0, rows = 0;                // ExpertMat::n_experts and N (a stack: every part's rows an expert)
   size_t payload = 0, scales = 0;           // the layer's bytes in its payload and block-scale planes

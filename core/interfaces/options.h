@@ -135,33 +135,44 @@ inline bool parse_ple_placement(std::string_view value, int* out, std::string* e
   return false;
 }
 
+// A setting's words, in any case: each spelling and what it means.  A meaning's first spelling is its name, and the
+// empty text is the table's first word.
+template <class T>
+struct Word {
+  std::string_view spelling;
+  T meaning;
+};
+
+template <class T, size_t N>
+constexpr std::string_view word_for(const Word<T> (&words)[N], T meaning) {
+  for (const Word<T>& w : words)
+    if (w.meaning == meaning) return w.spelling;
+  return words[0].spelling;
+}
+
+// Reads `value` as one of `words`: its meaning into `out`, its name into `canonical` (either may be null).
+template <class T, size_t N>
+bool read_word(std::string_view value, const Word<T> (&words)[N], T* out, std::string* canonical) {
+  std::string lower(value);
+  for (char& c : lower)
+    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+  for (const Word<T>& w : words) {
+    if (!lower.empty() && lower != w.spelling) continue;
+    if (out) *out = w.meaning;
+    if (canonical) *canonical = word_for(words, w.meaning);
+    return true;
+  }
+  return false;
+}
+
 enum class VisionDeviceMode { kDisk, kHost, kGpu, kAuto };
 
 inline bool parse_vision_device(std::string_view value, VisionDeviceMode* out, std::string* canonical,
                                 std::string* err) {
-  std::string lo(value);
-  for (char& c : lo)
-    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-  if (lo.empty() || lo == "disk" || lo == "file") {
-    if (out) *out = VisionDeviceMode::kDisk;
-    if (canonical) *canonical = "disk";
-    return true;
-  }
-  if (lo == "host" || lo == "cpu") {
-    if (out) *out = VisionDeviceMode::kHost;
-    if (canonical) *canonical = "host";
-    return true;
-  }
-  if (lo == "gpu") {
-    if (out) *out = VisionDeviceMode::kGpu;
-    if (canonical) *canonical = "gpu";
-    return true;
-  }
-  if (lo == "auto") {
-    if (out) *out = VisionDeviceMode::kAuto;
-    if (canonical) *canonical = "auto";
-    return true;
-  }
+  using M = VisionDeviceMode;
+  constexpr Word<M> words[] = {{"disk", M::kDisk}, {"file", M::kDisk}, {"host", M::kHost},
+                               {"cpu", M::kHost},  {"gpu", M::kGpu},   {"auto", M::kAuto}};
+  if (read_word(value, words, out, canonical)) return true;
   if (err) *err = "unknown --vision-device '" + std::string(value) + "' (disk, host, gpu, or auto)";
   return false;
 }
@@ -170,81 +181,33 @@ enum class VisionQuantMode { kQ8, kExact, kNvfp4 };
 
 inline bool parse_vision_quant(std::string_view value, VisionQuantMode* out, std::string* canonical,
                                std::string* err) {
-  std::string lo(value);
-  for (char& c : lo)
-    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-  if (lo.empty() || lo == "q8" || lo == "q8_0") {
-    if (out) *out = VisionQuantMode::kQ8;
-    if (canonical) *canonical = "q8";
-    return true;
-  }
-  if (lo == "exact" || lo == "bf16") {
-    if (out) *out = VisionQuantMode::kExact;
-    if (canonical) *canonical = "exact";
-    return true;
-  }
-  if (lo == "nvfp4" || lo == "fp4") {
-    if (out) *out = VisionQuantMode::kNvfp4;
-    if (canonical) *canonical = "nvfp4";
-    return true;
-  }
+  using M = VisionQuantMode;
+  constexpr Word<M> words[] = {{"q8", M::kQ8},      {"q8_0", M::kQ8},     {"exact", M::kExact},
+                               {"bf16", M::kExact}, {"nvfp4", M::kNvfp4}, {"fp4", M::kNvfp4}};
+  if (read_word(value, words, out, canonical)) return true;
   if (err) *err = "unknown --vision-quant '" + std::string(value) + "' (q8, exact, or nvfp4)";
   return false;
 }
 
 enum class DraftWeightsMode { kAuto, kNvfp4, kQ8, kExact };
 
-inline const char* draft_weights_name(DraftWeightsMode m) {
-  switch (m) {
-    case DraftWeightsMode::kAuto: return "auto";
-    case DraftWeightsMode::kNvfp4: return "nvfp4";
-    case DraftWeightsMode::kQ8: return "q8";
-    case DraftWeightsMode::kExact: return "exact";
-  }
-  return "auto";
-}
+inline constexpr Word<DraftWeightsMode> kDraftWeightsWords[] = {
+    {"auto", DraftWeightsMode::kAuto}, {"nvfp4", DraftWeightsMode::kNvfp4}, {"fp4", DraftWeightsMode::kNvfp4},
+    {"q8", DraftWeightsMode::kQ8},     {"q8_0", DraftWeightsMode::kQ8},     {"exact", DraftWeightsMode::kExact},
+    {"bf16", DraftWeightsMode::kExact}};
+
+inline std::string draft_weights_name(DraftWeightsMode m) { return std::string(word_for(kDraftWeightsWords, m)); }
 
 inline bool parse_draft_weights(std::string_view value, DraftWeightsMode* out, std::string* canonical,
                                 std::string* err) {
-  std::string lo(value);
-  for (char& c : lo)
-    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-  if (lo.empty() || lo == "auto") {
-    if (out) *out = DraftWeightsMode::kAuto;
-    if (canonical) *canonical = "auto";
-    return true;
-  }
-  if (lo == "nvfp4" || lo == "fp4") {
-    if (out) *out = DraftWeightsMode::kNvfp4;
-    if (canonical) *canonical = "nvfp4";
-    return true;
-  }
-  if (lo == "q8" || lo == "q8_0") {
-    if (out) *out = DraftWeightsMode::kQ8;
-    if (canonical) *canonical = "q8";
-    return true;
-  }
-  if (lo == "exact" || lo == "bf16") {
-    if (out) *out = DraftWeightsMode::kExact;
-    if (canonical) *canonical = "exact";
-    return true;
-  }
+  if (read_word(value, kDraftWeightsWords, out, canonical)) return true;
   if (err) *err = "bad value \"" + std::string(value) + "\" for draft_weights (auto, nvfp4, q8, or exact)";
   return false;
 }
 
 inline bool normalize_image_detail(std::string_view value, std::string* canonical, std::string* err) {
-  std::string lo(value);
-  for (char& c : lo)
-    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-  if (lo.empty() || lo == "auto") {
-    if (canonical) *canonical = "auto";
-    return true;
-  }
-  if (lo == "low" || lo == "high") {
-    if (canonical) *canonical = std::move(lo);
-    return true;
-  }
+  constexpr Word<int> words[] = {{"auto", 0}, {"low", 1}, {"high", 2}};
+  if (read_word<int>(value, words, nullptr, canonical)) return true;
   if (err) *err = "invalid image detail '" + std::string(value) + "' (expected auto, low, or high)";
   return false;
 }

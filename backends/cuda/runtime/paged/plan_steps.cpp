@@ -124,7 +124,9 @@ class StepReader {
       refuse_plan<std::invalid_argument>("streamed piece on '", rec.name,
                                          "' has no arena_offset (per-pull VMM mapping is deleted; provide a "
                                          "StreamArenaPlan)");
-    } else if (use == Use::device && !(plan_.decodes() && lives_in_decode_seq_allocation(rec.kind, rec.owner_kind))) {
+    } else if (use == Use::device &&
+               !(plan_.decodes() &&
+                 lives_in_decode_seq_allocation(rec.kind, interfaces::OwnerKind(rec.owner_kind)))) {
       out_.maps_own_addresses = true;
     }
   }

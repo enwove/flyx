@@ -78,18 +78,26 @@ bool wddm_device_memory(bool gpu_paged, uint64_t live_floor);
 // The device bytes session-room accounting (the load's tail check and the session ledger budget) keeps free: on WDDM
 // memory at least the 768 MiB single-allocation floor (cudaMalloc's under WSL2, device_room's kPagedFloor natively),
 // so sessions nobody budgeted cannot take the floor steady_headroom_pad keeps; elsewhere the kept reserve unchanged.
-// One bound, never a sum: an explicit --vram-reserve or a live (DXGI) floor above 768 MiB is kept as it is.
-uint64_t session_room_device_reserve(uint64_t kept_reserve, bool wddm);
+// One bound, never a sum: an explicit --vram-reserve or a live (DXGI) floor above 768 MiB is kept as it is.  `asked`:
+// the reserve is an explicit --vram-reserve, kept as given down to the 256 MiB that memory mapped in small pieces needs
+// free there (device_room's kPiecesFloor): what the sessions and the pools allocate beside a load is made of them.
+uint64_t session_room_device_reserve(uint64_t kept_reserve, bool wddm, bool asked = false);
 
 // Steady-state headroom kept beside the pending sessions, as a gap over what the reserve already keeps: what
 // session_room_device_reserve adds to `kept_reserve` (the WDDM floor gap), plus a 256 MiB dynamic part for the
 // allocations between a budget and the next session/graph allocation (gather scratch, CUDA graphs, retained prefill
 // mappings, pool rounding), which no reserve source removes and which happen on every platform: a headless Linux GPU
 // without it let the load's decode walk fill its budget exactly, and the tail session-room check then refused the
-// load.  Invariant (session_room_test): kept_reserve + pad == session_room_device_reserve(kept_reserve, wddm) +
+// load.  Invariant (session_room_test): kept_reserve + pad == session_room_device_reserve(kept_reserve, wddm, asked) +
 // 256 MiB, so the steady plan always keeps what the session room keeps, on native Windows and WSL alike.  Saturates,
 // never wraps.
-uint64_t steady_headroom_pad(uint64_t kept_reserve, bool wddm, bool decode_shape);
+uint64_t steady_headroom_pad(uint64_t kept_reserve, bool wddm, bool asked = false);
+
+// How far the device budget the decode layouts are solved on (`solved`) is to move for the device's memory as it is:
+// `live`, the same budget off the free memory read now.  Within the pad's dynamic part, which flyx's own allocations
+// take and give back, not at all; past it other programs took memory or gave some back, and the budget moves by the
+// whole difference.  0 as well where either budget is unknown (0).
+int64_t device_budget_move(uint64_t solved, uint64_t live);
 
 // Additional device room for a new prefill plan, after releasing the previous temporary workspace.
 // A plan already live in device memory needs no reservation, including the remapping pad (WDDM memory only:

@@ -195,6 +195,24 @@ __global__ void __launch_bounds__(kThreads) k_gemm_w4a4(const uint8_t* __restric
   }
 }
 
+// A block of 16 values of a row under the row's scale gs: its codes (8 bytes) and its scale.
+__device__ __forceinline__ void round_nvfp4_block(const float (&v)[16], float gs, uint8_t* codes, uint8_t* scale) {
+  float bmax = 0.f;
+#pragma unroll
+  for (int e = 0; e < 16; ++e) bmax = fmaxf(bmax, fabsf(v[e]));
+  const nvfp4_rows::Nvfp4Block blk = nvfp4_rows::nvfp4_block(bmax, gs);
+  const uint8_t sc = blk.sc;
+  const float f = blk.fac;
+  const uint32_t lo = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f),
+                                                     __fmul_rn(v[3], f), __fmul_rn(v[4], f), __fmul_rn(v[5], f),
+                                                     __fmul_rn(v[6], f), __fmul_rn(v[7], f));
+  const uint32_t hi = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[8], f), __fmul_rn(v[9], f), __fmul_rn(v[10], f),
+                                                     __fmul_rn(v[11], f), __fmul_rn(v[12], f), __fmul_rn(v[13], f),
+                                                     __fmul_rn(v[14], f), __fmul_rn(v[15], f));
+  *reinterpret_cast<uint2*>(codes) = make_uint2(lo, hi);
+  *scale = sc;
+}
+
 // One row per block (128 threads), two reads of the row: the row scale, then 16-value blocks; from the float32 values,
 // one rounding (bf16 first before).  Rows the coalesced quantizer (nvfp4_rows.cuh) does not take; the same bytes.
 __global__ void __launch_bounds__(128) k_quant_rows_nvfp4(const float* __restrict__ x, int ldx, int K,
@@ -209,7 +227,7 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4(const float* __restric
   if (threadIdx.x == 0) inv[r] = nvfp4_rows::nvfp4_row_inv(gs);
   const bool vec = (reinterpret_cast<uintptr_t>(xr) & 15) == 0;  // a block's 16 values as four 16-byte loads
   for (int b = threadIdx.x; b < K / 16; b += 128) {
-    float v[16], bmax = 0.f;
+    float v[16];
     if (vec) {
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
@@ -220,19 +238,7 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4(const float* __restric
 #pragma unroll
       for (int e = 0; e < 16; ++e) v[e] = xr[16 * b + e];
     }
-#pragma unroll
-    for (int e = 0; e < 16; ++e) bmax = fmaxf(bmax, fabsf(v[e]));
-    const nvfp4_rows::Nvfp4Block blk = nvfp4_rows::nvfp4_block(bmax, gs);
-    const uint8_t sc = blk.sc;
-    const float f = blk.fac;
-    const uint32_t lo = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f),
-                                                       __fmul_rn(v[3], f), __fmul_rn(v[4], f), __fmul_rn(v[5], f),
-                                                       __fmul_rn(v[6], f), __fmul_rn(v[7], f));
-    const uint32_t hi = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[8], f), __fmul_rn(v[9], f), __fmul_rn(v[10], f),
-                                                       __fmul_rn(v[11], f), __fmul_rn(v[12], f), __fmul_rn(v[13], f),
-                                                       __fmul_rn(v[14], f), __fmul_rn(v[15], f));
-    *reinterpret_cast<uint2*>(q + size_t(r) * (K / 2) + 8 * b) = make_uint2(lo, hi);
-    s[size_t(r) * (K / 16) + b] = sc;
+    round_nvfp4_block(v, gs, q + size_t(r) * (K / 2) + 8 * b, s + size_t(r) * (K / 16) + b);
   }
 }
 
@@ -256,7 +262,7 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4_bf16(const bf16* __res
   if (threadIdx.x == 0) inv[r] = nvfp4_rows::nvfp4_row_inv(gs);
   const bool vec = (reinterpret_cast<uintptr_t>(xr) & 15) == 0;  // a block's 16 values as two 16-byte loads
   for (int b = threadIdx.x; b < K / 16; b += 128) {
-    float v[16], bmax = 0.f;
+    float v[16];
     if (vec) {
 #pragma unroll
       for (int c = 0; c < 2; ++c) {
@@ -270,19 +276,7 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4_bf16(const bf16* __res
 #pragma unroll
       for (int e = 0; e < 16; ++e) v[e] = __bfloat162float(xr[16 * b + e]);
     }
-#pragma unroll
-    for (int e = 0; e < 16; ++e) bmax = fmaxf(bmax, fabsf(v[e]));
-    const nvfp4_rows::Nvfp4Block blk = nvfp4_rows::nvfp4_block(bmax, gs);
-    const uint8_t sc = blk.sc;
-    const float f = blk.fac;
-    const uint32_t lo = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f),
-                                                       __fmul_rn(v[3], f), __fmul_rn(v[4], f), __fmul_rn(v[5], f),
-                                                       __fmul_rn(v[6], f), __fmul_rn(v[7], f));
-    const uint32_t hi = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[8], f), __fmul_rn(v[9], f), __fmul_rn(v[10], f),
-                                                       __fmul_rn(v[11], f), __fmul_rn(v[12], f), __fmul_rn(v[13], f),
-                                                       __fmul_rn(v[14], f), __fmul_rn(v[15], f));
-    *reinterpret_cast<uint2*>(q + size_t(r) * (K / 2) + 8 * b) = make_uint2(lo, hi);
-    s[size_t(r) * (K / 16) + b] = sc;
+    round_nvfp4_block(v, gs, q + size_t(r) * (K / 2) + 8 * b, s + size_t(r) * (K / 16) + b);
   }
 }
 
@@ -310,13 +304,8 @@ constexpr int kMmaTokens = kWarpTokens / 16, kMmaRows = kWarpRows / 8;
 constexpr int kK64 = 2;                  // 64-value MMA steps a stage (128 values of K)
 constexpr int kScaleSlots = (kStages + 2) / 2;  // a 16-byte column of scales serves two stages
 
-struct alignas(64) TmaDesc {
-  unsigned long long w[16];
-};
-static_assert(sizeof(TmaDesc) == sizeof(CUtensorMap), "a descriptor argument is the descriptor's size");
-
 struct Params {
-  TmaDesc a_codes, a_scales, b_codes[2], b_scales[2];
+  TmaMap a_codes, a_scales, b_codes[2], b_scales[2];
   const float* Ar;
   const float* RS;
   float* y;
@@ -343,14 +332,6 @@ static_assert(kSmem <= 99 * 1024, "one block's shared memory");
 
 // a consumer's generic-proxy reads of a stage ordered before the producer's async-proxy refill of it
 __device__ __forceinline__ void fence_reads() { asm volatile("fence.proxy.async.shared::cta;" ::: "memory"); }
-__device__ __forceinline__ void ldsm_x4(uint32_t* r, uint32_t a) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(a));
-}
-__device__ __forceinline__ void ldsm_x2(uint32_t* r, uint32_t a) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(a));
-}
 template <int N, class F>
 __device__ __forceinline__ void with_live(int live, F&& f) {
   if (live >= N) f(std::integral_constant<int, N>{});
@@ -441,7 +422,7 @@ __global__ void __launch_bounds__(kThreads, 1) k_gemm_w4a4_tma(const __grid_cons
           if (mm >= decltype(live)::value) continue;
           const int plane_row = warp_m * kWarpTokens + mm * 16, row = plane_row + a_row_offset;
           const int lb = k64 * 32 + a_column_byte, pb = ((lb >> 4) ^ ((row >> 1) & 3)) * 16 + (lb & 15);
-          ldsm_x4(af[mm], saddr(sh.a_codes[stage] + row * 64 + pb));
+          ldmatrix_x4_s(af[mm], saddr(sh.a_codes[stage] + row * 64 + pb));
           asc[mm] = *reinterpret_cast<const uint32_t*>(sh.a_scales[slot] + (plane_row + sfa_row) * 16 + sw);
         }
 #pragma unroll
@@ -451,7 +432,7 @@ __global__ void __launch_bounds__(kThreads, 1) k_gemm_w4a4_tma(const __grid_cons
           const int pair_row = warp_n * (kWarpRows / branches) + fragment * 8;
           const int row = branch * loaded_rows + pair_row + b_row_offset;
           const int lb = k64 * 32 + b_column_byte, pb = ((lb >> 4) ^ ((row >> 1) & 3)) * 16 + (lb & 15);
-          ldsm_x2(bf[mn], saddr(sh.b_codes[stage] + row * 64 + pb));
+          ldmatrix_x2_s(bf[mn], saddr(sh.b_codes[stage] + row * 64 + pb));
           bsc[mn] = *reinterpret_cast<const uint32_t*>(sh.b_scales[slot] +
                                                        (branch * loaded_rows + pair_row + sfb_row) * 16 + sw);
         }

@@ -37,6 +37,7 @@
 #include "tests/common/shared_rounds.h"
 #include "tests/common/stderr_capture.h"
 #include "tests/common/unified_pass.h"
+#include "tests/common/wide_rounds.h"
 #include "tests/e2e/e2e_common.h"
 
 using namespace flyx;
@@ -1794,6 +1795,41 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
           "qwen4 hc_quant=1 MTP greedy == plain (Gate 4)");
     check(fresh_generate(hmtp, make_text_req(prompt, 12, true)) == h_sampled,
           "qwen4 hc_quant=1 MTP sampled == plain (Gate 4)");
+    // A wide round (wide=1: 32, 48 and 64 rows, their drafts given) computes its hyper-connections as a narrow one:
+    // plain decoding's tokens and, byte for byte, its state.
+    hopt.drafter = "none";
+    hopt.lookup = hopt.lookup_given = true;
+    hopt.backend_options += ",wide=1";
+    Engine hwide;
+    load_or_throw(hwide, moe + ".gguf", hopt, "qwen4 hc_quant=1 wide=1");
+    const auto wides = test::wide_lookup_plans(hwide);
+    check(wides.size() == plan::wide_given_widths().size(), "qwen4 hc_quant=1: wide lookup rounds lowered");
+    for (const size_t k : wides) {
+      const int width = hwide.lookup_widths()[k];
+      auto g = test::greedy_params();
+      int position = 0;
+      int32_t next = 0;
+      auto launch = [&](Session& s, flyx_plan* rounds) {
+        flyx_round_result r{};
+        const test::DecodeHome home(&hwide, s, "a round");
+        require(hwide.api()->launch(rounds, s.seq(), &g) == 0 && hwide.api()->read(s.seq(), &r) == 0,
+                hwide.api()->last_error());
+        return r;
+      };
+      auto alone = test::prompted_session(&hwide, prompt, g, "plain rounds", &position, &next);
+      std::vector<int32_t> want;
+      for (int i = 0; i <= width; ++i) want.push_back(launch(*alone, hwide.round_plan(0)).tokens[0]);
+      auto wide = test::prompted_session(&hwide, prompt, g, "a wide round", &position, &next);
+      g.drafts = want.data();
+      g.n_drafts = width;
+      g.drafts_at = int32_t(prompt.size()) + 1;
+      const auto r = launch(*wide, hwide.lookup_plan(k));
+      std::vector<uint8_t> a, b;
+      check(std::vector<int32_t>(r.tokens, r.tokens + r.n_tokens) == want &&
+                test::saved_state(hwide.api(), alone->seq(), &a) > 0 &&
+                test::saved_state(hwide.api(), wide->seq(), &b) > 0 && a == b,
+            "qwen4 hc_quant=1: a round of " + std::to_string(width + 1) + " rows leaves plain decoding's state");
+    }
   }
 }
 

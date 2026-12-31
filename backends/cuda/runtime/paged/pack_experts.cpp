@@ -13,24 +13,6 @@ namespace flyx::cuda::paged {
 
 namespace {
 
-// A group layout's offsets as paged_group_offsets gives them (deferred_layer_destinations checks them against the
-// layer's description).
-PagedGroupOffsets group_offsets(const PagedGroupLayout& lo) {
-  PagedGroupOffsets o;
-  o.gu_data = lo.gu_data_off;
-  o.gu_scales = lo.gu_scales_off;
-  o.gu_rs = lo.gu_rs_off;
-  o.up_data = lo.up_data_off;
-  o.up_scales = lo.up_scales_off;
-  o.up_rs = lo.up_rs_off;
-  o.dn_data = lo.dn_data_off;
-  o.dn_scales = lo.dn_scales_off;
-  o.dn_rs = lo.dn_rs_off;
-  o.bytes = lo.group_bytes;
-  o.has_rs = lo.has_rs;
-  return o;
-}
-
 std::vector<DeferredGroupTarget> pack_targets(const ExpertItem& it) {
   std::vector<DeferredGroupTarget> targets;
   for (size_t gi = 0; gi < it.layer.groups.size(); ++gi) {
@@ -41,7 +23,6 @@ std::vector<DeferredGroupTarget> pack_targets(const ExpertItem& it) {
     t.first_expert = g.first_expert;
     t.count = g.count;
     t.slab_bytes = g.slab_bytes;
-    t.offsets = group_offsets(g.layout);
     targets.push_back(t);
   }
   return targets;
@@ -51,7 +32,7 @@ std::vector<DeferredGroupTarget> pack_targets(const ExpertItem& it) {
 void zero_gaps(WeightLoad& load, const PagedExpertLayer& layer, const std::vector<DeferredGroupTarget>& targets) {
   bool on_device = false;
   for (const DeferredGroupTarget& t : targets) {
-    for (const ObjectRange& gap : object_gaps(deferred_group_planes(layer, t.count, t.offsets), t.slab_bytes)) {
+    for (const ObjectRange& gap : object_gaps(deferred_group_planes(layer, t.count), t.slab_bytes)) {
       if (t.device) {
         (void)load.lanes.h2d([&](cudaStream_t s) { CK(cudaMemsetAsync(t.base + gap.offset, 0, gap.bytes, s)); });
         on_device = true;
@@ -126,11 +107,12 @@ void alloc_tables(WeightLoad& load, ExpertLayer& el) {
     (void)load.lanes.h2d(
         [&](cudaStream_t s) { CK(cudaMemsetAsync(el.route_histogram, 0, 2 * experts * sizeof(uint32_t), s)); });
   }
-  CK(cuda_alloc_device(&el.dev_bases, groups * sizeof(const uint8_t*)));
-  CK(cuda_alloc_device(&el.dev_hosts, groups * sizeof(const uint8_t*)));
-  CK(cuda_alloc_device(&el.dev_resident, experts * sizeof(uint8_t)));
-  CK(cuda_alloc_device(&el.dev_cpu_ok, experts * sizeof(uint8_t)));
-  (void)load.lanes.h2d([&](cudaStream_t s) { CK(cudaMemsetAsync(el.dev_cpu_ok, 0, experts * sizeof(uint8_t), s)); });
+  el.dev_bases = device_table<const uint8_t*>(groups);
+  el.dev_hosts = device_table<const uint8_t*>(groups);
+  el.dev_resident = device_table<uint8_t>(experts);
+  el.dev_cpu_ok = device_table<uint8_t>(experts);
+  (void)load.lanes.h2d(
+      [&](cudaStream_t s) { CK(cudaMemsetAsync(el.dev_cpu_ok.get(), 0, experts * sizeof(uint8_t), s)); });
   (void)upload_layer_dev_hosts(load.lanes, el);
 }
 
@@ -139,17 +121,17 @@ void wire_moe(MoeBlock& moe, const ExpertItem& it) {
   const PagedGroupLayout& lo = el.layout;
   moe.described_experts = it.described;
   moe.route_histogram = el.route_histogram;
-  moe.paged_group_bases_dev = el.dev_bases;
-  moe.paged_group_hosts_dev = el.dev_hosts;
-  moe.paged_resident_dev = el.dev_resident;
-  moe.paged_gu = {lo.gu_data_off, lo.gu_scales_off, lo.gu_rs_off, lo.gu_data_stride, lo.gu_scales_stride};
-  moe.paged_up = {lo.up_data_off, lo.up_scales_off, lo.up_rs_off, lo.up_data_stride, lo.up_scales_stride};
-  moe.paged_dn = {lo.dn_data_off, lo.dn_scales_off, lo.dn_rs_off, lo.dn_data_stride, lo.dn_scales_stride};
+  moe.paged_group_bases_dev = el.dev_bases.get();
+  moe.paged_group_hosts_dev = el.dev_hosts.get();
+  moe.paged_resident_dev = el.dev_resident.get();
+  moe.paged_gu = lo.gate_up.at;
+  moe.paged_up = lo.up.at;
+  moe.paged_dn = lo.down.at;
   moe.paged_group_experts = el.group_experts;
   moe.paged_has_rs = lo.has_rs;
   moe.paged_gather_r1 = false;
   moe.paged_gather_multi = false;
-  moe.paged_cpu_ok_dev = el.dev_cpu_ok;
+  moe.paged_cpu_ok_dev = el.dev_cpu_ok.get();
   moe.paged_hybrid_ready = false;
   moe.paged_groups.resize(el.groups.size());
 }

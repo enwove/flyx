@@ -523,7 +523,42 @@ void test_search() {
     SetupSearch s = search(with_trees);
     check(walk(s, {{trees, quote(kFull, 10, 12, false, 512 * kMiB)}, {fp8, quote(kFull, 8, 9, true)}}) == fp8 &&
               s.reason().find("draft trees left out") != std::string::npos,
-          "weights off the GPU beside the trees: chains");
+          "weights off the GPU beside the trees, none with chains: chains");
+  }
+  // Some off the GPU with chains as well: whichever has the longer context or the faster rounds, the trees where
+  // neither is better by 5%.
+  const SetupQuote trees_off = quote(kFull, 10, 14, false, 500 * kMiB, 900 * kMiB);
+  {
+    SetupSearch s = search(with_trees, {});
+    check(walk(s, {{trees, trees_off}, {fp8, quote(kFull, 10, 13, false, 400 * kMiB, 800 * kMiB)}}) == trees &&
+              s.opened() == 3 && s.reason().find("draft trees left out") == std::string::npos,
+          "weights off the GPU with chains too, their rounds 4% faster: trees, opened again");
+  }
+  {
+    SetupSearch s = search(with_trees, {});
+    check(walk(s, {{trees, trees_off}, {fp8, quote(kFull, 9, 12, false, 0, 400 * kMiB)}}) == fp8 && s.opened() == 2 &&
+              s.reason().find("draft trees left out: with them 500 MiB more read over the link a round where a "
+                              "conversation starts") != std::string::npos,
+          "weights off the GPU with chains too, their rounds 12% faster: chains, the line saying what trees cost");
+  }
+  {
+    SetupSearch s = search(with_trees, {});
+    check(walk(s, {{trees, trees_off}, {fp8, quote(kFull, 9, 12, false, 500 * kMiB, 900 * kMiB)}}) == fp8 &&
+              s.reason().find("draft trees left out: rounds of 10.5 ms with chains against 12.0") != std::string::npos,
+          "as much off the GPU with chains, their rounds faster: chains, the line saying so");
+  }
+  {
+    SetupSearch s = search(with_trees, {});
+    check(walk(s, {{trees, trees_off}}) == trees && s.opened() == 3 && s.chosen(),
+          "chains that do not load: the trees stand");
+  }
+  {
+    SetupSearch s = search(with_trees);
+    check(walk(s, {{trees, trees_off}, {fp8, quote(kFull, 10, 14, false, 500 * kMiB, 900 * kMiB)},
+                   {{kNvfp4, true}, quote(kFull, 9, 9, false, 100 * kMiB, 200 * kMiB)},
+                   {nvfp4, quote(kFull, 9, 9, true)}}) == nvfp4 &&
+              s.opened() == 4 && s.chosen(),
+          "the trees kept in FP8, chains in NVFP4 holding everything and faster: those");
   }
 }
 
@@ -565,6 +600,40 @@ void test_block_drafters() {
               s.reason().find("block drafters left out: with them 800 MiB more read over the link a round where a "
                               "conversation starts, their rounds not measured on the model") != std::string::npos,
           "weights pushed off the GPU: left out, the line saying their rounds were not measured");
+  }
+  {
+    // Rounds nobody measured on the model, rated by the quotes at both ends of the context (Inkling-2-Mini NVFP4 with
+    // DSpark on a 16 GB card: weights pushed off the GPU, and still more tokens a second with it).
+    const auto rated = [](SetupQuote q, double start, double end) {
+      q.start_rate = start;
+      q.end_rate = end;
+      return q;
+    };
+    const SetupQuote with = quote(kFull, 19, 24, false, 800 * kMiB), without = quote(kFull, 8, 10, false);
+    SetupSearch pays = search(f);
+    check(walk(pays, {{fp8, rated(with, 0.140, 0.120)}, {fp8_mtp, rated(without, 0.125, 0.100)}}) == fp8 &&
+              pays.reason().find("block drafters kept: with them 800 MiB more read over the link a round where a "
+                                 "conversation starts, 129 tokens/s against 111 by the acceptance a session starts "
+                                 "from") != std::string::npos,
+          "weights pushed off the GPU, rated faster with them by more than 5%: kept: " + pays.reason());
+    SetupSearch even = search(f);
+    check(walk(even, {{fp8, rated(with, 0.130, 0.102)}, {fp8_mtp, rated(without, 0.125, 0.100)}}) == fp8_mtp &&
+              even.reason().find("block drafters left out") != std::string::npos &&
+              even.reason().find("by the acceptance a session starts from") != std::string::npos,
+          "rated within 5%: left out");
+    SetupSearch shorter = search(f);
+    check(walk(shorter, {{fp8, rated(quote(kFull / 2, 19, 24, false, 800 * kMiB), 0.140, 0.120)},
+                         {fp8_mtp, rated(without, 0.125, 0.100)}}) == fp8_mtp,
+          "rated faster on half the context: left out");
+    SetupSearch one = search(f);
+    check(walk(one, {{fp8, rated(with, 0.140, 0.120)}, {fp8_mtp, without}}) == fp8_mtp &&
+              one.reason().find("not measured on the model") != std::string::npos,
+          "one of the two not rated: as not measured");
+    // The model's own measurements are not overruled by a rating.
+    SetupSearch measured(load_setups(f, kVerified), f.ctx, offered_draft_tokens(kMuse, "dflash2", "", "dflash2"));
+    check(walk(measured, {{fp8, rated(quote(kFull, 40, 60, false, 800 * kMiB), 0.140, 0.120)},
+                          {fp8_mtp, rated(without, 0.125, 0.100)}}) == fp8_mtp,
+          "measured rounds that do not pay: left out, whatever the rating");
   }
   {
     SetupSearch s = search(f);

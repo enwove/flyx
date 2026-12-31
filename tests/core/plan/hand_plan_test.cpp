@@ -406,7 +406,7 @@ void print_peak_breakdown(const char* what, const ResourceManifest& m, const pla
               static_cast<unsigned long long>(wr.host_bytes_ever_needed));
   std::map<std::string, uint64_t> by_kind;
   for (const auto& item : w.live)
-    by_kind[item.object < 0 ? "workspace" : plan::hand_plan_object_kind_name(item.kind)] += item.bytes;
+    by_kind[item.object < 0 ? "workspace" : object_kind_name(item.kind)] += item.bytes;
   for (const auto& [kind, bytes] : by_kind)
     std::printf("%s: live at peak, %-18s %llu bytes (%.1f MiB)\n", what, kind.c_str(),
                 static_cast<unsigned long long>(bytes), double(bytes) / double(1ull << 20));

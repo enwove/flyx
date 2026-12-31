@@ -10,6 +10,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/mma_e4m3.cuh"
+#include "backends/cuda/kernels/flash_state.cuh"
 #include "backends/cuda/kernels/launchers/attention.cuh"
 #include "backends/cuda/kernels/launchers/kv.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -64,8 +65,9 @@ struct RelKvRegs {
 
 // A row's relative bias at one distance, d_rel 16: its r_q (rq0..rq3) dotted with the distance's bias row (b0..b3) in
 // this one order of roundings (every prefill path of k_rel_flash_prefill takes it).
-__device__ __forceinline__ float rel_bias_dot16(float4 rq0, float4 rq1, float4 rq2, float4 rq3, float4 b0, float4 b1,
-                                                float4 b2, float4 b3) {
+__device__ __forceinline__ float rel_bias_dot16(const float4& rq0, const float4& rq1, const float4& rq2,
+                                                const float4& rq3, const float4& b0, const float4& b1,
+                                                const float4& b2, const float4& b3) {
   float rb = __fmaf_rn(rq0.x, b0.x, __fmaf_rn(rq0.y, b0.y, __fmaf_rn(rq0.z, b0.z, __fmul_rn(rq0.w, b0.w))));
   rb = __fmaf_rn(rq1.x, b1.x, __fmaf_rn(rq1.y, b1.y, __fmaf_rn(rq1.z, b1.z, __fmaf_rn(rq1.w, b1.w, rb))));
   rb = __fmaf_rn(rq2.x, b2.x, __fmaf_rn(rq2.y, b2.y, __fmaf_rn(rq2.z, b2.z, __fmaf_rn(rq2.w, b2.w, rb))));
@@ -228,32 +230,6 @@ __device__ __forceinline__ void rel_flash_output(const Out& out, const float (&o
   }
 }
 
-template <int NT>
-__device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh, int h, int wrow0, int rows, int g,
-                                                int t, float (&o)[NT][4], float (&m)[2], float (&l)[2]) {
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    const int row = wrow0 + g + 8 * half;
-    if (row >= rows) continue;
-    float* p = state + (size_t(row) * nh + h) * kFlashStateFloats(NT * 8);
-    if (store) {
-      if (t == 0) p[0] = m[half];
-      p[1 + t] = l[half];
-    } else {
-      m[half] = p[0];
-      l[half] = p[1 + t];
-    }
-#pragma unroll
-    for (int n = 0; n < NT; ++n)
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        float& x = p[8 + n * 8 + 2 * t + e];
-        if (store) x = o[n][2 * half + e];
-        else o[n][2 * half + e] = x;
-      }
-  }
-}
-
 // Prefill relative-position-bias attention on tensor cores (mma.m16n8k16 binary16 in, fp32 accumulate).
 // Supports linear and SWA ring caches (kv.slot_of), binary16 and FP8 caches, windowed prefill (RelWindow),
 // exact fp32 relative-bias dot products, virtual 0 sink (m=0, l=(t==0?1:0)), and output sigmoid gate.
@@ -324,7 +300,7 @@ __global__ void __launch_bounds__(128)
   float m[2] = {0.f, 0.f};
   float l[2] = {t == 0 ? 1.f : 0.f, t == 0 ? 1.f : 0.f};
   if (state && (far_on ? far_last > 0 : !first_win))
-    rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
+    flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
 
   float sv_half[2];
 #pragma unroll
@@ -537,7 +513,7 @@ __global__ void __launch_bounds__(128)
   }
 
   if (state && !last_win) {
-    rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
+    flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
     return;
   }
   rel_flash_output<HD, FP8>(out, o, l, wrow0, rows, h, nh, g, t, gate, ld_gate, ld_out);
@@ -711,7 +687,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
   float m[2] = {0.f, 0.f};
   float l[2] = {t == 0 ? 1.f : 0.f, t == 0 ? 1.f : 0.f};
   if (state && (far_on ? far_last > 0 : !first_win))
-    rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
+    flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
 
   float sv_half[2];
 #pragma unroll
@@ -1278,7 +1254,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
   }
 
   if (state && !last_win) {
-    rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
+    flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
     return;
   }
   rel_flash_output<HD, FP8>(out, o, l, wrow0, rows, h, nh, g, t, gate, ld_gate, ld_out);
@@ -1382,7 +1358,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
   float m[2] = {0.f, 0.f};
   float l[2] = {t == 0 ? 1.f : 0.f, t == 0 ? 1.f : 0.f};
   if (state && (far_on ? far_last > 0 : !first_win))
-    rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
+    flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
 
   float sv_half[2];
 #pragma unroll
@@ -1464,10 +1440,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
             const float4 b1 = *reinterpret_cast<const float4*>(br + 4);
             const float4 b2 = *reinterpret_cast<const float4*>(br + 8);
             const float4 b3 = *reinterpret_cast<const float4*>(br + 12);
-            float rb = __fmaf_rn(rq0.x, b0.x, __fmaf_rn(rq0.y, b0.y, __fmaf_rn(rq0.z, b0.z, __fmul_rn(rq0.w, b0.w))));
-            rb = __fmaf_rn(rq1.x, b1.x, __fmaf_rn(rq1.y, b1.y, __fmaf_rn(rq1.z, b1.z, __fmaf_rn(rq1.w, b1.w, rb))));
-            rb = __fmaf_rn(rq2.x, b2.x, __fmaf_rn(rq2.y, b2.y, __fmaf_rn(rq2.z, b2.z, __fmaf_rn(rq2.w, b2.w, rb))));
-            rb = __fmaf_rn(rq3.x, b3.x, __fmaf_rn(rq3.y, b3.y, __fmaf_rn(rq3.z, b3.z, __fmaf_rn(rq3.w, b3.w, rb))));
+            const float rb = rel_bias_dot16(rq0, rq1, rq2, rq3, b0, b1, b2, b3);
             float& v = s[j][2 * half + e];
             v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, rb), sv), kLog2e);
             mx = fmaxf(mx, v);
@@ -1498,13 +1471,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
                     const float4 b1 = *reinterpret_cast<const float4*>(br + 4);
                     const float4 b2 = *reinterpret_cast<const float4*>(br + 8);
                     const float4 b3 = *reinterpret_cast<const float4*>(br + 12);
-                    rb = __fmaf_rn(rq0.x, b0.x, __fmaf_rn(rq0.y, b0.y, __fmaf_rn(rq0.z, b0.z, __fmul_rn(rq0.w, b0.w))));
-                    rb = __fmaf_rn(rq1.x, b1.x,
-                                   __fmaf_rn(rq1.y, b1.y, __fmaf_rn(rq1.z, b1.z, __fmaf_rn(rq1.w, b1.w, rb))));
-                    rb = __fmaf_rn(rq2.x, b2.x,
-                                   __fmaf_rn(rq2.y, b2.y, __fmaf_rn(rq2.z, b2.z, __fmaf_rn(rq2.w, b2.w, rb))));
-                    rb = __fmaf_rn(rq3.x, b3.x,
-                                   __fmaf_rn(rq3.y, b3.y, __fmaf_rn(rq3.z, b3.z, __fmaf_rn(rq3.w, b3.w, rb))));
+                    rb = rel_bias_dot16(rq0, rq1, rq2, rq3, b0, b1, b2, b3);
                   } else {
                     const float* br = rel_bias + size_t(dist) * d_rel;
                     for (int dm = 0; dm < d_rel; ++dm) rb = __fmaf_rn(rq_ptr[dm], __ldg(br + dm), rb);
@@ -1648,7 +1615,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
   }
 
   if (state && !last_win) {
-    rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
+    flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
     return;
   }
   rel_flash_output<HD, FP8>(out, o, l, wrow0, rows, h, nh, g, t, gate, ld_gate, ld_out);
@@ -1673,7 +1640,7 @@ constexpr size_t rel_flash_far_smem(bool fp8) {
 // window, a cache of a slot a position): for each group of 16 rows the key tiles rel_far_keys names, which take no
 // bias and no mask.  The tiles, their order and every operation on a row are k_rel_flash_prefill's on such a tile
 // (each rounding written out: the compiler fuses no product into a sum), so the softmax state this kernel leaves in
-// `state` (rel_flash_state's layout) is to the bit what that kernel holds after them, and the pass's other kernel
+// `state` (flash_state's layout) is to the bit what that kernel holds after them, and the pass's other kernel
 // goes on from it (its `far_on`).
 // Without the bias a thread keeps within the 170 registers a block of 12 warps leaves it (the queries in
 // registers), on every architecture, where a kernel that carries the bias has the warps its registers allow (on
@@ -1825,7 +1792,7 @@ __global__ void __launch_bounds__(kRelFarThreads)
     }
   }
 
-  if (wn > 0) rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
+  if (wn > 0) flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
 }
 
 // The far key tiles of a prompt pass on FP8 tensor cores (KernelOptions::flash_fp8, an FP8 cache): the far kernel's
@@ -1835,7 +1802,7 @@ __global__ void __launch_bounds__(kRelFarThreads)
 // binary16 sum.  Each row takes its own far keys (rel_far_keys of the row: its position alone gives them, a multiple
 // of 32) in key tiles of 64 on absolute positions, the keys past them masked, so a row's bits depend neither on its
 // pass's rows nor on where they start.  The virtual 0 sink and each row's sink logit as the far kernel's: a pair's
-// log2 logit is q k scale log2(e) less the sink's, so the state it leaves (rel_flash_state's layout, m in those units,
+// log2 logit is q k scale log2(e) less the sink's, so the state it leaves (flash_state's layout, m in those units,
 // l a lane's share; every row of a warp that has far keys) is one the pass's other kernel goes on from (far_on 2).
 constexpr int kRelFarFp8Keys = 64;
 constexpr size_t kRelFarFp8Smem = size_t(2) * 2 * kRelFarFp8Keys * 128 + size_t(2) * 2 * kRelFarFp8Keys * sizeof(float);
@@ -1940,21 +1907,8 @@ __global__ void __launch_bounds__(kRelFarThreads)
 #pragma unroll
       for (int j = 0; j < SG; ++j) c16[j][0] = c16[j][1] = 0u;
 #pragma unroll
-      for (int ks = 0; ks < KS; ++ks)
-#pragma unroll
-        for (int j = 0; j < SG; j += 2) {  // key groups j and j + 1 in one load: dims 32 ks .., 32 ks + 16 .. of each
-          const int mi = lane >> 3, r = 8 * (j + (mi >> 1)) + (lane & 7), chunk = 2 * ks + (mi & 1);
-          uint32_t b[4];
-          ldmatrix_x4(b, kt + r * HD + 16 * (chunk ^ (r & 7)));
-          mma_e4m3_sum16(c16[j], qa[ks], b);
-          mma_e4m3_sum16(c16[j + 1], qa[ks], b + 2);
-        }
-#pragma unroll
-      for (int j = 0; j < SG; ++j) {
-        const float2 x = __half22float2(*reinterpret_cast<const __half2*>(&c16[j][0]));
-        const float2 y = __half22float2(*reinterpret_cast<const __half2*>(&c16[j][1]));
-        s[j][0] = x.x, s[j][1] = x.y, s[j][2] = y.x, s[j][3] = y.y;
-      }
+      for (int ks = 0; ks < KS; ++ks) e4m3_add_key_products<HD>(c16, qa[ks], kt, ks, lane);
+      e4m3_products_to_f32(s, c16);
     }
     auto row_scale = [&](int v, int j, int e) { return row_scales[buf][v][j * 8 + 2 * t + e]; };
 
@@ -2005,17 +1959,8 @@ __global__ void __launch_bounds__(kRelFarThreads)
     };
     if (k0 + KEYS <= rel_far_keys(base, wrow0, rel_extent, KT)) softmax(std::true_type{});
     else softmax(std::false_type{});
-    // A fragments of P, one a 32 keys (key groups 4 hh ..): rows g (0, 2) and g + 8 (1, 3), keys (2 t, 2 t + 1,
-    // 2 t + 8, 2 t + 9) and the same + 16.
     uint32_t pa[KEYS / 32][4];
-#pragma unroll
-    for (int hh = 0; hh < KEYS / 32; ++hh) {
-      const float(*x)[4] = s + 4 * hh;
-      pa[hh][0] = pack_e4m3x4(x[0][0], x[0][1], x[1][0], x[1][1]);
-      pa[hh][1] = pack_e4m3x4(x[0][2], x[0][3], x[1][2], x[1][3]);
-      pa[hh][2] = pack_e4m3x4(x[2][0], x[2][1], x[3][0], x[3][1]);
-      pa[hh][3] = pack_e4m3x4(x[2][2], x[2][3], x[3][2], x[3][3]);
-    }
+    e4m3_prob_fragments(pa, s);
     if (__any_sync(0xffffffffu, alpha[0] != 1.f || alpha[1] != 1.f)) {
 #pragma unroll
       for (int c = 0; c < CH; ++c)
@@ -2024,34 +1969,16 @@ __global__ void __launch_bounds__(kRelFarThreads)
 #pragma unroll
           for (int i = 0; i < 4; ++i) o[c][half][i] = __fmul_rn(o[c][half][i], alpha[half]);
     }
-    // O += P V, 16 dims at a time, as k_flash_gqa_fp8's: words of ldmatrix.trans, two byte_perms a pair of dims.
 #pragma unroll
-    for (int c = 0; c < CH; ++c) {
-      uint32_t ce[2] = {0u, 0u}, co[2] = {0u, 0u};
-#pragma unroll
-      for (int hh = 0; hh < KEYS / 32; ++hh) {
-        const int key = 32 * hh + lane;
-        uint32_t rv[4];
-        ldmatrix_x4_t(rv, vt + key * HD + 16 * (c ^ (key & 7)));
-        const uint32_t even[2] = {__byte_perm(rv[0], rv[1], 0x6420u), __byte_perm(rv[2], rv[3], 0x6420u)};
-        const uint32_t odd[2] = {__byte_perm(rv[0], rv[1], 0x7531u), __byte_perm(rv[2], rv[3], 0x7531u)};
-        mma_e4m3_sum16(ce, pa[hh], even);
-        mma_e4m3_sum16(co, pa[hh], odd);
-      }
-#pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        const float2 ev = __half22float2(*reinterpret_cast<const __half2*>(&ce[half]));
-        const float2 od = __half22float2(*reinterpret_cast<const __half2*>(&co[half]));
-        o[c][half][0] = __fmaf_rn(ev.x, undo[half], o[c][half][0]);
-        o[c][half][1] = __fmaf_rn(od.x, undo[half], o[c][half][1]);
-        o[c][half][2] = __fmaf_rn(ev.y, undo[half], o[c][half][2]);
-        o[c][half][3] = __fmaf_rn(od.y, undo[half], o[c][half][3]);
-      }
+    for (int c = 0; c < CH; ++c) {  // O += P V, 16 dims at a time
+      uint32_t even[2] = {0u, 0u}, odd[2] = {0u, 0u};
+      e4m3_value_products<HD>(even, odd, pa, vt, c, lane);
+      e4m3_add_products(o[c], even, odd, undo);
     }
   }
   if (wn <= 0) return;
 #pragma unroll
-  for (int half = 0; half < 2; ++half) {  // rel_flash_state's layout: m, a lane's l, the output by dim
+  for (int half = 0; half < 2; ++half) {  // flash_state's layout: m, a lane's l, the output by dim
     const int row = wrow0 + g + 8 * half;
     if (row >= rows) continue;
     float* p = state + (size_t(row) * nh + h) * kFlashStateFloats(HD);

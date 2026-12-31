@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The CUDA backend's internals, shared by its host sources:
-//   backend.cpp         the ABI table, probe, open (options), close
+//   backend.cpp         the ABI table, probe, open, close
+//   options.cpp         the table of the options (BackendOptions), its parser and description
 //   blocks.h the model as blocks and the state table
 //   loader/bind.cpp     the description's tables -> blocks and state, weights laid out for the kernels
 //   loader/weights.cpp  weights onto the device, the NVFP4 copies drafting reads
@@ -80,8 +81,8 @@ void ck(cudaError_t e, const char* what);
 // GPU has free.  Windows' driver lets an allocation past the free memory succeed in host memory, read over the bus
 // every round (Qwen3.5-4B NVFP4 beside other programs holding 4.7 of 8 GB: 12.5 tok/s plain against 132.4); this
 // throws OutOfDeviceMemory instead (and so does a refusal by the driver).  device_room: the same check alone, for
-// memory the driver maps (a VMM slab), throwing where device_malloc would; `floor` what it keeps free (kPagedFloor
-// for one allocation of `bytes`, kPiecesFloor for memory made of pieces of kPieceBytes at most).
+// memory the driver maps (a VMM slab), throwing where device_malloc would; `floor` what it keeps free
+// (allocation_floor for one allocation of `bytes`, kPiecesFloor for memory made of pieces of kPieceBytes at most).
 void device_room(size_t bytes, size_t floor);
 // The most one allocation could take now that device_room with `floor` lets through: free memory less the floor on
 // Windows, the free memory elsewhere (the driver refuses past it).
@@ -182,7 +183,7 @@ inline void destroy_side(SideStream& s) {
 //                         Same bits; non-default overrides require FLYX_TUNE_CANDIDATES=ON (every applicable kv/hd).
 //                         (rows_attention=cores, rows_attention_parts, rows_attention_q=fp8, sc_cluster=4,
 //                         attn_full_tiles=0, qsa_union=f16 and index_prec=fp32|fp16 too: their kernels
-//                         are no default's, and a release build refuses them: backend.cpp, with_candidates)
+//                         are no default's, and a release build refuses them: options.cpp, with_candidates)
 //   qsa_union=auto|off|f16|e4m3  a prompt pass's QSA attention (head dim 256, FP8 caches): the BlockUnion kernel on
 //                         e4m3 tensor cores where its code is sm_90's, else the per-row kernels (auto, e4m3); on
 //                         binary16 tensor cores everywhere (f16); never (off).  Other bits: measurement
@@ -428,7 +429,7 @@ int effective_hybrid_threads(const BackendOptions& o);
 int dense_cpu_mlp_threads(const BackendOptions& o);
 // The environment as apply_env_aliases reads it (null: std::getenv; tests pass their own).
 using EnvLookup = const char* (*)(const char* name);
-// The options' legacy environment spellings (backend.cpp's kEnvAliases, docs/server.md): FLYX_SC_CLUSTER for option
+// The options' legacy environment spellings (options.cpp's kEnvAliases, docs/server.md): FLYX_SC_CLUSTER for option
 // sc_cluster and so on; a variable unset, empty or not an integer leaves its option as it is.
 void apply_env_aliases(BackendOptions* o, EnvLookup lookup = nullptr);
 // The options a load runs with: those environment spellings, then `text` (FLYX_BACKEND_OPTIONS and --backend-opt),
@@ -448,7 +449,7 @@ bool mxfp4_pass_moe(const flyx_model_desc& desc, const flyx_moe_block& f, bool p
 bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* err);
 
 // Whether DFlash2 / DSpine's stacked context K/V cache supports a scaled format (FP8 or NVFP4):
-// block_layer and draft_block_rows run attention_split with rows <= FLYX_MAX_ROWS (never attention_flash);
+// block_layer runs attention_split with rows <= FLYX_MAX_ROWS (never attention_flash);
 // attention_rows_mma supports FP8 and NVFP4 at attention_rows_head_dim's head dims, G <= 8 * max_warps (64),
 // causal/non-causal, and full-context or sliding-window rings (sink == 0, ring_pad == 0); when window == 0 and
 // rows_mma is off (rows_attention=cores), k_attention_gqa covers kv_fp8_supported / kv_nvfp4_supported shapes.
@@ -520,12 +521,16 @@ size_t vmm_granularity();
 size_t vmm_piece_bytes();
 // Windows: device memory device_malloc keeps free.  Past what its video memory manager keeps free, which grows with
 // the allocation's size (device_stats.cpp: 70 MiB for pieces of 2 MiB, 130 for 8 MiB, 250 for 32 MiB, up to 630 MiB for
-// 256 MiB to 1 GiB), allocations land in host memory.  kPagedFloor for one allocation of any size; kPiecesFloor for
-// memory mapped from pieces of kPieceBytes at most (device_pieces: a session's arena, the K/V's device parts, the
-// prefill and staging pools), which the driver places as it does allocations that small.
+// 256 MiB to 1 GiB), allocations land in host memory.  kPagedFloor for one allocation of any size, allocation_floor
+// for one of `bytes`; kPiecesFloor for memory mapped from pieces of kPieceBytes at most (device_pieces: a session's
+// arena, the K/V's device parts, the prefill and staging pools), which the driver places as it does allocations that
+// small.
 constexpr size_t kPagedFloor = 768ull << 20;
 constexpr size_t kPieceBytes = 8ull << 20;
 constexpr size_t kPiecesFloor = 256ull << 20;
+constexpr size_t allocation_floor(size_t bytes) {
+  return bytes < (kPagedFloor - kPiecesFloor) / 2 ? kPiecesFloor + 2 * bytes : kPagedFloor;
+}
 std::string describe(const BackendOptions& o);
 
 // ---- weights ---------------------------------------------------------------------------------
@@ -1266,8 +1271,8 @@ struct flyx_bmodel : ModelAllocations {
   // (MoeBlock::paged_cache_handed): the plan leaves the CPU nothing, and rounds of several sequences run as ever.
   bool paged_cache_split_decode = false;
   // True when the active decode plan copies dense weights through the decode dense ring (streamed layers, the rests of
-  // layers whose MLP the CPU runs): its rounds copy weights a layer ahead on the host's schedule, so they run eagerly
-  // (no captured graph) and one sequence at a time.
+  // layers whose MLP the CPU runs): its rounds copy weights ahead of their reads on the host's schedule, so their
+  // graphs are cut where the ring turns (decode_dense_plan_segments), and they run one sequence at a time.
   bool paged_streamed_dense_decode = false;
   // True when the active decode plan executes >= 1 dense Q4_K MLP layer on CPU via cudaLaunchHostFunc (eager/serial).
   bool paged_any_cpu_dense_decode = false;
@@ -1918,7 +1923,7 @@ struct flyx_seq {
     struct Segment {
       cudaGraphExec_t exec = nullptr;  // null iff eager_cpu_mlp == true
       size_t begin = 0, end = 0;
-      int acquire_block = -1;          // >= 0: call decode_dense_acquire(m, acquire_block, st) before this segment
+      bool ring_turn = false;          // decode_dense_turn for the first node's block goes before this segment
       bool eager_cpu_mlp = false;      // true: 1-node [begin, begin+1) MlpBlock executed eagerly via execute_dense_cpu_mlp
       bool has_x_post = false;         // static x_cur selector for eager_cpu_mlp (false: v.b.x, true: v.b.post_out)
     };
@@ -2162,7 +2167,7 @@ struct flyx_seq {
   size_t paged_strata_buf_bytes = 0;
   std::unique_ptr<flyx::cuda::paged::PoolVmmBuf, flyx::cuda::paged::PoolVmmBufDeleter> paged_strata_vmm;
   size_t paged_strata_vmm_bytes = 0;
-  int paged_strata_nh = 0, paged_strata_nkv = 0, paged_strata_hd = 0, paged_strata_g_hd = 0;
+  flyx::cuda::StrataShape paged_strata;  // what it is sized for; nh 0: the paged runtime holds no copies
   std::unique_ptr<flyx::cuda::paged::SparseKvFetcher, flyx::cuda::paged::SparseKvFetcherDeleter> sparse_kv_fetcher;
   // Last decode-synced paged K/V, kv_draft, pageable-fetcher, strata-scratch, and ShortConv bindings on this sequence.
   // Updated ONLY inside sync_paged_kv_pointers (never by prefill's rebind_step_kv_pointers or
@@ -3024,8 +3029,7 @@ bool resolve_tuning(BackendOptions* r, std::string* why);
 // every such GPU.  open_model calls it ahead of settle_rows.
 void take_table_counts(BackendOptions* r);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open).
-void settle_rows(flyx_bmodel* m, const flyx_model_desc& d,
-                 std::optional<uint64_t> free_after_weights = std::nullopt);
+void settle_rows(flyx_bmodel* m, const flyx_model_desc& d);
 // QSA prefill staging shape and lifetime (runtime/state.cpp; ensure/release require m->prefill_mu held).
 void init_qsa_stage_shape(flyx_bmodel* m);
 bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom);
@@ -3070,11 +3074,10 @@ void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
 extern const SharedStack kRelStack;
 extern const SharedStack kHcStack;
 const SharedStack* shared_stack(const flyx_bmodel* m);
-// Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times
-// the head dim, at most; 0: nh / nkv * hd), its selection `st.how` set; s->strata's log-sum-exp bytes in
-// s->strata_lse_bytes.
-void strata_scratch(const flyx_bmodel* m, flyx_seq* s, flyx::cuda::StrataScratch& st, int rows, int nh, int nkv,
-                    int hd, int g_hd = 0);
+// Strata attention's scratch for `rows` rows of `shape` from the session's arena, its selection `st.how` set;
+// s->strata's log-sum-exp bytes in s->strata_lse_bytes.
+void strata_scratch(const flyx_bmodel* m, flyx_seq* s, flyx::cuda::StrataScratch& st,
+                    const flyx::cuda::StrataShape& shape, int rows);
 // Lazily allocate (or grow) standalone s->strata scratch when a paged kv_draft object first activates.
 // Returns true when the scratch buffer was newly allocated or reallocated (so captured graphs must recapture).
 bool ensure_paged_strata_scratch(const flyx_bmodel* m, flyx_seq* s, int want_rows = 0);

@@ -38,70 +38,18 @@ definition the engine reads it with (models/<arch>).
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import os
 import re
-import struct
 import sys
 
 import numpy as np
 
-from .fileformat import DIRECTORY_CONFIG, NUMPY, Writer
+from .fileformat import DIRECTORY_CONFIG, Writer
 from .lora import add_lora
 from .rules import ATTN_LAYER_KEYS, check_tensors, map_name
+from .safetensors_reader import SafeTensors
 from .tokenizer_export import export as export_tokenizer
-
-ST_DTYPES = {"BF16": "bf16", "F16": "f16", "F32": "f32", "F64": "f64", "I32": "i32", "I64": "i64", "U8": "u8",
-             "F8_E4M3": "f8e4m3"}
-
-
-class SafeTensors:
-    """Minimal safetensors reader (raw bytes; no dtype conversion)."""
-
-    def __init__(self, directory: str):
-        self.files = sorted(glob.glob(os.path.join(glob.escape(directory), "*.safetensors")))
-        if not self.files:
-            raise FileNotFoundError(f"no *.safetensors in {directory}")
-        self.index = {}
-        self._handles: dict[str, object] = {}
-        for path in self.files:
-            with open(path, "rb") as f:
-                n = struct.unpack("<Q", f.read(8))[0]
-                hdr = json.loads(f.read(n))
-            for name, rec in hdr.items():
-                if name != "__metadata__":
-                    self.index[name] = (path, 8 + n + rec["data_offsets"][0],
-                                        rec["data_offsets"][1] - rec["data_offsets"][0],
-                                        ST_DTYPES[rec["dtype"]], rec["shape"])
-
-    def names(self):
-        return list(self.index)
-
-    def read(self, name: str):
-        path, off, size, dtype, shape = self.index[name]
-        f = self._handles.get(path)
-        if f is None:
-            f = open(path, "rb")
-            self._handles[path] = f
-        f.seek(off)
-        buf = f.read(size)
-        return np.frombuffer(buf, dtype=NUMPY[dtype]).reshape(shape), dtype
-
-    def close(self):
-        for f in self._handles.values():
-            f.close()
-        self._handles.clear()
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        self.close()
-
-    def __del__(self):
-        self.close()
-
 
 def _text_config(cfg: dict) -> dict:
     return cfg.get("text_config", cfg)
@@ -447,7 +395,7 @@ def convert(model_dir: str, out: str, draft_dir: str | None = None, log=print, a
         quant["activations"] = activations
     seen = set()
     mtp_seen = set()
-    with SafeTensors(model_dir) as st:
+    with SafeTensors.of_directory(model_dir) as st:
         for name in st.names():
             if _T_SKIP.match(name):
                 continue
@@ -538,7 +486,7 @@ def _drafter(draft_dir: str, log) -> Writer:
     w = Writer()
     config = _read_config(os.path.join(draft_dir, "config.json"))
     copies = next((_TARGET_COPIES[a] for a in config.get("architectures") or [] if a in _TARGET_COPIES), ())
-    with SafeTensors(draft_dir) as st:
+    with SafeTensors.of_directory(draft_dir) as st:
         for name in st.names():
             if name.removeprefix("model.").startswith(copies):
                 log(f"draft: ignoring {name} (the engine uses the target's embedding and head)")

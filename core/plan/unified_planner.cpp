@@ -38,9 +38,6 @@ uint64_t fnv1a_mix(uint64_t h, uint64_t v) {
   return h;
 }
 
-// object_key_of and the weight kinds: core/plan/manifest_objects.h.
-constexpr auto is_weight_kind = is_weight_object_kind;
-
 // The decode request of the rounds after `req`'s work on a bound layout of K/V indexing `indexed`: its widest round at
 // the bucket its context ends in.
 ManifestRequest bound_round_request(const PlanRequest& req, bool indexed) {
@@ -69,7 +66,7 @@ bool rebind_session_objects(ResourceManifest* m, uint64_t session_id) {
   auto rebind = [&](std::vector<ResourceObject>& objects) {
     for (ResourceObject& o : objects) {
       if (o.scope != interfaces::ObjectScope::session) continue;
-      session_weight = session_weight || is_weight_kind(o.kind);
+      session_weight = session_weight || is_weight_object_kind(o.kind);
       o.session_id = session_id;
       o.key = interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, session_id);
     }
@@ -200,7 +197,7 @@ bool pass_reads_decode_weights(const UnifiedPlan& d, const RuntimeStateSnapshot&
   if (!d.manifest) return false;
   const WalkPlan& wp = d.walk_plan;
   for (const ResourceObject& o : d.manifest->objects) {
-    if (!is_weight_kind(o.kind)) continue;
+    if (!is_weight_object_kind(o.kind)) continue;
     const size_t id = size_t(o.id);
     if (o.id < 0 || id >= wp.keep.size()) return false;
     const Keep home = wp.keep[id];
@@ -403,94 +400,21 @@ UnifiedPlan decode_layout_for_session(const UnifiedPlan& from, std::shared_ptr<c
   return out;
 }
 
+// The keys compare every field; their hashes mix the ones that differ between the plans of one cache.
 size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCacheKey& k) const noexcept {
   uint64_t h = 14695981039346656037ull;
-  h = fnv1a_mix(h, uint64_t(k.ctx_bucket));
-  h = fnv1a_mix(h, uint64_t(k.max_ctx));
-  h = fnv1a_mix(h, k.device_budget);
-  h = fnv1a_mix(h, k.pinned_budget);
-  h = fnv1a_mix(h, k.ram_budget);
-  h = fnv1a_mix(h, uint64_t(k.has_speeds) | (uint64_t(k.speeds_valid) << 1) | (uint64_t(k.cpu_backend) << 2) |
-                       (uint64_t(k.cpu_cold_bit_exact) << 3));
-  h = fnv1a_mix(h, uint64_t(k.cache_split_measured));
-  h = fnv1a_mix(h, uint64_t(k.cold_worker_threads));
-  h = fnv1a_mix(h, k.speeds_version);
-  for (int32_t b : k.rates) h = fnv1a_mix(h, uint64_t(uint32_t(b)));
-  h = fnv1a_mix(h, k.speeds_vmm_granule);
-  h = fnv1a_mix(h, k.held_granule);
-  h = fnv1a_mix(h, uint64_t(uint32_t(k.amortization.expert_swap_rounds)));
-  h = fnv1a_mix(h, uint64_t(uint32_t(k.amortization.kv_pin_rounds)));
-  h = fnv1a_mix(h, uint64_t(uint32_t(k.amortization.kv_switch_rounds)));
-  h = fnv1a_mix(h, uint64_t(k.active_classes_mask));
-  h = fnv1a_mix(h, k.session_id);
-  h = fnv1a_mix(h, k.kv_geometry.hash);
-  h = fnv1a_mix(h, k.kv_price.hosted_round_row_bytes);
-  h = fnv1a_mix(h, k.kv_price.hosted_prompt_row_bytes);
-  h = fnv1a_mix(h, uint64_t(k.kv_format == kv_storage::KvFormat::fp8) | (uint64_t(k.kv_draft) << 1) |
-                       (uint64_t(k.speculation) << 2) | (uint64_t(k.allow_host_compute) << 3) |
-                       (uint64_t(k.force_kv_indexed_mode) << 4) | (uint64_t(k.prev_kv_indexed) << 6) |
-                       (uint64_t(k.force_host_compute) << 7) | (uint64_t(k.host_tiers_fixed) << 8) |
-                       (uint64_t(k.single_copy_experts) << 9) | (uint64_t(k.pageable_weights_only) << 10) |
-                       (uint64_t(k.decode_streamed_weights) << 11) | (uint64_t(k.decode_stream_all) << 12) |
-                       (uint64_t(k.expert_cache) << 13));
-  h = fnv1a_mix(h, k.expert_cache_layers_hash);
-  h = fnv1a_mix(h, uint64_t(uint32_t(k.decode_experts)));
-  h = fnv1a_mix(h, uint64_t(k.kv_format));
-  h = fnv1a_mix(h, uint64_t(uint32_t(k.decode_sessions)));
-  h = fnv1a_mix(h, k.graph_own);
-  h = fnv1a_mix(h, k.graph_batch);
-  h = fnv1a_mix(h, k.graph_own_taken);
-  h = fnv1a_mix(h, k.graph_batch_taken);
-  h = fnv1a_mix(h, k.dense_cpu_fits_hash);
-  h = fnv1a_mix(h, uint64_t(k.round_width));
-  h = fnv1a_mix(h, std::bit_cast<uint64_t>(k.draft_share));
-  h = fnv1a_mix(h, uint64_t(uint32_t(k.draft_steps)));
-  h = fnv1a_mix(h, uint64_t(uint32_t(k.context_read_rows)));
-  h = fnv1a_mix(h, uint64_t(uint32_t(k.widest_round_rows)));
-  h = fnv1a_mix(h, uint64_t(uint32_t(k.bound_pass_rows)));
-  h = fnv1a_mix(h, uint64_t(k.expert_group_size));
-  h = fnv1a_mix(h, k.expert_heat_version);
-  h = fnv1a_mix(h, k.prev_decode_resident_hash);
+  for (uint64_t v : {uint64_t(k.ctx_bucket), k.session_id, k.device_budget, k.pinned_budget, k.speeds_version,
+                     k.expert_heat_version, k.prev_decode_resident_hash, uint64_t(k.round_width),
+                     uint64_t(k.decode_sessions), uint64_t(k.speculation)})
+    h = fnv1a_mix(h, v);
   return size_t(h);
 }
 
 size_t UnifiedPlanner::WideCacheKeyHash::operator()(const WideCacheKey& k) const noexcept {
   uint64_t h = 14695981039346656037ull;
-  h = fnv1a_mix(h, uint64_t(k.rows));
-  h = fnv1a_mix(h, k.stage_ring_floor_bytes);
-  h = fnv1a_mix(h, uint64_t(k.pos_begin));
-  h = fnv1a_mix(h, k.session_id);
-  h = fnv1a_mix(h, k.kv_geometry.hash);
-  h = fnv1a_mix(h, k.kv_price.hosted_round_row_bytes);
-  h = fnv1a_mix(h, k.kv_price.hosted_prompt_row_bytes);
-  h = fnv1a_mix(h, k.constraints_hash);
-  h = fnv1a_mix(h, uint64_t(k.max_ctx));
-  h = fnv1a_mix(h, k.home_hash);
-  h = fnv1a_mix(h, k.speeds_version);
-  h = fnv1a_mix(h, k.price_revision);
-  h = fnv1a_mix(h, uint64_t(k.active_classes_mask));
-  h = fnv1a_mix(h, uint64_t(k.kv_format == kv_storage::KvFormat::fp8) | (uint64_t(k.kv_draft) << 1) |
-                       (uint64_t(k.speculation) << 2));
-  h = fnv1a_mix(h, uint64_t(k.kv_format));
-  h = fnv1a_mix(h, uint64_t(k.expert_group_size));
-  const PassSplitKey& ps = k.passes;
-  h = fnv1a_mix(h, uint64_t(ps.present) | (uint64_t(ps.prefill_snapshot) << 1) | (uint64_t(ps.limits_frozen) << 2) |
-                       (uint64_t(ps.keeps_any) << 3));
-  if (ps.present) {
-    h = fnv1a_mix(h, uint64_t(ps.begin));
-    h = fnv1a_mix(h, uint64_t(ps.end));
-    h = fnv1a_mix(h, uint64_t(int64_t(ps.align)));
-    h = fnv1a_mix(h, uint64_t(int64_t(ps.explicit_chunk)));
-    h = fnv1a_mix(h, uint64_t(int64_t(ps.base_chunk)));
-    h = fnv1a_mix(h, uint64_t(ps.fresh.n));
-    h = fnv1a_mix(h, uint64_t(int64_t(ps.fresh.width)));
-    h = fnv1a_mix(h, uint64_t(int64_t(ps.fresh.restarts)));
-    for (int64_t r : ps.fresh.restart) h = fnv1a_mix(h, uint64_t(r));
-    h = fnv1a_mix(h, uint64_t(int64_t(ps.cut_count)));
-    for (int64_t c : ps.cuts) h = fnv1a_mix(h, uint64_t(c));
-    h = fnv1a_mix(h, uint64_t(int64_t(ps.max_rows)));
-    h = fnv1a_mix(h, uint64_t(int64_t(ps.max_snap_lag)));
-  }
+  for (uint64_t v : {uint64_t(k.rows), uint64_t(k.pos_begin), k.session_id, k.home_hash, k.constraints_hash,
+                     k.price_revision, uint64_t(k.passes.begin), uint64_t(k.passes.end), uint64_t(k.speculation)})
+    h = fnv1a_mix(h, v);
   return size_t(h);
 }
 
@@ -514,7 +438,7 @@ void UnifiedPlan::update_pinned_reads(KeySet& pinned) const {
 uint64_t weight_bytes_off_gpu(const UnifiedPlan& plan) {
   uint64_t bytes = 0;
   for (const ResourceObject& o : plan.manifest->objects) {
-    if (!is_weight_kind(o.kind)) continue;
+    if (!is_weight_object_kind(o.kind)) continue;
     if (o.id < 0 || size_t(o.id) >= plan.walk_plan.keep.size() || plan.walk_plan.keep[size_t(o.id)] != Keep::resident)
       bytes += o.bytes;
   }
@@ -570,7 +494,7 @@ uint64_t bytes_off_gpu(const UnifiedPlan& plan) {
     const Keep keep = o.id >= 0 && size_t(o.id) < plan.walk_plan.keep.size() ? plan.walk_plan.keep[size_t(o.id)]
                                                                              : Keep::streamed;
     const bool off = o.kind == ObjectKind::kv_exact ? keep == Keep::streamed || keep == Keep::host_read
-                     : is_weight_kind(o.kind) && o.kind != ObjectKind::embed_weights ? keep != Keep::resident
+                     : is_weight_object_kind(o.kind) && o.kind != ObjectKind::embed_weights ? keep != Keep::resident
                                                                                      : false;
     if (off) bytes += o.bytes;
   }
@@ -1008,7 +932,7 @@ std::shared_ptr<const ResourceManifest> UnifiedPlanner::session_manifest(const P
   if (m->refusal.empty() && !m->objects.empty()) {
     const auto is_canonical = [&](const ResourceObject& o) {
       if (o.scope != interfaces::ObjectScope::session) return true;
-      return !is_weight_kind(o.kind) && o.session_id == mr.session_id &&
+      return !is_weight_object_kind(o.kind) && o.session_id == mr.session_id &&
              object_key_of(o) == interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, mr.session_id);
     };
     *canonical = std::all_of(m->objects.begin(), m->objects.end(), is_canonical) &&
@@ -1416,14 +1340,14 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
   };
   std::unordered_map<uint64_t, Place> was;
   for (const ResourceObject& o : from.manifest->objects) {
-    if (!is_weight_kind(o.kind)) continue;
+    if (!is_weight_object_kind(o.kind)) continue;
     const size_t id = size_t(o.id);
     was[object_key_of(o)] = {resident(from, o), host_copy_pageable(from.walk_plan, id), cpu_mlp_bytes(from, o) > 0};
   }
   TransitionBytes tr{};
   uint64_t added = 0, evicted = 0, laid_out = 0;
   for (const ResourceObject& o : to.manifest->objects) {
-    if (!is_weight_kind(o.kind)) continue;
+    if (!is_weight_object_kind(o.kind)) continue;
     const auto it = was.find(object_key_of(o));
     if (it == was.end() || !it->second.cpu_mlp) laid_out += cpu_mlp_bytes(to, o);
     if (it == was.end()) continue;
@@ -1462,10 +1386,10 @@ bool holds_all_of(const UnifiedPlan& a, const UnifiedPlan& b) {
   };
   std::unordered_map<uint64_t, Place> in_a;
   for (const ResourceObject& o : a.manifest->objects)
-    if (is_weight_kind(o.kind)) in_a.emplace(object_key_of(o), place(a, o));
+    if (is_weight_object_kind(o.kind)) in_a.emplace(object_key_of(o), place(a, o));
   size_t matched = 0;
   for (const ResourceObject& o : b.manifest->objects) {
-    if (!is_weight_kind(o.kind)) continue;
+    if (!is_weight_object_kind(o.kind)) continue;
     const auto it = in_a.find(object_key_of(o));
     if (it == in_a.end()) return false;
     const Place in_b = place(b, o);

@@ -93,7 +93,7 @@ std::string format_hand_plan_json(const HandPlan& plan, const std::string& descr
   nlohmann::json rules = nlohmann::json::array();
   for (const HandPlanRule& rule : plan.rules) {
     nlohmann::json rj = nlohmann::json::object();
-    rj["kind"] = hand_plan_object_kind_name(rule.kind);
+    rj["kind"] = object_kind_name(rule.kind);
     if (rule.has_layers) rj["layers"] = rule.layers;
     if (rule.has_visits) rj["visits"] = rule.visits;
     if (rule.has_parts) rj["parts"] = rule.parts;

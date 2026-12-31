@@ -24,17 +24,17 @@ void TreeCalibration::resize(int drafters) {
   fit_.assign(size_t(std::max(drafters, 0)), {});
 }
 
-void TreeCalibration::get(int drafter, bool sampled, flyx_tree_calibration* out) const {
+void TreeCalibration::get(int drafter, flyx_tree_calibration* out) const {
   std::lock_guard<std::mutex> lock(mu_);
-  const Fit* f = drafter >= 0 && size_t(drafter) < fit_.size() ? &fit_[size_t(drafter)][sampled ? 1 : 0] : nullptr;
+  const Fit* f = drafter >= 0 && size_t(drafter) < fit_.size() ? &fit_[size_t(drafter)] : nullptr;
   for (int d = 0; d < kDepths; ++d) {
     out->a[d] = f ? f->depth[size_t(d)].slope() : 1.f;
     out->b[d] = f ? f->depth[size_t(d)].bias() : 0.f;
   }
 }
 
-void TreeCalibration::observe(int drafter, bool sampled, const int32_t* drafts, const int32_t* parents,
-                              const float* edge_prob, int n_drafts, const int32_t* tokens, int n_accepted) {
+void TreeCalibration::observe(int drafter, const int32_t* drafts, const int32_t* parents, const float* edge_prob,
+                              int n_drafts, const int32_t* tokens, int n_accepted) {
   const int n = std::clamp(n_drafts, 0, FLYX_MAX_ROWS - 1);  // edge_prob holds FLYX_MAX_ROWS drafts' at most
   if (n == 0) return;
   // Each draft's parent's depth (the anchor's 0) and whether the round accepted it: the accepted path, from the
@@ -56,7 +56,7 @@ void TreeCalibration::observe(int drafter, bool sampled, const int32_t* drafts, 
   }
   std::lock_guard<std::mutex> lock(mu_);
   if (drafter < 0 || size_t(drafter) >= fit_.size()) return;
-  Fit& f = fit_[size_t(drafter)][sampled ? 1 : 0];
+  Fit& f = fit_[size_t(drafter)];
   for (int i = 0; i < n; ++i) {
     const int p = parents[i];
     if ((p >= 0 && !on_path[p]) || !(edge_prob[i] > 0.f)) continue;  // its parent rejected, or no q known
@@ -66,9 +66,9 @@ void TreeCalibration::observe(int drafter, bool sampled, const int32_t* drafts, 
   }
 }
 
-int64_t TreeCalibration::samples(int drafter, bool sampled) const {
+int64_t TreeCalibration::samples(int drafter) const {
   std::lock_guard<std::mutex> lock(mu_);
-  return drafter >= 0 && size_t(drafter) < fit_.size() ? fit_[size_t(drafter)][sampled ? 1 : 0].samples : 0;
+  return drafter >= 0 && size_t(drafter) < fit_.size() ? fit_[size_t(drafter)].samples : 0;
 }
 
 }  // namespace flyx

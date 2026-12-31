@@ -168,7 +168,7 @@ bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model
   if (out->widths.empty() && !add_round(0, -1)) return false;
   if (draft_trees && fixed_width < 0)
     for (int d = 0; d < model.drafters(); ++d)
-      for (int k : draft_tree_widths()) {
+      for (int k : tree_widths()) {
         if (model.widest_trees(d) && k != FLYX_MAX_ROWS - 1) continue;
         if (auto why = probe_round(k, d, false, &out->rounds, true)) {
           if (why->oom) return out->oom = true, *err = why->msg, false;

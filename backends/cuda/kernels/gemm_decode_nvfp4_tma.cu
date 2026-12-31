@@ -62,11 +62,6 @@ constexpr int kSpan = 128;              // values of K a lane group's step: lane
 constexpr int kStageK = 256;            // values of K a stage: 16 bytes of scales a weight row, TMA's least box
 constexpr int kSpansAStage = kStageK / kSpan;
 
-struct alignas(64) TmaMap {
-  unsigned long long w[16];
-};
-static_assert(sizeof(TmaMap) == sizeof(CUtensorMap), "a map argument is the driver's map");
-
 // split: a tile's warp's count (Params::count) holds the chunks added so far below kPrefixShift and the end of the
 // tile's prefix (the chunks one block adds from zero) above it.
 constexpr int kPrefixShift = 16, kChunkMask = (1 << kPrefixShift) - 1;

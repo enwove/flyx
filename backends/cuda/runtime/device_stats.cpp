@@ -337,7 +337,8 @@ bool whole_card() {
 // So Windows places an allocation by its own size, and memory mapped from small pieces (device_pieces) as it does
 // small allocations; past the floor, beside another process, it moved that process's memory out instead.  The budget
 // reads NVML's free memory there and keeps flyx's reserves from it (plan/budget.cpp: 384 MB, total / 40 on GPUs of
-// more than 15 GB); device_malloc keeps kPagedFloor (768 MiB) free, memory in pieces kPiecesFloor (256 MiB).
+// more than 15 GB); device_malloc keeps allocation_floor of its size free (more than the largest measured above, 768 MiB
+// at most), memory in pieces kPiecesFloor (256 MiB).
 //
 // The total is what programs share there: NVML's total less what the driver reserves of the device for itself (308
 // MiB of the 5070 Ti's 16,303), which no program holds and none can allocate: counted in, the budget took it for

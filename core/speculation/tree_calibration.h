@@ -3,19 +3,20 @@
 // that the round accepts a draft once it has accepted the draft's parent, p = sigmoid(a_d logit(q) + b_d), fitted
 // online depth by depth (Platt scaling: PlattScaler) from every verified round of the drafter.
 //
-// q is the draft's own edge probability, its share of the softmax of its parent's candidates' scores (sampling: of
-// the scores ops::couple_drafts makes of them), which the round's result gives (flyx_round_result::draft_prob):
+// q is the draft's own edge probability, its share of the softmax of its parent's candidates' scores (the drafter's
+// own, whether the reply samples or not), which the round's result gives (flyx_round_result::draft_prob):
 //   * a tree round's drafts each, the drafter's tree rated by a calibration;
-//   * a chain round's draft at each position, its walk's choice there (each node's best candidate: a tree's chain);
+//   * a chain round's draft at each position, its walk's choice there (greedy, each node's best candidate: a tree's
+//     chain; sampling, mostly);
 // so a reply that drafts chains only teaches the trees its drafter would draft (where its drafts at a depth are
 // accepted more often than their q says, the depth's bias grows) and a tree round teaches the depths' slopes from its
 // branches.  A draft is put to the test once its parent was accepted (the anchor always is): the anchor's children
 // and the children of every accepted draft, accepted (1) or not (0).  Drafts the round's stop or limit ended
 // (flyx_round_result::stopped) and lossy acceptance teach nothing.
 //
-// Greedy and sampled replies' edges are rated apart (their q are different quantities); a depth starts at the
-// identity, log q (best first by the drafter's own probabilities), and the engine's sessions share one calibration
-// (each reply's first tree drafts by what the replies before it taught).  Any thread.
+// A depth starts at the identity, log q (best first by the drafter's own probabilities), and the engine's sessions
+// share one calibration a drafter, greedy and sampled replies alike (each reply's first tree drafts by what the
+// replies before it taught).  Any thread.
 #pragma once
 
 #include <array>
@@ -48,15 +49,15 @@ class TreeCalibration {
 
   // Drafters' calibrations, each at the identity.
   void resize(int drafters);
-  // Drafter d's calibration as a tree round of a greedy (sampled false) or sampled reply launches with.
-  void get(int drafter, bool sampled, flyx_tree_calibration* out) const;
+  // Drafter d's calibration as a tree round launches with.
+  void get(int drafter, flyx_tree_calibration* out) const;
   // A round of drafter d's verified n_drafts drafts (parents: each one's, -1 the anchor; a chain's i - 1) with their
   // edge probabilities (0: none known, the draft teaches nothing) and accepted the first n_accepted of `tokens` (the
   // round's emitted tokens, the accepted drafts first).
-  void observe(int drafter, bool sampled, const int32_t* drafts, const int32_t* parents, const float* edge_prob,
-               int n_drafts, const int32_t* tokens, int n_accepted);
+  void observe(int drafter, const int32_t* drafts, const int32_t* parents, const float* edge_prob, int n_drafts,
+               const int32_t* tokens, int n_accepted);
   // Drafts that taught drafter d's calibration (tests, diagnostics).
-  int64_t samples(int drafter, bool sampled) const;
+  int64_t samples(int drafter) const;
 
  private:
   struct Fit {
@@ -64,7 +65,7 @@ class TreeCalibration {
     int64_t samples = 0;
   };
   mutable std::mutex mu_;
-  std::vector<std::array<Fit, 2>> fit_;  // per drafter: greedy, sampled
+  std::vector<Fit> fit_;  // per drafter
 };
 
 }  // namespace flyx

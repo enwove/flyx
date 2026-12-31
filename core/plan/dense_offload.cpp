@@ -54,6 +54,7 @@ DensePathPrice price_dense_paths(const DenseOffloadObject& o, int rows, const Ha
     const double cpu = speeds.price_dense_cpu_mlp_ms(o.cpu.mlp_bytes, handoff, R, o.cpu.mlp_flops_per_row);
     const double rest_flops = std::max(0.0, o.flops_per_row - o.cpu.mlp_flops_per_row);
     const double rest = double(o.bytes - o.cpu.mlp_bytes);
+    p.cpu_mlp_ms = visits * cpu;
     p.cpu_ms = visits * (cpu + gpu_of(rest, rest_flops));
     p.rest_dma_ms = visits * rest / rates.h2d_bytes_per_ms;
   } else {
@@ -69,25 +70,85 @@ bool dense_cpu_allowed(const DenseOffloadObject& o, const HardwareSpeeds& speeds
   return allow_auto && o.cpu.bit_exact && speeds.cpu_cold_bit_exact_with_gpu && speeds.cpu_cold_bytes_per_ms > 0.0;
 }
 
-double dense_ring_round_ms(const std::vector<DenseRingPiece>& pieces) {
-  const auto next_carried = [&](size_t from) {
-    while (from < pieces.size() && !(pieces[from].copy_ms >= 0.0)) ++from;
-    return from;
+RingSlots::Parts RingSlots::take(uint64_t carried, uint64_t lead) {
+  Parts parts;
+  if (carried == 0) return parts;
+  if (lead == 0) lead = last_ == 1 ? carried : 0;
+  parts.bytes[0] = std::min(lead, carried);
+  parts.bytes[1] = carried - parts.bytes[0];
+  last_ = parts.bytes[1] > 0 ? 1 : 0;
+  for (int slot : {0, 1}) largest_[slot] = std::max(largest_[slot], parts.bytes[slot]);
+  return parts;
+}
+
+uint64_t RingSlots::bytes() const {
+  return (largest_[0] + 255) / 256 * 256 + (largest_[1] + 255) / 256 * 256;
+}
+
+DenseRingRound dense_ring_round(const std::vector<DenseRingPiece>& pieces) {
+  const size_t n = pieces.size();
+  const auto carried = [&](size_t i) { return pieces[i].copy_ms >= 0.0; };
+  // The next piece past each that reads its slot, and each slot's first.
+  std::vector<size_t> next(n, n);
+  size_t first[2] = {n, n};
+  for (size_t i = n; i-- > 0;) {
+    if (!carried(i)) continue;
+    next[i] = first[pieces[i].slot];
+    first[pieces[i].slot] = i;
+  }
+  // The copies the link has yet to finish or a piece to take, at most one a slot, in the order it works on them.
+  struct Copy {
+    size_t piece;
+    double left;
+  } queue[2] = {{n, 0.0}, {n, 0.0}};
+  const auto issue = [&](size_t piece) {
+    if (piece < n) queue[queue[0].piece == n ? 0 : 1] = {piece, pieces[piece].copy_ms};
   };
-  size_t carried = next_carried(0);
-  double copy_left = carried < pieces.size() ? pieces[carried].copy_ms : 0.0;  // of the copy in flight
-  double round = 0.0;
-  for (size_t i = 0; i < pieces.size(); ++i) {
-    if (i == carried) {
-      // The piece waits for its copy, and the next carried piece's copy starts with it.
-      round += copy_left;
-      carried = next_carried(i + 1);
-      copy_left = carried < pieces.size() ? pieces[carried].copy_ms : 0.0;
+  issue(std::min(first[0], first[1]));
+  issue(std::max(first[0], first[1]));
+  DenseRingRound round;
+  bool after_cpu = false;
+  for (size_t i = 0; i < n; ++i) {
+    const DenseRingPiece& p = pieces[i];
+    const bool left = i > 0 && carried(i - 1) && next[i - 1] < n;  // the slot read so far takes its next part
+    if (left) issue(next[i - 1]);
+    if (i > 0 && !p.on_cpu && (after_cpu || carried(i) || left)) ++round.cuts;
+    after_cpu = p.on_cpu;
+    if (carried(i)) {
+      round.ms += queue[0].left;
+      queue[0].left = 0.0;
+      if (queue[0].piece != i) {
+        round.ms += queue[1].left;
+      } else {
+        queue[0] = queue[1];
+      }
+      queue[1] = {n, 0.0};
     }
-    if (!pieces[i].holds_link) copy_left = std::max(0.0, copy_left - pieces[i].serial_ms);
-    round += pieces[i].serial_ms;
+    if (!p.holds_link) {
+      const double done = std::min(queue[0].left, p.serial_ms);
+      queue[0].left -= done;
+      queue[1].left = std::max(0.0, queue[1].left - (p.serial_ms - done));
+    }
+    round.ms += p.serial_ms;
   }
   return round;
+}
+
+void add_ring_layer(std::vector<DenseRingPiece>* pieces, const RingSlots::Parts& parts, double copy_ms,
+                    double serial_ms, double cpu_mlp_ms, bool holds_link) {
+  const double total = double(std::max<uint64_t>(parts.total(), 1));
+  const auto add = [&](double ms, int slot, bool on_cpu) {
+    const uint64_t bytes = parts.bytes[slot];
+    pieces->push_back({ms, bytes > 0 ? copy_ms * double(bytes) / total : -1.0, slot, holds_link, on_cpu});
+  };
+  if (cpu_mlp_ms > 0.0) {
+    add(std::max(0.0, serial_ms - cpu_mlp_ms), parts.bytes[0] > 0 ? 0 : 1, false);
+    if (parts.bytes[0] > 0) add(cpu_mlp_ms, 1, true);
+    else pieces->push_back({.serial_ms = cpu_mlp_ms, .holds_link = holds_link, .on_cpu = true});
+    return;
+  }
+  for (int slot : {0, 1})
+    if (parts.bytes[slot] > 0) add(serial_ms * double(parts.bytes[slot]) / total, slot, false);
 }
 
 DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpeeds& speeds) {
@@ -123,9 +184,9 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
   }
 
   // A choice's round as the ring runs it: the objects in their order among the round's other work, a streamed object
-  // and a CPU object's rest each waiting for its copy, an object read in place holding the link; the ring's room; and
+  // and a CPU object's rest each waiting for its copies, an object read in place holding the link; the ring's room; and
   // either the flat ungraphed launch penalty (when graphs are disabled) or per-segment launch overhead under segmented
-  // CUDA graphs (1 extra segment per streamed visit, 2 per CPU-MLP visit).
+  // CUDA graphs.
   const double graph_loss_ms = std::max(0.0, req.graph_loss_ms);
   const double segment_launch_ms = std::max(0.0, req.segment_launch_ms);
   const double after_last = std::max(0.0, req.base_serial_ms - before_sum);
@@ -133,27 +194,27 @@ DenseChoice choose_dense_paths(const DenseChoiceRequest& req, const HardwareSpee
   const auto round_of = [&](const std::vector<uint8_t>& streamed, const std::vector<DensePath>& base_path,
                             const std::vector<double>& base_serial) {
     pieces.clear();
-    int streamed_visits = 0, cpu_visits = 0;
+    RingSlots slots;
+    bool streams = false, cpu = false;
     for (size_t i = 0; i < n; ++i) {
-      const int v = std::max(req.objects[i].visits, 1);
-      if (req.objects[i].serial_before_ms > 0.0) pieces.push_back({req.objects[i].serial_before_ms});
+      const DenseOffloadObject& o = req.objects[i];
+      if (o.serial_before_ms > 0.0) pieces.push_back({o.serial_before_ms});
       if (streamed[i]) {
-        pieces.push_back({price[i].gpu_ms, price[i].streamed_copy_ms()});
-        streamed_visits += v;
+        add_ring_layer(&pieces, slots.take(o.bytes, o.lead_bytes), price[i].streamed_copy_ms(), price[i].gpu_ms, 0.0,
+                       false);
+        streams = true;
       } else if (base_path[i] == DensePath::cpu) {
-        pieces.push_back({base_serial[i], price[i].rest_dma_ms});
-        cpu_visits += v;
+        add_ring_layer(&pieces, slots.take(o.bytes - o.cpu.mlp_bytes, o.lead_bytes), price[i].rest_dma_ms,
+                       base_serial[i], price[i].cpu_mlp_ms, false);
+        cpu = true;
       } else {
-        pieces.push_back({base_serial[i], -1.0, /*holds_link=*/true});
+        pieces.push_back({.serial_ms = base_serial[i], .holds_link = true});
       }
     }
     pieces.push_back({after_last});
-    const bool streams = streamed_visits > 0;
-    const bool cpu = cpu_visits > 0;
     const double room = req.arena_held ? 0.0 : streams ? req.arena_cost_ms : cpu ? req.rest_ring_cost_ms : 0.0;
-    const double extra_segments = double(streamed_visits) + 2.0 * double(cpu_visits);
-    const double gl = (streams || cpu) ? (graph_loss_ms + extra_segments * segment_launch_ms) : 0.0;
-    return dense_ring_round_ms(pieces) + room + gl;
+    const DenseRingRound ran = dense_ring_round(pieces);
+    return ran.ms + room + (streams || cpu ? graph_loss_ms + double(ran.cuts) * segment_launch_ms : 0.0);
   };
   // The sessions one launch holds at R rows each, of those decoding together: a round of a session as wide as a launch
   // (a block drafter's verify) shares its sweep with none.
@@ -285,11 +346,21 @@ uint64_t decode_ring_carried_bytes(const interfaces::ResourceObject& o, const Wa
   return 0;
 }
 
+std::unordered_map<int, RingSlots::Parts> decode_ring_parts(const interfaces::ResourceManifest& m, const WalkPlan& wp,
+                                                            const std::vector<DenseCpuFit>& fits) {
+  std::unordered_map<int, RingSlots::Parts> parts;
+  RingSlots slots;
+  for (const interfaces::ResourceObject& o : m.objects)
+    if (const uint64_t b = decode_ring_carried_bytes(o, wp, fits)) parts.emplace(o.id, slots.take(b, o.lead_bytes));
+  return parts;
+}
+
 uint64_t decode_ring_bytes(const interfaces::ResourceManifest& m, const WalkPlan& wp,
                            const std::vector<DenseCpuFit>& fits) {
-  uint64_t largest = 0;
-  for (const interfaces::ResourceObject& o : m.objects) largest = std::max(largest, decode_ring_carried_bytes(o, wp, fits));
-  return 2 * ((largest + 255) / 256 * 256);
+  RingSlots slots;
+  for (const interfaces::ResourceObject& o : m.objects)
+    if (const uint64_t b = decode_ring_carried_bytes(o, wp, fits)) (void)slots.take(b, o.lead_bytes);
+  return slots.bytes();
 }
 
 uint64_t decode_ring_held_bytes(const interfaces::ResourceManifest& m, const WalkPlan& wp, const WalkResult& r,

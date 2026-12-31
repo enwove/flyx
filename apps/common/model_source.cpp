@@ -349,41 +349,8 @@ std::string canonical_model_dir(std::string_view raw) {
   return s;
 }
 
-namespace {
-
-ScanFs resolve_scan_fs(const ScanFs* fs_ops) {
-  ScanFs ops;
-  ops.is_directory = [](const fs::path& p, std::error_code& ec) { return fs::is_directory(p, ec); };
-  ops.is_regular_file = [](const fs::path& p, std::error_code& ec) { return fs::is_regular_file(p, ec); };
-  ops.file_size = [](const fs::path& p, std::error_code& ec) { return uint64_t(fs::file_size(p, ec)); };
-  ops.last_write_time = [](const fs::path& p, std::error_code& ec) { return fs::last_write_time(p, ec); };
-  ops.weakly_canonical = [](const fs::path& p, std::error_code& ec) { return fs::weakly_canonical(p, ec); };
-  ops.for_each_dir_entry = [](const fs::path& p, const std::function<bool(const fs::path&)>& visit,
-                              std::error_code& ec) {
-    for (fs::directory_iterator it(p, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end;
-         it.increment(ec)) {
-      if (!visit(it->path())) break;
-    }
-  };
-  ops.classify_gguf = [](const std::string& p, const std::string& rel, uint64_t sz, fs::file_time_type mt) {
-    return classify_gguf(p, rel, sz, mt);
-  };
-  if (!fs_ops) return ops;
-  if (fs_ops->is_directory) ops.is_directory = fs_ops->is_directory;
-  if (fs_ops->is_regular_file) ops.is_regular_file = fs_ops->is_regular_file;
-  if (fs_ops->file_size) ops.file_size = fs_ops->file_size;
-  if (fs_ops->last_write_time) ops.last_write_time = fs_ops->last_write_time;
-  if (fs_ops->weakly_canonical) ops.weakly_canonical = fs_ops->weakly_canonical;
-  if (fs_ops->for_each_dir_entry) ops.for_each_dir_entry = fs_ops->for_each_dir_entry;
-  if (fs_ops->classify_gguf) ops.classify_gguf = fs_ops->classify_gguf;
-  return ops;
-}
-
-}  // namespace
-
 std::vector<LocalModel> scan_model_dirs(const std::vector<std::string>& dirs, int deepest,
-                                        const PathAllowFn& allow_path, const ScanFs* fs_ops, int max_entries) {
-  const ScanFs ops = resolve_scan_fs(fs_ops);
+                                        const PathAllowFn& allow_path, const ScanFs& ops, int max_entries) {
   const int entry_cap = std::max(0, max_entries);
 
   std::vector<LocalModel> out;
@@ -399,7 +366,7 @@ std::vector<LocalModel> scan_model_dirs(const std::vector<std::string>& dirs, in
   };
   std::map<std::pair<std::string, int>, SplitAcc> splits;
   for (const std::string& dir : dirs) {
-    const std::string root_str = fs_ops ? dir : canonical_model_dir(dir);
+    const std::string root_str = ops.root(dir);
     if (root_str.empty()) continue;
     if (allow_path && !allow_path(root_str)) continue;
     std::error_code ec;
@@ -742,12 +709,6 @@ bool pick_tier(const std::string& manifest, const std::vector<std::string>& file
 
 namespace {
 
-std::string gigabytes(uint64_t n) {
-  char s[32];
-  std::snprintf(s, sizeof s, "%.1f GB", double(n) / 1e9);
-  return s;
-}
-
 // A repository's manifest of its .flyx tiers, the cards they were measured on (docs/models.md), at its top.
 constexpr const char* kTiersFile = "flyx-tiers.json";
 constexpr uint64_t kTiersMaxBytes = 1u << 20;
@@ -766,17 +727,12 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
   const std::vector<hub::FlyxTier> tiers = hub::flyx_tiers(r);
   const auto manifest = std::find_if(r.files.begin(), r.files.end(),
                                      [](const hub::RepoFile& f) { return f.path == kTiersFile; });
-  // select() reads a GGUF model, or config.json with safetensors, before any .flyx file: no manifest of tiers there.
-  const auto has = [&](auto is) { return std::any_of(r.files.begin(), r.files.end(), is); };
-  const bool checkpoint = has([](const hub::RepoFile& f) { return f.path == "config.json"; }) &&
-                          has([](const hub::RepoFile& f) {
-                            return f.path.find('/') == std::string::npos && f.path.ends_with(".safetensors");
-                          });
   // A manifest the Hub lists beside a path that a case-insensitive file system names as it (the cache, holding one,
   // may show either spelling or neither as flyx-tiers.json): no manifest to read, and none absent either.
   const bool manifest_aliased = hub::is_aliased(r, kTiersFile);
+  // select() reads a GGUF model or a checkpoint before any .flyx file: no manifest of tiers there.
   if ((manifest == r.files.end() && !manifest_aliased) || !choice.machine || !hub::gguf_choices(r).empty() ||
-      checkpoint)
+      hub::holds_checkpoint(r))
     return true;
   // What the repository says without its manifest (a name asked for, its tiers listed) ends a refusal; where
   // select() would serve a file (one tier cached, or one in a directory), the tiers there by the names that load them.
@@ -1333,8 +1289,9 @@ hub::ProgressFn make_progress_logger(const char* prefix, double interval_ms, hub
     const double now = os::now_ms();
     if (now - *last < interval_ms && p.done < p.total) return;
     *last = now;
-    std::fprintf(stderr, "%s: fetching %s: %s of %s, %.0f MB/s%s\n", prefix, p.file.c_str(), gigabytes(p.done).c_str(),
-                 gigabytes(p.total).c_str(), p.bytes_per_s / 1e6, p.checking ? ", checking" : "");
+    std::fprintf(stderr, "%s: fetching %s: %s of %s, %.0f MB/s%s\n", prefix, p.file.c_str(),
+                 hub::format_gb(p.done).c_str(), hub::format_gb(p.total).c_str(), p.bytes_per_s / 1e6,
+                 p.checking ? ", checking" : "");
   };
 }
 

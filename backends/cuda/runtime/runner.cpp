@@ -2119,7 +2119,6 @@ bool capture_segmented_round(flyx_seq* s, const RoundPass& r,
   carry.x_cur = r.ps.v.b.x;
   bool started = false;
   for (const paged::DecodeDenseSegment& ps_seg : plan_segs) {
-    if (ps_seg.acquire_block >= 0) bind_guard.bind_for_segment(ps_seg.acquire_block, ps_seg.ring_slot_step);
     CapturedSegment cs;
     cs.plan = ps_seg;
     if (ps_seg.eager_cpu_mlp) {
@@ -2165,7 +2164,7 @@ bool instantiate_segmented_round(std::vector<CapturedSegment>& captured_segs,
     flyx_seq::RoundGraph::Segment seg;
     seg.begin = cs.plan.begin;
     seg.end = cs.plan.end;
-    seg.acquire_block = cs.plan.acquire_block;
+    seg.ring_turn = cs.plan.ring_turn;
     seg.eager_cpu_mlp = cs.plan.eager_cpu_mlp;
     seg.has_x_post = cs.has_x_post;
     if (!seg.eager_cpu_mlp) {
@@ -2603,12 +2602,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
           paged::DecodeDenseRoundGuard dense_ring_guard(bm, p, 0, p->nodes.size(), s->st,
                                                         s->m->paged_streamed_dense_decode);
           for (const flyx_seq::RoundGraph::Segment& seg : it->second.segs) {
-            if (seg.acquire_block >= 0) {
-              paged::decode_dense_acquire(bm, seg.acquire_block, s->st);
-              if (paged::decode_dense_in_fallback(bm)) {
-                throw std::logic_error("cuda: segmented decode dense ring entered unexpected fallback slot");
-              }
-            }
+            if (seg.ring_turn) paged::decode_dense_turn(bm, p->nodes[seg.begin].block, s->st);
             if (seg.eager_cpu_mlp) {
               const auto& mlp = block<MlpBlock>(s->m, p->nodes[seg.begin].block);
               float* const x_ptr = seg.has_x_post ? ps.v.b.post_out : ps.v.b.x;
@@ -2808,7 +2802,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   }
   // A model without batched rounds (no BatchRounds) submits on each sequence's stream, and the rounds of a plan that
   // computes experts or a dense MLP on the CPU or stages experts from pageable memory (a sequence's own round's work,
-  // on its own stream) or streams dense weights (it copies them a layer ahead from the host on every round) run one
+  // on its own stream) or streams dense weights (it copies them from the host on every round) run one
   // after the other too, as do the rounds that share none (shares_round: the model's stack, or run_batch's own
   // blocks).
   const bool serial = !m->batch || m->paged_any_cpu_decode || m->paged_any_pageable_decode ||

@@ -3,7 +3,7 @@
 
 // The ExpertMat fields WeightLoader::expert_mat sets on an expert matrix's planes (expert_mat_at, which expert_mat
 // itself builds its matrices with), and from them a paged expert_group's layout made from the model description alone
-// (paged_group_layout): the templates bind_paged_group_mats binds to a group's object, with every field but an
+// (paged_group_layout): the matrices PagedGroupLayout::bind places in a group's object, with every field but an
 // address, before any open and without a MappedExpertPair.
 
 #include <climits>
@@ -75,16 +75,6 @@ inline ExpertMat expert_mat_at(const ExpertLayout& layout, int dtype, int activa
   return em;
 }
 
-// An expert matrix and the planes it has: `mat` alone does not say them where it has no address yet.
-struct ExpertMatFormat {
-  ExpertMat mat;
-  ExpertMatPlanes planes;
-  bool blocks(int dtype) const { return planes.blk_data && mat.blk.dtype == dtype; }
-  bool same_kernel(const ExpertMatFormat& o) const {
-    return planes.blk_data == o.planes.blk_data && planes.q == o.planes.q && planes.w == o.planes.w &&
-           (!planes.blk_data || mat.blk.dtype == o.mat.blk.dtype);
-  }
-};
 // A MoE block's expert matrices: gate|up (or the gate stored apart), down, and the up stored apart.  A paged layer's
 // are read off its description: its block's have no address until a plan binds its groups, and a missing address is no
 // format.  What a load asks of the experts' format before their weights are placed is asked of these.
@@ -118,54 +108,30 @@ inline void check_group_projection(const PagedExpertProjection& p, const char* w
 
 }  // namespace detail
 
-// The expert_group layout of `group_experts` of a mapped layer's experts (a layer's last group may hold fewer), from
-// its description alone: paged_group_geometry's strides and offsets (layer.group), and templates whose fields are
-// expert_mat's (expert_mat_at) on no address, their planes in *_planes (PagedGroupLayout::described).  The groups'
-// biases are the layer's (MoeBlock's act.bias and down_b, beside its experts, not in their objects); a separate gate
-// and up with biases is refused by the geometry, as describe_paged_group refuses it.
-// Refused, as WeightLoader::expert_into refuses to pack them: E8M0 exponent planes, a group of no experts or of more
-// than the layer has.
+// How `group_experts` of a layer's experts (a layer's last group may hold fewer) lie in an expert_group object, from
+// its description alone: paged_group_geometry's strides and offsets (layer.group) and expert_mat's matrices
+// (expert_mat_at) on no address.  The groups' biases are the layer's (MoeBlock's act.bias and down_b, beside its
+// experts, not in their objects).  Refused, as WeightLoader::expert_into refuses to pack them: E8M0 exponent planes, a
+// group of no experts or of more than the layer has.
 inline PagedGroupLayout paged_group_layout(const PagedExpertLayer& layer, int group_experts) {
   if (group_experts <= 0 || group_experts > layer.gate_up.experts)
     throw std::invalid_argument("paged expert group of " + std::to_string(group_experts) + " experts of a layer of " +
                                 std::to_string(layer.gate_up.experts));
-  detail::check_group_projection(layer.gate_up, layer.separate ? "gate" : "gate|up");
-  detail::check_group_projection(layer.down, "down");
-  if (layer.separate) detail::check_group_projection(layer.up, "up");
   const PagedGroupGeometry g = layer.group(group_experts);
-  auto group_template = [group_experts](const PagedExpertProjection& p) {
-    return expert_mat_at(p.layout, p.dtype, p.activations, group_experts, p.rows);
+  const auto projection = [group_experts](const PagedExpertProjection& p, const char* which,
+                                          const PagedProjectionBytes& bytes, const PagedPlaneOffsets& at) {
+    detail::check_group_projection(p, which);
+    return PagedGroupLayout::Projection{
+        {expert_mat_at(p.layout, p.dtype, p.activations, group_experts, p.rows), expert_mat_planes(p.layout)},
+        {at.data, at.scales, at.rs, bytes.data, bytes.scales}};
   };
   PagedGroupLayout lo;
-  lo.described = true;
-  lo.gu_template = group_template(layer.gate_up);
-  lo.gu_planes = expert_mat_planes(layer.gate_up.layout);
-  lo.dn_template = group_template(layer.down);
-  lo.dn_planes = expert_mat_planes(layer.down.layout);
-  lo.gu_data_stride = g.gu.data;
-  lo.gu_scales_stride = g.gu.scales;
-  lo.dn_data_stride = g.dn.data;
-  lo.dn_scales_stride = g.dn.scales;
-  lo.biased = layer.biased;
-  if (g.separate) {
-    lo.separate = true;
-    lo.up_template = group_template(layer.up);
-    lo.up_planes = expert_mat_planes(layer.up.layout);
-    lo.up_data_stride = g.up.data;
-    lo.up_scales_stride = g.up.scales;
-  }
-  const PagedGroupOffsets& o = g.offsets;
-  lo.gu_data_off = o.gu_data;
-  lo.gu_scales_off = o.gu_scales;
-  lo.gu_rs_off = o.gu_rs;
-  lo.up_data_off = o.up_data;
-  lo.up_scales_off = o.up_scales;
-  lo.up_rs_off = o.up_rs;
-  lo.dn_data_off = o.dn_data;
-  lo.dn_scales_off = o.dn_scales;
-  lo.dn_rs_off = o.dn_rs;
-  lo.has_rs = o.has_rs;
-  lo.group_bytes = o.bytes;
+  lo.gate_up = projection(layer.gate_up, layer.separate ? "gate" : "gate|up", g.gu, g.offsets.gu);
+  if (g.separate) lo.up = projection(layer.up, "up", g.up, g.offsets.up);
+  lo.down = projection(layer.down, "down", g.dn, g.offsets.dn);
+  lo.separate = g.separate;
+  lo.has_rs = g.offsets.has_rs;
+  lo.bytes = g.offsets.bytes;
   return lo;
 }
 

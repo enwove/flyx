@@ -642,9 +642,9 @@ void dense_ring_headroom() {
   for (flyx_plan* p : {&flat_plain, &flat_wide, &flat_over_max, &adaptive, &sub1, &sub3}) forget_graphs(&m, p);
 
   // 5) Exact node-sequence verification of paged_dense_max_extra_segments() with block_to_dense populated:
-  //    verify L = 1 (L + 1 = 2) and L = 4 (L + 1 = 5), and exhaustively check all 3^4 = 81 {resident, streamed,
-  //    cpu_split} assignments against decode_dense_plan_segments() for soundness and exact tightness.
-  for (int L : {1, 4}) {
+  //    L = 1 and L = 4 layers of one part (L + 1 narrow, L wide) and of two (2 L), and every one of the 3^L {resident,
+  //    streamed, cpu_split} assignments against decode_dense_plan_segments() for soundness and exact tightness.
+  for (const auto& [L, cut] : {std::pair(1, false), {4, false}, {1, true}, {4, true}}) {
     flyx_bmodel dm(options);
     dm.graph_prices = graph_prices(120);
     // Blocks: 0 = Embed, [1 + 2*l] = L_l.Attn, [2 + 2*l] = L_l.Mlp, [1 + 2*L] = Head.
@@ -665,14 +665,16 @@ void dense_ring_headroom() {
       o.kind = kind;
       o.layer_index = layer;
       o.blocks = blks;
-      o.cpu_lo = 0;
+      o.packed_bytes = 8192;
+      if (cut && cpu_hi > 0) o.lead_blocks = 1, o.lead_bytes = 4096;
+      o.cpu_lo = o.lead_bytes;
       o.cpu_hi = cpu_hi;
       dm.paged_weights->dense_objs.push_back(std::move(o));
       for (int bi : blks) dm.paged_weights->block_to_dense[bi] = idx;
     };
     push_dense_obj(paged::ObjectClass::embed_weights, -1, {0}, 0);
     for (int l = 0; l < L; ++l)
-      push_dense_obj(paged::ObjectClass::dense_weights, l, {1 + 2 * l, 2 + 2 * l}, /*cpu_hi=*/4096);
+      push_dense_obj(paged::ObjectClass::dense_weights, l, {1 + 2 * l, 2 + 2 * l}, /*cpu_hi=*/8192);
     push_dense_obj(paged::ObjectClass::head_weights, -1, {1 + 2 * L}, 0);
 
     auto init_dense_plan = [&](flyx_plan& p, int width) {
@@ -696,8 +698,9 @@ void dense_ring_headroom() {
     init_dense_plan(p_wide, FLYX_MAX_ROWS);
     const size_t bound_narrow = paged::paged_dense_max_extra_segments(&dm, &p_narrow);
     const size_t bound_wide = paged::paged_dense_max_extra_segments(&dm, &p_wide);
-    require(bound_narrow == static_cast<size_t>(L + 1) && bound_wide == static_cast<size_t>(L),
-            "dense_ring_headroom: node-walking bound yields L + 1 narrow and L wide");
+    require(bound_narrow == static_cast<size_t>(cut ? 2 * L : L + 1) &&
+                bound_wide == static_cast<size_t>(cut ? 2 * L : L),
+            "dense_ring_headroom: node-walking bound yields 2 L for layers cut in two, else L + 1 narrow and L wide");
 
     int combos = 1;
     for (int l = 0; l < L; ++l) combos *= 3;
@@ -705,7 +708,7 @@ void dense_ring_headroom() {
     for (int mask = 0; mask < combos; ++mask) {
       dm.paged_weights->dense_ring.member.clear();
       bool any_ring = false, any_cpu = false;
-      int tmp = mask;
+      int tmp = mask, last_slot = 1;
       for (int l = 0; l < L; ++l) {
         const int mode = tmp % 3;  // 0 = resident, 1 = streamed, 2 = cpu_split
         tmp /= 3;
@@ -713,6 +716,9 @@ void dense_ring_headroom() {
         mlp.paged_cpu_mlp = (mode == 2);
         if (mode == 1 || mode == 2) {
           dm.paged_weights->dense_ring.member.insert(static_cast<size_t>(1 + l));
+          paged::DenseObject& obj = dm.paged_weights->dense_objs[static_cast<size_t>(1 + l)];
+          obj.cpu_split = cut && mode == 2;
+          last_slot = obj.take_slots(last_slot);
           any_ring = true;
         }
         if (mode == 2) any_cpu = true;

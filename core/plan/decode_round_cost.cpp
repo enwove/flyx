@@ -167,13 +167,16 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
   const double stage_rate = sp.staging_bytes_per_ms();
 
   // The dense layers the decode dense ring carries or the CPU runs the MLP of: such a round captures segmented CUDA
-  // graphs across ring-acquire and eager CPU-MLP cuts (paying per-segment launch overhead unless pageable cold-expert
-  // staging disables graphs altogether), its copies beside its steps (dense_offload.h dense_ring_round_ms).
+  // graphs, cut where the ring turns and around eager CPU MLPs (paying per-segment launch overhead unless pageable
+  // cold-expert staging disables graphs altogether), its copies beside its steps (dense_offload.h dense_ring_round).
   const DenseRates dense_rates = DenseRates::of(sp);
   std::vector<DenseRingPiece> ring;
-  int carried = -1;
+  const std::unordered_map<int, RingSlots::Parts> ring_parts =
+      wp ? decode_ring_parts(m, *wp, model.dense_cpu ? *model.dense_cpu : std::vector<DenseCpuFit>{})
+         : std::unordered_map<int, RingSlots::Parts>{};
+  int held = -1;  // the last layer read, which the ring's slots hold until another takes them
   bool off_gpu = false;
-  int extra_segments = 0;
+  int launched_steps = 0;
   bool any_pageable_stage = false;
 
   double total = 0.0, gpu_only = 0.0;
@@ -263,7 +266,7 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
       w.row_handoff_bytes +=
           w.moe_hidden > 0 ? 2.0 * std::min(double(r), cold_routes) * double(w.moe_hidden) * 2.0 : 4096.0;
     }
-    DenseRingPiece piece;
+    double copy_ms = 0.0, cpu_mlp_ms = 0.0;
     for (const ResourceObject* o : dense_off) {
       const size_t id = size_t(o->id);
       const bool streamed = keep_of(id) == Keep::streamed;
@@ -280,11 +283,9 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
         w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - double(d.bytes));
         w.compute_flops = std::max(w.attn_flops, w.compute_flops - double(r) * d.flops_per_row);
       }
-      if (o->id != carried) {
-        piece.copy_ms = streamed ? p.streamed_copy_ms() : p.rest_dma_ms;
-        extra_segments += streamed ? 1 : 2;
-      }
-      carried = o->id;
+      if (o->id != held) copy_ms = streamed ? p.streamed_copy_ms() : p.rest_dma_ms;
+      if (!streamed) cpu_mlp_ms = p.cpu_mlp_ms;
+      held = o->id;
       off_gpu = true;
     }
     if (rr.staged_ms > 0.0) any_pageable_stage = true;
@@ -309,19 +310,26 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
       step_ms += add;
       extra_ms += add;
     }
+    ++launched_steps;
     total += step_ms;
     gpu_only += step_ms - extra_ms;
-    piece.serial_ms = step_ms;
-    piece.holds_link = dense_host_b + rr.pinned_b > 0.0;
-    ring.push_back(piece);
+    const bool holds_link = dense_host_b + rr.pinned_b > 0.0;
+    if (dense_off.empty()) {
+      ring.push_back({.serial_ms = step_ms, .holds_link = holds_link});
+    } else {
+      const auto it = ring_parts.find(held);
+      add_ring_layer(&ring, it == ring_parts.end() ? RingSlots::Parts{} : it->second, copy_ms, step_ms, cpu_mlp_ms,
+                     holds_link);
+    }
   }
   const bool no_own_graphs = any_pageable_stage || (wp && wp->disable_own_graphs);
+  const double ungraphed_ms = double(launched_steps) * sp.gpu_launch_overhead_ms;
   if (off_gpu) {
-    const double launch_ms = no_own_graphs ? double(ring.size()) * sp.gpu_launch_overhead_ms
-                                           : double(extra_segments) * 2.0 * sp.gpu_launch_overhead_ms;
-    total += std::max(0.0, dense_ring_round_ms(ring) - total) + launch_ms;
+    const DenseRingRound round = dense_ring_round(ring);
+    total += std::max(0.0, round.ms - total) +
+             (no_own_graphs ? ungraphed_ms : double(round.cuts) * 2.0 * sp.gpu_launch_overhead_ms);
   } else if (wp && wp->disable_own_graphs) {
-    total += double(ring.size()) * sp.gpu_launch_overhead_ms;
+    total += ungraphed_ms;
   }
   out.ms = total;
   out.cold_ms = std::max(0.0, total - gpu_only);

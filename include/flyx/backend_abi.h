@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 156u
+#define FLYX_BACKEND_ABI_VERSION 157u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1881,6 +1881,9 @@ typedef struct {
   /* place_weights only, optional (length n_objects): of a dense object whose MLP the CPU can compute, the bytes of its
    * packing that MLP reads in place, which a decode round's dense ring leaves in host memory; 0 for any other. */
   uint64_t* out_object_cpu_mlp_bytes;
+  /* place_weights only, optional (length n_objects): of a layer's dense object, the bytes of its first blocks (its
+   * attention), which a decode round's dense ring copies apart from the rest; 0: the ring copies it in one piece. */
+  uint64_t* out_object_lead_bytes;
 } flyx_res_layout;
 
 /* The round graphs a decode plan's rounds may capture (flyx_res_pass_plan::round_graphs). */

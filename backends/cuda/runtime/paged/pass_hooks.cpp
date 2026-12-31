@@ -131,7 +131,8 @@ StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
     for (const auto& p : in) {
       if (p.object < 0) continue;
       const ObjectRecord& rec = objs.get(p.object);
-      if (held_by_sequence(rec.kind, rec.owner_kind)) continue;  // in the sequence's own memory: nothing to map
+      // in the sequence's own memory: nothing to map
+      if (held_by_session(rec.kind, interfaces::OwnerKind(rec.owner_kind))) continue;
       const bool cache_plane =
           seq != nullptr && (rec.owner_kind == FLYX_RES_OWNER_VISIT || rec.owner_kind == FLYX_RES_OWNER_DRAFTER) &&
           (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::kv_draft);

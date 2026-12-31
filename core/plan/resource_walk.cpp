@@ -416,20 +416,8 @@ uint32_t round_graph_bits(const ResourceManifest& manifest, const WalkPlan& wp, 
   return FLYX_ROUND_GRAPHS_OWN | (rounds_share_launch(wp, wr) ? FLYX_ROUND_GRAPHS_BATCH : 0u);
 }
 
-bool held_by_session(interfaces::ObjectKind kind, interfaces::OwnerKind owner) {
-  using interfaces::ObjectKind;
-  using interfaces::OwnerKind;
-  return (kind == ObjectKind::kv_exact || kind == ObjectKind::recurrent_state) && owner != OwnerKind::visit &&
-         owner != OwnerKind::drafter;
-}
-
 bool always_resident(interfaces::ObjectKind kind, interfaces::OwnerKind owner) {
   return kind == interfaces::ObjectKind::kv_exact && owner == interfaces::OwnerKind::drafter;
-}
-
-bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::OwnerKind owner) {
-  using interfaces::ObjectKind;
-  return kind == ObjectKind::row_result || kind == ObjectKind::feature_tap || held_by_session(kind, owner);
 }
 
 }  // namespace flyx::plan

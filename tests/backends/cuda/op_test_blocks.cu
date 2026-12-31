@@ -1788,6 +1788,91 @@ void test_blocks_round_group_long_k() {
   CK(cudaFree(mem));
 }
 
+// The split kernels' blocks where whole sets of them would leave some of the GPU's SMs out for a pass more
+// (split_grid): one tile past what the blocks of whole sets take in a pass, so that where the SMs are no multiple of
+// the sets a block takes an even share of all the sets' tiles, some of them two sets'.  Rounds of 5, 8, 9 and 16 rows,
+// alone and as three runs on two inputs in one launch, give the bits of the kernel without sets (kernel 1; its own
+// checks: test_blocks).
+void test_blocks_round_split_shares() {
+  std::printf("GGML block weights, the split kernels' tasks shared evenly among the GPU's blocks\n");
+  seed("blocks round split shares");
+  constexpr int R = 16, K = 9 * 256, kRuns = 3, kInputs = 2;  // three spans, the last one short
+  const int per_set = std::max(1, device_sm_count() / 4) * 16;   // the tiles of a pass (blocks of 16 warps)
+  const int widths[kRuns] = {8 * per_set, 8 * per_set / 2 + 3, 8 * per_set / 2 + 5};  // together: 16 columns a tile
+  const int input_of[kRuns] = {1, 0, 1};
+  int N = 0, types = 0;
+  for (int w : widths) N += w;
+  float* dx[kInputs];
+  for (float*& x : dx) x = up(randv(size_t(R) * K));
+  float* dy = dev<float>(size_t(R) * N);
+  auto on_input = [&](int g, int rows, auto&& f) {  // f on the scratch whose rows are input g's
+    const Scratch in = group_input(*TL.scratch, g, rows, K);
+    Launch L = TL;
+    L.scratch = &in;
+    f(L);
+  };
+  for (const BlockType& bt : kBlockTypes) {
+    if (!gemm_blocks_round_kernel_compiled(bt.dtype, 3, R) || !gemm_blocks_round_kernel_compiled(bt.dtype, 1, R))
+      continue;
+    ++types;
+    auto random = [&](int columns) {
+      BlockMat w = up_blocks(bt.dtype, random_blocks(bt, size_t(columns) * K / flyx_block_values(bt.dtype)), columns);
+      w.q8 = true;
+      return w;
+    };
+    auto drop = [](const BlockMat& w) {
+      CK(cudaFree(const_cast<uint8_t*>(w.data)));
+      CK(cudaFree(const_cast<uint16_t*>(w.scales)));
+    };
+    const BlockMat W = random(N);
+    RoundGroupRun runs[kRuns];
+    for (int i = 0, n0 = 0; i < kRuns; n0 += widths[i++])
+      runs[i] = RoundGroupRun{random(widths[i]), input_of[i], dy + n0, N};
+    bool same = true, same_group = true;
+    int ran = 0, ran_group = 0;
+    for (int rows : {5, 8, 9, 16}) {
+      auto fresh = [&] {
+        CK(cudaMemset(dy, 0xFF, size_t(R) * N * sizeof(float)));
+        for (int g = 0; g < kInputs; ++g)
+          on_input(g, rows, [&](const Launch& L) { blocks_stage(dx[g], K, K, rows, L, true); });
+      };
+      auto bits = [&] { return device_words(dy, size_t(R) * N); };
+      fresh();
+      gemm_blocks_round_q8_kernel(1, W, K, dy, N, rows, false, TL);
+      const std::vector<uint32_t> want = bits();
+      for (int kernel : {3, 4, 6}) {
+        if (!gemm_blocks_round_kernel_compiled(bt.dtype, kernel, rows)) continue;
+        fresh();
+        gemm_blocks_round_q8_kernel(kernel, W, K, dy, N, rows, false, TL);
+        ++ran;
+        same = same && bits() == want;
+      }
+      fresh();
+      for (const RoundGroupRun& r : runs)
+        on_input(r.input, rows, [&](const Launch& L) {
+          gemm_blocks_round_q8_kernel(1, r.W, K, r.y, r.ldy, rows, false, L);
+        });
+      const std::vector<uint32_t> want_group = bits();
+      for (bool columns : {false, true}) {
+        fresh();
+        if (!gemm_blocks_round_group_split(columns, runs, kRuns, kInputs, K, rows, TL, false)) continue;
+        ++ran_group;
+        same_group = same_group && bits() == want_group;
+      }
+    }
+    const bool ok = same && ran > 0 && same_group && (ran_group > 0 || !gemm_blocks_round_group_compiled(bt.dtype));
+    std::printf("  %-4s %s: %d x %d on %d SMs, %d split launches and %d of three runs on two inputs: the bits of the "
+                "kernel without sets\n", ok ? "ok" : "FAIL", bt.name, N, K, device_sm_count(), ran, ran_group);
+    g_fail += !ok;
+    drop(W);
+    for (const RoundGroupRun& r : runs) drop(r.W);
+  }
+  std::printf("  %-4s block types with split kernels: %d\n", types ? "ok" : "FAIL", types);
+  g_fail += !types;
+  for (float* x : dx) CK(cudaFree(x));
+  CK(cudaFree(dy));
+}
+
 // A wide round's rows (17 to FLYX_MAX_WIDE_ROWS) with inputs in 8 bits, for every block type: the rows staged at
 // once are the rows staged 16 at a time; gemm_blocks_staged with option round_wide at the rows a launch takes (the
 // split kernel: a slice of 16 rows an MMA, the weights read once) and at 16, and for the types compiled for groups a
