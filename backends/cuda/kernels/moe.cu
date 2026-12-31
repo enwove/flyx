@@ -1873,6 +1873,32 @@ inline void launch_weighted_sum(const float* down_buf, const float* ew, int rows
   }
 }
 
+// The 8 values of an e2m1 word times their block's scale (e4m3_bf16x2), laid out as fp4x8_to_bf16 does.
+__device__ __forceinline__ void fp4x8_scaled(uint32_t w, const __nv_bfloat162& scale, uint32_t out[4]) {
+  fp4x8_to_bf16(w, out);
+#pragma unroll
+  for (int e = 0; e < 4; ++e) out[e] = bf16x2_mul(out[e], scale);
+}
+
+// A lane's codes and block scales of NT weight rows from value k on (qp, sp: the lane's place in each row's planes; a
+// row that is not `live`: zeros): 32 values, two scales a row at SPAN 128, else 16 and one.  Scale b in byte b of sc.
+template <int SPAN, int NT, int WORDS>
+__device__ __forceinline__ void fp4_load_span(uint32_t (&wq)[NT][WORDS], uint32_t (&sc)[NT], const uint8_t* const* qp,
+                                              const uint8_t* const* sp, const bool* live, const int& k) {
+#pragma unroll
+  for (int i = 0; i < NT; ++i) {
+    if constexpr (SPAN == 128) {
+      const uint4 v = live[i] ? ldg_stream(qp[i] + (k >> 1)) : make_uint4(0, 0, 0, 0);
+      wq[i][0] = v.x, wq[i][1] = v.y, wq[i][2] = v.z, wq[i][3] = v.w;
+      sc[i] = live[i] ? *reinterpret_cast<const uint16_t*>(sp[i] + (k >> 4)) : 0u;
+    } else {
+      const uint2 v = live[i] ? ldg_stream2(qp[i] + (k >> 1)) : make_uint2(0, 0);
+      wq[i][0] = v.x, wq[i][1] = v.y;
+      sc[i] = live[i] ? sp[i][k >> 4] : 0u;
+    }
+  }
+}
+
 // ---- Tensor Core NVFP4 MoE (mma_bf16 m16n8k16, exact e2m1 * e4m3 in bf16) -----------------
 // Unified bit-identical math across R=1 (DIRECT_R1), R=2..16, and R=256 (compacted 16-row tasks).  MACT: the fused
 // activation mact's (moe_act_val: gpt-oss's and GELU's instances), mact at the end where the other instances read
@@ -2032,18 +2058,7 @@ __global__ void __launch_bounds__(32 * NW)
     uint32_t sc[NT];
   };
   auto load_w = [&](const uint8_t* const* qp, const uint8_t* const* sp, int k, Wspan& w) {
-#pragma unroll
-    for (int i = 0; i < NT; ++i) {
-      if constexpr (SPAN == 128) {
-        const uint4 v = wv0[i] ? ldg_stream(qp[i] + (k >> 1)) : make_uint4(0, 0, 0, 0);
-        w.wq[i][0] = v.x, w.wq[i][1] = v.y, w.wq[i][2] = v.z, w.wq[i][3] = v.w;
-        w.sc[i] = wv0[i] ? *reinterpret_cast<const uint16_t*>(sp[i] + (k >> 4)) : 0u;
-      } else {
-        const uint2 v = wv0[i] ? ldg_stream2(qp[i] + (k >> 1)) : make_uint2(0, 0);
-        w.wq[i][0] = v.x, w.wq[i][1] = v.y;
-        w.sc[i] = wv0[i] ? sp[i][k >> 4] : 0u;
-      }
-    }
+    fp4_load_span<SPAN>(w.wq, w.sc, qp, sp, wv0, k);
   };
   auto mma_half = [&](const Wspan& w, const uint32_t* av, const uint32_t* bv, float (*acc)[4]) {
     const auto& wq = w.wq;
@@ -2057,9 +2072,7 @@ __global__ void __launch_bounds__(32 * NW)
         for (int q_in_b = 0; q_in_b < 2; ++q_in_b) {
           const int q = 2 * b + q_in_b;
           uint32_t bw[4];
-          fp4x8_to_bf16(wq[i][q], bw);
-#pragma unroll
-          for (int e4 = 0; e4 < 4; ++e4) bw[e4] = bf16x2_mul(bw[e4], s2);
+          fp4x8_scaled(wq[i][q], s2, bw);
           const uint32_t a0[4] = {av[4 * q], DIRECT_R1 ? 0u : bv[4 * q], av[4 * q + 1],
                                   DIRECT_R1 ? 0u : bv[4 * q + 1]};
           const uint32_t bf0[2] = {bw[0], bw[1]};
@@ -2357,18 +2370,7 @@ __global__ void __launch_bounds__(32 * NW)
     uint32_t sc[NT];
   };
   auto load_w = [&](const uint8_t* const* qp, const uint8_t* const* sp, int k, Wspan& w) {
-#pragma unroll
-    for (int i = 0; i < NT; ++i) {
-      if constexpr (SPAN == 128) {
-        const uint4 v = wv0[i] ? ldg_stream(qp[i] + (k >> 1)) : make_uint4(0, 0, 0, 0);
-        w.wq[i][0] = v.x, w.wq[i][1] = v.y, w.wq[i][2] = v.z, w.wq[i][3] = v.w;
-        w.sc[i] = wv0[i] ? *reinterpret_cast<const uint16_t*>(sp[i] + (k >> 4)) : 0u;
-      } else {
-        const uint2 v = wv0[i] ? ldg_stream2(qp[i] + (k >> 1)) : make_uint2(0, 0);
-        w.wq[i][0] = v.x, w.wq[i][1] = v.y;
-        w.sc[i] = wv0[i] ? sp[i][k >> 4] : 0u;
-      }
-    }
+    fp4_load_span<SPAN>(w.wq, w.sc, qp, sp, wv0, k);
   };
   // Word q of the span: its decoded weights (k_moe_nvfp4_mma's), then every row tile's two k16 steps on them.
   auto mma_span = [&](const Wspan& w, const Wspan& w1, int buf) {
@@ -2378,14 +2380,10 @@ __global__ void __launch_bounds__(32 * NW)
 #pragma unroll
       for (int i = 0; i < NT; ++i) {
         const __nv_bfloat162 s2 = e4m3_bf16x2((w.sc[i] >> (8 * (q >> 1))) & 0xFFu);
-        fp4x8_to_bf16(w.wq[i][q], bw[i]);
-#pragma unroll
-        for (int e4 = 0; e4 < 4; ++e4) bw[i][e4] = bf16x2_mul(bw[i][e4], s2);
+        fp4x8_scaled(w.wq[i][q], s2, bw[i]);
         if constexpr (FUSE_ACT) {
           const __nv_bfloat162 u2 = e4m3_bf16x2((w1.sc[i] >> (8 * (q >> 1))) & 0xFFu);
-          fp4x8_to_bf16(w1.wq[i][q], bu[i]);
-#pragma unroll
-          for (int e4 = 0; e4 < 4; ++e4) bu[i][e4] = bf16x2_mul(bu[i][e4], u2);
+          fp4x8_scaled(w1.wq[i][q], u2, bu[i]);
         }
       }
 #pragma unroll

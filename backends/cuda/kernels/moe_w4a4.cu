@@ -766,34 +766,7 @@ __global__ void __launch_bounds__(WPR * 32 * ROWS_PER_CTA)
   float4 vals[MAX_ITERS];
   float bmax[MAX_ITERS];
   float amax = 0.f;
-  const InT* xr = (r < rows) ? (x + size_t(r) * ldx) : nullptr;
-#pragma unroll
-  for (int it = 0; it < MAX_ITERS; ++it) {
-    const int ch = w + it * WPR;
-    if (r < rows && ch < chunks) {
-      const int vec = ch * 32 + lane;
-      const float4 f = (vec < k_vecs) ? load_quant4<InT>(xr, vec) : make_float4(0.f, 0.f, 0.f, 0.f);
-      vals[it] = f;
-      float bm = fmaxf(fmaxf(fabsf(f.x), fabsf(f.y)), fmaxf(fabsf(f.z), fabsf(f.w)));
-      bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 1));
-      bm = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 2));
-      bmax[it] = bm;
-      amax = fmaxf(amax, bm);
-    } else {
-      bmax[it] = 0.f;
-    }
-  }
-  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
-  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
-  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
-  if constexpr (WPR > 1) {
-    __shared__ float sm_max[ROWS_PER_CTA][WPR];
-    if (lane == 0) sm_max[local_r][w] = amax;
-    __syncthreads();
-    amax = sm_max[local_r][0];
-#pragma unroll
-    for (int i = 1; i < WPR; ++i) amax = fmaxf(amax, sm_max[local_r][i]);
-  }
+  nvfp4_row_read<WPR, ROWS_PER_CTA>(x, ldx, rows, r, local_r, w, lane, chunks, k_vecs, vals, bmax, amax);
   if (r >= rows) return;
 
   const float gs = amax > 0.f ? __fdiv_rn(kNvfp4RowRange46, amax) : 1.f;

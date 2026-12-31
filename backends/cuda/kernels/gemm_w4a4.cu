@@ -195,6 +195,24 @@ __global__ void __launch_bounds__(kThreads) k_gemm_w4a4(const uint8_t* __restric
   }
 }
 
+// A block of 16 values of a row under the row's scale gs: its codes (8 bytes) and its scale.
+__device__ __forceinline__ void round_nvfp4_block(const float (&v)[16], float gs, uint8_t* codes, uint8_t* scale) {
+  float bmax = 0.f;
+#pragma unroll
+  for (int e = 0; e < 16; ++e) bmax = fmaxf(bmax, fabsf(v[e]));
+  const nvfp4_rows::Nvfp4Block blk = nvfp4_rows::nvfp4_block(bmax, gs);
+  const uint8_t sc = blk.sc;
+  const float f = blk.fac;
+  const uint32_t lo = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f),
+                                                     __fmul_rn(v[3], f), __fmul_rn(v[4], f), __fmul_rn(v[5], f),
+                                                     __fmul_rn(v[6], f), __fmul_rn(v[7], f));
+  const uint32_t hi = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[8], f), __fmul_rn(v[9], f), __fmul_rn(v[10], f),
+                                                     __fmul_rn(v[11], f), __fmul_rn(v[12], f), __fmul_rn(v[13], f),
+                                                     __fmul_rn(v[14], f), __fmul_rn(v[15], f));
+  *reinterpret_cast<uint2*>(codes) = make_uint2(lo, hi);
+  *scale = sc;
+}
+
 // One row per block (128 threads), two reads of the row: the row scale, then 16-value blocks; from the float32 values,
 // one rounding (bf16 first before).  Rows the coalesced quantizer (nvfp4_rows.cuh) does not take; the same bytes.
 __global__ void __launch_bounds__(128) k_quant_rows_nvfp4(const float* __restrict__ x, int ldx, int K,
@@ -209,7 +227,7 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4(const float* __restric
   if (threadIdx.x == 0) inv[r] = nvfp4_rows::nvfp4_row_inv(gs);
   const bool vec = (reinterpret_cast<uintptr_t>(xr) & 15) == 0;  // a block's 16 values as four 16-byte loads
   for (int b = threadIdx.x; b < K / 16; b += 128) {
-    float v[16], bmax = 0.f;
+    float v[16];
     if (vec) {
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
@@ -220,19 +238,7 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4(const float* __restric
 #pragma unroll
       for (int e = 0; e < 16; ++e) v[e] = xr[16 * b + e];
     }
-#pragma unroll
-    for (int e = 0; e < 16; ++e) bmax = fmaxf(bmax, fabsf(v[e]));
-    const nvfp4_rows::Nvfp4Block blk = nvfp4_rows::nvfp4_block(bmax, gs);
-    const uint8_t sc = blk.sc;
-    const float f = blk.fac;
-    const uint32_t lo = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f),
-                                                       __fmul_rn(v[3], f), __fmul_rn(v[4], f), __fmul_rn(v[5], f),
-                                                       __fmul_rn(v[6], f), __fmul_rn(v[7], f));
-    const uint32_t hi = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[8], f), __fmul_rn(v[9], f), __fmul_rn(v[10], f),
-                                                       __fmul_rn(v[11], f), __fmul_rn(v[12], f), __fmul_rn(v[13], f),
-                                                       __fmul_rn(v[14], f), __fmul_rn(v[15], f));
-    *reinterpret_cast<uint2*>(q + size_t(r) * (K / 2) + 8 * b) = make_uint2(lo, hi);
-    s[size_t(r) * (K / 16) + b] = sc;
+    round_nvfp4_block(v, gs, q + size_t(r) * (K / 2) + 8 * b, s + size_t(r) * (K / 16) + b);
   }
 }
 
@@ -256,7 +262,7 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4_bf16(const bf16* __res
   if (threadIdx.x == 0) inv[r] = nvfp4_rows::nvfp4_row_inv(gs);
   const bool vec = (reinterpret_cast<uintptr_t>(xr) & 15) == 0;  // a block's 16 values as two 16-byte loads
   for (int b = threadIdx.x; b < K / 16; b += 128) {
-    float v[16], bmax = 0.f;
+    float v[16];
     if (vec) {
 #pragma unroll
       for (int c = 0; c < 2; ++c) {
@@ -270,19 +276,7 @@ __global__ void __launch_bounds__(128) k_quant_rows_nvfp4_bf16(const bf16* __res
 #pragma unroll
       for (int e = 0; e < 16; ++e) v[e] = __bfloat162float(xr[16 * b + e]);
     }
-#pragma unroll
-    for (int e = 0; e < 16; ++e) bmax = fmaxf(bmax, fabsf(v[e]));
-    const nvfp4_rows::Nvfp4Block blk = nvfp4_rows::nvfp4_block(bmax, gs);
-    const uint8_t sc = blk.sc;
-    const float f = blk.fac;
-    const uint32_t lo = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[0], f), __fmul_rn(v[1], f), __fmul_rn(v[2], f),
-                                                       __fmul_rn(v[3], f), __fmul_rn(v[4], f), __fmul_rn(v[5], f),
-                                                       __fmul_rn(v[6], f), __fmul_rn(v[7], f));
-    const uint32_t hi = nvfp4_rows::f32x8_to_e2m1x8_hw(__fmul_rn(v[8], f), __fmul_rn(v[9], f), __fmul_rn(v[10], f),
-                                                       __fmul_rn(v[11], f), __fmul_rn(v[12], f), __fmul_rn(v[13], f),
-                                                       __fmul_rn(v[14], f), __fmul_rn(v[15], f));
-    *reinterpret_cast<uint2*>(q + size_t(r) * (K / 2) + 8 * b) = make_uint2(lo, hi);
-    s[size_t(r) * (K / 16) + b] = sc;
+    round_nvfp4_block(v, gs, q + size_t(r) * (K / 2) + 8 * b, s + size_t(r) * (K / 16) + b);
   }
 }
 
