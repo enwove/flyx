@@ -176,6 +176,8 @@ class PagedRuntime {
 
   // Lookup an object's table id by its stable model key (-1 if absent).
   int find_object_by_key(uint64_t key) const;
+  // Manifest ids of the last publication, in the object table's numbering.
+  const std::vector<int>& manifest_to_table() const { return manifest_to_table_; }
 
   const flyx_res_vmm_cost& vmm_cost() const { return vmm_cost_; }
   uint32_t active_classes_mask() const { return active_classes_mask_; }

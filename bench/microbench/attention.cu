@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/indexer_fp8.h"
 #include "backends/cuda/variants/attention_rows.h"
 #include "bench/microbench/bench.cuh"
 
@@ -898,9 +899,8 @@ void bench_qsa(int argc, char** argv) {
 }
 
 // cuda_bench dsa [ROWS] [ctx=N,...] [heads=4|8] [keep=2048] [iters=5]:
-// a DSA indexer's (NemoChonk's: heads of 128 dims, binary16 keys) prompt pass whose last row sees ctx positions, at the
-// engine's rows of scores a launch: the scores alone, the selection alone and both, in float32 and under
-// KernelOptions::flash_fp8 (both: qsa_score_and_select, which stores no scores there).
+// A DSA indexer's rows ending at ctx, in a decode round or a prompt pass. Time the scores, selection and both.
+// On FP8 tensor cores also time the pass lending its output (16 query heads of 256) for the keys, conversion included.
 void bench_dsa(int argc, char** argv) {
   header();
   constexpr int dim = 128;
@@ -914,7 +914,15 @@ void bench_dsa(int argc, char** argv) {
     else if (arg.rfind("iters=", 0) == 0) iters = std::atoi(arg.c_str() + 6);
     else rows = std::atoi(argv[i]);
   }
-  if (ctxs.empty()) ctxs = {8192, 16384, 32768, 65536, 131072, 262144};
+  if (ctxs.empty()) {
+    for (int ctx : {8192, 16384, 32768, 65536, 131072, 262144})
+      if (ctx >= rows) ctxs.push_back(ctx);
+  }
+  if (rows <= 0 || iters <= 0 || keep <= 0 || !index_fits(heads, dim) || ctxs.empty() ||
+      *std::min_element(ctxs.begin(), ctxs.end()) < rows) {
+    std::fprintf(stderr, "dsa needs positive rows, iters and keep, supported heads and ctx >= rows\n");
+    std::exit(2);
+  }
   cudaStream_t st = nullptr;
   Buffers mem;
   float* proj = mem.floats(size_t(rows) * (heads + 1) * dim, 47u, -1.f, 2.f);
@@ -931,16 +939,21 @@ void bench_dsa(int argc, char** argv) {
   ix.w_scale = 1.f / std::sqrt(float(dim * heads));
   cudaDeviceProp prop{};
   CK(cudaGetDeviceProperties(&prop, 0));
+  const bool prefill = rows > FLYX_MAX_ROWS;
   const bool fp8_cores = prop.major * 10 + prop.minor >= 89 && compiled_arch() >= 89;
   KernelOptions fp8 = g_bench_opts;
   fp8.flash_fp8 = true;
   KernelOptions own = g_bench_opts;
   own.flash_fp8 = false;
-  std::printf("DSA indexer, %d x %d heads, keep %d, a pass of %d rows: us a pass\n", heads, dim, keep, rows);
-  std::printf("%9s %5s | %10s %10s %10s | %10s %10s | %6s\n", "ctx", "tile", "scores", "select", "both", "fp8 scores",
-              "fp8 both", "ratio");
+  std::printf("DSA indexer, %d x %d heads, keep %d, %s of %d rows: us a call\n", heads, dim, keep,
+              prefill ? "prefill" : "decode", rows);
+  if (prefill) std::printf("fp8 +buf offers the attention output for key conversion where it fits.\n");
+  const size_t output = size_t(rows) * 16 * 256;
+  float* out = prefill && fp8_cores ? mem.alloc<float>(output) : nullptr;
+  std::printf("%9s %5s | %10s %10s %10s | %10s %10s %10s | %6s\n", "ctx", "tile", "scores", "select", "both",
+              "fp8 scores", "fp8 both", "fp8 +buf", "ratio");
   for (int ctx : ctxs) {
-    const int stride = (ctx + 2) & ~1;
+    const int stride = prefill ? (ctx + 2) & ~1 : ctx + 1;
     const int tile = std::min({rows, kIndexTileMax, std::max(FLYX_MAX_ROWS, int(kQsaScoreBudget / (size_t(stride) * 4)))});
     Buffers here;
     IndexCache cache{};
@@ -948,34 +961,37 @@ void bench_dsa(int argc, char** argv) {
     cache.prec = kIndexFp16;
     cache.groups = here.kv16s(size_t(ctx) * dim, 53u, -1.f, 2.f);
     float* scores = here.alloc<float>(size_t(tile) * stride);
+    void* scratch = !prefill && stride > kQsaSelectSplitMin
+                        ? here.alloc<uint8_t>(qsa_select_scratch_bytes(rows, keep)) : nullptr;
     DevParams hp{};
     hp.position = ctx - rows;
     CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
-    auto us = [&](const KernelOptions& o, bool score, bool select) {
+    auto us = [&](const KernelOptions& o, bool score, bool select, bool lend = false) {
       const Launch l{st, &g_bench_scratch, &o};
       return 1e3 * time_ms(
                        [&] {
                          if (score && select) {
-                           qsa_score_and_select(ix, proj, cache, 0, rows, scores, stride, selected, P, nullptr, st, true,
-                                                nullptr, &l, tile);
+                           qsa_score_and_select(ix, proj, cache, 0, rows, scores, stride, selected, P, nullptr, st, prefill,
+                                                scratch, &l, tile, lend ? out : nullptr, output * sizeof(float));
                            return;
                          }
                          for (int f = 0; f < rows; f += tile) {
                            const int n = std::min(tile, rows - f);
-                           if (score) qsa_score_groups(ix, proj, cache, f, n, scores, stride, P, nullptr, st, true, &l);
-                           else qsa_select_groups(ix, scores, stride, selected, f, n, P, nullptr, st, nullptr, &l);
+                           if (score) qsa_score_groups(ix, proj, cache, f, n, scores, stride, P, nullptr, st, prefill, &l);
+                           else qsa_select_groups(ix, scores, stride, selected, f, n, P, nullptr, st, scratch, &l);
                          }
                        },
                        iters);
     };
     const double sc = us(own, true, false), sel = us(own, false, true), both = us(own, true, true);
     std::printf("%9d %5d | %10.1f %10.1f %10.1f | ", ctx, tile, sc, sel, both);
-    if (!fp8_cores) {
-      std::printf("%10s %10s | %6s\n", "-", "-", "-");
+    const Launch fp8_launch{st, &g_bench_scratch, &fp8};
+    if (!fp8_cores || !dsa_fp8_takes(ix, proj, cache, nullptr, prefill, &fp8_launch)) {
+      std::printf("%10s %10s %10s | %6s\n", "-", "-", "-", "-");
       continue;
     }
-    const double sc8 = us(fp8, true, false), both8 = us(fp8, true, true);
-    std::printf("%10.1f %10.1f | %6.2f\n", sc8, both8, both / both8);
+    const double sc8 = us(fp8, true, false), both8 = us(fp8, true, true), lent8 = us(fp8, true, true, true);
+    std::printf("%10.1f %10.1f %10.1f | %6.2f\n", sc8, both8, lent8, both / lent8);
   }
 }
 
@@ -1191,7 +1207,7 @@ std::vector<Benchmark> attention_benchmarks() {
        [](int c, char** v) { return bench_strata_mtp(c, v), 0; }},
       {"qsa", "[ROWS...] [KEY=VALUE...]", "indexed attention (QSA) at 6K..1M positions", kScratch,
        [](int c, char** v) { return bench_qsa(c, v), 0; }},
-      {"dsa", "[ROWS] [KEY=VALUE...]", "a DSA indexer's prompt pass, float32 and FP8 tensor cores", kScratch,
+      {"dsa", "[ROWS] [KEY=VALUE...]", "a DSA indexer, decode through 16 rows and prefill above", kScratch,
        [](int c, char** v) { return bench_dsa(c, v), 0; }},
       {"gdn", "[27b]", "a gated delta net layer between its projections, in rounds and prefill passes", kScratch,
        [](int c, char** v) { return bench_gdn(std::string(arg_or(c, v, 2, "")) == "27b"), 0; }},

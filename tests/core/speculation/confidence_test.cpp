@@ -24,8 +24,7 @@ ConfidenceStopper trained() {
   ConfidenceStopper s;
   s.configure({1, 3, 7}, {2.0, 2.5, 3.5}, 1.8);
   const float prob[7] = {0.9f, 0.8f, 0.7f, 0.4f, 0.3f, 0.2f, 0.1f};
-  const float margin[7] = {5.f, 4.f, 3.f, 1.f, 0.5f, 0.2f, 0.1f};
-  for (int k = 0; k < 12; ++k) s.observe(7, k % 4, prob, margin, 3.0 + 0.1 * k);
+  for (int k = 0; k < 12; ++k) s.observe(7, k % 4, prob, 3.0 + 0.1 * k);
   return s;
 }
 
@@ -79,8 +78,8 @@ constexpr double kPlain = 7.24;
 void observe_takes_the_real_time() {
   ConfidenceStopper measured = trained(), priced = trained();
   const float before = measured.policy().lambda;
-  measured.observe(3, 2, nullptr, nullptr, 12.0);
-  priced.observe(3, 2, nullptr, nullptr, 0.0);
+  measured.observe(3, 2, nullptr, 12.0);
+  priced.observe(3, 2, nullptr, 0.0);
   // Real time (12 ms, 3/12 = 0.25 tok/ms < before) pulls lambda down; bucket price (2.5 ms, 3/2.5 = 1.2 tok/ms >
   // before) pulls lambda up.
   check(measured.policy().lambda < before && priced.policy().lambda > before,
@@ -93,8 +92,8 @@ void observe_takes_the_real_time() {
   ConfidenceStopper rr;
   rr.configure(kBlockWidths, kBlockCosts, kPlain);
   for (int i = 0; i < 80; ++i) {
-    rr.observe(0, 0, nullptr, nullptr, 8.0);
-    rr.observe(7, 7, nullptr, nullptr, 16.0);
+    rr.observe(0, 0, nullptr, 8.0);
+    rr.observe(7, 7, nullptr, 16.0);
   }
   check(std::fabs(rr.policy().lambda - 0.375f) < 0.01f,
         "renewal-reward lambda converges to E[N]/E[T] = 0.375, not E[N/T] = 0.3125 (" +
@@ -104,8 +103,8 @@ void observe_takes_the_real_time() {
   slow.configure({1, 3, 7}, {20.0, 25.0, 35.0}, 18.0);
   fast.configure({1, 3, 7}, {2.0, 2.5, 3.5}, 1.8);
   for (int i = 0; i < 10; ++i) {
-    slow.observe(3, i % 4, nullptr, nullptr, 24.0 + i);
-    fast.observe(3, i % 4, nullptr, nullptr, 2.4 + 0.1 * i);
+    slow.observe(3, i % 4, nullptr, 24.0 + i);
+    fast.observe(3, i % 4, nullptr, 2.4 + 0.1 * i);
   }
   check(std::fabs(fast.policy().lambda - 10.f * slow.policy().lambda) < 1e-4f,
         "renewal-reward lambda preserves exact scale invariance across observations");
@@ -146,14 +145,44 @@ void block_none_priced_with_its_block() {
             ")");
 }
 
+void step_retry_prices_only_one_launch() {
+  ConfidenceStopper s;
+  s.configure({1, 3, 5}, {8., 32., 48.}, 7.);
+  // The first position is now reliable, but position two last failed repeatedly. Its stale
+  // acceptance must not veto a paid trial forever. A cheap full block alone earns no such trial.
+  for (int i = 0; i < 10; ++i) s.observe(3, 1, nullptr, 32., true);
+  int trial_width = 0, other_width = 0;
+  s.observe(5, 5, nullptr, 10., true, {.05, 0});
+  check(s.launch_policy(trial_width).costs[2] == s.bucket_cost(5), "a full block cannot fund a step retry");
+  for (int i = 0; i < 100; ++i) s.observe(1, 1, nullptr, 8., true, {.05, 0});
+  const double price = s.bucket_cost(3);
+  const auto& trial = s.launch_policy(trial_width);
+  const double hi[] = {.999}, lo[] = {.001}, margin[] = {0.};
+  double survival = 0;
+  check(ops::stop_decide_step_ref(hi, margin, trial, 0, 1, false, &survival) &&
+            !ops::stop_decide_step_ref(lo, margin, trial, 0, 1, false, &survival),
+        "a paid trial still depends on the prefix");
+  check(trial.costs[1] < price && trial.costs[2] == s.bucket_cost(5) && s.bucket_cost(3) == price &&
+            s.launch_policy(other_width).costs[1] == price && trial_width == 3 && other_width == 0,
+        "only one launch sees the trial and only at the neighbouring checkpoint");
+  ConfidenceStopper missed = s;
+  missed.observe(3, 3, nullptr, 10., true, {.05, other_width});
+  check(missed.launch_policy(other_width).costs[1] == missed.bucket_cost(3),
+        "a different round at the same width cannot renew the trial");
+  s.observe(3, 3, nullptr, 10., true, {.05, trial_width});
+  ConfidenceStopper paid = s;
+  check(paid.launch_policy(other_width).costs[1] < paid.bucket_cost(3), "a profitable trial can check again");
+  s.begin();
+  check(s.launch_policy(other_width).costs[1] == 32., "no retry carries into another reply");
+}
+
 void none_verified_moves_lambda_only() {
   ConfidenceStopper s;
   s.configure(kBlockWidths, kBlockCosts, kPlain);
   const float prob[15] = {0.9f, 0.8f, 0.7f, 0.4f, 0.3f, 0.2f, 0.1f};
-  const float margin[15] = {5.f, 4.f, 3.f, 1.f, 0.5f, 0.2f, 0.1f};
-  for (int k = 0; k < 8; ++k) s.observe(7, k % 4, prob, margin, 15.0);
+  for (int k = 0; k < 8; ++k) s.observe(7, k % 4, prob, 15.0);
   const flyx_stop_policy before = s.policy();
-  s.observe(0, 0, prob, margin, 8.5);
+  s.observe(0, 0, prob, 8.5);
   const flyx_stop_policy& after = s.policy();
   check(after.lambda < before.lambda && after.lambda > float(1.0 / 8.5),
         "a round of no drafts: lambda moves toward one token over its real time (" + std::to_string(after.lambda) +
@@ -164,14 +193,14 @@ void none_verified_moves_lambda_only() {
   ConfidenceStopper priced, timed;
   priced.configure(kBlockWidths, kBlockCosts, kPlain);
   timed.configure(kBlockWidths, kBlockCosts, kPlain);
-  priced.observe(0, 0, nullptr, nullptr, 0.0);
-  timed.observe(0, 0, nullptr, nullptr, priced.bucket_cost(0));
+  priced.observe(0, 0, nullptr, 0.0);
+  timed.observe(0, 0, nullptr, priced.bucket_cost(0));
   check(std::fabs(priced.policy().lambda - timed.policy().lambda) < 1e-6f,
         "a round of no drafts without a time: checkpoint 0's price (" + std::to_string(priced.policy().lambda) + ")");
 
   ConfidenceStopper steps = trained();  // no checkpoint 0: a round of no drafts is none of its rounds
   const flyx_stop_policy steps_before = steps.policy();
-  steps.observe(0, 0, nullptr, nullptr, 5.0);
+  steps.observe(0, 0, nullptr, 5.0);
   check(std::memcmp(&steps_before, &steps.policy(), sizeof steps_before) == 0,
         "a stopper without checkpoint 0 ignores a round of no drafts");
 }
@@ -209,10 +238,10 @@ void adaptive_bucket_ewma_eliminates_cost_cliff() {
   const std::vector<double> cliff = {6.80, 8.55, 9.55, 10.52, 15.41, 16.21};
   s.configure(ws, cliff, 6.80);
   for (int i = 0; i < 8; ++i) {
-    s.observe(1, 0, nullptr, nullptr, 9.2, true);
-    s.observe(2, 1, nullptr, nullptr, 10.4, true);
-    s.observe(3, 2, nullptr, nullptr, 11.5, true);
-    s.observe(5, 4, nullptr, nullptr, 13.5, true);
+    s.observe(1, 0, nullptr, 9.2, true);
+    s.observe(2, 1, nullptr, 10.4, true);
+    s.observe(3, 2, nullptr, 11.5, true);
+    s.observe(5, 4, nullptr, 13.5, true);
   }
   // Even when update_costs re-supplies the stale fixed-plan cliff, observed adaptive times dominate.
   s.update_costs(cliff, 6.80);
@@ -232,19 +261,19 @@ void adaptive_bucket_ewma_eliminates_cost_cliff() {
   const std::vector<double> smooth = {6.8, 8.1, 9.1, 9.9, 11.2, 12.5};
   sp.configure(ws, smooth, 6.8);
   for (int i = 0; i < 20; ++i) {
-    sp.observe(1, 0, nullptr, nullptr, 8.1, true);
-    sp.observe(2, 1, nullptr, nullptr, 9.1, true);
-    sp.observe(5, 4, nullptr, nullptr, 11.2, true);
-    sp.observe(7, 6, nullptr, nullptr, 12.5, true);
+    sp.observe(1, 0, nullptr, 8.1, true);
+    sp.observe(2, 1, nullptr, 9.1, true);
+    sp.observe(5, 4, nullptr, 11.2, true);
+    sp.observe(7, 6, nullptr, 12.5, true);
   }
-  sp.observe(3, 2, nullptr, nullptr, 18.0, true);
-  sp.observe(3, 2, nullptr, nullptr, 18.0, true);
+  sp.observe(3, 2, nullptr, 18.0, true);
+  sp.observe(3, 2, nullptr, 18.0, true);
   const double c3_after_spike = sp.bucket_cost(3);
   const double c5_after_spike = sp.bucket_cost(5);
   check(c5_after_spike < 11.8 && c3_after_spike <= c5_after_spike,
         "weighted PAVA prevents noisy w=3 spike from dragging well-observed w=5 upward (w3=" +
             std::to_string(c3_after_spike) + ", w5=" + std::to_string(c5_after_spike) + ")");
-  for (int i = 0; i < 60; ++i) sp.observe(2, 1, nullptr, nullptr, 9.1, true);
+  for (int i = 0; i < 60; ++i) sp.observe(2, 1, nullptr, 9.1, true);
   check(sp.bucket_cost(3) < c3_after_spike - 0.3 && sp.bucket_cost(3) < sp.bucket_cost(5),
         "idle decay recovers spiked w=3 toward prior instead of permanently starving it (" +
             std::to_string(c3_after_spike) + " -> " + std::to_string(sp.bucket_cost(3)) + ")");
@@ -257,8 +286,8 @@ void platt_calibrator_converges_and_falls_back() {
   const float p_hi[FLYX_MAX_ROWS] = {0.90f, 0.90f, 0.90f};
   const float p_lo[FLYX_MAX_ROWS] = {0.30f, 0.30f, 0.30f};
   for (int i = 0; i < 40; ++i) {
-    over.observe(1, i % 2, p_hi, nullptr, 9.15);
-    over.observe(1, i % 5 == 0 ? 1 : 0, p_lo, nullptr, 9.15);
+    over.observe(1, i % 2, p_hi, 9.15);
+    over.observe(1, i % 5 == 0 ? 1 : 0, p_lo, 9.15);
   }
   const double cal_hi = ops::stop_draft_prob_ref(0.90, 0.0, 0, over.policy());
   const double cal_lo = ops::stop_draft_prob_ref(0.30, 0.0, 0, over.policy());
@@ -269,8 +298,8 @@ void platt_calibrator_converges_and_falls_back() {
   ConfidenceStopper inv;
   inv.configure(kBlockWidths, kBlockCosts, kPlain);
   for (int i = 0; i < 60; ++i) {
-    inv.observe(3, 0, p_hi, nullptr, 11.46);
-    inv.observe(3, 3, p_lo, nullptr, 11.46);
+    inv.observe(3, 0, p_hi, 11.46);
+    inv.observe(3, 3, p_lo, 11.46);
   }
   const double inv_hi = ops::stop_draft_prob_ref(0.90, 0.0, 0, inv.policy());
   const double inv_lo = ops::stop_draft_prob_ref(0.30, 0.0, 0, inv.policy());
@@ -288,6 +317,7 @@ int main() {
   observe_takes_the_real_time();
   block_none_priced_with_its_block();
   none_verified_moves_lambda_only();
+  step_retry_prices_only_one_launch();
   block_stops_at_none_when_unsure();
   adaptive_bucket_ewma_eliminates_cost_cliff();
   platt_calibrator_converges_and_falls_back();

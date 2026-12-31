@@ -59,14 +59,22 @@ class ConfidenceStopper {
   int max_width() const { return policy_.n_buckets > 0 ? policy_.widths[policy_.n_buckets - 1] : 0; }
   double bucket_cost(int width) const;
 
+  // The device may recheck a stale price on one launch. Neither policy() nor bucket_cost() sees a trial price.
+  const flyx_stop_policy& launch_policy(int& retry_width);
+  struct StepRetry {
+    double share;  // fraction of a fully accepted step's time available to retry the next checkpoint
+    int width;     // the checkpoint offered on this particular launch, or 0
+  };
+
   // Update online calibrator from one completed round of `width` drafts (`accepted` accepted)
-  // with optional per-draft confidence arrays (may be null or zero when unavailable).  `cost_ms`: what the round cost
+  // with optional draft probabilities (may be null or zero when unavailable).  `cost_ms`: what the round cost
   // (the clock's time where it tells one, else its plan's price); 0 takes its bucket's cost.  `measured_clock`: true
   // when `cost_ms` is a solo wall-clock measurement of an adaptive round at this bucket, updating that bucket's
   // adaptive EWMA cost (needed for block drafters whose early stops never teach RoundCosts).  A round of 0 drafts (a
-  // stop at checkpoint 0) moves the throughput lambda (and checkpoint 0's bucket cost when timed) only.
-  void observe(int width, int accepted, const float* draft_prob, const float* draft_margin, double cost_ms = 0,
-               bool measured_clock = false);
+  // stop at checkpoint 0) moves the throughput lambda (and checkpoint 0's bucket cost when timed) only. A
+  // sequential stop can put retry.share of its time toward rechecking the next checkpoint.
+  void observe(int width, int accepted, const float* draft_prob, double cost_ms = 0, bool measured_clock = false,
+               StepRetry retry = {});
 
  private:
   void init_rates();
@@ -88,6 +96,8 @@ class ConfidenceStopper {
   std::array<double, FLYX_MAX_STOP_BUCKETS> base_costs_{};
   std::array<double, FLYX_MAX_STOP_BUCKETS> cost_sum_{};
   std::array<double, FLYX_MAX_STOP_BUCKETS> cost_n_{};
+  std::array<double, FLYX_MAX_STOP_BUCKETS> retry_ms_{};
+  flyx_stop_policy trial_{};
   // Per-position decayed Beta-Binomial sufficient statistics + pooled empirical base rate.
   std::array<float, FLYX_MAX_ROWS> pos_hits_{};
   std::array<float, FLYX_MAX_ROWS> pos_trials_{};

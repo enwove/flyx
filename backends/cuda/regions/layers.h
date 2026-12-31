@@ -167,8 +167,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused = false);
 void ple_layer(const Pass& ps, const PleBlock& b, bool fused = false);
 void hc_layer(const Pass& ps, const HcBlock& hc, bool fused = false);
 void flush_pending_hc_scatter(const Pass& ps);
-// A mixer's HC WRITE left for its layer's FFN READ (ResState::pending_hc_write), written into the streams (hc_write);
-// nothing where none is pending.
+// Write a pending static HC update into the streams if the next node cannot consume it.
 void flush_pending_hc_write(const Pass& ps);
 // A pending MoE sum left for the HC SCATTER / MIX after it (ResState::pending_moe for prefill down16, or
 // ResState::pending_moe_sum for decode down_buf), written to x (moe_sum_slots_shared); nothing where none is pending.

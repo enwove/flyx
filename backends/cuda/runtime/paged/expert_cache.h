@@ -22,6 +22,7 @@ struct flyx_bmodel;
 namespace flyx::cuda::paged {
 
 struct PagedWeightsState;
+struct WeightPublish;
 
 struct ExpertCacheLayer {
   ExpertCacheTables tables;     // device addresses, the same while the model is open; head null: no cache for the layer
@@ -45,6 +46,7 @@ struct ExpertCache {
     uint32_t routed = 0;        // the prompt's routes since the last seeding
     uint32_t used = 0;          // how lately it was routed to, as of the last sync
     double prior = 0.0;
+    bool vacant = false;        // the pool slot is reserved, but its expert is still read from the host
   };
   std::vector<Slot> slots, last_slots;  // the bound plan's, and those of the last one that had any
   ExpertCacheHead seen;         // the counts a sync already added to the totals
@@ -59,7 +61,7 @@ struct ExpertCacheState {
   std::vector<ExpertCache> caches;
   int live_layers = 0;
   bool told = false;            // verbose: the first plan with a live layer
-  size_t live_slots = 0, slot_bytes = 0;
+  size_t live_slots = 0, slot_bytes = 0, deferred_bytes = 0;
 
   // One stream after the other: rounds and passes of several sequences run on streams of their own (a batched round on
   // the batch's), and each may move the experts the next one reads (ExpertCacheTurn).
@@ -67,6 +69,7 @@ struct ExpertCacheState {
   cudaStream_t last = nullptr;  // the stream of the last turn (null: it is gone)
   cudaEvent_t turn = nullptr;   // recorded on its own stream at the end of every turn: the last one's end
   bool dirty = false;           // launched on since the last sync
+  bool needs_sync = false;      // a failed handoff: refuse new turns until the model's streams have drained
 
   std::vector<flyx_expert_move> moves;  // places experts exchanged that the core has not taken yet
   uint64_t rounds = 0, hits = 0, fills = 0, mapped = 0;  // since the model opened, as of the last sync
@@ -78,12 +81,8 @@ struct ExpertCacheState {
 // model's, for the layers whose experts can be swapped one for one.  Nothing where option expert_cache is 0.
 void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st);
 
-// Whether the decode plan being bound runs layer `li` with the cache, and its residents' slots where it does, which
-// upload_expert_cache writes with the others'.  `bases`: the layer's experts' addresses under the plan; `cold`: every
-// expert off the device is read in place from pinned memory by the GPU.
-bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
-                             const std::vector<const uint8_t*>& bases, const std::vector<uint8_t>& resident,
-                             bool cold);
+// Seed a decode layer's slots from the published plan before binding groups. Vacancies still read from the host.
+bool seed_expert_cache_layer(WeightPublish& pub, size_t li);
 // Whether the bound plan runs layer `li` with the cache: its tables alone say where an expert is.
 bool expert_cache_live(const PagedWeightsState& st, size_t li);
 // The live layer's CPU mask, if its misses can split.
@@ -108,7 +107,7 @@ void read_expert_cache_layers(const flyx_bmodel* m, flyx_expert_cache_layer* out
 
 // Held around the launches of one round, batched round or pass that reads the expert tables while the cache is live:
 // they follow the last other stream's turn on the GPU, whose end that turn recorded on its own stream; this one's end
-// is recorded on `st`.  No call touches another stream, which may be in a capture of its own.  The cache's mutex comes
+// is recorded on `st`.  No turn touches another sequence's streams, which may be capturing.  The cache's mutex comes
 // after prefill_mu in the lock order (flyx_bmodel::prefill_mu): a turn holds no more than the launches, its holders
 // taking residency_mu shared, a batch's mutex, graph_mu and prefill_mu before it; sync_expert_cache takes it under
 // residency_mu exclusive and prefill_mu.
@@ -116,6 +115,8 @@ class ExpertCacheTurn {
  public:
   ExpertCacheTurn(flyx_bmodel* m, cudaStream_t st);
   ~ExpertCacheTurn();
+  // An eager round threw before joining its own copies and settling its moves.
+  void recover(const SideStream& in, const SideStream& out);
   ExpertCacheTurn(const ExpertCacheTurn&) = delete;
   ExpertCacheTurn& operator=(const ExpertCacheTurn&) = delete;
 
@@ -131,10 +132,12 @@ class ExpertCacheTurn {
 // launch adds at most kExpertCacheKernels kernels (the plan, the copies in and out, the two that settle them, and the
 // grouping that a routing ahead of its layer's mixer leaves to a launch of its own) and kExpertCacheForks branches.
 // A split can also stage the CPU rows, publish and wait, separate the activation and pair grouping,
-// and finish late experts on the GPU.
+// and finish late experts on the GPU. A latent block can fork the handoff and GPU products onto the eviction
+// stream after projecting the side rows, then rejoin the main stream before finishing late pairs.
 constexpr size_t kExpertCacheKernels = 6, kExpertCacheSplitKernels = 9;
+constexpr size_t kExpertCacheSplitForks = 2;
 struct ExpertCacheBlocks {
-  size_t blocks = 0, split = 0;  // split counts blocks that can hand misses to the CPU
+  size_t blocks = 0, split = 0, side = 0;  // cache launches, CPU splits, splits eligible to start at the side read
 };
 ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only, int mtp_steps);
 

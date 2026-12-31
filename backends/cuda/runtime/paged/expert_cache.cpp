@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/expert_cache.h"
 
-#include "backends/cuda/runtime/paged/paged_weights_state.h"
+#include "backends/cuda/runtime/paged/weight_publish.h"
 
 #include <algorithm>
 #include <cstring>
@@ -23,6 +23,7 @@ struct Image {
   ExpertCacheHead* head = nullptr;
   ExpertCacheName* slot_expert = nullptr;
   uint32_t* slot_used = nullptr;
+  uint8_t* slot_reused = nullptr;
   uint8_t** slot_base = nullptr;
   ExpertCacheLayerTables* layers = nullptr;
   size_t bytes = 0;
@@ -33,12 +34,13 @@ Image image_of(uint8_t* base, const ExpertCache& c) {
   size_t at = 0;
   auto take = [&](auto*& p, size_t n) {
     using T = std::remove_pointer_t<std::remove_reference_t<decltype(p)>>;
-    p = reinterpret_cast<T*>(base + at);
+    if (base) p = reinterpret_cast<T*>(base + at);
     at += aligned(n * sizeof(T));
   };
   take(im.head, 1);
   take(im.slot_expert, size_t(c.most_slots));
   take(im.slot_used, size_t(c.most_slots));
+  take(im.slot_reused, size_t(c.most_slots));
   take(im.slot_base, size_t(c.most_slots));
   take(im.layers, c.layers.size());
   im.bytes = at;
@@ -49,7 +51,7 @@ Image image_of(uint8_t* base, const ExpertCache& c) {
 size_t due_at(int experts) { return aligned(size_t(experts) * sizeof(int32_t)); }
 size_t layer_image_bytes(int experts) { return due_at(experts) + aligned(size_t(experts) * sizeof(uint32_t)); }
 
-// The experts a cache's room holds, which one pass moves at most: past them it reads its missing experts in host memory.
+// Room for evictions in one pass. Fills into vacant slots need no staging.
 // Three for every two layers: docs/design/weight-offload.md, "Why these defaults".
 int room_experts(const ExpertCache& c) { return std::max(8, int(c.layers.size()) * 3 / 2); }
 
@@ -148,9 +150,9 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
   ExpertCacheVisit* visit = m->alloc<ExpertCacheVisit>(c.layers.size());
   for (const ExpertCache& cache : c.caches) {
     const Image im = image_of(device + cache.image_at, cache), mirror = image_of(c.host + cache.image_at, cache);
-    const int most_moves = room_experts(cache);
-    ExpertCacheMove* const moves = m->alloc<ExpertCacheMove>(size_t(most_moves));
-    uint8_t* const room = m->alloc<uint8_t>(size_t(most_moves) * cache.bytes);
+    const int room_count = room_experts(cache);
+    ExpertCacheMove* const moves = m->alloc<ExpertCacheMove>(size_t(cache.most_slots));
+    uint8_t* const room = m->alloc<uint8_t>(size_t(room_count) * cache.bytes);
     for (size_t at = 0; at < cache.layers.size(); ++at) {
       const ExpertLayer& el = st.expert_layers[size_t(cache.layers[at])];
       ExpertCacheLayer& l = c.layers[size_t(cache.layers[at])];
@@ -167,6 +169,7 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
       t.head = im.head;
       t.slot_expert = im.slot_expert;
       t.slot_used = im.slot_used;
+      t.slot_reused = im.slot_reused;
       t.slot_base = im.slot_base;
       t.layers = im.layers;
       t.moves = moves;
@@ -174,7 +177,7 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
       t.visit = visit++;
       t.experts = el.n_experts;
       t.most_slots = cache.most_slots;
-      t.room_experts = most_moves;
+      t.room_experts = room_count;
       t.bytes = cache.bytes;
       t.ahead = el.layout.dn_data_off;
       l.prompt_seen.assign(size_t(el.n_experts), 0);
@@ -183,31 +186,35 @@ void alloc_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
   c.device = device;
 }
 
-bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
-                             const std::vector<const uint8_t*>& bases, const std::vector<uint8_t>& resident,
-                             bool cold) {
+bool seed_expert_cache_layer(WeightPublish& pub, size_t li) {
+  PagedWeightsState& st = pub.st;
   ExpertCacheState& c = st.expert_cache;
   if (li >= c.layers.size() || !c.layers[li].tables.head) return false;
   ExpertCacheLayer& l = c.layers[li];
   const ExpertLayer& el = st.expert_layers[li];
   ExpertCache& cache = c.caches[size_t(l.cache)];
   const int E = el.n_experts;
-  for (int e = 0; e < E && cold; ++e) {
+  if (!layer_takes_cache(pub.m, el)) return false;
+  for (int e = 0; e < E; ++e) {
     const int tid = el.groups[size_t(e)].tid;
-    const ObjectRecord& rec = m->paged->objects().get(tid);
+    const ObjectRecord& rec = pub.tbl.get(tid);
+    const bool resident = pub.resident(tid);
+    // A streamed group is on device for its step only. It cannot lend that address to the cache.
+    if (!resident &&
+        (pub.streamed(tid) || !pub.rt.is_host_read_object(tid) || rec.compute_target == FLYX_RES_COMPUTE_CPU))
+      return false;
     // Every copy in host memory is one the GPU reads there.  A resident may have none, or lose its own with this bind
     // (ResidentWeights::release_hosts).
-    const bool alone = resident[size_t(e)] && (!rec.has_host_backing() ||
-                                               (rec.release_host_on_move && !m->paged->is_dual_copy_host(tid)));
-    cold = alone || (rec.is_host_gpu_accessible() && rec.host_range_valid(0, rec.logical_bytes));
+    if (resident && (!rec.has_host_backing() || (rec.release_host_on_move && !pub.rt.is_dual_copy_host(tid)))) continue;
+    if (!rec.is_host_gpu_accessible() || !rec.host_range_valid(0, rec.logical_bytes)) return false;
   }
   // (a cache whose layers the device holds whole has nothing to bring in)
   const bool any_cold = std::any_of(cache.layers.begin(), cache.layers.end(), [&](int at) {
     const auto& groups = st.expert_layers[size_t(at)].groups;
     return std::any_of(groups.begin(), groups.end(),
-                       [&](const ExpertGroupEntry& ge) { return !m->paged->is_resident_object(ge.tid); });
+                       [&](const ExpertGroupEntry& ge) { return !pub.resident(ge.tid); });
   });
-  if (!cold || !any_cold || !layer_takes_cache(m, el)) return false;
+  if (!any_cold) return false;
 
   // How lately each expert was routed to: the prompt's own routes (read once a bind, for the first layer that takes the
   // cache), then the last sync's order, then the routing prior.
@@ -220,15 +227,25 @@ bool seed_expert_cache_layer(flyx_bmodel* m, PagedWeightsState& st, size_t li,
     prompt = st.host_hist_pinned.data + st.hist_offsets[li];
   std::unordered_map<int, uint32_t> used;  // by object
   for (const ExpertCache::Slot& s : cache.last_slots)
-    if (s.name.layer == l.tables.layer) used[s.tid] = s.used;
+    if (!s.vacant && s.name.layer == l.tables.layer) used[s.tid] = s.used;
   const bool prior = int(el.prior_scores.size()) == E;
   for (int e = 0; e < E; ++e) {
     ExpertCache::Slot s;
     if (prompt) s.routed = prompt[e] - std::exchange(l.prompt_seen[size_t(e)], prompt[e]);
-    if (!resident[size_t(e)]) continue;
-    s.name = {uint16_t(l.tables.layer), uint16_t(e)};
     s.tid = el.groups[size_t(e)].tid;
-    s.base = const_cast<uint8_t*>(bases[size_t(e)]);
+    if (!pub.resident(s.tid)) continue;
+    s.name = {uint16_t(l.tables.layer), uint16_t(e)};
+    s.base = pub.tbl.current_device_base_ptr(s.tid);
+    // A cache slot need not start full. The final prefill may already have restored it. Otherwise keep reading a
+    // pinned mirror until the router gives this space to an expert. Never defer an object's only copy.
+    const ObjectRecord& rec = pub.tbl.get(s.tid);
+    if (!pub.demand.empty() && pub.demand[size_t(s.tid)] && rec.is_pool_resident() && !rec.release_host_on_move &&
+        rec.is_host_gpu_accessible() && rec.host_range_valid(0, rec.logical_bytes) &&
+        !pub.rt.is_pool_contents_valid(s.tid, rec.logical_bytes)) {
+      s.vacant = true;
+      c.deferred_bytes += rec.logical_bytes;
+      *pub.demand[size_t(s.tid)] = FLYX_EXPERT_VACANT;
+    }
     if (const auto it = used.find(s.tid); it != used.end()) s.used = it->second;
     s.prior = prior ? el.prior_scores[size_t(e)] : 0.0;
     cache.slots.push_back(s);
@@ -265,12 +282,19 @@ bool upload_expert_cache(flyx_bmodel* m, PagedWeightsState& st) {
     head.layers = uint32_t(std::count_if(cache.layers.begin(), cache.layers.end(),
                                          [&](int li) { return c.layers[size_t(li)].live; }));
     head.tick = uint32_t(cache.slots.size());
+    head.vacant = int(std::count_if(cache.slots.begin(), cache.slots.end(), [](const auto& s) { return s.vacant; }));
     *im.head = cache.seen = head;
+    std::fill_n(im.slot_reused, cache.slots.size(), uint8_t(0));
     for (size_t s = 0; s < cache.slots.size(); ++s) {
       ExpertCache::Slot& slot = cache.slots[s];
+      im.slot_base[s] = slot.base;
+      if (slot.vacant) {
+        im.slot_expert[s] = {UINT16_MAX, 0};
+        im.slot_used[s] = 0;
+        continue;
+      }
       im.slot_expert[s] = slot.name;
       im.slot_used[s] = slot.used = uint32_t(s) + 1;
-      im.slot_base[s] = slot.base;
       const ExpertCacheLayer& l = c.layers[size_t(cache.layers[slot.name.layer])];
       reinterpret_cast<int32_t*>(c.host + l.image_at)[slot.name.expert] = int32_t(s);
     }
@@ -290,7 +314,7 @@ void retire_expert_cache(PagedWeightsState& st) noexcept {
     cache.slots.clear();
   }
   c.live_layers = 0;
-  c.live_slots = c.slot_bytes = 0;
+  c.live_slots = c.slot_bytes = c.deferred_bytes = 0;
   c.moves.clear();
 }
 
@@ -333,6 +357,12 @@ void take_host_places(ObjectTable& tbl, PagedWeightsState& st, const ExpertCache
   });
 }
 
+// A move whose outbound copy was never launched returns to its host place, a direct fill to a vacancy.
+void settle_moves(const ExpertCacheState& c, cudaStream_t st) {
+  for (const ExpertCache& cache : c.caches)
+    if (!cache.slots.empty()) expert_cache_settle(c.layers[size_t(cache.layers.front())].tables, st);
+}
+
 }  // namespace
 
 void sync_expert_cache(flyx_bmodel* m) {
@@ -344,8 +374,7 @@ void sync_expert_cache(flyx_bmodel* m) {
   rt.drain_evictions();  // (an eviction in flight names its object by id)
   (void)rt.lanes().d2h([&](cudaStream_t s) {
     CK(cudaStreamWaitEvent(s, c.turn, 0));  // (the last turn's end)
-    for (const ExpertCache& cache : c.caches)  // (what a round that failed on its way left in the room)
-      if (!cache.slots.empty()) expert_cache_settle(c.layers[size_t(cache.layers.front())].tables, s);
+    settle_moves(c, s);
     copy_on_stream(c.host, c.device, c.image_bytes, cudaMemcpyDeviceToHost, s);
     for (size_t li = 0; li < c.layers.size(); ++li)
       if (c.layers[li].live)
@@ -373,10 +402,22 @@ void sync_expert_cache(flyx_bmodel* m) {
       ExpertCache::Slot& slot = cache.slots[s];
       slot.used = ~(im.head->tick - im.slot_used[s]);  // (the later the larger, though the clock wraps round)
       const ExpertCacheName in = im.slot_expert[s], out = slot.name;
+      // A vacancy keeps the planner's nominal assignment, which may itself move to another vacant slot as the
+      // exchanges below close a permutation. Only the first completed fill makes these pool bytes readable.
+      if (in.vacant()) continue;
+      const bool filled = slot.vacant;
+      if (filled) {
+        rt.mark_runtime_populated(slot.tid, cache.bytes);
+        st.resident_populated[slot.tid] = cache.bytes;
+        slot.vacant = false;
+      }
       ExpertGroupEntry &came = entry(in), &left = entry(out);
       const int in_tid = came.tid;
-      if (in_tid == slot.tid) continue;
       const flyx_expert_move move{tbl.get(slot.tid).key, tbl.get(in_tid).key};
+      if (in_tid == slot.tid) {
+        if (filled) c.moves.push_back(move);
+        continue;
+      }
       tbl.exchange_names(slot.tid, in_tid);
       std::swap(came.tid, left.tid);
       slot.name = in;
@@ -398,7 +439,7 @@ void sync_expert_cache(flyx_bmodel* m) {
       el.baseline_bases = el.last_bases;
     }
   }
-  c.dirty = false;
+  c.dirty = c.needs_sync = false;
 }
 
 int take_expert_moves(flyx_bmodel* m, flyx_expert_move* out, uint32_t capacity, uint32_t* n) {
@@ -457,8 +498,13 @@ ExpertCacheBlocks expert_cache_blocks(const flyx_bmodel* m, bool live_only, int 
     const size_t launches = drafter ? size_t(std::max(mtp_steps, 0)) : 1;
     n.blocks += el.moe_blocks.size() * launches;
     // A reserved mask can outlive a decode policy. Only a published mask counts toward the captured graph.
-    for (int b : el.moe_blocks)
-      if (live_only ? std::get<MoeBlock>(m->blocks[size_t(b)]).paged_cache_handed : l.handed) n.split += launches;
+    for (int b : el.moe_blocks) {
+      const auto& moe = std::get<MoeBlock>(m->blocks[size_t(b)]);
+      if (!(live_only ? moe.paged_cache_handed : l.handed)) continue;
+      n.split += launches;
+      // With streamed dense weights the MoE waits for its own node. Its split adds no side branch yet.
+      if (moe.from_side && (!live_only || is_paged_block_dense_resident(m, b))) n.side += launches;
+    }
   }
   return n;
 }
@@ -467,6 +513,7 @@ ExpertCacheTurn::ExpertCacheTurn(flyx_bmodel* m, cudaStream_t st) {
   if (!m || !m->paged_weights || !m->paged_weights->expert_cache.live_layers) return;
   ExpertCacheState& c = m->paged_weights->expert_cache;
   lock_ = std::unique_lock<std::mutex>(c.mu);
+  if (c.needs_sync) throw std::runtime_error("expert cache: failed handoff requires a sync before reuse");
   // The last turn's end, on its own stream (a stream since gone, or none yet: nothing to wait for).
   if (c.last != st) CK(cudaStreamWaitEvent(st, c.turn, 0));
   c.last = st;
@@ -475,11 +522,26 @@ ExpertCacheTurn::ExpertCacheTurn(flyx_bmodel* m, cudaStream_t st) {
   st_ = st;
 }
 
+void ExpertCacheTurn::recover(const SideStream& in, const SideStream& out) {
+  if (!c_) return;
+  // Still under the turn's lock. Another sequence may take its turn before the exception reaches the caller.
+  c_->needs_sync = true;
+  for (const SideStream* side : {&in, &out}) {
+    if (!side->st) continue;
+    CK(cudaEventRecord(side->join, side->st));
+    CK(cudaStreamWaitEvent(st_, side->join, 0));
+  }
+  settle_moves(*c_, st_);
+  CK(cudaGetLastError());
+  c_->needs_sync = false;
+}
+
 ExpertCacheTurn::~ExpertCacheTurn() {
   if (!c_) return;
-  // This turn's end, for the next one.  (It fails only where the device did, which every later call reports; a
-  // destructor does not throw.)
-  if (cudaEventRecord(c_->turn, st_) != cudaSuccess) (void)cudaGetLastError();
+  if (cudaEventRecord(c_->turn, st_) != cudaSuccess) {
+    c_->needs_sync = true;
+    (void)cudaGetLastError();
+  }
 }
 
 void leave_expert_cache(flyx_bmodel* m, cudaStream_t st) noexcept {

@@ -9,8 +9,8 @@
 //
 // A lookup round's drafts continue the tokens before it, so the round ahead
 // must have been read when it is launched: while the text just written also
-// appears earlier, one round is in flight instead of two.  Only where a lookup
-// round pays (lookup_pays): what the width it would launch (lookup_pick) is
+// appears earlier, one round is in flight instead of two.  Apart from probes,
+// a lookup round must pay (lookup_due): what the width it would launch (lookup_pick) is
 // expected to give a millisecond (lookup_rate: at the width's measured cost)
 // against what the round the controller would launch in its place is expected
 // to give (the drafter's or plain decoding's tokens at its cost).
@@ -41,6 +41,8 @@
 // widest narrow width where it does not; one made with a round in flight is
 // put to the test by that round's shadow instead, which ends the probe as a
 // lookup round would.
+// A long verified copy can also buy a timing of an unseen or stale width (lookup_price_probe).
+// Otherwise an overestimated load price can rule it out forever, even if every draft is accepted.
 // Where the drafter's rounds give more (Qwen4-35B-A3B's MTP on a 16 GB card,
 // its experts partly in host memory: a 16-row lookup round reads more cold
 // experts than an MTP round of 2 to 4 rows), the repeat neither waits for the
@@ -81,6 +83,7 @@ struct RoundChoice {
   int width = 0;          // drafts the round verifies (max width when adaptive)
   int drafter = -1;       // the drafter that drafts them (-1: none, or looked up)
   bool adaptive = false;  // run the drafter's intra-round adaptive stopping plan
+  int retry_width = 0;    // checkpoint offered a lower price on this launch only
 
   // An adaptive round's work is the fixed plan's of the drafts it verified where it drafted those only: a step
   // drafter's (FLYX_STOP_STEP).  A block drafter's pays for its whole block whatever it verifies (none of it
@@ -161,9 +164,9 @@ class RoundChooser {
   const flyx_stop_policy* stop_policy(int drafter) const;
   // The same, its checkpoints' costs and plain decoding's first taken at a context of `context` tokens (the engine's
   // learned costs, RoundCosts, where it has them): the policy an adaptive round launched there runs by.
-  const flyx_stop_policy* stop_policy_at(int drafter, int context);
-  // Forget per-bucket adaptive timing observations on every stopper (called after a mid-decode layout rebalance).
-  void clear_stopper_costs();
+  const flyx_stop_policy* stop_policy_at(RoundChoice& round, int context);
+  // Forget this session's lookup and adaptive timings after a mid-decode layout rebalance.
+  void layout_changed();
   // Rounds that may be in flight together: FLYX_MAX_IN_FLIGHT (two), so
   // the device runs round k + 1 while the host handles round k; one while the
   // next round's drafts are to be looked up from where the round ahead ends.
@@ -222,6 +225,7 @@ class RoundChooser {
     spec_.clear_in_flight();
     clear_run_in_flight();
     shadow_at_ = 0;
+    confirmed_copy_ = 0;
   }
   // The sequence is gone (after an error).
   void forget() {
@@ -229,6 +233,7 @@ class RoundChooser {
     spec_.clear_in_flight();
     clear_run_in_flight();
     shadow_at_ = 0;
+    confirmed_copy_ = 0;
   }
   // The session's rounds go out with other sessions' (the scheduler's rounds of several sessions) or alone again:
   // the session's rounds are priced at the engine's costs, without what its own clock measured alone (Priced).
@@ -344,6 +349,10 @@ class RoundChooser {
   std::vector<int32_t> shadow_;
   size_t shadow_at_ = 0;  // the sequence's length it was made at (0: none)
   int shadow_copied_ = 0;
+  int confirmed_copy_ = 0;  // consecutive drafts verified in this reply, including by the shadow
+  int checked_width_ = 0;   // widest lookup tried on a verified copy in this reply, even if untimed
+  size_t copy_index_ = 0;
+  double copy_ms_ = 0;  // last fully accepted lookup, for the next choice on this copy only
   bool wide_ready() const { return wide_ok_ && full_runs_ >= wide_need_; }
   double lookup_cost(size_t k) const;
   // The tokens a lookup round of width k of the current proposal is expected to give, each draft accepted with the
@@ -355,12 +364,11 @@ class RoundChooser {
   // FLYX_MAX_ROWS - 1 drafts; plans.h given_widths) expected to give the most tokens a millisecond, or a wide one
   // expected to give more once wide rounds are ready (wide_ready).
   int lookup_pick(int max_lookup) const;
-  // Whether lookup width k is expected to give more tokens a millisecond at `context` than the round the controller
-  // would launch in its place (its drafter's or plain decoding's: their expected tokens at their cost).
-  bool lookup_pays(size_t k, int context) const;
-  // The lookup width to launch at `context` where the proposal fills widths up to max_lookup: lookup_pick's where it
+  // One width to time on a confirmed copy, or -1 to keep the best round at current prices.
+  int lookup_price_probe(int look, int max_lookup, double rate, double drafted) const;
+  // The lookup width to launch at context_ where the proposal fills widths up to max_lookup: lookup_pick's where it
   // pays, else the widest narrow one where the reply's probe is due (*probe), else none (-1).
-  int lookup_due(int max_lookup, int context, bool* probe) const;
+  int lookup_due(int max_lookup, bool* probe) const;
   // The probe: the engine had put no lookup draft to the test when the reply began, nor has the reply since.
   bool probe_due_ = false;
   // A drafter round that kept almost all of the chain its drafter was trained to draft (run_width: at least that many
@@ -451,7 +459,7 @@ class RoundChooser {
   std::vector<int32_t> proposal_;
   std::vector<size_t> cycle_;    // cycle()
   size_t cycled_ = 0;
-  int context_ = 0;              // the context the last candidates() were for (commit()'s)
+  int context_ = 0;              // the context at which the next round is priced
   std::FILE* trace_ = nullptr;
 };
 

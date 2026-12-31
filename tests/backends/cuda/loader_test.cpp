@@ -4922,6 +4922,7 @@ void layer_major_carried_enclosing_rows() {
   m.hidden = H;
   m.prefill_align = 32;
   m.need.hc_streams = C;
+  m.need.side = true;
   m.need.ple_heads = 16;
   m.need.feats = 512;
   m.need.per_layer = 256;
@@ -4941,6 +4942,7 @@ void layer_major_carried_enclosing_rows() {
         align256(size_t(rows) * size_t(m.need.ple_heads) * sizeof(int)) +
         align256(size_t(rows) * size_t(C) * size_t(H) * sizeof(float)) +
         align256(size_t(rows) * size_t(C) * sizeof(float)) +
+        align256(size_t(sub_rows) * size_t(H) * sizeof(float)) +
         align256(size_t(rows) * size_t(m.need.feats) * sizeof(float)) +
         align256(size_t(rows) * size_t(m.need.per_layer) * sizeof(float)) +
         align256(size_t(lm.slots) * sizeof(DevParams));
@@ -4961,9 +4963,12 @@ void layer_major_carried_enclosing_rows() {
     base.hc_wide = reinterpret_cast<float*>(uintptr_t(0x600000));
     base.hc_inject = reinterpret_cast<float*>(uintptr_t(0x700000));
     base.loop_msg = reinterpret_cast<float*>(uintptr_t(0x800000));
+    base.side = reinterpret_cast<float*>(uintptr_t(0x900000));
     for (int j = 0; j < subs; ++j) {
       const RowBufs v = layer_major_slot(&m, lm, base, j, first[size_t(j)]);
       const ptrdiff_t off = ptrdiff_t(first[size_t(j)]);
+      require(v.side == base.side && first[size_t(j) + 1] - first[size_t(j)] <= sub_rows,
+              "each sub-pass reuses the same sub_rows of HC side storage");
       require(v.tokens - base.tokens == off && v.x - base.x == off * H &&
                   v.feats - base.feats == off * m.need.feats && v.pli - base.pli == off * m.need.per_layer &&
                   v.ple_ids - base.ple_ids == off * m.need.ple_heads &&
@@ -4971,6 +4976,36 @@ void layer_major_carried_enclosing_rows() {
                   v.loop_msg - base.loop_msg == off * 4 * H,
               "layer_major_slot indexes every carried field by first_row");
     }
+  }
+
+  // The descriptor pairs the READ and MoE, but a second visit without a READ would see the last
+  // sub-pass's side rows. Reject it during step planning, before any device work.
+  {
+    HcBlock read;
+    read.phase = FLYX_HC_READ;
+    read.has_side = true;
+    MoeBlock moe;
+    moe.from_side = true;
+    m.blocks = {read, moe};
+    flyx_plan p{};
+    p.m = &m;
+    p.phase = FLYX_PHASE_PREFILL;
+    p.max_rows = 2 * sub_rows;
+    p.nodes = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}};
+    p.block = {&m.blocks[0], &m.blocks[1], &m.blocks[1]};
+    m.layer_major = prefill_layout(&m, p.max_rows, sub_rows, LayerMajor{});
+    std::vector<DevParams> params(size_t(m.layer_major.slots));
+    m.layer_major.params = params.data();
+    flyx_seq s;
+    s.dry = true;
+    s.m = &m;
+    bool refused = false;
+    try {
+      forward(Pass{&p, &s, p.max_rows, false, false});
+    } catch (const std::logic_error& e) {
+      refused = std::string_view(e.what()).find("node 2 requires an HC side READ") != std::string_view::npos;
+    }
+    require(refused, "layer-major MoE cannot reuse a previous step's HC side rows");
   }
 
   // GdnBufs::o_v() BF16 T/A sizing matches gdn_chunk.cu and op_sizing::gdn_prefill_floats.
@@ -4987,16 +5022,17 @@ void layer_major_carried_enclosing_rows() {
                 pre.floats() == interfaces::op_sizing::gdn_prefill_floats(rows, gd.nk, gd.nv, gd.dk, gd.dv),
             "GdnBufs::o_v() matches BF16 T/A chunk scratch and op_sizing::gdn_prefill_floats");
   }
-  // A gated delta product's prefill (3 updates a token): gdn_chunk's pseudo-rows, a set at one update of 3 rows a
-  // token (GdnBufs::pseudo), and those rows' outputs (RowBufs::gdp_out) are core's term.
+  // A gated delta product's prefill (3 updates per token) uses the pseudo set in slot a and gdn_o in slot b.
   GdnDims gd3{24, 24, 128, 64, 4};
   gd3.updates = 3;
   for (const int rows : {1, 64, 8192, 16384}) {
     const GdnBufs ps = GdnBufs::pseudo(std::max(rows, gdn_chunk_rows()), gd3);
-    require(ps.d.updates == 1 && ps.rows_cap == 3 * std::max(rows, gdn_chunk_rows()) &&
-                ps.floats() + size_t(ps.rows_cap) * size_t(gd3.nv) * size_t(gd3.dv) ==
+    const int rg = std::max(rows, gdn_chunk_rows());
+    const auto packed = interfaces::op_sizing::gdp_packed_layout(rg, gd3.nk, gd3.nv, gd3.dk, gd3.dv, gd3.updates);
+    require(ps.d.updates == 1 && ps.rows_cap == 3 * rg && ps.o_v() == packed.v && packed.floats < ps.floats() &&
+                packed.floats ==
                     interfaces::op_sizing::gdn_prefill_floats(rows, gd3.nk, gd3.nv, gd3.dk, gd3.dv, 3),
-            "a gated delta product's GdnBufs::pseudo and its outputs match op_sizing::gdn_prefill_floats at 3 updates");
+            "the quote matches the packed scan at three updates");
   }
 }
 
@@ -5209,6 +5245,26 @@ void prefill_floor_staging() {
     return bytes;
   };
   const int non_layer[] = {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_HEAD, FLYX_RES_STEP_DRAFTER_CONTEXT};
+
+  // A multi-update layer outside the chunked scan takes float32 token rows even with fusion enabled.
+  // The smaller ordinary GDN layer uses the same slot independently.
+  {
+    BackendOptions opt;
+    opt.fusion = true;
+    flyx_bmodel m(opt);
+    m.hidden = 256;
+    m.need.gdp = true;
+    m.need.gdn_o = 256;
+    GdnDims gd{4, 4, 64, 64, 4};
+    gd.updates = 3;
+    m.states.gdn = {GdnDims{1, 1, 128, 64, 4}, gd};
+    for (int rows : {17, 256, 1024}) {
+      const auto token = GdnBufs::prefill(std::max(rows, gdn_chunk_rows()), gd);
+      const uint64_t layer = floor_of(m, rows, FLYX_RES_STEP_LAYER);
+      require(layer >= token.floats() * sizeof(float) && layer == prefill_max_workspace_bytes(&m, rows, 0),
+              "a non-chunked delta product's layer floor includes its float32 token set");
+    }
+  }
 
   // Decode-once: the IQ3_XXS MLP layer of decode_once_quote_dry_sizing (5070 Ti crossovers: gate|up 385, down 513).
   // Its 8-bit inputs are the file's (FLYX_ACT_Q8), so the generic sizing has q8 and load_q8 stays off; the staging
@@ -7810,23 +7866,15 @@ void probe_worker_exception_handling() {
   o.expert_threads = 3;
   o.expert_cpu_kernels = true;
 
-  struct HookState {
-    int target_stage = -1;
-    int target_worker = 0;
-    std::atomic<bool> seen_worker0{false};
-    std::atomic<int> thrown{0};
-  };
+  // Fail on the first timed pass only if it runs on a worker that did the warmup. A fresh
+  // thread per pass would start with an empty packing buffer and never reach this fault.
+  std::atomic<bool> thrown{false};
   auto hook_fn = [](int stage, int worker, void* ctx) {
-    auto* st = static_cast<HookState*>(ctx);
-    if (stage != st->target_stage) return;
-    if (worker == 0) st->seen_worker0.store(true, std::memory_order_release);
-    if (worker == st->target_worker) {
-      if (st->target_worker > 0) {
-        for (int i = 0; i < 2000 && !st->seen_worker0.load(std::memory_order_acquire); ++i) std::this_thread::yield();
-      }
-      st->thrown.fetch_add(1, std::memory_order_relaxed);
-      throw std::bad_alloc();
-    }
+    if (stage != 0 || worker != 1) return;
+    thread_local int passes = 0;
+    if (++passes != 2) return;
+    static_cast<std::atomic<bool>*>(ctx)->store(true);
+    throw std::bad_alloc();
   };
   auto dir_empty = [&]() {
     std::error_code e;
@@ -7835,13 +7883,10 @@ void probe_worker_exception_handling() {
 
   // Stage 0: best_pass worker 1 throws std::bad_alloc.
   {
-    HookState st;
-    st.target_stage = 0;
-    st.target_worker = 1;
-    expert_path_probe_worker_hook_for_test(hook_fn, &st);
+    expert_path_probe_worker_hook_for_test(hook_fn, &thrown);
     const char* src = nullptr;
     const PathRates r = expert_path_rates(o, &src);
-    require(st.thrown.load() >= 1, "stage 0 fault hook fired in best_pass worker");
+    require(thrown.load(), "the timed pass reuses the warmup worker and propagates its failure");
     require(src && std::string(src) == "measured", "stage 0 failure reports measured (not kept/cached)");
     require(r.cpu_ggml == 0.0, "stage 0 worker exception zeros cpu_ggml");
     require(dir_empty(), "stage 0 incomplete probe is not persisted to disk");

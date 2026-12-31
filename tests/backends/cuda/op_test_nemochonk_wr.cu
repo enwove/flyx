@@ -227,26 +227,31 @@ void hc_read_write_case(int D, int rows, int S) {
     for (const bool write : {false, true}) {
       copy_on_device(wide, zeroed, n_wide);
       if (write) hc_write(wide, dx, D, dww, drt, rows, S, D, 0);
-      hc_read(wide, rows, S, D, HcRead{dwr, dnw, off, e, y2, D}, nullptr, TL);
+      const HcRead side2_read{dws, dsnw, 0.f, e, side2, D};
+      hc_read(wide, rows, S, D, HcRead{dwr, dnw, off, e, y2, D}, &side2_read, TL);
       const auto rows_f32 = bytes_of(y2, n_x);
+      const auto side_f32 = bytes_of(side2, n_x);
+      const auto wide_f32 = bytes_of(wide, n_wide);
       poison_i8();
       same = same && i8_row_quant_f32(y2, rows, D, sc.q8, sc.row_scale, 0);
       const auto want = i8_bytes();
       for (const bool with_out : {true, false})
         for (const bool with_side : {false, true}) {
-          if (write && with_side) continue;
           const HcRead h = row_read(with_out ? y : nullptr);
           const HcRead* s = with_side ? &side_read : nullptr;
-          same = same && hc_read_i8_row_takes(wide2, write ? dx : nullptr, D, D, h, s, TL);
+          // As in a layer-major pass, the main output may overwrite the WRITE's input.
+          if (write) copy_on_device(y, dx, n_x);
+          else poison(y, n_x);
+          poison(side, n_x);
+          same = same && hc_read_i8_row_takes(wide2, write ? y : nullptr, D, D, h, s, TL);
           copy_on_device(wide2, zeroed, n_wide);
           poison_i8();
-          if (write) hc_write_read(wide2, dx, D, dww, drt, rows, S, D, h, s, TL);
+          if (write) hc_write_read(wide2, y, D, dww, drt, rows, S, D, h, s, TL);
           else hc_read(wide2, rows, S, D, h, s, TL);
-          same = same && i8_bytes() == want && (!with_out || bytes_of(y, n_x) == rows_f32);
+          same = same && i8_bytes() == want && (!with_out || bytes_of(y, n_x) == rows_f32) &&
+                 (!with_side || bytes_of(side, n_x) == side_f32) && bytes_of(wide2, n_wide) == wide_f32;
         }
     }
-    const HcRead h = row_read(nullptr);
-    same = same && !hc_read_i8_row_takes(wide2, dx, D, D, h, &side_read, TL);  // a side read after a write
     check_that(same, at("in per-row INT8: i8_row_quant_f32's codes and scales", D, rows, S));
     CK(cudaFree(zeroed));
   }

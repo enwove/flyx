@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <vector>
 
+#include "core/plan/pass_timing.h"
 #include "core/plan/residency_candidate.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/row_holds.h"
@@ -18,6 +19,7 @@ struct AllocationProblem {
   const UseTimeline& uses;
   const std::vector<RowHold>& rows;  // most valuable first
   const EvaluatedPlan& floor;        // the plan that holds and keeps none of them
+  const PassTiming& timing;           // the floor walk priced alone
   uint64_t weight_limit;             // the device budget less the largest step workspace (UINT64_MAX: no budget)
   int passes;                        // of the work: what a pull costs is paid in each
 };

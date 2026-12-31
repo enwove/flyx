@@ -580,7 +580,7 @@ int shared_binds(Fixture& f, KvSpans kv, int64_t n, const PrefillPassLimits& lim
   while (sched.next(&p))
     if (p.rows == prep.passes->first().rows) width_end = p.end();
   CHECK(width_end < n);  // the last pass is narrower
-  const KvRange shared{0, uint64_t(width_end) * 1024ull};
+  const KvRange shared{0, uint64_t(n) * 1024ull};
   CHECK(f.mock.prefill_kv.back().holds(shared));  // what every pass of that width reads, from the first pass on
 
   sched.begin(*prep.passes);
@@ -657,7 +657,7 @@ struct BindsAfterDecode {
   int passes = 0;
   int bound = 0;
   KvRange first;
-  int64_t width_end = 0;  // the end of the last pass of the split's width
+  int64_t prompt_end = 0;
   bool own_manifests = true;
   std::vector<std::string> refusals;  // why a shared bind was refused, by the passes that tried one
   std::vector<std::string> plans;  // every prefill publish's plan and budget
@@ -737,8 +737,7 @@ BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = tru
   CHECK(sched.next(&p));
   out.own_manifests = out.first.begin == pass_reads(p, KvSpans::global).begin &&
                       out.first.end == pass_reads(p, KvSpans::global).end;
-  for (PrefillPassSchedule all = sched; all.next(&p);)
-    if (p.rows == prep.passes->width()) out.width_end = p.end();
+  out.prompt_end = n;
   // As the generation does: the next pass's compile starts before this one runs and is joined as the pass ends, before
   // the next prepare; with Ahead::thrown the pass ends by a throw while that compile is not yet joined.
   const auto compile_next = [&] {
@@ -784,13 +783,13 @@ BindsAfterDecode binds_after_decode(uint64_t device_mib, bool decode_first = tru
   return out;
 }
 
-// The first pass holds the K/V of every pass of the split's width, with a decode's pool before it or none, on a tight
+// The first pass holds the K/V through the last pass, with a decode's pool before it or none, on a tight
 // card (that pool gives way once) as on a roomy one; only the last, narrower pass binds again.
 void test_shared_bind_on_a_tight_card() {
   for (const BindsAfterDecode& shared :
        {binds_after_decode(40), binds_after_decode(40, /*decode_first=*/false), binds_after_decode(64)}) {
     CHECK(shared.passes >= 4 && !shared.own_manifests && shared.bound == 1);
-    CHECK(shared.first.begin == 0 && shared.first.end == uint64_t(shared.width_end) * 1024ull);
+    CHECK(shared.first.begin == 0 && shared.first.end == uint64_t(shared.prompt_end) * 1024ull);
     CHECK(shared.refusals.empty());
   }
 }

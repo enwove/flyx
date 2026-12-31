@@ -24,16 +24,15 @@
 //
 // A prompt's passes of one width share binds, as a decode bucket's rounds do: such a pass of a prompt longer than it
 // ([AllocateRequest::prompt_begin, prompt_end), which the execution loop sets on the passes of its split's width) is
-// first bound on the manifest of the prompt's last pass of its rows on its grid (its position plus a multiple of its
-// rows), whose K/V spans hold every position the passes before it read (ManifestRequest::prompt_begin: a sliding
-// window's earlier rows too).  That bind is refused, and the pass binds its own manifest, where a K/V or state object
+// first bound on a manifest of its width ending at the prompt's end. Its K/V spans hold every position the passes
+// read, through a narrower final pass (ManifestRequest::prompt_begin includes a sliding window's earlier rows too).
+// That bind is refused, and the pass binds its own manifest, where a K/V or state object
 // a plan places (not what the session holds in its own memory) stays off the device, or where it is over the live
 // budgets; sizes alone decide, and the prompt's later passes of that width do not try it again (the last refusal stands
 // until the session's next prompt).  The pass that tried says why (PreparedExecution::shared_bind_refusal).  Otherwise
 // the prompt's passes of that width hit the fast path: the first maps the K/V of them all, and the others compile,
-// publish and map nothing.  The plan's residents are the same in every pass and its quote holds the last pass's K/V, so
-// the shared bind keeps every resident; where the pool the decode left fills the card, it gives way once, to the size
-// the prompt's last pass of that width needs.
+// publish and map nothing. A narrower pass binds its own steps and workspace. Where the live budget holds it,
+// placing its resident weights above the same arena capacity keeps their addresses across the change of width.
 //
 // A prefill pass's compile can run while the pass before it is on the device (compile_ahead): on a thread of its own,
 // from the request and this allocator as they stand, calling no backend.  The pass's prepare takes what was compiled
@@ -342,9 +341,11 @@ class PlanAllocator {
     uint64_t vmm_unmap_bits = 0;
     uint64_t vmm_access_bits = 0;
     uint64_t carried_prefill_bytes = 0;
+    uint64_t prefill_arena_floor = 0;
     uint64_t stage_ring_floor_bytes = 0;
     uint64_t inputs_version = 0;
     uint64_t decode_pool_hash = 0;
+    bool promote_to_decode = false;
     bool operator==(const CompileKey&) const = default;
   };
   struct CompileKeyHash {
@@ -384,7 +385,7 @@ class PlanAllocator {
 
   CompileKey make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
                       const interfaces::ManifestRequest& mr, uint64_t carried_prefill_bytes = 0) const;
-  // prepare() on one manifest: the pass's own, or (shared) the one of the prompt's last pass of its rows on its grid.
+  // prepare() on one manifest: the pass's own, or (shared) one of its width ending at the prompt's end.
   // `prefetched`: a prefill pass's live budgets, queried once by prepare().
   PreparedExecution prepare_on(const AllocateRequest& req, const std::optional<plan::PrefillBudgets>* prefetched,
                                bool shared);

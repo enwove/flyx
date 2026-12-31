@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <stdexcept>
 
+#include "core/interfaces/gdn_sizing.h"
 #include "flyx/backend_abi.h"
 #include "flyx/kv_storage.h"
 #include "flyx/kv_storage.h"
@@ -231,8 +232,6 @@ inline int64_t kv_ring_slot_of(int64_t pos, int64_t ring_slots, int64_t sink = 0
 
 // Split-K partial sums for >16-row Q8 prefill GEMMs: 6 Mi floats = 24 MiB.
 constexpr uint64_t kQ8PrefillPartsFloats = uint64_t(6) << 20;
-// Chunked GDN prefill tile size.
-constexpr int kGdnChunkSize = 32;
 // MoE staging & task invariants shared with backends/cuda/runtime/prefill_workspace_layout.h.
 constexpr int kMoeA4Terms = 2;
 constexpr uint64_t kMoeTaskBytes = 3 * sizeof(int32_t);  // struct MoeTask { int expert, p0, nb; }
@@ -379,27 +378,6 @@ inline uint64_t flash_state_bytes(int rows, int n_heads, int head_dim) {
 
 inline uint64_t split_state_floats(int head_dim) { return head_dim > 0 ? 4ull * uint64_t(head_dim + 40) : 0; }
 
-namespace detail {
-// A GDN prefill set of rg rows at one update a row (CUDA's GdnBufs::prefill): the chunked prefill's scratch (T and A
-// stored as bf16 plus fp32 gam and beta), then a row's value, q, key, beta and g.
-inline uint64_t gdn_set_floats(uint64_t rg, int nk, int nv, int dk, int dv) {
-  const uint64_t max_chunks = (rg + 2ull * kGdnChunkSize - 2ull) / uint64_t(kGdnChunkSize);
-  const uint64_t o_v = max_chunks * uint64_t(nv) * (uint64_t(kGdnChunkSize) * kGdnChunkSize + 2ull * kGdnChunkSize);
-  const uint64_t kd = uint64_t(nk) * uint64_t(dk);
-  return o_v + rg * (uint64_t(nv) * uint64_t(dv) + 2ull * kd + 2ull * uint64_t(nv));
-}
-}  // namespace detail
-
-// A prefill pass's GDN scratch floats, rows rounded up to 2 kGdnChunkSize: the set at one update a token; at u =
-// updates > 1 (a gated delta product) a token's u steps as u rows of the set at one update (gdn_chunk's pseudo-rows,
-// CUDA's GdnBufs::pseudo), then those rows' outputs [u rows][nv dv] (RowBufs::gdp_out).
-inline uint64_t gdn_prefill_floats(int rows, int nk, int nv, int dk, int dv, int updates = 1) {
-  if (rows <= 0 || nk <= 0 || nv <= 0 || dk <= 0 || dv <= 0) return 0;
-  const uint64_t u = uint64_t(std::max(updates, 1));
-  const uint64_t rg = uint64_t(std::max(rows, 2 * kGdnChunkSize));
-  return detail::gdn_set_floats(u * rg, nk, nv, dk, dv) + (u > 1 ? u * rg * uint64_t(nv) * uint64_t(dv) : 0ull);
-}
-
 // Decode-once weight staging's sub-block for the types whose staging the models' manifests quote, 0 for any other
 // type: the backend's prefill_workspace_minimum floor sizes the staging of the other types it decodes once.
 inline int decode_once_sub(int dtype) {
@@ -527,6 +505,19 @@ inline uint64_t moe_pair_floats(int rows, int top_k, const MoePairWidths& w, boo
   return uint64_t(top_k) * std::max(r * uint64_t(w.out), up);
 }
 
+// Where every up projection stages the down input, wide slices write one byte a value and one scale per 32
+// values. Reserve the larger of Q8's float scales and MXFP8's byte scales with the down pass's 20-byte read
+// margin. A final slice of up to FLYX_MAX_ROWS can still write float32 activations into the same buffer.
+inline uint64_t moe_activation_bytes(int rows, int top_k, int inter, const MoePairWidths& w, bool prefill) {
+  if (rows <= 0 || top_k <= 0 || inter <= 0) return 0;
+  const uint64_t row = uint64_t(top_k) * uint64_t(inter);
+  const uint64_t values = uint64_t(rows) * row;
+  if (!prefill || w.pass_up || rows <= FLYX_MAX_ROWS) return values * sizeof(float);
+  const uint64_t groups = (values + 31) / 32;
+  const uint64_t staged = values + std::max(groups * sizeof(float), groups + 20);
+  return std::max(staged, FLYX_MAX_ROWS * row * sizeof(float));
+}
+
 // ---- Manifest workspace contracts (generic, head, & drafter context) ----------------------------
 
 // Model-level dimensions that size the shared generic/head/drafter-context workspaces.
@@ -611,10 +602,10 @@ struct GenericWorkspaceParts {
 
 inline uint64_t generic_moe_exec_bytes(int rows, const GenericWorkspaceDims& d, bool prefill) {
   if (rows <= 0 || d.moe_experts <= 0) return 0;
-  const uint64_t pairs = uint64_t(rows) * uint64_t(d.moe_topk), inter = uint64_t(d.moe_inter);
   const auto a = [](uint64_t bytes) { return align_up(bytes, kBufferAlignBytes); };
   return a(moe_pair_floats(rows, d.moe_topk, d.moe_pair, prefill) * sizeof(float)) +
-         a(pairs * inter * sizeof(float)) + moe_pairs_and_tasks_bytes(rows, d.moe_topk, d.moe_experts) +
+         a(moe_activation_bytes(rows, d.moe_topk, d.moe_inter, d.moe_pair, prefill)) +
+         moe_pairs_and_tasks_bytes(rows, d.moe_topk, d.moe_experts) +
          a(moe_stage_bytes(rows, d.hidden, d.moe_topk, d.moe_inter, d.moe_stage));
 }
 

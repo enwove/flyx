@@ -787,6 +787,8 @@ void check_first_unbounded(const char* model, EngineOptions eo, flyx_backend_api
 // 4,096 positions on the GPU), no session made: freed after the idle time, as sessions are (it is in no slot, and the
 // idle unload looked at the slots only: it was never freed).  A keep-alive reload holds it again.
 void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock) {
+  // This backend always has device figures while loaded. A snapshot must not straddle an unload or reload.
+  mock.device_stats = [](flyx_device_stats*) { return 0; };
   flyx_test_delegate(&mock);
   eo.max_ctx = 4096;
   eo.kv_gpu = 1024;
@@ -797,25 +799,32 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
   Scheduler sched(model, eo, so);
   std::string err;
   if (!sched.ok(&err)) return check(false, err);
+  bool consistent = true;
   auto state = [&] {
     TelemetrySnapshot t;
     flyx_device_stats device{};
     bool device_ok = false;
     sched.telemetry(&t, &device, &device_ok);
+    if (device_ok != t.loaded) consistent = false;
     return t;
   };
   constexpr uint64_t kModel = kWeights + kWorkspace;
-  const uint64_t loaded = sched.engine()->ledger().used();
-  const bool sessionless = state().sessions.empty();
+  const auto initial = state();
+  const uint64_t loaded = initial.ledger_used;
   // The idle unload's tick is the scheduler's second; the keep-alive unload comes 2.5 s after it.
   const double t0 = os::now_ms();
-  uint64_t idle = loaded;
-  while (os::now_ms() - t0 < 3000 && (idle = sched.engine()->ledger().used()) > kModel)
+  auto idle = initial;
+  while (os::now_ms() - t0 < 3000 && idle.ledger_used > kModel) {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  check(sessionless && loaded > kModel && idle == kModel && sched.is_loaded(),
+    idle = state();
+  }
+  check(initial.sessions.empty() && loaded > kModel && idle.ledger_used == kModel && sched.is_loaded(),
         "--idle-unload frees the GPU memory held at load, no session made (" + std::to_string(loaded - kModel) +
-            " bytes held, " + std::to_string(idle - kModel) + " left)");
-  while (sched.is_loaded() && os::now_ms() - t0 < 8000) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            " bytes held, " + std::to_string(idle.ledger_used - kModel) + " left)");
+  while (sched.is_loaded() && os::now_ms() - t0 < 8000) {
+    state();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
   const bool unloaded = !sched.is_loaded();
   // The model described still (the dashboard names it), but nothing of it for a switch to give back: its memory is
   // free again, which the next load's room reads.  Before, its budget and host memory were counted a second time.
@@ -829,22 +838,26 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
   too_long.text = words("overflow", 5000);
   too_long.gen.max_new_tokens = 1;
   auto r = send(sched, too_long);
+  const double deadline = os::now_ms() + so.keep_alive_ms;
+  while (r->job && !r->job->finished() && os::now_ms() < deadline && !state().loaded) std::this_thread::yield();
   r->wait();
-  check(unloaded && !r->done && sched.is_loaded() && sched.engine()->ledger().used() == loaded &&
-            state().sessions.empty(),
+  const auto reloaded = state();
+  check(unloaded && !r->done && sched.is_loaded() && reloaded.loaded && reloaded.ledger_used == loaded &&
+            reloaded.sessions.empty(),
         "a keep-alive reload holds that memory again: " + r->error);
+  check(consistent, "the model and device agree in every snapshot through a keep-alive unload and reload");
   // A session made with host K/V (no max_tokens: the context's, 3,072 of its positions in host memory): what a switch
   // gives back grows by its host lease.  Before, the figure was the load's, taken before any session was made.
-  const uint64_t at_load = state().host_held;
   auto whole = send(sched, raw(sched, "host K/V", "Tell me about two birds", 4000));
   whole->wait_started();
   whole->job->cancel();
   whole->wait();
-  const uint64_t now = sched.engine()->host_weight_bytes() + sched.engine()->host_in_use();
   TelemetrySnapshot held = state();
-  for (const double t1 = os::now_ms(); held.host_held != now && os::now_ms() - t1 < 2000; held = state())
+  for (const double t1 = os::now_ms(); held.sessions.empty() && os::now_ms() - t1 < 2000; held = state())
     std::this_thread::sleep_for(std::chrono::milliseconds(20));  // published as the request ends
-  check(whole->done && sched.engine()->host_in_use() > 0 && held.host_held == now && now > at_load &&
+  // The idle snapshot excludes the load's initial reservation, so only the new session adds to it.
+  const uint64_t now = idle.host_held + (held.sessions.size() == 1 ? held.sessions.front().host_bytes : 0);
+  check(whole->done && held.sessions.size() == 1 && held.host_held == now && now > reloaded.host_held &&
             switch_release(held) && switch_release(held)->host_held == now,
         "a session's host lease made after the load: a switch gives it back too (" + std::to_string(held.host_held) +
             " of " + std::to_string(now) + " bytes counted)");

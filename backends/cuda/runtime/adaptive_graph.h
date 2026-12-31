@@ -23,6 +23,9 @@ struct RoundPass {
   // in its place (seq_stops_on_device), so only a round launched as the answer changed (a capture the driver refused)
   // runs so.
   bool device_stops = false;
+
+  // Set the head flags before shape_round builds the graph key, for every branch of this capture.
+  void set_head(const flyx_gen_params* g);
 };
 
 // An adaptive round plan's conditional graph: the round drafts, the device decides where it stops (stop_decide.cu),
