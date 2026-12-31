@@ -103,10 +103,6 @@ bool MlpRun::in_one_gemm() {
 
 bool MlpRun::pass_in_one_gemm() {
   if (!norm || w.lora) return false;
-  const auto stage = [&](const Launch& on) {
-    if (x16) rmsnorm_split(x16_of(rv), H, norm->w, norm->offset, norm->eps, R, H, on, w.gu.q8_inputs());
-    else rmsnorm_split(rv.b.x, H, norm->w, norm->offset, norm->eps, R, H, on, w.gu.q8_inputs());
-  };
   // On block weights whose GEMM the tiles take: the norm's 8-bit rows in proj, since that GEMM writes the activated
   // ones where it would read its own.
   if (input == MlpRows::f32 && !x16 &&
@@ -114,7 +110,7 @@ bool MlpRun::pass_in_one_gemm() {
     const Scratch normed = pass_rows_at(*L.scratch, rv.b.proj, R, H);
     Launch in = L;
     in.scratch = &normed;
-    stage(in);
+    rmsnorm_split(rv.b.x, H, norm->w, norm->offset, norm->eps, R, H, in, true);
     mlp_pass_glu(w.gu, H, I, R, w.act, in, L);
     down(true, L);
     return true;
@@ -122,12 +118,8 @@ bool MlpRun::pass_in_one_gemm() {
   // On bf16 and NVFP4 weights: the activated rows in bf16
   if (!glu_bf16()) return false;
   Launch gu = L;
-  if (input == MlpRows::f32) {
-    // gate|up's GEMM alone reads the norm's rows: in NVFP4, as it reads them, where it takes them so
-    if (!norm_a4(w.gu, H, R, L)) stage(L);
-    else if (x16) gu = norm_a4_rows(x16_of(rv), H, *norm, R, H, L);
-    else gu = norm_a4_rows(rv.b.x, H, *norm, R, H, L);
-  }
+  if (input == MlpRows::f32)
+    gu = x16 ? norm_for(x16_of(rv), *norm, w.gu, H, R, L) : norm_for(rv.b.x, *norm, w.gu, H, R, L);
   gu.glu_act = w.act;
   gemm_glu_presplit(w.gu, I, H, R, gu);
   if (!x16) {

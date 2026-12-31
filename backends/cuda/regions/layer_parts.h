@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <type_traits>
 
 #include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/regions/layers.h"
@@ -31,6 +32,17 @@ Launch norm_a4_rows(const TIn* x, int ldx, const Norm& n, int R, int H, const La
   Launch a4 = L;
   a4.a4_k = H;
   return a4;
+}
+// The norm n of R rows of x (float32, or a prompt pass's bf16 residual) in the scratch as w's GEMM reads them, which
+// alone does: in NVFP4 where it takes them so (norm_a4), else rmsnorm_split's.  The launch that GEMM takes.
+template <class TIn>
+Launch norm_for(const TIn* x, const Norm& n, const Lin& w, int H, int R, const Launch& L) {
+  if (norm_a4(w, H, R, L)) return norm_a4_rows(x, H, n, R, H, L);
+  if constexpr (std::is_same_v<TIn, float>)
+    rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs(), nullptr, lin_hi_only(w));
+  else
+    rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs());
+  return L;
 }
 // Whether Lin `w` takes the direct float32 -> per-row INT8 prefill GEMM in gemm_blocks
 // (gemm_blocks_i8_row_f32_takes).  A fused producer stages no 8-bit rows for such a GEMM, where they would reach it

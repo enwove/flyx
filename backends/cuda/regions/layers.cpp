@@ -22,11 +22,8 @@ void norm_project(const float* x, float* h, float* out, int ld_out, int R, const
       return gemm_blocks_i8_row_staged(w.blk[0], H, out, ld_out, R, false, L);
     fused = false;  // the GEMM reads the norm's float32 rows
   }
-  if (fused && norm_a4(w, H, R, L)) {  // the GEMM alone reads the norm's rows: in NVFP4, as it reads them
-    gemm_presplit(w, N, H, out, ld_out, R, false, norm_a4_rows(x, H, n, R, H, L));
-  } else if (fused) {
-    rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, w.q8_inputs(), nullptr, lin_hi_only(w));
-    gemm_presplit(w, N, H, out, ld_out, R, false, L);
+  if (fused) {
+    gemm_presplit(w, N, H, out, ld_out, R, false, norm_for(x, n, w, H, R, L));
   } else {
     rmsnorm(x, H, n.w, n.offset, n.eps, h, H, R, H, L.st);
     gemm(h, H, w, N, H, out, ld_out, R, false, L);

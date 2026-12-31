@@ -346,7 +346,7 @@ W's per-row form where the room holds it, else on W's Q8_0 codes, converted in i
 `gemm_i8_row_tma_q8w` converts them: the same bits, `test_hc_prefill_tma_mix`); a block's norm before its in-projection,
 `norm_project`; the norm a block stages for the next one, `next_sandwich_attn` and `next_mlp_norm`; an
 attention's FlashForms output for its out-projection, `forms.q8`; a SwiGLU MLP's gate|up and down; a GDN's gated norm,
-`gdn_out_project_from`'s and its bf16 rows pass's (`bf16_rows_pass`), and its bf16 in-projection behind its norm,
+`norm_out_project`'s, and its bf16 in-projection behind its norm,
 `q8_in16`; a latent MoE's `latent_norm`; an MLP's norm and activated rows, `MlpRun`; Inkling-2's norm
 before a projection and its companion, `proj_norm_q8`, a looped block's controllers' too, q's rows for a
 sliding-window block's k and v, `reuse_q`, and the attention's output for its out-projection, `attn_out_q8`; a MoE's

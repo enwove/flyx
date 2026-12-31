@@ -395,12 +395,7 @@ struct Attn {
     if (a.body_only) return project_body();
     if (x16) {
       if (!fused) throw std::logic_error("cuda: a bf16 residual's pass runs the fused producers");
-      if (norm_a4(a.w_in, H, R, L)) {  // q|k|v's GEMM alone reads the norm's rows: in NVFP4, as it reads them
-        on_staged(norm_a4_rows(x16_of(rv), H, a.norm, R, H, L));
-      } else {
-        rmsnorm_split(x16_of(rv), H, a.norm.w, a.norm.offset, a.norm.eps, R, H, L, a.w_in.q8_inputs());
-        on_staged(L);
-      }
+      on_staged(norm_for(x16_of(rv), a.norm, a.w_in, H, R, L));
     } else if (fused && ps.res && ps.res->normed == &a && !a.lora) {
       on_staged(L);  // the node before wrote the norm's staged rows (moe_layer or sandwich post_norm fusion)
     } else {

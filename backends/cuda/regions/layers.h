@@ -199,7 +199,7 @@ void mlp(const RowView& rv, const MlpBlock& f, int R, bool fused, const MlpWith&
 // Its norm and in-projection, with its adapters: they read the producer's float32 rows, beside a fused one's staged
 // ones.
 void gdn_in_project(const RowView& v, const GdnBlock& g, int R, bool fused);
-void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16 = false);
+void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused);
 LastLin gdn_last(const RowView& v, const GdnBlock& g);  // its out projection, on the gated norm's rows in act
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
 // screen (HeadBlock::screen, no adapter): the logits the request can choose alone (head_screen_logits).
