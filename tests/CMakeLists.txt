@@ -467,30 +467,23 @@ flyx_add_unit_test(cold_simd_test backends/cuda/cold_simd_test.cpp flyx_cuda_col
 flyx_register_test(cold_simd cold_simd_test)
 # The cold experts' workers on bf16 rows: visits' sums against the round kernels' arithmetic, refusals, scratch, rates.
 flyx_add_unit_test(hybrid_bf16_test backends/cuda/hybrid_bf16_test.cpp flyx_cuda_cold_cpu NO_PCH)
-if(NOT MSVC)
-  target_compile_options(hybrid_bf16_test PRIVATE -ffp-contract=off)
-endif()
 flyx_register_test(hybrid_bf16 hybrid_bf16_test)
 # The hybrid workers' MXFP4 projections and gateless experts against the GPU round kernels' operations written out.
 flyx_add_unit_test(cold_mxfp4_test backends/cuda/cold_mxfp4_test.cpp flyx_cuda_cold_cpu NO_PCH)
-if(NOT MSVC)
-  target_compile_options(cold_mxfp4_test PRIVATE -ffp-contract=off)
-endif()
 flyx_register_test(cold_mxfp4 cold_mxfp4_test)
 # Q4_K 16-row panel SIMD kernels against float64 reference, scalar panel, and CUDA 32-stream oracle (q4k_panel.h).
 flyx_add_unit_test(q4k_panel_simd_test backends/cuda/q4k_panel_simd_test.cpp flyx_cuda_cold_cpu NO_PCH)
-if(NOT MSVC)
-  # Match FLYX_COLD_Q8_SOURCES: disable FMA contraction on GCC/Clang (e.g. x86-64-v3 toolchains) so bit-exact
-  # reference checks like (ref_d * s0) + (ref_d * s1) keep their written roundings.
-  target_compile_options(q4k_panel_simd_test PRIVATE -ffp-contract=off)
-endif()
 flyx_register_test(q4k_panel_simd q4k_panel_simd_test)
 # Dense Q4_K SwiGLU CPU MLP engine (0-ULP vs scalar 32-stream oracle, stacked & separate, R=1..16, calibration & cache).
 flyx_add_unit_test(dense_cpu_mlp_test backends/cuda/dense_cpu_mlp_test.cpp flyx_cuda_cold_cpu NO_PCH)
-if(NOT MSVC)
-  target_compile_options(dense_cpu_mlp_test PRIVATE -ffp-contract=off)
-endif()
 flyx_register_test(dense_cpu_mlp dense_cpu_mlp_test)
+# The tests of the CPU path that compute the reference bits themselves: their roundings as written, as in
+# FLYX_COLD_Q8_SOURCES (GCC and Clang fuse a multiply and an add where the toolchain's default is x86-64-v3).
+if(NOT MSVC)
+  foreach(test cold_dot_test cold_simd_test hybrid_bf16_test cold_mxfp4_test q4k_panel_simd_test dense_cpu_mlp_test)
+    target_compile_options(${test} PRIVATE -ffp-contract=off)
+  endforeach()
+endif()
 flyx_add_unit_test(cpu_budget_test core/resources/cpu_budget_test.cpp)
 flyx_register_test(cpu_budget cpu_budget_test)
 flyx_add_unit_test(prefill_resources_test backends/cuda/prefill_resources_test.cpp Threads::Threads)
