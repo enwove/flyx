@@ -368,7 +368,33 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
                   sel_prob ? s->draft_margin : nullptr, s->walk_table(b));
 }
 
+void draft_pairs(flyx_seq* s, const EmbedBlock& E, const int* tok, const float* h, const Norm& norm_e,
+                 const Norm& norm_h, int H, int rows, int streams, float* tmp, float* out, cudaStream_t st) {
+  if (E.blk.data) embed_blocks(tok, E.blk, H, tmp, rows, st);
+  mtp_gather(s->P, kPosPosition, false, h, s->ring, rows > 1 ? h + H : nullptr, H, tok, E.table, tmp, norm_e.w,
+             norm_h.w, norm_e.offset, norm_e.eps, H, rows, out, st, streams);
+}
+
+void choose_draft(flyx_seq* s, const int* cand, const float* val, int k, int vocab, int step, cudaStream_t st) {
+  int* mtok = s->drafter.step.mtok;
+  mtp_choose(s->P, s->G, s->reply.count, cand, val, k, vocab, step, mtok, st);
+  mtp_oracle(s->P, s->oracle, step, mtok, st);
+}
+
 namespace {
+
+// Draft steps [start, width) of a drafter that chains them, the anchor first: step(i) runs its layers on mtok[i] and
+// leaves its head's k best in mcand and mval, of which mtok[i + 1] is chosen.
+template <class Step>
+void draft_chain(flyx_seq* s, int start, int width, int k, int vocab, cudaStream_t st, Step&& step) {
+  auto& sd = s->drafter.step;
+  if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
+  for (int i = start; i < width; ++i) {
+    step(i);
+    choose_draft(s, sd.mcand, sd.mval, k, vocab, i, st);
+  }
+  copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
+}
 
 // A DSA attention of an MTP draft step, its row at P->position + pos_offset, from the session's own rows (w_in's in
 // proj, attn_prep's queries in qbuf, dsa_inputs' in index_proj): its key cached, then the attention over the positions
@@ -447,7 +473,6 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
   const bool split_o = (fused && !a.dsa() && !a.w_out.q8_inputs() && (nh * hd) % 64 == 0) || split_o_q8;
   const int K = std::min(ops::kMtpCands, head.vocab);
   cudaStream_t st = L.st;
-  if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
   ResState mres{};
   Pass mp{};
   mp.s = s;
@@ -456,149 +481,133 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
   mp.v = rows_of(s);
   mp.v.L = L;
   mp.direct_expert_epoch = ps.direct_expert_epoch;  // a round graph's experts read at their groups' addresses
+  const auto gather = [&](int i, int streams) {
+    draft_pairs(s, E, sd.mtok + i, i == 0 ? nullptr : sd.mg, b.norm_emb, b.norm_hidden, H, 1, streams, own.h, own.mcat,
+                st);
+  };
+  // The layer's attention, from its projected input, written or added to x.
+  const auto attend = [&](int i, float* x, bool add) {
+    mtp_draft_attention(s, a, kv, i - 1, own.proj, s->ld_proj, own.qbuf, split_o ? nullptr : own.act, own.part, L,
+                        split_o_q8);
+    if (split_o) gemm_presplit(a.w_out, H, nh * hd, x, H, 1, add, L);
+    else gemm(own.act, nh * hd, a.w_out, H, nh * hd, x, H, 1, add, L);
+  };
+  const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(b.mlp)]);
+  const auto* f_moe = std::get_if<MoeBlock>(&m->blocks[size_t(b.mlp)]);
+  const auto experts = [&] {
+    mp.cur_block = b.mlp;
+    moe_layer(mp, *f_moe, fused);
+    mp.cur_block = -1;
+  };
+  // the head's best kMtpCands (at most its vocabulary), of which the draft is the best, or sampling the one coupled to
+  // the target's noise
+  const auto pick = [&](int i, const float* x) {
+    draft_head_pick(head, x, 1, K, sd.mcand, sd.mval, s, L, s->draft_prob + i, s->draft_margin + i);
+  };
   if (b.has_hc) {
     const auto& hc_attn = block<HcBlock>(m, b.hc_attn);
     const auto& hc_ffn = block<HcBlock>(m, b.hc_ffn);
     const auto& hc_head = block<HcBlock>(m, b.hc_head);
     const int C = hc_attn.streams;
     mp.res = &mres;
-    for (int i = start; i < width; ++i) {
-      if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, own.h, 1, st);
-      mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,
-                 b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1, own.mcat, st, C, 0);
+    // One of the layer's hyper-connections, the block after it (none: -1) its reader; and x put back into the streams
+    // (wide_copy: and there).
+    const auto collapse = [&](const HcBlock& hc, int next) {
+      mp.next_block = next >= 0 ? &m->blocks[size_t(next)] : nullptr;
+      mp.next_fused = next >= 0 && fused;
+      hc_layer(mp, hc, fused);
+    };
+    const auto scatter = [&](float* wide_copy) {
+      if (fused) mres.pending_hc_scatter = {C, H, wide_copy};
+      else hc_rows(FLYX_HC_SCATTER, own.x, own.hc_wide, nullptr, own.hc_inject, nullptr, 1, C, H, st, wide_copy);
+    };
+    draft_chain(s, start, width, K, head.vocab, st, [&](int i) {
+      gather(i, C);
       gemm(own.mcat, 2 * H, b.fc, H, 2 * H, own.hc_wide, H, C, false, L);
-      mp.next_block = &m->blocks[size_t(b.attn)];
-      mp.next_fused = fused;
-      hc_layer(mp, hc_attn, fused);
+      collapse(hc_attn, b.attn);
       if (const StagedX x_in = take_staged(mp); fused && staged_for(x_in, a.w_in, H, 1, L))
         gemm_presplit(a.w_in, a.n_in(), H, own.proj, s->ld_proj, 1, false, L);
       else
         gemm(own.x, H, a.w_in, a.n_in(), H, own.proj, s->ld_proj, 1, false, L);
-      mtp_draft_attention(s, a, kv, i - 1, own.proj, s->ld_proj, own.qbuf, split_o ? nullptr : own.act, own.part, L,
-                          split_o_q8);
-      if (split_o) gemm_presplit(a.w_out, H, nh * hd, own.x, H, 1, false, L);
-      else gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.x, H, 1, false, L);
-      if (fused) {
-        mres.pending_hc_scatter = {C, H};
-      } else {
-        hc_rows(FLYX_HC_SCATTER, own.x, own.hc_wide, nullptr, own.hc_inject, nullptr, 1, C, H, st);
+      attend(i, own.x, false);
+      scatter(nullptr);
+      collapse(hc_ffn, b.mlp);
+      if (f_moe) experts();
+      else mlp_layer(mp, *f, fused);
+      // sd.mg on every step: adaptive rounds run mtp_draft in segments, and the next one reads it.
+      scatter(sd.mg);
+      collapse(hc_head, -1);
+      if (b.norm.w) rmsnorm(own.x, H, b.norm.w, b.norm.offset, b.norm.eps, own.h, H, 1, H, st);
+      pick(i, b.norm.w ? own.h : own.x);
+    });
+  } else {
+    // Its FFN runs as a round's row of moe_layer or mlp over the step's residual mx.  With has_side the MoE routes from
+    // side_norm of the layer's input, written before the attention adds to it; else from its own norm of the row after
+    // the attention.
+    mp.v.b.x = own.mx;
+    // The drafter's side read can start expert transfers before attention, just as a target layer's can.
+    if (b.has_side && f_moe && !f_moe->post_conv && !ps.batch) mp.res = &mres;
+    draft_chain(s, start, width, K, head.vocab, st, [&](int i) {
+      gather(i, 1);
+      gemm(own.mcat, 2 * H, b.fc, H, 2 * H, own.mx, H, 1, false, L);
+      if (b.has_side) {
+        rmsnorm(own.mx, H, b.side_norm.w, b.side_norm.offset, b.side_norm.eps, own.side, H, 1, H, st);
+        if (f_moe && moe_route_ahead(mp, *f_moe, fused)) mp.routed_ahead = f_moe;  // its copies beside the attention
       }
-      mp.next_block = &m->blocks[size_t(b.mlp)];
-      mp.next_fused = fused;
-      hc_layer(mp, hc_ffn, fused);
-      if (const auto* f_moe = std::get_if<MoeBlock>(&m->blocks[size_t(b.mlp)])) {
-        mp.cur_block = b.mlp;
-        moe_layer(mp, *f_moe, fused);
-        mp.cur_block = -1;
-      } else {
-        mlp_layer(mp, block<MlpBlock>(m, b.mlp), fused);
-      }
-      // Update sd.mg unconditionally: adaptive rounds invoke mtp_draft in segments and the next segment reads sd.mg.
-      if (fused) {
-        mres.pending_hc_scatter = {C, H, sd.mg};
-      } else {
-        hc_rows(FLYX_HC_SCATTER, own.x, own.hc_wide, nullptr, own.hc_inject, nullptr, 1, C, H, st, sd.mg);
-      }
-      mp.next_block = nullptr;
-      mp.next_fused = false;
-      hc_layer(mp, hc_head, fused);
-      const float* head_in = own.x;
-      if (b.norm.w) {
-        rmsnorm(own.x, H, b.norm.w, b.norm.offset, b.norm.eps, own.h, H, 1, H, st);
-        head_in = own.h;
-      }
-      draft_head_pick(head, head_in, 1, K, sd.mcand, sd.mval, s, L, s->draft_prob + i, s->draft_margin + i);
-      mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, head.vocab, i, sd.mtok, st);
-      mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
-    }
-    settle_experts(mp);
-    copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
-    return;
+      norm_project(own.mx, own.h, own.proj, s->ld_proj, 1, a.norm, a.w_in, a.n_in(), H, L, fused);
+      if (a.dsa()) dsa_inputs(mp.v, a, own.mx, 1);
+      attend(i, own.mx, true);
+      if (f_moe) experts();
+      else mlp(mp.v, *f, 1, fused);
+      mp.routed_ahead = nullptr;
+      rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, sd.mg, H, 1, H, st);
+      pick(i, sd.mg);
+    });
   }
-  // Its FFN is an MLP or an MoE block, a round's row of moe_layer's over the step's residual mx (the MLP beside its
-  // experts there too).  With has_side the MoE routes from side_norm of the layer's input, written before the attention
-  // adds to it; else from its own norm of the row after the attention.
-  const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(b.mlp)]);
-  const auto* f_moe = std::get_if<MoeBlock>(&m->blocks[size_t(b.mlp)]);
-  mp.v.b.x = own.mx;
-  // The drafter's side read can start expert transfers before attention, just as a target layer's can.
-  // Its last transfers must finish here, before the verification pass uses the shared cache.
-  if (b.has_side && f_moe && !f_moe->post_conv && !ps.batch) mp.res = &mres;
-  for (int i = start; i < width; ++i) {
-    if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the layer's norm
-    mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,
-               b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1, own.mcat, st);
-    gemm(own.mcat, 2 * H, b.fc, H, 2 * H, own.mx, H, 1, false, L);
-    if (b.has_side) {
-      rmsnorm(own.mx, H, b.side_norm.w, b.side_norm.offset, b.side_norm.eps, own.side, H, 1, H, st);
-      if (f_moe && moe_route_ahead(mp, *f_moe, fused)) mp.routed_ahead = f_moe;  // its copies beside the attention
-    }
-    norm_project(own.mx, own.h, own.proj, s->ld_proj, 1, a.norm, a.w_in, a.n_in(), H, L, fused);
-    if (a.dsa()) dsa_inputs(mp.v, a, own.mx, 1);
-    mtp_draft_attention(s, a, kv, i - 1, own.proj, s->ld_proj, own.qbuf, split_o ? nullptr : own.act, own.part, L,
-                        split_o_q8);
-    if (split_o) gemm_presplit(a.w_out, H, nh * hd, own.mx, H, 1, true, L);
-    else gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, 1, true, L);
-    if (f_moe) {
-      mp.cur_block = b.mlp;
-      moe_layer(mp, *f_moe, fused);
-      mp.cur_block = -1;
-    } else {
-      mlp(mp.v, *f, 1, fused);
-    }
-    mp.routed_ahead = nullptr;
-    rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, sd.mg, H, 1, H, st);
-    // the head's best kMtpCands (at most its vocabulary), then the draft: the best, or sampling the one coupled to the
-    // target's noise
-    draft_head_pick(head, sd.mg, 1, K, sd.mcand, sd.mval, s, L, s->draft_prob + i, s->draft_margin + i);
-    mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, head.vocab, i, sd.mtok, st);
-    mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
-  }
-  settle_experts(mp);
-  copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
+  settle_experts(mp);  // its last transfers finish before the verification pass uses the shared cache
 }
 
-// EAGLE-4: one layer a draft step from (h, the token before), see python/reference/flyx_ref/eagle4.py.  Draft step i
-// runs at position P->position - 1 + i: h is the ring's at P->position - 1 for the first step, the step before's
-// normed output (StepDrafterScratch::mg) after it.
-void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L, bool fused, int start) {
+// EAGLE-4: one layer a draft step from (h, the token before), see python/reference/flyx_ref/eagle4.py.  One step of
+// it on `rows` rows (tokens tok, hidden inputs h [rows][H]; null: the ring's at P->position - 1, one row): their K/V
+// at P->position - 1 + f0 on, their attention by the tree (null: a chain's), their normed outputs to g [rows][H], and
+// to s->logits the candidate head's rough scores, low-rank ones over the vocabulary.
+static void eagle4_step(flyx_seq* s, const Eagle4Block& b, const int* tok, const float* h, int rows, int f0,
+                        const TreeRows* prep, const TreeRows* att, float* g, const Launch& L, bool fused) {
   auto& sd = s->drafter.step;
-  const auto* m = s->m;
-  const auto& E = block<EmbedBlock>(m, b.embed);
   const AttnBlock& a = b.attn;
   const KvBuf& kv = s->kv[size_t(a.kv)];
   const RowBufs& own = s->own;
   const int H = b.hidden, nh = a.nh, nkv = a.nkv, hd = a.hd, V = b.vocab;
-  const int ld = std::max(V, kDraftPickFloats);
-  const int K = std::min(ops::kMtpCands, V);
   cudaStream_t st = L.st;
-  if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
-  for (int i = start; i < width; ++i) {
-    if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the step's norm
-    // [in_norm(embed[token]) | hidden_norm(h)], and h itself: the residual the attention and MLP add to
-    mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,
-               b.in_norm.w, b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, 1, own.mcat, st);
-    pair_hidden(s->P, kPosPosition, i == 0 ? nullptr : sd.mg, s->ring, H, own.mx, st);
-    gemm(own.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, own.proj, s->ld_proj, 1, false, L);
-    attn_prep(own.proj, s->ld_proj, 0, a.k_off(), a.v_off(), nullptr, nullptr, 0.f, 0.f, a.theta,
-              a.rot, nh, nkv, hd, 1, s->P, kPosPosition, false, own.qbuf, kv.ref(), st, i - 1, nullptr, 0,
-              a.mrope(), nullptr, nullptr, 0.f, nullptr, &L);
-    s->stage_before(kv, i - 1, 1, st);
-    attention(own.qbuf, kv.staged(), nh, nkv, hd, 1, true, 0, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0, own.act,
-              nh * hd, own.part, kRoundSplits, L, i - 1, b.window);
-    gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, 1, true, L);
-    mlp(step_view(s, L), b.mlp, 1, fused);
-    rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, sd.mg, H, 1, H, st);
-    // The candidate head: its low-rank scores over the vocabulary, their n_cands best scored exactly by the head, the
-    // best kMtpCands of those; then the draft as MTP's (mtp_choose).
-    gemm(sd.mg, H, b.cand_down, b.cand_rank, H, sd.ez, b.cand_rank, 1, false, L);
-    gemm(sd.ez, b.cand_rank, b.cand_up, V, b.cand_rank, s->logits, ld, 1, false, L);
-    draft_pick_rough(sd.mg, H, b.head, V, H, 1, b.n_cands, K, sd.mcand, sd.mval, s->logits, L,
-                     s->draft_prob + i, s->draft_margin + i);
-    mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, V, i, sd.mtok, st);
-    mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
-  }
-  copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
+  draft_pairs(s, block<EmbedBlock>(s->m, b.embed), tok, h, b.in_norm, b.hidden_norm, H, rows, 1, own.h, own.mcat, st);
+  // h itself: the residual the attention and the MLP add to
+  if (rows == 1) pair_hidden(s->P, kPosPosition, h, s->ring, H, own.mx, st);
+  else CK(cudaMemcpyAsync(own.mx, h, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice, st));
+  gemm(own.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, own.proj, s->ld_proj, rows, false, L);
+  attn_prep(own.proj, s->ld_proj, 0, a.k_off(), a.v_off(), nullptr, nullptr, 0.f, 0.f, a.theta, a.rot, nh, nkv, hd,
+            rows, s->P, kPosPosition, false, own.qbuf, kv.ref(), st, f0 - 1, prep, 0, a.mrope(), nullptr, nullptr, 0.f,
+            nullptr, &L);
+  if (!att) s->stage_before(kv, f0 - 1, 1, st);
+  attention(own.qbuf, att ? kv.ref() : kv.staged(), nh, nkv, hd, rows, true, 0, 1.f / std::sqrt(float(hd)), s->P,
+            nullptr, 0, own.act, nh * hd, own.part, kRoundSplits, L, att ? -1 : f0 - 1, b.window, att);
+  gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, rows, true, L);
+  mlp(step_view(s, L), b.mlp, rows, fused);
+  rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, g, H, rows, H, st);
+  gemm(g, H, b.cand_down, b.cand_rank, H, sd.ez, b.cand_rank, rows, false, L);
+  gemm(sd.ez, b.cand_rank, b.cand_up, V, b.cand_rank, s->logits, std::max(V, kDraftPickFloats), rows, false, L);
+}
+
+// Draft step i runs at position P->position - 1 + i: h is the ring's at P->position - 1 for the first step, the step
+// before's normed output (StepDrafterScratch::mg) after it.  Of the rough scores' n_cands best, scored exactly by the
+// head, the best kMtpCands; then the draft as MTP's (choose_draft).
+void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L, bool fused, int start) {
+  auto& sd = s->drafter.step;
+  const int H = b.hidden, V = b.vocab, K = std::min(ops::kMtpCands, V);
+  draft_chain(s, start, width, K, V, L.st, [&](int i) {
+    eagle4_step(s, b, sd.mtok + i, i == 0 ? nullptr : sd.mg, 1, i, nullptr, nullptr, sd.mg, L, fused);
+    draft_pick_rough(sd.mg, H, b.head, V, H, 1, b.n_cands, K, sd.mcand, sd.mval, s->logits, L, s->draft_prob + i,
+                     s->draft_margin + i);
+  });
 }
 
 int eagle4_tree_steps(const flyx_bmodel* m, int width) {
@@ -610,40 +619,6 @@ int eagle4_tree_steps(const flyx_bmodel* m, int width) {
   return std::max(std::min(steps, (kEagleSlots - 1) / beam), (width + beam - 1) / beam);
 }
 
-// One step of the layer on `rows` rows (tokens tok, hidden inputs h [rows][H]) at depth d: their K/V to the slots of
-// their nodes f0 .. f0 + rows - 1 (P->position - 1 + node), their attention by the tree (nullptr: the root's row, a
-// chain's), their normed outputs to g [rows][H], their `beam` best candidates to cand / val, the best's probability to
-// prob.
-static void eagle4_tree_step(flyx_seq* s, const Eagle4Block& b, const int* tok, const float* h, int rows, int f0,
-                             const TreeRows* prep, const TreeRows* att, float* g, int kc, const Launch& L,
-                             bool fused) {
-  auto& sd = s->drafter.step;
-  const auto* m = s->m;
-  const auto& E = block<EmbedBlock>(m, b.embed);
-  const AttnBlock& a = b.attn;
-  const KvBuf& kv = s->kv[size_t(a.kv)];
-  const RowBufs& own = s->own;
-  const int H = b.hidden, nh = a.nh, nkv = a.nkv, hd = a.hd, V = b.vocab;
-  const int ld = std::max(V, kDraftPickFloats);
-  cudaStream_t st = L.st;
-  if (E.blk.data) embed_blocks(tok, E.blk, H, own.h, rows, st);
-  mtp_gather(s->P, kPosPosition, false, h, s->ring, h + H, H, tok, E.table, own.h, b.in_norm.w, b.hidden_norm.w,
-             b.in_norm.offset, b.in_norm.eps, H, rows, own.mcat, st);
-  CK(cudaMemcpyAsync(own.mx, h, size_t(rows) * H * sizeof(float), cudaMemcpyDeviceToDevice, st));
-  gemm(own.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, own.proj, s->ld_proj, rows, false, L);
-  attn_prep(own.proj, s->ld_proj, 0, a.k_off(), a.v_off(), nullptr, nullptr, 0.f, 0.f, a.theta, a.rot,
-            nh, nkv, hd, rows, s->P, kPosPosition, false, own.qbuf, kv.ref(), st, f0 - 1, prep, 0,
-            a.mrope(), nullptr, nullptr, 0.f, nullptr, &L);
-  attention(own.qbuf, kv.ref(), nh, nkv, hd, rows, true, 0, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0, own.act,
-            nh * hd, own.part, kRoundSplits, L, att ? -1 : f0 - 1, b.window, att);
-  gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, rows, true, L);
-  mlp(step_view(s, L), b.mlp, rows, fused);
-  rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, g, H, rows, H, st);
-  gemm(g, H, b.cand_down, b.cand_rank, H, sd.ez, b.cand_rank, rows, false, L);
-  gemm(sd.ez, b.cand_rank, b.cand_up, V, b.cand_rank, s->logits, ld, rows, false, L);
-  draft_pick_rough(g, H, b.head, V, H, rows, b.n_cands, kc, sd.ecand, sd.eval, s->logits, L, sd.eprob);
-}
-
 void eagle4_draft_tree(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L, bool fused) {
   auto& sd = s->drafter.step;
   const auto* m = s->m;
@@ -651,15 +626,19 @@ void eagle4_draft_tree(flyx_seq* s, const Eagle4Block& b, int width, const Launc
   const int kc = eagle4_tree_cands(beam, V);  // a node's beam children, and its chain's candidates where a trunk's
   cudaStream_t st = L.st;
   build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
+  // The nodes from f0 on: their outputs beside the nodes', their `kc` best candidates and the best's probability.
+  const auto step = [&](const int* tok, int rows, int f0, const TreeRows* prep, const TreeRows* att) {
+    float* g = sd.egnode + size_t(f0) * H;
+    eagle4_step(s, b, tok, sd.ehbuf, rows, f0, prep, att, g, L, fused);
+    draft_pick_rough(g, H, b.head, V, H, rows, b.n_cands, kc, sd.ecand, sd.eval, s->logits, L, sd.eprob);
+  };
   // the root: (the ring's h at P->position - 1, the anchor) at P->position - 1, its K/V at that slot (node 0's)
   pair_hidden(s->P, kPosPosition, nullptr, s->ring, H, sd.ehbuf, st);
-  eagle4_tree_step(s, b, sd.mtok, sd.ehbuf, 1, 0, nullptr, nullptr, sd.egnode, kc, L, fused);
+  step(sd.mtok, 1, 0, nullptr, nullptr);
   eagle_tree_start(sd.etree, s->P, s->G, s->reply.count, s->oracle, sd.mtok, sd.ecand, sd.eval, sd.eprob, kc, beam, V,
                    sd.egnode, sd.ehbuf, H, st);
   for (int d = 1; d < steps; ++d) {  // the frontier: nodes 1 + beam (d - 1) .. at depth d
-    const int f0 = 1 + beam * (d - 1);
-    eagle4_tree_step(s, b, sd.etree->tokbuf, sd.ehbuf, beam, f0, &sd.etree->prep, &sd.etree->att,
-                     sd.egnode + size_t(f0) * H, kc, L, fused);
+    step(sd.etree->tokbuf, beam, 1 + beam * (d - 1), &sd.etree->prep, &sd.etree->att);
     eagle_tree_grow(sd.etree, s->P, s->G, s->reply.count, s->oracle, sd.ecand, sd.eval, sd.eprob, kc, beam, V,
                     sd.egnode, sd.ehbuf, H, st);
   }
@@ -678,9 +657,9 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
   const auto& head = block<HeadBlock>(m, b.head);
   const RowBufs& own = s->own;
   const int H = b.hidden, Ht = b.target_hidden;
+  const int K = std::min(ops::kMtpCands, head.vocab);
   cudaStream_t st = L.st;
-  if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
-  for (int i = start; i < width; ++i) {
+  draft_chain(s, start, width, K, head.vocab, st, [&](int i) {
     embed_tokens(E, sd.mtok + i, own.mcat, 1, st);
     pair_hidden(s->P, kPosPosition, i == 0 ? nullptr : sd.mg, s->ring, Ht, own.mcat + Ht, st);
     gemm(own.mcat, 2 * Ht, b.pre_proj, H, 2 * Ht, own.mx, H, 1, false, L);
@@ -720,14 +699,10 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
     }
     rmsnorm(own.mx, H, head.norm.w, head.norm.offset, head.norm.eps, own.h, H, 1, H, st);
     gemm(own.h, H, b.post_proj, Ht, H, sd.mg, Ht, 1, false, L);  // the next step's h
-    const int K = std::min(ops::kMtpCands, head.vocab);
     if (b.n_centroids) cluster_head_pick(b, head, own.h, K, sd.mcand, sd.mval, pick_scratch(s), L, s->draft_prob + i,
                                          s->draft_margin + i);
     else draft_head_pick(head, own.h, 1, K, sd.mcand, sd.mval, s, L, s->draft_prob + i, s->draft_margin + i);
-    mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, head.vocab, i, sd.mtok, st);
-    mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
-  }
-  copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
+  });
 }
 
 namespace {

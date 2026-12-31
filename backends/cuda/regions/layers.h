@@ -292,6 +292,12 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
 // target's embedding, and every row of a round (regions/batch.cpp: run_batch, raw false).
 void embed_block_rows(const EmbedBlock& E, const int* tok, float* tmp, float* out, int H, int B, cudaStream_t st,
                       bool raw = false);
+// The input of a chain drafter's step, `rows` rows of [norm_e(embed[tok]) | norm_h(h)] (of each of `streams` streams of
+// h) to out.  h null: the ring's at P->position - 1.  tmp: a packed table's embeddings.
+void draft_pairs(flyx_seq* s, const EmbedBlock& E, const int* tok, const float* h, const Norm& norm_e,
+                 const Norm& norm_h, int H, int rows, int streams, float* tmp, float* out, cudaStream_t st);
+// Draft step `step`'s token, of its head's k best, to the step's mtok (mtp_choose), or the test oracle's.
+void choose_draft(flyx_seq* s, const int* cand, const float* val, int k, int vocab, int step, cudaStream_t st);
 void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused = false, int start = 0);  // steps [start, width)
 void mtp_context(const Pass& ps, const MtpBlock& b, bool fused = false);  // MTP K/V for the rows of a pass
 // EAGLE-4: draft steps [start, width), MTP's timing; its context: the pass's rows' h kept, (h, next token) K/V written
