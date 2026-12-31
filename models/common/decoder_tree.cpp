@@ -474,11 +474,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
                                        dsa ? a.index_k_out.w : -1, dsa ? a.index_k_out.b : -1},
                                    spec.mixers[i]));
       add_extras(an);
-      KvCache kv{};
-      kv.n_kv = a.n_kv;
-      kv.head_dim = a.head_dim;
-      kv.window = a.window;
-      kv.allow_scaled = a.window == 0;  // a window's attention takes the per-head kernel, which reads binary16
+      const KvCache kv = KvCache::of_attention(a.n_kv, a.head_dim, a.window);
       if (a.kv_shared) {
         // A layer reading another's K/V (Gemma 4's E2B and E4B: q and o alone) holds no cache: its steps read the
         // planes of the layer that writes that state.
@@ -550,15 +546,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       mn.dims.moe_router_bytes = double(own);
       mn.dims.moe_shared_bytes = mn.dims.shared_inter > 0 ? double(shared) : 0;
       ModelTreeBuilder::add_dense_weights(mn, lp + " moe dense", own + shared);
-      const int gu = e.gate_up >= 0 ? e.gate_up : e.gate;
-      const uint64_t experts = op_sizing::expert_bank_bytes(d, e);
-      if (e.n_experts > 0) mn.dims.moe_expert_one_bytes = double(experts) / double(e.n_experts);
-      const flyx_tensor_view* gu_t = tensor(d, gu);
-      const flyx_dtype expert_dt = gu_t ? static_cast<flyx_dtype>(gu_t->dtype) : FLYX_DT_GGML_Q8_0;
-      const std::span<const uint16_t> prior = e.expert_prior
-                                                  ? std::span<const uint16_t>(e.expert_prior, size_t(e.n_experts))
-                                                  : std::span<const uint16_t>();
-      tb.add_packed_experts(mn, p, lp, e.n_experts, e.top_k, experts, expert_dt, prior);
+      tb.add_packed_experts(mn, p, lp, d, e);
       mn.scratch_fn = layer_ws;
       layer.children.push_back(std::move(mn));
     } else {

@@ -494,14 +494,8 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
       const flyx_attn_block& a = d.blocks[blk.mtp.attn].attn;
       const flyx_block& f = d.blocks[blk.mtp.mlp];
       generic_ctx = true;
-      // Each draft step attends over the layer's own K/V, which the backend keeps in the sequence; a window's ring is
-      // binary16 (KvCache::allow_scaled).
-      KvCache own_kv;
-      own_kv.n_kv = a.n_kv;
-      own_kv.head_dim = a.head_dim;
-      own_kv.window = a.window;
-      own_kv.allow_scaled = a.window <= 0;
-      dr.draft_step_kv.push_back(own_kv);
+      // Each draft step attends over the layer's own K/V, which the backend keeps in the sequence.
+      dr.draft_step_kv.push_back(KvCache::of_attention(a.n_kv, a.head_dim, a.window));
       merge_dims(a.hidden, a.n_heads, a.n_kv, a.head_dim, f.kind == FLYX_BLOCK_MLP ? f.mlp.inter : f.moe.inter, 1, 1,
                  vocab_out);
       if (mtp_routed_experts(d, b)) {
@@ -512,15 +506,7 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
         mn.dims.n_experts = e.n_experts;
         mn.dims.top_k = e.top_k;
         mn.dims.expert_inter = e.inter;
-        const int gu = e.gate_up >= 0 ? e.gate_up : e.gate;
-        const uint64_t experts = op_sizing::expert_bank_bytes(d, e);
-        if (e.n_experts > 0) mn.dims.moe_expert_one_bytes = double(experts) / double(e.n_experts);
-        const flyx_tensor_view* gu_t = d.weights[gu].t;
-        const flyx_dtype expert_dt = gu_t ? static_cast<flyx_dtype>(gu_t->dtype) : FLYX_DT_GGML_Q8_0;
-        const std::span<const uint16_t> prior = e.expert_prior
-                                                    ? std::span<const uint16_t>(e.expert_prior, size_t(e.n_experts))
-                                                    : std::span<const uint16_t>();
-        tb.add_packed_experts(mn, expert_layer, at, e.n_experts, e.top_k, experts, expert_dt, prior);
+        tb.add_packed_experts(mn, expert_layer, at, d, e);
         dr.children.push_back(std::move(mn));
       }
     } else if (blk.kind == FLYX_BLOCK_KV_SHARED_MTP) {

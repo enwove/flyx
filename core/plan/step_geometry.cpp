@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <utility>
 
+#include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/interfaces/target_blocks.h"
 
@@ -71,14 +72,13 @@ class Reader {
     v.dense_flops_per_row += flops_per_row;
     v.dense_launches += launches;
   }
-  template <class Attention>
-  static void set_attention(LayerStepGeometry& v, const Attention& a, kv_storage::KvFormat format) {
+  void set_attention(LayerStepGeometry& v, int n_heads, const interfaces::KvCache& kv) const {
     v.has_attn = true;
-    v.n_heads = a.n_heads;
-    v.n_kv = a.n_kv;
-    v.head_dim = a.head_dim;
-    v.sliding_window = a.window;
-    v.kv_bytes_per_token = double(interfaces::op_sizing::kv_exact_row_bytes(a.n_kv, a.head_dim, format));
+    v.n_heads = n_heads;
+    v.n_kv = kv.n_kv;
+    v.head_dim = kv.head_dim;
+    v.sliding_window = kv.window;
+    v.kv_bytes_per_token = double(kv.row_bytes(kv_format_));
   }
 
   void add(int block, int32_t next_kind) {
@@ -136,8 +136,7 @@ class Reader {
               bytes({a.q, a.k, a.v, a.o, a.norm.w, a.q_norm.w, a.k_norm.w}) +
                   (a.has_post_norm ? bytes({a.post_norm.w}) : 0.0) + (own_gate ? bytes({a.gate_w}) : 0.0),
               2.0 * double(a.hidden) * ((own_gate ? 3.0 : 2.0) * q_dim + 2.0 * kv_dim), 4);
-    // a window's cache stays binary16 whatever the others keep (the per-head kernel reads it)
-    set_attention(v, a, a.window > 0 ? kv_storage::KvFormat::binary16 : kv_format_);
+    set_attention(v, a.n_heads, interfaces::KvCache::of_attention(a.n_kv, a.head_dim, a.window));
     if (!a.has_indexer) return;
     v.native_indexer = interfaces::KvIndexerSpec::grouped_indexer_of_budget(a.group_size, a.token_budget);
     if (a.index_mode == FLYX_INDEX_DSA)  // the lightning indexer's: its query input's LayerNorm, index_q, index_w and
@@ -156,7 +155,7 @@ class Reader {
               2.0 * double(a.hidden) *
                   ((a.gate >= 0 ? 3.0 : 2.0) * q_dim + 2.0 * kv_dim + double(a.n_heads) * double(a.d_rel)),
               5);
-    set_attention(v, a, kv_format_);
+    set_attention(v, a.n_heads, {.n_kv = a.n_kv, .head_dim = a.head_dim, .window = a.window});
   }
 
   void gdn(LayerStepGeometry& v, const flyx_gdn_block& g) {

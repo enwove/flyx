@@ -151,6 +151,17 @@ class KvCache {
   bool rebuildable_from_kv = true;
   int indexer_bits = 2;  // quantization width for Strata-family indexers (2..4)
 
+  // A FLYX_BLOCK_ATTN's cache: a sliding window's stays binary16 (its per-head kernel reads that), a global one
+  // follows the request.
+  static KvCache of_attention(int n_kv, int head_dim, int window) {
+    KvCache kv;
+    kv.n_kv = n_kv;
+    kv.head_dim = head_dim;
+    kv.window = window;
+    kv.allow_scaled = window <= 0;
+    return kv;
+  }
+
   bool is_global() const { return window <= 0; }
 
   double sparse_read_ratio(int64_t ctx) const {
@@ -172,14 +183,16 @@ class KvCache {
     return request_context_cap(req);
   }
 
-  kv_storage::KvFormat format(const ManifestRequest& req) const {
-    return (!is_draft_2bit && allow_scaled) ? req.kv_format : kv_storage::KvFormat::binary16;
+  // The format it keeps, and one position's bytes, where the sessions ask for `asked`.
+  kv_storage::KvFormat format(kv_storage::KvFormat asked) const {
+    return (!is_draft_2bit && allow_scaled) ? asked : kv_storage::KvFormat::binary16;
   }
-
-  uint64_t row_bytes(const ManifestRequest& req) const {
+  uint64_t row_bytes(kv_storage::KvFormat asked) const {
     if (is_draft_2bit) return op_sizing::kv_draft_2bit_row_bytes(n_kv, head_dim);
-    return op_sizing::kv_exact_row_bytes(n_kv, head_dim, format(req));
+    return op_sizing::kv_exact_row_bytes(n_kv, head_dim, format(asked));
   }
+  kv_storage::KvFormat format(const ManifestRequest& req) const { return format(req.kv_format); }
+  uint64_t row_bytes(const ManifestRequest& req) const { return row_bytes(req.kv_format); }
 
   int64_t ring_slots(const ManifestRequest& req) const {
     if (is_global() || is_draft_2bit) return 0;
