@@ -27,6 +27,15 @@ struct Parts {
         chunks{(units[0] + kCopyThreads - 1) / kCopyThreads, (units[1] + kCopyThreads - 1) / kCopyThreads} {}
 };
 
+// When copying one expert costs several CPU visits, let the clock keep comparing the
+// two until those visits would cost the copy. The first deferral is always a timed probe.
+__device__ __forceinline__ bool promotion_due(int32_t slot, const flyx_cold_split& p) {
+  if (slot > kExpertCacheDeferred) return false;
+  const uint64_t visit = uint64_t(p.wake_ns) + p.row_transfer_ns + p.cpu_read_ns + p.serial_ns;
+  const uint64_t next = uint64_t(kExpertCacheDeferred - slot) + 2;
+  return slot == INT32_MIN || visit > UINT32_MAX || next * visit > p.gpu_read_ns;
+}
+
 // The missing experts (miss: a word of the layer's mask each) that ExpertCacheSplit gives the CPU: out of `miss`, into
 // split.handed.  Threads take the round's pairs, as k_hybrid_publish's do.
 __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const ExpertCacheSplit& split, const int* ids,
@@ -56,7 +65,7 @@ __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const Ex
   if (p < pairs) {
     const int e = s_id[p];
     if (unsigned(e) < unsigned(t.experts) && ((miss[e >> 5] >> (e & 31)) & 1u) && t.layers[t.layer].hosts[e] &&
-        !(automatic && t.layers[t.layer].expert_slot[e] == kExpertCacheDeferred)) {
+        !(automatic && promotion_due(t.layers[t.layer].expert_slot[e], split.policy))) {
       bool first = true;
       for (int q = 0; q < pairs; ++q) {
         if (s_id[q] != e) continue;
@@ -93,12 +102,10 @@ __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const Ex
       int total = 0;
       for (int w = 0; w < kPlanThreads / 32; ++w) total += s_available[w];
       s_take = cold_split::choose_cache(split.policy, split.rows, misses, min(total, room), s_jobs, jobs);
-      // Compare adjacent splits only for single-row work with room to copy every miss. Keep warming
-      // the cache even when the CPU wins: leave a fill, or promote a lone miss on its next use.
+      // Compare one more single-row job with its copy, even when it would be the last copy.
       if (cold_split::cache_rates(split.policy) && misses <= kHybridMaxJobs &&
           split.rows > 0 && split.rows <= kHybridMaxRows &&
-          min(total, room) >= misses && s_take < jobs && s_jobs[s_take] == 1 &&
-          (misses == 1 || s_take + 1 < misses))
+          min(total, room) >= misses && s_take < jobs && s_jobs[s_take] == 1)
         s_take = split.visit->timing.begin(split.rows, misses, s_take, global_ns());
     }
     __syncthreads();
@@ -107,7 +114,11 @@ __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const Ex
   if (rank < take) {
     const int e = s_id[p];
     split.handed[e] = 1;
-    if (automatic && misses == 1) t.layers[t.layer].expert_slot[e] = kExpertCacheDeferred;
+    // Count only the handoff that actually displaced the last fill.
+    if (automatic && take == misses && rank + 1 == take) {
+      int32_t& slot = t.layers[t.layer].expert_slot[e];
+      slot = slot == kExpertCacheHost ? kExpertCacheDeferred : slot - 1;
+    }
     atomicAnd(&miss[e >> 5], ~(1u << (e & 31)));
   }
   return __syncthreads_count(rank < take);
@@ -147,7 +158,7 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
       t.slot_used[slot] = tick;
       t.slot_reused[slot] = 1;
     }
-    const bool host = slot == kExpertCacheHost || slot == kExpertCacheDeferred;
+    const bool host = slot == kExpertCacheHost || slot <= kExpertCacheDeferred;
     const uint32_t hit = __ballot_sync(~0u, !host);
     const uint32_t miss = __ballot_sync(~0u, routed && host);
     if (lane == 0) {
