@@ -461,7 +461,6 @@ class PagedRuntime {
   std::unordered_map<int, PoolSlot> first_pack_planned_slots_;  // core-assigned offsets from place_weights
   std::unordered_set<int> first_pack_pool_tids_;          // weights place_first_pack_in_pool put in the shared pool
   std::unordered_set<int> dual_copy_host_tids_;           // low-prefix pool weights keeping a pinned host mirror
-  size_t load_arena_bytes_ = 0;                           // the last phase-2 plan's stream_arena_bytes
   bool shared_phase_pool_enabled_ = false;
   std::unordered_map<int, PoolSlot> decode_pool_layout_;    // deterministic offsets inside stream_arena_va_ for decode
   size_t decode_pool_end_bytes_ = 0;

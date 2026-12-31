@@ -577,7 +577,6 @@ void clear_active_plan(PagedRuntime& rt) {
   rt.first_pack_planned_slots_.clear();
   rt.first_pack_pool_tids_.clear();
   rt.dual_copy_host_tids_.clear();
-  rt.load_arena_bytes_ = 0;
   rt.decode_pool_layout_.clear();
   rt.decode_pool_end_bytes_ = 0;
   rt.prefill_pool_end_bytes_ = 0;
