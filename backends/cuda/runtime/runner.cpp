@@ -1380,26 +1380,12 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
     check_idle(s);
     if (s->head_pos <= 0 || s->head_pos != s->position || !s->head_h) return 1;
     if (!flyx_room(s->position, s->max_ctx)) return fail("context is full");
-    const HeadBlock* hb = nullptr;
-    int head_block = -1;
-    for (size_t i = 0; i < p->nodes.size(); ++i) {
-      if (p->nodes[i].kind == FLYX_NODE_RUN && p->nodes[i].arg0 && p->block[i]) {
-        if (const auto* h = std::get_if<HeadBlock>(p->block[i])) {
-          hb = h;
-          head_block = p->nodes[i].block;
-          break;
-        }
-      }
-    }
-    if (!hb) return 1;
+    const HeadBlock* const head = last_row_head(p);
+    if (!head) return 1;
     leave_lead(s);
     set_gen(s, sample);
-    RowView rv = rows_of(s, nullptr);
-    CK(cudaMemcpyAsync(rv.b.h, s->head_h, size_t(hb->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, s->st));
-    const int V = hb->vocab;
-    head_gemm(*hb, rv, 1);
-    if (hb->softcap > 0.f || hb->logit_scale != 1.f)
-      softcap_rows(rv.logits, V, V, 1, hb->softcap, s->st, hb->logit_scale);
+    const int V = head->vocab;
+    const RowView rv = kept_head_logits(s, *head);
     if (penalized(sample)) penalize_rows(rv.logits, V, V, 1, s->G, s->reply, nullptr, s->st, nullptr);
     choose_rows(rv.logits, V, V, 1, s->P, 0, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, rv.b.choice, s->st,
                 nullptr);
@@ -1438,17 +1424,9 @@ int score_head(flyx_plan* p, flyx_seq* s, int32_t target_id, int32_t top_logprob
   return guarded([&] {
     check_idle(s);
     if (s->head_pos <= 0 || s->head_pos != s->position || !s->head_h) return 1;
-    const HeadBlock* hb = nullptr;
-    for (size_t i = 0; i < p->nodes.size(); ++i) {
-      if (p->nodes[i].kind == FLYX_NODE_RUN && p->nodes[i].arg0 && p->block[i]) {
-        if (const auto* h = std::get_if<HeadBlock>(p->block[i])) {
-          hb = h;
-          break;
-        }
-      }
-    }
-    if (!hb) return 1;
-    const int V = hb->vocab;
+    const HeadBlock* const head = last_row_head(p);
+    if (!head) return 1;
+    const int V = head->vocab;
     if (target_id < 0 || target_id >= V) return fail("score_head: target_id out of range");
     leave_lead(s);
     struct ScoreScratchGuard {
@@ -1459,11 +1437,7 @@ int score_head(flyx_plan* p, flyx_seq* s, int32_t target_id, int32_t top_logprob
     } score_guard{};
     ensure_score_scratch(s, 1);
     score_guard.seq = s;
-    RowView rv = rows_of(s, nullptr);
-    CK(cudaMemcpyAsync(rv.b.h, s->head_h, size_t(hb->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, s->st));
-    head_gemm(*hb, rv, 1);
-    if (hb->softcap > 0.f || hb->logit_scale != 1.f)
-      softcap_rows(rv.logits, V, V, 1, hb->softcap, s->st, hb->logit_scale);
+    const RowView rv = kept_head_logits(s, *head);
     CK(cudaMemcpyAsync(s->score_targets_dev, &target_id, sizeof(int32_t), cudaMemcpyHostToDevice, s->st));
     logprobs_rows(rv.logits, V, V, 1, s->score_targets_dev, top_logprobs, s->score_out_dev, s->st, nullptr);
     CK(cudaMemcpyAsync(out, s->score_out_dev, sizeof(flyx_token_logprob), cudaMemcpyDeviceToHost, s->st));

@@ -332,8 +332,8 @@ void hc_scatter(const Pass& ps, const HcBlock& hc, bool fused) {
   const int R = ps.rows, H = hc.hidden, C = hc.streams;
   flush_pending_hc_scatter(ps);
   const Block* next = fused && ps.res && ps.next_fused ? ps.next_block : nullptr;
-  const auto* nhc = next ? std::get_if<HcBlock>(next) : nullptr;
-  const auto* nple = next ? std::get_if<PleBlock>(next) : nullptr;
+  const auto* nhc = std::get_if<HcBlock>(next);
+  const auto* nple = std::get_if<PleBlock>(next);
   const bool mix_next =
       nhc && (nhc->phase == FLYX_HC_MIX || nhc->phase == FLYX_HC_COLLAPSE) && nhc->streams == C && nhc->hidden == H;
   const bool ple_next = nple && nple->dims.streams == C && nple->dims.hidden == H;
@@ -654,7 +654,7 @@ struct HcMix {
       return x.rows;
     };
     const Block* next = ps.res && ps.next_fused ? ps.next_block : nullptr;
-    const auto* moe = next ? std::get_if<MoeBlock>(next) : nullptr;
+    const auto* moe = std::get_if<MoeBlock>(next);
     if (const Lin* w = next ? next_body_lin(ps, H) : nullptr) {
       stages(*w);
     } else if (moe && moe->body_only && moe->hidden == H) {

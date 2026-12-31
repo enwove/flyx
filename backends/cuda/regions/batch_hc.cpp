@@ -124,10 +124,7 @@ void hc_draft(SharedRows& sr) {
 // A mix, scatter, expand or collapse, a PLE block, a gated delta net, an attention, a dense MLP or routed experts on
 // every row of the round (the embedding and the head: run_batch's own).
 bool hc_takes(const flyx_node& n, const Block* b) {
-  return n.kind == FLYX_NODE_RUN && b &&
-         (std::holds_alternative<HcBlock>(*b) || std::holds_alternative<PleBlock>(*b) ||
-          std::holds_alternative<GdnBlock>(*b) || std::holds_alternative<AttnBlock>(*b) ||
-          std::holds_alternative<MlpBlock>(*b) || std::holds_alternative<MoeBlock>(*b));
+  return n.kind == FLYX_NODE_RUN && is_a<HcBlock, PleBlock, GdnBlock, AttnBlock, MlpBlock, MoeBlock>(b);
 }
 
 // The MTP layer's context node: each sequence's own, on its rows of the round.
@@ -136,7 +133,7 @@ bool hc_context(SharedRows& sr, const flyx_node& n, const Block*, size_t at) {
   if (n.kind != FLYX_NODE_CONTEXT) return false;
   for (const Pass& q : bp.seq) {
     const Block* b = q.p->block[target_start(q.p) + at];
-    if (!b || !std::holds_alternative<MtpBlock>(*b)) return false;
+    if (!is_a<MtpBlock>(b)) return false;
   }
   // Each sequence's own node on its rows of the round: its hidden ring and the MTP layer's K/V at its positions.  The
   // pairs it gathers (the streams of each row: more rows than the sequence has) take the round's buffer from its

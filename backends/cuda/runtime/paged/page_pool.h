@@ -59,6 +59,24 @@ struct VmmStats {
     create_ms += o.create_ms;
     release_ms += o.release_ms;
   }
+  // What was done since `o` was taken of the same counts.
+  VmmStats since(const VmmStats& o) const {
+    VmmStats d = *this;
+    d.map_calls -= o.map_calls;
+    d.unmap_calls -= o.unmap_calls;
+    d.access_calls -= o.access_calls;
+    d.map_granules -= o.map_granules;
+    d.unmap_granules -= o.unmap_granules;
+    d.access_granules -= o.access_granules;
+    d.create_calls -= o.create_calls;
+    d.release_calls -= o.release_calls;
+    d.map_ms -= o.map_ms;
+    d.unmap_ms -= o.unmap_ms;
+    d.access_ms -= o.access_ms;
+    d.create_ms -= o.create_ms;
+    d.release_ms -= o.release_ms;
+    return d;
+  }
   double total_ms() const { return map_ms + unmap_ms + access_ms + create_ms + release_ms; }
 };
 

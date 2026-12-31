@@ -1,9 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The CUDA backend's internals, shared by its host sources:
-//   backend.cpp         the ABI table, probe, open, close
+//   backend.cpp         the ABI table, probe, close, the layouts entered
+//   open_model.cpp      the open: the options settled, the model bound
+//   layouts.cpp         the core's layouts taken: addresses reserved, weights placed, a pass plan entered
 //   options.cpp         the table of the options (BackendOptions), its parser and description
 //   blocks.h the model as blocks and the state table
-//   loader/bind.cpp     the description's tables -> blocks and state, weights laid out for the kernels
+//   loader/bind*.cpp    the description's tables -> blocks and state, weights laid out for the kernels
 //   loader/weights.cpp  weights onto the device, the NVFP4 copies drafting reads
 //   runtime/state.cpp   building and sizing a sequence, row buffers (sizes, layout), the shared prefill buffers
 //   runtime/session_state.cpp  a sequence's state: its K/V caches (kv_cache_rules.h what each is, kv_tier_plan.h where
@@ -16,7 +18,8 @@
 //   runtime/graphs.cpp  what the round graphs take of the device's memory, a session's room for them
 //   regions/            what each node runs on its block (layers.h; a file a kind of layer: attention.cpp, moe.cpp,
 //                       drafters.cpp, ...; layers.cpp what they share), a GEMM on a weight (linear.cpp), plans: which
-//                       blocks the kernels take, lower() and running a plan (plan.cpp)
+//                       blocks the kernels take (supported.cpp), lower() (plan.cpp), a prefill pass's steps
+//                       (pass_steps.cpp), running a plan (pass.cpp) and a node (nodes.cpp)
 // The kernels they launch are declared in kernels/launchers/ (built by nvcc into a static library).
 #pragma once
 
@@ -994,7 +997,7 @@ struct BatchRounds {
   long launched = 0, captured = 0, rows = 0, sequences = 0, graphed = 0, by_sequence = 0;
   long draft_seqs = 0;
   std::mutex mu;
-  // seq_sides idle, for seq_free, drain_model_weight_streams and enter_pass_plan, which wait for streams before what
+  // seq_sides idle, for seq_free, drain_model_weight_streams and enter_plan, which wait for streams before what
   // the streams' launches read is unmapped or given back: a round that fails between the fork and the round's wait
   // for the joins leaves launches on them that no stream waits for, and fail_exception's wait for the device may
   // have been refused (context_failed).  The caller holds mu, or the model's residency_mu exclusive: a round, which
@@ -1298,8 +1301,8 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::StateTable states;
   int hidden = 0, vocab = 0;  // the residual stream's width, the vocabulary
   flyx::cuda::ModelDrafters drafters;  // the step and block drafters' head blocks (drafter_family.h)
-  // By block: whether it is a drafter's: its head block, or a layer of its own (loader/bind.cpp drafter_blocks).  The
-  // embedding and head a drafter shares are the target's.
+  // By block: whether it is a drafter's: its head block, or a layer of its own (loader/bind_drafters.cpp
+  // drafter_blocks).  The embedding and head a drafter shares are the target's.
   std::vector<char> drafter_blocks;
   bool of_drafter(size_t block) const { return block < drafter_blocks.size() && drafter_blocks[block]; }
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
@@ -1586,6 +1589,10 @@ struct flyx_plan {
   std::vector<flyx_node> nodes;
   std::vector<const flyx::cuda::Block*> block;      // per node: the block it runs (null: none)
   std::vector<const flyx::cuda::RegionImpl*> impl;  // per node
+  // The block node i runs as a layer of the pass (FLYX_NODE_RUN); null: another kind of node.
+  const flyx::cuda::Block* run_block(size_t i) const {
+    return nodes[i].kind == FLYX_NODE_RUN && i < block.size() ? block[i] : nullptr;
+  }
   // A round of a tree of given drafts (FLYX_GIVEN_TREE) or of its drafter's (FLYX_DRAFT_TREE): its rows by the
   // session's TreeRows, the accepted path compacted after the accept; tree_kv: the K/V caches its attention layers
   // write (flyx_seq::kv indices).  drafted: the drafter writes the TreeRows in the round, the launch does not;
@@ -1613,6 +1620,13 @@ struct flyx_plan {
 };
 
 namespace flyx::cuda {
+
+// The head a pass makes its last row's logits with (a head run with arg0); null: the plan has none.
+inline const HeadBlock* last_row_head(const flyx_plan* p) {
+  for (size_t i = 0; i < p->nodes.size(); ++i)
+    if (const auto* h = std::get_if<HeadBlock>(p->run_block(i)); h && p->nodes[i].arg0) return h;
+  return nullptr;
+}
 
 // The first node a round runs after its drafting (its drafter's, or the drafts it is given).
 inline size_t target_start(const flyx_plan* p) {
@@ -1841,7 +1855,7 @@ struct flyx_seq {
   // host mirror (valid whenever nothing is in flight)
   int position = 0, round = 0;
   // Whether this sequence's state on the paged slots (K/V, recurrent windows) is worth keeping across a resource
-  // publish (enter_pass_plan's preserve_resident_kv): set before a pass, a round, a restore or a snapshot load writes
+  // publish (layouts.cpp enter_plan's keep_state): set before a pass, a round, a restore or a snapshot load writes
   // any of it, cleared only when the position goes back to 0 (set_params).  Unlike `position` (which read_result moves
   // on without residency_mu while a publish may run) it is written only under residency_mu shared by the sequence's
   // own calls and read under it exclusive (paged::publish_keeps_state), so a publish between a round's launch and its
@@ -2781,7 +2795,7 @@ struct Pass {
   const CaptureRun* capture = nullptr;      // prefill activation capture (null: disabled, zero overhead)
   const ScoreRun* score = nullptr;          // prefill teacher-forcing scoring (null: disabled, zero overhead)
   bool want_logprobs = false;               // compute logprobs_rows + gather_accepted_logprobs (ABI 145)
-  int cur_block = -1;                       // current FLYX_NODE_RUN block index (set by plan.cpp)
+  int cur_block = -1;                       // current FLYX_NODE_RUN block index (set by pass.cpp)
   // A latent MoE whose router, routing and expert-cache copies this pass launched as its side rows were written
   // (moe_route_ahead), before the mixer that comes first in its layer: its moe_layer takes them as they are.
   const MoeBlock* routed_ahead = nullptr;
@@ -2839,7 +2853,7 @@ bool build_sign_head_into(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int
 // regions/linear.cpp (gemm and gemm_presplit above)
 void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int rows, const Launch& L);
 
-// regions/plan.cpp: which blocks the kernels take, the block a node runs, the
+// regions/supported.cpp, plan.cpp, nodes.cpp and pass.cpp: which blocks the kernels take, the block a node runs, the
 // implementation lower() picks for it, and running a plan's nodes.
 bool supported(const flyx_bmodel* m, const Block& b, std::string* why);
 // The end of a refusal of a shape that a release build, which has the kernels of the released models' shapes alone
@@ -2879,6 +2893,10 @@ void fold_left(flyx_seq* s, cudaStream_t st);
 void settle_fold(flyx_seq* s);
 void run_node(const Pass& ps, const flyx_node& n, const Block* b);  // the generic implementation of a node
 bool generic_impl(const RegionImpl* r);                                // r is the generic one (not a fused override)
+// The block node i runs with a fused override; null: with the generic implementation, or none (flyx_plan::run_block).
+inline const Block* fused_block(const flyx_plan* p, size_t i) {
+  return generic_impl(p->impl[i]) ? nullptr : p->run_block(i);
+}
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out);
 void plan_free(flyx_plan* p);
 
@@ -3031,6 +3049,15 @@ bool resolve_tuning(BackendOptions* r, std::string* why);
 void take_table_counts(BackendOptions* r);
 // A model's row needs, the passes' alignment and the rounds' widest rows (open).
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d);
+// flyx_backend_api::open (open_model.cpp).
+int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out);
+// flyx_backend_api's entries for a resource plan (layouts.cpp).
+int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout);
+int place_weights(flyx_bmodel* m, const flyx_res_layout* layout);
+int enter_prefill(flyx_bmodel* m, const flyx_res_pass_plan* plan);
+int enter_decode(flyx_bmodel* m, const flyx_res_pass_plan* plan);
+// Waits for every stream that reads the model's weights, the rounds' expert cache settled with them.
+void drain_model_weight_streams(flyx_bmodel* m);
 // QSA prefill staging shape and lifetime (runtime/state.cpp; ensure/release require m->prefill_mu held).
 void init_qsa_stage_shape(flyx_bmodel* m);
 bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom);

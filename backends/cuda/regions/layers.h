@@ -202,12 +202,13 @@ void gdn_in_project(const RowView& v, const GdnBlock& g, int R, bool fused);
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused);
 LastLin gdn_last(const RowView& v, const GdnBlock& g);  // its out projection, on the gated norm's rows in act
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
-// screen (HeadBlock::screen, no adapter): the logits the request can choose alone (head_screen_logits).
-void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in = nullptr,
-               const HeadScreen* screen = nullptr);
+// The logits of rows [r0, r0 + n) of x, capped and scaled as the head has them, into v.logits.  screen
+// (HeadBlock::screen, no adapter): the logits the request can choose alone (head_screen_logits).
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16 = false, bool fused = false,
                  const HeadScreen* screen = nullptr);
 void head_score(const Pass& ps, const HeadBlock& h);
+// The logits of the vector the last prompt pass left its head (flyx_seq::head_h), in the session's own first row.
+RowView kept_head_logits(flyx_seq* s, const HeadBlock& h);
 // The sequences whose blocks a block drafter's layers run over together, one or several: sequence i's block is the B
 // rows from i * B of df's buffers.
 struct DraftGroup {
@@ -331,7 +332,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);
 // which moe_layer then takes as they are (Pass::routed_ahead): the launches it makes itself, on the same rows.
 bool moe_route_ahead(const Pass& ps, const MoeBlock& f, bool fused);
 void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
-// The steps of every pass ahead of node i of its plan (regions/plan.cpp: forward_nodes, forward_layer_major, a shared
+// The steps of every pass ahead of node i of its plan (regions/pass.cpp: forward_nodes, forward_layer_major, a shared
 // round's SharedRows::before) on the pass cur, whose residual's state is cur.res: what an earlier node left for a
 // later one lands (a sublayer's pending ShortConv, a deferred scatter of the hyper-connections, a MoE layer's deferred
 // sum of its routed experts' outputs and its shared expert's, a mixer's deferred WRITE) or is dropped (the rows a mix
@@ -615,7 +616,7 @@ void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const
 // attn_layer and the hyper-connection stack's attn_seq (regions/batch_hc.cpp) both ask it: a sequence's rows take
 // one kernel in a round of its own and in a round of several sequences.
 int qsa_decode_tc(const Launch& L);
-// regions/plan.cpp: copy a drafter tap node's rows (residual, final-normed residual, or hyper-connection stream mean)
+// regions/nodes.cpp: copy a drafter tap node's rows (residual, final-normed residual, or hyper-connection stream mean)
 // from `rv` into `paged_dst` (if non-null, with leading dimension `m->hidden` and slot 0) or `rv.b.feats +
 // feats_offset` (with leading dimension `rv.ld_feats` and slot `n.arg0`), starting at row `skip` for `count` rows.
 void run_tap(const flyx_bmodel* m, const RowView& rv, const flyx_node& n, const Block* b, int skip, int count,

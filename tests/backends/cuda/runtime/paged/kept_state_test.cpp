@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Which sequences' state a plan's publish keeps (backends/cuda/runtime/paged/kept_state.h), as enter_pass_plan asks it:
+// Which sequences' state a plan's publish keeps (backends/cuda/runtime/paged/kept_state.h), as enter_plan asks it:
 // the plan's own session's and the direct holds' sequence, each only with state worth keeping, its streams quiesced
 // first.  Then the residency lock around it: a publish beside a restore, a checkpoint or a snapshot.  No GPU.
 #include "backends/cuda/runtime/paged/kept_state.h"
@@ -26,7 +26,7 @@ struct Seq {
   bool kept_state = false;  // flyx_seq::kept_state: what the publish asks
 };
 
-// enter_pass_plan's preserve_resident_kv, step by step as the runner's calls order it: a round launched from position 0
+// enter_plan's keep_state, step by step as the runner's calls order it: a round launched from position 0
 // is kept (and its streams quiesced) before read_result moves the position; a rewind to 0 drops it.  Then a restore
 // holding residency_mu shared: no publish runs until it is done, and the publish then keeps the restored state.
 void session_state_kept() {
@@ -116,7 +116,7 @@ void session_state_kept() {
 // sync_stream before its bytes are the caller's; snapshot_bytes' sync_paged_kv_pointers drains what it queues
 // itself; snapshot_save takes the one shared lock, sizes through the unlocked inner call, materializes and
 // copies, then sync_stream. Beside each, paused with its work queued or its bindings just synced, no publish
-// (unique_lock, enter_pass_plan) takes residency_mu; the publish that follows finds the stream drained, so
+// (unique_lock, enter_plan) takes residency_mu; the publish that follows finds the stream drained, so
 // nothing it remaps is still being read. Two of the paths at once (two sessions) hold the shared lock together
 // and the publish waits for both. The bindings and streams themselves are the real GPU regression's
 // (golden_test's snapshot_through_host and mid_pass_checkpoint on CUDA, with a publish raced against a save).

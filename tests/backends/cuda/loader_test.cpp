@@ -1588,7 +1588,7 @@ void fp8_cache_shapes() {
 
 // A target attention block of 5 query heads a KV head at head dim 128 (Qwen3-14B's), which the FP8 kernels lack: open
 // refuses its cache in FP8 (kv_fp8=1: an explicit --kv fp8), naming the shape, and opens it in binary16 (kv_fp8=0:
-// what the default K/V takes there, core/exec/engine.cpp load_unified).
+// what the default K/V takes there, core/exec/engine_load.cpp load_unified).
 void target_kv_fp8_unsupported_shape() {
   const flyx_backend_api* api = flyx_backend_get_api();
   constexpr int H = 64, HD = 128, NH = 40, NKV = 8;

@@ -12,7 +12,7 @@
 
 namespace flyx::cuda {
 
-// Listed rows of a pass, each counted from the first row of the sub-pass it is in (regions/plan.cpp).
+// Listed rows of a pass, each counted from the first row of the sub-pass it is in (regions/pass.cpp).
 struct SubPassRows {
   std::vector<int32_t> rows;
   std::vector<int> first;  // sub-pass j lists rows [first[j], first[j + 1])

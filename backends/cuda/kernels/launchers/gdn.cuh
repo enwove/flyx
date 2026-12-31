@@ -253,7 +253,7 @@ void gdp_spread(GdnBufs tok, GdnBufs pseudo, int rows, cudaStream_t st);
 // adjacent bf16 planes (each value the float32 one rounded to nearest), values and betas as gdp_spread's.
 // gdp_conv_prep: the conv (+SiLU) of the rows' d.C() channels against win (slot win_sel; the advanced window to
 // win_out_sel; with snap_sel >= 0 the window before row snap_row also to that slot), then gdn_prep's arithmetic,
-// written so.  d at kGdpUpdates updates, dk <= 128 and ck <= 8 (plan.cpp's supported()); `pseudo` a set without slots
+// written so.  d at kGdpUpdates updates, dk <= 128 and ck <= 8 (supported.cpp); `pseudo` a set without slots
 // at d.one_update() with room for the rows (gdp_chunk_fits).
 inline constexpr int kGdpUpdates = 3;
 void gdp_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,

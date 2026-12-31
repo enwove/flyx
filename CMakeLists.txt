@@ -197,7 +197,11 @@ add_library(flyx_core STATIC
   core/modelfile/gguf_format.cpp
   core/modelfile/drafter_dir.cpp
   core/modelfile/peft_dir.cpp
+  core/tokenizer/added_tokens.cpp
+  core/tokenizer/piece_cache.cpp
+  core/tokenizer/pretokenize.cpp
   core/tokenizer/tokenizer.cpp
+  core/tokenizer/tokenizer_load.cpp
   core/grammar/grammar.cpp
   core/render/chat.cpp
   core/render/chat_json.cpp
@@ -279,6 +283,11 @@ add_library(flyx_core STATIC
   core/session/prefix_cache.cpp
   core/session/store.cpp
   core/exec/engine.cpp
+  core/exec/engine_images.cpp
+  core/exec/engine_load.cpp
+  core/exec/engine_passes.cpp
+  core/exec/engine_room.cpp
+  core/exec/engine_rounds.cpp
   core/exec/committed_sessions.cpp
   core/exec/host_keep_monitor.cpp
   core/exec/placement_options.cpp
@@ -286,7 +295,10 @@ add_library(flyx_core STATIC
   core/exec/execution_loop.cpp
   core/exec/budget.cpp
   core/exec/plans.cpp
+  core/exec/bound_weights.cpp
   core/exec/plan_allocator.cpp
+  core/exec/plan_compile.cpp
+  core/exec/plan_publish.cpp
   core/exec/hardware_probe_registry.cpp
   core/exec/generation.cpp
   core/exec/activations.cpp
@@ -316,7 +328,9 @@ target_include_directories(flyx_core PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_D
 target_link_libraries(flyx_core PUBLIC flyx_utf8proc ${CMAKE_DL_LIBS} Threads::Threads)
 target_link_libraries(flyx_core PRIVATE flyx_jinja flyx_xgrammar)
 flyx_for_size(flyx_core FAST
-  core/hub/sha256.cpp core/tokenizer/tokenizer.cpp core/grammar/grammar.cpp core/document/inflate.cpp
+  core/hub/sha256.cpp core/grammar/grammar.cpp core/document/inflate.cpp
+  core/tokenizer/added_tokens.cpp core/tokenizer/piece_cache.cpp core/tokenizer/pretokenize.cpp
+  core/tokenizer/tokenizer.cpp core/tokenizer/tokenizer_load.cpp
   core/vision/image.cpp core/speculation/lookup.cpp
   core/plan/byte_spans.cpp core/plan/piece_runs.cpp core/plan/stage_ring.cpp core/plan/walk_host.cpp
   core/plan/walk_device.cpp core/plan/flat_plan.cpp
@@ -332,7 +346,7 @@ flyx_for_size(flyx_core FAST
   core/plan/move_in_source.cpp core/plan/plan_contents.cpp core/plan/prefill_pricer.cpp
   core/plan/prefill_by_hand.cpp core/plan/prefill_home_pool.cpp core/plan/prefill_stay_home.cpp
   core/plan/prefill_shapes.cpp core/plan/prefill_search.cpp core/plan/prefill_layout.cpp
-  core/exec/plan_allocator.cpp)
+  core/exec/bound_weights.cpp core/exec/plan_allocator.cpp core/exec/plan_compile.cpp core/exec/plan_publish.cpp)
 
 # ---- model definitions and chat formats: core reaches them only through core/interfaces/
 # (interfaces::open_model, interfaces::open_chat); their objects go into the core library, so whatever links

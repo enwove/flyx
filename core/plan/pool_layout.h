@@ -33,6 +33,8 @@
 namespace flyx::plan {
 
 inline constexpr uint64_t kPoolSlotAlignment = 256;
+// `bytes` as a slot of the pool takes them.
+inline uint64_t align_pool_slot(uint64_t bytes) { return (bytes + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1); }
 
 struct PoolSlotLayout {
   int object_id = -1;

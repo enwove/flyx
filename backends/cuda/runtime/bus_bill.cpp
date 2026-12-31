@@ -166,12 +166,9 @@ void BusBill::submitted(const Pass& ps) {
   auto [it, inserted] = geometry_.try_emplace(std::make_pair(ps.p, ps.strata));
   if (inserted) {
     for (size_t i = 0; i < ps.p->nodes.size(); ++i) {
-      const auto* block = ps.p->block[i];
-      if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !block) continue;
-      const auto* a = std::get_if<AttnBlock>(block);
-      const auto* r = std::get_if<RelAttnBlock>(block);
-      if (!a && !r) continue;
-      const auto& b = ps.s->kv.at(size_t(a ? a->kv : r->kv));
+      const int kv = attention_kv(ps.p->run_block(i));
+      if (kv < 0) continue;
+      const auto& b = ps.s->kv.at(size_t(kv));
       if (b.copy_hosted && ps.reads_copy(b))
         it->second.copy_row += 2 * (b.q_group / 16 + b.nkv * sizeof(__half2));
       if (b.vk && ps.reads_cache(b)) {
@@ -202,15 +199,11 @@ void BusBill::committed(int position, int tokens) {
 }
 std::vector<BusBill::Visit> BusBill::visits(const Pass& ps, size_t begin, size_t end) const {
   auto classify = [&](size_t i) {
-    const auto& node = ps.p->nodes[i];
-    const auto* block = ps.p->block[i];
-    if (node.kind != FLYX_NODE_RUN || !block) return FLYX_BUS_OTHER;
+    const Block* block = ps.p->run_block(i);
     if (const auto* m = std::get_if<MoeBlock>(block); m && !m->paged_groups.empty())
       return FLYX_BUS_COLD_EXPERTS;
-    const auto* a = std::get_if<AttnBlock>(block);
-    const auto* r = std::get_if<RelAttnBlock>(block);
-    if (a || r) {
-      const auto& kv = ps.s->kv.at(size_t(a ? a->kv : r->kv));
+    if (const int cache = attention_kv(block); cache >= 0) {
+      const auto& kv = ps.s->kv.at(size_t(cache));
       if (kv.copy_hosted && ps.reads_copy(kv)) return FLYX_BUS_HOSTED_COPIES;
       if (kv.vk && ps.reads_cache(kv) && ps.s->position > kv.device_positions) return FLYX_BUS_EXACT_HOST_ROWS;
     }

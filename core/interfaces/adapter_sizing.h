@@ -2,7 +2,7 @@
 // The device elements a model's low-rank adapters (flyx_lora) take where a backend uploads them, as the models' trees
 // count them: not at their stored size, while the load holds them padded.
 //
-// As uploaded (backends/cuda/loader/bind.cpp block_adapters / moe_adapters): each active linear's rank padded
+// As uploaded (backends/cuda/loader/adapters.h block_adapters / moe_adapters): each active linear's rank padded
 // individually to a multiple of 8 (padded_rank, which that loader pads by), the a's rows past its stored rank and the
 // b's columns zeros; linears with rank 0 are omitted (zero bytes); each non-empty piece on 128 bf16 elements
 // (256 bytes).

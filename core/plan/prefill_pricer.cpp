@@ -12,33 +12,6 @@ using interfaces::ManifestOrder;
 using interfaces::ManifestRequest;
 using interfaces::ResourceManifest;
 
-namespace {
-
-// A plan's decisions as PlanAllocator::prepare reads them for each pass it binds: its manifest's ids when it carries
-// one, else its layout hash, a manual plan's rules or its key sets; a manual plan's rules also with a manifest, where
-// they leave its residents' moves_off open to completion by key (walk_projection.h).  Manual is the plan's explicit
-// origin (manual_origin, set only by the hand-plan entry), never inferred from its hand_plan content: an automatic
-// winner's exported hand_plan is a serialization, and an all-default manual plan is still manual.  A quote of it
-// projects what a bind projects.
-WalkSource bind_source_of(const UnifiedPlan& p, uint32_t active_classes_mask) {
-  WalkSource s;
-  s.phase = p.phase;
-  s.walk_plan = &p.walk_plan;
-  s.manifest = p.manifest.get();
-  s.layout_hash = p.layout_hash;
-  s.shape = p.shape;
-  s.hashed_classes_mask = active_classes_mask;
-  s.kv_indexed = p.kv_indexed;
-  s.resident_keys = &p.resident_keys;
-  s.host_read_keys = &p.host_read_keys;
-  s.host_compute_keys = &p.host_compute_keys;
-  s.off_gpu_keys = &p.off_gpu_keys;
-  s.hand_plan = p.manual_origin ? &p.hand_plan : nullptr;
-  return s;
-}
-
-}  // namespace
-
 PrefillPricer::PrefillPricer(const PlanRequest& req, int rows, const UnifiedPlan& decode_plan,
                              const MoveInSource& move_src, BudgetForShapeQueryFn budget_for_shape)
     : req_(req), decode_plan_(decode_plan), move_src_(move_src), budget_for_shape_(std::move(budget_for_shape)) {
@@ -115,7 +88,7 @@ PrefillQuote PrefillPricer::quote(const UnifiedPlan& p, std::shared_ptr<const Re
     q.error = err;
     return q;
   }
-  q = pricing->quote(bind_source_of(p, req_.state.active_classes_mask), walked, walked_with);
+  q = pricing->quote(bind_source_of(p, p.shape, req_.state.active_classes_mask), walked, walked_with);
   q.first = {};
   return q;
 }

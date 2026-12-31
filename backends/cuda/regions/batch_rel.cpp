@@ -405,9 +405,7 @@ bool rel_commit(SharedRows& sr) {
 // The stack's blocks (relative attention and MoE: rel_attn_layer and moe_layer) and the AttnRes and loop nodes
 // (RES_RESET, LOOP_PRELUDE, LOOP_NEXT, RES_MIX) on every row.
 bool rel_takes(const flyx_node& n, const Block* b) {
-  return (n.kind == FLYX_NODE_RUN && b &&
-          (std::holds_alternative<RelAttnBlock>(*b) || std::holds_alternative<MoeBlock>(*b))) ||
-         bank_node(n);
+  return (n.kind == FLYX_NODE_RUN && is_a<RelAttnBlock, MoeBlock>(b)) || bank_node(n);
 }
 
 // The sequences' accepts and commit (the plans' targets are the same nodes: shares_round) in one launch each for all
@@ -432,13 +430,11 @@ bool rel_round_target(const flyx_plan* p) {
     const Block* b = p->block[k];
     switch (n.kind) {
       case FLYX_NODE_RUN:
-        if (!b || !(std::holds_alternative<EmbedBlock>(*b) || std::holds_alternative<RelAttnBlock>(*b) ||
-                    std::holds_alternative<MoeBlock>(*b) || (std::holds_alternative<HeadBlock>(*b) && !n.arg0)))
-          return false;
+        if (!is_a<EmbedBlock, RelAttnBlock, MoeBlock>(b) && !(is_a<HeadBlock>(b) && !n.arg0)) return false;
         break;
       case FLYX_NODE_TAP:
       case FLYX_NODE_CONTEXT:
-        if (!b || !std::holds_alternative<DSparkBlock>(*b)) return false;
+        if (!is_a<DSparkBlock>(b)) return false;
         break;
       case FLYX_NODE_RES_RESET:
       case FLYX_NODE_LOOP_PRELUDE:
@@ -486,8 +482,7 @@ bool rel_one_launch(const BatchPass& bp) {
   for (const signed char kernels : m->batch->seq_kernels)
     if (kernels < 0) return false;
   for (size_t k = target_start(p); k < p->nodes.size(); ++k) {
-    const Block* b = p->block[k];
-    if (p->nodes[k].kind != FLYX_NODE_RUN || !b) continue;
+    const Block* b = p->run_block(k);
     const bool fused = !generic_impl(p->impl[k]);
     if (const auto* f = std::get_if<MoeBlock>(b)) {
       if (f->post_conv && !(fused && post_conv_pends(bp.v.b, f->hidden))) return false;

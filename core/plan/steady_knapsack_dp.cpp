@@ -6,10 +6,10 @@
 #include <limits>
 #include <numeric>
 
+#include "core/plan/pool_layout.h"
+
 namespace flyx::plan {
 namespace {
-
-uint64_t align256(uint64_t b) { return (b + 255ull) & ~255ull; }
 
 // One equal-size slot per expert. Diminishing marginal gains mean that the largest N gains
 // already form legal prefixes. Require exact agreement with the capacity grid used to price KV.
@@ -205,7 +205,7 @@ KnapsackGroup build_moe_knapsack_group(const MoeLayerCurveInput& layer, int deco
   std::vector<uint64_t> prefix_bytes(n + 1, 0);
   for (size_t m = 0; m <= n; ++m) {
     grp.full_gain_curve[m] = std::max(0.0, f0 - f[m]);
-    if (m > 0) prefix_bytes[m] = align256(prefix_bytes[m - 1]) + layer.object_bytes[m - 1];
+    if (m > 0) prefix_bytes[m] = align_pool_slot(prefix_bytes[m - 1]) + layer.object_bytes[m - 1];
   }
 
   // Select up to `max_choices` prefix counts (always including 0 and n so the all-resident cliff is always exact).
@@ -240,7 +240,7 @@ KnapsackGroup build_binary_knapsack_group(int tag, std::vector<int> object_ids, 
   grp.object_ids = std::move(object_ids);
   grp.object_bytes = std::move(object_bytes);
   uint64_t total_b = 0;
-  for (uint64_t b : grp.object_bytes) total_b = align256(total_b) + b;
+  for (uint64_t b : grp.object_bytes) total_b = align_pool_slot(total_b) + b;
   const double g = std::max(0.0, gain_ms);
   grp.choices.push_back({0, 0, 0.0});
   if (!grp.object_ids.empty() && total_b > 0) {
@@ -267,7 +267,7 @@ SteadyKnapsackResult solve_steady_knapsack_dp(const std::vector<KnapsackGroup>& 
   double all_gain = 0.0;
   for (const auto& g : groups) {
     if (!g.choices.empty()) {
-      all_bytes = align256(all_bytes) + g.choices.back().bytes;
+      all_bytes = align_pool_slot(all_bytes) + g.choices.back().bytes;
       all_gain += g.choices.back().gain_ms;
     }
   }
@@ -337,7 +337,7 @@ SteadyKnapsackResult solve_steady_knapsack_dp(const std::vector<KnapsackGroup>& 
     const int ci = std::clamp<int>(pick[gi * W + size_t(cur_b)], 0, int(groups[gi].choices.size()) - 1);
     const auto& ch = groups[gi].choices[size_t(ci)];
     res.chosen_prefix[gi] = ch.prefix_count;
-    used_bytes = align256(used_bytes) + ch.bytes;
+    used_bytes = align_pool_slot(used_bytes) + ch.bytes;
     const int cb = (ch.bytes == 0) ? 0 : int((ch.bytes + step - 1) / step);
     cur_b = std::max(0, cur_b - cb);
   }
@@ -358,7 +358,7 @@ SteadyKnapsackResult solve_steady_knapsack_dp(const std::vector<KnapsackGroup>& 
 
       if (grp.is_moe && grp.full_gain_curve.size() == size_t(max_m + 1)) {
         const uint64_t add_b = grp.object_bytes[size_t(cur_m)];
-        const uint64_t next_used = align256(used_bytes) + add_b;
+        const uint64_t next_used = align_pool_slot(used_bytes) + add_b;
         if (next_used > capacity_bytes) continue;
         const double dg = std::max(0.0, grp.full_gain_curve[size_t(cur_m + 1)] - grp.full_gain_curve[size_t(cur_m)]);
         const double dens = (add_b > 0) ? (dg / double(add_b)) : 0.0;
@@ -370,7 +370,7 @@ SteadyKnapsackResult solve_steady_knapsack_dp(const std::vector<KnapsackGroup>& 
         }
       } else if (!grp.is_moe && cur_m == 0 && grp.choices.size() >= 2) {
         const uint64_t add_b = grp.choices[1].bytes;
-        const uint64_t next_used = align256(used_bytes) + add_b;
+        const uint64_t next_used = align_pool_slot(used_bytes) + add_b;
         if (next_used > capacity_bytes) continue;
         const double dg = grp.choices[1].gain_ms;
         const double dens = (add_b > 0) ? (dg / double(add_b)) : 0.0;
@@ -384,7 +384,7 @@ SteadyKnapsackResult solve_steady_knapsack_dp(const std::vector<KnapsackGroup>& 
     }
     if (best_gi < 0) break;
     res.chosen_prefix[size_t(best_gi)] = best_next_m;
-    used_bytes = align256(used_bytes) + best_add_bytes;
+    used_bytes = align_pool_slot(used_bytes) + best_add_bytes;
   }
 
   // Recompute exact total gain after residual polish.

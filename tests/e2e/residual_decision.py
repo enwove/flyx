@@ -38,7 +38,7 @@ import tempfile
 from pathlib import Path
 
 LINE = "prefill passes of more than 16 rows keep the residual in "
-REFUSED = "NVFP4 inputs, which this device or build cannot compute"  # backends/cuda/backend.cpp: nvfp4_inputs
+REFUSED = "NVFP4 inputs, which this device or build cannot compute"  # backends/cuda/open_model.cpp: nvfp4_inputs
 NARROW = "NVFP4 inputs need K a multiple of 128"  # the CUDA backend, for the tiny Qwen3.5's widths
 REFERENCE = "cpu_ref"  # the float64 backend
 NARROW_FILES = {("cuda", "tiny_nvfp4.flyx")}  # where a refusal for K is the answer

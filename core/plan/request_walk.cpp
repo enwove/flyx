@@ -74,6 +74,23 @@ void stamp_walk_contract(UnifiedPlan* out, const WalkOptions& wopt, uint64_t car
   out->walk_carried_prefill_bytes = carried_prefill_bytes;
 }
 
+WalkSource bind_source_of(const UnifiedPlan& p, const HandPlanShape& shape, uint32_t active_classes_mask) {
+  WalkSource s;
+  s.phase = p.phase;
+  s.walk_plan = &p.walk_plan;
+  s.manifest = p.manifest.get();
+  s.layout_hash = p.layout_hash;
+  s.shape = shape;
+  s.hashed_classes_mask = active_classes_mask;
+  s.kv_indexed = p.kv_indexed;
+  s.resident_keys = &p.resident_keys;
+  s.host_read_keys = &p.host_read_keys;
+  s.host_compute_keys = &p.host_compute_keys;
+  s.off_gpu_keys = &p.off_gpu_keys;
+  s.hand_plan = p.manual_origin ? &p.hand_plan : nullptr;
+  return s;
+}
+
 HostTierFacts host_tier_facts_of(const RuntimeStateSnapshot& st) {
   HostTierFacts f;
   f.session_pinned_keys = &st.session_pinned_keys;

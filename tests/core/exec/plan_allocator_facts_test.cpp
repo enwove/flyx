@@ -1706,7 +1706,7 @@ void test_decode_pool_room_published_to_backend() {
   }
   {
     // Temporarily zeroing decode_pool_fragment_bytes during load-time retry compacts strictly to ceiling, and
-    // restoring it afterwards keeps CompileKey unchanged so matches_active / try_active_decode still hits.
+    // restoring it afterwards keeps CompileKey unchanged so active_bind / try_active_decode still hits.
     Fixture f;
     const UnifiedPlan wide = make_plan(1, 1, {0, 1, 2, 3}, true, 0xD008);
     const UnifiedPlan compact = make_plan(1, 1, {0, 1}, true, 0xD009);

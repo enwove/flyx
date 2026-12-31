@@ -536,7 +536,7 @@ PoolLayout build_pool_layout(const ResourceManifest& m, const PoolLayoutRequest&
 
 uint64_t decode_pool_fragment_bytes(const std::vector<uint64_t>& largest_expert_bytes) {
   uint64_t room = 0;
-  for (const uint64_t b : largest_expert_bytes) room += (b + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1);
+  for (const uint64_t b : largest_expert_bytes) room += align_pool_slot(b);
   return room;
 }
 

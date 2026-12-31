@@ -126,8 +126,8 @@ bool takes_q8(const Block& blk) {
 }
 
 // Hyper-connection projections the load made Q8_0 (BackendOptions::hc_quant: 1, or auto on a quantized model;
-// loader/bind.cpp resolve_hc_quant). Their 8-bit inputs set RowNeeds::q8 for the whole model, so every op's carve
-// stages 8-bit rows (scratch_bytes' q8 parts: past 16 rows the prefill GEMMs' 24 MiB of partial sums). A model's
+// loader/bind_drafters.cpp resolve_hc_quant). Their 8-bit inputs set RowNeeds::q8 for the whole model, so every op's
+// carve stages 8-bit rows (scratch_bytes' q8 parts: past 16 rows the prefill GEMMs' 24 MiB of partial sums). A model's
 // generic sizing takes q8 from its file's weight activations (FLYX_ACT_Q8), which say nothing of a conversion the
 // backend chose. The test is the effective quantization, not the option: auto keeping a float file's projections,
 // or a model without hyper-connections, made none.
@@ -402,7 +402,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
     if (const auto* g = std::get_if<GdnBlock>(&b)) n.fp4 = n.fp4 && planes(g->w_in) && planes(g->w_out);
     else if (const auto* a = std::get_if<AttnBlock>(&b)) n.fp4 = n.fp4 && planes(a->w_in) && planes(a->w_out);
     else if (const auto* f = std::get_if<MlpBlock>(&b)) n.fp4 = n.fp4 && planes(f->w_gu) && planes(f->w_down);
-    else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) n.fp4 = false;
+    else if (is_a<RelAttnBlock, MoeBlock>(&b)) n.fp4 = false;
   }
   // Settled here once, so a prefill workspace quote reads them without a look over the blocks.
   n.load_q8 = hc_made_q8(m, n) || (n.q8_drafter && !n.q8_target);

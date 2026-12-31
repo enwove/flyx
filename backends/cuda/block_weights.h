@@ -12,8 +12,9 @@
 namespace flyx::cuda {
 
 // `f` takes each Lin, ExpertMat, BlockMat and plain address (T*&; a norm's are addresses) of a block, bound or null.
-// Not here: adapters, which have an allocation of their own (loader/bind.cpp AdapterCarve), the 1-bit copies of a head
-// (SignHead, runtime/paged/pack_sign_heads.cpp), the vision encoder's, and what a MoE block says of its paged experts.
+// Not here: adapters, which have an allocation of their own (loader/adapters.h AdapterCarve), the 1-bit copies of a
+// head (SignHead, runtime/paged/pack_sign_heads.cpp), the vision encoder's, and what a MoE block says of its paged
+// experts.
 template <class F>
 struct WeightVisitor {
   F& f;

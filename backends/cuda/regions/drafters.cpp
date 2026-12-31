@@ -1123,7 +1123,7 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {
   // prefill past its ring the last ring rows of the whole pass alone (op_sizing::ring_context_rows; of a layer-major
   // sub-pass, those of its enclosing pass in it) -- every earlier row's slot (pos % ring) a later row of the same pass
   // overwrites, and each row's K and V its own taps' alone, so the ring holds the same bits either way.  The rows
-  // node_rows priced this node's step and carve for (regions/plan.cpp), as the manifest's drafter_context step.
+  // node_rows priced this node's step and carve for (regions/pass_steps.cpp), as the manifest's drafter_context step.
   int first = paged ? paged->tap_skip_rows : 0;
   if (paged && (paged->tap_rows <= 0 || first + paged->tap_rows != R))
     throw std::logic_error("draft_context: a paged context step over rows its taps do not hold");

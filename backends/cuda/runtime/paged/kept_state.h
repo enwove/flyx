@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Which sequences' state on the paged K/V and recurrent-state objects a plan's publish keeps (backend.cpp
-// enter_pass_plan's preserve_resident_kv).  Plain C++: tested without a GPU
+// Which sequences' state on the paged K/V and recurrent-state objects a plan's publish keeps (layouts.cpp
+// enter_plan's keep_state).  Plain C++: tested without a GPU
 // (tests/backends/cuda/runtime/paged/kept_state_test.cpp).
 #pragma once
 

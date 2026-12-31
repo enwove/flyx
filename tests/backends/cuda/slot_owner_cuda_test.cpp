@@ -238,7 +238,7 @@ std::vector<uint8_t> rt_pattern(size_t n, uint32_t seed) {
   return v;
 }
 
-// enter_pass_plan's preserve decision, for real: backend.cpp asks publish_keeps_state (each live sequence's kept_state
+// enter_plan's keep_state, for real: layouts.cpp asks publish_keeps_state (each live sequence's kept_state
 // under active_seqs_mu, quiescing its streams) before every publish.  The only stand-in here is stream ownership:
 // production writes on the owner's streams, this test on its own compute stream, synchronized below before the ask
 // (the quiesce lambda still runs owner's own streams, all null on a hand sequence).  The live list and the kept_state

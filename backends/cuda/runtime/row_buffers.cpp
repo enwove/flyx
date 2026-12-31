@@ -708,7 +708,7 @@ size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_ro
       any_rel_moe = true;
       peak = std::max(peak, carve_prefill_workspace(m, R, enclosing_rows, WorkspaceOpKind::moe, false,
                                                     f->loop_rank > 0, f->n_experts, nullptr, nullptr));
-    } else if (std::holds_alternative<EmbedBlock>(blk) || std::holds_alternative<HeadBlock>(blk)) {
+    } else if (is_a<EmbedBlock, HeadBlock>(&blk)) {
       peak = std::max(peak, carve_prefill_workspace(m, R, enclosing_rows, WorkspaceOpKind::res_mix, false, false, 0,
                                                     nullptr, nullptr));
     } else if (std::holds_alternative<DSparkBlock>(blk)) {
@@ -738,10 +738,10 @@ bool hc_phase_in_step(const flyx_bmodel* m, int phase) {
   return false;
 }
 
-// A drafter whose context runs as a paged prefill step (regions/plan.cpp is_paged_drafter_context).
+// A drafter whose context runs as a paged prefill step (regions/pass_steps.cpp is_paged_drafter_context).
 bool has_paged_drafter_context(const flyx_bmodel* m) {
   for (const Block& blk : m->blocks) {
-    if (std::holds_alternative<DSparkBlock>(blk) || std::holds_alternative<DFlashBlock>(blk)) return true;
+    if (is_a<DSparkBlock, DFlashBlock>(&blk)) return true;
   }
   return false;
 }

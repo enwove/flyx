@@ -47,10 +47,8 @@ struct PleRows {
 
 // The vocabulary of the head the plan scores with.
 int scored_vocab(const flyx_plan* p, const flyx_bmodel* m) {
-  for (size_t i = 0; i < p->nodes.size(); ++i)
-    if (p->nodes[i].kind == FLYX_NODE_RUN && p->nodes[i].arg0 && p->block[i])
-      if (const auto* head = std::get_if<HeadBlock>(p->block[i])) return head->vocab;
-  return m->vocab;
+  const HeadBlock* const head = last_row_head(p);
+  return head ? head->vocab : m->vocab;
 }
 
 int refuse_score(const flyx_plan* p, const flyx_bmodel* m, const flyx_prefill_input& in) {
@@ -223,7 +221,8 @@ int PromptPass::settle() {
   leave_lead(s_);
   late_before(s_, n_, false);  // a checkpoint's rings this pass's rows would reach, ahead of it
   // The pass's context step writes its rows after every row before them.  A prefill plan's publish settled the rows
-  // kept before it (enter_pass_plan: its weights may have no pages here); these were kept with none published since.
+  // kept before it (layouts.cpp enter_plan: its weights may have no pages here); these were kept with none published
+  // since.
   settle_kept(s_);
   settle_fold(s_);  // the pass's gated delta nets start from the last round's state
   if (!flyx_room(s_->position + n_, s_->max_ctx)) return fail("context is full");

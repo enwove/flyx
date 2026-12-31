@@ -3077,7 +3077,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
         auto data = [&](int w) { return static_cast<double*>(const_cast<void*>(m->W[size_t(w)]->data)); };
         auto numel = [&](int w) { return m->W[size_t(w)]->nbytes / sizeof(double); };
         // An adapter's rows (or columns) in another layout than its weight's: reordered to the weight's, as the CUDA
-        // backend uploads them (loader/bind.cpp); src(i) the adapter's row (column) that is the weight's i-th.
+        // backend uploads them (loader/adapters.cpp); src(i) the adapter's row (column) that is the weight's i-th.
         auto rows = [&](int w, const std::function<size_t(size_t)>& src) {
           const size_t R = size_t(m->W[size_t(w)]->shape[0]), K = size_t(m->W[size_t(w)]->shape[1]);
           std::vector<double> old(data(w), data(w) + R * K);
@@ -3133,7 +3133,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
               (ta->ndim != 2 || tb->ndim != 2 || ta->shape[0] != l[j].rank || ta->shape[1] != in_dims[j] ||
                tb->shape[0] != out_dims[j] || tb->shape[1] != l[j].rank))
             throw std::runtime_error(blk + ": an attention adapter whose shape does not match its linear");
-          // The CUDA backend uploads an f16 or f32 adapter as bf16 (loader/bind.cpp block_lora): the same rounding.
+          // The CUDA backend uploads an f16 or f32 adapter as bf16 (loader/adapters.cpp block_lora): the same rounding.
           for (int w : {l[j].a, l[j].b})
             if (desc->weights[w].t->dtype != FLYX_DT_BF16)
               for (size_t e = 0; e < numel(w); ++e) data(w)[e] = flyx::ops::round_bf16(data(w)[e]);

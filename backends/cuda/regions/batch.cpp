@@ -152,15 +152,6 @@ void attn_rows(const BatchPass& bp, const Pass& all, const AttnBlock& a, bool fu
   attn_out_project(all, a, R, split, fused);
 }
 
-// The head's logits of every row.
-void head_logits_rows(const BatchPass& bp, const HeadBlock& h) {
-  const RowView& v = bp.v;
-  flyx_bmodel* m = bp.seq[0].s->m;
-  head_logits(h, v, 0, bp.rows, false, m->opt.fusion);
-  if (h.softcap > 0.f || h.logit_scale != 1.f)
-    softcap_rows(v.logits, h.vocab, h.vocab, bp.rows, h.softcap, v.L.st, h.logit_scale);
-}
-
 // Each sequence's penalties and choice among its rows of those logits, which each sequence launches itself: side by
 // side where the model keeps a stream a sequence (abreast).
 void choose_tokens(const BatchPass& bp, const HeadBlock& h) {
@@ -440,8 +431,7 @@ bool batch_takes(const flyx_plan* p, bool check_residency) {
       // CPU/hybrid/pageable cold paths.
       if (e->body_only || e->post_conv || e->sconv >= 0 || e->res_query || e->loop_rank > 0) return false;
       if (check_residency && (e->paged_any_cpu_compute || e->paged_any_pageable_cold)) return false;
-    } else if (!std::holds_alternative<EmbedBlock>(*b) && !std::holds_alternative<PerLayerInputBlock>(*b) &&
-               !std::holds_alternative<HeadBlock>(*b)) {
+    } else if (!is_a<EmbedBlock, PerLayerInputBlock, HeadBlock>(b)) {
       return false;
     }
   }
@@ -515,7 +505,7 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
     const bool fused = !generic_impl(p0->impl[k]);
     // The rows' pass runs the rows' nodes (rows_node), the other nodes come after it.  The embedding's and the
     // head's are each sequence's own launches around the rows': its rows' tokens before, its choice after.
-    if (const auto* e = n.kind == FLYX_NODE_RUN ? std::get_if<EmbedBlock>(b) : nullptr) {
+    if (const auto* e = std::get_if<EmbedBlock>(p0->run_block(k))) {
       if (before) row_tokens(bp);
       if (rows) {
         shared.before(k);
@@ -523,10 +513,10 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
       }
       continue;
     }
-    if (const auto* h = n.kind == FLYX_NODE_RUN && !n.arg0 ? std::get_if<HeadBlock>(b) : nullptr) {
+    if (const auto* h = std::get_if<HeadBlock>(p0->run_block(k)); h && !n.arg0) {
       if (rows) {
         shared.before(k);
-        head_logits_rows(bp, *h);
+        head_logits(*h, bp.v, 0, bp.rows, false, bp.seq[0].s->m->opt.fusion);
       }
       if (after) choose_tokens(bp, *h);
       continue;
@@ -540,8 +530,8 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
       all.v = bp.v;
       all.direct_expert_epoch = bp.direct_expert_epoch;
       all.res = &res_state;
-      if (k + 1 < p0->nodes.size() && p0->nodes[k + 1].kind == FLYX_NODE_RUN && p0->block[k + 1]) {
-        all.next_block = p0->block[k + 1];
+      if (k + 1 < p0->nodes.size() && p0->run_block(k + 1)) {
+        all.next_block = p0->run_block(k + 1);
         all.next_fused = !generic_impl(p0->impl[k + 1]);
         if (all.next_fused) all.next_fused_attn = std::get_if<AttnBlock>(all.next_block);
       }
@@ -602,7 +592,7 @@ bool needs_stack(const flyx_bmodel* m) {
 // Whether the model's paged weights are on the device under the live decode plan, for a round of several sequences:
 // every block's object and every expert group, whether a member's plan runs the block or not.  shared_round_rows asks
 // first, at each launch, under launch_batch's shared hold of the model's residency lock; the plan operations place
-// the weights and bind them under that lock held exclusive (enter_pass_plan's outer handler, without the lock,
+// the weights and bind them under that lock held exclusive (enter_plan's outer handler, without the lock,
 // may move weights' pinned copies to pageable memory and binds nothing).  The terms, each with what it stands for:
 //   decode_plan, first: the other terms read what a bind wrote (paged::bind_paged_weights), and that is the decode
 //     plan's only while it is the live plan of a model whose weights are paged objects (paged::has_paged_weights).
@@ -690,11 +680,9 @@ bool rows_apart(const flyx_plan* p, const SharedStack& stack) {
       continue;
     }
     if (head || own) return false;  // (a node of the rows after the head, or after one of a sequence's own)
-    const Block* b = p->block[k];
-    if (n.kind != FLYX_NODE_RUN || !b) continue;
-    if (std::holds_alternative<HeadBlock>(*b)) head = true;
-    else if (!std::holds_alternative<EmbedBlock>(*b) && (generic_impl(p->impl[k]) || !stack.takes(n, b)))
-      return false;
+    const Block* b = p->run_block(k);
+    if (is_a<HeadBlock>(b)) head = true;
+    else if (b && !is_a<EmbedBlock>(b) && (generic_impl(p->impl[k]) || !stack.takes(n, b))) return false;
   }
   return head;
 }

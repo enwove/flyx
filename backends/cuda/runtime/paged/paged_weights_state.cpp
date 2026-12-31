@@ -155,7 +155,8 @@ void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, si
 
 // The MTP layer whose weights are drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal):
 // every valid MTP block (HC or non-HC, dense MLP or MoE, shared or own embed/head).  The CUDA bind unpacks the same
-// blocks (loader/bind.cpp, mtp_part_blocks_of), and the prefill traversal opens its context as a drafter context step.
+// blocks (loader/bind_drafters.cpp, mtp_part_blocks_of), and the prefill traversal opens its context as a drafter
+// context step.
 int mtp_part_block(const flyx_bmodel* m) {
   const int at = m ? m->drafters.block_of(DrafterKind::kMtp) : -1;
   if (at < 0 || size_t(at) >= m->blocks.size()) return -1;
@@ -167,9 +168,7 @@ int mtp_part_block(const flyx_bmodel* m) {
   if (t->has_hc && (!is_hc(t->hc_attn) || !is_hc(t->hc_ffn) || !is_hc(t->hc_head))) return -1;
   if (t->attn < 0 || size_t(t->attn) >= m->blocks.size() || !std::holds_alternative<AttnBlock>(m->blocks[size_t(t->attn)]))
     return -1;
-  if (t->mlp < 0 || size_t(t->mlp) >= m->blocks.size() ||
-      (!std::holds_alternative<MlpBlock>(m->blocks[size_t(t->mlp)]) &&
-       !std::holds_alternative<MoeBlock>(m->blocks[size_t(t->mlp)])))
+  if (t->mlp < 0 || size_t(t->mlp) >= m->blocks.size() || !is_a<MlpBlock, MoeBlock>(&m->blocks[size_t(t->mlp)]))
     return -1;
   return at;
 }
@@ -255,17 +254,9 @@ int paged_sign_head_drafter_part(const flyx_bmodel* m, const std::vector<Drafter
     for (int bi : part_blocks[k].blocks) {
       if (bi < 0 || size_t(bi) >= m->blocks.size()) continue;
       const Block& blk = m->blocks[size_t(bi)];
-      if (std::holds_alternative<MtpBlock>(blk) || std::holds_alternative<DFlashBlock>(blk) ||
-          std::holds_alternative<DSparkBlock>(blk) || std::holds_alternative<Eagle4Block>(blk)) {
-        has_context_header = true;
-      }
-      if (std::holds_alternative<DFlashLayer>(blk) || std::holds_alternative<KvSharedMtpBlock>(blk) ||
-          std::holds_alternative<MlpBlock>(blk) || std::holds_alternative<MoeBlock>(blk)) {
-        has_decode_only = true;
-      }
-      if (const auto* hc = std::get_if<HcBlock>(&blk); hc && hc->phase == FLYX_HC_COLLAPSE) {
-        has_decode_only = true;
-      }
+      if (is_a<MtpBlock, DFlashBlock, DSparkBlock, Eagle4Block>(&blk)) has_context_header = true;
+      if (is_a<DFlashLayer, KvSharedMtpBlock, MlpBlock, MoeBlock>(&blk)) has_decode_only = true;
+      if (const auto* hc = std::get_if<HcBlock>(&blk); hc && hc->phase == FLYX_HC_COLLAPSE) has_decode_only = true;
     }
     if (has_decode_only && !has_context_header) return int(k);
   }

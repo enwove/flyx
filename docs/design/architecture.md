@@ -50,16 +50,19 @@ models/               Architecture descriptions (blocks, weights, state) and Pro
   formats/            Bidirectional chat formats: detection, reply parsing (tags/calls), XGrammar structural tags,
                       and byte-identical native renderers (qwen35.cpp; mistral.cpp, NemoChonk's)
 backends/cpu_ref/     Independent float64 reference backend (shared library)
-backends/cuda/        CUDA 13 backend (shared library): backend.h, blocks.h, backend.cpp, options.cpp, drafter_family.h (the
-                      drafters by paradigm: step MTP / KV-shared MTP / EAGLE-4, block DFlash2 / DSpark /
-                      DSpine; the model's table of their blocks and a sequence's scratch for them)
+backends/cuda/        CUDA 13 backend (shared library): backend.h, blocks.h, backend.cpp, open_model.cpp, layouts.cpp,
+                      options.cpp, drafter_family.h (the drafters by paradigm: step MTP / KV-shared MTP /
+                      EAGLE-4, block DFlash2 / DSpark / DSpine; the model's table of their blocks and a
+                      sequence's scratch for them)
   kernels/            CUDA kernels by op family (gemm*, attention*, gdn*, rows, sampling, draft, tree, vision);
                       launchers/ declares the public launchers, a header a family, which its kernels include
                       (kernels.cuh: all of them, for the runtime and the tests); common/ holds device.cuh, launch.h
   regions/            Generic and fused region implementations, a file a kind of layer (attention.cpp, rel_attention.cpp,
                       gdn.cpp, hc.cpp, mlp.cpp, moe.cpp, adapters.cpp, drafters.cpp, head.cpp; layers.cpp and
                       layer_parts.h what they share), a GEMM on a weight (linear.cpp), rounds of several sessions
-                      (batch.cpp, batch_hc.cpp, batch_rel.cpp) and the plans (plan.cpp)
+                      (batch.cpp, batch_hc.cpp, batch_rel.cpp), which blocks the kernels take (supported.cpp),
+                      the plans (plan.cpp), a prefill pass's steps (pass_steps.cpp), and a plan run (pass.cpp;
+                      nodes.cpp a node's generic implementation)
   runtime/            Sequence buffers (state.cpp), a sequence's K/V caches and recurrent state (session_state.cpp:
                       kv_cache_rules.h what each cache is, kv_tier_plan.h where its positions go, kv_cache_alloc.h,
                       kv_spill_buffers.h), VMM K/V mapping (tiers.cpp), prompt passes (prompt_pass.cpp), CUDA-graph
