@@ -1966,6 +1966,21 @@ void copy_for(flyx_seq* s, int strata, int rows, int anchor) {
   if (!copy_only) s->staged(int(std::min<long long>(reach, s->cap)));
 }
 
+void RoundPass::set_head(const flyx_gen_params* g) {
+  ps.pen = penalized(g);
+  ps.relaxed = ps.p->width > 0 && relaxed(g);
+  ps.want_logprobs = g->want_logprobs != 0;
+  // A conditional graph can screen if its first (smallest) checkpoint fits. The head checks each branch's
+  // actual rows, so larger checkpoints and a whole round after capture failure still compute every logit.
+  const int least_rows = device_stops ? ps.p->checkpoints.front() + 1 : ps.rows;
+  ps.screen = ps.s->m->opt.head_screen && ps.p->has_draft && !ps.pen && !ps.relaxed && !ps.want_logprobs &&
+              least_rows <= kHeadScreenRows;
+  // A screened graph serves greedy and sampled requests alike, including when prewarmed. A wide round also
+  // needs both ways: choosing just one 16 rows at a time can differ from its plan's count by over kGraphHeadNodes.
+  ps.choose = ps.screen || ps.rows > FLYX_MAX_ROWS ? ChooseBy::either
+                                                  : g->temperature > 0.f ? ChooseBy::sampled : ChooseBy::greedy;
+}
+
 namespace {
 
 const flyx_stop_policy* set_stop_policy(flyx_seq* s, const flyx_plan* p, const flyx_gen_params* g) {
@@ -2037,18 +2052,10 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (p->tree) set_tree(s, p, g);
   if (p->drafted_tree) set_tree_calibration(s, g);
   const flyx_stop_policy* policy = p->adaptive() ? set_stop_policy(s, p, g) : nullptr;
-  RoundPass r{Pass{p, s, p->width + 1, true, false, penalized(g)}, {}, 0};
+  RoundPass r{Pass{p, s, p->width + 1, true, false}, {}, 0};
   r.policy = policy;
   r.device_stops = adaptive_graph::can_stop(s, p);
-  r.ps.relaxed = p->width > 0 && relaxed(g);
-  r.ps.want_logprobs = g->want_logprobs != 0;
-  r.ps.screen = p->has_draft && !r.ps.pen && !r.ps.relaxed && !r.ps.want_logprobs && r.ps.rows <= kHeadScreenRows;
-  // A narrow round's head chooses the request's way alone (set_gen's G->temperature), a wide one's either way: its
-  // 16 rows at a time would differ from its plan's count by more than kGraphHeadNodes.  Where a target's Q8_0 head is
-  // held as planes (BackendOptions::head_screen), a round that screens it (Pass::screen) chooses either way too: its
-  // one graph serves greedy and sampled requests alike, as seq_commit takes it ahead.
-  if (r.ps.rows <= FLYX_MAX_ROWS && !(r.ps.screen && s->m->opt.head_screen))
-    r.ps.choose = g->temperature > 0.f ? ChooseBy::sampled : ChooseBy::greedy;
+  r.set_head(g);
   // A drafted chain round under the plain rule, of gated delta nets gdn_fold_layers takes, leaves their fold to the
   // next round (gdn_fold_due).
   r.ps.fold_ahead = s->m->opt.kernels.fold_ahead && p->has_draft && p->width > 0 && !p->tree && !r.ps.relaxed &&

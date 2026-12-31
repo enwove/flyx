@@ -2721,9 +2721,9 @@ struct Pass {
   // The head's choice: both ways (each kernel returns early where G chooses the other), or a narrow round's
   // request's alone (greedy or sampled: its graph's key says which) where it screens no head held as planes.
   ChooseBy choose = ChooseBy::either;
-  // A round with a drafter of at most kHeadScreenRows rows and no penalty, relaxed acceptance or logprobs: a head held
-  // as planes (HeadBlock::screen) screens its logits where the request chooses among its few largest
-  // (head_screen_logits), else computes every one, both in the round's one graph
+  // A drafted round with no penalty, relaxed acceptance or logprobs and at least one verification branch
+  // of at most kHeadScreenRows rows. Only those branches can screen a head held as planes (HeadBlock::screen).
+  // The graph includes full scoring for requests that need it (head_screen_logits).
   bool screen = false;
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,
