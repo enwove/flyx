@@ -2,7 +2,6 @@
 #include "core/session/store.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -10,6 +9,7 @@
 #include <random>
 #include <string_view>
 
+#include "core/interfaces/read_number.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/plan/host_keep.h"
@@ -34,9 +34,8 @@ int snapshot_owner(std::string_view name) {
   const auto nonce = name.substr(dash + 1);
   if (nonce.size() != 16 || nonce.find_first_not_of("0123456789abcdef") != nonce.npos) return 0;
   int pid = 0;
-  const char* end = name.data() + dash;
-  const auto parsed = std::from_chars(name.data(), end, pid);
-  return parsed.ec == std::errc{} && parsed.ptr == end ? pid : 0;
+  interfaces::read_number(name.substr(0, dash), &pid);
+  return pid;
 }
 
 uint64_t mix64(uint64_t x) {

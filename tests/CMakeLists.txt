@@ -1298,6 +1298,8 @@ flyx_add_unit_test(adapter_sizing_test core/interfaces/adapter_sizing_test.cpp)
 add_test(NAME adapter_sizing COMMAND adapter_sizing_test)
 flyx_add_unit_test(kept_rates_test core/interfaces/kept_rates_test.cpp)
 add_test(NAME kept_rates COMMAND kept_rates_test)
+flyx_add_unit_test(read_number_test core/interfaces/read_number_test.cpp)
+add_test(NAME read_number COMMAND read_number_test)
 
 # The committed sessions' budget (pure CPU, no CUDA).
 flyx_add_unit_test(committed_sessions_test core/exec/committed_sessions_test.cpp Threads::Threads)

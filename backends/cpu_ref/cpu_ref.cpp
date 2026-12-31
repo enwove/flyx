@@ -34,6 +34,7 @@
 #include "backends/common/residual_rule.h"
 #include "backends/common/target_stacks.h"
 #include "core/interfaces/adapter_sizing.h"
+#include "core/interfaces/read_number.h"
 #include "core/interfaces/target_blocks.h"
 #include "flyx/backend_abi.h"
 #include "flyx/kv_storage.h"
@@ -2678,11 +2679,10 @@ bool read_options(const char* options, RefModel* m) {
       m->profile = kv.back() == '1';
     } else if (kv.rfind("vision_room=", 0) == 0) {
       const std::string n = kv.substr(12);
-      if (n.empty() || n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos) {
+      if (!flyx::interfaces::read_number(n, &m->vision_room) || m->vision_room < 0) {
         fail("cpu_ref: vision_room takes a count of patches, not \"" + n + "\"");
         return false;
       }
-      m->vision_room = std::stoi(n);
     } else if (!kv.empty()) {
       fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1, vision_room=N)");
       return false;

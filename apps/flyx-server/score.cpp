@@ -20,9 +20,8 @@ ojson continuation_result_json(const Tokenizer& tok, const ScoreContinuationResu
 
 void handle_score(Server* s, const httplib::Request& req, httplib::Response& res) {
   const RequestLog::Arrival arrival;
-  if (!require_auth(*s, req, res)) return;
   ojson body;
-  if (!parse_json_object(req, res, &body)) return;
+  if (!read_body(*s, req, res, &body)) return;
 
   Request in;
   const char* input_what = "prompt";

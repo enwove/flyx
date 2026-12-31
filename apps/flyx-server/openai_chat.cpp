@@ -172,9 +172,8 @@ bool read_common(const ojson& body, Request* in, bool* stream, bool* include_usa
 
 void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res) {
   const RequestLog::Arrival arrival;
-  if (!require_auth(*s, req, res)) return;
   ojson body;
-  if (!parse_json_object(req, res, &body)) return;
+  if (!read_body(*s, req, res, &body)) return;
   Request in;
   in.label = "chat";
   in.session_key = session_key(req, &body);
@@ -291,9 +290,8 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
 
 void handle_completions(Server* s, const httplib::Request& req, httplib::Response& res) {
   const RequestLog::Arrival arrival;
-  if (!require_auth(*s, req, res)) return;
   ojson body;
-  if (!parse_json_object(req, res, &body)) return;
+  if (!read_body(*s, req, res, &body)) return;
   Request in;
   in.label = "completion";
   in.chat = false;

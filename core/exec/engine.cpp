@@ -3,8 +3,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <charconv>
-#include <cstdlib>
 #include <filesystem>
 #include <future>
 #include <mutex>
@@ -18,6 +16,7 @@
 #include "core/exec/plans.h"
 #include "core/exec/session_room.h"
 #include "core/interfaces/options.h"
+#include "core/interfaces/read_number.h"
 #include "core/os/env.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
@@ -68,10 +67,8 @@ std::string activations_summary(const flyx_model_desc& d) {
 
 // Keep backend option validation at open. Only the effective values reach the planner.
 int kv_option_value(const std::string& text, int fallback) {
-  if (text.empty()) return fallback;
-  char* end = nullptr;
-  const long long value = std::strtoll(text.c_str(), &end, 10);
-  return *end == 0 && value >= 0 && value <= INT_MAX ? int(value) : fallback;
+  int value = 0;
+  return interfaces::read_number(text, &value) && value >= 0 ? value : fallback;
 }
 
 // A model file read from disk on a thread of its own while the load runs (ModelFile::read_ahead): the backend's
@@ -533,9 +530,7 @@ bool Engine::take_backend_keys(LoadAsk* ask, std::string* err) {
     return false;
   if (const std::string value = take("ple_hot_mb"); !value.empty()) {
     int mib = 0;
-    const char* end = value.data() + value.size();
-    const auto parsed = std::from_chars(value.data(), end, mib);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || mib < 0)
+    if (!interfaces::read_number(value, &mib) || mib < 0)
       return *err = "ple_hot_mb requires a nonnegative integer MiB count", false;
     opt_.ple_hot_bytes = uint64_t(mib) << 20;
   }

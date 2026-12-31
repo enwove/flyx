@@ -51,6 +51,21 @@ bool on_disk(const std::string& path) {
   return fs::exists(to_path(path), ec);
 }
 
+// The Hub's failure as this server's answer.
+void hub_error(httplib::Response& res, const hub::HubOutcome& out, const std::string& err) {
+  switch (out.error) {
+    case hub::HubError::kInvalidName: return send_error(res, 400, err, "invalid_request_error");
+    case hub::HubError::kNotFound: return send_error(res, 404, err, "not_found");
+    case hub::HubError::kUnauthorized: return send_error(res, 403, err, "permission_error");
+    case hub::HubError::kRateLimited:
+      if (!out.retry_after.empty()) res.set_header("Retry-After", out.retry_after);
+      return send_error(res, 429, err, "rate_limit_error");
+    case hub::HubError::kUnreachable:
+    case hub::HubError::kBadAnswer:
+    case hub::HubError::kNone: return send_error(res, 502, err, "hub_error");
+  }
+}
+
 // --- which Hub ---
 
 ojson config_json() {
@@ -172,9 +187,7 @@ void drafter_kind(Server& s, const httplib::Request& q, httplib::Response& r) {
     kind = apps::drafter_kind(name, allow);
   } else if (hub::parse_name(name, &hn)) {
     hub::Repo repo;
-    hub::HubOutcome out;
-    std::string err;
-    if (!hub::describe(hn.repo, hn.revision, &repo, &err, &out, allow)) return hub_error(r, out, err);
+    if (!describe_repo(hn, allow, r, &repo)) return;
     kind = apps::drafter_kind(repo, hn, allow);
   } else {
     return send_error(r, 400, "name: a drafter's path or Hugging Face name", "invalid_request_error");
@@ -307,9 +320,7 @@ void loras_in(Server& s, const httplib::Request& q, httplib::Response& r) {
     return send_error(r, 400, "repo: a Hugging Face repository, org/name[@REV]", "invalid_request_error");
   const auto allow = remote_path_policy(s, q);
   hub::Repo repo;
-  hub::HubOutcome out;
-  std::string err;
-  if (!hub::describe(name.repo, name.revision, &repo, &err, &out, allow)) return hub_error(r, out, err);
+  if (!describe_repo(name, allow, r, &repo)) return;
   std::vector<hub::AdapterFolder> found = hub::adapter_folders(repo.id, repo.files);
   if (found.size() > 32) found.resize(32);
   const std::vector<AdapterFacts> facts = read_adapters(repo, found, allow);
@@ -320,18 +331,11 @@ void loras_in(Server& s, const httplib::Request& q, httplib::Response& r) {
 
 }  // namespace
 
-void hub_error(httplib::Response& res, const hub::HubOutcome& out, const std::string& err) {
-  switch (out.error) {
-    case hub::HubError::kInvalidName: return send_error(res, 400, err, "invalid_request_error");
-    case hub::HubError::kNotFound: return send_error(res, 404, err, "not_found");
-    case hub::HubError::kUnauthorized: return send_error(res, 403, err, "permission_error");
-    case hub::HubError::kRateLimited:
-      if (!out.retry_after.empty()) res.set_header("Retry-After", out.retry_after);
-      return send_error(res, 429, err, "rate_limit_error");
-    case hub::HubError::kUnreachable:
-    case hub::HubError::kBadAnswer:
-    case hub::HubError::kNone: return send_error(res, 502, err, "hub_error");
-  }
+bool describe_repo(const hub::Name& name, const apps::PathAllowFn& allow, httplib::Response& res, hub::Repo* repo) {
+  hub::HubOutcome out;
+  std::string err;
+  if (hub::describe(name.repo, name.revision, repo, &err, &out, allow)) return true;
+  return hub_error(res, out, err), false;
 }
 
 void add_hub_routes(httplib::Server& http, Server* s) {

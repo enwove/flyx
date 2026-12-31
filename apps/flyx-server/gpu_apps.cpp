@@ -10,6 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <initializer_list>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -102,6 +103,33 @@ struct NvmlProcessInfoV1 {
 };
 #endif
 
+// A library of the system, opened as the program runs instead of linked: one machine or another has none.
+class SystemLibrary {
+ public:
+#if defined(_WIN32)
+  explicit SystemLibrary(const char* name) : lib_(LoadLibraryExA(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {}
+#else
+  explicit SystemLibrary(const char* name) : lib_(dlopen(name, RTLD_NOW | RTLD_LOCAL)) {}
+#endif
+  // *fn = the function under the first of `names` the library has; false, and *fn null, where it has none of them.
+  template <class Fn>
+  bool get(Fn* fn, std::initializer_list<const char*> names) const {
+    *fn = nullptr;
+    for (const char* name : names)
+      if (lib_ && !*fn) *fn = reinterpret_cast<Fn>(symbol(name));
+    return *fn != nullptr;
+  }
+
+ private:
+#if defined(_WIN32)
+  void* symbol(const char* name) const { return reinterpret_cast<void*>(GetProcAddress(lib_, name)); }
+  HMODULE lib_;
+#else
+  void* symbol(const char* name) const { return dlsym(lib_, name); }
+  void* lib_;
+#endif
+};
+
 // Single dynamic NVML loader shared by memory queries, Linux process listing, live telemetry, and PCIe sampling
 // (backends/cuda/runtime/device_stats.cpp reads the same while a model is loaded). No CUDA call: nothing makes a
 // context.
@@ -134,38 +162,27 @@ const NvmlApi& nvml_api() {
   static const NvmlApi api = [] {
     NvmlApi a;
 #if defined(_WIN32)
-    HMODULE lib = LoadLibraryExA("nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    auto sym = [&](const char* name) { return lib ? reinterpret_cast<void*>(GetProcAddress(lib, name)) : nullptr; };
+    const SystemLibrary lib("nvml.dll");
 #else
-    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
-    auto sym = [&](const char* name) { return lib ? dlsym(lib, name) : nullptr; };
+    const SystemLibrary lib("libnvidia-ml.so.1");
+    lib.get(&a.compute_v3, {"nvmlDeviceGetComputeRunningProcesses_v3", "nvmlDeviceGetComputeRunningProcesses_v2"});
+    lib.get(&a.graphics_v3, {"nvmlDeviceGetGraphicsRunningProcesses_v3", "nvmlDeviceGetGraphicsRunningProcesses_v2"});
+    lib.get(&a.compute_v1, {"nvmlDeviceGetComputeRunningProcesses"});
+    lib.get(&a.graphics_v1, {"nvmlDeviceGetGraphicsRunningProcesses"});
 #endif
-    if (!lib) return a;
-    a.init = reinterpret_cast<decltype(a.init)>(sym("nvmlInit_v2"));
-    a.count = reinterpret_cast<decltype(a.count)>(sym("nvmlDeviceGetCount_v2"));
-    a.by_index = reinterpret_cast<decltype(a.by_index)>(sym("nvmlDeviceGetHandleByIndex_v2"));
-    a.name = reinterpret_cast<decltype(a.name)>(sym("nvmlDeviceGetName"));
-    a.memory = reinterpret_cast<decltype(a.memory)>(sym("nvmlDeviceGetMemoryInfo"));
-#if !defined(_WIN32)
-    a.compute_v3 = reinterpret_cast<decltype(a.compute_v3)>(sym("nvmlDeviceGetComputeRunningProcesses_v3"));
-    if (!a.compute_v3)
-      a.compute_v3 = reinterpret_cast<decltype(a.compute_v3)>(sym("nvmlDeviceGetComputeRunningProcesses_v2"));
-    a.graphics_v3 = reinterpret_cast<decltype(a.graphics_v3)>(sym("nvmlDeviceGetGraphicsRunningProcesses_v3"));
-    if (!a.graphics_v3)
-      a.graphics_v3 = reinterpret_cast<decltype(a.graphics_v3)>(sym("nvmlDeviceGetGraphicsRunningProcesses_v2"));
-    a.compute_v1 = reinterpret_cast<decltype(a.compute_v1)>(sym("nvmlDeviceGetComputeRunningProcesses"));
-    a.graphics_v1 = reinterpret_cast<decltype(a.graphics_v1)>(sym("nvmlDeviceGetGraphicsRunningProcesses"));
-#endif
-    a.rates = reinterpret_cast<decltype(a.rates)>(sym("nvmlDeviceGetUtilizationRates"));
-    a.temperature = reinterpret_cast<decltype(a.temperature)>(sym("nvmlDeviceGetTemperature"));
-    a.power = reinterpret_cast<decltype(a.power)>(sym("nvmlDeviceGetPowerUsage"));
-    a.power_limit = reinterpret_cast<decltype(a.power_limit)>(sym("nvmlDeviceGetEnforcedPowerLimit"));
-    a.clock = reinterpret_cast<decltype(a.clock)>(sym("nvmlDeviceGetClockInfo"));
-    a.pcie_gen = reinterpret_cast<decltype(a.pcie_gen)>(sym("nvmlDeviceGetCurrPcieLinkGeneration"));
-    a.pcie_width = reinterpret_cast<decltype(a.pcie_width)>(sym("nvmlDeviceGetCurrPcieLinkWidth"));
-    a.fan = reinterpret_cast<decltype(a.fan)>(sym("nvmlDeviceGetFanSpeed"));
-    a.pcie_throughput = reinterpret_cast<decltype(a.pcie_throughput)>(sym("nvmlDeviceGetPcieThroughput"));
-    a.ok = a.init && a.count && a.by_index && a.name && a.init() == 0;
+    lib.get(&a.memory, {"nvmlDeviceGetMemoryInfo"});
+    lib.get(&a.rates, {"nvmlDeviceGetUtilizationRates"});
+    lib.get(&a.temperature, {"nvmlDeviceGetTemperature"});
+    lib.get(&a.power, {"nvmlDeviceGetPowerUsage"});
+    lib.get(&a.power_limit, {"nvmlDeviceGetEnforcedPowerLimit"});
+    lib.get(&a.clock, {"nvmlDeviceGetClockInfo"});
+    lib.get(&a.pcie_gen, {"nvmlDeviceGetCurrPcieLinkGeneration"});
+    lib.get(&a.pcie_width, {"nvmlDeviceGetCurrPcieLinkWidth"});
+    lib.get(&a.fan, {"nvmlDeviceGetFanSpeed"});
+    lib.get(&a.pcie_throughput, {"nvmlDeviceGetPcieThroughput"});
+    a.ok = lib.get(&a.init, {"nvmlInit_v2"}) && lib.get(&a.count, {"nvmlDeviceGetCount_v2"}) &&
+           lib.get(&a.by_index, {"nvmlDeviceGetHandleByIndex_v2"}) && lib.get(&a.name, {"nvmlDeviceGetName"}) &&
+           a.init() == 0;
     return a;
   }();
   return api;
@@ -384,58 +401,40 @@ struct AppGroups {
 
 namespace {
 
-// Dynamic loaders for System32 libraries: no extra link dependencies.
 struct PdhApi {
-  using OpenQueryFn = PDH_STATUS(WINAPI*)(LPCWSTR, DWORD_PTR, PDH_HQUERY*);
-  using AddEnglishCounterFn = PDH_STATUS(WINAPI*)(PDH_HQUERY, LPCWSTR, DWORD_PTR, PDH_HCOUNTER*);
-  using CollectFn = PDH_STATUS(WINAPI*)(PDH_HQUERY);
-  using GetArrayFn = PDH_STATUS(WINAPI*)(PDH_HCOUNTER, DWORD, LPDWORD, LPDWORD, PPDH_FMT_COUNTERVALUE_ITEM_W);
-  using CloseQueryFn = PDH_STATUS(WINAPI*)(PDH_HQUERY);
-
-  OpenQueryFn open_query = nullptr;
-  AddEnglishCounterFn add_english_counter = nullptr;
-  CollectFn collect = nullptr;
-  GetArrayFn get_array = nullptr;
-  CloseQueryFn close_query = nullptr;
+  decltype(&PdhOpenQueryW) open_query;
+  decltype(&PdhAddEnglishCounterW) add_english_counter;
+  decltype(&PdhCollectQueryData) collect;
+  decltype(&PdhGetFormattedCounterArrayW) get_array;
+  decltype(&PdhCloseQuery) close_query;
   bool ok = false;
 };
 
 const PdhApi& pdh_api() {
-  static PdhApi api = [] {
-    PdhApi a;
-    HMODULE m = LoadLibraryExA("pdh.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!m) return a;
-    a.open_query = reinterpret_cast<PdhApi::OpenQueryFn>(GetProcAddress(m, "PdhOpenQueryW"));
-    a.add_english_counter =
-        reinterpret_cast<PdhApi::AddEnglishCounterFn>(GetProcAddress(m, "PdhAddEnglishCounterW"));
-    a.collect = reinterpret_cast<PdhApi::CollectFn>(GetProcAddress(m, "PdhCollectQueryData"));
-    a.get_array = reinterpret_cast<PdhApi::GetArrayFn>(GetProcAddress(m, "PdhGetFormattedCounterArrayW"));
-    a.close_query = reinterpret_cast<PdhApi::CloseQueryFn>(GetProcAddress(m, "PdhCloseQuery"));
-    a.ok = a.open_query && a.add_english_counter && a.collect && a.get_array && a.close_query;
+  static const PdhApi api = [] {
+    const SystemLibrary lib("pdh.dll");
+    PdhApi a{};
+    a.ok = lib.get(&a.open_query, {"PdhOpenQueryW"}) && lib.get(&a.add_english_counter, {"PdhAddEnglishCounterW"}) &&
+           lib.get(&a.collect, {"PdhCollectQueryData"}) &&
+           lib.get(&a.get_array, {"PdhGetFormattedCounterArrayW"}) && lib.get(&a.close_query, {"PdhCloseQuery"});
     return a;
   }();
   return api;
 }
 
 struct VersionApi {
-  using SizeFn = DWORD(WINAPI*)(LPCWSTR, LPDWORD);
-  using InfoFn = BOOL(WINAPI*)(LPCWSTR, DWORD, DWORD, LPVOID);
-  using QueryFn = BOOL(WINAPI*)(LPCVOID, LPCWSTR, LPVOID*, PUINT);
-  SizeFn size = nullptr;
-  InfoFn info = nullptr;
-  QueryFn query = nullptr;
+  decltype(&GetFileVersionInfoSizeW) size;
+  decltype(&GetFileVersionInfoW) info;
+  decltype(&VerQueryValueW) query;
   bool ok = false;
 };
 
 const VersionApi& version_api() {
-  static VersionApi api = [] {
-    VersionApi a;
-    HMODULE m = LoadLibraryExA("version.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!m) return a;
-    a.size = reinterpret_cast<VersionApi::SizeFn>(GetProcAddress(m, "GetFileVersionInfoSizeW"));
-    a.info = reinterpret_cast<VersionApi::InfoFn>(GetProcAddress(m, "GetFileVersionInfoW"));
-    a.query = reinterpret_cast<VersionApi::QueryFn>(GetProcAddress(m, "VerQueryValueW"));
-    a.ok = a.size && a.info && a.query;
+  static const VersionApi api = [] {
+    const SystemLibrary lib("version.dll");
+    VersionApi a{};
+    a.ok = lib.get(&a.size, {"GetFileVersionInfoSizeW"}) && lib.get(&a.info, {"GetFileVersionInfoW"}) &&
+           lib.get(&a.query, {"VerQueryValueW"});
     return a;
   }();
   return api;
@@ -463,10 +462,10 @@ struct AdapterChoice {
 };
 
 IDXGIFactory1* create_dxgi_factory() {
-  using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-  static const CreateFactoryFn create_factory = [] {
-    HMODULE m = LoadLibraryExA("dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    return m ? reinterpret_cast<CreateFactoryFn>(GetProcAddress(m, "CreateDXGIFactory1")) : nullptr;
+  static const auto create_factory = [] {
+    decltype(&CreateDXGIFactory1) fn;
+    SystemLibrary("dxgi.dll").get(&fn, {"CreateDXGIFactory1"});
+    return fn;
   }();
   IDXGIFactory1* factory = nullptr;
   if (!create_factory || FAILED(create_factory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
@@ -775,15 +774,8 @@ std::string friendly_name_from_exe(const std::string& exe_path, const std::strin
 }
 
 uint64_t query_process_ram_bytes(HANDLE proc) {
-  using GetMemInfoFn = BOOL(WINAPI*)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
-  static GetMemInfoFn fn = [] {
-    HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    return k32 ? reinterpret_cast<GetMemInfoFn>(GetProcAddress(k32, "K32GetProcessMemoryInfo")) : nullptr;
-  }();
-  if (!fn) return 0;
-  PROCESS_MEMORY_COUNTERS_EX pmc{};
-  pmc.cb = sizeof(pmc);
-  if (!fn(proc, reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&pmc), sizeof(pmc))) return 0;
+  PROCESS_MEMORY_COUNTERS pmc{};
+  if (!K32GetProcessMemoryInfo(proc, &pmc, sizeof(pmc))) return 0;
   return uint64_t(pmc.WorkingSetSize);
 }
 

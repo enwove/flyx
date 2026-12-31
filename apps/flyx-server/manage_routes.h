@@ -17,7 +17,7 @@ void add_library_routes(httplib::Server& http, Server* s);  // library_routes.cp
 void add_hub_routes(httplib::Server& http, Server* s);      // hub_routes.cpp: what the Hub offers
 void add_desktop_routes(httplib::Server& http, Server* s);  // desktop_routes.cpp: this machine's desktop
 
-// The Hub's failure as this server's answer.
-void hub_error(httplib::Response& res, const hub::HubOutcome& out, const std::string& err);
+// The repository `name` names as the Hub describes it (hub::describe).  False: `res` says why there is none.
+bool describe_repo(const hub::Name& name, const apps::PathAllowFn& allow, httplib::Response& res, hub::Repo* repo);
 
 }  // namespace flyx::server
