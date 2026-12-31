@@ -281,9 +281,8 @@ class NameList {
   std::vector<char> text_;
 };
 
-// Owning flat C-ABI representation of a manifest + walk result for ABI 124 explicit resource operations
-// (reserve_resources, place_weights, enter_prefill, enter_decode).
-struct FlatResourcePlan {
+// The arrays a flat plan's C views point into.
+struct FlatPlanArrays {
   NameList names;
   std::vector<flyx_res_object> objects;
   std::vector<flyx_res_step> steps;
@@ -294,69 +293,26 @@ struct FlatResourcePlan {
   std::vector<int32_t> clobbers;
   std::vector<flyx_res_piece> resident_spans;
   std::vector<flyx_cold_split> cold_splits;
+};
+
+// Owning flat C-ABI representation of a manifest + walk result for ABI 124 explicit resource operations
+// (reserve_resources, place_weights, enter_prefill, enter_decode).
+struct FlatResourcePlan : FlatPlanArrays {
   bool is_decode = false;
   flyx_res_pass_plan header{};
 
   FlatResourcePlan() = default;
-  FlatResourcePlan(const FlatResourcePlan& o)
-      : names(o.names),
-        objects(o.objects),
-        steps(o.steps),
-        pull_before_first(o.pull_before_first),
-        pieces(o.pieces),
-        stage_before_first(o.stage_before_first),
-        resident_slots(o.resident_slots),
-        clobbers(o.clobbers),
-        resident_spans(o.resident_spans),
-        cold_splits(o.cold_splits),
-        is_decode(o.is_decode),
-        header(o.header) {
+  // A copy's or a move's header and names point into its own arrays.
+  FlatResourcePlan(const FlatResourcePlan& o) : FlatPlanArrays(o), is_decode(o.is_decode), header(o.header) {
     rebind_pointers();
   }
   FlatResourcePlan(FlatResourcePlan&& o) noexcept
-      : names(std::move(o.names)),
-        objects(std::move(o.objects)),
-        steps(std::move(o.steps)),
-        pull_before_first(std::move(o.pull_before_first)),
-        pieces(std::move(o.pieces)),
-        stage_before_first(std::move(o.stage_before_first)),
-        resident_slots(std::move(o.resident_slots)),
-        clobbers(std::move(o.clobbers)),
-        resident_spans(std::move(o.resident_spans)),
-        cold_splits(std::move(o.cold_splits)),
-        is_decode(o.is_decode),
-        header(o.header) {
+      : FlatPlanArrays(std::move(o)), is_decode(o.is_decode), header(o.header) {
     rebind_pointers();
   }
-  FlatResourcePlan& operator=(const FlatResourcePlan& o) {
-    if (this == &o) return *this;
-    names = o.names;
-    objects = o.objects;
-    steps = o.steps;
-    pull_before_first = o.pull_before_first;
-    pieces = o.pieces;
-    stage_before_first = o.stage_before_first;
-    resident_slots = o.resident_slots;
-    clobbers = o.clobbers;
-    resident_spans = o.resident_spans;
-    cold_splits = o.cold_splits;
-    is_decode = o.is_decode;
-    header = o.header;
-    rebind_pointers();
-    return *this;
-  }
+  FlatResourcePlan& operator=(const FlatResourcePlan& o) { return *this = FlatResourcePlan(o); }
   FlatResourcePlan& operator=(FlatResourcePlan&& o) noexcept {
-    if (this == &o) return *this;
-    names = std::move(o.names);
-    objects = std::move(o.objects);
-    steps = std::move(o.steps);
-    pull_before_first = std::move(o.pull_before_first);
-    pieces = std::move(o.pieces);
-    stage_before_first = std::move(o.stage_before_first);
-    resident_slots = std::move(o.resident_slots);
-    clobbers = std::move(o.clobbers);
-    resident_spans = std::move(o.resident_spans);
-    cold_splits = std::move(o.cold_splits);
+    FlatPlanArrays::operator=(std::move(o));
     is_decode = o.is_decode;
     header = o.header;
     rebind_pointers();
@@ -365,24 +321,15 @@ struct FlatResourcePlan {
 
   void rebind_pointers() {
     for (size_t i = 0; i < objects.size() && i < names.size(); ++i) objects[i].name = names[i];
-    header.objects = objects.empty() ? nullptr : objects.data();
-    header.n_objects = uint32_t(objects.size());
-    header.steps = steps.empty() ? nullptr : steps.data();
-    header.n_steps = uint32_t(steps.size());
-    header.pull_before_first = pull_before_first.empty() ? nullptr : pull_before_first.data();
-    header.n_pull_before_first = uint32_t(pull_before_first.size());
-    header.pieces = pieces.empty() ? nullptr : pieces.data();
-    header.n_pieces = uint32_t(pieces.size());
-    header.stage_before_first = stage_before_first.empty() ? nullptr : stage_before_first.data();
-    header.n_stage_before_first = uint32_t(stage_before_first.size());
-    header.resident = resident_slots.empty() ? nullptr : resident_slots.data();
-    header.n_resident = uint32_t(resident_slots.size());
-    header.clobbers = clobbers.empty() ? nullptr : clobbers.data();
-    header.n_clobbers = uint32_t(clobbers.size());
-    header.resident_spans = resident_spans.empty() ? nullptr : resident_spans.data();
-    header.n_resident_spans = uint32_t(resident_spans.size());
-    header.cold_splits = cold_splits.empty() ? nullptr : cold_splits.data();
-    header.n_cold_splits = uint32_t(cold_splits.size());
+    point_to(objects, header.objects, header.n_objects);
+    point_to(steps, header.steps, header.n_steps);
+    point_to(pull_before_first, header.pull_before_first, header.n_pull_before_first);
+    point_to(pieces, header.pieces, header.n_pieces);
+    point_to(stage_before_first, header.stage_before_first, header.n_stage_before_first);
+    point_to(resident_slots, header.resident, header.n_resident);
+    point_to(clobbers, header.clobbers, header.n_clobbers);
+    point_to(resident_spans, header.resident_spans, header.n_resident_spans);
+    point_to(cold_splits, header.cold_splits, header.n_cold_splits);
   }
 
   const flyx_res_pass_plan* c_pass() const { return &header; }
@@ -392,15 +339,11 @@ struct FlatResourcePlan {
   flyx_res_layout make_layout(uint64_t device_pool_va_bytes = 0) const {
     flyx_res_layout lay{};
     lay.struct_size = uint32_t(sizeof(flyx_res_layout));
-    lay.n_objects = uint32_t(objects.size());
     lay.session_id = header.session_id;
-    lay.objects = objects.empty() ? nullptr : objects.data();
-    lay.resident = resident_slots.empty() ? nullptr : resident_slots.data();
-    lay.n_resident = uint32_t(resident_slots.size());
-    lay.resident_spans = resident_spans.empty() ? nullptr : resident_spans.data();
-    lay.n_resident_spans = uint32_t(resident_spans.size());
-    lay.cold_splits = cold_splits.empty() ? nullptr : cold_splits.data();
-    lay.n_cold_splits = uint32_t(cold_splits.size());
+    point_to(objects, lay.objects, lay.n_objects);
+    point_to(resident_slots, lay.resident, lay.n_resident);
+    point_to(resident_spans, lay.resident_spans, lay.n_resident_spans);
+    point_to(cold_splits, lay.cold_splits, lay.n_cold_splits);
     lay.device_pool_va_bytes = std::max(device_pool_va_bytes, header.stream_arena_bytes);
     lay.max_workspace_bytes = header.max_workspace_bytes;
     lay.held_peak_bytes = header.held_peak_bytes;
@@ -408,6 +351,13 @@ struct FlatResourcePlan {
     lay.pageable_peak_bytes = header.pageable_peak_bytes;
     lay.device_budget_bytes = header.device_budget_bytes;
     return lay;
+  }
+
+ private:
+  template <typename T>
+  static void point_to(const std::vector<T>& v, const T*& at, uint32_t& n) {
+    at = v.empty() ? nullptr : v.data();
+    n = uint32_t(v.size());
   }
 };
 

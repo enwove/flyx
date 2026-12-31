@@ -14,6 +14,7 @@
 #include "core/resources/core_ledger.h"
 #include "core/document/zip.h"
 #include "core/hub/sha256.h"
+#include "core/interfaces/hex_digit.h"
 #include "core/os/os.h"
 #include "core/tokenizer/utf8.h"
 
@@ -404,14 +405,6 @@ bool parse_data_uri(std::string_view uri, std::vector<uint8_t>* bytes, std::stri
     bytes->assign(src, src + n);
     return true;
   }
-  static constexpr auto kHexLut = [] {
-    std::array<int8_t, 256> t{};
-    t.fill(-1);
-    for (int c = '0'; c <= '9'; ++c) t[size_t(c)] = int8_t(c - '0');
-    for (int c = 'a'; c <= 'f'; ++c) t[size_t(c)] = int8_t(c - 'a' + 10);
-    for (int c = 'A'; c <= 'F'; ++c) t[size_t(c)] = int8_t(c - 'A' + 10);
-    return t;
-  }();
   const size_t cap = std::min(n, kMaxBytes);
   bytes->resize(cap);
   uint8_t* dst = bytes->data();
@@ -419,7 +412,7 @@ bool parse_data_uri(std::string_view uri, std::vector<uint8_t>* bytes, std::stri
   for (size_t i = 0; i < n;) {
     const uint8_t c = src[i];
     if (c == '%' && i + 2 < n) {
-      const int hi = kHexLut[src[i + 1]], lo = kHexLut[src[i + 2]];
+      const int hi = interfaces::hex_digit(src[i + 1]), lo = interfaces::hex_digit(src[i + 2]);
       if (hi >= 0 && lo >= 0) {
         if (out_n >= kMaxBytes) return *err = "larger than 64 MiB", false;
         dst[out_n++] = uint8_t((hi << 4) | lo);

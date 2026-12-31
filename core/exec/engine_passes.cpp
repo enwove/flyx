@@ -40,13 +40,6 @@ bool Engine::capture_prefill_budget_snapshot(PrefillBudgetSnapshot* out, int fal
     if (err) *err = "engine has no open backend model";
     return false;
   }
-  // A refused backend query is never read as 0 bytes: the call fails with what failed, and the backend's message when
-  // it gave one (last_error may be missing, null or empty).
-  auto backend_failure = [this](std::string what) {
-    const char* le = api_->last_error ? api_->last_error() : nullptr;
-    if (le && *le) what += std::string(": ") + le;
-    return what;
-  };
   // Live arenas already reduce free memory. Charge only outstanding fixed arenas here.
   // The walk prices the current session's pages and kv_pool_usage covers its peers.
   exec::PendingSessions pending;
@@ -67,7 +60,8 @@ bool Engine::capture_prefill_budget_snapshot(PrefillBudgetSnapshot* out, int fal
   plan::PrefillBudgetInputs& in = out->base_inputs;
   flyx_memory_info mi{};
   if (api_->memory && api_->memory(bm_, &mi) != 0) {
-    if (err) *err = backend_failure("backend memory query failed");
+    // A refused query is never read as 0 bytes.
+    if (err) *err = exec::with_backend_message(api_, "backend memory query failed");
     return false;
   }
   in.device_total_bytes = mi.total;
@@ -129,11 +123,6 @@ bool Engine::prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, co
     if (err) *err = "engine has no open backend model";
     return false;
   }
-  auto backend_failure = [this](std::string what) {
-    const char* le = api_->last_error ? api_->last_error() : nullptr;
-    if (le && *le) what += std::string(": ") + le;
-    return what;
-  };
   plan::PrefillBudgetInputs in = snap.base_inputs;
   // Always keep steady headroom whatever the platform and the sessions. On WDDM / paged GPU memory, once a session
   // opens its unpaged device allocation is already subtracted from mi.free, so dropping the pad lets post-prefill
@@ -190,10 +179,11 @@ bool Engine::prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, co
       // No quote is no 0-byte workspace: the backend cannot price this shape (e.g. a layer-major layout it does not
       // run), so the shape has no budget and a planner callback answers nullopt for it.
       if (err) {
-        *err = backend_failure("backend refused the prefill workspace quote for rows=" + std::to_string(shape.rows) +
-                               " pass_rows=" + std::to_string(pass_rows) +
-                               (ord == interfaces::PrefillOrder::layer_by_layer ? " layer_by_layer" : " pass_by_pass") +
-                               " sub_rows=" + std::to_string(sub_rows));
+        *err = exec::with_backend_message(
+            api_, "backend refused the prefill workspace quote for rows=" + std::to_string(shape.rows) +
+                      " pass_rows=" + std::to_string(pass_rows) +
+                      (ord == interfaces::PrefillOrder::layer_by_layer ? " layer_by_layer" : " pass_by_pass") +
+                      " sub_rows=" + std::to_string(sub_rows));
       }
       return false;
     }
@@ -322,10 +312,9 @@ interfaces::ResourceManifest Engine::adjusted_manifest(const interfaces::Manifes
         *unquoted = true;
         return {};
       }
-      const char* detail = api_->last_error ? api_->last_error() : nullptr;
       // A refusal states no objects or steps (resource_manifest.h): return only the refusal, never the generated
       // manifest stamped with it, so nothing prices, walks or publishes the refused shape's data.
-      return exec::refused_manifest(why + (detail && *detail ? std::string(": ") + detail : std::string()));
+      return exec::refused_manifest(exec::with_backend_message(api_, why));
     }
   }
   // The bytes the backend bound for an object where they differ from the model's (larger for padded weight layouts, or
@@ -813,8 +802,7 @@ bool Engine::lower_temporary_prefill(int width, interfaces::PrefillOrder order, 
     return false;
   };
   auto backend_error = [&](const char* what) {
-    const char* detail = api_->last_error ? api_->last_error() : nullptr;
-    return std::string(what) + ": " + (detail && *detail ? detail : "failed");
+    return std::string(what) + ": " + exec::backend_message(api_, "failed");
   };
   if (width < 1) return refuse("shape width must be at least 1");
   const bool lbl = order == interfaces::PrefillOrder::layer_by_layer;

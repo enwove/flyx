@@ -11,6 +11,7 @@
 #endif
 
 #include "core/document/text.h"
+#include "core/interfaces/hex_digit.h"
 
 namespace flyx::document {
 namespace {
@@ -60,13 +61,9 @@ void xml_unescape_into(std::string_view raw, std::string* out) {
       const std::string_view digits = ref.substr(hex ? 2 : 1);
       ok = !digits.empty();
       for (const char c : digits) {
-        uint32_t d = 0;
-        if (c >= '0' && c <= '9') d = uint32_t(c - '0');
-        else if (hex && c >= 'a' && c <= 'f') d = uint32_t(c - 'a' + 10);
-        else if (hex && c >= 'A' && c <= 'F') d = uint32_t(c - 'A' + 10);
-        else ok = false;
-        cp = cp * (hex ? 16 : 10) + d;
-        if (cp > 0x10ffff) ok = false;
+        const int d = interfaces::hex_digit(c), base = hex ? 16 : 10;
+        if (d >= 0) cp = cp * base + uint32_t(d);
+        ok = d >= 0 && d < base && cp <= 0x10ffff;
         if (!ok) break;
       }
       ok = ok && cp != 0 && !(cp >= 0xd800 && cp <= 0xdfff);

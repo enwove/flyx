@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <utility>
 
+#include "core/interfaces/hex_digit.h"
 #include "models/formats/parse_util.h"
 #include "models/formats/pytext.h"
 
@@ -525,13 +526,6 @@ class JsonPrefix {
     return true;
   }
 
-  static int hex_digit(unsigned char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-  }
-
   // A byte inside a string: escapes (\uXXXX surrogates paired) and UTF-8 checked as nlohmann's lexer checks them.
   bool string_byte(unsigned char c) {
     if (utf8_need_ > 0) {
@@ -553,7 +547,7 @@ class JsonPrefix {
       return true;
     }
     if (esc_ >= 2) {
-      const int d = hex_digit(c);
+      const int d = interfaces::hex_digit(c);
       if (d < 0) return false;
       const int at = esc_ - 2;
       // Each digit must leave a code an escape can still end as: a low surrogate right after a high one, never

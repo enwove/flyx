@@ -99,7 +99,14 @@ inline std::string escape_markup_impl(std::string_view s) {
   const uint8_t* tbl = Attribute ? kEscapeAttr.cls : kEscapeText.cls;
   const char* p = s.data();
   const size_t n = s.size();
-  size_t i = 0;
+  std::string out;
+  size_t i = 0, run = 0;  // s[0, run) is in `out`, escaped
+  const auto escape_at = [&](size_t hit) {
+    if (run == 0) out.reserve(n + 16);
+    out.append(p + run, hit - run);
+    append_escaped_char(tbl[static_cast<unsigned char>(p[hit])], &out);
+    run = hit + 1;
+  };
 #if FLYX_DOC_TEXT_SSE2
   const __m128i v_sign = _mm_set1_epi8(char(-128));
   const __m128i v_ctrl_lim = _mm_set1_epi8(char(-128 + 0x20));
@@ -118,67 +125,14 @@ inline std::string escape_markup_impl(std::string_view s) {
                                      _mm_or_si128(_mm_cmpeq_epi8(v, v_lt), _mm_cmpeq_epi8(v, v_gt)));
     return unsigned(_mm_movemask_epi8(_mm_or_si128(ctrl, ent)));
   };
-  unsigned first_mask = 0;
-  while (i + 16 <= n) {
-    first_mask = chunk_mask(p + i);
-    if (first_mask != 0) break;
-    i += 16;
-  }
-  if (first_mask == 0) {
-    while (i < n && !tbl[static_cast<unsigned char>(p[i])]) ++i;
-    if (i == n) return std::string(s);
-    std::string out;
-    out.reserve(n + 16);
-    out.append(p, i);
-    size_t run = i;
-    for (; i < n; ++i) {
-      if (const uint8_t cls = tbl[static_cast<unsigned char>(p[i])]) {
-        if (i > run) out.append(p + run, i - run);
-        append_escaped_char(cls, &out);
-        run = i + 1;
-      }
-    }
-    if (n > run) out.append(p + run, n - run);
-    return out;
-  }
-  std::string out;
-  out.reserve(n + 16);
-  size_t run = 0;
-  for (unsigned mask = first_mask;;) {
-    while (mask != 0) {
-      const size_t hit = i + size_t(std::countr_zero(mask));
-      if (hit > run) out.append(p + run, hit - run);
-      append_escaped_char(tbl[static_cast<unsigned char>(p[hit])], &out);
-      run = hit + 1;
-      mask &= mask - 1;
-    }
-    i += 16;
-    if (i + 16 > n) break;
-    mask = chunk_mask(p + i);
-  }
-  for (; i < n; ++i) {
-    if (const uint8_t cls = tbl[static_cast<unsigned char>(p[i])]) {
-      if (i > run) out.append(p + run, i - run);
-      append_escaped_char(cls, &out);
-      run = i + 1;
-    }
-  }
-  if (n > run) out.append(p + run, n - run);
-  return out;
-#else
-  while (i < n && !tbl[static_cast<unsigned char>(p[i])]) ++i;
-  if (i == n) return std::string(s);
-  std::string out;
-  out.reserve(n + 16);
-  out.append(p, i);
-  while (i < n) {
-    append_escaped_char(tbl[static_cast<unsigned char>(p[i++])], &out);
-    const size_t run = i;
-    while (i < n && !tbl[static_cast<unsigned char>(p[i])]) ++i;
-    if (i > run) out.append(p + run, i - run);
-  }
-  return out;
+  for (; i + 16 <= n; i += 16)
+    for (unsigned mask = chunk_mask(p + i); mask != 0; mask &= mask - 1) escape_at(i + size_t(std::countr_zero(mask)));
 #endif
+  for (; i < n; ++i)
+    if (tbl[static_cast<unsigned char>(p[i])]) escape_at(i);
+  if (run == 0) return std::string(s);
+  out.append(p + run, n - run);
+  return out;
 }
 
 }  // namespace detail

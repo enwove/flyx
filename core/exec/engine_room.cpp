@@ -320,10 +320,8 @@ bool Engine::probe_session_bills(const flyx_seq_layout& layout, exec::CommittedS
   flyx_seq_layout shared = layout;
   shared.paged_kv = FLYX_PAGED_KV_SESSION;
   flyx_seq_size fixed{};
-  if (api_->seq_size(bm_, &shared, &fixed) != 0) {
-    const char* detail = api_->last_error ? api_->last_error() : nullptr;
-    return *err = std::string("seq_size: ") + (detail && *detail ? detail : "refused"), false;
-  }
+  if (api_->seq_size(bm_, &shared, &fixed) != 0)
+    return *err = "seq_size: " + exec::backend_message(api_, "refused"), false;
   // Only the fixed arena is committed per session. The walk prices one active prefix at capacity.
   // Linear demand buffers outside the manifest also need to fit once, never once per idle session.
   auto active = fixed;
@@ -407,7 +405,8 @@ bool Engine::take_context(int ctx, std::string* err) {
   const flyx_seq_layout layout = context_layout(ctx);
   flyx_seq_size size{};
   if (!api_->seq_size || api_->seq_size(bm_, &layout, &size) != 0)
-    return *err = "cannot size a session of " + std::to_string(ctx) + " tokens: " + backend_message("seq_size failed"),
+    return *err = "cannot size a session of " + std::to_string(ctx) + " tokens: " +
+                  exec::backend_message(api_, "seq_size failed"),
            false;
   if (!refresh_load_kv_geometry(layout, err)) return false;
   opt_.max_ctx = ctx;
@@ -459,7 +458,7 @@ plan::ContextFit Engine::context_fits_before_weights() {
   std::string why;
   flyx_memory_info memory{};
   if (api_->memory && api_->memory(bm_, &memory) != 0)
-    return ContextFit::unsized(backend_message("memory() failed after unified open"));
+    return ContextFit::unsized(exec::backend_message(api_, "memory() failed after unified open"));
   uint64_t pinned_used = 0, pinned_cap = 0;
   if (!host_pinned(&pinned_used, &pinned_cap)) return ContextFit::unsized("cannot query pinned host capacity");
   exec::CommittedSessionBills bills;

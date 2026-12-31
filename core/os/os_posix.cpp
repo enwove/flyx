@@ -4,6 +4,7 @@
 #include "core/os/disk_bytes.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
+#include "core/os/os_shared.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -680,28 +681,18 @@ int run_for_output(const std::vector<std::string>& args, std::string* out) {
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
-// capture_stderr: the sink, and the descriptor standard error had before (-1: no capture).
-// Immortal singleton: capture_stderr()'s detached reader thread runs until process exit, so the mutex and sink must
-// outlive static destructors.
+// capture_stderr: its lines, and the descriptor standard error had before (-1: no capture).
+// Immortal singleton: capture_stderr()'s detached reader thread runs until process exit, so the state must outlive
+// static destructors.
 struct CaptureState {
-  std::mutex mu;
-  std::function<void(const std::string&)> sink;
+  std::mutex mu;  // guards original_stderr
+  CapturedLines lines;
   int original_stderr = -1;
 };
 
 CaptureState& capture_state() {
   static auto* const state = new CaptureState();
   return *state;
-}
-
-void deliver(const std::string& line) {
-  std::function<void(const std::string&)> sink;
-  {
-    CaptureState& state = capture_state();
-    std::lock_guard<std::mutex> lock(state.mu);
-    sink = state.sink;
-  }
-  if (sink) sink(line);
 }
 
 void write_all(int fd, const char* p, size_t n) {
@@ -731,21 +722,7 @@ std::string find_executable_in(const std::string& name, const std::string& sibli
       return cand;
     return {};
   };
-  if (std::string hit = check_dir(sibling_dir); !hit.empty()) return hit;
-  size_t pos = 0;
-  while (pos <= path_env.size()) {
-    const size_t sep = path_env.find(':', pos);
-    const std::string_view seg = sep == std::string::npos ? std::string_view(path_env).substr(pos)
-                                                          : std::string_view(path_env).substr(pos, sep - pos);
-    if (std::string hit = check_dir(seg); !hit.empty()) return hit;
-    if (sep == std::string::npos) break;
-    pos = sep + 1;
-  }
-  return {};
-}
-
-std::string find_executable(const std::string& name) {
-  return find_executable_in(name, executable_dir(), getenv_str(env::kPath));
+  return first_in_dirs(sibling_dir, path_env, ':', check_dir);
 }
 
 bool has_desktop_session() {
@@ -900,7 +877,7 @@ bool capture_stderr(std::function<void(const std::string& line)> sink) {
   CaptureState& state = capture_state();
   std::lock_guard<std::mutex> lock(state.mu);
   if (state.original_stderr >= 0) {
-    state.sink = std::move(sink);
+    state.lines.set_sink(std::move(sink));
     return true;
   }
   int p[2];
@@ -918,24 +895,17 @@ bool capture_stderr(std::function<void(const std::string& line)> sink) {
   fcntl(saved, F_SETFD, FD_CLOEXEC);
   fcntl(p[0], F_SETFD, FD_CLOEXEC);
   state.original_stderr = saved;
-  state.sink = std::move(sink);
+  state.lines.set_sink(std::move(sink));
   std::thread([fd = p[0]] {
-    std::string line;
+    CapturedLines& lines = capture_state().lines;
     char buf[4096];
     for (;;) {
       const ssize_t n = read(fd, buf, sizeof(buf));
       if (n < 0 && errno == EINTR) continue;
       if (n <= 0) break;
-      for (ssize_t i = 0; i < n; ++i) {
-        if (buf[i] == '\n') {
-          deliver(line);
-          line.clear();
-        } else if (buf[i] != '\r') {
-          line += buf[i];
-        }
-      }
+      lines.feed(buf, size_t(n));
     }
-    if (!line.empty()) deliver(line);
+    lines.finish();
   }).detach();
   return true;
 }

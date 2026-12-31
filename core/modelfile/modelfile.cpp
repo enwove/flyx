@@ -47,16 +47,23 @@ bool is_config_dir(const std::string& path, const char* config_file, const PathA
   return fs::is_directory(root, ec) && fs::is_regular_file(cfg, ec);
 }
 
-bool read_bounded_json_file(const std::filesystem::path& file, uint64_t max_bytes, const std::string& what,
-                            const std::string& limit_desc, nlohmann::json* out, std::string* err) {
+bool read_bounded_text_file(const std::filesystem::path& file, uint64_t max_bytes, const std::string& what,
+                            const std::string& limit_desc, std::string* out, std::string* err) {
   std::ifstream f(file, std::ios::binary | std::ios::ate);
   const std::streamoff fsz = f.tellg();
   if (!f || fsz < 0) return *err = "cannot read " + what, false;
   if (uint64_t(fsz) > max_bytes)
     return *err = what + ": " + std::to_string(fsz) + " bytes, " + limit_desc, false;
   f.seekg(0);
-  std::string text(size_t(fsz), '\0');
-  if (fsz > 0 && !f.read(text.data(), fsz)) return *err = "cannot read " + what, false;
+  out->assign(size_t(fsz), '\0');
+  if (fsz > 0 && !f.read(out->data(), fsz)) return *err = "cannot read " + what, false;
+  return true;
+}
+
+bool read_bounded_json_file(const std::filesystem::path& file, uint64_t max_bytes, const std::string& what,
+                            const std::string& limit_desc, nlohmann::json* out, std::string* err) {
+  std::string text;
+  if (!read_bounded_text_file(file, max_bytes, what, limit_desc, &text, err)) return false;
   if (!interfaces::json_depth_within(text)) return *err = what + " nested too deeply", false;
   try {
     *out = nlohmann::json::parse(text);

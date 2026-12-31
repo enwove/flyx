@@ -441,8 +441,7 @@ size_t Engine::plain_round() const {
 bool Engine::round_refused(int rc, std::string* err) {
   plans_.oom = rc == FLYX_ERR_OOM;
   if (rc == FLYX_ERR_DEVICE) {  // whichever round found it: the backend's message names the first error
-    const char* why = api_->last_error ? api_->last_error() : nullptr;
-    *err = std::string("timing the rounds at load: ") + (why && *why ? why : "the GPU's context failed: restart flyx");
+    *err = "timing the rounds at load: " + exec::backend_message(api_, "the GPU's context failed: restart flyx");
     return false;
   }
   *err = std::string("running the prompt's prefill in ") + std::to_string(prefill_chunk_) +

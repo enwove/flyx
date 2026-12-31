@@ -16,6 +16,7 @@
 #include <cstring>
 
 #include "core/flat_table.h"
+#include "core/interfaces/hex_digit.h"
 #include "core/prefetch.h"
 #include "core/text_hash.h"
 
@@ -89,13 +90,8 @@ uint8_t* decode_metaspace(std::string_view token, uint8_t* to) {
 
 // The byte a SentencePiece byte token names ("<0x0A>": 10): "<0x", two hexadecimal digits, ">"; -1 for any other text.
 int byte_token_value(std::string_view s) {
-  auto digit = [](char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-  };
   if (s.size() != 6 || s.substr(0, 3) != "<0x" || s[5] != '>') return -1;
-  const int hi = digit(s[3]), lo = digit(s[4]);
+  const int hi = interfaces::hex_digit(s[3]), lo = interfaces::hex_digit(s[4]);
   return hi < 0 || lo < 0 ? -1 : hi * 16 + lo;
 }
 

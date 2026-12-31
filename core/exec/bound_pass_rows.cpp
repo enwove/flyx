@@ -321,9 +321,8 @@ bool Engine::keep_bound_pass_rows(int rows, std::string* err) {
   }
   if (rows > prefill_chunk_ && !plans_.bound &&
       plan::lower_bound_prefill(api_, bm_, *model_, rows, &plans_.bound) != 0) {
-    const char* detail = api_->last_error ? api_->last_error() : nullptr;
     plans_.bound = nullptr;
-    return *err = std::string("bound prefill plan: ") + (detail && *detail ? detail : "refused"), false;
+    return *err = "bound prefill plan: " + exec::backend_message(api_, "refused"), false;
   }
   std::lock_guard lock(session_mu_);
   if (full_session_.layout.bound_pass_rows != rows) {

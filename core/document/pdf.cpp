@@ -26,6 +26,7 @@
 #include "core/document/inflate.h"
 #include "core/document/pdf_glyphs.h"
 #include "core/document/text.h"
+#include "core/interfaces/hex_digit.h"
 #include "core/vision/image.h"
 
 namespace flyx::document {
@@ -103,20 +104,11 @@ constexpr std::array<uint8_t, 256> make_char_class() {
   for (uint8_t c : {'(', ')', '<', '>', '[', ']', '{', '}', '/', '%'}) t[c] = 2;
   return t;
 }
-constexpr std::array<int8_t, 256> make_hex_val() {
-  std::array<int8_t, 256> t{};
-  for (auto& v : t) v = -1;
-  for (int c = '0'; c <= '9'; ++c) t[size_t(c)] = int8_t(c - '0');
-  for (int c = 'a'; c <= 'f'; ++c) t[size_t(c)] = int8_t(c - 'a' + 10);
-  for (int c = 'A'; c <= 'F'; ++c) t[size_t(c)] = int8_t(c - 'A' + 10);
-  return t;
-}
 constexpr auto kCharClass = make_char_class();
-constexpr auto kHexVal = make_hex_val();
+using interfaces::hex_digit;
 
 inline bool ws(uint8_t c) { return kCharClass[c] == 1; }
 inline bool regular(uint8_t c) { return kCharClass[c] == 0; }
-inline int hexval(uint8_t c) { return kHexVal[c]; }
 
 // Decode PDF hex digits in [p, p + end), skipping whitespace/non-hex and padding an odd final nibble with 0.
 void decode_hex_bytes(const uint8_t* p, size_t end, std::string* out) {
@@ -135,10 +127,10 @@ void decode_hex_bytes(const uint8_t* p, size_t end, std::string* out) {
   while (i < end) {
     if (hi < 0) {
       while (i + 8 <= end && bn + 4 <= kBuf) {
-        const int d0 = kHexVal[p[i]], d1 = kHexVal[p[i + 1]];
-        const int d2 = kHexVal[p[i + 2]], d3 = kHexVal[p[i + 3]];
-        const int d4 = kHexVal[p[i + 4]], d5 = kHexVal[p[i + 5]];
-        const int d6 = kHexVal[p[i + 6]], d7 = kHexVal[p[i + 7]];
+        const int d0 = hex_digit(p[i]), d1 = hex_digit(p[i + 1]);
+        const int d2 = hex_digit(p[i + 2]), d3 = hex_digit(p[i + 3]);
+        const int d4 = hex_digit(p[i + 4]), d5 = hex_digit(p[i + 5]);
+        const int d6 = hex_digit(p[i + 6]), d7 = hex_digit(p[i + 7]);
         if ((d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7) < 0) break;
         buf[bn] = char((d0 << 4) | d1);
         buf[bn + 1] = char((d2 << 4) | d3);
@@ -148,7 +140,7 @@ void decode_hex_bytes(const uint8_t* p, size_t end, std::string* out) {
         i += 8;
       }
       while (i + 2 <= end && bn < kBuf) {
-        const int d0 = kHexVal[p[i]], d1 = kHexVal[p[i + 1]];
+        const int d0 = hex_digit(p[i]), d1 = hex_digit(p[i + 1]);
         if ((d0 | d1) < 0) break;
         buf[bn++] = char((d0 << 4) | d1);
         i += 2;
@@ -156,7 +148,7 @@ void decode_hex_bytes(const uint8_t* p, size_t end, std::string* out) {
       if (bn >= kBuf - 4) flush();
       if (i >= end) break;
     }
-    const int d = kHexVal[p[i++]];
+    const int d = hex_digit(p[i++]);
     if (d < 0) continue;
     if (hi < 0) {
       hi = d;
@@ -405,8 +397,8 @@ struct Lexer {
         i = run;
         if (i >= n || !regular(p[i])) break;
       }
-      if (p[i] == '#' && i + 2 < n && hexval(p[i + 1]) >= 0 && hexval(p[i + 2]) >= 0) {
-        out->push_back(char(hexval(p[i + 1]) * 16 + hexval(p[i + 2])));
+      if (p[i] == '#' && i + 2 < n && hex_digit(p[i + 1]) >= 0 && hex_digit(p[i + 2]) >= 0) {
+        out->push_back(char(hex_digit(p[i + 1]) * 16 + hex_digit(p[i + 2])));
         i += 3;
       } else {
         out->push_back(char(p[i++]));
@@ -966,19 +958,25 @@ struct CMap {
       if (r->base.len == 1) {
         fast_units[code] = {uint16_t(r->base.u0_or_off + (code - r->lo)), 1, 0};
       } else {
-        uint16_t units[8];
-        const size_t n = std::min<size_t>(r->base.len, 8);
-        if (r->base.len == 2) {
-          units[0] = uint16_t(r->base.u0_or_off);
-          units[1] = r->base.u1;
-        } else {
-          std::memcpy(units, pool.data() + r->base.u0_or_off, n * sizeof(uint16_t));
-        }
-        units[n - 1] = uint16_t(units[n - 1] + (code - r->lo));
+        uint16_t units[kMaxRangeUnits];
+        const size_t n = range_units(*r, code, units);
         fast_units[code] = store_units(units, n);
       }
       fast_hit[code >> 6] |= uint64_t(1) << (code & 63);
     }
+  }
+  static constexpr size_t kMaxRangeUnits = 8;
+  // The UTF-16 of `code` in a range whose text is two units or more: the first code's, the last unit counted up.
+  size_t range_units(const Range& r, uint32_t code, uint16_t (&units)[kMaxRangeUnits]) const {
+    const size_t n = std::min<size_t>(r.base.len, kMaxRangeUnits);
+    if (r.base.len == 2) {
+      units[0] = uint16_t(r.base.u0_or_off);
+      units[1] = r.base.u1;
+    } else {
+      std::memcpy(units, pool.data() + r.base.u0_or_off, n * sizeof(uint16_t));
+    }
+    units[n - 1] = uint16_t(units[n - 1] + (code - r.lo));
+    return n;
   }
   // The range holding `code`: the last that starts at or before it, else (overlapping ranges) one of the few before
   // that whose reach still covers it.
@@ -1009,16 +1007,8 @@ struct CMap {
       put_text(uint16_t(r->base.u0_or_off + (code - r->lo)), out);
       return true;
     }
-    uint16_t units[8];
-    const size_t n = std::min<size_t>(r->base.len, 8);
-    if (r->base.len == 2) {
-      units[0] = uint16_t(r->base.u0_or_off);
-      units[1] = r->base.u1;
-    } else {
-      std::memcpy(units, pool.data() + r->base.u0_or_off, n * sizeof(uint16_t));
-    }
-    units[n - 1] = uint16_t(units[n - 1] + (code - r->lo));
-    put_utf16(units, n, out);
+    uint16_t units[kMaxRangeUnits];
+    put_utf16(units, range_units(*r, code, units), out);
     return true;
   }
   bool cid(uint32_t code, uint32_t* out) const {

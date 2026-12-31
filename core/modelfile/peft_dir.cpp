@@ -90,19 +90,6 @@ bool read_bounded_int(const ojson& v, int64_t lo, int64_t hi, int64_t* out) {
   return true;
 }
 
-bool read_bounded_text_file(const fs::path& file, uint64_t max_bytes, const std::string& what,
-                            const std::string& limit_desc, std::string* out, std::string* err) {
-  std::ifstream f(file, std::ios::binary | std::ios::ate);
-  const std::streamoff fsz = f.tellg();
-  if (!f || fsz < 0) return *err = "cannot read " + what, false;
-  if (uint64_t(fsz) > max_bytes)
-    return *err = what + ": " + std::to_string(fsz) + " bytes, " + limit_desc, false;
-  f.seekg(0);
-  out->assign(size_t(fsz), '\0');
-  if (fsz > 0 && !f.read(out->data(), fsz)) return *err = "cannot read " + what, false;
-  return true;
-}
-
 // ---- Bounded linear-time pattern matcher (HF PEFT get_pattern_key semantics) ------------------------------------
 // Implements Python's `re.match(rf"(.*\.)?({pattern})$", module_key)` without std::regex (zero recursion, O(S*N)
 // worst-case Thompson NFA, refusing lookarounds and backreferences at config parse time).  Literal keys use an O(1)
@@ -763,6 +750,27 @@ struct PatternMatcher {
   }
 };
 
+// Reads one of the config's pattern tables, in the file's order: read(pattern, value, at) for each entry, `at` what a
+// refusal of its value starts with.
+template <typename Read>
+void read_patterns(const ojson& c, const std::string& name, Read read) {
+  if (!c.contains(name) || c[name].is_null()) return;
+  const ojson& patterns = c[name];
+  if (!patterns.is_object()) throw std::runtime_error(name + " must be a JSON object");
+  if (patterns.size() > kMaxPatternEntries)
+    throw std::runtime_error(name + " has more than " + std::to_string(kMaxPatternEntries) + " entries");
+  for (auto it = patterns.begin(); it != patterns.end(); ++it) {
+    const std::string& k = it.key();
+    if (k.empty() || k.size() > kMaxPatternKeyBytes)
+      throw std::runtime_error(name + " key must be 1 to 256 bytes");
+    const std::string at = name + "[\"" + shown(k) + "\"]: ";
+    read(k, it.value(), at);
+    CompiledPattern compiled;
+    std::string why;
+    if (!compiled.compile(k, &why)) throw std::runtime_error(at + why);
+  }
+}
+
 // Parses adapter_config.json (ordered_json to preserve JSON insertion order for rank_pattern / alpha_pattern).
 // Fills *out (including base and targets when JSON is an object, even if later validation throws).
 void parse_peft_config(const ojson& c, PeftConfig* out) {
@@ -799,60 +807,25 @@ void parse_peft_config(const ojson& c, PeftConfig* out) {
                                  "save it converted (path_initial_model_for_weight_conversion) to run it on the model");
   }
 
-  // Validate rank_pattern (preserving JSON insertion order).
   std::vector<std::pair<std::string, int>> rank_pattern;
   int pat_min_rank = 0, pat_max_rank = 0;
-  if (c.contains("rank_pattern") && !c["rank_pattern"].is_null()) {
-    const ojson& rp = c["rank_pattern"];
-    if (!rp.is_object()) throw std::runtime_error("rank_pattern must be a JSON object");
-    if (rp.size() > kMaxPatternEntries)
-      throw std::runtime_error("rank_pattern has more than " + std::to_string(kMaxPatternEntries) + " entries");
-    rank_pattern.reserve(rp.size());
-    for (auto it = rp.begin(); it != rp.end(); ++it) {
-      const std::string& k = it.key();
-      if (k.empty() || k.size() > kMaxPatternKeyBytes)
-        throw std::runtime_error("rank_pattern key must be 1 to 256 bytes");
-      int64_t rv = 0;
-      if (!read_bounded_int(it.value(), 0, kMaxRank, &rv))
-        throw std::runtime_error("rank_pattern[\"" + shown(k) + "\"]: a rank of 0 to 4096");
-      CompiledPattern check_pat;
-      std::string why;
-      if (!check_pat.compile(k, &why))
-        throw std::runtime_error("rank_pattern[\"" + shown(k) + "\"]: " + why);
-      if (rv > 0) {
-        pat_min_rank = pat_min_rank == 0 ? int(rv) : std::min(pat_min_rank, int(rv));
-        pat_max_rank = std::max(pat_max_rank, int(rv));
-      }
-      rank_pattern.emplace_back(k, int(rv));
+  read_patterns(c, "rank_pattern", [&](const std::string& k, const ojson& v, const std::string& at) {
+    int64_t rv = 0;
+    if (!read_bounded_int(v, 0, kMaxRank, &rv)) throw std::runtime_error(at + "a rank of 0 to 4096");
+    if (rv > 0) {
+      pat_min_rank = pat_min_rank == 0 ? int(rv) : std::min(pat_min_rank, int(rv));
+      pat_max_rank = std::max(pat_max_rank, int(rv));
     }
-  }
-
-  // Validate alpha_pattern (preserving JSON insertion order).
+    rank_pattern.emplace_back(k, int(rv));
+  });
   std::vector<std::pair<std::string, double>> alpha_pattern;
   bool any_nonzero_pat_alpha = false;
-  if (c.contains("alpha_pattern") && !c["alpha_pattern"].is_null()) {
-    const ojson& ap = c["alpha_pattern"];
-    if (!ap.is_object()) throw std::runtime_error("alpha_pattern must be a JSON object");
-    if (ap.size() > kMaxPatternEntries)
-      throw std::runtime_error("alpha_pattern has more than " + std::to_string(kMaxPatternEntries) + " entries");
-    alpha_pattern.reserve(ap.size());
-    for (auto it = ap.begin(); it != ap.end(); ++it) {
-      const std::string& k = it.key();
-      if (k.empty() || k.size() > kMaxPatternKeyBytes)
-        throw std::runtime_error("alpha_pattern key must be 1 to 256 bytes");
-      if (!it.value().is_number())
-        throw std::runtime_error("alpha_pattern[\"" + shown(k) + "\"]: must be a finite number");
-      const double av = it.value().get<double>();
-      if (!std::isfinite(av))
-        throw std::runtime_error("alpha_pattern[\"" + shown(k) + "\"]: must be a finite number");
-      CompiledPattern check_pat;
-      std::string why;
-      if (!check_pat.compile(k, &why))
-        throw std::runtime_error("alpha_pattern[\"" + shown(k) + "\"]: " + why);
-      if (av != 0.0) any_nonzero_pat_alpha = true;
-      alpha_pattern.emplace_back(k, av);
-    }
-  }
+  read_patterns(c, "alpha_pattern", [&](const std::string& k, const ojson& v, const std::string& at) {
+    const double av = v.is_number() ? v.get<double>() : NAN;
+    if (!std::isfinite(av)) throw std::runtime_error(at + "must be a finite number");
+    if (av != 0.0) any_nonzero_pat_alpha = true;
+    alpha_pattern.emplace_back(k, av);
+  });
 
   // Global r: in [1, 4096], or 0 when rank_pattern provides at least one positive rank.
   int64_t r = -1;

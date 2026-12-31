@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/exec/backend_message.h"
 #include "core/exec/committed_sessions.h"
 #include "core/exec/execution_loop.h"
 #include "core/exec/host_keep_monitor.h"
@@ -288,8 +289,7 @@ class Engine {
   bool device_failed(std::string* why) const {
     flyx_memory_info info{};
     if (!api_ || !bm_ || !api_->memory || api_->memory(bm_, &info) != FLYX_ERR_DEVICE) return false;
-    const char* message = api_->last_error ? api_->last_error() : nullptr;
-    *why = message && *message ? message : "the GPU's context failed: restart flyx";
+    *why = exec::backend_message(api_, "the GPU's context failed: restart flyx");
     return true;
   }
   const interfaces::Model& model() const { return *model_; }
@@ -665,11 +665,6 @@ class Engine {
   // Drops the backend model with everything lowered, priced or placed on it: before a load, after a failed one, at the
   // end.
   void close_model();
-  // The backend's message for the call that just failed, `otherwise` where it gave none.
-  std::string backend_message(const char* otherwise) const {
-    const char* why = api_->last_error ? api_->last_error() : nullptr;
-    return why && *why ? why : otherwise;
-  }
   bool read_hand_plan(std::string* err);
   bool build_load_resources(const flyx_seq_layout& layout, const char* phase, LoadResources& out, std::string* err);
   // Reserves the paged objects' fixed addresses for sessions of `layout` and learns the packed sizes and the VMM costs
