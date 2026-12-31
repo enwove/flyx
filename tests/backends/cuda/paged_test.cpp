@@ -28,6 +28,7 @@
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/drafter_kv.h"
+#include "core/plan/dense_offload.h"
 #include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
@@ -13175,10 +13176,10 @@ static void test_post_bind_single_copy_host_pool_reclaim() {
   EXPECT(rt.load_vmm_stats().unmap_granules == unmap_before);
 }
 
-// Partitioning unit test for decode_dense_plan_segments(): verifies K=1, K=2, all streamed, cpu_split (with
-// eager_cpu_mlp cuts for rows <= FLYX_MAX_ROWS and graphed MLP for wide rows > FLYX_MAX_ROWS), leading DFlash2
-// drafter in segment 0, streamed node 0 (no empty [0, 0) segment), and trailing eager MLP (emits trailing
-// copy_ring_tail segment).
+// Partitioning unit test for decode_dense_plan_segments(): layers cut in two at K=1, K=2 and all streamed, cpu_split
+// (with eager_cpu_mlp cuts for rows <= FLYX_MAX_ROWS and graphed MLP for wide rows > FLYX_MAX_ROWS), leading DFlash2
+// drafter in segment 0, streamed node 0 (no empty [0, 0) segment), trailing eager MLP (emits trailing copy_ring_tail
+// segment), and layers of one part.
 static void test_decode_dense_plan_segments_partitioning() {
   flyx_bmodel bm;
   bm.blocks.resize(10);
@@ -13199,6 +13200,12 @@ static void test_decode_dense_plan_segments_partitioning() {
   for (size_t l = 0; l < 3; ++l) {
     wst.dense_objs[l].kind = ObjectClass::dense_weights;
     wst.dense_objs[l].layer_index = int(l);
+    wst.dense_objs[l].blocks = {int(2 + 2 * l), int(3 + 2 * l)};
+    wst.dense_objs[l].packed_bytes = 1024;
+    wst.dense_objs[l].lead_blocks = 1;
+    wst.dense_objs[l].lead_bytes = wst.dense_objs[l].cpu_lo = 256;
+    wst.dense_objs[l].cpu_hi = 1024;
+    (void)wst.dense_objs[l].take_slots(1);
     wst.block_to_dense[int(2 + 2 * l)] = l;
     wst.block_to_dense[int(3 + 2 * l)] = l;
   }
@@ -13230,65 +13237,49 @@ static void test_decode_dense_plan_segments_partitioning() {
       {FLYX_NODE_COMMIT, -1, 0, 0},
   });
 
-  // 1) K = 1 (L1 streamed) with leading DFlash2: Segment 0 covers [0, 4) (DFlash2 + Embed + L0),
-  //    Segment 1 covers [4, 11) (L1 + resident L2 + Head + Accept + Commit + copy_ring).
+  // begin, end, whether the ring turns ahead of it, whether it is an MLP on the CPU
+  using Seg = std::tuple<size_t, size_t, bool, bool>;
+  const auto cut = [&](const flyx_plan& p, int rows) {
+    std::vector<Seg> out;
+    const auto segs = decode_dense_plan_segments(&bm, &p, rows);
+    for (const auto& sg : segs) {
+      out.emplace_back(sg.begin, sg.end, sg.ring_turn, sg.eager_cpu_mlp);
+      EXPECT(sg.copy_ring_tail == (&sg == &segs.back()));
+    }
+    return out;
+  };
+
+  // 1) K = 1 (L1 streamed) with leading DFlash2: DFlash2, Embed and L0, then L1's attention, then its MLP and the rest:
+  //    no later part takes its slot, so nothing parts it from L2.
   bm.paged_streamed_dense_decode = true;
   bm.paged_any_cpu_dense_decode = false;
   wst.dense_ring.member = {1};
-  {
-    const auto segs = decode_dense_plan_segments(&bm, &dflash_plan, 4);
-    EXPECT(segs.size() == 2);
-    EXPECT(segs[0].begin == 0 && segs[0].end == 4 && segs[0].acquire_block == -1 && !segs[0].eager_cpu_mlp &&
-           !segs[0].copy_ring_tail);
-    EXPECT(segs[1].begin == 4 && segs[1].end == 11 && segs[1].acquire_block == 4 && segs[1].ring_slot_step == 0 &&
-           !segs[1].eager_cpu_mlp && segs[1].copy_ring_tail);
-  }
+  EXPECT((cut(dflash_plan, 4) == std::vector<Seg>{{0, 4, false, false}, {4, 5, true, false}, {5, 11, true, false}}));
 
-  // 2) K = 2 (L0 and L2 streamed; L1 resident folds into L0's segment): S = 3.
+  // 2) K = 2 (L0 and L2 streamed): L1 starts a segment of its own, so that L2's MLP is copied from there on.
   wst.dense_ring.member = {0, 2};
-  {
-    const auto segs = decode_dense_plan_segments(&bm, &dflash_plan, 1);
-    EXPECT(segs.size() == 3);
-    EXPECT(segs[0].begin == 0 && segs[0].end == 2 && segs[0].acquire_block == -1);
-    EXPECT(segs[1].begin == 2 && segs[1].end == 6 && segs[1].acquire_block == 2 && segs[1].ring_slot_step == 0);
-    EXPECT(segs[2].begin == 6 && segs[2].end == 11 && segs[2].acquire_block == 6 && segs[2].ring_slot_step == 1 &&
-           segs[2].copy_ring_tail);
-  }
+  EXPECT((cut(dflash_plan, 1) == std::vector<Seg>{{0, 2, false, false}, {2, 3, true, false}, {3, 4, true, false},
+                                                  {4, 6, true, false}, {6, 7, true, false}, {7, 11, true, false}}));
 
-  // 3) All 3 layers streamed: S = 1 + 3 = 4.
+  // 3) All 3 layers streamed: a segment for each part.
   wst.dense_ring.member = {0, 1, 2};
-  {
-    const auto segs = decode_dense_plan_segments(&bm, &dflash_plan, 1);
-    EXPECT(segs.size() == 4);
-    EXPECT(segs[0].begin == 0 && segs[0].end == 2 && segs[0].acquire_block == -1);
-    EXPECT(segs[1].begin == 2 && segs[1].end == 4 && segs[1].acquire_block == 2 && segs[1].ring_slot_step == 0);
-    EXPECT(segs[2].begin == 4 && segs[2].end == 6 && segs[2].acquire_block == 4 && segs[2].ring_slot_step == 1);
-    EXPECT(segs[3].begin == 6 && segs[3].end == 11 && segs[3].acquire_block == 6 && segs[3].ring_slot_step == 2 &&
-           segs[3].copy_ring_tail);
-  }
+  EXPECT((cut(dflash_plan, 1) ==
+          std::vector<Seg>{{0, 2, false, false}, {2, 3, true, false}, {3, 4, true, false}, {4, 5, true, false},
+                           {5, 6, true, false}, {6, 7, true, false}, {7, 11, true, false}}));
 
-  // 4) cpu_split on L1 (in ring.member, Mlp block 5 has paged_cpu_mlp = true) + L2 streamed:
-  //    [0,4) graphed -> [4,5) Attn1 graphed (acq 4, step 0) -> [5,6) Mlp1 eager -> [6,11) L2+tail graphed (acq 6, step 1).
+  // 4) cpu_split on L1 (its attention rides the ring, Mlp block 5 has paged_cpu_mlp = true) + L2 streamed.
   wst.dense_ring.member = {1, 2};
   bm.paged_any_cpu_dense_decode = true;
   std::get<MlpBlock>(bm.blocks[5]).paged_cpu_mlp = true;
-  {
-    const auto segs = decode_dense_plan_segments(&bm, &dflash_plan, 1);
-    EXPECT(segs.size() == 4);
-    EXPECT(segs[0].begin == 0 && segs[0].end == 4 && segs[0].acquire_block == -1 && !segs[0].eager_cpu_mlp);
-    EXPECT(segs[1].begin == 4 && segs[1].end == 5 && segs[1].acquire_block == 4 && segs[1].ring_slot_step == 0 &&
-           !segs[1].eager_cpu_mlp);
-    EXPECT(segs[2].begin == 5 && segs[2].end == 6 && segs[2].acquire_block == -1 && segs[2].eager_cpu_mlp &&
-           !segs[2].copy_ring_tail);
-    EXPECT(segs[3].begin == 6 && segs[3].end == 11 && segs[3].acquire_block == 6 && segs[3].ring_slot_step == 1 &&
-           !segs[3].eager_cpu_mlp && segs[3].copy_ring_tail);
-
-    // Wide round (rows > FLYX_MAX_ROWS): MLP runs on GPU, so no eager_cpu_mlp cut is emitted.
-    const auto wide = decode_dense_plan_segments(&bm, &dflash_plan, FLYX_MAX_ROWS + 1);
-    EXPECT(wide.size() == 3);
-    for (const auto& sg : wide) EXPECT(!sg.eager_cpu_mlp);
-  }
+  wst.dense_objs[1].cpu_split = true;
+  EXPECT((cut(dflash_plan, 1) == std::vector<Seg>{{0, 4, false, false}, {4, 5, true, false}, {5, 6, true, true},
+                                                  {6, 7, true, false}, {7, 11, true, false}}));
+  // Wide round (rows > FLYX_MAX_ROWS): the MLP runs on the GPU.
+  EXPECT((cut(dflash_plan, FLYX_MAX_ROWS + 1) ==
+          std::vector<Seg>{{0, 4, false, false}, {4, 5, true, false}, {5, 6, true, false}, {6, 7, true, false},
+                           {7, 11, true, false}}));
   std::get<MlpBlock>(bm.blocks[5]).paged_cpu_mlp = false;
+  wst.dense_objs[1].cpu_split = false;
   bm.paged_any_cpu_dense_decode = false;
 
   // 5) Synthetic plan with node 0 itself streamed: NO empty [0, 0) segment emitted.
@@ -13300,13 +13291,19 @@ static void test_decode_dense_plan_segments_partitioning() {
       {FLYX_NODE_ACCEPT, -1, 0, 0},
   });
   wst.dense_ring.member = {0, 1};
-  {
-    const auto segs = decode_dense_plan_segments(&bm, &node0_streamed, 1);
-    EXPECT(segs.size() == 2);
-    EXPECT(segs[0].begin == 0 && segs[0].end == 2 && segs[0].acquire_block == 2 && segs[0].ring_slot_step == 0);
-    EXPECT(segs[1].begin == 2 && segs[1].end == 5 && segs[1].acquire_block == 4 && segs[1].ring_slot_step == 1 &&
-           segs[1].copy_ring_tail);
+  EXPECT((cut(node0_streamed, 1) == std::vector<Seg>{{0, 1, true, false}, {1, 2, true, false}, {2, 3, true, false},
+                                                     {3, 5, true, false}}));
+
+  // Layers of one part take the slots in turn: a segment each, and nothing parts L0 from L1, whose slot no later part
+  // takes.
+  int last_slot = 1;
+  for (DenseObject& obj : wst.dense_objs) {
+    obj.lead_blocks = obj.lead_bytes = 0;
+    last_slot = obj.take_slots(last_slot);
   }
+  wst.dense_ring.member = {0, 1, 2};
+  EXPECT((cut(dflash_plan, 1) == std::vector<Seg>{{0, 2, false, false}, {2, 4, true, false}, {4, 6, true, false},
+                                                  {6, 11, true, false}}));
 
   // 6) Synthetic plan ending on an eager CPU MLP node: emits a trailing [N, N) graphed segment for copy_ring_tail.
   bm.paged_streamed_dense_decode = false;
@@ -13567,6 +13564,7 @@ struct TinyDenseRuntime {
   flyx_plan* rd = nullptr;
   flyx::interfaces::ResourceManifest man;
   std::vector<uint64_t> cpu_mlp_bytes;
+  bool whole_layers = false;  // set before opening: the ring carries each layer in one part
 
   void check_ok(int rc) const {
     if (rc != 0) throw std::runtime_error(api->last_error ? api->last_error() : "backend error");
@@ -13609,7 +13607,16 @@ struct TinyDenseRuntime {
     flyx_res_layout lay_p2 = flat_p2.make_layout();
     lay_p2.device_pool_va_bytes = std::max<uint64_t>(lay_p2.device_pool_va_bytes, 16ull << 20);
     lay_p2.out_object_cpu_mlp_bytes = cpu_mlp_bytes.data();
+    std::vector<uint64_t> lead_bytes(man.objects.size(), 0);
+    lay_p2.out_object_lead_bytes = lead_bytes.data();
     check_ok(api->place_weights(m, &lay_p2));
+    for (auto& o : man.objects) {
+      const bool layer = o.kind == flyx::interfaces::ObjectKind::dense_weights && o.owner.index >= 0;
+      EXPECT((lead_bytes[size_t(o.id)] > 0 && lead_bytes[size_t(o.id)] < o.bytes) == layer);
+      o.lead_bytes = whole_layers ? 0 : lead_bytes[size_t(o.id)];
+    }
+    if (whole_layers)
+      for (DenseObject& obj : m->paged_weights->dense_objs) obj.lead_blocks = obj.lead_bytes = 0;
 
     flyx_program prog{};
     prog.phase = FLYX_PHASE_ROUND;
@@ -13629,7 +13636,7 @@ struct TinyDenseRuntime {
     wp.ownership.assign(man.objects.size(), OwnershipPolicy::keep_host_for_streaming);
     wp.host_pageable.assign(man.objects.size(), 0);
     wp.compute_target.assign(man.objects.size(), FLYX_RES_COMPUTE_GPU);
-    uint64_t max_ring_bytes = 0;
+    RingSlots ring;
     PoolLayoutRequest lreq;
     for (const auto& o : man.objects) {
       const size_t id = size_t(o.id);
@@ -13638,9 +13645,9 @@ struct TinyDenseRuntime {
         wp.keep[id] = layer_keep[size_t(o.owner.index)];
         wp.compute_target[id] = layer_compute[size_t(o.owner.index)];
         if (wp.keep[id] == Keep::streamed) {
-          max_ring_bytes = std::max(max_ring_bytes, o.bytes);
+          (void)ring.take(o.bytes, o.lead_bytes);
         } else if (wp.keep[id] == Keep::host_read && wp.compute_target[id] == FLYX_RES_COMPUTE_CPU) {
-          max_ring_bytes = std::max(max_ring_bytes, o.bytes - std::min(o.bytes, cpu_mlp_bytes[id]));
+          (void)ring.take(o.bytes - std::min(o.bytes, cpu_mlp_bytes[id]), o.lead_bytes);
         }
       }
       if (wp.keep[id] == Keep::resident && o.bytes > 0) lreq.objects.push_back(o.id);
@@ -13650,7 +13657,7 @@ struct TinyDenseRuntime {
     const PoolLayout dec_layout = build_pool_layout(man, lreq);
     EXPECT(dec_layout.valid);
     StreamArenaPlan arena;
-    arena.arena_bytes = max_ring_bytes > 0 ? 2 * ((max_ring_bytes + 255) / 256 * 256) : 0;
+    arena.arena_bytes = ring.bytes();
     const uint64_t base_off = (dec_layout.end_bytes + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1);
     arena.move_to(base_off + extra_ring_offset);
     flyx::interfaces::ManifestRequest req{};
@@ -13712,73 +13719,76 @@ struct TinyDenseRuntime {
 
 }  // namespace
 
-// End-to-end pure streamed decode-dense-ring segmented CUDA graphs (K = 1, K = 2, all 3 layers streamed):
-// verifies from_graph > 0, without_graph == 0, exact segment count (1 + K), 0-ULP greedy and fixed-seed sampled
-// parity against both graphs=0 (eager ring) and 100%-resident execution, plus dry seq_size() / count_round_graphs()
-// while paged_streamed_dense_decode == true.
+// End-to-end pure streamed decode-dense-ring segmented CUDA graphs (K = 1, K = 2, all 3 layers streamed, each copied in
+// two parts or whole): verifies from_graph > 0, without_graph == 0, exact segment count, 0-ULP greedy and fixed-seed
+// sampled parity against both graphs=0 (eager ring) and 100%-resident execution, plus dry seq_size() /
+// count_round_graphs() while paged_streamed_dense_decode == true.
 static void test_decode_dense_ring_segmented_graphs_parity() {
   if (!flyx::cuda::vmm_supported()) return;
   using flyx::plan::Keep;
   TinyDenseQ4KFixture fx(3);
 
-  TinyDenseRuntime graphed, eager;
-  graphed.open_and_materialize(fx, "moe_situ=exact");
-  eager.open_and_materialize(fx, "graphs=0,moe_situ=exact");
+  for (const bool whole : {false, true}) {
+    TinyDenseRuntime graphed, eager;
+    graphed.whole_layers = eager.whole_layers = whole;
+    graphed.open_and_materialize(fx, "moe_situ=exact");
+    eager.open_and_materialize(fx, "graphs=0,moe_situ=exact");
 
-  const std::vector<int32_t> all_gpu(3, FLYX_RES_COMPUTE_GPU);
-  // Resident baseline (graphs=1).
-  graphed.publish_decode({Keep::resident, Keep::resident, Keep::resident}, all_gpu);
-  EXPECT(!graphed.m->paged_streamed_dense_decode);
-  const auto res_greedy = graphed.run_rounds(4, 0.f, 0);
-  const auto res_sampled = graphed.run_rounds(4, 0.8f, 42ull);
-  EXPECT(res_greedy.stats.from_graph == 4 && res_greedy.stats.without_graph == 0 && res_greedy.seg_count == 0);
+    const std::vector<int32_t> all_gpu(3, FLYX_RES_COMPUTE_GPU);
+    // Resident baseline (graphs=1).
+    graphed.publish_decode({Keep::resident, Keep::resident, Keep::resident}, all_gpu);
+    EXPECT(!graphed.m->paged_streamed_dense_decode);
+    const auto res_greedy = graphed.run_rounds(4, 0.f, 0);
+    const auto res_sampled = graphed.run_rounds(4, 0.8f, 42ull);
+    EXPECT(res_greedy.stats.from_graph == 4 && res_greedy.stats.without_graph == 0 && res_greedy.seg_count == 0);
 
-  struct Case {
-    std::vector<Keep> keeps;
-    size_t expect_segs;
-  };
-  const Case cases[] = {
-      {{Keep::resident, Keep::streamed, Keep::resident}, 2},  // K = 1
-      {{Keep::streamed, Keep::resident, Keep::streamed}, 3},  // K = 2
-      {{Keep::streamed, Keep::streamed, Keep::streamed}, 4},  // all 3 streamed
-  };
+    struct Case {
+      std::vector<Keep> keeps;
+      size_t expect_segs;
+    };
+    const Case cases[] = {
+        {{Keep::resident, Keep::streamed, Keep::resident}, whole ? 2u : 3u},  // K = 1
+        {{Keep::streamed, Keep::resident, Keep::streamed}, whole ? 3u : 6u},  // K = 2
+        {{Keep::streamed, Keep::streamed, Keep::streamed}, whole ? 4u : 7u},  // all 3 streamed
+    };
 
-  for (const Case& c : cases) {
-    graphed.publish_decode(c.keeps, all_gpu);
-    eager.publish_decode(c.keeps, all_gpu);
-    EXPECT(graphed.m->paged_streamed_dense_decode && !graphed.m->paged_any_cpu_dense_decode);
-    EXPECT(graphed.m->rounds_capture(FLYX_ROUND_GRAPHS_OWN));
+    for (const Case& c : cases) {
+      graphed.publish_decode(c.keeps, all_gpu);
+      eager.publish_decode(c.keeps, all_gpu);
+      EXPECT(graphed.m->paged_streamed_dense_decode && !graphed.m->paged_any_cpu_dense_decode);
+      EXPECT(graphed.m->rounds_capture(FLYX_ROUND_GRAPHS_OWN));
 
-    // Verify seq_size() -> count_round_graphs() -> flat_round_graph_size() succeeds while dense_ring is active.
-    {
-      flyx_seq_layout lay{};
-      lay.max_ctx = 32;
-      lay.device_positions = 32;
-      lay.method = FLYX_KV_READ_ALL;
-      lay.paged_kv = FLYX_PAGED_KV_OFF;
-      flyx_seq_size sz{};
-      graphed.check_ok(graphed.api->seq_size(graphed.m, &lay, &sz));
-      EXPECT(sz.graph_device > 0);
+      // Verify seq_size() -> count_round_graphs() -> flat_round_graph_size() succeeds while dense_ring is active.
+      {
+        flyx_seq_layout lay{};
+        lay.max_ctx = 32;
+        lay.device_positions = 32;
+        lay.method = FLYX_KV_READ_ALL;
+        lay.paged_kv = FLYX_PAGED_KV_OFF;
+        flyx_seq_size sz{};
+        graphed.check_ok(graphed.api->seq_size(graphed.m, &lay, &sz));
+        EXPECT(sz.graph_device > 0);
+      }
+
+      const auto g_greedy = graphed.run_rounds(4, 0.f, 0);
+      const auto e_greedy = eager.run_rounds(4, 0.f, 0);
+      EXPECT(g_greedy.stats.from_graph == 4 && g_greedy.stats.without_graph == 0);
+      EXPECT(g_greedy.seg_count == c.expect_segs && !g_greedy.has_eager_mlp_seg);
+      EXPECT(e_greedy.stats.from_graph == 0 && e_greedy.stats.without_graph == 4);
+      EXPECT(g_greedy.tokens == e_greedy.tokens && g_greedy.tokens == res_greedy.tokens);
+      EXPECT(std::memcmp(g_greedy.last_logits.data(), e_greedy.last_logits.data(),
+                         g_greedy.last_logits.size() * sizeof(float)) == 0);
+      EXPECT(std::memcmp(g_greedy.last_logits.data(), res_greedy.last_logits.data(),
+                         g_greedy.last_logits.size() * sizeof(float)) == 0);
+
+      const auto g_sampled = graphed.run_rounds(4, 0.8f, 42ull);
+      const auto e_sampled = eager.run_rounds(4, 0.8f, 42ull);
+      EXPECT(g_sampled.stats.from_graph == 4 && g_sampled.stats.without_graph == 0);
+      EXPECT(g_sampled.seg_count == c.expect_segs);
+      EXPECT(g_sampled.tokens == e_sampled.tokens && g_sampled.tokens == res_sampled.tokens);
+      EXPECT(std::memcmp(g_sampled.last_logits.data(), e_sampled.last_logits.data(),
+                         g_sampled.last_logits.size() * sizeof(float)) == 0);
     }
-
-    const auto g_greedy = graphed.run_rounds(4, 0.f, 0);
-    const auto e_greedy = eager.run_rounds(4, 0.f, 0);
-    EXPECT(g_greedy.stats.from_graph == 4 && g_greedy.stats.without_graph == 0);
-    EXPECT(g_greedy.seg_count == c.expect_segs && !g_greedy.has_eager_mlp_seg);
-    EXPECT(e_greedy.stats.from_graph == 0 && e_greedy.stats.without_graph == 4);
-    EXPECT(g_greedy.tokens == e_greedy.tokens && g_greedy.tokens == res_greedy.tokens);
-    EXPECT(std::memcmp(g_greedy.last_logits.data(), e_greedy.last_logits.data(),
-                       g_greedy.last_logits.size() * sizeof(float)) == 0);
-    EXPECT(std::memcmp(g_greedy.last_logits.data(), res_greedy.last_logits.data(),
-                       g_greedy.last_logits.size() * sizeof(float)) == 0);
-
-    const auto g_sampled = graphed.run_rounds(4, 0.8f, 42ull);
-    const auto e_sampled = eager.run_rounds(4, 0.8f, 42ull);
-    EXPECT(g_sampled.stats.from_graph == 4 && g_sampled.stats.without_graph == 0);
-    EXPECT(g_sampled.seg_count == c.expect_segs);
-    EXPECT(g_sampled.tokens == e_sampled.tokens && g_sampled.tokens == res_sampled.tokens);
-    EXPECT(std::memcmp(g_sampled.last_logits.data(), e_sampled.last_logits.data(),
-                       g_sampled.last_logits.size() * sizeof(float)) == 0);
   }
 }
 
@@ -13803,9 +13813,9 @@ static void test_decode_dense_ring_cpu_split_segmented_graphs_parity() {
 
   const auto g_greedy = graphed.run_rounds(4, 0.f, 0);
   const auto e_greedy = eager.run_rounds(4, 0.f, 0);
-  // Segments: [Embed, L0], [L1.attn], [L1.mlp eager], [L2, Head, Accept, Commit, copy_ring] -> 4 segments.
+  // Segments: [Embed, L0], [L1.attn], [L1.mlp eager], [L2.attn], [L2.mlp, Head, Accept, Commit, copy_ring].
   EXPECT(g_greedy.stats.from_graph == 4 && g_greedy.stats.without_graph == 0);
-  EXPECT(g_greedy.seg_count == 4 && g_greedy.has_eager_mlp_seg);
+  EXPECT(g_greedy.seg_count == 5 && g_greedy.has_eager_mlp_seg);
   EXPECT(g_greedy.tokens == e_greedy.tokens);
   EXPECT(std::memcmp(g_greedy.last_logits.data(), e_greedy.last_logits.data(),
                      g_greedy.last_logits.size() * sizeof(float)) == 0);
@@ -14025,7 +14035,7 @@ static void test_decode_dense_ring_segmented_pipeline_batch_fusion_and_room() {
     const auto g_run = graphed.run_rounds(4, 0.f, 0);
     const auto e_run = eager.run_rounds(4, 0.f, 0);
     EXPECT(g_run.stats.from_graph == 4 && g_run.stats.without_graph == 0);
-    EXPECT(g_run.seg_count == 4 && g_run.has_eager_mlp_seg);
+    EXPECT(g_run.seg_count == 5 && g_run.has_eager_mlp_seg);
     EXPECT(g_run.tokens == e_run.tokens);
     EXPECT(std::memcmp(g_run.last_logits.data(), e_run.last_logits.data(),
                        g_run.last_logits.size() * sizeof(float)) == 0);

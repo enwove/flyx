@@ -128,6 +128,9 @@ struct ResourceObject {
   // Scaled with bytes where the backend binds the object at another size.  0: a block drafter's part, read by its one
   // pass.
   uint64_t draft_step_bytes = 0;
+  // A layer's dense weights: the bytes of its mixer's (its attention's), which a round reads before the rest, so the
+  // decode dense ring copies the two apart.  The packing's own split once placed.  0: one piece.
+  uint64_t lead_bytes = 0;
 };
 
 inline uint64_t default_object_key(ObjectKind kind, ObjectOwner owner, int part) {

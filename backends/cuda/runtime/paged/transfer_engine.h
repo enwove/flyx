@@ -81,10 +81,12 @@ struct RestoreJob {
   bool pinned = true;               // a DMA-able source: chunked on the lane; else a pageable copy through the host
   bool low_zone = false;            // stop_low_zone takes it back unless its first chunk went
   // Listed in drain's completions (a restore the caller publishes).  False: a copy its caller waits for with
-  // wait_idle and publishes nothing for (the decode dense ring's layer copies).
+  // wait_issued or wait_idle and publishes nothing for (the decode dense ring's copies).
   bool report = true;
   std::vector<void*> after;
+  void* issued = nullptr;  // an event the lane records behind the job's last copy (none: null)
   TransferTicket ticket;  // the queue's order (push_by_deadline)
+  uint64_t id = 0;        // submit's
 };
 
 struct RestoreDone {
@@ -100,6 +102,7 @@ class BackgroundDevice {
   virtual ~BackgroundDevice() = default;
   virtual void bg_thread_start() = 0;                          // once, on the lane's thread
   virtual void bg_wait(const std::vector<void*>& events) = 0;  // the lane's later copies follow these events
+  virtual void bg_mark(void* event) = 0;                       // `event` follows the lane's copies so far
   virtual void bg_chunk_start(int slot) = 0;                   // a chunk opens (its start time)
   virtual void bg_copy(uint8_t* dst, const uint8_t* src, size_t bytes) = 0;
   virtual void bg_chunk_end(int slot) = 0;                     // the open chunk closes (its end)
@@ -150,7 +153,8 @@ class BackgroundLane {
   bool available() const noexcept { return device_ != nullptr; }
   // A new schedule: clears the cancel, flush and low-zone stops (the lane is idle: cancelled or drained).
   void arm() noexcept;
-  void submit(std::vector<RestoreJob> jobs);
+  // The last job's id, for wait_issued (0: no jobs).
+  uint64_t submit(std::vector<RestoreJob> jobs);
   // Low-zone stop (when asked) and flush, then waits until the lane is idle: the jobs it finished, and the first error
   // its thread met (the caller rethrows it after its own cleanup).
   std::exception_ptr drain(bool stop_low_zone, std::vector<RestoreDone>* done);
@@ -158,6 +162,8 @@ class BackgroundLane {
   // error its thread met (the caller rethrows it).  The lane's copies are on the device once a stream waits for the
   // lane (order_after_background).
   std::exception_ptr wait_idle();
+  // The same for job `id` alone, while others may be queued behind it: its `issued` event is recorded.
+  std::exception_ptr wait_issued(uint64_t id);
   // Drops the queue, stops what runs, waits until the lane is idle; forgets completions and errors.
   void cancel() noexcept;
   // cancel(), then waits until the device completed every copy the lane issued (errors ignored): for teardown.
@@ -190,6 +196,7 @@ class BackgroundLane {
   std::vector<RestoreDone> done_;
   std::exception_ptr error_;
   size_t in_flight_ = 0;
+  uint64_t last_id_ = 0, running_id_ = 0;  // submitted last; on the lane's thread now (0: none)
   bool stop_ = false;
   bool running_ = false;
   std::atomic<bool> flush_{false}, cancel_{false}, stop_low_zone_{false};

@@ -1,24 +1,30 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The decode dense ring (bind_weights.h decode_dense_*): a decode plan's streamed dense weights (Keep::streamed
-// dense_weights in phase 1), and the rests of the layers whose MLP the CPU computes, copied a layer ahead into one of
-// two device slots, the layer's blocks bound to the slot for its nodes.
+// dense_weights in phase 1), and the rests of the layers whose MLP the CPU computes, copied ahead of the nodes that
+// read them into the room of one layer.
+//
+// A layer is copied in two parts, the weights its first node reads (its attention) and the rest (its MLP), each into a
+// slot of its own: while a layer's MLP runs from slot 1, the next streamed layer's attention lands in slot 0, and its
+// MLP lands in slot 1 once this one's is done.  A slot is filled again as soon as its reader's nodes are launched, and
+// what runs before the next streamed layer hides the copies.  A layer lies whole across the two slots, its lead ending
+// where slot 1 begins, so its blocks are bound to one address for as long as the plan is.
 //
 // Every copy is the paged runtime's TransferEngine's: a restore job on its background lane (no report: the ring
 // publishes nothing), which issues a pinned source in paced chunks on the tail stream and stages a pageable one
 // through the host's ring on the lane's own thread, yielding to critical copies (CriticalHold).  So the compute thread
-// never stages bytes itself: while the lane copies layer i+1 it launches layer i's nodes, and it waits (wait_idle,
-// then order_after_background) only when it reaches layer i+1.  A copy follows the compute stream's marks
-// (PassMark::kDecodeRing) of its slot's last reader and of the last round's end, whichever sequence's stream ran it.
+// never stages bytes itself: it launches nodes while the lane copies, and waits (wait_issued, then the copy's event)
+// only when it reaches a part.  A copy follows the compute stream's marks (PassMark::kDecodeRing) of its slot's last
+// reader and of the last round's end, whichever sequence's stream ran it.
 //
 // The bytes are the object's host copy, read whole: the kernels see the same packed bytes a resident or host_read
 // binding gives them, so a streamed round computes what any other placement does (Gate 4).
 //
-// A layer whose MLP the CPU computes (dense_cpu_mlp_runtime.h) rides the same slots: the ring copies its rest, the
-// bytes before and after its MLP's gate|up and down blocks (DenseObject::cpu_lo, cpu_hi), one after the other, and
-// binds those blocks to the host copy the CPU reads them from.  The GPU then reads the layer's attention from device
-// memory rather than in place over the link.  The slots are the largest of what they carry (a streamed layer, else a
-// rest), as the plan prices them (core/plan/dense_offload.h), in the span of the shared phase pool the core's decode
-// plan gives them: a prompt's arena reuses those granules, and no publish maps or unmaps the ring.
+// A layer whose MLP the CPU computes (dense_cpu_mlp_runtime.h) rides the same slots: the ring copies its bytes before
+// and after its MLP's gate|up and down blocks (DenseObject::cpu_lo, cpu_hi), one after the other, and binds those
+// blocks to the host copy the CPU reads them from.  The GPU then reads the layer's attention from device memory rather
+// than in place over the link.  Each slot is the largest of the parts it takes, as the plan prices them
+// (core/plan/dense_offload.h), in the span of the shared phase pool the core's decode plan gives them: a prompt's arena
+// reuses those granules, and no publish maps or unmaps the ring.
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 
 #include "backends/cuda/kernels/block_layout.h"
@@ -43,75 +49,142 @@ namespace flyx::cuda::paged {
 namespace {
 
 constexpr size_t kSlotAlign = DecodeDenseRing::kSlotAlign;
-// PassMark::kDecodeRing steps: 0 and 1 the slots' last readers, 2 a round's end, 3 and 4 the critical H2D and the D2H
-// lanes at the publish that bound the ring.
-constexpr size_t kRoundEndMark = 2;
-constexpr size_t kBindH2dMark = 3;
-constexpr size_t kBindD2hMark = 4;
-
-size_t slot_stride(const DecodeDenseRing& r) { return r.slot_stride(); }
+using Part = DecodeDenseRing::Part;
+// PassMark::kDecodeRing steps: 0 and 1 the slots' last readers, 2 and 3 the copies into them, 4 a round's end, 5 and 6
+// the critical H2D and the D2H lanes at the publish that bound the ring.
+constexpr size_t kCopyMark = 2;
+constexpr size_t kRoundEndMark = 4;
+constexpr size_t kBindH2dMark = 5;
+constexpr size_t kBindD2hMark = 6;
 
 BackgroundLane& lane_of(flyx_bmodel* m) { return m->paged->transfers().background(); }
 CudaTransferBackend& device_of(flyx_bmodel* m) { return m->paged->lanes().backend; }
 
-// The copy the ring queued: every byte issued by the lane, then `st`'s later work follows it on the device.
-void wait_queued(flyx_bmodel* m, DecodeDenseRing& r, cudaStream_t st) {
-  if (!r.queued) return;
-  r.queued = false;
-  if (std::exception_ptr err = lane_of(m).wait_idle()) std::rethrow_exception(err);
-  device_of(m).order_after_background(st);
+// What the ring holds for a node of `block`: the part of its layer the node reads, none where the ring does not carry
+// the layer or that part has no bytes (an MLP the CPU computes).
+Part part_of(const PagedWeightsState& st, int block) {
+  const auto it = st.block_to_dense.find(block);
+  if (it == st.block_to_dense.end() || st.dense_ring.member.count(it->second) == 0) return {};
+  const DenseObject& obj = st.dense_objs[it->second];
+  const int slot = obj.slot_of(block);
+  return obj.part_bytes(slot) > 0 ? Part{int(it->second), slot} : Part{};
 }
 
-// Queues dense object `idx`'s copy into slot `slot` on the lane, after the compute stream `compute` passed what was
-// submitted so far (the nodes of the layer the slot held) and the last round's end.
-void fill_slot(flyx_bmodel* m, PagedWeightsState& st, size_t idx, int slot, cudaStream_t compute) {
+// The nodes a round's launches part at, given what each reads: where a part begins, and where one ends whose slot a
+// later part takes, so that its copy starts there.
+std::vector<uint8_t> turns_of(const std::vector<Part>& parts) {
+  size_t last[2] = {0, 0};  // past the last node reading each slot
+  for (size_t i = 0; i < parts.size(); ++i)
+    if (parts[i].obj >= 0) last[parts[i].slot] = i + 1;
+  std::vector<uint8_t> turns(parts.size(), 0);
+  Part reading;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (parts[i] == reading || (parts[i].obj < 0 && last[reading.slot] <= i)) continue;
+    turns[i] = 1;
+    reading = parts[i];
+  }
+  return turns;
+}
+
+// The first place at or after `from` whose part goes into `slot` (order.size(): none).
+size_t next_into(const std::vector<Part>& order, size_t from, int slot) {
+  while (from < order.size() && order[from].slot != slot) ++from;
+  return from;
+}
+
+// The compute stream follows the copy into `slot`, once the lane issued it whole.
+void wait_queued(flyx_bmodel* m, DecodeDenseRing& r, int slot, cudaStream_t st) {
+  const uint64_t id = std::exchange(r.queued[slot], 0);
+  if (id == 0) return;
+  if (std::exception_ptr err = lane_of(m).wait_issued(id)) std::rethrow_exception(err);
+  CK(cudaStreamWaitEvent(st, device_of(m).mark_event(PassMark::kDecodeRing, kCopyMark + size_t(slot)), 0));
+}
+
+// Queues `part`'s copy into its slot on the lane, after the compute stream `compute` passed what was submitted so far
+// (the nodes that read what the slot held) and the last round's end.
+void fill_slot(flyx_bmodel* m, PagedWeightsState& st, Part part, cudaStream_t compute) {
   DecodeDenseRing& r = st.dense_ring;
-  if (r.queued) throw std::logic_error("paged decode dense ring: a copy queued while another is in flight");
-  DenseObject& obj = st.dense_objs[idx];
+  const int slot = part.slot;
+  if (r.queued[slot]) throw std::logic_error("paged decode dense ring: a copy queued while another is in flight");
+  DenseObject& obj = st.dense_objs[size_t(part.obj)];
   const ObjectRecord& rec = m->paged->objects().get(obj.tid);
   const uint8_t* src = rec.host_ptr();
   if (!src) throw std::logic_error("paged decode dense ring: dense object '" + rec.name + "' has no host copy");
-  if (obj.ring_bytes() > r.slot_bytes)
+  if (obj.part_bytes(slot) > r.slot_bytes[slot])
     throw std::logic_error("paged decode dense ring: '" + rec.name + "' is larger than the ring's slots");
   CudaTransferBackend& dev = device_of(m);
-  RestoreJob part;
-  part.tid = obj.tid;
-  part.pool_offset = ObjectRecord::kNoPoolOffset;
-  part.pinned = rec.is_host_gpu_accessible();
-  part.report = false;
-  part.after.push_back(dev.mark(PassMark::kDecodeRing, size_t(slot), compute));
-  if (r.round_marked) part.after.push_back(dev.mark_event(PassMark::kDecodeRing, kRoundEndMark));
-  if (r.fresh) {
-    part.after.push_back(dev.mark_event(PassMark::kDecodeRing, kBindH2dMark));
-    part.after.push_back(dev.mark_event(PassMark::kDecodeRing, kBindD2hMark));
+  RestoreJob job;
+  job.tid = obj.tid;
+  job.pool_offset = ObjectRecord::kNoPoolOffset;
+  job.pinned = rec.is_host_gpu_accessible();
+  job.report = false;
+  job.after.push_back(dev.mark(PassMark::kDecodeRing, size_t(slot), compute));
+  if (r.round_marked) job.after.push_back(dev.mark_event(PassMark::kDecodeRing, kRoundEndMark));
+  if (r.fresh[slot]) {
+    // The bind's copies stay ahead of the first copy into the slot.
+    job.after.push_back(dev.mark_event(PassMark::kDecodeRing, kBindH2dMark));
+    job.after.push_back(dev.mark_event(PassMark::kDecodeRing, kBindD2hMark));
+    r.fresh[slot] = false;
   }
-  uint8_t* const dst = r.base + size_t(slot) * slot_stride(r);
+  uint8_t* const dst = r.base_of(obj);
   std::vector<RestoreJob> jobs;
-  // Bytes [from, to) of the host copy, to `at` in the slot.
-  const auto copy = [&](size_t from, size_t to, size_t at) {
-    if (to <= from) return;
-    jobs.push_back(part);
-    jobs.back().dst = dst + at;
-    jobs.back().src = src + from;
-    jobs.back().bytes = to - from;
+  // Bytes [from, to) of what the ring carries: the packed bytes without the hole the CPU's MLP leaves.
+  const size_t from = slot == 0 ? 0 : obj.ring_lead, to = slot == 0 ? obj.ring_lead : obj.ring_bytes();
+  const size_t seam = obj.cpu_split ? obj.cpu_lo : obj.packed_bytes, hole = obj.packed_bytes - obj.ring_bytes();
+  const auto copy = [&](size_t lo, size_t hi, size_t skip) {
+    if (hi <= lo) return;
+    jobs.push_back(job);
+    jobs.back().dst = dst + lo;
+    jobs.back().src = src + lo + skip;
+    jobs.back().bytes = hi - lo;
   };
-  if (obj.cpu_split) {
-    copy(0, obj.cpu_lo, 0);
-    copy(obj.cpu_hi, obj.packed_bytes, obj.cpu_lo);
-  } else {
-    copy(0, obj.packed_bytes, 0);
-  }
-  // The bind's copies stay ahead of the ring's first copy that runs.
-  if (!jobs.empty()) r.fresh = false;
-  lane_of(m).submit(std::move(jobs));
-  r.queued = true;
-  r.slot_obj[slot] = int(idx);
+  copy(from, std::min(to, seam), 0);
+  copy(std::max(from, seam), to, hole);
+  if (jobs.empty()) throw std::logic_error("paged decode dense ring: a part of '" + rec.name + "' without bytes");
+  jobs.back().issued = dev.mark_event(PassMark::kDecodeRing, kCopyMark + size_t(slot));
+  r.queued[slot] = lane_of(m).submit(std::move(jobs));
   ++r.copies;
   if (!rec.is_host_gpu_accessible()) ++r.pageable_copies;
-  r.copied_bytes += obj.ring_bytes();
+  r.copied_bytes += obj.part_bytes(slot);
+}
+
+// The slot's next part in the round's order, from its next node on.
+void fill_ahead(flyx_bmodel* m, PagedWeightsState& st, int slot, cudaStream_t compute) {
+  DecodeDenseRing& r = st.dense_ring;
+  const size_t at = next_into(r.order, r.next, slot);
+  if (at == r.order.size()) return;
+  if (!(r.order[at] == r.reading)) fill_slot(m, st, r.order[at], compute);  // else a layer read twice: it holds it
+  r.held[slot] = at;
+}
+
+// The ring's objects at their places in the slots, or back at their baselines.
+void bind_ring_objects(PagedWeightsState& st, bool to_ring) {
+  const DecodeDenseRing& r = st.dense_ring;
+  for (size_t idx : r.objs) {
+    DenseObject& obj = st.dense_objs[idx];
+    if (to_ring) (void)bind_dense_object(obj, r.base_of(obj), obj.cpu_split ? obj.baseline_base : nullptr);
+    else if (obj.baseline_base) (void)bind_dense_object(obj, obj.baseline_base);
+  }
 }
 
 }  // namespace
+
+void note_ring_lead(DenseObject& obj, const std::vector<BlockStart>& first) {
+  obj.lead_blocks = obj.lead_bytes = 0;
+  size_t least = obj.packed_bytes;  // the larger part of the best cut
+  for (size_t k = 1; k < first.size(); ++k) {
+    const size_t at = first[k].offset;
+    // Past the CPU's MLP a cut would part what the ring leaves out of one piece.
+    if (at == 0 || at >= obj.packed_bytes || (obj.cpu_hi > obj.cpu_lo && at > obj.cpu_lo)) continue;
+    const bool apart = std::all_of(obj.fixups.begin() + std::ptrdiff_t(first[k].fixups), obj.fixups.end(),
+                                   [&](const PagedFixup& fx) { return fx.offset >= at; });
+    const size_t larger = std::max(at, obj.packed_bytes - at);
+    if (!apart || larger >= least) continue;
+    least = larger;
+    obj.lead_blocks = k;
+    obj.lead_bytes = at;
+  }
+}
 
 void note_cpu_mlp(const flyx_bmodel* m, DenseObject& obj, const uint8_t* base) {
   obj.cpu_lo = obj.cpu_hi = 0;
@@ -169,9 +242,9 @@ void plan_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st) {
   DecodeDenseRing& r = st.dense_ring;
   r.objs.clear();
   r.member.clear();
-  r.slot_bytes = 0;
+  r.slot_bytes[0] = r.slot_bytes[1] = 0;
   r.base = nullptr;
-  r.fresh = false;
+  r.fresh[0] = r.fresh[1] = false;
   for (DenseObject& obj : st.dense_objs) obj.cpu_split = false;
   if (m->paged && m->paged->plan_phase() == 1u) {
     for (size_t i = 0; i < st.dense_objs.size(); ++i) {
@@ -183,37 +256,47 @@ void plan_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st) {
                         obj.baseline_base == m->paged->objects().get(obj.tid).host_ptr();
         if (!obj.cpu_split) continue;
       }
-      r.slot_bytes = std::max(r.slot_bytes, obj.ring_bytes());
       r.objs.push_back(i);
       r.member.insert(i);
     }
+    // In the layers' order, as the plan's own count of the slots (core/plan/dense_offload.h RingSlots).
+    std::stable_sort(r.objs.begin(), r.objs.end(), [&](size_t a, size_t b) {
+      return st.dense_objs[a].layer_index < st.dense_objs[b].layer_index;
+    });
+    int last = 1;
+    for (size_t idx : r.objs) last = st.dense_objs[idx].take_slots(last);
+    for (size_t idx : r.objs)
+      for (int slot : {0, 1})
+        r.slot_bytes[slot] = std::max(r.slot_bytes[slot], align_up_256(st.dense_objs[idx].part_bytes(slot)));
   }
   m->paged_streamed_dense_decode = !r.objs.empty();
   if (r.objs.empty()) return;
-  // The core sized the span from the same packing (flyx_res_layout::out_object_cpu_mlp_bytes): a plan whose slots it
-  // cannot hold fails its publish, never a round.
+  // The core sized the span from the same packing (flyx_res_layout::out_object_lead_bytes, out_object_cpu_mlp_bytes): a
+  // plan whose slots it cannot hold fails its publish, never a round.
   const PagedRuntime::PoolSpan span = m->paged->decode_ring_span();
-  if (2 * slot_stride(r) > span.bytes)
+  const size_t bytes = r.slot_bytes[0] + r.slot_bytes[1];
+  if (bytes > span.bytes)
     throw std::logic_error("paged decode dense ring: the plan's span holds " + std::to_string(span.bytes) +
-                           " B, its two slots take " + std::to_string(2 * slot_stride(r)) + " B");
+                           " B, its two slots take " + std::to_string(bytes) + " B");
   r.base = span.ptr;
-  r.fresh = true;
-  r.slot_obj[0] = r.slot_obj[1] = -1;
+  r.fresh[0] = r.fresh[1] = true;
   r.round_marked = false;  // no round of this plan read the slots yet
   r.copies = r.pageable_copies = r.copied_bytes = 0;
   // The publish's own copies over the span (an eviction's read, a promotion, the switch's scratch) are issued: the
-  // ring's first copy follows both lanes past them.
+  // first copy into each slot follows both lanes past them.  (The copies' own events are made here, on this thread.)
   CudaTransferBackend& dev = device_of(m);
   dev.mark(PassMark::kDecodeRing, kBindH2dMark, dev.stream(FenceStream::kH2DCritical));
   dev.mark(PassMark::kDecodeRing, kBindD2hMark, dev.stream(FenceStream::kD2H));
+  for (size_t slot : {size_t(0), size_t(1)})
+    dev.mark(PassMark::kDecodeRing, kCopyMark + slot, dev.stream(FenceStream::kH2DCritical));
   if (m->verbose) {
     size_t rests = 0;
     for (size_t idx : r.objs) rests += st.dense_objs[idx].cpu_split ? 1 : 0;
     std::fprintf(stderr,
-                 "flyx-cuda: decode dense ring %zu streamed layers and %zu CPU layers' rests, 2 x %.1f MiB at pool "
+                 "flyx-cuda: decode dense ring %zu streamed layers and %zu CPU layers' rests, %.1f + %.1f MiB at pool "
                  "offset %zu\n",
-                 r.objs.size() - rests, rests, double(slot_stride(r)) / double(1 << 20),
-                 size_t(span.ptr - m->paged->objects().stream_arena_ptr()));
+                 r.objs.size() - rests, rests, double(r.slot_bytes[0]) / double(1 << 20),
+                 double(r.slot_bytes[1]) / double(1 << 20), size_t(span.ptr - m->paged->objects().stream_arena_ptr()));
   }
 }
 
@@ -222,32 +305,34 @@ void quiesce_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st) {
   if (!r.base) return;  // set by plan_decode_dense_ring alone, from the paged runtime's span
   // Nothing reads or writes the slots once the publish starts: the lane's copies issued and complete, the last round's
   // nodes complete.
-  r.queued = false;
+  r.queued[0] = r.queued[1] = 0;
   std::exception_ptr err = lane_of(m).wait_idle();
   device_of(m).bg_sync();
   if (r.round_marked) CK(cudaEventSynchronize(device_of(m).mark_event(PassMark::kDecodeRing, kRoundEndMark)));
   r.base = nullptr;  // the next plan's ring starts its own slots and counts (plan_decode_dense_ring)
-  r.fresh = false;
   if (err) std::rethrow_exception(err);
   if (m->verbose && r.copies)
     std::fprintf(stderr,
-                 "flyx-cuda: decode dense ring stopped: %llu layer copies (%llu pageable), %.2f GiB through the "
+                 "flyx-cuda: decode dense ring stopped: %llu copies (%llu pageable), %.2f GiB through the "
                  "transfer engine's background lane\n",
                  static_cast<unsigned long long>(r.copies), static_cast<unsigned long long>(r.pageable_copies),
                  double(r.copied_bytes) / double(1ull << 30));
 }
 
-void report_cpu_mlp_bytes(const flyx_bmodel* m, const flyx_res_object* objects, uint32_t n, uint64_t* out) {
-  if (!out) return;
-  std::fill(out, out + n, uint64_t(0));
+void report_dense_parts(const flyx_bmodel* m, const flyx_res_object* objects, uint32_t n, uint64_t* cpu_mlp,
+                        uint64_t* lead) {
+  if (cpu_mlp) std::fill(cpu_mlp, cpu_mlp + n, uint64_t(0));
+  if (lead) std::fill(lead, lead + n, uint64_t(0));
   if (!m->paged_weights) return;
   std::unordered_map<int, const DenseObject*> by_tid;
   for (const DenseObject& obj : m->paged_weights->dense_objs)
-    if (obj.kind == ObjectClass::dense_weights && obj.cpu_hi > obj.cpu_lo) by_tid.emplace(obj.tid, &obj);
+    if (obj.kind == ObjectClass::dense_weights) by_tid.emplace(obj.tid, &obj);
   for (uint32_t i = 0; i < n; ++i) {
     const flyx_res_object& fo = objects[i];
     const auto it = by_tid.find(m->paged->objects().find_by_key(fo.key ? fo.key : fallback_object_key(fo)));
-    if (it != by_tid.end()) out[i] = it->second->cpu_hi - it->second->cpu_lo;
+    if (it == by_tid.end()) continue;
+    if (cpu_mlp) cpu_mlp[i] = it->second->cpu_hi - it->second->cpu_lo;
+    if (lead) lead[i] = it->second->lead_bytes;
   }
 }
 
@@ -260,68 +345,58 @@ void decode_dense_round_begin(flyx_bmodel* m, const flyx_plan* p, size_t begin, 
   r.order.clear();
   for (size_t i = begin; i < end && i < p->nodes.size(); ++i) {
     if (p->nodes[i].kind != FLYX_NODE_RUN || !p->block[i]) continue;
-    const auto it = wst.block_to_dense.find(p->nodes[i].block);
-    if (it == wst.block_to_dense.end() || r.member.count(it->second) == 0) continue;
-    if (r.order.empty() || r.order.back() != it->second) r.order.push_back(it->second);
+    const Part part = part_of(wst, p->nodes[i].block);
+    if (part.obj >= 0 && (r.order.empty() || !(r.order.back() == part))) r.order.push_back(part);
   }
-  r.cursor = 0;
-  r.current = -1;
-  r.current_slot = -1;
-  r.fallback = false;
+  r.next = 0;
+  r.reading = {};
   // The lane is idle between rounds (round_end waited for the ring's copies; a decode bind drained the tail preload):
   // a new schedule, so a stop an earlier one left does not drop this round's copies.
   if (std::exception_ptr err = lane_of(m).wait_idle()) std::rethrow_exception(err);
   lane_of(m).arm();
-  r.queued = false;
-  if (!r.order.empty()) fill_slot(m, wst, r.order[0], 0, st);
+  r.queued[0] = r.queued[1] = 0;
+  r.held[0] = r.held[1] = r.order.size();
+  bind_ring_objects(wst, /*to_ring=*/true);
   r.in_round = true;
+  if (r.order.empty()) return;
+  const int first = r.order[0].slot;
+  fill_ahead(m, wst, first, st);
+  fill_ahead(m, wst, 1 - first, st);
 }
 
-bool decode_dense_will_switch(const flyx_bmodel* m, int block) {
+bool decode_dense_turns(const flyx_bmodel* m, int block) {
   if (!m || !m->paged_streamed_dense_decode || !has_paged_weights(m)) return false;
-  const PagedWeightsState& wst = *m->paged_weights;
-  const DecodeDenseRing& r = wst.dense_ring;
+  const DecodeDenseRing& r = m->paged_weights->dense_ring;
   if (!r.in_round) return false;
-  const auto it = wst.block_to_dense.find(block);
-  if (it == wst.block_to_dense.end() || r.member.count(it->second) == 0) return false;
-  return r.current != int(it->second);
+  const Part part = part_of(*m->paged_weights, block);
+  return !(part == r.reading) && (part.obj >= 0 || next_into(r.order, r.next, r.reading.slot) < r.order.size());
 }
 
-void decode_dense_acquire(flyx_bmodel* m, int block, cudaStream_t st) {
-  if (!m->paged_streamed_dense_decode || !has_paged_weights(m)) return;
+bool decode_dense_lands_at(const flyx_bmodel* m, int block, int next) {
+  if (!m || !m->paged_streamed_dense_decode || !has_paged_weights(m)) return false;
+  const Part part = part_of(*m->paged_weights, next);
+  return part.obj >= 0 && !(part == part_of(*m->paged_weights, block));
+}
+
+void decode_dense_turn(flyx_bmodel* m, int block, cudaStream_t st) {
+  if (!decode_dense_turns(m, block)) return;
   PagedWeightsState& wst = *m->paged_weights;
   DecodeDenseRing& r = wst.dense_ring;
-  if (!r.in_round) return;
-  const auto it = wst.block_to_dense.find(block);
-  if (it == wst.block_to_dense.end() || r.member.count(it->second) == 0) return;
-  const size_t idx = it->second;
-  if (r.current >= 0 && size_t(r.current) == idx) return;
-  int slot = -1;
-  if (!r.fallback && r.cursor < r.order.size() && r.order[r.cursor] == idx && r.slot_obj[r.cursor % 2] == int(idx)) {
-    slot = int(r.cursor % 2);
-    ++r.cursor;
-    wait_queued(m, r, st);  // the copy queued for this layer
-  } else {
-    // A visit the round's order did not foresee (a node skipped or repeated): every later layer is copied when it is
-    // reached, into the slot the current one does not hold.
-    r.fallback = true;
-    wait_queued(m, r, st);
-    slot = r.current_slot >= 0 ? 1 - r.current_slot : 0;
-    fill_slot(m, wst, idx, slot, st);
-    wait_queued(m, r, st);
+  // Every node that read the part before is launched: its slot takes the next one.
+  if (r.reading.obj >= 0) fill_ahead(m, wst, r.reading.slot, st);
+  r.reading = part_of(wst, block);
+  if (r.reading.obj < 0) return;
+  const int slot = r.reading.slot;
+  size_t at = r.next;
+  while (at < r.order.size() && !(r.order[at] == r.reading)) ++at;
+  const bool ahead = at < r.order.size() && r.held[slot] == at;
+  wait_queued(m, r, slot, st);
+  if (!ahead) {  // a node the round's order did not foresee (one skipped or repeated): copied now
+    fill_slot(m, wst, r.reading, st);
+    wait_queued(m, r, slot, st);
   }
-  DenseObject& obj = wst.dense_objs[idx];
-  (void)bind_dense_object(obj, r.base + size_t(slot) * slot_stride(r), obj.cpu_split ? obj.baseline_base : nullptr);
-  r.current = int(idx);
-  r.current_slot = slot;
-  // The layer after this one lands in the other slot while this one computes: the compute stream has submitted every
-  // node of the layer that slot held.
-  if (!r.fallback && r.cursor < r.order.size()) fill_slot(m, wst, r.order[r.cursor], int(r.cursor % 2), st);
-}
-
-bool decode_dense_in_fallback(const flyx_bmodel* m) {
-  if (!m || !m->paged_streamed_dense_decode || !has_paged_weights(m)) return false;
-  return m->paged_weights->dense_ring.fallback;
+  r.held[slot] = r.order.size();
+  if (at < r.order.size()) r.next = at + 1;
 }
 
 bool paged_has_dense_weights(const flyx_bmodel* m) {
@@ -335,72 +410,46 @@ size_t paged_dense_max_extra_segments(const flyx_bmodel* m, const flyx_plan* p) 
   if (!m || !m->paged_weights || !p || p->adaptive()) return 0;
   const PagedWeightsState& wst = *m->paged_weights;
   const int rows = std::max(1, p->width + 1);
-  const bool plan_allows_cpu = rows >= 1 && rows <= FLYX_MAX_ROWS;
-  auto obj_can_cpu_mlp = [&](const DenseObject& obj) -> bool {
-    if (obj.kind != ObjectClass::dense_weights) return false;
-    if (obj.cpu_hi > obj.cpu_lo) return true;
-    for (int bi : obj.blocks) {
-      if (bi < 0 || size_t(bi) >= m->blocks.size()) continue;
-      if (const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(bi)])) {
-        if (dense_mlp_cpu_fit(*f)) return true;
-      }
-    }
-    return false;
+  const auto may_compute = [&](const DenseObject& obj) {  // the CPU, its MLP at this plan's rows
+    return rows <= FLYX_MAX_ROWS &&
+           (obj.cpu_hi > obj.cpu_lo || std::any_of(obj.blocks.begin(), obj.blocks.end(), [&](int bi) {
+              const auto* f = bi >= 0 && size_t(bi) < m->blocks.size() ? std::get_if<MlpBlock>(&m->blocks[size_t(bi)])
+                                                                       : nullptr;
+              return f && !f->lora && dense_mlp_cpu_fit(*f);
+            }));
   };
-  if (!wst.block_to_dense.empty()) {
-    // Tight upper bound over all 3^L {resident, streamed, cpu_split} dense-object assignments on this plan's node
-    // sequence: eager CPU-MLP nodes are not graphed, so an already-entered object's CPU-MLP only splits the following
-    // graphed node (or a trailing copy_ring_tail segment) when that node does not already start a new dense_weights
-    // object. Yields L + 1 for standard [Embed, (Attn, Mlp)*L, Head] plans (L without CPU-MLP).
-    int cur_obj = -1;
-    bool saw_graphed = false;
-    bool after_cpu_mlp = false;
-    size_t extra = 0;
-    for (size_t i = 0; i < p->nodes.size(); ++i) {
-      const flyx_node& nd = p->nodes[i];
-      int obj_idx = -1;
-      const DenseObject* dense_obj = nullptr;
-      if (nd.kind == FLYX_NODE_RUN) {
-        const auto it = wst.block_to_dense.find(nd.block);
-        if (it != wst.block_to_dense.end() && wst.dense_objs[it->second].kind == ObjectClass::dense_weights) {
-          obj_idx = int(it->second);
-          dense_obj = &wst.dense_objs[it->second];
-        }
-      }
-      bool is_cpu_mlp = false;
-      if (dense_obj && plan_allows_cpu && nd.block >= 0 && size_t(nd.block) < m->blocks.size()) {
-        if (const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(nd.block)])) {
-          is_cpu_mlp = !f->lora &&
-                       (dense_obj->cpu_hi > dense_obj->cpu_lo || dense_mlp_cpu_fit(*f));
-        }
-      }
-      if (is_cpu_mlp && obj_idx == cur_obj) {
-        after_cpu_mlp = true;
-      } else if (obj_idx >= 0 && obj_idx != cur_obj) {
-        cur_obj = obj_idx;
-        after_cpu_mlp = false;
-        if (saw_graphed) ++extra;
-        saw_graphed = true;
-      } else {
-        if (after_cpu_mlp) {
-          if (saw_graphed) ++extra;
-          after_cpu_mlp = false;
-        }
-        saw_graphed = true;
-      }
+  // The most a decode plan of any placement parts the round's graph: with every layer streamed.  A layer whose MLP the
+  // CPU computes parts it as often, before its attention and after its MLP, once more only where the last one is copied
+  // in one part.
+  if (wst.block_to_dense.empty()) {  // a fixture's objects without their blocks
+    size_t layers = 0;
+    bool cpu = false;
+    for (const DenseObject& obj : wst.dense_objs) {
+      if (obj.kind != ObjectClass::dense_weights) continue;
+      ++layers;
+      cpu = cpu || may_compute(obj);
     }
-    if (after_cpu_mlp && saw_graphed) ++extra;
-    return extra;
+    return layers + (cpu ? 1 : 0);
   }
-  // Fallback for synthetic fixtures that populate dense_objs without block_to_dense/plan block pointers.
-  size_t dense_objs = 0;
-  bool any_cpu_obj = false;
-  for (const DenseObject& obj : wst.dense_objs) {
-    if (obj.kind != ObjectClass::dense_weights) continue;
-    ++dense_objs;
-    if (plan_allows_cpu && !any_cpu_obj && obj_can_cpu_mlp(obj)) any_cpu_obj = true;
+  std::vector<Part> parts(p->nodes.size());
+  const DenseObject* last = nullptr;
+  int slot = 1;
+  for (size_t i = 0; i < p->nodes.size(); ++i) {
+    if (p->nodes[i].kind != FLYX_NODE_RUN) continue;
+    const auto it = wst.block_to_dense.find(p->nodes[i].block);
+    if (it == wst.block_to_dense.end() || wst.dense_objs[it->second].kind != ObjectClass::dense_weights) continue;
+    const DenseObject& obj = wst.dense_objs[it->second];
+    if (obj.lead_blocks > 0) {
+      slot = obj.lead_slot_of(p->nodes[i].block);
+    } else if (last != &obj) {
+      slot = 1 - slot;
+    }
+    parts[i] = {int(it->second), slot};
+    last = &obj;
   }
-  return dense_objs + (plan_allows_cpu && any_cpu_obj ? 1 : 0);
+  const std::vector<uint8_t> turns = turns_of(parts);
+  const size_t cuts = size_t(std::count(turns.begin() + (turns.empty() ? 0 : 1), turns.end(), uint8_t(1)));
+  return cuts + (last && last->lead_blocks == 0 && may_compute(*last) ? 1 : 0);
 }
 
 void restore_decode_dense_ring_after_failed_publish(flyx_bmodel* m) {
@@ -415,53 +464,30 @@ void restore_decode_dense_ring_after_failed_publish(flyx_bmodel* m) {
 std::vector<DecodeDenseSegment> decode_dense_plan_segments(const flyx_bmodel* m, const flyx_plan* p, int rows) {
   std::vector<DecodeDenseSegment> segs;
   if (!m || !p) return segs;
-  const bool ring_active = m->paged_streamed_dense_decode && has_paged_weights(m);
-  const PagedWeightsState* wst = ring_active ? m->paged_weights.get() : nullptr;
-  const DecodeDenseRing* r = wst ? &wst->dense_ring : nullptr;
-  const bool cpu_mlp_active = m->paged_any_cpu_dense_decode && rows >= 1 && rows <= FLYX_MAX_ROWS;
   const size_t n = p->nodes.size();
-  int cur_ring = -1;
-  size_t ring_step = 0;
+  const auto run_block = [&](size_t i) -> const Block* {
+    return p->nodes[i].kind == FLYX_NODE_RUN && i < p->block.size() ? p->block[i] : nullptr;
+  };
+  std::vector<Part> parts(n);
+  if (m->paged_streamed_dense_decode && has_paged_weights(m))
+    for (size_t i = 0; i < n; ++i)
+      if (run_block(i)) parts[i] = part_of(*m->paged_weights, p->nodes[i].block);
+  const std::vector<uint8_t> turns = turns_of(parts);
+  const bool cpu_mlps = m->paged_any_cpu_dense_decode && rows >= 1 && rows <= FLYX_MAX_ROWS;
   bool open = false;
   for (size_t i = 0; i < n; ++i) {
-    const flyx_node& nd = p->nodes[i];
-    const Block* blk = i < p->block.size() ? p->block[i] : nullptr;
-    int acquire = -1;
-    size_t step_idx = 0;
-    if (ring_active && nd.kind == FLYX_NODE_RUN && blk) {
-      const auto it = wst->block_to_dense.find(nd.block);
-      if (it != wst->block_to_dense.end() && r->member.count(it->second) != 0) {
-        const int ro = int(it->second);
-        if (ro != cur_ring) {
-          acquire = nd.block;
-          step_idx = ring_step++;
-          cur_ring = ro;
-        }
-      }
-    }
-    bool eager_mlp = false;
-    if (cpu_mlp_active && nd.kind == FLYX_NODE_RUN && blk) {
-      if (const auto* f = std::get_if<MlpBlock>(blk)) {
-        eager_mlp = !f->lora && f->paged_cpu_mlp;
-      }
-    }
-    if (eager_mlp) {
-      open = false;
-      segs.push_back(DecodeDenseSegment{i, i + 1, acquire, step_idx, /*eager_cpu_mlp=*/true,
-                                        /*copy_ring_tail=*/false});
-    } else if (!open || acquire >= 0) {
-      segs.push_back(DecodeDenseSegment{i, i + 1, acquire, step_idx, /*eager_cpu_mlp=*/false,
-                                        /*copy_ring_tail=*/false});
-      open = true;
-    } else {
+    const Block* blk = run_block(i);
+    const auto* f = cpu_mlps && blk ? std::get_if<MlpBlock>(blk) : nullptr;
+    const bool eager_mlp = f && !f->lora && f->paged_cpu_mlp;
+    if (open && !eager_mlp && !turns[i]) {
       segs.back().end = i + 1;
+      continue;
     }
+    segs.push_back({i, i + 1, turns[i] != 0, eager_mlp});
+    open = !eager_mlp;
   }
-  if (!segs.empty() && !segs.back().eager_cpu_mlp) {
-    segs.back().copy_ring_tail = true;
-  } else {
-    segs.push_back(DecodeDenseSegment{n, n, -1, 0, /*eager_cpu_mlp=*/false, /*copy_ring_tail=*/true});
-  }
+  if (segs.empty() || segs.back().eager_cpu_mlp) segs.push_back({n, n});
+  segs.back().copy_ring_tail = true;
   return segs;
 }
 
@@ -480,28 +506,11 @@ DecodeDenseCaptureBindGuard::DecodeDenseCaptureBindGuard(flyx_bmodel* model, boo
     ring_lock.unlock();
     throw std::logic_error("paged decode dense ring: capture bind without an active ring");
   }
-}
-
-void DecodeDenseCaptureBindGuard::bind_for_segment(int block, size_t ring_slot_step) {
-  if (!active || block < 0) return;
-  PagedWeightsState& wst = *m->paged_weights;
-  DecodeDenseRing& r = wst.dense_ring;
-  const auto it = wst.block_to_dense.find(block);
-  if (it == wst.block_to_dense.end() || r.member.count(it->second) == 0) return;
-  DenseObject& obj = wst.dense_objs[it->second];
-  const size_t slot = ring_slot_step % 2;
-  (void)bind_dense_object(obj, r.base + slot * slot_stride(r), obj.cpu_split ? obj.baseline_base : nullptr);
+  bind_ring_objects(*m->paged_weights, /*to_ring=*/true);
 }
 
 DecodeDenseCaptureBindGuard::~DecodeDenseCaptureBindGuard() noexcept {
-  if (active && m && m->paged_weights) {
-    PagedWeightsState& wst = *m->paged_weights;
-    DecodeDenseRing& r = wst.dense_ring;
-    for (size_t idx : r.objs) {
-      DenseObject& obj = wst.dense_objs[idx];
-      if (obj.baseline_base) (void)bind_dense_object(obj, obj.baseline_base);
-    }
-  }
+  if (active && m && m->paged_weights) bind_ring_objects(*m->paged_weights, /*to_ring=*/false);
   if (ring_lock.owns_lock()) ring_lock.unlock();
 }
 
@@ -551,25 +560,22 @@ void decode_dense_round_end(flyx_bmodel* m, cudaStream_t st) {
   // an in-flight copy or recording the end-of-round mark throws.
   struct RestoreBaselines {
     PagedWeightsState& wst;
-    DecodeDenseRing& r;
     ~RestoreBaselines() noexcept {
-      r.in_round = false;
-      for (size_t idx : r.objs) {
-        DenseObject& obj = wst.dense_objs[idx];
-        if (obj.baseline_base) (void)bind_dense_object(obj, obj.baseline_base);
-      }
-      r.order.clear();
-      r.current = -1;
-      r.current_slot = -1;
+      wst.dense_ring.in_round = false;
+      wst.dense_ring.order.clear();
+      wst.dense_ring.reading = {};
+      bind_ring_objects(wst, /*to_ring=*/false);
     }
-  } restore{wst, r};
-  // A copy queued for an ordered layer the round did not reach completes before the round's end mark, so the next
-  // round's copies (after the mark) never overwrite a slot mid-copy.
+  } restore{wst};
+  // A copy queued for a part the round did not reach completes before the round's end mark, so the next round's copies
+  // (after the mark) never overwrite a slot mid-copy.
   std::exception_ptr wait_err;
-  try {
-    wait_queued(m, r, st);
-  } catch (...) {
-    wait_err = std::current_exception();
+  for (int slot : {0, 1}) {
+    try {
+      wait_queued(m, r, slot, st);
+    } catch (...) {
+      wait_err = std::current_exception();
+    }
   }
   if (!r.order.empty()) {
     try {

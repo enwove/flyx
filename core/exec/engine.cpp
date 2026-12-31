@@ -2672,13 +2672,15 @@ struct Engine::LayoutReport {
   flyx_res_vmm_cost vmm{};
   uint32_t active_classes = ~0u;
   std::vector<uint64_t> object_bytes;
-  std::vector<uint64_t> cpu_mlp_bytes;  // place_weights alone fills them
+  std::vector<uint64_t> cpu_mlp_bytes, lead_bytes;  // place_weights alone fills them
 
-  LayoutReport(size_t objects, flyx_res_layout* layout) : object_bytes(objects, 0), cpu_mlp_bytes(objects, 0) {
+  LayoutReport(size_t objects, flyx_res_layout* layout)
+      : object_bytes(objects, 0), cpu_mlp_bytes(objects, 0), lead_bytes(objects, 0) {
     layout->out_vmm_cost = &vmm;
     layout->out_active_classes_mask = &active_classes;
     layout->out_object_bytes = objects ? object_bytes.data() : nullptr;
     layout->out_object_cpu_mlp_bytes = objects ? cpu_mlp_bytes.data() : nullptr;
+    layout->out_object_lead_bytes = objects ? lead_bytes.data() : nullptr;
   }
   LayoutReport(const LayoutReport&) = delete;
 };
@@ -2686,12 +2688,15 @@ struct Engine::LayoutReport {
 void Engine::take_layout_report(const plan::FlatResourcePlan& flat, const LayoutReport& report, int phase) {
   record_backend_object_bytes(flat, report.object_bytes);
   if (phase == 2) {
-    // The packing's own split of each layer's dense object, which rebuild_dense_cpu_fits takes for its MLP's bytes.
+    // The packing's own split of each layer's dense object, which rebuild_dense_cpu_fits takes for its MLP's bytes and
+    // build_adjusted_manifest for the parts the decode dense ring copies.
     packed_cpu_mlp_bytes_.clear();
+    packed_lead_bytes_.clear();
     for (size_t i = 0; i < flat.objects.size(); ++i) {
       const flyx_res_object& fo = flat.objects[i];
-      if (fo.kind == FLYX_RES_OBJ_DENSE_WEIGHTS && fo.owner_kind == FLYX_RES_OWNER_LAYER)
-        packed_cpu_mlp_bytes_[fo.owner_index] = report.cpu_mlp_bytes[i];
+      if (fo.kind != FLYX_RES_OBJ_DENSE_WEIGHTS || fo.owner_kind != FLYX_RES_OWNER_LAYER) continue;
+      packed_cpu_mlp_bytes_[fo.owner_index] = report.cpu_mlp_bytes[i];
+      packed_lead_bytes_[fo.owner_index] = report.lead_bytes[i];
     }
   }
   resource_active_classes_mask_ = report.active_classes;
@@ -3854,6 +3859,11 @@ interfaces::ResourceManifest Engine::adjusted_manifest(const interfaces::Manifes
     }
   };
   take_backend_bytes(m);
+  for (auto& o : m.objects) {
+    if (o.kind != interfaces::ObjectKind::dense_weights || o.owner.kind != interfaces::OwnerKind::layer) continue;
+    const auto packed = packed_lead_bytes_.find(o.owner.index);
+    if (packed != packed_lead_bytes_.end()) o.lead_bytes = packed->second;
+  }
   // A prompt pass's experts read in place: the share of them a pass of its rows touches, measured on earlier passes of
   // its size.
   if (bound.phase == interfaces::ManifestPhase::prefill) plan::price_measured_expert_touch(&m, prompt_touch_);

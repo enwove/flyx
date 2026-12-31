@@ -2210,7 +2210,7 @@ void test_typed_oom_classification_and_tier_reconcile() {
 
 }  // namespace
 
-// A decode plan that streams its dense layer publishes the dense ring's two slots as its stream arena, above every slot
+// A decode plan that streams its dense layer publishes the dense ring as its stream arena, above every slot
 // it binds; the prompt after it lays its arena on the same span (no slot moves), and the decode after that binds the
 // ring there again.  A decode plan with nothing to stream publishes no arena.
 void test_decode_ring_span() {
@@ -2219,7 +2219,7 @@ void test_decode_ring_span() {
   const uint64_t dense_key = key_at(ids.dense);
   const UnifiedPlan dec = make_plan(1, 1, {0, 1}, true, 0xD0A1, true, -1, /*dense_streamed=*/true);
   const uint64_t dense_bytes = dec.manifest->objects[size_t(ids.dense)].bytes;
-  const uint64_t ring = 2 * ((dense_bytes + 255) / 256 * 256);
+  const uint64_t ring = (dense_bytes + 255) / 256 * 256;  // one streamed layer: its room
   CHECK(decode_ring_bytes(*dec.manifest, dec.walk_plan, {}) == ring);
   CHECK(f.alloc.prepare(f.req(&dec)).ok && f.mock.last_phase == 1u);
   CHECK(f.mock.arena_bytes == ring && f.mock.arena_offset % 256 == 0);

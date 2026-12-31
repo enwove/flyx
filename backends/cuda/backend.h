@@ -1267,8 +1267,8 @@ struct flyx_bmodel : ModelAllocations {
   // (MoeBlock::paged_cache_handed): the plan leaves the CPU nothing, and rounds of several sequences run as ever.
   bool paged_cache_split_decode = false;
   // True when the active decode plan copies dense weights through the decode dense ring (streamed layers, the rests of
-  // layers whose MLP the CPU runs): its rounds copy weights a layer ahead on the host's schedule, so they run eagerly
-  // (no captured graph) and one sequence at a time.
+  // layers whose MLP the CPU runs): its rounds copy weights ahead of their reads on the host's schedule, so their
+  // graphs are cut where the ring turns (decode_dense_plan_segments), and they run one sequence at a time.
   bool paged_streamed_dense_decode = false;
   // True when the active decode plan executes >= 1 dense Q4_K MLP layer on CPU via cudaLaunchHostFunc (eager/serial).
   bool paged_any_cpu_dense_decode = false;
@@ -1919,7 +1919,7 @@ struct flyx_seq {
     struct Segment {
       cudaGraphExec_t exec = nullptr;  // null iff eager_cpu_mlp == true
       size_t begin = 0, end = 0;
-      int acquire_block = -1;          // >= 0: call decode_dense_acquire(m, acquire_block, st) before this segment
+      bool ring_turn = false;          // decode_dense_turn for the first node's block goes before this segment
       bool eager_cpu_mlp = false;      // true: 1-node [begin, begin+1) MlpBlock executed eagerly via execute_dense_cpu_mlp
       bool has_x_post = false;         // static x_cur selector for eager_cpu_mlp (false: v.b.x, true: v.b.post_out)
     };

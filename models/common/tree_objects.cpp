@@ -50,8 +50,10 @@ class ObjectWriter {
     reserve_layers();
     for (const auto& [p, layer] : in_.unfolded.phys_layer_nodes) {
       const ModuleNode *mixer = layer_mixer(*layer), *ffn = layer_ffn(*layer);
-      const uint64_t bytes = (mixer ? sum_node_weight_bytes(*mixer) : 0) + (ffn ? sum_node_weight_bytes(*ffn) : 0);
-      t.dense[p] = add("L" + std::to_string(p) + " dense", ObjectKind::dense_weights, {OwnerKind::layer, p}, bytes, 0);
+      const uint64_t lead = mixer ? sum_node_weight_bytes(*mixer) : 0, rest = ffn ? sum_node_weight_bytes(*ffn) : 0;
+      t.dense[p] =
+          add("L" + std::to_string(p) + " dense", ObjectKind::dense_weights, {OwnerKind::layer, p}, lead + rest, 0);
+      if (rest > 0) m_.objects[size_t(t.dense[p])].lead_bytes = lead;
       if (ffn && ffn->kind == ModuleKind::moe) add_experts(p, *ffn, t);
     }
     if (in_.drafter) add_drafter_experts(t);

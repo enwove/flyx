@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The dense weights the residency left off the device (dense_offload.h): each is read in place, streamed through the
-// decode dense ring a step ahead (the only way from a pageable copy), or has its MLP run on the CPU.  The ring takes
-// device room and its staging pinned room, which the layout then gives up its least valuable weights for.
+// decode dense ring ahead of its reads (the only way from a pageable copy), or has its MLP run on the CPU.  The ring
+// takes device room and its staging pinned room, which the layout then gives up its least valuable weights for.
 #include <algorithm>
 #include <cmath>
 
@@ -45,14 +45,15 @@ class DensePaths {
     return dense_cpu_allowed(o, speeds_, t_.work().allow_host_compute, t_.work().force_host_compute);
   }
 
-  // What `bytes` of device room is worth: a round's saving by the least valuable residents of that many bytes.
-  double room_cost_ms(uint64_t bytes) const {
+  // What `bytes` of device room cost a round past the `free` ones the layout leaves unused: the saving of the least
+  // valuable residents that must go for them (make_ring_room), each whole.
+  double room_cost_ms(uint64_t bytes, uint64_t free) const {
     double cost = 0.0;
     for (const HeldWeight& w : by_value_) {
-      if (bytes == 0) break;
-      const uint64_t b = std::min<uint64_t>(bytes, t_.object(w.id).bytes);
+      if (bytes <= free) break;
+      const uint64_t b = t_.object(w.id).bytes;
       cost += std::max(0.0, w.density) * double(b);
-      bytes -= b;
+      free += b;
     }
     return cost;
   }
@@ -107,13 +108,17 @@ class DensePaths {
     req.force_cpu = t_.work().force_host_compute;
     req.force_streamed = streams_every_dense_layer(t_);
     req.base_serial_ms = split_serial_time();
-    uint64_t largest = 0, largest_rest = 0;
+    RingSlots streamed, rests;
     for (const DenseOffloadObject& o : overflow_) {
-      largest = std::max(largest, o.bytes);
-      if (cpu_allowed(o)) largest_rest = std::max(largest_rest, o.bytes - o.cpu.mlp_bytes);
+      (void)streamed.take(o.bytes, o.lead_bytes);
+      if (cpu_allowed(o)) (void)rests.take(o.bytes - o.cpu.mlp_bytes, o.lead_bytes);
     }
-    req.arena_cost_ms = room_cost_ms(2 * largest);
-    req.rest_ring_cost_ms = room_cost_ms(2 * largest_rest);
+    const WalkResult walked = t_.walk(d_->walk);
+    const uint64_t held = decode_ring_held_bytes(t_.manifest(), d_->walk, walked, t_.problem.req.dense_cpu_fits,
+                                                 t_.problem.walk.held_granule_bytes);
+    const uint64_t free = t_.budgets.device_bytes - std::min(t_.budgets.device_bytes, held);
+    req.arena_cost_ms = room_cost_ms(streamed.bytes(), free);
+    req.rest_ring_cost_ms = room_cost_ms(rests.bytes(), free);
     req.objects = overflow_;
     const DenseChoice choice = choose_dense_paths(req, speeds_);
     if (!std::isfinite(choice.round_ms))
@@ -243,6 +248,7 @@ DenseOffloadObject dense_offload_object(const DecodeTask& t, const DecodeDraft& 
   DenseOffloadObject out;
   out.id = o.id;
   out.bytes = o.bytes;
+  out.lead_bytes = o.lead_bytes;
   out.visits = std::max(t.facts.dense_visits[size_t(o.id)], 1);
   out.flops_per_row = t.facts.dense_flops_per_row[size_t(o.id)];
   out.pageable = d.pageable(o.id);

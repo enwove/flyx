@@ -715,7 +715,7 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   m->paged_weights->last_decode_expert_bases.clear();
   m->paged_weights->last_decode_expert_gather.clear();
   m->paged_weights->last_decode_ring_base = nullptr;
-  m->paged_weights->last_decode_ring_stride = 0;
+  m->paged_weights->last_decode_ring_slots = {};
   m->paged_weights->last_decode_ring_objs.clear();
 }
 

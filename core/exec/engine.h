@@ -910,6 +910,7 @@ class Engine {
   // Physical layer -> the bytes of its placed dense object the CPU's MLP reads in place (place_weights' report; empty
   // before it).
   std::unordered_map<int, uint64_t> packed_cpu_mlp_bytes_;
+  std::unordered_map<int, uint64_t> packed_lead_bytes_;  // flyx_res_layout::out_object_lead_bytes, by physical layer
   // What the lowered decode rounds and their pool take (compute_*), for the plans solved while they stay lowered.
   struct DecodeShape {
     int round_width = 0;
