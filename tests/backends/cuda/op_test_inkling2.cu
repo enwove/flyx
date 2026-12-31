@@ -9427,17 +9427,16 @@ void test_moe_prompt_fast() {
                                                   raw3, y3})
       cudaFree(const_cast<void*>(p));
   }
-  // Grouped act16 gate|up + down W4A4 prefill (terms = 1 and 2, packed and separate gate/up) against float64 on
-  // quantized planes.
+  // Grouped act16 gate|up (one term) + down (one and two) W4A4 prefill, separate gate/up and gateless experts
+  // (FLYX_MOE_RELU2: up alone, its relu^2 fused), against float64 on quantized planes, on 64- and 128-row tasks; also
+  // where the down's K ends inside a 128-value stage, as Gemma 4's 704 and Nemotron-3-Nano's 1,856 do.
   if (moe_w4a4_supported()) {
-    // Grouped NVFP4 prefill act16 (terms = 1 and 2, packed and separate gate/up) vs float64 on quantized planes; and
-    // gateless experts (FLYX_MOE_RELU2: up alone, its relu^2 fused) whose down's K ends inside a 128-value stage, as
-    // Nemotron-3-Nano's 1,856 does, on 64- and 128-row tasks.
     struct Act16Case {
       int I, R;
       bool gateless;
     };
-    for (const Act16Case& ac : {Act16Case{256, 37, false}, Act16Case{320, 37, true}, Act16Case{320, 300, true}}) {
+    for (const Act16Case& ac : {Act16Case{256, 37, false}, Act16Case{320, 37, false}, Act16Case{320, 300, false},
+                               Act16Case{320, 37, true}, Act16Case{320, 300, true}}) {
       const int E4 = 4, G4 = 2, H4 = 256, I4 = ac.I, R4 = ac.R, tk4 = 2, M4 = R4 * tk4;
       const std::string kind = (ac.gateless ? "gateless up" : "sep gate|up") + std::string(" I=") + std::to_string(I4) +
                                " R=" + std::to_string(R4);
@@ -9526,11 +9525,10 @@ void test_moe_prompt_fast() {
       s4.max_top_k = tk4;
       KernelOptions o4 = opts(TL);
       o4.moe_nvfp4 = 2;
-      o4.moe_a4_half = I4 % 128 != 0;
       Launch L4 = TL;
       L4.opt = &o4;
       L4.pass_rows = R4;
-      const bool takes = moe_nvfp4_act16_takes(L4, R4, E4, tk4, H4, I4, &s4, 1, 1);
+      const bool takes = moe_nvfp4_act16_takes(L4, R4, E4, tk4, H4, I4, &s4, 1, 2);
       if (!takes) {
         std::printf("  FAIL moe_nvfp4_act16_takes refused valid shape\n");
         ++g_fail;
@@ -9559,44 +9557,47 @@ void test_moe_prompt_fast() {
         }
       expect("moe_w4a4_fast_grouped " + kind + " 4over6 act16 vs float64", got_act16, want_act, 1e-2);
 
-      moe_bank_down_grouped_nvfp4_act16(d_act16, I4, md, gt_d, de4, dew4, R4, tk4, H4, I4, dy4, H4, false, &s4, L4, grp,
-                                        {}, 1);
-      std::vector<uint8_t> h_a4_dn(moe_a4_fast_bytes(M4, I4, 1));
-      CK(cuda_copy(h_a4_dn.data(), s4.a4, h_a4_dn.size(), cudaMemcpyDeviceToHost));
-      const Vec aq_dn = a4_values(h_a4_dn, M4, I4, 1);
-      Vec want_y(size_t(R4) * H4, 0.0);
-      for (int r = 0; r < R4; ++r)
-        for (int j = 0; j < tk4; ++j) {
-          const int p = r * tk4 + j, e = e4[size_t(p)];
-          const double w_e = ew4[size_t(p)];
-          for (int n = 0; n < H4; ++n) {
-            double acc = 0.0;
-            for (int k = 0; k < I4; ++k) acc += aq_dn[size_t(p) * I4 + k] * wd64[(size_t(e) * H4 + n) * I4 + k];
-            want_y[size_t(r) * H4 + n] += w_e * acc;
+      for (const int terms : {1, 2}) {
+        moe_bank_down_grouped_nvfp4_act16(d_act16, I4, md, gt_d, de4, dew4, R4, tk4, H4, I4, dy4, H4, false, &s4, L4,
+                                          grp, {}, terms);
+        std::vector<uint8_t> h_a4_dn(moe_a4_fast_bytes(M4, I4, terms));
+        CK(cuda_copy(h_a4_dn.data(), s4.a4, h_a4_dn.size(), cudaMemcpyDeviceToHost));
+        const Vec aq_dn = a4_values(h_a4_dn, M4, I4, terms);
+        Vec want_y(size_t(R4) * H4, 0.0);
+        for (int r = 0; r < R4; ++r)
+          for (int j = 0; j < tk4; ++j) {
+            const int p = r * tk4 + j, e = e4[size_t(p)];
+            const double w_e = ew4[size_t(p)];
+            for (int n = 0; n < H4; ++n) {
+              double acc = 0.0;
+              for (int k = 0; k < I4; ++k) acc += aq_dn[size_t(p) * I4 + k] * wd64[(size_t(e) * H4 + n) * I4 + k];
+              want_y[size_t(r) * H4 + n] += w_e * acc;
+            }
           }
+        expect("moe_w4a4_fast_grouped down after " + kind + " " + std::to_string(terms) + "-term act16 vs float64",
+               down(dy4, size_t(R4) * H4), want_y, 2e-4);
+        if (ac.gateless) {
+          // fusion=0 where moe_act16 applies (regions/layers.cpp): the raw up rows, relu^2 by moe_act_rows,
+          // round_rows_bf16, then the down on those float32 rows, all on the same inputs: act16's bits (Gate 2).
+          float *d_raw = dev<float>(size_t(M4) * 2 * I4), *d_actf = dev<float>(size_t(M4) * I4),
+                *dyu = dev<float>(size_t(R4) * H4);
+          const MoeAct relu2_act{FLYX_MOE_RELU2};
+          const int grp_u = moe_bank_gate_up_grouped_nvfp4(dx4, H4, mg, gt_g, de4, R4, tk4, I4, H4, relu2_act, false,
+                                                           d_raw, 2 * I4, &s4, L4, nullptr, nullptr, 0, 1);
+          moe_act_rows(d_raw, 2 * I4, I4, relu2_act, de4, d_actf, I4, M4, L4.st, false);
+          round_rows_bf16(d_actf, I4, I4, M4, L4.st);
+          moe_bank_down_grouped_nvfp4(d_actf, I4, md, gt_d, de4, dew4, R4, tk4, H4, I4, dyu, H4, false, &s4, L4, grp_u,
+                                      {}, terms);
+          CK(cudaDeviceSynchronize());
+          const bool same_act = down(d_actf, size_t(M4) * I4) == got_act16;
+          const bool same_y = down(dyu, size_t(R4) * H4) == down(dy4, size_t(R4) * H4);
+          std::printf("  %-4s %s: fusion=0's relu^2 rounded to bf16 == act16's\n", same_act ? "ok" : "FAIL",
+                      kind.c_str());
+          std::printf("  %-4s %s: the down after it (%d terms), fusion=0 == act16\n", same_y ? "ok" : "FAIL",
+                      kind.c_str(), terms);
+          g_fail += !same_act + !same_y;
+          for (float* p : {d_raw, d_actf, dyu}) cudaFree(p);
         }
-      expect("moe_w4a4_fast_grouped down after " + kind + " 4over6 act16 vs float64", down(dy4, size_t(R4) * H4),
-             want_y, 2e-4);
-      if (ac.gateless) {
-        // fusion=0 where moe_act16 applies (regions/layers.cpp): the raw up rows, relu^2 by moe_act_rows,
-        // round_rows_bf16, then the down on those float32 rows, all on the same one-term inputs: act16's bits (Gate 2).
-        float *d_raw = dev<float>(size_t(M4) * 2 * I4), *d_actf = dev<float>(size_t(M4) * I4),
-              *dyu = dev<float>(size_t(R4) * H4);
-        const MoeAct relu2_act{FLYX_MOE_RELU2};
-        const int grp_u = moe_bank_gate_up_grouped_nvfp4(dx4, H4, mg, gt_g, de4, R4, tk4, I4, H4, relu2_act, false,
-                                                         d_raw, 2 * I4, &s4, L4, nullptr, nullptr, 0, 1);
-        moe_act_rows(d_raw, 2 * I4, I4, relu2_act, de4, d_actf, I4, M4, L4.st, false);
-        round_rows_bf16(d_actf, I4, I4, M4, L4.st);
-        moe_bank_down_grouped_nvfp4(d_actf, I4, md, gt_d, de4, dew4, R4, tk4, H4, I4, dyu, H4, false, &s4, L4, grp_u,
-                                    {}, 1);
-        CK(cudaDeviceSynchronize());
-        const bool same_act = down(d_actf, size_t(M4) * I4) == got_act16;
-        const bool same_y = down(dyu, size_t(R4) * H4) == down(dy4, size_t(R4) * H4);
-        std::printf("  %-4s %s: fusion=0's relu^2 rounded to bf16 == act16's\n", same_act ? "ok" : "FAIL",
-                    kind.c_str());
-        std::printf("  %-4s %s: the down after it, fusion=0 == act16\n", same_y ? "ok" : "FAIL", kind.c_str());
-        g_fail += !same_act + !same_y;
-        for (float* p : {d_raw, d_actf, dyu}) cudaFree(p);
       }
 
       for (uint8_t* p : g_ptrs) cudaFree(p);

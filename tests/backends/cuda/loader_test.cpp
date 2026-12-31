@@ -7075,15 +7075,6 @@ void nvfp4_experts_and_rates_keys() {
     resolve_nvfp4_decode(gateless_desc, &gateless_bo);
     require(nvfp4_expert_file(gateless_desc) && gateless_bo.kernels.moe_nvfp4_rounds == kNvfp4RoundsQ8,
             "NVFP4 experts with no gate (relu^2) take the 8-bit rounds");
-    require(gateless_bo.kernels.moe_a4_half && !mtp_bo.kernels.moe_a4_half,
-            "FP4 inputs of half a stage: gateless experts' alone");
-    flyx_block gmblocks[3] = {gateless, mblocks[1], mblocks[2]};
-    flyx_model_desc gateless_mtp_desc = mtp_desc;
-    gateless_mtp_desc.blocks = gmblocks;
-    BackendOptions gateless_mtp_bo = resolved("", {});
-    resolve_nvfp4_decode(gateless_mtp_desc, &gateless_mtp_bo);
-    require(gateless_mtp_bo.kernels.moe_a4_half,
-            "gateless NVFP4 target + gated MTP MoE drafter keeps moe_a4_half (Gate 4)");
     gateless.moe.act = FLYX_MOE_GELU_TANH;
     require(!nvfp4_expert_file(gateless_desc), "NVFP4 experts of another activation keep the tensor-core rounds");
   }

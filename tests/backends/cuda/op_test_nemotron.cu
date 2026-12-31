@@ -513,7 +513,6 @@ void test_relu2_nvfp4(int R, int H, int I) {
     if (fp4 && !msc.a4) continue;
     KernelOptions ko = opts(TL);
     ko.moe_nvfp4 = fp4 ? 2 : 1;
-    ko.moe_a4_half = true;
     Launch L = TL;
     L.opt = &ko;
     auto rounded = [&](const Vec& v, size_t at, int K) {

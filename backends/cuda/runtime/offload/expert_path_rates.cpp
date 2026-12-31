@@ -605,20 +605,6 @@ Q4KPanelRates cached_dense_cpu_mlp_rates(const BackendOptions& o, const char** s
 
 static_assert(kNvfp4RoundsMma == 0 && kNvfp4RoundsQ8 == 1, "nvfp4_decode_for's rounds (expert_path.cpp)");
 
-// Whether every target MoE block's experts are gateless (up, relu^2, down); skips draft-only MTP MoE blocks
-// identically to nvfp4_expert_file (Gate 4: loading a drafter must not change target prefill arithmetic).
-static bool gateless_experts(const flyx_model_desc& d) {
-  if (d.n_blocks < 0 || (d.n_blocks && !d.blocks)) return false;
-  const std::vector<char> draft_moe = draft_moe_blocks(d);
-  bool any = false;
-  for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE || draft_moe[size_t(i)]) continue;
-    if (d.blocks[i].moe.act != FLYX_MOE_RELU2) return false;
-    any = true;
-  }
-  return any;
-}
-
 // Whether every target MoE block's routed experts are held as bfloat16 rows (loader/layout.h expert_blocks: BF16 and
 // other float files, block types the kernels take no packed form of, any but NVFP4 with blocks=bf16) and the CPU takes
 // their layers: SwiGLU or SiTU, no expert biases, no latent experts.  resolve_nvfp4_decode gives such a file
@@ -652,9 +638,6 @@ void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::stri
   const bool dense_q4k = !file && dense_q4k_file(d, o->packed_blocks);
   const bool bf16_experts = !file && bf16_expert_file(d, o->packed_blocks);
   if (!o->moe_pairs_f16_given) o->kernels.moe_pairs_f16 = file;
-  // FP4 inputs for a down whose K ends inside a 128-value stage: gateless experts' (Nemotron-3-Nano's 1,856) keep the
-  // output close to exact inputs'; Gemma 4 26B-A4B's (704, GELU) moved it twice as far and gained 4% (numerics.md).
-  o->kernels.moe_a4_half = file && gateless_experts(d);
   const Nvfp4Decode c = nvfp4_decode_for(file, rounds_given ? o->kernels.moe_nvfp4_rounds : -1,
                                          o->moe_situ_given ? int(o->kernels.moe_situ == kSituExact) : -1);
   o->kernels.moe_nvfp4_rounds = c.rounds;
