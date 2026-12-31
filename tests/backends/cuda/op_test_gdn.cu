@@ -2869,9 +2869,12 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
   int* selected[2] = {dev<int>(kIndexTile * keep), dev<int>(kIndexTile * keep)};
   float* out[2] = {dev<float>(R * nh * hd), dev<float>(R * nh * hd)};
   float* part = dev<float>(size_t(FLYX_MAX_ROWS) * nh * kQsaDecodeSplits * (hd + 2));
+  const Launch per_row = per_row_launch();
   bool same = true, same_groups = true;
+  int prepared = 0;  // tiles: kQsaCacheTile positions from a multiple of them
   for (int i = 0; i < steps; ++i) {
     const int base = base0 + i * R;
+    prepared += (base + R + kQsaCacheTile - 1) / kQsaCacheTile - base / kQsaCacheTile;
     const bool tc = i % 2 == 1;
     for (int p = base - c.window; p < base + R; ++p) place(p);
     const Vec packed = randv(size_t(R) * (Q + 1) * D), q = randv(size_t(R) * nh * hd), gate = randv(R * nh * hd);
@@ -2882,7 +2885,7 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
       CK(cuda_copy(proj, packed_up, packed.size() * 4, cudaMemcpyDeviceToDevice));
       indexed_attention(ix, proj, keys[k], scores, groups + 1, selected[k], q_up, k ? cached : full, nh, nkv, hd,
                         gate_up, nh * hd, out[k], R, P, nullptr, 0, kIndexTile, part, tc ? 1 : kQsaDecodeSplits, tc,
-                        nullptr, k ? &c : nullptr);
+                        nullptr, k ? &c : nullptr, 0, 0, nullptr, false, base);
     }
     const auto a = down(out[0], R * nh * hd), b = down(out[1], R * nh * hd);
     same = same && std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
@@ -2890,7 +2893,6 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
   }
   QsaCtl ctl{};
   CK(cuda_copy(&ctl, c.ctl, sizeof ctl, cudaMemcpyDeviceToHost));
-  const int prepared = steps * ((R + kQsaCacheTile - 1) / kQsaCacheTile);
   const bool counted = ctl.hits > 0 && ctl.missed > uint64_t(c.slots) && ctl.now == prepared &&
                        (overflow ? ctl.overflow > 0 : ctl.overflow == 0);
   // A pass's rows from the ring to host memory: from host_hi (set) to the pass's end.
@@ -3271,9 +3273,9 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
       const QsaExactWindow ew_fb{c.sink, W_win, mode, true};
       for (bool tc : {false, true}) {
         const int sp = tc ? 1 : kQsaDecodeSplits;
-        // Oracle on hybrid linear KvRef (host_store=0)
+        // Oracle on hybrid linear KvRef (host_store=0), on the per-row kernel a rounded store's passes take
         qsa_selected_attention(ix, d_sel_b, d_q1, hyb, nh, nkv, hd, d_g1, nh * hd, out_a, 0, 1, params(q_pos), nullptr,
-                               0, part, sp, tc);
+                               0, part, sp, tc, nullptr, {}, {}, 0, tc ? &per_row : nullptr);
         // Cached (slots or spill) with exact window
         qsa_selected_attention(ix, d_sel_b, d_q1, cached, nh, nkv, hd, d_g1, nh * hd, out_b, 0, 1, params(q_pos),
                                nullptr, 0, part, sp, tc, c.map, c.spill, ew_fast);
