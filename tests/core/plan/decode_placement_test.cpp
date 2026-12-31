@@ -248,7 +248,8 @@ void test_round() {
   r.granule = 2 * kMiB;
   const DecodePlacement one = r.place(t);
   check(one.ok && !one.resident.empty() && r.held_bytes(one) <= r.room, "residents fit the room");
-  check(std::is_sorted(one.density.rbegin(), one.density.rend()) && one.density.back() > 0.0,
+  const auto less = [](double a, double b) { return plan::sort_value(a) < plan::sort_value(b); };
+  check(std::is_sorted(one.density.rbegin(), one.density.rend(), less) && one.density.back() > 0.0,
         "residents densest first (the least valuable trimmed first), each worth something");
   check(!holds(one, x.drafter), "the unread drafter is not held");
 
