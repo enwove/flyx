@@ -60,6 +60,10 @@ struct Model {
 // (its verbose report as the model closes; -1 where it does not say).
 long routed_ahead(const std::string& log) { return test::reported_before(log, " latent MoE blocks routed ahead"); }
 
+// The CPU's experts that the cases with expert_hybrid_wait_us=0 found late or refused, over the whole run: whether one
+// case's CPU answers all come in time is up to the machine, so only their sum is checked (main).
+long late_cases = 0, late_experts = 0;
+
 // What the backend's verbose report must say of a case's rounds, from construction to check_ran, the engines closed
 // by then.  `part` names its file, one for each that may be open at once.  A case with no checks captures nothing.
 struct RoundsLog {
@@ -92,7 +96,9 @@ struct RoundsLog {
       const long missed = test::reported_before(said, " of them late or refused");
       const long copied = test::reported_before(said, " experts copied");
       // With the full share, every miss can fit the mailbox. A busy mailbox can still leave copies to the GPU.
-      check(cpu > 0 && copied >= (all_misses ? 0 : 1) && missed >= (late ? 1 : 0) && missed <= cpu,
+      late_cases += late;
+      late_experts += late ? missed : 0;
+      check(cpu > 0 && copied >= (all_misses ? 0 : 1) && missed >= 0 && missed <= cpu,
             what + ": the CPU took " + std::to_string(cpu) + " missing experts (" + std::to_string(missed) +
                 " late or refused), the link " + std::to_string(copied));
     }
@@ -676,6 +682,9 @@ int main(int argc, char** argv) {
     };
     for (const Model& m : models)
       if (argc < 5 || m.name == argv[4]) model_cases(m, argc > 5 ? argv[5] : nullptr);
+    if (late_cases)
+      check(late_experts > 0, std::to_string(late_cases) + " cases that do not wait for the CPU: " +
+                                  std::to_string(late_experts) + " of its experts late or refused");
   } catch (const std::exception& e) {
     check(false, e.what());
   }
