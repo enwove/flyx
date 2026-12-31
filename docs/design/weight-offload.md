@@ -205,8 +205,8 @@ For mixed placements, the CPU can take eligible pinned groups while the GPU proc
 groups and groups staged from pageable RAM. Only the GPU address table receives staging pointers.
 A session unregisters its mailbox before freeing its buffers.
 
-**Experts held as bf16 rows** (a `BF16` or `F32` file's, or any block type but NVFP4 with `blocks=bf16`; SwiGLU or
-SiTU, no biases, no latent experts) are computed on the CPU by a kernel of their own
+**Experts held as bf16 rows** (a `BF16` or `F32` file's, or any block type but NVFP4 with `blocks=bf16`; SwiGLU,
+SiTU or GELU, no biases, no latent experts) are computed on the CPU by a kernel of their own
 (`runtime/offload/cold_bf16.cpp`). It takes the round's float32 inputs through the mailbox and does the round
 kernels' arithmetic: 32 sums, value k in sum (k / 8) mod 32 by one fused multiply-add after another in ascending k,
 then the warp's tree over them, then the expert's gain. AVX2, AVX-512 and the scalar form give those bits. A whole
