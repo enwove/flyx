@@ -136,7 +136,8 @@ set(FLYX_CUDA_HOST_SOURCES
   runtime/offload/ddr_envelope.cpp
   runtime/offload/dense_cpu_mlp_runtime.cpp
   runtime/cpu_execution.cpp
-  runtime/runner.cpp runtime/prompt_pass.cpp runtime/activation_capture.cpp runtime/adaptive_graph.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/stage_lane.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/own_pages.cpp runtime/map_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
+  runtime/runner.cpp runtime/batch_rounds.cpp runtime/checkpoints.cpp runtime/snapshots.cpp runtime/vision_encode.cpp
+  runtime/prompt_pass.cpp runtime/activation_capture.cpp runtime/adaptive_graph.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/stage_lane.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/own_pages.cpp runtime/map_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
   runtime/vision_disk.cpp runtime/ple_prefetch.cpp
   runtime/session_state.cpp runtime/kv_tier_plan.cpp runtime/kv_cache_rules.cpp runtime/kv_cache_alloc.cpp
   runtime/kv_spill_buffers.cpp runtime/demand_slots.cpp

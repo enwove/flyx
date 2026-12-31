@@ -111,7 +111,7 @@ void session_state_kept() {
   check(published.load() && kept && seen_position == 5, "kept: the publish after a restore keeps the restored state");
 }
 
-// checkpoint, snapshot_bytes and snapshot_save under residency_mu shared (runner.cpp), step by step as they order
+// checkpoint, snapshot_bytes and snapshot_save under residency_mu shared (snapshots.cpp), step by step as they order
 // it, paused mid-path: checkpoint's copy_checkpoint_state reads the bindings and queues its copies, then
 // sync_stream before its bytes are the caller's; snapshot_bytes' sync_paged_kv_pointers drains what it queues
 // itself; snapshot_save takes the one shared lock, sizes through the unlocked inner call, materializes and

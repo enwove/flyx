@@ -705,7 +705,7 @@ void owner_geometry_case(const flyx_backend_api* api, const flyx::interfaces::Mo
   }
 }
 
-// ---- Snapshots of an OWNER before its own plan (runner.cpp snapshot_*, bind_kv.cpp paged_range_unmapped) ----
+// ---- Snapshots of an OWNER before its own plan (snapshots.cpp snapshot_*, bind_kv.cpp paged_range_unmapped) ----
 
 // Publishes `model`'s decode manifest of live session `session` for `geometry` (fp8 target caches) with every kv_exact
 // object resident (phase 1, a decode plan): the planes the live plan activates, laid out as that geometry's record.
@@ -894,7 +894,7 @@ void owner_snapshot_case(const flyx_backend_api* api, const flyx::interfaces::Mo
 // A short fp8 OWNER's real K/V across a snapshot while the load's long reservation is live (its own plan unpublished, as
 // at Generation::begin): positions [0, 37) of every bound plane, data and fp8 scales, at their homes (a plane without
 // device pages: its object's host copy, committed as a streamed pass's write-back commits it; else its device pages).
-//   - snapshot_save routes each range by object and offset (runner.cpp kv_routed) to that home; saved twice, the same;
+//   - snapshot_save routes each range by object and offset (snapshots.cpp kv_routed) to that home; twice, the same;
 //   - with the homes wiped (host ranges dropped, device pages zeroed) and the sequence reset,
 //     snapshot_load restores every range's bytes to where it lives now, host ranges committed again: positive length,
 //     non-zero bytes, the scales at the scale plane's offset;
@@ -1284,8 +1284,8 @@ void owner_round_guard_case(const flyx_backend_api* api, const flyx::interfaces:
   }
 }
 
-// ---- An OWNER's rewind into its last round after a plan kept its state off the device (runner.cpp rewind, bind_kv.cpp
-// paged_window_host_foldable and paged_fold_host_window) ----
+// ---- An OWNER's rewind into its last round after a plan kept its state off the device (checkpoints.cpp rewind,
+// bind_kv.cpp paged_window_host_foldable and paged_fold_host_window) ----
 
 // Every ShortConv window's round slot `slot`, read where it lives now: its device pages, else its committed host copy (a
 // window with neither: a failed check, zero bytes).  *homes (optional): per window, 'd' (device) or 'h' (host).

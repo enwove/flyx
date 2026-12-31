@@ -378,7 +378,7 @@ size_t pending_round_graph_bytes(const flyx_bmodel* m, const flyx_plan* p, const
 }
 
 bool model_supports_batch_graphs(const flyx_bmodel* m) {
-  // Static model blockers matching launch_batch() in runtime/runner.cpp: a model with what only a stack of a shared
+  // Static model blockers matching launch_batch() (batch_rounds.cpp): a model with what only a stack of a shared
   // round runs (needs_stack) shares rounds on its stack alone (BatchRounds::stack, decided at open). Dynamic
   // residency flags (paged_any_cpu_decode / paged_any_pageable_decode / paged_streamed_dense_decode /
   // paged_any_cpu_dense_decode) can flip on relayout and are not checked here so seq_size never under-reserves if a

@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A sliding-window DFlash2 drafter's context ring (backends/cuda/runtime/draft_ring.h): its slots at the edges of the
 // cache and for the largest window a drafter file may give, and the positions it still holds for the drafter's window
-// through prefill passes, rounds, rewinds, checkpoints, restores and snapshots, as runtime/runner.cpp tells it.
+// through prefill passes, rounds, rewinds, checkpoints, restores and snapshots, as the runtime tells it.
 #include "backends/cuda/runtime/draft_ring.h"
 #include "tests/common/check.h"
 

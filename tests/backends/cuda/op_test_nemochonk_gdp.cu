@@ -558,8 +558,8 @@ void gdp_tree_case(GdnDims d, int rows, int trunk, int layers, double tol) {
   for (void* p : std::initializer_list<void*>{dtree, P, Pc, dpath, dpo, dl, rdev}) CK(cudaFree(p));
 }
 
-// A checkpoint at u = 3 (runner.cpp's: a slot's state, nv dv dk floats, and window, (ck - 1) C floats, d.updates keys
-// and values a row wide) saved after m1 rows and restored into a slot that held other values: the next rows'
+// A checkpoint at u = 3 (checkpoints.cpp's: a slot's state, nv dv dk floats, and window, (ck - 1) C floats, d.updates
+// keys and values a row wide) saved after m1 rows and restored into a slot that held other values: the next rows'
 // outputs and their commit's fold give the bits of one pass over every row.
 void gdp_checkpoint_case(GdnDims d, int m1, int m2) {
   const std::string tag = " (" + dims_tag(d) + ", " + std::to_string(m1) + " then " + std::to_string(m2) + " rows)";

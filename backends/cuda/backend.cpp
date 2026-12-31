@@ -879,7 +879,7 @@ void close_model(flyx_bmodel* m) {
                  "launch\n",
                  m->loop_together.load(), m->loop_each.load());
   // (tests/e2e/inkling2_test.cpp reads this line: the checkpoints whose rings went to host memory after them,
-  // runner.cpp's late_copy)
+  // checkpoints.cpp's late_copy)
   if (const uint64_t copied = m->late_copies.load(); m->verbose && copied)
     std::fprintf(stderr, "flyx-cuda: %llu checkpoints' rings copied after them\n",
                  static_cast<unsigned long long>(copied));
@@ -1620,7 +1620,7 @@ const flyx_backend_api kApi = {
     kv_pool_usage,
     seq_stops_on_device,  // ABI 122: runtime/runner.cpp
     prefetch_inputs,      // ABI 131: host-side read-ahead of PLE rows and on-disk vision weights
-    seq_commit,           // ABI 137: runtime/runner.cpp
+    seq_commit,           // ABI 137: runtime/checkpoints.cpp
     checkpoint_drop,
     expert_cache_moves,
     expert_cache_stats,

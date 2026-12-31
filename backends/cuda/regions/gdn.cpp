@@ -362,7 +362,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   } else {
     // the shared prefill scratch, this block's dims
     const GdnBufs bf{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd, nullptr, g.conv_b, g.D};
-    // The pass's chunk boundary for checkpoint() (runner.cpp): window and state there to the snapshot slot.
+    // The pass's chunk boundary for checkpoint() (checkpoints.cpp): window and state there to the snapshot slot.
     const int snap_row = s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
     const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
     // conv and prep in one kernel (the same bits) where it takes the pass; fusion=0 keeps the two.  Where the chunked

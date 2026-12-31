@@ -141,7 +141,7 @@ inline RingRuns window_ring_runs(int lo, int n, int ring, int sink) {
 // there, by the kernels and to the keys a ring holding them all gives (the attention reads a position's slot in
 // whichever ring, and a key past the window adds nothing: the same bits).  After it: the rows the session's ring keeps
 // of them are copied back, which leaves that ring as passes of its room would have.  The session's ring takes only
-// positions of the pass's own rows, as a pass written straight into it does: the launch's late_before (runner.cpp,
+// positions of the pass's own rows, as a pass written straight into it does: the launch's late_before (checkpoints.cpp,
 // for the pass's rows) has already made the copies of checkpoints whose window those rows reach (flyx_seq::ckp_late).
 // Rings hold position p at p % slots (KvRef::slot_of without a sink, which a pass ring's cache has none of).
 struct WindowPassCopies {

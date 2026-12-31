@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A round of several sequences that fails (flyx_backend_api::launch_batch, backends/cuda/runtime/runner.cpp), by the
+// A round of several sequences that fails (flyx_backend_api::launch_batch, runtime/batch_rounds.cpp), by the
 // backend's own fault point (batch_fault_for_test): a driver call refused at the launch of the round's rows, behind
 // its sequences' accept and commit, at its events, or ahead of a sequence's submission where a batch's rounds go out
 // one after the other.  What the ABI says of it:

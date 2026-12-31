@@ -411,7 +411,7 @@ void sparse_cell_runs() {
   check(home_move_lo(qsa_home, 0) == 0, "qsa: the home holds every position, the sink's included");
 }
 
-// A packed QSA layer's checkpoint (runner.cpp copy_checkpoint_state): its exact window [win_lo, pos) as a home of
+// A packed QSA layer's checkpoint (checkpoints.cpp copy_checkpoint_state): its exact window [win_lo, pos) as a home of
 // origin win_lo moves through the same copies the hand walk it replaced issued (a ring slot sink + slots * group +
 // (p - sink) % tail, a chunk up to the ring's end), its rows and scales a position each from the checkpoint's first.
 void sparse_qsa_checkpoint_window() {

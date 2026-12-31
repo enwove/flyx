@@ -9,7 +9,9 @@
 //   runtime/session_state.cpp  a sequence's state: its K/V caches (kv_cache_rules.h what each is, kv_tier_plan.h where
 //                       it goes, kv_cache_alloc.h), their pageable layers (kv_spill_buffers.h), recurrent states
 //   runtime/prompt_pass.cpp  prefill passes
-//   runtime/runner.cpp  rounds (graphs, the token ring), waiting, rollback, checkpoints
+//   runtime/runner.cpp  rounds (graphs, the token ring) and waiting; batch_rounds.cpp a round of several sequences,
+//                       checkpoints.cpp rollback, snapshots.cpp a sequence's state in host memory
+//   runtime/vision_encode.cpp  the vision encoder
 //   runtime/adaptive_graph.cpp  an adaptive round's conditional graph: drafting, the device's stop, its verify branch
 //   runtime/graphs.cpp  what the round graphs take of the device's memory, a session's room for them
 //   regions/            what each node runs on its block (layers.h; a file a kind of layer: attention.cpp, moe.cpp,
@@ -859,7 +861,7 @@ struct PlanGraph {
   // that chooses either way (count_round_graphs), so that no count depends on which way a session's first round chose
   bool one_way = false;
   uint64_t gather_flips = 0;  // flyx_bmodel::gather_flips read ahead of bytes' capture; behind it, counted again
-  int target = 0;         // the class of its target among the model's round plans (runner.cpp target_class); 0: none yet
+  int target = 0;         // its target's class among the model's round plans (batch_rounds.cpp target_class); 0: none
   uint64_t rounds = 0;    // the rounds sessions ran of it, each alone (plan_ran)
 };
 // A graph the session launched in its last kGraphRecent rounds stays when another needs room (make_room: unless no
@@ -869,8 +871,9 @@ constexpr unsigned long long kGraphRecent = 8;
 
 // Fixed-capacity graph cache key for a batch round (no heap allocation per launch).  A graph of a round's rows alone
 // (launch_batch: a stack whose rows' pass launches nothing of a sequence's own) is kept by `rows`, the round's rows,
-// and `target`, the class of the plans' target (runner.cpp target_class), with one entry: the lead sequence, whose
-// buffers hold the rows.  Both are 0 in the key of a graph of the sequences' whole rounds, an entry for each sequence.
+// and `target`, the class of the plans' target (batch_rounds.cpp target_class), with one entry: the lead sequence,
+// whose buffers hold the rows.  Both are 0 in the key of a graph of the sequences' whole rounds, an entry for each
+// sequence.
 struct BatchKey {
   int n = 0;
   int rows = 0, target = 0;
@@ -926,7 +929,7 @@ struct DraftGroups {
   int seqs = 0;
 };
 
-// Rounds of several sequences (runtime/runner.cpp launch_batch, regions/batch.cpp): each sequence's
+// Rounds of several sequences (runtime/batch_rounds.cpp launch_batch, regions/batch.cpp): each sequence's
 // rows after the one before it, at most FLYX_MAX_ROWS rows in all, borrowing the lead
 // sequence's row/logits buffers on the batch stream (every participating sequence is synchronised on ready_ev /
 // done).  Its graphs are kept by the sequences and plans they ran, each in its sequences' rooms for graphs: an equal
@@ -1419,7 +1422,7 @@ struct flyx_bmodel : ModelAllocations {
   // graph_mu): a round graph captured before the last of them is counted again (PlanGraph::gather_flips).  Added
   // with release and read with acquire: a capture past a read of a publish's add reads the flags it wrote.
   std::atomic<uint64_t> gather_flips{0};
-  // Checkpoints whose rings went to host memory after them (runtime/runner.cpp: late_copy), counted for
+  // Checkpoints whose rings went to host memory after them (runtime/checkpoints.cpp: late_copy), counted for
   // close_model's verbose report.
   std::atomic<uint64_t> late_copies{0};
   // Of the prompt pass slices that copied their experts (pass_gathers), those whose host waited for their count of
@@ -2109,13 +2112,13 @@ struct flyx_seq {
     int positions = -1;  // the furthest checkpoint it has room for; -1: not laid out yet
     size_t bytes = 0;
   };
-  std::vector<CkpBlock> ckp_blocks[FLYX_CHECKPOINTS];  // runtime/runner.cpp: checkpoint_blocks
+  std::vector<CkpBlock> ckp_blocks[FLYX_CHECKPOINTS];  // runtime/checkpoints.cpp: checkpoint_blocks
   // The blocks no slot holds, of each kind (a slot's block index): one a slot gave up for a wider one, kept for the next
-  // checkpoint it has room for (runtime/runner.cpp: ensure_checkpoint_block).  ckp_pinned: the bytes of every block,
+  // checkpoint it has room for (checkpoints.cpp: ensure_checkpoint_block).  ckp_pinned: the bytes of every block,
   // in slots and spare, within the FLYX_CHECKPOINTS * ckp_slot_bytes dry_host_bytes counts.
   std::vector<std::vector<CkpBlock>> ckp_spare;
   size_t ckp_pinned = 0;
-  // A checkpoint whose rings' sinks and windows are still the rings' alone (runtime/runner.cpp: late_*): checkpoint()
+  // A checkpoint whose rings' sinks and windows are still the rings' alone (checkpoints.cpp: late_*): checkpoint()
   // copies the recurrent state at once and leaves the rings' part until something needs it in host memory, which a
   // reply seldom does.  `pos`: the checkpoint's position.  The rings hold what it keeps of them until a row at pos +
   // ckp_room is written (window_ring_keeps: the rounds and passes from pos write the slots past the window) or one
@@ -3138,7 +3141,7 @@ void sleep_us(int64_t us);
 int prefill(flyx_plan* p, flyx_seq* s, const int32_t* tokens, int32_t n, const flyx_gen_params* sample);
 int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample);
 
-// runtime/runner.cpp
+// runtime/runner.cpp, batch_rounds.cpp, checkpoints.cpp
 // A pass's result into the token ring's host mirror (ring_publish), pageable K/V's rows drained first (`drain`).
 void copy_ring(flyx_seq* s, cudaStream_t st, bool drain = true);
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
@@ -3187,7 +3190,7 @@ int seq_commit(flyx_seq* s, int32_t positions, int32_t checkpoints);
 void checkpoint_drop(flyx_seq* s, int32_t c);
 int seq_limits(flyx_seq* s, int32_t prompt_end, flyx_seq_limits* out);
 int restore(flyx_seq* s, int32_t c, int32_t anchor);
-// A checkpoint in host memory and back (runtime/runner.cpp).
+// A checkpoint in host memory and back (runtime/snapshots.cpp).
 int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);
 int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes);
 int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor);

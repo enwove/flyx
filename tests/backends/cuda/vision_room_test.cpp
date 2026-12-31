@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// vision_room (backends/cuda/runtime/runner.cpp) against what encode_vision allocates, on the tiny VLM.  The device's
+// vision_room (runtime/vision_encode.cpp) against what encode_vision allocates, on the tiny VLM.  The device's
 // free memory is set (device_spare and device_room, through FLYX_TEST_DEVICE_ALLOC), and each allocation takes whole
 // pages of the device's allocation granularity from it, as the driver maps them.  Then:
 //   - without a prefill workspace (no prefill plan lowered), the encoder allocates its own buffers: an image of the

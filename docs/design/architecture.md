@@ -63,9 +63,10 @@ backends/cuda/        CUDA 13 backend (shared library): backend.h, blocks.h, bac
   runtime/            Sequence buffers (state.cpp), a sequence's K/V caches and recurrent state (session_state.cpp:
                       kv_cache_rules.h what each cache is, kv_tier_plan.h where its positions go, kv_cache_alloc.h,
                       kv_spill_buffers.h), VMM K/V mapping (tiers.cpp), prompt passes (prompt_pass.cpp), CUDA-graph
-                      rounds & rollback (runner.cpp), round-graph memory and each session's room for it
-                      (graphs.cpp), disk-offloaded vision weight streaming (vision_disk.cpp), adaptive host wait
-                      (sleep.cpp), NVML telemetry (device_stats.cpp)
+                      rounds (runner.cpp; batch_rounds.cpp of several sessions), rollback (checkpoints.cpp), sessions
+                      saved in host memory (snapshots.cpp), round-graph memory and each session's room for it
+                      (graphs.cpp), the vision encoder (vision_encode.cpp), its weights on the disk (vision_disk.cpp),
+                      adaptive host wait (sleep.cpp), NVML telemetry (device_stats.cpp)
   runtime/paged/      Object residency, paged weight binding, transfers and execution of published plans
   runtime/offload/    Expert layouts, host dot products and cold work dispatched through CpuExecution
   loader/             Block binding & stacked weight layout (bind.cpp), multithreaded pinned upload (weights.cpp)
