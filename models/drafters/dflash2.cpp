@@ -316,13 +316,12 @@ DirectoryDraft dflash_directory(const ModelFile::Contents& raw) {
   return out;
 }
 
-bool is_block_companion(const json& header) {
-  if (!header.is_object()) return false;
-  if (header.value("kind", "") == "drafter" && header.contains("draft") && header["draft"].is_object()) return true;
-  if (!GgufMeta::is_header(header) || header.value("arch", "") != "dflash") return false;
-  const GgufMeta cm(header);
-  return !(cm.has("has_markov_context") && cm.at("has_markov_context").is_boolean() &&
-           cm.at("has_markov_context").get<bool>());
+Drafter companion_drafter(const json& header) {
+  Drafter kind = Drafter::kNone;
+  if (GgufMeta::is_header(header)) kind = drafter_named(gguf_drafter(header));
+  else if (header.is_object() && header.value("kind", "") == "drafter" && header.contains("draft"))
+    kind = block_drafter_kind(header["draft"]);
+  return is_tapped_drafter(kind) ? kind : Drafter::kNone;
 }
 
 void check_made_for(const json& header, const TargetSpec& target) {

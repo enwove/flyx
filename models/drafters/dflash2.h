@@ -39,9 +39,9 @@ struct DFlash2Spec {
   int block_drafts() const { return block.block - block.draft_from; }
 };
 
-// True if a companion header describes a block drafter of DFlash2's block or DSpine's (a drafter file's "draft"), or
-// a non-Markov arch="dflash" GGUF.
-bool is_block_companion(const nlohmann::json& header);
+// The drafter of the target's taps a companion's header describes: a drafter file's "draft", or an arch "dflash"
+// GGUF's (DFlash2, or llama.cpp's DSpark by its Markov flag).  kNone: none.
+Drafter companion_drafter(const nlohmann::json& header);
 
 // Throws unless the drafter such a companion holds (or a DSpark one's: the same GGUF layout) was made for this
 // target (its width and vocabulary, and its layer count where the drafter names one).  A drafter given beside

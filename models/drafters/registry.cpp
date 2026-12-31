@@ -65,13 +65,14 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
     }
     // A drafter of no kind of the target's taps that the model's hooks did not claim: another architecture's own
     // (Gemma 4's assistant beside a Qwen3), or none this build runs.
-    if (h.is_object() && h.value("kind", "") == "drafter" && h.contains("draft") && h["draft"].is_object() &&
-        block_drafter_kind(h["draft"]) == Drafter::kNone)
+    const Drafter kind = companion_drafter(h);
+    if (kind == Drafter::kNone && h.is_object() && h.value("kind", "") == "drafter" && h.contains("draft") &&
+        h["draft"].is_object())
       throw std::runtime_error(what + "a drafter of kind '" + h["draft"].value("kind", "") + "', which a " +
                                target.arch + " model does not run");
     // llama.cpp's DSpark GGUF (its own block, beside a drafter of DFlash2's block), or a drafter of DFlash2's block
     // (a drafter file's "draft", or an arch "dflash" GGUF).  One DSpark a model, of either.
-    if (is_dspark_companion(h)) {
+    if (kind == Drafter::kDSpark && GgufMeta::is_header(h)) {
       if (!target.dspark_taps)
         throw std::runtime_error(what + "a DSpark drafter, which a " + target.arch + " model does not run");
       if (sources_.dspark_gguf || sources_.block == Drafter::kDSpark)
@@ -79,11 +80,10 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
       in_companion(i, [&] { check_made_for(h, target); });
       sources_.dspark_gguf = true;
       dspark_companion_ = i;
-    } else if (is_block_companion(h)) {
+    } else if (kind != Drafter::kNone) {
       if (sources_.block != Drafter::kNone)
         throw std::runtime_error(what + "the model has a block drafter already (DFlash2's, DFlash's, DSpine's or "
                                         "EAGLE-4's: one drafter of its taps)");
-      const Drafter kind = GgufMeta::is_header(h) ? Drafter::kDFlash2 : block_drafter_kind(h.at("draft"));
       if (!target.block_taps)
         throw std::runtime_error(what + "a " + drafter_title(kind) + " drafter, which a " + target.arch +
                                  " model does not run");

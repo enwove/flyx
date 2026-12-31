@@ -25,9 +25,6 @@ struct DSparkSpec {
   std::vector<int> taps;  // 0..target.layers (target.layers = post output_norm when target.has_post_norm_tap)
 };
 
-// Returns true if a companion header describes a DSpark GGUF drafter (arch "dflash" + has_markov_context = true).
-bool is_dspark_companion(const nlohmann::json& header);
-
 // Parse and validate a DSpark companion GGUF header + tensor shapes against `target`.  What it was made for
 // (check_made_for, as a DFlash2 GGUF's: its width and vocabulary) is checked at scan() whether or not it is chosen.
 DSparkSpec parse_dspark_gguf(const ModelFile& file, const nlohmann::json& header, const TargetSpec& target,

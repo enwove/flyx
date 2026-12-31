@@ -107,12 +107,18 @@ class ModelFile {
   int bundled_ = 0;
 };
 
+// The drafter a GGUF's header says it holds, as --drafter names it: a drafter's file (architecture "dflash") is a
+// DSpark's by its Markov flag, else DFlash2's; "mtp" for MTP layers, a model's own included; "" for none.
+std::string gguf_drafter(std::string_view arch, bool markov, int64_t mtp_layers);
+// The same of a header as ModelFile::header() gives it; a key of another type than expected is read as absent.
+std::string gguf_drafter(const nlohmann::json& header);
+
 // Lightweight header metadata peeked from a GGUF file without mapping the whole file.
 struct GgufPeek {
   bool valid = false;
   std::string arch;    // general.architecture ("dflash": a drafter alone)
   int mtp_layers = 0;  // <arch>.nextn_predict_layers, 0 if absent
-  bool has_markov_context = false;  // dflash.has_markov_context (DSpark vs DFlash2)
+  std::string drafter;  // the drafter it says it holds, as gguf_drafter names it
   // The Hub repositories it says it comes from ("org/name"): the model it was converted from (general.source.repo_url)
   // and its base models (general.base_model.<i>.repo_url), as llama.cpp's converter writes them from the model card.
   std::vector<std::string> base_models;

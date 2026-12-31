@@ -884,11 +884,28 @@ GgufPeek read_gguf_peek(modelfile::HeaderReader& r, uint64_t* metadata_end = nul
   out.arch = arch;
   const auto it = layers.find(arch);
   out.mtp_layers = it == layers.end() || it->second < 0 ? 0 : int(std::min<int64_t>(it->second, 1 << 20));
-  out.has_markov_context = arch == "dflash" && has_markov;
+  out.drafter = gguf_drafter(arch, has_markov, out.mtp_layers);
   return out;
 }
 
 }  // namespace
+
+std::string gguf_drafter(std::string_view arch, bool markov, int64_t mtp_layers) {
+  if (arch == "dflash") return markov ? "dspark" : "dflash2";
+  return mtp_layers > 0 ? "mtp" : "";
+}
+
+std::string gguf_drafter(const nlohmann::json& header) {
+  const auto field = [](const nlohmann::json& o, const std::string& key) {
+    const auto it = o.is_object() ? o.find(key) : o.end();
+    return it != o.end() ? *it : nlohmann::json();
+  };
+  const nlohmann::json name = field(header, "arch"), meta = field(header, "gguf");
+  const std::string arch = name.is_string() ? name.get<std::string>() : "";
+  const nlohmann::json layers = field(meta, arch + ".nextn_predict_layers");
+  return gguf_drafter(arch, field(meta, "dflash.has_markov_context") == true,
+                      layers.is_number_integer() ? layers.get<int64_t>() : 0);
+}
 
 GgufPeek gguf_peek(const std::string& path, const PathAllowFn& allow_path) {
   const std::string header = gguf_header_path(path);

@@ -355,14 +355,8 @@ PackedPeek packed_peek(const std::string& path, const PathAllowFn& allow_path) {
     const auto it = o.find(k);
     return it != o.end() && it->is_object() ? *it : none;
   };
-  // A GGUF header's MTP layers (<arch>.nextn_predict_layers), 0 when it says none.
-  auto mtp_layers = [&](const nlohmann::json& one) {
-    const auto& g = obj(one, "gguf");
-    const auto it = g.find(str(one, "arch") + ".nextn_predict_layers");
-    return it != g.end() && it->is_number_integer() ? it->get<int64_t>() : 0;
-  };
   out.packed = true;
-  if (mtp_layers(h) > 0) out.drafters.push_back("mtp");
+  if (gguf_drafter(h) == "mtp") out.drafters.push_back("mtp");
   const auto bundled = h.find("bundled");
   if (bundled == h.end() || !bundled->is_array()) return out;
   for (const auto& b : *bundled) {
@@ -373,19 +367,9 @@ PackedPeek packed_peek(const std::string& path, const PathAllowFn& allow_path) {
     const auto& bh = obj(b, "header");
     // A drafter's own config names it as --drafter does (Gemma 4's assistant: "mtp", its header's draft kind
     // "gemma4_mtp"; the block drafters by their kinds).
-    const std::string word = modelfile::config_drafter_kind(obj(b, "directory_config"));
-    std::string kind;
-    if (str(bh, "arch") == "dflash") {  // llama.cpp's: a Markov head is DSpark's
-      const auto& g = obj(bh, "gguf");
-      const auto markov = g.find("dflash.has_markov_context");
-      kind = markov != g.end() && markov->is_boolean() && markov->get<bool>() ? "dspark" : "dflash2";
-    } else if (mtp_layers(bh) > 0) {
-      kind = "mtp";
-    } else if (!word.empty()) {
-      kind = word;
-    } else if (!obj(bh, "draft").empty()) {
-      kind = str(obj(bh, "draft"), "kind");
-    }
+    std::string kind = gguf_drafter(bh);
+    if (kind.empty()) kind = modelfile::config_drafter_kind(obj(b, "directory_config"));
+    if (kind.empty()) kind = str(obj(bh, "draft"), "kind");
     out.drafters.push_back(kind);
   }
   return out;
