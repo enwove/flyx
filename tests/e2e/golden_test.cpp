@@ -2839,11 +2839,9 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
           "  its rows chain first, each draft's edge probability in [0, 1] and no margin (" +
               std::to_string(chain_first) + " and " + std::to_string(rated) + " of " + std::to_string(rounds_seen) +
               " tree rounds)");
-    // greedy rounds teach the greedy calibration (Engine::tree_calibration), sampled ones (below) the sampled
-    check(trees->tree_calibration()->samples(tree_drafter, false) > 0 &&
-              trees->tree_calibration()->samples(tree_drafter, true) == 0,
+    check(trees->tree_calibration()->samples(tree_drafter) > 0,
           "  the greedy rounds teach its calibration (" +
-              std::to_string(trees->tree_calibration()->samples(tree_drafter, false)) + " drafts)");
+              std::to_string(trees->tree_calibration()->samples(tree_drafter)) + " drafts)");
   }
   const bool same_oracle = turn_rounds(&oracle, &oracle_accepted) == want;
   // EAGLE-4's trees of 15 are 10 steps deep: the oracle's path whole (but in the last round, which the token limit
@@ -2881,14 +2879,16 @@ void drafted_trees(const std::string& model, const std::string& backend, const s
   };
   auto plain = make(model, backend, false);
   const auto a = sampled(plain.get(), false);
+  const int64_t taught = trees->tree_calibration()->samples(tree_drafter);  // (the greedy rounds')
   check(static_cast<int>(a.size()) == N && sampled(trees.get(), true) == a,
         "  sampled (T=0.8): trees taking turns == plain for one seed");
   if (g_block != "eagle4") {
-    // ... and a calibration learned from the sampled rounds' coupled scores steers the next sampled reply's trees,
-    // whose tokens stay plain decoding's
-    check(trees->tree_calibration()->samples(tree_drafter, true) > 0 && sampled(trees.get(), true) == a,
-          "  sampled again with the calibration learned: plain decoding's tokens (" +
-              std::to_string(trees->tree_calibration()->samples(tree_drafter, true)) + " sampled drafts taught it)");
+    // ... and the sampled rounds teach the calibration too, which steers the next sampled reply's trees: its tokens
+    // stay plain decoding's
+    const int64_t more = trees->tree_calibration()->samples(tree_drafter) - taught;
+    check(more > 0 && sampled(trees.get(), true) == a,
+          "  sampled again with the calibration learned: plain decoding's tokens (" + std::to_string(more) +
+              " sampled drafts taught it)");
   }
   if (g_block != "eagle4" || backend != "cuda") return;
   // EAGLE-4's trunk is its chain, sampling and with penalties too (each trunk node's child the chain's draft there:

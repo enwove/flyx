@@ -9,7 +9,7 @@
 #   ops/moe/             the router's bias on its logits vs selections written out, and the bias on its scores
 #   ops/rope/            FLYX_ROPE_INTERLEAVED in the halves order the CUDA backend uploads vs the interleaved reference
 #   ops/draft/           a drafter's tree (best_first_tree): its trunk the walk's chain, at most 7 drafts, then branches
-#                        best first, greedy and sampled, over blocks narrower and wider than the tree
+#                        best first over blocks narrower and wider than the tree
 #   ops/hc/              a wide residual's static read and write (HC READ and WRITE) vs rows computed by hand
 #   ops/gdn/             the gated delta product (u steps a token) vs its steps written out and gdn_row's pseudo-rows
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone

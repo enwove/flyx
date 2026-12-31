@@ -225,7 +225,7 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
         ms = pl.cost[r.index];
       } else if (tree) {
         flyx_tree_calibration cal{};
-        calibration.get(0, false, &cal);
+        calibration.get(0, &cal);
         std::vector<int32_t> cand(size_t(kDepths) * kCand);
         std::vector<double> lq(size_t(kDepths) * kCand);
         for (int d = 0; d < kDepths; ++d) {
@@ -241,7 +241,7 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
         std::vector<double> ep(static_cast<size_t>(r.width));
         ops::best_first_tree(r.width, kChain, kCand, 0, cand.data(),
                              [&](int32_t, int d, int k) { return lq[size_t(d * kCand + k)]; }, drafts.data(),
-                             parents.data(), &cal, {}, ep.data());
+                             parents.data(), &cal, ep.data());
         for (const double q : ep) edge.push_back(float(q));
         // The target walks the tree.
         int at = -1;
@@ -305,7 +305,7 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
       c.result(r, true, accepted, tokens, 0, true, trunk_accepted, r.adaptive ? actual : -1, prob, margin,
                timed ? ms : 0.0, learned, trunk);
       if (r.drafter >= 0 && !drafts.empty())
-        calibration.observe(0, false, drafts.data(), parents.data(), edge.data(), int(drafts.size()), emitted.data(),
+        calibration.observe(0, drafts.data(), parents.data(), edge.data(), int(drafts.size()), emitted.data(),
                             accepted);
       res.tokens += accepted + 1;
       res.ms += ms;

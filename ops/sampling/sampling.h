@@ -95,9 +95,10 @@ FLYX_HD float sample_uniform(uint64_t seed, int64_t pos, int32_t v) {
   return fminf(u, 0x1.fffffep-1f);
 }
 
-// What a drafter drafts when the reply samples: the token it takes to be the target's choice at pos.  The target takes
-// the largest z + noise of the tokens its filters keep, and the noise is known before the target runs, a function of
-// (seed, pos, token).  So a drafter takes the largest coupled_draft_score of its candidates, kDraftSharpness times the
+// What a chain drafts when the reply samples: the token it takes to be the target's choice at pos (a tree, which drafts
+// several, takes the drafter's scores as they are: ops/draft/ref.h best_first_tree).  The target takes the largest
+// z + noise of the tokens its filters keep, and the noise is known before the target runs, a function of
+// (seed, pos, token).  So a chain takes the largest coupled_draft_score of its candidates, kDraftSharpness times the
 // candidate's z (its score less the best one's, over T) plus the target's noise, those the filters would drop, judged
 // among the candidates alone, put behind the rest (draft_pick_score).  The output is the target's choice either way.
 //
@@ -108,7 +109,7 @@ FLYX_HD float sample_uniform(uint64_t seed, int64_t pos, int32_t v) {
 // 2 was the best or level with it on three drafters (docs/design/tree-verification.md, "What a drafter drafts").
 constexpr float kDraftSharpness = 2.f;
 // What a candidate loses that a filter drops, or whose z is no more than this below 0: a chain takes it for no other
-// (e^-8), and a tree has it left once the kept ones are taken.
+// (e^-8).
 constexpr float kDraftDropped = 8.f;
 
 FLYX_HD float coupled_draft_score(float z, uint64_t seed, int64_t pos, int32_t v) {

@@ -651,12 +651,12 @@ bool chain_first_rows(const std::vector<int32_t>& drafts, const std::vector<int3
 }
 
 // A drafter's calibrated tree (DFlash2's blocks of 8 rows, DSpark's of 7: 7 positions; of 16 rows: 15): selector_tree
-// against ops::best_first_tree, greedy and sampled, with no calibration (the identity) and a per-depth one (slopes and
+// against ops::best_first_tree, with no calibration (the identity) and a per-depth one (slopes and
 // biases unlike every depth's, one slope past the clamp): the same drafts and tree (TreeRows' paths name each row's
 // parent), each draft's edge probability as the reference's (inverted from its edge on the device: a few float ulps),
 // margins 0, the rows chain first (the leading rows that continue the row before them are selector_walk's chain, and no
 // later row continues the chain's last); confident scores draft the walk's chain as far as the tree reaches, uncertain
-// ones branch (greedy and uncalibrated: the noise and the calibration can make a chain worth more than any branch); no
+// ones branch (uncalibrated: the calibration can make a chain worth more than any branch); no
 // draft continues a node at the last position.
 void test_selector_tree_calibrated() {
   seed("selector tree calibrated");
@@ -670,8 +670,6 @@ void test_selector_tree_calibrated() {
   hp.position = 10;
   hp.anchor = 1234;
   CK(cuda_copy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
-  const ops::DraftSampling sampling{0.8f, 4242, 10, 0.9f, 12};
-  DevGen* G = gen_params(sampling.temperature, sampling.top_p, sampling.top_k, sampling.seed);
   int *dr = dev<int>(16), *dw = dev<int>(16);
   float *dprob = dev<float>(16), *dmargin = dev<float>(16);
   TreeRows* dt = dev<TreeRows>(1);
@@ -704,59 +702,56 @@ void test_selector_tree_calibrated() {
     };
     for (int depths : {7, positions})
       for (int tw : {3, 7, 11, FLYX_MAX_ROWS - 1})
-        for (int sampled : {0, 1})
-          for (bool calibrated : {false, true}) {
-            const DevGen* g = sampled ? G : nullptr;
-            CK(cudaMemset(dprob, 0xff, 16 * sizeof(float)));
-            CK(cudaMemset(dmargin, 0xff, 16 * sizeof(float)));
-            selector_tree(P, dcand, dunary, k, dhid, rank, dpred, dsucc, tw, depths, nullptr, dr, dt, 0, 0.f,
-                          FLYX_DFLASH2_SOFTCAP_BEFORE, g, calibrated ? dcal : nullptr, dprob, dmargin);
-            selector_walk(P, dcand, dunary, k, dhid, rank, dpred, dsucc, std::min(tw, depths), nullptr, dw, 0, 0.f,
-                          FLYX_DFLASH2_SOFTCAP_BEFORE, g);
-            TreeRows t{};
-            CK(cuda_copy(&t, dt, sizeof(t), cudaMemcpyDeviceToHost));
-            const auto got = down_i(dr, size_t(tw)), chain = down_i(dw, size_t(std::min(tw, depths)));
-            const Vec prob = down(dprob, size_t(tw)), margin = down(dmargin, size_t(tw));
-            std::vector<int32_t> wd(static_cast<size_t>(tw)), wp(static_cast<size_t>(tw));
-            std::vector<double> wprob(static_cast<size_t>(tw));
-            ops::best_first_tree(tw, depths, k, 1234, cand.data(), score, wd.data(), wp.data(),
-                                 calibrated ? &cal : nullptr, sampled ? sampling : ops::DraftSampling{},
-                                 wprob.data());
-            bool same = t.n == tw + 1 && std::vector<int32_t>(got.begin(), got.end()) == wd;
-            double prob_err = 0;
-            bool margins = true;
-            for (int i = 0; i < tw; ++i) {
-              prob_err = std::max(prob_err, std::fabs(prob[size_t(i)] - wprob[size_t(i)]) /
-                                                std::max(wprob[size_t(i)], 1e-6));
-              margins = margins && margin[size_t(i)] == 0.0;
-            }
-            int deepest = 0, branches = 0, lead = 0;
-            while (lead < tw && wp[size_t(lead)] == lead - 1) ++lead;
-            for (int i = 0; i < tw && same; ++i) {  // row i + 1's depth and path follow its parent's, never a leaf
-              const int r = i + 1, p = wp[size_t(i)] + 1;
-              same = p < r && t.depth[p] < depths && t.depth[r] == t.depth[p] + 1 && t.path[r][t.depth[r]] == r &&
-                     t.path[r][t.depth[r] - 1] == p;
-              for (int d = 0; same && d <= t.depth[p]; ++d) same = t.path[r][d] == t.path[p][d];
-              for (int j = 0; same && j < i; ++j)  // siblings distinct
-                same = !(wp[size_t(j)] == wp[size_t(i)] && wd[size_t(j)] == wd[size_t(i)]);
-              same = same && (i < lead || wp[size_t(i)] != lead - 1);  // the chain's last has no child
-              deepest = std::max(deepest, t.depth[r]);
-              branches += p != r - 1;
-            }
-            for (int i = 0; same && i < lead; ++i) same = wd[size_t(i)] == chain[size_t(i)];  // the walk's chain
-            const int reach = std::min(tw, depths);
-            const bool form = confident ? lead == reach && deepest == reach : sampled || calibrated || branches > 0;
-            same = same && lead >= 1 && form && margins && prob_err < 1e-3;
-            std::printf("  %-4s candidate tree of %d drafts over %d positions, %s, %s, %s: chain %d, depth %d, %d off "
-                        "the chain, edge probability error %.1e\n",
-                        same ? "ok" : "FAIL", tw, depths, sampled ? "sampled" : "greedy",
-                        calibrated ? "calibrated" : "identity", confident ? "confident" : "uncertain", lead, deepest,
-                        branches, prob_err);
-            g_fail += !same;
+        for (bool calibrated : {false, true}) {
+          CK(cudaMemset(dprob, 0xff, 16 * sizeof(float)));
+          CK(cudaMemset(dmargin, 0xff, 16 * sizeof(float)));
+          selector_tree(P, dcand, dunary, k, dhid, rank, dpred, dsucc, tw, depths, nullptr, dr, dt, 0, 0.f,
+                        FLYX_DFLASH2_SOFTCAP_BEFORE, calibrated ? dcal : nullptr, dprob, dmargin);
+          selector_walk(P, dcand, dunary, k, dhid, rank, dpred, dsucc, std::min(tw, depths), nullptr, dw, 0, 0.f,
+                        FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr);
+          TreeRows t{};
+          CK(cuda_copy(&t, dt, sizeof(t), cudaMemcpyDeviceToHost));
+          const auto got = down_i(dr, size_t(tw)), chain = down_i(dw, size_t(std::min(tw, depths)));
+          const Vec prob = down(dprob, size_t(tw)), margin = down(dmargin, size_t(tw));
+          std::vector<int32_t> wd(static_cast<size_t>(tw)), wp(static_cast<size_t>(tw));
+          std::vector<double> wprob(static_cast<size_t>(tw));
+          ops::best_first_tree(tw, depths, k, 1234, cand.data(), score, wd.data(), wp.data(),
+                               calibrated ? &cal : nullptr, wprob.data());
+          bool same = t.n == tw + 1 && std::vector<int32_t>(got.begin(), got.end()) == wd;
+          double prob_err = 0;
+          bool margins = true;
+          for (int i = 0; i < tw; ++i) {
+            prob_err = std::max(prob_err, std::fabs(prob[size_t(i)] - wprob[size_t(i)]) /
+                                              std::max(wprob[size_t(i)], 1e-6));
+            margins = margins && margin[size_t(i)] == 0.0;
           }
+          int deepest = 0, branches = 0, lead = 0;
+          while (lead < tw && wp[size_t(lead)] == lead - 1) ++lead;
+          for (int i = 0; i < tw && same; ++i) {  // row i + 1's depth and path follow its parent's, never a leaf
+            const int r = i + 1, p = wp[size_t(i)] + 1;
+            same = p < r && t.depth[p] < depths && t.depth[r] == t.depth[p] + 1 && t.path[r][t.depth[r]] == r &&
+                   t.path[r][t.depth[r] - 1] == p;
+            for (int d = 0; same && d <= t.depth[p]; ++d) same = t.path[r][d] == t.path[p][d];
+            for (int j = 0; same && j < i; ++j)  // siblings distinct
+              same = !(wp[size_t(j)] == wp[size_t(i)] && wd[size_t(j)] == wd[size_t(i)]);
+            same = same && (i < lead || wp[size_t(i)] != lead - 1);  // the chain's last has no child
+            deepest = std::max(deepest, t.depth[r]);
+            branches += p != r - 1;
+          }
+          for (int i = 0; same && i < lead; ++i) same = wd[size_t(i)] == chain[size_t(i)];  // the walk's chain
+          const int reach = std::min(tw, depths);
+          const bool form = confident ? lead == reach && deepest == reach : calibrated || branches > 0;
+          same = same && lead >= 1 && form && margins && prob_err < 1e-3;
+          std::printf("  %-4s candidate tree of %d drafts over %d positions, %s, %s: chain %d, depth %d, %d off "
+                      "the chain, edge probability error %.1e\n",
+                      same ? "ok" : "FAIL", tw, depths,
+                      calibrated ? "calibrated" : "identity", confident ? "confident" : "uncertain", lead, deepest,
+                      branches, prob_err);
+          g_fail += !same;
+        }
     for (void* q : std::initializer_list<void*>{dcand, dunary, dhid}) CK(cudaFree(q));
   }
-  for (void* q : std::initializer_list<void*>{dpred, dsucc, P, G, dr, dw, dt, dprob, dmargin, dcal}) CK(cudaFree(q));
+  for (void* q : std::initializer_list<void*>{dpred, dsucc, P, dr, dw, dt, dprob, dmargin, dcal}) CK(cudaFree(q));
 }
 
 void test_select() {
@@ -941,7 +936,7 @@ void test_select() {
       g_fail += !wok;
 
       const int tw = 9;
-      selector_tree(P, ti, tv, k, dhid, rank, dpred, dsucc, tw, rows, nullptr, dr, dt_sc, 0, sc, mode, nullptr);
+      selector_tree(P, ti, tv, k, dhid, rank, dpred, dsucc, tw, rows, nullptr, dr, dt_sc, 0, sc, mode);
       TreeRows t{};
       CK(cuda_copy(&t, dt_sc, sizeof(t), cudaMemcpyDeviceToHost));
       const auto got_t = down_i(dr, size_t(tw));
@@ -1017,9 +1012,11 @@ void test_select() {
           const float temp = 0.7f;
           const uint64_t seed = 12345;
           selector_walk(P, wi, wv, kw, up(ones), rk, up_bf16(pr), up_bf16(sc), wd, nullptr, dr, 0, 0.f,
-                        FLYX_DFLASH2_SOFTCAP_BEFORE, gen_params(temp, top_p, top_k, seed));
+                        FLYX_DFLASH2_SOFTCAP_BEFORE, gen_params(temp, top_p, top_k, seed), dp_walk, dm_walk);
           const auto got_c = down_i(dr, wd);
+          const Vec got_share = down(dp_walk, wd), got_lead = down(dm_walk, wd);
           std::vector<int> want_c;
+          Vec share, lead;  // a draft's part of the softmax of the drafter's own scores; its pick over the next one's
           pv = 1234;
           for (int st = 0; st < wd; ++st) {
             const std::vector<int> tok(want_i.begin() + st * kw, want_i.begin() + (st + 1) * kw);
@@ -1028,12 +1025,21 @@ void test_select() {
               for (int i = 0; i < rk; ++i)
                 score[size_t(c)] += pr[size_t(pv) * rk + i] * sc[size_t(tok[size_t(c)]) * rk + i];
             const Vec pick = draft_oracle(score, tok, temp, top_p, top_k, seed, 10 + 1 + st);
-            pv = tok[size_t(std::max_element(pick.begin(), pick.end()) - pick.begin())];
+            const size_t best = size_t(std::max_element(pick.begin(), pick.end()) - pick.begin());
+            double z = 0, next = -1e300;
+            for (size_t c = 0; c < size_t(kw); ++c) {
+              z += std::exp(score[c] - score[best]);
+              if (c != best) next = std::max(next, pick[c]);
+            }
+            share.push_back(1.0 / z), lead.push_back(pick[best] - next);
+            pv = tok[best];
             want_c.push_back(pv);
           }
           std::printf("  %-4s candidate walk, sampled (T %.1f, top_p %.2f, top_k %d)\n",
                       got_c == want_c ? "ok" : "FAIL", temp, top_p, top_k);
           g_fail += got_c != want_c;
+          expect("  its drafts' shares of the drafter's own scores", got_share, share, 1e-4);
+          expect("  its picks' margins", got_lead, lead, 1e-4);
         }
         // The tree over 256 and 1024 candidates a position (DSpark's; 1024: past 48 KB of shared memory), against
         // ops::best_first_tree.
@@ -1045,7 +1051,8 @@ void test_select() {
         };
         TreeRows* wt = dev<TreeRows>(1);
         const int tw = 11;
-        selector_tree(P, wi, wv, kw, up(ones), rk, up_bf16(pr), up_bf16(sc), tw, rows, nullptr, dr, wt, 0, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr);
+        selector_tree(P, wi, wv, kw, up(ones), rk, up_bf16(pr), up_bf16(sc), tw, rows, nullptr, dr, wt, 0, 0.f,
+                      FLYX_DFLASH2_SOFTCAP_BEFORE);
         const auto got_t = down_i(dr, size_t(tw));
         std::vector<int32_t> wtd(static_cast<size_t>(tw)), wtp(static_cast<size_t>(tw));
         ops::best_first_tree(tw, rows, kw, 1234, want_i.data(), wscore, wtd.data(), wtp.data());
@@ -1182,7 +1189,8 @@ void test_select() {
   };
   TreeRows* dt = dev<TreeRows>(1);
   for (const auto& [tw, depths] : {std::pair{11, rows}, std::pair{FLYX_MAX_ROWS - 1, rows}, std::pair{5, 2}}) {
-    selector_tree(P, ti, tv, k, up(hid), rank, up_bf16(pred), up_bf16(succ), tw, depths, nullptr, dr, dt, 0, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr);
+    selector_tree(P, ti, tv, k, up(hid), rank, up_bf16(pred), up_bf16(succ), tw, depths, nullptr, dr, dt, 0, 0.f,
+                  FLYX_DFLASH2_SOFTCAP_BEFORE);
     TreeRows t{};
     CK(cuda_copy(&t, dt, sizeof(t), cudaMemcpyDeviceToHost));
     const auto got_drafts = down_i(dr, size_t(tw));
@@ -1299,9 +1307,9 @@ void test_select() {
           }
 
           selector_tree(Ph, d_cand, d_unary, kh, d_hid, rh, d_pr_gpu, d_sc_gpu, hw_tw, hw_rows, nullptr, dr_gpu,
-                        tg_gpu, 0, cap, mode, G);
+                        tg_gpu, 0, cap, mode);
           selector_tree(Ph, d_cand, d_unary, kh, d_hid, rh, d_pr_host, d_sc_host, hw_tw, hw_rows, nullptr, dr_host,
-                        tg_host, 0, cap, mode, G);
+                        tg_host, 0, cap, mode);
           const auto tg = down_i(dr_gpu, hw_tw);
           const auto th = down_i(dr_host, hw_tw);
           TreeRows rg{}, rh_tr{};
@@ -1443,7 +1451,7 @@ void test_selector_walk_pairs() {
 // selector_tree over its precomputed calibrated edge table (pairs: k_selector_tree_pairs + k_selector_tree_take)
 // against single-block k_selector_tree (pairs = nullptr), byte for byte on drafts, TreeRows, prob_out and margin_out:
 // k in {1, 4, 8, 16, 17, 32}, depths in {1, 2, 4, 7, 15}, width in {1, 3, 7, 15}, ranks in {0, 37, 64, 256, 512, 2048}
-// (staged and un-staged, host-mapped codebooks), greedy and coupled sampling, both softcaps, calibrated and
+// (staged and un-staged, host-mapped codebooks), both softcaps, calibrated and
 // uncalibrated, duplicate candidate tokens, exact ties, -INFINITY / NaN / q=1 degenerate probabilities, k=1 fallback
 // non-expansion, oracle chains, depths=0 fallback, rank 0 leaving pairs untouched, and CUDA graph capture/replay at
 // k=32 (take_smem > 48 KiB).
@@ -1464,7 +1472,6 @@ void test_selector_tree_pairs() {
   for (int i = 0; i < 64; ++i) oracle[size_t(i)] = 7 * i + 3;
   int* d_oracle = dev<int>(64);
   CK(cuda_copy(d_oracle, oracle.data(), 64 * sizeof(int), cudaMemcpyHostToDevice));
-  DevGen* G = gen_params(0.8f, 0.9f, 12, 4242ull);
 
   flyx_tree_calibration cal{};
   for (int d = 0; d < FLYX_MAX_ROWS; ++d) {
@@ -1503,7 +1510,7 @@ void test_selector_tree_pairs() {
   auto check_case = [&](const char* tag, const DevParams* p, const int* d_cand, const float* d_unary, int k,
                         const float* d_hid, int rank, const bf16* d_pred_ref, const bf16* d_succ_ref,
                         const bf16* d_pred_pair, const bf16* d_succ_pair, int width, int depths, float cap, int mode,
-                        const DevGen* g, const flyx_tree_calibration* c_dev, bool probs) -> bool {
+                        const flyx_tree_calibration* c_dev, bool probs) -> bool {
     CK(cudaMemset(d_one, 0xff, size_t(max_rows) * sizeof(int)));
     CK(cudaMemset(d_two, 0xff, size_t(max_rows) * sizeof(int)));
     CK(cudaMemset(p_one, 0xff, size_t(max_rows) * sizeof(float)));
@@ -1514,23 +1521,23 @@ void test_selector_tree_pairs() {
     CK(cudaMemset(t_two, 0xff, sizeof(TreeRows)));
     if (rank > 0 && p != Po && depths > 0) CK(cudaMemset(pairs, 0xff, pair_bytes));
     selector_tree(p, d_cand, d_unary, k, d_hid, rank, d_pred_ref, d_succ_ref, width, depths, d_oracle, d_one, t_one, 0,
-                  cap, mode, g, c_dev, probs ? p_one : nullptr, probs ? m_one : nullptr);
+                  cap, mode, c_dev, probs ? p_one : nullptr, probs ? m_one : nullptr);
     selector_tree(p, d_cand, d_unary, k, d_hid, rank, d_pred_pair, d_succ_pair, width, depths, d_oracle, d_two, t_two,
-                  0, cap, mode, g, c_dev, probs ? p_two : nullptr, probs ? m_two : nullptr, pairs);
+                  0, cap, mode, c_dev, probs ? p_two : nullptr, probs ? m_two : nullptr, pairs);
     const bool ok = bytes(d_one, size_t(max_rows) * sizeof(int)) == bytes(d_two, size_t(max_rows) * sizeof(int)) &&
                     bytes(t_one, sizeof(TreeRows)) == bytes(t_two, sizeof(TreeRows)) &&
                     bytes(p_one, size_t(max_rows) * sizeof(float)) == bytes(p_two, size_t(max_rows) * sizeof(float)) &&
                     bytes(m_one, size_t(max_rows) * sizeof(float)) == bytes(m_two, size_t(max_rows) * sizeof(float));
     if (!ok && diffs < 5) {
       ++diffs;
-      std::printf("  diff [%s]: k %d rank %d width %d depths %d sampled %d cap %.0f mode %d cal %d probs %d oracle %d\n",
-                  tag, k, rank, width, depths, int(g != nullptr), double(cap), mode, int(c_dev != nullptr), int(probs),
+      std::printf("  diff [%s]: k %d rank %d width %d depths %d cap %.0f mode %d cal %d probs %d oracle %d\n",
+                  tag, k, rank, width, depths, double(cap), mode, int(c_dev != nullptr), int(probs),
                   int(p == Po));
     }
     return ok;
   };
 
-  // 1. Main shape sweep across k, rank (staged, un-staged, host-mapped, rank=0), depths, width, sampling, softcaps,
+  // 1. Main shape sweep across k, rank (staged, un-staged, host-mapped, rank=0), depths, width, softcaps,
   //    calibration, and prob/margin outputs.
   bool sweep_ok = true, rank0_untouched = true;
   int sweep_runs = 0;
@@ -1567,33 +1574,30 @@ void test_selector_tree_pairs() {
     for (int depths : {1, 2, 4, 7, 15})
       for (int width : {1, 3, 7, 15}) {
         if (sh.full) {
-          for (int sampled : {0, 1})
-            for (const auto& [cap, mode] : {std::pair{0.f, int(FLYX_DFLASH2_SOFTCAP_BEFORE)},
-                                            std::pair{3.f, int(FLYX_DFLASH2_SOFTCAP_BEFORE)},
-                                            std::pair{3.f, int(FLYX_DFLASH2_SOFTCAP_AFTER)}})
-              for (int cal_on : {0, 1})
-                for (int probs : {1, 0}) {
-                  const bool ok = check_case("sweep", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, pred_pair,
-                                             succ_pair, width, depths, cap, mode, sampled ? G : nullptr,
-                                             cal_on ? d_cal : nullptr, probs != 0);
-                  sweep_ok = sweep_ok && ok;
-                  ++sweep_runs;
-                }
+          for (const auto& [cap, mode] : {std::pair{0.f, int(FLYX_DFLASH2_SOFTCAP_BEFORE)},
+                                          std::pair{3.f, int(FLYX_DFLASH2_SOFTCAP_BEFORE)},
+                                          std::pair{3.f, int(FLYX_DFLASH2_SOFTCAP_AFTER)}})
+            for (int cal_on : {0, 1})
+              for (int probs : {1, 0}) {
+                const bool ok = check_case("sweep", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, pred_pair,
+                                           succ_pair, width, depths, cap, mode, cal_on ? d_cal : nullptr, probs != 0);
+                sweep_ok = sweep_ok && ok;
+                ++sweep_runs;
+              }
         } else {
           struct Mode {
-            bool sampled;
             float cap;
             int mode;
             bool cal, probs;
           };
           const Mode modes[] = {
-              {false, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, false, true},
-              {true, 3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, true, true},
-              {false, 3.f, FLYX_DFLASH2_SOFTCAP_AFTER, true, false},
+              {0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, false, true},
+              {3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, true, true},
+              {3.f, FLYX_DFLASH2_SOFTCAP_AFTER, true, false},
           };
           for (const Mode& m : modes) {
             const bool ok = check_case(sh.host ? "host" : "sweep", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ,
-                                       pred_pair, succ_pair, width, depths, m.cap, m.mode, m.sampled ? G : nullptr,
+                                       pred_pair, succ_pair, width, depths, m.cap, m.mode,
                                        m.cal ? d_cal : nullptr, m.probs);
             sweep_ok = sweep_ok && ok;
             ++sweep_runs;
@@ -1634,14 +1638,12 @@ void test_selector_tree_pairs() {
       float* d_unary = up(unary_dup);
       for (int depths : {2, 7, 15})
         for (int width : {3, 7, 15})
-          for (int sampled : {0, 1})
-            for (int cal_on : {0, 1}) {
-              const bool ok = check_case("dup", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ,
-                                         width, depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, sampled ? G : nullptr,
-                                         cal_on ? d_cal : nullptr, true);
-              edge_ok = edge_ok && ok;
-              ++edge_runs;
-            }
+          for (int cal_on : {0, 1}) {
+            const bool ok = check_case("dup", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ, width,
+                                       depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, cal_on ? d_cal : nullptr, true);
+            edge_ok = edge_ok && ok;
+            ++edge_runs;
+          }
       CK(cudaFree(d_cand));
       CK(cudaFree(d_unary));
     }
@@ -1653,7 +1655,7 @@ void test_selector_tree_pairs() {
       int* d_cand = up_plane(cand_all);
       float* d_unary = up(unary_all);
       const bool ok = check_case("all_same_tok", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ, 15,
-                                 4, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr, d_cal, true);
+                                 4, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, d_cal, true);
       edge_ok = edge_ok && ok;
       ++edge_runs;
       CK(cudaFree(d_cand));
@@ -1672,8 +1674,7 @@ void test_selector_tree_pairs() {
         for (int width : {1, 7, 15})
           for (int cal_on : {0, 1}) {
             const bool ok = check_case("tie", P, d_cand, d_unary, k, d_hid_zero, rank, d_pred, d_succ, d_pred, d_succ,
-                                       width, depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr,
-                                       cal_on ? d_cal : nullptr, true);
+                                       width, depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, cal_on ? d_cal : nullptr, true);
             edge_ok = edge_ok && ok;
             ++edge_runs;
           }
@@ -1723,13 +1724,10 @@ void test_selector_tree_pairs() {
       };
       for (const Deg& dg : degs) {
         float* d_unary = up_plane(*dg.u);
-        for (int sampled : {0, 1}) {
-          const bool ok = check_case(dg.name, P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ,
-                                     dg.width, dg.depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, sampled ? G : nullptr,
-                                     dg.c_dev, true);
-          edge_ok = edge_ok && ok;
-          ++edge_runs;
-        }
+        const bool ok = check_case(dg.name, P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ,
+                                   dg.width, dg.depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, dg.c_dev, true);
+        edge_ok = edge_ok && ok;
+        ++edge_runs;
         CK(cudaFree(d_unary));
       }
 
@@ -1740,7 +1738,7 @@ void test_selector_tree_pairs() {
         for (int depths : {1, 7, 15})
           for (int width : {1, 7, 15}) {
             const bool ok = check_case("oracle", Po, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ,
-                                       width, depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr, d_cal, true);
+                                       width, depths, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, d_cal, true);
             edge_ok = edge_ok && ok;
             ++edge_runs;
           }
@@ -1748,7 +1746,7 @@ void test_selector_tree_pairs() {
 
         CK(cudaMemset(pairs, 0xff, pair_bytes));
         const bool ok_d0 = check_case("depth0", P, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, d_pred, d_succ, 7,
-                                      0, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr, d_cal, true);
+                                      0, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, d_cal, true);
         edge_ok = edge_ok && ok_d0;
         ++edge_runs;
         depth0_untouched = depth0_untouched && pairs_untouched();
@@ -1761,8 +1759,8 @@ void test_selector_tree_pairs() {
   }
 
   // 3. CUDA graph capture & replay at k = 32, depths = 15, width = 15 (take_smem = 61312 B > 48 KiB):
-  //    verify 0-ULP bit-identical output against single-block k_selector_tree across greedy, coupled-sampled,
-  //    and oracle replays using the same captured graph.
+  //    verify 0-ULP bit-identical output against single-block k_selector_tree across replays at other positions and
+  //    anchors and of an oracle's, using the same captured graph.
   bool graph_ok = true;
   int graph_replays = 0;
   {
@@ -1791,7 +1789,6 @@ void test_selector_tree_pairs() {
     bf16* d_pred = up_bf16(pred);
     bf16* d_succ = up_bf16(succ);
     DevParams* d_Pg = dev<DevParams>(1);
-    DevGen* d_Gg = dev<DevGen>(1);
 
     cudaStream_t st = nullptr;
     cudaGraph_t graph = nullptr;
@@ -1799,7 +1796,7 @@ void test_selector_tree_pairs() {
     CK(cudaStreamCreate(&st));
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
     selector_tree(d_Pg, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, width, depths, d_oracle, d_two, t_two, st,
-                  3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, d_Gg, d_cal, p_two, m_two, pairs);
+                  3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, d_cal, p_two, m_two, pairs);
     CK(cudaStreamEndCapture(st, &graph));
     CK(cudaGraphInstantiate(&graph_exec, graph, 0));
 
@@ -1807,28 +1804,14 @@ void test_selector_tree_pairs() {
       int position;
       int anchor;
       int oracle_len;
-      float temperature;
-      uint64_t seed;
     };
-    const ReplayCfg replays[] = {
-        {41, 2711, 0, 0.f, 0ull},
-        {41, 2711, 0, 0.8f, 4242ull},
-        {57, 1337, 0, 0.7f, 99991ull},
-        {41, 2711, 50, 0.f, 0ull},
-    };
+    const ReplayCfg replays[] = {{41, 2711, 0}, {57, 1337, 0}, {41, 2711, 50}};
     for (const ReplayCfg& rc : replays) {
       DevParams cur_p{};
       cur_p.position = rc.position;
       cur_p.anchor = rc.anchor;
       cur_p.oracle_len = rc.oracle_len;
-      DevGen cur_g{};
-      cur_g.temperature = rc.temperature;
-      cur_g.top_p = 1.f;
-      cur_g.top_k = 0;
-      cur_g.seed = rc.seed;
-
       CK(cuda_copy(d_Pg, &cur_p, sizeof(cur_p), cudaMemcpyHostToDevice));
-      CK(cuda_copy(d_Gg, &cur_g, sizeof(cur_g), cudaMemcpyHostToDevice));
       CK(cudaMemset(d_one, 0xff, out_int_bytes));
       CK(cudaMemset(d_two, 0xff, out_int_bytes));
       CK(cudaMemset(p_one, 0xff, out_flt_bytes));
@@ -1840,7 +1823,7 @@ void test_selector_tree_pairs() {
       CK(cudaMemset(pairs, 0xff, pair_bytes));
 
       selector_tree(d_Pg, d_cand, d_unary, k, d_hid, rank, d_pred, d_succ, width, depths, d_oracle, d_one, t_one, 0,
-                    3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, d_Gg, d_cal, p_one, m_one);
+                    3.f, FLYX_DFLASH2_SOFTCAP_BEFORE, d_cal, p_one, m_one);
       CK(cudaDeviceSynchronize());
 
       CK(cudaGraphLaunch(graph_exec, st));
@@ -1852,8 +1835,7 @@ void test_selector_tree_pairs() {
                       bytes(m_one, out_flt_bytes) == bytes(m_two, out_flt_bytes);
       if (!ok && diffs < 5) {
         ++diffs;
-        std::printf("  diff [graph]: pos %d anchor %d oracle_len %d T %.2f\n", rc.position, rc.anchor, rc.oracle_len,
-                    double(rc.temperature));
+        std::printf("  diff [graph]: pos %d anchor %d oracle_len %d\n", rc.position, rc.anchor, rc.oracle_len);
       }
       graph_ok = graph_ok && ok;
       ++graph_replays;
@@ -1862,7 +1844,7 @@ void test_selector_tree_pairs() {
     CK(cudaGraphExecDestroy(graph_exec));
     CK(cudaGraphDestroy(graph));
     CK(cudaStreamDestroy(st));
-    for (void* x : std::initializer_list<void*>{d_cand, d_unary, d_hid, d_pred, d_succ, d_Pg, d_Gg}) CK(cudaFree(x));
+    for (void* x : std::initializer_list<void*>{d_cand, d_unary, d_hid, d_pred, d_succ, d_Pg}) CK(cudaFree(x));
   }
 
   std::printf("  %-4s selector_tree over pairs == single-block k_selector_tree, byte for byte (%d trees)\n",
@@ -1877,7 +1859,7 @@ void test_selector_tree_pairs() {
   std::printf("  %-4s rank 0 / oracle / depth 0: pairs table untouched\n",
               (rank0_untouched && oracle_untouched && depth0_untouched) ? "ok" : "FAIL");
   g_fail += !(rank0_untouched && oracle_untouched && depth0_untouched);
-  for (void* x : std::initializer_list<void*>{P, Po, d_oracle, G, d_cal, d_cal_deg, pairs, d_one, d_two, p_one, p_two,
+  for (void* x : std::initializer_list<void*>{P, Po, d_oracle, d_cal, d_cal_deg, pairs, d_one, d_two, p_one, p_two,
                                             m_one, m_two, t_one, t_two})
     CK(cudaFree(x));
 }

@@ -21,7 +21,6 @@
 #include <vector>
 
 #include "ops/draft/ref.h"
-#include "ops/sampling/sampling.h"
 #include "tests/common/check.h"
 
 using flyx::test::check;
@@ -29,7 +28,6 @@ using flyx::test::check;
 namespace {
 
 constexpr int32_t kAnchor = 1234;
-constexpr int64_t kPosition = 10;  // the anchor's (DevParams::position): draft d sits at kPosition + 1 + d
 constexpr double kNone = -std::numeric_limits<double>::infinity();
 
 // A pair's term in a block drafter's score (its selector's bilinear correction), as a fixed function of the pair.
@@ -66,21 +64,16 @@ Block make_block(int depths, int k, double spread, bool confident, std::mt19937_
   return b;
 }
 
-using Sampling = flyx::ops::DraftSampling;
-
-// The candidates' pick scores at depth d after `prev` (sampling: couple_drafts').
-std::vector<double> picks(const Block& b, int32_t prev, int d, const Sampling& smp) {
+// The candidates' scores at depth d after `prev`.
+std::vector<double> scores(const Block& b, int32_t prev, int d) {
   std::vector<double> s(size_t(b.k));
   for (int c = 0; c < b.k; ++c) s[size_t(c)] = b(prev, d, c);
-  if (!(smp.temperature > 0.f)) return s;
-  std::vector<float> f(s.begin(), s.end());
-  flyx::ops::couple_drafts(&f, b.cand.data() + size_t(d) * size_t(b.k), smp, d);
-  return {f.begin(), f.end()};
+  return s;
 }
 
-// log q of a node's children (q: each one's share of the softmax of the k pick scores).
-std::vector<double> log_shares(const Block& b, int32_t prev, int d, Sampling smp) {
-  std::vector<double> s = picks(b, prev, d, smp);
+// log q of a node's children (q: each one's share of the softmax of the k scores).
+std::vector<double> log_shares(const Block& b, int32_t prev, int d) {
+  std::vector<double> s = scores(b, prev, d);
   const double m = *std::max_element(s.begin(), s.end());
   double z = 0;
   for (int c = 0; c < b.k; ++c) z += std::exp(s[size_t(c)] - m);
@@ -88,13 +81,13 @@ std::vector<double> log_shares(const Block& b, int32_t prev, int d, Sampling smp
   return s;
 }
 
-// The walk's chain of n drafts (k_selector_walk): each the best pick score after the one before it (ties: the lower
+// The greedy walk's chain of n drafts (k_selector_walk): each the best score after the one before it (ties: the lower
 // candidate).
-std::vector<int32_t> walk(const Block& b, int n, Sampling smp = {}) {
+std::vector<int32_t> walk(const Block& b, int n) {
   std::vector<int32_t> out;
   int32_t prev = kAnchor;
   for (int d = 0; d < n; ++d) {
-    const std::vector<double> s = picks(b, prev, d, smp);
+    const std::vector<double> s = scores(b, prev, d);
     prev = b.cand[size_t(d) * size_t(b.k) + size_t(std::max_element(s.begin(), s.end()) - s.begin())];
     out.push_back(prev);
   }
@@ -117,10 +110,10 @@ struct Tree {
   std::vector<double> prob;
 };
 
-Tree draft_tree(const Block& b, int width, const flyx_tree_calibration* cal = nullptr, Sampling smp = {}) {
+Tree draft_tree(const Block& b, int width, const flyx_tree_calibration* cal = nullptr) {
   Tree t{std::vector<int32_t>(size_t(width)), std::vector<int32_t>(size_t(width)), std::vector<double>(size_t(width))};
   flyx::ops::best_first_tree(width, b.depths, b.k, kAnchor, b.cand.data(), b, t.drafts.data(), t.parents.data(), cal,
-                             smp, t.prob.data());
+                             t.prob.data());
   return t;
 }
 
@@ -138,7 +131,7 @@ struct Shape {
 
 // Checks the tree's form and returns its shape: parents before children, depths up to `depths`, no child of a node at
 // the last position, siblings distinct, each draft a candidate of its parent's position.
-Shape shape_of(const Block& b, const Tree& t, const flyx_tree_calibration* cal, Sampling smp, const std::string& what) {
+Shape shape_of(const Block& b, const Tree& t, const flyx_tree_calibration* cal, const std::string& what) {
   const int width = int(t.drafts.size());
   Shape s{std::vector<int>(size_t(width) + 1, 0), std::vector<int>(size_t(width), -1),
           std::vector<double>(size_t(width) + 1, 0.0), std::vector<double>(size_t(width) + 1, 0.0),
@@ -162,7 +155,7 @@ Shape shape_of(const Block& b, const Tree& t, const flyx_tree_calibration* cal, 
       for (int c = 0; c < b.k; ++c)
         if (b.cand[size_t(d) * size_t(b.k) + size_t(c)] == t.drafts[size_t(i)]) s.child_of[size_t(i)] = c;
     if (s.child_of[size_t(i)] >= 0) {
-      const std::vector<double> lq = log_shares(b, s.token[size_t(u)], d, smp);
+      const std::vector<double> lq = log_shares(b, s.token[size_t(u)], d);
       s.lq[size_t(r)] = lq[size_t(s.child_of[size_t(i)])];
       s.value[size_t(r)] = s.value[size_t(u)] + edge_value(s.lq[size_t(r)], cal, d);
     } else {
@@ -180,7 +173,7 @@ Shape shape_of(const Block& b, const Tree& t, const flyx_tree_calibration* cal, 
 
 // The tree is the most valuable nodes: no child of a node in the tree that is not itself in it (the frontier) is worth
 // more than any node taken (values only fall down a path, so best first takes the width most valuable nodes).
-void check_most_valuable(const Block& b, const Tree& t, const Shape& s, const flyx_tree_calibration* cal, Sampling smp,
+void check_most_valuable(const Block& b, const Tree& t, const Shape& s, const flyx_tree_calibration* cal,
                          const std::string& what) {
   const int width = int(t.drafts.size());
   double least_taken = std::numeric_limits<double>::infinity();
@@ -190,7 +183,7 @@ void check_most_valuable(const Block& b, const Tree& t, const Shape& s, const fl
   for (int u = 0; u <= width; ++u) {
     const int d = s.depth[size_t(u)];
     if (d >= b.depths || s.value[size_t(u)] == kNone) continue;
-    const std::vector<double> lq = log_shares(b, s.token[size_t(u)], d, smp);
+    const std::vector<double> lq = log_shares(b, s.token[size_t(u)], d);
     for (int c = 0; c < b.k; ++c) {
       bool taken = false;
       for (int j = 0; j < width && !taken; ++j) taken = t.parents[size_t(j)] == u - 1 && s.child_of[size_t(j)] == c;
@@ -201,7 +194,7 @@ void check_most_valuable(const Block& b, const Tree& t, const Shape& s, const fl
 }
 
 // A naive best-first search (every node's every child each step, no reordering): the token paths of its nodes.
-std::set<std::vector<int32_t>> naive_tree(const Block& b, int width, const flyx_tree_calibration* cal, Sampling smp) {
+std::set<std::vector<int32_t>> naive_tree(const Block& b, int width, const flyx_tree_calibration* cal) {
   struct Node {
     std::vector<int32_t> path;
     double value;
@@ -214,7 +207,7 @@ std::set<std::vector<int32_t>> naive_tree(const Block& b, int width, const flyx_
     for (const Node& u : tree) {
       const int d = int(u.path.size());
       if (d >= b.depths) continue;
-      const std::vector<double> lq = log_shares(b, d ? u.path.back() : kAnchor, d, smp);
+      const std::vector<double> lq = log_shares(b, d ? u.path.back() : kAnchor, d);
       for (int c = 0; c < b.k; ++c) {
         std::vector<int32_t> path = u.path;
         path.push_back(b.cand[size_t(d) * size_t(b.k) + size_t(c)]);
@@ -244,9 +237,9 @@ std::set<std::vector<int32_t>> paths_of(const Tree& t) {
 
 // Chain first: the first s.chain rows are the walk's chain, and the chain's last node has no child in the tree; each
 // node's children are in the tree in their q's order (a child left out is less probable than its siblings taken).
-void check_chain_first(const Block& b, const Tree& t, const Shape& s, Sampling smp, const std::string& what) {
+void check_chain_first(const Block& b, const Tree& t, const Shape& s, const std::string& what) {
   const int width = int(t.drafts.size());
-  const std::vector<int32_t> chain = walk(b, std::min(width, b.depths), smp);
+  const std::vector<int32_t> chain = walk(b, std::min(width, b.depths));
   bool ok = s.chain >= 1;
   for (int i = 0; ok && i < s.chain; ++i) ok = t.drafts[size_t(i)] == chain[size_t(i)];
   for (int i = s.chain; i < width; ++i) ok = ok && t.parents[size_t(i)] != s.chain - 1;
@@ -255,7 +248,7 @@ void check_chain_first(const Block& b, const Tree& t, const Shape& s, Sampling s
   for (int u = 0; u <= width; ++u) {
     const int d = s.depth[size_t(u)];
     if (d >= b.depths || s.value[size_t(u)] == kNone) continue;
-    const std::vector<double> lq = log_shares(b, s.token[size_t(u)], d, smp);
+    const std::vector<double> lq = log_shares(b, s.token[size_t(u)], d);
     double least_in = 0, most_out = kNone;
     bool any_in = false;
     for (int c = 0; c < b.k; ++c) {
@@ -279,13 +272,13 @@ void check_probs(const Tree& t, const Shape& s, const std::string& what) {
 }
 
 // Every check on one tree.
-Shape check_tree(const Block& b, int width, const flyx_tree_calibration* cal, Sampling smp, const std::string& what,
+Shape check_tree(const Block& b, int width, const flyx_tree_calibration* cal, const std::string& what,
                  Tree* out = nullptr) {
-  const Tree t = draft_tree(b, width, cal, smp);
-  const Shape s = shape_of(b, t, cal, smp, what);
-  check_most_valuable(b, t, s, cal, smp, what);
-  check(paths_of(t) == naive_tree(b, width, cal, smp), what + ": the nodes a naive best-first search takes");
-  check_chain_first(b, t, s, smp, what);
+  const Tree t = draft_tree(b, width, cal);
+  const Shape s = shape_of(b, t, cal, what);
+  check_most_valuable(b, t, s, cal, what);
+  check(paths_of(t) == naive_tree(b, width, cal), what + ": the nodes a naive best-first search takes");
+  check_chain_first(b, t, s, what);
   check_probs(t, s, what);
   if (out) *out = t;
   return s;
@@ -330,14 +323,11 @@ void cold_start(std::mt19937_64& rng) {
   for (int width : {3, 7, 11, 15})
     for (int depths : {7, 15}) {
       const Block b = make_block(depths, 16, 1.0, false, rng);
-      for (Sampling smp : {Sampling{}, Sampling{0.8f, 91, kPosition}, Sampling{0.8f, 91, kPosition, 0.9f, 5}}) {
-        const std::string what = "cold start, tree of " + std::to_string(width) + " over " + std::to_string(depths) +
-                                 (smp.temperature > 0.f ? ", sampled" : ", greedy");
-        Tree none, ident;
-        check_tree(b, width, nullptr, smp, what + " (no calibration)", &none);
-        check_tree(b, width, &identity, smp, what + " (identity)", &ident);
-        check(none.drafts == ident.drafts && none.parents == ident.parents, what + ": identity = no calibration");
-      }
+      const std::string what = "cold start, tree of " + std::to_string(width) + " over " + std::to_string(depths);
+      Tree none, ident;
+      check_tree(b, width, nullptr, what + " (no calibration)", &none);
+      check_tree(b, width, &identity, what + " (identity)", &ident);
+      check(none.drafts == ident.drafts && none.parents == ident.parents, what + ": identity = no calibration");
     }
 }
 
@@ -346,20 +336,18 @@ void cold_start(std::mt19937_64& rng) {
 // confident ones are the walk's chain to the last position.
 void blocks(std::mt19937_64& rng) {
   for (int depths : {7, 15})
-    for (int width : {3, 7, 11, 15})
-      for (Sampling smp : {Sampling{}, Sampling{0.8f, 7, kPosition}, Sampling{0.8f, 7, kPosition, 0.9f, 5}}) {
-        const std::string at = "tree of " + std::to_string(width) + " over " + std::to_string(depths) + " positions" +
-                               (smp.temperature > 0.f ? ", sampled" : ", greedy");
-        const Block uncertain = make_block(depths, 16, 1.0, false, rng);
-        const Shape s = check_tree(uncertain, width, nullptr, smp, at + ", uncertain");
-        check(s.branches > 0 || width == 3,
-              at + ", uncertain: branches (" + std::to_string(s.branches) + " off the chain)");
-        const Block confident = make_block(depths, 16, 1.0, true, rng);
-        const Shape c = check_tree(confident, width, nullptr, smp, at + ", confident");
-        const int reach = std::min(width, depths);
-        check(c.chain == reach && c.deepest == reach,
-              at + ", confident: the walk's chain to the last position it reaches (" + std::to_string(c.chain) + ")");
-      }
+    for (int width : {3, 7, 11, 15}) {
+      const std::string at = "tree of " + std::to_string(width) + " over " + std::to_string(depths) + " positions";
+      const Block uncertain = make_block(depths, 16, 1.0, false, rng);
+      const Shape s = check_tree(uncertain, width, nullptr, at + ", uncertain");
+      check(s.branches > 0 || width == 3,
+            at + ", uncertain: branches (" + std::to_string(s.branches) + " off the chain)");
+      const Block confident = make_block(depths, 16, 1.0, true, rng);
+      const Shape c = check_tree(confident, width, nullptr, at + ", confident");
+      const int reach = std::min(width, depths);
+      check(c.chain == reach && c.deepest == reach,
+            at + ", confident: the walk's chain to the last position it reaches (" + std::to_string(c.chain) + ")");
+    }
 }
 
 // A depth's bias says how often its edges are accepted beyond their q: a higher bias at every depth makes the chain
@@ -372,9 +360,9 @@ void calibrated_branching(std::mt19937_64& rng) {
       const Block b = make_block(depths, 16, 1.0, false, rng);
       const flyx_tree_calibration low = calibration(1.0, -4.0), high = calibration(1.0, 4.0);
       const std::string at = "tree of 15 over " + std::to_string(depths) + ", trial " + std::to_string(trial);
-      const Shape s_low = check_tree(b, 15, &low, {}, at + ", bias -4");
-      const Shape s_id = check_tree(b, 15, nullptr, {}, at + ", identity");
-      const Shape s_high = check_tree(b, 15, &high, {}, at + ", bias +4");
+      const Shape s_low = check_tree(b, 15, &low, at + ", bias -4");
+      const Shape s_id = check_tree(b, 15, nullptr, at + ", identity");
+      const Shape s_high = check_tree(b, 15, &high, at + ", bias +4");
       low_depth += s_low.deepest, id_depth += s_id.deepest, high_depth += s_high.deepest;
       low_chain += s_low.chain, high_chain += s_high.chain;
     }
@@ -388,9 +376,7 @@ void calibrated_branching(std::mt19937_64& rng) {
     flyx_tree_calibration cal{};
     for (int d = 0; d < FLYX_MAX_ROWS; ++d) cal.a[d] = float(slope(rng)), cal.b[d] = float(bias(rng));
     const Block b = make_block(trial % 2 ? 15 : 7, 8 + trial, 1.0 + 0.2 * trial, false, rng);
-    for (Sampling smp : {Sampling{}, Sampling{0.6f, uint64_t(trial), kPosition, 0.95f, 20}})
-      check_tree(b, 9 + 2 * (trial % 4), &cal, smp,
-                 "random calibration " + std::to_string(trial) + (smp.temperature > 0.f ? ", sampled" : ", greedy"));
+    check_tree(b, 9 + 2 * (trial % 4), &cal, "random calibration " + std::to_string(trial));
   }
   // A depth past the calibration's rows reads its last (FLYX_MAX_ROWS - 1): every depth of a tree is within it.
   const flyx_tree_calibration clamped = calibration(100.0, 100.0);
@@ -406,7 +392,7 @@ void calibrated_branching(std::mt19937_64& rng) {
 // duplicate whose parent is the anchor, its edge probability 0).
 void few_positions(std::mt19937_64& rng) {
   const Block b = make_block(3, 4, 1.0, false, rng);
-  const Shape s = check_tree(b, 11, nullptr, {}, "tree of 11 over 3 positions of 4 candidates");
+  const Shape s = check_tree(b, 11, nullptr, "tree of 11 over 3 positions of 4 candidates");
   check(s.deepest == 3, "tree of 11 over 3 positions: as deep as its positions");
 
   const Block one = make_block(3, 1, 1.0, false, rng);
