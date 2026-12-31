@@ -144,9 +144,9 @@ Sliding-window DFlash2 context K/V is binary16 even for a single drafter layer b
 
 The [unified loader](weight-offload.md#routed-experts) selects arithmetic from the target's experts.
 Draft-only MTP blocks do not affect the choice. An NVFP4 expert file (`nvfp4_expert_file`) has only GGUF
-NVFP4 and Q8_0 projections, at least one NVFP4 projection, no expert biases, and SwiGLU, SiTU or squared ReLU.
-Inkling-2-Mini NVFP4 qualifies (NVFP4 in layers 0–19, Q8_0 after). Q8_0 alone, flyx's own NVFP4 planes and
-UD-Q2_K_XL's mixed blocks do not. The rounds option still applies to all NVFP4 projections, including the
+NVFP4 and Q8_0 projections, at least one NVFP4 projection, no expert biases, and SwiGLU, SiTU, GELU (tanh) or
+squared ReLU. Inkling-2-Mini NVFP4 qualifies (NVFP4 in layers 0–19, Q8_0 after), Gemma 4 26B-A4B NVFP4 too. Q8_0
+alone, flyx's own NVFP4 planes and UD-Q2_K_XL's mixed blocks do not. The rounds option still applies to all NVFP4 projections, including the
 downs in 11 layers of UD-Q2_K_XL.
 
 `resolve_nvfp4_decode` keeps explicit settings. Its `q8exact` defaults for an NVFP4 expert file are
