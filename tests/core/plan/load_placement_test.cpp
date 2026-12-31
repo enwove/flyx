@@ -2,8 +2,6 @@
 #include "core/plan/load_placement.h"
 #include "tests/common/check.h"
 
-#include <memory>
-
 using namespace flyx;
 using flyx::test::check;
 using interfaces::Access;
@@ -126,18 +124,8 @@ void test_monotonic_dual_and_single_copy_split() {
             dec_wp.ownership[5] == plan::OwnershipPolicy::single_copy,
         "apply_load_ownership keeps dual-copy prefix mirrors alive and enforces single-copy on suffix");
 
-  f.input.budgets = {64 * MiB, 256 * MiB, 512 * MiB};  // room for all mirrors and the pinned reserve
-  dec.manifest = std::make_shared<ResourceManifest>(f.manifest);
-  dec.walk_plan = dec_wp;
-  dec.expert_cache_layers = {0, 1};
-  const auto mirrored = f.solve(&dec);
-  const auto& slots = mirrored.pool_layout.slots;
-  check(mirrored.error.empty() && mirrored.dual_copy_weights == 6 && slots.size() == 6 &&
-            slots[0].object_id == 3 && slots[1].object_id == 0 && slots[2].object_id == 1 &&
-            slots[3].object_id == 6 && mirrored.pool_layout.end_bytes == 24 * MiB,
-        "only the partially resident layer's mirrored expert goes below the drafter and head");
-
   // Optional W_max cap bounds D_dual cleanly even when RAM is plentiful.
+  f.input.budgets = {64 * MiB, 128 * MiB, 256 * MiB};
   f.input.dual_copy_cap_bytes = 8 * MiB;
   auto capped = f.solve(&dec);
   check(capped.error.empty() && capped.dual_copy_weights == 2 && capped.dual_copy_keys.count(drafter) &&

@@ -5,8 +5,7 @@
 // The prefill's transient arena lies in the same pool: in a range the slots leave free where one is wide enough
 // (prefill_arena_offset), else from offset 0, so a decode slot low in the pool is the first a prefill overwrites.  The
 // layout is a reverse-layer watermark (offset 0 -> top):
-//   mirrored expert groups in refill_layers   a round can bring back only what it routes to
-//   drafter_weights   never used by a prefill
+//   drafter_weights   never used by a prefill: lowest
 //   head_weights      used only at a prefill's last step (with any dense / expert weights no layer owns)
 //   layer L_{N-1} .. L_0   descending layer: within a layer its expert groups (coldest first when heat is given,
 //                     else descending first expert id) then its dense weights, so L_0, which a prefill needs first,
@@ -27,7 +26,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
@@ -50,7 +48,6 @@ struct PoolLayoutRequest {
   std::vector<double> heat;              // per object id (empty: no heat): expert groups pack coldest lowest
   std::vector<uint8_t> fixed_va;         // per object id (empty: none): kept on its own fixed VA (session-resident)
   uint64_t alignment = kPoolSlotAlignment;  // a power of two
-  std::unordered_set<int> refill_layers;   // partially resident layers whose cache has pinned host mirrors
 };
 
 struct PoolLayout {

@@ -496,12 +496,7 @@ experts, and an expert that leaves the device with no copy in host memory takes 
 every expert needs one home, on the device or in host memory. So the device budget, the host budget and the prompt
 passes see what they see without it.
 
-**Returning from prefill.** When every weight has a pinned host copy, the automatic load puts the partially
-resident layers' cache slots at the low end of the pool. A prompt that overwrites this end can then leave
-vacancies while preserving the dense, head and drafter weights needed to start a round. When only a prefix
-can keep host copies, the reverse-layer order still decides which weights get them.
-
-The decode solve permits demand fills for partially resident cache layers whose
+**Returning from prefill.** The decode solve permits demand fills for partially resident cache layers whose
 slots retain pinned host copies. The allocator passes those keys on a return from prefill. CUDA accounts for completed
 tail transfers and valid pool contents. If a slot lost its contents and the layer can still read the entire expert
 from pinned memory, the slot can start vacant. The router fills vacancies before replacing a live expert. A vacant
