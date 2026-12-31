@@ -1146,7 +1146,7 @@ void Generation::prepare_round(RoundChoice* chosen, bool masked, bool again, fly
     flyx_plan* ap = masked ? nullptr : e_->adaptive_plan(round.drafter);
     if (ap && e_->seq_stops_on_device(s_->seq(), ap)) {
       if (const flyx_stop_policy* sp =
-              s_->rounds().stop_policy_at(round.drafter, static_cast<int>(s_->tokens().size()))) {
+              s_->rounds().stop_policy_at(*chosen, static_cast<int>(s_->tokens().size()))) {
         params->stop_policy = sp;
         *plan = ap;
         return;

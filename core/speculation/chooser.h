@@ -83,6 +83,7 @@ struct RoundChoice {
   int width = 0;          // drafts the round verifies (max width when adaptive)
   int drafter = -1;       // the drafter that drafts them (-1: none, or looked up)
   bool adaptive = false;  // run the drafter's intra-round adaptive stopping plan
+  int retry_width = 0;    // checkpoint offered a lower price on this launch only
 
   // An adaptive round's work is the fixed plan's of the drafts it verified where it drafted those only: a step
   // drafter's (FLYX_STOP_STEP).  A block drafter's pays for its whole block whatever it verifies (none of it
@@ -163,7 +164,7 @@ class RoundChooser {
   const flyx_stop_policy* stop_policy(int drafter) const;
   // The same, its checkpoints' costs and plain decoding's first taken at a context of `context` tokens (the engine's
   // learned costs, RoundCosts, where it has them): the policy an adaptive round launched there runs by.
-  const flyx_stop_policy* stop_policy_at(int drafter, int context);
+  const flyx_stop_policy* stop_policy_at(RoundChoice& round, int context);
   // Forget per-bucket adaptive timing observations on every stopper (called after a mid-decode layout rebalance).
   void clear_stopper_costs();
   // Rounds that may be in flight together: FLYX_MAX_IN_FLIGHT (two), so

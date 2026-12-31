@@ -124,7 +124,9 @@ const flyx_stop_policy* RoundChooser::stop_policy(int drafter) const {
   return stoppers_[size_t(drafter)].ready() ? &stoppers_[size_t(drafter)].policy() : nullptr;
 }
 
-const flyx_stop_policy* RoundChooser::stop_policy_at(int drafter, int context) {
+const flyx_stop_policy* RoundChooser::stop_policy_at(RoundChoice& round, int context) {
+  const int drafter = round.drafter;
+  round.retry_width = 0;
   if (!stop_policy(drafter)) return nullptr;
   // The fixed plans' costs at the context, the engine's (unscaled): the stopper weighs what one checkpoint's verify
   // costs more than another's, which an adaptive round's drafting (Priced's scale) adds to every checkpoint alike.
@@ -133,7 +135,7 @@ const flyx_stop_policy* RoundChooser::stop_policy_at(int drafter, int context) {
   for (size_t b = 0; b < rounds.size(); ++b) costs[b] = priced_.unscaled(rounds[b], context);
   ConfidenceStopper& st = stoppers_[size_t(drafter)];
   st.update_costs(costs, plain_ != SIZE_MAX ? priced_.unscaled(plain_, context) : 0.0);
-  return &st.policy();
+  return priced_.shared ? &st.policy() : &st.launch_policy(round.retry_width);
 }
 
 void RoundChooser::clear_stopper_costs() {
@@ -572,8 +574,9 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
           stoppers_[size_t(round.drafter)].ready()) {
         const int ran_at = std::max(0, static_cast<int>(tokens.size()) - (accepted + 1));
         const double cost = ms > 0 ? ms : round.adaptive ? 0.0 : priced_.unscaled(round.index, ran_at);
+        const double share = costs_learned && !priced_.shared ? SpecController::kRetryShare : 0;
         stoppers_[size_t(round.drafter)].observe(eff_w, accepted, draft_prob, draft_margin, cost,
-                                                 round.adaptive && ms > 0);
+                                                 round.adaptive && ms > 0, {share, round.retry_width});
       }
     } else if (!round.lookup) {
       spec_.release(round.index);

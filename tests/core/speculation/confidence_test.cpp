@@ -146,6 +146,37 @@ void block_none_priced_with_its_block() {
             ")");
 }
 
+void step_retry_prices_only_one_launch() {
+  ConfidenceStopper s;
+  s.configure({1, 3, 5}, {8., 32., 48.}, 7.);
+  // The first position is now reliable, but position two last failed repeatedly. Its stale
+  // acceptance must not veto a paid trial forever. A cheap full block alone earns no such trial.
+  for (int i = 0; i < 10; ++i) s.observe(3, 1, nullptr, nullptr, 32., true);
+  int trial_width = 0, other_width = 0;
+  s.observe(5, 5, nullptr, nullptr, 10., true, {.05, 0});
+  check(s.launch_policy(trial_width).costs[2] == s.bucket_cost(5), "a full block cannot fund a step retry");
+  for (int i = 0; i < 100; ++i) s.observe(1, 1, nullptr, nullptr, 8., true, {.05, 0});
+  const double price = s.bucket_cost(3);
+  const auto& trial = s.launch_policy(trial_width);
+  const double hi[] = {.999}, lo[] = {.001}, margin[] = {0.};
+  double survival = 0;
+  check(ops::stop_decide_step_ref(hi, margin, trial, 0, 1, false, &survival) &&
+            !ops::stop_decide_step_ref(lo, margin, trial, 0, 1, false, &survival),
+        "a paid trial still depends on the prefix");
+  check(trial.costs[1] < price && trial.costs[2] == s.bucket_cost(5) && s.bucket_cost(3) == price &&
+            s.launch_policy(other_width).costs[1] == price && trial_width == 3 && other_width == 0,
+        "only one launch sees the trial and only at the neighbouring checkpoint");
+  ConfidenceStopper missed = s;
+  missed.observe(3, 3, nullptr, nullptr, 10., true, {.05, other_width});
+  check(missed.launch_policy(other_width).costs[1] == missed.bucket_cost(3),
+        "a different round at the same width cannot renew the trial");
+  s.observe(3, 3, nullptr, nullptr, 10., true, {.05, trial_width});
+  ConfidenceStopper paid = s;
+  check(paid.launch_policy(other_width).costs[1] < paid.bucket_cost(3), "a profitable trial can check again");
+  s.begin();
+  check(s.launch_policy(other_width).costs[1] == 32., "no retry carries into another reply");
+}
+
 void none_verified_moves_lambda_only() {
   ConfidenceStopper s;
   s.configure(kBlockWidths, kBlockCosts, kPlain);
@@ -288,6 +319,7 @@ int main() {
   observe_takes_the_real_time();
   block_none_priced_with_its_block();
   none_verified_moves_lambda_only();
+  step_retry_prices_only_one_launch();
   block_stops_at_none_when_unsure();
   adaptive_bucket_ewma_eliminates_cost_cliff();
   platt_calibrator_converges_and_falls_back();

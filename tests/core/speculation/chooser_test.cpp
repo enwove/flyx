@@ -214,7 +214,7 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
     bool first = true;
     for (int made = 0; made < w.tokens;) {
       const int n = made, context = int(tokens.size());
-      const RoundChoice r = c.next(tokens, 0);
+      RoundChoice r = c.next(tokens, 0);
       const bool tree = pl.trunks[r.index] > 0;
       int accepted = 0, actual = -1, trunk = -1, trunk_accepted = 0;
       double ms = 0;
@@ -273,7 +273,7 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
           dprob[d] = q[0];
         }
         if (r.adaptive) {
-          const flyx_stop_policy* sp = c.stop_policy_at(r.drafter, context);
+          const flyx_stop_policy* sp = c.stop_policy_at(r, context);
           width = actual = sp->widths[ops::stop_decide_block_ref(dprob, dmargin, *sp)];
           ms = (width == 0 ? kPlainMs + kDraftMs : chain_ms(width)) + kAdaptiveMs;
         } else {
@@ -316,6 +316,73 @@ Result run(const Workload& w, Policy policy, uint64_t seed) {
 }
 
 }  // namespace decode_sim
+
+// The first few readings at a long context can make a wider checkpoint look too expensive even at perfect
+// confidence. Only the width the step drafter actually verifies teaches the clock, just as in Generation::round.
+void test_step_prices() {
+  const std::vector<int> widths = {0, 1, 3}, drafters = {-1, 0, 0}, narrower = {-1, 0, 1}, lookup;
+  const std::vector<double> load = {10., 12., 16.};
+  const std::vector<std::vector<int>> checkpoints = {{1, 3}};
+  constexpr int prompt = 260000, rounds = 200;
+  enum class Trial { faster, next_reply, expensive, weak, untimed };
+  for (Trial trial : {Trial::faster, Trial::next_reply, Trial::expensive, Trial::weak, Trial::untimed}) {
+    RoundCosts clock;
+    clock.reset(load, 64, &narrower);
+    // A previous cold reply timed both plans here. A fresh chooser sees those readings through the shared clock.
+    clock.observe(1, prompt, 16.);
+    clock.observe(2, prompt, 32.);
+    RoundChooser c;
+    c.configure(&widths, &drafters, &load, &lookup, nullptr, nullptr, &checkpoints, nullptr, &clock);
+    c.begin(false, false, true);
+    std::vector<int32_t> tokens(prompt, 7);
+    int wide = 0, tail = 0, made = 0;
+    double elapsed = 0;
+    const bool faster = trial == Trial::faster || trial == Trial::next_reply;
+    for (int i = -24; i < rounds; ++i) {
+      if (i == 0 && trial == Trial::next_reply) {
+        c.begin(false, false, true);
+        tokens.resize(prompt);
+      }
+      const int context = int(tokens.size());
+      RoundChoice r = c.next(tokens, 0);
+      const bool weak = i >= 0 && trial == Trial::weak;
+      const float p = weak ? 0.01f : 0.99f;
+      const float prob[] = {p, p, p}, margin[3] = {};
+      size_t ran = r.index;
+      if (r.adaptive) {
+        const auto& policy = *c.stop_policy_at(r, context);
+        const double probs[] = {p, p, p}, margins[3] = {};
+        double survival = 0;
+        const int more = ops::stop_decide_step_ref(probs, margins, policy, 0, 1, false, &survival);
+        ran = size_t(1 + more);  // the fixed plan corresponding to this checkpoint
+      }
+      const int width = widths[ran], accepted = weak ? 0 : width;
+      const double ms = width == 0 ? load[0] : width == 1 ? (i < 0 ? 16. : 8.) : (i >= 0 && faster ? 10.5 : 32.);
+      const bool timed = context != prompt && (i < 0 || trial != Trial::untimed);
+      if (timed) clock.observe(ran, context, ms);
+      tokens.insert(tokens.end(), size_t(accepted + 1), 7);
+      c.result(r, true, accepted, tokens, 0, true, 0, r.adaptive ? width : -1, prob, margin, timed ? ms : 0., timed);
+      if (i < 0) continue;
+      wide += width == 3;
+      tail += i >= rounds * 3 / 4 && r.adaptive && width == 3;
+      made += accepted + 1;
+      elapsed += ms;
+    }
+    if (faster) {
+      check(tail > rounds / 8, std::string("step pricing: recover the faster checkpoint ") +
+                                   (trial == Trial::next_reply ? "in a new reply" : "within the reply") +
+                                   " (" + std::to_string(tail) + " of the last 50 rounds)");
+    } else if (trial == Trial::expensive) {
+      // The narrow checkpoint makes two tokens in 8 ms. Charge only the excess over the same number of tokens.
+      check(elapsed <= 1.10 * made * 4., "step pricing: costly probes add at most 10% (" +
+                                             std::to_string(elapsed) + " ms for " + std::to_string(made) + " tokens)");
+    } else {
+      check(wide <= 1, std::string("step pricing: no repeated wide probes ") +
+                           (trial == Trial::weak ? "on weak drafts" : "without timings") +
+                           " (" + std::to_string(wide) + " wide rounds)");
+    }
+  }
+}
 
 // A repeated suffix alone says nothing about the reply. Once enough of the reply actually continues it,
 // measure a neighbouring width even when the load price slightly favours the shorter one.
@@ -383,6 +450,7 @@ void test_lookup_prices() {
 }  // namespace
 
 int main() {
+  test_step_prices();
   test_lookup_prices();
   const std::vector<int32_t> passage = range(100, 20), filler = range(200, 10);
 
@@ -2328,7 +2396,9 @@ int main() {
       engine.observe(0, 64, 8.0);
       engine.observe(2, 64, 20.0);
     }
-    const flyx_stop_policy* live = rc.stop_policy_at(0, 64);
+    RoundChoice launch;
+    launch.drafter = 0;
+    const flyx_stop_policy* live = rc.stop_policy_at(launch, 64);
     check(live && std::fabs(live->costs[1] - float(engine.cost(2, 64))) < 1e-3f &&
               std::fabs(live->costs[2] - float(engine.cost(3, 64))) < 1e-3f,
           "stop_policy_at: the checkpoints at the engine's learned costs (" + std::to_string(live->costs[1]) + " ms " +
@@ -2392,7 +2462,9 @@ int main() {
               sp->costs[0] > 7.24f && sp->costs[0] < sp->costs[1],
           "checkpoint 0 priced with the drafted block, above plain decoding and below one draft (" +
               std::to_string(sp ? sp->costs[0] : 0.f) + ")");
-    const flyx_stop_policy* at = rc.stop_policy_at(0, 32768);
+    RoundChoice launch;
+    launch.drafter = 0;
+    const flyx_stop_policy* at = rc.stop_policy_at(launch, 32768);
     check(at && std::fabs(at->costs[0] - want) < 1e-3, "stop_policy_at: checkpoint 0 priced the same way");
 
     std::vector<int32_t> text = range(1, 32768);
