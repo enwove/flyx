@@ -20,6 +20,7 @@
 #include <string>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include "backends/common/snapshot_format.h"
@@ -2257,6 +2258,40 @@ bool capture_whole_round(flyx_plan* p, flyx_seq* s, const RoundPass& r, bool use
   return true;
 }
 
+// A new layout still needs a fresh capture, including every conditional body. Once the old
+// launch has drained, CUDA may be able to install the capture in the same executable.
+struct RetiredRound {
+  cudaGraphExec_t exec = nullptr;
+  size_t bytes = 0;
+  RetiredRound() = default;
+  RetiredRound(const RetiredRound&) = delete;
+  RetiredRound& operator=(const RetiredRound&) = delete;
+  ~RetiredRound() {
+    if (exec) cudaGraphExecDestroy(exec);
+  }
+
+  void discard() {
+    if (exec) CK(cudaGraphExecDestroy(std::exchange(exec, nullptr)));
+  }
+
+  bool install(Captured& c, size_t cost, cudaGraphExec_t* out, const flyx_bmodel* m) {
+    if (exec && bytes == cost) {
+      cudaGraphExecUpdateResultInfo info{};
+      const cudaError_t rc = cudaGraphExecUpdate(exec, c.graph, &info);
+      if (rc == cudaSuccess) {
+        if (m->verbose) std::fprintf(stderr, "flyx-cuda: updated round graph in place\n");
+        *out = std::exchange(exec, nullptr);
+        return true;
+      }
+      // Equal charges do not guarantee matching topology or updatable parameters.
+      if (rc != cudaErrorGraphExecUpdateFailure) CK(rc);
+      cudaGetLastError();
+    }
+    discard();
+    return instantiate(c, out, m);
+  }
+};
+
 auto store_round_graph(flyx_seq* s, const std::pair<const flyx_plan*, int>& key, flyx_seq::RoundGraph rg,
                        int prefix, const GraphSize& size, uint64_t ggen, uint64_t direct_expert_epoch,
                        const char* what, int rows) {
@@ -2266,7 +2301,18 @@ auto store_round_graph(flyx_seq* s, const std::pair<const flyx_plan*, int>& key,
   rg.expert_base_epoch = direct_expert_epoch;
   rg.restart_gen = s->restart_gen;
   rg.layout_gen = s->m->layout_gen.load(std::memory_order_relaxed);
-  auto it = s->graph.emplace(key, std::move(rg)).first;
+  // Allocate the map node before handing over the executable (updated or new).
+  auto it = s->graph.end();
+  try {
+    const auto [pos, inserted] = s->graph.try_emplace(key);
+    if (!inserted) throw std::logic_error("duplicate round graph");
+    it = pos;
+  } catch (...) {
+    rg.destroy();
+    throw;
+  }
+  static_assert(std::is_nothrow_move_assignable_v<flyx_seq::RoundGraph>);
+  it->second = std::move(rg);
   s->graph_held += size.bytes;
   note_graph(s, size);
   say_graph(s->m, what, rows, key.second, size);
@@ -2460,11 +2506,12 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
                             (segmented && !s->page_layers.empty()) || !s->m->rounds_capture(FLYX_ROUND_GRAPHS_OWN);
     const uint64_t ggen = s->m->paged ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
+    RetiredRound retired;
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
     // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  A restart
     // since its capture, with a publish since (graph_restarted), captures it again too, as a relayout of paged weights
-    // or K/V does.  The old graph goes once its launches are done: destroyed in flight, what it holds would stay the
-    // driver's beside the new one's until they end.
+    // or K/V does. Drain the old launches before updating or replacing the executable. Destroyed
+    // in flight, its allocation would stay with the driver beside the new one until they end.
     if (it != s->graph.end() &&
         (prefix < it->second.copy_prefix || prefix - it->second.copy_prefix >= kCopyPrefixSpan ||
          it->second.gather_gen != ggen || graph_restarted(s, it->second.restart_gen, it->second.layout_gen) ||
@@ -2476,6 +2523,10 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       s->graph_held -= old.bytes;
       s->graph.erase(it);
       it = s->graph.end();
+      if (!segmented && s->failed_restart_gen <= old.restart_gen) {
+        retired.exec = std::exchange(old.exec, nullptr);
+        retired.bytes = old.bytes;
+      }
       CK(old.destroy_checked());
     }
     auto record = [&] {
@@ -2513,7 +2564,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
           } else {
             flyx_seq::RoundGraph rg{};
             if (segmented ? instantiate_segmented_round(captured_segs, &rg.segs, s->m)
-                          : instantiate(c, &rg.exec, s->m)) {
+                          : retired.install(c, size.bytes, &rg.exec, s->m)) {
               it = store_round_graph(s, key, std::move(rg), prefix, size, ggen, direct_expert_epoch,
                                      segmented ? "segmented round" : (use_cond ? "adaptive round" : "round"), ps.rows);
             } else {
@@ -2533,6 +2584,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         if (s->m->verbose) std::fprintf(stderr, "flyx-cuda: graph capture failed, running rounds eagerly\n");
       }
     }
+    retired.discard();  // No capture, failed capture, or no room: release before running eagerly.
     {
       paged::ExpertCacheTurn turn(s->m, s->st);
       if (it != s->graph.end()) {

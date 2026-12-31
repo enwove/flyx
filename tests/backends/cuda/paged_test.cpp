@@ -7759,6 +7759,13 @@ void test_paged_separate_gate_up(bool swap_groups) {
     const auto table_logits = run1(s_gpu.get(), 0, 0);  // at position 1, the same graph
     const auto bank_logits = bank_round();
     EXPECT(s_gpu->graph_stats.captured == 1 && s_cpu->graph_stats.captured == 1);
+    // A recapture can update the old executable or replace it. Either way the session
+    // must own and charge exactly the current graph, even after repeated restarts.
+    auto one_graph = [](const flyx_seq& seq) {
+      return seq.graph.size() == 1 && seq.graph.begin()->second.exec &&
+             seq.graph_held == seq.graph.begin()->second.bytes;
+    };
+    EXPECT(one_graph(*s_gpu) && one_graph(*s_cpu));
     const auto* previous = moe.paged_groups.front().gate_up.q;
     place(2);
     EXPECT(previous != moe.paged_groups.front().gate_up.q);
@@ -7769,6 +7776,7 @@ void test_paged_separate_gate_up(bool swap_groups) {
     EXPECT(run1(s_gpu.get(), 0, 0) == table_logits);
     EXPECT(bank_round() == bank_logits);
     EXPECT(s_gpu->graph_stats.captured == 1 && s_cpu->graph_stats.captured == 2);
+    EXPECT(one_graph(*s_cpu));
     // A restart with a publish since the capture captures every graph again, though no epoch moved (graph_restarted,
     // #431), the one captured at position 0 included: a rewind to 0, the swap's publish since.
     EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
@@ -7808,6 +7816,30 @@ void test_paged_separate_gate_up(bool swap_groups) {
     EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
     EXPECT(run1(s_gpu.get(), 0, 0) == table_first);
     EXPECT(s_gpu->graph_stats.captured == 4);
+    EXPECT(one_graph(*s_gpu));
+    // A stale graph cannot run or keep its charge while capturing is on hold.
+    place(2);
+    EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
+    s_gpu->graph_retry = s_gpu->seq_no + 1;
+    EXPECT(run1(s_gpu.get(), 0, 0) == table_first);
+    EXPECT(s_gpu->graph.empty() && s_gpu->graph_held == 0 && s_gpu->graph_stats.captured == 4);
+    EXPECT(run1(s_gpu.get(), 0, 0) == table_logits);
+    EXPECT(one_graph(*s_gpu) && s_gpu->graph_stats.captured == 5);
+    // Keep the charge but force a topology mismatch. CUDA must reject the update,
+    // and the replacement must run the real round, not this empty graph.
+    CK(cudaStreamSynchronize(s_gpu->st));
+    auto& old = s_gpu->graph.begin()->second;
+    CK(old.destroy_checked());
+    cudaGraph_t empty = nullptr;
+    cudaGraphNode_t node = nullptr;
+    CK(cudaGraphCreate(&empty, 0));
+    CK(cudaGraphAddEmptyNode(&node, empty, nullptr, 0));
+    CK(cudaGraphInstantiateWithFlags(&old.exec, empty, 0));
+    CK(cudaGraphDestroy(empty));
+    place(2);
+    EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
+    EXPECT(run1(s_gpu.get(), 0, 0) == table_first);
+    EXPECT(one_graph(*s_gpu) && s_gpu->graph_stats.captured == 6);
     return;
   }
 
