@@ -1618,6 +1618,26 @@ int main(int argc, char** argv) {
     check(!grown && s_entered.size() == 2 && s_entered[0] == first && s_entered[1] < first,
           "sessions grown at the decode publish past their room: the layout solved again at their bills, holding "
           "less (" + std::to_string(s_entered.size()) + " publishes), and the load refused: " + err);
+
+    // Windows counts a mapping a while after it returns, the process's own use at once: the free memory read right after
+    // the publish still holds the layout's bytes.  The load reads it once they are counted: sessions grown to all that
+    // is free without the layout (less the reserve and the 16 MiB kept for the load's end) get it solved again.
+    static int s_uncounted = 0;  // readings after the publish that do not count its mapping yet
+    probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      *out = {};
+      out->total = 4096 * kMiB;
+      out->paged_device = s_held;
+      out->process = 64 * kMiB + s_held;
+      const uint64_t counted = !s_entered.empty() && s_uncounted > 0 ? (--s_uncounted, 0) : s_held;
+      out->free = s_room > counted ? s_room - counted : 0;
+      out->granularity = 4096;
+      return 0;
+    };
+    s_uncounted = 5;
+    const bool late = load_with(kept + kRoom - (256 + 16) * kMiB);
+    check(!late && s_entered.size() == 2 && s_uncounted == 0,
+          "a mapping counted late is waited for (" + std::to_string(s_entered.size()) + " publishes, " +
+              std::to_string(s_uncounted) + " readings left): " + err);
     probe = saved;
   }
 

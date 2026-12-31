@@ -3306,6 +3306,20 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
   return true;
 }
 
+// Windows counts what a process maps some milliseconds after the call returns, and the process's own use at once: until
+// then the device reads freer than it is, and other programs seem to hold that much less than `before` the mapping (774
+// MiB on an RTX 5070 Ti: 300 to 500 of them not counted yet, for 12 to 31 ms).  Past kMost they hold less indeed.
+void Engine::wait_for_mapped(const plan::GpuHeld& before) const {
+  constexpr double kMost = 100.0;  // ms
+  const double until = os::now_ms() + kMost;
+  while (before.runtime_known && os::now_ms() < until) {
+    flyx_memory_info mi{};
+    if (api_->memory(bm_, &mi) != 0) return;
+    if (const plan::GpuHeld now = plan::held_of(mi); !now.runtime_known || now.others >= before.others) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
 // Solve the decode layout for the weights as they lie, price its rounds and enter it (a hand plan: its prefill pass).
 // Stage 1 lands directly in the steady decode layout whose weights were already placed in monotonic shared-pool slots
 // (dual-copy prefix [0..D_dual) + single-copy suffix): zero default-prefill relocation churn.  The first real request
@@ -3374,7 +3388,10 @@ bool Engine::enter_load_layout(const PlacedWeights& load, bool compact, std::str
     if (compact) plan_allocator_.set_decode_pool_fragment_bytes(0);
     exec::AllocateRequest request = load_allocate_request(decode, work, load.binding());
     request.expert_cache = expert_cache_;  // (the publish learns which layers' caches it made live)
+    flyx_memory_info before{};
+    const bool read = api_->memory && api_->memory(bm_, &before) == 0;
     entered = plan_allocator_.prepare(request);
+    if (read && entered.ok) wait_for_mapped(plan::held_of(before));
   }
   if (!entered.ok) return *err = "initial unified decode layout failed: " + entered.error, false;
   active_resource_phase_ = 1;

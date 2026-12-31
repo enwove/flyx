@@ -672,6 +672,7 @@ class Engine {
   // load commits to into the memory the weights left.
   bool settle_load(const PlacedWeights& placed, LoadRoom* room, std::string* err);
   bool enter_load_layout(const PlacedWeights& load, bool compact, std::string* err);
+  void wait_for_mapped(const plan::GpuHeld& before) const;
   plan::UnifiedPlan solve_load_decode(const PlacedWeights& load, bool weights_on_disk, plan::WorkBatch* work);
   // Where the layout with the drafters' draft parts held gives up for them weights the layout with them in host memory
   // keeps on the device (the device cannot hold the model and its drafters; `decode` is solved for `request` at
