@@ -171,6 +171,22 @@ struct PassGate {
   }
 };
 
+// Hold the original in its first round. By the time a reader sees its first text the reply may have ended.
+auto send_overlapping(Scheduler& sched, Request first, const Request& next) {
+  PassGate gate;
+  first.gen.on_round_detail = [&gate, hold = true](const auto&) mutable {
+    if (std::exchange(hold, false)) gate.pass();
+  };
+  auto a = send(sched, first);
+  const bool decoding = gate.wait(1);
+  auto b = send(sched, next);
+  check(decoding && !a->job->finished(), "the original request is decoding when the next arrives");
+  gate.allow(1);
+  a->wait();
+  b->wait();
+  return std::pair{std::move(a), std::move(b)};
+}
+
 void check_queue(const char* model, const EngineOptions& eo, SchedulerOptions so) {
   // A slow start must not time out the request meant to hold the only slot.
   static std::atomic<double> now{1000.0};
@@ -251,13 +267,8 @@ void check_raw_clients(Scheduler& sched, int long_reply) {
   // The first running when the second arrives.
   {
     const Request cat = raw(sched, "cat", "cat", long_reply), catalog = raw(sched, "catalog", "catalog", 6);
-    auto first = send(sched, cat);
-    first->wait_started();
-    auto second = send(sched, catalog);
-    const bool running = !first->job->finished();
-    first->wait();
-    second->wait();
-    check(running && own_end(*first, cat) && own_end(*second, catalog),
+    auto [first, second] = send_overlapping(sched, cat, catalog);
+    check(own_end(*first, cat) && own_end(*second, catalog),
           "a raw prompt extending another client's running one leaves it running: both reach their own limits (" +
               first->error + second->error + ")");
   }
@@ -290,11 +301,7 @@ void check_raw_clients(Scheduler& sched, int long_reply) {
     mine.conversation_id = "client 1";
     Request theirs = raw(sched, "theirs", "Tell the story.", 6);
     theirs.conversation_id = "client 2";
-    auto first = send(sched, mine);
-    first->wait_started();
-    auto second = send(sched, theirs);
-    first->wait();
-    second->wait();
+    auto [first, second] = send_overlapping(sched, mine, theirs);
     check(own_end(*first, mine) && own_end(*second, theirs),
           "the same raw prompt under two conversation ids: both reach their own limits");
   }
@@ -304,11 +311,7 @@ void check_raw_clients(Scheduler& sched, int long_reply) {
     told.conversation_id = "client 1";
     Request retold = raw(sched, "retold", next, 6);
     retold.conversation_id = told.conversation_id;
-    auto first = send(sched, told);
-    first->wait_started();
-    auto second = send(sched, retold);
-    first->wait();
-    second->wait();
+    auto [first, second] = send_overlapping(sched, told, retold);
     check(superseded(*first) && own_end(*second, retold),
           std::string("a raw prompt with the running one's conversation id replaces it (") + next + ")");
   }
@@ -2830,13 +2833,9 @@ int main(int argc, char** argv) {
     const std::string story = "Once upon a time " + words("there was", 8);
     Request told = raw(sched, "story", story, kLong);
     told.conversation_id = "storyteller";
-    auto first = send(sched, told);
-    first->wait_started();
     Request retold = raw(sched, "story again", story, 8);
     retold.conversation_id = told.conversation_id;
-    auto again = send(sched, retold);
-    first->wait();
-    again->wait();
+    auto [first, again] = send_overlapping(sched, told, retold);
     check(first->done && first->finish == FLYX_FINISH_CANCEL && first->superseded && !again->superseded,
           "the same conversation again cancels the running request " + first->error);
     check(again->done && again->finish == FLYX_FINISH_LENGTH && !again->text.empty(),
@@ -2844,12 +2843,9 @@ int main(int argc, char** argv) {
   }
   {
     Request rq = raw(sched, "foreground", "The story of a fox " + words("on the hill", 8), kLong);
-    auto foreground = send(sched, rq);
-    foreground->wait_started();
-    rq.gen.prefill_only = true;
-    auto prewarm = send(sched, rq);
-    foreground->wait();
-    prewarm->wait();
+    Request warm = rq;
+    warm.gen.prefill_only = true;
+    auto [foreground, prewarm] = send_overlapping(sched, rq, warm);
     check(foreground->done && foreground->finish == FLYX_FINISH_LENGTH && !foreground->text.empty() &&
               prewarm->done && prewarm->finish == FLYX_FINISH_LENGTH && prewarm->text.empty(),
           "prewarming an active prompt lets the foreground reply finish");
@@ -2865,12 +2861,10 @@ int main(int argc, char** argv) {
       Request next = old;
       next.messages = std::move(messages);
       next.gen.max_new_tokens = 8;
-      auto first = send(sched, old);
-      first->wait_started();
-      auto second = send(sched, next);
-      first->wait();
-      second->wait();
-      check(first->done && first->finish == expected && second->done && second->finish == FLYX_FINISH_LENGTH, label);
+      auto [first, second] = send_overlapping(sched, old, next);
+      check(first->done && first->finish == expected && first->superseded == (expected == FLYX_FINISH_CANCEL) &&
+                second->done && second->finish == FLYX_FINISH_LENGTH && !second->superseded,
+            label);
     };
     check_next({{"user", "Beta", std::nullopt, {}, ""}}, FLYX_FINISH_LENGTH, "a different short chat leaves the first running");
     check_next({{.role = "user", .content = "Alpha", .name = "Bob"}}, FLYX_FINISH_LENGTH,
