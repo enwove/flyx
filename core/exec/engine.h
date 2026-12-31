@@ -819,6 +819,8 @@ class Engine {
   // SpecController::layout_tokens; a tree is rated as none), as are the tokens no round gave.  `p` priced for
   // `sessions` decoding together: the tokens of all of them.
   double layout_rate(const LayoutRoundPrices& p, const plan::DecodedMix& mix, int sessions = 1) const;
+  // The same of a layout solved for a quote (plan::SetupQuote), by the acceptance a session starts from; 0: not solved.
+  double quoted_rate(const plan::UnifiedPlan& layout, int context) const;
   void refresh_expert_cache_layers();
   void rebuild_dense_cpu_fits();
   // prices_ for the lowered plans at a context of `context` tokens, none priced yet, and what the calibration's scratch

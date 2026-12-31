@@ -784,6 +784,11 @@ double Engine::layout_rate(const LayoutRoundPrices& p, const plan::DecodedMix& m
   return plan::mixed_rate(mix, double(sessions) * chain, p.ms, p.lookup_ms, sessions);
 }
 
+double Engine::quoted_rate(const plan::UnifiedPlan& layout, int context) const {
+  if (!layout.ok || !layout.manifest) return 0.0;
+  return layout_rate(price_layout_rounds(layout, *layout.manifest, context, layout.expert_cache_layers), {}, 1);
+}
+
 void Engine::price_draft_layout(DraftLayout& d, const plan::UnifiedPlan& plan,
                                 const interfaces::ResourceManifest& manifest, int context,
                                 const std::vector<int>& cache_layers, const LayoutRoundPrices* one) const {
@@ -2258,6 +2263,7 @@ plan::ContextFit Engine::context_fits_before_weights() {
   const int ctx = opt_.max_ctx, on_gpu = std::min(ctx, full_session_.layout.device_positions);
   load_quote_.end_ms = end.exec_ms;
   load_quote_.end_off_gpu = plan::bytes_off_gpu(end);
+  load_quote_.end_rate = quoted_rate(end, ctx);
   load_quote_.all_on_gpu = plan::holds_weights_and_kv(end) && on_gpu >= ctx;
   if (opt_.verbose) {
     const auto mib = [](uint64_t bytes) { return double(bytes) / 1048576.0; };
@@ -3201,6 +3207,7 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
     if (pre_decode_plan.ok && pre_decode_plan.manifest) {
       load_quote_.start_ms = pre_decode_plan.exec_ms;
       load_quote_.start_off_gpu = plan::bytes_off_gpu(pre_decode_plan);
+      load_quote_.start_rate = quoted_rate(pre_decode_plan, /*context=*/64);
     }
   }
   // Nothing was read yet: a setup --auto passes over ends here, and Engine::load opens the next one.
