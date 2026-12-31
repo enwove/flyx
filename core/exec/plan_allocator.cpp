@@ -337,34 +337,13 @@ std::vector<flyx_expert_cache_layer> expert_cache_layers(const flyx_backend_api&
   return layers;
 }
 
+// The key compares every field; the hash mixes the ones that differ between the plans of one cache.
 size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noexcept {
   uint64_t h = 0x84222325cbf29ce4ull;
-  h = mix(h, uint64_t(reinterpret_cast<uintptr_t>(k.bm)));
-  h = mix(h, k.layout_hash);
-  h = mix(h, k.source_sig);
-  h = mix(h, uint64_t(k.phase) | (uint64_t(k.order) << 8) | (uint64_t(k.speculation) << 16) |
-                 (uint64_t(k.kv_draft) << 17) | (uint64_t(k.kv_indexed) << 18) |
-                 (uint64_t(k.kv_format == kv_storage::KvFormat::fp8) << 19) |
-                 (uint64_t(k.include_lent) << 20) | (uint64_t(k.has_vmm) << 21) |
-                 (uint64_t(k.promote_to_decode) << 22));
-  h = mix(h, uint64_t(k.kv_format));
-  h = mix(h, uint64_t(uint32_t(k.rows)) | (uint64_t(uint32_t(k.pass_rows)) << 32));
-  h = mix(h, uint64_t(uint32_t(k.sub_rows)) | (uint64_t(uint32_t(k.round_rows)) << 32));
-  h = mix(h, uint64_t(k.context));
-  h = mix(h, uint64_t(k.pos_begin));
-  h = mix(h, uint64_t(k.prompt_begin));
-  h = mix(h, k.session_id);
-  h = mix(h, k.kv_geometry.hash);
-  h = mix(h, uint64_t(uint32_t(k.expert_group)) | (uint64_t(k.active_classes_mask) << 32));
-  h = mix(h, k.granule_bytes);
-  h = mix(h, k.vmm_map_bits);
-  h = mix(h, k.vmm_unmap_bits);
-  h = mix(h, k.vmm_access_bits);
-  h = mix(h, k.carried_prefill_bytes);
-  h = mix(h, k.prefill_arena_floor);
-  h = mix(h, k.stage_ring_floor_bytes);
-  h = mix(h, k.inputs_version);
-  h = mix(h, k.decode_pool_hash);
+  for (uint64_t v : {k.layout_hash, k.source_sig, uint64_t(k.phase), uint64_t(k.rows), uint64_t(k.round_rows),
+                     uint64_t(k.context), uint64_t(k.pos_begin), uint64_t(k.prompt_begin), k.session_id,
+                     k.inputs_version, k.decode_pool_hash})
+    h = mix(h, v);
   return size_t(h);
 }
 
