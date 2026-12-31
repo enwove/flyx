@@ -474,11 +474,94 @@ void test_lookup_prices() {
   check(retried && !retry.next(seq, 0).lookup, "lookup pricing: a stale width gets one try without a clock");
 }
 
+// A model drafter confirms eight tokens against the shadow. The best lookup (15) loses at its old
+// price, but a full copy could pay. Wait for any round ahead, then measure it just once.
+void test_shadow_copy() {
+  const std::vector<int> widths = {0, 3}, drafters = {-1, 0}, lookup = {3, 7, 15}, narrower = {-1, 0, 1};
+  const std::vector<double> costs = {8., 10.};
+  const auto source = range(1000, 512);
+  enum class Trial { queued, warm, layout, untimed, dear, risky, shared, fixed, cut, miss };
+  for (Trial trial : {Trial::queued, Trial::warm, Trial::layout, Trial::untimed, Trial::dear, Trial::risky,
+                      Trial::shared, Trial::fixed, Trial::cut, Trial::miss}) {
+    const bool warm = trial == Trial::warm || trial == Trial::layout;
+    const std::vector<double> prices = {30., 42., trial == Trial::dear ? 56. : 46.};
+    RoundCosts clock;
+    clock.reset(prices, 0, &narrower);
+    clock.observe(2, int(source.size()), prices[2]);
+    SharedTokens seen;
+    seen.resize(widths.size());
+    seen.lookup_add(0, 0, 1., 16, 16 * (trial == Trial::risky ? 0.7 : 0.4));  // no cold-start probe
+    RoundChooser c;
+    c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, &seen, nullptr,
+                trial == Trial::fixed ? nullptr : &clock);
+    c.begin(true);
+    c.batched(trial == Trial::shared);
+    auto seq = source;
+    append(&seq, source, 0, 8);
+    for (int i = 0; i < 2; ++i) {
+      const RoundChoice r = c.next(seq, 0);
+      check(!r.lookup && r.width == 3, "shadow: a prompt match and a partial continuation do not buy a probe");
+      const bool queued = i == 1 && trial == Trial::queued;
+      const RoundChoice ahead = queued ? c.next(seq, 1) : RoundChoice{};
+      append(&seq, source, seq.size() - source.size(), 4);
+      if (i == 1 && trial == Trial::miss) seq.back() = 0;
+      c.result(r, true, 3, seq, queued ? 1 : 0, true);
+      if (queued) {
+        check(c.in_flight_limit() == 1, "shadow: drain the round ahead before launching the measurement");
+        append(&seq, source, seq.size() - source.size(), size_t(ahead.width + 1));
+        c.result(ahead, true, ahead.width, seq, 0, true);
+      }
+    }
+    if (trial == Trial::cut) c.cut(seq.size());
+    const RoundChoice r = c.next(seq, 0);
+    if (trial != Trial::queued && !warm && trial != Trial::untimed) {
+      check(!r.lookup, "shadow: require an unbroken match, solo timing, an affordable full price and limited loss");
+      continue;
+    }
+    check(r.lookup && r.width == 15, "shadow: measure the best losing lookup on the verified continuation");
+    const bool timed = trial != Trial::untimed;
+    const double ms = trial == Trial::layout ? 1. : warm ? prices[2] / 2 : timed ? prices[2] : 0.;
+    if (timed) clock.observe(r.index, int(seq.size()), ms);
+    append(&seq, source, seq.size() - source.size(), 16);
+    c.result(r, true, 15, seq, 0, true, 0, -1, nullptr, nullptr, ms, timed);
+    if (warm) {
+      std::vector<RoundCandidate> choices;
+      c.candidates(seq, 0, &choices);
+      const auto priced_at = [&](double cost) {
+        return std::any_of(choices.begin(), choices.end(), [&](const RoundCandidate& x) {
+          return x.choice.lookup && x.choice.index == r.index && x.solo_ms == cost;
+        });
+      };
+      const double engine = clock.cost(r.index, int(seq.size()));
+      const double local = trial == Trial::layout ? engine / RoundCosts::kClip : ms;
+      check(priced_at(local) && local < engine, "shadow: use the bounded cost of the last full lookup");
+      if (trial == Trial::layout) {
+        clock.layout_changed();
+        c.layout_changed();
+        choices.clear();
+        c.candidates(seq, 0, &choices);
+        check(!priced_at(local), "shadow: a layout change clears the previous copy's price");
+        continue;
+      }
+      const RoundChoice next = c.next(seq, 0);
+      check(next.lookup && next.width == 15, "shadow: repeat the full copy at its measured price");
+      append(&seq, source, seq.size() - source.size(), 16);
+      c.result(next, true, 15, seq, 0, true);
+      choices.clear();
+      c.candidates(seq, 0, &choices);
+      check(priced_at(clock.cost(r.index, int(seq.size()))), "shadow: an untimed round restores the engine price");
+    } else {
+      check(!c.next(seq, 0).lookup, "shadow: a losing or untimed early measurement gets no second probe");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   test_step_prices();
   test_lookup_prices();
+  test_shadow_copy();
   const std::vector<int32_t> passage = range(100, 20), filler = range(200, 10);
 
   // The lookup drafter's cursor: a reply copying its source keeps drafting from there; past an edit, kLocalN tokens

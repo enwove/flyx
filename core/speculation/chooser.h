@@ -165,8 +165,8 @@ class RoundChooser {
   // The same, its checkpoints' costs and plain decoding's first taken at a context of `context` tokens (the engine's
   // learned costs, RoundCosts, where it has them): the policy an adaptive round launched there runs by.
   const flyx_stop_policy* stop_policy_at(RoundChoice& round, int context);
-  // Forget per-bucket adaptive timing observations on every stopper (called after a mid-decode layout rebalance).
-  void clear_stopper_costs();
+  // Forget this session's lookup and adaptive timings after a mid-decode layout rebalance.
+  void layout_changed();
   // Rounds that may be in flight together: FLYX_MAX_IN_FLIGHT (two), so
   // the device runs round k + 1 while the host handles round k; one while the
   // next round's drafts are to be looked up from where the round ahead ends.
@@ -351,6 +351,8 @@ class RoundChooser {
   int shadow_copied_ = 0;
   int confirmed_copy_ = 0;  // consecutive drafts verified in this reply, including by the shadow
   int checked_width_ = 0;   // widest lookup tried on a verified copy in this reply, even if untimed
+  size_t copy_index_ = 0;
+  double copy_ms_ = 0;  // last fully accepted lookup, for the next choice on this copy only
   bool wide_ready() const { return wide_ok_ && full_runs_ >= wide_need_; }
   double lookup_cost(size_t k) const;
   // The tokens a lookup round of width k of the current proposal is expected to give, each draft accepted with the
@@ -364,9 +366,9 @@ class RoundChooser {
   int lookup_pick(int max_lookup) const;
   // One width to time on a confirmed copy, or -1 to keep the best round at current prices.
   int lookup_price_probe(int look, int max_lookup, double rate, double drafted) const;
-  // The lookup width to launch at `context` where the proposal fills widths up to max_lookup: lookup_pick's where it
+  // The lookup width to launch at context_ where the proposal fills widths up to max_lookup: lookup_pick's where it
   // pays, else the widest narrow one where the reply's probe is due (*probe), else none (-1).
-  int lookup_due(int max_lookup, int context, bool* probe) const;
+  int lookup_due(int max_lookup, bool* probe) const;
   // The probe: the engine had put no lookup draft to the test when the reply began, nor has the reply since.
   bool probe_due_ = false;
   // A drafter round that kept almost all of the chain its drafter was trained to draft (run_width: at least that many
@@ -457,7 +459,7 @@ class RoundChooser {
   std::vector<int32_t> proposal_;
   std::vector<size_t> cycle_;    // cycle()
   size_t cycled_ = 0;
-  int context_ = 0;              // the context the last candidates() were for (commit()'s)
+  int context_ = 0;              // the context at which the next round is priced
   std::FILE* trace_ = nullptr;
 };
 
