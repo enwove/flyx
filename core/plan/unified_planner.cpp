@@ -2098,7 +2098,12 @@ size_t timing_reference(const std::vector<TimedPrices>& off) {
       shared[j] += common;
     }
   }
-  return size_t(std::max_element(shared.begin(), shared.end()) - shared.begin());
+  // With no shared rounds, use the first measured clock even if the first layout is cold.
+  // It sets the scale for pricing a move without giving an untimed layout observations.
+  size_t ref = 0;
+  for (size_t i = 1; i < off.size(); ++i)
+    if (!off[i].empty() && (off[ref].empty() || shared[i] > shared[ref])) ref = i;
+  return ref;
 }
 
 // The tokens a millisecond each layout decodes `mix` at. Compare like rounds with the reference, then put the

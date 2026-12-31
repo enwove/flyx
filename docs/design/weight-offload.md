@@ -388,7 +388,8 @@ the last 16384 timed in any layout. The prices miss what the planner does not mo
 the count of sessions' or the kind of round's, alike in every layout. Comparing each candidate with the current layout
 can lead to a cycle when different pairs have timed different rounds. The planner uses one reference for all candidates.
 For each pair it sums the smaller of their two priced times for each kind and session count they both timed. The layout
-with the largest sum across its pairs is the reference. Each layout's prices are multiplied by the reference's timing
+with the largest sum across its pairs is the reference. If no pair shares a round, the first layout with measurements
+sets the scale without adding samples to the others. Each layout's prices are multiplied by the reference's timing
 error factor and by its own error relative to the reference on shared rounds. The planner scales all rates together
 to match the entered layout's measured rate before pricing a move. Each kind of round has its own two factors, by the
 rounds behind them: 32 more of the kind count as if they had been as far off as the rounds of both kinds together, so

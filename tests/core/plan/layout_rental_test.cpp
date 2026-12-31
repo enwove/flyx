@@ -390,6 +390,9 @@ void like_rounds_are_compared() {
   };
   const auto at = [](double rounds, double ms) { return one_token(rounds, rounds * ms); };
   check(is(rated({}, {}, layouts), 4.0, 5.0), "nothing timed: every rate as priced");
+  check(is(rated({{alone, at(100, 8.0)}}, {}, layouts), 8.0, 10.0) &&
+            is(rated({}, {{alone, at(100, 10.0)}}, layouts), 8.0, 10.0),
+        "either layout timed alone sets the scale for both");
   check(is(rated({{alone, at(100, 6.0)}}, {{alone, at(50, 5.0)}}, layouts), 6.0, 5.0),
         "the same rounds timed in both: each at what they took");
   // Rounds beside another session's took 3 times the prices in both, a reply's first ones twice.

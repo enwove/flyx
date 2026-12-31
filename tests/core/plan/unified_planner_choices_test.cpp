@@ -2180,6 +2180,10 @@ std::vector<double> ByRule::rates(const std::vector<PreparedLayout>& layouts, co
       shared[i] += pair;
       shared[j] += pair;
     }
+  // Zero shared time still beats having no clock at all. With no notes anywhere,
+  // the first layout wins the tie and every factor is one.
+  for (size_t i = 0; i < layouts.size(); ++i)
+    if (times.notes[i].empty()) shared[i] = -1.0;
   const size_t ref = size_t(std::max_element(shared.begin(), shared.end()) - shared.begin());
   const auto estimate = [&](size_t here, size_t i) {
     Sum own[3], more[3];  // by kind, and of both
