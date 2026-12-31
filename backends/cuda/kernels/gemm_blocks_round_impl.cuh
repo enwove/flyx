@@ -1362,7 +1362,8 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
   // The tile's end: the warp's streams added up (xor 1, 2, 4) into the scratch; the last set's warp adds the sets.
   // A lane's sums go there four at a time (two where it has two), the lanes' fours side by side: one store of the
   // warp is whole lines of the scratch, and so is one load of the warp that adds the sets (a sum a store would touch
-  // every line of the warp's sums once for each of a lane's sums).
+  // every line of the warp's sums once for each of a lane's sums).  They stay in the L2 (st_keep_l2): the weights
+  // streaming through it would push them out to the GPU's memory (2 KiB of writes a tile of 16 rows).
   auto finish = [&](int tile) {
     constexpr int V = E >= 4 ? 4 : E, NV = E / V;  // the sums a store takes; a lane's stores
     using Vec = std::conditional_t<V == 4, float4, float2>;
@@ -1376,7 +1377,7 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
       p[e] = ((acc[0][e] + acc[1][e]) + (acc[2][e] + acc[3][e])) + ((acc[4][e] + acc[5][e]) + (acc[6][e] + acc[7][e]));
     Vec* slot = reinterpret_cast<Vec*>(parts) + size_t(tile) * kSplitSets * NV * 32;
 #pragma unroll
-    for (int c = 0; c < NV; ++c) slot[(q * NV + c) * 32 + lane] = pack(p + V * c);
+    for (int c = 0; c < NV; ++c) st_keep_l2(slot + (q * NV + c) * 32 + lane, pack(p + V * c));
     __threadfence();
     __syncwarp();
     int arrived = 0;
