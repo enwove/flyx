@@ -268,21 +268,9 @@ __global__ void __launch_bounds__(32 * WARPS)
       for (int ks = 0; ks < KS; ++ks) {
         const uint4 qv = qs[ks * 32 + lane];
         const uint32_t qa[4] = {qv.x, qv.y, qv.z, qv.w};
-#pragma unroll
-        for (int j = 0; j < SG; j += 2) {  // key groups j and j + 1 in one load: dims 32 ks .., 32 ks + 16 .. of each
-          const int mi = lane >> 3, r = 8 * (j + (mi >> 1)) + (lane & 7), chunk = 2 * ks + (mi & 1);
-          uint32_t b[4];
-          ldmatrix_x4(b, kt + r * HD + 16 * (chunk ^ (r & 7)));
-          mma_e4m3_sum16(c16[j], qa, b);
-          mma_e4m3_sum16(c16[j + 1], qa, b + 2);
-        }
+        e4m3_add_key_products<HD>(c16, qa, kt, ks, lane);
       }
-#pragma unroll
-      for (int j = 0; j < SG; ++j) {
-        const float2 x = __half22float2(*reinterpret_cast<const __half2*>(&c16[j][0]));
-        const float2 y = __half22float2(*reinterpret_cast<const __half2*>(&c16[j][1]));
-        s[j][0] = x.x, s[j][1] = x.y, s[j][2] = y.x, s[j][3] = y.y;
-      }
+      e4m3_products_to_f32(s, c16);
     }
     auto row_scale = [&](int v, int j, int e) { return row_scales[buf][v][j * 8 + 2 * t + e]; };
 #pragma unroll
@@ -340,17 +328,8 @@ __global__ void __launch_bounds__(32 * WARPS)
     };
     if (base + row0 >= k0 + kKeys - 1 && k0 + kKeys <= kwin && row1 < rows) softmax(std::true_type{});
     else softmax(std::false_type{});
-    // A fragments of P, one a 32 keys (key groups 4 h ..): rows g (0, 2) and g + 8 (1, 3), keys (2 t, 2 t + 1,
-    // 2 t + 8, 2 t + 9) and the same + 16.
     uint32_t pa[kKeys / 32][4];
-#pragma unroll
-    for (int h = 0; h < kKeys / 32; ++h) {
-      const float(*x)[4] = s + 4 * h;
-      pa[h][0] = pack_e4m3x4(x[0][0], x[0][1], x[1][0], x[1][1]);
-      pa[h][1] = pack_e4m3x4(x[0][2], x[0][3], x[1][2], x[1][3]);
-      pa[h][2] = pack_e4m3x4(x[2][0], x[2][1], x[3][0], x[3][1]);
-      pa[h][3] = pack_e4m3x4(x[2][2], x[2][3], x[3][2], x[3][3]);
-    }
+    e4m3_prob_fragments(pa, s);
     if (__any_sync(0xffffffffu, alpha[0] != 1.f || alpha[1] != 1.f)) {
 #pragma unroll
       for (int c = 0; c < CH; ++c)
@@ -365,31 +344,11 @@ __global__ void __launch_bounds__(32 * WARPS)
       __syncthreads();
     }
 
-    // O += P V, 16 dims at a time: ldmatrix.trans of keys 8 i .. 8 i + 7 (lanes 8 i ..) of 32 leaves word i holding
-    // (key 8 i + 2 t, dims 2 g, 2 g + 1), (key 8 i + 2 t + 1, the same dims); bytes 0, 2, 4, 6 of two words are dim
-    // 2 g's B fragment, 1, 3, 5, 7 dim 2 g + 1's.  Their outputs: dims 16 c + 4 t + (0, 2) and + (1, 3).
 #pragma unroll
-    for (int c = 0; c < CH; ++c) {
-      uint32_t ce[2] = {0u, 0u}, co[2] = {0u, 0u};
-#pragma unroll
-      for (int h = 0; h < kKeys / 32; ++h) {
-        const int key = 32 * h + lane;
-        uint32_t rv[4];
-        ldmatrix_x4_t(rv, vt + key * HD + 16 * (c ^ (key & 7)));
-        const uint32_t even[2] = {__byte_perm(rv[0], rv[1], 0x6420u), __byte_perm(rv[2], rv[3], 0x6420u)};
-        const uint32_t odd[2] = {__byte_perm(rv[0], rv[1], 0x7531u), __byte_perm(rv[2], rv[3], 0x7531u)};
-        mma_e4m3_sum16(ce, pa[h], even);
-        mma_e4m3_sum16(co, pa[h], odd);
-      }
-#pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        const float2 ev = __half22float2(*reinterpret_cast<const __half2*>(&ce[half]));
-        const float2 od = __half22float2(*reinterpret_cast<const __half2*>(&co[half]));
-        o[c][half][0] = __fmaf_rn(ev.x, undo[half], o[c][half][0]);
-        o[c][half][1] = __fmaf_rn(od.x, undo[half], o[c][half][1]);
-        o[c][half][2] = __fmaf_rn(ev.y, undo[half], o[c][half][2]);
-        o[c][half][3] = __fmaf_rn(od.y, undo[half], o[c][half][3]);
-      }
+    for (int c = 0; c < CH; ++c) {  // O += P V, 16 dims at a time
+      uint32_t even[2] = {0u, 0u}, odd[2] = {0u, 0u};
+      e4m3_value_products<HD>(even, odd, pa, vt, c, lane);
+      e4m3_add_products(o[c], even, odd, undo);
     }
   }
   if (!win.last) {
