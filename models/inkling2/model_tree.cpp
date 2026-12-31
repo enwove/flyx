@@ -2,8 +2,6 @@
 #include "models/inkling2/model_tree.h"
 
 #include <algorithm>
-#include <cstdlib>
-#include <cstring>
 #include <map>
 #include <string>
 #include <utility>
@@ -177,46 +175,6 @@ PhysicalLayerSpec layer_spec_from_nodes(const ModuleNode& attn, const ModuleNode
 }
 
 }  // namespace
-
-bool classify_layer_tensor(const char* name, int n_phys, LayerTensorInfo* out) {
-  if (!name || !out || std::strncmp(name, "blk.", 4) != 0) return false;
-  const char* after_blk = name + 4;
-  char* dot = nullptr;
-  const long p = std::strtol(after_blk, &dot, 10);
-  if (!dot || dot == after_blk || *dot != '.' || p < 0 || p >= n_phys) return false;
-  const char* suffix = dot + 1;
-  out->layer = int(p);
-  out->suffix = suffix;
-  if (std::strstr(suffix, "_exps") != nullptr) {
-    out->kind = LayerWeightKind::expert;
-    out->is_primary_expert_weight = std::strstr(suffix, "gate_up_exps.weight") != nullptr ||
-                                    std::strstr(suffix, "gate_exps.weight") != nullptr;
-  } else if (std::strncmp(suffix, "ffn_", 4) == 0 || std::strncmp(suffix, "exp_probs_", 10) == 0 ||
-             std::strncmp(suffix, "loop_ffn_", 9) == 0) {
-    out->kind = LayerWeightKind::moe_dense;
-    out->is_primary_expert_weight = false;
-  } else {
-    out->kind = LayerWeightKind::attn_dense;
-    out->is_primary_expert_weight = false;
-  }
-  return true;
-}
-
-void account_layer_tensor(const LayerTensorInfo& info, int32_t dtype, uint64_t bytes, PhysicalLayerSpec* layer) {
-  if (!layer) return;
-  switch (info.kind) {
-    case LayerWeightKind::expert:
-      layer->expert_bytes += bytes;
-      if (info.is_primary_expert_weight) layer->expert_dtype = static_cast<flyx_dtype>(dtype);
-      break;
-    case LayerWeightKind::moe_dense:
-      layer->moe_dense_bytes += bytes;
-      break;
-    case LayerWeightKind::attn_dense:
-      layer->attn_dense_bytes += bytes;
-      break;
-  }
-}
 
 ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_model_desc& desc) {
   common::ModelTreeBuilder tb;

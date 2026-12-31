@@ -11,7 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <initializer_list>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -516,37 +516,11 @@ namespace {
 
 using common::sizing::align256;
 
-uint64_t packed_dense_weight_bytes(const flyx_model_desc& d, int wi, const char* suffix) {
-  uint64_t b = common::packed_weight_bytes(d, wi);
-  const flyx_tensor_view* t = d.weights[wi].t;
-  if (t && t->ndim == 2 && t->shape[0] > 0 && t->shape[1] > 0 &&
-      (std::strstr(suffix, "ffn_gate_inp") != nullptr || std::strstr(suffix, "sink") != nullptr ||
-       std::strstr(suffix, "conv") != nullptr)) {
-    b += align256(uint64_t(t->shape[0]) * uint64_t(t->shape[1]) * sizeof(float));
-  }
-  return b;
-}
-
-// Fill per-physical-layer weight byte counts and dtypes from target "blk.<n>." weights only (excluding companion
-// drafter/vision blocks whose tensors also use "blk.<n>." names, e.g. DSpark blk.0..2).
-void populate_layer_weights(const flyx_model_desc& d, const std::vector<uint8_t>& is_target_layer_w,
-                            std::vector<PhysicalLayerSpec>* layers) {
-  const int n_phys = int(layers->size());
-  bool model_has_q8 = false;
-  for (int w = 0; w < d.n_weights; ++w) {
-    const flyx_weight& weight = d.weights[w];
-    if (!weight.t || !weight.t->name) continue;
-    if (common::is_q8_block_dtype(weight.t->dtype)) model_has_q8 = true;
-    if (size_t(w) >= is_target_layer_w.size() || !is_target_layer_w[size_t(w)]) continue;
-    LayerTensorInfo info;
-    if (!classify_layer_tensor(weight.t->name, n_phys, &info)) continue;
-    const uint64_t bytes = info.kind == LayerWeightKind::expert ? common::tensor_bytes(d, w)
-                                                                : packed_dense_weight_bytes(d, w, info.suffix);
-    account_layer_tensor(info, weight.t->dtype, bytes, &(*layers)[size_t(info.layer)]);
-  }
-  if (model_has_q8) {
-    for (auto& ls : *layers) ls.has_q8_dense = true;
-  }
+// A weight's bytes on the device; `f32`: its rows in float32 too, for a kernel that reads them so.
+uint64_t dense_weight_bytes(const flyx_model_desc& d, int wi, bool f32) {
+  const uint64_t packed = common::packed_weight_bytes(d, wi);
+  const flyx_tensor_view& t = *d.weights[wi].t;
+  return f32 ? packed + align256(uint64_t(t.shape[0]) * uint64_t(t.shape[1]) * sizeof(float)) : packed;
 }
 
 }  // namespace
@@ -563,36 +537,39 @@ void Inkling2::ensure_model_tree() const {
     spec.n_passes = n_passes_;
     spec.layers.resize(size_t(n_phys_));
     std::vector<bool> seen(size_t(n_phys_), false);
+    const bool has_q8 = std::any_of(d.weights, d.weights + d.n_weights, [](const flyx_weight& w) {
+      return w.t && common::is_q8_block_dtype(w.t->dtype);
+    });
     const int core_len = core_end_ - core_start_;
-    std::vector<uint8_t> is_target_layer_w(size_t(std::max(d.n_weights, 0)), 0);
-    auto mark_tw = [&](int w) {
-      if (w >= 0 && size_t(w) < is_target_layer_w.size()) is_target_layer_w[size_t(w)] = 1;
-    };
+    std::vector<bool> counted(size_t(d.n_weights), false);  // (a core layer's visits share its weights)
+    auto first = [&](int w) { return w >= 0 && !counted[size_t(w)] && (counted[size_t(w)] = true); };
     for (size_t v = 0; v < visits_.size(); ++v) {
       const auto& a = d.blocks[visits_[v].attn].rel_attn;
       const auto& m = d.blocks[visits_[v].moe].moe;
-      for (int w : {a.q_norm_in.w, a.k_norm_in.w, a.v_norm_in.w, a.k_conv_proj, a.v_conv_proj, a.q, a.k, a.v, a.o,
-                    a.gate, a.rel, a.rel_bias, a.q_clip_w, a.rel_clip_w, a.sink_proj, a.k_conv, a.v_conv, a.post_conv,
-                    a.res_query, a.loop_msg_query})
-        mark_tw(w);
-      for (int j = 0; j < 3; ++j) {
-        mark_tw(a.loop_ctrl_down[j]);
-        mark_tw(a.loop_ctrl_gain[j]);
-        mark_tw(a.loop_ctrl_forget[j]);
-      }
-      // Adapters are not counted by their stored tensors (a --lora companion's are not named blk.<n>. at all): the
-      // layer's nodes take them below as the backend carves them.
-      for (int w : {m.norm.w, m.router, m.router_bias, m.gate_up, m.down, m.post_conv, m.res_query, m.loop_ctrl_down,
-                    m.loop_ctrl_gain, m.loop_ctrl_forget})
-        mark_tw(w);
       if (a.loop_rank > spec.gate_rank) spec.gate_rank = a.loop_rank;
       const int iv = int(v);
       const int p = iv < core_start_ ? iv : iv < core_start_ + n_passes_ * core_len
                                                 ? core_start_ + (iv - core_start_) % core_len
                                                 : core_end_ + (iv - core_start_ - n_passes_ * core_len);
-      if (p < 0 || p >= n_phys_ || seen[size_t(p)]) continue;
-      seen[size_t(p)] = true;
+      if (p < 0 || p >= n_phys_) continue;
       PhysicalLayerSpec& ls = spec.layers[size_t(p)];
+      auto add = [&](uint64_t* bytes, bool f32, std::initializer_list<int> weights) {
+        for (int w : weights)
+          if (first(w)) *bytes += dense_weight_bytes(d, w, f32);
+      };
+      add(&ls.attn_dense_bytes, false,
+          {a.q_norm_in.w, a.k_norm_in.w, a.v_norm_in.w, a.q, a.k, a.v, a.o, a.gate, a.rel, a.rel_bias, a.q_clip_w,
+           a.rel_clip_w, a.res_query, a.loop_msg_query});
+      for (int j = 0; j < 3; ++j)
+        add(&ls.attn_dense_bytes, false, {a.loop_ctrl_down[j], a.loop_ctrl_gain[j], a.loop_ctrl_forget[j]});
+      add(&ls.attn_dense_bytes, true, {a.sink_proj, a.k_conv_proj, a.v_conv_proj, a.k_conv, a.v_conv, a.post_conv});
+      add(&ls.moe_dense_bytes, false,
+          {m.norm.w, m.router_bias, m.res_query, m.loop_ctrl_down, m.loop_ctrl_gain, m.loop_ctrl_forget});
+      add(&ls.moe_dense_bytes, true, {m.router, m.post_conv});
+      for (int w : {m.gate_up, m.down})
+        if (first(w)) ls.expert_bytes += common::tensor_bytes(d, w);
+      if (seen[size_t(p)]) continue;
+      seen[size_t(p)] = true;
       ls.physical_layer = p;
       ls.window = a.window;
       ls.res_push = a.res_push != 0;
@@ -604,7 +581,8 @@ void Inkling2::ensure_model_tree() const {
       ls.n_experts = m.n_experts;
       ls.top_k = m.top_k;
       ls.inter = m.inter;
-      ls.has_q8_dense = false;
+      ls.expert_dtype = static_cast<flyx_dtype>(d.weights[m.gate_up].t->dtype);
+      ls.has_q8_dense = has_q8;
       // The physical layer's adapters (every visit reads the same ones; the carve holds them once) as the backend carves
       // them: each active linear padded to a multiple of 8, rank-0 linears omitted (adapter_sizing).  The carve pins
       // their blocks.
@@ -614,7 +592,6 @@ void Inkling2::ensure_model_tree() const {
         ls.expert_prior.assign(m.expert_prior, m.expert_prior + m.n_experts);
       }
     }
-    populate_layer_weights(d, is_target_layer_w, &spec.layers);
     const auto layers = pass_layers();
     uint64_t embed_norm = 0, head_norm = 0;
     for (int b = 0; b < d.n_blocks; ++b) {

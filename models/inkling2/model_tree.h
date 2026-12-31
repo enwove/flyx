@@ -52,26 +52,6 @@ struct PhysicalLayerSpec {
   std::vector<uint16_t> expert_prior;  // optional trained routing prior counts [n_experts]
 };
 
-enum class LayerWeightKind : uint8_t {
-  attn_dense = 0,
-  moe_dense = 1,
-  expert = 2,
-};
-
-struct LayerTensorInfo {
-  int layer = -1;
-  const char* suffix = nullptr;
-  LayerWeightKind kind = LayerWeightKind::attn_dense;
-  bool is_primary_expert_weight = false;
-};
-
-// Parse a GGUF "blk.<layer>.<suffix>" name (layer in [0, n_phys)) and classify it as attention dense, MoE dense, or
-// routed expert weight.  Returns false for names outside "blk.<0..n_phys-1>.".
-bool classify_layer_tensor(const char* name, int n_phys, LayerTensorInfo* out);
-
-// Account one classified layer tensor's bytes (and primary expert dtype) onto its PhysicalLayerSpec.
-void account_layer_tensor(const LayerTensorInfo& info, int32_t dtype, uint64_t bytes, PhysicalLayerSpec* layer);
-
 // A tap a drafter reads: the rows after `after_visits` visits (0: the embedding's output), through the output norm
 // where `normed` (then after the last visit's bank mixing, in the head's step).
 struct TapShape {

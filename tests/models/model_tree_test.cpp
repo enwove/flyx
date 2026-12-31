@@ -11,7 +11,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <deque>
 #include <initializer_list>
 #include <map>
@@ -1396,57 +1395,6 @@ void test_generic_hc_ple_workspace() {
   }
 }
 
-void test_inkling2_layer_tensor_classification() {
-  using inkling2::LayerTensorInfo;
-  using inkling2::LayerWeightKind;
-  using inkling2::PhysicalLayerSpec;
-
-  LayerTensorInfo info;
-  // Rejected names: non-blk prefix, out-of-range layer, malformed layer index, companion prefix, null.
-  for (const char* bad : {static_cast<const char*>(nullptr), "", "token_embd.weight", "output.weight",
-                          "companion/0/blk.0.attn_q.weight", "blk.-1.attn_q.weight", "blk.6.attn_q.weight",
-                          "blk..attn_q.weight", "blk.x.attn_q.weight", "blk.0"}) {
-    check(!inkling2::classify_layer_tensor(bad, 6, &info),
-          std::string("classify_layer_tensor rejects: ") + (bad ? bad : "<null>"));
-  }
-
-  // Attention dense suffixes (including cross-pass loop attention controllers and res queries).
-  for (const char* name : {"blk.0.attn_q.weight", "blk.2.attn_res_query.weight", "blk.2.loop_q_ctrl_down.weight",
-                           "blk.2.loop_msg_query.weight", "blk.5.attn_sink_proj.weight"}) {
-    check(inkling2::classify_layer_tensor(name, 6, &info) && info.kind == LayerWeightKind::attn_dense &&
-              !info.is_primary_expert_weight,
-          std::string("attention dense classification: ") + name);
-  }
-  // MoE dense suffixes (ffn_*, exp_probs_*, loop_ffn_*).
-  for (const char* name : {"blk.1.ffn_norm.weight", "blk.1.ffn_gate_inp.weight", "blk.1.exp_probs_b.bias",
-                           "blk.3.loop_ffn_ctrl_down.weight", "blk.4.ffn_post_conv.weight"}) {
-    check(inkling2::classify_layer_tensor(name, 6, &info) && info.kind == LayerWeightKind::moe_dense &&
-              !info.is_primary_expert_weight,
-          std::string("MoE dense classification: ") + name);
-  }
-  // Routed expert tensors: only gate_up_exps.weight / gate_exps.weight update expert_dtype.
-  PhysicalLayerSpec ls;
-  ls.expert_dtype = FLYX_DT_GGML_Q8_0;
-  auto apply = [&](const char* name, int32_t dt, uint64_t bytes) {
-    check(inkling2::classify_layer_tensor(name, 6, &info), std::string("valid layer tensor: ") + name);
-    inkling2::account_layer_tensor(info, dt, bytes, &ls);
-  };
-  apply("blk.2.attn_q.weight", FLYX_DT_BF16, 100);
-  apply("blk.2.loop_q_ctrl_gain.weight", FLYX_DT_BF16, 50);
-  apply("blk.2.ffn_gate_inp.weight", FLYX_DT_F32, 200);
-  apply("blk.2.exp_probs_b.bias", FLYX_DT_F32, 25);
-  apply("blk.2.loop_ffn_ctrl_down.weight", FLYX_DT_BF16, 75);
-  apply("blk.2.ffn_gate_up_exps.weight", FLYX_DT_GGML_NVFP4, 4000);
-  apply("blk.2.ffn_gate_up_exps.scale", FLYX_DT_F32, 64);
-  apply("blk.2.ffn_down_exps.weight", FLYX_DT_GGML_Q8_0, 2000);
-  check(info.layer == 2 && std::strcmp(info.suffix, "ffn_down_exps.weight") == 0,
-        "parsed layer index and suffix match");
-  check(ls.attn_dense_bytes == 150 && ls.moe_dense_bytes == 300 && ls.expert_bytes == 6064,
-        "account_layer_tensor sums attention dense, MoE dense, and expert bytes into separate buckets");
-  check(ls.expert_dtype == FLYX_DT_GGML_NVFP4,
-        "primary expert weight sets expert_dtype without down_exps.weight or .scale overwriting it");
-}
-
 void test_inkling2_drafter_tree_delegation() {
   struct MiniDesc {
     int hidden = 64, vocab = 100;
@@ -1649,7 +1597,6 @@ int main(int argc, char** argv) {
   test_window_drafter_tail_taps();
   test_generic_moe_workspace();
   test_generic_hc_ple_workspace();
-  test_inkling2_layer_tensor_classification();
   test_inkling2_drafter_tree_delegation();
   return flyx::test::finish("model_tree_test");
 }
