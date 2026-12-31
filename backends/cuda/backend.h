@@ -80,8 +80,8 @@ void ck(cudaError_t e, const char* what);
 // GPU has free.  Windows' driver lets an allocation past the free memory succeed in host memory, read over the bus
 // every round (Qwen3.5-4B NVFP4 beside other programs holding 4.7 of 8 GB: 12.5 tok/s plain against 132.4); this
 // throws OutOfDeviceMemory instead (and so does a refusal by the driver).  device_room: the same check alone, for
-// memory the driver maps (a VMM slab), throwing where device_malloc would; `floor` what it keeps free (kPagedFloor
-// for one allocation of `bytes`, kPiecesFloor for memory made of pieces of kPieceBytes at most).
+// memory the driver maps (a VMM slab), throwing where device_malloc would; `floor` what it keeps free
+// (allocation_floor for one allocation of `bytes`, kPiecesFloor for memory made of pieces of kPieceBytes at most).
 void device_room(size_t bytes, size_t floor);
 // The most one allocation could take now that device_room with `floor` lets through: free memory less the floor on
 // Windows, the free memory elsewhere (the driver refuses past it).
@@ -521,12 +521,16 @@ size_t vmm_granularity();
 size_t vmm_piece_bytes();
 // Windows: device memory device_malloc keeps free.  Past what its video memory manager keeps free, which grows with
 // the allocation's size (device_stats.cpp: 70 MiB for pieces of 2 MiB, 130 for 8 MiB, 250 for 32 MiB, up to 630 MiB for
-// 256 MiB to 1 GiB), allocations land in host memory.  kPagedFloor for one allocation of any size; kPiecesFloor for
-// memory mapped from pieces of kPieceBytes at most (device_pieces: a session's arena, the K/V's device parts, the
-// prefill and staging pools), which the driver places as it does allocations that small.
+// 256 MiB to 1 GiB), allocations land in host memory.  kPagedFloor for one allocation of any size, allocation_floor
+// for one of `bytes`; kPiecesFloor for memory mapped from pieces of kPieceBytes at most (device_pieces: a session's
+// arena, the K/V's device parts, the prefill and staging pools), which the driver places as it does allocations that
+// small.
 constexpr size_t kPagedFloor = 768ull << 20;
 constexpr size_t kPieceBytes = 8ull << 20;
 constexpr size_t kPiecesFloor = 256ull << 20;
+constexpr size_t allocation_floor(size_t bytes) {
+  return bytes < (kPagedFloor - kPiecesFloor) / 2 ? kPiecesFloor + 2 * bytes : kPagedFloor;
+}
 std::string describe(const BackendOptions& o);
 
 // ---- weights ---------------------------------------------------------------------------------

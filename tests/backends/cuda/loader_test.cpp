@@ -68,6 +68,12 @@ extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
 namespace flyx::cuda {
 namespace {
+// What one allocation keeps free covers what the driver was measured to need for its size (device_stats.cpp).
+static_assert(allocation_floor(2ull << 20) > 73ull << 20 && allocation_floor(8ull << 20) > 137ull << 20 &&
+              allocation_floor(32ull << 20) > 270ull << 20 && allocation_floor(256ull << 20) > 633ull << 20);
+static_assert(allocation_floor(0) == kPiecesFloor && allocation_floor(255ull << 20) <= kPagedFloor &&
+              allocation_floor(256ull << 20) == kPagedFloor && allocation_floor(SIZE_MAX) == kPagedFloor);
+
 bool refuse_room = false;
 bool room_error = false;  // the room check fails otherwise than for want of memory
 size_t room_calls = 0;    // device_room's checks: device memory asked of the driver

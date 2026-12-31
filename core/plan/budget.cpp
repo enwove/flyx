@@ -11,6 +11,7 @@
 namespace flyx::plan {
 namespace {
 constexpr uint64_t kWddmMallocFloor = 768ull << 20;
+constexpr uint64_t kWddmPiecesFloor = 256ull << 20;
 constexpr uint64_t kPagedReserve = kWddmMallocFloor + (64ull << 20);
 constexpr uint64_t kPrefillRemapPad = 128ull << 20;
 constexpr uint64_t kReserveLeast = 384ull << 20;
@@ -34,12 +35,12 @@ uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t o
 
 bool wddm_device_memory(bool gpu_paged, uint64_t live_floor) { return gpu_paged || live_floor > 0; }
 
-uint64_t session_room_device_reserve(uint64_t kept_reserve, bool wddm) {
-  return wddm ? std::max(kept_reserve, kWddmMallocFloor) : kept_reserve;
+uint64_t session_room_device_reserve(uint64_t kept_reserve, bool wddm, bool asked) {
+  return wddm ? std::max(kept_reserve, asked ? kWddmPiecesFloor : kWddmMallocFloor) : kept_reserve;
 }
 
-uint64_t steady_headroom_pad(uint64_t kept_reserve, bool wddm, [[maybe_unused]] bool decode_shape) {
-  const uint64_t floor_gap = session_room_device_reserve(kept_reserve, wddm) - kept_reserve;
+uint64_t steady_headroom_pad(uint64_t kept_reserve, bool wddm, bool asked) {
+  const uint64_t floor_gap = session_room_device_reserve(kept_reserve, wddm, asked) - kept_reserve;
   // floor_gap already lifts kept_reserve to the 768 MiB WDDM floor on native Windows and WSL alike; keeping 512 MiB
   // on top of floor_gap double-counted 256 MiB of the old native-Windows bridge (256 MiB kPiecesFloor + 512 MiB =
   // 768 MiB). A uniform 256 MiB dynamic pad covers post-budget allocations (~70-140 MiB for pool rounding, gather

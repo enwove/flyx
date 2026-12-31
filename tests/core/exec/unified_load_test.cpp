@@ -468,7 +468,7 @@ int main(int argc, char** argv) {
       };
 
       s_zero_demand = true;
-      const uint64_t pad = plan::steady_headroom_pad(256ull * kMiB, os::gpu_memory_paged(), /*decode_shape=*/true);
+      const uint64_t pad = plan::steady_headroom_pad(256ull * kMiB, os::gpu_memory_paged(), /*asked=*/true);
       // Keep device room below all-weights + 4K KV so strata:2 keeps kv_exact on host RAM.
       s_free_vram = 256ull * kMiB + pad + 1024ull * 1024;
       s_drop_vram = 0;
@@ -1600,7 +1600,7 @@ int main(int argc, char** argv) {
     EngineOptions grow_opts = o;
     grow_opts.max_ctx = 512;
     grow_opts.vram_reserve = 256 * kMiB;
-    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), true);
+    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), /*asked=*/true);
     constexpr uint64_t kRoom = 32 * kMiB;
     auto load_with = [&](uint64_t growth) {
       s_room = kept + kRoom;
@@ -1671,7 +1671,7 @@ int main(int argc, char** argv) {
     EngineOptions room_opts = o;
     room_opts.max_ctx = 512;
     room_opts.vram_reserve = 256 * kMiB;
-    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), true);
+    const uint64_t kept = 256 * kMiB + plan::steady_headroom_pad(256 * kMiB, os::gpu_memory_paged(), /*asked=*/true);
     // The rows of the room the load keeps, -1 where it fails, with `free` bytes past the reserve and the pad.
     const auto rows_kept = [&](uint64_t free, uint64_t demand) {
       s_room = kept + free;

@@ -110,42 +110,44 @@ void check_explicit_reserve() {
 void check_steady_headroom_pad() {
   // The pad is a gap over what the reserve already keeps, whatever the reserve's source: an automatic reserve
   // kept at the 256 MiB live floor owes the 768 MiB WDDM allocation floor's gap (512 MiB) plus the 256 MiB dynamic
-  // part; an explicit 1.5 GiB reserve owes no floor gap, only the 256 MiB dynamic part -- never a second WDDM floor
-  // stacked on top of 768 MiB.
-  check(plan::steady_headroom_pad(256 * kMiB, true, true) == 768 * kMiB,
-        "auto floor kept: decode pad is the 768 MiB floor gap (512 MiB) plus 256 MiB dynamic");
-  check(plan::steady_headroom_pad(256 * kMiB, true, false) == 768 * kMiB,
-        "auto floor kept: prefill pad is the floor gap plus 256 MiB dynamic");
-  check(plan::steady_headroom_pad(1536 * kMiB, true, true) == 256 * kMiB,
-        "explicit 1.5 GiB kept: decode pad is the 256 MiB dynamic part only, the floor gap already covered");
-  check(plan::steady_headroom_pad(1536 * kMiB, true, false) == 256 * kMiB,
-        "explicit 1.5 GiB kept: prefill pad is its 256 MiB dynamic part only");
-  check(plan::steady_headroom_pad(512 * kMiB, true, true) == 512 * kMiB,
+  // part; a 1.5 GiB reserve owes no floor gap, only the 256 MiB dynamic part -- never a second WDDM floor stacked on
+  // top of 768 MiB.
+  check(plan::steady_headroom_pad(256 * kMiB, true) == 768 * kMiB,
+        "auto floor kept: the pad is the 768 MiB floor gap (512 MiB) plus 256 MiB dynamic");
+  check(plan::steady_headroom_pad(1536 * kMiB, true) == 256 * kMiB,
+        "1.5 GiB kept: the pad is the 256 MiB dynamic part only, the floor gap already covered");
+  check(plan::steady_headroom_pad(512 * kMiB, true) == 512 * kMiB,
         "a kept reserve under the WDDM floor: only the missing floor bytes (256 MiB) plus 256 MiB dynamic");
-  check(plan::steady_headroom_pad(768 * kMiB, true, true) == 256 * kMiB,
+  check(plan::steady_headroom_pad(768 * kMiB, true) == 256 * kMiB,
         "a kept reserve at the WDDM floor: 256 MiB dynamic only");
-  check(plan::steady_headroom_pad(0, true, true) == 1024 * kMiB,
+  check(plan::steady_headroom_pad(0, true) == 1024 * kMiB,
         "nothing kept: the whole 768 MiB floor gap plus 256 MiB dynamic");
+  // An explicit --vram-reserve is kept as given, down to the 256 MiB that memory in small pieces needs free.
+  check(plan::steady_headroom_pad(256 * kMiB, true, /*asked=*/true) == 256 * kMiB &&
+            plan::steady_headroom_pad(300 * kMiB, true, /*asked=*/true) == 256 * kMiB &&
+            plan::steady_headroom_pad(0, true, /*asked=*/true) == 512 * kMiB,
+        "an explicit reserve: no gap to the 768 MiB floor, only to 256 MiB, plus 256 MiB dynamic");
   // A headless Linux GPU has neither paged memory nor a live reserve floor: the 256 MiB dynamic part is still kept,
   // since the allocations between a budget and the next session/graph allocation happen there too.
-  check(plan::steady_headroom_pad(1024 * kMiB, false, true) == 256 * kMiB &&
-            plan::steady_headroom_pad(0, false, true) == 256 * kMiB,
-        "unpaged memory: no floor gap, 256 MiB decode dynamic part kept whatever the reserve");
-  check(plan::steady_headroom_pad(0, false, false) == 256 * kMiB,
-        "unpaged memory: 256 MiB prefill dynamic part kept");
+  check(plan::steady_headroom_pad(1024 * kMiB, false) == 256 * kMiB &&
+            plan::steady_headroom_pad(0, false) == 256 * kMiB,
+        "unpaged memory: no floor gap, the 256 MiB dynamic part kept whatever the reserve");
   check(plan::prefill_workspace_growth(300, 100, false) == 200 && plan::prefill_workspace_growth(100, 300, false) == 0,
         "new workspace pays only incremental bytes");
   check(plan::prefill_workspace_growth(300, 100, true) == 200 + 128 * kMiB &&
             plan::prefill_workspace_growth(100, 300, true) == 128 * kMiB &&
             plan::prefill_workspace_growth(UINT64_MAX, 0, true) == UINT64_MAX,
         "remapping pad applies once and cannot wrap");
-  check(plan::steady_headroom_pad(UINT64_MAX, true, true) == 256 * kMiB,
+  check(plan::steady_headroom_pad(UINT64_MAX, true) == 256 * kMiB,
         "a kept reserve at the saturating top: 256 MiB dynamic only, never wraps");
   // Tail session-room reserve keeps WDDM's 768 MiB floor out of ledger_budget so extra unbudgeted sessions cannot
   // steal steady_headroom_pad's floor gap on paged/WDDM GPU memory, while leaving non-paged GPUs and larger reserves
   // unchanged.
   check(plan::session_room_device_reserve(324 * kMiB, true) == 768 * kMiB,
         "WDDM session room keeps at least the 768 MiB floor");
+  check(plan::session_room_device_reserve(324 * kMiB, true, /*asked=*/true) == 324 * kMiB &&
+            plan::session_room_device_reserve(0, true, /*asked=*/true) == 256 * kMiB,
+        "WDDM session room keeps an explicit reserve as given, at least 256 MiB");
   check(plan::session_room_device_reserve(1536 * kMiB, true) == 1536 * kMiB,
         "WDDM session room keeps an explicit reserve above the floor");
   check(plan::session_room_device_reserve(324 * kMiB, false) == 324 * kMiB,
@@ -183,22 +185,23 @@ void check_wddm_native_and_wsl() {
   // live floor the floor wins; neither depends on the platform beyond the WDDM floor itself.
   const uint64_t big = live_reserve(16 * kGiB, int64_t(2 * kGiB), kNativeFloor);
   check(big == 2 * kGiB && plan::session_room_device_reserve(big, native) == 2 * kGiB &&
-            plan::steady_headroom_pad(big, native, true) == 256 * kMiB,
+            plan::steady_headroom_pad(big, native) == 256 * kMiB,
         "an explicit reserve above the floor: kept once, the pad only its 256 MiB dynamic part");
   const uint64_t small = live_reserve(16 * kGiB, int64_t(64 * kMiB), kNativeFloor);
-  check(small == kNativeFloor && plan::session_room_device_reserve(small, native) == 768 * kMiB,
-        "an explicit reserve under the live floor: the floor, lifted to the WDDM floor for sessions");
-  check(plan::session_room_device_reserve(0, false) == 0 && plan::steady_headroom_pad(0, false, true) == 256 * kMiB,
+  check(small == kNativeFloor && plan::session_room_device_reserve(small, native, /*asked=*/true) == kNativeFloor,
+        "an explicit reserve under the live floor: the live floor, for sessions too");
+  check(plan::session_room_device_reserve(0, false) == 0 && plan::steady_headroom_pad(0, false) == 256 * kMiB,
         "Linux with --vram-reserve 0: nothing kept beyond the 256 MiB dynamic pad");
 
   // The steady plan keeps what the session room keeps plus its 256 MiB dynamic part, on every platform and reserve.
   for (const bool wddm : {false, true}) {
     for (const uint64_t k : {uint64_t(0), 256 * kMiB, kNativeFloor, 768 * kMiB, 1536 * kMiB}) {
-      for (const bool decode : {false, true}) {
+      for (const bool asked : {false, true}) {
         constexpr uint64_t kDynamic = 256 * kMiB;
-        check(k + plan::steady_headroom_pad(k, wddm, decode) == plan::session_room_device_reserve(k, wddm) + kDynamic,
+        check(k + plan::steady_headroom_pad(k, wddm, asked) ==
+                  plan::session_room_device_reserve(k, wddm, asked) + kDynamic,
               "steady pad == session-room floor gap + 256 MiB dynamic (kept " + std::to_string(k >> 20) +
-                  " MiB, wddm " + std::to_string(wddm) + ", decode " + std::to_string(decode) + ")");
+                  " MiB, wddm " + std::to_string(wddm) + ", asked " + std::to_string(asked) + ")");
       }
     }
   }
@@ -274,7 +277,7 @@ void check_platform_steady_budgets() {
     constexpr uint64_t kOverhead = 137 * kMiB;  // measured post-publish pool rounding + runtime overhead
     const bool wddm = plan::wddm_device_memory(/*gpu_paged=*/false, kDxgiFloor);
     const uint64_t kept = live_reserve(kTotal, kNoReserveFlag, kDxgiFloor);
-    const uint64_t pad = plan::steady_headroom_pad(kept, wddm, /*decode_shape=*/true);
+    const uint64_t pad = plan::steady_headroom_pad(kept, wddm);
     check(wddm && kept == kDxgiFloor && pad == (768 - 665 + 256) * kMiB,
           "16 GB WDDM: kept 665 MiB + floor_gap 103 MiB + dynamic 256 MiB = 1024 MiB");
     plan::PrefillBudgetInputs in{};
@@ -298,7 +301,7 @@ void check_platform_steady_budgets() {
   {
     const uint64_t wsl_res = plan::device_reserve(16 * kGiB, /*gpu_paged=*/true);
     check(wsl_res == 832 * kMiB, "WSL2 auto reserve stays at kPagedReserve (832 MiB)");
-    const uint64_t pad = plan::steady_headroom_pad(wsl_res, /*wddm=*/true, /*decode_shape=*/true);
+    const uint64_t pad = plan::steady_headroom_pad(wsl_res, /*wddm=*/true);
     check(pad == 256 * kMiB && wsl_res + pad == 1088 * kMiB,
           "WSL2 steady decode keeps 832 MiB reserve + 256 MiB dynamic = 1088 MiB");
   }
@@ -307,7 +310,7 @@ void check_platform_steady_budgets() {
     const uint64_t want_res = std::max<uint64_t>(384 * kMiB, total / 40);
     const uint64_t kept = plan::paged_prefill_device_reserve(total, /*gpu_paged=*/false, kNoReserveFlag, 0, kGranule);
     const bool wddm = plan::wddm_device_memory(/*gpu_paged=*/false, 0);
-    const uint64_t pad = plan::steady_headroom_pad(kept, wddm, /*decode_shape=*/true);
+    const uint64_t pad = plan::steady_headroom_pad(kept, wddm);
     check(!wddm && kept == want_res && pad == 256 * kMiB,
           "Linux " + std::to_string(total >> 30) + " GB: reserve max(384 MiB, total/40) untouched + 256 MiB dynamic");
     plan::PrefillBudgetInputs in{};
@@ -488,7 +491,7 @@ void check_remaining_decode_pool_fragment_room() {
   const bool wddm = plan::wddm_device_memory(/*gpu_paged=*/false, kFloor);
   const uint64_t kept = live_reserve(kTotal, kNoReserveFlag, kFloor, kGranule);
   const uint64_t tail_reserve = plan::session_room_device_reserve(kept, wddm);
-  const uint64_t pad = plan::steady_headroom_pad(kept, wddm, /*decode_shape=*/true);
+  const uint64_t pad = plan::steady_headroom_pad(kept, wddm);
   check(wddm && kept == kFloor && tail_reserve == 768 * kMiB && pad == 768 * kMiB,
         "16 GB WDDM auto: 256 MiB floor, 768 MiB session-room reserve, 768 MiB steady pad");
 

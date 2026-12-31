@@ -1838,7 +1838,7 @@ SessionKeep session_keep(uint64_t total, int64_t user_reserve, uint64_t live_flo
   SessionKeep k;
   k.wddm = plan::wddm_device_memory(gpu_paged, std::max(live_floor, device_floor));
   k.kept = exec::session_device_reserve(total, gpu_paged, user_reserve, live_floor, device_floor, granularity);
-  k.session = plan::session_room_device_reserve(k.kept, k.wddm);
+  k.session = plan::session_room_device_reserve(k.kept, k.wddm, user_reserve >= 0);
   return k;
 }
 
@@ -3630,7 +3630,8 @@ bool Engine::prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, co
     // A decode budget also leaves out the room its pool may take past what the plan packs
     // (decode_pool_fragment_room): the PlanAllocator lets a decode layout use it on top of this budget.
     const uint64_t frag = shape.rows == 0 ? snap.decode_pool_fragment_bytes : 0;
-    const uint64_t pad = plan::steady_headroom_pad(snap.kept_reserve_bytes, snap.device_wddm, shape.rows == 0) + frag;
+    const uint64_t pad =
+        plan::steady_headroom_pad(snap.kept_reserve_bytes, snap.device_wddm, opt_.vram_reserve >= 0) + frag;
     uint64_t& sessions_device = in.pending_unpaged_session_device_bytes;
     sessions_device = sessions_device > UINT64_MAX - pad ? UINT64_MAX : sessions_device + pad;
     if (opt_.verbose && shape.rows == 0)

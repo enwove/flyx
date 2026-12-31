@@ -194,7 +194,7 @@ size_t device_spare(size_t floor) {
 }
 
 void* device_malloc(size_t bytes, const std::source_location& where) {
-  device_room(bytes, kPagedFloor);
+  device_room(bytes, allocation_floor(bytes));
   char m[240];
   // The driver refuses elsewhere; on Windows it may too (another program between device_room and the allocation).
   void* p = nullptr;
