@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The vision encoder: what one encode takes (VisionArena), its blocks on the prompt passes' workspace, and its offloaded
-// weights streamed from host memory or the disk as they run.
+// The vision encoder: what one encode takes (VisionArena), its rows (VisionRows), its offloaded weights streamed from
+// host memory or the disk as they run (StagedLins), and its blocks (VisionPass).
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -8,6 +8,7 @@
 #include <cstring>
 #include <exception>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -18,6 +19,7 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/cuda_alloc.h"
+#include "backends/cuda/runtime/paged/cuda_handles.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/sequence_launch.h"
@@ -27,10 +29,91 @@ namespace flyx::cuda {
 
 namespace {
 
+size_t align256(size_t b) { return (b + 255) / 256 * 256; }
+
+// How wide the rows between a block's kernels are.  A linear reads whole groups of inputs (VisionLin::eff_k), so rows
+// that one reads are as wide as the wider of their values and its inputs, the rest zeros (VisionPass::pad).
+struct AttnWidths {
+  explicit AttnWidths(const VitAttnBlock& a)
+      : heads(a.nh * a.hd), in(std::max(a.hidden, a.w_qkv.eff_k())), out(std::max(heads, a.w_o.eff_k())) {}
+  int heads;    // q's, k's or v's values
+  int in, out;  // the norm's rows (qkv reads them); the attention's (o reads them)
+};
+struct MlpWidths {
+  explicit MlpWidths(const VitMlpBlock& f)
+      : in(std::max({f.hidden, f.w_fc1.eff_k(), f.gated ? f.w_gate.eff_k() : 0})),
+        inner(std::max(f.inter, f.w_fc2.eff_k())) {}
+  int in, inner;  // the norm's rows (fc1 and the gate read them); the activations' (fc2 reads them)
+};
+struct MergeWidths {
+  explicit MergeWidths(const VisionMergeBlock& g) {
+    const int m = std::max(1, g.merge_size);
+    const bool fc1 = g.w_fc1.present(), fc2 = g.w_fc2.present();
+    if (g.merge_mode != FLYX_VMERGE_NONE) group = m * m;
+    const bool side_by_side =
+        g.merge_mode == FLYX_VMERGE_SPATIAL_CONCAT || g.merge_mode == FLYX_VMERGE_SPATIAL_INTERLEAVE;
+    merged = side_by_side ? g.in_hidden * group : g.in_hidden;
+    in = std::max(merged, fc1 ? g.w_fc1.eff_k() : fc2 ? g.w_fc2.eff_k() : 0);
+    mid = fc1 && fc2 ? std::max(g.merge_hidden, g.w_fc2.eff_k()) : g.merge_hidden;
+    mid2 = g.fc2_out > 0 ? std::max(g.fc2_out, g.w_fc3.eff_k()) : 0;
+  }
+  int group = 1;           // the rows merged into one
+  int merged, in;          // a merged row's values; its row, which the first linear reads
+  int mid, mid2;           // the first linear's outputs (the second reads them); the second's (0: no third reads them)
+};
+
 // What one encode of a vision plan takes for N rows (its patches and a class row for each grid) of `patches` patches:
 // the arena's row buffers, the quantized inputs' scratch, the offloaded vectors it stages there, and one staging slot
 // for each of its offloaded linears' weights.  encode_vision allocates by it; vision_room asks it what fits.
 struct VisionArena {
+  VisionArena(const flyx_plan* p, int N, int patches) {
+    const auto grow = [](size_t& floats, int rows, int width) {
+      floats = std::max(floats, size_t(rows) * size_t(width));
+    };
+    int merge_rows = patches;  // the rows a merge block reads: the patches, then the rows the merge before it left
+    for (const Block* blk : p->block) {
+      if (const auto* st = std::get_if<VisionStemBlock>(blk)) {
+        grow(x_floats, N, st->hidden), grow(h_floats, N, st->hidden), grow(b1_floats, N, st->in_dim);
+        merge_size = std::max(merge_size, st->merge_size);
+        add(st->patch_w, st->patch_b, st->pos_w, st->cls_token, st->cls_position, st->pre_norm);
+      } else if (const auto* va = std::get_if<VitAttnBlock>(blk)) {
+        const AttnWidths w(*va);
+        grow(x_floats, N, va->hidden), grow(h_floats, N, w.in), grow(b1_floats, N, 3 * w.heads);
+        grow(b2_floats, N, std::max(w.out, va->hidden));
+        if (va->window > 0) {  // the rows gathered by window into b2, their attention into h
+          if (window && window != va->window)
+            throw std::runtime_error("encode_vision: attention windows of more than one size");
+          window = va->window;
+          grow(b2_floats, N, 3 * w.heads), grow(h_floats, N, w.heads);
+        }
+        max_k = std::max({max_k, w.in, w.out});
+        merge_size = std::max(merge_size, va->merge_size);
+        add(va->norm, va->q_norm, va->k_norm, va->qkv_b, va->o_b, va->layer_scale, va->w_qkv, va->w_o);
+      } else if (const auto* vf = std::get_if<VitMlpBlock>(blk)) {
+        const MlpWidths w(*vf);
+        grow(x_floats, N, vf->hidden), grow(h_floats, N, w.in), grow(b1_floats, N, w.inner);
+        grow(b2_floats, N, std::max(w.inner, vf->hidden));
+        max_k = std::max({max_k, w.in, w.inner});
+        add(vf->norm, vf->fc1_b, vf->gate_b, vf->fc2_b, vf->layer_scale, vf->w_fc1);
+        if (vf->gated) add(vf->w_gate);
+        add(vf->w_fc2);
+      } else if (const auto* vm = std::get_if<VisionMergeBlock>(blk)) {
+        const MergeWidths w(*vm);
+        const int out = merge_rows /= w.group;
+        grow(x_floats, N, vm->in_hidden), grow(x_floats, out, vm->out_hidden);
+        grow(h_floats, N, vm->in_hidden), grow(h_floats, out, std::max(w.in, vm->out_hidden));
+        grow(b1_floats, out, std::max(w.mid, vm->out_hidden));
+        grow(b2_floats, out, std::max({w.in, w.mid2, vm->out_hidden}));
+        max_k = std::max({max_k, w.in, w.mid, w.mid2});
+        add(vm->norm, vm->fc1_b, vm->fc2_b);
+        if (w.mid2) add(vm->fc3_b, vm->out_norm);
+        add(vm->w_fc1, vm->w_fc2);
+        if (w.mid2) add(vm->w_fc3);
+      }
+    }
+    max_k = (max_k + 63) / 64 * 64;
+  }
+
   int merge_size = 1, max_k = 64;
   int window = 0;  // the windowed attention blocks' window (one for the encoder), 0: none
   size_t x_floats = 0, h_floats = 0, b1_floats = 0, b2_floats = 0;
@@ -41,137 +124,699 @@ struct VisionArena {
   std::vector<const VisionLin*> host_lins;
   size_t max_stage_bytes = 0;
   bool any_disk_lins = false;
-  static size_t align256(size_t b) { return (b + 255) / 256 * 256; }
+
   // The rows' coordinates and grid dims, the segments' bounds and, windowed, the window order and the windows' bounds
   // (at most a window a row).
   size_t meta_ints(int N, int n_segs) const { return size_t(4 * N + n_segs + 1) + (window ? size_t(2 * N + 1) : 0); }
-  // The arena, for N rows in n_segs attention segments.
+  size_t scratch(int N) const { return scratch_bytes(N, max_k, need_q8, need_a4, false, need_a4); }
+  // The arena, for N rows in n_segs attention segments: whole 256 bytes.
   size_t base_bytes(int N, int n_segs) const {
     return align256(x_floats * sizeof(float)) + align256(h_floats * sizeof(float)) +
            align256(b1_floats * sizeof(float)) + align256(b2_floats * sizeof(float)) +
-           align256(meta_ints(N, n_segs) * sizeof(int32_t)) +
-           align256(scratch_bytes(N, max_k, need_q8, need_a4, false, need_a4)) + host_vec_bytes;
+           align256(meta_ints(N, n_segs) * sizeof(int32_t)) + align256(scratch(N)) + host_vec_bytes;
   }
   size_t slot_stride() const { return align256(max_stage_bytes); }
+  // The most rows (patches and class rows) one encode runs on its kernels: GEMMs that launch their blocks of 64 rows
+  // down a grid at most 65,535 high (k_gemm_f32's patch embedding, k_gemm_mma and k_gemm_mma_fp4), and the bf16
+  // tensor-core GEMM counting its staged inputs' values in an int (rows_to_bf16: rows x K / 2; within rows x K here).
+  // Only an encoder its model sets no limit of its own for (VisionAdapter::max_patches: the plan's rows) on a device
+  // with the memory those rows take comes near either.
+  int kernel_rows() const {
+    constexpr int64_t kGridRows = int64_t(65535) * 64;
+    return int(std::min(kGridRows, int64_t(INT32_MAX) / std::max(1, max_k)));
+  }
+
+ private:
+  void note(const VisionVec& v) {
+    if (!v.present() || !v.offloaded()) return;
+    host_vecs.push_back(&v);
+    host_vec_bytes += align256(v.bytes());
+    if (v.on_disk) disk_vec_bytes += align256(v.bytes());
+  }
+  void note(const VNorm& n) { add(n.w, n.b); }
+  void note(const VisionLin& l) {
+    if (!l.present()) return;
+    need_q8 = need_q8 || l.q8_inputs();
+    need_a4 = need_a4 || l.a4;
+    max_k = std::max(max_k, l.eff_k());
+    if (!l.offloaded()) return;
+    host_lins.push_back(&l);
+    max_stage_bytes = std::max(max_stage_bytes, l.staging_bytes());
+    any_disk_lins = any_disk_lins || l.on_disk;
+  }
+  template <class... W>
+  void add(const W&... weights) {
+    (note(weights), ...);
+  }
 };
 
-VisionArena size_vision_arena(const flyx_plan* p, int N, int patches) {
-  VisionArena a;
-  int& merge_size = a.merge_size;
-  int& max_k = a.max_k;
-  size_t &x_floats = a.x_floats, &h_floats = a.h_floats, &b1_floats = a.b1_floats, &b2_floats = a.b2_floats;
-  bool &need_q8 = a.need_q8, &need_a4 = a.need_a4;
-  std::vector<const VisionVec*>& host_vecs = a.host_vecs;
-  size_t &host_vec_bytes = a.host_vec_bytes, &disk_vec_bytes = a.disk_vec_bytes;
-  std::vector<const VisionLin*>& host_lins = a.host_lins;
-  size_t& max_stage_bytes = a.max_stage_bytes;
-  bool& any_disk_lins = a.any_disk_lins;
-  auto align256 = [](size_t b) { return (b + 255) / 256 * 256; };
+// One encode's rows: where each one's patch lies, its image's size, and the segments and windows its attention keeps
+// to, laid out as the device reads them.
+struct VisionRows {
+  VisionRows(const flyx_vision_input& in, bool class_rows)
+      : images(class_rows ? ops::vision_class_segments(in) : std::vector<int32_t>{}),
+        N(images.empty() ? in.n_patches : images.back()) {}
 
-  auto note_vec = [&](const VisionVec& v) {
-    if (v.present() && v.offloaded()) {
-      host_vecs.push_back(&v);
-      host_vec_bytes += align256(v.bytes());
-      if (v.on_disk) disk_vec_bytes += align256(v.bytes());
+  // In spatial-merge block order.
+  void lay_out(const flyx_vision_input& in, int merge_size, int window) {
+    int64_t total = images.empty() ? 0 : in.n_grids;
+    for (int g = 0; g < in.n_grids; ++g) {
+      const int T = in.grid_thw[g * 3 + 0], H = in.grid_thw[g * 3 + 1], W = in.grid_thw[g * 3 + 2];
+      if (T <= 0 || H <= 0 || W <= 0 || H % merge_size != 0 || W % merge_size != 0)
+        throw std::runtime_error("encode_vision: grid_thw dimensions invalid or not divisible by merge_size");
+      const int64_t image = int64_t(H) * W;
+      total = image > N ? int64_t(N) + 1 : total + image * T;
+      if (total > N) break;
     }
-  };
-  auto note_vnorm = [&](const VNorm& vn) { note_vec(vn.w), note_vec(vn.b); };
-
-  auto note_lin = [&](const VisionLin& vl) {
-    if (!vl.present()) return;
-    need_q8 = need_q8 || vl.q8_inputs();
-    need_a4 = need_a4 || vl.a4;
-    max_k = std::max(max_k, vl.eff_k());
-    if (vl.offloaded()) {
-      host_lins.push_back(&vl);
-      max_stage_bytes = std::max(max_stage_bytes, vl.staging_bytes());
-      any_disk_lins = any_disk_lins || vl.on_disk;
+    if (total != N)
+      throw std::runtime_error("encode_vision: grid_thw's patches are not the " + std::to_string(N) + " rows given");
+    meta.resize(size_t(4) * size_t(N));
+    int32_t *y = meta.data(), *x = y + N, *height = x + N, *width = height + N;
+    for (int g = 0; g < in.n_grids; ++g) {
+      const int T = in.grid_thw[g * 3 + 0], H = in.grid_thw[g * 3 + 1], W = in.grid_thw[g * 3 + 2];
+      const auto row = [&](int at_y, int at_x) { *y++ = at_y, *x++ = at_x, *height++ = H, *width++ = W; };
+      if (!images.empty()) row(-1, -1);
+      for (int t = 0; t < T; ++t)
+        for (int by = 0; by < H; by += merge_size)
+          for (int bx = 0; bx < W; bx += merge_size)
+            for (int dy = 0; dy < merge_size; ++dy)
+              for (int dx = 0; dx < merge_size; ++dx) row(by + dy, bx + dx);
     }
+
+    std::vector<int32_t> bounds{0, N};
+    if (!images.empty()) {
+      bounds = images;
+    } else if (in.n_segs > 0) {
+      if (!in.cu_seqlens) throw std::runtime_error("encode_vision: n_segs > 0 with null cu_seqlens");
+      bounds.assign(in.cu_seqlens, in.cu_seqlens + in.n_segs + 1);
+      if (bounds.front() < 0 || bounds.back() > N || !std::is_sorted(bounds.begin(), bounds.end()))
+        throw std::runtime_error("encode_vision: cu_seqlens out of range or non-monotonic");
+    }
+    n_segs = int(bounds.size()) - 1;
+    meta.insert(meta.end(), bounds.begin(), bounds.end());
+
+    if (window <= 0) return;
+    if (!images.empty()) throw std::runtime_error("encode_vision: attention windows beside class rows");
+    std::vector<int32_t> order;  // the rows by window (the same for each windowed block: one window size an encoder)
+    ops::vision_window_order(in.grid_thw, in.n_grids, merge_size, window, &order, &bounds);
+    if (int(order.size()) != N) throw std::runtime_error("encode_vision: the windows hold other rows");
+    n_wins = int(bounds.size()) - 1;
+    meta.insert(meta.end(), order.begin(), order.end());
+    meta.insert(meta.end(), bounds.begin(), bounds.end());
+  }
+
+  std::vector<int32_t> images;  // with class rows, the images' bounds (each one's class row, then its patches)
+  int N;
+  int n_segs = 1, n_wins = 0;
+  // [N] each row's y, x, its image's height and width, then the segments' n_segs + 1 bounds; windowed, then the N rows
+  // by window and the windows' n_wins + 1 bounds.
+  std::vector<int32_t> meta;
+};
+
+// Device memory for one encode.  On a paged model whole pages of its pool, idle ones first and the pool trimmed back
+// after: with the device full of its weights, hundreds of MiB may remain above pieces_floor() where device_malloc,
+// which keeps kPagedFloor free, finds none.
+class EncodeMemory {
+ public:
+  explicit EncodeMemory(paged::PagePool* pool) : pool_(pool) {}
+  EncodeMemory(const EncodeMemory&) = delete;
+  ~EncodeMemory() { release(); }
+
+  unsigned char* alloc(size_t bytes) {
+    release();
+    if (!pool_) return static_cast<unsigned char*>(block_ = device_malloc(bytes));
+    const size_t page = pool_->granule(), need = (bytes + page - 1) / page * page, idle = pool_->free_bytes();
+    if (need > idle) device_room(need - idle, pieces_floor());
+    idle_before_ = idle;
+    void* base = pages_.reserve(-1, need, nullptr, "vision_scratch", pool_);
+    try {
+      pages_.ensure(need);
+    } catch (...) {
+      release();
+      throw;
+    }
+    return static_cast<unsigned char*>(base);
+  }
+
+ private:
+  void release() noexcept {
+    if (block_) cudaFree(std::exchange(block_, nullptr));
+    pages_.release();
+    if (!idle_before_) return;
+    try {
+      pool_->trim(*idle_before_);
+    } catch (...) {
+    }
+    idle_before_.reset();
+  }
+  paged::PagePool* pool_;
+  void* block_ = nullptr;
+  VmmDemandBuf pages_;
+  std::optional<size_t> idle_before_;
+};
+
+// The encoder's offloaded linears in the order they run, each copied to the device ahead of the GEMM that reads it: on
+// a stream of its own, into two slots of device memory in turn, or one where there is no room for two.  A linear on the
+// disk goes through a small page-locked ring that a thread of its own fills, a chunk at a time.
+class StagedLins {
+ public:
+  StagedLins() = default;
+  StagedLins(const StagedLins&) = delete;
+  ~StagedLins() {
+    {
+      std::lock_guard lock(mu_);
+      stop_ = true;
+    }
+    changed_.notify_all();
+    if (reader_.joinable()) reader_.join();
+    if (copies_) cudaStreamSynchronize(copies_);
+  }
+
+  // Starts the first copy.  slots: `n_slots` of `stride` bytes; run: the stream the GEMMs are launched on; after (null:
+  // nothing): what the copies wait for.
+  void start(flyx_bmodel* m, const VisionArena& sizes, unsigned char* slots, int n_slots, cudaStream_t run,
+             cudaEvent_t after) {
+    m_ = m, lins_ = &sizes.host_lins, slots_ = slots, n_slots_ = n_slots, stride_ = sizes.slot_stride(), run_ = run;
+    copies_.create();
+    if (after) CK(cudaStreamWaitEvent(copies_, after, 0));
+    for (int i = 0; i < 2; ++i) copied_[i].create(), read_[i].create();
+    if (sizes.any_disk_lins) start_reading();
+    copy(0);
+  }
+
+  // The next linear's weights on the device, for a GEMM launched now; launched() after it.
+  const Lin& next(const VisionLin& lin) {
+    if (next_ >= lins_->size() || (*lins_)[next_] != &lin)
+      throw std::logic_error("encode_vision: an offloaded linear out of its order");
+    const int s = slot(next_);
+    if (n_slots_ == 1 && next_ > 0) copy(next_);
+    CK(cudaStreamWaitEvent(run_, copied_[s], 0));
+    if (n_slots_ == 2 && next_ + 1 < lins_->size()) copy(next_ + 1);
+    return staged_[s];
+  }
+  void launched() { CK(cudaEventRecord(read_[slot(next_++)], run_)); }
+
+  // After the run stream's work: every copy done, or what the reader failed at thrown.
+  void finish() {
+    if (!copies_) return;
+    CK(cudaStreamSynchronize(copies_));
+    if (!reader_.joinable()) return;
+    if (next_ < lins_->size()) throw std::logic_error("encode_vision: an offloaded linear that did not run");
+    reader_.join();
+    if (failed_) std::rethrow_exception(failed_);
+  }
+
+ private:
+  static constexpr size_t kChunkBytes = size_t(8) << 20;  // two of them page-locked at most
+  struct Chunk {
+    uint64_t disk_off;
+    size_t at, bytes;  // where in its linear's slot
   };
 
-  int merge_rows = patches;  // the rows a merge block reads: the patches, then the rows the merge before it left
-  for (const Block* blk : p->block) {
-    if (const auto* st = std::get_if<VisionStemBlock>(blk)) {
-      x_floats = std::max(x_floats, size_t(N) * size_t(st->hidden));
-      h_floats = std::max(h_floats, size_t(N) * size_t(st->hidden));
-      b1_floats = std::max(b1_floats, size_t(N) * size_t(st->in_dim));
-      merge_size = std::max(merge_size, st->merge_size);
-      note_vec(st->patch_w), note_vec(st->patch_b), note_vec(st->pos_w), note_vec(st->cls_token);
-      note_vec(st->cls_position);
-      note_vnorm(st->pre_norm);
-    } else if (const auto* va = std::get_if<VitAttnBlock>(blk)) {
-      const int pw = va->nh * va->hd;
-      const int ld_h = std::max(va->hidden, va->w_qkv.eff_k());
-      const int ld_o = std::max(pw, va->w_o.eff_k());
-      x_floats = std::max(x_floats, size_t(N) * size_t(va->hidden));
-      h_floats = std::max(h_floats, size_t(N) * size_t(ld_h));
-      b1_floats = std::max(b1_floats, size_t(N) * size_t(3 * pw));
-      b2_floats = std::max(b2_floats, size_t(N) * size_t(std::max(ld_o, va->hidden)));
-      if (va->window > 0) {  // the rows gathered by window into b2, their attention into h
-        if (a.window && a.window != va->window)
-          throw std::runtime_error("encode_vision: attention windows of more than one size");
-        a.window = va->window;
-        b2_floats = std::max(b2_floats, size_t(N) * size_t(3 * pw));
-        h_floats = std::max(h_floats, size_t(N) * size_t(pw));
+  int slot(size_t i) const { return n_slots_ == 2 ? int(i & 1) : 0; }
+
+  // The ring's memory, kept by the model from its first encode on (nothing page-locked for a session of text, and no
+  // locking an image after that); plain memory where the driver refuses it.
+  void start_reading() {
+    chunk_ = std::min(stride_, kChunkBytes);
+    const size_t need = 2 * chunk_;
+    if (m_->vision_disk_stage_bytes < need) {
+      if (m_->vision_disk_stage) {
+        m_->host_bytes -= std::min(m_->host_bytes, m_->vision_disk_stage_bytes);
+        cudaFreeHost(m_->vision_disk_stage);
+        m_->vision_disk_stage = nullptr;
+        m_->vision_disk_stage_bytes = 0;
       }
-      max_k = std::max({max_k, ld_h, ld_o});
-      merge_size = std::max(merge_size, va->merge_size);
-      note_vnorm(va->norm), note_vnorm(va->q_norm), note_vnorm(va->k_norm);
-      note_vec(va->qkv_b), note_vec(va->o_b), note_vec(va->layer_scale);
-      note_lin(va->w_qkv), note_lin(va->w_o);
-    } else if (const auto* vf = std::get_if<VitMlpBlock>(blk)) {
-      const int ld_h = std::max({vf->hidden, vf->w_fc1.eff_k(), vf->gated ? vf->w_gate.eff_k() : 0});
-      const int ld_i = std::max(vf->inter, vf->w_fc2.eff_k());
-      x_floats = std::max(x_floats, size_t(N) * size_t(vf->hidden));
-      h_floats = std::max(h_floats, size_t(N) * size_t(ld_h));
-      b1_floats = std::max(b1_floats, size_t(N) * size_t(ld_i));
-      b2_floats = std::max(b2_floats, size_t(N) * size_t(std::max(ld_i, vf->hidden)));
-      max_k = std::max({max_k, ld_h, ld_i});
-      note_vnorm(vf->norm);
-      note_vec(vf->fc1_b), note_vec(vf->gate_b), note_vec(vf->fc2_b), note_vec(vf->layer_scale);
-      note_lin(vf->w_fc1);
-      if (vf->gated) note_lin(vf->w_gate);
-      note_lin(vf->w_fc2);
-    } else if (const auto* vm = std::get_if<VisionMergeBlock>(blk)) {
-      const int ms = std::max(1, vm->merge_size), grp = ms * ms;
-      const int out_r = vm->merge_mode != FLYX_VMERGE_NONE ? (merge_rows / grp) : merge_rows;
-      merge_rows = out_r;
-      const bool spatial =
-          vm->merge_mode == FLYX_VMERGE_SPATIAL_CONCAT || vm->merge_mode == FLYX_VMERGE_SPATIAL_INTERLEAVE;
-      const int merged = spatial ? vm->in_hidden * grp : vm->in_hidden;
-      const bool has_fc1 = vm->w_fc1.present(), has_fc2 = vm->w_fc2.present(), third = vm->fc2_out > 0;
-      const int ld_m1 = std::max(merged, has_fc1 ? vm->w_fc1.eff_k() : (has_fc2 ? vm->w_fc2.eff_k() : 0));
-      const int ld_m2 = has_fc1 && has_fc2 ? std::max(vm->merge_hidden, vm->w_fc2.eff_k()) : vm->merge_hidden;
-      const int ld_m3 = third ? std::max(vm->fc2_out, vm->w_fc3.eff_k()) : 0;  // fc2's outputs, fc3's inputs (b2)
-      x_floats = std::max({x_floats, size_t(N) * size_t(vm->in_hidden), size_t(out_r) * size_t(vm->out_hidden)});
-      h_floats = std::max({h_floats, size_t(N) * size_t(vm->in_hidden), size_t(out_r) * size_t(ld_m1),
-                           size_t(out_r) * size_t(vm->out_hidden)});
-      b1_floats = std::max(b1_floats, size_t(out_r) * size_t(std::max(ld_m2, vm->out_hidden)));
-      b2_floats = std::max(b2_floats, size_t(out_r) * size_t(std::max({ld_m1, ld_m3, vm->out_hidden})));
-      max_k = std::max({max_k, ld_m1, ld_m2, ld_m3});
-      note_vnorm(vm->norm);
-      note_vec(vm->fc1_b), note_vec(vm->fc2_b);
-      if (third) note_vec(vm->fc3_b), note_vnorm(vm->out_norm);
-      if (has_fc1 && has_fc2) note_lin(vm->w_fc1), note_lin(vm->w_fc2);
-      else if (has_fc2) note_lin(vm->w_fc2);
-      else if (has_fc1) note_lin(vm->w_fc1);
-      if (third) note_lin(vm->w_fc3);
+      void* locked = nullptr;
+      if (cuda_alloc_pinned(&locked, need, cudaHostAllocDefault) == cudaSuccess) {
+        m_->vision_disk_stage = locked;
+        m_->vision_disk_stage_bytes = need;
+        m_->host_bytes += need;
+      } else {
+        cudaGetLastError();
+      }
+    }
+    if (!m_->vision_disk_stage) plain_.resize(need);
+    ring_ = m_->vision_disk_stage ? static_cast<unsigned char*>(m_->vision_disk_stage) : plain_.data();
+    for (const VisionLin* l : *lins_) {
+      first_chunk_.push_back(chunks_.size());
+      if (l->on_disk)
+        for (size_t at = 0; at < l->disk_bytes; at += chunk_)
+          chunks_.push_back({l->disk_off + at, at, std::min(chunk_, l->disk_bytes - at)});
+    }
+    first_chunk_.push_back(chunks_.size());
+    for (CudaEvent& e : sent_) e.create();
+    int device = 0;
+    CK(cudaGetDevice(&device));
+    reader_ = std::thread([this, device] { read_chunks(device); });
+  }
+
+  // The reader's thread: chunk c into half c % 2 of the ring, once the copy of the one there before it is done.
+  void read_chunks(int device) {
+    try {
+      CK(cudaSetDevice(device));
+      for (size_t c = 0; c < chunks_.size(); ++c) {
+        const size_t half = c & 1;
+        if (c >= 2) {
+          {
+            std::unique_lock lock(mu_);
+            changed_.wait(lock, [&] { return stop_ || sending_[half] >= int64_t(c) - 2; });
+            if (stop_) return;
+          }
+          CK(cudaEventSynchronize(sent_[half]));
+        }
+        m_->vision_disk.read_at(chunks_[c].disk_off, ring_ + half * chunk_, chunks_[c].bytes);
+        tell([&] { in_ring_[half] = int64_t(c); });
+      }
+    } catch (...) {
+      tell([&] { failed_ = std::current_exception(); });
     }
   }
-  max_k = (max_k + 63) / 64 * 64;
-  return a;
-}
+  template <class Fn>
+  void tell(Fn&& change) {
+    {
+      std::lock_guard lock(mu_);
+      change();
+    }
+    changed_.notify_all();
+  }
 
-// The most rows (patches and class rows) one encode runs on its kernels: GEMMs that launch their blocks of 64 rows down
-// a grid at most 65,535 high (k_gemm_f32's patch embedding, k_gemm_mma and k_gemm_mma_fp4), and the bf16 tensor-core
-// GEMM counting its staged inputs' values in an int (rows_to_bf16: rows x K / 2; within rows x K here).  Only an
-// encoder its model sets no limit of its own for (VisionAdapter::max_patches: the plan's rows) on a device with the
-// memory those rows take comes near either.
-int vision_kernel_rows(const VisionArena& a) {
-  constexpr int64_t kGridRows = int64_t(65535) * 64;
-  const int64_t value_rows = int64_t(INT32_MAX) / std::max(1, a.max_k);
-  return int(std::min(kGridRows, value_rows));
-}
+  // Linear i's weights into its slot, behind the GEMM that read the slot last.
+  void copy(size_t i) {
+    const int s = slot(i);
+    const VisionLin& l = *(*lins_)[i];
+    unsigned char* dst = slots_ + size_t(s) * stride_;
+    if (i >= size_t(n_slots_)) CK(cudaStreamWaitEvent(copies_, read_[s], 0));
+    if (l.on_disk) {
+      for (size_t c = first_chunk_[i]; c < first_chunk_[i + 1]; ++c) {
+        const size_t half = c & 1;
+        {
+          std::unique_lock lock(mu_);
+          changed_.wait(lock, [&] { return failed_ || in_ring_[half] == int64_t(c); });
+          if (failed_) std::rethrow_exception(failed_);
+        }
+        CK(cudaMemcpyAsync(dst + chunks_[c].at, ring_ + half * chunk_, chunks_[c].bytes, cudaMemcpyHostToDevice,
+                           copies_));
+        CK(cudaEventRecord(sent_[half], copies_));
+        tell([&] { sending_[half] = int64_t(c); });
+      }
+    }
+    staged_[s] = place(l, dst);
+    CK(cudaEventRecord(copied_[s], copies_));
+  }
+
+  // A linear's weights at dst, laid out as VisionLin::staging_bytes counts them (a linear's bytes on the disk are laid
+  // out so too); one in host memory is copied there part by part.
+  Lin place(const VisionLin& l, unsigned char* dst) {
+    const auto part = [&](size_t bytes, const void* src) -> void* {
+      if (!l.on_disk && bytes) CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, copies_));
+      return std::exchange(dst, dst + align256(bytes));
+    };
+    const size_t K = size_t(l.eff_k()), N = size_t(l.N);
+    Lin out{};
+    if (l.on_disk ? l.disk_kind == VisionLin::kDiskPacked : l.w.packed()) {
+      out.blk.reserve(l.w.blk.size());
+      for (const BlockMat& b : l.w.blk) {
+        const BlockLayout lo = blocks_layout(b.dtype);
+        const size_t blocks = size_t(b.rows) * (K / size_t(lo.values));
+        auto* data = static_cast<uint8_t*>(part(blocks * size_t(lo.stride), b.data));
+        auto* scales = static_cast<uint16_t*>(part(blocks * size_t(lo.scales) * sizeof(uint16_t), b.scales));
+        out.blk.push_back(BlockMat{data, scales, b.dtype, b.rows, b.q8});
+      }
+    } else if (l.on_disk ? l.disk_kind == VisionLin::kDiskNvfp4 : l.w.q != nullptr) {
+      out.q = static_cast<uint8_t*>(part(N * K / 2, l.w.q));
+      out.s = static_cast<uint8_t*>(part(N * K / 16, l.w.s));
+      out.rs = static_cast<float*>(part(N * sizeof(float), l.w.rs));
+    } else {
+      out.w = static_cast<bf16*>(part(N * K * sizeof(bf16), l.w.w));
+    }
+    return out;
+  }
+
+  flyx_bmodel* m_ = nullptr;
+  const std::vector<const VisionLin*>* lins_ = nullptr;
+  size_t next_ = 0;  // the linear that runs next
+  unsigned char* slots_ = nullptr;
+  int n_slots_ = 0;
+  size_t stride_ = 0;
+  Lin staged_[2];
+  cudaStream_t run_ = nullptr;
+  // The ring: chunk c in half c % 2, linear i's chunks first_chunk_[i] .. first_chunk_[i + 1].
+  std::vector<Chunk> chunks_;
+  std::vector<size_t> first_chunk_;
+  std::vector<unsigned char> plain_;
+  unsigned char* ring_ = nullptr;
+  size_t chunk_ = 0;
+  std::mutex mu_;  // of what follows
+  std::condition_variable changed_;
+  int64_t in_ring_[2] = {-1, -1}, sending_[2] = {-1, -1};  // the last chunk read into each half; whose copy is queued
+  bool stop_ = false;
+  std::exception_ptr failed_;
+  // Per slot: its copy done, its GEMM done; per half: its copy done.
+  CudaEvent copied_[2], read_[2], sent_[2];
+  CudaStream copies_;
+  std::thread reader_;
+};
+
+// One call of encode_vision: run()'s steps in the order they are taken.  Its members are given back in reverse: the
+// streams' work done first, then the memory it uses, then the prompt passes' workspace.
+struct VisionPass {
+  VisionPass(flyx_plan* plan, const flyx_vision_input& input)
+      : p(plan), m(plan->m), in(input), stem(std::get<VisionStemBlock>(*plan->block.front())),
+        rows(input, stem.cls_token.present()), sizes(plan, rows.N, input.n_patches),
+        arena_memory(pool()), slot_memory(pool()) {}
+  ~VisionPass() {
+    if (st) cudaStreamSynchronize(st);
+  }
+
+  void run(float* out, int32_t cap_rows, int32_t* out_rows) {
+    check();
+    rows.lay_out(in, sizes.merge_size, sizes.window);
+    claim_memory();
+    carve();
+    upload();
+    if (!sizes.host_lins.empty()) lins.start(m, sizes, slots, n_slots, st, borrowed ? m->prefill_ev : nullptr);
+    for (const Block* blk : p->block) {
+      if (const auto* s = std::get_if<VisionStemBlock>(blk)) embed(*s);
+      else if (const auto* a = std::get_if<VitAttnBlock>(blk)) attention(*a);
+      else if (const auto* f = std::get_if<VitMlpBlock>(blk)) mlp(*f);
+      else if (const auto* g = std::get_if<VisionMergeBlock>(blk)) merge(*g);
+    }
+    if (R > cap_rows)
+      throw std::runtime_error("encode_vision: output buffer too small (" + std::to_string(R) + " > " +
+                               std::to_string(cap_rows) + ")");
+    CK(cudaMemcpyAsync(out, x, size_t(R) * size_t(width) * sizeof(float), cudaMemcpyDeviceToHost, st));
+    if (borrowed && m->prefill_ev) CK(cudaEventRecord(m->prefill_ev, st));
+    CK(cudaStreamSynchronize(st));
+    lins.finish();
+    if (out_rows) *out_rows = R;
+  }
+
+ private:
+  paged::PagePool* pool() const { return m->paged && vmm_supported() ? &m->paged->device_pool() : nullptr; }
+
+  void check() const {
+    for (const Block* blk : p->block)
+      if (const auto* s = std::get_if<VisionStemBlock>(blk); s && in.patch_dim != s->in_dim)
+        throw std::runtime_error("encode_vision: patch_dim mismatch (" + std::to_string(in.patch_dim) + " vs " +
+                                 std::to_string(s->in_dim) + ")");
+    if (rows.N > sizes.kernel_rows())
+      throw std::runtime_error("encode_vision: " + std::to_string(rows.N) + " rows past the " +
+                               std::to_string(sizes.kernel_rows()) + " the encoder's kernels run");
+  }
+
+  // The arena in the prompt passes' workspace where that holds it, else in memory of its own; the offloaded linears'
+  // slots, two or one, behind it, or in memory of their own (vision_room counts the same).
+  void claim_memory() {
+    workspace = std::unique_lock(m->prefill_mu);
+    st.create();
+    const size_t base = sizes.base_bytes(rows.N, rows.n_segs), slot = sizes.slot_stride();
+    const bool stages = !sizes.host_lins.empty();
+    const auto two_or_one = [&](auto&& alloc) {
+      try {
+        alloc(n_slots = 2);
+      } catch (const OutOfDeviceMemory&) {
+        alloc(n_slots = 1);
+      }
+    };
+    void* shared = m->prefill_vmm_ptr ? m->prefill_vmm_ptr : m->prefill_allocs.empty() ? nullptr : m->prefill_allocs[0];
+    if (shared && m->prefill_bytes >= base) {
+      if (m->prefill_ev) CK(cudaStreamWaitEvent(st, m->prefill_ev, 0));
+      m->prefill_dirty = true;
+      borrowed = true;
+      arena = static_cast<unsigned char*>(shared);
+      if (stages) n_slots = int(std::min<size_t>(2, (m->prefill_bytes - base) / slot));
+      slots = arena + base;
+    } else if (stages && pool()) {
+      two_or_one([&](int n) { arena = arena_memory.alloc(base + size_t(n) * slot); });
+      slots = arena + base;
+    } else {
+      arena = arena_memory.alloc(base);
+    }
+    if (stages && n_slots == 0) two_or_one([&](int n) { slots = slot_memory.alloc(size_t(n) * slot); });
+  }
+
+  void* take(size_t bytes) { return std::exchange(arena, arena + align256(bytes)); }
+
+  void carve() {
+    const int N = rows.N;
+    x = static_cast<float*>(take(sizes.x_floats * sizeof(float)));
+    h = static_cast<float*>(take(sizes.h_floats * sizeof(float)));
+    b1 = static_cast<float*>(take(sizes.b1_floats * sizeof(float)));
+    b2 = static_cast<float*>(take(sizes.b2_floats * sizeof(float)));
+    y_of = static_cast<int32_t*>(take(sizes.meta_ints(N, rows.n_segs) * sizeof(int32_t)));
+    x_of = y_of + N, height_of = x_of + N, width_of = height_of + N, segments = width_of + N;
+    by_window = segments + rows.n_segs + 1, windows = by_window + N;
+    const size_t bytes = sizes.scratch(N);
+    sc = scratch_carve(take(bytes), bytes, N, sizes.max_k, sizes.need_q8, sizes.need_a4, false, sizes.need_a4);
+    if (sc.round_count) CK(cudaMemsetAsync(sc.round_count, 0, sc.round_count_cap * sizeof(int), st));
+    if (sizes.need_q8) {
+      if (sc.q8_count) CK(cudaMemsetAsync(sc.q8_count, 0, kQ8Tiles * sizeof(int), st));
+      if (sc.side_count) CK(cudaMemsetAsync(sc.side_count, 0, sc.side_count_cap * sizeof(int), st));
+    }
+  }
+
+  // The offloaded vectors (patch and position embeddings, norms, biases), all at once; the patches into b1; the rows'
+  // layout.
+  void upload() {
+    from_disk.resize(sizes.disk_vec_bytes);
+    unsigned char* read = from_disk.data();
+    for (const VisionVec* v : sizes.host_vecs) {
+      auto* dst = static_cast<float*>(take(v->bytes()));
+      const void* src = v->ptr;
+      if (v->on_disk) {
+        m->vision_disk.read_at(v->disk_off, read, v->bytes());
+        src = std::exchange(read, read + align256(v->bytes()));
+      }
+      CK(cudaMemcpyAsync(dst, src, v->bytes(), cudaMemcpyHostToDevice, st));
+      uploaded.emplace(v, dst);
+    }
+    CK(cudaMemcpyAsync(b1, in.patches, size_t(in.n_patches) * size_t(in.patch_dim) * sizeof(float),
+                       cudaMemcpyHostToDevice, st));
+    CK(cudaMemcpyAsync(y_of, rows.meta.data(), rows.meta.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+  }
+
+  const float* on_device(const VisionVec& v) const {
+    return !v.present() ? nullptr : v.offloaded() ? uploaded.at(&v) : v.ptr;
+  }
+
+  // ---- what the blocks are made of: n rows, ld_* apart
+
+  void copy(float* dst, int ld_dst, const float* src, int ld_src, int n, int cols) {
+    CK(cudaMemcpy2DAsync(dst, size_t(ld_dst) * sizeof(float), src, size_t(ld_src) * sizeof(float),
+                         size_t(cols) * sizeof(float), size_t(n), cudaMemcpyDeviceToDevice, st));
+  }
+  void copy(float* dst, const float* src, int n, int cols) {
+    CK(cudaMemcpyAsync(dst, src, size_t(n) * size_t(cols) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+  }
+  void pad(float* row, int n, int cols, int ld) {
+    if (ld > cols) vision_zero_tail(row, n, cols, ld, st);
+  }
+
+  void norm(const VNorm& vn, const float* src, int ld_src, float* dst, int ld_dst, int n, int cols) {
+    if (!vn.present()) {
+      if (dst != src || ld_dst != ld_src) copy(dst, ld_dst, src, ld_src, n, cols);
+    } else if (vn.kind == FLYX_NORM_RMS) {
+      rmsnorm(src, ld_src, on_device(vn.w), vn.offset, vn.eps, dst, ld_dst, n, cols, st);
+      if (vn.b.present()) add_bias(dst, ld_dst, on_device(vn.b), n, cols, st);
+    } else {
+      layernorm(src, ld_src, on_device(vn.w), on_device(vn.b), vn.eps, dst, ld_dst, n, cols, st);
+    }
+  }
+  // The rows x normed where they are (through h).
+  void norm_x(const VNorm& vn, int n, int cols) {
+    if (!vn.present()) return;
+    norm(vn, x, cols, h, cols, n, cols);
+    copy(x, h, n, cols);
+  }
+
+  // The linear, then its bias (vl.N values, or none) onto the output as add_bias adds it (gemm: in a Q8_0 pass, in its
+  // epilogue).
+  void linear(const VisionLin& vl, const VisionVec& bias, const float* src, int ld_src, float* dst, int ld_dst, int n,
+              bool accumulate = false) {
+    if (bias.present() && bias.count != size_t(vl.N))
+      throw std::runtime_error("encode_vision: a linear's bias is not as wide as its outputs");
+    Launch on{st, &sc, vl.a4 ? &a4_inputs : &own_inputs, nullptr, nullptr};
+    const float* b = on_device(bias);
+    if (!vl.offloaded()) return gemm(src, ld_src, vl.w, vl.N, vl.eff_k(), dst, ld_dst, n, accumulate, on, b);
+    gemm(src, ld_src, lins.next(vl), vl.N, vl.eff_k(), dst, ld_dst, n, accumulate, on, b);
+    lins.launched();
+  }
+  // A block's last linear, onto the rows x: scaled by its LayerScale where it has one.
+  void add_linear(const VisionLin& vl, const VisionVec& bias, const VisionVec& layer_scale, const float* src,
+                  int ld_src, int cols) {
+    if (!layer_scale.present()) return linear(vl, bias, src, ld_src, x, cols, R, true);
+    linear(vl, bias, src, ld_src, h, cols, R);
+    vision_residual_add(x, h, on_device(layer_scale), R, cols, st);
+  }
+
+  // ---- the blocks, on the R rows x
+
+  void embed(const VisionStemBlock& s) {
+    const int H = s.hidden, patches = in.n_patches;
+    float* patch_rows = rows.images.empty() ? x : h;
+    gemm_f32(b1, s.in_dim, on_device(s.patch_w), H, s.in_dim, patch_rows, H, patches, false, st);
+    if (s.patch_b.present()) add_bias(patch_rows, H, on_device(s.patch_b), patches, H, st);
+    if (rows.images.empty()) {
+      add_positions(s, 0, patches);
+    } else {  // each image's class row, then its patches
+      for (int g = 0; g < rows.n_segs; ++g) {
+        const int first = rows.images[g], count = rows.images[g + 1] - first - 1;
+        float* dst = x + size_t(first) * H;
+        copy(dst, on_device(s.cls_token), 1, H);
+        if (s.cls_position.present()) add_bias(dst, H, on_device(s.cls_position), 1, H, st);
+        copy(dst + H, h + size_t(first - g) * H, count, H);
+        add_positions(s, first + 1, count);
+      }
+    }
+    norm_x(s.pre_norm, rows.N, H);
+    R = rows.N;
+    width = H;
+  }
+
+  void add_positions(const VisionStemBlock& s, int first, int count) {
+    if (!s.pos_w.present()) return;
+    float* dst = x + size_t(first) * s.hidden;
+    if (s.pos_mode == FLYX_VPOS_ADD_FIXED) {
+      vision_pos_embed_add(dst, on_device(s.pos_w), s.pos_rows, s.hidden, count, st);
+    } else if (s.pos_mode == FLYX_VPOS_BILINEAR_2D || s.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL ||
+               s.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO) {
+      vision_pos_embed_bilinear_add(dst, on_device(s.pos_w), s.pos_grid_h, s.pos_grid_w, s.hidden, y_of + first,
+                                    x_of + first, height_of + first, width_of + first, count, st,
+                                    s.pos_mode != FLYX_VPOS_BILINEAR_2D,
+                                    s.pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO);
+    }
+  }
+
+  void attention(const VitAttnBlock& a) {
+    const AttnWidths w(a);
+    const int pw = w.heads;
+    norm(a.norm, x, a.hidden, h, w.in, R, a.hidden);
+    pad(h, R, a.hidden, w.in);
+    linear(a.w_qkv, a.qkv_b, h, w.in, b1, 3 * pw, R);
+    norm_heads(a, a.q_norm, b1);
+    norm_heads(a, a.k_norm, b1 + pw);
+    if (a.rope_mode != FLYX_VROPE_NONE)
+      vision_rope_2d(b1, 3 * pw, 0, pw, a.nh, a.hd, a.theta, y_of, x_of, R, st, a.rope_mode);
+    const float scale = 1.f / std::sqrt(float(a.hd));
+    if (a.window > 0) {  // by window: the rows gathered into b2, attended into h, put back in their order in b2
+      vision_permute_rows(b1, 3 * pw, by_window, R, 3 * pw, b2, 3 * pw, false, st);
+      vision_attention(b2, 3 * pw, 0, pw, 2 * pw, a.nh, a.hd, windows, rows.n_wins, R, scale, h, pw, st);
+      vision_permute_rows(h, pw, by_window, R, pw, b2, w.out, true, st);
+    } else {
+      vision_attention(b1, 3 * pw, 0, pw, 2 * pw, a.nh, a.hd, segments, rows.n_segs, R, scale, b2, w.out, st);
+    }
+    pad(b2, R, pw, w.out);
+    add_linear(a.w_o, a.o_b, a.layer_scale, b2, w.out, a.hidden);
+  }
+  // The rows' queries or keys (`qk`, 3 nh hd apart), each head normed, through b2.
+  void norm_heads(const VitAttnBlock& a, const VNorm& vn, float* qk) {
+    if (!vn.present()) return;
+    const int pw = a.nh * a.hd;
+    copy(b2, pw, qk, 3 * pw, R, pw);
+    norm(vn, b2, a.hd, b2, a.hd, R * a.nh, a.hd);
+    copy(qk, 3 * pw, b2, pw, R, pw);
+  }
+
+  void mlp(const VitMlpBlock& f) {
+    const MlpWidths w(f);
+    const size_t values = size_t(R) * size_t(w.inner);
+    norm(f.norm, x, f.hidden, h, w.in, R, f.hidden);
+    pad(h, R, f.hidden, w.in);
+    linear(f.w_fc1, f.fc1_b, h, w.in, b1, w.inner, R);
+    pad(b1, R, f.inter, w.inner);
+    if (f.gated) {
+      linear(f.w_gate, f.gate_b, h, w.in, b2, w.inner, R);
+      pad(b2, R, f.inter, w.inner);
+      vact_gated(b2, b1, b1, values, f.act, st);
+    } else {
+      vact_apply(b1, values, f.act, st);
+    }
+    add_linear(f.w_fc2, f.fc2_b, f.layer_scale, b1, w.inner, f.hidden);
+  }
+
+  void merge(const VisionMergeBlock& g) {
+    const MergeWidths w(g);
+    if (!rows.images.empty()) {  // the class rows left out
+      for (int i = 0; i < rows.n_segs; ++i) {
+        const int first = rows.images[i], count = rows.images[i + 1] - first - 1;
+        copy(h + size_t(first - i) * g.in_hidden, x + size_t(first + 1) * g.in_hidden, count, g.in_hidden);
+      }
+      R = in.n_patches;
+      copy(x, h, R, g.in_hidden);
+    }
+    if (!g.post_norm) norm_x(g.norm, R, g.in_hidden);
+    if (R % w.group != 0) throw std::runtime_error("encode_vision: patch count not divisible by merge_size^2");
+    R /= w.group;
+    const float* merged = x;  // side by side as the rows lie, but for:
+    if (g.merge_mode == FLYX_VMERGE_SPATIAL_INTERLEAVE) {
+      vision_interleave_blocks(x, R, w.group, g.in_hidden, b2, st);
+      merged = b2;
+    } else if (g.merge_mode == FLYX_VMERGE_AVG_POOL_2D) {
+      vision_avg_pool_blocks(x, R, w.group, g.in_hidden, b2, st);
+      merged = b2;
+    }
+    if ((g.post_norm && g.norm.present()) || w.in > w.merged) {
+      if (g.post_norm) norm(g.norm, merged, w.merged, h, w.in, R, w.merged);
+      else copy(h, w.in, merged, w.merged, R, w.merged);
+      pad(h, R, w.merged, w.in);
+      merged = h;
+    }
+    const bool fc1 = g.w_fc1.present(), fc2 = g.w_fc2.present();
+    if (fc1 && fc2) {
+      linear(g.w_fc1, g.fc1_b, merged, w.in, b1, w.mid, R);
+      pad(b1, R, g.merge_hidden, w.mid);
+      vact_apply(b1, size_t(R) * size_t(w.mid), g.act, st);
+      if (w.mid2) {  // out = out_norm(fc3(act2(fc2(...)))), fc2's outputs in b2 (merged read)
+        linear(g.w_fc2, g.fc2_b, b1, w.mid, b2, w.mid2, R);
+        pad(b2, R, g.fc2_out, w.mid2);
+        vact_apply(b2, size_t(R) * size_t(w.mid2), g.act2, st);
+        linear(g.w_fc3, g.fc3_b, b2, w.mid2, x, g.out_hidden, R);
+        norm_x(g.out_norm, R, g.out_hidden);
+      } else {
+        linear(g.w_fc2, g.fc2_b, b1, w.mid, x, g.out_hidden, R);
+      }
+    } else if (fc1 || fc2) {
+      linear(fc2 ? g.w_fc2 : g.w_fc1, fc2 ? g.fc2_b : g.fc1_b, merged, w.in, b1, g.out_hidden, R);
+      copy(x, b1, R, g.out_hidden);
+    } else if (merged != x) {
+      copy(x, merged, R, w.merged);
+    }
+    width = g.out_hidden;
+  }
+
+  flyx_plan* const p;
+  flyx_bmodel* const m;
+  const flyx_vision_input& in;
+  const VisionStemBlock& stem;
+  VisionRows rows;
+  const VisionArena sizes;
+
+  std::unique_lock<std::mutex> workspace;
+  std::vector<unsigned char> from_disk;  // the vectors on the disk, until their copies are done
+  EncodeMemory arena_memory, slot_memory;
+  CudaStream st;
+  StagedLins lins;
+
+  bool borrowed = false;           // the arena is the prompt passes' workspace
+  unsigned char* arena = nullptr;  // what of it is not taken yet
+  unsigned char* slots = nullptr;
+  int n_slots = 0;
+  float *x = nullptr, *h = nullptr, *b1 = nullptr, *b2 = nullptr;
+  int32_t *y_of = nullptr, *x_of = nullptr, *height_of = nullptr, *width_of = nullptr;  // rows.meta on the device
+  int32_t *segments = nullptr, *by_window = nullptr, *windows = nullptr;
+  Scratch sc;
+  std::unordered_map<const VisionVec*, const float*> uploaded;
+  // A linear's inputs are in NVFP4 where its weights were calibrated for them (VisionLin::a4), whatever the prompt
+  // passes' are.
+  const KernelOptions a4_inputs = with_fp4_inputs(true), own_inputs = with_fp4_inputs(false);
+  KernelOptions with_fp4_inputs(bool on) const {
+    KernelOptions o = m->opt.kernels;
+    o.prefill_fp4 = on;
+    return o;
+  }
+  int R = 0, width = 0;  // the rows and their values
+};
 
 }  // namespace
 
@@ -183,726 +828,16 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
   if (in->n_patches <= 0 || in->n_patches > p->max_rows || in->n_grids <= 0)
     return fail("encode_vision: invalid patch or grid count");
   return guarded([&] {
-    flyx_bmodel* m = p->m;
-    const int patches = in->n_patches;
-    const auto& stem = std::get<VisionStemBlock>(*p->block.front());
-    const auto class_segments = stem.cls_token.present() ? flyx::ops::vision_class_segments(*in)
-                                                          : std::vector<int32_t>{};
-    const int N = class_segments.empty() ? patches : class_segments.back();
-    for (const Block* blk : p->block)
-      if (const auto* st = std::get_if<VisionStemBlock>(blk); st && in->patch_dim != st->in_dim)
-        throw std::runtime_error("encode_vision: patch_dim mismatch (" + std::to_string(in->patch_dim) + " vs " +
-                                 std::to_string(st->in_dim) + ")");
-    const VisionArena sizes = size_vision_arena(p, N, patches);
-    if (N > vision_kernel_rows(sizes))
-      throw std::runtime_error("encode_vision: " + std::to_string(N) + " rows past the " +
-                               std::to_string(vision_kernel_rows(sizes)) + " the encoder's kernels run");
-    const int merge_size = sizes.merge_size, max_k = sizes.max_k;
-    const size_t x_floats = sizes.x_floats, h_floats = sizes.h_floats, b1_floats = sizes.b1_floats,
-                 b2_floats = sizes.b2_floats;
-    const bool need_q8 = sizes.need_q8, need_a4 = sizes.need_a4;
-    const std::vector<const VisionVec*>& host_vecs = sizes.host_vecs;
-    const size_t disk_vec_bytes = sizes.disk_vec_bytes;
-    const std::vector<const VisionLin*>& host_lins = sizes.host_lins;
-    const bool any_disk_lins = sizes.any_disk_lins;
-    auto align256 = [](size_t b) { return VisionArena::align256(b); };
-
-    // Precompute spatial coordinates and per-row grid dims on host (spatial-merge block order).
-    std::vector<int32_t> coords_h, coords_w, row_gh, row_gw;
-    coords_h.reserve(size_t(N));
-    coords_w.reserve(size_t(N));
-    row_gh.reserve(size_t(N));
-    row_gw.reserve(size_t(N));
-    for (int g = 0; g < in->n_grids; ++g) {
-      const int T = in->grid_thw[g * 3 + 0];
-      const int H = in->grid_thw[g * 3 + 1];
-      const int W = in->grid_thw[g * 3 + 2];
-      if (T <= 0 || H <= 0 || W <= 0 || (H % merge_size) != 0 || (W % merge_size) != 0)
-        throw std::runtime_error("encode_vision: grid_thw dimensions invalid or not divisible by merge_size");
-      if (!class_segments.empty()) {
-        coords_h.push_back(-1);
-        coords_w.push_back(-1);
-        row_gh.push_back(H);
-        row_gw.push_back(W);
-      }
-      const int bh_n = H / merge_size, bw_n = W / merge_size;
-      for (int t = 0; t < T; ++t)
-        for (int bh = 0; bh < bh_n; ++bh)
-          for (int bw = 0; bw < bw_n; ++bw)
-            for (int mh = 0; mh < merge_size; ++mh)
-              for (int mw = 0; mw < merge_size; ++mw) {
-                coords_h.push_back(bh * merge_size + mh);
-                coords_w.push_back(bw * merge_size + mw);
-                row_gh.push_back(H);
-                row_gw.push_back(W);
-              }
-    }
-    if (int(coords_h.size()) != N)
-      throw std::runtime_error("encode_vision: grid_thw total patches (" + std::to_string(coords_h.size()) +
-                               ") != n_patches (" + std::to_string(N) + ")");
-    std::vector<int32_t> cu_host;
-    int n_segs = 1;
-    if (!class_segments.empty()) {
-      cu_host = class_segments;
-      n_segs = in->n_grids;
-    } else if (in->n_segs > 0) {
-      if (!in->cu_seqlens) throw std::runtime_error("encode_vision: n_segs > 0 with null cu_seqlens");
-      n_segs = in->n_segs;
-      cu_host.assign(in->cu_seqlens, in->cu_seqlens + n_segs + 1);
-      for (int i = 0; i <= n_segs; ++i) {
-        if (cu_host[size_t(i)] < 0 || cu_host[size_t(i)] > N ||
-            (i > 0 && cu_host[size_t(i)] < cu_host[size_t(i - 1)]))
-          throw std::runtime_error("encode_vision: cu_seqlens out of range or non-monotonic");
-      }
-    } else {
-      cu_host = {0, N};
-    }
-    // A windowed attention's rows by window (the same for each windowed block: one window size an encoder).
-    std::vector<int32_t> win_order, win_bounds;
-    if (sizes.window > 0) {
-      if (!class_segments.empty()) throw std::runtime_error("encode_vision: attention windows beside class rows");
-      flyx::ops::vision_window_order(in->grid_thw, in->n_grids, merge_size, sizes.window, &win_order, &win_bounds);
-      if (int(win_order.size()) != N) throw std::runtime_error("encode_vision: the windows hold other rows");
-    }
-    const int n_wins = win_bounds.empty() ? 0 : int(win_bounds.size()) - 1;
-
-    const size_t sc_bytes = scratch_bytes(N, max_k, need_q8, need_a4, false, need_a4);
-    const size_t base_bytes = sizes.base_bytes(N, n_segs);
-    const size_t slot_stride = sizes.slot_stride();
-
-    // Acquire prefill_mu FIRST and declare all host/device buffers BEFORE event/stream/thread guards so reverse
-    // destruction runs strictly in order on both normal return and exceptions:
-    //   1. join disk IO thread -> 2. sync & destroy CUDA streams -> 3. destroy CUDA events ->
-    //   4. free disk_chunks / meta_host / disk_vec_buf / fallback / device guards -> 5. release prefill_mu.
-    std::lock_guard lock(m->prefill_mu);
-
-    constexpr size_t kDiskChunkBytes = size_t(8) << 20;  // 8 MiB per host ring slot -> <= 16 MiB total pinned ring
-    unsigned char* host_ring = nullptr;
-    size_t host_ring_stride = 0;
-    std::vector<unsigned char> host_ring_fallback;
-    std::vector<unsigned char> disk_vec_buf;
-    std::vector<int32_t> meta_host;
-    struct DiskChunk {
-      uint64_t disk_off = 0;
-      size_t gpu_off = 0;
-      size_t bytes = 0;
-    };
-    std::vector<DiskChunk> disk_chunks;
-
-    struct AllocGuard {
-      void* ptr = nullptr;
-      ~AllocGuard() {
-        if (ptr) cudaFree(ptr);
-      }
-    } own_mem, stage_mem;
-
-    // On unified paged models (2 MiB VMM granules at pieces_floor() instead of monolithic cudaMalloc at
-    // kPagedFloor), allocate transient vision scratch as VMM granules (reusing idle device_pool() handles
-    // and trimming temporary growth back to the driver on exit) so VRAM-filling MoE models never hit a
-    // spurious WDDM kPagedFloor OOM when hundreds of MiB remain above pieces_floor().
-    struct VmmVisionGuard {
-      VmmDemandBuf buf;
-      paged::PagePool* pool = nullptr;
-      size_t prev_free = 0;
-      void* alloc(paged::PagePool* p, size_t bytes) {
-        release();
-        if (bytes == 0) return nullptr;
-        const size_t gran = p ? p->granule() : vmm_granularity();
-        const size_t need = (bytes + gran - 1) / gran * gran;
-        const size_t pooled = p ? p->free_bytes() : 0;
-        const size_t from_driver = need > pooled ? (need - pooled) : 0;
-        if (from_driver > 0) device_room(from_driver, pieces_floor());
-        pool = p;
-        prev_free = pool ? pool->free_bytes() : 0;
-        void* base = buf.reserve(-1, need, nullptr, "vision_scratch", pool);
-        try {
-          buf.ensure(need);
-        } catch (...) {
-          release();
-          throw;
-        }
-        return base;
-      }
-      void release() noexcept {
-        buf.release();
-        if (pool) {
-          try {
-            pool->trim(prev_free);
-          } catch (...) {
-          }
-          pool = nullptr;
-        }
-      }
-      ~VmmVisionGuard() { release(); }
-    } vmm_mem;
-
-    struct EventGuard {
-      cudaEvent_t ev = nullptr;
-      ~EventGuard() {
-        if (ev) cudaEventDestroy(ev);
-      }
-    } copy_done[2], comp_done[2], chunk_dma_done[2];
-
-    struct StreamGuard {
-      cudaStream_t st = nullptr;
-      ~StreamGuard() {
-        if (st) {
-          cudaStreamSynchronize(st);
-          cudaStreamDestroy(st);
-        }
-      }
-    } sg, dma_sg;
-
-    struct DiskIoState {
-      std::mutex mu;
-      std::condition_variable cv;
-      int64_t io_done[2] = {-1, -1};
-      int64_t dma_recorded[2] = {-1, -1};
-      bool stop = false;
-      std::exception_ptr err;
-      std::thread th;
-      ~DiskIoState() {
-        {
-          std::lock_guard<std::mutex> lk(mu);
-          stop = true;
-        }
-        cv.notify_all();
-        if (th.joinable()) th.join();
-      }
-    } disk_io;
-
-    CK(cudaStreamCreateWithFlags(&sg.st, cudaStreamNonBlocking));
-    if (!host_lins.empty()) {
-      CK(cudaStreamCreateWithFlags(&dma_sg.st, cudaStreamNonBlocking));
-      for (int i = 0; i < 2; ++i) {
-        CK(cudaEventCreateWithFlags(&copy_done[i].ev, cudaEventDisableTiming));
-        CK(cudaEventCreateWithFlags(&comp_done[i].ev, cudaEventDisableTiming));
-        if (any_disk_lins) CK(cudaEventCreateWithFlags(&chunk_dma_done[i].ev, cudaEventDisableTiming));
-      }
-    }
-
-    unsigned char* arena = nullptr;
-    unsigned char* stage_base = nullptr;
-    int n_slots = 0;
-    bool borrowed = false;
-    void* prefill_base = m->prefill_vmm_ptr
-                             ? m->prefill_vmm_ptr
-                             : (!m->prefill_allocs.empty() ? m->prefill_allocs[0] : nullptr);
-    auto claim_prefill = [&]() {
-      if (m->prefill_ev) CK(cudaStreamWaitEvent(sg.st, m->prefill_ev, 0));
-      if (dma_sg.st && m->prefill_ev) CK(cudaStreamWaitEvent(dma_sg.st, m->prefill_ev, 0));
-      m->prefill_dirty = true;
-      arena = static_cast<unsigned char*>(prefill_base);
-      borrowed = true;
-    };
-
-    const bool use_paged_vmm = m->paged != nullptr && vmm_supported();
-    const size_t base_aligned = (base_bytes + 255) & ~size_t(255);
-    if (prefill_base && m->prefill_bytes >= base_bytes) {
-      claim_prefill();
-      if (!host_lins.empty()) {
-        if (m->prefill_bytes >= base_bytes + 2 * slot_stride) {
-          stage_base = arena + base_bytes;
-          n_slots = 2;
-        } else if (m->prefill_bytes >= base_bytes + slot_stride) {
-          stage_base = arena + base_bytes;
-          n_slots = 1;
-        }
-      }
-    } else if (use_paged_vmm) {
-      paged::PagePool* pool = &m->paged->device_pool();
-      if (!host_lins.empty()) {
-        try {
-          arena = static_cast<unsigned char*>(vmm_mem.alloc(pool, base_aligned + 2 * slot_stride));
-          stage_base = arena + base_aligned;
-          n_slots = 2;
-        } catch (const OutOfDeviceMemory&) {
-          arena = static_cast<unsigned char*>(vmm_mem.alloc(pool, base_aligned + slot_stride));
-          stage_base = arena + base_aligned;
-          n_slots = 1;
-        }
-      } else {
-        arena = static_cast<unsigned char*>(vmm_mem.alloc(pool, base_bytes));
-      }
-    } else {
-      own_mem.ptr = device_malloc(base_bytes);
-      arena = static_cast<unsigned char*>(own_mem.ptr);
-    }
-
-    if (!host_lins.empty() && n_slots == 0) {
-      if (use_paged_vmm) {
-        paged::PagePool* pool = &m->paged->device_pool();
-        try {
-          stage_base = static_cast<unsigned char*>(vmm_mem.alloc(pool, 2 * slot_stride));
-          n_slots = 2;
-        } catch (const OutOfDeviceMemory&) {
-          stage_base = static_cast<unsigned char*>(vmm_mem.alloc(pool, slot_stride));
-          n_slots = 1;
-        }
-      } else {
-        try {
-          stage_mem.ptr = device_malloc(2 * slot_stride);
-          stage_base = static_cast<unsigned char*>(stage_mem.ptr);
-          n_slots = 2;
-        } catch (const OutOfDeviceMemory&) {
-          stage_mem.ptr = device_malloc(slot_stride);
-          stage_base = static_cast<unsigned char*>(stage_mem.ptr);
-          n_slots = 1;
-        }
-      }
-    }
-
-    // Lazily allocate a compact 2-slot pinned host ring (<= 16 MiB total) on first disk encode_vision().
-    // 0 bytes locked at load / plan_memory / pure-text time; avoids per-image WDDM pin/unpin overhead.
-    if (any_disk_lins && n_slots > 0 && slot_stride > 0) {
-      host_ring_stride = std::min(slot_stride, kDiskChunkBytes);
-      const size_t need_host = 2 * host_ring_stride;
-      if (m->vision_disk_stage_bytes < need_host) {
-        if (m->vision_disk_stage) {
-          m->host_bytes -= std::min(m->host_bytes, m->vision_disk_stage_bytes);
-          cudaFreeHost(m->vision_disk_stage);
-          m->vision_disk_stage = nullptr;
-          m->vision_disk_stage_bytes = 0;
-        }
-        void* hp = nullptr;
-        if (cuda_alloc_pinned(&hp, need_host, cudaHostAllocDefault) == cudaSuccess) {
-          m->vision_disk_stage = hp;
-          m->vision_disk_stage_bytes = need_host;
-          m->host_bytes += need_host;
-        } else {
-          cudaGetLastError();
-        }
-      }
-      if (m->vision_disk_stage && m->vision_disk_stage_bytes >= need_host) {
-        host_ring = static_cast<unsigned char*>(m->vision_disk_stage);
-      } else {
-        host_ring_fallback.resize(need_host);
-        host_ring = host_ring_fallback.data();
-      }
-    }
-
-    size_t off = 0;
-    auto take = [&](size_t bytes) -> void* {
-      void* ptr = arena + off;
-      off += align256(bytes);
-      return ptr;
-    };
-    float* x = static_cast<float*>(take(x_floats * sizeof(float)));
-    float* h = static_cast<float*>(take(h_floats * sizeof(float)));
-    float* b1 = static_cast<float*>(take(b1_floats * sizeof(float)));
-    float* b2 = static_cast<float*>(take(b2_floats * sizeof(float)));
-    int32_t* meta = static_cast<int32_t*>(take(sizes.meta_ints(N, n_segs) * sizeof(int32_t)));
-    int32_t* d_ch = meta;
-    int32_t* d_cw = d_ch + N;
-    int32_t* d_gh = d_cw + N;
-    int32_t* d_gw = d_gh + N;
-    int32_t* d_cu = d_gw + N;
-    int32_t* d_win_order = d_cu + n_segs + 1;  // windowed: N rows, then the windows' n_wins + 1 bounds
-    int32_t* d_win_bounds = d_win_order + N;
-    void* sc_mem = take(sc_bytes);
-    Scratch sc = scratch_carve(sc_mem, sc_bytes, N, max_k, need_q8, need_a4, false, need_a4);
-    if (sc.round_count) CK(cudaMemsetAsync(sc.round_count, 0, sc.round_count_cap * sizeof(int), sg.st));
-    if (need_q8) {
-      if (sc.q8_count) CK(cudaMemsetAsync(sc.q8_count, 0, kQ8Tiles * sizeof(int), sg.st));
-      if (sc.side_count) CK(cudaMemsetAsync(sc.side_count, 0, sc.side_count_cap * sizeof(int), sg.st));
-    }
-
-    // Upload all offloaded float32 vision vectors (patch_w, pos_w, norms, biases) once at pass start.
-    std::unordered_map<const VisionVec*, float*> vec_dev;
-    if (!host_vecs.empty()) {
-      if (disk_vec_bytes > 0) disk_vec_buf.resize(disk_vec_bytes);
-      size_t disk_off_cur = 0;
-      vec_dev.reserve(host_vecs.size());
-      for (const VisionVec* v : host_vecs) {
-        auto* dst = static_cast<float*>(take(v->bytes()));
-        if (v->on_disk) {
-          unsigned char* src = disk_vec_buf.data() + disk_off_cur;
-          disk_off_cur += align256(v->bytes());
-          m->vision_disk.read_at(v->disk_off, src, v->bytes());
-          CK(cudaMemcpyAsync(dst, src, v->bytes(), cudaMemcpyHostToDevice, sg.st));
-        } else {
-          CK(cudaMemcpyAsync(dst, v->ptr, v->bytes(), cudaMemcpyHostToDevice, sg.st));
-        }
-        vec_dev.emplace(v, dst);
-      }
-    }
-    auto dev_vec = [&](const VisionVec& v) -> const float* {
-      if (!v.present()) return nullptr;
-      if (!v.offloaded()) return v.ptr;
-      return vec_dev.at(&v);
-    };
-
-    Launch L{sg.st, &sc, &m->opt.kernels, nullptr, nullptr};
-
-    // Upload patches and metadata to device.
-    CK(cudaMemcpyAsync(b1, in->patches, size_t(patches) * size_t(in->patch_dim) * sizeof(float), cudaMemcpyHostToDevice,
-                       sg.st));
-    meta_host.resize(size_t(4 * N + n_segs + 1) + win_order.size() + win_bounds.size());
-    std::memcpy(meta_host.data(), coords_h.data(), size_t(N) * sizeof(int32_t));
-    std::memcpy(meta_host.data() + N, coords_w.data(), size_t(N) * sizeof(int32_t));
-    std::memcpy(meta_host.data() + 2 * N, row_gh.data(), size_t(N) * sizeof(int32_t));
-    std::memcpy(meta_host.data() + 3 * N, row_gw.data(), size_t(N) * sizeof(int32_t));
-    std::memcpy(meta_host.data() + 4 * N, cu_host.data(), size_t(n_segs + 1) * sizeof(int32_t));
-    std::copy(win_order.begin(), win_order.end(), meta_host.begin() + (4 * N + n_segs + 1));
-    std::copy(win_bounds.begin(), win_bounds.end(), meta_host.begin() + (5 * N + n_segs + 1));
-    CK(cudaMemcpyAsync(meta, meta_host.data(), meta_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice, sg.st));
-
-    // Carve device Lin pointers inside GPU staging slot `dst`, optionally queueing async H2D copies from pinned host.
-    auto bind_staged_lin = [&](const VisionLin& vl, unsigned char* dst, bool copy_host) -> Lin {
-      size_t off_s = 0;
-      auto carve = [&](size_t bytes, const void* src) -> void* {
-        void* q = dst + off_s;
-        off_s += align256(bytes);
-        if (copy_host && bytes) CK(cudaMemcpyAsync(q, src, bytes, cudaMemcpyHostToDevice, dma_sg.st));
-        return q;
-      };
-      const size_t ke = size_t(vl.eff_k());
-      Lin out{};
-      const bool is_packed = copy_host ? vl.w.packed() : (vl.disk_kind == VisionLin::kDiskPacked);
-      const bool is_nvfp4 = copy_host ? (vl.w.q != nullptr) : (vl.disk_kind == VisionLin::kDiskNvfp4);
-      const bool is_bf16 = copy_host ? (vl.w.w != nullptr) : (vl.disk_kind == VisionLin::kDiskBf16);
-      if (is_packed) {
-        out.blk.reserve(vl.w.blk.size());
-        for (const BlockMat& bm : vl.w.blk) {
-          const BlockLayout lo = blocks_layout(bm.dtype);
-          const size_t per_row = ke / size_t(lo.values);
-          const size_t db = size_t(bm.rows) * per_row * size_t(lo.stride);
-          const size_t sb = size_t(bm.rows) * per_row * size_t(lo.scales) * sizeof(uint16_t);
-          auto* d_data = static_cast<uint8_t*>(carve(db, bm.data));
-          auto* d_scales = static_cast<uint16_t*>(carve(sb, bm.scales));
-          out.blk.push_back(BlockMat{d_data, d_scales, bm.dtype, bm.rows, bm.q8});
-        }
-      } else if (is_nvfp4) {
-        out.q = static_cast<uint8_t*>(carve(size_t(vl.N) * ke / 2, vl.w.q));
-        out.s = static_cast<uint8_t*>(carve(size_t(vl.N) * ke / 16, vl.w.s));
-        out.rs = static_cast<float*>(carve(size_t(vl.N) * sizeof(float), vl.w.rs));
-      } else if (is_bf16) {
-        out.w = static_cast<bf16*>(carve(size_t(vl.N) * ke * sizeof(bf16), vl.w.w));
-      }
-      return out;
-    };
-
-    // Flatten disk linears into <= 8 MiB chunks so the pinned host ring stays <= 16 MiB regardless of linear size.
-    std::vector<std::pair<size_t, size_t>> lin_chunk_range;  // [begin, end) in disk_chunks per host_lins entry
-    if (any_disk_lins) {
-      lin_chunk_range.resize(host_lins.size());
-      for (size_t i = 0; i < host_lins.size(); ++i) {
-        const size_t b = disk_chunks.size();
-        const VisionLin& vl = *host_lins[i];
-        if (vl.on_disk) {
-          for (size_t pos = 0; pos < vl.disk_bytes; pos += host_ring_stride) {
-            const size_t nb = std::min(host_ring_stride, vl.disk_bytes - pos);
-            disk_chunks.push_back(DiskChunk{vl.disk_off + pos, pos, nb});
-          }
-        }
-        lin_chunk_range[i] = {b, disk_chunks.size()};
-      }
-      int cur_dev = 0;
-      CK(cudaGetDevice(&cur_dev));
-      disk_io.th = std::thread([&, cur_dev]() {
-        try {
-          CK(cudaSetDevice(cur_dev));
-          for (size_t c = 0; c < disk_chunks.size(); ++c) {
-            const int hs = int(c & 1);
-            if (c >= 2) {
-              const int64_t prev = int64_t(c) - 2;
-              {
-                std::unique_lock<std::mutex> lk(disk_io.mu);
-                disk_io.cv.wait(lk, [&]() { return disk_io.stop || disk_io.dma_recorded[hs] >= prev; });
-                if (disk_io.stop) return;
-              }
-              CK(cudaEventSynchronize(chunk_dma_done[hs].ev));
-            }
-            const DiskChunk& ch = disk_chunks[c];
-            m->vision_disk.read_at(ch.disk_off, host_ring + size_t(hs) * host_ring_stride, ch.bytes);
-            {
-              std::lock_guard<std::mutex> lk(disk_io.mu);
-              disk_io.io_done[hs] = int64_t(c);
-            }
-            disk_io.cv.notify_all();
-          }
-        } catch (...) {
-          {
-            std::lock_guard<std::mutex> lk(disk_io.mu);
-            disk_io.err = std::current_exception();
-          }
-          disk_io.cv.notify_all();
-        }
-      });
-    }
-
-    Lin staged[2];
-    auto kick_dma = [&](size_t idx) {
-      const int s = n_slots == 2 ? int(idx & 1) : 0;
-      const VisionLin& vl = *host_lins[idx];
-      if (int64_t(idx) >= n_slots) CK(cudaStreamWaitEvent(dma_sg.st, comp_done[s].ev, 0));
-      unsigned char* gpu_dst = stage_base + size_t(s) * slot_stride;
-      if (vl.on_disk) {
-        const auto [cb, ce] = lin_chunk_range[idx];
-        for (size_t c = cb; c < ce; ++c) {
-          const int hs = int(c & 1);
-          {
-            std::unique_lock<std::mutex> lk(disk_io.mu);
-            disk_io.cv.wait(lk, [&]() { return disk_io.err != nullptr || disk_io.io_done[hs] == int64_t(c); });
-            if (disk_io.err) std::rethrow_exception(disk_io.err);
-          }
-          const DiskChunk& ch = disk_chunks[c];
-          unsigned char* host_src = host_ring + size_t(hs) * host_ring_stride;
-          CK(cudaMemcpyAsync(gpu_dst + ch.gpu_off, host_src, ch.bytes, cudaMemcpyHostToDevice, dma_sg.st));
-          CK(cudaEventRecord(chunk_dma_done[hs].ev, dma_sg.st));
-          {
-            std::lock_guard<std::mutex> lk(disk_io.mu);
-            disk_io.dma_recorded[hs] = int64_t(c);
-          }
-          disk_io.cv.notify_all();
-        }
-      }
-      staged[s] = bind_staged_lin(vl, gpu_dst, /*copy_host=*/!vl.on_disk);
-      CK(cudaEventRecord(copy_done[s].ev, dma_sg.st));
-    };
-
-    size_t h_idx = 0;
-    if (!host_lins.empty()) kick_dma(0);
-
-    KernelOptions vopt_no_a4 = m->opt.kernels;
-    vopt_no_a4.prefill_fp4 = false;
-    KernelOptions vopt_a4 = m->opt.kernels;
-    vopt_a4.prefill_fp4 = true;
-    // the linear, then its bias (b: vl.N values, or none) onto the output as add_bias adds it (gemm: in a Q8_0 pass,
-    // in its epilogue)
-    auto run_vlin = [&](const VisionLin& vl, const float* inp, int ldi, float* outp, int ldo, int rows,
-                        bool accumulate, const VisionVec& b) {
-      if (b.present() && b.count != size_t(vl.N))
-        throw std::runtime_error("encode_vision: a linear's bias is not as wide as its outputs");
-      const float* bias = dev_vec(b);
-      const int ke = vl.eff_k();
-      Launch Lv = L;
-      Lv.opt = vl.a4 ? &vopt_a4 : &vopt_no_a4;
-      if (!vl.offloaded()) {
-        gemm(inp, ldi, vl.w, vl.N, ke, outp, ldo, rows, accumulate, Lv, bias);
-        return;
-      }
-      const int slot = n_slots == 2 ? int(h_idx & 1) : 0;
-      if (n_slots == 1 && h_idx > 0) kick_dma(h_idx);
-      CK(cudaStreamWaitEvent(sg.st, copy_done[slot].ev, 0));
-      if (n_slots == 2 && h_idx + 1 < host_lins.size()) kick_dma(h_idx + 1);
-      gemm(inp, ldi, staged[slot], vl.N, ke, outp, ldo, rows, accumulate, Lv, bias);
-      CK(cudaEventRecord(comp_done[slot].ev, sg.st));
-      ++h_idx;
-    };
-
-    auto run_vnorm = [&](const VNorm& vn, const float* src, int lds, float* dst, int ldd, int rows, int dim) {
-      if (!vn.present()) {
-        if (dst != src || ldd != lds)
-          CK(cudaMemcpy2DAsync(dst, size_t(ldd) * sizeof(float), src, size_t(lds) * sizeof(float),
-                               size_t(dim) * sizeof(float), size_t(rows), cudaMemcpyDeviceToDevice, sg.st));
-        return;
-      }
-      if (vn.kind == FLYX_NORM_RMS) {
-        rmsnorm(src, lds, dev_vec(vn.w), vn.offset, vn.eps, dst, ldd, rows, dim, sg.st);
-        if (vn.b.present()) add_bias(dst, ldd, dev_vec(vn.b), rows, dim, sg.st);
-      } else {
-        layernorm(src, lds, dev_vec(vn.w), dev_vec(vn.b), vn.eps, dst, ldd, rows, dim, sg.st);
-      }
-    };
-
-    int cur_rows = N, cur_width = 0;
-    for (const Block* blk : p->block) {
-      if (const auto* st = std::get_if<VisionStemBlock>(blk)) {
-        float* patch_rows = class_segments.empty() ? x : h;
-        gemm_f32(b1, st->in_dim, dev_vec(st->patch_w), st->hidden, st->in_dim, patch_rows, st->hidden, patches, false, sg.st);
-        if (st->patch_b.present()) add_bias(patch_rows, st->hidden, dev_vec(st->patch_b), patches, st->hidden, sg.st);
-        auto add_positions = [&](int start, int count) {
-          float* dst = x + size_t(start) * st->hidden;
-          if (st->pos_mode == FLYX_VPOS_ADD_FIXED && st->pos_w.present())
-            vision_pos_embed_add(dst, dev_vec(st->pos_w), st->pos_rows, st->hidden, count, sg.st);
-          else if ((st->pos_mode == FLYX_VPOS_BILINEAR_2D || st->pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL ||
-                    st->pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO) &&
-                   st->pos_w.present())
-            vision_pos_embed_bilinear_add(dst, dev_vec(st->pos_w), st->pos_grid_h, st->pos_grid_w, st->hidden,
-                                          d_ch + start, d_cw + start, d_gh + start, d_gw + start, count, sg.st,
-                                          st->pos_mode != FLYX_VPOS_BILINEAR_2D,
-                                          st->pos_mode == FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO);
-        };
-        if (class_segments.empty()) {
-          add_positions(0, patches);
-        } else {
-          const size_t row_bytes = size_t(st->hidden) * sizeof(float);
-          for (int g = 0; g < n_segs; ++g) {
-            const int start = class_segments[g], count = class_segments[g + 1] - start - 1;
-            float* dst = x + size_t(start) * st->hidden;
-            CK(cudaMemcpyAsync(dst, dev_vec(st->cls_token), row_bytes, cudaMemcpyDeviceToDevice, sg.st));
-            if (st->cls_position.present()) add_bias(dst, st->hidden, dev_vec(st->cls_position), 1, st->hidden, sg.st);
-            CK(cudaMemcpyAsync(dst + st->hidden, h + size_t(start - g) * st->hidden, count * row_bytes,
-                               cudaMemcpyDeviceToDevice, sg.st));
-            add_positions(start + 1, count);
-          }
-        }
-        if (st->pre_norm.present()) {
-          run_vnorm(st->pre_norm, x, st->hidden, h, st->hidden, N, st->hidden);
-          CK(cudaMemcpyAsync(x, h, size_t(N) * size_t(st->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, sg.st));
-        }
-        cur_rows = N;
-        cur_width = st->hidden;
-      } else if (const auto* va = std::get_if<VitAttnBlock>(blk)) {
-        const int pw = va->nh * va->hd;
-        const int ld_h = std::max(va->hidden, va->w_qkv.eff_k());
-        const int ld_o = std::max(pw, va->w_o.eff_k());
-        run_vnorm(va->norm, x, va->hidden, h, ld_h, cur_rows, va->hidden);
-        if (ld_h > va->hidden) vision_zero_tail(h, cur_rows, va->hidden, ld_h, sg.st);
-        run_vlin(va->w_qkv, h, ld_h, b1, 3 * pw, cur_rows, false, va->qkv_b);
-        auto head_norm = [&](const VNorm& qkn, int off_cols) {
-          if (!qkn.present()) return;
-          CK(cudaMemcpy2DAsync(b2, size_t(pw) * sizeof(float), b1 + off_cols, size_t(3 * pw) * sizeof(float),
-                               size_t(pw) * sizeof(float), size_t(cur_rows), cudaMemcpyDeviceToDevice, sg.st));
-          run_vnorm(qkn, b2, va->hd, b2, va->hd, cur_rows * va->nh, va->hd);
-          CK(cudaMemcpy2DAsync(b1 + off_cols, size_t(3 * pw) * sizeof(float), b2, size_t(pw) * sizeof(float),
-                               size_t(pw) * sizeof(float), size_t(cur_rows), cudaMemcpyDeviceToDevice, sg.st));
-        };
-        head_norm(va->q_norm, 0);
-        head_norm(va->k_norm, pw);
-        if (va->rope_mode != FLYX_VROPE_NONE)
-          vision_rope_2d(b1, 3 * pw, 0, pw, va->nh, va->hd, va->theta, d_ch, d_cw, cur_rows, sg.st, va->rope_mode);
-        const float scale = 1.f / std::sqrt(float(va->hd));
-        if (va->window > 0) {  // by window: the rows gathered into b2, attended into h, put back in their order in b2
-          vision_permute_rows(b1, 3 * pw, d_win_order, cur_rows, 3 * pw, b2, 3 * pw, false, sg.st);
-          vision_attention(b2, 3 * pw, 0, pw, 2 * pw, va->nh, va->hd, d_win_bounds, n_wins, cur_rows, scale, h, pw,
-                           sg.st);
-          vision_permute_rows(h, pw, d_win_order, cur_rows, pw, b2, ld_o, true, sg.st);
-        } else {
-          vision_attention(b1, 3 * pw, 0, pw, 2 * pw, va->nh, va->hd, d_cu, n_segs, cur_rows, scale, b2, ld_o, sg.st);
-        }
-        if (ld_o > pw) vision_zero_tail(b2, cur_rows, pw, ld_o, sg.st);
-        if (va->layer_scale.present()) {
-          run_vlin(va->w_o, b2, ld_o, h, va->hidden, cur_rows, false, va->o_b);
-          vision_residual_add(x, h, dev_vec(va->layer_scale), cur_rows, va->hidden, sg.st);
-        } else {
-          run_vlin(va->w_o, b2, ld_o, x, va->hidden, cur_rows, true, va->o_b);
-        }
-      } else if (const auto* vf = std::get_if<VitMlpBlock>(blk)) {
-        const int ld_h = std::max({vf->hidden, vf->w_fc1.eff_k(), vf->gated ? vf->w_gate.eff_k() : 0});
-        const int ld_i = std::max(vf->inter, vf->w_fc2.eff_k());
-        run_vnorm(vf->norm, x, vf->hidden, h, ld_h, cur_rows, vf->hidden);
-        if (ld_h > vf->hidden) vision_zero_tail(h, cur_rows, vf->hidden, ld_h, sg.st);
-        run_vlin(vf->w_fc1, h, ld_h, b1, ld_i, cur_rows, false, vf->fc1_b);
-        if (ld_i > vf->inter) vision_zero_tail(b1, cur_rows, vf->inter, ld_i, sg.st);
-        if (vf->gated) {
-          run_vlin(vf->w_gate, h, ld_h, b2, ld_i, cur_rows, false, vf->gate_b);
-          if (ld_i > vf->inter) vision_zero_tail(b2, cur_rows, vf->inter, ld_i, sg.st);
-          vact_gated(b2, b1, b1, size_t(cur_rows) * size_t(ld_i), vf->act, sg.st);
-        } else {
-          vact_apply(b1, size_t(cur_rows) * size_t(ld_i), vf->act, sg.st);
-        }
-        if (vf->layer_scale.present()) {
-          run_vlin(vf->w_fc2, b1, ld_i, h, vf->hidden, cur_rows, false, vf->fc2_b);
-          vision_residual_add(x, h, dev_vec(vf->layer_scale), cur_rows, vf->hidden, sg.st);
-        } else {
-          run_vlin(vf->w_fc2, b1, ld_i, x, vf->hidden, cur_rows, true, vf->fc2_b);
-        }
-      } else if (const auto* vm = std::get_if<VisionMergeBlock>(blk)) {
-        const int ms = std::max(1, vm->merge_size), grp = ms * ms;
-        if (!class_segments.empty()) {
-          const size_t row_bytes = size_t(vm->in_hidden) * sizeof(float);
-          for (int g = 0; g < n_segs; ++g) {
-            const int start = class_segments[g], count = class_segments[g + 1] - start - 1;
-            CK(cudaMemcpyAsync(h + size_t(start - g) * vm->in_hidden, x + size_t(start + 1) * vm->in_hidden,
-                               count * row_bytes, cudaMemcpyDeviceToDevice, sg.st));
-          }
-          CK(cudaMemcpyAsync(x, h, patches * row_bytes, cudaMemcpyDeviceToDevice, sg.st));
-          cur_rows = patches;
-        }
-        if (!vm->post_norm && vm->norm.present()) {
-          run_vnorm(vm->norm, x, vm->in_hidden, h, vm->in_hidden, cur_rows, vm->in_hidden);
-          CK(cudaMemcpyAsync(x, h, size_t(cur_rows) * size_t(vm->in_hidden) * sizeof(float), cudaMemcpyDeviceToDevice,
-                             sg.st));
-        }
-        int out_r = cur_rows, merged_dim = vm->in_hidden;
-        float* merged_ptr = x;
-        if (vm->merge_mode == FLYX_VMERGE_SPATIAL_CONCAT) {
-          if (cur_rows % grp != 0) throw std::runtime_error("encode_vision: patch count not divisible by merge_size^2");
-          out_r = cur_rows / grp;
-          merged_dim = vm->in_hidden * grp;
-          merged_ptr = x;
-        } else if (vm->merge_mode == FLYX_VMERGE_SPATIAL_INTERLEAVE) {
-          if (cur_rows % grp != 0) throw std::runtime_error("encode_vision: patch count not divisible by merge_size^2");
-          out_r = cur_rows / grp;
-          merged_dim = vm->in_hidden * grp;
-          vision_interleave_blocks(x, out_r, grp, vm->in_hidden, b2, sg.st);
-          merged_ptr = b2;
-        } else if (vm->merge_mode == FLYX_VMERGE_AVG_POOL_2D) {
-          if (cur_rows % grp != 0) throw std::runtime_error("encode_vision: patch count not divisible by merge_size^2");
-          out_r = cur_rows / grp;
-          merged_dim = vm->in_hidden;
-          vision_avg_pool_blocks(x, out_r, grp, vm->in_hidden, b2, sg.st);
-          merged_ptr = b2;
-        }
-        const bool has_fc1 = vm->w_fc1.present(), has_fc2 = vm->w_fc2.present();
-        const int ld_m1 = std::max(merged_dim, has_fc1 ? vm->w_fc1.eff_k() : (has_fc2 ? vm->w_fc2.eff_k() : 0));
-        if (vm->post_norm && vm->norm.present()) {
-          run_vnorm(vm->norm, merged_ptr, merged_dim, h, ld_m1, out_r, merged_dim);
-          if (ld_m1 > merged_dim) vision_zero_tail(h, out_r, merged_dim, ld_m1, sg.st);
-          merged_ptr = h;
-        } else if (ld_m1 > merged_dim) {
-          CK(cudaMemcpy2DAsync(h, size_t(ld_m1) * sizeof(float), merged_ptr, size_t(merged_dim) * sizeof(float),
-                               size_t(merged_dim) * sizeof(float), size_t(out_r), cudaMemcpyDeviceToDevice, sg.st));
-          vision_zero_tail(h, out_r, merged_dim, ld_m1, sg.st);
-          merged_ptr = h;
-        }
-        if (has_fc1 && has_fc2) {
-          const int ld_m2 = std::max(vm->merge_hidden, vm->w_fc2.eff_k());
-          run_vlin(vm->w_fc1, merged_ptr, ld_m1, b1, ld_m2, out_r, false, vm->fc1_b);
-          if (ld_m2 > vm->merge_hidden) vision_zero_tail(b1, out_r, vm->merge_hidden, ld_m2, sg.st);
-          vact_apply(b1, size_t(out_r) * size_t(ld_m2), vm->act, sg.st);
-          if (vm->fc2_out > 0) {  // out = out_norm(fc3(act2(fc2(...)))), fc2's outputs in b2 (merged_ptr read)
-            const int ld_m3 = std::max(vm->fc2_out, vm->w_fc3.eff_k());
-            run_vlin(vm->w_fc2, b1, ld_m2, b2, ld_m3, out_r, false, vm->fc2_b);
-            if (ld_m3 > vm->fc2_out) vision_zero_tail(b2, out_r, vm->fc2_out, ld_m3, sg.st);
-            vact_apply(b2, size_t(out_r) * size_t(ld_m3), vm->act2, sg.st);
-            run_vlin(vm->w_fc3, b2, ld_m3, x, vm->out_hidden, out_r, false, vm->fc3_b);
-            if (vm->out_norm.present()) {
-              run_vnorm(vm->out_norm, x, vm->out_hidden, h, vm->out_hidden, out_r, vm->out_hidden);
-              CK(cudaMemcpyAsync(x, h, size_t(out_r) * size_t(vm->out_hidden) * sizeof(float),
-                                 cudaMemcpyDeviceToDevice, sg.st));
-            }
-          } else {
-            run_vlin(vm->w_fc2, b1, ld_m2, x, vm->out_hidden, out_r, false, vm->fc2_b);
-          }
-        } else if (has_fc2) {
-          run_vlin(vm->w_fc2, merged_ptr, ld_m1, b1, vm->out_hidden, out_r, false, vm->fc2_b);
-          CK(cudaMemcpyAsync(x, b1, size_t(out_r) * size_t(vm->out_hidden) * sizeof(float), cudaMemcpyDeviceToDevice,
-                             sg.st));
-        } else if (has_fc1) {
-          run_vlin(vm->w_fc1, merged_ptr, ld_m1, b1, vm->out_hidden, out_r, false, vm->fc1_b);
-          CK(cudaMemcpyAsync(x, b1, size_t(out_r) * size_t(vm->out_hidden) * sizeof(float), cudaMemcpyDeviceToDevice,
-                             sg.st));
-        } else if (merged_ptr != x) {
-          CK(cudaMemcpyAsync(x, merged_ptr, size_t(out_r) * size_t(merged_dim) * sizeof(float), cudaMemcpyDeviceToDevice,
-                             sg.st));
-        }
-        cur_rows = out_r;
-        cur_width = vm->out_hidden;
-      }
-    }
-
-    if (cur_rows > out_cap_rows)
-      throw std::runtime_error("encode_vision: output buffer too small (" + std::to_string(cur_rows) + " > " +
-                               std::to_string(out_cap_rows) + ")");
-    CK(cudaMemcpyAsync(out_embeds, x, size_t(cur_rows) * size_t(cur_width) * sizeof(float), cudaMemcpyDeviceToHost,
-                       sg.st));
-    if (borrowed && m->prefill_ev) CK(cudaEventRecord(m->prefill_ev, sg.st));
-    CK(cudaStreamSynchronize(sg.st));
-    if (dma_sg.st) CK(cudaStreamSynchronize(dma_sg.st));
-    if (disk_io.th.joinable()) disk_io.th.join();
-    if (disk_io.err) std::rethrow_exception(disk_io.err);
-    if (out_rows) *out_rows = cur_rows;
+    VisionPass(p, *in).run(out_embeds, out_cap_rows, out_rows);
     return 0;
   });
 }
 
 // The most patches of one image encode_vision encodes now without an allocation the device refuses, up to the plan's
-// rows (the model's own most patches, plan::build) and the rows its kernels run (vision_kernel_rows): its arena in the
-// prefill workspace where that holds it (as encode_vision borrows it), else in free memory past the paging floor, and a
-// staging slot for its offloaded linears in what the workspace leaves past the arena, else in that free memory.
+// rows (the model's own most patches, plan::build) and the rows its kernels run (VisionArena::kernel_rows): its arena
+// in the prefill workspace where that holds it (as encode_vision borrows it), else in free memory past the paging
+// floor, and a staging slot for its offloaded linears in what the workspace leaves past the arena, else in that free
+// memory.
 // An allocation of its own takes whole pages of the device's allocation granularity (the driver maps no less, and on
 // Windows device_malloc's check of the slot sees the free memory the arena's pages left), so free memory is counted in
 // those pages.  Every adapter gives an image one attention segment (cu_seqlens {0, n}): one of more segments asks a few
@@ -926,17 +861,13 @@ int vision_room(flyx_plan* p, int32_t* out_patches) {
     auto pages = [&](size_t bytes) { return (bytes + gran - 1) / gran * gran; };
     auto fits = [&](int patches) {
       const int N = patches + class_rows;
-      const VisionArena arena = size_vision_arena(p, N, patches);
+      const VisionArena arena(p, N, patches);
       const size_t base = arena.base_bytes(N, 1), slot = arena.host_lins.empty() ? 0 : arena.slot_stride();
       if (workspace >= base) return workspace - base >= slot || pages(slot) <= spare;
-      if (use_paged_vmm) {
-        const size_t total = slot > 0 ? (((base + 255) & ~size_t(255)) + slot) : base;
-        return pages(total) <= spare;
-      }
-      return pages(base) + pages(slot) <= spare;
+      return (use_paged_vmm ? pages(base + slot) : pages(base) + pages(slot)) <= spare;
     };
-    // fits(lo); 0: none.  An arena's kernel rows do not follow its rows (size_vision_arena's max_k: its blocks' widths).
-    int lo = 0, hi = std::max(0, std::min(p->max_rows, vision_kernel_rows(size_vision_arena(p, 1, 1)) - class_rows));
+    // fits(lo); 0: none.  An arena's kernel rows do not follow its rows (VisionArena's max_k: its blocks' widths).
+    int lo = 0, hi = std::max(0, std::min(p->max_rows, VisionArena(p, 1, 1).kernel_rows() - class_rows));
     while (lo < hi) {
       const int mid = lo + (hi - lo + 1) / 2;
       if (fits(mid)) lo = mid;
