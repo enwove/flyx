@@ -162,7 +162,7 @@ class PrefixCache {
   int rank(uint64_t used) const;
   void forget_oldest();        // of those that left, the ones past the last rank
   void leaves(const Slot& s);  // the conversation in `s` leaves it
-  std::vector<Slot>::iterator free_slot(std::vector<Slot>::iterator s);  // it leaves with its session: the next slot
+  std::vector<Slot>::iterator free_slot(std::vector<Slot>::const_iterator s);  // the next slot
   // The memory sessions can still take.
   struct Room {
     uint64_t device = 0, host = 0, pageable = 0;

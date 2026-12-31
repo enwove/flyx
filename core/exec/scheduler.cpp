@@ -687,7 +687,7 @@ void Scheduler::loop() {
     advance_all();
     // The sessions decoding together until the next step ends: a request admitted meanwhile is in its prompt.
     int decoding = 0;
-    for (const auto& r : running_) decoding += !r->gen->done() && r->gen->in_rounds();
+    for (const auto& r : running_) decoding += r->gen->in_rounds();
     engine_->unified_planner().sessions_decoding(os::now_ms(), decoding);
     lock.lock();
     std::vector<std::unique_ptr<Running>> over;
@@ -907,7 +907,7 @@ void Scheduler::make_way(const GenerateRequest& gen, const plan::ReplyObjective&
       [&]() -> std::optional<std::vector<plan::StateRoundTrip>> {
         std::vector<plan::StateRoundTrip> trips;
         for (const Session* s : prefix_cache_->at_rest(history)) {
-          auto trip = s->round_trip(&store_, growth->prompt.row_ms);
+          auto trip = s->round_trip(store_, growth->prompt.row_ms);
           if (!trip) {
             if (trips.empty()) return std::nullopt;
             break;
@@ -1172,11 +1172,11 @@ static_assert(plan::ScheduledRound{}.room == RoundChooser::kAnyRoom, "a round al
 bool Scheduler::launch_rounds() {
   in_step_.clear();
   for (const auto& r : running_)
-    if (!r->gen->done() && r->gen->in_rounds()) in_step_.push_back(r->gen.get());
+    if (r->gen->in_rounds()) in_step_.push_back(r->gen.get());
   weigh_in_step(in_step_, turn_);
   for (auto& r : running_) {
     r->gen->set_batched(true);
-    if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
+    if (r->gen->in_rounds() && !r->gen->round_ready()) return false;
   }
   batch_ready_.clear();
   size_t idx = 0;

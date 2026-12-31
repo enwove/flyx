@@ -660,15 +660,15 @@ bool Session::saves(int c, const plan::SnapshotRates& rates) const {
          plan::snapshot_worth(n, recompute_flops(e_->step_work_model(), n), bytes, rates);
 }
 
-std::optional<plan::StateRoundTrip> Session::round_trip(const SnapshotStore* store, double row_ms) const {
+std::optional<plan::StateRoundTrip> Session::round_trip(const SnapshotStore& store, double row_ms) const {
   std::unique_lock lock(e_->resource_plan_mu(), std::try_to_lock);
   if (!lock.owns_lock()) return std::nullopt;
   const plan::SnapshotRates rates = plan::planned_snapshot_rates(e_->hardware_speeds_, e_->prefill_chunk()),
                             measured = plan::measured_snapshot_rates(e_->hardware_speeds_, e_->prefill_chunk());
   lock.unlock();
   if (!rates.priced() || !(row_ms > 0.0)) return std::nullopt;
-  const Saved saved = store && store->keeps() ? saved_checkpoints(*store, measured) : Saved{};
-  const uint64_t tip = store_ == store ? disk_tip_ : 0;
+  const Saved saved = store.keeps() ? saved_checkpoints(store, measured) : Saved{};
+  const uint64_t tip = store_ == &store ? disk_tip_ : 0;
   uint64_t out = 0, back = 0;
   int written = 0;  // with no lineage yet: the rows of the first that goes to disk, from which the later ones go on
   for (const int c : saved.slots) {
@@ -676,12 +676,12 @@ std::optional<plan::StateRoundTrip> Session::round_trip(const SnapshotStore* sto
     uint64_t whole = 0, bytes = 0;
     if (e_->api()->snapshot_bytes(seq_, c, 0, &whole) != 0) return std::nullopt;
     if (c == saved.newest) back = whole;
-    const SnapshotStore::Captured there = store->captured(tip, k.prefix, k.media, k.has_head);
+    const SnapshotStore::Captured there = store.captured(tip, k.prefix, k.media, k.has_head);
     if (there.whole) continue;
     const int from = tip ? there.rows : written;
     if (from > 0 && e_->api()->snapshot_bytes(seq_, c, from, &bytes) != 0) return std::nullopt;
     out += from > 0 ? bytes : whole;
-    if (!tip && !written && store->disk_enabled() && !store->fits_in_memory(whole)) written = int(k.prefix.size());
+    if (!tip && !written && store.disk_enabled() && !store.fits_in_memory(whole)) written = int(k.prefix.size());
   }
   const size_t held = saved.newest >= 0 ? ck_[saved.newest].prefix.size() : 0;
   return plan::StateRoundTrip{.save_ms = double(out) / rates.save_bytes_per_ms,

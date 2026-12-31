@@ -416,7 +416,7 @@ void PrefixCache::leaves(const Slot& s) {
   left_.push_back(std::move(gone));
 }
 
-std::vector<PrefixCache::Slot>::iterator PrefixCache::free_slot(std::vector<Slot>::iterator s) {
+std::vector<PrefixCache::Slot>::iterator PrefixCache::free_slot(std::vector<Slot>::const_iterator s) {
   leaves(*s);
   if (s->id == reserved_) reserved_ = 0;
   return slots_.erase(s);
@@ -445,7 +445,7 @@ void PrefixCache::make_way(size_t n, const Session* keep, int capacity, Choice* 
   for (Session* s : leaving) {
     if (s == place) continue;
     save_if_resident(*s, &restore);
-    free_slot(slots_.begin() + (slot_of(s) - slots_.cbegin()));
+    free_slot(slot_of(s));
   }
   cache_room(0, 0, restore);
 }
@@ -669,7 +669,7 @@ void PrefixCache::clear() {
 
 bool PrefixCache::discard(const Session* s) {
   if (!s) return false;
-  const auto it = slots_.begin() + (slot_of(s) - slots_.cbegin());
+  const auto it = slot_of(s);
   if (it == slots_.end() || it->s->in_use()) return false;
   free_slot(it);
   return true;

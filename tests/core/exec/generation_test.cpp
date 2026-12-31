@@ -1718,7 +1718,7 @@ void test_round_trip(const char* model, const flyx_backend_api* cpu) {
   // Gives the conversation up to `store`: the way out priced before is of the bytes copied, at half the rate of the way
   // back, which is the newest checkpoint's.  Returns how many checkpoints were copied.
   const auto given_up = [&](Session& session, SnapshotStore& store, const std::string& what) {
-    const auto way = session.round_trip(&store, 0.5);
+    const auto way = session.round_trip(store, 0.5);
     uint64_t newest = 0, copied = 0;
     size_t rows = 0;
     const auto checkpoints = session.checkpoints();
@@ -1745,13 +1745,10 @@ void test_round_trip(const char* model, const flyx_backend_api* cpu) {
     if (reply(session, -1)) {
       SnapshotStore store(64ull << 20, 4096), none(0);
       const double rows = double(session.tokens().size());
-      const SnapshotStore* const no_store = nullptr;
-      for (const SnapshotStore* nowhere : {no_store, static_cast<const SnapshotStore*>(&none)}) {
-        const auto dropped = session.round_trip(nowhere, 0.5);
-        check(dropped && dropped->save_ms == 0.0 && dropped->load_ms == 0.0 && dropped->recompute_ms == rows * 0.5,
-              "round trip: with no store to keep it, every row again");
-      }
-      check(!session.round_trip(&store, 0.0), "round trip: no price where a prompt row has none");
+      const auto dropped = session.round_trip(none, 0.5);
+      check(dropped && dropped->save_ms == 0.0 && dropped->load_ms == 0.0 && dropped->recompute_ms == rows * 0.5,
+            "round trip: with a zero-budget store, every row again");
+      check(!session.round_trip(store, 0.0), "round trip: no price where a prompt row has none");
       check(given_up(session, store, "one checkpoint") == 1, "round trip: one checkpoint copied");
     }
   }
