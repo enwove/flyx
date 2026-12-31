@@ -54,10 +54,8 @@ using Relu2 = bool (*)(const float* v, int n, float limit, float* out);
 using Mxfp4Nonnegative = bool (*)(const uint8_t* codes, size_t code_stride, const uint8_t* scales, size_t scale_stride,
                                   int count, const ColdQ8* x, int cols, uint8_t* buffer, float gain, float* out);
 
-// One instruction set's kernels (cold_q8*.cpp): every tile gives each row the scalar forms' bits.
+// One instruction set's kernels over split planes (cold_q8*.cpp), in tiles, with the scalar forms' bits.
 struct Q8Set {
-  QuantDot nvfp4;
-  QuantDot q8_0;
   const SplitTiles* nvfp4_split;
   const SplitTiles* q8_0_split;
   const SplitTiles* mxfp4_split;
@@ -68,12 +66,7 @@ struct Q8Set {
 };
 
 // The cold_dot.cpp kernels of one instruction set: one row, or 2, 4 or 8 rows sharing one decode of a weight row.
-using RowsF32 = void (*)(const uint8_t* row, const float* const* in, int cols, float* out);
 using RowsQ8 = void (*)(const uint8_t* row, const ColdQ8* const* in, int cols, float* out);
-struct FloatKernels {
-  FloatDot one = nullptr;
-  RowsF32 rows[3] = {};  // 2, 4, 8 (Q4_K on AVX2 alone: the split-plane projection's)
-};
 struct QuantKernels {
   QuantDot one = nullptr;
   RowsQ8 rows[3] = {};
@@ -91,24 +84,15 @@ inline int l2_strip_rows(size_t row_bytes) {
   return row_bytes ? int(std::max<size_t>(1, kStripBytes / row_bytes)) : 1;
 }
 
-// Tables the sets read, made at start-up by the dispatchers' files.
-const float* half_e4m3();       // cold_q8.cpp: ggml's NVFP4 e4m3 scale halved, 0x7F as zero
-const float* fp4_codes();       // cold_dot.cpp: e2m1 values (kvalues_mxfp4 / 2)
-const float* fp4_scales_nv();   // cold_dot.cpp: NVFP4 e4m3 scale bytes (sign ignored), 0x7F as zero
-const float* fp4_scales_mx();   // cold_dot.cpp: MXFP4 e8m0 bytes, halved
-
 #ifdef FLYX_COLD_X86
 // cold_q8_avx2.cpp, cold_q8_avxvnni.cpp (null where the compiler has no AVX-VNNI), cold_q8_avx512.cpp.
 const Q8Set* q8_avx2();
 const Q8Set* q8_avxvnni();
 const Q8Set* q8_avx512();
 const Q8Set* q8_avx512_vnni();
-void quantize_q8_0_avx2(const float* x, ColdQ8* out, int groups);
 
 // cold_dot_avx2.cpp and cold_dot_avx512.cpp.
 void round_groups_avx2(const float* input, ColdQ8* bytes, int cols);
-FloatKernels float_avx2(int dtype);    // every cold_float_kernel type (cols a multiple of 8)
-FloatKernels float_avx512(int dtype);  // NVFP4, Q2_0, MXFP4, IQ4_NL (cols a multiple of 64)
 QuantKernels iq_avx2(int dtype);       // IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS against ColdQ8
 QuantKernels iq_avx512_vnni(int dtype);
 // cold_bf16_avx2.cpp and cold_bf16_avx512.cpp.

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -344,6 +345,15 @@ bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds) {
   if (!std::all_of(mats.begin(), mats.end(), exact)) return false;
   // Whole-expert late fallback (hybrid_land_down) dispatches one template kernel for gate and up.
   return !moe.separate_gate_up || (mats.size() == 3 && mats[0].same_kernel(mats[2]));
+}
+
+void add_cold_cpu_values(const MoeBlock& moe, int rounds, std::map<int, double>* values) {
+  const std::vector<ExpertMatFormat> mats = expert_formats(moe);
+  for (size_t i = 0; i < mats.size(); ++i) {
+    const int dtype = cold_cpu_mat_dtype(mats[i], rounds);
+    const int K = i == 1 ? moe.inter : moe.latent > 0 ? moe.latent : moe.hidden;  // [1]: the down
+    if (cold_split_dot_type(dtype)) (*values)[dtype] += double(mats[i].mat.n_experts) * mats[i].mat.N * K;
+  }
 }
 
 int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers) {

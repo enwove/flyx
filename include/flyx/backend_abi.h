@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 157u
+#define FLYX_BACKEND_ABI_VERSION 158u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1216,15 +1216,14 @@ typedef struct {
   int32_t rounds;        /* NVFP4 rounds' kernels: 0 tensor cores (mma), 1 8-bit inputs (q8) */
   int32_t cpu_gpu_order; /* the CPU path's dots in the GPU's q8 order */
   int32_t exact_situ;
-  int32_t cpu_threads, hybrid_threads;
   int32_t n_ddr;         /* points of the shared DDR envelope in ddr (0: not probed) */
   double link;           /* pinned host-to-device copies */
-  double cpu_dot[2];     /* the CPU path's cold dots, one row: ggml's order, the GPU's q8 order */
-  double hybrid_dot[2];  /* the hybrid's gate and up on the CPU, one row, per rounds kernel (0 under mma) */
+  double cpu_cold_read;  /* the weights the CPU's kernels read with one row: the cold experts' the rounds may give it,
+                          * each format's by the share of the experts it holds; a dense model's MLPs' */
+  double cpu_cold_flops; /* the same kernels' ceiling with many rows (FLOP/s) */
   flyx_ddr_point ddr[FLYX_MAX_DDR_POINTS];
-  /* measured mapped-host read rate, multi-row CPU cold FLOP/s ceiling, and gather break-even telemetry. */
+  /* measured mapped-host read rates and gather break-even telemetry. */
   double link_mapped;             /* solo GPU kernel mapped-host read rate (bytes/s, 0 if unmeasured) */
-  double cpu_cold_flops[2];       /* CPU multi-row cold-expert compute ceiling (FLOP/s) per rounds kernel */
   double host_read_measured;      /* a round's GEMV reading a dense layer in place in host memory mapped as the
                                    * backend maps its weights (bytes/s, 0 if unmeasured): the dense layers' host_read */
   double gather_overhead_ms;      /* measured side-stream cold-expert gather fixed overhead (ms) */

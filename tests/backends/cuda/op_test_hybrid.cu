@@ -469,9 +469,8 @@ Launch paired_rounds(int dtype, KernelOptions* storage) {
 
 void hybrid_case(int dtype, int K, int I, int R, bool gains) {
   // The workers' fast dots (cold_split_project over split planes) against the rounds' q8 GPU kernels: within
-  // accumulation-order tolerance (Gate 4), for the hybrid block types in aligned whole blocks.
-  const int align = cold_split_block_align(dtype);
-  if (!cold_split_dot_type(dtype) || align <= 0 || K % align != 0) return;
+  // accumulation-order tolerance (Gate 4), for the block types it takes in aligned whole blocks.
+  if (K % cold_split_block_align(dtype) != 0) return;
   constexpr int E = 5, top_k = 2;
   const int N = 2 * I, ldx = K + 7, ld = N + 3, M = R * top_k, units = K / 32;
   seed("hybrid_gate_up", dtype * 131 + K + 7 * I + R);
@@ -506,15 +505,13 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
   const auto gpu = fetch(out, size_t(M) * ld);
   const auto q8 = fetch(sc.q8_a, size_t(R) * K);
   const auto q8d = fetch(sc.q8_d, size_t(R) * units);
-  // The staged inputs as the split-plane dots read them: ColdQ8 groups, and dequantized for Q4_K.
+  // The staged inputs as the split-plane dots read them.
   std::vector<ColdQ8> in_q8(size_t(R) * units);
-  std::vector<float> in_f32(size_t(R) * K);
   for (int r = 0; r < R; ++r)
     for (int i = 0; i < K; ++i) {
       ColdQ8& group = in_q8[size_t(r) * units + i / 32];
       group.d = q8d[size_t(r) * units + i / 32];
       group.q[i % 32] = q8[size_t(r) * K + i];
-      in_f32[size_t(r) * K + i] = float(group.q[i % 32]) * group.d;
     }
   const size_t p_row = cold_row_payload_bytes(dtype, K), s_row = cold_row_scale_bytes(dtype, K);
   const size_t expert_payload = experts.payload_bytes / E, expert_scales = experts.scale_bytes / E;
@@ -539,18 +536,14 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
         if (ids[size_t(p)] == e) x_rows.push_back(p / top_k), out_rows.push_back(p);
       if (x_rows.empty()) continue;
       std::vector<const ColdQ8*> q8_rows;
-      std::vector<const float*> f32_rows;
-      for (int r : x_rows) {
-        q8_rows.push_back(in_q8.data() + size_t(r) * units);
-        f32_rows.push_back(in_f32.data() + size_t(r) * K);
-      }
+      for (int r : x_rows) q8_rows.push_back(in_q8.data() + size_t(r) * units);
       // Two column ranges, as two workers take them.
       for (int half = 0; half < 2; ++half) {
         const int c0 = half ? N / 3 : 0, c1 = half ? N : N / 3;
         taken &= cold_split_project(dtype, payload.data() + size_t(e) * expert_payload, p_row,
                                     scales.data() + size_t(e) * expert_scales, s_row, c0, c1, K, q8_rows.data(),
-                                    f32_rows.data(), out_rows.data(), int(x_rows.size()), gain[size_t(e)], cpu.data(),
-                                    size_t(ld), tmp.data(), isa);
+                                    out_rows.data(), int(x_rows.size()), gain[size_t(e)], cpu.data(), size_t(ld),
+                                    tmp.data(), isa);
       }
     }
     size_t close = 0, total = 0;
@@ -2498,7 +2491,7 @@ void test_hybrid_gate_up() {
   // of 8; 4352: 136; NVFP4's 16-value groups: 16, 144 and 272). Other block types stay on the GPU (covered by the
   // refusal tests in cold_dot_test and the refused modes below).
   // All fast whole-expert gate|up q8 types over aligned blocks (K=256..4352).
-  for (int dtype : {FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ3_XXS}) {
+  for (int dtype : {FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_IQ3_XXS}) {
     hybrid_case(dtype, 256, 5, 1, true);
     hybrid_case(dtype, 512, 17, 2, false);
     hybrid_case(dtype, 2304, 35, 4, true);

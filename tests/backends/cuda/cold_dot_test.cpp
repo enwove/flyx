@@ -32,8 +32,7 @@
 
 #include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
-#include "backends/cuda/runtime/offload/expert_store.h"
-#include <atomic>
+#include "backends/cuda/runtime/offload/cold_rates.h"
 #include <fstream>
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
@@ -44,16 +43,6 @@
 #include "ops/activation/ref.h"
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
-
-namespace {
-
-// The compressed CPU GEMV's float dot of one weight row on the widest set up to limit.
-float float_dot(int dtype, const uint8_t* row, const float* x, int cols, flyx::cuda::CpuIsa limit) {
-  const auto dot = flyx::cuda::cold_float_kernel(dtype, cols, limit);
-  return dot ? dot(row, x, cols) : flyx::cuda::cold_dot_scalar(dtype, row, x, cols);
-}
-
-}  // namespace
 
 int main() {
   using namespace flyx;
@@ -664,245 +653,19 @@ int main() {
       }
       test::check(clamped, "clamped Q8 staging: subnormal edges clamp to +/-127, int sums match stored bytes, all ISAs");
     }
-    for (auto dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_MXFP4}) {
-      uint8_t w[36]{};
-      float x[64]{};
-      x[0] = 1.f;
-      if (dtype == FLYX_DT_GGML_MXFP4) {
-        w[0] = w[17] = 255;
-        w[1] = 1;  // half of 2^128 is representable
-      } else {
-        w[0] = 127;
-        w[1] = 255;
-        w[4] = w[12] = 0x77;
-        x[16] = 1.f;
-      }
-      const float expected = dtype == FLYX_DT_GGML_MXFP4 ? std::ldexp(1.f, 127) : 0.f;
-      for (int bits : {0, 256, 512})
-        test::check(float_dot(dtype, w, x, 64, cuda::cpu_isa_limit(bits)) == expected,
-                    "FP4 extreme scale");
-    }
   }
   std::mt19937 rng(91211);
-  for (int dtype : {FLYX_DT_BF16, FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_MXFP4, FLYX_DT_GGML_Q2_0, FLYX_DT_GGML_IQ1_S,
-                    FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ3_XXS,
-                    FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_IQ4_XS, FLYX_DT_GGML_Q2_K, FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_Q5_0, FLYX_DT_GGML_Q3_K,
-                    FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q5_K, FLYX_DT_GGML_Q6_K, FLYX_DT_GGML_Q8_0}) {
-    int per = dtype == FLYX_DT_BF16 ? 1 : flyx_block_values(dtype);
-    int bytes = dtype == FLYX_DT_BF16 ? 2 : flyx_block_bytes(dtype);
-    constexpr int cols = 512;
-    std::vector<uint8_t> data(cols / per * bytes);
-    for (auto& b : data) b = uint8_t(rng());
-    for (size_t i = 0; i < data.size(); i += bytes) {
-      if (dtype == FLYX_DT_GGML_NVFP4) {
-        for (int g = 0; g < 4; ++g) data[i + g] &= 127;
-      } else if (dtype == FLYX_DT_GGML_MXFP4)
-        data[i] = uint8_t(120 + rng() % 12);
-      else {
-        const uint8_t sign = uint8_t((i / bytes) % 2) << 7;
-        data[i + 1] = uint8_t((dtype == FLYX_DT_BF16 ? 62 : 52) | sign);
-        if (dtype == FLYX_DT_GGML_Q4_K || dtype == FLYX_DT_GGML_Q5_K) data[i + 3] = 48;
-        if (dtype == FLYX_DT_GGML_Q3_K || dtype == FLYX_DT_GGML_Q6_K) data[i + bytes - 1] = 52;
-        if (dtype == FLYX_DT_GGML_Q2_K) {
-          data[i + bytes - 3] = 52;
-          data[i + bytes - 1] = 48;
-        }
-      }
-    }
-    flyx_tensor_view view{};
-    view.dtype = dtype;
-    view.data = data.data();
-    std::vector<float> x(cols);
-    double expected = 0, norm = 0;
-    for (int k = 0; k < cols; ++k) {
-      x[k] = float(int(rng() % 4097) - 2048) / 2048.f;
-      const double term = ops::load(&view, k) * x[k];
-      expected += term;
-      norm += std::fabs(term);
-    }
-    std::vector<cuda::ColdQ8> quant(cols / 32);
-    cuda::prepare_cold_q8(x.data(), quant.data(), cols);
-    std::vector<cuda::ColdQ8> scalar(cols / 32);
-    cuda::prepare_cold_q8(x.data(), scalar.data(), cols, cuda::CpuIsa::scalar);
-    bool same = true;
-    for (int i = 0; i < cols; ++i) {
-      const auto& q = scalar[i / 32];
-      same = same && q.d == quant[i / 32].d && q.q[i % 32] == quant[i / 32].q[i % 32];
-    }
-    test::check(same, "CPU SIMD and scalar Q8 scales and codes agree");
-    double expected_q8 = 0, norm_q8 = 0;
-    for (int k = 0; k < cols; ++k) {
-      const auto& group = quant[k / 32];
-      const double term = ops::load(&view, k) * (double(group.d) * group.q[k % 32]);
-      expected_q8 += term;
-      norm_q8 += std::fabs(term);
-    }
-    for (int isa : {256, 512})
-      if (auto dot = cuda::cold_q8_kernel(dtype, cuda::cpu_isa_limit(isa)))
-        test::check(std::fabs(dot(data.data(), quant.data(), cols) - expected_q8) <= 2e-6 * norm_q8,
-                    "integer cold dot vs float64 for dtype " + std::to_string(dtype) + " ISA " + std::to_string(isa));
-    for (int n : {31, 47, 64, 96, 288}) {
-      double sum = 0, abs_sum = 0;
-      for (int i = 0; i < n; ++i) {
-        const auto& q = quant[i / 32];
-        const double term = ops::load(&view, i) * (double(q.d) * q.q[i % 32]);
-        sum += term;
-        abs_sum += std::fabs(term);
-      }
-      for (int bits : {256, 512}) {
-        if (auto dot = cuda::cold_q8_kernel(dtype, cuda::cpu_isa_limit(bits)))
-          test::check(std::fabs(dot(data.data(), quant.data(), n) - sum) <= 2e-6 * abs_sum, "partial integer dot");
-      }
-    }
-    for (int isa : {0, 256, 512}) {
-      test::check(std::fabs(float_dot(dtype, data.data(), x.data(), cols, cuda::cpu_isa_limit(isa)) - expected) <=
-                      2e-6 * norm,
-                  "compressed CPU GEMV vs float64 for dtype " + std::to_string(dtype));
-    }
-  }
-  // expert_cpu_kernels: the CPU path's NVFP4 and Q8_0 in ggml's CPU arithmetic (cold_q8.cpp).
   {
     using cuda::CpuIsa;
-    const CpuIsa isas[] = {CpuIsa::scalar, CpuIsa::avx2, CpuIsa::avx512};
-    auto same_q8 = [](const std::vector<cuda::ColdQ8>& a, const std::vector<cuda::ColdQ8>& b) {
-      for (size_t g = 0; g < a.size(); ++g)
-        if (std::memcmp(&a[g].d, &b[g].d, sizeof(float)) || std::memcmp(a[g].q, b[g].q, 32)) return false;
-      return true;
-    };
-    // The inputs: ggml's Q8_0 groups, d = binary16(m / 127) and q = nearbyint(value * (127 / m)) (ties to even), the
-    // same bits on every instruction set; ties (m = 127, so value * 127 / m = value), a scale that is a binary16
-    // subnormal, and the non-finite rules (a group with an infinite or no magnitude is zeros; NaN quantizes to 0).
-    std::vector<float> row(7 * 32);
-    for (auto& v : row) v = float(int(rng() % 4097) - 2048) / 512.f;
-    const float ties[] = {127.f, 2.5f, 3.5f, -2.5f, -0.5f, 0.5f, 1.5f, -126.5f};
-    std::copy(std::begin(ties), std::end(ties), row.begin() + 32);
-    for (int i = 0; i < 32; ++i) row[64 + i] = float(i - 16) * 1e-5f;  // d below binary16's normal range
-    std::fill_n(row.begin() + 96, 32, 0.f);
-    row[128 + 3] = INFINITY;
-    row[160 + 5] = std::nanf("");
-    for (int i = 0; i < 32; ++i) row[192 + i] = i % 2 ? 1e30f : -1e-30f;
-    std::vector<cuda::ColdQ8> want(row.size() / 32);
-    for (size_t g = 0; g < want.size(); ++g) {
-      float m = 0;
-      for (int i = 0; i < 32; ++i)
-        if (std::fabs(row[32 * g + i]) > m) m = std::fabs(row[32 * g + i]);
-      want[g] = {};
-      if (!(m > 0) || !std::isfinite(m)) continue;
-      want[g].d = float(ops::ggml::half(ops::float_to_f16_bits(m / 127.f)));
-      for (int i = 0; i < 32; ++i) {
-        const float v = row[32 * g + i] * (127.f / m);
-        want[g].q[i] = std::isnan(v) ? int8_t(0) : int8_t(std::nearbyint(v));
-      }
-    }
-    test::check(want[1].q[1] == 2 && want[1].q[2] == 4 && want[1].q[3] == -2 && want[1].q[4] == 0 &&
-                    want[1].q[7] == -126 && want[2].d > 0 && want[2].d < 6.2e-5f && want[4].d == 0 &&
-                    want[5].d > 0 && want[5].q[5] == 0,
-                "ggml Q8_0 inputs: ties to even, a subnormal scale, non-finite groups and values");
-    for (const auto isa : isas) {
-      std::vector<cuda::ColdQ8> got(want.size());
-      cuda::quantize_ggml_q8_0(row.data(), got.data(), int(row.size()), isa);
-      test::check(same_q8(got, want), "ggml Q8_0 inputs: every instruction set gives ggml's groups (ISA " +
-                                          std::to_string(int(isa)) + ")");
-    }
-
-    for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
-      const bool nv = dtype == FLYX_DT_GGML_NVFP4;
-      for (int cols : nv ? std::vector<int>{64, 128, 1152, 2304, 4160} : std::vector<int>{32, 96, 1152, 2304}) {
-        const int per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype), blocks = cols / per;
-        constexpr int kRows = 11, kInputs = 12;
-        std::vector<uint8_t> data(size_t(kRows) * blocks * bytes);
-        for (auto& b : data) b = uint8_t(rng());
-        for (size_t i = 0; i < data.size(); i += bytes) {
-          if (nv) {
-            for (int g = 0; g < 4; ++g) data[i + g] = uint8_t(rng() % 3 ? 40 + rng() % 40 : rng());  // 0x7F, 0xFF too
-          } else {
-            data[i] = uint8_t(rng());
-            data[i + 1] = uint8_t(36 | ((i / bytes) % 2) << 7);
-            if (i / bytes % 7 == 3) data[i + 2] = 0x80;  // -128
-          }
-        }
-        std::vector<float> x(size_t(kInputs) * cols);
-        for (size_t i = 0; i < x.size(); ++i)
-          x[i] = float(int(rng() % 4097) - 2048) / 2048.f * (i % 97 == 0 ? 1e-3f : i % 89 == 0 ? 40.f : 1.f);
-        std::vector<cuda::ColdQ8> q(x.size() / 32);
-        cuda::quantize_ggml_q8_0(x.data(), q.data(), int(x.size()), CpuIsa::scalar);
-        const std::string name = std::string(nv ? "NVFP4" : "Q8_0") + " K=" + std::to_string(cols);
-        flyx_tensor_view view{};
-        view.dtype = dtype;
-        // Against float64 of the inputs the kernel reads: the integer sums are exact; each lane's float32 sum rounds once
-        // a block and its scale product once, then the reduction tree (4 levels at most).
-        bool bounded = true;
-        for (int w = 0; w < kRows; ++w)
-          for (int r = 0; r < kInputs; ++r) {
-            const uint8_t* weights = data.data() + size_t(w) * blocks * bytes;
-            view.data = weights;
-            double exact = 0, magnitude = 0;
-            for (int k = 0; k < cols; ++k) {
-              const auto& group = q[size_t(r) * (cols / 32) + k / 32];
-              const double term = ops::load(&view, k) * (double(group.d) * group.q[k % 32]);
-              exact += term;
-              magnitude += std::fabs(term);
-            }
-            const int lane_terms = nv ? cols / 64 : cols / 32;
-            const double u = std::ldexp(1., -24) * (lane_terms + 5), bound = u / (1 - u) * magnitude;
-            const float got = cuda::cold_ggml_dot_scalar(dtype, weights, q.data() + size_t(r) * (cols / 32), cols);
-            bounded = bounded && std::fabs(double(got) - exact) <= bound;
-          }
-        test::check(bounded, "ggml cold dot vs float64 of its 8-bit inputs: " + name);
-        for (int kind = 0; kind < 4; ++kind) {  // scalar, AVX2, AVX-512 BW, AVX-512 VNNI (the widest this CPU has)
-          const auto isa = isas[std::min(kind, 2)];
-          const cuda::QuantDot dot = cuda::cold_ggml_kernel(dtype, cols, isa, kind == 3);
-          if (!dot) {
-            test::check(false, "ggml cold dot for every instruction set: " + name);
-            continue;
-          }
-          bool same = true;
-          for (int w = 0; w < kRows; ++w)
-            for (int r = 0; r < kInputs; ++r) {
-              const uint8_t* weights = data.data() + size_t(w) * blocks * bytes;
-              const cuda::ColdQ8* input = q.data() + size_t(r) * (cols / 32);
-              same = same && dot(weights, input, cols) == cuda::cold_ggml_dot_scalar(dtype, weights, input, cols);
-            }
-          test::check(same, "ggml cold dot: the scalar form's bits (kernel " + std::to_string(kind) + ") " + name);
-        }
-      }
-      // Exact where float32 holds every partial sum: power-of-two scales (NVFP4 e4m3 0x38 is 1; Q8_0 binary16 0x3C00
-      // is 1) and inputs whose largest magnitude is 127 (d = 1), so the dot is the integer sum itself.
-      const int cols = 2304, per = flyx_block_values(dtype), bytes = flyx_block_bytes(dtype);
-      std::vector<uint8_t> data(size_t(cols / per) * bytes);
-      for (auto& b : data) b = uint8_t(rng());
-      for (size_t i = 0; i < data.size(); i += bytes) {
-        if (nv)
-          std::fill_n(data.data() + i, 4, uint8_t(0x38));
-        else
-          data[i] = 0x00, data[i + 1] = 0x3C;
-      }
-      std::vector<float> x(cols);
-      for (int k = 0; k < cols; ++k) x[k] = k % 32 == 0 ? 127.f : float(int(rng() % 255) - 127);
-      std::vector<cuda::ColdQ8> q(cols / 32);
-      cuda::quantize_ggml_q8_0(x.data(), q.data(), cols);
-      flyx_tensor_view view{};
-      view.dtype = dtype;
-      view.data = data.data();
-      double exact = 0;
-      for (int k = 0; k < cols; ++k) exact += ops::load(&view, k) * x[k];
-      bool equal = std::fabs(exact) < std::ldexp(1., 24);
-      for (int kind = 0; kind < 4; ++kind)
-        if (auto dot = cuda::cold_ggml_kernel(dtype, cols, isas[std::min(kind, 2)], kind == 3))
-          equal = equal && double(dot(data.data(), q.data(), cols)) == exact;
-      test::check(equal, std::string("ggml cold dot exact on exact inputs: ") + (nv ? "NVFP4" : "Q8_0"));
-    }
-
     // The hybrid workers' fast split-plane integer SIMD (cold_split_q8_dot / cold_split_q8_project for Q8_0 and
-    // mapped GGML_NVFP4) AND cold_split_project across all 8 hybrid block types (Q4_K on float32 inputs, the
-    // others on ColdQ8 inputs), matching float64 within accumulation tolerance and identical across SIMD widths.
+    // mapped GGML_NVFP4) and cold_split_project across the 7 block types on ColdQ8 inputs (Q4_K's kernels are
+    // q4k_panel.h's), matching float64 within accumulation tolerance and identical across SIMD widths.
     for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
-                      FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4}) {
+                      FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4}) {
       std::mt19937_64 split_rng(0x5A170000ULL + uint64_t(dtype));
       const int align = cuda::cold_split_block_align(dtype);
       const bool is_nvfp4 = dtype == FLYX_DT_GGML_NVFP4;
       const bool is_q8_split = dtype == FLYX_DT_GGML_Q8_0 || is_nvfp4;
-      const bool use_f32 = dtype == FLYX_DT_GGML_Q4_K;
       const std::vector<int> col_list = align == 32    ? std::vector<int>{32, 96, 256, 1152}
                                         : align == 64  ? std::vector<int>{64, 192, 256, 1152}
                                                        : std::vector<int>{256, 512, 1024};
@@ -926,10 +689,6 @@ int main() {
           } else {
             data[i] = uint8_t(split_rng());
             data[i + 1] = uint8_t(0x30 + (split_rng() % 16));
-            if (dtype == FLYX_DT_GGML_Q4_K) {
-              data[i + 2] = uint8_t(split_rng());
-              data[i + 3] = uint8_t(0x30 + (split_rng() % 16));
-            }
           }
         }
         const size_t p_row = cuda::cold_row_payload_bytes(dtype, cols);
@@ -950,13 +709,9 @@ int main() {
           for (int w = 0; w < kRows; ++w) {
             for (int b = 0; b < blocks; ++b) {
               const uint8_t* blk = data.data() + (size_t(w) * size_t(blocks) + size_t(b)) * size_t(bytes);
-              if (dtype == FLYX_DT_GGML_Q4_K) {
-                std::memcpy(payload.data() + size_t(w) * p_row + size_t(b) * 144, blk, 144);  // d and dmin lead it
-              } else {
-                const size_t p_blk = size_t(bytes) - 2;
-                std::memcpy(payload.data() + size_t(w) * p_row + size_t(b) * p_blk, blk + 2, p_blk);
-                std::memcpy(scales.data() + size_t(w) * s_row + size_t(b) * 2, blk, 2);
-              }
+              const size_t p_blk = size_t(bytes) - 2;
+              std::memcpy(payload.data() + size_t(w) * p_row + size_t(b) * p_blk, blk + 2, p_blk);
+              std::memcpy(scales.data() + size_t(w) * s_row + size_t(b) * 2, blk, 2);
             }
           }
         }
@@ -967,33 +722,29 @@ int main() {
         const int units = cols / 32;
         std::vector<cuda::ColdQ8> xq(size_t(kInputs) * units);
         for (int r = 0; r < kInputs; ++r)
-          cuda::quantize_ggml_q8_0(x.data() + size_t(r) * cols, xq.data() + size_t(r) * units, cols, CpuIsa::scalar);
+          cuda::prepare_cold_q8(x.data() + size_t(r) * cols, xq.data() + size_t(r) * units, cols, CpuIsa::scalar);
 
         std::vector<uint8_t> tmp(cuda::cold_split_scratch_bytes(cols));
         // One weight row (codes, scales) times one input row through cold_split_project.
         auto project_one = [&](int dt, const uint8_t* codes, const uint8_t* s_ptr, int r, int n_cols, float gain,
                                cuda::CpuIsa isa, float* out) {
-          const float* in = x.data() + size_t(r) * cols;
           const cuda::ColdQ8* qin = xq.data() + size_t(r) * units;
           const int row = 0;
-          return cuda::cold_split_project(dt, codes, p_row, s_ptr, s_row, 0, 1, n_cols, use_f32 ? nullptr : &qin,
-                                          use_f32 ? &in : nullptr, &row, 1, gain, out, 1, tmp.data(), isa);
+          return cuda::cold_split_project(dt, codes, p_row, s_ptr, s_row, 0, 1, n_cols, &qin, &row, 1, gain, out, 1,
+                                          tmp.data(), isa);
         };
         bool bounded = true, q8_bounded = true, q8_same = true, proj_same = true;
         for (int r = 0; r < kInputs; ++r) {
-          const float* in = x.data() + size_t(r) * cols;
           const cuda::ColdQ8* qin = xq.data() + size_t(r) * units;
           for (int w = 0; w < kRows; ++w) {
             const uint8_t* p_col = payload.data() + size_t(w) * p_row;
             const uint8_t* s_col = scales.data() + size_t(w) * s_row;
-            double exact = 0, magnitude = 0, exact_q8 = 0, mag_q8 = 0;
+            double exact_q8 = 0, mag_q8 = 0;
             if (is_nvfp4) {
               for (int k = 0; k < cols; ++k) {
                 const uint8_t byte = p_col[k / 2];
                 const int code = (k & 1) ? (byte >> 4) : (byte & 15);
                 const double wt = ops::e2m1_to_double(code) * ops::e4m3_to_double(s_col[k / 16]);
-                exact += wt * in[k];
-                magnitude += std::fabs(wt * in[k]);
                 const double qin_v = double(qin[k / 32].d) * double(qin[k / 32].q[k % 32]);
                 exact_q8 += wt * qin_v;
                 mag_q8 += std::fabs(wt * qin_v);
@@ -1005,22 +756,20 @@ int main() {
               view.data = row_blk;
               for (int k = 0; k < cols; ++k) {
                 const double wt = ops::load(&view, k);
-                exact += wt * in[k];
-                magnitude += std::fabs(wt * in[k]);
                 const double qin_v = double(qin[k / 32].d) * double(qin[k / 32].q[k % 32]);
                 exact_q8 += wt * qin_v;
                 mag_q8 += std::fabs(wt * qin_v);
               }
             }
             const double u = std::ldexp(1., -24);
-            const double bound = cols * u / (1 - cols * u) * (use_f32 ? magnitude : mag_q8) + 1e-6;
+            const double bound = cols * u / (1 - cols * u) * mag_q8 + 1e-6;
             const double q8_bound = (double(cols / (is_nvfp4 ? 64 : 32)) + 5.0) * u * mag_q8 + 1e-6;
             float q8_scalar_v = 0.f;
             for (int bits : {0, 256, 512}) {
               const auto isa = cuda::cpu_isa_limit(bits);
               float via_planes = 0.f;
               bounded = bounded && project_one(dtype, p_col, s_col, r, cols, 1.f, isa, &via_planes) &&
-                        std::fabs(double(via_planes) - (use_f32 ? exact : exact_q8)) <= bound;
+                        std::fabs(double(via_planes) - exact_q8) <= bound;
               if (is_q8_split) {
                 const float split_q8 = cuda::cold_split_q8_dot(dtype, p_col, s_col, qin, cols, isa);
                 if (bits == 0) q8_scalar_v = split_q8;
@@ -1035,11 +784,9 @@ int main() {
           const auto isa = cuda::cpu_isa_limit(bits);
           const float gain = 0.75f;
           std::vector<int> out_rows(kInputs);
-          std::vector<const float*> f32_ptrs(kInputs);
           std::vector<const cuda::ColdQ8*> q8_ptrs(kInputs);
           for (int r = 0; r < kInputs; ++r) {
             out_rows[r] = r;
-            f32_ptrs[r] = x.data() + size_t(r) * cols;
             q8_ptrs[r] = xq.data() + size_t(r) * units;
           }
           std::vector<float> proj_out(size_t(kInputs) * kRows, -999.f);
@@ -1056,9 +803,8 @@ int main() {
                                                                scales.data() + size_t(w) * s_row, q8_ptrs[r], cols, isa);
           } else {
             const bool ok = cuda::cold_split_project(
-                dtype, payload.data(), p_row, scales.data(), s_row, 0, kRows, cols, use_f32 ? nullptr : q8_ptrs.data(),
-                use_f32 ? f32_ptrs.data() : nullptr, out_rows.data(), kInputs, gain, proj_out.data(), size_t(kRows),
-                tmp.data(), isa);
+                dtype, payload.data(), p_row, scales.data(), s_row, 0, kRows, cols, q8_ptrs.data(), out_rows.data(),
+                kInputs, gain, proj_out.data(), size_t(kRows), tmp.data(), isa);
             proj_same = proj_same && ok;
             for (int r = 0; r < kInputs; ++r)
               for (int w = 0; w < kRows; ++w) {
@@ -1075,11 +821,20 @@ int main() {
         test::check(q8_same && q8_bounded, "fast split-plane integer SIMD exact across widths & accurate: " + name);
         test::check(proj_same, "fast split-plane tiled project matches single-row dots: " + name);
         float refused = 0.f;
-        test::check(!project_one(FLYX_DT_GGML_Q6_K, payload.data(), scales.data(), 0, cols, 1.f, CpuIsa::avx512,
-                                 &refused) &&
+        bool others = false;
+        for (int other : {int(FLYX_DT_GGML_Q6_K), int(FLYX_DT_GGML_Q4_K), cuda::kColdBf16Rows})
+          others |= project_one(other, payload.data(), scales.data(), 0, cols, 1.f, CpuIsa::avx512, &refused);
+        test::check(!others &&
                         !project_one(dtype, payload.data(), scales.data(), 0, cols - 16, 1.f, CpuIsa::avx512, &refused),
-                    "fast whole-expert dot refuses non-hybrid dtypes and partial blocks: " + name);
+                    "fast whole-expert dot refuses the types of other kernels and partial blocks: " + name);
       }
+    }
+
+    // The start-up rates come from the kernel each format's experts run on: every type of the pool's has one.
+    for (int dtype : {FLYX_DT_GGML_IQ1_S, FLYX_DT_GGML_IQ2_XXS, FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ2_S,
+                      FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_MXFP4}) {
+      const cuda::Q4KPanelRates r = cuda::measure_cold_split_rates(dtype, 2, CpuIsa::avx512, size_t(1) << 20);
+      test::check(r.bw_gbs > 0 && r.gflops > 0, "the CPU kernel's rates: dtype " + std::to_string(dtype));
     }
 
     // The exact activation (moe_situ=exact, situ_exact.h) against float64: SiTU and SwiGLU (beta 0) within 8 ulp of
@@ -1803,8 +1558,8 @@ int main() {
                     "and pre-sizes input + worker scratch");
       }
 
-      // Regression (Gate 5): whole-expert down uses cold_situ_exact + float32-scaled prepare_cold_q8 (not fp16
-      // quantize_ggml_q8_0) for FLYX_DT_GGML_NVFP4 and FLYX_DT_GGML_Q8_0, including small activations (~1e-4).
+      // Regression (Gate 5): whole-expert down uses cold_situ_exact and inputs whose groups' scales are float32, not
+      // binary16, for FLYX_DT_GGML_NVFP4 and FLYX_DT_GGML_Q8_0, including small activations (~1e-4).
       {
         constexpr int kW = 256, R = 1;
         cuda::HybridPool p4(2, isa);
@@ -1874,7 +1629,8 @@ int main() {
           cuda::cold_situ_exact(gu_ref.data(), gu_ref.data() + I, I, b->situ_beta, b->situ_linear_beta, act_ref.data());
           std::vector<cuda::ColdQ8> act_f32(size_t(I / 32)), act_f16(size_t(I / 32));
           cuda::prepare_cold_q8(act_ref.data(), act_f32.data(), I, isa);
-          cuda::quantize_ggml_q8_0(act_ref.data(), act_f16.data(), I, isa);
+          act_f16 = act_f32;
+          for (cuda::ColdQ8& g : act_f16) g.d = float(ops::ggml::half(ops::float_to_f16_bits(g.d)));
           for (int c = 0; c < down_N; ++c) {
             const uint8_t* p_col = dp + size_t(c) * cuda::cold_row_payload_bytes(dt, I);
             const uint8_t* s_col = ds + size_t(c) * cuda::cold_row_scale_bytes(dt, I);
@@ -1890,7 +1646,7 @@ int main() {
         }
         p4.remove(b);
         test::check(ok_small, "HybridPool whole-expert small activations match float32 prepare_cold_q8 bit-for-bit "
-                              "(and avoid fp16 quantize_ggml_q8_0 bias)");
+                              "(and avoid a binary16 scale's bias)");
       }
 
       // HybridPool::register_readable_slab() O(1) bounds checking: exact non-4KiB extent, valid sub-ranges,

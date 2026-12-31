@@ -46,15 +46,6 @@ FLYX_DOT_INLINE uint32_t word_at(const uint8_t* p) {
   std::memcpy(&v, p, 4);
   return v;
 }
-// The 6-bit scale and minimum of group g (32 weights) of a Q4_K / Q5_K block (ggml's packing).
-// Without a branch (a branch there costs MSVC a shuffle of every accumulator register at its join): the same bytes,
-// scales[g - 4] read as scales[g & 3].
-FLYX_DOT_INLINE void k_scale_min6(const uint8_t* scales, int g, int* scale, int* minimum) {
-  const int a = scales[g], b = scales[g + 4], c = scales[g & 3];
-  const bool low = g < 4;
-  *scale = low ? a & 63 : (b & 15) | ((c >> 6) << 4);
-  *minimum = low ? b & 63 : (b >> 4) | ((a >> 6) << 4);
-}
 
 // Each sign byte's mask of the bytes it negates (a constant table: no guard in the dots' inner loops).
 struct SignMasks {

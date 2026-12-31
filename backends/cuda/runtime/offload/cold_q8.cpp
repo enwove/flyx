@@ -1,12 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The CPU cold-expert path's NVFP4 and Q8_0 dots in llama.cpp's CPU arithmetic (expert_cpu_kernels, the default),
-// as Basalt runs its RAM experts: each input row rounded to ggml's Q8_0 blocks, exact integer products of four values a
-// lane, and float32 sums in the order of ggml's AVX-512 NVFP4 x Q8_0 dot and of its Q8_0 x Q8_0 dot.  The scalar
-// functions define the bits; the AVX2, AVX-VNNI, AVX-512 and AVX-512 VNNI kernels (cold_q8_*.cpp, each built for its
-// instruction set: cold_simd.h) compute the same operations in the same order, for any number of input rows sharing a
-// weight row's decode (docs/design/numerics.md, cold_expert_dot).  This file is built for baseline x86-64 (or any other
-// CPU) and picks a set only where cold_cpu() found it.  The hybrid workers' split-plane dots (NVFP4, Q8_0, MXFP4) and
-// activations here take the GPU's round kernels' operations and order instead, for the GPU's bits.
+// The CPU pool's NVFP4, Q8_0 and MXFP4 dots over split planes (codes, then scales): 8-bit inputs a scale per 32 values
+// (ColdQ8), exact integer products, and float32 sums in the order of the GPU's round kernels.  The scalar functions
+// define the bits; the AVX2, AVX-VNNI, AVX-512 and AVX-512 VNNI kernels (cold_q8_*.cpp, each built for its instruction
+// set: cold_simd.h) compute the same operations in the same order, for any number of input rows sharing a weight row's
+// decode.  This file is built for baseline x86-64 (or any other CPU) and picks a set only where cold_cpu() found it.
 #include "backends/cuda/runtime/offload/cold_simd.h"
 #include "backends/cuda/kernels/common/situ_exact.h"
 #include "ops/dtype/ref.h"
@@ -27,80 +24,23 @@ using cold_simd::Q8Set;
 
 namespace {
 
-// NVFP4's e4m3 scale as ggml's dot reads it: half its value (the e2m1 codes are doubled), 0x7F as zero. When
-// GpuSplit is true (mapped/paged split planes), matches GPU FNvfp4Planes::e4m3_half_f32 bit-for-bit across all
-// 256 byte values (preserving sign bit 7 and 0x7F/0xFF -> +/-240.f).
-inline std::array<float, 256> make_half_e4m3(bool gpu_split) {
+// NVFP4's e4m3 scale byte as the GPU's rounds read it (FNvfp4Planes::e4m3_half_f32, bit for bit): half its value, for
+// the e2m1 codes are doubled, with bit 7 as the sign and 0x7F / 0xFF as +/-240.
+const auto kHalfE4m3 = [] {
   std::array<float, 256> t{};
   for (int i = 0; i < 256; ++i) {
-    if (gpu_split) {
-      const uint32_t mag = uint32_t(i & 127);
-      uint32_t u = 0;
-      if (mag >= 8u) {
-        u = (mag << 20) + (119u << 23);
-      } else {
-        const float f = float(mag) * 0.0009765625f;
-        std::memcpy(&u, &f, 4);
-      }
-      u |= (uint32_t(i & 128) << 24);
-      float res = 0.f;
-      std::memcpy(&res, &u, 4);
-      t[size_t(i)] = res;
-    } else {
-      const int v = i & 127, e = v >> 3, m = v & 7;
-      t[size_t(i)] = v == 127 ? 0.f : e == 0 ? std::ldexp(float(m), -10) : std::ldexp(float(8 + m), e - 11);
+    const uint32_t mag = uint32_t(i & 127);
+    uint32_t u = (mag << 20) + (119u << 23);
+    if (mag < 8u) {
+      const float f = float(mag) * 0.0009765625f;
+      std::memcpy(&u, &f, 4);
     }
+    u |= uint32_t(i & 128) << 24;
+    std::memcpy(&t[size_t(i)], &u, 4);
   }
   return t;
-}
-const auto kHalfE4m3 = make_half_e4m3(false);
-const auto kHalfE4m3Gpu = make_half_e4m3(true);
+}();
 
-// The row's Q8_0 groups: m the largest magnitude of 32 values, d = m / 127 rounded to binary16 (kept as its float32
-// value), q = the nearest integer (ties to even) of value * (127 / m).  ggml leaves non-finite inputs undefined: here
-// a group whose largest magnitude is not finite is all zeros, and a NaN value quantizes to 0.
-void quantize_group_scalar(const float* x, ColdQ8& out) {
-  float m = 0.f;
-  for (int i = 0; i < 32; ++i) {
-    const float a = std::fabs(x[i]);
-    if (a > m) m = a;  // a NaN never wins
-  }
-  out = {};
-  if (!(m > 0.f) || !std::isfinite(m)) return;
-  out.d = cold_half_values()[ops::float_to_f16_bits(m / 127.f)];
-  const float id = 127.f / m;
-  for (int i = 0; i < 32; ++i) {
-    const float v = x[i] * id;
-    out.q[i] = std::isnan(v) ? int8_t(0) : int8_t(std::clamp(std::nearbyint(v), -128.f, 127.f));
-  }
-}
-
-// Value j (0..15) of an NVFP4 block's group g: GGML blocks store (j, j+8) split halves; mapped split planes store
-// consecutive weights (2j, 2j+1) in low/high nibbles.
-template <bool Split>
-int nvfp4_code(const uint8_t* codes, int g, int j) {
-  if constexpr (Split) {
-    const uint8_t byte = codes[8 * g + (j >> 1)];
-    return (j & 1) ? (byte >> 4) : (byte & 15);
-  } else {
-    const uint8_t byte = codes[8 * g + (j & 7)];
-    return j < 8 ? byte & 15 : byte >> 4;
-  }
-}
-
-// ggml's final reductions: 16 lanes add as (i, i + 8), then (i, i + 4), (i, i + 2) and (0, 1); 8 lanes from the second
-// step on.
-float tree16(const float* l) {
-  float h[8], q[4];
-  for (int i = 0; i < 8; ++i) h[i] = l[i] + l[i + 8];
-  for (int i = 0; i < 4; ++i) q[i] = h[i] + h[i + 4];
-  return (q[0] + q[2]) + (q[1] + q[3]);
-}
-float tree8(const float* l) {
-  float q[4];
-  for (int i = 0; i < 4; ++i) q[i] = l[i] + l[i + 4];
-  return (q[0] + q[2]) + (q[1] + q[3]);
-}
 // Fixed balanced binary tree over 32 warp-lane streams: xor 1, 2, 4, 8, 16 (matches GPU warp_tree_sum bit-for-bit).
 float tree32_warp(const float* l) {
   float p[16], q[8], r[4], s[2];
@@ -109,28 +49,6 @@ float tree32_warp(const float* l) {
   for (int i = 0; i < 4; ++i) r[i] = q[2 * i] + q[2 * i + 1];
   for (int i = 0; i < 2; ++i) s[i] = r[2 * i] + r[2 * i + 1];
   return s[0] + s[1];
-}
-
-// NVFP4 (64-value blocks) against Q8_0 inputs: GGML file blocks (16-lane ggml order).
-float nvfp4_q8_0_scalar(const uint8_t* row, const ColdQ8* x, int cols) {
-  float lane[16] = {};
-  for (int b = 0; b < cols / 64; ++b) {
-    const uint8_t* s_ptr = row + size_t(b) * 36;
-    const uint8_t* c_ptr = row + size_t(b) * 36 + 4;
-    for (int g = 0; g < 4; ++g) {
-      const ColdQ8& in = x[2 * b + g / 2];
-      const float scale = in.d * kHalfE4m3[s_ptr[g]];
-      for (int p = 0; p < 4; ++p) {
-        int sum = 0;
-        for (int i = 0; i < 4; ++i) {
-          const int j = 4 * p + i;
-          sum += kvalues_mxfp4[nvfp4_code<false>(c_ptr, g, j)] * in.q[16 * (g & 1) + j];
-        }
-        lane[4 * g + p] = std::fma(scale, float(sum), lane[4 * g + p]);
-      }
-    }
-  }
-  return tree16(lane);
 }
 
 // Mapped/paged NVFP4 split planes against staged Q8 inputs: exact 32-stream GPU FNvfp4Planes order (0 ULP).
@@ -153,30 +71,10 @@ float nvfp4_split_scalar(const uint8_t* codes, const uint8_t* scales, const Cold
       s1 += kvalues_mxfp4[code] * int(in.q[16 + j]);
     }
     float& ac = lane[u & 31];
-    ac = std::fma(float(s0), in.d * kHalfE4m3Gpu[s_ptr[0]], ac);
-    ac = std::fma(float(s1), in.d * kHalfE4m3Gpu[s_ptr[1]], ac);
+    ac = std::fma(float(s0), in.d * kHalfE4m3[s_ptr[0]], ac);
+    ac = std::fma(float(s1), in.d * kHalfE4m3[s_ptr[1]], ac);
   }
   return tree32_warp(lane);
-}
-
-// Q8_0 (32-value blocks) against Q8_0 inputs: GGML file blocks (8-lane ggml order).
-float q8_0_q8_0_scalar(const uint8_t* row, const ColdQ8* x, int cols) {
-  const float* half = cold_half_values();
-  float lane[8] = {};
-  for (int b = 0; b < cols / 32; ++b) {
-    const uint8_t* s_ptr = row + size_t(b) * 34;
-    const uint8_t* c_ptr = row + size_t(b) * 34 + 2;
-    uint16_t bits;
-    std::memcpy(&bits, s_ptr, 2);
-    const float scale = half[bits] * x[b].d;
-    const auto* w = reinterpret_cast<const int8_t*>(c_ptr);
-    for (int l = 0; l < 8; ++l) {
-      int sum = 0;
-      for (int i = 0; i < 4; ++i) sum += int(w[4 * l + i]) * x[b].q[4 * l + i];
-      lane[l] = std::fma(scale, float(sum), lane[l]);
-    }
-  }
-  return tree8(lane);
 }
 
 // Mapped/paged Q8_0 split planes against staged Q8 inputs: exact 32-stream GPU FQ8_0 order (0 ULP).
@@ -284,28 +182,6 @@ uint8_t* pack_buffer(size_t bytes) {
   return buffer.data() + (64 - reinterpret_cast<uintptr_t>(buffer.data()) % 64) % 64;
 }
 }  // namespace
-
-const float* cold_simd::half_e4m3() { return kHalfE4m3.data(); }
-
-void quantize_ggml_q8_0(const float* input, ColdQ8* out, int cols, CpuIsa limit) {
-  if (cols % 32) throw std::invalid_argument("ggml Q8_0 inputs need whole groups of 32");
-#ifdef FLYX_COLD_X86
-  if (limit >= CpuIsa::avx2 && cold_cpu().avx2) return cold_simd::quantize_q8_0_avx2(input, out, cols / 32);
-#endif
-  (void)limit;
-  for (int g = 0; g < cols / 32; ++g) quantize_group_scalar(input + 32 * g, out[g]);
-}
-
-float cold_ggml_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols) {
-  return dtype == FLYX_DT_GGML_NVFP4 ? nvfp4_q8_0_scalar(row, x, cols) : q8_0_q8_0_scalar(row, x, cols);
-}
-
-QuantDot cold_ggml_kernel(int dtype, int cols, CpuIsa limit, bool vnni) {
-  const bool nv = dtype == FLYX_DT_GGML_NVFP4;
-  if (!(nv && cols % 64 == 0) && !(dtype == FLYX_DT_GGML_Q8_0 && cols % 32 == 0)) return nullptr;
-  if (const Q8Set* set = simd_set(limit, vnni)) return nv ? set->nvfp4 : set->q8_0;
-  return nv ? nvfp4_q8_0_scalar : q8_0_q8_0_scalar;
-}
 
 bool cold_split_q8_project(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
                            size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* in, const int* out_rows,

@@ -6970,6 +6970,7 @@ void host_arena_hosted(const char* path) {
   }
 }
 
+// The rates of the machine and of its CPU's kernels are kept under keys no live budget moves.
 void plan_facts_static_key_and_cache() {
   volatile int32_t live_cap = 8;
   BackendOptions o;
@@ -6978,18 +6979,15 @@ void plan_facts_static_key_and_cache() {
   o.cpu_brand = "test-cpu";
   const auto k_before = expert_path_machine(o);
   live_cap = 1;  // simulate live CoreLedger leases reducing *cpu_cap
-  const auto k_after = expert_path_machine(o);
-  require(k_before == k_after && !k_before.empty(),
+  require(!k_before.empty() && expert_path_machine(o) == k_before,
           "expert_path_machine must stay invariant when live *cpu_cap changes");
-  o.cpu_quota_milli = 1000;
-  const auto k_quota = expert_path_machine(o);
-  require(cpu_static_threads(8000) == 1 || k_quota != k_before,
-          "expert_path_machine tracks static cpu_quota_milli");
+  o.cpu_brand = "another-cpu";
+  require(expert_path_machine(o) != k_before, "expert_path_machine tells one CPU from another");
 }
 
 // An NVFP4 expert file's decode resolution (resolve_nvfp4_decode) beside a draft-only MTP MoE block of other blocks,
-// the NVFP4 expert repack (pack_expert_nvfp4), and the expert-path rates' machine keys under explicit thread counts.
-void nvfp4_experts_and_rates_keys() {
+// and the NVFP4 expert repack (pack_expert_nvfp4).
+void nvfp4_experts_and_repack() {
   constexpr int hidden = 256, inter = 256, e = 32;
   const size_t gu_bytes = size_t(e) * (2 * inter) * (hidden / 2 + hidden / 16);
   const size_t dn_bytes = size_t(e) * hidden * (inter / 2 + inter / 16);
@@ -7117,22 +7115,6 @@ void nvfp4_experts_and_rates_keys() {
       threw = true;
     }
     require(threw, "pack_expert_nvfp4 throws on 0xFF scale");
-  }
-  // B3 / R2-L1: v4 rate probes and cache keys bound expert_threads to ColdPool's 64-thread cap, while the legacy v3
-  // machine identity preserves unclamped explicit counts so existing v3 plan calibrations remain matched.
-  {
-    const BackendOptions pool64 = resolved("expert_threads=64", {});
-    const BackendOptions pool128 = resolved("expert_threads=128", {});
-    const BackendOptions pool_huge = resolved("expert_threads=1000000", {});
-    require(expert_path_rates_key_for_test(pool64) == expert_path_rates_key_for_test(pool_huge),
-            "expert_threads is capped to ColdPool's 64-thread limit in rate probes");
-    require(expert_path_machine(pool64) == expert_path_machine(pool128),
-            "rate measurements share one identity at the worker limit");
-    const auto mx = expert_path_rates_key_for_test(pool64, 256, 512);
-    require(mx && mx != expert_path_rates_key_for_test(pool64, 256) &&
-                mx != expert_path_rates_key_for_test(pool64, 256, 768) &&
-                mx != expert_path_rates_key_for_test(pool64, 512, 256),
-            "MXFP4 cache worker rates are separate from NVFP4 and keyed on both projections");
   }
 }
 
@@ -7867,79 +7849,6 @@ void ddr_mapped_read_smoke() {
   cudaStreamDestroy(st);
 }
 
-// Worker-thread exceptions in expert_path_rates (best_pass) must be caught without calling std::terminate, leave the
-// failed rate zero, refrain from caching the incomplete probe, and allow a subsequent retry on the same machine key to
-// succeed.
-void probe_worker_exception_handling() {
-  int dev = 0;
-  cudaDeviceProp prop{};
-  if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return;
-
-  struct HookGuard {
-    ~HookGuard() { expert_path_probe_worker_hook_for_test(nullptr, nullptr); }
-  } hook_guard;
-
-  const auto tmp_dir = std::filesystem::temp_directory_path() / "flyx_probe_worker_exc_test";
-  std::error_code ec;
-  std::filesystem::remove_all(tmp_dir, ec);
-  std::filesystem::create_directories(tmp_dir, ec);
-  struct DirGuard {
-    std::filesystem::path p;
-    ~DirGuard() {
-      std::error_code e;
-      std::filesystem::remove_all(p, e);
-    }
-  } dir_guard{tmp_dir};
-
-  BackendOptions o;
-  o.expert_path_cache = tmp_dir.string();
-  o.expert_threads = 3;
-  o.expert_cpu_kernels = true;
-
-  // Fail on the first timed pass only if it runs on a worker that did the warmup. A fresh
-  // thread per pass would start with an empty packing buffer and never reach this fault.
-  std::atomic<bool> thrown{false};
-  auto hook_fn = [](int stage, int worker, void* ctx) {
-    if (stage != 0 || worker != 1) return;
-    thread_local int passes = 0;
-    if (++passes != 2) return;
-    static_cast<std::atomic<bool>*>(ctx)->store(true);
-    throw std::bad_alloc();
-  };
-  auto dir_empty = [&]() {
-    std::error_code e;
-    return std::filesystem::directory_iterator(tmp_dir, e) == std::filesystem::directory_iterator();
-  };
-
-  // Stage 0: best_pass worker 1 throws std::bad_alloc.
-  {
-    expert_path_probe_worker_hook_for_test(hook_fn, &thrown);
-    const char* src = nullptr;
-    const PathRates r = expert_path_rates(o, &src);
-    require(thrown.load(), "the timed pass reuses the warmup worker and propagates its failure");
-    require(src && std::string(src) == "measured", "stage 0 failure reports measured (not kept/cached)");
-    require(r.cpu_ggml == 0.0, "stage 0 worker exception zeros cpu_ggml");
-    require(dir_empty(), "stage 0 incomplete probe is not persisted to disk");
-  }
-
-  // Retry after clearing hook must re-probe cleanly and populate cache + kept map.
-  expert_path_probe_worker_hook_for_test(nullptr, nullptr);
-  {
-    const char* src = nullptr;
-    const PathRates r = expert_path_rates(o, &src);
-    require(src && std::string(src) == "measured", "retry after failed worker probes re-measures");
-    require(r.cpu_ggml > 0.0 && r.exact_q8 > 0.0 && r.exact_q8_gflops > 0.0,
-            "retry produces positive CPU, exact, and GFLOP/s rates");
-    if (prop.canMapHostMemory) {
-      require(r.link_mapped > 0.0, "retry produces positive mapped link rate");
-    }
-    require(!dir_empty(), "complete retry writes cache file to disk");
-    const char* src2 = nullptr;
-    (void)expert_path_rates(o, &src2);
-    require(src2 && std::string(src2) == "kept", "subsequent call hits kept cache after complete retry");
-  }
-}
-
 // fail_exception's probe hearing out of memory from both its waits for the device (WDDM answers it to every wait while
 // the machine's memory is short): no failed context, nothing latched, -1.  An error the context keeps (an illegal
 // address) still latches FLYX_ERR_DEVICE.  Before, a page copy refused while another process pinned 13 GiB latched the
@@ -8001,7 +7910,7 @@ void probe_fatal_cuda_error_routing() {
   for (int code : {int(cudaErrorInvalidAddressSpace), int(cudaErrorInvalidPc)}) {
     BackendOptions o;
     o.expert_path_cache = "none";
-    o.expert_threads = code == int(cudaErrorInvalidAddressSpace) ? 5 : 6;
+    o.cpu_brand = "probe_fatal_" + std::to_string(code);  // no rates kept of this machine
     expert_path_probe_cuda_error_for_test(code);
     bool caught_fatal = false;
     try {
@@ -8060,7 +7969,8 @@ void probe_fatal_cuda_error_routing() {
 
   const flyx_backend_api* api = flyx_backend_get_api();
   flyx_open_options opts{};
-  opts.options = "expert_path_cache=none,expert_threads=7";
+  opts.options = "expert_path_cache=none";
+  opts.cpu_brand = "probe_fatal_plan_facts";  // no rates kept of this machine
   flyx_bmodel* m = nullptr;
   require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open tiny skeleton model for plan_facts fatal test");
   struct CloseGuard {
@@ -8112,33 +8022,37 @@ void probe_capability_failure_is_not_kept() {
   const char* src1 = "";
   const PathRates r1 = expert_path_rates(o_cap, &src1);
   expert_path_probe_cap_error_for_test(0);
-  require(std::string(src1) == "measured" && r1.link > 0 && r1.cpu_ggml > 0,
+  require(std::string(src1) == "measured" && r1.link > 0 && r1.link_mapped > 0,
           "R2-M4: transient capability error still returns measured partial rates for the current decision");
   require(kept_files() == 0,
           "R2-M4: transient capability error must not persist rates to disk");
 
   const char* src2 = "";
   const PathRates r2 = expert_path_rates(o_cap, &src2);
-  require(std::string(src2) == "measured" && r2.link > 0 && r2.exact_q8 > 0 && r2.exact_q8_gflops > 0 &&
-              kept_files() == 1,
+  require(std::string(src2) == "measured" && r2.link > 0 && r2.link_mapped > 0 && kept_files() == 1,
           "R2-M4: retry after capability error remeasures (not kept) and persists the complete rates");
   const char* src3 = "";
   (void)expert_path_rates(o_cap, &src3);
   require(std::string(src3) == "kept", "R2-M4: complete measurement is kept in process cache");
 
   {
-    // The rates measured and the ones kept are identical.
+    // The rates measured and the ones kept are identical: the link's, and each CPU kernel's under a name of its own.
     BackendOptions o_rates{};
     o_rates.expert_path_cache = dir.string();
     o_rates.cpu_brand = "pr3_rates_consistency_unique";
-    const char* s_cold = "";
+    const char *s_cold = "", *s_warm = "";
     const PathRates cold = expert_path_rates(o_rates, &s_cold);
-    const char* s_warm = "";
     const PathRates warm = expert_path_rates(o_rates, &s_warm);
-    require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" && cold.exact_q8 > 0 &&
-                warm.exact_q8 == cold.exact_q8 && warm.link_mapped == cold.link_mapped &&
-                warm.exact_q8_gflops == cold.exact_q8_gflops,
+    require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" && cold.link > 0 &&
+                warm.link == cold.link && warm.link_mapped == cold.link_mapped,
             "the process's kept rates are the ones it measured");
+    for (const int dtype : {int(FLYX_DT_GGML_Q8_0), int(FLYX_DT_GGML_IQ3_XXS)}) {
+      const Q4KPanelRates first = cached_cold_rates(o_rates, dtype, &s_cold);
+      const Q4KPanelRates again = cached_cold_rates(o_rates, dtype, &s_warm);
+      require(std::string(s_cold) == "measured" && std::string(s_warm) == "kept" && first.bw_gbs > 0 &&
+                  first.gflops > 0 && again.bw_gbs == first.bw_gbs && again.gflops == first.gflops,
+              "each expert format's CPU kernel is timed once, on its own");
+    }
   }
 }
 
@@ -8830,9 +8744,8 @@ int main(int argc, char** argv) {
     candidate_values();
     env_aliases();
     plan_facts_static_key_and_cache();
-    nvfp4_experts_and_rates_keys();
+    nvfp4_experts_and_repack();
     ddr_mapped_read_smoke();
-    probe_worker_exception_handling();
     probe_fatal_cuda_error_routing();
     probe_out_of_memory();
     probe_device_state_lost();

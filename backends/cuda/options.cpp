@@ -296,7 +296,6 @@ const std::vector<OptionSpec>& option_specs() {
       text_opt("paged_step_trace", &B::paged_step_trace),
       whole_opt("bus_bill", &B::bus_bill),
       whole_opt("checkpoint_ahead", &B::checkpoint_ahead),
-      whole_opt("expert_threads", &B::expert_threads),
       whole_opt("expert_simd", &B::expert_simd),
       names_opt("dense_cpu", &B::dense_cpu, {{"auto", -1}, {"0", 0}, {"1", 1}}),
       names_opt("expert_path", &B::expert_path, {{"auto", 0}, {"mapped", 1}, {"hybrid", 2}, {"exact", 3}}),
@@ -309,7 +308,6 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_cache", &B::expert_cache),
       whole_opt("expert_cache_cpu_share", &B::expert_cache_cpu_share, {0, 1000}),  // thousandths
       text_opt("expert_profile", &B::expert_profile, "auto, 0 or a folder"),
-      flag_opt("expert_cpu_kernels", &B::expert_cpu_kernels),
       whole_opt("expert_cpu_spin_us", &B::expert_cpu_spin_us),
       flag_opt("profile", &B::profile),
       flag_opt("graphs", &B::graphs),

@@ -156,7 +156,7 @@ void quantize_q8_cuda_rows(const float* x, Q8CudaSB* out, int M, int cols, ColdP
 }
 
 void bench_shape(const MlpShape& sh, const std::vector<int>& thread_counts, const std::vector<int>& m_list,
-                 int trials, bool run_f32, bool run_isa_sweep) {
+                 int trials, bool run_isa_sweep) {
   std::printf("\n==========================================================================================\n");
   std::printf("SHAPE: %s  (gate_up [%d, %d] + down [%d, %d], %d layers)\n", sh.name, sh.gu_n(), sh.gu_k(), sh.dn_n(),
               sh.dn_k(), sh.layers);
@@ -249,52 +249,22 @@ void bench_shape(const MlpShape& sh, const std::vector<int>& thread_counts, cons
   for (int threads : thread_counts) {
     ColdPool cpool(threads, 200);
     std::printf("\n--- Threads = %d (auto ISA = %s) ---\n", threads, cuda::q4k_panel_isa_name(best_isa));
-    std::printf("  %-3s | %-22s | %8s | %8s | %8s | %8s | %9s | %10s\n", "M", "Kernel", "ms/layer", "GB/s raw",
-                "vs F32", "vs panel", (std::to_string(sh.layers) + "L tok/s").c_str(), "checksum");
-    std::printf("  ----+------------------------+----------+----------+----------+----------+-----------+-----------\n");
+    std::printf("  %-3s | %-22s | %8s | %8s | %8s | %9s | %10s\n", "M", "Kernel", "ms/layer", "GB/s raw",
+                "vs panel", (std::to_string(sh.layers) + "L tok/s").c_str(), "checksum");
+    std::printf("  ----+------------------------+----------+----------+----------+-----------+-----------\n");
 
     for (int M : m_list) {
-      double f32_ms = 0.0, panel_ms = 0.0;  // 0: not timed
+      double panel_ms = 0.0;  // 0: not timed
       auto print_row = [&](const std::string& label, double ms) {
         auto against = [&](double base) {
           char s[16] = "-";
           if (base > 0.0) std::snprintf(s, sizeof(s), "%.2fx", base / ms);
           return std::string(s);
         };
-        std::printf("  %-3d | %-22s | %8.3f | %8.2f | %8s | %8s | %9.2f | %.4g\n", M, label.c_str(), ms,
-                    raw_gb / (ms / 1000.0), against(f32_ms).c_str(), against(panel_ms).c_str(),
+        std::printf("  %-3d | %-22s | %8.3f | %8.2f | %8s | %9.2f | %.4g\n", M, label.c_str(), ms,
+                    raw_gb / (ms / 1000.0), against(panel_ms).c_str(),
                     double(M) / (ms * sh.layers / 1000.0), double(y_dn[0]));
       };
-
-      // The float32 kernel (cold_dot), one thread only at M = 1 to save time
-      if (run_f32 && (threads == n_phys || (threads == 1 && M == 1))) {
-        const size_t gu_stride = size_t(gu_sb) * sizeof(ops::ggml::block_q4_K);
-        const size_t dn_stride = size_t(dn_sb) * sizeof(ops::ggml::block_q4_K);
-        std::vector<int> out_rows(static_cast<size_t>(M));
-        std::iota(out_rows.begin(), out_rows.end(), 0);
-        auto run_f32_mat = [&](const uint8_t* raw, int rows, int cols, size_t stride, const float* x_ptr, float* out) {
-          std::vector<const float*> in(static_cast<size_t>(M));
-          for (int r = 0; r < M; ++r) in[size_t(r)] = x_ptr + size_t(r) * size_t(cols);
-          const int chunk = std::max(16, std::min(256, rows / std::max(1, threads * 4)));
-          const int tasks = (rows + chunk - 1) / chunk;
-          auto work = [&](int t) {
-            const int a = t * chunk;
-            const int b = std::min(rows, a + chunk);
-            cuda::cold_split_project(FLYX_DT_GGML_Q4_K, raw, stride, nullptr, 0, a, b, cols, nullptr, in.data(),
-                                     out_rows.data(), M, 1.f, out, size_t(rows), nullptr, CpuIsa::avx2);
-          };
-          if (threads > 1 && tasks > 1) cpool.run(tasks, work);
-          else for (int t = 0; t < tasks; ++t) work(t);
-        };
-        f32_ms = time_layer(
-            [&](int c) {
-              run_f32_mat(raw_gu[size_t(c)].data(), sh.gu_n(), sh.gu_k(), gu_stride, x_in.data(), y_gu.data());
-              run_swiglu(y_gu.data(), act_mid.data(), M, sh.inter, cpool);
-              run_f32_mat(raw_dn[size_t(c)].data(), sh.dn_n(), sh.dn_k(), dn_stride, act_mid.data(), y_dn.data());
-            },
-            std::max(3, trials / 2));
-        print_row("f32_avx2", f32_ms);
-      }
 
       // Repacked 16-row panels (the GPU's bits), the best ISA first; every other one too at the most threads
       std::vector<Q4KPanelIsa> isas = {best_isa};
@@ -553,14 +523,12 @@ void bench_hybrid_moe_shape(const MoeColdShape& sh, const std::vector<int>& thre
 int main(int argc, char** argv) {
   int trials = 7;
   bool isa_sweep = true;
-  bool run_f32 = true;
   bool moe_only = false;
   std::string only_shape;
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--trials" && i + 1 < argc) trials = std::max(1, std::atoi(argv[++i]));
     else if (arg == "--no-isa-sweep") isa_sweep = false;
-    else if (arg == "--no-f32") run_f32 = false;
     else if (arg == "--moe") moe_only = true;
     else if (arg == "--shape" && i + 1 < argc) only_shape = argv[++i];
     else if (arg == "--rows-chunk" && i + 1 < argc) g_rows_chunk = std::max(1, std::atoi(argv[++i]));
@@ -624,7 +592,7 @@ int main(int argc, char** argv) {
 
   for (const MlpShape& sh : shapes) {
     if (!only_shape.empty() && std::string(sh.name).find(only_shape) == std::string::npos) continue;
-    bench_shape(sh, thread_counts, m_list, trials, run_f32, isa_sweep);
+    bench_shape(sh, thread_counts, m_list, trials, isa_sweep);
   }
   return 0;
 }

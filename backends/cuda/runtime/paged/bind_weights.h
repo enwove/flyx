@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <cstddef>
+#include <map>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -104,6 +105,9 @@ bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1
 // activations; stacked gate|up or separately stored gate and up with matching bit-exact dtypes). Reads
 // described_experts metadata when skeleton weights are not yet bound. The caller adds the exact activation.
 bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds);
+// Adds the number of the block's expert weights to `values`, under the type the CPU's workers take them in
+// (hybrid_mailbox.h cold_split_dot_type's); those the rounds leave to the GPU are not counted.
+void add_cold_cpu_values(const MoeBlock& moe, int rounds, std::map<int, double>* values);
 
 // The option gate for the automatic split of a decode cache's misses. Also used before weights are bound.
 bool cache_split_auto(const flyx_bmodel* m);

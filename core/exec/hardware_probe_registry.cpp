@@ -160,16 +160,10 @@ std::vector<double> measure_profile(const flyx_backend_api& api, const flyx_devi
   return rates;
 }
 
-// The cold experts' read rate of the CPU kernel the model's rounds run (pf.rounds: another kernel's is never taken),
-// where the backend has it, else the whole CPU path's over the threads the hybrid takes.  Never above what the CPU was
-// measured to read of the DDR beside the GPU (`ddr`): a large L3 (96 MiB of 3D V-Cache) overstates the kernel alone.
+// The rate the CPU reads cold experts at with its kernels.  Never above what the CPU was measured to read of the DDR
+// beside the GPU (`ddr`): a large L3 (96 MiB of 3D V-Cache) overstates the kernels alone.
 double cold_read_rate(const flyx_plan_facts& pf, const std::vector<plan::DdrContentionPoint>& ddr) {
-  double rate = pf.rounds >= 0 && pf.rounds < 2 ? pf.hybrid_dot[pf.rounds] / 1000.0 : 0.0;
-  if (!(rate > 0.0)) {
-    rate = std::max(pf.cpu_dot[0], pf.cpu_dot[1]) / 1000.0;
-    if (pf.hybrid_threads > 0 && pf.cpu_threads > pf.hybrid_threads)
-      rate *= std::clamp(std::sqrt(double(pf.hybrid_threads) / double(pf.cpu_threads)), 0.5, 1.0);
-  }
+  const double rate = pf.cpu_cold_read / 1000.0;
   double most = 0.0;
   for (const auto& p : ddr)
     if (p.cpu_threads > 0) most = std::max(most, p.cpu_read_bytes_per_ms);
@@ -222,11 +216,10 @@ void read_backend_facts(const flyx_backend_api& api, flyx_bmodel* bm, plan::Hard
     take(out.ddr_contention_curve, std::move(curve));
   }
   measured(plan::SpeedParam::cpu_cold, out.cpu_cold_bytes_per_ms, cold_read_rate(pf, out.ddr_contention_curve));
-  const bool measured_flops = pf.rounds >= 0 && pf.rounds < 2 && pf.cpu_cold_flops[pf.rounds] > 0.0;
-  if (measured_flops) take(out.cpu_cold_flops_per_ms, pf.cpu_cold_flops[pf.rounds] / 1000.0);
+  if (pf.cpu_cold_flops > 0.0) take(out.cpu_cold_flops_per_ms, pf.cpu_cold_flops / 1000.0);
   // Fallback rates can price a plan but cannot justify starting CPU work on a cache miss.
-  take(out.cache_split_measured, out.cpu_cold_bit_exact_with_gpu && pf.link_mapped > 0.0 && measured_flops &&
-                                     pf.hybrid_dot[pf.rounds] > 0.0 && pf.cold_worker_threads > 0);
+  take(out.cache_split_measured, out.cpu_cold_bit_exact_with_gpu && pf.link_mapped > 0.0 && pf.cpu_cold_flops > 0.0 &&
+                                     pf.cpu_cold_read > 0.0 && pf.cold_worker_threads > 0);
   take(out.dense_cpu_widths, plan::dense_cpu_widths_of(pf));
   take(out.dense_cpu_repack_bytes_per_ms, std::max(0.0, pf.dense_cpu_repack / 1000.0));
   take(out.cold_worker_threads, int(pf.cold_worker_threads));

@@ -1467,7 +1467,7 @@ struct MockProbeBackendState {
   int32_t pf_exact_situ = 0;
   double pf_link_mapped = 53.0e9;
   double pf_host_read_measured = 51.0e9;
-  double pf_hybrid_dot = 28.0e9;         // the active rounds' CPU kernel
+  double pf_cpu_cold_read = 28.0e9;
   double pf_gather_overhead_ms = 0.057;  // 0: not measured yet, as before a CUDA load binds its weights
   double pf_gather_save_ms = 0.012;
   int event_ovh_calls = 0;
@@ -1537,11 +1537,9 @@ int mock_plan_facts(flyx_bmodel* /*m*/, flyx_plan_facts* out) {
   out->link = 52.0e9;
   out->link_mapped = g_mock_probe->pf_link_mapped;
   out->host_read_measured = g_mock_probe->pf_host_read_measured;
-  out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (mma)!
-  out->hybrid_dot[0] = 90.0e9;    // Another rounds' kernel — MUST NOT be picked via std::max!
-  out->hybrid_dot[1] = g_mock_probe->pf_hybrid_dot;  // Active q8 kernel: MUST be picked!
-  out->cpu_cold_flops[0] = 500.0e9;
-  out->cpu_cold_flops[1] = 140.0e9;
+  out->rounds = 1;
+  out->cpu_cold_read = g_mock_probe->pf_cpu_cold_read;
+  out->cpu_cold_flops = 140.0e9;
   out->gather_overhead_ms = g_mock_probe->pf_gather_overhead_ms;
   out->gather_save_per_cold_ms = g_mock_probe->pf_gather_save_ms;
   out->n_ddr = 2;
@@ -1561,7 +1559,7 @@ int mock_event_overhead(int /*reps*/, flyx_startup_point_result* out) {
 }
 
 void test_p1_single_probe_audit() {
-  // Single-probe execution + active-rounds selection (P2) + real D2D HBM measurement (P3) + the kept rates.
+  // Single-probe execution + real D2D HBM measurement (P3) + the kept rates.
   MockProbeBackendState st{};
   g_mock_probe = &st;
   flyx_backend_api api{};
@@ -1609,7 +1607,6 @@ void test_p1_single_probe_audit() {
   CHECK(st.d2d_bytes == (16ull << 30) / 32);
   const double expected_hbm = st.d2d_bytes_per_ms;
   CHECK(std::fabs(sp1.gpu_hbm_bytes_per_ms - expected_hbm) < 1.0);
-  // P2: active rounds=1 selected (28 GB/s, 140 GFLOP/s), NOT std::max across rounds=0 (90 GB/s, 500 GFLOP/s)!
   CHECK(std::fabs(sp1.cpu_cold_bytes_per_ms - 28.0e6) < 1.0);
   CHECK(std::fabs(sp1.cpu_cold_flops_per_ms - 140.0e6) < 1.0);
   CHECK(!sp1.cpu_cold_bit_exact_with_gpu);  // rounds=1 (q8): ggml AVX CPU != GPU dp4a warp order (Gate 4)
@@ -1735,17 +1732,17 @@ void test_backend_facts_read_one_way() {
 
   st.pf_cpu_gpu_order = 1;
   st.pf_exact_situ = 1;
-  st.pf_hybrid_dot = 90.0e9;  // the kernel alone, out of a large L3; beside the GPU the CPU reads 30 GB/s of the DDR
+  st.pf_cpu_cold_read = 90.0e9;  // the kernel alone, out of a large L3; beside the GPU the CPU reads 30 GB/s of the DDR
   const auto at_once = probe_hardware(req);
   CHECK(at_once.cpu_cold_bytes_per_ms == 30.0e6 && at_once.probed(SpeedParam::cpu_cold));
   CHECK(at_once.gather_overhead_ms == 0.057 && at_once.gather_save_per_cold_ms == 0.012);
 
-  st.pf_hybrid_dot = 0.0, st.pf_gather_overhead_ms = 0.0, st.pf_gather_save_ms = 0.0;
+  st.pf_cpu_cold_read = 0.0, st.pf_gather_overhead_ms = 0.0, st.pf_gather_save_ms = 0.0;
   auto later = probe_hardware(req);
   CHECK(!later.probed(SpeedParam::cpu_cold) && later.gather_overhead_ms == 0.0);
   CHECK(!later.cache_split_measured && at_once.cache_split_measured);
   const uint64_t version = later.version;
-  st.pf_hybrid_dot = 90.0e9, st.pf_gather_overhead_ms = 0.057, st.pf_gather_save_ms = 0.012;
+  st.pf_cpu_cold_read = 90.0e9, st.pf_gather_overhead_ms = 0.057, st.pf_gather_save_ms = 0.012;
   read_backend_facts(api, req.bmodel, &later);
   CHECK(later.cpu_cold_bytes_per_ms == at_once.cpu_cold_bytes_per_ms && later.probed(SpeedParam::cpu_cold));
   CHECK(later.cache_split_measured);

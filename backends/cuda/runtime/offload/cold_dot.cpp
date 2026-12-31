@@ -2,11 +2,15 @@
 // The cold experts' CPU dots: scalar forms, the CPU's instruction sets, and the choice of kernel.  The AVX2 and AVX-512
 // kernels live in cold_dot_avx2.cpp and cold_dot_avx512.cpp, each built for its set (cold_simd.h); this file is built for
 // baseline x86-64 (or any other CPU) and enters a set only where cold_cpu() found it.
+#include "backends/cuda/runtime/offload/cold_rates.h"
 #include "backends/cuda/runtime/offload/cold_simd.h"
 #include "ops/dtype/ref.h"
 
-#include <array>
-#include <type_traits>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <random>
+#include <vector>
 
 #ifdef FLYX_COLD_X86
 #ifdef _MSC_VER
@@ -18,43 +22,6 @@
 
 namespace flyx::cuda {
 using namespace ops::ggml;
-
-float cold_dot_scalar(int dtype, const uint8_t* row, const float* x, int cols) {
-  flyx_tensor_view v{};
-  v.dtype = dtype;
-  v.data = row;
-  float sum = 0;
-  for (int i = 0; i < cols; ++i) sum = std::fma(float(ops::load(&v, i)), x[i], sum);
-  return sum;
-}
-
-namespace {
-const auto kFp4Codes = [] {
-  std::array<float, 16> codes{};
-  for (size_t i = 0; i < codes.size(); ++i) codes[i] = .5f * kvalues_mxfp4[i];
-  return codes;
-}();
-
-template <bool Nv>
-std::array<float, 256> make_fp4_scales() {
-  std::array<float, 256> table{};
-  for (int i = 0; i < 256; ++i) {
-    const int v = i & 127;
-    if constexpr (Nv)
-      table[size_t(i)] = v == 127 ? 0.f : v < 8 ? std::ldexp(float(v), -9) : std::ldexp(float(8 + (v & 7)), (v >> 3) - 10);
-    else
-      table[size_t(i)] = std::ldexp(1.f, i - 128);  // half scale keeps exponent 255 representable
-  }
-  return table;
-}
-const auto kFp4ScalesNv = make_fp4_scales<true>();
-const auto kFp4ScalesMx = make_fp4_scales<false>();
-
-}  // namespace
-
-const float* cold_simd::fp4_codes() { return kFp4Codes.data(); }
-const float* cold_simd::fp4_scales_nv() { return kFp4ScalesNv.data(); }
-const float* cold_simd::fp4_scales_mx() { return kFp4ScalesMx.data(); }
 
 float iq_q8_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols) {
   flyx_tensor_view v{};
@@ -180,38 +147,6 @@ void prepare_cold_q8(const float* input, ColdQ8* out, int cols, CpuIsa limit) {
   round_groups(input, out, cols, limit);
 }
 
-QuantDot cold_q8_kernel(int dtype, CpuIsa max_isa) {
-#ifdef FLYX_COLD_X86
-  const ColdCpu& cpu = cold_cpu();
-  if (cpu.avx2 && max_isa >= CpuIsa::avx2) {
-    const cold_simd::QuantKernels k =
-        cpu.vnni && max_isa >= CpuIsa::avx512 ? cold_simd::iq_avx512_vnni(dtype) : cold_simd::iq_avx2(dtype);
-    return k.one;
-  }
-#endif
-  (void)dtype;
-  (void)max_isa;
-  return nullptr;
-}
-
-FloatDot cold_float_kernel(int dtype, int cols, CpuIsa max_isa) {
-#ifdef FLYX_COLD_X86
-  const ColdCpu& cpu = cold_cpu();
-  if (cpu.avx512 && max_isa >= CpuIsa::avx512 && cols % 64 == 0) {
-    const cold_simd::FloatKernels k = cold_simd::float_avx512(dtype);
-    if (k.one) return k.one;
-  }
-  if (cpu.avx2 && max_isa >= CpuIsa::avx2 && cols % 8 == 0) {
-    const cold_simd::FloatKernels k = cold_simd::float_avx2(dtype);
-    return k.one;
-  }
-#endif
-  (void)dtype;
-  (void)cols;
-  (void)max_isa;
-  return nullptr;
-}
-
 namespace {
 
 void interleave_iq_row(int dtype, const uint8_t* codes, const uint8_t* scales, int cols, uint8_t* dst) {
@@ -226,62 +161,27 @@ void interleave_iq_row(int dtype, const uint8_t* codes, const uint8_t* scales, i
   }
 }
 
-bool project_iq_or_q4k(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
-                       size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* q8_in,
-                       const float* const* f32_in, const int* out_rows, int n_rows, float gain, float* out,
-                       size_t ld_out, uint8_t* scratch, CpuIsa limit) {
-  const bool q4k = dtype == FLYX_DT_GGML_Q4_K;
-  cold_simd::RowsQ8 q2 = nullptr, q4 = nullptr, q8 = nullptr;
-  QuantDot q1 = nullptr;
-  cold_simd::RowsF32 f2 = nullptr, f4 = nullptr, f8 = nullptr;
-  FloatDot f1 = nullptr;
+bool project_iq(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales, size_t scale_stride,
+                int c0, int c1, int cols, const ColdQ8* const* in, const int* out_rows, int n_rows, float gain,
+                float* out, size_t ld_out, uint8_t* scratch, CpuIsa limit) {
+  if (!scratch) return false;
+  cold_simd::QuantKernels k;  // none: the scalar form, a row at a time
   (void)limit;
 #ifdef FLYX_COLD_X86
   const ColdCpu& cpu = cold_cpu();
-  if (!q4k && q8_in && cpu.avx2 && limit >= CpuIsa::avx2) {
-    const cold_simd::QuantKernels k =
-        cpu.vnni && limit >= CpuIsa::avx512 ? cold_simd::iq_avx512_vnni(dtype) : cold_simd::iq_avx2(dtype);
-    q1 = k.one;
-    q2 = k.rows[0], q4 = k.rows[1], q8 = k.rows[2];
-  } else if (f32_in && cpu.avx2 && limit >= CpuIsa::avx2) {
-    if (q4k) {
-      const cold_simd::FloatKernels k = cold_simd::float_avx2(dtype);
-      f1 = k.one;
-      f2 = k.rows[0], f4 = k.rows[1], f8 = k.rows[2];
-    } else {
-      f1 = cold_float_kernel(dtype, cols, limit);
-    }
-  }
+  if (cpu.avx2 && limit >= CpuIsa::avx2)
+    k = cpu.vnni && limit >= CpuIsa::avx512 ? cold_simd::iq_avx512_vnni(dtype) : cold_simd::iq_avx2(dtype);
 #endif
-  if (!q4k && !scratch) return false;
   for (int r = 0; r < n_rows;) {
     const int left = n_rows - r;
-    int n = 1;
-    if (q8)
-      n = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
-    else if (f8)
-      n = left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
+    const int n = !k.one ? 1 : left >= 8 ? 8 : left >= 4 ? 4 : left >= 2 ? 2 : 1;
     for (int c = c0; c < c1; ++c) {
-      const uint8_t* p_col = payload + size_t(c) * payload_stride;
-      const uint8_t* row_ptr = p_col;
-      if (!q4k) {
-        interleave_iq_row(dtype, p_col, scales + size_t(c) * scale_stride, cols, scratch);
-        row_ptr = scratch;
-      }
+      interleave_iq_row(dtype, payload + size_t(c) * payload_stride, scales + size_t(c) * scale_stride, cols, scratch);
       float sums[8];
-      if (!q4k && q8_in) {
-        if (n > 1)
-          (n == 8 ? q8 : n == 4 ? q4 : q2)(row_ptr, q8_in + r, cols, sums);
-        else
-          sums[0] = q1 ? q1(row_ptr, q8_in[r], cols) : iq_q8_dot_scalar(dtype, row_ptr, q8_in[r], cols);
-      } else if (f32_in) {
-        if (n > 1)
-          (n == 8 ? f8 : n == 4 ? f4 : f2)(row_ptr, f32_in + r, cols, sums);
-        else
-          sums[0] = f1 ? f1(row_ptr, f32_in[r], cols) : cold_dot_scalar(dtype, row_ptr, f32_in[r], cols);
-      } else {
-        return false;
-      }
+      if (n > 1)
+        k.rows[n == 8 ? 2 : n == 4 ? 1 : 0](scratch, in + r, cols, sums);
+      else
+        sums[0] = k.one ? k.one(scratch, in[r], cols) : iq_q8_dot_scalar(dtype, scratch, in[r], cols);
       for (int i = 0; i < n; ++i) out[size_t(out_rows[r + i]) * ld_out + size_t(c)] = gain * sums[i];
     }
     r += n;
@@ -292,19 +192,61 @@ bool project_iq_or_q4k(int dtype, const uint8_t* payload, size_t payload_stride,
 }  // namespace
 
 bool cold_split_project(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
-                             size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* q8_in,
-                             const float* const* f32_in, const int* out_rows, int n_rows, float gain, float* out,
-                             size_t ld_out, uint8_t* scratch, CpuIsa limit) {
-  if (!cold_split_dot_type(dtype) || cols <= 0 || cols % cold_split_block_align(dtype) != 0) return false;
-  if (dtype == kColdBf16Rows) return false;  // cold_bf16_project's, whose inputs are packed
+                        size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* in, const int* out_rows,
+                        int n_rows, float gain, float* out, size_t ld_out, uint8_t* scratch, CpuIsa limit) {
+  // Q4_K's rows are q4k_panel.h's kernels' and bf16 rows cold_bf16_project's, each with inputs of its own.
+  if (!cold_split_dot_type(dtype) || dtype == FLYX_DT_GGML_Q4_K || dtype == kColdBf16Rows) return false;
+  if (cols <= 0 || cols % cold_split_block_align(dtype) != 0) return false;
   if (n_rows <= 0 || c1 <= c0) return true;
-  if (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_MXFP4) {
-    if (q8_in)
-      return cold_split_q8_project(dtype, payload, payload_stride, scales, scale_stride, c0, c1, cols, q8_in, out_rows,
-                                   n_rows, gain, out, ld_out, limit);
-    return false;
+  if (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_NVFP4 || dtype == FLYX_DT_GGML_MXFP4)
+    return cold_split_q8_project(dtype, payload, payload_stride, scales, scale_stride, c0, c1, cols, in, out_rows,
+                                 n_rows, gain, out, ld_out, limit);
+  return project_iq(dtype, payload, payload_stride, scales, scale_stride, c0, c1, cols, in, out_rows, n_rows, gain, out,
+                    ld_out, scratch, limit);
+}
+
+namespace {
+// One projection's rates; `least`: the inputs' least value of 16 in turn (0: none below zero).
+Q4KPanelRates split_rates(int dtype, int threads, CpuIsa limit, size_t stream_bytes, int least) {
+  constexpr int kHidden = 2048, kBatch = cold_simd::kMaxTile, kGroups = kHidden / 32;
+  const size_t p_row = cold_row_payload_bytes(dtype, kHidden), s_row = cold_row_scale_bytes(dtype, kHidden);
+  std::vector<ColdQ8> x(size_t(kBatch) * kGroups);
+  const ColdQ8* in[kBatch];
+  int out_rows[kBatch];
+  for (int r = 0; r < kBatch; ++r) {
+    float row[kHidden];
+    for (int k = 0; k < kHidden; ++k) row[k] = 0.0625f * float(((r * 7 + k) & 15) + least);
+    prepare_cold_q8(row, x.data() + size_t(r) * kGroups, kHidden, limit);
+    in[r] = x.data() + size_t(r) * kGroups;
+    out_rows[r] = r;
   }
-  return project_iq_or_q4k(dtype, payload, payload_stride, scales, scale_stride, c0, c1, cols, q8_in, f32_in, out_rows,
-                           n_rows, gain, out, ld_out, scratch, limit);
+  return cold_rows_rates(
+      threads, p_row + s_row, kHidden, kBatch, stream_bytes,
+      [&](uint8_t* planes, int rows, int c0, int c1) {
+        // Codes of every value, for the types that look theirs up; scales of ordinary size (0x38, 0x3838 as binary16).
+        std::mt19937 rng(static_cast<unsigned>(c0) + 1u);
+        for (size_t at = size_t(c0) * p_row; at < size_t(c1) * p_row; at += 4) {
+          const uint32_t codes = rng();
+          std::memcpy(planes + at, &codes, 4);
+        }
+        std::memset(planes + size_t(rows) * p_row + size_t(c0) * s_row, 0x38, size_t(c1 - c0) * s_row);
+      },
+      [&](const uint8_t* planes, int rows, int c0, int c1, int M, float* y) {
+        uint8_t scratch[cold_split_scratch_bytes(kHidden)];
+        cold_split_project(dtype, planes, p_row, planes + size_t(rows) * p_row, s_row, c0, c1, kHidden, in, out_rows, M,
+                           1.f, y, size_t(rows), scratch, limit);
+      });
+}
+}  // namespace
+
+Q4KPanelRates measure_cold_split_rates(int dtype, int threads, CpuIsa limit, size_t stream_bytes) {
+  Q4KPanelRates r = split_rates(dtype, threads, limit, stream_bytes, -8);
+  if (dtype != FLYX_DT_GGML_MXFP4) return r;
+  // Its down reads what a squared ReLU leaves, nothing below zero, which has a kernel of its own (cold_simd.h
+  // Mxfp4Nonnegative): as many weights as the up, so the mean time of the two.
+  const Q4KPanelRates down = split_rates(dtype, threads, limit, stream_bytes, 0);
+  const auto mean = [](double a, double b) { return a > 0 && b > 0 ? 2 / (1 / a + 1 / b) : 0; };
+  r.bw_gbs = mean(r.bw_gbs, down.bw_gbs), r.gflops = mean(r.gflops, down.gflops);
+  return r;
 }
 }  // namespace flyx::cuda

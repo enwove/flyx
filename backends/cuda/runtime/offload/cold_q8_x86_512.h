@@ -18,80 +18,12 @@ struct MaddDot512 {
 };
 
 FLYX_SIMD_INLINE __m512i load512(const void* p) { return _mm512_loadu_si512(p); }
-FLYX_SIMD_INLINE __m512i pair512(const void* a, const void* b) {
-  return _mm512_inserti64x4(_mm512_castsi256_si512(load256(a)), load256(b), 1);
-}
-
-// ggml's 16-lane reduction: (i, i + 8), then the 8-lane one.
-FLYX_SIMD_INLINE float tree16(__m512 v) {
-  return tree8(_mm256_add_ps(_mm512_castps512_ps256(v), _mm512_extractf32x8_ps(v, 1)));
-}
 
 // 4 vectors' 128-bit chunks reduced across their lanes: chunk k of the result is (sum of a's chunk k, b's, c's, d's).
 FLYX_SIMD_INLINE __m512i reduce4(__m512i a, __m512i b, __m512i c, __m512i d) {
   const __m512i ab = _mm512_add_epi32(_mm512_unpacklo_epi32(a, b), _mm512_unpackhi_epi32(a, b));
   const __m512i cd = _mm512_add_epi32(_mm512_unpacklo_epi32(c, d), _mm512_unpackhi_epi32(c, d));
   return _mm512_add_epi32(_mm512_unpacklo_epi64(ab, cd), _mm512_unpackhi_epi64(ab, cd));
-}
-
-// ---- ggml file blocks ------------------------------------------------------------------------------------------------
-
-// NVFP4 x Q8_0: the four groups' 16 bytes each in one register, group g in 128-bit lane g: ggml's 16-lane order itself.
-template <class Dot>
-float nvfp4_ggml512(const uint8_t* row, const ColdQ8* in, int cols) {
-  const __m512i table = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(kvalues_mxfp4)));
-  const __m512i lanes = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
-  const __m512i zero = _mm512_setzero_si512();
-  const __m256i nibble = _mm256_set1_epi8(15);
-  const float* half_e4 = half_e4m3();
-  __m512 acc = _mm512_setzero_ps();
-  for (int b = 0; b < cols / 64; ++b) {
-    const uint8_t* s_ptr = row + size_t(b) * 36;
-    const __m256i q = load256(s_ptr + 4);
-    const __m256i low = _mm256_and_si256(q, nibble), high = _mm256_and_si256(_mm256_srli_epi16(q, 4), nibble);
-    const __m256i a = _mm256_unpacklo_epi64(low, high), c = _mm256_unpackhi_epi64(low, high);
-    const __m512i codes = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_permute2x128_si256(a, c, 0x20)),
-                                             _mm256_permute2x128_si256(a, c, 0x31), 1);
-    const __m512i w = _mm512_shuffle_epi8(table, codes);
-    const __m512i magnitude = _mm512_abs_epi8(w);
-    const __mmask64 negative = _mm512_movepi8_mask(w);
-    const __m128 s4 = _mm_setr_ps(half_e4[s_ptr[0]], half_e4[s_ptr[1]], half_e4[s_ptr[2]], half_e4[s_ptr[3]]);
-    const __m512 scales = _mm512_permutexvar_ps(lanes, _mm512_castps128_ps512(s4));
-    const ColdQ8* y = in + 2 * b;
-    const __m512i v = pair512(y[0].q, y[1].q);
-    const __m512i sum = Dot::sum4(magnitude, _mm512_mask_sub_epi8(v, negative, zero, v));
-    const __m512 d = _mm512_insertf32x8(_mm512_set1_ps(y[0].d), _mm256_set1_ps(y[1].d), 1);
-    acc = _mm512_fmadd_ps(_mm512_mul_ps(d, scales), _mm512_cvtepi32_ps(sum), acc);
-  }
-  return tree16(acc);
-}
-
-// Q8_0 x Q8_0: two blocks a 512-bit product; each block's eight lanes then add into the one 8-lane sum in block order.
-template <class Dot>
-float q8_0_ggml512(const uint8_t* row, const ColdQ8* in, int cols) {
-  const float* half = cold_half_values();
-  const __m512i zero = _mm512_setzero_si512();
-  __m256 acc = _mm256_setzero_ps();
-  const int blocks = cols / 32;
-  int b = 0;
-  for (; b + 2 <= blocks; b += 2) {
-    const uint8_t* s0 = row + size_t(b) * 34;
-    const uint8_t* s1 = s0 + 34;
-    uint16_t d0, d1;
-    std::memcpy(&d0, s0, 2);
-    std::memcpy(&d1, s1, 2);
-    const float w0 = half[d0], w1 = half[d1];
-    const __m512i w = pair512(s0 + 2, s1 + 2);
-    const __m512i magnitude = _mm512_abs_epi8(w);  // -128 reads as 128 unsigned: exact
-    const __mmask64 negative = _mm512_movepi8_mask(w);
-    const ColdQ8* y = in + b;
-    const __m512i v = pair512(y[0].q, y[1].q);
-    const __m512 f = _mm512_cvtepi32_ps(Dot::sum4(magnitude, _mm512_mask_sub_epi8(v, negative, zero, v)));
-    acc = _mm256_fmadd_ps(_mm256_set1_ps(w0 * y[0].d), _mm512_castps512_ps256(f), acc);
-    acc = _mm256_fmadd_ps(_mm256_set1_ps(w1 * y[1].d), _mm512_extractf32x8_ps(f, 1), acc);
-  }
-  if (b < blocks) acc = q8_0_block<MaddDot>(row + size_t(b) * 34, in[b], half, acc);
-  return tree8(acc);
 }
 
 // ---- split planes: the GPU's 32 streams, 16 groups a step into streams 16A..16A+15 (accumulator A) -------------------
@@ -313,8 +245,7 @@ const Q8Set* avx512_set() {
   static constexpr SplitTiles nv_split = nvfp4_split512_tiles<Dot>(std::make_index_sequence<kMaxTile>());
   static constexpr SplitTiles q8_split = q8_0_split512_tiles<Dot>(std::make_index_sequence<kMaxTile>());
   static constexpr SplitTiles mx_split = mxfp4_split512_tiles<Dot>(std::make_index_sequence<kMaxTile>());
-  static constexpr Q8Set set{&nvfp4_ggml512<Dot>, &q8_0_ggml512<Dot>, &nv_split, &q8_split, &mx_split, &pack_rows,
-                             &situ_values, &relu2_rows};
+  static constexpr Q8Set set{&nv_split, &q8_split, &mx_split, &pack_rows, &situ_values, &relu2_rows};
   return &set;
 }
 

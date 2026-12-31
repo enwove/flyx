@@ -24,8 +24,6 @@ inline CpuIsa cpu_isa_limit(int bits) {
 using QuantDot = float (*)(const uint8_t*, const ColdQ8*, int);
 void prepare_cold_q8(const float* input, ColdQ8* out, int cols, CpuIsa limit = CpuIsa::avx512);
 
-using FloatDot = float (*)(const uint8_t*, const float*, int);
-
 // The cold dots' CPU: AVX2 with FMA and F16C; VEX AVX-VNNI; AVX-512 F, BW, DQ and VL; AVX-512 VNNI; each with the
 // operating system's vector state.
 struct ColdCpu {
@@ -42,18 +40,6 @@ inline CpuIsa cold_fast_isa() {
   return CpuIsa::scalar;
 }
 
-QuantDot cold_q8_kernel(int dtype, CpuIsa max_isa = CpuIsa::avx512);
-FloatDot cold_float_kernel(int dtype, int cols, CpuIsa limit);
-
-// expert_cpu_kernels=1 (cold_q8.cpp): GGUF NVFP4 and Q8_0 in llama.cpp's CPU arithmetic.  The inputs are ggml's Q8_0
-// blocks (quantize_ggml_q8_0: per 32 values d = binary16(m / 127), q = the nearest integer, ties to even, of
-// value * (127 / m)); the dots are ggml's NVFP4 x Q8_0 (AVX-512 order) and Q8_0 x Q8_0 sums.  The scalar function
-// defines the bits, which every instruction set gives.  Null for another type,
-// or a row that is not whole blocks.  vnni = false keeps CPUs with AVX-512 VNNI or AVX-VNNI on the vpmaddubsw kernels
-// (tests).
-void quantize_ggml_q8_0(const float* input, ColdQ8* out, int cols, CpuIsa limit = CpuIsa::avx512);
-QuantDot cold_ggml_kernel(int dtype, int cols, CpuIsa limit, bool vnni = true);
-float cold_ggml_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols);
 // The hybrid workers' fast integer split-plane kernels (cold_q8.cpp): read Q8_0, GGML_MXFP4 and mapped GGML_NVFP4 split
 // planes directly with zero per-column copy or float32 dequantize, tiled across up to 8 ColdQ8 input rows at a time
 // (packed once a call), past 8 rows in L2-sized strips of weight rows.  vnni = false keeps VNNI CPUs on the vpmaddubsw
@@ -64,15 +50,14 @@ bool cold_split_q8_project(int dtype, const uint8_t* payload, size_t payload_str
                            bool vnni = true);
 float cold_split_q8_dot(int dtype, const uint8_t* codes, const uint8_t* scales, const ColdQ8* x, int cols,
                         CpuIsa limit = CpuIsa::avx512, bool vnni = true);
-// The hybrid workers' fast split-plane kernels for the remaining hybrid dtypes (cold_dot.cpp): Q4_K (zero-copy),
-// and IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS (ColdQ8 SIMD or scalar), whose rows it interleaves into file blocks in
-// `scratch` (at least cold_split_scratch_bytes(cols)); Q8_0, GGML_NVFP4 and GGML_MXFP4 use cold_split_q8_project. False for
-// another type or cols not of whole blocks: the pool refuses such visits, so the GPU computes them.  `limit` caps the
-// SIMD used (the pool's expert_simd).
+// The same over every 8-bit-input block type the workers take: those three, and IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS
+// (cold_dot.cpp), whose rows it interleaves into file blocks in `scratch` (at least cold_split_scratch_bytes(cols)).
+// False for another type (Q4_K's kernels are q4k_panel.h's) or cols not of whole blocks: the pool refuses such visits,
+// so the GPU computes them.  `limit` caps the SIMD used (the pool's expert_simd).
 bool cold_split_project(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
-                             size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* q8_in,
-                             const float* const* f32_in, const int* out_rows, int n_rows, float gain, float* out,
-                             size_t ld_out, uint8_t* scratch, CpuIsa limit = CpuIsa::avx512);
+                        size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* in, const int* out_rows,
+                        int n_rows, float gain, float* out, size_t ld_out, uint8_t* scratch,
+                        CpuIsa limit = CpuIsa::avx512);
 // The hybrid workers' kernel for rows held as bfloat16 (cold_bf16.cpp): rows [c0, c1) of `rows`, `stride` bytes apart,
 // against n_rows float32 input rows, to out[out_rows[i] * ld_out + c], with the bits of the GPU's round kernels on every
 // instruction set.  The input rows are packed first, for the same `limit` they are then read with: cold_bf16_pack
@@ -82,7 +67,7 @@ void cold_bf16_pack(const float* x, int cols, float* out, CpuIsa limit = CpuIsa:
 void cold_bf16_project(const uint8_t* rows, size_t stride, int c0, int c1, int cols, const float* const* packed,
                        const int* out_rows, int n_rows, float gain, float* out, size_t ld_out,
                        CpuIsa limit = CpuIsa::avx512);
-inline size_t cold_split_scratch_bytes(int cols) { return size_t((cols + 31) / 32) * 34 + 32; }
+constexpr size_t cold_split_scratch_bytes(int cols) { return size_t((cols + 31) / 32) * 34 + 32; }
 // The CPU path's gate|up activation of n columns as situ_exact.h computes it (moe_situ=exact: within 8 ulp of float64);
 // built where nothing fuses its roundings (cold_q8.cpp).
 void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out,
@@ -90,7 +75,5 @@ void cold_situ_exact(const float* gate, const float* up, int n, float beta, floa
 // A gateless expert's activation of n up columns: situ_exact::relu2, the GPU's (limit 0: the plain square), bit for
 // bit.  False where a result is not finite: HybridPool refuses such a visit.
 bool cold_relu2(const float* up, int n, float limit, float* out, CpuIsa isa = CpuIsa::avx512);
-
-float cold_dot_scalar(int dtype, const uint8_t* row, const float* input, int cols);
 
 }  // namespace flyx::cuda

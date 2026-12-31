@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Machine-rate probing, caching, and option resolution for MoE cold-expert offload (weight-offload.md): the PCIe link,
-// solo GPU mapped-page reads, CPU NVFP4 dots (ggml order), and hybrid NVFP4 or MXFP4 bandwidth and L2
-// compute ceiling (q8 rounds).  A complete probe's rates are kept in process memory and on disk, keyed by the GPU, its
-// PCI slot and driver, the CPU, thread counts, and ISA limits (option expert_path_cache).
+// solo GPU mapped-page reads, and the CPU pool's kernels.  A complete probe's rates are kept in process memory and on
+// disk, keyed by the GPU, its PCI slot and driver and the CPU, a kernel's by its threads and ISA limit too (option
+// expert_path_cache).
 #pragma once
 
 #include <cstdint>
@@ -22,15 +22,10 @@ struct BackendOptions;
 
 enum class ExpertPath { automatic = 0, mapped = 1, hybrid = 2 };
 
-// A machine's rates, GB/s of expert bytes (0: not measured).
+// A machine's link, GB/s (0: not measured).
 struct PathRates {
-  double link = 0;          // pinned host memory to the device (GB/s)
-  double link_mapped = 0;   // solo GPU mapped-page read rate (GB/s)
-  double cpu_ggml = 0;      // the CPU path's NVFP4 dot in ggml's order
-  double exact_q8 = 0;      // hybrid NVFP4 gate|up or both MXFP4 projections under the q8 rounds
-  // Multi-row (L2-resident weight slice) CPU cold-expert compute ceiling in GFLOP/s for the q8 rounds.
-  double exact_q8_gflops = 0;
-  int cpu_threads = 0, hybrid_threads = 0;
+  double link = 0;         // pinned host memory to the device
+  double link_mapped = 0;  // the GPU alone reading mapped pages
 };
 
 // Whether a target MoE block of the model has latent experts (latent > 0, NemoChonk's), whose cold experts no plan gives
@@ -85,39 +80,26 @@ std::vector<interfaces::RateReading> machine_rate_readings(const std::string& fo
                                                            const std::function<std::vector<double>()>& measure,
                                                            const char** source = nullptr);
 
-// This machine's rates (machine_rate_readings; needs the device).
-// expert_k: the K of the model's cold experts' gate|up dots (its MoE blocks' hidden size), the K the CPU probes' dots
-// run over where their kernels take it (whole 64-value blocks, at most kColdSplitMaxK); else, and with 0 (no model),
-// a K of 4096.  The rates (and their cache's file) are a machine's for that K.
-// A positive mxfp4_inter selects both gateless MXFP4 projections for the q8 measurements, keyed by both widths.
-PathRates expert_path_rates(const BackendOptions& o, const char** source = nullptr, int expert_k = 0,
-                            int mxfp4_inter = 0);
-// The CPU's Q4_K 16-row panel rates, the cold experts' kernel, kept the same way.
-Q4KPanelRates cached_q4k_panel_rates(const BackendOptions& o, const char** source = nullptr);
-// The same for the cold experts' kernel over rows held as bfloat16 (cold_bf16_project).
-Q4KPanelRates cached_cold_bf16_rates(const BackendOptions& o, const char** source = nullptr);
+// This machine's link rates (machine_rate_readings; needs the device).
+PathRates expert_path_rates(const BackendOptions& o, const char** source = nullptr);
+// The rates of the kernel the CPU pool runs over experts of `dtype` (hybrid_mailbox.h cold_split_dot_type's), kept the
+// same way.
+Q4KPanelRates cached_cold_rates(const BackendOptions& o, int dtype, const char** source = nullptr);
 // The same for the kernel of the dense MLPs the CPU runs (dense_cpu_mlp_layout): the raw rows read in place
 // (q4k_rows_cuda_exact, in its own file), or the panels.
 Q4KPanelRates cached_dense_cpu_mlp_rates(const BackendOptions& o, const char** source = nullptr);
-// Hardware, driver and effective worker configuration for rate measurements. Empty if the query fails.
+// The machine the rates are kept under: the GPU, its PCI slot and driver, and the CPU; "" with no device to name.
 std::string expert_path_machine(const BackendOptions& o);
 
 // o's NVFP4 decode options where left to auto (nvfp4_decode_for over nvfp4_expert_file(d)); the given ones as they
 // are.  why: what auto chose, for the verbose report ("" where nothing was left to auto).
 void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::string* why = nullptr);
 
-// Test hook: optional callback invoked inside probe worker threads (stage: 0 = best_pass; worker: 0-based worker
-// index).  Pass nullptr to clear.
-using ProbeWorkerHook = void (*)(int stage, int worker, void* ctx);
-void expert_path_probe_worker_hook_for_test(ProbeWorkerHook hook, void* ctx = nullptr);
 // Whether a CUDA runtime error code indicates a sticky/context-fatal failure (not safe to clear or swallow).
 bool is_cuda_context_fatal_code(int cuda_error);
 // Test hook: inject a CUDA runtime error code into expert_path_rates' link probe (0 = none).
 void expert_path_probe_cuda_error_for_test(int cuda_error);
 // Test hook: inject a CUDA runtime error code into expert_path_rates' capability query (0 = none).
 void expert_path_probe_cap_error_for_test(int cuda_error);
-// Test helper: current rates cache key for the given options and expert_k (as expert_path_rates'; 0 if device
-// properties cannot be queried).
-uint64_t expert_path_rates_key_for_test(const BackendOptions& o, int expert_k = 0, int mxfp4_inter = 0);
 
 }  // namespace flyx::cuda

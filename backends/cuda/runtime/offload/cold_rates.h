@@ -3,11 +3,14 @@
 // format: a matrix past the caches read from DRAM, with one input row and with a batch of them.
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <new>
 #include <vector>
 
+#include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/q4k_panel.h"
 
 namespace flyx::cuda {
@@ -47,8 +50,34 @@ Q4KPanelRates cold_dram_rates(int rows, size_t raw_bytes, int hidden, int batch,
   return out;
 }
 
-// The rates of the kernel over rows held as bfloat16 (cold_bf16.cpp cold_bf16_project) on `threads` threads.
+// The same for a kernel over `row_bytes` of weights a row on `threads` threads, the matrix `stream_bytes` or more:
+// fill(bytes, rows, c0, c1) writes its rows [c0, c1) of `rows`, project(bytes, rows, c0, c1, M, y) multiplies them.
+template <class Fill, class Project>
+Q4KPanelRates cold_rows_rates(int threads, size_t row_bytes, int hidden, int batch, size_t stream_bytes, Fill&& fill,
+                              Project&& project) {
+  constexpr int kPiece = 32;  // the rows a thread takes at a time
+  const int pieces = std::max(16, int((stream_bytes + kPiece * row_bytes - 1) / (kPiece * row_bytes)));
+  const int rows = pieces * kPiece;
+  std::vector<uint64_t> words;
+  try {
+    words.resize((size_t(rows) * row_bytes + 7) / 8);
+  } catch (const std::bad_alloc&) {
+    return {};
+  }
+  auto* const bytes = reinterpret_cast<uint8_t*>(words.data());
+  ColdPool pool(threads, 200);
+  // Written in parallel, in values that are not zero: every page is the matrix's own.
+  pool.run(pieces, [&](int p) { fill(bytes, rows, p * kPiece, (p + 1) * kPiece); });
+  return cold_dram_rates(rows, size_t(rows) * row_bytes, hidden, batch, [&](int M, float* y) {
+    pool.run(pieces, [&](int p) { project(bytes, rows, p * kPiece, (p + 1) * kPiece, M, y); });
+  });
+}
+
+// The rates of the CPU pool's kernel over rows of `dtype` on `threads` threads, from a matrix of `stream_bytes` or
+// more: rows held as bfloat16 (cold_bf16_project), and the block types of cold_split_project.
 Q4KPanelRates measure_cold_bf16_rates(int threads, CpuIsa limit = CpuIsa::avx512,
                                       size_t stream_bytes = size_t(256) << 20);
+Q4KPanelRates measure_cold_split_rates(int dtype, int threads, CpuIsa limit = CpuIsa::avx512,
+                                       size_t stream_bytes = size_t(256) << 20);
 
 }  // namespace flyx::cuda

@@ -350,16 +350,11 @@ struct BackendOptions {
   // Local decode route cache: auto, 0 (disabled), or a directory.
   std::string expert_profile = "auto";
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots
-  int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
-  // The kernel the load times as the CPU's rate for cold experts: ggml's integer dots on 8-bit inputs for GGUF NVFP4
-  // and Q8_0 (cold_q8.cpp); 0: the generic cold dots.  No expert is computed with it.
-  bool expert_cpu_kernels = true;
   // moe_nvfp4_rounds and moe_situ given by name: auto, the default, leaves each to
   // resolve_nvfp4_decode at load (runtime/offload/expert_path.h), which gives an NVFP4 expert file the q8exact bundle
   // (q8 rounds, exact SiTU).
   bool nvfp4_rounds_given = false, moe_situ_given = false, moe_pairs_f16_given = false;
-  // The CPU cold-expert workers (cold_pool.h) spin this long after a batch before they sleep; expert_threads sets
-  // their number (0: the physical cores within the affinity and a CPU quota).
+  // The dense CPU MLPs' workers (cold_pool.h) spin this long after a batch before they sleep.
   int expert_cpu_spin_us = 2000;
   // Dense Q4_K MLP CPU offload (-1: auto via planner when Gate 4 bit-exact, 0: off, 1: force CPU for overflow MLPs).
   int dense_cpu = -1;
@@ -1456,9 +1451,8 @@ struct flyx_bmodel : ModelAllocations {
   // Cached machine rates for plan_facts(): populated once per model so per-request calls do not re-probe.
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;
-  flyx::cuda::PathRates plan_rates{};
-  bool plan_q4k_rates_ready = false;
-  flyx::cuda::Q4KPanelRates plan_q4k_rates{};
+  flyx::cuda::PathRates plan_link_rates{};
+  flyx::cuda::Q4KPanelRates plan_cpu_rates{};  // the CPU's kernels: its cold experts', or a dense model's MLPs'
   // The pinned host-to-device rate a session's stage lane measured (flyx_seq::lane_piece, pool_finish):
   // bytes a second, 0 until one did.
   std::atomic<double> lane_rate{0};

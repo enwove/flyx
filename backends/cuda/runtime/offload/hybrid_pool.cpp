@@ -674,8 +674,8 @@ bool HybridPool::project(const Product& p, const HybridJob& hj, int c0, int c1, 
     if (fail_scratch_for_test.load(std::memory_order_relaxed)) throw std::bad_alloc();
     row_tmp.resize(need);
   }
-  return cold_split_project(p.dtype, payload, p_row, scales, s_row, c0, c1, p.K, x.data(), nullptr, hj.out_rows,
-                            hj.rows, p.gain, p.out, p.ld_out, row_tmp.data(), isa_);
+  return cold_split_project(p.dtype, payload, p_row, scales, s_row, c0, c1, p.K, x.data(), hj.out_rows, hj.rows,
+                            p.gain, p.out, p.ld_out, row_tmp.data(), isa_);
 } catch (...) {
   return false;
 }
