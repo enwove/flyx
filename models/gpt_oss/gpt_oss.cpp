@@ -71,17 +71,12 @@ Config read_config(const ModelFile& file) {
 
 // A tensor's GGUF name from the canonical name Tables::attn_block asks for ("target.L<i>.attn.q.bias").
 std::string gguf_name(const std::string& name) {
-  if (const char* top = gguf_top_name(name)) return top;
-  const size_t dot = name.find('.', 8);  // "target.L<i>."
-  const std::string layer = "blk." + name.substr(8, dot - 8) + ".";
-  const std::string_view suffix = std::string_view(name).substr(dot + 1);
-  if (suffix == "post_norm") return layer + "post_attention_norm.weight";
-  if (suffix == "attn.sinks") return layer + "attn_sinks.weight";
-  for (const auto& [canon, gguf] : {std::pair{"attn.q.bias", "attn_q.bias"}, {"attn.k.bias", "attn_k.bias"},
-                                    {"attn.v.bias", "attn_v.bias"}, {"attn.o.bias", "attn_output.bias"}})
-    if (suffix == canon) return layer + gguf;
-  if (const char* mapped = gguf_dense_layer_name(suffix, "post_attention_norm.weight")) return layer + mapped;
-  throw std::out_of_range("unknown gpt-oss GGUF tensor: " + name);
+  static constexpr TensorName kOwn[] = {{"attn.sinks", "attn_sinks.weight"},
+                                        {"attn.q.bias", "attn_q.bias"},
+                                        {"attn.k.bias", "attn_k.bias"},
+                                        {"attn.v.bias", "attn_v.bias"},
+                                        {"attn.o.bias", "attn_output.bias"}};
+  return gguf_tensor_name(name, "post_attention_norm.weight", kOwn);
 }
 
 class GptOss final : public common::DecoderTreeModel {
@@ -95,14 +90,15 @@ class GptOss final : public common::DecoderTreeModel {
 
 bool GptOss::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
   const Config c = read_config(file);
-  if (file.header().contains("companions") && !file.header().at("companions").empty())
-    return *err = "a gpt-oss model takes no file beside it (no drafter or projector of its own)", false;
+  drafters::TargetSpec target{
+      .arch = file.arch(), .hidden = c.hidden, .vocab = c.vocab, .layers = c.layers, .gguf = true};
+  target.block_taps = false;  // it drafts by lookup alone: no drafter reads its layers
+  drafters_reg_.scan(file, target, /*mtp=*/nullptr, /*unclaimed=*/nullptr);
   trained_ctx_ = c.trained_ctx;
   default_kv_format_ = kv_storage::KvFormat::fp8;  // sliding layers stay binary16; global layers use FP8 K/V (with sinks)
   verify_scales_with_width_ = true;   // every row reads its own experts
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, DrafterSources{}, &drafters, err)) return false;
-  if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
+  if (!choose(file, o, target, &drafters, err)) return false;
 
   Tables& T = tables_;
   const int H = c.hidden, I = c.inter, E = c.n_experts;

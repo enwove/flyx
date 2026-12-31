@@ -382,16 +382,15 @@ void Inkling2::build_vision(const ModelFile& file, const Config& c, int companio
 bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
   Config c = read_gguf_config(file);
   const int n_visits = c.core_start + c.n_passes * (c.core_end - c.core_start) + (c.n_phys - c.core_end);
-  drafters::TargetSpec target{};
-  target.arch = "inkling2_loop";
-  target.hidden = c.hidden;
-  target.vocab = c.vocab_unpadded;
-  target.vocab_padded = c.vocab_padded;
-  target.layers = n_visits;
-  target.softcap = float(c.softcap);
-  target.gguf = true;
-  target.has_post_norm_tap = true;
-  target.dspark_taps = true;
+  drafters::TargetSpec target{.arch = "inkling2_loop",
+                              .hidden = c.hidden,
+                              .vocab = c.vocab_unpadded,
+                              .vocab_padded = c.vocab_padded,
+                              .layers = n_visits,
+                              .softcap = float(c.softcap),
+                              .gguf = true,
+                              .has_post_norm_tap = true,
+                              .dspark_taps = true};
 
   std::vector<int> unclaimed;
   drafters_reg_.scan(file, target, nullptr, &unclaimed);
@@ -404,9 +403,7 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
   verify_scales_with_width_ = true;
   // Default FP8 KV cache (matches Qwen3.8-27B default path; verified in docs/design/numerics.md).
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err)) return false;
-  drafters_reg_.validate_selected(file, drafters, target);
-  if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
+  if (!choose(file, o, target, &drafters, err)) return false;
 
   Tables& T = tables_;
   core_start_ = c.core_start;
@@ -470,13 +467,7 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
   }
   attach_depths(c.core_end, c.n_phys);
 
-  target.embed = embed_;
-  target.head = head_;
-  for (Drafter kind : drafters) {
-    DrafterReach reach;
-    const int blk = drafters_reg_.attach(kind, file, T, target, nullptr, &reach);
-    add_drafter(kind, blk, reach);
-  }
+  attach(drafters, file, target);
   if (o.vision && projector >= 0) build_vision(file, c, projector);
   finish(c.hidden, c.vocab_unpadded);
   return true;

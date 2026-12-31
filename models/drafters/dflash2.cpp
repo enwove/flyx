@@ -6,7 +6,6 @@
 #include <cstring>
 #include <climits>
 #include <cmath>
-#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -49,23 +48,18 @@ int resolve_sel_vocab(const flyx_tensor_view* t, const TargetSpec& target) {
 // A drafter tensor's name in an arch "dflash" GGUF file, from the engine's name for it ("draft.fc",
 // "draft.L<i>.attn.q"): its layers' projections and norms are named as a dense target's (models/gguf.h).
 std::string gguf_draft_name(const std::string& name) {
-  static const std::map<std::string_view, const char*> top = {
-      {"draft.fc", "fc.weight"},
-      {"draft.hidden_norm", "enc.output_norm.weight"},
-      {"draft.norm", "output_norm.weight"},
-      {"draft.sel.pred", "selector_predecessor.weight"},
-      {"draft.sel.succ", "selector_successor.weight"},
-      {"draft.sel.hid", "selector_hidden.weight"}};
-  static const std::map<std::string_view, const char*> conv = {
-      {"attn_conv.proj", "attn_conv_proj.weight"},
-      {"attn_conv.base", "attn_conv_base"},
-      {"mlp_conv.proj", "ffn_conv_proj.weight"},
-      {"mlp_conv.base", "ffn_conv_base"}};
-  if (const auto t = top.find(name); t != top.end()) return t->second;
-  const size_t dot = name.find('.', 7);  // "draft.L<i>."
-  const std::string_view suffix = std::string_view(name).substr(dot + 1);
-  const char* dense = gguf_dense_layer_name(suffix, "ffn_norm.weight");
-  return "blk." + name.substr(7, dot - 7) + "." + (dense ? dense : conv.at(suffix));
+  static constexpr TensorName kTop[] = {{"draft.fc", "fc.weight"},
+                                        {"draft.hidden_norm", "enc.output_norm.weight"},
+                                        {"draft.norm", "output_norm.weight"},
+                                        {"draft.sel.pred", "selector_predecessor.weight"},
+                                        {"draft.sel.succ", "selector_successor.weight"},
+                                        {"draft.sel.hid", "selector_hidden.weight"}};
+  static constexpr TensorName kConv[] = {{"attn_conv.proj", "attn_conv_proj.weight"},
+                                         {"attn_conv.base", "attn_conv_base"},
+                                         {"mlp_conv.proj", "ffn_conv_proj.weight"},
+                                         {"mlp_conv.base", "ffn_conv_base"}};
+  if (const char* top = file_name(kTop, name)) return top;
+  return gguf_tensor_name(name, "ffn_norm.weight", kConv, "draft.L");
 }
 
 void validate_dflash2_spec(DFlash2Spec* spec, const TargetSpec& target) {

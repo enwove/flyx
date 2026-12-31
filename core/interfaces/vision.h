@@ -93,9 +93,12 @@ class VisionAdapter {
   // max_tokens_budget: maximum visual tokens allowed for this image (0 = model default).
   virtual bool preprocess(const RgbImage& img, int max_tokens_budget,
                           PreparedMedia* out, std::string* err) const = 0;
-  // Compute prefill position coordinates and decode rope_delta for an expanded prompt.
-  virtual PromptPositions build_positions(std::span<const int32_t> tokens,
-                                          std::span<const MediaSpan> spans) const = 0;
+  // Compute prefill position coordinates and decode rope_delta for an expanded prompt.  By default a text model's:
+  // one position a token.
+  virtual PromptPositions build_positions(std::span<const int32_t> /*tokens*/,
+                                          std::span<const MediaSpan> /*spans*/) const {
+    return {};
+  }
 };
 
 }  // namespace flyx::interfaces

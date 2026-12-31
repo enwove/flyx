@@ -83,19 +83,11 @@ Config read_gguf_config(const ModelFile& file) {
 
 // A tensor's GGUF name from the canonical name the Tables builders ask for ("target.L3.attn.gate").
 std::string gguf_name(const std::string& name) {
-  if (const char* top = gguf_top_name(name)) return top;
-  constexpr std::string_view prefix = "target.L";
-  const size_t dot = name.find('.', prefix.size());
-  if (name.compare(0, prefix.size(), prefix) != 0 || dot == std::string::npos)
-    throw std::out_of_range("unknown Muse Glimmer GGUF tensor: " + name);
-  const std::string layer = "blk." + name.substr(prefix.size(), dot - prefix.size()) + ".";
-  const std::string_view suffix = std::string_view(name).substr(dot + 1);
-  if (suffix == "attn.gate") return layer + "attn_gate.weight";
-  if (suffix == "attn.post_norm") return layer + "post_attention_norm.weight";
-  if (suffix == "mlp.post_norm") return layer + "post_ffw_norm.weight";
+  static constexpr TensorName kOwn[] = {{"attn.gate", "attn_gate.weight"},
+                                        {"attn.post_norm", "post_attention_norm.weight"},
+                                        {"mlp.post_norm", "post_ffw_norm.weight"}};
   // "post_norm" is the MLP's own norm before it (Hugging Face's pre_feedforward_layernorm)
-  if (const char* mapped = gguf_dense_layer_name(suffix, "ffn_norm.weight")) return layer + mapped;
-  throw std::out_of_range("unknown Muse Glimmer GGUF tensor: " + name);
+  return gguf_tensor_name(name, "ffn_norm.weight", kOwn);
 }
 
 class MuseGlimmer final : public common::DecoderTreeModel {
@@ -112,12 +104,8 @@ class MuseGlimmer final : public common::DecoderTreeModel {
 bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
   if (!GgufMeta::is(file)) return *err = "a Muse Glimmer model is read from llama.cpp's GGUF file", false;
   const Config c = read_gguf_config(file);
-  drafters::TargetSpec target{};
-  target.arch = file.arch();
-  target.hidden = c.hidden;
-  target.vocab = c.vocab;
-  target.layers = c.layers;
-  target.gguf = true;
+  drafters::TargetSpec target{
+      .arch = file.arch(), .hidden = c.hidden, .vocab = c.vocab, .layers = c.layers, .gguf = true};
   std::vector<int> unclaimed;
   drafters_reg_.scan(file, target, /*mtp=*/nullptr, &unclaimed);
   const int projector = vision::find_projector(file, unclaimed, [](const nlohmann::json& h) {
@@ -128,9 +116,7 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
   // measurements in docs/design/numerics.md.
   default_kv_format_ = kv_storage::KvFormat::nvfp4;
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err)) return false;
-  drafters_reg_.validate_selected(file, drafters, target);
-  if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
+  if (!choose(file, o, target, &drafters, err)) return false;
 
   const CompanionLora peft = find_lora(
       file, {"attn.q", "attn.gate", "attn.k", "attn.v", "attn.o", "mlp.gate", "mlp.up", "mlp.down", "head"}, c.layers);
@@ -188,16 +174,11 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
     }
     layers_.push_back(mlp);
   }
-  target.embed = embed_;
-  target.head = head_;
-  for (Drafter kind : drafters) {
-    DrafterReach reach;
-    const int blk = drafters_reg_.attach(kind, file, T, target, /*mtp=*/nullptr, &reach);
-    // DFlash's rows are the embedding table's, without the target's embedding norm (Hugging Face's DFlash candidate
-    // generator embeds them past embed_norm, as llama.cpp's DFlash graph reads token_embd)
-    if (kind == Drafter::kDFlash2) T.at(blk).dflash2.embed_raw = 1;
-    add_drafter(kind, blk, reach);
-  }
+  attach(drafters, file, target);
+  // DFlash's rows are the embedding table's, without the target's embedding norm (Hugging Face's DFlash candidate
+  // generator embeds them past embed_norm, as llama.cpp's DFlash graph reads token_embd)
+  for (const DrafterBlock& d : drafters_)
+    if (d.kind == Drafter::kDFlash2) T.at(d.block).dflash2.embed_raw = 1;
   if (o.vision && projector >= 0) build_vision(file, c, projector);
   finish(H, c.vocab);
   init_decoder_tree_pairs("muse-glimmer", layers_, /*paged_copy=*/true);

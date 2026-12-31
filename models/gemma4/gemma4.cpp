@@ -181,15 +181,11 @@ Config read_gguf_config(const ModelFile& file) {
 
 // A tensor's GGUF name from the canonical name the Tables builders ask for ("target.L<i>.attn.post_norm").
 std::string gguf_name(const std::string& name) {
-  if (const char* top = gguf_top_name(name)) return top;
   // every layer's input of its own (E2B, E4B)
-  static const std::pair<std::string_view, const char*> kPerLayer[] = {
-      {"target.per_layer.table", "per_layer_token_embd.weight"},
-      {"target.per_layer.proj", "per_layer_model_proj.weight"},
-      {"target.per_layer.norm", "per_layer_proj_norm.weight"},
-  };
-  for (const auto& [c, f] : kPerLayer)
-    if (name == c) return f;
+  static constexpr TensorName kPerLayer[] = {{"target.per_layer.table", "per_layer_token_embd.weight"},
+                                             {"target.per_layer.proj", "per_layer_model_proj.weight"},
+                                             {"target.per_layer.norm", "per_layer_proj_norm.weight"}};
+  if (const char* top = file_name(kPerLayer, name)) return top;
   return gguf_layer_name(name, "target.L");
 }
 
@@ -214,12 +210,9 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
   // assistants, neither of which has scaled K/V kernels on CUDA yet.
   default_kv_format_ = kv_storage::KvFormat::binary16;
   verify_scales_with_width_ = c.n_experts > 0;  // with experts, every row reads its own
-  drafters::TargetSpec target{};
-  target.arch = file.arch();
-  target.hidden = c.hidden;
-  target.vocab = c.vocab;
-  target.layers = int(c.layers.size());
-  target.gguf = c.gguf;
+  drafters::TargetSpec target{
+      .arch = file.arch(), .hidden = c.hidden, .vocab = c.vocab, .layers = int(c.layers.size()), .gguf = c.gguf};
+  target.block_taps = false;  // its programs tap no layer: it drafts with its assistant or by lookup
   // Its assistant is its MTP drafter: a block of its own, built (below) once the layers whose K/V it reads are.
   AssistantTarget at;
   drafters::MtpHooks hooks{};
@@ -227,20 +220,9 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
   hooks.build = [this, &file, &target, &at](int companion) {
     return build_assistant(tables_, file, companion, target, at);
   };
-  std::vector<int> unclaimed;
-  drafters_reg_.scan(file, target, &hooks, &unclaimed);
-  if (!unclaimed.empty())
-    return *err = "companion file " + std::to_string(unclaimed.front() + 1) +
-                  ": holds no drafter a Gemma 4 model takes (its assistant, or none)",
-           false;
+  drafters_reg_.scan(file, target, &hooks, /*unclaimed=*/nullptr);
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err)) return false;
-  for (Drafter d : drafters)
-    if (d != Drafter::kMtp)
-      return *err = std::string("a Gemma 4 model drafts with its assistant (mtp) or prompt lookup, not ") +
-                    models::drafter_name(d),
-             false;
-  if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
+  if (!choose(file, o, target, &drafters, err)) return false;
 
   Tables& T = tables_;
   const int H = c.hidden;
@@ -297,13 +279,7 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     (l.sliding ? at.sliding : at.full) = TargetKv{T.at(attn_of[i]).attn.kv, l.n_kv, l.head_dim, l.rot_dim, l.theta};
   }
   at.window = c.window;
-  target.embed = embed_;
-  target.head = head_;
-  for (Drafter kind : drafters) {
-    DrafterReach reach;
-    const int blk = drafters_reg_.attach(kind, file, T, target, &hooks, &reach);
-    add_drafter(kind, blk, reach);
-  }
+  attach(drafters, file, target, &hooks);
   finish(H, c.vocab);
   init_decoder_tree_pairs("gemma4", layers_, /*paged_copy=*/false, /*require_kv_geometry=*/true);
   return true;

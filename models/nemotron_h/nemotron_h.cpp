@@ -69,13 +69,7 @@ Config read_config(const ModelFile& file) {
 }
 
 // A tensor's GGUF name from the canonical name the Tables builders ask for ("target.L<i>.attn.q").
-std::string gguf_name(const std::string& name) {
-  if (const char* top = gguf_top_name(name)) return top;
-  const size_t dot = name.find('.', 8);  // "target.L<i>."
-  if (const char* mapped = gguf_dense_layer_name(std::string_view(name).substr(dot + 1), "attn_norm.weight"))
-    return "blk." + name.substr(8, dot - 8) + "." + mapped;
-  throw std::out_of_range("unknown Nemotron-H GGUF tensor: " + name);
-}
+std::string gguf_name(const std::string& name) { return gguf_tensor_name(name, "attn_norm.weight"); }
 
 class NemotronH final : public common::DecoderTreeModel {
  public:
@@ -168,15 +162,16 @@ int NemotronH::moe(int layer, const Config& c) {
 
 bool NemotronH::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
   const Config c = read_config(file);
-  if (file.header().contains("companions") && !file.header().at("companions").empty())
-    return *err = "a Nemotron-H model takes no file beside it (no drafter or projector of its own)", false;
+  drafters::TargetSpec target{
+      .arch = file.arch(), .hidden = c.hidden, .vocab = c.vocab, .layers = c.layers, .gguf = true};
+  target.block_taps = false;  // it drafts by lookup alone: no drafter reads its layers
+  drafters_reg_.scan(file, target, /*mtp=*/nullptr, /*unclaimed=*/nullptr);
   trained_ctx_ = c.trained_ctx;
   // binary16 K/V: 3 KB a position (six attention layers of two K/V heads), and FP8's drop is visible (docs/models.md)
   default_kv_format_ = kv_storage::KvFormat::binary16;
   verify_scales_with_width_ = true;  // every row reads its own experts
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, DrafterSources{}, &drafters, err)) return false;
-  if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
+  if (!choose(file, o, target, &drafters, err)) return false;
 
   Tables& T = tables_;
   embed_ = T.embed_block(c.hidden, c.vocab, gguf_name);

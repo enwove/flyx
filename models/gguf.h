@@ -9,9 +9,11 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/modelfile/modelfile.h"
@@ -183,42 +185,68 @@ inline GgufDecoderBase read_gguf_decoder_base(const ModelFile& file, bool allow_
   return f;
 }
 
-// Top-level and standard dense-layer GGUF tensor names (from python/convert's canonical names).
-// `post_norm_name` varies by architecture ("ffn_norm.weight" in Qwen3 vs "post_attention_norm.weight" in Qwen3.5).
+// A tensor's names: python/convert's canonical one, and the file's; a layer's tensor's without the layer.
+using TensorName = std::pair<std::string_view, const char*>;
+inline const char* file_name(std::span<const TensorName> names, std::string_view canonical) {
+  for (const auto& [name, in_file] : names)
+    if (name == canonical) return in_file;
+  return nullptr;
+}
+
+// The canonical name of a layer's tensor ("target.L3.attn.q") taken apart: the layer's index and the rest.
+struct LayerTensor {
+  std::string layer;
+  std::string_view suffix;
+};
+inline LayerTensor layer_tensor(std::string_view name, std::string_view prefix) {
+  const size_t dot = name.starts_with(prefix) ? name.find('.', prefix.size()) : std::string_view::npos;
+  if (dot == std::string_view::npos) throw std::out_of_range("no tensor of a layer: " + std::string(name));
+  return {std::string(name.substr(prefix.size(), dot - prefix.size())), name.substr(dot + 1)};
+}
+
 inline const char* gguf_top_name(std::string_view name) {
-  if (name == "target.embed") return "token_embd.weight";
-  if (name == "target.lm_head") return "output.weight";
-  if (name == "target.norm") return "output_norm.weight";
-  return nullptr;
+  static constexpr TensorName kTop[] = {{"target.embed", "token_embd.weight"},
+                                        {"target.lm_head", "output.weight"},
+                                        {"target.norm", "output_norm.weight"}};
+  return file_name(kTop, name);
 }
 
+// A dense decoder layer's.  `post_norm_name` varies by architecture ("ffn_norm.weight" in Qwen3,
+// "post_attention_norm.weight" in Qwen3.5).
 inline const char* gguf_dense_layer_name(std::string_view suffix, const char* post_norm_name) {
-  if (suffix == "in_norm") return "attn_norm.weight";
-  if (suffix == "post_norm") return post_norm_name;
-  if (suffix == "mlp.gate") return "ffn_gate.weight";
-  if (suffix == "mlp.up") return "ffn_up.weight";
-  if (suffix == "mlp.down") return "ffn_down.weight";
-  if (suffix == "attn.q") return "attn_q.weight";
-  if (suffix == "attn.k") return "attn_k.weight";
-  if (suffix == "attn.v") return "attn_v.weight";
-  if (suffix == "attn.o") return "attn_output.weight";
-  if (suffix == "attn.q_norm") return "attn_q_norm.weight";
-  if (suffix == "attn.k_norm") return "attn_k_norm.weight";
-  return nullptr;
+  static constexpr TensorName kDense[] = {
+      {"in_norm", "attn_norm.weight"},       {"mlp.gate", "ffn_gate.weight"},
+      {"mlp.up", "ffn_up.weight"},           {"mlp.down", "ffn_down.weight"},
+      {"attn.q", "attn_q.weight"},           {"attn.k", "attn_k.weight"},
+      {"attn.v", "attn_v.weight"},           {"attn.o", "attn_output.weight"},
+      {"attn.q_norm", "attn_q_norm.weight"}, {"attn.k_norm", "attn_k_norm.weight"}};
+  return suffix == "post_norm" ? post_norm_name : file_name(kDense, suffix);
 }
 
-// A Gated DeltaNet layer's tensor (python/convert's suffix: "gdn.qkv") in a GGUF block; null for another suffix.
-inline const char* gguf_gdn_layer_name(std::string_view suffix) {
-  if (suffix == "gdn.qkv") return "attn_qkv.weight";
-  if (suffix == "gdn.z") return "attn_gate.weight";
-  if (suffix == "gdn.a") return "ssm_alpha.weight";
-  if (suffix == "gdn.b") return "ssm_beta.weight";
-  if (suffix == "gdn.out") return "ssm_out.weight";
-  if (suffix == "gdn.conv") return "ssm_conv1d.weight";
-  if (suffix == "gdn.A_log") return "ssm_a";
-  if (suffix == "gdn.dt_bias") return "ssm_dt.bias";
-  if (suffix == "gdn.norm") return "ssm_norm.weight";
-  return nullptr;
+// A Gated DeltaNet layer's.
+inline constexpr TensorName kGgufGdnLayer[] = {
+    {"gdn.qkv", "attn_qkv.weight"}, {"gdn.z", "attn_gate.weight"},  {"gdn.a", "ssm_alpha.weight"},
+    {"gdn.b", "ssm_beta.weight"},   {"gdn.out", "ssm_out.weight"},  {"gdn.conv", "ssm_conv1d.weight"},
+    {"gdn.A_log", "ssm_a"},         {"gdn.dt_bias", "ssm_dt.bias"}, {"gdn.norm", "ssm_norm.weight"}};
+inline const char* gguf_gdn_layer_name(std::string_view suffix) { return file_name(kGgufGdnLayer, suffix); }
+
+// The GGUF name of tensor `suffix` ("attn.q") of the layer in GGUF block `block` ("blk.3."): among the architecture's
+// `own`, else the dense decoder's.
+inline std::string gguf_block_tensor(const std::string& block, std::string_view suffix, const char* post_norm_name,
+                                     std::span<const TensorName> own = {}) {
+  const char* name = file_name(own, suffix);
+  if (!name) name = gguf_dense_layer_name(suffix, post_norm_name);
+  if (!name) throw std::out_of_range("no GGUF name for " + block + std::string(suffix));
+  return block + name;
+}
+
+// The GGUF name of a tensor by its canonical one: a top-level tensor's ("target.embed"), or a layer's, `prefix` and
+// the layer's index before its suffix ("target.L3.attn.q": "blk.3.attn_q.weight").
+inline std::string gguf_tensor_name(std::string_view name, const char* post_norm_name,
+                                    std::span<const TensorName> own = {}, std::string_view prefix = "target.L") {
+  if (const char* top = gguf_top_name(name)) return top;
+  const LayerTensor t = layer_tensor(name, prefix);
+  return gguf_block_tensor("blk." + t.layer + ".", t.suffix, post_norm_name, own);
 }
 
 // An MTP layer's GGUF block: the one after the target's `layers` ("blk.<layers>."), in companion `companion` when
@@ -231,11 +259,11 @@ inline std::string gguf_mtp_block(int layers, int companion) {
 // An MTP layer's own tensor (python/convert's top-level "mtp.fc", "mtp.norm_emb", "mtp.norm_hidden", "mtp.norm") in
 // its GGUF block; null for another name.
 inline const char* gguf_mtp_name(std::string_view canonical) {
-  if (canonical == "mtp.fc") return "nextn.eh_proj.weight";
-  if (canonical == "mtp.norm_emb") return "nextn.enorm.weight";
-  if (canonical == "mtp.norm_hidden") return "nextn.hnorm.weight";
-  if (canonical == "mtp.norm") return "nextn.shared_head_norm.weight";
-  return nullptr;
+  static constexpr TensorName kMtp[] = {{"mtp.fc", "nextn.eh_proj.weight"},
+                                        {"mtp.norm_emb", "nextn.enorm.weight"},
+                                        {"mtp.norm_hidden", "nextn.hnorm.weight"},
+                                        {"mtp.norm", "nextn.shared_head_norm.weight"}};
+  return file_name(kMtp, canonical);
 }
 
 }  // namespace flyx::models

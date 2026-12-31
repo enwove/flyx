@@ -107,8 +107,10 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
       sources_.mtp = true;
       sources_.mtp_beside = true;
       mtp_companion_ = i;
+    } else if (unclaimed) {
+      unclaimed->push_back(i);
     } else {
-      if (unclaimed) unclaimed->push_back(i);
+      throw std::runtime_error(what + "no drafter a " + target.arch + " model takes");
     }
   }
 }

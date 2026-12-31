@@ -2,6 +2,7 @@
 // The programs of a model: what runs around its layers is the same for every architecture, which gives the layers.
 #pragma once
 
+#include <string>
 #include <vector>
 
 #include "models/drafters/registry.h"
@@ -40,6 +41,26 @@ class ProgramModel : public Model {
  protected:
   // What runs between the embedding and the head, with the drafters' taps, in a prompt pass or in a round.
   virtual void add_layers(std::vector<flyx_node>* p, bool prefill) const = 0;
+
+  // The drafters the options choose, their own configs checked before the target's tensors are bound, and how its NVFP4
+  // weights read their inputs.  False with *err where the options name what the model does not have.
+  bool choose(const ModelFile& file, const ModelOptions& o, const drafters::TargetSpec& target,
+              std::vector<Drafter>* chosen, std::string* err) {
+    if (!choose_drafters(o, drafters_reg_.sources(), chosen, err)) return false;
+    drafters_reg_.validate_selected(file, *chosen, target);
+    return tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err);
+  }
+  // The chosen drafters' blocks, once the target's embedding and head are.
+  void attach(const std::vector<Drafter>& chosen, const ModelFile& file, drafters::TargetSpec& target,
+              const drafters::MtpHooks* mtp = nullptr) {
+    target.embed = embed_;
+    target.head = head_;
+    for (Drafter kind : chosen) {
+      DrafterReach reach;
+      const int block = drafters_reg_.attach(kind, file, tables_, target, mtp, &reach);
+      add_drafter(kind, block, reach);
+    }
+  }
 
   int embed_ = -1, head_ = -1;
   drafters::DrafterRegistry drafters_reg_;

@@ -637,15 +637,14 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   // PLE adds to each hyper-connection stream (the wide residual): a file of one stream has none to add to.
   require(ple_layer < 0 || hc_, "PLE (ple.layers) without hyper-connections (hyper_connection.count of 2 or more)");
 
-  drafters::TargetSpec target{};
-  target.arch = file.arch();
-  target.hidden = h_;
-  target.vocab = vocab_;
-  target.layers = n;
-  target.gguf = true;
-  target.has_post_norm_tap = true;
-  target.dspark_taps = true;
-  target.hc_taps = hc_;
+  drafters::TargetSpec target{.arch = file.arch(),
+                              .hidden = h_,
+                              .vocab = vocab_,
+                              .layers = n,
+                              .gguf = true,
+                              .has_post_norm_tap = true,
+                              .dspark_taps = true,
+                              .hc_taps = hc_};
 
   // The MTP layer: between hyper-connections as the target's layers (its head's input their collapse), or a plain
   // pre-norm layer with its own final norm (shared_head_norm, as Qwen3.5's).  The backends run a plain MTP layer's
@@ -719,10 +718,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
 
   std::string err;
   std::vector<Drafter> requested;
-  if (!choose_drafters(options, drafters_reg_.sources(), &requested, &err)) throw std::runtime_error(err);
-  drafters_reg_.validate_selected(file, requested, target);
-  if (!tables_.set_activations(options.activations, declared_activations(file), options.fp4_inputs, &err))
-    throw std::runtime_error(err);
+  if (!choose(file, options, target, &requested, &err)) throw std::runtime_error(err);
 
   flyx_block emb{};
   emb.kind = FLYX_BLOCK_EMBED;
@@ -765,13 +761,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
                                              : tables_.at(embed_).embed.table;
   head_ = tables_.block(head);
 
-  target.embed = embed_;
-  target.head = head_;
-  for (Drafter kind : requested) {
-    DrafterReach reach;
-    const int blk = drafters_reg_.attach(kind, file, tables_, target, &mtp_hooks, &reach);
-    add_drafter(kind, blk, reach);
-  }
+  attach(requested, file, target, &mtp_hooks);
 
   trunk_.clear();
   auto run = [this](int block) {

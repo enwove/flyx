@@ -334,12 +334,7 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
   default_kv_format_ = kv_storage::KvFormat::binary16;
   verify_scales_with_width_ = true;  // a sparse MoE: every row a round verifies reads its own experts
 
-  drafters::TargetSpec target{};
-  target.arch = file.arch();
-  target.hidden = D;
-  target.vocab = V;
-  target.layers = n;
-  target.gguf = true;
+  drafters::TargetSpec target{.arch = file.arch(), .hidden = D, .vocab = V, .layers = n, .gguf = true};
   target.block_taps = false;  // its programs tap no layer: it drafts with its MTP layer or by lookup
 
   // The MTP layer: in the model file (nextn_predict_layers 1), or an mtp-*.gguf beside it, its block `layers`; a plain
@@ -368,9 +363,7 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
 
   std::string err;
   std::vector<Drafter> requested;
-  if (!choose_drafters(o, drafters_reg_.sources(), &requested, &err)) throw std::runtime_error(err);
-  if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, &err))
-    throw std::runtime_error(err);
+  if (!choose(file, o, target, &requested, &err)) throw std::runtime_error(err);
 
   flyx_block emb{};
   emb.kind = FLYX_BLOCK_EMBED;
@@ -412,13 +405,7 @@ void NemoChonk::build(const ModelFile& file, const ModelOptions& o) {
   head.head.w = tables_.weight("output.weight", {V, D});
   head_ = tables_.block(head);
 
-  target.embed = embed_;
-  target.head = head_;
-  for (Drafter kind : requested) {
-    DrafterReach reach;
-    const int blk = drafters_reg_.attach(kind, file, tables_, target, &mtp, &reach);
-    add_drafter(kind, blk, reach);
-  }
+  attach(requested, file, target, &mtp);
 
   if (o.vision && projector >= 0) {  // --no-vision leaves a projector it was given unread
     auto tower = vision::build_pixtral_vision(file, tables_, projector, vision_target(file, D, V));

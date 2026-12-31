@@ -60,10 +60,6 @@ class MistralVisionAdapter final : public interfaces::VisionAdapter {
   int32_t max_patches() const override;
   bool preprocess(const interfaces::RgbImage& img, int max_tokens_budget, interfaces::PreparedMedia* out,
                   std::string* err) const override;
-  interfaces::PromptPositions build_positions(std::span<const int32_t>, std::span<const interfaces::MediaSpan>)
-      const override {
-    return {};
-  }
   // The grid preprocess gives a w x h image under budget (0: none), and the prompt tokens of a grid.
   MistralGrid grid(int w, int h, int max_tokens_budget) const;
   static int64_t tokens_of(MistralGrid g) { return int64_t(g.rows) * (int64_t(g.cols) + 1); }

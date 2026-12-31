@@ -33,14 +33,7 @@ struct Config {
 };
 
 // A tensor's name in a GGUF file, from the name python/convert gives it.
-std::string gguf_name(const std::string& name) {
-  if (const char* top = gguf_top_name(name)) return top;
-  const size_t dot = name.find('.', 8);  // "target.L<i>."
-  const std::string_view suffix = std::string_view(name).substr(dot + 1);
-  const char* mapped = gguf_dense_layer_name(suffix, "ffn_norm.weight");
-  if (!mapped) throw std::out_of_range("unknown Qwen3 GGUF tensor: " + name);
-  return "blk." + name.substr(8, dot - 8) + "." + mapped;
-}
+std::string gguf_name(const std::string& name) { return gguf_tensor_name(name, "ffn_norm.weight"); }
 
 void validate_config(const Config& f) {
   if (f.hidden <= 0 || f.layers <= 0 || f.vocab <= 0 || f.inter <= 0 || f.n_heads <= 0 || f.n_kv <= 0 ||
@@ -143,27 +136,11 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
   if (peft && lora.rank) return *err = "a LoRA adapter (--lora) beside a file with adapters of its own", false;
   trained_ctx_ = c.trained_ctx;
 
-  drafters::TargetSpec target{};
-  target.arch = file.arch();
-  target.hidden = c.hidden;
-  target.vocab = c.vocab;
-  target.layers = c.layers;
-  target.gguf = c.gguf;
-
-  std::vector<int> unclaimed;
-  drafters_reg_.scan(file, target, /*mtp=*/nullptr, &unclaimed);
-  if (!unclaimed.empty()) {  // a file beside the model that is no drafter of its: the family reads nothing else
-    const int i = unclaimed.front();
-    const json& ch = file.header().at("companions").at(size_t(i));
-    if (ch.is_object() && ch.value("arch", "") == "clip")
-      return *err = std::string("a ") + family + " model does not support a vision projector (--mmproj)", false;
-    return *err = "companion file " + std::to_string(i + 1) + ": holds no drafter a " + family + " model takes", false;
-  }
-
+  drafters::TargetSpec target{
+      .arch = file.arch(), .hidden = c.hidden, .vocab = c.vocab, .layers = c.layers, .gguf = c.gguf};
+  drafters_reg_.scan(file, target, /*mtp=*/nullptr, /*unclaimed=*/nullptr);
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err)) return false;
-  drafters_reg_.validate_selected(file, drafters, target);
-  if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
+  if (!choose(file, o, target, &drafters, err)) return false;
 
   const int H = c.hidden, layers = c.layers, V = c.vocab, I = c.inter;
   const int nh = c.n_heads, nkv = c.n_kv, hd = c.head_dim;
@@ -183,8 +160,6 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
   const bool adapted = lora.rank || peft;
   embed_ = T.embed_block(H, V, n);
   head_ = T.head_block(H, V, embed_, 0.0, c.eps, n);
-  target.embed = embed_;
-  target.head = head_;
   AttnBlockSpec attn_spec{H, c.n_heads, c.n_kv, c.head_dim, c.head_dim, FLYX_GATE_NONE, c.theta, 0.0, c.eps};
   attn_spec.qk_norm = qk_norm;
   for (int i = 0; i < layers; ++i) {
@@ -212,11 +187,7 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
       f.lora[2] = adapter(p + "mlp.down", H, I);
     }
   }
-  for (Drafter kind : drafters) {
-    DrafterReach reach;
-    const int blk = drafters_reg_.attach(kind, file, T, target, /*mtp=*/nullptr, &reach);
-    add_drafter(kind, blk, reach);
-  }
+  attach(drafters, file, target);
   finish(H, V);
   // A Llama layer is attention + MLP: anything else is a bad file, refused
   // at open rather than priced wrong per layer. The hook re-checks kinds and
