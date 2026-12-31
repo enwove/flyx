@@ -63,8 +63,8 @@ class RoundCosts final : public RoundCostModel {
   // nothing to probe (RoundCostModel::learned): true.
   bool learned(size_t round) const override;
   bool learns() const;
-  // Round `round`, launched at a context of `context` tokens, took `ms` (the clock between two reads).
-  void observe(size_t round, int context, double ms);
+  // True if the reading for this round at its launch context entered the fit.
+  bool observe(size_t round, int context, double ms);
   // A mid-decode layout change (an expert rebalance, a decode bucket's publish) moved what every round costs: the
   // observations are forgotten (learned() false: the controller reads the rounds again, a stale sample locks out no
   // width). Keep the measured growth unless a shorter fit still owes most of its slope to the prior.

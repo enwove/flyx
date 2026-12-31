@@ -66,7 +66,8 @@ void check_finish() {
             timed.round_costs.cost(4, 64) > timed.round_costs.cost(0, 64),
         "  and each drafter's narrowest chain over plain decoding, once that is read dearer than priced");
   timed.finish(p, /*strict=*/false, /*learns=*/false);
-  check(!timed.round_costs.learns() && !timed.lookup_costs.learns() && timed.round_costs.cost(3, 64) == 11.0,
+  check(!timed.round_costs.observe(3, 64, 20.0) && !timed.lookup_costs.observe(0, 64, 20.0) &&
+            timed.round_costs.cost(3, 64) == 11.0,
         "told not to learn, the costs are the prices");
 
   r.clear();

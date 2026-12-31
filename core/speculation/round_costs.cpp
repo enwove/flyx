@@ -138,9 +138,9 @@ double RoundCosts::cost(size_t round, int context) const {
   return priced(round, x_of(context));
 }
 
-void RoundCosts::observe(size_t round, int context, double ms) {
+bool RoundCosts::observe(size_t round, int context, double ms) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (!learns_ || round >= lines_.size() || !(ms > 0) || !std::isfinite(ms)) return;
+  if (!learns_ || round >= lines_.size() || !(ms > 0) || !std::isfinite(ms)) return false;
   Line& l = lines_[round];
   if (!(l.a0 > 0)) l.a0 = ms;
   const double x = x_of(context), said = priced(round, x), y = std::clamp(ms, said / kClip, said * kClip);
@@ -150,6 +150,7 @@ void RoundCosts::observe(size_t round, int context, double ms) {
   l.sxx = kKeep * l.sxx + x * x;
   l.sy = kKeep * l.sy + y;
   l.sxy = kKeep * l.sxy + x * y;
+  return true;
 }
 
 void RoundCosts::layout_changed() {

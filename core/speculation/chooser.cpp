@@ -551,28 +551,27 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
                     !runs_alone(pref.index), preferred});
   }
   // Probes keep their exact solo choice.
-  if (!forced) alternates(pref.index, pref.drafter, untried, plain, out);
+  if (!forced) alternates(pref, untried, out);
   if (wait.weight > 0.0 && in_flight == 0) prefer_first_output(out, probe, wait);
 }
 
-void RoundChooser::alternates(size_t pref, int pref_drafter, bool untried, bool plain,
-                              std::vector<RoundCandidate>* out) const {
-  if (pref_drafter < 0) {
+void RoundChooser::alternates(const RoundChoice& pref, bool untried, std::vector<RoundCandidate>* out) const {
+  if (pref.drafter < 0) {
     // Plain decoding is the better round at the session's own prices.  Among several sessions' rounds a row costs
     // far less than a round of its own, so the scheduler may take a drafter's narrowest round instead.
     for (const int i : narrowest_)
       if (i >= 0)
         out->push_back({{false, size_t(i), (*widths_)[size_t(i)], (*drafters_)[size_t(i)], false},
-                        shared_tokens(size_t(i), plain), spec_.cost(size_t(i), context_), true, false});
+                        shared_tokens(size_t(i), /*plain=*/true), spec_.cost(size_t(i), context_), true, false});
     return;
   }
   for (size_t i = 0; i < widths_->size(); ++i) {
-    if (i == pref || runs_alone(i)) continue;
+    if (i == pref.index || runs_alone(i)) continue;
     const int d = (*drafters_)[i];
     // For an untried drafter, keep only its own widths so it still drafts once on round 1; otherwise also allow plain.
-    if (d != pref_drafter && (untried || d >= 0)) continue;
-    out->push_back({{false, i, (*widths_)[i], d, false}, shared_tokens(i, plain), spec_.cost(i, context_), true,
-                    false});
+    if (d != pref.drafter && (untried || d >= 0)) continue;
+    out->push_back({{false, i, (*widths_)[i], d, false}, shared_tokens(i, /*plain=*/false),
+                    spec_.cost(i, context_), true, false});
   }
 }
 

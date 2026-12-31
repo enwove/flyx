@@ -294,10 +294,10 @@ class RoundChooser {
   // The candidates' preferred round moved to plan::first_output_round's.  probe: the lookup rounds among them are
   // rated as a copy that has gone on.
   void prefer_first_output(std::vector<RoundCandidate>* out, bool probe, const plan::FirstOutputWait& wait);
-  // The scheduler's other choices beside the controller's round `pref` of drafter pref_drafter (candidates()): the
+  // The scheduler's other choices beside the controller's round `pref` (candidates()): the
   // drafter's other rounds and plain decoding (an untried drafter's: its own alone), or, where plain decoding is
   // the controller's round, the narrowest round of each drafter.
-  void alternates(size_t pref, int pref_drafter, bool untried, bool plain, std::vector<RoundCandidate>* out) const;
+  void alternates(const RoundChoice& pref, bool untried, std::vector<RoundCandidate>* out) const;
   // The tokens round i is expected to give, as the scheduler's candidates rate it: the moving average's, but the
   // narrowest round of its drafter that puts the drafter's first unread draft to the test by the drafter estimate
   // from that draft on, where that says more.  A draft is unread once the session's rounds have not put it to the

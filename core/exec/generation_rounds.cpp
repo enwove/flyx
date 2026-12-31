@@ -460,9 +460,7 @@ bool Generation::learn_cost(const ReadRound& read) {
   const RoundChoice& was = read.was.round;
   if (read.took_ms <= 0 || read.ran < 0 || !was.measures_fixed_cost(e_->model(), read.r.n_drafts)) return false;
   RoundCosts* const costs = was.lookup ? e_->lookup_costs() : e_->round_costs();
-  if (!costs->learns()) return false;
-  costs->observe(size_t(read.ran), read.was.at, read.took_ms);
-  return true;
+  return costs->observe(size_t(read.ran), read.was.at, read.took_ms);
 }
 
 void Generation::count_round(const ReadRound& read) {
