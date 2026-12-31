@@ -2050,6 +2050,8 @@ void test_sequential_drafter_steps_priced_a_draft() {
             std::to_string(both5 - both1) + " ms more for four steps)");
   check(round_ms(*block, 5, 1.0, "block") == round_ms(*block, 1, 1.0, "block"),
         "draft steps: a block drafter alone costs a round what it did");
+  check(round_ms(*mtp_kv, 1, 0.0, "MTP, own K/V, share 0") == round_ms(*mtp, 1, 0.0, "MTP, share 0"),
+        "draft steps: a plain round reads no draft step's K/V, even the first one's");
   check(round_ms(*both, 5, 0.0, "share 0") == round_ms(*both, 1, 0.0, "share 0"),
         "draft steps: a layout no round of which drafts costs a round what it did");
 }

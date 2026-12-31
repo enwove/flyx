@@ -30,6 +30,7 @@ class RoundPrice {
     double& sum = result.total_ms;
     std::vector<DenseRingPiece> pieces(t_.manifest().steps.size());
     for (size_t s = 0; s < pieces.size(); ++s) {
+      if (!t_.runs_step(s)) continue;
       const double before = sum;
       pieces[s].holds_link = add_step(s, &sum, &result.cached_miss_ms);
       pieces[s].serial_ms = sum - before;
@@ -59,7 +60,7 @@ class RoundPrice {
   // through it (ResourceObject::draft_step_bytes), from where the layout keeps them, and the K/V it attends over that
   // the backend keeps in the sequence (ResourceStep::draft_step_kv_bytes).
   double further_draft_steps(const interfaces::ResourceStep& step) const {
-    if (step.kind != interfaces::StepKind::drafter_round || !t_.work().speculation) return 0.0;
+    if (step.kind != interfaces::StepKind::drafter_round) return 0.0;
     return std::max(0.0, t_.work().draft_share * double(t_.work().draft_steps) - 1.0);
   }
 
