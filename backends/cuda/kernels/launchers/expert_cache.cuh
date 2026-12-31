@@ -111,7 +111,8 @@ void prepare_expert_cache();
 // GEMMs read the same bytes either way.  A layer is planned again only once what its last plan moves has settled.
 void expert_cache_plan(const ExpertCacheTables& t, const int* ids, int pairs, const Launch& L);
 
-// A split plan leaves some misses in host memory for hybrid_publish, fewest rows first, then first in the round.
+// A split plan leaves some misses in host memory for hybrid_publish, fewest rows first. Automatic splits
+// prefer less frequently routed experts on ties. Equal counts and fixed splits use first occurrence.
 // Its handed mask [experts] is the publish's cpu_ok. An outstanding request on this mailbox gets no more jobs.
 // While any sequence's CPU work still reads this layer, even an unsplit plan leaves its host places untouched.
 struct ExpertCacheSplit {
@@ -121,6 +122,7 @@ struct ExpertCacheSplit {
   int share_milli = 0;
   flyx_cold_split policy{};  // nonzero gpu_read_ns replaces the fixed share with a price per routed histogram
   int rows = 0;
+  const uint32_t* decode_counts = nullptr;  // [experts], where the router counts decode rows
 };
 void expert_cache_plan_split(const ExpertCacheTables& t, const ExpertCacheSplit& split, const int* ids, int pairs,
                              const Launch& L);

@@ -5654,7 +5654,8 @@ void MoeRun::experts_in() {
   if (splits_misses()) {
     const int share = s->m->opt.expert_cache_cpu_share;
     const ExpertCacheSplit split{rv.b.hybrid_box, rv.b.hybrid_visit, f.paged_cache_handed,
-                                 share < 0 ? 500 : share, f.paged_split, R};
+                                 share < 0 ? 500 : share, f.paged_split, R,
+                                 f.route_histogram ? f.route_histogram + E : nullptr};
     expert_cache_plan_split(*f.paged_cache, split, rv.b.moe_idx, R * K, L);
   } else {
     expert_cache_plan(*f.paged_cache, rv.b.moe_idx, R * K, L);

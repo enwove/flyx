@@ -32,7 +32,10 @@ struct Parts {
 __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const ExpertCacheSplit& split, const int* ids,
                                             int pairs, uint32_t* miss, int misses, const uint32_t* turn, int slots,
                                             int room) {
-  __shared__ int s_id[kHybridPublishPairs], s_rows[kHybridPublishPairs];  // rows: 0 where the pair is no candidate
+  __shared__ int s_id[kHybridPublishPairs];
+  __shared__ uint8_t s_rows[kHybridPublishPairs];  // 0 where the pair is no candidate
+  __shared__ uint32_t s_count[kHybridPublishPairs];
+  static_assert(kHybridMaxRows <= UINT8_MAX);
   __shared__ int s_take, s_jobs[kHybridMaxJobs], s_available[kPlanThreads / 32];
   const bool automatic = split.policy.gpu_read_ns != 0;
   static_assert(kHybridPublishPairs <= kPlanThreads);
@@ -62,13 +65,20 @@ __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const Ex
       }
       if (!first || rows > kHybridMaxRows) rows = 0;
     }
-    s_rows[p] = rows;
+    s_rows[p] = uint8_t(rows);
+    if (rows) s_count[p] = automatic && split.decode_counts ? split.decode_counts[e] : 0;
   }
   __syncthreads();
   int rank = take;
   if (rows) {
     rank = 0;
-    for (int q = 0; q < pairs; ++q) rank += s_rows[q] && (s_rows[q] < rows || (s_rows[q] == rows && q < p));
+    // CPU jobs bypass the cache. For equal work, let the more frequent expert fill a slot.
+    const uint32_t count = s_count[p];
+    for (int q = 0; q < pairs; ++q) {
+      if (!s_rows[q]) continue;
+      rank += s_rows[q] < rows ||
+              (s_rows[q] == rows && (s_count[q] < count || (s_count[q] == count && q < p)));
+    }
     if (automatic && rank < take) s_jobs[rank] = rows;
   }
   if (automatic) {

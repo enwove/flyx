@@ -559,7 +559,9 @@ another on the GPU while a cache is live.
 **The CPU's part.** Single-session decode can hand up to 8 whole misses per layer visit to CPU workers
 for latent MXFP4 experts with 8-bit inputs. Both projections must use `dp4a`. The limit is 16 rows and
 256 (row, expert) pairs per visit. Prompt passes, batched rounds, MTP's own experts and `expert_overlap=0`
-skip the split. `expert_cache_plan_split` ranks misses by increasing row count, breaking ties by first route.
+skip the split. `expert_cache_plan_split` ranks misses by increasing row count. For equal work, automatic
+splits give the CPU the expert with fewer recorded decode routes first, leaving the more popular one eligible
+for a cache fill. Ties, absent counts and fixed shares use the first route in the round.
 
 - **Automatic.** The target's routed layers must share a supported shape. The planner uses measured CPU
   projection and GPU read rates, plus the shared bandwidth sample nearest the worker count. It enables the

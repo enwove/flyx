@@ -34,6 +34,7 @@ struct CacheModel {
   std::vector<Move> moves;
 
   std::vector<uint8_t> handed;
+  std::vector<uint32_t> decode_counts;
   uint64_t taken = 0;
 
   void plan(int layer, const std::vector<int>& ids, const ExpertCacheSplit* split, bool answered, bool busy) {
@@ -77,7 +78,11 @@ struct CacheModel {
       const auto rows = [&](int e) { return std::count(ids.begin(), ids.end(), e); };
       order.erase(std::remove_if(order.begin(), order.end(), [&](int e) { return rows(e) > kHybridMaxRows; }),
                   order.end());
-      std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return rows(a) < rows(b); });
+      std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        if (rows(a) != rows(b)) return rows(a) < rows(b);
+        return split->policy.gpu_read_ns && !decode_counts.empty() &&
+               decode_counts[size_t(offset + a)] < decode_counts[size_t(offset + b)];
+      });
       int most = std::min(int(std::lround(double(misses.size()) * split->share_milli / 1000.0)), kHybridMaxJobs);
       if (split->policy.gpu_read_ns) {
         std::vector<int> jobs;
@@ -429,6 +434,7 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
   ExpertCacheSplit split;
   HybridMailbox* box = nullptr;
   uint32_t* busy = nullptr;
+  uint32_t *counts = nullptr, *counts_late = nullptr;
   if (share >= 0) {
     CK(cudaHostAlloc(&box, sizeof(HybridMailbox), cudaHostAllocMapped));
     std::memset(box, 0, sizeof(*box));
@@ -436,6 +442,13 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
     for (int l = 0; l < layers; ++l) rig.t[size_t(l)].cpu_busy = busy + l;
     rig.model.handed.resize(size_t(rig.experts));
     split = {box, rig.put(std::vector<HybridVisit>(1)), rig.put(rig.model.handed), share, policy, rows};
+    if (graph) {
+      // Ties and saturated counters. Fixed shares must still ignore these counts.
+      for (int e = 0; e < rig.experts; ++e)
+        rig.model.decode_counts.push_back(e % 5 ? uint32_t(e % 3) : UINT32_MAX);
+      counts_late = rig.put(rig.model.decode_counts);
+      counts = rig.put(rig.model.decode_counts);
+    }
   }
   int *ids = dev<int>(n_ids), *ids_late = dev<int>(n_ids);
   const size_t n_sums = n_ids * 2;
@@ -462,12 +475,16 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
     const ExpertCacheTables& t = rig.t[size_t(l)];
     int* const mine = ids + l * pairs;
     const uint32_t ahead = uint32_t(t.ahead / 4), words = uint32_t(t.bytes / 4);
-    // In a graph the ids are written late, as by the router before it: a plan that starts early waits for them.
-    const LateSpan routed{mine, ids_late + l * pairs, size_t(pairs) * sizeof(int)};
-    if (graph) write_late(&routed, 1, st, 2000);
+    // A plan that starts early must wait for both the router's ids and its decode counts.
+    if (graph) {
+      LateSpan routed[2]{{mine, ids_late + l * pairs, size_t(pairs) * sizeof(int)}};
+      if (counts) routed[1] = {counts + l * E, counts_late + l * E, size_t(E) * sizeof(uint32_t)};
+      write_late(routed, counts ? 2 : 1, st, 2000);
+    }
     if (split_plan) {
       ExpertCacheSplit layer_split = split;
       layer_split.handed += l * E;
+      if (counts) layer_split.decode_counts = counts + l * E;
       expert_cache_plan_split(t, layer_split, mine, pairs, on);
     } else {
       expert_cache_plan(t, mine, pairs, on);
