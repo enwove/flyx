@@ -20,9 +20,9 @@ constexpr float kTotCountDecay = 0.96f;
 constexpr double kLamDecay = 0.95;
 constexpr double kLamPriorRounds = 4.0;
 constexpr double kCostDecay = 0.94;
-constexpr double kIdleCostDecay = 0.975;
+constexpr double kIdleDecay = 0.975;
 constexpr double kCostPriorN = 1.0;
-constexpr double kGlobalScalePriorN = 4.0;
+constexpr double kCostRatioPriorN = 4.0;
 constexpr double kCostClip = 1.35;
 constexpr PlattScaler::Limits kHeadLimits{0.f, 4.f, -4.f, 4.f};
 
@@ -64,13 +64,13 @@ void PlattScaler::observe(float x, float y, const Limits& limits) {
   }
 }
 
+ConfidenceStopper::ConfidenceStopper() : cost_ratio_(kCostRatioPriorN, kCostDecay) {}
+
 void ConfidenceStopper::configure(const std::vector<int>& widths, const std::vector<double>& costs_ms,
                                   double plain_ms) {
   policy_ = {};
-  retry_ms_.fill(0.0);
   base_costs_.fill(0.0);
-  cost_sum_.fill(0.0);
-  cost_n_.fill(0.0);
+  forget_costs();
   plain_ms_ = plain_ms > 1e-6 ? plain_ms : 1.0;
   platt_ = PlattScaler{};
   const int n = static_cast<int>(std::min<size_t>({widths.size(), costs_ms.size(), FLYX_MAX_STOP_BUCKETS}));
@@ -92,19 +92,18 @@ void ConfidenceStopper::set_costs(const std::vector<double>& costs_ms, int n) {
   refresh_costs();
 }
 
+void ConfidenceStopper::forget_costs() {
+  cost_ratio_.reset();
+  cost_sum_.fill(0.0);
+  cost_n_.fill(0.0);
+  retry_ms_.fill(0.0);
+}
+
 void ConfidenceStopper::refresh_costs() {
   const int n = policy_.n_buckets;
   if (n < 2) return;
   const int start = policy_.widths[0] == 0 ? 1 : 0;
-  double obs_sum = 0.0, base_sum = 0.0, n_sum = 0.0;
-  for (int i = start; i < n; ++i) {
-    if (cost_n_[size_t(i)] > 0.0) {
-      obs_sum += cost_sum_[size_t(i)];
-      base_sum += cost_n_[size_t(i)] * base_costs_[size_t(i)];
-      n_sum += cost_n_[size_t(i)];
-    }
-  }
-  if (n_sum <= 0.0) {
+  if (std::none_of(cost_n_.begin() + start, cost_n_.begin() + n, [](double seen) { return seen > 0.0; })) {
     for (int i = start; i < n; ++i) {
       const double raw = base_costs_[size_t(i)];
       float c = static_cast<float>(raw > 1e-6 && std::isfinite(raw) ? raw : plain_ms_);
@@ -113,11 +112,6 @@ void ConfidenceStopper::refresh_costs() {
       policy_.costs[i] = c;
     }
   } else {
-    double scale = 1.0;
-    if (base_sum > 1e-9) {
-      const double prior_ms = kGlobalScalePriorN * (base_sum / n_sum);
-      scale = std::clamp((prior_ms + obs_sum) / (prior_ms + base_sum), 1.0 / kCostClip, kCostClip);
-    }
     // Weighted Pool-Adjacent-Violators (PAVA): keeps costs monotonically increasing without letting a noisy low-count
     // bucket spike drag high-count wider buckets upward or starve itself.
     struct Block {
@@ -127,7 +121,7 @@ void ConfidenceStopper::refresh_costs() {
     Block stk[FLYX_MAX_STOP_BUCKETS];
     int top = 0;
     for (int i = start; i < n; ++i) {
-      const double prior = scale * base_costs_[size_t(i)];
+      const double prior = cost_ratio_.value() * base_costs_[size_t(i)];
       const double cn = cost_n_[size_t(i)];
       const double raw = cn > 0.0 ? (kCostPriorN * prior + cost_sum_[size_t(i)]) / (kCostPriorN + cn) : prior;
       const double val = (raw > 1e-6 && std::isfinite(raw)) ? raw : plain_ms_;
@@ -220,18 +214,14 @@ void ConfidenceStopper::init_rates() {
 
 void ConfidenceStopper::begin() {
   if (!ready()) return;
-  retry_ms_.fill(0.0);
-  cost_sum_.fill(0.0);
-  cost_n_.fill(0.0);
+  forget_costs();
   refresh_costs();
   init_rates();
 }
 
 void ConfidenceStopper::clear_cost_observations() {
   if (!ready()) return;
-  retry_ms_.fill(0.0);
-  cost_sum_.fill(0.0);
-  cost_n_.fill(0.0);
+  forget_costs();
   refresh_costs();
   // Reduce throughput inertia so post-rebalance latency changes move lambda quickly while preserving scale.
   const double cap = kLamPriorRounds * plain_ms_;
@@ -292,12 +282,13 @@ void ConfidenceStopper::observe(int width, int accepted, const float* draft_prob
         // Gently decay unobserved buckets so a stale cold-expert spike cannot permanently starve an unselected width.
         for (int j = 0; j < policy_.n_buckets; ++j) {
           if (j != b && cost_n_[size_t(j)] > 0.0) {
-            cost_sum_[size_t(j)] *= kIdleCostDecay;
-            cost_n_[size_t(j)] *= kIdleCostDecay;
+            cost_sum_[size_t(j)] *= kIdleDecay;
+            cost_n_[size_t(j)] *= kIdleDecay;
           }
         }
         cost_sum_[size_t(b)] = kCostDecay * cost_sum_[size_t(b)] + y;
         cost_n_[size_t(b)] = kCostDecay * cost_n_[size_t(b)] + 1.0;
+        if (width > 0) cost_ratio_.observe(y / base_costs_[size_t(b)]);
         refresh_costs();
         break;
       }
@@ -323,6 +314,12 @@ void ConfidenceStopper::observe(int width, int accepted, const float* draft_prob
     policy_.w_bias = platt_.bias();
     policy_.w_logit_p = platt_.slope();
   }
+  // Every draft accepted: the next would have been put to the test had the round gone on.  What the positions past the
+  // last one showed fades, toward the reply's own rate (refresh_pos_probs), or a few early misses there would keep every
+  // later round from trying them again (Inkling-2 Mini + DSpark on structured text: the first 5 drafts accepted for
+  // 1,200 rounds on end, the sixth held at the 0.51 of the one stretch that had tested it).
+  if (width > 0 && accepted >= width)
+    for (size_t k = size_t(width); k < FLYX_MAX_ROWS; ++k) pos_hits_[k] *= kIdleDecay, pos_trials_[k] *= kIdleDecay;
   refresh_pos_probs();
 }
 

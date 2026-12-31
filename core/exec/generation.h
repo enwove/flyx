@@ -407,6 +407,7 @@ class Generation {
   // As the rounds began: whether this was the engine's only generation, its generation epoch and round prices (the
   // rounds' time is the layout's where both stay: DecodedMix::ms).
   bool decode_alone_ = false;
+  bool memory_moved_ = false;  // other programs took device memory, or gave it back, as this decoded (or before it)
   uint64_t decode_generation_epoch_ = 0, decode_prices_epoch_ = 0;
   int finish_ = 0;                 // flyx_finish_reason once the reply has ended
   flyx_token_logprob score_first_lp_{};
@@ -466,6 +467,7 @@ class Generation {
   // Engine::unified_loop_available).  Every request that reaches a pass, a replayed head or a round binds before it:
   // the backend's bound plan may be another session's, even when its geometry and capacity are identical.
   void unified_bind_session(int pos_begin);
+  void forget_round_times();  // the rounds' costs learned so far, where no other generation learns them
   void unified_check_mid_decode_heat_rebalance();
   // The pass from pos_ and the plan it runs on.  With resource plans (unified_active_) the remaining prompt is solved
   // once, each pass published before it runs, and solved again only where another session's publish came between or

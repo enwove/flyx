@@ -784,6 +784,11 @@ double Engine::layout_rate(const LayoutRoundPrices& p, const plan::DecodedMix& m
   return plan::mixed_rate(mix, double(sessions) * chain, p.ms, p.lookup_ms, sessions);
 }
 
+double Engine::quoted_rate(const plan::UnifiedPlan& layout, int context) const {
+  if (!layout.ok || !layout.manifest) return 0.0;
+  return layout_rate(price_layout_rounds(layout, *layout.manifest, context, layout.expert_cache_layers), {}, 1);
+}
+
 void Engine::price_draft_layout(DraftLayout& d, const plan::UnifiedPlan& plan,
                                 const interfaces::ResourceManifest& manifest, int context,
                                 const std::vector<int>& cache_layers, const LayoutRoundPrices* one) const {
@@ -863,16 +868,19 @@ bool Engine::weigh_decode_sessions(const plan::PlanRequest& request, int togethe
   if (!move) return false;
   decode_sessions_ = together;
   bump_decode_state_epoch();
-  // The drafters' two layouts for that many sessions, the one to decode in chosen as the load chose it, and the
-  // rounds priced as that layout's.
+  price_decode_layout(there, post_ctx, &to);
+  return true;
+}
+
+void Engine::price_decode_layout(const plan::PlanRequest& request, int64_t post_ctx, plan::UnifiedPlan* layout) {
+  const std::vector<int>& cache_layers = plan_allocator_.expert_cache_live_layers();
   draft_rental_ = {};
-  if (has_drafter()) choose_draft_layouts(there, post_ctx, &to, &cache_layers);
+  if (has_drafter()) choose_draft_layouts(request, post_ctx, layout, &cache_layers);
   if (draft_layouts_apart_) {
     install_round_prices(draft_layouts_[draft_share_ > 0.0 ? 1 : 0].prices);
   } else {
-    install_round_prices(price_layout_rounds(to, *to.manifest, prices_.at, cache_layers));
+    install_round_prices(price_layout_rounds(*layout, *layout->manifest, prices_.at, cache_layers));
   }
-  return true;
 }
 
 bool Engine::weigh_draft_layout(const plan::DecodedMix& mix, const plan::DecodedMix& timed, double ahead) {
@@ -2234,9 +2242,7 @@ plan::ContextFit Engine::context_fits_before_weights() {
   // With demand paging the initial bucket alone says nothing about whether the last token fits.
   // Quote the steady layout at the end of this context. The planner bills the owner's paged K/V
   // and movable weights, while prefill_budgets deducts the session arenas exactly once.
-  interfaces::BoundModelTree bound;
-  bound.session.kv_geometry = load_kv_geometry_.get();
-  bound.session.context_cap = opt_.max_ctx;
+  const interfaces::BoundModelTree bound = full_context_binding();
   const auto loop = make_unified_loop_context();
   // The solver places the full speculative round at the supplied end position. Starting
   // it at ctx - 1 here would count the extra rows again in the manifest's context.
@@ -2257,6 +2263,7 @@ plan::ContextFit Engine::context_fits_before_weights() {
   const int ctx = opt_.max_ctx, on_gpu = std::min(ctx, full_session_.layout.device_positions);
   load_quote_.end_ms = end.exec_ms;
   load_quote_.end_off_gpu = plan::bytes_off_gpu(end);
+  load_quote_.end_rate = quoted_rate(end, ctx);
   load_quote_.all_on_gpu = plan::holds_weights_and_kv(end) && on_gpu >= ctx;
   if (opt_.verbose) {
     const auto mib = [](uint64_t bytes) { return double(bytes) / 1048576.0; };
@@ -2266,6 +2273,13 @@ plan::ContextFit Engine::context_fits_before_weights() {
               mib(plan::walk_device_need(end.walk_result)), mib(budget.device_bytes), mib(pending.device));
   }
   return fit;
+}
+
+interfaces::BoundModelTree Engine::full_context_binding() const {
+  interfaces::BoundModelTree bound;
+  bound.session.kv_geometry = load_kv_geometry_.get();
+  bound.session.context_cap = opt_.max_ctx;
+  return bound;
 }
 
 // With the weights placed: admission's own check of a request that fills the context, on the budgets the placement
@@ -3067,8 +3081,7 @@ void Engine::log_load_decode_layout(const plan::UnifiedPlan& decode, const plan:
 // starts at one token of active K/V: sizing the initial residency for max_ctx / 4 strands GiB of empty K/V space under
 // --ctx max and forces multi-GiB expert relocation on the first short prompt.
 plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weights_on_disk, plan::WorkBatch* work) {
-  steady_decode_budgets_.reset();
-  bump_decode_state_epoch();
+  forget_decode_budgets();
   *work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
   const exec::LoopContext loop = make_unified_loop_context();
   plan::PlanRequest request = exec::make_plan_request(loop, load.binding(), *work);
@@ -3083,7 +3096,10 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
   plan::UnifiedPlan other = choose_draft_layouts(request, /*post_ctx=*/1, &decode, /*cache_layers=*/nullptr);
   work->draft_share = draft_share_.load();
   work->round_width = layout_round_width(work->draft_share);
-  if (decode.ok || !weights_on_disk) steady_decode_budgets_ = request.state.budgets;
+  if (decode.ok || !weights_on_disk) {
+    steady_decode_budgets_ = request.state.budgets;
+    follow_at_ms_.store(0.0, std::memory_order_relaxed);
+  }
   bump_decode_state_epoch();
   if (decode.ok) {
     if (!decode.layers.empty()) decode_layout_published_ = true;
@@ -3191,6 +3207,7 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
     if (pre_decode_plan.ok && pre_decode_plan.manifest) {
       load_quote_.start_ms = pre_decode_plan.exec_ms;
       load_quote_.start_off_gpu = plan::bytes_off_gpu(pre_decode_plan);
+      load_quote_.start_rate = quoted_rate(pre_decode_plan, /*context=*/64);
     }
   }
   // Nothing was read yet: a setup --auto passes over ends here, and Engine::load opens the next one.
@@ -3334,8 +3351,7 @@ bool Engine::enter_load_layout(const PlacedWeights& load, bool compact, std::str
     }
     if (opt_.verbose) log_load_decode_layout(decode, work);
   } else {
-    steady_decode_budgets_.reset();
-    bump_decode_state_epoch();
+    forget_decode_budgets();
   }
   if (unified_manifest_load_) {
     if (!unified_loop_available() || !decode.ok)
@@ -3454,6 +3470,68 @@ bool Engine::take_load_room(const LoadRoom& load, std::string* err) {
   std::lock_guard<std::mutex> lock(plan_mu_);
   room_at_load_ = budget_.sessions_room;
   return true;
+}
+
+bool Engine::follow_device_memory() {
+  const auto due = [&] { return os::now_ms() >= follow_at_ms_.load(std::memory_order_relaxed); };
+  if (due()) {
+    std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+    if (due()) take_device_memory();  // no other session has while this one waited
+  }
+  return device_budget_moved();
+}
+
+void Engine::take_device_memory() {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+  if (!steady_decode_budgets_) return;
+  const double began = os::now_ms();
+  // The sessions opened past those the load committed to are in the live figure, and off the budget at each solve.
+  const plan::PrefillBudgets held = *steady_decode_budgets_;
+  plan::PrefillBudgets solved = held, live;
+  debit_extra_arenas(solved, full_session_.size, ledger_.reservations("session"), sessions_.committed());
+  PrefillBudgetSnapshot now;
+  if (capture_prefill_budget_snapshot(&now)) {
+    now.quiet = true;
+    prefill_budgets_from_snapshot(now, {0, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &live);
+  }
+  double ended = os::now_ms();
+  if (const int64_t move = plan::device_budget_move(solved.device_bytes, live.device_bytes)) {
+    // What leaves the device goes to host memory, so both budgets are taken as they are now.
+    plan::PrefillBudgets& budget = *steady_decode_budgets_;
+    budget.device_bytes = move < 0 && uint64_t(-move) >= held.device_bytes ? 1 : held.device_bytes + uint64_t(move);
+    budget.pinned_bytes = live.pinned_bytes;
+    budget.ram_bytes = live.ram_bytes;
+    bump_decode_state_epoch();
+    const plan::ContextFit fit = context_fits_after_weights();
+    if (opt_.verbose)
+      log::info("flyx: other programs %s %.1f MiB of the GPU's memory: decode budget %.1f MiB -> %.1f MiB%s%s",
+                move < 0 ? "took" : "gave back", std::abs(double(move)) / double(1ull << 20),
+                double(held.device_bytes) / double(1ull << 20), double(budget.device_bytes) / double(1ull << 20),
+                fit.fits() ? "" : ", kept as it was: ", fit.why.c_str());
+    if (fit.fits()) {
+      device_budget_moved_.store(true, std::memory_order_release);
+      const exec::LoopContext loop = make_unified_loop_context();
+      const interfaces::BoundModelTree bound = full_context_binding();
+      plan::PlanRequest request = exec::make_plan_request(loop, &bound, make_unified_work_batch(1, 0, true));
+      request.state = exec::snapshot_runtime_state(loop, request.work);
+      plan::UnifiedPlan layout = unified_planner_.solve_decode_layout(request, /*post_ctx=*/1);
+      if (layout.ok && layout.manifest) price_decode_layout(request, /*post_ctx=*/1, &layout);
+    } else {
+      budget = held;
+      bump_decode_state_epoch();
+    }
+    // More taken is followed at the next reading; after a move back, or one refused, the next waits for its cost too,
+    // so memory that comes and goes moves the layouts no more often than their share.
+    if (move > 0 || !fit.fits()) ended = os::now_ms();
+  }
+  follow_at_ms_.store(ended + (ended - began) / kFollowShare, std::memory_order_relaxed);
+}
+
+void Engine::forget_decode_budgets() {
+  steady_decode_budgets_.reset();
+  device_budget_moved_.store(false, std::memory_order_release);
+  follow_at_ms_.store(HUGE_VAL, std::memory_order_relaxed);
+  bump_decode_state_epoch();
 }
 
 // The budgets the layouts are solved on, as the published layout left them: scratch it dropped (unused gather rows) is
@@ -3633,7 +3711,7 @@ bool Engine::prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, co
     const uint64_t pad = plan::steady_headroom_pad(snap.kept_reserve_bytes, snap.device_wddm, shape.rows == 0) + frag;
     uint64_t& sessions_device = in.pending_unpaged_session_device_bytes;
     sessions_device = sessions_device > UINT64_MAX - pad ? UINT64_MAX : sessions_device + pad;
-    if (opt_.verbose && shape.rows == 0)
+    if (opt_.verbose && shape.rows == 0 && !snap.quiet)
       log::info("flyx: steady decode budget: free %.1f MiB paged_device %.1f MiB reclaimable %.1f MiB reserve "
                 "kept %.1f MiB pending sessions %.1f MiB (steady pad %.1f MiB)",
                 double(in.device_free_bytes) / double(1ull << 20),
@@ -3730,7 +3808,7 @@ void Engine::clear_unified_runtime() {
   }
   unified_prefill_plans_.clear();
   unified_prefill_plan_ws_bytes_ = 0;
-  steady_decode_budgets_.reset();
+  forget_decode_budgets();
   expert_heat_.clear();
   publish_overhead_ = {};
   prompt_touch_.clear();

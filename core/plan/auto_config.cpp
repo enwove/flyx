@@ -310,20 +310,24 @@ double SetupSearch::tokens(const Tried& t) const {
 }
 
 double SetupSearch::tokens_a_ms(const Tried& t) const {
-  const double ms = mean_ms(t.quote);
+  const SetupQuote& q = t.quote;
+  if (tokens_.with == 0) return q.start_rate > 0 && q.end_rate > 0 ? 2 / (1 / q.start_rate + 1 / q.end_rate) : 0;
+  const double ms = mean_ms(q);
   return ms > 0 ? tokens(t) / ms : 0;
 }
+
+bool SetupSearch::rated(const Tried& a, const Tried& b) const { return tokens_a_ms(a) > 0 && tokens_a_ms(b) > 0; }
 
 bool SetupSearch::beats(const Tried& later, const Tried& best) const {
   const double ctx = later.quote.ctx, held = best.quote.ctx;
   if (ctx > held * (1 + kLongerCtx)) return true;
   if (held > ctx * (1 + kLongerCtx)) return false;
   // A round of other drafters is no round of these: the one that gives more tokens a second, and where the block
-  // drafters' rounds were not measured, the one that drafts with them (kept where they cost the model nothing and it
-  // drafts nothing without them, or where the same caches do not load without them).
+  // drafters' rounds were neither measured nor rated, the one that drafts with them (kept where they cost the model
+  // nothing and it drafts nothing without them, or where the same caches do not load without them).
   const LoadSetup &l = options_[later.option].setup, &b = options_[best.option].setup;
   if (l.block_drafters != b.block_drafters || l.mtp_layer != b.mtp_layer)
-    return tokens_.with > 0 ? tokens_a_ms(later) > tokens_a_ms(best) * (1 + kFasterRound) : l.block_drafters;
+    return rated(later, best) ? tokens_a_ms(later) > tokens_a_ms(best) * (1 + kFasterRound) : l.block_drafters;
   // Past a setup that holds everything without the block drafters, the lossier caches are opened for their room alone:
   // one that leaves them out too is not taken for its rounds.
   if (!l.block_drafters && holds_all(best.quote)) return false;
@@ -430,10 +434,16 @@ void SetupSearch::enter(Tried tried) {
     const bool shorter = drafted_->quote.ctx * (1 + kLongerCtx) < tried.quote.ctx;
     // Beside the model's MTP layer, the rounds they would draft in are no plain decoding's: theirs, measured, decide.
     const bool only_adds = cost.empty() && !tokens_.mtp_layer;
-    const bool pays = !shorter && tokens_.with > 0 && tokens_a_ms(*drafted_) > tokens_a_ms(tried) * (1 + kFasterRound);
+    const bool both_rated = rated(*drafted_, tried);
+    const bool pays =
+        !shorter && both_rated && tokens_a_ms(*drafted_) > tokens_a_ms(tried) * (1 + kFasterRound);
     const std::string what = cost.empty() ? std::string("they cost the model nothing") : "with them " + cost;
-    const std::string rates = text(", %.2f tokens a round in %.1f ms against %.2f in %.1f", tokens(*drafted_),
-                                   mean_ms(drafted_->quote), tokens(tried), mean_ms(tried.quote));
+    const std::string rates =
+        !both_rated         ? std::string(", their rounds not measured on the model")
+        : tokens_.with > 0 ? text(", %.2f tokens a round in %.1f ms against %.2f in %.1f", tokens(*drafted_),
+                                  mean_ms(drafted_->quote), tokens(tried), mean_ms(tried.quote))
+                           : text(", %.0f tokens/s against %.0f by the acceptance a session starts from",
+                                  1000 * tokens_a_ms(*drafted_), 1000 * tokens_a_ms(tried));
     if (only_adds) {
       tried = *drafted_;
     } else if (pays) {
@@ -441,8 +451,7 @@ void SetupSearch::enter(Tried tried) {
       tried = *drafted_;
       tried.drafters = tried.drafters.empty() ? why : tried.drafters + ", " + why;
     } else {
-      tried.drafters = "block drafters left out: " + what +
-                       (tokens_.with > 0 ? rates : std::string(", their rounds not measured on the model"));
+      tried.drafters = "block drafters left out: " + what + rates;
     }
     drafted_.reset();
   }
