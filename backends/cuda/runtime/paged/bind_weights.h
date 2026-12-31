@@ -100,9 +100,9 @@ bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1
                              double* multi_save_ms);
 
 // Gate 4 evidence for one MoE block (plan_facts' cpu_gpu_order and cold_layer_caps' CPU_EXACT read only this): the
-// CPU's cold-expert arithmetic is the GPU kernel's bit for bit (Q8_0, or NVFP4 under q8 rounds; SwiGLU or SiTU with
-// no bias; stacked gate|up or separately stored gate and up with matching bit-exact dtypes). Reads described_experts
-// metadata when skeleton weights are not yet bound. The caller adds exact SiTU.
+// CPU's cold-expert arithmetic is the GPU kernel's bit for bit (Q8_0, or NVFP4 under q8 rounds; moe_act_base's
+// activations; stacked gate|up or separately stored gate and up with matching bit-exact dtypes). Reads described_experts
+// metadata when skeleton weights are not yet bound. The caller adds the exact activation.
 bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds);
 
 // The option gate for the automatic split of a decode cache's misses. Also used before weights are bound.

@@ -7661,82 +7661,87 @@ void test_inkling2_moe() {
                   std::memcmp(&xq[g].d, &staged_d[g], 4) == 0;
         std::printf("  %-4s nvfp4 q8 rounds: the CPU path's 8-bit rows the GPU's staged ones\n", quant ? "ok" : "FAIL");
         if (!quant) ++g_fail;
-        // Gate|up raw and SiTU (exact), and the down GEMM's rows a pair, as a wide round of all 37 rows.
+        // Gate|up raw and the activation (exact), and the down GEMM's rows a pair, as a wide round of all 37 rows.
         float* raw = dev<float>(M * 2 * I);
         float* act = dev<float>(M * I);
         float* act_u = dev<float>(M * I);
         float* y = dev<float>(size_t(R) * H);
-        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw, 2 * I, &msc, le);
-        situ_rows(raw, 2 * I, I, beta, lb, act_u, I, int(M), 0, moe_situ_exact(le, R, w_gu));
-        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &msc, le);
-        moe_down(act, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y, H, false, &msc, le);
-        CK(cudaDeviceSynchronize());
-        const Vec g_raw = down(raw, M * 2 * I), g_act = down(act, M * I), g_act_u = down(act_u, M * I);
-        std::vector<float> pair_rows(M * H);
-        CK(cuda_copy(pair_rows.data(), msc.down_buf, pair_rows.size() * 4, cudaMemcpyDeviceToHost));
-        bool same_gu = true, same_act = true, same_dn = true;
-        std::vector<float> lo(I), hi(I), a_cpu(I);
-        std::vector<ColdQ8> aq(I / 32);
-        const double u = std::ldexp(1., -24);
-        const double gu_bound = H * u / (1 - H * u), dn_bound = I * u / (1 - I * u);
-        auto nvfp4_split_f64 = [](const uint8_t* codes, const uint8_t* sc, const ColdQ8* qx, int K) {
-          double dot = 0.0, abs_sum = 0.0;
-          for (int k = 0; k < K; ++k) {
-            const uint8_t byte = codes[k / 2];
-            const uint8_t code = (k & 1) ? (byte >> 4) : (byte & 0xFu);
-            const uint8_t sb = sc[k / 16];
-            const double s = (sb & 0x7Fu) == 0x7Fu ? 0.0 : ops::e4m3_to_double(sb);
-            const double w = ops::e2m1_to_double(code) * s;
-            const double xv = double(qx[k / 32].q[k % 32]) * double(qx[k / 32].d);
-            dot += w * xv;
-            abs_sum += std::fabs(w * xv);
+        for (const auto& [mact, act_name] :
+             {std::pair{MoeAct{FLYX_MOE_SITU, beta, lb}, "SiTU"}, std::pair{MoeAct{FLYX_MOE_SWIGLU}, "SwiGLU"},
+              std::pair{MoeAct{FLYX_MOE_GELU_TANH}, "GELU"}}) {
+          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, mact, false, raw, 2 * I, &msc, le);
+          situ_rows(raw, 2 * I, I, moe_situ_beta(mact), moe_situ_linear_beta(mact), act_u, I, int(M), 0,
+                    moe_situ_exact(le, R, w_gu));
+          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, mact, true, act, I, &msc, le);
+          moe_down(act, I, nvfp4_down, d_eidx, d_ew, R, top_k, H, I, y, H, false, &msc, le);
+          CK(cudaDeviceSynchronize());
+          const Vec g_raw = down(raw, M * 2 * I), g_act = down(act, M * I), g_act_u = down(act_u, M * I);
+          std::vector<float> pair_rows(M * H);
+          CK(cuda_copy(pair_rows.data(), msc.down_buf, pair_rows.size() * 4, cudaMemcpyDeviceToHost));
+          bool same_gu = true, same_act = true, same_dn = true;
+          std::vector<float> lo(I), hi(I), a_cpu(I);
+          std::vector<ColdQ8> aq(I / 32);
+          const double u = std::ldexp(1., -24);
+          const double gu_bound = H * u / (1 - H * u), dn_bound = I * u / (1 - I * u);
+          auto nvfp4_split_f64 = [](const uint8_t* codes, const uint8_t* sc, const ColdQ8* qx, int K) {
+            double dot = 0.0, abs_sum = 0.0;
+            for (int k = 0; k < K; ++k) {
+              const uint8_t byte = codes[k / 2];
+              const uint8_t code = (k & 1) ? (byte >> 4) : (byte & 0xFu);
+              const uint8_t sb = sc[k / 16];
+              const double s = (sb & 0x7Fu) == 0x7Fu ? 0.0 : ops::e4m3_to_double(sb);
+              const double w = ops::e2m1_to_double(code) * s;
+              const double xv = double(qx[k / 32].q[k % 32]) * double(qx[k / 32].d);
+              dot += w * xv;
+              abs_sum += std::fabs(w * xv);
+            }
+            return std::pair{dot, abs_sum};
+          };
+          for (size_t p = 0; p < M; ++p) {
+            const int e = eidx[p], r = int(p / top_k);
+            for (int n = 0; n < 2 * I; ++n) {
+              // Fast integer split-plane dot over the expert's split planes (codes, then scales) for output column n.
+              const uint8_t* codes = gu_q.data() + (size_t(e) * 2 * I + n) * (H / 2);
+              const uint8_t* sc = gu_s.data() + (size_t(e) * 2 * I + n) * (H / 16);
+              const ColdQ8* xr = xq.data() + size_t(r) * (H / 32);
+              const float fast = gu_rs[size_t(e)] * cold_split_q8_dot(FLYX_DT_GGML_NVFP4, codes, sc, xr, H);
+              const float g = float(g_raw[p * 2 * I + n]);
+              const auto [dot, raw_abs] = nvfp4_split_f64(codes, sc, xr, H);
+              const double ref = double(gu_rs[size_t(e)]) * dot;
+              const double abs_sum = std::fabs(double(gu_rs[size_t(e)])) * raw_abs;
+              const double tol = 4.0 * gu_bound * abs_sum + 1e-6;
+              same_gu = same_gu && fast == g && std::fabs(double(g) - ref) <= tol;
+            }
+            for (int i = 0; i < I; ++i) {
+              lo[size_t(i)] = float(g_raw[p * 2 * I + i]);
+              hi[size_t(i)] = float(g_raw[p * 2 * I + I + i]);
+            }
+            cold_situ_exact(lo.data(), hi.data(), I, moe_situ_beta(mact), moe_situ_linear_beta(mact), a_cpu.data());
+            for (int i = 0; i < I; ++i) same_act = same_act && float(g_act[p * I + i]) == a_cpu[i];
+            // The down GEMM reads the GPU's activation staged in 8 bits, as the CPU path stages its own.
+            std::vector<float> a_gpu(g_act.begin() + ptrdiff_t(p * I), g_act.begin() + ptrdiff_t((p + 1) * I));
+            prepare_cold_q8(a_gpu.data(), aq.data(), I);
+            for (int c = 0; c < H; ++c) {
+              const uint8_t* codes = dn_q.data() + (size_t(e) * H + c) * (I / 2);
+              const uint8_t* sc = dn_s.data() + (size_t(e) * H + c) * (I / 16);
+              const float fast = dn_rs[size_t(e)] * cold_split_q8_dot(FLYX_DT_GGML_NVFP4, codes, sc, aq.data(), I);
+              const float g = pair_rows[p * H + c];
+              const auto [dot, raw_abs] = nvfp4_split_f64(codes, sc, aq.data(), I);
+              const double ref = double(dn_rs[size_t(e)]) * dot;
+              const double abs_sum = std::fabs(double(dn_rs[size_t(e)])) * raw_abs;
+              const double tol = 4.0 * dn_bound * abs_sum + 1e-6;
+              same_dn = same_dn && fast == g && std::fabs(double(g) - ref) <= tol;
+            }
           }
-          return std::pair{dot, abs_sum};
-        };
-        for (size_t p = 0; p < M; ++p) {
-          const int e = eidx[p], r = int(p / top_k);
-          for (int n = 0; n < 2 * I; ++n) {
-            // Fast integer split-plane dot over the expert's split planes (codes, then scales) for output column n.
-            const uint8_t* codes = gu_q.data() + (size_t(e) * 2 * I + n) * (H / 2);
-            const uint8_t* sc = gu_s.data() + (size_t(e) * 2 * I + n) * (H / 16);
-            const ColdQ8* xr = xq.data() + size_t(r) * (H / 32);
-            const float fast = gu_rs[size_t(e)] * cold_split_q8_dot(FLYX_DT_GGML_NVFP4, codes, sc, xr, H);
-            const float g = float(g_raw[p * 2 * I + n]);
-            const auto [dot, raw_abs] = nvfp4_split_f64(codes, sc, xr, H);
-            const double ref = double(gu_rs[size_t(e)]) * dot;
-            const double abs_sum = std::fabs(double(gu_rs[size_t(e)])) * raw_abs;
-            const double tol = 4.0 * gu_bound * abs_sum + 1e-6;
-            same_gu = same_gu && fast == g && std::fabs(double(g) - ref) <= tol;
-          }
-          for (int i = 0; i < I; ++i) {
-            lo[size_t(i)] = float(g_raw[p * 2 * I + i]);
-            hi[size_t(i)] = float(g_raw[p * 2 * I + I + i]);
-          }
-          cold_situ_exact(lo.data(), hi.data(), I, beta, lb, a_cpu.data());
-          for (int i = 0; i < I; ++i) same_act = same_act && float(g_act[p * I + i]) == a_cpu[i];
-          // The down GEMM reads the GPU's activation staged in 8 bits, as the CPU path stages its own.
-          std::vector<float> a_gpu(g_act.begin() + ptrdiff_t(p * I), g_act.begin() + ptrdiff_t((p + 1) * I));
-          prepare_cold_q8(a_gpu.data(), aq.data(), I);
-          for (int c = 0; c < H; ++c) {
-            const uint8_t* codes = dn_q.data() + (size_t(e) * H + c) * (I / 2);
-            const uint8_t* sc = dn_s.data() + (size_t(e) * H + c) * (I / 16);
-            const float fast = dn_rs[size_t(e)] * cold_split_q8_dot(FLYX_DT_GGML_NVFP4, codes, sc, aq.data(), I);
-            const float g = pair_rows[p * H + c];
-            const auto [dot, raw_abs] = nvfp4_split_f64(codes, sc, aq.data(), I);
-            const double ref = double(dn_rs[size_t(e)]) * dot;
-            const double abs_sum = std::fabs(double(dn_rs[size_t(e)])) * raw_abs;
-            const double tol = 4.0 * dn_bound * abs_sum + 1e-6;
-            same_dn = same_dn && fast == g && std::fabs(double(g) - ref) <= tol;
-          }
+          expect_bits(std::string("nvfp4 q8 rounds, exact ") + act_name + ": fused == situ_rows", g_act, g_act_u);
+          std::printf("  %-4s nvfp4 q8 rounds: the CPU split-plane dot matches raw gate|up bit for bit (0 ULP)\n",
+                      same_gu ? "ok" : "FAIL");
+          std::printf("  %-4s nvfp4 q8 rounds: the CPU path's exact %s gives the kernel's activation bit for bit\n",
+                      same_act ? "ok" : "FAIL", act_name);
+          std::printf("  %-4s nvfp4 q8 rounds: the CPU split-plane dot matches each pair's down rows bit for bit\n",
+                      same_dn ? "ok" : "FAIL");
+          g_fail += !same_gu + !same_act + !same_dn;
         }
-        expect_bits("nvfp4 q8 rounds, exact SiTU: fused == situ_rows", g_act, g_act_u);
-        std::printf("  %-4s nvfp4 q8 rounds: the CPU split-plane dot matches raw gate|up bit for bit (0 ULP)\n",
-                    same_gu ? "ok" : "FAIL");
-        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's exact SiTU gives the kernel's activation bit for bit\n",
-                    same_act ? "ok" : "FAIL");
-        std::printf("  %-4s nvfp4 q8 rounds: the CPU split-plane dot matches each pair's down rows bit for bit (0 ULP)\n",
-                    same_dn ? "ok" : "FAIL");
-        g_fail += !same_gu + !same_act + !same_dn;
         for (void* q : {(void*)raw, (void*)act, (void*)act_u, (void*)y}) cudaFree(q);
       }
     }

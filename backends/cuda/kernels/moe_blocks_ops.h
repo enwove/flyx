@@ -168,7 +168,7 @@ constexpr bool moe_mmq_type(int dtype) {
 struct MoeBlockOps {
   bool mins;  // F::kFlatRun != 0 (requires q8_s half-group sums during staging)
   bool mmq;   // moe_mmq_type: the prompt kernel is compiled for the type
-  // exact_situ: the rounds' kernels' activation with moe_situ=exact (moe_situ_exact), of mact's SwiGLU or SiTU alone
+  // exact_situ: the rounds' kernels' activation with moe_situ=exact (moe_situ_exact), of a mact its betas say alone
   // (moe_act_base: the others have no exact form).
   void (*gu)(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
              MoeAct mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, int max_tiles, int mma,

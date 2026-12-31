@@ -4865,7 +4865,7 @@ static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratc
 // the CPU's pairs at -1. A cache split takes all the experts selected by the plan.
 static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x, cudaStream_t st,
                               bool with_down, bool cache_split = false) {
-  // SwiGLU or SiTU, or gateless experts whole: hybrid CPU workers support only these activations.
+  // What two betas say, or gateless experts whole: hybrid CPU workers support only these activations.
   if (!moe_act_base(f.act) && !(f.gateless() && with_down))
     throw std::logic_error("hybrid_ring: an activation the hybrid's CPU does not apply");
   const RowView& rv = ps.v;
@@ -4972,7 +4972,7 @@ static void hybrid_finish_planes(HybridFinish& a, int dtype, const HybridRows& r
 // After the GPU's gate|up GEMM: the CPU's pairs, from its answer or computed here (x: hybrid_ring's), where the GEMM
 // writes the others'.
 static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x, bool fused) {
-  // Only SwiGLU and SiTU admit gate|up alone (cold_cpu_projection_fit).
+  // Only what two betas say admits gate|up alone (cold_cpu_projection_fit).
   if (!moe_act_base(f.act)) throw std::logic_error("hybrid_land: an activation the hybrid's finish does not apply");
   const RowView& rv = ps.v;
   const ExpertMat& g = f.gate_up;
@@ -6338,8 +6338,7 @@ void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
     return;
   }
   // A prompt pass on the 64-row MMQ kernels.
-  if (!ps.round && halves_fuse() && !moe_situ_exact(L, R, gate) && !f.act.bias &&
-      (moe_act_base(f.act) || f.act.kind == FLYX_MOE_GELU_TANH) && sep_tables(rows) &&
+  if (!ps.round && halves_fuse() && !moe_situ_exact(L, R, gate) && moe_act_base(f.act) && sep_tables(rows) &&
       moe_separate_mmq_takes(gate, up, rows, K, Hx, msc, L)) {
     a.grouped = moe_bank_gate_up(x.in, Hx, gate, x.idx, rows, K, I, Hx, f.act, true, rv.b.moe_act, I, msc, L,
                                  /*q8_ready=*/false, nullptr, BankRange{}, nullptr, &up, &gt_gu, &gt_up);

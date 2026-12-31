@@ -46,9 +46,12 @@ std::string cpu_path_refusal(const flyx_model_desc& d, bool packed_blocks);
 // The blocks that are an MTP layer's MoE: draft-only experts, which plain decoding never runs (a flag a block; d's
 // blocks given).
 std::vector<char> draft_moe_blocks(const flyx_model_desc& d);
+// Whether an MoE block's gated experts have the activation the CPU computes (launchers/moe.cuh moe_act_base: SwiGLU,
+// SiTU or GELU's tanh form) and no biases.
+bool cpu_gated_act(const flyx_moe_block& f);
 // Whether the model's routed experts are an NVFP4 expert file's: every MoE block's gate|up (or gate and up) and down
 // GGUF NVFP4 or Q8_0, some NVFP4 (ggml-org's Inkling-2-Mini NVFP4: NVFP4 in layers 0-19, Q8_0 after), its activation
-// SwiGLU, SiTU or a gateless expert's relu^2, with no expert bias (not gpt-oss's).  Not a file of other GGML blocks
+// cpu_gated_act's or a gateless expert's relu^2, with no expert bias (not gpt-oss's).  Not a file of other GGML blocks
 // beside them (UD-Q2_K_XL, whose downs are NVFP4 in 11 layers), nor one of Q8_0 experts alone, nor flyx's own NVFP4
 // planes (FLYX_DT_NVFP4).
 // With the packed-blocks option supplied, also require Q8_0 experts to remain packed and take Q8 inputs.

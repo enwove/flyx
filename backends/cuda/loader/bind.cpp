@@ -1514,11 +1514,11 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
     }
     if (b.down_b >= 0) f.down_b = L.vec(b.down_b);
   };
+  if (f.separate_gate_up)
+    expect(b.gate >= 0 && moe_act_base(f.act) && b.gate_b < 0 && b.up_b < 0,
+           "an MoE block's separately run gate and up: SwiGLU, SiTU or GELU without biases");
   if (deferred) {
     if (!slab) expect(false, "a deferred MoE layer requires paged slab binding");
-    if (f.separate_gate_up)
-      expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU),
-             "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
     auto describe = [&](const PagedExpertProjection& p) {
       for (const int w : p.weights) L.t(w);
       return expert_mat_at(p.layout, p.dtype, p.activations, p.experts, p.rows);
@@ -1529,8 +1529,6 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
     if (slab) f.described_experts = deferred;
     biases();
   } else if (f.separate_gate_up) {
-    expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
-           "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
     f.gate_up = L.expert_mat(b.gate);
     f.up = L.expert_mat(b.up);
     f.down = L.expert_mat(b.down);
@@ -1555,22 +1553,18 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
     blocks_init();
   // The clamped SwiGLU and expert biases (gpt-oss's) have the expert kernels' instances of their own on MXFP4 blocks,
   // NVFP4 planes and bf16 rows alone; the other GGML blocks' kernels take neither (moe_blocks_impl.cuh moe_blocks_own),
-  // nor do NVFP4 planes' q8 rounds (moe_nvfp4_rounds=q8: the GGML blocks' dp4a tile, moe_blocks_nvfp4.cu).  GELU with
-  // no biases (Gemma 4's) takes those instances where they are and, on the other GGML blocks, the instances without a
-  // MoeAct (moe_blocks_impl.cuh moe_blocks_gelu); NVFP4 planes' q8 rounds take it no more than the clamped SwiGLU.
-  // Gateless experts run their two GEMMs unfused on any format (moe_layer), the activation a launch between them.
+  // nor do NVFP4 planes' q8 rounds (moe_nvfp4_rounds=q8: the GGML blocks' dp4a tile, moe_blocks_nvfp4.cu).  Gateless experts run their two GEMMs unfused on any format (moe_layer), the activation a launch between them.
   if ((!moe_act_base(f.act) || f.down_b) && !gateless) {
-    const bool gelu = f.act.kind == FLYX_MOE_GELU_TANH && !f.act.bias && !f.down_b;
     auto own = [&](const ExpertMat& m) {
-      return m.packed() ? m.blk.dtype == FLYX_DT_GGML_MXFP4 || gelu : !(m.q && q8_rounds);
+      return m.packed() ? m.blk.dtype == FLYX_DT_GGML_MXFP4 : !(m.q && q8_rounds);
     };
     // A deferred layer's templates hold no planes (packed() and q read them): the same choice from its formats.
     auto own_deferred = [&](const PagedExpertProjection& p) {
-      return p.layout.format == ExpertLayout::ggml_blocks ? p.dtype == FLYX_DT_GGML_MXFP4 || gelu : !q8_rounds;
+      return p.layout.format == ExpertLayout::ggml_blocks ? p.dtype == FLYX_DT_GGML_MXFP4 : !q8_rounds;
     };
     expect(deferred ? own_deferred(deferred->gate_up) && own_deferred(deferred->down) : own(f.gate_up) && own(f.down),
-           "an MoE block's clamped SwiGLU or expert biases on GGML blocks other than MXFP4, or those or GELU on NVFP4 "
-           "planes in q8 rounds (moe_nvfp4_rounds=q8)");
+           "an MoE block's clamped SwiGLU or expert biases on GGML blocks other than MXFP4, or on NVFP4 planes in q8 "
+           "rounds (moe_nvfp4_rounds=q8)");
   }
   if (b.has_shared) {
     f.shared_inter = b.shared_inter;

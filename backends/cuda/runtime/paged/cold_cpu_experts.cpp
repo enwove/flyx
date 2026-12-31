@@ -109,11 +109,10 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
                                         HybridScratchShape* scratch, int* max_K, int* max_N) {
   ColdCpuLayerFit fit;
   const int rounds = m->opt.kernels.moe_nvfp4_rounds;
-  const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
   const int gu_dt = cold_cpu_mat_dtype(lo.gate_up.format, rounds);
   const int align = cold_split_block_align(gu_dt);
-  if (!base_act || moe.act.bias) {
-    fit.why = "its activation is neither SwiGLU nor SiTU without a bias";
+  if (!moe_act_base(moe.act)) {
+    fit.why = "its activation is not SwiGLU, SiTU or GELU without a bias";
     return fit;
   }
   // Gated layers' MXFP4 experts stay on the GPU.
@@ -340,8 +339,7 @@ bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds) {
       return w.mat.blk.q8 && (w.mat.blk.dtype == FLYX_DT_GGML_Q8_0 || w.mat.blk.dtype == FLYX_DT_GGML_Q4_K);
     return w.planes.w || (w.planes.q && w.planes.s && rounds == kNvfp4RoundsQ8);
   };
-  const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
-  if (!base_act || moe.act.bias || moe.down_b) return false;
+  if (!moe_act_base(moe.act) || moe.down_b) return false;
   const std::vector<ExpertMatFormat> mats = expert_formats(moe);
   if (!std::all_of(mats.begin(), mats.end(), exact)) return false;
   // Whole-expert late fallback (hybrid_land_down) dispatches one template kernel for gate and up.

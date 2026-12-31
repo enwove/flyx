@@ -195,7 +195,7 @@ __device__ __forceinline__ int swz(int r, int c) { return (c ^ ((r >> 1) & 3)) <
 // (a gateless expert's up, FLYX_MOE_RELU2): relu^2 of each in bf16 instead, rounded once, for the down GEMM after it.
 // FUSE (PAIRED): apply activation in registers instead of writing raw gate|up, staged the same way (float32 or, with
 // ACT_BF16, bf16 [pairs][ld_out] at half the bytes) and written in 128-bit bursts.  MACT: the fused activation mact's
-// (moe_act_of: gpt-oss's or GELU's).  Unused optional arguments (mact, gt, gt_up) collapse to EmptyArg so they cost
+// (moe_act_val: gpt-oss's).  Unused optional arguments (mact, gt, gt_up) collapse to EmptyArg so they cost
 // zero parameter space or register pressure on instances that do not read them.
 // SEP_UP (PAIRED, FUSE, GROUPED): separately stored gate and up experts ([E, I, K] each, N_exp == I_or_H): the block's
 // 128 gate rows from gt's planes and its 128 up rows from gt_up's, each with its own expert scale, so an output's bits
@@ -855,7 +855,7 @@ bool prepare_all_rows() {
          prepare_one<TERMS, false, true, false, true, M_ROWS, false, false, false, false, true>();
 }
 
-// mact: the block's activation, as SiTU's two betas (moe.cuh moe_situ_beta) where the fused one is not gpt-oss's
+// mact: the block's activation, as its two betas (moe.cuh moe_situ_beta) where the fused one is not gpt-oss's
 // (moe_act_base: the MACT instance).
 template <int TERMS, int M_ROWS>
 void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s, const float* inv, int a_rows,

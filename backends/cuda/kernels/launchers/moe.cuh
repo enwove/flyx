@@ -245,21 +245,23 @@ struct MoeAct {
   float a = 0.f, b = 0.f;
   const float* bias = nullptr;
 };
-// Whether an activation is SwiGLU or SiTU with no biases: SiTU's two betas (moe_situ_beta, moe_situ_linear_beta: 0
-// for SwiGLU) say all of it, as the expert kernels' instances without a MoeAct and the kernels taking betas
-// (hybrid_finish, the CPU path, situ_rows) read it, and moe_situ=exact's sequence applies to it.  The others (gpt-oss's
-// clamped SwiGLU, GELU's tanh form, gate|up biases) take instances of their own, on MXFP4 blocks, NVFP4 planes outside
-// their q8 rounds and bf16 rows alone (bind.cpp refuses them on the others), but GELU with no biases on GGML blocks:
-// every block type's instances without a MoeAct take it as a beta below zero (moe_blocks_impl.cuh kMoeGeluBeta), so
-// bind.cpp lets it through on all of them.
+// Whether SiTU's two betas (moe_situ_beta, moe_situ_linear_beta) say all of an activation: SiTU, SwiGLU (0) and GELU's
+// tanh form (kMoeGeluBeta: SiTU has no beta below zero), with no biases.  Every expert kernel's instances without a
+// MoeAct and the kernels taking betas (hybrid_finish, the CPU path, situ_rows) read it so, on every format, and
+// moe_situ=exact's sequence applies to it.  The others (gpt-oss's clamped SwiGLU, gate|up biases) take instances of
+// their own, on MXFP4 blocks, NVFP4 planes outside their q8 rounds and bf16 rows alone (bind.cpp refuses them on the
+// others).
+constexpr float kMoeGeluBeta = -1.f;
 inline bool moe_act_base(const MoeAct& a) {
-  return !a.bias && (a.kind == FLYX_MOE_SWIGLU || a.kind == FLYX_MOE_SITU);
+  return !a.bias && (a.kind == FLYX_MOE_SWIGLU || a.kind == FLYX_MOE_SITU || a.kind == FLYX_MOE_GELU_TANH);
 }
-inline float moe_situ_beta(const MoeAct& a) { return a.kind == FLYX_MOE_SITU ? a.a : 0.f; }
+inline float moe_situ_beta(const MoeAct& a) {
+  return a.kind == FLYX_MOE_SITU ? a.a : a.kind == FLYX_MOE_GELU_TANH ? kMoeGeluBeta : 0.f;
+}
 inline float moe_situ_linear_beta(const MoeAct& a) { return a.kind == FLYX_MOE_SITU ? a.b : 0.f; }
 inline float moe_relu2_limit(const MoeAct& a) { return a.kind == FLYX_MOE_RELU2 ? a.b : 0.f; }
-// rows (r: a row and one of its experts, eidx[r]) of gate | up [2 I] -> act's activation [I]; SwiGLU and SiTU with
-// no biases (moe_act_base) as situ_rows writes them, exact as it takes it, the others with no exact form.
+// rows (r: a row and one of its experts, eidx[r]) of gate | up [2 I] -> act's activation [I]; one its betas say
+// (moe_act_base) as situ_rows writes it, exact as it takes it, the others with no exact form.
 void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const int* eidx, float* out, int ld_out,
                   int rows, cudaStream_t st, bool exact = false);
 // The staged packed expert dp4a GEMMs' configurations (variants/candidates.toml, moe_dp4a), all with the same bits:

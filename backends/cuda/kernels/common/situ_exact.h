@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// SiTU (and SwiGLU) as a fixed sequence of IEEE-754 binary32 operations, each rounded once to nearest even, so a GPU
-// and a CPU give the same bits (option moe_situ=exact): the GPU's rounds on 8-bit inputs and the hybrid's
-// CPU experts then agree whichever side computes an expert.  The default (moe_situ=fast)
+// SiTU, SwiGLU and GELU's tanh form as a fixed sequence of IEEE-754 binary32 operations, each rounded once to nearest
+// even, so a GPU and a CPU give the same bits (option moe_situ=exact): the GPU's rounds on 8-bit inputs and the
+// hybrid's CPU experts then agree whichever side computes an expert.  The default (moe_situ=fast)
 // keeps tanhf and __expf, whose results are the GPU's own.  A gateless expert's squared ReLU (relu2) is exact under either.
 //
 // exp: x = k ln2 + r with k the nearest integer of x log2(e) and r by two fused multiply-adds with a two-part ln2;
@@ -161,15 +161,18 @@ FLYX_SITU_FN float tanh(float z) {
 
 FLYX_SITU_FN float sigmoid(float v) { return div(1.f, add(1.f, exp(-v))); }
 
-// The experts' activation of gate g and up u, as moe_situ writes it: SiTU (beta > 0) beta tanh(g / beta) sigmoid(g)
-// times linear_beta tanh(u / linear_beta) (or u where linear_beta <= 0); SwiGLU (beta <= 0) g sigmoid(g) u.
+// The experts' activation of gate g and up u by its two betas, as situ_val (moe_act.cuh) writes it: SiTU (beta > 0)
+// beta tanh(g / beta) sigmoid(g) times linear_beta tanh(u / linear_beta) (or u where linear_beta <= 0); SwiGLU
+// (beta 0) g sigmoid(g) u; GELU's tanh form (beta < 0) g / 2 (1 + tanh(z)) u, z = sqrt(2 / pi) (g + 0.044715 g^3),
+// as g sigmoid(2 z) u: the same function, without 1 + tanh(z)'s cancellation where z is far below 0.
 FLYX_SITU_FN float situ(float g, float u, float beta, float linear_beta) {
   if (beta > 0.f) {
     const float act = mul(mul(beta, tanh(div(g, beta))), sigmoid(g));
     const float lin = linear_beta > 0.f ? mul(linear_beta, tanh(div(u, linear_beta))) : u;
     return mul(act, lin);
   }
-  return mul(div(g, add(1.f, exp(-g))), u);
+  const float z2 = beta < 0.f ? mul(1.5957691f, fma(mul(mul(0.044715f, g), g), g, g)) : g;
+  return mul(div(g, add(1.f, exp(-z2))), u);
 }
 
 // relu(v)^2 (ops::relu2), limit > 0 its act_limit: (limit tanh(max(v, 0) / limit))^2.  A v <= 0 gives the +0 its

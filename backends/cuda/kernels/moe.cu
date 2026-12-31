@@ -24,7 +24,6 @@
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/expert_base.cuh"
-#include "backends/cuda/kernels/common/situ_exact.h"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_internal.h"
 #include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
@@ -1155,7 +1154,7 @@ __global__ void __launch_bounds__(512, 1)
   }
 }
 
-// rows of gate | up -> their SiTU (beta > 0) or SwiGLU (situ_val; exact: situ_exact's sequence), an activation with no
+// rows of gate | up -> their activation by its two betas (situ_val; exact: situ_exact's sequence), one with no
 // MoeAct (moe.cuh moe_act_base).  The columns in gridDim.x, the pairs in y: situ_rows and moe_act_rows launch a
 // pass's pairs (its rows times the experts a row takes) in chunks of gridDim.y's 65,535.
 __global__ void k_situ_rows(const float* __restrict__ gu, int ld_gu, int I, float beta, float linear_beta,
@@ -1165,12 +1164,11 @@ __global__ void k_situ_rows(const float* __restrict__ gu, int ld_gu, int I, floa
   const int r = blockIdx.y;
   if (i >= I) return;
   const float* row = gu + size_t(r) * ld_gu;
-  out[size_t(r) * ld_out + i] = exact ? situ_exact::situ(row[i], row[I + i], beta, linear_beta)
-                                      : situ_val(row[i], row[I + i], beta, linear_beta);
+  out[size_t(r) * ld_out + i] = situ_val(row[i], row[I + i], beta, linear_beta, exact != 0);
 }
 
-// The same rows -> mact's activation (moe.cuh moe_act_base false: gpt-oss's, Gemma 4's GELU, a gateless expert's
-// relu^2 of rows of up alone), pair r's expert eidx[r] (its biases, where mact has them).
+// The same rows -> mact's activation (moe.cuh moe_act_base false: gpt-oss's, a gateless expert's relu^2 of rows of
+// up alone), pair r's expert eidx[r] (its biases, where mact has them).
 __global__ void k_moe_act_rows(const float* __restrict__ gu, int ld_gu, int I, MoeAct mact,
                                const int* __restrict__ eidx, float* __restrict__ out, int ld_out) {
   pdl_trigger();
@@ -1895,7 +1893,7 @@ __device__ __forceinline__ void fp4_load_span(uint32_t (&wq)[NT][WORDS], uint32_
 
 // ---- Tensor Core NVFP4 MoE (mma_bf16 m16n8k16, exact e2m1 * e4m3 in bf16) -----------------
 // Unified bit-identical math across R=1 (DIRECT_R1), R=2..16, and R=256 (compacted 16-row tasks).  MACT: the fused
-// activation mact's (moe_act_val: gpt-oss's and GELU's instances), mact at the end where the other instances read
+// activation mact's (moe_act_val: gpt-oss's instances), mact at the end where the other instances read
 // none.
 template <int SPAN, bool FUSE_ACT, bool IS_DOWN, bool DIRECT_R1, int NW, int NT, bool MACT = false,
           bool GROUPED = false>
@@ -2558,8 +2556,8 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
                     int grouped_in = 0, int terms = kMoeA4Terms, bool act16 = false) {
   cudaStream_t st = L.st;
   const int N_work = fuse_act ? I : W.N;
-  // A fused activation that is not SwiGLU or SiTU with no biases (moe.cuh moe_act_base: gpt-oss's clamped SwiGLU
-  // and biases, Gemma 4's GELU): the kernels' instances of their own (MACT); the others read SiTU's betas.
+  // A fused activation its two betas do not say (moe.cuh moe_act_base: gpt-oss's clamped SwiGLU and biases): the
+  // kernels' instances of their own (MACT); the others read the betas.
   // fused(run): run(std::bool_constant<MACT>).
   const bool own = fuse_act && !moe_act_base(mact);
   // Gateless experts' up alone, relu^2 fused: on the W4A4 path with bf16 activations (act16) and nowhere else
@@ -2958,16 +2956,8 @@ __device__ __forceinline__ void bf16_rows_step(const bf16* const (&w_rows)[NW], 
   }
 }
 
-// The bf16 round kernels' fused activation: MACT, gpt-oss's or GELU's (moe_act_of), mact at the end where the other
-// instances read none; else SwiGLU's or SiTU's, exact: as situ_exact.h computes them (moe_situ_exact).
-template <bool MACT>
-__device__ __forceinline__ float bf16_act(const MoeAct& mact, float beta, float linear_beta, bool exact, float g,
-                                          float u, int e, int col, int I) {
-  if constexpr (!MACT)
-    if (exact) return situ_exact::situ(g, u, beta, linear_beta);
-  return moe_act_of<MACT>(mact, beta, linear_beta, g, u, e, col, I);
-}
-
+// The bf16 round kernels.  MACT: gpt-oss's fused activation (moe_act_of), mact at the end where the other instances
+// read none.
 template <bool FUSE_ACT, bool MACT = false>
 __global__ void __launch_bounds__(32 * kMoeWarps)
     k_moe_bf16_gu_decode(const float* __restrict__ x, int ldx, const bf16* __restrict__ W, const float* __restrict__ RS,
@@ -3010,7 +3000,7 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
       const float u = warp_tree_sum(acc[CW + c][0]) * rs;
       if (lane == 0)
         out[size_t(r * top_k + k_slot) * ld_out + col] =
-            bf16_act<MACT>(mact, situ_beta, situ_linear_beta, exact_situ != 0, g, u, e, col, I);
+            moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I, exact_situ != 0);
     } else if (lane == 0) {
       out[size_t(r * top_k + k_slot) * ld_out + col] = g;
     }
@@ -3120,7 +3110,7 @@ __global__ void __launch_bounds__(32 * kMoeWarps)
         const float u = warp_tree_sum(acc[CW + c][b]) * rs;
         if (lane == 0)
           out[size_t(pids[b]) * ld_out + col] =
-              bf16_act<MACT>(mact, situ_beta, situ_linear_beta, exact_situ != 0, g, u, e, col, I_or_H);
+              moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I_or_H, exact_situ != 0);
       } else if (lane == 0) {
         out[size_t(pids[b]) * ld_out + col] = g;
       }
@@ -3145,8 +3135,7 @@ __global__ void __launch_bounds__(32 * kMoeWarps) k_hybrid_finish_bf16(HybridFin
     if (a.only_if_late || col >= N_work) return;
     const float* raw = a.box->out() + size_t(q) * a.box->ld_out;
     if constexpr (FUSE_ACT)
-      orow[col] = bf16_act<false>(MoeAct{}, a.situ_beta, a.situ_linear_beta, a.exact_situ, __ldcv(raw + col),
-                                  __ldcv(raw + col + a.I), 0, col, a.I);
+      orow[col] = situ_val(__ldcv(raw + col), __ldcv(raw + col + a.I), a.situ_beta, a.situ_linear_beta, a.exact_situ);
     else
       orow[col] = __ldcv(raw + a.col_off + col);
     return;
@@ -3186,7 +3175,7 @@ __global__ void __launch_bounds__(32 * kMoeWarps) k_hybrid_finish_bf16(HybridFin
     if constexpr (FUSE_ACT) {
       const float u = warp_tree_sum(acc[CW + c][0]) * up.scale;
       if (lane == 0)
-        orow[col] = bf16_act<false>(MoeAct{}, a.situ_beta, a.situ_linear_beta, a.exact_situ, g, u, 0, col, a.I);
+        orow[col] = situ_val(g, u, a.situ_beta, a.situ_linear_beta, a.exact_situ);
     } else if (lane == 0) {
       orow[col] = g;
     }
@@ -3713,7 +3702,7 @@ void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta,
 
 void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const int* eidx, float* out, int ld_out,
                   int rows, cudaStream_t st, bool exact) {
-  // SwiGLU and SiTU with no biases: situ_rows' kernel, exact as it takes it; the others have no exact form.
+  // One its betas say: situ_rows' kernel, exact as it takes it; the others have no exact form.
   if (moe_act_base(act))
     return situ_rows(gu, ld_gu, I, moe_situ_beta(act), moe_situ_linear_beta(act), out, ld_out, rows, st, exact);
   if (rows <= 0 || I <= 0) return;
@@ -4421,7 +4410,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
           group_tasks(ec, M, W.n_experts, bm, sc, st, first, opts(L).moe_group_wide);
         grouped = rc == rows ? bm : 0;
       }
-      // moe_situ=exact's sequence applies to SwiGLU and SiTU alone (moe_act_base): the others have no exact form.
+      // moe_situ=exact's sequence applies to what the betas say (moe_act_base): the others have no exact form.
       ops->gu(xc, ldx, W, ec, rc, top_k, I, K, mact, fuse_act, oc, ld_out, sc, mt, mma, dp4a, L, act_bf16,
               moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, W_up, gt, gt_up);
     }
@@ -4436,8 +4425,8 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
                                  bank.staged);
     throw std::runtime_error("moe_gate_up: NVFP4 requires K multiple of 64 (got " + std::to_string(K) + ")");
   }
-  // A fused activation that is not SwiGLU or SiTU with no biases (moe.cuh moe_act_base: gpt-oss's clamped SwiGLU
-  // and biases, Gemma 4's GELU): the bf16 kernels' instances of its own; the others read SiTU's betas
+  // A fused activation its two betas do not say (moe.cuh moe_act_base: gpt-oss's clamped SwiGLU and biases): the
+  // bf16 kernels' instances of its own; the others read the betas
   const bool own = fuse_act && !moe_act_base(mact);
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
   const int exact = moe_situ_exact(L, rows, W);
@@ -4860,7 +4849,7 @@ int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, con
     throw std::logic_error("moe_bank_gate_up_q8out: invalid shape or Q8 output buffer");
   const bool gateless = mact.kind == FLYX_MOE_RELU2;
   if (!moe_act_base(mact) && !gateless)
-    throw std::logic_error("moe_bank_gate_up_q8out: requires SwiGLU, SiTU, or RELU2 without biases");
+    throw std::logic_error("moe_bank_gate_up_q8out: requires SwiGLU, SiTU, GELU or RELU2 without biases");
   if (mact.bias)
     throw std::logic_error("moe_bank_gate_up_q8out: biases unsupported");
   if (gateless ? (W_up != nullptr || W_meta.N != I)

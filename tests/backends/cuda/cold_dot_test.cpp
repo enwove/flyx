@@ -1081,10 +1081,11 @@ int main() {
       }
     }
 
-    // The exact SiTU (moe_situ=exact, situ_exact.h) against float64: within 8 ulp of each value wherever the result is
-    // a normal number, and NaN, infinities, signed zeros and SwiGLU (beta 0) as moe_situ takes them.
+    // The exact activation (moe_situ=exact, situ_exact.h) against float64: SiTU and SwiGLU (beta 0) within 8 ulp of each
+    // value wherever the result is a normal number, GELU's tanh form (beta below 0) within that and, below 0, the 4 ulp
+    // its sigmoid's argument z2 may be off by, which exp scales by |z2|; and NaN, infinities and signed zeros.
     {
-      double worst = 0;
+      double worst = 0, worst_gelu = 0;
       for (int i = 0; i < 200000; ++i) {
         const float g = std::ldexp(float(int(rng() % 2000001) - 1000000) / 1e6f, int(rng() % 12) - 6);
         const float u = std::ldexp(float(int(rng() % 2000001) - 1000000) / 1e6f, int(rng() % 12) - 6);
@@ -1096,8 +1097,17 @@ int main() {
           const double ulp = std::ldexp(1., std::ilogb(want) - 23);
           worst = std::max(worst, std::fabs(double(got) - want) / ulp);
         }
+        float got;
+        cuda::cold_situ_exact(&g, &u, 1, -1.f, 0.f, &got);
+        const double z2 = 2 * std::sqrt(2 / std::acos(-1.)) * (g + 0.044715 * g * g * g);
+        const double want = double(g) / (1 + std::exp(-z2)) * u;  // ops::gelu_tanh(g) u: its own 1 + tanh cancels
+        if (std::fabs(want) < 1e-30) continue;
+        const double ulp = std::ldexp(1., std::ilogb(want) - 23), allowed = 8 + 4 * std::max(0., -z2);
+        worst_gelu = std::max(worst_gelu, std::fabs(double(got) - want) / ulp / allowed);
       }
-      test::check(worst <= 8, "exact SiTU within 8 ulp of float64 (worst " + std::to_string(worst) + ")");
+      test::check(worst <= 8, "exact SiTU and SwiGLU within 8 ulp of float64 (worst " + std::to_string(worst) + ")");
+      test::check(worst_gelu <= 1,
+                  "exact GELU within its bound of float64 (worst " + std::to_string(worst_gelu) + " of it)");
       const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
       float out[4];
       const float g4[4] = {nan, inf, -inf, 0.f}, u4[4] = {1.f, 1.f, 1.f, -0.f};
@@ -1105,6 +1115,10 @@ int main() {
       test::check(std::isnan(out[0]) && std::fabs(out[1] - 48. * std::tanh(0.125)) <= 1e-5 && out[2] == 0.f &&
                       out[3] == 0.f,
                   "exact SiTU: NaN, infinities and zeros");
+      const float gelu4[4] = {nan, inf, -30.f, 0.f};
+      cuda::cold_situ_exact(gelu4, u4, 4, -1.f, 0.f, out);
+      test::check(std::isnan(out[0]) && out[1] == inf && out[2] == 0.f && out[3] == 0.f,
+                  "exact GELU: NaN, infinity, a value far below 0 and zeros");
     }
 
     // HybridPool::start() with small column counts (half < 32 and down_N < 32): must clamp cleanly without UB and

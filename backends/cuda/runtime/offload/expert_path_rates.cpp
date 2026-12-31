@@ -621,7 +621,7 @@ static bool gateless_experts(const flyx_model_desc& d) {
 
 // Whether every target MoE block's routed experts are held as bfloat16 rows (loader/layout.h expert_blocks: BF16 and
 // other float files, block types the kernels take no packed form of, any but NVFP4 with blocks=bf16) and the CPU takes
-// their layers: SwiGLU or SiTU, no expert biases, no latent experts.  resolve_nvfp4_decode gives such a file
+// their layers: cpu_gated_act's activations, no latent experts.  resolve_nvfp4_decode gives such a file
 // moe_situ=exact, the activation the CPU's rounds compute bit for bit (Gate 4).
 static bool bf16_expert_file(const flyx_model_desc& d, bool packed_blocks) {
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
@@ -630,9 +630,7 @@ static bool bf16_expert_file(const flyx_model_desc& d, bool packed_blocks) {
   for (int i = 0; i < d.n_blocks; ++i) {
     if (d.blocks[i].kind != FLYX_BLOCK_MOE || draft_moe[size_t(i)]) continue;
     const auto& f = d.blocks[i].moe;
-    if ((f.act != FLYX_MOE_SWIGLU && f.act != FLYX_MOE_SITU) || f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0 ||
-        f.latent > 0)
-      return false;
+    if (!cpu_gated_act(f) || f.latent > 0) return false;
     for (int w : {f.gate_up < 0 ? f.gate : f.gate_up, f.gate_up < 0 ? f.up : f.gate_up, f.down}) {
       if (w < 0 || w >= d.n_weights || !d.weights[w].t) return false;
       const auto& t = *d.weights[w].t;
