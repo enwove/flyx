@@ -1071,6 +1071,52 @@ void test_short_prompt_arena_in_bound_pool() {
   check(laid_plans_repack > 0, "a plan made for the pool a fresh layout lays would move slots of the pool as bound");
 }
 
+// A short prompt's stream arena that is a little too large for the room above the decode's pool: the layers next to that
+// room make up what is missing, so no more of them leave than hold it (or than the pass's own workspace needs gone),
+// however much more the arena would take at the pool's bottom, below the head.
+void test_short_prompt_arena_takes_nearest_room() {
+  DenseModel muse = shape30b(260 * kMiB);
+  const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
+  HardwareSpeeds sp = machine(26.1, 24.8, 72.0, 1760.0, /*bit_exact=*/true);
+  sp.dense_host_read_bytes_per_ms = 14.6e6;
+  for (int step = 0; step < 8; ++step) {
+    DenseRig rig(muse, sp);
+    rig.budgets(9 * kGiB + uint64_t(step) * muse.layer_bytes / 8, 14 * kGiB, 30 * kGiB);
+    rig.req.state.decode_streamed_weights = true;
+    const UnifiedPlan home = rig.solve();
+    check(home.ok, "the decode layout solves: " + home.error);
+    if (!home.ok) return;
+    PlanRequest pf = rig.req;
+    pf.work.rows = 48;
+    pf.work.pos_begin = 0;
+    pf.work.is_decode_round = false;
+    const UnifiedPlan p = UnifiedPlanner().plan(pf);
+    const std::string what = "48-row prompt, " + std::to_string(step) + "/8 of a layer more memory";
+    check(p.ok && p.manifest, what + ": a prefill plan: " + p.error);
+    if (!p.ok || !p.manifest) continue;
+    uint64_t resident_bytes[2] = {0, 0};
+    int layers[2] = {0, 0};
+    for (const bool pass : {false, true}) {
+      const UnifiedPlan& plan = pass ? p : home;
+      for (const auto& o : plan.manifest->objects) {
+        if (plan.walk_plan.keep[size_t(o.id)] != Keep::resident || !is_weight_object_kind(o.kind)) continue;
+        resident_bytes[pass] += o.bytes;
+        layers[pass] += o.kind == ObjectKind::dense_weights;
+      }
+    }
+    const uint64_t need = walk_device_need(p.walk_result), budget = rig.req.state.budgets.device_bytes;
+    const uint64_t arena = p.walk_result.stream_arena_bytes;
+    // What the pass has for its arena and the weights together.
+    const uint64_t room = resident_bytes[1] + arena + (budget - std::min(budget, need));
+    const uint64_t missing = resident_bytes[0] + arena - std::min(resident_bytes[0] + arena, room);
+    const int fewest = int((missing + muse.layer_bytes - 1) / muse.layer_bytes);
+    std::printf("%s: %d dense layers of the decode's %d stay, arena %.0f MiB, %.0f MiB missing\n", what.c_str(),
+                layers[1], layers[0], double(arena) / double(kMiB), double(missing) / double(kMiB));
+    check(need <= budget && layers[0] - layers[1] == fewest,
+          what + ": " + std::to_string(layers[0] - layers[1]) + " layers leave, " + std::to_string(fewest) + " needed");
+  }
+}
+
 // A large-vocabulary dense model on a tight pinned budget: the embed and head (936 MiB each) and every dense layer
 // read in place cannot all be pinned.  The layout moves dense layers to pageable (streamed) until what stays pinned
 // fits, or refuses with a reason: it never hands the bind a host_read object it must promote past the budget.
@@ -1823,6 +1869,7 @@ int main() {
   test_unread_drafter_weights_give_the_ring_room();
   test_short_prompt_streams_cpu_layers();
   test_short_prompt_arena_in_bound_pool();
+  test_short_prompt_arena_takes_nearest_room();
   test_decode_8g16g();
   test_decode_8g32g();
   test_measured_dense_rate();
