@@ -47,10 +47,8 @@ struct PleRows {
 
 // The vocabulary of the head the plan scores with.
 int scored_vocab(const flyx_plan* p, const flyx_bmodel* m) {
-  for (size_t i = 0; i < p->nodes.size(); ++i)
-    if (p->nodes[i].kind == FLYX_NODE_RUN && p->nodes[i].arg0 && p->block[i])
-      if (const auto* head = std::get_if<HeadBlock>(p->block[i])) return head->vocab;
-  return m->vocab;
+  const HeadBlock* const head = last_row_head(p);
+  return head ? head->vocab : m->vocab;
 }
 
 int refuse_score(const flyx_plan* p, const flyx_bmodel* m, const flyx_prefill_input& in) {

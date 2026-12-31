@@ -23,9 +23,9 @@ static void blocks_head(const HeadBlock& h, const RowView& v, int n, const HeadS
   else gemm_blocks_staged(h.wb, h.hidden, v.logits, h.vocab, n, false, v.L);
 }
 
-void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in, const HeadScreen* screen) {
+// The head's matrix and its adapter on n rows of x, uncapped.
+static void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* x, const HeadScreen* screen) {
   const int H = h.hidden, V = h.vocab;
-  const float* x = in ? in : v.b.h;
   if (screen && (!h.screen || h.lora)) throw std::logic_error("cuda: a head screen on a head that has none");
   if (h.wb.data) {
     blocks_stage(x, H, H, n, v.L, h.wb.q8);
@@ -62,20 +62,34 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in, con
   }
 }
 
+// The logits' softcap and scale, where the head has them.
+static void cap_logits(const HeadBlock& h, const RowView& v, int n) {
+  if (h.softcap > 0.f || h.logit_scale != 1.f)
+    softcap_rows(v.logits, h.vocab, h.vocab, n, h.softcap, v.L.st, h.logit_scale);
+}
+
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16, bool fused, const HeadScreen* screen) {
+  const float* x = v.b.x + size_t(r0) * h.hidden;
   if (!h.norm.w && !x16) {
-    head_gemm(h, v, n, v.b.x + size_t(r0) * h.hidden, screen);
-    return;
-  }
-  if (fused && h.norm.w && !x16 && !h.lora && h.wb.data && h.wb.q8 &&
-      n <= FLYX_MAX_ROWS && h.hidden % 32 == 0 && v.L.scratch &&
-      size_t(n) * size_t(h.hidden) <= v.L.scratch->q8_round_cap) {
-    rmsnorm_split(v.b.x + size_t(r0) * h.hidden, h.hidden, h.norm.w, h.norm.offset, h.norm.eps, n, h.hidden, v.L, true);
+    head_gemm(h, v, n, x, screen);
+  } else if (fused && h.norm.w && !x16 && !h.lora && h.wb.data && h.wb.q8 && n <= FLYX_MAX_ROWS &&
+             h.hidden % 32 == 0 && v.L.scratch &&
+             size_t(n) * size_t(h.hidden) <= v.L.scratch->q8_round_cap) {
+    rmsnorm_split(x, h.hidden, h.norm.w, h.norm.offset, h.norm.eps, n, h.hidden, v.L, true);
     blocks_head(h, v, n, screen);
-    return;
+  } else {
+    head_norm(h, v, r0, n, v.b.h, x16);
+    head_gemm(h, v, n, v.b.h, screen);
   }
-  head_norm(h, v, r0, n, v.b.h, x16);
-  head_gemm(h, v, n, nullptr, screen);
+  cap_logits(h, v, n);
+}
+
+RowView kept_head_logits(flyx_seq* s, const HeadBlock& h) {
+  const RowView v = rows_of(s, nullptr);
+  CK(cudaMemcpyAsync(v.b.h, s->head_h, size_t(h.hidden) * sizeof(float), cudaMemcpyDeviceToDevice, s->st));
+  head_gemm(h, v, 1, v.b.h, nullptr);
+  cap_logits(h, v, 1);
+  return v;
 }
 
 void head(const Pass& ps, const HeadBlock& h, bool last_only) {
@@ -94,17 +108,11 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
     // its parent's row (child_logits: what accept_tree reads of the logits), are kept as the rows go.
     const TreeRows* tree = tree_of(ps);
     const bool once = n <= s->m->head_once_rows;
-    if (once) {
-      head_logits(h, rv, 0, n);
-      if (h.softcap > 0.f || h.logit_scale != 1.f) softcap_rows(rv.logits, V, V, n, h.softcap, st, h.logit_scale);
-    }
+    if (once) head_logits(h, rv, 0, n);
     for (int a = 0; a < n; a += FLYX_MAX_ROWS) {
       const int k = std::min(FLYX_MAX_ROWS, n - a);
       float* lg = rv.logits + (once ? size_t(a) * V : 0);
-      if (!once) {
-        head_logits(h, rv, a, k, false, s->m->opt.fusion);
-        if (h.softcap > 0.f || h.logit_scale != 1.f) softcap_rows(lg, V, V, k, h.softcap, st, h.logit_scale);
-      }
+      if (!once) head_logits(h, rv, a, k, false, s->m->opt.fusion);
       if (ps.pen) penalize_rows(lg, V, V, k, s->G, s->reply, s->drafts, st, tree, a);
       choose_rows(lg, V, V, k, s->P, a + 1, s->G, a == 0 ? s->mask : nullptr, s->cz, s->ci, s->argv, s->argi,
                   rv.b.choice + a, st, tree, a, ps.choose, dependent);  // the mask is the round's first row's
@@ -124,7 +132,6 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
   // When last_only is set (prefill head), nodes.cpp copies rv.b.h into s->head_h for prompt-end replay, so keep the
   // non-fused head_norm -> rv.b.h path there; decode rounds (last_only=false) take the fused Q8 head path.
   head_logits(h, rv, r0, n, residual16(ps), s->m->opt.fusion && !last_only, screened ? &screen : nullptr);
-  if (h.softcap > 0.f || h.logit_scale != 1.f) softcap_rows(rv.logits, V, V, n, h.softcap, st, h.logit_scale);
   // Penalties first (a request that has one): in a round, row r was given the
   // drafts before it, which count as the reply for it.
   // A tree's row: its ancestors' drafts, its depth's position.
@@ -155,17 +162,9 @@ void head_score(const Pass& ps, const HeadBlock& h) {
   const int chunk_cap = FLYX_MAX_ROWS;
   for (int r0 = 0; r0 < ps.rows; r0 += chunk_cap) {
     const int k = std::min(chunk_cap, ps.rows - r0);
-    bool any_active = false;
-    for (int i = 0; i < k; ++i) {
-      if (ps.score->targets_host[r0 + i] >= 0) {
-        any_active = true;
-        break;
-      }
-    }
-    if (!any_active) continue;
+    const int32_t* const targets = ps.score->targets_host + r0;
+    if (std::none_of(targets, targets + k, [](int32_t t) { return t >= 0; })) continue;
     head_logits(h, score_rv, r0, k, x16, false);
-    if (h.softcap > 0.f || h.logit_scale != 1.f)
-      softcap_rows(score_rv.logits, V, V, k, h.softcap, st, h.logit_scale);
     logprobs_rows(score_rv.logits, V, V, k, ps.score->targets_dev + r0, ps.score->top_logprobs,
                   ps.score->out_dev + r0, st, nullptr);
   }

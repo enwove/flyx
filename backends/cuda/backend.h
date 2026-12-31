@@ -1621,6 +1621,13 @@ struct flyx_plan {
 
 namespace flyx::cuda {
 
+// The head a pass makes its last row's logits with (a head run with arg0); null: the plan has none.
+inline const HeadBlock* last_row_head(const flyx_plan* p) {
+  for (size_t i = 0; i < p->nodes.size(); ++i)
+    if (const auto* h = std::get_if<HeadBlock>(p->run_block(i)); h && p->nodes[i].arg0) return h;
+  return nullptr;
+}
+
 // The first node a round runs after its drafting (its drafter's, or the drafts it is given).
 inline size_t target_start(const flyx_plan* p) {
   size_t i = 0;

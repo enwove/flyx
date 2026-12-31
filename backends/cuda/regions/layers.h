@@ -202,12 +202,13 @@ void gdn_in_project(const RowView& v, const GdnBlock& g, int R, bool fused);
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused);
 LastLin gdn_last(const RowView& v, const GdnBlock& g);  // its out projection, on the gated norm's rows in act
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
-// screen (HeadBlock::screen, no adapter): the logits the request can choose alone (head_screen_logits).
-void head_gemm(const HeadBlock& h, const RowView& v, int n, const float* in = nullptr,
-               const HeadScreen* screen = nullptr);
+// The logits of rows [r0, r0 + n) of x, capped and scaled as the head has them, into v.logits.  screen
+// (HeadBlock::screen, no adapter): the logits the request can choose alone (head_screen_logits).
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool x16 = false, bool fused = false,
                  const HeadScreen* screen = nullptr);
 void head_score(const Pass& ps, const HeadBlock& h);
+// The logits of the vector the last prompt pass left its head (flyx_seq::head_h), in the session's own first row.
+RowView kept_head_logits(flyx_seq* s, const HeadBlock& h);
 // The sequences whose blocks a block drafter's layers run over together, one or several: sequence i's block is the B
 // rows from i * B of df's buffers.
 struct DraftGroup {

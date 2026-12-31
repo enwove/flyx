@@ -152,15 +152,6 @@ void attn_rows(const BatchPass& bp, const Pass& all, const AttnBlock& a, bool fu
   attn_out_project(all, a, R, split, fused);
 }
 
-// The head's logits of every row.
-void head_logits_rows(const BatchPass& bp, const HeadBlock& h) {
-  const RowView& v = bp.v;
-  flyx_bmodel* m = bp.seq[0].s->m;
-  head_logits(h, v, 0, bp.rows, false, m->opt.fusion);
-  if (h.softcap > 0.f || h.logit_scale != 1.f)
-    softcap_rows(v.logits, h.vocab, h.vocab, bp.rows, h.softcap, v.L.st, h.logit_scale);
-}
-
 // Each sequence's penalties and choice among its rows of those logits, which each sequence launches itself: side by
 // side where the model keeps a stream a sequence (abreast).
 void choose_tokens(const BatchPass& bp, const HeadBlock& h) {
@@ -525,7 +516,7 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
     if (const auto* h = std::get_if<HeadBlock>(p0->run_block(k)); h && !n.arg0) {
       if (rows) {
         shared.before(k);
-        head_logits_rows(bp, *h);
+        head_logits(*h, bp.v, 0, bp.rows, false, bp.seq[0].s->m->opt.fusion);
       }
       if (after) choose_tokens(bp, *h);
       continue;
