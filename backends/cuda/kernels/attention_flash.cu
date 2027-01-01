@@ -10,7 +10,7 @@
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
-#include "backends/cuda/kernels/flash_state.cuh"
+#include "backends/cuda/kernels/flash_warp.cuh"
 #include "backends/cuda/kernels/launchers/attention.cuh"
 #include "backends/cuda/kernels/launchers/kv.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
@@ -129,6 +129,7 @@ __global__ void __launch_bounds__(128 * kFlashPack, HD <= 64 ? 2 : 1)
   const int h = kvh * group + hslot;      // the warp's query head (heads 1: blockIdx.x)
   const int base = P->position + pos_add;
   const int wrow0 = r0 + (warp & 3) * 16;  // this warp's first query row
+  const FlashLane at{wrow0, h, lane >> 2, lane & 3};
   const int last_row = min(rows, r0 + 64) - 1;
   const int kend = base + last_row + 1;  // keys this block needs: [0, kend)
   const int kwin = min(kend, win.k_hi);  // of them, the window's: [win.k_lo, kwin)
@@ -265,19 +266,13 @@ __global__ void __launch_bounds__(128 * kFlashPack, HD <= 64 ? 2 : 1)
         qa[kq][x] = pack_f16(v.x, v.y);
       }
   } else {
-    for (int i = tid; i < heads * 64 * HD / 2; i += threads) {
-      const int sr = i / (HD / 2), c = 2 * (i % (HD / 2)), r = sr & 63, hq = slot0 + (sr >> 6);
-      float2 v = make_float2(0.f, 0.f);
-      if (r0 + r < rows && hq < group)
-        v = *reinterpret_cast<const float2*>(q + (size_t(r0 + r) * nh + kvh * group + hq) * HD + c);
-      *reinterpret_cast<__half2*>(&Qs[sr][c]) = __floats2half2_rn(v.x, v.y);
-    }
+    flash_stage_queries<HD>(Qs, 64, q, nh, kvh * group + slot0, r0, rows, tid, threads, heads, (kvh + 1) * group);
   }
   float o[NT][4];
 #pragma unroll
   for (int n = 0; n < NT; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
-  if (!win.first && live) flash_state<NT>(false, win.state, nh, h, wrow0, rows, g, t, o, m, l);
+  if (!win.first && live) flash_state(false, win.state, nh, HD, rows, at, o, m, l);
   for (int k0 = kfirst; k0 < kwin; k0 += KT) {
     land(Ks, false, k0);
     __syncthreads();  // the key tile in for every warp (and q, the first time); every warp done with the value tile
@@ -302,140 +297,27 @@ __global__ void __launch_bounds__(128 * kFlashPack, HD <= 64 ? 2 : 1)
         } else {
           ldmatrix_x4(a, &Qs[warp * 16 + (lane & 15)][16 * kq + (lane >> 4) * 8]);
         }
-#pragma unroll
-        for (int j = 0; j < ST; j += 2) {  // keys j * 8 .. + 15: two B fragments
-          uint32_t b[4];
-          ldmatrix_x4(b, &Ks[j * 8 + (lane & 7) + ((lane >> 4) & 1) * 8][16 * kq + ((lane >> 3) & 1) * 8]);
-          mma_f16(s[j], a, b);
-          mma_f16(s[j + 1], a, b + 2);
-        }
+        flash_add_scores(s, a, Ks, 16 * kq, lane);
       }
-      if (full) {
+      flash_softmax(s, o, m, l, at, base, rows, k0, EXT ? win.sliding : 0, full, sl2);
 #pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 4; ++e) s[j][e] = __fmul_rn(s[j][e], sl2);
-      } else {  // rows g and g + 8 of the warp's 16
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-          const int row = wrow0 + g + 8 * half, qpos = base + row;
-#pragma unroll
-          for (int j = 0; j < ST; ++j)
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-              const int key = k0 + j * 8 + 2 * t + e;
-              float& v = s[j][2 * half + e];
-              v = (row < rows && key <= qpos && (!EXT || !win.sliding || key > qpos - win.sliding)) ? __fmul_rn(v, sl2)
-                                                                                                     : -INFINITY;
-            }
-        }
-      }
-      float mx[2];  // each half's largest score: a tree of its lane's, then over its quad
-#pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        float a[ST];
-#pragma unroll
-        for (int j = 0; j < ST; ++j) a[j] = fmaxf(s[j][2 * half], s[j][2 * half + 1]);
-#pragma unroll
-        for (int w = ST / 2; w >= 1; w /= 2)
-#pragma unroll
-          for (int j = 0; j < w; ++j) a[j] = fmaxf(a[j], a[j + w]);
-        mx[half] = a[0];
-      }
-#pragma unroll
-      for (int x = 1; x <= 2; x *= 2)
-#pragma unroll
-        for (int half = 0; half < 2; ++half) mx[half] = fmaxf(mx[half], __shfl_xor_sync(0xffffffffu, mx[half], x));
-      float mnew[2], alpha[2];
-#pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        mnew[half] = fmaxf(m[half], mx[half]);
-        alpha[half] = m[half] == mnew[half] ? 1.f : ex2_ftz(__fsub_rn(m[half], mnew[half]));  // (no -inf - -inf)
-        m[half] = mnew[half];
-        l[half] = __fmul_rn(l[half], alpha[half]);
-      }
-      if (!__all_sync(0xffffffffu, alpha[0] == 1.f && alpha[1] == 1.f)) {  // times 1: the same bits
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
-          o[n][0] = __fmul_rn(o[n][0], alpha[0]);
-          o[n][1] = __fmul_rn(o[n][1], alpha[0]);
-          o[n][2] = __fmul_rn(o[n][2], alpha[1]);
-          o[n][3] = __fmul_rn(o[n][3], alpha[1]);
-        }
-      }
-      // the probabilities, each half's sum over its keys in their order
-      if (full) {  // mnew finite
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e)
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-              float& v = s[j][2 * half + e];
-              v = ex2_ftz(__fsub_rn(v, mnew[half]));
-              l[half] = __fadd_rn(l[half], v);
-            }
-      } else {
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e)
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-              float& v = s[j][2 * half + e];
-              v = mnew[half] == -INFINITY ? 0.f : ex2_ftz(__fsub_rn(v, mnew[half]));
-              l[half] = __fadd_rn(l[half], v);
-            }
-      }
-#pragma unroll
-      for (int kk = 0; kk < PK; ++kk) {
-        const int j = 2 * kk;
-        pa[kk][0] = pack_f16(s[j][0], s[j][1]);
-        pa[kk][1] = pack_f16(s[j][2], s[j][3]);
-        pa[kk][2] = pack_f16(s[j + 1][0], s[j + 1][1]);
-        pa[kk][3] = pack_f16(s[j + 1][2], s[j + 1][3]);
-      }
+      for (int kk = 0; kk < PK; ++kk) flash_prob_fragment(pa[kk], s, 2 * kk);
     }
     land(Vs, true, k0);
     __syncthreads();  // the value tile in for every warp; every warp done with the key tile
     if (k0 + KT < kwin) issue(Ks, false, k0 + KT);
     if (!skip) {
 #pragma unroll
-      for (int kk = 0; kk < PK; ++kk)
-#pragma unroll
-        for (int n = 0; n < NT; n += 2) {  // value dims n * 8 .. + 15: two B fragments
-          uint32_t b[4];
-          ldmatrix_x4_t(b, &Vs[16 * kk + (lane & 15)][(n + (lane >> 4)) * 8]);
-          mma_f16(o[n], pa[kk], b);
-          mma_f16(o[n + 1], pa[kk], b + 2);
-        }
+      for (int kk = 0; kk < PK; ++kk) flash_add_values(o, pa[kk], Vs, 16 * kk, lane);
     }
   }
   if (!live) return;  // (the warp's whole: no barrier follows)
   if (!win.last) {  // the next window goes on from here
-    flash_state<NT>(true, win.state, nh, h, wrow0, rows, g, t, o, m, l);
+    flash_state(true, win.state, nh, HD, rows, at, o, m, l);
     return;
   }
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    float sum = l[half];
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    const int row = wrow0 + g + 8 * half;
-    if (row >= rows) continue;
-    // a sink joins the denominator, in the scores' log2 units (exp2 of its excess over the row's maximum, one rounding)
-    if (EXT && win.sinks) sum += exp2f(fminf(__fmaf_rn(win.sinks[h], 1.4426950408889634f, -m[half]), 126.f));
-    const float inv = sum > 0.f ? 1.f / sum : 0.f;
-#pragma unroll
-    for (int n = 0; n < NT; ++n)
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        const int d = n * 8 + 2 * t + e;
-        float v = o[n][2 * half + e] * inv;
-        if (gate) v *= 1.f / (1.f + __expf(-gate[size_t(row) * ld_gate + h * HD + d]));
-        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
-      }
-  }
+  flash_out(FlashOut{out, ld_out, rows, nh * HD, h * HD, gate, ld_gate}, at, o, l, m,
+            EXT && win.sinks ? win.sinks + h : nullptr);
 }
 
 // Prefill attention for head dim 64 on binary16 caches (gpt-oss's 64 heads of 64 over 8 KV heads), k_flash_prefill's
@@ -516,18 +398,14 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
       }
     }
   } else {
-    for (int i = tid; i < kFlashPipeRows * HD / 2; i += 2 * kFlashPipeRows) {
-      const int r = i / (HD / 2), c = 2 * (i % (HD / 2));
-      float2 v = make_float2(0.f, 0.f);
-      if (r0 + r < rows) v = *reinterpret_cast<const float2*>(q + (size_t(r0 + r) * nh + h) * HD + c);
-      *reinterpret_cast<__half2*>(&Qs[r][c]) = __floats2half2_rn(v.x, v.y);
-    }
+    flash_stage_queries<HD>(Qs, kFlashPipeRows, q, nh, h, r0, rows, tid, 2 * kFlashPipeRows);
   }
   __syncthreads();
   uint32_t qa[KQ][4];
 #pragma unroll
   for (int kq = 0; kq < KQ; ++kq) ldmatrix_x4(qa[kq], &Qs[warp * 16 + (lane & 15)][16 * kq + (lane >> 4) * 8]);
   const int wrow0 = r0 + warp * 16;  // this warp's first query row
+  const FlashLane at{wrow0, h, lane >> 2, lane & 3};
   const int last_row = min(rows, r0 + kFlashPipeRows) - 1;
   const int kend = base + last_row + 1;
   const int kwin = min(kend, win.k_hi);
@@ -536,7 +414,7 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
 #pragma unroll
   for (int n = 0; n < NT; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
-  if (!win.first) flash_state<NT>(false, win.state, nh, h, wrow0, rows, g, t, o, m, l);
+  if (!win.first) flash_state(false, win.state, nh, HD, rows, at, o, m, l);
   const kv16* Kc = static_cast<const kv16*>(kv.k);
   const kv16* Vc = static_cast<const kv16*>(kv.v);
   // A thread's share of a tile's loads: rows lr and lr + 32, dims lc .. lc + 7 of its keys and of its values.
@@ -587,108 +465,18 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
 #pragma unroll
     for (int j = 0; j < ST; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
 #pragma unroll
-    for (int kq = 0; kq < KQ; ++kq)
-#pragma unroll
-      for (int j = 0; j < ST; j += 2) {  // keys j * 8 .. + 15: two B fragments
-        uint32_t b[4];
-        ldmatrix_x4(b, &Ks[j * 8 + (lane & 7) + ((lane >> 4) & 1) * 8][16 * kq + ((lane >> 3) & 1) * 8]);
-        mma_f16(s[j], qa[kq], b);
-        mma_f16(s[j + 1], qa[kq], b + 2);
-      }
+    for (int kq = 0; kq < KQ; ++kq) flash_add_scores(s, qa[kq], Ks, 16 * kq, lane);
     if (more) {  // the next tile's loads, behind this one's Q K^T (a whole tile's next lies in the keys too: windows
                  // bounded on tiles)
       if (kWhole && k0 + 2 * KT <= kwin) load_whole(buf ^ 1, k0 + KT);
       else load(buf ^ 1, k0 + KT);
     }
-    if (full) {
-#pragma unroll
-      for (int j = 0; j < ST; ++j)
-#pragma unroll
-        for (int e = 0; e < 4; ++e) s[j][e] = __fmul_rn(s[j][e], sl2);
-    } else {  // rows g and g + 8 of the warp's 16
-#pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        const int row = wrow0 + g + 8 * half, qpos = base + row;
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            const int key = k0 + j * 8 + 2 * t + e;
-            float& v = s[j][2 * half + e];
-            v = (row < rows && key <= qpos && (!win.sliding || key > qpos - win.sliding)) ? __fmul_rn(v, sl2)
-                                                                                           : -INFINITY;
-          }
-      }
-    }
-    float mx[2];  // each half's largest score: a tree of its lane's 16, then over its quad
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-      float a[ST];
-#pragma unroll
-      for (int j = 0; j < ST; ++j) a[j] = fmaxf(s[j][2 * half], s[j][2 * half + 1]);
-#pragma unroll
-      for (int w = ST / 2; w >= 1; w /= 2)
-#pragma unroll
-        for (int j = 0; j < w; ++j) a[j] = fmaxf(a[j], a[j + w]);
-      mx[half] = a[0];
-    }
-#pragma unroll
-    for (int x = 1; x <= 2; x *= 2)
-#pragma unroll
-      for (int half = 0; half < 2; ++half) mx[half] = fmaxf(mx[half], __shfl_xor_sync(0xffffffffu, mx[half], x));
-    float mnew[2], alpha[2];
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-      mnew[half] = fmaxf(m[half], mx[half]);
-      alpha[half] = mnew[half] == -INFINITY ? 1.f : ex2_ftz(m[half] - mnew[half]);
-      m[half] = mnew[half];
-      l[half] = __fmul_rn(l[half], alpha[half]);
-    }
-    if (!__all_sync(0xffffffffu, alpha[0] == 1.f && alpha[1] == 1.f)) {  // times 1: the same bits
-#pragma unroll
-      for (int n = 0; n < NT; ++n) {
-        o[n][0] = __fmul_rn(o[n][0], alpha[0]);
-        o[n][1] = __fmul_rn(o[n][1], alpha[0]);
-        o[n][2] = __fmul_rn(o[n][2], alpha[1]);
-        o[n][3] = __fmul_rn(o[n][3], alpha[1]);
-      }
-    }
-    // the probabilities, the halves in turn, each half's sum over its keys in their order
-    if (full) {  // mnew finite
-#pragma unroll
-      for (int j = 0; j < ST; ++j)
-#pragma unroll
-        for (int e = 0; e < 2; ++e)
-#pragma unroll
-          for (int half = 0; half < 2; ++half) {
-            float& v = s[j][2 * half + e];
-            v = ex2_ftz(__fsub_rn(v, mnew[half]));
-            l[half] = __fadd_rn(l[half], v);
-          }
-    } else {
-#pragma unroll
-      for (int j = 0; j < ST; ++j)
-#pragma unroll
-        for (int e = 0; e < 2; ++e)
-#pragma unroll
-          for (int half = 0; half < 2; ++half) {
-            float& v = s[j][2 * half + e];
-            v = mnew[half] == -INFINITY ? 0.f : ex2_ftz(__fsub_rn(v, mnew[half]));
-            l[half] = __fadd_rn(l[half], v);
-          }
-    }
+    flash_softmax(s, o, m, l, at, base, rows, k0, win.sliding, full, sl2);
 #pragma unroll
     for (int kk = 0; kk < KT; kk += 16) {
-      const int j = kk / 8;
-      const uint32_t a[4] = {pack_f16(s[j][0], s[j][1]), pack_f16(s[j][2], s[j][3]),
-                             pack_f16(s[j + 1][0], s[j + 1][1]), pack_f16(s[j + 1][2], s[j + 1][3])};
-#pragma unroll
-      for (int n = 0; n < NT; n += 2) {  // dims n * 8 .. + 15: two B fragments
-        uint32_t b[4];
-        ldmatrix_x4_t(b, &Vs[kk + (lane & 15)][(n + (lane >> 4)) * 8]);
-        mma_f16(o[n], a, b);
-        mma_f16(o[n + 1], a, b + 2);
-      }
+      uint32_t pa[4];
+      flash_prob_fragment(pa, s, kk / 8);
+      flash_add_values(o, pa, Vs, kk, lane);
     }
   };
   __syncthreads();  // q read: the buffers are the tiles' from here
@@ -709,63 +497,12 @@ __global__ void __launch_bounds__(2 * kFlashPipeRows, 2)
     tile(k0, buf, std::false_type{});
   }
   if (!win.last) {  // the next window goes on from here
-    flash_state<NT>(true, win.state, nh, h, wrow0, rows, g, t, o, m, l);
+    flash_state(true, win.state, nh, HD, rows, at, o, m, l);
     return;
   }
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    float sum = l[half];
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    const int row = wrow0 + g + 8 * half;
-    const bool live = row < rows;
-    if (!out.q8 && !live) continue;
-    if (live && win.sinks) sum += exp2f(fminf(__fmaf_rn(win.sinks[h], 1.4426950408889634f, -m[half]), 126.f));
-    const float inv = sum > 0.f ? 1.f / sum : 0.f;
-    float v[NT][2];
-#pragma unroll
-    for (int n = 0; n < NT; ++n)
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        v[n][e] = o[n][2 * half + e] * inv;
-        if (gate && live) v[n][e] *= 1.f / (1.f + __expf(-gate[size_t(row) * ld_gate + h * HD + n * 8 + 2 * t + e]));
-      }
-    if (!out.q8) {  // the lane's columns n * 8 + 2 t and the next
-      const size_t at_y = size_t(row) * ld_out + h * HD + 2 * t, at = size_t(row) * nh * HD + h * HD + 2 * t;
-      if (out.hi && !out.mid && !out.f32) {  // bf16 rows (split_out's): the two columns in one store
-#pragma unroll
-        for (int n = 0; n < NT; ++n)
-          *reinterpret_cast<__nv_bfloat162*>(out.hi + at + n * 8) = __floats2bfloat162_rn(v[n][0], v[n][1]);
-      } else {
-#pragma unroll
-        for (int n = 0; n < NT; ++n)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) put(out, at_y + n * 8 + e, at + n * 8 + e, v[n][e]);
-      }
-      continue;
-    }
-    // The out projection's 8-bit rows, as k_stage_q8 rounds these values: a group of 32 dims is the row's quad's
-    // 8 values a lane, its largest magnitude theirs over the quad (every lane of the warp here).
-#pragma unroll
-    for (int grp = 0; grp < 2; ++grp) {
-      float mx = fabsf(v[4 * grp][0]);
-#pragma unroll
-      for (int n = 4 * grp; n < 4 * grp + 4; ++n) mx = fmaxf(mx, fmaxf(fabsf(v[n][0]), fabsf(v[n][1])));
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-      const float dg = mx / 127.f;
-      if (!live) continue;
-      int8_t* qr = out.q8 + size_t(row) * out.q8_k + h * HD;
-#pragma unroll
-      for (int n = 4 * grp; n < 4 * grp + 4; ++n) {
-        const uint32_t lo = uint8_t(int8_t(q8_of(v[n][0], dg))), hi = uint8_t(int8_t(q8_of(v[n][1], dg)));
-        *reinterpret_cast<uint16_t*>(qr + n * 8 + 2 * t) = uint16_t(lo | hi << 8);
-      }
-      if (t == 0) out.q8_d[size_t(row) * (out.q8_k / 32) + 2 * h + grp] = dg;
-    }
-  }
+  flash_out<true>(FlashOut{out, ld_out, rows, nh * HD, h * HD, gate, ld_gate}, at, o, l, m,
+                  win.sinks ? win.sinks + h : nullptr);
 }
-
 
 // Head dim 512 (Gemma 4's global layers), binary16 caches.  A row's 512 output floats do not fit
 // one warp's registers beside its queries, so each 16 rows take two warps, one half of the head's dims each: a warp
@@ -803,14 +540,10 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill512(const float* __rest
   const int hf = warp & 1, g = lane >> 2, t = lane & 3;
   const int kvh = h / (nh / nkv);
   const int base = P->position + pos_add;
-  for (int i = tid; i < 64 * HD / 2; i += 256) {
-    const int r = i / (HD / 2), c = 2 * (i % (HD / 2));
-    float2 v = make_float2(0.f, 0.f);
-    if (r0 + r < rows) v = *reinterpret_cast<const float2*>(q + (size_t(r0 + r) * nh + h) * HD + c);
-    *reinterpret_cast<__half2*>(&Qs[r][c]) = __floats2half2_rn(v.x, v.y);
-  }
+  flash_stage_queries<HD>(Qs, 64, q, nh, h, r0, rows, tid, 256);
   __syncthreads();
   const int wrow0 = r0 + (warp >> 1) * 16;  // this warp's first query row
+  const FlashLane at{wrow0, h, lane >> 2, lane & 3};
   uint32_t qa[QS][4];
 #pragma unroll
   for (int ks = 0; ks < QS; ++ks) ldmatrix_x4(qa[ks], &Qs[wrow0 - r0 + (lane & 15)][hf * HALF + ks * 16 + (lane >> 4) * 8]);
@@ -825,7 +558,7 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill512(const float* __rest
 #pragma unroll
   for (int n = 0; n < NT; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
-  if (!win.first) flash_state<NT>(false, win.state, nh, h, wrow0, rows, g, t, o, m, l, hf * NT, HD);
+  if (!win.first) flash_state(false, win.state, nh, HD, rows, at, o, m, l, hf * HALF);
   const kv16* Kc = static_cast<const kv16*>(kv.k);
   const kv16* Vc = static_cast<const kv16*>(kv.v);
   auto load = [&](int k0, int kb, int vb) {
@@ -873,8 +606,8 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill512(const float* __rest
         o[n][2] *= alpha[1];
         o[n][3] *= alpha[1];
       }
-    const uint32_t a[4] = {pack_f16(s[0][0], s[0][1]), pack_f16(s[0][2], s[0][3]), pack_f16(s[1][0], s[1][1]),
-                           pack_f16(s[1][2], s[1][3])};
+    uint32_t a[4];
+    flash_prob_fragment(a, s, 0);
     const uint32_t vrow =
         static_cast<uint32_t>(__cvta_generic_to_shared(&Vs[vb][lane & 15][hf * HALF + (lane >> 4) * 8]));
 #pragma unroll
@@ -955,29 +688,11 @@ __global__ void __launch_bounds__(256, 1) k_flash_prefill512(const float* __rest
   if (owed) finish(vlast);  // the last tile: no turn after it
   if (!win.last) {  // the next window goes on from here (the pair's maximum and sums: half 0's warp writes them)
     __syncthreads();  // every warp has read them (a window with no tile for the block)
-    flash_state<NT>(true, win.state, nh, h, wrow0, rows, g, t, o, m, l, hf * NT, HD, hf == 0);
+    flash_state(true, win.state, nh, HD, rows, at, o, m, l, hf * HALF, hf == 0);
     return;
   }
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    float sum = l[half];
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    const int row = wrow0 + g + 8 * half;
-    if (row >= rows) continue;
-    if (win.sinks)  // as k_flash_prefill
-      sum += exp2f(fminf(__fmaf_rn(win.sinks[h], 1.4426950408889634f, -m[half]), 126.f));
-    const float inv = sum > 0.f ? 1.f / sum : 0.f;
-#pragma unroll
-    for (int n = 0; n < NT; ++n)
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        const int d = hf * HALF + n * 8 + 2 * t + e;
-        float v = o[n][2 * half + e] * inv;
-        if (gate) v *= 1.f / (1.f + __expf(-gate[size_t(row) * ld_gate + h * HD + d]));
-        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
-      }
-  }
+  flash_out(FlashOut{out, ld_out, rows, nh * HD, h * HD + hf * HALF, gate, ld_gate}, at, o, l, m,
+            win.sinks ? win.sinks + h : nullptr);
 }
 
 // The same attention with the query heads of a KV head together (GQA), on
@@ -1024,6 +739,7 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int g = lane >> 2, t = lane & 3;
   const int h = kvh * (nh / nkv) + int(blockIdx.z) * HB + warp;  // this warp's query head
+  const FlashLane at{wrow0, h, lane >> 2, lane & 3};
   const int base = P->position + pos_add;
   const int kend = base + min(rows, wrow0 + QR);  // keys the block needs: [0, kend)
   const int kwin = min(kend, win.k_hi);           // this window's keys: [win.k_lo, kwin)
@@ -1061,7 +777,7 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
 #pragma unroll
   for (int n = 0; n < NT; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
   float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
-  if (!win.first) flash_state<NT>(false, win.state, nh, h, wrow0, rows, g, t, o, m, l);
+  if (!win.first) flash_state(false, win.state, nh, HD, rows, at, o, m, l);
   for (int it = it0; it < ntiles; ++it) {
     const int buf = (it - it0) & 1, k0 = it * KT;
     if (it + 1 < ntiles) {
@@ -1076,14 +792,7 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
 #pragma unroll
       for (int j = 0; j < ST; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
 #pragma unroll
-      for (int kq = 0; kq < KQ; ++kq)
-#pragma unroll
-        for (int j = 0; j < ST; j += 2) {  // key groups j and j + 1 in one load
-          uint32_t b[4];
-          ldmatrix_x4(b, &Ks[buf][(j + (lane >> 4)) * 8 + (lane & 7)][16 * kq + ((lane >> 3) & 1) * 8]);
-          mma_f16(s[j], qa[kq], b);
-          mma_f16(s[j + 1], qa[kq], b + 2);
-        }
+      for (int kq = 0; kq < KQ; ++kq) flash_add_scores(s, qa[kq], Ks[buf], 16 * kq, lane);
       const bool hist_tile = wrow0 + QR <= rows && k0 + KT <= min(base + wrow0, kwin) &&
                              (!EXT || !win.sliding || k0 > base + wrow0 + QR - 1 - win.sliding);
 #pragma unroll
@@ -1138,42 +847,18 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
       }
 #pragma unroll
       for (int kk = 0; kk < KT; kk += 16) {
-        const int j = kk / 8;
-        const uint32_t a[4] = {pack_f16(s[j][0], s[j][1]), pack_f16(s[j][2], s[j][3]),
-                               pack_f16(s[j + 1][0], s[j + 1][1]), pack_f16(s[j + 1][2], s[j + 1][3])};
-#pragma unroll
-        for (int n = 0; n < NT; n += 2) {  // value columns n and n + 1 in one load
-          uint32_t b[4];
-          ldmatrix_x4_t(b, &Vs[buf][kk + (lane & 15)][(n + (lane >> 4)) * 8]);
-          mma_f16(o[n], a, b);
-          mma_f16(o[n + 1], a, b + 2);
-        }
+        uint32_t pa[4];
+        flash_prob_fragment(pa, s, kk / 8);
+        flash_add_values(o, pa, Vs[buf], kk, lane);
       }
     }
     __syncthreads();  // buf is reloaded two iterations on
   }
   if (!win.last) {  // the next window goes on from here
-    flash_state<NT>(true, win.state, nh, h, wrow0, rows, g, t, o, m, l);
+    flash_state(true, win.state, nh, HD, rows, at, o, m, l);
     return;
   }
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    float sum = l[half];
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    const int row = wrow0 + g + 8 * half;
-    if (row >= rows) continue;
-    const float inv = sum > 0.f ? 1.f / sum : 0.f;
-#pragma unroll
-    for (int n = 0; n < NT; ++n)
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        const int d = n * 8 + 2 * t + e;
-        float v = o[n][2 * half + e] * inv;
-        if (gate) v *= 1.f / (1.f + __expf(-gate[size_t(row) * ld_gate + h * HD + d]));
-        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
-      }
-  }
+  flash_out(FlashOut{out, ld_out, rows, nh * HD, h * HD, gate, ld_gate}, at, o, l, m);
 }
 }  // namespace
 

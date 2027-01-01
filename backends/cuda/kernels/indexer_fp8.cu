@@ -125,22 +125,9 @@ struct Queries {
       const int row = row0 + (g + 8 * half) / H, h = g % H;
       const bool ok = row < rows;
       const float* at = proj + (size_t(first + (ok ? row : 0)) * (H + 1) + h) * kDims + 4 * t;
-      float4 v[kDims / 16];
-      float n2 = 0.f;
-#pragma unroll
-      for (int c = 0; c < kDims / 16; ++c) {
-        v[c] = ok ? *reinterpret_cast<const float4*>(at + 16 * c) : make_float4(0.f, 0.f, 0.f, 0.f);
-        n2 = __fmaf_rn(v[c].z, v[c].z, __fmaf_rn(v[c].w, v[c].w, n2));
-        n2 = __fmaf_rn(v[c].x, v[c].x, __fmaf_rn(v[c].y, v[c].y, n2));
-      }
-      n2 += __shfl_xor_sync(0xffffffffu, n2, 1);
-      n2 += __shfl_xor_sync(0xffffffffu, n2, 2);
       float fit, unused;
-      e4m3_query_fit(n2, 1.f, &fit, &unused);
+      e4m3_query_fragments<kDims / 16>(ok ? at : nullptr, half, 1.f, [&](int s) { return a[s]; }, &fit, &unused);
       const float undo = __uint_as_float((254u << 23) - __float_as_uint(fit));  // 1 / fit, a power of two
-#pragma unroll
-      for (int c = 0; c < kDims / 16; ++c)
-        a[c >> 1][2 * (c & 1) + half] = pack_e4m3x4(v[c].x * fit, v[c].y * fit, v[c].z * fit, v[c].w * fit);
       const float w = ok ? __fmul_rn(__fmul_rn(ix.w[size_t(first + row) * ix.ldw + h], ix.w_scale), undo) : 0.f;
       uint32_t most = __float_as_uint(fabsf(w));
 #pragma unroll
@@ -163,15 +150,7 @@ __device__ __forceinline__ void tile_scores(const unsigned char* tile, const Que
 #pragma unroll
   for (int j = 0; j < 8; ++j) x[j][0] = x[j][1] = 0u;
 #pragma unroll
-  for (int s = 0; s < kDims / 32; ++s)
-#pragma unroll
-    for (int j = 0; j < 8; j += 2) {  // key groups j and j + 1 in one load: dims 32 s .., 32 s + 16 .. of each
-      const int r = 8 * (j + (m >> 1)) + (lane & 7), chunk = 2 * s + (m & 1);
-      uint32_t b[4];
-      ldmatrix_x4(b, tile + r * kDims + 16 * (chunk ^ (r & 7)));
-      mma_e4m3_sum16(x[j], q.a[s], b);
-      mma_e4m3_sum16(x[j + 1], q.a[s], b + 2);
-    }
+  for (int s = 0; s < kDims / 32; ++s) e4m3_add_key_products<kDims>(x, q.a[s], tile, s, lane);
   const __half2 zero = as_half2(0u);
 #pragma unroll
   for (int half = 0; half < 2; ++half) {
