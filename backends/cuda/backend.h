@@ -49,6 +49,7 @@
 #include <utility>
 #include <vector>
 
+#include "backends/common/capture_rules.h"
 #include "backends/cuda/runtime/prefill_workspace_layout.h"
 #include "backends/cuda/blocks.h"
 #include "backends/cuda/drafter_family.h"
@@ -1268,6 +1269,7 @@ struct flyx_bmodel : ModelAllocations {
   // The model as blocks (blocks.h), built by bind() at open: blocks[i] is the
   // description's block i, so program nodes name them by the same index.
   std::vector<flyx::cuda::Block> blocks;
+  flyx::backends::CaptureRules capture;  // what a prompt pass may copy of them
   // The same visit order is used for binding and live observations after the load skeleton is released.
   std::vector<flyx::cuda::WeightLayer> weight_layers;
   flyx::cuda::StateTable states;

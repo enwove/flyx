@@ -393,6 +393,9 @@ add_test(NAME packed_rows COMMAND packed_rows_test)
 # writer before routed_from_side.
 flyx_add_unit_test(abi_checks_test backends/common/abi_checks_test.cpp)
 add_test(NAME abi_checks COMMAND abi_checks_test)
+# What a prompt pass may copy of its activations, which both backends read from backends/common.
+flyx_add_unit_test(capture_rules_test backends/common/capture_rules_test.cpp)
+add_test(NAME capture_rules COMMAND capture_rules_test)
 # The residual's precision in prefill passes and the form of a mixed stack, which both backends read from backends/common.
 flyx_add_unit_test(residual_rule_test backends/common/residual_rule_test.cpp)
 add_test(NAME residual_rule COMMAND residual_rule_test)

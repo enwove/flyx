@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "backends/common/capture_rules.h"
 #include "backends/common/snapshot_format.h"
 #include "backends/common/packed_rows.h"
 #include "backends/common/abi_checks.h"
@@ -59,6 +60,7 @@ struct RefModel {
   int hidden = 0, vocab = 0;
   std::vector<flyx_block> blocks;
   std::vector<flyx_state> states;
+  flyx::backends::CaptureRules capture;
   // Per weight; every floating-point one (bf16, f16, f32, NVFP4, GGML blocks) decoded to float64 at open, so the
   // ops read doubles instead of decoding each element again in every call.
   std::vector<const flyx_tensor_view*> W;
@@ -2706,6 +2708,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   m->hidden = desc->hidden;
   m->vocab = desc->vocab;
   m->blocks.assign(desc->blocks, desc->blocks + desc->n_blocks);
+  m->capture = flyx::backends::CaptureRules(*desc);
   m->states.assign(desc->states, desc->states + desc->n_states);
   try {
     // The rules of HC READ and WRITE and of the gated delta product, before anything else reads the description
@@ -3366,51 +3369,6 @@ int seq_new(flyx_bmodel* bm, int32_t max_ctx, flyx_seq** out) {
 
 void seq_free(flyx_seq* s) { delete as_s(s); }
 
-bool validate_capture(const RefModel* m, const flyx_activation_capture* cap, std::string* err) {
-  if (!cap) return true;
-  if (cap->n_hooks < 0 || (cap->n_hooks > 0 && !cap->hooks))
-    return *err = "prefill_ex: invalid activation capture hooks", false;
-  if (cap->n_positions < 0 || (cap->n_positions > 0 && !cap->positions))
-    return *err = "prefill_ex: invalid activation capture positions", false;
-  for (int32_t i = 0; i < cap->n_positions; ++i) {
-    if (cap->positions[i] < 0 || (i > 0 && cap->positions[i] <= cap->positions[i - 1]))
-      return *err = "prefill_ex: capture positions must be non-negative and strictly ascending", false;
-  }
-  for (int32_t i = 0; i < cap->n_hooks; ++i) {
-    const flyx_activation_hook& h = cap->hooks[i];
-    if (h.block < 0 || h.block >= int(m->blocks.size()))
-      return *err = "prefill_ex: capture hook block out of range", false;
-    if ((h.want_in != 0 && h.want_in != 1) || (h.want_out != 0 && h.want_out != 1) || (!h.want_in && !h.want_out))
-      return *err = "prefill_ex: capture hook want_in/want_out invalid", false;
-    if ((h.want_in && !h.in_dst) || (h.want_out && !h.out_dst))
-      return *err = "prefill_ex: capture hook missing destination buffer", false;
-    const flyx_block& blk = m->blocks[size_t(h.block)];
-    if (blk.kind == FLYX_BLOCK_ATTN) {
-      if (h.proj < FLYX_PROJ_ATTN_Q || h.proj > FLYX_PROJ_ATTN_GATE)
-        return *err = "prefill_ex: non-attention projection hooked on attention block", false;
-      if (h.proj == FLYX_PROJ_ATTN_GATE && blk.attn.gate == FLYX_GATE_NONE)
-        return *err = "prefill_ex: attn.gate hooked on ungated attention block", false;
-      if (h.proj == FLYX_PROJ_ATTN_K && blk.attn.kv_shared)
-        return *err = "prefill_ex: attn.k hooked on kv_shared attention block", false;
-      if (h.proj == FLYX_PROJ_ATTN_V && (blk.attn.kv_shared || blk.attn.v_from_k))
-        return *err = "prefill_ex: attn.v hooked on kv_shared/v_from_k attention block", false;
-    } else if (blk.kind == FLYX_BLOCK_GDN) {
-      if (h.proj < FLYX_PROJ_GDN_QKV || h.proj > FLYX_PROJ_GDN_OUT)
-        return *err = "prefill_ex: non-GDN projection hooked on GDN block", false;
-      if (h.proj == FLYX_PROJ_GDN_A && (blk.gdn.rule == FLYX_GDN_RULE_SSM || blk.gdn.a < 0))
-        return *err = "prefill_ex: gdn.a hooked on GDN/SSM block without 'a' projection", false;
-    } else if (blk.kind == FLYX_BLOCK_MLP) {
-      if (h.proj < FLYX_PROJ_MLP_GATE || h.proj > FLYX_PROJ_MLP_DOWN)
-        return *err = "prefill_ex: non-MLP projection hooked on MLP block", false;
-      if (h.proj == FLYX_PROJ_MLP_GATE && (blk.mlp.act == FLYX_MOE_RELU2 || blk.mlp.gate < 0))
-        return *err = "prefill_ex: mlp.gate hooked on gateless MLP block", false;
-    } else {
-      return *err = "prefill_ex: activation capture unsupported on block kind " + std::to_string(blk.kind), false;
-    }
-  }
-  return true;
-}
-
 int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const flyx_gen_params* sample) {
   RefPlan* p = as_p(bp);
   RefSeq* s = as_s(bs);
@@ -3421,8 +3379,7 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
   if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
   if (in->n_embeds < 0 || (in->n_embeds > 0 && (!in->embeds || !in->embed_rows)))
     return fail("prefill_ex: invalid external embeddings");
-  std::string cap_err;
-  if (!validate_capture(s->m, in->capture, &cap_err)) return fail(cap_err);
+  if (const std::string why = s->m->capture.refusal(in->capture); !why.empty()) return fail("prefill_ex: " + why);
   if (in->score) {
     if (!in->score->targets || !in->score->out) return fail("prefill_ex: score requires non-null targets and out");
     if (in->score->top_logprobs < 0 || in->score->top_logprobs > FLYX_MAX_TOP_LOGPROBS)

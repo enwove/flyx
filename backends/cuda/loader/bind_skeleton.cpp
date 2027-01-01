@@ -497,6 +497,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
   m->hidden = d.hidden;
   m->vocab = d.vocab;
   m->blocks.resize(size_t(d.n_blocks));
+  m->capture = backends::CaptureRules(d);
   m->skeleton.reset(new SkeletonData());
   SkeletonData& sk = *m->skeleton;
   copy_description(sk, d);

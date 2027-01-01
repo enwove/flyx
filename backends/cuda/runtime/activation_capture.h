@@ -4,15 +4,11 @@
 
 #include "backends/cuda/backend.h"
 
-#include <string>
 #include <vector>
 
 namespace flyx::cuda {
 
-// False, and why, for a capture the model's blocks cannot give.
-bool validate_capture(const flyx_bmodel* m, const flyx_activation_capture* cap, std::string* err);
-
-// One pass's capture: the sequence's scratch holds it from begin() until this ends.
+// One pass's capture, which flyx_bmodel::capture took: the sequence's scratch holds it from begin() until this ends.
 class PassCapture {
  public:
   PassCapture() = default;
