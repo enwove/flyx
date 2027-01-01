@@ -712,7 +712,7 @@ void test_relu2_shared() {
   const Q8Rows staged = q8_rows(R, S);
   swiglu_split(du, S, S, R, TL, true, nullptr, {}, FLYX_MOE_RELU2);
   flag(q8_rows(R, S) == staged, "a gateless shared expert's relu^2 in 8 bits: blocks_stage's rows");
-  for (const int h : {H, 139}) {  // float4 and scalar kernels
+  for (const int h : {H, 140}) {  // (140: a block not full)
     const size_t n = size_t(R) * h;
     const Vec xh = part(x, 0, n), eh = part(e, 0, n), bh = part(b, 0, n);
     float *dx = up(xh), *de = up(eh), *db = up(bh), *d1 = up(part(xh, 0, size_t(h)));

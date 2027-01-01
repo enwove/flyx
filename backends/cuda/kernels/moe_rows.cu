@@ -249,7 +249,7 @@ __global__ void __launch_bounds__(256)
 }
 
 // Fused routed slot weighted sum + shared expert add (bit-identical to k_moe_weighted_sum_vec4<H16>(accumulate)
-// followed by k_shared_add_vec4 with router (or weight 1 when router == nullptr) and base = accumulate ? nullptr :
+// followed by k_shared_add with router (or weight 1 when router == nullptr) and base = accumulate ? nullptr :
 // routed_out).  Safe in-place when x == input: every thread finishes reading input[r] before block512_sum's barrier
 // and writes x[r] after.
 template <bool H16 = false>

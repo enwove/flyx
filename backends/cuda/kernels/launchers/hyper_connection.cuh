@@ -55,6 +55,8 @@ void hc_down_silu(float* x, int64_t elements, int streams, cudaStream_t st);
 // and inject[r, c] = src[r, rank + c] (inject may be null to discard it in FLYX_HC_COLLAPSE).
 void hc_down_silu_split(const float* src, int ld_src, float* act, float* inject, int rows, int rank, int streams,
                         cudaStream_t st);
+// Every launcher below whose rows a kernel takes four values at a time (all but hc_rows, hc_down_silu* and hc_rmsnorm)
+// throws std::invalid_argument where hidden % 4 != 0 or a row is off 16 bytes (bf16: 8).
 // Per-stream RMSNorm over [rows, streams, hidden] in one launch (bit-identical to `streams` rmsnorm calls).
 // L: launched as a programmatic dependent under pdl (preloading static norm weights before pdl_wait), else plainly on st.
 void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
@@ -105,7 +107,8 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
                   int hidden, int rank, const Launch& L, bool stage_lin = false, bool stage_q8 = false,
                   const MoeScratch* moe_sc = nullptr, bool moe_mins = false, const float* hc_wide = nullptr,
                   const float* norm_w = nullptr, float norm_offset = 0.f, const float* inv_rms = nullptr);
-// x (or base) + sigmoid(input . router) expert a row; router null: the expert's rows added as they are
+// x (or base) + sigmoid(input . router) expert a row; router null: the expert's rows added as they are.  hidden and the
+// rows as the launchers above.
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
                        cudaStream_t st, const float* base = nullptr, const Launch* L = nullptr);
 
@@ -116,7 +119,8 @@ void shared_expert_add(float* x, const float* input, const float* router, const 
 // order and block tree, the product rounded: rms_value<true>), so a read of one stream of weight 1 is rmsnorm bit for
 // bit.  y goes to out [rows][ld_out] and, where stage is set, where the next GEMM reads it, as rmsnorm_split leaves
 // its rows (split_out: in 8 bits where q8, hidden % 32 == 0; else up to 16 rows' bf16 parts, more rows' high part).
-// One block a row: a row's bits whatever the rows.
+// One block a row: a row's bits whatever the rows.  hidden: a multiple of 4 up to 8192, rows on 16 bytes, else
+// std::invalid_argument.
 struct HcRead {
   const float* w = nullptr;       // [streams], on the device
   const float* norm_w = nullptr;  // [hidden]; null: no norm
@@ -138,9 +142,8 @@ void hc_read(const float* wide, int rows, int streams, int hidden, const HcRead&
 void hc_write(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams, int hidden,
               cudaStream_t st, const Launch* L = nullptr);
 // hc_write, then hc_read of the written streams, in one launch (a row's sums kept in registers): the bits of the two.
-// x and main.out may be the same rows (a thread reads its values of x before it writes them).  hidden <= 8192
-// (kNormCache values a thread); false where it does not take the shape (nothing launched).
-bool hc_write_read(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams,
+// x and main.out may be the same rows (a thread reads its values of x before it writes them).
+void hc_write_read(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams,
                    int hidden, const HcRead& main, const HcRead* side, const Launch& L);
 // Whether hc_read (x null) or hc_write_read (x, rows ldx apart) takes these reads with main.i8_row.
 bool hc_read_i8_row_takes(const float* wide, const float* x, int ldx, int hidden, const HcRead& main,
