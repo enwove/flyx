@@ -298,8 +298,7 @@ struct MoeRun {
     place_shared_expert();
     if (shared_from_read) start_shared_side();
     route();
-    if (f.paged_groups.empty()) resident_experts();
-    else paged_experts();
+    experts();
     leave();
   }
 
@@ -325,7 +324,7 @@ struct MoeRun {
   const int Hx = f.expert_in();
   // The plan follows the router. The down GEMM precedes eviction on both the direct and split paths.
   // With side streams the GEMMs wait for individual experts and the pass settles copies at its end.
-  const bool cache_runs = ps.round && !f.paged_groups.empty() && f.paged_cache && R * K <= kExpertCachePairs;
+  const bool cache_runs = ps.round && f.paged_cache && R * K <= kExpertCachePairs;
   const bool cache_beside = cache_runs && experts_move_beside(ps);
   // Whether the plan leaves some of the experts it misses to the CPU (expert_cache_plan_split), which computes them
   // from their host copies beside the others' copies and GEMMs: a sequence's own round on the dp4a kernels both ways,
@@ -433,7 +432,7 @@ struct MoeRun {
   bool shared_from_read = false;
   bool shared_body_done = false, shared_side_active = false;
   bool shared_sum_deferred = false;
-  // direct_down's grouped dp4a down projection, whose kernels wait before they trigger, is the last kernel on st
+  // down's dp4a projection, whose kernels wait before they trigger, is the last kernel on st
   bool down_waits_first = false;
   SharedExpertSum shared_pass;
   bool shexp_pass_q8 = false;  // set around the one call that runs the shared expert before anything writes L.scratch
@@ -544,14 +543,10 @@ struct MoeRun {
   void lora_gate_up(const Slice& x);
   void lora_down(const Slice& x);
 
-  // Experts resident as one matrix a projection: a layer all on the device, a drafter's.
-  void resident_experts();
-  void resident_gate_up(const Slice& x, bool q8_in, Activations& a);
-  void resident_gate_and_up(const Slice& x, bool q8_in, Activations& a);
-  void resident_down(const Slice& x, const Activations& a);
-
-  // Experts in paged groups, on the device or read in place from their host pages.
-  void paged_experts();
+  // Experts in paged groups, on the device or read in place from their host pages; or each projection one matrix on the
+  // device (!in_groups: experts the paged objects do not hold, bind_skeleton.cpp's page_experts).
+  void experts();
+  void stage_pageable();
   bool gathered_round();
   bool takes_hybrid() const;
   void hybrid_experts();
@@ -560,9 +555,10 @@ struct MoeRun {
   void direct_experts();
   bool pass_gathered(const Slice& x);
   void reduce_shared(const Slice& x, bool share);
-  void direct_gate_up(const Slice& x, Activations& a);
-  void direct_gate_and_up(const Slice& x, Activations& a);
-  void direct_down(const Slice& x, const Activations& a);
+  void gate_up(const Slice& x, Activations& a);
+  void gate_and_up(const Slice& x, Activations& a);
+  void down(const Slice& x, const Activations& a);
+  const AttnBlock* norm_after_sum(const Slice& x) const;
   bool act16_pass(int rows) const;
   bool next_takes_sum() const;
   void owe_sum();
@@ -584,24 +580,26 @@ struct MoeRun {
     return moe_separate_table_takes(w, rows, K, Hx, msc, L) && msc->q8_capacity() >= chunk_rows * size_t(Hx);
   }
   bool sep_tables(int rows) const { return sep_table(f.gate_up, rows) && sep_table(f.up, rows); }
-  // tables: the uniform groups' ExpertGroupTable reads every expert (no adapters; *_in: the matrices so read).  A
-  // gate|up matrix's grouped kernels take it (gu_by); a separately stored gate and up each run GEMMs of their own
-  // (sep_table), and down's grouped kernels take it either way (dn_by).  Expert biases (gpt-oss's) are the layer's
-  // experts', read by their ids: the grouped dp4a and MXFP4 GEMMs alone take them, over all the experts at once (never
-  // a gather's copies, a hybrid's rounds or a bank, whose ids are slots), the others' layers run the per-group loop.
-  // BF16 experts read the table beside biases and adapters too (has_table, GroupedMoe::bf16): their per-group loop runs
-  // other kernels in a pass.
+  // reads_all: one GEMM reads every expert of a projection, which is one matrix or uniform groups with an
+  // ExpertGroupTable (*_in: the matrices so read); tables: and no adapters.  A gate|up matrix's kernels are gu_by, a
+  // separately stored gate and up each run GEMMs of their own (sep_table), and down's are dn_by either way.  Expert
+  // biases (gpt-oss's) are the layer's experts', read by their ids: the dp4a and MXFP4 GEMMs alone take them, over all
+  // the experts at once (never a gather's copies, a hybrid's rounds or a bank, whose ids are slots), the other layers in
+  // groups run the per-group loop.  BF16 experts are read at once beside biases and adapters too (GroupedMoe::bf16):
+  // their per-group loop runs other kernels in a pass.
   const bool biased = f.act.bias || f.down_b;
-  const bool has_table = f.paged_group_bases_dev && f.paged_group_experts > 0 && opts(L).moe_tables;
-  const bool tables = has_table && !f.lora;
+  const bool in_groups = !f.paged_groups.empty();
+  const bool reads_all =
+      !in_groups || (f.paged_group_bases_dev && f.paged_group_experts > 0 && opts(L).moe_tables);
+  const bool tables = reads_all && !f.lora;
   const ExpertMat gate_up_in = with_table(f.gate_up, group_table(f, f.gate_up, f.paged_gu)),
                   up_in = with_table(f.up, group_table(f, f.up, f.paged_up)),
                   down_in = with_table(f.down, group_table(f, f.down, f.paged_dn));
   GroupedMoe gu_by = GroupedMoe::none, dn_by = GroupedMoe::none;
   bool all_dp4a() const { return gu_by == GroupedMoe::dp4a && dn_by == GroupedMoe::dp4a; }
-  // A round whose projections are all bf16 rows read through the groups' tables.
+  // A round whose projections are all bf16 rows, each read at once.
   bool bf16_round() const {
-    return ps.round && has_table && f.gate_up.bf16_rows() && f.down.bf16_rows() &&
+    return ps.round && reads_all && f.gate_up.bf16_rows() && f.down.bf16_rows() &&
            (!f.separate_gate_up || f.up.bf16_rows());
   }
   bool dn_q8() const { return dn_by == GroupedMoe::dp4a || dn_by == GroupedMoe::blocks; }
@@ -873,7 +871,7 @@ void MoeRun::place_shared_expert() {
   // a round: router_f32, linear_f32), the routing after it the MoE scratch, and the expert cache's launches only its
   // tables, room and slots: neither branch writes what the other reads (the shared expert writes shared_proj,
   // L.scratch's 8-bit rows and the side stream's sums, act and post_raw).  Only where the routed experts start it
-  // first anyway (resident_experts, or direct_experts with GPU-resident shared weights — including expert_cache and
+  // first anyway (direct_experts with GPU-resident shared weights — including expert_cache and
   // direct pinned cold experts — never a gathered, hybrid, or pageable-staged round, which either run the shared
   // expert on st in their copy/CPU bubble or may throw while staging before leave() joins L.side).  Its blocks go
   // ahead of the routed experts' (the side stream's priority), so it is done before their down GEMM.
@@ -886,7 +884,7 @@ void MoeRun::place_shared_expert() {
       f.paged_resident_dev && f.paged_group_hosts_dev &&
       (R <= rv.b.gather_rows || (R > 1 && rv.b.gather_rows > 1 && R <= rv.b.gather_id_rows));
   const bool paged_direct_from_read =
-      f.paged_groups.empty() || f.paged_all_resident ||
+      !in_groups || f.paged_all_resident ||
       (!ps.batch && !f.paged_any_pageable_cold && !f.paged_any_cpu_compute && !may_gather &&
        shared_dense_resident);
   shared_from_read = s->m->opt.side_ahead && shared_on_side && rv.b.shared_proj && !f.router_in && !router_staged() &&
@@ -996,80 +994,9 @@ MoeQ8Out MoeRun::act8_pass(const Slice& x) const {
   return takes ? act_q8(x.rows) : MoeQ8Out{};
 }
 
-void MoeRun::resident_experts() {
-  start_shared_side();
-  const bool q8_in = rows_staged();
-  const int most = f.separate_gate_up || f.lora ? R : slice_rows();
-  for (int r0 = 0; r0 < R; r0 += most) {
-    const Slice x = slice(r0, most);
-    Activations a;
-    if (f.separate_gate_up) resident_gate_and_up(x, q8_in, a);
-    else resident_gate_up(x, q8_in, a);
-    resident_down(x, a);
-    lora_down(x);
-  }
-}
-
-void MoeRun::resident_gate_up(const Slice& x, bool q8_in, Activations& a) {
-  const ExpertMat &gate = f.gate_up, &down = f.down;
-  // The activations in bf16 straight into the down GEMM: an NVFP4 round's, or a pass's on MXFP4 bf16 experts (the
-  // down matrix MXFP4 bf16 too): the same bits as staging them.
-  if (fuse_act && ((q8_in && moe_round_bf16_down(down, R, K, I, msc, L)) ||
-                   (moe_mxfp4_bf16_act_staged(gate, R, L) && moe_mxfp4_bf16_act_staged(down, R, L))))
-    a.act16 = act_as_bf16();
-  a.q8 = act8_pass(x);
-  // (a whole pass's alone: a shorter last slice could take another kernel than the slices before it)
-  if (x.whole && !a.act16 && !a.q8 && dp4a_writes_q8(R)) {
-    const MoeScratch down_sc = moe_down_scratch(*msc, act_q8(R), R * K, I);
-    if (moe_grouped_dp4a_takes(down, R, K, I, &down_sc, L)) a.q8 = act_q8(R);
-  }
-  if (!a.q8 && mmq_writes_q8(x.rows)) a.q8 = act_q8(x.rows);
-  const bool activated = fuse_act || a.q8;
-  MoeGateUp p = gate_up_of(x, gate, activated, a);
-  p.q8_ready = q8_in;
-  a.grouped = moe_gate_up(p, msc, L);
-  if (!activated) activate(x, a, activation_to_q8());
-}
-
-void MoeRun::resident_gate_and_up(const Slice& x, bool q8_in, Activations& a) {
-  const ExpertMat &gate = f.gate_up, &up = f.up;
-  const bool sep_q8 = fused && ps.round && rounds_q8(R);
-  if (sep_q8 && halves_fuse() && R <= FLYX_MAX_ROWS && moe_act_base(f.act)) {
-    if (q8_in && moe_round_bf16_down(f.down, R, K, I, msc, L)) a.act16 = act_as_bf16();
-    MoeGateUp p = gate_up_of(x, gate, true, a);
-    p.W_up = up;
-    p.q8_ready = q8_in;
-    a.grouped = moe_gate_up(p, msc, L);
-    return;
-  }
-  if (sep_q8 && !q8_in) moe_stage_q8(x.in, Hx, Hx, R, *msc, gate_up_mins(), st);
-  // Each unfused projection writes I rows of its own dtype into one half of [R, K, 2I].
-  MoeGateUp p = gate_up_of(x, gate, false, a);
-  p.q8_ready = sep_q8;
-  p.grouped = moe_gate_up(p, msc, L);
-  p.W = up, p.out += I;
-  a.grouped = moe_gate_up(p, msc, L);
-  activate(x, a, sep_q8 && activation_to_q8());
-}
-
-void MoeRun::resident_down(const Slice& x, const Activations& a) {
-  // The next attention's norm of the rows the weighted sum leaves, in 8 bits as its producer writes them (in one
-  // launch for a pass: moe_weighted_sum_norm), where that attention takes them (attn_layer); not in a layer-major
-  // pass's sub-pass, after which the next node runs every other sub-pass first, nor where gemm takes that attention's
-  // float32 rows to per-row INT8 (lin_i8_row_f32_takes: 8-bit rows would reach it quantized twice)
-  const AttnBlock* na = ps.next_fused_attn;
-  const bool layer_major = s->m->paged && s->m->paged->has_plan() && s->m->paged->executor().in_pass();
-  const bool then_norm = x.whole && fused && na && ps.res && !ps.round && ps.sub < 0 && R > FLYX_MAX_ROWS &&
-                         !f.post_conv && !layer_major && down_out == rv.b.x && !f.body_only && !f.shared_inter &&
-                         !na->body_only && !na->lora && na->hidden == H && na->w_in.q8_inputs() && !residual16(ps) &&
-                         !lin_i8_row_f32_takes(na->w_in, H, R, L);
-  MoeDown p = down_of(x, f.down, a);
-  if (then_norm) p.then = {na->norm.w, na->norm.offset, na->norm.eps};
-  moe_down(p, msc, L);
-  if (then_norm) ps.res->normed = na;
-}
-
-void MoeRun::paged_experts() {
+// What a layer in paged groups needs before its experts are read: no shared round of every sequence's rows off the
+// device, and the groups kept in pageable memory staged.
+void MoeRun::stage_pageable() {
   // The stack's pass of a shared round's every row (Pass::batch) on expert groups off the device: shares_round
   // takes no such round.  A drafter's MoE that a sequence's own node runs in it, and run_batch's own pass of every
   // row (batch_takes), have no Pass::batch: shares_round and batch_takes alone hold those.
@@ -1093,9 +1020,13 @@ void MoeRun::paged_experts() {
       throw std::logic_error("paged expert_group: a captured round or pass that stages pageable experts");
     paged::stage_pageable_decode_experts(s->m, &f, rv.b.moe_idx, R * K, st);
   }
+}
+
+void MoeRun::experts() {
+  if (in_groups) stage_pageable();
   if (splits_misses()) return split_experts();
   const auto grouped_kernel = [&](const ExpertMat& w, int columns) {
-    if (!has_table) return GroupedMoe::none;
+    if (!reads_all) return GroupedMoe::none;
     // (gateless experts' MXFP4 blocks as the block kernels', so that every pass of a gateless layer reads the table)
     const GroupedMoe by = moe_grouped_kernel(w, R, K, columns, msc, L, biased, gateless);
     return tables || by == GroupedMoe::bf16 ? by : GroupedMoe::none;
@@ -1295,9 +1226,9 @@ void MoeRun::direct_experts() {
     const Slice x = slice(r0, most);
     if (pass_gathered(x)) continue;
     Activations a;
-    if (f.separate_gate_up) direct_gate_and_up(x, a);
-    else direct_gate_up(x, a);
-    direct_down(x, a);
+    if (f.separate_gate_up) gate_and_up(x, a);
+    else gate_up(x, a);
+    down(x, a);
     lora_down(x);
   }
   if (cache_runs) experts_out();
@@ -1365,14 +1296,12 @@ bool MoeRun::act16_pass(int rows) const {
   const auto& o = s->m->opt;
   // (a gateless expert's relu^2 in the act16 up GEMM has no limit: a limited one, moe_relu2_limit, runs unfused)
   return dn_by == GroupedMoe::nvfp4 && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows && o.moe_act16 &&
-         f.gate_up.N == ((f.separate_gate_up || gateless) ? I : 2 * I) && gate_up_in.in_groups() &&
-         down_in.in_groups() &&
-         (!gateless || moe_relu2_limit(f.act) == 0.f) &&
-         (!f.separate_gate_up || (f.up.N == I && up_in.in_groups())) &&
+         f.gate_up.N == ((f.separate_gate_up || gateless) ? I : 2 * I) && reads_all &&
+         (!gateless || moe_relu2_limit(f.act) == 0.f) && (!f.separate_gate_up || f.up.N == I) &&
          moe_nvfp4_act16_takes(L, rows, f.gate_up.n_experts, K, Hx, I, msc, o.moe_a4_gu_terms, o.moe_a4_dn_terms);
 }
 
-void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
+void MoeRun::gate_up(const Slice& x, Activations& a) {
   bool activated = fuse_act, q8_in = false;
   int pregrouped = 0, terms = kMoeA4Terms;
   switch (gu_by) {
@@ -1381,6 +1310,8 @@ void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
       if (all_dp4a()) {
         pregrouped = route_pregrouped;
         if (dp4a_writes_q8(x.rows)) a.q8 = act_q8(x.rows);
+      } else if (fuse_act && moe_round_bf16_down(f.down, x.rows, K, I, msc, L)) {
+        a.act16 = act_as_bf16();
       }
       break;
     case GroupedMoe::bf16:
@@ -1406,9 +1337,9 @@ void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
       if (dn_by == GroupedMoe::blocks && !a.q8 && mmq_writes_q8(x.rows)) a.q8 = act_q8(x.rows);
       break;
     case GroupedMoe::none:
-      // (gateless experts' banks stage one set of activations between them, as their table's GEMM does)
-      if (gateless) a.q8 = act8_pass(x);
-      activated = fuse_act && !f.act.bias;
+      activated = fuse_act && !(in_groups && f.act.bias);
+      // (banks stage one set of activations between them, as a GEMM of every expert does)
+      if (gateless || activated) a.q8 = act8_pass(x);
       break;
   }
   activated = activated || a.q8 || a.act16;
@@ -1416,7 +1347,7 @@ void MoeRun::direct_gate_up(const Slice& x, Activations& a) {
   p.q8_ready = q8_in;
   p.grouped = pregrouped;
   p.terms = terms;
-  if (gu_by != GroupedMoe::none) {
+  if (gu_by != GroupedMoe::none || !in_groups) {
     a.grouped = moe_gate_up(p, msc, L);
   } else {
     if (f.paged_any_pageable_cold && !f.paged_all_resident)
@@ -1466,7 +1397,7 @@ bool MoeRun::stage_x_both() {
 }
 
 // A gate and up stored apart (each group's object holds planes of both), in one launch where a kernel reads both.
-void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
+void MoeRun::gate_and_up(const Slice& x, Activations& a) {
   const ExpertMat &gate = f.gate_up, &up = f.up;
   const int rows = x.rows;
   // One launch for both: a round on the dp4a kernels, which write down's 8-bit rows where they can, or a prompt pass on
@@ -1477,6 +1408,8 @@ void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
     if (ps.round && dn_by == GroupedMoe::dp4a && rv.b.moe_act &&
         moe_dp4a_q8out_takes(gate, rows, K, I, Hx, msc, L, &up))
       a.q8 = act_q8(rows);
+    else if (ps.round && moe_round_bf16_down(f.down, rows, K, I, msc, L))
+      a.act16 = act_as_bf16();
     MoeGateUp p = gate_up_of(x, gate_up_in, true, a);
     p.W_up = up_in;
     p.q8_ready = staged_before();
@@ -1511,7 +1444,7 @@ void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
     MoeGateUp p = gate_up_of(x, w, false, a);
     p.staged = &staged;
     if (is_up) p.out += I;
-    if (sep_table(w, rows) || (has_table && w.bf16_rows())) {
+    if (!in_groups || sep_table(w, rows) || (reads_all && w.bf16_rows())) {
       p.q8_ready = staged_before() && moe_round_q8(w, rows, K, Hx, msc, L);
       p.grouped = a.grouped;
       a.grouped = moe_gate_up(p, msc, L);
@@ -1534,8 +1467,27 @@ void MoeRun::direct_gate_and_up(const Slice& x, Activations& a) {
   activate(x, a, dn_q8() && activation_to_q8());
 }
 
-void MoeRun::direct_down(const Slice& x, const Activations& a) {
+// The attention right after the layer where it takes its norm of the rows the experts' sum leaves, in 8 bits, from the
+// layer (moe_weighted_sum_norm for a pass: in the sum's launch).  Not in a layer-major pass's sub-pass, after which the
+// next node runs every other sub-pass first, nor where gemm takes that attention's float32 rows to per-row INT8
+// (lin_i8_row_f32_takes: 8-bit rows would reach it quantized twice).
+const AttnBlock* MoeRun::norm_after_sum(const Slice& x) const {
+  const AttnBlock* na = ps.next_fused_attn;
+  const bool layer_major = s->m->paged && s->m->paged->has_plan() && s->m->paged->executor().in_pass();
+  return x.whole && fused && na && ps.res && !ps.round && ps.sub < 0 && R > FLYX_MAX_ROWS && !f.post_conv &&
+                 !layer_major && down_out == rv.b.x && !f.body_only && !f.shared_inter && !na->body_only && !na->lora &&
+                 na->hidden == H && na->w_in.q8_inputs() && !residual16(ps) && !lin_i8_row_f32_takes(na->w_in, H, R, L)
+             ? na
+             : nullptr;
+}
+
+void MoeRun::down(const Slice& x, const Activations& a) {
   MoeDown p = down_of(x, down_in, a);
+  const bool banks = dn_by == GroupedMoe::none && in_groups;
+  if (const AttnBlock* next = banks ? nullptr : norm_after_sum(x)) {
+    p.then = {next->norm.w, next->norm.offset, next->norm.eps};
+    ps.res->normed = next;
+  }
   switch (dn_by) {
     case GroupedMoe::dp4a:
       shared_sum_deferred = p.defer_reduce = x.whole && sum_takes_shared() && !msc->down16;
@@ -1552,8 +1504,10 @@ void MoeRun::direct_down(const Slice& x, const Activations& a) {
       p.keep_pairs = x.whole && next_takes_sum();
       if (moe_down(p, msc, L)) owe_sum();
       return;
-    case GroupedMoe::none: break;
-    default: moe_down(p, msc, L); return;
+    default:
+      if (banks) break;
+      moe_down(p, msc, L);
+      return;
   }
   if (f.paged_any_pageable_cold && !f.paged_all_resident)
     throw std::logic_error("paged expert_group: a round or pass with pageable cold down experts cannot fall back "
