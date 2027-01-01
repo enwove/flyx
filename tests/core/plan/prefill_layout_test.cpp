@@ -179,7 +179,7 @@ void staying_home_compares_a_pinned_embedding_at_the_same_width() {
     plan::StayHome stay(*p.task, pool);
     check(stay.try_width(rows, true) && stay.answer.plan.walk_plan.keep.front() == Keep::resident,
           "no reason to give up the table while the pass fits");
-    p.req.state.budgets.device_bytes = plan::walk_held_vram(stay.answer.plan.walk_result) - 2 * kMiB;
+    p.req.state.budgets.device_bytes = stay.answer.plan.walk_result.held_peak_bytes - 2 * kMiB;
     check(!stay.try_width(rows, false), "a short pass still cannot trim when the caller forbids it");
     check(stay.try_width(rows, true), "the original width fits after trimming");
     const auto& a = stay.answer;
