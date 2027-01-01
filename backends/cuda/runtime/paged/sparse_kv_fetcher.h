@@ -33,6 +33,7 @@ struct QsaCache;
 
 namespace flyx::cuda::paged {
 
+class ObjectTable;
 class PagedRuntime;
 struct TransferLanes;
 
@@ -117,24 +118,20 @@ class SparseKvFetcher {
   size_t pinned_bytes() const noexcept { return pinned_bytes_; }
 
  private:
-  struct TailRing {
-    void* k = nullptr;
-    void* v = nullptr;
-    float* ks = nullptr;
-    float* vs = nullptr;
-    size_t bytes = 0;
-    size_t row = 0;
-    int nkv = 0;
-    int ring_slots = 0;
-    bool fp8 = false;
-  };
-
+  // Whether `layers` are the layers bound, each to the host memory the table has its K/V in now.
+  bool bound_to(const ObjectTable& objects, const flyx_seq& s, const std::vector<int>& layers) const;
+  // Takes the device memory of the layers' tail rings and, behind them, of what grows with a round: the drains' table
+  // and the miss map.  Returns where in fetcher_mem_ each ring begins.  `keep_rings`: they hold rows not drained yet,
+  // so only what lies behind them is cleared.
+  std::vector<size_t> take_device(const flyx_bmodel* m, const flyx_seq& s, const std::vector<int>& layers,
+                                  bool keep_rings);
+  // Binds s->page_layers[nth]: its newest rows in the tail ring at `ring`, every row in its pageable host memory.
+  void bind_layer(const flyx_bmodel* m, flyx_seq* s, size_t nth, uint8_t* ring);
   // Lays the gather out as `block` in mapped memory, a larger one where the last does not hold it.
   void ensure_gather_pinned(PageGatherBlock block);
 
   PoolBuf fetcher_mem_;  // the bound layers' tail rings, then drain_dev_ and miss_map_dev_
   size_t rings_total_bytes_ = 0;
-  std::vector<TailRing> rings_;  // indexed by s->kv index (carved from fetcher_mem_)
   int32_t* miss_map_dev_ = nullptr;
   PageDrainLayer* drain_dev_ = nullptr;
 
