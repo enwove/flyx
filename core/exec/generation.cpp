@@ -23,10 +23,10 @@ RoundLaunch launch_round_of(const Engine& engine, flyx_seq* const* seqs, size_t 
   out.rc = launch();
   const double returned_at = os::now_ms();
   if (out.rc != 0) return out;
-  out.captured = captures() != before;
-  // A backend can run the whole round in the call. A graph capture holds the host before the round runs.
-  out.job = engine.device_clock().launched(out.captured ? returned_at : called_at, returned_at);
-  out.paced_ms = out.captured ? 0.0 : returned_at - called_at;
+  // A capture attempt holds the host, and the call can already run part of the round before returning.
+  out.job = engine.device_clock().launched(called_at, returned_at);
+  out.job.captured = captures() != before;
+  out.paced_ms = out.job.captured ? 0.0 : returned_at - called_at;
   return out;
 }
 

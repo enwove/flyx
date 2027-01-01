@@ -160,6 +160,12 @@ void test_launched_together() {
   check(untold(clock, batch, 307.0, 307.0) && untold(clock, batch, 307.1, 307.1) &&
             untold(clock, behind, 307.2, 308.0),
         "behind a batch found done late twice: not known");
+  batch = clock.launched(310.0, 318.0);
+  batch.captured = true;
+  const Job next = clock.launched(318.0, 318.5);
+  check(untold(clock, batch, 318.5, 320.0) && untold(clock, batch, 320.0, 320.0) &&
+            took(clock, next, 320.0, 324.0, 4.0),
+        "capture hides the duration of the entire batch but its end still times the next round");
 }
 
 void test_threads() {

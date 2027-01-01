@@ -25,6 +25,7 @@ class DeviceClock {
     double launched_ms = 0.0;
     // The host watched it until then: it was launched, or a look at the device found it at work (kept_pace too).
     double watched_ms = 0.0;
+    bool captured = false;  // a graph capture obscured the start of device work
   };
   struct Pass : Job {
     bool pending = false;
@@ -95,7 +96,8 @@ class DeviceClock {
     found_ = job.place;
     found_ms_ = std::max(found_ms_, now_ms);
     late_ms_ += late;
-    return doubt_ms_ <= took_ms_ / 2.0 ? std::optional<double>(took) : std::nullopt;
+    // A captured batch still marks the start of work behind it. None of its members has a known duration.
+    return !job.captured && doubt_ms_ <= took_ms_ / 2.0 ? std::optional<double>(took) : std::nullopt;
   }
 
   std::mutex mu_;  // a leaf

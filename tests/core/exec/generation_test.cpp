@@ -2252,6 +2252,33 @@ void test_stopped_rounds_told(const char* model, const char* drafter, const flyx
   flyx_test_delegate(nullptr);
 }
 
+// The second launch captures a graph. Only the tail of its work may remain when the call returns.
+void test_capture_timing(const char* model, const flyx_backend_api* cpu) {
+  auto recorded = launches_recorded(cpu);
+  recorded.graph_capture_attempts = [](const flyx_seq*) -> uint64_t { return g_launches.size() >= 2; };
+  flyx_test_delegate(&recorded);
+  {
+    Engine engine;
+    std::string err;
+    if (!engine.load(model, recorded_options(false, false), &err))
+      return check(false, "capture timing: load: " + err);
+    auto* costs = engine.round_costs();
+    costs->reset({4.0}, 0);
+    const std::vector<int32_t> prompt(20, 7);
+    GenerateResult res;
+    recorded_reply(engine, prompt, 3, {}, &res);
+    check(launches_text() == "aa" && costs->learns() && !costs->learned(0),
+          "the time left after capture does not teach the round's cost");
+    engine.unified_planner().note_host_turn(1.0);
+    recorded_reply(engine, prompt, 3, {}, &res);
+    check(launches_text() == "aB" && !costs->learned(0),
+          "capture behind another round leaves neither with a cost reading");
+    recorded_reply(engine, prompt, 4, {}, &res);
+    check(costs->learned(0), "the next ordinary launch teaches its cost");
+  }
+  flyx_test_delegate(nullptr);
+}
+
 // Plain rounds: a fresh engine has timed no turn of the host's, so its first two go one at a time; from there each
 // goes out behind another at weight 0.  At a weight above it, with a launch known to hold the read ahead back a round,
 // none does while the round in flight may well bring the first output; where a reply has long shown nothing, that
@@ -4310,6 +4337,7 @@ int main(int argc, char** argv) {
   test_trial_within_a_reply(argv[1], cpu);
   test_round_trip(argv[1], cpu);
   test_stopped_rounds_told(argv[2], argv[3], cpu);
+  test_capture_timing(argv[1], cpu);
   test_rounds_behind(argv[1], cpu);
   test_rounds_behind_lookup(argv[1], cpu);
   test_read_held_back_measured(argv[1], cpu);

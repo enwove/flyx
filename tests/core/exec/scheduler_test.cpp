@@ -2182,7 +2182,7 @@ void check_rounds_timed_beside_launches(const char* model, EngineOptions eo, Sch
   so.max_sessions = 2;
   struct Launches { int sessions; double ms; int capture_every; bool synchronous = false; };
   for (const Launches& l : {Launches{1, 2.0, 0}, Launches{2, 2.0, 0}, Launches{1, 0.0, 32}, Launches{2, 0.0, 32},
-                            Launches{2, 0.0, 0, true}}) {
+                            Launches{1, 2.0, 32}, Launches{2, 2.0, 32}, Launches{2, 0.0, 0, true}}) {
     const auto mock = on_timed_device(cpu);
     timed_device.launch_ms = l.ms;
     timed_device.synchronous = l.synchronous;
@@ -2201,12 +2201,13 @@ void check_rounds_timed_beside_launches(const char* model, EngineOptions eo, Sch
       sent.set_value();
       for (const auto& r : replies) r->wait();
       const RoundsTold told = rounds_told(*sched.engine());
-      // The prompt gives a reply's first token, rounds the others.  A capture leaves the round in flight and the one
-      // behind it without a time, for each session; the first capture falls in the cold rounds.
+      // A capture can hide the end of the preceding round and its own start. If the next launch takes time too,
+      // the host may find the captured batch done late, leaving the next batch's start uncertain as well.
+      const int untimed = l.ms > 0 && l.sessions > 1 ? 3 : 2;
       const double decoded = 299.0 * l.sessions, warm = decoded - plan::kColdRounds;
       const double captures = double(timed_device.captured);
       check(captures == (l.capture_every ? 9.0 : 0.0) && told.read >= decoded - 2 && told.read <= decoded &&
-                told.timed >= warm - 2 - 2 * captures * l.sessions &&
+                told.timed >= warm - 2 - untimed * captures * l.sessions &&
                 told.timed <= warm - std::max(0.0, captures - 1) * l.sessions && as_the_device_ran(told),
             (l.synchronous ? "synchronous launches, " : "beside launches of " + std::to_string(l.ms) + " ms, ") +
                 std::to_string(timed_device.captured) +

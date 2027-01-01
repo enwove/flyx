@@ -221,7 +221,6 @@ inline constexpr const char* kZeroThinkingBudget = "a thinking budget is at leas
 struct RoundLaunch {
   int rc = 0;
   exec::DeviceClock::Job job;  // shared by every member of a successful launch
-  bool captured = false;  // a capture held the host, even if the graph did not fit
   double paced_ms = 0.0;  // what it took keeping pace with the device: none of a capture
 };
 RoundLaunch launch_round_of(const Engine& engine, flyx_seq* const* seqs, size_t n,

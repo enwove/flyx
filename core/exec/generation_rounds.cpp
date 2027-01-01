@@ -249,20 +249,16 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
     call = launch_round_of(*e_, &seq, 1, [&] { return api_->launch(plan, seq, &params); });
   }
   if (call.rc != 0) return refused("launch", call.rc);
-  // A launch that captured its round's graph held the host while the round in flight ran out (that one is not timed);
-  // its own round starts on the device as the launch returns, the capture done.
-  if (call.captured && in_flight_ > 0) read_ms_ = 0;
-  // With the device this generation's alone, the round begins there now, or as the round ahead ends by its price.
-  const bool lone = alone_ && !batched_ && e_->generations() == 1;
-  if (lone && call.captured)
-    went.began_ms = os::now_ms();
-  else if (lone && in_flight_ == 0)
-    went.began_ms = launching;
-  else if (lone && launched_[0].began_ms > 0) {
-    const LaunchedRound& ahead = launched_[0];
-    went.began_ms = std::max(launching, ahead.began_ms + s_->rounds().price(ahead.round, ahead.at));
-  }
-  if (lone && !call.captured) {
+  // A capture can also hold the host past the end of the round ahead.
+  if (call.job.captured && in_flight_ > 0) read_ms_ = 0;
+  if (!call.job.captured && alone_ && !batched_ && e_->generations() == 1) {
+    // With the device this generation's alone, the round begins now or as the round ahead ends by its price.
+    if (in_flight_ == 0)
+      went.began_ms = launching;
+    else if (launched_[0].began_ms > 0) {
+      const LaunchedRound& ahead = launched_[0];
+      went.began_ms = std::max(launching, ahead.began_ms + s_->rounds().price(ahead.round, ahead.at));
+    }
     const plan::UnifiedPlanner& planner = e_->unified_planner();
     if (turn_from_ms_ > 0) planner.note_host_turn(launching - turn_from_ms_);
     // The read of the round ahead waits for this launch only where that round has ended by the time it returns, and
@@ -428,7 +424,7 @@ bool Generation::read_round(ReadRound* out) {
   const LaunchedRound& was = out->was;
   const bool behind = read_ms_ > 0 && was.job.launched_ms < read_ms_;
   const bool idle = read_ms_ > 0 && was.idle;
-  const bool timed = alone_ && !batched_ && (behind || idle);
+  const bool timed = alone_ && !batched_ && !was.job.captured && (behind || idle);
   const double asked_at = os::now_ms();
   if (const int rc = api_->read(s_->seq(), &out->r); rc != 0) return refused("read", rc);
   if (!read_round_logprobs(out->r, out->logprobs)) return false;
