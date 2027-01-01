@@ -1430,6 +1430,12 @@ if(TARGET flyx-cuda)
   set_target_properties(step_executor_poison_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_step_executor_poison step_executor_poison_test)
   set_tests_properties(cuda_step_executor_poison PROPERTIES SKIP_RETURN_CODE 77)
+  # The phase switch's swaps in the mapped pool: random layouts one after the other, every word of every weight checked.
+  add_executable(phase_swaps_test backends/cuda/runtime/paged/phase_swaps_test.cpp
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(phase_swaps_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_phase_swaps phase_swaps_test)
+  set_tests_properties(cuda_phase_swaps PROPERTIES SKIP_RETURN_CODE 77)
   # The per-sequence paged slots on a real PagedRuntime: which passes map them, what a plan's publish keeps.
   add_executable(slot_owner_cuda_test backends/cuda/slot_owner_cuda_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
