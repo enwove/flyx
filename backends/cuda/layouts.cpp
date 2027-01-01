@@ -190,10 +190,7 @@ void drain_for_plan(flyx_bmodel* m, const flyx_res_pass_plan& plan, uint32_t pha
 size_t missing_carried_bytes(const flyx_bmodel* m, const flyx_res_pass_plan& plan) {
   const int rows = plan.pass_rows > 0 && plan.pass_rows < plan.rows ? plan.pass_rows : plan.rows;
   LayerMajor lm{};
-  if (plan.order == 1 && plan.sub_rows > 0 && rows > plan.sub_rows) {
-    lm.res_depth = lm.prelude_depth = lm.loop_depth = std::max(m->need.max_bank, 1);
-    lm = prefill_layout(m, rows, plan.sub_rows, lm);
-  }
+  if (plan.order == 1 && plan.sub_rows > 0 && rows > plan.sub_rows) lm = prefill_layout(m, rows, plan.sub_rows, lm);
   const size_t granule = vmm_granularity();
   const size_t wanted = (prefill_carried_bytes(m, rows, lm, nullptr) + granule - 1) / granule * granule;
   size_t held = m->owned_prefill_bytes.load(std::memory_order_relaxed);

@@ -1097,8 +1097,8 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
     // A prefill pass at head dim 512 that the tensor-core kernel does not take (option attention=split; a sliding
     // window over a cache with first positions kept for good (KvRef::sink), whose slots k_flash_prefill512 does not
     // map; FP8 caches are refused there at load): attention_split 16 rows at a
-    // time, as many as the prefill partials hold where that kernel is on (alloc_rows), each row the bits it has alone
-    // at the pass's splits, into float32 rows (the caller's: attention_flash_takes tells it where).  A wide round's
+    // time, as many as the prefill partials hold where that kernel is on (prefill_part_floats), each row the bits it has
+    // alone at the pass's splits, into float32 rows (the caller's: attention_flash_takes tells it where).  A wide round's
     // rows take attention_split together below, as at every head dim.
     if (!out || tree)
       throw std::logic_error("flyx-cuda: a prefill pass of head dim " + std::to_string(hd) +

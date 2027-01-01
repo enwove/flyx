@@ -656,7 +656,7 @@ struct RowBufs {
   GdnBufs pre{};  // GDN prefill scratch (prefill set only)
   Scratch scratch{};  // the GEMM inputs the kernels stage
   // NemoChonk's blocks', null (none carved) in a model without the blocks that use them.
-  // side: the pass's side rows [rows][hidden] (RowNeeds::side; carved by alloc_rows), an HC READ's second read
+  // side: the pass's side rows [rows][hidden] (RowNeeds::side), an HC READ's second read
   // (has_side) or an MTP's side norm (a session's own rows: its drafting rows'), which an MoE with routed_from_side
   // reads later in the same layer visit. Shared across nodes of a step and reused by the next layer-major sub-pass;
   // never op workspace, never saved, rewound or paged.
@@ -1103,9 +1103,6 @@ struct LayerMajor {
   int sub_rows = 0;  // 0: a pass runs as one (no layer-major buffers)
   int slots = 0;     // the sub-passes of the widest pass
   int alignment = 1;  // internal cuts must preserve the recurrent kernel's absolute chunk grid
-  // The AttnRes bank's, the prelude's and the loop bank's entries the prefill program keeps (layer_major_depths).
-  int res_depth = 0, prelude_depth = 0, loop_depth = 0;
-  bool depths = false;          // the depths were counted (a prefill plan was lowered)
   // The buffers hold pass rings (RowBufs::pass_rings): a plan's own (flyx_program::temporary or layer_by_layer), the
   // ones whose passes may run wider than a session's sliding-window rings take.
   bool pass_rings = false;
@@ -2911,9 +2908,9 @@ bool layer_major_model_takes(flyx_bmodel* m, std::string* why = nullptr);
 // "adapters"); nullptr where it may.  The load keeps it as flyx_bmodel::layer_major_model_refusal.
 const char* layer_major_refusal(const flyx_model_desc& d);
 int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out);
-// Sub-pass `slot` of a layer-major pass, its first row the pass's `first_row`: the prefill buffers with the ones a
-// node leaves to the next in its slot (LayerMajor).
-RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBufs& b, int slot, int first_row);
+// The buffers of a layer-major pass's sub-pass that begins at the pass's row `first_row`: its slice of the rows the pass
+// carries, and the others, which the sub-passes use in turn.
+RowBufs layer_major_slot(const flyx_bmodel* m, const RowBufs& b, int first_row);
 // The sub-passes' rows plan p's passes run in: the shared buffers' layer-major layout (LayerMajor::sub_rows), 0 for a
 // temporary plan (a prefill loan's own row buffers hold no layer-major banks: its passes run as one).
 inline const LayerMajor& layer_major_of(const flyx_plan* p) {
@@ -2967,7 +2964,7 @@ int prefill_carried_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t
 int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows);
 void carve_pool_prefill(flyx_bmodel* m, flyx_plan* p, int rows);
 void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p);
-// The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the
+// The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers carve_prefill lays out, in the
 // granularity's pieces), allocating nothing.
 size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
 // The options' kernel tuning table (kernels.tuning) for device 0: none with tuning=defaults, the one tuning= names

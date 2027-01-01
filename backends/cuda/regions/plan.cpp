@@ -222,34 +222,6 @@ const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block*
 
 namespace {
 
-// The AttnRes bank's, the prelude's and the loop bank's deepest entries a prefill plan keeps (the counters
-// run_node and the attentions keep: RES_RESET, a pushing attention, LOOP_PRELUDE, LOOP_NEXT): a layer-major pass's
-// slots hold these, not RowNeeds::max_bank.
-int layer_major_depths(flyx_bmodel* m, const flyx_program& prog, LayerMajor* lm) {
-  int res = 0, prelude = 0, loop = 0;
-  for (int i = 0; i < prog.n_nodes; ++i) {
-    const flyx_node& n = prog.nodes[i];
-    if (n.kind == FLYX_NODE_RES_RESET) {
-      res = prelude = loop = 0;
-    } else if (n.kind == FLYX_NODE_LOOP_PRELUDE) {
-      prelude = res;
-    } else if (n.kind == FLYX_NODE_LOOP_NEXT) {
-      loop = std::max(0, res - (prelude + 1));
-      res = prelude;
-    } else if (n.kind == FLYX_NODE_RUN) {
-      std::string err;
-      const Block* block = block_of(m, n, &err);
-      if (!err.empty()) return fail("prefill layout: " + err);
-      if (const auto* a = std::get_if<RelAttnBlock>(block); a && a->res_push) ++res;
-    }
-    lm->res_depth = std::max(lm->res_depth, res);
-    lm->prelude_depth = std::max(lm->prelude_depth, prelude);
-    lm->loop_depth = std::max(lm->loop_depth, loop);
-  }
-  lm->depths = true;
-  return 0;
-}
-
 bool prefill_sub_rows_valid(int rows, int sub_rows, int alignment) {
   if (rows <= sub_rows) return true;
   // Both sides of a cut must use the prefill kernels. An aligned cut may have to move by one
@@ -275,7 +247,6 @@ int explicit_prefill_layout(flyx_bmodel* m, const flyx_program& prog, LayerMajor
     return fail("prefill layout: pass exceeds context or sub-pass exceeds kernel row capacity");
   if (!prefill_sub_rows_valid(prog.max_rows, prog.sub_rows, m->prefill_align))
     return fail("prefill layout: sub_rows cannot keep both sides of a cut on the prefill kernels and alignment");
-  if (const int rc = layer_major_depths(m, prog, out); rc != 0) return rc;
   *out = prefill_layout(m, prog.max_rows, prog.sub_rows, *out);
   return 0;
 }

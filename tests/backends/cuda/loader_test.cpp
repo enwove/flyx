@@ -1042,7 +1042,7 @@ void tuning_ahead_blocks() {
           "the RTX PRO 6000 Blackwell Server Edition runs its own table");
 }
 
-// A session's round set starts its device arena and its scratch starts the round set (build_seq, alloc_rows): its
+// A session's round set starts its device arena and its scratch starts the round set (build_seq, take_round_rows): its
 // planes at the arena's start (for an NVFP4 stack its table's offset on), plane_gap(K) apart, whatever the context, the
 // prefill passes and the rest the arena holds (a K/V cache as long as the context, 8-bit staging, a wide round set's
 // rows); the arena from a boundary of the mapping's granularity where the driver maps memory in pieces; what the
@@ -4893,7 +4893,7 @@ void layer_major_carried_enclosing_rows() {
     base.loop_msg = reinterpret_cast<float*>(uintptr_t(0x800000));
     base.side = reinterpret_cast<float*>(uintptr_t(0x900000));
     for (int j = 0; j < subs; ++j) {
-      const RowBufs v = layer_major_slot(&m, lm, base, j, first[size_t(j)]);
+      const RowBufs v = layer_major_slot(&m, base, first[size_t(j)]);
       const ptrdiff_t off = ptrdiff_t(first[size_t(j)]);
       require(v.side == base.side && first[size_t(j) + 1] - first[size_t(j)] <= sub_rows,
               "each sub-pass reuses the same sub_rows of HC side storage");

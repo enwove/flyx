@@ -942,20 +942,20 @@ void alloc_launch_slots(const flyx_bmodel* m, flyx_seq* s) {
 void alloc_round_rows(flyx_bmodel* m, flyx_seq* s) {
   s->ld_proj = m->need.proj;
   s->ld_act = m->need.act;
-  // The mapped experts' gather rows before alloc_rows, which sizes gathered, gather_ids and gather_slot by them; none
-  // where no layer gathers (avoiding hundreds of MiB of unused multi-row gather scratch that displaces resident
+  // The mapped experts' gather rows before take_round_rows, which sizes gathered, gather_ids and gather_slot by them;
+  // none where no layer gathers (avoiding hundreds of MiB of unused multi-row gather scratch that displaces resident
   // experts).  A dry sizing (seq_size) and a live build read the same reserve here, and build_sequence
   // copies the probe's rows into the live sequence, so the priced scratch is the built scratch.  The paged reserve
   // itself (max_paged_gather_rows) reads the separate class's measured rates, not the decode flags a first session
-  // has not published yet; the paged_gather_bytes(m, 1) guard stays: it is the size source alloc_rows prices the
+  // has not published yet; the paged_gather_bytes(m, 1) guard stays: it is the size source take_round_rows prices the
   // copies from, and the paged fits check repeats it per layer at its own pair count.
   if (s->own.gather_rows < 0) {
     const bool gathers = m->opt.expert_gather && paged_gather_bytes(m, 1) > 0;
     s->own.gather_rows =
         gathers ? paged::max_paged_gather_rows(m, std::min(FLYX_MAX_ROWS, std::max(1, m->round_rows))) : 0;
   }
-  alloc_rows(m, m->wide_rows, false, &s->own,
-             [s](size_t bytes) { return static_cast<void*>(s->alloc<unsigned char>(bytes)); });
+  take_round_rows(m, m->wide_rows, &s->own,
+                  [s](size_t bytes) { return static_cast<void*>(s->alloc<unsigned char>(bytes)); });
 }
 
 // The CPU's cold experts: the records its device side keeps and the mapped mailbox.
@@ -1169,8 +1169,8 @@ void alloc_accept(const flyx_bmodel* m, flyx_seq* s) {
 }  // namespace
 
 // A sequence's buffers in the order they lie in its arena: the round's rows first, their scratch at its start
-// (alloc_rows): their GEMMs' planes the same offsets into the arena whatever the context and the prefill passes, and
-// the same places in a 2 MiB page where the arena is mapped in pieces (device_pieces: from a boundary of the
+// (take_round_rows): their GEMMs' planes the same offsets into the arena whatever the context and the prefill passes,
+// and the same places in a 2 MiB page where the arena is mapped in pieces (device_pieces: from a boundary of the
 // granularity; device_malloc's has none).  What only some rounds read comes last (alloc_accept): the buffers before it
 // keep the addresses they have without it.
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {

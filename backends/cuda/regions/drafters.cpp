@@ -767,7 +767,7 @@ void eagle4_context(const Pass& ps, const Eagle4Block& b, bool) {
   mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.mhn, H, rv.b.tokens, table, rv.b.h, b.in_norm.w,
              b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, R, rv.b.mcat, st);
   put_context_ring(ps, rv.b.mhn, H);
-  // q|k|v into act: in a prefill pass mcat and mhn sit in proj's slot (alloc_rows)
+  // q|k|v into act: in a prefill pass mcat and mhn sit in proj's slot (PrefillWorkspace)
   const int n_in = a.n_in();
   gemm(rv.b.mcat, 2 * H, a.w_in, n_in, 2 * H, rv.b.act, n_in, R, false, L);
   attn_prep(rv.b.act, n_in, 0, a.k_off(), a.v_off(), nullptr, nullptr, 0.f, 0.f, a.theta, a.rot, nh,
