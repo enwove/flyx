@@ -3,12 +3,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace flyx {
 
 void RoundCosts::reset(const std::vector<double>& base_ms, int at, const std::vector<int>* narrower, bool learns) {
   std::lock_guard<std::mutex> lock(mu_);
   lines_.assign(base_ms.size(), Line{});
+  pools_.resize(lines_.size());
+  quotes_.resize(lines_.size());
   for (size_t i = 0; i < base_ms.size(); ++i) {
     Line& l = lines_[i];
     const double a = base_ms[i];
@@ -92,17 +95,54 @@ bool RoundCosts::read_at(const Line& l, double x) {
   return 2 * fitted < 1 / kPriorRounds + x * x / kSlopeRounds;
 }
 
+// Reconcile measured widths together. A narrow round last timed during cold fills can cost
+// more than two wider ones do now. Raising both to the old price makes the extra drafts free.
+double RoundCosts::measured(size_t round, double x) const {
+  int first = int(round);
+  int below = lines_[round].narrower;
+  while (below >= 0 && lines_[size_t(below)].wider == first) {
+    first = below;
+    below = lines_[size_t(first)].narrower;
+  }
+  // A side branch cannot lower the price of its trunk. The trunk looks up its own
+  // preferred successor, so its price never depends on this branch.
+  const double floor = below < 0 ? 0.0 : priced(size_t(below), x);
+  double prev = floor;
+  int count = 0, index = 0;
+  for (int i = first; i >= 0; i = lines_[size_t(i)].wider) {
+    const Line& l = lines_[size_t(i)];
+    if (!read_at(l, x)) continue;
+    const double base = below < 0 ? 0.0 : prior(lines_[size_t(below)], x);
+    const double price = fit(l, x, base > prev ? prev / base : 1.0);
+    append_cost(pools_.data(), count, index++, price, l.recent);
+    prev = std::max(prev, price);
+    below = i;
+  }
+  index = 0;
+  size_t pool = 0;
+  for (int i = first; i >= 0; i = lines_[size_t(i)].wider) {
+    if (!read_at(lines_[size_t(i)], x)) continue;
+    quotes_[size_t(i)] = std::max(floor, pools_[pool].mean);
+    if (pools_[pool].last == index++) ++pool;
+  }
+  return quotes_[round];
+}
+
+double RoundCosts::priced(size_t round, double x) const {
+  if (quotes_[round] == 0.0)
+    quotes_[round] = read_at(lines_[round], x) ? measured(round, x) : interpolate(round, x);
+  return quotes_[round];
+}
+
 // A wider chain costs at least as much as the next narrower one, a tree at least as much as its trunk's
 // chain. An adaptive round stopped early teaches only the narrower width. Carry its price to the wider
 // one so the latter cannot stay cheap where neither pays. If the narrower round beats its prior, scale
 // the wider prior and the gap alike until the wider round's own readings tell us what it costs.
 // A round read at x passes over the narrower ones that were not; one that was not read there looks to the next
 // wider one that was.  (So neither waits on the other's price: this ends.)
-double RoundCosts::priced(size_t round, double x) const {
+double RoundCosts::interpolate(size_t round, double x) const {
   const Line& l = lines_[round];
-  const bool read = read_at(l, x);
-  int below = l.narrower, above = read ? -1 : l.wider;
-  while (read && below >= 0 && !read_at(lines_[size_t(below)], x)) below = lines_[size_t(below)].narrower;
+  int below = l.narrower, above = l.wider;
   while (above >= 0 && !read_at(lines_[size_t(above)], x)) above = lines_[size_t(above)].wider;
   const double own = prior(l, x), most = above >= 0 ? priced(size_t(above), x) : HUGE_VAL;
   if (below < 0) return std::min(l.a0 > 0 ? fit(l, x) : untimed_, most);
@@ -119,7 +159,7 @@ double RoundCosts::priced(size_t round, double x) const {
   // The priors can cover different contexts. Growth retained by the wider round alone already
   // enters its own fit. Adding it to the narrower round's measured growth would count it twice.
   const double gap = faster ? scale * std::max(0.0, own - rn) : std::clamp(own - rn, 0.0, std::max(0.0, l.a0 - n.a0));
-  return std::max(l.a0 > 0 ? fit(l, x, scale) : untimed_, read || (faster && l.s1 >= 1.0) ? pn : pn + gap);
+  return std::max(l.a0 > 0 ? fit(l, x, scale) : untimed_, faster && l.s1 >= 1.0 ? pn : pn + gap);
 }
 
 bool RoundCosts::learned(size_t round) const {
@@ -136,6 +176,7 @@ double RoundCosts::cost(size_t round, int context) const {
   std::lock_guard<std::mutex> lock(mu_);
   if (round >= lines_.size()) return 1.0;
   if (!learns_) return lines_[round].a0 > 0 ? prior(lines_[round], x_of(context)) : untimed_;
+  std::fill(quotes_.begin(), quotes_.end(), 0.0);
   return priced(round, x_of(context));
 }
 
@@ -144,7 +185,13 @@ bool RoundCosts::observe(size_t round, int context, double ms) {
   if (!learns_ || round >= lines_.size() || !(ms > 0) || !std::isfinite(ms)) return false;
   Line& l = lines_[round];
   if (!(l.a0 > 0)) l.load = l.a0 = ms;
+  std::fill(quotes_.begin(), quotes_.end(), 0.0);
   const double x = x_of(context), said = priced(round, x), y = std::clamp(ms, said / kClip, said * kClip);
+  // Discount the weight in a conflict across widths. Keep a positive weight even
+  // after a long absence, without forgetting the width's own fit or measured range.
+  for (Line& other : lines_)
+    other.recent = std::max(std::numeric_limits<double>::epsilon(), kKeep * other.recent);
+  l.recent += 1;
   l.reach = std::max(x, kKeep * l.reach);
   l.s1 = kKeep * l.s1 + 1;
   l.sx = kKeep * l.sx + x;
@@ -181,7 +228,7 @@ void RoundCosts::layout_changed() {
       l.prior_reach = l.reach;
     }
     l.a0 = l.load;
-    l.reach = l.s1 = l.sx = l.sxx = l.sy = l.sxy = 0.0;
+    l.recent = l.reach = l.s1 = l.sx = l.sxx = l.sy = l.sxy = 0.0;
   }
 }
 

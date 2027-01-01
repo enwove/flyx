@@ -264,6 +264,12 @@ round gives a reading. Where the load used equations, a chain verifying as many 
 lookup can lower the lookup prices in proportion. Only a device time counts. The first lookup
 measurement fixes the prior scale for all widths until the layout changes.
 
+When measured round times disagree on the order of widths, `RoundCosts` pools the conflicting
+prices along a chain. Each reading ages the weights of all widths in that pool. This lets frequent
+warm rounds outweigh a narrow round last seen during cold fills. Each width keeps its own fit
+across contexts. Widths without enough readings at this context interpolate between the pooled
+prices, and a tree still costs at least as much as its trunk.
+
 Before the first output the round launched with none in flight is chosen by the objective too
 (`plan::first_output_round`): the expected time until a round shows that output, at its weight, against what the round
 gives up in tokens a millisecond, the host's turn after each round counted in both. At weight 0 it is the fastest round
