@@ -1957,6 +1957,33 @@ int main() {
     check(other->lookup_entries(false, &reads, &due) && due == 0.0 && near(reads, 10.0),
           "  which is counted as one outside lookup's rounds");
   }
+  // A new match that just paid can stop paying once its very first draft misses.
+  {
+    const std::vector<int> widths = {0}, drafters = {-1}, lookup_w = {3};
+    const std::vector<double> cost = {10.0}, lookup_ms = {20.6};
+    SharedTokens seen;
+    seen.resize(widths.size());
+    seen.lookup_add(0, 0, 1.0, 16, 16 * 0.4);  // the engine already probed
+    RoundChooser c;
+    c.configure(&widths, &drafters, &cost, &lookup_w, nullptr, &lookup_ms, nullptr, &seen);
+    c.begin(true);
+    auto t = range(1000, 100);
+    append(&t, range(5000, 10));
+    for (int i = 0; i < LookupDrafter::kMinN; ++i) {
+      const auto plain = c.next(t, 0);
+      t.push_back(1000 + i);
+      c.result(plain, true, 0, t, 0, true);
+    }
+    const auto copy = c.next(t, 0);
+    check(copy.lookup, "a six-token match pays before the miss");
+    t.push_back(9000);
+    c.result(copy, true, 0, t, 0, true);
+    const auto ahead = c.next(t, 0);
+    const auto at = behind(c, ahead);
+    check(!ahead.lookup && at.lookup_chance > 0 && !lookup_faster(at) &&
+              plan::in_flight_choice(at, {.turn_ms = 0.005}).limit == 2,
+          "a new match is priced with the miss just seen, so the next launch need not wait");
+  }
   // The lookup round taken to be due is the one the read would launch: a wide one once wide rounds are ready, a
   // narrower one where only that pays; a round behind that the widest narrow one does not beat is held for it.
   {

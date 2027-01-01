@@ -131,8 +131,7 @@ void RoundChooser::begin(bool lookup, bool wide, bool adaptive) {
   missed_.fill(0.0);
   entry_reads_ = {kStartPriorReads, kEntryPriorReads};
   entry_due_ = {kStartPriorDue, kEntryPriorDue};
-  entry_tokens_.assign(lookup_on_ ? lookup_widths_->size() : 0, 0.0);
-  entry_weight_ = 0.0;
+  entry_lengths_.fill(0.0);
   for (size_t s = 0; shared_ && s < 2; ++s) shared_->lookup_entries(s == 0, &entry_reads_[s], &entry_due_[s]);
   first_read_ = true;
   shadow_at_ = 0;
@@ -199,9 +198,8 @@ void RoundChooser::note_entry(bool due, bool probe) {
     shared_->lookup_entry_add(first_read_, one, kLookDecay, first_read_ ? kStartPriorReads : kEntryPriorReads,
                               first_read_ ? kStartPriorDue : kEntryPriorDue);
   if (!first_read_ && due && !probe) {
-    entry_weight_ = kLookDecay * entry_weight_ + 1.0;
-    for (size_t k = 0; k < entry_tokens_.size(); ++k)
-      entry_tokens_[k] = kLookDecay * entry_tokens_[k] + lookup_tokens(k);
+    for (double& weight : entry_lengths_) weight *= kLookDecay;
+    entry_lengths_[size_t(proposal_copied_)] += 1.0;
   }
 }
 
@@ -253,8 +251,14 @@ plan::RoundQuote RoundChooser::lookup_quote(size_t k, bool before_read) const {
   if (!before_read) return {ms, lookup_tokens(k)};
   if (first_read_ || probe_due_ || lookup_mode_ || wide_ready()) return {ms, lookup_tokens(k, true)};
   // A new match need not continue a long copy. Count the shortest global match once beside the entries seen.
-  const double prior = copy_tokens(LookupDrafter::kMinN, (*lookup_widths_)[k]);
-  return {ms, (prior + entry_tokens_[k]) / (1.0 + entry_weight_)};
+  const int width = (*lookup_widths_)[k];
+  double tokens = copy_tokens(LookupDrafter::kMinN, width), weight = 1.0;
+  for (size_t i = 0; i < entry_lengths_.size(); ++i) {
+    if (!entry_lengths_[i]) continue;
+    tokens += entry_lengths_[i] * copy_tokens(int(i), width);
+    weight += entry_lengths_[i];
+  }
+  return {ms, tokens / weight};
 }
 
 int RoundChooser::lookup_pick(int max_lookup, bool before_read) const {

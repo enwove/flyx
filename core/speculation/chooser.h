@@ -386,10 +386,9 @@ class RoundChooser {
   std::array<double, 2> entry_reads_{kStartPriorReads, kEntryPriorReads};
   std::array<double, 2> entry_due_{kStartPriorDue, kEntryPriorDue};
   bool first_read_ = true;  // the reply's next read learned from is its first
-  // What a lookup round would give at a new match past the first read. Each width keeps its expected tokens at
-  // the reply's recent entries into copying, measured before the next round can confirm or break the match.
-  std::vector<double> entry_tokens_;
-  double entry_weight_ = 0.0;
+  // Match lengths at recent entries into copying. The next round can change the odds of continuing any of
+  // them, so keep the lengths and price them at today's odds. The shortest global match counts once.
+  std::array<double, LookupDrafter::kCopyMost + 1> entry_lengths_{};
   void note_entry(bool due, bool probe);
   static size_t copy_bucket(int copied) {
     return copied < 8 ? 0 : copied < 16 ? 1 : copied < 32 ? 2 : copied < 64 ? 3 : 4;
