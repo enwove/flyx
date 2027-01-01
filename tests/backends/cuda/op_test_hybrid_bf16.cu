@@ -1,12 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A round's experts held as bf16 rows with the CPU's workers beside the GPU (hybrid.cu, moe.cu k_hybrid_finish_bf16,
-// hybrid_pool.h, cold_bf16.cpp), as moe_layer runs it (regions/moe.cpp hybrid_experts): hybrid_publish hands the
-// workers part of the experts whose groups stand in host memory, the round's kernels take the other pairs through the
-// groups' tables, and hybrid_wait and hybrid_finish land the workers'.  The activations, the down pairs and the round's
-// sum are bit for bit those of the round run on the GPU alone, whether the workers answer in time, refuse, or never
-// come (the GPU then computes the pairs itself): where an expert is computed changes no token.  That round itself is
-// held to float64 by op_test_inkling2.cu and op_test_nemochonk_moe.cu, whose fused activation this file holds to it
-// with moe_situ=exact as well.
+// A round's experts held as bf16 rows with the CPU's workers beside the GPU (hybrid.cu, moe_bf16.cu
+// k_hybrid_finish_bf16, hybrid_pool.h, cold_bf16.cpp), as moe_layer runs it (regions/moe.cpp hybrid_experts):
+// hybrid_publish hands the workers part of the experts whose groups stand in host memory, the round's kernels take the
+// other pairs through the groups' tables, and hybrid_wait and hybrid_finish land the workers'.  The activations, the
+// down pairs and the round's sum are bit for bit those of the round run on the GPU alone, whether the workers answer in
+// time, refuse, or never come (the GPU then computes the pairs itself): where an expert is computed changes no token.
+// That round itself is held to float64 by op_test_inkling2.cu and op_test_nemochonk_moe.cu, whose fused activation this
+// file holds to it with moe_situ=exact as well.
 #include "tests/backends/cuda/op_test.cuh"
 
 #include <chrono>

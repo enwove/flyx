@@ -761,7 +761,7 @@ void MoeRun::route() {
   // Option moe_pairs_f16: a prompt pass's down pairs in binary16 where every expert kernel of the pass writes them
   // so: the format is the layer's (its resident experts', else its cold ones'), not the path's, so the mapped, CPU and
   // generic paths round the same pairs the same way.  A layer with down biases keeps float32 pairs: the sums of
-  // binary16 pairs add no biases (moe.cu launch_weighted_sum).
+  // binary16 pairs add no biases (moe_rows.cu launch_weighted_sum).
   msc = moe_pairs16_view(f, msc, ps.round, R, L, msc16);
 }
 

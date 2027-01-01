@@ -106,7 +106,7 @@ And how many guessed experts a round asks L2 for before a sparse MoE
 (regions/rel_attention.cpp: rel_attn_layer), a
 one-row round ``guess_experts = 5`` and a round of more rows ``prefetch_experts
 = 6``; and from how many blocks at once a launch's weights are asked of L2 ahead
-of it (blocks_ahead in kernels/moe.cu: a block's requests reach L2
+of it (blocks_ahead in kernels/moe_ahead.cu: a block's requests reach L2
 one after another, so the blocks set the rate the bytes are asked at), a
 relative attention group's input projections ``ahead_blocks = 8`` (as the
 block starts), a gated delta net's output projection in GGML blocks
