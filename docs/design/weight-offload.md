@@ -255,11 +255,11 @@ the verifier's own token. A wider round can still win on the value of that prefi
 counts what remains of the source if this copy continues. An unrelated match has its own full estimate.
 Both verification and the comparison against a model round stop learning about the copy at that boundary.
 
-The clock for choosing a round measures from launch on an idle device, otherwise from the preceding read.
-If the host returns from a launch to find the round ahead already done, that read can be late by part of the
-next round. Only the elapsed time across the two is known. Through consecutive late reads the clock carries
-the start forward until a timely read. For one fixed plan this gives a single sample of the mean cost.
-Different plans or adaptive stops leave no individual price. The trace still gives each actual read interval.
+A launch can hold the host past the end of the round ahead. The reader can then see a long interval followed by
+a short one. For a queued round the clock uses the time between the two results' publication on the backend,
+at most the wall time since launch. An idle launch uses the wall time to a timely read. If that read was held
+up by the next launch there is no start on the backend clock to measure from, so it gives no price. The trace
+still reports each actual read interval.
 
 A repeated passage can help the model drafter too. When a model round runs where lookup had a new match, the
 planner observes what that plan gave at the same position. An adaptive stop counts what it gave, up to the width

@@ -152,7 +152,7 @@ void Generation::begin_rounds(bool more) {
   rounds.begin(e_->options().lookup && !every_ && cycle.empty(), wide, adaptive);
   sync_device_stops();
   in_flight_ = 0;
-  read_ms_ = 0;
+  can_time_round_ = false;
   decide_anew();
   tokens_until_shown_ = e_->unified_planner().reply_estimates().tokens_until_shown;
   trace_read_ms_ = 0;
@@ -226,9 +226,6 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
   prepare_round(&round, masked, again, &params, &plan);
   const double launching = os::now_ms();
   LaunchedRound went{round, {}, static_cast<int>(s_->tokens().size()), in_flight_ == 0};
-  // After an untimed run (e.g. a capture) a finished predecessor gives us a fresh start at launch.
-  if (in_flight_ > 0 && alone_ && !batched_ && (launched_[0].job.captured || launched_[0].span == 0))
-    went.idle = device_ready();
   RoundLaunch call;
   {
     std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
@@ -253,7 +250,7 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
   }
   if (call.rc != 0) return refused("launch", call.rc);
   // A capture can also hold the host past the end of the round ahead.
-  if (call.job.captured && in_flight_ > 0) read_ms_ = 0;
+  if (call.job.captured && in_flight_ > 0) can_time_round_ = false;
   if (!call.job.captured && alone_ && !batched_ && e_->generations() == 1) {
     // With the device this generation's alone, the round begins now or as the round ahead ends by its price.
     if (went.idle)
@@ -266,7 +263,7 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
     if (turn_from_ms_ > 0) planner.note_host_turn(launching - turn_from_ms_);
     // The read of the round ahead waits for this launch only where that round has ended by the time it returns, and
     // only from its end on.
-    if (in_flight_ > 0) launched_[0].held = went.idle || device_ready();
+    if (in_flight_ > 0) launched_[0].held = device_ready();
     if (in_flight_ > 0 && went.began_ms > 0) {
       const double held_ms = launched_[0].held ? std::max(0.0, os::now_ms() - went.began_ms) : 0.0;
       planner.note_read_late(e_->plan_allocator().decode_ring(), round.drafter >= 0,
@@ -424,15 +421,12 @@ void Generation::stage_reply() {
   stage_due_ = false;
 }
 
-// A round launched behind another takes the time between their reads, including the host's part. A round launched
-// alone takes the time from its launch. Skip the first read since the rounds began or the device was shared: earlier
-// work can still be running. The generation epoch also excludes a session that began or ended while this round ran.
+// A queued launch can hold the reader past the preceding round's end. Measure consecutive
+// publications on the backend clock, never across an idle gap between launches. The first read
+// after sharing still tells no price: earlier work could have been running at launch.
 bool Generation::read_round(ReadRound* out) {
   out->was = launched_[0];
   const LaunchedRound& was = out->was;
-  const bool behind = read_ms_ > 0 && was.job.launched_ms < read_ms_;
-  const bool idle = read_ms_ > 0 && was.idle;
-  const bool timed = alone_ && !batched_ && !was.job.captured && (behind || idle);
   const double asked_at = os::now_ms();
   if (const int rc = api_->read(s_->seq(), &out->r); rc != 0) return refused("read", rc);
   if (!read_round_logprobs(out->r, out->logprobs)) return false;
@@ -441,31 +435,35 @@ bool Generation::read_round(ReadRound* out) {
   if (memory_moved_) out->device_ms.reset();  // time waiting on displaced pages is not the layout's
   out->ran = ran_as(was.round, out->r);
   const bool unshared = e_->generations() == 1 && e_->generation_epoch() == was.epoch;
-  const bool known = timed && unshared && out->r.n_tokens > 0 && was.span > 0;
-  const double from = was.span > 1 ? was.span_start_ms : (was.idle ? was.job.launched_ms : read_ms_);
-  if (known && !was.held) out->took_ms = (read_at - from) / was.span;
-  if (in_flight_ > 1 && alone_ && !batched_ && !launched_[1].job.captured) {
-    LaunchedRound& next = launched_[1];
-    if (!unshared) {
-      next.span = 0;
-    } else if (!was.held) {
-      next.began_ms = read_at;
-    } else if (!next.idle) {
-      // A launch that holds a read can shift time between the two rounds. Only their sum is known.
-      // Carry it to the next timely read, where it gives one mean cost if every round ran the same plan.
-      const bool same = !was.round.adaptive && !next.round.adaptive && was.round.lookup == next.round.lookup &&
-                        was.round.index == next.round.index;
-      next.span = known && same ? was.span + 1 : 0;
-      next.span_start_ms = from;
-      // Only for estimating how long the next launch holds its read, use the cadence between reads.
-      const double ended = behind && was.began_ms > 0 ? was.began_ms + (read_at - read_ms_) : next.began_ms;
-      next.began_ms = std::max(next.job.launched_ms, std::min(ended, read_at));
+  if (alone_ && !batched_ && unshared) {
+    double ms = 0.0;
+    if (!was.job.captured) {
+      const double since_launch = read_at - was.job.launched_ms;
+      if (was.previous_ns && out->r.completed_ns > was.previous_ns) {
+        // The predecessor may already have finished when the host came back to launch this one.
+        const double between = double(out->r.completed_ns - was.previous_ns) * 1e-6;
+        ms = std::min(between, since_launch);
+      } else if (was.idle && !was.held) {
+        ms = since_launch;
+      }
+      // Keep DeviceClock's exclusions for the layout, including other work on the device.
+      if (out->device_ms && ms > 0) out->device_ms = ms;
+      else if (was.held) out->device_ms.reset();
+      if (can_time_round_ && out->r.n_tokens > 0) out->took_ms = ms;
+    }
+    if (in_flight_ > 1 && !launched_[1].job.captured) {
+      LaunchedRound& next = launched_[1];
+      next.previous_ns = out->r.completed_ns;
+      if (!was.held)
+        next.began_ms = read_at;
+      else if (was.began_ms > 0 && ms > 0)
+        next.began_ms = std::clamp(was.began_ms + ms, next.job.launched_ms, read_at);
     }
   }
   std::copy(launched_ + 1, launched_ + in_flight_, launched_);
   --in_flight_;
   out->interval_ms = read_at - (trace_read_ms_ > 0 ? trace_read_ms_ : decoding_ms_);
-  read_ms_ = read_at;
+  can_time_round_ = true;
   decide_anew();
   turn_from_ms_ = read_at;
   trace_read_ms_ = read_at;

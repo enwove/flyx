@@ -2066,11 +2066,15 @@ flyx_backend_api on_timed_device(const flyx_backend_api* reference) {
   };
   mock.graph_capture_attempts = [](const flyx_seq*) { return timed_device.captured; };
   mock.read = [](flyx_seq* s, flyx_round_result* r) {
+    double completed = 0;
     if (std::deque<double>& over = timed_device.over[s]; !over.empty()) {
-      TimedDevice::now_ms = std::max(TimedDevice::now_ms.load(), over.front());
+      completed = over.front();
+      TimedDevice::now_ms = std::max(TimedDevice::now_ms.load(), completed);
       over.pop_front();
     }
-    return timed_device.cpu->read(s, r);
+    const int rc = timed_device.cpu->read(s, r);
+    if (rc == 0) r->completed_ns = uint64_t(std::llround(completed * 1e6));
+    return rc;
   };
   mock.ready = [](flyx_seq* s) {
     const std::deque<double>& over = timed_device.over[s];
@@ -2092,7 +2096,7 @@ void check_round_costs_beside_launches(const char* model, EngineOptions eo) {
   eo.lookup = false;
   struct Case { double launch; int rounds; int samples; bool mixed = false; };
   for (const auto [launch, rounds, samples, mixed] :
-       {Case{1.0, 2, 2}, Case{3.0, 2, 1}, Case{3.0, 3, 1}, Case{3.0, 5, 2}, Case{3.0, 2, 0, true}}) {
+       {Case{1.0, 2, 2}, Case{3.0, 2, 1}, Case{3.0, 3, 2}, Case{3.0, 5, 4}, Case{3.0, 2, 1, true}}) {
     const auto mock = on_timed_device(cpu);
     timed_device.launch_ms = launch;
     flyx_test_delegate(&mock);
@@ -2122,16 +2126,19 @@ void check_round_costs_beside_launches(const char* model, EngineOptions eo) {
           "a first round alone, then successive launches behind it");
     if (mixed)
       check(!reads.empty() && reads.front().round != reads.back().round, "the last launch runs a different plan");
-    if (launch == 3.0 && rounds == 2)
+    if (launch == 3.0 && rounds == 2) {
       check(reads.size() == 3 && reads[1].interval_ms == 6.25 && reads[2].interval_ms == 2.0,
             "the trace still reports when each read returned");
+      check(reads.size() == 3 && reads[1].took_ms == 0 && reads[2].took_ms == TimedDevice::kRoundMs,
+            "only the queued round has two known endpoints");
+    }
     int timed = 0;
     for (const auto& r : reads) {
       if (r.took_ms > 0) ++timed;
       check(r.took_ms == 0 || r.took_ms == TimedDevice::kRoundMs,
             "a launch must not shift cost between rounds: " + std::to_string(r.took_ms));
     }
-    check(timed == samples, "only like rounds can share a cost across late reads");
+    check(timed == samples, "each queued round has its own cost even across late reads and changes of plan");
   }
   flyx_test_delegate(nullptr);
 }
