@@ -1,10 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A pass's evictions (backends/cuda/runtime/paged/evict_schedule.h): each one's first write step from the pass's
 // writes into the bytes its object holds, Decision 3's tier route, segments of at least 64 MiB fenced at their
-// earliest write, segments in flight across passes, and a phase switch's in-place swaps as TransferEngine's online
-// batches
-// (transfer_engine.h: cross-lane waits, deferred host work, recovery after a failure, every completion order of a
-// sole-copy swap with a shared pinned span), on a backend whose completions the test decides.  No GPU.
+// earliest write, and a phase switch's in-place swaps as TransferEngine's online batches (transfer_engine.h: cross-lane
+// waits, deferred host work, recovery after a failure, every completion order of a sole-copy swap with a shared pinned
+// span), on a backend whose completions the test decides.  No GPU.
 #include "backends/cuda/runtime/paged/evict_schedule.h"
 #include "backends/cuda/runtime/paged/transfer_engine.h"
 
@@ -176,32 +175,6 @@ void test_first_write_steps() {
   }
   check(exact, "random slots and writes: each slot's first write step is the earliest write that meets it");
   check(fenced, "random slots and writes: no segment is written before its fence");
-}
-
-void test_tracker_multi_pass() {
-  paged::EvictFenceTracker t;
-  const auto pass1 = paged::build_evict_segments({evict(1, 0, 64, 2), evict(2, 64, 64, 4)});
-  const uint64_t e1 = t.arm(pass1);
-  check(t.pending_count() == 2, "pass 1 armed");
-  // Pass 2 evicts object 1 again (reloaded in between) from other slot bytes, and object 3.
-  const auto pass2 = paged::build_evict_segments({evict(1, 256, 64, 1), evict(3, 0, 64, 3)});
-  const uint64_t e2 = t.arm(pass2);
-  check(e2 == e1 + 1 && t.pending_count() == 4, "pass 2 re-arms beside pass 1");
-  auto p1 = t.pending_for_object(1);
-  check(p1.size() == 2 && p1[0].epoch == e1 && p1[1].epoch == e2, "object 1 waits on both passes' segments");
-  check(t.pending_overlapping(10 * MiB, 11 * MiB).size() == 2, "bytes [0,64) pending in both passes");
-  check(!t.complete({e2, 7}), "an unknown segment index is refused");
-  check(!t.complete({99, 0}), "an unknown pass is refused");
-  check(t.complete({e1, 0}), "pass 1's first segment completes");
-  check(!t.complete({e1, 0}), "a completion seen twice is refused");
-  p1 = t.pending_for_object(1);
-  check(p1.size() == 1 && p1[0].epoch == e2, "only pass 2's segment holds object 1 now");
-  check(t.complete({e1, 1}) && t.pending_count() == 2, "pass 1 done: pass 2's pending");
-  check(!t.complete({e1, 1}), "a stale completion of a retired pass is refused");
-  check(t.pending_overlapping(10 * MiB, 11 * MiB).size() == 1, "only pass 2 still reads [0,64)");
-  check(t.complete({e2, 0}) && t.complete({e2, 1}) && t.pending_count() == 0, "pass 2 done: nothing pending");
-  check(t.arm({}) == e2 + 1 && t.pending_count() == 0, "a pass with no evictions arms nothing");
-  check(t.pending_for_object(1).empty(), "no pending host reads");
 }
 
 // ---- In-place swaps: TransferEngine's online batches ----
@@ -555,7 +528,6 @@ int main() {
   test_segments();
   test_index_queries();
   test_first_write_steps();
-  test_tracker_multi_pass();
   test_lane_waits();
   test_lane_deferred_work();
   test_lane_recover();

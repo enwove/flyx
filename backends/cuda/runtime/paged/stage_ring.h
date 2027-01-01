@@ -6,7 +6,7 @@
 // and unregistering it stalls the streams.)
 #pragma once
 
-#include "backends/cuda/runtime/paged/evict_bridge.h"
+#include "backends/cuda/runtime/paged/evictions.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/step_copies.h"
@@ -33,7 +33,7 @@ class StageRing {
   StageRing(ObjectTable& table, HostTransferEngine& engine, StepCopies& copies, StepTrace& trace, StepExecStats& stats)
       : table_(table), engine_(engine), copies_(copies), trace_(trace), stats_(stats) {}
 
-  void set_evict_bridge(EvictFenceBridge* bridge) { evict_bridge_ = bridge; }
+  void set_evictions(Evictions* evictions) { evictions_ = evictions; }
 
   // Whether the ring there is holds what the lists' passes stage; makes one of the size they say.
   bool fits(const StepLists& lists) const;
@@ -107,7 +107,7 @@ class StageRing {
   StepCopies& copies_;
   StepTrace& trace_;
   StepExecStats& stats_;
-  EvictFenceBridge* evict_bridge_ = nullptr;
+  Evictions* evictions_ = nullptr;
 
   std::vector<Item> items_;
   std::unordered_set<int> objects_;  // the items'

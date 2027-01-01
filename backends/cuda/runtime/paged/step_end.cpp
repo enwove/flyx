@@ -195,7 +195,7 @@ void StepExecutor::end_step(size_t step_index) {
     mark_end(FenceStream::kCompute, trace_.span(step_, &StepTrace::Spans::compute));
     StepEnd(*this).run();
     // Reclaim any newly completed pulls and evictions, and refill the staging ring ahead of the GPU.
-    if (evict_bridge_) evict_bridge_->poll_evictions();
+    if (evictions_) evictions_->poll();
     stage_.fill(step_);
   } catch (...) {
     state_ = PassState::Aborted;

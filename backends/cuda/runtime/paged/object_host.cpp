@@ -15,10 +15,7 @@ namespace {
 
 // K/V and recurrent state keep the granules they need, in a range of their own, so a session's parts can be mapped and
 // given back without moving it; everything else is a span of an arena.
-bool keeps_own_range(const ObjectRecord& rec) {
-  return rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::kv_draft ||
-         rec.kind == ObjectClass::recurrent_state;
-}
+bool keeps_own_range(const ObjectRecord& rec) { return is_kv_or_state_kind(rec.kind); }
 
 // The span that holds `bytes` of an object: a weight's all of it, a step's scratch at least what it will grow to.
 HostSpanRequest span_for(const ObjectRecord& rec, size_t bytes) {

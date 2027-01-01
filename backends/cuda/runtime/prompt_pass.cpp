@@ -297,7 +297,7 @@ int PromptPass::clear_buffers() {
     if (p_->owned_prefill_alloc != m_->paged->objects().arena().ptr() + at)
       carve_pool_prefill(m_, p_, p_->max_rows);
     if (p_->owned_prefill_pool_bytes > 0) {
-      m_->paged->wait_evict_fences_for_range(s_->st, at, at + p_->owned_prefill_pool_bytes);
+      m_->paged->evictions().before_write(s_->st, at, at + p_->owned_prefill_pool_bytes);
       CK(cudaMemsetAsync(p_->owned_prefill_alloc, 0, p_->owned_prefill_pool_bytes, s_->st));
     }
   } else if (!own_buffers_ && m_->prefill_dirty && m_->prefill_zero_ptr && m_->prefill_zero_bytes > 0) {

@@ -107,7 +107,7 @@ std::vector<TailPreloadItem> slots_to_fill(const PagedRuntime& rt, const PagedWe
   const auto hosts = build_weight_host_map(st, tbl);
   std::vector<TailPreloadItem> slots;
   std::vector<TailSlotSpan> spans;
-  for (const PagedRuntime::PoolSlot& slot : rt.decode_pool_weights()) {
+  for (const PoolSlot& slot : rt.decode_pool_weights()) {
     if (rt.is_pool_contents_valid(slot.tid, slot.bytes)) continue;
     const auto host = hosts.find(slot.tid);
     if (host == hosts.end() || !host->second.ptr) continue;
@@ -234,14 +234,12 @@ void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step) {
     std::vector<void*> after;
     if (wait_ev) after.push_back(wait_ev);
     if (wait_wb_ev) after.push_back(wait_wb_ev);
-    for (cudaEvent_t ev : rt.collect_evict_events_for_range(item.pool_offset, item.pool_offset + item.bytes))
+    for (cudaEvent_t ev : rt.evictions().events_before_write(item.pool_offset, item.pool_offset + item.bytes))
       after.push_back(ev);
-    if (rt.has_pending_eviction_for_object(item.tid)) {
-      if (item.gpu_accessible) {
-        for (cudaEvent_t ev : rt.collect_evict_events_for_object(item.tid)) after.push_back(ev);
-      } else {
-        rt.wait_evict_for_object(item.tid, nullptr, /*host_cpu_read=*/true);
-      }
+    if (item.gpu_accessible) {
+      for (cudaEvent_t ev : rt.evictions().events_before_read(item.tid)) after.push_back(ev);
+    } else {
+      rt.evictions().before_cpu_read(item.tid);
     }
     // A slot touching a final-step release cannot be issued until after end_step has tracked that source.
     rt.executor().tail_writes(item.pool_offset, item.bytes);

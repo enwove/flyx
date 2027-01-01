@@ -19,7 +19,6 @@ namespace flyx::cuda::paged {
 
 namespace {
 
-using PoolSlot = PagedRuntime::PoolSlot;
 
 void check_arrays(const PlanInput& plan) {
   if (plan.pull_ahead < 0) refuse_plan<std::invalid_argument>("pull_ahead must be at least 1");
@@ -166,7 +165,7 @@ class PlanTranslator {
     tp_.weights_stay = stay_ != nullptr;
 
     PlanObjectIds ids = register_objects();
-    const PlanObjects objects(rt_.table_, rt_.session_of_, rt_.active_classes_mask_, plan_.session_id, ids);
+    const PlanObjects objects(rt_.table_, rt_.sessions_.owners(), rt_.active_classes_mask_, plan_.session_id, ids);
     const PlanSteps steps = read_steps(objects);
     read_residents(objects);
     lay_out_pool();
@@ -189,7 +188,7 @@ class PlanTranslator {
  private:
   // Everything a refusal can find in the objects is checked before the first of them enters the table.
   PlanObjectIds register_objects() {
-    check_plan_objects(plan_, rt_.table_, rt_.session_of_, rt_.active_classes_mask_);
+    check_plan_objects(plan_, rt_.table_, rt_.sessions_.owners(), rt_.active_classes_mask_);
     check_step_workspaces(plan_);
     if (rt_.workspace_id_ >= 0 && plan_.max_workspace_bytes > 0 && !plan_.loads()) {
       const size_t need = vmm::round_up(size_t(plan_.max_workspace_bytes), granule_);
@@ -374,10 +373,7 @@ class PlanTranslator {
     }
   }
 
-  bool pool_bytes_valid() const {
-    const uintptr_t base = uintptr_t(rt_.table_.arena().ptr());
-    return base != 0 && base == rt_.pool_valid_va_base_;
-  }
+  bool pool_bytes_valid() const { return rt_.contents_.is_at(rt_.table_.arena().ptr()); }
 
   // A weight whose bytes are nowhere but in the pool.
   static bool only_in_pool(const ObjectRecord& rec) {
@@ -395,7 +391,7 @@ class PlanTranslator {
       tp_.prev_pool_by_tid[int(i)] = slot;
     }
     if (!pool_bytes_valid()) return;
-    for (const auto& [tid, slot] : rt_.pool_valid_contents_) {
+    for (const auto& [tid, slot] : rt_.contents_.slots()) {
       if (tp_.prev_pool_by_tid.count(tid) != 0 || !objects.active(tid) || !only_in_pool(objects[tid])) continue;
       if (slot.bytes == 0 || slot.offset + slot.bytes > tp_.prev_arena_mapped) continue;
       tp_.prev_high_zone_single_copy[tid] = slot;
@@ -426,11 +422,8 @@ class PlanTranslator {
       const size_t end = slot.offset + slot.bytes;
       if (need == 0 || slot.bytes < need || end > mapped_end) continue;
       if (slot.offset < tp_.arena_end && tp_.arena_begin < end) continue;
-      const auto valid = rt_.pool_valid_contents_.find(tid);
-      if (valid == rt_.pool_valid_contents_.end() || valid->second.offset != slot.offset ||
-          valid->second.bytes < need) {
-        continue;
-      }
+      const PoolSlot* const held = rt_.contents_.find(tid);
+      if (!held || held->offset != slot.offset || held->bytes < need) continue;
       if (overlaps_another(tp_.pool_slots, slot) || overlaps_another(decode_slots, slot)) continue;
       tp_.high_zone_surviving[tid] = slot;
       ++tp_.high_zone_surviving_count;

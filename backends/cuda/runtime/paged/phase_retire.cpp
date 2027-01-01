@@ -121,7 +121,7 @@ class PhaseSwitch::Retirement {
   void back_segments(const std::vector<EvictSegment>& segs);
 
   // The pool slot a wave of the in-place swaps (PoolSwaps) evicts `old` from; null: it is saved here.
-  const PagedRuntime::PoolSlot* wave_slot(const StepPiece& old, const ObjectRecord& rec, HostTier tier) const;
+  const PoolSlot* wave_slot(const StepPiece& old, const ObjectRecord& rec, HostTier tier) const;
   // Backs the retiring weights in one batch a tier, pinned while the cap holds them, the ones the pass pulls from there
   // first.  Each one's tier goes to tier_.
   void back_weights();
@@ -242,8 +242,8 @@ void PhaseSwitch::Retirement::evict_during_pass() {
   sw_.pending_async_evict_segments_ = std::move(segs);
 }
 
-const PagedRuntime::PoolSlot* PhaseSwitch::Retirement::wave_slot(const StepPiece& old, const ObjectRecord& rec,
-                                                                  HostTier tier) const {
+const PoolSlot* PhaseSwitch::Retirement::wave_slot(const StepPiece& old, const ObjectRecord& rec,
+                                                    HostTier tier) const {
   if (!rp_.can_use_arena_inplace || !rp_.has_pinned_promote || tier != HostTier::pinned || old.offset != 0 ||
       old.bytes == 0 || rec.has_host_backing()) {
     return nullptr;
@@ -383,7 +383,6 @@ void PhaseSwitch::retire(ReservePlan& rp) {
 }
 
 void PhaseSwitch::plan_relocations(ReservePlan& rp) {
-  using PoolSlot = PagedRuntime::PoolSlot;
   std::vector<PoolSlot> next_slots(tp_.pool_slots.empty() ? 0 : rt_.table_.size());  // by table id (tid < 0: none)
   for (const auto& slot : tp_.pool_slots) next_slots.at(size_t(slot.tid)) = slot;
   auto next_slot = [&](int tid) {
@@ -397,16 +396,16 @@ void PhaseSwitch::plan_relocations(ReservePlan& rp) {
   const auto returned = rt_.executor_.take_return_sources();
   if (rp.can_use_arena_inplace && rt_.has_plan() && rt_.plan_phase() == 0u && rp.phase == 1u && !tp_.weights_stay) {
     for (const auto& src : returned) {
-      PoolSlot* const dst = next_slot(src.object);
-      if (!dst || tp_.prev_pool_by_tid.count(src.object) || dst->bytes != src.bytes || dst->offset == src.offset ||
+      PoolSlot* const dst = next_slot(src.tid);
+      if (!dst || tp_.prev_pool_by_tid.count(src.tid) || dst->bytes != src.bytes || dst->offset == src.offset ||
           src.offset > tp_.prev_arena_mapped || src.bytes > tp_.prev_arena_mapped - src.offset ||
-          has_valid_pool_slot(src.object, dst->offset, dst->bytes))
+          has_valid_pool_slot(src.tid, dst->offset, dst->bytes))
         continue;
-      const auto& rec = rt_.table_.get(src.object);
+      const auto& rec = rt_.table_.get(src.tid);
       if (!is_weight_object_kind(rec.kind) || rec.release_host_on_move || rec.logical_bytes != src.bytes ||
           !rec.host_range_valid(0, src.bytes))
         continue;
-      rp.d2d_reloc.push_back({src.object, src.offset, dst->offset, src.bytes, false, true});
+      rp.d2d_reloc.push_back({src.tid, src.offset, dst->offset, src.bytes, false, true});
       dst->tid = -1;  // two live copies can be released on the same step, but only one can supply the slot
     }
   }

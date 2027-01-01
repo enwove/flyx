@@ -165,10 +165,8 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   try {
     const Timer timed(trace_.ms(&Pass::start_ms));
     if (compute_stream_) mark_start(FenceStream::kCompute, trace_.pass_span());
-    if (lists.carried_prefill_bytes > 0 && compute_stream_ && evict_bridge_) {
-      evict_bridge_->wait_evict_fences_for_range(compute_stream_, lists.arena_begin,
-                                                 lists.arena_begin + lists.carried_prefill_bytes);
-    }
+    if (evictions_)
+      evictions_->before_write(compute_stream_, lists.arena_begin, lists.arena_begin + lists.carried_prefill_bytes);
     preallocate_stage_ring(lists);
     stage_.start(lists);
     stage_.fill(step_);
@@ -215,8 +213,8 @@ void StepExecutor::acquire(const StepEntry& step) {
   const StepPiece workspace = lists_->workspace(step);
   const auto hold = [&](const StepPiece& p) {
     if (p.in_arena()) check_arena(p.arena_offset, p.bytes, table_.get(p.object).name);
-    if (p.in_arena() && evict_bridge_)
-      evict_bridge_->wait_evict_fences_for_range(compute_stream_, p.arena_offset, p.arena_offset + p.bytes);
+    if (p.in_arena() && evictions_)
+      evictions_->before_write(compute_stream_, p.arena_offset, p.arena_offset + p.bytes);
     held_.acquire(p, step_, step_);
   };
   for (const StepPiece& p : step.allocate) check_range(p, "allocate");
@@ -290,7 +288,7 @@ void StepExecutor::issue_next_pull() {
 }
 
 void StepExecutor::tail_writes(size_t offset, size_t bytes) {
-  std::erase_if(return_sources_, [&](const PromotedArenaSlot& s) {
+  std::erase_if(return_sources_, [&](const PoolSlot& s) {
     return s.offset < offset + bytes && offset < s.offset + s.bytes;
   });
 }
@@ -308,7 +306,7 @@ void StepExecutor::finish_pass(bool return_to_decode) {
     if (compute_stream_) mark_end(FenceStream::kCompute, trace_.pass_span());
     CK(cudaStreamSynchronize(copy_stream_));
     if (compute_stream_) CK(cudaStreamSynchronize(compute_stream_));
-    if (evict_bridge_) evict_bridge_->drain_evictions();
+    if (evictions_) evictions_->drain();
     transfer_engine_.set_async_concurrency_limit(0);
   }
   copies_.settle_writes();
@@ -339,8 +337,9 @@ void StepExecutor::finish_pass(bool return_to_decode) {
                            std::to_string(first.piece.offset + first.piece.bytes) + ") acquired at step " +
                            std::to_string(first.step) + " for step " + std::to_string(first.for_step));
   }
-  if (!return_to_decode) return_sources_.clear();
-  else if (!promoted_.empty() && evict_bridge_) evict_bridge_->record_promoted_slots(promoted_);
+  if (return_to_decode) return;
+  return_sources_.clear();
+  promoted_.clear();
 }
 
 void StepExecutor::reset_pass() noexcept {
@@ -355,11 +354,12 @@ void StepExecutor::reset_pass() noexcept {
 
 void StepExecutor::abort_pass() noexcept {
   return_sources_.clear();
+  promoted_.clear();
   if (state_ == PassState::Idle) return;
   transfer_engine_.set_async_concurrency_limit(0);
   drain();
   // An object's only copy may be on its way out, its device memory already overwritten: that copy lands.
-  attempt([&] { if (evict_bridge_) evict_bridge_->drain_evictions(); });
+  attempt([&] { if (evictions_) evictions_->drain(); });
   attempt([&] { copies_.settle_pulls(); });
   // So do the write-backs, before their bounces go with the ring.
   attempt([&] { release_stage_ring(); });

@@ -65,6 +65,11 @@ inline bool is_weight_object_kind(ObjectKind k) {
          k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
 }
 
+// What a session writes for itself: it keeps its own addresses and never moves with the phase pool.
+inline bool is_kv_or_state_kind(ObjectKind k) {
+  return k == ObjectKind::kv_exact || k == ObjectKind::kv_draft || k == ObjectKind::recurrent_state;
+}
+
 // State the session keeps in its own memory in every phase, never a plane of the paged slots: kv_exact or
 // recurrent_state owned neither by a target visit nor by a drafter's paged planes -- a drafter cache the session holds
 // itself (OwnerKind::model), its other state.  walk() gives it no piece and no resident bytes whatever its Keep,

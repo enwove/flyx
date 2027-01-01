@@ -3180,7 +3180,7 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
   const auto* arena = rt.objects().arena().ptr();
   const size_t head_offset = size_t(rt.objects().current_device_ptr(tid_head) - arena);
   rt.executor().end_step(2);
-  rt.executor().finish_pass(/*return_to_decode=*/true);
+  rt.finish_pass(/*return_to_decode=*/true);
   EXPECT(rt.executor().stats().vmm.map_calls == 0 && rt.executor().stats().vmm.unmap_calls == 0);
 
   // Transition to decode (phase 1): eg0 stays on its fixed VA (session-resident across both phases), while the 4
@@ -6809,7 +6809,7 @@ void test_sparse_kv_home_moves_share_one_path() {
 }
 
 // Regression test: writing a decode weight into a shared-pool range (e.g. via tail_preload) must invalidate any
-// previously valid pool_valid_contents_ entry whose span overlaps that range, so a subsequent phase=1 publish never
+// entry of the pool's valid contents whose span overlaps that range, so a subsequent phase=1 publish never
 // mistakes overwritten bytes for valid resident contents of the earlier object.
 void test_mark_pool_contents_valid_invalidates_overlaps() {
   PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
@@ -6845,7 +6845,7 @@ void test_mark_pool_contents_valid_invalidates_overlaps() {
   EXPECT(rt.is_pool_contents_valid(tB, gran));
   EXPECT(rt.is_pool_contents_valid(tD, gran));
 
-  // Unbind A and B (simulating phase-0 retirement while leaving pool_valid_contents_ warm), then mark C valid at
+  // Unbind A and B (simulating phase-0 retirement while leaving the pool's contents valid), then mark C valid at
   // [gran/2, 5*gran/2) overlapping A, B, and D. All three overlapped entries must be invalidated while C becomes valid.
   tbl.unbind_resident_pool_range(tA);
   tbl.unbind_resident_pool_range(tB);
@@ -11632,7 +11632,7 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
 
     // 4. After finish_pass OR abort_pass: zero pending evictions, EVERY evicted single-copy weight is host_valid
     //    with 100% bit-exact CRC32 (never corrupted by 0xAA and never discarded on abort!).
-    EXPECT(!rt.has_pending_evictions());
+    EXPECT(!rt.evictions().any());
     for (int idx : evicted_objs) {
       const int tid = tids[size_t(idx)];
       const auto& rec = rt.objects().get(tid);
@@ -11667,7 +11667,7 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
 // Verifies:
 //  1) plan_stream_arena(..., decode_layout) + flatten_resource_plan(..., emit_promotions=true) tags promoted pulls;
 //  2) non-final pass finish_pass(false) and abort_pass() NEVER promote slots prematurely;
-//  3) final pass finish_pass(true) promotes landed pulls directly into pool_valid_contents_ so enter_decode skips
+//  3) final pass finish_pass(true) makes landed pulls valid in the pool, so enter_decode skips
 //     Step C H2D for promoted weights, releases their single-copy host backing, and preserves bit-exact CRC32.
 void test_final_pass_inplace_promotion() {
   using namespace flyx::interfaces;
@@ -11842,7 +11842,7 @@ void test_final_pass_inplace_promotion() {
       exec.end_step(si);
     }
     if (mode == 0) exec.finish_pass(/*return_to_decode=*/false);
-    else if (mode == 2) exec.finish_pass(/*return_to_decode=*/true);
+    else if (mode == 2) rt.finish_pass(/*return_to_decode=*/true);
 
     // Re-enter decode and inspect diagnostics + bit-exact GPU contents!
     publish_flat(rt, flat_dec);
@@ -12727,6 +12727,66 @@ void test_d2h_ring_packs_jobs_in_order() {
     EXPECT(ring.bytes() == 0 && engine.transient_pinned_bytes() == 0);
   }
   CK(cudaFree(dev));
+}
+
+// Evictions beside a pass: a copy makes its object's host copy valid once it arrived; one that fails is reported once
+// and leaves the object without a host copy, and the next switch's evictions run as ever.
+void test_evictions_mark_only_what_arrived() {
+  PagePool dev_pool(/*host=*/false), host_pool(/*host=*/true);
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  const size_t g = dev_pool.granule();
+  table.arena().reserve(4 * g);
+  table.arena().ensure(2 * g);
+  CudaStream compute;
+  compute.create();
+  CK(cudaMemsetAsync(table.arena().ptr(), 0x11, g, compute));
+  CK(cudaMemsetAsync(table.arena().ptr() + g, 0x22, g, compute));
+  CK(cudaStreamSynchronize(compute));
+
+  const auto add = [&](HostTier tier) {
+    ObjectDesc d;
+    d.kind = ObjectClass::dense_weights;
+    d.va_bytes = d.logical_bytes = g;
+    d.planned_host_tier = tier;
+    const int id = table.add_object(d);
+    table.ensure_host_backing(id, g, tier);
+    return id;
+  };
+  const int pinned = add(HostTier::pinned), pageable = add(HostTier::pageable);
+  const auto whole = [&](int id, int value) {
+    const uint8_t* const host = table.get(id).host_ptr();
+    return table.get(id).host_range_valid(0, g) && host[0] == value && host[g - 1] == value;
+  };
+  HostTransferEngine engine;
+  {
+    TransferLanes lanes;
+    Evictions evictions(table, engine, lanes);
+    // No memory is mapped at the pageable one's source: its copy is refused.
+    evictions.start(build_evict_segments(
+        {{pinned, 0, g, 0, EvictTier::pinned}, {pageable, 3 * g, g, 1, EvictTier::pageable}}));
+    EXPECT(evictions.leaving(pinned) && evictions.leaving(pageable));
+    bool refused = false;
+    try {
+      evictions.drain();
+    } catch (const std::exception&) {
+      refused = true;
+    }
+    EXPECT(refused && !evictions.any());
+    evictions.drain();
+    EXPECT(!table.get(pageable).host_range_valid(0, g));
+
+    evictions.start(build_evict_segments(
+        {{pinned, 0, g, 0, EvictTier::pinned}, {pageable, g, g, 1, EvictTier::pageable}}));
+    evictions.before_write(compute, 0, 2 * g);  // after both are read
+    CK(cudaMemsetAsync(table.arena().ptr(), 0x33, 2 * g, compute));
+    evictions.before_cpu_read(pageable);
+    EXPECT(!evictions.leaving(pageable) && whole(pageable, 0x22));
+    evictions.drain();
+    EXPECT(!evictions.any() && whole(pinned, 0x11));
+    CK(cudaStreamSynchronize(compute));
+    engine.d2h_ring().release();
+  }
+  (void)cudaGetLastError();
 }
 
 // Destroying PagedRuntime while the pageable D2H eviction ring is warm (holding non-owning lanes_.stream(kD2H))
@@ -14364,6 +14424,7 @@ int main() {
       test_r2_object_table_indexes_arena_resolve_and_sparse_host_release);
   run("test_object_table_weight_changes_and_totals", test_object_table_weight_changes_and_totals);
   run("test_d2h_ring_packs_jobs_in_order", test_d2h_ring_packs_jobs_in_order);
+  run("test_evictions_mark_only_what_arrived", test_evictions_mark_only_what_arrived);
   run("test_paged_runtime_destructor_releases_warm_d2h_ring",
       test_paged_runtime_destructor_releases_warm_d2h_ring);
   run("test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind",

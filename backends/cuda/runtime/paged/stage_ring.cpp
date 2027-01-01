@@ -119,7 +119,7 @@ StageRing::Run StageRing::run_at(size_t i) const {
     const Item& next = items_[j];
     if (next.batch != first.batch || next.min_step >= 0 || next.piece.bytes != next.bytes) break;
     if (run.bytes + next.bytes > most || host(next.piece) != from + run.bytes) break;
-    if (evict_bridge_ && !evict_bridge_->poll_evict_object_ready(next.piece.object)) break;
+    if (evictions_ && evictions_->still_leaving(next.piece.object)) break;
     run.bytes += next.bytes;
     ++run.items;
   }
@@ -176,7 +176,7 @@ void StageRing::fill(int step) {
   while (next_ < items_.size()) {
     const Item& item = items_[next_];
     if (item.min_step > step) return;
-    if (evict_bridge_ && !evict_bridge_->poll_evict_object_ready(item.piece.object)) return;
+    if (evictions_ && evictions_->still_leaving(item.piece.object)) return;
     Run run = run_at(next_);
     const std::optional<size_t> at = room_for(&run);
     if (!at) {
@@ -205,8 +205,7 @@ void StageRing::stage_through(size_t last, const std::function<void()>& finish_t
       wait_for_oldest();
       at = room_for(&run);
     }
-    for (size_t i = 0; evict_bridge_ && i < run.items; ++i)
-      evict_bridge_->wait_evict_for_object(items_[next_ + i].piece.object, nullptr, /*host_cpu_read=*/true);
+    for (size_t i = 0; evictions_ && i < run.items; ++i) evictions_->before_cpu_read(items_[next_ + i].piece.object);
     stage(run, *at);
   }
 }
