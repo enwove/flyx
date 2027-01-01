@@ -142,6 +142,7 @@ class PrefixCache {
   const Session* taken_over(size_t n, const Session* keep, int capacity, const Choice& choice) const;
 
  private:
+  class Acquisition;
   struct Slot {
     std::unique_ptr<Session> s;
     uint64_t used = 0;
@@ -169,6 +170,7 @@ class PrefixCache {
     bool holds(const flyx_seq_size& size) const;
   };
   Room room() const;
+  static uint64_t unmapped_bytes(uint64_t host, uint64_t mapped) { return host > mapped ? host - mapped : 0; }
   // What the store may hold beside the sessions and `pending_host` more bytes (`pending_mapped` of them mapped).
   uint64_t cache_budget(uint64_t pending_host, uint64_t pending_mapped) const;
   // Returns false when a non-null `restore` could not be protected and budget fell back to an unprotected shrink.
