@@ -440,7 +440,9 @@ target_compile_definitions(flyx_app_support PRIVATE ${FLYX_VERSION_DEFS})
 flyx_for_size(flyx_app_support)
 # Both executables share the commands and server. Only the entry point registers built-in backends.
 add_library(flyx_cli_objects OBJECT
-    apps/flyx-cli/main.cpp apps/flyx-cli/bench_url.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp
+    apps/flyx-cli/main.cpp apps/flyx-cli/args.cpp apps/flyx-cli/commands.cpp apps/flyx-cli/chat.cpp
+    apps/flyx-cli/bench.cpp apps/flyx-cli/bench_url.cpp apps/flyx-cli/inspect.cpp apps/flyx-cli/solve_plan.cpp
+    apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp
     apps/flyx-server/main.cpp apps/flyx-server/openai_chat.cpp apps/flyx-server/activations.cpp
     apps/flyx-server/score.cpp
     apps/flyx-server/openai_responses.cpp apps/flyx-server/anthropic_messages.cpp

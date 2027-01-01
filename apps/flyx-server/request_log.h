@@ -24,7 +24,7 @@ class RequestLog;
 // before its stream began), as it is destroyed.  Used by one thread at a time: the one answering the request.
 class Recording {
  public:
-  Recording(RequestLog* log, ojson entry, double started_ms, std::shared_ptr<Job> job);
+  Recording(RequestLog* log, ojson entry, const ojson& body, double started_ms, std::shared_ptr<Job> job);
   ~Recording();
   Recording(const Recording&) = delete;
   Recording& operator=(const Recording&) = delete;
@@ -38,7 +38,8 @@ class Recording {
  private:
   RequestLog* log_;
   std::shared_ptr<Job> job_;
-  ojson entry_;  // id, api, model, started_at, stream, request: what was known when the job was submitted
+  ojson entry_;  // submitted metadata and fields collected as the job runs
+  std::string request_json_;  // the bounded request, serialized at submission while the job runs
   double started_ms_;
   double ttft_ms_ = -1;  // < 0 until the first reasoning, content or tool call
   std::string reasoning_, content_, error_;  // the text kept: a little past kStringBytes at most
@@ -86,7 +87,7 @@ class RequestLog {
 
  private:
   friend class Recording;
-  void add(ojson entry);
+  void add(std::string row);
 
   const bool enabled_;
   mutable std::mutex mu_;  // requests finish on many HTTP threads

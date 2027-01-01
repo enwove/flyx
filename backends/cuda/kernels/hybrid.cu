@@ -20,33 +20,28 @@ namespace {
 // while the mailbox's last generation is unanswered.  The CPU's pairs leave the GPU's ids (-1)
 // and take places in `out` job after job, each job's pairs in round order.
 __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPublish a) {
-  __shared__ int s_slot[kHybridPublishPairs], s_first[kHybridPublishPairs], s_rows[kHybridPublishPairs];
-  __shared__ int s_rank[kHybridPublishPairs], s_within[kHybridPublishPairs];
+  __shared__ int s_slot[kHybridPublishPairs], s_rows[kHybridPublishPairs], s_rank[kHybridPublishPairs];
   __shared__ int s_take, s_job_rows[kHybridMaxJobs], s_offset[kHybridMaxJobs + 1];
   const int M = a.rows * a.top_k, t = int(threadIdx.x);
-  for (int p = t; p < M; p += blockDim.x) s_slot[p] = a.slots[p];
-  __syncthreads();
-  for (int p = t; p < M; p += blockDim.x) {
-    const int e = s_slot[p];
-    int first = p, rows = 0, within = 0;
+  // One pair per thread. A cache hit needs its id back, not a count of its other routes.
+  const int slot = t < M ? a.slots[t] : -1;
+  s_slot[t] = slot;
+  const bool eligible = unsigned(slot) < unsigned(a.experts) && a.cpu_ok[slot];
+  if (t == 0 && !a.cache_busy) a.visit->timing.start = 0;  // discard an abandoned cache plan
+  const int cold_pairs = __syncthreads_count(eligible);
+  int first = t, rows = 0, within = 0;
+  // Only the priced non-cache split needs the number of distinct hot experts.
+  if (eligible || (cold_pairs && t < M && a.split.gpu_read_ns)) {
     for (int q = 0; q < M; ++q)
-      if (s_slot[q] == e) {
+      if (s_slot[q] == slot) {
         first = min(first, q);
         ++rows;
-        within += q < p;
+        within += q < t;
       }
-    s_first[p] = first;
-    s_rows[p] = rows;
-    s_within[p] = within;
   }
-  __syncthreads();
-  auto candidate = [&](int p) {
-    const int e = s_slot[p];
-    return s_first[p] == p && unsigned(e) < unsigned(a.experts) && a.cpu_ok[e];
-  };
-  const int n = __syncthreads_count(t < M && candidate(t));
+  s_rows[t] = eligible && first == t ? rows : 0;
+  const int n = __syncthreads_count(s_rows[t] != 0);
   if (t == 0) {
-    if (!a.cache_busy) a.visit->timing.start = 0;  // an abandoned cache plan cannot time a different visit
     // Read the host ticket only if the visit has work for the CPU.
     int take = min(n, kHybridMaxJobs);
     if (take > 0 && (a.box->ticket & ~kHybridRefused) != a.visit->gen) take = 0;
@@ -54,22 +49,25 @@ __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPu
   }
   __syncthreads();
   int take = s_take;
-  for (int p = t; p < M; p += blockDim.x) {
-    int rank = -1;
-    if (take && candidate(p)) {
-      rank = 0;
-      for (int q = 0; q < M; ++q)
-        if (q != p && candidate(q) && (s_rows[q] < s_rows[p] || (s_rows[q] == s_rows[p] && q < p))) ++rank;
-      if (rank >= take) rank = -1;
-    }
-    s_rank[p] = rank;
+  if (!take) {
+    if (t < M) a.ids_out[t] = slot;
+    if (t == 0) a.visit->count = 0;
+    return;
   }
+  int rank = -1;
+  if (s_rows[t]) {
+    rank = 0;
+    for (int q = 0; q < M; ++q)
+      if (s_rows[q] && (s_rows[q] < rows || (s_rows[q] == rows && q < t))) ++rank;
+    if (rank < take)
+      s_job_rows[rank] = rows;
+    else
+      rank = -1;
+  }
+  s_rank[t] = rank;
   __syncthreads();
-  if (t < M && s_rank[t] >= 0) s_job_rows[s_rank[t]] = s_rows[t];
-  __syncthreads();
-  if (a.split.gpu_read_ns && take) {
-    const int distinct = __syncthreads_count(t < M && s_first[t] == t);
-    const int cold_pairs = __syncthreads_count(t < M && unsigned(s_slot[t]) < unsigned(a.experts) && a.cpu_ok[s_slot[t]]);
+  if (a.split.gpu_read_ns) {
+    const int distinct = __syncthreads_count(t < M && first == t);
     if (t == 0)
       s_take = cold_split::choose(a.split, a.rows, distinct - n, M - cold_pairs, n, cold_pairs, s_job_rows, take);
     __syncthreads();
@@ -83,16 +81,16 @@ __global__ void __launch_bounds__(kHybridPublishPairs) k_hybrid_publish(HybridPu
   }
   __syncthreads();
   HybridMailbox* box = a.box;
-  for (int p = t; p < M; p += blockDim.x) {
-    const int job = s_rank[s_first[p]];
-    a.ids_out[p] = job >= 0 ? -1 : s_slot[p];
-    if (job < 0) continue;
-    const int q = s_offset[job] + s_within[p];
+  const int job = s_rank[first];
+  if (t < M) a.ids_out[t] = job >= 0 ? -1 : slot;
+  if (job >= 0) {
+    const int p = t;
+    const int q = s_offset[job] + within;
     a.visit->pair[q] = p;
     a.visit->slot[q] = s_slot[p];
-    box->job[job].x_rows[s_within[p]] = p / a.top_k;
-    box->job[job].out_rows[s_within[p]] = q;
-    if (s_first[p] == p) {
+    box->job[job].x_rows[within] = p / a.top_k;
+    box->job[job].out_rows[within] = q;
+    if (first == p) {
       const int e = s_slot[p];
       if (a.paged_group_hosts && a.paged_group_experts > 0) {
         const int g = e / a.paged_group_experts;
