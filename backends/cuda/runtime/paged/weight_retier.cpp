@@ -3,6 +3,7 @@
 // and pageable memory it asks for.
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/paged/host_tier_spill.h"
+#include "backends/cuda/runtime/paged/vmm.h"
 #include "backends/cuda/runtime/paged/weight_home.h"
 #include "backends/cuda/runtime/paged/weight_publish.h"
 

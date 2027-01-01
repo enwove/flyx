@@ -153,6 +153,10 @@ class HybridPool {
   struct InputSizes {
     size_t f32 = 0, q8 = 0, q8_cuda = 0;
   };
+  // `rows` rows of `cols` values: in floats, `f32` of them a row, and quantized the ways asked for.
+  static InputSizes input_sizes(size_t rows, int cols, size_t f32, bool q8, bool q8_cuda) {
+    return {rows * f32, q8 ? rows * size_t(cols / 32) : 0, q8_cuda ? rows * size_t(cols / 256) : 0};
+  }
   struct Inputs {
     std::vector<float> f32;
     std::vector<ColdQ8> q8;
@@ -185,6 +189,7 @@ class HybridPool {
     float situ_beta = 0.f, situ_linear_beta = 0.f, act_limit = 0.f;
     bool gateless = false;
     bool stage_in_chunk() const { return gateless && down_dtype == FLYX_DT_GGML_MXFP4; }
+    int half() const { return up_dtype ? N / 2 : N; }  // the columns of gate|up's one matrix, or of each of its two
     HybridJob job[kHybridMaxJobs];
     std::atomic<int> chunks{0}, done{0};
     std::atomic<int> job_done[kHybridMaxJobs]{};
@@ -201,6 +206,14 @@ class HybridPool {
     const Q4KPanelMatrix* q4k_gu_panel[kHybridMaxJobs]{};
     const Q4KPanelMatrix* q4k_up_panel[kHybridMaxJobs]{};
     const Q4KPanelMatrix* q4k_down_panel[kHybridMaxJobs]{};
+    // Room for the inputs, the activations and `gu` gate|up outputs; std::bad_alloc where there is none.
+    void grow(const InputSizes& in_need, const InputSizes& act_need, size_t gu) {
+      if (gu_scratch.size() >= gu && in.holds(in_need) && act.holds(act_need)) return;
+      if (fail_scratch_for_test.load(std::memory_order_relaxed)) throw std::bad_alloc();
+      if (gu_scratch.size() < gu) gu_scratch.resize(gu);
+      in.grow(in_need);
+      act.grow(act_need);
+    }
   };
   struct Q4KPanelEntry {
     uint64_t tag = 0;
@@ -214,7 +227,12 @@ class HybridPool {
   Q4KPanelIsa active_q4k_isa() const noexcept;
   bool take_chunk(int worker_index);
   bool lead();
-  bool start(Box& box, uint32_t bell);  // under lead_mu_
+  // The leader's, under lead_mu_: starts the visit `box` asks for.  Nothing the GPU wrote there is trusted: false where
+  // the kernels here do not compute it, a job names memory the pool may not read, or there is no memory for it.
+  bool start(Box& box, uint32_t bell);
+  bool take_jobs(const HybridMailbox& m, Visit& v);
+  bool take_inputs(const HybridMailbox& m, Visit& v);
+  void split_visit(Visit& v) const;
   void run_chunk(Visit& v, int chunk, int worker_index);
   void run_down_chunk(Visit& v, int chunk, int worker_index);
   bool project(const Product& p, const HybridJob& job, int c0, int c1, int worker_index) noexcept;

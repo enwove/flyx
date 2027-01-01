@@ -566,6 +566,9 @@ flyx_register_test(evict_schedule evict_schedule_test)
 # The runtime's span-overlap indexes against the scans they replace: tail preload, release/pull, validity (pure CPU).
 flyx_add_unit_test(span_overlap_test backends/cuda/runtime/paged/span_overlap_test.cpp)
 flyx_register_test(span_overlap span_overlap_test)
+flyx_add_unit_test(arena_touches_test backends/cuda/runtime/paged/arena_touches_test.cpp)
+target_sources(arena_touches_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/arena_touches.cpp)
+flyx_register_test(arena_touches arena_touches_test)
 # The pinned memory of a plan's write-backs against a byte-by-byte model (pure CPU).
 flyx_add_unit_test(host_write_backs_test backends/cuda/runtime/paged/host_write_backs_test.cpp)
 flyx_register_test(host_write_backs host_write_backs_test)
@@ -1427,6 +1430,12 @@ if(TARGET flyx-cuda)
   set_target_properties(step_executor_poison_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_step_executor_poison step_executor_poison_test)
   set_tests_properties(cuda_step_executor_poison PROPERTIES SKIP_RETURN_CODE 77)
+  # The phase switch's swaps in the mapped pool: random layouts one after the other, every word of every weight checked.
+  add_executable(phase_swaps_test backends/cuda/runtime/paged/phase_swaps_test.cpp
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(phase_swaps_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_phase_swaps phase_swaps_test)
+  set_tests_properties(cuda_phase_swaps PROPERTIES SKIP_RETURN_CODE 77)
   # The per-sequence paged slots on a real PagedRuntime: which passes map them, what a plan's publish keeps.
   add_executable(slot_owner_cuda_test backends/cuda/slot_owner_cuda_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)

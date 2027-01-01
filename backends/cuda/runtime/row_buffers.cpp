@@ -915,12 +915,7 @@ void carve_prefill_rows(flyx_bmodel* m, int rows, void* base, LayerMajor lm) {
 constexpr int kSlabRows = 4096;
 
 void clear_prefill_rows(flyx_bmodel* m) noexcept {
-  if (m->prefill_vmm) m->prefill_vmm->release();
-  m->prefill_vmm_ptr = nullptr;
-  m->prefill_vmm_bytes.store(0, std::memory_order_relaxed);
-  for (void* q : m->prefill_allocs) cudaFree(q);
-  m->prefill_allocs.clear();
-  m->prefill_bytes = 0;
+  m->prefill_mem.release();
   m->prefill_bufs = {};
   m->prefill_rows = 0;
   m->prefill_zero_ptr = nullptr;
@@ -930,97 +925,58 @@ void clear_prefill_rows(flyx_bmodel* m) noexcept {
   m->layer_major.params = nullptr;
 }
 
-// The shared prefill buffers for `rows` rows.  Over VMM they are backed by a PoolVmmBuf borrowing granules from
-// PagedRuntime's DevicePool: shrinking returns excess granules to DevicePool immediately; growing reuses idle pool
-// granules before asking the driver for more, and reserves VA for kSlabRows so request plans resize in place.
-// Without VMM, falls back to cudaMalloc.
+// The shared prefill buffers for `rows` rows, in granules the paged runtime's pool lends: fewer rows give the rest back
+// at once, more take idle granules before new ones, at addresses laid out for kSlabRows rows, so a request's plan
+// resizes them in place.  Where the driver maps no memory they are one allocation.
 void make_prefill_rows(flyx_bmodel* m, int rows) {
   const audit::Scope audit_scope("workspace", "prefill rows");
   const LayerMajor lm = layer_major_for_rows(m, rows);
   const size_t total = prefill_carried_bytes(m, rows, lm, nullptr);
-  const size_t need_all = prefill_layout_bytes(m, rows, lm, nullptr);
-  if (vmm_supported()) {
-    if (m->prefill_ev) CK(cudaEventSynchronize(m->prefill_ev));
-    paged::ensure_runtime(m);
-    paged::PagePool& pool = m->paged->device_pool();
-    const size_t gran = pool.granule();
-    const size_t cur_mapped = m->prefill_vmm ? m->prefill_vmm->mapped_bytes() : 0;
-    const size_t want_mapped = (total + gran - 1) / gran * gran;
-    const size_t want_all = (need_all + gran - 1) / gran * gran;
-    const size_t reserve =
-        rows < kSlabRows
-            ? std::max(total,
-                       prefill_carried_bytes(m, kSlabRows, prefill_layout(m, kSlabRows, 0, m->layer_major), nullptr))
-            : total;
-    if (m->prefill_vmm && !m->prefill_vmm->empty() &&
-        (want_mapped < cur_mapped || want_mapped > m->prefill_vmm->va_bytes())) {
-      // Wait for any in-flight work touching the old mapping before unmapping tail or relocating VA.
-      CK(device_synchronize());
-    }
-    // Check total room (carried + peak paged workspace) beyond what is already held or idle in DevicePool.
-    const size_t avail = cur_mapped + pool.free_bytes();
-    if (want_all > avail) {
-      device_room(want_all - avail, pieces_floor());
-    }
-    const void* prev_ptr = m->prefill_vmm ? m->prefill_vmm->data() : nullptr;
-    if (!m->prefill_vmm) m->prefill_vmm.reset(new paged::PoolVmmBuf());
-    bool recorded = false;
-    try {
-      m->prefill_vmm->allocate(&pool, total, /*check_wddm_room=*/true, reserve);
-      void* base = m->prefill_vmm->data();
-      const size_t now_mapped = m->prefill_vmm->mapped_bytes();
-      if (base != prev_ptr) {
-        CK(cudaMemset(base, 0, total));
-      } else if (now_mapped > cur_mapped) {
-        CK(cudaMemset(static_cast<uint8_t*>(base) + cur_mapped, 0, now_mapped - cur_mapped));
-      }
-      CK(device_synchronize());
-      // Every step the driver can refuse is made: the mapping's record, the carve and the rows change together.
-      recorded = true;
-      m->prefill_vmm_ptr = base;
-      m->prefill_vmm_bytes.store(now_mapped, std::memory_order_relaxed);
-      m->prefill_bytes = now_mapped;
-      m->prefill_bufs = {};
-      carve_prefill_rows(m, rows, base, lm);
-      m->prefill_dirty = (prev_ptr != nullptr && base == prev_ptr);
-      m->prefill_rows = rows;
-      return;
-    } catch (...) {
-      // The buffers stay as they were, carved for the rows recorded, where no record changed and their mapping is the
-      // one they had: allocate left it alone, or a resize in place is put back here.  Otherwise (no buffers before, a
-      // moved mapping, a resize the driver does not put back, a throw among the records) none stay.
-      const void* cur_ptr = m->prefill_vmm ? m->prefill_vmm->data() : nullptr;
-      const size_t now_mapped = m->prefill_vmm ? m->prefill_vmm->mapped_bytes() : 0;
-      bool kept = !recorded && prev_ptr != nullptr && cur_ptr == prev_ptr;
-      if (kept && now_mapped != cur_mapped) {
-        try {
-          m->prefill_vmm->allocate(&pool, cur_mapped, /*check_wddm_room=*/false);
-        } catch (...) {
-          kept = false;
-        }
-      }
-      if (!kept) clear_prefill_rows(m);
-      throw;
-    }
+  size_t reserve = total;
+  if (rows < kSlabRows) {
+    const LayerMajor widest = prefill_layout(m, kSlabRows, 0, m->layer_major);
+    reserve = std::max(total, prefill_carried_bytes(m, kSlabRows, widest, nullptr));
   }
+  if (m->prefill_ev) CK(cudaEventSynchronize(m->prefill_ev));
+  if (vmm_supported()) paged::ensure_runtime(m);
+  paged::PagePool* const pool = paged::pool_of(m);
+  paged::PoolBuf& mem = m->prefill_mem;
+  const size_t had = mem.bytes();
+  const void* const at = mem.data();
+  if (mem.unmaps(total)) CK(device_synchronize());  // work in flight may touch what goes
+  // Room for the pass's workspace beside them too, past what they hold and the pool has idle.
+  const size_t gran = vmm_granularity();
+  const size_t both = (prefill_layout_bytes(m, rows, lm, nullptr) + gran - 1) / gran * gran;
+  const size_t avail = had + (pool ? pool->free_bytes() : 0);
+  if (both > avail) device_room(both - avail, pieces_floor());
+  bool recorded = false;
   try {
-    if (m->prefill_ev) CK(cudaEventSynchronize(m->prefill_ev));
-    clear_prefill_rows(m);
-    const size_t gran = vmm_granularity();
-    device_room((need_all + gran - 1) / gran * gran, pieces_floor());
-    void* base = device_malloc(total);
-    m->prefill_allocs.push_back(base);  // before its zeroing: what fails from here on frees it with the rest
-    CK(cudaMemset(base, 0, total));     // as a session's buffers (flyx_seq::alloc)
-    m->prefill_bytes = total;
-    carve_prefill_rows(m, rows, base, lm);
-    m->prefill_dirty = false;
-    CK(cudaDeviceSynchronize());  // zero before any session's stream uses them: those do not wait for this one
+    const size_t kept = mem.hold(pool, total, reserve);
+    if (mem.bytes() > kept) CK(cudaMemset(mem.bytes_ptr() + kept, 0, mem.bytes() - kept));
+    CK(device_synchronize());  // zero before any session's stream uses them: those do not wait for this one
+    // Every step the driver can refuse is made: the carve and the rows change together.
+    recorded = true;
+    m->prefill_bufs = {};
+    carve_prefill_rows(m, rows, mem.data(), lm);
+    m->prefill_dirty = kept > 0;
+    m->prefill_rows = rows;
   } catch (...) {
-    clear_prefill_rows(m);
+    // The buffers stay as they were, carved for the rows recorded, where no record changed and the pool's granules are
+    // where they were, or a resize in place is put back here.  Otherwise (no buffers before, a moved mapping, an
+    // allocation of its own, a resize the driver does not put back, a throw among the records) none stay.
+    bool stay = !recorded && pool && at && mem.data() == at;
+    if (stay && mem.bytes() != had) {
+      try {
+        mem.hold(pool, had);
+      } catch (...) {
+        stay = false;
+      }
+    }
+    if (!stay) clear_prefill_rows(m);
     throw;
   }
-  m->prefill_rows = rows;
 }
+
 uint64_t workspace_bytes(const flyx_bmodel* m, int rows, int sub) {
   const size_t gran = vmm_granularity();
   const size_t buffers = (prefill_set_bytes(m, rows, sub) + gran - 1) / gran * gran;
@@ -1043,11 +999,10 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   if (device_lost()) return fail_device_lost();
   if (!m->prefill_plans.empty()) rows = std::max(rows, *m->prefill_plans.rbegin());
   const bool want_lm = layer_major_for_rows(m, rows).sub_rows > 0;
-  // Wider: always.  Narrower: only over VMM, in place via PoolVmmBuf (make_prefill_rows); without it the
-  // buffers stay as wide as the widest plan lowered (one allocation). Mode changes (layer_major vs pass_by_pass)
-  // always rebuild to honor explicit program order.
-  if (want_lm == m->prefill_lm_active &&
-      (rows == m->prefill_rows || (rows < m->prefill_rows && (!m->prefill_vmm || m->prefill_vmm->empty()))))
+  // Wider: always.  Narrower: only in the pool's granules, in place (make_prefill_rows); one allocation stays as wide
+  // as the widest plan lowered.  Mode changes (layer_major vs pass_by_pass) always rebuild to honor explicit program
+  // order.
+  if (want_lm == m->prefill_lm_active && (rows == m->prefill_rows || (rows < m->prefill_rows && !paged::pool_of(m))))
     return 0;
   const int had = m->prefill_rows;
   try {

@@ -283,8 +283,8 @@ void prefill_rows_after_failed_resize() {
   require(lower(&m, &wide, &plan) == 0 && plan && m.prefill_rows == kRows, "shared prefill buffers of 1,024 rows");
   plan_free(plan);
   plan = nullptr;
-  const void* const base = m.prefill_vmm->data();
-  const size_t mapped = m.prefill_vmm->mapped_bytes();
+  const void* const base = m.prefill_mem.data();
+  const size_t mapped = m.prefill_mem.bytes();
   require(prefill_carried_bytes(&m, kFewer, LayerMajor{}, nullptr) + vmm_granularity() <= mapped,
           "32 rows take fewer granules than 1,024");
 
@@ -300,9 +300,8 @@ void prefill_rows_after_failed_resize() {
   reset_resource_faults();
   require(rc == FLYX_ERR_OOM && !plan && !device_lost() && waits == 2 && room_calls == rooms + 1,
           "a narrower plan refused at its resize's last wait, the rows the buffers had refused their room");
-  require(m.prefill_rows == kRows && m.prefill_vmm->data() == base && m.prefill_vmm->mapped_bytes() == mapped &&
-              m.prefill_vmm_ptr == base && m.prefill_bytes == mapped &&
-              m.prefill_vmm_bytes.load(std::memory_order_relaxed) == mapped,
+  require(m.prefill_rows == kRows && m.prefill_mem.data() == base && m.prefill_mem.bytes() == mapped &&
+              m.external_pool_bytes.load(std::memory_order_relaxed) == mapped,
           "the buffers of 1,024 rows stay where they were mapped, and their record with them");
 
   require(lower(&m, &wide, &plan) == 0 && plan && sync_calls == 0, "a plan of the rows recorded lowers with no resize");
@@ -663,47 +662,52 @@ void single_row_bank_and_gather() {
   }
 }
 
-// PoolVmmBuf borrows granules from a single PagePool: shrinking returns excess granules to pool.free_bytes() without
-// cuMemRelease, growing within va_reserve_hint reuses them in place preserving existing contents, growing past
-// va_reserve_hint relocates cleanly, and release returns every granule to the pool.
-void pool_vmm_buf_lifecycle() {
+// PoolBuf borrows granules from a single PagePool: shrinking returns excess granules to pool.free_bytes() without
+// cuMemRelease, growing within the addresses reserved reuses them in place preserving existing contents, growing past
+// them relocates cleanly, and release returns every granule to the pool.  What it keeps it says, and its counter
+// follows.
+void pool_buf_lifecycle() {
   if (!vmm_supported()) {
-    std::printf("  skip pool_vmm_buf_lifecycle: the driver maps no memory\n");
+    std::printf("  skip pool_buf_lifecycle: the driver maps no memory\n");
     return;
   }
   paged::PagePool pool(/*host=*/false, /*device=*/0);
   const size_t gran = pool.granule();
   require(gran > 0, "PagePool reports positive VMM granule");
   {
-    paged::PoolVmmBuf buf;
-    buf.allocate(&pool, 2 * gran, /*check_wddm_room=*/true, 4 * gran);
+    std::atomic<size_t> lent{0};
+    paged::PoolBuf buf(&lent);
+    require(buf.hold(&pool, 2 * gran - 1, 4 * gran) == 0 && lent == 2 * gran && buf.asked_bytes() == 2 * gran - 1,
+            "a new buffer keeps nothing and is counted in whole granules");
     void* const base = buf.data();
-    require(base != nullptr && buf.mapped_bytes() == 2 * gran && pool.lent_bytes() == 2 * gran &&
+    require(base != nullptr && buf.bytes() == 2 * gran && pool.lent_bytes() == 2 * gran &&
                 pool.free_bytes() == 0,
-            "PoolVmmBuf maps 2 granules from PagePool");
+            "PoolBuf maps 2 granules from PagePool");
     // Stamp first granule so in-place grow/shrink/relocate preserve live bytes.
     std::vector<uint8_t> pat(4096, 0x5Au), got(4096, 0);
     CK(cudaMemcpy(base, pat.data(), pat.size(), cudaMemcpyHostToDevice));
     CK(cudaDeviceSynchronize());
 
     // Grow in place within 4*gran VA reservation: pointer stays fixed, contents preserved.
-    buf.allocate(&pool, 4 * gran, /*check_wddm_room=*/true, 4 * gran);
-    require(buf.data() == base && buf.mapped_bytes() == 4 * gran && pool.lent_bytes() == 4 * gran,
-            "PoolVmmBuf grows in place within reserved VA");
+    require(!buf.unmaps(4 * gran) && buf.hold(&pool, 4 * gran, 4 * gran) == 2 * gran && lent == 4 * gran,
+            "growing within the addresses keeps both granules");
+    require(buf.data() == base && buf.bytes() == 4 * gran && pool.lent_bytes() == 4 * gran,
+            "PoolBuf grows in place within reserved VA");
     CK(cudaMemcpy(got.data(), buf.data(), got.size(), cudaMemcpyDeviceToHost));
     require(got == pat, "in-place grow preserves existing bytes");
 
     // Shrink to 1 granule: 3 granules return to PagePool's free list without driver release.
     CK(cudaDeviceSynchronize());
-    buf.allocate(&pool, gran, /*check_wddm_room=*/true, 4 * gran);
-    require(buf.data() == base && buf.mapped_bytes() == gran && pool.lent_bytes() == gran &&
+    require(buf.unmaps(gran) && buf.hold(&pool, gran, 4 * gran) == gran && lent == gran, "a shrink keeps one granule");
+    require(buf.data() == base && buf.bytes() == gran && pool.lent_bytes() == gran &&
                 pool.free_bytes() == 3 * gran && pool.created_bytes() == 4 * gran,
             "shrink returns excess granules to PagePool free list");
 
     // Grow past 4*gran reservation: relocates VA, reuses 3 free granules + creates 1 new, preserves granule 0.
     CK(cudaDeviceSynchronize());
-    buf.allocate(&pool, 5 * gran, /*check_wddm_room=*/true, 5 * gran);
-    require(buf.data() != nullptr && buf.mapped_bytes() == 5 * gran && pool.lent_bytes() == 5 * gran &&
+    require(buf.unmaps(5 * gran) && buf.hold(&pool, 5 * gran, 5 * gran) == gran && lent == 5 * gran,
+            "a move keeps the granule held");
+    require(buf.data() != nullptr && buf.bytes() == 5 * gran && pool.lent_bytes() == 5 * gran &&
                 pool.free_bytes() == 0 && pool.created_bytes() == 5 * gran,
             "grow past reservation relocates cleanly and reuses free pool granules");
     CK(cudaMemcpy(got.data(), buf.data(), got.size(), cudaMemcpyDeviceToHost));
@@ -712,8 +716,14 @@ void pool_vmm_buf_lifecycle() {
     // Release returns all 5 granules to pool.free_bytes().
     CK(cudaDeviceSynchronize());
     buf.release();
-    require(buf.empty() && buf.data() == nullptr && pool.lent_bytes() == 0 && pool.free_bytes() == 5 * gran,
+    require(buf.empty() && lent == 0 && buf.data() == nullptr && pool.lent_bytes() == 0 &&
+                pool.free_bytes() == 5 * gran,
             "release returns all granules to PagePool");
+    // Without a pool: one allocation of its own, not counted as lent.
+    require(buf.hold(nullptr, 1000) == 0 && buf.data() && buf.bytes() == 1000 && lent == 0 && !buf.unmaps(1000) &&
+                buf.hold(nullptr, 1000) == 1000 && buf.unmaps(2000),
+            "a buffer without a pool is an allocation of its own");
+    require(buf.hold(&pool, gran) == 0 && buf.bytes() == gran && lent == gran, "and moves to a pool's granules");
   }
   pool.trim(0);
   require(pool.created_bytes() == 0 && pool.free_bytes() == 0, "pool.trim(0) releases idle granules cleanly");
@@ -8474,7 +8484,7 @@ int main(int argc, char** argv) {
     experts_without_cpu_path();
     new_kinds_in_descriptor_checks();
     mlp_body_stages();
-    pool_vmm_buf_lifecycle();
+    pool_buf_lifecycle();
     expert_staging();
     expert_group_delivery();
     mxfp4_pass_limits();

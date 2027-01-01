@@ -346,7 +346,7 @@ void vision_prefetch() {
 }
 
 // Vision borrowing the model's shared prefill workspace between a strata session's decode rounds and before a later
-// prefill pass: the session's low-bit KV copies are unaffected by vision's writes to prefill_vmm, and a subsequent
+// prefill pass: the session's low-bit KV copies are unaffected by vision's writes to prefill_mem, and a subsequent
 // prefill sees its scratch header cleanly re-zeroed (prefill_dirty).
 void borrow_keeps_session() {
   constexpr int kLongCtx = 262144;
@@ -413,7 +413,7 @@ void borrow_keeps_session() {
         for (int i = 0; i < rr.n_tokens; ++i) out.push_back(rr.tokens[i]);
         if (image_between && !encoded && out.size() >= 8) {
           check(v.encode(16, flyx::cuda::kDevice) == 0, v.name + ": an image encodes between two rounds");
-          check(v.bm->prefill_dirty, v.name + ": vision borrowing prefill_vmm marks prefill_dirty");
+          check(v.bm->prefill_dirty, v.name + ": vision borrowing prefill_mem marks prefill_dirty");
           encoded = true;
         }
       }
