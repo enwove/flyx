@@ -374,7 +374,7 @@ needs 44.6 GiB for the routed experts alone.
 |---|---:|---:|---:|---:|---:|
 | RTX 5090 (32 GB) | 24.81 s, 170.90 tok/s | **13.09 s, 186.67 tok/s** | 111.71 s, 104.43 tok/s | - | 12.57 s, 77.36 tok/s |
 | RTX 4090 (24 GB) | 40.44 s, 115.98 tok/s | **23.83 s, 138.08 tok/s** | 189.77 s, 52.93 tok/s | - | - |
-| RTX 5080 (16 GB) | 43.76 s, 64.10 tok/s | 22.05 s, 69.52 tok/s | 289.77 s, 40.46 tok/s | - | **23.18 s, 124.81 tok/s** |
+| RTX 5080 (16 GB) | 38.62 s, 89.20 tok/s | 23.63 s, 91.27 tok/s | 289.77 s, 40.46 tok/s | - | **22.21 s, 200.06 tok/s** |
 
 CPU offload makes Nano sensitive to the [host](../bench/prompts/256k.md#hardware-and-builds-behind-the-tables).
 For each GPU we measured both flyx modes and, where supported, Basalt on one host.
