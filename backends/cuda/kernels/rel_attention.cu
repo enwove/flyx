@@ -18,6 +18,7 @@
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/rel_attention_impl.cuh"
 #include "backends/cuda/kernels/rel_seqs.cuh"
+#include "backends/cuda/kernels/split_rows.cuh"
 
 namespace flyx::cuda {
 namespace {
@@ -25,76 +26,28 @@ namespace {
 template <int DPL, bool FP8>
 __device__ __forceinline__ void rel_load_kv(const KvRef& kv, int cell, int kvh, int nkv, int HD, int lane,
                                             float (&kf)[DPL], float (&vf)[DPL]) {
-  const size_t at = (size_t(cell) * nkv + kvh) * HD + lane * DPL;
+  const size_t head = size_t(cell) * nkv + kvh, at = head * HD + lane * DPL;
   if constexpr (FP8) {
-    const float ksc = kv.kscales(cell)[size_t(cell) * nkv + kvh];
-    const float vsc = kv.vscales(cell)[size_t(cell) * nkv + kvh];
-    const uint8_t* kp = static_cast<const uint8_t*>(kv.k) + at;
-    const uint8_t* vp = static_cast<const uint8_t*>(kv.v) + at;
-    if constexpr (DPL == 4) {
-      e4m3x4_to_float(*reinterpret_cast<const uint32_t*>(kp), kf);
-      e4m3x4_to_float(*reinterpret_cast<const uint32_t*>(vp), vf);
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        kf[e] *= ksc;
-        vf[e] *= vsc;
-      }
-    } else if constexpr (DPL == 8) {
-      const uint2 kq = *reinterpret_cast<const uint2*>(kp);
-      const uint2 vq = *reinterpret_cast<const uint2*>(vp);
-      e4m3x4_to_float(kq.x, kf);
-      e4m3x4_to_float(kq.y, kf + 4);
-      e4m3x4_to_float(vq.x, vf);
-      e4m3x4_to_float(vq.y, vf + 4);
-#pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        kf[e] *= ksc;
-        vf[e] *= vsc;
-      }
-    } else {
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) {
-        kf[e] = e4m3_to_float(kp[e]) * ksc;
-        vf[e] = e4m3_to_float(vp[e]) * vsc;
-      }
-    }
+    kv_lane(static_cast<const uint8_t*>(kv.k) + at, kv.kscales(cell)[head], kf);
+    kv_lane(static_cast<const uint8_t*>(kv.v) + at, kv.vscales(cell)[head], vf);
   } else {
-    const kv16* kp = static_cast<const kv16*>(kv.k) + at;
-    const kv16* vp = static_cast<const kv16*>(kv.v) + at;
-    if constexpr (DPL == 4) {
-      const uint2 kr = *reinterpret_cast<const uint2*>(kp);
-      const uint2 vr = *reinterpret_cast<const uint2*>(vp);
-      const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kr.x));
-      const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kr.y));
-      const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vr.x));
-      const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vr.y));
-      kf[0] = k0.x; kf[1] = k0.y; kf[2] = k1.x; kf[3] = k1.y;
-      vf[0] = v0.x; vf[1] = v0.y; vf[2] = v1.x; vf[3] = v1.y;
-    } else if constexpr (DPL == 8) {
-      const uint4 kr = *reinterpret_cast<const uint4*>(kp);
-      const uint4 vr = *reinterpret_cast<const uint4*>(vp);
-      const uint32_t kwords[4] = {kr.x, kr.y, kr.z, kr.w};
-      const uint32_t vwords[4] = {vr.x, vr.y, vr.z, vr.w};
-#pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const float2 kf2 = __half22float2(*reinterpret_cast<const __half2*>(&kwords[q]));
-        const float2 vf2 = __half22float2(*reinterpret_cast<const __half2*>(&vwords[q]));
-        kf[2 * q] = kf2.x; kf[2 * q + 1] = kf2.y;
-        vf[2 * q] = vf2.x; vf[2 * q + 1] = vf2.y;
-      }
-    } else if constexpr (DPL == 2) {
-      const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(kp));
-      const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(vp));
-      kf[0] = k0.x; kf[1] = k0.y;
-      vf[0] = v0.x; vf[1] = v0.y;
-    } else {
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) {
-        kf[e] = __half2float(kp[e]);
-        vf[e] = __half2float(vp[e]);
-      }
-    }
+    kv_lane(static_cast<const kv16*>(kv.k) + at, kf);
+    kv_lane(static_cast<const kv16*>(kv.v) + at, vf);
   }
+}
+
+// The keys [ks, ke) of split sp of the row at position p, of those its window and [k_lo, k_hi) leave it; false: the row
+// uses fewer splits.
+__device__ __forceinline__ bool rel_split_keys(int p, int window, int k_lo, int k_hi, int splits, int sp, int& ks,
+                                               int& ke) {
+  const int first = max(window > 0 ? max(0, p - window + 1) : 0, k_lo), total = min(p + 1, k_hi);
+  const int span = max(0, total - first), used = span > 0 ? rel_splits_used(span, splits) : 0;
+  ks = ke = 0;
+  if (sp >= used) return false;
+  const int chunk = (span + used - 1) / used;
+  ks = min(total, first + sp * chunk);
+  ke = min(total, ks + chunk);
+  return true;
 }
 
 // GQA-grouped exact float32 decode/verify kernel: 1 row x G query heads per block (100% row-count independent).
@@ -110,35 +63,21 @@ __device__ __forceinline__ void rel_attention_gqa_block(
   pdl_trigger();
   constexpr int DPL = HD / 32;
   const int p = P->position + pos_add + r;
-  const int w_first = window > 0 ? max(0, p - window + 1) : 0;
-  const int first = max(w_first, k_lo);
-  const int total = min(p + 1, k_hi);
-  const int span = max(0, total - first);
-  const int used = span > 0 ? rel_splits_used(span, splits) : 0;
-  if (sp >= used) return;
+  int ks, ke;
+  if (!rel_split_keys(p, window, k_lo, k_hi, splits, sp, ks, ke)) return;
 
-  const int chunk = (span + used - 1) / used;
-  const int ks = min(total, first + sp * chunk);
-  const int ke = min(total, ks + chunk);
-
-  __shared__ float s_m[4][G], s_l[4][G];
-  __shared__ float s_acc[4][G][HD];
+  __shared__ typename SplitRows<HD, G>::Shared shared;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int h0 = kvh * G;
 
-  float qv[G][DPL], acc[G][DPL], m[G], l[G], sink_v[G], rv_lane[G];
+  SplitRows<HD, G> softmax;
+  float sink_v[G], rv_lane[G];
 #pragma unroll
   for (int hi = 0; hi < G; ++hi) {
-    const int h = h0 + hi;
-    m[hi] = -INFINITY;
-    l[hi] = 0.f;
-    sink_v[hi] = sink[size_t(r) * ld_sink + h];
-    rv_lane[hi] = lane < d_rel ? r_q[(size_t(r) * nh + h) * d_rel + lane] : 0.f;
-#pragma unroll
-    for (int e = 0; e < DPL; ++e) {
-      acc[hi][e] = 0.f;
-      qv[hi][e] = q[(size_t(r) * nh + h) * HD + lane * DPL + e];
-    }
+    const size_t at = size_t(r) * nh + h0 + hi;
+    softmax.start(hi, q + at * HD, lane);
+    sink_v[hi] = sink[size_t(r) * ld_sink + h0 + hi];
+    rv_lane[hi] = lane < d_rel ? r_q[at * d_rel + lane] : 0.f;
   }
 
   for (int j = ks < ke ? ks + ((warp - ks) & 3) : ke; j < ke; j += 4) {
@@ -151,9 +90,7 @@ __device__ __forceinline__ void rel_attention_gqa_block(
     const float br_lane = (has_rb && d_rel <= 32 && lane < d_rel) ? __ldg(br + lane) : 0.f;
 #pragma unroll
     for (int hi = 0; hi < G; ++hi) {
-      float d = 0.f;
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) d = __fmaf_rn(qv[hi][e], kf[e], d);
+      const float qk = softmax.dot(hi, kf);
       float rb = 0.f;
       if (has_rb) {
         if (d_rel <= 32) {
@@ -163,55 +100,18 @@ __device__ __forceinline__ void rel_attention_gqa_block(
           for (int di = lane; di < d_rel; di += 32) rb = __fmaf_rn(__ldg(br + di), rr[di], rb);
         }
       }
-      const float s = __fsub_rn(__fmaf_rn(warp_sum(d), scale, warp_sum(rb)), sink_v[hi]);
-      const float nm = fmaxf(m[hi], s);
-      const float ew = m[hi] == -INFINITY ? 0.f : __expf(__fsub_rn(m[hi], nm));
-      const float w = __expf(__fsub_rn(s, nm));
-      l[hi] = __fmaf_rn(l[hi], ew, w);
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) acc[hi][e] = __fmaf_rn(w, vf[e], __fmul_rn(acc[hi][e], ew));
-      m[hi] = nm;
+      softmax.add(hi, __fsub_rn(__fmaf_rn(qk, scale, warp_sum(rb)), sink_v[hi]), vf);
     }
   }
 
 #pragma unroll
-  for (int hi = 0; hi < G; ++hi) {
-    if (lane == 0) {
-      s_m[warp][hi] = m[hi];
-      s_l[warp][hi] = l[hi];
-    }
-#pragma unroll
-    for (int e = 0; e < DPL; ++e) s_acc[warp][hi][lane * DPL + e] = acc[hi][e];
-  }
+  for (int hi = 0; hi < G; ++hi) softmax.share(shared, hi, warp, lane);
   __syncthreads();
 
   if (warp == 0) {
 #pragma unroll
     for (int hi = 0; hi < G; ++hi) {
-      float M = -INFINITY;
-#pragma unroll
-      for (int w = 0; w < 4; ++w) M = fmaxf(M, s_m[w][hi]);
-      float L = 0.f;
-      float out_v[DPL];
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) out_v[e] = 0.f;
-      if (M != -INFINITY) {
-#pragma unroll
-        for (int w = 0; w < 4; ++w) {
-          if (s_m[w][hi] == -INFINITY) continue;
-          const float f = __expf(__fsub_rn(s_m[w][hi], M));
-          L = __fmaf_rn(s_l[w][hi], f, L);
-#pragma unroll
-          for (int e = 0; e < DPL; ++e) out_v[e] = __fmaf_rn(s_acc[w][hi][lane * DPL + e], f, out_v[e]);
-        }
-      }
-      float* dst = part + ((size_t(r) * nh + h0 + hi) * splits + sp) * (HD + 2);
-      if (lane == 0) {
-        dst[0] = M;
-        dst[1] = L;
-      }
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) dst[2 + lane * DPL + e] = out_v[e];
+      softmax.merge(shared, hi, lane, part + ((size_t(r) * nh + h0 + hi) * splits + sp) * (HD + 2));
     }
   }
 }
@@ -254,8 +154,7 @@ __device__ __forceinline__ void rel_attention_split_block(
     int sp, int r0) {
   pdl_trigger();
   constexpr int DPL = HD / 32;
-  __shared__ float s_m[4][RT], s_l[4][RT];
-  __shared__ float s_acc[4][RT][HD];
+  __shared__ typename SplitRows<HD, RT>::Shared shared;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int kvh = h / (nh / nkv);
   const int base = P->position + pos_add;
@@ -263,44 +162,26 @@ __device__ __forceinline__ void rel_attention_split_block(
 
   int p[RT], ks[RT], ke[RT], lo = INT_MAX, hi = 0;
   float sink_v[RT];
-  bool any_used = false;
+  unsigned mine = 0;  // bit i: row i uses this split
 #pragma unroll
   for (int i = 0; i < RT; ++i) {
     p[i] = base + r0 + i;
-    const int w_first = window > 0 ? max(0, p[i] - window + 1) : 0;
-    const int first = max(w_first, k_lo);
-    const int total = min(p[i] + 1, k_hi);
-    const int span = max(0, total - first);
-    const int used = span > 0 ? rel_splits_used(span, splits) : 0;
-    if (i < nrows && sp < used) {
-      any_used = true;
-      const int chunk = (span + used - 1) / used;
-      ks[i] = min(total, first + sp * chunk);
-      ke[i] = min(total, ks[i] + chunk);
-      if (ks[i] < ke[i]) {
-        lo = min(lo, ks[i]);
-        hi = max(hi, ke[i]);
-      }
-      sink_v[i] = sink[size_t(r0 + i) * ld_sink + h];
-    } else {
-      ks[i] = ke[i] = 0;
-      sink_v[i] = 0.f;
-    }
+    sink_v[i] = 0.f;
+    ks[i] = ke[i] = 0;
+    if (i >= nrows || !rel_split_keys(p[i], window, k_lo, k_hi, splits, sp, ks[i], ke[i])) continue;
+    mine |= 1u << i;
+    sink_v[i] = sink[size_t(r0 + i) * ld_sink + h];
+    if (ks[i] < ke[i]) lo = min(lo, ks[i]), hi = max(hi, ke[i]);
   }
-  if (!any_used) return;
+  if (!mine) return;
 
-  float qv[RT][DPL], acc[RT][DPL], m[RT], l[RT];
+  SplitRows<HD, RT> softmax;
   float rv_lane[RT];  // holds r_q[row, h, lane] when d_rel <= 32
 #pragma unroll
   for (int i = 0; i < RT; ++i) {
-    m[i] = -INFINITY;
-    l[i] = 0.f;
-    rv_lane[i] = (i < nrows && lane < d_rel) ? r_q[(size_t(r0 + i) * nh + h) * d_rel + lane] : 0.f;
-#pragma unroll
-    for (int e = 0; e < DPL; ++e) {
-      acc[i][e] = 0.f;
-      qv[i][e] = i < nrows ? q[(size_t(r0 + i) * nh + h) * HD + lane * DPL + e] : 0.f;
-    }
+    const size_t at = size_t(r0 + i) * nh + h;
+    softmax.start(i, i < nrows ? q + at * HD : nullptr, lane);
+    rv_lane[i] = (i < nrows && lane < d_rel) ? r_q[at * d_rel + lane] : 0.f;
   }
 
   const bool is_fp8 = kv.fp8();
@@ -314,9 +195,7 @@ __device__ __forceinline__ void rel_attention_split_block(
     for (int i = 0; i < RT; ++i) {
       if (i >= nrows) break;
       if (j < ks[i] || j >= ke[i]) continue;
-      float d = 0.f;
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) d = __fmaf_rn(qv[i][e], kf[e], d);
+      const float qk = softmax.dot(i, kf);
       float rb = 0.f;
       const int dist = p[i] - j;
       if (dist >= 0 && dist < rel_extent) {
@@ -328,65 +207,20 @@ __device__ __forceinline__ void rel_attention_split_block(
           for (int di = lane; di < d_rel; di += 32) rb = __fmaf_rn(__ldg(br + di), rr[di], rb);
         }
       }
-      const float s = __fsub_rn(__fmaf_rn(warp_sum(d), scale, warp_sum(rb)), sink_v[i]);
-      const float nm = fmaxf(m[i], s);
-      const float ew = m[i] == -INFINITY ? 0.f : __expf(__fsub_rn(m[i], nm));
-      const float w = __expf(__fsub_rn(s, nm));
-      l[i] = __fmaf_rn(l[i], ew, w);
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) acc[i][e] = __fmaf_rn(w, vf[e], __fmul_rn(acc[i][e], ew));
-      m[i] = nm;
+      softmax.add(i, __fsub_rn(__fmaf_rn(qk, scale, warp_sum(rb)), sink_v[i]), vf);
     }
   }
 
   // Fixed warp order 0..3 -> split partial.
 #pragma unroll
-  for (int i = 0; i < RT; ++i) {
-    if (i >= nrows) break;
-    if (lane == 0) {
-      s_m[warp][i] = m[i];
-      s_l[warp][i] = l[i];
-    }
-#pragma unroll
-    for (int e = 0; e < DPL; ++e) s_acc[warp][i][lane * DPL + e] = acc[i][e];
-  }
+  for (int i = 0; i < RT; ++i)
+    if (i < nrows) softmax.share(shared, i, warp, lane);
   __syncthreads();
 
   if (warp == 0) {
 #pragma unroll
-    for (int i = 0; i < RT; ++i) {
-      if (i >= nrows) break;
-      const int w_first = window > 0 ? max(0, p[i] - window + 1) : 0;
-      const int first = max(w_first, k_lo);
-      const int total = min(p[i] + 1, k_hi);
-      const int span = max(0, total - first);
-      const int used = span > 0 ? rel_splits_used(span, splits) : 0;
-      if (sp >= used) continue;
-      float M = -INFINITY;
-#pragma unroll
-      for (int w = 0; w < 4; ++w) M = fmaxf(M, s_m[w][i]);
-      float L = 0.f;
-      float out_v[DPL];
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) out_v[e] = 0.f;
-      if (M != -INFINITY) {
-#pragma unroll
-        for (int w = 0; w < 4; ++w) {
-          if (s_m[w][i] == -INFINITY) continue;
-          const float f = __expf(__fsub_rn(s_m[w][i], M));
-          L = __fmaf_rn(s_l[w][i], f, L);
-#pragma unroll
-          for (int e = 0; e < DPL; ++e) out_v[e] = __fmaf_rn(s_acc[w][i][lane * DPL + e], f, out_v[e]);
-        }
-      }
-      float* dst = part + ((size_t(r0 + i) * nh + h) * splits + sp) * (HD + 2);
-      if (lane == 0) {
-        dst[0] = M;
-        dst[1] = L;
-      }
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) dst[2 + lane * DPL + e] = out_v[e];
-    }
+    for (int i = 0; i < RT; ++i)
+      if ((mine >> i) & 1u) softmax.merge(shared, i, lane, part + ((size_t(r0 + i) * nh + h) * splits + sp) * (HD + 2));
   }
 }
 

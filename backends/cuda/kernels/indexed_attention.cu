@@ -22,6 +22,7 @@
 #include "backends/cuda/kernels/launchers/qsa.cuh"
 #include "backends/cuda/kernels/launchers/types.cuh"
 #include "backends/cuda/kernels/qsa_store.cuh"
+#include "backends/cuda/kernels/split_rows.cuh"
 
 namespace flyx::cuda {
 namespace {
@@ -2014,133 +2015,18 @@ __device__ __forceinline__ void load_kv_vec(const KvRef& kv, int slot, int nkv, 
   using kv_storage::KvFormat;
   constexpr int DPL = HD / 32;
   const size_t cell = size_t(slot) * nkv + kvh;
+  const uint8_t* k = static_cast<const uint8_t*>(kv.k);
+  const uint8_t* v = static_cast<const uint8_t*>(kv.v);
   if constexpr (F == KvFormat::nvfp4) {
-    const size_t pr = size_t(KvRef::nvfp4_row(nkv, HD));
-    const size_t code_bytes = size_t(nkv) * size_t(HD / 2);
-    const uint8_t* krow = static_cast<const uint8_t*>(kv.k) + size_t(slot) * pr;
-    const uint8_t* vrow = static_cast<const uint8_t*>(kv.v) + size_t(slot) * pr;
-    const float ksc = kv.ks[cell];
-    const float vsc = kv.vs[cell];
-    const int blk = (lane * DPL) >> 4;
-    const float kbs = e4m3_to_float(krow[code_bytes + size_t(kvh) * (HD / 16) + blk]);
-    const float vbs = e4m3_to_float(vrow[code_bytes + size_t(kvh) * (HD / 16) + blk]);
-    const uint8_t* kp = krow + size_t(kvh) * (HD / 2) + ((lane * DPL) >> 1);
-    const uint8_t* vp = vrow + size_t(kvh) * (HD / 2) + ((lane * DPL) >> 1);
-    if constexpr (DPL == 8) {
-      const uint32_t kw = *reinterpret_cast<const uint32_t*>(kp);
-      const uint32_t vw = *reinterpret_cast<const uint32_t*>(vp);
-      e2m1x8_to_float(kw, kf);
-      e2m1x8_to_float(vw, vf);
-    } else if constexpr (DPL == 4) {
-      const uint16_t kw = *reinterpret_cast<const uint16_t*>(kp);
-      const uint16_t vw = *reinterpret_cast<const uint16_t*>(vp);
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        kf[e] = e2m1_to_float(uint8_t((kw >> (4 * e)) & 0xFu));
-        vf[e] = e2m1_to_float(uint8_t((vw >> (4 * e)) & 0xFu));
-      }
-    } else if constexpr (DPL == 2) {
-      const uint8_t kb = kp[0], vb = vp[0];
-      kf[0] = e2m1_to_float(kb & 0xFu);
-      kf[1] = e2m1_to_float(kb >> 4);
-      vf[0] = e2m1_to_float(vb & 0xFu);
-      vf[1] = e2m1_to_float(vb >> 4);
-    } else {
-      const uint8_t kb = kp[0], vb = vp[0];
-      kf[0] = e2m1_to_float((lane & 1) ? (kb >> 4) : (kb & 0xFu));
-      vf[0] = e2m1_to_float((lane & 1) ? (vb >> 4) : (vb & 0xFu));
-    }
-#pragma unroll
-    for (int e = 0; e < DPL; ++e) {
-      kf[e] = __fmul_rn(__fmul_rn(kf[e], kbs), ksc);
-      vf[e] = __fmul_rn(__fmul_rn(vf[e], vbs), vsc);
-    }
+    const size_t row = size_t(slot) * KvRef::nvfp4_row(nkv, HD);
+    kv_lane_fp4(k + row, nkv, HD, kvh, lane, kv.ks[cell], kf);
+    kv_lane_fp4(v + row, nkv, HD, kvh, lane, kv.vs[cell], vf);
   } else if constexpr (F == KvFormat::fp8) {
-    const size_t off = cell * HD + lane * DPL;
-    const float ksc = kv.ks[cell];
-    const float vsc = kv.vs[cell];
-    const uint8_t* kp = static_cast<const uint8_t*>(kv.k) + off;
-    const uint8_t* vp = static_cast<const uint8_t*>(kv.v) + off;
-    if constexpr (DPL == 8) {
-      const uint2 kw = *reinterpret_cast<const uint2*>(kp);
-      const uint2 vw = *reinterpret_cast<const uint2*>(vp);
-      e4m3x4_to_float(kw.x, kf);
-      e4m3x4_to_float(kw.y, kf + 4);
-      e4m3x4_to_float(vw.x, vf);
-      e4m3x4_to_float(vw.y, vf + 4);
-#pragma unroll
-      for (int e = 0; e < 8; ++e) kf[e] *= ksc, vf[e] *= vsc;
-    } else if constexpr (DPL == 4) {
-      const uint32_t kw = *reinterpret_cast<const uint32_t*>(kp);
-      const uint32_t vw = *reinterpret_cast<const uint32_t*>(vp);
-      e4m3x4_to_float(kw, kf);
-      e4m3x4_to_float(vw, vf);
-#pragma unroll
-      for (int e = 0; e < 4; ++e) kf[e] *= ksc, vf[e] *= vsc;
-    } else {
-#pragma unroll
-      for (int e = 0; e < DPL; ++e) {
-        kf[e] = e4m3_to_float(kp[e]) * ksc;
-        vf[e] = e4m3_to_float(vp[e]) * vsc;
-      }
-    }
+    kv_lane(k + cell * HD + lane * DPL, kv.ks[cell], kf);
+    kv_lane(v + cell * HD + lane * DPL, kv.vs[cell], vf);
   } else {
-    const size_t off = cell * HD + lane * DPL;
-    const kv16* kp = static_cast<const kv16*>(kv.k) + off;
-    const kv16* vp = static_cast<const kv16*>(kv.v) + off;
-    if constexpr (DPL == 8) {
-      const uint4 kw = *reinterpret_cast<const uint4*>(kp);
-      const uint4 vw = *reinterpret_cast<const uint4*>(vp);
-      const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kw.x));
-      const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kw.y));
-      const float2 k2 = __half22float2(*reinterpret_cast<const __half2*>(&kw.z));
-      const float2 k3 = __half22float2(*reinterpret_cast<const __half2*>(&kw.w));
-      kf[0] = k0.x;
-      kf[1] = k0.y;
-      kf[2] = k1.x;
-      kf[3] = k1.y;
-      kf[4] = k2.x;
-      kf[5] = k2.y;
-      kf[6] = k3.x;
-      kf[7] = k3.y;
-      const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vw.x));
-      const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vw.y));
-      const float2 v2 = __half22float2(*reinterpret_cast<const __half2*>(&vw.z));
-      const float2 v3 = __half22float2(*reinterpret_cast<const __half2*>(&vw.w));
-      vf[0] = v0.x;
-      vf[1] = v0.y;
-      vf[2] = v1.x;
-      vf[3] = v1.y;
-      vf[4] = v2.x;
-      vf[5] = v2.y;
-      vf[6] = v3.x;
-      vf[7] = v3.y;
-    } else if constexpr (DPL == 4) {
-      const uint2 kw = *reinterpret_cast<const uint2*>(kp);
-      const uint2 vw = *reinterpret_cast<const uint2*>(vp);
-      const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(&kw.x));
-      const float2 k1 = __half22float2(*reinterpret_cast<const __half2*>(&kw.y));
-      kf[0] = k0.x;
-      kf[1] = k0.y;
-      kf[2] = k1.x;
-      kf[3] = k1.y;
-      const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(&vw.x));
-      const float2 v1 = __half22float2(*reinterpret_cast<const __half2*>(&vw.y));
-      vf[0] = v0.x;
-      vf[1] = v0.y;
-      vf[2] = v1.x;
-      vf[3] = v1.y;
-    } else if constexpr (DPL == 2) {
-      const float2 k0 = __half22float2(*reinterpret_cast<const __half2*>(kp));
-      const float2 v0 = __half22float2(*reinterpret_cast<const __half2*>(vp));
-      kf[0] = k0.x;
-      kf[1] = k0.y;
-      vf[0] = v0.x;
-      vf[1] = v0.y;
-    } else {
-      kf[0] = __half2float(kp[0]);
-      vf[0] = __half2float(vp[0]);
-    }
+    kv_lane(static_cast<const kv16*>(kv.k) + cell * HD + lane * DPL, kf);
+    kv_lane(static_cast<const kv16*>(kv.v) + cell * HD + lane * DPL, vf);
   }
 }
 
