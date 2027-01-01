@@ -335,8 +335,8 @@ void test_whole_weights() {
 
 // ---- against every subset ----
 
-// What a round costs with `held` on the device, from the chances themselves: a row routes to top_k experts of a layer
-// (p an expert's share of its object's), so R rows touch a given one with 1 - (1 - p)^(top_k R).
+// What a round costs with `held` on the device, from the chances themselves: a row routes to top_k different experts of
+// a layer (p an expert's share of a route), to a given one with top_k p, so R rows touch it with 1 - (1 - top_k p)^R.
 double round_ms(const Round& r, const std::vector<uint8_t>& held, int top_k, double flops_per_route) {
   const ResourceManifest& m = *r.m;
   const double mapped = r.sp.mapped_read_bytes_per_ms(), hbm = r.sp.gpu_hbm_bytes_per_ms;
@@ -354,7 +354,7 @@ double round_ms(const Round& r, const std::vector<uint8_t>& held, int top_k, dou
       const ResourceObject& o = m.objects[size_t(u.object)];
       if (o.kind != ObjectKind::expert_group) continue;
       const double p = (sum > 0.0 ? r.share[size_t(o.id)] / sum : 1.0 / objects) / o.expert_count;
-      const double miss = std::pow(1.0 - p, double(top_k) * r.rows), touch = 1.0 - miss;
+      const double miss = std::pow(1.0 - std::min(1.0, double(top_k) * p), double(r.rows)), touch = 1.0 - miss;
       (held[size_t(o.id)] ? held_bytes : cold_bytes) += double(o.bytes) * touch;
       if (held[size_t(o.id)]) continue;
       cold_experts += o.expert_count * touch;
@@ -479,7 +479,7 @@ void test_expert_savings() {
         if (o.kind == ObjectKind::expert_group && o.owner.index == l) sum += o.prior_heat;
       for (const ResourceObject& o : s.m.objects)
         if (o.kind == ObjectKind::expert_group && o.owner.index == l)
-          ms += double(o.bytes) * (1.0 - std::pow(1.0 - o.prior_heat / sum, double(kTopK) * rows)) *
+          ms += double(o.bytes) * (1.0 - std::pow(1.0 - std::min(1.0, kTopK * o.prior_heat / sum), rows)) *
                 (1.0 / cold_bytes_per_ms - 1.0 / r.sp.gpu_hbm_bytes_per_ms);
     }
     return ms;
@@ -619,7 +619,7 @@ void test_cpu_experts() {
   for (int id : x.experts[0]) sum += r.share[size_t(id)];
   for (int id : x.experts[0]) {
     const ResourceObject& o = x.m.objects[size_t(id)];
-    const double touch = 1.0 - std::pow(1.0 - r.share[size_t(id)] / sum / 2.0, 2.0 * r.rows);
+    const double touch = 1.0 - std::pow(1.0 - r.share[size_t(id)] / sum, double(r.rows));  // 2 of an object's 2
     bytes += double(o.bytes) * touch;
     experts += 2.0 * touch;
   }

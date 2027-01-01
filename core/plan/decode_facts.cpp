@@ -143,7 +143,7 @@ void DecodeFacts::read_cache_gains() {
     std::vector<double> touch;
     touch.reserve(ids.size());
     for (int id : ids)
-      touch.push_back(group_touch_probability(share[size_t(id)], top_k, target ? problem_.rows : 1));
+      touch.push_back(interfaces::op_sizing::expert_touch(share[size_t(id)], 1, top_k, target ? problem_.rows : 1));
     auto& gains = cache_gains[layer];
     gains = cache_slot_gains(touch);
     for (double& gain : gains) gain *= reads;

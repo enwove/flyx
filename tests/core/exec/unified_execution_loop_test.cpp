@@ -1977,7 +1977,7 @@ void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
   CHECK(std::fabs(w_full_fp8.attn_flops - w_full.attn_flops) < 1.0);
   CHECK(std::fabs(w_full_fp8.kv_read_bytes - fp8_share * w_full.kv_read_bytes) < 1.0);
 
-  // 4. MoE E=8,K=2 vs E=128,K=8 vs E=256,K=8: exact active expert FLOPs & expected_expert_touch_share scaling.
+  // 4. MoE E=8,K=2 vs E=128,K=8 vs E=256,K=8: exact active expert FLOPs & expert_touch scaling.
   const StepWorkEstimate e8 = m_e8_k2->estimate_step(man, 2, /*rows=*/8, /*ctx_pos=*/1024);
   const StepWorkEstimate e128 = m_nvfp4_fp8kv->estimate_step(man, 2, /*rows=*/8, /*ctx_pos=*/1024);
   const StepWorkEstimate e256 = m_e256_k8->estimate_step(man, 2, /*rows=*/8, /*ctx_pos=*/1024);

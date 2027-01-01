@@ -622,15 +622,13 @@ double tiled_read_bytes(const ExpertHeatTable* heat, const ResourceObject& o, co
   constexpr double kTileRows = double(FLYX_MAX_ROWS) / 4.0;
   const int layer = o.owner.index;
   const int count = o.expert_count > 0 ? int(o.expert_count) : 1;
-  const double draws = double(rows) * double(l.top_k);
   const double uniform = double(count) / double(l.experts);
   const double share = heat && heat->has_signal(layer)
                            ? 0.5 * heat->heat_share(layer, int(o.expert_first), count, l.experts) + 0.5 * uniform
                            : uniform;
-  const double one = std::clamp(share / double(count), 0.0, 1.0);
-  const double expected = draws * one;
-  const double touched = 1.0 - std::pow(1.0 - one, draws);
-  const double rows_if_touched = std::min(double(rows), touched > 1e-12 ? (expected / touched) : 1.0);
+  const double one = interfaces::op_sizing::expert_touch(share, count, l.top_k, 1);
+  const double touched = interfaces::op_sizing::expert_touch(share, count, l.top_k, rows);
+  const double rows_if_touched = touched > 1e-12 ? double(rows) * one / touched : 1.0;
   const double sweeps = 1.0 + std::max(0.0, rows_if_touched - 2.0) / kTileRows;
   return use_bytes * touched * sweeps;
 }

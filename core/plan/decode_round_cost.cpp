@@ -71,13 +71,13 @@ struct RoutedReads {
   // use states what a call reads of an average group).  `by_target`: a layer step's; the CPU runs no drafter's experts.
   void add(const DecodeRoundModel& model, const ResourceObject& o, const interfaces::StepUse& u, int rows, int top_k,
            double calls, bool by_target) {
-    const double experts = double(std::max<uint32_t>(o.expert_count, 1));
+    const int count = std::max(int(o.expert_count), 1);
+    const double experts = double(count);
     const double of_layer = std::clamp(model.shares->share(o), 0.0, 1.0);
     const double whole = double(u.bytes > 0 ? u.bytes : o.bytes);
-    const double by_row = of_layer / experts;  // an expert's part of a row's routes
-    const double touched =
-        top_k > 0 ? 1.0 - std::pow(1.0 - std::min(1.0, double(top_k) * by_row), double(rows))
-                  : std::min(1.0, read_bytes(u) / whole * by_row * double(model.shares->total(o.owner.index)));
+    const double average = experts / double(std::max(model.shares->total(o.owner.index), 1));
+    const double touched = top_k > 0 ? interfaces::op_sizing::expert_touch(of_layer, count, top_k, rows)
+                                     : std::min(1.0, read_bytes(u) / whole * of_layer / average);
     const double bytes = calls * whole * touched;
     share += of_layer;
     if (keep_of(model, o) != Keep::host_read) {
@@ -88,7 +88,7 @@ struct RoutedReads {
       cpu_share += of_layer;
       cpu_layer = o.owner.index;
     } else if (pageable(model, o)) {
-      staged_ms += calls * group_touch_probability(of_layer, top_k, rows) *
+      staged_ms += calls * group_touch_probability(of_layer, count, top_k, rows) *
                    (model.speeds->pcie_transfer_ms(o.bytes, /*host_to_device=*/true, /*pinned=*/false) +
                     kExpertPageableLaunchMs);
       device += bytes;
@@ -193,8 +193,7 @@ class RoundPrice {
     StepReads r;
     const double further = further_draft_steps(st);
     const double uniform =
-        w->moe_n_experts > 0 ? interfaces::op_sizing::expected_expert_touch_share(rows_, w->moe_top_k, w->moe_n_experts)
-                             : 0.0;
+        w->moe_n_experts > 0 ? interfaces::op_sizing::expert_touch(1.0, w->moe_n_experts, w->moe_top_k, rows_) : 0.0;
     double elsewhere = 0.0, more = 0.0;
     each_use(m_, st, [&](const ResourceObject& o, const interfaces::StepUse& u) {
       const bool on_host = keep_of(model_, o) == Keep::host_read;

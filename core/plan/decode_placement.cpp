@@ -100,12 +100,7 @@ bool order_experts(Group& g, std::span<const double> share, std::span<const doub
   const bool valid_sum = std::isfinite(sum) && sum > 0.0;
   for (Expert& e : g.experts) {
     e.share = valid_sum ? e.heat / sum : 1.0 / double(g.experts.size());
-    // One row's top_k routes are independent draws: it misses an expert with (1 - p)^top_k, so touches it with
-    // p sum_{i < top_k} (1 - p)^i, which keeps a small chance's relative precision.
-    const double p = std::clamp(e.share / double(e.count), 0.0, 0.999999), q = 1.0 - p;
-    double geo = 1.0;
-    for (int i = 1; i < g.top_k; ++i) geo = 1.0 + q * geo;
-    e.touch = p * geo;
+    e.touch = interfaces::op_sizing::expert_touch(e.share, e.count, g.top_k, 1);
   }
   sort_experts(g);
   g.packed.assign(1, 0);

@@ -254,7 +254,8 @@ BoundPassStagePrice bound_pass_pageable_price(const UnifiedPlan& d, const PlanRe
   for (const ResourceObject* o : pageable) {
     const int layer = o->owner.index;
     const auto tk = rounds.top_k_by_layer.find(layer);
-    groups.push_back({layer, o->bytes, shares.share(*o), tk == rounds.top_k_by_layer.end() ? 0 : tk->second});
+    groups.push_back({layer, o->bytes, std::max(int(o->expert_count), 1), shares.share(*o),
+                      tk == rounds.top_k_by_layer.end() ? 0 : tk->second});
   }
   *stage_holds = decode_pageable_stage_bytes(m, d.walk_plan, rounds) <= d.walk_result.pageable_stage_bytes;
   if (!req.speeds || !req.speeds->valid()) return {};
@@ -1297,7 +1298,6 @@ RebalanceEval evaluate_mid_decode_rebalance(
     layer.current = nullptr;  // charged for every visit below
     const int visits = std::max(1, layer.visits);
     const int top_k = std::max(1, layer.top_k);
-    const double draws = double(R) * double(top_k);
     double per_byte_save = base_per_byte_save;
     if (lr.cold_on_cpu && speeds.cpu_cold_bytes_per_ms > host_rate) {
       per_byte_save = std::max(0.0, 1.0 / speeds.cpu_cold_bytes_per_ms - 1.0 / hbm_rate);
@@ -1317,8 +1317,7 @@ RebalanceEval evaluate_mid_decode_rebalance(
       if (in_cand) new_hit_weighted += double(visits) * p_e;
       if (in_cur == in_cand) continue;
 
-      // Exact coupon-collector probability that expert e is routed at least once in an R-row round.
-      const double q_e = 1.0 - std::pow(1.0 - p_e, draws);
+      const double q_e = interfaces::op_sizing::expert_touch(p_e, 1, top_k, R);
       const double delta_ms = double(visits) * q_e * double(e_bytes) * per_byte_save;
       if (in_cand) {
         ++ev.added_experts;

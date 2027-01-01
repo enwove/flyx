@@ -80,12 +80,21 @@ inline uint64_t expert_bank_bytes(const flyx_model_desc& d, const flyx_moe_block
   return in + tensor_bytes(d, e.down);
 }
 
-// Expected fraction of an expert group touched by `rows` uniformly routed rows (top_k of n_experts).
-inline double expected_expert_touch_share(int rows, int top_k, int n_experts) {
-  if (n_experts <= 0 || top_k <= 0 || rows <= 0) return 0.0;
-  if (top_k >= n_experts) return 1.0;
-  const double miss = 1.0 - double(top_k) / double(n_experts);
-  return 1.0 - std::pow(miss, double(rows));
+// The chance that `rows` rows route to a given one of `experts` experts that take `share` of their layer's routes
+// between them.  A row routes to top_k different experts, so to one that takes a part p of the routes with top_k * p;
+// the rows count as independent.  A layer's whole (share 1): the part of its experts they are expected to touch.
+inline double expert_touch(double share, int experts, int top_k, double rows) {
+  const double one = std::clamp(double(top_k) * share / double(std::max(experts, 1)), 0.0, 1.0);
+  return 1.0 - std::pow(1.0 - one, std::max(rows, 0.0));
+}
+
+// ... to any of them: a row's top_k different experts, of as many as the layer had if all were routed to like these.
+inline double group_touch(double share, int experts, int top_k, double rows) {
+  if (share <= 0.0 || rows <= 0.0) return 0.0;
+  const double group = double(std::max(experts, 1)), all = group / share;
+  double miss = 1.0;
+  for (int i = 0; i < top_k && miss > 0.0; ++i) miss *= all - i > group ? 1.0 - group / (all - i) : 0.0;
+  return 1.0 - std::pow(miss, rows);
 }
 
 // ---- K/V cache, Strata draft layout, & sliding-window ring geometry -----------------------------

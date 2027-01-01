@@ -113,7 +113,7 @@ EstimateWorkForStepFn estimate(int64_t sparse_tokens = 0) {
       w.compute_flops = 2.0 * r * 2048 * 32000;
       return w;
     }
-    const double touch = interfaces::op_sizing::expected_expert_touch_share(r, kTopK, kExperts);
+    const double touch = interfaces::op_sizing::expert_touch(1.0, kExperts, kTopK, r);
     const int64_t tokens = sparse_tokens > 0 ? std::min(ctx, sparse_tokens) : ctx;
     w.weight_read_bytes = double(kDenseBytes) + 2.0 * double(kGroupBytes) * touch;
     w.kv_read_bytes = double(tokens) * double(kKvPerToken);
@@ -192,7 +192,7 @@ void cold_experts_where_they_live() {
   staged.host_tier.assign(x.m.objects.size(), int8_t(FLYX_RES_HOST_PAGEABLE));
   to_cpu(&cpu, x.g1);
   const double all = at(res), on_cpu = at(cpu), pinned = at(cold);
-  const double touched = double(kGroupBytes) * interfaces::op_sizing::expected_expert_touch_share(4, kTopK, kExperts);
+  const double touched = double(kGroupBytes) * interfaces::op_sizing::expert_touch(1.0, kExperts, kTopK, 4);
   const double serial = all + touched / sp.cpu_cold_bytes_per_ms;
   check(on_cpu > all && on_cpu < serial, "cold experts on the CPU: dearer than resident (" + ms(on_cpu) + " against " +
                                              ms(all) + "), cheaper than beside the GPU's work in series (" +
@@ -392,7 +392,7 @@ void drafter_experts_apart() {
   const int e1 = add(&m, ObjectKind::expert_group, OwnerKind::layer, kOwn, 64 * kMiB, 1);
   m.objects[size_t(e0)].expert_count = m.objects[size_t(e1)].expert_count = 64;
   m.objects[size_t(e1)].expert_first = 64;
-  const double round_touch = interfaces::op_sizing::expected_expert_touch_share(kRoundRows, kOwnTopK, kOwnExperts);
+  const double round_touch = interfaces::op_sizing::expert_touch(1.0, kOwnExperts, kOwnTopK, kRoundRows);
   ResourceStep d;
   d.kind = StepKind::drafter_round;
   d.rows = 1;
@@ -449,7 +449,13 @@ void drafter_experts_apart() {
 
   wp.host_tier[size_t(e1)] = int8_t(FLYX_RES_HOST_PAGEABLE);
   const DrafterReadPrice pageable = price();
-  const double hit = 1.0 - std::pow(0.5, double(kOwnTopK));
+  // A step's row misses a group where its four different experts are all others.
+  const auto hit_of = [](double all) {  // a group of 64 of `all` experts alike
+    double miss = 1.0;
+    for (int i = 0; i < kOwnTopK; ++i) miss *= (all - 64.0 - i) / (all - i);
+    return 1.0 - miss;
+  };
+  const double hit = hit_of(kOwnExperts);
   check(std::fabs(pageable.experts_ms - 2.0 * step_b / hbm -
                   hit * (sp.pcie_transfer_ms(64 * kMiB, true, false) + kExpertPageableLaunchMs)) < 1e-9 &&
             pageable.experts_ms > cold.experts_ms,
@@ -459,8 +465,8 @@ void drafter_experts_apart() {
   m.objects[size_t(e1)].prior_heat = 1.0;
   const DrafterReadPrice skewed = price();
   // A row touches an expert of the hot group with 4 x 15/16 / 64, of the cold one with 4 x 1/16 / 64: between them
-  // the same 4 MiB; the cold group is hit by a step's four routes with 1 - (15/16)^4.
-  const double cold_hit = 1.0 - std::pow(1.0 - 1.0 / 16.0, double(kOwnTopK));
+  // the same 4 MiB; the cold group is hit as 64 experts of 1,024 alike are.
+  const double cold_hit = hit_of(1024.0);
   check(std::fabs(skewed.experts_ms - 2.0 * step_b / hbm -
                   cold_hit * (sp.pcie_transfer_ms(64 * kMiB, true, false) + kExpertPageableLaunchMs)) < 1e-9 &&
             skewed.experts_ms < pageable.experts_ms,

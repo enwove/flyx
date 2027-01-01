@@ -516,7 +516,7 @@ class WeightBlock {
         const int rows = slices > 1 ? std::min(op_sizing::kMoePrefillSliceRows,
                                                step.rows - k * op_sizing::kMoePrefillSliceRows)
                                     : step.rows;
-        share += op_sizing::expected_expert_touch_share(rows, top_k, n_experts);
+        share += op_sizing::expert_touch(1.0, n_experts, top_k, rows);
       }
       return uint64_t(std::ceil(double(bytes) * share));
     }

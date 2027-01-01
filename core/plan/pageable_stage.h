@@ -20,6 +20,7 @@
 #include <map>
 #include <vector>
 
+#include "core/interfaces/op_sizing.h"
 #include "core/interfaces/pageable_stage.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/resource_walk.h"
@@ -42,13 +43,11 @@ inline bool pageable_host_read(const WalkPlan& wp, size_t id) {
   return host_copy_pageable(wp, id);
 }
 
-// The chance that a call of `rows` rows, each routing to `top_k` of a layer's experts, routes a pair to a group taking
-// `share` of the layer's pairs: rows x top_k independent draws, each the group's with that share.  The stage copies a
-// pageable group once a call that hits it.  0 without rows; 1 where top_k is unknown (<= 0): priced as routed.
-inline double group_touch_probability(double share, int top_k, int rows) {
-  if (rows <= 0) return 0.0;
-  if (top_k <= 0) return 1.0;
-  return 1.0 - std::pow(1.0 - std::clamp(share, 0.0, 1.0), double(rows) * double(top_k));
+// The chance that a call of `rows` rows, each routing to `top_k` of a layer's experts, routes to a pageable group of
+// `experts` experts taking `share` of the layer's routes: the stage copies the group once a call that does.  0 without
+// rows; 1 where top_k is unknown (<= 0): priced as routed.
+inline double group_touch_probability(double share, int experts, int top_k, int rows) {
+  return rows > 0 && top_k <= 0 ? 1.0 : interfaces::op_sizing::group_touch(share, experts, top_k, rows);
 }
 
 // The stage a decode plan placing `m` by `wp` takes for rounds of `rounds`: the largest layer's bound over its

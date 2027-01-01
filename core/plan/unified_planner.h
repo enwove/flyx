@@ -1817,11 +1817,13 @@ inline double publish_from_solves_ms(std::vector<double> solves_ms) {
   return std::max(0.0, *mid) / 2.0;
 }
 
-// One expert group the bound layout keeps in pageable host RAM: its layer, its bytes, the share of the layer's routed
-// pairs its experts take (the expert heat's), and the layer's routed experts a row (<= 0: unknown, priced as routed).
+// One expert group the bound layout keeps in pageable host RAM: its layer, its bytes, its experts and the share of the
+// layer's routed pairs they take (the expert heat's), and the layer's routed experts a row (<= 0: unknown, priced as
+// routed).
 struct PageableGroupRoute {
   int layer = -1;
   uint64_t bytes = 0;
+  int experts = 1;
   double share = 0.0;
   int top_k = 0;
 };
@@ -1846,7 +1848,7 @@ inline BoundPassStagePrice price_bound_pass_stage(std::span<const PageableGroupR
   std::set<int> layers;
   for (const PageableGroupRoute& g : groups) {
     p.all_bytes += g.bytes;
-    p.routed_bytes += group_touch_probability(g.share, g.top_k, rows) * double(g.bytes);
+    p.routed_bytes += group_touch_probability(g.share, g.experts, g.top_k, rows) * double(g.bytes);
     layers.insert(g.layer);
   }
   p.layers = int(layers.size());

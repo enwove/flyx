@@ -124,19 +124,19 @@ struct ExpertReads {
 };
 
 ExpertReads expert_reads(const LayerStepGeometry& g, const LayerResidency2D* l, const ExpertHeatTable* heat, int rows) {
-  const double uniform = interfaces::op_sizing::expected_expert_touch_share(rows, g.moe_top_k, g.moe_n_experts);
+  const double uniform = interfaces::op_sizing::expert_touch(1.0, g.moe_n_experts, g.moe_top_k, rows);
   if (!l || l->total_experts <= 0 || l->resident_experts >= l->total_experts)
     return {g.moe_total_weight_bytes * uniform, 0.0};
   const double one = g.moe_total_weight_bytes / double(g.moe_n_experts);
   if (l->resident_expert_ids.empty() && l->host_expert_ids.empty())  // counts alone: each taken as an average share
     return {one * uniform * double(l->resident_experts),
             one * uniform * double(l->total_experts - l->resident_experts)};
-  // Each expert is touched by a round with 1 - (1 - top_k * share)^rows, its share the router's (heat), else uniform.
+  // Each expert's share is the router's (heat), else uniform.
   const bool skewed = heat && heat->has_signal(g.physical_layer);
   const auto touched = [&](int e) {
     const double share =
         skewed ? heat->expert_share(g.physical_layer, e, g.moe_n_experts) : 1.0 / double(g.moe_n_experts);
-    return 1.0 - std::pow(1.0 - std::clamp(double(g.moe_top_k) * share, 0.0, 1.0), double(rows));
+    return interfaces::op_sizing::expert_touch(share, 1, g.moe_top_k, rows);
   };
   ExpertReads out;
   for (const int e : l->resident_expert_ids) out.device += one * touched(e);
@@ -230,7 +230,7 @@ StepWorkEstimate ExactStepWorkModel::estimate_step(const interfaces::ResourceMan
   double expert_bytes = 0.0, touch_share = 0.0;
   if (g->has_moe) {
     const double all_experts = uses.experts > 0 ? double(uses.experts) : g->moe_total_weight_bytes;
-    touch_share = interfaces::op_sizing::expected_expert_touch_share(r, g->moe_top_k, g->moe_n_experts);
+    touch_share = interfaces::op_sizing::expert_touch(1.0, g->moe_n_experts, g->moe_top_k, r);
     expert_bytes = all_experts * touch_share;
     gemm_flops += double(r) * double(g->moe_top_k) * g->moe_flops_per_route;
     out.moe_flops_per_route = g->moe_flops_per_route;
