@@ -213,24 +213,22 @@ void RoundChooser::note_entry(bool due, bool probe) {
 
 int RoundChooser::propose(const std::vector<int32_t>& tokens) {
   lookup_.sync(tokens);
-  int max_lookup = -1;
+  const int width = lookup_widths_->back();
   source_left_ = INT_MAX;
-  if (lookup_.propose(tokens, lookup_widths_->back(), &proposal_) > 0) {
-    // Price the text up to the source turn's end plus the verifier's token. A
-    // wider round can still pay for that prefix, so keep its drafts intact.
-    const auto end = std::find_first_of(proposal_.begin(), proposal_.end(), source_ends_.begin(), source_ends_.end());
-    if (end == proposal_.begin())
-      proposal_.clear();
-    else if (end != proposal_.end())
-      source_left_ = int(end - proposal_.begin());
-    for (size_t k = 0; k < lookup_widths_->size(); ++k)
-      if ((*lookup_widths_)[k] <= static_cast<int>(proposal_.size())) max_lookup = static_cast<int>(k);
+  if (lookup_.propose(tokens, width, &proposal_) > 0 && !source_ends_.empty()) {
+    // The forecast covers this round, its verifier token and one more round. Look into
+    // the source directly so the actual proposal and its shadow stay one round wide.
+    const auto source = lookup_.source(tokens);
+    const auto window = source.first(std::min(source.size(), 2 * size_t(width) + 1));
+    const auto end = std::find_first_of(window.begin(), window.end(), source_ends_.begin(), source_ends_.end());
+    if (end != window.end()) source_left_ = int(end - window.begin());
+    if (!source_left_) proposal_.clear();
   }
   proposal_copied_ = lookup_.copied();
   shadow_ = proposal_;
   shadow_at_ = proposal_.empty() ? 0 : tokens.size();
   shadow_copied_ = proposal_copied_;
-  return max_lookup;
+  return proposal_.empty() ? -1 : int(lookup_widths_->size()) - 1;
 }
 
 double RoundChooser::lookup_tokens(size_t k, bool probe) const {

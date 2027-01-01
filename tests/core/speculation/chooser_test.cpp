@@ -641,7 +641,7 @@ void test_lookup_source_ends() {
   SharedTokens seen;
   seen.resize(widths.size());
   seen.lookup_entry_add(true, 0, 1., 1., 0.);  // no unrelated match expected
-  for (const int left : {0, 1, 3, 6, 7, 8, 9, 14, 15, 20}) {
+  for (const int left : {0, 1, 3, 6, 7, 8, 9, 14, 15, 16, 17, 20}) {
     RoundChooser c;
     c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, &seen, nullptr, nullptr, nullptr, ends);
     auto text = match;
@@ -653,12 +653,19 @@ void test_lookup_source_ends() {
     std::vector<RoundCandidate> candidates;
     c.candidates(text, 0, &candidates);
     const int expected = left > 7 ? 15 : left > 3 ? 7 : left > 0 ? 3 : 0;
-    check(!candidates.empty(), "a source end still leaves a round to launch");
+    const auto preferred =
+        std::find_if(candidates.begin(), candidates.end(), [](const auto& r) { return r.preferred; });
+    check(preferred != candidates.end() && preferred->choice.width == expected,
+          "at equal cost use the narrowest width covering the source prefix");
     for (const auto& r : candidates) {
-      if (r.preferred)
-        check(r.choice.width == expected, "at equal cost use the narrowest width covering the source prefix");
       if (r.choice.lookup)
         check(r.expected_tokens <= left + 1, "the next turn adds no tokens to a lookup quote");
+    }
+    if (left >= 15 && preferred != candidates.end()) {
+      c.commit(preferred->choice, 0);
+      const auto next = behind(c, preferred->choice);
+      check(left <= 16 ? next.lookup_chance == 0.0 : next.lookup_chance > 0 && next.lookup.tokens <= left - 15,
+            "the forecast sees a source end past the widest draft, including the verifier's token");
     }
     if (left == 8 || left == 9) {
       const auto seven = std::find_if(candidates.begin(), candidates.end(),

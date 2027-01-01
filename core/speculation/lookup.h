@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace flyx {
@@ -37,6 +38,8 @@ class LookupDrafter {
   // The draft after the sequence's end, `max` tokens (a repeat goes on as one); returns the
   // length of the matched n-gram (0: no earlier occurrence, *out empty).
   int propose(const std::vector<int32_t>& seq, int max, std::vector<int32_t>* out);
+  // After a match, the original run before any repetition. A repeat cannot introduce a new end token.
+  std::span<const int32_t> source(std::span<const int32_t> seq) const { return seq.subspan(size_t(src_)); }
   // The copy behind the last proposal: how many tokens before the sequence's end agree with those before its source,
   // at most kCopyMost (0: no proposal).  A copy that has gone on longer is likelier to go on (RoundChooser rates
   // lookup drafts by it).
