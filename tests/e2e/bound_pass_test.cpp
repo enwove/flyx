@@ -336,6 +336,7 @@ void drafter_cases(const Model& m, const std::string& sidecar) {
 struct TurnsRun {
   std::vector<std::vector<int32_t>> replies;
   size_t bound_passes = 0, joins = 0, prompt_publishes = 0;
+  std::string log;  // the engine's, of the turns
 };
 
 TurnsRun turns_run(const Model& m, int bound_rows, const std::string& what) {
@@ -373,6 +374,7 @@ TurnsRun turns_run(const Model& m, int bound_rows, const std::string& what) {
   out.bound_passes = count(part, "on the bound decode layout: nothing solved or published");
   out.joins = count(part, "the session's objects published onto it");
   out.prompt_publishes = count(part, "paged publish (phase=0)");
+  out.log = part;
   return out;
 }
 
@@ -383,7 +385,9 @@ void two_session_cases(const Model& m) {
   bool same = on.replies.size() == off.replies.size();
   for (size_t i = 0; same && i < on.replies.size(); ++i) same = same_tokens(on.replies[i], off.replies[i]);
   check(same, what + ": every reply is bound_pass_rows=0's, greedy and sampled");
-  check(on.bound_passes + on.joins == 8 && on.prompt_publishes == 0 && off.bound_passes == 0,
+  const bool on_bound = on.bound_passes + on.joins == 8 && on.prompt_publishes == 0;
+  if (!on_bound) std::printf("%s, the engine's log of the turns:\n%s\n", what.c_str(), on.log.c_str());
+  check(on_bound && off.bound_passes == 0,
         what + ": every prompt of the four turns ran on the bound decode layout (" + std::to_string(on.bound_passes) +
             " bound, " + std::to_string(on.joins) + " joined, " + std::to_string(on.prompt_publishes) +
             " prompt layouts)");
