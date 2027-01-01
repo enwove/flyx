@@ -12,27 +12,107 @@ namespace {
 
 constexpr uint64_t kMaxJsonCaptureBytes = 32ULL << 20;  // 32 MiB float32 cap for JSON format
 
-bool parse_sides(const ojson& v, bool* want_in, bool* want_out, std::string* err) {
-  if (!v.is_array() || v.empty()) {
-    *err = "sides must be a non-empty array of 'input'/'in' and/or 'output'/'out'";
-    return false;
+// Which sides of a projection to read (absent or null: both).
+bool parse_sides(const ojson& of, ActivationHookSpec* hook, std::string* err) {
+  const auto it = of.find("sides");
+  hook->want_in = hook->want_out = true;
+  if (it == of.end() || it->is_null()) return true;
+  if (!it->is_array() || it->empty())
+    return *err = "sides must be a non-empty array of 'input'/'in' and/or 'output'/'out'", false;
+  hook->want_in = hook->want_out = false;
+  for (const auto& v : *it) {
+    if (!v.is_string()) return *err = "sides entries must be strings", false;
+    const std::string s = v.get<std::string>();
+    if (s == "input" || s == "in") hook->want_in = true;
+    else if (s == "output" || s == "out") hook->want_out = true;
+    else return *err = "unknown activation side '" + s + "' (expected 'input', 'in', 'output', or 'out')", false;
   }
-  *want_in = false;
-  *want_out = false;
-  for (const auto& elem : v) {
-    if (!elem.is_string()) {
-      *err = "sides entries must be strings";
-      return false;
-    }
-    const std::string s = elem.get<std::string>();
-    if (s == "input" || s == "in") *want_in = true;
-    else if (s == "output" || s == "out") *want_out = true;
-    else {
-      *err = "unknown activation side '" + s + "' (expected 'input', 'in', 'output', or 'out')";
-      return false;
+  return true;
+}
+
+// One entry of `hooks`: {"layer", "proj", "sides"}.
+bool parse_hook(const ojson& item, ActivationCaptureSpec* spec, std::string* err) {
+  if (!item.is_object()) return *err = "each entry in hooks must be an object", false;
+  ActivationHookSpec hook;
+  if (!item.contains("layer") || !parse_int32_value(item["layer"], &hook.layer))
+    return *err = "each hook requires an integer 'layer'", false;
+  hook.proj = json_str(item, "proj");
+  if (hook.proj.empty()) return *err = "each hook requires a non-empty string 'proj'", false;
+  if (!parse_sides(item, &hook, err)) return false;
+  spec->hooks.push_back(std::move(hook));
+  return true;
+}
+
+// `layers` x `projections`: every one of the layers' projections that exists.
+bool parse_hook_grid(const ojson& body, ActivationCaptureSpec* spec, std::string* err) {
+  const ojson &layers = body["layers"], &projs = body["projections"];
+  if (!layers.is_array() || layers.empty()) return *err = "layers must be a non-empty array", false;
+  if (!projs.is_array() || projs.empty()) return *err = "projections must be a non-empty array", false;
+  if (layers.size() > kMaxCaptureHooks / projs.size())
+    return *err = "layers x projections exceeds maximum hook count of " + std::to_string(kMaxCaptureHooks), false;
+  ActivationHookSpec hook;
+  hook.skip_missing_on_layer = true;
+  if (!parse_sides(body, &hook, err)) return false;
+  for (const auto& l : layers) {
+    if (!parse_int32_value(l, &hook.layer)) return *err = "layers entries must be integers", false;
+    for (const auto& p : projs) {
+      if (!p.is_string() || p.get<std::string>().empty())
+        return *err = "projections entries must be non-empty strings", false;
+      hook.proj = p.get<std::string>();
+      spec->hooks.push_back(hook);
     }
   }
   return true;
+}
+
+bool parse_hooks(const ojson& body, ActivationCaptureSpec* spec, std::string* err) {
+  const bool layers = json_has(body, "layers"), projs = json_has(body, "projections");
+  if (!json_has(body, "hooks")) {
+    if (layers && projs) return parse_hook_grid(body, spec, err);
+    return *err = "specify either 'hooks' or both 'layers' and 'projections'", false;
+  }
+  if (layers || projs) return *err = "cannot combine 'hooks' with 'layers' or 'projections'", false;
+  const ojson& hooks = body["hooks"];
+  if (!hooks.is_array() || hooks.empty()) return *err = "hooks must be a non-empty array", false;
+  if (hooks.size() > kMaxCaptureHooks)
+    return *err = "hooks exceeds maximum count of " + std::to_string(kMaxCaptureHooks), false;
+  for (const auto& item : hooks)
+    if (!parse_hook(item, spec, err)) return false;
+  return true;
+}
+
+bool parse_positions(const ojson& body, ActivationCaptureSpec* spec, std::string* err) {
+  if (!json_has(body, "positions")) return true;
+  const ojson& positions = body["positions"];
+  if (!positions.is_array() || positions.empty())
+    return *err = "positions must be a non-empty array of integers", false;
+  if (positions.size() > kMaxCapturePositions)
+    return *err = "positions exceeds maximum count of " + std::to_string(kMaxCapturePositions), false;
+  for (const auto& v : positions) {
+    int32_t pos = 0;
+    if (!parse_int32_value(v, &pos)) return *err = "positions entries must be 32-bit integers", false;
+    spec->positions.push_back(pos);
+  }
+  return true;
+}
+
+// "safetensors", the default, or "json".
+bool parse_format(const ojson& body, std::string* format, std::string* err) {
+  *format = "safetensors";
+  if (!read_optional_string(body, "format", format, err)) return false;
+  if (*format == "safetensors" || *format == "json") return true;
+  return *err = "format must be 'safetensors' or 'json'", false;
+}
+
+ojson capture_json(const ActivationCapturePlan& plan, int prompt_tokens, int reused_tokens) {
+  ojson tensors = ojson::object();
+  for (const CapturedTensorView& v : plan.views())
+    tensors[v.name] = {{"shape", ojson::array({v.rows, v.cols})},
+                       {"data", std::vector<float>(v.data, v.data + v.count)}};
+  return {{"prompt_tokens", prompt_tokens},
+          {"reused_tokens", reused_tokens},
+          {"positions", plan.positions},
+          {"tensors", std::move(tensors)}};
 }
 
 void handle_activations(Server* s, const httplib::Request& req, httplib::Response& res) {
@@ -41,149 +121,37 @@ void handle_activations(Server* s, const httplib::Request& req, httplib::Respons
   if (!read_body(*s, req, res, &body)) return;
 
   Request in;
-  const char* input_what = "prompt";
-  std::string err;
-  if (!parse_prefill_prompt(s, req, body, "activations", &in, &input_what, &err)) {
-    return send_openai_error(res, 400, err);
-  }
-
-  const bool has_hooks = json_has(body, "hooks");
-  const bool has_layers = json_has(body, "layers");
-  const bool has_projections = json_has(body, "projections");
-  if (has_hooks && (has_layers || has_projections)) {
-    return send_openai_error(res, 400, "cannot combine 'hooks' with 'layers' or 'projections'");
-  }
-  if (!has_hooks && !(has_layers && has_projections)) {
-    return send_openai_error(res, 400, "specify either 'hooks' or both 'layers' and 'projections'");
-  }
-
   ActivationCaptureSpec spec;
-  if (has_hooks) {
-    const ojson& arr = body["hooks"];
-    if (!arr.is_array() || arr.empty()) {
-      return send_openai_error(res, 400, "hooks must be a non-empty array");
-    }
-    if (arr.size() > kMaxCaptureHooks) {
-      return send_openai_error(res, 400, "hooks exceeds maximum count of " + std::to_string(kMaxCaptureHooks));
-    }
-    spec.hooks.reserve(arr.size());
-    for (const auto& item : arr) {
-      if (!item.is_object()) return send_openai_error(res, 400, "each entry in hooks must be an object");
-      int32_t layer = 0;
-      if (!item.contains("layer") || !parse_int32_value(item["layer"], &layer)) {
-        return send_openai_error(res, 400, "each hook requires an integer 'layer'");
-      }
-      if (!item.contains("proj") || !item["proj"].is_string() || item["proj"].get<std::string>().empty()) {
-        return send_openai_error(res, 400, "each hook requires a non-empty string 'proj'");
-      }
-      bool want_in = true, want_out = true;
-      if (const auto sit = item.find("sides"); sit != item.end() && !sit->is_null()) {
-        if (!parse_sides(*sit, &want_in, &want_out, &err)) return send_openai_error(res, 400, err);
-      }
-      spec.hooks.push_back({layer, item["proj"].get<std::string>(), want_in, want_out, false});
-    }
-  } else {
-    const ojson& larr = body["layers"];
-    const ojson& parr = body["projections"];
-    if (!larr.is_array() || larr.empty()) return send_openai_error(res, 400, "layers must be a non-empty array");
-    if (!parr.is_array() || parr.empty()) return send_openai_error(res, 400, "projections must be a non-empty array");
-    if (larr.size() > kMaxCaptureHooks || parr.size() > kMaxCaptureHooks || larr.size() > kMaxCaptureHooks / parr.size()) {
-      return send_openai_error(res, 400,
-                               "layers x projections exceeds maximum hook count of " +
-                                   std::to_string(kMaxCaptureHooks));
-    }
-    bool want_in = true, want_out = true;
-    if (json_has(body, "sides")) {
-      if (!parse_sides(body["sides"], &want_in, &want_out, &err)) return send_openai_error(res, 400, err);
-    }
-    std::vector<int32_t> layers;
-    layers.reserve(larr.size());
-    for (const auto& lv : larr) {
-      int32_t layer = 0;
-      if (!parse_int32_value(lv, &layer)) return send_openai_error(res, 400, "layers entries must be integers");
-      layers.push_back(layer);
-    }
-    std::vector<std::string> projs;
-    projs.reserve(parr.size());
-    for (const auto& pv : parr) {
-      if (!pv.is_string() || pv.get<std::string>().empty()) {
-        return send_openai_error(res, 400, "projections entries must be non-empty strings");
-      }
-      projs.push_back(pv.get<std::string>());
-    }
-    spec.hooks.reserve(layers.size() * projs.size());
-    for (int32_t layer : layers) {
-      for (const std::string& proj : projs) {
-        spec.hooks.push_back({layer, proj, want_in, want_out, true});
-      }
-    }
-  }
-
-  if (json_has(body, "positions")) {
-    const ojson& parr = body["positions"];
-    if (!parr.is_array() || parr.empty()) {
-      return send_openai_error(res, 400, "positions must be a non-empty array of integers");
-    }
-    if (parr.size() > kMaxCapturePositions) {
-      return send_openai_error(res, 400, "positions exceeds maximum count of " + std::to_string(kMaxCapturePositions));
-    }
-    spec.positions.reserve(parr.size());
-    for (const auto& pv : parr) {
-      int32_t pos = 0;
-      if (!parse_int32_value(pv, &pos)) return send_openai_error(res, 400, "positions entries must be 32-bit integers");
-      spec.positions.push_back(pos);
-    }
-  }
-
-  spec.no_prefix_reuse = !in.prefix_reuse;
-
-  std::string format = "safetensors";
-  if (!read_optional_string(body, "format", &format, &err)) {
+  const char* input_what = "prompt";
+  std::string format, err;
+  if (!parse_prefill_prompt(s, req, body, "activations", &in, &input_what, &err) || !parse_hooks(body, &spec, &err) ||
+      !parse_positions(body, &spec, &err) || !parse_format(body, &format, &err))
     return send_openai_error(res, 400, err);
-  }
-  if (format != "safetensors" && format != "json") {
-    return send_openai_error(res, 400, "format must be 'safetensors' or 'json'");
-  }
-
+  spec.no_prefix_reuse = !in.prefix_reuse;
   in.capture = std::move(spec);
 
   AdmittedJob ad;
   Collected c;
   if (!run_openai_job(s, req, res, std::move(in), "activations", "act-", body, arrival, input_what, &ad, &c)) return;
-  if (!c.result.capture) {
+  if (!c.result.capture)
     return send_openai_error(res, 500, "activation capture produced no result", "server_error");
-  }
 
   const ActivationCapturePlan& plan = *c.result.capture;
-  const int32_t prompt_tokens = c.result.usage.prompt_tokens;
-  const int32_t reused_tokens = c.result.usage.reused_tokens;
-  const std::vector<CapturedTensorView> views = plan.views();
-  res.set_header("X-Flyx-Prompt-Tokens", std::to_string(prompt_tokens));
-  res.set_header("X-Flyx-Reused-Tokens", std::to_string(reused_tokens));
-
+  const auto& usage = c.result.usage;
+  res.set_header("X-Flyx-Prompt-Tokens", std::to_string(usage.prompt_tokens));
+  res.set_header("X-Flyx-Reused-Tokens", std::to_string(usage.reused_tokens));
   if (format == "json") {
     const uint64_t payload_bytes = plan.total_bytes();
-    if (payload_bytes > kMaxJsonCaptureBytes) {
+    if (payload_bytes > kMaxJsonCaptureBytes)
       return send_openai_error(
           res, 400,
           "activation capture payload (" + std::to_string(payload_bytes) + " bytes) exceeds the " +
               std::to_string(kMaxJsonCaptureBytes >> 20) + " MiB JSON limit; use format 'safetensors'");
-    }
-    ojson tensors = ojson::object();
-    for (const CapturedTensorView& v : views) {
-      ojson data = ojson::array();
-      for (size_t i = 0; i < v.count; ++i) data.push_back(v.data[i]);
-      tensors[v.name] = {{"shape", ojson::array({v.rows, v.cols})}, {"data", std::move(data)}};
-    }
-    ojson out = {{"prompt_tokens", prompt_tokens},
-                 {"reused_tokens", reused_tokens},
-                 {"positions", plan.positions},
-                 {"tensors", std::move(tensors)}};
-    return send_json(res, 200, out);
+    return send_json(res, 200, capture_json(plan, usage.prompt_tokens, usage.reused_tokens));
   }
-
   std::string payload;
-  if (!plan.to_safetensors(prompt_tokens, reused_tokens, ad.served.name, ad.served.sched->lora_file(), &payload, &err))
+  if (!plan.to_safetensors(usage.prompt_tokens, usage.reused_tokens, ad.served.name, ad.served.sched->lora_file(),
+                           &payload, &err))
     return send_openai_error(res, 500, err, "server_error");
   res.status = 200;
   res.set_content(std::move(payload), "application/octet-stream");

@@ -581,15 +581,16 @@ for a cache fill. Ties, absent counts and fixed shares use the first route in th
   The router prices prefixes of that order, including contention and handoff. For a prefix with one row
   per expert, the measured one-row rate already includes both projections and the activation. A prefix
   with a repeated expert also pays the arithmetic bound from the multi-row probe. The probes warm up
-  their workers before timing and reuse the same workers for each pass. GPU copies at the
-  solo rate must cover the CPU work. Only slots left after hits count toward overlap.
+  their workers before timing and reuse the same workers for each pass. For the priced prefix,
+  GPU copies at the solo rate must cover the CPU work. Only slots left after hits count toward overlap.
   When all the misses fit and there are at most eight, the device can compare that split with handing
   one more single-row expert to the CPU. It times both from the split through the wait on the GPU clock.
   Each sequence keeps separate averages by row and miss count, starting over when the priced prefix
   changes. After four pairs it uses the faster split and rechecks a pair every 32 visits. A late or
-  refused extra job needs a successful probe before it can win again. The comparison leaves at least
-  one miss for the GPU when there are several. A lone miss handed to the CPU stays in host memory
-  but skips automatic handoff on reuse so it can fill a slot when one is available.
+  refused extra job needs a successful probe before it can win again. If that job displaces the last
+  fill, only its expert records a deferral. With decode counts, this is the most frequently routed of
+  the eligible single-row misses. After that first probe the clock can keep choosing to defer its fill until
+  another CPU visit would cost more in total than one copy. The next use then requests a slot.
 - **Forced hybrid.** `expert_cache_cpu_share` sets the fraction of misses in thousandths (0 to 1000,
   default 500), rounded to the nearest expert. Setting the share alone disables automatic splitting.
   Zero keeps all misses on the GPU.
