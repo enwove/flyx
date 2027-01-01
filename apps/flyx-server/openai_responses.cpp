@@ -63,42 +63,40 @@ bool superseded_as_cancelled(JobEvent* ev) {
   return true;
 }
 
-// Output items as the reply arrives, in the order the model wrote them, and
-// the stream events that build them (`emit`; null when not streaming).
-class Output {
+// A response as its reply arrives: its output items in the order the model wrote them and, where it streams, the events
+// that build them.
+class ResponseWriter final : public ReplyWriter {
  public:
-  // An event's fields past its type, given by value: the writer moves them into the event it frames.
-  using Emit = std::function<bool(const std::string& type, ojson event)>;
-  // Fast path for high-frequency token/argument deltas when streaming (avoids per-token ojson trees).
-  using EmitDelta = std::function<bool(std::string_view type, std::string_view item_id, int output_index,
-                                       bool has_content_index, std::string_view delta, bool with_logprobs)>;
+  // What keeps the finished response (none: the request asked for it not to be stored).
+  using Store = std::function<void(ojson done)>;
 
-  Output(Emit emit, bool encrypted, const ResponsesNamespaces& namespaces, EmitDelta emit_delta = {})
-      : emit_(std::move(emit)), emit_delta_(std::move(emit_delta)), encrypted_(encrypted), namespaces_(namespaces) {}
+  // `sink`: null where the response does not stream.  `response`: its fields as it begins.
+  ResponseWriter(httplib::DataSink* sink, ojson response, bool encrypted, const ResponsesNamespaces& namespaces,
+                 const Scheduler& sched, Store store)
+      : sink_(sink), response_(std::move(response)), encrypted_(encrypted), namespaces_(namespaces), sched_(sched),
+        store_(std::move(store)) {
+    frame_.reserve(256);
+  }
 
-  bool reasoning(const std::string& t) {
+  bool begin() {
+    return emit("response.created", {{"response", response_}}) &&
+           emit("response.in_progress", {{"response", response_}});
+  }
+
+  bool reasoning(const std::string& t) override {
     if (kind_ != kReasoning && !open(kReasoning)) return false;
-    text_ += t;
-    if (emit_delta_) return emit_delta_("response.reasoning_text.delta", id_, index(), true, t, false);
-    if (!emit_) return true;
-    return emit_("response.reasoning_text.delta",
-                 {{"item_id", id_}, {"output_index", index()}, {"content_index", 0}, {"delta", t}});
+    return delta("response.reasoning_text.delta", t, ",\"content_index\":0", "");
   }
 
-  bool content(const std::string& t) {
-    if (kind_ != kText) {
-      // Whitespace between the thinking and the calls makes no message.
-      pending_ += t;
-      if (pending_.find_first_not_of(" \t\r\n") == std::string::npos) return true;
-      if (!open(kText)) return false;
-      std::string first;
-      first.swap(pending_);
-      return text_delta(first);
-    }
-    return text_delta(t);
+  bool content(const JobEvent& ev) override {
+    if (kind_ == kText) return text_delta(ev.text);
+    // Whitespace between the thinking and the calls makes no message.
+    pending_ += ev.text;
+    if (pending_.find_first_not_of(" \t\r\n") == std::string::npos) return true;
+    return open(kText) && text_delta(std::exchange(pending_, {}));
   }
 
-  bool call_start(const std::string& name) {
+  bool call_start(const std::string& name) override {
     pending_.clear();
     if (!close(true)) return false;
     kind_ = kCall;
@@ -111,125 +109,161 @@ class Output {
       call_item_["namespace"] = scope->second;
       call_item_["name"] = name.substr(scope->second.size() + 1);
     }
-    if (!emit_) return true;
-    return emit_("response.output_item.added", {{"output_index", index()}, {"item", call_item_}});
+    return emit("response.output_item.added", {{"output_index", index()}, {"item", call_item_}});
+  }
+  bool call_delta(const std::string& arguments) override {
+    return delta("response.function_call_arguments.delta", arguments, "", "");
+  }
+  bool call_end() override { return close(true); }
+  bool call(const ToolCall& c) override {
+    return call_start(c.name) && call_delta(dump_json(c.arguments)) && call_end();
   }
 
-  bool call_delta(const std::string& delta) {
-    if (delta.empty() || kind_ != kCall) return true;
-    text_ += delta;
-    if (emit_delta_) return emit_delta_("response.function_call_arguments.delta", id_, index(), false, delta, false);
-    if (!emit_) return true;
-    return emit_("response.function_call_arguments.delta",
-                 {{"item_id", id_}, {"output_index", index()}, {"delta", delta}});
-  }
-
-  bool call(const ToolCall& c) {
-    if (kind_ == kCall) return close(true);
-    return call_start(c.name) && call_delta(dump_json(c.arguments)) && close(true);
-  }
-
-  // A limit or cancellation leaves the last open item incomplete.
-  bool close(bool complete) {
-    if (kind_ == kNone) return true;
-    const Kind k = kind_;
-    kind_ = kNone;
-    const int i = index();
-    const char* status = complete ? "completed" : "incomplete";
-    if (k == kCall) {
-      bool ok = !emit_ || emit_("response.function_call_arguments.done",
-                                {{"item_id", id_}, {"output_index", i}, {"name", call_item_["name"]}, {"arguments", text_}});
-      call_item_["arguments"] = text_;
-      call_item_["status"] = status;
-      items.push_back(std::move(call_item_));
-      return ok && (!emit_ || emit_("response.output_item.done", {{"output_index", i}, {"item", items.back()}}));
+  bool end(const JobEvent& last) override {
+    JobEvent ev = last;
+    superseded_as_cancelled(&ev);
+    if (ev.kind == JobEvent::kError) {
+      close(false);
+      std::string code, msg;
+      job_error(ev, &code, &msg);
+      response_["status"] = "failed";
+      response_["error"] = {{"code", code}, {"message", msg}};
+      response_["output"] = std::move(items_);
+      emit("response.failed", {{"response", std::move(response_)}});
+      return true;
     }
-    ojson item, part;
-    bool ok = true;
-    if (k == kReasoning) {
-      thinking += text_;
-      part = {{"type", "reasoning_text"}, {"text", text_}};
-      item = {{"id", id_}, {"type", "reasoning"}, {"summary", ojson::array()}, {"content", ojson::array({part})},
-              {"status", status}};
-      if (encrypted_) item["encrypted_content"] = std::string(kReasoningMark) + text_;
-      if (emit_)
-        ok = emit_("response.reasoning_text.done",
-                   {{"item_id", id_}, {"output_index", i}, {"content_index", 0}, {"text", text_}});
-    } else {
-      part = {{"type", "output_text"}, {"text", text_}, {"annotations", ojson::array()}, {"logprobs", ojson::array()}};
-      item = {{"id", id_}, {"type", "message"}, {"status", status}, {"role", "assistant"},
-              {"content", ojson::array({part})}};
-      if (emit_)
-        ok = emit_("response.output_text.done", {{"item_id", id_}, {"output_index", i}, {"content_index", 0},
-                                                 {"text", text_}, {"logprobs", ojson::array()}});
-    }
-    if (emit_)
-      ok = ok && emit_("response.content_part.done",
-                       {{"item_id", id_}, {"output_index", i}, {"content_index", 0}, {"part", part}});
-    items.push_back(std::move(item));
-    return ok && (!emit_ || emit_("response.output_item.done", {{"output_index", i}, {"item", items.back()}}));
+    const bool complete = ev.result.usage.finish_reason == FLYX_FINISH_STOP, told = close(complete);
+    ojson done = finish(ev.result);
+    if (store_) store_(done);
+    if (told) emit(complete ? "response.completed" : "response.incomplete", {{"response", std::move(done)}});
+    return true;
   }
 
-  ojson items = ojson::array();  // finished items
-  std::string thinking;          // all reasoning text (for reasoning_tokens)
+  // The finished response: status, output items and usage.
+  ojson finish(const GenerateResult& g) {
+    const bool complete = g.usage.finish_reason == FLYX_FINISH_STOP;
+    close(complete);
+    ojson r = std::move(response_);
+    r["status"] = complete ? "completed" : "incomplete";
+    if (complete) r["completed_at"] = unix_now();
+    if (g.usage.finish_reason == FLYX_FINISH_LENGTH) r["incomplete_details"] = {{"reason", "max_output_tokens"}};
+    r["output"] = std::move(items_);
+    const int produced = output_tokens(g.usage, g.stop_token);
+    const int thinking = thinking_.empty() ? 0 : std::min(produced, sched_.count_text_tokens(thinking_));
+    r["usage"] = with_capped_images(
+        {{"input_tokens", g.usage.prompt_tokens},
+         {"input_tokens_details", {{"cached_tokens", g.usage.reused_tokens}, {"cache_write_tokens", 0}}},
+         {"output_tokens", produced},
+         {"output_tokens_details", {{"reasoning_tokens", thinking}}},
+         {"total_tokens", g.usage.prompt_tokens + produced}},
+        g.images);
+    return r;
+  }
 
  private:
   enum Kind { kNone, kReasoning, kText, kCall };
 
-  int index() const { return static_cast<int>(items.size()); }  // the open item's place
+  int index() const { return static_cast<int>(items_.size()); }  // the open item's place
+
+  // An event and its fields past its type, moved into the frame.
+  bool emit(const std::string& type, ojson fields) {
+    if (!sink_) return true;
+    ojson ev = {{"type", type}, {"sequence_number", seq_++}};
+    for (auto it = fields.begin(); it != fields.end(); ++it) ev[it.key()] = std::move(it.value());
+    return sse_event(*sink_, type, ev);
+  }
+  // More of the open item, a token's worth: written without a JSON tree.  `place` and `tail`: fields before the delta
+  // and after it.
+  bool delta(std::string_view type, std::string_view t, std::string_view place, std::string_view tail) {
+    text_ += t;
+    if (!sink_) return true;
+    frame_.assign("event: ").append(type).append("\ndata: {\"type\":");
+    append_json_string(&frame_, type);
+    frame_ += ",\"sequence_number\":";
+    append_int(&frame_, seq_++);
+    frame_ += ",\"item_id\":";
+    append_json_string(&frame_, id_);
+    frame_ += ",\"output_index\":";
+    append_int(&frame_, index());
+    frame_.append(place).append(",\"delta\":");
+    append_json_string(&frame_, t);
+    frame_.append(tail).append("}\n\n");
+    return sink_->write(frame_.data(), frame_.size());
+  }
+  bool text_delta(const std::string& t) {
+    return delta("response.output_text.delta", t, ",\"content_index\":0", ",\"logprobs\":[]");
+  }
 
   bool open(Kind k) {
     if (!close(true)) return false;
     kind_ = k;
     text_.clear();
     id_ = new_id(k == kReasoning ? "rs_" : "msg_");
-    if (!emit_) return true;
     ojson item = k == kReasoning ? ojson{{"id", id_}, {"type", "reasoning"}, {"summary", ojson::array()},
                                          {"content", ojson::array()}, {"status", "in_progress"}}
                                  : ojson{{"id", id_}, {"type", "message"}, {"status", "in_progress"},
                                          {"role", "assistant"}, {"content", ojson::array()}};
     ojson part = k == kReasoning ? ojson{{"type", "reasoning_text"}, {"text", ""}}
                                  : ojson{{"type", "output_text"}, {"text", ""}, {"annotations", ojson::array()}};
-    return emit_("response.output_item.added", {{"output_index", index()}, {"item", item}}) &&
-           emit_("response.content_part.added",
-                 {{"item_id", id_}, {"output_index", index()}, {"content_index", 0}, {"part", part}});
+    return emit("response.output_item.added", {{"output_index", index()}, {"item", item}}) &&
+           emit("response.content_part.added",
+                {{"item_id", id_}, {"output_index", index()}, {"content_index", 0}, {"part", part}});
   }
 
-  bool text_delta(const std::string& t) {
-    text_ += t;
-    if (emit_delta_) return emit_delta_("response.output_text.delta", id_, index(), true, t, true);
-    if (!emit_) return true;
-    return emit_("response.output_text.delta", {{"item_id", id_}, {"output_index", index()}, {"content_index", 0},
-                                                {"delta", t}, {"logprobs", ojson::array()}});
+  // Ends the open item, if any.  A limit or cancellation leaves the last one incomplete.
+  bool close(bool complete) {
+    const Kind k = std::exchange(kind_, kNone);
+    if (k == kNone) return true;
+    const int i = index();
+    const char* status = complete ? "completed" : "incomplete";
+    ojson item;
+    bool ok = true;
+    if (k == kCall) {
+      ok = emit("response.function_call_arguments.done",
+                {{"item_id", id_}, {"output_index", i}, {"name", call_item_["name"]}, {"arguments", text_}});
+      item = std::move(call_item_);
+      item["arguments"] = text_;
+      item["status"] = status;
+    } else {
+      ojson part;
+      if (k == kReasoning) {
+        thinking_ += text_;
+        part = {{"type", "reasoning_text"}, {"text", text_}};
+        item = {{"id", id_}, {"type", "reasoning"}, {"summary", ojson::array()}, {"content", ojson::array({part})},
+                {"status", status}};
+        if (encrypted_) item["encrypted_content"] = std::string(kReasoningMark) + text_;
+        ok = emit("response.reasoning_text.done",
+                  {{"item_id", id_}, {"output_index", i}, {"content_index", 0}, {"text", text_}});
+      } else {
+        part = {{"type", "output_text"}, {"text", text_}, {"annotations", ojson::array()},
+                {"logprobs", ojson::array()}};
+        item = {{"id", id_}, {"type", "message"}, {"status", status}, {"role", "assistant"},
+                {"content", ojson::array({part})}};
+        ok = emit("response.output_text.done", {{"item_id", id_}, {"output_index", i}, {"content_index", 0},
+                                                {"text", text_}, {"logprobs", ojson::array()}});
+      }
+      ok = ok && emit("response.content_part.done",
+                      {{"item_id", id_}, {"output_index", i}, {"content_index", 0}, {"part", part}});
+    }
+    items_.push_back(std::move(item));
+    return ok && emit("response.output_item.done", {{"output_index", i}, {"item", items_.back()}});
   }
 
-  Emit emit_;
-  EmitDelta emit_delta_;
-  bool encrypted_;
+  httplib::DataSink* const sink_;
+  ojson response_;
+  const bool encrypted_;
   const ResponsesNamespaces& namespaces_;
-  Kind kind_ = kNone;
-  std::string id_, text_, pending_;
+  const Scheduler& sched_;
+  const Store store_;
+  int seq_ = 0;
+  std::string frame_;
+  ojson items_ = ojson::array();  // the finished items
+  std::string thinking_;          // all reasoning text (for reasoning_tokens)
+  Kind kind_ = kNone;             // the open item: its id, its text, and a call's fields
+  std::string id_, text_;
   ojson call_item_;
+  std::string pending_;  // whitespace that may begin a message
 };
-
-// The finished response: status, output items and usage.
-ojson finished(ojson r, Output&& out, const GenerateResult& g, const Scheduler& sched) {
-  const bool complete = g.usage.finish_reason == FLYX_FINISH_STOP;
-  r["status"] = complete ? "completed" : "incomplete";
-  if (complete) r["completed_at"] = unix_now();
-  if (g.usage.finish_reason == FLYX_FINISH_LENGTH) r["incomplete_details"] = {{"reason", "max_output_tokens"}};
-  r["output"] = std::move(out.items);
-  const int produced = output_tokens(g.usage, g.stop_token);
-  const int thinking = out.thinking.empty() ? 0 : std::min(produced, sched.count_text_tokens(out.thinking));
-  r["usage"] = with_capped_images(
-      {{"input_tokens", g.usage.prompt_tokens},
-       {"input_tokens_details", {{"cached_tokens", g.usage.reused_tokens}, {"cache_write_tokens", 0}}},
-       {"output_tokens", produced},
-       {"output_tokens_details", {{"reasoning_tokens", thinking}}},
-       {"total_tokens", g.usage.prompt_tokens + produced}},
-      g.images);
-  return r;
-}
 
 // The list endpoint returns typed content parts even for the compact string forms accepted on input.  Only text parts
 // are retyped: every other part the request was read with (images, and documents in each API's spelling: input_file,
@@ -414,96 +448,33 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
 
   std::shared_ptr<Scheduler> sched = ad.served.sched;
   // The request log has read the original body. Only a persisted response still needs its own input.
-  auto store_response = [store, previous, input = keep ? std::move(input) : ojson(nullptr)](ojson done) mutable {
-    if (input.is_array()) store->put({std::move(done), stored_input(std::move(input)), previous});
-  };
+  ResponseWriter::Store store_response;
+  if (keep)
+    store_response = [store, previous, input = std::move(input)](ojson done) mutable {
+      store->put({std::move(done), stored_input(std::move(input)), previous});
+    };
 
   if (!stream) {
-    Output out({}, encrypted, namespaces);
+    ResponseWriter out(nullptr, std::move(r), encrypted, namespaces, *sched, nullptr);
     JobEvent end = replaced ? std::move(*replaced) : collect_events(ad.job, req, ad.rec.get(), [&](JobEvent& ev) {
       if (ev.kind == JobEvent::kReasoning) out.reasoning(ev.text);
-      else if (ev.kind == JobEvent::kContent) out.content(ev.text);
+      else if (ev.kind == JobEvent::kContent) out.content(ev);
       else if (ev.kind == JobEvent::kToolCall) out.call(ev.call);
     });
     superseded_as_cancelled(&end);
     if (end.kind == JobEvent::kError) return send_job_error(res, end);
-    out.close(end.result.usage.finish_reason == FLYX_FINISH_STOP);
-    ojson done = finished(std::move(r), std::move(out), end.result, *sched);
-    // send_json fills res.body in memory before the handler returns, so store_response still runs before any wire
+    ojson done = out.finish(end.result);
+    // send_json fills res.body in memory before the handler returns, so the response is stored before any wire
     // bytes are sent while moving `done` without a deep copy.
     send_json(res, 200, done);
-    if (keep) store_response(std::move(done));
+    if (store_response) store_response(std::move(done));
     return;
   }
 
-  auto write_stream = [r = std::move(r), encrypted, keep, sched, store_response = std::move(store_response),
+  auto write_stream = [r = std::move(r), encrypted, sched, store_response = std::move(store_response),
                        namespaces = std::move(namespaces)](httplib::DataSink& sink, auto& next) mutable {
-    int seq = 0;
-    auto write = [&](const std::string& type, ojson payload) {
-      ojson ev = {{"type", type}, {"sequence_number", seq++}};
-      for (auto it = payload.begin(); it != payload.end(); ++it) ev[it.key()] = std::move(it.value());
-      return sse_event(sink, type, ev);
-    };
-    std::string delta_frame;
-    delta_frame.reserve(256);
-    auto write_delta = [&](std::string_view type, std::string_view item_id, int output_index, bool has_content_index,
-                           std::string_view delta, bool with_logprobs) {
-      delta_frame.assign("event: ");
-      delta_frame.append(type);
-      delta_frame.append("\ndata: {\"type\":");
-      append_json_string(&delta_frame, type);
-      delta_frame.append(",\"sequence_number\":");
-      append_int(&delta_frame, seq++);
-      delta_frame.append(",\"item_id\":");
-      append_json_string(&delta_frame, item_id);
-      delta_frame.append(",\"output_index\":");
-      append_int(&delta_frame, output_index);
-      if (has_content_index) delta_frame.append(",\"content_index\":0");
-      delta_frame.append(",\"delta\":");
-      append_json_string(&delta_frame, delta);
-      if (with_logprobs) delta_frame.append(",\"logprobs\":[]");
-      delta_frame.append("}\n\n", 3);
-      return sink.write(delta_frame.data(), delta_frame.size());
-    };
-    bool ok = write("response.created", {{"response", r}}) && write("response.in_progress", {{"response", r}});
-    Output out(write, encrypted, namespaces, write_delta);
-    JobEvent ev;
-    while (ok && next(&ev)) {
-      superseded_as_cancelled(&ev);
-      if (ev.kind == JobEvent::kReasoning) {
-        ok = out.reasoning(ev.text);
-      } else if (ev.kind == JobEvent::kContent) {
-        ok = out.content(ev.text);
-      } else if (ev.kind == JobEvent::kToolCallStart) {
-        ok = out.call_start(ev.call.name);
-      } else if (ev.kind == JobEvent::kToolCallDelta) {
-        ok = out.call_delta(ev.text);
-      } else if (ev.kind == JobEvent::kToolCall) {
-        ok = out.call(ev.call);
-      } else if (ev.kind == JobEvent::kError) {
-        out.close(false);
-        ojson failed = std::move(r);
-        failed["status"] = "failed";
-        std::string code, msg;
-        job_error(ev, &code, &msg);
-        failed["error"] = {{"code", code}, {"message", msg}};
-        failed["output"] = std::move(out.items);
-        write("response.failed", {{"response", std::move(failed)}});
-        return true;
-      } else {
-        const bool complete = ev.result.usage.finish_reason == FLYX_FINISH_STOP;
-        ok = out.close(complete);
-        ojson done = finished(std::move(r), std::move(out), ev.result, *sched);
-        if (ok) {
-          if (keep) store_response(done);
-          write(complete ? "response.completed" : "response.incomplete", {{"response", std::move(done)}});
-        } else if (keep) {
-          store_response(std::move(done));
-        }
-        return true;
-      }
-    }
-    return false;  // the client went away
+    ResponseWriter out(&sink, std::move(r), encrypted, namespaces, *sched, std::move(store_response));
+    return out.begin() && write_reply(next, out);
   };
   if (!replaced) return stream_events(res, ad.job, sched, ad.rec, kKeepAlive, std::move(write_stream));
   // Replaced before it started: the job has ended, its end the only event the stream has to tell.

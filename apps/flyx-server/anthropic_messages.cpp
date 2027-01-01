@@ -9,6 +9,10 @@
 #include <climits>
 #include <cstdio>
 #include <initializer_list>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
 
 #include "apps/flyx-server/server.h"
 #include "core/render/chat_json.h"
@@ -155,6 +159,120 @@ bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
   return true;
 }
 
+// A message's events.  A text, a thinking or a tool call is a content block: started, added to, stopped.
+class MessageStream final : public ReplyWriter {
+ public:
+  MessageStream(httplib::DataSink& sink, const std::string& id, const std::string& model)
+      : sink_(sink), id_(id), model_(model) {
+    frame_.reserve(256);
+  }
+
+  bool begin(const flyx_usage& prompt) {
+    return event("message_start", {{"type", "message_start"},
+                                   {"message", {{"id", id_},
+                                                {"type", "message"},
+                                                {"role", "assistant"},
+                                                {"model", model_},
+                                                {"content", ojson::array()},
+                                                {"stop_reason", nullptr},
+                                                {"stop_sequence", nullptr},
+                                                {"usage", usage_json(prompt)}}}}) &&
+           event("ping", {{"type", "ping"}});
+  }
+  bool reasoning(const std::string& text) override {
+    if (open_ != Block::kThinking &&
+        !start(Block::kThinking, {{"type", "thinking"}, {"thinking", ""}, {"signature", ""}}))
+      return false;
+    return delta("thinking_delta", "thinking", text);
+  }
+  bool content(const JobEvent& ev) override {
+    if (open_ != Block::kText && !start(Block::kText, {{"type", "text"}, {"text", ""}})) return false;
+    return delta("text_delta", "text", ev.text);
+  }
+  bool call_start(const std::string& name) override {
+    ++calls_;
+    return start(Block::kToolUse,
+                 {{"type", "tool_use"}, {"id", new_id("toolu_")}, {"name", name}, {"input", ojson::object()}});
+  }
+  bool call_delta(const std::string& arguments) override {
+    return delta("input_json_delta", "partial_json", arguments);
+  }
+  bool call_end() override { return stop(); }
+  bool call(const ToolCall& c) override {
+    return call_start(c.name) && call_delta(dump_json(c.arguments)) && call_end();
+  }
+  bool end(const JobEvent& ev) override {
+    const GenerateResult& r = ev.result;
+    if (ev.kind == JobEvent::kError) return fail(ev);
+    // A superseded live stream ends with the normal message_delta + message_stop terminal sequence
+    // (not an SSE error event) so Anthropic SDK clients do not auto-retry the replaced request.
+    if (r.usage.finish_reason == FLYX_FINISH_CANCEL && !ev.superseded)
+      return event("error", anthropic_error_body(kCancelledMessage, "overloaded_error")), true;
+    if (stop() && event("message_delta", {{"type", "message_delta"},
+                                          {"delta", {{"stop_reason", stop_reason(r, calls_)},
+                                                     {"stop_sequence", str_or_null(r.stop_string)}}},
+                                          {"usage", usage_json(r)}}))
+      event("message_stop", {{"type", "message_stop"}});
+    return true;
+  }
+  bool fail(const JobEvent& ev) {
+    ojson body;
+    job_error(ev, &body);
+    event("error", body);
+    return true;
+  }
+
+ private:
+  enum class Block { kNone, kThinking, kText, kToolUse };
+
+  bool event(const char* name, const ojson& data) { return sse_event(sink_, name, data); }
+  bool start(Block type, const ojson& block) {
+    if (!stop()) return false;
+    open_ = type;
+    ++index_;
+    return event("content_block_start",
+                 {{"type", "content_block_start"}, {"index", index_}, {"content_block", block}});
+  }
+  // More of the open block, a token's worth: written without a JSON tree.
+  bool delta(std::string_view type, std::string_view field, std::string_view text) {
+    frame_ = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":";
+    append_int(&frame_, index_);
+    frame_.append(",\"delta\":{\"type\":\"").append(type).append("\",\"").append(field).append("\":");
+    append_json_string(&frame_, text);
+    frame_ += "}}\n\n";
+    return sink_.write(frame_.data(), frame_.size());
+  }
+  bool stop() {
+    if (open_ == Block::kNone) return true;
+    const bool signed_off = open_ != Block::kThinking || delta("signature_delta", "signature", "");
+    open_ = Block::kNone;
+    return signed_off && event("content_block_stop", {{"type", "content_block_stop"}, {"index", index_}});
+  }
+
+  httplib::DataSink& sink_;
+  const std::string &id_, &model_;
+  std::string frame_;
+  Block open_ = Block::kNone;  // the open content block's type
+  int index_ = -1, calls_ = 0;
+};
+
+// A message's reply to a request that does not stream.
+ojson message_json(const std::string& id, const std::string& model, const Collected& c) {
+  ojson content = ojson::array();
+  if (!c.reasoning.empty()) content.push_back({{"type", "thinking"}, {"thinking", c.reasoning}, {"signature", ""}});
+  if (!c.content.empty()) content.push_back({{"type", "text"}, {"text", c.content}});
+  for (const auto& call : c.calls)
+    content.push_back({{"type", "tool_use"}, {"id", new_id("toolu_")}, {"name", call.name}, {"input", call.arguments}});
+  return {{"id", id},
+          {"type", "message"},
+          {"role", "assistant"},
+          {"model", model},
+          {"content", std::move(content)},
+          {"stop_reason", stop_reason(c.result, int(c.calls.size()))},
+          {"stop_sequence", str_or_null(c.result.stop_string)},
+          {"usage", usage_json(c.result)}};
+}
+
 void handle_messages(Server* s, const httplib::Request& req, httplib::Response& res) {
   const RequestLog::Arrival arrival;
   ojson body;
@@ -192,37 +310,13 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
     if (!c.ok) return send_job_error(res, c.failure);
     if (c.result.usage.finish_reason == FLYX_FINISH_CANCEL)
       return send_anthropic_error(res, 503, kCancelledMessage, "overloaded_error");
-    ojson content = ojson::array();
-    if (!c.reasoning.empty()) content.push_back({{"type", "thinking"}, {"thinking", c.reasoning}, {"signature", ""}});
-    if (!c.content.empty()) content.push_back({{"type", "text"}, {"text", c.content}});
-    for (const auto& call : c.calls)
-      content.push_back({{"type", "tool_use"}, {"id", new_id("toolu_")}, {"name", call.name}, {"input", call.arguments}});
-    ojson out = {{"id", id},
-                 {"type", "message"},
-                 {"role", "assistant"},
-                 {"model", model},
-                 {"content", content},
-                 {"stop_reason", stop_reason(c.result, int(c.calls.size()))},
-                 {"stop_sequence", str_or_null(c.result.stop_string)},
-                 {"usage", usage_json(c.result)}};
-    return send_json(res, 200, out);
+    return send_json(res, 200, message_json(id, model, c));
   }
 
   // A ping is an event of its own here (the Messages API's), not an SSE comment.
   static const std::string kPing = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
   stream_events(
       res, ad.job, ad.served.sched, ad.rec, kPing, [id, model, job = ad.job](httplib::DataSink& sink, auto& next) {
-        auto event = [&](const char* name, const ojson& data) { return sse_event(sink, name, data); };
-        std::string delta_frame;
-        delta_frame.reserve(256);
-        auto block_delta = [&](int idx, std::string_view delta_prefix, std::string_view val) {
-          delta_frame.assign("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
-          append_int(&delta_frame, idx);
-          delta_frame.append(delta_prefix);
-          append_json_string(&delta_frame, val);
-          delta_frame.append("}}\n\n", 4);
-          return sink.write(delta_frame.data(), delta_frame.size());
-        };
         flyx_usage prompt{};
         if (!job->wait_prompt_usage(&prompt, 0)) {
           // Queued or restoring the prefix: keep the stream live before message_start has its prompt counts.
@@ -234,117 +328,19 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
         // If the job failed before prefill (prompt_tokens == 0, e.g. context overflow or queue error after
         // kStartWaitMs), emit the error event directly without a bogus 0-token message_start/ping. Superseded
         // streams still emit message_start so the client sees the replaced message id.
-        JobEvent first_ev;
-        bool have_first = false;
+        MessageStream out(sink, id, model);
+        std::optional<JobEvent> first;
         if (prompt.prompt_tokens == 0) {
-          if (!next(&first_ev)) return false;
-          if (first_ev.kind == JobEvent::kError && !first_ev.superseded) {
-            ojson body;
-            job_error(first_ev, &body);
-            event("error", body);
-            return true;
-          }
-          have_first = true;
+          if (!next(&first.emplace())) return false;
+          if (first->kind == JobEvent::kError && !first->superseded) return out.fail(*first);
         }
-        ojson start = {{"type", "message_start"},
-                       {"message", {{"id", id},
-                                    {"type", "message"},
-                                    {"role", "assistant"},
-                                    {"model", model},
-                                    {"content", ojson::array()},
-                                    {"stop_reason", nullptr},
-                                    {"stop_sequence", nullptr},
-                                    {"usage", usage_json(prompt)}}}};
-        bool ok = event("message_start", start) && event("ping", {{"type", "ping"}});
-        int index = -1, calls = 0;
-        bool call_open = false;
-        enum class Block { kNone, kThinking, kText, kToolUse };
-        Block open = Block::kNone;  // the open content block's type
-        auto close = [&] {
-          if (open == Block::kNone) return true;
-          bool r = true;
-          if (open == Block::kThinking)
-            r = event("content_block_delta", {{"type", "content_block_delta"},
-                                              {"index", index},
-                                              {"delta", {{"type", "signature_delta"}, {"signature", ""}}}});
-          open = Block::kNone;
-          return r && event("content_block_stop", {{"type", "content_block_stop"}, {"index", index}});
+        auto rest = [&](JobEvent* ev) {
+          if (!first) return next(ev);
+          *ev = std::move(*first);
+          first.reset();
+          return true;
         };
-        // A thinking or text block already open takes the delta as it is: make_block() builds a block's JSON only
-        // where one starts (every tool call's), not for each token.
-        auto begin = [&](Block type, auto&& make_block) {
-          if (open == type && type != Block::kToolUse) return true;
-          if (!close()) return false;
-          open = type;
-          ++index;
-          return event("content_block_start",
-                       {{"type", "content_block_start"}, {"index", index}, {"content_block", make_block()}});
-        };
-        auto poll = [&](JobEvent* out) {
-          if (have_first) {
-            *out = std::move(first_ev);
-            have_first = false;
-            return true;
-          }
-          return next(out);
-        };
-        auto begin_tool = [&](const std::string& name) {
-          ++calls;
-          return begin(Block::kToolUse, [&] {
-            return ojson{{"type", "tool_use"}, {"id", new_id("toolu_")}, {"name", name}, {"input", ojson::object()}};
-          });
-        };
-        JobEvent ev;
-        while (ok && poll(&ev)) {
-          if (ev.kind == JobEvent::kReasoning) {
-            ok = begin(Block::kThinking,
-                       [] { return ojson{{"type", "thinking"}, {"thinking", ""}, {"signature", ""}}; }) &&
-                 block_delta(index, ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":", ev.text);
-          } else if (ev.kind == JobEvent::kContent) {
-            ok = begin(Block::kText, [] { return ojson{{"type", "text"}, {"text", ""}}; }) &&
-                 block_delta(index, ",\"delta\":{\"type\":\"text_delta\",\"text\":", ev.text);
-          } else if (ev.kind == JobEvent::kToolCallStart) {
-            call_open = true;
-            ok = begin_tool(ev.call.name);
-          } else if (ev.kind == JobEvent::kToolCallDelta) {
-            if (!ev.text.empty())
-              ok = block_delta(index, ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":", ev.text);
-          } else if (ev.kind == JobEvent::kToolCall) {
-            if (call_open) {
-              call_open = false;
-              ok = close();
-            } else {
-              ok = begin_tool(ev.call.name) &&
-                   event("content_block_delta",
-                         {{"type", "content_block_delta"},
-                          {"index", index},
-                          {"delta", {{"type", "input_json_delta"}, {"partial_json", dump_json(ev.call.arguments)}}}}) &&
-                   close();
-            }
-          } else if (ev.kind == JobEvent::kError) {
-            ojson body;
-            job_error(ev, &body);
-            event("error", body);
-            return true;
-          } else {
-            const auto& r = ev.result;
-            // A superseded live stream ends with the normal message_delta + message_stop terminal sequence
-            // (not an SSE error event) so Anthropic SDK clients do not auto-retry the replaced request.
-            if (r.usage.finish_reason == FLYX_FINISH_CANCEL && !ev.superseded) {
-              event("error", anthropic_error_body(kCancelledMessage, "overloaded_error"));
-              return true;
-            }
-            ok = close() &&
-                 event("message_delta",
-                       {{"type", "message_delta"},
-                        {"delta", {{"stop_reason", stop_reason(r, calls)},
-                                   {"stop_sequence", str_or_null(r.stop_string)}}},
-                        {"usage", usage_json(r)}}) &&
-                 event("message_stop", {{"type", "message_stop"}});
-            return true;
-          }
-        }
-        return false;  // the client went away
+        return out.begin(prompt) && write_reply(rest, out);
       });
 }
 
