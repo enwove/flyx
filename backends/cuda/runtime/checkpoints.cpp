@@ -399,7 +399,7 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
 // checkpoint() copies a checkpoint's recurrent state at once and leaves the sinks and windows of its rings in them
 // (CkpPart::late, flyx_seq::ckp_late).  A ring holds what a checkpoint at pos keeps of it as long as nothing but rows
 // [pos, pos + ckp_room) is written (window_ring_keeps), which is where a reply's rounds go.  While it does, a restore
-// takes nothing back and a snapshot reads the rings themselves (snapshot_parts), wherever a sequence at rest has its
+// takes nothing back and a snapshot reads the rings themselves (SnapshotWalk), wherever a sequence at rest has its
 // K/V (paged::paged_move).  The copy into the slot, on the session's stream as every copy of a checkpoint is, goes
 //   * ahead of a launch that would write other rows (late_before): a pass or a reply that long, or rows before pos
 //     after the sequence went back, unless the core gave the checkpoint up meanwhile (checkpoint_drop);

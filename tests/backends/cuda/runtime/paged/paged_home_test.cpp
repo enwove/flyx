@@ -153,7 +153,7 @@ void rules() {
   check(paged_uncovered(v, 7, 7).empty(), "uncovered: an empty range");
 }
 
-// A snapshot of positions [0, pos) of one fp8 plane: data then scales, as snapshot_parts routes them.
+// A snapshot of positions [0, pos) of one fp8 plane: data then scales, as SnapshotWalk routes them.
 struct Snap {
   std::vector<uint8_t> bytes;
   int pos = 0;
