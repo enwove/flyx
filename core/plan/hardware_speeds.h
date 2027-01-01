@@ -25,6 +25,8 @@
 
 namespace flyx::plan {
 
+inline constexpr double kMinRate = 1e-6;  // a rate (bytes or FLOPs a ms) no higher is none
+
 // Measured GPU compute throughput at one anchor row count (effective GEMM FLOPs/ms).
 struct ComputeAnchor {
   int rows = 1;
@@ -386,6 +388,7 @@ class HardwareSpeeds final {
   // The version bump ingest deferred (or any drift since the last one): commits the fitted rates waiting for one and
   // re-anchors.  True when the version moved.
   bool commit_version_if_drifted();
+  void anchor_version();  // the rates now are the last bump's
 };
 
 // Bounded thread-safe queue decoupling hot execution paths from HardwareSpeeds updates.
