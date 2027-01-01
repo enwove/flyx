@@ -666,11 +666,8 @@ void take_pageable_stage(flyx_bmodel* m) {
     // refusing `enter_decode`.
     (void)cudaGetLastError();
     size_t avail = 0;
-    if (m->paged && vmm_supported()) {
-      const size_t gran = m->paged->device_pool().granule();
-      const size_t raw = m->paged->device_pool().free_bytes() + device_spare(pieces_floor());
-      avail = (raw / gran) * gran;
-    }
+    if (const PagePool* pool = pool_of(m))
+      avail = (pool->free_bytes() + device_spare(pieces_floor())) / pool->granule() * pool->granule();
     if (avail > 0) {
       try {
         hold_pageable_stage(m, *m->paged_weights, std::min(want, avail));
@@ -755,7 +752,7 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
   }
   if (hit_groups.empty()) return;
 
-  if (total_bytes > wst.pageable_decode_buf_bytes) {
+  if (const size_t held = wst.pageable_stage.asked_bytes(); total_bytes > held) {
     // The publish sized the stage for the widest lowered round (hold_pageable_stage), so a round reaches here only
     // past it: a round plan lowered after that publish, or a round under a plan that priced no stage.  It still runs
     // (grown once to the layer's bound for its pairs, never per new routing) and the next publish sizes it again;
@@ -766,13 +763,12 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
       if (!tbl.get(ge.tid).host_ptr()) continue;
       slabs.push_back(ge.slab_bytes);
     }
-    const size_t want = pageable_stage_capacity(wst.pageable_decode_buf_bytes, total_bytes,
-                                                pageable_stage_bound(std::move(slabs), n_pairs));
+    const size_t want = pageable_stage_capacity(held, total_bytes, pageable_stage_bound(std::move(slabs), n_pairs));
     if (m->verbose)
       std::fprintf(stderr,
                    "flyx-cuda: pageable expert stage grows past its publish: %.1f -> %.1f MiB (a round of %d pairs "
                    "packs %.1f MiB)\n",
-                   double(wst.pageable_decode_buf_bytes) / double(1 << 20), double(want) / double(1 << 20), n_pairs,
+                   double(held) / double(1 << 20), double(want) / double(1 << 20), n_pairs,
                    double(total_bytes) / double(1 << 20));
     try {
       hold_pageable_stage(m, wst, want);
@@ -793,7 +789,7 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
           const auto& ge = found->groups[size_t(gi)];
           const auto& rec = tbl.get(ge.tid);
           off = pageable_stage_align(off);
-          uint8_t* dst = wst.pageable_decode_buf + off;
+          uint8_t* dst = wst.pageable_stage.bytes_ptr() + off;
           m->paged->transfer_engine().copy_pageable_h2d(dst, rec.host_ptr(), ge.slab_bytes, lane, /*parallel=*/true);
           patched_bases[size_t(gi)] = dst;
           off = pageable_stage_next(off, ge.slab_bytes);

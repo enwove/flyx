@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The load of a model's weights into the paged runtime's objects (weight_load.h), from first to last.
 #include "backends/cuda/runtime/paged/weight_load.h"
+#include "backends/cuda/runtime/paged/vmm.h"
 
 #include <cstdio>
 #include <stdexcept>

@@ -206,8 +206,8 @@ flyx_seq::PagedKvSyncState capture_paged_kv_sync(const flyx_seq* s) {
   for (const ShortConvBuf& sc : s->sconv) snap.sconv_wins.push_back(sc.win);
   snap.page_drain_dev = s->page_drain_dev;
   snap.page_layers = s->page_layers;
-  snap.paged_strata_buf = s->paged_strata_buf;
-  snap.paged_strata_buf_bytes = s->paged_strata_buf_bytes;
+  snap.paged_strata = s->paged_strata_mem.data();
+  snap.paged_strata_bytes = s->paged_strata_mem.asked_bytes();
   snap.strata_rows = s->strata_rows;
   return snap;
 }

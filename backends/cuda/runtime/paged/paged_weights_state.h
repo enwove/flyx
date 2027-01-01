@@ -332,13 +332,7 @@ struct PagedWeightsState {
   // update_paged_gather_flags has priced the layers for a decode plan: their paged_gather_r1/multi flags are the
   // decision a later session's reserve takes (max_paged_gather_rows), not the measured rates again.
   bool gather_flags_published = false;
-  // Decode rounds' staging of routed pageable expert groups (pageable_stage.h): backed by PagedRuntime's single
-  // DevicePool (pageable_decode_vmm) when VMM is active so granules recycle with zero driver alloc churn, falling
-  // back to device_malloc (pageable_decode_raw) otherwise.
-  PoolVmmBuf pageable_decode_vmm;
-  void* pageable_decode_raw = nullptr;
-  uint8_t* pageable_decode_buf = nullptr;
-  size_t pageable_decode_buf_bytes = 0;
+  PoolBuf pageable_stage;  // decode rounds' staging of routed pageable expert groups (pageable_stage.h)
   size_t pageable_stage_planned = 0;  // what the bound plan's rounds take: take_pageable_stage holds it
   DecodeDenseRing dense_ring;
   std::unique_ptr<DenseCpuMlpRuntime> dense_cpu_mlp;
@@ -389,11 +383,7 @@ struct PagedWeightsState {
     }
     dense_cpu_mlp.reset();
     dense_ring.destroy();
-    pageable_decode_vmm.release();
-    free_device_ptr(pageable_decode_raw);
-    pageable_decode_raw = nullptr;
-    pageable_decode_buf = nullptr;
-    pageable_decode_buf_bytes = 0;
+    pageable_stage.release();
     if (hist_stream) {
       (void)cudaStreamSynchronize(hist_stream);
       (void)cudaStreamDestroy(hist_stream);

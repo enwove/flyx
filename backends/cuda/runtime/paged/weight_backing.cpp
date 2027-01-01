@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The memory a load packs into: slots of the shared pool, host slabs, and the page-locked memory opened as it goes.
 #include "backends/cuda/runtime/paged/weight_load.h"
+#include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
 #include <atomic>

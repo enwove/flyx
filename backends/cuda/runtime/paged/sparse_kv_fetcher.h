@@ -11,15 +11,14 @@
 // qsa_prepare) and the packed QSA stores stay each indexer's own.
 #pragma once
 
+#include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/sparse_kv_plan.h"
 #include "core/interfaces/kv_indexer.h"
 
 #include <cuda_runtime_api.h>
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 struct flyx_bmodel;
@@ -35,7 +34,6 @@ struct QsaCache;
 namespace flyx::cuda::paged {
 
 class PagedRuntime;
-class PoolVmmBuf;
 struct TransferLanes;
 
 // The paged runtime's transfer lanes (nullptr: no paged runtime), for a mover outside the paged layer.
@@ -115,7 +113,7 @@ class SparseKvFetcher {
   // Release all GPU and mapped-pinned allocations owned by this fetcher.
   void release() noexcept;
 
-  size_t device_bytes() const noexcept { return dev_bytes_; }
+  size_t device_bytes() const noexcept { return fetcher_mem_.bytes() + mat_mem_.bytes(); }
   size_t pinned_bytes() const noexcept { return pinned_bytes_; }
 
  private:
@@ -131,34 +129,20 @@ class SparseKvFetcher {
     bool fp8 = false;
   };
 
-  void set_session_ext_bytes(std::atomic<size_t>* counter, size_t& slot, size_t next) noexcept;
   // Lays the gather out as `block` in mapped memory, a larger one where the last does not hold it.
   void ensure_gather_pinned(PageGatherBlock block);
 
-  struct PoolBufDeleter {
-    void operator()(PoolVmmBuf* p) const noexcept;
-  };
-  std::atomic<size_t>* session_ext_bytes_ = nullptr;
-  // Unified DevicePool backing for miss_map_dev_ + drain_dev_ + all active layer tail rings (one VMM granule rounding).
-  std::unique_ptr<PoolVmmBuf, PoolBufDeleter> fetcher_vmm_;
-  void* fetcher_raw_ = nullptr;
-  size_t fetcher_bytes_ = 0;
-  size_t fetcher_ext_bytes_ = 0;
+  PoolBuf fetcher_mem_;  // the bound layers' tail rings, then drain_dev_ and miss_map_dev_
   size_t rings_total_bytes_ = 0;
-  std::vector<TailRing> rings_;  // indexed by s->kv index (carved from fetcher_vmm_ / fetcher_raw_)
+  std::vector<TailRing> rings_;  // indexed by s->kv index (carved from fetcher_mem_)
   int32_t* miss_map_dev_ = nullptr;
   PageDrainLayer* drain_dev_ = nullptr;
 
-  std::unique_ptr<PoolVmmBuf, PoolBufDeleter> mat_vmm_;
-  void* mat_raw_ = nullptr;
-  void* mat_buf_ = nullptr;  // materialize_from_pageable's staging (materialize_staging_bytes at the capacity)
-  size_t mat_bytes_ = 0;
-  size_t mat_ext_bytes_ = 0;
+  PoolBuf mat_mem_;  // materialize_from_pageable's staging (materialize_staging_bytes at the capacity)
 
   void* pinned_host_ = nullptr;
   void* pinned_dev_ = nullptr;
   size_t pinned_bytes_ = 0;
-  size_t dev_bytes_ = 0;
 
   PageGatherBlock gather_;  // in the pinned block, for bound_layers_
 

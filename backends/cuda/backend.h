@@ -67,6 +67,7 @@
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
+#include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/ple_prefetch.h"
 #include "backends/cuda/runtime/stage_lane.h"
 #include "backends/cuda/runtime/strata_phase.h"
@@ -1128,12 +1129,7 @@ class SparseKvFetcher;
 struct SparseKvFetcherDeleter {
   void operator()(SparseKvFetcher* p) const noexcept;
 };
-class PoolVmmBuf;
-struct PoolVmmBufDeleter {
-  void operator()(PoolVmmBuf* p) const noexcept;
-};
 }  // namespace paged
-class VmmDemandBuf;
 void ensure_seq_demand_buffers(flyx_seq* s, int64_t active_end, cudaStream_t stream);
 bool would_shrink_seq_demand_buffers(const flyx_seq* s, int64_t active_pos);
 bool shrink_seq_demand_buffers(flyx_seq* s, int64_t active_pos);
@@ -1184,12 +1180,9 @@ struct ModelAllocations {
   std::atomic<size_t> pinned_bytes{0};
   // Device bytes held by the model's paged VRAM PagePool (updated by PagePool's accounting callback).
   std::atomic<size_t> paged_dev_bytes{0};
-  // Subset of paged_dev_bytes borrowed by live session-owned buffers (Strata scratch, SparseKvFetcher) that
-  // stay live across plan publishes and must NOT be credited as free/reclaimable pool VRAM in memory().
-  mutable std::atomic<size_t> paged_session_ext_dev_bytes{0};
-  // Device bytes of the paged decode rounds' pageable expert stage (paged/pageable_stage.h): backed by DevicePool
-  // when VMM is active; mirrored here for diagnostics.
-  std::atomic<size_t> pageable_stage_bytes{0};
+  // Those of paged_dev_bytes lent to buffers already billed to their session (Strata's scratch, SparseKvFetcher) or
+  // to the workspace (prefill_mem, qsa_stage_mem): they outlive a plan, so memory() does not count them reclaimable.
+  mutable std::atomic<size_t> external_pool_bytes{0};
   // Backend's own counters for paged weight host slabs (updated by HostSlab::allocate/release).
   std::atomic<size_t> pinned_weight_bytes{0};
   std::atomic<size_t> pageable_weight_bytes{0};
@@ -1291,7 +1284,7 @@ struct flyx_bmodel : ModelAllocations {
   bool hc_static = false;
 
   // The rows the shared prefill buffers hold: the widest prefill plan alive (prefill_plans).  A wider plan replaces
-  // them; with VMM (prefill_vmm) a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
+  // them; in mapped memory a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
   int prefill_rows = 0;
   std::multiset<int> prefill_plans;  // shared prefill widths (lower, plan_free; under prefill_mu)
   std::multiset<int> owned_prefill_widths;  // independent non-temporary plans' sub-pass widths, for new sequences
@@ -1328,15 +1321,10 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::LayerMajor layer_major;
   bool prefill_lm_active = false;  // true when shared prefill_bufs currently hold layer-major banks
   const char* layer_major_model_refusal = nullptr;  // layer_major_refusal's descriptor check
-  std::vector<void*> prefill_allocs;
-  // Shared carried prefill workspace backed by DevicePool granules when VMM is available (unified with PagedRuntime).
-  std::unique_ptr<flyx::cuda::paged::PoolVmmBuf, flyx::cuda::paged::PoolVmmBufDeleter> prefill_vmm;
-  void* prefill_vmm_ptr = nullptr;      // cached prefill_vmm->data() (under prefill_mu)
-  std::atomic<size_t> prefill_vmm_bytes{0};
+  flyx::cuda::paged::PoolBuf prefill_mem{&external_pool_bytes};  // what prefill_bufs are carved from (under prefill_mu)
   void* prefill_zero_ptr = nullptr;     // scratch counter header re-zeroed after vision borrows the workspace
   size_t prefill_zero_bytes = 0;
   bool prefill_dirty = false;           // true when prefill workspace was written by vision or resized since last prefill
-  size_t prefill_bytes = 0;
   std::atomic<size_t> owned_prefill_bytes{0}; // temporary plan-owned wide prefill buffers currently allocated
   int* prefill_tok_host = nullptr;           // pinned staging for passes wider than s->rows_cap (under prefill_mu)
   size_t prefill_tok_host_cap = 0;
@@ -1349,14 +1337,7 @@ struct flyx_bmodel : ModelAllocations {
   flyx::kv_storage::KvFormat qsa_stage_fmt = flyx::kv_storage::KvFormat::binary16;
   size_t qsa_stage_cap_bytes = 0;
   std::atomic<size_t> qsa_stage_held{0};
-  std::atomic<size_t> qsa_stage_vmm_bytes{0};
-  // These pool loans are already billed to their session or workspace.
-  size_t external_pool_bytes() const {
-    return paged_session_ext_dev_bytes.load(std::memory_order_relaxed) +
-           prefill_vmm_bytes.load(std::memory_order_relaxed) + qsa_stage_vmm_bytes.load(std::memory_order_relaxed);
-  }
-  std::unique_ptr<flyx::cuda::paged::PoolVmmBuf, flyx::cuda::paged::PoolVmmBufDeleter> qsa_stage_vmm;
-  void* qsa_stage_raw = nullptr;
+  flyx::cuda::paged::PoolBuf qsa_stage_mem{&external_pool_bytes};
   flyx::cuda::KvRef qsa_stage_kv[2]{};
   void *qsa_stage_enc_k[2]{}, *qsa_stage_enc_v[2]{};
   int* qsa_stage_map = nullptr;
@@ -1451,13 +1432,8 @@ struct flyx_bmodel : ModelAllocations {
     if (prefill_embeds) cudaFree(prefill_embeds);
     if (prefill_embed_rows) cudaFree(prefill_embed_rows);
     if (prefill_pos3d) cudaFree(prefill_pos3d);
-    qsa_stage_vmm.reset();
-    qsa_stage_vmm_bytes.store(0, std::memory_order_relaxed);
-    if (qsa_stage_raw) cudaFree(qsa_stage_raw);
-    prefill_vmm.reset();
-    prefill_vmm_ptr = nullptr;
-    prefill_vmm_bytes.store(0, std::memory_order_relaxed);
-    for (void* p : prefill_allocs) cudaFree(p);
+    qsa_stage_mem.release();
+    prefill_mem.release();
     if (vision_disk_stage) cudaFreeHost(vision_disk_stage);
   }
   template <class T>
@@ -2032,15 +2008,7 @@ struct flyx_seq {
     for (void* p : host_allocs) cudaFreeHost(p);
     release_host_pages();
     if (page_pinned_host) cudaFreeHost(page_pinned_host);
-    if (paged_strata_vmm) {
-      if (m) m->paged_session_ext_dev_bytes.fetch_sub(paged_strata_vmm_bytes, std::memory_order_relaxed);
-      paged_strata_vmm.reset();
-      paged_strata_vmm_bytes = 0;
-      paged_strata_buf = nullptr;
-    } else if (paged_strata_buf) {
-      cudaFree(paged_strata_buf);
-      paged_strata_buf = nullptr;
-    }
+    paged_strata_mem.release();
     sparse_kv_fetcher.reset();
     demand_bufs.clear();
     release_mapped();
@@ -2153,10 +2121,7 @@ struct flyx_seq {
   size_t strata_lse_bytes = 0;  // device bytes of strata.lse (reused for head logits / sampling sort after layers)
   // Lazy standalone Strata scratch for paged kv_draft (0 bytes allocated while in Exact mode; allocated on first
   // activation of ObjectClass::kv_draft in sync_paged_kv_pointers and freed in ~flyx_seq).
-  uint8_t* paged_strata_buf = nullptr;
-  size_t paged_strata_buf_bytes = 0;
-  std::unique_ptr<flyx::cuda::paged::PoolVmmBuf, flyx::cuda::paged::PoolVmmBufDeleter> paged_strata_vmm;
-  size_t paged_strata_vmm_bytes = 0;
+  flyx::cuda::paged::PoolBuf paged_strata_mem;
   flyx::cuda::StrataShape paged_strata;  // what it is sized for; nh 0: the paged runtime holds no copies
   std::unique_ptr<flyx::cuda::paged::SparseKvFetcher, flyx::cuda::paged::SparseKvFetcherDeleter> sparse_kv_fetcher;
   // Last decode-synced paged K/V, kv_draft, pageable-fetcher, strata-scratch, and ShortConv bindings on this sequence.
@@ -2202,8 +2167,8 @@ struct flyx_seq {
     std::vector<const float*> sconv_wins;
     const flyx::cuda::PageDrainLayer* page_drain_dev = nullptr;
     std::vector<int> page_layers;
-    const uint8_t* paged_strata_buf = nullptr;
-    size_t paged_strata_buf_bytes = 0;
+    const void* paged_strata = nullptr;
+    size_t paged_strata_bytes = 0;
     int strata_rows = 0;
     bool operator==(const PagedKvSyncState&) const = default;
   };
@@ -2211,11 +2176,8 @@ struct flyx_seq {
   // Per-sequence demand-paged VMM buffers for kv_cap-scaled unpaged device state (QSA IndexBuf::groups /
   // group_scales, plain-arena linear KvBuf planes > 1 VMM granule): VA reserved once at seq_new, committed on
   // demand as position grows and tail-unmapped on reset/rewind/restore/teardown.
-  struct DemandBufDeleter {
-    void operator()(flyx::cuda::VmmDemandBuf* p) const noexcept;
-  };
   struct DemandBufEntry {
-    std::unique_ptr<flyx::cuda::VmmDemandBuf, DemandBufDeleter> buf;
+    std::unique_ptr<flyx::cuda::VmmDemandBuf> buf;
     size_t elem_stride = 0;  // bytes per logical slot
     int64_t max_slots = 0;   // maximum logical slots covered by the reserved VA
     int group = 1;           // position divisor (1 for linear KvBuf, ib.group for IndexBuf)
