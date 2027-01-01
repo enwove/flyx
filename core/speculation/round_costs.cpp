@@ -159,12 +159,13 @@ void RoundCosts::observe_verifier(double chain_load_ms, double ms) {
   if (!learns_ || lines_.empty() || !(ms > 0) || !std::isfinite(ms)) return;
   const double base = lines_.front().load;
   if (!(base > 0 && base <= chain_load_ms)) return;
-  // A slow model round cannot make copying dearer. A measured width has its own fit.
+  // priced() compares the priors across widths. Keep them on one scale once a lookup
+  // teaches the fit, or a later chain can erase the price gap to an unread width.
+  if (std::ranges::any_of(lines_, [](const Line& l) { return l.s1 > 0; })) return;
   verifier_ms_ = kKeep * verifier_ms_ + std::min(base, ms);
   verifier_weight_ = kKeep * verifier_weight_ + 1;
   const double scale = verifier_ms_ / (verifier_weight_ * base);
-  for (Line& l : lines_)
-    if (l.s1 == 0) l.a0 = l.load * scale;
+  for (Line& l : lines_) l.a0 = l.load * scale;
 }
 
 void RoundCosts::layout_changed() {

@@ -261,8 +261,8 @@ with no observations there. Each lookup or shadow observation ages the samples e
 continuations keep their own probes and use the controller's ordinary estimate. A losing probe can
 give way to a wider one as the verified copy grows. A missing time pauses these probes until a solo
 round gives a reading. Where the load used equations, a chain verifying as many rows as the narrowest
-lookup can lower the unmeasured lookup prices in proportion. Only a device time counts, and each
-width keeps its prior from its first actual measurement until the layout changes.
+lookup can lower the lookup prices in proportion. Only a device time counts. The first lookup
+measurement fixes the prior scale for all widths until the layout changes.
 
 Before the first output the round launched with none in flight is chosen by the objective too
 (`plan::first_output_round`): the expected time until a round shows that output, at its weight, against what the round

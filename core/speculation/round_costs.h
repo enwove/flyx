@@ -21,8 +21,8 @@ namespace flyx {
 //
 // Apply the fit only through the longest recent context of this round. Beyond it, carry forward any growth
 // measured by the previous layout up to its own reach. The price stays flat beyond both ranges. Each reading
-// discounts the current fit's reach and older readings by kKeep. An unmeasured lookup can borrow a chain's
-// verification time. From a round's first reading its prior stays fixed until the layout changes.
+// discounts the current fit's reach and older readings by kKeep. Lookup priors can borrow a chain's
+// verification time until the first lookup reading on this layout fixes the scale for all widths.
 //
 // A wider round of a drafter's chain is priced at no less than the next narrower one (reset's `narrower`;
 // an adaptive round that stops early teaches the narrower one only), and a tree at no
