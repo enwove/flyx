@@ -33,11 +33,11 @@ void load_status(Server& s, const httplib::Request& q, httplib::Response& r) {
 }
 
 void load_model(Server& s, const httplib::Request& q, httplib::Response& r) {
-  const ojson body = interfaces::parse_json(q.body);
+  ojson body;
+  if (!parse_json_object(q, r, &body)) return;
   ModelHost::Want w;
   std::string err;
-  if (body.is_discarded() || !want_from_json(body, s.base, &w, &err))
-    return send_error(r, 400, err.empty() ? "request body is not a JSON object" : err, "invalid_request_error");
+  if (!want_from_json(body, s.base, &w, &err)) return send_error(r, 400, err, "invalid_request_error");
   if (!require_local_path(s, q, r, w.model) || !require_local_path(s, q, r, w.eo.mmproj_file) ||
       !require_local_path(s, q, r, w.eo.lora_file))
     return;

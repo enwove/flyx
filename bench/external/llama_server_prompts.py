@@ -14,7 +14,7 @@ import urllib.request
 
 url = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:18090"
 n = int(sys.argv[2]) if len(sys.argv) > 2 else 256
-# apps/flyx-cli/main.cpp, cmd_bench
+# apps/flyx-cli/bench.cpp, bench_builtin
 PROMPTS = [
     "Write a Python function that parses an ISO 8601 date string without using datetime, with tests.",
     "Explain how a CPU cache works to a new engineer, with a concrete example of a cache miss.",
