@@ -19,6 +19,7 @@
 #include "core/document/inflate.h"
 #include "core/document/zip.h"
 #include "core/render/chat_json.h"
+#include "core/vision/image.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -730,8 +731,7 @@ void test_pdf_streams() {
 }
 
 // Page 1 a JPEG scan; page 2 a little text over a raw RGB image.
-std::string scan_pdf() {
-  const std::string jpeg = unbase64(kJpeg);
+std::string scan_pdf(const std::string& jpeg) {
   PdfWriter w;
   w.add("<< /Type /Catalog /Pages 2 0 R >>");
   w.add("<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>");
@@ -756,7 +756,7 @@ std::string scan_pdf() {
 
 void test_scans() {
   const std::string jpeg = unbase64(kJpeg);
-  const std::string file = scan_pdf();
+  const std::string file = scan_pdf(jpeg);
   const Read seen = read(file, "application/pdf", "scan.pdf", true);
   bool jpeg_first = false, bmp_second = false;
   int index = 0;
@@ -774,6 +774,33 @@ void test_scans() {
   const Read blind = read(file, "application/pdf", "scan.pdf", false);
   check(blind.ok && blind.images == 0 && has(blind.text, "[page 1: no text]") && has(blind.text, "[page 2]\nFigure 2"),
         "without vision a scanned page says it has no text (" + blind.text + blind.err + ")");
+}
+
+// A scan far wider than high: its page names 160 x 144, its JPEG's own header 16384 x 1.
+void test_thin_scan() {
+  std::string jpeg = unbase64(kJpeg);
+  const size_t frame = jpeg.find("\xff\xc0");  // SOF0: length (2), precision (1), height (2), width (2)
+  jpeg.replace(frame + 5, 4, std::string("\x00\x01\x40\x00", 4));
+  interfaces::RgbImage own;
+  std::string err;
+  check(vision::decode_image_bytes(reinterpret_cast<const uint8_t*>(jpeg.data()), jpeg.size(), &own, &err) &&
+            own.width == 16384 && own.height == 1,
+        "the thin JPEG decodes (" + err + ")");
+  const Read r = read(scan_pdf(jpeg), "application/pdf", "thin.pdf", true);
+  bool same = false;
+  for (const auto& p : r.parts)
+    if (p.kind == interfaces::ContentPart::kImage && !same) {
+      const std::vector<uint8_t>& bmp = p.image->bytes;
+      same = p.image->mime == "image/bmp" && bmp.size() == 54 + 2048 * 3;
+      for (size_t x = 0; same && x < 2048; ++x)
+        for (size_t c = 0; c < 3; ++c) {
+          uint32_t sum = 0;
+          for (size_t k = 0; k < 8; ++k) sum += own.rgb[(x * 8 + k) * 3 + 2 - c];
+          same = same && bmp[54 + x * 3 + c] == sum / 8;
+        }
+      break;
+    }
+  check(r.ok && same, "a scan of fewer rows than it is scaled down by is averaged over the rows it has (" + r.err + ")");
 }
 
 void test_text() {
@@ -830,7 +857,7 @@ void test_damaged() {
   const std::vector<std::pair<std::string, std::string>> samples = {
       {pdf_of({page_text(1), page_text(2)}, "", {}, "", 0, "", true), "application/pdf"},
       {streams_pdf(), "application/pdf"},
-      {scan_pdf(), "application/pdf"},
+      {scan_pdf(unbase64(kJpeg)), "application/pdf"},
       {docx(), ""},
       {pptx(), ""},
       {xlsx(), ""}};
@@ -1443,6 +1470,7 @@ int main(int argc, char** argv) {
   test_pdf();
   test_pdf_streams();
   test_scans();
+  test_thin_scan();
   test_text();
   test_cache();
   test_damaged();
