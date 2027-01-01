@@ -41,6 +41,7 @@ class SharedTokens {
     accepted_.clear();
     look_ = miss_ = -1;
     entries_ = {};
+    on_match_.assign(rounds, {});
   }
   // A session launched a round of tree round `round`'s drafter: the tree itself (`drafted`), or another of its rounds.
   void tree_launched(size_t round, bool drafted) {
@@ -118,13 +119,34 @@ class SharedTokens {
     *miss = miss_;
     return true;
   }
+  struct ModelAtEntry {
+    size_t round;
+    int tokens;
+  };
   // A round put drafts weighing `tested` to the test and missed `missed`: the counts kept `keep`, from `look0`,
-  // `miss0` before any.
-  void lookup_add(double tested, double missed, double keep, double look0, double miss0) {
+  // `miss0` before any. If a model drafted at a new match, count its tokens on that same observation.
+  void lookup_add(double tested, double missed, double keep, double look0, double miss0, ModelAtEntry model = {}) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!(look_ > 0)) look_ = look0, miss_ = miss0;
     look_ = keep * look_ + tested;
     miss_ = keep * miss_ + missed;
+    // Age the model samples even when lookup wins. Otherwise a poor sample can keep its plan out forever.
+    for (Match& m : on_match_) {
+      m.tokens *= keep;
+      m.rounds *= keep;
+    }
+    if (model.tokens && model.round < on_match_.size()) {
+      Match& m = on_match_[model.round];
+      m.tokens += model.tokens;
+      m.rounds += 1.0;
+    }
+  }
+  // The model's tokens at new matches, counting the prior once.
+  double on_match(size_t round, double guess) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (round >= on_match_.size()) return guess;
+    const Match& m = on_match_[round];
+    return (guess + m.tokens) / (1.0 + m.rounds);
   }
   // The reads outside lookup's rounds over the engine's sessions (`start`: replies' first reads, else their others),
   // and those a lookup round was due at: false before any.
@@ -156,6 +178,10 @@ class SharedTokens {
     double reads = 0, due = 0;
   };
   std::array<Entries, 2> entries_{};  // lookup_entries(), by `start`
+  struct Match {
+    double tokens = 0, rounds = 0;
+  };
+  std::vector<Match> on_match_;
 };
 
 // What a round costs at a context (RoundCosts: the load's timings, then the rounds the engine's sessions read).

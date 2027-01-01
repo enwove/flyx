@@ -505,6 +505,94 @@ void test_lookup_prices() {
   check(retried && !retry.next(seq, 0).lookup, "lookup pricing: a stale width gets one try without a clock");
 }
 
+// A model round already in flight when the first match appeared gets to show what it gives there.
+void test_model_on_match() {
+  const std::vector<int> widths = {0, 15}, drafters = {-1, 0}, lookup = {15};
+  const std::vector<double> cost = {8., 10.}, prices = {10.};
+  const auto source = range(1000, 100);
+  auto text = source;
+  append(&text, range(5000, 10));
+  SharedTokens seen;
+  seen.resize(widths.size());
+  seen.lookup_add(0, 0, 1., 16, 16 * 0.15);
+  const auto session = [&](RoundChooser& c) {
+    c.configure(&widths, &drafters, &cost, &lookup, nullptr, &prices, nullptr, &seen);
+    c.begin(true);
+  };
+  RoundChooser c;
+  session(c);
+  const auto first = c.next(text, 0), queued = c.next(text, 1);
+  append(&text, source, 0, 6);
+  c.result(first, true, 5, text, 1, true);
+  const auto match = text;
+  check(lookup_faster(behind(c, queued)), "a new match can beat the model on ordinary text");
+  append(&text, range(6000, 16));  // the model gave sixteen where lookup would have given one
+  c.result(queued, true, 15, text, 0, true);
+  RoundChooser next;
+  session(next);
+  const auto choice = next.next(match, 0);
+  check(!choice.lookup && choice.width == 15, "compare against the model's yield at new matches");
+  const auto at = behind(next, choice);
+  check(at.behind.tokens > 8 && at.behind.tokens < 16, "the same observation prices a launch behind");
+  for (int i = 0; i < 50; ++i) seen.lookup_add(10, 2, 0.9, 16, 16 * 0.15);
+  RoundChooser later;
+  session(later);
+  check(later.next(match, 0).lookup, "other matches retire a stale drafter observation");
+
+  // Before a later read reveals a match, a model needs a chance to supply the missing observations.
+  seen.resize(widths.size());
+  seen.lookup_add(0, 0, 1., 16, 16 * 0.15);
+  seen.lookup_entry_add(false, 1, 0.9, 10, 0);
+  RoundChooser blind;
+  session(blind);
+  text = source;
+  const auto start = blind.next(text, 0);
+  append(&text, range(5000, 3));
+  blind.result(start, true, 2, text, 0, true);
+  const auto ahead = blind.next(text, 0);
+  const auto unknown = behind(blind, ahead);
+  check(unknown.lookup_chance > 0 && near(unknown.behind.tokens, 16) &&
+            plan::in_flight_choice(unknown, {.turn_ms = 0.1}).limit == 2,
+        "a possible match alone leaves room to learn what the model gives there");
+  for (int i = 0; i < 6; ++i) seen.lookup_add(10, 1, 0.9, 16, 16 * 0.15, {1, 1});
+  const auto slow = behind(blind, ahead);
+  check(lookup_faster(slow) && plan::in_flight_choice(slow, {.turn_ms = 0.1}).limit == 1,
+        "when the model loses at new matches it pays to wait again");
+
+  // The controller quotes three drafts but the adaptive round verifies all fifteen.
+  const std::vector<int> plans = {0, 3, 15}, ids = {-1, 0, 0};
+  const std::vector<double> times = {8., 10., 100.}, expensive = {20.};
+  const std::vector<std::vector<int>> stops = {{3, 15}};
+  seen.resize(plans.size());
+  seen.lookup_add(0, 0, 1., 16, 16 * 0.4);
+  RoundChooser adaptive;
+  adaptive.configure(&plans, &ids, &times, &lookup, nullptr, &expensive, &stops, &seen);
+  adaptive.begin(true);
+  text = match;
+  const auto wide = adaptive.next(text, 0);
+  check(wide.adaptive && wide.index == 1 && wide.width == 15, "an adaptive round can verify past its quote");
+  append(&text, range(7000, 16));
+  adaptive.result(wide, true, 15, text, 0, true, 0, 15);
+  check(near(seen.on_match(1, 4), 4), "sixteen tokens cannot credit the three-draft plan with more than four");
+
+  // Conversely an early stop must retire the optimistic quote, even if it never verifies the full width.
+  const std::vector<double> cheap = {8., 10., 11.};
+  seen.resize(plans.size());
+  seen.lookup_add(0, 0, 1., 16, 16 * 0.4);
+  for (int i = 0; i < 6; ++i) {
+    RoundChooser stopped;
+    stopped.configure(&plans, &ids, &cheap, &lookup, nullptr, &expensive, &stops, &seen);
+    stopped.begin(true);
+    text = match;
+    const auto r = stopped.next(text, 0);
+    check(r.adaptive && r.index == 2, "the controller prices an adaptive launch at fifteen drafts");
+    append(&text, range(7000, 4));
+    stopped.result(r, true, 3, text, 0, true, 0, 3);
+  }
+  check(seen.on_match(2, 16) < 7 && near(seen.on_match(1, 3), 3),
+        "early stops teach the launch they priced, leaving the fixed shorter plan alone");
+}
+
 // A model drafter confirms eight tokens against the shadow. The best lookup (15) loses at its old
 // price, but a full copy could pay. Wait for any round ahead, then measure it just once.
 void test_shadow_copy() {
@@ -596,6 +684,7 @@ int main() {
   test_step_prices();
   test_lookup_prices();
   test_shadow_copy();
+  test_model_on_match();
   const std::vector<int32_t> passage = range(100, 20), filler = range(200, 10);
 
   // The lookup drafter's cursor: a reply copying its source keeps drafting from there; past an edit, kLocalN tokens

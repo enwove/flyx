@@ -171,7 +171,7 @@ double RoundChooser::kept(int copied) const {
   return std::clamp(1.0 - (missed_[b] + kLookPriorDrafts * hazard) / (tested_[b] + kLookPriorDrafts), 0.0, 1.0);
 }
 
-void RoundChooser::learn_lookup(int copied, int accepted, bool missed) {
+void RoundChooser::learn_lookup(int copied, int accepted, bool missed, SharedTokens::ModelAtEntry model) {
   const int drafts = accepted + (missed ? 1 : 0);
   confirmed_copy_ = missed ? 0 : std::min(confirmed_copy_, copied) + accepted;
   probe_due_ = false;
@@ -186,7 +186,8 @@ void RoundChooser::learn_lookup(int copied, int accepted, bool missed) {
   missed_[copy_bucket(copied + drafts - 1)] += misses;
   look_ = kLookDecay * look_ + weighed;
   miss_ = kLookDecay * miss_ + misses;
-  if (shared_) shared_->lookup_add(weighed, misses, kLookDecay, kLookPriorDrafts, kLookPriorDrafts * kLookPriorHazard);
+  if (shared_)
+    shared_->lookup_add(weighed, misses, kLookDecay, kLookPriorDrafts, kLookPriorDrafts * kLookPriorHazard, model);
 }
 
 void RoundChooser::note_entry(bool due, bool probe) {
@@ -249,7 +250,7 @@ double RoundChooser::lookup_cost(size_t k, int context) const {
 plan::RoundQuote RoundChooser::lookup_quote(size_t k, bool before_read) const {
   const double ms = lookup_cost(k, context_);
   if (!before_read) return {ms, lookup_tokens(k)};
-  if (first_read_ || probe_due_ || lookup_mode_ || wide_ready()) return {ms, lookup_tokens(k, true)};
+  if (!expects_new_match()) return {ms, lookup_tokens(k, true)};
   // A new match need not continue a long copy. Count the shortest global match once beside the entries seen.
   const int width = (*lookup_widths_)[k];
   double tokens = copy_tokens(LookupDrafter::kMinN, width), weight = 1.0;
@@ -299,11 +300,27 @@ int RoundChooser::lookup_price_probe(int look, int max_lookup, double rate, doub
   return price <= matched && price < RoundCosts::kClip * (w + 1) ? k : -1;
 }
 
+size_t RoundChooser::model_round() const {
+  bool forced = false, untried = false;
+  return cycle_.empty() ? rated_as(preferred_round(true, &forced, &untried)) : cycle_[cycled_ % cycle_.size()];
+}
+
+plan::RoundQuote RoundChooser::model_on_match(size_t i, bool before_read) const {
+  auto quote = spec_.quote(i, context_);
+  // A new match can be easy for both drafters. A verified continuation has its own pricing and probes.
+  if (lookup_on_ && shared_ && !confirmed_copy_ && (*drafters_)[i] >= 0) {
+    // Waiting for every possible entry would leave no model samples there. Give the launch behind
+    // one full round as its prior until the proposal is known, outside the opening and copy probes.
+    const bool unseen = before_read && expects_new_match();
+    quote.tokens = shared_->on_match(i, unseen ? (*widths_)[i] + 1.0 : quote.tokens);
+  }
+  return quote;
+}
+
 RoundChooser::LookupChoice RoundChooser::lookup_due(int max_lookup) const {
   if (max_lookup < 0) return {};
   const int look = lookup_pick(max_lookup);
-  const size_t i = static_cast<size_t>(spec_.preview(context_, FLYX_MAX_ROWS - 1, true));
-  const auto proposed = lookup_quote(size_t(look)), current = spec_.quote(i, context_);
+  const auto proposed = lookup_quote(size_t(look)), current = model_on_match(model_round());
   const double rate = proposed.tokens / proposed.ms, drafted = current.tokens / current.ms;
   if (const int trial = lookup_price_probe(look, max_lookup, rate, drafted); trial >= 0)
     return {.index = trial, .measure = true};
@@ -334,10 +351,8 @@ double RoundChooser::price(const RoundChoice& round, int context) const {
 
 void RoundChooser::quote_behind(const RoundChoice& ahead, const plan::FirstOutputWait& wait,
                                 plan::LaunchState* at) const {
-  bool forced = false, untried = false;
-  const size_t i = cycle_.empty() ? rated_as(preferred_round(true, &forced, &untried))
-                                  : cycle_[cycled_ % cycle_.size()];
-  at->behind = spec_.quote(i, context_);
+  const size_t i = model_round();
+  at->behind = model_on_match(i, true);
   at->drafter_runs = (*drafters_)[i] >= 0;
   const int copied = ahead.lookup ? launched_copied_ : 0;
   at->ahead_shows = wait.tokens > 0.0 ? shows(ahead, wait, copied) : 0.0;
@@ -662,7 +677,14 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
     const size_t known = std::min(tokens.size() - shadow_at_, shadow_.size());
     size_t run = 0;
     while (run < known && shadow_[run] == tokens[shadow_at_ + run]) ++run;
-    learn_lookup(shadow_copied_, static_cast<int>(run), run < known);
+    // Price the launch that displaced lookup, including an adaptive stop. A round that went beyond
+    // its quote shows how much the quoted width could have given, at most that width and one.
+    SharedTokens::ModelAtEntry model{};
+    if (!confirmed_copy_ && round.drafter >= 0) {
+      const size_t i = rated_as(round);
+      model = {i, std::min(accepted, (*widths_)[i]) + 1};
+    }
+    learn_lookup(shadow_copied_, static_cast<int>(run), run < known, model);
     shadow_at_ = 0;
   }
   if (emitted) {

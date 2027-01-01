@@ -247,9 +247,18 @@ class of the layout decoding is in, the share also with and without a dense ring
 are, a launch behind on a dense ring is taken to hold the read a whole round (`plan::kRingLateShare`), any other not at
 all, and with no turn timed nothing is hidden, so a load's first two rounds go out one at a time. How often a read finds
 a lookup round due is counted over the engine's replies, the read of a reply's first round apart from the later ones.
-For a new match later in the reply the planner averages the expected tokens of earlier matches in this reply at
-each width, counting one shortest global match as a prior. The first read, a probe and a continuing copy still use
-the yield of a long copy. Once the proposal is in hand its actual match length sets the expectation.
+For a new match later in the reply the planner keeps the lengths of earlier matches in this reply. At each width it
+prices them again with the latest acceptance estimates, counting one shortest global match as a prior. The first read,
+a probe and a continuing copy still use the yield of a long copy. Once the proposal is in hand its actual match length
+sets the expectation.
+
+A repeated passage can help the model drafter too. When a model round runs where lookup had a new match, the
+planner observes what that plan gave at the same position. An adaptive stop counts what it gave, up to the width
+quoted for that launch plus one token. The planner uses the mean for that plan across replies, counting
+the model's ordinary estimate once when comparing the two rounds there. Before a later read could reveal a new
+match it counts one full model round instead. Waiting for every possible match could otherwise leave the model
+with no observations there. Each lookup or shadow observation ages the samples even if the model did not draft. Verified
+continuations keep their own probes and use the controller's ordinary estimate.
 
 Before the first output the round launched with none in flight is chosen by the objective too
 (`plan::first_output_round`): the expected time until a round shows that output, at its weight, against what the round
@@ -391,7 +400,8 @@ the end of the job launched before it where that is later, to its own end (`exec
 A prompt pass on a different session can run concurrently even with rounds launched before it. The clock tracks each
 session's outstanding pass from the start of the backend call until the host observes completion. A round whose
 measured interval overlaps a pass has no time of its own. A round queued behind a pass can still be timed from the
-pass's observed end. The host finds a job done late where
+pass's observed end. A graph capture can run part of the round during the launch. Its remaining time cannot price
+the round, but its observed end can still mark the start of the next one. The host finds a job done late where
 something held it since it last watched the device: a prompt planned or launched, a layout published, a request admitted,
 a graph captured. Only a launch immediately behind the round in device order counts as watching that round
 (`DeviceClock::kept_pace`). A launch after an intervening pass can spend time waiting for the pass too.
