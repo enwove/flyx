@@ -6965,17 +6965,17 @@ void test_batch_member_rows_size_paged_strata_scratch() {
   // Two members of 2 and 1 rows: each scratch holds round_rows rows, the size the dry session counts.
   sync_paged_kv_pointers(&bm, &a, /*materialize_draft=*/true, /*want_rows=*/2);
   sync_paged_kv_pointers(&bm, &b, /*materialize_draft=*/true, /*want_rows=*/1);
-  EXPECT(a.kv[0].kq != nullptr && a.paged_strata_buf != nullptr);
+  EXPECT(a.kv[0].kq != nullptr && a.paged_strata_mem.data() != nullptr);
   EXPECT(a.strata_rows == bm.round_rows && b.strata_rows == bm.round_rows);
-  EXPECT(a.paged_strata_buf_bytes > 0 && b.paged_strata_buf_bytes == a.paged_strata_buf_bytes);
+  EXPECT(a.paged_strata_mem.asked_bytes() > 0 && b.paged_strata_mem.asked_bytes() == a.paged_strata_mem.asked_bytes());
   // Again at the same rows (the next batch round): nothing reallocated.
-  const uint8_t* held = a.paged_strata_buf;
+  const void* held = a.paged_strata_mem.data();
   sync_paged_kv_pointers(&bm, &a, /*materialize_draft=*/true, /*want_rows=*/2);
-  EXPECT(a.paged_strata_buf == held && a.strata_rows == bm.round_rows);
+  EXPECT(a.paged_strata_mem.data() == held && a.strata_rows == bm.round_rows);
 
   // The batch's sum (2 + 1 rows) past round_rows: a scratch larger than the dry size holds.
   sync_paged_kv_pointers(&bm, &summed, /*materialize_draft=*/true, /*want_rows=*/3);
-  EXPECT(summed.strata_rows == 3 && summed.paged_strata_buf_bytes > a.paged_strata_buf_bytes);
+  EXPECT(summed.strata_rows == 3 && summed.paged_strata_mem.asked_bytes() > a.paged_strata_mem.asked_bytes());
 
   for (flyx_seq* s : {&a, &b, &summed}) s->m = nullptr;
 }

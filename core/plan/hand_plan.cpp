@@ -10,7 +10,6 @@
 #include <map>
 #include <optional>
 #include <sstream>
-#include <tuple>
 
 #include <nlohmann/json.hpp>
 
@@ -37,32 +36,16 @@ bool parse_host(const std::string& s, HostTier* out) {
 }
 
 bool parse_keep(const std::string& s, Keep* out) {
-  if (s == "resident") return *out = Keep::resident, true;
-  if (s == "streamed") return *out = Keep::streamed, true;
-  if (s == "lent") return *out = Keep::lent, true;
-  if (s == "host_read") return *out = Keep::host_read, true;
+  for (const Keep k : {Keep::resident, Keep::streamed, Keep::lent, Keep::host_read})
+    if (s == hand_plan_keep_name(k)) return *out = k, true;
   return false;
-}
-
-std::string keep_name(Keep k) {
-  switch (k) {
-    case Keep::resident: return "resident";
-    case Keep::streamed: return "streamed";
-    case Keep::lent: return "lent";
-    case Keep::host_read: return "host_read";
-  }
-  return "?";
 }
 
 bool parse_ownership(const std::string& s, OwnershipPolicy* out) {
-  if (s == "single_copy") return *out = OwnershipPolicy::single_copy, true;
-  if (s == "keep_host_for_streaming") return *out = OwnershipPolicy::keep_host_for_streaming, true;
+  for (const OwnershipPolicy o : {OwnershipPolicy::single_copy, OwnershipPolicy::keep_host_for_streaming})
+    if (s == hand_plan_ownership_name(o)) return *out = o, true;
   return false;
 }
-
-// A single copy lives in one tier for the pass: on the device (resident) or in pinned host memory read in place
-// (host_read).  A streamed object is pulled from its host copy, and a lent one has no host copy to give up.
-bool single_copy_allowed(Keep k) { return k == Keep::resident || k == Keep::host_read; }
 
 bool parse_kind(const std::string& s, ObjectKind* out) {
   // The names are the kinds' own (object_kind_name).  Two words the owner wrote in the plan sketch are aliases: "dense"
@@ -113,17 +96,6 @@ bool parse_selector(const nlohmann::json& j, const char* key, const char* rule_w
     out->push_back(int(v.get<int64_t>()));
   }
   *has = true;
-  return true;
-}
-
-bool contains(const std::vector<int>& xs, int x) { return std::find(xs.begin(), xs.end(), x) != xs.end(); }
-
-// Whether `rule` (kind and selectors) matches `o`; build_hand_plan_walk and hand_plan_rules_from_walk share it.
-bool rule_matches(const HandPlanRule& rule, const interfaces::ResourceObject& o) {
-  if (o.kind != rule.kind) return false;
-  if (rule.has_layers && !(o.owner.kind == OwnerKind::layer && contains(rule.layers, o.owner.index))) return false;
-  if (rule.has_visits && !(o.owner.kind == OwnerKind::visit && contains(rule.visits, o.owner.index))) return false;
-  if (rule.has_parts && !contains(rule.parts, o.part)) return false;
   return true;
 }
 
@@ -182,6 +154,23 @@ std::string live_at_step(const WalkResult& wr, const ResourceManifest& m, int st
 }
 
 }  // namespace
+
+bool HandPlanRule::matches(const interfaces::ResourceObject& o) const {
+  const auto named = [](const std::vector<int>& xs, int x) { return std::find(xs.begin(), xs.end(), x) != xs.end(); };
+  return o.kind == kind && (!has_layers || (o.owner.kind == OwnerKind::layer && named(layers, o.owner.index))) &&
+         (!has_visits || (o.owner.kind == OwnerKind::visit && named(visits, o.owner.index))) &&
+         (!has_parts || named(parts, o.part));
+}
+
+const char* hand_plan_keep_name(Keep keep) {
+  switch (keep) {
+    case Keep::resident: return "resident";
+    case Keep::streamed: return "streamed";
+    case Keep::lent: return "lent";
+    case Keep::host_read: return "host_read";
+  }
+  return "?";
+}
 
 const char* hand_plan_ownership_name(OwnershipPolicy ownership) {
   return ownership == OwnershipPolicy::single_copy ? "single_copy" : "keep_host_for_streaming";
@@ -330,7 +319,7 @@ bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* e
         if (!own_it->is_string() || !parse_ownership(own_it->get<std::string>(), &rule.ownership))
           return fail(err, where + " 'ownership' must be single_copy|keep_host_for_streaming");
         if (rule.ownership == OwnershipPolicy::single_copy && !single_copy_allowed(rule.keep))
-          return fail(err, where + " keeps its objects " + keep_name(rule.keep) +
+          return fail(err, where + " keeps its objects " + hand_plan_keep_name(rule.keep) +
                                " with ownership single_copy, but a single copy lives in one tier for the pass: "
                                "resident on the device or read in place (host_read) from pinned memory");
         if (rule.ownership == OwnershipPolicy::single_copy && rule.keep == Keep::resident && rule.has_host)
@@ -413,7 +402,7 @@ bool build_hand_plan_walk(const HandPlan& plan, const ResourceManifest& manifest
   if (any_ownership) wp.ownership.assign(manifest.objects.size(), OwnershipPolicy::keep_host_for_streaming);
   for (const HandPlanRule& rule : plan.rules) {
     for (const auto& o : manifest.objects) {
-      if (!rule_matches(rule, o)) continue;
+      if (!rule.matches(o)) continue;
       wp.keep[size_t(o.id)] = rule.keep;
       if (rule.has_hold_between_uses) wp.hold_between_uses[size_t(o.id)] = rule.hold_between_uses;
       if (rule.has_host) wp.host_pageable[size_t(o.id)] = rule.host == HostTier::pageable ? 1 : 0;
@@ -426,7 +415,7 @@ bool build_hand_plan_walk(const HandPlan& plan, const ResourceManifest& manifest
   for (const auto& o : manifest.objects) {
     if (o.kind == ObjectKind::graph && wp.keep[size_t(o.id)] != Keep::resident)
       return fail(err, "hand plan leaves graph object '" + o.name + "' (id " + std::to_string(o.id) + ") " +
-                           keep_name(wp.keep[size_t(o.id)]) +
+                           hand_plan_keep_name(wp.keep[size_t(o.id)]) +
                            ", but a CUDA graph exists only on the device: a rule must keep it resident");
     if (wp.keep[size_t(o.id)] == Keep::host_read && !wp.host_pageable.empty() && wp.host_pageable[size_t(o.id)] != 0)
       return fail(err, "hand plan places '" + o.name + "' (id " + std::to_string(o.id) +
@@ -435,7 +424,7 @@ bool build_hand_plan_walk(const HandPlan& plan, const ResourceManifest& manifest
     if (any_ownership && wp.ownership[size_t(o.id)] == OwnershipPolicy::single_copy &&
         !single_copy_allowed(wp.keep[size_t(o.id)]))
       return fail(err, "hand plan leaves '" + o.name + "' (id " + std::to_string(o.id) + ") " +
-                           keep_name(wp.keep[size_t(o.id)]) +
+                           hand_plan_keep_name(wp.keep[size_t(o.id)]) +
                            " with ownership single_copy: a single copy is resident or host_read, so the rule that "
                            "changes its keep must also set ownership keep_host_for_streaming");
   }
@@ -451,320 +440,6 @@ void apply_pinned_object_keys(const ResourceManifest& manifest, const KeySet& pi
     if (size_t(o.id) >= wp->host_pageable.size()) continue;
     if (pinned_keys.count(unscoped_object_key_of(o)) > 0) wp->host_pageable[size_t(o.id)] = 0;
   }
-}
-
-namespace {
-
-constexpr int kNotStated = -1;
-
-// What a plan file states of one object (same_hand_plan_decisions).  kNotStated marks a field no reader of the
-// placement reads, left to whatever an earlier rule (or, for a host tier, the runtime) put there.
-struct FileDecision {
-  Keep keep = Keep::streamed;
-  int hold = 0;      // 0, 1 or kNotStated
-  int pageable = 0;  // 0, 1 or kNotStated
-  OwnershipPolicy ownership = OwnershipPolicy::keep_host_for_streaming;
-  std::tuple<int, int, int, int> key() const { return {int(keep), hold, pageable, int(ownership)}; }
-  bool operator==(const FileDecision& o) const { return key() == o.key(); }
-};
-using DecisionKey = std::tuple<int, int, int, int>;
-
-uint8_t flag_at(const std::vector<uint8_t>& v, size_t id) { return id < v.size() ? v[id] : 0; }
-
-FileDecision file_decision(const WalkPlan& wp, size_t id) {
-  FileDecision d;
-  d.keep = wp.keep[id];
-  d.ownership = id < wp.ownership.size() ? wp.ownership[id] : OwnershipPolicy::keep_host_for_streaming;
-  d.hold = d.keep == Keep::streamed ? int(flag_at(wp.hold_between_uses, id) != 0) : kNotStated;
-  d.pageable = (d.keep == Keep::resident && d.ownership == OwnershipPolicy::single_copy)
-                   ? kNotStated
-                   : int(flag_at(wp.host_pageable, id) != 0);
-  return d;
-}
-
-// Whether `c` already is `w` in every field `w` states.
-bool settled(const FileDecision& c, const FileDecision& w) {
-  return c.keep == w.keep && c.ownership == w.ownership && (w.hold == kNotStated || c.hold == w.hold) &&
-         (w.pageable == kNotStated || c.pageable == w.pageable);
-}
-
-std::string describe_decision(const FileDecision& d) {
-  std::string s = keep_name(d.keep);
-  if (d.hold != kNotStated) s += d.hold ? " hold_between_uses=1" : " hold_between_uses=0";
-  if (d.pageable != kNotStated) s += d.pageable ? " host=pageable" : " host=pinned";
-  return s + " ownership=" + hand_plan_ownership_name(d.ownership);
-}
-
-const char* owner_word(OwnerKind k) {
-  switch (k) {
-    case OwnerKind::model: return "model";
-    case OwnerKind::layer: return "layer";
-    case OwnerKind::visit: return "visit";
-    case OwnerKind::region: return "region";
-    case OwnerKind::mover: return "mover";
-    case OwnerKind::drafter: return "drafter";
-  }
-  return "owner";
-}
-
-std::string object_label(const interfaces::ResourceObject& o) {
-  return "'" + o.name + "' (id " + std::to_string(o.id) + ": " + object_kind_name(o.kind) + ", " +
-         owner_word(o.owner.kind) + " " + std::to_string(o.owner.index) + ", part " + std::to_string(o.part) + ")";
-}
-
-// Refuses (false, *err) a walk plan holding a decision no plan file can state (hand_plan_rules_from_walk).
-bool plan_file_can_state(const ResourceManifest& m, const WalkPlan& wp, std::string* err) {
-  const size_t n = m.objects.size();
-  if (wp.keep.size() != n)
-    return fail(err, "the walk plan places " + std::to_string(wp.keep.size()) + " objects, the manifest has " +
-                         std::to_string(n));
-  for (size_t i = 0; i < n; ++i)
-    if (m.objects[i].id != int(i)) return fail(err, "manifest object ids must equal their index");
-  const std::pair<const char*, size_t> sized[] = {{"hold_between_uses", wp.hold_between_uses.size()},
-                                                  {"host_pageable", wp.host_pageable.size()},
-                                                  {"ownership", wp.ownership.size()},
-                                                  {"compute_target", wp.compute_target.size()}};
-  for (const auto& [name, size] : sized)
-    if (size != 0 && size != n) return fail(err, std::string("the walk plan's ") + name + " does not match the objects");
-  if (wp.pull_ahead < 1) return fail(err, "pull_ahead must be at least 1");
-  if (wp.stage_ahead < 0) return fail(err, "stage_ahead must be at least 0");
-  if (!wp.host_tier.empty())
-    return fail(err, "the walk plan fixes explicit host tiers (WalkPlan::host_tier), which a plan file does not "
-                     "state: its 'host' is the open tier WalkPlan::host_pageable");
-  for (size_t id = 0; id < n; ++id) {
-    const auto& o = m.objects[id];
-    const Keep k = wp.keep[id];
-    if (!wp.compute_target.empty()) {
-      const uint8_t own = k == Keep::host_read ? uint8_t(FLYX_RES_COMPUTE_GPU_HOST_READ) : uint8_t(FLYX_RES_COMPUTE_GPU);
-      if (wp.compute_target[id] != own)
-        return fail(err, object_label(o) + " runs on compute target " + std::to_string(int(wp.compute_target[id])) +
-                             ", which a plan file cannot state (it states only the target its keep implies)");
-    }
-    if (id < wp.ownership.size() && wp.ownership[id] == OwnershipPolicy::single_copy && !single_copy_allowed(k))
-      return fail(err, object_label(o) + " is " + keep_name(k) +
-                           " with ownership single_copy, which a plan file refuses (single copies are resident or "
-                           "host_read)");
-    if (k == Keep::host_read && flag_at(wp.host_pageable, id) != 0)
-      return fail(err, object_label(o) + " is host_read from pageable memory, which a plan file refuses");
-    if (o.kind == ObjectKind::graph && k != Keep::resident)
-      return fail(err, object_label(o) + " is a graph left " + keep_name(k) + ", which a plan file refuses");
-  }
-  return true;
-}
-
-}  // namespace
-
-bool same_hand_plan_decisions(const ResourceManifest& m, const WalkPlan& want, const WalkPlan& got,
-                              std::string* why) {
-  if (!plan_file_can_state(m, want, why)) return false;
-  std::string got_err;
-  if (!plan_file_can_state(m, got, &got_err)) return fail(why, "the plan read back: " + got_err);
-  if (want.pull_ahead != got.pull_ahead)
-    return fail(why, "pull_ahead " + std::to_string(want.pull_ahead) + " reads back as " +
-                         std::to_string(got.pull_ahead));
-  if (want.stage_ahead != got.stage_ahead)
-    return fail(why, "stage_ahead " + std::to_string(want.stage_ahead) + " reads back as " +
-                         std::to_string(got.stage_ahead));
-  for (size_t id = 0; id < m.objects.size(); ++id) {
-    const FileDecision a = file_decision(want, id), b = file_decision(got, id);
-    if (!(a == b))
-      return fail(why, object_label(m.objects[id]) + " is " + describe_decision(a) + " but reads back " +
-                           describe_decision(b));
-  }
-  return true;
-}
-
-bool hand_plan_rules_from_walk(const ResourceManifest& m, const WalkPlan& wp, HandPlan* out, std::string* err) {
-  if (!out) return fail(err, "hand plan: no output");
-  if (!plan_file_can_state(m, wp, err)) return false;
-  out->pull_ahead = wp.pull_ahead;
-  out->stage_ahead = wp.stage_ahead;
-  out->default_keep = Keep::streamed;
-  out->rules.clear();
-
-  const size_t n = m.objects.size();
-  std::vector<FileDecision> want(n), cur(n);  // cur: what the rules so far build (default_keep, pinned, keep-host)
-  for (size_t id = 0; id < n; ++id) {
-    want[id] = file_decision(wp, id);
-    cur[id].keep = out->default_keep;
-  }
-
-  // Appends `rule` (kind and selectors given) stating `t`: keep, plus only the fields that change a matched object.
-  // A rule that changes nothing is dropped unless `always`.
-  auto emit = [&](HandPlanRule rule, const FileDecision& t, bool always) {
-    bool changes = false, set_hold = false, set_host = false, set_own = false;
-    for (const auto& o : m.objects) {
-      if (!rule_matches(rule, o)) continue;
-      const FileDecision& c = cur[size_t(o.id)];
-      changes |= c.keep != t.keep;
-      set_hold |= t.hold != kNotStated && c.hold != t.hold;
-      set_host |= t.pageable != kNotStated && c.pageable != t.pageable;
-      set_own |= c.ownership != t.ownership;
-    }
-    if (!(changes || set_hold || set_host || set_own || always)) return;
-    rule.keep = t.keep;
-    rule.has_hold_between_uses = set_hold;
-    rule.hold_between_uses = set_hold ? uint8_t(t.hold) : 0;
-    rule.has_host = set_host;
-    rule.host = set_host && t.pageable ? HostTier::pageable : HostTier::pinned;
-    rule.has_ownership = set_own;
-    rule.ownership = t.ownership;
-    for (const auto& o : m.objects) {
-      if (!rule_matches(rule, o)) continue;
-      FileDecision& c = cur[size_t(o.id)];
-      c.keep = t.keep;
-      if (set_hold) c.hold = t.hold;
-      if (set_host) c.pageable = t.pageable;
-      if (set_own) c.ownership = t.ownership;
-    }
-    out->rules.push_back(std::move(rule));
-  };
-  auto unsettled = [&](size_t id) { return !settled(cur[id], want[id]); };
-  auto same_part_conflict = [&](size_t a, size_t b, const char* why_alike) {
-    return fail(err, object_label(m.objects[a]) + " is " + describe_decision(want[a]) + " and " +
-                         object_label(m.objects[b]) + " is " + describe_decision(want[b]) +
-                         ", but no plan-file selector tells them apart (" + why_alike + ")");
-  };
-
-  static const ObjectKind kKinds[] = {ObjectKind::staging,        ObjectKind::graph,         ObjectKind::embed_weights,
-                                      ObjectKind::head_weights,   ObjectKind::dense_weights, ObjectKind::expert_group,
-                                      ObjectKind::drafter_weights, ObjectKind::kv_exact,     ObjectKind::kv_draft,
-                                      ObjectKind::recurrent_state, ObjectKind::row_result,   ObjectKind::feature_tap};
-  for (const ObjectKind kind : kKinds) {
-    std::vector<size_t> ids;
-    for (const auto& o : m.objects)
-      if (o.kind == kind) ids.push_back(size_t(o.id));
-    // The floor's device-only conventions stay in every file (staging lent, graph resident), so the file means the
-    // same on a pass whose manifest carries such objects.
-    const bool convention = kind == ObjectKind::staging || kind == ObjectKind::graph;
-    HandPlanRule kind_rule;
-    kind_rule.kind = kind;
-    if (ids.empty()) {
-      if (convention) {
-        FileDecision t;
-        t.keep = kind == ObjectKind::staging ? Keep::lent : Keep::resident;
-        emit(kind_rule, t, true);
-      }
-      continue;
-    }
-
-    // 1. The kind's most common decision (ties: one its objects already have, then the lowest).
-    std::map<DecisionKey, std::pair<int, FileDecision>> counts;
-    for (size_t id : ids) {
-      auto& e = counts[want[id].key()];
-      ++e.first;
-      e.second = want[id];
-    }
-    const FileDecision* base = nullptr;
-    int base_count = -1;
-    bool base_settled = false;
-    for (const auto& [key, e] : counts) {
-      const bool s = settled(cur[ids.front()], e.second);  // every object of the kind is still at the default
-      if (e.first > base_count || (e.first == base_count && s && !base_settled)) {
-        base = &e.second;
-        base_count = e.first;
-        base_settled = s;
-      }
-    }
-    emit(kind_rule, *base, convention);
-
-    // 2. Objects no layer or visit owns are told apart only by part (a parts rule also reaches layer- and
-    //    visit-owned objects of those parts: steps 3 and 4 restate those).
-    std::map<int, size_t> other_by_part;
-    for (size_t id : ids) {
-      const auto& o = m.objects[id];
-      if (o.owner.kind == OwnerKind::layer || o.owner.kind == OwnerKind::visit) continue;
-      const auto [it, fresh] = other_by_part.emplace(o.part, id);
-      if (!fresh && !(want[it->second] == want[id]))
-        return same_part_conflict(it->second, id, "neither is owned by a layer or a visit, and they share the part");
-    }
-    std::map<DecisionKey, std::pair<FileDecision, std::vector<int>>> part_rules;
-    for (const auto& [part, first] : other_by_part) {
-      bool need = false;
-      for (size_t id : ids) {
-        const auto& o = m.objects[id];
-        need |= o.owner.kind != OwnerKind::layer && o.owner.kind != OwnerKind::visit && o.part == part && unsettled(id);
-      }
-      if (!need) continue;
-      auto& g = part_rules[want[first].key()];
-      g.first = want[first];
-      g.second.push_back(part);
-    }
-    for (auto& [key, g] : part_rules) {
-      HandPlanRule r = kind_rule;
-      r.has_parts = true;
-      r.parts = g.second;
-      emit(r, g.first, false);
-    }
-
-    // 3-4. Each visit, then each layer: a whole-owner rule where its objects agree, else one rule per decision over
-    //      the parts that need it; owners needing the same rule share one.
-    for (const OwnerKind owner_kind : {OwnerKind::visit, OwnerKind::layer}) {
-      std::map<int, std::vector<size_t>> owned;
-      for (size_t id : ids)
-        if (m.objects[id].owner.kind == owner_kind) owned[m.objects[id].owner.index].push_back(id);
-      std::map<DecisionKey, std::pair<FileDecision, std::vector<int>>> whole;
-      std::map<std::pair<DecisionKey, std::vector<int>>, std::pair<FileDecision, std::vector<int>>> split;
-      for (const auto& [index, members] : owned) {
-        bool uniform = true, need = false;
-        for (size_t id : members) {
-          uniform = uniform && want[id] == want[members.front()];
-          need = need || unsettled(id);
-        }
-        if (!need) continue;
-        if (uniform) {
-          auto& g = whole[want[members.front()].key()];
-          g.first = want[members.front()];
-          g.second.push_back(index);
-          continue;
-        }
-        std::map<int, size_t> by_part;
-        for (size_t id : members) {
-          const auto [it, fresh] = by_part.emplace(m.objects[id].part, id);
-          if (!fresh && !(want[it->second] == want[id]))
-            return same_part_conflict(it->second, id, "they share kind, owner and part");
-        }
-        std::map<DecisionKey, std::pair<FileDecision, std::vector<int>>> parts_of;
-        for (const auto& [part, first] : by_part) {
-          bool part_need = false;
-          for (size_t id : members) part_need = part_need || (m.objects[id].part == part && unsettled(id));
-          if (!part_need) continue;
-          auto& g = parts_of[want[first].key()];
-          g.first = want[first];
-          g.second.push_back(part);
-        }
-        for (const auto& [key, g] : parts_of) {
-          auto& s = split[{key, g.second}];
-          s.first = g.first;
-          s.second.push_back(index);
-        }
-      }
-      auto owner_rule = [&](const std::vector<int>& owners) {
-        HandPlanRule r = kind_rule;
-        if (owner_kind == OwnerKind::visit) {
-          r.has_visits = true;
-          r.visits = owners;
-        } else {
-          r.has_layers = true;
-          r.layers = owners;
-        }
-        return r;
-      };
-      for (const auto& [key, g] : whole) emit(owner_rule(g.second), g.first, false);
-      for (const auto& [kp, g] : split) {
-        HandPlanRule r = owner_rule(g.second);
-        r.has_parts = true;
-        r.parts = kp.second;
-        emit(r, g.first, false);
-      }
-    }
-  }
-
-  for (size_t id = 0; id < n; ++id)
-    if (unsettled(id))
-      return fail(err, "the rules leave " + object_label(m.objects[id]) + " " + describe_decision(cur[id]) +
-                           " instead of " + describe_decision(want[id]));
-  return true;
 }
 
 ManifestRequest hand_plan_request(const HandPlan& plan, const ManifestRequest& base) {

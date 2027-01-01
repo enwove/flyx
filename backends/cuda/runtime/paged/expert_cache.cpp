@@ -223,9 +223,7 @@ bool seed_expert_cache_layer(WeightPublish& pub, size_t li) {
     st.hist_cached_for_gather = fetch_route_histograms(st);
     ++c.route_reads;
   }
-  const uint32_t* prompt = nullptr;
-  if (st.hist_cached_for_gather && st.host_hist_pinned.data && li < st.hist_offsets.size() && el.route_histogram)
-    prompt = st.host_hist_pinned.data + st.hist_offsets[li];
+  const uint32_t* const prompt = st.hist_cached_for_gather ? st.route_counts(li) : nullptr;
   std::unordered_map<int, uint32_t> used;  // by object
   for (const ExpertCache::Slot& s : cache.last_slots)
     if (!s.vacant && s.name.layer == l.tables.layer) used[s.tid] = s.used;
