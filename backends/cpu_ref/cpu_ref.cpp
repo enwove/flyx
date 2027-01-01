@@ -3297,6 +3297,7 @@ int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
     return 0;
   }
   bool given_tree = false;
+  int accepts = 0;
   int most = 0;  // drafts the round may verify: up to a full round of given ones, else what its drafter proposes
   for (int i = 0; i < prog->n_nodes; ++i) {
     const flyx_node& n = prog->nodes[i];
@@ -3304,6 +3305,7 @@ int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
                       n.kind == FLYX_NODE_RES_RESET || n.kind == FLYX_NODE_LOOP_PRELUDE ||
                       n.kind == FLYX_NODE_LOOP_NEXT || n.kind == FLYX_NODE_RES_MIX;
     if (!none && (n.block < 0 || n.block >= int(m->blocks.size()))) return fail("node names block " + std::to_string(n.block));
+    if (n.kind == FLYX_NODE_ACCEPT) ++accepts;
     if (n.kind == FLYX_NODE_GIVEN) most = FLYX_MAX_ROWS - 1;
     if (n.kind == FLYX_NODE_GIVEN && n.arg1 == FLYX_GIVEN_TREE) given_tree = true;
     if (n.kind == FLYX_NODE_DRAFT && n.arg1 != 0)
@@ -3318,6 +3320,7 @@ int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
                                            : 0;
     }
   }
+  if (prog->phase == FLYX_PHASE_ROUND && accepts != 1) return fail("a round needs exactly one accept node");
   if (prog->width > most) return fail("round width exceeds what the drafter can propose");
   auto p = std::make_unique<RefPlan>();
   if (given_tree) {
