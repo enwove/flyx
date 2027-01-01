@@ -552,12 +552,9 @@ bool read_peft_dir(const std::string& dir, std::vector<std::unique_ptr<os::Mappe
       flyx_tensor_view v{};
       if (!fill_safetensors_view(sf, sf.header.at(key), t.dtype, t.shape, &v, &why))
         return *err = dir + ": " + shown(key) + ": " + why, false;
-      const std::string name = "target." + place(t) + (t.side == 'A' ? ".lora_a" : ".lora_b");
-      out->index[name] = out->tensors.size();
-      out->names.push_back(name);
-      out->tensors.push_back(v);
+      out->add("target." + place(t) + (t.side == 'A' ? ".lora_a" : ".lora_b"), v);
     }
-    for (size_t i = 0; i < out->tensors.size(); ++i) out->tensors[i].name = out->names[i].c_str();
+    out->name_tensors();
     json lora = {{"rank", cfg.rank},
                  {"scale", cfg.scale},
                  {"alpha", cfg.alpha},
@@ -902,11 +899,6 @@ bool read_packed_lora(const std::string& path, std::vector<std::unique_ptr<os::M
     std::set<std::string> linears;
     json mods_json = json::object();
     int layers = 0, min_rank = 0, max_rank = 0;
-    auto push_view = [&](const std::string& name, const flyx_tensor_view& v) {
-      out->index[name] = out->tensors.size();
-      out->names.push_back(name);
-      out->tensors.push_back(v);
-    };
     for (const auto& [raw_mod, pm] : mods) {
       if (pm.has_a4 != pm.has_b4)
         return *err = fpath + ": " + shown(raw_mod) + " has " + (pm.has_a4 ? "A4" : "B4") + " alone", false;
@@ -929,17 +921,17 @@ bool read_packed_lora(const std::string& path, std::vector<std::unique_ptr<os::M
                false;
       const std::string base = "target." + pm.pl;
       if (r4 > 0) {
-        push_view(base + ".lora_a", pm.a4);
-        push_view(base + ".lora_b", pm.b4);
+        out->add(base + ".lora_a", pm.a4);
+        out->add(base + ".lora_b", pm.b4);
         if (r8 > 0) {
-          push_view(base + ".lora_a8", pm.a8);
-          push_view(base + ".lora_b8", pm.b8);
+          out->add(base + ".lora_a8", pm.a8);
+          out->add(base + ".lora_b8", pm.b8);
         }
         mods_json[base] = {{"rank", r4}, {"rank8", r8}, {"scale", pm.scale}};
       } else {
         // 8-bit-only linear: bind in primary (lora_a, lora_b, rank) with FLYX_DT_LORA_Q8_64 so a >= 0 always holds.
-        push_view(base + ".lora_a", pm.a8);
-        push_view(base + ".lora_b", pm.b8);
+        out->add(base + ".lora_a", pm.a8);
+        out->add(base + ".lora_b", pm.b8);
         mods_json[base] = {{"rank", r8}, {"rank8", 0}, {"scale", pm.scale}};
       }
       linears.insert(pm.linear);
@@ -947,7 +939,7 @@ bool read_packed_lora(const std::string& path, std::vector<std::unique_ptr<os::M
       min_rank = min_rank == 0 ? total_r : std::min(min_rank, total_r);
       max_rank = std::max(max_rank, total_r);
     }
-    for (size_t i = 0; i < out->tensors.size(); ++i) out->tensors[i].name = out->names[i].c_str();
+    out->name_tensors();
     json lora = {{"rank", 0},
                  {"scale", 1.0},
                  {"alpha", 1.0},

@@ -152,7 +152,6 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
     for (auto it = ts.begin(); it != ts.end(); ++it) {
       const auto& r = it.value();
       flyx_tensor_view v{};
-      c->names.push_back(it.key());
       v.dtype = dtype_of(r.at("dtype").get<std::string>());
       shape.clear();
       for (const auto& d : r.at("shape")) {
@@ -187,10 +186,9 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
       }
       v.data = p + data_start + off;
       bind_file_reads(&v, &file, data_start + off);
-      c->index[it.key()] = c->tensors.size();
-      c->tensors.push_back(v);
+      c->add(it.key(), v);
     }
-    for (size_t i = 0; i < c->tensors.size(); ++i) c->tensors[i].name = c->names[i].c_str();
+    c->name_tensors();
     return true;
   };
   try {

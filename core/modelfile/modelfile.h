@@ -85,6 +85,18 @@ class ModelFile {
     std::map<std::string, size_t> index;  // name -> tensors[i]
     std::map<std::string, std::string_view> blobs;
     std::map<std::string, std::vector<uint8_t>> owned;  // blobs a reader built (GGUF: the tokenizer tables)
+
+    // Adds a tensor under its name; false where the file has one of that name already.
+    bool add(const std::string& name, const flyx_tensor_view& v) {
+      if (!index.emplace(name, tensors.size()).second) return false;
+      names.push_back(name);
+      tensors.push_back(v);
+      return true;
+    }
+    // Points the views at their names: once every tensor is added (`names` moves its strings as it grows).
+    void name_tensors() {
+      for (size_t i = 0; i < tensors.size(); ++i) tensors[i].name = names[i].c_str();
+    }
   };
 
   CompanionRole companion_role(int i) const { return companions_.at(size_t(i))->role; }
