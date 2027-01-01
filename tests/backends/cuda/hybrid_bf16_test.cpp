@@ -116,15 +116,15 @@ void visit(cuda::HybridPool& pool, Mailbox& box, const Experts& ex, const std::v
       pair_of.push_back({e, r});
     }
     if (!job.rows) continue;
-    job.payload = reinterpret_cast<uintptr_t>(ex.gate_row(e, 0));
-    job.gain = ex.gain[e];
+    job.gate_up.payload = reinterpret_cast<uintptr_t>(ex.gate_row(e, 0));
+    job.gate_up.gain = ex.gain[e];
     if (k.apart) {
-      job.up_payload = reinterpret_cast<uintptr_t>(ex.gate_row(e, ex.I));
-      job.up_gain = ex.up_gain[e];
+      job.up.payload = reinterpret_cast<uintptr_t>(ex.gate_row(e, ex.I));
+      job.up.gain = ex.up_gain[e];
     }
     if (k.whole) {
-      job.down_payload = reinterpret_cast<uintptr_t>(ex.down_row(e, 0));
-      job.down_gain = ex.down_gain[e];
+      job.down.payload = reinterpret_cast<uintptr_t>(ex.down_row(e, 0));
+      job.down.gain = ex.down_gain[e];
     }
     box->job[jobs++] = job;
   }
@@ -210,12 +210,12 @@ void refusals() {
     box->I = down ? I : 0;
     box->situ_beta = box->situ_linear_beta = 0.f;
     cuda::HybridJob job{};
-    job.payload = reinterpret_cast<uintptr_t>(ex.gate_row(e, 0));
-    job.scales = job.payload;
-    job.up_payload = up ? reinterpret_cast<uintptr_t>(ex.gate_row(e, I)) : 0;
-    job.up_scales = job.up_payload;
-    job.down_payload = down ? reinterpret_cast<uintptr_t>(ex.down_row(e, 0)) : 0;
-    job.down_scales = job.down_payload;
+    job.gate_up.payload = reinterpret_cast<uintptr_t>(ex.gate_row(e, 0));
+    job.gate_up.scales = job.gate_up.payload;
+    job.up.payload = up ? reinterpret_cast<uintptr_t>(ex.gate_row(e, I)) : 0;
+    job.up.scales = job.up.payload;
+    job.down.payload = down ? reinterpret_cast<uintptr_t>(ex.down_row(e, 0)) : 0;
+    job.down.scales = job.down.payload;
     job.rows = 1;
     box->job[0] = job;
     box->jobs = 1;

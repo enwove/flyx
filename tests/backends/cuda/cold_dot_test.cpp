@@ -1003,16 +1003,16 @@ int main() {
           box->situ_linear_beta = 0.f;
           cuda::HybridJob& hj = box->job[0];
           hj = {};
-          hj.payload = reinterpret_cast<uintptr_t>(p);
-          hj.scales = reinterpret_cast<uintptr_t>(s);
-          hj.gain = 0.75f;
+          hj.gate_up.payload = reinterpret_cast<uintptr_t>(p);
+          hj.gate_up.scales = reinterpret_cast<uintptr_t>(s);
+          hj.gate_up.gain = 0.75f;
           hj.rows = R;
           for (int r = 0; r < R; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
           gen = cuda::hybrid_next_gen(gen);
           const bool ok_visit = run_visit(box, gen);
 
           std::vector<float> want(size_t(R) * N, 0.f);
-          ref_q8_dots(dt, K, p, s, hj.gain, q_in, 0, N, want.data(), N);
+          ref_q8_dots(dt, K, p, s, hj.gate_up.gain, q_in, 0, N, want.data(), N);
           bool match = ok_visit;
           for (int r = 0; r < R; ++r)
             for (int c = 0; c < N; ++c)
@@ -1039,20 +1039,20 @@ int main() {
           box->situ_linear_beta = 0.f;
           cuda::HybridJob& hj = box->job[0];
           hj = {};
-          hj.payload = reinterpret_cast<uintptr_t>(gp);
-          hj.scales = reinterpret_cast<uintptr_t>(gs);
-          hj.up_payload = reinterpret_cast<uintptr_t>(up);
-          hj.up_scales = reinterpret_cast<uintptr_t>(us);
-          hj.gain = 0.75f;
-          hj.up_gain = 1.25f;
+          hj.gate_up.payload = reinterpret_cast<uintptr_t>(gp);
+          hj.gate_up.scales = reinterpret_cast<uintptr_t>(gs);
+          hj.up.payload = reinterpret_cast<uintptr_t>(up);
+          hj.up.scales = reinterpret_cast<uintptr_t>(us);
+          hj.gate_up.gain = 0.75f;
+          hj.up.gain = 1.25f;
           hj.rows = R;
           for (int r = 0; r < R; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
           gen = cuda::hybrid_next_gen(gen);
           const bool ok_visit = run_visit(box, gen);
 
           std::vector<float> want(size_t(R) * N, 0.f);
-          ref_q8_dots(dt, K, gp, gs, hj.gain, q_in, 0, I, want.data(), N);
-          ref_q8_dots(dt, K, up, us, hj.up_gain, q_in, I, I, want.data(), N);
+          ref_q8_dots(dt, K, gp, gs, hj.gate_up.gain, q_in, 0, I, want.data(), N);
+          ref_q8_dots(dt, K, up, us, hj.up.gain, q_in, I, I, want.data(), N);
           bool match = ok_visit;
           for (int r = 0; r < R; ++r)
             for (int c = 0; c < N; ++c)
@@ -1081,23 +1081,23 @@ int main() {
           box->situ_linear_beta = lb;
           cuda::HybridJob& hj = box->job[0];
           hj = {};
-          hj.payload = reinterpret_cast<uintptr_t>(gp);
-          hj.scales = reinterpret_cast<uintptr_t>(gs);
-          hj.up_payload = reinterpret_cast<uintptr_t>(up);
-          hj.up_scales = reinterpret_cast<uintptr_t>(us);
-          hj.down_payload = reinterpret_cast<uintptr_t>(dp);
-          hj.down_scales = reinterpret_cast<uintptr_t>(ds);
-          hj.gain = 0.75f;
-          hj.up_gain = 1.25f;
-          hj.down_gain = 0.5f;
+          hj.gate_up.payload = reinterpret_cast<uintptr_t>(gp);
+          hj.gate_up.scales = reinterpret_cast<uintptr_t>(gs);
+          hj.up.payload = reinterpret_cast<uintptr_t>(up);
+          hj.up.scales = reinterpret_cast<uintptr_t>(us);
+          hj.down.payload = reinterpret_cast<uintptr_t>(dp);
+          hj.down.scales = reinterpret_cast<uintptr_t>(ds);
+          hj.gate_up.gain = 0.75f;
+          hj.up.gain = 1.25f;
+          hj.down.gain = 0.5f;
           hj.rows = R;
           for (int r = 0; r < R; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
           gen = cuda::hybrid_next_gen(gen);
           const bool ok_visit = run_visit(box, gen);
 
           std::vector<float> gu_ref(size_t(R) * N, 0.f), up_ref(size_t(R) * I, 0.f);
-          ref_q8_dots(dt, K, gp, gs, hj.gain, q_in, 0, I, gu_ref.data(), N);
-          ref_q8_dots(dt, K, up, us, hj.up_gain, q_in, 0, I, up_ref.data(), I);
+          ref_q8_dots(dt, K, gp, gs, hj.gate_up.gain, q_in, 0, I, gu_ref.data(), N);
+          ref_q8_dots(dt, K, up, us, hj.up.gain, q_in, 0, I, up_ref.data(), I);
           std::vector<cuda::ColdQ8> act_q8(size_t(R) * size_t(I / 32));
           for (int r = 0; r < R; ++r) {
             std::vector<float> act(I, 0.f);
@@ -1109,7 +1109,7 @@ int main() {
             cuda::prepare_cold_q8(act.data(), act_q8.data() + size_t(r) * size_t(I / 32), I, isa);
           }
           std::vector<float> want(size_t(R) * down_N, 0.f);
-          ref_q8_dots(dt, I, dp, ds, hj.down_gain, act_q8, 0, down_N, want.data(), down_N);
+          ref_q8_dots(dt, I, dp, ds, hj.down.gain, act_q8, 0, down_N, want.data(), down_N);
           bool match = ok_visit;
           for (int r = 0; r < R; ++r)
             for (int c = 0; c < down_N; ++c)
@@ -1211,9 +1211,9 @@ int main() {
         box->situ_linear_beta = 0.f;
         cuda::HybridJob& hj = box->job[0];
         hj = {};
-        hj.payload = reinterpret_cast<uintptr_t>(p);
-        hj.scales = reinterpret_cast<uintptr_t>(s);
-        hj.gain = 0.75f;
+        hj.gate_up.payload = reinterpret_cast<uintptr_t>(p);
+        hj.gate_up.scales = reinterpret_cast<uintptr_t>(s);
+        hj.gate_up.gain = 0.75f;
         hj.rows = R;
         for (int r = 0; r < R; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
         gen = cuda::hybrid_next_gen(gen);
@@ -1239,12 +1239,12 @@ int main() {
         box->situ_linear_beta = 8.f;
         cuda::HybridJob& hj = box->job[0];
         hj = {};
-        hj.payload = reinterpret_cast<uintptr_t>(gp);
-        hj.scales = reinterpret_cast<uintptr_t>(gs);
-        hj.down_payload = reinterpret_cast<uintptr_t>(dp);
-        hj.down_scales = reinterpret_cast<uintptr_t>(ds);
-        hj.gain = 0.5f;
-        hj.down_gain = 1.f;
+        hj.gate_up.payload = reinterpret_cast<uintptr_t>(gp);
+        hj.gate_up.scales = reinterpret_cast<uintptr_t>(gs);
+        hj.down.payload = reinterpret_cast<uintptr_t>(dp);
+        hj.down.scales = reinterpret_cast<uintptr_t>(ds);
+        hj.gate_up.gain = 0.5f;
+        hj.down.gain = 1.f;
         hj.rows = R;
         for (int r = 0; r < R; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
         mark_cache_visit();
@@ -1269,9 +1269,9 @@ int main() {
         box->situ_linear_beta = 0.f;
         cuda::HybridJob& hj = box->job[0];
         hj = {};
-        hj.payload = reinterpret_cast<uintptr_t>(p);
-        hj.scales = reinterpret_cast<uintptr_t>(s);
-        hj.gain = -0.875f;
+        hj.gate_up.payload = reinterpret_cast<uintptr_t>(p);
+        hj.gate_up.scales = reinterpret_cast<uintptr_t>(s);
+        hj.gate_up.gain = -0.875f;
         hj.rows = R;
         for (int r = 0; r < R; ++r) {
           hj.x_rows[r] = (r + 1) % R;
@@ -1297,9 +1297,9 @@ int main() {
         box->I = 0;
         cuda::HybridJob& hj = box->job[0];
         hj = {};
-        hj.payload = reinterpret_cast<uintptr_t>(p);
-        hj.scales = reinterpret_cast<uintptr_t>(s);
-        hj.gain = 1.f;
+        hj.gate_up.payload = reinterpret_cast<uintptr_t>(p);
+        hj.gate_up.scales = reinterpret_cast<uintptr_t>(s);
+        hj.gate_up.gain = 1.f;
         hj.rows = 1;
         hj.x_rows[0] = hj.out_rows[0] = 0;
         mark_cache_visit();
@@ -1328,12 +1328,12 @@ int main() {
         box->situ_linear_beta = 0.f;
         cuda::HybridJob& hj = box->job[0];
         hj = {};
-        hj.payload = reinterpret_cast<uintptr_t>(gp);
-        hj.scales = reinterpret_cast<uintptr_t>(gs);
-        hj.down_payload = reinterpret_cast<uintptr_t>(dp);
-        hj.down_scales = reinterpret_cast<uintptr_t>(ds);
-        hj.gain = 1.f;
-        hj.down_gain = 1.f;
+        hj.gate_up.payload = reinterpret_cast<uintptr_t>(gp);
+        hj.gate_up.scales = reinterpret_cast<uintptr_t>(gs);
+        hj.down.payload = reinterpret_cast<uintptr_t>(dp);
+        hj.down.scales = reinterpret_cast<uintptr_t>(ds);
+        hj.gate_up.gain = 1.f;
+        hj.down.gain = 1.f;
         hj.rows = 1;
         hj.x_rows[0] = hj.out_rows[0] = 0;
         gen = cuda::hybrid_next_gen(gen);
@@ -1384,12 +1384,12 @@ int main() {
         box->situ_linear_beta = 0.f;
         cuda::HybridJob& hj = box->job[0];
         hj = {};
-        hj.payload = reinterpret_cast<uintptr_t>(gp);
-        hj.scales = reinterpret_cast<uintptr_t>(gs);
-        hj.down_payload = reinterpret_cast<uintptr_t>(dp);
-        hj.down_scales = reinterpret_cast<uintptr_t>(ds);
-        hj.gain = 1.f;
-        hj.down_gain = 1.f;
+        hj.gate_up.payload = reinterpret_cast<uintptr_t>(gp);
+        hj.gate_up.scales = reinterpret_cast<uintptr_t>(gs);
+        hj.down.payload = reinterpret_cast<uintptr_t>(dp);
+        hj.down.scales = reinterpret_cast<uintptr_t>(ds);
+        hj.gate_up.gain = 1.f;
+        hj.down.gain = 1.f;
         hj.rows = 1;
         hj.x_rows[0] = hj.out_rows[0] = 0;
 
@@ -1460,9 +1460,9 @@ int main() {
         b->down_dtype = 0;
         cuda::HybridJob& hj = b->job[0];
         hj = {};
-        hj.payload = reinterpret_cast<uintptr_t>(p);
-        hj.scales = reinterpret_cast<uintptr_t>(s);
-        hj.gain = 0.75f;
+        hj.gate_up.payload = reinterpret_cast<uintptr_t>(p);
+        hj.gate_up.scales = reinterpret_cast<uintptr_t>(s);
+        hj.gate_up.gain = 0.75f;
         hj.rows = rows;
         for (int r = 0; r < rows; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
         gen = cuda::hybrid_next_gen(gen);
@@ -1523,9 +1523,9 @@ int main() {
         b->down_dtype = 0;
         cuda::HybridJob& hj = b->job[0];
         hj = {};
-        hj.payload = reinterpret_cast<uintptr_t>(p);
-        hj.scales = reinterpret_cast<uintptr_t>(s);
-        hj.gain = 1.f;
+        hj.gate_up.payload = reinterpret_cast<uintptr_t>(p);
+        hj.gate_up.scales = reinterpret_cast<uintptr_t>(s);
+        hj.gate_up.gain = 1.f;
         hj.rows = 1;
         hj.x_rows[0] = 0;
         hj.out_rows[0] = 0;
@@ -1607,12 +1607,12 @@ int main() {
           b->situ_linear_beta = 8.f;
           cuda::HybridJob& hj = b->job[0];
           hj = {};
-          hj.payload = reinterpret_cast<uintptr_t>(gp);
-          hj.scales = reinterpret_cast<uintptr_t>(gs);
-          hj.down_payload = reinterpret_cast<uintptr_t>(dp);
-          hj.down_scales = reinterpret_cast<uintptr_t>(ds);
-          hj.gain = 0.0625f;
-          hj.down_gain = 1.f;
+          hj.gate_up.payload = reinterpret_cast<uintptr_t>(gp);
+          hj.gate_up.scales = reinterpret_cast<uintptr_t>(gs);
+          hj.down.payload = reinterpret_cast<uintptr_t>(dp);
+          hj.down.scales = reinterpret_cast<uintptr_t>(ds);
+          hj.gate_up.gain = 0.0625f;
+          hj.down.gain = 1.f;
           hj.rows = R;
           hj.x_rows[0] = hj.out_rows[0] = 0;
           gen = cuda::hybrid_next_gen(gen);
@@ -1623,7 +1623,7 @@ int main() {
               fp16_q_out(size_t(down_N), 0.f);
           for (int c = 0; c < N; ++c)
             gu_ref[size_t(c)] =
-                hj.gain * cuda::cold_split_q8_dot(dt, gp + size_t(c) * cuda::cold_row_payload_bytes(dt, kW),
+                hj.gate_up.gain * cuda::cold_split_q8_dot(dt, gp + size_t(c) * cuda::cold_row_payload_bytes(dt, kW),
                                                   gs + size_t(c) * cuda::cold_row_scale_bytes(dt, kW), q_in.data(),
                                                   kW, isa);
           cuda::cold_situ_exact(gu_ref.data(), gu_ref.data() + I, I, b->situ_beta, b->situ_linear_beta, act_ref.data());
@@ -1775,8 +1775,8 @@ int main() {
           mb->situ_linear_beta = 0.f;
           cuda::HybridJob& hj = mb->job[0];
           hj = {};
-          hj.payload = reinterpret_cast<uintptr_t>(p_ptr);
-          hj.gain = 0.75f;
+          hj.gate_up.payload = reinterpret_cast<uintptr_t>(p_ptr);
+          hj.gate_up.gain = 0.75f;
           hj.rows = kR;
           for (int r = 0; r < kR; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
         };
@@ -1790,7 +1790,8 @@ int main() {
         {
           primary->jobs = 2;
           primary->job[1] = primary->job[0];
-          primary->job[1].payload = reinterpret_cast<uintptr_t>(q4_p.data() + 1);  // extends 1 byte past slab end
+          // extends 1 byte past slab end
+          primary->job[1].gate_up.payload = reinterpret_cast<uintptr_t>(q4_p.data() + 1);
           gen = cuda::hybrid_next_gen(gen);
           past_end_refused = (run_visit(primary, gen) == (gen | cuda::kHybridRefused));
           primary->jobs = 1;

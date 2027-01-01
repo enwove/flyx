@@ -499,52 +499,34 @@ void pass_gather_plan(const int* ids, int pairs, const uint8_t* resident, int ex
 // sequence's mailbox: hybrid_publish picks them and rings, the GPU's gate|up GEMM runs on ids_out (their pairs -1),
 // hybrid_wait takes the CPU's answer or, past wait_us, gives up on it, and hybrid_finish writes those pairs' gate|up
 // (the CPU's sums, or its own) where the GEMM writes the others'.
+// The block type an expert matrix has in the mailbox (HybridWork's fields).
+inline int hybrid_dtype(const ExpertMat& m) {
+  return m.packed() ? m.blk.dtype : m.bf16_rows() ? kColdBf16Rows : FLYX_DT_GGML_NVFP4;
+}
+// The inputs of the experts' rows as their type reads them: float32 rows (bf16 experts), or the staged 8-bit ones
+// (MoeScratch's) with their groups' scales and, for a type with minima, the 16-value sums.
+struct HybridRows {
+  const float* x = nullptr;
+  const int8_t* q8_a = nullptr;
+  const float *q8_d = nullptr, *q8_s = nullptr;
+};
 struct HybridPublish {
-  const int* slots = nullptr;   // the round's pairs' expert slots (moe_idx), rows * top_k
-  int rows = 0, top_k = 0, experts = 0;
+  const int* slots = nullptr;  // the round's pairs' expert slots (moe_idx), rows * top_k
+  int rows = 0, top_k = 0;
   const uint8_t* cpu_ok = nullptr;  // [experts] by slot: the CPU can read the expert's gate|up pages
-  flyx_cold_split split{};  // optional post-routing policy, by value for graph capture
-  const int8_t* q8_a = nullptr;     // the round's staged 8-bit inputs and their groups' scales (MoeScratch)
-  const float* q8_d = nullptr;
-  const float* q8_s = nullptr;      // [rows][K / 16] sub-block sums, saved into box->ds() for late whole-expert Q4_K
-  const float* xf = nullptr;        // bf16 rows: the round's float32 inputs [rows][K] instead
-  int K = 0, N = 0, dtype = 0;      // inputs, gate|up columns (2 I), block type (FLYX_DT_GGML_NVFP4: 3D NVFP4 experts)
-  // The gate|up (or gate) weights (ExpertMat::blk.data and .scales; NVFP4: nvfp4_q8_view's) and an expert's bytes of each.
-  const uint8_t* payload = nullptr;
-  const void* scales = nullptr;
-  size_t expert_payload = 0, expert_scales = 0;
-  const float* gains = nullptr;       // ExpertMat::rs
-  // Separately stored up weights (up_dtype != 0; N = 2*I, gate and up each hold I rows).
-  int up_dtype = 0;
-  const uint8_t* up_payload = nullptr;
-  const void* up_scales = nullptr;
-  size_t up_expert_payload = 0, up_expert_scales = 0;
-  const float* up_gains = nullptr;
-  // Whole-expert mode (down_dtype != 0): CPU computes gate|up -> exact SiTU -> q8 -> down into box->out().
-  int down_dtype = 0, down_N = 0, I = 0;
-  float situ_beta = 0.f, situ_linear_beta = 0.f;
-  bool gateless = false;  // whole experts of up alone (N == I), relu2 of act_limit (0: the plain square) for SiTU
-  float act_limit = 0.f;
-  const uint8_t* down_payload = nullptr;
-  const void* down_scales = nullptr;
-  size_t down_expert_payload = 0, down_expert_scales = 0;
-  const float* down_gains = nullptr;
-  // Optional paged Class 4 expert_group table (non-null: resolve per-expert host pointers from paged slabs).
-  const uint8_t* const* paged_group_hosts = nullptr;
-  int paged_group_experts = 0;
-  int paged_gu_has_rs = 0;
-  int paged_up_has_rs = 0;
-  int paged_dn_has_rs = 0;
-  size_t paged_gu_data_off = 0, paged_gu_scales_off = 0, paged_gu_rs_off = 0;
-  size_t paged_up_data_off = 0, paged_up_scales_off = 0, paged_up_rs_off = 0;
-  size_t paged_dn_data_off = 0, paged_dn_scales_off = 0, paged_dn_rs_off = 0;
-  HybridMailbox* box = nullptr;       // the sequence's mailbox (mapped host memory)
-  uint32_t box_K = 0, box_N = 0;      // the widest layer it takes
+  flyx_cold_split split{};          // optional post-routing policy, by value for graph capture
+  HybridRows in;                    // the round's, [rows][K]
+  int K = 0;
+  // The experts in host memory: gate|up in one matrix, or a gate and its `up`.  With a `down` the CPU computes them
+  // whole, act between, and its sums in box->out() are down's.
+  ExpertMat gate_up, up, down;
+  MoeAct act{};
+  HybridMailbox* box = nullptr;  // the sequence's mailbox (mapped host memory)
   HybridVisit* visit = nullptr;
   int* ids_out = nullptr;
   volatile uint32_t* cache_busy = nullptr;  // the cache layer's host places, until the CPU answers
 };
-void hybrid_publish(const HybridPublish& a, cudaStream_t st);
+void hybrid_publish(HybridPublish a, cudaStream_t st);
 void hybrid_wait(HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st);
 // One projection's planes inside each group's object (PagedGroupLayout's offsets and strides), and the table of `w`'s
 // groups with them (none: a layer whose experts are not in groups).
@@ -560,38 +542,28 @@ inline ExpertGroupTable expert_group_table(const uint8_t* const* group_base, int
 struct HybridFinish {
   const HybridMailbox* box = nullptr;
   const HybridVisit* visit = nullptr;
-  const int8_t* q8_a = nullptr;  // the round's staged inputs, for the pairs the GPU computes itself
-  const float* q8_d = nullptr;
-  const float* q8_s = nullptr;
-  const float* xf = nullptr;     // bf16 rows: the round's float32 inputs [rows][K]
-  bool pair_rows = false;        // xf holds a row a pair (a bf16 down's activations), not one a round row
-  const uint8_t* W = nullptr;    // the gate|up (or gate) weights (ExpertMat::blk.data, .scales, .rs; NVFP4:
-                                 // nvfp4_q8_view's; bf16 rows: ::w, ::rs)
-  const uint16_t* D = nullptr;
-  const float* RS = nullptr;
-  const uint8_t* W_up = nullptr;  // separately stored up weights for fused late fallback (packed / NVFP4 q8 / bf16)
-  const uint16_t* D_up = nullptr;
-  const float* RS_up = nullptr;
-  int N = 0, I = 0, K = 0, top_k = 0;
-  int col_off = 0;               // unfused mailbox column offset (0 for stacked or gate, I for separately stored up)
-  float situ_beta = 0.f, situ_linear_beta = 0.f;
-  bool exact_situ = false;       // the activation as the round's GEMM computes it (moe_situ_exact)
-  bool only_if_late = false;     // whole-expert mode: skip when !visit->late (CPU already computed down into box->out)
-  float* out = nullptr;          // the gate|up GEMM's fused moe_act or raw rows, or the down GEMM's pairs
+  HybridRows in;           // what the pairs the GPU computes itself read, a row a round row
+  bool pair_rows = false;  // in.x holds a row a pair (a bf16 down's activations)
+  ExpertMat w, up;         // the experts of a late visit: gate|up in one matrix, a gate and its `up`, or down alone
+  int K = 0, top_k = 0;
+  int col_off = 0;              // where w's raw rows start in the mailbox's (an up's: after its gate's)
+  MoeAct act{};                 // fused: one its betas say (moe_act_base)
+  bool exact_situ = false;      // the activation as the round's GEMM computes it (moe_situ_exact)
+  bool only_if_late = false;    // whole experts' gate|up: nothing to do where the CPU's down came in time
+  float* out = nullptr;         // the gate|up GEMM's fused moe_act or raw rows, or the down GEMM's pairs
   int ld_out = 0;
-  // Optional paged Class 4 expert_group table (group_base != nullptr: late GPU fallback resolves per-group pointers).
-  ExpertGroupTable gt{};
-  ExpertGroupTable gt_up{};
 };
+// The columns of its fused activation: an up stored apart has a gate as wide.
+inline int hybrid_fused_cols(const HybridFinish& a) { return a.up.n_experts ? a.w.N : a.w.N / 2; }
 // pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the pool takes (cold_split_dot_type).
-void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st);
+void hybrid_finish(HybridFinish a, bool fuse_act, int pairs, cudaStream_t st);
 // Whole-expert mode late fallback: stage moe_act[visit->pair[q]] into sc.q8_a/q8_d (and q8_s when mins) only when
 // visit->late != 0.  gateless: act holds the raw up rows of experts with no gate (hybrid_finish unfused, N == I), and
 // relu2 of act_limit of them is staged, as swiglu_moe_q8 stages the round's.
 void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act, int K, const MoeScratch& sc,
                           int pairs, cudaStream_t st, bool mins = false, bool gateless = false, float act_limit = 0.f);
 // Whole-expert mode down landing: copy box->out()[q] into down_buf[pair] when !late, else compute down from sc.q8.
-void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st);
+void hybrid_finish_down(HybridFinish a, int pairs, cudaStream_t st);
 
 void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, cudaStream_t st);
 // A prompt pass's grouping of its M routed pairs (eidx [M]; first >= 0: only those of experts [first, first + E), a
