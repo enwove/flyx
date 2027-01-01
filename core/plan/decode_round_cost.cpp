@@ -131,15 +131,21 @@ class RoundPrice {
     steps.reserve(m_.steps.size());
     for (size_t s = 0; s < m_.steps.size(); ++s)
       if (model_.draft_steps || target_step(m_.steps[s])) steps.push_back(step(s));
-    double ms = with_launches(steps);
-    if (const interfaces::SessionKvGeometry* g = model_.kv_geometry) {
-      // The hosted caches' fetch for the round's rows past the native dense prefix, by the geometry's own quote: once
-      // for the whole model, as no manifest object carries it.
-      const int64_t first = std::max<int64_t>(0, ctx_ - rows_);
-      ms += hosted_fetch_ms(
-          g->hosted_fetch_bytes(hosted_sparse_prefix(m_, *g), first, ctx_ - first, /*decode=*/true), speeds_);
+    return with_launches(steps) + hosted_fetch_ms(hosted_fetch_bytes(), speeds_);
+  }
+
+  std::optional<ReadBytes> reads() const {
+    if (hosted_fetch_bytes() > 0.0) return {};
+    ReadBytes sum;
+    for (size_t s = 0; s < m_.steps.size(); ++s) {
+      if (!target_step(m_.steps[s])) continue;
+      const StepPrice p = step(s);
+      if (p.off.layer >= 0 || p.stages || p.scans) return {};
+      sum.device_bytes += p.reads.device_bytes;
+      sum.host_bytes += p.reads.host_bytes;
+      sum.cpu_bytes += p.reads.cpu_bytes;
     }
-    return ms;
+    return sum;
   }
 
   // A dense layer a step reads off the device: the ring carries it, or what the CPU's MLP leaves of it.
@@ -153,7 +159,9 @@ class RoundPrice {
     OffDevice off;
     bool holds_link = false;  // it reads host memory in place over the link
     bool stages = false;      // it copies pageable experts to the device
+    bool scans = false;       // it reads K/V through a low-bit copy
     int launches = 1;
+    ReadBytes reads;
   };
   StepPrice step(size_t s) const {
     const ResourceStep& st = m_.steps[s];
@@ -161,18 +169,32 @@ class RoundPrice {
     StepPrice p;
     p.launches = std::max(w.launch_count, 1);
     const StepReads r = place_reads(st, &w);
+    const double kv = w.kv_read_bytes;
     p.ms = r.experts.staged_ms + r.experts.pinned_ms(speeds_) + cpu_experts_ms(r.experts, &w) +
            r.in_place / rates_.mapped_bytes_per_ms + kv_ms(r, &w) + (r.scans ? model_.index_scan_ms : 0.0);
     p.off = dense_off_device(r, &w);
     p.ms += p.off.cpu_ms + speeds_.price_step_compute_ms(w, rows_);
     p.holds_link = r.in_place + r.experts.pinned > 0.0;
     p.stages = r.experts.staged_ms > 0.0;
+    p.scans = r.scans;
+    p.reads = {.device_bytes = w.weight_read_bytes + w.kv_read_bytes,
+               .host_bytes = r.in_place + r.experts.pinned + (kv - w.kv_read_bytes),
+               .cpu_bytes = r.experts.cpu};
     return p;
   }
 
  private:
   static bool target_step(const ResourceStep& st) {
     return st.kind == StepKind::layer || st.kind == StepKind::embed || st.kind == StepKind::head;
+  }
+
+  // The hosted caches' fetch for the round's rows past the native dense prefix, by the geometry's own quote: once for the
+  // whole model, as no manifest object carries it.
+  double hosted_fetch_bytes() const {
+    const interfaces::SessionKvGeometry* const g = model_.kv_geometry;
+    if (!g) return 0.0;
+    const int64_t first = std::max<int64_t>(0, ctx_ - rows_);
+    return g->hosted_fetch_bytes(hosted_sparse_prefix(m_, *g), first, ctx_ - first, /*decode=*/true);
   }
 
   // The draft steps of a round past the first, on average.  A drafter that drafts a step at a time (an MTP) reads its
@@ -399,6 +421,10 @@ int tree_routed_top_k(const interfaces::ModuleNode* tree, int physical_layer) {
 
 double price_decode_round(const DecodeRoundModel& model, int rows, int64_t ctx) {
   return priceable(model) ? RoundPrice(model, rows, ctx).round() : 0.0;
+}
+
+std::optional<ReadBytes> decode_round_reads(const DecodeRoundModel& model, int rows, int64_t ctx) {
+  return priceable(model) ? RoundPrice(model, rows, ctx).reads() : std::nullopt;
 }
 
 double price_round_step(const DecodeRoundModel& model, size_t step, int rows, int64_t ctx) {

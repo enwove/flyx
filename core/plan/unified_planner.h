@@ -157,6 +157,10 @@ class UnifiedPlanner {
 
   // The allocator must still check the complete binding (position, tier inputs, epoch and live budget).
   std::shared_ptr<const UnifiedPlan> active_decode(const PlanRequest& req, uint64_t previous_hash);
+  // The layout last solved, where it is the one published as `layout_hash`; null: another is.
+  const UnifiedPlan* published_layout(uint64_t layout_hash) const {
+    return last_decode_ && last_decode_->layout_hash == layout_hash ? last_decode_.get() : nullptr;
+  }
   // A decode round launched on `launched` (active_decode's, its binding taken): where that is the kept layout, the
   // round pays its rent (KeptDecodeRent::rounds).
   void count_kept_round(const UnifiedPlan& launched);

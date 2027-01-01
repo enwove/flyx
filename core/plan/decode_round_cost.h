@@ -104,6 +104,11 @@ double price_decode_round(const DecodeRoundModel& model, int rows, int64_t ctx);
 // Of it, what step `step` takes by itself, but for what the ring's copies and the launches add.
 double price_round_step(const DecodeRoundModel& model, size_t step, int rows, int64_t ctx);
 
+// What its target's steps read, by where: what its time is fitted to (HardwareSpeeds' round regression).  None where the
+// reads alone do not say the time they take: layers the ring carries and experts staged from pageable memory are copied
+// beside other work, as are the hosted caches' rows, and a low-bit K/V copy is scanned first.
+std::optional<ReadBytes> decode_round_reads(const DecodeRoundModel& model, int rows, int64_t ctx);
+
 // What a round's reads of the drafters' weights take where the decode placement keeps them: from device memory at its
 // rate, in place from pinned host memory at the rate a GEMV reads there (DenseRates::mapped_bytes_per_ms), copied over
 // the link from pageable memory or where streamed.  A sparse lookup part (DFlash2's selector codebooks) by what its

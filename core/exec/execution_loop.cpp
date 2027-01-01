@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "core/os/os.h"
+#include "core/plan/decode_round_cost.h"
 #include "core/resources/core_ledger.h"
 
 namespace flyx::exec {
@@ -620,6 +621,24 @@ bool UnifiedExecutionLoop::sample_decode_round(double round_ms) {
   }
   decode_sample_open_ = granted;  // until push_decode_sample takes it or the next round's ask replaces it
   return granted;
+}
+
+std::optional<plan::ReadBytes> UnifiedExecutionLoop::round_reads(int rows, int64_t ctx) const {
+  const PlanAllocator* const a = ctx_.allocator;
+  const plan::UnifiedPlan* const layout =
+      bound() && a->active_phase() == 1 ? ctx_.planner->published_layout(a->active_layout_hash()) : nullptr;
+  if (!layout || !layout->manifest) return {};
+  const plan::ExpertGroupShares shares(*layout->manifest, ctx_.expert_heat);
+  plan::DecodeRoundModel round;
+  round.manifest = layout->manifest.get();
+  round.walk = &layout->walk_plan;
+  round.estimate = ctx_.estimate_step_work;
+  round.shares = &shares;
+  round.speeds = ctx_.speeds;
+  round.dense_cpu = &ctx_.dense_cpu_fits;
+  round.cache_layers = &a->expert_cache_live_layers();
+  round.kv_geometry = layout->manifest_req.kv_geometry.get();
+  return plan::decode_round_reads(round, rows, ctx);
 }
 
 void UnifiedExecutionLoop::push_decode_sample(const plan::ExecutionMetrics& metrics) {

@@ -11,22 +11,12 @@
 #include "core/interfaces/model.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hardware_speeds.h"
-#include "core/plan/step_geometry.h"
 #include "core/plan/plan_request.h"
+#include "core/plan/step_geometry.h"
 #include "flyx/backend_abi.h"
 #include "flyx/kv_storage.h"
 
 namespace flyx::plan {
-
-class ExpertHeatTable;
-
-// One decode round's reads by where they happen (ExecutionMetrics' decode features, HardwareSpeeds' round regression).
-struct DecodeRoundReads {
-  double hbm_bytes = 0.0;        // weights and K/V read from device memory
-  double host_read_bytes = 0.0;  // read over the link from host memory: weights placed there, K/V positions past the
-                                 // device's part
-  double cpu_cold_bytes = 0.0;   // cold expert weights the CPU reads (a layer whose cold experts run there)
-};
 
 // One prefill pass's work, split the way calibration holds or fits each part (ExecutionMetrics).
 struct PrefillPassWork {
@@ -65,15 +55,6 @@ class ExactStepWorkModel : public std::enable_shared_from_this<ExactStepWorkMode
   // A prefill pass's work split as calibration fits it: `rows` tokens from absolute `pos_begin`, run in slices of
   // `slice_rows` (a layer-major pass's sub-batch; <= 0 or >= rows: one slice).
   PrefillPassWork prefill_pass_work(int rows, int64_t pos_begin, int slice_rows) const;
-
-  // A decode round of `rows` rows at live context `ctx_pos` over a decode placement (`layers`: UnifiedPlan::layers'
-  // form, the embedding first, the head last, a layer's visit in between by its physical layer), its bytes split by
-  // where they are read: the head, every visit's dense and router weights, its routed experts by the share of them the
-  // rows touch (the router's share of each: `heat`'s where it has a signal, else uniform), and estimate_step's one-row
-  // K/V read (window-capped; a native indexer's visit its exact read).  K/V positions at or past `kv_device_positions`
-  // are in host memory (< 0: all on the device).  A visit whose layer `layers` does not name reads from the device.
-  DecodeRoundReads decode_round_reads(int rows, int64_t ctx_pos, std::span<const LayerResidency2D> layers,
-                                      const ExpertHeatTable* heat, int64_t kv_device_positions) const;
 
   // Adapter callback matching PlanRequest::estimate_step_work.
   EstimateWorkForStepFn make_planner_callback() const;

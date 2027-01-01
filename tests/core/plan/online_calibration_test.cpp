@@ -6,18 +6,14 @@
 //     constant, or moves only in step with another stays exactly at its prior or probe; an outlier moves a rate a
 //     bounded step, and no observation leaves [0.25x, 4x] of its anchor;
 //   * the rates the decode layout key reads live (host_read, cpu_cold) take a fit only at a version bump, and a drain
-//     with the bump held (steady decode) moves no version;
-//   * ExactStepWorkModel::decode_round_reads splits a round's bytes by placement and sums to the plain decode read.
+//     with the bump held (steady decode) moves no version.
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
 
-#include "core/plan/expert_heat.h"
 #include "core/plan/hardware_speeds.h"
-#include "core/plan/step_work.h"
-#include "core/plan/unified_planner.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -58,12 +54,7 @@ ExecutionMetrics decode_round(double hbm, double host, double cpu, double ms) {
   ExecutionMetrics m;
   m.rows = 1;
   m.is_decode_round = true;
-  m.decode_features = true;
-  m.hbm_bytes = hbm;
-  m.host_read_bytes = host;
-  m.cpu_cold_bytes = cpu;
-  m.host_in_kernels = host > 0.0 || cpu > 0.0;
-  m.cpu_in_kernels = cpu > 0.0;
+  m.round_reads = ReadBytes{.device_bytes = hbm, .host_bytes = host, .cpu_bytes = cpu};
   m.compute_ms = ms;
   return m;
 }
@@ -276,120 +267,6 @@ void test_outliers_and_bounds() {
   check(bad.decode_regression.n_eff() == 0.0, "a negative, NaN or zero-time round adds nothing");
 }
 
-// One attention + MoE layer (8 experts of 8 MiB, top-2, K/V 1 KiB a token) and a 2 MiB head.
-std::shared_ptr<ExactStepWorkModel> reads_model(std::vector<flyx_tensor_view>* tensors,
-                                                std::vector<flyx_weight>* weights) {
-  constexpr uint64_t kMiB = 1ull << 20;
-  tensors->assign(4, flyx_tensor_view{});
-  (*tensors)[0].nbytes = 1 * kMiB;   // attention q
-  (*tensors)[1].nbytes = 64 * kMiB;  // experts gate|up + down, all 8
-  (*tensors)[2].nbytes = 2 * kMiB;   // head
-  (*tensors)[3].nbytes = 1 * kMiB;   // router
-  weights->assign(4, flyx_weight{});
-  for (size_t i = 0; i < 4; ++i) (*weights)[i].t = &(*tensors)[i];
-  static std::vector<flyx_block> blocks;
-  blocks.assign(3, flyx_block{});
-  blocks[0].kind = FLYX_BLOCK_ATTN;
-  auto& a = blocks[0].attn;
-  a.hidden = 256;
-  a.n_heads = 4;
-  a.n_kv = 4;
-  a.head_dim = 64;
-  a.q = 0;
-  a.k = a.v = a.o = -1;
-  a.norm.w = a.q_norm.w = a.k_norm.w = a.post_norm.w = -1;
-  blocks[1].kind = FLYX_BLOCK_MOE;
-  auto& m = blocks[1].moe;
-  m.hidden = 256;
-  m.inter = 64;
-  m.n_experts = 8;
-  m.top_k = 2;
-  m.gate_up = 1;
-  m.gate = m.up = m.down = -1;
-  m.router = 3;
-  m.norm.w = -1;
-  blocks[2].kind = FLYX_BLOCK_HEAD;
-  auto& h = blocks[2].head;
-  h.hidden = 256;
-  h.vocab = 1000;
-  h.vocab_out = 1000;
-  h.w = 2;
-  h.norm.w = -1;
-  flyx_model_desc d{};
-  d.hidden = 256;
-  d.vocab = 1000;
-  d.weights = weights->data();
-  d.n_weights = int32_t(weights->size());
-  d.blocks = blocks.data();
-  d.n_blocks = int32_t(blocks.size());
-  return ExactStepWorkModel::from_desc(d, {}, kv_storage::KvFormat::binary16);
-}
-
-void test_decode_round_reads_by_placement() {
-  std::vector<flyx_tensor_view> tensors;
-  std::vector<flyx_weight> weights;
-  const auto model = reads_model(&tensors, &weights);
-  check(model && model->valid() && model->visit_count() == 1, "the synthetic model has one visit");
-  const int64_t ctx = 1000;
-  constexpr double kMiB = double(1ull << 20);
-  // Attention, router and head whole, top_k = 2 experts of 8 MiB, and the K/V of every position.
-  const double kv = 1024.0 * double(ctx);
-  const double plain = (1.0 + 1.0 + 2.0 + 2.0 * 8.0) * kMiB + kv;
-
-  // Embed, the layer, the head (UnifiedPlan::layers' frame).
-  std::vector<LayerResidency2D> layers(3);
-  layers[1].physical_layer = 0;
-  layers[1].total_experts = 8;
-  layers[1].resident_experts = 8;
-  for (int e = 0; e < 8; ++e) layers[1].resident_expert_ids.push_back(e);
-
-  // All resident: every byte from device memory, the plain decode read.
-  DecodeRoundReads all = model->decode_round_reads(1, ctx, layers, nullptr, -1);
-  check(near(all.hbm_bytes, plain, 1e-12) && all.host_read_bytes == 0.0 && all.cpu_cold_bytes == 0.0,
-        "an all-resident round reads the plain decode bytes from the device");
-  check(model->decode_round_reads(1, ctx, {}, nullptr, -1).hbm_bytes == all.hbm_bytes,
-        "no placement reads everything from the device");
-
-  // Half the experts on the host (read in place): a single row touches top_k = 2 of 8 experts, half of them cold.
-  layers[1].resident_experts = 4;
-  layers[1].resident_expert_ids = {0, 1, 2, 3};
-  layers[1].host_expert_ids = {4, 5, 6, 7};
-  const DecodeRoundReads half = model->decode_round_reads(1, ctx, layers, nullptr, -1);
-  check(near(half.host_read_bytes, 8.0 * kMiB, 1e-12), "half the experts cold: one expert's bytes from the host");
-  check(near(half.hbm_bytes + half.host_read_bytes, plain, 1e-12), "the split sums to the plain read");
-  check(half.cpu_cold_bytes == 0.0, "nothing on the CPU");
-
-  // Their cold experts on the CPU instead.
-  layers[1].cold_on_cpu = true;
-  const DecodeRoundReads cpu = model->decode_round_reads(1, ctx, layers, nullptr, -1);
-  check(cpu.cpu_cold_bytes == half.host_read_bytes && cpu.host_read_bytes == 0.0, "CPU cold experts are CPU bytes");
-  layers[1].cold_on_cpu = false;
-
-  // A router that sends every route to the resident experts reads nothing from the host.
-  ExpertHeatTable heat;
-  const std::vector<double> prior = {0.25, 0.25, 0.25, 0.25, 0.0, 0.0, 0.0, 0.0};
-  heat.set_layer_prior(0, prior);
-  const DecodeRoundReads hot = model->decode_round_reads(1, ctx, layers, &heat, -1);
-  check(hot.host_read_bytes < 0.1 * half.host_read_bytes, "a router skewed to the resident experts reads few cold");
-
-  // Wider rounds touch more experts: more bytes on both sides.
-  const DecodeRoundReads wide = model->decode_round_reads(4, ctx, layers, nullptr, -1);
-  check(wide.host_read_bytes > half.host_read_bytes && wide.hbm_bytes > half.hbm_bytes, "a wider round reads more");
-
-  // Dense weights and the head on the host.
-  layers[1].dense_on_device = false;
-  layers[2].dense_on_device = false;
-  const DecodeRoundReads dense = model->decode_round_reads(1, ctx, layers, nullptr, -1);
-  check(near(dense.host_read_bytes - half.host_read_bytes, (1.0 + 1.0 + 2.0) * kMiB, 1e-12),
-        "dense weights, router and head placed on the host are read from it");
-  layers[1].dense_on_device = layers[2].dense_on_device = true;
-
-  // K/V past the device's 600 positions is in host memory: 400 of the 1000 read positions.
-  const DecodeRoundReads kvh = model->decode_round_reads(1, ctx, layers, nullptr, 600);
-  check(near(kvh.host_read_bytes - half.host_read_bytes, 0.4 * kv, 1e-9), "K/V past the device's part is host read");
-  check(near(kvh.hbm_bytes + kvh.host_read_bytes, plain, 1e-12), "and the split still sums to the plain read");
-}
-
 }  // namespace
 
 int main() {
@@ -397,6 +274,5 @@ int main() {
   test_regression_converges_on_many_regimes();
   test_unidentified_rates_stay_anchored();
   test_outliers_and_bounds();
-  test_decode_round_reads_by_placement();
   return flyx::test::finish("online_calibration_test");
 }

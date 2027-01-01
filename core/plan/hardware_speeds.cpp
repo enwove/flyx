@@ -609,13 +609,14 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m, bool allow_version_bump) 
     }
   }
 
-  if (m.is_decode_round && m.decode_features) {
+  if (m.is_decode_round && m.round_reads) {
     // The round regression (DecodeRoundRegression): every sampled round, wherever it read its bytes, adds a row; a
     // rate moves only once its feature identifies it, toward its fitted value held within its anchor's bounds.
     const std::array<double, DecodeRoundRegression::kRates> priors = {
         param_anchor(SpeedParam::hbm), param_anchor(SpeedParam::host_read), param_anchor(SpeedParam::cpu_cold)};
     const DecodeRoundRegression::Fit fit =
-        decode_regression.observe({m.hbm_bytes, m.host_read_bytes, m.cpu_cold_bytes}, m.compute_ms, priors);
+        decode_regression.observe({m.round_reads->device_bytes, m.round_reads->host_bytes, m.round_reads->cpu_bytes},
+                                  m.compute_ms, priors);
     ++decode_regression_samples;
     if (fit.identified[0]) {
       const double target = sane(fit.rate_bytes_per_ms[0], SpeedParam::hbm);
@@ -628,14 +629,6 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m, bool allow_version_bump) 
     if (fit.identified[2]) {
       refit_fitted(&fitted_cpu_cold_bytes_per_ms, cpu_cold_bytes_per_ms,
                    sane(fit.rate_bytes_per_ms[2], SpeedParam::cpu_cold), SpeedParam::cpu_cold);
-    }
-  } else if (m.is_decode_round) {
-    // A producer without features: bytes only for a plain round with weights and K/V all on the device.
-    if (!m.host_in_kernels && m.total_weight_bytes > 0.0 && m.compute_ms > 0.1 && m.rows > 0) {
-      const double obs_bw = safe_rate(m.total_weight_bytes, m.compute_ms);
-      if (obs_bw > 0.0) {
-        refit(&gpu_hbm_bytes_per_ms, blend_rate(gpu_hbm_bytes_per_ms, obs_bw, kOnlineEwmaAlpha), SpeedParam::hbm);
-      }
     }
   } else if (m.compute_events && !m.cpu_in_kernels && m.compute_ms > 0.1 && m.rows > 0 && m.total_flops >= 0.0 &&
              std::isfinite(m.total_flops) && std::isfinite(m.compute_ms) && std::isfinite(m.host_read_bytes)) {

@@ -76,6 +76,13 @@ struct TransitionTiming {
   double total_ms = 0.0;
 };
 
+// What a decode round reads, by where (decode_round_reads).
+struct ReadBytes {
+  double device_bytes = 0.0;  // weights and K/V from device memory
+  double host_bytes = 0.0;    // ... in place from host memory, over the link
+  double cpu_bytes = 0.0;     // the cold expert weights the CPU computes with
+};
+
 // Plain-data execution telemetry emitted asynchronously by the executor after a pass or sampled decode round.
 // A rate is fitted only from a window that measured its resource alone; what a producer cannot vouch for stays
 // 0/false, and HardwareSpeeds::ingest then leaves the rates it would feed untouched.
@@ -97,9 +104,9 @@ struct ExecutionMetrics {
   double tail_flops = 0.0;       // that slice's GEMM FLOPs (part of total_flops - attn_flops)
   double compute_ms = 0.0;       // decode: the round's time
 
-  // Decode: device-memory bytes the round reads (active weights + K/V), set only for a plain round whose weights and
-  // K/V all sit on the device; with compute_ms it gives the effective decode bandwidth probe seeds.
-  double total_weight_bytes = 0.0;
+  // Decode: what the round read, where the producer knows it all.  With compute_ms it feeds HardwareSpeeds' round
+  // regression (DecodeRoundRegression), never a rate directly; unset, a round fits nothing.
+  std::optional<ReadBytes> round_reads;
 
   // Copies.  H2D/D2H count only in a window with no staging beside them (DDR contention) and !host_in_kernels;
   // stage_bytes > 0 marks DDR contention beside copies (staging bandwidth itself is measured by probe_hardware, never
@@ -117,14 +124,6 @@ struct ExecutionMetrics {
   // window fits the curve, and one they are a small part of (an embedding table in host memory) fits the curve.
   bool cpu_in_kernels = false;  // CPU cold experts ran inside the compute window
   double host_read_bytes = 0.0;
-
-  // Decode round features (decode_features): what the round read, by where it read it, from the step work model over
-  // the active decode placement.  They feed HardwareSpeeds' round regression (DecodeRoundRegression), never a rate
-  // directly: hbm_bytes from device memory (weights and K/V), host_read_bytes in place from host memory (mapped
-  // weights and host K/V), cpu_cold_bytes the cold expert weights the CPU read.  compute_ms is the round's time.
-  bool decode_features = false;
-  double hbm_bytes = 0.0;
-  double cpu_cold_bytes = 0.0;
 };
 
 // Where a rate's current value came from.  A prior is a built-in default or a heuristic seed, a probe a measurement

@@ -605,28 +605,10 @@ void Generation::unified_record_decode_metrics(int rows, int64_t pos_begin, doub
   m.ctx_pos = pos_begin;
   m.is_decode_round = true;
   m.compute_ms = elapsed_ms;
-  // The round's reads by where they happen, from the step work model over the active decode placement: resident,
-  // offloaded (weights or K/V read in place from host memory), CPU-cold and multi-row (speculative) rounds alike, for
-  // HardwareSpeeds' round regression (which fits only the rates the samples identify).  None where the reads are not
-  // the model's to say: a K/V indexer's partial reads or a low-bit K/V copy.
-  const plan::ExactStepWorkModel* sw = e_->step_work_model();
-  const flyx_seq_size& seq = s_->bytes();
-  {
+  // The old K/V tiers (--kv-gpu) and low-bit copies hold K/V where no layout says.
+  if (const flyx_seq_size& seq = s_->bytes(); seq.copies == 0 && seq.host_mapped == 0) {
     std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());  // the allocator's state, as solves hold it
-    const exec::PlanAllocator* alloc = unified_loop_.context().allocator;
-    if (sw && seq.copies == 0 && alloc && alloc->active_phase() == 1 && !alloc->active_kv_indexed() &&
-        !alloc->active_layers().empty()) {
-      const int64_t kv_device_positions = seq.host_mapped != 0 ? int64_t(std::max(seq.device_positions, 0)) : -1;
-      const plan::DecodeRoundReads reads = sw->decode_round_reads(rows, pos_begin, alloc->active_layers(),
-                                                                 unified_loop_.context().expert_heat,
-                                                                 kv_device_positions);
-      m.decode_features = true;
-      m.hbm_bytes = reads.hbm_bytes;
-      m.host_read_bytes = reads.host_read_bytes;
-      m.cpu_cold_bytes = reads.cpu_cold_bytes;
-      m.host_in_kernels = reads.host_read_bytes > 0.0 || reads.cpu_cold_bytes > 0.0;
-      m.cpu_in_kernels = reads.cpu_cold_bytes > 0.0;
-    }
+    m.round_reads = unified_loop_.round_reads(rows, pos_begin);
   }
   unified_loop_.push_decode_sample(m);  // the round sample_decode_round granted above, counted once
 }
