@@ -12,7 +12,7 @@
 #include "core/plan/move_in_source.h"
 #include "core/plan/prefill_passes.h"
 #include "core/plan/prefill_pricing.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/plan_request.h"
 #include "core/plan/walk_projection.h"
 
 namespace flyx::plan {

@@ -5,7 +5,9 @@
 #include <cmath>
 
 #include "core/os/env.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/batch_schedule.h"
+#include "core/plan/in_flight.h"
+#include "core/plan/round_choice.h"
 #include "core/speculation/round_costs.h"
 #include "nlohmann/json.hpp"
 

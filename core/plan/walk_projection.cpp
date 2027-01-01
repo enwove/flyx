@@ -9,7 +9,7 @@
 
 #include "core/plan/manifest_keys.h"
 #include "core/plan/manifest_objects.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/plan_request.h"
 
 namespace flyx::plan {
 namespace {

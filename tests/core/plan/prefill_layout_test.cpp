@@ -12,6 +12,7 @@
 #include "core/plan/manifest_objects.h"
 #include "core/plan/prefill_layout.h"
 #include "core/plan/request_walk.h"
+#include "core/plan/unified_planner.h"
 #include "tests/common/check.h"
 #include "tests/core/plan/small_model.h"
 

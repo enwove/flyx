@@ -19,7 +19,7 @@
 #include <utility>
 
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/plan_request.h"
 
 namespace flyx {
 

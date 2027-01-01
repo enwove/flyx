@@ -7,7 +7,7 @@
 #include <span>
 
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/plan_request.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::exec {

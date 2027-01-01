@@ -13,7 +13,7 @@
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/plan/hardware_speeds.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/snapshot_worth.h"
 #include "core/session/store.h"
 #include "tests/common/check.h"
 

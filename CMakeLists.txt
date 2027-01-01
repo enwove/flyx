@@ -257,6 +257,18 @@ add_library(flyx_core STATIC
   core/plan/stream_arena_check.cpp
   core/plan/expert_heat.cpp
   core/plan/prompt_touch.cpp
+  core/plan/batch_schedule.cpp
+  core/plan/bound_pass.cpp
+  core/plan/heat_check.cpp
+  core/plan/idle_states.cpp
+  core/plan/in_flight.cpp
+  core/plan/layout_choice.cpp
+  core/plan/layout_prices.cpp
+  core/plan/layout_times.cpp
+  core/plan/plan_request.cpp
+  core/plan/planner_layouts.cpp
+  core/plan/reply_objective.cpp
+  core/plan/round_choice.cpp
   core/plan/unified_planner.cpp
   core/plan/load_placement.cpp
   core/plan/prefill_passes.cpp
@@ -349,6 +361,9 @@ flyx_for_size(flyx_core FAST
   core/plan/pool_entries.cpp core/plan/pool_gaps.cpp core/plan/pool_layout.cpp core/plan/prefill_slots.cpp
   core/plan/walk_projection.cpp core/plan/arena_blocks.cpp core/plan/arena_packer.cpp
   core/plan/arena_promotion.cpp core/plan/stream_arena.cpp core/plan/stream_arena_check.cpp core/plan/unified_planner.cpp
+  core/plan/batch_schedule.cpp core/plan/bound_pass.cpp core/plan/heat_check.cpp core/plan/idle_states.cpp
+  core/plan/in_flight.cpp core/plan/layout_choice.cpp core/plan/layout_prices.cpp core/plan/layout_times.cpp
+  core/plan/plan_request.cpp core/plan/planner_layouts.cpp core/plan/reply_objective.cpp core/plan/round_choice.cpp
   core/plan/request_walk.cpp core/plan/decode_facts.cpp core/plan/decode_residency.cpp
   core/plan/decode_host_copies.cpp core/plan/decode_dense_paths.cpp core/plan/decode_cold_experts.cpp
   core/plan/decode_layout.cpp core/plan/decode_search.cpp

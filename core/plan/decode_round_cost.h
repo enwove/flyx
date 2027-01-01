@@ -29,7 +29,7 @@
 #include "core/plan/expert_heat.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/resource_walk.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/plan_request.h"
 
 namespace flyx::plan {
 

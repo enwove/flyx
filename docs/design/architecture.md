@@ -16,12 +16,16 @@ core/                 Plain C++20 engine, zero CUDA headers
   modelfile/          Format-agnostic mmap container: .flyx (flyx_format.cpp) & GGUF container (gguf_format.cpp,
                       its tokenizer's tables: gguf_tokenizer.cpp)
   hub/                Hugging Face Hub client (parallel range download, SHA-256, lock/resume, cache scanner)
-  plan/               Unified placement and pass selection (unified_planner.cpp), the stages of the steady decode layout
-                      (decode_layout.h) and of a prompt's (prefill_layout.h), residency solver, memory budgets, the
-                      settings a load leaves open (auto_config.h), the run-time choices among the layouts it
-                      prepares, the batches of several sessions' rounds and the host's steps beside them
-                      (UnifiedPlanner), the speculation's choices by tokens a millisecond (FastestRound: the next
-                      round, its drafter, the lookup width and whether it pays, the stop's first lambda)
+  plan/               Unified placement and pass selection (UnifiedPlanner, unified_planner.h; what it is asked and
+                      answers, plan_request.h), the stages of the steady decode layout (decode_layout.h) and of a
+                      prompt's (prefill_layout.h), residency solver, memory budgets, the settings a load leaves open
+                      (auto_config.h).  Its run-time choices: among the layouts it prepares (layout_prices.h,
+                      layout_times.h, layout_choice.h), the prompt pass sessions keep room for (bound_pass.h), experts
+                      moved within a reply (heat_check.h), rounds in flight (in_flight.h), conversations at rest that
+                      leave (idle_states.h), the batches of several sessions' rounds and the host's steps beside them
+                      (batch_schedule.h), all weighed by a reply's objective (reply_objective.h).  The speculation's
+                      choices by tokens a millisecond (round_choice.h, FastestRound: the next round, its drafter, the
+                      lookup width and whether it pays, the stop's first lambda)
   session/            Session state & prefix reuse rules, PrefixCache, host/disk SnapshotStore
   exec/               Engine load/unload and its parts (committed_sessions, round_prices, host_keep_monitor,
                       placement_options), unified Request pipeline (request.h), Generation state machine,

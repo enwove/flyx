@@ -102,7 +102,7 @@ same chances, and it counts for parking now. `-v` prints a line for each admissi
 
 What a reply's time is worth depends on who reads it. A person reading a stream waits for its first output, and
 after that it arrives faster than they read. A program that takes the reply whole waits for all of it. One number says
-which: `plan::ReplyObjective` (`core/plan/unified_planner.h`) prices a reply at its whole time, and the time until its
+which: `plan::ReplyObjective` (`core/plan/reply_objective.h`) prices a reply at its whole time, and the time until its
 first output once more for each unit of `first_output_weight`:
 
 ```
