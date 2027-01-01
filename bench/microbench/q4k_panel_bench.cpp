@@ -468,10 +468,10 @@ void bench_hybrid_moe_shape(const MoeColdShape& sh, const std::vector<int>& thre
       for (int e = 0; e < sh.experts; ++e) {
         cuda::HybridJob& hj = box->job[e];
         hj = {};
-        hj.payload = reinterpret_cast<uintptr_t>(cp.gu_p[size_t(e)].data());
-        hj.down_payload = reinterpret_cast<uintptr_t>(cp.dn_p[size_t(e)].data());
-        hj.gain = 1.f;
-        hj.down_gain = 1.f;
+        hj.gate_up.payload = reinterpret_cast<uintptr_t>(cp.gu_p[size_t(e)].data());
+        hj.down.payload = reinterpret_cast<uintptr_t>(cp.dn_p[size_t(e)].data());
+        hj.gate_up.gain = 1.f;
+        hj.down.gain = 1.f;
         hj.rows = M;
         for (int r = 0; r < M; ++r) {
           hj.x_rows[r] = r;

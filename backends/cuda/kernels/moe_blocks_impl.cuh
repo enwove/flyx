@@ -3350,14 +3350,15 @@ inline dim3 hybrid_finish_grid(int columns, int pairs) {
 }
 
 template <class F, bool FUSE_ACT, bool DOWN>
-__global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, HybridFinish a) {
+__global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, HybridFinish a, int I, float situ_beta,
+                                                                  float situ_linear_beta) {
   const HybridVisit& v = *a.visit;
   const int count = v.count;
   if (!count) return;
   if (!v.late) {
     // A whole-expert answer skips gate/up but must still deliver its down row.
     if (!DOWN && a.only_if_late) return;
-    const int width = FUSE_ACT ? a.I : a.N;
+    const int width = FUSE_ACT ? I : a.w.N;
     const int i = int((blockIdx.y * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x);
     if (i >= count * width) return;
     const int q = i / width, col = i - q * width;
@@ -3366,7 +3367,7 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
     const size_t at = size_t(v.pair[q]) * a.ld_out + col;
     if constexpr (FUSE_ACT) {
       a.out[at] =
-          situ_val(__ldcv(raw + col), __ldcv(raw + col + a.I), a.situ_beta, a.situ_linear_beta, a.exact_situ);
+          situ_val(__ldcv(raw + col), __ldcv(raw + col + I), situ_beta, situ_linear_beta, a.exact_situ);
     } else {
       a.out[at] = __ldcv(raw + (DOWN ? 0 : a.col_off) + col);
     }
@@ -3379,34 +3380,36 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
   for (int q = int(blockIdx.y); q < count; q += int(gridDim.y)) {
     const int pair = v.pair[q], slot = v.slot[q];
     const int row = DOWN ? pair : pair / a.top_k;
-    const uint8_t* W = a.W;
-    const uint16_t* D = a.D;
-    const float* RS = a.RS;
-    const uint8_t* W_up = FUSE_ACT ? a.W_up : nullptr;
-    const uint16_t* D_up = FUSE_ACT ? a.D_up : nullptr;
-    const float* RS_up = FUSE_ACT ? a.RS_up : nullptr;
+    const uint8_t* W = a.w.blk.data;
+    const uint16_t* D = a.w.blk.scales;
+    const float* RS = a.w.rs;
+    const uint8_t* W_up = FUSE_ACT ? a.up.blk.data : nullptr;
+    const uint16_t* D_up = FUSE_ACT ? a.up.blk.scales : nullptr;
+    const float* RS_up = FUSE_ACT ? a.up.rs : nullptr;
     int local_slot = slot;
     MoeAct mact{};
-    resolve_expert_group_gu<false, FUSE_ACT>(a.gt, a.gt_up, local_slot, W, D, RS, W_up, D_up, RS_up, mact, a.I);
-    moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, W, D, RS, W_up, D_up, RS_up,
-                                        a.N, DOWN ? a.N : a.I, a.K, local_slot, 1, &pair, &row, a.situ_beta,
-                                        a.situ_linear_beta, a.out, a.ld_out, nullptr, a.exact_situ, mact);
+    resolve_expert_group_gu<false, FUSE_ACT>(a.w.table, a.up.table, local_slot, W, D, RS, W_up, D_up, RS_up, mact, I);
+    moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.in.q8_a, a.in.q8_d, a.in.q8_s, W, D, RS, W_up, D_up, RS_up,
+                                        a.w.N, I, a.K, local_slot, 1, &pair, &row, situ_beta, situ_linear_beta,
+                                        a.out, a.ld_out, nullptr, a.exact_situ, mact);
   }
 }
 
 template <class F>
 void moe_blocks_hybrid_finish(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st) {
   const Tables T = block_tables();
-  const dim3 grid = hybrid_finish_grid(fuse_act ? a.I : a.N, pairs);
-  if (fuse_act) k_hybrid_finish<F, true, false><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a);
-  else k_hybrid_finish<F, false, false><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a);
+  const int I = hybrid_fused_cols(a);
+  const float beta = moe_situ_beta(a.act), linear_beta = moe_situ_linear_beta(a.act);
+  const dim3 grid = hybrid_finish_grid(fuse_act ? I : a.w.N, pairs);
+  if (fuse_act) k_hybrid_finish<F, true, false><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a, I, beta, linear_beta);
+  else k_hybrid_finish<F, false, false><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a, I, beta, linear_beta);
 }
 
 template <class F>
 void moe_blocks_hybrid_finish_down(const HybridFinish& a, int pairs, cudaStream_t st) {
   const Tables T = block_tables();
-  const dim3 grid = hybrid_finish_grid(a.N, pairs);
-  k_hybrid_finish<F, false, true><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a);
+  const dim3 grid = hybrid_finish_grid(a.w.N, pairs);
+  k_hybrid_finish<F, false, true><<<grid, 32 * kMoeDp4aWarps, 0, st>>>(T, a, a.w.N, 0.f, 0.f);
 }
 
 template <class F>

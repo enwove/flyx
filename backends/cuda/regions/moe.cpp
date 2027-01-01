@@ -36,14 +36,8 @@ ExpertGroupTable group_table(const MoeBlock& f, const ExpertMat& w, const PagedP
 // The round's own gate|up kernel is the one the CPU reproduces: 8-bit inputs on dp4a for the GGML block types and for
 // NVFP4 under the q8 rounds (moe_nvfp4_rounds=q8: FLYX_DT_GGML_NVFP4 to the CPU), and the bf16 rows' round
 // kernels (kColdBf16Rows) on the round's float32 inputs, with the scratch's grouping for a bank.
-static int hybrid_dtype(const ExpertMat& g) {
-  if (g.packed()) return g.blk.dtype;
-  if (g.bf16_rows()) return kColdBf16Rows;
-  return FLYX_DT_GGML_NVFP4;
-}
-
 static bool hybrid_kernel(const Pass& ps, const MoeBlock& f, const MoeScratch* msc) {
-  if (!moe_act_base(f.act)) return false;  // what the CPU applies (hybrid_ring)
+  if (!moe_act_base(f.act)) return false;  // what the CPU applies (hybrid_publish)
   const int K = f.expert_in();
   auto ok = [&](const ExpertMat& g) {
     if (g.bf16_rows()) return moe_round_bf16(g, ps.rows, f.top_k, msc);
@@ -73,212 +67,6 @@ static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratc
   return msc && msc->down_buf && msc->q8_a &&
          (!moe_q8_mins(f.down) || msc->q8_s) &&
          msc->q8_capacity() >= size_t(ps.rows) * size_t(f.top_k) * size_t(f.inter);
-}
-
-// Rings the CPU for this visit (x: the experts' float32 inputs [rows][K]) and returns the GPU's gate|up ids,
-// the CPU's pairs at -1. A cache split takes all the experts selected by the plan.
-static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x, cudaStream_t st,
-                              bool with_down, bool cache_split = false) {
-  // What two betas say, or gateless experts whole: hybrid CPU workers support only these activations.
-  if (!moe_act_base(f.act) && !(f.gateless() && with_down))
-    throw std::logic_error("hybrid_ring: an activation the hybrid's CPU does not apply");
-  const RowView& rv = ps.v;
-  const ExpertMat& g = f.gate_up;
-  const int dtype = hybrid_dtype(g);
-  HybridPublish a;
-  a.slots = rv.b.moe_idx;
-  a.rows = ps.rows;
-  a.top_k = f.top_k;
-  a.experts = f.n_experts;
-  if (cache_split) {
-    a.cpu_ok = f.paged_cache_handed;
-    a.cache_busy = f.paged_cache->cpu_busy;
-  } else {
-    a.cpu_ok = f.paged_cpu_ok_dev;
-    a.split = f.paged_split;
-  }
-  if (cold_split_f32_input(dtype)) {
-    a.xf = x;
-  } else {
-    a.q8_a = sc.q8_a;
-    a.q8_d = sc.q8_d;
-    if (with_down && (moe_q8_mins(g) || (f.separate_gate_up && moe_q8_mins(f.up)))) a.q8_s = sc.q8_s;
-  }
-  a.K = f.expert_in();
-  a.N = f.separate_gate_up ? 2 * f.inter : g.N;
-  a.dtype = dtype;
-  a.paged_group_hosts = f.paged_group_hosts_dev;
-  a.paged_group_experts = f.paged_group_experts;
-  a.paged_gu_has_rs = int(f.paged_has_rs && g.rs != nullptr);
-  a.paged_gu_data_off = f.paged_gu.data_off;
-  a.paged_gu_scales_off = f.paged_gu.scales_off;
-  a.paged_gu_rs_off = f.paged_gu.rs_off;
-  a.expert_payload = f.paged_gu.data_stride;
-  a.expert_scales = f.paged_gu.scales_stride;
-  if (f.separate_gate_up) {
-    const ExpertMat& u = f.up;
-    a.up_dtype = hybrid_dtype(u);
-    a.paged_up_has_rs = int(f.paged_has_rs && u.rs != nullptr);
-    a.paged_up_data_off = f.paged_up.data_off;
-    a.paged_up_scales_off = f.paged_up.scales_off;
-    a.paged_up_rs_off = f.paged_up.rs_off;
-    a.up_expert_payload = f.paged_up.data_stride;
-    a.up_expert_scales = f.paged_up.scales_stride;
-  }
-  if (with_down) {
-    const ExpertMat& d = f.down;
-    a.down_dtype = hybrid_dtype(d);
-    a.down_N = d.N;
-    a.I = f.inter;
-    if (f.gateless()) {
-      a.gateless = true;
-      a.act_limit = moe_relu2_limit(f.act);
-    } else {
-      a.situ_beta = moe_situ_beta(f.act);
-      a.situ_linear_beta = moe_situ_linear_beta(f.act);
-    }
-    a.paged_dn_has_rs = int(f.paged_has_rs && d.rs != nullptr);
-    a.paged_dn_data_off = f.paged_dn.data_off;
-    a.paged_dn_scales_off = f.paged_dn.scales_off;
-    a.paged_dn_rs_off = f.paged_dn.rs_off;
-    a.down_expert_payload = f.paged_dn.data_stride;
-    a.down_expert_scales = f.paged_dn.scales_stride;
-  }
-  a.box = rv.b.hybrid_box;
-  a.box_K = rv.b.hybrid_box->K_max;
-  a.box_N = rv.b.hybrid_box->N_max;
-  a.visit = rv.b.hybrid_visit;
-  a.ids_out = rv.b.hybrid_ids;
-  hybrid_publish(a, st);
-  return a.ids_out;
-}
-
-// The planes of `w` (up, with it: a gate and an up in one launch) a hybrid finish of its float32 inputs x or, with none,
-// the 8-bit rows `rows` computes a late visit's pairs from.
-struct HybridRows {
-  const float* x = nullptr;
-  const int8_t* q8_a = nullptr;
-  const float *q8_d = nullptr, *q8_s = nullptr;
-};
-
-static void hybrid_finish_planes(HybridFinish& a, int dtype, const HybridRows& rows, const ExpertMat& w,
-                                 const ExpertMat* up) {
-  a.RS = w.rs;
-  if (up) a.RS_up = up->rs;
-  if (dtype == kColdBf16Rows) {
-    a.xf = rows.x;
-    a.W = reinterpret_cast<const uint8_t*>(w.w);
-    if (up) a.W_up = reinterpret_cast<const uint8_t*>(up->w);
-    return;
-  }
-  const ExpertMat blocks = nvfp4_q8_view(w);  // the planes as the q8 rounds' blocks; a packed mat as it is
-  a.q8_a = rows.q8_a;
-  a.q8_d = rows.q8_d;
-  a.q8_s = rows.q8_s;
-  a.W = blocks.blk.data;
-  a.D = blocks.blk.scales;
-  if (up) {
-    const ExpertMat up_blocks = nvfp4_q8_view(*up);
-    a.W_up = up_blocks.blk.data;
-    a.D_up = up_blocks.blk.scales;
-  }
-}
-
-// After the GPU's gate|up GEMM: the CPU's pairs, from its answer or computed here (x: hybrid_ring's), where the GEMM
-// writes the others'.
-static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x, bool fused) {
-  // Only what two betas say admits gate|up alone (cold_cpu_projection_fit).
-  if (!moe_act_base(f.act)) throw std::logic_error("hybrid_land: an activation the hybrid's finish does not apply");
-  const RowView& rv = ps.v;
-  const ExpertMat& g = f.gate_up;
-  hybrid_wait(rv.b.hybrid_box, rv.b.hybrid_visit, ps.s->m->opt.expert_hybrid_wait_us, rv.L.st);
-  const int pairs = std::min(ps.rows * f.top_k, kHybridMaxJobs * ps.rows);
-  auto finish_mat = [&](const ExpertMat& w, int col_off, float* out, int ld_out, const ExpertMat* up) {
-    HybridFinish a;
-    a.box = rv.b.hybrid_box;
-    a.visit = rv.b.hybrid_visit;
-    const int dtype = hybrid_dtype(w);
-    hybrid_finish_planes(a, dtype, {x, sc.q8_a, sc.q8_d, sc.q8_s}, w, up);
-    a.N = w.N;
-    a.I = f.inter;
-    a.K = f.expert_in();
-    a.top_k = f.top_k;
-    a.col_off = col_off;
-    a.situ_beta = moe_situ_beta(f.act);
-    a.situ_linear_beta = moe_situ_linear_beta(f.act);
-    a.exact_situ = moe_situ_exact(rv.L, ps.rows, w);
-    a.out = out;
-    a.ld_out = ld_out;
-    a.gt = group_table(f, w, &w == &f.up ? f.paged_up : f.paged_gu);
-    if (up) a.gt_up = group_table(f, *up, f.paged_up);
-    hybrid_finish(a, dtype, fused, pairs, rv.L.st);
-  };
-  if (f.separate_gate_up && !fused) {
-    finish_mat(g, 0, rv.b.moe_gu, 2 * f.inter, nullptr);
-    finish_mat(f.up, f.inter, rv.b.moe_gu + f.inter, 2 * f.inter, nullptr);
-  } else {
-    finish_mat(g, 0, fused ? rv.b.moe_act : rv.b.moe_gu, fused ? f.inter : 2 * f.inter,
-               f.separate_gate_up ? &f.up : nullptr);
-  }
-}
-
-// Whole-expert hybrid landing (after GPU down): copies CPU down outputs into sc.down_buf when in time, or runs
-// gate|up (reading untouched gate|up inputs from box->x()/dx(), or bf16 experts' from x, hybrid_ring's) -> stage_q8
-// (none for bf16 experts, whose down reads the float32 activations) -> down on GPU when late.
-static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch& sc, const float* x) {
-  // A gateless expert's late up rows go to moe_act raw. Their Q8 staging applies squared ReLU.
-  const bool gateless = f.gateless();
-  if (!moe_act_base(f.act) && !gateless)
-    throw std::logic_error("hybrid_land_down: an activation the hybrid's finish does not apply");
-  const RowView& rv = ps.v;
-  const ExpertMat& g = f.gate_up;
-  const ExpertMat& d = f.down;
-  hybrid_wait(rv.b.hybrid_box, rv.b.hybrid_visit, ps.s->m->opt.expert_hybrid_wait_us, rv.L.st);
-  const int pairs = std::min(ps.rows * f.top_k, kHybridMaxJobs * ps.rows);
-  const bool float_act = f.down.bf16_rows();
-  // Late-only gate|up into moe_act using the round's untouched gate|up inputs.
-  {
-    const int dtype = hybrid_dtype(g);
-    const HybridMailbox& box = *rv.b.hybrid_box;
-    HybridFinish a;
-    a.box = &box;
-    a.visit = rv.b.hybrid_visit;
-    hybrid_finish_planes(a, dtype, {x, box.x(), box.dx(), box.ds()}, g, f.separate_gate_up ? &f.up : nullptr);
-    a.N = g.N;
-    a.I = f.inter;
-    a.K = f.expert_in();
-    a.top_k = f.top_k;
-    if (!gateless) {
-      a.situ_beta = moe_situ_beta(f.act);
-      a.situ_linear_beta = moe_situ_linear_beta(f.act);
-      a.exact_situ = moe_situ_exact(rv.L, ps.rows, g);
-    }
-    a.only_if_late = true;
-    a.out = rv.b.moe_act;
-    a.ld_out = f.inter;
-    a.gt = group_table(f, g, f.paged_gu);
-    if (f.separate_gate_up) a.gt_up = group_table(f, f.up, f.paged_up);
-    hybrid_finish(a, dtype, !gateless, pairs, rv.L.st);
-  }
-  if (!float_act)
-    hybrid_stage_q8_late(rv.b.hybrid_visit, rv.b.moe_act, f.inter, f.inter, sc, pairs, rv.L.st, moe_q8_mins(d),
-                         gateless, gateless ? moe_relu2_limit(f.act) : 0.f);
-  {
-    const int down_dtype = hybrid_dtype(d);
-    HybridFinish a;
-    a.box = rv.b.hybrid_box;
-    a.visit = rv.b.hybrid_visit;
-    hybrid_finish_planes(a, down_dtype, {rv.b.moe_act, sc.q8_a, sc.q8_d, sc.q8_s}, d, nullptr);
-    a.pair_rows = float_act;
-    a.N = d.N;
-    a.I = d.N;
-    a.K = f.inter;
-    a.top_k = f.top_k;
-    a.out = sc.down_buf;
-    a.ld_out = f.expert_in();
-    a.gt = group_table(f, d, f.paged_dn);
-    hybrid_finish_down(a, down_dtype, pairs, rv.L.st);
-  }
 }
 
 // Whether the experts' weighted sum is added to the rows it goes to (the residual): not where a ShortConv, a body's
@@ -549,6 +337,10 @@ struct MoeRun {
   void stage_pageable();
   bool gathered_round();
   bool takes_hybrid() const;
+  const int* ring_cpu(const Slice& x, bool with_down, bool cache_split, cudaStream_t on) const;
+  HybridFinish finish_of(const Slice& x) const;
+  void land_gate_up(const Slice& x, bool activated) const;
+  void land_down(const Slice& x) const;
   void hybrid_experts();
   void split_products(const Launch& on);
   void split_experts();
@@ -1110,12 +902,82 @@ bool MoeRun::takes_hybrid() const {
   return (q8_round || bf16_round()) && hybrid_round(ps, f, msc);
 }
 
+// Hands some of the round's cold experts to the CPU (x: its rows), whole where with_down, and returns the GPU's ids,
+// the CPU's pairs at -1.  A cache split hands over all the experts the cache's plan leaves it.
+const int* MoeRun::ring_cpu(const Slice& x, bool with_down, bool cache_split, cudaStream_t on) const {
+  // (the same places in the groups' host objects, which no copy of the cache's holds up)
+  const auto in_host = [&](ExpertMat w) {
+    w.table.group_base = f.paged_group_hosts_dev, w.table.arrivals = {};
+    return w;
+  };
+  HybridPublish p;
+  p.slots = x.idx, p.rows = x.rows, p.top_k = K;
+  if (cache_split) p.cpu_ok = f.paged_cache_handed, p.cache_busy = f.paged_cache->cpu_busy;
+  else p.cpu_ok = f.paged_cpu_ok_dev, p.split = f.paged_split;
+  p.in = {x.in, msc->q8_a, msc->q8_d, msc->q8_s}, p.K = Hx;
+  p.gate_up = in_host(gate_up_in), p.act = f.act;
+  if (f.separate_gate_up) p.up = in_host(up_in);
+  if (with_down) p.down = in_host(down_in);
+  p.box = rv.b.hybrid_box, p.visit = rv.b.hybrid_visit, p.ids_out = rv.b.hybrid_ids;
+  hybrid_publish(p, on);
+  return p.ids_out;
+}
+
+// The CPU's pairs of a visit, from its answer or computed here.
+HybridFinish MoeRun::finish_of(const Slice& x) const {
+  HybridFinish p;
+  p.box = rv.b.hybrid_box, p.visit = rv.b.hybrid_visit;
+  p.in = {x.in, msc->q8_a, msc->q8_d, msc->q8_s};
+  p.w = gate_up_in, p.K = Hx, p.top_k = K;
+  p.act = f.act, p.exact_situ = moe_situ_exact(L, R, f.gate_up);
+  return p;
+}
+
+// After the GPU's gate|up GEMM: the CPU's pairs where the GEMM writes the others' (activated, or the raw rows).
+void MoeRun::land_gate_up(const Slice& x, bool activated) const {
+  hybrid_wait(rv.b.hybrid_box, rv.b.hybrid_visit, s->m->opt.expert_hybrid_wait_us, st);
+  const int pairs = std::min(R * K, kHybridMaxJobs * R);
+  HybridFinish p = finish_of(x);
+  p.out = activated ? rv.b.moe_act : raw_rows(R), p.ld_out = activated ? I : raw_ld;
+  if (f.separate_gate_up && activated) p.up = up_in;
+  hybrid_finish(p, activated, pairs, st);
+  if (f.separate_gate_up && !activated) {
+    p.w = up_in, p.col_off = I, p.out += I;
+    hybrid_finish(p, false, pairs, st);
+  }
+}
+
+// After the GPU's down GEMM, of experts the CPU computes whole: its sums into the scratch's pairs or, late, gate|up
+// from the inputs it was handed (the scratch's 8-bit rows are down's by now), the activations staged in 8 bits (bf16
+// experts' down reads them in float32) and down.
+void MoeRun::land_down(const Slice& x) const {
+  const HybridMailbox& box = *rv.b.hybrid_box;
+  hybrid_wait(rv.b.hybrid_box, rv.b.hybrid_visit, s->m->opt.expert_hybrid_wait_us, st);
+  const int pairs = std::min(R * K, kHybridMaxJobs * R);
+  HybridFinish gu = finish_of(x);
+  gu.in = {x.in, box.x(), box.dx(), box.ds()};
+  if (f.separate_gate_up) gu.up = up_in;
+  gu.only_if_late = true;
+  gu.out = rv.b.moe_act, gu.ld_out = I;
+  // (gateless experts' up as it is: the staging applies their squared ReLU)
+  hybrid_finish(gu, !gateless, pairs, st);
+  const bool float_act = f.down.bf16_rows();
+  if (!float_act)
+    hybrid_stage_q8_late(rv.b.hybrid_visit, rv.b.moe_act, I, I, *msc, pairs, st, moe_q8_mins(f.down), gateless,
+                         moe_relu2_limit(f.act));
+  HybridFinish down = finish_of(x);
+  down.in.x = rv.b.moe_act, down.pair_rows = float_act;
+  down.w = down_in, down.K = I;
+  down.out = msc->down_buf, down.ld_out = Hx;
+  hybrid_finish_down(down, pairs, st);
+}
+
 void MoeRun::hybrid_experts() {
   const Slice x = slice(0, R);
   const bool cpu_q8 = !f.gate_up.bf16_rows(), cpu_down = hybrid_down_round(ps, f, msc);
   const bool bf16 = bf16_round();
   if (cpu_q8 && !rows_staged()) moe_stage_q8(x.in, Hx, Hx, R, *msc, gate_up_mins(), st);
-  const int* gpu_ids = hybrid_ring(ps, f, *msc, x.in, st, cpu_down);
+  const int* gpu_ids = ring_cpu(x, cpu_down, /*cache_split=*/false, st);
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
 
   const bool activated = f.separate_gate_up
@@ -1139,11 +1001,11 @@ void MoeRun::hybrid_experts() {
     down.grouped = grouped, down.defer_reduce = true;
     moe_down(down, msc, L);
     if (can_overlap_shared) run_shared_body();
-    hybrid_land_down(ps, f, *msc, x.in);
+    land_down(x);
     moe_sum_slots(msc->down_buf, x.w, R, K, Hx, x.out, moe_sum_adds(f), st);
   } else {
     if (can_overlap_shared) run_shared_body();
-    hybrid_land(ps, f, *msc, x.in, activated);
+    land_gate_up(x, activated);
     if (!activated) act_rows(x);
     moe_down(down, msc, L);
   }
@@ -1165,7 +1027,7 @@ void MoeRun::split_products(const Launch& on) {
   const Slice x = slice(0, R);
   // The CPU reads the same staged rows. Its pairs get id -1 in the GPU's GEMMs.
   moe_stage_q8(x.in, Hx, Hx, R, *msc, gate_up_mins(), on.st);
-  const int* gpu_ids = hybrid_ring(ps, f, *msc, x.in, on.st, /*with_down=*/true, /*cache_split=*/true);
+  const int* gpu_ids = ring_cpu(x, /*with_down=*/true, /*cache_split=*/true, on.st);
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
   Activations a;
   if (dp4a_writes_q8(R)) a.q8 = act_q8(R);
@@ -1189,7 +1051,7 @@ void MoeRun::split_experts() {
   if (products_ahead) join_side(s->experts_out, st);
   else split_products(L);
   const Slice x = slice(0, R);
-  hybrid_land_down(ps, f, *msc, x.in);
+  land_down(x);
   experts_out();
   moe_sum_slots(msc->down_buf, x.w, R, K, Hx, x.out, moe_sum_adds(f), st);
 }

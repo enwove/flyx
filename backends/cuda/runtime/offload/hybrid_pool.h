@@ -173,23 +173,19 @@ class HybridPool {
   // One matrix of a job's expert (N rows of K values) and the inputs its rows take: rows[r] of x for the job's row r.
   struct Product {
     int dtype = 0, K = 0, N = 0;
-    uint64_t payload = 0, scales = 0;
-    float gain = 1.f;
+    HybridPlanes at;
     const Q4KPanelMatrix* panel = nullptr;
     const Inputs* x = nullptr;
     const int32_t* rows = nullptr;
     float* out = nullptr;
     size_t ld_out = 0;
   };
-  struct Visit {
+  struct Visit : HybridWork {
     HybridMailbox* box = nullptr;
     uint32_t gen = 0;
-    int dtype = 0, up_dtype = 0, K = 0, N = 0, jobs = 0, columns = 0, half_per_job = 0, per_job = 0;
-    int down_dtype = 0, down_N = 0, I = 0, down_columns = 0, down_per_job = 0, gu_chunks = 0, down_chunks = 0;
-    float situ_beta = 0.f, situ_linear_beta = 0.f, act_limit = 0.f;
-    bool gateless = false;
+    int jobs = 0, columns = 0, half_per_job = 0, per_job = 0;
+    int down_columns = 0, down_per_job = 0, gu_chunks = 0, down_chunks = 0;
     bool stage_in_chunk() const { return gateless && down_dtype == FLYX_DT_GGML_MXFP4; }
-    int half() const { return up_dtype ? N / 2 : N; }  // the columns of gate|up's one matrix, or of each of its two
     HybridJob job[kHybridMaxJobs];
     std::atomic<int> chunks{0}, done{0};
     std::atomic<int> job_done[kHybridMaxJobs]{};

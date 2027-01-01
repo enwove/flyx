@@ -475,10 +475,10 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
         for (int e = 0; e < E; ++e) {
           cuda::HybridJob& hj = box->job[e];
           hj = {};
-          hj.payload = reinterpret_cast<uintptr_t>(gu_p[size_t(e)].data());
-          hj.down_payload = reinterpret_cast<uintptr_t>(dn_p[size_t(e)].data());
-          hj.gain = gu_gain[size_t(e)];
-          hj.down_gain = dn_gain[size_t(e)];
+          hj.gate_up.payload = reinterpret_cast<uintptr_t>(gu_p[size_t(e)].data());
+          hj.down.payload = reinterpret_cast<uintptr_t>(dn_p[size_t(e)].data());
+          hj.gate_up.gain = gu_gain[size_t(e)];
+          hj.down.gain = dn_gain[size_t(e)];
           hj.rows = M;
           // Non-trivial permutation of x_rows and out_rows to test arbitrary scatter/gather routing.
           for (int r = 0; r < M; ++r) {
@@ -639,12 +639,12 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
     box->situ_linear_beta = 0.f;
     cuda::HybridJob& hj = box->job[0];
     hj = {};
-    hj.payload = reinterpret_cast<uintptr_t>(g_p.data());
-    hj.up_payload = reinterpret_cast<uintptr_t>(u_p.data());
-    hj.down_payload = reinterpret_cast<uintptr_t>(d_p.data());
-    hj.gain = 0.625f;
-    hj.up_gain = 0.875f;
-    hj.down_gain = 1.125f;
+    hj.gate_up.payload = reinterpret_cast<uintptr_t>(g_p.data());
+    hj.up.payload = reinterpret_cast<uintptr_t>(u_p.data());
+    hj.down.payload = reinterpret_cast<uintptr_t>(d_p.data());
+    hj.gate_up.gain = 0.625f;
+    hj.up.gain = 0.875f;
+    hj.down.gain = 1.125f;
     hj.rows = M;
     for (int r = 0; r < M; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
     const uint32_t t_sep = run_hybrid_visit(hpool, box, gen);
@@ -652,16 +652,16 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
     for (int m = 0; m < M && sep_exact; ++m) {
       std::vector<float> g_out(I), u_out(I), act(I);
       for (int c = 0; c < I; ++c) {
-        g_out[size_t(c)] = hj.gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar(g_p.data() + size_t(c) * k_pr,
+        g_out[size_t(c)] = hj.gate_up.gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar(g_p.data() + size_t(c) * k_pr,
                                                                                   x_qcu.data() + size_t(m) * k_sb, K);
-        u_out[size_t(c)] = hj.up_gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar(
+        u_out[size_t(c)] = hj.up.gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar(
                                             u_p.data() + size_t(c) * k_pr, x_qcu.data() + size_t(m) * k_sb, K);
       }
       cuda::cold_situ_exact(g_out.data(), u_out.data(), I, 0.f, 0.f, act.data());
       std::vector<Q8CudaSB> act_q(static_cast<size_t>(i_sb));
       cuda::quantize_q8_cuda(act.data(), act_q.data(), I);
       for (int h = 0; h < H; ++h) {
-        const float want = hj.down_gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar(
+        const float want = hj.down.gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar(
                                               d_p.data() + size_t(h) * i_pr, act_q.data(), I);
         sep_exact = sep_exact && same_bits(box->out()[size_t(m) * box->ld_out + h], want);
       }
@@ -676,15 +676,15 @@ void test_hybrid_pool_q4k_moe(std::mt19937& rng) {
     box->down_N = 0;
     box->I = 0;
     hj = {};
-    hj.payload = reinterpret_cast<uintptr_t>(m1_p.data());
-    hj.gain = 0.75f;
+    hj.gate_up.payload = reinterpret_cast<uintptr_t>(m1_p.data());
+    hj.gate_up.gain = 0.75f;
     hj.rows = M;
     for (int r = 0; r < M; ++r) hj.x_rows[r] = hj.out_rows[r] = r;
     const uint32_t t_m1 = run_hybrid_visit(hpool, box, gen);
     bool m1_exact = (t_m1 == gen);
     for (int m = 0; m < M && m1_exact; ++m) {
       for (int c = 0; c < 37; ++c) {
-        const float want = hj.gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar(m1_p.data() + size_t(c) * k_pr,
+        const float want = hj.gate_up.gain * cuda::q4k_unrepacked_cuda_exact_dot_scalar(m1_p.data() + size_t(c) * k_pr,
                                                                                   x_qcu.data() + size_t(m) * k_sb, K);
         m1_exact = m1_exact && same_bits(box->out()[size_t(m) * box->ld_out + c], want);
       }

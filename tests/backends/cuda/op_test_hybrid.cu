@@ -458,6 +458,36 @@ void free_experts(const TestExperts& t) {
   }
 }
 
+// The visit of a round of R rows, staged in sc, over the experts gate_up whose pairs are eidx [R][top_k].
+HybridPublish visit_of(const int* eidx, int R, int top_k, const uint8_t* cpu_ok, const MoeScratch& sc, int K,
+                       const ExpertMat& gate_up, const MoeAct& act, HybridMailbox* box, HybridVisit* visit,
+                       int* ids_out) {
+  HybridPublish p;
+  p.slots = eidx, p.rows = R, p.top_k = top_k, p.cpu_ok = cpu_ok;
+  p.in = {nullptr, sc.q8_a, sc.q8_d, sc.q8_s}, p.K = K;
+  p.gate_up = gate_up, p.act = act;
+  p.box = box, p.visit = visit, p.ids_out = ids_out;
+  return p;
+}
+// Its finish of w's rows of K values from the rows sc holds by then.
+HybridFinish finish_of(const HybridMailbox* box, const HybridVisit* visit, const MoeScratch& sc, const ExpertMat& w,
+                       int K, int top_k, const MoeAct& act, float* out, int ld_out) {
+  HybridFinish p;
+  p.box = box, p.visit = visit;
+  p.in = {nullptr, sc.q8_a, sc.q8_d, sc.q8_s};
+  p.w = w, p.K = K, p.top_k = top_k, p.act = act;
+  p.out = out, p.ld_out = ld_out;
+  return p;
+}
+// Whole experts' gate|up where their visit came late: from the rows the mailbox was handed.
+HybridFinish late_gate_up(const HybridMailbox* box, const HybridVisit* visit, const ExpertMat& w, int K, int top_k,
+                          const MoeAct& act, float* out, int ld_out) {
+  HybridFinish p = finish_of(box, visit, MoeScratch{}, w, K, top_k, act, out, ld_out);
+  p.in = {nullptr, box->x(), box->dx(), box->ds()};
+  p.exact_situ = p.only_if_late = true;
+  return p;
+}
+
 // The rounds whose gate|up the CPU's reproduces, which the GPU's side of a test runs: NVFP4's q8 rounds
 // (FLYX_DT_GGML_NVFP4; the tensor cores' order the CPU cannot follow), the dp4a tile on 8-bit inputs for the GGML block
 // types (any rounds).
@@ -741,51 +771,14 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     const HybridBox& b = hb[size_t(i)];
     Launch L = paired;
     L.st = streams[size_t(i)];
-    HybridPublish a;
-    a.slots = eidx;
-    a.rows = R;
-    a.top_k = top_k;
-    a.experts = E;
-    a.cpu_ok = cpu_ok;
-    a.q8_a = sc.q8_a;
-    a.q8_d = sc.q8_d;
-    a.K = K;
-    a.N = N;
-    a.dtype = dtype;
-    a.payload = experts.payload;
-    a.scales = experts.scales;
-    a.expert_payload = payload_bytes / E;
-    a.expert_scales = scale_bytes / E;
-    a.gains = rs;
-    a.box = b.box;
+    const MoeAct situ{FLYX_MOE_SITU, beta, lb};
+    HybridPublish a = visit_of(eidx, R, top_k, cpu_ok, sc, K, w, situ, b.box, b.visit, b.ids);
     a.cache_busy = cached ? busy + i : nullptr;
-    a.box_K = layout.K_max;
-    a.box_N = layout.N_max;
-    a.visit = b.visit;
-    a.ids_out = b.ids;
     hybrid_publish(a, L.st);
     moe_gate_up(x, ldx, w, b.ids, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, fused, b.out, ld, &b.sc, L,
                 [&](MoeGateUp& p) { p.q8_ready = true; p.bank = R > 1 ? BankRange{0, E} : BankRange{}; });
     hybrid_wait(b.box, b.visit, wait_us, L.st);
-    const ExpertMat blocks = nvfp4_q8_view(w);  // NVFP4's planes as the q8 rounds' blocks; GGML ones as they are
-    HybridFinish f;
-    f.box = b.box;
-    f.visit = b.visit;
-    f.q8_a = sc.q8_a;
-    f.q8_d = sc.q8_d;
-    f.q8_s = sc.q8_s;
-    f.W = blocks.blk.data;
-    f.D = blocks.blk.scales;
-    f.RS = rs;
-    f.N = N;
-    f.I = I;
-    f.K = K;
-    f.top_k = top_k;
-    f.situ_beta = beta;
-    f.situ_linear_beta = lb;
-    f.out = b.out;
-    f.ld_out = ld;
-    hybrid_finish(f, dtype, fused, M, L.st);
+    hybrid_finish(finish_of(b.box, b.visit, sc, w, K, top_k, situ, b.out, ld), fused, M, L.st);
   }
   CK(cudaDeviceSynchronize());
   const char* names[] = {"in time", "refused", "late", "busy", "two mailboxes", "wrap", "wrap refused"};
@@ -891,8 +884,7 @@ void hybrid_awake_case() {
   box->ld_out = layout.ld_out;
   box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
   box->dtype = dtype, box->K = K, box->N = N, box->jobs = 1, box->active_rows = 1;
-  box->job[0].payload = uint64_t(uintptr_t(payload.data()));
-  box->job[0].scales = uint64_t(uintptr_t(scales.data()));
+  box->job[0].gate_up = {uint64_t(uintptr_t(payload.data())), uint64_t(uintptr_t(scales.data()))};
   box->job[0].rows = 1;
   pool.add(box);
   using clock = std::chrono::steady_clock;
@@ -952,8 +944,7 @@ void hybrid_long_round_case() {
   box->ld_out = layout.ld_out;
   box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
   box->dtype = dtype, box->K = K, box->N = N, box->jobs = 1, box->active_rows = 1;
-  box->job[0].payload = uint64_t(uintptr_t(payload.data()));
-  box->job[0].scales = uint64_t(uintptr_t(scales.data()));
+  box->job[0].gate_up = {uint64_t(uintptr_t(payload.data())), uint64_t(uintptr_t(scales.data()))};
   box->job[0].rows = 1;
   pool.add(box);
   using clock = std::chrono::steady_clock;
@@ -1085,38 +1076,9 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   CK(cudaMemset(sc.down_buf, 0xff, size_t(M) * H * sizeof(float)));
 
   moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
-  HybridPublish pub;
-  pub.slots = eidx;
-  pub.rows = R;
-  pub.top_k = top_k;
-  pub.experts = E;
-  pub.cpu_ok = cpu_ok;
-  pub.q8_a = sc.q8_a;
-  pub.q8_d = sc.q8_d;
-  if (moe_q8_mins(gate.w)) pub.q8_s = sc.q8_s;
-  pub.K = K;
-  pub.N = N;
-  pub.dtype = dtype;
-  pub.payload = gate.payload;
-  pub.scales = gate.scales;
-  pub.expert_payload = gate.payload_bytes / E;
-  pub.expert_scales = gate.scale_bytes / E;
-  pub.gains = rs_g;
-  pub.down_dtype = dtype;
-  pub.down_N = H;
-  pub.I = I;
-  pub.situ_beta = beta;
-  pub.situ_linear_beta = lb;
-  pub.down_payload = down.payload;
-  pub.down_scales = down.scales;
-  pub.down_expert_payload = down.payload_bytes / E;
-  pub.down_expert_scales = down.scale_bytes / E;
-  pub.down_gains = rs_d;
-  pub.box = box;
-  pub.box_K = box->K_max;
-  pub.box_N = box->N_max;
-  pub.visit = visit;
-  pub.ids_out = ids_out;
+  const MoeAct situ{FLYX_MOE_SITU, beta, lb};
+  HybridPublish pub = visit_of(eidx, R, top_k, cpu_ok, sc, K, gate.w, situ, box, visit, ids_out);
+  pub.down = down.w;
   // Use the same seeded routes and matrices for every candidate, including the plain GPU control.
   auto run = [&] {
     hybrid_publish(pub, TL.st);
@@ -1129,49 +1091,9 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
              [&](MoeDown& p) { p.grouped = grouped; p.bank = every; p.defer_reduce = true; });
     hybrid_wait(box, visit, late ? 10 : 500000, TL.st);
     const int pairs = std::min(M, kHybridMaxJobs * R);
-    {
-      const ExpertMat blocks = nvfp4_q8_view(gate.w);
-      HybridFinish fin;
-      fin.box = box;
-      fin.visit = visit;
-      fin.q8_a = box->x();
-      fin.q8_d = box->dx();
-      fin.q8_s = box->ds();
-      fin.W = blocks.blk.data;
-      fin.D = blocks.blk.scales;
-      fin.RS = rs_g;
-      fin.N = N;
-      fin.I = I;
-      fin.K = K;
-      fin.top_k = top_k;
-      fin.situ_beta = beta;
-      fin.situ_linear_beta = lb;
-      fin.exact_situ = true;
-      fin.only_if_late = true;
-      fin.out = act;
-      fin.ld_out = I;
-      hybrid_finish(fin, dtype, true, pairs, TL.st);
-    }
+    hybrid_finish(late_gate_up(box, visit, gate.w, K, top_k, situ, act, I), true, pairs, TL.st);
     hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st, moe_q8_mins(down.w));
-    {
-      const ExpertMat blocks = nvfp4_q8_view(down.w);
-      HybridFinish fin;
-      fin.box = box;
-      fin.visit = visit;
-      fin.q8_a = sc.q8_a;
-      fin.q8_d = sc.q8_d;
-      fin.q8_s = sc.q8_s;
-      fin.W = blocks.blk.data;
-      fin.D = blocks.blk.scales;
-      fin.RS = rs_d;
-      fin.N = H;
-      fin.I = H;
-      fin.K = I;
-      fin.top_k = top_k;
-      fin.out = sc.down_buf;
-      fin.ld_out = H;
-      hybrid_finish_down(fin, dtype, pairs, TL.st);
-    }
+    hybrid_finish_down(finish_of(box, visit, sc, down.w, I, top_k, situ, sc.down_buf, H), pairs, TL.st);
     moe_sum_slots(sc.down_buf, ew, R, top_k, H, got_out_d, false, TL.st);
   };
   const bool adaptive = !late && dtype == FLYX_DT_GGML_Q8_0;
@@ -1397,33 +1319,8 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
   int* ids_out = dev<int>(ids.size());
   CK(cudaMemset(got_d, 0xff, size_t(M) * ld * sizeof(float)));
 
-  HybridPublish pub;
-  pub.slots = eidx;
-  pub.rows = R;
-  pub.top_k = top_k;
-  pub.experts = E;
-  pub.cpu_ok = cpu_ok;
-  pub.q8_a = sc.q8_a;
-  pub.q8_d = sc.q8_d;
-  pub.K = K;
-  pub.N = N;
-  pub.dtype = gate_dtype;
-  pub.payload = gate.payload;
-  pub.scales = gate.scales;
-  pub.expert_payload = gate.payload_bytes / E;
-  pub.expert_scales = gate.scale_bytes / E;
-  pub.gains = rs_g;
-  pub.up_dtype = up_dtype;
-  pub.up_payload = up_e.payload;
-  pub.up_scales = up_e.scales;
-  pub.up_expert_payload = up_e.payload_bytes / E;
-  pub.up_expert_scales = up_e.scale_bytes / E;
-  pub.up_gains = rs_u;
-  pub.box = box;
-  pub.box_K = layout.K_max;
-  pub.box_N = layout.N_max;
-  pub.visit = visit;
-  pub.ids_out = ids_out;
+  HybridPublish pub = visit_of(eidx, R, top_k, cpu_ok, sc, K, gate.w, MoeAct{}, box, visit, ids_out);
+  pub.up = up_e.w;
   hybrid_publish(pub, TL.st);
 
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
@@ -1438,52 +1335,14 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
   }
   hybrid_wait(box, visit, late ? 10 : 500000, TL.st);
   if (can_fuse) {
-    const ExpertMat gb = nvfp4_q8_view(gate.w);
-    const ExpertMat ub = nvfp4_q8_view(up_e.w);
-    HybridFinish fin;
-    fin.box = box;
-    fin.visit = visit;
-    fin.q8_a = sc.q8_a;
-    fin.q8_d = sc.q8_d;
-    fin.q8_s = sc.q8_s;
-    fin.W = gb.blk.data;
-    fin.D = gb.blk.scales;
-    fin.RS = rs_g;
-    fin.W_up = ub.blk.data;
-    fin.D_up = ub.blk.scales;
-    fin.RS_up = rs_u;
-    fin.N = I;
-    fin.I = I;
-    fin.K = K;
-    fin.top_k = top_k;
-    fin.situ_beta = beta;
-    fin.situ_linear_beta = lb;
-    fin.out = got_d;
-    fin.ld_out = ld;
-    hybrid_finish(fin, gate_dtype, true, M, TL.st);
+    HybridFinish fin = finish_of(box, visit, sc, gate.w, K, top_k, MoeAct{}, got_d, ld);
+    fin.up = up_e.w;
+    hybrid_finish(fin, true, M, TL.st);
   } else {
-    auto run_half = [&](const TestExperts& t, int dt, float* rs, int col_off) {
-      const ExpertMat b = nvfp4_q8_view(t.w);
-      HybridFinish fin;
-      fin.box = box;
-      fin.visit = visit;
-      fin.q8_a = sc.q8_a;
-      fin.q8_d = sc.q8_d;
-      fin.q8_s = sc.q8_s;
-      fin.W = b.blk.data;
-      fin.D = b.blk.scales;
-      fin.RS = rs;
-      fin.N = I;
-      fin.I = I;
-      fin.K = K;
-      fin.top_k = top_k;
-      fin.col_off = col_off;
-      fin.out = got_d + col_off;
-      fin.ld_out = ld;
-      hybrid_finish(fin, dt, false, M, TL.st);
-    };
-    run_half(gate, gate_dtype, rs_g, 0);
-    run_half(up_e, up_dtype, rs_u, I);
+    hybrid_finish(finish_of(box, visit, sc, gate.w, K, top_k, MoeAct{}, got_d, ld), false, M, TL.st);
+    HybridFinish fin = finish_of(box, visit, sc, up_e.w, K, top_k, MoeAct{}, got_d + I, ld);
+    fin.col_off = I;
+    hybrid_finish(fin, false, M, TL.st);
   }
   CK(cudaDeviceSynchronize());
 
@@ -1630,44 +1489,8 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   CK(cudaMemset(sc.down_buf, 0xff, size_t(M) * H * sizeof(float)));
 
   moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
-  HybridPublish pub;
-  pub.slots = eidx;
-  pub.rows = R;
-  pub.top_k = top_k;
-  pub.experts = E;
-  pub.cpu_ok = cpu_ok;
-  pub.q8_a = sc.q8_a;
-  pub.q8_d = sc.q8_d;
-  if (moe_q8_mins(gate.w)) pub.q8_s = sc.q8_s;
-  pub.K = K;
-  pub.N = N;
-  pub.dtype = dtype;
-  pub.payload = gate.payload;
-  pub.scales = gate.scales;
-  pub.expert_payload = gate.payload_bytes / E;
-  pub.expert_scales = gate.scale_bytes / E;
-  pub.gains = rs_g;
-  pub.up_dtype = dtype;
-  pub.up_payload = up_e.payload;
-  pub.up_scales = up_e.scales;
-  pub.up_expert_payload = up_e.payload_bytes / E;
-  pub.up_expert_scales = up_e.scale_bytes / E;
-  pub.up_gains = rs_u;
-  pub.down_dtype = dtype;
-  pub.down_N = H;
-  pub.I = I;
-  pub.situ_beta = beta;
-  pub.situ_linear_beta = lb;
-  pub.down_payload = down.payload;
-  pub.down_scales = down.scales;
-  pub.down_expert_payload = down.payload_bytes / E;
-  pub.down_expert_scales = down.scale_bytes / E;
-  pub.down_gains = rs_d;
-  pub.box = box;
-  pub.box_K = box->K_max;
-  pub.box_N = box->N_max;
-  pub.visit = visit;
-  pub.ids_out = ids_out;
+  HybridPublish pub = visit_of(eidx, R, top_k, cpu_ok, sc, K, gate.w, MoeAct{}, box, visit, ids_out);
+  pub.up = up_e.w, pub.down = down.w;
   hybrid_publish(pub, TL.st);
 
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
@@ -1677,53 +1500,11 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
            [&](MoeDown& p) { p.grouped = grouped; p.bank = every; p.defer_reduce = true; });
   hybrid_wait(box, visit, late ? 10 : 500000, TL.st);
   const int pairs = std::min(M, kHybridMaxJobs * R);
-  {
-    const ExpertMat gb = nvfp4_q8_view(gate.w);
-    const ExpertMat ub = nvfp4_q8_view(up_e.w);
-    HybridFinish fin;
-    fin.box = box;
-    fin.visit = visit;
-    fin.q8_a = box->x();
-    fin.q8_d = box->dx();
-    fin.q8_s = box->ds();
-    fin.W = gb.blk.data;
-    fin.D = gb.blk.scales;
-    fin.RS = rs_g;
-    fin.W_up = ub.blk.data;
-    fin.D_up = ub.blk.scales;
-    fin.RS_up = rs_u;
-    fin.N = I;
-    fin.I = I;
-    fin.K = K;
-    fin.top_k = top_k;
-    fin.situ_beta = beta;
-    fin.situ_linear_beta = lb;
-    fin.exact_situ = true;
-    fin.only_if_late = true;
-    fin.out = act;
-    fin.ld_out = I;
-    hybrid_finish(fin, dtype, true, pairs, TL.st);
-  }
+  HybridFinish late_gu = late_gate_up(box, visit, gate.w, K, top_k, MoeAct{}, act, I);
+  late_gu.up = up_e.w;
+  hybrid_finish(late_gu, true, pairs, TL.st);
   hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st, moe_q8_mins(down.w));
-  {
-    const ExpertMat db = nvfp4_q8_view(down.w);
-    HybridFinish fin;
-    fin.box = box;
-    fin.visit = visit;
-    fin.q8_a = sc.q8_a;
-    fin.q8_d = sc.q8_d;
-    fin.q8_s = sc.q8_s;
-    fin.W = db.blk.data;
-    fin.D = db.blk.scales;
-    fin.RS = rs_d;
-    fin.N = H;
-    fin.I = H;
-    fin.K = I;
-    fin.top_k = top_k;
-    fin.out = sc.down_buf;
-    fin.ld_out = H;
-    hybrid_finish_down(fin, dtype, pairs, TL.st);
-  }
+  hybrid_finish_down(finish_of(box, visit, sc, down.w, I, top_k, MoeAct{}, sc.down_buf, H), pairs, TL.st);
   moe_sum_slots(sc.down_buf, ew, R, top_k, H, got_out_d, false, TL.st);
   CK(cudaDeviceSynchronize());
 
@@ -1913,114 +1694,27 @@ void hybrid_mode_switch_case(int dtype, int R) {
     CK(cudaMemset(act, 0xff, size_t(M) * I * sizeof(float)));
     CK(cudaMemset(sc.down_buf, 0xff, size_t(M) * H * sizeof(float)));
     moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
-    HybridPublish pub;
-    pub.slots = eidx;
-    pub.rows = R;
-    pub.top_k = top_k;
-    pub.experts = E;
-    pub.cpu_ok = use_down ? cpu_ok_down : cpu_ok;
-    pub.q8_a = sc.q8_a;
-    pub.q8_d = sc.q8_d;
-    if (use_down && moe_q8_mins(gate.w)) pub.q8_s = sc.q8_s;
-    pub.K = K;
-    pub.N = N;
-    pub.dtype = dtype;
-    pub.payload = gate.payload;
-    pub.scales = gate.scales;
-    pub.expert_payload = gate.payload_bytes / E;
-    pub.expert_scales = gate.scale_bytes / E;
-    pub.gains = rs_g;
-    if (use_down) {
-      pub.down_dtype = dtype;
-      pub.down_N = H;
-      pub.I = I;
-      pub.situ_beta = beta;
-      pub.situ_linear_beta = lb;
-      pub.down_payload = down.payload;
-      pub.down_scales = down.scales;
-      pub.down_expert_payload = dp_stride;
-      pub.down_expert_scales = ds_stride;
-      pub.down_gains = rs_d;
-    }
-    pub.box = box;
-    pub.box_K = box->K_max;
-    pub.box_N = box->N_max;
-    pub.visit = visit;
-    pub.ids_out = ids_out;
+    const MoeAct situ{FLYX_MOE_SITU, beta, lb};
+    HybridPublish pub = visit_of(eidx, R, top_k, use_down ? cpu_ok_down : cpu_ok, sc, K, gate.w, situ, box, visit,
+                                 ids_out);
+    if (use_down) pub.down = down.w;
     hybrid_publish(pub, TL.st);
 
     const int grouped = moe_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act,
                                     I, &sc, paired, [&](MoeGateUp& p) { p.q8_ready = true; p.bank = every; });
     if (!use_down) {
       hybrid_wait(box, visit, 500000, TL.st);
-      const ExpertMat blocks = nvfp4_q8_view(gate.w);
-      HybridFinish fin;
-      fin.box = box;
-      fin.visit = visit;
-      fin.q8_a = sc.q8_a;
-      fin.q8_d = sc.q8_d;
-      fin.q8_s = sc.q8_s;
-      fin.W = blocks.blk.data;
-      fin.D = blocks.blk.scales;
-      fin.RS = rs_g;
-      fin.N = N;
-      fin.I = I;
-      fin.K = K;
-      fin.top_k = top_k;
-      fin.situ_beta = beta;
-      fin.situ_linear_beta = lb;
+      HybridFinish fin = finish_of(box, visit, sc, gate.w, K, top_k, situ, act, I);
       fin.exact_situ = true;
-      fin.out = act;
-      fin.ld_out = I;
-      hybrid_finish(fin, dtype, true, pairs, TL.st);
+      hybrid_finish(fin, true, pairs, TL.st);
       moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired);
     } else {
       moe_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired,
                [&](MoeDown& p) { p.grouped = grouped; p.bank = every; p.defer_reduce = true; });
       hybrid_wait(box, visit, 500000, TL.st);
-      {
-        const ExpertMat blocks = nvfp4_q8_view(gate.w);
-        HybridFinish fin;
-        fin.box = box;
-        fin.visit = visit;
-        fin.q8_a = box->x();
-        fin.q8_d = box->dx();
-        fin.q8_s = box->ds();
-        fin.W = blocks.blk.data;
-        fin.D = blocks.blk.scales;
-        fin.RS = rs_g;
-        fin.N = N;
-        fin.I = I;
-        fin.K = K;
-        fin.top_k = top_k;
-        fin.situ_beta = beta;
-        fin.situ_linear_beta = lb;
-        fin.exact_situ = true;
-        fin.only_if_late = true;
-        fin.out = act;
-        fin.ld_out = I;
-        hybrid_finish(fin, dtype, true, pairs, TL.st);
-      }
+      hybrid_finish(late_gate_up(box, visit, gate.w, K, top_k, situ, act, I), true, pairs, TL.st);
       hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st, moe_q8_mins(down.w));
-      {
-        const ExpertMat blocks = nvfp4_q8_view(down.w);
-        HybridFinish fin;
-        fin.box = box;
-        fin.visit = visit;
-        fin.q8_a = sc.q8_a;
-        fin.q8_d = sc.q8_d;
-        fin.q8_s = sc.q8_s;
-        fin.W = blocks.blk.data;
-        fin.D = blocks.blk.scales;
-        fin.RS = rs_d;
-        fin.N = H;
-        fin.I = H;
-        fin.K = I;
-        fin.top_k = top_k;
-        fin.out = sc.down_buf;
-        fin.ld_out = H;
-        hybrid_finish_down(fin, dtype, pairs, TL.st);
-      }
+      hybrid_finish_down(finish_of(box, visit, sc, down.w, I, top_k, situ, sc.down_buf, H), pairs, TL.st);
       moe_sum_slots(sc.down_buf, ew, R, top_k, H, got_out_d, false, TL.st);
     }
     CK(cudaDeviceSynchronize());
@@ -2316,35 +2010,8 @@ void hybrid_gateless_case(int R, float limit) {
   CK(cudaMemset(visit, 0, sizeof(HybridVisit)));
   int* ids_out = dev<int>(ids.size());
 
-  HybridPublish pub;
-  pub.slots = eidx;
-  pub.rows = R;
-  pub.top_k = top_k;
-  pub.experts = E;
-  pub.cpu_ok = cpu_ok;
-  pub.q8_a = sc.q8_a;
-  pub.q8_d = sc.q8_d;
-  pub.K = K;
-  pub.N = pub.I = I;
-  pub.dtype = pub.down_dtype = dtype;
-  pub.down_N = H;
-  pub.gateless = true;
-  pub.act_limit = limit;
-  pub.payload = ups.payload;
-  pub.scales = ups.scales;
-  pub.expert_payload = ups.payload_bytes / E;
-  pub.expert_scales = ups.scale_bytes / E;
-  pub.gains = rs_u;
-  pub.down_payload = down.payload;
-  pub.down_scales = down.scales;
-  pub.down_expert_payload = down.payload_bytes / E;
-  pub.down_expert_scales = down.scale_bytes / E;
-  pub.down_gains = rs_d;
-  pub.box = box;
-  pub.box_K = box->K_max;
-  pub.box_N = box->N_max;
-  pub.visit = visit;
-  pub.ids_out = ids_out;
+  HybridPublish pub = visit_of(eidx, R, top_k, cpu_ok, sc, K, ups.w, relu2, box, visit, ids_out);
+  pub.down = down.w;
 
   const auto rejects = [&](auto&& change) {
     HybridPublish bad = pub;
@@ -2356,45 +2023,20 @@ void hybrid_gateless_case(int R, float limit) {
     }
     return false;
   };
-  check(rejects([](HybridPublish& p) { p.gateless = false; }) && rejects([](HybridPublish& p) { p.N = 2 * p.I; }) &&
-            rejects([](HybridPublish& p) { p.down_dtype = 0; }) &&
-            rejects([](HybridPublish& p) { p.up_dtype = p.dtype; }),
-        name + ": hybrid_publish takes N == I without a gate alone, and gateless experts whole alone");
+  check(rejects([](HybridPublish& p) { p.down = {}; }) && rejects([](HybridPublish& p) { p.up = p.gate_up; }),
+        name + ": hybrid_publish takes gateless experts whole alone, with one up matrix");
   check(rejects([&](HybridPublish& p) {
-          p.dtype = p.down_dtype = kColdBf16Rows;
-          p.xf = x;
+          for (ExpertMat* m : {&p.gate_up, &p.down}) m->blk = {}, m->w = reinterpret_cast<const bf16*>(ups.payload);
+          p.in.x = x;
         }),
         name + ": hybrid_publish refuses gateless experts on bf16 rows");
 
   const auto finish = [&](cudaStream_t st) {
     const int pairs = std::min(M, kHybridMaxJobs * R);
-    HybridFinish fin;
-    fin.box = box;
-    fin.visit = visit;
-    fin.top_k = top_k;
     // Late: the raw up rows where the round's were, which its activation has read by now.
-    fin.q8_a = box->x();
-    fin.q8_d = box->dx();
-    fin.W = ups.w.blk.data;
-    fin.D = ups.w.blk.scales;
-    fin.RS = rs_u;
-    fin.N = fin.I = I;
-    fin.K = K;
-    fin.only_if_late = true;
-    fin.out = act;
-    fin.ld_out = I;
-    hybrid_finish(fin, dtype, false, pairs, st);
+    hybrid_finish(late_gate_up(box, visit, ups.w, K, top_k, relu2, act, I), false, pairs, st);
     hybrid_stage_q8_late(visit, act, I, I, sc, pairs, st, false, true, limit);
-    fin.q8_a = sc.q8_a;
-    fin.q8_d = sc.q8_d;
-    fin.W = down.w.blk.data;
-    fin.D = down.w.blk.scales;
-    fin.RS = rs_d;
-    fin.N = fin.I = H;
-    fin.K = I;
-    fin.out = sc.down_buf;
-    fin.ld_out = H;
-    hybrid_finish_down(fin, dtype, pairs, st);
+    hybrid_finish_down(finish_of(box, visit, sc, down.w, I, top_k, relu2, sc.down_buf, H), pairs, st);
     moe_sum_slots(sc.down_buf, ew, R, top_k, H, out, false, st);
   };
   // Replay the same finish graph with different pair counts and CPU outcomes. The other shapes run eagerly.
@@ -2646,45 +2288,9 @@ void test_hybrid_gate_up() {
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
     Launch L = paired;
     L.st = st;
-    HybridPublish pub;
-    pub.slots = eidx;
-    pub.rows = R;
-    pub.top_k = top_k;
-    pub.experts = E;
-    pub.cpu_ok = cpu_ok;
-    pub.q8_a = sc.q8_a;
-    pub.q8_d = sc.q8_d;
-    pub.K = K;
-    pub.N = N;
-    pub.dtype = FLYX_DT_GGML_Q8_0;
-    pub.payload = experts.payload;
-    pub.scales = experts.scales;
-    pub.expert_payload = experts.payload_bytes / E;
-    pub.expert_scales = experts.scale_bytes / E;
-    pub.gains = rs;
-    pub.box = box;
-    pub.box_K = layout.K_max;
-    pub.box_N = layout.N_max;
-    pub.visit = visit;
-    pub.ids_out = pub_ids;
-
-    HybridFinish fin;
-    fin.box = box;
-    fin.visit = visit;
-    fin.q8_a = sc.q8_a;
-    fin.q8_d = sc.q8_d;
-    fin.q8_s = sc.q8_s;
-    fin.W = w.blk.data;
-    fin.D = w.blk.scales;
-    fin.RS = rs;
-    fin.N = N;
-    fin.I = I;
-    fin.K = K;
-    fin.top_k = top_k;
-    fin.situ_beta = 6.f;
-    fin.situ_linear_beta = 8.f;
-    fin.out = out_d;
-    fin.ld_out = I;
+    const MoeAct situ{FLYX_MOE_SITU, 6.f, 8.f};
+    const HybridPublish pub = visit_of(eidx, R, top_k, cpu_ok, sc, K, w, situ, box, visit, pub_ids);
+    const HybridFinish fin = finish_of(box, visit, sc, w, K, top_k, situ, out_d, I);
 
     // Unaligned width throws before capture, while K=288 captures cleanly.
     bool bad_threw = false;
@@ -2704,7 +2310,7 @@ void test_hybrid_gate_up() {
     moe_gate_up(x, K, w, pub_ids, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, out_d, I, &sc, L,
                 [&](MoeGateUp& p) { p.q8_ready = true; p.bank = {0, E}; });
     hybrid_wait(box, visit, kWakeStallMs * 1000, st);
-    hybrid_finish(fin, FLYX_DT_GGML_Q8_0, true, M, st);
+    hybrid_finish(fin, true, M, st);
     CK(cudaStreamEndCapture(st, &graph));
     CK(cudaGraphInstantiate(&exec_graph, graph, 0));
 

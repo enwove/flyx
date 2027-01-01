@@ -127,7 +127,7 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
     return fit;
   }
   const int dn_dt = cold_cpu_mat_dtype(lo.down.format, rounds);
-  // A round's bf16 rows run together, and in the kernels whose sums the pool leaves (takes_hybrid, hybrid_land_down).
+  // A round's bf16 rows run together, and in the kernels whose sums the pool leaves (takes_hybrid, land_down).
   const bool bf16 = gu_dt == kColdBf16Rows;
   if (bf16 && (dn_dt != kColdBf16Rows || moe.down_b || moe.latent > 0)) {
     fit.why = "its bf16 gate|up runs beside a down of another format, down biases or latent experts";
@@ -343,7 +343,7 @@ bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds) {
   if (!moe_act_base(moe.act) || moe.down_b) return false;
   const std::vector<ExpertMatFormat> mats = expert_formats(moe);
   if (!std::all_of(mats.begin(), mats.end(), exact)) return false;
-  // Whole-expert late fallback (hybrid_land_down) dispatches one template kernel for gate and up.
+  // Whole-expert late fallback (MoeRun::land_down) dispatches one template kernel for gate and up.
   return !moe.separate_gate_up || (mats.size() == 3 && mats[0].same_kernel(mats[2]));
 }
 

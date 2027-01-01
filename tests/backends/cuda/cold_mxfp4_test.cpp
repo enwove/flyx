@@ -373,11 +373,11 @@ void whole_experts(std::mt19937& rng) {
           int place = 0;
           for (int j = 0; j < kJobs; ++j) {
             cuda::HybridJob& job = box->job[j];
-            job.payload = reinterpret_cast<uintptr_t>(experts[size_t(j)].up.payload.data());
-            job.scales = reinterpret_cast<uintptr_t>(experts[size_t(j)].up.scales.data());
-            job.down_payload = reinterpret_cast<uintptr_t>(experts[size_t(j)].down.payload.data());
-            job.down_scales = reinterpret_cast<uintptr_t>(experts[size_t(j)].down.scales.data());
-            job.gain = up_gain, job.down_gain = down_gain;
+            job.gate_up.payload = reinterpret_cast<uintptr_t>(experts[size_t(j)].up.payload.data());
+            job.gate_up.scales = reinterpret_cast<uintptr_t>(experts[size_t(j)].up.scales.data());
+            job.down.payload = reinterpret_cast<uintptr_t>(experts[size_t(j)].down.payload.data());
+            job.down.scales = reinterpret_cast<uintptr_t>(experts[size_t(j)].down.scales.data());
+            job.gate_up.gain = up_gain, job.down.gain = down_gain;
             job.rows = int(takes[j].size());
             for (int r = 0; r < job.rows; ++r) job.x_rows[r] = takes[j][size_t(r)], job.out_rows[r] = place++;
           }

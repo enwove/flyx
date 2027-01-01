@@ -597,10 +597,9 @@ bool HybridPool::take_chunk(int worker_index) {
 void HybridPool::run_chunk(Visit& v, int chunk, int worker_index) {
   const int j = chunk / v.per_job, local = chunk % v.per_job;
   const bool is_up = v.up_dtype != 0 && local >= v.half_per_job;
-  const int half = v.up_dtype ? v.N / 2 : v.N;
+  const int half = v.half();
   const HybridJob& hj = v.job[j];
-  Product p{is_up ? v.up_dtype : v.dtype, v.K, half, is_up ? hj.up_payload : hj.payload,
-            is_up ? hj.up_scales : hj.scales, is_up ? hj.up_gain : hj.gain,
+  Product p{is_up ? v.up_dtype : v.dtype, v.K, half, is_up ? hj.up : hj.gate_up,
             is_up ? v.q4k_up_panel[j] : v.q4k_gu_panel[j], &v.in, hj.x_rows};
   p.out = (v.down_dtype ? v.gu_scratch.data() : v.box->out()) + (is_up ? half : 0);
   p.ld_out = v.down_dtype ? size_t(v.N) : size_t(v.box->ld_out);
@@ -620,8 +619,7 @@ void HybridPool::run_chunk(Visit& v, int chunk, int worker_index) {
 void HybridPool::run_down_chunk(Visit& v, int chunk, int worker_index) {
   const int j = chunk / v.down_per_job, c0 = (chunk % v.down_per_job) * v.down_columns;
   const HybridJob& hj = v.job[j];
-  Product p{v.down_dtype, v.I, v.down_N, hj.down_payload, hj.down_scales, hj.down_gain, v.q4k_down_panel[j], &v.act,
-            hj.out_rows};
+  Product p{v.down_dtype, v.I, v.down_N, hj.down, v.q4k_down_panel[j], &v.act, hj.out_rows};
   p.out = v.box->out();
   p.ld_out = v.box->ld_out;
   if (!project(p, hj, c0, std::min(v.down_N, c0 + v.down_columns), worker_index))
@@ -630,8 +628,9 @@ void HybridPool::run_down_chunk(Visit& v, int chunk, int worker_index) {
 
 // Columns [c0, c1) of a job's rows through one matrix, by the kernel of its format; false where that refuses.
 bool HybridPool::project(const Product& p, const HybridJob& hj, int c0, int c1, int worker_index) noexcept try {
-  const uint8_t* const payload = reinterpret_cast<const uint8_t*>(uintptr_t(p.payload));
-  const uint8_t* const scales = reinterpret_cast<const uint8_t*>(uintptr_t(p.scales));
+  const uint8_t* const payload = reinterpret_cast<const uint8_t*>(uintptr_t(p.at.payload));
+  const uint8_t* const scales = reinterpret_cast<const uint8_t*>(uintptr_t(p.at.scales));
+  const float gain = p.at.gain;
   const size_t p_row = cold_row_payload_bytes(p.dtype, p.K), s_row = cold_row_scale_bytes(p.dtype, p.K);
   // Each row's inputs, `stride` values of `from` a row.
   const auto rows_of = [&]<class T>(const std::vector<T>& from, size_t stride) {
@@ -642,21 +641,21 @@ bool HybridPool::project(const Product& p, const HybridJob& hj, int c0, int c1, 
   if (p.dtype == FLYX_DT_GGML_Q4_K) {
     const auto x = rows_of(p.x->q8_cuda, size_t(p.K / 256));
     if (!p.panel)
-      return q4k_raw_project_cuda_exact(payload, p_row, p.N, p.K, x.data(), hj.out_rows, hj.rows, p.gain, p.out,
+      return q4k_raw_project_cuda_exact(payload, p_row, p.N, p.K, x.data(), hj.out_rows, hj.rows, gain, p.out,
                                         p.ld_out, c0, c1, active_q4k_isa());
-    q4k_panel_project_cuda_exact(*p.panel, x.data(), hj.out_rows, hj.rows, p.gain, p.out, p.ld_out, c0, c1,
+    q4k_panel_project_cuda_exact(*p.panel, x.data(), hj.out_rows, hj.rows, gain, p.out, p.ld_out, c0, c1,
                                  active_q4k_isa());
     return true;
   }
   if (p.dtype == kColdBf16Rows) {
     const auto x = rows_of(p.x->f32, cold_bf16_packed_values(p.K));
-    cold_bf16_project(payload, p_row, c0, c1, p.K, x.data(), hj.out_rows, hj.rows, p.gain, p.out, p.ld_out, isa_);
+    cold_bf16_project(payload, p_row, c0, c1, p.K, x.data(), hj.out_rows, hj.rows, gain, p.out, p.ld_out, isa_);
     return true;
   }
   const auto x = rows_of(p.x->q8, size_t(p.K / 32));
   if (p.dtype == FLYX_DT_GGML_Q8_0 || p.dtype == FLYX_DT_GGML_NVFP4 || p.dtype == FLYX_DT_GGML_MXFP4)
     return cold_split_q8_project(p.dtype, payload, p_row, scales, s_row, c0, c1, p.K, x.data(), hj.out_rows, hj.rows,
-                                 p.gain, p.out, p.ld_out, isa_);
+                                 gain, p.out, p.ld_out, isa_);
   std::vector<uint8_t>& row_tmp = worker_scratch_[size_t(worker_index)];
   const size_t need = cold_split_scratch_bytes(p.K);
   if (row_tmp.size() < need) {
@@ -664,7 +663,7 @@ bool HybridPool::project(const Product& p, const HybridJob& hj, int c0, int c1, 
     row_tmp.resize(need);
   }
   return cold_split_project(p.dtype, payload, p_row, scales, s_row, c0, c1, p.K, x.data(), hj.out_rows, hj.rows,
-                            p.gain, p.out, p.ld_out, row_tmp.data(), isa_);
+                            gain, p.out, p.ld_out, row_tmp.data(), isa_);
 } catch (...) {
   return false;
 }
@@ -713,27 +712,11 @@ bool HybridPool::lead() {
 
 namespace {
 
-// Whole blocks of a type the CPU computes.
-bool whole_blocks(int dtype, int cols) {
-  const int align = cold_split_block_align(dtype);
-  return align > 0 && cols > 0 && cols % align == 0;
-}
-
 // Whether the kernels here compute a visit of this shape, and the mailbox holds what it reads and writes.
 bool visit_ok(const HybridMailbox& m) {
-  if (m.work_kind != 0 || m.rows == 0 || m.rows > kHybridMaxRows || m.active_rows < 1 ||
-      uint32_t(m.active_rows) > m.rows)
-    return false;
-  if (!whole_blocks(m.dtype, m.K) || m.K > kColdSplitMaxK || uint32_t(m.K) > m.K_max || m.N <= 0 || m.jobs <= 0 ||
-      m.jobs > kHybridMaxJobs)
-    return false;
-  if (m.up_dtype && (!whole_blocks(m.up_dtype, m.K) || !cold_hybrid_same_inputs(m.dtype, m.up_dtype) || m.N % 2 != 0))
-    return false;
-  if (m.gateless && !cold_hybrid_gateless(m.dtype, m.up_dtype, m.down_dtype, m.act_limit)) return false;
-  if (!m.down_dtype) return uint32_t(m.N) <= m.N_max && uint32_t(m.N) <= m.ld_out;
-  return cold_hybrid_whole_pair(m.dtype, m.down_dtype) && m.I > 0 && m.I <= kColdSplitMaxK &&
-         (m.gateless ? m.I : 2 * m.I) == m.N && whole_blocks(m.down_dtype, m.I) && m.down_N > 0 &&
-         uint32_t(m.down_N) <= m.N_max && uint32_t(m.down_N) <= m.ld_out;
+  return m.work_kind == 0 && m.rows > 0 && m.rows <= kHybridMaxRows && m.active_rows > 0 &&
+         uint32_t(m.active_rows) <= m.rows && m.jobs > 0 && m.jobs <= kHybridMaxJobs &&
+         hybrid_work_fits(m, m.K_max, std::min(m.N_max, m.ld_out));
 }
 
 }  // namespace
@@ -742,16 +725,14 @@ bool visit_ok(const HybridMailbox& m) {
 bool HybridPool::take_jobs(const HybridMailbox& m, Visit& v) {
   struct Matrix {
     int dtype, rows, cols;  // dtype 0: the visit has none
-    uint64_t HybridJob::*payload;
-    uint64_t HybridJob::*scales;
+    HybridPlanes HybridJob::*planes;
     const Q4KPanelMatrix** panels;
     size_t payload_bytes = size_t(rows) * cold_row_payload_bytes(dtype, cols);
     size_t scale_bytes = size_t(rows) * cold_row_scale_bytes(dtype, cols);
   };
-  const Matrix matrices[] = {
-      {v.dtype, v.half(), v.K, &HybridJob::payload, &HybridJob::scales, v.q4k_gu_panel},
-      {v.up_dtype, v.half(), v.K, &HybridJob::up_payload, &HybridJob::up_scales, v.q4k_up_panel},
-      {v.down_dtype, v.down_N, v.I, &HybridJob::down_payload, &HybridJob::down_scales, v.q4k_down_panel}};
+  const Matrix matrices[] = {{v.dtype, v.half(), v.K, &HybridJob::gate_up, v.q4k_gu_panel},
+                             {v.up_dtype, v.half(), v.K, &HybridJob::up, v.q4k_up_panel},
+                             {v.down_dtype, v.down_N, v.I, &HybridJob::down, v.q4k_down_panel}};
   auto at = [](uint64_t address) { return reinterpret_cast<const void*>(uintptr_t(address)); };
   std::lock_guard lock(planes_mu_);
   for (int j = 0; j < v.jobs; ++j) {
@@ -763,9 +744,10 @@ bool HybridPool::take_jobs(const HybridMailbox& m, Visit& v) {
     for (const Matrix& w : matrices) {
       w.panels[j] = nullptr;
       if (!w.dtype) continue;
-      if (!readable_locked(at(job.*w.payload), w.payload_bytes) || !readable_locked(at(job.*w.scales), w.scale_bytes))
+      const HybridPlanes& p = job.*w.planes;
+      if (!readable_locked(at(p.payload), w.payload_bytes) || !readable_locked(at(p.scales), w.scale_bytes))
         return false;
-      if (w.dtype == FLYX_DT_GGML_Q4_K) w.panels[j] = find_q4k_panel_locked(job.*w.payload, w.rows, w.cols);
+      if (w.dtype == FLYX_DT_GGML_Q4_K) w.panels[j] = find_q4k_panel_locked(p.payload, w.rows, w.cols);
     }
   }
   return true;
@@ -827,10 +809,8 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   if (!visit_ok(m)) return false;
   const uint64_t id = visit_id_.load(std::memory_order_relaxed) + 1;
   Visit& v = visits_[id & 1];
-  v.dtype = m.dtype, v.up_dtype = m.up_dtype, v.K = m.K, v.N = m.N, v.jobs = m.jobs;
-  v.down_dtype = m.down_dtype, v.down_N = m.down_N, v.I = m.I;
-  v.situ_beta = m.situ_beta, v.situ_linear_beta = m.situ_linear_beta;
-  v.gateless = m.gateless != 0, v.act_limit = m.act_limit;
+  static_cast<HybridWork&>(v) = m;
+  v.jobs = m.jobs;
   if (!take_jobs(m, v) || !take_inputs(m, v)) return false;
   split_visit(v);
   v.box = b.box;

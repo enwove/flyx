@@ -169,18 +169,23 @@ bool moe_down_half_compiled(int dtype, int c, int rows) {
 #endif
 }
 
-void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st) {
-  if (dtype == kColdBf16Rows) return hybrid_finish_bf16(a, fuse_act, pairs, st);
+void hybrid_finish(HybridFinish a, bool fuse_act, int pairs, cudaStream_t st) {
+  // (an up of another format than its gate's: its raw rows are a call of their own)
+  if (fuse_act && (!moe_act_base(a.act) || (a.up.n_experts && hybrid_dtype(a.up) != hybrid_dtype(a.w))))
+    throw std::logic_error("hybrid_finish: experts whose activation goes in another launch than their sums");
+  if (a.w.bf16_rows()) return hybrid_finish_bf16(a, fuse_act, pairs, st);
+  a.w = nvfp4_q8_view(a.w), a.up = nvfp4_q8_view(a.up);
   blocks_init();
-  const MoeBlockOps* ops = moe_block_ops(dtype);
+  const MoeBlockOps* ops = moe_block_ops(a.w.blk.dtype);
   if (!ops || !ops->hybrid_finish) throw std::logic_error("hybrid_finish: a block type the CPU does not compute");
   if (pairs > 0) ops->hybrid_finish(a, fuse_act, pairs, st);
 }
 
-void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st) {
-  if (dtype == kColdBf16Rows) return hybrid_finish_bf16(a, false, pairs, st);
+void hybrid_finish_down(HybridFinish a, int pairs, cudaStream_t st) {
+  if (a.w.bf16_rows()) return hybrid_finish_bf16(a, false, pairs, st);
+  a.w = nvfp4_q8_view(a.w);
   blocks_init();
-  const MoeBlockOps* ops = moe_block_ops(dtype);
+  const MoeBlockOps* ops = moe_block_ops(a.w.blk.dtype);
   if (!ops || !ops->hybrid_finish_down)
     throw std::logic_error("hybrid_finish_down: a block type the CPU does not compute for down");
   if (pairs > 0) ops->hybrid_finish_down(a, pairs, st);
