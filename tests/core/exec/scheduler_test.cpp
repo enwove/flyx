@@ -2094,9 +2094,17 @@ void check_round_costs_beside_launches(const char* model, EngineOptions eo) {
   if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
   eo.backend = "test-host-kv";
   eo.lookup = false;
-  struct Case { double launch; int rounds; int samples; bool mixed = false; };
-  for (const auto [launch, rounds, samples, mixed] :
-       {Case{1.0, 2, 2}, Case{3.0, 2, 1}, Case{3.0, 3, 2}, Case{3.0, 5, 4}, Case{3.0, 2, 1, true}}) {
+  struct Case {
+    double launch;
+    int rounds;
+    int samples;
+    bool mixed = false;
+    double pause = 0.25;
+    bool capture = false;
+  };
+  for (const auto [launch, rounds, samples, mixed, pause, capture] :
+       {Case{1.0, 2, 2}, Case{3.0, 2, 1}, Case{3.0, 3, 2}, Case{3.0, 5, 4}, Case{3.0, 2, 1, true},
+        Case{3.75, 4, 2, false, 1.5}, Case{3.0, 3, 1, false, 0.25, true}}) {
     const auto mock = on_timed_device(cpu);
     timed_device.launch_ms = launch;
     flyx_test_delegate(&mock);
@@ -2118,7 +2126,8 @@ void check_round_costs_beside_launches(const char* model, EngineOptions eo) {
     std::vector<GenerateRequest::RoundDetail> reads;
     rq.on_round_detail = [&](const auto& r) {
       reads.push_back(r);
-      TimedDevice::passes(0.25);  // a host turn for the planner to hide
+      if (capture && reads.size() == 1) timed_device.capture_every = rounds;  // capture the last launch
+      TimedDevice::passes(reads.size() == 2 ? pause : 0.25);  // a long turn lets the device go idle
     };
     GenerateResult result;
     if (generate(session, rq, {}, &result, &err)) return check(false, err);
@@ -2127,15 +2136,20 @@ void check_round_costs_beside_launches(const char* model, EngineOptions eo) {
     if (mixed)
       check(!reads.empty() && reads.front().round != reads.back().round, "the last launch runs a different plan");
     if (launch == 3.0 && rounds == 2) {
-      check(reads.size() == 3 && reads[1].interval_ms == 6.25 && reads[2].interval_ms == 2.0,
+      check(reads.size() == 3 && std::abs(reads[1].interval_ms - (6.25 + TimedDevice::kLookMs)) < 1e-6 &&
+                std::abs(reads[2].interval_ms - (2.0 - TimedDevice::kLookMs)) < 1e-6,
             "the trace still reports when each read returned");
       check(reads.size() == 3 && reads[1].took_ms == 0 && reads[2].took_ms == TimedDevice::kRoundMs,
             "only the queued round has two known endpoints");
     }
+    if (capture)
+      check(timed_device.captured == 1 && reads.size() == 4 && reads[2].took_ms == TimedDevice::kRoundMs &&
+                reads[3].took_ms == 0,
+            "a capture delays the host but does not erase the previous publication");
     int timed = 0;
     for (const auto& r : reads) {
       if (r.took_ms > 0) ++timed;
-      check(r.took_ms == 0 || r.took_ms == TimedDevice::kRoundMs,
+      check(r.took_ms == 0 || std::abs(r.took_ms - TimedDevice::kRoundMs) < 1e-6,
             "a launch must not shift cost between rounds: " + std::to_string(r.took_ms));
     }
     check(timed == samples, "each queued round has its own cost even across late reads and changes of plan");

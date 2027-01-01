@@ -246,11 +246,14 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
     }
     went.epoch = e_->generation_epoch();
     flyx_seq* const seq = s_->seq();
+    // A host turn can outlast the preceding round. Its publication would then
+    // include an idle gap in this round's price, even if both reads are late.
+    if (in_flight_ && alone_ && !batched_ && e_->generations() == 1) went.idle = device_ready();
     call = launch_round_of(*e_, &seq, 1, [&] { return api_->launch(plan, seq, &params); });
   }
   if (call.rc != 0) return refused("launch", call.rc);
-  // A capture can also hold the host past the end of the round ahead.
-  if (call.job.captured && in_flight_ > 0) can_time_round_ = false;
+  // A capture hides the preceding round's end from the host, not from the backend clock.
+  if (call.job.captured && in_flight_ > 0) launched_[0].held = true;
   if (!call.job.captured && alone_ && !batched_ && e_->generations() == 1) {
     // With the device this generation's alone, the round begins now or as the round ahead ends by its price.
     if (went.idle)
@@ -263,7 +266,7 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
     if (turn_from_ms_ > 0) planner.note_host_turn(launching - turn_from_ms_);
     // The read of the round ahead waits for this launch only where that round has ended by the time it returns, and
     // only from its end on.
-    if (in_flight_ > 0) launched_[0].held = device_ready();
+    if (in_flight_ > 0) launched_[0].held = went.idle || device_ready();
     if (in_flight_ > 0 && went.began_ms > 0) {
       const double held_ms = launched_[0].held ? std::max(0.0, os::now_ms() - went.began_ms) : 0.0;
       planner.note_read_late(e_->plan_allocator().decode_ring(), round.drafter >= 0,
@@ -453,7 +456,7 @@ bool Generation::read_round(ReadRound* out) {
     }
     if (in_flight_ > 1 && !launched_[1].job.captured) {
       LaunchedRound& next = launched_[1];
-      next.previous_ns = out->r.completed_ns;
+      if (!next.idle) next.previous_ns = out->r.completed_ns;
       if (!was.held)
         next.began_ms = read_at;
       else if (was.began_ms > 0 && ms > 0)
