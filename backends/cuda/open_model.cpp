@@ -310,7 +310,7 @@ void settle_places(Opening& o) {
                           : interfaces::host_ple_placement(t ? t->nbytes : 0, t && t->read_at, o.ask.ple_host_room,
                                                            o.ask.ple_hot_bytes);
   }
-  if (o.opt.vision == FLYX_VISION_DEV_AUTO) o.opt.vision = resolve_vision_device(d, o.opt, room.free, nullptr);
+  if (o.opt.vision == FLYX_VISION_DEV_AUTO) o.opt.vision = auto_vision_device(d, o.opt, room.free);
 }
 
 // The kernels' options by what the GPU and the loaded code have, and by its tuning table.

@@ -4,11 +4,91 @@
 
 #include <algorithm>
 #include <cstring>
-#include <initializer_list>
+#include <utility>
+
+#include "ops/dtype/ref.h"
 
 namespace flyx::cuda {
 
 namespace {
+
+// A file's tensor as the encoder takes it; its name, which a tensor need not have, is read for the error alone.
+void expect_of(const flyx_tensor_view& t, bool ok, const char* what) {
+  if (!ok) throw std::runtime_error(std::string(t.name ? t.name : "a vision weight") + ": " + what);
+}
+
+// How weights ws, one below the other, are held as one linear; no plane is made yet.  The file's GGML blocks and NVFP4
+// planes stay as they are.  Other values become Q8_0 blocks or NVFP4 planes where vision_quant says so, else BF16.
+VisionLin vision_lin_form(const flyx_weight* weights, const std::vector<int>& ws, const BackendOptions& opt,
+                          bool exact) {
+  const flyx_weight& first = weights[ws[0]];
+  const auto in_blocks = [&](int w) {
+    const flyx_tensor_view& t = *weights[w].t;
+    return opt.packed_blocks && t.ndim == 2 && blocks_supported(t.dtype, int(t.shape[1]));
+  };
+  const auto in_nvfp4 = [&](int w) {
+    return weights[w].t->dtype == FLYX_DT_NVFP4 || weights[w].t->dtype == FLYX_DT_GGML_NVFP4;
+  };
+  const bool blocks = std::all_of(ws.begin(), ws.end(), in_blocks), nvfp4 = !blocks && in_nvfp4(ws[0]);
+
+  VisionLin l;
+  l.on_host = opt.vision == FLYX_VISION_DEV_HOST;
+  l.on_disk = opt.vision == FLYX_VISION_DEV_DISK;
+  l.K = l.K_pad = int(first.t->shape[1]);
+  for (int w : ws) {
+    const flyx_tensor_view& t = *weights[w].t;
+    expect_of(t, t.ndim == 2 && t.shape[1] == first.t->shape[1], "vision linear shape mismatch");
+    expect_of(t, blocks || in_nvfp4(w) == nvfp4, "mixed weight formats in vision stack");
+    expect_of(t, (!blocks && !nvfp4) || weights[w].activations == first.activations,
+              "mixed activation rounding in vision stack");
+    l.N += int(t.shape[0]);
+  }
+  const auto quantize = [&](VisionLin::Form form, int group) {
+    l.form = form;
+    l.quantized = true;
+    l.K_pad = (l.K + group - 1) / group * group;
+  };
+  if (blocks) {
+    l.form = VisionLin::Form::blocks;
+    for (size_t i = 0, end = 0; i < ws.size(); i = end) {
+      end = stack_run_end(i, ws.size(), [](size_t) { return true; }, [&](size_t j) { return weights[ws[j]].t->dtype; });
+      int rows = 0;
+      for (size_t j = i; j < end; ++j) rows += int(weights[ws[j]].t->shape[0]);
+      l.w.blk.push_back(block_mat(nullptr, nullptr, weights[ws[i]].t->dtype, rows, first.activations));
+    }
+  } else if (nvfp4) {
+    expect_of(*first.t, l.K % 32 == 0, "NVFP4 K must be a multiple of 32");
+    l.form = VisionLin::Form::nvfp4;
+    l.a4 = first.activations == FLYX_ACT_NVFP4_BF16;
+  } else if (!exact && opt.vision_quant == FLYX_VISION_QUANT_Q8) {
+    quantize(VisionLin::Form::blocks, 32);
+    l.w.blk.push_back(block_mat(nullptr, nullptr, FLYX_DT_GGML_Q8_0, l.N, FLYX_ACT_Q8));
+  } else if (!exact && opt.vision_quant == FLYX_VISION_QUANT_NVFP4) {
+    quantize(VisionLin::Form::nvfp4, 64);
+  } else {
+    l.form = VisionLin::Form::bf16;
+  }
+  return l;
+}
+
+// Row r of a matrix v of K columns as float32, times g (its weight's scale_of).
+void float_row(const flyx_tensor_view* v, double g, size_t r, size_t K, float* out) {
+  if (v->dtype == FLYX_DT_BF16 && g == 1) {
+    const auto* in = static_cast<const uint16_t*>(v->data) + r * K;
+    for (size_t k = 0; k < K; ++k) {
+      const uint32_t u = uint32_t(in[k]) << 16;
+      std::memcpy(out + k, &u, 4);
+    }
+  } else if (v->dtype == FLYX_DT_F32 && g == 1) {
+    std::memcpy(out, static_cast<const float*>(v->data) + r * K, K * sizeof(float));
+  } else {
+    for (size_t k = 0; k < K; ++k) out[k] = static_cast<float>(ops::load(v, r * K + k) * g);
+  }
+}
+
+// A run's planes while the loader fills them, in host memory it made.
+uint8_t* payloads(const BlockMat& run) { return const_cast<uint8_t*>(run.data); }
+uint16_t* scales(const BlockMat& run) { return const_cast<uint16_t*>(run.scales); }
 
 VNorm bind_vnorm(WeightLoader& L, const flyx_vnorm& n) {
   expect(!(n.kind == FLYX_NORM_RMS && n.w < 0 && n.b >= 0), "vnorm: RMSNorm with bias requires weight");
@@ -17,6 +97,108 @@ VNorm bind_vnorm(WeightLoader& L, const flyx_vnorm& n) {
 }
 
 }  // namespace
+
+VisionVec WeightLoader::vision_put(const std::vector<float>& values) {
+  if (values.empty()) return {};
+  const size_t bytes = values.size() * sizeof(float);
+  if (m_->opt.vision == FLYX_VISION_DEV_DISK) {
+    const uint64_t off = m_->vision_disk.append(values.data(), bytes);
+    m_->vision_disk_bytes += bytes;
+    return VisionVec{nullptr, values.size(), false, true, off};
+  }
+  if (m_->opt.vision == FLYX_VISION_DEV_HOST) {
+    float* p = m_->host_pinned<float>(values.size());
+    std::memcpy(p, values.data(), bytes);
+    m_->vision_host_bytes += bytes;
+    return VisionVec{p, values.size(), true, false, 0};
+  }
+  float* p = put(values);
+  m_->vision_dev_bytes += bytes;
+  return VisionVec{p, values.size(), false, false, 0};
+}
+
+VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, bool exact) {
+  if (ws.empty()) return {};
+  VisionLin l = vision_lin_form(weights_, ws, m_->opt, exact);
+  if (!l.offloaded() && !l.quantized) {  // the file's own values, straight to the device
+    if (l.form == VisionLin::Form::bf16) l.w.w = stack(ws);
+    else l.w = lin_stack(ws);
+    m_->vision_dev_bytes += l.bytes();
+    return l;
+  }
+  // Filled in host memory: where the planes stay, or on their way to the disk or the device.
+  std::vector<uint8_t> passing(l.on_host ? 0 : l.stored_bytes());
+  uint8_t* next = passing.data();
+  l.each_plane([&](auto*& plane, size_t bytes) {
+    VisionLin::point(plane, l.on_host ? m_->host_pinned<uint8_t>(bytes)
+                                      : std::exchange(next, next + vision_align(bytes)));
+  });
+  fill_vision_lin(ws, l);
+  if (l.on_host) {
+    m_->vision_host_bytes += l.bytes();
+  } else if (l.on_disk) {
+    l.disk_off = m_->vision_disk.append(passing.data(), passing.size());
+    l.each_plane([](auto*& plane, size_t) { plane = nullptr; });
+    m_->vision_disk_bytes += passing.size();
+  } else {
+    l.each_plane([&](auto*& plane, size_t bytes) {
+      auto* on_device = m_->alloc<uint8_t>(bytes);
+      upload_staged(on_device, plane, bytes);
+      VisionLin::point(plane, on_device);
+    });
+    m_->vision_dev_bytes += l.bytes();
+  }
+  return l;
+}
+
+void WeightLoader::fill_vision_lin(const std::vector<int>& ws, const VisionLin& l) {
+  if (l.form == VisionLin::Form::blocks) blocks_init();
+  const size_t K = size_t(l.K);
+  size_t run = 0, row = 0;  // where the next weight's rows go: the run of blocks, the row in it (or in the linear)
+  for (int w : ws) {
+    const size_t rows = size_t(t(w)->shape[0]);
+    if (l.quantized) {
+      quantize_vision_rows(w, l, row);
+    } else if (l.form == VisionLin::Form::bf16) {
+      put_bf16(l.w.w + row * K, w, {}, /*host=*/true);
+    } else if (l.form == VisionLin::Form::nvfp4) {
+      upload_nvfp4_planes(w, {}, l.w.q + row * K / 2, l.w.s + row * K / 16, l.w.rs + row, /*to_host=*/true);
+    } else {
+      const BlockMat& to = l.w.blk[run];
+      const BlockLayout lo = blocks_layout(to.dtype);
+      const size_t blocks = row * (K / size_t(lo.values));
+      pack_rows(w, {}, payloads(to) + blocks * size_t(lo.stride), scales(to) + blocks * size_t(lo.scales),
+                /*host=*/true);
+      if (row + rows == size_t(to.rows)) {
+        ++run;
+        row = 0;
+        continue;
+      }
+    }
+    row += rows;
+  }
+}
+
+void WeightLoader::quantize_vision_rows(int w, const VisionLin& l, size_t first) {
+  const auto* v = t(w);
+  expect_of(*v, numbers(v), "unsupported vision weight dtype");
+  const double g = scale_of(w);
+  const size_t K = size_t(l.K), wide = size_t(l.K_pad);
+  parallel_rows(size_t(v->shape[0]), [&](size_t a, size_t e) {
+    std::vector<float> row(K);
+    for (size_t r = a; r < e; ++r) {
+      const size_t to = first + r;
+      float_row(v, g, r, K, row.data());
+      if (l.form == VisionLin::Form::nvfp4) {
+        ops::quantize_row_nvfp4(row.data(), l.K, l.K_pad, l.w.q + to * (wide / 2), l.w.s + to * (wide / 16),
+                                l.w.rs + to);
+      } else {
+        const BlockMat& q8 = l.w.blk[0];
+        ops::quantize_row_q8_0(row.data(), l.K, l.K_pad, payloads(q8) + to * wide, scales(q8) + to * (wide / 32));
+      }
+    }
+  });
+}
 
 VisionStemBlock vision_stem(WeightLoader& L, const flyx_vision_stem_block& b) {
   VisionStemBlock s;
@@ -83,13 +265,11 @@ VitAttnBlock vit_attn(WeightLoader& L, const flyx_vit_attn_block& b) {
   a.q_norm = bind_vnorm(L, b.q_norm);
   a.k_norm = bind_vnorm(L, b.k_norm);
   const int pw = a.nh * a.hd;
-  int rows = 0;
   if (b.qkv >= 0) {
     a.w_qkv = L.vision_lin(b.qkv);
-    rows = a.w_qkv.N;
     if (b.qkv_b >= 0) a.qkv_b = L.vision_vec(b.qkv_b);
   } else {
-    a.w_qkv = L.vision_lin_stack({b.q, b.k, b.v}, &rows);
+    a.w_qkv = L.vision_lin_stack({b.q, b.k, b.v});
     if (b.q_b >= 0 || b.k_b >= 0 || b.v_b >= 0) {
       std::vector<float> qb(size_t(3 * pw), 0.f);
       auto copy_b = [&](int w, int off) {
@@ -104,7 +284,7 @@ VitAttnBlock vit_attn(WeightLoader& L, const flyx_vit_attn_block& b) {
       a.qkv_b = L.vision_put(qb);
     }
   }
-  expect(rows == 3 * pw, "vit_attn: qkv projection rows do not match 3 * nh * hd");
+  expect(a.w_qkv.N == 3 * pw, "vit_attn: qkv projection rows do not match 3 * nh * hd");
   a.w_o = L.vision_lin(b.o);
   if (b.o_b >= 0) a.o_b = L.vision_vec(b.o_b);
   if (b.layer_scale >= 0) a.layer_scale = L.vision_vec(b.layer_scale);
@@ -159,99 +339,60 @@ VisionMergeBlock vision_merge(WeightLoader& L, const flyx_vision_merge_block& b)
   return mg;
 }
 
-int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt, uint64_t free_vram,
-                          uint64_t* resident_bytes, std::vector<char>* vision_weights) {
-  enum class Linear { none, native_packed, convert, convert_exact };
-  std::vector<char> is_vis(size_t(desc.n_weights), 0);
-  std::vector<Linear> linear(size_t(desc.n_weights), Linear::none);
-  uint64_t padded_bias = 0;
-  auto mv = [&](int w) {
-    if (w >= 0 && w < desc.n_weights) is_vis[size_t(w)] = 1;
+int auto_vision_device(const flyx_model_desc& desc, const BackendOptions& opt, uint64_t free_vram) {
+  // The encoder's weights, each counted once: a linear's as it is held, the others as float32.
+  std::vector<char> counted(size_t(desc.n_weights), 0);
+  uint64_t vision = 0;
+  const auto count = [&](int w) {
+    return w >= 0 && w < desc.n_weights && desc.weights[w].t && !std::exchange(counted[size_t(w)], 1);
   };
-  // exact: held as vision_quant=exact holds it whatever the option (flyx_vision_merge_block::exact_weights)
-  auto ml = [&](std::initializer_list<int> ws, bool exact = false) {
-    // vision_lin_stack keeps file blocks only when every member of the stack is packable.
-    const bool packed = opt.packed_blocks && std::all_of(ws.begin(), ws.end(), [&](int w) {
-      const auto* t = w >= 0 && w < desc.n_weights ? desc.weights[w].t : nullptr;
-      return t && t->ndim == 2 && blocks_supported(t->dtype, int(t->shape[1]));
-    });
-    for (int w : ws) {
-      if (w < 0 || w >= desc.n_weights) continue;
-      mv(w);
-      linear[size_t(w)] = packed ? Linear::native_packed : exact ? Linear::convert_exact : Linear::convert;
-    }
+  const auto vec = [&](int w) {
+    if (count(w)) vision += WeightLoader::numel(desc.weights[w].t) * sizeof(float);
   };
-  auto mn = [&](const flyx_vnorm& n) { mv(n.w), mv(n.b); };
+  const auto vnorm = [&](const flyx_vnorm& n) { vec(n.w), vec(n.b); };
+  const auto lin = [&](const std::vector<int>& ws, bool exact = false) {
+    if (std::count_if(ws.begin(), ws.end(), count) == std::ptrdiff_t(ws.size()))
+      vision += vision_lin_form(desc.weights, ws, opt, exact).bytes();
+  };
   for (int i = 0; i < desc.n_blocks; ++i) {
     const flyx_block& b = desc.blocks[i];
     if (b.kind == FLYX_BLOCK_VISION_STEM) {
-      mv(b.vision_stem.patch_w), mv(b.vision_stem.patch_w2), mv(b.vision_stem.patch_b), mv(b.vision_stem.pos_w),
-          mv(b.vision_stem.cls_token);
-      if (b.vision_stem.cls_token >= 0) mv(b.vision_stem.cls_position);
-      mn(b.vision_stem.pre_norm);
+      const auto& s = b.vision_stem;
+      vec(s.patch_w), vec(s.patch_w2), vec(s.patch_b), vec(s.pos_w), vec(s.cls_token);
+      if (s.cls_token >= 0) vec(s.cls_position);
+      vnorm(s.pre_norm);
     } else if (b.kind == FLYX_BLOCK_VIT_ATTN) {
-      // Separate Q/K/V biases are uploaded as one vector, with missing lanes zero-filled.
-      if (b.vit_attn.qkv < 0) {
-        ml({b.vit_attn.q, b.vit_attn.k, b.vit_attn.v});
-        const int biases = int(b.vit_attn.q_b >= 0) + int(b.vit_attn.k_b >= 0) + int(b.vit_attn.v_b >= 0);
-        if (biases) padded_bias += uint64_t(3 - biases) * b.vit_attn.n_heads * b.vit_attn.head_dim * sizeof(float);
+      const auto& a = b.vit_attn;
+      if (a.qkv < 0) {  // the three biases one vector, zeros where one is missing
+        lin({a.q, a.k, a.v});
+        const int biases = count(a.q_b) + count(a.k_b) + count(a.v_b);
+        if (biases) vision += 3 * uint64_t(a.n_heads) * uint64_t(a.head_dim) * sizeof(float);
       } else {
-        ml({b.vit_attn.qkv});
+        lin({a.qkv});
+        vec(a.qkv_b);
       }
-      mn(b.vit_attn.norm), mn(b.vit_attn.q_norm), mn(b.vit_attn.k_norm);
-      ml({b.vit_attn.o});
-      mv(b.vit_attn.qkv_b), mv(b.vit_attn.q_b), mv(b.vit_attn.k_b), mv(b.vit_attn.v_b), mv(b.vit_attn.o_b),
-          mv(b.vit_attn.layer_scale);
+      vnorm(a.norm), vnorm(a.q_norm), vnorm(a.k_norm);
+      lin({a.o});
+      vec(a.o_b), vec(a.layer_scale);
     } else if (b.kind == FLYX_BLOCK_VIT_MLP) {
-      mn(b.vit_mlp.norm);
-      ml({b.vit_mlp.fc1}), ml({b.vit_mlp.gate}), ml({b.vit_mlp.fc2});
-      mv(b.vit_mlp.fc1_b), mv(b.vit_mlp.gate_b), mv(b.vit_mlp.fc2_b), mv(b.vit_mlp.layer_scale);
+      const auto& f = b.vit_mlp;
+      vnorm(f.norm);
+      lin({f.fc1}), lin({f.gate}), lin({f.fc2});
+      vec(f.fc1_b), vec(f.gate_b), vec(f.fc2_b), vec(f.layer_scale);
     } else if (b.kind == FLYX_BLOCK_VISION_MERGE) {
-      mn(b.vision_merge.norm);
-      const bool exact = b.vision_merge.exact_weights != 0;
-      ml({b.vision_merge.fc1}, exact), ml({b.vision_merge.fc2}, exact);
-      mv(b.vision_merge.fc1_b), mv(b.vision_merge.fc2_b);
-      if (b.vision_merge.fc2_out > 0)
-        ml({b.vision_merge.fc3}, exact), mv(b.vision_merge.fc3_b), mn(b.vision_merge.out_norm);
+      const auto& g = b.vision_merge;
+      const bool exact = g.exact_weights != 0;
+      vnorm(g.norm);
+      lin({g.fc1}, exact), lin({g.fc2}, exact);
+      vec(g.fc1_b), vec(g.fc2_b);
+      if (g.fc2_out > 0) lin({g.fc3}, exact), vec(g.fc3_b), vnorm(g.out_norm);
     }
   }
-  uint64_t llm = 0, vis = padded_bias;
-  for (int i = 0; i < desc.n_weights; ++i) {
-    const flyx_tensor_view* t = desc.weights[i].t;
-    if (!t) continue;
-    if (!is_vis[size_t(i)]) {
-      llm += t->nbytes;
-      continue;
-    }
-    uint64_t nb = WeightLoader::numel(t) * sizeof(float);  // stem, biases and norms are uploaded as float
-    if (linear[size_t(i)] != Linear::none && t->ndim == 2) {
-      const size_t rows = size_t(t->shape[0]), cols = size_t(t->shape[1]);
-      if (linear[size_t(i)] == Linear::native_packed) {
-        const auto lo = blocks_layout(t->dtype);
-        nb = rows * (cols / lo.values) * (lo.stride + lo.scales * sizeof(uint16_t));
-      } else if (t->dtype == FLYX_DT_NVFP4 || t->dtype == FLYX_DT_GGML_NVFP4) {
-        nb = rows * (cols / 2 + cols / 16 + sizeof(float));
-      } else if (linear[size_t(i)] == Linear::convert_exact) {
-        nb = rows * cols * sizeof(uint16_t);
-      } else if (opt.vision_quant == FLYX_VISION_QUANT_Q8) {
-        nb = VisionQuantLayout::q8(rows, cols).bytes();
-      } else if (opt.vision_quant == FLYX_VISION_QUANT_NVFP4) {
-        nb = VisionQuantLayout::nvfp4(rows, cols).bytes();
-      } else {
-        nb = rows * cols * sizeof(uint16_t);
-      }
-    }
-    vis += nb;
-  }
-  if (vision_weights) *vision_weights = std::move(is_vis);
-  int placement = opt.vision;
-  if (placement == FLYX_VISION_DEV_AUTO) {
-    const bool roomy = free_vram >= llm && free_vram - llm >= vis &&
-                       free_vram - llm - vis >= uint64_t(8) * 1000000000;
-    placement = vis && roomy ? FLYX_VISION_DEV_GPU : FLYX_VISION_DEV_DISK;
-  }
-  if (resident_bytes) *resident_bytes = placement == FLYX_VISION_DEV_GPU ? vis : 0;
-  return placement;
+  uint64_t others = 0;
+  for (int i = 0; i < desc.n_weights; ++i)
+    if (desc.weights[i].t && !counted[size_t(i)]) others += desc.weights[i].t->nbytes;
+  const uint64_t to_spare = uint64_t(8) * 1000000000;
+  return vision && free_vram >= others + vision + to_spare ? FLYX_VISION_DEV_GPU : FLYX_VISION_DEV_DISK;
 }
 
 }  // namespace flyx::cuda

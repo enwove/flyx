@@ -2792,9 +2792,9 @@ bool paged_pass_gathers(const flyx_bmodel* m, const MoeBlock& f, int rows, bool 
 // layers paged_pass_gathers admits for the sizing; 0 where it admits none.
 constexpr size_t kPassGatherHalfBytes = size_t(32) << 20;
 size_t paged_pass_gather_bytes(const flyx_bmodel* m, int rows);
-// Resolve placement from the representation the loader uploads. Optionally report resident bytes and vision weights.
-int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt, uint64_t free_vram,
-                          uint64_t* resident_bytes, std::vector<char>* vision_weights = nullptr);
+// Where vision=auto keeps the vision encoder's weights: on the GPU where they fit beside the model's others with 8 GB
+// to spare, else on the disk.
+int auto_vision_device(const flyx_model_desc& desc, const BackendOptions& opt, uint64_t free_vram);
 // The host bytes a position of the target's hosted QSA layers takes under these options (ABI 129:
 // flyx_backend_api::qsa_host_bytes_per_position): pure host, no device.
 int qsa_host_bytes_per_position(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t* out_bytes);

@@ -29,20 +29,18 @@ namespace flyx::cuda {
 
 namespace {
 
-size_t align256(size_t b) { return (b + 255) / 256 * 256; }
-
-// How wide the rows between a block's kernels are.  A linear reads whole groups of inputs (VisionLin::eff_k), so rows
+// How wide the rows between a block's kernels are.  A linear reads whole groups of inputs (VisionLin::K_pad), so rows
 // that one reads are as wide as the wider of their values and its inputs, the rest zeros (VisionPass::pad).
 struct AttnWidths {
   explicit AttnWidths(const VitAttnBlock& a)
-      : heads(a.nh * a.hd), in(std::max(a.hidden, a.w_qkv.eff_k())), out(std::max(heads, a.w_o.eff_k())) {}
+      : heads(a.nh * a.hd), in(std::max(a.hidden, a.w_qkv.K_pad)), out(std::max(heads, a.w_o.K_pad)) {}
   int heads;    // q's, k's or v's values
   int in, out;  // the norm's rows (qkv reads them); the attention's (o reads them)
 };
 struct MlpWidths {
   explicit MlpWidths(const VitMlpBlock& f)
-      : in(std::max({f.hidden, f.w_fc1.eff_k(), f.gated ? f.w_gate.eff_k() : 0})),
-        inner(std::max(f.inter, f.w_fc2.eff_k())) {}
+      : in(std::max({f.hidden, f.w_fc1.K_pad, f.gated ? f.w_gate.K_pad : 0})),
+        inner(std::max(f.inter, f.w_fc2.K_pad)) {}
   int in, inner;  // the norm's rows (fc1 and the gate read them); the activations' (fc2 reads them)
 };
 struct MergeWidths {
@@ -53,9 +51,9 @@ struct MergeWidths {
     const bool side_by_side =
         g.merge_mode == FLYX_VMERGE_SPATIAL_CONCAT || g.merge_mode == FLYX_VMERGE_SPATIAL_INTERLEAVE;
     merged = side_by_side ? g.in_hidden * group : g.in_hidden;
-    in = std::max(merged, fc1 ? g.w_fc1.eff_k() : fc2 ? g.w_fc2.eff_k() : 0);
-    mid = fc1 && fc2 ? std::max(g.merge_hidden, g.w_fc2.eff_k()) : g.merge_hidden;
-    mid2 = g.fc2_out > 0 ? std::max(g.fc2_out, g.w_fc3.eff_k()) : 0;
+    in = std::max(merged, fc1 ? g.w_fc1.K_pad : fc2 ? g.w_fc2.K_pad : 0);
+    mid = fc1 && fc2 ? std::max(g.merge_hidden, g.w_fc2.K_pad) : g.merge_hidden;
+    mid2 = g.fc2_out > 0 ? std::max(g.fc2_out, g.w_fc3.K_pad) : 0;
   }
   int group = 1;           // the rows merged into one
   int merged, in;          // a merged row's values; its row, which the first linear reads
@@ -131,11 +129,11 @@ struct VisionArena {
   size_t scratch(int N) const { return scratch_bytes(N, max_k, need_q8, need_a4, false, need_a4); }
   // The arena, for N rows in n_segs attention segments: whole 256 bytes.
   size_t base_bytes(int N, int n_segs) const {
-    return align256(x_floats * sizeof(float)) + align256(h_floats * sizeof(float)) +
-           align256(b1_floats * sizeof(float)) + align256(b2_floats * sizeof(float)) +
-           align256(meta_ints(N, n_segs) * sizeof(int32_t)) + align256(scratch(N)) + host_vec_bytes;
+    return vision_align(x_floats * sizeof(float)) + vision_align(h_floats * sizeof(float)) +
+           vision_align(b1_floats * sizeof(float)) + vision_align(b2_floats * sizeof(float)) +
+           vision_align(meta_ints(N, n_segs) * sizeof(int32_t)) + vision_align(scratch(N)) + host_vec_bytes;
   }
-  size_t slot_stride() const { return align256(max_stage_bytes); }
+  size_t slot_stride() const { return vision_align(max_stage_bytes); }
   // The most rows (patches and class rows) one encode runs on its kernels: GEMMs that launch their blocks of 64 rows
   // down a grid at most 65,535 high (k_gemm_f32's patch embedding, k_gemm_mma and k_gemm_mma_fp4), and the bf16
   // tensor-core GEMM counting its staged inputs' values in an int (rows_to_bf16: rows x K / 2; within rows x K here).
@@ -150,18 +148,18 @@ struct VisionArena {
   void note(const VisionVec& v) {
     if (!v.present() || !v.offloaded()) return;
     host_vecs.push_back(&v);
-    host_vec_bytes += align256(v.bytes());
-    if (v.on_disk) disk_vec_bytes += align256(v.bytes());
+    host_vec_bytes += vision_align(v.bytes());
+    if (v.on_disk) disk_vec_bytes += vision_align(v.bytes());
   }
   void note(const VNorm& n) { add(n.w, n.b); }
   void note(const VisionLin& l) {
     if (!l.present()) return;
     need_q8 = need_q8 || l.q8_inputs();
     need_a4 = need_a4 || l.a4;
-    max_k = std::max(max_k, l.eff_k());
+    max_k = std::max(max_k, l.K_pad);
     if (!l.offloaded()) return;
     host_lins.push_back(&l);
-    max_stage_bytes = std::max(max_stage_bytes, l.staging_bytes());
+    max_stage_bytes = std::max(max_stage_bytes, l.stored_bytes());
     any_disk_lins = any_disk_lins || l.on_disk;
   }
   template <class... W>
@@ -360,9 +358,9 @@ class StagedLins {
     ring_ = m_->vision_disk_stage ? static_cast<unsigned char*>(m_->vision_disk_stage) : plain_.data();
     for (const VisionLin* l : *lins_) {
       first_chunk_.push_back(chunks_.size());
-      if (l->on_disk)
-        for (size_t at = 0; at < l->disk_bytes; at += chunk_)
-          chunks_.push_back({l->disk_off + at, at, std::min(chunk_, l->disk_bytes - at)});
+      const size_t bytes = l->on_disk ? l->stored_bytes() : 0;
+      for (size_t at = 0; at < bytes; at += chunk_)
+        chunks_.push_back({l->disk_off + at, at, std::min(chunk_, bytes - at)});
     }
     first_chunk_.push_back(chunks_.size());
     for (CudaEvent& e : sent_) e.create();
@@ -425,32 +423,14 @@ class StagedLins {
     CK(cudaEventRecord(copied_[s], copies_));
   }
 
-  // A linear's weights at dst, laid out as VisionLin::staging_bytes counts them (a linear's bytes on the disk are laid
-  // out so too); one in host memory is copied there part by part.
-  Lin place(const VisionLin& l, unsigned char* dst) {
-    const auto part = [&](size_t bytes, const void* src) -> void* {
-      if (!l.on_disk && bytes) CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, copies_));
-      return std::exchange(dst, dst + align256(bytes));
-    };
-    const size_t K = size_t(l.eff_k()), N = size_t(l.N);
-    Lin out{};
-    if (l.on_disk ? l.disk_kind == VisionLin::kDiskPacked : l.w.packed()) {
-      out.blk.reserve(l.w.blk.size());
-      for (const BlockMat& b : l.w.blk) {
-        const BlockLayout lo = blocks_layout(b.dtype);
-        const size_t blocks = size_t(b.rows) * (K / size_t(lo.values));
-        auto* data = static_cast<uint8_t*>(part(blocks * size_t(lo.stride), b.data));
-        auto* scales = static_cast<uint16_t*>(part(blocks * size_t(lo.scales) * sizeof(uint16_t), b.scales));
-        out.blk.push_back(BlockMat{data, scales, b.dtype, b.rows, b.q8});
-      }
-    } else if (l.on_disk ? l.disk_kind == VisionLin::kDiskNvfp4 : l.w.q != nullptr) {
-      out.q = static_cast<uint8_t*>(part(N * K / 2, l.w.q));
-      out.s = static_cast<uint8_t*>(part(N * K / 16, l.w.s));
-      out.rs = static_cast<float*>(part(N * sizeof(float), l.w.rs));
-    } else {
-      out.w = static_cast<bf16*>(part(N * K * sizeof(bf16), l.w.w));
-    }
-    return out;
+  // A linear's planes one after another from dst on, as the disk holds them; those in host memory are copied there.
+  Lin place(VisionLin l, unsigned char* dst) {
+    l.each_plane([&](auto*& plane, size_t bytes) {
+      if (!l.on_disk) CK(cudaMemcpyAsync(dst, plane, bytes, cudaMemcpyHostToDevice, copies_));
+      VisionLin::point(plane, dst);
+      dst += vision_align(bytes);
+    });
+    return std::move(l.w);
   }
 
   flyx_bmodel* m_ = nullptr;
@@ -556,7 +536,7 @@ struct VisionPass {
     if (stages && n_slots == 0) two_or_one([&](int n) { slots = slot_memory.alloc(size_t(n) * slot); });
   }
 
-  void* take(size_t bytes) { return std::exchange(arena, arena + align256(bytes)); }
+  void* take(size_t bytes) { return std::exchange(arena, arena + vision_align(bytes)); }
 
   void carve() {
     const int N = rows.N;
@@ -586,7 +566,7 @@ struct VisionPass {
       const void* src = v->ptr;
       if (v->on_disk) {
         m->vision_disk.read_at(v->disk_off, read, v->bytes());
-        src = std::exchange(read, read + align256(v->bytes()));
+        src = std::exchange(read, read + vision_align(v->bytes()));
       }
       CK(cudaMemcpyAsync(dst, src, v->bytes(), cudaMemcpyHostToDevice, st));
       uploaded.emplace(v, dst);
@@ -638,8 +618,8 @@ struct VisionPass {
       throw std::runtime_error("encode_vision: a linear's bias is not as wide as its outputs");
     Launch on{st, &sc, vl.a4 ? &a4_inputs : &own_inputs, nullptr, nullptr};
     const float* b = on_device(bias);
-    if (!vl.offloaded()) return gemm(src, ld_src, vl.w, vl.N, vl.eff_k(), dst, ld_dst, n, accumulate, on, b);
-    gemm(src, ld_src, lins.next(vl), vl.N, vl.eff_k(), dst, ld_dst, n, accumulate, on, b);
+    if (!vl.offloaded()) return gemm(src, ld_src, vl.w, vl.N, vl.K_pad, dst, ld_dst, n, accumulate, on, b);
+    gemm(src, ld_src, lins.next(vl), vl.N, vl.K_pad, dst, ld_dst, n, accumulate, on, b);
     lins.launched();
   }
   // A block's last linear, onto the rows x: scaled by its LayerScale where it has one.

@@ -483,43 +483,68 @@ struct VNorm {
   bool present() const { return w.present() || b.present(); }
 };
 
-// Vision linear weight [N, K] (zero-padded to K_pad when quantized with K % align != 0),
-// resident on GPU, in pinned host RAM (on_host: 0 VRAM), or in an auto-deleted disk file (on_disk: 0 VRAM & 0 locked RAM).
+// The encoder's buffers and its weights' planes start at multiples of 256 bytes, on the device and on the disk.
+constexpr size_t vision_align(size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+// A linear's weight [N, K] of the vision encoder: on the GPU, in pinned host memory (on_host: 0 VRAM), or in a file
+// deleted with the model (on_disk: 0 VRAM, no locked memory).
 struct VisionLin {
-  enum DiskKind { kDiskNone = 0, kDiskBf16 = 1, kDiskNvfp4 = 2, kDiskPacked = 3 };
-  Lin w;  // device ptrs on GPU; pinned host ptrs when on_host; BlockMat metadata (null ptrs) when on_disk + kDiskPacked
-  int N = 0, K = 0, K_pad = 0;
-  bool on_host = false;
-  bool on_disk = false;
+  enum class Form { none, bf16, nvfp4, blocks };
+  Form form = Form::none;
+  // Its planes, in device or host memory; null on the disk, where blk still says which runs of rows there are.
+  Lin w;
+  int N = 0, K = 0;
+  int K_pad = 0;  // K in whole groups of the form's values: each row ends in zeros
+  bool on_host = false, on_disk = false;
+  bool quantized = false;  // at load, from the file's floating-point values (vision_quant)
   bool a4 = false;  // pre-quantized NVFP4 weight calibrated for W4A4 prefill activations (FLYX_ACT_NVFP4_BF16)
-  DiskKind disk_kind = kDiskNone;
   uint64_t disk_off = 0;
-  size_t disk_bytes = 0;
-  bool present() const {
-    return N > 0 && (w.w != nullptr || w.q != nullptr || w.packed() || (on_disk && disk_kind != kDiskNone));
-  }
+  bool present() const { return form != Form::none; }
   bool offloaded() const { return on_host || on_disk; }
   bool q8_inputs() const { return w.q8_inputs(); }
-  int eff_k() const { return K_pad > 0 ? K_pad : K; }
-  size_t staging_bytes() const {
-    if (!present()) return 0;
-    if (on_disk) return disk_bytes;
-    const size_t ke = size_t(eff_k());
-    auto align256 = [](size_t b) { return (b + 255) / 256 * 256; };
-    if (w.packed()) {
-      size_t total = 0;
-      for (const BlockMat& bm : w.blk) {
-        const BlockLayout lo = blocks_layout(bm.dtype);
-        const size_t per_row = ke / size_t(lo.values);
-        total += align256(size_t(bm.rows) * per_row * size_t(lo.stride));
-        total += align256(size_t(bm.rows) * per_row * size_t(lo.scales) * sizeof(uint16_t));
-      }
-      return total;
+
+  // Its planes in the order the disk and a slot on the device hold them: fn(the plane's pointer, its bytes).
+  template <class Fn>
+  void each_plane(Fn&& fn) {
+    planes(*this, fn);
+  }
+  template <class T>
+  static void point(T*& plane, void* at) {
+    plane = static_cast<T*>(at);
+  }
+  size_t bytes() const {
+    size_t sum = 0;
+    planes(*this, [&](const auto&, size_t bytes) { sum += bytes; });
+    return sum;
+  }
+  // The planes one after another, each from a multiple of 256 bytes on.
+  size_t stored_bytes() const {
+    size_t sum = 0;
+    planes(*this, [&](const auto&, size_t bytes) { sum += vision_align(bytes); });
+    return sum;
+  }
+
+ private:
+  template <class Self, class Fn>
+  static void planes(Self& l, Fn&& fn) {
+    const size_t rows = size_t(l.N), cols = size_t(l.K_pad);
+    switch (l.form) {
+      case Form::none: break;
+      case Form::bf16: fn(l.w.w, rows * cols * sizeof(bf16)); break;
+      case Form::nvfp4:
+        fn(l.w.q, rows * cols / 2);
+        fn(l.w.s, rows * cols / 16);
+        fn(l.w.rs, rows * sizeof(float));
+        break;
+      case Form::blocks:
+        for (auto& run : l.w.blk) {
+          const BlockLayout lo = blocks_layout(run.dtype);
+          const size_t blocks = size_t(run.rows) * (cols / size_t(lo.values));
+          fn(run.data, blocks * size_t(lo.stride));
+          if (lo.scales) fn(run.scales, blocks * size_t(lo.scales) * sizeof(uint16_t));
+        }
+        break;
     }
-    if (w.q) {
-      return align256(size_t(N) * ke / 2) + align256(size_t(N) * ke / 16) + align256(size_t(N) * sizeof(float));
-    }
-    return align256(size_t(N) * ke * sizeof(bf16));
   }
 };
 
