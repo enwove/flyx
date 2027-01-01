@@ -2,9 +2,9 @@
 // The decode placement search (core/plan/decode_placement.h) on synthetic manifests: a manifest's movable weights
 // indexed (a tied read a second visit, an unread weight worth nothing), the index cache (a new session's manifest hits
 // it; another movable set does not), the chosen sets against every subset of small manifests priced here from the
-// routing chances themselves, the answer's order, pageable weights, a drafter's own routed experts held for the rounds
-// that draft, an index's later rounds against a fresh one's, and the search timed at 40 layers x 256 experts.  Pure
-// CPU.
+// routing chances themselves, the answer's order, the pinned memory's room, a drafter's own routed experts held for
+// the rounds that draft, an index's later rounds against a fresh one's, and the search timed at 40 layers x 256
+// experts.  Pure CPU.
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -132,9 +132,11 @@ struct Round {
   const ResourceManifest* m;
   plan::HardwareSpeeds sp = speeds();
   std::vector<double> share, bonus, read;
-  std::vector<uint8_t> pageable;
+  std::vector<uint8_t> needs_pinned;
+  plan::PinnedCap pinned_room;
   int rows = 1;
   double draft_share = 1.0;
+  bool cpu_experts = false, staged_experts = false;
   uint64_t room = 0, granule = 1;
 
   explicit Round(const ResourceManifest& manifest, uint64_t room_bytes) : m(&manifest), room(room_bytes) {
@@ -142,7 +144,7 @@ struct Round {
     share.assign(n, 0.0);
     bonus.assign(n, 0.0);
     read.assign(n, 0.0);
-    pageable.assign(n, 0);
+    needs_pinned.assign(n, 0);
     for (const ResourceObject& o : m->objects) share[size_t(o.id)] = o.prior_heat;
     for (const ResourceStep& st : m->steps)
       for (const StepUse& u : st.uses)
@@ -154,10 +156,13 @@ struct Round {
     st.speeds = &sp;
     st.rows = rows;
     st.draft_share = draft_share;
+    st.cpu_experts = cpu_experts;
+    st.staged_experts = staged_experts;
     st.expert_share = share;
     st.expert_bonus = bonus;
     st.read_bytes = read;
-    st.host_pageable = pageable;
+    st.needs_pinned = needs_pinned;
+    st.pinned_room = pinned_room;
     st.room_bytes = room;
     st.granule_bytes = granule;
     return plan::place_decode_weights(index, st);
@@ -180,7 +185,7 @@ double density_of(const DecodePlacement& a, int id) {
 
 // The same weights at the same densities, but for the rounding of a layer's shares summed in another order.
 bool alike(const DecodePlacement& a, const DecodePlacement& b) {
-  if (a.ok != b.ok || a.resident.size() != b.resident.size()) return false;
+  if (a.resident.size() != b.resident.size()) return false;
   std::map<int, double> of;
   for (size_t i = 0; i < b.resident.size(); ++i) of[b.resident[i]] = b.density[i];
   for (size_t i = 0; i < a.resident.size(); ++i) {
@@ -247,7 +252,7 @@ void test_round() {
   Round r(x.m, 30 * kMiB);
   r.granule = 2 * kMiB;
   const DecodePlacement one = r.place(t);
-  check(one.ok && !one.resident.empty() && r.held_bytes(one) <= r.room, "residents fit the room");
+  check(!one.resident.empty() && r.held_bytes(one) <= r.room, "residents fit the room");
   const auto less = [](double a, double b) { return plan::sort_value(a) < plan::sort_value(b); };
   check(std::is_sorted(one.density.rbegin(), one.density.rend(), less) && one.density.back() > 0.0,
         "residents densest first (the least valuable trimmed first), each worth something");
@@ -265,7 +270,7 @@ void test_round() {
   // The room is mapped in whole granules.
   Round floor = r;
   floor.room = floor.granule - 1;
-  check(floor.place(t).ok && floor.place(t).resident.empty(), "less room than a granule holds nothing");
+  check(floor.place(t).resident.empty(), "less room than a granule holds nothing");
 
   // A bonus orders a layer's experts (the hottest per byte first) without pricing them.
   Round kept = r;
@@ -313,7 +318,7 @@ void test_whole_weights() {
       nearest = std::min(nearest, l - before);
       before = l;
     }
-    check(a.ok && int(a.resident.size()) < layers && nearest >= layers / 10,
+    check(int(a.resident.size()) < layers && nearest >= layers / 10,
           "the layers left out lie spread over the round");
   }
 
@@ -417,7 +422,7 @@ void test_against_every_subset() {
     const double none_ms = round_ms(r, held, kTopK, flops);
     for (int id : a.resident) held[size_t(id)] = 1;
     const double got = none_ms - round_ms(r, held, kTopK, flops);
-    fits = fits && a.ok && r.held_bytes(a) <= r.room;
+    fits = fits && r.held_bytes(a) <= r.room;
     double opt = 0.0, one_weight = 0.0;
     for (uint32_t set = 0; set < 1u << s.weights.size(); ++set) {
       uint64_t bytes = 0;
@@ -449,8 +454,8 @@ void test_against_every_subset() {
 }
 
 // What holding every expert saves a round, against the closed form: exact to 16 rows and at the powers of two past
-// them, between the neighbouring ones elsewhere.  A gather's copy where that is faster than the read in place, at the
-// rate host memory leaves it beside the staging of pageable experts.
+// them, between the neighbouring ones elsewhere.  A gather's copy where that is faster than the read in place, and a
+// staged expert's.
 void test_expert_savings() {
   std::mt19937 rng(5);
   constexpr int kTopK = 3;
@@ -496,14 +501,11 @@ void test_expert_savings() {
   r.sp.gather_overhead_ms = 1e-9;
   r.sp.gather_save_per_cold_ms = 1e3;
   check(near(saved(4), exact(4, r.sp.pcie_h2d_bytes_per_ms)), "a gather's cold experts cost their copy");
-  // One expert's host copy is pageable: of host memory's 70e6 its staging takes 20e6, and leaves the copy 50e6 of 60e6.
-  r.pageable[size_t(s.weights[1])] = 1;
-  r.sp.pcie_h2d_bytes_per_ms = 60e6;
-  r.sp.pcie_d2h_bytes_per_ms = 60e6;
+  // No pinned host copy of any: each is staged, at the slower of the two copies, and then read from device memory.
+  r.staged_experts = true;
   r.sp.stage_bytes_per_ms = 20e6;
-  r.sp.decode_copy_bytes_per_ms = 0.0;
-  r.sp.ddr_contention_curve = {{4, 20e6, 50e6}};
-  check(near(saved(4), exact(4, 50e6)), "a copy shares host memory with the staging of pageable experts");
+  check(near(saved(4), exact(4, 1.0 / (1.0 / 20e6 + 1.0 / r.sp.gpu_hbm_bytes_per_ms))),
+        "a staged expert costs its copy and its read from device memory");
 }
 
 // An MTP's own routed experts: layer 3's, read by the drafter's round alone.  They save what a layer's do in the rounds
@@ -531,7 +533,7 @@ void test_drafter_experts() {
   const DecodePlacement half = r.place(t);
   r.draft_share = 0.0;
   const DecodePlacement none = r.place(t);
-  bool ok = all.ok && half.ok && none.ok;
+  bool ok = true;
   for (int id : x.experts[3]) {
     ok = ok && holds(all, id) && holds(half, id) && !holds(none, id) &&
          std::abs(density_of(half, id) - 0.5 * density_of(all, id)) <= 1e-12 * density_of(all, id);
@@ -541,50 +543,93 @@ void test_drafter_experts() {
             "drafts; a layer's as before");
 }
 
-// ---- pageable weights ----
+// ---- pinned memory ----
 
-void test_pageable() {
+void test_pinned_room() {
   const Fixture x = fixture();
   PlacementIndex t = plan::index_placement(x.m, all_weights(x.m), moe_of);
-  // A weight worth next to nothing, but its host copy is pageable: nothing reads it there in place.
+  // A weight worth next to nothing, read in place from pinned memory as long as there is room for it.
   Round r(x.m, 30 * kMiB);
   r.read[size_t(x.embed)] = 4096.0;
   check(!holds(r.place(t), x.embed), "a barely read table is not held");
-  r.pageable[size_t(x.embed)] = 1;
+  r.needs_pinned[size_t(x.embed)] = 1;
+  const uint64_t embed_bytes = x.m.objects[size_t(x.embed)].bytes, head_bytes = x.m.objects[size_t(x.head)].bytes;
+  r.pinned_room = plan::PinnedCap::of(embed_bytes);
+  check(!holds(r.place(t), x.embed), "nor where pinned memory has just the room for it");
+  r.pinned_room = plan::PinnedCap::of(embed_bytes - 1);
   const DecodePlacement held = r.place(t);
-  check(held.ok && holds(held, x.embed) && r.held_bytes(held) <= r.room, "with a pageable host copy it is held");
+  check(holds(held, x.embed) && r.held_bytes(held) <= r.room, "where pinned memory has no room for it, it is held");
   r.room = 10 * kMiB;
-  check(!r.place(t).ok, "no answer where it does not fit");
+  const DecodePlacement small = r.place(t);
+  check(!holds(small, x.embed) && !small.resident.empty() && r.held_bytes(small) <= r.room,
+        "where it does not fit, the room goes to the others");
+  r.room = 30 * kMiB;
   r.read[size_t(x.embed)] = 0.0;
-  check(r.place(t).ok, "a pageable weight the round does not read may stay cold");
+  check(!holds(r.place(t), x.embed), "a weight the round does not read stays cold");
+  // Two that do not fit together: the one that saves more a byte.
+  Round two(x.m, 14 * kMiB);
+  two.needs_pinned[size_t(x.embed)] = two.needs_pinned[size_t(x.head)] = 1;
+  two.pinned_room = plan::PinnedCap::of(0);
+  two.read[size_t(x.embed)] = 4096.0;
+  check(holds(two.place(t), x.head) && !holds(two.place(t), x.embed), "the denser of the two is held");
+  two.room = 200 * kMiB;
+  two.sp.gpu_hbm_bytes_per_ms = two.sp.host_read_bytes_per_ms / 2.0;  // neither saves anything
+  two.pinned_room = plan::PinnedCap::of(std::max(embed_bytes, head_bytes));
+  const DecodePlacement one = two.place(t);
+  check(holds(one, x.head) != holds(one, x.embed), "no more are held than pinned memory has no room for");
 
   // Device memory slower than the read in place: holding dense weights saves nothing, and the pageable one comes last.
   Round slow(x.m, 200 * kMiB);
   slow.sp.gpu_hbm_bytes_per_ms = slow.sp.host_read_bytes_per_ms / 2.0;
-  slow.pageable[size_t(x.head)] = 1;
+  slow.needs_pinned[size_t(x.head)] = 1;
+  slow.pinned_room = plan::PinnedCap::of(0);
   const DecodePlacement last = slow.place(t);
-  check(last.ok && last.resident.back() == x.head && last.density.back() == 0.0 && !holds(last, x.dense[0]),
-        "held only for its pageable host copy: worth 0, last");
+  check(last.resident.back() == x.head && last.density.back() == 0.0 && !holds(last, x.dense[0]),
+        "held only for want of pinned memory: worth 0, last");
+}
 
-  // Experts: all of a layer's must be held once one of its cold ones is pageable and may be routed to.
-  Round e(x.m, 200 * kMiB);
-  e.pageable[size_t(x.experts[1][2])] = 1;
-  check(e.place(t).ok, "a pageable expert is no obstacle where everything fits");
-  e.room = 20 * kMiB;
-  check(!e.place(t).ok, "no answer where a pageable expert the round may route to stays cold");
-  e.pageable[size_t(x.experts[1][2])] = 0;
-  check(e.place(t).ok, "the same room with a pinned host copy: placed");
-
-  // A round without an answer still orders the experts by its shares: the next one prices them anew.
-  Round moved(x.m, 30 * kMiB);
-  for (int id : x.experts[2]) moved.share[size_t(id)] = 1.0 / (1.0 + moved.share[size_t(id)]);
-  moved.room = 0;
-  moved.pageable[size_t(x.head)] = 1;
-  check(!moved.place(t).ok, "a pageable head and no room: no answer");
-  moved.room = 200 * kMiB;
-  PlacementIndex fresh = plan::index_placement(x.m, all_weights(x.m), moe_of);
-  const DecodePlacement after = moved.place(t);
-  check(after.ok && alike(after, moved.place(fresh)), "the round after one without an answer: as a fresh index's");
+// Where the CPU computes the cold experts, holding one saves what it takes off the longer of the two processors: with a
+// CPU that reads host memory faster than the link, less than it saves where the GPU reads them in place.
+void test_cpu_experts() {
+  const Fixture x = fixture();
+  PlacementIndex t = plan::index_placement(x.m, all_weights(x.m), [](int) { return plan::LayerMoe{2, 1e6, 1024}; });
+  Round r(x.m, 1ull << 30);
+  r.rows = 4;
+  // Links slow enough that the reads outweigh waking the CPU and handing it the rows.
+  r.sp.host_read_bytes_per_ms = 4e6;
+  r.sp.pcie_h2d_bytes_per_ms = 5e6;
+  r.sp.cpu_cold_bytes_per_ms = 8e6;
+  r.sp.cpu_cold_flops_per_ms = 1e9;
+  const auto value = [&](const DecodePlacement& a, int layer) {
+    double ms = 0.0;
+    for (int id : x.experts[layer]) ms += density_of(a, id) * double((x.m.objects[size_t(id)].bytes + 255) / 256 * 256);
+    return ms;
+  };
+  const DecodePlacement gpu = r.place(t);
+  r.cpu_experts = true;
+  check(alike(r.place(t), gpu), "no layer the CPU can run: as without it");
+  r.sp.cold_layer_caps.assign(size_t(kLayers), FLYX_COLD_CAP_CPU_GATE_UP);
+  r.sp.cold_layer_caps[3] = 0;
+  const DecodePlacement cpu = r.place(t);
+  check(value(cpu, 0) > 0.0 && value(cpu, 0) < value(gpu, 0) && value(cpu, 3) == value(gpu, 3),
+        "the CPU's layers: an expert held saves less; the others': as before");
+  // All of a layer's experts held leave the CPU nothing: what that saves is the whole split less the GPU's own work.
+  const plan::HardwareSpeeds& sp = r.sp;
+  double sum = 0.0, bytes = 0.0, experts = 0.0;
+  for (int id : x.experts[0]) sum += r.share[size_t(id)];
+  for (int id : x.experts[0]) {
+    const ResourceObject& o = x.m.objects[size_t(id)];
+    const double touch = 1.0 - std::pow(1.0 - r.share[size_t(id)] / sum / 2.0, 2.0 * r.rows);
+    bytes += double(o.bytes) * touch;
+    experts += 2.0 * touch;
+  }
+  const double split =
+      plan::HardwareSpeeds::expected_split_ms(sp.cold_split_costs(bytes / experts, 1e6, 1024), r.rows, 2, experts,
+                                              2.0 * r.rows, /*hot_ms=*/0.0, /*take_all=*/true);
+  const double own = std::max(bytes / sp.gpu_hbm_bytes_per_ms, 2.0 * r.rows * 1e6 / sp.effective_flops_per_ms(r.rows));
+  check(std::abs(value(cpu, 0) - (split - own)) < 1e-6 * split, "holding a whole layer saves its split");
+  r.cpu_experts = false;
+  check(alike(r.place(t), gpu), "the rounds after: priced without the CPU again");
 }
 
 // ---- Qwen4 scale: 40 layers x 256 expert objects ----
@@ -661,7 +706,7 @@ void test_qwen_scale() {
     return alike(a, r.place(fresh));
   };
   const auto [steady_ms, steady] = timed(false);
-  check(steady.ok && r.held_bytes(steady) <= r.room && as_fresh(steady), "steady heat: answers as a fresh index");
+  check(r.held_bytes(steady) <= r.room && as_fresh(steady), "steady heat: answers as a fresh index");
   // Equal densities (a hull segment's experts) keep the segment's order, a layer's hottest first, so a caller trimming
   // the least valuable end drops the coldest expert of the segment.
   bool ranked = true;
@@ -674,7 +719,7 @@ void test_qwen_scale() {
   }
   check(ranked, "residents by density, a segment's experts hottest first");
   const auto [update_ms, update] = timed(true);
-  check(update.ok && as_fresh(update), "a heat update: answers as a fresh index");
+  check(as_fresh(update), "a heat update: answers as a fresh index");
   r.room /= 2;
   r.rows = 1;
   check(as_fresh(r.place(t)), "another room and width: answers as a fresh index");
@@ -683,7 +728,7 @@ void test_qwen_scale() {
               reps, steady_ms, update_ms, steady.resident.size());
 }
 
-// Defensive guards: rows <= 0, granule_bytes == 0, null speeds, and NaN/Inf in expert_bonus / expert_share /
+// Defensive guards: rows <= 0, granule_bytes == 0, and NaN/Inf in expert_bonus / expert_share /
 // prior_heat (total strict weak ordering in sort_experts without UB).
 void test_defensive_guards() {
   const Fixture x = fixture();
@@ -697,7 +742,7 @@ void test_defensive_guards() {
     Round r = r1;
     r.rows = bad_rows;
     const DecodePlacement got = r.place(t);
-    check(got.ok && got.resident == at1.resident && got.density == at1.density,
+    check(got.resident == at1.resident && got.density == at1.density,
           "rows <= 0 clamps cleanly to 1 without NaN or overflow");
   }
   // Subsequent valid round still prices cleanly after clamped calls.
@@ -710,18 +755,8 @@ void test_defensive_guards() {
   Round g0 = r1;
   g0.granule = 0;
   const DecodePlacement at_g0 = g0.place(t);
-  check(at_g0.ok && at_g0.resident == at1.resident && at_g0.density == at1.density,
+  check(at_g0.resident == at1.resident && at_g0.density == at1.density,
         "granule_bytes == 0 clamps cleanly to 1");
-
-  // Null speeds fails cleanly.
-  {
-    plan::DecodeStep st;
-    st.speeds = nullptr;
-    st.room_bytes = 30 * kMiB;
-    st.granule_bytes = 0;
-    st.rows = 0;
-    check(!plan::place_decode_weights(t, st).ok, "null speeds returns ok == false");
-  }
 
   // NaN / Inf in prior_heat, expert_share, and expert_bonus over 32 experts (exercises std::sort partitioning).
   constexpr int kExperts = 32;
@@ -749,7 +784,7 @@ void test_defensive_guards() {
     rn.bonus[size_t(ids[size_t(e)])] = (e % 4 == 0) ? kNaN : double(e % 3) * 0.1;
   }
   const DecodePlacement ans_bonus = rn.place(nt);
-  bool all_finite = ans_bonus.ok && ans_bonus.resident.size() == kExperts;
+  bool all_finite = ans_bonus.resident.size() == kExperts;
   for (double d : ans_bonus.density) all_finite = all_finite && std::isfinite(d) && d >= 0.0;
   bool nan_tail_ordered = true;
   bool seen_nan = false;
@@ -774,7 +809,7 @@ void test_defensive_guards() {
     rs.bonus[size_t(ids[size_t(e)])] = 0.0;
   }
   const DecodePlacement ans_share = rs.place(nt);
-  bool share_ok = ans_share.ok && !ans_share.resident.empty() && rs.held_bytes(ans_share) <= rs.room;
+  bool share_ok = !ans_share.resident.empty() && rs.held_bytes(ans_share) <= rs.room;
   for (double d : ans_share.density) share_ok = share_ok && std::isfinite(d) && d >= 0.0;
   check(share_ok, "NaN and Inf expert_share produce finite valid placement");
 }
@@ -789,7 +824,8 @@ int main() {
   test_against_every_subset();
   test_expert_savings();
   test_drafter_experts();
-  test_pageable();
+  test_pinned_room();
+  test_cpu_experts();
   test_qwen_scale();
   test_defensive_guards();
   return flyx::test::finish("decode_placement_test");

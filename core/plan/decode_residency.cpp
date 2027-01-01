@@ -8,7 +8,6 @@
 #include "core/plan/manifest_objects.h"
 #include "core/plan/request_walk.h"
 #include "core/plan/sort_value.h"
-#include "core/plan/steady_knapsack_dp.h"
 
 namespace flyx::plan {
 
@@ -43,15 +42,11 @@ class RoundReads {
  public:
   explicit RoundReads(const DecodeTask& t) : t_(t), sp_(t.problem.rates), dense_rates_(DenseRates::of(sp_)) {
     const double hbm = std::max(sp_.gpu_hbm_bytes_per_ms, 1.0);
-    search_save_per_byte = 1.0 / std::max(sp_.mapped_read_bytes_per_ms(), 1.0) - 1.0 / hbm;
-    save_per_byte = std::max(0.0, search_save_per_byte);
+    save_per_byte_ = 1.0 / std::max(sp_.mapped_read_bytes_per_ms(), 1.0) - 1.0 / hbm;
     // The output head has no path off the device but its read in place, which a round's GEMV reads at the backend's
     // measured dense rate where it gave one (the rate price_layout_round charges it at).
-    head_save_per_byte = save_per_byte;
-    if (sp_.dense_host_read_bytes_per_ms > 0.0) {
-      head_save_per_byte = std::max(0.0, 1.0 / sp_.dense_host_read_bytes_per_ms - 1.0 / hbm);
-      if (search_save_per_byte > 0.0) head_search_scale = head_save_per_byte / search_save_per_byte;
-    }
+    if (sp_.dense_host_read_bytes_per_ms > 0.0 && save_per_byte_ > 0.0)
+      head_scale_ = std::max(0.0, 1.0 / sp_.dense_host_read_bytes_per_ms - 1.0 / hbm) / save_per_byte_;
     const WorkBatch& w = t.work();
     if (!w.speculation) return;
     draft_reads_ = w.draft_share * double(w.draft_steps);
@@ -59,40 +54,10 @@ class RoundReads {
       context_reads_ = w.draft_share + (1.0 - w.draft_share) * double(t.problem.rows) / double(w.context_read_rows);
   }
 
-  double save_per_byte = 0.0;         // a weight's read in place, less its read from device memory
-  double search_save_per_byte = 0.0;  // the same at the rate the placement search reads in place at
-  double head_save_per_byte = 0.0;    // the output head's
-  double head_search_scale = 1.0;     // the output head's saving in units of the search's
-
-  double dense_bytes(int id) const {
-    return double(t_.facts.visits_of(t_.object(id).owner.index)) * double(t_.object(id).bytes);
+  double dense_bytes(const DecodeDraft& d, int id) const {
+    return double(t_.facts.visits_of(t_.object(id).owner.index)) * double(t_.object(id).bytes) * dense_scale(d, id);
   }
-
-  // The part of a dense weight's read in place that holding it saves: a layer whose MLP the CPU may run costs a round
-  // no more off the device than that path does, however slowly the link would read it.
-  double dense_scale(const DecodeDraft& d, int id, double read_save) const {
-    if (!t_.variant.dense_offload || !(read_save > 0.0)) return 1.0;
-    const DenseOffloadObject o = dense_offload_object(t_, d, t_.object(id));
-    if (!dense_cpu_allowed(o, sp_, t_.work().allow_host_compute, t_.work().force_host_compute)) return 1.0;
-    const DensePathPrice p = price_dense_paths(o, t_.problem.rows, sp_, dense_rates_);
-    const double read_ms = double(o.visits) * double(o.bytes) * read_save;
-    return read_ms > 0.0 ? std::clamp((p.cpu_ms - p.gpu_ms) / read_ms, 0.0, 1.0) : 1.0;
-  }
-
-  // The head's reads, in wholes of it: the round's logits, and what a drafter's picks through it read (the drafters'
-  // round step's use of it, and each further draft step's draft_step_bytes).
-  double head_reads(int id) const {
-    const ResourceObject& o = t_.object(id);
-    if (!t_.work().speculation || o.bytes == 0) return 1.0;
-    double picked = 0.0;
-    for (const auto& st : t_.manifest().steps) {
-      if (st.kind != StepKind::drafter_round) continue;
-      for (const auto& u : st.uses)
-        if (u.object == id) picked += double(read_of(u));
-    }
-    picked += std::max(0.0, draft_reads_ - 1.0) * double(o.draft_step_bytes);
-    return 1.0 + picked / double(o.bytes);
-  }
+  double head_bytes(int id) const { return head_reads(id) * head_scale_ * double(t_.object(id).bytes); }
 
   // The embedding table: its own step gathers a row a token; a tied head, or a drafter's tied pick, reads all of it in
   // place beside that (EmbedRead::whole_table), each such read as a head's own.
@@ -127,9 +92,37 @@ class RoundReads {
     return u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
   }
 
+  // The part of a dense weight's read in place that holding it saves: a layer whose MLP the CPU may run costs a round
+  // no more off the device than that path does, however slowly the link would read it.
+  double dense_scale(const DecodeDraft& d, int id) const {
+    if (!t_.variant.dense_offload || !(save_per_byte_ > 0.0)) return 1.0;
+    const DenseOffloadObject o = dense_offload_object(t_, d, t_.object(id));
+    if (!dense_cpu_allowed(o, sp_, t_.work().allow_host_compute, t_.work().force_host_compute)) return 1.0;
+    const DensePathPrice p = price_dense_paths(o, t_.problem.rows, sp_, dense_rates_);
+    const double read_ms = double(o.visits) * double(o.bytes) * save_per_byte_;
+    return read_ms > 0.0 ? std::clamp((p.cpu_ms - p.gpu_ms) / read_ms, 0.0, 1.0) : 1.0;
+  }
+
+  // The head's reads, in wholes of it: the round's logits, and what a drafter's picks through it read (the drafters'
+  // round step's use of it, and each further draft step's draft_step_bytes).
+  double head_reads(int id) const {
+    const ResourceObject& o = t_.object(id);
+    if (!t_.work().speculation || o.bytes == 0) return 1.0;
+    double picked = 0.0;
+    for (const auto& st : t_.manifest().steps) {
+      if (st.kind != StepKind::drafter_round) continue;
+      for (const auto& u : st.uses)
+        if (u.object == id) picked += double(read_of(u));
+    }
+    picked += std::max(0.0, draft_reads_ - 1.0) * double(o.draft_step_bytes);
+    return 1.0 + picked / double(o.bytes);
+  }
+
   const DecodeTask& t_;
   const HardwareSpeeds& sp_;
   const DenseRates dense_rates_;
+  double save_per_byte_ = 0.0;  // ms a byte read in place takes more than one read from device memory
+  double head_scale_ = 1.0;     // the same of the output head's bytes, in units of it
   double draft_reads_ = 0.0;    // a drafter's draft steps a round, on average
   double context_reads_ = 1.0;  // a round's reads of a context part that may wait
 };
@@ -157,13 +150,13 @@ WeightRoom weight_room(const DecodeTask& t, const DecodeDraft& d, const WalkResu
 }
 
 // The placement search (decode_placement.h): every movable weight's reads and every layer's exact gain curve, filled by
-// saving per byte.  Its answer counts bytes; hold_within_budget's walk is the proof of fit.  False: it has none.
+// saving per byte.  Its answer counts bytes; hold_within_budget's walk is the proof of fit.
 //
 // Placement is free here: keeping a resident is priced once, by its bonus.  Charging the move from the bound layout as
 // well counts it twice and keeps a prefill's residents over decode's hot experts (Qwen4-35B, RTX 5070 Ti, after an
 // 8192-row prompt: decode hit rate 76.5% against 79.2%, 508 against 546 tok/s).
-bool search_weights(const DecodeTask& t, const RoundReads& reads, const WeightRoom& room, uint64_t kv_room,
-                    PlacementIndexCache& index, DecodeDraft* d, std::vector<HeldWeight>* chosen) {
+void search_weights(const DecodeTask& t, const WalkResult& before, const RoundReads& reads, const WeightRoom& room,
+                    uint64_t kv_room, PlacementIndexCache& index, DecodeDraft* d, std::vector<HeldWeight>* chosen) {
   const DecodeFacts& f = t.facts;
   std::vector<uint8_t> movable(t.objects(), 0);
   const auto mark = [&](const std::vector<int>& ids) {
@@ -176,34 +169,43 @@ bool search_weights(const DecodeTask& t, const RoundReads& reads, const WeightRo
   mark(f.embed);
   for (const auto& [layer, ids] : f.experts) mark(ids);
   std::vector<double> read_bytes(t.objects(), 0.0);
-  for (int id : f.dense)
-    read_bytes[size_t(id)] = reads.dense_bytes(id) * reads.dense_scale(*d, id, reads.search_save_per_byte);
-  for (int id : f.head)
-    read_bytes[size_t(id)] = reads.head_reads(id) * reads.head_search_scale * double(t.object(id).bytes);
+  for (int id : f.dense) read_bytes[size_t(id)] = reads.dense_bytes(*d, id);
+  for (int id : f.head) read_bytes[size_t(id)] = reads.head_bytes(id);
   for (int id : f.drafter) read_bytes[size_t(id)] = reads.drafter_bytes(id);
   for (int id : f.embed) read_bytes[size_t(id)] = double(reads.embed_bytes(id));
-  std::vector<uint8_t> host_pageable(t.objects(), 0);
-  for (const ResourceObject& o : t.manifest().objects)
-    if (movable[size_t(o.id)]) host_pageable[size_t(o.id)] = t.state().pageable_weight(object_key_of(o));
+  // The pinned memory beside the weights that could move, and who of them needs it off the device: experts and, where
+  // decode streams them, dense layers are staged from pageable memory instead.
+  std::vector<uint8_t> needs_pinned = movable;
+  uint64_t movable_bytes = 0;
+  for (const ResourceObject& o : t.manifest().objects) {
+    if (movable[size_t(o.id)]) movable_bytes += o.bytes;
+    const bool streams = o.kind == ObjectKind::dense_weights && t.state().decode_streamed_weights;
+    if (streams || o.kind == ObjectKind::expert_group) needs_pinned[size_t(o.id)] = 0;
+  }
   const LayerMoeFn moe_of = [&](int layer) {
     LayerMoe moe;
     moe.top_k = f.routed_top_k(layer);
-    if (const auto it = f.layer_work.find(layer); it != f.layer_work.end())
+    if (const auto it = f.layer_work.find(layer); it != f.layer_work.end()) {
       moe.flops_per_route = it->second.moe_flops_per_route;
+      moe.hidden = it->second.moe_hidden;
+    }
     return moe;
   };
   DecodeStep step;
   step.speeds = &t.problem.rates;
   step.rows = t.problem.rows;
   step.draft_share = t.work().speculation ? t.work().draft_share : 0.0;
+  step.cpu_experts = t.work().force_host_compute && !t.state().pageable_weights_only;
+  step.staged_experts = t.state().pageable_weights_only;
   step.expert_share = f.share;
   step.expert_bonus = f.bonus;
   step.read_bytes = read_bytes;
-  step.host_pageable = host_pageable;
+  step.needs_pinned = needs_pinned;
+  const uint64_t host_bytes = before.host_peak_bytes;
+  step.pinned_room = t.budgets.pinned_cap().less(host_bytes - std::min(host_bytes, movable_bytes));
   step.room_bytes = room.bytes;
   step.granule_bytes = room.granule;
   const DecodePlacement answer = place_decode_weights(index.get(f.manifest, movable, moe_of), step);
-  if (!answer.ok) return false;
   for (size_t i = 0; i < answer.resident.size(); ++i) chosen->push_back({answer.resident[i], answer.density[i]});
   // The room K/V indexing would free is worth what the least valuable residents of that many bytes save.
   uint64_t left = kv_room;
@@ -211,84 +213,6 @@ bool search_weights(const DecodeTask& t, const RoundReads& reads, const WeightRo
     const uint64_t b = std::min<uint64_t>(t.object(answer.resident[i]).bytes, left);
     d->indexed_kv_worth_ms += answer.density[i] * double(b);
     left -= b;
-  }
-  return true;
-}
-
-// Layer `layer`'s experts still off the device as a multiple-choice group: any prefix of them, hottest first.
-MoeLayerCurveInput expert_curve(const DecodeTask& t, const DecodeDraft& d, int layer, const std::vector<int>& ids) {
-  const DecodeFacts& f = t.facts;
-  MoeLayerCurveInput c;
-  c.physical_layer = layer;
-  c.visits = f.visits_of(layer);
-  // An automatic CPU split is decided after the residency (place_cold_experts): no hot weight gives way for a handoff
-  // that may not pay for the reads it adds.
-  c.allow_cpu_compute = false;
-  c.force_cpu_compute = t.work().force_host_compute && !t.state().pageable_weights_only &&
-                        t.problem.rates.cold_cpu_executable(layer);
-  if (const auto it = f.layer_work.find(layer); it != f.layer_work.end()) {
-    c.top_k = std::max(it->second.moe_top_k, 1);
-    c.hidden = it->second.moe_hidden;
-    c.flops_per_route = it->second.moe_flops_per_route;
-  }
-  if (c.flops_per_route <= 0.0) c.top_k = f.routed_top_k(layer);
-  for (int id : ids) {
-    if (d.resident(id)) continue;
-    const ResourceObject& o = t.object(id);
-    c.object_ids.push_back(id);
-    c.object_bytes.push_back(o.bytes);
-    c.object_prob.push_back(f.share[size_t(id)]);
-    c.object_expert_count.push_back(std::max<int>(int(o.expert_count), 1));
-  }
-  return c;
-}
-
-// The same choice by dynamic programming (steady_knapsack_dp.h): where the CPU's part of every layer is forced, which
-// the search does not place, and where the search has no answer.
-void knapsack_weights(const DecodeTask& t, const RoundReads& reads, const WeightRoom& room, uint64_t kv_room,
-                      DecodeDraft* d, std::vector<HeldWeight>* chosen) {
-  const DecodeFacts& f = t.facts;
-  std::vector<KnapsackGroup> groups;
-  const auto add_whole = [&](const std::vector<int>& ids, const auto& gain_ms) {
-    for (int id : ids)
-      if (!d->resident(id)) groups.push_back(build_binary_knapsack_group(id, {id}, {t.object(id).bytes}, gain_ms(id)));
-  };
-  add_whole(f.dense, [&](int id) {
-    return reads.dense_bytes(id) * reads.save_per_byte * reads.dense_scale(*d, id, reads.save_per_byte);
-  });
-  add_whole(f.head, [&](int id) {
-    return reads.head_reads(id) * double(t.object(id).bytes) * reads.head_save_per_byte;
-  });
-  add_whole(f.drafter, [&](int id) { return reads.drafter_bytes(id) * reads.save_per_byte; });
-  add_whole(f.embed, [&](int id) { return double(reads.embed_bytes(id)) * reads.save_per_byte; });
-  for (const auto& [layer, ids] : f.experts) {
-    // A drafter's own routed experts (an MTP's: no layer step reads them) save that in the rounds that draft alone.
-    const double share_of_rounds = f.has_layer_step(layer)  ? 1.0
-                                   : t.work().speculation ? t.work().draft_share
-                                                          : 0.0;
-    if (share_of_rounds <= 0.0) continue;
-    const MoeLayerCurveInput curve = expert_curve(t, *d, layer, ids);
-    if (curve.object_ids.empty()) continue;
-    KnapsackGroup group = build_moe_knapsack_group(curve, t.problem.rows, t.problem.rates);
-    if (share_of_rounds < 1.0) {
-      for (KnapsackChoice& choice : group.choices) choice.gain_ms *= share_of_rounds;
-      for (double& gain : group.full_gain_curve) gain *= share_of_rounds;
-    }
-    groups.push_back(std::move(group));
-  }
-  const SteadyKnapsackResult answer = solve_steady_knapsack_dp(groups, room.bytes);
-  if (answer.ok && kv_room > 0) d->indexed_kv_worth_ms = answer.shadow_price_ms_per_byte(kv_room) * double(kv_room);
-  for (size_t g = 0; g < groups.size(); ++g) {
-    const KnapsackGroup& group = groups[g];
-    for (size_t j = 0; int(j) < answer.chosen_prefix[g] && j < group.object_ids.size(); ++j) {
-      double gain = 0.0;
-      if (group.is_moe && j + 1 < group.full_gain_curve.size()) {
-        gain = std::max(0.0, group.full_gain_curve[j + 1] - group.full_gain_curve[j]);
-      } else if (!group.is_moe && group.choices.size() >= 2) {
-        gain = group.choices[1].gain_ms;
-      }
-      chosen->push_back({group.object_ids[j], gain / double(std::max<uint64_t>(group.object_bytes[j], 1))});
-    }
   }
 }
 
@@ -540,8 +464,7 @@ void place_weights(const DecodeTask& t, const WalkResult& before, PlacementIndex
   const uint64_t kv_room =
       t.facts.indexed_kv_bytes > t.facts.draft_kv_bytes ? t.facts.indexed_kv_bytes - t.facts.draft_kv_bytes : 0;
   std::vector<HeldWeight> chosen;
-  if (t.work().force_host_compute || !search_weights(t, reads, room, kv_room, index, d, &chosen))
-    knapsack_weights(t, reads, room, kv_room, d, &chosen);
+  search_weights(t, before, reads, room, kv_room, index, d, &chosen);
   if (t.state().decode_experts >= 0) cap_experts(t, t.state().decode_experts, &chosen);
   share_room_among_caches(t, d, &chosen);
   hold_within_budget(t, std::move(chosen), d);

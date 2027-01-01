@@ -61,14 +61,7 @@ double old_price(const HardwareSpeeds& hs, const StepWorkEstimate& work, int row
   const double attn_ms = std::max(attn_compute_ms, kv_mem_ms);
   const double ffn_gpu_ms = std::max(gemm_compute_ms, ffn_mem_ms);
   const double floor_ms = std::max(0.0, hs.gpu_launch_overhead_ms) * double(std::max(work.launch_count, 1));
-  double ffn_ms = ffn_gpu_ms;
-  if (work.cold_weight_bytes > 0.0) {
-    const double cpu_ms = hs.price_host_compute_ms(uint64_t(std::ceil(work.cold_weight_bytes)),
-                                                   uint64_t(std::ceil(std::max(0.0, work.row_handoff_bytes))),
-                                                   std::max(0.0, work.cold_flops));
-    ffn_ms = std::max(ffn_gpu_ms, cpu_ms);
-  }
-  const double step_ms = attn_ms + ffn_ms + floor_ms;
+  const double step_ms = attn_ms + ffn_gpu_ms + floor_ms;
   return std::max(step_ms, 1e-4);
 }
 
@@ -189,11 +182,6 @@ void test_price_step_compute_ms_is_the_old_formula() {
     w.kv_read_bytes = pick(0, 1) ? uni(-1e3, 2e9) : 0.0;
     w.act_bytes = uni(-1e3, 1e8);
     w.launch_count = pick(-1, 12);
-    if (pick(0, 2) == 0) {
-      w.cold_weight_bytes = uni(0.0, 1e9);
-      w.cold_flops = uni(-1.0, 1e11);
-      w.row_handoff_bytes = uni(-1.0, 1e7);
-    }
     const int rows = pick(1, 16384);
     const double now = hs.price_step_compute_ms(w, rows);
     const PrefillStepSpeeds::StepParts parts = hs.step_compute_parts(w, rows);
@@ -379,11 +367,8 @@ void test_kv_credit_leaves_the_attention_term() {
   CHECK(near(p.sp.step_parts[0].price_ms(double(MiB(16)), 0.0), 1.27));  // the wrong term: no change
 }
 
-void test_cpu_cold_experts_and_launches_stay() {
-  // CPU cold experts (64 MiB at 16 MiB/ms + its 0.045 ms wake) overlap the GPU GEMM term: taking the in-place weights
-  // off it leaves the CPU's 4.045 ms in place.
-  HardwareSpeeds hs = clean_hw();
-  hs.cpu_cold_bytes_per_ms = 16.0 * kMiB;
+void test_launches_stay() {
+  const HardwareSpeeds hs = clean_hw();
   Case c;
   const int d = c.add(ObjectKind::dense_weights, MiB(32), Keep::host_read);
   c.step(StepKind::layer, 512);
@@ -391,14 +376,9 @@ void test_cpu_cold_experts_and_launches_stay() {
   StepWorkEstimate w;
   w.compute_flops = 1.0e6;
   w.weight_read_bytes = double(MiB(32));
-  w.cold_weight_bytes = double(MiB(64));
   w.launch_count = 3;
   w.use_read_bytes = {double(MiB(32))};
-  const Priced p = price(c, hs, fixed_work({w}));
-  CHECK(near(p.sp.step_compute_ms[0], 4.045 + 0.03));
-  CHECK(same_timing(p.t, p.hand));
-  // Without the CPU part: everything leaves device memory, the launches stay (3 x 0.01 + 1e-3 ms of GEMM).
-  w.cold_weight_bytes = 0.0;
+  // Everything leaves device memory, the launches stay (3 x 0.01 + 1e-3 ms of GEMM).
   const Priced q = price(c, hs, fixed_work({w}));
   CHECK(near(q.hand.steps[0].compute_ms, 0.5 + 0.03 + 8.0) && near(q.t.steps[0].compute_ms, 0.001 + 0.03 + 8.0));
 }
@@ -1047,7 +1027,7 @@ int main() {
   test_pass_rate_prices_expert_reads();
   test_compute_bound_step_keeps_its_compute();
   test_kv_credit_leaves_the_attention_term();
-  test_cpu_cold_experts_and_launches_stay();
+  test_launches_stay();
   test_manifest_estimator_split();
   test_counted_share_caps_the_credit();
   test_pieces_follow_the_walk();

@@ -145,10 +145,7 @@ class RoundPrice {
     *sum += speeds_.price_step_compute_ms(w, rows);
     if (reads.weights > 0) {
       const double experts = w.moe_expert_bytes_one > 0.0 ? double(reads.weights) / w.moe_expert_bytes_one : 1.0;
-      const ColdMoeCost cold = speeds_.price_cold_moe_ms(rows, /*hot_gpu_ms=*/0.0, double(reads.weights),
-                                                         /*cold_flops=*/0.0, experts, /*row_handoff_bytes=*/0,
-                                                         /*allow_cpu_compute=*/false);
-      const double miss_ms = std::min(cold.gpu_mapped_ms, cold.gpu_gather_ms);
+      const double miss_ms = speeds_.price_cold_read_ms(/*hot_ms=*/0.0, double(reads.weights), experts);
       *sum += miss_ms;
       *cached_miss_ms += miss_ms * (double(reads.cached_experts) / double(reads.weights));
     }
@@ -160,19 +157,13 @@ class RoundPrice {
     return reads.dense > 0 || reads.weights > 0;
   }
 
-  // The step's cold experts on the CPU leave the GPU's work.  An automatic split's quote already holds the GPU's reads
-  // of the candidates it does not take and the CPU's branch beside them; a forced one is priced by the step's work.
+  // The step's cold experts on the CPU leave the GPU's work.  Their split's quote holds the GPU's reads of those the
+  // CPU does not take and the CPU's branch beside the hot ones.
   void add_cpu_experts(size_t s, const HostReads& reads, StepWorkEstimate* w, double* sum) const {
     if (const auto it = d_.split_ms.find(int(s)); it != d_.split_ms.end()) *sum += it->second;
-    else w->cold_weight_bytes += double(reads.cpu_experts);
-    const double rows = double(t_.problem.rows);
     const double part = reads.routed_share > 0.0 ? std::clamp(reads.cpu_share / reads.routed_share, 0.0, 1.0) : 0.0;
-    const double routes = rows * double(std::max(w->moe_top_k, 1)) * part;
-    const double flops = routes * w->moe_flops_per_route;
-    w->cold_flops += flops;
-    w->compute_flops = std::max(w->attn_flops, w->compute_flops - flops);
-    w->row_handoff_bytes +=
-        w->moe_hidden > 0 ? 2.0 * std::min(rows, routes) * double(w->moe_hidden) * 2.0 : 4096.0;
+    const double routes = double(t_.problem.rows) * double(std::max(w->moe_top_k, 1)) * part;
+    w->compute_flops = std::max(w->attn_flops, w->compute_flops - routes * w->moe_flops_per_route);
   }
 
   // The steps that read a layer the ring carries or run its MLP on the CPU, as the ring runs them: each copy shows

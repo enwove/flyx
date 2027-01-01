@@ -32,7 +32,6 @@
 #include "core/plan/budget.h"
 #include "core/plan/expert_heat.h"
 #include "core/plan/hardware_speeds.h"
-#include "core/plan/steady_knapsack_dp.h"
 #include "core/plan/step_work.h"
 #include "core/plan/unified_planner.h"
 #include "tests/common/check.h"
@@ -2584,75 +2583,44 @@ void test_a3_decode_sampling_cadence() {
   }
 }
 
-void test_p2_cold_roofline_multistrategy_and_gate4() {
-  // 1. PCIe 5.0 machine (RTX 5070 Ti): mapped 55 GB/s, CPU BW 67 GB/s, CPU compute 224 GFLOP/s.
-  //    Even with bit-exact CPU enabled, CPU compute ceiling + handoff floor loses to GPU mapped at both R=1 and R=8!
-  HardwareSpeeds pcie5{};
-  pcie5.pcie_h2d_bytes_per_ms = 54.0e6;
-  pcie5.host_read_bytes_per_ms = 55.0e6;
-  pcie5.cpu_cold_bytes_per_ms = 67.0e6;
-  pcie5.cpu_cold_flops_per_ms = 224.0e6;
-  pcie5.gpu_hbm_bytes_per_ms = 773.0e6;
-  pcie5.gpu_compute_flops_per_ms = 150.0e9;
-  pcie5.gpu_launch_overhead_ms = 0.015;
-  pcie5.gather_overhead_ms = 0.060;
-  pcie5.gather_save_per_cold_ms = 0.0;
-  pcie5.cpu_cold_bit_exact_with_gpu = true;
+// A visit's cold experts: read by the GPU, in place or gathered; computed by the CPU beside it, as many as the costs
+// say or all its mailbox carries.
+void test_cold_expert_prices() {
+  HardwareSpeeds sp{};
+  sp.pcie_h2d_bytes_per_ms = 54.0e6;
+  sp.host_read_bytes_per_ms = 32.0e6;
+  sp.gpu_hbm_bytes_per_ms = 773.0e6;
+  sp.gpu_compute_flops_per_ms = 150.0e9;
+  sp.gpu_launch_overhead_ms = 0.015;
+  const auto near = [](double a, double b) { return std::fabs(a - b) < 1e-9; };
+  CHECK(near(sp.price_cold_read_ms(0.02, 2.7e6, 1.0), 0.02 + 2.7 / 32.0));
+  CHECK(near(sp.price_cold_read_ms(0.02, 0.0, 0.0), 0.02));
+  // A gather pays once a visit and saves per expert: one is read in place, eight are copied first.
+  sp.gather_overhead_ms = 0.090;
+  sp.gather_save_per_cold_ms = 0.015;
+  CHECK(near(sp.price_cold_read_ms(0.02, 2.7e6, 1.0), 0.02 + 2.7 / 32.0));
+  CHECK(near(sp.price_cold_read_ms(0.10, 21.6e6, 8.0), 0.10 + 21.6 / 32.0 + 0.090 - 0.015 * 8.0));
+  sp.gather_save_per_cold_ms = 1.0;  // never under the copy's own time
+  CHECK(near(sp.price_cold_read_ms(0.10, 21.6e6, 8.0), 0.10 + 21.6 / 54.0));
 
-  const ColdMoeCost r1_p5 =
-      pcie5.price_cold_moe_ms(/*rows=*/1, /*hot_gpu_ms=*/0.03, /*B=*/2.7e6, /*F=*/9.44e6, /*exp_cold=*/1.0,
-                              /*handoff=*/8192, /*allow_cpu=*/true);
-  CHECK(r1_p5.best == ColdStrategy::gpu_mapped);
-  CHECK(r1_p5.gpu_mapped_ms < r1_p5.cpu_overlap_ms);
-  CHECK(r1_p5.gpu_mapped_ms < r1_p5.gpu_gather_ms);
-
-  const ColdMoeCost r8_p5 =
-      pcie5.price_cold_moe_ms(/*rows=*/8, /*hot_gpu_ms=*/0.12, /*B=*/16.2e6, /*F=*/94.4e6, /*exp_cold=*/6.0,
-                              /*handoff=*/65536, /*allow_cpu=*/true);
-  CHECK(r8_p5.best == ColdStrategy::gpu_mapped);
-  CHECK(r8_p5.cpu_overlap_ms > 0.44);  // 94.4 MFLOP / 224 GFLOP/s = 0.421 ms + wake floor > 0.44 ms!
-  CHECK(r8_p5.gpu_mapped_ms < r8_p5.cpu_overlap_ms);
-
-  // 2. PCIe 3.0 slow link (11 GB/s mapped) + DDR5 CPU (50 GB/s, 224 GFLOP/s): CPU beats GPU at BOTH R=1 and R=8!
-  HardwareSpeeds pcie3 = pcie5;
-  pcie3.pcie_h2d_bytes_per_ms = 12.0e6;
-  pcie3.host_read_bytes_per_ms = 11.0e6;
-  pcie3.cpu_cold_bytes_per_ms = 50.0e6;
-  pcie3.gather_overhead_ms = 0.0;
-  pcie3.ddr_contention_curve = {{0, 11.0e6, 0.0}, {8, 9.0e6, 44.0e6}};
-
-  const ColdMoeCost r1_p3 =
-      pcie3.price_cold_moe_ms(1, 0.03, 5.4e6, 18.88e6, 2.0, 8192, /*allow_cpu=*/true);
-  CHECK(r1_p3.best == ColdStrategy::cpu_overlap || r1_p3.best == ColdStrategy::hybrid_split);
-  CHECK(r1_p3.cpu_overlap_ms < r1_p3.gpu_mapped_ms * 0.5);
-  CHECK(std::isfinite(r1_p3.hybrid_split_ms));
-
-  const ColdMoeCost r8_p3 =
-      pcie3.price_cold_moe_ms(8, 0.12, 16.2e6, 94.4e6, 6.0, 65536, /*allow_cpu=*/true);
-  CHECK(r8_p3.best == ColdStrategy::cpu_overlap || r8_p3.best == ColdStrategy::hybrid_split);
-  CHECK(r8_p3.best_ms < r8_p3.gpu_mapped_ms);
-
-  // 3. Gate 4 guard: when cpu_cold_bit_exact_with_gpu == false (e.g., NVFP4 q8), auto mode NEVER picks CPU even on
-  //    PCIe 3.0, while explicit force_cpu_compute == true still honors user opt-in.
-  pcie3.cpu_cold_bit_exact_with_gpu = false;
-  const ColdMoeCost g4_auto = pcie3.price_cold_moe_ms(1, 0.03, 5.4e6, 18.88e6, 2.0, 8192, /*allow_cpu=*/true);
-  CHECK(g4_auto.best == ColdStrategy::gpu_mapped);
-  CHECK(!std::isfinite(g4_auto.cpu_overlap_ms));
-  const ColdMoeCost g4_force =
-      pcie3.price_cold_moe_ms(1, 0.03, 5.4e6, 18.88e6, 2.0, 8192, /*allow_cpu=*/true, /*force_cpu=*/true);
-  CHECK(g4_force.best == ColdStrategy::cpu_overlap);
-  CHECK(std::isfinite(g4_force.cpu_overlap_ms));
-
-  // 4. Side-stream Gather break-even crossover: small c=1 prefers mapped; large c=8 prefers gather!
-  HardwareSpeeds gather_sp = pcie5;
-  gather_sp.host_read_bytes_per_ms = 32.0e6;
-  gather_sp.pcie_h2d_bytes_per_ms = 54.0e6;
-  gather_sp.gather_overhead_ms = 0.090;
-  gather_sp.gather_save_per_cold_ms = 0.015;
-  const ColdMoeCost g_c1 = gather_sp.price_cold_moe_ms(1, 0.02, 2.7e6, 9.44e6, 1.0, 0, /*allow_cpu=*/false);
-  const ColdMoeCost g_c8 = gather_sp.price_cold_moe_ms(8, 0.10, 21.6e6, 75.5e6, 8.0, 0, /*allow_cpu=*/false);
-  CHECK(g_c1.best == ColdStrategy::gpu_mapped);
-  CHECK(g_c8.best == ColdStrategy::gpu_gather);
+  // A CPU slower than the link: the costs leave every expert to the GPU, and the user's choice does not.
+  sp.cpu_cold_bytes_per_ms = 8.0e6;
+  sp.cpu_cold_flops_per_ms = 224.0e6;
+  const flyx_cold_split slow = sp.cold_split_costs(2.7e6, 9.44e6, 2048);
+  const double by_costs = HardwareSpeeds::expected_split_ms(slow, 1, 8, 2.0, 2.0, 0.03, /*take_all=*/false);
+  const double by_user = HardwareSpeeds::expected_split_ms(slow, 1, 8, 2.0, 2.0, 0.03, /*take_all=*/true);
+  CHECK(by_costs < by_user && by_user > 2.0 * 2.7 / 8.0);
+  // Its mailbox carries eight: of twelve cold experts the GPU reads four.
+  sp.cpu_cold_bytes_per_ms = 1.0e9;
+  sp.cpu_cold_flops_per_ms = 0.0;
+  const flyx_cold_split fast = sp.cold_split_costs(2.7e6, 0.0, 2048);
+  const double twelve = HardwareSpeeds::expected_split_ms(fast, 4, 8, 12.0, 12.0, 0.0, /*take_all=*/true);
+  CHECK(twelve > 4.0 * 2.7 / 32.0 && twelve < 5.0 * 2.7 / 32.0);
+  // An unmeasured CPU is priced at a part of the staging rate, not as unable.
+  sp.cpu_cold_bytes_per_ms = 0.0;
+  sp.stage_bytes_per_ms = 20.0e6;
+  CHECK(std::isfinite(HardwareSpeeds::expected_split_ms(sp.cold_split_costs(2.7e6, 9.44e6, 2048), 1, 8, 2.0, 2.0, 0.03,
+                                                        /*take_all=*/true)));
 }
 
 void test_p2_unified_transition_and_huber_telemetry() {
@@ -2722,86 +2690,6 @@ void test_p2_unified_transition_and_huber_telemetry() {
   // With kHuberDelta = 0.65 and alpha = 0.20, max single-sample log shift = 0.13 -> ratio >= exp(-0.13) = 0.878!
   CHECK(sp.pcie_h2d_bytes_per_ms > h2d_before * 0.85);
   CHECK(sp.pcie_h2d_bytes_per_ms < h2d_before);
-}
-
-void test_uniform_expert_prefixes() {
-  auto layer = [](std::vector<double> gain) {
-    KnapsackGroup g;
-    g.is_moe = true;
-    g.object_ids = {0, 1, 2};
-    g.object_bytes = {512, 512, 512};
-    g.full_gain_curve = gain;
-    for (int m = 0; m <= 3; ++m) g.choices.push_back({m, uint64_t(m) * 512, gain[size_t(m)]});
-    return g;
-  };
-  std::vector<KnapsackGroup> groups{layer({0, 6, 10, 11}), layer({0, 5, 9, 12})};
-  // Keep the coarse choices unchanged and omit the optional polish curve to force the general recurrence.
-  auto reference = groups;
-  for (auto& g : reference) g.full_gain_curve.clear();
-  for (uint64_t bytes = 1; bytes <= 4096; bytes += 1) {
-    const auto a = solve_steady_knapsack_dp(groups, bytes);
-    const auto b = solve_steady_knapsack_dp(reference, bytes);
-    CHECK(a.chosen_prefix == b.chosen_prefix && a.dp_curve_ms == b.dp_curve_ms);
-    CHECK(a.total_gain_ms == b.dp_curve_ms.back());
-    CHECK(a.shadow_price_ms_per_byte(512) == b.shadow_price_ms_per_byte(512));
-  }
-  const auto tie = solve_steady_knapsack_dp(groups, 1536);
-  CHECK(tie.chosen_prefix[0] == 2 && tie.chosen_prefix[1] == 1);
-}
-
-void test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price() {
-  // 1. Non-convex Gather cliff polarization:
-  //    2 identical MoE layers (16 experts x 16 MiB = 256 MiB each, uniform routing) under 256 MiB budget.
-  //    With Gather fixed overhead (0.25 ms) beating slow mapped read (18 GB/s) when cold experts are present,
-  //    splitting 8+8 pays the Gather cliff on BOTH layers, whereas polarizing 16+0 eliminates one cliff completely!
-  HardwareSpeeds sp{};
-  sp.pcie_h2d_bytes_per_ms = 54.0e6;
-  sp.host_read_bytes_per_ms = 18.0e6;
-  sp.gpu_hbm_bytes_per_ms = 750.0e6;
-  sp.gpu_compute_flops_per_ms = 120.0e9;
-  sp.gather_overhead_ms = 0.250;
-  sp.gather_save_per_cold_ms = 0.040;
-  sp.cpu_cold_bit_exact_with_gpu = false;
-
-  auto make_layer = [](int phys, int base_id) {
-    MoeLayerCurveInput lc;
-    lc.physical_layer = phys;
-    lc.visits = 1;
-    lc.top_k = 4;
-    lc.hidden = 2048;
-    lc.flops_per_route = 6.0 * 2048.0 * 768.0;
-    for (int e = 0; e < 16; ++e) {
-      lc.object_ids.push_back(base_id + e);
-      lc.object_bytes.push_back(16ull << 20);
-      lc.object_prob.push_back(1.0 / 16.0);
-      lc.object_expert_count.push_back(1);
-    }
-    return lc;
-  };
-  const MoeLayerCurveInput l0 = make_layer(0, 0);
-  const MoeLayerCurveInput l1 = make_layer(1, 16);
-  const std::vector<double> f0 = compute_moe_expected_latency_curve(l0, /*decode_rows=*/4, sp);
-  // Verify non-convex cliff: 16+0 total latency < 8+8 total latency!
-  CHECK(f0[16] + f0[0] < f0[8] + f0[8]);
-
-  std::vector<KnapsackGroup> groups;
-  groups.push_back(build_moe_knapsack_group(l0, /*decode_rows=*/4, sp));
-  groups.push_back(build_moe_knapsack_group(l1, /*decode_rows=*/4, sp));
-
-  const SteadyKnapsackResult tight = solve_steady_knapsack_dp(groups, 256ull << 20);
-  CHECK(tight.ok);
-  CHECK(tight.chosen_prefix.size() == 2);
-  // DP must polarize to (16, 0) or (0, 16) instead of naive linear greedy (8, 8)!
-  CHECK((tight.chosen_prefix[0] == 16 && tight.chosen_prefix[1] == 0) ||
-        (tight.chosen_prefix[0] == 0 && tight.chosen_prefix[1] == 16));
-  // Tight VRAM has strictly positive dual shadow price lambda(V) > 0.
-  CHECK(tight.shadow_price_ms_per_byte(64ull << 20) > 0.0);
-
-  // Abundant VRAM (1024 MiB > 512 MiB total): both layers 100% resident and marginal shadow price == 0!
-  const SteadyKnapsackResult ample = solve_steady_knapsack_dp(groups, 1024ull << 20);
-  CHECK(ample.ok);
-  CHECK(ample.chosen_prefix[0] == 16 && ample.chosen_prefix[1] == 16);
-  CHECK(ample.shadow_price_ms_per_byte(64ull << 20) == 0.0);
 }
 
 void test_p3_drafter_weights_dynamic_2d_offload() {
@@ -5907,10 +5795,8 @@ int main() {
   test_a3_calibration_outliers_bounded();
   test_a3_calibration_version_and_price_revision();
   test_a3_decode_sampling_cadence();
-  test_p2_cold_roofline_multistrategy_and_gate4();
+  test_cold_expert_prices();
   test_p2_unified_transition_and_huber_telemetry();
-  test_uniform_expert_prefixes();
-  test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price();
   test_p3_drafter_weights_dynamic_2d_offload();
   test_p4c_active_decode_heat_and_ski_rental();
   test_expert_heat_empirical_prior_and_james_stein();

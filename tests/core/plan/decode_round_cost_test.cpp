@@ -460,8 +460,7 @@ void drafter_experts_apart() {
   wp.keep[size_t(e1)] = Keep::host_read;
   wp.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
   const DrafterReadPrice cold = price();
-  const ColdMoeCost gc = sp.price_cold_moe_ms(1, 0.0, step_b, 0.0, 2.0, 0, false);
-  check(std::fabs(cold.experts_ms - step_b / hbm - std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms)) < 1e-9 &&
+  check(std::fabs(cold.experts_ms - step_b / hbm - sp.price_cold_read_ms(0.0, step_b, 2.0)) < 1e-9 &&
             cold.experts_ms > held.experts_ms && cold.draft_ms == held.draft_ms,
         "a group in pinned host memory: what a step touches of it read in place, as a layer's cold experts (" +
             ms(cold.experts_ms) + ")");

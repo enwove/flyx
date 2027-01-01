@@ -224,7 +224,6 @@ add_library(flyx_core STATIC
   core/plan/step_geometry.cpp
   core/plan/step_work.cpp
   core/plan/decode_round_cost.cpp
-  core/plan/steady_knapsack_dp.cpp
   core/plan/candidate_shapes.cpp
   core/plan/hand_plan_export.cpp
   core/plan/transfer_lanes.cpp
@@ -347,7 +346,7 @@ flyx_for_size(flyx_core FAST
   core/plan/transfer_lanes.cpp core/plan/pass_timing.cpp core/plan/decode_return.cpp core/plan/deeper_depth.cpp
   core/plan/move_in.cpp core/plan/candidate_measure.cpp core/plan/tier_demotion.cpp core/plan/residency_candidate.cpp
   core/plan/row_holds.cpp core/plan/residency_allocation.cpp core/plan/shape_search.cpp
-  core/plan/steady_knapsack_dp.cpp core/plan/residency_solver.cpp core/plan/walk_index.cpp core/plan/resource_walk.cpp
+  core/plan/residency_solver.cpp core/plan/walk_index.cpp core/plan/resource_walk.cpp
   core/plan/pool_entries.cpp core/plan/pool_gaps.cpp core/plan/pool_layout.cpp core/plan/prefill_slots.cpp
   core/plan/walk_projection.cpp core/plan/arena_blocks.cpp core/plan/arena_packer.cpp
   core/plan/arena_promotion.cpp core/plan/stream_arena.cpp core/plan/stream_arena_check.cpp core/plan/unified_planner.cpp

@@ -41,9 +41,9 @@ struct PrefillStepSpeeds {
   // ---- The roofline behind step_compute_ms, so an in-place read leaves device memory (build_step_speeds_from_hardware
   // fills these; a hand-filled step_compute_ms has none and is priced as given) ----
   // One step's price in the terms HardwareSpeeds::price_step_compute_ms combines: attention (its FLOPs against its K/V
-  // read), then the GPU GEMM (its FLOPs against weight + activation reads) beside any CPU cold experts, then the launch
-  // floor.  price_ms(0, 0) is that price; price_ms(w, kv) reads w fewer weight bytes and kv fewer K/V bytes from device
-  // memory and changes nothing else (FLOPs, activations, CPU cold experts, launches).
+  // read), then the GEMM (its FLOPs against weight + activation reads), then the launch floor.  price_ms(0, 0) is that
+  // price; price_ms(w, kv) reads w fewer weight bytes and kv fewer K/V bytes from device memory and changes nothing
+  // else (FLOPs, activations, launches).
   struct StepParts {
     double priced_ms = 0.0;  // price_ms(0, 0): the step_compute_ms built from them (another value there drops them)
     double hbm_bytes_per_ms = 0.0;
@@ -52,15 +52,12 @@ struct PrefillStepSpeeds {
     double gemm_compute_ms = 0.0;
     double weight_bytes = 0.0;  // weight bytes the GEMM term reads from device memory
     double act_bytes = 0.0;     // activation bytes beside them: never credited
-    bool has_cpu_cold = false;
-    double cpu_cold_ms = 0.0;   // CPU cold experts: overlap the GPU GEMM term only
     double floor_ms = 0.0;      // launch floor
     double price_ms(double weight_credit_bytes, double kv_credit_bytes) const {
       const double kv = kv_credit_bytes > 0.0 ? larger(0.0, kv_bytes - kv_credit_bytes) : kv_bytes;
       const double weights = weight_credit_bytes > 0.0 ? larger(0.0, weight_bytes - weight_credit_bytes) : weight_bytes;
       const double attn_ms = larger(attn_compute_ms, kv / hbm_bytes_per_ms);
-      const double ffn_gpu_ms = larger(gemm_compute_ms, (weights + act_bytes) / hbm_bytes_per_ms);
-      const double ffn_ms = has_cpu_cold ? larger(ffn_gpu_ms, cpu_cold_ms) : ffn_gpu_ms;
+      const double ffn_ms = larger(gemm_compute_ms, (weights + act_bytes) / hbm_bytes_per_ms);
       return larger(attn_ms + ffn_ms + floor_ms, 1e-4);
     }
     static double larger(double a, double b) { return a < b ? b : a; }  // std::max's argument order and NaN rule

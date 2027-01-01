@@ -1,8 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Which layers' cold experts the CPU computes from their pinned host copies, beside the GPU's hot ones.  A user's
-// request takes every layer the CPU can run; an automatic split is taken only where it wins at one row and at the
-// round's rows alike, on arithmetic that is the GPU's bit for bit (Gate 4), and hands the backend the costs it splits
-// each round by: how many distinct cold experts a round has is not known until its routers finish.
+// request takes every layer the CPU can run, and every cold expert of a round its mailbox carries; an automatic split
+// is taken only where it wins at one row and at the round's rows alike, on arithmetic that is the GPU's bit for bit
+// (Gate 4), and hands the backend the costs it splits each round by: how many distinct cold experts a round has is not
+// known until its routers finish.
 #include <algorithm>
 #include <cmath>
 
@@ -36,20 +37,22 @@ struct SplitPrice {
 
 class ColdSplits {
  public:
-  ColdSplits(const DecodeTask& t, DecodeDraft* d) : t_(t), d_(d), speeds_(*t.problem.req.speeds) {}
+  ColdSplits(const DecodeTask& t, DecodeDraft* d)
+      : t_(t), d_(d), speeds_(*t.problem.req.speeds), forced_(t.work().force_host_compute) {}
 
-  // The layers whose split wins, their costs stated in the plan.
+  // The layers the CPU takes part in and what it costs each of their steps (DecodeDraft::split_ms): all of them where
+  // the user asks, else those whose split wins, their costs stated in the plan.
   std::unordered_set<int> choose() {
-    if (speeds_.cache_split_measured)
+    if (!forced_ && speeds_.cache_split_measured)
       for (const auto& [layer, top_k] : d_->caches) price_cache_misses(layer, top_k);
     for (size_t s = 0; s < t_.manifest().steps.size(); ++s) price_step(s);
     std::unordered_set<int> won;
     for (const auto& [layer, l] : layers_) {
       const bool wins = l.split_one_ms < l.gpu_one_ms &&
                         (t_.problem.rows == 1 || l.split_round_ms <= l.gpu_round_ms * 1.02);
-      if (!wins) continue;
+      if (!forced_ && !wins) continue;
       won.insert(layer);
-      state_split(layer, l.costs);
+      if (!forced_) state_split(layer, l.costs);
     }
     return won;
   }
@@ -95,8 +98,9 @@ class ColdSplits {
   void price_step(size_t s) {
     const interfaces::ResourceStep& step = t_.manifest().steps[s];
     const int layer = layer_of(step);
-    if (layer < 0 || !speeds_.cold_cpu_auto_eligible(layer)) return;
+    if (layer < 0 || !(forced_ ? speeds_.cold_cpu_executable(layer) : speeds_.cold_cpu_auto_eligible(layer))) return;
     if (d_->caches.count(layer) != 0) return;  // its rounds bring the experts they miss to the device
+    Layer& l = layers_[layer];
     const int rows = t_.problem.rows;
     const StepWorkEstimate one_row = rows == 1 ? t_.facts.step_work[s] : t_.facts.work_at(s, 1);
     const double top_k = double(std::max(one_row.moe_top_k, 1));
@@ -128,9 +132,7 @@ class ColdSplits {
     }
     if (!(one.cold_bytes > 0.0 && one.cold_experts > 0.0)) return;
     const double cold_part = std::clamp(cold_share / std::max(cold_share + hot_share, 1e-9), 0.0, 1.0);
-    const auto [it, inserted] = layers_.try_emplace(layer);
-    Layer& l = it->second;
-    if (inserted)
+    if (!l.costs.gpu_read_ns)
       l.costs = speeds_.cold_split_costs(one.cold_bytes / one.cold_experts, one_row.moe_flops_per_route,
                                          one_row.moe_hidden);
     const SplitPrice alone = price(1, one, one_row, cold_part, l.costs);
@@ -152,38 +154,27 @@ class ColdSplits {
     const double gemm = std::max(speeds_.effective_flops_per_ms(rows), 1.0);
     const double cold_routes = double(rows) * cold_part * top_k;
     const double hot_routes = double(rows) * (1.0 - cold_part) * top_k;
-    const uint64_t handoff =
-        one_row.moe_hidden > 0
-            ? uint64_t(std::llround(2.0 * std::min(double(rows), cold_routes) * double(one_row.moe_hidden) * 2.0))
-            : uint64_t(rows) * 4096ull;
     SplitPrice p;
     p.hot_ms = std::max(reads.hot_bytes / hbm, hot_routes * one_row.moe_flops_per_route / gemm);
-    const ColdMoeCost read = speeds_.price_cold_moe_ms(rows, p.hot_ms, reads.cold_bytes,
-                                                       cold_routes * one_row.moe_flops_per_route, reads.cold_experts,
-                                                       handoff, /*allow_cpu_compute=*/false);
-    p.gpu_ms = std::min(read.gpu_mapped_ms, read.gpu_gather_ms);
-    p.split_ms = HardwareSpeeds::expected_split_ms(costs, rows, int(top_k), reads.cold_experts, cold_routes, p.hot_ms);
+    p.gpu_ms = speeds_.price_cold_read_ms(p.hot_ms, reads.cold_bytes, reads.cold_experts);
+    p.split_ms = HardwareSpeeds::expected_split_ms(costs, rows, int(top_k), reads.cold_experts, cold_routes, p.hot_ms,
+                                                   forced_);
     return p;
   }
 
   const DecodeTask& t_;
   DecodeDraft* d_;
   const HardwareSpeeds& speeds_;
+  const bool forced_;  // the user's choice (WorkBatch::force_host_compute)
   std::unordered_map<int, Layer> layers_;
 };
 
 std::unordered_set<int> cpu_layers(const DecodeTask& t, DecodeDraft* d) {
   const HardwareSpeeds* sp = t.problem.req.speeds;
   if (!sp) return {};
-  if (t.work().force_host_compute) {
-    std::unordered_set<int> layers;
-    for (const ResourceObject& o : t.manifest().objects)
-      if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer && is_candidate(*d, o.id) &&
-          sp->cold_cpu_executable(o.owner.index))
-        layers.insert(o.owner.index);
-    return layers;
-  }
-  if (!t.work().allow_host_compute || !sp->cpu_cold_bit_exact_with_gpu || !(sp->cpu_cold_bytes_per_ms > 0.0)) return {};
+  const bool automatic =
+      t.work().allow_host_compute && sp->cpu_cold_bit_exact_with_gpu && sp->cpu_cold_bytes_per_ms > 0.0;
+  if (!automatic && !t.work().force_host_compute) return {};
   return ColdSplits(t, d).choose();
 }
 

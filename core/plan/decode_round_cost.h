@@ -15,7 +15,7 @@
 //     its first rounds;
 //   * cold experts where the placement put them: run on the CPU (ObjectLocation::host_compute) at the CPU/GPU split's
 //     expected time over the hot GPU work (HardwareSpeeds::expected_split_ms over the plan's cold split, the overlap,
-//     not their serial sum), read in place over PCIe from pinned RAM (price_cold_moe_ms: the faster of mapped reads
+//     not their serial sum), read in place over PCIe from pinned RAM (price_cold_read_ms: the faster of mapped reads
 //     and a gather), or staged from pageable RAM (one copy per hit group);
 //   * dense layers off the device by their path (dense_offload.h): the MLP the CPU runs at T_cpu(rows), which climbs
 //     with the rows past the CPU's memory rate; a streamed layer, or a CPU layer's rest, where its copy outlasts what

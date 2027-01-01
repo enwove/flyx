@@ -1531,7 +1531,7 @@ void test_dflash2_host_codebooks_placement() {
           "tight VRAM: offloading DFlash2 selector codebooks reclaims >= 200 MiB for hot target experts");
   }
 
-  // 2. Tight VRAM with knapsack DP fallback (force_host_compute): same host_read placement for selector codebooks.
+  // 2. Tight VRAM, the cold experts asked onto the CPU: same host_read placement for selector codebooks.
   {
     UnifiedPlanner planner;
     PlanRequest sr = sparse_rig->req;
@@ -1541,12 +1541,12 @@ void test_dflash2_host_codebooks_placement() {
     sr.work.rows = 8;
     sr.work.pos_begin = 2048;
     const UnifiedPlan sp = planner.solve_decode_layout(sr, sr.work.post_ctx(), /*use_cache=*/false);
-    check(sp.ok && sp.manifest, "tight VRAM DP-fallback DFlash2 decode plan ok: " + sp.error);
+    check(sp.ok && sp.manifest, "tight VRAM, CPU experts: DFlash2 decode plan ok: " + sp.error);
     const int p0 = find_part(*sp.manifest, 0), p3 = find_part(*sp.manifest, 3);
     check(p0 >= 0 && p3 >= 0 && sp.walk_plan.keep[size_t(p3)] == Keep::host_read &&
               sp.walk_plan.host_tier[size_t(p3)] == FLYX_RES_HOST_PINNED &&
               sp.walk_plan.keep[size_t(p0)] == Keep::resident,
-          "tight VRAM DP-fallback: selector codebooks in pinned Keep::host_read, dense shared part resident");
+          "tight VRAM, CPU experts: selector codebooks in pinned Keep::host_read, dense shared part resident");
   }
 
   // 3. Ample VRAM budget: selector codebooks stay GPU-resident automatically (no hardcoded host placement).
@@ -1869,12 +1869,11 @@ void test_drafter_weights_by_draft_share() {
         "draft share: a cached layout of one share or read rows is not served for another");
 }
 
-// An MTP's own routed experts (an expert layer past the target's, which only its draft round reads) in the knapsack
-// fallback (a forced CPU split, which the search leaves to it): valued at the experts a row routes to by its MoE node,
-// as the search values them.  The model's 8 layers route to 2 of 32 experts, the MTP to 8 of 32: a round's rows touch
-// more of the MTP's than of a layer's, so on a device that holds part of the experts the MTP's come first, and at
-// draft share 0 none of them is held.
-void test_drafter_experts_in_the_fallback() {
+// An MTP's own routed experts (an expert layer past the target's, which only its draft round reads) where the user asks
+// the cold experts onto the CPU: valued at the experts a row routes to by its MoE node.  The model's 8 layers route to
+// 2 of 32 experts, the MTP to 8 of 32: a round's rows touch more of the MTP's than of a layer's, so on a device that
+// holds part of the experts the MTP's come first, and at draft share 0 none of them is held.
+void test_drafter_experts_by_their_own_routes() {
   MoeShape sh;
   sh.layers = 8;
   sh.experts = 32;
@@ -1939,14 +1938,15 @@ void test_drafter_experts_in_the_fallback() {
   const PlanRequest drafting = request(1.0), plain = request(0.0);
   const UnifiedPlan one = planner.solve_decode_layout(drafting, drafting.work.post_ctx(), /*use_cache=*/false);
   const UnifiedPlan zero = planner.solve_decode_layout(plain, plain.work.post_ctx(), /*use_cache=*/false);
-  check(one.ok && one.manifest && zero.ok && zero.manifest, "fallback: both shares solved: " + one.error + zero.error);
+  check(one.ok && one.manifest && zero.ok && zero.manifest,
+        "CPU experts: both shares solved: " + one.error + zero.error);
   if (!one.manifest || !zero.manifest) return;
   const double mtp = held_share(one, true), layers = held_share(one, false);
   check(mtp == 1.0 && layers > 0.0 && layers < 1.0,
-        "fallback, share 1: the MTP's experts, top-8, held before the layers' top-2 (" + std::to_string(mtp) +
+        "CPU experts, share 1: the MTP's experts, top-8, held before the layers' top-2 (" + std::to_string(mtp) +
             " of the MTP's, " + std::to_string(layers) + " of the layers')");
   check(held_share(zero, true) == 0.0 && held_share(zero, false) > layers,
-        "fallback, share 0: none of the MTP's held, their room to the layers' (" +
+        "CPU experts, share 0: none of the MTP's held, their room to the layers' (" +
             std::to_string(held_share(zero, false)) + ")");
 }
 
@@ -2698,8 +2698,7 @@ void test_settled_decode_layout_guards() {
     // Over a link faster than device memory the K/V read whole in place costs less late in a bucket, where the
     // device's reads have grown: a layout whose K/V stays on the device by one position's prices is solved at another.
     // The device reads the K/V the position sees (as the engine's step work model prices it), the previous layout
-    // hosted the K/V, and every weight's host copy is pageable (over such a link one read in place saves a round
-    // nothing).
+    // hosted the K/V, and no weight's host copy is pinned (over such a link one read in place costs a round nothing).
     SettledCase c(Kv::native_indexer, /*native_read_share=*/1);
     c.rig.hw.host_read_bytes_per_ms = 5.0 * c.rig.hw.gpu_hbm_bytes_per_ms;
     c.rig.req.estimate_step_work = [](const ResourceManifest& m, int s, int, int64_t ctx) {
@@ -2713,8 +2712,7 @@ void test_settled_decode_layout_guards() {
     for (const interfaces::ResourceObject& o : plain.manifest->objects)
       if (is_weight_object_kind(o.kind)) weights.insert(o.key);
     const auto held = [&](PlanRequest& r) {
-      r.state.host_tiers_fixed = true;
-      r.state.fixed_host_pageable_keys = weights;
+      r.state.pageable_weights_only = true;
       r.state.prev_decode_resident_keys = weights;
     };
     UnifiedPlanner planner;
@@ -4815,7 +4813,7 @@ int main(int argc, char** argv) {
   test_holds_all_of();
   test_layout_move_lays_out_cpu_mlps();
   test_drafter_weights_by_draft_share();
-  test_drafter_experts_in_the_fallback();
+  test_drafter_experts_by_their_own_routes();
   test_sequential_drafter_steps_priced_a_draft();
   test_drafter_picks_priced_through_the_target_head();
   test_what_a_layout_holds();

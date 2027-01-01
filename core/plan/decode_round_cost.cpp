@@ -244,27 +244,21 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
     if (rr.cpu_b > 0.0 && rr.cpu_experts > 0.0) {
       const double cold_frac = rr.share_sum > 0.0 ? std::clamp(rr.cpu_share / rr.share_sum, 0.0, 1.0) : 0.0;
       const double cold_routes = double(r) * double(top_k) * cold_frac;
-      const double cold_flops = cold_routes * fpr;
       const double hot_gpu_ms =
           std::max(rr.hot_b / hbm_rate, double(r) * double(top_k) * (1.0 - cold_frac) * fpr / gemm_rate);
       flyx_cold_split policy{};
       if (wp && rr.cpu_layer >= 0 && size_t(rr.cpu_layer) < wp->cold_splits.size())
         policy = wp->cold_splits[size_t(rr.cpu_layer)];
-      if (!policy.gpu_read_ns) policy = sp.cold_split_costs(rr.cpu_b / rr.cpu_experts, fpr, w.moe_hidden);
-      const double mixed = HardwareSpeeds::expected_split_ms(policy, r, top_k, rr.cpu_experts, cold_routes, hot_gpu_ms);
+      const bool take_all = !policy.gpu_read_ns;  // the plan states no costs: the user's choice
+      if (take_all) policy = sp.cold_split_costs(rr.cpu_b / rr.cpu_experts, fpr, w.moe_hidden);
       // The split's expected time already holds the hot GPU experts beside the CPU branch: only what it adds past
-      // them is the cold experts' (the planner's split_extra_ms); without a split policy the roofline takes them.
-      if (std::isfinite(mixed)) {
-        const double add = std::max(0.0, mixed - hot_gpu_ms);
-        step_ms += add;
-        extra_ms += add;
-      } else {
-        w.cold_weight_bytes += rr.cpu_b;
-      }
-      w.cold_flops += cold_flops;
-      w.compute_flops = std::max(w.attn_flops, w.compute_flops - cold_flops);
-      w.row_handoff_bytes +=
-          w.moe_hidden > 0 ? 2.0 * std::min(double(r), cold_routes) * double(w.moe_hidden) * 2.0 : 4096.0;
+      // them is the cold experts' (the planner's DecodeDraft::split_ms).
+      const double add = std::max(0.0, HardwareSpeeds::expected_split_ms(policy, r, top_k, rr.cpu_experts, cold_routes,
+                                                                         hot_gpu_ms, take_all) -
+                                           hot_gpu_ms);
+      step_ms += add;
+      extra_ms += add;
+      w.compute_flops = std::max(w.attn_flops, w.compute_flops - cold_routes * fpr);
     }
     double copy_ms = 0.0, cpu_mlp_ms = 0.0;
     for (const ResourceObject* o : dense_off) {
@@ -297,10 +291,7 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
       extra_ms += add;
     }
     if (rr.pinned_b > 0.0) {
-      const ColdMoeCost gc = sp.price_cold_moe_ms(r, /*hot_gpu_ms=*/0.0, rr.pinned_b, /*cold_flops=*/0.0,
-                                                  rr.pinned_experts, /*row_handoff_bytes=*/0,
-                                                  /*allow_cpu_compute=*/false);
-      const double add = std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms);
+      const double add = sp.price_cold_read_ms(/*hot_ms=*/0.0, rr.pinned_b, rr.pinned_experts);
       step_ms += add;
       extra_ms += add;
     }
@@ -376,12 +367,8 @@ DrafterReadPrice price_drafter_reads(const DecodeRoundModel& model) {
     // The CPU runs no drafter's experts: any it was given are read in place as pinned ones.
     double ms = rr.hot_b / hbm_rate + rr.staged_ms;
     const double in_place_b = rr.pinned_b + rr.cpu_b;
-    if (in_place_b > 0.0) {
-      const ColdMoeCost gc = sp.price_cold_moe_ms(step_rows, /*hot_gpu_ms=*/0.0, in_place_b, /*cold_flops=*/0.0,
-                                                  std::max(rr.pinned_experts + rr.cpu_experts, 1.0),
-                                                  /*row_handoff_bytes=*/0, /*allow_cpu_compute=*/false);
-      ms += std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms);
-    }
+    if (in_place_b > 0.0)
+      ms += sp.price_cold_read_ms(/*hot_ms=*/0.0, in_place_b, std::max(rr.pinned_experts + rr.cpu_experts, 1.0));
     out.experts_ms += ms;
   }
 

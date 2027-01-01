@@ -341,15 +341,7 @@ PrefillStepSpeeds::StepParts HardwareSpeeds::step_compute_parts(const StepWorkEs
   p.weight_bytes = std::max(0.0, work.weight_read_bytes);
   p.act_bytes = std::max(0.0, work.act_bytes);
 
-  // Attention (KV read + SDPA) runs sequentially before the MoE router; only GPU hot FFN/MoE overlaps CPU cold MoE.
   p.floor_ms = std::max(0.0, gpu_launch_overhead_ms) * double(std::max(work.launch_count, 1));
-  if (work.cold_weight_bytes > 0.0) {
-    // CPU cold experts overlap only with GPU hot FFN/MoE (never with Attention's preceding KV read).
-    p.has_cpu_cold = true;
-    p.cpu_cold_ms = price_host_compute_ms(uint64_t(std::ceil(work.cold_weight_bytes)),
-                                          uint64_t(std::ceil(std::max(0.0, work.row_handoff_bytes))),
-                                          std::max(0.0, work.cold_flops));
-  }
   p.priced_ms = p.price_ms(0.0, 0.0);
   return p;
 }
@@ -375,57 +367,6 @@ double HardwareSpeeds::price_host_read_ms(uint64_t read_in_place_bytes) const {
   return double(read_in_place_bytes) / rate;
 }
 
-flyx_cold_split HardwareSpeeds::cold_split_costs(double bytes, double flops, int hidden) const {
-  flyx_cold_split out{};
-  const double gpu = mapped_read_bytes_per_ms();
-  if (!(bytes > 0 && gpu > 0 && cpu_cold_bytes_per_ms > 0)) return out;
-  auto ns = [](double ms) { return uint32_t(std::clamp(std::round(ms * 1e6), 0.0, double(UINT32_MAX))); };
-  out.gpu_read_ns = ns(bytes / gpu);
-  out.cpu_read_ns = ns(bytes / cpu_cold_bytes_per_ms);
-  out.resident_ns = ns(bytes / std::max(1.0, gpu_hbm_bytes_per_ms));
-  out.gpu_route_ns = ns(flops / std::max(1.0, effective_flops_per_ms(1)));
-  if (cpu_cold_flops_per_ms > 0) out.cpu_route_ns = ns(flops / cpu_cold_flops_per_ms);
-  out.wake_ns = ns(std::max(0.045, gpu_launch_overhead_ms * 3));
-  out.serial_ns = ns(std::max(0.035, gpu_launch_overhead_ms * 5));
-  out.row_transfer_ns = ns((hidden > 0 ? 4.0 * hidden : 4096.0) / std::max(1.0, pcie_h2d_bytes_per_ms));
-  // A plan cannot change the worker count of an already running model. Price only its nearest measured point.
-  int nearest = std::numeric_limits<int>::max();
-  for (const auto& pt : ddr_contention_curve) {
-    if (pt.cpu_threads <= 0 || !(pt.gpu_read_bytes_per_ms > 0 && pt.cpu_read_bytes_per_ms > 0)) continue;
-    const int delta = std::abs(pt.cpu_threads - cold_worker_threads);
-    if (delta >= nearest) continue;
-    nearest = delta;
-    out.shared_gpu_ns = ns(bytes / std::min(gpu, pt.gpu_read_bytes_per_ms));
-    out.shared_cpu_ns = ns(bytes / std::min(cpu_cold_bytes_per_ms, pt.cpu_read_bytes_per_ms));
-  }
-  return out;
-}
-
-// Price the same integer choices as the device. Before routing we know only means. Distribute
-// repeated rows evenly for this estimate; the device uses the actual sorted histogram instead.
-double HardwareSpeeds::expected_split_ms(const flyx_cold_split& p, int rows, int top_k, double mean, double routes, double hot_ms) {
-  const int total = rows * top_k;
-  if (!(mean > 0) || !p.gpu_read_ns || !p.cpu_read_ns) return std::numeric_limits<double>::infinity();
-  const auto price = [&](int n) {
-    if (!n) return hot_ms + p.serial_ns * 1e-6;
-    const int pairs = std::clamp(int(std::lround(n * routes / mean)), n, std::min(total, rows * n));
-    const int hot_pairs = total - pairs;
-    const int hot = std::min(hot_pairs, int(std::lround(hot_ms * 1e6 / std::max(1u, p.resident_ns))));
-    int jobs[8]{};
-    const int cap = std::min(n, 8);
-    for (int j = 0; j < cap; ++j) jobs[j] = pairs / n + (j >= n - pairs % n);
-    const int k = cold_split::choose(p, rows, hot, hot_pairs, n, pairs, jobs, cap);
-    const int taken = std::accumulate(jobs, jobs + k, 0);
-    // A published policy still launches the handoff kernels when this visit stays entirely on the GPU.
-    return (cold_split::cost(p, rows, hot, hot_pairs, n, pairs, k, taken) + (k ? 0 : p.serial_ns)) * 1e-6;
-  };
-  // Interpolate the two adjacent integer counts. A clipped Poisson tail would
-  // underprice the GPU even when every route is cold and zero jobs go to the CPU.
-  const double bounded = std::min(mean, double(total));
-  const int lo = int(bounded);
-  return lo == bounded ? price(lo) : std::lerp(price(lo), price(lo + 1), bounded - lo);
-}
-
 namespace {
 
 // The CPU's one-row read of weights in host memory (bytes/ms).
@@ -441,6 +382,58 @@ double host_handoff_ms(const HardwareSpeeds& sp, uint64_t row_handoff_bytes) {
 }
 
 }  // namespace
+
+flyx_cold_split HardwareSpeeds::cold_split_costs(double bytes, double flops, int hidden) const {
+  flyx_cold_split out{};
+  const double gpu = mapped_read_bytes_per_ms(), cpu = host_compute_bytes_per_ms(*this);
+  if (!(bytes > 0 && gpu > 0)) return out;
+  auto ns = [](double ms) { return uint32_t(std::clamp(std::round(ms * 1e6), 0.0, double(UINT32_MAX))); };
+  out.gpu_read_ns = ns(bytes / gpu);
+  out.cpu_read_ns = ns(bytes / cpu);
+  out.resident_ns = ns(bytes / std::max(1.0, gpu_hbm_bytes_per_ms));
+  out.gpu_route_ns = ns(flops / std::max(1.0, effective_flops_per_ms(1)));
+  if (cpu_cold_flops_per_ms > 0) out.cpu_route_ns = ns(flops / cpu_cold_flops_per_ms);
+  out.wake_ns = ns(std::max(0.045, gpu_launch_overhead_ms * 3));
+  out.serial_ns = ns(std::max(0.035, gpu_launch_overhead_ms * 5));
+  out.row_transfer_ns = ns((hidden > 0 ? 4.0 * hidden : 4096.0) / std::max(1.0, pcie_h2d_bytes_per_ms));
+  // A plan cannot change the worker count of an already running model. Price only its nearest measured point.
+  int nearest = std::numeric_limits<int>::max();
+  for (const auto& pt : ddr_contention_curve) {
+    if (pt.cpu_threads <= 0 || !(pt.gpu_read_bytes_per_ms > 0 && pt.cpu_read_bytes_per_ms > 0)) continue;
+    const int delta = std::abs(pt.cpu_threads - cold_worker_threads);
+    if (delta >= nearest) continue;
+    nearest = delta;
+    out.shared_gpu_ns = ns(bytes / std::min(gpu, pt.gpu_read_bytes_per_ms));
+    out.shared_cpu_ns = ns(bytes / std::min(cpu, pt.cpu_read_bytes_per_ms));
+  }
+  return out;
+}
+
+// Price the same integer choices as the device. Before routing we know only means. Distribute
+// repeated rows evenly for this estimate; the device uses the actual sorted histogram instead.
+double HardwareSpeeds::expected_split_ms(const flyx_cold_split& p, int rows, int top_k, double mean, double routes,
+                                         double hot_ms, bool take_all) {
+  const int total = rows * top_k;
+  if (!(mean > 0) || !p.gpu_read_ns || !p.cpu_read_ns) return std::numeric_limits<double>::infinity();
+  const auto price = [&](int n) {
+    if (!n) return hot_ms + p.serial_ns * 1e-6;
+    const int pairs = std::clamp(int(std::lround(n * routes / mean)), n, std::min(total, rows * n));
+    const int hot_pairs = total - pairs;
+    const int hot = std::min(hot_pairs, int(std::lround(hot_ms * 1e6 / std::max(1u, p.resident_ns))));
+    int jobs[interfaces::kHybridMaxJobs]{};
+    const int cap = std::min(n, int(std::size(jobs)));
+    for (int j = 0; j < cap; ++j) jobs[j] = pairs / n + (j >= n - pairs % n);
+    const int k = take_all ? cap : cold_split::choose(p, rows, hot, hot_pairs, n, pairs, jobs, cap);
+    const int taken = std::accumulate(jobs, jobs + k, 0);
+    // A published policy still launches the handoff kernels when this visit stays entirely on the GPU.
+    return (cold_split::cost(p, rows, hot, hot_pairs, n, pairs, k, taken) + (k ? 0 : p.serial_ns)) * 1e-6;
+  };
+  // Interpolate the two adjacent integer counts. A clipped Poisson tail would
+  // underprice the GPU even when every route is cold and zero jobs go to the CPU.
+  const double bounded = std::min(mean, double(total));
+  const int lo = int(bounded);
+  return lo == bounded ? price(lo) : std::lerp(price(lo), price(lo + 1), bounded - lo);
+}
 
 std::vector<CpuWidthRate> dense_cpu_widths_of(const flyx_plan_facts& pf) {
   std::vector<CpuWidthRate> widths;
@@ -479,127 +472,15 @@ double HardwareSpeeds::price_dense_cpu_mlp_ms(uint64_t bytes, uint64_t row_hando
   return one_row_ms * per_byte * w.front().bytes_per_ms + host_handoff_ms(*this, row_handoff_bytes);
 }
 
-ColdMoeCost HardwareSpeeds::price_cold_moe_ms(int /*rows*/, double hot_gpu_ms, double cold_distinct_bytes,
-                                              double cold_flops, double expected_cold_experts,
-                                              uint64_t row_handoff_bytes, bool allow_cpu_compute,
-                                              bool force_cpu_compute) const {
-  ColdMoeCost out;
-  const double hot = std::max(0.0, hot_gpu_ms);
-  const double B = std::max(0.0, cold_distinct_bytes);
-  const double F = std::max(0.0, cold_flops);
-  if (B <= 0.0) {
-    out.best = ColdStrategy::gpu_mapped;
-    out.best_ms = out.gpu_mapped_ms = out.gpu_gather_ms = out.cpu_overlap_ms = out.hybrid_split_ms = hot;
-    return out;
-  }
-
-  // Strategy B1: GPU zero-copy mapped read over PCIe (one canonical mapped-read rate).
-  const double v_map = std::max(mapped_read_bytes_per_ms(), kMinRate);
-  const double v_h2d = std::max(pcie_h2d_bytes_per_ms > kMinRate ? pcie_h2d_bytes_per_ms : v_map, kMinRate);
-  out.gpu_mapped_ms = hot + B / v_map;
-
-  // Strategy B2: Side-stream H2D gather into scratch + resident GEMM (only when live probe measured net savings).
-  if (gather_overhead_ms > 0.0 && gather_save_per_cold_ms > 0.0) {
-    const double raw_gather =
-        out.gpu_mapped_ms + gather_overhead_ms - gather_save_per_cold_ms * std::max(0.0, expected_cold_experts);
-    out.gpu_gather_ms = std::max(hot + B / v_h2d, raw_gather);
-  } else {
-    out.gpu_gather_ms = std::numeric_limits<double>::infinity();
-  }
-
-  // Serial GPU-stream kernels required around every hybrid visit (hybrid_publish before hot; hybrid_wait,
-  // hybrid_finish_gu, hybrid_stage_q8_late, hybrid_finish_dn, moe_sum_slots after hot) cannot hide behind hot_gpu_ms.
-  const double serial_hybrid_gpu_ms = is_cpu_backend ? 0.0 : std::max(0.035, gpu_launch_overhead_ms * 5.0);
-
-  // Strategy A: Post-router CPU cold overlap (Gate 4: auto requires cpu_cold_bit_exact_with_gpu).
-  // Evaluate exact discrete Poisson expectation over routed cold experts c = 0..16 whenever E[c] < 12,
-  // because max(hot, t_cpu(c)) is convex (Jensen's inequality otherwise underestimates c>=1 CPU stalls
-  // and misses the serial_hybrid_gpu_ms tax paid on c=0 visits).
-  const bool cpu_eligible = force_cpu_compute || (allow_cpu_compute && cpu_cold_bit_exact_with_gpu);
-  if (cpu_eligible && (cpu_cold_bytes_per_ms > kMinRate || force_cpu_compute)) {
-    const double lambda = expected_cold_experts;
-    if (lambda > 0.0 && lambda < 12.0) {
-      const double b1 = B / lambda;
-      const double f1 = F / lambda;
-      double exp_ms = 0.0;
-      double p_c = std::exp(-lambda);
-      double p_sum = 0.0;
-      constexpr int kPoissonMax = 16;
-      for (int c = 0; c <= kPoissonMax; ++c) {
-        const double prob = (c < kPoissonMax) ? p_c : std::max(0.0, 1.0 - p_sum);
-        p_sum += prob;
-        if (prob > 0.0) {
-          if (c == 0) {
-            exp_ms += prob * (hot + serial_hybrid_gpu_ms);
-          } else {
-            const int k_cpu = std::min(c, interfaces::kHybridMaxJobs);  // the most the backend's mailbox carries
-            const int k_gpu = c - k_cpu;
-            const double t_cpu_c =
-                price_host_compute_ms(uint64_t(std::ceil(double(k_cpu) * b1)), row_handoff_bytes, double(k_cpu) * f1);
-            const double t_gpu_c = hot + (double(k_gpu) * b1) / v_map;
-            exp_ms += prob * (std::max(t_gpu_c, t_cpu_c) + serial_hybrid_gpu_ms);
-          }
-        }
-        p_c *= lambda / double(c + 1);
-      }
-      out.cpu_overlap_ms = exp_ms;
-    } else {
-      const double t_cpu = price_host_compute_ms(uint64_t(std::ceil(B)), row_handoff_bytes, F);
-      out.cpu_overlap_ms = std::max(hot, t_cpu) + serial_hybrid_gpu_ms;
-    }
-  } else {
-    out.cpu_overlap_ms = std::numeric_limits<double>::infinity();
-  }
-
-  // Strategy C (M4): Concurrent CPU + GPU split over shared host DDR contention curve.
-  // Only physically realizable when >= 2 discrete cold experts are expected (1 expert cannot split across GPU & CPU).
-  out.hybrid_split_ms = std::numeric_limits<double>::infinity();
-  if (cpu_eligible && !ddr_contention_curve.empty() && expected_cold_experts >= 1.5) {
-    const double xfer_rate = std::max(pcie_h2d_bytes_per_ms, kMinRate);
-    const double wake_floor = is_cpu_backend ? 0.0 : std::max(0.045, gpu_launch_overhead_ms * 3.0);
-    const double handoff_base = (row_handoff_bytes > 0 ? double(row_handoff_bytes) / xfer_rate : 0.0) + wake_floor;
-    for (const auto& pt : ddr_contention_curve) {
-      if (pt.cpu_threads <= 0 || !(pt.gpu_read_bytes_per_ms > kMinRate) || !(pt.cpu_read_bytes_per_ms > kMinRate))
-        continue;
-      const double vg = pt.gpu_read_bytes_per_ms;
-      const double vc_eff =
-          (cpu_cold_bytes_per_ms > kMinRate) ? std::min(pt.cpu_read_bytes_per_ms, cpu_cold_bytes_per_ms)
-                                             : pt.cpu_read_bytes_per_ms;
-      const double t_gpu_full = B / vg;
-      const double t_cpu_work_full =
-          std::max(B / std::max(vc_eff, kMinRate),
-                   (F > 0.0 && cpu_cold_flops_per_ms > kMinRate) ? (F / cpu_cold_flops_per_ms) : 0.0);
-      // Solve hot + (1 - a) * t_gpu_full == a * t_cpu_work_full + handoff_base for a in (0, 1).
-      const double denom = t_gpu_full + t_cpu_work_full;
-      if (!(denom > kMinRate)) continue;
-      const double alpha = std::clamp((hot + t_gpu_full - handoff_base) / denom, 0.05, 0.95);
-      const double t_g = hot + (1.0 - alpha) * t_gpu_full;
-      const double t_c = alpha * t_cpu_work_full + handoff_base;
-      const double t_split = std::max(t_g, t_c) + serial_hybrid_gpu_ms;
-      out.hybrid_split_ms = std::min(out.hybrid_split_ms, t_split);
-    }
-  }
-
-  if (force_cpu_compute) {
-    out.best = ColdStrategy::cpu_overlap;
-    out.best_ms = out.cpu_overlap_ms;
-    return out;
-  }
-  out.best = ColdStrategy::gpu_mapped;
-  out.best_ms = out.gpu_mapped_ms;
-  if (out.gpu_gather_ms < out.best_ms) {
-    out.best = ColdStrategy::gpu_gather;
-    out.best_ms = out.gpu_gather_ms;
-  }
-  if (out.cpu_overlap_ms < out.best_ms) {
-    out.best = ColdStrategy::cpu_overlap;
-    out.best_ms = out.cpu_overlap_ms;
-  }
-  if (out.hybrid_split_ms < out.best_ms) {
-    out.best = ColdStrategy::hybrid_split;
-    out.best_ms = out.hybrid_split_ms;
-  }
-  return out;
+double HardwareSpeeds::price_cold_read_ms(double hot_ms, double bytes, double experts) const {
+  const double hot = std::max(0.0, hot_ms);
+  if (!(bytes > 0.0)) return hot;
+  const double mapped_rate = std::max(mapped_read_bytes_per_ms(), kMinRate);
+  const double in_place = hot + bytes / mapped_rate;
+  if (!(gather_overhead_ms > 0.0 && gather_save_per_cold_ms > 0.0)) return in_place;
+  const double copy_rate = pcie_h2d_bytes_per_ms > kMinRate ? pcie_h2d_bytes_per_ms : mapped_rate;
+  const double gathered = in_place + gather_overhead_ms - gather_save_per_cold_ms * std::max(0.0, experts);
+  return std::min(in_place, std::max(hot + bytes / copy_rate, gathered));
 }
 
 TransitionTiming HardwareSpeeds::price_transition_components(const TransitionBytes& tr) const {
