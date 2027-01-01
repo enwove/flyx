@@ -292,7 +292,7 @@ std::vector<StepSpan> collect_arena_writes(const TranslatedPlan& tp, ActiveFn&& 
   add_pieces(tp.lists.pull_before_first, 0);
   for (size_t si = 0; si < tp.lists.steps.size(); ++si) {
     const auto& st = tp.lists.steps[si];
-    if (tp.ws_active && st.workspace_bytes > 0 && st.workspace_arena_offset != kNoArenaOffset) {
+    if (tp.ws_active && st.has_workspace()) {
       writes.push_back({st.workspace_arena_offset, st.workspace_arena_offset + st.workspace_bytes, int(si)});
     }
     add_pieces(st.allocate, int(si));
@@ -1659,9 +1659,7 @@ void PhaseSwitch::commit_bindings() {
   rt_.plan_sub_rows_ = plan_.sub_rows;
   rt_.plan_order_ = plan_.order;
   rt_.plan_phase_ = plan_.phase;
-  rt_.workspace_in_arena_ =
-      (!plan_.loads() && tp_.ws_active && tp_.saw_ws_in_arena && !tp_.saw_ws_outside_arena &&
-       rt_.workspace_id_ >= 0 && tp_.arena_end > 0);
+  rt_.workspace_in_arena_ = tp_.saw_ws_in_arena && rt_.workspace_id_ >= 0 && tp_.arena_end > 0;
   rt_.carried_prefill_bytes_ = tp_.carried_bytes;
   rt_.has_plan_ = true;
   rt_.active_session_ = plan_.session_id;

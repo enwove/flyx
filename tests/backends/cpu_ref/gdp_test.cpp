@@ -225,12 +225,12 @@ class Run {
       error = std::string("open: ") + api_->last_error();
       return;
     }
+    const std::vector<flyx_node> pre = {{FLYX_NODE_RUN, GdpModel::kEmbed, 0, 0}, {FLYX_NODE_RUN, GdpModel::kGdn, 0, 0},
+                                        {FLYX_NODE_RUN, GdpModel::kHead, 1, 0}};
     if (place_) {
-      error = flyx::test::place_resident(api_, bm_, {GdpModel::kEmbed, kPassRows, kRoundRows, kContext}, &placed_);
+      error = flyx::test::place_resident(api_, bm_, pre, {GdpModel::kEmbed, kPassRows, kRoundRows, kContext}, &placed_);
       if (!error.empty()) return;
     }
-    const flyx_node pre[] = {{FLYX_NODE_RUN, GdpModel::kEmbed, 0, 0}, {FLYX_NODE_RUN, GdpModel::kGdn, 0, 0},
-                             {FLYX_NODE_RUN, GdpModel::kHead, 1, 0}};
     const flyx_node plain[] = {{FLYX_NODE_RUN, GdpModel::kEmbed, 0, 0}, {FLYX_NODE_RUN, GdpModel::kGdn, 0, 0},
                                {FLYX_NODE_RUN, GdpModel::kHead, 0, 0}, {FLYX_NODE_ACCEPT, -1, 0, 0},
                                {FLYX_NODE_COMMIT, -1, 0, 0}};
@@ -238,7 +238,7 @@ class Run {
                                {FLYX_NODE_RUN, GdpModel::kGdn, 0, 0},  {FLYX_NODE_RUN, GdpModel::kHead, 0, 0},
                                {FLYX_NODE_ACCEPT, -1, 2, 0},          {FLYX_NODE_COMMIT, -1, 0, 0}};
     flyx_program p{};
-    p.phase = FLYX_PHASE_PREFILL, p.max_rows = kPassRows, p.n_nodes = 3, p.nodes = pre;
+    p.phase = FLYX_PHASE_PREFILL, p.max_rows = kPassRows, p.n_nodes = 3, p.nodes = pre.data();
     flyx_program r{};
     r.phase = FLYX_PHASE_ROUND, r.max_rows = 1, r.n_nodes = 5, r.nodes = plain;
     flyx_program d{};

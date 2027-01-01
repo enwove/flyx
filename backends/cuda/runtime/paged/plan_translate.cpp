@@ -211,7 +211,6 @@ class PlanTranslator {
     tp_.ws_active = (rt_.active_classes_mask_ & object_class_bit(ObjectClass::workspace)) != 0;
     PlanSteps steps = read_plan_steps(plan_, objects, arena, granule_, tp_.ws_active);
     tp_.saw_ws_in_arena = steps.workspace_in_arena;
-    tp_.saw_ws_outside_arena = steps.workspace_outside_arena;
     // A decode plan's arena is its dense ring's two slots (decode_dense_ring.cpp): mapped with the pool, no piece in it.
     const bool dense_ring = plan_.decodes() && plan_.stream_arena_bytes > 0;
     tp_.arena_end = steps.uses_arena || tp_.carried_bytes > 0 || dense_ring ? arena.end : 0;
@@ -315,8 +314,7 @@ class PlanTranslator {
 
   void fit_device(const PlanObjects& objects, const PlanSteps& steps) {
     const PoolNeed pool = pool_need();
-    size_t outside_pool = size_add(fixed_resident_bytes(tp_.fixed_resident, plan_, objects, granule_),
-                                   steps.outside_workspace_bytes);
+    size_t outside_pool = fixed_resident_bytes(tp_.fixed_resident, plan_, objects, granule_);
     // Ranges mapped step by step are in no list above, only in the peak the plan states.
     if (steps.maps_own_addresses && plan_.peak_bytes > pool.least) {
       outside_pool = std::max(outside_pool, size_t(plan_.peak_bytes) - pool.least);
@@ -327,9 +325,8 @@ class PlanTranslator {
       // A live ceiling can shrink between planning and publication. No old slot has been overwritten yet.
       const size_t peak = size_add(pool.least, outside_pool);
       throw OutOfDeviceMemory("out of memory: paged PagedRuntime::load_plan: simulated device peak (" +
-                              std::to_string(peak) + " B at step " + std::to_string(steps.outside_workspace_step) +
-                              ") exceeds device pool cap (" + std::to_string(limit) + " B) by " +
-                              std::to_string(peak - limit) + " B");
+                              std::to_string(peak) + " B) exceeds device pool cap (" + std::to_string(limit) +
+                              " B) by " + std::to_string(peak - limit) + " B");
     }
     tp_.arena_mapped_target = tp_.device.arena_target(pool.wanted, granule_);
     tp_.peak_dev_bytes = outside_pool + tp_.arena_mapped_target;

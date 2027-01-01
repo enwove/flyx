@@ -160,12 +160,13 @@ class Run {
       error = std::string("open: ") + api_->last_error();
       return;
     }
+    const std::vector<flyx_node> every = {{FLYX_NODE_RUN, m.embed, 0, 0}, {FLYX_NODE_RUN, m.ffn, 0, 0},
+                                          {FLYX_NODE_RUN, m.head, 0, 0}};
     if (place_) {
-      error = flyx::test::place_resident(api_, bm_, {m.embed, kLastRow, kRoundRows, kContext, m.n_experts}, &placed_);
+      error = flyx::test::place_resident(api_, bm_, every, {m.embed, kLastRow, kRoundRows, kContext, m.n_experts},
+                                         &placed_);
       if (!error.empty()) return;
     }
-    const flyx_node every[] = {{FLYX_NODE_RUN, m.embed, 0, 0}, {FLYX_NODE_RUN, m.ffn, 0, 0},
-                               {FLYX_NODE_RUN, m.head, 0, 0}};
     const flyx_node last[] = {{FLYX_NODE_RUN, m.embed, 0, 0}, {FLYX_NODE_RUN, m.ffn, 0, 0},
                               {FLYX_NODE_RUN, m.head, 1, 0}};
     const flyx_node plain[] = {{FLYX_NODE_RUN, m.embed, 0, 0}, {FLYX_NODE_RUN, m.ffn, 0, 0},
@@ -175,7 +176,7 @@ class Run {
                                {FLYX_NODE_RUN, m.ffn, 0, 0}, {FLYX_NODE_RUN, m.head, 0, 0},
                                {FLYX_NODE_ACCEPT, -1, 2, 0}, {FLYX_NODE_COMMIT, -1, 0, 0}};
     flyx_program e{}, l{}, r{}, d{};
-    e.phase = FLYX_PHASE_PREFILL, e.max_rows = place ? kEveryRow : kVocab, e.n_nodes = 3, e.nodes = every;
+    e.phase = FLYX_PHASE_PREFILL, e.max_rows = place ? kEveryRow : kVocab, e.n_nodes = 3, e.nodes = every.data();
     l.phase = FLYX_PHASE_PREFILL, l.max_rows = kLastRow, l.n_nodes = 3, l.nodes = last;
     r.phase = FLYX_PHASE_ROUND, r.max_rows = 1, r.n_nodes = 5, r.nodes = plain;
     d.phase = FLYX_PHASE_ROUND, d.width = 2, d.max_rows = kRoundRows, d.n_nodes = 6, d.nodes = given;

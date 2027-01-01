@@ -27,9 +27,6 @@ struct PlanSteps {
   bool uses_arena = false;             // a piece or a workspace lies in it
   bool maps_own_addresses = false;     // a step maps or releases ranges of an object's own addresses
   bool workspace_in_arena = false;
-  bool workspace_outside_arena = false;
-  size_t outside_workspace_bytes = 0;  // the largest outside the arena, whole granules
-  int outside_workspace_step = 0;
 };
 
 // `with_workspace`: the runtime places the steps' workspaces.

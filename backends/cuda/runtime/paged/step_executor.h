@@ -47,7 +47,8 @@ struct StepEntry {
   int slice = 0;
   int rows = 0;
   size_t workspace_bytes = 0;
-  size_t workspace_arena_offset = kNoArenaOffset;  // byte offset inside streaming arena, or kNoArenaOffset (fixed VA)
+  size_t workspace_arena_offset = kNoArenaOffset;  // where in the streaming arena
+  bool has_workspace() const { return workspace_bytes > 0 && workspace_arena_offset != kNoArenaOffset; }
   std::vector<StepPiece> pull_for_next;
   std::vector<StepPiece> allocate;
   std::vector<StepPiece> write_back;
@@ -57,7 +58,7 @@ struct StepEntry {
 };
 
 struct StepLists {
-  int workspace_object = -1;  // ObjectTable id for the shared fixed-VA step workspace (-1 if none)
+  int workspace_object = -1;  // ObjectTable id the steps' workspaces are bound to (-1 if none)
   int pull_ahead = 1;         // steps ahead to issue pull_for_next pieces (>= 1); step i's pull targets step i+pull_ahead
   int stage_ahead = 0;        // steps before the pull issue a stage is emitted (informational; lists carry timing)
   size_t arena_begin = 0;            // where the arena begins in the pool
@@ -289,7 +290,6 @@ class StepExecutor {
   void drain_stage_workers();
   size_t slot_for_issuer(int64_t issuer) const;
   int find_pull_slot(cudaEvent_t done_event) const;  // ring slot owning done_event, or -1
-  void resize_workspace_for(size_t target_bytes);
   void issue_allocate(const std::vector<StepPiece>& pieces);
   void commit_pending_wb(size_t slot);
   void sync_and_commit_wb_for(const std::vector<StepPiece>& pieces);

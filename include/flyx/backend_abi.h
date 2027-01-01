@@ -1842,7 +1842,8 @@ typedef struct {
   uint32_t release_offset, release_count;
   uint32_t host_release_offset, host_release_count;  /* whole-object host-backing releases after this step */
   uint32_t stage_offset, stage_count;  /* pageable pieces to copy into the pinned staging ring at this step */
-  uint64_t workspace_arena_offset;     /* offset of this step's workspace inside the streaming arena (FLYX_RES_NO_ARENA_OFFSET if outside) */
+  uint64_t workspace_arena_offset;     /* where the step's workspace lies in the streaming arena
+                                        * (FLYX_RES_NO_ARENA_OFFSET: the step has none) */
 } flyx_res_step;
 
 /* A step of a prefill pass and the temporary device memory it runs in (prefill_step_workspaces). */

@@ -160,12 +160,12 @@ int main(int argc, char** argv) {
   std::uniform_int_distribution<int32_t> token(0, DsaModel::kVocab - 1);
   std::vector<int32_t> tokens(kTokens);
   for (int32_t& t : tokens) t = token(rng);
-  const flyx_node every_row[] = {{FLYX_NODE_RUN, DsaModel::kEmbed, 0, 0},
-                                 {FLYX_NODE_RUN, DsaModel::kAttn, 0, 0},
-                                 {FLYX_NODE_RUN, DsaModel::kHead, 0, 0}};
-  const flyx_node last_row[] = {{FLYX_NODE_RUN, DsaModel::kEmbed, 0, 0},
-                                {FLYX_NODE_RUN, DsaModel::kAttn, 0, 0},
-                                {FLYX_NODE_RUN, DsaModel::kHead, 1, 0}};
+  auto pass_of = [](int32_t head_arg) {
+    return std::vector<flyx_node>{{FLYX_NODE_RUN, DsaModel::kEmbed, 0, 0},
+                                  {FLYX_NODE_RUN, DsaModel::kAttn, 0, 0},
+                                  {FLYX_NODE_RUN, DsaModel::kHead, head_arg, 0}};
+  };
+  const std::vector<flyx_node> every_row = pass_of(0), last_row = pass_of(1);
   std::uniform_real_distribution<float> value(-0.25f, 0.25f);
   auto draw = [&](DsaModel& model) {
     for (std::vector<float>& t : model.data)  // in place: the views keep pointing at them
@@ -180,18 +180,19 @@ int main(int argc, char** argv) {
     const int T = int(tokens.size());
     const std::vector<Vec> want = expected(model, tokens, false, float32),
                            dense = expected(model, tokens, true, float32);
+    const std::vector<flyx_node>& pass = last_only ? last_row : every_row;
     flyx_program prefill{};
     prefill.phase = FLYX_PHASE_PREFILL;
     prefill.max_rows = T;
-    prefill.n_nodes = 3;
-    prefill.nodes = last_only ? last_row : every_row;
+    prefill.n_nodes = int32_t(pass.size());
+    prefill.nodes = pass.data();
     flyx_open_options opts{};
     flyx_bmodel* bm = nullptr;
     flyx_plan* plan = nullptr;
     flyx::test::ResidentPlans placed;
     std::string placing;
     if (api->open(&model.desc, &opts, &bm) == 0 && float32)
-      placing = flyx::test::place_resident(api, bm, {DsaModel::kEmbed, T, 1, T + FLYX_MAX_ROWS}, &placed);
+      placing = flyx::test::place_resident(api, bm, pass, {DsaModel::kEmbed, T, 1, T + FLYX_MAX_ROWS}, &placed);
     const bool lowered = bm && placing.empty() && api->lower(bm, &prefill, &plan) == 0;
     if (!lowered) {
       check(false, with + ": the model opens and its prefill lowers (" + (placing.empty() ? api->last_error() :

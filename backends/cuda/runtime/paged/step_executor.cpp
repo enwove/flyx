@@ -808,19 +808,6 @@ void StepExecutor::issue_allocate(const std::vector<StepPiece>& pieces) {
   }
 }
 
-void StepExecutor::resize_workspace_for(size_t target_bytes) {
-  if (!lists_ || lists_->workspace_object < 0) return;
-  const int ws_id = lists_->workspace_object;
-  const auto& rec = table_.get(ws_id);
-  const size_t target_rounded = vmm::round_up(target_bytes, table_.granule());
-  if (target_rounded == rec.mapped_bytes) return;  // zero calls, zero sync
-  if (target_rounded < rec.mapped_bytes && compute_stream_) {
-    // cuMemUnmap is synchronous on the host; wait until prior compute finishes reading the tail being unmapped.
-    CK(cudaStreamSynchronize(compute_stream_));
-  }
-  table_.map_device(ws_id, target_rounded, &stats_.vmm);
-}
-
 namespace {
 
 std::atomic<uint64_t> g_fence_plan_passes{0};
@@ -1050,7 +1037,7 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
     }
     if (evict_bridge_) {
       // The step's compute writes (its workspace and allocations in the arena) wait for evictions of those bytes.
-      if (lists_->workspace_object >= 0 && step.workspace_arena_offset != kNoArenaOffset && step.workspace_bytes)
+      if (lists_->workspace_object >= 0 && step.has_workspace())
         evict_bridge_->wait_evict_fences_for_range(compute_stream_, step.workspace_arena_offset,
                                                    step.workspace_arena_offset + step.workspace_bytes);
       for (const StepPiece& p : step.allocate)
@@ -1058,12 +1045,9 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
           evict_bridge_->wait_evict_fences_for_range(compute_stream_, p.arena_offset, p.arena_offset + p.bytes);
     }
 
-    // 1. Bind per-step workspace inside the pre-mapped transient streaming arena (zero VMM calls) when the walk
-    // packed workspace into the arena, or delta-resize the fixed-VA workspace otherwise.
+    // 1. The step's workspace, at its place in the streaming arena.
     const auto tws0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const bool ws_in_arena = (lists_->workspace_object >= 0 && step.workspace_bytes > 0 &&
-                              step.workspace_arena_offset != kNoArenaOffset);
-    if (ws_in_arena) {
+    if (lists_->workspace_object >= 0 && step.has_workspace()) {
       const int ws_id = lists_->workspace_object;
       const size_t arena_mapped = table_.stream_arena_mapped_bytes();
       if (step.workspace_arena_offset > arena_mapped ||
@@ -1083,8 +1067,6 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
       ws_acq.step = tracking_step_;
       ws_acq.target_step = tracking_step_;
       pass_acquisitions_.push_back(ws_acq);
-    } else {
-      resize_workspace_for(step.workspace_bytes);
     }
 
     // 2. Map write-only / lent pieces for this step (zero H2D).
@@ -1212,8 +1194,7 @@ void StepExecutor::end_step(size_t step_index) {
     const bool has_wb = !step.write_back.empty();
     const bool has_rel = !step.release.empty();
     const bool has_hrel = !step.release_host.empty();
-    const bool ws_in_arena = (lists_->workspace_object >= 0 && step.workspace_bytes > 0 &&
-                              step.workspace_arena_offset != kNoArenaOffset);
+    const bool has_ws = lists_->workspace_object >= 0 && step.has_workspace();
 
     // Two-phase validation for write_back and release BEFORE enqueuing any D2H or mutating any binding/VA.
     if (has_wb) {
@@ -1341,7 +1322,7 @@ void StepExecutor::end_step(size_t step_index) {
       }
     }
 
-    if (has_rel || ws_in_arena) {
+    if (has_rel || has_ws) {
       const bool has_vmm_release = std::any_of(step.release.begin(), step.release.end(), [](const StepPiece& p) {
         return p.bytes && p.arena_offset == kNoArenaOffset;
       });
@@ -1400,7 +1381,7 @@ void StepExecutor::end_step(size_t step_index) {
         ++stats_.release_ops;
         forget_acquisition(p);  // this pass no longer owns the range; abort/finish must not release it again
       }
-      if (ws_in_arena) {
+      if (has_ws) {
         const int ws_id = lists_->workspace_object;
         const StepPiece ws_piece{ws_id, 0, step.workspace_bytes, 0, step.workspace_arena_offset, -1};
         table_.unbind_arena_range(ws_id, 0, step.workspace_bytes, step.workspace_arena_offset);

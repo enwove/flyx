@@ -271,15 +271,11 @@ std::unique_ptr<Run> open_run(const char* backend, const Model& m, int32_t visio
   oo.vision_device = FLYX_VISION_DEV_GPU;
   oo.vision_quant = vision_quant;
   r->succeeded(r->api->open(&m.desc, &oo, &r->bm), "open");
-  if (r->cuda()) r->plans = test::materialize_tiny_vlm(r->api, r->bm, false, r->name);
+  if (r->cuda()) r->plans = test::materialize_tiny_vlm(r->api, r->bm, m.text, r->name);
   const flyx_program vp{FLYX_PHASE_VISION, 0, vision_rows, int32_t(m.tower.program.size()), m.tower.program.data()};
   r->succeeded(r->api->lower(r->bm, &vp, &r->vision), "lower vision");
-  const flyx_node pre[] = {{FLYX_NODE_RUN, 0, 0, 0},
-                           {FLYX_NODE_RUN, 1, 0, 0},
-                           {FLYX_NODE_RUN, 2, 0, 0},
-                           {FLYX_NODE_CONTEXT, 6, 0, 0},
-                           {FLYX_NODE_RUN, 3, 1, 0}};
-  const flyx_program pp{FLYX_PHASE_PREFILL, 0, 128, 5, pre};
+  const std::vector<flyx_node> pre = m.text.prefill_program();
+  const flyx_program pp{FLYX_PHASE_PREFILL, 0, 128, int32_t(pre.size()), pre.data()};
   r->succeeded(r->api->lower(r->bm, &pp, &r->prefill), "lower prefill");
   for (const int width : {0, 3}) {
     std::vector<flyx_node> rn;

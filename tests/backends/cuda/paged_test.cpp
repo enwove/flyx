@@ -503,7 +503,7 @@ void test_async_overlap_untimed_and_deferred_timing() {
   constexpr int kSteps = 5;
 
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
-  table.ensure_stream_arena(2 * w_bytes);  // double-buffered arena slots at 0 and w_bytes
+  table.ensure_stream_arena(3 * w_bytes);  // double-buffered slots at 0 and w_bytes, then the workspace
   std::vector<int> w_ids(kSteps, -1);
   for (int i = 0; i < kSteps; ++i) {
     ObjectDesc d;
@@ -531,6 +531,7 @@ void test_async_overlap_untimed_and_deferred_timing() {
   for (int i = 0; i < kSteps; ++i) {
     StepEntry e;
     e.workspace_bytes = w_bytes;
+    e.workspace_arena_offset = 2 * w_bytes;
     if (i == 0) {
       e.pull_for_next.push_back({w_ids[1], 0, w_bytes, 0, w_bytes});
       e.release.push_back({w_ids[0], 0, w_bytes, 0, 0});
@@ -581,8 +582,8 @@ void test_async_overlap_untimed_and_deferred_timing() {
     EXPECT(host_results[3] == 40011u);
     EXPECT(host_results[4] == 50011u);
     EXPECT(table.stream_arena_live_bytes() == 0);
-    EXPECT(dev_pool.lent_bytes() == 2 * w_bytes);  // only the pre-mapped streaming arena stays mapped
-    EXPECT(exec.stats().vmm.unmap_calls == 1);     // workspace teardown only; 0 streamed unmaps
+    EXPECT(dev_pool.lent_bytes() == 3 * w_bytes);  // only the pre-mapped streaming arena stays mapped
+    EXPECT(exec.stats().vmm.unmap_calls == 0);
     if (timed) {
       EXPECT(exec.stats().h2d_ms > 0.0);
       EXPECT(exec.stats().compute_ms > 0.0);
@@ -1505,8 +1506,8 @@ void test_refuses_plan_over_device_budget() {
     flyx::plan::FlatResourcePlan flat;
     hand_add_object(flat, "dense4", 0, 201, 4 * g);
     flat.pull_before_first.push_back(hand_piece(0, 4 * g, 0, 0));
-    hand_step(flat, {}, {}, {}, {}, 2 * g);
-    hand_finish(flat, 1, 2 * g, 4 * g);
+    hand_step(flat, {}, {}, {}, {}, 2 * g, 4 * g);
+    hand_finish(flat, 1, 2 * g, 6 * g);
     // Either the plan or the live ceiling can independently veto publication.
     flat.mutable_c_pass()->device_budget_bytes = 5 * g;
     EXPECT(throws_type<OutOfDeviceMemory>([&] { publish_flat(rt, flat); }));
@@ -1525,8 +1526,8 @@ void test_refuses_plan_over_device_budget() {
     flyx::plan::FlatResourcePlan flat;
     hand_add_object(flat, "dense4", /*kind=*/0, /*key=*/201, 4 * g);
     flat.pull_before_first.push_back(hand_piece(0, 4 * g, 0, /*arena_offset=*/0));
-    hand_step(flat, {}, {}, {}, {}, /*workspace=*/2 * g);  // peak at step 0: 4g arena + 2g workspace = 6g
-    hand_finish(flat, 1, /*max_workspace=*/2 * g, /*stream_arena_bytes=*/4 * g);
+    hand_step(flat, {}, {}, {}, {}, /*workspace=*/2 * g, /*workspace_arena_offset=*/4 * g);  // peak at step 0: 6g
+    hand_finish(flat, 1, /*max_workspace=*/2 * g, /*stream_arena_bytes=*/6 * g);
     flat.mutable_c_pass()->device_budget_bytes = 4 * g;
 
     std::string msg;
@@ -1597,7 +1598,7 @@ void test_pull_ahead_ring() {
       ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
       // Ring of (k + 1) slots in the streaming arena so pull_ahead=k never collides with live steps.
       const size_t ring_slots = size_t(k) + 1;
-      table.ensure_stream_arena(ring_slots * bytes);
+      table.ensure_stream_arena((ring_slots + 1) * bytes);  // the workspace after them
       std::vector<int> w_ids(kSteps, -1);
       for (int i = 0; i < kSteps; ++i) {
         ObjectDesc d;
@@ -1627,6 +1628,7 @@ void test_pull_ahead_ring() {
       for (int i = 0; i < kSteps; ++i) {
         StepEntry e;
         e.workspace_bytes = bytes;
+        e.workspace_arena_offset = ring_slots * bytes;
         e.release.push_back({w_ids[size_t(i)], 0, bytes, 0, slot_off(i)});
         if (i + k < kSteps) e.pull_for_next.push_back({w_ids[size_t(i + k)], 0, bytes, 0, slot_off(i + k)});
         lists.steps.push_back(std::move(e));
@@ -1653,8 +1655,8 @@ void test_pull_ahead_ring() {
       }
       EXPECT(exec.stats().pull_ops == size_t(kSteps));
       EXPECT(exec.stats().h2d_bytes == size_t(kSteps) * bytes);
-      EXPECT(exec.stats().vmm.unmap_calls == 1);  // workspace teardown only; 0 streamed unmaps
-      EXPECT(table.stream_arena_live_bytes() == 0 && dev_pool.lent_bytes() == ring_slots * bytes);
+      EXPECT(exec.stats().vmm.unmap_calls == 0);
+      EXPECT(table.stream_arena_live_bytes() == 0 && dev_pool.lent_bytes() == (ring_slots + 1) * bytes);
     }
   }
 }
@@ -4163,8 +4165,8 @@ void test_unified_transient_arena_workspace_and_vmm_zero() {
       CK(cudaStreamSynchronize(compute));
       EXPECT(got == want[s]);
       EXPECT(rt.objects().total_mapped_device_bytes() == wr.held_peak_bytes);
-      // Requesting more workspace than the manifest step declared throws loudly (no silent fixed-VA fallback).
-      EXPECT(throws_type<std::out_of_range>([&] { scope.map_workspace_only(ws_sz[s] + 4096); }));
+      // A step's workspace is the plan's: no second one at the workspace's own address while it is open.
+      EXPECT(throws_type<std::logic_error>([&] { scope.map_workspace_only(g); }));
       scope.end_step();
     }
   }
@@ -4496,7 +4498,7 @@ void test_workspace_in_arena_flag_and_shape_match() {
   EXPECT(!rt.owns_prefill_workspace_in_arena(32768, 8192));
   EXPECT(!rt.owns_prefill_workspace_in_arena(16384, 16384));
 
-  // A plan that leaves the workspace to the backend's own address must NOT claim workspace_in_arena.
+  // A plan that gives a step's workspace no place in the arena is refused, and the published one stays.
   flyx::plan::WalkOptions wo_sep;
   wo_sep.stream_arena_kind_mask = ~flyx::plan::kWorkspaceClassBit;
   wo_sep.held_granule_bytes = g;
@@ -4506,9 +4508,8 @@ void test_workspace_in_arena_flag_and_shape_match() {
   ao_sep.object_kind_mask = wo_sep.stream_arena_kind_mask;
   const auto ap_sep = flyx::plan::plan_stream_arena(m, wp, wr_sep, ao_sep);
   const auto flat_sep = flyx::plan::flatten_resource_plan(m, wr_sep, req, 0, nullptr, &wp, &ap_sep);
-  publish_flat(rt, flat_sep);
-  EXPECT(!rt.workspace_in_arena());
-  EXPECT(!rt.owns_prefill_workspace_in_arena(32768, 16384));
+  EXPECT(throws_type<std::invalid_argument>([&] { publish_flat(rt, flat_sep); }));
+  EXPECT(rt.owns_prefill_workspace_in_arena(32768, 16384));
 }
 
 // Persistent stage ring reuse, warm dev_pool retention across decode->prefill, and tail-of-pass async
@@ -11525,7 +11526,7 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     for (size_t si = 0; si < rt.lists().steps.size(); ++si) {
       exec.begin_step(si);
       const auto& st = rt.lists().steps[si];
-      if (st.workspace_bytes > 0 && st.workspace_arena_offset != kNoArenaOffset) {
+      if (st.has_workspace()) {
         CK(cudaMemsetAsync(rt.objects().stream_arena_ptr() + st.workspace_arena_offset, 0xAA, st.workspace_bytes, comp));
       }
       // Verify the weight pulled for this step has exact CRC32 on GPU!
@@ -11747,7 +11748,7 @@ void test_final_pass_inplace_promotion() {
     for (size_t si = 0; si < rt.lists().steps.size(); ++si) {
       exec.begin_step(si);
       const auto& st = rt.lists().steps[si];
-      if (st.workspace_bytes > 0 && st.workspace_arena_offset != kNoArenaOffset) {
+      if (st.has_workspace()) {
         CK(cudaMemsetAsync(rt.objects().stream_arena_ptr() + st.workspace_arena_offset, 0x55, st.workspace_bytes, comp));
       }
       if (mode == 1 && si == 1) {

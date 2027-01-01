@@ -45,8 +45,8 @@ class StepReader {
     e.rows = fs.rows;
     e.workspace_bytes = size_t(fs.workspace_bytes);
     e.workspace_arena_offset = arena_offset_of(fs.workspace_arena_offset);
-    const bool workspace = with_workspace_ && e.workspace_bytes > 0;
-    if (workspace && !plan_.loads()) place_workspace(e);
+    const bool workspace = with_workspace_ && !plan_.loads() && e.workspace_bytes > 0;
+    if (workspace) place_workspace(e);
 
     read_range(fs.pull_offset, fs.pull_count, Use::pull, &e.pull_for_next);
     read_range(fs.alloc_offset, fs.alloc_count, Use::device, &e.allocate);
@@ -55,7 +55,7 @@ class StepReader {
     read_range(fs.host_release_offset, fs.host_release_count, Use::host, &e.release_host);
     read_range(fs.stage_offset, fs.stage_count, Use::host, &e.stage);
 
-    if (workspace && e.workspace_arena_offset != kNoArenaOffset) check_workspace_overlap(e);
+    if (workspace) check_workspace_overlap(e);
     check_release_overlap(e);
     return e;
   }
@@ -136,20 +136,14 @@ class StepReader {
   }
 
   void place_workspace(const StepEntry& e) {
+    if (plan_.decodes()) {
+      refuse_plan<std::invalid_argument>("step ", step_, " of a decode plan states a workspace (a round's buffers are "
+                                         "its session's, at the addresses its graphs hold)");
+    }
     if (e.workspace_arena_offset == kNoArenaOffset) {
-      out_.workspace_outside_arena = true;
-      const size_t bytes = vmm::round_up(e.workspace_bytes, granule_);
-      if (bytes > out_.outside_workspace_bytes) {
-        out_.outside_workspace_bytes = bytes;
-        out_.outside_workspace_step = int(step_);
-      }
-      return;
+      refuse_plan<std::invalid_argument>("step ", step_, " workspace has no place in the streaming arena");
     }
     out_.workspace_in_arena = true;
-    if (plan_.decodes()) {
-      refuse_plan<std::invalid_argument>("decode plan places workspace in streaming arena (captured CUDA graphs hold "
-                                         "fixed pointers)");
-    }
     if (e.workspace_arena_offset < arena_.carried_end) {
       refuse_plan<std::out_of_range>("step ", step_, " workspace arena offset (", e.workspace_arena_offset,
                                      ") overlaps carried_prefill_bytes (up to ", arena_.carried_end, ")");
