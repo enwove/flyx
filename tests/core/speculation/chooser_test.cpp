@@ -666,8 +666,22 @@ void test_lookup_source_ends() {
       check(seven != candidates.end(), "the narrower plan is available for batching");
       if (seven == candidates.end()) continue;
       c.commit(seven->choice, 0);
-      check((behind(c, seven->choice).lookup_chance > 0) == (left == 9),
+      const auto next = behind(c, seven->choice);
+      check((next.lookup_chance > 0) == (left == 9),
             "the bonus token can exhaust the source before another lookup");
+      if (left == 9) {
+        check(next.lookup.tokens <= 2, "one remaining source draft can buy at most two tokens on the next read");
+        const std::vector<double> plain = {1.}, by_width = {3.5, 3.5, 8.};
+        RoundChooser tail;
+        tail.configure(&widths, &drafters, &plain, &lookup, nullptr, &by_width, nullptr, &seen, nullptr, nullptr,
+                       nullptr, ends);
+        tail.begin(true);
+        const RoundChoice first = tail.next(text, 0);
+        const auto state = behind(tail, first);
+        check(first.lookup && first.width == 7 && !lookup_faster(state) &&
+                  plan::in_flight_choice(state, {.turn_ms = 0.05}).limit == 2,
+              "launch behind a profitable copy when the remaining source cannot pay for another");
+      }
     }
   }
   // The shortest plan cannot pay for a single remaining draft. The next
@@ -682,6 +696,36 @@ void test_lookup_source_ends() {
   append(&text, match);
   c.begin(true);
   check(!c.next(text, 0).lookup, "do not spend a lookup round on the following turn");
+
+  // A model round tests the same proposal by its shadow. Neither it nor lookup should learn a miss
+  // from the source ending, but a mismatch inside the source still counts.
+  const std::vector<int> plans = {0, 3}, ds = {-1, 0};
+  const std::vector<double> ms = {10., 11.};
+  for (bool shadow : {false, true}) {
+    for (bool hit : {false, true}) {
+      SharedTokens history;
+      history.resize(plans.size());
+      history.lookup_add(0, 0, 1, 1, 0);
+      RoundChooser learner;
+      learner.configure(&plans, &ds, &ms, &lookup, nullptr, &prices, nullptr, &history, nullptr, nullptr, nullptr, ends);
+      learner.begin(true);
+      std::vector<RoundCandidate> choices;
+      learner.candidates(text, 0, &choices);
+      const auto take = std::find_if(choices.begin(), choices.end(), [shadow](const auto& r) {
+        return r.choice.lookup != shadow && r.choice.width == 3;
+      });
+      check(take != choices.end(), "one source draft can be tested by lookup or the model");
+      if (take == choices.end()) continue;
+      learner.commit(take->choice, 0);
+      auto reply = text;
+      if (hit) reply.push_back(200);
+      reply.push_back(999);
+      learner.result(take->choice, true, hit ? 1 : 0, reply, 0, true);
+      double tested = 0, missed = 0;
+      check(history.lookup_seen(&tested, &missed) && near(missed, hit ? 0.0 : 1.0),
+            "only a miss before the source ends changes the shared failure count");
+    }
+  }
 }
 
 // A model round already in flight when the first match appeared gets to show what it gives there.

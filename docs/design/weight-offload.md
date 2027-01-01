@@ -251,7 +251,9 @@ For a new match later in the reply the planner keeps the lengths of earlier matc
 prices them again with the latest acceptance estimates, counting one shortest global match as a prior. The first read,
 a probe and a continuing copy still use the yield of a long copy. Once the proposal is in hand its actual match length
 sets the expectation. A match that runs into an end token of the source turn counts only the drafts before it and
-the verifier's own token. A wider round can still win on the value of that prefix.
+the verifier's own token. A wider round can still win on the value of that prefix. The next round's forecast
+counts what remains of the source if this copy continues. An unrelated match has its own full estimate.
+Both verification and the comparison against a model round stop learning about the copy at that boundary.
 
 The clock for choosing a round measures from launch on an idle device, otherwise from the preceding read.
 If the host returns from a launch to find the round ahead already done, that read can be late by part of the

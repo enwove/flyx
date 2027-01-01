@@ -403,7 +403,7 @@ class RoundChooser {
   double kept(int copied) const;  // the chance a lookup draft at a copy of `copied` tokens is accepted
   // A proposal made at a copy of `copied` tokens had its first `accepted` drafts accepted, then one missed where
   // `missed` (the drafts past it not put to the test): the counts learn it, and the engine's hazard.
-  void learn_lookup(int copied, int accepted, bool missed, SharedTokens::ModelAtEntry model = {});
+  void learn_lookup(int copied, int accepted, bool missed, int source_left, SharedTokens::ModelAtEntry model = {});
   // The proposal at the end of `tokens` (proposal_), the shadow until the tokens after it are read; returns the widest
   // lookup width it fills (-1: none).
   int propose(const std::vector<int32_t>& tokens);
@@ -432,15 +432,19 @@ class RoundChooser {
   double copy_tokens(int copied, int drafts) const;
   double copy_reach(int copied, int drafts) const;
   bool expects_new_match() const { return !first_read_ && !probe_due_ && !lookup_mode_ && !wide_ready(); }
-  // Lookup width k at context_: its cost and tokens at the proposal, or before the read has made one.
-  plan::RoundQuote lookup_quote(size_t k, bool before_read = false) const;
+  // Before a read, a lookup can continue the same source or start at another match.
+  struct LookupForecast {
+    int remaining = INT_MAX;
+    double continuing = 0.0;  // conditional on a lookup being due
+  };
+  plan::RoundQuote lookup_quote(size_t k, const LookupForecast* forecast = nullptr) const;
   size_t model_round() const;
   plan::RoundQuote model_on_match(size_t i, bool before_read = false) const;
   int lookup_limit(int last, int matched, double model_ms) const;
   // The lookup width to launch where the proposal fills widths up to max_lookup: the narrow one (at most
   // FLYX_MAX_ROWS - 1 drafts; plans.h given_widths) expected to give the most tokens a millisecond, or a wide one
   // expected to give more once wide rounds are ready (wide_ready): plan::fastest_lookup over lookup_quote.
-  int lookup_pick(int max_lookup, bool before_read = false) const;
+  int lookup_pick(int max_lookup, const LookupForecast* forecast = nullptr) const;
   // One width to time on a confirmed copy, or -1 to keep the best round at current prices.
   int lookup_price_probe(int look, int max_lookup, double rate, double drafted) const;
   // A timing trial on a verified copy, else the fastest paying lookup, else the first copy's probe.
