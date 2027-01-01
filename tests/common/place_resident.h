@@ -43,8 +43,6 @@ struct ResidentModel {
 };
 
 struct ResidentRows {
-  int embed_block;     // the embedding's block, run alone in a pass-by-pass program to size the prefill workspace
-  int workspace_rows;  // that program's rows
   int pass_rows, round_rows, context;
 };
 
@@ -88,22 +86,12 @@ inline std::string place_resident(const flyx_backend_api* api, flyx_bmodel* bm, 
   req.phase = ManifestPhase::prefill;
   req.rows = req.pass_rows = rows.pass_rows;
   req.context = rows.context;
-  const flyx_node embed{FLYX_NODE_RUN, rows.embed_block, 0, 0};
-  flyx_program pass{};
-  pass.phase = FLYX_PHASE_PREFILL;
-  pass.max_rows = rows.workspace_rows;
-  pass.n_nodes = 1;
-  pass.nodes = &embed;
-  pass.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
-  uint64_t workspace = 0, carried_per_row = 0;
-  if (api->prefill_workspace(bm, &pass, &workspace, &carried_per_row) != 0) return failed("prefill_workspace");
   // the objects' sizes as the backend holds them, then the plans of those
   const ResourceManifest probe_manifest = manifest(nullptr);
   const flyx::plan::WalkPlan probe_wp = resident(probe_manifest);
   const auto probe_walk = flyx::plan::walk(probe_manifest, probe_wp);
   std::vector<uint64_t> sizes(probe_manifest.objects.size(), 0);
-  auto probe = flyx::plan::flatten_resource_plan(probe_manifest, probe_walk, req, workspace, nullptr, &probe_wp,
-                                                 nullptr);
+  auto probe = flyx::plan::flatten_resource_plan(probe_manifest, probe_walk, req, 0, nullptr, &probe_wp, nullptr);
   flyx_res_layout reserve = probe.make_layout();
   reserve.out_object_bytes = sizes.data();
   if (api->reserve_resources(bm, &reserve) != 0) return failed("reserve_resources");
@@ -114,8 +102,8 @@ inline std::string place_resident(const flyx_backend_api* api, flyx_bmodel* bm, 
   flyx::exec::StepWorkspaces workspaces;
   workspaces.open(flyx::exec::StepWorkspaces::of_backend(api, bm, model.pass));
   if (std::string why; !workspaces.state(&pass_steps, &why)) return why;
-  out->prefill = flyx::plan::flatten_resource_plan(pass_steps, flyx::plan::walk(pass_steps, wp), req, workspace,
-                                                   nullptr, &wp, nullptr);
+  out->prefill = flyx::plan::flatten_resource_plan(pass_steps, flyx::plan::walk(pass_steps, wp), req, 0, nullptr,
+                                                   &wp, nullptr);
   const flyx_res_layout place = out->prefill.make_layout();
   if (api->place_weights(bm, &place) != 0) return failed("place_weights");
   if (api->enter_prefill(bm, out->prefill.c_pass()) != 0) return failed("enter_prefill");
@@ -127,9 +115,8 @@ inline std::string place_resident(const flyx_backend_api* api, flyx_bmodel* bm, 
 }
 
 struct OneLayerRows {
-  int embed_block;
-  int pass_rows, round_rows, context;  // the prefill workspace sized for a pass of pass_rows
-  int experts = 0;                     // the layer's routed experts (an MoE layer), an expert group each
+  int pass_rows, round_rows, context;
+  int experts = 0;  // the layer's routed experts (an MoE layer), an expert group each
 };
 
 // An embedding, one layer (its dense weights and its experts) and a head, `pass` their prefill program, placed as
@@ -149,8 +136,7 @@ inline std::string place_resident(const flyx_backend_api* api, flyx_bmodel* bm, 
   const int head = int(model.objects.size());
   model.objects.push_back({"head", ObjectKind::head_weights, OwnerKind::model, 1});
   model.steps = {{StepKind::embed, "embed", -1, {0}}, layer, {StepKind::head, "head", -1, {head}}};
-  const ResidentRows resident{rows.embed_block, rows.pass_rows, rows.pass_rows, rows.round_rows, rows.context};
-  return place_resident(api, bm, model, resident, out);
+  return place_resident(api, bm, model, ResidentRows{rows.pass_rows, rows.round_rows, rows.context}, out);
 }
 
 }  // namespace flyx::test

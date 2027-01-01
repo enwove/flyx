@@ -26,7 +26,6 @@ struct PlanSteps {
   StepLists lists;  // pull_before_first, stage_before_first and steps; the rest is the caller's
   bool uses_arena = false;             // a piece or a workspace lies in it
   bool maps_own_addresses = false;     // a step maps or releases ranges of an object's own addresses
-  bool workspace_in_arena = false;
 };
 
 // `with_workspace`: the runtime places the steps' workspaces.

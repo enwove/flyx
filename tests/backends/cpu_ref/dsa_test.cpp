@@ -192,7 +192,7 @@ int main(int argc, char** argv) {
     flyx::test::ResidentPlans placed;
     std::string placing;
     if (api->open(&model.desc, &opts, &bm) == 0 && float32)
-      placing = flyx::test::place_resident(api, bm, pass, {DsaModel::kEmbed, T, 1, T + FLYX_MAX_ROWS}, &placed);
+      placing = flyx::test::place_resident(api, bm, pass, {T, 1, T + FLYX_MAX_ROWS}, &placed);
     const bool lowered = bm && placing.empty() && api->lower(bm, &prefill, &plan) == 0;
     if (!lowered) {
       check(false, with + ": the model opens and its prefill lowers (" + (placing.empty() ? api->last_error() :

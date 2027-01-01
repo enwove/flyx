@@ -65,7 +65,6 @@ struct TranslatedPlan {
   // The plan names no weight (StayingWeights): their bindings, holds and contents stay as they are.
   bool weights_stay = false;
   bool ws_active = false;
-  bool saw_ws_in_arena = false;
   size_t carried_bytes = 0;
   size_t arena_begin = 0;  // the prefill arena in the pool: [arena_begin, arena_end), the carried bytes first
   size_t arena_end = 0;    // 0 where the plan writes no arena

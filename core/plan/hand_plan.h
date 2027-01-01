@@ -146,7 +146,6 @@ struct PrefillBudgetInputs {
   uint64_t live_paged_pool_device_bytes = 0;  // PagePool device bytes already excluded from free
   uint64_t reclaimable_device_bytes = 0;      // legacy GPU weight bytes freed on paged migration
   uint64_t pending_unpaged_session_device_bytes = 0;  // primary session arena + graph room if not yet open
-  uint64_t pending_prefill_carried_device_bytes = 0;  // carried workspace allocated at lower_prefill
 
   // Pinned host (all bytes):
   uint64_t pinned_cap_bytes = 0;              // api_->host_pinned cap (0 = uncapped)
@@ -160,9 +159,9 @@ struct PrefillBudgetInputs {
   uint64_t ram_keep_bytes = 0;                // kept free of the RAM budget: --ram-reserve, else host_keep()
 };
 
-// Device reserve used by both paged prefill planning/budgeting and Engine::lower_temporary_prefill: when the backend
-// allocates in VMM pieces and reports its real allocator + DXGI WDDM floor (`granularity > 0 && live_reserve_floor > 0`),
-// honors `live_reserve_floor` directly without adding un-derived total/40 or +64 MiB margins.
+// The device reserve a prefill's budget keeps: when the backend allocates in VMM pieces and reports its real allocator
+// + DXGI WDDM floor (`granularity > 0 && live_reserve_floor > 0`), honors `live_reserve_floor` directly without adding
+// un-derived total/40 or +64 MiB margins.
 uint64_t paged_prefill_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes,
                                       uint64_t live_reserve_floor, uint64_t granularity);
 

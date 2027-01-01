@@ -507,9 +507,12 @@ class Engine {
   int default_expert_group_size() const;
   plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
                                           uint64_t session_id = 0) const;
+  // The lowered plan of a pass of `shape`, whose resource plan is published: the permanent one where it holds the pass,
+  // else the temporary one, kept until a pass of another shape or release_unified_prefill_plan().  Its row buffers are
+  // the published arena's first bytes, so lowering it takes no device memory.
   flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr,
                                           bool* oom = nullptr);
-  void release_unified_prefill_plans();
+  void release_unified_prefill_plan();
   const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
   plan::DecodeRoutes sample_decode_routes(int rounds);
   // The mid-decode heat check of the reply decoding alone on `loop`, `work` its decode round
@@ -958,13 +961,12 @@ class Engine {
   plan::RouterHits last_router_hits_by_phys_;
   plan::UnifiedPlanner unified_planner_;
   exec::PlanAllocator plan_allocator_;
-  std::map<std::tuple<int, int, int>, flyx_plan*> unified_prefill_plans_;
-  // A temporary prefill plan of `width` rows in `order` (sub-passes of `sub_rows`), lowered only where the backend's
-  // workspace quote for it fits the device's room now; false with *err otherwise.
-  bool lower_temporary_prefill(int width, interfaces::PrefillOrder order, int sub_rows, flyx_plan** out,
-                               std::string* err, bool* oom = nullptr);
   std::vector<flyx_node> prefill_nodes_;  // the open model's prefill program, which the temporary plans lower
-  uint64_t unified_prefill_plan_ws_bytes_ = 0;
+  // A pass of `shape` as a program of its own row buffers, and whether the permanent plan runs it instead.
+  flyx_program prefill_program(const plan::HandPlanShape& shape) const;
+  bool runs_on_permanent_prefill(const flyx_program& prog) const;
+  flyx_plan* unified_prefill_plan_ = nullptr;  // the temporary plan kept, of this width, order and sub-passes:
+  std::tuple<int, int, int> unified_prefill_key_{};
   std::optional<plan::PrefillBudgets> steady_decode_budgets_;
   static constexpr double kFollowShare = 1e-3;
   // follow_device_memory: when to read the device's memory next (os::now_ms), never without a budget to follow it.

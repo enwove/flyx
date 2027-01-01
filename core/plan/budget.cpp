@@ -13,7 +13,6 @@ namespace {
 constexpr uint64_t kWddmMallocFloor = 768ull << 20;
 constexpr uint64_t kWddmPiecesFloor = 256ull << 20;
 constexpr uint64_t kPagedReserve = kWddmMallocFloor + (64ull << 20);
-constexpr uint64_t kPrefillRemapPad = 128ull << 20;
 constexpr uint64_t kDynamicHeadroom = 256ull << 20;  // steady_headroom_pad's dynamic part
 constexpr uint64_t kReserveLeast = 384ull << 20;
 // Off WDDM memory the device's share stops here: what the reserve absorbs on a Linux GPU (the driver's and the
@@ -54,13 +53,6 @@ int64_t device_budget_move(uint64_t solved, uint64_t live) {
   const uint64_t apart = live > solved ? live - solved : solved - live;
   if (apart <= kDynamicHeadroom || apart > uint64_t(INT64_MAX)) return 0;
   return live > solved ? int64_t(apart) : -int64_t(apart);
-}
-
-uint64_t prefill_workspace_growth(uint64_t requested, uint64_t released, bool wddm) {
-  const uint64_t growth = requested - std::min(requested, released);
-  // Remapping and compositor allocations can consume memory between the quote and workspace allocation.
-  if (!wddm) return growth;
-  return growth + std::min(UINT64_MAX - growth, kPrefillRemapPad);
 }
 
 uint64_t session_device_bill(const flyx_seq_size& size, bool manifest_ready) {

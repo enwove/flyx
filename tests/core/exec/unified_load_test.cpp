@@ -904,7 +904,6 @@ int main(int argc, char** argv) {
     static int s_memory_calls = 0;
     static int s_ws_calls = 0;
     const auto orig_memory = probe.memory;
-    const auto orig_prefill_ws = probe.prefill_workspace;
     const auto orig_carried_ws = probe.prefill_carried_workspace;
     probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
       ++s_memory_calls;
@@ -914,14 +913,13 @@ int main(int argc, char** argv) {
       out->granularity = 2ull << 20;
       return 0;
     };
-    probe.prefill_workspace = [](flyx_bmodel*, const flyx_program* prog, uint64_t* ws, uint64_t* cpr) {
+    probe.prefill_carried_workspace = [](flyx_bmodel*, const flyx_program* prog, uint64_t* ws, uint64_t* cpr) {
       ++s_ws_calls;
       const uint64_t rows = prog && prog->max_rows > 0 ? uint64_t(prog->max_rows) : 1ull;
       if (ws) *ws = rows * 4096ull;
       if (cpr) *cpr = 4096ull;
       return 0;
     };
-    probe.prefill_carried_workspace = probe.prefill_workspace;
 
     auto e = std::make_unique<Engine>();
     EngineOptions snap_opts = o;
@@ -954,7 +952,7 @@ int main(int argc, char** argv) {
             "api_->memory queried exactly once across all candidate shapes in a single prepare_step (got " +
                 std::to_string(s_memory_calls) + ")");
       check(s_ws_calls >= 3,
-            "shape-dependent prefill_workspace still queried per candidate shape (got " + std::to_string(s_ws_calls) + ")");
+            "prefill_carried_workspace still queried per candidate shape (got " + std::to_string(s_ws_calls) + ")");
 
       // A second prepare_step captures a fresh snapshot (queries api_->memory once more).
       const exec::PreparedStep p2 = loop.prepare_step(wb, {}, &preview);
@@ -969,7 +967,6 @@ int main(int argc, char** argv) {
                 std::to_string(s_memory_calls) + ")");
     }
     probe.memory = orig_memory;
-    probe.prefill_workspace = orig_prefill_ws;
     probe.prefill_carried_workspace = orig_carried_ws;
   }
 
@@ -989,7 +986,6 @@ int main(int argc, char** argv) {
     const auto orig_memory = probe.memory;
     const auto orig_seq_kv_geom = probe.seq_kv_geometry;
     const auto orig_abilities = probe.backend_abilities;
-    const auto orig_prefill_ws = probe.prefill_workspace;
     const auto orig_carried_ws = probe.prefill_carried_workspace;
     const auto orig_reserve = probe.reserve_resources;
     const auto orig_enter_prefill = probe.enter_prefill;
@@ -1018,13 +1014,12 @@ int main(int argc, char** argv) {
       out->prefill_launch_rows = s_hosted_qsa ? 65535 : s_cap_rows;
       return 0;
     };
-    probe.prefill_workspace = [](flyx_bmodel*, const flyx_program* prog, uint64_t* ws, uint64_t* cpr) {
+    probe.prefill_carried_workspace = [](flyx_bmodel*, const flyx_program* prog, uint64_t* ws, uint64_t* cpr) {
       const uint64_t rows = prog && prog->max_rows > 0 ? uint64_t(prog->max_rows) : 1ull;
       if (ws) *ws = rows * 4096ull;
       if (cpr) *cpr = 4096ull;
       return 0;
     };
-    probe.prefill_carried_workspace = probe.prefill_workspace;
     probe.reserve_resources = [](flyx_bmodel* m, const flyx_res_layout* layout) {
       s_reserved_va.clear();
       s_reserved_name.clear();
@@ -1132,7 +1127,6 @@ int main(int argc, char** argv) {
     probe.memory = orig_memory;
     probe.seq_kv_geometry = orig_seq_kv_geom;
     probe.backend_abilities = orig_abilities;
-    probe.prefill_workspace = orig_prefill_ws;
     probe.prefill_carried_workspace = orig_carried_ws;
     probe.reserve_resources = orig_reserve;
     probe.enter_prefill = orig_enter_prefill;

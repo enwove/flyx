@@ -132,12 +132,6 @@ void check_steady_headroom_pad() {
   check(plan::steady_headroom_pad(1024 * kMiB, false) == 256 * kMiB &&
             plan::steady_headroom_pad(0, false) == 256 * kMiB,
         "unpaged memory: no floor gap, the 256 MiB dynamic part kept whatever the reserve");
-  check(plan::prefill_workspace_growth(300, 100, false) == 200 && plan::prefill_workspace_growth(100, 300, false) == 0,
-        "new workspace pays only incremental bytes");
-  check(plan::prefill_workspace_growth(300, 100, true) == 200 + 128 * kMiB &&
-            plan::prefill_workspace_growth(100, 300, true) == 128 * kMiB &&
-            plan::prefill_workspace_growth(UINT64_MAX, 0, true) == UINT64_MAX,
-        "remapping pad applies once and cannot wrap");
   check(plan::steady_headroom_pad(UINT64_MAX, true) == 256 * kMiB,
         "a kept reserve at the saturating top: 256 MiB dynamic only, never wraps");
   // Tail session-room reserve keeps WDDM's 768 MiB floor out of ledger_budget so extra unbudgeted sessions cannot

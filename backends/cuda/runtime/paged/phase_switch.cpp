@@ -1659,7 +1659,6 @@ void PhaseSwitch::commit_bindings() {
   rt_.plan_sub_rows_ = plan_.sub_rows;
   rt_.plan_order_ = plan_.order;
   rt_.plan_phase_ = plan_.phase;
-  rt_.workspace_in_arena_ = tp_.saw_ws_in_arena && rt_.workspace_id_ >= 0 && tp_.arena_end > 0;
   rt_.carried_prefill_bytes_ = tp_.carried_bytes;
   rt_.has_plan_ = true;
   rt_.active_session_ = plan_.session_id;

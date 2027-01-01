@@ -163,8 +163,7 @@ class Run {
     const std::vector<flyx_node> every = {{FLYX_NODE_RUN, m.embed, 0, 0}, {FLYX_NODE_RUN, m.ffn, 0, 0},
                                           {FLYX_NODE_RUN, m.head, 0, 0}};
     if (place_) {
-      error = flyx::test::place_resident(api_, bm_, every, {m.embed, kLastRow, kRoundRows, kContext, m.n_experts},
-                                         &placed_);
+      error = flyx::test::place_resident(api_, bm_, every, {kLastRow, kRoundRows, kContext, m.n_experts}, &placed_);
       if (!error.empty()) return;
     }
     const flyx_node last[] = {{FLYX_NODE_RUN, m.embed, 0, 0}, {FLYX_NODE_RUN, m.ffn, 0, 0},

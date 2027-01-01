@@ -99,11 +99,6 @@ uint64_t steady_headroom_pad(uint64_t kept_reserve, bool wddm, bool asked = fals
 // whole difference.  0 as well where either budget is unknown (0).
 int64_t device_budget_move(uint64_t solved, uint64_t live);
 
-// Additional device room for a new prefill plan, after releasing the previous temporary workspace.
-// A plan already live in device memory needs no reservation, including the remapping pad (WDDM memory only:
-// wddm_device_memory).
-uint64_t prefill_workspace_growth(uint64_t requested, uint64_t released, bool wddm);
-
 // The device bytes one session leases (Engine::reserve_session): once the unified resource manifest is published, a
 // sequence whose K/V lives in PagedRuntime's pool takes only what it allocates outside that pool (unpaged_device,
 // ABI 106); before, or where the backend reports no such part, its whole device bill.

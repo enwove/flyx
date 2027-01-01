@@ -32,8 +32,7 @@ inline ResidentPlans materialize_tiny_vlm(const flyx_backend_api* api, flyx_bmod
   model.steps.push_back({StepKind::head, "head", -1, {head}});
   ResidentPlans plans;
   const std::string error =
-      place_resident(api, bm, model, {/*embed_block=*/0, /*workspace_rows=*/128, /*pass_rows=*/64,
-                                      /*round_rows=*/1, /*context=*/256}, &plans);
+      place_resident(api, bm, model, {/*pass_rows=*/64, /*round_rows=*/1, /*context=*/256}, &plans);
   if (!error.empty()) throw std::runtime_error(name + ": " + error);
   return plans;
 }

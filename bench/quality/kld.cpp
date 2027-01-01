@@ -139,7 +139,7 @@ bool forced_position(const flyx_backend_api* api, flyx_plan* plain, flyx_seq* se
 int compare_prefill(Engine& e, const std::vector<std::string>& texts, const std::vector<int>& depths, int width,
                     int sub_rows, int ref_width, int ctx, int tokens, const std::string& workspace_csv) {
   const auto* api = e.api();
-  if (!api->prefill_workspace) throw std::runtime_error("backend cannot quote explicit prefill workspace");
+  if (!api->prefill_carried_workspace) throw std::runtime_error("backend cannot quote a prefill's row buffers");
   const auto nodes = e.model().prefill_program();
   flyx_program prog{FLYX_PHASE_PREFILL, 0, width, int32_t(nodes.size()), nodes.data()};
   prog.order = FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
@@ -147,11 +147,12 @@ int compare_prefill(Engine& e, const std::vector<std::string>& texts, const std:
   if (!workspace_csv.empty()) {
     std::ofstream csv(workspace_csv);
     if (!csv) throw std::runtime_error("cannot open workspace CSV: " + workspace_csv);
-    csv << "rows,sub_rows,device_bytes,carried_bytes_per_row\n";
+    csv << "rows,sub_rows,carried_bytes,carried_bytes_per_row\n";
     for (int rows = 1; rows <= ctx; ++rows) {
       prog.max_rows = rows;
       uint64_t bytes = 0, carry = 0;
-      if (api->prefill_workspace(e.bmodel(), &prog, &bytes, &carry)) throw std::runtime_error(api->last_error());
+      if (api->prefill_carried_workspace(e.bmodel(), &prog, &bytes, &carry))
+        throw std::runtime_error(api->last_error());
       csv << rows << ',' << sub_rows << ',' << bytes << ',' << carry << '\n';
     }
     if (!csv) throw std::runtime_error("cannot write workspace CSV: " + workspace_csv);

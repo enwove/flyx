@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 160u
+#define FLYX_BACKEND_ABI_VERSION 161u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2213,12 +2213,6 @@ typedef struct flyx_backend_api {
    * layer's experts (hot-expert ranking); returns non-zero when unknown or on error. NULL = unknown. */
   int (*router_hits)(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t* out_rows,
                      uint64_t* per_expert, int32_t n_per_expert);
-  /* quote the exact prefill row layout of a loaded model and explicit program, without allocating.
-   * device_bytes includes per-buffer alignment and device page rounding for one row buffer set. Separately shared
-   * staging, per-sequence caches and other live plans are billed independently. carried_bytes_per_row counts the
-   * fields that keep a slot per sub-pass. */
-  int (*prefill_workspace)(flyx_bmodel* m, const flyx_program* program, uint64_t* device_bytes,
-                           uint64_t* carried_bytes_per_row);
   /* Optional device timing & PCIe/HBM bandwidth probes (NULL when unimplemented). */
   int (*startup_measure_event_overhead)(int32_t repeats, flyx_startup_point_result* out);
   int (*startup_measure_pcie)(int32_t direction /*0=h2d, 1=d2h, 2=d2d HBM*/, int32_t pinned /*1=pinned, 0=pageable*/,
@@ -2231,7 +2225,10 @@ typedef struct flyx_backend_api {
   int (*place_weights)(flyx_bmodel* m, const flyx_res_layout* layout);
   int (*enter_prefill)(flyx_bmodel* m, const flyx_res_pass_plan* plan);
   int (*enter_decode)(flyx_bmodel* m, const flyx_res_pass_plan* plan);
-  /* optional. Quote carried-only prefill workspace assuming per-step workspace lives in the streaming arena. */
+  /* optional.  The row buffers a pass of an explicit program keeps from one step to the next, without allocating:
+   * device_bytes with per-buffer alignment and device page rounding, which a plan's arena holds first
+   * (flyx_res_pass_plan::carried_prefill_bytes); carried_bytes_per_row, the fields that keep a slot per sub-pass.  What
+   * a step alone needs is prefill_step_workspaces'. */
   int (*prefill_carried_workspace)(flyx_bmodel* m, const flyx_program* program, uint64_t* device_bytes,
                                    uint64_t* carried_bytes_per_row);
   /* optional. Return separated compute / H2D / D2H / stage telemetry from the last paged pass. */

@@ -151,7 +151,7 @@ void head_score(const Pass& ps, const HeadBlock& h) {
   cudaStream_t st = ps.v.L.st;
   const bool x16 = residual16(ps);
   // Reuse the session's own 1..FLYX_MAX_ROWS buffers (s->own.h, s->own.lora, s->own.scratch, s->logits) so scoring
-  // takes 0 extra VRAM and keeps prefill_workspace / manifest step budgets untouched.
+  // takes 0 extra VRAM and leaves the steps' workspaces untouched.
   RowView score_rv = ps.v;
   score_rv.b.h = s->own.h;
   score_rv.b.lora = s->own.lora;

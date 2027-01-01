@@ -636,17 +636,16 @@ void prefill_budgets_and_reserve_fit() {
             256 * kMiB,
         "explicit --vram-reserve below floor clamps up to live_reserve_floor");
 
-  // One source of truth: any plan whose held_peak_bytes <= budgets.device_bytes leaves at least carried_workspace
-  // room above reserve at lower_prefill. Model Home WDDM numbers: NVML total 15994.5 MiB, free_with_pool =
+  // One source of truth: any plan whose held_peak_bytes <= budgets.device_bytes leaves the sessions' bytes free above
+  // the reserve. Model Home WDDM numbers: NVML total 15994.5 MiB, free_with_pool =
   // 719822848 B (686.48 MiB) + 14818 MiB, unbudgeted WDDM reserve = 672636928 B (641.48 MiB -> 45.00 MiB DXGI room
-  // left above 14818 MiB), carried workspace = 2 MiB, pending unpaged session = 128 MiB.
+  // left above 14818 MiB), pending unpaged session = 128 MiB.
   plan::PrefillBudgetInputs home_in;
   home_in.device_total_bytes = 16302ull * kMiB;
   home_in.device_free_bytes = 719822848ull + (128 * kMiB) + (14818ull * kMiB);
   home_in.device_reserve_floor_bytes = 672636928ull;
   home_in.device_granularity_bytes = 2 * kMiB;
   home_in.pending_unpaged_session_device_bytes = 128 * kMiB;
-  home_in.pending_prefill_carried_device_bytes = 2 * kMiB;
   home_in.pinned_cap_bytes = 15000ull * kMiB;
   home_in.pinned_usage_bytes = 100 * kMiB;
   home_in.live_paged_pinned_bytes = 40 * kMiB;
@@ -654,8 +653,8 @@ void prefill_budgets_and_reserve_fit() {
   home_in.ram_available_bytes = 16 * kGiB;
   home_in.live_paged_host_bytes = 12 * kGiB;
   const plan::PrefillBudgets b = plan::compute_prefill_budgets(home_in);
-  const uint64_t expected_dev = (14818ull * kMiB) + 47185920ull - (2 * kMiB);
-  check(b.device_bytes == expected_dev, "compute_prefill_budgets leaves exact carried workspace above DXGI budget");
+  const uint64_t expected_dev = (14818ull * kMiB) + 47185920ull;
+  check(b.device_bytes == expected_dev, "compute_prefill_budgets: the device less the reserve and the sessions");
   check(b.pinned_bytes == (15000ull * kMiB) - (60 * kMiB + 60 * kMiB),
         "compute_prefill_budgets credits live paged pinned weights and deducts non-weight + pending session pinned");
   check(b.ram_bytes == 28 * kGiB - (60 * kMiB),
@@ -718,14 +717,6 @@ void prefill_budgets_and_reserve_fit() {
         "device budget: pending session at UINT64_MAX plus reserve saturates to no room (1), not a wrapped "
         "small need");
   dev_in.pending_unpaged_session_device_bytes = 0;
-  dev_in.pending_prefill_carried_device_bytes = kMax;
-  check(plan::compute_prefill_budgets(dev_in).device_bytes == 1,
-        "device budget: carried workspace at UINT64_MAX plus reserve saturates to no room (1)");
-  dev_in.pending_unpaged_session_device_bytes = kMax;
-  check(plan::compute_prefill_budgets(dev_in).device_bytes == 1,
-        "device budget: both pending device legs at UINT64_MAX saturate to no room (1)");
-  dev_in.pending_unpaged_session_device_bytes = 0;
-  dev_in.pending_prefill_carried_device_bytes = 0;
   dev_in.device_free_bytes = kMax;
   dev_in.live_paged_pool_device_bytes = kMax;
   dev_in.reclaimable_device_bytes = kMax;
@@ -739,10 +730,9 @@ void prefill_budgets_and_reserve_fit() {
   dev_in.device_reserve_floor_bytes = 256;
   dev_in.device_granularity_bytes = 2 * kMiB;
   dev_in.device_free_bytes = 1000;
-  dev_in.pending_unpaged_session_device_bytes = 200;
-  dev_in.pending_prefill_carried_device_bytes = 44;
+  dev_in.pending_unpaged_session_device_bytes = 244;
   check(plan::compute_prefill_budgets(dev_in).device_bytes == 500,
-        "device budget: ordinary inputs unchanged (1000 - 256 reserve - 200 pending - 44 carried)");
+        "device budget: ordinary inputs unchanged (1000 - 256 reserve - 244 pending)");
   dev_in.device_free_bytes = 502;
   check(plan::compute_prefill_budgets(dev_in).device_bytes == 2, "device budget: one byte above the need is 2");
   dev_in.device_free_bytes = 500;

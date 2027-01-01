@@ -228,7 +228,7 @@ class Run {
     const std::vector<flyx_node> pre = {{FLYX_NODE_RUN, GdpModel::kEmbed, 0, 0}, {FLYX_NODE_RUN, GdpModel::kGdn, 0, 0},
                                         {FLYX_NODE_RUN, GdpModel::kHead, 1, 0}};
     if (place_) {
-      error = flyx::test::place_resident(api_, bm_, pre, {GdpModel::kEmbed, kPassRows, kRoundRows, kContext}, &placed_);
+      error = flyx::test::place_resident(api_, bm_, pre, {kPassRows, kRoundRows, kContext}, &placed_);
       if (!error.empty()) return;
     }
     const flyx_node plain[] = {{FLYX_NODE_RUN, GdpModel::kEmbed, 0, 0}, {FLYX_NODE_RUN, GdpModel::kGdn, 0, 0},

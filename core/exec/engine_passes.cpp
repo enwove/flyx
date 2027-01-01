@@ -153,71 +153,29 @@ bool Engine::prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, co
                 double(snap.pending_session_device_bytes) / double(1ull << 20), double(pad) / double(1ull << 20));
   }
 
-  uint64_t carried_in_arena_bytes = 0;
-  if (shape.rows > 0 && (api_->prefill_carried_workspace || api_->prefill_workspace) && model_) {
-    const int pass_rows =
-        (shape.pass_rows > 0 && shape.pass_rows < shape.rows) ? shape.pass_rows : shape.rows;
-    const interfaces::PrefillOrder ord = shape.order == interfaces::ManifestOrder::layer_by_layer
-                                             ? interfaces::PrefillOrder::layer_by_layer
-                                             : interfaces::PrefillOrder::pass_by_pass;
-    const int sub_rows = ord == interfaces::PrefillOrder::layer_by_layer
-                             ? (shape.sub_rows > 0 ? std::min(shape.sub_rows, pass_rows) : pass_rows)
-                             : 0;
-    flyx_program prog{};
-    prog.phase = FLYX_PHASE_PREFILL;
-    prog.nodes = prefill_nodes_.data();
-    prog.n_nodes = uint32_t(prefill_nodes_.size());
-    prog.max_rows = pass_rows;
-    prog.temporary = 1;
-    prog.order = ord == interfaces::PrefillOrder::layer_by_layer ? FLYX_PROGRAM_ORDER_LAYER_BY_LAYER
-                                                                 : FLYX_PROGRAM_ORDER_PASS_BY_PASS;
-    prog.sub_rows = sub_rows;
-    uint64_t ws_bytes = 0, carried_per_row = 0;
-    const auto quote_fn = api_->prefill_carried_workspace ? api_->prefill_carried_workspace : api_->prefill_workspace;
-    if (quote_fn(bm_, &prog, &ws_bytes, &carried_per_row) != 0) {
+  uint64_t carried = 0;
+  if (shape.rows > 0 && api_->prefill_carried_workspace && model_) {
+    const flyx_program prog = prefill_program(shape);
+    uint64_t per_row = 0;
+    // The permanent plan's row buffers are made already, outside the arena.
+    if (!runs_on_permanent_prefill(prog) &&
+        api_->prefill_carried_workspace(bm_, &prog, &carried, &per_row) != 0) {
       // No quote is no 0-byte workspace: the backend cannot price this shape (e.g. a layer-major layout it does not
       // run), so the shape has no budget and a planner callback answers nullopt for it.
       if (err) {
         *err = exec::with_backend_message(
             api_, "backend refused the prefill workspace quote for rows=" + std::to_string(shape.rows) +
-                      " pass_rows=" + std::to_string(pass_rows) +
-                      (ord == interfaces::PrefillOrder::layer_by_layer ? " layer_by_layer" : " pass_by_pass") +
-                      " sub_rows=" + std::to_string(sub_rows));
+                      " pass_rows=" + std::to_string(prog.max_rows) +
+                      (prog.order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER ? " layer_by_layer" : " pass_by_pass") +
+                      " sub_rows=" + std::to_string(prog.sub_rows));
       }
       return false;
-    }
-    // The permanent prefill plan is lowered pass by pass.
-    const bool fits_perm =
-        ord == interfaces::PrefillOrder::pass_by_pass && pass_rows <= prefill_chunk_ &&
-        plans_.prefill != nullptr;
-    const int eff_sub_rows =
-        (ord == interfaces::PrefillOrder::layer_by_layer && sub_rows > 0 && sub_rows < pass_rows) ? sub_rows : 0;
-    const std::tuple<int, int, int> plan_key{pass_rows, int(ord), eff_sub_rows};
-    const bool already_lowered =
-        fits_perm || (unified_prefill_plans_.find(plan_key) != unified_prefill_plans_.end());
-    // When the paged runtime owns prefill workspace in the streaming arena (ABI 123), wide temporary prefill plans
-    // carve their carried row buffers directly from stream_arena [0, carried_prefill_bytes) — 0 bytes allocated
-    // outside DevicePool and no kPrefillRemapPad tax.
-    const bool carried_in_arena = flyx_backend_has_resource_plan(api_) && api_->prefill_carried_workspace != nullptr &&
-                                  (resource_active_classes_mask_ & plan::kWorkspaceClassBit) != 0u && !fits_perm;
-    if (carried_in_arena) {
-      in.pending_prefill_carried_device_bytes = 0;
-      carried_in_arena_bytes = ws_bytes;
-    } else if (already_lowered) {
-      // The carried workspace for this exact prefill shape is already live in VRAM (already deducted from mi.free);
-      // do not subtract its quote a second time on subsequent passes of a multi-pass prefill.
-      in.pending_prefill_carried_device_bytes = 0;
-    } else {
-      // Lowering a new temporary prefill plan releases any previously cached temporary plan first.
-      const uint64_t prev_ws = unified_prefill_plans_.empty() ? 0 : unified_prefill_plan_ws_bytes_;
-      in.pending_prefill_carried_device_bytes =
-          plan::prefill_workspace_growth(ws_bytes, prev_ws, snap.device_wddm);
     }
   }
 
   *out = plan::compute_prefill_budgets(in);
   out->pinned_bytes = plan::pinned_budget_limit(out->pinned_bytes, snap.explicit_pinned_mb);
-  out->carried_prefill_bytes = carried_in_arena_bytes;
+  out->carried_prefill_bytes = carried;
   return true;
 }
 
@@ -232,13 +190,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
 
 void Engine::clear_unified_runtime() {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
-  if (api_) {
-    for (auto& [key, p] : unified_prefill_plans_) {
-      if (p) api_->plan_free(p);
-    }
-  }
-  unified_prefill_plans_.clear();
-  unified_prefill_plan_ws_bytes_ = 0;
+  release_unified_prefill_plan();
   forget_decode_budgets();
   expert_heat_.clear();
   publish_overhead_ = {};
@@ -463,7 +415,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.decode_sessions = unified_planner_.decode_round().sessions;
     st.graph_room = graph_room_state(ledger_.reservations("session"));
     st.min_shape_rows = 512;
-    st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
+    st.allow_layer_by_layer = (api_ && api_->prefill_carried_workspace != nullptr);
     st.stage_ring_floor_bytes = plan_allocator_.stage_ring_bytes();
     st.held_granule_bytes = pool_granule_bytes();
     if (steady_decode_budgets_) {
@@ -683,130 +635,50 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   return wb;
 }
 
+flyx_program Engine::prefill_program(const plan::HandPlanShape& shape) const {
+  const int width = shape.pass_rows > 0 && shape.pass_rows < shape.rows ? shape.pass_rows : shape.rows;
+  const bool by_layer = shape.order == interfaces::ManifestOrder::layer_by_layer;
+  flyx_program prog{FLYX_PHASE_PREFILL, 0, width, int32_t(prefill_nodes_.size()), prefill_nodes_.data()};
+  prog.cold_path = FLYX_PROGRAM_COLD_AUTO;
+  prog.order = by_layer ? FLYX_PROGRAM_ORDER_LAYER_BY_LAYER : FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+  // layer_by_layer with no sub-batch narrower than the pass (a hand plan's 128-row sub-batches on a 64-row pass) is
+  // one sub-batch a visit (HandPlanShape::sub_rows).
+  if (by_layer) prog.sub_rows = shape.sub_rows > 0 ? std::min(shape.sub_rows, width) : width;
+  // Row buffers of its own, with the pass rings its passes past a session's sliding-window ring room take.
+  prog.temporary = 1;
+  return prog;
+}
+
+bool Engine::runs_on_permanent_prefill(const flyx_program& prog) const {
+  return prog.order == FLYX_PROGRAM_ORDER_PASS_BY_PASS && prog.max_rows <= prefill_chunk_ && plans_.prefill != nullptr;
+}
+
 flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err, bool* oom) {
   if (oom) *oom = false;
   if (!api_ || !bm_) {
     if (err) *err = "acquire_unified_prefill_plan: engine is not loaded";
     return nullptr;
   }
-  const int width = (shape.pass_rows > 0 && shape.pass_rows < shape.rows) ? shape.pass_rows : shape.rows;
-  const interfaces::PrefillOrder order =
-      (shape.order == interfaces::ManifestOrder::layer_by_layer) ? interfaces::PrefillOrder::layer_by_layer
-                                                                 : interfaces::PrefillOrder::pass_by_pass;
-  // layer_by_layer with no sub-batch narrower than the pass (a hand plan's 128-row sub-batches on a 64-row pass) is
-  // one sub-batch a visit (HandPlanShape::sub_rows): lowered as such, never refused for a missing sub_rows.
-  const int sub_rows = order != interfaces::PrefillOrder::layer_by_layer      ? 0
-                       : (shape.sub_rows > 0 && shape.sub_rows < width) ? shape.sub_rows
-                                                                          : width;
-
-  // Reuse the permanent (pass-by-pass) prefill plan whenever pass_by_pass fits within its lowered max_rows
-  // (0 lowering cost!).
-  if (order == interfaces::PrefillOrder::pass_by_pass && width <= prefill_chunk_ &&
-      plans_.prefill) {
-    return plans_.prefill;
-  }
-
-  const std::tuple<int, int, int> key{width, int(order), sub_rows};
-  if (auto it = unified_prefill_plans_.find(key); it != unified_prefill_plans_.end() && it->second) {
-    return it->second;
-  }
-
-  // Keep at most one wide temporary prefill plan resident at a time so carried workspaces from an earlier width
-  // never stack in VRAM alongside a newly lowered width.
-  if (!unified_prefill_plans_.empty()) {
-    for (auto& [k, p] : unified_prefill_plans_) {
-      if (p) api_->plan_free(p);
-    }
-    unified_prefill_plans_.clear();
-    unified_prefill_plan_ws_bytes_ = 0;
-  }
+  const flyx_program prog = prefill_program(shape);
+  if (runs_on_permanent_prefill(prog)) return plans_.prefill;
+  const std::tuple<int, int, int> key{prog.max_rows, prog.order, prog.sub_rows};
+  if (unified_prefill_plan_ && unified_prefill_key_ == key) return unified_prefill_plan_;
+  release_unified_prefill_plan();
   flyx_plan* lowered = nullptr;
-  if (!lower_temporary_prefill(width, order, sub_rows, &lowered, err, oom) || !lowered) {
+  if (const int rc = api_->lower(bm_, &prog, &lowered); rc != 0 || !lowered) {
+    if (oom) *oom = flyx_is_oom(rc);
+    if (err) *err = "lower prefill: " + exec::backend_message(api_, "failed");
     return nullptr;
   }
-  unified_prefill_plans_[key] = lowered;
-  unified_prefill_plan_ws_bytes_ = 0;
-  if ((api_->prefill_carried_workspace || api_->prefill_workspace) && model_) {
-    flyx_program prog{};
-    prog.phase = FLYX_PHASE_PREFILL;
-    prog.nodes = prefill_nodes_.data();
-    prog.n_nodes = uint32_t(prefill_nodes_.size());
-    prog.max_rows = width;
-    prog.temporary = 1;
-    prog.order = order == interfaces::PrefillOrder::layer_by_layer ? FLYX_PROGRAM_ORDER_LAYER_BY_LAYER
-                                                                   : FLYX_PROGRAM_ORDER_PASS_BY_PASS;
-    prog.sub_rows = sub_rows > 0 ? sub_rows : (order == interfaces::PrefillOrder::layer_by_layer ? width : 0);
-    uint64_t ws_q = 0, cpr = 0;
-    const auto qfn = api_->prefill_workspace ? api_->prefill_workspace : api_->prefill_carried_workspace;
-    if (qfn(bm_, &prog, &ws_q, &cpr) == 0) unified_prefill_plan_ws_bytes_ = ws_q;
-  }
+  unified_prefill_plan_ = lowered;
+  unified_prefill_key_ = key;
   return lowered;
 }
 
-bool Engine::lower_temporary_prefill(int width, interfaces::PrefillOrder order, int sub_rows, flyx_plan** out,
-                                     std::string* err, bool* oom) {
-  *out = nullptr;
-  if (oom) *oom = false;
-  auto refuse = [&](std::string why) {
-    if (err) *err = std::move(why);
-    return false;
-  };
-  auto backend_error = [&](const char* what) {
-    return std::string(what) + ": " + exec::backend_message(api_, "failed");
-  };
-  if (width < 1) return refuse("shape width must be at least 1");
-  const bool lbl = order == interfaces::PrefillOrder::layer_by_layer;
-  if (lbl && sub_rows < 1) return refuse("layer_by_layer needs an explicit sub_rows");
-  if (!lbl && sub_rows != 0 && sub_rows != width)
-    return refuse("pass_by_pass takes sub_rows 0 or equal to the width (the same thing)");
-  flyx_program prog{FLYX_PHASE_PREFILL, 0, width, int32_t(prefill_nodes_.size()), prefill_nodes_.data()};
-  prog.cold_path = FLYX_PROGRAM_COLD_AUTO;
-  prog.order = lbl ? FLYX_PROGRAM_ORDER_LAYER_BY_LAYER : FLYX_PROGRAM_ORDER_PASS_BY_PASS;
-  prog.sub_rows = lbl ? std::min(sub_rows, width) : 0;  // a sub-pass wider than the pass is the pass
-  // Row buffers of its own (flyx_program::temporary): the quote below prices the buffers lower allocates, with the
-  // pass rings its passes past a session's sliding-window ring room take.
-  prog.temporary = 1;
-  // The pass's workspace must fit beside what the device holds now (less the reserve) before it is lowered.
-  if (api_->prefill_workspace && api_->memory) {
-    uint64_t workspace = 0, carried_per_row = 0;
-    if (const int rc = api_->prefill_workspace(bm_, &prog, &workspace, &carried_per_row); rc != 0) {
-      if (oom) *oom = flyx_is_oom(rc);
-      return refuse(backend_error("prefill_workspace"));
-    }
-    flyx_memory_info live{};
-    if (const int rc = api_->memory(bm_, &live); rc != 0) {
-      if (oom) *oom = flyx_is_oom(rc);
-      return refuse(backend_error("prefill device memory"));
-    }
-    if (live.total) {
-      const uint64_t reserve = plan::paged_prefill_device_reserve(live.total, os::gpu_memory_paged(), opt_.vram_reserve,
-                                                                  live.reserve_floor, live.granularity);
-      const uint64_t effective_free = live.free + live.reclaimable_device;
-      const uint64_t room = std::min(live.free, effective_free - std::min(effective_free, reserve));
-      if (workspace > room)
-        return refuse("prefill workspace shortfall " + std::to_string(workspace - room) + " B: needs " +
-                      std::to_string(workspace) + " B with " + std::to_string(room) + " B available (" +
-                      std::to_string(live.free) + " B physical free, " + std::to_string(reserve) +
-                      " B device reserve after residency change)");
-    }
-  }
-  if (const int rc = api_->lower(bm_, &prog, out); rc != 0) {
-    if (oom) *oom = flyx_is_oom(rc);
-    return refuse(backend_error("lower prefill"));
-  }
-  return true;
-}
-
-void Engine::release_unified_prefill_plans() {
+void Engine::release_unified_prefill_plan() {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
-  if (unified_prefill_plans_.empty()) return;
-  if (api_) {
-    for (auto& [k, p] : unified_prefill_plans_) {
-      if (p) api_->plan_free(p);
-    }
-  }
-  unified_prefill_plans_.clear();
-  unified_prefill_plan_ws_bytes_ = 0;
+  if (unified_prefill_plan_ && api_) api_->plan_free(unified_prefill_plan_);
+  unified_prefill_plan_ = nullptr;
 }
 
 }  // namespace flyx

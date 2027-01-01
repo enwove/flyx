@@ -210,7 +210,6 @@ class PlanTranslator {
     tp_.carried_bytes = arena.carried_end - arena.begin;
     tp_.ws_active = (rt_.active_classes_mask_ & object_class_bit(ObjectClass::workspace)) != 0;
     PlanSteps steps = read_plan_steps(plan_, objects, arena, granule_, tp_.ws_active);
-    tp_.saw_ws_in_arena = steps.workspace_in_arena;
     // A decode plan's arena is its dense ring's two slots (decode_dense_ring.cpp): mapped with the pool, no piece in it.
     const bool dense_ring = plan_.decodes() && plan_.stream_arena_bytes > 0;
     tp_.arena_end = steps.uses_arena || tp_.carried_bytes > 0 || dense_ring ? arena.end : 0;

@@ -679,7 +679,6 @@ const flyx_backend_api kApi = {
     seq_limits,
     vision_room, host_pinned,
     router_hits,
-    prefill_workspace,
     startup_measure_event_overhead, startup_measure_pcie,
     backend_abilities,
     reserve_resources,

@@ -143,7 +143,6 @@ class StepReader {
     if (e.workspace_arena_offset == kNoArenaOffset) {
       refuse_plan<std::invalid_argument>("step ", step_, " workspace has no place in the streaming arena");
     }
-    out_.workspace_in_arena = true;
     if (e.workspace_arena_offset < arena_.carried_end) {
       refuse_plan<std::out_of_range>("step ", step_, " workspace arena offset (", e.workspace_arena_offset,
                                      ") overlaps carried_prefill_bytes (up to ", arena_.carried_end, ")");

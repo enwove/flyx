@@ -4455,7 +4455,9 @@ void test_decode_sim_skips_phantom_lent_row_granules() {
   EXPECT(rt.simulated_peak_dev_bytes() == wr.held_peak_bytes);
 }
 
-void test_workspace_in_arena_flag_and_shape_match() {
+// What a pass finds of its own in the published arena goes by its shape, and every step that carves has its workspace
+// there.
+void test_arena_holds_a_pass_of_its_shape() {
   using namespace flyx::interfaces;
   PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
   const size_t g = rt.device_pool().granule();
@@ -4480,6 +4482,7 @@ void test_workspace_in_arena_flag_and_shape_match() {
 
   flyx::plan::WalkOptions wo_uni;
   wo_uni.held_granule_bytes = g;
+  wo_uni.carried_prefill_bytes = g;
   const auto wr_uni = flyx::plan::walk(m, wp, wo_uni);
   EXPECT(wr_uni.valid);
 
@@ -4490,13 +4493,14 @@ void test_workspace_in_arena_flag_and_shape_match() {
   req.sub_rows = 16384;
 
   flyx::plan::StreamArenaOptions ao_uni;
+  ao_uni.carried_prefill_bytes = g;
   const auto ap_uni = flyx::plan::plan_stream_arena(m, wp, wr_uni, ao_uni);
   const auto flat_uni = flyx::plan::flatten_resource_plan(m, wr_uni, req, 0, nullptr, &wp, &ap_uni);
   publish_flat(rt, flat_uni);
-  EXPECT(rt.workspace_in_arena());
-  EXPECT(rt.owns_prefill_workspace_in_arena(32768, 16384));
-  EXPECT(!rt.owns_prefill_workspace_in_arena(32768, 8192));
-  EXPECT(!rt.owns_prefill_workspace_in_arena(16384, 16384));
+  EXPECT(rt.carried_prefill_bytes() == g);
+  EXPECT(rt.owns_carried_prefill_in_arena(32768, 16384));
+  EXPECT(!rt.owns_carried_prefill_in_arena(32768, 8192));
+  EXPECT(!rt.owns_carried_prefill_in_arena(16384, 16384));
 
   // A plan that gives a step's workspace no place in the arena is refused, and the published one stays.
   flyx::plan::WalkOptions wo_sep;
@@ -4509,7 +4513,7 @@ void test_workspace_in_arena_flag_and_shape_match() {
   const auto ap_sep = flyx::plan::plan_stream_arena(m, wp, wr_sep, ao_sep);
   const auto flat_sep = flyx::plan::flatten_resource_plan(m, wr_sep, req, 0, nullptr, &wp, &ap_sep);
   EXPECT(throws_type<std::invalid_argument>([&] { publish_flat(rt, flat_sep); }));
-  EXPECT(rt.owns_prefill_workspace_in_arena(32768, 16384));
+  EXPECT(rt.owns_carried_prefill_in_arena(32768, 16384));
 }
 
 // Persistent stage ring reuse, warm dev_pool retention across decode->prefill, and tail-of-pass async
@@ -11016,7 +11020,7 @@ struct SettledModel {
                        rt.plan_pinned_peak_bytes(), rt.shared_pool_prefill_end_bytes(),
                        rt.shared_pool_decode_end_bytes(), rt.shared_pool_prefill_arena_bytes(), rt.plan_phase(),
                        resident_pieces(rt), rt.fixed_resident_pieces().size(),
-                       rt.last_decode_resident_holds().size(), rt.workspace_in_arena(), rt.lists().steps.size(),
+                       rt.last_decode_resident_holds().size(), rt.lists().steps.size(),
                        rt.last_load_diag().device.limit, rt.last_load_diag().device.required_arena,
                        rt.last_load_diag().device.outside_arena, rt.backing_epoch()});
     return s;
@@ -14112,7 +14116,7 @@ int main() {
   run("test_bind_op_zeroes_only_its_own_counters", test_bind_op_zeroes_only_its_own_counters);
   run("test_direct_unaligned_row_pass_bounded_by_live_roots", test_direct_unaligned_row_pass_bounded_by_live_roots);
   run("test_decode_sim_skips_phantom_lent_row_granules", test_decode_sim_skips_phantom_lent_row_granules);
-  run("test_workspace_in_arena_flag_and_shape_match", test_workspace_in_arena_flag_and_shape_match);
+  run("test_arena_holds_a_pass_of_its_shape", test_arena_holds_a_pass_of_its_shape);
   run("test_persistent_stage_ring_and_tail_decode_preload", test_persistent_stage_ring_and_tail_decode_preload);
   run("test_tail_decode_preload_stale_dropped_before_pass", test_tail_decode_preload_stale_dropped_before_pass);
   run("test_tail_decode_preload_aborted_pass", test_tail_decode_preload_aborted_pass);

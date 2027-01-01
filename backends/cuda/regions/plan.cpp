@@ -289,43 +289,19 @@ bool owns_prefill_buffers(const flyx_program& prog) {
 
 }  // namespace
 
-int prefill_workspace_quote(flyx_bmodel* m, const flyx_program* prog, bool assume_ws_in_arena, uint64_t* bytes,
-                          uint64_t* carried_bytes_per_row) {
-  if (!m || !prog || !bytes || !carried_bytes_per_row) return fail("prefill_workspace: missing argument");
+int prefill_carried_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes,
+                              uint64_t* carried_bytes_per_row) {
+  if (!m || !prog || !bytes || !carried_bytes_per_row) return fail("prefill_carried_workspace: missing argument");
   try {
     LayerMajor lm;
     if (const int rc = explicit_prefill_layout(m, *prog, &lm); rc != 0) return rc;
     lm.pass_rings = owns_prefill_buffers(*prog);
-    // When the active prefill PagedRuntime reserves carried prefill buffers inside stream_arena [0, carried),
-    // lower_prefill allocates 0 bytes outside DevicePool (prefill_workspace returns *bytes = 0 while
-    // prefill_carried_workspace still reports the real carried size so core can size the arena prefix).
-    if (!assume_ws_in_arena && m->paged && m->paged->owns_carried_prefill_in_arena(prog->max_rows, lm.sub_rows)) {
-      (void)prefill_carried_bytes(m, prog->max_rows, lm, carried_bytes_per_row);
-      *bytes = 0;
-      return 0;
-    }
-    // When the active prefill PagedRuntime places per-step workspace inside the streaming arena, that arena
-    // already holds carve_prefill_workspace; lower_prefill only allocates the carried buffers.
-    const bool ws_in_arena =
-        assume_ws_in_arena || (m->paged && m->paged->owns_prefill_workspace_in_arena(prog->max_rows, lm.sub_rows));
-    const size_t layout_bytes = ws_in_arena
-                                    ? prefill_carried_bytes(m, prog->max_rows, lm, carried_bytes_per_row)
-                                    : prefill_layout_bytes(m, prog->max_rows, lm, carried_bytes_per_row);
     const size_t gran = vmm_supported() ? vmm_granularity() : 1;
-    *bytes = (layout_bytes + gran - 1) / gran * gran;
+    *bytes = (prefill_carried_bytes(m, prog->max_rows, lm, carried_bytes_per_row) + gran - 1) / gran * gran;
     return 0;
   } catch (const std::exception& e) {
-    return fail_exception(e, "prefill_workspace: ");
+    return fail_exception(e, "prefill_carried_workspace: ");
   }
-}
-
-int prefill_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes, uint64_t* carried_bytes_per_row) {
-  return prefill_workspace_quote(m, prog, /*assume_ws_in_arena=*/false, bytes, carried_bytes_per_row);
-}
-
-int prefill_carried_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes,
-                              uint64_t* carried_bytes_per_row) {
-  return prefill_workspace_quote(m, prog, /*assume_ws_in_arena=*/true, bytes, carried_bytes_per_row);
 }
 
 namespace {
