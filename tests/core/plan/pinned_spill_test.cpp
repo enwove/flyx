@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Pure-CPU unit tests for HostTierAllocator (Class 1) and DDR5 Bandwidth Conservation Roofline (Design B).
+// Which host copies a pinned limit spills (core/plan/pinned_spill.h), and the DDR5 bandwidth a pass is priced with.
 #include "core/interfaces/kv_indexer.h"
 #include "core/plan/hardware_speeds.h"
-#include "core/plan/host_tier_allocator.h"
+#include "core/plan/pinned_spill.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/sort_value.h"
 #include "core/plan/unified_planner.h"
@@ -25,72 +25,67 @@ namespace {
 using namespace flyx::plan;
 using namespace flyx::interfaces;
 
-// Densities are ms a byte, 1e-12 to 1e-8: far apart for the plan, close as numbers.  The split may not spill an object
-// while it pins a less dense one of the same size, nor depend on the order its candidates come in.
-void test_close_densities_keep_the_densest_pinned() {
-  constexpr int kObjects = 400;
-  constexpr uint64_t kBytes = 4ull << 20;
-  std::vector<HostTierCandidate> cands;
-  for (int id = 0; id < kObjects; ++id) {
-    HostTierCandidate c;
-    c.id = id;
-    c.logical_bytes = kBytes;
-    c.pinned_benefit_ms = (1.0e-9 + 0.3e-12 * double((id * 149) % kObjects)) * double(kBytes);
-    c.tie_key = id;
-    cands.push_back(c);
-  }
-  const auto density_of = [&](int id) { return (id * 149) % kObjects; };
-  std::mt19937 rng(5);
-  std::vector<uint8_t> decode_first;
-  for (int trial = 0; trial < 8; ++trial) {
-    DecodeTierRequest dreq;
-    dreq.num_objects = kObjects;
-    dreq.candidates = cands;
-    dreq.pinned_budget = PinnedCap::of(kBytes * kObjects / 2);
-    const DecodeTierResult d = HostTierAllocator::solve_decode(dreq);
-    CHECK(d.spilled_count == kObjects / 2);
-    for (int id = 0; id < kObjects; ++id) CHECK((d.is_pageable[size_t(id)] == 0) == (density_of(id) >= kObjects / 2));
+// By id, whether a copy of `n` stays pinned.
+std::vector<char> pinned_of(const PinnedSpill& spill, size_t n) {
+  std::vector<char> pinned(n, 1);
+  for (const int id : spill.ids) pinned[size_t(id)] = 0;
+  return pinned;
+}
 
-    if (trial == 0) decode_first = d.is_pageable;
-    CHECK(d.is_pageable == decode_first);
-    for (size_t i = cands.size(); i > 1; --i) std::swap(cands[i - 1], cands[rng() % i]);
+// Densities are ms a byte, 1e-12 to 1e-8: far apart for the plan, close as numbers.  The split may not spill a copy
+// while it pins a less dense one of the same size, nor depend on the order the copies come in.
+void test_close_densities_keep_the_densest_pinned() {
+  constexpr int kCopies = 400;
+  constexpr uint64_t kBytes = 4ull << 20;
+  const auto density_of = [](int id) { return (id * 149) % kCopies; };
+  std::vector<PinnedCopy> copies;
+  for (int id = 0; id < kCopies; ++id)
+    copies.push_back({id, kBytes, (1.0e-9 + 0.3e-12 * double(density_of(id))) * double(kBytes), -1, id});
+  PinnedRoom room;
+  room.cap = PinnedCap::of(kBytes * kCopies / 2);
+  std::mt19937 rng(5);
+  for (int trial = 0; trial < 8; ++trial) {
+    const PinnedSpill spill = spill_past(room, copies);
+    CHECK(spill.ids.size() == kCopies / 2);
+    const std::vector<char> pinned = pinned_of(spill, kCopies);
+    for (int id = 0; id < kCopies; ++id) CHECK((pinned[size_t(id)] != 0) == (density_of(id) >= kCopies / 2));
+    for (size_t i = copies.size(); i > 1; --i) std::swap(copies[i - 1], copies[rng() % i]);
   }
 }
 
-// Objects that save the same a byte, whatever their size: bytes x rate / bytes rounds differently for each, they still
+// Copies that save the same a byte, whatever their size: bytes x rate / bytes rounds differently for each, they still
 // tie, and the tie key alone decides which stay pinned.
 void test_rounding_does_not_break_a_density_tie() {
-  constexpr int kObjects = 300;
-  const uint64_t budget = 100ull << 20;
+  constexpr int kCopies = 300;
   const double ms_per_byte = 1.0 / 12.1e6;
-  DecodeTierRequest req;
-  req.num_objects = kObjects;
-  req.granule_bytes = 1;
-  req.pinned_budget = PinnedCap::of(budget);
+  PinnedRoom room;
+  room.granule = 1;
+  room.cap = PinnedCap::of(100ull << 20);
+  std::vector<PinnedCopy> copies;
   double lowest = 1.0, highest = 0.0;
-  std::vector<int> by_tie(kObjects);
-  for (int id = 0; id < kObjects; ++id) {
-    HostTierCandidate c;
+  std::vector<int> by_tie(kCopies);
+  for (int id = 0; id < kCopies; ++id) {
+    PinnedCopy c;
     c.id = id;
-    c.logical_bytes = (1ull << 20) + uint64_t((id * 7919) % kObjects) * 4099;
-    c.pinned_benefit_ms = double(c.logical_bytes) * ms_per_byte;
-    c.tie_key = (id * 149) % kObjects;
-    by_tie[size_t(c.tie_key)] = id;
-    const double density = c.pinned_benefit_ms / double(c.logical_bytes);
-    lowest = std::min(lowest, density);
-    highest = std::max(highest, density);
-    req.candidates.push_back(c);
+    c.bytes = (1ull << 20) + uint64_t((id * 7919) % kCopies) * 4099;
+    c.saves_ms = double(c.bytes) * ms_per_byte;
+    c.tie = (id * 149) % kCopies;
+    by_tie[size_t(c.tie)] = id;
+    lowest = std::min(lowest, c.saves_ms / double(c.bytes));
+    highest = std::max(highest, c.saves_ms / double(c.bytes));
+    copies.push_back(c);
   }
   CHECK(lowest < highest);  // the case is real: the quotients are not all one double
-  const DecodeTierResult res = HostTierAllocator::solve_decode(req);
+  const PinnedSpill spill = spill_past(room, copies);
+  const std::vector<char> pinned = pinned_of(spill, kCopies);
   uint64_t used = 0;
   for (const int id : by_tie) {
-    const uint64_t bytes = req.candidates[size_t(id)].logical_bytes;
-    const bool pinned = used + bytes <= budget;
-    if (pinned) used += bytes;
-    CHECK(res.is_pageable[size_t(id)] == (pinned ? 0 : 1));
+    const uint64_t bytes = copies[size_t(id)].bytes;
+    const bool fits = room.cap.holds(used + bytes);
+    if (fits) used += bytes;
+    CHECK((pinned[size_t(id)] != 0) == fits);
   }
-  CHECK(res.accounted_pinned_bytes == used && res.spilled_count > 0);
+  CHECK(spill.pinned_bytes == used && !spill.ids.empty());
 }
 
 void test_sort_value() {
@@ -104,41 +99,27 @@ void test_sort_value() {
   CHECK(sort_value(1.0e30) < sort_value(inf));
 }
 
-void test_decode_granule_ledger_no_magic_ratios() {
-  DecodeTierRequest req;
-  req.num_objects = 32;
-  req.granule_bytes = 2ull << 20;
-  req.packed_boundary_granules_per_obj = 1;
-  // 20 MiB non-candidate pinned KV + 100 MiB pinned budget = 80 MiB room for cold experts.
-  req.non_candidate_pinned_bytes = 20ull << 20;
-  req.pinned_budget = PinnedCap::of(100ull << 20);
-
-  // 2 layers x 16 experts of 4.5 MiB each (72 MiB per layer, 144 MiB total > 80 MiB room).
-  // With 2 MiB granule + 1 boundary granule: each isolated 4.5 MiB expert costs ceil(4.5/2)+1 = 4 granules = 8 MiB,
-  // capped by each layer's total packed arena size (72 MiB).
-  req.arena_group_max_bytes = {{0, 72ull << 20}, {1, 72ull << 20}};
-  for (int layer = 0; layer < 2; ++layer) {
-    for (int e = 0; e < 16; ++e) {
-      HostTierCandidate c;
-      c.id = layer * 16 + e;
-      c.logical_bytes = (4ull << 20) + (512ull << 10);  // 4.5 MiB
-      c.pinned_benefit_ms = double(32 - c.id);          // lower ids are hotter
-      c.arena_group = layer;
-      c.tie_key = e;
-      req.candidates.push_back(c);
-    }
-  }
-
-  const DecodeTierResult res = HostTierAllocator::solve_decode(req);
-  CHECK(!res.all_fit_pinned);
-  CHECK(res.accounted_pinned_bytes <= req.pinned_budget.bytes());
-  CHECK(res.spilled_count > 0);
-  // Layer 0 experts (hottest, ids 0..15) pack cleanly into 72 MiB (capped by arena_group_max_bytes!) and stay Pinned!
-  for (int i = 0; i < 16; ++i) CHECK(res.is_pageable[size_t(i)] == 0);
-  // Remaining 8 MiB accommodates exactly 1 expert of layer 1 (6 MiB aligned + 2 MiB boundary = 8 MiB), spilling 15!
-  CHECK(res.is_pageable[16] == 0);
-  for (int i = 17; i < 32; ++i) CHECK(res.is_pageable[size_t(i)] == 1);
-  CHECK(res.accounted_pinned_bytes == req.pinned_budget.bytes());
+// 2 layers x 16 experts of 4.5 MiB (72 MiB a layer) in the 80 MiB a limit of 100 leaves beside 20 of K/V.  Alone in its
+// layer's arena an expert takes its 3 granules and one it shares with its neighbour, 8 MiB; a layer no more than 72.
+void test_arenas_are_counted_in_granules() {
+  PinnedRoom room;
+  room.taken = 20ull << 20;
+  room.cap = PinnedCap::of(100ull << 20);
+  room.arena_bytes = {{0, 72ull << 20}, {1, 72ull << 20}};
+  std::vector<PinnedCopy> copies;
+  for (int id = 0; id < 32; ++id)  // the lower ids are the hotter
+    copies.push_back({id, (4ull << 20) + (512ull << 10), double(32 - id), id / 16, id % 16});
+  const PinnedSpill spill = spill_past(room, copies);
+  const std::vector<char> pinned = pinned_of(spill, 32);
+  // Layer 0 whole in its arena, and in the 8 MiB left one expert of layer 1.
+  for (int id = 0; id < 32; ++id) CHECK((pinned[size_t(id)] != 0) == (id <= 16));
+  CHECK(spill.pinned_bytes == room.cap.bytes());
+  // With room for both arenas (144 MiB) every copy stays, though each counted alone would take 256.
+  room.cap = PinnedCap::of(164ull << 20);
+  const PinnedSpill none = spill_past(room, copies);
+  CHECK(none.ids.empty() && none.pinned_bytes == room.cap.bytes());
+  room.cap = PinnedCap::of((164ull << 20) - 1);
+  CHECK(!spill_past(room, copies).ids.empty());
 }
 
 // The decode layout takes the dense staging ring off its pinned limit before it places the cold copies.  A limit the
@@ -146,32 +127,24 @@ void test_decode_granule_ledger_no_magic_ratios() {
 // every copy pinned past the budget.
 void test_decode_ring_fills_the_pinned_limit() {
   const uint64_t ring = 2 * (280ull << 20);  // two slots of the largest streamed dense layer
-  DecodeTierRequest req;
-  req.num_objects = 8;
-  for (int id = 0; id < 8; ++id) {
-    HostTierCandidate c;
-    c.id = id;
-    c.logical_bytes = 64ull << 20;
-    c.pinned_benefit_ms = double(8 - id);  // lower ids are hotter
-    c.tie_key = id;
-    req.candidates.push_back(c);
-  }
+  std::vector<PinnedCopy> copies;
+  for (int id = 0; id < 8; ++id) copies.push_back({id, 64ull << 20, double(8 - id), -1, id});  // the lower the hotter
+  PinnedRoom room;
   for (const uint64_t cap : {ring - uint64_t(2ull << 20), ring}) {
-    req.pinned_budget = PinnedCap::of(cap).less(ring);
-    CHECK(req.pinned_budget.capped() && req.pinned_budget.bytes() == 0);
-    CHECK(req.pinned_budget.holds(0) && !req.pinned_budget.holds(1));
-    const DecodeTierResult res = HostTierAllocator::solve_decode(req);
-    CHECK(!res.all_fit_pinned && res.spilled_count == req.candidates.size() && res.accounted_pinned_bytes == 0);
+    room.cap = PinnedCap::of(cap).less(ring);
+    CHECK(room.cap.capped() && room.cap.bytes() == 0);
+    CHECK(room.cap.holds(0) && !room.cap.holds(1));
+    const PinnedSpill spill = spill_past(room, copies);
+    CHECK(spill.ids.size() == copies.size() && spill.pinned_bytes == 0);
   }
   // Room for two copies past the ring: the two hottest stay pinned.
-  req.pinned_budget = PinnedCap::of(ring + (128ull << 20)).less(ring);
-  const DecodeTierResult two = HostTierAllocator::solve_decode(req);
-  CHECK(two.spilled_count == 6 && two.is_pageable[0] == 0 && two.is_pageable[1] == 0);
+  room.cap = PinnedCap::of(ring + (128ull << 20)).less(ring);
+  const PinnedSpill two = spill_past(room, copies);
+  const std::vector<char> pinned = pinned_of(two, 8);
+  CHECK(two.ids.size() == 6 && pinned[0] && pinned[1]);
   // No limit stays no limit whatever the ring takes: every copy pinned.
-  req.pinned_budget = PinnedCap::none().less(ring);
-  CHECK(!req.pinned_budget.capped());
-  const DecodeTierResult all = HostTierAllocator::solve_decode(req);
-  CHECK(all.all_fit_pinned && all.spilled_count == 0);
+  room.cap = PinnedCap::none().less(ring);
+  CHECK(!room.cap.capped() && spill_past(room, copies).ids.empty());
 }
 
 void test_ddr5_conservation_roofline_in_price_walk_pass() {
@@ -1315,7 +1288,7 @@ int main() {
   test_close_densities_keep_the_densest_pinned();
   test_rounding_does_not_break_a_density_tie();
   test_sort_value();
-  test_decode_granule_ledger_no_magic_ratios();
+  test_arenas_are_counted_in_granules();
   test_decode_ring_fills_the_pinned_limit();
   test_ddr5_conservation_roofline_in_price_walk_pass();
   test_native_grouped_indexer_spec();
@@ -1330,5 +1303,5 @@ int main() {
   test_mapped_rate_has_one_source();
   test_stage_waits_for_prior_write_back_of_same_object();
   test_decode_pageable_expert_stage();
-  return flyx::test::finish("host_tier_allocator_test");
+  return flyx::test::finish("pinned_spill_test");
 }
