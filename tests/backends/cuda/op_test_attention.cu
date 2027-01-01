@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Kernel tests: attention: attn_prep, the split kernel, the tensor-core kernel, the FP8 cache, strata attention.
 #include <cuda.h>
+#include <cstddef>
 #include <stdexcept>
 #include "tests/backends/cuda/op_test.cuh"
 #include "backends/cuda/blocks.h"
@@ -3444,7 +3445,7 @@ void test_pageable_kv_ops() {
   }
 }
 
-// ring_publish: the pass's entry of the result ring (P->seq_no % kRing) reaches the mapped host mirror word for word,
+// ring_publish: the pass's entry of the result ring (P->seq_no % kRing) reaches the mapped host mirror with its completion time,
 // past the ring's end too, and every other entry of the mirror keeps what it held (the host may be reading it).
 void test_ring_publish() {
   constexpr size_t kEntry = sizeof(flyx_round_result), kBytes = kEntry * kRing;
@@ -3458,18 +3459,23 @@ void test_ring_publish() {
   CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&host_dev), host, 0));
   DevParams* P = params(0);
   bool ok = true;
+  uint64_t previous = 0;
   for (unsigned long long seq : {1ull, 2ull, static_cast<unsigned long long>(kRing), kRing + 5ull, 3ull * kRing - 1}) {
     std::memset(host, 0xA5, kBytes);
     CK(cuda_copy(&P->seq_no, &seq, sizeof(seq), cudaMemcpyHostToDevice));
     ring_publish(ring_dev, host_dev, P, 0);
     CK(cudaDeviceSynchronize());
     const size_t slot = size_t(seq % kRing);
+    const uint64_t completed = reinterpret_cast<flyx_round_result*>(host)[slot].completed_ns;
+    ok = ok && completed > previous;
+    previous = completed;
     for (size_t i = 0; i < kBytes; ++i) {
       const bool own = i / kEntry == slot;
+      if (own && i % kEntry >= offsetof(flyx_round_result, completed_ns)) continue;
       ok = ok && host[i] == (own ? ring[i] : 0xA5);
     }
   }
-  std::printf("  %-4s ring_publish: the pass's entry, word for word, and no other\n", ok ? "ok" : "FAIL");
+  std::printf("  %-4s ring_publish: the pass's payload and completion time, and no other entry\n", ok ? "ok" : "FAIL");
   g_fail += !ok;
   CK(cudaFreeHost(host));
   for (void* p : std::initializer_list<void*>{ring_dev, P}) CK(cudaFree(p));
