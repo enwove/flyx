@@ -205,7 +205,7 @@ class WeightReader {
       m_.inputs[size_t(i)] = hold->second.inputs;
     } else if (w.t->dtype == FLYX_DT_F8E4M3 && w.t->ndim == 2 && !kept_f32_.count(i)) {
       // An F8_E4M3 matrix is held as bf16 there, each value times its scale rounded once.  An expert stack keeps its
-      // codes exact in bf16, its scale applied after the float32 product (moe.cu).
+      // codes exact in bf16, its scale applied after the float32 product (moe_bf16.cu).
       round_to_bf16(&values);
     }
     return values;

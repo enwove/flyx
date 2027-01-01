@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // MXFP4 experts with MXFP8 inputs (FLYX_ACT_MXFP8, gpt-oss's experts as SGLang runs them) on the block-scaled tensor
 // cores of sm_120a: mma.sync m16n8k32 kind::mxf8f6f4, the inputs' e4m3 values with a ue8m0 scale per 32
-// (k_moe_stage_mxfp8 in moe.cu), the experts' e2m1 codes (in the middle 4 bits of a byte each) with their blocks' E8M0
-// exponents (BlockMat::e8, a byte a block as the file holds it), float32 sums.  Built for sm_120a only (its own
+// (k_moe_stage_mxfp8 in moe_rows.cu), the experts' e2m1 codes (in the middle 4 bits of a byte each) with their blocks'
+// E8M0 exponents (BlockMat::e8, a byte a block as the file holds it), float32 sums.  Built for sm_120a only (its own
 // library); a stub elsewhere.
 //
 // Rounds (1..16 rows, and wide rounds): moe_mxfp4_bf16.cu's tiles and pipeline (tasks of 16 or 32 rows of one expert,

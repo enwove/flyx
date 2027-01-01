@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Per-group dispatch table for GGML block sparse MoE kernels (moe_blocks_<group>.cu, from moe_blocks_impl.cuh):
-// compiles the 21 GGML block types in four parallel translation units while moe.cu handles routing, staging,
-// work-tile compaction, NVFP4 Tensor Core MoE, BF16 MoE, and public API dispatch.
+// compiles the 21 GGML block types in four parallel translation units.  moe.cu chooses a call's kernels among these,
+// NVFP4's (moe_nvfp4.cu) and bf16's (moe_bf16.cu).
 #pragma once
 
 #include "backends/cuda/kernels/expert_groups.h"
@@ -205,7 +205,7 @@ struct MoeBlockOps {
 };
 
 // The block types with a hybrid finish and a hybrid down finish: every one the mailbox takes (hybrid_mailbox.h), so
-// that the GPU can compute any visit it handed over; NVFP4's vector rounds (float32 inputs) have theirs in moe.cu.
+// that the GPU can compute any visit it handed over; bf16 rows (float32 inputs) have theirs in moe_bf16.cu.
 constexpr bool moe_hybrid_type(int dtype) { return cold_split_dot_type(dtype) && !cold_split_f32_input(dtype); }
 constexpr bool moe_hybrid_down_type(int dtype) { return cold_hybrid_down_type(dtype); }
 
