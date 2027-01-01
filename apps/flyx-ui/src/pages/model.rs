@@ -1196,11 +1196,13 @@ fn sync_state(state: &mut AppState, local: &mut ModelUiLocal) {
     };
 
     if !busy {
+        // A retry edits its own request. Keep the served form current behind the dialog.
+        let form = local.gear_stash.as_mut().unwrap_or(&mut state.model.form);
         match loaded_want {
             Some(ref lw) => {
                 let key = serde_json::to_string(lw).unwrap_or_default();
                 if state.model.synced_loaded_key.as_deref() != Some(key.as_str()) {
-                    state.model.form = form_of(lw);
+                    *form = form_of(lw);
                     state.model.synced_loaded_key = Some(key);
                     local.model_path_input = lw.model.clone();
                     local.advanced_open = None;
@@ -1208,7 +1210,7 @@ fn sync_state(state: &mut AppState, local: &mut ModelUiLocal) {
             }
             None => {
                 if state.model.synced_loaded_key.is_some() {
-                    state.model.form = LoadFormState::default();
+                    *form = LoadFormState::default();
                     state.model.synced_loaded_key = None;
                     local.advanced_open = None;
                 }

@@ -54,9 +54,7 @@ pub(super) fn render(ui: &mut Ui<'_>, state: &mut AppState, local: &mut ModelUiL
 
 /// Opens the settings over the page, holding `want`'s, to change them before it loads.
 pub(super) fn open_gear_for(state: &mut AppState, local: &mut ModelUiLocal, want: LoadWant) {
-    local.gear_stash = Some(state.model.form.clone());
-    state.model.form = form_of(&want);
-    local.model_path_input.clone_from(&want.model);
+    local.gear_stash = Some(std::mem::replace(&mut state.model.form, form_of(&want)));
     state.model.gear_modal = Some(ModelGearMode::Again(Box::new(want)));
 }
 
@@ -81,14 +79,16 @@ pub(super) fn render_dialog(ui: &mut Ui<'_>, state: &mut AppState, local: &mut M
 
     let lang = state.lang;
     let tm = state.telemetry.clone().unwrap_or_default();
-    let picked = state.model.selected_file.clone().filter(|s| !s.is_empty());
-    let model = picked
-        .filter(|_| matches!(mode, ModelGearMode::Library))
-        .unwrap_or_else(|| active_or_staged_model(state, local));
-    local.model_path_input.clone_from(&model);
-    if matches!(mode, ModelGearMode::Library) {
-        take_companions(state);
-    }
+    let model = match &mode {
+        ModelGearMode::Again(want) => want.model.clone(),
+        ModelGearMode::Library => {
+            take_companions(state);
+            let picked = state.model.selected_file.clone().filter(|s| !s.is_empty());
+            let model = picked.unwrap_or_else(|| active_or_staged_model(state, local));
+            local.model_path_input.clone_from(&model);
+            model
+        }
+    };
     let base = dialog_base(&mode, tm.load.loaded.as_ref());
     let changed = count_form_changes(base, &state.model.form).total();
 
@@ -120,8 +120,7 @@ pub(super) fn render_dialog(ui: &mut Ui<'_>, state: &mut AppState, local: &mut M
     }
     if load {
         let want = build_load_want_for_target(&model, base, &state.model.form);
-        local.gear_stash = None;
-        state.model.gear_modal = None;
+        close_gear_modal(state, local);
         ui.close_dialog(GEAR_DIALOG_KEY);
         dispatch_load_request(state, want, true);
     } else if cancel || ui.dialog_dismissed(GEAR_DIALOG_KEY) {
@@ -145,12 +144,7 @@ fn take_companions(state: &mut AppState) {
 }
 
 fn close_gear_modal(state: &mut AppState, local: &mut ModelUiLocal) {
-    let stashed = local.gear_stash.take();
-    let served = state.telemetry.as_ref().is_some_and(|t| t.load.loaded.is_some());
-    if matches!(state.model.gear_modal, Some(ModelGearMode::Again(_)))
-        && !served
-        && let Some(form) = stashed
-    {
+    if let Some(form) = local.gear_stash.take() {
         state.model.form = form;
     }
     state.model.gear_modal = None;
@@ -716,6 +710,40 @@ mod tests {
         assert_eq!(want.workload, last.workload);
         assert_eq!(want.first_output_weight, last.first_output_weight);
         assert_eq!(dialog_base(&ModelGearMode::Library, None), None);
+    }
+
+    #[test]
+    fn cancelling_retry_restores_the_served_form_unless_the_model_changed() {
+        let mut state = AppState::from_store_and_overrides(None, None, None, None, None);
+        let mut local = ModelUiLocal::default();
+        let mut tm = TelemetrySnapshot::default();
+        tm.model.id = Some("served".into());
+        tm.load.loaded = Some(LoadWant { model: "served".into(), ..Default::default() });
+        state.telemetry = Some(tm);
+        sync_state(&mut state, &mut local);
+        state.model.form.workload = "chat".into();
+        let edited = state.model.form.clone();
+        let failed = LoadWant {
+            model: "failed".into(),
+            shards: vec!["shard.gguf".into()],
+            ..Default::default()
+        };
+
+        open_gear_for(&mut state, &mut local, failed.clone());
+        close_gear_modal(&mut state, &mut local);
+        assert_eq!(state.model.form, edited);
+        assert_eq!(local.model_path_input, "served");
+
+        open_gear_for(&mut state, &mut local, failed.clone());
+        let next = LoadWant { model: "next".into(), ..Default::default() };
+        let tm = state.telemetry.as_mut().unwrap();
+        tm.model.id = Some(next.model.clone());
+        tm.load.loaded = Some(next.clone());
+        sync_state(&mut state, &mut local);
+        assert_eq!(state.model.form, form_of(&failed));
+        close_gear_modal(&mut state, &mut local);
+        assert_eq!(state.model.form, form_of(&next));
+        assert_eq!(local.model_path_input, "next");
     }
 
     #[test]
