@@ -364,6 +364,14 @@ struct PagedWeightsState {
   cudaStream_t hist_stream = nullptr;
   PinnedU32Buf host_hist_pinned;
   std::vector<size_t> hist_offsets;
+  // Layer i's route counters as fetch_route_histograms last read them: a prompt's [0, experts), its rounds' after; null
+  // where it has none.
+  const uint32_t* route_counts(size_t i) const {
+    if (!host_hist_pinned.data || i >= hist_offsets.size() || hist_offsets.size() != expert_layers.size() ||
+        !expert_layers[i].route_histogram)
+      return nullptr;
+    return host_hist_pinned.data + hist_offsets[i];
+  }
   std::vector<uint8_t> hist_valid;
   bool hist_cached_for_gather = false;
 
@@ -507,6 +515,11 @@ bool fetch_route_histograms(PagedWeightsState& st);
 // gather_probe.cpp
 void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
                           const std::unordered_map<int, uint8_t*>* high_zone_dev_ptrs = nullptr);
+
+// gather_choice.cpp
+// The layout class of a paged expert layer (paged_gather.h): gate|up one matrix or stored apart.  Each class is probed,
+// priced and enabled on its own rates.
+bool layer_separate(const flyx_bmodel* m, const ExpertLayer& el);
 void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_ptr_changed);
 
 // weight_pack.cpp

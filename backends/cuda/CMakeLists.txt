@@ -151,6 +151,7 @@ set(FLYX_CUDA_BIND_SOURCES
   runtime/state.cpp runtime/row_needs.cpp runtime/row_buffers.cpp runtime/qsa_stage.cpp
   runtime/pass_rings.cpp runtime/startup_probe.cpp
   runtime/paged/paged_weights_state.cpp runtime/paged/cold_cpu_experts.cpp runtime/paged/gather_probe.cpp
+  runtime/paged/gather_choice.cpp
   runtime/paged/weight_pack.cpp runtime/paged/weight_objects.cpp runtime/paged/weight_backing.cpp
   runtime/paged/pack_dense.cpp runtime/paged/pack_experts.cpp runtime/paged/pack_sign_heads.cpp
   runtime/paged/packed_bytes.cpp runtime/paged/weight_bind.cpp runtime/paged/weight_retier.cpp

@@ -607,7 +607,8 @@ int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* 
     std::fill(st.hist_valid.begin(), st.hist_valid.end(), uint8_t(1));
     st.hist_cached_for_gather = true;
   }
-  const uint32_t* live = st.host_hist_pinned.data + st.hist_offsets[found_idx];
+  const uint32_t* const live = st.route_counts(found_idx);
+  if (!live) return -1;
   st.hist_valid[found_idx] = 0;
   uint64_t cold_distinct = 0;
   uint64_t cold_rows = 0;
