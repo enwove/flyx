@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <type_traits>
 
 namespace flyx::document {
 namespace {
@@ -141,16 +142,19 @@ struct Bits {
   }
 };
 
-constexpr uint16_t kLengthBase[29] = {
+constexpr int kEndOfBlock = 256;
+constexpr int kFirstLength = 257;  // the literal code's symbols from here on are lengths of matches
+constexpr int kLengths = 29, kDistances = 30;
+constexpr uint16_t kLengthBase[kLengths] = {
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27,
     31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
-constexpr uint8_t kLengthExtra[29] = {
+constexpr uint8_t kLengthExtra[kLengths] = {
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
     2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
-constexpr uint16_t kDistBase[30] = {
+constexpr uint16_t kDistBase[kDistances] = {
     1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129,
     193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
-constexpr uint8_t kDistExtra[30] = {
+constexpr uint8_t kDistExtra[kDistances] = {
     0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
     6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
 
@@ -168,6 +172,270 @@ struct Fixed {
   }
 };
 
+constexpr uint64_t low_bits(uint64_t v, int k) { return k < 64 ? v & ((uint64_t(1) << k) - 1) : v; }
+
+// The bytes written after those `out` came with, into room that is made ahead of them in chunks (so that the zeros a
+// vector fills new room with stay in the cache until they are written over).
+class Output {
+ public:
+  Output(std::vector<uint8_t>* out, size_t limit) : out_(*out), base_(out->size()), limit_(limit) {}
+  ~Output() { out_.resize(base_ + size_); }
+
+  size_t left() const { return limit_ - size_; }  // of the limit
+  uint8_t* begin() { return out_.data() + base_; }
+  uint8_t* end() { return begin() + size_; }
+  uint8_t* room_end() { return out_.data() + out_.size(); }
+  // Room for `n` <= left() more bytes.
+  void make_room(size_t n) {
+    if (out_.size() - base_ - size_ >= n) return;
+    const size_t want = size_ + std::min(left(), std::max(n, kChunk));
+    if (base_ + want > out_.capacity()) out_.reserve(base_ + std::max(want, std::min(limit_, 2 * size_)));
+    out_.resize(base_ + want);
+  }
+  void wrote_to(const uint8_t* end) { size_ = size_t(end - begin()); }
+  // Appends as many of p's `n` bytes as the limit leaves; whether that was all.
+  bool append(const uint8_t* p, size_t n) {
+    const size_t take = std::min(n, left());
+    make_room(take);
+    if (take) std::memcpy(end(), p, take);
+    size_ += take;
+    return take == n;
+  }
+  // The same for n bytes from `distance` back, which may be among those it appends.
+  bool repeat(size_t distance, size_t n) {
+    const size_t take = std::min(n, left());
+    make_room(take);
+    uint8_t* const to = end();
+    const uint8_t* const from = to - distance;
+    for (size_t k = 0; k < take; ++k) to[k] = from[k];
+    size_ += take;
+    return take == n;
+  }
+  size_t size() const { return size_; }
+
+ private:
+  static constexpr size_t kChunk = 65536;
+  std::vector<uint8_t>& out_;
+  const size_t base_, limit_;
+  size_t size_ = 0;
+};
+
+// Copies the `len` bytes `distance` back to `to`, in steps that may write up to kCopySlack bytes past them.
+constexpr size_t kCopySlack = 16;
+inline uint8_t* copy_match(uint8_t* to, size_t distance, size_t len) {
+  const uint8_t* from = to - distance;
+  uint8_t* const end = to + len;
+  const auto copy_by = [&](auto step) {
+    do {
+      std::memcpy(to, from, step);
+      to += step;
+      from += step;
+    } while (to < end);
+  };
+  if (distance == 1) {
+    std::memset(to, from[0], len);
+  } else if (distance >= len && len > 32) {
+    std::memcpy(to, from, len);
+  } else if (distance >= 16) {
+    copy_by(std::integral_constant<size_t, 16>{});
+  } else {
+    // A short pattern is doubled until 8 bytes of it can be copied at a time, from a whole number of patterns back.
+    size_t period = distance;
+    for (; period < 8 && to < end; period *= 2) {
+      std::memcpy(to, from, period);
+      to += period;
+    }
+    from = to - period;
+    if (to < end) copy_by(std::integral_constant<size_t, 8>{});
+  }
+  return end;
+}
+
+class Inflater {
+ public:
+  Inflater(const uint8_t* in, size_t n, size_t limit, std::vector<uint8_t>* out, uint64_t* work)
+      : bits_{in, n}, out_(out, limit), work_(work) {}
+
+  Inflated run() {
+    for (;;) {
+      uint32_t last = 0, type = 0;
+      if (!bits_.get(1, &last) || !bits_.get(2, &type)) return Inflated::kTruncated;
+      if (!spend(type == 2 ? kDynamicBlockSteps : 1)) return Inflated::kWork;
+      const Inflated block = type == 0   ? stored_block()
+                             : type == 1 ? fixed_block()
+                             : type == 2 ? dynamic_block()
+                                         : Inflated::kCorrupt;
+      if (block != Inflated::kOk || last) return block;
+    }
+  }
+
+ private:
+  // The output a turn of the fast loop may write: two literals, or the longest match.
+  static constexpr size_t kFastRoom = 258 + kCopySlack;
+
+  bool spend(uint64_t steps) {
+    if (!work_) return true;
+    if (*work_ < steps) return false;
+    *work_ -= steps;
+    return true;
+  }
+  Inflated stopped() const { return bits_.ended ? Inflated::kTruncated : Inflated::kCorrupt; }
+
+  Inflated stored_block() {
+    bits_.align();
+    const uint8_t* const p = bits_.in + bits_.pos;
+    const size_t left = bits_.n - bits_.pos;
+    if (left < 4) return Inflated::kTruncated;
+    const uint32_t len = p[0] | uint32_t(p[1]) << 8;
+    const uint32_t check = p[2] | uint32_t(p[3]) << 8;
+    if ((len ^ 0xffffu) != check) return Inflated::kCorrupt;
+    const size_t have = std::min<size_t>(len, left - 4);
+    bits_.pos += 4 + have;
+    if (!out_.append(p + 4, have)) return Inflated::kLimit;
+    return have < len ? Inflated::kTruncated : Inflated::kOk;
+  }
+
+  Inflated fixed_block() {
+    static const Fixed fixed;
+    return coded_block(fixed.literal, fixed.distance);
+  }
+
+  Inflated dynamic_block() {
+    uint32_t literals = 0, distances = 0;
+    uint8_t lengths[320] = {};
+    if (const Inflated read = code_lengths(lengths, &literals, &distances); read != Inflated::kOk) return read;
+    if (!lengths[kEndOfBlock]) return Inflated::kCorrupt;
+    if (!literal_.build(lengths, int(literals)) || !distance_.build(lengths + literals, int(distances)))
+      return Inflated::kCorrupt;
+    return coded_block(literal_, distance_);
+  }
+
+  // The lengths of a dynamic block's two codes, themselves coded.
+  Inflated code_lengths(uint8_t* lengths, uint32_t* literals, uint32_t* distances) {
+    uint32_t given = 0;
+    if (!bits_.get(5, literals) || !bits_.get(5, distances) || !bits_.get(4, &given)) return Inflated::kTruncated;
+    *literals += 257;
+    *distances += 1;
+    given += 4;
+    if (*literals > 286 || *distances > kDistances) return Inflated::kCorrupt;
+    static constexpr uint8_t kOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+    uint8_t own[19] = {};
+    for (uint32_t i = 0; i < given; ++i) {
+      uint32_t v = 0;
+      if (!bits_.get(3, &v)) return Inflated::kTruncated;
+      own[kOrder[i]] = uint8_t(v);
+    }
+    Huffman code;
+    if (!code.build(own, 19)) return Inflated::kCorrupt;
+    const uint32_t n = *literals + *distances;
+    for (uint32_t i = 0; i < n;) {
+      const int sym = bits_.decode(code);
+      if (sym < 0) return stopped();
+      if (sym < 16) {
+        lengths[i++] = uint8_t(sym);
+        continue;
+      }
+      // 16: the length before, 3 to 6 times; 17 and 18: 0, 3 to 10 and 11 to 138 times.
+      if (sym == 16 && i == 0) return Inflated::kCorrupt;
+      const uint8_t value = sym == 16 ? lengths[i - 1] : 0;
+      uint32_t repeat = 0;
+      if (!bits_.get(sym == 16 ? 2 : sym == 17 ? 3 : 7, &repeat)) return Inflated::kTruncated;
+      repeat += sym == 18 ? 11 : 3;
+      if (i + repeat > n) return Inflated::kCorrupt;
+      while (repeat--) lengths[i++] = value;
+    }
+    return Inflated::kOk;
+  }
+
+  Inflated coded_block(const Huffman& literal, const Huffman& distance) {
+    for (;;) {
+      fast_symbols(literal, distance);
+      const int sym = bits_.decode(literal);
+      if (sym < 0) return stopped();
+      if (sym == kEndOfBlock) return Inflated::kOk;
+      if (sym > kEndOfBlock) {
+        if (const Inflated done = match(sym - kFirstLength, distance); done != Inflated::kOk) return done;
+      } else if (const uint8_t byte = uint8_t(sym); !out_.append(&byte, 1)) {
+        return Inflated::kLimit;
+      }
+    }
+  }
+
+  Inflated match(int length, const Huffman& code) {
+    if (length >= kLengths) return Inflated::kCorrupt;
+    uint32_t more = 0, further = 0;
+    if (!bits_.get(kLengthExtra[length], &more)) return Inflated::kTruncated;
+    const int sym = bits_.decode(code);
+    if (sym < 0) return stopped();
+    if (sym >= kDistances) return Inflated::kCorrupt;
+    if (!bits_.get(kDistExtra[sym], &further)) return Inflated::kTruncated;
+    const size_t distance = kDistBase[sym] + further;
+    if (distance > out_.size()) return Inflated::kCorrupt;
+    return out_.repeat(distance, kLengthBase[length] + more) ? Inflated::kOk : Inflated::kLimit;
+  }
+
+  // Decodes as long as the codes are short ones and neither end is near, and stops before a symbol that needs more
+  // care: a long code, the block's end, an error.  The input's bits and the output's end stay in registers.
+  void fast_symbols(const Huffman& literal, const Huffman& distance) {
+    if constexpr (std::endian::native != std::endian::little) return;
+    if (bits_.n < 8 || out_.left() < kFastRoom) return;
+    out_.make_room(kFastRoom);
+    uint8_t* const begin = out_.begin();
+    uint8_t* to = out_.end();
+    const uint8_t* const last_to = out_.room_end() - kFastRoom;
+    const uint8_t* from = bits_.in + bits_.pos;
+    const uint8_t* const last_from = bits_.in + bits_.n - 8;
+    uint64_t buf = bits_.buf;  // above `count` bits it may hold stale ones, which a refill clears
+    int count = bits_.count;
+    while (from <= last_from && to <= last_to) {
+      if (count < 40) {  // to 56 bits or more: a match takes 38 at most, two literals 20
+        uint64_t word;
+        std::memcpy(&word, from, 8);
+        buf = low_bits(buf, count) | word << count;
+        from += (63 - count) >> 3;
+        count |= 56;
+      }
+      const uint16_t e = literal.fast[buf & kFastMask];
+      const int sym = e & 511;
+      if (e != 0 && sym < 256) {
+        *to++ = uint8_t(sym);
+        buf >>= e >> 9;
+        count -= e >> 9;
+        const uint16_t second = literal.fast[buf & kFastMask];
+        if (second != 0 && (second & 511) < 256) {
+          *to++ = uint8_t(second & 511);
+          buf >>= second >> 9;
+          count -= second >> 9;
+        }
+        continue;
+      }
+      const int length = sym - kFirstLength;
+      if (e == 0 || length < 0 || length >= kLengths) break;
+      uint64_t rest = buf >> (e >> 9);
+      const size_t len = kLengthBase[length] + low_bits(rest, kLengthExtra[length]);
+      rest >>= kLengthExtra[length];
+      const uint16_t d = distance.fast[rest & kFastMask];
+      const int dsym = d & 511;
+      if (d == 0 || dsym >= kDistances) break;
+      rest >>= d >> 9;
+      const size_t back = kDistBase[dsym] + low_bits(rest, kDistExtra[dsym]);
+      if (back > size_t(to - begin)) break;
+      to = copy_match(to, back, len);
+      buf = rest >> kDistExtra[dsym];
+      count -= (e >> 9) + kLengthExtra[length] + (d >> 9) + kDistExtra[dsym];
+    }
+    bits_.buf = low_bits(buf, count);
+    bits_.count = count;
+    bits_.pos = size_t(from - bits_.in);
+    out_.wrote_to(to);
+  }
+
+  Bits bits_;
+  Output out_;
+  uint64_t* const work_;
+  Huffman literal_, distance_;  // a dynamic block's
+};
+
 }  // namespace
 
 Inflated inflate(const uint8_t* in, size_t n, bool zlib, size_t limit, std::vector<uint8_t>* out, uint64_t* work) {
@@ -178,333 +446,8 @@ Inflated inflate(const uint8_t* in, size_t n, bool zlib, size_t limit, std::vect
     in += 2;
     n -= 2;
   }
-  static const Fixed fixed;
-  const size_t base = out->size();
-  out->reserve(base + std::min(limit, std::max<size_t>(n * 4, 1 << 16)));
-  auto room = [&](size_t k) { return out->size() - base <= limit && k <= limit - (out->size() - base); };
-  Bits bits{in, n};
-  Huffman literal_code, distance_code;
-  auto stopped = [&] { return bits.ended ? Inflated::kTruncated : Inflated::kCorrupt; };
-  for (;;) {
-    uint32_t last = 0, type = 0;
-    if (!bits.get(1, &last) || !bits.get(2, &type)) return Inflated::kTruncated;
-    if (work) {
-      const uint64_t cost = type == 2 ? kDynamicBlockSteps : 1;
-      if (*work < cost) return Inflated::kWork;
-      *work -= cost;
-    }
-    if (type == 0) {
-      bits.align();
-      if (n - bits.pos < 4) return Inflated::kTruncated;
-      const uint32_t len = in[bits.pos] | uint32_t(in[bits.pos + 1]) << 8;
-      const uint32_t nlen = in[bits.pos + 2] | uint32_t(in[bits.pos + 3]) << 8;
-      if ((len ^ 0xffffu) != nlen) return Inflated::kCorrupt;
-      bits.pos += 4;
-      const size_t have = std::min<size_t>(len, n - bits.pos);
-      const size_t take = room(have) ? have : limit - (out->size() - base);
-      out->insert(out->end(), in + bits.pos, in + bits.pos + take);
-      bits.pos += take;
-      if (take < have) return Inflated::kLimit;
-      if (have < len) return Inflated::kTruncated;
-    } else if (type == 1 || type == 2) {
-      const Huffman* lit = &fixed.literal;
-      const Huffman* dist = &fixed.distance;
-      if (type == 2) {
-        uint32_t hlit = 0, hdist = 0, hclen = 0;
-        if (!bits.get(5, &hlit) || !bits.get(5, &hdist) || !bits.get(4, &hclen)) return Inflated::kTruncated;
-        hlit += 257;
-        hdist += 1;
-        hclen += 4;
-        if (hlit > 286 || hdist > 30) return Inflated::kCorrupt;
-        static constexpr uint8_t kOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
-        uint8_t lengths[320] = {};
-        for (uint32_t i = 0; i < hclen; ++i) {
-          uint32_t v = 0;
-          if (!bits.get(3, &v)) return Inflated::kTruncated;
-          lengths[kOrder[i]] = uint8_t(v);
-        }
-        Huffman lengths_code;
-        if (!lengths_code.build(lengths, 19)) return Inflated::kCorrupt;
-        std::memset(lengths, 0, sizeof lengths);
-        for (uint32_t i = 0; i < hlit + hdist;) {
-          const int sym = bits.decode(lengths_code);
-          if (sym < 0) return stopped();
-          if (sym < 16) {
-            lengths[i++] = uint8_t(sym);
-            continue;
-          }
-          uint32_t repeat = 0, extra = 0;
-          uint8_t value = 0;
-          if (sym == 16) {
-            if (i == 0) return Inflated::kCorrupt;
-            value = lengths[i - 1];
-            if (!bits.get(2, &extra)) return Inflated::kTruncated;
-            repeat = 3 + extra;
-          } else if (sym == 17) {
-            if (!bits.get(3, &extra)) return Inflated::kTruncated;
-            repeat = 3 + extra;
-          } else {
-            if (!bits.get(7, &extra)) return Inflated::kTruncated;
-            repeat = 11 + extra;
-          }
-          if (i + repeat > hlit + hdist) return Inflated::kCorrupt;
-          while (repeat--) lengths[i++] = value;
-        }
-        if (!lengths[256]) return Inflated::kCorrupt;  // no end-of-block code
-        if (!literal_code.build(lengths, int(hlit)) || !distance_code.build(lengths + hlit, int(hdist)))
-          return Inflated::kCorrupt;
-        lit = &literal_code;
-        dist = &distance_code;
-      }
-      auto decode_slow_match = [&](int sym) -> Inflated {
-        sym -= 257;
-        if (sym >= 29) return Inflated::kCorrupt;
-        uint32_t extra = 0;
-        if (!bits.get(kLengthExtra[sym], &extra)) return Inflated::kTruncated;
-        const size_t len = kLengthBase[sym] + extra;
-        const int dsym = bits.decode(*dist);
-        if (dsym < 0) return stopped();
-        if (dsym >= 30) return Inflated::kCorrupt;
-        if (!bits.get(kDistExtra[dsym], &extra)) return Inflated::kTruncated;
-        const size_t distance = kDistBase[dsym] + extra;
-        if (distance > out->size() - base) return Inflated::kCorrupt;
-        const size_t take = room(len) ? len : limit - (out->size() - base);
-        const size_t pos = out->size();
-        out->resize(pos + take);
-        uint8_t* dst = out->data() + pos;
-        const uint8_t* src = dst - distance;
-        if (distance >= take) {
-          std::memcpy(dst, src, take);
-        } else if (distance == 1) {
-          std::memset(dst, src[0], take);
-        } else {
-          for (size_t k = 0; k < take; ++k) dst[k] = src[k];
-        }
-        return take < len ? Inflated::kLimit : Inflated::kOk;
-      };
-      // Fast path: keep bitbuffer and direct output pointer in registers while >= 8 input bytes and >= 274 output
-      // bytes of headroom remain (max match 258 + 16-byte wild-copy slack). Zero-overhead literal & SIMD-friendly LZ77
-      // copies, with L2-sized chunks so std::vector::resize zero-fill never streams cold memory or overshoots output.
-      bool block_done = false;
-      if constexpr (std::endian::native == std::endian::little) {
-        constexpr size_t kFastSlack = 258 + 16;
-        constexpr size_t kFastChunk = 65536;
-        while (!block_done && bits.pos + 8 <= n && (out->size() - base) + kFastSlack <= limit) {
-          const size_t written0 = out->size() - base;
-          const size_t rem_limit = limit - written0;
-          if (out->capacity() - out->size() < kFastSlack) {
-            const size_t want_total = std::min(limit, std::max<size_t>(written0 * 2, written0 + kFastChunk));
-            out->reserve(base + want_total);
-          }
-          const size_t cap_left = out->capacity() - out->size();
-          const size_t grow = std::min({cap_left, rem_limit, kFastChunk});
-          if (grow < kFastSlack) break;
-          out->resize(base + written0 + grow);
-          uint8_t* const out_base = out->data() + base;
-          uint8_t* op = out_base + written0;
-          uint8_t* const op_fast_end = out_base + written0 + grow - kFastSlack;
-          const uint8_t* ip = in + bits.pos;
-          const uint8_t* const ip_fast_end = in + n - 8;
-          uint64_t b = bits.buf;
-          int c = bits.count;
-          const uint16_t* const lit_fast = lit->fast;
-          const uint16_t* const dist_fast = dist->fast;
-
-          auto sync_bits = [&]() {
-            bits.buf = c < 64 ? (b & ((uint64_t(1) << c) - 1)) : b;
-            bits.count = c;
-            bits.pos = size_t(ip - in);
-          };
-          auto sync_out = [&]() {
-            sync_bits();
-            out->resize(size_t(op - out->data()));
-          };
-          // Branchless refill (c < 40 => 0 <= c <= 39, advances (63 - c) >> 3 bytes in 3..7, new c = c | 56 in 56..63).
-          // Upper bits >= c may hold stale bytes from w and are cleared on the next refill or sync_bits().
-          auto refill = [&]() {
-            if (c < 40) {
-              uint64_t w;
-              std::memcpy(&w, ip, 8);
-              b = (b & ((uint64_t(1) << c) - 1)) | (w << c);
-              ip += size_t((63 - c) >> 3);
-              c |= 56;
-            }
-          };
-
-          while (ip <= ip_fast_end && op <= op_fast_end) {
-            refill();
-            uint16_t e = lit_fast[b & kFastMask];
-            int sym;
-            if (e != 0) {
-              const int lbits = e >> 9;
-              sym = e & 511;
-              b >>= lbits;
-              c -= lbits;
-              if (sym < 256) {
-                *op++ = uint8_t(sym);
-                // Decode a second fast literal immediately without refilling (c >= 56 - 10 = 46 >= kFastBits).
-                const uint16_t e2 = lit_fast[b & kFastMask];
-                if (e2 != 0) {
-                  const int sym2 = e2 & 511;
-                  if (sym2 < 256) {
-                    const int lbits2 = e2 >> 9;
-                    b >>= lbits2;
-                    c -= lbits2;
-                    *op++ = uint8_t(sym2);
-                  }
-                }
-                continue;
-              }
-            } else {
-              sync_bits();
-              sym = bits.decode_slow(*lit);
-              b = bits.buf;
-              c = bits.count;
-              ip = in + bits.pos;
-              if (sym < 0) {
-                out->resize(size_t(op - out->data()));
-                return stopped();
-              }
-              if (sym < 256) {
-                *op++ = uint8_t(sym);
-                continue;
-              }
-              if (ip <= ip_fast_end) refill();
-              if (c < 33) {  // near EOF after slow code: let scalar tail finish cleanly
-                if (sym == 256) {
-                  block_done = true;
-                  break;
-                }
-                sync_out();
-                const Inflated st = decode_slow_match(sym);
-                if (st != Inflated::kOk) return st;
-                goto next_fast_chunk;
-              }
-            }
-            if (sym == 256) {
-              block_done = true;
-              break;
-            }
-            sym -= 257;
-            if (sym >= 29) {
-              sync_out();
-              return Inflated::kCorrupt;
-            }
-            const int lextra = kLengthExtra[sym];
-            const size_t len = kLengthBase[sym] + size_t(b & ((uint64_t(1) << lextra) - 1));
-            b >>= lextra;
-            c -= lextra;
-            const uint16_t de = dist_fast[b & kFastMask];
-            int dsym;
-            if (de != 0) {
-              const int dbits = de >> 9;
-              dsym = de & 511;
-              b >>= dbits;
-              c -= dbits;
-            } else {
-              sync_bits();
-              dsym = bits.decode_slow(*dist);
-              b = bits.buf;
-              c = bits.count;
-              ip = in + bits.pos;
-              if (dsym < 0) {
-                out->resize(size_t(op - out->data()));
-                return stopped();
-              }
-              if (c < 13 && ip <= ip_fast_end) refill();
-            }
-            if (dsym >= 30) {
-              sync_out();
-              return Inflated::kCorrupt;
-            }
-            const int dextra = kDistExtra[dsym];
-            uint32_t dist_ex = 0;
-            if (c < dextra) {
-              sync_bits();
-              if (!bits.get(dextra, &dist_ex)) {
-                out->resize(size_t(op - out->data()));
-                return Inflated::kTruncated;
-              }
-              b = bits.buf;
-              c = bits.count;
-              ip = in + bits.pos;
-            } else {
-              dist_ex = uint32_t(b & ((uint64_t(1) << dextra) - 1));
-              b >>= dextra;
-              c -= dextra;
-            }
-            const size_t distance = kDistBase[dsym] + size_t(dist_ex);
-            if (distance > size_t(op - out_base)) {
-              sync_out();
-              return Inflated::kCorrupt;
-            }
-            const uint8_t* src = op - distance;
-            if (distance >= 16) {
-              if (distance >= len && len > 32) {
-                std::memcpy(op, src, len);
-                op += len;
-              } else {
-                uint8_t* d = op;
-                uint8_t* const d_end = op + len;
-                do {
-                  std::memcpy(d, src, 16);
-                  d += 16;
-                  src += 16;
-                } while (d < d_end);
-                op = d_end;
-              }
-            } else if (distance == 1) {
-              std::memset(op, src[0], len);
-              op += len;
-            } else if (distance >= 8) {
-              uint8_t* d = op;
-              uint8_t* const d_end = op + len;
-              do {
-                std::memcpy(d, src, 8);
-                d += 8;
-                src += 8;
-              } while (d < d_end);
-              op = d_end;
-            } else {
-              // distance in 2..7: double pattern until step >= 8 (a multiple of distance), then 8-byte wild-copy.
-              uint8_t* d = op;
-              uint8_t* const d_end = op + len;
-              size_t step = distance;
-              std::memcpy(d, src, step);
-              d += step;
-              while (d < d_end && step < 8) {
-                std::memcpy(d, op, step);
-                d += step;
-                step *= 2;
-              }
-              while (d < d_end) {
-                std::memcpy(d, d - step, 8);
-                d += 8;
-              }
-              op = d_end;
-            }
-          }
-          sync_out();
-        next_fast_chunk:;
-        }
-      }
-      while (!block_done) {
-        int sym = bits.decode(*lit);
-        if (sym < 0) return stopped();
-        if (sym < 256) {
-          if (!room(1)) return Inflated::kLimit;
-          out->push_back(uint8_t(sym));
-          continue;
-        }
-        if (sym == 256) break;
-        const Inflated st = decode_slow_match(sym);
-        if (st != Inflated::kOk) return st;
-      }
-    } else {
-      return Inflated::kCorrupt;
-    }
-    if (last) return Inflated::kOk;
-  }
+  out->reserve(out->size() + std::min(limit, std::max<size_t>(n * 4, 1 << 16)));
+  return Inflater(in, n, limit, out, work).run();
 }
 
 uint32_t crc32(const uint8_t* p, size_t n) {
