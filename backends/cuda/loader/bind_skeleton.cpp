@@ -254,30 +254,16 @@ void note_draft_weights(flyx_bmodel* m) {
 }
 
 // Room in one allocation for the LoRA adapters of every block, which the binders carve theirs from; null without any.
-std::shared_ptr<AdapterCarve> carve_adapters(WeightLoader& L, flyx_bmodel* m, const flyx_model_desc& d) {
+std::shared_ptr<AdapterCarve> carve_adapters(flyx_bmodel* m, const flyx_model_desc& d) {
   auto carve = std::make_shared<AdapterCarve>();
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
     const BlockLinears x = linears(b);
     if (!x.adapted()) continue;
-    const bool packed = interfaces::adapter_sizing::block_is_packed(d, x.lora, x.n);
-    if (b.kind == FLYX_BLOCK_MOE) {
-      for (const auto& p : moe_adapters(b.moe)) carve->size(p);
-      continue;
-    }
     const AdapterOrder order = b.kind == FLYX_BLOCK_ATTN  ? attn_adapter_order(b.attn)
                                : b.kind == FLYX_BLOCK_GDN ? gdn_adapter_order(b.gdn)
                                                           : AdapterOrder{};
-    if (!packed) {
-      for (const auto& p : block_adapters(L, x, order)) carve->size(p);
-      continue;
-    }
-    const PackedBlockPieces pp = block_adapters_packed(L, x, order);
-    for (const PackedCarvePiece* p : {&pp.a_in4, &pp.a_in8, &pp.a_out4, &pp.a_out8}) carve->size_packed(L, *p);
-    for (int j = 0; j < x.n; ++j) {
-      carve->size_packed(L, pp.b4[j]);
-      carve->size_packed(L, pp.b8[j]);
-    }
+    for (const Piece& p : interfaces::adapter_sizing::pieces(d, x)) carve->size(p, order);
   }
   if (!carve->bytes()) return nullptr;
   carve->give(m->alloc<uint8_t>(carve->bytes()));
@@ -377,7 +363,7 @@ void bind_fixed(flyx_bmodel* m, SkeletonData& sk) {
     ~PackingGuard() { m->packing = false; }
   } packing_guard{m};
   m->packing = true;
-  sk.adapter_carve = carve_adapters(L, m, d);
+  sk.adapter_carve = carve_adapters(m, d);
   for (int i = 0; i < d.n_blocks; ++i)
     if (d.blocks[i].kind == FLYX_BLOCK_PLE)
       bind_ple(L, m, d.blocks[i].ple, sk.sm, std::get<PleBlock>(m->blocks[size_t(i)]));

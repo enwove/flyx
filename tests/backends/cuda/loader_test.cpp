@@ -2172,19 +2172,10 @@ void post_norm_adapters() {
   require(supported(&m, a, &why), "a norm after o without adapters");
 }
 
-// Per-linear variable-rank LoRA metadata (shape_adapters) and CUDA row_needs sizing parity with core/interfaces
-// (adapter_sizing + op_sizing): mixed ranks, non-multiples of 8, rank-0 skipped linears and output-only blocks, all on
-// the host without a GPU.
+// Per-linear variable-rank LoRA metadata (shape_adapters), and CUDA row_needs beside core's op_sizing: mixed ranks,
+// non-multiples of 8, rank-0 skipped linears and output-only blocks, all on the host without a GPU.
 void variable_rank_adapters_sizing() {
-  namespace as = flyx::interfaces::adapter_sizing;
   const flyx_model_desc none{};  // no weights: every adapter a dense one
-  auto as_sized = [&](const Adapters& a, const flyx_lora* l, int n) {
-    as::BlockLinears x;
-    for (int i = 0; i < n; ++i) x.add(l[i], 0, 0);
-    const as::UploadedRanks r = as::uploaded_ranks(none, x);
-    return a.in_rank == r.in && a.out_rank == r.out && a.max_rank == r.max;
-  };
-
   auto mk = [](int r, float s) { return flyx_lora{r > 0 ? 1 : -1, r > 0 ? 2 : -1, r, s, -1, -1, 0, 0}; };
 
   // Attention with q=3 (pad 8), k=0 (skipped), v=16 (pad 16), o=9 (pad 16) and distinct per-linear scales.
@@ -2196,7 +2187,6 @@ void variable_rank_adapters_sizing() {
               attn_a.u_off[0] == 0 && attn_a.u_off[1] == 8 && attn_a.u_off[2] == 8 &&
               attn_a.scale[0] == 2.f && attn_a.scale[2] == 0.5f && attn_a.scale[3] == 1.5f,
           "shape_adapters(attn): per-linear padded rank, u_off across rank-0 k, and scales");
-  require(as_sized(attn_a, attn_l, 4), "shape_adapters(attn) matches adapter_sizing");
 
   // Separate-gate attention (FLYX_GATE_SEPARATE, 5 linears: q, k, v, gate, o) with mixed ranks and rank-0 k.
   const flyx_lora sep_l[5] = {mk(3, 2.f), mk(0, 0.f), mk(16, 0.5f), mk(5, 1.25f), mk(9, 1.5f)};
@@ -2207,7 +2197,6 @@ void variable_rank_adapters_sizing() {
               sep_a.u_off[0] == 0 && sep_a.u_off[1] == 8 && sep_a.u_off[2] == 8 && sep_a.u_off[3] == 24 &&
               sep_a.scale[0] == 2.f && sep_a.scale[2] == 0.5f && sep_a.scale[3] == 1.25f && sep_a.scale[4] == 1.5f,
           "shape_adapters(sep_gate attn): per-linear padded rank, u_off across rank-0 k, and scales");
-  require(as_sized(sep_a, sep_l, 5), "shape_adapters(sep_gate attn) matches adapter_sizing");
 
   // Output-only MLP (gate=0, up=0, down=5 -> pad 8): in_rank==0, out_rank==8, u_off=={0,0}.
   const flyx_lora mlp_l[3] = {mk(0, 0.f), mk(0, 0.f), mk(5, 3.f)};

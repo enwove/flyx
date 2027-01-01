@@ -524,7 +524,7 @@ MoeBlock MoeBinder::block(const StateMap& sm, AdapterCarve& carve) {
     });
   // The adapters read the gate|up rows the GPU's expert GEMMs write: the CPU computes none of this layer's experts.
   // Nor are gate and up stacked under gate's scale: up's delta would come out times up's over gate's.
-  f_.lora = moe_lora(L_, b_, carve);
+  f_.lora = block_lora(L_, linears(b_), carve);
   expect(!f_.lora || ratio.empty(), "an MoE layer with adapters whose gate and up have scales apart");
   return std::move(f_);
 }
