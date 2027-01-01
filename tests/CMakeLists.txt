@@ -456,7 +456,7 @@ set_tests_properties(nemochonk_open PROPERTIES FIXTURES_REQUIRED nemochonk_model
 flyx_add_unit_test(nemochonk_tree_test models/nemochonk_tree_test.cpp)
 add_test(NAME nemochonk_tree COMMAND nemochonk_tree_test ${nemochonk_assets})
 set_tests_properties(nemochonk_tree PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
-# Qwen4's model-private tree and prefill manifest on the tiny fixtures, no speculation (pure CPU, no CUDA).
+# Qwen4's tree and manifests on the tiny files, by the tensors' names, and what the shared tree takes from it alone.
 flyx_add_unit_test(qwen4exp_tree_test models/qwen4exp_tree_test.cpp)
 add_test(NAME qwen4exp_tree COMMAND qwen4exp_tree_test ${qwen4exp_assets})
 set_tests_properties(qwen4exp_tree PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
@@ -1283,11 +1283,6 @@ add_test(NAME online_calibration COMMAND online_calibration_test)
 # A session's hosted K/V fetch (KvHome::hosted_qsa, a model-level quote) on the prefill transfer timeline (pure CPU).
 flyx_add_unit_test(hosted_fetch_test core/plan/hosted_fetch_test.cpp)
 add_test(NAME hosted_fetch COMMAND hosted_fetch_test)
-
-# Qwen4's tree route as open_model gives it on the tiny qwen4exp fixtures.
-flyx_add_unit_test(qwen4exp_route_test models/qwen4exp_route_test.cpp)
-add_test(NAME qwen4exp_route COMMAND qwen4exp_route_test ${qwen4exp_assets})
-set_tests_properties(qwen4exp_route PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
 
 # A session's K/V geometry from ABI 113's seq_kv_geometry, fixed objects, and adapter carve sizing (pure CPU).
 flyx_add_unit_test(seq_geometry_test core/exec/seq_geometry_test.cpp)

@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "core/interfaces/model_tree.h"
+#include "models/common/model_tree_builder.h"
 
 namespace flyx::models::inkling2 {
 
@@ -52,13 +53,6 @@ struct PhysicalLayerSpec {
   std::vector<uint16_t> expert_prior;  // optional trained routing prior counts [n_experts]
 };
 
-// A tap a drafter reads: the rows after `after_visits` visits (0: the embedding's output), through the output norm
-// where `normed` (then after the last visit's bank mixing, in the head's step).
-struct TapShape {
-  int after_visits = 0;
-  bool normed = false;
-};
-
 struct InklingTreeSpec {
   int hidden = 0;
   int vocab_padded = 0;    // rows of token_embd.weight / output.weight
@@ -71,7 +65,7 @@ struct InklingTreeSpec {
   uint64_t embed_bytes = 0;
   uint64_t head_bytes = 0;
   bool head_tied = false;
-  std::vector<TapShape> taps;
+  std::vector<common::FeatureTap> taps;  // the drafters', in the program's order (ProgramModel::feature_taps)
 };
 
 // Build the nested ModuleNode tree for Inkling-2-Mini.  The workspace widening and the ModuleKind::drafter node of

@@ -164,9 +164,8 @@ class ModelTreeBuilder {
   static void add_drafter_kv_state(interfaces::ModuleNode& drafter, int n_kv, int head_dim, int window, int layers,
                                    int ordinal, bool allow_scaled = false);
 
-  // Declare a feature tap the drafter reads (encode_feature_tap in the port's part).
-  static void add_feature_tap_input(interfaces::ModuleNode& drafter, std::string name, int hidden, int after_visits,
-                                    bool normed);
+  // Declare the feature taps the drafter reads (encode_feature_tap in each port's part).
+  static void add_feature_taps(interfaces::ModuleNode& drafter, int hidden, std::span<const FeatureTap> taps);
 
   // Attach one drafter_weights block per drafter weight part (part = its index), in `dtype`.  Part: any type with
   // the fields of drafters::DrafterWeightPart the manifest reads (name, bytes, read_by_context, context_may_wait,

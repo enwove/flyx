@@ -36,8 +36,8 @@ using flyx::test::check;
 using flyx::test::nemochonk::file_sets;
 using flyx::test::nemochonk::Flavour;
 using flyx::test::nemochonk::kFlavours;
-using flyx::test::nemochonk::open_files;
-using flyx::test::nemochonk::Opened;
+using flyx::test::open_files;
+using flyx::test::Opened;
 
 namespace {
 

@@ -182,10 +182,10 @@ void ModelTreeBuilder::add_drafter_kv_state(ModuleNode& drafter, int n_kv, int h
   drafter.states.push_back({"drafter K/V " + std::to_string(ordinal), kv, ObjectKind::kv_exact, true, ordinal});
 }
 
-void ModelTreeBuilder::add_feature_tap_input(ModuleNode& drafter, std::string name, int hidden, int after_visits,
-                                             bool normed) {
-  drafter.inputs.push_back({std::move(name), HiddenVector{hidden, FLYX_DT_F32}, ObjectKind::feature_tap, false,
-                            encode_feature_tap(after_visits, normed)});
+void ModelTreeBuilder::add_feature_taps(ModuleNode& drafter, int hidden, std::span<const FeatureTap> taps) {
+  for (const FeatureTap& t : taps)
+    drafter.inputs.push_back({"tap_" + std::to_string(drafter.inputs.size()), HiddenVector{hidden, FLYX_DT_F32},
+                              ObjectKind::feature_tap, false, encode_feature_tap(t.after_visits, t.normed)});
 }
 
 const ModuleNode* find_child(const ModuleNode& node, ModuleKind kind) {

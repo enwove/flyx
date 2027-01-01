@@ -126,7 +126,7 @@ Config read_gguf_config(const ModelFile& file) {
 
 class Inkling2 final : public common::ProgramModel {
  public:
-  explicit Inkling2(const ModelFile& file) : ProgramModel(file) { tap_opens_head_ = true; }
+  explicit Inkling2(const ModelFile& file) : ProgramModel(file) { tap_objects_ = true; }
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
   const interfaces::ModuleNode* model_tree() const override;
@@ -574,15 +574,7 @@ void Inkling2::ensure_model_tree() const {
       // head's own, or the embedding's where the head reads its table.
       (layers.tied ? spec.embed_bytes : spec.head_bytes) += interfaces::adapter_sizing::block_bytes(d, head_);
     }
-    int done = 0;
-    for (const flyx_node& n : prefill_program()) {
-      if (n.kind == FLYX_NODE_RUN && n.block >= 0 && d.blocks[n.block].kind == FLYX_BLOCK_MOE) ++done;
-      if (n.kind != FLYX_NODE_TAP) continue;
-      const TapShape tap{done, (n.arg1 & FLYX_TAP_NORMED) != 0};
-      bool seen_tap = false;
-      for (const auto& t : spec.taps) seen_tap |= t.after_visits == tap.after_visits && t.normed == tap.normed;
-      if (!seen_tap) spec.taps.push_back(tap);
-    }
+    spec.taps = feature_taps([&](int block) { return d.blocks[block].kind == FLYX_BLOCK_REL_ATTN; });
     cached_tree_ = build_inkling_model_tree(spec, d);
   });
 }

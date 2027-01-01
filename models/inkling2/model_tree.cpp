@@ -298,9 +298,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_mode
   // 5. Optional drafter leaf
   ModuleNode dr;
   if (drafters::paged_drafter_node(desc, ws, spec.vocab_unpadded, FLYX_DT_GGML_Q8_0, tb, &dr)) {
-    for (size_t t = 0; t < spec.taps.size(); ++t)
-      common::ModelTreeBuilder::add_feature_tap_input(dr, "tap_" + std::to_string(t), H, spec.taps[t].after_visits,
-                                                      spec.taps[t].normed);
+    common::ModelTreeBuilder::add_feature_taps(dr, H, spec.taps);
     dr.outputs.push_back({"draft_tokens", TokenIds{dr.dims.top_k, FLYX_DT_I32}, ObjectKind::row_result, false, 0});
     root.children.push_back(std::move(dr));
   }

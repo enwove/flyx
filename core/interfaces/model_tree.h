@@ -364,7 +364,8 @@ class KvCache {
 // unbound tree keeps the static sizing).  `target_caches`: the target K/V caches the manifest declares objects for;
 // cache_home may name more (a model may keep some of its session's caches out of its manifest), never fewer, and
 // names none unknown.  The geometry holds at least the positions the request's own sizing asks (its context, a
-// round's headroom and a prefill's last row), and no round wider than its wide_rows.
+// round's headroom and a prefill's last row), no round wider than its wide_rows, and with a hosted cache no prefill
+// step of more rows than rows_cap (its ring of device cells: the backend runs a wider pass in pieces).
 inline std::string kv_geometry_refusal(const ManifestRequest& req, size_t target_caches) {
   if (!req.kv_geometry) return "";
   const SessionKvGeometry& g = *req.kv_geometry;
@@ -375,6 +376,14 @@ inline std::string kv_geometry_refusal(const ManifestRequest& req, size_t target
   if (req.phase == ManifestPhase::decode && req.round_rows > g.wide_rows) {
     return at + "a round of " + std::to_string(req.round_rows) + " rows is wider than its wide_rows " +
            std::to_string(g.wide_rows);
+  }
+  if (req.phase == ManifestPhase::prefill && g.has_hosted_cache()) {
+    int rows = req.pass_rows > 0 ? std::min(req.rows, req.pass_rows) : req.rows;
+    if (req.order == ManifestOrder::layer_by_layer && req.sub_rows > 0) rows = std::min(rows, req.sub_rows);
+    if (rows > g.rows_cap) {
+      return at + "a pass of " + std::to_string(rows) + " rows is wider than a hosted cache's ring (rows_cap " +
+             std::to_string(g.rows_cap) + ")";
+    }
   }
   int64_t need = KvCache::request_context_cap(req);
   if (req.phase == ManifestPhase::prefill) need = std::max<int64_t>(need, req.pos_begin + int64_t(req.rows));

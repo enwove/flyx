@@ -33,7 +33,7 @@ std::vector<FeatureTap> taps_of(const ModuleNode* drafter) {
 }
 
 // Why the request's bound K/V geometry cannot size the tree's caches ("": it can).  Which home each cache has is the
-// backend's (and a model's own manifest's), never inferred here from a layer.
+// backend's, never inferred here from a layer.
 std::string geometry_refusal(const ManifestInput& in) {
   std::string why = interfaces::kv_geometry_refusal(in.req, size_t(in.unfolded.kv_caches));
   if (!why.empty() || !in.paged_off) return why;
@@ -42,8 +42,7 @@ std::string geometry_refusal(const ManifestInput& in) {
   // Indexed sparse attention reads a kv_draft plane, and under OFF there is none to publish: the backend builds no
   // paged draft object for a session that never takes the slots, and an arena cache carries no independent copy (a
   // tiered cache's copy lives in the session's own pools, which no manifest object here prices either).  Refuse rather
-  // than let the planner proceed as if the indexed read ran; it must not select kv_indexed for an OFF session.  (Qwen4
-  // refuses kv_indexed itself, before calling here, and never reaches this.)
+  // than let the planner proceed as if the indexed read ran; it must not select kv_indexed for an OFF session.
   if (in.prefill || !in.req.kv_indexed) return why;
   for (const UnfoldedVisit& uv : in.unfolded.visits) {
     if (uv.has_kv && uv.kv_spec.is_global() && uv.has_kv_draft &&

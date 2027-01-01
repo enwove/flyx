@@ -45,7 +45,7 @@ struct InklingLayout {
   std::vector<uint64_t> dense_bytes;   // per physical layer: everything but the routed experts
   std::vector<uint64_t> expert_bytes;  // per physical layer: all its routed experts
   uint64_t embed_bytes = 0, head_bytes = 0;
-  std::vector<models::inkling2::TapShape> taps;
+  std::vector<models::common::FeatureTap> taps;
   InklingDrafter drafter;
 };
 
@@ -164,8 +164,7 @@ inline interfaces::ModuleNode inkling_tree(const InklingLayout& L) {
   Builder::add_drafter_weight_blocks(dr, d.parts, FLYX_DT_GGML_Q8_0);
   int ordinal = 0;  // a DSpark-like drafter: a cache a layer, each the description's next drafter cache
   for (const int window : d.window) Builder::add_drafter_kv_state(dr, d.n_kv, d.head_dim, window, 1, ordinal++);
-  for (size_t t = 0; t < L.taps.size(); ++t)
-    Builder::add_feature_tap_input(dr, "tap_" + std::to_string(t), L.hidden, L.taps[t].after_visits, L.taps[t].normed);
+  Builder::add_feature_taps(dr, L.hidden, L.taps);
   dr.outputs.push_back({"draft_tokens", interfaces::TokenIds{d.block, FLYX_DT_I32}, interfaces::ObjectKind::row_result,
                         false, 0});
   root.children.insert(root.children.end() - 1, std::move(dr));

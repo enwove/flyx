@@ -20,7 +20,7 @@
 // PLE no weight layer takes, and the block that makes every layer's input of its own (Gemma 4's E2B / E4B), which none
 // takes either (a layer_lead), runs in the step of the visit whose first node follows it right away.  Every other node,
 // and a lead no such step follows, runs outside every step (pass.cpp maps its workspace apart: map_workspace_only).
-// The manifests price the PLE in its layer's step and the COLLAPSE in the head's (models/qwen4exp/model_tree.cpp).
+// The manifests price the PLE in its layer's step and the COLLAPSE in the head's (models/common/decoder_tree.cpp).
 //
 // Plain C++ on block and node shapes: tests/backends/cuda/regions/step_spans_test.cpp checks it without a GPU.
 #pragma once

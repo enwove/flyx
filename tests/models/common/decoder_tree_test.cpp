@@ -36,9 +36,12 @@
 //    updates, and its workspace at 1 and 3 updates beside an ungated MLP's (no gate half); DSA attention's indexer
 //    weights and budget, its workspace (its key projection stacked with q, k and v as the backend stacks them), and
 //    its selection on each step that reads its K/V through DecoderTree::manifest (each distinct selection once, the
-//    target cache read), none in the load's weight view; a QSA indexer refused; latent squared-ReLU experts (gate -1,
+//    target cache read), none in the load's weight view; latent squared-ReLU experts (gate -1,
 //    MXFP4 banks) beside an ungated MLP; an MTP layer of those blocks (DSA attention, its side norm, latent experts and
 //    the MLP beside them) as two drafter parts.
+//  * QSA attention: its indexer's weights and norms, its selection in groups of several tokens and what a round reads
+//    in place by it; its cache hosted by the session: no K/V object, the same selection, a pass wider than the ring
+//    refused;
 //  * a drafter cache the session keeps is no piece of a prompt's plan; one it binds to the paged slots is the
 //    drafter's K and V planes, a use a layer in each step, its rows before a prompt valid layer by layer, and the
 //    floor plan, a round's layout and a prompt's plan keep it on the card.
@@ -2213,7 +2216,7 @@ int main() {
       for (int x : nc.extras[i]) want += extra(x);
       const auto& mw = cl[i].children[0].weights;
       extras_ok = mw.size() == 2 && mw[1].kind == ObjectKind::dense_weights &&
-                  mw[1].name == "L" + std::to_string(i) + " wide residual dense" && mw[1].bytes == want;
+                  mw[1].name == "L" + std::to_string(i) + " dense beside" && mw[1].bytes == want;
     }
     check(extras_ok,
           "each layer's READ and WRITE blocks with its mixer: their weights, a READ's norm and side read where it has "
@@ -2498,16 +2501,14 @@ int main() {
   }
 
   // What the tree refuses of those blocks: a layer of two FFNs, a block of a kind it does not size in a layer or before
-  // the head, a QSA indexer (Qwen4Exp's, whose model builds its own tree).
-  for (const char* what :
-       {"a second FFN", "an embedding in a layer", "an embedding before the head", "a QSA indexer"}) {
+  // the head.
+  for (const char* what : {"a second FFN", "an embedding in a layer", "an embedding before the head"}) {
     Model r;
     make_chonk(&r);
     const std::string w = what;
     if (w == "a second FFN") r.extras[2][0] = r.ffns[2];
     else if (w == "an embedding in a layer") r.extras[1][0] = r.pass.embed_block;
-    else if (w == "an embedding before the head") r.head_extras = {r.pass.embed_block};
-    else r.d.blocks[size_t(r.mixers[1])].attn.index_mode = FLYX_INDEX_QSA;
+    else r.head_extras = {r.pass.embed_block};
     bool refused = false;
     try {
       tree(r);
@@ -2515,6 +2516,84 @@ int main() {
       refused = true;
     }
     check(refused, std::string("NemoChonk's blocks: ") + what + " refused");
+  }
+
+  // QSA attention (Qwen4's) on the global layer, a window layer without a selection after it.
+  {
+    constexpr int kGroup = 4, kBudget = 64;
+    Model qsa;
+    make(&qsa, 0, false);
+    const auto bytes_of = [](const Model& m) {
+      return tree(m, false, /*paged_copy=*/false).children[1].children[1].children[0].weights.at(0).bytes;
+    };
+    const uint64_t plain_bytes = bytes_of(qsa);
+    {
+      Desc& d = qsa.d;
+      flyx_attn_block a = d.blocks[size_t(qsa.global_attn)].attn;
+      a.has_indexer = 1, a.index_mode = FLYX_INDEX_QSA, a.group_size = kGroup, a.token_budget = kBudget;
+      a.index_heads = kIndexHeads, a.index_kv_heads = 1, a.index_dim = kIndexDim, a.index_state = -1;
+      a.index_q = d.w({kIndexHeads * kIndexDim, H}), a.index_k = d.w({kIndexDim, H}), a.index_w = -1;
+      a.index_q_norm = d.norm(kIndexDim), a.index_k_norm = d.norm(kIndexDim);
+      a.index_q_in.w = a.index_q_in.b = a.index_k_out.w = a.index_k_out.b = -1;
+      d.blocks[size_t(qsa.global_attn)].attn = a;
+    }
+    const flyx_model_desc qd = qsa.d.view();
+    const flyx_attn_block& a = qd.blocks[size_t(qsa.global_attn)].attn;
+    uint64_t indexer = 0;
+    for (const int w : {a.index_q, a.index_k, a.index_q_norm.w, a.index_k_norm.w})
+      indexer += models::common::packed_weight_bytes(qd, w);
+    const LayerDims dims = tree(qsa, false, false).children[1].children[1].children[0].dims;
+    check(bytes_of(qsa) == plain_bytes + indexer && dims.qsa_group == kGroup && dims.qsa_keep == kBudget / kGroup &&
+              dims.qsa_index_heads == kIndexHeads && dims.qsa_index_dim == kIndexDim,
+          "QSA attention: its indexer's projections and norms in its dense bytes; its budget in whole groups");
+
+    const models::common::DecoderTreeSpec spec = spec_of(qsa, /*force_q8=*/false, /*paged_copy=*/false);
+    models::common::DecoderTree dt;
+    const auto manifest = [&](KvHome global, KvHome window, ManifestPhase phase, int rows) {
+      auto geo = std::make_shared<SessionKvGeometry>();
+      geo->kv_cap = 8192, geo->rows_cap = 256, geo->wide_rows = 16, geo->cache_home = {global, window};
+      ManifestRequest r;
+      r.phase = phase, r.context = 4096, r.kv_geometry = geo, r.kv_format = kv_storage::KvFormat::binary16;
+      if (phase == ManifestPhase::decode) r.round_rows = rows;
+      else r.rows = r.pass_rows = rows;
+      return dt.manifest(qd, spec, r, {}).manifest;
+    };
+    for (const int rows : {1, 8}) {
+      const ResourceManifest m = manifest(KvHome::paged, KvHome::paged, ManifestPhase::decode, rows);
+      const ResourceManifest hosted = manifest(KvHome::hosted_qsa, KvHome::paged, ManifestPhase::decode, rows);
+      // The last row's groups, and for each row before it at most a budget more and a group begun.
+      const uint64_t selected = uint64_t(kBudget) + uint64_t(rows - 1) * uint64_t(kBudget + kGroup - 1);
+      bool sparse = m.refusal.empty() && m.kv_indexers.size() == 1 && m.kv_indexers[0].native &&
+                    m.kv_indexers[0].block_tokens == kGroup && m.kv_indexers[0].keep_blocks == kBudget / kGroup;
+      bool same = hosted.refusal.empty() && hosted.steps.size() == m.steps.size() && hosted.kv_indexers.size() == 1;
+      int planes = 0;
+      for (size_t i = 0; i < m.steps.size(); ++i) {
+        const ResourceStep& st = m.steps[i];
+        const bool of_qsa = st.kind == StepKind::layer && st.physical_layer == 1;
+        sparse = sparse && st.kv_indexer == (of_qsa ? 0 : -1) && st.indexed_cache == (of_qsa ? 0 : -1);
+        same = same && hosted.steps[i].kv_indexer == st.kv_indexer &&
+               hosted.steps[i].indexed_cache == st.indexed_cache;
+        for (const auto& use : st.uses) {
+          if (m.objects[size_t(use.object)].kind != ObjectKind::kv_exact || !of_qsa) continue;
+          ++planes;
+          sparse = sparse && use.bytes % 4096 == 0 && use.read_in_place_bytes == use.bytes / 4096 * selected;
+        }
+      }
+      check(sparse && planes == 2, "a round of " + std::to_string(rows) +
+                                       " rows: QSA's selection in groups of 4, its K/V read in place where selected (" +
+                                       m.refusal + ")");
+      const auto kv_objects = [](const ResourceManifest& x) {
+        return std::count_if(x.objects.begin(), x.objects.end(),
+                             [](const ResourceObject& o) { return o.kind == ObjectKind::kv_exact; });
+      };
+      check(same && kv_objects(m) == 4 && kv_objects(hosted) == 2,
+            "a hosted QSA cache: no K or V object of it, the same steps and selection (" + hosted.refusal + ")");
+    }
+    check(manifest(KvHome::hosted_qsa, KvHome::paged, ManifestPhase::prefill, 256).refusal.empty() &&
+              manifest(KvHome::hosted_qsa, KvHome::paged, ManifestPhase::prefill, 512).refusal.find("rows_cap") !=
+                  std::string::npos &&
+              manifest(KvHome::paged, KvHome::paged, ManifestPhase::prefill, 512).refusal.empty(),
+          "a pass wider than a hosted cache's ring refused, a paged cache's not");
   }
 
   // NemoChonk's MTP layer: no hyper-connections, DSA attention, latent experts beside an ungated MLP routed from the

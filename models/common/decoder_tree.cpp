@@ -245,8 +245,13 @@ uint64_t mlp_bytes(const flyx_model_desc& d, const flyx_mlp_block& f, int block)
 }
 
 // The weights of the blocks around a layer's mixer and FFN, or before the head (`at`), as packed: a wide residual's, by
-// its phase (a field another phase uses is 0 there, which names a weight).
+// its phase (a field another phase uses is 0 there, which names a weight), and an n-gram memory's but its table, which
+// the backend keeps apart.
 uint64_t beside_bytes(const flyx_model_desc& d, int block, const std::string& at) {
+  if (d.blocks[block].kind == FLYX_BLOCK_PLE) {
+    const flyx_ple_block& p = d.blocks[block].ple;
+    return node_bytes(d, {p.key, p.value, p.conv_w, p.norm_key.w, p.norm_query.w, p.norm_conv.w}, -1);
+  }
   if (d.blocks[block].kind != FLYX_BLOCK_HC)
     throw std::invalid_argument("decoder tree: " + at + " runs block " + std::to_string(block) + " of kind " +
                                 std::to_string(d.blocks[block].kind) + ", which this tree does not size");
@@ -304,10 +309,17 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
     const uint64_t b = op_sizing::generic_workspace_bytes(rows, ws, prefill);
     return {{"layer workspace", b, {{"layer workspace", b}}}};
   };
+  // Hyper-connections' EXPAND runs in the embedding's step, their COLLAPSE in the head's, each in a layer's workspace.
+  const bool streams = ws.hc_streams > 0;
+  auto embed_ws = [layer_ws, streams](int rows, bool prefill) -> std::vector<WorkspaceOp> {
+    return streams ? layer_ws(rows, prefill) : std::vector<WorkspaceOp>{};
+  };
   // The head runs on the pass's last row, a round's every row.
-  auto head_ws = [H = d.hidden, ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
+  auto head_ws = [H = d.hidden, ws, embed_ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
+    std::vector<WorkspaceOp> ops = embed_ws(rows, prefill);
     const uint64_t b = op_sizing::head_workspace_bytes(rows, H, ws, prefill);
-    return {{"head", b, {{"head", b}}}};
+    ops.push_back({"head", b, {{"head", b}}});
+    return ops;
   };
 
   const int embed = spec.pass.embed_block, head = spec.pass.head_block;
@@ -327,8 +339,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   ModuleNode root = tb.make_node(spec.name, ModuleKind::model);
   root.dims.hidden = d.hidden;
   root.dims.hc = ws.q8_parts;
-  root.children.push_back(tb.make_embed(d.hidden, vocab_pad, align256(spec.pass.embed_bytes), embed_dt,
-                                        [](int, bool) -> std::vector<WorkspaceOp> { return {}; }));
+  root.children.push_back(tb.make_embed(d.hidden, vocab_pad, align256(spec.pass.embed_bytes), embed_dt, embed_ws));
 
   ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
   body.dims.hidden = d.hidden;
@@ -346,7 +357,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
     for (const int b : spec.layers[i])
       if (b != mixer && b != ffn) beside += beside_bytes(d, b, "layer " + lp);
     const auto add_beside = [&](ModuleNode& node) {
-      if (beside > 0) ModelTreeBuilder::add_dense_weights(node, lp + " wide residual dense", beside);
+      if (beside > 0) ModelTreeBuilder::add_dense_weights(node, lp + " dense beside", beside);
     };
 
     const flyx_block& mb = d.blocks[mixer];
@@ -371,28 +382,25 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       layer.children.push_back(std::move(gn));
     } else {
       const auto& a = mb.attn;
-      // A QSA indexer (Qwen4Exp's) selects groups of keys this tree does not size; its model builds its own tree.
-      if (a.has_indexer && !has_dsa_indexer(a))
-        throw std::invalid_argument("decoder tree: layer " + lp + "'s attention has a QSA indexer");
-      const bool dsa = has_dsa_indexer(a);
+      const bool dsa = has_dsa_indexer(a), qsa = a.has_indexer && !dsa;
       ModuleNode an = tb.make_node(lp + ".attn", ModuleKind::attention, p);
       an.dims.hidden = a.hidden;
       an.dims.n_heads = a.n_heads;
       an.dims.n_kv = a.n_kv;
       an.dims.head_dim = a.head_dim;
       an.dims.sliding_window = a.window;
-      if (dsa) {
-        // DSA: one-token groups, the layer's token_budget of them kept.
+      if (a.has_indexer) {  // the layer's token_budget in whole groups: QSA's of group_size tokens, DSA's of one
         an.dims.qsa_index_heads = a.index_heads;
         an.dims.qsa_index_dim = a.index_dim;
-        an.dims.qsa_group = 1;
-        an.dims.qsa_keep = KvIndexerSpec::grouped_indexer_of_budget(1, a.token_budget).keep_blocks;
+        an.dims.qsa_group = dsa ? 1 : a.group_size;
+        an.dims.qsa_keep = KvIndexerSpec::grouped_indexer_of_budget(an.dims.qsa_group, a.token_budget).keep_blocks;
       }
       ModelTreeBuilder::add_dense_weights(an, lp + " attn dense",
                         node_bytes(d, {a.norm.w, a.q, a.k, a.v, a.o, a.q_norm.w, a.k_norm.w, a.q_b, a.k_b, a.v_b, a.o_b,
                                        a.sinks, a.has_post_norm ? a.post_norm.w : -1,
                                        a.gate == FLYX_GATE_SEPARATE ? a.gate_w : -1,
-                                       dsa ? a.index_q : -1, dsa ? a.index_k : -1, dsa ? a.index_w : -1,
+                                       a.has_indexer ? a.index_q : -1, a.has_indexer ? a.index_k : -1,
+                                       qsa ? a.index_q_norm.w : -1, qsa ? a.index_k_norm.w : -1, dsa ? a.index_w : -1,
                                        dsa ? a.index_q_in.w : -1, dsa ? a.index_q_in.b : -1,
                                        dsa ? a.index_k_out.w : -1, dsa ? a.index_k_out.b : -1},
                                    mixer));
@@ -482,14 +490,15 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   root.children.push_back(std::move(body));
 
   ModuleNode drafter;
-  if (drafters::paged_drafter_node(d, ws, vocab_out, embed_dt, tb, &drafter))
+  if (drafters::paged_drafter_node(d, ws, vocab_out, embed_dt, tb, &drafter)) {
+    ModelTreeBuilder::add_feature_taps(drafter, d.hidden, spec.taps);
     root.children.push_back(std::move(drafter));
+  }
 
   // The head holds the output norm and its own matrix (ABI 109 reports the exact packed bytes from the head block);
   // a tied head holds the norm alone and reads the embedding's table where it lives (the binder points it at the
   // embed object's slab), so the table is one object whose placement counts the head's every-row read.  The head's
-  // own adapter is carved and pinned with it, and the wide residual's READ the head's
-  // step runs first (NemoChonk's) joins it.
+  // own adapter is carved and pinned with it, and the blocks the head's step runs first join it.
   const bool tied = has_head && spec.pass.tied;
   const uint64_t head_adapter_bytes = has_head ? as::block_bytes(d, head) : 0;
   uint64_t head_extra_bytes = 0;
@@ -516,7 +525,7 @@ GeneratedManifest DecoderTree::manifest(const flyx_model_desc& d, const DecoderT
     return refused;
   }
   ManifestGenOptions o = opts;
-  o.drafter_context_before_head = true;
+  o.drafter_context_before_head = !spec.contexts_after_head;
   const ModuleNode* t = nullptr;
   if (o.force_q8_workspace) {
     std::call_once(q8_once_, [&] {
