@@ -41,16 +41,6 @@ const auto kHalfE4m3 = [] {
   return t;
 }();
 
-// Fixed balanced binary tree over 32 warp-lane streams: xor 1, 2, 4, 8, 16 (matches GPU warp_tree_sum bit-for-bit).
-float tree32_warp(const float* l) {
-  float p[16], q[8], r[4], s[2];
-  for (int i = 0; i < 16; ++i) p[i] = l[2 * i] + l[2 * i + 1];
-  for (int i = 0; i < 8; ++i) q[i] = p[2 * i] + p[2 * i + 1];
-  for (int i = 0; i < 4; ++i) r[i] = q[2 * i] + q[2 * i + 1];
-  for (int i = 0; i < 2; ++i) s[i] = r[2 * i] + r[2 * i + 1];
-  return s[0] + s[1];
-}
-
 // Mapped/paged NVFP4 split planes against staged Q8 inputs: exact 32-stream GPU FNvfp4Planes order (0 ULP).
 float nvfp4_split_scalar(const uint8_t* codes, const uint8_t* scales, const ColdQ8* x, int cols) {
   float lane[32] = {};
@@ -74,7 +64,7 @@ float nvfp4_split_scalar(const uint8_t* codes, const uint8_t* scales, const Cold
     ac = std::fma(float(s0), in.d * kHalfE4m3[s_ptr[0]], ac);
     ac = std::fma(float(s1), in.d * kHalfE4m3[s_ptr[1]], ac);
   }
-  return tree32_warp(lane);
+  return cold_tree32(lane);
 }
 
 // Mapped/paged Q8_0 split planes against staged Q8 inputs: exact 32-stream GPU FQ8_0 order (0 ULP).
@@ -92,7 +82,7 @@ float q8_0_split_scalar(const uint8_t* codes, const uint8_t* scales, const ColdQ
     float& ac = lane[u & 31];
     ac = std::fma(float(s0), in.d * half[bits], ac);
   }
-  return tree32_warp(lane);
+  return cold_tree32(lane);
 }
 
 // Mapped/paged MXFP4 split planes against staged Q8 inputs: the GPU's FMXFP4 order (0 ULP).  A group of 32 weights is
@@ -115,7 +105,7 @@ float mxfp4_split_scalar(const uint8_t* codes, const uint8_t* scales, const Cold
     float& ac = lane[u & 31];
     ac = std::fma(float(s), in.d * scale, ac);
   }
-  return tree32_warp(lane);
+  return cold_tree32(lane);
 }
 
 bool relu2_scalar(const float* v, int n, float limit, float* out) {

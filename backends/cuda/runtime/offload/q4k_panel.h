@@ -152,6 +152,9 @@ struct Q4KPanelRates {
 };
 Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit = CpuIsa::avx512,
                                       size_t stream_bytes = size_t(256) << 20);
+// Rows r0..r1 of a Q4_K matrix to time a kernel on, of n_sb blocks each: written, so that their pages are the matrix's
+// own and not zero.
+void q4k_rows_to_time(uint8_t* W, int r0, int r1, int n_sb);
 // The same two rates for q4k_rows_cuda_exact, the dense MLPs' kernel: raw rows read in place from cold DRAM at M = 1,
 // and M = 8 side-by-side rows over the same cold-DRAM matrix.
 Q4KPanelRates measure_q4k_rows_rates(int threads, CpuIsa limit = CpuIsa::avx512,

@@ -28,16 +28,6 @@ using q4k_simd::PanelCudaTable;
 
 inline float f16_to_f32(uint16_t bits) { return cold_half_values()[bits]; }
 
-// Fixed balanced binary tree over 32 warp-lane streams: xor 1, 2, 4, 8, 16 (matches CUDA warp_tree_sum bit-for-bit).
-inline float tree32_warp(const float* l) {
-  float p[16], q[8], r[4], s[2];
-  for (int i = 0; i < 16; ++i) p[i] = l[2 * i] + l[2 * i + 1];
-  for (int i = 0; i < 8; ++i) q[i] = p[2 * i] + p[2 * i + 1];
-  for (int i = 0; i < 4; ++i) r[i] = q[2 * i] + q[2 * i + 1];
-  for (int i = 0; i < 2; ++i) s[i] = r[2 * i] + r[2 * i + 1];
-  return s[0] + s[1];
-}
-
 void quantize_q8_cuda_sb_scalar(const float* x, Q8CudaSB& out) {
   out = {};
   for (int g = 0; g < 8; ++g) {
@@ -95,7 +85,7 @@ void repack_one_panel(const uint8_t* raw_q4k, size_t row_stride, int n_sb, int p
   }
 }
 
-// Scalar reference for repacked 16-row panel (cuda_exact): exact 32-stream FQ4_K + tree32_warp (0 ULP vs CUDA).
+// Scalar reference for repacked 16-row panel (cuda_exact): exact 32-stream FQ4_K + cold_tree32 (0 ULP vs CUDA).
 template <int M>
 void panel_cuda_scalar(const Q4KPanelSB* panel, int n_sb, const Q8CudaSB* const* A, float* Y_base, int ld_y,
                        int valid_rows) {
@@ -129,7 +119,7 @@ void panel_cuda_scalar(const Q4KPanelSB* panel, int n_sb, const Q8CudaSB* const*
   }
   for (int m = 0; m < M; ++m) {
     float* row_out = Y_base + size_t(m) * size_t(ld_y);
-    for (int r = 0; r < valid_rows; ++r) row_out[r] = tree32_warp(streams[m][r]);
+    for (int r = 0; r < valid_rows; ++r) row_out[r] = cold_tree32(streams[m][r]);
   }
 }
 
@@ -501,6 +491,19 @@ Q4KPanelRates measure_q4k_panel_rates(int threads, CpuIsa limit, size_t stream_b
       });
 }
 
+void q4k_rows_to_time(uint8_t* W, int r0, int r1, int n_sb) {
+  const size_t row_bytes = size_t(n_sb) * sizeof(ops::ggml::block_q4_K);
+  for (int r = r0; r < r1; ++r)
+    for (int sb = 0; sb < n_sb; ++sb) {
+      ops::ggml::block_q4_K b{};
+      b.data.data.d = uint16_t(0x2800u | ((r + sb) & 0x01FFu));
+      b.data.data.dmin = uint16_t(0x2400u | ((r * 3 + sb) & 0x01FFu));
+      std::memset(b.scales, 17, sizeof(b.scales));
+      std::memset(b.qs, 0x5a, sizeof(b.qs));
+      std::memcpy(W + size_t(r) * row_bytes + size_t(sb) * sizeof(b), &b, sizeof(b));
+    }
+}
+
 Q4KPanelRates measure_q4k_rows_rates(int threads, CpuIsa limit, size_t stream_bytes) {
   threads = std::max(1, threads);
   const Q4KPanelIsa isa = q4k_panel_isa_from_cpu_isa(limit);
@@ -524,15 +527,7 @@ Q4KPanelRates measure_q4k_rows_rates(int threads, CpuIsa limit, size_t stream_by
   };
   // Rows written in parallel so pages are faulted and non-zero (avoids OS zero-page sharing).
   run(n_pieces, [&](int p) {
-    for (int r = p * kPiece; r < std::min(n_rows, (p + 1) * kPiece); ++r)
-      for (int sb = 0; sb < kNSB; ++sb) {
-        ops::ggml::block_q4_K b{};
-        b.data.data.d = uint16_t(0x2800u | ((r + sb) & 0x01FFu));
-        b.data.data.dmin = uint16_t(0x2400u | ((r * 3 + sb) & 0x01FFu));
-        std::memset(b.scales, 17, sizeof(b.scales));
-        std::memset(b.qs, 0x5a, sizeof(b.qs));
-        std::memcpy(W.data() + size_t(r) * kRowBytes + size_t(sb) * sizeof(b), &b, sizeof(b));
-      }
+    q4k_rows_to_time(W.data(), p * kPiece, std::min(n_rows, (p + 1) * kPiece), kNSB);
   });
 
   return measure_q4k_rates_common(
@@ -570,7 +565,7 @@ float q4k_unrepacked_cuda_exact_dot_scalar(const uint8_t* raw_row, const Q8CudaS
       st = std::fma(a[sb].ds_sum[g], m_coef, st);
     }
   }
-  return tree32_warp(streams);
+  return cold_tree32(streams);
 }
 
 void q4k_rows_transpose_row(const Q8CudaSB& a, int m, Q8CudaT8& t) {

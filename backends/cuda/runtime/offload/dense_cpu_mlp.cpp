@@ -270,21 +270,11 @@ Q4KPanelRates measure_dense_cpu_mlp_rates(int threads, CpuIsa limit, size_t stre
   }
   ColdPool pool(threads, 200);
   auto fill_q4k = [&](uint8_t* dst, int rows, int n_sb) {
-    const size_t rb = size_t(n_sb) * sizeof(ops::ggml::block_q4_K);
     const int tasks = std::min(rows, threads * 4);
     auto range = [&](int t) {
       const int r0 = int(size_t(rows) * size_t(t) / size_t(tasks));
       const int r1 = int(size_t(rows) * size_t(t + 1) / size_t(tasks));
-      for (int r = r0; r < r1; ++r) {
-        for (int sb = 0; sb < n_sb; ++sb) {
-          ops::ggml::block_q4_K b{};
-          b.data.data.d = uint16_t(0x2800u | ((r + sb) & 0x01FFu));
-          b.data.data.dmin = uint16_t(0x2400u | ((r * 3 + sb) & 0x01FFu));
-          std::memset(b.scales, 17, sizeof(b.scales));
-          std::memset(b.qs, 0x5a, sizeof(b.qs));
-          std::memcpy(dst + size_t(r) * rb + size_t(sb) * sizeof(b), &b, sizeof(b));
-        }
-      }
+      q4k_rows_to_time(dst, r0, r1, n_sb);
     };
     if (threads > 1 && tasks > 1) pool.run(tasks, range);
     else range(0);
