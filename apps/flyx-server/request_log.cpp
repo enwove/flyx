@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 #include "apps/flyx-server/server.h"
 #include "core/ascii.h"
@@ -407,11 +408,13 @@ void Recording::see(const JobEvent& ev) {
 void Recording::finish() {
   if (logged_) return;
   logged_ = true;
+  // The stream callbacks can keep this recording alive after the row is published.
+  std::string request = std::move(request_json_);
   // The HTTP admission wait can expire while the job is still queued. A cancelled stream can already be
   // visible to its client, so keep its status and replacement reason without publishing its prompt.
   if (job_ && !job_->has_started()) {
     if (status_ != "cancelled" || !entry_["stream"].get<bool>()) return;
-    request_json_ = "null";
+    request = "null";
   }
   entry_["finished_at"] = os::unix_seconds();
   entry_["status"] = status_;
@@ -426,9 +429,9 @@ void Recording::finish() {
   // Both parts come from dump_json. Only the small, changing fields need serialization at completion.
   std::string row = dump_json(entry_);
   row.pop_back();  // closing brace
-  row.reserve(row.size() + request_json_.size() + sizeof(",\"request\":"));
+  row.reserve(row.size() + request.size() + sizeof(",\"request\":"));
   row += ",\"request\":";
-  row += request_json_;
+  row += request;
   row += '}';
   log_->add(std::move(row));
 }
