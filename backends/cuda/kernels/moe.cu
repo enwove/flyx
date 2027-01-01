@@ -1207,25 +1207,37 @@ __global__ void __launch_bounds__(256)
 // One block of kGroupThreads: the counts in shared memory, one block-wide scan of every thread's run of experts (their
 // pairs and their tiles), then every thread writes its own experts' tiles; no thread walks all the experts
 // (a walk through global memory, one expert after another, took 20 us of a round's every MoE GEMM).  Tiles go in
-// ascending expert order; an expert's pairs in the order the atomics give them, which no result depends on: each
-// pair's row is its own.
+// ascending expert order within each residency class. Each pair owns its row regardless of the order of its atomic.
 constexpr int kGroupThreads = 256;
 
-template <int Threads>
-__device__ __forceinline__ void emit_moe_tasks(const int* cnt, int* cur, int E, int bm, MoeTask* tasks, int* n_tasks) {
+template <int Threads, bool Arriving = false>
+__device__ __forceinline__ void emit_moe_tasks(const int* cnt, int* cur, int E, int bm, MoeTask* tasks, int* n_tasks,
+                                               const volatile uint32_t* due = nullptr) {
   __shared__ int s_warp_pairs[Threads / 32], s_warp_tiles[Threads / 32];
+  __shared__ int s_warp_ready[Arriving ? Threads / 32 : 1];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int per = (E + Threads - 1) / Threads;
   const int e0 = min(E, tid * per), e1 = min(E, e0 + per);
-  int my_pairs = 0, my_tiles = 0;
+  int my_pairs = 0, my_tiles = 0, my_ready = 0;
   for (int e = e0; e < e1; ++e) {
     my_pairs += cnt[e];
-    my_tiles += (cnt[e] + bm - 1) / bm;
+    const int tiles = (cnt[e] + bm - 1) / bm;
+    my_tiles += tiles;
+    if constexpr (Arriving) {
+      // InRoom identifies this round's incoming experts. Only expert_group_base decides when they are readable.
+      cur[e] = tiles && (due[e] & kExpertInRoom);
+      if (!cur[e]) my_ready += tiles;
+    }
   }
+  int in_ready = my_ready;
   int in_pairs = my_pairs, in_tiles = my_tiles;  // inclusive scans within the warp
 #pragma unroll
   for (int o = 1; o < 32; o <<= 1) {
     const int a = __shfl_up_sync(0xffffffffu, in_pairs, o), b = __shfl_up_sync(0xffffffffu, in_tiles, o);
+    if constexpr (Arriving) {
+      const int c = __shfl_up_sync(0xffffffffu, in_ready, o);
+      if (lane >= o) in_ready += c;
+    }
     if (lane >= o) {
       in_pairs += a;
       in_tiles += b;
@@ -1234,6 +1246,7 @@ __device__ __forceinline__ void emit_moe_tasks(const int* cnt, int* cur, int E, 
   if (lane == 31) {
     s_warp_pairs[warp] = in_pairs;
     s_warp_tiles[warp] = in_tiles;
+    if constexpr (Arriving) s_warp_ready[warp] = in_ready;
   }
   __syncthreads();
   int p = in_pairs - my_pairs, t = in_tiles - my_tiles;
@@ -1241,21 +1254,36 @@ __device__ __forceinline__ void emit_moe_tasks(const int* cnt, int* cur, int E, 
     p += s_warp_pairs[w];
     t += s_warp_tiles[w];
   }
+  int ready = in_ready - my_ready, late = 0;
+  if constexpr (Arriving) {
+    int total = 0;
+#pragma unroll
+    for (int w = 0; w < Threads / 32; ++w) {
+      total += s_warp_ready[w];
+      if (w < warp) ready += s_warp_ready[w];
+    }
+    late = total + (t - ready);
+  }
   for (int e = e0; e < e1; ++e) {
     const int c = cnt[e];
+    const bool waiting = Arriving && cur[e];
     cur[e] = p;
     if (tasks)
-      for (int off = 0; off < c; off += bm) tasks[t++] = MoeTask{e, p + off, min(bm, c - off)};
+      for (int off = 0; off < c; off += bm) {
+        const int dest = Arriving ? (waiting ? late++ : ready++) : t;
+        tasks[dest] = MoeTask{e, p + off, min(bm, c - off)};
+        ++t;
+      }
     p += c;
   }
   if (n_tasks && tid == Threads - 1) *n_tasks = t;  // its run is the last: its end is the total
   __syncthreads();
 }
 
-template <bool Filter>
+template <bool Filter, bool Arriving = false>
 __global__ void __launch_bounds__(kGroupThreads)
     k_moe_group_tasks(const int* eidx, int M, int E, int bm, int first, int* __restrict__ pairs,
-                      MoeTask* __restrict__ tasks, int* __restrict__ n_tasks) {
+                      MoeTask* __restrict__ tasks, int* __restrict__ n_tasks, const uint32_t* due = nullptr) {
   extern __shared__ int s_group[];  // [E] pairs an expert has, then [E] where its next pair goes
   int* cnt = s_group;
   int* cur = s_group + E;
@@ -1269,7 +1297,7 @@ __global__ void __launch_bounds__(kGroupThreads)
     if (!Filter || unsigned(e) < unsigned(E)) atomicAdd(&cnt[e], 1);
   }
   __syncthreads();
-  emit_moe_tasks<kGroupThreads>(cnt, cur, E, bm, tasks, n_tasks);
+  emit_moe_tasks<kGroupThreads, Arriving>(cnt, cur, E, bm, tasks, n_tasks, due);
   for (int i = tid; i < M; i += kGroupThreads) {
     int e = eidx[i] - (Filter ? first : 0);
     if (!Filter || unsigned(e) < unsigned(E)) pairs[atomicAdd(&cur[e], 1)] = i;
@@ -1541,17 +1569,20 @@ void group_wide(const int* eidx, int M, int E, int bm, int first, const MoeScrat
 }
 
 void group_tasks(const int* eidx, int M, int E, int bm, const MoeScratch* sc, cudaStream_t st, int first,
-                 bool wide = false, const Launch* L = nullptr) {
+                 bool wide = false, const Launch* L = nullptr, const uint32_t* due = nullptr) {
   if (wide && M > kGroupThreads * 4)  // a prompt pass's pairs; a round's few keep the 256 threads
     return group_wide(eidx, M, E, bm, first, sc, st, moe_group_cluster_takes(E));
   const size_t bytes = size_t(2) * E * sizeof(int);
   if (L) {
     if (first < 0)
       launch_dependent_smem(k_moe_group_tasks<false>, dim3(1), dim3(kGroupThreads), bytes, *L, eidx, M, E, bm, 0,
-                            sc->pairs, sc->tasks, sc->n_tasks);
+                            sc->pairs, sc->tasks, sc->n_tasks, nullptr);
+    else if (due)
+      launch_dependent_smem(k_moe_group_tasks<true, true>, dim3(1), dim3(kGroupThreads), bytes, *L, eidx, M, E, bm, first,
+                            sc->pairs, sc->tasks, sc->n_tasks, due);
     else
       launch_dependent_smem(k_moe_group_tasks<true>, dim3(1), dim3(kGroupThreads), bytes, *L, eidx, M, E, bm, first,
-                            sc->pairs, sc->tasks, sc->n_tasks);
+                            sc->pairs, sc->tasks, sc->n_tasks, nullptr);
     return;
   }
   if (first < 0)
@@ -4804,12 +4835,18 @@ int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, c
     const int bm = 4;
     mt = max_work_tiles(M, W.n_experts, bm);
     if (grouped_in != bm || bank.first >= 0)
-      group_tasks(eidx, M, W.n_experts, bm, sc, L.st, bank.first, opts(L).moe_group_wide, &L);
+      group_tasks(eidx, M, W.n_experts, bm, sc, L.st, bank.first, opts(L).moe_group_wide, &L,
+                  gt.group_experts == 1 ? gt.arrivals.due : nullptr);
     grouped = bm;
   }
   ops->gu(x, ldx, W, eidx, rows, top_k, I, K, mact, fuse_act, act_bf16 ? nullptr : out, ld_out, sc, mt, 0, dp4a, L,
           act_bf16, moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, nullptr, &gt, nullptr);
   return grouped;
+}
+
+// MXFP4 splits the K reduction into complete groups of eight 32-value blocks, up to one warp's work.
+static bool q8out_shape(const ExpertMat& W, int K, bool gateless) {
+  return W.blk.dtype != FLYX_DT_GGML_MXFP4 || (gateless && K > 0 && K % 256 == 0 && K <= 1024);
 }
 
 bool moe_dp4a_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, int K, const MoeScratch* sc,
@@ -4820,7 +4857,7 @@ bool moe_dp4a_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, i
   const ExpertMat W = (!W_meta.packed() && W_meta.q) ? nvfp4_q8_view(W_meta) : W_meta;
   if (!W_meta.packed() && W_meta.q && moe_nvfp4_rounds_kind(L, rows) != kNvfp4RoundsQ8) return false;
   if (!W.packed() || !W.blk.q8 || W.blk.mxfp8 || W.blk.bf16) return false;
-  if (!moe_round_q8(W, rows, top_k, K, sc)) return false;
+  if (!q8out_shape(W, K, gateless) || !moe_round_q8(W, rows, top_k, K, sc)) return false;
   if (gateless) {
     if (W_up || W.N != I) return false;
   } else if (W_up) {
@@ -4866,6 +4903,7 @@ int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, con
   blocks_init();
   const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
   if (!ops || !ops->gu_q8out) throw std::runtime_error("moe_bank_gate_up_q8out: unsupported block dtype");
+  if (!q8out_shape(W, K, gateless)) throw std::logic_error("moe_bank_gate_up_q8out: invalid MXFP4 shape");
   if (!q8_ready && stage_inputs(bank.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rows, rows))
     stage_q8_dependent(x, ldx, K, rows, *sc, ops->mins, L);
   const int M = rows * top_k;
@@ -4874,7 +4912,8 @@ int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, con
     const int bm = 4;
     mt = max_work_tiles(M, W.n_experts, bm);
     if (grouped_in != bm || bank.first >= 0)
-      group_tasks(eidx, M, W.n_experts, bm, sc, L.st, bank.first, opts(L).moe_group_wide, &L);
+      group_tasks(eidx, M, W.n_experts, bm, sc, L.st, bank.first, opts(L).moe_group_wide, &L,
+                  gt && gt->group_experts == 1 ? gt->arrivals.due : nullptr);
     grouped = bm;
   }
   ops->gu_q8out(x, ldx, W, eidx, rows, top_k, I, K, mact, q8_out, sc, mt, L,

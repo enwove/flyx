@@ -1272,10 +1272,19 @@ void MoeRun::split_products(const Launch& on) {
   const int* gpu_ids = hybrid_ring(ps, f, *msc, x.in, on.st, /*with_down=*/true, /*cache_split=*/true);
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
   float* const act = rv.b.moe_act;
-  const int grouped = moe_bank_gate_up_grouped(x.in, Hx, f.gate_up, gt_gu, gpu_ids, R, K, I, Hx, f.act,
-                                               /*fuse_act=*/false, act, I, msc, on, /*q8_ready=*/true, nullptr, every);
-  swiglu_moe_q8(act, I, I, R * K, *msc, moe_q8_mins(f.down), on.st, f.act.kind, moe_relu2_limit(f.act));
-  moe_bank_down_grouped(act, I, f.down, gt_dn, gpu_ids, x.w, R, K, Hx, I, x.out, Hx, /*accumulate=*/false, msc, on,
+  MoeScratch down_sc = *msc;
+  int grouped;
+  if (dp4a_writes_q8(R)) {
+    const MoeQ8Out q8 = act_q8(R);
+    grouped = moe_bank_gate_up_q8out(x.in, Hx, f.gate_up, gpu_ids, R, K, I, Hx, f.act, q8, msc, on,
+                                      /*q8_ready=*/true, every, nullptr, &gt_gu);
+    down_sc = moe_down_scratch(*msc, q8, R * K, I);
+  } else {
+    grouped = moe_bank_gate_up_grouped(x.in, Hx, f.gate_up, gt_gu, gpu_ids, R, K, I, Hx, f.act,
+                                       /*fuse_act=*/false, act, I, msc, on, /*q8_ready=*/true, nullptr, every);
+    swiglu_moe_q8(act, I, I, R * K, *msc, moe_q8_mins(f.down), on.st, f.act.kind, moe_relu2_limit(f.act));
+  }
+  moe_bank_down_grouped(act, I, f.down, gt_dn, gpu_ids, x.w, R, K, Hx, I, x.out, Hx, /*accumulate=*/false, &down_sc, on,
                         nullptr, grouped, {every, /*defer_reduce=*/true}, /*q8_ready=*/true);
 }
 

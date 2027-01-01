@@ -6,6 +6,7 @@
 #include "tests/backends/cuda/op_test.cuh"
 
 #include "backends/cuda/kernels/block_layout.h"
+#include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/runtime/offload/dense_cpu_mlp.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 
@@ -2238,13 +2239,19 @@ void hybrid_gateless_case(int R, float limit) {
   }
   CK(cuda_copy(rs_u, scaled.data(), scaled.size() * sizeof(float), cudaMemcpyHostToDevice));
 
-  // The round's experts as a layer runs them: raw up rows, their relu2 in 8 bits, down; of ids_in, where -1 is a pair
-  // that is not the GPU's.
+  // The GPU reference stages ReLU2 separately. The split round writes Q8 in up, skipping the CPU's pairs (-1).
   const auto gpu_experts = [&](const int* ids_in, BankRange bank, bool defer) {
-    const int grouped =
-        moe_bank_gate_up(x, K, ups.w, ids_in, R, top_k, I, K, relu2, false, act, I, &sc, L, true, nullptr, bank);
-    swiglu_moe_q8(act, I, I, M, sc, false, TL.st, FLYX_MOE_RELU2, limit);
-    moe_bank_down(act, I, down.w, ids_in, ew, R, top_k, H, I, out, H, false, &sc, L, nullptr, grouped, {bank, defer},
+    MoeScratch staged = sc;
+    int grouped;
+    if (defer) {
+      const auto q8 = moe_q8_out_in(act, M, I, false);
+      grouped = moe_bank_gate_up_q8out(x, K, ups.w, ids_in, R, top_k, I, K, relu2, q8, &sc, L, true, bank);
+      staged = moe_down_scratch(sc, q8, M, I);
+    } else {
+      grouped = moe_bank_gate_up(x, K, ups.w, ids_in, R, top_k, I, K, relu2, false, act, I, &sc, L, true, nullptr, bank);
+      swiglu_moe_q8(act, I, I, M, sc, false, TL.st, FLYX_MOE_RELU2, limit);
+    }
+    moe_bank_down(act, I, down.w, ids_in, ew, R, top_k, H, I, out, H, false, &staged, L, nullptr, grouped, {bank, defer},
                   nullptr, true);
   };
   moe_stage_q8(x, K, K, R, sc, false, TL.st);
