@@ -1,22 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// What the float64 reference backend opens and refuses at open of an MLP or attention block, matching the CUDA backend
-// (backends/cuda/loader/bind.cpp attention()/mlp(); regions/plan.cpp supported() for the MLP beside an MoE block's
-// experts and for an attention block's adapters), so that the reference never runs a file the engine turns away:
-// adapters (ABI 43, ABI 143) are allowed on SwiGLU MLPs (with or without a norm after down) and on attention blocks
-// (including with a norm after o, separate gate_lora, and interleaved RoPE), while refused on an MLP with another
-// activation, an out scale, a per-layer stage, body_only, or beside an MoE block's experts; gate_lora is refused
-// without FLYX_GATE_SEPARATE; body_only is refused with a norm after o; and a layer scalar or per-layer stage is
-// refused without the norm after down.  Each descriptor is made here: one block in float32, an MLP of 64 over 96 or an
-// attention of two query heads and one K/V head of 32 over 64 (its K/V cache a state of its own), an adapter of rank 4
-// on each of its linears where asked.  And what it reports of a model of several blocks once open (BesideExpertsModel);
-// and NemoChonk's modes and fields: blocks built zeroed of the kinds they extend open (one_block.h ExtendedKinds), and
-// each mode is held to its rules: a wide residual of HC READ and WRITE opens, and each rule broken alone is refused in
-// backends/common/abi_checks.h's words (one_block.h WideResidual, hc_rule_cases); the gated delta product (one_block.h
-// GatedDeltaProduct): what opens, its state's width, and each of its rules broken alone, refused in those words; DSA's,
-// each rule in those words (one_block.h dsa_cases); latent_experts.h's (NemoChonk's squared-ReLU MLP and latent
-// experts, the bias on the logits, FLYX_ACT_F32), each refused alone in those words; and an MTP layer over an MoE
-// without hyper-connections, its experts routed from the layer's side rows or not, each of its rules refused alone in
-// those words (one_block.h mtp_cases).
+// What the float64 reference backend opens and refuses at open, so that it never runs a file that the CUDA backend
+// turns away: both check a description by backends/common/description_rules.h.  Each description is made here, an MLP,
+// an attention block or a few blocks in float32 (tests/common/one_block.h, latent_experts.h), and each rule is broken
+// alone and refused in its own words; beside them, what an adapter may sit on and of which shapes and ranks, and what
+// the backend reports of a model of several blocks once it is open (BesideExpertsModel).
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -162,6 +149,7 @@ struct BesideExpertsModel : OneBlock {
     e.norm = norm();
     e.router = tensor(kExperts, kHidden);
     e.gate_up = tensor(kExperts * 2 * kInter, kHidden);
+    e.gate = e.up = -1;
     e.down = tensor(kExperts * kHidden, kInter);
     e.has_mlp = 1;
     e.mlp = kMlp;
@@ -254,7 +242,7 @@ int main() {
        adapters},
       {"Gemma's MLP with adapters", MlpModel(FLYX_MOE_GELU_TANH, true, true, true), adapters},
       {"a layer scalar without the norm after down", MlpModel(FLYX_MOE_GELU_TANH, false, false, true),
-       "an MLP block's layer scalar or per-layer stage without its norm after down"},
+       "a layer scalar or per-layer stage without its norm after down"},
   };
   run(mlps);
   const Case<AttnModel> attns[] = {
@@ -496,6 +484,8 @@ int main() {
     // before the blocks', the blocks' in block order with DSA's among them, as the CUDA backend's rules refuse them
     // (one_block.h rule_order_cases, which tests/backends/cuda/loader_test.cpp runs too).
     expect_refusals(flyx::test::rule_order_cases());
+    // The parts of every kind of block that exclude or need one another, each rule broken alone.
+    expect_refusals(flyx::test::parts_cases());
     // NemoChonk's FFN blocks open; each of their rules, broken alone, is refused in its words.
     expect_refusals(flyx::test::latent_experts_cases());
     // DSA (the reference runs it): NemoChonk's attention opens, and each rule broken alone is refused by name.

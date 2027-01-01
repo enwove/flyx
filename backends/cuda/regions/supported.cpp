@@ -37,8 +37,6 @@ std::string refusal(const flyx_bmodel* m, const AttnBlock& a) {
     return "the attention prep takes q and k norms both or neither";
   if (!a.kv_shared && a.q_norm.w && (a.q_norm.offset != a.k_norm.offset || a.q_norm.eps != a.k_norm.eps))
     return "the attention prep takes one offset and eps for the q and k norms";
-  // attn_layer adds o's normed output to the residual (norm_add), which a body does not write (backend_abi.h)
-  if (a.body_only && a.post_norm.w) return "an attention body (body_only) with a norm after o";
   // attn_layer's indexed path (a QSA layer's) attends over the block's own cache at 1 / sqrt(hd), its index keys
   // turned by rope_table's factors, and adds o straight to x; its kernels (indexed_attention.cu) have the instances
   // of qsa_attention_fits alone, and run another head dim on the strides of 256
@@ -87,34 +85,15 @@ std::string refusal(const flyx_bmodel* m, const RelAttnBlock& r) {
   return {};
 }
 
-std::string refusal(const flyx_bmodel* m, const MoeBlock& e) {
+std::string refusal(const flyx_bmodel*, const MoeBlock& e) {
   if (e.n_experts < 1 || e.top_k < 1 || e.top_k > e.n_experts || (e.post_conv && (e.conv < 2 || e.conv > 64)))
     return "MoE dimensions outside what the CUDA kernels support";
-  if (e.mlp >= 0) {  // an MLP beside the experts, of their width
-    const auto* f = e.mlp < int(m->blocks.size()) ? std::get_if<MlpBlock>(&m->blocks[size_t(e.mlp)]) : nullptr;
-    const bool fits = f && f->hidden == e.hidden && !f->lora;
-    if (e.latent > 0) {  // beside latent experts, its output added after theirs (moe_layer)
-      if (!fits) return "an MoE block's MLP beside its latent experts: an MLP of their width without adapters";
-    } else {  // Gemma 4's: its norm after it
-      if (!fits || !f->post_norm.w)
-        return "an MoE block's MLP beside its experts: an MLP of their width with its norm after it";
-      // moe_layer keeps the MLP's rows where a ShortConv's input goes, and adds the normed sum to the residual
-      if (e.post_conv || e.body_only)
-        return "an MoE block's MLP beside its experts before a ShortConv, or in a body (body_only)";
-    }
-  }
+  // moe_layer keeps the MLP's rows where a ShortConv's input goes, and adds the normed sum to the residual
+  if (e.mlp >= 0 && e.latent <= 0 && (e.post_conv || e.body_only))
+    return "an MoE block's MLP beside its experts before a ShortConv, or in a body (body_only)";
   if (e.top_k > kMoeRouteMaxTopK || e.n_experts > kMoeRouteMaxExperts)
     return "MoE routing outside what the CUDA kernels take (top_k up to " + std::to_string(kMoeRouteMaxTopK) +
            ", up to " + std::to_string(kMoeRouteMaxExperts) + " experts)";
-  return {};
-}
-
-std::string refusal(const flyx_bmodel*, const MlpBlock& f) {
-  // a body's rows are its down projection's alone (mlp): it runs SwiGLU and nothing after it,
-  // which would add to a residual a body does not write (backend_abi.h); or squared ReLU, beside which
-  // open's rules allow nothing after down (abi_checks.h relu2_mlp_rule)
-  if (f.body_only && !f.plain() && f.act != FLYX_MOE_RELU2)
-    return "an MLP body (body_only) of another activation, a post-norm or an out scale";
   return {};
 }
 
@@ -137,9 +116,6 @@ std::string refusal(const flyx_bmodel*, const GdnBlock& g) {
 std::string refusal(const flyx_bmodel* m, const MtpBlock& t) {
   if (t.norm_emb.offset != t.norm_hidden.offset || t.norm_emb.eps != t.norm_hidden.eps)
     return "the MTP gather takes one offset and eps for its two norms";
-  const int ring_w = t.has_hc ? block<HcBlock>(m, t.hc_attn).streams * block<AttnBlock>(m, t.attn).hidden
-                               : block<AttnBlock>(m, t.attn).hidden;
-  if (m->states.ring_width != ring_w) return "the MTP ring keeps one hidden vector per position";
   if (scaled_embedding(m, t.embed))
     return "an MTP layer beside a scaled embedding (the MTP gather reads its rows unscaled)";
   // mtp_draft_attention, mtp_context and the batched context prep q|k|v at w_in's three offsets with rope_table's
@@ -190,15 +166,13 @@ std::string refusal(const flyx_bmodel* m, const Eagle4Block& e) {
   // the pair gather's register cache and the candidate pick's rows (draft_pick_rough)
   // a chain step's and a tree step's candidates come from the n_cands scored exactly (draft_pick_rough)
   const int fewest = eagle4_tree_cands(m->opt.eagle4_beam, e.vocab);
-  if (!attention_head_dim(a.hd) || a.nkv < 1 || a.nh % a.nkv || e.hidden % 64 || e.hidden != m->hidden ||
-      e.target_hidden != m->hidden || e.n_cands > kDraftCands || e.n_cands < fewest || e.cand_rank % 8 ||
-      e.mlp.inter % 64)
+  if (!attention_head_dim(a.hd) || a.nkv < 1 || a.nh % a.nkv || e.hidden % 64 || e.n_cands > kDraftCands ||
+      e.n_cands < fewest || e.cand_rank % 8 || e.mlp.inter % 64)
     return "EAGLE-4 dimensions outside what the CUDA kernels support (head dim 32, 64, 128 or 256, " +
            std::to_string(fewest) + " to " + std::to_string(kDraftCands) +
            " candidates, a rank of a multiple of 8)";
   if (e.in_norm.offset != e.hidden_norm.offset || e.in_norm.eps != e.hidden_norm.eps)
     return "the EAGLE-4 gather takes one offset and eps for its two norms";
-  if (m->states.ring_width != e.hidden) return "the EAGLE-4 ring keeps one hidden vector per position";
   if (m->states.kv[size_t(a.kv)].scaled())
     return "the EAGLE-4 cache in binary16 (its window's attention reads it)";
   if (scaled_embedding(m, e.embed))
@@ -207,18 +181,13 @@ std::string refusal(const flyx_bmodel* m, const Eagle4Block& e) {
 }
 
 std::string refusal(const flyx_bmodel* m, const KvSharedMtpBlock& g) {
-  if (m->states.ring_width != g.target_hidden || g.target_hidden != m->hidden)
-    return "the kv-shared MTP ring keeps its target's hidden vector a position";
   if (g.n_centroids) {  // cluster_head_pick scores its candidates on the head's bf16 rows, their logits uncapped
     const auto& h = block<HeadBlock>(m, g.head);
     if (!h.w || h.softcap > 0.f) return "the kv-shared MTP drafter's clustered head: bf16 rows without a softcap";
   }
   for (int j = 0; j < g.layers; ++j) {
     const auto& a = block<AttnBlock>(m, g.first_layer + 2 * j);
-    const auto& f = block<MlpBlock>(m, g.first_layer + 2 * j + 1);
-    if (!a.kv_shared || a.hidden != g.hidden || a.gate || a.lora || !a.post_norm.w || a.sinks || a.qkv_b ||
-        (a.window > 0 && a.window < 2) || f.lora)
-      return "a kv-shared MTP layer outside what its draft step runs";
+    if (a.window == 1) return "a kv-shared MTP layer with a window of its own position alone";
     if (m->states.kv[size_t(a.kv)].scaled())
       return "the kv-shared MTP drafter reads binary16 K/V caches only (--kv 16)";
   }

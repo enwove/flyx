@@ -44,8 +44,8 @@ MlpBlock bind_mlp(WeightLoader& L, const flyx_model_desc& d, const flyx_mlp_bloc
                   DraftQuant dq);
 RelAttnBlock bind_rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const StateMap& sm, AdapterCarve& carve);
 // described: the experts of a paged layer, which a plan gives a place later; null: packed here.
-MoeBlock bind_moe(WeightLoader& L, const flyx_model_desc& d, const flyx_moe_block& b, const StateMap& sm,
-                  AdapterCarve& carve, std::shared_ptr<const PagedExpertLayer> described);
+MoeBlock bind_moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, AdapterCarve& carve,
+                  std::shared_ptr<const PagedExpertLayer> described);
 HcBlock bind_hc(WeightLoader& L, const flyx_hc_block& b, DraftQuant dq);
 // The weights a GDN block's in-projection stacks, in its rows' order.
 std::vector<int> gdn_in_weights(const flyx_gdn_block& b);

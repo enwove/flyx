@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "backends/common/abi_checks.h"
 #include "backends/common/capture_rules.h"
 #include "backends/common/snapshot_format.h"
 #include "backends/common/packed_rows.h"
@@ -49,6 +50,7 @@ int fail(const std::string& msg) {
 }
 
 using namespace flyx::backends::cpu_ref;
+using flyx::backends::abi_checks::has_mrope;
 
 // x + y as the engine adds to the residual: in a pass of more than FLYX_MAX_ROWS rows of a res16 model, the sum
 // (float32 in the engine) rounded to bf16.
@@ -133,25 +135,17 @@ void prep_head(const RefModel* M, const flyx_attn_block& B, const flyx_norm& n, 
                double* y, const int32_t* pos_3d = nullptr) {
   const double* w = n.w < 0 ? nullptr : M->vec(n.w).data();
   if (B.rope_kind == FLYX_ROPE_PROPORTIONAL) {  // the whole head's halves, pairs past rot_dim / 2 not turned
-    if (has_mrope(B) || flyx::ops::rope_yarn_active(B.yarn) || B.rot_dim <= 0 || B.rot_dim > B.head_dim ||
-        B.rot_dim % 2)
-      throw std::runtime_error("proportional rotary: 3D, with YaRN or over more dims than the head's");
     if (w) flyx::ops::rmsnorm(x, w, B.head_dim, n.eps, n.offset, y);
     else if (y != x) std::copy(x, x + B.head_dim, y);
     flyx::ops::rope_proportional(y, pos, B.theta, B.head_dim, B.rot_dim);
     return;
   }
   if (B.rope_kind == FLYX_ROPE_INTERLEAVED) {  // adjacent dims as pairs (llama.cpp's GGUF q and k rows)
-    if (has_mrope(B) || flyx::ops::rope_yarn_active(B.yarn) || B.rot_dim < 0 || B.rot_dim > B.head_dim ||
-        B.rot_dim % 2 || B.v_from_k || B.has_indexer)  // the CUDA backend's limits too (its indexer's rows as stored)
-      throw std::runtime_error(
-          "interleaved rotary: 3D, with YaRN, v from k, an indexer or over more dims than the head's");
     if (w) flyx::ops::rmsnorm(x, w, B.head_dim, n.eps, n.offset, y);
     else if (y != x) std::copy(x, x + B.head_dim, y);
     flyx::ops::rope_interleaved(y, pos, B.theta, B.rot_dim);
     return;
   }
-  if (B.rope_kind != FLYX_ROPE_PLAIN) throw std::runtime_error("unknown rotary kind");
   if (pos_3d && has_mrope(B)) {
     flyx::ops::prep_head_3d(x, w, B.head_dim, n.eps, n.offset, pos_3d[0], pos_3d[1], pos_3d[2], B.theta, B.rot_dim,
                             B.mrope_section, B.mrope_interleaved != 0, y, B.yarn);

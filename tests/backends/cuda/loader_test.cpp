@@ -1935,9 +1935,9 @@ bool left_out(const std::string& error) {
   return *more_shapes() && error.find(more_shapes()) != std::string::npos;
 }
 
-// one_block.h's RuleCases held to the rules both backends share (keeps_mode_rules) and to open: a refusal in the
-// rules' words is open's too, before any device work; a case cpu_ref opens, or refuses in words of its own (rules
-// false), the rules take, and open opens it where `opens` (WideResidual and DsaModel, which this backend runs whole).
+// one_block.h's RuleCases held to the rules both backends share (keeps_mode_rules) and to open: a refusal is open's
+// too, before any device work; a case cpu_ref opens, the rules take, and open opens it where `opens` (WideResidual and
+// DsaModel, which this backend runs whole).
 template <class Model>
 void expect_refusals(const std::vector<::flyx::test::RuleCase<Model>>& cases, bool opens) {
   for (const ::flyx::test::RuleCase<Model>& c : cases) {
@@ -1945,12 +1945,12 @@ void expect_refusals(const std::vector<::flyx::test::RuleCase<Model>>& cases, bo
     c.set(model);
     std::string why = "unset";
     const bool passes = keeps_mode_rules(model.desc, &why);
-    const bool refused = c.rules && !c.refusal.empty();
+    const bool refused = !c.refusal.empty();
     if (refused) {
       require(!passes && why == c.refusal, (std::string(c.what) + ": the rules refuse it (" + why + ")").c_str());
     } else {
       require(passes && why.empty(), (std::string(c.what) + ": the rules take it (" + why + ")").c_str());
-      if (!opens || !c.refusal.empty()) continue;
+      if (!opens) continue;
     }
     const std::string error = open_refusal(model.desc);
     if (!refused && left_out(error)) continue;
@@ -1959,8 +1959,8 @@ void expect_refusals(const std::vector<::flyx::test::RuleCase<Model>>& cases, bo
   }
 }
 
-// NemoChonk's modes and fields (backends/common/abi_checks.h).  Their rules take blocks built zeroed of each kind
-// they extend (HC, GDN, attention, MLP, MoE and MTP: tests/common/one_block.h ExtendedKinds, which
+// The rules both backends share (backends/common/description_rules.h).  They take blocks built zeroed of each kind
+// that NemoChonk's fields extend (HC, GDN, attention, MLP, MoE and MTP: tests/common/one_block.h ExtendedKinds, which
 // cpu_ref opens), and open refuses a description that breaks one before any device work, in the words cpu_ref refuses
 // it with (tests/backends/cpu_ref/open_test.cpp; below, wide_residual_rules, gated_delta_product_open, dsa_rules), and
 // one of this backend's alone (latent squared-ReLU experts in GGML blocks on 8-bit inputs) in its own.
@@ -1982,9 +1982,10 @@ void mode_rules_refused() {
   // Two rules broken together, refused for the first in cpu_ref's order (one_block.h rule_order_cases); an MTP layer's
   // MoE without hyper-connections and its side rows (abi_checks.h mtp_rule, mtp_cases); NemoChonk's FFN rules on
   // cpu_ref's description of its FFN blocks (FLYX_ACT_F32's, a squared-ReLU MLP's and experts', latent experts', side
-  // rows' and the bias on the logits': tests/common/latent_experts.h), each broken alone.  An MLP beside experts on the
-  // hidden rows without its norm after down, which cpu_ref words its own way, is bind's moe(), past the rules.
+  // rows' and the bias on the logits': tests/common/latent_experts.h), and the parts of every kind of block that
+  // exclude or need one another (parts_cases), each broken alone.
   expect_refusals(::flyx::test::rule_order_cases(), false);
+  expect_refusals(::flyx::test::parts_cases(), false);
   expect_refusals(::flyx::test::mtp_cases(), false);
   expect_refusals(::flyx::test::latent_experts_cases(), false);
   // This backend's own rule past them (bind.cpp relu2_block_inputs_rule; cpu_ref takes every input): latent
@@ -2154,8 +2155,7 @@ void sparse_attention_head_dim() {
   require(supported(&m, a, &why), "a sparse attention block of head dim 256");
 }
 
-// An attention block with a norm after o (Gemma's / Muse Glimmer's) takes adapters (applied to h before norm_add),
-// while a body (body_only: its normed output is added to the residual, which a body writes) is still refused at load.
+// An attention block with a norm after o (Gemma's / Muse Glimmer's) takes adapters (applied to h before norm_add).
 void post_norm_adapters() {
   flyx_bmodel m;
   m.states.kv = {KvSpec{}};
@@ -2170,11 +2170,6 @@ void post_norm_adapters() {
   require(supported(&m, a, &why), "adapters on an attention block with a norm after o are accepted");
   a.lora = {};
   require(supported(&m, a, &why), "a norm after o without adapters");
-  a.body_only = true;
-  require(!supported(&m, a, &why) && why.find("an attention body (body_only)") != std::string::npos,
-          "an attention body with a norm after o is refused");
-  a.post_norm.w = nullptr;
-  require(supported(&m, a, &why), "an attention body without a norm after o");
 }
 
 // Per-linear variable-rank LoRA metadata (shape_adapters) and CUDA row_needs sizing parity with core/interfaces
@@ -3760,35 +3755,6 @@ void new_kinds_in_descriptor_checks() {
   const char* gated = layer_major_refusal(g);
   require(gated && std::string(gated) == "adapters",
           "layer-major passes are refused beside a gate_lora-only attention block");
-}
-
-// An MLP body (body_only: a hyper-connection's) is a plain MLP.  Its paths run SwiGLU and write down's rows, so one of
-// another activation, with a norm after down, an out scale or a per-layer stage is refused at load (bind's mlp() and
-// supported(), under one text), not run as a plain one.
-void mlp_body_stages() {
-  flyx_bmodel m;
-  MlpBlock f;
-  f.hidden = f.inter = 64;
-  f.body_only = true;
-  std::string why;
-  require(supported(&m, f, &why), "a plain MLP body");
-  auto refused = [&](const MlpBlock& body, const char* what) {
-    require(!supported(&m, body, &why) && why.find("an MLP body (body_only)") != std::string::npos, what);
-  };
-  static float one = 1.f;  // only the pointers' presence is read
-  MlpBlock g = f;
-  g.act = FLYX_MOE_GELU_TANH;
-  refused(g, "a GELU MLP body is refused");
-  g = f;
-  g.post_norm.w = &one;
-  refused(g, "an MLP body with a norm after down is refused");
-  g.out_scale = &one;
-  refused(g, "an MLP body with an out scale is refused");
-  g = f;
-  g.per_layer = 0;
-  refused(g, "an MLP body with a per-layer stage is refused");
-  g.body_only = false;
-  require(supported(&m, g, &why), "the same stage on an MLP that adds to the residual");
 }
 
 // A core reader of the model file for the loader's copies (flyx_file_reads): each range served from a copy of its
@@ -8483,7 +8449,6 @@ int main(int argc, char** argv) {
     copy_layout();
     experts_without_cpu_path();
     new_kinds_in_descriptor_checks();
-    mlp_body_stages();
     pool_buf_lifecycle();
     expert_staging();
     expert_group_delivery();

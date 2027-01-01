@@ -498,7 +498,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   if (!desc || desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
     return fail("invalid model tables");
-  // The rules over the description (backends/common/abi_checks.h), before anything else reads it.
+  // The rules over the description, before anything else reads it.
   std::string why;
   if (!keeps_mode_rules(*desc, &why)) return fail(why);
   if (const int32_t kv = o.ask.kv_format; kv < 0 || kv > int32_t(flyx::kv_storage::KvFormat::nvfp4))

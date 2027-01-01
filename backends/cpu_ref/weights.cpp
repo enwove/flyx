@@ -12,7 +12,6 @@
 #include <utility>
 #include <vector>
 
-#include "backends/common/abi_checks.h"
 #include "backends/common/target_stacks.h"
 #include "backends/cpu_ref/model.h"
 #include "core/interfaces/target_blocks.h"
@@ -21,7 +20,6 @@
 namespace flyx::backends::cpu_ref {
 namespace {
 
-namespace ac = abi_checks;
 using Values = std::vector<double>;
 
 bool is_float(int dtype) {
@@ -168,9 +166,6 @@ class WeightReader {
   void read(int i) {
     const flyx_weight& w = desc_.weights[i];
     if (!w.t) throw std::runtime_error("weight " + std::to_string(i) + " has no tensor");
-    // FLYX_ACT_F32: float32 inputs as they are, which lin gives an F32 or BF16 weight held as it is, of the weights
-    // the CUDA backend reads with float32 inputs alone (abi_checks.h act_f32_reader)
-    if (const char* why = ac::act_f32_rule(desc_, i)) throw std::runtime_error(ac::weight_refusal(i, why));
     const int dtype = w.t->dtype;
     if (lookup_tables_.count(i)) {
       read_lookup_table(i, w);

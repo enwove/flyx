@@ -18,8 +18,6 @@ bool shaped(const flyx_tensor_view* t, std::initializer_list<int64_t> dims) {
   return t && t->ndim == int(dims.size()) && std::equal(dims.begin(), dims.end(), t->shape);
 }
 
-bool no_adapter(const flyx_lora& l) { return l.rank <= 0 && l.rank8 == 0; }
-
 // A DSA indexer's LayerNorm (index_q_in, index_k_out: kind LAYER with weight and bias, abi_checks.h index_mode_rule).
 LayerNormW layer_norm(WeightLoader& L, const flyx_vnorm& n) { return {L.vec(n.w), L.vec(n.b), float(n.eps)}; }
 
@@ -80,28 +78,9 @@ class AttnBinder {
   WeightLoader::RowOrder halves_;
 };
 
-// The parts of an attention block that exclude or need one another.
-void check_parts(const flyx_attn_block& b) {
-  const bool gated = b.gate != FLYX_GATE_NONE, separate = b.gate == FLYX_GATE_SEPARATE;
-  expect(!b.v_norm || (b.k_norm.w >= 0 && b.k_norm.eps > 0), "a weightless v norm without k's norm (its eps)");
-  expect(b.gate_lora.rank >= 0 && b.gate_lora.rank8 >= 0, "an adapter of a negative rank");
-  expect(separate || no_adapter(b.gate_lora), "an attention block's gate_lora requires FLYX_GATE_SEPARATE");
-  expect(!separate || b.gate_w >= 0, "an attention block's gate weight of its own missing");
-  expect(!gated || separate || no_adapter(b.lora[FLYX_LIN_Q]) || b.lora_gate == FLYX_GATE_AFTER_Q ||
-             b.lora_gate == FLYX_GATE_PER_HEAD,
-         "an adapter on a gated attention's q whose gate rows' layout the block does not say");
-  expect(!b.v_from_k || (b.v < 0 && b.v_b < 0 && no_adapter(b.lora[FLYX_LIN_V]) && no_adapter(b.lora[FLYX_LIN_K])),
-         "v from k's projection beside a v weight, bias or adapter (or an adapter on k)");
-  const BlockLinears adapted = linears(b);
-  expect(!b.kv_shared || (b.k < 0 && b.v < 0 && b.k_norm.w < 0 && !b.v_norm && !b.v_from_k && b.q_b < 0 && !gated &&
-                          b.sinks < 0 && !any_lora(adapted.lora, adapted.n)),
-         "an attention block reading another's K/V with a k or v (or biases, a gate, sinks, adapters) of its own");
-  expect((b.q_b >= 0) == (b.k_b >= 0) && (b.k_b >= 0) == (b.v_b >= 0) && (b.q_b < 0 || !gated),
-         "an attention block's q, k and v biases: all three or none, never with an output gate");
-}
-
 AttnBlock AttnBinder::block(const StateMap& sm, AdapterCarve& carve) {
-  check_parts(b_);
+  expect((b_.q_b >= 0) == (b_.k_b >= 0) && (b_.k_b >= 0) == (b_.v_b >= 0) && (b_.q_b < 0 || b_.gate == FLYX_GATE_NONE),
+         "an attention block's q, k and v biases: all three or none, never with an output gate");
   a_.hidden = b_.hidden;
   a_.nh = b_.n_heads;
   a_.nkv = b_.n_kv;
@@ -145,20 +124,7 @@ void AttnBinder::rotary() {
   std::copy_n(b_.mrope_section, 3, a_.mrope_section);
   a_.mrope_interleaved = b_.mrope_interleaved;
   a_.yarn = RopeYaRN::from(b_.yarn);
-  const auto positive = [](double x) { return std::isfinite(x) && x > 0.0; };
-  if (a_.yarn.active())
-    expect(std::isfinite(a_.yarn.factor) && a_.yarn.orig_ctx > 0 && positive(a_.yarn.beta_fast) &&
-               positive(a_.yarn.beta_slow) && positive(a_.yarn.attn_factor) &&
-               (a_.yarn.ext_factor == 0.0 || positive(a_.yarn.ext_factor)),
-           "invalid YaRN rotary scaling parameters");
-  const bool one_axis = std::all_of(b_.mrope_section, b_.mrope_section + 3, [](int n) { return n == 0; });
-  // The dims that turn: rot_dim, or the whole head's.  On NoPE layers (rot_dim 0, e.g. Muse Glimmer's global ones)
-  // llama.cpp still stores q and k interleaved across head_dim, so their rows are put in the halves order too, which
-  // adapters for HF's split-half rows need.
-  const int turned = b_.rot_dim > 0 ? b_.rot_dim : b_.head_dim;
   if (b_.rope_kind == FLYX_ROPE_PROPORTIONAL) {  // the whole head's pairs, those past rot_dim / 2 at 0 (still)
-    expect(b_.rot_dim > 0 && b_.rot_dim <= b_.head_dim && b_.rot_dim % 2 == 0 && one_axis && !a_.yarn.active(),
-           "proportional rotary over more dims than the head's, with 3D sections or with YaRN");
     std::vector<double> inv(size_t(b_.head_dim / 2));
     ops::proportional_inv_freq(b_.theta, b_.head_dim, b_.rot_dim, inv.data());
     double* table = L_.model()->alloc<double>(inv.size());
@@ -167,11 +133,11 @@ void AttnBinder::rotary() {
     a_.rot = b_.head_dim;  // attn_prep turns the whole head's pairs, by the table
     return;
   }
-  expect(b_.rope_kind == FLYX_ROPE_PLAIN || b_.rope_kind == FLYX_ROPE_INTERLEAVED, "unknown rotary kind");
   if (b_.rope_kind == FLYX_ROPE_INTERLEAVED) {  // PLAIN's rotation of q's and k's rows uploaded in the halves order
-    expect(b_.rot_dim >= 0 && b_.rot_dim <= b_.head_dim && b_.head_dim > 0 && turned % 2 == 0 && one_axis &&
-               !a_.yarn.active() && !b_.v_from_k && !b_.has_indexer,
-           "interleaved rotary over more dims than the head's, with 3D sections, YaRN, v from k or an indexer");
+    // The dims that turn: rot_dim, or the whole head's.  On NoPE layers (rot_dim 0, e.g. Muse Glimmer's global ones)
+    // llama.cpp still stores q and k interleaved across head_dim, so their rows are put in the halves order too, which
+    // adapters for HF's split-half rows need.
+    const int turned = b_.rot_dim > 0 ? b_.rot_dim : b_.head_dim;
     halves_ = [hd = size_t(b_.head_dim), turned](size_t r) {
       return r / hd * hd + size_t(ops::rope_halves_source(int(r % hd), turned));
     };
@@ -336,15 +302,11 @@ std::vector<int> gdn_in_weights(const flyx_gdn_block& b) {
 GdnBlock bind_gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, AdapterCarve& carve) {
   GdnBlock g;
   g.hidden = b.hidden;
-  expect(b.rule == FLYX_GDN_RULE_DELTA || b.rule == FLYX_GDN_RULE_SSM, "a GDN block's rule out of range");
   g.gd = gdn_block_dims(b);
   g.body_only = b.body_only != 0;
   g.norm = g.body_only ? Norm{} : norm(L, b.norm);
   int rows = 0;
-  if (g.gd.ssm)
-    expect(b.a < 0 && b.D >= 0 && !g.body_only && b.out_norm.offset == 0.0 && !any_lora(b.lora, FLYX_GDN_LINS) &&
-               ssm_takes(g.gd),
-           "a Mamba-2 block of parts or dimensions the kernels do not take");
+  expect(!g.gd.ssm || ssm_takes(g.gd), "a Mamba-2 block of dimensions the kernels do not take");
   g.w_in = L.lin_stack(gdn_in_weights(b), &rows);
   if (g.gd.ssm) {
     if (b.conv_b >= 0) g.conv_b = L.vec(b.conv_b);
@@ -372,13 +334,6 @@ GdnBlock bind_gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, 
     expect(WeightLoader::numel(L.t(b.out_norm.w)) == size_t(b.nv) * b.dv,
            "GDN out_norm_heads: the gated norm's weight is not [nv dv]");
   g.state = state_of(sm.gdn, b.state, "GDN");
-  const GdnDims& sd = L.model()->states.gdn[size_t(g.state)];
-  // (its updates and decay floor: the state's, by open's gated_delta_product_refusal)
-  expect(sd.C() == g.gd.C() && sd.dk == g.gd.dk && sd.dv == g.gd.dv && sd.nk == g.gd.nk && sd.nv == g.gd.nv &&
-             sd.tiled == g.gd.tiled && sd.ssm == g.gd.ssm,
-         "GDN block and its state differ in shape");
-  expect(b.lora_head_order == FLYX_GDN_HEADS_GROUPED || b.lora_head_order == FLYX_GDN_HEADS_TILED,
-         "GDN adapters in an unknown head order");
   g.lora = block_lora(L, linears(b), carve, gdn_adapter_order(b));
   return g;
 }
@@ -389,47 +344,27 @@ MlpBlock bind_mlp(WeightLoader& L, const flyx_model_desc& d, const flyx_mlp_bloc
   f.hidden = b.hidden;
   f.inter = b.inter;
   f.body_only = b.body_only != 0;
-  expect(!f.body_only || !any_lora(b.lora, 3), "an MLP body (body_only) with adapters");
   f.norm = f.body_only ? Norm{} : norm(L, b.norm);
   int rows = 0;
-  // RELU2 is ungated: its up alone in w_gu, inter rows; open's rules hold its limit and its weights
-  // (abi_checks.h relu2_mlp_rule)
+  // RELU2 is ungated: its up alone in w_gu, inter rows
   const bool relu2 = b.act == FLYX_MOE_RELU2;
   f.w_gu = relu2 ? L.lin_stack_quant({b.up}, dq, &rows) : L.lin_stack_quant({b.gate, b.up}, dq, &rows);
   expect(rows == (relu2 ? 1 : 2) * f.inter, "MLP gate|up rows do not match its dimensions");
   f.w_down = L.lin_quant(b.down, dq);
-  // an MLP's activation: a flyx_moe_act without parameters but RELU2's limit (an MoE block holds SITU's and
-  // SWIGLU_OAI's)
-  expect(b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_GELU_TANH || relu2,
-         "an MLP block's activation is not SwiGLU, GELU (tanh) or RELU2");
   f.act = b.act;
   if (relu2) f.act_limit = b.act_limit;
   if (b.has_post_norm) f.post_norm = norm(L, b.post_norm);
   if (b.has_out_scale) {  // mlp applies it with the norm after down (norm_add), which it comes with
-    expect(b.has_post_norm && L.t(b.out_scale)->ndim >= 1 && L.t(b.out_scale)->shape[0] == 1,
-           "an MLP block's out scale is not [1], or comes without its norm after down");
+    expect(L.t(b.out_scale)->ndim >= 1 && L.t(b.out_scale)->shape[0] == 1, "an MLP block's out scale is not [1]");
     f.out_scale = L.vec(b.out_scale);
   }
   if (b.has_per_layer) {  // Gemma 4's E2B / E4B: its layer's input of its own
-    expect(b.per_layer_input >= 0 && b.per_layer_input < d.n_blocks &&
-               d.blocks[b.per_layer_input].kind == FLYX_BLOCK_PER_LAYER_INPUT && b.has_post_norm &&
-               dq == DraftQuant::kNone,
-           "an MLP block's per-layer stage without a per-layer input block (or a norm after down)");
-    const auto& q = d.blocks[b.per_layer_input].per_layer_input;
-    expect(b.per_layer_index >= 0 && b.per_layer_index < q.layers && q.hidden == b.hidden,
-           "an MLP block's per-layer slice outside its per-layer inputs");
     f.per_layer = b.per_layer_index;
-    f.per_layer_dim = q.dim;
+    f.per_layer_dim = d.blocks[b.per_layer_input].per_layer_input.dim;
     f.w_pl_gate = L.lin(b.per_layer_gate);
     f.w_pl_proj = L.lin(b.per_layer_proj);
     f.pl_norm = norm(L, b.per_layer_norm);
   }
-  // a body's MLP runs SwiGLU or RELU2 and writes down's rows: nothing after it (backend_abi.h; cpu_ref refuses
-  // it too; RELU2's stages: relu2_mlp_rule)
-  expect(!f.body_only || f.plain() || relu2,
-         "an MLP body (body_only) of another activation, a post-norm or an out scale");
-  expect(f.takes_lora() || !any_lora(b.lora, 3),
-         "adapters on an MLP block of another activation, an out scale, a per-layer stage or a body");
   f.lora = block_lora(L, linears(b), carve);
   return f;
 }
@@ -535,7 +470,7 @@ class MoeBinder {
  public:
   MoeBinder(WeightLoader& L, const flyx_moe_block& b, std::shared_ptr<const PagedExpertLayer> described)
       : L_(L), b_(b), described_(std::move(described)) {}
-  MoeBlock block(const flyx_model_desc& d, const StateMap& sm, AdapterCarve& carve);
+  MoeBlock block(const StateMap& sm, AdapterCarve& carve);
 
  private:
   void dims();
@@ -544,7 +479,7 @@ class MoeBinder {
   void expert_biases();
   void expert_kernels() const;
   void shared_experts();
-  void mlp_beside(const flyx_model_desc& d);
+  void mlp_beside();
   void router_norm();
   std::vector<float> up_over_gate() const;
 
@@ -554,24 +489,9 @@ class MoeBinder {
   MoeBlock f_;
 };
 
-// The parts of an MoE block that exclude or need one another.
-void check_parts(const flyx_moe_block& b) {
-  const bool gateless = b.act == FLYX_MOE_RELU2, biased = b.gate_b >= 0 || b.up_b >= 0;
-  expect(b.act == FLYX_MOE_SWIGLU || (b.act == FLYX_MOE_SITU && b.situ_beta > 0.f) ||
-             (b.act == FLYX_MOE_SWIGLU_OAI && b.act_limit > 0.f) || b.act == FLYX_MOE_GELU_TANH || gateless,
-         "an MoE block's activation out of range");
-  expect((b.gate_up >= 0) != (b.gate >= 0) && (b.gate >= 0) == (b.up >= 0),
-         "an MoE block names its gate and up fused or apart, one way");
-  expect(!gateless || (b.gate_up >= 0 && !biased && b.down_b < 0 && (!b.has_shared || b.shared_gate < 0) &&
-                       std::none_of(std::begin(b.lora), std::end(b.lora),
-                                    [](const flyx_lora& l) { return l.rank > 0; })),
-         "an MoE block of gateless experts with a gate, biases or adapters");
-  expect(!biased || b.gate_up < 0, "biases on an MoE block's fused gate|up");
-  expect(b.down_b < 0 || b.post_conv < 0, "down biases on an MoE block with a post-FFN ShortConv");
-}
-
-MoeBlock MoeBinder::block(const flyx_model_desc& d, const StateMap& sm, AdapterCarve& carve) {
-  check_parts(b_);
+MoeBlock MoeBinder::block(const StateMap& sm, AdapterCarve& carve) {
+  expect((b_.gate_b < 0 && b_.up_b < 0) || b_.gate_up < 0, "biases on an MoE block's fused gate|up");
+  expect(b_.down_b < 0 || b_.post_conv < 0, "down biases on an MoE block with a post-FFN ShortConv");
   dims();
   if (!f_.body_only) f_.norm = norm(L_, b_.norm);
   f_.router = L_.lin_f32(b_.router);
@@ -591,7 +511,7 @@ MoeBlock MoeBinder::block(const flyx_model_desc& d, const StateMap& sm, AdapterC
     f_.sconv = state_of(sm.sconv, b_.sconv, "ShortConv");
     f_.sconv_offset = b_.sconv_offset;
   }
-  mlp_beside(d);
+  mlp_beside();
   if (b_.has_router_norm) router_norm();
   const std::vector<float> ratio = up_over_gate();
   if (b_.has_expert_scale || !ratio.empty())
@@ -733,8 +653,8 @@ void MoeBinder::shared_experts() {
 // (its mlp_y path, where the experts' output lands in h, the input shared experts would read, and nothing else follows
 // the experts).  Beside latent experts the MLP alone, without those norms (open's rules: their MLP RELU2 or SwiGLU),
 // its output added after their routed value; run as a body where both are bodies (MoeRun's mlp_into_x), else into
-// post_raw (supported.cpp checks its width and adapters again on the bound blocks).
-void MoeBinder::mlp_beside(const flyx_model_desc& d) {
+// post_raw.
+void MoeBinder::mlp_beside() {
   const bool latent = b_.latent > 0;
   if (!b_.has_mlp && (latent || !(b_.has_post_norm || b_.has_out_norm))) return;
   expect(latent || (b_.has_mlp && b_.has_post_norm && b_.has_out_norm && b_.post_conv < 0 && b_.res_query < 0 &&
@@ -742,12 +662,6 @@ void MoeBinder::mlp_beside(const flyx_model_desc& d) {
          "an MoE block with some but not all of an MLP beside its experts, the norm after them and the norm after "
          "their sum (CUDA takes the three together), or with them beside a ShortConv, a depth-residual mix, a loop "
          "controller, down biases or shared experts");
-  const bool is_mlp = b_.mlp >= 0 && b_.mlp < d.n_blocks && d.blocks[b_.mlp].kind == FLYX_BLOCK_MLP;
-  const flyx_mlp_block* g = is_mlp ? &d.blocks[b_.mlp].mlp : nullptr;
-  expect(g && g->hidden == b_.hidden && (latent || g->has_post_norm) && !g->has_out_scale && !g->has_per_layer &&
-             !any_lora(g->lora, 3),
-         "an MoE block's MLP beside its experts: not an MLP block of its width (with its norm after down, but beside "
-         "latent experts), or one with a layer scalar, a per-layer stage or adapters");
   f_.mlp = b_.mlp;
   if (latent) return;
   f_.post_norm = norm(L_, b_.post_norm);
@@ -757,7 +671,6 @@ void MoeBinder::mlp_beside(const flyx_model_desc& d) {
 
 // The router norm's weight, its scale and router_mul in one weight of the router's norm.
 void MoeBinder::router_norm() {
-  expect(b_.router_norm.w >= 0 || b_.router_norm.offset == 0.0, "a weightless router norm with an offset");
   const size_t H = size_t(b_.hidden);
   f_.router_in = made_vec(L_, H, [&] {
     std::vector<float> scale(H, 1.f);
@@ -780,9 +693,9 @@ void MoeBinder::router_norm() {
 
 }  // namespace
 
-MoeBlock bind_moe(WeightLoader& L, const flyx_model_desc& d, const flyx_moe_block& b, const StateMap& sm,
-                  AdapterCarve& carve, std::shared_ptr<const PagedExpertLayer> described) {
-  return MoeBinder(L, b, std::move(described)).block(d, sm, carve);
+MoeBlock bind_moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, AdapterCarve& carve,
+                  std::shared_ptr<const PagedExpertLayer> described) {
+  return MoeBinder(L, b, std::move(described)).block(sm, carve);
 }
 
 namespace {

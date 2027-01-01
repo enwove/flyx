@@ -4,6 +4,7 @@
 // (q|k|v, gate|up, the GDN in-projection, every DFlash2 layer's context k|v), norms as float.  Knows block kinds, not
 // models.
 #include "backends/common/abi_checks.h"
+#include "backends/common/description_rules.h"
 #include "backends/cuda/block_weights.h"
 #include "backends/cuda/loader/block_binders.h"
 #include "backends/cuda/loader/paged_group_layout.h"
@@ -106,7 +107,6 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
         m->states.sconv.push_back({s.conv, s.channels});
         break;
       case FLYX_STATE_RING:
-        expect(m->states.ring_width == 0, "more than one hidden ring");
         m->states.ring_width = s.width;
         sm.ring.back() = true;
         break;
@@ -217,38 +217,14 @@ const char* relu2_block_inputs_rule(const flyx_model_desc& d, const flyx_moe_blo
   return nullptr;
 }
 
-// The rules of the modes this backend runs past HC READ and WRITE's and the gated delta product's, in cpu_ref's order
-// (the weights', then each block's in block order, then the MTP layers'), a block's own rules before this backend's
-// (relu2_block_inputs_rule): the first refusal, "" where the description keeps them.  FLYX_ACT_F32 goes on F32 or
-// BF16 weights alone (lin_f32 holds them exact), of the blocks that read it (routers and the linears bound through
-// lin_f32 or dsa_head_weights; lin and the presplit and fused GEMMs give bf16 inputs past FLYX_MAX_ROWS rows).
-// Checked on the description before anything is bound, drafters' and paged layers' blocks too, so open refuses before
-// any device work.
-std::string block_rules_refusal(const flyx_model_desc& d) {
-  namespace ac = flyx::backends::abi_checks;
-  for (int i = 0; d.weights && i < d.n_weights; ++i)
-    if (const char* why = ac::act_f32_rule(d, i)) return ac::weight_refusal(i, why);
-  for (int i = 0; d.blocks && i < d.n_blocks; ++i) {
-    const flyx_block& b = d.blocks[i];
-    const char* why = b.kind == FLYX_BLOCK_ATTN  ? ac::index_mode_rule(b.attn)
-                      : b.kind == FLYX_BLOCK_MLP ? ac::relu2_mlp_rule(b.mlp)
-                      : b.kind == FLYX_BLOCK_MOE ? ac::moe_experts_rule(d, i)
-                                                 : nullptr;
-    if (!why && b.kind == FLYX_BLOCK_MOE) why = relu2_block_inputs_rule(d, b.moe);
-    if (why) return ac::block_refusal(b.kind, i, why);
-  }
-  for (int i = 0; d.blocks && i < d.n_blocks; ++i)
-    if (const char* why = d.blocks[i].kind == FLYX_BLOCK_MTP ? ac::mtp_rule(d, d.blocks[i].mtp) : nullptr)
-      return ac::block_refusal(FLYX_BLOCK_MTP, i, why);
-  return {};
-}
-
 }  // namespace
 
+// The rules both backends share, then this one's own.
 bool keeps_mode_rules(const flyx_model_desc& d, std::string* why) {
-  *why = flyx::backends::abi_checks::hc_read_write_refusal(d);
-  if (why->empty()) *why = flyx::backends::abi_checks::gated_delta_product_refusal(d);
-  if (why->empty()) *why = block_rules_refusal(d);
+  *why = flyx::backends::description_refusal(d);
+  for (int i = 0; why->empty() && i < d.n_blocks; ++i)
+    if (const char* broken = d.blocks[i].kind == FLYX_BLOCK_MOE ? relu2_block_inputs_rule(d, d.blocks[i].moe) : nullptr)
+      *why = flyx::backends::abi_checks::block_refusal(FLYX_BLOCK_MOE, i, broken);
   return why->empty();
 }
 
@@ -272,11 +248,6 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
   const bool is_draft = m->of_drafter(size_t(block_index));
   AdapterCarve none;
   AdapterCarve& carve = m->skeleton && m->skeleton->adapter_carve ? *m->skeleton->adapter_carve : none;
-  auto ref = [&](int owner, int j, int kind, const char* what) {
-    expect(j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind,
-           "block " + std::to_string(owner) + " names no " + what + " block");
-    return j;
-  };
   switch (b.kind) {
     case FLYX_BLOCK_EMBED: {
       EmbedBlock e;
@@ -378,21 +349,18 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
     case FLYX_BLOCK_REL_ATTN:
       return Block{bind_rel_attn(L, b.rel_attn, sm, carve)};
     case FLYX_BLOCK_MOE:
-      return Block{bind_moe(L, d, b.moe, sm, carve, deferred)};
+      return Block{bind_moe(L, b.moe, sm, carve, deferred)};
     case FLYX_BLOCK_MTP: {
       MtpBlock t;
-      t.embed = ref(block_index, b.mtp.embed, FLYX_BLOCK_EMBED, "embedding");
-      t.head = ref(block_index, b.mtp.head, FLYX_BLOCK_HEAD, "head");
-      t.attn = ref(block_index, b.mtp.attn, FLYX_BLOCK_ATTN, "attention");
-      expect(b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
-                 (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
-             "block " + std::to_string(block_index) + " names no MLP or MoE block");
+      t.embed = b.mtp.embed;
+      t.head = b.mtp.head;
+      t.attn = b.mtp.attn;
       t.mlp = b.mtp.mlp;
       if (b.mtp.has_hc) {
         t.has_hc = true;
-        t.hc_attn = ref(block_index, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn");
-        t.hc_ffn = ref(block_index, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn");
-        t.hc_head = ref(block_index, b.mtp.hc_head, FLYX_BLOCK_HC, "HC head");
+        t.hc_attn = b.mtp.hc_attn;
+        t.hc_ffn = b.mtp.hc_ffn;
+        t.hc_head = b.mtp.hc_head;
       }
       t.norm_emb = norm(L, b.mtp.norm_emb);
       t.norm_hidden = norm(L, b.mtp.norm_hidden);
@@ -421,35 +389,22 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
       t.hidden = g.hidden;
       t.target_hidden = g.target_hidden;
       t.vocab = g.vocab;
-      t.embed = ref(block_index, g.embed, FLYX_BLOCK_EMBED, "embedding");
-      t.head = ref(block_index, g.head, FLYX_BLOCK_HEAD, "head");
-      t.target_head = ref(block_index, g.target_head, FLYX_BLOCK_HEAD, "head");
+      t.embed = g.embed;
+      t.head = g.head;
+      t.target_head = g.target_head;
       t.first_layer = g.first_layer;
       t.layers = g.layers;
       if (g.centroids >= 0) {
         const int V = g.vocab;
-        expect(g.n_centroids > 0 && V % g.n_centroids == 0 && g.top_k > 0 &&
-                   g.top_k <= std::min(g.n_centroids, kWalkMax) &&
-                   cluster_pick_room(g.n_centroids, g.top_k, V / g.n_centroids, ops::kMtpCands).end <=
-                       std::max(V, kDraftPickFloats),
-               "the kv-shared MTP drafter: clusters that do not split its vocabulary, or more than its pick's room");
+        expect(g.top_k <= kWalkMax && cluster_pick_room(g.n_centroids, g.top_k, V / g.n_centroids,
+                                                        ops::kMtpCands).end <= std::max(V, kDraftPickFloats),
+               "the kv-shared MTP drafter: clusters past its pick's room");
         t.centroids = L.lin(g.centroids);
         t.n_centroids = g.n_centroids;
         t.top_k = g.top_k;
         t.token_order = m->alloc<int>(size_t(V));
         if (!L.measuring()) {
-          const flyx_tensor_view* o = L.t(g.token_order);
-          expect(o && (o->dtype == FLYX_DT_I32 || o->dtype == FLYX_DT_I64) && WeightLoader::numel(o) == size_t(V),
-                 "the kv-shared MTP drafter: its token order is not one int32 or int64 a token");
-          std::vector<int> order(static_cast<size_t>(V));
-          for (size_t j = 0; j < order.size(); ++j) {
-            int64_t v = 0;
-            if (o->dtype == FLYX_DT_I32) v = static_cast<const int32_t*>(o->data)[j];
-            else std::memcpy(&v, static_cast<const uint8_t*>(o->data) + 8 * j, 8);
-            expect(v >= 0 && v < V,
-                   "the kv-shared MTP drafter: its token order names a token outside its vocabulary");
-            order[j] = int(v);
-          }
+          const std::vector<int32_t> order = flyx::backends::token_order_ids(L.t(g.token_order), V);
           L.copy_to_dst(t.token_order, order.data(), order.size() * sizeof(int));
         }
       }

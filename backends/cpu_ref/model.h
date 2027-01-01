@@ -106,25 +106,6 @@ struct RefModel {
   const flyx_block& block(int i) const { return blocks[size_t(i)]; }
 };
 
-using interfaces::adapter_sizing::has_adapters;
-inline bool attn_has_adapter(const flyx_attn_block& a) {
-  return has_adapters(a.lora, 4) || has_adapters(&a.gate_lora, 1);
-}
-
-// An MLP block's SwiGLU added as it is (the CUDA backend's MlpBlock::plain): no other activation, no norm after down,
-// no layer scalar, no per-layer stage.
-inline bool mlp_plain(const flyx_mlp_block& f) {
-  return f.act == FLYX_MOE_SWIGLU && !f.has_post_norm && !f.has_out_scale && !f.has_per_layer;
-}
-
-inline bool mlp_takes_lora(const flyx_mlp_block& f) {
-  return f.act == FLYX_MOE_SWIGLU && !f.body_only && !f.has_out_scale && !f.has_per_layer;
-}
-
-inline bool has_mrope(const flyx_attn_block& b) {
-  return b.mrope_section[0] > 0 || b.mrope_section[1] > 0 || b.mrope_section[2] > 0;
-}
-
 // What `desc` holds, checked and made ready to run, in m, whose blocks and states are set (description.cpp).  Throws
 // what is wrong with it.
 void read_description(const flyx_model_desc& desc, const flyx_open_options& options, RefModel* m);

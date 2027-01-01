@@ -314,9 +314,6 @@ struct MlpBlock {
   bool plain() const {  // SwiGLU with none of Gemma 4's stages: added as it is, or a body's (which has none of them)
     return act == FLYX_MOE_SWIGLU && !post_norm.w && !out_scale && per_layer < 0;
   }
-  bool takes_lora() const {  // SwiGLU with or without post_norm (never body_only, out_scale, or per_layer)
-    return act == FLYX_MOE_SWIGLU && !body_only && !out_scale && per_layer < 0;
-  }
 };
 
 // Every layer's input of its own (ABI 91, Gemma 4's E2B / E4B), into RowBufs::pli: its table's rows (as an

@@ -99,8 +99,6 @@ class AdapterReader {
     const bool fused = b.gate == FLYX_GATE_AFTER_Q || b.gate == FLYX_GATE_PER_HEAD;
     const bool per_head = b.gate == FLYX_GATE_PER_HEAD;
     if (fused && q.rank) {
-      if (b.lora_gate != FLYX_GATE_AFTER_Q && b.lora_gate != FLYX_GATE_PER_HEAD)
-        refuse("an adapter on a gated attention's q whose gate rows' layout it does not say");
       if (b.lora_gate != b.gate)  // the weight's row r: head h's q or gate row -> the adapter's
         order_b(q, [=](size_t r) {
           const size_t h = per_head ? r / (2 * hd) : r % q_rows / hd, gate = per_head ? r / hd % 2 : r / q_rows;
@@ -110,8 +108,6 @@ class AdapterReader {
     if (b.rope_kind != FLYX_ROPE_INTERLEAVED) return;
     // The weights stay in GGUF's order, pairs side by side; an adapter's rows are in Hugging Face's, a head's first
     // halves and then its second ones, over the dims that turn (rot_dim, or the whole head).
-    if (b.rot_dim < 0 || b.rot_dim > b.head_dim || b.rot_dim % 2 || b.head_dim <= 0 || b.head_dim % 2)
-      refuse("interleaved rotary with odd or out-of-range head/rot dim");
     const size_t turned = size_t(b.rot_dim > 0 ? b.rot_dim : b.head_dim);
     const auto interleaved = [=](size_t r) {
       const size_t d = r % hd;
@@ -127,8 +123,6 @@ class AdapterReader {
 
   // The value heads, where the adapter has them in another order than the weights.
   void order_gdn(const flyx_gdn_block& b) {
-    if (b.lora_head_order != FLYX_GDN_HEADS_GROUPED && b.lora_head_order != FLYX_GDN_HEADS_TILED)
-      refuse("GDN adapters in an unknown head order");
     if (b.lora_head_order == b.head_order) return;
     const size_t nk = size_t(b.nk), each = size_t(b.nv / b.nk), dv = size_t(b.dv), keys = 2 * nk * size_t(b.dk);
     const bool tiled = b.head_order == FLYX_GDN_HEADS_TILED;
