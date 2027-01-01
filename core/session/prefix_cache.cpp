@@ -362,8 +362,7 @@ const SnapshotStore::Entry* PrefixCache::stored(const std::vector<int32_t>& prom
 bool PrefixCache::release_idle_prefix(const Session* keep, const SnapshotStore::Entry* restore) {
   const auto order = at_rest(keep);
   if (order.empty()) return false;
-  const auto victim = std::find_if(slots_.begin(), slots_.end(),
-                                   [&](const Slot& slot) { return slot.s.get() == order.front(); });
+  const auto victim = slot_of(order.front());
   save_if_resident(*victim->s, &restore);
   free_slot(victim);
   cache_room(0, 0, restore);

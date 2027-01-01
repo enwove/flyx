@@ -3820,7 +3820,7 @@ void test_layout_round_prices() {
           best_rate = gives / prices[i], best = int(i), ms = prices[i] / gives;
       }
     }
-    const DecodedTokenPrice got = layout_token_price(r, p, kLayoutPriceContext);
+    const DecodedTokenPrice got = layout_token_price(r, tokens, p, kLayoutPriceContext);
     check(got.round == best && bits(got.ms) == bits(ms),
           "token price: round " + std::to_string(got.round) + " at " + std::to_string(got.ms) + " ms, written out " +
               std::to_string(best) + " at " + std::to_string(ms));

@@ -118,7 +118,7 @@ class Candidate {
   }
 
   void place_streamed_weight(size_t id) {
-    if (reads_embedding_in_place(index_, id, flagged(input_.fixed_host_pageable, id), input_.speeds.pcie_h2d_bytes_per_ms,
+    if (reads_embedding_in_place(index_, id, input_.fixed_host_pageable[id] != 0, input_.speeds.pcie_h2d_bytes_per_ms,
                                  input_.speeds.host_read_bytes_per_ms)) {
       plan_.keep[id] = Keep::host_read;
     } else {

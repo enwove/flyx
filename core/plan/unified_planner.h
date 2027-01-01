@@ -1882,7 +1882,8 @@ std::vector<double> layout_round_tokens(const LayoutRounds& rounds);
 // (decoded_token_price).  On the layout's residents, without the expert cache: a cache layer without heat is priced
 // blind to how many experts it holds (cache_serves), and what the room for prompt passes costs is the residents it
 // takes.
-DecodedTokenPrice layout_token_price(const LayoutRounds& rounds, const UnifiedPlan& layout, int context);
+DecodedTokenPrice layout_token_price(const LayoutRounds& rounds, std::span<const double> tokens,
+                                     const UnifiedPlan& layout, int context);
 
 // The mapping a prompt's own layout does that a pass on the bound layout does not: the granules its walk needs past
 // the decode layout's (`own_device_need` and `decode_device_need`, walk_device_need), mapped and made accessible for

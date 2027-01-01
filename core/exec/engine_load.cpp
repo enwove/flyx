@@ -1171,9 +1171,7 @@ bool Engine::enter_load_layout(const PlacedWeights& load, bool compact, std::str
     // kept.
     if (!compact) {
       const int was = bound_pass_rows_;
-      const int rows = opt_.bound_pass_rows >= 0 ? was
-                       : decode.ok                ? priced_bound_pass_rows(decode, load.binding(), /*post_ctx=*/1)
-                                                  : 0;
+      const int rows = opt_.bound_pass_rows >= 0 ? was : priced_bound_pass_rows(decode, load.binding(), /*post_ctx=*/1);
       if (std::string why; !keep_bound_pass_rows(rows, &why))
         log::warn("flyx: no room kept for prompt passes of %d rows on the bound decode layout: %s", rows, why.c_str());
       if (bound_pass_rows_ != was) decode = solve_load_decode(load, /*weights_on_disk=*/false, &work);

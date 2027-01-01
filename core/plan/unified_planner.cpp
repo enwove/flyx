@@ -1378,7 +1378,7 @@ int next_heat_check_tokens(int emitted) {
 }
 
 bool rebalance_may_pay(int64_t max_new, int64_t emitted) {
-  return max_new <= 0 || std::max<int64_t>(0, max_new - emitted) >= kLeastRebalanceTokens;
+  return max_new <= 0 || max_new - emitted >= kLeastRebalanceTokens;
 }
 
 double rebalance_rounds_left(int64_t max_new, int64_t emitted, int rounds) {
@@ -1544,8 +1544,7 @@ LayoutRoundPrices price_layout_rounds(const LayoutRounds& rounds, const UnifiedP
   round_model.cache_layers = &cache_layers;
   round_model.tree = rounds.model_tree;
   std::map<int, double> target_prices;  // by verified rows
-  const auto target = [&](int verify_rows) -> double {
-    const int r = std::max(1, verify_rows);
+  const auto target = [&](int r) -> double {
     if (const auto it = target_prices.find(r); it != target_prices.end()) return it->second;
     double ms = kLeastRoundMs;
     const DecodeRoundPrice near = price_decode_round(round_model, r, context);
@@ -1619,9 +1618,9 @@ std::vector<double> layout_round_tokens(const LayoutRounds& rounds) {
   return tokens;
 }
 
-DecodedTokenPrice layout_token_price(const LayoutRounds& rounds, const UnifiedPlan& layout, int context) {
+DecodedTokenPrice layout_token_price(const LayoutRounds& rounds, std::span<const double> tokens,
+                                     const UnifiedPlan& layout, int context) {
   DecodedTokenPrice p;
-  const std::vector<double> tokens = layout_round_tokens(rounds);
   if (!tokens.empty() && layout.manifest)
     p = decoded_token_price(price_layout_rounds(rounds, layout, *layout.manifest, context, /*cache_layers=*/{}).ms,
                             tokens);
@@ -1658,7 +1657,7 @@ BoundPassRoom UnifiedPlanner::bound_pass_room(const UnifiedPlan& decode, int64_t
   if (!facts.publish_observed) own_planner.emplace();
   const uint64_t decode_need = walk_device_need(decode.walk_result);
   room.round_tokens = layout_round_tokens(rounds);
-  room.base = layout_token_price(rounds, decode, kLayoutPriceContext);
+  room.base = layout_token_price(rounds, room.round_tokens, decode, kLayoutPriceContext);
   std::vector<PlanRequest> kept_rounds;
   // Widths from two rounds' rows, doubling.
   for (int rows = 2 * FLYX_MAX_ROWS; rows <= facts.widest_rows; rows *= 2) {
@@ -1681,7 +1680,7 @@ BoundPassRoom UnifiedPlanner::bound_pass_room(const UnifiedPlan& decode, int64_t
     req.state.decode_budgets = budgets;
     const UnifiedPlan kept_layout = solve_decode_layout(req, post_ctx, /*use_cache=*/false);
     if (!kept_layout.ok) break;
-    q.token_ms = layout_token_price(rounds, kept_layout, kLayoutPriceContext).ms;
+    q.token_ms = layout_token_price(rounds, room.round_tokens, kept_layout, kLayoutPriceContext).ms;
     PlanRequest pass = req;
     pass.work = build.work(rows, 0, /*decode=*/false);
     pass.work.bound_pass_rows = rows;
@@ -1708,7 +1707,7 @@ BoundPassRoom UnifiedPlanner::bound_pass_room(const UnifiedPlan& decode, int64_t
       }
       if (own_layout.ok) {
         pass.publish_overhead_ms = publish_from_solves_ms(std::move(solves_ms));
-        if (facts.vmm && facts.vmm->granule_bytes > 0) {
+        if (facts.vmm) {
           const VmmCostModel& vmm = *facts.vmm;
           const uint64_t need = walk_device_need(own_layout.walk_result);
           q.extras.maps_ms =
@@ -1744,7 +1743,8 @@ BoundPassRoom UnifiedPlanner::bound_pass_room(const UnifiedPlan& decode, int64_t
     round.state.budgets = less(round.state.budgets, none->demand);
     round.state.decode_budgets = round.state.budgets;
     const UnifiedPlan layout = solve_decode_layout(round, full_ctx, /*use_cache=*/false);
-    return layout.ok ? layout_token_price(rounds, layout, full_ctx).ms : std::numeric_limits<double>::infinity();
+    return layout.ok ? layout_token_price(rounds, room.round_tokens, layout, full_ctx).ms
+                     : std::numeric_limits<double>::infinity();
   };
   UnifiedPlanner full_planner;
   const auto full_prompt = [&](int rows, uint64_t room_bytes, const PrefillBudgets& decode_budgets) {
