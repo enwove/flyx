@@ -827,8 +827,8 @@ int main() {
     check(ws_dn >= ws_o, "down-only MLP sizes lora_part over inter");
   }
   check(ws(td.children[1].children[0].children[0], 4096, true) > ws(leaf, 4096, true), "so does a drafter's block");
-  check(!t.dims.hc && tq.dims.hc && tq.children[2].dims.hc &&
-            ws(tq.children[1].children[0].children[0], 4096, true) > ws(leaf, 4096, true),
+  check(ws(tq.children[1].children[0].children[0], 4096, true) > ws(leaf, 4096, true) &&
+            ws(tq.children[2], 4096, false) > ws(t.children[2], 4096, false),
         "force_q8: 8-bit inputs' workspace in the layers and the head");
   const ModuleNode& head = t.children[2];
   check(ws(head, 4096, true) == ws(head, 1, true) && ws(head, 8, false) > ws(head, 1, false),
@@ -2035,9 +2035,6 @@ int main() {
               gx.weights.at(0).bytes == router_part + beside_part,
           "Gemma 4's experts: the MLP beside them, the router's scale, the experts' scales and the norms around both "
           "in the layer's dense bytes, the MLP an every-row FFN beside them");
-    check(gx.dims.moe_router_bytes == double(router_part) && gx.dims.moe_shared_bytes == double(beside_part),
-          "Gemma 4's experts: the MLP beside them priced once, in the shared stage, at its real bytes; the router "
-          "stage its own weights alone");
     check(gx.children.size() == size_t(kOssExperts), "Gemma 4's experts: an expert group an expert");
     {
       Model r = g;
@@ -2234,8 +2231,7 @@ int main() {
     check(cl[1].children[0].weights.at(0).bytes ==
                   sum({a64.norm.w, a64.q, a64.k, a64.v, a64.o, a64.index_q, a64.index_k, a64.index_w,
                        a64.index_q_in.w, a64.index_q_in.b, a64.index_k_out.w, a64.index_k_out.b}) &&
-              ad.qsa_group == 1 && ad.qsa_keep == 64 && ad.qsa_index_heads == kIndexHeads &&
-              ad.qsa_index_dim == kIndexDim,
+              ad.qsa_group == 1 && ad.qsa_keep == 64,
           "DSA attention: its indexer's projections, head weights and LayerNorms in its dense bytes; one-token groups, "
           "its budget of them kept");
     const flyx_moe_block& e = cd.blocks[size_t(c.moe)].moe;
@@ -2243,17 +2239,16 @@ int main() {
     const ModuleNode& mx = cl[1].children[1];
     const uint64_t router_part = sum({e.norm.w, e.router, e.router_bias, e.latent_down, e.latent_up, e.latent_norm.w});
     const uint64_t beside_part = sum({bm.norm.w, bm.up, bm.down});
-    check(mx.weights.at(0).bytes == router_part + beside_part && mx.dims.moe_router_bytes == double(router_part) &&
-              mx.dims.moe_shared_bytes == double(beside_part) && mx.dims.shared_inter == I,
-          "latent experts: the latent projections and the routed sum's norm with the router, the ungated MLP beside "
-          "them in the shared stage");
+    check(mx.weights.at(0).bytes == router_part + beside_part && mx.dims.shared_inter == I,
+          "latent experts: the latent projections and the routed sum's norm with the router, and the ungated MLP "
+          "beside them, in the layer's dense bytes");
     bool mxfp4 = mx.children.size() == size_t(kExperts);
     uint64_t banks = 0;
     for (const auto& x : mx.children) {
       mxfp4 = mxfp4 && x.weights.size() == 1 && x.weights[0].dtype == FLYX_DT_GGML_MXFP4;
       banks += x.weights.empty() ? 0 : x.weights[0].bytes;
     }
-    check(mxfp4 && banks == 2 * kLatentBank && mx.dims.moe_expert_one_bytes == double(2 * kLatentBank) / kExperts,
+    check(mxfp4 && banks == 2 * kLatentBank,
           "squared-ReLU experts (gate -1): their up and down banks alone, in the banks' format (MXFP4)");
 
     // Through the generator: one dense object a layer, its mixer's, extras' and FFN's bytes; the head's with its READ.
@@ -2543,8 +2538,7 @@ int main() {
     for (const int w : {a.index_q, a.index_k, a.index_q_norm.w, a.index_k_norm.w})
       indexer += models::common::packed_weight_bytes(qd, w);
     const LayerDims dims = tree(qsa, false, false).children[1].children[1].children[0].dims;
-    check(bytes_of(qsa) == plain_bytes + indexer && dims.qsa_group == kGroup && dims.qsa_keep == kBudget / kGroup &&
-              dims.qsa_index_heads == kIndexHeads && dims.qsa_index_dim == kIndexDim,
+    check(bytes_of(qsa) == plain_bytes + indexer && dims.qsa_group == kGroup && dims.qsa_keep == kBudget / kGroup,
           "QSA attention: its indexer's projections and norms in its dense bytes; its budget in whole groups");
 
     const models::common::DecoderTreeSpec spec = spec_of(qsa, /*force_q8=*/false, /*paged_copy=*/false);

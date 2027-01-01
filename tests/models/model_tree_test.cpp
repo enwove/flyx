@@ -613,11 +613,6 @@ void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
     if (p < 3) {
       ModuleNode g = tb.make_node(lp + ".gdn", ModuleKind::gdn, p);
       g.dims.hidden = 5120;
-      g.dims.gdn_nk = 16;
-      g.dims.gdn_nv = 48;
-      g.dims.gdn_dk = 128;
-      g.dims.gdn_dv = 128;
-      g.dims.gdn_conv = 4;
       WeightBlock wb;
       wb.name = lp + " gdn dense";
       wb.kind = ObjectKind::dense_weights;
@@ -901,7 +896,7 @@ void test_window_drafter_tail_taps() {
     root.children.push_back(make_mlp_layers(tb, kH, 2));
     ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
     dr.dims.hidden = kH, dr.dims.n_heads = 2, dr.dims.n_kv = 1, dr.dims.head_dim = 32, dr.dims.inter = 128;
-    dr.dims.top_k = kBlock, dr.dims.lora_rank = 2, dr.dims.sliding_window = sliding_window;
+    dr.dims.top_k = kBlock, dr.dims.sliding_window = sliding_window;
     WeightBlock w;
     w.name = "drafter part 0";
     w.kind = ObjectKind::drafter_weights;
@@ -1522,9 +1517,9 @@ void test_inkling2_drafter_tree_delegation() {
   const ModuleNode df_tree = inkling2::build_inkling_model_tree(base_spec, df_view);
   const ModuleNode* df_dr = find_kind_node(df_tree, ModuleKind::drafter);
   check(df_dr != nullptr && df_dr->dims.sliding_window == 16 && df_dr->dims.shared_inter == 100 &&
-            df_dr->dims.lora_rank == 4 && df_dr->weights.size() == 3 && df_dr->states.size() == 1 &&
+            df_dr->weights.size() == 3 && df_dr->states.size() == 1 &&
             std::get<KvCache>(df_dr->states[0].data).layers == 2,
-        "Inkling-2 sliding-window DFlash2 drafter node sets sliding_window, shared_inter, and stage_taps");
+        "Inkling-2 sliding-window DFlash2 drafter node sets sliding_window and shared_inter");
   check(df_tree.workspace->q8_parts && df_tree.workspace->k_max == 256 && df_tree.workspace->cx == 64 &&
             df_tree.workspace->ckv == 128,
         "Inkling-2 DFlash2 widens q8_parts, k_max (n_taps*H), cx, and stacked ckv via widen_workspace");

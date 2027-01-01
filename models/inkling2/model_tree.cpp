@@ -164,9 +164,9 @@ PhysicalLayerSpec layer_spec_from_nodes(const ModuleNode& attn, const ModuleNode
   s.n_kv = attn.dims.n_kv;
   s.head_dim = attn.dims.head_dim;
   s.window = attn.dims.sliding_window;
-  s.d_rel = attn.dims.gdn_dk;   // stored on LayerDims when building Inkling Attention
-  s.conv = attn.dims.gdn_conv;  // ShortConv tap count
-  s.res_push = attn.dims.residual_bank_depth != 0;
+  s.d_rel = attn.dims.rel_dim;
+  s.conv = attn.dims.conv_taps;
+  s.res_push = attn.dims.pushes_residual;
   s.n_experts = moe.dims.n_experts;
   s.top_k = moe.dims.top_k;
   s.inter = moe.dims.expert_inter;
@@ -214,10 +214,9 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_mode
     attn.dims.head_dim = ls.head_dim;
     attn.dims.sliding_window = ls.window;
     attn.dims.loop_rank = in_loop ? spec.gate_rank : 0;
-    attn.dims.gdn_dk = ls.d_rel;
-    attn.dims.gdn_conv = ls.conv;
-    attn.dims.residual_bank_depth = ls.res_push ? 1 : 0;
-    attn.dims.attn_qkv_bytes = double(ls.attn_dense_bytes);
+    attn.dims.rel_dim = ls.d_rel;
+    attn.dims.conv_taps = ls.conv;
+    attn.dims.pushes_residual = ls.res_push;
 
     const flyx_dtype dense_dtype = ls.has_q8_dense ? FLYX_DT_GGML_Q8_0 : FLYX_DT_BF16;
     common::ModelTreeBuilder::add_dense_weights(attn, lp + " attn dense", ls.attn_dense_bytes, dense_dtype, 0);
@@ -250,8 +249,6 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_mode
     moe.dims.top_k = ls.top_k;
     moe.dims.expert_inter = ls.inter;
     moe.dims.loop_rank = in_loop ? spec.gate_rank : 0;
-    moe.dims.moe_router_bytes = double(ls.moe_dense_bytes);
-    if (ls.n_experts > 0) moe.dims.moe_expert_one_bytes = double(ls.expert_bytes) / double(ls.n_experts);
 
     common::ModelTreeBuilder::add_dense_weights(moe, lp + " moe dense", ls.moe_dense_bytes, dense_dtype, 1);
 

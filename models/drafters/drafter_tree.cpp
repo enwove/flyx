@@ -436,8 +436,8 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
 
 // The node's dims as the manifest generator reads a drafter's (models/common/tree_steps.cpp): the widest
 // layer's shape, n_experts its layers, top_k the rows of its block, shared_inter the vocabulary it scores, loop_rank
-// DSpark's Markov rank, lora_rank the target rows it taps and sliding_window, where every drafter block is a DFlash2
-// with a window, that window (its row-independent context keeps only a prefill pass's last ring of rows), else 0.
+// DSpark's Markov rank and sliding_window, where every drafter block is a DFlash2 with a window, that window (its
+// row-independent context keeps only a prefill pass's last ring of rows), else 0.
 bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws, int vocab_out,
                         flyx_dtype embed_dtype, common::ModelTreeBuilder& tb, ModuleNode* node) {
   const int expert_layer = tb.layers();  // the drafter's routed experts' physical layer: one past the target's
@@ -535,7 +535,6 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
     }
   }
   if (!any) return false;
-  dr.dims.lora_rank = stage_taps;
   dr.dims.sliding_window = window_ctx_only ? window_ctx : 0;
   const flyx_dtype dtype = ws.q8_parts ? FLYX_DT_GGML_Q8_0 : embed_dtype;
   common::ModelTreeBuilder::add_drafter_weight_blocks(

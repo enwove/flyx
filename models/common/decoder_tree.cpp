@@ -338,7 +338,6 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   ModelTreeBuilder tb;
   ModuleNode root = tb.make_node(spec.name, ModuleKind::model);
   root.dims.hidden = d.hidden;
-  root.dims.hc = ws.q8_parts;
   root.children.push_back(tb.make_embed(d.hidden, vocab_pad, align256(spec.pass.embed_bytes), embed_dt, embed_ws));
 
   ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
@@ -365,11 +364,6 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       const auto& g = mb.gdn;
       ModuleNode gn = tb.make_node(lp + ".gdn", ModuleKind::gdn, p);
       gn.dims.hidden = g.hidden;
-      gn.dims.gdn_nk = g.nk;
-      gn.dims.gdn_nv = g.nv;
-      gn.dims.gdn_dk = g.dk;
-      gn.dims.gdn_dv = g.dv;
-      gn.dims.gdn_conv = g.conv;
       const bool split = g.qkv < 0;  // q, k and v apart (read only then)
       ModelTreeBuilder::add_dense_weights(gn, lp + " gdn dense",
                         node_bytes(d, {g.norm.w, g.qkv, g.z, g.b, g.a, g.out, g.conv_w, g.A_log, g.dt_bias,
@@ -390,8 +384,6 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       an.dims.head_dim = a.head_dim;
       an.dims.sliding_window = a.window;
       if (a.has_indexer) {  // the layer's token_budget in whole groups: QSA's of group_size tokens, DSA's of one
-        an.dims.qsa_index_heads = a.index_heads;
-        an.dims.qsa_index_dim = a.index_dim;
         an.dims.qsa_group = dsa ? 1 : a.group_size;
         an.dims.qsa_keep = KvIndexerSpec::grouped_indexer_of_budget(an.dims.qsa_group, a.token_budget).keep_blocks;
       }
@@ -462,24 +454,20 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       mn.dims.expert_inter = e.inter;
       // The dense MLP beside the experts runs on every row, as a shared expert does: both are the shared stage.
       mn.dims.shared_inter = (e.has_shared ? e.shared_inter : 0) + (beside ? beside->inter : 0);
-      // The layer's own weights (norm, router, the experts' biases; a shared expert and the MLP beside, read by the
-      // shared stage and priced there alone), then the experts', which the backend packs expert by expert and reports
-      // exactly (ABI 109) where its layout is larger.
+      // The layer's own weights: norms, router, the experts' biases and scales, latent experts' projections, the shared
+      // expert and the MLP beside; then the experts', which the backend packs expert by expert and reports exactly
+      // (ABI 109) where its layout is larger.
       uint64_t own = node_bytes(d, {e.norm.w, e.router, e.router_bias, e.router_logit_b, e.gate_b, e.up_b, e.down_b},
                                 ffn);
-      uint64_t shared = 0;
-      if (e.has_shared) shared += node_bytes(d, {e.shared_gate, e.shared_up, e.shared_down, e.shared_router}, -1);
+      if (e.has_shared) own += node_bytes(d, {e.shared_gate, e.shared_up, e.shared_down, e.shared_router}, -1);
       own += node_bytes(d,
                         {e.has_router_norm ? e.router_norm.w : -1, e.has_router_norm ? e.router_in : -1,
                          e.has_expert_scale ? e.expert_scale : -1, e.has_post_norm ? e.post_norm.w : -1,
                          e.has_out_norm ? e.out_norm.w : -1, e.has_out_norm ? e.out_scale : -1},
                         -1);
-      // Latent experts: the projections to and from the latent width and the routed sum's norm.
       if (e.latent > 0) own += node_bytes(d, {e.latent_down, e.latent_up, e.latent_norm.w}, -1);
-      if (beside) shared += mlp_bytes(d, *beside, e.mlp);
-      mn.dims.moe_router_bytes = double(own);
-      mn.dims.moe_shared_bytes = mn.dims.shared_inter > 0 ? double(shared) : 0;
-      ModelTreeBuilder::add_dense_weights(mn, lp + " moe dense", own + shared);
+      if (beside) own += mlp_bytes(d, *beside, e.mlp);
+      ModelTreeBuilder::add_dense_weights(mn, lp + " moe dense", own);
       tb.add_packed_experts(mn, p, lp, d, e);
       mn.scratch_fn = layer_ws;
       layer.children.push_back(std::move(mn));

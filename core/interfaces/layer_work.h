@@ -25,49 +25,28 @@ struct ModelPassLayers {
 // Which order a candidate's prefill passes run in.
 enum class PrefillOrder { pass_by_pass = 0, layer_by_layer = 1 };
 
-// One layer's geometry carried by ModelTree leaves and consumed by hardware work estimators.
+// What a manifest's generator and its hooks read of a tree's node: each kind of node sets its own.
 struct LayerDims {
   int hidden = 0;
-  int inter = 0;  // dense FFN intermediate (0 where the layer is MoE)
+  int inter = 0;  // a head's: the vocabulary it scores; a drafter's: its blocks' widest MLP
   int n_heads = 0;
   int n_kv = 0;
   int head_dim = 0;
-  int sliding_window = 0;          // 0: full causal context
-  int attn_gate = FLYX_GATE_NONE;  // q row layout (gate doubles q's rows)
-  // Sparse QSA attention (all zero: dense).
-  int qsa_sink = 0;         // kept prefix positions (0: dense attention)
-  int qsa_keep = 0;         // kept groups per row
-  int qsa_group = 0;        // positions per QSA group
-  int qsa_index_heads = 0;  // indexer heads (0: no indexer on this layer)
-  int qsa_index_dim = 0;    // indexer key width
-  // Recurrent mixer (false: attention).
-  bool recurrent = false;
-  int gdn_nk = 0;
-  int gdn_nv = 0;
-  int gdn_dk = 0;
-  int gdn_dv = 0;
-  int gdn_conv = 0;
-  // MoE FFN (n_experts == 0: dense).
+  int sliding_window = 0;  // 0: full causal context
+  // Attention that reads the positions its indexer selects (both zero: every position).
+  int qsa_keep = 0;   // groups kept a row
+  int qsa_group = 0;  // positions a group
+  // Routed experts (n_experts == 0: none).
   int n_experts = 0;
-  int top_k = 0;
+  int top_k = 0;  // a drafter's: the tokens of its block
   int expert_inter = 0;  // one expert's intermediate width
-  int shared_inter = 0;  // shared expert's intermediate width (0: none)
-  // Hyper-connections and PLE where the layer has them.
-  bool hc = false;
-  int hc_streams = 0;
-  int hc_rank = 0;
-  int hc_wide = 0;
-  int ple_embed = 0;
-  // Real byte sizes (>= 0) or -1 to derive from dimensions.
-  double attn_qkv_bytes = -1;
-  double moe_router_bytes = -1;
-  double moe_expert_one_bytes = -1;  // one routed expert's gate+up+down
-  double moe_shared_bytes = -1;
-  double ple_bytes = -1;  // table + key + value + conv weights
-  int residual_bank_depth = 0;
-  int loop_bank_depth = 0;
+  int shared_inter = 0;  // the width of what runs on every row beside them (0: nothing); a drafter's: its vocabulary
+  // Inkling-2's: its relative positions' width, its causal convolutions' taps, whether an attention adds a residual to
+  // the bank, and the rank of the gates a loop's passes go through (a drafter's: DSpark's Markov rank).
+  int rel_dim = 0;
+  int conv_taps = 0;
+  bool pushes_residual = false;
   int loop_rank = 0;
-  int lora_rank = 0;
   bool operator==(const LayerDims&) const = default;
 };
 

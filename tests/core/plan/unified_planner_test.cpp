@@ -132,13 +132,6 @@ ModuleNode build_moe_tree(const MoeShape& sh, uint32_t seed) {
       kv.n_kv = 2;
       kv.head_dim = 256;
       models::common::ModelTreeBuilder::add_kv_states(mixer, kv, /*attach_rebuildable_draft_2bit=*/false);
-    } else {
-      mixer.dims.recurrent = true;
-      mixer.dims.gdn_nk = 16;
-      mixer.dims.gdn_nv = 32;
-      mixer.dims.gdn_dk = 128;
-      mixer.dims.gdn_dv = 128;
-      mixer.dims.gdn_conv = 4;
     }
     WeightBlock mw;
     mw.name = lp + " mixer dense";

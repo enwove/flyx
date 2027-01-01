@@ -1284,11 +1284,9 @@ add_test(NAME online_calibration COMMAND online_calibration_test)
 flyx_add_unit_test(hosted_fetch_test core/plan/hosted_fetch_test.cpp)
 add_test(NAME hosted_fetch COMMAND hosted_fetch_test)
 
-# A session's K/V geometry from ABI 113's seq_kv_geometry, fixed objects, and adapter carve sizing (pure CPU).
+# A session's K/V geometry from ABI 113's seq_kv_geometry, and adapter carve sizing (pure CPU).
 flyx_add_unit_test(seq_geometry_test core/exec/seq_geometry_test.cpp)
 add_test(NAME seq_geometry COMMAND seq_geometry_test)
-flyx_add_unit_test(fixed_objects_test core/interfaces/fixed_objects_test.cpp)
-add_test(NAME fixed_objects COMMAND fixed_objects_test)
 flyx_add_unit_test(adapter_sizing_test core/interfaces/adapter_sizing_test.cpp)
 add_test(NAME adapter_sizing COMMAND adapter_sizing_test)
 flyx_add_unit_test(byte_scan_test core/interfaces/byte_scan_test.cpp)

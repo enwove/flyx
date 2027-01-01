@@ -69,7 +69,6 @@ ModuleNode ModelTreeBuilder::make_head(int hidden, int vocab_unpadded, uint64_t 
   ModuleNode head = make_node("head", ModuleKind::head);
   head.dims.hidden = hidden;
   head.dims.inter = vocab_unpadded;
-  head.dims.hc = has_q8_gemm;
   WeightBlock hw;
   hw.name = "head";
   hw.kind = ObjectKind::head_weights;
@@ -131,7 +130,6 @@ void ModelTreeBuilder::add_packed_experts(ModuleNode& moe, int physical_layer, c
 void ModelTreeBuilder::add_packed_experts(ModuleNode& moe, int physical_layer, const std::string& layer_prefix,
                                           const flyx_model_desc& d, const flyx_moe_block& e) {
   const uint64_t bytes = interfaces::op_sizing::expert_bank_bytes(d, e);
-  if (e.n_experts > 0) moe.dims.moe_expert_one_bytes = double(bytes) / double(e.n_experts);
   const int gate = e.gate_up >= 0 ? e.gate_up : e.gate;
   const flyx_tensor_view* const t = gate >= 0 && gate < d.n_weights ? d.weights[gate].t : nullptr;
   add_packed_experts(moe, physical_layer, layer_prefix, e.n_experts, e.top_k, bytes,
