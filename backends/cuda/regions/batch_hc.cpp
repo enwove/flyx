@@ -77,7 +77,7 @@ void ple_hash_seqs(const Pass& ps, const PleBlock& b, const Launch* L) {
     const Pass& q = bp.seq[i];
     const size_t first = size_t(bp.first[i]);
     ple_hash(b.dims, ple_window(q.s, b), buf.tokens + first, buf.ple_ids + first * size_t(heads), q.rows, q.s->P,
-             nullptr, on.st, &on);
+             nullptr, on);
   }
 }
 
@@ -90,8 +90,7 @@ void ple_convolve_seqs(const Pass& ps, const PleBlock& b) {
     const size_t first = size_t(bp.first[i]);
     const int next = q.p->width == 0 ? kSlotNext : -1;  // plain decoding writes the next window in the pass
     ple_convolve(b.dims, ple_window(q.s, b), b.conv, buf.proj + first * W, buf.ple_input + first * (W + 1),
-                 buf.hc_wide + first * W, buf.tokens + first, q.rows, q.s->P, nullptr, true, next, -1, 0, ps.v.L.st,
-                 &ps.v.L);
+                 buf.hc_wide + first * W, buf.tokens + first, q.rows, q.s->P, nullptr, true, next, -1, 0, ps.v.L);
   }
 }
 

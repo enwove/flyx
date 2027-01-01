@@ -381,7 +381,7 @@ std::vector<Op> ops() {
       const RoundWeight rw{nullptr, w[(*at)++ % w.size()]};
       const Launch L = b.launch();
       if (moe_route_pass(x, H, rw, R, E, H, K, bias, true, true, 1e-20f, 8.f, idx, ew, logits, L, nullptr)) return;
-      linear_f32(x, H, rw, E, H, logits, E, R, false, b.st);
+      linear_f32(x, H, rw, E, H, logits, E, R, false, Launch{b.st});
       moe_route(logits, bias, R, E, K, true, true, 1e-20f, 8.f, idx, ew, L, nullptr);
     };
   });

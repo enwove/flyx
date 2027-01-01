@@ -92,7 +92,7 @@ struct Bench {
   void route(const Visit& v, int rows) {
     // (the router as a round launches it: its kExperts = 128 outputs are linear_f32's, gemm_router's are more)
     const Launch l = BL(st);
-    linear_f32(cur, kH, v.router, kExperts, kH, logits, kExperts, rows, false, st, &l);
+    linear_f32(cur, kH, v.router, kExperts, kH, logits, kExperts, rows, false, l);
   }
 };
 

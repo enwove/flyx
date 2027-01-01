@@ -1248,7 +1248,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     const size_t M = size_t(rows) * top_k;
     return ExpertRun{down(raw, M * I), down(av, M * I), down(y, size_t(rows) * H)};
   };
-  // moe_layer on resident experts (MoeRun::resident_experts): the raw up rows, relu2 after them, the down GEMM and its
+  // moe_layer on experts of one matrix: the raw up rows, relu2 after them, the down GEMM and its
   // sum
   auto unified = [&](const ExpertMat& u_m, const ExpertMat& d_m, int rows, int r0) {
     poison_all();
@@ -2246,7 +2246,7 @@ struct LatentCase {
   bool bodies;             // the MoE and its MLP bodies (an HC layer's: x = mlp(x) + routed), else x += mlp + routed
 };
 
-// Where a run's routed experts are read: one matrix in device memory (MoeRun::resident_experts: an MTP layer's MoE);
+// Where a run's routed experts are read: one matrix in device memory (an MTP layer's MoE);
 // paged groups through their ExpertGroupTable, half of them in device memory and half read in place from mapped host
 // memory (a target layer's); a gathered round: the cold experts' copies beside the table.
 enum class Experts { resident, paged, gathered };

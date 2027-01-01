@@ -1,10 +1,15 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <type_traits>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/int8_tile.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/hc_base.cuh"
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/launchers/hyper_connection.cuh"
 #include "backends/cuda/kernels/launchers/moe.cuh"
@@ -16,7 +21,13 @@
 namespace flyx::cuda {
 namespace {
 
-constexpr int kMaxGridY = 65535;
+// The stage of a norm's rows `n` values a stream, in rows of `width`, which the kernels of fours write.
+NormStage need_norm_stage(const char* what, const Out& o, int width, int n) {
+  const NormStage stage = norm_stage_of(o);
+  if (!norm_out_aligned_vec4(o, stage, width, n))
+    throw std::invalid_argument(std::string("flyx-cuda: ") + what + ": output rows off the alignment of fours");
+  return stage;
+}
 
 template <bool FAST_MIX>
 __global__ void k_hc_rows(int phase, float* x, float* wide, const float* norm, const float* inject, const float* gain,
@@ -99,116 +110,38 @@ __global__ void __launch_bounds__(512, 2)
   for (int i = threadIdx.x + kNormCache * 512; i < hidden; i += 512) yr[i] = __fmul_rn(xr[i] * inv, offset + wr[i]);
 }
 
-// v = wide + s x, element by element (k_hc_row's `t += inj_scale * x`, k_hc_rows16's `wide + s * x`).
-__device__ __forceinline__ float4 hc_scatter4(float4 v, float s, float4 x) {
-  v.x += s * x.x;
-  v.y += s * x.y;
-  v.z += s * x.z;
-  v.w += s * x.w;
-  return v;
+// offset + w, a norm's gain.
+__device__ __forceinline__ float4 hc_gain4(float offset, float4 w) {
+  return make_float4(__fadd_rn(offset, w.x), __fadd_rn(offset, w.y), __fadd_rn(offset, w.z), __fadd_rn(offset, w.w));
+}
+// A thread's four virtual lanes of block512_sum_from128: value e of its fours into ss[e].
+__device__ __forceinline__ void hc_add_squares(float (&ss)[4], float4 v) {
+  ss[0] = __fmaf_rn(v.x, v.x, ss[0]);
+  ss[1] = __fmaf_rn(v.y, v.y, ss[1]);
+  ss[2] = __fmaf_rn(v.z, v.z, ss[2]);
+  ss[3] = __fmaf_rn(v.w, v.w, ss[3]);
+}
+// (v inv) gain, where STAGE puts values at .. at + 3 of row r's `width`; `in` false (past the stream's end): nothing
+// stored, the 8-bit groups' shuffles alone.
+template <NormStage STAGE>
+__device__ __forceinline__ void hc_put_normed(const Out& o, int r, int width, int at, float4 v, float inv, float4 gain,
+                                              bool in) {
+  float4 y = make_float4(0.f, 0.f, 0.f, 0.f);
+  if (in)
+    y = make_float4(rms_value_gain(v.x, inv, gain.x), rms_value_gain(v.y, inv, gain.y),
+                    rms_value_gain(v.z, inv, gain.z), rms_value_gain(v.w, inv, gain.w));
+  store_norm_vec4<STAGE>(o, r, width, width, at, y.x, y.y, y.z, y.w, in);
 }
 
-template <int Cache>
-__global__ void __launch_bounds__(512, 2)
+// A block of 128 threads a stream of a row, thread tid the elements 4 tid + 512 u + {0, 1, 2, 3}: the virtual lanes
+// 4 tid + {0, 1, 2, 3} of block512_sum_from128's tree, so a stream's sum of squares is k_hc_rmsnorm's.  Cache: the
+// units u a thread holds, 4 (hidden <= 2048), 5 (<= 2560) or 8 (values past 4096 read again).  Only the norm's weights,
+// which no kernel writes, are read before pdl_wait and carry __restrict__.
+template <NormStage STAGE, int Cache>
+__global__ void __launch_bounds__(128, 2)
     k_hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy,
                          const float* __restrict__ w, float offset, float eps, Out o, int streams, int hidden,
                          float* inv_rms_out) {
-  const int c = blockIdx.x, r = blockIdx.y;
-  const int W = streams * hidden;
-  const size_t base = size_t(r) * W + size_t(c) * hidden;
-  const float* wr = w + size_t(c) * hidden;
-
-  // Preload static norm weights while the previous kernel finishes (PDL overlap).
-  float wv[Cache];
-#pragma unroll
-  for (int u = 0; u < Cache; ++u) {
-    const int i = threadIdx.x + u * 512;
-    if (i < hidden) wv[u] = wr[i];
-  }
-  pdl_wait();
-  pdl_trigger();
-
-  // The row's reads all in flight at once, then its stores: the compiler cannot tell wide, wide_copy and x_scat apart,
-  // and would otherwise hold each element's reads behind the stores of the element before.
-  const float* xr = x_scat ? (x_scat + size_t(r) * hidden) : nullptr;
-  const float inj = xr ? inject[size_t(r) * streams + c] : 0.f;
-  float xv[Cache], sv[Cache];
-#pragma unroll
-  for (int u = 0; u < Cache; ++u) {
-    const int i = threadIdx.x + u * 512;
-    xv[u] = i < hidden ? wide[base + i] : 0.f;
-    sv[u] = xr && i < hidden ? xr[i] : 0.f;
-  }
-  const float inj_scale = xr ? (2.f / (1.f + expf(-inj / streams))) : 0.f;
-  if (xr) {
-#pragma unroll
-    for (int u = 0; u < Cache; ++u) {
-      const int i = threadIdx.x + u * 512;
-      if (i < hidden) {
-        float v = xv[u];
-        v += inj_scale * sv[u];
-        wide[base + i] = v;
-        if (wide_copy) wide_copy[base + i] = v;
-        xv[u] = v;
-      }
-    }
-  }
-  float ss = 0.f;
-#pragma unroll
-  for (int u = 0; u < Cache; ++u)
-    if (threadIdx.x + u * 512 < hidden) ss = __fmaf_rn(xv[u], xv[u], ss);
-  if constexpr (Cache >= kNormCache) {
-    for (int i = threadIdx.x + Cache * 512; i < hidden; i += 512) {
-      float v = wide[base + i];
-      if (xr) {
-        v += inj_scale * xr[i];
-        wide[base + i] = v;
-        if (wide_copy) wide_copy[base + i] = v;
-      }
-      ss = __fmaf_rn(v, v, ss);
-    }
-  }
-  const float inv = rsqrtf(block512_sum(ss) / hidden + eps);
-  if (inv_rms_out && threadIdx.x == 0) inv_rms_out[size_t(r) * streams + c] = inv;
-  if (o.q8) {
-    // put_q8's groups side by side (put_q8_groups): element threadIdx.x + 512 u is in group grp0 + 16 u.
-    float yv[Cache];
-    bool in[Cache];
-#pragma unroll
-    for (int u = 0; u < Cache; ++u) {
-      const int i = threadIdx.x + u * 512;
-      in[u] = i < hidden;
-      yv[u] = in[u] ? __fmul_rn(xv[u] * inv, offset + wv[u]) : 0.f;
-    }
-    put_q8_groups<false, Cache, true>(o, r, (c * hidden + int(threadIdx.x)) >> 5, 16, yv, in);
-    if constexpr (Cache >= kNormCache) {
-      for (int i = threadIdx.x + Cache * 512; i < hidden; i += 512)
-        put_q8<false, true>(o, r, (c * hidden + i) >> 5, __fmul_rn(wide[base + i] * inv, offset + wr[i]));
-    }
-    return;
-  }
-#pragma unroll
-  for (int u = 0; u < Cache; ++u) {
-    const int i = threadIdx.x + u * 512;
-    if (i < hidden) put<true>(o, base + i, base + i, __fmul_rn(xv[u] * inv, offset + wv[u]));
-  }
-  if constexpr (Cache >= kNormCache) {
-    for (int i = threadIdx.x + Cache * 512; i < hidden; i += 512)
-      put<true>(o, base + i, base + i, __fmul_rn(wide[base + i] * inv, offset + wr[i]));
-  }
-}
-
-// 128-thread float4 form of k_hc_scatter_rmsnorm: thread tid owns elements 4*tid + 512*u + {0,1,2,3} (exact
-// virtual lanes 4*tid + {0,1,2,3} of the 512-thread scalar kernel), reducing via block512_sum_from128 and staging
-// via store_norm_vec4<STAGE> (4x fewer memory transactions, 4-warp barrier, 0-ULP bit-identical).
-// Cache = 4 (hidden <= 2048), 5 (hidden <= 2560), or 8 (hidden > 2560, streaming tail past 4096).
-// PDL Rule 5: only static norm weights w carry __restrict__; producer-written buffers (x_scat, inject, wide) are
-// plain pointers read strictly after pdl_wait().
-template <NormStage STAGE, int Cache>
-__global__ void __launch_bounds__(128, 2)
-    k_hc_scatter_rmsnorm_vec4(const float* x_scat, const float* inject, float* wide, float* wide_copy,
-                              const float* __restrict__ w, float offset, float eps, Out o, int streams, int hidden,
-                              float* inv_rms_out) {
   const int tid = int(threadIdx.x);
   const int c = int(blockIdx.x), r = int(blockIdx.y);
   const int W = streams * hidden;
@@ -222,9 +155,7 @@ __global__ void __launch_bounds__(128, 2)
   for (int u = 0; u < Cache; ++u) {
     const int i = base_off + u * 512;
     if (i < hidden) {
-      const float4 wf = *reinterpret_cast<const float4*>(wr + i);
-      wg[u] = make_float4(__fadd_rn(offset, wf.x), __fadd_rn(offset, wf.y), __fadd_rn(offset, wf.z),
-                          __fadd_rn(offset, wf.w));
+      wg[u] = hc_gain4(offset, *reinterpret_cast<const float4*>(wr + i));
     }
   }
   pdl_wait();
@@ -256,16 +187,10 @@ __global__ void __launch_bounds__(128, 2)
       }
     }
   }
-  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+  float ss[4] = {};
 #pragma unroll
   for (int u = 0; u < Cache; ++u) {
-    if (base_off + u * 512 < hidden) {
-      const float4 v = xv[u];
-      s0 = __fmaf_rn(v.x, v.x, s0);
-      s1 = __fmaf_rn(v.y, v.y, s1);
-      s2 = __fmaf_rn(v.z, v.z, s2);
-      s3 = __fmaf_rn(v.w, v.w, s3);
-    }
+    if (base_off + u * 512 < hidden) hc_add_squares(ss, xv[u]);
   }
   if constexpr (Cache >= 8) {
     for (int i = base_off + Cache * 512; i < hidden; i += 512) {
@@ -275,45 +200,26 @@ __global__ void __launch_bounds__(128, 2)
         *reinterpret_cast<float4*>(wide + base + i) = v;
         if (wide_copy) *reinterpret_cast<float4*>(wide_copy + base + i) = v;
       }
-      s0 = __fmaf_rn(v.x, v.x, s0);
-      s1 = __fmaf_rn(v.y, v.y, s1);
-      s2 = __fmaf_rn(v.z, v.z, s2);
-      s3 = __fmaf_rn(v.w, v.w, s3);
+      hc_add_squares(ss, v);
     }
   }
   __shared__ float sh[16];
-  const float inv = rsqrtf(block512_sum_from128(s0, s1, s2, s3, sh) / hidden + eps);
+  const float inv = rsqrtf(block512_sum_from128(ss[0], ss[1], ss[2], ss[3], sh) / hidden + eps);
   if (inv_rms_out && tid == 0) inv_rms_out[size_t(r) * streams + c] = inv;
-  const int col_base = c * hidden;
 #pragma unroll
   for (int u = 0; u < Cache; ++u) {
     if (u * 512 < hidden) {
       const int i = base_off + u * 512;
-      const bool active = i < hidden;
-      float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-      if (active) {
-        a0 = rms_value_gain(xv[u].x, inv, wg[u].x);
-        a1 = rms_value_gain(xv[u].y, inv, wg[u].y);
-        a2 = rms_value_gain(xv[u].z, inv, wg[u].z);
-        a3 = rms_value_gain(xv[u].w, inv, wg[u].w);
-      }
-      store_norm_vec4<STAGE>(o, r, W, W, col_base + i, a0, a1, a2, a3, active);
+      hc_put_normed<STAGE>(o, r, W, c * hidden + i, xv[u], inv, wg[u], i < hidden);
     }
   }
   if constexpr (Cache >= 8) {
     for (int stride = Cache * 512; stride < hidden; stride += 512) {
       const int i = stride + base_off;
-      const bool active = i < hidden;
-      float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-      if (active) {
-        const float4 v = *reinterpret_cast<const float4*>(wide + base + i);
-        const float4 wf = *reinterpret_cast<const float4*>(wr + i);
-        a0 = rms_value<true>(v.x, inv, offset, wf.x);
-        a1 = rms_value<true>(v.y, inv, offset, wf.y);
-        a2 = rms_value<true>(v.z, inv, offset, wf.z);
-        a3 = rms_value<true>(v.w, inv, offset, wf.w);
-      }
-      store_norm_vec4<STAGE>(o, r, W, W, col_base + i, a0, a1, a2, a3, active);
+      const bool in = i < hidden;
+      const float4 v = in ? *reinterpret_cast<const float4*>(wide + base + i) : zero;
+      const float4 g = in ? hc_gain4(offset, *reinterpret_cast<const float4*>(wr + i)) : zero;
+      hc_put_normed<STAGE>(o, r, W, c * hidden + i, v, inv, g, in);
     }
   }
 }
@@ -379,160 +285,21 @@ __global__ void __launch_bounds__(512)
   }
 }
 
-// Fused MoE routed weighted sum + scalar-gated shared expert add + HC scatter + per-stream RMSNorm (optional Q8
-// staging) for hidden <= 2048 (H4 <= 512): each (stream, row) CTA computes x[r] in shared s_x[2048] (never writing
-// rv.b.x), scatters into wide[r, c], and normalizes/stages in exact k_moe_weighted_sum_shared_vec4<false> +
-// k_hc_scatter_rmsnorm<4> FMA order (0-ULP bit-identical, strictly R-independent).
-// AHEAD (hc_moe_scatter_rmsnorm's inputs_ahead: nothing this launch follows still writes them once it can start):
-// the row's reads the experts do not write (the routing's weights, the gate's input, the inject and this stream's
-// slice of wide) and the shared expert's gate before pdl_wait, beside the routed experts' down projection.  The same
-// operations in the same order either way.
-template <bool AHEAD>
-__global__ void __launch_bounds__(512, 2)
+// The routed experts' weighted sum, the shared expert behind its gate, the scatter of their sum into a stream and that
+// stream's norm, for hidden <= 2048: k_hc_moe_scatter's operations and k_hc_scatter_rmsnorm's in their order, so
+// their bits, the sum x kept in registers and never written.  A block of 128 threads a stream of a row; thread tid
+// (warp tid >> 5, lane tid & 31) holds the fours i4 = tid + 128 u (u < 4): the gate's virtual lanes of warp
+// 4 u + (tid >> 5) of block512_sum's tree, and the elements k_hc_scatter_rmsnorm's thread tid holds.
+// AHEAD (hc_moe_scatter_rmsnorm's inputs_ahead: nothing this launch follows still writes them once it can start): the
+// row's reads the experts do not write (the routing's weights, the gate's input, the inject and this stream's slice of
+// wide) and the shared expert's gate before pdl_wait, beside the routed experts' down projection.  The same operations
+// in the same order either way.  Only the router's and the norm's weights, which no kernel writes, carry __restrict__.
+template <bool AHEAD, NormStage STAGE>
+__global__ void __launch_bounds__(128, 2)
     k_hc_moe_scatter_rmsnorm(const float* down_buf, const float* ew, int top_k, const float* moe_input,
                              const float* __restrict__ shared_router, const float* shared_expert, const float* inject,
                              float* wide, float* wide_copy, const float* __restrict__ w, float offset, float eps, Out o,
                              int streams, int hidden, float* inv_rms_out) {
-  const int tid = threadIdx.x;
-  const int c = blockIdx.x, r = blockIdx.y;
-  const int H4 = hidden >> 2;
-  const int W = streams * hidden;
-  const size_t base = size_t(r) * W + size_t(c) * hidden;
-  const float* wr = w + size_t(c) * hidden;
-  const float4* r4 = reinterpret_cast<const float4*>(shared_router);
-
-  // Preload static norm and shared-router weights while the preceding MoE/shared kernels complete (PDL overlap).
-  float wv[4];
-#pragma unroll
-  for (int u = 0; u < 4; ++u) {
-    const int i = tid + u * 512;
-    if (i < hidden) wv[u] = wr[i];
-  }
-  const float4 r0 = tid < H4 ? r4[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
-  if constexpr (!AHEAD) {
-    pdl_wait();
-    pdl_trigger();
-  }
-
-  __shared__ float s_w[kMoeRouteMaxTopK];
-  __shared__ float s_x[2048];
-  if (tid < top_k) s_w[tid] = ew[size_t(r) * top_k + tid];
-
-  // Every read of the row in flight before the first barrier (a read after it would wait for it): the gate's input,
-  // the first kAhead experts' rows, the shared expert's, the inject and this stream's slice of wide (AHEAD: the
-  // experts' and the shared expert's rows after the gate, once pdl_wait returns).
-  constexpr int kAhead = 8;
-  const float4 zero = make_float4(0.f, 0.f, 0.f, 0.f);
-  const size_t row4 = size_t(r) * H4;
-  const size_t db_at = size_t(r) * top_k * H4 + tid;
-  const float4* down4 = reinterpret_cast<const float4*>(down_buf);
-  float4 iv = zero, ev = zero, dv[kAhead];
-#pragma unroll
-  for (int k = 0; k < kAhead; ++k) dv[k] = zero;
-  const auto experts_rows = [&] {
-    if (tid < H4) {
-      ev = reinterpret_cast<const float4*>(shared_expert)[row4 + tid];
-#pragma unroll
-      for (int k = 0; k < kAhead; ++k)
-        if (k < top_k) dv[k] = down4[db_at + size_t(k) * H4];
-    }
-  };
-  if (tid < H4) iv = reinterpret_cast<const float4*>(moe_input)[row4 + tid];
-  if constexpr (!AHEAD) experts_rows();
-  const float inj = inject[size_t(r) * streams + c];
-  float xv[4];
-#pragma unroll
-  for (int u = 0; u < 4; ++u) {
-    const int i = tid + u * 512;
-    xv[u] = i < hidden ? wide[base + i] : 0.f;
-  }
-
-  float dot = 0.f;
-  if (tid < H4) {
-    dot = __fmaf_rn(iv.x, r0.x, dot);
-    dot = __fmaf_rn(iv.y, r0.y, dot);
-    dot = __fmaf_rn(iv.z, r0.z, dot);
-    dot = __fmaf_rn(iv.w, r0.w, dot);
-  }
-  // block512_sum synchronizes the CTA, making s_w visible to all threads before weighted accumulation.
-  const float gate = 1.f / (1.f + expf(-block512_sum(dot)));
-  if constexpr (AHEAD) {
-    pdl_wait();
-    pdl_trigger();
-    experts_rows();
-  }
-  if (tid < H4) {
-    float4 total = zero;
-    const auto add = [&](float wk, float4 v) {
-      total.x = __fmaf_rn(wk, v.x, total.x);
-      total.y = __fmaf_rn(wk, v.y, total.y);
-      total.z = __fmaf_rn(wk, v.z, total.z);
-      total.w = __fmaf_rn(wk, v.w, total.w);
-    };
-#pragma unroll
-    for (int k = 0; k < kAhead; ++k)
-      if (k < top_k) add(s_w[k], dv[k]);
-    for (int k = kAhead; k < top_k; ++k) add(s_w[k], down4[db_at + size_t(k) * H4]);
-    reinterpret_cast<float4*>(s_x)[tid] = make_float4(
-        __fmaf_rn(gate, ev.x, total.x), __fmaf_rn(gate, ev.y, total.y), __fmaf_rn(gate, ev.z, total.z),
-        __fmaf_rn(gate, ev.w, total.w));
-  }
-  __syncthreads();
-
-  const float inj_scale = 2.f / (1.f + expf(-inj / streams));
-#pragma unroll
-  for (int u = 0; u < 4; ++u) {
-    const int i = tid + u * 512;
-    if (i < hidden) {
-      float v = xv[u];
-      v += inj_scale * s_x[i];
-      wide[base + i] = v;
-      if (wide_copy) wide_copy[base + i] = v;
-      xv[u] = v;
-    }
-  }
-  float ss = 0.f;
-#pragma unroll
-  for (int u = 0; u < 4; ++u)
-    if (tid + u * 512 < hidden) ss = __fmaf_rn(xv[u], xv[u], ss);
-  const float inv = rsqrtf(block512_sum(ss) / hidden + eps);
-  if (inv_rms_out && tid == 0) inv_rms_out[size_t(r) * streams + c] = inv;
-  if (o.q8) {
-    // put_q8's groups side by side (put_q8_groups): element tid + 512 u is in group grp0 + 16 u.
-    float yv[4];
-    bool in[4];
-#pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      const int i = tid + u * 512;
-      in[u] = i < hidden;
-      yv[u] = in[u] ? __fmul_rn(xv[u] * inv, offset + wv[u]) : 0.f;
-    }
-    put_q8_groups<false, 4, true>(o, r, (c * hidden + tid) >> 5, 16, yv, in);
-    return;
-  }
-#pragma unroll
-  for (int u = 0; u < 4; ++u) {
-    const int i = tid + u * 512;
-    if (i < hidden) put<true>(o, base + i, base + i, __fmul_rn(xv[u] * inv, offset + wv[u]));
-  }
-}
-
-// 128-thread float4 form of k_hc_moe_scatter_rmsnorm (hidden <= 2048, H4 <= 512, 4 warps, ZERO s_x[2048] SMEM):
-// thread tid (warp w = tid >> 5, lane l = tid & 31) owns the 4 float4 stripes i4 = tid + 128*u (u = 0..3), which are:
-// - virtual dot lanes i4 = 32*(4*u + w) + l of k_moe_weighted_sum_shared_vec4 / k_hc_moe_scatter_rmsnorm, so
-//   warp_sum on each stripe u writes sh_dot[4*u + w] identically to 512-thread block512_sum (100% coalesced, 0-ULP);
-// - elements 4*tid + 512*u + {0,1,2,3} of both the MoE sum and the scatter/RMSNorm, keeping x_moe in registers
-//   (zero s_x[2048] SMEM, zero transpose barrier), reducing RMS via block512_sum_from128 and staging via
-//   store_norm_vec4<STAGE> (0-ULP bit-identical, strictly R-independent).
-// PDL Rule 5: only static weights (shared_router, w) carry __restrict__; all producer-written buffers (down_buf, ew,
-// moe_input, shared_expert, inject, wide) are plain pointers, and AHEAD reads only the exact subset
-// k_hc_moe_scatter_rmsnorm<true> reads before pdl_wait() (ew, moe_input, inject, wide).
-template <bool AHEAD, NormStage STAGE>
-__global__ void __launch_bounds__(128, 2)
-    k_hc_moe_scatter_rmsnorm_vec4(const float* down_buf, const float* ew, int top_k, const float* moe_input,
-                                  const float* __restrict__ shared_router, const float* shared_expert,
-                                  const float* inject, float* wide, float* wide_copy, const float* __restrict__ w,
-                                  float offset, float eps, Out o, int streams, int hidden, float* inv_rms_out) {
   static_assert(kMoeRouteMaxTopK <= 128, "128-thread CTA loads all top_k weights in one step");
   const int tid = int(threadIdx.x);
   const int lane = tid & 31, warp = tid >> 5;
@@ -551,9 +318,7 @@ __global__ void __launch_bounds__(128, 2)
   for (int u = 0; u < 4; ++u) {
     const int i4 = tid + u * 128;
     if (i4 < H4) {
-      const float4 wf = *reinterpret_cast<const float4*>(wr + 4 * i4);
-      wg[u] = make_float4(__fadd_rn(offset, wf.x), __fadd_rn(offset, wf.y), __fadd_rn(offset, wf.z),
-                          __fadd_rn(offset, wf.w));
+      wg[u] = hc_gain4(offset, *reinterpret_cast<const float4*>(wr + 4 * i4));
       rv[u] = r4[i4];
     } else {
       rv[u] = zero;
@@ -616,7 +381,7 @@ __global__ void __launch_bounds__(128, 2)
     }
   }
 
-  // Exact k = 0..top_k-1 FMA order per element across all 4 stripes (in registers; zero s_x[2048] SMEM).
+  // Each element sums the experts in order, k = 0 .. top_k - 1, two at a time in flight.
   float4 total[4] = {zero, zero, zero, zero};
   int k = 0;
   for (; k + 1 < top_k; k += 2) {
@@ -662,7 +427,7 @@ __global__ void __launch_bounds__(128, 2)
   }
 
   // Add gated shared expert, scatter into wide (and optional wide_copy), and accumulate RMS sum-of-squares.
-  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+  float ss[4] = {};
 #pragma unroll
   for (int u = 0; u < 4; ++u) {
     const int i = base_off + u * 512;
@@ -673,39 +438,26 @@ __global__ void __launch_bounds__(128, 2)
       *reinterpret_cast<float4*>(wide + base + i) = v;
       if (wide_copy) *reinterpret_cast<float4*>(wide_copy + base + i) = v;
       xv[u] = v;
-      s0 = __fmaf_rn(v.x, v.x, s0);
-      s1 = __fmaf_rn(v.y, v.y, s1);
-      s2 = __fmaf_rn(v.z, v.z, s2);
-      s3 = __fmaf_rn(v.w, v.w, s3);
+      hc_add_squares(ss, v);
     }
   }
-  const float inv = rsqrtf(block512_sum_from128(s0, s1, s2, s3, sh_rms) / hidden + eps);
+  const float inv = rsqrtf(block512_sum_from128(ss[0], ss[1], ss[2], ss[3], sh_rms) / hidden + eps);
   if (inv_rms_out && tid == 0) inv_rms_out[size_t(r) * streams + c] = inv;
-  const int col_base = c * hidden;
 #pragma unroll
   for (int u = 0; u < 4; ++u) {
     if (u * 512 < hidden) {
       const int i = base_off + u * 512;
-      const bool active = i < hidden;
-      float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-      if (active) {
-        a0 = rms_value_gain(xv[u].x, inv, wg[u].x);
-        a1 = rms_value_gain(xv[u].y, inv, wg[u].y);
-        a2 = rms_value_gain(xv[u].z, inv, wg[u].z);
-        a3 = rms_value_gain(xv[u].w, inv, wg[u].w);
-      }
-      store_norm_vec4<STAGE>(o, r, W, W, col_base + i, a0, a1, a2, a3, active);
+      hc_put_normed<STAGE>(o, r, W, c * hidden + i, xv[u], inv, wg[u], i < hidden);
     }
   }
 }
 
-// 128-thread float4 form of k_hc_rmsnorm_spread (no-scatter decode path: 4x fewer LDGs, 4-warp barrier,
-// block512_sum_from128 + store_norm_vec4<STAGE>, 0-ULP bit-identical).
-// PDL Rule 5: only static norm weights w carry __restrict__; producer-written wide is read strictly after pdl_wait().
+// The norm of a stream no scatter writes, over several blocks of 128 threads: each sums the whole stream as
+// k_hc_scatter_rmsnorm does and writes its own 512 values, so the same bits.
 template <NormStage STAGE>
 __global__ void __launch_bounds__(128, 2)
-    k_hc_rmsnorm_spread_vec4(const float* wide, const float* __restrict__ w, float offset, float eps, Out o,
-                             int streams, int hidden, float* inv_rms_out) {
+    k_hc_rmsnorm_spread(const float* wide, const float* __restrict__ w, float offset, float eps, Out o, int streams,
+                        int hidden, float* inv_rms_out) {
   const int tid = int(threadIdx.x);
   const int c = int(blockIdx.x), seg = int(blockIdx.y), r = int(blockIdx.z);
   const int base_off = 4 * tid;
@@ -714,11 +466,7 @@ __global__ void __launch_bounds__(128, 2)
   const size_t base = size_t(r) * W + size_t(c) * hidden;
   const bool active = i < hidden;
   float4 wg = make_float4(0.f, 0.f, 0.f, 0.f);
-  if (active) {
-    const float4 wf = *reinterpret_cast<const float4*>(w + size_t(c) * hidden + i);
-    wg = make_float4(__fadd_rn(offset, wf.x), __fadd_rn(offset, wf.y), __fadd_rn(offset, wf.z),
-                     __fadd_rn(offset, wf.w));
-  }
+  if (active) wg = hc_gain4(offset, *reinterpret_cast<const float4*>(w + size_t(c) * hidden + i));
   pdl_wait();
   pdl_trigger();
 
@@ -730,66 +478,25 @@ __global__ void __launch_bounds__(128, 2)
     const int j = base_off + u * 512;
     if (j < hidden) xv[u] = *reinterpret_cast<const float4*>(xr + j);
   }
-  float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+  float ss[4] = {};
   float4 xval = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
   for (int u = 0; u < kSpreadCache; ++u) {
     if (base_off + u * 512 < hidden) {
       const float4 v = xv[u];
-      s0 = __fmaf_rn(v.x, v.x, s0);
-      s1 = __fmaf_rn(v.y, v.y, s1);
-      s2 = __fmaf_rn(v.z, v.z, s2);
-      s3 = __fmaf_rn(v.w, v.w, s3);
+      hc_add_squares(ss, v);
       if (u == seg) xval = v;
     }
   }
   for (int j = base_off + kSpreadCache * 512; j < hidden; j += 512) {
     const float4 v = *reinterpret_cast<const float4*>(xr + j);
-    s0 = __fmaf_rn(v.x, v.x, s0);
-    s1 = __fmaf_rn(v.y, v.y, s1);
-    s2 = __fmaf_rn(v.z, v.z, s2);
-    s3 = __fmaf_rn(v.w, v.w, s3);
+    hc_add_squares(ss, v);
     if (j == i) xval = v;
   }
   __shared__ float sh[16];
-  const float inv = rsqrtf(block512_sum_from128(s0, s1, s2, s3, sh) / hidden + eps);
+  const float inv = rsqrtf(block512_sum_from128(ss[0], ss[1], ss[2], ss[3], sh) / hidden + eps);
   if (inv_rms_out && seg == 0 && tid == 0) inv_rms_out[size_t(r) * streams + c] = inv;
-  float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
-  if (active) {
-    a0 = rms_value_gain(xval.x, inv, wg.x);
-    a1 = rms_value_gain(xval.y, inv, wg.y);
-    a2 = rms_value_gain(xval.z, inv, wg.z);
-    a3 = rms_value_gain(xval.w, inv, wg.w);
-  }
-  store_norm_vec4<STAGE>(o, r, W, W, c * hidden + i, a0, a1, a2, a3, active);
-}
-
-// Multi-CTA per-stream RMSNorm when no in-place scatter writes to `wide` (race-free, bit-identical to k_hc_rmsnorm).
-__global__ void __launch_bounds__(512, 2)
-    k_hc_rmsnorm_spread(const float* wide, const float* __restrict__ w, float offset, float eps, Out o, int streams,
-                        int hidden, float* inv_rms_out) {
-  const int c = blockIdx.x, seg = blockIdx.y, r = blockIdx.z;
-  const int i = seg * 512 + threadIdx.x;
-  const int W = streams * hidden;
-  const size_t base = size_t(r) * W + size_t(c) * hidden;
-  const float wval = i < hidden ? w[size_t(c) * hidden + i] : 0.f;
-  pdl_wait();
-  pdl_trigger();
-
-  float ss = 0.f, xval = 0.f;
-  for (int j = threadIdx.x; j < hidden; j += 512) {
-    const float v = wide[base + j];
-    if (j == i) xval = v;
-    ss = __fmaf_rn(v, v, ss);
-  }
-  const float inv = rsqrtf(block512_sum(ss) / hidden + eps);
-  if (inv_rms_out && seg == 0 && threadIdx.x == 0) inv_rms_out[size_t(r) * streams + c] = inv;
-  if (o.q8) {
-    // Launcher guarantees hidden % 32 == 0 when o.q8 is set, so every warp is wholly in-bounds or out-of-bounds.
-    if (i < hidden) put_q8<false, true>(o, r, (c * hidden + i) >> 5, __fmul_rn(xval * inv, offset + wval));
-    return;
-  }
-  if (i < hidden) put<true>(o, base + i, base + i, __fmul_rn(xval * inv, offset + wval));
+  hc_put_normed<STAGE>(o, r, W, c * hidden + i, xval, inv, wg, active);
 }
 
 // Sums v[q] (q < N, N a power of two) over each aligned group of 2 M lanes by the butterfly pairs of __shfl_xor at
@@ -1519,8 +1226,8 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
 // router null: the shared expert's rows added as they are (weight 1)
 template <bool SPREAD>
 __global__ void __launch_bounds__(512)
-    k_shared_add_vec4(float* x, const float* input, const float* __restrict__ router, const float* expert,
-                      const float* base, int hidden) {
+    k_shared_add(float* x, const float* input, const float* __restrict__ router, const float* expert, const float* base,
+                 int hidden) {
   pdl_trigger();
   const int tid = threadIdx.x;
   const int r = SPREAD ? int(blockIdx.y) : int(blockIdx.x);
@@ -1563,573 +1270,6 @@ __global__ void __launch_bounds__(512)
   }
 }
 
-__global__ void __launch_bounds__(512)
-    k_shared_add_scalar(float* x, const float* input, const float* __restrict__ router, const float* expert,
-                        const float* base, int hidden) {
-  pdl_trigger();
-  pdl_wait();
-  const size_t row = size_t(blockIdx.x) * hidden;
-  float gate = 1.f;
-  if (router) {
-    float dot = 0.f;
-    for (int i = threadIdx.x; i < hidden; i += 512) dot = __fmaf_rn(input[row + i], router[i], dot);
-    gate = 1.f / (1.f + expf(-block512_sum(dot)));
-  }
-  const float* src = base ? base : x;
-  for (int i = threadIdx.x; i < hidden; i += 512) x[row + i] = __fmaf_rn(gate, expert[row + i], src[row + i]);
-}
-
-// ---- fused prefill passes (hc_prefill_fast.cuh) -------------------------------------------------------------------
-
-__device__ __forceinline__ float wide_ld(const float* p, size_t i) { return p[i]; }
-__device__ __forceinline__ float wide_ld(const bf16* p, size_t i) { return __bfloat162float(p[i]); }
-// Stores v and returns the value stored, as a float (bf16: v rounded to nearest once).
-__device__ __forceinline__ float wide_st(float* p, size_t i, float v) {
-  p[i] = v;
-  return v;
-}
-__device__ __forceinline__ float wide_st(bf16* p, size_t i, float v) {
-  const bf16 h = __float2bfloat16_rn(v);
-  p[i] = h;
-  return __bfloat162float(h);
-}
-
-// block512_sum's arithmetic (the same warp_sum trees, the same 16 partials) for a kernel that sums more than once:
-// the partials alternate between two arrays, so a call's stores never meet the reads of the call before it (a thread
-// stores into sh[p] again two calls later, past the barrier of the call between, which every thread reaches only
-// after its reads of sh[p]).
-__device__ __forceinline__ float row512_sum(float v, float (&sh)[2][16], int& parity) {
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  v = warp_sum(v);
-  if (lane == 0) sh[parity][warp] = v;
-  __syncthreads();
-  const float t = lane < 16 ? sh[parity][lane] : 0.f;
-  parity ^= 1;
-  return warp_sum(t);
-}
-// row512_sum's two-barrier maximum: warp shuffle maximum, per-warp partials in sh[buf], warp 0 reduces the 16 warps
-// and broadcasts through sh[buf][0].  All threads of the 512-thread CTA get the result.
-__device__ __forceinline__ float row512_max(float v, float (&sh)[2][16], int& parity) {
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const int buf = parity;
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-  if (lane == 0) sh[buf][warp] = v;
-  __syncthreads();
-  if (warp == 0) {
-    float t = lane < 16 ? sh[buf][lane] : 0.f;
-#pragma unroll
-    for (int o = 8; o > 0; o >>= 1) t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, o));
-    if (lane == 0) sh[buf][0] = t;
-  }
-  __syncthreads();
-  const float m = sh[buf][0];
-  parity ^= 1;
-  return m;
-}
-
-struct HcRowArgs {
-  const float* x_scat;  // [rows][hidden], or null (MOE: computed in the CTA)
-  const float* inject;  // [rows][streams]
-  void* wide;           // [rows][streams][hidden]: float, or bf16 (WIDE16)
-  float* wide_copy;     // or null
-  const float* w;       // [streams][hidden] (NORM)
-  float offset, eps;
-  Out o;                // NORM: where the normalized values go (hc_scatter_rmsnorm's Out)
-  float* inv_rms_out;   // NORM: [rows][streams], or null
-  HcMoeSum moe;         // MOE
-  int streams, hidden;
-};
-
-// One CTA (512 threads, 16 warps) a row.  Thread t owns the row's elements i = t + 512 u (u < Cache, i < hidden), as
-// k_hc_scatter_rmsnorm's threads own a stream's: the scatter source x (x_scat's row, or MOE: the MoE's sum, which
-// k_moe_weighted_sum_shared_vec4 computes element by element) is read or computed once into registers, then each
-// stream c in ascending order: wide's values (prefetched while the stream before is reduced), the scatter's sum
-// v = wide + (2 / (1 + exp(-inject / streams))) x stored (WIDE16: rounded to bf16, the rounded value kept), and NORM:
-// ss = fma chain of v v over u, block512_sum's tree, inv = rsqrt(ss / hidden + eps), each value
-// (v inv) * (offset + w) written as k_hc_scatter_rmsnorm writes it (put_q8 a warp's 32 values a group, or put).
-// MOE: the shared expert's gate from float4 partials of input . router over i4 = t + 512 k (the vec4 kernel's).
-template <bool WIDE16, bool MOE, bool NORM, int Cache>
-__global__ void __launch_bounds__(512, 2) k_hc_row(const HcRowArgs a) {
-  using WT = std::conditional_t<WIDE16, bf16, float>;
-  pdl_trigger();
-  const int r = int(blockIdx.x), tid = int(threadIdx.x);
-  const int H = a.hidden, C = a.streams;
-  __shared__ float sh[2][16];
-  int parity = 0;
-  float4 router0 = make_float4(0.f, 0.f, 0.f, 0.f);
-  if constexpr (MOE) {
-    if (tid < (H >> 2)) router0 = reinterpret_cast<const float4*>(a.moe.router)[tid];
-  }
-  pdl_wait();
-
-  float xv[Cache];
-#pragma unroll
-  for (int u = 0; u < Cache; ++u) xv[u] = 0.f;
-  const bool has_x = MOE || a.x_scat != nullptr;
-  if constexpr (MOE) {
-    __shared__ float s_w[kMoeRouteMaxTopK];
-    const int top_k = a.moe.top_k;
-    if (tid < top_k) s_w[tid] = a.moe.ew[size_t(r) * top_k + tid];
-    const int H4 = H >> 2;
-    const float4* in4 = reinterpret_cast<const float4*>(a.moe.input) + size_t(r) * H4;
-    const float4* r4 = reinterpret_cast<const float4*>(a.moe.router);
-    float dot = 0.f;
-    for (int i4 = tid; i4 < H4; i4 += 512) {
-      const float4 iv = in4[i4];
-      const float4 rv = i4 == tid ? router0 : r4[i4];
-      dot = __fmaf_rn(iv.x, rv.x, dot);
-      dot = __fmaf_rn(iv.y, rv.y, dot);
-      dot = __fmaf_rn(iv.z, rv.z, dot);
-      dot = __fmaf_rn(iv.w, rv.w, dot);
-    }
-    // row512_sum's barrier makes s_w visible to every thread before the weighted sums.
-    const float gate = 1.f / (1.f + expf(-row512_sum(dot, sh, parity)));
-    const __half* dr = a.moe.down16 + size_t(r) * top_k * H;
-    const float* er = a.moe.expert + size_t(r) * H;
-#pragma unroll
-    for (int u = 0; u < Cache; ++u) {
-      const int i = tid + u * 512;
-      if (i < H) {
-        float total = 0.f;
-        for (int k = 0; k < top_k; ++k) total = __fmaf_rn(s_w[k], __half2float(dr[size_t(k) * H + i]), total);
-        xv[u] = __fmaf_rn(gate, er[i], total);
-      }
-    }
-  } else if (has_x) {
-    const float* xr = a.x_scat + size_t(r) * H;
-#pragma unroll
-    for (int u = 0; u < Cache; ++u) {
-      const int i = tid + u * 512;
-      if (i < H) xv[u] = xr[i];
-    }
-  }
-
-  WT* wide = static_cast<WT*>(a.wide);
-  const size_t row_base = size_t(r) * size_t(C) * size_t(H);
-  float nxt[Cache];
-#pragma unroll
-  for (int u = 0; u < Cache; ++u) {
-    const int i = tid + u * 512;
-    nxt[u] = i < H ? wide_ld(wide, row_base + i) : 0.f;
-  }
-  for (int c = 0; c < C; ++c) {
-    const size_t base = row_base + size_t(c) * size_t(H);
-    float v[Cache];
-#pragma unroll
-    for (int u = 0; u < Cache; ++u) v[u] = nxt[u];
-    if (c + 1 < C) {
-#pragma unroll
-      for (int u = 0; u < Cache; ++u) {
-        const int i = tid + u * 512;
-        if (i < H) nxt[u] = wide_ld(wide, base + size_t(H) + i);
-      }
-    }
-    if (has_x) {
-      const float inj_scale = 2.f / (1.f + expf(-a.inject[size_t(r) * C + c] / C));
-#pragma unroll
-      for (int u = 0; u < Cache; ++u) {
-        const int i = tid + u * 512;
-        if (i < H) {
-          float t = v[u];
-          t += inj_scale * xv[u];
-          t = wide_st(wide, base + i, t);
-          if (a.wide_copy) a.wide_copy[base + i] = t;
-          v[u] = t;
-        }
-      }
-    }
-    if constexpr (NORM) {
-      float ss = 0.f;
-#pragma unroll
-      for (int u = 0; u < Cache; ++u)
-        if (tid + u * 512 < H) ss = __fmaf_rn(v[u], v[u], ss);
-      const float inv = rsqrtf(row512_sum(ss, sh, parity) / H + a.eps);
-      if (a.inv_rms_out && tid == 0) a.inv_rms_out[size_t(r) * C + c] = inv;
-      const float* wr = a.w + size_t(c) * H;
-      if (a.o.q8) {
-        // hidden % 32 == 0 (hc_row_kernel_takes): each warp's 32 values are one whole group, in bounds or not.
-#pragma unroll
-        for (int u = 0; u < Cache; ++u) {
-          const int i = tid + u * 512;
-          if (i < H) put_q8<false, true>(a.o, r, (c * H + i) >> 5, __fmul_rn(v[u] * inv, a.offset + wr[i]));
-        }
-      } else {
-#pragma unroll
-        for (int u = 0; u < Cache; ++u) {
-          const int i = tid + u * 512;
-          if (i < H) put<true>(a.o, base + i, base + i, __fmul_rn(v[u] * inv, a.offset + wr[i]));
-        }
-      }
-    }
-  }
-}
-
-// Four bf16 values (8 bytes, a uint2) to float32, exactly, and four float32 values to bf16 (each rounded to nearest).
-__device__ __forceinline__ float4 bf16x4_to_float4(uint2 raw) {
-  const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
-  const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
-  return make_float4(lo.x, lo.y, hi.x, hi.y);
-}
-__device__ __forceinline__ uint2 float4_to_bf16x4(float4 v) {
-  return make_uint2(pack_bf16(v.x, v.y), pack_bf16(v.z, v.w));
-}
-
-// k_hc_row on bf16 streams with each thread's values four consecutive ones: thread t owns elements 4 i4 .. 4 i4 + 3,
-// i4 = t + 512 k (k < K4, i4 < hidden / 4), read and written 8 bytes (streams), 16 bytes (x, weights, also) at a
-// time.  Every value is k_hc_row's (the scatter source, the scatter's sum rounded once to bf16, the normalized
-// (v inv) * (offset + w), put_q8's d = m / 127 and q8_of), so MOE (no norm) writes k_hc_row's bits.  NORM: a stream's
-// ss is an fma chain over the thread's values in ascending order, then block512_sum's tree: the sum k_hc_row takes in
-// another order (a prefill pass of more than FLYX_MAX_ROWS rows only, whatever rows share it: Gate 4 holds).  8-bit
-// rows (prefill layout, q8_sums null): lanes 8 q .. 8 q + 7 hold one whole group of 32, its largest magnitude by three
-// shuffles inside them, one 4-byte store of integers a lane and the group's d from its first lane.
-template <bool MOE, bool NORM, int K4>
-__global__ void __launch_bounds__(512, 2) k_hc_row16v(const HcRowArgs a) {
-  pdl_trigger();
-  const int r = int(blockIdx.x), tid = int(threadIdx.x), lane = tid & 31;
-  const int H = a.hidden, C = a.streams, H4 = H >> 2;
-  __shared__ float sh[2][16];
-  int parity = 0;
-  float4 router0 = make_float4(0.f, 0.f, 0.f, 0.f);
-  if constexpr (MOE) {
-    if (tid < H4) router0 = reinterpret_cast<const float4*>(a.moe.router)[tid];
-  }
-  pdl_wait();
-
-  float4 xv[K4];
-#pragma unroll
-  for (int k = 0; k < K4; ++k) xv[k] = make_float4(0.f, 0.f, 0.f, 0.f);
-  const bool has_x = MOE || a.x_scat != nullptr;
-  if constexpr (MOE) {
-    __shared__ float s_w[kMoeRouteMaxTopK];
-    const int top_k = a.moe.top_k;
-    if (tid < top_k) s_w[tid] = a.moe.ew[size_t(r) * top_k + tid];
-    const float4* in4 = reinterpret_cast<const float4*>(a.moe.input) + size_t(r) * H4;
-    const float4* r4 = reinterpret_cast<const float4*>(a.moe.router);
-    float dot = 0.f;
-    for (int i4 = tid; i4 < H4; i4 += 512) {
-      const float4 iv = in4[i4];
-      const float4 rv = i4 == tid ? router0 : r4[i4];
-      dot = __fmaf_rn(iv.x, rv.x, dot);
-      dot = __fmaf_rn(iv.y, rv.y, dot);
-      dot = __fmaf_rn(iv.z, rv.z, dot);
-      dot = __fmaf_rn(iv.w, rv.w, dot);
-    }
-    // row512_sum's barrier makes s_w visible to every thread before the weighted sums.
-    const float gate = 1.f / (1.f + expf(-row512_sum(dot, sh, parity)));
-    const __half* dr = a.moe.down16 + size_t(r) * top_k * H;
-    const float4* er4 = reinterpret_cast<const float4*>(a.moe.expert + size_t(r) * H);
-#pragma unroll
-    for (int k = 0; k < K4; ++k) {
-      const int i4 = tid + k * 512;
-      if (i4 < H4) {
-        float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
-        for (int e = 0; e < top_k; ++e) {
-          const uint2 raw = *reinterpret_cast<const uint2*>(dr + size_t(e) * H + 4 * i4);
-          const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
-          const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
-          const float we = s_w[e];
-          total.x = __fmaf_rn(we, lo.x, total.x);
-          total.y = __fmaf_rn(we, lo.y, total.y);
-          total.z = __fmaf_rn(we, hi.x, total.z);
-          total.w = __fmaf_rn(we, hi.y, total.w);
-        }
-        const float4 ev = er4[i4];
-        xv[k] = make_float4(__fmaf_rn(gate, ev.x, total.x), __fmaf_rn(gate, ev.y, total.y),
-                            __fmaf_rn(gate, ev.z, total.z), __fmaf_rn(gate, ev.w, total.w));
-      }
-    }
-  } else if (has_x) {
-    const float4* xr4 = reinterpret_cast<const float4*>(a.x_scat + size_t(r) * H);
-#pragma unroll
-    for (int k = 0; k < K4; ++k) {
-      const int i4 = tid + k * 512;
-      if (i4 < H4) xv[k] = xr4[i4];
-    }
-  }
-
-  bf16* wide = static_cast<bf16*>(a.wide);
-  const size_t row_base = size_t(r) * size_t(C) * size_t(H);
-  uint2 nxt[K4];
-#pragma unroll
-  for (int k = 0; k < K4; ++k) {
-    const int i4 = tid + k * 512;
-    nxt[k] = i4 < H4 ? reinterpret_cast<const uint2*>(wide + row_base)[i4] : make_uint2(0u, 0u);
-  }
-  for (int c = 0; c < C; ++c) {
-    const size_t base = row_base + size_t(c) * size_t(H);
-    uint2* w4 = reinterpret_cast<uint2*>(wide + base);  // base: a multiple of 32 values, 8-byte aligned (launcher)
-    float4 v[K4];
-#pragma unroll
-    for (int k = 0; k < K4; ++k) v[k] = bf16x4_to_float4(nxt[k]);
-    if (c + 1 < C) {
-#pragma unroll
-      for (int k = 0; k < K4; ++k) {
-        const int i4 = tid + k * 512;
-        if (i4 < H4) nxt[k] = reinterpret_cast<const uint2*>(wide + base + size_t(H))[i4];
-      }
-    }
-    if (has_x) {
-      const float inj_scale = 2.f / (1.f + expf(-a.inject[size_t(r) * C + c] / C));
-#pragma unroll
-      for (int k = 0; k < K4; ++k) {
-        const int i4 = tid + k * 512;
-        if (i4 < H4) {
-          const uint2 packed = float4_to_bf16x4(hc_scatter4(v[k], inj_scale, xv[k]));
-          w4[i4] = packed;
-          v[k] = bf16x4_to_float4(packed);  // the rounded values, as wide_st keeps them
-          if (a.wide_copy) reinterpret_cast<float4*>(a.wide_copy + base)[i4] = v[k];
-        }
-      }
-    }
-    if constexpr (NORM) {
-      float ss = 0.f;
-#pragma unroll
-      for (int k = 0; k < K4; ++k)
-        if (tid + k * 512 < H4) {
-          ss = __fmaf_rn(v[k].x, v[k].x, ss);
-          ss = __fmaf_rn(v[k].y, v[k].y, ss);
-          ss = __fmaf_rn(v[k].z, v[k].z, ss);
-          ss = __fmaf_rn(v[k].w, v[k].w, ss);
-        }
-      const float inv = rsqrtf(row512_sum(ss, sh, parity) / H + a.eps);
-      if (a.inv_rms_out && tid == 0) a.inv_rms_out[size_t(r) * C + c] = inv;
-      const float4* wr4 = reinterpret_cast<const float4*>(a.w + size_t(c) * H);
-#pragma unroll
-      for (int k = 0; k < K4; ++k) {
-        const int i4 = tid + k * 512;
-        const bool in = i4 < H4;  // whole groups of 8 lanes (hidden % 32 == 0); every lane runs the shuffles
-        const float4 wv = in ? __ldg(wr4 + i4) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 yv =
-            make_float4(__fmul_rn(v[k].x * inv, a.offset + wv.x), __fmul_rn(v[k].y * inv, a.offset + wv.y),
-                        __fmul_rn(v[k].z * inv, a.offset + wv.z), __fmul_rn(v[k].w * inv, a.offset + wv.w));
-        const int i = c * H + 4 * i4;  // the value's place in the row's streams x hidden
-        if (a.o.q8) {
-          float m = fmaxf(fmaxf(fabsf(yv.x), fabsf(yv.y)), fmaxf(fabsf(yv.z), fabsf(yv.w)));
-          m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
-          m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
-          m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
-          if (in) {
-            const float dg = q8_scale_of(m);
-            const float rcp_d = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
-            bool ok = rcp_d > 0.f;
-            int q0 = q8_of_rcp(yv.x, rcp_d, ok), q1 = q8_of_rcp(yv.y, rcp_d, ok);
-            int q2 = q8_of_rcp(yv.z, rcp_d, ok), q3 = q8_of_rcp(yv.w, rcp_d, ok);
-            if (!ok) {
-              q0 = q8_of(yv.x, dg), q1 = q8_of(yv.y, dg);
-              q2 = q8_of(yv.z, dg), q3 = q8_of(yv.w, dg);
-            }
-            const uint32_t q = uint32_t(uint8_t(int8_t(q0))) | (uint32_t(uint8_t(int8_t(q1))) << 8) |
-                               (uint32_t(uint8_t(int8_t(q2))) << 16) | (uint32_t(uint8_t(int8_t(q3))) << 24);
-            const size_t at = size_t(r) * a.o.q8_k + i;
-            *reinterpret_cast<uint32_t*>(a.o.q8 + at) = q;
-            if (!(lane & 7)) a.o.q8_d[size_t(r) * (a.o.q8_k / 32) + (i >> 5)] = dg;
-            if (a.o.also) *reinterpret_cast<float4*>(a.o.also + at) = yv;
-          }
-        } else if (in) {
-          put<true>(a.o, base + 4 * i4, base + 4 * i4, yv.x);
-          put<true>(a.o, base + 4 * i4 + 1, base + 4 * i4 + 1, yv.y);
-          put<true>(a.o, base + 4 * i4 + 2, base + 4 * i4 + 2, yv.z);
-          put<true>(a.o, base + 4 * i4 + 3, base + 4 * i4 + 3, yv.w);
-        }
-      }
-    }
-  }
-}
-
-// k_hc_row16v on a prefill pass's rows writing the per-row INT8 input the per-row TMA GEMMs read: one float scale a
-// row (q8_scale_of of the largest |y| across its streams * hidden values) and an int8 code a value (q8_of_rcp from
-// __frcp_rn(dg), q8_of where ok clears), stored in q8_out [rows][streams * hidden] and row_scale [rows] (no q8_scale).
-// A thread owns one float4 of each stream (hidden <= 2048, 512 threads), the stream's values yv from k_hc_row16v's
-// arithmetic; up to 4 streams (streams <= 4).  The stream loops unroll over four slots so yv stays in registers; a
-// skipped slot is uniform across the CTA (the barrier in row512_sum is reached by every thread or by none).
-__global__ void __launch_bounds__(512, 2)
-    k_hc_row16v_row_i8(const float* x_scat, const float* inject, bf16* wide16, const float* w, float offset, float eps,
-                        float* inv_rms_out, float* wide_copy, int streams, int hidden, int8_t* q8_out,
-                        float* row_scale) {
-  pdl_trigger();
-  const int r = int(blockIdx.x), tid = int(threadIdx.x);
-  const int H = hidden, C = streams, H4 = H >> 2;
-  __shared__ float sh[2][16];
-  int parity = 0;
-  const bool in = tid < H4;
-  pdl_wait();
-
-  float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
-  if (x_scat != nullptr && in) xv = reinterpret_cast<const float4*>(x_scat + size_t(r) * H)[tid];
-  const size_t row_base = size_t(r) * size_t(C) * size_t(H);
-  uint2 nxt = make_uint2(0u, 0u);
-  if (in) nxt = reinterpret_cast<const uint2*>(wide16 + row_base)[tid];
-  float4 yv[4];
-  float rmax = 0.f;
-#pragma unroll
-  for (int c = 0; c < 4; ++c) {
-    if (c < C) {
-      const size_t base = row_base + size_t(c) * size_t(H);
-      uint2* w4 = reinterpret_cast<uint2*>(wide16 + base);
-      float4 v = bf16x4_to_float4(nxt);
-      if (c + 1 < C && in) nxt = reinterpret_cast<const uint2*>(wide16 + base + size_t(H))[tid];
-      if (x_scat != nullptr && in) {
-        const float inj_scale = 2.f / (1.f + expf(-inject[size_t(r) * C + c] / C));
-        const uint2 packed = float4_to_bf16x4(hc_scatter4(v, inj_scale, xv));
-        w4[tid] = packed;
-        v = bf16x4_to_float4(packed);
-        if (wide_copy) reinterpret_cast<float4*>(wide_copy + base)[tid] = v;
-      }
-      float ss = 0.f;
-      if (in) {
-        ss = __fmaf_rn(v.x, v.x, ss);
-        ss = __fmaf_rn(v.y, v.y, ss);
-        ss = __fmaf_rn(v.z, v.z, ss);
-        ss = __fmaf_rn(v.w, v.w, ss);
-      }
-      const float inv = rsqrtf(row512_sum(ss, sh, parity) / H + eps);
-      if (inv_rms_out && tid == 0) inv_rms_out[size_t(r) * C + c] = inv;
-      const float4* wr4 = reinterpret_cast<const float4*>(w + size_t(c) * H);
-      float4 y = make_float4(0.f, 0.f, 0.f, 0.f);
-      if (in) {
-        const float4 wv = __ldg(wr4 + tid);
-        y = make_float4(__fmul_rn(v.x * inv, offset + wv.x), __fmul_rn(v.y * inv, offset + wv.y),
-                        __fmul_rn(v.z * inv, offset + wv.z), __fmul_rn(v.w * inv, offset + wv.w));
-        rmax = fmaxf(rmax, fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w))));
-      }
-      yv[c] = y;
-    }
-  }
-  const float row_max = row512_max(rmax, sh, parity);
-  const float dg = q8_scale_of(row_max);
-  if (tid == 0) row_scale[r] = dg;
-  const float rcp_d = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
-  if (in) {
-    const size_t row_at = size_t(r) * size_t(C * H);
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-      if (c < C) {
-        const float4 y = yv[c];
-        bool ok = rcp_d > 0.f;
-        int q0 = q8_of_rcp(y.x, rcp_d, ok), q1 = q8_of_rcp(y.y, rcp_d, ok);
-        int q2 = q8_of_rcp(y.z, rcp_d, ok), q3 = q8_of_rcp(y.w, rcp_d, ok);
-        if (!ok) {
-          q0 = q8_of(y.x, dg), q1 = q8_of(y.y, dg);
-          q2 = q8_of(y.z, dg), q3 = q8_of(y.w, dg);
-        }
-        const uint32_t q = uint32_t(uint8_t(int8_t(q0))) | (uint32_t(uint8_t(int8_t(q1))) << 8) |
-                           (uint32_t(uint8_t(int8_t(q2))) << 16) | (uint32_t(uint8_t(int8_t(q3))) << 24);
-        *reinterpret_cast<uint32_t*>(q8_out + row_at + size_t(c) * H + 4 * tid) = q;
-      }
-    }
-  }
-}
-
-// k_hc_rows16 four consecutive values a thread (x and wide_copy 16 bytes, the streams 8 bytes at a time): the same
-// arithmetic value by value, the same bits.
-__global__ void k_hc_rows16v(int phase, const float* x, bf16* wide, const float* inject, int streams, int hidden,
-                             float* wide_copy) {
-  pdl_trigger();
-  const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
-  const int r = blockIdx.y, H4 = hidden >> 2;
-  if (i4 >= H4) return;
-  const float4 xv = reinterpret_cast<const float4*>(x + size_t(r) * hidden)[i4];
-  for (int c = 0; c < streams; ++c) {
-    const size_t stream = size_t(r) * streams + c, j = stream * hidden;
-    uint2* w4 = reinterpret_cast<uint2*>(wide + j);
-    if (phase == FLYX_HC_EXPAND) {
-      w4[i4] = float4_to_bf16x4(xv);
-    } else {
-      const float s = 2.f / (1.f + expf(-inject[stream] / streams));
-      const uint2 packed = float4_to_bf16x4(hc_scatter4(bf16x4_to_float4(w4[i4]), s, xv));
-      w4[i4] = packed;
-      if (wide_copy) reinterpret_cast<float4*>(wide_copy + j)[i4] = bf16x4_to_float4(packed);
-    }
-  }
-}
-
-// hc_rows' EXPAND and SCATTER on bf16 streams (k_hc_rows' arithmetic, each sum rounded once where it is stored).
-__global__ void k_hc_rows16(int phase, const float* x, bf16* wide, const float* inject, int streams, int hidden,
-                            float* wide_copy) {
-  pdl_trigger();
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  const int r = blockIdx.y;
-  if (i >= hidden) return;
-  const size_t x_at = size_t(r) * hidden + i;
-  for (int c = 0; c < streams; ++c) {
-    const size_t stream = size_t(r) * streams + c, j = stream * hidden + i;
-    if (phase == FLYX_HC_EXPAND) {
-      wide[j] = __float2bfloat16_rn(x[x_at]);
-    } else {
-      const float v = __bfloat162float(wide[j]) + (2.f / (1.f + expf(-inject[stream] / streams))) * x[x_at];
-      const float stored = wide_st(wide, j, v);
-      if (wide_copy) wide_copy[j] = stored;
-    }
-  }
-}
-
-// k_tap_hc_mean (draft.cu) on bf16 streams.
-__global__ void k_tap_hc_mean16(const bf16* x, int H, int streams, float* feats, int ld, int slot) {
-  pdl_trigger();
-  const bf16* row = x + size_t(blockIdx.x) * size_t(streams) * H;
-  float* dst = feats + size_t(blockIdx.x) * ld + size_t(slot) * H;
-  const float inv = 1.f / float(streams);
-  for (int i = threadIdx.x; i < H; i += blockDim.x) {
-    float s = 0.f;
-    for (int c = 0; c < streams; ++c) s += __bfloat162float(row[size_t(c) * H + i]);
-    dst[i] = s * inv;
-  }
-}
-
-// Whether k_hc_row16v takes these arguments: bf16 streams with no float32 copy, hidden a multiple of 32 (so of 4) up
-// to 4096, and every pointer it reads or writes in wide pieces aligned for them (8-byte streams and binary16 pairs,
-// 16-byte x, weights, MoE inputs and float32 copies, 4-byte 8-bit rows; their row strides keep that: hidden % 32 == 0);
-// 8-bit rows in the prefill layout (no half sums).
-bool hc_row16v_takes(const HcRowArgs& a, bool moe, bool norm) {
-  auto mis = [](const void* p, uintptr_t m) { return (reinterpret_cast<uintptr_t>(p) & (m - 1)) != 0; };
-  if (mis(a.wide_copy, 16) || a.hidden % 32 != 0 || a.hidden > 8 * 512 || mis(a.wide, 8)) return false;
-  if (moe) {
-    if (mis(a.moe.down16, 8) || mis(a.moe.expert, 16) || mis(a.moe.input, 16) || mis(a.moe.router, 16)) return false;
-  } else if (mis(a.x_scat, 16)) {
-    return false;
-  }
-  if (norm) {
-    if (mis(a.w, 16)) return false;
-    if (a.o.q8) {
-      if (a.o.q8_sums || a.o.q8_k != a.streams * a.hidden || mis(a.o.q8, 4) || mis(a.o.also, 16)) return false;
-    }
-  }
-  return true;
-}
-
-template <bool WIDE16, bool MOE, bool NORM>
-void launch_hc_row(const HcRowArgs& a, int rows, const Launch& L) {
-  if constexpr (WIDE16) {
-    if (hc_row16v_takes(a, MOE, NORM)) {  // four consecutive values a thread (k_hc_row16v)
-      if (a.hidden <= 2048) launch_dependent(k_hc_row16v<MOE, NORM, 1>, dim3(rows), dim3(512), L, a);
-      else launch_dependent(k_hc_row16v<MOE, NORM, 2>, dim3(rows), dim3(512), L, a);
-      return;
-    }
-  }
-  if (a.hidden <= 2048) launch_dependent(k_hc_row<WIDE16, MOE, NORM, 4>, dim3(rows), dim3(512), L, a);
-  else launch_dependent(k_hc_row<WIDE16, MOE, NORM, 8>, dim3(rows), dim3(512), L, a);
-}
-// The scatter (x_scat non-null) and norm of a pass's rows on float32 streams (wide) or bf16 ones (wide16).
-template <class WT>
-void launch_hc_row_norm(const float* x_scat, const float* inject, WT* wide, float* wide_copy, const float* w,
-                        float offset, float eps, const Out& o, float* inv_rms_out, int rows, int streams, int hidden,
-                        const Launch& L) {
-  HcRowArgs a{};
-  a.x_scat = x_scat;
-  a.inject = inject;
-  a.wide = wide;
-  a.wide_copy = wide_copy;
-  a.w = w;
-  a.offset = offset;
-  a.eps = eps;
-  a.o = o;
-  a.inv_rms_out = inv_rms_out;
-  a.streams = streams;
-  a.hidden = hidden;
-  launch_hc_row<std::is_same_v<WT, bf16>, false, true>(a, rows, L);
-}
-
 }  // namespace
 
 void hc_rows(int phase, float* x, float* wide, const float* norm, const float* inject, const float* gain, int rows,
@@ -2150,83 +1290,45 @@ void hc_down_silu_split(const float* src, int ld_src, float* act, float* inject,
 }
 
 void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
-                int streams, int hidden, cudaStream_t st, const Launch* L) {
-  launch_dependent_if(L && pdl_on(*L), k_hc_rmsnorm, dim3(streams, rows), dim3(512), 0, -1, st, x, ldx, w, offset, eps,
-                      y, ldy, hidden);
+                int streams, int hidden, const Launch& L) {
+  launch_dependent(k_hc_rmsnorm, dim3(streams, rows), dim3(512), L, x, ldx, w, offset, eps, y, ldy, hidden);
 }
 
 void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy, const float* w,
                         float offset, float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L,
                         bool stage, bool q8, float* inv_rms_out) {
-  if (stage && q8 && hidden % 32 != 0)
-    throw std::runtime_error("hc_scatter_rmsnorm: Q8 staging requires hidden multiple of 32");
-  if (!stage && !hc_norm) throw std::runtime_error("hc_scatter_rmsnorm: no output (hc_norm null and nothing staged)");
   if (rows <= 0) return;
-  Out o{};
-  if (stage) {
-    o = split_out(L, rows, streams * hidden, q8);
-    o.also = hc_norm;
-  } else {
-    o.y = hc_norm;
-  }
-  const NormStage st = norm_stage_of(o);
-  const bool out_vec4 = hidden > 0 && norm_aligned(wide, 16) && norm_aligned(w, 16) &&
-                        norm_out_aligned_vec4(o, st, streams * hidden, hidden);
-  if (!x_scat && rows <= 16) {
-    const dim3 grid(streams, ceil_div(hidden, 512), rows);
-    if (out_vec4) {
-      norm_stage_visit(st, [&](auto s_tag) {
-        launch_dependent(k_hc_rmsnorm_spread_vec4<decltype(s_tag)::value>, grid, dim3(128), L, wide, w, offset, eps, o,
-                         streams, hidden, inv_rms_out);
-      });
-    } else {
-      launch_dependent(k_hc_rmsnorm_spread, grid, dim3(512), L, wide, w, offset, eps, o, streams, hidden, inv_rms_out);
-    }
-    return;
-  }
+  const Out o = hc_norm_out("hc_scatter_rmsnorm", L, rows, streams, hidden, stage, q8, hc_norm);
   if (hc_row_kernel_takes(rows, streams, hidden, L)) {  // a pass's rows: one CTA a row, the same bits
-    launch_hc_row_norm(x_scat, inject, wide, wide_copy, w, offset, eps, o, inv_rms_out, rows, streams, hidden, L);
+    hc_row_norm(x_scat, inject, wide, wide_copy, w, offset, eps, o, inv_rms_out, rows, streams, hidden, L);
     return;
   }
-  if (out_vec4 && norm_aligned(x_scat, 16) && norm_aligned(wide_copy, 16)) {
-    norm_stage_visit(st, [&](auto s_tag) {
-      constexpr NormStage S = decltype(s_tag)::value;
-      if (hidden <= 2048) {
-        launch_dependent(k_hc_scatter_rmsnorm_vec4<S, 4>, dim3(streams, rows), dim3(128), L, x_scat, inject, wide,
-                         wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
-      } else if (hidden <= 2560) {
-        launch_dependent(k_hc_scatter_rmsnorm_vec4<S, 5>, dim3(streams, rows), dim3(128), L, x_scat, inject, wide,
-                         wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
-      } else {
-        launch_dependent(k_hc_scatter_rmsnorm_vec4<S, 8>, dim3(streams, rows), dim3(128), L, x_scat, inject, wide,
-                         wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
-      }
-    });
-    return;
-  }
-  if (hidden <= 2048) {
-    launch_dependent(k_hc_scatter_rmsnorm<4>, dim3(streams, rows), dim3(512), L, x_scat, inject, wide, wide_copy, w,
-                     offset, eps, o, streams, hidden, inv_rms_out);
-  } else if (hidden <= 2560) {
-    launch_dependent(k_hc_scatter_rmsnorm<5>, dim3(streams, rows), dim3(512), L, x_scat, inject, wide, wide_copy, w,
-                     offset, eps, o, streams, hidden, inv_rms_out);
-  } else {
-    launch_dependent(k_hc_scatter_rmsnorm<kNormCache>, dim3(streams, rows), dim3(512), L, x_scat, inject, wide,
-                     wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
-  }
+  need_fours("hc_scatter_rmsnorm", hidden, {x_scat, wide, wide_copy, w});
+  norm_stage_visit(need_norm_stage("hc_scatter_rmsnorm", o, streams * hidden, hidden), [&](auto stage_of) {
+    constexpr NormStage S = decltype(stage_of)::value;
+    if (!x_scat && rows <= 16) {
+      launch_dependent(k_hc_rmsnorm_spread<S>, dim3(streams, ceil_div(hidden, 512), rows), dim3(128), L, wide, w,
+                       offset, eps, o, streams, hidden, inv_rms_out);
+      return;
+    }
+    const auto run = [&](auto kernel) {
+      launch_dependent(kernel, dim3(streams, rows), dim3(128), L, x_scat, inject, wide, wide_copy, w, offset, eps, o,
+                       streams, hidden, inv_rms_out);
+    };
+    if (hidden <= 2048) run(k_hc_scatter_rmsnorm<S, 4>);
+    else if (hidden <= 2560) run(k_hc_scatter_rmsnorm<S, 5>);
+    else run(k_hc_scatter_rmsnorm<S, 8>);
+  });
 }
 
 void hc_moe_scatter(const float* down_buf, const float* ew, int top_k, const float* moe_input,
                     const float* shared_router, const float* shared_expert, float* x, const float* inject, float* wide,
                     float* wide_copy, int rows, int streams, int hidden, const Launch& L) {
   if (rows <= 0) return;
-  const uintptr_t bits = reinterpret_cast<uintptr_t>(down_buf) | reinterpret_cast<uintptr_t>(moe_input) |
-                         reinterpret_cast<uintptr_t>(shared_router) | reinterpret_cast<uintptr_t>(shared_expert) |
-                         reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(wide) |
-                         reinterpret_cast<uintptr_t>(wide_copy);
   if (!down_buf || !ew || !moe_input || !shared_router || !shared_expert || !x || !inject || !wide || streams <= 0 ||
-      hidden <= 0 || (hidden & 3) != 0 || top_k <= 0 || top_k > kMoeRouteMaxTopK || (bits & 15u) != 0)
-    throw std::invalid_argument("hc_moe_scatter: unaligned pointers or unsupported dimensions");
+      top_k <= 0 || top_k > kMoeRouteMaxTopK)
+    throw std::invalid_argument("hc_moe_scatter: unsupported dimensions");
+  need_fours("hc_moe_scatter", hidden, {down_buf, moe_input, shared_router, shared_expert, x, wide, wide_copy});
   const int H4 = hidden >> 2;
   for (int at = 0; at < rows;) {
     const int count = std::min(rows - at, kMaxGridY);
@@ -2246,37 +1348,17 @@ void hc_moe_scatter_rmsnorm(const float* down_buf, const float* ew, int top_k, c
                             int streams, int hidden, const Launch& L, bool stage, bool q8, float* inv_rms_out,
                             bool inputs_ahead) {
   if (rows <= 0) return;
-  const uintptr_t bits = reinterpret_cast<uintptr_t>(down_buf) | reinterpret_cast<uintptr_t>(moe_input) |
-                         reinterpret_cast<uintptr_t>(shared_router) | reinterpret_cast<uintptr_t>(shared_expert);
   if (!down_buf || !ew || !moe_input || !shared_router || !shared_expert || !inject || !wide || !w || streams <= 0 ||
-      hidden <= 0 || hidden > 2048 || (hidden & 3) != 0 || top_k <= 0 || top_k > kMoeRouteMaxTopK ||
-      (bits & 15u) != 0)
-    throw std::invalid_argument("hc_moe_scatter_rmsnorm: unaligned pointers or unsupported dimensions");
-  if (stage && q8 && hidden % 32 != 0)
-    throw std::runtime_error("hc_moe_scatter_rmsnorm: Q8 staging requires hidden multiple of 32");
-  if (!stage && !hc_norm)
-    throw std::runtime_error("hc_moe_scatter_rmsnorm: no output (hc_norm null and nothing staged)");
-  Out o{};
-  if (stage) {
-    o = split_out(L, rows, streams * hidden, q8);
-    o.also = hc_norm;
-  } else {
-    o.y = hc_norm;
-  }
-  const NormStage st = norm_stage_of(o);
-  if (norm_aligned(wide, 16) && norm_aligned(wide_copy, 16) && norm_aligned(w, 16) &&
-      norm_out_aligned_vec4(o, st, streams * hidden, hidden)) {
-    norm_stage_visit(st, [&](auto s_tag) {
-      constexpr NormStage S = decltype(s_tag)::value;
-      launch_dependent(inputs_ahead ? k_hc_moe_scatter_rmsnorm_vec4<true, S> : k_hc_moe_scatter_rmsnorm_vec4<false, S>,
-                       dim3(streams, rows), dim3(128), L, down_buf, ew, top_k, moe_input, shared_router, shared_expert,
-                       inject, wide, wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
-    });
-    return;
-  }
-  launch_dependent(inputs_ahead ? k_hc_moe_scatter_rmsnorm<true> : k_hc_moe_scatter_rmsnorm<false>,
-                   dim3(streams, rows), dim3(512), L, down_buf, ew, top_k, moe_input, shared_router, shared_expert,
-                   inject, wide, wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
+      hidden > 2048 || top_k <= 0 || top_k > kMoeRouteMaxTopK)
+    throw std::invalid_argument("hc_moe_scatter_rmsnorm: unsupported dimensions");
+  need_fours("hc_moe_scatter_rmsnorm", hidden, {down_buf, moe_input, shared_router, shared_expert, wide, wide_copy, w});
+  const Out o = hc_norm_out("hc_moe_scatter_rmsnorm", L, rows, streams, hidden, stage, q8, hc_norm);
+  norm_stage_visit(need_norm_stage("hc_moe_scatter_rmsnorm", o, streams * hidden, hidden), [&](auto stage_of) {
+    constexpr NormStage S = decltype(stage_of)::value;
+    launch_dependent(inputs_ahead ? k_hc_moe_scatter_rmsnorm<true, S> : k_hc_moe_scatter_rmsnorm<false, S>,
+                     dim3(streams, rows), dim3(128), L, down_buf, ew, top_k, moe_input, shared_router, shared_expert,
+                     inject, wide, wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
+  });
 }
 
 void hc_down_silu_q8(const BlockMat& down_q8, const BlockMat* inject_q8, const bf16* inject_bf16, const float* hc_norm,
@@ -2539,687 +1621,19 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
 }
 
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
-                       cudaStream_t st, const float* base, const Launch* L) {
+                       const Launch& L, const float* base) {
   if (rows <= 0 || hidden <= 0) return;
-  const uintptr_t px = reinterpret_cast<uintptr_t>(x);
-  const uintptr_t pi = reinterpret_cast<uintptr_t>(input);
-  const uintptr_t pr = reinterpret_cast<uintptr_t>(router);
-  const uintptr_t pe = reinterpret_cast<uintptr_t>(expert);
-  const uintptr_t pb = reinterpret_cast<uintptr_t>(base);
-  const bool vec4 = (hidden & 3) == 0 && ((px | pi | pr | pe | pb) & 15u) == 0;
+  need_fours("shared_expert_add", hidden, {x, input, router, expert, base});
+  const auto at = [](const float* p) { return reinterpret_cast<uintptr_t>(p); };
   const size_t span = size_t(rows) * size_t(hidden) * sizeof(float);
-  const bool disjoint = (px + span <= pi) || (pi + span <= px);
-  auto run = [&](auto kernel, dim3 grid, float* xr, const float* ir, const float* er, const float* br) {
-    if (L) launch_dependent(kernel, grid, dim3(512), *L, xr, ir, router, er, br, hidden);
-    else kernel<<<grid, 512, 0, st>>>(xr, ir, router, er, br, hidden);
+  const bool disjoint = at(x) + span <= at(input) || at(input) + span <= at(x);
+  const auto run = [&](auto kernel, dim3 grid, size_t first) {
+    const float *in = input + first, *shared = expert + first, *from = base ? base + first : nullptr;
+    launch_dependent(kernel, grid, dim3(512), L, x + first, in, router, shared, from, hidden);
   };
-  if (vec4) {
-    if (disjoint && hidden > 2048) {
-      const int gx = ceil_div(hidden, 2048);
-      for (int at = 0; at < rows;) {
-        const int count = std::min(rows - at, kMaxGridY);
-        const size_t off = size_t(at) * size_t(hidden);
-        run(k_shared_add_vec4<true>, dim3(gx, count), x + off, input + off, expert + off, base ? base + off : nullptr);
-        at += count;
-      }
-    } else {
-      run(k_shared_add_vec4<false>, dim3(rows), x, input, expert, base);
-    }
-    return;
-  }
-  run(k_shared_add_scalar, dim3(rows), x, input, expert, base);
+  if (!disjoint || hidden <= 2048) return run(k_shared_add<false>, dim3(rows), 0);
+  for (int r = 0; r < rows; r += kMaxGridY)  // a wide row's values over several blocks
+    run(k_shared_add<true>, dim3(ceil_div(hidden, 2048), std::min(rows - r, kMaxGridY)), size_t(r) * size_t(hidden));
 }
 
-bool hc_row_kernel_takes(int rows, int streams, int hidden, const Launch& L) {
-  return rows > FLYX_MAX_ROWS && !L.round_rows && streams >= 1 && streams <= kHcRowMaxStreams && hidden > 0 &&
-         hidden % 32 == 0 && hidden <= kHcRowMaxHidden;
-}
-
-void hc_scatter_rmsnorm_bf16(const float* x_scat, const float* inject, bf16* wide16, const float* w, float offset,
-                             float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L, bool stage,
-                             bool q8, float* inv_rms_out, float* wide_copy) {
-  if (!hc_row_kernel_takes(rows, streams, hidden, L) || !wide16)
-    throw std::logic_error("hc_scatter_rmsnorm_bf16: bf16 streams outside a pass's row kernel");
-  if (!stage && !hc_norm)
-    throw std::runtime_error("hc_scatter_rmsnorm_bf16: no output (hc_norm null and nothing staged)");
-  Out o{};
-  if (stage) {
-    o = split_out(L, rows, streams * hidden, q8);
-    o.also = hc_norm;
-  } else {
-    o.y = hc_norm;
-  }
-  launch_hc_row_norm(x_scat, inject, wide16, wide_copy, w, offset, eps, o, inv_rms_out, rows, streams, hidden, L);
-}
-
-bool hc_scatter_rmsnorm_bf16_row_i8_takes(const float* x_scat, const bf16* wide16, const float* w, int rows,
-                                          int streams, int hidden, const Launch& L, const float* wide_copy) {
-  auto mis = [](const void* p, uintptr_t m) { return (reinterpret_cast<uintptr_t>(p) & (m - 1)) != 0; };
-  if (!hc_row_kernel_takes(rows, streams, hidden, L) || streams > 4 || hidden > 2048) return false;
-  if (!wide16 || !w || !L.scratch || !L.scratch->q8 || !L.scratch->row_scale ||
-      size_t(rows) * size_t(streams) * size_t(hidden) > L.scratch->dispatch_abuf_cap())
-    return false;
-  if (mis(wide16, 8) || mis(w, 16) || mis(L.scratch->q8, 16)) return false;
-  if (x_scat && mis(x_scat, 16)) return false;
-  if (wide_copy && mis(wide_copy, 16)) return false;
-  return true;
-}
-
-void hc_scatter_rmsnorm_bf16_row_i8(const float* x_scat, const float* inject, bf16* wide16, const float* w,
-                                    float offset, float eps, int rows, int streams, int hidden, const Launch& L,
-                                    float* inv_rms_out, float* wide_copy) {
-  if (!hc_scatter_rmsnorm_bf16_row_i8_takes(x_scat, wide16, w, rows, streams, hidden, L, wide_copy) ||
-      (x_scat != nullptr && inject == nullptr))
-    throw std::logic_error("hc_scatter_rmsnorm_bf16_row_i8: shapes, pointers or streams it does not take");
-  launch_dependent(k_hc_row16v_row_i8, dim3(rows), dim3(512), L, x_scat, inject, wide16, w, offset, eps, inv_rms_out,
-                   wide_copy, streams, hidden, L.scratch->q8, L.scratch->row_scale);
-}
-
-namespace {
-__global__ void k_hc_widen_bf16(const bf16* __restrict__ src, float* __restrict__ dst, size_t n) {
-  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = __bfloat162float(src[i]);
-}
-}  // namespace
-
-void hc_widen_bf16(const bf16* src, float* dst, size_t n, cudaStream_t st) {
-  if (n == 0) return;
-  const int blocks = int((n + 255) / 256);
-  k_hc_widen_bf16<<<blocks, 256, 0, st>>>(src, dst, n);
-}
-
-bool hc_moe_scatter_takes(const HcMoeSum& moe, int rows, int streams, int hidden, const Launch& L) {
-  const uintptr_t vec = reinterpret_cast<uintptr_t>(moe.input) | reinterpret_cast<uintptr_t>(moe.router);
-  return hc_row_kernel_takes(rows, streams, hidden, L) && moe.down16 && moe.ew && moe.input && moe.router &&
-         moe.expert && moe.top_k >= 1 && moe.top_k <= kMoeRouteMaxTopK && (hidden & 3) == 0 && (vec & 15u) == 0;
-}
-
-void hc_moe_scatter(const HcMoeSum& moe, const float* inject, float* wide, bf16* wide16, int rows, int streams,
-                    int hidden, const Launch& L) {
-  if (!hc_moe_scatter_takes(moe, rows, streams, hidden, L) || !inject || (wide != nullptr) == (wide16 != nullptr))
-    throw std::logic_error("hc_moe_scatter: shapes, pointers or streams it does not take");
-  HcRowArgs a{};
-  a.inject = inject;
-  a.moe = moe;
-  a.streams = streams;
-  a.hidden = hidden;
-  if (wide16) {
-    a.wide = wide16;
-    launch_hc_row<true, true, false>(a, rows, L);
-  } else {
-    a.wide = wide;
-    launch_hc_row<false, true, false>(a, rows, L);
-  }
-}
-
-void hc_rows_bf16(int phase, const float* x, bf16* wide16, const float* inject, int rows, int streams, int hidden,
-                  cudaStream_t st, float* wide_copy) {
-  if (phase != FLYX_HC_EXPAND && phase != FLYX_HC_SCATTER)
-    throw std::logic_error("hc_rows_bf16: MIX and COLLAPSE read no streams (hc_rows runs them)");
-  if (rows <= 0) return;
-  // Four values a thread where hidden % 4 == 0 and x (16 bytes), the streams (8) and wide_copy (16) are aligned for
-  // them (every row's start then is too).
-  const bool vec = hidden % 4 == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
-                   (reinterpret_cast<uintptr_t>(wide16) & 7u) == 0 &&
-                   (reinterpret_cast<uintptr_t>(wide_copy) & 15u) == 0;
-  for (int at = 0; at < rows;) {
-    const int count = std::min(rows - at, kMaxGridY);
-    const size_t wide_at = size_t(at) * size_t(streams) * size_t(hidden);
-    if (vec) {
-      k_hc_rows16v<<<dim3((hidden / 4 + 255) / 256, count), 256, 0, st>>>(
-          phase, x + size_t(at) * hidden, wide16 + wide_at, inject ? inject + size_t(at) * streams : nullptr, streams,
-          hidden, wide_copy ? wide_copy + wide_at : nullptr);
-      at += count;
-      continue;
-    }
-    k_hc_rows16<<<dim3((hidden + 255) / 256, count), 256, 0, st>>>(
-        phase, x + size_t(at) * hidden, wide16 + wide_at, inject ? inject + size_t(at) * streams : nullptr, streams,
-        hidden, wide_copy ? wide_copy + wide_at : nullptr);
-    at += count;
-  }
-}
-
-void tap_hc_mean_bf16(const bf16* wide16, int H, int streams, float* feats, int ld_feats, int slot, int rows,
-                      cudaStream_t st) {
-  if (rows <= 0) return;
-  k_tap_hc_mean16<<<rows, 256, 0, st>>>(wide16, H, streams, feats, ld_feats, slot);
-}
-
-// ---- HC READ and WRITE (NemoChonk's wide residual) ------------------------------------------------------------------
-// Every read and write runs one helper for a value's term and one for a row's norm, so hc_write_read gives each value
-// and row the instructions of hc_write and hc_read.
-namespace {
-
-// A read's next term: m + w x, the product rounded once into the sum.  A value's streams are summed in order from -0.
-__device__ __forceinline__ float hc_read_term(float w, float x, float m) { return __fmaf_rn(w, x, m); }
-// A write's stream value: w x + r X, the product r X rounded first.
-__device__ __forceinline__ float hc_write_value(float w, float x, float r, float X) {
-  return __fmaf_rn(w, x, __fmul_rn(r, X));
-}
-
-// block512_sum's tree on a reduction's own shared array (two reductions of a block need no barrier between them).
-__device__ __forceinline__ float hc_block512_sum(float v, float (&sh)[16]) {
-  const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
-  v = warp_sum(v);
-  if (lane == 0) sh[warp] = v;
-  __syncthreads();
-  return warp_sum(lane < 16 ? sh[lane] : 0.f);
-}
-
-// 1 / rms of a row's n values in rows.cu's rms_inv order: a thread's values at threadIdx.x + 512 u, the first
-// kNormCache of them held in m, the rest (n > kNormCache * 512) from tail(i); then block512_sum's tree.
-template <class Tail>
-__device__ __forceinline__ float hc_rms_inv(const float (&m)[kNormCache], int n, float eps, float (&sh)[16],
-                                            Tail tail) {
-  float ss = 0.f;
-#pragma unroll
-  for (int u = 0; u < kNormCache; ++u)
-    if (int(threadIdx.x) + u * 512 < n) ss = __fmaf_rn(m[u], m[u], ss);
-  for (int i = int(threadIdx.x) + kNormCache * 512; i < n; i += 512) {
-    const float v = tail(i);
-    ss = __fmaf_rn(v, v, ss);
-  }
-  return rsqrtf(hc_block512_sum(ss, sh) / n + eps);
-}
-
-// A read on the device: its weights and norm (HcRead's), and where its rows go (out, and stage: split_out's Out).
-struct HcReadArgs {
-  const float* w = nullptr;
-  const float* norm_w = nullptr;
-  float offset = 0.f, eps = 0.f;
-  float* out = nullptr;
-  int ld_out = 0;
-  bool stage = false;
-  Out o{nullptr, nullptr, nullptr, nullptr};
-  int8_t* codes = nullptr;     // [rows][n] with row_scale [rows]: the rows in per-row INT8 (HcRead::i8_row)
-  float* row_scale = nullptr;
-};
-
-// Value i of row r of a read, m its sum and inv its row's 1 / rms (w: its norm weight there), to the read's rows.  A
-// warp's 32 lanes put 32 consecutive values together (put_q8's groups).
-__device__ __forceinline__ void hc_read_put(const HcReadArgs& d, int r, int i, int n, float m, float inv, float w) {
-  const float y = d.norm_w ? rms_value<true>(m, inv, d.offset, w) : m;
-  if (d.out) d.out[size_t(r) * d.ld_out + i] = y;
-  if (!d.stage) return;
-  if (d.o.q8) {
-    put_q8(d.o, r, i >> 5, y);
-  } else {
-    const size_t at = size_t(r) * n + i;
-    put(d.o, at, at, y);
-  }
-}
-
-// The norms' weights while the kernel before ends (no kernel writes them), the value u of a thread at threadIdx.x +
-// 512 u.
-template <bool SIDE>
-__device__ __forceinline__ void hc_read_weights(const HcReadArgs& a, const HcReadArgs& b, int n,
-                                                float (&wa)[kNormCache], float (&wb)[kNormCache]) {
-#pragma unroll
-  for (int u = 0; u < kNormCache; ++u) {
-    const int i = int(threadIdx.x) + u * 512;
-    wa[u] = a.norm_w && i < n ? a.norm_w[i] : 0.f;
-    if constexpr (SIDE) wb[u] = b.norm_w && i < n ? b.norm_w[i] : 0.f;
-  }
-}
-
-// A row's reads from its sums (ma, mb: the first kNormCache values a thread; tail_a, tail_b the rest's), out and
-// staged, their norms' reductions ahead of the dependent's start.
-template <bool SIDE, class TailA, class TailB>
-__device__ __forceinline__ void hc_read_finish(const HcReadArgs& a, const HcReadArgs& b, int r, int n,
-                                               const float (&ma)[kNormCache], const float (&mb)[kNormCache],
-                                               const float (&wa)[kNormCache], const float (&wb)[kNormCache],
-                                               TailA tail_a, TailB tail_b) {
-  __shared__ float sh_a[16], sh_b[16];
-  const float inv_a = a.norm_w ? hc_rms_inv(ma, n, a.eps, sh_a, tail_a) : 1.f;
-  float inv_b = 1.f;
-  if constexpr (SIDE) inv_b = b.norm_w ? hc_rms_inv(mb, n, b.eps, sh_b, tail_b) : 1.f;
-  pdl_trigger();  // the next kernel's launch overlaps the stores, its pdl_wait their end
-#pragma unroll
-  for (int u = 0; u < kNormCache; ++u) {
-    const int i = int(threadIdx.x) + u * 512;
-    if (i < n) {
-      hc_read_put(a, r, i, n, ma[u], inv_a, wa[u]);
-      if constexpr (SIDE) hc_read_put(b, r, i, n, mb[u], inv_b, wb[u]);
-    }
-  }
-  for (int i = int(threadIdx.x) + kNormCache * 512; i < n; i += 512) {
-    hc_read_put(a, r, i, n, tail_a(i), inv_a, a.norm_w ? a.norm_w[i] : 0.f);
-    if constexpr (SIDE) hc_read_put(b, r, i, n, tail_b(i), inv_b, b.norm_w ? b.norm_w[i] : 0.f);
-  }
-}
-
-// hc_read of any width and alignment: a block of 512 a row (blockIdx.x), the streams read once for both reads (b:
-// has_side's).
-template <bool SIDE>
-__global__ void __launch_bounds__(512) k_hc_read(const float* wide, int streams, int n, HcReadArgs a, HcReadArgs b) {
-  const int r = int(blockIdx.x);
-  const float* row = wide + size_t(r) * streams * n;
-  float wa[kNormCache], wb[kNormCache];
-  hc_read_weights<SIDE>(a, b, n, wa, wb);
-  pdl_wait();
-  float ma[kNormCache], mb[kNormCache];
-#pragma unroll
-  for (int u = 0; u < kNormCache; ++u) ma[u] = mb[u] = -0.f;
-  for (int s = 0; s < streams; ++s) {
-    const float* xs = row + size_t(s) * n;
-    const float w_a = a.w[s], w_b = SIDE ? b.w[s] : 0.f;
-#pragma unroll
-    for (int u = 0; u < kNormCache; ++u) {
-      const int i = int(threadIdx.x) + u * 512;
-      if (i < n) {
-        const float x = xs[i];
-        ma[u] = hc_read_term(w_a, x, ma[u]);
-        if constexpr (SIDE) mb[u] = hc_read_term(w_b, x, mb[u]);
-      }
-    }
-  }
-  // values past kNormCache * 512 (hidden > 8192): summed again where they are needed
-  auto sum_at = [&](const float* w, int i) {
-    float m = -0.f;
-    for (int s = 0; s < streams; ++s) m = hc_read_term(w[s], row[size_t(s) * n + i], m);
-    return m;
-  };
-  hc_read_finish<SIDE>(a, b, r, n, ma, mb, wa, wb, [&](int i) { return sum_at(a.w, i); },
-                       [&](int i) { return sum_at(b.w, i); });
-}
-
-// hc_write: a value of a row a thread (blockIdx.y the row), its streams in order.
-__global__ void k_hc_write(float* wide, const float* x, int ldx, const float* w, const float* r, int streams, int n) {
-  pdl_trigger();
-  const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x), row = int(blockIdx.y);
-  if (i >= n) return;
-  const float xi = x[size_t(row) * ldx + i];
-  float* X = wide + size_t(row) * streams * n + i;
-  for (int s = 0; s < streams; ++s) X[size_t(s) * n] = hc_write_value(w[s], xi, r[s], X[size_t(s) * n]);
-}
-
-// k_hc_write's values (the same bits) for n % 4 == 0 and rows aligned in fours: a thread four consecutive values, those
-// of kHcWriteAhead streams asked for together; the weights, which no kernel of a round writes, while the kernel before
-// still runs.
-constexpr int kHcWriteAhead = 4;
-__global__ void __launch_bounds__(256) k_hc_write4(float* wide, const float* x, int ldx, const float* __restrict__ w,
-                                                   const float* __restrict__ r, int streams, int n) {
-  const int i = 4 * (int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x)), row = int(blockIdx.y);
-  float wv[kHcWriteAhead], rv[kHcWriteAhead];
-  auto stream_weights = [&](int s0) {
-#pragma unroll
-    for (int k = 0; k < kHcWriteAhead; ++k) {
-      const int s = min(s0 + k, streams - 1);
-      wv[k] = w[s], rv[k] = r[s];
-    }
-  };
-  stream_weights(0);
-  pdl_wait();
-  pdl_trigger();
-  if (i >= n) return;
-  const float4 xi = *reinterpret_cast<const float4*>(x + size_t(row) * ldx + i);
-  float* X = wide + size_t(row) * streams * n + i;
-  for (int s0 = 0; s0 < streams; s0 += kHcWriteAhead) {
-    if (s0) stream_weights(s0);
-    float4 v[kHcWriteAhead];
-#pragma unroll
-    for (int k = 0; k < kHcWriteAhead; ++k)
-      if (s0 + k < streams) v[k] = *reinterpret_cast<const float4*>(X + size_t(s0 + k) * n);
-#pragma unroll
-    for (int k = 0; k < kHcWriteAhead; ++k)
-      if (s0 + k < streams)
-        *reinterpret_cast<float4*>(X + size_t(s0 + k) * n) =
-            make_float4(hc_write_value(wv[k], xi.x, rv[k], v[k].x), hc_write_value(wv[k], xi.y, rv[k], v[k].y),
-                        hc_write_value(wv[k], xi.z, rv[k], v[k].z), hc_write_value(wv[k], xi.w, rv[k], v[k].w));
-  }
-}
-
-// hc_write_read of any width and alignment: k_hc_read's blocks, each value of a row written into the streams before
-// the reads sum it.  x may be a's out: a thread reads its values of x before it writes them, and no other thread reads
-// them.
-template <bool SIDE>
-__global__ void __launch_bounds__(512) k_hc_write_read(float* wide, const float* x, int ldx, const float* ww,
-                                                       const float* rr, int streams, int n, HcReadArgs a,
-                                                       HcReadArgs b) {
-  const int r = int(blockIdx.x);
-  float* row = wide + size_t(r) * streams * n;
-  float wa[kNormCache], wb[kNormCache];
-  hc_read_weights<SIDE>(a, b, n, wa, wb);
-  pdl_wait();
-  float xv[kNormCache], ma[kNormCache], mb[kNormCache];
-#pragma unroll
-  for (int u = 0; u < kNormCache; ++u) {
-    const int i = int(threadIdx.x) + u * 512;
-    xv[u] = i < n ? x[size_t(r) * ldx + i] : 0.f;
-    ma[u] = mb[u] = -0.f;
-  }
-  for (int s = 0; s < streams; ++s) {
-    float* xs = row + size_t(s) * n;
-    const float w_s = ww[s], r_s = rr[s], w_a = a.w[s], w_b = SIDE ? b.w[s] : 0.f;
-#pragma unroll
-    for (int u = 0; u < kNormCache; ++u) {
-      const int i = int(threadIdx.x) + u * 512;
-      if (i < n) {
-        const float v = hc_write_value(w_s, xv[u], r_s, xs[i]);
-        xs[i] = v;
-        ma[u] = hc_read_term(w_a, v, ma[u]);
-        if constexpr (SIDE) mb[u] = hc_read_term(w_b, v, mb[u]);
-      }
-    }
-  }
-  auto none = [](int) { return 0.f; };  // n <= kNormCache * 512: no value past the held ones
-  hc_read_finish<SIDE>(a, b, r, n, ma, mb, wa, wb, none, none);
-}
-
-// ---- the reads four values a thread ----
-
-// Where a read's rows go beside `out`: nowhere, in 8 bits, in put's other forms, or in 8 bits with one scale a row.
-enum class HcStage { None, Q8, Parts, Row };
-
-// The streams a read reads, and for a write before it the written rows ([rows][ldx]), weights and retentions.
-struct HcStreams {
-  float* wide = nullptr;
-  int streams = 0, n = 0;
-  const float* x = nullptr;
-  int ldx = 0;
-  const float *w = nullptr, *r = nullptr;
-};
-
-struct Hc4 {
-  float v[4];
-};
-__device__ __forceinline__ Hc4 hc_load4(const float* p) {
-  const float4 a = *reinterpret_cast<const float4*>(p);
-  return {{a.x, a.y, a.z, a.w}};
-}
-__device__ __forceinline__ void hc_store4(float* p, const Hc4& a) {
-  *reinterpret_cast<float4*>(p) = make_float4(a.v[0], a.v[1], a.v[2], a.v[3]);
-}
-
-// hc_read (WRITE false) and hc_write_read (WRITE) of a row by a block of 128 Q threads (Q 2 or 4) of four consecutive
-// values: the operations of k_hc_read and k_hc_write_read on each value, in their order, and block512_sum's tree, so
-// their bits.  Eight threads hold 32 values side by side, a part of one of the tree's 16 virtual warps (a strand); its
-// part p the values of units U p .. U p + U - 1 (unit u: the row's values 512 u ..), n <= 512 U Q.  A thread asks for
-// the values of AHEAD streams at once and then sums them stream by stream; what no kernel of a round writes (the read
-// weights, the norms') it asks for while the kernel before still runs.
-template <bool WRITE, bool SIDE, HcStage STAGE, int Q, int U, int AHEAD>
-__global__ void __launch_bounds__(128 * Q) k_hc_read4(HcStreams d, HcReadArgs a, HcReadArgs b) {
-  static_assert(Q == 2 || Q == 4);
-  const int r = int(blockIdx.x), lane = int(threadIdx.x) & 31, part = (lane >> 3) & (Q - 1);
-  const int strand = int(threadIdx.x) / (8 * Q), n = d.n, streams = d.streams;
-  const int at = 32 * strand + 4 * (lane & 7) + 512 * U * part;
-  auto has = [&](int u) { return at + 512 * u < n; };
-  // Invalid lanes must not read another lane's cells: a WRITE can update those in place.
-  auto load = [&](const float* p, int u) { return has(u) ? hc_load4(p + at + 512 * u) : Hc4{}; };
-
-  Hc4 ga[U], gb[U];  // the norms' weights
-  auto norm_weights = [&](const HcReadArgs& a, Hc4(&g)[U]) {
-#pragma unroll
-    for (int u = 0; u < U; ++u)
-      if (a.norm_w) g[u] = load(a.norm_w, u);
-  };
-  norm_weights(a, ga);
-  if constexpr (SIDE) norm_weights(b, gb);
-  float wa[AHEAD], wb[AHEAD], ww[AHEAD], wr[AHEAD];
-  auto stream_weights = [&](int s0) {
-#pragma unroll
-    for (int k = 0; k < AHEAD; ++k) {
-      const int s = min(s0 + k, streams - 1);
-      wa[k] = a.w[s];
-      if constexpr (SIDE) wb[k] = b.w[s];
-      if constexpr (WRITE) ww[k] = d.w[s], wr[k] = d.r[s];
-    }
-  };
-  stream_weights(0);
-  pdl_wait();
-  pdl_trigger();
-
-  float* row = d.wide + size_t(r) * streams * n;
-  Hc4 xv[U], ma[U], mb[U];
-#pragma unroll
-  for (int u = 0; u < U; ++u) {
-    ma[u] = mb[u] = {{-0.f, -0.f, -0.f, -0.f}};
-    if constexpr (WRITE) xv[u] = load(d.x + size_t(r) * d.ldx, u);
-  }
-  for (int s0 = 0; s0 < streams; s0 += AHEAD) {
-    if (s0) stream_weights(s0);
-    Hc4 X[AHEAD][U];
-#pragma unroll
-    for (int k = 0; k < AHEAD; ++k)
-#pragma unroll
-      for (int u = 0; u < U; ++u) X[k][u] = load(row + size_t(min(s0 + k, streams - 1)) * n, u);
-#pragma unroll
-    for (int k = 0; k < AHEAD; ++k) {
-      if (s0 + k >= streams) break;
-#pragma unroll
-      for (int u = 0; u < U; ++u) {
-        Hc4 v = X[k][u];
-        if constexpr (WRITE) {
-#pragma unroll
-          for (int e = 0; e < 4; ++e) v.v[e] = hc_write_value(ww[k], xv[u].v[e], wr[k], v.v[e]);
-          if (has(u)) hc_store4(row + size_t(s0 + k) * n + at + 512 * u, v);
-        }
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          ma[u].v[e] = hc_read_term(wa[k], v.v[e], ma[u].v[e]);
-          if constexpr (SIDE) mb[u].v[e] = hc_read_term(wb[k], v.v[e], mb[u].v[e]);
-        }
-      }
-    }
-  }
-
-  float inv_a = 1.f, inv_b = 1.f;
-  if (a.norm_w || (SIDE && b.norm_w)) {
-    constexpr int R = SIDE ? 2 : 1;
-    __shared__ float sh[R][16];
-    float ss[R][4] = {};
-#pragma unroll
-    for (int u = 0; u < U; ++u)
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {  // a value past n adds nothing
-        if (!has(u)) ma[u].v[e] = 0.f;
-        if constexpr (SIDE)
-          if (!has(u)) mb[u].v[e] = 0.f;
-      }
-    // a virtual lane's sum over its units in order: each part goes on from the one before it (after step q part q's
-    // sums are right, the others' of no use)
-#pragma unroll
-    for (int q = 0; q < Q; ++q)
-#pragma unroll
-      for (int k = 0; k < R; ++k)
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          if (q) ss[k][e] = __shfl_sync(0xffffffffu, ss[k][e], lane - 8);
-#pragma unroll
-          for (int u = 0; u < U; ++u) {
-            const float m = k ? mb[u].v[e] : ma[u].v[e];
-            ss[k][e] = __fmaf_rn(m, m, ss[k][e]);
-          }
-        }
-#pragma unroll
-    for (int k = 0; k < R; ++k) {  // block512_sum's tree: lane xors 4, 2, 1, then a thread's own four lanes
-#pragma unroll
-      for (int off = 4; off >= 1; off >>= 1)
-#pragma unroll
-        for (int e = 0; e < 4; ++e) ss[k][e] = __fadd_rn(ss[k][e], __shfl_xor_sync(0xffffffffu, ss[k][e], off));
-      if (part == Q - 1 && (lane & 7) == 0)
-        sh[k][strand] = __fadd_rn(__fadd_rn(ss[k][0], ss[k][2]), __fadd_rn(ss[k][1], ss[k][3]));
-    }
-    __syncthreads();
-    auto inverse = [&](const float(&sums)[16], float eps) {
-      return rsqrtf(warp_sum(lane < 16 ? sums[lane] : 0.f) / n + eps);
-    };
-    if (a.norm_w) inv_a = inverse(sh[0], a.eps);
-    if constexpr (SIDE)
-      if (b.norm_w) inv_b = inverse(sh[1], b.eps);
-  }
-
-  auto normed = [](Hc4 m, float inv, const HcReadArgs& a, const Hc4& g) {
-    if (!a.norm_w) return m;
-#pragma unroll
-    for (int e = 0; e < 4; ++e) m.v[e] = rms_value<true>(m.v[e], inv, a.offset, g.v[e]);
-    return m;
-  };
-  Hc4 ya[U];
-#pragma unroll
-  for (int u = 0; u < U; ++u) ya[u] = normed(ma[u], inv_a, a, ga[u]);
-  if constexpr (STAGE == HcStage::Row) {  // k_i8_row_quant_f32's steps: the row's largest magnitude, then the codes
-    __shared__ float most[4 * Q];
-    float m = 0.f;
-#pragma unroll
-    for (int u = 0; u < U; ++u)
-      if (has(u))
-#pragma unroll
-        for (int e = 0; e < 4; ++e) m = fmaxf(m, fabsf(ya[u].v[e]));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    if (lane == 0) most[int(threadIdx.x) >> 5] = m;
-    __syncthreads();
-#pragma unroll
-    for (int w = 0; w < 4 * Q; ++w) m = fmaxf(m, most[w]);
-    const float dg = q8_scale_of(m);
-    if (threadIdx.x == 0) a.row_scale[r] = dg;
-#pragma unroll
-    for (int u = 0; u < U; ++u) {
-      if (!has(u)) continue;
-      int p[4];
-      q8_of_group(ya[u].v, dg, p);
-      uint32_t word = 0;
-#pragma unroll
-      for (int e = 0; e < 4; ++e) word |= uint32_t(uint8_t(int8_t(p[e]))) << (8 * e);
-      *reinterpret_cast<uint32_t*>(a.codes + size_t(r) * n + at + 512 * u) = word;
-    }
-  }
-#pragma unroll
-  for (int u = 0; u < U; ++u) {
-    const int i = at + 512 * u;
-    const Hc4& y = ya[u];
-    if (a.out && has(u)) hc_store4(a.out + size_t(r) * a.ld_out + i, y);
-    if constexpr (STAGE == HcStage::Q8) {
-      put_q8_quad_norm<false, false>(a.o, r, i >> 5, y.v[0], y.v[1], y.v[2], y.v[3], has(u));
-    } else if constexpr (STAGE == HcStage::Parts) {
-      if (has(u)) {
-        const size_t p = size_t(r) * n + i;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) put(a.o, p + e, p + e, y.v[e]);
-      }
-    }
-    if constexpr (SIDE)
-      if (has(u)) hc_store4(b.out + size_t(r) * b.ld_out + i, normed(mb[u], inv_b, b, gb[u]));
-  }
-}
-
-// Whether k_hc_read4 takes the shape: n % 4 == 0 and at most 8192, fours aligned to 16 bytes in every row (x, the
-// streams, both outputs, the norm weights; 8-bit rows of 32 n' to 4).
-template <bool WRITE>
-bool hc_read4_takes(const HcStreams& d, const HcReadArgs& a, const HcReadArgs& b, bool side) {
-  auto fours = [](const float* p, int ld) { return norm_aligned(p, 16) && ld % 4 == 0; };
-  return !(d.n % 4 || d.n > 8192 || !fours(d.wide, 0) || !fours(a.norm_w, 0) || !fours(a.out, a.ld_out) ||
-           (WRITE && !fours(d.x, d.ldx)) || (a.stage && a.o.q8 && (d.n % 32 || !norm_aligned(a.o.q8, 4))) ||
-           !norm_aligned(a.codes, 4) || (side && (!fours(b.norm_w, 0) || !fours(b.out, b.ld_out))));
-}
-
-// Launches k_hc_read4 where it takes the shape.  False: nothing launched, the kernels of a value a thread take it
-// (never a read with codes: hc_read_i8_row_takes).
-template <bool WRITE>
-bool launch_hc_read4(const HcStreams& d, const HcReadArgs& a, const HcReadArgs& b, bool side, int rows,
-                     const Launch& L) {
-  if (!hc_read4_takes<WRITE>(d, a, b, side)) {
-    if (a.codes) throw std::logic_error("flyx-cuda: a hyper-connection read's per-row INT8 rows, not taken");
-    return false;
-  }
-  auto launch = [&](auto has_side, auto stage) {
-    constexpr bool SIDE = decltype(has_side)::value;
-    constexpr HcStage STAGE = decltype(stage)::value;
-    auto run = [&](auto kernel, int threads) { launch_dependent(kernel, dim3(rows), dim3(threads), L, d, a, b); };
-    // three units a thread; 8192 values: four, and fewer streams in flight (its registers)
-    if (d.n <= 3072) run(k_hc_read4<WRITE, SIDE, STAGE, 2, 3, 3>, 256);
-    else if (d.n <= 6144) run(k_hc_read4<WRITE, SIDE, STAGE, 4, 3, 3>, 512);
-    else run(k_hc_read4<WRITE, SIDE, STAGE, 4, 4, 2>, 512);
-  };
-  auto staged = [&](auto has_side) {
-    if (a.codes) launch(has_side, std::integral_constant<HcStage, HcStage::Row>{});
-    else if (!a.stage) launch(has_side, std::integral_constant<HcStage, HcStage::None>{});
-    else if (a.o.q8) launch(has_side, std::integral_constant<HcStage, HcStage::Q8>{});
-    else launch(has_side, std::integral_constant<HcStage, HcStage::Parts>{});
-  };
-  if (side) return staged(std::true_type{}), true;
-  return staged(std::false_type{}), true;
-}
-
-HcReadArgs hc_read_args(const HcRead& d, int rows, int n, const Launch& L, const char* what) {
-  if (!d.w || (!d.out && !d.stage && !d.i8_row))
-    throw std::runtime_error(std::string(what) + ": a read without weights or rows");
-  if (d.stage && d.i8_row) throw std::runtime_error(std::string(what) + ": a read staged both ways");
-  if (d.stage && d.q8 && n % 32) throw std::runtime_error(std::string(what) + ": 8-bit staging needs hidden % 32 == 0");
-  HcReadArgs a;
-  a.w = d.w;
-  a.norm_w = d.norm_w;
-  a.offset = d.offset;
-  a.eps = d.eps;
-  a.out = d.out;
-  a.ld_out = d.ld_out;
-  a.stage = d.stage;
-  if (d.stage) a.o = split_out(L, rows, n, d.q8);
-  if (d.i8_row) a.codes = L.scratch->q8, a.row_scale = L.scratch->row_scale;
-  return a;
-}
-HcReadArgs hc_side_args(const HcRead* side, int rows, int n, const Launch& L, const char* what) {
-  if (!side) return HcReadArgs{};
-  HcRead s = *side;
-  s.stage = s.i8_row = false;  // the side rows' reader (an MoE's routed experts) stages them itself
-  return hc_read_args(s, rows, n, L, what);
-}
-
-}  // namespace
-
-void hc_read(const float* wide, int rows, int streams, int hidden, const HcRead& main, const HcRead* side,
-             const Launch& L) {
-  if (rows <= 0 || hidden <= 0) return;
-  if (streams < 1) throw std::runtime_error("hc_read: no streams");
-  const HcReadArgs a = hc_read_args(main, rows, hidden, L, "hc_read");
-  const HcReadArgs b = hc_side_args(side, rows, hidden, L, "hc_read (side)");
-  HcStreams d;
-  d.wide = const_cast<float*>(wide);  // read alone
-  d.streams = streams;
-  d.n = hidden;
-  if (launch_hc_read4<false>(d, a, b, side != nullptr, rows, L)) return;
-  if (side) launch_dependent(k_hc_read<true>, dim3(rows), dim3(512), L, wide, streams, hidden, a, b);
-  else launch_dependent(k_hc_read<false>, dim3(rows), dim3(512), L, wide, streams, hidden, a, b);
-}
-
-bool hc_read_i8_row_takes(const float* wide, const float* x, int ldx, int hidden, const HcRead& main,
-                          const HcRead* side, const Launch& L) {
-  if (!main.i8_row || !L.scratch || !L.scratch->q8 || !L.scratch->row_scale) return false;
-  const HcReadArgs a = hc_read_args(main, 1, hidden, L, "hc_read"), b = hc_side_args(side, 1, hidden, L, "hc_read");
-  const HcStreams d{const_cast<float*>(wide), 1, hidden, x, ldx, nullptr, nullptr};
-  return x ? hc_read4_takes<true>(d, a, b, side != nullptr) : hc_read4_takes<false>(d, a, b, side != nullptr);
-}
-
-void hc_write(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams, int hidden,
-              cudaStream_t st, const Launch* L) {
-  if (rows <= 0 || hidden <= 0 || streams <= 0) return;
-  const bool fours = hidden % 4 == 0 && ldx % 4 == 0 && norm_aligned(wide, 16) && norm_aligned(x, 16);
-  for (int at = 0; at < rows;) {
-    const int count = std::min(rows - at, kMaxGridY);
-    float* X = wide + size_t(at) * streams * hidden;
-    const float* row = x + size_t(at) * ldx;
-    if (fours)
-      launch_dependent_if(L && opts(*L).pdl, k_hc_write4, dim3(ceil_div(hidden, 1024), count), dim3(256), 0, -1, st, X,
-                          row, ldx, w, r, streams, hidden);
-    else
-      k_hc_write<<<dim3(ceil_div(hidden, 256), count), 256, 0, st>>>(X, row, ldx, w, r, streams, hidden);
-    at += count;
-  }
-}
-
-bool hc_write_read(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams,
-                   int hidden, const HcRead& main, const HcRead* side, const Launch& L) {
-  if (hidden > kNormCache * 512 || streams < 1) return false;
-  if (rows <= 0 || hidden <= 0) return true;
-  const HcReadArgs a = hc_read_args(main, rows, hidden, L, "hc_write_read");
-  const HcReadArgs b = hc_side_args(side, rows, hidden, L, "hc_write_read (side)");
-  const HcStreams d{wide, streams, hidden, x, ldx, w, r};
-  if (launch_hc_read4<true>(d, a, b, side != nullptr, rows, L)) return true;
-  if (side)
-    launch_dependent(k_hc_write_read<true>, dim3(rows), dim3(512), L, wide, x, ldx, w, r, streams, hidden, a, b);
-  else
-    launch_dependent(k_hc_write_read<false>, dim3(rows), dim3(512), L, wide, x, ldx, w, r, streams, hidden, a, b);
-  return true;
-}
 }  // namespace flyx::cuda

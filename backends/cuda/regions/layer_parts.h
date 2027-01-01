@@ -114,7 +114,7 @@ inline NormAhead input_norm(const AttnBlock* a) {
 bool gdn_q8_in16_takes(const GdnBlock& g, int H, int R, const Launch& L);
 
 // attention.cpp
-// An attention block's indexer as indexed_attention.cu's launchers take it: QSA's, or DSA's with its key
+// An attention block's indexer as the launchers of launchers/qsa.cuh take it: QSA's, or DSA's with its key
 // LayerNorm, key bits and head weights' scale 1 / sqrt(dim heads).  With the rows' index_proj and proj (null: none, for
 // compact_index), a DSA row's head weights are index_proj's columns after the queries (dsa_inputs) and its key proj's
 // last (index_k's rows of w_in).

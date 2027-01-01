@@ -623,7 +623,7 @@ __global__ void k_fill_index_raw(float* raw, int raw_ring, int dim, uint32_t see
 //   [store=exact|q4_0|k8v4] [nh=16] [nkv=2] [hd=256] [keep=512] [decode_tc=-1|0|1|2|3]
 //   [union=auto|off|f16|e4m3] [q8=1]:
 // QSA (indexed attention, kernels/indexed_attention.cu) per layer at 6K..1M positions.
-// decode_tc: qsa_selected_attention's decode_tc_parts for a round's attention (-1 the backend's choice, 0 the float32
+// decode_tc: QsaAttend::tc_parts for a round's attention (-1 the backend's choice, 0 the float32
 // kernel, which a rounded store always takes).  stages=1: a round's attention alone on the float32 kernel (att), on one
 // binary16 part (att_tc1) and on three (att_tc3).  union: the layer under that qsa_union form.  q8=1: a prompt pass's
 // output rows in 8 bits, staged after it ("+stage_q8") and written by the pass itself ("fused q8").
@@ -791,10 +791,10 @@ void bench_qsa(int argc, char** argv) {
       const double us = 1e3 * time_ms(
                                   [&] {
                                     k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f, 2.f);
-                                    indexed_attention(ix, proj, cache, scores, stride, selected, q, kv, nh, nkv, hd,
-                                                      gate, nh * hd, out, rows, P, nullptr, st, tile, part,
-                                                      kQsaDecodeSplits, prefill_tc, sel_scratch, qsa_ptr,
-                                                      prefill_tc ? 0 : decode_tc, att_tile);
+                                    indexed_attention(ix, proj, cache, {scores, stride, selected, sel_scratch, tile},
+                                                      {q, kv, nh, nkv, hd, gate, nh * hd, out}, rows, P, nullptr,
+                                                      {part, kQsaDecodeSplits, prefill_tc, prefill_tc ? 0 : decode_tc},
+                                                      Launch{st}, att_tile, qsa_ptr);
                                   },
                                   iters);
       std::printf(" rows %4d %10.1f us |", rows, us - fill);
@@ -808,10 +808,11 @@ void bench_qsa(int argc, char** argv) {
           return 1e3 * time_ms(
                            [&] {
                              k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f, 2.f);
-                             indexed_attention(ix, proj, cache, scores, stride, selected, q, kv, nh, nkv, hd, gate,
-                                               nh * hd, out, rows, P, nullptr, st, tile, part, kQsaDecodeSplits,
-                                               prefill_tc, sel_scratch, qsa_ptr, prefill_tc ? 0 : decode_tc,
-                                               att_tile, &ul, fused_q8);
+                             indexed_attention(ix, proj, cache, {scores, stride, selected, sel_scratch, tile},
+                                               {q, kv, nh, nkv, hd, gate, nh * hd, out}, rows, P, nullptr,
+                                               {part, kQsaDecodeSplits, prefill_tc, prefill_tc ? 0 : decode_tc,
+                                                fused_q8},
+                                               ul, att_tile, qsa_ptr);
                              if (staged_q8) blocks_stage(out, nh * hd, nh * hd, rows, ul, true);
                            },
                            iters) -
@@ -827,7 +828,7 @@ void bench_qsa(int argc, char** argv) {
             1e3 * time_ms(
                       [&] {
                         k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f, 2.f);
-                        qsa_write_index(ix, proj, cache, rows, P, nullptr, st);
+                        qsa_write_index(ix, proj, cache, rows, P, nullptr, Launch{st});
                       },
                       iters) -
             fill;
@@ -835,8 +836,8 @@ void bench_qsa(int argc, char** argv) {
             1e3 * time_ms(
                       [&] {
                         for (int f = 0; f < rows; f += tile)
-                          qsa_score_and_select(ix, proj, cache, f, std::min(tile, rows - f), scores, stride, selected,
-                                               P, nullptr, st, prefill_tc, sel_scratch);
+                          qsa_score_and_select(ix, proj, cache, {f, std::min(tile, rows - f), P},
+                                               {scores, stride, selected, sel_scratch}, Launch{st}, prefill_tc);
                       },
                       iters);
         // The scores and the select alone (sel: every tile selects over the scores the last scored tile left, whose
@@ -844,15 +845,16 @@ void bench_qsa(int argc, char** argv) {
         const double sc_us = 1e3 * time_ms(
                                        [&] {
                                          for (int f = 0; f < rows; f += tile)
-                                           qsa_score_groups(ix, proj, cache, f, std::min(tile, rows - f), scores,
-                                                            stride, P, nullptr, st, prefill_tc);
+                                           qsa_score_groups(ix, proj, cache, {f, std::min(tile, rows - f), P}, scores,
+                                                            stride, Launch{st}, prefill_tc);
                                        },
                                        iters);
         const double sel_us = 1e3 * time_ms(
                                         [&] {
                                           for (int f = 0; f < rows; f += tile)
-                                            qsa_select_groups(ix, scores, stride, selected, f,
-                                                              std::min(tile, rows - f), P, nullptr, st, sel_scratch);
+                                            qsa_select_groups(ix, scores, stride, selected,
+                                                              {f, std::min(tile, rows - f), P}, Launch{st},
+                                                              sel_scratch);
                                         },
                                         iters);
         QsaExactWindow ew{};
@@ -869,18 +871,18 @@ void bench_qsa(int argc, char** argv) {
                              for (int f = 0; f < rows; f += att_tile) {
                                const int n = std::min(att_tile, rows - f);
                                if (!qsa_ptr) {
-                                 qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, nh * hd, out, f, n, P,
-                                                        nullptr, st, part, kQsaDecodeSplits, prefill_tc, nullptr, {},
-                                                        {}, tc_parts, nullptr, false, rows);
+                                 qsa_selected_attention(ix, selected, {q, kv, nh, nkv, hd, gate, nh * hd, out},
+                                                        {f, n, P, nullptr, rows},
+                                                        {part, kQsaDecodeSplits, prefill_tc, tc_parts}, Launch{st});
                                } else {
                                  for (int at = 0; at < n; at += kQsaCacheTile) {
                                    const int m = std::min(kQsaCacheTile, n - at);
                                    const int* rsel = selected + size_t(at) * ix.keep;
                                    qsa_prepare(*qsa_ptr, rsel, f + at, m, rows, kv, P, nullptr, st);
-                                   qsa_selected_attention(ix, rsel, q, kv, nh, nkv, hd, gate, nh * hd, out, f + at, m,
-                                                          P, nullptr, st, part, kQsaDecodeSplits, prefill_tc,
-                                                          qsa_ptr->map, qsa_ptr->spill, ew, tc_parts, nullptr, false,
-                                                          rows);
+                                   qsa_selected_attention(ix, rsel, {q, kv, nh, nkv, hd, gate, nh * hd, out},
+                                                          {f + at, m, P, nullptr, rows},
+                                                          {part, kQsaDecodeSplits, prefill_tc, tc_parts}, Launch{st},
+                                                          {qsa_ptr->map, qsa_ptr->spill, ew});
                                  }
                                }
                              }
@@ -971,14 +973,16 @@ void bench_dsa(int argc, char** argv) {
       return 1e3 * time_ms(
                        [&] {
                          if (score && select) {
-                           qsa_score_and_select(ix, proj, cache, 0, rows, scores, stride, selected, P, nullptr, st, prefill,
-                                                scratch, &l, tile, lend ? out : nullptr, output * sizeof(float));
+                           qsa_score_and_select(ix, proj, cache, {0, rows, P},
+                                                {scores, stride, selected, scratch, tile, lend ? out : nullptr,
+                                                 output * sizeof(float)},
+                                                l, prefill);
                            return;
                          }
                          for (int f = 0; f < rows; f += tile) {
                            const int n = std::min(tile, rows - f);
-                           if (score) qsa_score_groups(ix, proj, cache, f, n, scores, stride, P, nullptr, st, prefill, &l);
-                           else qsa_select_groups(ix, scores, stride, selected, f, n, P, nullptr, st, scratch, &l);
+                           if (score) qsa_score_groups(ix, proj, cache, {f, n, P}, scores, stride, l, prefill);
+                           else qsa_select_groups(ix, scores, stride, selected, {f, n, P}, l, scratch);
                          }
                        },
                        iters);
@@ -986,7 +990,7 @@ void bench_dsa(int argc, char** argv) {
     const double sc = us(own, true, false), sel = us(own, false, true), both = us(own, true, true);
     std::printf("%9d %5d | %10.1f %10.1f %10.1f | ", ctx, tile, sc, sel, both);
     const Launch fp8_launch{st, &g_bench_scratch, &fp8};
-    if (!fp8_cores || !dsa_fp8_takes(ix, proj, cache, nullptr, prefill, &fp8_launch)) {
+    if (!fp8_cores || !dsa_fp8_takes(ix, proj, cache, nullptr, prefill, fp8_launch)) {
       std::printf("%10s %10s %10s | %6s\n", "-", "-", "-", "-");
       continue;
     }

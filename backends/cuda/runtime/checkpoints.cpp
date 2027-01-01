@@ -723,7 +723,7 @@ int seq_limits(flyx_seq* s, int32_t prompt_end, flyx_seq_limits* out) {
   out->max_snap_lag = s->snap_lag();
   out->checkpoint_floor = s->dring.checkpoint_floor(prompt_end);
   // A prompt pass reads the bound decode layout's weights where its rounds do, and stages the pageable experts its rows
-  // route to into the group tables as they do (MoeRun::paged_experts): none where they run experts or dense layers on
+  // route to into the group tables as they do (MoeRun::stage_pageable): none where they run experts or dense layers on
   // the CPU, stream dense layers through the decode dense ring (rounds alone), or keep pageable experts or the expert
   // cache in a layer whose prompt GEMMs do not all read the tables (paged_pass_reads_tables).
   std::shared_lock residency(s->m->residency_mu);

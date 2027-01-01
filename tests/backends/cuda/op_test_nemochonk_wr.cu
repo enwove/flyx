@@ -107,7 +107,7 @@ void hc_read_write_case(int D, int rows, int S) {
   const auto side_bits = bytes_of(side2, n_x);
   expect(at("hc_read (the side read's weights)", D, rows, S), down(side2, n_x), want_side, 1e-5);
   copy_on_device(wide, dX, n_wide);
-  hc_write(wide, dx, D, dww, drt, rows, S, D, 0);
+  hc_write(wide, dx, D, dww, drt, rows, S, D, {});
   expect(at("hc_write", D, rows, S), down(wide, n_wide), wide_written, 1e-6);
   const auto written_bits = bytes_of(wide, n_wide);
 
@@ -123,15 +123,15 @@ void hc_read_write_case(int D, int rows, int S) {
     copy_on_device(wide, dX, n_wide);
     poison(y2, n_x);
     poison(side2, n_x);
-    hc_write(wide, dx, D, dww, drt, rows, S, D, 0);
+    hc_write(wide, dx, D, dww, drt, rows, S, D, {});
     const HcRead side2_read{dws, dsnw, 0.f, e, side2, D};
     hc_read(wide, rows, S, D, HcRead{dwr, dnw, off, e, y2, D}, with_side ? &side2_read : nullptr, TL);
     copy_on_device(wide2, dX, n_wide);
     poison(y, n_x);
     poison(side, n_x);
-    const bool took = hc_write_read(wide2, dx, D, dww, drt, rows, S, D, read, with_side ? &side_read : nullptr, TL);
+    hc_write_read(wide2, dx, D, dww, drt, rows, S, D, read, with_side ? &side_read : nullptr, TL);
     const auto fused_wide = bytes_of(wide2, n_wide);
-    const bool same = took && fused_wide == bytes_of(wide, n_wide) && fused_wide == written_bits &&
+    const bool same = fused_wide == bytes_of(wide, n_wide) && fused_wide == written_bits &&
                       bytes_of(y, n_x) == bytes_of(y2, n_x) &&
                       (!with_side || bytes_of(side, n_x) == bytes_of(side2, n_x));
     check_that(same, at(with_side ? "hc_write_read with side: hc_write + hc_read's bits"
@@ -185,7 +185,7 @@ void hc_read_write_case(int D, int rows, int S) {
     const bool staged_same = staged_bytes(rows, D, q8) == staged && bytes_of(y2, n_x) == read_bits;
     // hc_write_read's staging: hc_write + hc_read's
     copy_on_device(wide, dX, n_wide);
-    hc_write(wide, dx, D, dww, drt, rows, S, D, 0);
+    hc_write(wide, dx, D, dww, drt, rows, S, D, {});
     poison_staged(rows, D, q8);
     hc_read(wide, rows, S, D, HcRead{dwr, dnw, off, e, y2, D, true, q8}, &side_read, TL);
     const auto staged_wr = staged_bytes(rows, D, q8);
@@ -226,7 +226,7 @@ void hc_read_write_case(int D, int rows, int S) {
     bool same = true;
     for (const bool write : {false, true}) {
       copy_on_device(wide, zeroed, n_wide);
-      if (write) hc_write(wide, dx, D, dww, drt, rows, S, D, 0);
+      if (write) hc_write(wide, dx, D, dww, drt, rows, S, D, {});
       const HcRead side2_read{dws, dsnw, 0.f, e, side2, D};
       hc_read(wide, rows, S, D, HcRead{dwr, dnw, off, e, y2, D}, &side2_read, TL);
       const auto rows_f32 = bytes_of(y2, n_x);
@@ -284,7 +284,7 @@ void hc_read_write_case(int D, int rows, int S) {
     auto chain = [&](const Launch& L) {
       copy_on_device(wide, dX, n_wide);
       hc_read(wide, rows, S, D, HcRead{dwr, dnw, off, e, xo, D}, nullptr, L);
-      hc_write(wide, xo, D, dww, drt, rows, S, D, L.st, &L);
+      hc_write(wide, xo, D, dww, drt, rows, S, D, L);
       hc_read(wide, rows, S, D, HcRead{dws, nullptr, 0.f, 0.f, xo, D}, nullptr, L);
       hc_write_read(wide, xo, D, dww, drt, rows, S, D, HcRead{dwr, dnw, off, e, xo, D}, &side_read, L);
       hc_write_read(wide, xo, D, dww, drt, rows, S, D, HcRead{dwr, nullptr, 0.f, 0.f, xo, D}, nullptr, L);
@@ -297,81 +297,49 @@ void hc_read_write_case(int D, int rows, int S) {
     check_that(chain(PL) == chain(TL), at("a chain launched as dependents: the same bits", D, rows, S));
   }
 
-  // rows off 16 bytes (the kernels of a value a thread): the bits of the aligned rows (four values a thread)
-  {
-    seed("hc_read_write off 16 bytes", D, rows, S);
-    auto off4 = [](const float* p, size_t n) {
-      float* q = dev<float>(n + 1);
-      copy_on_device(q + 1, p, n);
-      return q;
-    };
-    float *uX = off4(dX, n_wide), *ux = off4(dx, n_x), *uy = off4(dx, n_x), *us = off4(dx, n_x),
-          *uw = off4(dX, n_wide), *unw = off4(dnw, size_t(D)), *usnw = off4(dsnw, size_t(D));
-    const HcRead u_read{dwr, unw + 1, off, e, uy + 1, D}, u_side{dws, usnw + 1, 0.f, e, us + 1, D};
-    hc_read(uX + 1, rows, S, D, u_read, nullptr, TL);
-    bool same = bytes_of(uy + 1, n_x) == read_bits;
-    poison(uy, n_x + 1);
-    hc_read(uX + 1, rows, S, D, u_read, &u_side, TL);
-    same = same && bytes_of(uy + 1, n_x) == read_bits && bytes_of(us + 1, n_x) == side_bits;
-    for (const bool q8 : {false, true}) {
-      if (q8 && D % 32) continue;
-      poison_staged(rows, D, q8);
-      hc_read(uX + 1, rows, S, D, HcRead{dwr, unw + 1, off, e, uy + 1, D, true, q8}, nullptr, TL);
-      same = same && staged_bytes(rows, D, q8) == staged_read[q8];
-      // a staged read beside a side read (a mixer's READ and its layer's side rows)
-      for (const bool apart : {false, true}) {
-        poison(y, n_x);
-        poison(side, n_x);
-        poison_staged(rows, D, q8);
-        const HcRead main{dwr, apart ? unw + 1 : dnw, off, e, apart ? uy + 1 : y, D, true, q8};
-        hc_read(apart ? uX + 1 : dX, rows, S, D, main, apart ? &u_side : &side_read, TL);
-        same = same && staged_bytes(rows, D, q8) == staged_read[q8] && bytes_of(main.out, n_x) == read_bits &&
-               bytes_of(apart ? us + 1 : side, n_x) == side_bits;
-      }
-    }
-    copy_on_device(uw + 1, dX, n_wide);
-    hc_write(uw + 1, ux + 1, D, dww, drt, rows, S, D, 0);
-    same = same && bytes_of(uw + 1, n_wide) == written_bits;
-    copy_on_device(wide, dX, n_wide);
-    hc_write_read(wide, dx, D, dww, drt, rows, S, D, read, &side_read, TL);
-    hc_write_read(uX + 1, ux + 1, D, dww, drt, rows, S, D, u_read, &u_side, TL);
-    same = same && bytes_of(uX + 1, n_wide) == written_bits && bytes_of(uy + 1, n_x) == write_read_bits &&
-           bytes_of(us + 1, n_x) == bytes_of(side, n_x);
-    check_that(same, at("rows off 16 bytes, a staged read beside a side read: the same bits", D, rows, S));
-    for (float* p : {uX, ux, uy, us, uw, unw, usnw}) CK(cudaFree(p));
+  // a staged read beside a side read (a mixer's READ and its layer's side rows)
+  for (const bool q8 : {false, true}) {
+    if (q8 && D % 32) continue;
+    poison(y, n_x);
+    poison(side, n_x);
+    poison_staged(rows, D, q8);
+    hc_read(dX, rows, S, D, HcRead{dwr, dnw, off, e, y, D, true, q8}, &side_read, TL);
+    check_that(staged_bytes(rows, D, q8) == staged_read[q8] && bytes_of(y, n_x) == read_bits &&
+                   bytes_of(side, n_x) == side_bits,
+               at(q8 ? "staged in 8 bits beside a side read: the same bits"
+                     : "staged beside a side read: the same bits",
+                  D, rows, S));
   }
 
   for (float* p : {dX, dx, dwr, dws, dww, drt, dnw, dsnw, wide, wide2, y, y2, side, side2, xo}) CK(cudaFree(p));
 }
 
-// A row of more values than a thread holds (hidden > 8192): hc_read sums the rest again where it puts them;
-// hc_write_read does not take it.
-void hc_read_wide_rows() {
-  constexpr int S = 3, D = 9216, rows = 2;
-  seed("hc_read_write wide rows", D, rows);
-  const size_t W = size_t(S) * D, n_x = size_t(rows) * D;
-  Vec X = randv(rows * W), w_read = randv(S, 0.7), norm_w = randv(D, 0.2);
-  for (Vec* v : {&X, &w_read, &norm_w}) as_float(*v);
-  Vec want(n_x);
-  for (int r = 0; r < rows; ++r)
-    ops::hc_read_row(&X[size_t(r) * W], w_read.data(), S, D, norm_w.data(), 1.0, 1e-5, &want[size_t(r) * D]);
-  float *dX = up(X), *dwr = up(w_read), *dnw = up(norm_w), *y = dev<float>(n_x), *y2 = dev<float>(n_x);
-  float* one = up(Vec{1.0});
-  hc_read(dX, rows, S, D, HcRead{dwr, dnw, 1.f, 1e-5f, y, D}, nullptr, TL);
-  expect(at("hc_read", D, rows), down(y, n_x), want, 1e-5);
-  rmsnorm(dX, D, dnw, 1.f, 1e-5f, y2, D, rows, D, 0);
-  hc_read(dX, rows, 1, D, HcRead{one, dnw, 1.f, 1e-5f, y, D}, nullptr, TL);
-  bool same = bytes_of(y, n_x) == bytes_of(y2, n_x);
-  poison_staged(rows, D, true);
-  rmsnorm_split(dX, D, dnw, 1.f, 1e-5f, rows, D, TL, true);
-  const auto split = staged_bytes(rows, D, true);
-  poison_staged(rows, D, true);
-  hc_read(dX, rows, 1, D, HcRead{one, dnw, 1.f, 1e-5f, y, D, true, true}, nullptr, TL);
-  same = same && staged_bytes(rows, D, true) == split;
-  check_that(same, at("one stream of weight 1: rmsnorm's and rmsnorm_split's bits", D, rows));
-  const bool took = hc_write_read(dX, y, D, dwr, dwr, rows, S, D, HcRead{dwr, dnw, 1.f, 1e-5f, y, D}, nullptr, TL);
-  check_that(!took, at("hc_write_read does not take it", D, rows));
-  for (float* p : {dX, dwr, dnw, y, y2, one}) CK(cudaFree(p));
+// The widths and rows the kernels of fours do not take are refused.
+void hc_read_write_refusals() {
+  constexpr int D = 9216;
+  float* rows = dev<float>(size_t(3) * D + 1);
+  auto refused = [](auto launch) {
+    try {
+      launch();
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+    return false;
+  };
+  auto read = [&](float* wide, float* out, int n) {
+    hc_read(wide, 1, 1, n, HcRead{rows, rows, 1.f, 1e-5f, out, n}, nullptr, TL);
+  };
+  check_that(refused([&] { read(rows, rows, D); }), "hc_read refuses a row of more than 8192 values");
+  check_that(refused([&] { read(rows, rows, 777); }), "hc_read refuses hidden % 4");
+  check_that(refused([&] { read(rows + 1, rows, 64); }), "hc_read refuses streams off 16 bytes");
+  check_that(refused([&] { read(rows, rows + 1, 64); }), "hc_read refuses out off 16 bytes");
+  check_that(refused([&] { hc_write(rows, rows, 777, rows, rows, 1, 1, 777, {}); }), "hc_write refuses hidden % 4");
+  check_that(refused([&] { hc_write(rows, rows + 1, 64, rows, rows, 1, 1, 64, {}); }),
+             "hc_write refuses x off 16 bytes");
+  const HcRead plain{rows, nullptr, 0.f, 0.f, rows, 64};
+  check_that(refused([&] { hc_write_read(rows, rows + 1, 64, rows, rows, 1, 1, 64, plain, nullptr, TL); }),
+             "hc_write_read refuses x off 16 bytes");
+  CK(cudaFree(rows));
 }
 
 }  // namespace
@@ -381,10 +349,10 @@ void test_hc_read_write() {
   for (const int D : {3072, 5632})
     for (const int rows : {1, 4, 16, 37, 300}) hc_read_write_case(D, rows, 3);
   // other numbers of streams, and the widths at which a thread holds more values or its last ones lie past the row's
-  // end; 777: no fours
-  for (const auto [D, S] : {std::pair{3072, 1}, {3072, 8}, {4096, 4}, {6144, 2}, {8192, 5}, {1036, 7}, {777, 3}})
+  // end
+  for (const auto [D, S] : {std::pair{3072, 1}, {3072, 8}, {4096, 4}, {6144, 2}, {8192, 5}, {1036, 7}})
     for (const int rows : {1, 5}) hc_read_write_case(D, rows, S);
-  hc_read_wide_rows();
+  hc_read_write_refusals();
 }
 
 }  // namespace flyx::optest
