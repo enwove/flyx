@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 #include "apps/flyx-server/server.h"
 #include "core/ascii.h"
@@ -205,12 +206,17 @@ BodyMeasure measure_body(const ojson& root) {
       escaped_clipped_bytes(s, sb);
       for (size_t k = 0; k < 4; ++k) m.bytes[k] += sb[k];
     } else if (value->is_structured()) {
-      add_all(2 + (value->empty() ? 0 : value->size() - 1));  // brackets and commas
+      size_t fixed = 2 + (value->empty() ? 0 : value->size() - 1);  // brackets and commas
       const ojson* p = value->is_object() ? value : nullptr;
       for (auto it = value->begin(); it != value->end(); ++it) {
-        if (p) add_all(escaped_key_bytes(it.key()) + 1);  // quoted key and colon
-        stack.push_back({&(*it), p, p ? std::string_view(it.key()) : std::string_view{}, depth + 1});
+        if (p) fixed += escaped_key_bytes(it.key()) + 1;  // quoted key and colon
+        // Count scalar runs in place: a token prompt can hold hundreds of thousands of IDs.
+        if (depth < kMaxClipDepth && !it->is_structured() && !it->is_string())
+          fixed += scalar_json_bytes(*it);
+        else
+          stack.push_back({&(*it), p, p ? std::string_view(it.key()) : std::string_view{}, depth + 1});
       }
+      add_all(fixed);
     } else {
       add_all(scalar_json_bytes(*value));
     }
@@ -264,25 +270,24 @@ ojson clip_strings(const ojson& original, size_t max) {
 // The request body as kept: each string at most kStringBytes, clipped further (down to kSmallestClip) to stay
 // within kRequestBytes where possible; a long conversation of many short strings still keeps its shape up to
 // kHardRequestBytes, and anything larger falls back to a compact summary.
-ojson kept_request(const ojson& body) {
+std::string kept_request_json(const ojson& body) {
   const BodyMeasure m = measure_body(body);
+  const auto serialize = [&](size_t cap) {
+    if (m.deep || m.redacted || m.longest > cap) return dump_json(clip_strings(body, cap));
+    return dump_json(body);
+  };
   if (!m.deep) {
-    for (size_t k = 0; k < 3; ++k) {
-      if (m.bytes[k] <= RequestLog::kRequestBytes) {
-        return (!m.redacted && m.longest <= kClipCaps[k]) ? body : clip_strings(body, kClipCaps[k]);
-      }
-    }
+    for (size_t k = 0; k < 3; ++k)
+      if (m.bytes[k] <= RequestLog::kRequestBytes) return serialize(kClipCaps[k]);
   }
-  if (m.bytes[3] <= kHardRequestBytes) {
-    return (!m.deep && !m.redacted && m.longest <= kSmallestClip) ? body : clip_strings(body, kSmallestClip);
-  }
+  if (m.bytes[3] <= kHardRequestBytes) return serialize(kSmallestClip);
   ojson summary = {{"_truncated", true}, {"bytes", m.bytes[3]}};
   if (body.is_object()) {
     if (body.contains("model") && body["model"].is_string())
       summary["model"] = RequestLog::clip(body["model"].get_ref<const std::string&>(), kSmallestClip);
     if (body.contains("stream") && body["stream"].is_boolean()) summary["stream"] = body["stream"];
   }
-  return summary;
+  return dump_json(summary);
 }
 
 }  // namespace
@@ -315,19 +320,14 @@ std::shared_ptr<Recording> RequestLog::start(const char* api, const std::string&
                                              bool stream, const ojson& body, Arrival arrival,
                                              const std::shared_ptr<Job>& job) {
   if (!enabled_) return nullptr;
-  return std::make_shared<Recording>(this, ojson{{"id", id},
-                                                 {"api", api},
-                                                 {"model", model},
-                                                 {"started_at", arrival.unix_seconds},
-                                                 {"stream", stream},
-                                                 {"request", kept_request(body)}}, arrival.monotonic_ms, job);
+  ojson entry = {{"id", id}, {"api", api}, {"model", model}, {"started_at", arrival.unix_seconds}, {"stream", stream}};
+  return std::make_shared<Recording>(this, std::move(entry), body, arrival.monotonic_ms, job);
 }
 
-void RequestLog::add(ojson entry) {
-  // Serialize once outside the lock so GET /v1/requests never deep-copies or re-serializes immutable rows.
-  auto row = std::make_shared<const std::string>(dump_json(entry));
+void RequestLog::add(std::string row) {
+  auto serialized = std::make_shared<const std::string>(std::move(row));
   std::lock_guard<std::mutex> lock(mu_);
-  entries_.push_front(std::move(row));
+  entries_.push_front(std::move(serialized));
   ++revision_;
   if (entries_.size() > kKept) entries_.pop_back();
 }
@@ -351,8 +351,9 @@ std::string RequestLog::Snapshot::json_response(bool enabled) const {
   return out;
 }
 
-Recording::Recording(RequestLog* log, ojson entry, double started_ms, std::shared_ptr<Job> job)
-    : log_(log), job_(std::move(job)), entry_(std::move(entry)), started_ms_(started_ms) {}
+Recording::Recording(RequestLog* log, ojson entry, const ojson& body, double started_ms, std::shared_ptr<Job> job)
+    : log_(log), job_(std::move(job)), entry_(std::move(entry)), request_json_(kept_request_json(body)),
+      started_ms_(started_ms) {}
 
 Recording::~Recording() { finish(); }
 
@@ -407,11 +408,13 @@ void Recording::see(const JobEvent& ev) {
 void Recording::finish() {
   if (logged_) return;
   logged_ = true;
+  // The stream callbacks can keep this recording alive after the row is published.
+  std::string request = std::move(request_json_);
   // The HTTP admission wait can expire while the job is still queued. A cancelled stream can already be
   // visible to its client, so keep its status and replacement reason without publishing its prompt.
   if (job_ && !job_->has_started()) {
     if (status_ != "cancelled" || !entry_["stream"].get<bool>()) return;
-    entry_["request"] = nullptr;
+    request = "null";
   }
   entry_["finished_at"] = os::unix_seconds();
   entry_["status"] = status_;
@@ -423,7 +426,14 @@ void Recording::finish() {
   entry_["reasoning"] = RequestLog::clip(reasoning_, RequestLog::kStringBytes, reasoning_bytes_);
   entry_["content"] = RequestLog::clip(content_, RequestLog::kStringBytes, content_bytes_);
   entry_["tool_calls"] = std::move(calls_);
-  log_->add(std::move(entry_));
+  // Both parts come from dump_json. Only the small, changing fields need serialization at completion.
+  std::string row = dump_json(entry_);
+  row.pop_back();  // closing brace
+  row.reserve(row.size() + request.size() + sizeof(",\"request\":"));
+  row += ",\"request\":";
+  row += request;
+  row += '}';
+  log_->add(std::move(row));
 }
 
 void add_request_log_routes(httplib::Server& http, Server* s) {

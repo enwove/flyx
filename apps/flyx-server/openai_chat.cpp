@@ -9,17 +9,6 @@
 namespace flyx::server {
 namespace {
 
-std::string make_sse_prefix(const std::string& id, std::string_view object_type, long long created,
-                            const std::string& model, std::string_view choices_tail) {
-  std::string out = "data: {\"id\":";
-  append_json_string(&out, id);
-  out += ",\"object\":\"" + std::string(object_type) + "\",\"created\":" + std::to_string(created) + ",\"model\":";
-  append_json_string(&out, model);
-  out += ",\"choices\":[{\"index\":0,";
-  out += choices_tail;
-  return out;
-}
-
 // The fields every chat or text completion object and chunk begins with ("usage" goes after them).
 ojson completion_object(const std::string& id, const char* object, long long created, const std::string& model,
                         ojson choices) {
@@ -40,15 +29,27 @@ ojson usage_json(const GenerateResult& r) {
                             r.images);
 }
 
-// Shared terminal frame sequence for OpenAI SSE streams (chat completions & text completions).
-template <class EmitFinal>
-bool finish_openai_stream(httplib::DataSink& sink, const JobEvent& ev, const char* what, const char* object_type,
-                          const std::string& id, long long created, const std::string& model, bool include_usage,
-                          EmitFinal&& emit_final) {
+// What every chunk of a streamed completion repeats, and what the request asked of the stream.
+struct StreamOf {
+  const char* object;  // the chunks' type
+  const char* input;   // the request's field an error names ("messages", "prompt")
+  std::string id;
+  long long created;
+  std::string model;
+  bool include_usage, logprobs;
+  std::shared_ptr<Scheduler> sched;
+
+  ojson chunk(ojson choices) const { return completion_object(id, object, created, model, std::move(choices)); }
+};
+
+// The end of a stream of completion chunks: after its last choice (`last`, sent for a reply that came to its end), the
+// usage where the request asked for it and [DONE]; or the error.
+template <class Last>
+bool end_stream(httplib::DataSink& sink, const StreamOf& of, const JobEvent& ev, Last&& last) {
   if (ev.kind == JobEvent::kDone && ev.result.usage.finish_reason != FLYX_FINISH_CANCEL) {
-    bool ok = emit_final(ev.result);
-    if (ok && include_usage) {
-      ojson chunk = completion_object(id, object_type, created, model, ojson::array());
+    bool ok = last(ev.result);
+    if (ok && of.include_usage) {
+      ojson chunk = of.chunk(ojson::array());
       chunk["usage"] = usage_json(ev.result);
       ok = sse_data(sink, chunk);
     }
@@ -62,7 +63,7 @@ bool finish_openai_stream(httplib::DataSink& sink, const JobEvent& ev, const cha
     ce.text = ev.superseded ? kSupersededMessage : kCancelledMessage;
   }
   ojson body;
-  openai_job_error(ce, what, &body);
+  openai_job_error(ce, of.input, &body);
   const std::string s = "data: " + dump_json(body) + "\n\ndata: [DONE]\n\n";
   sink.write(s.data(), s.size());
   return true;
@@ -170,6 +171,109 @@ bool read_common(const ojson& body, Request* in, bool* stream, bool* include_usa
   return read_ignore_eos(body, in, err);
 }
 
+// A chunk of one text choice, written without a JSON tree, as a stream writes one a token: what comes before the text
+// and after it is the same in all of them.
+class TextChunk {
+ public:
+  // `choice`: the choice's fields after its index, up to the text.
+  TextChunk(httplib::DataSink& sink, const StreamOf& of, std::string_view choice)
+      : sink_(sink), head_("data: {\"id\":") {
+    append_json_string(&head_, of.id);
+    head_ += ",\"object\":\"" + std::string(of.object) + "\",\"created\":" + std::to_string(of.created) + ",\"model\":";
+    append_json_string(&head_, of.model);
+    head_ += ",\"choices\":[{\"index\":0,";
+    head_ += choice;
+    frame_.reserve(head_.size() + 128);
+  }
+  // `field`: more of the choice before the text; `close`: what ends the text's own object.
+  bool write(std::string_view field, std::string_view text, std::string_view close) {
+    frame_ = head_;
+    frame_ += field;
+    append_json_string(&frame_, text);
+    frame_ += close;
+    frame_ += ",\"logprobs\":null,\"finish_reason\":null}]}\n\n";
+    return sink_.write(frame_.data(), frame_.size());
+  }
+
+ private:
+  httplib::DataSink& sink_;
+  std::string head_, frame_;
+};
+
+// A chat completion's chunks.
+class ChatStream final : public ReplyWriter {
+ public:
+  ChatStream(httplib::DataSink& sink, const StreamOf& of) : sink_(sink), of_(of), text_(sink, of, "\"delta\":{") {}
+
+  bool begin() { return delta({{"role", "assistant"}, {"content", ""}}); }
+  bool reasoning(const std::string& text) override { return text_.write("\"reasoning_content\":", text, "}"); }
+  bool content(const JobEvent& ev) override {
+    if (!of_.logprobs || ev.logprobs.empty()) return text_.write("\"content\":", ev.text, "}");
+    return delta({{"content", ev.text}}, nullptr, chat_logprobs_json(of_.sched->tokenizer(), ev.logprobs));
+  }
+  bool call_start(const std::string& name) override {
+    return delta({{"tool_calls", ojson::array({{{"index", calls_},
+                                                {"id", new_id("call_")},
+                                                {"type", "function"},
+                                                {"function", {{"name", name}, {"arguments", ""}}}}})}});
+  }
+  bool call_delta(const std::string& arguments) override {
+    return text_.write("\"tool_calls\":[{\"index\":" + std::to_string(calls_) + ",\"function\":{\"arguments\":",
+                       arguments, "}}]}");
+  }
+  bool call_end() override { return ++calls_, true; }
+  bool call(const ToolCall& c) override {
+    return delta({{"tool_calls", ojson::array({tool_call_json(c, calls_++, true)})}});
+  }
+  bool end(const JobEvent& ev) override {
+    return end_stream(sink_, of_, ev,
+                      [&](const GenerateResult& r) { return delta(ojson::object(), finish_reason(r, calls_)); });
+  }
+
+ private:
+  bool delta(ojson delta, ojson finish = nullptr, ojson logprobs = nullptr) {
+    return sse_data(sink_, of_.chunk(ojson::array({{{"index", 0},
+                                                    {"delta", std::move(delta)},
+                                                    {"logprobs", std::move(logprobs)},
+                                                    {"finish_reason", std::move(finish)}}})));
+  }
+
+  httplib::DataSink& sink_;
+  const StreamOf& of_;
+  TextChunk text_;
+  int calls_ = 0;
+};
+
+// A text completion's: its output is text alone.
+class CompletionStream final : public ReplyWriter {
+ public:
+  CompletionStream(httplib::DataSink& sink, const StreamOf& of, bool token_ids)
+      : sink_(sink), of_(of), text_(sink, of, "\"text\":"), token_ids_(token_ids) {}
+
+  bool content(const JobEvent& ev) override {
+    if (token_ids_ || (of_.logprobs && !ev.logprobs.empty())) return choice(ev, nullptr);
+    return text_.write("", ev.text, "");
+  }
+  bool end(const JobEvent& ev) override {
+    return end_stream(sink_, of_, ev, [&](const GenerateResult& r) { return choice(ev, finish_reason(r, 0)); });
+  }
+
+ private:
+  bool choice(const JobEvent& ev, ojson finish) {
+    ojson c{{"index", 0}, {"text", ev.text}, {"logprobs", nullptr}, {"finish_reason", std::move(finish)}};
+    if (token_ids_) c["token_ids"] = ev.token_ids;
+    if (of_.logprobs && !ev.logprobs.empty())
+      c["logprobs"] = completions_logprobs_json(of_.sched->tokenizer(), ev.logprobs, &text_offset_);
+    return sse_data(sink_, of_.chunk(ojson::array({std::move(c)})));
+  }
+
+  httplib::DataSink& sink_;
+  const StreamOf& of_;
+  TextChunk text_;
+  const bool token_ids_;
+  int text_offset_ = 0;
+};
+
 void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res) {
   const RequestLog::Arrival arrival;
   ojson body;
@@ -215,77 +319,12 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
     return send_json(res, 200, out);
   }
 
-  auto sched_for_tok = ad.served.sched;
-  stream_events(res, ad.job, ad.served.sched, ad.rec, kKeepAlive,
-                [id, created, model, include_usage, want_logprobs, sched_for_tok](httplib::DataSink& sink, auto& next) {
-                  auto chunk = [&](const ojson& delta, const ojson& finish, const ojson& lp = nullptr) {
-                    return sse_data(sink, completion_object(id, "chat.completion.chunk", created, model,
-                                                            ojson::array({{{"index", 0},
-                                                                           {"delta", delta},
-                                                                           {"logprobs", lp},
-                                                                           {"finish_reason", finish}}})));
-                  };
-                  const std::string delta_base =
-                      make_sse_prefix(id, "chat.completion.chunk", created, model, "\"delta\":{");
-                  const std::string content_prefix = delta_base + "\"content\":";
-                  const std::string reasoning_prefix = delta_base + "\"reasoning_content\":";
-                  const std::string call_delta_prefix = delta_base + "\"tool_calls\":[{\"index\":";
-                  constexpr std::string_view kDeltaSuffix = "},\"logprobs\":null,\"finish_reason\":null}]}\n\n";
-                  std::string frame;
-                  frame.reserve(call_delta_prefix.size() + 128);
-                  auto text_chunk = [&](const std::string& prefix, std::string_view text) {
-                    frame.assign(prefix);
-                    append_json_string(&frame, text);
-                    frame.append(kDeltaSuffix);
-                    return sink.write(frame.data(), frame.size());
-                  };
-                  auto tool_delta_chunk = [&](int index, std::string_view args_delta) {
-                    frame.assign(call_delta_prefix);
-                    append_int(&frame, index);
-                    frame.append(",\"function\":{\"arguments\":");
-                    append_json_string(&frame, args_delta);
-                    frame.append("}}]");
-                    frame.append(kDeltaSuffix);
-                    return sink.write(frame.data(), frame.size());
-                  };
-                  bool ok = chunk({{"role", "assistant"}, {"content", ""}}, nullptr);
-                  int calls = 0;
-                  bool call_open = false;
-                  JobEvent ev;
-                  while (ok && next(&ev)) {
-                    if (ev.kind == JobEvent::kReasoning) {
-                      ok = text_chunk(reasoning_prefix, ev.text);
-                    } else if (ev.kind == JobEvent::kContent) {
-                      if (want_logprobs && !ev.logprobs.empty()) {
-                        ok = chunk({{"content", ev.text}}, nullptr,
-                                   chat_logprobs_json(sched_for_tok->tokenizer(), ev.logprobs));
-                      } else {
-                        ok = text_chunk(content_prefix, ev.text);
-                      }
-                    } else if (ev.kind == JobEvent::kToolCallStart) {
-                      call_open = true;
-                      ok = chunk({{"tool_calls", ojson::array({{{"index", calls},
-                                                                {"id", new_id("call_")},
-                                                                {"type", "function"},
-                                                                {"function", {{"name", ev.call.name}, {"arguments", ""}}}}})}},
-                                 nullptr);
-                    } else if (ev.kind == JobEvent::kToolCallDelta) {
-                      if (!ev.text.empty()) ok = tool_delta_chunk(calls, ev.text);
-                    } else if (ev.kind == JobEvent::kToolCall) {
-                      if (call_open) {
-                        call_open = false;
-                      } else {
-                        ok = chunk({{"tool_calls", ojson::array({tool_call_json(ev.call, calls, true)})}}, nullptr);
-                      }
-                      ++calls;
-                    } else {
-                      return finish_openai_stream(
-                          sink, ev, "messages", "chat.completion.chunk", id, created, model, include_usage,
-                          [&](const GenerateResult& r) { return chunk(ojson::object(), finish_reason(r, calls)); });
-                    }
-                  }
-                  return false;  // the client went away
-                });
+  const StreamOf of{"chat.completion.chunk", "messages", id, created, model, include_usage, want_logprobs,
+                    ad.served.sched};
+  stream_events(res, ad.job, ad.served.sched, ad.rec, kKeepAlive, [of](httplib::DataSink& sink, auto& next) {
+    ChatStream out(sink, of);
+    return out.begin() && write_reply(next, out);
+  });
 }
 
 void handle_completions(Server* s, const httplib::Request& req, httplib::Response& res) {
@@ -335,44 +374,11 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
     out["usage"] = usage_json(c.result);
     return send_json(res, 200, out);
   }
-  auto sched_for_tok = ad.served.sched;
-  stream_events(res, ad.job, ad.served.sched, ad.rec, kKeepAlive,
-                [id, created, model, include_usage, want_logprobs, token_ids, sched_for_tok](httplib::DataSink& sink,
-                                                                                          auto& next) {
-                  int text_offset = 0;
-                  auto chunk = [&](const JobEvent& ev, const ojson& finish) {
-                    ojson choice{{"index", 0}, {"text", ev.text}, {"logprobs", nullptr}, {"finish_reason", finish}};
-                    if (token_ids) choice["token_ids"] = ev.token_ids;
-                    if (want_logprobs && !ev.logprobs.empty())
-                      choice["logprobs"] = completions_logprobs_json(sched_for_tok->tokenizer(), ev.logprobs, &text_offset);
-                    return sse_data(sink, completion_object(id, "text_completion", created, model,
-                                                            ojson::array({std::move(choice)})));
-                  };
-                  const std::string text_prefix =
-                      make_sse_prefix(id, "text_completion", created, model, "\"text\":");
-                  constexpr std::string_view kTextSuffix = ",\"logprobs\":null,\"finish_reason\":null}]}\n\n";
-                  std::string frame;
-                  frame.reserve(text_prefix.size() + 128);
-                  JobEvent ev;
-                  bool ok = true;
-                  while (ok && next(&ev)) {
-                    if (ev.kind == JobEvent::kContent) {
-                      if (token_ids || (want_logprobs && !ev.logprobs.empty())) {
-                        ok = chunk(ev, nullptr);
-                      } else {
-                        frame.assign(text_prefix);
-                        append_json_string(&frame, ev.text);
-                        frame.append(kTextSuffix);
-                        ok = sink.write(frame.data(), frame.size());
-                      }
-                    } else if (ev.kind == JobEvent::kError || ev.kind == JobEvent::kDone) {
-                      return finish_openai_stream(
-                          sink, ev, "prompt", "text_completion", id, created, model, include_usage,
-                          [&](const GenerateResult& r) { return chunk(ev, finish_reason(r, 0)); });
-                    }
-                  }
-                  return false;  // the client went away
-                });
+  const StreamOf of{"text_completion", "prompt", id, created, model, include_usage, want_logprobs, ad.served.sched};
+  stream_events(res, ad.job, ad.served.sched, ad.rec, kKeepAlive, [of, token_ids](httplib::DataSink& sink, auto& next) {
+    CompletionStream out(sink, of, token_ids);
+    return write_reply(next, out);
+  });
 }
 
 }  // namespace

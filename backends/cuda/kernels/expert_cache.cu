@@ -27,6 +27,15 @@ struct Parts {
         chunks{(units[0] + kCopyThreads - 1) / kCopyThreads, (units[1] + kCopyThreads - 1) / kCopyThreads} {}
 };
 
+// When copying one expert costs several CPU visits, let the clock keep comparing the
+// two until those visits would cost the copy. The first deferral is always a timed probe.
+__device__ __forceinline__ bool promotion_due(int32_t slot, const flyx_cold_split& p) {
+  if (slot > kExpertCacheDeferred) return false;
+  const uint64_t visit = uint64_t(p.wake_ns) + p.row_transfer_ns + p.cpu_read_ns + p.serial_ns;
+  const uint64_t next = uint64_t(kExpertCacheDeferred - slot) + 2;
+  return slot == INT32_MIN || visit > UINT32_MAX || next * visit > p.gpu_read_ns;
+}
+
 // The missing experts (miss: a word of the layer's mask each) that ExpertCacheSplit gives the CPU: out of `miss`, into
 // split.handed.  Threads take the round's pairs, as k_hybrid_publish's do.
 __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const ExpertCacheSplit& split, const int* ids,
@@ -56,7 +65,7 @@ __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const Ex
   if (p < pairs) {
     const int e = s_id[p];
     if (unsigned(e) < unsigned(t.experts) && ((miss[e >> 5] >> (e & 31)) & 1u) && t.layers[t.layer].hosts[e] &&
-        !(automatic && t.layers[t.layer].expert_slot[e] == kExpertCacheDeferred)) {
+        !(automatic && promotion_due(t.layers[t.layer].expert_slot[e], split.policy))) {
       bool first = true;
       for (int q = 0; q < pairs; ++q) {
         if (s_id[q] != e) continue;
@@ -93,12 +102,10 @@ __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const Ex
       int total = 0;
       for (int w = 0; w < kPlanThreads / 32; ++w) total += s_available[w];
       s_take = cold_split::choose_cache(split.policy, split.rows, misses, min(total, room), s_jobs, jobs);
-      // Compare adjacent splits only for single-row work with room to copy every miss. Keep warming
-      // the cache even when the CPU wins: leave a fill, or promote a lone miss on its next use.
+      // Compare one more single-row job with its copy, even when it would be the last copy.
       if (cold_split::cache_rates(split.policy) && misses <= kHybridMaxJobs &&
           split.rows > 0 && split.rows <= kHybridMaxRows &&
-          min(total, room) >= misses && s_take < jobs && s_jobs[s_take] == 1 &&
-          (misses == 1 || s_take + 1 < misses))
+          min(total, room) >= misses && s_take < jobs && s_jobs[s_take] == 1)
         s_take = split.visit->timing.begin(split.rows, misses, s_take, global_ns());
     }
     __syncthreads();
@@ -107,7 +114,11 @@ __device__ __forceinline__ int split_misses(const ExpertCacheTables& t, const Ex
   if (rank < take) {
     const int e = s_id[p];
     split.handed[e] = 1;
-    if (automatic && misses == 1) t.layers[t.layer].expert_slot[e] = kExpertCacheDeferred;
+    // Count only the handoff that actually displaced the last fill.
+    if (automatic && take == misses && rank + 1 == take) {
+      int32_t& slot = t.layers[t.layer].expert_slot[e];
+      slot = slot == kExpertCacheHost ? kExpertCacheDeferred : slot - 1;
+    }
     atomicAnd(&miss[e >> 5], ~(1u << (e & 31)));
   }
   return __syncthreads_count(rank < take);
@@ -129,30 +140,11 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
   const int words = (E + 31) >> 5;
 
   for (int e = tid; e < E; e += kPlanThreads) s_routed[e] = 0;
-  if (tid == 0) s_busy = t.cpu_busy && *t.cpu_busy;
   const ExpertCacheLayerTables mine = t.layers[t.layer];
   const uint32_t tick = t.head->tick + 1;
   const uint32_t layers = t.head->layers;
   const int slots = t.head->slots, moves = t.head->moves;
-  // Protect the last round by actual age, even across clock wrap. Among eligible slots, age a reused expert
-  // half as fast as one seen only at admission. A stream of one-off routes then displaces fewer hot experts.
-  for (int s = 4 * tid; s < slots; s += 4 * kPlanThreads) {
-    const uint4 used = *reinterpret_cast<const uint4*>(t.slot_used + s);
-    const auto turn = [&](int i, uint32_t u) {
-      if (s + i >= slots) return kTaken;
-      // Even a cache smaller than a round's layer count can fill its vacant slots immediately.
-      // Zero is also a valid timestamp after wraparound, so confirm the name.
-      if (!u && t.slot_expert[s + i].vacant()) return 0u;
-      const uint32_t age = tick - u;
-      if (age < layers) return kTaken;
-      return ~(t.slot_reused[s + i] ? age - age / 2 : age);
-    };
-    *reinterpret_cast<uint4*>(s_turn + s) = make_uint4(turn(0, used.x), turn(1, used.y), turn(2, used.z), turn(3, used.w));
-  }
   __syncthreads();
-  for (int i = tid; i < moves; i += kPlanThreads) s_turn[t.moves[i].slot] = kTaken;
-  // The ids, here on.  The tables above are written by kernels with no pdl_trigger alone (this one, the moves' settling):
-  // what follows those starts at their end, however early this launch does.
   pdl_wait();
   for (int p = tid; p < pairs; p += kPlanThreads)
     if (const int e = ids[p]; unsigned(e) < unsigned(E)) s_routed[e] = 1;  // (a router's invalid id: no expert)
@@ -165,9 +157,8 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
     if (slot >= 0) {
       t.slot_used[slot] = tick;
       t.slot_reused[slot] = 1;
-      s_turn[slot] = kTaken;
     }
-    const bool host = slot == kExpertCacheHost || slot == kExpertCacheDeferred;
+    const bool host = slot == kExpertCacheHost || slot <= kExpertCacheDeferred;
     const uint32_t hit = __ballot_sync(~0u, !host);
     const uint32_t miss = __ballot_sync(~0u, routed && host);
     if (lane == 0) {
@@ -179,15 +170,38 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
 
   int misses = 0;
   for (int w = 0; w < words; ++w) misses += __popc(s_miss[w]);
+  // A hit just wrote age zero. Only misses need to check for host readers or rank the slots.
+  if (misses) {
+    if (tid == 0) s_busy = t.cpu_busy && *t.cpu_busy;
+    // Protect the last round by actual age, even across clock wrap. Among eligible slots, age a reused expert
+    // half as fast as one seen only at admission. A stream of one-off routes then displaces fewer hot experts.
+    for (int s = 4 * tid; s < slots; s += 4 * kPlanThreads) {
+      const uint4 used = *reinterpret_cast<const uint4*>(t.slot_used + s);
+      const auto turn = [&](int i, uint32_t u) {
+        if (s + i >= slots) return kTaken;
+        // Even a cache smaller than a round's layer count can fill its vacant slots immediately.
+        // Zero is also a valid timestamp after wraparound, so confirm the name.
+        if (!u && t.slot_expert[s + i].vacant()) return 0u;
+        const uint32_t age = tick - u;
+        if (age < layers) return kTaken;
+        return ~(t.slot_reused[s + i] ? age - age / 2 : age);
+      };
+      *reinterpret_cast<uint4*>(s_turn + s) = make_uint4(turn(0, used.x), turn(1, used.y), turn(2, used.z), turn(3, used.w));
+    }
+    __syncthreads();
+    for (int i = tid; i < moves; i += kPlanThreads) s_turn[t.moves[i].slot] = kTaken;
+    __syncthreads();
+  }
   // The oldest-first selection exhausts vacancies before it names an occupied slot. A vacancy can receive
   // the copy directly, leaving the room available for moves whose victims may still be read this pass.
   const int vacant = t.head->vacant;
   const int room = vacant + t.room_experts - moves;
   // A late CPU job can outlive its round. Another sequence may run the next plan on this same layer.
   // Clear the new publish mask even then, but do not let an outbound copy reuse any of its host places.
+  const int pending = misses && !s_busy ? misses : 0;
   int handed = 0;
-  if constexpr (kSplit) handed = split_misses(t, *split, ids, pairs, s_miss, s_busy ? 0 : misses, s_turn, slots, room);
-  const int most = s_busy ? 0 : min(misses - handed, room);
+  if constexpr (kSplit) handed = split_misses(t, *split, ids, pairs, s_miss, pending, s_turn, slots, room);
+  const int most = min(pending - handed, room);
   int fills = 0;
   if (most > 0) {
     for (int w = warp; w < words; w += kPlanThreads / 32) {
@@ -196,7 +210,9 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
       for (int b = 0; b < w; ++b) at += __popc(s_miss[b]);
       s_list[at] = uint16_t(w * 32 + lane);
     }
-    // Each thread's oldest slot; then, a victim at a time, the oldest of theirs, whose thread looks for its next.
+    // Keep a runner-up per thread. The whole block otherwise waits for the winner to rescan its slots
+    // after every fill, even when that thread never wins again.
+    uint64_t second = kNoSlot;
     const auto oldest_of_mine = [&] {
       uint64_t o = kNoSlot;
       for (int s = 4 * tid; s < slots; s += 4 * kPlanThreads) {
@@ -205,7 +221,9 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
           if (a == kTaken) return;
           // At age UINT32_MAX an occupied slot also has turn zero. Rank it after every vacant slot.
           const uint32_t rank = !a && t.slot_expert[s + i].vacant() ? 0u : a + 1;
-          o = min(o, uint64_t(rank) << 32 | uint32_t(s + i));
+          const uint64_t key = uint64_t(rank) << 32 | uint32_t(s + i);
+          second = min(second, max(o, key));
+          o = min(o, key);
         };
         take(0, turn.x), take(1, turn.y), take(2, turn.z), take(3, turn.w);
       }
@@ -213,9 +231,9 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
     };
     uint64_t own = oldest_of_mine();
     for (; fills < most; ++fills) {
-      uint64_t oldest = own;
-#pragma unroll
-      for (int o = 16; o > 0; o >>= 1) oldest = min(oldest, uint64_t(__shfl_xor_sync(~0u, oldest, o)));
+      const uint32_t rank = __reduce_min_sync(~0u, uint32_t(own >> 32));
+      const uint32_t slot = __reduce_min_sync(~0u, uint32_t(own >> 32) == rank ? uint32_t(own) : UINT32_MAX);
+      uint64_t oldest = uint64_t(rank) << 32 | slot;
       if (lane == 0) s_oldest[warp] = oldest;
       __syncthreads();
 #pragma unroll
@@ -224,8 +242,12 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
       if (oldest == kNoSlot) break;
       if (own == oldest) {
         s_victim[fills] = uint16_t(oldest);
-        s_turn[uint32_t(oldest)] = kTaken;
-        own = oldest_of_mine();
+        if (fills + 1 < most) {
+          s_turn[uint32_t(oldest)] = kTaken;
+          own = second;
+          second = kNoSlot;
+          if (own == kNoSlot) own = oldest_of_mine();
+        }
       }
     }
     __syncthreads();
