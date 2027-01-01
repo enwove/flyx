@@ -31,12 +31,8 @@
 #include "backends/common/capture_rules.h"
 #include "backends/common/snapshot_format.h"
 #include "backends/common/packed_rows.h"
-#include "backends/common/abi_checks.h"
-#include "backends/common/residual_rule.h"
-#include "backends/common/target_stacks.h"
-#include "core/interfaces/adapter_sizing.h"
+#include "backends/cpu_ref/model.h"
 #include "core/interfaces/read_number.h"
-#include "core/interfaces/target_blocks.h"
 #include "flyx/backend_abi.h"
 #include "flyx/kv_storage.h"
 #include "ops/ops.h"
@@ -45,8 +41,6 @@
 
 namespace {
 
-namespace ac = flyx::backends::abi_checks;
-
 thread_local std::string g_error;
 
 int fail(const std::string& msg) {
@@ -54,82 +48,7 @@ int fail(const std::string& msg) {
   return -1;
 }
 
-using Vec = std::vector<double>;
-
-struct RefModel {
-  int hidden = 0, vocab = 0;
-  std::vector<flyx_block> blocks;
-  std::vector<flyx_state> states;
-  flyx::backends::CaptureRules capture;
-  // Per weight; every floating-point one (bf16, f16, f32, NVFP4, GGML blocks) decoded to float64 at open, so the
-  // ops read doubles instead of decoding each element again in every call.
-  std::vector<const flyx_tensor_view*> W;
-  std::unordered_map<int, std::unique_ptr<flyx::backends::PackedRows>> packed;
-  std::unordered_map<int, double> packed_scale;
-  std::vector<std::unique_ptr<std::vector<double>>> owned;
-  std::vector<std::unique_ptr<flyx_tensor_view>> owned_views;
-  std::unordered_set<const flyx_tensor_view*> a16;   // inputs rounded to bf16 (NVFP4 weights)
-  std::unordered_set<const flyx_tensor_view*> a16h;  // ... and held as binary16 over a row's scale (GGML blocks)
-  std::unordered_set<const flyx_tensor_view*> q8;    // ... or, in every pass, as 8-bit integers with a scale per
-                                                         // 32 values (FLYX_ACT_Q8)
-  std::unordered_set<const flyx_tensor_view*> a4;    // NVFP4 weights whose inputs are NVFP4 in those passes
-  std::unordered_set<const flyx_tensor_view*> amxfp8;  // MXFP4 weights whose inputs are MXFP8 (FLYX_ACT_MXFP8)
-  std::unordered_set<const flyx_tensor_view*> amxfp8_q8;  // ... MXFP8 in passes of more rows, 8 bits in rounds
-  std::unordered_set<int> packed_lora;  // weight indices decoded from FLYX_DT_LORA_Q4_64 / FLYX_DT_LORA_Q8_64 (B^T)
-  mutable std::unordered_map<int, Vec> cache;
-  // A clustered head's token order (flyx_kv_shared_mtp_block token_order) as int32, by weight: checked at open.
-  std::unordered_map<int, std::vector<int32_t>> token_orders;
-  int dflash = -1;  // the tapped drafter's block (DFlash2's, DSpine's or EAGLE-4's), -1: none
-  int dspark = -1;  // the DSpark drafter block, -1: none
-  int dflash_tap_off = 0, dspark_tap_off = 0, total_taps = 0;
-  int ring_width = 0;
-  // Every residual add of the stack a weight with NVFP4 inputs, its product added as it is, and the embedding a bf16
-  // table, its rows as stored: the engine keeps a prefill pass's residual in bf16 (as vLLM, SGLang and basalt do),
-  // each sum in float32 then rounded.
-  bool res16 = false;
-  // Option profile=1: milliseconds by kind of node, printed when the model closes.
-  bool profile = false;
-  // Option vision_room=N (tests): the encoder holds N patches of one image, as a GPU short of memory would, so a test
-  // caps an image without one (vision_room).  -1: no bound, its buffers being host memory.
-  int vision_room = -1;
-  bool resource_plan_active = false;
-  uint32_t resource_plan_phase = 0;
-  uint32_t resource_plan_objects = 0;
-  uint32_t resource_plan_steps = 0;
-  flyx::kv_storage::KvFormat kv_format = flyx::kv_storage::KvFormat::binary16;
-  mutable std::unordered_map<std::string, double> profile_ms;
-  mutable std::mutex mu;  // cache and profile_ms: sessions may run on several threads
-
-  ~RefModel() {
-    if (!profile || profile_ms.empty()) return;
-    std::vector<std::pair<double, std::string>> by;
-    double total = 0;
-    for (const auto& [what, ms] : profile_ms) by.emplace_back(ms, what), total += ms;
-    std::sort(by.rbegin(), by.rend());
-    std::fprintf(stderr, "cpu_ref profile: %.0f ms in the nodes\n", total);
-    for (const auto& [ms, what] : by) std::fprintf(stderr, "  %9.1f ms  %s\n", ms, what.c_str());
-  }
-  // Adds the time since t0 to `what` when profiling.
-  void timed(const char* what, std::chrono::steady_clock::time_point t0) const {
-    if (!profile) return;
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    std::lock_guard<std::mutex> lock(mu);
-    profile_ms[what] += ms;
-  }
-
-  const flyx_tensor_view* w(int i) const {
-    if (i < 0 || i >= int(W.size())) throw std::runtime_error("weight " + std::to_string(i) + " missing");
-    return W[size_t(i)];
-  }
-  // Small tensors (norm weights, conv kernels, gate params) as doubles.
-  const Vec& vec(int i) const {  // an element's reference outlives later insertions
-    std::lock_guard<std::mutex> lock(mu);
-    auto it = cache.find(i);
-    if (it != cache.end()) return it->second;
-    return cache.emplace(i, flyx::ops::to_vec(w(i))).first->second;
-  }
-  const flyx_block& block(int i) const { return blocks[size_t(i)]; }
-};
+using namespace flyx::backends::cpu_ref;
 
 // x + y as the engine adds to the residual: in a pass of more than FLYX_MAX_ROWS rows of a res16 model, the sum
 // (float32 in the engine) rounded to bf16.
@@ -137,42 +56,39 @@ double residual_add(const RefModel* M, int rows, double x, double y) {
   return rows > FLYX_MAX_ROWS && M->res16 ? flyx::ops::round_bf16(x + y) : x + y;
 }
 
-// A linear layer as the engine runs it: NVFP4 weights see bf16-rounded inputs, GGML block weights those inputs
-// as binary16 over a row's scale, or 8-bit inputs in every pass when the weight says so; NVFP4 weights NVFP4
-// inputs when the weight says so and the engine's GEMM takes more than FLYX_MAX_ROWS rows at once.  This
-// reference computes some layers a row at a time: `rows` are the rows of this call, `gemm_rows` those the engine's
-// GEMM takes together (the pass's, for a layer it runs over the whole pass).  This backend lowers no wide rounds (a
-// round has at most FLYX_MAX_ROWS rows): more rows than that are a prefill pass's.  An F32 or BF16 weight held as
-// the file has it takes its inputs as they are in every pass, FLYX_ACT_F32's too (open refuses it on other dtypes).
-void lin(const RefModel* M, int wi, const double* x, int rows, int K, int N, double* y, int gemm_rows) {
-  const flyx_tensor_view* w = M->w(wi);
-  if (M->q8.count(w)) flyx::ops::linear_a8(x, rows, K, w, N, y);
-  else if (M->amxfp8.count(w)) flyx::ops::linear_amxfp8(x, rows, K, w, N, y);
-  else if (M->amxfp8_q8.count(w) && gemm_rows > FLYX_MAX_ROWS) flyx::ops::linear_amxfp8(x, rows, K, w, N, y);
-  else if (M->amxfp8_q8.count(w)) flyx::ops::linear_a8(x, rows, K, w, N, y);
-  else if (gemm_rows > FLYX_MAX_ROWS && M->a4.count(w)) flyx::ops::linear_a4(x, rows, K, w, N, y);
-  else if (M->a16h.count(w)) flyx::ops::linear_a16h(x, rows, K, w, N, y);
-  else if (M->a16.count(w)) flyx::ops::linear_a16(x, rows, K, w, N, y);
-  else flyx::ops::linear(x, rows, K, w, N, y);
+// A linear of weight `wi` as the engine runs it, its inputs rounded as the weight says (Inputs).  This reference
+// computes some layers a row at a time: `gemm_rows` are the rows the engine's GEMM takes together (the pass's, for a
+// layer it runs over the whole pass).  This backend lowers no wide rounds (a round has at most FLYX_MAX_ROWS rows):
+// more rows than that are a prefill pass's.
+using Product = void (*)(const double* x, int rows, int K, const flyx_tensor_view* w, int N, double* y);
+Product product(const RefModel* M, int wi, int gemm_rows) {
+  const bool long_pass = gemm_rows > FLYX_MAX_ROWS;
+  switch (M->inputs[size_t(wi)]) {
+    case Inputs::kExact: return flyx::ops::linear;
+    case Inputs::kBf16: return flyx::ops::linear_a16;
+    case Inputs::kBinary16: return flyx::ops::linear_a16h;
+    case Inputs::kQ8: return flyx::ops::linear_a8;
+    case Inputs::kMxfp8: return flyx::ops::linear_amxfp8;
+    case Inputs::kMxfp8Q8: return long_pass ? flyx::ops::linear_amxfp8 : flyx::ops::linear_a8;
+    case Inputs::kNvfp4Bf16: return long_pass ? flyx::ops::linear_a4 : flyx::ops::linear_a16;
+  }
+  throw std::logic_error("a weight's inputs of no kind");
 }
 
-// Single-row linear against expert `e` of a 3D weight [E, N, K] decoded to FLYX_DT_F64, with the same input rounding.
-void lin_expert(const RefModel* M, int wi, int e, const double* x, int K, int N, double* y, int gemm_rows) {
+void lin(const RefModel* M, int wi, const double* x, int rows, int K, int N, double* y, int gemm_rows) {
   const flyx_tensor_view* w = M->w(wi);
-  flyx_tensor_view slice = *w;
+  product(M, wi, gemm_rows)(x, rows, K, w, N, y);
+}
+
+// Single-row linear against expert `e` of a 3D weight [E, N, K], with the same input rounding.
+void lin_expert(const RefModel* M, int wi, int e, const double* x, int K, int N, double* y, int gemm_rows) {
+  flyx_tensor_view slice = *M->w(wi);
   slice.ndim = 2;
   slice.shape[0] = N;
   slice.shape[1] = K;
-  slice.data = static_cast<const double*>(w->data) + size_t(e) * size_t(N) * size_t(K);
+  slice.data = static_cast<const double*>(slice.data) + size_t(e) * size_t(N) * size_t(K);
   slice.nbytes = uint64_t(N) * uint64_t(K) * sizeof(double);
-  if (M->q8.count(w)) flyx::ops::linear_a8(x, 1, K, &slice, N, y);
-  else if (M->amxfp8.count(w)) flyx::ops::linear_amxfp8(x, 1, K, &slice, N, y);
-  else if (M->amxfp8_q8.count(w) && gemm_rows > FLYX_MAX_ROWS) flyx::ops::linear_amxfp8(x, 1, K, &slice, N, y);
-  else if (M->amxfp8_q8.count(w)) flyx::ops::linear_a8(x, 1, K, &slice, N, y);
-  else if (gemm_rows > FLYX_MAX_ROWS && M->a4.count(w)) flyx::ops::linear_a4(x, 1, K, &slice, N, y);
-  else if (M->a16h.count(w)) flyx::ops::linear_a16h(x, 1, K, &slice, N, y);
-  else if (M->a16.count(w)) flyx::ops::linear_a16(x, 1, K, &slice, N, y);
-  else flyx::ops::linear(x, 1, K, &slice, N, y);
+  product(M, wi, gemm_rows)(x, 1, K, &slice, N, y);
 }
 
 // A linear's adapter (ABI 43 / ABI 146 packed, flyx_lora; rank 0: none): y += scale b (a x) over the same rows, in float64.
@@ -184,21 +100,6 @@ void lora(const RefModel* M, const flyx_lora& l, const double* x, int rows, int 
   } else {
     flyx::ops::linear_lora(x, rows, K, M->w(l.a), M->w(l.b), l.rank, l.scale, N, y);
   }
-}
-
-using flyx::interfaces::adapter_sizing::has_adapters;
-bool attn_has_adapter(const flyx_attn_block& a) {
-  return has_adapters(a.lora, 4) || has_adapters(&a.gate_lora, 1);
-}
-
-// An MLP block's SwiGLU added as it is (the CUDA backend's MlpBlock::plain): no other activation, no norm after down,
-// no layer scalar, no per-layer stage.
-bool mlp_plain(const flyx_mlp_block& f) {
-  return f.act == FLYX_MOE_SWIGLU && !f.has_post_norm && !f.has_out_scale && !f.has_per_layer;
-}
-
-bool mlp_takes_lora(const flyx_mlp_block& f) {
-  return f.act == FLYX_MOE_SWIGLU && !f.body_only && !f.has_out_scale && !f.has_per_layer;
 }
 
 void norm(const RefModel* M, const flyx_norm& n, const double* x, int len, double* y) {
@@ -224,10 +125,6 @@ void vnorm(const RefModel* M, const flyx_vnorm& n, const double* x, int len, dou
     if (b)
       for (int i = 0; i < len; ++i) y[i] += b[i];
   }
-}
-
-bool has_mrope(const flyx_attn_block& B) {
-  return B.mrope_section[0] > 0 || B.mrope_section[1] > 0 || B.mrope_section[2] > 0;
 }
 
 // One head of an attention block's q or k as attention takes it (ops::prep_head): its norm, none where the block
@@ -734,7 +631,7 @@ void gdn_mixer(RefSeq* s, const flyx_gdn_block& B, bool verify, int block_idx = 
     for (const flyx_lora& l : B.lora) adapted = adapted || l.rank > 0;
     // NVFP4 inputs in a pass: the engine holds the in-projection's rows in bf16 (as vLLM and SGLang do); beside
     // adapters, whose products it adds in float32, and in a gated delta product's pass (u > 1), in float32
-    if (u == 1 && s->rows > FLYX_MAX_ROWS && M->a4.count(M->w(B.qkv >= 0 ? B.qkv : B.q)) && !adapted)
+    if (u == 1 && s->rows > FLYX_MAX_ROWS && M->inputs[size_t(B.qkv >= 0 ? B.qkv : B.q)] == Inputs::kNvfp4Bf16 && !adapted)
       for (Vec* v : {&mixed, &z, &b, &a})
         for (double& e : *v) e = flyx::ops::round_bf16(e);
     conv_row(win.data(), mixed.data(), cw.data(), cdim, ck, conv.data());
@@ -1070,7 +967,7 @@ void mlp_out(const RefModel* M, const flyx_mlp_block& F, const double* x, int ge
   }
   for (int i = 0; i < I; ++i) g[i] = flyx::ops::glu_act(F.act, g[i]) * u[i];
   // NVFP4 inputs in a pass: the engine's gate|up GEMM leaves its activated rows in bf16 (as vLLM's and SGLang's)
-  if (gemm_rows > FLYX_MAX_ROWS && M->a4.count(M->w(F.down)))
+  if (gemm_rows > FLYX_MAX_ROWS && M->inputs[size_t(F.down)] == Inputs::kNvfp4Bf16)
     for (int i = 0; i < I; ++i) g[i] = flyx::ops::round_bf16(g[i]);
   if (cslot >= 0) capture_write(cap, block_idx, FLYX_PROJ_MLP_DOWN, false, cslot, g.data(), I);
   lin(M, F.down, g.data(), 1, I, H, y, gemm_rows);
@@ -2243,67 +2140,6 @@ void kv_shared_mtp_attention(RefSeq* s, const flyx_attn_block& B, double* x, int
   for (int c = 0; c < H; ++c) x[c] += y[c];
 }
 
-// A clustered head's token order (flyx_kv_shared_mtp_block token_order) as int32, checked as the CUDA bind checks it:
-// int32 or int64, one a token, each a token below vocab.
-std::vector<int32_t> token_order_ids(const flyx_tensor_view* t, int vocab) {
-  size_t n = 1;
-  for (int d = 0; d < t->ndim; ++d) n *= size_t(t->shape[d]);
-  if ((t->dtype != FLYX_DT_I32 && t->dtype != FLYX_DT_I64) || n != size_t(vocab))
-    throw std::runtime_error("kv_shared_mtp: its token order is not one int32 or int64 a token");
-  const auto* p = static_cast<const uint8_t*>(t->data);
-  std::vector<int32_t> ids(n);
-  for (size_t i = 0; i < n; ++i) {
-    int64_t v;
-    if (t->dtype == FLYX_DT_I32) {
-      int32_t v32;
-      std::memcpy(&v32, p + 4 * i, 4);
-      v = v32;
-    } else {
-      std::memcpy(&v, p + 8 * i, 8);
-    }
-    if (v < 0 || v >= vocab)
-      throw std::runtime_error("kv_shared_mtp: its token order names a token outside its vocabulary");
-    ids[i] = int32_t(v);
-  }
-  return ids;
-}
-
-// The assistant at open, as the CUDA backend's bind takes it: its blocks where it names them, its layers of its own
-// width on the target's K/V, its head's width and vocabulary, a ring of its target's width, whole clusters (the token
-// order decoded once into m->token_orders).  Its draft steps (kv_shared_mtp_attention, mlp) run its layers' q, norms,
-// rotary, window, o, the norm after o and the MLP: a layer with more is refused, as both backends refuse it.
-void open_kv_shared_mtp(RefModel* m, const flyx_model_desc& d, const flyx_kv_shared_mtp_block& g) {
-  auto is = [&](int j, int kind) { return j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind; };
-  auto refuse = [](const std::string& what) { throw std::runtime_error("kv_shared_mtp: " + what); };
-  if (!is(g.embed, FLYX_BLOCK_EMBED) || !is(g.head, FLYX_BLOCK_HEAD) || !is(g.target_head, FLYX_BLOCK_HEAD))
-    refuse("no embedding or head block where it names one");
-  const flyx_head_block& head = d.blocks[g.head].head;
-  if (g.target_hidden != d.hidden || head.hidden != g.hidden || head.vocab != g.vocab)
-    refuse("its widths are not its head's and its target's");
-  if (g.layers < 1 || g.first_layer < 0 || g.first_layer + 2 * g.layers > d.n_blocks)
-    refuse("no layers, or layers past the blocks");
-  for (int j = 0; j < g.layers; ++j) {
-    const int at = g.first_layer + 2 * j;
-    if (!is(at, FLYX_BLOCK_ATTN) || !is(at + 1, FLYX_BLOCK_MLP)) refuse("a layer not an attention and an MLP block");
-    const flyx_attn_block& a = d.blocks[at].attn;
-    const flyx_mlp_block& f = d.blocks[at + 1].mlp;
-    if (!a.kv_shared || a.kv < 0 || a.kv >= d.n_states || d.states[a.kv].kind != FLYX_STATE_KV ||
-        a.hidden != g.hidden || f.hidden != g.hidden)
-      refuse("a layer of another width, or one with K/V of its own");
-    if (a.gate != FLYX_GATE_NONE || a.q_b >= 0 || a.o_b >= 0 || a.sinks >= 0 || has_mrope(a) || a.has_indexer ||
-        a.body_only || !a.has_post_norm || attn_has_adapter(a) || has_adapters(f.lora, 3) || f.has_per_layer)
-      refuse("a layer with what its draft steps do not run (an output gate, biases, sinks, 3D rotary, an indexer, "
-             "adapters, a per-layer stage), or without its norm after o");
-  }
-  if (g.ring < 0 || g.ring >= d.n_states || d.states[g.ring].kind != FLYX_STATE_RING ||
-      d.states[g.ring].width != g.target_hidden)
-    refuse("no ring of its target's width");
-  if (g.centroids < 0) return;
-  if (g.n_centroids < 1 || g.vocab % g.n_centroids || g.top_k < 1 || g.top_k > g.n_centroids || g.token_order < 0)
-    refuse("clusters that do not split its vocabulary");
-  m->token_orders[g.token_order] = token_order_ids(m->w(g.token_order), g.vocab);
-}
-
 // Drafts `width` tokens from the anchor at position p, a step each (backend_abi.h): step 1 from the target's
 // final-normed hidden at p - 1, step i from the step before's h' and draft.
 void kv_shared_mtp_draft(RefSeq* s, const flyx_kv_shared_mtp_block& B, int width) {
@@ -2711,534 +2547,13 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   m->capture = flyx::backends::CaptureRules(*desc);
   m->states.assign(desc->states, desc->states + desc->n_states);
   try {
-    // The rules of HC READ and WRITE and of the gated delta product, before anything else reads the description
-    if (const std::string why = ac::hc_read_write_refusal(*desc); !why.empty()) throw std::runtime_error(why);
-    if (const std::string why = ac::gated_delta_product_refusal(*desc); !why.empty()) throw std::runtime_error(why);
-    // The vision linears (vision_lins), and those quantized at load as vision_quant asks (vision_lin_w): all of them
-    // under q8 and nvfp4 but a merge block's that holds its own exact (exact_weights).  The others are held as the
-    // CUDA backend's exact path holds them: a float matrix as bf16.
-    const int32_t vq = opts ? opts->vision_quant : FLYX_VISION_QUANT_Q8;
-    const bool vision_quantized = vq == FLYX_VISION_QUANT_Q8 || vq == FLYX_VISION_QUANT_NVFP4;
-    std::unordered_set<int> vision_lins, vision_lin_w;
-    {
-      auto mark = [&](int idx, bool exact = false) {
-        if (idx < 0) return;
-        vision_lins.insert(idx);
-        if (vision_quantized && !exact) vision_lin_w.insert(idx);
-      };
-      for (const flyx_block& b : m->blocks) {
-        if (b.kind == FLYX_BLOCK_VIT_ATTN) {
-          mark(b.vit_attn.qkv);
-          mark(b.vit_attn.q);
-          mark(b.vit_attn.k);
-          mark(b.vit_attn.v);
-          mark(b.vit_attn.o);
-        } else if (b.kind == FLYX_BLOCK_VIT_MLP) {
-          mark(b.vit_mlp.fc1);
-          mark(b.vit_mlp.gate);
-          mark(b.vit_mlp.fc2);
-        } else if (b.kind == FLYX_BLOCK_VISION_MERGE) {
-          const bool exact = b.vision_merge.exact_weights != 0;
-          mark(b.vision_merge.fc1, exact);
-          mark(b.vision_merge.fc2, exact);
-          if (b.vision_merge.fc2_out > 0) mark(b.vision_merge.fc3, exact);
-        }
-      }
-    }
-    // The CUDA backend's WeightLoader::lin_stack holds a target's stack (backends/common/target_stacks.h) of several
-    // formats in the format of most of its weights and quantizes the others into it at load: Q8_0 from their bf16
-    // values beside GGML blocks (taking the stack's 8-bit or binary16 inputs), NVFP4 planes of their own rows' scales
-    // beside NVFP4 ones (bf16 inputs, NVFP4 in long passes as the model's NVFP4 weights take them), all of it bf16
-    // beside floats.  The reference reads those members so.  (MTP's layer and Gemma 4's assistant's are a drafter's:
-    // their weights stay exact.)
-    enum class Held { kQ8, kNvfp4, kBf16 };
-    struct HeldAs {
-      Held as;
-      bool q8 = false, a4 = false;  // the inputs it takes: the stack's
-    };
-    std::unordered_map<int, HeldAs> held;
-    {
-      using flyx::backends::StackForm;
-      auto stack = [&](std::initializer_list<int> members) {
-        std::vector<int> ws;  // the members a block has (Gemma 4's attention, its v k's projection: q|k)
-        for (int w : members)
-          if (w >= 0) ws.push_back(w);
-        for (int w : ws)
-          if (w >= desc->n_weights || !desc->weights[w].t || desc->weights[w].t->ndim != 2) return;
-        const StackForm major = flyx::backends::stack_form(*desc, ws);
-        auto kept = [&](int w) { return flyx::backends::weight_form(desc->weights[w]) == major; };
-        const auto first = std::find_if(ws.begin(), ws.end(), kept);
-        if (std::all_of(ws.begin(), ws.end(), kept)) return;
-        const bool q8 = desc->weights[*first].activations == FLYX_ACT_Q8;
-        for (int w : ws)
-          if (major == StackForm::dense || !kept(w))
-            held[w] = {major == StackForm::blocks ? Held::kQ8 : major == StackForm::fp4 ? Held::kNvfp4 : Held::kBf16,
-                       q8, flyx::backends::takes_nvfp4_inputs(*desc, ws)};
-      };
-      const std::vector<char> drafting = flyx::interfaces::drafter_layer_blocks(*desc);
-      for (int i = 0; i < desc->n_blocks; ++i) {
-        const flyx_block& b = desc->blocks[i];
-        if (!drafting[size_t(i)]) flyx::backends::for_each_target_stack(b, stack);
-      }
-    }
-    // The vision stem's matrices the CUDA backend reads as float32 (patch embedding, position table), not bf16.
-    std::unordered_set<int> vision_f32;
-    for (const flyx_block& b : m->blocks)
-      if (b.kind == FLYX_BLOCK_VISION_STEM)
-        vision_f32.insert({b.vision_stem.patch_w, b.vision_stem.patch_w2, b.vision_stem.pos_w});
-    std::unordered_set<int> lookup_tables;
-    for (const auto& b : m->blocks)
-      if (b.kind == FLYX_BLOCK_PLE) lookup_tables.insert(b.ple.table);
-    for (int i = 0; i < desc->n_weights; ++i) {
-      const flyx_weight& w = desc->weights[i];
-      if (!w.t) throw std::runtime_error("weight " + std::to_string(i) + " has no tensor");
-      // FLYX_ACT_F32: float32 inputs as they are, which lin gives an F32 or BF16 weight held as it is, of
-      // the weights the CUDA backend reads with float32 inputs alone (abi_checks.h act_f32_reader)
-      if (const char* why = ac::act_f32_rule(*desc, i)) throw std::runtime_error(ac::weight_refusal(i, why));
-      if (lookup_tables.count(i)) {
-        flyx::backends::PackedRows::Options ple_opts{};
-        ple_opts.io_threads = 0;  // single-threaded reference backend: run page reads inline without worker threads
-        m->packed[i] = std::make_unique<flyx::backends::PackedRows>(*w.t, opts ? opts->ple_placement : FLYX_PLE_AUTO,
-                                                                    opts ? opts->ple_hot_bytes : 0,
-                                                                    opts ? opts->ple_host_room : 0, ple_opts);
-        if (w.t->dtype == FLYX_DT_F8E4M3 && w.scale2) m->packed_scale[i] = load(w.scale2, 0);
-        m->W.push_back(w.t);  // Decode only the selected rows of the packed table.
-        continue;
-      }
-      const int dt = w.t->dtype;
-      // GGML's NVFP4 is a block type in the file and an NVFP4 weight in what it takes.
-      const bool ggml_fp4 = dt == FLYX_DT_GGML_NVFP4;
-      const bool blocks = flyx_block_values(dt) != 0 && !ggml_fp4, nvfp4 = dt == FLYX_DT_NVFP4 || ggml_fp4;
-      // F8_E4M3: a GGUF's FP8 matrices, their ".scale" (scale2) applied below
-      const bool floats = dt == FLYX_DT_BF16 || dt == FLYX_DT_F16 || dt == FLYX_DT_F32 || dt == FLYX_DT_F64 ||
-                          dt == FLYX_DT_F8E4M3;
-      const bool lora_packed = flyx_dtype_is_lora_packed(dt) != 0;
-      if (!blocks && !nvfp4 && !floats && !lora_packed) {
-        m->W.push_back(w.t);
-        continue;
-      }
-      if (lora_packed) {
-        if (w.t->ndim != 2 || w.t->shape[0] <= 0 || w.t->shape[1] <= 0 ||
-            w.t->nbytes != uint64_t(w.t->shape[0]) * uint64_t(flyx_lora_packed_row_bytes(dt, w.t->shape[1])))
-          throw std::runtime_error(std::string(w.t->name ? w.t->name : "packed lora") +
-                                   ": invalid packed LoRA shape or byte size");
-        auto data = std::make_unique<std::vector<double>>(flyx::ops::dequant_lora_packed(w.t));
-        auto v = std::make_unique<flyx_tensor_view>(*w.t);
-        v->dtype = FLYX_DT_F64;
-        v->data = data->data();
-        v->nbytes = data->size() * sizeof(double);
-        m->W.push_back(v.get());
-        m->packed_lora.insert(i);
-        m->owned.push_back(std::move(data));
-        m->owned_views.push_back(std::move(v));
-        continue;
-      }
-      if (nvfp4 && !ggml_fp4 && (!w.scale || !w.scale2))
-        throw std::runtime_error(std::string(w.t->name) + ": NVFP4 without its scales");
-      auto data = std::make_unique<std::vector<double>>(nvfp4 && !ggml_fp4
-                                                            ? flyx::ops::dequant_nvfp4(w.t, w.scale, w.scale2)
-                                                            : flyx::ops::to_vec(w.t));
-      // Optional per-tensor [1] or per-expert [E] scale tensor (e.g. GGML NVFP4 or requantized 3D MoE experts).
-      if ((!nvfp4 || ggml_fp4) && w.scale2) {
-        if (w.scale2->shape[0] == 1) {
-          const double g = flyx::ops::load(w.scale2, 0);
-          for (double& x : *data) x *= g;
-        } else if (w.t->ndim == 3 && w.scale2->shape[0] == w.t->shape[0]) {
-          const size_t E = size_t(w.t->shape[0]), slice = data->size() / E;
-          for (size_t e = 0; e < E; ++e) {
-            const double g = flyx::ops::load(w.scale2, e);
-            for (size_t j = 0; j < slice; ++j) (*data)[e * slice + j] *= g;
-          }
-        }
-      }
-      // An F8_E4M3 matrix is held as bf16 there (each value times its scale, rounded once), but where it is read as
-      // float32: a vector, the vision stem's float32 matrices, a vision linear quantized at load from float32 rows.
-      // An expert stack keeps its codes exact in bf16, its scale applied after the float32 product (moe.cu).
-      if (dt == FLYX_DT_F8E4M3 && w.t->ndim == 2 && !vision_f32.count(i) && !vision_lin_w.count(i))
-        for (double& x : *data) x = flyx::ops::round_bf16(x);
-      const auto stacked = held.find(i);
-      if (stacked != held.end()) {
-        const int N = int(w.t->shape[0]), K = int(w.t->shape[1]);
-        if ((stacked->second.as == Held::kQ8 && K % 32) || (stacked->second.as == Held::kNvfp4 && K % 64))
-          throw std::runtime_error(std::string(w.t->name) + ": a stack member its stack's groups do not divide");
-        std::vector<float> row_f(static_cast<size_t>(K));
-        for (int r = 0; r < N; ++r) {
-          double* row = data->data() + size_t(r) * K;
-          for (int k = 0; k < K; ++k) row_f[size_t(k)] = static_cast<float>(flyx::ops::round_bf16(row[k]));
-          if (stacked->second.as == Held::kQ8) {
-            std::vector<uint8_t> payload(static_cast<size_t>(K));
-            std::vector<uint16_t> scales(static_cast<size_t>(K / 32));
-            flyx::ops::quantize_row_q8_0(row_f.data(), K, K, payload.data(), scales.data());
-            for (int k = 0; k < K; ++k)
-              row[k] = flyx::ops::ggml::half(scales[size_t(k / 32)]) * double(static_cast<int8_t>(payload[size_t(k)]));
-          } else if (stacked->second.as == Held::kNvfp4) {
-            std::vector<uint8_t> q(static_cast<size_t>(K / 2)), sc(static_cast<size_t>(K / 16));
-            float rs = 1.f;
-            flyx::ops::quantize_row_nvfp4(row_f.data(), K, K, q.data(), sc.data(), &rs);
-            for (int k = 0; k < K; ++k) {
-              const uint8_t byte = q[size_t(k / 2)];
-              row[k] = flyx::ops::e2m1_to_double((k & 1) ? (byte >> 4) : (byte & 0xF)) *
-                       flyx::ops::e4m3_to_double(sc[size_t(k / 16)]) * double(rs);
-            }
-          } else {
-            for (int k = 0; k < K; ++k) row[k] = row_f[size_t(k)];
-          }
-        }
-      }
-      bool q_q8 = false, q_fp4 = false;
-      if (floats && w.t->ndim == 2 && vision_lin_w.count(i)) {
-        const int N = int(w.t->shape[0]), K = int(w.t->shape[1]);
-        std::vector<float> row_f(static_cast<size_t>(K));
-        if (vq == FLYX_VISION_QUANT_Q8) {
-          const int K_pad = (K + 31) / 32 * 32;
-          std::vector<uint8_t> payload(static_cast<size_t>(K_pad));
-          std::vector<uint16_t> scales(static_cast<size_t>(K_pad / 32));
-          for (int r = 0; r < N; ++r) {
-            for (int k = 0; k < K; ++k) row_f[size_t(k)] = static_cast<float>((*data)[size_t(r) * K + k]);
-            flyx::ops::quantize_row_q8_0(row_f.data(), K, K_pad, payload.data(), scales.data());
-            for (int k = 0; k < K; ++k)
-              (*data)[size_t(r) * K + k] =
-                  flyx::ops::ggml::half(scales[size_t(k / 32)]) * double(static_cast<int8_t>(payload[size_t(k)]));
-          }
-          q_q8 = true;
-        } else if (vq == FLYX_VISION_QUANT_NVFP4) {
-          const int K_pad = (K + 63) / 64 * 64;
-          std::vector<uint8_t> q(static_cast<size_t>(K_pad / 2));
-          std::vector<uint8_t> s(static_cast<size_t>(K_pad / 16));
-          for (int r = 0; r < N; ++r) {
-            for (int k = 0; k < K; ++k) row_f[size_t(k)] = static_cast<float>((*data)[size_t(r) * K + k]);
-            float rs = 1.f;
-            flyx::ops::quantize_row_nvfp4(row_f.data(), K, K_pad, q.data(), s.data(), &rs);
-            for (int k = 0; k < K; ++k) {
-              const uint8_t byte = q[size_t(k / 2)];
-              const uint8_t code = (k & 1) ? (byte >> 4) : (byte & 0xF);
-              (*data)[size_t(r) * K + k] =
-                  flyx::ops::e2m1_to_double(code) * flyx::ops::e4m3_to_double(s[size_t(k / 16)]) * double(rs);
-            }
-          }
-          q_fp4 = true;
-        }
-      } else if (floats && w.t->ndim == 2 && vision_lins.count(i) && dt != FLYX_DT_BF16) {
-        for (double& x : *data) x = flyx::ops::round_bf16(x);  // held exact: bf16 (loader/weights.cpp put_bf16)
-      }
-      auto v = std::make_unique<flyx_tensor_view>(*w.t);
-      v->dtype = FLYX_DT_F64;
-      v->data = data->data();
-      v->nbytes = data->size() * sizeof(double);
-      m->W.push_back(v.get());
-      if (stacked != held.end()) {
-        const HeldAs& h = stacked->second;
-        if (h.as == Held::kQ8) m->a16h.insert(v.get());
-        if (h.as == Held::kQ8 && h.q8) m->q8.insert(v.get());
-        if (h.as == Held::kNvfp4) m->a16.insert(v.get());
-        if (h.as == Held::kNvfp4 && h.a4) m->a4.insert(v.get());
-      } else {
-        const bool bf16_in = blocks && w.activations == FLYX_ACT_BF16;  // MXFP4 weights asked for bf16 inputs
-        const bool mxfp8_in = blocks && w.activations == FLYX_ACT_MXFP8;  // ... or MXFP8 ones
-        const bool mxfp8_q8_in = blocks && w.activations == FLYX_ACT_MXFP8_Q8;  // ... in prefill, 8 bits in rounds
-        if (blocks && !bf16_in && !mxfp8_in && !mxfp8_q8_in) m->a16h.insert(v.get());
-        if (nvfp4 || q_fp4 || bf16_in) m->a16.insert(v.get());
-        if (mxfp8_in) m->amxfp8.insert(v.get());
-        if (mxfp8_q8_in) m->amxfp8_q8.insert(v.get());
-        if ((blocks && w.activations == FLYX_ACT_Q8) || q_q8) m->q8.insert(v.get());
-        if (nvfp4 && w.activations == FLYX_ACT_NVFP4_BF16) m->a4.insert(v.get());
-      }
-      m->owned.push_back(std::move(data));
-      m->owned_views.push_back(std::move(v));
-    }
-    for (int i = 0; i < desc->n_blocks; ++i) {
-      const flyx_block& b = desc->blocks[i];
-      const int k = b.kind;
-      if (k < FLYX_BLOCK_EMBED || k > FLYX_BLOCK_PER_LAYER_INPUT ||
-          (k > FLYX_BLOCK_DFLASH2_LAYER && k < FLYX_BLOCK_VISION_STEM))  // 9 and 10: no block kind
-        throw std::runtime_error("block kind " + std::to_string(k) + ": not implemented by cpu_ref");
-      if (const char* why = k == FLYX_BLOCK_ATTN ? ac::index_mode_rule(b.attn) : nullptr)
-        throw std::runtime_error(ac::block_refusal(k, i, why));
-      if (k == FLYX_BLOCK_ATTN && b.attn.kv_shared &&
-          (b.attn.k >= 0 || b.attn.v >= 0 || b.attn.v_from_k || attn_has_adapter(b.attn)))
-        throw std::runtime_error("an attention block reading another's K/V with a k, v or adapter of its own");
-      if (k == FLYX_BLOCK_ATTN && b.attn.body_only && b.attn.has_post_norm)
-        throw std::runtime_error("an attention body (body_only) with a norm after o");
-      if (k == FLYX_BLOCK_ATTN && (b.attn.gate_lora.rank < 0 || b.attn.gate_lora.rank8 < 0))
-        throw std::runtime_error("block " + std::to_string(i) + ": an adapter of a negative rank");
-      if (k == FLYX_BLOCK_ATTN && (b.attn.gate_lora.rank > 0 || b.attn.gate_lora.rank8 > 0) &&
-          b.attn.gate != FLYX_GATE_SEPARATE)
-        throw std::runtime_error("block " + std::to_string(i) +
-                                 ": an attention block's gate_lora requires FLYX_GATE_SEPARATE");
-      // The squared-ReLU MLP and experts, latent experts and bias on the logits, before the rules below
-      if (const char* why = k == FLYX_BLOCK_MLP   ? ac::relu2_mlp_rule(b.mlp)
-                            : k == FLYX_BLOCK_MOE ? ac::moe_experts_rule(*desc, i)
-                                                  : nullptr)
-        throw std::runtime_error(ac::block_refusal(k, i, why));
-      // an MLP's activation: a flyx_moe_act without parameters but RELU2's limit (an MoE block holds SITU's and
-      // SWIGLU_OAI's)
-      if (k == FLYX_BLOCK_MLP && b.mlp.act != FLYX_MOE_SWIGLU && b.mlp.act != FLYX_MOE_GELU_TANH &&
-          b.mlp.act != FLYX_MOE_RELU2)
-        throw std::runtime_error("an MLP block's activation is not SwiGLU, GELU (tanh) or RELU2");
-      // a layer scalar and a per-layer stage come with the norm after down (backend_abi.h), as in every Gemma MLP
-      if (k == FLYX_BLOCK_MLP && (b.mlp.has_out_scale || b.mlp.has_per_layer) && !b.mlp.has_post_norm)
-        throw std::runtime_error("an MLP block's layer scalar or per-layer stage without its norm after down");
-      // a body between hyper-connections (body_only) is a plain MLP or a RELU2 one (backend_abi.h): what comes after
-      // down adds to the residual, which a body does not write
-      if (k == FLYX_BLOCK_MLP && b.mlp.body_only && !mlp_plain(b.mlp) && b.mlp.act != FLYX_MOE_RELU2)
-        throw std::runtime_error("an MLP body (body_only) of another activation, a post-norm or an out scale");
-      // adapters on a SwiGLU MLP with or without post_norm (never GELU, out_scale, per_layer, body_only, or beside
-      // MoE experts below)
-      if (k == FLYX_BLOCK_MLP && !mlp_takes_lora(b.mlp) && has_adapters(b.mlp.lora, 3))
-        throw std::runtime_error("adapters on an MLP block of another activation, an out scale, a per-layer stage "
-                                 "or a body");
-      // a weightless router norm (w -1) still normalizes, without an offset (backend_abi.h), as the CUDA bind takes it
-      if (k == FLYX_BLOCK_MOE && b.moe.has_router_norm && b.moe.router_norm.w < 0 && b.moe.router_norm.offset != 0.0)
-        throw std::runtime_error("an MoE block's weightless router norm with an offset");
-      // an MoE block's MLP beside its experts: an MLP block of its width whose output (mlp_out, normed after down) is
-      // added to theirs, as the CUDA backend's mlp gives it there: never a layer scalar, a per-layer stage or
-      // adapters.  Beside latent experts (NemoChonk's shared expert) it may come without its norm after down.
-      if (k == FLYX_BLOCK_MOE && b.moe.has_mlp) {
-        const int j = b.moe.mlp;
-        const bool is_mlp = j >= 0 && j < desc->n_blocks && desc->blocks[j].kind == FLYX_BLOCK_MLP;
-        const flyx_mlp_block* f = is_mlp ? &desc->blocks[j].mlp : nullptr;
-        if (!f || f->hidden != b.moe.hidden || (!f->has_post_norm && b.moe.latent <= 0) || f->has_out_scale ||
-            f->has_per_layer || has_adapters(f->lora, 3))
-          throw std::runtime_error("an MoE block's MLP beside its experts: not an MLP block of its width with its "
-                                   "norm after down, or one with a layer scalar, a per-layer stage or adapters");
-      }
-      if (k == FLYX_BLOCK_KV_SHARED_MTP) open_kv_shared_mtp(m.get(), *desc, b.kv_shared_mtp);
-      // ops::per_layer_input_row's norm has a weight (a flyx_norm may be none only where a block says so)
-      if (k == FLYX_BLOCK_PER_LAYER_INPUT && b.per_layer_input.norm.w < 0)
-        throw std::runtime_error("a per-layer input block's norm without its weight");
-      // its fc_norm per tap, its taps and its own width the target's (as the CUDA backend's bind checks)
-      if (k == FLYX_BLOCK_EAGLE4 && (b.eagle4.n_taps < 1 || b.eagle4.n_taps > FLYX_EAGLE4_MAX_TAPS ||
-                                     b.eagle4.target_hidden != desc->hidden || b.eagle4.hidden != desc->hidden))
-        throw std::runtime_error("eagle4: " + std::to_string(b.eagle4.n_taps) + " taps of width " +
-                                 std::to_string(b.eagle4.target_hidden) + " (1.." +
-                                 std::to_string(FLYX_EAGLE4_MAX_TAPS) + " of its own width)");
-      if (k == FLYX_BLOCK_DFLASH2 || k == FLYX_BLOCK_DSPINE || k == FLYX_BLOCK_EAGLE4) {
-        if (m->dflash >= 0) throw std::runtime_error("more than one drafter of the target's taps");
-        m->dflash = i;
-        m->dflash_tap_off = m->total_taps;
-        m->total_taps += k == FLYX_BLOCK_DSPINE ? b.dspine.n_taps : k == FLYX_BLOCK_EAGLE4 ? b.eagle4.n_taps
-                                                                                            : b.dflash2.n_taps;
-      }
-      if (k == FLYX_BLOCK_GDN) {
-        const flyx_gdn_block& G = b.gdn;
-        if (G.rule != FLYX_GDN_RULE_DELTA && G.rule != FLYX_GDN_RULE_SSM)
-          throw std::runtime_error("a GDN block's rule out of range");
-        if (G.state < 0 || G.state >= desc->n_states || desc->states[G.state].kind != FLYX_STATE_GDN ||
-            desc->states[G.state].gdn_rule != G.rule)
-          throw std::runtime_error("a GDN block and its state of another rule");
-        if (G.rule == FLYX_GDN_RULE_SSM &&
-            (G.qkv < 0 || G.z < 0 || G.b < 0 || G.a >= 0 || G.D < 0 || G.out_norm.w < 0 || G.out_norm.offset != 0.0 ||
-             G.head_order != FLYX_GDN_HEADS_GROUPED || G.out_gate_act || G.body_only ||
-             has_adapters(G.lora, FLYX_GDN_LINS)))
-          throw std::runtime_error("a Mamba-2 block with a gated delta net's parts, or without its own");
-      }
-      if (k == FLYX_BLOCK_DSPARK) {
-        m->dspark = i;
-        m->dspark_tap_off = m->total_taps;
-        m->total_taps += b.dspark.n_taps;
-      }
-      // A target's own adapters (ABI 43, 50; a relative attention's, a sparse MoE's routed experts' and the head's:
-      // ABI 92; an attention block's separate gate_lora and interleaved RoPE alignment: ABI 143).
-      if (const flyx::interfaces::adapter_sizing::BlockLinears x = flyx::interfaces::adapter_sizing::linears(b); x.n) {
-        const auto& [n, l, in_dims, out_dims] = x;
-        const std::string blk = "block " + std::to_string(i);
-        auto data = [&](int w) { return static_cast<double*>(const_cast<void*>(m->W[size_t(w)]->data)); };
-        auto numel = [&](int w) { return m->W[size_t(w)]->nbytes / sizeof(double); };
-        // An adapter's rows (or columns) in another layout than its weight's: reordered to the weight's, as the CUDA
-        // backend uploads them (loader/adapters.cpp); src(i) the adapter's row (column) that is the weight's i-th.
-        auto rows = [&](int w, const std::function<size_t(size_t)>& src) {
-          const size_t R = size_t(m->W[size_t(w)]->shape[0]), K = size_t(m->W[size_t(w)]->shape[1]);
-          std::vector<double> old(data(w), data(w) + R * K);
-          for (size_t r = 0; r < R; ++r) std::copy_n(&old[src(r) * K], K, data(w) + r * K);
-        };
-        auto cols = [&](int w, const std::function<size_t(size_t)>& src) {
-          const size_t R = size_t(m->W[size_t(w)]->shape[0]), K = size_t(m->W[size_t(w)]->shape[1]);
-          std::vector<double> old(data(w), data(w) + R * K);
-          for (size_t r = 0; r < R; ++r)
-            for (size_t c = 0; c < K; ++c) data(w)[r * K + c] = old[r * K + src(c)];
-        };
-        bool any = false, saw_dense = false, saw_packed = false;
-        for (int j = 0; j < n; ++j) {
-          if (l[j].rank < 0 || l[j].rank8 < 0) throw std::runtime_error(blk + ": an adapter of a negative rank");
-          if (l[j].rank == 0 && l[j].rank8 > 0)
-            throw std::runtime_error(blk + ": a packed adapter must bind 8-bit-only directions in (a, b, rank)");
-          if (!l[j].rank) continue;  // none on this linear
-          if (!std::isfinite(l[j].scale)) throw std::runtime_error(blk + ": an adapter's scale is not finite");
-          any = true;
-          if (l[j].a < 0 || l[j].a >= desc->n_weights || l[j].b < 0 || l[j].b >= desc->n_weights)
-            throw std::runtime_error(blk + ": an adapter names a weight out of range");
-          const flyx_tensor_view *ta = desc->weights[l[j].a].t, *tb = desc->weights[l[j].b].t;
-          if (ta && flyx_dtype_is_lora_packed(ta->dtype)) {
-            saw_packed = true;
-            if (k == FLYX_BLOCK_MOE)
-              throw std::runtime_error(blk + ": routed expert stack adapters do not support packed dtypes");
-            if (!tb || tb->dtype != ta->dtype)
-              throw std::runtime_error(blk + ": packed adapter a and b must share the same packed dtype");
-            if (ta->ndim != 2 || tb->ndim != 2 || ta->shape[0] != l[j].rank || ta->shape[1] != in_dims[j] ||
-                tb->shape[0] != l[j].rank || tb->shape[1] != out_dims[j])
-              throw std::runtime_error(blk + ": a packed adapter whose shape does not match its linear");
-            if (l[j].rank8 > 0) {
-              if (ta->dtype != FLYX_DT_LORA_Q4_64)
-                throw std::runtime_error(blk + ": rank8 anchor requires 4-bit primary adapter");
-              if (l[j].a8 < 0 || l[j].a8 >= desc->n_weights || l[j].b8 < 0 || l[j].b8 >= desc->n_weights)
-                throw std::runtime_error(blk + ": an adapter's rank8 anchor names a weight out of range");
-              const flyx_tensor_view *ta8 = desc->weights[l[j].a8].t, *tb8 = desc->weights[l[j].b8].t;
-              if (!ta8 || !tb8 || ta8->dtype != FLYX_DT_LORA_Q8_64 || tb8->dtype != FLYX_DT_LORA_Q8_64 ||
-                  ta8->ndim != 2 || tb8->ndim != 2 || ta8->shape[0] != l[j].rank8 || ta8->shape[1] != in_dims[j] ||
-                  tb8->shape[0] != l[j].rank8 || tb8->shape[1] != out_dims[j])
-                throw std::runtime_error(blk + ": invalid rank8 anchor adapter dtype or shape");
-            }
-            continue;  // packed weights keep exact float64 dequant values (no round_bf16)
-          }
-          saw_dense = true;
-          if (l[j].rank8 > 0) throw std::runtime_error(blk + ": rank8 requires packed LoRA dtypes");
-          auto floats = [](const flyx_tensor_view* t) {
-            return t && (t->dtype == FLYX_DT_BF16 || t->dtype == FLYX_DT_F16 || t->dtype == FLYX_DT_F32);
-          };
-          if (!floats(ta) || !floats(tb))
-            throw std::runtime_error(blk + ": an adapter that is not bf16, f16 or f32");
-          if (k == FLYX_BLOCK_ATTN &&
-              (ta->ndim != 2 || tb->ndim != 2 || ta->shape[0] != l[j].rank || ta->shape[1] != in_dims[j] ||
-               tb->shape[0] != out_dims[j] || tb->shape[1] != l[j].rank))
-            throw std::runtime_error(blk + ": an attention adapter whose shape does not match its linear");
-          // The CUDA backend uploads an f16 or f32 adapter as bf16 (loader/adapters.cpp block_lora): the same rounding.
-          for (int w : {l[j].a, l[j].b})
-            if (desc->weights[w].t->dtype != FLYX_DT_BF16)
-              for (size_t e = 0; e < numel(w); ++e) data(w)[e] = flyx::ops::round_bf16(data(w)[e]);
-        }
-        if (saw_dense && saw_packed)
-          throw std::runtime_error(blk + ": cannot mix dense and packed LoRA adapters in the same block");
-        // Packed B is stored transposed as B^T [r, out], so permuting output rows permutes columns of b (and b8).
-        auto permute_b = [&](const flyx_lora& lr, const std::function<size_t(size_t)>& src) {
-          if (m->packed_lora.count(lr.b)) {
-            cols(lr.b, src);
-            if (lr.rank8 > 0) cols(lr.b8, src);
-          } else {
-            rows(lr.b, src);
-          }
-        };
-        auto permute_a_cols = [&](const flyx_lora& lr, const std::function<size_t(size_t)>& src) {
-          cols(lr.a, src);
-          if (lr.rank8 > 0) cols(lr.a8, src);
-        };
-        if (k == FLYX_BLOCK_ATTN && (b.attn.gate == FLYX_GATE_AFTER_Q || b.attn.gate == FLYX_GATE_PER_HEAD) &&
-            b.attn.lora[FLYX_LIN_Q].rank) {
-          const flyx_attn_block& A = b.attn;
-          if (A.lora_gate != FLYX_GATE_AFTER_Q && A.lora_gate != FLYX_GATE_PER_HEAD)
-            throw std::runtime_error(blk + ": an adapter on a gated attention's q whose gate rows' layout it does "
-                                     "not say");
-          if (A.lora_gate != A.gate) {  // the weight's row r: head hh's q or gate row e -> the adapter's
-            const size_t hd = size_t(A.head_dim), q = size_t(A.n_heads) * hd;
-            const bool per_head = A.gate == FLYX_GATE_PER_HEAD;
-            permute_b(A.lora[FLYX_LIN_Q], [=](size_t r) {
-              const size_t hh = per_head ? r / (2 * hd) : r % q / hd, gate = per_head ? r / hd % 2 : r / q;
-              return (per_head ? gate * q + hh * hd : (2 * hh + gate) * hd) + r % hd;
-            });
-          }
-        }
-        // Interleaved RoPE (FLYX_ROPE_INTERLEAVED): q and k weights stay in GGUF interleaved order on cpu_ref, while
-        // PEFT adapters carry b rows in HF split-half order across perm = rot_dim > 0 ? rot_dim : head_dim; permute
-        // lora[Q].b and lora[K].b to match GGUF interleaved order.
-        if (k == FLYX_BLOCK_ATTN && b.attn.rope_kind == FLYX_ROPE_INTERLEAVED) {
-          const flyx_attn_block& A = b.attn;
-          if (A.rot_dim < 0 || A.rot_dim > A.head_dim || A.rot_dim % 2 || A.head_dim <= 0 || A.head_dim % 2)
-            throw std::runtime_error(blk + ": interleaved rotary with odd or out-of-range head/rot dim");
-          const size_t hd = size_t(A.head_dim);
-          const size_t perm = size_t(A.rot_dim > 0 ? A.rot_dim : A.head_dim);
-          const size_t half = perm / 2;
-          const auto to_interleaved = [=](size_t r) {
-            const size_t d = r % hd;
-            if (d >= perm) return r;
-            return (r / hd) * hd + (d % 2 == 0 ? d / 2 : half + d / 2);
-          };
-          if (A.lora[FLYX_LIN_Q].rank > 0) {
-            if (A.gate == FLYX_GATE_NONE || A.gate == FLYX_GATE_SEPARATE) {
-              permute_b(A.lora[FLYX_LIN_Q], to_interleaved);
-            } else if (A.gate == FLYX_GATE_AFTER_Q) {
-              const size_t q = size_t(A.n_heads) * hd;
-              permute_b(A.lora[FLYX_LIN_Q], [=](size_t r) { return r < q ? to_interleaved(r) : r; });
-            } else {  // FLYX_GATE_PER_HEAD
-              permute_b(A.lora[FLYX_LIN_Q], [=](size_t r) { return (r / hd) % 2 == 0 ? to_interleaved(r) : r; });
-            }
-          }
-          if (A.lora[FLYX_LIN_K].rank > 0) permute_b(A.lora[FLYX_LIN_K], to_interleaved);
-        }
-        if (k == FLYX_BLOCK_GDN && any) {
-          const flyx_gdn_block& G = b.gdn;
-          if (G.lora_head_order != FLYX_GDN_HEADS_GROUPED && G.lora_head_order != FLYX_GDN_HEADS_TILED)
-            throw std::runtime_error(blk + ": GDN adapters in an unknown head order");
-          if (G.lora_head_order != G.head_order) {  // the weights' value head v -> the adapter's
-            const size_t nk = size_t(G.nk), rep = size_t(G.nv / G.nk), dv = size_t(G.dv), keys = 2 * nk * size_t(G.dk);
-            const bool tiled = G.head_order == FLYX_GDN_HEADS_TILED;
-            const std::function<size_t(size_t)> head = [=](size_t v) {
-              const size_t kh = tiled ? v % nk : v / rep, i = tiled ? v / nk : v % rep;
-              return tiled ? kh * rep + i : i * nk + kh;
-            };
-            const std::function<size_t(size_t)> vrows = [=](size_t r) { return head(r / dv) * dv + r % dv; };
-            if (l[FLYX_GDN_LIN_QKV].rank)
-              permute_b(l[FLYX_GDN_LIN_QKV], [=](size_t r) { return r < keys ? r : keys + vrows(r - keys); });
-            if (l[FLYX_GDN_LIN_Z].rank) permute_b(l[FLYX_GDN_LIN_Z], vrows);
-            if (l[FLYX_GDN_LIN_B].rank) permute_b(l[FLYX_GDN_LIN_B], head);
-            if (l[FLYX_GDN_LIN_A].rank) permute_b(l[FLYX_GDN_LIN_A], head);
-            if (l[FLYX_GDN_LIN_OUT].rank) permute_a_cols(l[FLYX_GDN_LIN_OUT], vrows);
-          }
-        }
-      }
-    }
-    for (int i = 0; i < desc->n_blocks; ++i) {  // an MTP layer's draft steps run its blocks without adapters
-      if (desc->blocks[i].kind != FLYX_BLOCK_MTP) continue;
-      const flyx_mtp_block& t = desc->blocks[i].mtp;
-      bool any = attn_has_adapter(desc->blocks[t.attn].attn);
-      if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MLP) any = any || has_adapters(desc->blocks[t.mlp].mlp.lora, 3);
-      if (desc->blocks[t.mlp].kind == FLYX_BLOCK_MOE) {
-        const flyx_moe_block& e = desc->blocks[t.mlp].moe;
-        any = any || has_adapters(e.lora, 3);
-        if (e.has_mlp)  // the MLP beside its experts (checked above: an MLP block)
-          any = any || has_adapters(desc->blocks[e.mlp].mlp.lora, 3);
-      }
-      if (any)
-        throw std::runtime_error("an MTP layer with adapters");
-      // Its side rows, side_norm(x0), which its MoE routes from, without hyper-connections; without them, its FFN.
-      if (const char* why = ac::mtp_rule(*desc, t)) throw std::runtime_error(ac::block_refusal(FLYX_BLOCK_MTP, i, why));
-      if (t.has_hc) {
-        if (t.hc_attn < 0 || t.hc_attn >= desc->n_blocks || t.hc_ffn < 0 || t.hc_ffn >= desc->n_blocks ||
-            t.hc_head < 0 || t.hc_head >= desc->n_blocks ||
-            desc->blocks[t.hc_attn].kind != FLYX_BLOCK_HC || desc->blocks[t.hc_ffn].kind != FLYX_BLOCK_HC ||
-            desc->blocks[t.hc_head].kind != FLYX_BLOCK_HC)
-          throw std::runtime_error("an HC MTP layer without HC blocks");
-        const auto& ha = desc->blocks[t.hc_attn].hc;
-        const auto& hf = desc->blocks[t.hc_ffn].hc;
-        const auto& hh = desc->blocks[t.hc_head].hc;
-        if (ha.phase != FLYX_HC_MIX || hf.phase != FLYX_HC_MIX || hh.phase != FLYX_HC_COLLAPSE ||
-            ha.streams < 2 || ha.streams > FLYX_MAX_ROWS || ha.streams != hf.streams || ha.streams != hh.streams ||
-            ha.hidden != desc->hidden || hf.hidden != desc->hidden || hh.hidden != desc->hidden)
-          throw std::runtime_error("invalid HC blocks on MTP drafter");
-        if (t.ring < 0 || t.ring >= desc->n_states || desc->states[t.ring].kind != FLYX_STATE_RING ||
-            desc->states[t.ring].width != ha.streams * desc->hidden)
-          throw std::runtime_error("HC MTP ring width must equal streams * hidden");
-        // Its MLP is a body between hyper-connections (the CUDA backend runs it without a norm), an MoE block's too.
-        const flyx_block& f = desc->blocks[t.mlp];
-        if ((f.kind == FLYX_BLOCK_MLP && !f.mlp.body_only) || (f.kind == FLYX_BLOCK_MOE && !f.moe.body_only))
-          throw std::runtime_error("an HC MTP layer's MLP or MoE block must be body_only");
-      }
-    }
-    m->res16 = flyx::backends::residual_in_bf16(*desc);
-    if (opts && opts->verbose)
-      std::fprintf(stderr, "cpu_ref: prefill passes of more than 16 rows keep the residual in %s\n",
-                   m->res16 ? "bf16" : "float32");
-    int n_rings = 0;
-    for (const auto& st : m->states) {
-      if (st.kind < FLYX_STATE_KV || st.kind > FLYX_STATE_PLE ||
-          (st.kind > FLYX_STATE_RING && st.kind < FLYX_STATE_SHORTCONV))  // 4: no state kind
-        throw std::runtime_error("state kind " + std::to_string(st.kind) + ": not implemented by cpu_ref");
-      if (st.kind == FLYX_STATE_RING) {
-        if (++n_rings > 1) throw std::runtime_error("more than one hidden ring");
-        m->ring_width = st.width;
-      }
-    }
+    read_description(*desc, opts ? *opts : flyx_open_options{}, m.get());
   } catch (const std::exception& e) {
     return fail(e.what());
   }
+  if (opts && opts->verbose)
+    std::fprintf(stderr, "cpu_ref: prefill passes of more than 16 rows keep the residual in %s\n",
+                 m->res16 ? "bf16" : "float32");
   *out = reinterpret_cast<flyx_bmodel*>(m.release());
   return 0;
 }

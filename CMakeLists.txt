@@ -625,7 +625,9 @@ foreach(src IN LISTS FLYX_COLD_AVX2_SOURCES FLYX_COLD_AVX512_SOURCES FLYX_COLD_Q
   endif()
 endforeach()
 
-add_library(flyx-cpu_ref MODULE backends/cpu_ref/cpu_ref.cpp)
+set(FLYX_CPU_REF_SOURCES backends/cpu_ref/cpu_ref.cpp backends/cpu_ref/description.cpp backends/cpu_ref/weights.cpp
+                         backends/cpu_ref/adapters.cpp)
+add_library(flyx-cpu_ref MODULE ${FLYX_CPU_REF_SOURCES})
 target_include_directories(flyx-cpu_ref PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
 set_target_properties(flyx-cpu_ref PROPERTIES PREFIX "lib")
@@ -739,7 +741,7 @@ if(_flyx_ui_enabled)
 endif()
 
 if(FLYX_STANDALONE_EXE)
-  add_library(flyx_cpu_ref_static STATIC backends/cpu_ref/cpu_ref.cpp)
+  add_library(flyx_cpu_ref_static STATIC ${FLYX_CPU_REF_SOURCES})
   target_compile_definitions(flyx_cpu_ref_static PRIVATE FLYX_STATIC_BACKEND)
   target_include_directories(flyx_cpu_ref_static PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                              ${CMAKE_SOURCE_DIR}/third_party)
