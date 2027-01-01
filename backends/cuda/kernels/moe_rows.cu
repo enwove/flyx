@@ -3,6 +3,7 @@
 // activation between gate|up and down, and the weighted sum of a row's experts.
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 
 #include "backends/cuda/kernels/common/device.cuh"

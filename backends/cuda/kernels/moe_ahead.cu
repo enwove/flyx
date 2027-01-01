@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Reads ahead: the experts a router will likely choose, and the weights a later kernel reads, asked into L2.
 #include <algorithm>
+#include <cfloat>
 #include <cstdint>
 #include <stdexcept>
 

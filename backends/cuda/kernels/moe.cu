@@ -12,6 +12,8 @@
 //   * BF16: fixed kMoeKT=1024 per-lane FMA + balanced xor tree across decode and compacted grouped tasks (rounds;
 //     prefill passes on bf16 tensor cores, moe_bf16_pass: a row the same in any pass).
 #include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 

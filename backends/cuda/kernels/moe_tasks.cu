@@ -2,6 +2,7 @@
 // The routed (row, expert) pairs of sparse MoE layers: grouped by expert into tasks of a few rows each, their experts'
 // ids turned into slots, and the plans and copies of the experts a round or pass gathers from host memory.
 #include <algorithm>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <stdexcept>

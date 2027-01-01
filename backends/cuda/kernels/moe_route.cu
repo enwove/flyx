@@ -3,6 +3,7 @@
 // moe_route_counted) or from the rows themselves on the router's matrix (prompt passes: moe_route_pass,
 // moe_route_pass256).
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
