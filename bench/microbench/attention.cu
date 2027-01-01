@@ -621,26 +621,23 @@ __global__ void k_fill_index_raw(float* raw, int raw_ring, int dim, uint32_t see
 
 // cuda_bench qsa [ROWS...] [prec=fp32|fp16|fp8] [kv=fp16|fp8] [stages=1] [host=1] [slots=N]
 //   [store=exact|q4_0|k8v4] [nh=16] [nkv=2] [hd=256] [keep=512] [decode_tc=-1|0|1|2|3]
-//   [union=auto|off|f16|e4m3] [q8=1]:
+//   [union=0|1] [q8=1]:
 // QSA (indexed attention, kernels/indexed_attention.cu) per layer at 6K..1M positions.
 // decode_tc: QsaAttend::tc_parts for a round's attention (-1 the backend's choice, 0 the float32
 // kernel, which a rounded store always takes).  stages=1: a round's attention alone on the float32 kernel (att), on one
-// binary16 part (att_tc1) and on three (att_tc3).  union: the layer under that qsa_union form.  q8=1: a prompt pass's
+// binary16 part (att_tc1) and on three (att_tc3).  union: the layer under that qsa_union.  q8=1: a prompt pass's
 // output rows in 8 bits, staged after it ("+stage_q8") and written by the pass itself ("fused q8").
 void bench_qsa(int argc, char** argv) {
   header();
   int nh = 16, nkv = 2, hd = 256, dim = 128, heads = 4, group = 4, keep = 2048 / group;
   int prec = kIndexFp32, store = 0, slots_opt = 0, decode_tc = -1;
   bool kv_fp8 = false, stages = false, use_host = false, q8_out = false;
-  int union_form = -2;  // -2: no Launch, the engine's default form; else option qsa_union
+  int united = -1;  // option qsa_union; -1: no Launch, the engine's default
   std::vector<int> row_counts, ctxs;
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "prec=fp32") prec = kIndexFp32;
-    else if (arg == "union=auto") union_form = kQsaUnionAuto;
-    else if (arg == "union=off") union_form = kQsaUnionOff;
-    else if (arg == "union=f16") union_form = kQsaUnionF16;
-    else if (arg == "union=e4m3") union_form = kQsaUnionE4m3;
+    else if (arg == "union=0" || arg == "union=1") united = arg.back() - '0';
     else if (arg == "q8=1") q8_out = true;
     else if (arg == "prec=fp16") prec = kIndexFp16;
     else if (arg == "prec=fp8") prec = kIndexFp8;
@@ -660,7 +657,6 @@ void bench_qsa(int argc, char** argv) {
     else if (arg.rfind("ctx=", 0) == 0) ctxs = ints(arg.substr(4));
     else row_counts.push_back(std::atoi(argv[i]));
   }
-  if (union_form == kQsaUnionF16 && !has_candidates("qsa with union=f16")) std::exit(2);
   if (row_counts.empty()) row_counts = {1, 8, 1024};
   if (ctxs.empty()) ctxs = {6144, 32768, 131072, 262144, 524288, 1048576};
   cudaStream_t st = nullptr;
@@ -798,11 +794,11 @@ void bench_qsa(int argc, char** argv) {
                                   },
                                   iters);
       std::printf(" rows %4d %10.1f us |", rows, us - fill);
-      if (union_form != -2 || q8_out) {
-        // Option qsa_union's form (union=), and with q8=1 the out projection's 8-bit inputs: the pass's epilogue
+      if (united >= 0 || q8_out) {
+        // Option qsa_union (union=), and with q8=1 the out projection's 8-bit inputs: the pass's epilogue
         // writing them (stage_q8) against its float32 rows staged after it (blocks_stage, k_stage_q8).
         KernelOptions uo = g_bench_opts;
-        if (union_form != -2) uo.qsa_union = union_form;
+        if (united >= 0) uo.qsa_union = united;
         const Launch ul{st, &g_bench_scratch, &uo};
         auto run = [&](bool fused_q8, bool staged_q8) {
           return 1e3 * time_ms(

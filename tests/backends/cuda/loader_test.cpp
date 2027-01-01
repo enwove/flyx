@@ -5632,7 +5632,7 @@ BackendOptions resolved(const char* text, std::vector<std::pair<const char*, con
 // tuning candidates, refused in another, saying what gives them.
 void candidate_values() {
   for (const char* text : {"rows_attention=cores", "rows_attention_parts=1", "rows_attention_parts=3",
-                           "rows_attention_q=fp8", "sc_cluster=4", "attn_full_tiles=0", "qsa_union=f16",
+                           "rows_attention_q=fp8", "sc_cluster=4", "attn_full_tiles=0",
                            "index_prec=fp32", "index_prec=fp16"}) {
     BackendOptions o;
     std::string err;

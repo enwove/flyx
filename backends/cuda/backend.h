@@ -190,11 +190,10 @@ inline void destroy_side(SideStream& s) {
 //                         caches with 1 or 2 warps per row (16w* at head dim <= 128 only, 8 rows/block at G = 16).
 //                         Same bits; non-default overrides require FLYX_TUNE_CANDIDATES=ON (every applicable kv/hd).
 //                         (rows_attention=cores, rows_attention_parts, rows_attention_q=fp8, sc_cluster=4,
-//                         attn_full_tiles=0, qsa_union=f16 and index_prec=fp32|fp16 too: their kernels
-//                         are no default's, and a release build refuses them: options.cpp, with_candidates)
-//   qsa_union=auto|off|f16|e4m3  a prompt pass's QSA attention (head dim 256, FP8 caches): the BlockUnion kernel on
-//                         e4m3 tensor cores where its code is sm_90's, else the per-row kernels (auto, e4m3); on
-//                         binary16 tensor cores everywhere (f16); never (off).  Other bits: measurement
+//                         attn_full_tiles=0 and index_prec=fp32|fp16 too: their kernels are no default's, and a
+//                         release build refuses them: options.cpp, with_candidates)
+//   qsa_union=0|1         (1) a prompt pass's QSA attention (head dim 256, FP8 caches) 8 rows a block on the union of
+//                         their keys, where the code is sm_90's or later.  0: a row a block.  Other bits: measurement
 //   index_prec=fp32|fp16|fp8  QSA materialized group-key precision (default: fp8 e4m3 with per-group float32 scale,
 //                         ~1/4 memory; fp16: half memory; fp32: exact); a DSA indexer's keys are kept at their own
 //                         bits whatever it says (binary16 at index_key_bits 16, float32 at 32)
