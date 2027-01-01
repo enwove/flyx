@@ -96,56 +96,37 @@ class PageReader {
           text.push_back(' ');
       }
     }
-    const double tm_a = st.tm.a, tm_b = st.tm.b;
     const CMap* const tu = f.to_unicode.get();
-    if (!f.composite) {
-      for (size_t i = 0; i < bytes.size(); ++i) {
-        if (!b_->step_fast()) return;
-        if (text.size() > cap_) {
-          if (b_->ok()) b_->hit = Budget::kText;
-          return;
-        }
-        const uint32_t code = uint8_t(bytes[i]);
-        uint32_t cp = 0;
-        const size_t before = text.size();
-        if (tu && tu->unicode(code, &text)) {
-          cp = before < text.size() ? uint8_t(text[before]) : 0;
-        } else {
-          cp = f.simple[code];
-          if (cp) put_text(cp, &text);
-          else if (!f.symbolic && code >= 0x20 && code < 0x7f) put_text(cp = code, &text);
-        }
-        const double w = f.width(code, cp) * f.scale;
-        const double tx = (w * st.size + st.tc + (code == 32 ? st.tw : 0)) * st.th;
-        st.tm.e += tx * tm_a;
-        st.tm.f += tx * tm_b;
+    const double tm_a = st.tm.a, tm_b = st.tm.b;
+    const bool composite = f.composite;
+    for (size_t i = 0; i < bytes.size();) {
+      if (!b_->step_fast()) return;
+      if (text.size() > cap_) {
+        if (b_->ok()) b_->hit = Budget::kText;
+        return;
       }
-    } else {
-      for (size_t i = 0; i < bytes.size();) {
-        if (!b_->step_fast()) return;
-        if (text.size() > cap_) {
-          if (b_->ok()) b_->hit = Budget::kText;
-          return;
-        }
-        const int len = f.encoding                   ? f.encoding->code_length(bytes, i, f.code_bytes)
-                        : !f.identity && tu          ? tu->code_length(bytes, i, f.code_bytes)
-                                                     : std::min<int>(f.code_bytes, int(bytes.size() - i));
-        const size_t step = size_t(std::max(len, 1));
-        const uint32_t code = code_of(std::string_view(bytes).substr(i, step));
-        i += step;
-        uint32_t cp = 0;
-        const size_t before = text.size();
-        if (tu && tu->unicode(code, &text)) {
-          cp = before < text.size() ? uint8_t(text[before]) : 0;
-        } else if (f.utf16) {
-          cp = code;
-          put_text(code, &text);
-        }
-        const double w = f.width(code, cp) * f.scale;
-        const double tx = (w * st.size + st.tc + (len == 1 && code == 32 ? st.tw : 0)) * st.th;
-        st.tm.e += tx * tm_a;
-        st.tm.f += tx * tm_b;
+      int len = 1;
+      uint32_t code = uint8_t(bytes[i]);
+      if (composite) {
+        len = f.encoding          ? f.encoding->code_length(bytes, i, f.code_bytes)
+              : !f.identity && tu ? tu->code_length(bytes, i, f.code_bytes)
+                                  : std::min<int>(f.code_bytes, int(bytes.size() - i));
+        code = code_of(std::string_view(bytes).substr(i, size_t(len)));
       }
+      i += size_t(len);
+      uint32_t cp = 0;  // what the code is as text, its first byte where the font's map says so
+      const size_t before = text.size();
+      if (tu && tu->unicode(code, &text)) {
+        cp = before < text.size() ? uint8_t(text[before]) : 0;
+      } else {
+        if (composite) cp = f.utf16 ? code : 0;
+        else if ((cp = f.simple[code]) == 0 && !f.symbolic && code >= 0x20 && code < 0x7f) cp = code;
+        if (cp) put_text(cp, &text);
+      }
+      const double w = f.width(code, cp) * f.scale;
+      const double tx = (w * st.size + st.tc + (len == 1 && code == 32 ? st.tw : 0)) * st.th;
+      st.tm.e += tx * tm_a;
+      st.tm.f += tx * tm_b;
     }
     const double end_be = st.ts * st.tm.c + st.tm.e, end_bf = st.ts * st.tm.d + st.tm.f;
     last_x_ = end_be * st.ctm.a + end_bf * st.ctm.c + st.ctm.e;
