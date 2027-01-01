@@ -905,7 +905,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   const UnifiedPlan& decode_plan = home ? *home : solved_home;
   // The rest is made once a wide or hand-planned request, never on the steady decode path above.
   const MoveInSource moves(req.state);
-  const PrefillPricer pricer(req, rows, decode_plan, moves, budget_callback(req));
+  const PrefillPricer pricer(req, rows, decode_plan, moves, budget_callback(req), quote_workers_);
   const PrefillTask task{
       .req = req,
       .rows = rows,

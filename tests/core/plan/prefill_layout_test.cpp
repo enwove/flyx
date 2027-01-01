@@ -41,6 +41,7 @@ struct Prompt {
   plan::UnifiedPlanner planner;
   plan::UnifiedPlan home;
   std::optional<plan::MoveInSource> moves;
+  plan::QuoteWorkers workers;
   std::optional<plan::PrefillPricer> pricer;
   std::optional<plan::PrefillTask> task;
 
@@ -58,7 +59,7 @@ struct Prompt {
     home = planner.solve_decode_layout(req, req.work.post_ctx());
     check(home.ok, "the decode layout has a plan: " + home.error);
     moves.emplace(req.state);
-    pricer.emplace(req, rows, home, *moves, req.budget_for_shape);
+    pricer.emplace(req, rows, home, *moves, req.budget_for_shape, workers);
     const auto budgets = [this](const HandPlanShape& shape) {
       return req.budget_for_shape ? req.budget_for_shape(shape) : std::optional(req.state.budgets);
     };

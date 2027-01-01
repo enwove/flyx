@@ -280,9 +280,8 @@ class Generation {
     in_step_weight_ = others_weight;
   }
   double ms_weight() const { return objective_.ms_weight(shown()); }
-  // Whether this generation has the device to itself (the scheduler's only one running): only then does the clock
-  // between its reads tell what its rounds cost (Engine::round_costs).  A generation run alone is (generate()).  Either
-  // way past a change, the next round read is not timed: the other's work may still be on the device when it runs.
+  // Only a generation running alone can price its rounds (Engine::round_costs). Skip one read after a change:
+  // the other's work may still be on the device when the next round runs.
   void set_alone(bool on) {
     if (on != alone_) untime_round();
     alone_ = on;
@@ -290,7 +289,7 @@ class Generation {
   // The scheduler worked beside the rounds in flight (the next conversation's session made ahead), sharing the host and
   // the driver with them: the round read next tells no cost.
   void untime_round() {
-    read_ms_ = 0;
+    can_time_round_ = false;
     for (auto& pending : launched_) pending.began_ms = 0;
     decide_anew();
   }
@@ -374,7 +373,7 @@ class Generation {
   bool round(bool wait, bool* busy);
   // The round plan of drafter `drafter`'s chain of `drafts` drafts (-1: none).
   long chain_plan(int drafter, int drafts) const;
-  // A round in flight, as the device's clock knows it: the context at launch, whether none was in flight then,
+  // A round in flight, as the device's clock knows it: the context at launch, whether the device was idle then,
   // and Engine::generation_epoch() there.
   struct LaunchedRound {
     RoundChoice round;
@@ -383,8 +382,11 @@ class Generation {
     bool idle = false;
     uint64_t epoch = 0;
     // When it began on the device (0: unknown): at launch, or, launched behind another, as that one ended,
-    // by its price until read and then by the time between reads. A launch may have held back the read itself.
+    // by its price until read and then by the time between publications. A launch may have held back the read itself.
     double began_ms = 0;
+    bool held = false;  // a launch or host turn may have delayed the read
+    double done_ms = 0;  // already complete when first visible, before any intervening host work
+    uint64_t previous_ns = 0;  // publication of the round this one queued behind, on the backend clock
   };
   void record_launch(const LaunchedRound& went);
   // A round read, and what the clock says of it.
@@ -521,8 +523,7 @@ class Generation {
   bool batched_ = false;           // the scheduler launches its rounds (round_candidates, commit_round)
   int in_flight_ = 0;
   LaunchedRound launched_[FLYX_MAX_IN_FLIGHT];  // the rounds in flight, oldest first
-  // When the last round was read (0: none since the rounds began or the device was last shared); alone: set_alone().
-  double read_ms_ = 0;
+  bool can_time_round_ = false;  // one read since the rounds began or the device was last shared
   double trace_read_ms_ = 0;  // last read timestamp for on_round_detail interval_ms (not cleared when untiming)
   bool alone_ = true;
   // A round behind the one in flight (in_flight_limit).

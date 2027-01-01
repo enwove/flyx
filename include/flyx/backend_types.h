@@ -281,6 +281,9 @@ typedef struct {
    * candidates, the quantity the calibration maps; 0 for a duplicate) and no margin. */
   float draft_prob[FLYX_MAX_ROWS];
   float draft_margin[FLYX_MAX_ROWS];
+  /* Backend clock at publication, in ns. Only differences between consecutive entries
+   * of the same sequence are meaningful. The origin is unrelated to the host clock. */
+  uint64_t completed_ns;
 } flyx_round_result;
 
 /* ABI 118. Nanoseconds per distinct expert (memory) or per routed row (compute).

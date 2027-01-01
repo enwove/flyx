@@ -545,7 +545,9 @@ void test_copy_entry() {
   const std::vector<int> widths = {0, 3}, drafters = {-1, 0}, lookup = {3, 7, 15};
   const std::vector<double> costs = {8., 10.};
   const auto source = range(1000, 512);
-  for (const auto& [timed, cheap] : {std::pair{true, true}, std::pair{false, true}, std::pair{true, false}}) {
+  struct Case { bool timed, cheap, ends; };
+  for (const auto& [timed, cheap, ends] : {Case{true, true, false}, Case{false, true, false},
+                                         Case{true, false, false}, Case{true, true, true}, Case{true, false, true}}) {
     const std::vector<double> prices = {cheap ? 8. : 11., 12., 20.};
     RoundCosts clock;
     clock.reset(prices, 0);
@@ -553,7 +555,13 @@ void test_copy_entry() {
     seen.resize(widths.size());
     seen.lookup_add(512, 0, 1., 16, 16 * 0.4);
     RoundChooser c;
-    c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, &seen, nullptr, &clock);
+    // End on the last verifier token, or two tokens into the new match after two model rounds.
+    std::vector<int32_t> stops;
+    if (ends) {
+      stops.push_back(source[cheap ? 64 + 3 * 8 - 1 : 384 + 8 + 2]);
+      if (!cheap) seen.lookup_entry_add(false, 1., 1., 1., 1.);  // allow a new match on the next read
+    }
+    c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, &seen, nullptr, &clock, nullptr, stops);
     c.begin(true);
     auto seq = source;
     append(&seq, source, 0, 64);
@@ -573,6 +581,9 @@ void test_copy_entry() {
       check(seven != choices.end(), "copy: the scheduler can fit a seven-draft round");
       if (seven == choices.end()) return;
       c.commit(seven->choice, 0);
+      if (ends && cheap && i == 2)
+        check(near(behind(c, seven->choice).lookup.ms, prices.front()),
+              "a new match after the source ends cannot inherit a costly width");
       take(seven->choice, seq.size() - source.size(), i == 2);
     }
     const size_t restart = seq.size();
@@ -584,7 +595,10 @@ void test_copy_entry() {
         for (const auto& cand : choices)
           if (cand.choice.lookup) check(cheap && cand.choice.width <= 3, "copy: no costly scheduler alternative");
         if (!cheap) {
-          check(!c.next(seq, 0).lookup, "copy: no eligible width leaves the model round");
+          const RoundChoice model = c.next(seq, 0);
+          check(!model.lookup, "copy: no eligible width leaves the model round");
+          if (ends)
+            check(behind(c, model).lookup_chance == 0, "a short shadow cannot verify an expensive width");
           c.cut(source.size());
           c.begin(true);
           seq = source;
@@ -628,6 +642,128 @@ void test_copy_entry() {
       check(!r.lookup, "copy: a persistently expensive width gets no fresh probe on each reply");
       append(&seq, source, seq.size() - source.size(), size_t(r.width + 1));
       c.result(r, true, r.width, seq, 0, true);
+    }
+  }
+}
+
+// The same match can lead into a new turn or continue through a passage.
+void test_lookup_source_ends() {
+  const std::vector<int> widths = {0}, drafters = {-1}, lookup = {3, 7, 15};
+  const std::vector<double> costs = {10.}, prices = {2., 2., 2.};
+  const std::array<int32_t, 2> ends = {5000, 5001};
+  const auto match = range(100, 12);
+  SharedTokens seen;
+  seen.resize(widths.size());
+  seen.lookup_entry_add(true, 0, 1., 1., 0.);  // no unrelated match expected
+  for (const int left : {0, 1, 3, 6, 7, 8, 9, 14, 15, 16, 17, 20}) {
+    RoundChooser c;
+    c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, &seen, nullptr, nullptr, nullptr, ends);
+    auto text = match;
+    append(&text, range(200, left));
+    text.push_back(ends[size_t(left % 2)]);
+    append(&text, range(300, 20));
+    append(&text, match);
+    c.begin(true);
+    std::vector<RoundCandidate> candidates;
+    c.candidates(text, 0, &candidates);
+    const int expected = left > 7 ? 15 : left > 3 ? 7 : left > 0 ? 3 : 0;
+    const auto preferred =
+        std::find_if(candidates.begin(), candidates.end(), [](const auto& r) { return r.preferred; });
+    check(preferred != candidates.end() && preferred->choice.width == expected,
+          "at equal cost use the narrowest width covering the source prefix");
+    for (const auto& r : candidates) {
+      if (r.choice.lookup)
+        check(r.expected_tokens <= left + 1, "the next turn adds no tokens to a lookup quote");
+    }
+    if (left >= 15 && preferred != candidates.end()) {
+      c.commit(preferred->choice, 0);
+      const auto next = behind(c, preferred->choice);
+      check(left <= 16 ? next.lookup_chance == 0.0 : next.lookup_chance > 0 && next.lookup.tokens <= left - 15,
+            "the forecast sees a source end past the widest draft, including the verifier's token");
+    }
+    if (left == 8 || left == 9) {
+      const auto seven = std::find_if(candidates.begin(), candidates.end(),
+                                      [](const auto& r) { return r.choice.width == 7; });
+      check(seven != candidates.end(), "the narrower plan is available for batching");
+      if (seven == candidates.end()) continue;
+      c.commit(seven->choice, 0);
+      const auto next = behind(c, seven->choice);
+      check((next.lookup_chance > 0) == (left == 9),
+            "the bonus token can exhaust the source before another lookup");
+      if (left == 9) {
+        check(next.lookup.tokens <= 2, "one remaining source draft can buy at most two tokens on the next read");
+        const std::vector<double> plain = {1.}, by_width = {3.5, 3.5, 8.};
+        RoundChooser tail;
+        tail.configure(&widths, &drafters, &plain, &lookup, nullptr, &by_width, nullptr, &seen, nullptr, nullptr,
+                       nullptr, ends);
+        tail.begin(true);
+        const RoundChoice first = tail.next(text, 0);
+        const auto state = behind(tail, first);
+        check(first.lookup && first.width == 7 && !lookup_faster(state) &&
+                  plan::in_flight_choice(state, {.turn_ms = 0.05}).limit == 2,
+              "launch behind a profitable copy when the remaining source cannot pay for another");
+      }
+    }
+  }
+  // The first read finds a copy while a second model round is already in flight.
+  for (int left : {1, 2}) {
+    RoundChooser c;
+    c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, &seen, nullptr, nullptr, nullptr, ends);
+    auto text = range(100, 6);
+    append(&text, range(200, left));
+    text.push_back(ends[0]);
+    append(&text, range(300, 20));
+    append(&text, range(100, 5));
+    c.begin(true);
+    const auto first = c.next(text, 0);
+    const auto queued = c.next(text, 1);
+    text.push_back(105);
+    c.result(first, true, 0, text, 1, true);
+    const auto next = behind(c, queued);
+    check(!first.lookup && !queued.lookup && (left == 1 ? next.lookup_chance == 0.0
+                                                        : next.lookup_chance > 0 && next.lookup.tokens <= 2),
+          "the queued model round consumes at least one token of the newly found copy");
+  }
+  // The shortest plan cannot pay for a single remaining draft. The next
+  // turn would make the same plan look profitable.
+  const std::vector<double> dear = {21., 22., 23.};
+  RoundChooser c;
+  c.configure(&widths, &drafters, &costs, &lookup, nullptr, &dear, nullptr, nullptr, nullptr, nullptr, nullptr, ends);
+  auto text = match;
+  text.push_back(200);
+  text.push_back(ends[0]);
+  append(&text, range(300, 20));
+  append(&text, match);
+  c.begin(true);
+  check(!c.next(text, 0).lookup, "do not spend a lookup round on the following turn");
+
+  // A model round tests the same proposal by its shadow. Neither it nor lookup should learn a miss
+  // from the source ending, but a mismatch inside the source still counts.
+  const std::vector<int> plans = {0, 3}, ds = {-1, 0};
+  const std::vector<double> ms = {10., 11.};
+  for (bool shadow : {false, true}) {
+    for (bool hit : {false, true}) {
+      SharedTokens history;
+      history.resize(plans.size());
+      history.lookup_add(0, 0, 1, 1, 0);
+      RoundChooser learner;
+      learner.configure(&plans, &ds, &ms, &lookup, nullptr, &prices, nullptr, &history, nullptr, nullptr, nullptr, ends);
+      learner.begin(true);
+      std::vector<RoundCandidate> choices;
+      learner.candidates(text, 0, &choices);
+      const auto take = std::find_if(choices.begin(), choices.end(), [shadow](const auto& r) {
+        return r.choice.lookup != shadow && r.choice.width == 3;
+      });
+      check(take != choices.end(), "one source draft can be tested by lookup or the model");
+      if (take == choices.end()) continue;
+      learner.commit(take->choice, 0);
+      auto reply = text;
+      if (hit) reply.push_back(200);
+      reply.push_back(999);
+      learner.result(take->choice, true, hit ? 1 : 0, reply, 0, true);
+      double tested = 0, missed = 0;
+      check(history.lookup_seen(&tested, &missed) && near(missed, hit ? 0.0 : 1.0),
+            "only a miss before the source ends changes the shared failure count");
     }
   }
 }
@@ -810,6 +946,7 @@ void test_shadow_copy() {
 int main() {
   test_step_prices();
   test_lookup_prices();
+  test_lookup_source_ends();
   test_shadow_copy();
   test_model_on_match();
   test_copy_entry();

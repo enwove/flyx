@@ -1,7 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Prefill candidate pricing over a work's passes: definitions. See prefill_pricing.h.
 #include "core/plan/prefill_pricing.h"
-#include "core/plan/run_tasks.h"
 #include "core/plan/walk_index.h"
 
 #include <algorithm>
@@ -218,7 +217,7 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
   wopt_ = in.walk;
   facts_ = in.facts;
   decode_held_peak_bytes_ = in.decode_held_peak_bytes;
-  threads_ = std::max(in.threads, 1);
+  tasks_ = in.tasks;
 
   // Budgets once a distinct pass shape: a long prompt's passes come in a few widths.
   std::vector<std::pair<HandPlanShape, PrefillBudgets>> shape_budgets;
@@ -290,7 +289,7 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
   if (in.source_manifest) {
     source_manifest_ = in.source_manifest;
     std::vector<std::exception_ptr> thrown(passes_.size());
-    run_tasks(passes_.size(), threads_, [&](size_t k) {
+    tasks_.run(passes_.size(), [&](size_t k) {
       try {
         passes_[k].from_source = build_projection_index_map(source_manifest_.get(), *passes_[k].manifest);
       } catch (...) {
@@ -471,16 +470,16 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
                                ? (budget->walks_used < budget->max_walks ? budget->max_walks - budget->walks_used : 0)
                                : passes_.size();
 
-  // The passes are computed apart, threads_ at a time, then read in pass order as one thread would read them: a pass
+  // The passes are computed apart, one batch at a time, then read in pass order as one thread would read them: a pass
   // is charged to the budget, stops the quote, adds its peaks or its price exactly where it would.  What a pass threw
   // is thrown where computing it in that order would have thrown.
-  const size_t batch = size_t(threads_);
+  const size_t batch = size_t(tasks_.threads());
   std::vector<PassQuote> computed;
   for (size_t begin = 0; begin < passes_.size(); begin += batch) {
     const size_t end = std::min(passes_.size(), begin + batch);
     computed.clear();
     computed.resize(end - begin);
-    run_tasks(end - begin, threads_, [&](size_t i) {
+    tasks_.run(end - begin, [&](size_t i) {
       computed[i] = quote_pass(begin + i, src, walked, walked_with, begin + i < walk_room);
     });
     for (size_t k = begin; k < end; ++k) {

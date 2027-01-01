@@ -199,6 +199,10 @@ struct RefSeq {
   Vec head_logits;  // the head's rows of the last pass, vocab each (logits())
   bool stopped = false;
   std::deque<flyx_round_result> ring;
+  void published() {
+    using namespace std::chrono;
+    ring.back().completed_ns = uint64_t(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+  }
   // A launch_batch member's failure after a member before it ran: read from it where its round's result would be,
   // after the results queued when it failed (failed_launch_after: the last one's seq_no) and before any queued since.
   std::string failed_launch;
@@ -2605,6 +2609,7 @@ int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
     return 0;
   }
   bool given_tree = false;
+  int accepts = 0;
   int most = 0;  // drafts the round may verify: up to a full round of given ones, else what its drafter proposes
   for (int i = 0; i < prog->n_nodes; ++i) {
     const flyx_node& n = prog->nodes[i];
@@ -2612,6 +2617,7 @@ int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
                       n.kind == FLYX_NODE_RES_RESET || n.kind == FLYX_NODE_LOOP_PRELUDE ||
                       n.kind == FLYX_NODE_LOOP_NEXT || n.kind == FLYX_NODE_RES_MIX;
     if (!none && (n.block < 0 || n.block >= int(m->blocks.size()))) return fail("node names block " + std::to_string(n.block));
+    if (n.kind == FLYX_NODE_ACCEPT) ++accepts;
     if (n.kind == FLYX_NODE_GIVEN) most = FLYX_MAX_ROWS - 1;
     if (n.kind == FLYX_NODE_GIVEN && n.arg1 == FLYX_GIVEN_TREE) given_tree = true;
     if (n.kind == FLYX_NODE_DRAFT && n.arg1 != 0)
@@ -2626,6 +2632,7 @@ int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
                                            : 0;
     }
   }
+  if (prog->phase == FLYX_PHASE_ROUND && accepts != 1) return fail("a round needs exactly one accept node");
   if (prog->width > most) return fail("round width exceeds what the drafter can propose");
   auto p = std::make_unique<RefPlan>();
   if (given_tree) {
@@ -2753,6 +2760,7 @@ int prefill_ex(flyx_plan* bp, flyx_seq* bs, const flyx_prefill_input* in, const 
       s->ring.push_back(r);
       if (sample->want_logprobs && int(s->row_logprobs.size()) >= n)
         record_ring_logprobs(s, r.seq_no, {s->row_logprobs[size_t(n - 1)]});
+      s->published();
     }
   } catch (const std::exception& e) {
     s->head_pos = -1;
@@ -3179,11 +3187,12 @@ int launch(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* g) {
   try {
     if (s->stopped) {
       accept(s, p->width);
-      return 0;
+    } else {
+      s->drafts.assign(p->width, 0);
+      if (p->given_tree) verify_given_tree(p, s);
+      else run_nodes(p, s);
     }
-    s->drafts.assign(p->width, 0);
-    if (p->given_tree) verify_given_tree(p, s);
-    else run_nodes(p, s);
+    s->published();
   } catch (const std::exception& e) {
     return fail(e.what());
   }
@@ -3599,6 +3608,7 @@ int replay_head(flyx_plan* bp, flyx_seq* bs, const flyx_gen_params* sample) {
     s->ring.push_back(r);
     if (sample->want_logprobs && !s->row_logprobs.empty())
       record_ring_logprobs(s, r.seq_no, {s->row_logprobs[0]});
+    s->published();
   } catch (const std::exception& e) {
     return fail(e.what());
   }

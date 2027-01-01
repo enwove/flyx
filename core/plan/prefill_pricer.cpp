@@ -4,7 +4,6 @@
 #include <algorithm>
 
 #include "core/plan/request_walk.h"
-#include "core/plan/run_tasks.h"
 
 namespace flyx::plan {
 
@@ -13,8 +12,10 @@ using interfaces::ManifestRequest;
 using interfaces::ResourceManifest;
 
 PrefillPricer::PrefillPricer(const PlanRequest& req, int rows, const UnifiedPlan& decode_plan,
-                             const MoveInSource& move_src, BudgetForShapeQueryFn budget_for_shape)
-    : req_(req), decode_plan_(decode_plan), move_src_(move_src), budget_for_shape_(std::move(budget_for_shape)) {
+                             const MoveInSource& move_src, BudgetForShapeQueryFn budget_for_shape,
+                             QuoteWorkers& workers)
+    : tasks_(workers, req.quote_threads), req_(req), decode_plan_(decode_plan), move_src_(move_src),
+      budget_for_shape_(std::move(budget_for_shape)) {
   begin_ = std::max<int64_t>(req.work.pos_begin, 0);
   end_ = begin_ + rows;
   walk_ = state_walk_options(req.state, 0);
@@ -73,7 +74,7 @@ std::shared_ptr<const PrefillPricing> PrefillPricer::make(const HandPlanShape& s
   in.kv_geometry = request_kv_geometry(req_);
   in.source_manifest = own;  // the candidates of this shape are planned on it (the solver's, the stay-home walk's)
   in.pass_memo = &pass_memo_;
-  in.threads = req_.quote_threads;
+  in.tasks = tasks_;
   return std::make_shared<const PrefillPricing>(in);
 }
 
@@ -112,7 +113,7 @@ ManifestRequest PrefillPricer::pass_request(const PrefillPass& p, const HandPlan
 
 void PrefillPricer::build_pass_manifests(const PrefillPassSplit& split, const HandPlanShape& shape,
                           const ManifestRequest* own_req) const {
-  if (req_.quote_threads <= 1) return;
+  if (tasks_.threads() == 1) return;
   std::vector<ManifestRequest> missing;
   PrefillPassCursor at = split.start();
   PrefillPass p;
@@ -122,7 +123,7 @@ void PrefillPricer::build_pass_manifests(const PrefillPassSplit& split, const Ha
   }
   if (missing.size() <= 1) return;
   std::vector<std::shared_ptr<const ResourceManifest>> built(missing.size());
-  run_tasks(missing.size(), req_.quote_threads, [&](size_t i) {
+  tasks_.run(missing.size(), [&](size_t i) {
     try {
       built[i] = std::make_shared<const ResourceManifest>(req_.build_manifest(missing[i]));
     } catch (...) {

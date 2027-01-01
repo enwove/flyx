@@ -31,7 +31,7 @@ class PrefillPricer {
   // `budget_for_shape`: the request's budget callback as this plan() reads it (UnifiedPlanner::budget_callback), empty
   // when the request has none.
   PrefillPricer(const PlanRequest& req, int rows, const UnifiedPlan& decode_plan, const MoveInSource& move_src,
-                BudgetForShapeQueryFn budget_for_shape);
+                BudgetForShapeQueryFn budget_for_shape, QuoteWorkers& workers);
 
   // The work's passes under `shape` (its rows are not read: the work's own are split): the work's split inputs when it
   // carries them (UnifiedExecutionLoop::prepare_step splits by the same), else its rows from pos_begin with no cut,
@@ -105,6 +105,7 @@ class PrefillPricer {
   mutable std::map<PassKey, std::vector<PassEntry>> pass_cache_;
   mutable PrefillPassMemo pass_memo_;
 
+  const QuoteTasks tasks_;
   const PlanRequest& req_;
   const UnifiedPlan& decode_plan_;
   const MoveInSource& move_src_;

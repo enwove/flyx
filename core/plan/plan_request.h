@@ -398,8 +398,7 @@ struct PlanRequest {
   std::string model_name;
   DecodeLayoutAmortization amortization;  // decode layout's payback horizons (decode rounds)
   PrefillSearchPolicy prefill_policy;  // automatic wide solver search budgets
-  // Threads a prefill quote computes its passes on, the caller's own among them (PrefillPricingInputs::threads; 1:
-  // the caller's alone).  Every count gives the same plan to the bit.
+  // Maximum threads for a prefill quote, including the caller. Every count gives the same plan to the bit.
   int quote_threads = 1;
   // Optional diagnostics for this call only. Never part of a cached plan.
   std::vector<ShapeCandidateSummary>* evaluated_shapes = nullptr;
