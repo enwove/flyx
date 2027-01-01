@@ -1164,11 +1164,10 @@ static void expect_bits(const std::string& what, const float* got, const float* 
   if (bad) ++g_fail;
 }
 
-// Focused seeded bitwise verification of k_qsa_attend_prefill_tc_cols (direct FP8 ldmatrix register unpack, 4-slot
-// cell/scale ring, and early probs.rescale/pack): bit-identical to the untouched 1-part single-split decode TC
-// reference (k_qsa_attend_decode_tc_cols<1>) across irregular key boundaries (1..67 and 2048..2051 keys), zero-scale
-// FP8 value tiles followed by partial tails, HD 128/256, G in {1, 3, 4, 6, 8}, gated/ungated and padded gate stride,
-// Contract K slices/splits, QSA cache cells (slots, spill, ring), and float64 reference (3e-3).
+// A prompt pass's column-split attention (k_qsa_attend_prefill_tc_cols) against a round's in one part and one split
+// (k_qsa_attend_decode_tc_cols<1>), bit for bit, and against float64 (3e-3), across irregular key boundaries (1..67 and
+// 2048..2051 keys), zero-scale FP8 value tiles followed by partial tails, HD 128/256, G in {1, 3, 4, 6, 8},
+// gated/ungated and padded gate stride, Contract K slices/splits and QSA cache cells (slots, spill, ring).
 static void test_qsa_prefill_tc_cols_bits() {
   std::printf("QSA prefill TC cols direct FP8 & scale-ring bitwise checks\n");
   const Launch per_row = per_row_launch();
@@ -1237,7 +1236,7 @@ static void test_qsa_prefill_tc_cols_bits() {
       CK(cudaMemset(out_ref, 0xff, n * sizeof(float)));
       qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_tc, 0, c.R, p, nullptr, 0, nullptr, 1,
                              true, nullptr, {}, {}, 0, &per_row);
-      // Untouched 1-part single-split decode TC kernel shares the exact 16-key tile arithmetic.
+      // A round's rows in one part and one split: the same tiles, in the same order.
       qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_ref, 0, c.R, p, nullptr, 0, nullptr, 1,
                              false, nullptr, {}, {}, 1);
       const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + "x" + std::to_string(hd) + " " +

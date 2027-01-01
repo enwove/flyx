@@ -1946,51 +1946,6 @@ __global__ void __launch_bounds__(kLongThreads, 1)
 
 // ---- Stage 3: selected_attention (Decode/Narrow GQA Split-K + Prefill/Wide GQA Tensor Core) ----------
 
-// The cell of key k of a row's `count` (its selected groups' positions in order, then the trailing partial group's):
-// a cell of kv (>= 0), or of far as -1 - its cell.
-// Fast path (ROUND_FB = false): uses hoisted [store_lo, store_lo + store_len) computed once per query:
-//   - ew.host_store == 0: [0, base)  (identical to pos < base, zero extra branches or live registers).
-//   - ew.host_store != 0: [sink, q - W) (all-exact groups skip group_to_slot; all-store groups read cache/spill;
-//     boundary groups split per position at sink / q - W).
-// Fallback path (ROUND_FB = true, ew.host_store != 0): also sets *need_round = true when a position in [sink, q - W)
-// is not cached in group_to_slot (e.g., wide draft round / deep tree with depth > W, or direct calls without a map).
-template <bool ROUND_FB = false>
-__device__ __forceinline__ int resolve_qsa_cell(const SparseIndex& ix, const int* selected, const int* group_to_slot,
-                                                const KvRef& kv, int local_r, int r, int base, int store_lo,
-                                                uint32_t store_len, int groups, int complete, int k,
-                                                const TreeRows* tree, bool* need_round = nullptr) {
-  if constexpr (ROUND_FB) {
-    if (need_round) *need_round = false;
-  }
-  int pos = k;
-  if (groups > ix.keep) {
-    if (k < complete) {
-      const int off = k % ix.group, g = selected[size_t(local_r) * ix.keep + k / ix.group];
-      pos = g * ix.group + off;
-      if (uint32_t(pos - store_lo) < store_len) {
-        if constexpr (!ROUND_FB) {
-          const int at = group_to_slot[g];
-          if (at >= 0) return at + off;
-          if (at <= -2) return -1 - (-2 - at + off);
-        } else {
-          const int at = group_to_slot && (!tree || pos < base) ? group_to_slot[g] : -1;
-          if (at >= 0) return at + off;
-          if (at <= -2) return -1 - (-2 - at + off);
-          if (need_round) *need_round = true;
-        }
-      }
-      return kv.slot_of(tree_slot(tree, r, base, pos));
-    } else {
-      pos = groups * ix.group + k - complete;
-    }
-  }
-  if constexpr (ROUND_FB) {
-    if (uint32_t(pos - store_lo) < store_len && need_round) *need_round = true;
-  }
-  return kv.slot_of(tree_slot(tree, r, base, pos));
-}
-
-// Two finite E4M3 bytes -> packed binary16x2 (exact for all 254 finite codes).
 __device__ __forceinline__ __half2 e4m3x2_to_f16x2(uint8_t c0, uint8_t c1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   const uint16_t packed = uint16_t(c0) | (uint16_t(c1) << 8);
@@ -2006,6 +1961,162 @@ __device__ __forceinline__ __half2 e4m3x2_to_f16x2(uint8_t c0, uint8_t c1) {
 __device__ __forceinline__ uint32_t hmul2_bits(uint32_t a, __half2 b) {
   const __half2 p = __hmul2(*reinterpret_cast<const __half2*>(&a), b);
   return *reinterpret_cast<const uint32_t*>(&p);
+}
+
+// A row's keys: its selected groups' positions in order, then its trailing partial group's.
+struct QsaRow {
+  int r, local_r, base, groups, complete, count;
+  // The positions [store_lo, store_lo + store_len) are behind group_to_slot: those before `base`, or with a host store
+  // (QsaExactWindow) those between the sink and the exact window.
+  int store_lo;
+  uint32_t store_len;
+
+  // Row `local` of a launch whose first row is `first` (stored: whether a position can be in the store).
+  __device__ __forceinline__ QsaRow(const SparseIndex& ix, const QsaExactWindow& ew, int position, const TreeRows* tree,
+                                    int first, int local, bool stored)
+      : r(first + local), local_r(local), base(position) {
+    const int q_pos = base + tree_depth(tree, r), visible = q_pos + 1;
+    groups = visible / ix.group;
+    complete = min(groups, ix.keep) * ix.group;
+    count = complete + visible % ix.group;
+    store_lo = ew.host_store ? ew.sink : 0;
+    const int store_hi = ew.host_store ? (q_pos - ew.window) : base;
+    store_len = stored && store_hi > store_lo ? uint32_t(store_hi - store_lo) : 0u;
+  }
+
+  // The cell of key k < count: a cell of kv (>= 0), or of far as -1 - its cell.  ROUND_FB (a host store without every
+  // group cached: a wide draft round, a tree deeper than the window, a call without a map): *need_round, whether the
+  // position's store value is to be rounded from its exact cell.
+  template <bool ROUND_FB = false>
+  __device__ __forceinline__ int cell(const SparseIndex& ix, const int* selected, const int* group_to_slot,
+                                      const KvRef& kv, int k, const TreeRows* tree, bool* need_round = nullptr) const {
+    if constexpr (ROUND_FB) *need_round = false;
+    int pos = k;
+    if (groups > ix.keep) {
+      if (k < complete) {
+        const int off = k % ix.group, g = selected[size_t(local_r) * ix.keep + k / ix.group];
+        pos = g * ix.group + off;
+        if (uint32_t(pos - store_lo) < store_len) {
+          const int at = !ROUND_FB || (group_to_slot && (!tree || pos < base)) ? group_to_slot[g] : -1;
+          if (at >= 0) return at + off;
+          if (at <= -2) return -1 - (-2 - at + off);
+          if constexpr (ROUND_FB) *need_round = true;
+        }
+        return kv.slot_of(tree_slot(tree, r, base, pos));
+      }
+      pos = groups * ix.group + k - complete;
+    }
+    if constexpr (ROUND_FB) {
+      if (uint32_t(pos - store_lo) < store_len) *need_round = true;
+    }
+    return kv.slot_of(tree_slot(tree, r, base, pos));
+  }
+};
+
+// Where a KV head's keys and values lie in the cells QsaRow::cell names, from column `col` of the head on.
+struct QsaCells {
+  const KvRef &kv, &far;
+  int nkv, kvh;
+
+  __device__ __forceinline__ static size_t row(int cell) { return size_t(cell >= 0 ? cell : -1 - cell); }
+  __device__ __forceinline__ const uint8_t* bytes(int cell, bool v) const {
+    return static_cast<const uint8_t*>(v ? (cell >= 0 ? kv.v : far.v) : (cell >= 0 ? kv.k : far.k));
+  }
+  template <int HD, kv_storage::KvFormat F>
+  __device__ __forceinline__ const uint8_t* values(int cell, bool v, int col) const {
+    if constexpr (F == kv_storage::KvFormat::nvfp4) {
+      return bytes(cell, v) + row(cell) * size_t(KvRef::nvfp4_row(nkv, HD)) + size_t(kvh) * (HD / 2) + size_t(col / 2);
+    } else {
+      const size_t at = (row(cell) * nkv + kvh) * HD + col;
+      return bytes(cell, v) + (F == kv_storage::KvFormat::fp8 ? at : at * sizeof(kv16));
+    }
+  }
+  // An NVFP4 cell's block scales (e4m3, one a 16 columns).
+  template <int HD>
+  __device__ __forceinline__ const uint8_t* blocks(int cell, bool v, int col) const {
+    return bytes(cell, v) + row(cell) * size_t(KvRef::nvfp4_row(nkv, HD)) + size_t(nkv) * size_t(HD / 2) +
+           size_t(kvh) * (HD / 16) + size_t(col / 16);
+  }
+  __device__ __forceinline__ const float* scale(int cell, bool v) const {
+    const float* scales = cell >= 0 ? (v ? kv.vs : kv.ks) : (v ? far.vs : far.ks);
+    return scales + row(cell) * nkv + kvh;
+  }
+};
+
+// ---- The tensor-core kernels' shared steps.  Lane (g, t) of a warp holds heads 2 t and 2 t + 1 of 8, keys g and g + 8
+// of 16 (a score fragment), columns g and g + 8 of 16 (an output one) or 2 t, 2 t + 1, 2 t + 8 and 2 t + 9 (a query's).
+
+// STEPS * 16 columns of the lane's query head g, from `query` (ok: there is such a head), and their largest magnitude.
+template <int STEPS>
+__device__ __forceinline__ float qsa_query(const float* query, bool ok, int t_lane, float (&x)[STEPS][4]) {
+  float top = 0.f;
+#pragma unroll
+  for (int s = 0; s < STEPS; ++s) {
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      x[s][e] = ok ? query[16 * s + 2 * t_lane + (e & 1) + 8 * (e >> 1)] : 0.f;
+      top = fmaxf(top, fabsf(x[s][e]));
+    }
+  }
+  top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 1));
+  return fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 2));
+}
+// The power of two that takes a largest magnitude below 2^kQsaQueryTop.
+__device__ __forceinline__ int qsa_query_shift(float top) {
+  int ex = 0;
+  frexpf(top, &ex);
+  return kQsaQueryTop - ex;
+}
+// Four values as a B fragment's two words, in NP binary16 parts (split_parts'), two values to a conversion.
+template <int NP>
+__device__ __forceinline__ void qsa_fragment(const float (&x)[4], uint32_t (&b)[NP][2]) {
+#pragma unroll
+  for (int word = 0; word < 2; ++word) {
+    float lo = x[2 * word], hi = x[2 * word + 1];
+#pragma unroll
+    for (int i = 0; i < NP; ++i) {
+      const __half2 h = __floats2half2_rn(lo, hi);
+      b[i][word] = pack_halves(__low2half(h), __high2half(h));
+      lo = __fsub_rn(lo, __low2float(h)), hi = __fsub_rn(hi, __high2float(h));
+    }
+  }
+}
+template <int STEPS, int NP>
+__device__ __forceinline__ void qsa_query_fragments(const float (&x)[STEPS][4], int shift,
+                                                    uint32_t (&b)[STEPS][NP][2]) {
+#pragma unroll
+  for (int s = 0; s < STEPS; ++s) {
+    float y[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) y[e] = ldexpf(x[s][e], shift);
+    qsa_fragment<NP>(y, b[s]);
+  }
+}
+// The lane's two heads (the warp's first is head h0 of G): whether they are there, and what scales their scores.
+__device__ __forceinline__ void qsa_head_scales(int h0, int G, int t_lane, int shift, float scale, bool (&ok)[2],
+                                                float (&by)[2]) {
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    ok[j] = h0 + 2 * t_lane + j < G;
+    by[j] = ldexpf(scale, -__shfl_sync(0xffffffffu, shift, 4 * (2 * t_lane + j)));
+  }
+}
+// The lane's two heads' sums of probabilities over the warp's keys.
+__device__ __forceinline__ void qsa_sum_keys(float (&l)[2]) {
+#pragma unroll
+  for (int j = 0; j < 2; ++j)
+#pragma unroll
+    for (int x = 4; x < 32; x <<= 1) l[j] = __fadd_rn(l[j], __shfl_xor_sync(0xffffffffu, l[j], x));
+}
+// What undoes the scale of the outputs' sums (exact): p's 2^14, or 2^(14 - E) of a scaled cache (QsaProbabilities).
+template <bool SCALED>
+__device__ __forceinline__ float qsa_unscale(int ve) {
+  return SCALED ? (ve != INT_MIN ? ldexpf(1.f, ve - kQsaQueryTop) : 0.f) : 1.f / kQsaPScale;
+}
+// Column d of the rows' output, times its gate.
+__device__ __forceinline__ void qsa_put(float* out, const float* gate, int ld, int r, size_t d, int row, float v) {
+  if (gate) v *= 1.f / (1.f + expf(-gate[size_t(r) * ld + d]));
+  out[size_t(r) * row + d] = v;
 }
 
 // A cell's K and V of KV head kvh, lane's DPL adjacent values (FP8/NVFP4: their row scales, ks / vs at the cell's).
@@ -2091,7 +2202,6 @@ __global__ void __launch_bounds__(kQsaDecWarps * 32)
   constexpr int DPL = HD / 32;
   const int G = nh / nkv;
   const int head_groups = (G + GH - 1) / GH;
-  const int local_r = blockIdx.x, r = first + local_r;
   const int kvh = blockIdx.y / head_groups;
   const int hg = blockIdx.y % head_groups;
   const int h_start = hg * GH;
@@ -2100,16 +2210,8 @@ __global__ void __launch_bounds__(kQsaDecWarps * 32)
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   pdl_wait();
 
-  const int base = p->position;
-  const int q_pos = base + tree_depth(tree, r);
-  const int visible = q_pos + 1;
-  const int groups = visible / ix.group;
-  const int complete = min(groups, ix.keep) * ix.group;
-  const int count = complete + visible % ix.group;
-  const int store_lo = ew.host_store ? ew.sink : 0;
-  const int store_hi = ew.host_store ? (q_pos - ew.window) : base;
-  const uint32_t store_len = (ROUND_FB || group_to_slot) && store_hi > store_lo ? uint32_t(store_hi - store_lo) : 0u;
-
+  const QsaRow row(ix, ew, p->position, tree, first, blockIdx.x, ROUND_FB || group_to_slot);
+  const int r = row.r, local_r = row.local_r, count = row.count;
   const int chunk = (count + splits - 1) / splits;
   const int k_lo = min(count, split * chunk);
   const int k_hi = min(count, k_lo + chunk);
@@ -2150,19 +2252,16 @@ __global__ void __launch_bounds__(kQsaDecWarps * 32)
 
   for (int k = k_lo + warp; k < k_hi; k += kQsaDecWarps) {
     bool need_round = false;
-    const int cell = resolve_qsa_cell<ROUND_FB>(ix, selected, group_to_slot, kv, local_r, r, base, store_lo,
-                                                store_len, groups, complete, k, tree,
-                                                ROUND_FB ? &need_round : nullptr);
+    const int cell = row.cell<ROUND_FB>(ix, selected, group_to_slot, kv, k, tree, &need_round);
     float kf[DPL], vf[DPL];
-    if constexpr (ROUND_FB) {
-      if (need_round)
+    if (need_round) {
+      if constexpr (ROUND_FB)
         load_kv_vec_rounded<HD, F == kv_storage::KvFormat::fp8>(kv, cell, nkv, kvh, lane, ew.host_store, s_acc[warp],
                                                                 kf, vf);
-      else if (cell >= 0) load_kv_vec<HD, F>(kv, cell, nkv, kvh, lane, kf, vf);
-      else load_kv_vec<HD, F>(far, -1 - cell, nkv, kvh, lane, kf, vf);
+    } else if (cell >= 0) {
+      load_kv_vec<HD, F>(kv, cell, nkv, kvh, lane, kf, vf);
     } else {
-      if (cell >= 0) load_kv_vec<HD, F>(kv, cell, nkv, kvh, lane, kf, vf);
-      else load_kv_vec<HD, F>(far, -1 - cell, nkv, kvh, lane, kf, vf);
+      load_kv_vec<HD, F>(far, -1 - cell, nkv, kvh, lane, kf, vf);
     }
 #pragma unroll
     for (int hi = 0; hi < GH; ++hi) {
@@ -2360,9 +2459,12 @@ struct QsaProbabilities {
     }
   }
 
-  __device__ __forceinline__ void pack(uint32_t (&bp)[2]) const {
-    bp[0] = movmatrix_trans(pack_f16(pv[0], pv[1]));
-    bp[1] = movmatrix_trans(pack_f16(pv[2], pv[3]));
+  // P^T as B fragments, in NP binary16 parts.
+  template <int NP>
+  __device__ __forceinline__ void pack(uint32_t (&bp)[NP][2]) const {
+    qsa_fragment<NP>(pv, bp);
+#pragma unroll
+    for (int i = 0; i < NP; ++i) bp[i][0] = movmatrix_trans(bp[i][0]), bp[i][1] = movmatrix_trans(bp[i][1]);
   }
 };
 
@@ -2385,7 +2487,7 @@ __host__ __device__ constexpr size_t qsa_prefill_tc_unit_bytes() {
 }
 
 // Prefill / wide GQA Tensor Core selected attention (mma.m16n8k16 with cp.async ping-pong K/V prefetch).
-// Supports HD in {32, 64, 128, 256}, FP16, FP8, and NVFP4 KV, cells found as resolve_qsa_cell says (kv, or far).
+// Supports HD in {32, 64, 128, 256}, FP16, FP8, and NVFP4 KV, cells found as QsaRow::cell says (kv, or far).
 // Grid (n, nkv * blocks a KV head): a launch's blocks run one KV head's rows after another's, so the KV head's
 // cells stay in L2 while its rows read them.
 // When G <= 8 and HD <= 64 (SPLIT_WARPS == 2; HD 128 and 256 take k_qsa_attend_prefill_tc_cols): 2 warps split
@@ -2408,59 +2510,27 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
 
   const int G = nh / nkv;
   const int HT = (G + 7) / 8;
-  const int local_r = blockIdx.x, r = first + local_r;
   const int kvh = (SPLIT_WARPS == 2 || HT <= 4) ? int(blockIdx.y) : int(blockIdx.y) / HT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int g_lane = lane >> 2, t_lane = lane & 3;
   const int head_tile = (SPLIT_WARPS == 2) ? 0 : (HT <= 4 ? warp : int(blockIdx.y) % HT);
   const int h_base = head_tile * 8;
 
-  const int base = p->position;
-  const int q_pos = base + r;
-  const int visible = q_pos + 1;
-  const int groups = visible / ix.group;
-  const int complete = min(groups, ix.keep) * ix.group;
-  const int count = complete + visible % ix.group;
+  const QsaRow row(ix, ew, p->position, nullptr, first, blockIdx.x, group_to_slot != nullptr);
+  const int r = row.r, count = row.count;
   const int n_tiles = (count + KT - 1) / KT;
-  const int store_lo = ew.host_store ? ew.sink : 0;
-  const int store_hi = ew.host_store ? (q_pos - ew.window) : base;
-  const uint32_t store_len = group_to_slot && store_hi > store_lo ? uint32_t(store_hi - store_lo) : 0u;
 
-  // Load this warp's <= 8 query heads into MMA B fragments (scaled by 2^sh so max|q| < 2^14).
-  uint32_t bq[KS][2];
-  int sh = 0;
-  {
-    const bool qok = h_base + g_lane < G;
-    float qx[KS][4];
-    float mx = 0.f;
-    const float* qp = q + (size_t(r) * nh + kvh * G + (qok ? h_base + g_lane : 0)) * HD;
-#pragma unroll
-    for (int ks = 0; ks < KS; ++ks) {
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const int d = 16 * ks + 2 * t_lane + (e & 1) + 8 * (e >> 1);
-        qx[ks][e] = qok ? qp[d] : 0.f;
-        mx = fmaxf(mx, fabsf(qx[ks][e]));
-      }
-    }
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-    int ex = 0;
-    frexpf(mx, &ex);
-    sh = kQsaQueryTop - ex;
-#pragma unroll
-    for (int ks = 0; ks < KS; ++ks) {
-      bq[ks][0] = pack_f16(ldexpf(qx[ks][0], sh), ldexpf(qx[ks][1], sh));
-      bq[ks][1] = pack_f16(ldexpf(qx[ks][2], sh), ldexpf(qx[ks][3], sh));
-    }
-  }
-  const float scale = rsqrtf(float(HD));
+  // This warp's <= 8 query heads as MMA B fragments, scaled by 2^shift.
+  uint32_t bq[KS][1][2];
   float cs[2];
   bool cok[2];
-#pragma unroll
-  for (int j = 0; j < 2; ++j) {
-    cok[j] = h_base + 2 * t_lane + j < G;
-    cs[j] = ldexpf(scale, -__shfl_sync(0xffffffffu, sh, 4 * (2 * t_lane + j)));
+  {
+    float x[KS][4];
+    const bool ok = h_base + g_lane < G;
+    const float top = qsa_query(q + (size_t(r) * nh + kvh * G + (ok ? h_base + g_lane : 0)) * HD, ok, t_lane, x);
+    const int shift = qsa_query_shift(top);
+    qsa_query_fragments(x, shift, bq);
+    qsa_head_scales(h_base, G, t_lane, shift, rsqrtf(float(HD)), cok, cs);
   }
 
   // Shared memory layout:
@@ -2492,93 +2562,41 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
   static_assert(HD == 32 || HD % 64 == 0, "a tile's chunk shuffles use whole warps");
   auto resolve_tile_slot = [&](int tile) {
     const int k_me = tile * KT + lane;
-    int my_s = 0;
-    if (lane < KT && k_me < count)
-      my_s = resolve_qsa_cell<false>(ix, selected, group_to_slot, kv, local_r, r, base, store_lo, store_len, groups,
-                                     complete, k_me, nullptr);
-    return my_s;
+    return lane < KT && k_me < count ? row.cell(ix, selected, group_to_slot, kv, k_me, nullptr) : 0;
   };
 
-  // This pass's K or V cells (kv's, far's) and their FP8/NVFP4 row scales.
-  auto kv_bytes = [&](bool is_v, bool near) {
-    return static_cast<const uint8_t*>(is_v ? (near ? kv.v : far.v) : (near ? kv.k : far.k));
-  };
-  auto issue_load_kv = [&](int tile, int slot, bool is_v, int dst_buf) {
-    // The loader stride is a whole number of warps. With at least two chunks per key the 16 keys
-    // fill whole warps too. Single-chunk and per-key scale reads already have the cell in their lane.
-    if constexpr (FP8) {
-      constexpr int chunks_per_key = HD / 16;
-      for (int i = loader_tid; i < KT * chunks_per_key; i += loader_n) {
-        const int j = i / chunks_per_key, c = (i % chunks_per_key) * 16;
-        const bool ok = tile * KT + j < count;
-        const int s = __shfl_sync(0xffffffffu, slot, j);
-        const size_t at = (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + c;
-        cp_async16(&Rb_fp8[dst_buf][j][c], kv_bytes(is_v, s >= 0) + at, ok);
+  // Tile `tile`'s K or V into buffer `buf`, with the FP8 and NVFP4 scales (slot: lane j's, the cell of key j).
+  const QsaCells cells{kv, far, nkv, kvh};
+  auto issue_load_kv = [&](int tile, int slot, bool is_v, int buf) {
+    const int held = count - tile * KT;
+    // Where a key has one item its lane holds the cell; where it has more, the items are whole warps', which shuffle.
+    auto each = [&](auto items, auto send) {
+      constexpr int N = decltype(items)::value;
+      for (int i = loader_tid; i < KT * N; i += loader_n) {
+        const int key = i / N;
+        send(key, i % N, N == 1 ? slot : __shfl_sync(0xffffffffu, slot, key), key < held);
       }
-      if (loader_tid < KT) {
-        const bool ok = tile * KT + loader_tid < count;
-        const int s = slot;
-        const float* scales = s >= 0 ? (is_v ? kv.vs : kv.ks) : (is_v ? far.vs : far.ks);
-        cp_async4(&Sc[dst_buf][loader_tid], scales + size_t(s >= 0 ? s : -1 - s) * nkv + kvh, ok);
-      }
-    } else if constexpr (NV) {
-      const size_t pr = size_t(KvRef::nvfp4_row(nkv, HD));
-      const size_t code_bytes = size_t(nkv) * size_t(HD / 2);
-      constexpr int chunks_per_key = HD / 32;  // 16-byte code chunks per key: 1, 2, 4, 8
-      for (int i = loader_tid; i < KT * chunks_per_key; i += loader_n) {
-        const int j = i / chunks_per_key, c = (i % chunks_per_key) * 16;
-        const bool ok = tile * KT + j < count;
-        const int s = chunks_per_key == 1 ? slot : __shfl_sync(0xffffffffu, slot, j);
-        const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
-        cp_async16(&Rb_nv[dst_buf][j][c], rowp + size_t(kvh) * (HD / 2) + c, ok);
-      }
-      if constexpr (HD == 256) {
-        if (loader_tid < KT) {
-          const bool ok = tile * KT + loader_tid < count;
-          const int s = slot;
-          const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
-          cp_async16(&Rbs[dst_buf][loader_tid][0], rowp + code_bytes + size_t(kvh) * 16, ok);
-        }
-      } else if constexpr (HD == 128) {
-        for (int i = loader_tid; i < KT * 2; i += loader_n) {
-          const int j = i >> 1, w = i & 1;
-          const bool ok = tile * KT + j < count;
-          const int s = __shfl_sync(0xffffffffu, slot, j);
-          const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
-          cp_async4(&Rbs[dst_buf][j][w * 4], rowp + code_bytes + size_t(kvh) * 8 + w * 4, ok);
-        }
-      } else if constexpr (HD == 64) {
-        if (loader_tid < KT) {
-          const bool ok = tile * KT + loader_tid < count;
-          const int s = slot;
-          const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
-          cp_async4(&Rbs[dst_buf][loader_tid][0], rowp + code_bytes + size_t(kvh) * 4, ok);
-        }
-      } else {  // HD == 32: 2 scale bytes per key; odd kvh starts at 2 mod 4, align down within align16 row
-        if (loader_tid < KT) {
-          const bool ok = tile * KT + loader_tid < count;
-          const int s = slot;
-          const uint8_t* rowp = kv_bytes(is_v, s >= 0) + size_t(s >= 0 ? s : -1 - s) * pr;
-          const size_t off = size_t(kvh) * 2;
-          cp_async4(&Rbs[dst_buf][loader_tid][0], rowp + code_bytes + (off & ~size_t(3)), ok);
-        }
-      }
-      if (loader_tid < KT) {
-        const bool ok = tile * KT + loader_tid < count;
-        const int s = slot;
-        const float* scales = s >= 0 ? (is_v ? kv.vs : kv.ks) : (is_v ? far.vs : far.ks);
-        cp_async4(&Sc[dst_buf][loader_tid], scales + size_t(s >= 0 ? s : -1 - s) * nkv + kvh, ok);
-      }
-    } else {
-      kv16(*dst)[LD] = dst_buf ? Tile1 : Tile0;
-      constexpr int chunks_per_key = HD / 8;
-      for (int i = loader_tid; i < KT * chunks_per_key; i += loader_n) {
-        const int j = i / chunks_per_key, c = (i % chunks_per_key) * 8;
-        const bool ok = tile * KT + j < count;
-        const int s = __shfl_sync(0xffffffffu, slot, j);
-        const size_t at = (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + c;
-        cp_async16(&dst[j][c], reinterpret_cast<const kv16*>(kv_bytes(is_v, s >= 0)) + at, ok);
-      }
+    };
+    constexpr int WIDE = NV ? 32 : FP8 ? 16 : 8;  // columns a 16-byte chunk
+    each(std::integral_constant<int, HD / WIDE>{}, [&](int key, int c, int cell, bool ok) {
+      void* to = NV ? static_cast<void*>(&Rb_nv[buf][key][16 * c])
+                    : FP8 ? static_cast<void*>(&Rb_fp8[buf][key][16 * c])
+                          : static_cast<void*>(&(buf ? Tile1 : Tile0)[key][8 * c]);
+      cp_async16(to, cells.values<HD, F>(cell, is_v, c * WIDE), ok);
+    });
+    if constexpr (NV && HD == 256) {
+      each(std::integral_constant<int, 1>{}, [&](int key, int, int cell, bool ok) {
+        cp_async16(Rbs[buf][key], cells.blocks<HD>(cell, is_v, 0), ok);
+      });
+    } else if constexpr (NV) {  // four block scales a word; at HD 32 a head has two: the word that holds them
+      each(std::integral_constant<int, (HD > 64 ? HD / 64 : 1)>{}, [&](int key, int w, int cell, bool ok) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(cells.blocks<HD>(cell, is_v, 64 * w));
+        cp_async4(&Rbs[buf][key][4 * w], reinterpret_cast<const void*>(at & ~uintptr_t(3)), ok);
+      });
+    }
+    if constexpr (SCALED) {
+      each(std::integral_constant<int, 1>{},
+           [&](int key, int, int cell, bool ok) { cp_async4(&Sc[buf][key], cells.scale(cell, is_v), ok); });
     }
     cp_async_commit();
   };
@@ -2645,7 +2663,7 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
       for (int ks = 0; ks < KS; ++ks) {
         uint32_t a[4];
         ldmatrix_x4(a, &Tile0[lane & 15][16 * ks + (lane >> 4) * 8]);
-        mma_f16(sp, a, bq[ks]);
+        mma_f16(sp, a, bq[ks][0]);
       }
 
       float ksc[2] = {1.f, 1.f};
@@ -2673,27 +2691,21 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
       }
 
       probs.rescale(g_lane, SCALED ? Sc[1] : nullptr, ve, o);
-      uint32_t bp[2];
+      uint32_t bp[1][2];
       probs.pack(bp);
       kv16(*Vtile)[LD] = SCALED ? Tile0 : Tile1;
 #pragma unroll
       for (int mt = 0; mt < KS; ++mt) {
         uint32_t a[4];
         ldmatrix_x4_t(a, &Vtile[(lane & 7) + ((lane >> 4) << 3)][16 * mt + ((lane >> 3) & 1) * 8]);
-        mma_f16(o[mt], a, bp);
+        mma_f16(o[mt], a, bp[0]);
       }
       sync_loader();
     }
   }
 
-  // Reduce l[j] across the 8 key-lanes of each column.
-#pragma unroll
-  for (int j = 0; j < 2; ++j)
-#pragma unroll
-    for (int x = 4; x < 32; x <<= 1) l[j] = __fadd_rn(l[j], __shfl_xor_sync(0xffffffffu, l[j], x));
-
-  const float unscale = SCALED ? (ve != INT_MIN ? ldexpf(1.f, ve - kQsaQueryTop) : 0.f) : (1.f / kQsaPScale);
-
+  qsa_sum_keys(l);
+  const float unscale = qsa_unscale<SCALED>(ve);
   if constexpr (SPLIT_WARPS == 2) {
     // Reuse sm_raw for deterministic warp 0 + warp 1 merge: m[8] + l[8] + o[8 * HD] floats (<= 8.26 KB).
     __syncthreads();
@@ -2739,9 +2751,7 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
             const int d = 16 * mt + g_lane + 8 * half;
             const float o0 = o[mt][2 * half + j] * unscale;
             const float o1 = mo[d];
-            float val = (o0 * f0 + o1 * f1) * inv;
-            if (gate) val *= 1.f / (1.f + expf(-gate[size_t(r) * ld + h * HD + d]));
-            out[(size_t(r) * nh + h) * HD + d] = val;
+            qsa_put(out, gate, ld, r, size_t(h) * HD + d, nh * HD, (o0 * f0 + o1 * f1) * inv);
           }
         }
       }
@@ -2757,429 +2767,392 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
           const int d = 16 * mt + g_lane + 8 * half;
-          float val = o[mt][2 * half + j] * inv;
-          if (gate) val *= 1.f / (1.f + expf(-gate[size_t(r) * ld + h * HD + d]));
-          out[(size_t(r) * nh + h) * HD + d] = val;
+          qsa_put(out, gate, ld, r, size_t(h) * HD + d, nh * HD, o[mt][2 * half + j] * inv);
         }
       }
     }
   }
 }
 
-// The wide pass for G <= 8 at HD 128 and 256: W = HD / 64 warps take every 16-key tile together, warp w owning
-// columns [64 w, 64 w + 64) of Q, K, V and O.  A warp loads and reads only its own columns' K and V (its own
-// ping-pong shared memory), so a thread holds a quarter (HD 256) or half (HD 128) of the accumulators the split-tile
-// kernel did and a block's shared memory is the same for 4 warps as it was for 2.  A tile's scores add the warps'
-// 64-column partial dot products in shared memory in a fixed order, (w0 + w1) + (w2 + w3), after the tile's
-// __syncthreads; every warp then runs the same online softmax on the same scores (its m, l, P identical to the other
-// warps') and multiplies its own columns of V.  The query scale 2^sh is the largest |q| of a head over all HD columns,
-// as in the split-tile kernel. One warp resolves the cells and FP8 scales two tiles ahead for the block. Loading
-// FP8 bytes directly with ldmatrix and converting in registers keeps shared memory at 10.75 KiB for HD 256.
-// K keeps its exact dot-product order. V pairs even and odd output columns, undone at the store. Neither the
-// traversal nor the reduction depends on the other rows in the pass (Contract K).
+// Each of 16 keys' four block scales, K's and V's: a QsaTile's in NVFP4.
+template <bool NV>
+struct QsaTileBlocks {
+  uint32_t blocks[2][16];
+};
+template <>
+struct QsaTileBlocks<false> {};
+
+// A warp's 64 columns of the K and V of 16 keys in shared memory, as the cache holds them, and the tensor cores'
+// fragments made from them in registers (exact in binary16).  Chunk c of 16 bytes of key j lies at c ^ (j's low bits),
+// which keeps a fragment's lanes on different banks.
+template <kv_storage::KvFormat F>
+struct QsaTile : QsaTileBlocks<F == kv_storage::KvFormat::nvfp4> {
+  static constexpr bool FP8 = F == kv_storage::KvFormat::fp8, NV = F == kv_storage::KvFormat::nvfp4;
+  static constexpr int KEYS = 16, COLUMNS = 64, STEPS = COLUMNS / 16;
+  static constexpr int WIDE = NV ? 32 : FP8 ? 16 : 8;  // columns a chunk
+  static constexpr int CHUNKS = COLUMNS / WIDE;
+
+  __align__(16) uint8_t bytes[2][KEYS][CHUNKS][16];  // K, V
+
+  __device__ __forceinline__ uint8_t* at(int v, int key, int chunk) {
+    return bytes[v][key][chunk ^ ((key & 7) / (8 / CHUNKS))];
+  }
+  // Copies the head's columns from `col` of the keys whose cells are `cells`; keys from `held` on become zeros.
+  template <int HD>
+  __device__ __forceinline__ void copy(const QsaCells& from, const int* cells, int held, int col, bool v, int lane) {
+#pragma unroll
+    for (int i = lane; i < KEYS * CHUNKS; i += 32) {
+      const int key = i / CHUNKS, chunk = i % CHUNKS;
+      cp_async16(at(v, key, chunk), from.values<HD, F>(cells[key], v, col + chunk * WIDE), key < held);
+    }
+    if constexpr (NV) {
+      if (lane < KEYS) cp_async4(&this->blocks[v][lane], from.blocks<HD>(cells[lane], v, col), lane < held);
+    }
+    cp_async_commit();
+  }
+
+  // run(step, a): the A fragments of K, 16 columns a step: rows are keys g and g + 8.
+  template <class Run>
+  __device__ __forceinline__ void keys(int lane, Run run) {
+    const int g_lane = lane >> 2, t_lane = lane & 3, row = lane & 15, half = lane >> 4;
+    uint32_t a[4];
+    if constexpr (FP8) {
+      // ldmatrix leaves columns 4 t .. 4 t + 3 in a lane; the group's four lanes swap them for the fragment's 2 t,
+      // 2 t + 1, 2 t + 8 and 2 t + 9.
+      const int lo = (lane & ~3) | (t_lane >> 1), hi = lo | 2;
+      const uint32_t pick = (t_lane & 1) ? 0x7632u : 0x5410u;
+      auto columns = [&](uint32_t x, uint32_t (&h)[2]) {
+        const uint32_t x0 = __shfl_sync(0xffffffffu, x, lo), x1 = __shfl_sync(0xffffffffu, x, hi);
+        e4m3x4_to_f16bits(__byte_perm(x0, x1, pick), h);
+      };
+#pragma unroll
+      for (int pair = 0; pair < STEPS / 2; ++pair) {
+        uint32_t x[4];
+        ldmatrix_x4(x, at(0, row, 2 * pair + half));
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          uint32_t h0[2], h1[2];
+          columns(x[2 * i], h0);
+          columns(x[2 * i + 1], h1);
+          a[0] = h0[0], a[1] = h1[0], a[2] = h0[1], a[3] = h1[1];
+          run(2 * pair + i, a);
+        }
+      }
+    } else if constexpr (NV) {
+      // One ldmatrix holds the 64 columns' codes.
+      uint32_t x[4];
+      ldmatrix_x4(x, at(0, row, half));
+      const uint32_t s0 = this->blocks[0][g_lane], s8 = this->blocks[0][g_lane + 8];
+      const uint32_t pick = 0x0040u + 0x0011u * uint32_t(t_lane);
+#pragma unroll
+      for (int step = 0; step < STEPS; ++step) {
+        const int lo = (lane & ~3) | ((step & 1) << 1), hi = lo | 1;
+        auto columns = [&](uint32_t w) {
+          const uint32_t x0 = __shfl_sync(0xffffffffu, w, lo), x1 = __shfl_sync(0xffffffffu, w, hi);
+          return __byte_perm(x0, x1, pick);
+        };
+        const uint32_t c0 = columns((step & 2) ? x[2] : x[0]), c8 = columns((step & 2) ? x[3] : x[1]);
+        uint32_t h[4];
+        e2m1x8_to_f16x8(__byte_perm(c0, c8, 0x5410u), h);
+        const __half2 b0 = e4m3_to_f16x2(uint8_t((s0 >> (8 * step)) & 0xFFu));
+        const __half2 b8 = e4m3_to_f16x2(uint8_t((s8 >> (8 * step)) & 0xFFu));
+        a[0] = hmul2_bits(h[0], b0), a[1] = hmul2_bits(h[2], b8);
+        a[2] = hmul2_bits(h[1], b0), a[3] = hmul2_bits(h[3], b8);
+        run(step, a);
+      }
+    } else {
+#pragma unroll
+      for (int step = 0; step < STEPS; ++step) {
+        ldmatrix_x4(a, at(0, row, 2 * step + half));
+        run(step, a);
+      }
+    }
+  }
+
+  // run(step, a): the A fragments of V^T, whose rows are two of the 64 columns: value_column(step, g, row).
+  template <class Run>
+  __device__ __forceinline__ void values(int lane, Run run) {
+    const int g_lane = lane >> 2, t_lane = lane & 3, row = (lane & 7) + ((lane >> 4) << 3), half = (lane >> 3) & 1;
+    uint32_t x[4], a[4];
+    if constexpr (FP8) {
+#pragma unroll
+      for (int pair = 0; pair < STEPS / 2; ++pair) {
+        ldmatrix_x4_t(x, at(1, row, 2 * pair + half));
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          e4m3x4_to_f16bits(__byte_perm(x[i], 0u, 0x3120u), a);
+          e4m3x4_to_f16bits(__byte_perm(x[2 + i], 0u, 0x3120u), a + 2);
+          run(2 * pair + i, a);
+        }
+      }
+    } else if constexpr (NV) {
+      ldmatrix_x4_t(x, at(1, row, half));
+#pragma unroll
+      for (int hb = 0; hb < 2; ++hb) {
+        const int shift = 8 * (2 * hb + (g_lane >> 2));
+        auto scales = [&](int key) {
+          return e4m3x2_to_f16x2(uint8_t((this->blocks[1][key] >> shift) & 0xFFu),
+                                 uint8_t((this->blocks[1][key + 1] >> shift) & 0xFFu));
+        };
+        const __half2 b0 = scales(2 * t_lane), b8 = scales(2 * t_lane + 8);
+        uint32_t h0[4], h8[4];
+        e2m1x8_to_f16x8(x[hb], h0);
+        e2m1x8_to_f16x8(x[2 + hb], h8);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          a[0] = hmul2_bits(__byte_perm(h0[i], h0[2 + i], 0x5410u), b0);
+          a[1] = hmul2_bits(__byte_perm(h0[i], h0[2 + i], 0x7632u), b0);
+          a[2] = hmul2_bits(__byte_perm(h8[i], h8[2 + i], 0x5410u), b8);
+          a[3] = hmul2_bits(__byte_perm(h8[i], h8[2 + i], 0x7632u), b8);
+          run(2 * hb + i, a);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int step = 0; step < STEPS; ++step) {
+        ldmatrix_x4_t(a, at(1, row, 2 * step + half));
+        run(step, a);
+      }
+    }
+  }
+  __device__ __forceinline__ static int value_column(int step, int g_lane, int row) {
+    return NV    ? 32 * (step >> 1) + 4 * g_lane + 2 * (step & 1) + row
+           : FP8 ? 16 * step + 2 * g_lane + row
+                 : 16 * step + g_lane + 8 * row;
+  }
+};
+
+// The cells of the keys of RING tiles of 16, and a scaled cache's K and V scales: tile i's at i % RING.
+template <bool SCALED, int RING>
+struct QsaRing {
+  int cell[RING][16];
+  float scale[2][RING][16];
+};
+template <int RING>
+struct QsaRing<false, RING> {
+  int cell[RING][16];
+};
+
+// Attention over a row's selected keys on the tensor cores, G <= 8 query heads a KV head, HD 128 or 256: W = HD / 64
+// warps take every 16-key tile together, warp w owning columns [64 w, 64 w + 64) of Q, K, V and O (a QsaTile each).
+// A tile's scores add the warps' partial dot products in shared memory in a fixed order, (w0 + w1) + (w2 + w3); every
+// warp then runs the same online softmax on the same scores and multiplies its own columns of V.  One warp, in turn,
+// resolves the cells and scales of the tile two ahead.
+// NP: q and p go in as NP binary16 parts (split_parts; three are 33 bits, more than float32's 24).  K and V are exact
+// in binary16, so every product is exact and the sums are float32's.  q is scaled by a power of two that takes its
+// head's largest |value| below 2^14 and p by 2^14 (QsaProbabilities), so the low parts stay normal.
+// SPLIT (a round's rows): grid (n, nkv, splits), split s taking the row's tiles [s * per, s * per + per), per =
+// ceil(tiles / splits); more than one split writes k_qsa_attend_combine's partials, an empty one -inf and 0.
+// Neither the tiles nor the order of the sums depends on the rows beside a row (Contract K), and a tree's row has the
+// bits of decoding its path.
+template <int HD, kv_storage::KvFormat F, int NP, bool SPLIT>
+__device__ __forceinline__ void qsa_attend_columns(const SparseIndex& ix, const int* selected, const float* q,
+                                                   const KvRef& kv, const int* group_to_slot, const KvRef& far, int nh,
+                                                   int nkv, const float* gate, int ld, float* out, float* part,
+                                                   int first, const DevParams* p, const TreeRows* tree,
+                                                   const QsaExactWindow& ew) {
+  static_assert(HD == 128 || HD == 256, "column-split attention: HD 128 or 256");
+  static_assert(NP >= 1 && NP <= 3, "q and p in 1 to 3 binary16 parts");
+  constexpr bool SCALED = F != kv_storage::KvFormat::binary16;
+  using Tile = QsaTile<F>;
+  constexpr int KT = Tile::KEYS, CW = Tile::COLUMNS, STEPS = Tile::STEPS, W = HD / CW, RING = SCALED ? 4 : 3;
+  struct Smem {
+    Tile tile[W];
+    union {
+      float4 sp[W][32];  // the warps' partial scores
+      float top[W][8];   // the warps' largest |q| of a head, before them
+    };
+    QsaRing<SCALED, RING> ring;
+  };
+  __shared__ __align__(16) Smem sm;
+  // An SM runs five of a prompt pass's largest blocks (binary16, HD 256) at once while one takes no more than this;
+  // 128 bytes more and it runs four, a third slower (an RTX 5070 Ti).
+  static_assert(sizeof(Smem) <= 18688, "a block's shared memory");
+
+  const int G = nh / nkv, kvh = blockIdx.y;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g_lane = lane >> 2, t_lane = lane & 3;
+  const int col0 = warp * CW;
+  const int split = SPLIT ? int(blockIdx.z) : 0, splits = SPLIT ? int(gridDim.z) : 1;
+  if constexpr (SPLIT) pdl_wait();
+  const QsaRow row(ix, ew, p->position, tree, first, blockIdx.x, group_to_slot != nullptr);
+  const int n_tiles = (row.count + KT - 1) / KT, per = (n_tiles + splits - 1) / splits;
+  const int t_lo = SPLIT ? min(n_tiles, split * per) : 0;
+  const int nt = SPLIT ? min(n_tiles - t_lo, per) : n_tiles;  // this split's tiles
+  const int k_lo = t_lo * KT;                                 // its first key, and one past its last
+  const int k_end = SPLIT ? min(row.count, k_lo + nt * KT) : row.count;
+  auto partial = [&](int h) { return part + ((size_t(row.local_r) * nh + h) * splits + split) * (HD + 2); };
+  if (SPLIT && nt <= 0) {
+    if (splits > 1) {
+      for (int i = threadIdx.x; i < G * (HD + 2); i += blockDim.x)
+        partial(kvh * G + i / (HD + 2))[i % (HD + 2)] = i % (HD + 2) == 0 ? -INFINITY : 0.f;
+    }
+    return;
+  }
+
+  Tile& mine = sm.tile[warp];
+  const QsaCells cells{kv, far, nkv, kvh};
+  // Key k's cell and its scales (past the split: 0, and its copies are zeros).
+  struct Key {
+    int cell = 0;
+    float scale[2] = {0.f, 0.f};
+  };
+  auto resolve = [&](int k) {
+    Key key;
+    if (k < k_end) {
+      key.cell = row.cell(ix, selected, group_to_slot, kv, k, tree);
+      if constexpr (SCALED)
+        key.scale[0] = __ldg(cells.scale(key.cell, false)), key.scale[1] = __ldg(cells.scale(key.cell, true));
+    }
+    return key;
+  };
+  auto publish = [&](int i, int j, const Key& key) {
+    sm.ring.cell[i % RING][j] = key.cell;
+    if constexpr (SCALED) sm.ring.scale[0][i % RING][j] = key.scale[0], sm.ring.scale[1][i % RING][j] = key.scale[1];
+  };
+  auto copy = [&](int i, bool v) {
+    mine.template copy<HD>(cells, sm.ring.cell[i % RING], k_end - (k_lo + i * KT), col0, v, lane);
+  };
+
+  uint32_t bq[STEPS][NP][2];
+  float cs[2];
+  bool cok[2];
+  {
+    float x[STEPS][4];
+    const bool ok = g_lane < G;
+    float top = qsa_query(q + (size_t(row.r) * nh + kvh * G + (ok ? g_lane : 0)) * HD + col0, ok, t_lane, x);
+    if (t_lane == 0) sm.top[warp][g_lane] = top;
+    if (warp == 0) publish(lane / KT, lane % KT, resolve(k_lo + lane));  // the first two tiles
+    __syncthreads();
+#pragma unroll
+    for (int w = 0; w < W; ++w) top = fmaxf(top, sm.top[w][g_lane]);
+    __syncthreads();  // every warp has read them: the first tile's scores may be written
+    const int shift = qsa_query_shift(top);
+    qsa_query_fragments(x, shift, bq);
+    qsa_head_scales(0, G, t_lane, shift, rsqrtf(float(HD)), cok, cs);
+  }
+
+  float o[STEPS][4];
+#pragma unroll
+  for (int s = 0; s < STEPS; ++s) o[s][0] = o[s][1] = o[s][2] = o[s][3] = 0.f;
+  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+  int ve = INT_MIN;
+
+  copy(0, false);
+  for (int i = 0; i < nt; ++i) {
+    // The ring slot of tile i + 2 was last read before the previous tile's barrier.
+    const bool resolver = warp == i % W && lane < KT && i + 2 < nt;
+    Key ahead;
+    if (resolver) ahead = resolve(k_lo + (i + 2) * KT + lane);
+
+    copy(i, true);  // V of this tile, while its K arrives
+    cp_async_wait<1>();
+    __syncwarp();
+
+    // This warp's 64 columns of S^T = K Q^T, a chain a part, the parts added from the smallest.
+    float sp[4];
+    {
+      float chain[NP][4];
+#pragma unroll
+      for (int x = 0; x < NP; ++x) chain[x][0] = chain[x][1] = chain[x][2] = chain[x][3] = 0.f;
+      mine.keys(lane, [&](int step, const uint32_t(&a)[4]) {
+#pragma unroll
+        for (int x = 0; x < NP; ++x) mma_f16(chain[x], a, bq[step][x]);
+      });
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        sp[e] = chain[NP - 1][e];
+#pragma unroll
+        for (int x = NP - 2; x >= 0; --x) sp[e] = __fadd_rn(chain[x][e], sp[e]);
+      }
+    }
+    __syncwarp();  // the warp has read K: the next tile's may land
+    if (i + 1 < nt) copy(i + 1, false);
+
+    sm.sp[warp][lane] = make_float4(sp[0], sp[1], sp[2], sp[3]);
+    if (resolver) publish(i + 2, lane, ahead);
+    __syncthreads();
+    {
+      float4 t[W];
+#pragma unroll
+      for (int w = 0; w < W; ++w) t[w] = sm.sp[w][lane];
+      __syncthreads();  // every warp has read them: the next tile's may be written
+      qsa_reduce_scores(t, sp);
+    }
+
+    float ksc[2] = {1.f, 1.f};
+    const float* v_scales = nullptr;
+    if constexpr (SCALED) {
+      ksc[0] = sm.ring.scale[0][i % RING][g_lane], ksc[1] = sm.ring.scale[0][i % RING][g_lane + 8];
+      v_scales = sm.ring.scale[1][i % RING];
+    }
+    QsaProbabilities<SCALED> probs;
+    probs.update(sp, g_lane, k_lo + i * KT, k_end, cok, cs, ksc, m, l);
+    // A scaled cache's scales reduce while V is copied; binary16 keeps its fragments' lifetimes short.
+    auto wait_v = [&]() {
+      if (i + 1 < nt) cp_async_wait<1>();
+      else cp_async_wait<0>();
+      __syncwarp();
+    };
+    if constexpr (!SCALED) wait_v();
+    probs.rescale(g_lane, v_scales, ve, o);
+    uint32_t bp[NP][2];
+    probs.pack(bp);
+    if constexpr (SCALED) wait_v();
+    mine.values(lane, [&](int step, const uint32_t(&a)[4]) {
+#pragma unroll
+      for (int x = 0; x < NP; ++x) mma_f16(o[step], a, bp[x]);
+    });
+    __syncwarp();  // the warp has read V: the next tile's may land
+  }
+
+  qsa_sum_keys(l);
+  const float unscale = qsa_unscale<SCALED>(ve);
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    if (!cok[j]) continue;
+    const int h = kvh * G + 2 * t_lane + j;
+    const bool live = l[j] > 0.f;
+    if (splits > 1) {
+      float* to = partial(h);
+      if (warp == 0 && g_lane == 0) to[0] = live ? m[j] : -INFINITY, to[1] = live ? l[j] : 0.f;
+#pragma unroll
+      for (int s = 0; s < STEPS; ++s)
+#pragma unroll
+        for (int e = 0; e < 2; ++e)
+          to[2 + col0 + Tile::value_column(s, g_lane, e)] = live ? __fmul_rn(o[s][2 * e + j], unscale) : 0.f;
+    } else {
+      const float inv = live ? unscale / l[j] : 0.f;
+#pragma unroll
+      for (int s = 0; s < STEPS; ++s)
+#pragma unroll
+        for (int e = 0; e < 2; ++e)
+          qsa_put(out, gate, ld, row.r, size_t(h) * HD + col0 + Tile::value_column(s, g_lane, e), nh * HD,
+                  o[s][2 * e + j] * inv);
+    }
+  }
+}
+
+// A prompt pass's rows: grid (n, nkv), a KV head's rows together so its cells stay in L2.
 template <int HD, kv_storage::KvFormat F>
 __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
     SparseIndex ix, const int* __restrict__ selected, const float* __restrict__ q, KvRef kv,
     const int* __restrict__ group_to_slot, KvRef far, int nh, int nkv, const float* __restrict__ gate, int ld,
     float* __restrict__ out, int first, const DevParams* p, QsaExactWindow ew) {
-  static_assert(HD == 128 || HD == 256, "column-split wide pass: HD 128 or 256");
-  using kv_storage::KvFormat;
-  constexpr bool FP8 = F == KvFormat::fp8;
-  constexpr bool NV = F == KvFormat::nvfp4;
-  constexpr bool SCALED = F != KvFormat::binary16;
-  constexpr int KT = 16;
-  constexpr int CW = 64;          // a warp's columns
-  constexpr int W = HD / CW;      // warps
-  constexpr int KSW = CW / 16;    // a warp's 16-column MMA steps
-  // Cells expire at the score barrier. Scaled (FP8/NVFP4) row scales are still needed afterwards, through probs.rescale.
-  constexpr int kSlotRing = SCALED ? 4 : 3;
-  auto ring_index = [](int tile) { return SCALED ? (tile & (kSlotRing - 1)) : tile % kSlotRing; };
-  static_assert(KSW % 2 == 0, "direct FP8/NVFP4 ldmatrix loads two 16-column MMA steps at a time");
-  // Bank-conflict-free 16-byte chunk XOR swizzles (0 row padding): kv16 [KT][CW], raw FP8 [KT][CW], raw NVFP4 [KT][CW/2].
-  [[maybe_unused]] auto sw = [](int row, int col) { return col ^ ((row & 7) << 3); };
-  [[maybe_unused]] auto sw_raw = [](int row, int col) { return col ^ (((row >> 1) & 3) << 4); };
-  [[maybe_unused]] auto sw_raw4 = [](int row, int col) { return col ^ (((row >> 2) & 1) << 4); };
+  qsa_attend_columns<HD, F, 1, false>(ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, nullptr, first,
+                                      p, nullptr, ew);
+}
 
-  // Shared memory, per warp: FP16 swizzled K and V tiles [KT][CW]; FP8 raw K and V bytes [2][KT][CW] only;
-  // NVFP4 raw K and V code bytes [2][KT][CW/2] + block-scale words [2][KT] (no kv16 staging tile).
-  // Per block: one partial-score buffer (reused for prologue query maxima), the cell ring, and (FP8/NVFP4)
-  // the 4-slot K and V row-scale rings filled once per tile by the resolver warp.
-  constexpr size_t kTile = size_t(KT) * CW * sizeof(kv16);
-  constexpr size_t kRaw = NV ? (size_t(KT) * (CW / 2)) : (size_t(KT) * CW);
-  constexpr size_t kRbs = NV ? (size_t(KT) * sizeof(uint32_t)) : 0;
-  constexpr size_t kWarpBytes = NV ? (2 * kRaw + 2 * kRbs) : FP8 ? (2 * kRaw) : (2 * kTile);
-  constexpr size_t kSpAt = W * kWarpBytes;
-  constexpr size_t kSlotAt = kSpAt + size_t(W) * 32 * sizeof(float4);
-  constexpr size_t kScaleAt = kSlotAt + size_t(kSlotRing) * KT * sizeof(int);
-  constexpr size_t kBytes = kScaleAt + (SCALED ? size_t(2) * kSlotRing * KT * sizeof(float) : 0);
-  static_assert(kWarpBytes % 16 == 0 && kSpAt % 16 == 0 && kSlotAt % 16 == 0 && kScaleAt % 16 == 0,
-                "16-byte aligned shared memory");
-  static_assert(size_t(W) * 32 * sizeof(float4) >= size_t(W) * 8 * sizeof(float), "s_sp holds prologue s_qmx");
-  __shared__ __align__(16) unsigned char sm[kBytes];
-
-  const int G = nh / nkv;
-  const int local_r = blockIdx.x, r = first + local_r, kvh = blockIdx.y;
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int g_lane = lane >> 2, t_lane = lane & 3;
-  const int col0 = warp * CW;
-
-  unsigned char* my_sm = sm + size_t(warp) * kWarpBytes;
-  [[maybe_unused]] kv16(*Kt)[CW] = reinterpret_cast<kv16(*)[CW]>(my_sm);
-  [[maybe_unused]] kv16(*Vt)[CW] = reinterpret_cast<kv16(*)[CW]>(my_sm + (SCALED ? 0 : kTile));
-  [[maybe_unused]] uint8_t(*Rb_fp8)[KT][CW] = reinterpret_cast<uint8_t(*)[KT][CW]>(my_sm);
-  [[maybe_unused]] uint8_t(*Rb_nv)[KT][CW / 2] = reinterpret_cast<uint8_t(*)[KT][CW / 2]>(my_sm);
-  [[maybe_unused]] uint32_t(*Rbs)[KT] = reinterpret_cast<uint32_t(*)[KT]>(my_sm + 2 * kRaw);
-  float4(*s_sp)[32] = reinterpret_cast<float4(*)[32]>(sm + kSpAt);
-  int(*s_slot)[KT] = reinterpret_cast<int(*)[KT]>(sm + kSlotAt);
-  [[maybe_unused]] float(*s_ks)[KT] = SCALED ? reinterpret_cast<float(*)[KT]>(sm + kScaleAt) : nullptr;
-  [[maybe_unused]] float(*s_vs)[KT] =
-      SCALED ? reinterpret_cast<float(*)[KT]>(sm + kScaleAt + size_t(kSlotRing) * KT * sizeof(float)) : nullptr;
-  float(*s_qmx)[8] = reinterpret_cast<float(*)[8]>(sm + kSpAt);
-
-  const int base = p->position;
-  const int q_pos = base + r;
-  const int visible = q_pos + 1;
-  const int groups = visible / ix.group;
-  const int complete = min(groups, ix.keep) * ix.group;
-  const int count = complete + visible % ix.group;
-  const int n_tiles = (count + KT - 1) / KT;
-  const int store_lo = ew.host_store ? ew.sink : 0;
-  const int store_hi = ew.host_store ? (q_pos - ew.window) : base;
-  const uint32_t store_len = group_to_slot && store_hi > store_lo ? uint32_t(store_hi - store_lo) : 0u;
-
-  // Key k's cell (0 past count: its loads zero-fill).
-  auto resolve = [&](int k) {
-    return k < count ? resolve_qsa_cell<false>(ix, selected, group_to_slot, kv, local_r, r, base, store_lo, store_len,
-                                               groups, complete, k, nullptr)
-                     : 0;
-  };
-  auto load_scales = [&](int s, int k, float& ks_out, float& vs_out) {
-    if constexpr (SCALED) {
-      if (k < count) {
-        const size_t cell = size_t(s >= 0 ? s : -1 - s) * nkv + kvh;
-        const KvRef& from = s >= 0 ? kv : far;
-        ks_out = __ldg(from.ks + cell);
-        vs_out = __ldg(from.vs + cell);
-      } else {
-        ks_out = 0.f;
-        vs_out = 0.f;
-      }
-    }
-  };
-
-  // This warp's columns of the <= 8 query heads as MMA B fragments, scaled by 2^sh so max|q| < 2^14 (the max over
-  // all HD columns: each warp's, then the block's).
-  uint32_t bq[KSW][2];
-  int sh = 0;
-  {
-    const bool qok = g_lane < G;
-    float qx[KSW][4];
-    float mx = 0.f;
-    const float* qp = q + (size_t(r) * nh + kvh * G + (qok ? g_lane : 0)) * HD + col0;
-#pragma unroll
-    for (int ks = 0; ks < KSW; ++ks) {
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const int d = 16 * ks + 2 * t_lane + (e & 1) + 8 * (e >> 1);
-        qx[ks][e] = qok ? qp[d] : 0.f;
-        mx = fmaxf(mx, fabsf(qx[ks][e]));
-      }
-    }
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-    if (t_lane == 0) s_qmx[warp][g_lane] = mx;
-    // The first two tiles' cells and scaled row scales (warp 0: lanes 0..15 tile 0, 16..31 tile 1).
-    if (warp == 0) {
-      const int t01 = lane >> 4, j01 = lane & 15;
-      const int s01 = resolve(lane);
-      s_slot[t01][j01] = s01;
-      if constexpr (SCALED) {
-        float ks01 = 0.f, vs01 = 0.f;
-        load_scales(s01, lane, ks01, vs01);
-        s_ks[t01][j01] = ks01;
-        s_vs[t01][j01] = vs01;
-      }
-    }
-    __syncthreads();
-#pragma unroll
-    for (int w = 0; w < W; ++w) mx = fmaxf(mx, s_qmx[w][g_lane]);
-    __syncthreads();  // all warps done reading s_qmx before tile 0 writes s_sp (aliased)
-    int ex = 0;
-    frexpf(mx, &ex);
-    sh = kQsaQueryTop - ex;
-#pragma unroll
-    for (int ks = 0; ks < KSW; ++ks) {
-      bq[ks][0] = pack_f16(ldexpf(qx[ks][0], sh), ldexpf(qx[ks][1], sh));
-      bq[ks][1] = pack_f16(ldexpf(qx[ks][2], sh), ldexpf(qx[ks][3], sh));
-    }
-  }
-  const float scale = rsqrtf(float(HD));
-  float cs[2];
-  bool cok[2];
-#pragma unroll
-  for (int j = 0; j < 2; ++j) {
-    cok[j] = 2 * t_lane + j < G;
-    cs[j] = ldexpf(scale, -__shfl_sync(0xffffffffu, sh, 4 * (2 * t_lane + j)));
-  }
-
-  // This warp's columns of tile `tile`'s K (buffer 0) or V (buffer 1); cells from the ring.
-  auto issue_load = [&](int tile, bool is_v) {
-    const int* slots = s_slot[ring_index(tile)];
-    const int buf = is_v ? 1 : 0;
-    if constexpr (FP8) {
-      constexpr int kChunks = CW / 16;  // 16-byte chunks a key
-#pragma unroll
-      for (int it = 0; it < KT * kChunks / 32; ++it) {
-        const int i = lane + 32 * it, j = i / kChunks, c = (i % kChunks) * 16;
-        const bool ok = tile * KT + j < count;
-        const int s = slots[j];
-        const uint8_t* src = static_cast<const uint8_t*>(is_v ? (s >= 0 ? kv.v : far.v) : (s >= 0 ? kv.k : far.k));
-        cp_async16(&Rb_fp8[buf][j][sw_raw(j, c)], src + (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + col0 + c, ok);
-      }
-    } else if constexpr (NV) {
-      const size_t pr = size_t(KvRef::nvfp4_row(nkv, HD));
-      const size_t code_bytes = size_t(nkv) * size_t(HD / 2);
-      {
-        const int j = lane >> 1, c = (lane & 1) * 16;
-        const bool ok = tile * KT + j < count;
-        const int s = slots[j];
-        const uint8_t* src = static_cast<const uint8_t*>(is_v ? (s >= 0 ? kv.v : far.v) : (s >= 0 ? kv.k : far.k));
-        const uint8_t* rowp = src + size_t(s >= 0 ? s : -1 - s) * pr;
-        cp_async16(&Rb_nv[buf][j][sw_raw4(j, c)], rowp + size_t(kvh) * (HD / 2) + size_t(col0 / 2) + c, ok);
-      }
-      if (lane < KT) {
-        const bool ok = tile * KT + lane < count;
-        const int s = slots[lane];
-        const uint8_t* src = static_cast<const uint8_t*>(is_v ? (s >= 0 ? kv.v : far.v) : (s >= 0 ? kv.k : far.k));
-        const uint8_t* rowp = src + size_t(s >= 0 ? s : -1 - s) * pr;
-        cp_async4(&Rbs[buf][lane], rowp + code_bytes + size_t(kvh) * (HD / 16) + size_t(warp) * 4, ok);
-      }
-    } else {
-      kv16(*dst)[CW] = is_v ? Vt : Kt;
-      constexpr int kChunks = CW / 8;
-#pragma unroll
-      for (int it = 0; it < KT * kChunks / 32; ++it) {
-        const int i = lane + 32 * it, j = i / kChunks, c = (i % kChunks) * 8;
-        const bool ok = tile * KT + j < count;
-        const int s = slots[j];
-        const kv16* src = static_cast<const kv16*>(is_v ? (s >= 0 ? kv.v : far.v) : (s >= 0 ? kv.k : far.k));
-        cp_async16(&dst[j][sw(j, c)], src + (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + col0 + c, ok);
-      }
-    }
-    cp_async_commit();
-  };
-
-  float o[KSW][4];
-#pragma unroll
-  for (int mt = 0; mt < KSW; ++mt) o[mt][0] = o[mt][1] = o[mt][2] = o[mt][3] = 0.f;
-  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
-  int ve = INT_MIN;
-
-  if (n_tiles > 0) issue_load(0, false);
-  for (int tile = 0; tile < n_tiles; ++tile) {
-    const int ring = ring_index(tile);
-    const int ahead_tile = tile + 2;
-    // Cells and scaled row scales of tile + 2, resolved by one warp (in turn) and published by this tile's barrier.
-    // Its previous use finished before the preceding barrier (tile - 2 for scaled, tile - 1 for FP16 cells).
-    const bool resolver = warp == tile % W && lane < KT && ahead_tile < n_tiles;
-    int ahead = 0;
-    [[maybe_unused]] float ks_ahead = 0.f, vs_ahead = 0.f;
-    if (resolver) {
-      const int ak = ahead_tile * KT + lane;
-      ahead = resolve(ak);
-      load_scales(ahead, ak, ks_ahead, vs_ahead);
-    }
-
-    issue_load(tile, true);  // V of this tile, while K arrives
-    cp_async_wait<1>();
-    __syncwarp();
-
-    // This warp's 64 columns of S^T = K @ Q^T.
-    float sp[4] = {0.f, 0.f, 0.f, 0.f};
-    if constexpr (FP8) {
-      // ldmatrix_x4 on raw bytes leaves bytes [4*t_lane .. 4*t_lane + 3] in each lane; shuffle within the 4-lane
-      // t_lane group to assemble exact mma.m16n8k16 A-fragment order (2*t_lane, 2*t_lane + 1, 2*t_lane + 8, +9).
-      const int sh_lo = (lane & ~3) | (t_lane >> 1);
-      const int sh_hi = sh_lo | 2;
-      const uint32_t perm_k = (t_lane & 1) ? 0x7632u : 0x5410u;
-      auto unpack_k = [&](uint32_t r_lo, uint32_t r_hi, uint32_t (&a)[4]) {
-        const uint32_t u0 = __shfl_sync(0xffffffffu, r_lo, sh_lo);
-        const uint32_t u2 = __shfl_sync(0xffffffffu, r_lo, sh_hi);
-        const uint32_t v0 = __shfl_sync(0xffffffffu, r_hi, sh_lo);
-        const uint32_t v2 = __shfl_sync(0xffffffffu, r_hi, sh_hi);
-        uint32_t hw0[2], hw1[2];
-        e4m3x4_to_f16bits(__byte_perm(u0, u2, perm_k), hw0);
-        e4m3x4_to_f16bits(__byte_perm(v0, v2, perm_k), hw1);
-        a[0] = hw0[0];
-        a[1] = hw1[0];
-        a[2] = hw0[1];
-        a[3] = hw1[1];
-      };
-#pragma unroll
-      for (int pair = 0; pair < KSW / 2; ++pair) {
-        uint32_t r_k[4], a[4];
-        const int kr = lane & 15, kc = 32 * pair + (lane >> 4) * 16;
-        ldmatrix_x4(r_k, &Rb_fp8[0][kr][sw_raw(kr, kc)]);
-        unpack_k(r_k[0], r_k[1], a);
-        mma_f16(sp, a, bq[2 * pair]);
-        unpack_k(r_k[2], r_k[3], a);
-        mma_f16(sp, a, bq[2 * pair + 1]);
-      }
-    } else if constexpr (NV) {
-      // Single ldmatrix_x4 loads all 64 columns (32 code bytes/key); each step ks = 0..3 assembles exact
-      // mma.m16n8k16 A-fragment order for keys g_lane and g_lane + 8 in natural ascending ks order.
-      uint32_t r_k[4];
-      const int kr = lane & 15, kc = (lane >> 4) * 16;
-      ldmatrix_x4(r_k, &Rb_nv[0][kr][sw_raw4(kr, kc)]);
-      const uint32_t bs_g0 = Rbs[0][g_lane], bs_g8 = Rbs[0][g_lane + 8];
-      const uint32_t perm_t = 0x0040u + 0x0011u * uint32_t(t_lane);
-#pragma unroll
-      for (int ks = 0; ks < KSW; ++ks) {
-        const uint32_t src_lo = (ks & 2) ? r_k[2] : r_k[0];
-        const uint32_t src_hi = (ks & 2) ? r_k[3] : r_k[1];
-        const int sh0 = (lane & ~3) | ((ks & 1) << 1);
-        const int sh1 = sh0 | 1;
-        const uint32_t u0 = __shfl_sync(0xffffffffu, src_lo, sh0);
-        const uint32_t u1 = __shfl_sync(0xffffffffu, src_lo, sh1);
-        const uint32_t v0 = __shfl_sync(0xffffffffu, src_hi, sh0);
-        const uint32_t v1 = __shfl_sync(0xffffffffu, src_hi, sh1);
-        const uint32_t q0 = __byte_perm(u0, u1, perm_t);
-        const uint32_t q8 = __byte_perm(v0, v1, perm_t);
-        uint32_t h[4], a[4];
-        e2m1x8_to_f16x8(__byte_perm(q0, q8, 0x5410u), h);
-        const __half2 s0 = e4m3_to_f16x2(uint8_t((bs_g0 >> (8 * ks)) & 0xFFu));
-        const __half2 s8 = e4m3_to_f16x2(uint8_t((bs_g8 >> (8 * ks)) & 0xFFu));
-        a[0] = hmul2_bits(h[0], s0);
-        a[1] = hmul2_bits(h[2], s8);
-        a[2] = hmul2_bits(h[1], s0);
-        a[3] = hmul2_bits(h[3], s8);
-        mma_f16(sp, a, bq[ks]);
-      }
-    } else {
-#pragma unroll
-      for (int ks = 0; ks < KSW; ++ks) {
-        uint32_t a[4];
-        const int kr = lane & 15, kc = 16 * ks + (lane >> 4) * 8;
-        ldmatrix_x4(a, &Kt[kr][sw(kr, kc)]);
-        mma_f16(sp, a, bq[ks]);
-      }
-    }
-    __syncwarp();  // the warp's reads of K done: the next tile's K may land
-    if (tile + 1 < n_tiles) issue_load(tile + 1, false);
-
-    s_sp[warp][lane] = make_float4(sp[0], sp[1], sp[2], sp[3]);
-    if (resolver) {
-      const int ahead_ring = ring_index(ahead_tile);
-      s_slot[ahead_ring][lane] = ahead;
-      if constexpr (SCALED) {
-        s_ks[ahead_ring][lane] = ks_ahead;
-        s_vs[ahead_ring][lane] = vs_ahead;
-      }
-    }
-    __syncthreads();
-    {
-      float4 t[W];
-#pragma unroll
-      for (int w = 0; w < W; ++w) t[w] = s_sp[w][lane];
-      __syncthreads();  // all warps read s_sp immediately after the barrier (zero skew) so next tile may reuse it
-      qsa_reduce_scores(t, sp);
-    }
-
-    float ksc[2] = {1.f, 1.f};
-    if constexpr (SCALED) {
-      ksc[0] = s_ks[ring][g_lane];
-      ksc[1] = s_ks[ring][g_lane + 8];
-    }
-    QsaProbabilities<SCALED> probs;
-    probs.update(sp, g_lane, tile * KT, count, cok, cs, ksc, m, l);
-    // Scaled caches can hide the scale reduction behind V's copy. Keep the FP16 schedule and fragment lifetimes.
-    auto wait_v = [&]() {
-      if (tile + 1 < n_tiles) cp_async_wait<1>();
-      else cp_async_wait<0>();
-      __syncwarp();
-    };
-    if constexpr (!SCALED) wait_v();
-    probs.rescale(g_lane, SCALED ? s_vs[ring] : nullptr, ve, o);
-    uint32_t bp[2];
-    probs.pack(bp);
-
-    if constexpr (FP8) {
-      wait_v();
-#pragma unroll
-      for (int pair = 0; pair < KSW / 2; ++pair) {
-        uint32_t r_v[4], a[4];
-        const int vr = (lane & 7) + ((lane >> 4) << 3), vc = 32 * pair + ((lane >> 3) & 1) * 16;
-        ldmatrix_x4_t(r_v, &Rb_fp8[1][vr][sw_raw(vr, vc)]);
-        e4m3x4_to_f16bits(__byte_perm(r_v[0], 0u, 0x3120u), a);
-        e4m3x4_to_f16bits(__byte_perm(r_v[2], 0u, 0x3120u), a + 2);
-        mma_f16(o[2 * pair], a, bp);
-        e4m3x4_to_f16bits(__byte_perm(r_v[1], 0u, 0x3120u), a);
-        e4m3x4_to_f16bits(__byte_perm(r_v[3], 0u, 0x3120u), a + 2);
-        mma_f16(o[2 * pair + 1], a, bp);
-      }
-    } else if constexpr (NV) {
-      wait_v();
-      uint32_t r_v[4];
-      const int vr = (lane & 7) + ((lane >> 4) << 3), vc = ((lane >> 3) & 1) * 16;
-      ldmatrix_x4_t(r_v, &Rb_nv[1][vr][sw_raw4(vr, vc)]);
-#pragma unroll
-      for (int hb = 0; hb < 2; ++hb) {
-        const int bs_sh = 8 * (2 * hb + (g_lane >> 2));
-        const __half2 s_lo = e4m3x2_to_f16x2(uint8_t((Rbs[1][2 * t_lane] >> bs_sh) & 0xFFu),
-                                             uint8_t((Rbs[1][2 * t_lane + 1] >> bs_sh) & 0xFFu));
-        const __half2 s_hi = e4m3x2_to_f16x2(uint8_t((Rbs[1][2 * t_lane + 8] >> bs_sh) & 0xFFu),
-                                             uint8_t((Rbs[1][2 * t_lane + 9] >> bs_sh) & 0xFFu));
-        uint32_t h_lo[4], h_hi[4], a[4];
-        e2m1x8_to_f16x8(r_v[hb], h_lo);
-        e2m1x8_to_f16x8(r_v[2 + hb], h_hi);
-        a[0] = hmul2_bits(__byte_perm(h_lo[0], h_lo[2], 0x5410u), s_lo);
-        a[1] = hmul2_bits(__byte_perm(h_lo[0], h_lo[2], 0x7632u), s_lo);
-        a[2] = hmul2_bits(__byte_perm(h_hi[0], h_hi[2], 0x5410u), s_hi);
-        a[3] = hmul2_bits(__byte_perm(h_hi[0], h_hi[2], 0x7632u), s_hi);
-        mma_f16(o[2 * hb], a, bp);
-        a[0] = hmul2_bits(__byte_perm(h_lo[1], h_lo[3], 0x5410u), s_lo);
-        a[1] = hmul2_bits(__byte_perm(h_lo[1], h_lo[3], 0x7632u), s_lo);
-        a[2] = hmul2_bits(__byte_perm(h_hi[1], h_hi[3], 0x5410u), s_hi);
-        a[3] = hmul2_bits(__byte_perm(h_hi[1], h_hi[3], 0x7632u), s_hi);
-        mma_f16(o[2 * hb + 1], a, bp);
-      }
-    } else {
-#pragma unroll
-      for (int mt = 0; mt < KSW; ++mt) {
-        uint32_t a[4];
-        const int vr = (lane & 7) + ((lane >> 4) << 3), vc = 16 * mt + ((lane >> 3) & 1) * 8;
-        ldmatrix_x4_t(a, &Vt[vr][sw(vr, vc)]);
-        mma_f16(o[mt], a, bp);
-      }
-    }
-    __syncwarp();  // the warp's reads of V done: the next tile's V may land
-  }
-
-  // Reduce l[j] across the 8 key-lanes of each column.
-#pragma unroll
-  for (int j = 0; j < 2; ++j)
-#pragma unroll
-    for (int x = 4; x < 32; x <<= 1) l[j] = __fadd_rn(l[j], __shfl_xor_sync(0xffffffffu, l[j], x));
-
-  const float unscale = SCALED ? (ve != INT_MIN ? ldexpf(1.f, ve - kQsaQueryTop) : 0.f) : (1.f / kQsaPScale);
-#pragma unroll
-  for (int j = 0; j < 2; ++j) {
-    if (!cok[j]) continue;
-    const int h = kvh * G + 2 * t_lane + j;
-    const float inv = l[j] > 0.f ? (unscale / l[j]) : 0.f;
-#pragma unroll
-    for (int mt = 0; mt < KSW; ++mt) {
-#pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        const int d = NV  ? (col0 + 32 * (mt >> 1) + 4 * g_lane + 2 * (mt & 1) + half)
-                    : FP8 ? (col0 + 16 * mt + 2 * g_lane + half)
-                          : (col0 + 16 * mt + g_lane + 8 * half);
-        float val = o[mt][2 * half + j] * inv;
-        if (gate) val *= 1.f / (1.f + expf(-gate[size_t(r) * ld + h * HD + d]));
-        out[(size_t(r) * nh + h) * HD + d] = val;
-      }
-    }
-  }
+// A round's rows (KernelOptions::rows_mma), or a narrow pass's: grid (n, nkv, splits), the splits by the layer's keep
+// alone (qsa_decode_splits).  Every number of parts has the same register budget.
+template <int HD, kv_storage::KvFormat F, int NP>
+__global__ void __launch_bounds__(HD / 2, 4) k_qsa_attend_decode_tc_cols(
+    SparseIndex ix, const int* __restrict__ selected, const float* __restrict__ q, KvRef kv,
+    const int* __restrict__ group_to_slot, KvRef far, int nh, int nkv, const float* __restrict__ gate, int ld,
+    float* __restrict__ out, float* __restrict__ part, int first, const DevParams* p, const TreeRows* tree,
+    QsaExactWindow ew) {
+  pdl_trigger();
+  qsa_attend_columns<HD, F, NP, true>(ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, part, first, p,
+                                      tree, ew);
 }
 
 // A prompt pass's BlockUnion (HD 256, G <= 8, FP8 K/V, groups of 4, no rounded host store: launch_prefill_tc): a block
@@ -3194,7 +3167,7 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 // capacity to overflow and no global scratch: a window makes at most 2 * kQsaUnionWindow entries, the ring keeps
 // them until their tile's cells are resolved.  The windows run in parallel over the block's threads, so no group's
 // merge waits on a load of the group before it.  A row past keep reads a group below `base` through group_to_slot,
-// one within keep reads its keys in place (KvRef::slot_of), as resolve_qsa_cell says; where both kinds share a block
+// one within keep reads its keys in place (KvRef::slot_of), as QsaRow::cell says; where both kinds share a block
 // (one block a pass at most) they read the group as two entries.  The rows' trailing partial groups (at most 10
 // consecutive positions over 8 rows) are one last tile, each key kept for exactly the rows whose tail holds it.
 //
@@ -3811,381 +3784,6 @@ __global__ void __launch_bounds__(kQsaUnionRows * 32, 2) k_qsa_attend_prefill_un
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   }
 #endif
-}
-
-// Decode / narrow GQA Split-K selected attention on the tensor cores (KernelOptions::rows_mma; G <= 8, HD 128 or 256):
-// k_qsa_attend_prefill_tc_cols's column split (W = HD / 64 warps, warp w owning columns [64 w, 64 w + 64) of Q, K, V
-// and O; a tile's scores the warps' partial dot products added in shared memory in the fixed order (w0 + w1) +
-// (w2 + w3); 16-key tiles through cp.async ping-pong shared memory; each tile's 16 cells resolved once, two tiles
-// ahead, into a 3-slot ring) over one key split of a row: grid (n, nkv, splits), split s taking the row's tiles
-// [s * per, s * per + per), per = ceil(tiles / splits), so a row's tiles and their order depend on the row's own key
-// count and the layer's splits (qsa_decode_splits: its keep alone), never on the rows beside it (a row's bits are the
-// same at every row count, and a tree's row the bits of decoding its path: q_pos and the cells by tree_depth and
-// tree_slot, as k_qsa_attend_decode_gqa).
-// q and p go into the tensor cores as NP binary16 parts (split_parts, attention_rows_mma's), three by default
-// (33 bits, more than float32's 24).  K and V are binary16 (FP8: their e4m3 bytes made binary16 exactly), so
-// every product is exact and the sums float32.  The query vectors are scaled by 2^sh (their largest |value| below 2^14) and p by 2^14
-// (FP8: p times its key's value scale times 2^(14 - E), E the exponent of the largest value scale of the split's keys
-// so far, the output rescaled exactly when E grows), so the low parts stay normal.
-// Splits > 1: each split writes k_qsa_attend_combine's partial (its maximum, its sum of p, its output unnormalized,
-// the scale undone exactly); an empty split -inf, 0.  One split: the gated output.
-// The split decoder carries the cell ring and both score buffers even for one part. Give every part count the
-// same register budget so the one-part kernel can also keep its per-lane scales in registers.
-template <int HD, kv_storage::KvFormat F, int NP>
-__global__ void __launch_bounds__(HD / 2, 4) k_qsa_attend_decode_tc_cols(
-    SparseIndex ix, const int* __restrict__ selected, const float* __restrict__ q, KvRef kv,
-    const int* __restrict__ group_to_slot, KvRef far, int nh, int nkv, const float* __restrict__ gate, int ld,
-    float* __restrict__ out, float* __restrict__ part, int first, const DevParams* p, const TreeRows* tree,
-    QsaExactWindow ew) {
-  static_assert(HD == 128 || HD == 256, "column-split decode: HD 128 or 256");
-  static_assert(NP >= 1 && NP <= 3, "q and p in 1 to 3 binary16 parts");
-  using kv_storage::KvFormat;
-  constexpr bool FP8 = F == KvFormat::fp8;
-  constexpr bool NV = F == KvFormat::nvfp4;
-  constexpr bool SCALED = F != KvFormat::binary16;
-  pdl_trigger();
-  constexpr int KT = 16;
-  constexpr int CW = 64;
-  constexpr int W = HD / CW;
-  constexpr int KSW = CW / 16;
-  constexpr int LDW = CW + 8;
-  constexpr int kSlotRing = 3;
-
-  // Shared memory as k_qsa_attend_prefill_tc_cols's.
-  constexpr size_t kTile = size_t(KT) * LDW * sizeof(kv16);
-  constexpr size_t kRaw = NV ? (size_t(KT) * (CW / 2)) : (size_t(KT) * CW);
-  constexpr size_t kRbs = NV ? (size_t(KT) * sizeof(uint32_t)) : 0;
-  constexpr size_t kWarpBytes = SCALED ? (kTile + 2 * kRaw + 2 * kRbs + 2 * KT * sizeof(float)) : 2 * kTile;
-  constexpr size_t kSpAt = W * kWarpBytes;
-  constexpr size_t kSlotAt = kSpAt + size_t(2) * W * 32 * sizeof(float4);
-  constexpr size_t kQmxAt = kSlotAt + size_t(kSlotRing) * KT * sizeof(int);
-  constexpr size_t kBytes = kQmxAt + size_t(W) * 8 * sizeof(float);
-  static_assert(kWarpBytes % 16 == 0 && kSpAt % 16 == 0, "16-byte aligned shared memory");
-  __shared__ __align__(16) unsigned char sm[kBytes];
-
-  const int G = nh / nkv;
-  const int local_r = blockIdx.x, r = first + local_r, kvh = blockIdx.y;
-  const int split = blockIdx.z, splits = gridDim.z;
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int g_lane = lane >> 2, t_lane = lane & 3;
-  const int col0 = warp * CW;
-  pdl_wait();
-
-  const int base = p->position;
-  const int q_pos = base + tree_depth(tree, r);
-  const int visible = q_pos + 1;
-  const int groups = visible / ix.group;
-  const int complete = min(groups, ix.keep) * ix.group;
-  const int count = complete + visible % ix.group;
-  const int n_tiles = (count + KT - 1) / KT;
-  const int per = (n_tiles + splits - 1) / splits;
-  const int t_lo = min(n_tiles, split * per);
-  const int t_hi = min(n_tiles, t_lo + per);
-
-  if (t_lo >= t_hi) {
-    if (splits > 1) {
-      for (int idx = threadIdx.x; idx < G * (HD + 2); idx += blockDim.x) {
-        const int h = kvh * G + idx / (HD + 2), e = idx % (HD + 2);
-        part[((size_t(local_r) * nh + h) * splits + split) * (HD + 2) + e] = e == 0 ? -INFINITY : 0.f;
-      }
-    }
-    return;
-  }
-
-  unsigned char* my_sm = sm + size_t(warp) * kWarpBytes;
-  kv16(*Kt)[LDW] = reinterpret_cast<kv16(*)[LDW]>(my_sm);
-  kv16(*Vt)[LDW] = reinterpret_cast<kv16(*)[LDW]>(my_sm + (SCALED ? 0 : kTile));
-  [[maybe_unused]] uint8_t(*Rb_fp8)[KT][CW] = reinterpret_cast<uint8_t(*)[KT][CW]>(my_sm + kTile);
-  [[maybe_unused]] uint8_t(*Rb_nv)[KT][CW / 2] = reinterpret_cast<uint8_t(*)[KT][CW / 2]>(my_sm + kTile);
-  [[maybe_unused]] uint32_t(*Rbs)[KT] = reinterpret_cast<uint32_t(*)[KT]>(my_sm + kTile + 2 * kRaw);
-  float(*Sc)[KT] = reinterpret_cast<float(*)[KT]>(my_sm + kTile + 2 * kRaw + 2 * kRbs);
-  float4(*s_sp)[W][32] = reinterpret_cast<float4(*)[W][32]>(sm + kSpAt);
-  int(*s_slot)[KT] = reinterpret_cast<int(*)[KT]>(sm + kSlotAt);
-  float(*s_qmx)[8] = reinterpret_cast<float(*)[8]>(sm + kQmxAt);
-
-  const int nt = t_hi - t_lo;                        // this split's tiles
-  const int k_lo = t_lo * KT;                        // its first key
-  const int k_end = min(count, t_hi * KT);           // one past its last
-  const int store_lo = ew.host_store ? ew.sink : 0;
-  const int store_hi = ew.host_store ? (q_pos - ew.window) : base;
-  const uint32_t store_len = group_to_slot && store_hi > store_lo ? uint32_t(store_hi - store_lo) : 0u;
-
-  // Key k's cell (0 past the split: its loads zero-fill).
-  auto resolve = [&](int k) {
-    return k < k_end ? resolve_qsa_cell<false>(ix, selected, group_to_slot, kv, local_r, r, base, store_lo, store_len,
-                                               groups, complete, k, tree)
-                     : 0;
-  };
-
-  // This warp's columns of the <= 8 query heads as NP-part MMA B fragments, scaled by 2^sh so max|q| < 2^14 (the max
-  // over all HD columns: each warp's, then the block's).
-  uint32_t bq[NP][KSW][2];
-  int sh = 0;
-  {
-    const bool qok = g_lane < G;
-    float qx[KSW][4];
-    float mx = 0.f;
-    const float* qp = q + (size_t(r) * nh + kvh * G + (qok ? g_lane : 0)) * HD + col0;
-#pragma unroll
-    for (int ks = 0; ks < KSW; ++ks) {
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const int d = 16 * ks + 2 * t_lane + (e & 1) + 8 * (e >> 1);
-        qx[ks][e] = qok ? qp[d] : 0.f;
-        mx = fmaxf(mx, fabsf(qx[ks][e]));
-      }
-    }
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-    if (t_lane == 0) s_qmx[warp][g_lane] = mx;
-    // The split's first two tiles' cells (warp 0: lanes 0..15 its tile 0, 16..31 its tile 1).
-    if (warp == 0) s_slot[lane >> 4][lane & 15] = resolve(k_lo + lane);
-    __syncthreads();
-#pragma unroll
-    for (int w = 0; w < W; ++w) mx = fmaxf(mx, s_qmx[w][g_lane]);
-    int ex = 0;
-    frexpf(mx, &ex);
-    sh = kQsaQueryTop - ex;
-#pragma unroll
-    for (int ks = 0; ks < KSW; ++ks) {
-      __half hq[4][NP];
-#pragma unroll
-      for (int e = 0; e < 4; ++e) split_parts<NP>(ldexpf(qx[ks][e], sh), hq[e]);
-#pragma unroll
-      for (int i = 0; i < NP; ++i) {
-        bq[i][ks][0] = pack_halves(hq[0][i], hq[1][i]);
-        bq[i][ks][1] = pack_halves(hq[2][i], hq[3][i]);
-      }
-    }
-  }
-  const float scale = rsqrtf(float(HD));
-  float cs[2];
-  bool cok[2];
-#pragma unroll
-  for (int j = 0; j < 2; ++j) {
-    cok[j] = 2 * t_lane + j < G;
-    cs[j] = ldexpf(scale, -__shfl_sync(0xffffffffu, sh, 4 * (2 * t_lane + j)));
-  }
-
-  // This warp's columns of the split's tile i's K (buffer 0) or V (buffer 1); cells from the ring.
-  auto issue_load = [&](int i, bool is_v) {
-    const int* slots = s_slot[i % kSlotRing];
-    const int key0 = k_lo + i * KT;
-    const int buf = is_v ? 1 : 0;
-    if constexpr (FP8) {
-      constexpr int kChunks = CW / 16;
-#pragma unroll
-      for (int it = 0; it < KT * kChunks / 32; ++it) {
-        const int x = lane + 32 * it, j = x / kChunks, c = (x % kChunks) * 16;
-        const bool ok = key0 + j < k_end;
-        const int s = slots[j];
-        const uint8_t* src = static_cast<const uint8_t*>(is_v ? (s >= 0 ? kv.v : far.v) : (s >= 0 ? kv.k : far.k));
-        cp_async16(&Rb_fp8[buf][j][c], src + (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + col0 + c, ok);
-      }
-      if (lane < KT) {
-        const bool ok = key0 + lane < k_end;
-        const int s = slots[lane];
-        const float* scales = s >= 0 ? (is_v ? kv.vs : kv.ks) : (is_v ? far.vs : far.ks);
-        cp_async4(&Sc[buf][lane], scales + size_t(s >= 0 ? s : -1 - s) * nkv + kvh, ok);
-      }
-    } else if constexpr (NV) {
-      const size_t pr = size_t(KvRef::nvfp4_row(nkv, HD));
-      const size_t code_bytes = size_t(nkv) * size_t(HD / 2);
-      {
-        const int j = lane >> 1, c = (lane & 1) * 16;
-        const bool ok = key0 + j < k_end;
-        const int s = slots[j];
-        const uint8_t* src = static_cast<const uint8_t*>(is_v ? (s >= 0 ? kv.v : far.v) : (s >= 0 ? kv.k : far.k));
-        const uint8_t* rowp = src + size_t(s >= 0 ? s : -1 - s) * pr;
-        cp_async16(&Rb_nv[buf][j][c], rowp + size_t(kvh) * (HD / 2) + size_t(col0 / 2) + c, ok);
-      }
-      if (lane < KT) {
-        const bool ok = key0 + lane < k_end;
-        const int s = slots[lane];
-        const size_t row_idx = size_t(s >= 0 ? s : -1 - s);
-        const uint8_t* src = static_cast<const uint8_t*>(is_v ? (s >= 0 ? kv.v : far.v) : (s >= 0 ? kv.k : far.k));
-        const uint8_t* rowp = src + row_idx * pr;
-        cp_async4(&Rbs[buf][lane], rowp + code_bytes + size_t(kvh) * (HD / 16) + size_t(warp) * 4, ok);
-        const float* scales = s >= 0 ? (is_v ? kv.vs : kv.ks) : (is_v ? far.vs : far.ks);
-        cp_async4(&Sc[buf][lane], scales + row_idx * nkv + kvh, ok);
-      }
-    } else {
-      kv16(*dst)[LDW] = is_v ? Vt : Kt;
-      constexpr int kChunks = CW / 8;
-#pragma unroll
-      for (int it = 0; it < KT * kChunks / 32; ++it) {
-        const int x = lane + 32 * it, j = x / kChunks, c = (x % kChunks) * 8;
-        const bool ok = key0 + j < k_end;
-        const int s = slots[j];
-        const kv16* src = static_cast<const kv16*>(is_v ? (s >= 0 ? kv.v : far.v) : (s >= 0 ? kv.k : far.k));
-        cp_async16(&dst[j][c], src + (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + col0 + c, ok);
-      }
-    }
-    cp_async_commit();
-  };
-
-  // FP8 / NVFP4: raw buffer `buf` into the warp's kv16 tile (exact in binary16).
-  auto convert_scaled = [&](int buf) {
-    if constexpr (FP8) {
-      constexpr int kChunks = CW / 8;
-#pragma unroll
-      for (int it = 0; it < KT * kChunks / 32; ++it) {
-        const int x = lane + 32 * it, j = x / kChunks, c = (x % kChunks) * 8;
-        const uint2 w = *reinterpret_cast<const uint2*>(&Rb_fp8[buf][j][c]);
-        uint32_t hw[4];
-        e4m3x4_to_f16bits(w.x, hw);
-        e4m3x4_to_f16bits(w.y, hw + 2);
-        *reinterpret_cast<uint4*>(&Kt[j][c]) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
-      }
-      __syncwarp();
-    } else if constexpr (NV) {
-#pragma unroll
-      for (int it = 0; it < 2; ++it) {
-        const int x = lane + 32 * it, j = x >> 2, b = x & 3, c = b * 16;
-        const uint2 cw = *reinterpret_cast<const uint2*>(&Rb_nv[buf][j][b * 8]);
-        const __half2 sv = e4m3_to_f16x2(uint8_t((Rbs[buf][j] >> (8 * b)) & 0xFFu));
-        uint32_t h0[4], h1[4];
-        e2m1x8_to_f16x8(cw.x, h0);
-        e2m1x8_to_f16x8(cw.y, h1);
-        *reinterpret_cast<uint4*>(&Kt[j][c]) =
-            make_uint4(hmul2_bits(h0[0], sv), hmul2_bits(h0[1], sv), hmul2_bits(h0[2], sv), hmul2_bits(h0[3], sv));
-        *reinterpret_cast<uint4*>(&Kt[j][c + 8]) =
-            make_uint4(hmul2_bits(h1[0], sv), hmul2_bits(h1[1], sv), hmul2_bits(h1[2], sv), hmul2_bits(h1[3], sv));
-      }
-      __syncwarp();
-    }
-  };
-
-  float o[KSW][4];
-#pragma unroll
-  for (int mt = 0; mt < KSW; ++mt) o[mt][0] = o[mt][1] = o[mt][2] = o[mt][3] = 0.f;
-  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
-  int ve = INT_MIN;
-
-  issue_load(0, false);
-  for (int i = 0; i < nt; ++i) {
-    const int key0 = k_lo + i * KT;
-    const int sp_buf = i & 1;
-    // Cells of tile i + 2, resolved by one warp (in turn) and published by this tile's barrier.  Its ring slot last
-    // held tile i - 1's, which every warp read before the previous tile's barrier.
-    const bool resolver = warp == i % W && lane < KT && i + 2 < nt;
-    const int ahead = resolver ? resolve(key0 + 2 * KT + lane) : 0;
-
-    issue_load(i, true);  // V of this tile, while K arrives
-    cp_async_wait<1>();
-    __syncwarp();
-    convert_scaled(0);
-
-    // This warp's 64 columns of S^T = K @ Q^T, a chain a part, the parts added from the smallest.
-    float sp[4];
-    {
-      float spp[NP][4];
-#pragma unroll
-      for (int x = 0; x < NP; ++x) spp[x][0] = spp[x][1] = spp[x][2] = spp[x][3] = 0.f;
-#pragma unroll
-      for (int ks = 0; ks < KSW; ++ks) {
-        uint32_t a[4];
-        ldmatrix_x4(a, &Kt[lane & 15][16 * ks + (lane >> 4) * 8]);
-#pragma unroll
-        for (int x = 0; x < NP; ++x) mma_f16(spp[x], a, bq[x][ks]);
-      }
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        float s = spp[NP - 1][e];
-#pragma unroll
-        for (int x = NP - 2; x >= 0; --x) s = __fadd_rn(spp[x][e], s);
-        sp[e] = s;
-      }
-    }
-    float ksc[2] = {1.f, 1.f};
-    if constexpr (SCALED) {
-      ksc[0] = Sc[0][g_lane];
-      ksc[1] = Sc[0][g_lane + 8];
-    }
-    __syncwarp();  // the warp's reads of K (and its scales) done: the next tile's K may land
-    if (i + 1 < nt) issue_load(i + 1, false);
-
-    s_sp[sp_buf][warp][lane] = make_float4(sp[0], sp[1], sp[2], sp[3]);
-    if (resolver) s_slot[(i + 2) % kSlotRing][lane] = ahead;
-    __syncthreads();
-    {
-      float4 t[W];
-#pragma unroll
-      for (int w = 0; w < W; ++w) t[w] = s_sp[sp_buf][w][lane];
-      qsa_reduce_scores(t, sp);
-    }
-
-    QsaProbabilities<SCALED> probs;
-    probs.update(sp, g_lane, key0, k_end, cok, cs, ksc, m, l);
-
-    // V of this tile (the next tile's K may still be in flight).
-    if (i + 1 < nt) cp_async_wait<1>();
-    else cp_async_wait<0>();
-    __syncwarp();
-    convert_scaled(1);
-
-    probs.rescale(g_lane, SCALED ? Sc[1] : nullptr, ve, o);
-
-    // P^T in NP parts as B operands, and this warp's columns of O^T += V^T @ P^T (part 0 first).
-    uint32_t bp[NP][2];
-    {
-      __half hp[4][NP];
-#pragma unroll
-      for (int e = 0; e < 4; ++e) split_parts<NP>(probs.pv[e], hp[e]);
-#pragma unroll
-      for (int x = 0; x < NP; ++x) {
-        bp[x][0] = movmatrix_trans(pack_halves(hp[0][x], hp[1][x]));
-        bp[x][1] = movmatrix_trans(pack_halves(hp[2][x], hp[3][x]));
-      }
-    }
-#pragma unroll
-    for (int mt = 0; mt < KSW; ++mt) {
-      uint32_t a[4];
-      ldmatrix_x4_t(a, &Vt[(lane & 7) + ((lane >> 4) << 3)][16 * mt + ((lane >> 3) & 1) * 8]);
-#pragma unroll
-      for (int x = 0; x < NP; ++x) mma_f16(o[mt], a, bp[x]);
-    }
-    __syncwarp();  // the warp's reads of V done: the next tile's V (scaled: K's conversion) may land
-  }
-
-  // Reduce l[j] across the 8 key-lanes of each column.
-#pragma unroll
-  for (int j = 0; j < 2; ++j)
-#pragma unroll
-    for (int x = 4; x < 32; x <<= 1) l[j] = __fadd_rn(l[j], __shfl_xor_sync(0xffffffffu, l[j], x));
-
-  // The output's scale back: 2^-14, or 2^(E - 14) with scaled (FP8/NVFP4) caches (exact).
-  const float unscale = SCALED ? (ve != INT_MIN ? ldexpf(1.f, ve - kQsaQueryTop) : 0.f) : (1.f / kQsaPScale);
-#pragma unroll
-  for (int j = 0; j < 2; ++j) {
-    if (!cok[j]) continue;
-    const int h = kvh * G + 2 * t_lane + j;
-    if (splits > 1) {
-      const bool live = l[j] > 0.f;
-      float* pr = part + ((size_t(local_r) * nh + h) * splits + split) * (HD + 2);
-      if (warp == 0 && g_lane == 0) {
-        pr[0] = live ? m[j] : -INFINITY;
-        pr[1] = live ? l[j] : 0.f;
-      }
-#pragma unroll
-      for (int mt = 0; mt < KSW; ++mt)
-#pragma unroll
-        for (int half = 0; half < 2; ++half)
-          pr[2 + col0 + 16 * mt + g_lane + 8 * half] = live ? __fmul_rn(o[mt][2 * half + j], unscale) : 0.f;
-    } else {
-      const float inv = l[j] > 0.f ? (unscale / l[j]) : 0.f;
-#pragma unroll
-      for (int mt = 0; mt < KSW; ++mt) {
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-          const int d = col0 + 16 * mt + g_lane + 8 * half;
-          float val = o[mt][2 * half + j] * inv;
-          if (gate) val *= 1.f / (1.f + expf(-gate[size_t(r) * ld + h * HD + d]));
-          out[(size_t(r) * nh + h) * HD + d] = val;
-        }
-      }
-    }
-  }
 }
 
 // The indexers and attention shapes a release build's kernels take (FLYX_TUNE_CANDIDATES off): those of the models with
