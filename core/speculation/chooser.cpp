@@ -410,11 +410,11 @@ void RoundChooser::quote_behind(const RoundChoice& ahead, const plan::FirstOutpu
       const double share = entry_due_[s] / entry_reads_[s];
       if (!lookup_mode_) {
         at->lookup_chance = share;
-      } else if (!ahead.lookup) {
-        at->lookup_chance = 1.0;  // the read before it found the text copying
-      } else {  // the copy goes on through all its drafts and the token after them; else as anywhere
-        const int left = ahead.source_left - (ahead.width + 1);
-        const double on = left > 0 ? copy_reach(copied, ahead.width + 1) : 0.0;
+      } else {
+        // A continuing lookup used its drafts and the token after them. A model round
+        // already in flight when the copy was found consumes at least its first token.
+        const int left = ahead.lookup ? ahead.source_left - (ahead.width + 1) : source_left_ - 1;
+        const double on = left <= 0 ? 0.0 : ahead.lookup ? copy_reach(copied, ahead.width + 1) : 1.0;
         at->lookup_chance = on + (1.0 - on) * share;
         if (on > 0 && left < lookup_widths_->back()) forecast = {left, on / at->lookup_chance};
       }

@@ -684,6 +684,25 @@ void test_lookup_source_ends() {
       }
     }
   }
+  // The first read finds a copy while a second model round is already in flight.
+  for (int left : {1, 2}) {
+    RoundChooser c;
+    c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, &seen, nullptr, nullptr, nullptr, ends);
+    auto text = range(100, 6);
+    append(&text, range(200, left));
+    text.push_back(ends[0]);
+    append(&text, range(300, 20));
+    append(&text, range(100, 5));
+    c.begin(true);
+    const auto first = c.next(text, 0);
+    const auto queued = c.next(text, 1);
+    text.push_back(105);
+    c.result(first, true, 0, text, 1, true);
+    const auto next = behind(c, queued);
+    check(!first.lookup && !queued.lookup && (left == 1 ? next.lookup_chance == 0.0
+                                                        : next.lookup_chance > 0 && next.lookup.tokens <= 2),
+          "the queued model round consumes at least one token of the newly found copy");
+  }
   // The shortest plan cannot pay for a single remaining draft. The next
   // turn would make the same plan look profitable.
   const std::vector<double> dear = {21., 22., 23.};
