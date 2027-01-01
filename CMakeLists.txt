@@ -197,7 +197,9 @@ add_library(flyx_core STATIC
   core/modelfile/gguf_format.cpp
   core/modelfile/gguf_tokenizer.cpp
   core/modelfile/drafter_dir.cpp
+  core/modelfile/lora_adapter.cpp
   core/modelfile/module_pattern.cpp
+  core/modelfile/packed_lora.cpp
   core/modelfile/peft_dir.cpp
   core/tokenizer/added_tokens.cpp
   core/tokenizer/piece_cache.cpp

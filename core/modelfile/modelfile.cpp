@@ -142,7 +142,7 @@ bool fill_safetensors_view(const SafetensorsFile& sf, const nlohmann::json& entr
     v.shape[i] = shape[i];
   }
   uint64_t want = 0;
-  if (!plain_tensor_nbytes(v.dtype, shape, &want) || offsets[1] - offsets[0] != want)
+  if (!tensor_nbytes(v.dtype, shape, &want) || offsets[1] - offsets[0] != want)
     return *err = "byte size does not match shape and dtype", false;
   v.data = sf.map->data() + sf.data_start + offsets[0];
   v.nbytes = offsets[1] - offsets[0];
