@@ -19,6 +19,125 @@ ReplyRules reply_rules(const Request& rq) {
   return rules;
 }
 
+// The request's own fault.
+bool refuse(const std::string& why, PreparedRequest* out, std::string* err) {
+  out->invalid = true;
+  *err = why;
+  return false;
+}
+
+// The prompt's tokens and the places in it worth a checkpoint.
+bool read_prompt(const Engine& e, const Session& s, const Request& rq, const RenderedChat& rc, PreparedRequest* out,
+                 std::string* err) {
+  GenerateRequest& gen = out->gen;
+  if (!rq.chat && !rq.tokens.empty()) {
+    gen.prompt = rq.tokens;
+  } else if (!rc.images.empty()) {
+    return prepare_image_prompt(e, s, rc, out, err);
+  } else {
+    gen.prompt = s.tokenize(rc.text, &rc.literal, &out->tokenized);
+    gen.prompt_encoding = {true, rc.literal};
+  }
+  gen.checkpoints = token_positions(e.tokenizer(), gen.prompt, rc.boundaries);
+  gen.cache_prefixes = token_positions(e.tokenizer(), gen.prompt, rc.cache_prefixes);
+  if (rc.system_end) gen.system_end = token_positions(e.tokenizer(), gen.prompt, {rc.system_end}).front();
+  return true;
+}
+
+// The continuations to score, given as tokens or as texts that follow the prompt's.
+bool read_score(const Engine& e, const Request& rq, const RenderedChat& rc, PreparedRequest* out, std::string* err) {
+  GenerateRequest& gen = out->gen;
+  auto spec = std::make_shared<ScoreSpec>(*rq.score);
+  if (!rq.score_text_continuations.empty()) spec->continuations.clear();
+  const std::vector<TextSpan>* literal = rc.text.empty() ? nullptr : &rc.literal;
+  for (const std::string& text : rq.score_text_continuations)
+    spec->continuations.push_back(tokenize_continuation(e.tokenizer(), rc.text, gen.prompt, literal, text));
+  std::string why;
+  if (!validate_score_spec(*spec, e.model().desc().vocab, int32_t(gen.prompt.size()), e.options().max_ctx, &why))
+    return refuse(why, out, err);
+  gen.score = std::move(spec);
+  return true;
+}
+
+// What is wrong with the log probabilities asked for; empty: nothing.
+std::string logprobs_refused(const GenerateRequest& gen) {
+  if (gen.top_logprobs < 0 || gen.top_logprobs > FLYX_MAX_TOP_LOGPROBS)
+    return "top_logprobs must be between 0 and " + std::to_string(FLYX_MAX_TOP_LOGPROBS);
+  if (gen.top_logprobs > 0 && !gen.logprobs) return "top_logprobs requires logprobs=true";
+  const auto on = [](float v) { return std::isfinite(v) && v > 0.f; };
+  if (!gen.prefill_only && gen.logprobs && (on(gen.sampling.accept_min_p) || on(gen.sampling.accept_typical)))
+    return "logprobs cannot be combined with accept_min_p or accept_typical";
+  return "";
+}
+
+bool call_required(const ReplyRules& rules) {
+  return rules.tools == ReplyRules::kRequired || rules.tools == ReplyRules::kForced;
+}
+
+// What is wrong with the reply asked for, whatever the format can constrain; empty: nothing.  The API readers refuse
+// the same before a request is queued (in rules_from_openai's order: the forced function first); this refuses it for
+// the C API's requests too.
+std::string rules_refused(const Request& rq) {
+  const bool call = call_required(rq.rules);
+  if (rq.rules.tools == ReplyRules::kForced && !has_tool(rq.tools, rq.rules.forced))
+    return "tool_choice names the function '" + rq.rules.forced + "', which is not among the tools";
+  if (call && rq.tools.empty()) return "tool_choice requires a tool call, but no tools are given";
+  if (call && !has_function(rq.tools))
+    return "tool_choice requires a tool call, but none of the tools is a function";
+  if (call && rq.rules.json) return "a tool call required by tool_choice cannot be combined with a JSON answer";
+  return "";
+}
+
+// Why there is no grammar for what the request needs: the format writes none (harmony's replies), or a call is
+// required of tools none of which a reply in it can call (a name its calls cannot hold), or forced to such a one.
+std::string not_constrained(const ChatTemplate& chat, const ReplyRules& rules) {
+  if (!chat.writes_reply_grammars())
+    return rules.json ? "this model's reply format cannot constrain a JSON answer"
+                      : "this model's reply format cannot constrain a required tool call";
+  if (rules.tools == ReplyRules::kForced)
+    return "tool_choice names the function '" + rules.forced + "', which this model's reply format cannot call";
+  return "none of the tools can be called in this model's reply format";
+}
+
+// The grammar the reply must match: tool calls in the format's syntax with arguments that fit their schemas,
+// tool_choice, a JSON answer (core/grammar).
+bool make_grammar(Engine& e, const Request& rq, const RenderedChat& rc, PreparedRequest* out, std::string* err) {
+  const bool must = call_required(rq.rules) || rq.rules.json;
+  const std::string tag = e.chat().reply_grammar(rq.tools, reply_rules(rq), rc);
+  if (tag.empty()) return !must || refuse(not_constrained(e.chat(), rq.rules), out, err);
+  const double start = os::now_ms();
+  std::string why;
+  out->grammar = e.grammar().matcher(tag, &why, &out->grammar_cached);
+  out->grammar_ms = os::now_ms() - start;
+  out->gen.grammar = out->grammar.get();
+  if (out->grammar) return true;
+  if (!must) {
+    out->unconstrained = why;
+    return true;
+  }
+  out->invalid = e.grammar().ready();  // the compiler is there: what it was given is at fault
+  *err = why;
+  return false;
+}
+
+// A thinking budget: the format's markers as the model's tokenizer writes them, special tokens read (Inkling-2's
+// and harmony's are control tokens), so that what is counted and written is the model's own, never a number fixed
+// here; and what a spent budget refuses, made at load (Engine::thinking_refusals), as the reply's parser reads it:
+// whether the reply may call tools (the request offers some).
+void take_thinking_budget(const Engine& e, const Request& rq, const RenderedChat& rc, GenerateRequest* gen) {
+  std::string open, close;
+  if (rq.thinking_budget < 0 || !e.chat().thinking_markers(&open, &close)) return;
+  const auto tokens = [&](const std::string& text) {
+    const std::vector<TextSpan> all = {{0, text.size()}};
+    return e.tokenizer().encode(text, &all);
+  };
+  gen->thinking_budget = rq.thinking_budget;
+  gen->thinking_open = tokens(open);
+  gen->thinking_close = tokens(close);
+  gen->thinking_inside = rc.in_reasoning;
+  gen->thinking_refusals = e.thinking_refusals(rq.rules.tools != ReplyRules::kNone && !rq.tools.empty());
+}
+
 }  // namespace
 
 bool render_request(const ChatTemplate& chat, const Tokenizer& tok, const Request& rq, RenderedChat* out,
@@ -86,151 +205,32 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
   gen.prefill_chunk_override = rq.prefill_chunk_override;
   gen.uniform_decode_experts = rq.uniform_decode_experts;
   gen.prefix_reuse = rq.prefix_reuse;
-  if (!rq.chat && !rq.tokens.empty()) {
-    gen.prompt = rq.tokens;
-    gen.checkpoints = token_positions(e.tokenizer(), gen.prompt, rc.boundaries);
-    gen.cache_prefixes = token_positions(e.tokenizer(), gen.prompt, rc.cache_prefixes);
-    if (rc.system_end) gen.system_end = token_positions(e.tokenizer(), gen.prompt, {rc.system_end}).front();
-  } else if (!rc.images.empty()) {
-    if (!prepare_image_prompt(e, s, rc, out, err)) return false;
-  } else {
-    gen.prompt = s.tokenize(rc.text, &rc.literal, &out->tokenized);
-    gen.prompt_encoding = {true, rc.literal};
-    gen.checkpoints = token_positions(e.tokenizer(), gen.prompt, rc.boundaries);
-    gen.cache_prefixes = token_positions(e.tokenizer(), gen.prompt, rc.cache_prefixes);
-    if (rc.system_end) gen.system_end = token_positions(e.tokenizer(), gen.prompt, {rc.system_end}).front();
-  }
+  if (!read_prompt(e, s, rq, rc, out, err)) return false;
   // A question: keep the checkpoint where it ends through the tool calls that follow.
   if (rq.chat && !rq.messages.empty() && rq.messages.back().role == "user" && !gen.checkpoints.empty())
     gen.keep_checkpoint = gen.checkpoints.back();
-  const int32_t vocab = e.model().desc().vocab;
-  if (rq.capture || rq.score || !rq.tokens.empty()) {
-    for (int32_t id : gen.prompt) {
-      if (id < 0 || id >= vocab) {
-        out->invalid = true;
-        *err = "prompt token " + std::to_string(id) + " out of range [0, " + std::to_string(vocab) + ")";
-        return false;
-      }
-    }
-  }
-  if (rq.capture) {
-    if (!ActivationCapturePlan::build(e.model(), *rq.capture, static_cast<int32_t>(gen.prompt.size()), &gen.capture,
-                                      err)) {
-      out->invalid = true;
-      return false;
-    }
+  if (rq.capture || rq.score || !rq.tokens.empty())
+    for (const int32_t id : gen.prompt)
+      if (const int32_t vocab = e.model().desc().vocab; id < 0 || id >= vocab)
+        return refuse("prompt token " + std::to_string(id) + " out of range [0, " + std::to_string(vocab) + ")", out,
+                      err);
+  if (rq.capture || rq.score) {  // a prompt read for what it shows, without a reply
     gen.prefill_only = true;
-    return true;
-  }
-  if (rq.score) {
-    auto spec = std::make_shared<ScoreSpec>(*rq.score);
-    if (!rq.score_text_continuations.empty()) {
-      spec->continuations.clear();
-      spec->continuations.reserve(rq.score_text_continuations.size());
-      const std::vector<TextSpan>* lit = rc.text.empty() ? nullptr : &rc.literal;
-      for (const std::string& cont : rq.score_text_continuations) {
-        spec->continuations.push_back(tokenize_continuation(e.tokenizer(), rc.text, gen.prompt, lit, cont));
-      }
-    }
-    if (!validate_score_spec(*spec, vocab, static_cast<int32_t>(gen.prompt.size()), e.options().max_ctx, err)) {
-      out->invalid = true;
-      return false;
-    }
-    gen.score = std::move(spec);
-    gen.prefill_only = true;
-    return true;
-  }
-  if (gen.top_logprobs < 0 || gen.top_logprobs > FLYX_MAX_TOP_LOGPROBS) {
-    out->invalid = true;
-    *err = "top_logprobs must be between 0 and " + std::to_string(FLYX_MAX_TOP_LOGPROBS);
-    return false;
-  }
-  if (gen.top_logprobs > 0 && !gen.logprobs) {
-    out->invalid = true;
-    *err = "top_logprobs requires logprobs=true";
-    return false;
-  }
-  if (!gen.prefill_only && gen.logprobs &&
-      ((std::isfinite(gen.sampling.accept_min_p) && gen.sampling.accept_min_p > 0.f) ||
-       (std::isfinite(gen.sampling.accept_typical) && gen.sampling.accept_typical > 0.f))) {
-    out->invalid = true;
-    *err = "logprobs cannot be combined with accept_min_p or accept_typical";
-    return false;
-  }
-  if (!rq.chat || gen.prefill_only) return true;
-  // A thinking budget of 0: the request's fault, refused before anything is made ready, for every API's chat request
-  // (the server's, the C API's and the CLI's come this way) and whether the format has thinking markers or not.
-  // Generation::start refuses it in a GenerateRequest given to generate() without this step.
-  if (rq.thinking_budget == 0) return out->invalid = true, *err = kZeroThinkingBudget, false;
-
-  // A tool call required of a request with no function among its tools, or forced to a function not among them: the
-  // request's own fault, whatever the format can constrain (in rules_from_openai's order: the forced function first).
-  // The API readers refuse both before a request is queued; this refuses them for the C API's requests too.
-  const bool call = rq.rules.tools == ReplyRules::kRequired || rq.rules.tools == ReplyRules::kForced;
-  if (rq.rules.tools == ReplyRules::kForced && !has_tool(rq.tools, rq.rules.forced)) {
-    out->invalid = true;
-    return *err = "tool_choice names the function '" + rq.rules.forced + "', which is not among the tools", false;
-  }
-  if (call && !has_function(rq.tools)) {
-    out->invalid = true;
-    return *err = rq.tools.empty() ? "tool_choice requires a tool call, but no tools are given"
-                                   : "tool_choice requires a tool call, but none of the tools is a function",
-           false;
-  }
-  // A call required and a JSON answer: a reply is one or the other (the API readers refuse the two together, in their
-  // names for them), refused here before any format is asked, whether its grammars hold tool calls or not.
-  if (call && rq.rules.json) {
-    out->invalid = true;
-    return *err = "a tool call required by tool_choice cannot be combined with a JSON answer", false;
-  }
-  // The grammar the reply must match: tool calls in the format's syntax with
-  // arguments that fit their schemas, tool_choice, a JSON answer (core/grammar).
-  const std::string tag = e.chat().reply_grammar(rq.tools, reply_rules(rq), rc);
-  const bool must = call || rq.rules.json;
-  // No grammar for what the request needs: the format writes none (harmony's replies), or a call is required of tools
-  // none of which a reply in it can call (a name its calls cannot hold), forced to one it cannot call.
-  if (tag.empty() && must) {
-    out->invalid = true;
-    if (e.chat().writes_reply_grammars())
-      return *err = rq.rules.tools == ReplyRules::kForced
-                        ? "tool_choice names the function '" + rq.rules.forced +
-                              "', which this model's reply format cannot call"
-                        : std::string("none of the tools can be called in this model's reply format"),
-             false;
-    return *err = rq.rules.json ? "this model's reply format cannot constrain a JSON answer"
-                                : "this model's reply format cannot constrain a required tool call",
-           false;
-  }
-  if (!tag.empty()) {
-    const double t0 = os::now_ms();
+    if (rq.score && !rq.capture) return read_score(e, rq, rc, out, err);
     std::string why;
-    out->grammar = e.grammar().matcher(tag, &why, &out->grammar_cached);
-    out->grammar_ms = os::now_ms() - t0;
-    if (!out->grammar) {
-      if (must) {
-        out->invalid = e.grammar().ready();  // the compiler is there: what it was given is at fault
-        return *err = why, false;
-      }
-      out->unconstrained = why;
-    }
+    return ActivationCapturePlan::build(e.model(), *rq.capture, int32_t(gen.prompt.size()), &gen.capture, &why) ||
+           refuse(why, out, err);
   }
-  gen.grammar = out->grammar.get();
-  // A thinking budget: the format's markers as the model's tokenizer writes them, special tokens read (Inkling-2's
-  // and harmony's are control tokens), so that what is counted and written is the model's own, never a number fixed
-  // here; and what a spent budget refuses, made at load (Engine::thinking_refusals), as the reply's parser reads it:
-  // whether the reply may call tools (the request offers some).
-  std::string open, close;
-  if (rq.thinking_budget >= 0 && e.chat().thinking_markers(&open, &close)) {
-    auto tokens = [&](const std::string& text) {
-      const std::vector<TextSpan> all = {{0, text.size()}};
-      return e.tokenizer().encode(text, &all);
-    };
-    gen.thinking_budget = rq.thinking_budget;
-    gen.thinking_open = tokens(open);
-    gen.thinking_close = tokens(close);
-    gen.thinking_inside = rc.in_reasoning;
-    gen.thinking_refusals = e.thinking_refusals(rq.rules.tools != ReplyRules::kNone && !rq.tools.empty());
-  }
+  if (const std::string why = logprobs_refused(gen); !why.empty()) return refuse(why, out, err);
+  if (!rq.chat || gen.prefill_only) return true;
+
+  // A thinking budget of 0: refused before anything is made ready, for every API's chat request (the server's, the C
+  // API's and the CLI's come this way) and whether the format has thinking markers or not.  Generation::start refuses
+  // it in a GenerateRequest given to generate() without this step.
+  if (rq.thinking_budget == 0) return refuse(kZeroThinkingBudget, out, err);
+  if (const std::string why = rules_refused(rq); !why.empty()) return refuse(why, out, err);
+  if (!make_grammar(e, rq, rc, out, err)) return false;
+  take_thinking_budget(e, rq, rc, &gen);
   if (rq.split_output)
     out->parser = e.chat().parser(rc, rq.rules.tools == ReplyRules::kNone ? nullptr : &rq.tools);
   return true;
