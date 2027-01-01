@@ -30,7 +30,8 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
                              const std::vector<int>* trunks, const std::vector<double>* lookup_cost_ms,
                              const std::vector<std::vector<int>>* adaptive_checkpoints,
                              SharedTokens* shared, const RoundCostModel* costs, const RoundCosts* lookup_costs,
-                             const std::vector<int>* trained_chains) {
+                             const std::vector<int>* trained_chains, std::span<const int32_t> source_ends) {
+  source_ends_ = source_ends;
   widths_ = widths;
   drafters_ = drafters;
   lookup_widths_ = lookup_widths;
@@ -208,9 +209,18 @@ void RoundChooser::note_entry(bool due, bool probe) {
 int RoundChooser::propose(const std::vector<int32_t>& tokens) {
   lookup_.sync(tokens);
   int max_lookup = -1;
-  if (lookup_.propose(tokens, lookup_widths_->back(), &proposal_) > 0)
+  source_left_ = INT_MAX;
+  if (lookup_.propose(tokens, lookup_widths_->back(), &proposal_) > 0) {
+    // Price the text up to the source turn's end plus the verifier's token. A
+    // wider round can still pay for that prefix, so keep its drafts intact.
+    const auto end = std::find_first_of(proposal_.begin(), proposal_.end(), source_ends_.begin(), source_ends_.end());
+    if (end == proposal_.begin())
+      proposal_.clear();
+    else if (end != proposal_.end())
+      source_left_ = int(end - proposal_.begin());
     for (size_t k = 0; k < lookup_widths_->size(); ++k)
       if ((*lookup_widths_)[k] <= static_cast<int>(proposal_.size())) max_lookup = static_cast<int>(k);
+  }
   proposal_copied_ = lookup_.copied();
   shadow_ = proposal_;
   shadow_at_ = proposal_.empty() ? 0 : tokens.size();
@@ -219,7 +229,8 @@ int RoundChooser::propose(const std::vector<int32_t>& tokens) {
 }
 
 double RoundChooser::lookup_tokens(size_t k, bool probe) const {
-  return copy_tokens(probe ? LookupDrafter::kCopyMost : proposal_copied_, (*lookup_widths_)[k]);
+  return copy_tokens(probe ? LookupDrafter::kCopyMost : proposal_copied_,
+                     std::min(source_left_, (*lookup_widths_)[k]));
 }
 
 double RoundChooser::copy_tokens(int copied, int drafts) const {
@@ -251,7 +262,7 @@ double RoundChooser::lookup_cost(size_t k, int context) const {
 plan::RoundQuote RoundChooser::lookup_quote(size_t k, bool before_read) const {
   const double ms = lookup_cost(k, context_);
   if (!before_read) return {ms, lookup_tokens(k)};
-  if (!expects_new_match()) return {ms, lookup_tokens(k, true)};
+  if (!expects_new_match()) return {ms, copy_tokens(LookupDrafter::kCopyMost, (*lookup_widths_)[k])};
   // A new match need not continue a long copy. Count the shortest global match once beside the entries seen.
   const int width = (*lookup_widths_)[k];
   double tokens = copy_tokens(LookupDrafter::kMinN, width), weight = 1.0;
@@ -272,7 +283,7 @@ int RoundChooser::lookup_pick(int max_lookup, bool before_read) const {
 int RoundChooser::lookup_price_probe(int look, int max_lookup, double rate, double drafted) const {
   // Require a whole n-gram of verified matches, even if a long suffix of the prompt already repeats.
   // Only solo, automatically chosen rounds with a clock can teach the engine a price.
-  const int matched = std::min(confirmed_copy_, proposal_copied_);
+  const int matched = std::min({confirmed_copy_, proposal_copied_, source_left_});
   if (matched < LookupDrafter::kMaxN || !lookup_costs_ || !lookup_costs_->learns() || size_t(look) >= lookup_costs_->size() ||
       await_clock_ || priced_.shared || plain_ == SIZE_MAX || widths_->size() == 1 || !cycle_.empty())
     return -1;
@@ -280,7 +291,7 @@ int RoundChooser::lookup_price_probe(int look, int max_lookup, double rate, doub
   // copy must pay at today's price and the predicted loss must fit the time of the verified continuation.
   if (matched < FLYX_MAX_ROWS) {
     const int w = (*lookup_widths_)[size_t(look)];
-    if (checked_width_ || rate >= drafted || w >= FLYX_MAX_ROWS || w > proposal_copied_) return -1;
+    if (checked_width_ || rate >= drafted || w >= FLYX_MAX_ROWS || w > std::min(proposal_copied_, source_left_)) return -1;
     const double ms = lookup_cost(size_t(look), context_);
     return ms * drafted <= w + 1 && ms * (drafted - rate) <= matched ? look : -1;
   }
@@ -338,15 +349,15 @@ RoundChooser::LookupChoice RoundChooser::lookup_due(int max_lookup) const {
     return {.index = trial, .last = max_lookup, .measure = true};
   if (plan::lookup_pays(proposed, current)) return {.index = look, .last = max_lookup};
   if (!probe_due_) return {};
-  int widest = look;  // the widest narrow width: a copy is put to the test in one round
+  int widest = -1;  // probe only a narrow width the source can fill
   for (int k = 0; k <= max_lookup; ++k)
-    if ((*lookup_widths_)[size_t(k)] <= FLYX_MAX_ROWS - 1) widest = k;
-  return {.index = widest, .last = max_lookup, .probe = true};
+    if ((*lookup_widths_)[size_t(k)] <= std::min(source_left_, FLYX_MAX_ROWS - 1)) widest = k;
+  return {.index = widest, .last = max_lookup, .probe = widest >= 0};
 }
 
 double RoundChooser::reaches(const RoundChoice& round, int tokens, int copied) const {
   if (tokens <= 1) return 1.0;
-  if (tokens - 1 > round.width) return 0.0;
+  if (tokens - 1 > std::min(round.width, round.source_left)) return 0.0;
   return round.lookup ? copy_reach(copied, tokens - 1) : spec_.chain_accepted(round.drafter, tokens - 1);
 }
 
@@ -382,7 +393,8 @@ void RoundChooser::quote_behind(const RoundChoice& ahead, const plan::FirstOutpu
     const int widest = lookup_limit(static_cast<int>(lookup_widths_->size()) - 1, matched, at->behind.ms);
     if (widest < 0) return;
     at->lookup = lookup_quote(size_t(lookup_pick(widest, true)), true);
-    const double gives = ahead.lookup ? copy_tokens(copied, ahead.width) : spec_.round_tokens(rated_as(ahead));
+    const double gives = ahead.lookup ? copy_tokens(copied, std::min(ahead.width, ahead.source_left))
+                                      : spec_.round_tokens(rated_as(ahead));
     if (looks_up(size_t(context_) + size_t(std::ceil(gives))) && lookup_widths_->front() + 1 <= room_) {
       const size_t s = first_read_ ? 0 : 1;
       const double share = entry_due_[s] / entry_reads_[s];
@@ -391,7 +403,7 @@ void RoundChooser::quote_behind(const RoundChoice& ahead, const plan::FirstOutpu
       } else if (!ahead.lookup) {
         at->lookup_chance = 1.0;  // the read before it found the text copying
       } else {  // the copy goes on through all its drafts and the token after them; else as anywhere
-        const double on = copy_reach(copied, ahead.width + 1);
+        const double on = ahead.width + 1 < ahead.source_left ? copy_reach(copied, ahead.width + 1) : 0.0;
         at->lookup_chance = on + (1.0 - on) * share;
       }
     }
@@ -555,7 +567,7 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
       const bool wide = w > FLYX_MAX_ROWS - 1;
       if (wide && k != look) continue;
       const RoundChoice choice{.lookup = true, .index = size_t(k), .width = w,
-                               .measure_lookup = due.measure && k == look};
+                               .measure_lookup = due.measure && k == look, .source_left = source_left_};
       out->push_back({choice, lookup_tokens(size_t(k), due.probe), lookup_cost(size_t(k), context_), !wide, k == look});
     }
     if (!cycle_.empty()) return;

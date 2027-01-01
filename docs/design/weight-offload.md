@@ -250,7 +250,8 @@ a lookup round due is counted over the engine's replies, the read of a reply's f
 For a new match later in the reply the planner keeps the lengths of earlier matches in this reply. At each width it
 prices them again with the latest acceptance estimates, counting one shortest global match as a prior. The first read,
 a probe and a continuing copy still use the yield of a long copy. Once the proposal is in hand its actual match length
-sets the expectation.
+sets the expectation. A match that runs into an end token of the source turn counts only the drafts before it and
+the verifier's own token. A wider round can still win on the value of that prefix.
 
 A repeated passage can help the model drafter too. When a model round runs where lookup had a new match, the
 planner observes what that plan gave at the same position. An adaptive stop counts what it gave, up to the width

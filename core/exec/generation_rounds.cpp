@@ -139,7 +139,7 @@ void Generation::begin_rounds(bool more) {
     for (size_t d = 0; d < trained_chains.size(); ++d) trained_chains[d] = e_->model().block_drafts(int(d));
     rounds.configure(&e_->widths(), &e_->round_drafters(), &e_->round_ms(), &e_->lookup_widths(), &e_->round_trunks(),
                      &e_->lookup_ms(), &e_->adaptive_checkpoints(), e_->round_tokens(), &e_->round_costs(),
-                     &e_->lookup_costs(), &trained_chains);
+                     &e_->lookup_costs(), &trained_chains, e_->eos());
   }
   // The reference for grammar tests masks every round's first token, one round at a time.
   every_ = req_.grammar && req_.grammar_reference;

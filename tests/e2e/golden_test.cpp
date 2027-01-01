@@ -5157,7 +5157,7 @@ int main(int argc, char** argv) {
         for (size_t d = 0; d < chains.size(); ++d) chains[d] = e->model().block_drafts(int(d));
         s.rounds().configure(&e->widths(), &e->round_drafters(), &e->round_ms(), &e->lookup_widths(),
                              &e->round_trunks(), &least, &e->adaptive_checkpoints(), e->round_tokens(),
-                             &e->round_costs(), nullptr, &chains);
+                             &e->round_costs(), nullptr, &chains, e->eos());
       };
       for (auto sp_cfg : {SamplingParams{0.f, 1.f, 0, 0}, SamplingParams{1.0f, 0.9f, 40, 77}}) {
         const std::string mode = sp_cfg.temperature > 0 ? "sampled" : "greedy";

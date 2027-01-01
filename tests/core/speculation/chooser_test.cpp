@@ -632,6 +632,58 @@ void test_copy_entry() {
   }
 }
 
+// The same match can lead into a new turn or continue through a passage.
+void test_lookup_source_ends() {
+  const std::vector<int> widths = {0}, drafters = {-1}, lookup = {3, 7, 15};
+  const std::vector<double> costs = {10.}, prices = {2., 2., 2.};
+  const std::array<int32_t, 2> ends = {5000, 5001};
+  const auto match = range(100, 12);
+  SharedTokens seen;
+  seen.resize(widths.size());
+  seen.lookup_entry_add(true, 0, 1., 1., 0.);  // no unrelated match expected
+  for (const int left : {0, 1, 3, 6, 7, 8, 9, 14, 15, 20}) {
+    RoundChooser c;
+    c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, &seen, nullptr, nullptr, nullptr, ends);
+    auto text = match;
+    append(&text, range(200, left));
+    text.push_back(ends[size_t(left % 2)]);
+    append(&text, range(300, 20));
+    append(&text, match);
+    c.begin(true);
+    std::vector<RoundCandidate> candidates;
+    c.candidates(text, 0, &candidates);
+    const int expected = left > 7 ? 15 : left > 3 ? 7 : left > 0 ? 3 : 0;
+    check(!candidates.empty(), "a source end still leaves a round to launch");
+    for (const auto& r : candidates) {
+      if (r.preferred)
+        check(r.choice.width == expected, "at equal cost use the narrowest width covering the source prefix");
+      if (r.choice.lookup)
+        check(r.expected_tokens <= left + 1, "the next turn adds no tokens to a lookup quote");
+    }
+    if (left == 8 || left == 9) {
+      const auto seven = std::find_if(candidates.begin(), candidates.end(),
+                                      [](const auto& r) { return r.choice.width == 7; });
+      check(seven != candidates.end(), "the narrower plan is available for batching");
+      if (seven == candidates.end()) continue;
+      c.commit(seven->choice, 0);
+      check((behind(c, seven->choice).lookup_chance > 0) == (left == 9),
+            "the bonus token can exhaust the source before another lookup");
+    }
+  }
+  // The shortest plan cannot pay for a single remaining draft. The next
+  // turn would make the same plan look profitable.
+  const std::vector<double> dear = {21., 22., 23.};
+  RoundChooser c;
+  c.configure(&widths, &drafters, &costs, &lookup, nullptr, &dear, nullptr, nullptr, nullptr, nullptr, nullptr, ends);
+  auto text = match;
+  text.push_back(200);
+  text.push_back(ends[0]);
+  append(&text, range(300, 20));
+  append(&text, match);
+  c.begin(true);
+  check(!c.next(text, 0).lookup, "do not spend a lookup round on the following turn");
+}
+
 // A model round already in flight when the first match appeared gets to show what it gives there.
 void test_model_on_match() {
   const std::vector<int> widths = {0, 15}, drafters = {-1, 0}, lookup = {15};
@@ -810,6 +862,7 @@ void test_shadow_copy() {
 int main() {
   test_step_prices();
   test_lookup_prices();
+  test_lookup_source_ends();
   test_shadow_copy();
   test_model_on_match();
   test_copy_entry();

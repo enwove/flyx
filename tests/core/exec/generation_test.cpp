@@ -2101,7 +2101,7 @@ void configure_rounds(Session& s, Engine& engine, const RecordedReply& asked) {
                        &engine.lookup_widths(), &engine.round_trunks(),
                        asked.lookup_ms ? asked.lookup_ms : &engine.lookup_ms(), &engine.adaptive_checkpoints(),
                        asked.seen ? asked.seen : engine.round_tokens(), asked.round_ms ? nullptr : &engine.round_costs(),
-                       asked.lookup_ms ? nullptr : &engine.lookup_costs(), &chains);
+                       asked.lookup_ms ? nullptr : &engine.lookup_costs(), &chains, engine.eos());
 }
 std::vector<int32_t> recorded_reply(Engine& engine, const std::vector<int32_t>& prompt, int max_new,
                                     const RecordedReply& asked, GenerateResult* res) {

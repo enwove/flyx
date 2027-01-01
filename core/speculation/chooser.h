@@ -73,6 +73,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -100,6 +101,7 @@ struct RoundChoice {
   bool adaptive = false;  // run the drafter's intra-round adaptive stopping plan
   int retry_width = 0;    // checkpoint offered a lower price on this launch only
   bool measure_lookup = false;  // time this width on a verified copy
+  int source_left = INT_MAX;    // lookup drafts before the source turn ends
 
   // An adaptive round's work is the fixed plan's of the drafts it verified where it drafted those only: a step
   // drafter's (FLYX_STOP_STEP).  A block drafter's pays for its whole block whatever it verifies (none of it
@@ -149,14 +151,16 @@ class RoundChooser {
   // costs, which are then not read (null: those).  trained_chains[d]: the drafts one pass of drafter d
   // drafts as it was trained (Model::block_drafts), the width a round of it
   // must reach to start a run (copied; null or past its end: no runs for that
-  // drafter).  The other vectors and the models must outlive the chooser.
+  // drafter).  source_ends: the model's sequence and turn ends.
+  // The other vectors, source_ends and the models must outlive the chooser.
   // Starts the acceptance history over.
   void configure(const std::vector<int>* widths, const std::vector<int>* drafters, const std::vector<double>* cost_ms,
                  const std::vector<int>* lookup_widths, const std::vector<int>* trunks = nullptr,
                  const std::vector<double>* lookup_cost_ms = nullptr,
                  const std::vector<std::vector<int>>* adaptive_checkpoints = nullptr,
                  SharedTokens* shared = nullptr, const RoundCostModel* costs = nullptr,
-                 const RoundCosts* lookup_costs = nullptr, const std::vector<int>* trained_chains = nullptr);
+                 const RoundCosts* lookup_costs = nullptr, const std::vector<int>* trained_chains = nullptr,
+                 std::span<const int32_t> source_ends = {});
   bool configured() const { return widths_ != nullptr; }
   // Diagnostics: writes one JSON record per decision and result to this stream.
   void trace_to(std::FILE* stream) { trace_ = stream; }
@@ -316,6 +320,7 @@ class RoundChooser {
   double shared_tokens(size_t i, bool plain) const;
 
   SpecController spec_;
+  std::span<const int32_t> source_ends_;
   LookupDrafter lookup_;
   std::vector<ConfidenceStopper> stoppers_;
   // Per drafter: its narrowest round of at least one draft that may share a round of several sessions (-1: none; no
@@ -402,6 +407,7 @@ class RoundChooser {
   // The proposal at the end of `tokens` (proposal_), the shadow until the tokens after it are read; returns the widest
   // lookup width it fills (-1: none).
   int propose(const std::vector<int32_t>& tokens);
+  int source_left_ = INT_MAX;
   int proposal_copied_ = 0;  // LookupDrafter::copied() of proposal_
   int launched_copied_ = 0;  // of the lookup round in flight (one at most)
   // The proposal where the last round was read (or the last candidates() ran with none in flight), held against the
