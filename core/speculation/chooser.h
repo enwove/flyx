@@ -353,6 +353,7 @@ class RoundChooser {
   size_t shadow_at_ = 0;  // the sequence's length it was made at (0: none)
   int shadow_copied_ = 0;
   int confirmed_copy_ = 0;  // consecutive drafts verified in this reply, including by the shadow
+  bool copied_round_ = false;  // at least one lookup accepted whole in this reply, timed or not
   int checked_width_ = 0;   // widest lookup tried on a verified copy in this reply, even if untimed
   size_t copy_index_ = 0;
   double copy_ms_ = 0;  // last fully accepted lookup, for the next choice on this copy only
@@ -366,7 +367,7 @@ class RoundChooser {
   // The lookup width to launch where the proposal fills widths up to max_lookup: the narrow one (at most
   // FLYX_MAX_ROWS - 1 drafts; plans.h given_widths) expected to give the most tokens a millisecond, or a wide one
   // expected to give more once wide rounds are ready (wide_ready).
-  int lookup_pick(int max_lookup) const;
+  int lookup_pick(int max_lookup, double draft_ms) const;
   // One width to time on a confirmed copy, or -1 to keep the best round at current prices.
   int lookup_price_probe(int look, int max_lookup, double rate, double drafted) const;
   // The lookup width to launch at context_ where the proposal fills widths up to max_lookup: lookup_pick's where it

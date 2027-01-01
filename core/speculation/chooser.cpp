@@ -107,6 +107,7 @@ void RoundChooser::begin(bool lookup, bool wide, bool adaptive) {
   for (RunState& rs : runs_) rs = RunState{};  // each reply judges its own text
   full_runs_ = wide_rounds_ = 0;
   confirmed_copy_ = checked_width_ = 0;
+  copied_round_ = false;
   copy_ms_ = 0;
   wide_need_ = kWideNeed;
   wide_tokens_ = wide_ms_ = 0;
@@ -206,11 +207,17 @@ double RoundChooser::lookup_cost(size_t k) const {
   return 1.0 + 0.02 * (*lookup_widths_)[k];  // before any timing: a row costs little beside the weights
 }
 
-int RoundChooser::lookup_pick(int max_lookup) const {
+int RoundChooser::lookup_pick(int max_lookup, double draft_ms) const {
+  // A whole copy round raises the chances for other proposals too. Before spending more than
+  // a model round on any width, require that much continuation on the current proposal.
+  const int matched = std::min(confirmed_copy_, proposal_copied_);
   int pref = -1;
   for (int k = 0; k <= max_lookup; ++k) {
     const int w = (*lookup_widths_)[size_t(k)];
     if (w >= FLYX_MAX_ROWS && !wide_ready()) break;  // widths ascend
+    if (copied_round_ && w > matched && lookup_costs_ && !priced_.shared && cycle_.empty() &&
+        lookup_cost(size_t(k)) > draft_ms)
+      continue;
     if (pref < 0 || lookup_rate(size_t(k)) > lookup_rate(size_t(pref))) pref = k;
   }
   return pref;
@@ -250,10 +257,12 @@ int RoundChooser::lookup_price_probe(int look, int max_lookup, double rate, doub
 
 int RoundChooser::lookup_due(int max_lookup, bool* probe) const {
   *probe = false;
-  const int look = lookup_pick(max_lookup);
-  if (look < 0) return -1;
+  if (max_lookup < 0) return -1;
   const size_t i = static_cast<size_t>(spec_.preview(context_, FLYX_MAX_ROWS - 1, true));
-  const double drafted = spec_.round_tokens(i) / std::max(SpecController::kLeastMs, spec_.cost(i, context_));
+  const double draft_ms = spec_.cost(i, context_);
+  const int look = lookup_pick(max_lookup, draft_ms);
+  if (look < 0) return -1;
+  const double drafted = spec_.round_tokens(i) / draft_ms;
   const double rate = lookup_rate(size_t(look));
   if (const int trial = lookup_price_probe(look, max_lookup, rate, drafted); trial >= 0) return trial;
   if (rate > drafted) return look;
@@ -533,6 +542,7 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
     const int eff_w = stopped ? actual_width : round.width;
     if (round.lookup) {
       // The drafts put to the test: the accepted ones and the first rejected.
+      if (accepted == round.width && round.width > 0) copied_round_ = true;
       if (std::min(confirmed_copy_, launched_copied_) >= LookupDrafter::kMaxN)
         checked_width_ = costs_learned ? std::max(checked_width_, round.width) : kAnyRoom;
       if (round.width > 0) learn_lookup(launched_copied_, std::min(accepted, round.width), accepted < round.width);
