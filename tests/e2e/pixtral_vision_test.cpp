@@ -10,7 +10,7 @@
 //    as fused, bit for bit; two images in one encode (two grids, two attention segments) the same as each alone.
 //    CUDA with every GEMM on its float32 row path (gemm=rows): cpu_ref's exact tower within float32 rounding, two
 //    images in one encode each alone bit for bit; by default, and with quantized weights, within their inputs'
-//    rounding;
+//    rounding.  CUDA with the weights in host memory or on the disk: bit for bit as on the GPU;
 //  * a prompt holding both images, the tower's embeddings at the [IMG] tokens alone (the markers keep the text
 //    model's own): on each backend the same greedy tokens with MTP and without, fused and not, prefilled whole or in
 //    two passes split inside an image; on CUDA's row path cpu_ref's tokens.
@@ -254,7 +254,7 @@ struct Run {
 };
 
 std::unique_ptr<Run> open_run(const char* backend, const Model& m, int32_t vision_quant, const char* options = "",
-                              int32_t vision_rows = 128) {
+                              int32_t vision_rows = 128, int32_t device = FLYX_VISION_DEV_GPU) {
   auto r = std::make_unique<Run>();
   r->name = backend;
   r->options = options;
@@ -268,7 +268,7 @@ std::unique_ptr<Run> open_run(const char* backend, const Model& m, int32_t visio
   flyx_open_options oo{};
   oo.max_ctx = 256;
   oo.options = r->options.c_str();
-  oo.vision_device = FLYX_VISION_DEV_GPU;
+  oo.vision_device = device;
   oo.vision_quant = vision_quant;
   r->succeeded(r->api->open(&m.desc, &oo, &r->bm), "open");
   if (r->cuda()) r->plans = test::materialize_tiny_vlm(r->api, r->bm, m.text, r->name);
@@ -491,8 +491,8 @@ struct Embeds {
   std::vector<float> a, b, c;
 };
 Embeds encode_each(const char* backend, const Model& m, const Images& im, int32_t vision_quant,
-                   const char* options = "") {
-  const auto r = open_run(backend, m, vision_quant, options);
+                   const char* options = "", int32_t device = FLYX_VISION_DEV_GPU) {
+  const auto r = open_run(backend, m, vision_quant, options, 128, device);
   return {encode(*r, {&im.a}), encode(*r, {&im.b}), encode(*r, {&im.c})};
 }
 double apart(const Embeds& got, const Embeds& want) {
@@ -615,6 +615,25 @@ void tower() {
         "cuda fusion=0: the fused embeddings, bit for bit");
   check(rows_unfused.plain == rows.plain && gpu_unfused.plain == gpu.plain && gpu_unfused.mtp == gpu.mtp,
         "cuda fusion=0: the fused tokens");
+
+  // The weights in host memory or on the disk: the bits of those on the GPU, whether the file's or quantized here.
+  const struct {
+    const char* what;
+    const Model* model;
+    int32_t quant;
+    const Outcome* on_gpu;
+  } held_as[] = {{"exact", &m, FLYX_VISION_QUANT_EXACT, &gpu},
+                 {"q8", &m, FLYX_VISION_QUANT_Q8, &gpu_q8},
+                 {"nvfp4", &m, FLYX_VISION_QUANT_NVFP4, &gpu_fp4},
+                 {"Q8_0 file", &mq, FLYX_VISION_QUANT_EXACT, &gpu_pre}};
+  for (const auto& h : held_as)
+    for (const int32_t device : {FLYX_VISION_DEV_HOST, FLYX_VISION_DEV_DISK}) {
+      const Embeds got = encode_each("cuda", *h.model, im, h.quant, "", device);
+      check(got.a == h.on_gpu->a && got.b == h.on_gpu->b && got.c == h.on_gpu->c,
+            std::string("cuda ") + h.what + (device == FLYX_VISION_DEV_HOST ? " in host memory" : " on the disk") +
+                ": the embeddings of the weights on the GPU, bit for bit");
+    }
+  std::printf("  ok   cuda: the weights in host memory and on the disk give the bits of those on the GPU\n");
 
   // The merge blocks' exact_weights on CUDA, on the stem, the merger and the adapter alone (no other linear): both
   // merge blocks exact under q8, no GEMM takes 8-bit inputs, and CUDA's row path is cpu_ref's within float32 rounding

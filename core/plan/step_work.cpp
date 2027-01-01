@@ -3,10 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
-#include <unordered_map>
 
 #include "core/interfaces/op_sizing.h"
-#include "core/plan/expert_heat.h"
 
 namespace flyx::plan {
 namespace {
@@ -113,34 +111,6 @@ std::vector<double> split_by_use(const interfaces::ResourceManifest& m, const in
   each_use(m, step, [&](interfaces::ObjectKind k, const interfaces::StepUse& u, size_t i) {
     if (reads(u)) out[i] = read(k, u);
   });
-  return out;
-}
-
-// The router's touch of a layer's experts in a round of `rows` rows, read where each expert is: from the device, or by
-// where the layer's cold experts run.
-struct ExpertReads {
-  double device = 0.0;
-  double cold = 0.0;
-};
-
-ExpertReads expert_reads(const LayerStepGeometry& g, const LayerResidency2D* l, const ExpertHeatTable* heat, int rows) {
-  const double uniform = interfaces::op_sizing::expert_touch(1.0, g.moe_n_experts, g.moe_top_k, rows);
-  if (!l || l->total_experts <= 0 || l->resident_experts >= l->total_experts)
-    return {g.moe_total_weight_bytes * uniform, 0.0};
-  const double one = g.moe_total_weight_bytes / double(g.moe_n_experts);
-  if (l->resident_expert_ids.empty() && l->host_expert_ids.empty())  // counts alone: each taken as an average share
-    return {one * uniform * double(l->resident_experts),
-            one * uniform * double(l->total_experts - l->resident_experts)};
-  // Each expert's share is the router's (heat), else uniform.
-  const bool skewed = heat && heat->has_signal(g.physical_layer);
-  const auto touched = [&](int e) {
-    const double share =
-        skewed ? heat->expert_share(g.physical_layer, e, g.moe_n_experts) : 1.0 / double(g.moe_n_experts);
-    return interfaces::op_sizing::expert_touch(share, 1, g.moe_top_k, rows);
-  };
-  ExpertReads out;
-  for (const int e : l->resident_expert_ids) out.device += one * touched(e);
-  for (const int e : l->host_expert_ids) out.cold += one * touched(e);
   return out;
 }
 
@@ -306,44 +276,6 @@ PrefillPassWork ExactStepWorkModel::prefill_pass_work(int rows, int64_t pos_begi
 double ExactStepWorkModel::prefill_pass_flops(int rows, int64_t pos_begin) const {
   const PrefillPassWork w = prefill_pass_work(rows, pos_begin, rows);
   return w.gemm_flops + w.attn_flops + w.head_flops;
-}
-
-DecodeRoundReads ExactStepWorkModel::decode_round_reads(int rows, int64_t ctx_pos,
-                                                       std::span<const LayerResidency2D> layers,
-                                                       const ExpertHeatTable* heat, int64_t kv_device_positions) const {
-  DecodeRoundReads out;
-  // The embedding and head entries frame the layers' (UnifiedPlan::layers); with fewer than two there is no frame.
-  const bool framed = layers.size() >= 2;
-  std::unordered_map<int, const LayerResidency2D*> by_layer;
-  for (const LayerResidency2D& l : framed ? layers.subspan(1, layers.size() - 2) : layers)
-    if (l.physical_layer >= 0) by_layer.emplace(l.physical_layer, &l);
-  const auto dense = [&out](double bytes, bool on_device) {
-    (on_device ? out.hbm_bytes : out.host_read_bytes) += bytes;
-  };
-  dense(geo_.head_bytes, !framed || layers.back().dense_on_device);
-
-  const double context = double(std::max<int64_t>(ctx_pos, 1));
-  for (const LayerStepGeometry& g : geo_.visits) {
-    const auto it = by_layer.find(g.physical_layer);
-    const LayerResidency2D* const l = it != by_layer.end() ? it->second : nullptr;
-    dense(g.dense_weight_bytes + g.moe_router_and_shared_bytes, !l || l->dense_on_device);
-    if (g.has_moe && g.moe_n_experts > 0) {
-      const ExpertReads experts = expert_reads(g, l, heat, std::max(rows, 1));
-      out.hbm_bytes += experts.device;
-      (l && l->cold_on_cpu ? out.cpu_cold_bytes : out.host_read_bytes) += experts.cold;
-    }
-    if (g.has_attn) {
-      const double bytes = attention_work(g, &g.native_indexer, context, ctx_pos, 1).kv_bytes;
-      // The positions this visit reads are the last ones it sees; those past the device's part are in host memory.
-      const double seen = seen_positions(g, context);
-      double host_share = 0.0;
-      if (kv_device_positions >= 0)
-        host_share = std::clamp((context - std::max(context - seen, double(kv_device_positions))) / seen, 0.0, 1.0);
-      out.hbm_bytes += bytes * (1.0 - host_share);
-      out.host_read_bytes += bytes * host_share;
-    }
-  }
-  return out;
 }
 
 EstimateWorkForStepFn ExactStepWorkModel::make_planner_callback() const {

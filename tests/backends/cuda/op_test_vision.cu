@@ -18,7 +18,7 @@ void test_layernorm() {
       for (int r = 0; r < rows; ++r)
         ops::layernorm(x.data() + size_t(r) * n, w.data(), b.data(), n, eps, want.data() + size_t(r) * n);
       float *dx = up(x), *dw = wb ? up(w) : nullptr, *db = wb ? up(b) : nullptr, *dy = dev<float>(x.size());
-      layernorm(dx, n, dw, db, float(eps), dy, n, rows, n, 0);
+      layernorm(dx, n, dw, db, float(eps), dy, n, rows, n, {});
       expect("layernorm n=" + std::to_string(n) + (wb ? " affine" : " plain"), down(dy, x.size()), want, 1e-5);
       cudaFree(dx);
       if (dw) cudaFree(dw);

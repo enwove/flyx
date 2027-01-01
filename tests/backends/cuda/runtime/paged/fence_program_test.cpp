@@ -28,6 +28,7 @@
 //     waits, 0 waits on tokens never recorded.
 // No GPU.  An optional argument scales the number of random cases (default 1).
 #include "backends/cuda/runtime/paged/fence_program.h"
+#include "backends/cuda/runtime/paged/step_fences.h"
 #include "backends/cuda/runtime/paged/transfer_engine.h"
 
 #include <algorithm>
@@ -469,26 +470,6 @@ void refusals() {
 // pair under the strongest fences the executor can take (each pull batch after the previous compute, each compute
 // after the previous write-back).  Dropping one fence of an accepted pass must, in some passes, break the order.
 
-constexpr size_t kNoArena = std::numeric_limits<size_t>::max();
-struct LPiece {
-  int object = 0;
-  int slice = 0;
-  size_t bytes = 0;
-  size_t offset = 0;
-  size_t arena_offset = kNoArena;
-};
-struct LStep {
-  size_t workspace_arena_offset = kNoArena;
-  size_t workspace_bytes = 0;
-  std::vector<LPiece> allocate, pull_for_next, release, write_back;
-};
-struct LLists {
-  int workspace_object = 0;
-  int pull_ahead = 1;
-  std::vector<LPiece> pull_before_first;
-  std::vector<LStep> steps;
-};
-
 // A generated pass and the oracle's accesses.  Ops: 0 = pull_before_first, then per step i: 1 + 3i = C(i),
 // 2 + 3i = P(i), 3 + 3i = W(i) (creation order is a topological order of the executor's edges).
 struct LAccess {
@@ -497,7 +478,7 @@ struct LAccess {
   bool write;
 };
 struct LCase {
-  LLists lists;
+  StepLists lists;
   std::vector<LAccess> accesses;
   std::vector<int> outside_wb;  // steps with a write-back of no arena offset
 };
@@ -507,7 +488,7 @@ int op_w(int i) { return 3 + 3 * i; }
 
 LCase random_step_lists(Rng& rng, bool careless) {
   LCase c;
-  LLists& l = c.lists;
+  StepLists& l = c.lists;
   l.pull_ahead = pick(rng, 1, 3);
   l.workspace_object = chance(rng, 85) ? 0 : -1;
   const int n = pick(rng, 2, 48);
@@ -518,7 +499,7 @@ LCase random_step_lists(Rng& rng, bool careless) {
   // Pieces' keys: one object each (dense ids), one object each with ids far apart (sparse), or a few objects shared
   // by many pieces at distinct offsets (large groups of releases per object).
   const int keys = pick(rng, 0, 2);
-  auto name = [&](LPiece& p) {
+  auto name = [&](StepPiece& p) {
     const int id = next_object++;
     p.object = keys == 0 ? id : keys == 1 ? id * 7919 + 1000000 : id % 3;
     p.offset = keys == 2 ? size_t(id) * 64 : 0;
@@ -531,27 +512,27 @@ LCase random_step_lists(Rng& rng, bool careless) {
       for (size_t u = lo; u < lo + bytes && ok; ++u) ok = busy[u] < step;
       if (ok || ignore) return lo;
     }
-    return kNoArena;
+    return kNoArenaOffset;
   };
   auto mark = [&](size_t lo, size_t bytes, int through) {
     for (size_t u = lo; u < lo + bytes; ++u) busy[u] = std::max(busy[u], through);
   };
-  auto read = [&](int op, const LPiece& p) {
+  auto read = [&](int op, const StepPiece& p) {
     c.accesses.push_back({op, p.arena_offset, p.arena_offset + p.bytes, false});
   };
-  auto write = [&](int op, const LPiece& p) {
+  auto write = [&](int op, const StepPiece& p) {
     c.accesses.push_back({op, p.arena_offset, p.arena_offset + p.bytes, true});
   };
   // A pull issued at `issuer` (-1: pull_before_first) for `target`, read through `last` (released there or not).
-  auto pull = [&](int issuer, int target, std::vector<LPiece>* list) {
-    LPiece p;
+  auto pull = [&](int issuer, int target, std::vector<StepPiece>* list) {
+    StepPiece p;
     name(p);
     p.bytes = size_t(pick(rng, 1, 8));
     const bool sloppy = careless && chance(rng, 6);
-    p.arena_offset = chance(rng, 4) ? kNoArena : range(issuer < 0 ? 0 : issuer, p.bytes, sloppy);
-    if (p.arena_offset == kNoArena && !chance(rng, 50)) return;
+    p.arena_offset = chance(rng, 4) ? kNoArenaOffset : range(issuer < 0 ? 0 : issuer, p.bytes, sloppy);
+    if (p.arena_offset == kNoArenaOffset && !chance(rng, 50)) return;
     list->push_back(p);
-    if (p.arena_offset == kNoArena) return;
+    if (p.arena_offset == kNoArenaOffset) return;
     write(op_p(issuer), p);
     if (target >= n) {
       mark(p.arena_offset, p.bytes, n);
@@ -567,12 +548,12 @@ LCase random_step_lists(Rng& rng, bool careless) {
   };
   for (int k = 0, m = pick(rng, 0, 3); k < m; ++k) pull(-1, 0, &l.pull_before_first);
   for (int s = 0; s < n; ++s) {
-    LStep& st = l.steps[size_t(s)];
+    StepEntry& st = l.steps[size_t(s)];
     const bool sloppy = careless && chance(rng, 8);
     if (chance(rng, 70)) {
       const size_t bytes = size_t(pick(rng, 1, 6));
       const size_t lo = range(s, bytes, sloppy);
-      if (lo != kNoArena) {
+      if (lo != kNoArenaOffset) {
         st.workspace_arena_offset = lo;
         st.workspace_bytes = bytes;
         if (l.workspace_object >= 0) {
@@ -582,11 +563,11 @@ LCase random_step_lists(Rng& rng, bool careless) {
       }
     }
     for (int k = 0, m = pick(rng, 0, 2); k < m; ++k) {
-      LPiece p;
+      StepPiece p;
       name(p);
       p.bytes = size_t(pick(rng, 1, 6));
       p.arena_offset = range(s, p.bytes, careless && chance(rng, 8));
-      if (p.arena_offset == kNoArena) continue;
+      if (p.arena_offset == kNoArenaOffset) continue;
       st.allocate.push_back(p);
       write(op_c(s), p);
       int last = s;
@@ -598,16 +579,16 @@ LCase random_step_lists(Rng& rng, bool careless) {
       mark(p.arena_offset, p.bytes, last);
     }
     if (chance(rng, 30)) {
-      LPiece p;
+      StepPiece p;
       name(p);
       p.bytes = size_t(pick(rng, 1, 6));
       if (chance(rng, 6)) {
-        p.arena_offset = kNoArena;
+        p.arena_offset = kNoArenaOffset;
         c.outside_wb.push_back(s);
         st.write_back.push_back(p);
       } else {
         p.arena_offset = range(s, p.bytes, careless && chance(rng, 8));
-        if (p.arena_offset != kNoArena) {
+        if (p.arena_offset != kNoArenaOffset) {
           st.write_back.push_back(p);
           write(op_c(s), p);
           read(op_w(s), p);
@@ -616,13 +597,13 @@ LCase random_step_lists(Rng& rng, bool careless) {
       }
     }
     if (chance(rng, 8)) {  // a VMM release (no arena offset)
-      LPiece p;
+      StepPiece p;
       name(p);
       p.bytes = 4;
       st.release.push_back(p);
     }
     if (careless && chance(rng, 5)) {  // a release of a resident range: a read at this step
-      LPiece p;
+      StepPiece p;
       name(p);
       p.bytes = size_t(pick(rng, 1, 6));
       p.arena_offset = size_t(rng() % (arena - p.bytes + 1));
@@ -641,7 +622,7 @@ struct LOrder {
   std::string error;
   bool before(int a, int b) const { return (reach[size_t(b)][size_t(a) / 64] >> (a % 64) & 1u) != 0; }
 };
-LOrder executor_order(const LLists& l, const std::vector<StepFences>& f) {
+LOrder executor_order(const StepLists& l, const std::vector<StepFences>& f) {
   const int n = int(l.steps.size());
   const int ops = 2 + 3 * n;
   const size_t words = size_t(ops + 63) / 64;
@@ -696,7 +677,7 @@ LOrder executor_order(const LLists& l, const std::vector<StepFences>& f) {
 
 // The pass's logical order: pull_before_first; per step, the pulls for it, its compute, its write-backs; then the pulls
 // for a step past the pass.
-std::vector<int> logical_position(const LLists& l) {
+std::vector<int> logical_position(const StepLists& l) {
   const int n = int(l.steps.size());
   std::vector<int> pos(size_t(2 + 3 * n), 0);
   int at = 1;
@@ -711,7 +692,7 @@ std::vector<int> logical_position(const LLists& l) {
 
 // Conflicting pairs out of logical order under `o` (0: none).
 long order_violations(const LCase& c, const LOrder& o, std::string* first) {
-  const LLists& l = c.lists;
+  const StepLists& l = c.lists;
   const std::vector<int> pos = logical_position(l);
   long bad = 0;
   auto note = [&](const std::string& what) {
@@ -801,7 +782,8 @@ void step_fences() {
 // The inline compile on a pass of the size of a 32K-token prompt pass (about 6,000 ops): printed, not checked (a
 // loaded test machine would make a bound flaky; -v prints each real pass's time).
 void step_fences_timing() {
-  LLists l;
+  StepLists l;
+  l.workspace_object = 0;
   l.pull_ahead = 1;
   const int n = 240, pulls = 24;
   l.steps.resize(size_t(n));
@@ -815,11 +797,11 @@ void step_fences_timing() {
     return at;
   };
   for (int s = 0; s < n; ++s) {
-    LStep& st = l.steps[size_t(s)];
+    StepEntry& st = l.steps[size_t(s)];
     st.workspace_arena_offset = 0;
     st.workspace_bytes = ws;
     for (int k = 0; k < pulls && s + 1 < n; ++k) {
-      LPiece p;
+      StepPiece p;
       p.object = object++;
       p.bytes = size_t(1 + (k * 7 + s) % 6) << 20;
       p.arena_offset = bump(p.bytes);
@@ -827,7 +809,7 @@ void step_fences_timing() {
       l.steps[size_t(s + 1)].release.push_back(p);
     }
     for (int k = 0; k < 2; ++k) {
-      LPiece p;
+      StepPiece p;
       p.object = object++;
       p.bytes = size_t(1) << 20;
       p.arena_offset = bump(p.bytes);
@@ -835,7 +817,7 @@ void step_fences_timing() {
       l.steps[size_t(std::min(n - 1, s + 1))].release.push_back(p);
     }
     if (s % 4 == 3) {
-      LPiece p;
+      StepPiece p;
       p.object = object++;
       p.bytes = size_t(2) << 20;
       p.arena_offset = bump(p.bytes);

@@ -50,6 +50,28 @@ __device__ __forceinline__ void e4m3_query_fit(float n2, float scale, float* fit
   *unit = scale * 1.4426950408889634f * __int_as_float((127 - k) << 23);
 }
 
+// A query of CH chunks of 16 dims, of which the lane takes dims 4 t .. 4 t + 3 (from `q`; null: zeros), fitted
+// (e4m3_query_fit) and rounded into its A fragments: words half and half + 2 of fragment(s) for dims 32 s .. + 15 and
+// 32 s + 16 .. + 31.  The norm is the row's quad's: every lane of the warp calls it.
+template <int CH, class Fragment>
+__device__ __forceinline__ void e4m3_query_fragments(const float* q, int half, float scale, Fragment fragment,
+                                                     float* fit, float* unit) {
+  float4 v[CH];
+  float n2 = 0.f;
+#pragma unroll
+  for (int c = 0; c < CH; ++c) {
+    v[c] = q ? *reinterpret_cast<const float4*>(q + 16 * c) : make_float4(0.f, 0.f, 0.f, 0.f);
+    n2 = __fmaf_rn(v[c].z, v[c].z, __fmaf_rn(v[c].w, v[c].w, n2));
+    n2 = __fmaf_rn(v[c].x, v[c].x, __fmaf_rn(v[c].y, v[c].y, n2));
+  }
+  n2 += __shfl_xor_sync(0xffffffffu, n2, 1);
+  n2 += __shfl_xor_sync(0xffffffffu, n2, 2);
+  e4m3_query_fit(n2, scale, fit, unit);
+#pragma unroll
+  for (int c = 0; c < CH; ++c)
+    fragment(c >> 1)[2 * (c & 1) + half] = pack_e4m3x4(v[c].x * *fit, v[c].y * *fit, v[c].z * *fit, v[c].w * *fit);
+}
+
 // The attention kernels' tiles of keys and of values, HD e4m3 bytes a row: 16-byte chunk c of row r lies at chunk
 // c ^ (r & 7).  A thread holds a warp's query rows g and g + 8 (g = lane / 4) as the accumulators lie.
 
@@ -77,6 +99,21 @@ __device__ __forceinline__ void e4m3_products_to_f32(float (&s)[SG][4], const ui
     const float2 y = __half22float2(*reinterpret_cast<const __half2*>(&c16[j][1]));
     s[j][0] = x.x, s[j][1] = x.y, s[j][2] = y.x, s[j][3] = y.y;
   }
+}
+
+// A half's probabilities times their keys' value scales, s, scaled to add up to kE4m3ProbSum over the tile before their
+// rounding (mass: the lane's share of their magnitudes' sum); what the products with the values, which are the cache's
+// over `over`, are multiplied by to undo it.
+template <int SG>
+__device__ __forceinline__ float e4m3_fit_probs(float (&s)[SG][4], int half, float mass, float over) {
+  mass = __fadd_rn(mass, __shfl_xor_sync(0xffffffffu, mass, 1));
+  mass = __fadd_rn(mass, __shfl_xor_sync(0xffffffffu, mass, 2));
+  const float fit = mass > kE4m3ProbFloor ? kE4m3ProbSum / mass : 0.f;
+#pragma unroll
+  for (int j = 0; j < SG; ++j)
+#pragma unroll
+    for (int e = 0; e < 2; ++e) s[j][2 * half + e] *= fit;
+  return mass > kE4m3ProbFloor ? mass * (over / kE4m3ProbSum) : 0.f;
 }
 
 // The probabilities s as A fragments, one a 32 keys (key groups 4 h ..): rows g (0, 2) and g + 8 (1, 3), keys (2 t,
@@ -123,6 +160,18 @@ __device__ __forceinline__ void e4m3_add_products(float (&o)[2][4], const uint32
     o[half][1] = __fmaf_rn(od.x, undo[half], o[half][1]);
     o[half][2] = __fmaf_rn(ev.y, undo[half], o[half][2]);
     o[half][3] = __fmaf_rn(od.y, undo[half], o[half][3]);
+  }
+}
+
+// O += P V over a tile, 16 dims at a time.
+template <int HD, int CH, int PF>
+__device__ __forceinline__ void e4m3_add_values(float (&o)[CH][2][4], const uint32_t (&pa)[PF][4],
+                                                const unsigned char* values, const float (&undo)[2], int lane) {
+#pragma unroll
+  for (int c = 0; c < CH; ++c) {
+    uint32_t even[2] = {0u, 0u}, odd[2] = {0u, 0u};
+    e4m3_value_products<HD>(even, odd, pa, values, c, lane);
+    e4m3_add_products(o[c], even, odd, undo);
   }
 }
 

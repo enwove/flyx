@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The hybrid workers' kernel for expert rows held as bfloat16 (kColdBf16Rows) against float32 inputs, in the arithmetic
-// of the GPU's round kernels (moe.cu bf16_rows_step, warp_tree_sum): 32 sums, value k in sum (k / 8) % 32 by one fused
-// multiply-add after another in ascending k, then the warp's tree over them, then the gain.  Every instruction set and
-// every tile of input rows gives the scalar form's bits, which are the GPU's.
+// of the GPU's round kernels (moe_bf16.cu bf16_rows_step, warp_tree_sum): 32 sums, value k in sum (k / 8) % 32 by one
+// fused multiply-add after another in ascending k, then the warp's tree over them, then the gain.  Every instruction
+// set and every tile of input rows gives the scalar form's bits, which are the GPU's.
 #include <algorithm>
 #include <cmath>
 #include <cstring>

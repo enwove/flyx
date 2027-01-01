@@ -17,14 +17,9 @@ struct Bf16Expert {
 // group at e's place in it (W and RS unread).  Only addresses follow gt: the same rows, so the same sums.
 __device__ __forceinline__ Bf16Expert bf16_expert(const ExpertGroupTable& gt, const bf16* W, const float* RS, int e,
                                                   int N, int K) {
-  if (gt.group_base) {
-    const int g = e / gt.group_experts;
-    const uint8_t* base = expert_group_base(gt, g);
-    e -= g * gt.group_experts;
-    W = reinterpret_cast<const bf16*>(base + gt.data_off);
-    RS = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
-  }
-  return {W + size_t(e) * N * K, RS ? RS[e] : 1.f};
+  const uint8_t* const none = nullptr;  // (bf16 rows have no blocks' scales)
+  const auto p = expert_planes(gt, e, reinterpret_cast<const uint8_t*>(W), none, RS);
+  return {reinterpret_cast<const bf16*>(p.codes) + size_t(p.at) * N * K, p.gain()};
 }
 // The expert a lane of the warp found, in all of its lanes.
 __device__ __forceinline__ Bf16Expert bf16_expert_of_lane(const Bf16Expert& found, int lane) {

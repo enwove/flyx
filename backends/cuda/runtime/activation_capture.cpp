@@ -4,94 +4,9 @@
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/prompt_rows.h"
 
-#include <variant>
-
 namespace flyx::cuda {
 
 namespace {
-
-// The widths of what a hook copies, or why its block has no such projection.
-bool capture_hook_dims(const flyx_bmodel* m, const flyx_activation_hook& h, int32_t* in_dim, int32_t* out_dim,
-                       std::string* err) {
-  if (h.block < 0 || size_t(h.block) >= m->blocks.size()) {
-    *err = "capture hook block out of range";
-    return false;
-  }
-  if ((h.want_in != 0 && h.want_in != 1) || (h.want_out != 0 && h.want_out != 1) || (!h.want_in && !h.want_out)) {
-    *err = "capture hook want_in/want_out invalid";
-    return false;
-  }
-  if ((h.want_in && !h.in_dst) || (h.want_out && !h.out_dst)) {
-    *err = "capture hook missing destination buffer";
-    return false;
-  }
-  const Block& blk = m->blocks[size_t(h.block)];
-  if (const auto* g = std::get_if<GdnBlock>(&blk)) {
-    switch (h.proj) {
-      case FLYX_PROJ_GDN_QKV: *in_dim = g->hidden; *out_dim = g->gd.C(); return true;
-      case FLYX_PROJ_GDN_Z: *in_dim = g->hidden; *out_dim = g->v_width(); return true;
-      case FLYX_PROJ_GDN_B: *in_dim = g->hidden; *out_dim = (g->gd.ssm ? 1 : g->gd.updates) * g->gd.nv; return true;
-      case FLYX_PROJ_GDN_A:
-        if (g->gd.ssm) {
-          *err = "SSM block has no a projection";
-          return false;
-        }
-        *in_dim = g->hidden;
-        *out_dim = g->gd.nv;
-        return true;
-      case FLYX_PROJ_GDN_OUT: *in_dim = g->v_width(); *out_dim = g->hidden; return true;
-      default: *err = "projection kind does not match GDN block"; return false;
-    }
-  }
-  if (const auto* a = std::get_if<AttnBlock>(&blk)) {
-    switch (h.proj) {
-      case FLYX_PROJ_ATTN_Q: *in_dim = a->hidden; *out_dim = a->nh * a->hd; return true;
-      case FLYX_PROJ_ATTN_K:
-        if (a->kv_shared) {
-          *err = "kv_shared attention block has no k projection";
-          return false;
-        }
-        *in_dim = a->hidden;
-        *out_dim = a->nkv * a->hd;
-        return true;
-      case FLYX_PROJ_ATTN_V:
-        if (a->kv_shared || a->v_from_k) {
-          *err = "attention block has no separate v projection";
-          return false;
-        }
-        *in_dim = a->hidden;
-        *out_dim = a->nkv * a->hd;
-        return true;
-      case FLYX_PROJ_ATTN_O: *in_dim = a->nh * a->hd; *out_dim = a->hidden; return true;
-      case FLYX_PROJ_ATTN_GATE:
-        if (!a->gate) {
-          *err = "attention block has no output gate";
-          return false;
-        }
-        *in_dim = a->hidden;
-        *out_dim = a->nh * a->hd;
-        return true;
-      default: *err = "projection kind does not match attention block"; return false;
-    }
-  }
-  if (const auto* f = std::get_if<MlpBlock>(&blk)) {
-    switch (h.proj) {
-      case FLYX_PROJ_MLP_GATE:
-        if (f->gateless()) {
-          *err = "gateless MLP block has no gate projection";
-          return false;
-        }
-        *in_dim = f->hidden;
-        *out_dim = f->inter;
-        return true;
-      case FLYX_PROJ_MLP_UP: *in_dim = f->hidden; *out_dim = f->inter; return true;
-      case FLYX_PROJ_MLP_DOWN: *in_dim = f->inter; *out_dim = f->hidden; return true;
-      default: *err = "projection kind does not match MLP block"; return false;
-    }
-  }
-  *err = "capture hook targets unsupported block kind";
-  return false;
-}
 
 size_t align256(size_t bytes) { return size_add(bytes, 255u) & ~size_t(255u); }
 
@@ -100,37 +15,6 @@ size_t rows_bytes(int32_t rows, int32_t width) {
 }
 
 }  // namespace
-
-bool validate_capture(const flyx_bmodel* m, const flyx_activation_capture* cap, std::string* err) {
-  if (!cap) return true;
-  if (cap->n_hooks < 0 || cap->n_positions < 0) {
-    *err = "negative capture hook or position count";
-    return false;
-  }
-  if (cap->n_hooks > 0 && !cap->hooks) {
-    *err = "capture hooks pointer is null";
-    return false;
-  }
-  if (cap->n_positions > 0 && !cap->positions) {
-    *err = "capture positions pointer is null";
-    return false;
-  }
-  for (int32_t i = 0; i < cap->n_positions; ++i) {
-    if (cap->positions[i] < 0) {
-      *err = "capture position is negative";
-      return false;
-    }
-    if (i > 0 && cap->positions[i] <= cap->positions[i - 1]) {
-      *err = "capture positions must be strictly ascending";
-      return false;
-    }
-  }
-  for (int32_t i = 0; i < cap->n_hooks; ++i) {
-    int32_t in_d = 0, out_d = 0;
-    if (!capture_hook_dims(m, cap->hooks[i], &in_d, &out_d, err)) return false;
-  }
-  return true;
-}
 
 PassCapture::~PassCapture() {
   if (seq_) free_capture_scratch(seq_);
@@ -177,8 +61,8 @@ size_t PassCapture::add_hooks(const flyx_bmodel* m, const flyx_activation_captur
     CaptureHookDev hook{};
     hook.block = h.block;
     hook.proj = h.proj;
-    std::string checked;  // validate_capture took every hook
-    capture_hook_dims(m, h, &hook.in_dim, &hook.out_dim, &checked);
+    hook.in_dim = m->capture.projection(h).in;
+    hook.out_dim = m->capture.projection(h).out;
     if (h.want_in) {
       hook.in_host = h.in_dst + size_t(run_.k_lo) * size_t(hook.in_dim);
       bytes = size_add(bytes, rows_bytes(run_.n_matched, hook.in_dim));

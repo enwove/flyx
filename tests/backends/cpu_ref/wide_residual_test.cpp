@@ -165,6 +165,19 @@ int main() {
   prog.max_rows = 8;
   prog.n_nodes = int32_t(nodes.size());
   prog.nodes = nodes.data();
+  // A residual program can prefill without producing a result. A round must publish exactly one.
+  const flyx_node invalid[] = {{FLYX_NODE_RES_RESET, -1, 0, 0}, {FLYX_NODE_ACCEPT, -1, 0, 0},
+                               {FLYX_NODE_ACCEPT, -1, 0, 0}};
+  for (int n : {1, 3}) {
+    flyx_program round{};
+    round.phase = FLYX_PHASE_ROUND;
+    round.max_rows = 1;
+    round.nodes = invalid;
+    round.n_nodes = n;
+    flyx_plan* bad = nullptr;
+    check(api->lower(bm, &round, &bad) != 0, "refuse a round with missing or duplicate acceptance");
+    if (bad) api->plan_free(bad);
+  }
   flyx_plan* plan = nullptr;
   flyx_seq* seq = nullptr;
   check(api->lower(bm, &prog, &plan) == 0, "a prefill program of every block lowers");

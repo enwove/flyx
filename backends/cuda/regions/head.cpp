@@ -178,7 +178,7 @@ void compact_path(const Pass& ps) {
   for (const auto& blk : m->blocks)
     if (const auto* p = std::get_if<PleBlock>(&blk)) {
       const auto& sc = s->sconv.at(p->state);
-      ple_compact({sc.win, sc.replay, sc.w_stride, sc.r_stride}, sc.channels, s->P, s->tree, st);
+      ple_compact({sc.win, sc.replay, sc.w_stride, sc.r_stride}, sc.channels, s->P, s->tree, Launch{st});
     }
   if (!s->index_bufs.empty()) {  // (not a drafter's keys: its context writes the accepted rows' again, as its K/V)
     std::vector<bool> compacted(s->index_bufs.size(), false);

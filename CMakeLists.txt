@@ -197,6 +197,9 @@ add_library(flyx_core STATIC
   core/modelfile/gguf_format.cpp
   core/modelfile/gguf_tokenizer.cpp
   core/modelfile/drafter_dir.cpp
+  core/modelfile/lora_adapter.cpp
+  core/modelfile/module_pattern.cpp
+  core/modelfile/packed_lora.cpp
   core/modelfile/peft_dir.cpp
   core/tokenizer/added_tokens.cpp
   core/tokenizer/piece_cache.cpp
@@ -210,7 +213,13 @@ add_library(flyx_core STATIC
   core/document/inflate.cpp
   core/document/ooxml.cpp
   core/document/pdf.cpp
+  core/document/pdf_file.cpp
+  core/document/pdf_filters.cpp
+  core/document/pdf_fonts.cpp
   core/document/pdf_glyphs.cpp
+  core/document/pdf_images.cpp
+  core/document/pdf_object.cpp
+  core/document/pdf_page.cpp
   core/document/xml.cpp
   core/document/zip.cpp
   core/vision/image.cpp
@@ -219,8 +228,9 @@ add_library(flyx_core STATIC
   core/plan/host_keep.cpp
   core/plan/hand_plan.cpp
   core/plan/hardware_speeds.cpp
+  core/plan/speed_learning.cpp
+  core/plan/step_speeds.cpp
   core/plan/dense_offload.cpp
-  core/plan/host_tier_allocator.cpp
   core/plan/step_geometry.cpp
   core/plan/step_work.cpp
   core/plan/decode_round_cost.cpp
@@ -245,6 +255,7 @@ add_library(flyx_core STATIC
   core/plan/stage_ring.cpp
   core/plan/walk_host.cpp
   core/plan/flat_plan.cpp
+  core/plan/pinned_spill.cpp
   core/plan/pool_entries.cpp
   core/plan/pool_gaps.cpp
   core/plan/pool_layout.cpp
@@ -273,6 +284,7 @@ add_library(flyx_core STATIC
   core/plan/load_placement.cpp
   core/plan/prefill_passes.cpp
   core/plan/prefill_pricing.cpp
+  core/plan/quote_workers.cpp
   core/plan/file_fit.cpp
   core/plan/decode_placement.cpp
   core/plan/request_walk.cpp
@@ -295,6 +307,7 @@ add_library(flyx_core STATIC
   core/plan/auto_config.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
+  core/session/session_acquire.cpp
   core/session/store.cpp
   core/exec/bound_pass_rows.cpp
   core/exec/engine.cpp
@@ -327,6 +340,7 @@ add_library(flyx_core STATIC
   core/exec/input_prep.cpp
   core/exec/prefill_checkpoints.cpp
   core/exec/request_plans.cpp
+  core/exec/image_prompt.cpp
   core/exec/request.cpp
   core/exec/reply_text.cpp
   core/exec/thinking_budget.cpp
@@ -382,12 +396,12 @@ flyx_for_size(flyx_core FAST
 # ---- model definitions and chat formats: core reaches them only through core/interfaces/
 # (interfaces::open_model, interfaces::open_chat); their objects go into the core library, so whatever links
 # core has them.
-add_library(flyx_models OBJECT models/model.cpp
+add_library(flyx_models OBJECT models/model.cpp models/projections.cpp
             models/common/model_tree_builder.cpp models/common/tree_manifest.cpp
             models/common/tree_objects.cpp models/common/tree_steps.cpp
             models/common/decoder_tree.cpp models/drafters/drafter_tree.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp
-            models/drafters/eagle4.cpp
+            models/drafters/eagle4.cpp models/adapter.cpp
             models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp models/inkling2/model_tree.cpp
             models/qwen4exp/qwen4exp.cpp
             models/gpt_oss/gpt_oss.cpp models/nemotron_h/nemotron_h.cpp
@@ -618,7 +632,9 @@ foreach(src IN LISTS FLYX_COLD_AVX2_SOURCES FLYX_COLD_AVX512_SOURCES FLYX_COLD_Q
   endif()
 endforeach()
 
-add_library(flyx-cpu_ref MODULE backends/cpu_ref/cpu_ref.cpp)
+set(FLYX_CPU_REF_SOURCES backends/cpu_ref/cpu_ref.cpp backends/cpu_ref/description.cpp backends/cpu_ref/weights.cpp
+                         backends/cpu_ref/adapters.cpp)
+add_library(flyx-cpu_ref MODULE ${FLYX_CPU_REF_SOURCES})
 target_include_directories(flyx-cpu_ref PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
 set_target_properties(flyx-cpu_ref PROPERTIES PREFIX "lib")
@@ -732,7 +748,7 @@ if(_flyx_ui_enabled)
 endif()
 
 if(FLYX_STANDALONE_EXE)
-  add_library(flyx_cpu_ref_static STATIC backends/cpu_ref/cpu_ref.cpp)
+  add_library(flyx_cpu_ref_static STATIC ${FLYX_CPU_REF_SOURCES})
   target_compile_definitions(flyx_cpu_ref_static PRIVATE FLYX_STATIC_BACKEND)
   target_include_directories(flyx_cpu_ref_static PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                              ${CMAKE_SOURCE_DIR}/third_party)

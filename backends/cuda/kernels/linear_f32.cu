@@ -477,7 +477,7 @@ void router_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, 
 }
 
 void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, bool accumulate,
-                cudaStream_t st, const Launch* L) {
+                const Launch& L) {
   if (rows <= 0 || N <= 0) return;
   const int acc = accumulate ? 1 : 0;
   // Few outputs (a router's): a block's 8 warps on one (k_linear_f32_split), else a few blocks would read all of W one
@@ -492,8 +492,7 @@ void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, 
     const dim3 grid(ceil_div(N, warps), ceil_div(rows, nr));
     const dim3 block(warps * 32);
     auto run_s = [&](auto kernel, const auto* w) {
-      if (L) launch_dependent(kernel, grid, block, *L, x, ldx, w, N, K, y, ldy, rows, acc);
-      else kernel<<<grid, block, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc);
+      launch_dependent(kernel, grid, block, L, x, ldx, w, N, K, y, ldy, rows, acc);
     };
     auto launch_s = [&](const auto* w) {
       using Weight = std::remove_cv_t<std::remove_pointer_t<decltype(w)>>;
@@ -514,8 +513,7 @@ void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, 
   const int threads = split ? kLoopLinearBlock : (warps * 32);
   const dim3 grid(split ? N : ceil_div(N, warps), ceil_div(rows, nr));
   auto run = [&](auto kernel, const auto* w) {
-    if (L) launch_dependent(kernel, grid, dim3(threads), *L, x, ldx, w, N, K, y, ldy, rows, acc);
-    else kernel<<<grid, threads, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc);
+    launch_dependent(kernel, grid, dim3(threads), L, x, ldx, w, N, K, y, ldy, rows, acc);
   };
   auto launch = [&](const auto* w) {
     using Weight = std::remove_cv_t<std::remove_pointer_t<decltype(w)>>;

@@ -19,6 +19,7 @@
 //     staging_stats(). No buffer is freed or shrunk while a DMA may still use it.
 #pragma once
 
+#include "backends/cuda/runtime/paged/d2h_ring.h"
 #include "backends/cuda/runtime/paged/transient_pin_budget.h"
 
 #include <cuda_runtime.h>
@@ -28,8 +29,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -46,8 +45,6 @@ class HostTransferEngine {
 
   static constexpr int kWcRingSlots = 4;
   static constexpr size_t kWcRingChunkBytes = size_t(16) << 20;
-  static constexpr int kD2hRingSlots = 4;
-  static constexpr size_t kD2hRingChunkBytes = size_t(16) << 20;
   static constexpr size_t kParallelThreshold = size_t(4) << 20;
   static constexpr size_t kStagingMaxBytes = size_t(32) << 20;
   static constexpr size_t kStagingMinBytes = size_t(256) << 10;
@@ -90,19 +87,6 @@ class HostTransferEngine {
     StagingFallback reason_ = StagingFallback::pin_limit;
   };
 
-  // One asynchronous pageable D2H eviction job driven through the 4 x 16 MiB cached D2H ring.
-  struct PageableD2hJob {
-    int object_id = -1;
-    size_t seg_idx = 0;
-    const uint8_t* dev_src = nullptr;
-    uint8_t* pageable_dst = nullptr;
-    size_t bytes = 0;
-    bool seg_last = false;
-    cudaEvent_t seg_d2h_event = nullptr;
-    std::function<void(size_t seg_idx)> on_seg_d2h_recorded;
-    std::function<void(int object_id, size_t bytes)> on_job_host_done;
-  };
-
   // Async striped copy descriptor submitted by StepExecutor's pageable staging queue.
   // The engine splits [0, bytes) into `n_stripes` 4 KiB-aligned slices across its worker pool and invokes
   // `on_complete(t0_ns, t1_ns, dur_ns)` once when the final stripe completes.
@@ -134,7 +118,7 @@ class HostTransferEngine {
 
   // --- Transient pinned budget (staging lease, H2D ring, D2H ring, write-back bounces) ---
   // Lowering the limit frees nothing by itself: idle buffers go at release_transient_bounces / release_wc_ring /
-  // release_d2h_ring / release_wb_bounce, and a buffer a DMA or a lease still uses is never freed early. Buffers
+  // D2hRing::release / release_wb_bounce, and a buffer a DMA or a lease still uses is never freed early. Buffers
   // allocate again only within the limit. TransientPinBudget::kUnlimited (the default) keeps the old behaviour.
   void set_transient_pin_limit(size_t bytes) noexcept;
   size_t transient_headroom() const noexcept { return transient_budget_.headroom(); }
@@ -219,14 +203,9 @@ class HostTransferEngine {
   uint8_t* ensure_wb_bounce_slot(size_t slot, size_t need_bytes);
   void release_wb_bounce() noexcept;
 
-  // The worker uses as many cached slots as fit, or copies directly to pageable destinations with no slots.  Its
-  // copies go on `stream` (not owned: a paged runtime's D2H lane, TransferLanes::stream(kD2H)), the same one for
-  // every batch until release_d2h_ring.
-  void submit_pageable_d2h_batch(int device, cudaStream_t stream, std::vector<PageableD2hJob> jobs,
-                                 std::function<void(std::exception_ptr)> on_error = {});
-  void drain_d2h_ring();
-  size_t d2h_ring_bytes() const noexcept { return d2h_ring_alloc_bytes_; }
-  void release_d2h_ring() noexcept;
+  // The ring that copies evicted objects off the device to pageable memory.
+  D2hRing& d2h_ring() noexcept { return d2h_ring_; }
+  const D2hRing& d2h_ring() const noexcept { return d2h_ring_; }
 
   // Cached staging for synchronous staged copies: at least `want_bytes` (clamped to
   //    [kStagingMinBytes, kStagingMaxBytes]) when memory and the transient budget allow, less when only a smaller
@@ -247,6 +226,7 @@ class HostTransferEngine {
   }
 
  private:
+  friend class D2hRing;  // its slots: alloc_pinned, free_pinned
   struct SyncCopyState {
     uint8_t* dst = nullptr;
     const uint8_t* src = nullptr;
@@ -296,7 +276,6 @@ class HostTransferEngine {
                                   const std::function<bool()>& before_chunk);
   void account_pinned(int64_t delta) noexcept;
   void worker_loop();
-  void d2h_ring_worker_loop();
   static void run_stripe_copy(uint8_t* dst, const uint8_t* src, size_t bytes, size_t stripe, size_t n_stripes,
                               bool dst_write_combined) noexcept;
 
@@ -349,24 +328,7 @@ class HostTransferEngine {
   std::vector<size_t> wb_bounce_slot_cap_;
   std::mutex wb_bounce_mu_;
 
-  // Async 4 x 16 MiB cached D2H ring (cudaHostAllocDefault, NEVER WC).
-  std::mutex d2h_ring_mu_;
-  std::condition_variable d2h_ring_cv_;
-  std::condition_variable d2h_ring_done_cv_;
-  uint8_t* d2h_ring_buf_[kD2hRingSlots] = {nullptr, nullptr, nullptr, nullptr};
-  cudaEvent_t d2h_ring_ev_[kD2hRingSlots] = {nullptr, nullptr, nullptr, nullptr};
-  cudaStream_t d2h_ring_stream_ = nullptr;  // the caller's (submit_pageable_d2h_batch), not owned
-  int d2h_ring_device_ = 0;
-  StagingFallback d2h_fallback_ = StagingFallback::pin_limit;
-  int d2h_ring_slots_ = 0;  // slots [0, d2h_ring_slots_) allocated; the worker runs with these
-  size_t d2h_ring_alloc_bytes_ = 0;
-  std::deque<PageableD2hJob> d2h_ring_pending_jobs_;
-  std::function<void(std::exception_ptr)> d2h_ring_on_error_;
-  size_t d2h_ring_outstanding_ = 0;
-  std::exception_ptr d2h_ring_err_;
-  bool d2h_ring_running_ = false;
-  bool d2h_ring_stop_ = false;
-  std::thread d2h_ring_thread_;
+  D2hRing d2h_ring_{*this};
 };
 
 }  // namespace flyx::cuda::paged

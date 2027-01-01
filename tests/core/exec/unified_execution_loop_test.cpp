@@ -430,7 +430,6 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
       m.rows = w.rows;
       m.is_decode_round = false;
       m.total_flops = 1e12;
-      m.total_weight_bytes = 1e9;
       m.compute_ms = 25.0;
       m.h2d_bytes = 512ull << 20;
       m.h2d_ms = 22.0;
@@ -446,7 +445,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
       }
       m.rows = 1;
       m.is_decode_round = true;
-      m.total_weight_bytes = 256ull << 20;
+      m.round_reads = ReadBytes{.device_bytes = double(256ull << 20)};
       m.compute_ms = 5.0;
     }
     loop.observe_step(m);
@@ -1998,28 +1997,7 @@ void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
   const StepWorkEstimate pfh = m_nvfp4_fp8kv->estimate_step(man, 3, 4096, 0);
   CHECK(std::fabs(pf_flops - (pf0.compute_flops + pf1.compute_flops + pfh.compute_flops)) < 1.0);
 
-  // 6. A decode round's weight bytes grow with speculative batch width R on MoE models.  With every weight on the
-  //    device and every K/V position in host memory, decode_round_reads gives the weights and the K/V apart.
-  const auto round_reads = [](const auto& model, int rows, int64_t ctx) {
-    return model->decode_round_reads(rows, ctx, {}, nullptr, /*kv_device_positions=*/0);
-  };
-  const double b_r1 = round_reads(m_nvfp4_fp8kv, 1, 16384).hbm_bytes;
-  const double b_r8 = round_reads(m_nvfp4_fp8kv, 8, 16384).hbm_bytes;
-  CHECK(b_r1 > 0.0 && b_r8 > b_r1 * 2.0);
-
-  // 7. A decode round's K/V bytes are estimate_step's decode K/V reads summed over the visits: window-capped on layer
-  //    0, whose cache stays binary16, and the whole live context on layer 1, fewer bytes with FP8 K/V.
-  const double kv_16k = round_reads(m_nvfp4, 1, 16384).host_read_bytes;
-  const double kv_1k = round_reads(m_nvfp4, 1, 1024).host_read_bytes;
-  CHECK(std::fabs(kv_16k - (w_win.kv_read_bytes + w_full.kv_read_bytes)) < 1.0);
-  const StepWorkEstimate kv1k_0 = m_nvfp4->estimate_step(man, 1, /*rows=*/1, /*ctx_pos=*/1024);
-  const StepWorkEstimate kv1k_1 = m_nvfp4->estimate_step(man, 2, /*rows=*/1, /*ctx_pos=*/1024);
-  CHECK(std::fabs(kv_1k - (kv1k_0.kv_read_bytes + kv1k_1.kv_read_bytes)) < 1.0);
-  CHECK(kv_16k > kv_1k);
-  CHECK(std::fabs(round_reads(m_nvfp4_fp8kv, 1, 16384).host_read_bytes -
-                  (w_win.kv_read_bytes + w_full_fp8.kv_read_bytes)) < 1.0);
-
-  // 8. A layer-major pass's work, slice by slice at absolute positions (a 64K continuation, 4096 rows in slices of
+  // 6. A layer-major pass's work, slice by slice at absolute positions (a 64K continuation, 4096 rows in slices of
   //    1536 with a 1024-row tail), equals estimate_step summed over its layer steps; GEMM and attention apart; the
   //    head's one row and the embedding gather are the held memory-bound bytes.
   const int64_t cont = 65536;
@@ -2104,14 +2082,12 @@ void test_a3_calibration_polluted_windows_fit_nothing() {
     CHECK(!sp.ingest(m));
     CHECK(unchanged(sp));
   }
-  // 4. A decode round with mapped reads in it is not HBM time.
+  // 4. A decode round whose reads are not known.
   {
     HardwareSpeeds sp = base;
     ExecutionMetrics m;
     m.rows = 1;
     m.is_decode_round = true;
-    m.host_in_kernels = true;
-    m.total_weight_bytes = 1.0e9;
     m.compute_ms = 5.0;
     CHECK(!sp.ingest(m));
     CHECK(unchanged(sp));
@@ -2242,18 +2218,6 @@ void test_a3_calibration_clean_windows() {
     m.compute_ms = 47.36;
     CHECK(sp.ingest(m));
     CHECK(std::fabs(sp.gpu_compute_flops_per_ms - 145.0e9) < 1.0e3);
-  }
-  // 4. A plain, all-resident decode round fits HBM from its weights + K/V bytes.
-  {
-    HardwareSpeeds sp = base;
-    ExecutionMetrics m;
-    m.rows = 1;
-    m.is_decode_round = true;
-    m.total_weight_bytes = 4.0e9;
-    m.compute_ms = 5.0;  // 800 MB/ms against 600
-    CHECK(sp.ingest(m));
-    CHECK(sp.gpu_hbm_bytes_per_ms > base.gpu_hbm_bytes_per_ms);
-    CHECK(sp.gpu_compute_flops_per_ms == base.gpu_compute_flops_per_ms);
   }
 }
 
@@ -2419,7 +2383,7 @@ void test_a3_calibration_version_and_price_revision() {
     ExecutionMetrics d;
     d.rows = 1;
     d.is_decode_round = true;
-    d.total_weight_bytes = 3.0e9;  // 600 MB/ms
+    d.round_reads = ReadBytes{.device_bytes = 3.0e9};  // 600 MB/ms
     d.compute_ms = 5.0;
     CHECK(!sp.ingest(d));
     ExecutionMetrics n;
@@ -2534,7 +2498,7 @@ void test_a3_decode_sampling_cadence() {
     m.rows = 1;
     m.is_decode_round = true;
     m.compute_ms = 5.0;
-    m.total_weight_bytes = 1.0e9;
+    m.round_reads = ReadBytes{.device_bytes = 1.0e9};
     loop.push_decode_sample(m);  // nothing claimed: dropped
     CHECK(q.pending() == 0 && q.decode_rounds() == 0);
     for (int r = 0; r < 200; ++r) {
@@ -2577,7 +2541,7 @@ void test_a3_decode_sampling_cadence() {
     m.rows = 1;
     m.is_decode_round = true;
     m.compute_ms = 5.0;
-    m.total_weight_bytes = 1.0e9;
+    m.round_reads = ReadBytes{.device_bytes = 1.0e9};
     for (int r = 0; r < 1000 && q.pending() == 0; ++r) loop.observe_step(m);
     CHECK(q.pending() == 1);
     loop.push_decode_sample(m);
@@ -5438,6 +5402,7 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
     rig.state = c.state;
     rig.allow_host_compute = true;
     rig.force_host_compute = c.cpu_experts;
+    rig.lctx.estimate_step_work = test::routed_step_work(1);
     UnifiedExecutionLoop loop;
     rig.bind(loop);
     const std::string what = c.what;
@@ -5446,12 +5411,18 @@ void test_prompt_off_decode_layouts_a_pass_cannot_read() {
     flyx::test::check(c.holds(rig.allocator), what + ": the decode layout is of the case");
     flyx::test::check(rig.allocator.decode_ring() == c.ring,
                       what + (c.ring ? ": its rounds run through a ring" : ": no ring"));
+    const std::optional<ReadBytes> reads = loop.round_reads(1, 601);
+    constexpr double kEmbeddingRow = 4096.0;  // kept in host memory, read in place
+    flyx::test::check(c.ring ? !reads : reads && reads->cpu_bytes > 0.0 && reads->host_bytes == kEmbeddingRow,
+                      what + (c.ring ? ": a round's reads, copied beside its work, say nothing of its time"
+                                     : ": a round's reads are counted where the published layout keeps the weights"));
     flyx::test::check(
         !loop.prompt_on_bound_decode(rig.work(0, 40, false)) && !loop.prompt_on_bound_decode(rig.work(0, 8, false)),
         what + ": a short prompt solves its own layout");
     flyx::test::check(loop.prepare_step(rig.work(0, 40, false)).ok && rig.allocator.active_phase() == 0 &&
                           rig.allocator.decode_ring() == c.ring,
                       what + ": the prompt's own layout leaves the decode layout's ring as it was");
+    flyx::test::check(!loop.round_reads(1, 601), what + ": no round's reads where a prompt's layout is published");
   }
 }
 

@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // MXFP4 experts with MXFP8 inputs (FLYX_ACT_MXFP8, gpt-oss's experts as SGLang runs them) on the block-scaled tensor
 // cores of sm_120a: mma.sync m16n8k32 kind::mxf8f6f4, the inputs' e4m3 values with a ue8m0 scale per 32
-// (k_moe_stage_mxfp8 in moe.cu), the experts' e2m1 codes (in the middle 4 bits of a byte each) with their blocks' E8M0
-// exponents (BlockMat::e8, a byte a block as the file holds it), float32 sums.  Built for sm_120a only (its own
+// (k_moe_stage_mxfp8 in moe_rows.cu), the experts' e2m1 codes (in the middle 4 bits of a byte each) with their blocks'
+// E8M0 exponents (BlockMat::e8, a byte a block as the file holds it), float32 sums.  Built for sm_120a only (its own
 // library); a stub elsewhere.
 //
 // Rounds (1..16 rows, and wide rounds): moe_mxfp4_bf16.cu's tiles and pipeline (tasks of 16 or 32 rows of one expert,
@@ -282,8 +282,10 @@ __global__ void __launch_bounds__(32 * WMW * WT)
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
   const int nb = tk.nb;
-  const auto expert_of = [&](int e) { return SCALES ? mxfp4_expert(e, gt, W, D, RS) : Mxfp4Expert{e, W, nullptr, RS}; };
-  const Mxfp4Expert expert = expert_of(tk.expert);
+  const auto expert_of = [&](int e) {
+    return SCALES ? expert_planes(gt, e, W, D, RS) : ExpertPlanes<uint16_t>{W, nullptr, RS, e};
+  };
+  const ExpertPlanes<uint16_t> expert = expert_of(tk.expert);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x;
@@ -307,7 +309,7 @@ __global__ void __launch_bounds__(32 * WMW * WT)
   // made once: the thread's chunks of a span, the rows' (row (tid + q NTH) / (2 SU), 16 bytes xc of the span's) and the
   // weights' (row (tid + q NTH) / SU, unit wu).  The destinations' rows are taken again where they are written, opaque
   // (device.cuh: opaque), not held over the spans.
-  const uint32_t e_row = uint32_t(expert.local) * uint32_t(N_exp);  // the expert's first row of its codes and exponents
+  const uint32_t e_row = uint32_t(expert.at) * uint32_t(N_exp);  // the expert's first row of its codes and exponents
   uint32_t xsrc[XPT], wsrc[WPT];
 #pragma unroll
   for (int q = 0; q < XPT; ++q) {
@@ -560,7 +562,7 @@ __global__ void __launch_bounds__(32 * WMW * WT)
 template <PassAct ACT, bool IS_DOWN, int TOK, bool ACT8, PassExps EXPS>
 void launch_pass(const uint8_t* xa, const uint8_t* xs, const ExpertMat& W, int N_work, int I_or_H, int K,
                  const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact, float* out, int ld_out, const Launch& L,
-                 uint8_t* oq, uint8_t* os, const ExpertGroupTable& gt) {
+                 uint8_t* oq, uint8_t* os) {
   constexpr bool W288 = TOK == 128 && ACT == PassAct::none && EXPS == PassExps::e8m0;
   constexpr int MT = TOK == 16 ? 1 : TOK == 64 ? 2 : W288 ? 6 : 4, NT = TOK == 16 ? 2 : 4;
   constexpr int WMW = TOK == 16 ? 8 : W288 ? 3 : 4, WT = TOK / (8 * NT);
@@ -575,7 +577,7 @@ void launch_pass(const uint8_t* xa, const uint8_t* xs, const ExpertMat& W, int N
   if (!ready) throw std::runtime_error("moe_mxfp4_mxfp8_pass: the device refused its shared memory");
   launch_dependent_smem(kernel, dim3(ceil_div(N_work, COLS), max_tiles), dim3(32 * WMW * WT), sizeof(S_t), L, xa, xs,
                         W.blk.data, W.blk.e8, mxfp4_e8_pitch(K), W.blk.scales, W.rs, W.N, I_or_H, K, sc.tasks,
-                        sc.n_tasks, sc.pairs, top_k, mact, out, ld_out, oq, os, gt);
+                        sc.n_tasks, sc.pairs, top_k, mact, out, ld_out, oq, os, W.table);
 }
 
 }  // namespace
@@ -623,8 +625,7 @@ void moe_mxfp4_mxfp8_mma(bool fuse_act, bool is_down, int bm, const uint8_t* xa,
 
 void moe_mxfp4_mxfp8_pass(bool fuse_act, bool is_down, int tok, const uint8_t* xa, const uint8_t* xs,
                           const ExpertMat& W, int N_work, int I_or_H, int K, const MoeScratch& sc, int max_tiles,
-                          int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, uint8_t* oq, uint8_t* os,
-                          const ExpertGroupTable* gt) {
+                          int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, uint8_t* oq, uint8_t* os) {
   if (!moe_mxfp4_mxfp8_supported())
     throw std::runtime_error("moe_mxfp4_mxfp8_pass: MXFP8 inputs need sm_120's tensor cores");
   if (tok != 16 && tok != 64 && tok != 128)
@@ -635,21 +636,18 @@ void moe_mxfp4_mxfp8_pass(bool fuse_act, bool is_down, int tok, const uint8_t* x
   if (gateless && (is_down || !oq || W.N != I_or_H || mact.bias))
     throw std::runtime_error("moe_mxfp4_mxfp8_pass: a gateless expert's activation staged for the down GEMM alone, of "
                              "its up rows without biases");
-  if (gt && (!gt->group_base || gt->group_experts <= 0))
-    throw std::logic_error("moe_mxfp4_mxfp8_pass: invalid ExpertGroupTable");
   const bool plane = W.blk.e8 != nullptr;
   if (!plane && !W.blk.scales)
     throw std::runtime_error("moe_mxfp4_mxfp8_pass: the experts' E8M0 exponents (BlockMat::e8) missing");
-  if (plane ? gt || gateless
-            : (fuse_act && !gateless) || !moe_mxfp4_mxfp8_scales_fit(gt ? gt->group_experts : W.n_experts, W.N, K))
+  if (plane ? W.in_groups() || gateless
+            : (fuse_act && !gateless) || !moe_mxfp4_mxfp8_scales_fit(W.experts_a_base(), W.N, K))
     throw std::runtime_error("moe_mxfp4_mxfp8_pass: a plane of exponents gives gated experts in one matrix alone, their "
                              "blocks' scales gateless ones alone, of shapes moe_mxfp4_mxfp8_scales_fit takes");
-  const ExpertGroupTable groups = gt ? *gt : ExpertGroupTable{};
   auto go = [&](auto tc) {
     const auto run = [&](auto act, auto down, auto act8, auto exps) {
       launch_pass<decltype(act)::value, decltype(down)::value, decltype(tc)::value, decltype(act8)::value,
                   decltype(exps)::value>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L, oq,
-                                         os, groups);
+                                         os);
     };
     constexpr std::integral_constant<PassAct, PassAct::none> no_act{};
     constexpr std::integral_constant<PassAct, PassAct::glu> glu{};

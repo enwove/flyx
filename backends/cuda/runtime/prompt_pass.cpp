@@ -80,8 +80,7 @@ int refuse_prompt(const flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in)
   if (in->n_embeds < 0 || in->n_embeds > n) return fail("prefill_ex: n_embeds out of range");
   if (in->n_embeds > 0 && (!in->embeds || !in->embed_rows)) return fail("prefill_ex: missing embeds or embed_rows");
   if (in->return_to_decode != 0 && in->return_to_decode != 1) return fail("prefill_ex: return_to_decode is not 0 or 1");
-  std::string why;
-  if (in->capture && !validate_capture(s->m, in->capture, &why)) return fail("prefill_ex: " + why);
+  if (const std::string why = s->m->capture.refusal(in->capture); !why.empty()) return fail("prefill_ex: " + why);
   if (in->score)
     if (const int rc = refuse_score(p, s->m, *in)) return rc;
   return refuse_unknown_state(s, "prefill");

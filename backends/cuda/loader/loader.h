@@ -95,7 +95,7 @@ struct StateMap {
 using flyx::backends::StackForm;  // the form a stack of several formats is held in
 
 StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d);
-Adapters shape_adapters(const flyx_lora* l, int n);
+// A block's adapters without their weights: each linear's rank as uploaded, its columns and its scale.
 Adapters shape_adapters(const flyx_model_desc& d, const flyx_lora* l, int n);
 
 // WeightLoader binds into `sink` while this lives (null: into allocations of its own).
@@ -189,6 +189,7 @@ class WeightLoader {
   WeightLoader& operator=(const WeightLoader&) = delete;
 
   flyx_bmodel* model() const { return m_; }
+  const flyx_model_desc& desc() const { return desc_; }
   // Whether the weights bound go to a sink that only counts: no bytes to read, convert or copy for them.
   bool measuring() const { return m_->slab_sink && m_->slab_sink->measure_only; }
   const LoadTimes& times() const { return times_; }
@@ -300,12 +301,13 @@ class WeightLoader {
   float* vecs(const std::vector<int>& ws);
   float* put(const std::vector<float>& values);
 
-  // Vision encoder loaders: honor BackendOptions::vision (GPU vs pinned host RAM) and vision_quant (exact/q8/nvfp4).
+  // The vision encoder's weights (bind_vision.cpp), held where BackendOptions::vision says and, the linears, as
+  // vision_quant says.
   VisionVec vision_vec(int w) { return vision_put(host_f32(w)); }
   VisionVec vision_put(const std::vector<float>& values);
   // exact: held as vision_quant=exact holds it, whatever the option (flyx_vision_merge_block::exact_weights).
-  VisionLin vision_lin(int w, bool exact = false) { return vision_lin_stack({w}, nullptr, exact); }
-  VisionLin vision_lin_stack(const std::vector<int>& ws, int* rows_out = nullptr, bool exact = false);
+  VisionLin vision_lin(int w, bool exact = false) { return vision_lin_stack({w}, exact); }
+  VisionLin vision_lin_stack(const std::vector<int>& ws, bool exact = false);
 
  private:
   // How expert_mat copies a 3D expert weight, or weights stacked expert by expert, at a split, and so the file ranges
@@ -368,10 +370,12 @@ class WeightLoader {
   void each_piece(const void* file, size_t bytes, Fn&& fn);
   void upload_f32_fill(float* dst, size_t count, float value, bool to_host);
   void upload_nvfp4_planes(int w, const RowOrder& order, uint8_t* dst_q, uint8_t* dst_s, float* dst_rs, bool to_host);
+  // Weights ws' rows into l's planes, which are in host memory; and one weight's, quantized, from l's row `first` on.
+  void fill_vision_lin(const std::vector<int>& ws, const VisionLin& l);
+  void quantize_vision_rows(int w, const VisionLin& l, size_t first);
 
   flyx_bmodel* m_ = nullptr;
-  const flyx_weight* weights_ = nullptr;
-  int n_weights_ = 0;
+  flyx_model_desc desc_;
   mutable std::vector<bool> asked_;          // t(w) was called
   mutable std::vector<int> read_;            // t(w) since trim_read, each once
   mutable std::vector<bool> noted_;          // in read_

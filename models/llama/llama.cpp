@@ -13,7 +13,6 @@
 // its taps and context nodes go into the programs here.
 #include "models/llama/llama.h"
 
-#include <cmath>
 #include <stdexcept>
 
 #include "models/common/decoder_tree_model.h"
@@ -61,36 +60,6 @@ Config read_gguf_config(const ModelFile& file) {
   return f;
 }
 
-// The target's own adapters (ABI 43): the header's "lora" section, y = W x + scale b (a x) on every linear of every
-// layer with one rank; rank 0: none.  The file names them among the parts a reader must not ignore ("requires",
-// .flyx format 2), so that a build that would read the target without them refuses the file instead.
-struct Lora {
-  int rank = 0;
-  float scale = 1.f;
-};
-
-Lora read_lora(const ModelFile& file) {
-  const json& h = file.header();
-  if (!h.is_object() || !h.contains("lora") || h.at("lora").is_null()) return {};
-  const json& l = h.at("lora");
-  bool required = false;
-  if (h.contains("requires"))
-    for (const auto& r : h.at("requires")) required = required || r == "lora";
-  if (!required)
-    throw std::runtime_error("lora: adapters the file does not require (\"requires\": [\"lora\"], .flyx format 2), "
-                             "which a build without them would read as the plain model: convert the file again");
-  Lora a;
-  a.rank = l.at("rank").get<int>();
-  a.scale = l.at("scale").get<float>();
-  if (a.rank < 1 || !std::isfinite(a.scale) || a.scale == 0.f)
-    throw std::runtime_error("lora: rank " + std::to_string(a.rank) + ", scale " + std::to_string(a.scale) +
-                             " (a rank of 1 or more, a finite scale other than 0)");
-  if (a.rank > kMaxHeadDim)  // bounded as a model's dimensions are (models/model.h)
-    throw std::runtime_error("lora: rank " + std::to_string(a.rank) + ", past any model's (at most " +
-                             std::to_string(kMaxHeadDim) + ")");
-  return a;
-}
-
 Config read_config(const json& c) {
   Config f{};
   f.hidden = c.at("hidden");
@@ -128,11 +97,6 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
                   "checkpoint with python/convert",
            false;
   const Config c = GgufMeta::is(file) ? read_gguf_config(file) : read_config(file.header().at("config"));
-  const Lora lora = GgufMeta::is(file) ? Lora{} : read_lora(file);
-  // A PEFT adapter given beside the model (--lora): Hugging Face's rows, which are this family's in either format.
-  const CompanionLora peft = find_lora(
-      file, {"attn.q", "attn.k", "attn.v", "attn.o", "mlp.gate", "mlp.up", "mlp.down"}, c.layers);
-  if (peft && lora.rank) return *err = "a LoRA adapter (--lora) beside a file with adapters of its own", false;
   trained_ctx_ = c.trained_ctx;
 
   drafters::TargetSpec target{
@@ -142,21 +106,8 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
   if (!choose(file, o, target, &drafters, err)) return false;
 
   const int H = c.hidden, layers = c.layers, V = c.vocab, I = c.inter;
-  const int nh = c.n_heads, nkv = c.n_kv, hd = c.head_dim;
   auto n = [&](const std::string& name) { return c.gguf ? gguf_name(name) : name; };  // the file's name for a tensor
   Tables& T = tables_;
-  // A linear's adapter: its a [rank, in] and b [out, rank] beside the linear's weight (python/convert --lora), bf16;
-  // or the PEFT adapter's (--lora), none (rank 0) on a linear it leaves out.
-  auto adapter = [&](const std::string& linear, int64_t out, int64_t in) {
-    if (peft) return T.lora(peft, linear, out, in);
-    const flyx_lora l{T.weight(linear + ".lora_a", {lora.rank, in}), T.weight(linear + ".lora_b", {out, lora.rank}),
-                      lora.rank, lora.scale, -1, -1, 0, 0};
-    for (int w : {l.a, l.b})
-      if (T.weights[size_t(w)].t->dtype != FLYX_DT_BF16)
-        throw std::runtime_error(std::string(T.weights[size_t(w)].t->name) + ": an adapter that is not bf16");
-    return l;
-  };
-  const bool adapted = lora.rank || peft;
   embed_ = T.embed_block(H, V, n);
   head_ = T.head_block(H, V, embed_, 0.0, c.eps, n);
   AttnBlockSpec attn_spec{H, c.n_heads, c.n_kv, c.head_dim, c.head_dim, FLYX_GATE_NONE, c.theta, 0.0, c.eps};
@@ -168,24 +119,9 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
     if (!qk_norm && (T.has(n(p + "attn.q_norm")) || T.has(n(p + "attn.k_norm"))))
       throw std::runtime_error(p + "attn: q/k norms in a Llama file (a Qwen3 checkpoint converted as Llama?)");
     const int attn = T.attn_block(p, attn_spec, n);
-    if (adapted) {
-      flyx_attn_block& a = T.at(attn).attn;
-      a.lora[0] = adapter(p + "attn.q", nh * hd, H);
-      a.lora[1] = adapter(p + "attn.k", nkv * hd, H);
-      a.lora[2] = adapter(p + "attn.v", nkv * hd, H);
-      a.lora[3] = adapter(p + "attn.o", H, nh * hd);
-    } else if (!c.gguf) {  // any of the seven linears' adapters: refused, never read as none
-      for (const char* l : {"attn.q", "attn.k", "attn.v", "attn.o", "mlp.gate", "mlp.up", "mlp.down"})
-        if (T.has(p + l + ".lora_a") || T.has(p + l + ".lora_b"))
-          throw std::runtime_error(p + l + ": adapters without the header's lora section");
-    }
+    T.adapt(attn, p);
     const int mlp = T.mlp_block(p, H, I, 0.0, c.eps, n);
-    if (adapted) {
-      flyx_mlp_block& f = T.at(mlp).mlp;
-      f.lora[0] = adapter(p + "mlp.gate", I, H);
-      f.lora[1] = adapter(p + "mlp.up", I, H);
-      f.lora[2] = adapter(p + "mlp.down", H, I);
-    }
+    T.adapt(mlp, p);
     tree.layers.push_back({attn, mlp});
   }
   attach(drafters, file, target);

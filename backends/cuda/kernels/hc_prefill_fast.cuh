@@ -2,8 +2,8 @@
 // Hyper-Connection launchers of fused prefill passes (more than FLYX_MAX_ROWS rows, never a round): the streams in
 // bf16 (ResState::hc_wide16, regions/hc.cpp hc_wide16_pass), one CTA a row for the scatter + per-stream norm, and
 // a prefill MoE's sum folded into the scatter after it.  Kept outside launchers/hyper_connection.cuh so only the
-// translation units that use them include it (hyper_connection.cu, ple.cu, gemm_q8_tma.cu, regions/hc.cpp,
-// regions/moe.cpp, regions/drafters.cpp, regions/nodes.cpp).
+// translation units that use them include it (hc_prefill.cu, hyper_connection.cu, ple.cu, gemm_q8_tma.cu,
+// regions/hc.cpp, regions/moe.cpp, regions/drafters.cpp, regions/nodes.cpp).
 //
 // The streams in bf16: wide16 is [rows][streams][hidden] bf16 values from RowBufs::hc_wide's first byte (half the
 // floats it holds).  A value is rounded to bf16 once where it is written (EXPAND's copy, SCATTER's sum, PLE's
@@ -30,7 +30,7 @@ void tap_hc_mean_bf16(const bf16* wide16, int H, int streams, float* feats, int 
 // ple_convolve on bf16 streams: wide16 = wide16 + (y + silu(conv)), the float32 sum rounded once.
 void ple_convolve_bf16(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, bf16* wide16,
                        const int* tokens, int rows, const DevParams* p, const TreeRows* tree, bool round, int next,
-                       int snap, int snap_rows, cudaStream_t st, const Launch* L = nullptr);
+                       int snap, int snap_rows, const Launch& L);
 
 // The one-CTA-a-row scatter + per-stream norm (k_hc_row): a pass's rows (more than FLYX_MAX_ROWS, no round), up to
 // kHcRowMaxStreams streams of a hidden width that is a multiple of 32 up to kHcRowMaxHidden.  A row's CTA reads its

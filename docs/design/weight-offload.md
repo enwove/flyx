@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 161. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 162. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -250,7 +250,17 @@ a lookup round due is counted over the engine's replies, the read of a reply's f
 For a new match later in the reply the planner keeps the lengths of earlier matches in this reply. At each width it
 prices them again with the latest acceptance estimates, counting one shortest global match as a prior. The first read,
 a probe and a continuing copy still use the yield of a long copy. Once the proposal is in hand its actual match length
-sets the expectation.
+sets the expectation. A match that runs into an end token of the source turn counts only the drafts before it and
+the verifier's own token. A wider round can still win on the value of that prefix. The next round's forecast
+counts what remains of the source if this copy continues. An unrelated match has its own full estimate.
+Both verification and the comparison against a model round stop learning about the copy at that boundary.
+
+A launch can hold the host past the end of the round ahead. The reader can then see a long interval followed by
+a short one. For a queued round the clock uses the time between the two results' publication on the backend,
+at most the wall time since launch. A launch on an idle device uses the wall time to a timely read. If already
+done when first observable, as on a synchronous backend, it uses that observation before the host takes its
+turn or launches more work. A delayed read without a known start on the backend clock or a timely observation
+gives no price. The trace still reports each actual read interval.
 
 A repeated passage can help the model drafter too. When a model round runs where lookup had a new match, the
 planner observes what that plan gave at the same position. An adaptive stop counts what it gave, up to the width

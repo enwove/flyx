@@ -21,6 +21,7 @@
 #include "core/plan/budget.h"
 #include "core/plan/decode_round_cost.h"
 #include "core/plan/load_placement.h"
+#include "core/plan/manifest_objects.h"
 #include "core/plan/pageable_stage.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/walk_index.h"
@@ -196,7 +197,7 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
     const auto keep = layout.keep[obj.id];
     if (keep != plan::Keep::resident && keep != plan::Keep::host_read) continue;
     const uint64_t bytes = index.committed_bytes(size_t(obj.id), gran);
-    const uint64_t mapped = ((bytes + gran - 1) / gran) * gran;
+    const uint64_t mapped = plan::whole_granules(bytes, gran);
     if (keep == plan::Keep::resident) {
       incoming->pages.device_bytes += mapped;
     } else {

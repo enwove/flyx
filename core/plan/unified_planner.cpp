@@ -8,7 +8,6 @@
 #include <utility>
 
 #include "core/plan/decode_layout.h"
-#include "core/plan/host_tier_allocator.h"
 #include "core/plan/manifest_objects.h"
 #include "core/plan/move_in_source.h"
 #include "core/plan/plan_contents.h"
@@ -906,7 +905,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   const UnifiedPlan& decode_plan = home ? *home : solved_home;
   // The rest is made once a wide or hand-planned request, never on the steady decode path above.
   const MoveInSource moves(req.state);
-  const PrefillPricer pricer(req, rows, decode_plan, moves, budget_callback(req));
+  const PrefillPricer pricer(req, rows, decode_plan, moves, budget_callback(req), quote_workers_);
   const PrefillTask task{
       .req = req,
       .rows = rows,

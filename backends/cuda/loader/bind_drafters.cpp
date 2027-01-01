@@ -252,10 +252,6 @@ DFlashBlock dspine(WeightLoader& L, const flyx_model_desc& d, const flyx_dspine_
 // scored on its rows) and the candidate head's two factors (bf16: the rough scores' order is all they are for).
 Eagle4Block eagle4(WeightLoader& L, const flyx_model_desc& d, const flyx_eagle4_block& b, const StateMap& sm,
                    DraftQuant dq) {
-  expect(b.n_taps >= 1 && b.n_taps <= FLYX_EAGLE4_MAX_TAPS && b.target_hidden == d.hidden && b.hidden == d.hidden &&
-             b.window >= 0 && b.vocab > 0 && b.vocab <= d.vocab && b.cand_rank > 0 && b.n_cands > 0 &&
-             b.n_cands <= b.vocab,
-         "EAGLE-4 dimensions");
   Eagle4Block e = init_eagle4_meta(b);
   AttnBlock& a = e.attn;
   rope_register(a.theta, a.rot);
@@ -400,34 +396,10 @@ bool is_block_drafter_kind(int k) {
 
 std::vector<char> drafter_blocks(const flyx_model_desc& d) {
   std::vector<char> out = flyx::interfaces::drafter_layer_blocks(d);
-  auto need = [&](int owner, int j, std::initializer_list<int> kinds, const char* what) {
-    expect(j >= 0 && j < d.n_blocks && std::count(kinds.begin(), kinds.end(), d.blocks[j].kind) > 0,
-           "block " + std::to_string(owner) + " names no " + what + " block");
-  };
   for (int i = 0; i < d.n_blocks; ++i) {
-    const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP) {
-      out[size_t(i)] = 1;
-      need(i, b.mtp.attn, {FLYX_BLOCK_ATTN}, "attention");
-      need(i, b.mtp.mlp, {FLYX_BLOCK_MLP, FLYX_BLOCK_MOE}, "MLP or MoE");
-      if (b.mtp.has_hc) {
-        need(i, b.mtp.hc_attn, {FLYX_BLOCK_HC}, "HC attn");
-        need(i, b.mtp.hc_ffn, {FLYX_BLOCK_HC}, "HC ffn");
-        need(i, b.mtp.hc_head, {FLYX_BLOCK_HC}, "HC head");
-      }
-    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {  // its layers beside MTP's; its head with the target's (Pass 1)
-      const auto& g = b.kv_shared_mtp;
-      expect(g.layers >= 1 && g.first_layer >= 0 && int64_t(g.first_layer) + 2 * int64_t(g.layers) <= d.n_blocks,
-             "the kv-shared MTP drafter names layers past the blocks");
-      out[size_t(i)] = 1;
-      for (int j = 0; j < g.layers; ++j) {
-        need(i, g.first_layer + 2 * j, {FLYX_BLOCK_ATTN}, "attention");
-        need(i, g.first_layer + 2 * j + 1, {FLYX_BLOCK_MLP}, "MLP");
-      }
-    }
+    const int kind = d.blocks[i].kind;
+    if (kind == FLYX_BLOCK_MTP || kind == FLYX_BLOCK_KV_SHARED_MTP || is_block_drafter_kind(kind)) out[size_t(i)] = 1;
   }
-  for (size_t i = 0; i < out.size(); ++i)
-    if (is_block_drafter_kind(d.blocks[i].kind)) out[i] = 1;
   return out;
 }
 

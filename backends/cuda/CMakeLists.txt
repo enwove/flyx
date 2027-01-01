@@ -55,8 +55,12 @@ set(FLYX_CUDA_KERNEL_SOURCES
     kernels/probe_gate.cu kernels/rel_attn_prep.cu kernels/rel_attention.cu kernels/rel_attention_pass.cu
     kernels/shortconv.cu kernels/attn_res.cu kernels/loop_ctrl.cu kernels/linear_f32.cu
     kernels/gdn_chunk.cu kernels/rows.cu kernels/sampling.cu kernels/draft.cu kernels/draft_head.cu kernels/eagle4.cu
-    kernels/stop_decide.cu kernels/vision.cu kernels/hyper_connection.cu kernels/indexed_attention.cu kernels/indexer_fp8.cu kernels/qsa_cache.cu kernels/ple.cu
-    kernels/moe.cu kernels/moe_lora.cu kernels/moe_sum_norm.cu kernels/moe_mxfp4_bf16.cu kernels/moe_mxfp4_q8.cu kernels/hybrid.cu
+    kernels/stop_decide.cu kernels/vision.cu kernels/hyper_connection.cu kernels/hc_prefill.cu kernels/hc_static.cu
+    kernels/indexed_attention.cu kernels/qsa_index.cu kernels/qsa_score.cu kernels/qsa_select.cu kernels/indexer_fp8.cu
+    kernels/qsa_attend_pass.cu kernels/qsa_cache.cu kernels/ple.cu
+    kernels/moe.cu kernels/moe_route.cu kernels/moe_tasks.cu kernels/moe_rows.cu kernels/moe_ahead.cu
+    kernels/moe_nvfp4.cu kernels/moe_bf16.cu
+    kernels/moe_lora.cu kernels/moe_sum_norm.cu kernels/moe_mxfp4_bf16.cu kernels/moe_mxfp4_q8.cu kernels/hybrid.cu
     kernels/dspark.cu kernels/dspine.cu kernels/expert_cache.cu kernels/head_planes.cu)
 
 # The device code's flags: line tables unless left out, the fatbinary's compression (top-level CMakeLists.txt).
@@ -127,7 +131,7 @@ endif()
 # Host code only: built by the C++ compiler, kernels come from the static library.
 set(FLYX_CUDA_HOST_SOURCES
   options.cpp
-  runtime/paged/page_pool.cpp runtime/paged/pageable_pool.cpp runtime/paged/host_span_pool.cpp runtime/paged/object_table.cpp runtime/paged/host_transfer_engine.cpp runtime/paged/sparse_kv_fetcher.cpp runtime/paged/step_executor.cpp runtime/paged/step_pull.cpp runtime/paged/plan_translate.cpp runtime/paged/plan_objects.cpp runtime/paged/plan_steps.cpp runtime/paged/plan_residents.cpp runtime/paged/settled_weights.cpp runtime/paged/phase_switch.cpp runtime/paged/paged_runtime.cpp runtime/paged/pass_hooks.cpp runtime/paged/bind_kv.cpp runtime/paged/bind_rows.cpp
+  runtime/paged/page_pool.cpp runtime/paged/pool_buf.cpp runtime/paged/pageable_pool.cpp runtime/paged/host_span_pool.cpp runtime/paged/object_table.cpp runtime/paged/host_transfer_engine.cpp runtime/paged/d2h_ring.cpp runtime/paged/sparse_kv_fetcher.cpp runtime/paged/step_executor.cpp runtime/paged/step_pull.cpp runtime/paged/step_end.cpp runtime/paged/plan_translate.cpp runtime/paged/plan_objects.cpp runtime/paged/plan_steps.cpp runtime/paged/plan_residents.cpp runtime/paged/settled_weights.cpp runtime/paged/phase_switch.cpp runtime/paged/phase_retire.cpp runtime/paged/phase_swaps.cpp runtime/paged/paged_runtime.cpp runtime/paged/pass_hooks.cpp runtime/paged/bind_kv.cpp runtime/paged/bind_rows.cpp
   loader/weight_layout.cpp loader/expert_planes.cpp
   loader/draft_experts.cpp loader/weights.cpp
   runtime/offload/expert_path_rates.cpp
@@ -146,11 +150,12 @@ set(FLYX_CUDA_HOST_SOURCES
   regions/mlp.cpp regions/moe.cpp regions/nodes.cpp regions/paged_row_banks.cpp regions/pass.cpp regions/pass_steps.cpp
   regions/plan.cpp regions/rel_attention.cpp regions/supported.cpp)
 set(FLYX_CUDA_BIND_SOURCES
-  open_model.cpp layouts.cpp loader/bind.cpp loader/bind_drafters.cpp loader/bind_vision.cpp loader/bind_skeleton.cpp
-  loader/adapters.cpp
+  open_model.cpp layouts.cpp loader/bind.cpp loader/bind_layers.cpp loader/bind_drafters.cpp loader/bind_vision.cpp
+  loader/bind_skeleton.cpp loader/adapters.cpp
   runtime/state.cpp runtime/row_needs.cpp runtime/row_buffers.cpp runtime/qsa_stage.cpp
   runtime/pass_rings.cpp runtime/startup_probe.cpp
   runtime/paged/paged_weights_state.cpp runtime/paged/cold_cpu_experts.cpp runtime/paged/gather_probe.cpp
+  runtime/paged/gather_choice.cpp
   runtime/paged/weight_pack.cpp runtime/paged/weight_objects.cpp runtime/paged/weight_backing.cpp
   runtime/paged/pack_dense.cpp runtime/paged/pack_experts.cpp runtime/paged/pack_sign_heads.cpp
   runtime/paged/packed_bytes.cpp runtime/paged/weight_bind.cpp runtime/paged/weight_retier.cpp
@@ -160,7 +165,9 @@ set(FLYX_CUDA_BIND_SOURCES
 add_library(flyx_cuda_host STATIC ${FLYX_CUDA_HOST_SOURCES} ${FLYX_CUDA_BIND_SOURCES})
 target_link_libraries(flyx_cuda_host PUBLIC flyx_cuda_kernels flyx_cuda_cold_cpu CUDA::cudart_static ${CMAKE_DL_LIBS})
 # The paged runtime's transfer engine and its CUDA streams and events.
-target_sources(flyx_cuda_host PRIVATE runtime/paged/transfer_engine.cpp runtime/paged/cuda_transfer_backend.cpp)
+target_sources(flyx_cuda_host PRIVATE runtime/paged/fence_program.cpp runtime/paged/step_fences.cpp
+               runtime/paged/arena_touches.cpp
+               runtime/paged/transfer_engine.cpp runtime/paged/cuda_transfer_backend.cpp)
 # (fast: what goes over the weights' and the K/V rows' own bytes on the CPU)
 flyx_for_size(flyx_cuda_host FAST loader/weights.cpp loader/expert_planes.cpp loader/draft_experts.cpp
               runtime/ple_prefetch.cpp runtime/offload/dense_cpu_mlp_runtime.cpp

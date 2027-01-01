@@ -555,7 +555,7 @@ bool PlePrefetcher::fetch_on_device(const Pass& ps, Lane& lane, const PleBlock& 
   if (capturing != cudaStreamCaptureStatusNone)
     throw std::logic_error("cuda: a captured prefill pass reads PLE rows it did not fetch ahead");
   const int R = ps.rows;
-  ple_hash(b.dims, ple_window(s, b), buf.tokens, buf.ple_ids, R, s->P, nullptr, st);
+  ple_hash(b.dims, ple_window(s, b), buf.tokens, buf.ple_ids, R, s->P, nullptr, Launch{st});
   ids_.resize(size_mul(size_t(R), size_t(lane.heads)));
   CK(cudaMemcpyAsync(ids_.data(), buf.ple_ids, ids_.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
   CK(cudaStreamSynchronize(st));
@@ -594,8 +594,8 @@ void PlePrefetcher::stream_segment(const Pass& ps, Lane& lane, const PleBlock& b
     for (size_t i = 0; i < n; ++i) std::memcpy(slot.host + i * stride, unique + size_t(at[i]) * stride, stride);
     CK(cudaMemcpyAsync(slot.device, slot.host, n * stride, cudaMemcpyHostToDevice, st));
     CK(cudaEventRecord(slot.copied, st));
-    ple_decode(slot.device, stride, b.dtype, D, nullptr, int(n), ps.v.b.ple_embed + size_t(dst_row_off + r) * Z, st,
-               b.scale, &ps.v.L);
+    ple_decode(slot.device, stride, b.dtype, D, nullptr, int(n), ps.v.b.ple_embed + size_t(dst_row_off + r) * Z, ps.v.L,
+               b.scale);
   }
 }
 
@@ -629,7 +629,7 @@ void PlePrefetcher::ask(const Pass& ps, Lane& lane, int rows, bool last) {
     throw std::logic_error("cuda: a round of " + std::to_string(rows) + " PLE rows");
   const auto& b = std::get<PleBlock>(ps.s->m->blocks[size_t(lane.block)]);
   ple_hash(b.dims, ple_window(ps.s, b), last ? ps.v.b.tokens : nullptr, lane.round_ids, rows, ps.s->P,
-           last ? tree_of(ps) : nullptr, ps.v.L.st, nullptr, {lane.words, last});
+           last ? tree_of(ps) : nullptr, Launch{ps.v.L.st}, {lane.words, last});
   if (!last) return;
   lane.asked_rows = rows;
   cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
@@ -656,8 +656,8 @@ void PlePrefetcher::materialize_round(const Pass& ps, const PleBlock& b) {
   if (lane.asked_rows && lane.asked_rows != ps.rows) await(ps, lane);
   if (!lane.asked_rows) ask(ps, lane, ps.rows, true);
   await(ps, lane);
-  ple_decode(lane.round_packed, lane.stride, b.dtype, b.dims.row_width, nullptr, ps.rows * lane.heads,
-             ps.v.b.ple_embed, ps.v.L.st, b.scale, &ps.v.L);
+  ple_decode(lane.round_packed, lane.stride, b.dtype, b.dims.row_width, nullptr, ps.rows * lane.heads, ps.v.b.ple_embed,
+             ps.v.L, b.scale);
 }
 
 void PlePrefetcher::end_pass(const Pass& ps) {

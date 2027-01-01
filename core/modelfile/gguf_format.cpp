@@ -334,7 +334,7 @@ void append_shard_tensors(const uint8_t* data, size_t size, const ShardHeader& h
   std::vector<Entry> entries;
   entries.reserve(size_t(h.n_tensors));
   for (uint64_t i = 0; i < h.n_tensors; ++i) {
-    std::string name = r.string(64);
+    const std::string name = r.string(64);
     if (name.empty() || result->index.count(name)) invalid("empty or duplicate GGUF tensor name");
     flyx_tensor_view v{};
     const uint32_t rank = r.read<uint32_t>();
@@ -376,9 +376,7 @@ void append_shard_tensors(const uint8_t* data, size_t size, const ShardHeader& h
     const uint64_t offset = r.read<uint64_t>();
     if (offset % h.alignment) invalid("unaligned GGUF tensor offset: " + name);
     entries.push_back({offset, result->tensors.size()});
-    result->index[name] = result->tensors.size();
-    result->names.push_back(std::move(name));
-    result->tensors.push_back(v);
+    result->add(name, v);
   }
   const size_t header_end = h.tensor_pos + r.position();
   const size_t padding = (h.alignment - header_end % h.alignment) % h.alignment;
@@ -405,8 +403,7 @@ void finalize_contents(json&& meta, const GgufVocabulary& vocabulary, uint32_t v
   if (quantized && (!meta.contains("general.quantization_version") ||
                     integer(meta.at("general.quantization_version"), "quantization version", 0, INT_MAX) != 2))
     invalid("unsupported or missing GGUF quantization version (need 2)");
-  for (size_t i = 0; i < result->tensors.size(); ++i)
-    result->tensors[i].name = result->names[i].c_str();  // names is final now: its strings do not move
+  result->name_tensors();
   if (!meta.contains("general.architecture") || !meta.at("general.architecture").is_string())
     invalid("GGUF without general.architecture");
   result->arch = meta.at("general.architecture").get<std::string>();
@@ -484,21 +481,18 @@ bool map_file(const std::string& path, const PathAllowFn& allow_path, const std:
 // llama.cpp lets its PLE-only file replace the model's table and nothing another extra file holds).  Once an extra
 // shard replaces a slot, that slot belongs to the extra shard and a second extra shard cannot replace it again.
 // Returns the number of tensors that were new.
-int merge_tensors(ModelFile::Contents* into, ModelFile::Contents&& from, bool replaces, size_t replaceable,
+int merge_tensors(ModelFile::Contents* into, const ModelFile::Contents& from, bool replaces, size_t replaceable,
                   std::set<size_t>* overridden, const std::string& file) {
   int added = 0;
   for (size_t i = 0; i < from.names.size(); ++i) {
-    const auto it = into->index.find(from.names[i]);
-    if (it != into->index.end()) {
-      if (!replaces || it->second >= replaceable || (overridden && !overridden->insert(it->second).second))
-        invalid("tensor " + from.names[i] + " is in " + file + " and in another file of the model");
-      into->tensors[it->second] = from.tensors[i];
+    if (into->add(from.names[i], from.tensors[i])) {
+      ++added;
       continue;
     }
-    into->index[from.names[i]] = into->tensors.size();
-    into->names.push_back(std::move(from.names[i]));
-    into->tensors.push_back(from.tensors[i]);
-    ++added;
+    const size_t at = into->index.at(from.names[i]);
+    if (!replaces || at >= replaceable || (overridden && !overridden->insert(at).second))
+      invalid("tensor " + from.names[i] + " is in " + file + " and in another file of the model");
+    into->tensors[at] = from.tensors[i];
   }
   return added;
 }
@@ -618,13 +612,13 @@ void read_gguf_files(std::vector<std::unique_ptr<os::MappedFile>>* maps, const s
       ++skipped;
       continue;
     }
-    found += merge_tensors(&result, std::move(part), false, 0, nullptr, numbered[size_t(i)]);
+    found += merge_tensors(&result, part, false, 0, nullptr, numbered[size_t(i)]);
   }
   const size_t model_tensors = result.tensors.size();
   std::set<size_t> overridden;
   int given = 0;  // tensors the extra files add
   for (size_t e = 0; e < extras.size(); ++e)
-    given += merge_tensors(&result, std::move(extras[e]), extras[e].names.size() == 1, model_tensors, &overridden,
+    given += merge_tensors(&result, extras[e], extras[e].names.size() == 1, model_tensors, &overridden,
                            extra_paths[e]);
   if (skipped) {
     if (expected_tensors < 0 || skipped > int(replaced.size()) || found + given != expected_tensors)

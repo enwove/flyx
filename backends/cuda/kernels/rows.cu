@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Row-wise kernels: RMS norm, embedding, round rows, SwiGLU, residual add.
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1992,13 +1993,15 @@ void kv_drain_pageable(const PageDrainLayer* layers, int n_layers, const DevPara
 
 namespace {
 constexpr int kRingEntryWords = int(sizeof(flyx_round_result) / sizeof(uint32_t));
-static_assert(sizeof(flyx_round_result) % sizeof(uint32_t) == 0, "a ring entry is copied in 32-bit words");
+constexpr int kPayloadWords = int(offsetof(flyx_round_result, completed_ns) / sizeof(uint32_t));
+static_assert(kPayloadWords * sizeof(uint32_t) + sizeof(uint64_t) == sizeof(flyx_round_result));
 
 // The pass's own entry only (new_entry wrote it at P->seq_no): the one before it, which the host may be reading while
 // this pass runs (two in flight), is left alone.
 __global__ void k_ring_publish(const DevParams* P, const uint32_t* __restrict__ ring, uint32_t* host) {
   const size_t at = size_t(P->seq_no % kRing) * kRingEntryWords;
-  for (int i = threadIdx.x; i < kRingEntryWords; i += blockDim.x) host[at + i] = ring[at + i];
+  for (int i = threadIdx.x; i < kPayloadWords; i += blockDim.x) host[at + i] = ring[at + i];
+  if (threadIdx.x == 0) reinterpret_cast<flyx_round_result*>(host + at)->completed_ns = global_ns();
   __threadfence_system();  // the host reads the mirror once the pass's event has fired
 }
 }  // namespace

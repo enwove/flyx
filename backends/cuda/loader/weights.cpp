@@ -249,18 +249,6 @@ struct QuantHostPipe {
   }
 };
 
-// Host plane buffer for vision_lin_stack: either pinned host memory (owned by flyx_bmodel) or a temporary vector
-// (for disk blobs or CPU-quantized staging prior to device upload). Move-safe: never stores an internal pointer.
-template <class T>
-struct VisionPlaneBuf {
-  std::vector<T> tmp;
-  T* pinned = nullptr;
-  size_t count = 0;
-  T* data() { return pinned ? pinned : tmp.data(); }
-  const T* data() const { return pinned ? pinned : tmp.data(); }
-  size_t bytes() const { return count * sizeof(T); }
-};
-
 void ggml_nvfp4_planes_with(
     const flyx_tensor_view* v, const std::function<size_t(size_t)>& order, uint8_t* q, uint8_t* s,
     const std::function<void(size_t, const std::function<void(size_t, size_t)>&)>& dispatch) {
@@ -279,8 +267,7 @@ void ggml_nvfp4_planes_with(
 // ---- WeightLoader --------------------------------------------------------------------------
 WeightLoader::WeightLoader(flyx_bmodel* model, const flyx_model_desc& desc)
     : m_(model),
-      weights_(desc.weights),
-      n_weights_(desc.n_weights),
+      desc_(desc),
       asked_(size_t(std::max(desc.n_weights, 0))),
       noted_(size_t(std::max(desc.n_weights, 0))) {
   reads_.reset(model->file_reads);
@@ -317,8 +304,8 @@ void WeightLoader::copy_to_dst(void* dst, const void* src, size_t bytes) {
 }
 
 void WeightLoader::tensor_ahead(int w, bool to_host) {
-  if (!reads_.active() || w < 0 || w >= n_weights_) return;
-  const flyx_tensor_view* v = weights_[w].t;
+  if (!reads_.active() || w < 0 || w >= desc_.n_weights) return;
+  const flyx_tensor_view* v = desc_.weights[w].t;
   if (!v || !v->data || v->nbytes == 0) return;
   if (v->ndim == 2 && m_->opt.packed_blocks && blocks_supported(v->dtype, int(v->shape[1]))) {
     const BlockLayout l = blocks_layout(v->dtype);
@@ -341,7 +328,7 @@ void WeightLoader::tensor_ahead(int w, bool to_host) {
   }
   if (v->dtype == FLYX_DT_NVFP4 && v->nbytes >= (size_t(1) << 20)) {
     pieces_ahead(v->data, v->nbytes);
-    if (const auto* sc = weights_[w].scale; sc && sc->data && sc->nbytes >= (size_t(1) << 20))
+    if (const auto* sc = desc_.weights[w].scale; sc && sc->data && sc->nbytes >= (size_t(1) << 20))
       pieces_ahead(sc->data, sc->nbytes);
   }
 }
@@ -371,7 +358,7 @@ void WeightLoader::finish() {
 void WeightLoader::trim_read() {
   for (const int w : read_) {
     noted_[size_t(w)] = false;
-    const flyx_weight& fw = weights_[w];
+    const flyx_weight& fw = desc_.weights[w];
     for (const flyx_tensor_view* v : {fw.t, fw.scale, fw.scale2})
       if (v && v->data) trimmer_.trim(v->data, size_t(v->nbytes));
   }
@@ -379,14 +366,15 @@ void WeightLoader::trim_read() {
 }
 
 const flyx_tensor_view* WeightLoader::t(int w) const {
-  if (w < 0 || w >= n_weights_ || !weights_[w].t) throw std::runtime_error("weight " + std::to_string(w) + " missing");
+  if (w < 0 || w >= desc_.n_weights || !desc_.weights[w].t)
+    throw std::runtime_error("weight " + std::to_string(w) + " missing");
   asked_[size_t(w)] = true;
-  if (audit::on()) audit::weight(weights_[w].t->name);  // the allocations that follow are this weight's
+  if (audit::on()) audit::weight(desc_.weights[w].t->name);  // the allocations that follow are this weight's
   if (!noted_[size_t(w)]) {
     noted_[size_t(w)] = true;
     read_.push_back(w);
   }
-  return weights_[w].t;
+  return desc_.weights[w].t;
 }
 
 size_t WeightLoader::numel(const flyx_tensor_view* v) {
@@ -401,7 +389,7 @@ bool WeightLoader::numbers(const flyx_tensor_view* v) {
 }
 
 double WeightLoader::scale_of(int w) const {
-  const flyx_weight& fw = weights_[w];
+  const flyx_weight& fw = desc_.weights[w];
   const auto* s2 = fw.scale2;
   if (!s2 || fw.t->dtype == FLYX_DT_NVFP4 || fw.t->ndim != 2 || numel(s2) != 1) return 1;
   return flyx::ops::load(s2, 0);
@@ -538,8 +526,8 @@ void WeightLoader::upload_nvfp4_planes(int w, const RowOrder& order, uint8_t* ds
     return;
   }
   if (order) throw std::runtime_error(std::string(v->name) + ": NVFP4 rows are uploaded as stored");
-  const auto* sc = weights_[w].scale;
-  const auto* s2 = weights_[w].scale2;
+  const auto* sc = desc_.weights[w].scale;
+  const auto* s2 = desc_.weights[w].scale2;
   if (!sc || !s2 || sc->dtype != FLYX_DT_F8E4M3 || s2->dtype != FLYX_DT_F32)
     throw std::runtime_error(std::string(v->name) + ": bad NVFP4 scales");
   const float gain = static_cast<const float*>(s2->data)[0];
@@ -670,7 +658,7 @@ bool WeightLoader::can_stack(const std::vector<int>& ws) const {
   t(w0);
   for (int w : ws) {
     t(w);
-    if (!linear_stack_compatible(weights_[w0], weights_[w], m_->opt.packed_blocks)) return false;
+    if (!linear_stack_compatible(desc_.weights[w0], desc_.weights[w], m_->opt.packed_blocks)) return false;
   }
   return true;
 }
@@ -698,10 +686,10 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   // NVFP4 ones (a bf16 copy of the whole would hold the large ones at 2 bytes a weight).
   const int64_t K0 = t(ws[0])->shape[1];
   auto form = [&](int w) {
-    const StackForm f = flyx::backends::weight_form(weights_[w]);
+    const StackForm f = flyx::backends::weight_form(desc_.weights[w]);
     return f == StackForm::blocks && !(packable(w) && t(w)->shape[1] == K0) ? StackForm::dense : f;
   };
-  const StackForm major = flyx::backends::stack_form(weights_, n_weights_, ws, form);
+  const StackForm major = flyx::backends::stack_form(desc_.weights, desc_.n_weights, ws, form);
   const bool mixed = std::any_of(ws.begin(), ws.end(), [&](int w) { return form(w) != major; });
   for (int w : ws)  // what is quantized into the stack's form: matrices of its width whose values this reads, their
     if (mixed && major != StackForm::dense && form(w) != major) {  // rows within the staging slots (before allocating)
@@ -720,10 +708,10 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     for (int w : ws)
       if (form(w) == StackForm::blocks) {
         if (first < 0) first = w;
-        if (weights_[w].activations != weights_[first].activations)
+        if (desc_.weights[w].activations != desc_.weights[first].activations)
           throw std::runtime_error(std::string(t(w)->name) + ": a stack of tensors that round their inputs apart");
       }
-    const bool q8 = weights_[first].activations == FLYX_ACT_Q8;
+    const bool q8 = desc_.weights[first].activations == FLYX_ACT_Q8;
     for (size_t i = 0; i < ws.size();) {
       const bool kept = form(ws[i]) == StackForm::blocks;
       const size_t end = stack_run_end(
@@ -800,8 +788,8 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
 
 WeightLoader::ExpertCopy WeightLoader::expert_copy(const std::vector<int>& ws, int hot, bool mapped) const {
   const int w = ws.front();
-  const flyx_tensor_view* v = weights_[w].t;  // not t(): bind's trims follow what the block reads
-  const auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
+  const flyx_tensor_view* v = desc_.weights[w].t;  // not t(): bind's trims follow what the block reads
+  const auto layout = expert_layout(desc_.weights[w], m_->opt.packed_blocks);
   ExpertCopy c;
   c.all = size_t(v->shape[0]);
   c.direct = mapped;
@@ -813,7 +801,7 @@ WeightLoader::ExpertCopy WeightLoader::expert_copy(const std::vector<int>& ws, i
   if (ws.size() > 1) {  // a stack (expert_mat checks that its parts agree): an expert's rows are every part's
     c.N = 0;
     for (const int x : ws) {
-      c.parts.push_back({static_cast<const uint8_t*>(weights_[x].t->data), size_t(weights_[x].t->shape[1])});
+      c.parts.push_back({static_cast<const uint8_t*>(desc_.weights[x].t->data), size_t(desc_.weights[x].t->shape[1])});
       c.N += c.parts.back().rows;
     }
     c.rows = c.E * c.N;
@@ -866,7 +854,7 @@ void WeightLoader::expert_ahead(const std::vector<int>& ws, int hot, bool mapped
   // one queued here and not taken is given back when it takes a later one).
   if (!reads_.active() || ws.empty() || experts_.count(ws)) return;
   for (const int w : ws)
-    if (w < 0 || w >= n_weights_ || !weights_[w].t) return;
+    if (w < 0 || w >= desc_.n_weights || !desc_.weights[w].t) return;
   queue_expert_reads(expert_copy(ws, hot, mapped));
 }
 
@@ -874,7 +862,7 @@ void WeightLoader::expert_ahead(const std::vector<int>& ws, int hot, bool mapped
 std::vector<float> WeightLoader::expert_scales(int w) const {
   const size_t E = size_t(t(w)->shape[0]);
   std::vector<float> s(E, 1.f);
-  if (const auto* s2 = weights_[w].scale2) {
+  if (const auto* s2 = desc_.weights[w].scale2) {
     const size_t n = numel(s2);
     if (n != E && n != 1) throw std::runtime_error(std::string(t(w)->name) + ": unexpected per-expert scale length");
     for (size_t e = 0; e < E; ++e) s[e] = static_cast<float>(flyx::ops::load(s2, n == 1 ? 0 : e));
@@ -919,7 +907,8 @@ void WeightLoader::expert_parts(const std::vector<int>& ws, bool first_scales, s
   for (int x : ws) {
     const auto* u = t(x);
     if (u->ndim != 3 || u->dtype != v->dtype || size_t(u->shape[0]) != all || size_t(u->shape[2]) != K ||
-        bool(weights_[x].scale2) != bool(weights_[w].scale2) || (ws.size() > 1 && weights_[x].scale2 && !first_scales))
+        bool(desc_.weights[x].scale2) != bool(desc_.weights[w].scale2) ||
+        (ws.size() > 1 && desc_.weights[x].scale2 && !first_scales))
       throw std::runtime_error(std::string(u->name) + ": experts stacked with another dtype, shape or scale");
     part_rows.push_back(size_t(u->shape[1]));
     part_views.push_back(u);
@@ -1104,7 +1093,7 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, bool first_scales
   const int w = ws.front();
   if (auto it = experts_.find(ws); it != experts_.end()) return it->second;
   const auto* v = t(w);
-  auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
+  auto layout = expert_layout(desc_.weights[w], m_->opt.packed_blocks);
   const size_t all = size_t(v->shape[0]), K = size_t(v->shape[2]);
   std::vector<size_t> part_rows;                    // N_i
   std::vector<const flyx_tensor_view*> part_views;  // each part's view
@@ -1151,7 +1140,7 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, bool first_scales
                        });
   }
   auto* gains = upload_expert_scales();
-  em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N), {data, scales, e8, gains});
+  em = expert_mat_at(layout, v->dtype, desc_.weights[w].activations, int(E), int(N), {data, scales, e8, gains});
   if (measure_only) return em;
   return experts_[ws] = em;
 }
@@ -1173,7 +1162,7 @@ void WeightLoader::expert_into(const std::vector<int>& ws, const ExpertDestinati
     throw std::runtime_error(std::string(v->name) + ": experts laid in group objects " + why);
   };
   if (experts_.count(ws)) refuse("after planes of their own were uploaded (expert_mat)");
-  auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
+  auto layout = expert_layout(desc_.weights[w], m_->opt.packed_blocks);
   if (layout.e8_row) refuse("cannot carry E8M0 exponent planes (MXFP4 with MXFP8 inputs)");
   std::vector<size_t> part_rows;
   std::vector<const flyx_tensor_view*> part_views;
@@ -1564,7 +1553,7 @@ Lin WeightLoader::lin_f32(int w) {
   Lin l = lin(w);
   const auto* v = t(w);
   // FLYX_ACT_F32 (open refuses it on other dtypes): the file's values in passes of every length (Lin::f32_inputs)
-  const bool act_f32 = weights_[w].activations == FLYX_ACT_F32;
+  const bool act_f32 = desc_.weights[w].activations == FLYX_ACT_F32;
   if (v->ndim == 2 && (act_f32 || v->dtype == FLYX_DT_F32 || v->dtype == FLYX_DT_F16 || v->dtype == FLYX_DT_F64)) {
     l.round = round_weight(w, l.w);
     l.f32_inputs = act_f32;
@@ -1596,265 +1585,6 @@ float* WeightLoader::put(const std::vector<float>& values) {
   float* p = m_->alloc<float>(values.size());
   copy_to_dst(p, values.data(), values.size() * 4);
   return p;
-}
-
-VisionVec WeightLoader::vision_put(const std::vector<float>& values) {
-  if (values.empty()) return {};
-  const size_t bytes = values.size() * sizeof(float);
-  if (m_->opt.vision == FLYX_VISION_DEV_DISK) {
-    const uint64_t off = m_->vision_disk.append(values.data(), bytes);
-    m_->vision_disk_bytes += bytes;
-    return VisionVec{nullptr, values.size(), false, true, off};
-  }
-  if (m_->opt.vision == FLYX_VISION_DEV_HOST) {
-    float* p = m_->host_pinned<float>(values.size());
-    std::memcpy(p, values.data(), bytes);
-    m_->vision_host_bytes += bytes;
-    return VisionVec{p, values.size(), true, false, 0};
-  }
-  float* p = put(values);
-  m_->vision_dev_bytes += bytes;
-  return VisionVec{p, values.size(), false, false, 0};
-}
-
-VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_out, bool exact) {
-  if (ws.empty()) return {};
-  const bool disk = m_->opt.vision == FLYX_VISION_DEV_DISK;
-  const bool host = m_->opt.vision == FLYX_VISION_DEV_HOST;
-  const int vq = exact ? FLYX_VISION_QUANT_EXACT : m_->opt.vision_quant;
-  const size_t K = size_t(t(ws[0])->shape[1]);
-  size_t total_rows = 0;
-  for (int w : ws) {
-    if (t(w)->ndim != 2 || size_t(t(w)->shape[1]) != K)
-      throw std::runtime_error(std::string(t(w)->name) + ": vision linear shape mismatch");
-    total_rows += size_t(t(w)->shape[0]);
-  }
-  if (rows_out) *rows_out = int(total_rows);
-
-  VisionLin vl;
-  vl.N = int(total_rows);
-  vl.K = int(K);
-  vl.K_pad = int(K);
-  vl.on_host = host;
-  vl.on_disk = disk;
-
-  auto align256 = [](size_t b) { return (b + 255) / 256 * 256; };
-  auto write_disk_blob = [&](const std::vector<std::pair<const void*, size_t>>& parts, VisionLin::DiskKind kind) {
-    size_t total = 0;
-    for (const auto& [ptr, nb] : parts) total += align256(nb);
-    std::vector<uint8_t> blob(total, 0);
-    size_t off = 0;
-    for (const auto& [ptr, nb] : parts) {
-      if (nb) std::memcpy(blob.data() + off, ptr, nb);
-      off += align256(nb);
-    }
-    vl.disk_kind = kind;
-    vl.disk_off = m_->vision_disk.append(blob.data(), blob.size());
-    vl.disk_bytes = blob.size();
-    m_->vision_disk_bytes += blob.size();
-  };
-  auto record_bytes = [&](size_t b) {
-    if (host) m_->vision_host_bytes += b;
-    else if (!disk) m_->vision_dev_bytes += b;
-  };
-
-  auto alloc_plane = [&]<class T>(size_t count) -> VisionPlaneBuf<T> {
-    VisionPlaneBuf<T> b;
-    b.count = count;
-    if (count == 0) return b;
-    if (host) b.pinned = m_->host_pinned<T>(count);
-    else b.tmp.resize(count);
-    return b;
-  };
-  auto commit_nvfp4 = [&](const VisionPlaneBuf<uint8_t>& q, const VisionPlaneBuf<uint8_t>& s,
-                          const VisionPlaneBuf<float>& rs) {
-    if (disk) {
-      write_disk_blob({{q.data(), q.bytes()}, {s.data(), s.bytes()}, {rs.data(), rs.bytes()}},
-                      VisionLin::kDiskNvfp4);
-    } else if (host) {
-      vl.w.q = q.pinned;
-      vl.w.s = s.pinned;
-      vl.w.rs = rs.pinned;
-      record_bytes(q.bytes() + s.bytes() + rs.bytes());
-    } else {
-      vl.w.q = m_->alloc<uint8_t>(q.count);
-      vl.w.s = m_->alloc<uint8_t>(s.count);
-      vl.w.rs = m_->alloc<float>(rs.count);
-      upload_staged(vl.w.q, q.data(), q.bytes());
-      upload_staged(vl.w.s, s.data(), s.bytes());
-      upload_staged(vl.w.rs, rs.data(), rs.bytes());
-      record_bytes(q.bytes() + s.bytes() + rs.bytes());
-    }
-  };
-
-  // 1. Pre-quantized GGML block weights (e.g. mmproj-Q8_0.gguf / Q4_K / Q6_K): keep packed as-is.
-  bool all_packable = true;
-  for (int w : ws) all_packable = all_packable && packable(w);
-  if (all_packable) {
-    for (int w : ws)
-      if (weights_[w].activations != weights_[ws[0]].activations)
-        throw std::runtime_error(std::string(t(w)->name) + ": mixed activation rounding in vision stack");
-    std::vector<VisionPlaneBuf<uint8_t>> disk_datas;
-    std::vector<VisionPlaneBuf<uint16_t>> disk_scales;
-    if (disk || host) blocks_init();
-    for (size_t i = 0; i < ws.size();) {
-      const size_t end = stack_run_end(
-          i, ws.size(), [](size_t) { return true; }, [&](size_t j) { return t(ws[j])->dtype; });
-      std::vector<int> run(ws.begin() + i, ws.begin() + end);
-      const BlockLayout lo = blocks_layout(t(run[0])->dtype);
-      const size_t per_row = K / size_t(lo.values);
-      const size_t row_bytes = per_row * size_t(lo.stride), row_scales = per_row * size_t(lo.scales);
-      size_t run_rows = 0;
-      for (int w : run) run_rows += size_t(t(w)->shape[0]);
-      if (disk || host) {
-        auto data = alloc_plane.operator()<uint8_t>(run_rows * row_bytes);
-        auto scales = alloc_plane.operator()<uint16_t>(run_rows * row_scales);
-        size_t r0 = 0;
-        for (int w : run) {
-          pack_rows(w, {}, data.data() + r0 * row_bytes, scales.data() + r0 * row_scales, /*host=*/true);
-          r0 += size_t(t(w)->shape[0]);
-        }
-        vl.w.blk.push_back(BlockMat{disk ? nullptr : data.pinned, disk ? nullptr : scales.pinned, t(run[0])->dtype,
-                                    int(run_rows), weights_[run[0]].activations == FLYX_ACT_Q8});
-        if (disk) {
-          disk_datas.push_back(std::move(data));
-          disk_scales.push_back(std::move(scales));
-        }
-      } else {
-        vl.w.blk.push_back(run.size() == 1 ? pack(run[0]) : pack_run(run, {}));
-      }
-      record_bytes(run_rows * (row_bytes + row_scales * sizeof(uint16_t)));
-      i = end;
-    }
-    if (disk) {
-      std::vector<std::pair<const void*, size_t>> disk_parts;
-      disk_parts.reserve(disk_datas.size() * 2);
-      for (size_t i = 0; i < disk_datas.size(); ++i) {
-        disk_parts.emplace_back(disk_datas[i].data(), disk_datas[i].bytes());
-        disk_parts.emplace_back(disk_scales[i].data(), disk_scales[i].bytes());
-      }
-      write_disk_blob(disk_parts, VisionLin::kDiskPacked);
-    }
-    return vl;
-  }
-
-  // 2. Pre-quantized NVFP4 weights: keep NVFP4 planes as-is.
-  auto is_fp4 = [&](int w) { return t(w)->dtype == FLYX_DT_NVFP4 || t(w)->dtype == FLYX_DT_GGML_NVFP4; };
-  const bool fp4 = is_fp4(ws[0]);
-  for (int w : ws)
-    if (is_fp4(w) != fp4) throw std::runtime_error(std::string(t(w)->name) + ": mixed weight formats in vision stack");
-  if (fp4) {
-    for (int w : ws)
-      if (weights_[w].activations != weights_[ws[0]].activations)
-        throw std::runtime_error(std::string(t(w)->name) + ": mixed activation rounding in vision stack");
-    vl.a4 = weights_[ws[0]].activations == FLYX_ACT_NVFP4_BF16;
-    if (!host && !disk) {
-      vl.w = lin_stack(ws);
-      record_bytes(total_rows * K / 2 + total_rows * K / 16 + total_rows * sizeof(float));
-      return vl;
-    }
-    if (K % 32) throw std::runtime_error(std::string(t(ws[0])->name) + ": NVFP4 K must be a multiple of 32");
-    auto q = alloc_plane.operator()<uint8_t>(total_rows * K / 2);
-    auto s = alloc_plane.operator()<uint8_t>(total_rows * K / 16);
-    auto rs = alloc_plane.operator()<float>(total_rows);
-    size_t r0 = 0;
-    for (int w : ws) {
-      upload_nvfp4_planes(w, {}, q.data() + r0 * K / 2, s.data() + r0 * K / 16, rs.data() + r0, /*to_host=*/true);
-      r0 += size_t(t(w)->shape[0]);
-    }
-    commit_nvfp4(q, s, rs);
-    return vl;
-  }
-
-  // Row `r` of v as float32, times g (its weight's scale_of; fast paths for BF16 and F32 without one). The row
-  // workers call it: v and g are resolved on the calling thread, since t() records the weight as asked.
-  auto read_row_f32 = [](const flyx_tensor_view* v, double g, size_t r, size_t cols, float* dst) {
-    if (v->dtype == FLYX_DT_BF16 && g == 1) {
-      const auto* in = static_cast<const uint16_t*>(v->data) + r * cols;
-      for (size_t k = 0; k < cols; ++k) {
-        const uint32_t u = uint32_t(in[k]) << 16;
-        std::memcpy(dst + k, &u, 4);
-      }
-    } else if (v->dtype == FLYX_DT_F32 && g == 1) {
-      const auto* in = static_cast<const float*>(v->data) + r * cols;
-      std::memcpy(dst, in, cols * sizeof(float));
-    } else {
-      for (size_t k = 0; k < cols; ++k) dst[k] = static_cast<float>(flyx::ops::load(v, r * cols + k) * g);
-    }
-  };
-
-  // 3 & 4. On-the-fly Q8_0 (8.5 bpw, K % 32) or NVFP4 (4.5 bpw, K % 64) quantization.
-  if (vq == FLYX_VISION_QUANT_Q8 || vq == FLYX_VISION_QUANT_NVFP4) {
-    const bool is_q8 = (vq == FLYX_VISION_QUANT_Q8);
-    if (is_q8) blocks_init();
-    const auto layout = is_q8 ? VisionQuantLayout::q8(total_rows, K) : VisionQuantLayout::nvfp4(total_rows, K);
-    const size_t K_pad = layout.width;
-    vl.K_pad = int(K_pad);
-    auto pay = alloc_plane.operator()<uint8_t>(layout.payload);
-    auto sc_u16 = alloc_plane.operator()<uint16_t>(is_q8 ? layout.scales / sizeof(uint16_t) : 0);
-    auto sc_u8 = alloc_plane.operator()<uint8_t>(is_q8 ? 0 : layout.scales);
-    auto rs = alloc_plane.operator()<float>(is_q8 ? 0 : total_rows);
-    size_t r0 = 0;
-    for (int w : ws) {
-      const auto* v = t(w);
-      if (!numbers(v)) throw std::runtime_error(std::string(v->name) + ": unsupported vision weight dtype");
-      const size_t nr = size_t(v->shape[0]);
-      const double g = scale_of(w);
-      parallel_rows(nr, [&](size_t a, size_t e) {
-        std::vector<float> row(K);
-        for (size_t r = a; r < e; ++r) {
-          read_row_f32(v, g, r, K, row.data());
-          if (is_q8) {
-            flyx::ops::quantize_row_q8_0(row.data(), int(K), int(K_pad), pay.data() + (r0 + r) * K_pad,
-                                         sc_u16.data() + (r0 + r) * (K_pad / 32));
-          } else {
-            flyx::ops::quantize_row_nvfp4(row.data(), int(K), int(K_pad), pay.data() + (r0 + r) * (K_pad / 2),
-                                          sc_u8.data() + (r0 + r) * (K_pad / 16), rs.data() + (r0 + r));
-          }
-        }
-      });
-      r0 += nr;
-    }
-    if (is_q8) {
-      if (disk) {
-        vl.w.blk = {BlockMat{nullptr, nullptr, FLYX_DT_GGML_Q8_0, int(total_rows), true}};
-        write_disk_blob({{pay.data(), pay.bytes()}, {sc_u16.data(), sc_u16.bytes()}}, VisionLin::kDiskPacked);
-      } else if (host) {
-        vl.w.blk = {BlockMat{pay.pinned, sc_u16.pinned, FLYX_DT_GGML_Q8_0, int(total_rows), true}};
-        record_bytes(pay.bytes() + sc_u16.bytes());
-      } else {
-        auto* d_pay = m_->alloc<uint8_t>(pay.count);
-        auto* d_sc = m_->alloc<uint16_t>(sc_u16.count);
-        upload_staged(d_pay, pay.data(), pay.bytes());
-        upload_staged(d_sc, sc_u16.data(), sc_u16.bytes());
-        vl.w.blk = {BlockMat{d_pay, d_sc, FLYX_DT_GGML_Q8_0, int(total_rows), true}};
-        record_bytes(pay.bytes() + sc_u16.bytes());
-      }
-    } else {
-      commit_nvfp4(pay, sc_u8, rs);
-    }
-    return vl;
-  }
-
-  // 5. Exact BF16 (disk, host pinned, or GPU resident).
-  if (!disk && !host) {
-    vl.w.w = stack(ws);
-    record_bytes(total_rows * K * sizeof(bf16));
-    return vl;
-  }
-  auto buf = alloc_plane.operator()<bf16>(total_rows * K);
-  size_t off = 0;
-  for (int w : ws) {
-    put_bf16(buf.data() + off, w, {}, /*host=*/true);
-    off += numel(t(w));
-  }
-  if (disk) {
-    write_disk_blob({{buf.data(), buf.bytes()}}, VisionLin::kDiskBf16);
-  } else {
-    vl.w.w = buf.pinned;
-    record_bytes(buf.bytes());
-  }
-  return vl;
 }
 
 // ---- GGML block weights, packed ------------------------------------------------------------
@@ -1904,7 +1634,7 @@ BlockMat WeightLoader::pack_run(const std::vector<int>& ws, const std::vector<Ro
     total += size_t(t(w)->shape[0]);
   }
   for (int w : ws)
-    if (weights_[w].activations != weights_[ws[0]].activations)
+    if (desc_.weights[w].activations != desc_.weights[ws[0]].activations)
       throw std::runtime_error(std::string(t(w)->name) + ": a run of packed tensors differs in how it rounds inputs");
   const bool use_slab = (m_->slab_sink != nullptr);
   const bool to_host = host || (use_slab && !m_->slab_sink->device);
@@ -1919,7 +1649,7 @@ BlockMat WeightLoader::pack_run(const std::vector<int>& ws, const std::vector<Ro
               scales + r_first * row_scales, to_host, planes_finite);
     r_first += size_t(t(ws[i])->shape[0]);
   }
-  BlockMat b = block_mat(data, scales, first->dtype, int(total), weights_[ws[0]].activations);
+  BlockMat b = block_mat(data, scales, first->dtype, int(total), desc_.weights[ws[0]].activations);
   b.planes = planes_finite != nullptr;
   return b;
 }

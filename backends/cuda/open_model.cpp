@@ -310,7 +310,7 @@ void settle_places(Opening& o) {
                           : interfaces::host_ple_placement(t ? t->nbytes : 0, t && t->read_at, o.ask.ple_host_room,
                                                            o.ask.ple_hot_bytes);
   }
-  if (o.opt.vision == FLYX_VISION_DEV_AUTO) o.opt.vision = resolve_vision_device(d, o.opt, room.free, nullptr);
+  if (o.opt.vision == FLYX_VISION_DEV_AUTO) o.opt.vision = auto_vision_device(d, o.opt, room.free);
 }
 
 // The kernels' options by what the GPU and the loaded code have, and by its tuning table.
@@ -498,7 +498,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   if (!desc || desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
     return fail("invalid model tables");
-  // The rules over the description (backends/common/abi_checks.h), before anything else reads it.
+  // The rules over the description, before anything else reads it.
   std::string why;
   if (!keeps_mode_rules(*desc, &why)) return fail(why);
   if (const int32_t kv = o.ask.kv_format; kv < 0 || kv > int32_t(flyx::kv_storage::KvFormat::nvfp4))

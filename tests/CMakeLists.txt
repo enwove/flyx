@@ -248,6 +248,7 @@ flyx_add_unit_test(flyx_format_test core/modelfile/flyx_test.cpp)
 flyx_add_unit_test(flyx_pack_test core/modelfile/flyx_pack_test.cpp)
 flyx_add_unit_test(drafter_dir_test core/modelfile/drafter_dir_test.cpp)
 add_dependencies(drafter_dir_test flyx-cpu_ref)
+flyx_add_unit_test(module_pattern_test core/modelfile/module_pattern_test.cpp)
 flyx_add_unit_test(peft_dir_test core/modelfile/peft_dir_test.cpp)
 flyx_add_unit_test(hub_test core/hub/hub_test.cpp Threads::Threads)
 flyx_add_unit_test(chat_test core/render/chat_test.cpp)
@@ -315,13 +316,13 @@ flyx_add_unit_test(transfer_lanes_test core/plan/transfer_lanes_test.cpp)
 flyx_add_unit_test(tier_demotion_test core/plan/tier_demotion_test.cpp)
 flyx_add_unit_test(residency_identity_test core/plan/residency_identity_test.cpp)
 flyx_add_unit_test(step_position_pricing_test core/plan/step_position_pricing_test.cpp)
-flyx_add_unit_test(host_tier_allocator_test core/plan/host_tier_allocator_test.cpp)
+flyx_add_unit_test(pinned_spill_test core/plan/pinned_spill_test.cpp)
 # Overflow dense weights (core/plan/dense_offload.h): the three continuous paths' prices, both extreme hardware ratios and
 # the R crossover, Gate 4, and decode layouts of a 30B dense model on 8 GB / 16 GB cards, and a weighing of the sessions
 # decoding together between them (pure CPU).
 flyx_add_unit_test(dense_offload_test core/plan/dense_offload_test.cpp)
 flyx_register_test(dense_offload dense_offload_test)
-flyx_register_test(host_tier_allocator host_tier_allocator_test)
+flyx_register_test(pinned_spill pinned_spill_test)
 flyx_add_unit_test(stream_arena_test core/plan/stream_arena_test.cpp)
 flyx_add_unit_test(arena_packer_test core/plan/arena_packer_test.cpp)
 flyx_add_unit_test(inkling2_manifest_test models/inkling2_manifest_test.cpp)
@@ -392,6 +393,9 @@ add_test(NAME packed_rows COMMAND packed_rows_test)
 # writer before routed_from_side.
 flyx_add_unit_test(abi_checks_test backends/common/abi_checks_test.cpp)
 add_test(NAME abi_checks COMMAND abi_checks_test)
+# What a prompt pass may copy of its activations, which both backends read from backends/common.
+flyx_add_unit_test(capture_rules_test backends/common/capture_rules_test.cpp)
+add_test(NAME capture_rules COMMAND capture_rules_test)
 # The residual's precision in prefill passes and the form of a mixed stack, which both backends read from backends/common.
 flyx_add_unit_test(residual_rule_test backends/common/residual_rule_test.cpp)
 add_test(NAME residual_rule COMMAND residual_rule_test)
@@ -565,6 +569,9 @@ flyx_register_test(evict_schedule evict_schedule_test)
 # The runtime's span-overlap indexes against the scans they replace: tail preload, release/pull, validity (pure CPU).
 flyx_add_unit_test(span_overlap_test backends/cuda/runtime/paged/span_overlap_test.cpp)
 flyx_register_test(span_overlap span_overlap_test)
+flyx_add_unit_test(arena_touches_test backends/cuda/runtime/paged/arena_touches_test.cpp)
+target_sources(arena_touches_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/arena_touches.cpp)
+flyx_register_test(arena_touches arena_touches_test)
 # The pinned memory of a plan's write-backs against a byte-by-byte model (pure CPU).
 flyx_add_unit_test(host_write_backs_test backends/cuda/runtime/paged/host_write_backs_test.cpp)
 flyx_register_test(host_write_backs host_write_backs_test)
@@ -581,7 +588,9 @@ flyx_register_test(flat_key_set flat_key_set_test)
 # executor's fences; then TransferEngine's online batches, single copies and background lane on a jittered model of the
 # device's streams (pure CPU, no CUDA).
 flyx_add_unit_test(fence_program_test backends/cuda/runtime/paged/fence_program_test.cpp Threads::Threads)
-target_sources(fence_program_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/transfer_engine.cpp)
+target_sources(fence_program_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/fence_program.cpp
+               ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/step_fences.cpp
+               ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/transfer_engine.cpp)
 flyx_register_test(fence_program fence_program_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(gguf_models_test models/gguf_test.cpp)
@@ -591,6 +600,7 @@ flyx_add_unit_test(drafter_configs_test models/drafters/directory_test.cpp)
 flyx_register_test(drafter_configs drafter_configs_test)
 flyx_add_unit_test(drafter_stop_test models/drafter_stop_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp NO_PCH)
+flyx_add_unit_test(adapter_test models/adapter_test.cpp)
 flyx_add_unit_test(mistral_image_test models/vision/mistral_image_test.cpp)
 flyx_add_unit_test(pixtral_models_test models/vision/pixtral_test.cpp)
 flyx_add_unit_test(gguf_e2e_test e2e/gguf_test.cpp)
@@ -851,6 +861,7 @@ flyx_add_py_test(hub_concurrent ${CMAKE_CURRENT_SOURCE_DIR}/core/hub/check_concu
 # as the engine describes it: one drafter.
 add_test(NAME drafter_dir COMMAND drafter_dir_test ${ASSETS})
 set_tests_properties(drafter_dir PROPERTIES FIXTURES_REQUIRED gguf_assets)
+add_test(NAME module_pattern COMMAND module_pattern_test)
 add_test(NAME peft_dir COMMAND peft_dir_test)
 
 # Numbers on the command line: all of the text a number, inside what the option takes.
@@ -1057,6 +1068,8 @@ flyx_add_py_test(pixtral_oracle ${CMAKE_CURRENT_SOURCE_DIR}/e2e/pixtral_oracle.p
 # The target's own adapters (a V-LoRA, ABI 43) from the tiny Llama's V-LoRA files (models/llama): on every linear of
 # every layer, their rank and scale; headers and tensors that do not fit refused.
 add_test(NAME llama_models COMMAND llama_models_test ${ASSETS})
+# An adapter given with --lora: what each linear of the model gets of it, and what is refused.
+add_test(NAME model_adapter COMMAND adapter_test ${ASSETS} ${CMAKE_CURRENT_BINARY_DIR}/adapter_test)
 # A V-LoRA alone (scale 0.5): its tensors are export_vlora.py's (its checkpoint's in bf16, byte for byte), the target's
 # the Hugging Face directory's.
 flyx_add_py_test(lora_convert ${CMAKE_SOURCE_DIR}/tests/python/convert/check_lora_convert.py PY_FLAGS -I
@@ -1274,7 +1287,7 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      scheduler_device_failure scheduler_seq_refused scheduler_oom_recovery scheduler_parking
                      session_host_budget generation_edges abi_trace elastic_load speed_copies capi
                      model_host
-                     llama_models PROPERTIES FIXTURES_REQUIRED assets)
+                     llama_models model_adapter PROPERTIES FIXTURES_REQUIRED assets)
 # chat's document tokens read Gemma 4's tokenizer (gemma4_tok.gguf), chat's Mistral case and reply_grammars' marks the
 # Tekken fixture (tekken_tok.gguf).
 set_property(TEST chat reply_grammars APPEND PROPERTY FIXTURES_REQUIRED gguf_assets)
@@ -1423,6 +1436,12 @@ if(TARGET flyx-cuda)
   set_target_properties(step_executor_poison_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_step_executor_poison step_executor_poison_test)
   set_tests_properties(cuda_step_executor_poison PROPERTIES SKIP_RETURN_CODE 77)
+  # The phase switch's swaps in the mapped pool: random layouts one after the other, every word of every weight checked.
+  add_executable(phase_swaps_test backends/cuda/runtime/paged/phase_swaps_test.cpp
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(phase_swaps_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_phase_swaps phase_swaps_test)
+  set_tests_properties(cuda_phase_swaps PROPERTIES SKIP_RETURN_CODE 77)
   # The per-sequence paged slots on a real PagedRuntime: which passes map them, what a plan's publish keeps.
   add_executable(slot_owner_cuda_test backends/cuda/slot_owner_cuda_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)

@@ -7,6 +7,7 @@
 #include <stdexcept>
 
 #include "tests/backends/cuda/op_test.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 #include <atomic>
 #include <cstdint>
@@ -226,7 +227,8 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
   moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, false, d_gu, 2 * I, &msc, TL);
   moe_act_rows(d_gu, 2 * I, I, act, d_eidx, d_act, I, R * top_k, 0);
   const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_fused, I, &msc, TL);
-  moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL, nullptr, grouped, d_dnb);
+  moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL,
+           [&](MoeDown& p) { p.grouped = grouped; p.bias = d_dnb; });
   const std::string tag = "E " + std::to_string(E) + " k " + std::to_string(top_k) + " H " + std::to_string(H) +
                           " I " + std::to_string(I) + " R " + std::to_string(R) + in_name(in) +
                           (counted ? " counted" : "");
@@ -277,9 +279,11 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
     const Vec x0 = randv(size_t(R) * H, 1.0);
     float *d_x1 = up(x0), *d_x2 = up(x0);
     const NextNorm then{d_nw, 0.f, 1e-5f};
-    moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_x1, H, true, &msc, TL, nullptr, 0, d_dnb, nullptr, then);
+    moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_x1, H, true, &msc, TL,
+             [&](MoeDown& p) { p.bias = d_dnb; p.then = then; });
     const Q8Rows one = q8_rows(R, H);
-    moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_x2, H, true, &msc, TL, nullptr, 0, d_dnb);
+    moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_x2, H, true, &msc, TL,
+             [&](MoeDown& p) { p.bias = d_dnb; });
     rmsnorm_split(d_x2, H, d_nw, 0.f, 1e-5f, R, H, TL, true);
     const Vec x2 = down(d_x2, x0.size());
     expect("gpt-oss experts' output with the next norm, as without it " + tag, down(d_x1, x0.size()), x2, 0.0);
@@ -316,9 +320,11 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
     float* d_ys = dev<float>(size_t(R) * H);
     CK(cudaMemset(d_nan, 0xFF, size_t(R) * top_k * I * sizeof(float)));
     bf16* a16 = staged16 ? reinterpret_cast<bf16*>(d_as) : nullptr;
-    uint8_t* a8 = staged8 ? d_as : nullptr;
-    const int gs = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_nan, I, &msc, TL, false, a16, a8);
-    moe_down(d_nan, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_ys, H, false, &msc, TL, a16, gs, d_dnb, a8);
+    const MoeQ8Out a8 = moe_act8_in(staged8 ? d_as : nullptr, R * top_k, I);
+    const int gs = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_nan, I, &msc, TL,
+                               [&](MoeGateUp& p) { p.out16 = a16; p.out_q8 = a8; });
+    moe_down(d_nan, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_ys, H, false, &msc, TL,
+             [&](MoeDown& p) { p.act16 = a16; p.act_q8 = a8; p.grouped = gs; p.bias = d_dnb; });
     expect("gpt-oss experts' output, activations staged by the gate|up GEMM, " + tag, down(d_ys, want_y.size()),
            down(d_y, want_y.size()), 0.0);
     // ... a pass in chunks of the scratch's rows (128 of 300 and more), the staging over bytes 0xAA: each chunk's
@@ -327,8 +333,10 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
       const int whole = msc.chunk_rows;
       msc.chunk_rows = 128;
       CK(cudaMemset(d_as, 0xAA, as_bytes));
-      moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_nan, I, &msc, TL, false, a16, a8);
-      moe_down(d_nan, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_ys, H, false, &msc, TL, a16, 0, d_dnb, a8);
+      moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_nan, I, &msc, TL,
+                  [&](MoeGateUp& p) { p.out16 = a16; p.out_q8 = a8; });
+      moe_down(d_nan, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_ys, H, false, &msc, TL,
+               [&](MoeDown& p) { p.act16 = a16; p.act_q8 = a8; p.bias = d_dnb; });
       expect("gpt-oss experts' output, activations staged in chunks of 128 rows, " + tag, down(d_ys, want_y.size()),
              down(d_y, want_y.size()), 0.0);
       // MXFP8 scales (a byte each) of chunks of 127 rows start off 4-byte words where top_k I / 32 is not a multiple
@@ -339,16 +347,18 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
         auto refused = [](auto&& call) {
           try {
             call();
-          } catch (const std::runtime_error& e) {
+          } catch (const std::logic_error& e) {
             return std::strstr(e.what(), "4-byte words") != nullptr;
           }
           return false;
         };
         const bool gu = refused([&] {
-          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_nan, I, &msc, TL, false, nullptr, a8);
+          moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_nan, I, &msc, TL,
+                      [&](MoeGateUp& p) { p.out_q8 = a8; });
         });
         const bool dn = refused([&] {
-          moe_down(d_nan, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_ys, H, false, &msc, TL, nullptr, 0, d_dnb, a8);
+          moe_down(d_nan, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_ys, H, false, &msc, TL,
+                   [&](MoeDown& p) { p.act_q8 = a8; p.bias = d_dnb; });
         });
         const std::string what = "staged MXFP8 activations in chunks of 127 rows refused (scales off 4-byte words) ";
         std::printf("  %-4s %-48s\n", gu && dn ? "ok" : "FAIL", (what + tag).c_str());
@@ -373,7 +383,7 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
       const int g1 = moe_gate_up(d_x + size_t(r) * H, H, w_gu, d_eidx + size_t(r) * top_k, R2, top_k, I, H, act, true,
                                  d_act1, I, &msc, TL);
       moe_down(d_act1, I, w_dn, d_eidx + size_t(r) * top_k, d_ew + size_t(r) * top_k, R2, top_k, H, I, d_y1, H, false,
-               &msc, TL, nullptr, g1, d_dnb);
+               &msc, TL, [&](MoeDown& p) { p.grouped = g1; p.bias = d_dnb; });
       const Vec a1 = down(d_act1, size_t(R2) * top_k * I), o1 = down(d_y1, size_t(R2) * H);
       std::copy(a1.begin(), a1.end(), act1.begin() + ptrdiff_t(r) * top_k * I);
       std::copy(o1.begin(), o1.end(), y1.begin() + ptrdiff_t(r) * H);
@@ -399,13 +409,14 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
     float* d_a1 = dev<float>(size_t(top_k) * I);
     float* d_y1 = dev<float>(size_t(H));
     const int gw = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_wa, I, &msc, wide);
-    moe_down(d_wa, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_wy, H, false, &msc, wide, nullptr, gw, d_dnb);
+    moe_down(d_wa, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_wy, H, false, &msc, wide,
+             [&](MoeDown& p) { p.grouped = gw; p.bias = d_dnb; });
     Vec act1(size_t(R) * top_k * I), y1(size_t(R) * H);
     for (int r = 0; r < R; ++r) {
       const int g1 = moe_gate_up(d_x + size_t(r) * H, H, w_gu, d_eidx + size_t(r) * top_k, 1, top_k, I, H, act, true,
                                  d_a1, I, &msc, wide);
       moe_down(d_a1, I, w_dn, d_eidx + size_t(r) * top_k, d_ew + size_t(r) * top_k, 1, top_k, H, I, d_y1, H, false,
-               &msc, wide, nullptr, g1, d_dnb);
+               &msc, wide, [&](MoeDown& p) { p.grouped = g1; p.bias = d_dnb; });
       const Vec a1 = down(d_a1, size_t(top_k) * I), o1 = down(d_y1, size_t(H));
       std::copy(a1.begin(), a1.end(), act1.begin() + ptrdiff_t(r) * top_k * I);
       std::copy(o1.begin(), o1.end(), y1.begin() + ptrdiff_t(r) * H);
@@ -556,7 +567,8 @@ void nvfp4_case(int E, int top_k, int H, int I) {
       moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, false, d_raw, 2 * I, &msc, L);
       moe_act_rows(d_raw, 2 * I, I, act, d_eidx, d_act, I, int(pairs), 0);
       const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_fused, I, &msc, L);
-      moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, L, nullptr, grouped, d_dnb);
+      moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, L,
+               [&](MoeDown& p) { p.grouped = grouped; p.bias = d_dnb; });
       const Vec unfused = down(d_act, pairs * I), fused = down(d_fused, pairs * I);
       expect("gpt-oss NVFP4 experts' activation " + tag, unfused, want_act, 1e-4);
       expect("gpt-oss NVFP4 experts' activation fused in the GEMM, as moe_act_rows' " + tag, fused, unfused, 0.0);
@@ -579,7 +591,8 @@ void nvfp4_case(int E, int top_k, int H, int I) {
       expect("gpt-oss NVFP4 experts' activation without a scratch " + tag, down(d_again, pairs * I), fused, 0.0);
       bool refused = false;
       try {
-        moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y2, H, false, nullptr, L, nullptr, 0, d_dnb);
+        moe_down(d_fused, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y2, H, false, nullptr, L,
+                 [&](MoeDown& p) { p.bias = d_dnb; });
       } catch (const std::logic_error&) {
         refused = true;
       }
@@ -591,8 +604,8 @@ void nvfp4_case(int E, int top_k, int H, int I) {
       for (int r = 0; r < R; ++r) {
         const int g1 = moe_gate_up(d_x + size_t(r) * H, H, w_gu, d_eidx + size_t(r) * top_k, 1, top_k, I, H, act, true,
                                    d_again, I, &msc, L);
-        moe_down(d_again, I, w_dn, d_eidx + size_t(r) * top_k, d_ew + size_t(r) * top_k, 1, top_k, H, I, d_y2, H,
-                 false, &msc, L, nullptr, g1, d_dnb);
+        moe_down(d_again, I, w_dn, d_eidx + size_t(r) * top_k, d_ew + size_t(r) * top_k, 1, top_k, H, I, d_y2, H, false,
+                 &msc, L, [&](MoeDown& p) { p.grouped = g1; p.bias = d_dnb; });
         const Vec a1 = down(d_again, size_t(top_k) * I), o1 = down(d_y2, size_t(H));
         std::copy(a1.begin(), a1.end(), act1.begin() + ptrdiff_t(r) * top_k * I);
         std::copy(o1.begin(), o1.end(), y1.begin() + ptrdiff_t(r) * H);
@@ -657,7 +670,8 @@ void moe_tiles_case(int E, int top_k, int H, int I, int R, In in, int tile) {
   MoeScratch msc = gpt_oss_scratch(R, top_k, E, H, I);
   const MoeAct act{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, d_gub};
   const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_act, I, &msc, TL);
-  moe_down(d_act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL, nullptr, grouped, d_dnb);
+  moe_down(d_act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL,
+           [&](MoeDown& p) { p.grouped = grouped; p.bias = d_dnb; });
   const int R2 = FLYX_MAX_ROWS + 1;
   for (int r = 0; r < R;) {  // passes of 17 rows, the last of 17 to 33 (no round's rows)
     const int rc = R - r < 2 * R2 ? R - r : R2;
@@ -665,7 +679,7 @@ void moe_tiles_case(int E, int top_k, int H, int I, int R, In in, int tile) {
     const int g1 = moe_gate_up(d_x + size_t(r) * H, H, w_gu, d_eidx + size_t(r) * top_k, rc, top_k, I, H, act, true,
                                a1, I, &msc, TL);
     moe_down(a1, I, w_dn, d_eidx + size_t(r) * top_k, d_ew + size_t(r) * top_k, rc, top_k, H, I, d_y1 + size_t(r) * H,
-             H, false, &msc, TL, nullptr, g1, d_dnb);
+             H, false, &msc, TL, [&](MoeDown& p) { p.grouped = g1; p.bias = d_dnb; });
     r += rc;
   }
   moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, false, d_gu, 2 * I, &msc, TL);
@@ -679,9 +693,11 @@ void moe_tiles_case(int E, int top_k, int H, int I, int R, In in, int tile) {
   if (moe_mxfp4_act8_staged(w_gu, R, TL, &msc)) {
     uint8_t* d_as = dev<uint8_t>(n_act * 2 + 64);  // values, scales, and the words the down pass reads past them
     CK(cudaMemset(d_act2, 0xFF, n_act * sizeof(float)));  // NaN: never read
-    const int gs =
-        moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_act2, I, &msc, TL, false, nullptr, d_as);
-    moe_down(d_act2, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y2, H, false, &msc, TL, nullptr, gs, d_dnb, d_as);
+    const MoeQ8Out a8 = moe_act8_in(d_as, R * top_k, I);
+    const int gs = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_act2, I, &msc, TL,
+                               [&](MoeGateUp& p) { p.out_q8 = a8; });
+    moe_down(d_act2, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y2, H, false, &msc, TL,
+             [&](MoeDown& p) { p.act_q8 = a8; p.grouped = gs; p.bias = d_dnb; });
     expect_bits("gpt-oss experts' output, activations staged by the gate|up GEMM, " + tag, d_y, d_y2, n_y);
     CK(cudaFree(d_as));
   }
@@ -761,15 +777,16 @@ void grouped_case(int E, int top_k, int H, int I, int G, int dev_groups) {
           *act_grp2 = dev<float>(M * I);
     float *y_ref = dev<float>(size_t(rows) * H), *y_grp = dev<float>(size_t(rows) * H);
     moe_gate_up(d_x, H, w_gu, d_eidx, rows, top_k, I, H, act, false, raw_ref, 2 * I, &msc, TL);
-    moe_bank_gate_up_grouped(d_x, H, w_gu, gu_gt, d_eidx, rows, top_k, I, H, act, false, raw_grp, 2 * I, &msc, TL);
+    moe_gate_up(d_x, H, with_table(w_gu, gu_gt), d_eidx, rows, top_k, I, H, act, false, raw_grp, 2 * I, &msc, TL);
     moe_act_rows(raw_ref, 2 * I, I, act, d_eidx, act_ref2, I, int(M), 0);
     moe_act_rows(raw_grp, 2 * I, I, act, d_eidx, act_grp2, I, int(M), 0);
     const int g_ref = moe_gate_up(d_x, H, w_gu, d_eidx, rows, top_k, I, H, act, true, act_ref, I, &msc, TL);
     const int g_grp =
-        moe_bank_gate_up_grouped(d_x, H, w_gu, gu_gt, d_eidx, rows, top_k, I, H, act, true, act_grp, I, &msc, TL);
-    moe_down(act_ref, I, w_dn, d_eidx, d_ew, rows, top_k, H, I, y_ref, H, false, &msc, TL, nullptr, g_ref, d_dnb);
-    moe_bank_down_grouped(act_grp, I, w_dn, dn_gt, d_eidx, d_ew, rows, top_k, H, I, y_grp, H, false, &msc, TL, nullptr,
-                          g_grp, {}, false, d_dnb);
+        moe_gate_up(d_x, H, with_table(w_gu, gu_gt), d_eidx, rows, top_k, I, H, act, true, act_grp, I, &msc, TL);
+    moe_down(act_ref, I, w_dn, d_eidx, d_ew, rows, top_k, H, I, y_ref, H, false, &msc, TL,
+             [&](MoeDown& p) { p.grouped = g_ref; p.bias = d_dnb; });
+    moe_down(act_grp, I, with_table(w_dn, dn_gt), d_eidx, d_ew, rows, top_k, H, I, y_grp, H, false, &msc, TL,
+             [&](MoeDown& p) { p.grouped = g_grp; p.bias = d_dnb; });
     const std::string tag = "E " + std::to_string(E) + " k " + std::to_string(top_k) + " H " + std::to_string(H) +
                             " I " + std::to_string(I) + " G " + std::to_string(G) + " R " + std::to_string(rows);
     expect_bits("grouped gate|up sums == unified " + tag, raw_grp, raw_ref, M * 2 * I);
@@ -1492,10 +1509,12 @@ void bf16_plan_case(const char* table, int R, int want_classes, int want_tok) {
   bf16* a16_ref = dev<bf16>(size_t(M) * I);
   // the engine's: the table's plan
   const MoeTaskPlan plan = moe_mxfp4_bf16_pass_plan(tuning, M, E, R);
-  const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, nullptr, I, &msc, Lt, false, a16);
+  const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, nullptr, I, &msc, Lt,
+                                  [&](MoeGateUp& p) { p.out16 = a16; });
   std::vector<int> per(static_cast<size_t>(kMoeTaskClasses), 0);
   CK(cuda_copy(per.data(), msc.n_tasks, per.size() * sizeof(int), cudaMemcpyDeviceToHost));
-  moe_down(nullptr, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, Lt, a16, grouped, nullptr);
+  moe_down(nullptr, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, Lt,
+           [&](MoeDown& p) { p.act16 = a16; p.grouped = grouped; });
   // one class of ref-row tasks, ascending experts, an expert's pairs in order
   const int ref = plan.n == 1 && plan.tok[0] == 64 ? 32 : 64;
   std::vector<int> pairs;
@@ -2377,18 +2396,18 @@ void test_gpt_oss() {
       float* out_ref = dev<float>(size_t(R) * H);
       float* out_got = dev<float>(size_t(R) * H);
       bf16* act_bf16 = bf16_mode ? reinterpret_cast<bf16*>(act_buf) : nullptr;
-      uint8_t* act8 = !bf16_mode ? reinterpret_cast<uint8_t*>(act_buf) : nullptr;
+      const MoeQ8Out act8 = bf16_mode ? MoeQ8Out{} : moe_q8_out_in(act_buf, M, I, /*mins=*/false);
 
       const bool takes = moe_grouped_mxfp4_takes(w_gu, R, top_k, H, &sc, TL) &&
                          moe_grouped_mxfp4_takes(w_dn, R, top_k, I, &sc, TL);
-      const int g_ref = moe_gate_up(x, H, w_gu, eidx, R, top_k, I, H, act, true, act_buf, I, &sc, TL, false, act_bf16,
-                                    act8);
-      moe_down(act_buf, I, w_dn, eidx, ew, R, top_k, H, I, out_ref, H, false, &sc, TL, act_bf16, g_ref, dn_b, act8);
-
-      const int g_got = moe_bank_gate_up(x, H, w_gu, eidx, R, top_k, I, H, act, true, act_buf, I, &sc, TL, false,
-                                         act_bf16, BankRange{}, act8, nullptr, &gt_gu);
-      moe_bank_down(act_buf, I, w_dn, eidx, ew, R, top_k, H, I, out_got, H, false, &sc, TL, act_bf16, g_got,
-                    {BankRange{}, false}, dn_b, false, &gt_dn, act8);
+      const auto run = [&](const ExpertMat& gate_up, const ExpertMat& dn, float* out) {
+        const int grouped = moe_gate_up(x, H, gate_up, eidx, R, top_k, I, H, act, true, act_buf, I, &sc, TL,
+                                        [&](MoeGateUp& p) { p.out16 = act_bf16; p.out_q8 = act8; });
+        moe_down(act_buf, I, dn, eidx, ew, R, top_k, H, I, out, H, false, &sc, TL,
+                 [&](MoeDown& p) { p.act16 = act_bf16; p.act_q8 = act8; p.grouped = grouped; p.bias = dn_b; });
+      };
+      run(w_gu, w_dn, out_ref);
+      run(with_table(w_gu, gt_gu), with_table(w_dn, gt_dn), out_got);
       CK(cudaDeviceSynchronize());
       std::vector<float> wr(size_t(R) * H), gr(size_t(R) * H);
       CK(cuda_copy(wr.data(), out_ref, wr.size() * sizeof(float), cudaMemcpyDeviceToHost));

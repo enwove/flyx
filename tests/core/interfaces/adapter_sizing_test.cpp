@@ -8,6 +8,7 @@
 //     linears omitted;
 //   * the head's adapter over the padded vocabulary; each of a looped layer's visits on its own.
 // CPU only, headers only.
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <initializer_list>
@@ -56,6 +57,26 @@ struct Desc {
 
 constexpr uint64_t round128(uint64_t n) { return (n + 127) / 128 * 128; }
 
+std::vector<as::Piece> block_pieces(const flyx_model_desc& d, int block) {
+  return as::pieces(d, as::linears(d.blocks[block]));
+}
+// A dense block's elements, each piece on 256 bytes.
+uint64_t block_elems(const flyx_model_desc& d, int block) {
+  uint64_t n = 0;
+  for (const as::Piece& p : block_pieces(d, block)) n += round128(p.rows() * p.cols);
+  return n;
+}
+// The ranks of a block's adapters as uploaded: of the linears that read its input together, of the last one.
+struct Ranks {
+  int in = 0, out = 0;
+};
+Ranks uploaded_ranks(const flyx_model_desc& d, const as::BlockLinears& x) {
+  Ranks r;
+  for (int i = 0; i < x.n; ++i)
+    for (const as::Directions& at : as::directions(d, x.lora[i])) (i + 1 < x.n ? r.in : r.out) += at.uploaded;
+  return r;
+}
+
 // A Qwen3-8B-shaped attention block (hidden 4096, 32 q heads and 8 K/V heads of 128), its q and v adapted at `rank`.
 int qwen3_attention(Desc& d, int rank, bool adapt) {
   constexpr int H = 4096, Q = 4096, KV = 1024;
@@ -84,8 +105,8 @@ void attention_rank4_q_v() {
                             + round128(Q * R) + round128(KV * R);  // q's b and v's b (k and o omitted)
   check(as::padded_rank(0) == 0 && as::padded_rank(4) == 8 && as::padded_rank(8) == 8 && as::padded_rank(9) == 16,
         "the rank padded to 8 (0 stays 0)");
-  check(as::block_pieces(d, blk).size() == 3, "q and v only: 3 non-empty pieces (a_in, q_b, v_b)");
-  check(as::block_elems(d, blk) == expected, "rank 4 on q and v: padded rank, k and o omitted (0 bytes)");
+  check(block_pieces(d, blk).size() == 3, "q and v only: 3 non-empty pieces (a_in, q_b, v_b)");
+  check(block_elems(d, blk) == expected, "rank 4 on q and v: padded rank, k and o omitted (0 bytes)");
   const uint64_t stored_bytes = 2 * ((4 * H + Q * 4) + (4 * H + KV * 4));
   check(as::block_bytes(d, blk) == 2 * stored_bytes,
         "skipping rank-0 linears cuts partial q,v carve in half (2x stored from 4->8 padding alone)");
@@ -97,14 +118,14 @@ void unpadded_and_none() {
   const flyx_model_desc d = dd.view();
   constexpr uint64_t H = 4096, Q = 4096, KV = 1024, R = 8;
   const uint64_t expected = round128(2 * R * H) + round128(Q * R) + round128(KV * R);
-  check(as::block_elems(d, r8) == expected, "rank 8 on q and v: no padding and k, o omitted");
-  check(as::block_pieces(d, none).empty() && as::block_elems(d, none) == 0, "no adapter: no pieces, no bytes");
+  check(block_elems(d, r8) == expected, "rank 8 on q and v: no padding and k, o omitted");
+  check(block_pieces(d, none).empty() && block_elems(d, none) == 0, "no adapter: no pieces, no bytes");
   // A block built zeroed leaves an unadapted linear's a and b at 0 (rank 0): omitted, not weight 0.
   Desc z;
   z.w({1, 1});  // weight 0
   const int zb = qwen3_attention(z, 8, true);
   for (int i : {int(FLYX_LIN_K), int(FLYX_LIN_O)}) z.blocks[size_t(zb)].attn.lora[i] = {0, 0, 0, 0.0f, -1, -1, 0, 0};
-  check(as::block_elems(z.view(), zb) == expected, "a zeroed linear (rank 0, a = b = 0) is omitted");
+  check(block_elems(z.view(), zb) == expected, "a zeroed linear (rank 0, a = b = 0) is omitted");
 }
 
 void moe_stack() {
@@ -123,10 +144,10 @@ void moe_stack() {
                             + round128(uint64_t(E) * RD * I) // down's a widened per expert to 16
                             + round128(uint64_t(E) * I * RG) // gate's b (up omitted)
                             + round128(H * RD);              // down's b
-  check(as::block_elems(d, blk) == expected, "a routed stack: per-linear padded ranks (8, 0, 16), up omitted");
+  check(block_elems(d, blk) == expected, "a routed stack: per-linear padded ranks (8, 0, 16), up omitted");
   check(as::block_bytes(d, blk) == 2 * expected, "bf16 whatever the stored type (a float32 b bills as bf16)");
-  const as::UploadedRanks r = as::uploaded_ranks(d, as::linears(b));
-  check(r.in == 8 && r.out == 16 && r.max == 16, "a routed stack's uploaded ranks: in=8, out=16, max=16");
+  const Ranks r = uploaded_ranks(d, as::linears(b));
+  check(r.in == 8 && r.out == 16, "a routed stack's uploaded ranks: in=8, out=16");
 }
 
 void heterogeneous_and_output_only_blocks() {
@@ -178,21 +199,21 @@ void heterogeneous_and_output_only_blocks() {
   const int r_blk = dd.add(r);
 
   const flyx_model_desc d = dd.view();
-  check(as::block_pieces(d, ao_blk).size() == 2 &&
-            as::block_elems(d, ao_blk) == round128(8ull * Q) + round128(8ull * H),
+  check(block_pieces(d, ao_blk).size() == 2 &&
+            block_elems(d, ao_blk) == round128(8ull * Q) + round128(8ull * H),
         "o-only attention omits a_in and all inactive b's");
-  check(as::block_elems(d, ah_blk) ==
+  check(block_elems(d, ah_blk) ==
             round128((8ull + 16ull) * H) + round128(16ull * Q) + round128(8ull * Q) + round128(16ull * KV) +
                 round128(16ull * H),
         "heterogeneous attention (q=8, k=0, v=16, o=16)");
-  check(as::block_pieces(d, md_blk).size() == 2 &&
-            as::block_elems(d, md_blk) == round128(16ull * I) + round128(16ull * H),
+  check(block_pieces(d, md_blk).size() == 2 &&
+            block_elems(d, md_blk) == round128(16ull * I) + round128(16ull * H),
         "down-only MLP omits a_in and gate/up b's");
-  check(as::block_elems(d, g_blk) ==
+  check(block_elems(d, g_blk) ==
             round128((8ull + 16ull) * H) + round128(8ull * v) + round128(8ull * C) + round128(16ull * 4) +
                 round128(8ull * H),
         "heterogeneous GDN (qkv=8, z=0, b=16, a=0, out=8)");
-  check(as::block_elems(d, r_blk) ==
+  check(block_elems(d, r_blk) ==
             round128((8ull + 16ull + 8ull) * H) + round128(8ull * Q) + round128(16ull * 64) + round128(8ull * KV),
         "heterogeneous RelAttn (q=8, gate=0, rel=16, k=0, v=8, o=0)");
 }
@@ -213,12 +234,12 @@ void head_and_visits() {
   a.attn.lora[FLYX_LIN_Q] = {dd.w({r, H}), dd.w({128, r}), r, 1.0f, -1, -1, 0, 0};
   const int v0 = dd.add(a), v1 = dd.add(a);
   const flyx_model_desc d = dd.view();
-  check(as::block_elems(d, head) == round128(uint64_t(r) * H) + round128(uint64_t(Vpad) * r),
+  check(block_elems(d, head) == round128(uint64_t(r) * H) + round128(uint64_t(Vpad) * r),
         "the head's adapter: a, then b over the padded vocabulary");
   // Per visit: q's a and q's b only (k, v, o omitted).
   const uint64_t a_in = round128(uint64_t(r) * H), q_b = round128(128ull * r);
-  check(as::block_elems(d, v0) == a_in + q_b, "a visit's pieces (only active q)");
-  check(as::block_elems(d, v1) == as::block_elems(d, v0), "each visit on its own: the same pieces");
+  check(block_elems(d, v0) == a_in + q_b, "a visit's pieces (only active q)");
+  check(block_elems(d, v1) == block_elems(d, v0), "each visit on its own: the same pieces");
 }
 
 void attention_separate_gate() {
@@ -264,18 +285,19 @@ void attention_separate_gate() {
   const uint64_t expected_mixed = round128((8ull + 8ull + 16ull) * H) + round128(8ull * Q) + round128(8ull * Q) +
                                   round128(8ull * KV) + round128(16ull * Q) + round128(8ull * H);
   const as::BlockLinears lin = as::linears(d.blocks[size_t(mixed)]);
-  const auto& [mn, ml, min_d, mout_d] = lin;
-  const as::UploadedRanks up = as::uploaded_ranks(d, lin);
-  check(mn == 5 && up.in == 32 && up.out == 8 && up.max == 16, "separate gate mixed: 5 linears, in=32, out=8, max=16");
+  const flyx_lora* ml = lin.lora;
+  const int* mout_d = lin.out;
+  const Ranks up = uploaded_ranks(d, lin);
+  check(lin.n == 5 && up.in == 32 && up.out == 8, "separate gate mixed: 5 linears, in=32, out=8");
   check(ml[0].rank == 3 && mout_d[0] == Q && ml[1].rank == 0 && mout_d[1] == KV && ml[2].rank == 4 &&
             mout_d[2] == KV && ml[3].rank == 12 && mout_d[3] == Q && ml[4].rank == 5 && mout_d[4] == H,
         "separate gate upload order matches w_in: q, k, v, gate, o");
-  check(as::block_pieces(d, full).size() == 7 && as::block_elems(d, full) == expected_full,
+  check(block_pieces(d, full).size() == 7 && block_elems(d, full) == expected_full,
         "separate gate: 5 active linears (a_in stacks 4, a_out, 5 b's)");
-  check(as::block_pieces(d, gate_only).size() == 2 && as::block_elems(d, gate_only) == expected_gate_only &&
+  check(block_pieces(d, gate_only).size() == 2 && block_elems(d, gate_only) == expected_gate_only &&
             as::block_bytes(d, gate_only) == 2 * expected_gate_only,
         "separate gate_lora-only: omits rank-0 q/k/v/o and bills gate_lora a+b only");
-  check(as::block_pieces(d, mixed).size() == 6 && as::block_elems(d, mixed) == expected_mixed,
+  check(block_pieces(d, mixed).size() == 6 && block_elems(d, mixed) == expected_mixed,
         "separate gate heterogeneous: omits rank-0 k and pads q=8, gate=16, v=8, o=8 individually");
 }
 
@@ -321,13 +343,13 @@ void packed_split_plane_sizing() {
   const int m_blk = dd.add(m);
 
   const flyx_model_desc d = dd.view();
-  check(as::block_is_packed(d, d.blocks[size_t(g_blk)].gdn.lora, 5), "packed GDN detected by block_is_packed");
-  const as::UploadedRanks g_ranks = as::uploaded_ranks(d, as::linears(d.blocks[size_t(g_blk)]));
-  const as::UploadedRanks m_ranks = as::uploaded_ranks(d, as::linears(d.blocks[size_t(m_blk)]));
-  check(g_ranks.in == 40 && g_ranks.out == 20 && g_ranks.max == 30,
-        "packed GDN exact unpadded ranks: in=30+7+3=40, out=20, max=30");
-  check(as::align4(0) == 0 && as::align4(1) == 4 && as::align4(4) == 4 && as::align4(201) == 204,
-        "align4 aligns LoRA scratch row stride to 4 floats");
+  const std::vector<as::Piece> g_pieces = block_pieces(d, g_blk);
+  const bool all_packed = std::all_of(g_pieces.begin(), g_pieces.end(), [](const as::Piece& p) { return p.packed(); });
+  check(g_pieces.size() == 10 && all_packed,
+        "a packed GDN's pieces: the a's of 4 and of 8 bits, out's, and each b's");
+  const Ranks g_ranks = uploaded_ranks(d, as::linears(d.blocks[size_t(g_blk)]));
+  const Ranks m_ranks = uploaded_ranks(d, as::linears(d.blocks[size_t(m_blk)]));
+  check(g_ranks.in == 40 && g_ranks.out == 20, "packed GDN exact unpadded ranks: in=30+7+3=40, out=20");
   const uint64_t want_g = plane_bytes(29 + 7, FLYX_DT_LORA_Q4_64, H) + plane_bytes(1 + 3, FLYX_DT_LORA_Q8_64, H) +
                           plane_bytes(19, FLYX_DT_LORA_Q4_64, V) + plane_bytes(1, FLYX_DT_LORA_Q8_64, V) +
                           plane_bytes(29, FLYX_DT_LORA_Q4_64, C) + plane_bytes(1, FLYX_DT_LORA_Q8_64, C) +

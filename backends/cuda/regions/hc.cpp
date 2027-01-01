@@ -198,23 +198,19 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   // L.scratch) and L.side joins before gemm(key)/gemm(value) consume ple_embed (fusion=0 stays sequential).
   const bool ple_side = fused && b.table && has_side(rv.L);
   auto run_query_norm = [&] {
-    if (scatter && w16)
-      hc_scatter_rmsnorm_bf16(buf.x, buf.hc_inject, wide16_of(buf), b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C, H,
-                              rv.L, false, false, nullptr, scatter.wide_copy);
-    else if (scatter)
-      hc_scatter_rmsnorm(buf.x, buf.hc_inject, buf.hc_wide, scatter.wide_copy, b.nq.w, b.nq.offset, b.nq.eps,
-                         buf.hc_norm, R, C, H, rv.L, false, false, nullptr);
-    else if (w16)
-      hc_scatter_rmsnorm_bf16(nullptr, nullptr, wide16_of(buf), b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C, H,
-                              rv.L);
+    const float *x = scatter ? buf.x : nullptr, *inject = scatter ? buf.hc_inject : nullptr;
+    if (w16)
+      hc_scatter_rmsnorm_bf16(x, inject, wide16_of(buf), b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C, H, rv.L,
+                              false, false, nullptr, scatter.wide_copy);
     else
-      hc_rmsnorm(buf.hc_wide, W, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, W, R, C, H, st, &rv.L);
+      hc_scatter_rmsnorm(x, inject, buf.hc_wide, scatter.wide_copy, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C, H,
+                         rv.L);
   };
   if (ple_side) {
     launch_beside(*rv.L.side, rv.L, rv.L.scratch, [&](const Launch& on) {
       if (ps.batch) ple_hash_seqs(ps, b, &on);
-      else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, on.st, &on);
-      ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, on.st, b.scale, &on);
+      else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, on);
+      ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, on, b.scale);
     });
     drop_side_tail(*rv.L.side);  // no edge out of ple_decode into the side stream's next branch
     run_query_norm();
@@ -223,8 +219,8 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
     if (b.table) {
       // (A round of several sequences: each one's rows through its own token window, regions/batch_hc.cpp.)
       if (ps.batch) ple_hash_seqs(ps, b, &rv.L);
-      else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st, &rv.L);
-      ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st, b.scale, &rv.L);
+      else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, rv.L);
+      ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, rv.L, b.scale);
     } else if (ps.round) {
       s->ple_prefetch.materialize_round(ps, b);
     } else {
@@ -233,10 +229,10 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   }
   gemm(buf.ple_embed, Z, b.key, W, Z, buf.proj, W, R, false, rv.L);
   gemm(buf.ple_embed, Z, b.value, H, Z, buf.h, H, R, false, rv.L);
-  hc_rmsnorm(buf.proj, W, b.nk.w, b.nk.offset, b.nk.eps, buf.act, W, R, C, H, st, &rv.L);
+  hc_rmsnorm(buf.proj, W, b.nk.w, b.nk.offset, b.nk.eps, buf.act, W, R, C, H, rv.L);
   if (!ple_side) run_query_norm();
-  ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, st, &rv.L);
-  hc_rmsnorm(buf.proj, W, b.nc.w, b.nc.offset, b.nc.eps, buf.ple_input, W + 1, R, C, H, st, &rv.L);
+  ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, rv.L);
+  hc_rmsnorm(buf.proj, W, b.nc.w, b.nc.offset, b.nc.eps, buf.ple_input, W + 1, R, C, H, rv.L);
   if (ps.batch) return ple_convolve_seqs(ps, b);  // (each sequence's rows through its own token window)
   const int snap = !ps.round && s->pass_snap >= 0 ? kSlotExplicit + s->snap_slot : -1;
   // As every state's: a plain round writes the next window in the pass, a round with drafts at commit (an adaptive
@@ -244,10 +240,10 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   const int next = !ps.round ? kSlotCur : ps.p->width == 0 ? kSlotNext : -1;
   if (w16)
     ple_convolve_bf16(b.dims, window, b.conv, buf.proj, buf.ple_input, wide16_of(buf), buf.tokens, R, s->P, tree,
-                      ps.round, next, snap, s->pass_snap - s->position, st, &rv.L);
+                      ps.round, next, snap, s->pass_snap - s->position, rv.L);
   else
     ple_convolve(b.dims, window, b.conv, buf.proj, buf.ple_input, buf.hc_wide, buf.tokens, R, s->P, tree, ps.round,
-                 next, snap, s->pass_snap - s->position, st, &rv.L);
+                 next, snap, s->pass_snap - s->position, rv.L);
 }
 
 void flush_pending_hc_scatter(const Pass& ps) {
@@ -266,7 +262,7 @@ void flush_pending_hc_write(const Pass& ps) {
   if (!ps.res || !ps.res->pending_hc_write) return;
   const auto pw = ps.res->pending_hc_write;
   ps.res->pending_hc_write = {};
-  hc_write(ps.v.b.hc_wide, ps.v.b.x, pw.hidden, pw.w, pw.r, ps.rows, pw.streams, pw.hidden, ps.v.L.st, &ps.v.L);
+  hc_write(ps.v.b.hc_wide, ps.v.b.x, pw.hidden, pw.w, pw.r, ps.rows, pw.streams, pw.hidden, ps.v.L);
 }
 
 namespace {
@@ -287,7 +283,7 @@ void hc_static_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       ps.res->pending_hc_write = {hc.w_write, hc.r_diag, C, H};
       return;
     }
-    hc_write(b.hc_wide, b.x, H, hc.w_write, hc.r_diag, R, C, H, L.st, &L);
+    hc_write(b.hc_wide, b.x, H, hc.w_write, hc.r_diag, R, C, H, L);
     return;
   }
   bool q8 = false;
@@ -305,10 +301,7 @@ void hc_static_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   }
   if (write_read) {
     ps.res->pending_hc_write = {};
-    if (!hc_write_read(b.hc_wide, b.x, H, pw.w, pw.r, R, C, H, x_read, side, L)) {
-      hc_write(b.hc_wide, b.x, H, pw.w, pw.r, R, C, H, L.st, &L);
-      hc_read(b.hc_wide, R, C, H, x_read, side, L);
-    }
+    hc_write_read(b.hc_wide, b.x, H, pw.w, pw.r, R, C, H, x_read, side, L);
   } else {
     flush_pending_hc_write(ps);
     hc_read(b.hc_wide, R, C, H, x_read, side, L);
@@ -637,17 +630,16 @@ struct HcMix {
     }
     // The unfused mix after the per-row INT8 up projection's q8w GEMM, on act's float32 rows for gemm, or where the
     // Q8_0 mix kernel refused the shapes (no tensor map): hc_norm first where it was skipped, from the scattered
-    // streams (hc_scatter_rmsnorm_bf16 with no scatter, as fusion=0; hc_rmsnorm: hc_scatter_rmsnorm's bits).
-    if (pass_skips_norm && w16) norm_scattered_bf16();
-    else if (pass_skips_norm)
-      hc_rmsnorm(b.hc_wide, W, hc.norm.w, hc.norm.offset, hc.norm.eps, b.hc_norm, W, R, C, H, st);
+    // streams (with no scatter, as fusion=0).
+    if (pass_skips_norm) norm_scattered();
     if (!a_i8) up();
     mix();
   }
 
-  void norm_scattered_bf16() {
-    hc_scatter_rmsnorm_bf16(nullptr, nullptr, wide16_of(b), hc.norm.w, hc.norm.offset, hc.norm.eps, b.hc_norm, R, C, H,
-                            L);
+  void norm_scattered() {
+    const Norm& n = hc.norm;
+    if (w16) hc_scatter_rmsnorm_bf16(nullptr, nullptr, wide16_of(b), n.w, n.offset, n.eps, b.hc_norm, R, C, H, L);
+    else hc_scatter_rmsnorm(nullptr, nullptr, b.hc_wide, nullptr, n.w, n.offset, n.eps, b.hc_norm, R, C, H, L);
   }
 
   // A round's: x staged too for the first GEMMs on it of the block after, where that is a body.
@@ -682,7 +674,7 @@ struct HcMix {
 
   // fusion=0: a launch for each part, on the arithmetic the fused layer's choices name.
   void generic() {
-    if (w16) norm_scattered_bf16();
+    if (w16) norm_scattered();
     else
       for (int c = 0; c < C; ++c)
         rmsnorm(b.hc_wide + c * H, W, hc.norm.w + c * H, hc.norm.offset, hc.norm.eps, b.hc_norm + c * H, W, R, H, st);

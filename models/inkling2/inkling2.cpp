@@ -145,7 +145,7 @@ class Inkling2 final : public common::ProgramModel {
     int residual_bank_depth = 0;
     int loop_bank_depth = 0;
   };
-  LogicalLayer build_logical_layer(int ip, int pass, const Config& c, const CompanionLora& peft);
+  LogicalLayer build_logical_layer(int ip, int pass, const Config& c);
   void build_vision(const ModelFile&, const Config&, int companion);
   void add_layers(std::vector<flyx_node>* p, bool prefill) const override;
 
@@ -157,7 +157,7 @@ class Inkling2 final : public common::ProgramModel {
   void ensure_model_tree() const;
 };
 
-Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Config& c, const CompanionLora& peft) {
+Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Config& c) {
   Tables& T = tables_;
   const std::string blk = "blk." + std::to_string(ip) + ".";
   const bool swa = c.is_swa[size_t(ip)];
@@ -247,16 +247,10 @@ Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Con
   }
   a.kv = kv_id;
   a.sconv = sc_id;
-  // A PEFT adapter (--lora) on the physical layer's linears, every visit of it reading the same one.  Hugging Face's
-  // rows are the GGUF's here: llama.cpp's converter reorders none of these.
-  const std::string lp = "target.L" + std::to_string(ip) + ".";
-  a.lora[FLYX_REL_LIN_Q] = T.lora(peft, lp + "rel.q", q_dim, H);
-  a.lora[FLYX_REL_LIN_K] = T.lora(peft, lp + "rel.k", kv_dim, H);
-  a.lora[FLYX_REL_LIN_V] = T.lora(peft, lp + "rel.v", kv_dim, H);
-  a.lora[FLYX_REL_LIN_O] = T.lora(peft, lp + "rel.o", H, q_dim);
-  a.lora[FLYX_REL_LIN_GATE] = T.lora(peft, lp + "rel.gate", q_dim, H);
-  a.lora[FLYX_REL_LIN_REL] = T.lora(peft, lp + "rel.rel", c.d_rel * nh, H);
+  // An adapter (--lora) sits on the physical layer's linears, every visit of it reading the same one.
+  const std::string adapted = "target.L" + std::to_string(ip) + ".";
   const int attn_id = T.block(ab);
+  T.adapt(attn_id, adapted);
 
   // MoE block
   flyx_block mb = Tables::moe_block(H, c.inter, c.n_experts, c.top_k);
@@ -286,15 +280,8 @@ Inkling2::LogicalLayer Inkling2::build_logical_layer(int ip, int pass, const Con
   }
   m.sconv = sc_id;
   m.sconv_offset = 2 * kv_dim + H;
-  // Its routed experts' adapter as Tinker packs it: gate and up share their lora_a, down its lora_b.
-  const int64_t E = c.n_experts, I = c.inter;
-  const int64_t rg = peft.for_linear(lp + "moe.gate").rank;
-  const int64_t ru = peft.for_linear(lp + "moe.up").rank;
-  const int64_t rd = peft.for_linear(lp + "moe.down").rank;
-  m.lora[0] = T.lora(peft, lp + "moe.gate", {rg, H}, {E, I, rg});
-  m.lora[1] = T.lora(peft, lp + "moe.up", {ru, H}, {E, I, ru});
-  m.lora[2] = T.lora(peft, lp + "moe.down", {E, rd, I}, {H, rd});
   const int moe_id = T.block(mb);
+  T.adapt(moe_id, adapted);
   return {attn_id, moe_id};
 }
 
@@ -409,20 +396,14 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
   head_ = T.head_block(c.hidden, c.vocab_padded, embed_, 0.0, c.eps, gguf_top_name);
   T.at(head_).head.vocab_out = c.vocab_unpadded;
   T.at(head_).head.softcap = float(c.softcap);
-  // A PEFT adapter given beside the model (--lora), on the physical layers' attention and routed experts and on the
-  // head (its lora_b's rows the padded head's, past the vocabulary zero as the head's own are).
-  const CompanionLora peft = find_lora(file,
-                                       {"rel.q", "rel.k", "rel.v", "rel.o", "rel.gate", "rel.rel", "moe.gate", "moe.up",
-                                        "moe.down", "head"},
-                                       c.n_phys);
-  T.at(head_).head.lora = T.lora(peft, "target.head", c.vocab_padded, c.hidden);
+  T.adapt(head_, "target.");  // its lora_b's rows the padded head's, past the vocabulary zero as the head's own are
 
   // Unfold physical layers into execution order: prelude [0..core_start), core [core_start..core_end) x n_passes,
   // epilogue [core_end..n_phys).
-  for (int ip = 0; ip < c.core_start; ++ip) visits_.push_back(build_logical_layer(ip, 0, c, peft));
+  for (int ip = 0; ip < c.core_start; ++ip) visits_.push_back(build_logical_layer(ip, 0, c));
   for (int pass = 0; pass < c.n_passes; ++pass)
-    for (int ip = c.core_start; ip < c.core_end; ++ip) visits_.push_back(build_logical_layer(ip, pass, c, peft));
-  for (int ip = c.core_end; ip < c.n_phys; ++ip) visits_.push_back(build_logical_layer(ip, 0, c, peft));
+    for (int ip = c.core_start; ip < c.core_end; ++ip) visits_.push_back(build_logical_layer(ip, pass, c));
+  for (int ip = c.core_end; ip < c.n_phys; ++ip) visits_.push_back(build_logical_layer(ip, 0, c));
 
   int depth = 0, prelude = 0, loop = 0;
   size_t visit = 0;

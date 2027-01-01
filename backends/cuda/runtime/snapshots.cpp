@@ -122,59 +122,6 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
   return h;
 }
 
-uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
-  uint64_t n = sizeof(SnapshotHeader);
-  auto kv_part = [&](size_t i) {
-    const KvSpec& k = s->m->states.kv[i];
-    const KvBuf& b = s->kv[i];
-    const uint64_t per_pos = uint64_t(kv_storage::row_bytes(k.nkv, k.hd, k.fmt)) +
-                             (k.scaled() ? uint64_t(k.nkv) * sizeof(float) : 0);
-    if (b.qsa_host() && b.qsa.packed_host()) {
-      const QsaCache& qc = b.qsa;
-      const uint64_t exact_per_pos = 2 * per_pos;
-      const int sink_lo = std::min(begin, qc.sink), sink_hi = std::min(pos, qc.sink);
-      const uint64_t sink_n = sink_hi > sink_lo ? uint64_t(sink_hi - sink_lo) : 0;
-      const int host_lo = std::max(begin, qc.sink);
-      const uint64_t host_n = pos > host_lo ? uint64_t(pos - host_lo) : 0;
-      const uint64_t host_per_pos =
-          uint64_t(qc.host_k_row) + uint64_t(qc.host_v_row) + (k.scaled() ? 2ull * uint64_t(k.nkv) * sizeof(float) : 0);
-      const int win_lo = std::max(qc.sink, pos - qc.exact_window);
-      const uint64_t win_n = pos > win_lo ? uint64_t(pos - win_lo) : 0;
-      n += sink_n * exact_per_pos + host_n * host_per_pos + win_n * exact_per_pos;
-    } else if (b.swa_ring) {
-      n += 2 * uint64_t(window_ring_keep(pos, b.sink, ring_window(b, k)).rows()) * per_pos;
-    } else {
-      n += 2 * uint64_t(k.layers) * uint64_t(b.ring ? std::min(pos, b.ring) : pos - begin) * per_pos;
-    }
-    if (saved_copy(b)) {  // the strata copy's codes 16 positions at a time (StrataLayout), its grids position by position
-      n += 2 * uint64_t(strata_span(pos) - begin / 16 * 16) * k.nkv * strata_words(k.hd, b.bits) * sizeof(uint32_t);
-      n += 2 * uint64_t(pos - begin) * k.nkv * sizeof(__half2);
-    }
-  };
-  for_each_state_part(s->m, kSnapshotOrder, [&](StatePart part, size_t i) {
-    switch (part) {
-      case StatePart::index: {
-        const IndexBuf& ib = s->index_bufs[i];
-        const int g_begin = begin / ib.group, g_end = pos / ib.group;
-        const int tail = pos % ib.group;
-        const uint64_t ng = g_end > g_begin ? uint64_t(g_end - g_begin) : 0;
-        n += ng * ib.group_bytes();
-        if (ib.prec == kIndexFp8) n += ng * sizeof(float);
-        n += uint64_t(tail) * uint64_t(ib.dim + 3) * sizeof(float);
-        break;
-      }
-      case StatePart::kv: kv_part(i); break;
-      case StatePart::gdn: n += (s->gdn[i].s_stride + s->gdn[i].w_stride) * sizeof(float); break;
-      case StatePart::sconv: n += s->sconv[i].w_stride * sizeof(float); break;
-      case StatePart::ring: n += uint64_t(s->m->states.ring_width) * sizeof(float); break;
-      case StatePart::head:
-        if (flags & kSnapshotHasHead) n += uint64_t(s->m->hidden) * sizeof(float);
-        break;
-    }
-  });
-  return n;
-}
-
 // A range of a paged K/V plane or ShortConv window a snapshot copies, named by its object and its offset there (the
 // binding's own layout: the K or V data plane, its FP8 scale plane at paged_*_scale_off, a ring's slots, a window's round
 // slot), never by looking its address up.
@@ -184,7 +131,7 @@ struct PagedSpan {
   size_t bytes = 0;
 };
 
-// What a snapshot's dry walk (snapshot_parts with a probe) finds before any byte moves.
+// What a look at a snapshot's parts (SnapshotWalk::probe) finds before any byte moves.
 struct SnapshotProbe {
   std::string unmapped;          // the first range of a paged object addressed directly without device pages behind it
   std::vector<PagedSpan> paged;  // the routed ranges, in walk order: their homes (save) or targets (load) checked next
@@ -215,281 +162,256 @@ bool sconv_routed(const flyx_seq* s, const ShortConvBuf& sc) {
          reinterpret_cast<uint8_t*>(sc.win) == s->m->paged->objects().current_device_base_ptr(sc.paged_obj_id);
 }
 
-// Every part of a snapshot of the state at `pos`, between the host pieces and the device in the layout above.
-// Saving reads checkpoint c's recurrent part; loading writes the current round slot's, as restore() does.
-// probe (non-null): copies nothing, touches neither the host pieces nor the stream nor any object; names the first device
-// range the copies would address directly in a paged object without device pages behind it (a copy through unmapped VA
-// would fault the context), and lists the routed ranges, whose homes or targets the caller checks before any byte moves.
-void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCursor& host, bool save,
-                    SnapshotProbe* probe = nullptr) {
-  auto copy = [&](void* dev, size_t bytes, PagedSpan span = {}) {
+// One plane of a K/V cache: its k or its v, or the FP8 scales of either.
+struct KvPlane {
+  uint8_t* dev = nullptr;   // position p (a ring's: slot p) at dev + p * row
+  size_t row = 0;           // bytes a position
+  uint8_t* kept = nullptr;  // the checkpoint's copy of the rows a ring or a packed store's window keeps (a save's)
+  uint8_t* host = nullptr;  // a hosted QSA cache's rows, host_row bytes each
+  size_t host_row = 0;
+  uint8_t* far = nullptr;  // the rows past the cache's device_positions in host memory, position `far_from` first
+  int far_from = 0;
+  PagedSpan home;  // where a routed cache (kv_routed) keeps it: its object, and the plane's start there
+};
+
+// The parts of a snapshot of the state at `pos`, one after another in the layout above.  One walk over them adds up
+// their bytes, looks at them before any byte moves, or copies them between the host pieces and the device: a snapshot's
+// size is what its copies take.  Saving reads checkpoint c's recurrent part; loading writes the current round slot's, as
+// restore() does.
+class SnapshotWalk {
+ public:
+  SnapshotWalk(flyx_seq* s, int c, int begin, int pos, int flags, bool save)
+      : s_(s), c_(c), begin_(begin), pos_(pos), flags_(flags), save_(save) {}
+
+  uint64_t bytes() {
+    parts();
+    return bytes_;
+  }
+  // Names the first device range the copies would address directly in a paged object without device pages behind it (a
+  // copy through unmapped VA would fault the context), and lists the routed ranges, whose homes or targets the caller
+  // checks.
+  SnapshotProbe probe() {
+    SnapshotProbe found;
+    probe_ = &found;
+    parts();
+    return found;
+  }
+  void move(HostCursor* host) {
+    host_ = host;
+    parts();
+  }
+
+ private:
+  // `bytes` at `dev`, or, routed (`span`'s object), where that object lives now.
+  void copy(void* dev, size_t bytes, PagedSpan span = {}) {
     if (bytes == 0) return;
+    bytes_ += bytes;
     span.bytes = bytes;
-    if (probe) {
-      if (span.tid >= 0) probe->paged.push_back(span);
-      else if (probe->unmapped.empty() && paged::paged_range_unmapped(s->m, static_cast<const uint8_t*>(dev), bytes))
-        probe->unmapped = std::to_string(bytes) + " B at " + std::to_string(reinterpret_cast<uintptr_t>(dev));
-      return;
+    if (probe_) {
+      if (span.tid >= 0) probe_->paged.push_back(span);
+      else if (probe_->unmapped.empty() && paged::paged_range_unmapped(s_->m, static_cast<const uint8_t*>(dev), bytes))
+        probe_->unmapped = std::to_string(bytes) + " B at " + std::to_string(reinterpret_cast<uintptr_t>(dev));
     }
-    host.take(bytes, [&](uint8_t* h, uint64_t o, uint64_t len) {
-      if (span.tid >= 0) return paged::paged_move(s->m, span.tid, span.offset + o, h, len, save, s->st);
+    if (!host_) return;
+    host_->take(bytes, [&](uint8_t* h, uint64_t o, uint64_t len) {
+      if (span.tid >= 0) return paged::paged_move(s_->m, span.tid, span.offset + o, h, len, save_, s_->st);
       uint8_t* d = static_cast<uint8_t*>(dev) + o;
       // cudaMemcpyDefault: the checkpoints' recurrent part is in host memory, the K/V on the device
-      CK(cudaMemcpyAsync(save ? static_cast<void*>(h) : static_cast<void*>(d), save ? static_cast<const void*>(d) : h,
-                         len, cudaMemcpyDefault, s->st));
+      CK(cudaMemcpyAsync(save_ ? h : d, save_ ? d : h, len, cudaMemcpyDefault, s_->st));
     });
-  };
-  const bool unmapped = probe != nullptr;  // the walk's host-memory parts below copy nothing in a probe
-  auto index_part = [&](const IndexBuf& ib) {
-    const int g_begin = begin / ib.group, g_end = pos / ib.group;
-    const int tail = pos % ib.group;
-    if (g_end > g_begin) {
-      const size_t gb = ib.group_bytes();
-      copy(static_cast<uint8_t*>(ib.groups) + size_t(g_begin) * gb, size_t(g_end - g_begin) * gb);
-      if (ib.prec == kIndexFp8) copy(ib.group_scales + size_t(g_begin), size_t(g_end - g_begin) * sizeof(float));
+  }
+
+  // `bytes` that the CPU moves: fn(piece, offset, length).  What the stream still writes of them or reads lands first.
+  template <class Fn>
+  void by_cpu(size_t bytes, Fn&& fn) {
+    bytes_ += bytes;
+    if (!host_ || bytes == 0) return;
+    if (!std::exchange(synced_, true)) sync_stream(s_);
+    host_->take(bytes, fn);
+  }
+  void copy_pageable(uint8_t* page, size_t bytes) {
+    by_cpu(bytes, [&](uint8_t* h, uint64_t o, uint64_t len) {
+      std::memcpy(save_ ? h : page + o, save_ ? page + o : h, len);
+    });
+  }
+
+  // `n` rows of `p` from row `at` on.
+  void copy_rows(const KvPlane& p, size_t at, int n) {
+    if (n <= 0) return;
+    PagedSpan span = p.home;
+    span.offset += at * p.row;
+    copy(p.dev + at * p.row, size_t(n) * p.row, span);
+  }
+
+  std::vector<KvPlane> planes(const KvBuf& b, const KvSpec& k) const {
+    const auto at = [](auto* ptr) { return reinterpret_cast<uint8_t*>(ptr); };
+    const auto kept = [&](auto& slots) { return save_ ? at(slots[c_]) : nullptr; };
+    const size_t row = size_t(kv_storage::row_bytes(k.nkv, k.hd, k.fmt)), scales = size_t(k.nkv) * sizeof(float);
+    const QsaCache& q = b.qsa;
+    const bool packed = b.qsa_host() && q.packed_host(), routed = kv_routed(s_, b, k);
+    const int from = b.pageable ? b.device_positions : 0;  // pageable pages begin there; hosted scales hold every row
+    const auto home = [&](int tid, size_t off) { return routed ? PagedSpan{tid, off} : PagedSpan{}; };
+    std::vector<KvPlane> out = {
+        {at(b.k), row, kept(b.ckp_k), at(q.host_k), packed ? size_t(q.host_k_row) : row,
+         b.pageable ? b.k_page : nullptr, from, home(b.paged_k_id, 0)},
+        {at(b.v), row, kept(b.ckp_v), at(q.host_v), packed ? size_t(q.host_v_row) : row,
+         b.pageable ? b.v_page : nullptr, from, home(b.paged_v_id, 0)}};
+    if (k.scaled()) {
+      out.push_back({at(b.ks), scales, kept(b.ckp_ks), at(q.host_ks), scales, at(b.pageable ? b.ks_page : b.ks_host),
+                     from, home(b.paged_k_id, b.paged_k_scale_off)});
+      out.push_back({at(b.vs), scales, kept(b.ckp_vs), at(q.host_vs), scales, at(b.pageable ? b.vs_page : b.vs_host),
+                     from, home(b.paged_v_id, b.paged_v_scale_off)});
     }
-    if (tail > 0) {
-      const size_t w = size_t(ib.dim + 3);
-      const int slot0 = (g_end * ib.group) % ib.raw_ring;
-      copy(save ? ib.ckp_tail[c] : (ib.raw + size_t(slot0) * w), size_t(tail) * w * sizeof(float));
-    }
-  };
-  bool host_synced = false;
-  auto kv_part = [&](size_t i) {
-    const KvSpec& k = s->m->states.kv[i];
-    const KvBuf& b = s->kv[i];
+    return out;
+  }
+
+  void kv_part(const KvBuf& b, const KvSpec& k) {
+    const std::vector<KvPlane> all = planes(b, k);
     // A DFlash2 drafter's context ring (no checkpoint's slot holds it) as its slots are: position p in slot p % ring,
     // the last ring positions there.
-    const int first = b.ring ? 0 : begin, end = b.ring ? std::min(pos, b.ring) : pos;
-    const int slots = b.ring ? b.ring : s->cap;
-    const size_t row_bytes = size_t(kv_storage::row_bytes(k.nkv, k.hd, k.fmt));
-    const bool routed = kv_routed(s, b, k);
-    auto copy_page = [&](void* ptr, size_t bytes) {
-      if (unmapped) return;  // pageable host pages
-      if (save && !host_synced) {
-        sync_stream(s);  // ensure prior stream writes (flush_page_prefill) completed before CPU reads pageable RAM
-        host_synced = true;
-      }
-      host.take(bytes, [&](uint8_t* h, uint64_t o, uint64_t len) {
-        uint8_t* p = static_cast<uint8_t*>(ptr) + o;
-        std::memcpy(save ? static_cast<void*>(h) : static_cast<void*>(p),
-                    save ? static_cast<const void*>(p) : static_cast<const void*>(h), len);
-      });
-    };
-    if (b.qsa_host()) {  // in host memory (qsa_settle before a save; qsa_resync after a load), in a cache's layout
-      const QsaCache& qc = b.qsa;
-      if (qc.packed_host()) {
-        const size_t sc_bytes = size_t(k.nkv) * sizeof(float);
-        const int sink_lo = std::min(first, qc.sink), sink_hi = std::min(end, qc.sink);
-        if (sink_hi > sink_lo) {
-          const size_t cnt = size_t(sink_hi - sink_lo);
-          copy(static_cast<uint8_t*>(b.k) + size_t(sink_lo) * row_bytes, cnt * row_bytes);
-          copy(static_cast<uint8_t*>(b.v) + size_t(sink_lo) * row_bytes, cnt * row_bytes);
-          if (k.scaled()) {
-            copy(b.ks + size_t(sink_lo) * k.nkv, cnt * sc_bytes);
-            copy(b.vs + size_t(sink_lo) * k.nkv, cnt * sc_bytes);
-          }
-        }
-        const int host_lo = std::max(first, qc.sink);
-        if (end > host_lo) {
-          const size_t cnt = size_t(end - host_lo);
-          copy_page(static_cast<uint8_t*>(qc.host_k) + size_t(host_lo) * size_t(qc.host_k_row),
-                    cnt * size_t(qc.host_k_row));
-          copy_page(static_cast<uint8_t*>(qc.host_v) + size_t(host_lo) * size_t(qc.host_v_row),
-                    cnt * size_t(qc.host_v_row));
-          if (k.scaled()) {
-            copy_page(qc.host_ks + size_t(host_lo) * k.nkv, cnt * sc_bytes);
-            copy_page(qc.host_vs + size_t(host_lo) * k.nkv, cnt * sc_bytes);
-          }
-        }
-        const int win_lo = std::max(qc.sink, end - qc.exact_window);
-        const int win_n = std::max(0, end - win_lo);
-        if (win_n > 0) {
-          if (save) {
-            copy(b.ckp_k[c], size_t(win_n) * row_bytes);
-            copy(b.ckp_v[c], size_t(win_n) * row_bytes);
-            if (k.scaled()) {
-              copy(b.ckp_ks[c], size_t(win_n) * sc_bytes);
-              copy(b.ckp_vs[c], size_t(win_n) * sc_bytes);
-            }
-          } else {
-            // The window's cells: the device ring past the slots (b.ref()'s cells, as the checkpoint's own move walks
-            // them), one plane's whole window at a time, run by run.
-            auto load_ring = [&](void* dev_ptr, size_t unit) {
-              paged::for_each_cell_run(b.ref(), win_lo, end, [&](int, int cell, int n) {
-                copy(static_cast<uint8_t*>(dev_ptr) + size_t(cell) * unit, size_t(n) * unit);
-              });
-            };
-            load_ring(b.k, row_bytes);
-            load_ring(b.v, row_bytes);
-            if (k.scaled()) {
-              load_ring(b.ks, sc_bytes);
-              load_ring(b.vs, sc_bytes);
-            }
-          }
-        }
-        return;
-      }
-      auto part = [&](void* base, size_t unit) {
-        copy_page(static_cast<uint8_t*>(base) + size_t(first) * unit, size_t(end - first) * unit);
-      };
-      part(qc.host_k, row_bytes);
-      part(qc.host_v, row_bytes);
-      if (k.scaled()) {
-        part(qc.host_ks, k.nkv * sizeof(float));
-        part(qc.host_vs, k.nkv * sizeof(float));
-      }
-      return;
-    }
+    const int first = b.ring ? 0 : begin_, end = b.ring ? std::min(pos_, b.ring) : pos_;
+    if (b.qsa_host()) return hosted_rows(b, all, first, end);
     if (b.swa_ring) {
-      // A ring's sink and the window before pos, by position (window_ring_keep): saved from the checkpoint's copy,
-      // which holds them in that order, or from the ring where they are still to copy (late_*); loaded to the slots
-      // this session's ring keeps those positions in.
-      const WindowKeep keep = window_ring_keep(pos, b.sink, ring_window(b, k));
-      const size_t row = row_bytes, scales = size_t(k.nkv) * sizeof(float);
-      if (save && !(copied_late(b) && s->ckp_late[c].on)) {
-        copy(b.ckp_k[c], size_t(keep.rows()) * row);
-        copy(b.ckp_v[c], size_t(keep.rows()) * row);
-        if (k.scaled()) {
-          copy(b.ckp_ks[c], size_t(keep.rows()) * scales);
-          copy(b.ckp_vs[c], size_t(keep.rows()) * scales);
-        }
-      } else {
-        // Planes that are the visit's objects (kv_routed) are written where they live now, by object and offset: a
-        // slot's data from the object's start, its scales from paged_*_scale_off, as a restore's (copy_ring_window).
-        const RingRuns runs = window_ring_runs(keep.lo, keep.n, b.ring, b.sink);
-        auto move = [&](void* dev, size_t unit, int tid, size_t plane) {
-          auto* at = static_cast<uint8_t*>(dev);
-          auto slots_at = [&](int slot, int n) {
-            const size_t off = size_t(slot) * unit;
-            if (n > 0) copy(at + off, size_t(n) * unit, routed ? PagedSpan{tid, plane + off} : PagedSpan{});
-          };
-          slots_at(0, keep.sink_n);
-          for (int j = 0; j < 2; ++j) slots_at(runs.slot[j], runs.n[j]);
-        };
-        move(b.k, row, b.paged_k_id, 0);
-        move(b.v, row, b.paged_v_id, 0);
-        if (k.scaled()) {
-          move(b.ks, scales, b.paged_k_id, b.paged_k_scale_off);
-          move(b.vs, scales, b.paged_v_id, b.paged_v_scale_off);
-        }
-      }
+      ring_rows(b, k, all);
     } else {
-      for (int l = 0; l < k.layers; ++l) {
-        if (b.pageable) {
-          const int split = std::clamp(b.device_positions, first, end);
-          auto split_kv = [&](void* dev, uint8_t* page) {
-            if (first < split)
-              copy(static_cast<uint8_t*>(dev) + size_t(first) * row_bytes, size_t(split - first) * row_bytes);
-            if (split < end)
-              copy_page(page + size_t(split - b.device_positions) * row_bytes, size_t(end - split) * row_bytes);
-          };
-          split_kv(b.k, b.k_page);
-          split_kv(b.v, b.v_page);
-          if (k.scaled()) {
-            auto split_sc = [&](float* dev, float* page) {
-              if (first < split) copy(dev + size_t(first) * k.nkv, size_t(split - first) * k.nkv * sizeof(float));
-              if (split < end)
-                copy_page(page + size_t(split - b.device_positions) * k.nkv,
-                          size_t(end - split) * k.nkv * sizeof(float));
-            };
-            split_sc(b.ks, b.ks_page);
-            split_sc(b.vs, b.vs_page);
-          }
-          continue;
+      for (int l = 0; l < k.layers; ++l)
+        for (const KvPlane& p : all) {
+          const int split = p.far ? std::clamp(b.device_positions, first, end) : end;
+          copy_rows(p, size_t(l) * size_t(b.ring ? b.ring : s_->cap) + size_t(first), split - first);
+          if (split == end) continue;
+          uint8_t* const far = p.far + size_t(split - p.far_from) * p.row;
+          if (b.pageable) copy_pageable(far, size_t(end - split) * p.row);
+          else copy(far, size_t(end - split) * p.row);
         }
-        const size_t offset = (size_t(l) * size_t(slots) + size_t(first)) * row_bytes;
-        const size_t bytes = size_t(end - first) * row_bytes;
-        if (routed) {  // the planes' data from offset 0, its scales from paged_*_scale_off (kv_plane_fit.h)
-          copy(static_cast<uint8_t*>(b.k) + offset, bytes, {b.paged_k_id, offset});
-          copy(static_cast<uint8_t*>(b.v) + offset, bytes, {b.paged_v_id, offset});
-          if (k.scaled()) {
-            const size_t sc_off = (size_t(l) * slots + first) * k.nkv * sizeof(float);
-            const size_t sc_bytes = size_t(end - first) * k.nkv * sizeof(float);
-            copy(reinterpret_cast<uint8_t*>(b.ks) + sc_off, sc_bytes, {b.paged_k_id, b.paged_k_scale_off + sc_off});
-            copy(reinterpret_cast<uint8_t*>(b.vs) + sc_off, sc_bytes, {b.paged_v_id, b.paged_v_scale_off + sc_off});
-          }
-          continue;
-        }
-        copy(static_cast<uint8_t*>(b.k) + offset, bytes);
-        copy(static_cast<uint8_t*>(b.v) + offset, bytes);
-        if (k.scaled() && b.ks_host) {  // the device part's scales, then the others' from host memory
-          const int split = std::clamp(b.device_positions, first, end);
-          auto scales = [&](float* device, float* far) {
-            if (first < split) copy(device + size_t(first) * k.nkv, size_t(split - first) * k.nkv * sizeof(float));
-            if (split < end) copy(far + size_t(split) * k.nkv, size_t(end - split) * k.nkv * sizeof(float));
-          };
-          scales(b.ks, b.ks_host);
-          scales(b.vs, b.vs_host);
-        } else if (k.scaled()) {
-          const size_t offset_scales = (size_t(l) * slots + first) * k.nkv;
-          copy(b.ks + offset_scales, size_t(end - first) * k.nkv * sizeof(float));
-          copy(b.vs + offset_scales, size_t(end - first) * k.nkv * sizeof(float));
-        }
-      }
     }
-    if (saved_copy(b)) {  // one layer's (strata attention): its codes 16 positions at a time, its scales
-      // A partially filled tile in the parent is overwritten with the completed tile from the child.
-      const int tile_begin = begin / 16 * 16;
-      const size_t offset = size_t(tile_begin) * k.nkv * b.words;
-      const int file_words = strata_words(k.hd, b.bits);
-      const size_t codes = size_t(strata_span(pos) - tile_begin) * k.nkv * file_words * sizeof(uint32_t);
-      const size_t scales = size_t(pos - begin) * k.nkv * sizeof(__half2);
-      if (unmapped && b.words != file_words) {
-        // the hosted copy's codes are host memory, read by the CPU: nothing to probe
-      } else if (b.words != file_words) {  // a permanently hosted 256d three-bit copy, saved and loaded in canonical form
-        if (!host_synced) {
-          sync_stream(s);  // finish any queued copy_home / stream writes before CPU accesses b.kq / b.vq
-          host_synced = true;
-        }
-        host.take(codes, [&](uint8_t* p, uint64_t off, uint64_t n) {
-          strata_snapshot_span<true>(b.kq + offset, p, off, n, save);
-        });
-        host.take(codes, [&](uint8_t* p, uint64_t off, uint64_t n) {
-          strata_snapshot_span<false>(b.vq + offset, p, off, n, save);
-        });
-      } else {
-        copy(b.kq + offset, codes);
-        copy(b.vq + offset, codes);
-      }
-      copy(b.kqs + size_t(begin) * k.nkv, scales);
-      copy(b.vqs + size_t(begin) * k.nkv, scales);
+    if (saved_copy(b)) strata_copy(b, k);
+  }
+
+  // A hosted QSA cache, in a cache's layout (qsa_settle before a save; qsa_resync after a load).  A packed store: the
+  // sink's rows on the device, the rows past it as they are packed, then the exact window before `end`.
+  void hosted_rows(const KvBuf& b, const std::vector<KvPlane>& all, int first, int end) {
+    const QsaCache& q = b.qsa;
+    const bool packed = q.packed_host();
+    const int from = packed ? std::max(first, q.sink) : first;
+    if (packed)
+      for (const KvPlane& p : all) copy_rows(p, size_t(first), std::min(end, q.sink) - first);
+    if (end > from)
+      for (const KvPlane& p : all) copy_pageable(p.host + size_t(from) * p.host_row, size_t(end - from) * p.host_row);
+    if (!packed) return;
+    const int window = std::max(q.sink, end - q.exact_window);
+    if (end <= window) return;
+    for (const KvPlane& p : all) {
+      if (save_) copy(p.kept, size_t(end - window) * p.row);
+      // Loaded to the window's cells: the device ring past the slots (b.ref()'s cells, as the checkpoint's own move
+      // walks them), one plane's whole window at a time, run by run.
+      else paged::for_each_cell_run(b.ref(), window, end, [&](int, int cell, int n) { copy_rows(p, size_t(cell), n); });
     }
-  };
-  const int sl = flyx_round_slot(s->round);
-  auto sconv_part = [&](ShortConvBuf& sc) {
+  }
+
+  // A ring's sink and the window before pos, by position (window_ring_keep): saved from the checkpoint's copy, which
+  // holds them in that order, or from the ring where they are still to copy (late_*); loaded to the slots this session's
+  // ring keeps those positions in.
+  void ring_rows(const KvBuf& b, const KvSpec& k, const std::vector<KvPlane>& all) {
+    const WindowKeep keep = window_ring_keep(pos_, b.sink, ring_window(b, k));
+    const bool from_kept = save_ && !(copied_late(b) && s_->ckp_late[c_].on);
+    const RingRuns runs = window_ring_runs(keep.lo, keep.n, b.ring, b.sink);
+    for (const KvPlane& p : all) {
+      if (from_kept) {
+        copy(p.kept, size_t(keep.rows()) * p.row);
+        continue;
+      }
+      copy_rows(p, 0, keep.sink_n);
+      for (int j = 0; j < 2; ++j) copy_rows(p, size_t(runs.slot[j]), runs.n[j]);
+    }
+  }
+
+  // One layer's strata copy: its codes 16 positions at a time (StrataLayout), its grids position by position.  A
+  // partially filled tile in the parent is overwritten with the completed tile from the child.
+  void strata_copy(const KvBuf& b, const KvSpec& k) {
+    const int tile = begin_ / 16 * 16, words = strata_words(k.hd, b.bits);
+    const size_t at = size_t(tile) * k.nkv * b.words;
+    const size_t codes = size_t(strata_span(pos_) - tile) * k.nkv * words * sizeof(uint32_t);
+    if (b.words != words) {  // a permanently hosted 256d three-bit copy, saved and loaded in canonical form
+      by_cpu(codes, [&](uint8_t* h, uint64_t o, uint64_t len) {
+        strata_snapshot_span<true>(b.kq + at, h, o, len, save_);
+      });
+      by_cpu(codes, [&](uint8_t* h, uint64_t o, uint64_t len) {
+        strata_snapshot_span<false>(b.vq + at, h, o, len, save_);
+      });
+    } else {
+      copy(b.kq + at, codes);
+      copy(b.vq + at, codes);
+    }
+    const size_t grids = size_t(pos_ - begin_) * k.nkv * sizeof(__half2);
+    copy(b.kqs + size_t(begin_) * k.nkv, grids);
+    copy(b.vqs + size_t(begin_) * k.nkv, grids);
+  }
+
+  // The groups [begin, pos) fills, then the raw rows of the group it leaves open.
+  void index_part(const IndexBuf& ib) {
+    const int lo = begin_ / ib.group, hi = pos_ / ib.group;
+    if (hi > lo) {
+      const size_t group = ib.group_bytes();
+      copy(static_cast<uint8_t*>(ib.groups) + size_t(lo) * group, size_t(hi - lo) * group);
+      if (ib.prec == kIndexFp8) copy(ib.group_scales + size_t(lo), size_t(hi - lo) * sizeof(float));
+    }
+    const size_t row = size_t(ib.dim + 3);
+    const int open = (hi * ib.group) % ib.raw_ring;
+    copy(save_ ? ib.ckp_tail[c_] : ib.raw + size_t(open) * row, size_t(pos_ % ib.group) * row * sizeof(float));
+  }
+
+  void sconv_part(const ShortConvBuf& sc) {
     const size_t bytes = sc.w_stride * sizeof(float);
-    if (!save && sconv_routed(s, sc)) {  // the current round slot of the window's object
-      copy(sc.win + sl * sc.w_stride, bytes, {sc.paged_obj_id, size_t(sl) * bytes});
-      if (probe) probe->windows.push_back({sc.paged_obj_id, size_t(sl) * bytes, bytes});
-      return;
-    }
-    copy(save ? sc.ckp_win[c] : sc.win + sl * sc.w_stride, bytes);
-  };
-  for_each_state_part(s->m, kSnapshotOrder, [&](StatePart part, size_t i) {
-    switch (part) {
-      case StatePart::index: index_part(s->index_bufs[i]); break;
-      case StatePart::kv: kv_part(i); break;
-      case StatePart::gdn: {
-        GdnBuf& g = s->gdn[i];
-        copy(save ? g.ckp_S[c] : g.S + sl * g.s_stride, g.s_stride * sizeof(float));
-        copy(save ? g.ckp_win[c] : g.win + sl * g.w_stride, g.w_stride * sizeof(float));
-        break;
+    if (save_ || !sconv_routed(s_, sc)) return copy(save_ ? sc.ckp_win[c_] : sc.win + slot_ * sc.w_stride, bytes);
+    const PagedSpan window{sc.paged_obj_id, size_t(slot_) * bytes, bytes};  // its object's current round slot
+    copy(sc.win + slot_ * sc.w_stride, bytes, window);
+    if (probe_) probe_->windows.push_back(window);
+  }
+
+  // The hidden ring's row before pos; zeros where there is none.
+  void hidden_row() {
+    const size_t width = size_t(s_->m->states.ring_width);
+    const size_t bytes = width * sizeof(float);
+    if (pos_ > 0) return copy(save_ ? s_->ring_ckp[c_] : s_->ring + size_t((pos_ - 1) % kHring) * width, bytes);
+    by_cpu(bytes, [&](uint8_t* h, uint64_t, uint64_t len) {
+      if (save_) std::memset(h, 0, len);
+    });
+  }
+
+  void parts() {
+    for_each_state_part(s_->m, kSnapshotOrder, [&](StatePart part, size_t i) {
+      switch (part) {
+        case StatePart::index: index_part(s_->index_bufs[i]); break;
+        case StatePart::kv: kv_part(s_->kv[i], s_->m->states.kv[i]); break;
+        case StatePart::gdn: {
+          const GdnBuf& g = s_->gdn[i];
+          copy(save_ ? g.ckp_S[c_] : g.S + slot_ * g.s_stride, g.s_stride * sizeof(float));
+          copy(save_ ? g.ckp_win[c_] : g.win + slot_ * g.w_stride, g.w_stride * sizeof(float));
+          break;
+        }
+        case StatePart::sconv: sconv_part(s_->sconv[i]); break;
+        case StatePart::ring: hidden_row(); break;
+        case StatePart::head:
+          if (flags_ & kSnapshotHasHead)
+            copy(save_ ? s_->head_ckp[c_] : s_->head_h, size_t(s_->m->hidden) * sizeof(float));
+          break;
       }
-      case StatePart::sconv: sconv_part(s->sconv[i]); break;
-      case StatePart::ring: {
-        const size_t w = size_t(s->m->states.ring_width) * sizeof(float);
-        if (w && pos > 0) copy(save ? s->ring_ckp[c] : s->ring + size_t((pos - 1) % kHring) * (w / sizeof(float)), w);
-        else if (w && save && !unmapped)  // no row before position 0
-          host.take(w, [](uint8_t* h, uint64_t, uint64_t len) { std::memset(h, 0, len); });
-        break;
-      }
-      case StatePart::head:
-        if ((flags & kSnapshotHasHead) && s->m->hidden > 0)
-          copy(save ? s->head_ckp[c] : s->head_h, size_t(s->m->hidden) * sizeof(float));
-        break;
-    }
-  });
+    });
+  }
+
+  flyx_seq* const s_;
+  const int c_, begin_, pos_, flags_;
+  const bool save_;
+  const int slot_ = flyx_round_slot(s_->round);
+  uint64_t bytes_ = 0;
+  SnapshotProbe* probe_ = nullptr;
+  HostCursor* host_ = nullptr;
+  bool synced_ = false;  // the stream's copies so far have landed (by_cpu)
+};
+
+// The bytes of a snapshot of [begin, pos), the same saved or loaded.
+uint64_t snapshot_size(flyx_seq* s, int begin, int pos, int flags) {
+  return sizeof(SnapshotHeader) + SnapshotWalk(s, -1, begin, pos, flags, /*save=*/false).bytes();
 }
 
 // snapshot_bytes with residency_mu shared already held: snapshot_save takes that one lock for its size call and
@@ -519,7 +441,7 @@ int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out) {
 int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes) {
   if (!s) return no_sequence("snapshot_bytes");
   // One shared lock for the size call (the unlocked inner, snapshot_bytes_locked) and the copy below:
-  // sync_paged_kv_pointers, materialize_strata and snapshot_parts read the bindings, and the guarded body ends
+  // sync_paged_kv_pointers, materialize_strata and SnapshotWalk read the bindings, and the guarded body ends
   // in sync_stream, so nothing this call queued still reads them once the lock goes.
   std::shared_lock residency(s->m->residency_mu);
   uint64_t need = 0;
@@ -543,8 +465,7 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
     // through unmapped VA would fault the context); and every routed plane range read from where it lives now, its device
     // pages or the host copy the passes committed (an OWNER session before its own plan is published, a plan keeping
     // the planes off the device), never a range with neither.
-    SnapshotProbe probe;
-    snapshot_parts(s, c, begin, pos, flags, host, true, &probe);
+    const SnapshotProbe probe = SnapshotWalk(s, c, begin, pos, flags, /*save=*/true).probe();
     if (!probe.unmapped.empty())
       return sync_stream(s), fail("snapshot_save: the sequence's paged K/V or ShortConv bytes (" + probe.unmapped +
                   ") have no device pages under the published plan; save after a plan that maps them is published");
@@ -553,7 +474,7 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
         return sync_stream(s), fail("snapshot_save: paged object '" + s->m->paged->objects().get(p.tid).name +
                                     "' range [" + std::to_string(p.offset) + ", " + std::to_string(p.offset + p.bytes) +
                                     ") has neither device pages nor a committed host copy; nothing was saved");
-    snapshot_parts(s, c, begin, pos, flags, host, true);
+    SnapshotWalk(s, c, begin, pos, flags, /*save=*/true).move(&host);
     sync_stream(s);
     return pos;
   });
@@ -591,9 +512,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     {
       // Before any state or byte changes: every range the load writes through a pointer has device pages (a paged
       // object's range without them, not routed below, refuses the load and leaves the sequence as it was).
-      HostCursor probe_cursor{src, sizeof h};
-      SnapshotProbe probe;
-      snapshot_parts(s, -1, h.begin, h.pos, h.flags, probe_cursor, false, &probe);
+      const SnapshotProbe probe = SnapshotWalk(s, -1, h.begin, h.pos, h.flags, /*save=*/false).probe();
       if (!probe.unmapped.empty())
         return fail("snapshot_load: the sequence's paged K/V or ShortConv bytes (" + probe.unmapped +
                     ") have no device pages under the published plan; load after a plan that maps them is published");
@@ -657,7 +576,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
       sync_stream(s);
     }
     if (h.pos > 0) ensure_seq_demand_buffers(s, h.pos, s->st);
-    snapshot_parts(s, -1, h.begin, h.pos, h.flags, host, false);
+    SnapshotWalk(s, -1, h.begin, h.pos, h.flags, /*save=*/false).move(&host);
     s->qsa_resync(h.begin, h.pos, h.begin);
     s->reload_page_ring(h.pos);
     s->copy_written(h.begin);

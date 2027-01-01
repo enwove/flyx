@@ -33,6 +33,7 @@
 #include "core/plan/kv_geometry_key.h"
 #include "core/plan/layout_choice.h"
 #include "core/plan/plan_request.h"
+#include "core/plan/quote_workers.h"
 #include "core/plan/reply_objective.h"
 #include "core/plan/round_choice.h"
 #include "core/plan/snapshot_worth.h"
@@ -125,7 +126,7 @@ struct ContextQuote {
 // No member function takes a caller's lock.  What a caller hands in (DecodeHome's builders, HeatCheckSource's,
 // BoundPassBuilders', idle_states_to_park's callables, exact_kv_positions' quote) runs on the calling thread with
 // measured_mu_ released, and may call the planner as this contract allows: exact_kv_positions' quote solves on it.
-// plan() may price a quote's passes on threads of its own (PlanRequest::quote_threads), joined before it returns; they
+// plan() may price a quote's passes on its helpers (PlanRequest::quote_threads). All tasks finish before it returns and
 // read what that call built for its quote (its pass manifests, budgets and the plan quoted) and none of the planner's
 // state.
 class UnifiedPlanner {
@@ -157,6 +158,10 @@ class UnifiedPlanner {
 
   // The allocator must still check the complete binding (position, tier inputs, epoch and live budget).
   std::shared_ptr<const UnifiedPlan> active_decode(const PlanRequest& req, uint64_t previous_hash);
+  // The layout last solved, where it is the one published as `layout_hash`; null: another is.
+  const UnifiedPlan* published_layout(uint64_t layout_hash) const {
+    return last_decode_ && last_decode_->layout_hash == layout_hash ? last_decode_.get() : nullptr;
+  }
   // A decode round launched on `launched` (active_decode's, its binding taken): where that is the kept layout, the
   // round pays its rent (KeptDecodeRent::rounds).
   void count_kept_round(const UnifiedPlan& launched);
@@ -471,6 +476,7 @@ class UnifiedPlanner {
   BudgetForShapeQueryFn budget_callback(const PlanRequest& req);
   const BudgetForShapeQueryFn* budget_live_ = nullptr;  // the callback plan() is reading (null outside plan())
   std::vector<std::pair<HandPlanShape, std::optional<PrefillBudgets>>> budget_reads_;
+  QuoteWorkers quote_workers_;
 
   struct DecodeLayoutCacheKey {
     int64_t ctx_bucket = 0;

@@ -1020,7 +1020,7 @@ void PagedRuntime::arm_async_evictions(std::vector<EvictSegment> segments) {
     throw std::logic_error("paged PagedRuntime::arm_async_evictions: null stream_arena_ptr");
   }
   const uint64_t epoch = evict_tracker_.arm(segments);
-  std::vector<HostTransferEngine::PageableD2hJob> ring_jobs;
+  std::vector<D2hRing::Job> ring_jobs;
   for (size_t s = 0; s < segments.size(); ++s) {
     auto seg = std::make_unique<ActiveEvictSegment>();
     seg->epoch = epoch;
@@ -1047,16 +1047,13 @@ void PagedRuntime::arm_async_evictions(std::vector<EvictSegment> segments) {
       for (size_t ii = 0; ii < seg->spec.items.size(); ++ii) {
         const EvictClobber& item = seg->spec.items[ii];
         const ObjectRecord& rec = table_.get(item.object_id);
-        HostTransferEngine::PageableD2hJob job;
-        job.object_id = item.object_id;
-        job.seg_idx = s;
-        job.dev_src = arena_base + item.slot_offset;
-        job.pageable_dst = rec.host_ptr();
+        D2hRing::Job job;
+        job.src = arena_base + item.slot_offset;
+        job.dst = rec.host_ptr();
         job.bytes = item.slot_bytes;
-        job.seg_last = (ii + 1 == seg->spec.items.size());
-        job.seg_d2h_event = seg->d2h_event;
-        if (job.seg_last) {
-          job.on_seg_d2h_recorded = [this, seg_ptr](size_t) {
+        if (ii + 1 == seg->spec.items.size()) {
+          job.read = seg->d2h_event;
+          job.on_recorded = [this, seg_ptr] {
             {
               std::lock_guard<std::mutex> lk(evict_mu_);
               seg_ptr->d2h_recorded = true;
@@ -1064,7 +1061,7 @@ void PagedRuntime::arm_async_evictions(std::vector<EvictSegment> segments) {
             evict_cv_.notify_all();
           };
         }
-        job.on_job_host_done = [this, epoch](int tid, size_t) {
+        job.on_done = [this, epoch, tid = item.object_id] {
           {
             std::lock_guard<std::mutex> lk(evict_mu_);
             evict_pageable_done_items_.emplace_back(epoch, tid);
@@ -1078,7 +1075,7 @@ void PagedRuntime::arm_async_evictions(std::vector<EvictSegment> segments) {
   }
   if (!ring_jobs.empty()) {
     // The ring's copies go on the D2H lane too: in its order with the pinned evictions and the phase switch's batches.
-    transfer_engine_.submit_pageable_d2h_batch(
+    transfer_engine_.d2h_ring().submit(
         dev_pool_.device(), lanes_.stream(FenceStream::kD2H), std::move(ring_jobs), [this](std::exception_ptr ep) {
           {
             std::lock_guard<std::mutex> lk(evict_mu_);
@@ -1234,9 +1231,10 @@ void PagedRuntime::drain_evictions() {
   if (any_pinned && d2h_stream_) {
     CK(cudaStreamSynchronize(d2h_stream_));
   }
-  transfer_engine_.drain_d2h_ring();
+  D2hRing& ring = transfer_engine_.d2h_ring();
+  ring.drain();
   // A zero-slot worker used the driver fallback. Let the next pass try for pinned slots again.
-  if (!transfer_engine_.d2h_ring_bytes()) transfer_engine_.release_d2h_ring();
+  if (!ring.bytes()) ring.release();
   poll_evictions();
   for (auto& seg : active_evict_segs_) {
     if (!seg->host_done) {

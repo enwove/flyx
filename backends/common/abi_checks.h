@@ -34,6 +34,9 @@ inline const char* kind_name(int32_t block_kind) {
     case FLYX_BLOCK_MLP: return "mlp";
     case FLYX_BLOCK_MOE: return "moe";
     case FLYX_BLOCK_MTP: return "mtp";
+    case FLYX_BLOCK_KV_SHARED_MTP: return "kv_shared_mtp";
+    case FLYX_BLOCK_EAGLE4: return "eagle4";
+    case FLYX_BLOCK_PER_LAYER_INPUT: return "per_layer_input";
     default: return "";
   }
 }
@@ -306,6 +309,11 @@ inline std::string gated_delta_product_refusal(const flyx_model_desc& d) {
   return {};
 }
 
+// Whether an attention block's rotary turns by positions of three axes.
+inline bool has_mrope(const flyx_attn_block& b) {
+  return b.mrope_section[0] > 0 || b.mrope_section[1] > 0 || b.mrope_section[2] > 0;
+}
+
 // An attention block's index_mode against DSA's rules: the reason, null where it keeps them.  QSA reads none of DSA's
 // fields.
 inline const char* index_mode_rule(const flyx_attn_block& b) {
@@ -313,14 +321,13 @@ inline const char* index_mode_rule(const flyx_attn_block& b) {
   if (b.index_mode == FLYX_INDEX_QSA) return nullptr;
   auto layer_norm = [](const flyx_vnorm& n) { return n.kind == FLYX_NORM_LAYER && n.w >= 0 && n.b >= 0; };
   const bool yarn = b.yarn.factor > 1.0;  // YaRN scales the rotary (factor 1 or below: plain RoPE)
-  const bool mrope = b.mrope_section[0] > 0 || b.mrope_section[1] > 0 || b.mrope_section[2] > 0;
   if (!b.has_indexer) return kDsaIndexer;
   if (b.index_w < 0) return kDsaIndexW;
   if (b.index_key_bits != 16 && b.index_key_bits != 32) return kDsaKeyBits;
   if (!layer_norm(b.index_q_in) || !layer_norm(b.index_k_out)) return kDsaNorms;
   if (b.group_size != 1) return kDsaGroup;
   if (b.index_kv_heads != 1) return kDsaIndexKvHeads;
-  if (b.rot_dim != 0 || b.rope_kind != FLYX_ROPE_PLAIN || yarn || mrope) return kDsaRotary;
+  if (b.rot_dim != 0 || b.rope_kind != FLYX_ROPE_PLAIN || yarn || has_mrope(b)) return kDsaRotary;
   if (b.q_norm.w >= 0 || b.k_norm.w >= 0) return kDsaQkNorm;
   if (b.sinks >= 0) return kDsaSinks;
   if (b.window != 0) return kDsaWindow;

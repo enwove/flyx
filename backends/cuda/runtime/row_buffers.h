@@ -25,11 +25,8 @@ struct TakeFrom {
   }
 };
 
-// Row buffers for R rows; prefill keeps the carried rows and buffers shared across nodes here. Each node's
-// temporaries live in the fixed-VA paged workspace (carve_prefill_workspace / PagedRuntime).
-// When !prefill (decode rounds), lays out the full round buffer set in the session arena.
-void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, const TakeBytes& alloc,
-                const LayerMajor* lm = nullptr, uint64_t* carried_bytes = nullptr, int enclosing_rows = 0);
+// The buffers of a sequence's rounds of up to `rows` rows (b->gather_rows, set before, of them gather experts).
+void take_round_rows(const flyx_bmodel* m, int rows, RowBufs* b, const TakeBytes& take);
 
 // A prompt pass's row buffers for `rows` rows, in one set or a set a sub-pass (lm), with the pass's own inputs and
 // rings where the model or the plan asks for them.

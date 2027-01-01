@@ -64,6 +64,7 @@
 #include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
 #include "tests/backends/cuda/expert_destinations.h"
+#include "tests/backends/cuda/moe_calls.h"
 #include "tests/common/latent_experts.h"
 #include "tests/common/one_block.h"
 
@@ -283,8 +284,8 @@ void prefill_rows_after_failed_resize() {
   require(lower(&m, &wide, &plan) == 0 && plan && m.prefill_rows == kRows, "shared prefill buffers of 1,024 rows");
   plan_free(plan);
   plan = nullptr;
-  const void* const base = m.prefill_vmm->data();
-  const size_t mapped = m.prefill_vmm->mapped_bytes();
+  const void* const base = m.prefill_mem.data();
+  const size_t mapped = m.prefill_mem.bytes();
   require(prefill_carried_bytes(&m, kFewer, LayerMajor{}, nullptr) + vmm_granularity() <= mapped,
           "32 rows take fewer granules than 1,024");
 
@@ -300,9 +301,8 @@ void prefill_rows_after_failed_resize() {
   reset_resource_faults();
   require(rc == FLYX_ERR_OOM && !plan && !device_lost() && waits == 2 && room_calls == rooms + 1,
           "a narrower plan refused at its resize's last wait, the rows the buffers had refused their room");
-  require(m.prefill_rows == kRows && m.prefill_vmm->data() == base && m.prefill_vmm->mapped_bytes() == mapped &&
-              m.prefill_vmm_ptr == base && m.prefill_bytes == mapped &&
-              m.prefill_vmm_bytes.load(std::memory_order_relaxed) == mapped,
+  require(m.prefill_rows == kRows && m.prefill_mem.data() == base && m.prefill_mem.bytes() == mapped &&
+              m.external_pool_bytes.load(std::memory_order_relaxed) == mapped,
           "the buffers of 1,024 rows stay where they were mapped, and their record with them");
 
   require(lower(&m, &wide, &plan) == 0 && plan && sync_calls == 0, "a plan of the rows recorded lowers with no resize");
@@ -489,7 +489,7 @@ void arena_packing() {
   require(!counted || held_now() <= before + int64_t(2 * kMiB), "arena: the memory back when the model closes");
 }
 
-// Single-row banked moe_bank_gate_up and moe_bank_down across packed GGML Q8_0, BF16, and NVFP4 (both fused stacked
+// Single-row banks of moe_gate_up and moe_down across packed GGML Q8_0, BF16, and NVFP4 (both fused stacked
 // gate|up and unfused separate projections): splitting routed experts across two banks reproduces the unbanked R==1
 // output bit-for-bit (Gate 4).
 void single_row_bank_and_gather() {
@@ -544,18 +544,20 @@ void single_row_bank_and_gather() {
     CK(cudaMemset(ref_gu, 0xcd, size_t(top_k) * ld * sizeof(float)));
     CK(cudaMemset(bank_gu, 0xcd, size_t(top_k) * ld * sizeof(float)));
     moe_gate_up(x_d, K, full, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, ref_gu, ld, &sc, L);
-    moe_bank_gate_up(x_d, K, lo_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L, false, nullptr, lo);
-    moe_bank_gate_up(x_d, K, hi_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L, false, nullptr, hi);
+    moe_gate_up(x_d, K, lo_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L,
+                [&](MoeGateUp& p) { p.bank = lo; });
+    moe_gate_up(x_d, K, hi_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L,
+                [&](MoeGateUp& p) { p.bank = hi; });
     check_equal(ref_gu, bank_gu, size_t(top_k) * ld, label);
 
     CK(cudaMemset(ref_down, 0, K * sizeof(float)));
     CK(cudaMemset(bank_down, 0, K * sizeof(float)));
     moe_down(act_in_d, I, down_full, ids_d, w_d, 1, top_k, K, I, ref_down, K, false, &sc, L);
     CK(cudaMemset(sc.down_buf, 0xcd, size_t(top_k) * K * sizeof(float)));
-    moe_bank_down(act_in_d, I, down_lo, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L, nullptr, 0,
-                  {lo, true});
-    moe_bank_down(act_in_d, I, down_hi, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L, nullptr, 0,
-                  {hi, true});
+    moe_down(act_in_d, I, down_lo, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L,
+             [&](MoeDown& p) { p.bank = lo; p.defer_reduce = true; });
+    moe_down(act_in_d, I, down_hi, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L,
+             [&](MoeDown& p) { p.bank = hi; p.defer_reduce = true; });
     moe_sum_slots(sc.down_buf, w_d, 1, top_k, K, bank_down, false, L.st);
     check_equal(ref_down, bank_down, K, label);
   };
@@ -663,47 +665,52 @@ void single_row_bank_and_gather() {
   }
 }
 
-// PoolVmmBuf borrows granules from a single PagePool: shrinking returns excess granules to pool.free_bytes() without
-// cuMemRelease, growing within va_reserve_hint reuses them in place preserving existing contents, growing past
-// va_reserve_hint relocates cleanly, and release returns every granule to the pool.
-void pool_vmm_buf_lifecycle() {
+// PoolBuf borrows granules from a single PagePool: shrinking returns excess granules to pool.free_bytes() without
+// cuMemRelease, growing within the addresses reserved reuses them in place preserving existing contents, growing past
+// them relocates cleanly, and release returns every granule to the pool.  What it keeps it says, and its counter
+// follows.
+void pool_buf_lifecycle() {
   if (!vmm_supported()) {
-    std::printf("  skip pool_vmm_buf_lifecycle: the driver maps no memory\n");
+    std::printf("  skip pool_buf_lifecycle: the driver maps no memory\n");
     return;
   }
   paged::PagePool pool(/*host=*/false, /*device=*/0);
   const size_t gran = pool.granule();
   require(gran > 0, "PagePool reports positive VMM granule");
   {
-    paged::PoolVmmBuf buf;
-    buf.allocate(&pool, 2 * gran, /*check_wddm_room=*/true, 4 * gran);
+    std::atomic<size_t> lent{0};
+    paged::PoolBuf buf(&lent);
+    require(buf.hold(&pool, 2 * gran - 1, 4 * gran) == 0 && lent == 2 * gran && buf.asked_bytes() == 2 * gran - 1,
+            "a new buffer keeps nothing and is counted in whole granules");
     void* const base = buf.data();
-    require(base != nullptr && buf.mapped_bytes() == 2 * gran && pool.lent_bytes() == 2 * gran &&
+    require(base != nullptr && buf.bytes() == 2 * gran && pool.lent_bytes() == 2 * gran &&
                 pool.free_bytes() == 0,
-            "PoolVmmBuf maps 2 granules from PagePool");
+            "PoolBuf maps 2 granules from PagePool");
     // Stamp first granule so in-place grow/shrink/relocate preserve live bytes.
     std::vector<uint8_t> pat(4096, 0x5Au), got(4096, 0);
     CK(cudaMemcpy(base, pat.data(), pat.size(), cudaMemcpyHostToDevice));
     CK(cudaDeviceSynchronize());
 
     // Grow in place within 4*gran VA reservation: pointer stays fixed, contents preserved.
-    buf.allocate(&pool, 4 * gran, /*check_wddm_room=*/true, 4 * gran);
-    require(buf.data() == base && buf.mapped_bytes() == 4 * gran && pool.lent_bytes() == 4 * gran,
-            "PoolVmmBuf grows in place within reserved VA");
+    require(!buf.unmaps(4 * gran) && buf.hold(&pool, 4 * gran, 4 * gran) == 2 * gran && lent == 4 * gran,
+            "growing within the addresses keeps both granules");
+    require(buf.data() == base && buf.bytes() == 4 * gran && pool.lent_bytes() == 4 * gran,
+            "PoolBuf grows in place within reserved VA");
     CK(cudaMemcpy(got.data(), buf.data(), got.size(), cudaMemcpyDeviceToHost));
     require(got == pat, "in-place grow preserves existing bytes");
 
     // Shrink to 1 granule: 3 granules return to PagePool's free list without driver release.
     CK(cudaDeviceSynchronize());
-    buf.allocate(&pool, gran, /*check_wddm_room=*/true, 4 * gran);
-    require(buf.data() == base && buf.mapped_bytes() == gran && pool.lent_bytes() == gran &&
+    require(buf.unmaps(gran) && buf.hold(&pool, gran, 4 * gran) == gran && lent == gran, "a shrink keeps one granule");
+    require(buf.data() == base && buf.bytes() == gran && pool.lent_bytes() == gran &&
                 pool.free_bytes() == 3 * gran && pool.created_bytes() == 4 * gran,
             "shrink returns excess granules to PagePool free list");
 
     // Grow past 4*gran reservation: relocates VA, reuses 3 free granules + creates 1 new, preserves granule 0.
     CK(cudaDeviceSynchronize());
-    buf.allocate(&pool, 5 * gran, /*check_wddm_room=*/true, 5 * gran);
-    require(buf.data() != nullptr && buf.mapped_bytes() == 5 * gran && pool.lent_bytes() == 5 * gran &&
+    require(buf.unmaps(5 * gran) && buf.hold(&pool, 5 * gran, 5 * gran) == gran && lent == 5 * gran,
+            "a move keeps the granule held");
+    require(buf.data() != nullptr && buf.bytes() == 5 * gran && pool.lent_bytes() == 5 * gran &&
                 pool.free_bytes() == 0 && pool.created_bytes() == 5 * gran,
             "grow past reservation relocates cleanly and reuses free pool granules");
     CK(cudaMemcpy(got.data(), buf.data(), got.size(), cudaMemcpyDeviceToHost));
@@ -712,8 +719,14 @@ void pool_vmm_buf_lifecycle() {
     // Release returns all 5 granules to pool.free_bytes().
     CK(cudaDeviceSynchronize());
     buf.release();
-    require(buf.empty() && buf.data() == nullptr && pool.lent_bytes() == 0 && pool.free_bytes() == 5 * gran,
+    require(buf.empty() && lent == 0 && buf.data() == nullptr && pool.lent_bytes() == 0 &&
+                pool.free_bytes() == 5 * gran,
             "release returns all granules to PagePool");
+    // Without a pool: one allocation of its own, not counted as lent.
+    require(buf.hold(nullptr, 1000) == 0 && buf.data() && buf.bytes() == 1000 && lent == 0 && !buf.unmaps(1000) &&
+                buf.hold(nullptr, 1000) == 1000 && buf.unmaps(2000),
+            "a buffer without a pool is an allocation of its own");
+    require(buf.hold(&pool, gran) == 0 && buf.bytes() == gran && lent == gran, "and moves to a pool's granules");
   }
   pool.trim(0);
   require(pool.created_bytes() == 0 && pool.free_bytes() == 0, "pool.trim(0) releases idle granules cleanly");
@@ -1042,7 +1055,7 @@ void tuning_ahead_blocks() {
           "the RTX PRO 6000 Blackwell Server Edition runs its own table");
 }
 
-// A session's round set starts its device arena and its scratch starts the round set (build_seq, alloc_rows): its
+// A session's round set starts its device arena and its scratch starts the round set (build_seq, take_round_rows): its
 // planes at the arena's start (for an NVFP4 stack its table's offset on), plane_gap(K) apart, whatever the context, the
 // prefill passes and the rest the arena holds (a K/V cache as long as the context, 8-bit staging, a wide round set's
 // rows); the arena from a boundary of the mapping's granularity where the driver maps memory in pieces; what the
@@ -1925,9 +1938,9 @@ bool left_out(const std::string& error) {
   return *more_shapes() && error.find(more_shapes()) != std::string::npos;
 }
 
-// one_block.h's RuleCases held to the rules both backends share (keeps_mode_rules) and to open: a refusal in the
-// rules' words is open's too, before any device work; a case cpu_ref opens, or refuses in words of its own (rules
-// false), the rules take, and open opens it where `opens` (WideResidual and DsaModel, which this backend runs whole).
+// one_block.h's RuleCases held to the rules both backends share (keeps_mode_rules) and to open: a refusal is open's
+// too, before any device work; a case cpu_ref opens, the rules take, and open opens it where `opens` (WideResidual and
+// DsaModel, which this backend runs whole).
 template <class Model>
 void expect_refusals(const std::vector<::flyx::test::RuleCase<Model>>& cases, bool opens) {
   for (const ::flyx::test::RuleCase<Model>& c : cases) {
@@ -1935,12 +1948,12 @@ void expect_refusals(const std::vector<::flyx::test::RuleCase<Model>>& cases, bo
     c.set(model);
     std::string why = "unset";
     const bool passes = keeps_mode_rules(model.desc, &why);
-    const bool refused = c.rules && !c.refusal.empty();
+    const bool refused = !c.refusal.empty();
     if (refused) {
       require(!passes && why == c.refusal, (std::string(c.what) + ": the rules refuse it (" + why + ")").c_str());
     } else {
       require(passes && why.empty(), (std::string(c.what) + ": the rules take it (" + why + ")").c_str());
-      if (!opens || !c.refusal.empty()) continue;
+      if (!opens) continue;
     }
     const std::string error = open_refusal(model.desc);
     if (!refused && left_out(error)) continue;
@@ -1949,8 +1962,8 @@ void expect_refusals(const std::vector<::flyx::test::RuleCase<Model>>& cases, bo
   }
 }
 
-// NemoChonk's modes and fields (backends/common/abi_checks.h).  Their rules take blocks built zeroed of each kind
-// they extend (HC, GDN, attention, MLP, MoE and MTP: tests/common/one_block.h ExtendedKinds, which
+// The rules both backends share (backends/common/description_rules.h).  They take blocks built zeroed of each kind
+// that NemoChonk's fields extend (HC, GDN, attention, MLP, MoE and MTP: tests/common/one_block.h ExtendedKinds, which
 // cpu_ref opens), and open refuses a description that breaks one before any device work, in the words cpu_ref refuses
 // it with (tests/backends/cpu_ref/open_test.cpp; below, wide_residual_rules, gated_delta_product_open, dsa_rules), and
 // one of this backend's alone (latent squared-ReLU experts in GGML blocks on 8-bit inputs) in its own.
@@ -1972,9 +1985,10 @@ void mode_rules_refused() {
   // Two rules broken together, refused for the first in cpu_ref's order (one_block.h rule_order_cases); an MTP layer's
   // MoE without hyper-connections and its side rows (abi_checks.h mtp_rule, mtp_cases); NemoChonk's FFN rules on
   // cpu_ref's description of its FFN blocks (FLYX_ACT_F32's, a squared-ReLU MLP's and experts', latent experts', side
-  // rows' and the bias on the logits': tests/common/latent_experts.h), each broken alone.  An MLP beside experts on the
-  // hidden rows without its norm after down, which cpu_ref words its own way, is bind's moe(), past the rules.
+  // rows' and the bias on the logits': tests/common/latent_experts.h), and the parts of every kind of block that
+  // exclude or need one another (parts_cases), each broken alone.
   expect_refusals(::flyx::test::rule_order_cases(), false);
+  expect_refusals(::flyx::test::parts_cases(), false);
   expect_refusals(::flyx::test::mtp_cases(), false);
   expect_refusals(::flyx::test::latent_experts_cases(), false);
   // This backend's own rule past them (bind.cpp relu2_block_inputs_rule; cpu_ref takes every input): latent
@@ -2144,8 +2158,7 @@ void sparse_attention_head_dim() {
   require(supported(&m, a, &why), "a sparse attention block of head dim 256");
 }
 
-// An attention block with a norm after o (Gemma's / Muse Glimmer's) takes adapters (applied to h before norm_add),
-// while a body (body_only: its normed output is added to the residual, which a body writes) is still refused at load.
+// An attention block with a norm after o (Gemma's / Muse Glimmer's) takes adapters (applied to h before norm_add).
 void post_norm_adapters() {
   flyx_bmodel m;
   m.states.kv = {KvSpec{}};
@@ -2160,59 +2173,44 @@ void post_norm_adapters() {
   require(supported(&m, a, &why), "adapters on an attention block with a norm after o are accepted");
   a.lora = {};
   require(supported(&m, a, &why), "a norm after o without adapters");
-  a.body_only = true;
-  require(!supported(&m, a, &why) && why.find("an attention body (body_only)") != std::string::npos,
-          "an attention body with a norm after o is refused");
-  a.post_norm.w = nullptr;
-  require(supported(&m, a, &why), "an attention body without a norm after o");
 }
 
-// Per-linear variable-rank LoRA metadata (shape_adapters) and CUDA row_needs sizing parity with core/interfaces
-// (adapter_sizing + op_sizing): mixed ranks, non-multiples of 8, rank-0 skipped linears, output-only blocks, and
-// negative-rank refusal — all on the host without a GPU.
+// Per-linear variable-rank LoRA metadata (shape_adapters), and CUDA row_needs beside core's op_sizing: mixed ranks,
+// non-multiples of 8, rank-0 skipped linears and output-only blocks, all on the host without a GPU.
 void variable_rank_adapters_sizing() {
-  namespace as = flyx::interfaces::adapter_sizing;
-  auto as_sized = [](const Adapters& a, const flyx_lora* l, int n) {
-    as::BlockLinears x;
-    for (int i = 0; i < n; ++i) x.add(l[i], 0, 0);
-    const as::UploadedRanks r = as::uploaded_ranks(flyx_model_desc{}, x);
-    return a.in_rank == r.in && a.out_rank == r.out && a.max_rank == r.max;
-  };
-
+  const flyx_model_desc none{};  // no weights: every adapter a dense one
   auto mk = [](int r, float s) { return flyx_lora{r > 0 ? 1 : -1, r > 0 ? 2 : -1, r, s, -1, -1, 0, 0}; };
 
   // Attention with q=3 (pad 8), k=0 (skipped), v=16 (pad 16), o=9 (pad 16) and distinct per-linear scales.
   const flyx_lora attn_l[4] = {mk(3, 2.f), mk(0, 0.f), mk(16, 0.5f), mk(9, 1.5f)};
-  const Adapters attn_a = shape_adapters(attn_l, 4);
+  const Adapters attn_a = shape_adapters(none, attn_l, 4);
   require(bool(attn_a) && attn_a.n_in == 3 && attn_a.in_rank == 24 && attn_a.out_rank == 16 && attn_a.max_rank == 16,
           "shape_adapters(attn): in_rank=24, out_rank=16, max_rank=16");
   require(attn_a.rank[0] == 8 && attn_a.rank[1] == 0 && attn_a.rank[2] == 16 && attn_a.rank[3] == 16 &&
               attn_a.u_off[0] == 0 && attn_a.u_off[1] == 8 && attn_a.u_off[2] == 8 &&
               attn_a.scale[0] == 2.f && attn_a.scale[2] == 0.5f && attn_a.scale[3] == 1.5f,
           "shape_adapters(attn): per-linear padded rank, u_off across rank-0 k, and scales");
-  require(as_sized(attn_a, attn_l, 4), "shape_adapters(attn) matches adapter_sizing");
 
   // Separate-gate attention (FLYX_GATE_SEPARATE, 5 linears: q, k, v, gate, o) with mixed ranks and rank-0 k.
   const flyx_lora sep_l[5] = {mk(3, 2.f), mk(0, 0.f), mk(16, 0.5f), mk(5, 1.25f), mk(9, 1.5f)};
-  const Adapters sep_a = shape_adapters(sep_l, 5);
+  const Adapters sep_a = shape_adapters(none, sep_l, 5);
   require(bool(sep_a) && sep_a.n_in == 4 && sep_a.in_rank == 32 && sep_a.out_rank == 16 && sep_a.max_rank == 16,
           "shape_adapters(sep_gate attn): n_in=4, in_rank=32, out_rank=16, max_rank=16");
   require(sep_a.rank[0] == 8 && sep_a.rank[1] == 0 && sep_a.rank[2] == 16 && sep_a.rank[3] == 8 && sep_a.rank[4] == 16 &&
               sep_a.u_off[0] == 0 && sep_a.u_off[1] == 8 && sep_a.u_off[2] == 8 && sep_a.u_off[3] == 24 &&
               sep_a.scale[0] == 2.f && sep_a.scale[2] == 0.5f && sep_a.scale[3] == 1.25f && sep_a.scale[4] == 1.5f,
           "shape_adapters(sep_gate attn): per-linear padded rank, u_off across rank-0 k, and scales");
-  require(as_sized(sep_a, sep_l, 5), "shape_adapters(sep_gate attn) matches adapter_sizing");
 
   // Output-only MLP (gate=0, up=0, down=5 -> pad 8): in_rank==0, out_rank==8, u_off=={0,0}.
   const flyx_lora mlp_l[3] = {mk(0, 0.f), mk(0, 0.f), mk(5, 3.f)};
-  const Adapters mlp_a = shape_adapters(mlp_l, 3);
+  const Adapters mlp_a = shape_adapters(none, mlp_l, 3);
   require(bool(mlp_a) && mlp_a.n_in == 2 && mlp_a.in_rank == 0 && mlp_a.out_rank == 8 && mlp_a.max_rank == 8 &&
               mlp_a.u_off[0] == 0 && mlp_a.u_off[1] == 0 && mlp_a.scale[2] == 3.f,
           "shape_adapters(down-only mlp): in_rank=0, out_rank=8");
 
   // RelAttn with q=0, gate=8, rel=16, k=0, v=24, o=8 -> u_off[0]=0 even when rank[0]==0, u_off[3]=24, u_off[4]=24.
   const flyx_lora rel_l[6] = {mk(0, 0.f), mk(8, 1.f), mk(16, 0.5f), mk(0, 0.f), mk(24, 0.25f), mk(8, 2.f)};
-  const Adapters rel_a = shape_adapters(rel_l, 6);
+  const Adapters rel_a = shape_adapters(none, rel_l, 6);
   require(rel_a.n_in == 5 && rel_a.in_rank == 48 && rel_a.out_rank == 8 && rel_a.max_rank == 24 &&
               rel_a.u_off[0] == 0 && rel_a.u_off[1] == 0 && rel_a.u_off[2] == 8 && rel_a.u_off[3] == 24 &&
               rel_a.u_off[4] == 24,
@@ -2220,28 +2218,20 @@ void variable_rank_adapters_sizing() {
 
   // MoE with gate=0, up=5 (pad 8), down=16 (pad 16).
   const flyx_lora moe_l[3] = {mk(0, 0.f), mk(5, 1.25f), mk(16, 0.75f)};
-  const Adapters moe_a = shape_adapters(moe_l, 3);
+  const Adapters moe_a = shape_adapters(none, moe_l, 3);
   require(bool(moe_a) && moe_a.in_rank == 8 && moe_a.out_rank == 16 && moe_a.max_rank == 16 &&
               moe_a.rank[0] == 0 && moe_a.rank[1] == 8 && moe_a.rank[2] == 16 && moe_a.u_off[1] == 0,
           "shape_adapters(moe): gate-skipped up-only + down");
 
   // Head adapter (n=1): n_in=0, in_rank=0, out_rank=8.
   const flyx_lora head_l = mk(6, 2.f);
-  const Adapters head_a = shape_adapters(&head_l, 1);
+  const Adapters head_a = shape_adapters(none, &head_l, 1);
   require(bool(head_a) && head_a.n_in == 0 && head_a.in_rank == 0 && head_a.out_rank == 8 && head_a.max_rank == 8 &&
               head_a.rank[0] == 8 && head_a.scale[0] == 2.f,
           "shape_adapters(head): n=1 lands in out_rank");
 
-  // Negative rank rejected.
-  bool neg_threw = false;
-  try {
-    const flyx_lora bad[3] = {mk(8, 1.f), flyx_lora{-1, -1, -2, 1.f, -1, -1, 0, 0}, mk(0, 0.f)};
-    (void)shape_adapters(bad, 3);
-  } catch (const std::exception&) { neg_threw = true; }
-  require(neg_threw, "shape_adapters rejects negative rank");
-
   // Packed 4-bit + 8-bit anchor shape_adapters(d, ...) (ABI 146): exact unpadded ranks, 8-bit-only, mixed r4+r8,
-  // head n=1, align4 row_needs, and validation refusals.
+  // head n=1 and align4 row_needs.
   {
     std::deque<flyx_tensor_view> tvs;
     std::vector<flyx_weight> ws;
@@ -2272,7 +2262,6 @@ void variable_rank_adapters_sizing() {
         mk_p(256, 256, 7, 1, 1.5f),   // o: r4=7, r8=1
     };
     const flyx_lora phead = mk_p(256, 1024, 3, 1, 1.0f);
-    const flyx_lora dense_w = {add_w(FLYX_DT_BF16, 4, 256), add_w(FLYX_DT_BF16, 256, 4), 4, 1.0f, -1, -1, 0, 0};
     flyx_model_desc pd{};
     pd.n_weights = int32_t(ws.size());
     pd.weights = ws.data();
@@ -2307,20 +2296,6 @@ void variable_rank_adapters_sizing() {
       require(n.lora == 8 && n.lora_part == want_part,
               "row_needs(packed mlp): n.lora aligned to 4 floats (5->8), lora_part exact");
     }
-
-    // Refusals: mixed dense + packed, rank==0 && rank8>0, rank8>0 on Q8_64 primary.
-    auto throws_sa = [&](const flyx_lora* arr, int n) {
-      try {
-        (void)shape_adapters(pd, arr, n);
-        return false;
-      } catch (const std::exception&) { return true; }
-    };
-    const flyx_lora mix_bad[2] = {pl[0], dense_w};
-    const flyx_lora r8_only_bad[1] = {{-1, -1, 0, 1.0f, pl[0].a8, pl[0].b8, 1, 0}};
-    const flyx_lora q8_plus_r8_bad[1] = {{pl[2].a, pl[2].b, 2, 1.0f, pl[0].a8, pl[0].b8, 1, 0}};
-    require(throws_sa(mix_bad, 2), "shape_adapters refuses mixing dense and packed LoRA in one block");
-    require(throws_sa(r8_only_bad, 1), "shape_adapters refuses rank=0 with rank8>0");
-    require(throws_sa(q8_plus_r8_bad, 1), "shape_adapters refuses rank8>0 on Q8_64 primary");
   }
 
   // The bf16 layers of Gemma 4's MTP drafter leave a target of NVFP4 planes one (RowNeeds::fp4: its wide rounds and its
@@ -3752,35 +3727,6 @@ void new_kinds_in_descriptor_checks() {
           "layer-major passes are refused beside a gate_lora-only attention block");
 }
 
-// An MLP body (body_only: a hyper-connection's) is a plain MLP.  Its paths run SwiGLU and write down's rows, so one of
-// another activation, with a norm after down, an out scale or a per-layer stage is refused at load (bind's mlp() and
-// supported(), under one text), not run as a plain one.
-void mlp_body_stages() {
-  flyx_bmodel m;
-  MlpBlock f;
-  f.hidden = f.inter = 64;
-  f.body_only = true;
-  std::string why;
-  require(supported(&m, f, &why), "a plain MLP body");
-  auto refused = [&](const MlpBlock& body, const char* what) {
-    require(!supported(&m, body, &why) && why.find("an MLP body (body_only)") != std::string::npos, what);
-  };
-  static float one = 1.f;  // only the pointers' presence is read
-  MlpBlock g = f;
-  g.act = FLYX_MOE_GELU_TANH;
-  refused(g, "a GELU MLP body is refused");
-  g = f;
-  g.post_norm.w = &one;
-  refused(g, "an MLP body with a norm after down is refused");
-  g.out_scale = &one;
-  refused(g, "an MLP body with an out scale is refused");
-  g = f;
-  g.per_layer = 0;
-  refused(g, "an MLP body with a per-layer stage is refused");
-  g.body_only = false;
-  require(supported(&m, g, &why), "the same stage on an MLP that adds to the residual");
-}
-
 // A core reader of the model file for the loader's copies (flyx_file_reads): each range served from a copy of its
 // bytes, and what it was asked kept.
 struct FakeFileReads {
@@ -4893,7 +4839,7 @@ void layer_major_carried_enclosing_rows() {
     base.loop_msg = reinterpret_cast<float*>(uintptr_t(0x800000));
     base.side = reinterpret_cast<float*>(uintptr_t(0x900000));
     for (int j = 0; j < subs; ++j) {
-      const RowBufs v = layer_major_slot(&m, lm, base, j, first[size_t(j)]);
+      const RowBufs v = layer_major_slot(&m, base, first[size_t(j)]);
       const ptrdiff_t off = ptrdiff_t(first[size_t(j)]);
       require(v.side == base.side && first[size_t(j) + 1] - first[size_t(j)] <= sub_rows,
               "each sub-pass reuses the same sub_rows of HC side storage");
@@ -8473,8 +8419,7 @@ int main(int argc, char** argv) {
     copy_layout();
     experts_without_cpu_path();
     new_kinds_in_descriptor_checks();
-    mlp_body_stages();
-    pool_vmm_buf_lifecycle();
+    pool_buf_lifecycle();
     expert_staging();
     expert_group_delivery();
     mxfp4_pass_limits();

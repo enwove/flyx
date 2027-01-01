@@ -476,17 +476,16 @@ __global__ void k_embed_scatter(float* x, bf16* x16, int H, const float* embeds,
 }  // namespace
 
 void layernorm(const float* x, int ldx, const float* w, const float* b, float eps, float* y, int ldy, int rows, int n,
-               cudaStream_t st, const Launch* L) {
+               const Launch& L) {
   if (rows <= 0) return;
   auto fours = [](const void* p) { return norm_aligned(p, 16); };
   // b without w: k_layernorm adds it to x inv in one rounding
   if (n % 4 == 0 && n <= 512 * kLn4Cache && ldx % 4 == 0 && ldy % 4 == 0 && fours(x) && fours(w) && fours(b) &&
       fours(y) && (w || !b)) {
-    launch_dependent_if(L && opts(*L).pdl, k_layernorm4, dim3(rows), dim3(128), 0, -1, st, x, ldx, w, b, eps, y, ldy,
-                        n);
+    launch_dependent(k_layernorm4, dim3(rows), dim3(128), L, x, ldx, w, b, eps, y, ldy, n);
     return;
   }
-  k_layernorm<<<rows, kLnThreads, 0, st>>>(x, ldx, w, b, eps, y, ldy, n);
+  k_layernorm<<<rows, kLnThreads, 0, L.st>>>(x, ldx, w, b, eps, y, ldy, n);
 }
 
 void add_bias(float* y, int ldy, const float* b, int rows, int cols, cudaStream_t st) {

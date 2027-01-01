@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The state a sequence keeps from one round to the next, part by part, and the orders a checkpoint's host slot, a
 // snapshot's bytes and a snapshot's layout hash lay it out in.  Every walk over that state (checkpoint_slot_bytes,
-// ensure_checkpoint_slot, copy_checkpoint_state, layout_hash, snapshot_size, snapshot_parts) goes through
+// ensure_checkpoint_slot, copy_checkpoint_state, layout_hash, SnapshotWalk) goes through
 // for_each_state_part, so a new kind of state is one more StatePart that each walk's switch must then handle.
 #pragma once
 
@@ -26,7 +26,7 @@ enum class StatePart : uint8_t {
 // copy_checkpoint_state moves, in this order.
 inline constexpr StatePart kCheckpointOrder[] = {StatePart::gdn, StatePart::sconv, StatePart::index,
                                                  StatePart::kv,  StatePart::ring,  StatePart::head};
-// A snapshot's bytes after its header (snapshot_size, snapshot_parts): the snapshot format's order.
+// A snapshot's bytes after its header (SnapshotWalk): the snapshot format's order.
 inline constexpr StatePart kSnapshotOrder[] = {StatePart::index, StatePart::kv,   StatePart::gdn,
                                                StatePart::sconv, StatePart::ring, StatePart::head};
 // layout_hash's walk over the state table's dimensions: a snapshot's header names its layout by that value.

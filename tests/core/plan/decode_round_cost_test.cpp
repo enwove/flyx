@@ -17,6 +17,8 @@
 //     (an expert layer only its draft round reads, an MTP's) by what one draft step, a MoE call of its own, touches of
 //     them, apart from its parts, priced as a layer's groups (pinned ones in place, a pageable group copied whole);
 //   * of a round with its drafter's steps, what each further draft step reads again;
+//   * plan::decode_round_reads: what the round reads by where the placement keeps it, in all what it reads with every
+//     weight on the device; none where copies run beside the steps or a low-bit K/V copy is scanned;
 //   * nothing priced without a manifest, an estimate or valid speeds.
 #include <cmath>
 #include <cstdint>
@@ -518,6 +520,48 @@ void drafters_steps_of_a_round() {
         "over the link where the part is off the device");
 }
 
+void reads_by_where_they_are() {
+  const HardwareSpeeds sp = speeds();
+  const Model x = make();
+  const auto at = [&](const WalkPlan& wp, int rows, const std::vector<int>* cached = nullptr) {
+    const ExpertGroupShares shares(x.m, nullptr);
+    return decode_round_reads({.manifest = &x.m, .walk = &wp, .estimate = estimate(), .shares = &shares, .speeds = &sp,
+                               .cache_layers = cached},
+                              rows, 64);
+  };
+  const auto near = [](double a, double b) { return std::fabs(a - b) < 1e-6 * std::max(a, b); };
+  const WalkPlan res = resident(x);
+  const double touch = interfaces::op_sizing::expert_touch(1.0, kExperts, kTopK, 4), group = double(kGroupBytes);
+  const double kv = 64.0 * double(kKvPerToken), fixed = double(kDenseBytes) + 2.0 * 64.0 * double(kMiB) + kv;
+  const double all = fixed + 2.0 * group * touch;
+  const auto held = at(res, 4);
+  check(held && near(held->device_bytes, all) && held->host_bytes == 0.0 && held->cpu_bytes == 0.0,
+        "every weight and the K/V on the device: all of it read there (" + mib(all) + ")");
+  check(at(res, 8)->device_bytes > held->device_bytes, "more rows read more experts");
+
+  WalkPlan cold = res, cpu = res, dense = res, hosted = res;
+  cold.keep[size_t(x.g1)] = Keep::host_read;
+  to_cpu(&cpu, x.g1);
+  dense.keep[size_t(x.dense)] = Keep::host_read;
+  hosted.keep[size_t(x.kv)] = Keep::host_read;
+  const auto in_place = at(cold, 4), on_cpu = at(cpu, 4);
+  check(in_place && near(in_place->host_bytes, group * touch) && near(in_place->device_bytes, all - group * touch),
+        "half the experts in host memory: half the experts' bytes over the link");
+  check(on_cpu && near(on_cpu->cpu_bytes, group * touch) && on_cpu->host_bytes == 0.0,
+        "computed by the CPU: its bytes, none over the link");
+  const std::vector<int> cached = {kLayer};
+  const auto found = at(cold, 4, &cached);
+  check(found && found->host_bytes < in_place->host_bytes && near(found->host_bytes + found->device_bytes, all),
+        "an expert cache finds part of them on the device");
+  check(near(at(dense, 4)->host_bytes, double(kDenseBytes)) && near(at(hosted, 4)->host_bytes, kv),
+        "dense weights and K/V in host memory are read from it");
+
+  WalkPlan staged = cold, streamed = res;
+  staged.host_tier.assign(x.m.objects.size(), int8_t(FLYX_RES_HOST_PAGEABLE));
+  streamed.keep[size_t(x.dense)] = Keep::streamed;
+  check(!at(staged, 4) && !at(streamed, 4), "none where experts are staged or a layer is streamed");
+}
+
 }  // namespace
 
 int main() {
@@ -529,6 +573,7 @@ int main() {
   kv_follows_the_step_work();
   drafter_reads_where_they_live();
   drafter_experts_apart();
+  reads_by_where_they_are();
   nothing_without_inputs();
   drafters_steps_of_a_round();
   return flyx::test::finish("decode_round_cost_test");

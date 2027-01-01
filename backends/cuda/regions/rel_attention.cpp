@@ -336,12 +336,13 @@ class ExpertGuess {
     const MoeBlock& f = *ps_.next_moe;
     const float* scores = ps_.v.b.moe_guess;
     launch_beside(ps_.s->expert_side, ps_.v.L, nullptr, [&](const Launch& on) {
-      if (!f.paged_groups.empty())
-        moe_prefetch_grouped(scores, f.n_experts, f.top_k, f.hidden, f.inter, f.gate_up, f.down,
-                             group_table(f, f.gate_up, f.paged_gu), group_table(f, f.down, f.paged_dn),
-                             f.paged_all_resident ? nullptr : f.paged_resident_dev, planes_, n_, on.st);
-      else
-        moe_prefetch(scores, f.n_experts, f.top_k, f.hidden, f.inter, f.gate_up, f.down, planes_, n_, on.st);
+      const bool paged = !f.paged_groups.empty();
+      const auto experts = [&](const ExpertMat& w, const PagedProjectionPlanes& p) {
+        return paged ? with_table(w, group_table(f, w, p)) : w;
+      };
+      moe_prefetch(scores, f.n_experts, f.top_k, f.hidden, f.inter, experts(f.gate_up, f.paged_gu),
+                   experts(f.down, f.paged_dn), paged && !f.paged_all_resident ? f.paged_resident_dev : nullptr,
+                   planes_, n_, on.st);
     });
     planes_ = 0;
   }
@@ -358,8 +359,8 @@ class ExpertGuess {
   }
   // The requests name an expert's planes by its index: a MoE with separately stored gate and up is not guessed.  One
   // whose experts lie in paged groups (its gate_up and down are the first group's, past which an index names no
-  // expert's planes) is guessed where it has its groups' table, and asked through it (moe_prefetch_grouped), an expert
-  // that is not resident left out.
+  // expert's planes) is guessed where it has its groups' table, and asked through it, an expert that is not resident
+  // left out.
   static bool guessable(const MoeBlock& f) {
     const auto planes = [](const ExpertMat& w) { return w.q && w.s && !w.packed(); };
     return (router16(f) || f.router.round.f32) && f.n_experts >= 1 && f.n_experts <= 256 && f.top_k >= 1 &&

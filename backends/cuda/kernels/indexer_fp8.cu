@@ -3,6 +3,8 @@
 // under 4 query heads (NemoChonk's; 8 too in a build with the tuning candidates), and the positions each row keeps,
 // selected without storing its scores.
 #include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <cmath>
 #include <stdexcept>
 #include <type_traits>
@@ -125,22 +127,9 @@ struct Queries {
       const int row = row0 + (g + 8 * half) / H, h = g % H;
       const bool ok = row < rows;
       const float* at = proj + (size_t(first + (ok ? row : 0)) * (H + 1) + h) * kDims + 4 * t;
-      float4 v[kDims / 16];
-      float n2 = 0.f;
-#pragma unroll
-      for (int c = 0; c < kDims / 16; ++c) {
-        v[c] = ok ? *reinterpret_cast<const float4*>(at + 16 * c) : make_float4(0.f, 0.f, 0.f, 0.f);
-        n2 = __fmaf_rn(v[c].z, v[c].z, __fmaf_rn(v[c].w, v[c].w, n2));
-        n2 = __fmaf_rn(v[c].x, v[c].x, __fmaf_rn(v[c].y, v[c].y, n2));
-      }
-      n2 += __shfl_xor_sync(0xffffffffu, n2, 1);
-      n2 += __shfl_xor_sync(0xffffffffu, n2, 2);
       float fit, unused;
-      e4m3_query_fit(n2, 1.f, &fit, &unused);
+      e4m3_query_fragments<kDims / 16>(ok ? at : nullptr, half, 1.f, [&](int s) { return a[s]; }, &fit, &unused);
       const float undo = __uint_as_float((254u << 23) - __float_as_uint(fit));  // 1 / fit, a power of two
-#pragma unroll
-      for (int c = 0; c < kDims / 16; ++c)
-        a[c >> 1][2 * (c & 1) + half] = pack_e4m3x4(v[c].x * fit, v[c].y * fit, v[c].z * fit, v[c].w * fit);
       const float w = ok ? __fmul_rn(__fmul_rn(ix.w[size_t(first + row) * ix.ldw + h], ix.w_scale), undo) : 0.f;
       uint32_t most = __float_as_uint(fabsf(w));
 #pragma unroll
@@ -163,15 +152,7 @@ __device__ __forceinline__ void tile_scores(const unsigned char* tile, const Que
 #pragma unroll
   for (int j = 0; j < 8; ++j) x[j][0] = x[j][1] = 0u;
 #pragma unroll
-  for (int s = 0; s < kDims / 32; ++s)
-#pragma unroll
-    for (int j = 0; j < 8; j += 2) {  // key groups j and j + 1 in one load: dims 32 s .., 32 s + 16 .. of each
-      const int r = 8 * (j + (m >> 1)) + (lane & 7), chunk = 2 * s + (m & 1);
-      uint32_t b[4];
-      ldmatrix_x4(b, tile + r * kDims + 16 * (chunk ^ (r & 7)));
-      mma_e4m3_sum16(x[j], q.a[s], b);
-      mma_e4m3_sum16(x[j + 1], q.a[s], b + 2);
-    }
+  for (int s = 0; s < kDims / 32; ++s) e4m3_add_key_products<kDims>(x, q.a[s], tile, s, lane);
   const __half2 zero = as_half2(0u);
 #pragma unroll
   for (int half = 0; half < 2; ++half) {
@@ -647,45 +628,43 @@ void launch_select(const SparseIndex& ix, const float* proj, const IndexCache& c
 }  // namespace
 
 bool dsa_fp8_takes(const SparseIndex& ix, const float* proj, const IndexCache& cache, const TreeRows* tree,
-                   bool prefill_tc, const Launch* L) {
-  return L && opts(*L).flash_fp8 && prefill_tc && !tree && ix.mode == FLYX_INDEX_DSA && ix.group == 1 &&
-         ix.dim == kDims && heads_compiled(ix.heads) && cache.prec == kIndexFp16 &&
-         reinterpret_cast<uintptr_t>(proj) % 16 == 0;
+                   bool tensor_cores, const Launch& L) {
+  return opts(L).flash_fp8 && tensor_cores && !tree && ix.mode == FLYX_INDEX_DSA && ix.group == 1 && ix.dim == kDims &&
+         heads_compiled(ix.heads) && cache.prec == kIndexFp16 && reinterpret_cast<uintptr_t>(proj) % 16 == 0;
 }
 
-void dsa_fp8_scores(const SparseIndex& ix, const float* proj, const IndexCache& cache, int first, int n, float* scores,
-                    int stride, const DevParams* p, cudaStream_t st) {
+void dsa_fp8_scores(const SparseIndex& ix, const float* proj, const IndexCache& cache, const QsaRows& rows,
+                    float* scores, int stride, cudaStream_t st) {
   with_heads(ix.heads, [&](auto h) {
-    launch_scores<decltype(h)::value, kDense>(ix, proj, cache.groups, first, n, scores, stride, stride, nullptr, p, st);
+    launch_scores<decltype(h)::value, kDense>(ix, proj, cache.groups, rows.first, rows.n, scores, stride, stride,
+                                              nullptr, rows.p, st);
   });
 }
 
-bool dsa_fp8_select(const SparseIndex& ix, const float* proj, const IndexCache& cache, int first, int n, float* work,
-                    size_t floats, int stride, int* selected, const DevParams* p, cudaStream_t st, void* key_scratch,
-                    size_t key_bytes) {
-  if (ix.keep > kMaxKeep || stride > int(kLastIndex)) return false;
+bool dsa_fp8_select(const SparseIndex& ix, const float* proj, const IndexCache& cache, const QsaRows& rows,
+                    const QsaPicks& to, size_t floats, cudaStream_t st) {
+  if (ix.keep > kMaxKeep || to.stride > int(kLastIndex)) return false;
+  const int n = rows.n;
   const int fit =
       int(std::min({floats / (kRowFloats + sizeof(RowList) / sizeof(float)), size_t(n), size_t(kLaunchRows)}));
   if (fit < 1) return false;
   const int block = kWarps * 16 / ix.heads;  // launches of whole blocks' rows, about as many each
-  const int tiles = ceil_div(stride, kKeys);
-  const bool pack = n > block && key_scratch && reinterpret_cast<uintptr_t>(key_scratch) % 16 == 0 &&
-                    key_bytes >= size_t(tiles) * kTileBytes;
+  const int tiles = ceil_div(to.stride, kKeys);
+  const bool pack = n > block && to.keys && reinterpret_cast<uintptr_t>(to.keys) % 16 == 0 &&
+                    to.key_bytes >= size_t(tiles) * kTileBytes;
   if (pack)
-    k_dsa_fp8_pack<<<tiles, 256, 0, st>>>(static_cast<const kv16*>(cache.groups),
-                                          static_cast<unsigned char*>(key_scratch), first + n, p);
+    k_dsa_fp8_pack<<<tiles, 256, 0, st>>>(static_cast<const kv16*>(cache.groups), static_cast<unsigned char*>(to.keys),
+                                          rows.first + n, rows.p);
   const int most = fit >= n ? n : fit >= block ? fit / block * block : fit;
   const int launches = ceil_div(n, most), even = ceil_div(n, launches);
   const int tile = most >= block ? std::min(most, ceil_div(even, block) * block) : even;
-  RowList* const lists = reinterpret_cast<RowList*>(work + size_t(tile) * kRowFloats);
-  for (int at = 0; at < n; at += tile) {
-    const int m = std::min(tile, n - at);
-    int* const to = selected + size_t(at) * ix.keep;
+  RowList* const lists = reinterpret_cast<RowList*>(to.scores + size_t(tile) * kRowFloats);
+  for (int at = 0; at < n; at += tile)
     with_heads(ix.heads, [&](auto h) {
-      launch_select<decltype(h)::value>(ix, proj, cache, first + at, m, work, stride, lists, to, p, st,
-                                        pack ? key_scratch : nullptr);
+      launch_select<decltype(h)::value>(ix, proj, cache, rows.first + at, std::min(tile, n - at), to.scores, to.stride,
+                                        lists, to.selected + size_t(at) * ix.keep, rows.p, st,
+                                        pack ? to.keys : nullptr);
     });
-  }
   return true;
 }
 

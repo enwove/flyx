@@ -409,10 +409,12 @@ void mtp_draft_dsa(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_off
   const QsaPassTiling tiling = qsa_pass_tiling(s->cap / s->m->need.index_group + 1, s->index_tile,
                                                s->index_scores_bytes, s->index_selected_cap, a.group, s->cap, false);
   indexed_attention(sparse_index(a, nullptr, own.index_proj, own.proj, s->ld_proj), own.index_proj,
-                    s->index_bufs.at(a.index_state).ref(), s->index_scores, tiling.stride, s->index_selected,
-                    own.qbuf, kv.ref(), nh, a.nkv, hd, a.gate ? own.proj + a.gate_off() : nullptr, s->ld_proj, own.act, 1,
-                    s->P_shift, nullptr, L.st, tiling.score_tile, own.part, kQsaDecodeSplits, false,
-                    s->index_select_scratch, nullptr, qsa_decode_tc(L), tiling.attend_tile, &L, staged);
+                    s->index_bufs.at(a.index_state).ref(),
+                    {s->index_scores, tiling.stride, s->index_selected, s->index_select_scratch, tiling.score_tile},
+                    {own.qbuf, kv.ref(), nh, a.nkv, hd, a.gate ? own.proj + a.gate_off() : nullptr, s->ld_proj,
+                     own.act},
+                    1, s->P_shift, nullptr, {own.part, kQsaDecodeSplits, false, qsa_decode_tc(L), staged}, L,
+                    tiling.attend_tile);
 }
 
 }  // namespace
@@ -767,7 +769,7 @@ void eagle4_context(const Pass& ps, const Eagle4Block& b, bool) {
   mtp_gather(s->P, sel, ps.round, nullptr, s->ring, rv.b.mhn, H, rv.b.tokens, table, rv.b.h, b.in_norm.w,
              b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, R, rv.b.mcat, st);
   put_context_ring(ps, rv.b.mhn, H);
-  // q|k|v into act: in a prefill pass mcat and mhn sit in proj's slot (alloc_rows)
+  // q|k|v into act: in a prefill pass mcat and mhn sit in proj's slot (PrefillWorkspace)
   const int n_in = a.n_in();
   gemm(rv.b.mcat, 2 * H, a.w_in, n_in, 2 * H, rv.b.act, n_in, R, false, L);
   attn_prep(rv.b.act, n_in, 0, a.k_off(), a.v_off(), nullptr, nullptr, 0.f, 0.f, a.theta, a.rot, nh,
@@ -818,7 +820,8 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
     const int down_n = stacked_di ? (hc_attn.rank + C) : hc_attn.rank;
     const HcUpMix up_mix = hc_up_mix_of(hc_attn, R, L);
     if (fused) {
-      hc_rmsnorm(rv.b.hc_norm, W, hc_attn.norm.w, hc_attn.norm.offset, hc_attn.norm.eps, rv.b.hc_wide, W, R, C, H, st);
+      hc_rmsnorm(rv.b.hc_norm, W, hc_attn.norm.w, hc_attn.norm.offset, hc_attn.norm.eps, rv.b.hc_wide, W, R, C, H,
+                 Launch{st});
     } else {
       for (int c = 0; c < C; ++c)
         rmsnorm(rv.b.hc_norm + c * H, W, hc_attn.norm.w + c * H, hc_attn.norm.offset, hc_attn.norm.eps,
@@ -877,8 +880,8 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
   }
   if (!b.has_hc && a.dsa()) {  // the entries' index keys at their positions too, none before position 0 or after a no-op round
     params_at(s->P, s->P_shift, -1, st, sel, ps.round);
-    index_keys(sparse_index(a, nullptr, rv.b.index_proj, rv.b.proj, rv.ld_proj), rv.b.index_proj,
-               s->index_bufs.at(a.index_state).ref(), R, s->P_shift, st);
+    qsa_write_index(sparse_index(a, nullptr, rv.b.index_proj, rv.b.proj, rv.ld_proj), rv.b.index_proj,
+                    s->index_bufs.at(a.index_state).ref(), R, s->P_shift, nullptr, Launch{st});
   }
 }
 

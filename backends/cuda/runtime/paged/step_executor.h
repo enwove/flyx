@@ -5,9 +5,10 @@
 
 #include "backends/cuda/runtime/paged/cuda_handles.h"
 #include "backends/cuda/runtime/paged/cuda_transfer_backend.h"
-#include "backends/cuda/runtime/paged/fence_program.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
+#include "backends/cuda/runtime/paged/step_fences.h"
+#include "backends/cuda/runtime/paged/step_lists.h"
 
 #include <atomic>
 #include <algorithm>
@@ -26,56 +27,6 @@
 #include <vector>
 
 namespace flyx::cuda::paged {
-
-inline constexpr size_t kNoArenaOffset = ~size_t(0);
-
-struct StepPiece {
-  int object = -1;
-  int slice = 0;
-  size_t bytes = 0;
-  size_t offset = 0;
-  size_t arena_offset = kNoArenaOffset;  // byte offset inside streaming arena, or kNoArenaOffset (lent/fixed-VA)
-  int copy_group = -1;                   // >= 0: consecutive pull pieces sharing copy_group form one CoalescedCopy
-  bool promote_in_place = false;         // FLYX_RES_PIECE_PROMOTE: lands at its decode slot and survives to pass end
-};
-
-struct StepEntry {
-  int kind = 0;  // matches core/interfaces/resource_manifest.h StepKind
-  int visit = -1;
-  int physical_layer = -1;
-  int chunk = 0;
-  int slice = 0;
-  int rows = 0;
-  size_t workspace_bytes = 0;
-  size_t workspace_arena_offset = kNoArenaOffset;  // where in the streaming arena
-  bool has_workspace() const { return workspace_bytes > 0 && workspace_arena_offset != kNoArenaOffset; }
-  std::vector<StepPiece> pull_for_next;
-  std::vector<StepPiece> allocate;
-  std::vector<StepPiece> write_back;
-  std::vector<StepPiece> release;
-  std::vector<StepPiece> release_host;  // whole objects whose host backing is freed after this step (walk-driven)
-  std::vector<StepPiece> stage;         // pageable pieces to copy into the pinned staging ring at this step
-};
-
-struct StepLists {
-  int workspace_object = -1;  // ObjectTable id the steps' workspaces are bound to (-1 if none)
-  int pull_ahead = 1;         // steps ahead to issue pull_for_next pieces (>= 1); step i's pull targets step i+pull_ahead
-  int stage_ahead = 0;        // steps before the pull issue a stage is emitted (informational; lists carry timing)
-  size_t arena_begin = 0;            // where the arena begins in the pool
-  size_t carried_prefill_bytes = 0;  // the arena's first bytes, written by prefill compute from step 0
-  size_t stage_ring_bytes = 0;  // capacity priced by ResourceWalk, including FIFO wrap
-  std::vector<StepPiece> pull_before_first;
-  std::vector<StepPiece> stage_before_first;
-  std::vector<StepEntry> steps;
-
-  size_t largest_stage() const {
-    size_t largest = 0;
-    for (const auto& p : stage_before_first) largest = std::max(largest, p.bytes);
-    for (const auto& st : steps)
-      for (const auto& p : st.stage) largest = std::max(largest, p.bytes);
-    return largest;
-  }
-};
 
 // A streamed pull piece promoted in-place into its decode pool slot on a clean final-pass finish (Cut 3d).
 struct PromotedArenaSlot {
@@ -121,7 +72,7 @@ struct StepExecStats {
   void reset() { *this = {}; }
 };
 
-// Each pass's cross-stream fences come from its fence program (fence_program.h: plan_step_fences), compiled and
+// Each pass's cross-stream fences come from its fence program (step_fences.h: plan_step_fences), compiled and
 // verified inline by start_pass (a 32K-token Qwen4 pass of ~6,000 ops in about a millisecond).  A pass whose program
 // fails to compile or verify, or needs an order the executor's issue order cannot give, is refused (std::logic_error,
 // the executor left idle).
@@ -295,6 +246,7 @@ class StepExecutor {
   void drain_stage_workers();
   size_t slot_for_issuer(int64_t issuer) const;
   int find_pull_slot(cudaEvent_t done_event) const;  // ring slot owning done_event, or -1
+  void bind_workspace(const StepEntry& step);
   void issue_allocate(const std::vector<StepPiece>& pieces);
   void commit_pending_wb(size_t slot);
   void sync_and_commit_wb_for(const std::vector<StepPiece>& pieces);
@@ -312,7 +264,8 @@ class StepExecutor {
   void commit_pending_pull_clears(size_t slot);
   void reclaim_completed_pulls();
   void commit_all_pull_clears();  // after the copy stream has drained
-  class Pull;  // step_pull.cpp
+  class Pull;     // step_pull.cpp
+  class StepEnd;  // step_end.cpp
   void issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEvent_t done_event, TimedSpan* h2d_span);
   void write_step_trace();
   // Release every range acquired during this pass, newest first (best effort, never throws). Resident holds are
@@ -451,6 +404,24 @@ class StepExecutor {
     double t1_ms = 0.0;
     double dur_ms = 0.0;
   };
+  // Adds the time until its end to a number of the trace; null: none kept.
+  class TraceTime {
+   public:
+    explicit TraceTime(double* ms) : ms_(ms), start_(ms ? Clock::now() : Clock::time_point{}) {}
+    TraceTime(const TraceTime&) = delete;
+    TraceTime& operator=(const TraceTime&) = delete;
+    ~TraceTime() {
+      if (ms_) *ms_ += std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
+    }
+
+   private:
+    using Clock = std::chrono::steady_clock;
+    double* const ms_;
+    const Clock::time_point start_;
+  };
+  double* traced(size_t step_index, double StepTraceRow::*ms) {
+    return trace_enabled_ ? &(trace_steps_[step_index].*ms) : nullptr;
+  }
   std::string trace_path_;
   size_t trace_pass_index_ = 0;
   bool trace_enabled_ = false;

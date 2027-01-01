@@ -399,7 +399,7 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
 // checkpoint() copies a checkpoint's recurrent state at once and leaves the sinks and windows of its rings in them
 // (CkpPart::late, flyx_seq::ckp_late).  A ring holds what a checkpoint at pos keeps of it as long as nothing but rows
 // [pos, pos + ckp_room) is written (window_ring_keeps), which is where a reply's rounds go.  While it does, a restore
-// takes nothing back and a snapshot reads the rings themselves (snapshot_parts), wherever a sequence at rest has its
+// takes nothing back and a snapshot reads the rings themselves (SnapshotWalk), wherever a sequence at rest has its
 // K/V (paged::paged_move).  The copy into the slot, on the session's stream as every copy of a checkpoint is, goes
 //   * ahead of a launch that would write other rows (late_before): a pass or a reply that long, or rows before pos
 //     after the sequence went back, unless the core gave the checkpoint up meanwhile (checkpoint_drop);
@@ -723,7 +723,7 @@ int seq_limits(flyx_seq* s, int32_t prompt_end, flyx_seq_limits* out) {
   out->max_snap_lag = s->snap_lag();
   out->checkpoint_floor = s->dring.checkpoint_floor(prompt_end);
   // A prompt pass reads the bound decode layout's weights where its rounds do, and stages the pageable experts its rows
-  // route to into the group tables as they do (MoeRun::paged_experts): none where they run experts or dense layers on
+  // route to into the group tables as they do (MoeRun::stage_pageable): none where they run experts or dense layers on
   // the CPU, stream dense layers through the decode dense ring (rounds alone), or keep pageable experts or the expert
   // cache in a layer whose prompt GEMMs do not all read the tables (paged_pass_reads_tables).
   std::shared_lock residency(s->m->residency_mu);

@@ -201,10 +201,13 @@ double measure_pass(const flyx_bmodel* m, const PassShape& s) {
   sc.max_experts = std::max(sc.max_experts, experts);
   sc.max_top_k = std::max(sc.max_top_k, K);
   const Launch L{nullptr, nullptr, &m->opt.kernels};
-  return time_best_read_gbs(double(data + scales) * experts, [&] {
-    moe_down(static_cast<const float*>(act.p), s.k, w, static_cast<const int*>(eidx.p),
-             static_cast<const float*>(ew.p), R, K, s.n, s.k, static_cast<float*>(out.p), s.n, false, &sc, L);
-  });
+  MoeDown p;
+  p.act = static_cast<const float*>(act.p), p.ld_act = s.k;
+  p.W = w;
+  p.eidx = static_cast<const int*>(eidx.p), p.ew = static_cast<const float*>(ew.p);
+  p.rows = R, p.top_k = K, p.H = s.n, p.K = s.k;
+  p.out = static_cast<float*>(out.p), p.ld_out = s.n;
+  return time_best_read_gbs(double(data + scales) * experts, [&] { moe_down(p, &sc, L); });
 }
 
 // `what`'s one rate on this machine for `shape`, kept beside the expert path rates (machine_rate_readings).

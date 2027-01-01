@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#include <tuple>
 
 #include "tests/backends/cuda/op_test.cuh"
 #include "backends/cuda/kernels/expert_groups.h"
@@ -68,7 +69,7 @@ static void upload_index_prefix(const SparseIndex& ix, const IndexCache& cache, 
                  cudaMemcpyHostToDevice));
     SparseIndex part = ix;
     part.rope.pos_3d = coords ? coords + size_t(off) * 3 : nullptr;
-    index_keys(part, d_packed, cache, take, params(off), 0);
+    qsa_write_index(part, d_packed, cache, take, params(off), nullptr, {});
   }
   CK(cudaDeviceSynchronize());
 }
@@ -252,8 +253,9 @@ static void narrow_sparse_index() {
   float* out = dev<float>(R * D);
   IndexCache cache = make_index_cache(8, 16, D, kIndexFp32);
   auto* p = params(0);
-  indexed_attention(ix, up(packed), cache, dev<float>(kIndexTile * 5), 5, dev<int>(kIndexTile * 2), up(q), kv, 1, 1, D,
-                    nullptr, 0, out, R, p, nullptr, 0);
+  indexed_attention(ix, up(packed), cache,
+                    {dev<float>(kIndexTile * 5), 5, dev<int>(kIndexTile * 2), nullptr, kIndexTile},
+                    {up(q), kv, 1, 1, D, nullptr, 0, out}, R, p, nullptr, {}, {});
   for (int r = 0; r < R; ++r) {
     const int groups = (r + 1) / G;
     Vec nq(Q * D), pooled(D), scores(groups), weights(D, 1);
@@ -276,7 +278,7 @@ static void narrow_sparse_index() {
   // taken = {0, 2, 3} -> committed positions become 2, 3, 4, completing group 0 (0, 1, 2, 3) and materializing it.
   IndexCache c2 = make_index_cache(8, 16, D, kIndexFp32);
   Vec pre = randv(2 * (Q + 1) * D), trows = randv(4 * (Q + 1) * D);
-  index_keys(ix, up(pre), c2, 2, params(0), 0);
+  qsa_write_index(ix, up(pre), c2, 2, params(0), nullptr, {});
   TreeRows tree{};
   tree.n = 4;
   tree.n_taken = 2;
@@ -292,7 +294,7 @@ static void narrow_sparse_index() {
   hp2.position = 2;
   hp2.start = 2;
   DevParams* p2 = upload_values(&hp2, 1);
-  qsa_write_index(ix, up(trows), c2, 4, p2, dtree, 0);
+  qsa_write_index(ix, up(trows), c2, 4, p2, dtree, {});
   const auto before = down(c2.raw, size_t(c2.raw_ring) * (D + 3));
   compact_index(ix, c2, p2, dtree, 0);
   const auto after = down(c2.raw, size_t(c2.raw_ring) * (D + 3));
@@ -340,7 +342,7 @@ void test_sparse_index() {
     IndexCache c_pre = make_index_cache(wMaxG, wRing, wD, kIndexFp8);
     for (int r = 0; r < wBase; ++r) {
       DevParams* pr = params(r);
-      qsa_write_index(wix, d_pre_in + size_t(r) * row_elems, c_pre, 1, pr, nullptr, 0);
+      qsa_write_index(wix, d_pre_in + size_t(r) * row_elems, c_pre, 1, pr, nullptr, {});
       CK(cudaFree(pr));
     }
 
@@ -357,7 +359,7 @@ void test_sparse_index() {
     std::vector<std::vector<uint32_t>> raw_snaps(5);
     for (int r = 0; r < wMaxR; ++r) {
       DevParams* pr = params(wBase + r);
-      qsa_write_index(wix, d_proj_ref + size_t(r) * row_elems, c_ref, 1, pr, nullptr, 0);
+      qsa_write_index(wix, d_proj_ref + size_t(r) * row_elems, c_ref, 1, pr, nullptr, {});
       CK(cudaFree(pr));
       for (int wi = 0; wi < 5; ++wi) {
         if (r + 1 == widths[wi]) {
@@ -394,7 +396,7 @@ void test_sparse_index() {
         CK(cuda_copy(c_got.group_scales, c_pre.group_scales, size_t(wMaxG) * sizeof(float), cudaMemcpyDeviceToDevice));
         CK(cuda_copy(c_got.raw, c_pre.raw, raw_floats * sizeof(float), cudaMemcpyDeviceToDevice));
         CK(cuda_copy(d_proj_got, d_test_in, size_t(nr) * row_elems * sizeof(float), cudaMemcpyDeviceToDevice));
-        qsa_write_index(wix, d_proj_got, c_got, nr, p_base, nullptr, 0, use_pdl ? &L_pdl : nullptr);
+        qsa_write_index(wix, d_proj_got, c_got, nr, p_base, nullptr, use_pdl ? L_pdl : Launch{});
         CK(cudaDeviceSynchronize());
         std::vector<uint32_t> h_proj_got(size_t(nr) * row_elems), h_raw_got(raw_floats), h_sc_got(wMaxG);
         std::vector<uint8_t> h_grp_got(grp_bytes);
@@ -414,10 +416,8 @@ void test_sparse_index() {
         if (!ok) ++g_fail;
       }
       if (nr <= 16) {
-        qsa_score_and_select(wix, d_proj_got, c_got, 0, nr, d_scores_a, sc_stride, d_sel_a, p_base, nullptr, 0, false,
-                             nullptr, nullptr);
-        qsa_score_and_select(wix, d_proj_got, c_got, 0, nr, d_scores_b, sc_stride, d_sel_b, p_base, nullptr, 0, false,
-                             nullptr, &L_pdl);
+        qsa_score_and_select(wix, d_proj_got, c_got, {0, nr, p_base}, {d_scores_a, sc_stride, d_sel_a}, {});
+        qsa_score_and_select(wix, d_proj_got, c_got, {0, nr, p_base}, {d_scores_b, sc_stride, d_sel_b}, L_pdl);
         CK(cudaDeviceSynchronize());
         std::vector<uint32_t> sa(size_t(nr) * sc_stride), sb(size_t(nr) * sc_stride);
         CK(cuda_copy(sa.data(), d_scores_a, sa.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -526,8 +526,9 @@ void test_sparse_index_wide(kv_storage::KvFormat fmt, bool rotary, bool yarn) {
   float* part = dev<float>(size_t(kIndexTile) * nh * kQsaDecodeSplits * (hd + 2));
   void* sel_scratch = dev<uint8_t>(qsa_select_scratch_bytes(kIndexTile, keep));
   float *dq = up(q), *dg = up(gate);
-  indexed_attention(ix, up(packed), cache, scores, groups + 1, selected, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out, R,
-                    params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false, sel_scratch);
+  indexed_attention(ix, up(packed), cache, {scores, groups + 1, selected, sel_scratch, kIndexTile},
+                    {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out}, R, params(base), nullptr, {part, kQsaDecodeSplits},
+                    {});
   const auto got_groups = down_i(selected, R * keep);
   const auto got_scores = down(scores, size_t(R) * (groups + 1));
   const auto got_out = down(out, R * nh * hd);
@@ -599,12 +600,12 @@ void test_sparse_index_wide(kv_storage::KvFormat fmt, bool rotary, bool yarn) {
     const size_t n = size_t(R) * nh * hd;
     float *out_cells = dev<float>(n), *out_tc = dev<float>(n), *out_tc_cells = dev<float>(n);
     DevParams* p = params(base);
-    qsa_selected_attention(ix, selected, dq, cells.kv, nh, nkv, hd, dg, nh * hd, out_cells, 0, R, p, nullptr, 0, part,
-                           kQsaDecodeSplits, false, cells.map, cells.far);
-    qsa_selected_attention(ix, selected, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_tc, 0, R, p, nullptr, 0, nullptr, 0,
-                           true);
-    qsa_selected_attention(ix, selected, dq, cells.kv, nh, nkv, hd, dg, nh * hd, out_tc_cells, 0, R, p, nullptr, 0,
-                           nullptr, 0, true, cells.map, cells.far);
+    qsa_selected_attention(ix, selected, {dq, cells.kv, nh, nkv, hd, dg, nh * hd, out_cells}, {0, R, p},
+                           {part, kQsaDecodeSplits}, {}, {cells.map, cells.far});
+    qsa_selected_attention(ix, selected, {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_tc}, {0, R, p}, {nullptr, 0, true},
+                           {});
+    qsa_selected_attention(ix, selected, {dq, cells.kv, nh, nkv, hd, dg, nh * hd, out_tc_cells}, {0, R, p},
+                           {nullptr, 0, true}, {}, {cells.map, cells.far});
     const std::string f = std::string(kv_fmt_tag(fmt)) + ", " + std::to_string(cells.slotted) + " slots " +
                           std::to_string(cells.spilled) + " spill " + std::to_string(cells.ringed) + " ring";
     expect("QSA cache cells, 16500 groups, split-K (" + f + ")", down(out_cells, n), got_out, 0);
@@ -644,10 +645,10 @@ void test_sparse_index_indirection() {
       upload_index_prefix(ix, cache, raw_keys, c.base);
       float* d_proj = up(packed);
       DevParams* p = params(c.base);
-      qsa_write_index(ix, d_proj, cache, c.R, p, nullptr, 0);
+      qsa_write_index(ix, d_proj, cache, c.R, p, nullptr, {});
       float* scores = dev<float>(size_t(c.R) * max_groups);
       int* selected = dev<int>(size_t(c.R) * keep);
-      qsa_score_and_select(ix, d_proj, cache, 0, c.R, scores, max_groups, selected, p, nullptr, 0, c.prefill_tc);
+      qsa_score_and_select(ix, d_proj, cache, {0, c.R, p}, {scores, max_groups, selected}, {}, c.prefill_tc);
       const TestKv tkv = make_test_kv(positions, c.nkv, c.hd, fmt);
       const QsaCells cells =
           qsa_cells(tkv, c.nkv, c.hd, G, sink, window, c.base, c.R, down_i(selected, size_t(c.R) * keep));
@@ -655,10 +656,10 @@ void test_sparse_index_indirection() {
       float *dq = up(randv(n)), *dgate = up(randv(n)), *out_id = dev<float>(n), *out_cells = dev<float>(n);
       float* part = dev<float>(size_t(FLYX_MAX_ROWS) * c.nh * kQsaDecodeSplits * (c.hd + 2));
       const int splits = c.prefill_tc ? 1 : kQsaDecodeSplits;
-      qsa_selected_attention(ix, selected, dq, tkv.ref, c.nh, c.nkv, c.hd, dgate, c.nh * c.hd, out_id, 0, c.R, p,
-                             nullptr, 0, part, splits, c.prefill_tc);
-      qsa_selected_attention(ix, selected, dq, cells.kv, c.nh, c.nkv, c.hd, dgate, c.nh * c.hd, out_cells, 0, c.R, p,
-                             nullptr, 0, part, splits, c.prefill_tc, cells.map, cells.far);
+      qsa_selected_attention(ix, selected, {dq, tkv.ref, c.nh, c.nkv, c.hd, dgate, c.nh * c.hd, out_id}, {0, c.R, p},
+                             {part, splits, c.prefill_tc}, {});
+      qsa_selected_attention(ix, selected, {dq, cells.kv, c.nh, c.nkv, c.hd, dgate, c.nh * c.hd, out_cells},
+                             {0, c.R, p}, {part, splits, c.prefill_tc}, {}, {cells.map, cells.far});
       const std::string tag = std::to_string(c.nh) + "/" + std::to_string(c.nkv) + " R=" + std::to_string(c.R) + " " +
                               kv_fmt_tag(fmt) + (c.prefill_tc ? " TC" : " split-K") + ": " +
                               std::to_string(cells.slotted) + " slots " + std::to_string(cells.spilled) + " spill " +
@@ -747,9 +748,9 @@ void test_sparse_index_prefill_tc() {
     float* scores = dev<float>(size_t(kIndexTile) * max_groups);
     int* selected = dev<int>(size_t(kIndexTile) * keep);
     float* part = dev<float>(size_t(kIndexTile) * s.nh * kQsaDecodeSplits * (s.hd + 2));
-    indexed_attention(ix, up(packed), cache, scores, max_groups, selected, up(q), tkv.ref, s.nh, s.nkv, s.hd, up_gate(),
-                      ld, out_tc, R, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr,
-                      nullptr, 0, 0, &per_row);
+    indexed_attention(ix, up(packed), cache, {scores, max_groups, selected, nullptr, kIndexTile},
+                      {up(q), tkv.ref, s.nh, s.nkv, s.hd, up_gate(), ld, out_tc}, R, params(base), nullptr,
+                      {part, kQsaDecodeSplits, true}, per_row);
     const Vec got_tc = down(out_tc, size_t(R) * s.nh * s.hd);
 
     // Contract K: split R=48 into 16 + 32 on a fresh cache -> bit-identical output.
@@ -758,13 +759,14 @@ void test_sparse_index_prefill_tc() {
     float* out_split = dev<float>(size_t(R) * s.nh * s.hd);
     float* d_packed2 = up(packed);
     float *dq2 = up(q), *dg2 = up_gate();
-    indexed_attention(ix, d_packed2, cache_split, scores, max_groups, selected, dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2,
-                      ld, out_split, 16, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr,
-                      nullptr, 0, 0, &per_row);
-    indexed_attention(ix, d_packed2 + size_t(16) * (Q + 1) * D, cache_split, scores, max_groups, selected,
-                      dq2 + size_t(16) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, gate_rows(dg2, 16), ld,
-                      out_split + size_t(16) * s.nh * s.hd, R - 16, params(base + 16), nullptr, 0, kIndexTile, part,
-                      kQsaDecodeSplits, true, nullptr, nullptr, 0, 0, &per_row);
+    indexed_attention(ix, d_packed2, cache_split, {scores, max_groups, selected, nullptr, kIndexTile},
+                      {dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2, ld, out_split}, 16, params(base), nullptr,
+                      {part, kQsaDecodeSplits, true}, per_row);
+    indexed_attention(ix, d_packed2 + size_t(16) * (Q + 1) * D, cache_split,
+                      {scores, max_groups, selected, nullptr, kIndexTile},
+                      {dq2 + size_t(16) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, gate_rows(dg2, 16), ld,
+                       out_split + size_t(16) * s.nh * s.hd},
+                      R - 16, params(base + 16), nullptr, {part, kQsaDecodeSplits, true}, per_row);
     const std::string tag = std::to_string(s.nh) + "/" + std::to_string(s.nkv) + " hd=" + std::to_string(s.hd) + " " +
                             kv_fmt_tag(s.fmt) + (s.gated ? "" : " no gate") +
                             (s.ld_pad ? " ld=" + std::to_string(ld) : "");
@@ -776,8 +778,9 @@ void test_sparse_index_prefill_tc() {
       IndexCache cache_f32 = make_index_cache(max_groups, 512, D);
       upload_index_prefix(ix, cache_f32, raw_keys, base);
       float* out_f32 = dev<float>(size_t(R) * s.nh * s.hd);
-      indexed_attention(ix, up(packed), cache_f32, scores, max_groups, selected, up(q), tkv.ref, s.nh, s.nkv, s.hd,
-                        up_gate(), ld, out_f32, R, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+      indexed_attention(ix, up(packed), cache_f32, {scores, max_groups, selected, nullptr, kIndexTile},
+                        {up(q), tkv.ref, s.nh, s.nkv, s.hd, up_gate(), ld, out_f32}, R, params(base), nullptr,
+                        {part, kQsaDecodeSplits}, {});
       expect("prefill TC vs exact FP32 (" + tag + ")", got_tc, down(out_f32, size_t(R) * s.nh * s.hd), 3e-3);
     }
 
@@ -788,14 +791,15 @@ void test_sparse_index_prefill_tc() {
     upload_index_prefix(ix, c_batch, raw_keys, base);
     upload_index_prefix(ix, c_one, raw_keys, base);
     float *out_b = dev<float>(size_t(RD) * s.nh * s.hd), *out_1 = dev<float>(size_t(RD) * s.nh * s.hd);
-    indexed_attention(ix, up(packed), c_batch, scores, max_groups, selected, dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2, ld,
-                      out_b, RD, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+    indexed_attention(ix, up(packed), c_batch, {scores, max_groups, selected, nullptr, kIndexTile},
+                      {dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2, ld, out_b}, RD, params(base), nullptr,
+                      {part, kQsaDecodeSplits}, {});
     float* dp1 = up(packed);
     for (int r = 0; r < RD; ++r) {
-      indexed_attention(ix, dp1 + size_t(r) * (Q + 1) * D, c_one, scores, max_groups, selected,
-                        dq2 + size_t(r) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, gate_rows(dg2, r), ld,
-                        out_1 + size_t(r) * s.nh * s.hd, 1, params(base + r), nullptr, 0, kIndexTile, part,
-                        kQsaDecodeSplits, false);
+      indexed_attention(ix, dp1 + size_t(r) * (Q + 1) * D, c_one, {scores, max_groups, selected, nullptr, kIndexTile},
+                        {dq2 + size_t(r) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, gate_rows(dg2, r), ld,
+                         out_1 + size_t(r) * s.nh * s.hd},
+                        1, params(base + r), nullptr, {part, kQsaDecodeSplits}, {});
     }
     expect("Gate 4 decode R=8 vs R=1 (" + tag + ")", down(out_b, size_t(RD) * s.nh * s.hd),
            down(out_1, size_t(RD) * s.nh * s.hd), 0);
@@ -825,14 +829,16 @@ void test_sparse_index_prefill_tc() {
     int* selected = dev<int>(size_t(RU) * keep_u);
     float* part = dev<float>(size_t(kIndexTile) * nh * kQsaDecodeSplits * (hd + 2));
     float *dp_u = up(packed), *dp_f = up(packed), *dq = up(q), *dg = gated ? up(gate) : nullptr;
-    indexed_attention(ixu, dp_u, c_union, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out_u, RU,
-                      params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr, nullptr, -1, RU);
+    indexed_attention(ixu, dp_u, c_union, {scores, max_groups, selected, nullptr, kIndexTile},
+                      {dq, tkv.ref, nh, nkv, hd, dg, ld, out_u}, RU, params(base), nullptr,
+                      {part, kQsaDecodeSplits, true, -1}, {}, RU);
     if (kTestKeys == kIndexFp32)
-      indexed_attention(ixu, dp_f, c_f32, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out_f, RU,
-                        params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false, nullptr, nullptr, -1, RU);
+      indexed_attention(ixu, dp_f, c_f32, {scores, max_groups, selected, nullptr, kIndexTile},
+                        {dq, tkv.ref, nh, nkv, hd, dg, ld, out_f}, RU, params(base), nullptr,
+                        {part, kQsaDecodeSplits, false, -1}, {}, RU);
     else  // over the groups the pass kept (above)
-      qsa_selected_attention(ixu, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out_f, 0, RU, params(base), nullptr, 0,
-                             part, kQsaDecodeSplits, false);
+      qsa_selected_attention(ixu, selected, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_f}, {0, RU, params(base)},
+                             {part, kQsaDecodeSplits}, {});
     const Vec got_u = down(out_u, size_t(RU) * nh * hd), want_u = down(out_f, size_t(RU) * nh * hd);
     expect(std::string("qsa prefill BlockUnion FP8 MMA R=140 vs FP32 (") + (gated ? "gated" : "no gate") + ")",
            got_u, want_u, 1e-1);
@@ -864,9 +870,9 @@ void test_sparse_index_prefill_tc() {
       upload_index_prefix(ixu, c_form, raw_keys, base);
       float* out_x = dev<float>(size_t(RU) * nh * hd);
       float* dp_x = up(packed);
-      indexed_attention(ixu, dp_x, c_form, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out_x, RU,
-                        params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr, nullptr, -1, RU,
-                        &RL);
+      indexed_attention(ixu, dp_x, c_form, {scores, max_groups, selected, nullptr, kIndexTile},
+                        {dq, tkv.ref, nh, nkv, hd, dg, ld, out_x}, RU, params(base), nullptr,
+                        {part, kQsaDecodeSplits, true, -1}, RL, RU);
       const Vec got_x = down(out_x, size_t(RU) * nh * hd);
       if (form == kQsaUnionE4m3) expect("qsa union=e4m3 is the default pass (" + gtag + ")", got_x, got_u, 0);
       expect("qsa prefill union=" + ftag + " R=140 vs FP32 (" + gtag + ")", got_x, want_u,
@@ -881,9 +887,9 @@ void test_sparse_index_prefill_tc() {
       upload_index_prefix(ixu, c_q8, raw_keys, base);
       float* out_q = dev<float>(size_t(RU) * nh * hd);
       float* dp_q = up(packed);
-      indexed_attention(ixu, dp_q, c_q8, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out_q, RU,
-                        params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr, nullptr, -1, RU,
-                        &RL, true);
+      indexed_attention(ixu, dp_q, c_q8, {scores, max_groups, selected, nullptr, kIndexTile},
+                        {dq, tkv.ref, nh, nkv, hd, dg, ld, out_q}, RU, params(base), nullptr,
+                        {part, kQsaDecodeSplits, true, -1, true}, RL, RU);
       const bool same8 = q8_rows(RU, nh * hd) == staged;
       std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL",
                   ("qsa prefill union=" + ftag + " in 8 bits: blocks_stage's rows (" + gtag + ")").c_str());
@@ -932,9 +938,9 @@ void test_sparse_index_prefill_tc() {
         upload_index_prefix(ixu, c, raw_keys, base);
         float* out = dev<float>(size_t(RW) * nh * hd);
         float* dp = up(packed);
-        indexed_attention(ixu, dp, c, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out, RW, pb,
-                          nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr, nullptr, -1, launches[l],
-                          &RL);
+        indexed_attention(ixu, dp, c, {scores, max_groups, selected, nullptr, kIndexTile},
+                          {dq, tkv.ref, nh, nkv, hd, dg, ld, out}, RW, pb, nullptr, {part, kQsaDecodeSplits, true, -1},
+                          RL, launches[l]);
         got[l] = down(out, size_t(RW) * nh * hd);
         if (l == 0) sel = down_i(selected, size_t(RW) * keep_u);
         for (void* p : {(void*)out, (void*)dp}) cudaFree(p);
@@ -946,9 +952,9 @@ void test_sparse_index_prefill_tc() {
       int* dsel = up_plane(sel);
       float* out_h = dev<float>(size_t(RW) * nh * hd);
       for (int at = 0; at < RW; at += kQsaCacheTile)
-        qsa_selected_attention(ixu, dsel + size_t(at) * keep_u, dq, cells.kv, nh, nkv, hd, dg, ld, out_h, at,
-                               std::min(kQsaCacheTile, RW - at), pb, nullptr, 0, part, kQsaDecodeSplits, true,
-                               cells.map, cells.far, {}, 0, &RL, false, RW);
+        qsa_selected_attention(ixu, dsel + size_t(at) * keep_u, {dq, cells.kv, nh, nkv, hd, dg, ld, out_h},
+                               {at, std::min(kQsaCacheTile, RW - at), pb, nullptr, RW}, {part, kQsaDecodeSplits, true},
+                               RL, {cells.map, cells.far});
       expect(tag + ": one launch against hosted ones of " + std::to_string(kQsaCacheTile) + " rows (" +
                  std::to_string(cells.slotted) + " slots " + std::to_string(cells.spilled) + " spill " +
                  std::to_string(cells.ringed) + " ring)",
@@ -964,9 +970,10 @@ void test_sparse_index_prefill_tc() {
         const size_t whole_to = to == RW ? size_t(RW) : size_t(to) / 8 * 8;
         DevParams* pp = params(base + from);
         CK(cudaMemset(out_h, 0xff, size_t(RW) * row * sizeof(float)));
-        qsa_selected_attention(ixu, dsel + size_t(from) * keep_u, dq + size_t(from) * row, tkv.ref, nh, nkv, hd,
-                               dg + size_t(from) * ld, ld, out_h + size_t(from) * row, 0, to - from, pp, nullptr, 0,
-                               part, kQsaDecodeSplits, true, nullptr, {}, {}, 0, &RL);
+        qsa_selected_attention(ixu, dsel + size_t(from) * keep_u,
+                               {dq + size_t(from) * row, tkv.ref, nh, nkv, hd, dg + size_t(from) * ld, ld,
+                                out_h + size_t(from) * row},
+                               {0, to - from, pp}, {part, kQsaDecodeSplits, true}, RL);
         const Vec own = down(out_h, size_t(RW) * row);
         expect(tag + ": rows " + std::to_string(from) + ".." + std::to_string(to) + " as their own pass",
                Vec(own.begin() + ptrdiff_t(whole_from * row), own.begin() + ptrdiff_t(whole_to * row)),
@@ -1051,9 +1058,9 @@ void test_qsa_dynamic_tiling() {
       IndexCache c_ref = make_index_cache(max_groups, 512, D, kIndexFp8);
       upload_index_prefix(ix, c_ref, raw_keys, base);
       float* out_ref = dev<float>(size_t(R) * nh * hd);
-      indexed_attention(ix, up(packed), c_ref, scores, cap_stride, selected, up(q), tkv.ref, nh, nkv, hd, up(gate), ld,
-                        out_ref, R, params(base), nullptr, 0, static_tile, part, prefill_tc ? 1 : kQsaDecodeSplits,
-                        prefill_tc, nullptr, nullptr, 0, static_tile);
+      indexed_attention(ix, up(packed), c_ref, {scores, cap_stride, selected, nullptr, static_tile},
+                        {up(q), tkv.ref, nh, nkv, hd, up(gate), ld, out_ref}, R, params(base), nullptr,
+                        {part, prefill_tc ? 1 : kQsaDecodeSplits, prefill_tc}, {}, static_tile);
       const Vec got_ref = down(out_ref, size_t(R) * nh * hd);
 
       // Dynamic stride + wide score_tile == attend_tile == 512.
@@ -1064,9 +1071,9 @@ void test_qsa_dynamic_tiling() {
       IndexCache c_dyn = make_index_cache(max_groups, 512, D, kIndexFp8);
       upload_index_prefix(ix, c_dyn, raw_keys, base);
       float* out_dyn = dev<float>(size_t(R) * nh * hd);
-      indexed_attention(ix, up(packed), c_dyn, scores, dyn.stride, selected, up(q), tkv.ref, nh, nkv, hd, up(gate), ld,
-                        out_dyn, R, params(base), nullptr, 0, dyn.score_tile, part, prefill_tc ? 1 : kQsaDecodeSplits,
-                        prefill_tc, nullptr, nullptr, 0, dyn.attend_tile);
+      indexed_attention(ix, up(packed), c_dyn, {scores, dyn.stride, selected, nullptr, dyn.score_tile},
+                        {up(q), tkv.ref, nh, nkv, hd, up(gate), ld, out_dyn}, R, params(base), nullptr,
+                        {part, prefill_tc ? 1 : kQsaDecodeSplits, prefill_tc}, {}, dyn.attend_tile);
       const std::string tag = std::string(fp8 ? "FP8 " : "FP16 ") + (prefill_tc ? "prefill_tc" : "decode");
       expect("dynamic stride + wide tile (" + tag + ")", down(out_dyn, size_t(R) * nh * hd), got_ref, 0);
 
@@ -1074,9 +1081,9 @@ void test_qsa_dynamic_tiling() {
       IndexCache c_bat = make_index_cache(max_groups, 512, D, kIndexFp8);
       upload_index_prefix(ix, c_bat, raw_keys, base);
       float* out_bat = dev<float>(size_t(R) * nh * hd);
-      indexed_attention(ix, up(packed), c_bat, scores, dyn.stride, selected, up(q), tkv.ref, nh, nkv, hd, up(gate), ld,
-                        out_bat, R, params(base), nullptr, 0, 19, part, prefill_tc ? 1 : kQsaDecodeSplits, prefill_tc,
-                        nullptr, nullptr, 0, 64);
+      indexed_attention(ix, up(packed), c_bat, {scores, dyn.stride, selected, nullptr, 19},
+                        {up(q), tkv.ref, nh, nkv, hd, up(gate), ld, out_bat}, R, params(base), nullptr,
+                        {part, prefill_tc ? 1 : kQsaDecodeSplits, prefill_tc}, {}, 64);
       expect("odd score_tile=19 batched attend_tile=64 (" + tag + ")", down(out_bat, size_t(R) * nh * hd), got_ref, 0);
     }
   }
@@ -1164,11 +1171,10 @@ static void expect_bits(const std::string& what, const float* got, const float* 
   if (bad) ++g_fail;
 }
 
-// Focused seeded bitwise verification of k_qsa_attend_prefill_tc_cols (direct FP8 ldmatrix register unpack, 4-slot
-// cell/scale ring, and early probs.rescale/pack): bit-identical to the untouched 1-part single-split decode TC
-// reference (k_qsa_attend_decode_tc_cols<1>) across irregular key boundaries (1..67 and 2048..2051 keys), zero-scale
-// FP8 value tiles followed by partial tails, HD 128/256, G in {1, 3, 4, 6, 8}, gated/ungated and padded gate stride,
-// Contract K slices/splits, QSA cache cells (slots, spill, ring), and float64 reference (3e-3).
+// A prompt pass's column-split attention (k_qsa_attend_prefill_tc_cols) against a round's in one part and one split
+// (k_qsa_attend_decode_tc_cols<1>), bit for bit, and against float64 (3e-3), across irregular key boundaries (1..67 and
+// 2048..2051 keys), zero-scale FP8 value tiles followed by partial tails, HD 128/256, G in {1, 3, 4, 6, 8},
+// gated/ungated and padded gate stride, Contract K slices/splits and QSA cache cells (slots, spill, ring).
 static void test_qsa_prefill_tc_cols_bits() {
   std::printf("QSA prefill TC cols direct FP8 & scale-ring bitwise checks\n");
   const Launch per_row = per_row_launch();
@@ -1235,11 +1241,11 @@ static void test_qsa_prefill_tc_cols_bits() {
 
       CK(cudaMemset(out_tc, 0xff, n * sizeof(float)));
       CK(cudaMemset(out_ref, 0xff, n * sizeof(float)));
-      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_tc, 0, c.R, p, nullptr, 0, nullptr, 1,
-                             true, nullptr, {}, {}, 0, &per_row);
-      // Untouched 1-part single-split decode TC kernel shares the exact 16-key tile arithmetic.
-      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_ref, 0, c.R, p, nullptr, 0, nullptr, 1,
-                             false, nullptr, {}, {}, 1);
+      qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_tc}, {0, c.R, p}, {nullptr, 1, true},
+                             per_row);
+      // A round's rows in one part and one split: the same tiles, in the same order.
+      qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_ref}, {0, c.R, p}, {nullptr, 1, false, 1},
+                             {});
       const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + "x" + std::to_string(hd) + " " +
                               kv_fmt_tag(s.fmt) + (s.gated ? "" : " nogate") +
                               (s.ld_pad ? " pad" : "") + " base=" + std::to_string(c.base) +
@@ -1312,31 +1318,31 @@ static void test_qsa_prefill_tc_cols_bits() {
 
     CK(cudaMemset(out_full, 0xff, n * sizeof(float)));
     CK(cudaMemset(out_ref, 0xff, n * sizeof(float)));
-    qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_full, 0, R, p, nullptr, 0, nullptr, 1, true,
-                           nullptr, {}, {}, 0, &per_row);
-    qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_ref, 0, R, p, nullptr, 0, nullptr, 1, false,
-                           nullptr, {}, {}, 1);
+    qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_full}, {0, R, p}, {nullptr, 1, true},
+                           per_row);
+    qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_ref}, {0, R, p}, {nullptr, 1, false, 1},
+                           {});
     if (kEveryKernel) expect_bits("prefill TC cols keep=512 == 1-part ref (" + tag + ")", out_full, out_ref, n);
 
     size_t slice_bad = 0;
     for (int r : {0, 1, 2, 3, 15, 16, 33, R - 1}) {
       CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
-      qsa_selected_attention(ix, dsel + size_t(r) * keep, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, r, 1, p, nullptr,
-                             0, nullptr, 1, true, nullptr, {}, {}, 0, &per_row);
+      qsa_selected_attention(ix, dsel + size_t(r) * keep, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_other}, {r, 1, p},
+                             {nullptr, 1, true}, per_row);
       slice_bad += differing_bits(out_other + size_t(r) * row, out_full + size_t(r) * row, row);
     }
     const int slices[][2] = {{0, 17}, {3, 19}, {17, 29}, {46, 21}};
     for (const auto& sl : slices) {
       CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
-      qsa_selected_attention(ix, dsel + size_t(sl[0]) * keep, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, sl[0], sl[1],
-                             p, nullptr, 0, nullptr, 1, true, nullptr, {}, {}, 0, &per_row);
+      qsa_selected_attention(ix, dsel + size_t(sl[0]) * keep, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_other},
+                             {sl[0], sl[1], p}, {nullptr, 1, true}, per_row);
       slice_bad += differing_bits(out_other + size_t(sl[0]) * row, out_full + size_t(sl[0]) * row, size_t(sl[1]) * row);
     }
     CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
-    qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, 0, 32, p, nullptr, 0, nullptr, 1,
-                           true, nullptr, {}, {}, 0, &per_row);
-    qsa_selected_attention(ix, dsel + size_t(32) * keep, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, 32, R - 32, p,
-                           nullptr, 0, nullptr, 1, true, nullptr, {}, {}, 0, &per_row);
+    qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_other}, {0, 32, p}, {nullptr, 1, true},
+                           per_row);
+    qsa_selected_attention(ix, dsel + size_t(32) * keep, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_other}, {32, R - 32, p},
+                           {nullptr, 1, true}, per_row);
     slice_bad += differing_bits(out_other, out_full, n);
     std::printf("  %-4s %-64s %zu differ\n", slice_bad ? "FAIL" : "ok",
                 ("prefill TC cols slices/splits 1..67 (" + tag + ")").c_str(), slice_bad);
@@ -1344,8 +1350,8 @@ static void test_qsa_prefill_tc_cols_bits() {
 
     QsaCells cells = qsa_cells(tkv, nkv, hd, group, (keep + 1) * group, 2 * group, base, R, sel);
     CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
-    qsa_selected_attention(ix, dsel, dq, cells.kv, nh, nkv, hd, dg, ld, out_other, 0, R, p, nullptr, 0, nullptr, 1,
-                           true, cells.map, cells.far, {}, 0, &per_row);
+    qsa_selected_attention(ix, dsel, {dq, cells.kv, nh, nkv, hd, dg, ld, out_other}, {0, R, p}, {nullptr, 1, true},
+                           per_row, {cells.map, cells.far});
     expect_bits("prefill TC cols cache cells (" + tag + ": " + std::to_string(cells.slotted) + " slots " +
                     std::to_string(cells.spilled) + " spill " + std::to_string(cells.ringed) + " ring)",
                 out_other, out_full, n);
@@ -1422,8 +1428,8 @@ void test_qsa_decode_tc() {
             const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + " x " + std::to_string(hd) + " " +
                                     kv_fmt_tag(fmt) + ", " + std::to_string(keys[0].size()) + "+ keys";
             auto run = [&](const KvRef& kv, const int* map, const KvRef& far, bool split, bool gated, int np) {
-              qsa_selected_attention(ix, dsel, dq, kv, nh, nkv, hd, gated ? dg : nullptr, nh * hd, out, 0, R, p,
-                                     nullptr, 0, split ? part : nullptr, kQsaDecodeSplits, false, map, far, {}, np);
+              qsa_selected_attention(ix, dsel, {dq, kv, nh, nkv, hd, gated ? dg : nullptr, nh * hd, out}, {0, R, p},
+                                     {split ? part : nullptr, kQsaDecodeSplits, false, np}, {}, {map, far});
               return down(out, n);
             };
             for (int np : {1, 2, 3}) {
@@ -1497,14 +1503,14 @@ void test_qsa_decode_tc() {
         float *out16 = dev<float>(n), *out8 = dev<float>(n), *out1 = dev<float>(n);
         int* dsel = upload_values(sel.data(), sel.size());
         float* part = dev<float>(size_t(FLYX_MAX_ROWS) * nh * kQsaDecodeSplits * (hd + 2));
-        qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out16, 0, RR, params(base), nullptr, 0,
-                               part, kQsaDecodeSplits, false, nullptr, {}, {}, np);
-        qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out8, 0, 8, params(base), nullptr, 0,
-                               part, kQsaDecodeSplits, false, nullptr, {}, {}, np);
+        qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out16}, {0, RR, params(base)},
+                               {part, kQsaDecodeSplits, false, np}, {});
+        qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out8}, {0, 8, params(base)},
+                               {part, kQsaDecodeSplits, false, np}, {});
         for (int r = 0; r < RR; ++r)
-          qsa_selected_attention(ix, dsel + size_t(r) * keep, dq + r * row, tkv.ref, nh, nkv, hd, dg + r * row,
-                                 nh * hd, out1 + r * row, 0, 1, params(base + r), nullptr, 0, part, kQsaDecodeSplits,
-                                 false, nullptr, {}, {}, np);
+          qsa_selected_attention(ix, dsel + size_t(r) * keep,
+                                 {dq + r * row, tkv.ref, nh, nkv, hd, dg + r * row, nh * hd, out1 + r * row},
+                                 {0, 1, params(base + r)}, {part, kQsaDecodeSplits, false, np}, {});
         const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + " x " + std::to_string(hd) + " " +
                                 kv_fmt_tag(s.fmt) + ", " + std::to_string(np) + " part" + (np > 1 ? "s" : "");
         const Vec all = down(out16, n);
@@ -1572,8 +1578,8 @@ void test_qsa_decode_tc() {
           for (bool split : {false, true}) {
             if (np != 3 && !kEveryKernel) continue;
             float* pt = split ? part : nullptr;
-            qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_tree, 0, N, params(base),
-                                   dtree, 0, pt, kQsaDecodeSplits, false, nullptr, {}, {}, np);
+            qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_tree},
+                                   {0, N, params(base), dtree}, {pt, kQsaDecodeSplits, false, np}, {});
             for (int r = 0; r < N; ++r) {
               for (int d = 0; d <= tr.depth[r]; ++d) {
                 const size_t to = size_t(base + d), from = size_t(base + tr.path[r][d]);
@@ -1588,9 +1594,9 @@ void test_qsa_decode_tc() {
                   CK(cuda_copy(chain.vs + to * nkv, tkv.ref.vs + from * nkv, nkv * 4, cudaMemcpyDeviceToDevice));
                 }
               }
-              qsa_selected_attention(ix, dsel + size_t(r) * keep, dq + r * row, chain, nh, nkv, hd, dg + r * row,
-                                     nh * hd, out_chain + r * row, 0, 1, params(base + tr.depth[r]), nullptr, 0, pt,
-                                     kQsaDecodeSplits, false, nullptr, {}, {}, np);
+              qsa_selected_attention(ix, dsel + size_t(r) * keep,
+                                     {dq + r * row, chain, nh, nkv, hd, dg + r * row, nh * hd, out_chain + r * row},
+                                     {0, 1, params(base + tr.depth[r])}, {pt, kQsaDecodeSplits, false, np}, {});
             }
             const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + " x " + std::to_string(hd) + " " +
                                     kv_fmt_tag(fmt) + ", " + std::to_string(np) + " part" +
@@ -1644,11 +1650,11 @@ void test_qsa_decode_tc() {
       Launch L_ref{0, &sc_ref, &ko};
       L_ref.round_rows = true;
 
-      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, out_f32, 0, RR, params(base), nullptr, 0, part,
-                             kQsaDecodeSplits, false, nullptr, {}, {}, c.tc, &L_ref, false);
+      qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, K, out_f32}, {0, RR, params(base)},
+                             {part, kQsaDecodeSplits, false, c.tc}, L_ref);
       blocks_stage(out_f32, K, K, RR, L_ref, true);
-      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, nullptr, 0, RR, params(base), nullptr, 0, part,
-                             kQsaDecodeSplits, false, nullptr, {}, {}, c.tc, &L_fused, true);
+      qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, K, nullptr}, {0, RR, params(base)},
+                             {part, kQsaDecodeSplits, false, c.tc, true}, L_fused);
       CK(cudaDeviceSynchronize());
 
       std::vector<int8_t> q_f(n), q_r(n);
@@ -1666,8 +1672,8 @@ void test_qsa_decode_tc() {
       if (!ok) ++g_fail;
 
       // Gate 4: R=1 alone matches row 0 of R=16 bit-exact.
-      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, nullptr, 0, 1, params(base), nullptr, 0, part,
-                             kQsaDecodeSplits, false, nullptr, {}, {}, c.tc, &L_ref, true);
+      qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, K, nullptr}, {0, 1, params(base)},
+                             {part, kQsaDecodeSplits, false, c.tc, true}, L_ref);
       CK(cudaDeviceSynchronize());
       std::vector<int8_t> q1(K);
       std::vector<float> d1(K / 32), s1(K / 16);
@@ -1726,8 +1732,8 @@ void test_qsa_decode_tc() {
 
         bool threw_missing_total = false;
         try {
-          qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, out_scratch, 0, kQsaCacheTile, p, nullptr,
-                                 0, nullptr, 1, /*prefill_tc=*/true, nullptr, {}, {}, 0, &L_fused, /*stage_q8=*/true);
+          qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, K, out_scratch}, {0, kQsaCacheTile, p},
+                                 {nullptr, 1, /*prefill_tc=*/true, 0, /*stage_q8=*/true}, L_fused);
         } catch (const std::invalid_argument&) {
           threw_missing_total = true;
         }
@@ -1735,17 +1741,17 @@ void test_qsa_decode_tc() {
                     threw_missing_total ? "ok" : "FAIL", R, kv_fmt_tag(fmt));
         if (!threw_missing_total) ++g_fail;
 
-        qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, out_f32, 0, R, p, nullptr, 0, nullptr, 1,
-                               /*prefill_tc=*/true, nullptr, {}, {}, 0, &L_ref, /*stage_q8=*/false);
+        qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, K, out_f32}, {0, R, p},
+                               {nullptr, 1, /*prefill_tc=*/true, 0, /*stage_q8=*/false}, L_ref);
         blocks_stage(out_f32, K, K, R, L_ref, /*q8=*/true);
 
         CK(cudaMemset(sc_fused.q8, 0xa5, n));
         CK(cudaMemset(sc_fused.q8_scale, 0xa5, (n / 32) * sizeof(float)));
         for (int at = 0; at < R; at += kQsaCacheTile) {
           const int m = std::min(kQsaCacheTile, R - at);
-          qsa_selected_attention(ix, dsel + size_t(at) * keep, dq, tkv.ref, nh, nkv, hd, dg, K, out_scratch, at, m, p,
-                                 nullptr, 0, nullptr, 1, /*prefill_tc=*/true, nullptr, {}, {}, 0, &L_fused,
-                                 /*stage_q8=*/true, /*total_rows=*/R);
+          qsa_selected_attention(ix, dsel + size_t(at) * keep, {dq, tkv.ref, nh, nkv, hd, dg, K, out_scratch},
+                                 {at, m, p, nullptr, /*total_rows=*/R},
+                                 {nullptr, 1, /*prefill_tc=*/true, 0, /*stage_q8=*/true}, L_fused);
         }
         CK(cudaDeviceSynchronize());
 
@@ -1799,13 +1805,15 @@ void test_sparse_index_rollback_and_prec() {
     float *dq = up(q), *dg = up(gate);
 
     // Clean run: 0..total
-    indexed_attention(ix, up(packed), c_clean, scores, max_groups, sel_clean, dq, tkv.ref, nh, nkv, hd, dg, nh * hd,
-                      out_clean, total, params(0), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+    indexed_attention(ix, up(packed), c_clean, {scores, max_groups, sel_clean, nullptr, kIndexTile},
+                      {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_clean}, total, params(0), nullptr,
+                      {part, kQsaDecodeSplits}, {});
 
     // Rollback run: 0..ckp (34 = 8 full groups + 2 tail tokens), save tail raw rows [32, 33], overwrite 34..51 with
     // junk (corrupting materialized groups 8..12), restore tail raw rows [32, 33], replay 34..51.
-    indexed_attention(ix, up(packed), c_rb, scores, max_groups, sel_rb, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_rb,
-                      ckp, params(0), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+    indexed_attention(ix, up(packed), c_rb, {scores, max_groups, sel_rb, nullptr, kIndexTile},
+                      {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_rb}, ckp, params(0), nullptr,
+                      {part, kQsaDecodeSplits}, {});
     const int rem = ckp % G, gstart = ckp - rem;
     std::vector<float> saved_tail(size_t(rem) * (D + 3));
     CK(cudaDeviceSynchronize());
@@ -1814,7 +1822,7 @@ void test_sparse_index_rollback_and_prec() {
       CK(cuda_copy(&saved_tail[size_t(t) * (D + 3)], c_rb.raw + size_t(slot) * (D + 3), (D + 3) * sizeof(float),
                    cudaMemcpyDeviceToHost));
     }
-    index_keys(ix, up(junk), c_rb, total - ckp, params(ckp), 0);
+    qsa_write_index(ix, up(junk), c_rb, total - ckp, params(ckp), nullptr, {});
     CK(cudaDeviceSynchronize());
     for (int t = 0; t < rem; ++t) {
       const int slot = (gstart + t) % raw_ring;
@@ -1822,9 +1830,10 @@ void test_sparse_index_rollback_and_prec() {
                    cudaMemcpyHostToDevice));
     }
     float* d_replay = up(Vec(packed.begin() + size_t(ckp) * (Q + 1) * D, packed.end()));
-    indexed_attention(ix, d_replay, c_rb, scores, max_groups, sel_rb, dq + size_t(ckp) * nh * hd, tkv.ref, nh, nkv, hd,
-                      dg + size_t(ckp) * nh * hd, nh * hd, out_rb + size_t(ckp) * nh * hd, total - ckp, params(ckp),
-                      nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+    indexed_attention(ix, d_replay, c_rb, {scores, max_groups, sel_rb, nullptr, kIndexTile},
+                      {dq + size_t(ckp) * nh * hd, tkv.ref, nh, nkv, hd, dg + size_t(ckp) * nh * hd, nh * hd,
+                       out_rb + size_t(ckp) * nh * hd},
+                      total - ckp, params(ckp), nullptr, {part, kQsaDecodeSplits}, {});
     expect(std::string("rollback exact (") + pnames[prec] + ")", down(out_rb, size_t(total) * nh * hd),
            down(out_clean, size_t(total) * nh * hd), 0);
   }
@@ -1856,12 +1865,12 @@ void test_sparse_index_rollback_and_prec() {
     }
     Vec p2(size_t(R2) * (Q + 1) * D, 1.f);
     float* dp2 = up(p2);
-    qsa_write_index(ix2, dp2, c2, R2, params(ng * G), nullptr, 0);
+    qsa_write_index(ix2, dp2, c2, R2, params(ng * G), nullptr, {});
     float* scores = dev<float>(size_t(R2) * (ng + 1));
     int *sel1 = dev<int>(size_t(R2) * k2), *sel2 = dev<int>(size_t(R2) * k2);
     void* scratch = dev<uint8_t>(qsa_select_scratch_bytes(R2, k2));
-    qsa_score_and_select(ix2, dp2, c2, 0, R2, scores, ng + 1, sel1, params(ng * G), nullptr, 0, false, nullptr);
-    qsa_score_and_select(ix2, dp2, c2, 0, R2, scores, ng + 1, sel2, params(ng * G), nullptr, 0, false, scratch);
+    qsa_score_and_select(ix2, dp2, c2, {0, R2, params(ng * G)}, {scores, ng + 1, sel1}, {});
+    qsa_score_and_select(ix2, dp2, c2, {0, R2, params(ng * G)}, {scores, ng + 1, sel2, scratch}, {});
     const bool exact = down_i(sel1, size_t(R2) * k2) == down_i(sel2, size_t(R2) * k2);
     std::printf("  %-4s 2-stage chunked select == k_select_long (20000 groups, cutoff ties)\n", exact ? "ok" : "FAIL");
     if (!exact) ++g_fail;
@@ -1931,9 +1940,9 @@ void test_qsa_select() {
     ix.group = 1;
     ix.keep = c.keep;
     const DevParams* p = params(position);
-    auto run_select = [&](void* with_scratch, const Launch* L) {
+    auto run_select = [&](void* with_scratch, const Launch& L = {}) {
       CK(cudaMemset(d_selected, 0xff, size_t(c.rows) * c.keep * sizeof(int)));
-      qsa_select_groups(ix, d_scores, stride, d_selected, 0, c.rows, p, nullptr, 0, with_scratch, L);
+      qsa_select_groups(ix, d_scores, stride, d_selected, {0, c.rows, p}, L, with_scratch);
       return down_i(d_selected, size_t(c.rows) * c.keep);
     };
     for (int pattern = 0; pattern < kPatterns; ++pattern) {
@@ -2013,8 +2022,8 @@ void test_qsa_select() {
         }
         std::copy(order.begin(), order.end(), want.begin() + size_t(r) * c.keep);
       }
-      bool ok = run_select(scratch, nullptr) == want && run_select(scratch, &L_pdl) == want;
-      if (c.scratch) ok = ok && run_select(nullptr, nullptr) == want && run_select(nullptr, &L_pdl) == want;
+      bool ok = run_select(scratch) == want && run_select(scratch, L_pdl) == want;
+      if (c.scratch) ok = ok && run_select(nullptr) == want && run_select(nullptr, L_pdl) == want;
       const std::string how = (c.stride ? " at stride " + std::to_string(stride) : std::string()) +
                               (c.scratch ? " (2-stage, k_select_long)" : stride > 16385 ? " (k_select_long)" : "");
       std::printf("  %-4s select %6d groups keep %4d%s: %s\n", ok ? "ok" : "FAIL", c.n_max, c.keep, how.c_str(),
@@ -2066,7 +2075,7 @@ void test_qsa_score_tc_fp8() {
     ix.keep = keep;
     const int position = ng * G - R, stride = ng + 1;
     float* scores = dev<float>(size_t(R) * stride);
-    qsa_score_groups(ix, up(proj), cache, 0, R, scores, stride, params(position), nullptr, 0, true);
+    qsa_score_groups(ix, up(proj), cache, {0, R, params(position)}, scores, stride, {}, true);
     const Vec got = down(scores, size_t(R) * stride);
     Vec want(got.size(), 0.0), got_seen(got.size(), 0.0);
     bool periodic = true;
@@ -2289,7 +2298,7 @@ void test_qsa_score_vec() {
         fill_sentinel(got, cells);
         fill_sentinel(want, cells);
         DevParams* p = params(position);
-        qsa_score_groups(ix, proj, cache, 0, R, got, stride, p, nullptr, 0, false);
+        qsa_score_groups(ix, proj, cache, {0, R, p}, got, stride, {});
         if (D <= 32) ref_score_vec<1>(prec, ix, proj, cache, R, want, stride, position, ng);
         else if (D <= 64) ref_score_vec<2>(prec, ix, proj, cache, R, want, stride, position, ng);
         else if (D <= 128) ref_score_vec<4>(prec, ix, proj, cache, R, want, stride, position, ng);
@@ -2299,7 +2308,7 @@ void test_qsa_score_vec() {
         checked += cells;
         if (R > 1 && R <= 8) {
           fill_sentinel(got, cells);
-          qsa_score_groups(ix, proj, cache, 0, R, got, stride, p, d_chain, 0, false);
+          qsa_score_groups(ix, proj, cache, {0, R, p, d_chain}, got, stride, {});
           bad += count_bit_diffs(down_bits(got, cells), want_bits, &first_bad, std::to_string(R) + " rows, chain");
           checked += cells;
         }
@@ -2341,14 +2350,14 @@ void test_qsa_score_vec() {
         fill_sentinel(got, cells);
         fill_sentinel(want, cells);
         DevParams* p = params(position);
-        qsa_score_groups(ix, proj, cache, 0, R, got, stride, p, nullptr, 0, false);
+        qsa_score_groups(ix, proj, cache, {0, R, p}, got, stride, {});
         ref_score_vec<4>(prec, ix, proj, cache, R, want, stride, position, ng);
         const auto want_bits = down_bits(want, cells);
         bad += count_bit_diffs(down_bits(got, cells), want_bits, &first_bad, std::to_string(R) + " rows");
         checked += cells;
         if (R == 3 || R == 8) {
           fill_sentinel(got, cells);
-          qsa_score_groups(ix, proj, cache, 0, R, got, stride, p, d_chain, 0, false);
+          qsa_score_groups(ix, proj, cache, {0, R, p, d_chain}, got, stride, {});
           bad += count_bit_diffs(down_bits(got, cells), want_bits, &first_bad, std::to_string(R) + " rows, chain");
           checked += cells;
         }
@@ -2396,10 +2405,10 @@ void test_qsa_score_vec() {
       upload_index_prefix(ix, tcache, raw_keys, base);
       float* tproj = up(rows);
       DevParams* p = params(base);
-      qsa_write_index(ix, tproj, tcache, R, p, d_tree, 0);
+      qsa_write_index(ix, tproj, tcache, R, p, d_tree, {});
       float* tscores = dev<float>(size_t(R) * stride);
       fill_sentinel(tscores, size_t(R) * stride);
-      qsa_score_groups(ix, tproj, tcache, 0, R, tscores, stride, p, d_tree, 0, false);
+      qsa_score_groups(ix, tproj, tcache, {0, R, p, d_tree}, tscores, stride, {});
       const auto tree_bits = down_bits(tscores, size_t(R) * stride);
       size_t bad = 0, checked = 0;
       int deepest = 0;
@@ -2412,10 +2421,10 @@ void test_qsa_score_vec() {
         for (int d = 0; d <= depth; ++d)
           std::copy_n(&rows[size_t(tree.path[r][d]) * (Q + 1) * D], (Q + 1) * D, &path_rows[size_t(d) * (Q + 1) * D]);
         float* lproj = up(path_rows);
-        qsa_write_index(ix, lproj, lcache, depth + 1, p, nullptr, 0);
+        qsa_write_index(ix, lproj, lcache, depth + 1, p, nullptr, {});
         float* lscores = dev<float>(stride);
         fill_sentinel(lscores, stride);
-        qsa_score_groups(ix, lproj, lcache, depth, 1, lscores, stride, p, nullptr, 0, false);
+        qsa_score_groups(ix, lproj, lcache, {depth, 1, p}, lscores, stride, {});
         const auto chain_bits = down_bits(lscores, stride);
         for (int g = 0; g < stride; ++g, ++checked)
           if (tree_bits[size_t(r) * stride + g] != chain_bits[size_t(g)]) ++bad;
@@ -2496,7 +2505,7 @@ void test_qsa_rope_table() {
         upload_index_prefix(ix, c, raw_keys, base);
         float* proj = up(Vec(rows.begin(), rows.begin() + ptrdiff_t(R) * (Q + 1) * D));
         DevParams* p = params(base);
-        qsa_write_index(ix, proj, c, R, p, nullptr, 0);
+        qsa_write_index(ix, proj, c, R, p, nullptr, {});
         keep_bits(proj, size_t(R) * (Q + 1) * D);
         keep_bits(c.raw, size_t(ring) * (D + 3));
         keep_groups(c);
@@ -2513,8 +2522,8 @@ void test_qsa_rope_table() {
       DevParams* p = upload_values(&hp, 1);
       float* scores = dev<float>(size_t(wide) * stride);
       fill_sentinel(scores, size_t(wide) * stride);
-      qsa_write_index(ix, proj, c, wide, p, dtree, 0);
-      qsa_score_groups(ix, proj, c, 0, wide, scores, stride, p, dtree, 0, false);
+      qsa_write_index(ix, proj, c, wide, p, dtree, {});
+      qsa_score_groups(ix, proj, c, {0, wide, p, dtree}, scores, stride, {});
       compact_index(ix, c, p, dtree, 0);
       keep_bits(proj, size_t(wide) * (Q + 1) * D);
       keep_bits(scores, size_t(wide) * stride);
@@ -2723,15 +2732,15 @@ void test_qsa_score_tc_bits() {
           fill_sentinel(want, cells);
           DevParams* p = params(run.base);
           const float* proj = proj_mem + run.proj_offset;
-          qsa_score_groups(ix, proj, cache, 0, run.rows, got, run.stride, p, nullptr, 0, true);
+          qsa_score_groups(ix, proj, cache, {0, run.rows, p}, got, run.stride, {}, true);
           ref(proj, run.rows, want, run.stride, run.base);
           compare(got, want, cells, run.what);
           if (run.rows == R && run.proj_offset) {
             // The same rows as passes of `chunk` rows (each pass's scores from its first row's).
             fill_sentinel(got, cells);
             for (int f = 0; f < run.rows; f += chunk)
-              qsa_score_groups(ix, proj, cache, f, std::min(chunk, run.rows - f), got + size_t(f) * run.stride,
-                               run.stride, p, nullptr, 0, true);
+              qsa_score_groups(ix, proj, cache, {f, std::min(chunk, run.rows - f), p}, got + size_t(f) * run.stride,
+                               run.stride, {}, true);
             compare(got, want, cells, std::to_string(chunk) + "-row passes");
           }
           CK(cudaFree(got));
@@ -2883,9 +2892,9 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
     for (int k = 0; k < 2; ++k) {
       float* proj = dev<float>(packed.size());
       CK(cuda_copy(proj, packed_up, packed.size() * 4, cudaMemcpyDeviceToDevice));
-      indexed_attention(ix, proj, keys[k], scores, groups + 1, selected[k], q_up, k ? cached : full, nh, nkv, hd,
-                        gate_up, nh * hd, out[k], R, P, nullptr, 0, kIndexTile, part, tc ? 1 : kQsaDecodeSplits, tc,
-                        nullptr, k ? &c : nullptr, 0, 0, nullptr, false, base);
+      indexed_attention(ix, proj, keys[k], {scores, groups + 1, selected[k], nullptr, kIndexTile},
+                        {q_up, k ? cached : full, nh, nkv, hd, gate_up, nh * hd, out[k]}, R, P, nullptr,
+                        {part, tc ? 1 : kQsaDecodeSplits, tc}, {}, 0, k ? &c : nullptr, base);
     }
     const auto a = down(out[0], R * nh * hd), b = down(out[1], R * nh * hd);
     same = same && std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
@@ -2946,8 +2955,8 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
         must_throw([&] { qsa_encode(bad, cached, nullptr, nullptr, c.sink, c.sink + 4, 0); }) &&
         must_throw([&] { qsa_stage_decode(bad, cached, nullptr, nullptr, 0, 4, false, 0); }) &&
         must_throw([&] {
-          qsa_selected_attention(ix, selected[0], out[0], cached, nh, nkv, hd, nullptr, nh * hd, out[1], 0, 1,
-                                 params(at), nullptr, 0, part, kQsaDecodeSplits, false, c.map, c.spill, bad_ew);
+          qsa_selected_attention(ix, selected[0], {out[0], cached, nh, nkv, hd, nullptr, nh * hd, out[1]},
+                                 {0, 1, params(at)}, {part, kQsaDecodeSplits}, {}, {c.map, c.spill, bad_ew});
         });
     const std::string f = std::string(kv_fmt_tag(fmt)) + (overflow ? ", tiles past the slots" : "");
     std::printf("  %-4s qsa cache, %s: non-exact host_store refused explicitly\n", refused ? "ok" : "FAIL", f.c_str());
@@ -3274,24 +3283,24 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
       for (bool tc : {false, true}) {
         const int sp = tc ? 1 : kQsaDecodeSplits;
         // Oracle on hybrid linear KvRef (host_store=0), on the per-row kernel a rounded store's passes take
-        qsa_selected_attention(ix, d_sel_b, d_q1, hyb, nh, nkv, hd, d_g1, nh * hd, out_a, 0, 1, params(q_pos), nullptr,
-                               0, part, sp, tc, nullptr, {}, {}, 0, tc ? &per_row : nullptr);
+        qsa_selected_attention(ix, d_sel_b, {d_q1, hyb, nh, nkv, hd, d_g1, nh * hd, out_a}, {0, 1, params(q_pos)},
+                               {part, sp, tc}, tc ? per_row : Launch{});
         // Cached (slots or spill) with exact window
-        qsa_selected_attention(ix, d_sel_b, d_q1, cached, nh, nkv, hd, d_g1, nh * hd, out_b, 0, 1, params(q_pos),
-                               nullptr, 0, part, sp, tc, c.map, c.spill, ew_fast);
+        qsa_selected_attention(ix, d_sel_b, {d_q1, cached, nh, nkv, hd, d_g1, nh * hd, out_b}, {0, 1, params(q_pos)},
+                               {part, sp, tc}, {}, {c.map, c.spill, ew_fast});
         const auto va = down(out_a, nh * hd), vb = down(out_b, nh * hd);
         boundary_ok = boundary_ok && std::memcmp(va.data(), vb.data(), va.size() * sizeof(double)) == 0;
         if (!tc) {
           // Uncached on-the-fly fallback (group_to_slot == nullptr)
-          qsa_selected_attention(ix, d_sel_b, d_q1, full, nh, nkv, hd, d_g1, nh * hd, out_c, 0, 1, params(q_pos),
-                                 nullptr, 0, part, sp, false, nullptr, KvRef{}, ew_fb);
+          qsa_selected_attention(ix, d_sel_b, {d_q1, full, nh, nkv, hd, d_g1, nh * hd, out_c}, {0, 1, params(q_pos)},
+                                 {part, sp}, {}, {nullptr, KvRef{}, ew_fb});
           const auto vc = down(out_c, nh * hd);
           boundary_ok = boundary_ok && std::memcmp(va.data(), vc.data(), va.size() * sizeof(double)) == 0;
           // Distinct from all-exact (host_store=0) and all-rounded (W=0)
-          qsa_selected_attention(ix, d_sel_b, d_q1, full, nh, nkv, hd, d_g1, nh * hd, out_c, 0, 1, params(q_pos),
-                                 nullptr, 0, part, sp, false);
-          qsa_selected_attention(ix, d_sel_b, d_q1, full_rounded, nh, nkv, hd, d_g1, nh * hd, out_d, 0, 1,
-                                 params(q_pos), nullptr, 0, part, sp, false);
+          qsa_selected_attention(ix, d_sel_b, {d_q1, full, nh, nkv, hd, d_g1, nh * hd, out_c}, {0, 1, params(q_pos)},
+                                 {part, sp}, {});
+          qsa_selected_attention(ix, d_sel_b, {d_q1, full_rounded, nh, nkv, hd, d_g1, nh * hd, out_d},
+                                 {0, 1, params(q_pos)}, {part, sp}, {});
           const auto vex = down(out_c, nh * hd), vrnd = down(out_d, nh * hd);
           distinct_from_exact = distinct_from_exact && std::memcmp(va.data(), vex.data(), va.size() * sizeof(double)) != 0;
           distinct_from_all_round =
@@ -3329,8 +3338,8 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
       for (int at_t = 0; at_t < R_win; at_t += kQsaCacheTile) {
         const int m = std::min(kQsaCacheTile, R_win - at_t);
         qsa_prepare(c, d_sel_m + size_t(at_t) * keep, at_t, m, R_win, cached, params(base_w), nullptr, 0);
-        qsa_selected_attention(ix, d_sel_m + size_t(at_t) * keep, d_qm, cached, nh, nkv, hd, d_gm, nh * hd, out_a,
-                               at_t, m, params(base_w), nullptr, 0, part, sp, tc, c.map, c.spill, ew_pass);
+        qsa_selected_attention(ix, d_sel_m + size_t(at_t) * keep, {d_qm, cached, nh, nkv, hd, d_gm, nh * hd, out_a},
+                               {at_t, m, params(base_w)}, {part, sp, tc}, {}, {c.map, c.spill, ew_pass});
       }
       // 20 separate 1-row passes (round_fallback = false, fast GQA / TC)
       qsa_init(c, groups + 1, 0);
@@ -3339,9 +3348,10 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
         const int q_pos = base_w + r;
         CK(cuda_copy(&c.ctl->host_hi, &q_pos, sizeof q_pos, cudaMemcpyHostToDevice));
         qsa_prepare(c, d_sel_m + size_t(r) * keep, 0, 1, 1, cached, params(q_pos), nullptr, 0);
-        qsa_selected_attention(ix, d_sel_m + size_t(r) * keep, d_qm + size_t(r) * nh * hd, cached, nh, nkv, hd,
-                               d_gm + size_t(r) * nh * hd, nh * hd, out_b + size_t(r) * nh * hd, 0, 1, params(q_pos),
-                               nullptr, 0, part, sp, tc, c.map, c.spill, ew_one);
+        qsa_selected_attention(ix, d_sel_m + size_t(r) * keep,
+                               {d_qm + size_t(r) * nh * hd, cached, nh, nkv, hd, d_gm + size_t(r) * nh * hd, nh * hd,
+                                out_b + size_t(r) * nh * hd},
+                               {0, 1, params(q_pos)}, {part, sp, tc}, {}, {c.map, c.spill, ew_one});
       }
       const auto va = down(out_a, size_t(R_win) * nh * hd), vb = down(out_b, size_t(R_win) * nh * hd);
       r_gt_w_ok = r_gt_w_ok && std::memcmp(va.data(), vb.data(), va.size() * sizeof(double)) == 0;
@@ -3387,9 +3397,9 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
       for (int at_t = 0; at_t < N_t; at_t += kQsaCacheTile) {
         const int m = std::min(kQsaCacheTile, N_t - at_t);
         qsa_prepare(c, d_sel_t + size_t(at_t) * keep, at_t, m, N_t, cached, params(base_t), d_tr, 0);
-        qsa_selected_attention(ix, d_sel_t + size_t(at_t) * keep, d_qm, cached, nh, nkv, hd, d_gm, nh * hd, out_a,
-                               at_t, m, params(base_t), d_tr, 0, part, kQsaDecodeSplits, false, c.map, c.spill,
-                               ew_tree);
+        qsa_selected_attention(ix, d_sel_t + size_t(at_t) * keep, {d_qm, cached, nh, nkv, hd, d_gm, nh * hd, out_a},
+                               {at_t, m, params(base_t), d_tr}, {part, kQsaDecodeSplits}, {},
+                               {c.map, c.spill, ew_tree});
       }
       // Compare each tree node r against plain 1-row decode along its exact ancestor path!
       const QsaExactWindow ew_plain{c.sink, W_t, mode, false};
@@ -3421,9 +3431,10 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
         qsa_init(c, groups + 1, 0);
         CK(cuda_copy(&c.ctl->host_hi, &q_pos, sizeof q_pos, cudaMemcpyHostToDevice));
         qsa_prepare(c, d_sel_t + size_t(r) * keep, 0, 1, 1, cached, params(q_pos), nullptr, 0);
-        qsa_selected_attention(ix, d_sel_t + size_t(r) * keep, d_qm + size_t(r) * nh * hd, cached, nh, nkv, hd,
-                               d_gm + size_t(r) * nh * hd, nh * hd, out_b + size_t(r) * nh * hd, 0, 1, params(q_pos),
-                               nullptr, 0, part, kQsaDecodeSplits, false, c.map, c.spill, ew_plain);
+        qsa_selected_attention(ix, d_sel_t + size_t(r) * keep,
+                               {d_qm + size_t(r) * nh * hd, cached, nh, nkv, hd, d_gm + size_t(r) * nh * hd, nh * hd,
+                                out_b + size_t(r) * nh * hd},
+                               {0, 1, params(q_pos)}, {part, kQsaDecodeSplits}, {}, {c.map, c.spill, ew_plain});
       }
       // Restore host_k/v [base_t .. base_t + N_t) from packed originals for subsequent iterations.
       std::memcpy(static_cast<uint8_t*>(c.host_k) + size_t(base_t) * size_t(c.host_k_row),
@@ -3606,7 +3617,7 @@ void test_ple() {
   auto* tokens = upload_values(ids, R);
   auto* keys = dev<int>(R * 2);
   auto* p = params(0);
-  ple_hash(b, w, tokens, keys, R, p, nullptr, 0);
+  ple_hash(b, w, tokens, keys, R, p, nullptr, {});
   int hits[R * 2];
   CK(cuda_copy(hits, keys, sizeof hits, cudaMemcpyDeviceToHost));
   {  // The ids straight into page-locked memory, and the ring for them: the host finds every id once it sees the word.
@@ -3620,7 +3631,7 @@ void test_ple() {
       std::fill_n(host->ids, R * 2, -1);
       asked = 0;
       answered = 1;  // an earlier round's
-      ple_hash(b, w, tokens, host->ids, R, p, nullptr, 0, nullptr, {&host->words, last});
+      ple_hash(b, w, tokens, host->ids, R, p, nullptr, {}, {&host->words, last});
       (void)cudaStreamQuery(0);  // Windows keeps a launch back until something asks for it
       uint32_t word = 0;
       for (const auto since = std::chrono::steady_clock::now();
@@ -3691,8 +3702,8 @@ void test_ple() {
     CK(cuda_copy(w.win, win_h.data(), win_h.size() * sizeof(float), cudaMemcpyHostToDevice));
     auto* k_tok = dev<int>(2);
     auto* k_anc = dev<int>(2);
-    ple_hash(b, w, tokens, k_tok, 1, dp_dev, nullptr, 0);
-    ple_hash(b, w, nullptr, k_anc, 1, dp_dev, nullptr, 0);
+    ple_hash(b, w, tokens, k_tok, 1, dp_dev, nullptr, {});
+    ple_hash(b, w, nullptr, k_anc, 1, dp_dev, nullptr, {});
     int ht[2], ha[2];
     CK(cuda_copy(ht, k_tok, sizeof ht, cudaMemcpyDeviceToHost));
     CK(cuda_copy(ha, k_anc, sizeof ha, cudaMemcpyDeviceToHost));
@@ -3712,7 +3723,7 @@ void test_ple() {
     }
   }
   auto* emb = dev<float>(gather.size());
-  ple_decode(reinterpret_cast<uint8_t*>(up(embed)), H * sizeof(float), FLYX_DT_F32, H, keys, R * 2, emb, 0);
+  ple_decode(reinterpret_cast<uint8_t*>(up(embed)), H * sizeof(float), FLYX_DT_F32, H, keys, R * 2, emb, {});
   expect("packed PLE gather", down(emb, gather.size()), gather, 1e-7);
   constexpr int width = 160;
   Vec expected(R * 2 * width);
@@ -3750,11 +3761,9 @@ void test_ple() {
       for (int j = 0; j < width; ++j)
         expected[i * width + j] = float(ops::load(&source, hits[i] * width + j)) * scale;
     }
-    ple_decode(upload_values(payload.data(), payload.size()), stride, dtype, width,
-               keys, 2 * R, decoded, 0, scale);
+    ple_decode(upload_values(payload.data(), payload.size()), stride, dtype, width, keys, 2 * R, decoded, {}, scale);
     const auto resident = down(decoded, expected.size());
-    ple_decode(upload_values(staged.data(), staged.size()), stride, dtype, width,
-               nullptr, 2 * R, decoded, 0, scale);
+    ple_decode(upload_values(staged.data(), staged.size()), stride, dtype, width, nullptr, 2 * R, decoded, {}, scale);
     if (resident != down(decoded, expected.size()) || resident != expected) {
       std::printf("FAIL PLE row decode dtype %d, width %d\n", dtype, width);
       ++g_fail;
@@ -3763,7 +3772,7 @@ void test_ple() {
   Vec k = randv(R * W), q = randv(R * W), v = randv(R * H), branch(R * W), u = randv(R * S), cw = randv(W * 4),
       wide(R * W);
   auto* y = dev<float>(R * W);
-  ple_gates(up(k), up(q), up(v), H, C, R, y, 0);
+  ple_gates(up(k), up(q), up(v), H, C, R, y, {});
   for (int r = 0; r < R; ++r)
     for (int c = 0; c < C; ++c) {
       const int at = (r * C + c) * H;
@@ -3772,7 +3781,7 @@ void test_ple() {
     }
   expect("PLE gate", down(y, branch.size()), branch, 2e-6);
   auto* output = dev<float>(wide.size());
-  ple_convolve(b, w, up(cw), y, up(u), output, tokens, R, p, nullptr, true, -1, -1, -1, 0);
+  ple_convolve(b, w, up(cw), y, up(u), output, tokens, R, p, nullptr, true, -1, -1, -1, {});
   for (int r = 0; r < R; ++r)
     for (int d = 0; d < W; ++d) {
       double a = 0;
@@ -3786,7 +3795,7 @@ void test_ple() {
   tree.n_taken = 2;
   tree.taken[1] = 2;
   tree.taken[2] = 3;
-  ple_compact(w, S, p, upload_values(&tree, 1), 0);
+  ple_compact(w, S, p, upload_values(&tree, 1), {});
   const auto compacted = down(w.replay, 3 * S);
   for (int r = 0; r < 3; ++r)
     for (int d = 0; d < W; ++d)
@@ -3858,9 +3867,9 @@ void test_ple() {
       CK(cudaMemset(d_out_res, 0xff, ref.size() * sizeof(float)));
       CK(cudaMemset(d_out_stg, 0xff, ref.size() * sizeof(float)));
       CK(cudaMemset(d_out_pdl, 0xff, ref.size() * sizeof(float)));
-      ple_decode(d_pay_raw + byte_off, stride, dtype, w_cols, keys, 2 * R, d_out_res, 0, scale);
-      ple_decode(d_stg_raw + byte_off, stride, dtype, w_cols, nullptr, 2 * R, d_out_stg, 0, scale);
-      ple_decode(d_pay_raw + byte_off, stride, dtype, w_cols, keys, 2 * R, d_out_pdl, 0, scale, &L_pdl);
+      ple_decode(d_pay_raw + byte_off, stride, dtype, w_cols, keys, 2 * R, d_out_res, {}, scale);
+      ple_decode(d_stg_raw + byte_off, stride, dtype, w_cols, nullptr, 2 * R, d_out_stg, {}, scale);
+      ple_decode(d_pay_raw + byte_off, stride, dtype, w_cols, keys, 2 * R, d_out_pdl, L_pdl, scale);
       std::vector<float> got(ref.size());
       CK(cudaDeviceSynchronize());
       CK(cuda_copy(got.data(), d_out_res, ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -3925,17 +3934,16 @@ void test_ple() {
     auto* d_o0 = up(wide);
     auto* d_o1 = up(wide);
     auto* d_tr = upload_values(&tree, 1);
-    ple_hash(b_dev, w0, tokens, d_k0, R, p, nullptr, 0);
-    ple_decode(reinterpret_cast<const uint8_t*>(d_tbl), H * sizeof(float), FLYX_DT_F32, H, d_k0, 2 * R, d_e0, 0);
-    ple_gates(d_pk, d_pq, d_pv, H, C, R, d_y0, 0);
-    ple_convolve(b_dev, w0, d_cw, d_y0, d_u0, d_o0, tokens, R, p, nullptr, true, kSlotNext, -1, -1, 0);
-    ple_compact(w0, S, p, d_tr, 0);
-    ple_hash(b_dev, w1, tokens, d_k1, R, p, nullptr, 0, &L_pdl);
-    ple_decode(reinterpret_cast<const uint8_t*>(d_tbl), H * sizeof(float), FLYX_DT_F32, H, d_k1, 2 * R, d_e1, 0, 1.f,
-               &L_pdl);
-    ple_gates(d_pk, d_pq, d_pv, H, C, R, d_y1, 0, &L_pdl);
-    ple_convolve(b_dev, w1, d_cw, d_y1, d_u1, d_o1, tokens, R, p, nullptr, true, kSlotNext, -1, -1, 0, &L_pdl);
-    ple_compact(w1, S, p, d_tr, 0, &L_pdl);
+    ple_hash(b_dev, w0, tokens, d_k0, R, p, nullptr, {});
+    ple_decode(reinterpret_cast<const uint8_t*>(d_tbl), H * sizeof(float), FLYX_DT_F32, H, d_k0, 2 * R, d_e0, {});
+    ple_gates(d_pk, d_pq, d_pv, H, C, R, d_y0, {});
+    ple_convolve(b_dev, w0, d_cw, d_y0, d_u0, d_o0, tokens, R, p, nullptr, true, kSlotNext, -1, -1, {});
+    ple_compact(w0, S, p, d_tr, {});
+    ple_hash(b_dev, w1, tokens, d_k1, R, p, nullptr, L_pdl);
+    ple_decode(reinterpret_cast<const uint8_t*>(d_tbl), H * sizeof(float), FLYX_DT_F32, H, d_k1, 2 * R, d_e1, L_pdl);
+    ple_gates(d_pk, d_pq, d_pv, H, C, R, d_y1, L_pdl);
+    ple_convolve(b_dev, w1, d_cw, d_y1, d_u1, d_o1, tokens, R, p, nullptr, true, kSlotNext, -1, -1, L_pdl);
+    ple_compact(w1, S, p, d_tr, L_pdl);
     int k0_h[2 * R], k1_h[2 * R];
     CK(cudaDeviceSynchronize());
     CK(cuda_copy(k0_h, d_k0, sizeof k0_h, cudaMemcpyDeviceToHost));
@@ -3955,7 +3963,301 @@ void test_ple() {
   }
 }
 
+namespace {
+
+// The streams' norm with what runs in its launch (hc_scatter_rmsnorm: nothing, or the scatter of x; top_k > 0
+// hc_moe_scatter_rmsnorm: the experts' sum and its scatter) against the launches it stands for: moe_sum_slots_shared,
+// hc_rows, a stream's rmsnorm, and its rows staged from float32 ones.  The same bits, in each form a scratch stages
+// rows in; a row's bits whatever the rows; launched as a dependent or not.  The streams and the norm against float64.
+void hc_norm_case(int streams, int hidden, int top_k, bool zero_shared, const std::vector<int>& row_counts) {
+  seed("hc_norm_case", streams, hidden, top_k, int(zero_shared));
+  const int width = streams * hidden, most = row_counts.front();  // the first count the largest
+  const float offset = 1.f, eps = 1e-6f;
+  const Vec wide = randv(size_t(most) * width), x = randv(size_t(most) * hidden), w = randv(width, 0.5),
+            inject = randv(size_t(most) * streams, 0.5);
+  const Vec slots = randv(size_t(most) * top_k * hidden), ew = randv(size_t(most) * top_k, 0.25);
+  Vec router = randv(hidden, 0.25), shared = randv(size_t(most) * hidden);
+  if (zero_shared) std::fill(router.begin(), router.end(), 0.0), std::fill(shared.begin(), shared.end(), 0.0);
+  float *d_wide0 = up(wide), *d_x = up(x), *d_w = up(w), *d_inject = up(inject), *d_router = up(router),
+        *d_shared = up(shared), *d_slots = top_k ? up(slots) : nullptr, *d_ew = top_k ? up(ew) : nullptr;
+  const size_t n_wide = size_t(most) * width;
+  float *d_wide = dev<float>(n_wide), *d_copy = dev<float>(n_wide), *d_norm = dev<float>(n_wide),
+        *d_inv = dev<float>(size_t(most) * streams), *d_sum = dev<float>(size_t(most) * hidden);
+  KernelOptions pdl = opts(TL);
+  pdl.pdl = true;
+  const std::string tag = std::string(top_k ? "hc_moe_scatter_rmsnorm" : "hc_scatter_rmsnorm") + " (C " +
+                          std::to_string(streams) + ", H " + std::to_string(hidden) +
+                          (top_k ? ", top " + std::to_string(top_k) : "") + (zero_shared ? ", no shared expert)" : ")");
+  const auto host = [](const auto* p, size_t n) {
+    std::vector<std::remove_cv_t<std::remove_reference_t<decltype(*p)>>> h(n);
+    CK(cudaDeviceSynchronize());
+    CK(cuda_copy(h.data(), p, n * sizeof(h[0]), cudaMemcpyDeviceToHost));
+    return h;
+  };
+  const auto starts = [](const auto& all, const auto& part) {  // the bytes of part, whatever rows follow in all
+    return all.size() >= part.size() && std::memcmp(all.data(), part.data(), part.size() * sizeof(part[0])) == 0;
+  };
+
+  // Where the norm's rows go beside hc_norm: nowhere, or as the next GEMM's launch stages its float32 rows (the bf16
+  // parts of up to 16 rows, the high part or float32 of more; 8-bit rows of a round, of a wide round, of a pass).
+  enum class Form { None, Parts, High, F32, Q8, WideQ8 };
+  const auto forms = [&](int rows) {
+    std::vector<Form> f{Form::None};
+    if (rows <= 16) f.push_back(Form::Parts);
+    else f.push_back(Form::High), f.push_back(Form::F32);
+    if (hidden % 32 == 0) f.push_back(Form::Q8);
+    if (hidden % 32 == 0 && rows > 16) f.push_back(Form::WideQ8);
+    return f;
+  };
+  ScratchRoom room{};
+  room.round_q8 = n_wide;
+  const size_t room_bytes = scratch_bytes(most, width, true, false, true, true, kPlanesStaged, room),
+               f32_bytes = scratch_bytes(most, width, true, true);
+  auto *mem = dev<uint8_t>(room_bytes), *f32_mem = dev<uint8_t>(f32_bytes);
+
+  const bool scatters[] = {true, false};
+  bool same = true, staged_same = true, rows_same = true, inv_right = true;
+  struct Kept {
+    std::vector<float> wide, norm, inv;
+  } largest[2];
+  for (const int rows : row_counts)
+    for (const bool scatter : scatters) {
+      if (top_k && !scatter) continue;
+      const size_t n = size_t(rows) * width;
+      // one launch a step
+      CK(cuda_copy(d_wide, d_wide0, n * sizeof(float), cudaMemcpyDeviceToDevice));
+      CK(cudaMemset(d_copy, 0x5a, n * sizeof(float)));
+      const float* from = d_x;
+      if (top_k) {
+        moe_sum_slots_shared(d_slots, d_ew, rows, top_k, hidden, d_sum, d_x, d_router, d_shared, TL);
+        from = d_sum;
+      }
+      if (scatter)
+        hc_rows(FLYX_HC_SCATTER, const_cast<float*>(from), d_wide, nullptr, d_inject, nullptr, rows, streams, hidden, 0,
+                d_copy);
+      for (int c = 0; c < streams; ++c)
+        rmsnorm(d_wide + size_t(c) * hidden, width, d_w + size_t(c) * hidden, offset, eps, d_norm + size_t(c) * hidden,
+                width, rows, hidden, 0);
+      const auto want_wide = host(d_wide, n), want_copy = host(d_copy, n), want_norm = host(d_norm, n);
+      if (rows == most) {
+        Vec ref_wide(wide.begin(), wide.begin() + std::ptrdiff_t(n)), ref_norm(n);
+        for (int r = 0; r < rows; ++r) {
+          Vec add(&x[size_t(r) * hidden], &x[size_t(r) * hidden] + hidden);
+          if (top_k) {
+            double dot = 0.0;
+            for (int i = 0; i < hidden; ++i) dot += add[i] * router[i];
+            for (int i = 0; i < hidden; ++i) {
+              add[i] = ops::sigmoid(dot) * shared[size_t(r) * hidden + i];
+              for (int k = 0; k < top_k; ++k)
+                add[i] += ew[size_t(r) * top_k + k] * slots[(size_t(r) * top_k + k) * hidden + i];
+            }
+          }
+          for (int c = 0; c < streams; ++c) {
+            double* stream = &ref_wide[size_t(r) * width + size_t(c) * hidden];
+            const double g = scatter ? 2.0 * ops::sigmoid(inject[size_t(r) * streams + c] / streams) : 0.0;
+            for (int i = 0; i < hidden; ++i) stream[i] += g * add[i];
+            ops::rmsnorm(stream, &w[size_t(c) * hidden], hidden, double(eps), double(offset),
+                         &ref_norm[size_t(r) * width + size_t(c) * hidden]);
+          }
+        }
+        const char* what = scatter ? "" : ", no scatter";
+        expect(tag + what + ": the streams", Vec(want_wide.begin(), want_wide.end()), ref_wide, 1e-5);
+        expect(tag + what + ": the norm", Vec(want_norm.begin(), want_norm.end()), ref_norm, 1e-5);
+      }
+
+      for (const Form form : forms(rows)) {
+        const bool q8 = form == Form::Q8 || form == Form::WideQ8, stage = form != Form::None;
+        const Scratch sc = form == Form::F32
+                               ? scratch_in(f32_mem, f32_bytes, most, width, true, true)
+                               : scratch_in(mem, room_bytes, most, width, true, false, kPlanesStaged, room);
+        Launch L{0, &sc};
+        L.round_rows = form == Form::WideQ8;
+        Q8Rows want_q8;
+        if (q8) {
+          poison_q8(sc, n);
+          CK(cuda_copy(d_norm, want_norm.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+          blocks_stage(d_norm, width, width, rows, L, true);
+          want_q8 = q8_rows_of(sc, 0, rows, width, rows <= 16 || L.round_rows);
+        }
+        for (const bool dependent : {false, true})
+          for (const bool ahead : {false, true})
+            for (const bool with_norm : {true, false}) {
+              if ((ahead && !top_k) || (!with_norm && !stage)) continue;
+              L.opt = dependent ? &pdl : nullptr;
+              CK(cuda_copy(d_wide, d_wide0, n * sizeof(float), cudaMemcpyDeviceToDevice));
+              CK(cudaMemset(d_copy, 0x5a, n * sizeof(float)));
+              CK(cudaMemset(d_norm, 0xff, n * sizeof(float)));
+              CK(cudaMemset(d_inv, 0xff, size_t(rows) * streams * sizeof(float)));
+              if (q8) poison_q8(sc, n);
+              CK(cudaDeviceSynchronize());  // (ahead: the inputs whole before the launch)
+              float* const norm = with_norm ? d_norm : nullptr;
+              if (top_k)
+                hc_moe_scatter_rmsnorm(d_slots, d_ew, top_k, d_x, d_router, d_shared, d_inject, d_wide, d_copy, d_w,
+                                       offset, eps, norm, rows, streams, hidden, L, stage, q8, d_inv, ahead);
+              else
+                hc_scatter_rmsnorm(scatter ? d_x : nullptr, scatter ? d_inject : nullptr, d_wide, d_copy, d_w, offset,
+                                   eps, norm, rows, streams, hidden, L, stage, q8, d_inv);
+              const auto got_wide = host(d_wide, n), inv = host(d_inv, size_t(rows) * streams);
+              same = same && starts(got_wide, want_wide) && starts(host(d_copy, n), want_copy) &&
+                     (!with_norm || starts(host(d_norm, n), want_norm));
+              bool right = true;
+              for (size_t i = 0; i < n; ++i) {
+                const float unit = got_wide[i] * inv[i / size_t(hidden)], gain = offset + float(w[i % size_t(width)]);
+                right = right && unit * gain == want_norm[i];
+              }
+              inv_right = inv_right && right;
+              if (q8) {
+                staged_same = staged_same && q8_rows_of(sc, 0, rows, width, rows <= 16 || L.round_rows) == want_q8;
+              } else if (form == Form::F32) {
+                staged_same = staged_same && starts(host(sc.af32, n), want_norm);
+              } else if (stage) {
+                const int parts = form == Form::Parts ? 3 : 1;
+                std::vector<float> rest = want_norm;  // what the parts before left
+                for (int p = 0; p < parts; ++p) {
+                  const bf16* at = form == Form::Parts ? sc.plane(p, rows, width, "test") : sc.abuf;
+                  const auto part = host(reinterpret_cast<const uint16_t*>(at), n);
+                  for (size_t i = 0; i < n; ++i) {
+                    staged_same = staged_same && part[i] == to_bf16(rest[i]);
+                    rest[i] -= float(from_bf16(part[i]));
+                  }
+                }
+              }
+              Kept& all = largest[scatter];
+              if (all.wide.empty()) all = {got_wide, want_norm, inv};
+              rows_same =
+                  rows_same && starts(all.wide, got_wide) && starts(all.norm, want_norm) && starts(all.inv, inv);
+            }
+      }
+    }
+  const auto flag = [&](bool ok, const char* what) {
+    std::printf("  %-78s %s\n", (tag + what).c_str(), ok ? "ok" : "FAILED");
+    g_fail += !ok;
+  };
+  flag(same, ": the bits of a launch a step");
+  flag(inv_right, ": 1 / rms gives the norm's bits");
+  flag(staged_same, ": its staged rows those of its float32 ones");
+  flag(rows_same, ": a row's bits whatever the rows");
+  for (void* p : std::initializer_list<void*>{d_wide0, d_x, d_w, d_inject, d_router, d_shared, d_slots, d_ew, d_wide,
+                                              d_copy, d_norm, d_inv, d_sum, mem, f32_mem})
+    CK(cudaFree(p));
+}
+
+// hc_norm_case's launches as dependents of a kernel that writes their inputs late: the values it writes.  ahead: all
+// but the experts' rows are there before.
+void hc_norm_late() {
+  const int rows = 4, streams = 4, hidden = 2048, top_k = 8, width = streams * hidden;
+  seed("hc_norm_late", rows, hidden);
+  struct Input {
+    float *now, *late;
+    size_t bytes;
+    bool experts;  // what the routed and the shared experts write
+  };
+  const auto input = [](size_t n, double scale, bool experts) {
+    return Input{up(randv(n, scale)), dev<float>(n), n * sizeof(float), experts};
+  };
+  const size_t n = size_t(rows) * width, n_x = size_t(rows) * hidden;
+  const Input wide = input(n, 1.0, false), x = input(n_x, 1.0, false),
+              inject = input(size_t(rows) * streams, 0.5, false), ew = input(size_t(rows) * top_k, 0.25, false),
+              slots = input(n_x * top_k, 1.0, true), shared = input(n_x, 1.0, true);
+  float *d_w = up(randv(width, 0.5)), *d_router = up(randv(hidden, 0.25)), *d_copy = dev<float>(n),
+        *d_norm = dev<float>(n), *d_inv = dev<float>(size_t(rows) * streams), *d_wide = dev<float>(n);
+  const size_t bytes = scratch_bytes(rows, width, true);
+  auto* mem = dev<uint8_t>(bytes);
+  const Scratch sc = scratch_in(mem, bytes, rows, width, true);
+  KernelOptions pdl = opts(TL);
+  pdl.pdl = true;
+  const cudaStream_t late = late_stream();
+  // way 0: the norm alone, 1: with the scatter, 2: with the experts' sum, 3: that with its inputs ahead
+  const auto run = [&](int way, bool is_late) {
+    Launch L{is_late ? late : nullptr, &sc};
+    if (is_late) L.opt = &pdl;
+    poison_q8(sc, n);
+    CK(cudaMemset(d_copy, 0x5a, n * sizeof(float)));
+    CK(cudaMemset(d_norm, 0xff, n * sizeof(float)));
+    std::vector<LateSpan> spans;
+    const auto take = [&](const Input& i) {
+      if (!is_late) return i.now;
+      if (way == 3 && !i.experts) CK(cuda_copy(i.late, i.now, i.bytes, cudaMemcpyDeviceToDevice));
+      else spans.push_back({i.late, i.now, i.bytes});
+      return i.late;
+    };
+    float* in = take(wide);
+    if (!is_late) {
+      CK(cuda_copy(d_wide, wide.now, wide.bytes, cudaMemcpyDeviceToDevice));
+      in = d_wide;
+    }
+    const float *ix = way ? take(x) : nullptr, *ij = way ? take(inject) : nullptr;
+    const float *ie = way > 1 ? take(ew) : nullptr, *is = way > 1 ? take(slots) : nullptr,
+                *ih = way > 1 ? take(shared) : nullptr;
+    CK(cudaDeviceSynchronize());
+    if (is_late) write_late(spans.data(), int(spans.size()), late);
+    if (way > 1)
+      hc_moe_scatter_rmsnorm(is, ie, top_k, ix, d_router, ih, ij, in, d_copy, d_w, 1.f, 1e-6f, d_norm, rows, streams,
+                             hidden, L, true, true, d_inv, way == 3);
+    else
+      hc_scatter_rmsnorm(ix, ij, in, d_copy, d_w, 1.f, 1e-6f, d_norm, rows, streams, hidden, L, true, true, d_inv);
+    const Q8Rows q8 = q8_rows_of(sc, 0, rows, width, true);  // (synchronizes)
+    return std::tuple{down(in, n), down(d_copy, n), down(d_norm, n), down(d_inv, size_t(rows) * streams), q8.q, q8.d,
+                      q8.sums};
+  };
+  for (int way = 0; way < 4; ++way) {
+    const bool ok = run(way, true) == run(way, false);
+    static const char* const kWays[] = {"the norm alone", "with the scatter", "with the experts' sum",
+                                        "with the experts' sum, its inputs ahead"};
+    std::printf("  hc norm after a late writer, %-48s %s\n", kWays[way], ok ? "ok" : "FAILED");
+    g_fail += !ok;
+  }
+  for (const Input& i : {wide, x, inject, ew, slots, shared})
+    for (float* p : {i.now, i.late}) CK(cudaFree(p));
+  for (void* p : std::initializer_list<void*>{d_w, d_router, d_copy, d_norm, d_inv, d_wide, mem}) CK(cudaFree(p));
+}
+
+// The launchers of fours refuse a width or a row they do not take.
+void hc_refusals() {
+  float* rows = dev<float>(4096);
+  CK(cudaMemset(rows, 0, 4096 * sizeof(float)));
+  const auto refused = [](const char* what, auto launch) {
+    bool threw = false;
+    try {
+      launch();
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    std::printf("  %-78s %s\n", what, threw ? "ok" : "FAILED");
+    g_fail += !threw;
+  };
+  const auto norm = [&](const float* x, float* wide, const float* w, float* out, int hidden) {
+    hc_scatter_rmsnorm(x, rows, wide, nullptr, w, 1.f, 1e-6f, out, 1, 2, hidden, TL);
+  };
+  refused("hc_scatter_rmsnorm refuses hidden % 4", [&] { norm(rows, rows, rows, rows, 50); });
+  refused("hc_scatter_rmsnorm refuses x off 16 bytes", [&] { norm(rows + 1, rows, rows, rows, 64); });
+  refused("hc_scatter_rmsnorm refuses streams off 16 bytes", [&] { norm(rows, rows + 1, rows, rows, 64); });
+  refused("hc_scatter_rmsnorm refuses norm weights off 16 bytes", [&] { norm(rows, rows, rows + 1, rows, 64); });
+  refused("hc_scatter_rmsnorm refuses hc_norm off 16 bytes", [&] { norm(rows, rows, rows, rows + 1, 64); });
+  refused("shared_expert_add refuses hidden % 4", [&] { shared_expert_add(rows, rows, rows, rows, 1, 139, {}); });
+  refused("shared_expert_add refuses rows off 16 bytes",
+          [&] { shared_expert_add(rows + 1, rows, rows, rows, 1, 64, {}); });
+  const auto half = [&](int at) { return reinterpret_cast<bf16*>(rows) + at; };
+  refused("hc_rows_bf16 refuses hidden % 4",
+          [&] { hc_rows_bf16(FLYX_HC_EXPAND, rows, half(0), nullptr, 1, 2, 50, 0); });
+  refused("hc_rows_bf16 refuses streams off 8 bytes",
+          [&] { hc_rows_bf16(FLYX_HC_EXPAND, rows, half(2), nullptr, 1, 2, 64, 0); });
+  CK(cudaFree(rows));
+}
+
+}  // namespace
+
 void test_hc() {
+  // values past 4096 (a thread reads them twice), blocks not full, hidden off 32 (no 8-bit rows), one stream
+  for (const auto& [streams, hidden] :
+       {std::pair{4, 512}, {4, 2048}, {4, 2560}, {2, 4096}, {2, 4128}, {2, 5632}, {4, 48}, {1, 100}})
+    hc_norm_case(streams, hidden, 0, false, {17, 16, 1, 5});
+  for (const auto& [H, top_k] : {std::pair{32, 3}, {48, 7}, {512, 1}, {2048, 8}, {2048, 5}})
+    hc_norm_case(4, H, top_k, false, {16, 1, 4, 8});
+  hc_norm_case(4, 2048, 8, true, {4, 1});
+  hc_norm_late();
+  hc_refusals();
+
   constexpr int R = 3, C = 4, H = 32;
   seed("hyper connection", R, C, H);
   Vec x = randv(R * H), u = randv(R * C * H), a = randv(R * C * H), j = randv(R * C), router = randv(H);
@@ -3984,7 +4286,7 @@ void test_hc() {
   hc_down_silu(du, u.size(), C, 0);
   for (auto& v : u) v = ops::silu(v / C);
   expect("scaled SiLU", down(du, u.size()), u, 1e-6);
-  shared_expert_add(dx, up(x), up(router), da, R, H, 0);
+  shared_expert_add(dx, up(x), up(router), da, R, H, {});
   for (int r = 0; r < R; ++r) {
     double v = 0;
     for (int i = 0; i < H; ++i) v += x[r * H + i] * router[i];
@@ -4135,7 +4437,7 @@ void test_hc() {
       auto* d_inj_in = up(inj);
       auto* d_rms = dev<float>(size_t(r_rows) * wide);
       auto* d_rms_u = dev<float>(size_t(r_rows) * wide);
-      hc_rmsnorm(d_win, wide, d_rmsw, float(offset), float(eps), d_rms, wide, r_rows, streams, hidden, 0);
+      hc_rmsnorm(d_win, wide, d_rmsw, float(offset), float(eps), d_rms, wide, r_rows, streams, hidden, {});
       for (int c = 0; c < streams; ++c)
         rmsnorm(d_win + size_t(c) * hidden, wide, d_rmsw + size_t(c) * hidden, float(offset), float(eps),
                 d_rms_u + size_t(c) * hidden, wide, r_rows, hidden, 0);
@@ -4688,7 +4990,7 @@ void test_hc() {
     // Decode skip_norm in hc_up_mix_q8 (0-ULP bit-identical to writing/reading float32 hc_norm) and hc_rmsnorm PDL:
     // covers SINGLE_C (C=4) and multi-stream (C=8), R=1..16 (including multi-CTA-Y and ko_tables hc_up_rows4),
     // scattered (k_hc_scatter_rmsnorm) and no-scatter spread (k_hc_rmsnorm_spread), offset=0 and offset=1, linear Q8
-    // + MoE Q8 (mins=0/1), non-staged, non-multiple-of-32 tails (H=48, 50), Gate 4 (R=1 == R), and back-to-back PDL.
+    // + MoE Q8 (mins=0/1), non-staged, non-multiple-of-32 tails (H=48, 52), Gate 4 (R=1 == R), and back-to-back PDL.
     {
       KernelOptions ko_pdl{};
       ko_pdl.pdl = true;
@@ -4703,8 +5005,8 @@ void test_hc() {
         auto* d_y1 = dev<float>(size_t(rr) * rw);
         Launch Lp{0, nullptr};
         Lp.opt = &ko_pdl;
-        hc_rmsnorm(d_w, rw, d_rw, 1.f, 1e-6f, d_y0, rw, rr, rc, rh, 0);
-        hc_rmsnorm(d_w, rw, d_rw, 1.f, 1e-6f, d_y1, rw, rr, rc, rh, 0, &Lp);
+        hc_rmsnorm(d_w, rw, d_rw, 1.f, 1e-6f, d_y0, rw, rr, rc, rh, {});
+        hc_rmsnorm(d_w, rw, d_rw, 1.f, 1e-6f, d_y1, rw, rr, rc, rh, Lp);
         check_flag(same_f32_bits(d_y0, d_y1, size_t(rr) * rw),
                    "hc_rmsnorm(H=" + std::to_string(rh) + ") PDL == non-PDL bit-exact");
         CK(cudaFree(d_w));
@@ -4725,7 +5027,7 @@ void test_hc() {
           {4, 2560, 320, 1.f, {1, 4}, false},
           {8, 64, 96, 1.f, {2, 11}, true},
           {4, 48, 64, 0.f, {1, 4, 12}, false},
-          {4, 50, 64, 1.f, {1, 4, 12}, false},
+          {4, 52, 64, 1.f, {1, 4, 12}, false},
       };
       for (const SkipCase& scase : cases) {
         const int cs = scase.streams, ch = scase.hidden, crk = scase.rank, cw = cs * ch;
@@ -4912,7 +5214,7 @@ void test_hc() {
         hc_scatter_rmsnorm(d_pbody, d_pinj, d_pw_f, nullptr, d_prmsw, 1.f, 1e-6f, d_pn_f, pr, pc, ph, TL, false, false,
                            nullptr);
         hc_rows(FLYX_HC_SCATTER, d_pbody, d_pw_u, nullptr, d_pinj, nullptr, pr, pc, ph, 0);
-        hc_rmsnorm(d_pw_u, pw, d_prmsw, 1.f, 1e-6f, d_pn_u, pw, pr, pc, ph, 0);
+        hc_rmsnorm(d_pw_u, pw, d_prmsw, 1.f, 1e-6f, d_pn_u, pw, pr, pc, ph, {});
         check_flag(same_f32_bits(d_pw_f, d_pw_u, size_t(pr) * pw) && same_f32_bits(d_pn_f, d_pn_u, size_t(pr) * pw),
                    "hc_scatter_rmsnorm(stage=false, H=" + std::to_string(ph) + ", R=" + std::to_string(pr) +
                        ") == hc_rows(SCATTER) + hc_rmsnorm, bit for bit");
@@ -4926,9 +5228,9 @@ void test_hc() {
       }
     }
 
-    // Non-multiple-of-32 and non-multiple-of-16 hidden (H=48, H=50) without Q8 staging: ensures both COLS=16/NW=16
+    // Non-multiple-of-32 and non-multiple-of-16 hidden (H=48, H=52) without Q8 staging: ensures both COLS=16/NW=16
     // (R<=4) and COLS=32/NW=32 (R>=5) handle partial tails cleanly with Gate 4 bit-identity across R=1, R=4, R=12.
-    for (const int th : {48, 50}) {
+    for (const int th : {48, 52}) {
       const int tc = 4, trk = 64, tr = 12, tw = tc * th;
       Vec t_act = randv(size_t(tr) * trk), t_norm = randv(size_t(tr) * tw), t_upw = randv(size_t(tw) * trk, 0.25);
       round_bf16(t_upw);
@@ -5030,7 +5332,7 @@ void test_hc() {
     // shared_expert_add with separate base and dst == input (MoE body_only zero-copy path).
     Vec base_v = randv(size_t(R) * H), se_v = randv(size_t(R) * H);
     auto* d_inout = up(x);
-    shared_expert_add(d_inout, d_inout, up(router), up(se_v), R, H, 0, up(base_v));
+    shared_expert_add(d_inout, d_inout, up(router), up(se_v), R, H, {}, up(base_v));
     Vec base_ref(size_t(R) * H);
     for (int r = 0; r < R; ++r) {
       double g = 0.0;
@@ -5040,9 +5342,9 @@ void test_hc() {
     }
     expect("shared_expert_add in-place with base", down(d_inout, base_ref.size()), base_ref, 1e-6);
 
-    // shared_expert_add: real Flash-Next (H=2560), multi-CTA disjoint spread (H=5632), odd scalar fallback (H=139),
-    // base == nullptr spread path, unaligned-pointer fallback with hidden % 4 == 0, and Gate 4 R=1 == R=8 bit-exact.
-    for (const int sh_h : {2560, 5632, 139}) {
+    // shared_expert_add: real Flash-Next (H=2560), multi-CTA disjoint spread (H=5632), a block not full (H=140),
+    // base == nullptr spread path, and Gate 4 R=1 == R=8 bit-exact.
+    for (const int sh_h : {2560, 5632, 140}) {
       const int sh_r = 8;
       seed("shared_expert_add_shapes", sh_r, sh_h);
       Vec sx = randv(size_t(sh_r) * sh_h), srot = randv(sh_h, 0.25), sexp = randv(size_t(sh_r) * sh_h),
@@ -5064,9 +5366,9 @@ void test_hc() {
       auto* d_disj = dev<float>(size_t(sh_r) * sh_h);
       auto* d_inpl = up(sx);
       auto* d_r1 = dev<float>(size_t(sh_h));
-      shared_expert_add(d_disj, d_sx, d_srot, d_sexp, sh_r, sh_h, 0, d_sbase, &TL);
-      shared_expert_add(d_inpl, d_inpl, d_srot, d_sexp, sh_r, sh_h, 0, d_sbase, &TL);
-      shared_expert_add(d_r1, d_sx, d_srot, d_sexp, 1, sh_h, 0, d_sbase, &TL);
+      shared_expert_add(d_disj, d_sx, d_srot, d_sexp, sh_r, sh_h, TL, d_sbase);
+      shared_expert_add(d_inpl, d_inpl, d_srot, d_sexp, sh_r, sh_h, TL, d_sbase);
+      shared_expert_add(d_r1, d_sx, d_srot, d_sexp, 1, sh_h, TL, d_sbase);
       const std::string tag = "shared_expert_add(H=" + std::to_string(sh_h) + ")";
       expect(tag + " disjoint vs float64", down(d_disj, sref.size()), sref, 1e-5);
       check_flag(same_f32_bits(d_disj, d_inpl, size_t(sh_r) * sh_h), tag + " disjoint == in-place bit-exact");
@@ -5075,9 +5377,9 @@ void test_hc() {
         auto* d_nb_disj = up(sx);
         auto* d_nb_inpl = up(sx);
         auto* d_nb_r1 = up(Vec(sx.begin(), sx.begin() + sh_h));
-        shared_expert_add(d_nb_disj, d_sx, d_srot, d_sexp, sh_r, sh_h, 0, nullptr, &TL);
-        shared_expert_add(d_nb_inpl, d_nb_inpl, d_srot, d_sexp, sh_r, sh_h, 0, nullptr, &TL);
-        shared_expert_add(d_nb_r1, d_sx, d_srot, d_sexp, 1, sh_h, 0, nullptr, &TL);
+        shared_expert_add(d_nb_disj, d_sx, d_srot, d_sexp, sh_r, sh_h, TL);
+        shared_expert_add(d_nb_inpl, d_nb_inpl, d_srot, d_sexp, sh_r, sh_h, TL);
+        shared_expert_add(d_nb_r1, d_sx, d_srot, d_sexp, 1, sh_h, TL);
         expect(tag + " base==null spread vs float64", down(d_nb_disj, sref_nb.size()), sref_nb, 1e-5);
         check_flag(same_f32_bits(d_nb_disj, d_nb_inpl, size_t(sh_r) * sh_h),
                    tag + " base==null disjoint == in-place bit-exact");
@@ -5094,45 +5396,6 @@ void test_hc() {
       CK(cudaFree(d_disj));
       CK(cudaFree(d_inpl));
       CK(cudaFree(d_r1));
-    }
-
-    // Unaligned-pointer fallback when hidden % 4 == 0: offset pointers by +1 float (4 bytes) so vec4 alignment fails
-    // and k_shared_add_scalar runs cleanly.
-    for (const int uh : {64, 2560}) {
-      const int ur = 4;
-      seed("shared_expert_add_unaligned", ur, uh);
-      Vec ux = randv(size_t(ur) * uh), urot = randv(uh, 0.25), uexp = randv(size_t(ur) * uh),
-          ubase = randv(size_t(ur) * uh);
-      Vec uref(size_t(ur) * uh);
-      for (int r = 0; r < ur; ++r) {
-        double g = 0.0;
-        for (int i = 0; i < uh; ++i) g += ux[size_t(r) * uh + i] * urot[i];
-        const double sg = ops::sigmoid(g);
-        for (int i = 0; i < uh; ++i)
-          uref[size_t(r) * uh + i] = ubase[size_t(r) * uh + i] + sg * uexp[size_t(r) * uh + i];
-      }
-      auto up_off1 = [](const Vec& v) {
-        Vec pad(v.size() + 1, 0.0);
-        std::copy(v.begin(), v.end(), pad.begin() + 1);
-        return up(pad);
-      };
-      auto* d_ux_raw = up_off1(ux);
-      auto* d_urot_raw = up_off1(urot);
-      auto* d_uexp_raw = up_off1(uexp);
-      auto* d_ubase_raw = up_off1(ubase);
-      auto* d_uout_raw = dev<float>(size_t(ur) * uh + 1);
-      auto* d_ur1_raw = dev<float>(size_t(uh) + 1);
-      shared_expert_add(d_uout_raw + 1, d_ux_raw + 1, d_urot_raw + 1, d_uexp_raw + 1, ur, uh, 0, d_ubase_raw + 1, &TL);
-      shared_expert_add(d_ur1_raw + 1, d_ux_raw + 1, d_urot_raw + 1, d_uexp_raw + 1, 1, uh, 0, d_ubase_raw + 1, &TL);
-      const std::string utag = "shared_expert_add unaligned(H=" + std::to_string(uh) + ")";
-      expect(utag + " vs float64", down(d_uout_raw + 1, uref.size()), uref, 1e-5);
-      check_flag(same_f32_bits(d_ur1_raw + 1, d_uout_raw + 1, size_t(uh)), utag + " Gate 4 R=1 == R=4 bit-exact");
-      CK(cudaFree(d_ux_raw));
-      CK(cudaFree(d_urot_raw));
-      CK(cudaFree(d_uexp_raw));
-      CK(cudaFree(d_ubase_raw));
-      CK(cudaFree(d_uout_raw));
-      CK(cudaFree(d_ur1_raw));
     }
 
     // moe_sum_slots_shared: Gate 1 float64, Gate 2 bit-exact vs moe_sum_slots + shared_expert_add, Gate 4 R=1 == R=8,
@@ -5163,7 +5426,7 @@ void test_hc() {
       auto* d_fused = up(sx);
       auto* d_r1 = up(Vec(sx.begin(), sx.begin() + ms_h));
       moe_sum_slots(d_sl, d_ew, ms_r, ms_k, ms_h, d_base, false, 0, true);
-      shared_expert_add(d_unfused, d_unfused, d_srot, d_sexp, ms_r, ms_h, 0, d_base, &TL);
+      shared_expert_add(d_unfused, d_unfused, d_srot, d_sexp, ms_r, ms_h, TL, d_base);
       moe_sum_slots_shared(d_sl, d_ew, ms_r, ms_k, ms_h, d_fused, d_fused, d_srot, d_sexp, TL);
       moe_sum_slots_shared(d_sl, d_ew, 1, ms_k, ms_h, d_r1, d_r1, d_srot, d_sexp, TL);
       const std::string mtag = "moe_sum_slots_shared(H=" + std::to_string(ms_h) + ")";
@@ -5440,645 +5703,6 @@ void test_hc() {
       CK(cudaFree(sc_mem));
     }
 
-    // 128-thread float4 vec4 kernels (k_hc_scatter_rmsnorm_vec4, k_hc_rmsnorm_spread_vec4,
-    // k_hc_moe_scatter_rmsnorm_vec4) vs 512-thread scalar fallback (+1-float misaligned pointers) + Gate 1 float64
-    // + Gate 4 R=1/4/8/16 row invariance + PDL Rule 5 write_late verification across all NormStage outputs.
-    {
-      auto copy_bytes = [](const void* p, size_t bytes) {
-        CK(cudaDeviceSynchronize());
-        std::vector<uint8_t> h(bytes);
-        if (bytes) CK(cuda_copy(h.data(), p, bytes, cudaMemcpyDeviceToHost));
-        return h;
-      };
-      auto up_pad1 = [](const Vec& v) {
-        std::vector<float> f(v.size() + 1, 0.f);
-        for (size_t i = 0; i < v.size(); ++i) f[i + 1] = float(v[i]);
-        float* d = dev<float>(f.size());
-        CK(cuda_copy(d, f.data(), f.size() * sizeof(float), cudaMemcpyHostToDevice));
-        return d;
-      };
-      KernelOptions ko_pdl = opts(TL);
-      ko_pdl.pdl = true;
-
-      // 1) hc_scatter_rmsnorm: H = 512, 2048 (Qwen4, Cache=4), 2560 (Flash-Next, Cache=5), 4096 (Cache=8 boundary),
-      //    4128 (Cache=8 + partial Q8 tail), 5632 (Cache=8 + full tail), 48 (H%4==0, !Q8), 50 (H%4!=0 fallback).
-      struct ScatVec4Case {
-        int streams, hidden;
-      };
-      const ScatVec4Case sc_cases[] = {
-          {4, 512},  {4, 2048}, {4, 2560}, {2, 4096},
-          {2, 4128}, {2, 5632}, {4, 48},   {4, 50},
-      };
-      for (const ScatVec4Case& scase : sc_cases) {
-        const int sc_c = scase.streams, sc_h = scase.hidden, sc_w = sc_c * sc_h, sc_rmax = 16;
-        const bool can_q8 = (sc_h % 32 == 0);
-        seed("hc_scatter_rmsnorm_vec4", sc_c, sc_h);
-        const Vec v_wide = randv(size_t(sc_rmax) * sc_w);
-        const Vec v_x = randv(size_t(sc_rmax) * sc_h);
-        const Vec v_inj = randv(size_t(sc_rmax) * sc_c, 0.5);
-        const Vec v_w = randv(sc_w, 0.5);
-        const std::vector<float> f_wide = as_f32(v_wide);
-
-        auto* d_w = up(v_w);
-        auto* d_x = up(v_x);
-        auto* d_inj = up(v_inj);
-        auto* d_wide_a = dev<float>(size_t(sc_rmax) * sc_w);
-        auto* d_copy_a = dev<float>(size_t(sc_rmax) * sc_w);
-        auto* d_norm_a = dev<float>(size_t(sc_rmax) * sc_w);
-        auto* d_inv_a = dev<float>(size_t(sc_rmax) * sc_c);
-
-        // +1-float misaligned buffers force the 512-thread scalar fallback kernels.
-        auto* d_w_p1 = up_pad1(v_w);
-        auto* d_x_p1 = up_pad1(v_x);
-        auto* d_wide_p1 = dev<float>(size_t(sc_rmax) * sc_w + 1);
-        auto* d_copy_p1 = dev<float>(size_t(sc_rmax) * sc_w + 1);
-        auto* d_norm_p1 = dev<float>(size_t(sc_rmax) * sc_w + 1);
-        auto* d_inv_b = dev<float>(size_t(sc_rmax) * sc_c);
-
-        const size_t sc_b = scratch_bytes(sc_rmax, sc_w, true);
-        auto* sc_mem_a = dev<uint8_t>(sc_b);
-        auto* sc_mem_b = dev<uint8_t>(sc_b);
-        const Scratch sc_a = scratch_in(sc_mem_a, sc_b, sc_rmax, sc_w, true);
-        const Scratch sc_b_buf = scratch_in(sc_mem_b, sc_b, sc_rmax, sc_w, true);
-
-        bool vec4_vs_scalar = true, gate4_ok = true;
-        std::vector<uint8_t> r16_wide[2], r16_norm[2], r16_inv[2];
-        Q8Rows r16_q8[2];
-
-        for (const int rr : {16, 1, 4, 8}) {
-          const size_t nw = size_t(rr) * sc_w;
-          const size_t nw_b = nw * sizeof(float);
-          const size_t inv_b = size_t(rr) * sc_c * sizeof(float);
-          Launch La{0, &sc_a};
-          Launch Lb{0, &sc_b_buf};
-          if (rr == 4 || rr == 16) {
-            La.opt = &ko_pdl;
-            Lb.opt = &ko_pdl;
-          }
-          for (const int ds : {1, 0}) {
-            const bool do_scat = (ds != 0);
-            // (a) Plain (stage=false, q8=false) + wide_copy + inv_rms_out
-            CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-            CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-            CK(cudaMemset(d_copy_a, 0x5a, nw_b));
-            CK(cudaMemset(d_copy_p1 + 1, 0x5a, nw_b));
-            CK(cudaMemset(d_norm_a, 0xff, nw_b));
-            CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
-            CK(cudaMemset(d_inv_a, 0xff, inv_b));
-            CK(cudaMemset(d_inv_b, 0xff, inv_b));
-            hc_scatter_rmsnorm(do_scat ? d_x : nullptr, do_scat ? d_inj : nullptr, d_wide_a, d_copy_a, d_w, 1.f, 1e-6f,
-                               d_norm_a, rr, sc_c, sc_h, La, false, false, d_inv_a);
-            hc_scatter_rmsnorm(do_scat ? (d_x_p1 + 1) : nullptr, do_scat ? d_inj : nullptr, d_wide_p1 + 1,
-                               d_copy_p1 + 1, d_w_p1 + 1, 1.f, 1e-6f, d_norm_p1 + 1, rr, sc_c, sc_h, Lb, false, false,
-                               d_inv_b);
-            const auto wb_a = copy_bytes(d_wide_a, nw_b), wb_b = copy_bytes(d_wide_p1 + 1, nw_b);
-            const auto cb_a = copy_bytes(d_copy_a, nw_b), cb_b = copy_bytes(d_copy_p1 + 1, nw_b);
-            const auto nb_a = copy_bytes(d_norm_a, nw_b), nb_b = copy_bytes(d_norm_p1 + 1, nw_b);
-            const auto ib_a = copy_bytes(d_inv_a, inv_b), ib_b = copy_bytes(d_inv_b, inv_b);
-            vec4_vs_scalar = vec4_vs_scalar && (wb_a == wb_b) && (cb_a == cb_b) && (nb_a == nb_b) && (ib_a == ib_b);
-            if (rr == 16) {
-              r16_wide[ds] = wb_a;
-              r16_norm[ds] = nb_a;
-              r16_inv[ds] = ib_a;
-            } else {
-              gate4_ok = gate4_ok && std::equal(wb_a.begin(), wb_a.end(), r16_wide[ds].begin()) &&
-                         std::equal(nb_a.begin(), nb_a.end(), r16_norm[ds].begin()) &&
-                         std::equal(ib_a.begin(), ib_a.end(), r16_inv[ds].begin());
-            }
-
-            // (b) Split3 (stage=true, q8=false, R <= 16) + o.also (hc_norm)
-            CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-            CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-            CK(cudaMemset(d_norm_a, 0xff, nw_b));
-            CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
-            for (int pl = 0; pl < 3; ++pl) {
-              CK(cudaMemset(sc_a.plane(pl, rr, sc_w, "test"), 0x5a, nw * sizeof(bf16)));
-              CK(cudaMemset(sc_b_buf.plane(pl, rr, sc_w, "test"), 0x5a, nw * sizeof(bf16)));
-            }
-            hc_scatter_rmsnorm(do_scat ? d_x : nullptr, do_scat ? d_inj : nullptr, d_wide_a, nullptr, d_w, 0.f, 1e-6f,
-                               d_norm_a, rr, sc_c, sc_h, La, true, false, nullptr);
-            hc_scatter_rmsnorm(do_scat ? (d_x_p1 + 1) : nullptr, do_scat ? d_inj : nullptr, d_wide_p1 + 1, nullptr,
-                               d_w_p1 + 1, 0.f, 1e-6f, d_norm_p1 + 1, rr, sc_c, sc_h, Lb, true, false, nullptr);
-            vec4_vs_scalar = vec4_vs_scalar && (copy_bytes(d_norm_a, nw_b) == copy_bytes(d_norm_p1 + 1, nw_b));
-            for (int pl = 0; pl < 3; ++pl) {
-              vec4_vs_scalar =
-                  vec4_vs_scalar &&
-                  (copy_bytes(sc_a.plane(pl, rr, sc_w, "test"), nw * sizeof(bf16)) ==
-                   copy_bytes(sc_b_buf.plane(pl, rr, sc_w, "test"), nw * sizeof(bf16)));
-            }
-
-            // (c) Q8 (stage=true, q8=true): both hc_norm != nullptr (o.also) and hc_norm == nullptr (skip_norm)
-            if (can_q8) {
-              for (const bool with_norm : {true, false}) {
-                CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-                CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-                CK(cudaMemset(d_norm_a, 0xff, nw_b));
-                CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
-                CK(cudaMemset(d_inv_a, 0xff, inv_b));
-                CK(cudaMemset(d_inv_b, 0xff, inv_b));
-                poison_q8(sc_a, nw);
-                poison_q8(sc_b_buf, nw);
-                hc_scatter_rmsnorm(do_scat ? d_x : nullptr, do_scat ? d_inj : nullptr, d_wide_a, nullptr, d_w, 1.f,
-                                   1e-6f, with_norm ? d_norm_a : nullptr, rr, sc_c, sc_h, La, true, true, d_inv_a);
-                hc_scatter_rmsnorm(do_scat ? (d_x_p1 + 1) : nullptr, do_scat ? d_inj : nullptr, d_wide_p1 + 1, nullptr,
-                                   d_w_p1 + 1, 1.f, 1e-6f, with_norm ? (d_norm_p1 + 1) : nullptr, rr, sc_c, sc_h, Lb,
-                                   true, true, d_inv_b);
-                const Q8Rows qa = q8_rows_of(sc_a, 0, rr, sc_w, true);
-                const Q8Rows qb = q8_rows_of(sc_b_buf, 0, rr, sc_w, true);
-                vec4_vs_scalar = vec4_vs_scalar && (qa == qb) &&
-                                 (copy_bytes(d_wide_a, nw_b) == copy_bytes(d_wide_p1 + 1, nw_b)) &&
-                                 (copy_bytes(d_inv_a, inv_b) == copy_bytes(d_inv_b, inv_b));
-                if (with_norm) {
-                  vec4_vs_scalar =
-                      vec4_vs_scalar && (copy_bytes(d_norm_a, nw_b) == copy_bytes(d_norm_p1 + 1, nw_b));
-                } else if (rr == 16) {
-                  r16_q8[ds] = qa;
-                } else {
-                  gate4_ok = gate4_ok && std::equal(qa.q.begin(), qa.q.end(), r16_q8[ds].q.begin()) &&
-                             std::memcmp(qa.d.data(), r16_q8[ds].d.data(), qa.d.size() * sizeof(float)) == 0 &&
-                             std::memcmp(qa.sums.data(), r16_q8[ds].sums.data(), qa.sums.size() * sizeof(float)) == 0;
-                }
-              }
-            }
-          }
-        }
-
-        // Gate 1 float64 reference on R = 4, do_scat = true (verifies vec4 / scalar against float64).
-        {
-          const int rr = 4;
-          const size_t nw = size_t(rr) * sc_w;
-          CK(cuda_copy(d_wide_a, f_wide.data(), nw * sizeof(float), cudaMemcpyHostToDevice));
-          hc_scatter_rmsnorm(d_x, d_inj, d_wide_a, nullptr, d_w, 1.f, 1e-6f, d_norm_a, rr, sc_c, sc_h, TL, false,
-                             false, nullptr);
-          Vec ref_wide(v_wide.begin(), v_wide.begin() + std::ptrdiff_t(nw)), ref_norm(nw, 0.0);
-          for (int r = 0; r < rr; ++r)
-            for (int c = 0; c < sc_c; ++c) {
-              const double g = 2.0 * ops::sigmoid(v_inj[size_t(r) * sc_c + c] / sc_c);
-              for (int i = 0; i < sc_h; ++i)
-                ref_wide[(size_t(r) * sc_c + c) * sc_h + i] += g * v_x[size_t(r) * sc_h + i];
-              ops::rmsnorm(&ref_wide[(size_t(r) * sc_c + c) * sc_h], &v_w[size_t(c) * sc_h], sc_h, 1e-6, 1.0,
-                           &ref_norm[(size_t(r) * sc_c + c) * sc_h]);
-            }
-          const std::string stag =
-              "hc_scatter_rmsnorm vec4(C=" + std::to_string(sc_c) + ",H=" + std::to_string(sc_h) + ")";
-          expect(stag + " wide vs float64", down(d_wide_a, nw), ref_wide, 1e-6);
-          expect(stag + " norm vs float64", down(d_norm_a, nw), ref_norm, 1e-5);
-          check_flag(vec4_vs_scalar, stag + " == 512-thread scalar (0-ULP)");
-          check_flag(gate4_ok, stag + " Gate 4 R=1,4,8 == R=16 (0-ULP)");
-        }
-
-        for (void* p : std::initializer_list<void*>{d_w, d_x, d_inj, d_wide_a, d_copy_a, d_norm_a, d_inv_a, d_w_p1,
-                                                    d_x_p1, d_wide_p1, d_copy_p1, d_norm_p1, d_inv_b, sc_mem_a,
-                                                    sc_mem_b})
-          CK(cudaFree(p));
-      }
-
-      // 2) hc_scatter_rmsnorm wide/prefill stages (R = 17, H = 4128 > kHcRowMaxHidden so k_hc_scatter_rmsnorm_vec4<S, 8>
-      //    runs directly for HiOnly, F32, and wide-round Q8, with do_scat in {false, true}) vs 512-thread scalar.
-      {
-        const int sc_r = 17, sc_c = 2, sc_h = 4128, sc_w = sc_c * sc_h;
-        seed("hc_scatter_rmsnorm_vec4_wide", sc_r, sc_h);
-        const Vec v_wide = randv(size_t(sc_r) * sc_w), v_x = randv(size_t(sc_r) * sc_h);
-        const Vec v_inj = randv(size_t(sc_r) * sc_c, 0.5), v_w = randv(sc_w, 0.5);
-        const std::vector<float> f_wide = as_f32(v_wide);
-        const size_t nw = size_t(sc_r) * sc_w, nw_b = nw * sizeof(float);
-
-        auto* d_w = up(v_w);
-        auto* d_x = up(v_x);
-        auto* d_inj = up(v_inj);
-        auto* d_wide_a = dev<float>(nw);
-        auto* d_norm_a = dev<float>(nw);
-        auto* d_w_p1 = up_pad1(v_w);
-        auto* d_x_p1 = up_pad1(v_x);
-        auto* d_wide_p1 = dev<float>(nw + 1);
-        auto* d_norm_p1 = dev<float>(nw + 1);
-
-        ScratchRoom room{};
-        room.round_q8 = nw;
-        const size_t sb_hi = scratch_bytes(sc_r, sc_w, true, false, true, true, kPlanesStaged, room);
-        const size_t sb_f32 = scratch_bytes(sc_r, sc_w, true, true);
-        auto* m_hi_a = dev<uint8_t>(sb_hi);
-        auto* m_hi_b = dev<uint8_t>(sb_hi);
-        auto* m_f32_a = dev<uint8_t>(sb_f32);
-        auto* m_f32_b = dev<uint8_t>(sb_f32);
-        const Scratch s_hi_a = scratch_in(m_hi_a, sb_hi, sc_r, sc_w, true, false, kPlanesStaged, room);
-        const Scratch s_hi_b = scratch_in(m_hi_b, sb_hi, sc_r, sc_w, true, false, kPlanesStaged, room);
-        const Scratch s_f32_a = scratch_in(m_f32_a, sb_f32, sc_r, sc_w, true, true);
-        const Scratch s_f32_b = scratch_in(m_f32_b, sb_f32, sc_r, sc_w, true, true);
-
-        bool wide_ok = true;
-        for (const bool do_scat : {true, false}) {
-          // HiOnly (abuf)
-          Launch La{0, &s_hi_a}, Lb{0, &s_hi_b};
-          CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-          CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-          CK(cudaMemset(s_hi_a.abuf, 0x5a, nw * sizeof(bf16)));
-          CK(cudaMemset(s_hi_b.abuf, 0x5a, nw * sizeof(bf16)));
-          CK(cudaMemset(d_norm_a, 0xff, nw_b));
-          CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
-          hc_scatter_rmsnorm(do_scat ? d_x : nullptr, do_scat ? d_inj : nullptr, d_wide_a, nullptr, d_w, 1.f, 1e-6f,
-                             d_norm_a, sc_r, sc_c, sc_h, La, true, false, nullptr);
-          hc_scatter_rmsnorm(do_scat ? (d_x_p1 + 1) : nullptr, do_scat ? d_inj : nullptr, d_wide_p1 + 1, nullptr,
-                             d_w_p1 + 1, 1.f, 1e-6f, d_norm_p1 + 1, sc_r, sc_c, sc_h, Lb, true, false, nullptr);
-          wide_ok = wide_ok && (copy_bytes(s_hi_a.abuf, nw * sizeof(bf16)) ==
-                                copy_bytes(s_hi_b.abuf, nw * sizeof(bf16))) &&
-                    (copy_bytes(d_norm_a, nw_b) == copy_bytes(d_norm_p1 + 1, nw_b));
-
-          // F32 (af32)
-          Launch Lfa{0, &s_f32_a}, Lfb{0, &s_f32_b};
-          CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-          CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-          CK(cudaMemset(s_f32_a.af32, 0x5a, nw_b));
-          CK(cudaMemset(s_f32_b.af32, 0x5a, nw_b));
-          hc_scatter_rmsnorm(do_scat ? d_x : nullptr, do_scat ? d_inj : nullptr, d_wide_a, nullptr, d_w, 1.f, 1e-6f,
-                             nullptr, sc_r, sc_c, sc_h, Lfa, true, false, nullptr);
-          hc_scatter_rmsnorm(do_scat ? (d_x_p1 + 1) : nullptr, do_scat ? d_inj : nullptr, d_wide_p1 + 1, nullptr,
-                             d_w_p1 + 1, 1.f, 1e-6f, nullptr, sc_r, sc_c, sc_h, Lfb, true, false, nullptr);
-          wide_ok = wide_ok && (copy_bytes(s_f32_a.af32, nw_b) == copy_bytes(s_f32_b.af32, nw_b));
-
-          // Wide-round Q8 (L.round_rows = true -> round_q8_at + q8_sums on R = 17)
-          La.round_rows = true;
-          Lb.round_rows = true;
-          CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-          CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-          poison_q8(s_hi_a, nw);
-          poison_q8(s_hi_b, nw);
-          hc_scatter_rmsnorm(do_scat ? d_x : nullptr, do_scat ? d_inj : nullptr, d_wide_a, nullptr, d_w, 1.f, 1e-6f,
-                             nullptr, sc_r, sc_c, sc_h, La, true, true, nullptr);
-          hc_scatter_rmsnorm(do_scat ? (d_x_p1 + 1) : nullptr, do_scat ? d_inj : nullptr, d_wide_p1 + 1, nullptr,
-                             d_w_p1 + 1, 1.f, 1e-6f, nullptr, sc_r, sc_c, sc_h, Lb, true, true, nullptr);
-          wide_ok = wide_ok && (q8_rows_of(s_hi_a, 0, sc_r, sc_w, true) == q8_rows_of(s_hi_b, 0, sc_r, sc_w, true));
-        }
-        check_flag(wide_ok, "hc_scatter_rmsnorm vec4(R=17,H=4128) HiOnly/F32/wideQ8 == scalar (0-ULP)");
-        for (void* p : std::initializer_list<void*>{d_w, d_x, d_inj, d_wide_a, d_norm_a, d_w_p1, d_x_p1, d_wide_p1,
-                                                    d_norm_p1, m_hi_a, m_hi_b, m_f32_a, m_f32_b})
-          CK(cudaFree(p));
-      }
-
-      // 3) Individual pointer misalignment fallbacks + PDL Rule 5 write_late test for hc_scatter_rmsnorm (H=2048).
-      {
-        const int pr = 4, pc = 4, ph = 2048, pw = pc * ph;
-        seed("hc_scatter_rmsnorm_vec4_pdl", pr, ph);
-        const Vec v_wide = randv(size_t(pr) * pw), v_x = randv(size_t(pr) * ph);
-        const Vec v_inj = randv(size_t(pr) * pc, 0.5), v_w = randv(pw, 0.5);
-        const std::vector<float> f_wide = as_f32(v_wide);
-        const size_t nw = size_t(pr) * pw, nw_b = nw * sizeof(float), nx_b = size_t(pr) * ph * sizeof(float),
-                     ni_b = size_t(pr) * pc * sizeof(float);
-        auto* d_w = up(v_w);
-        auto* d_x = up(v_x);
-        auto* d_inj = up(v_inj);
-        auto* d_wide_src = up(v_wide);
-        auto* d_wide_ref = up(v_wide);
-        auto* d_copy_ref = dev<float>(nw);
-        auto* d_norm_ref = dev<float>(nw);
-        auto* d_inv_ref = dev<float>(size_t(pr) * pc);
-        const size_t sc_b = scratch_bytes(pr, pw, true);
-        auto* sc_m0 = dev<uint8_t>(sc_b);
-        auto* sc_m1 = dev<uint8_t>(sc_b);
-        const Scratch sc0 = scratch_in(sc_m0, sc_b, pr, pw, true);
-        const Scratch sc1 = scratch_in(sc_m1, sc_b, pr, pw, true);
-        Launch L0{0, &sc0};
-        hc_scatter_rmsnorm(d_x, d_inj, d_wide_ref, d_copy_ref, d_w, 1.f, 1e-6f, d_norm_ref, pr, pc, ph, L0, true, true,
-                           d_inv_ref);
-        const Q8Rows q_ref = q8_rows_of(sc0, 0, pr, pw, true);
-        const auto w_ref_b = copy_bytes(d_wide_ref, nw_b), c_ref_b = copy_bytes(d_copy_ref, nw_b),
-                   n_ref_b = copy_bytes(d_norm_ref, nw_b), i_ref_b = copy_bytes(d_inv_ref, ni_b);
-
-        // Single-pointer +1 float misalignment on each pointer in turn (x_scat, wide_copy, w, hc_norm).
-        auto* d_w_p1 = up_pad1(v_w);
-        auto* d_x_p1 = up_pad1(v_x);
-        auto* d_wide_t = dev<float>(nw);
-        auto* d_copy_p1 = dev<float>(nw + 1);
-        auto* d_norm_p1 = dev<float>(nw + 1);
-        auto* d_inv_t = dev<float>(size_t(pr) * pc);
-        bool mis_ok = true;
-        for (int which = 0; which < 4; ++which) {
-          CK(cuda_copy(d_wide_t, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-          CK(cudaMemset(d_copy_p1, 0x5a, (nw + 1) * sizeof(float)));
-          CK(cudaMemset(d_norm_p1, 0xff, (nw + 1) * sizeof(float)));
-          poison_q8(sc1, nw);
-          Launch Lt{0, &sc1};
-          float* cp = (which == 1) ? (d_copy_p1 + 1) : d_copy_p1;
-          float* np = (which == 3) ? (d_norm_p1 + 1) : d_norm_p1;
-          hc_scatter_rmsnorm(which == 0 ? (d_x_p1 + 1) : d_x, d_inj, d_wide_t, cp, which == 2 ? (d_w_p1 + 1) : d_w, 1.f,
-                             1e-6f, np, pr, pc, ph, Lt, true, true, d_inv_t);
-          mis_ok = mis_ok && (copy_bytes(d_wide_t, nw_b) == w_ref_b) && (copy_bytes(cp, nw_b) == c_ref_b) &&
-                   (copy_bytes(np, nw_b) == n_ref_b) && (copy_bytes(d_inv_t, ni_b) == i_ref_b) &&
-                   (q8_rows_of(sc1, 0, pr, pw, true) == q_ref);
-        }
-        check_flag(mis_ok, "hc_scatter_rmsnorm single-ptr misaligned fallback == vec4 (0-ULP)");
-
-        // PDL Rule 5 write_late check (both scattered vec4 and no-scatter spread vec4).
-        auto* d_x_late = dev<float>(size_t(pr) * ph);
-        auto* d_inj_late = dev<float>(size_t(pr) * pc);
-        auto* d_wide_late = dev<float>(nw);
-        auto* d_norm_ns = dev<float>(nw);
-        auto* d_inv_ns = dev<float>(size_t(pr) * pc);
-        hc_scatter_rmsnorm(nullptr, nullptr, d_wide_src, nullptr, d_w, 1.f, 1e-6f, d_norm_ns, pr, pc, ph, L0, true,
-                           true, d_inv_ns);
-        const Q8Rows q_ns_ref = q8_rows_of(sc0, 0, pr, pw, true);
-        const auto n_ns_ref = copy_bytes(d_norm_ns, nw_b), i_ns_ref = copy_bytes(d_inv_ns, ni_b);
-
-        cudaStream_t lst = late_stream();
-        Launch Llate{lst, &sc1};
-        Llate.opt = &ko_pdl;
-        poison_q8(sc1, nw);
-        CK(cudaMemset(d_copy_p1, 0x5a, nw_b));
-        CK(cudaMemset(d_norm_p1, 0xff, nw_b));
-        const LateSpan scat_spans[3] = {{d_x_late, d_x, nx_b}, {d_inj_late, d_inj, ni_b}, {d_wide_late, d_wide_src, nw_b}};
-        write_late(scat_spans, 3, lst);
-        hc_scatter_rmsnorm(d_x_late, d_inj_late, d_wide_late, d_copy_p1, d_w, 1.f, 1e-6f, d_norm_p1, pr, pc, ph, Llate,
-                           true, true, d_inv_t);
-        const bool pdl_scat_ok = (copy_bytes(d_wide_late, nw_b) == w_ref_b) &&
-                                 (copy_bytes(d_copy_p1, nw_b) == c_ref_b) &&
-                                 (copy_bytes(d_norm_p1, nw_b) == n_ref_b) && (copy_bytes(d_inv_t, ni_b) == i_ref_b) &&
-                                 (q8_rows_of(sc1, 0, pr, pw, true) == q_ref);
-
-        poison_q8(sc1, nw);
-        CK(cudaMemset(d_norm_p1, 0xff, nw_b));
-        const LateSpan ns_span[1] = {{d_wide_late, d_wide_src, nw_b}};
-        write_late(ns_span, 1, lst);
-        hc_scatter_rmsnorm(nullptr, nullptr, d_wide_late, nullptr, d_w, 1.f, 1e-6f, d_norm_p1, pr, pc, ph, Llate, true,
-                           true, d_inv_t);
-        const bool pdl_ns_ok = (copy_bytes(d_norm_p1, nw_b) == n_ns_ref) && (copy_bytes(d_inv_t, ni_b) == i_ns_ref) &&
-                               (q8_rows_of(sc1, 0, pr, pw, true) == q_ns_ref);
-        check_flag(pdl_scat_ok && pdl_ns_ok, "hc_scatter_rmsnorm vec4 PDL write_late (scatter & spread) 0-ULP");
-
-        for (void* p : std::initializer_list<void*>{d_w, d_x, d_inj, d_wide_src, d_wide_ref, d_copy_ref, d_norm_ref,
-                                                    d_inv_ref, sc_m0, sc_m1, d_w_p1, d_x_p1, d_wide_t, d_copy_p1,
-                                                    d_norm_p1, d_inv_t, d_x_late, d_inj_late, d_wide_late, d_norm_ns,
-                                                    d_inv_ns})
-          CK(cudaFree(p));
-      }
-
-      // 4) hc_moe_scatter_rmsnorm 128-thread vec4 (zero s_x[2048]) vs 512-thread scalar fallback (+1-float
-      //    misaligned wide/wide_copy/w/hc_norm) + Gate 1 float64 + Gate 4 R=1/4/8/16 + PDL Rule 5 write_late.
-      struct MoeVec4Case {
-        int streams, hidden, top_k;
-        bool zero_shared;
-      };
-      const MoeVec4Case moe_cases[] = {
-          {4, 32, 3, false},    // partial single stripe, odd top_k
-          {4, 48, 7, false},    // H%4==0, H%32!=0 (!Q8), odd top_k
-          {4, 512, 1, false},   // single full stripe, top_k=1 (pure odd tail)
-          {4, 2048, 8, false},  // Qwen4-35B-A3B exact shape
-          {4, 2048, 5, false},  // Qwen4 width, odd top_k=5
-          {4, 2048, 8, true},   // zero shared_router & shared_expert edge case
-      };
-      for (const MoeVec4Case& mc : moe_cases) {
-        const int c_n = mc.streams, h_n = mc.hidden, k_n = mc.top_k, w_n = c_n * h_n, rmax = 16;
-        const bool can_q8 = (h_n % 32 == 0);
-        seed("hc_moe_scatter_rmsnorm_vec4", c_n, h_n, k_n, int(mc.zero_shared));
-        const Vec v_sl = randv(size_t(rmax) * k_n * h_n);
-        const Vec v_ew = randv(size_t(rmax) * k_n, 0.25);
-        const Vec v_in = randv(size_t(rmax) * h_n);
-        const Vec v_srot = mc.zero_shared ? Vec(size_t(h_n), 0.0) : randv(h_n, 0.25);
-        const Vec v_sexp = mc.zero_shared ? Vec(size_t(rmax) * h_n, 0.0) : randv(size_t(rmax) * h_n);
-        const Vec v_wide = randv(size_t(rmax) * w_n);
-        const Vec v_inj = randv(size_t(rmax) * c_n, 0.5);
-        const Vec v_w = randv(w_n, 0.5);
-        const std::vector<float> f_wide = as_f32(v_wide);
-
-        auto* d_sl = up(v_sl);
-        auto* d_ew = up(v_ew);
-        auto* d_in = up(v_in);
-        auto* d_srot = up(v_srot);
-        auto* d_sexp = up(v_sexp);
-        auto* d_inj = up(v_inj);
-        auto* d_w = up(v_w);
-        auto* d_wide_a = dev<float>(size_t(rmax) * w_n);
-        auto* d_copy_a = dev<float>(size_t(rmax) * w_n);
-        auto* d_norm_a = dev<float>(size_t(rmax) * w_n);
-        auto* d_inv_a = dev<float>(size_t(rmax) * c_n);
-
-        // +1-float misaligned wide/wide_copy/w/hc_norm force the 512-thread scalar k_hc_moe_scatter_rmsnorm<AHEAD>.
-        auto* d_w_p1 = up_pad1(v_w);
-        auto* d_wide_p1 = dev<float>(size_t(rmax) * w_n + 1);
-        auto* d_copy_p1 = dev<float>(size_t(rmax) * w_n + 1);
-        auto* d_norm_p1 = dev<float>(size_t(rmax) * w_n + 1);
-        auto* d_inv_b = dev<float>(size_t(rmax) * c_n);
-
-        const size_t sc_b = scratch_bytes(rmax, w_n, true);
-        auto* sc_ma = dev<uint8_t>(sc_b);
-        auto* sc_mb = dev<uint8_t>(sc_b);
-        const Scratch sc_a = scratch_in(sc_ma, sc_b, rmax, w_n, true);
-        const Scratch sc_b_buf = scratch_in(sc_mb, sc_b, rmax, w_n, true);
-
-        bool vec4_vs_scalar = true, gate4_ok = true;
-        std::vector<uint8_t> r16_wide, r16_norm, r16_inv;
-        Q8Rows r16_q8;
-
-        for (const int rr : {16, 1, 4, 8}) {
-          const size_t nw = size_t(rr) * w_n, nw_b = nw * sizeof(float);
-          const size_t inv_b = size_t(rr) * c_n * sizeof(float);
-          for (const bool ahead : {false, true}) {
-            const std::vector<bool> pdl_modes =
-                (h_n == 2048 && k_n == 8 && !mc.zero_shared) ? std::vector<bool>{false, true}
-                                                             : std::vector<bool>{rr == 4 || rr == 16};
-            for (const bool pdl : pdl_modes) {
-              Launch La{0, &sc_a}, Lb{0, &sc_b_buf};
-              if (pdl) {
-                La.opt = &ko_pdl;
-                Lb.opt = &ko_pdl;
-              }
-              // (a) Plain (stage=false, q8=false) + wide_copy + inv_rms_out
-              CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-              CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-              CK(cudaMemset(d_copy_a, 0x5a, nw_b));
-              CK(cudaMemset(d_copy_p1 + 1, 0x5a, nw_b));
-              CK(cudaMemset(d_norm_a, 0xff, nw_b));
-              CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
-              CK(cudaMemset(d_inv_a, 0xff, inv_b));
-              CK(cudaMemset(d_inv_b, 0xff, inv_b));
-              CK(cudaDeviceSynchronize());
-              hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_a, d_copy_a, d_w, 1.f, 1e-6f,
-                                     d_norm_a, rr, c_n, h_n, La, false, false, d_inv_a, ahead);
-              hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_p1 + 1, d_copy_p1 + 1,
-                                     d_w_p1 + 1, 1.f, 1e-6f, d_norm_p1 + 1, rr, c_n, h_n, Lb, false, false, d_inv_b,
-                                     ahead);
-              const auto wb_a = copy_bytes(d_wide_a, nw_b), wb_b = copy_bytes(d_wide_p1 + 1, nw_b);
-              const auto cb_a = copy_bytes(d_copy_a, nw_b), cb_b = copy_bytes(d_copy_p1 + 1, nw_b);
-              const auto nb_a = copy_bytes(d_norm_a, nw_b), nb_b = copy_bytes(d_norm_p1 + 1, nw_b);
-              const auto ib_a = copy_bytes(d_inv_a, inv_b), ib_b = copy_bytes(d_inv_b, inv_b);
-              vec4_vs_scalar = vec4_vs_scalar && (wb_a == wb_b) && (cb_a == cb_b) && (nb_a == nb_b) && (ib_a == ib_b);
-              if (rr == 16 && !ahead && !pdl) {
-                r16_wide = wb_a;
-                r16_norm = nb_a;
-                r16_inv = ib_a;
-              } else if (rr == 16 && r16_wide.empty()) {
-                r16_wide = wb_a;
-                r16_norm = nb_a;
-                r16_inv = ib_a;
-              } else {
-                gate4_ok = gate4_ok && std::equal(wb_a.begin(), wb_a.end(), r16_wide.begin()) &&
-                           std::equal(nb_a.begin(), nb_a.end(), r16_norm.begin()) &&
-                           std::equal(ib_a.begin(), ib_a.end(), r16_inv.begin());
-              }
-
-              // (b) Split3 (stage=true, q8=false) + hc_norm (o.also)
-              CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-              CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-              CK(cudaMemset(d_norm_a, 0xff, nw_b));
-              CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
-              for (int pl = 0; pl < 3; ++pl) {
-                CK(cudaMemset(sc_a.plane(pl, rr, w_n, "test"), 0x5a, nw * sizeof(bf16)));
-                CK(cudaMemset(sc_b_buf.plane(pl, rr, w_n, "test"), 0x5a, nw * sizeof(bf16)));
-              }
-              CK(cudaDeviceSynchronize());
-              hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_a, nullptr, d_w, 0.f, 1e-6f,
-                                     d_norm_a, rr, c_n, h_n, La, true, false, nullptr, ahead);
-              hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_p1 + 1, nullptr, d_w_p1 + 1,
-                                     0.f, 1e-6f, d_norm_p1 + 1, rr, c_n, h_n, Lb, true, false, nullptr, ahead);
-              vec4_vs_scalar = vec4_vs_scalar && (copy_bytes(d_norm_a, nw_b) == copy_bytes(d_norm_p1 + 1, nw_b));
-              for (int pl = 0; pl < 3; ++pl) {
-                vec4_vs_scalar =
-                    vec4_vs_scalar &&
-                    (copy_bytes(sc_a.plane(pl, rr, w_n, "test"), nw * sizeof(bf16)) ==
-                     copy_bytes(sc_b_buf.plane(pl, rr, w_n, "test"), nw * sizeof(bf16)));
-              }
-
-              // (c) Q8 (stage=true, q8=true): both hc_norm != nullptr and hc_norm == nullptr (skip_norm)
-              if (can_q8) {
-                for (const bool with_norm : {true, false}) {
-                  CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-                  CK(cuda_copy(d_wide_p1 + 1, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-                  CK(cudaMemset(d_norm_a, 0xff, nw_b));
-                  CK(cudaMemset(d_norm_p1 + 1, 0xff, nw_b));
-                  CK(cudaMemset(d_inv_a, 0xff, inv_b));
-                  CK(cudaMemset(d_inv_b, 0xff, inv_b));
-                  poison_q8(sc_a, nw);
-                  poison_q8(sc_b_buf, nw);
-                  CK(cudaDeviceSynchronize());
-                  hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_a, nullptr, d_w, 1.f,
-                                         1e-6f, with_norm ? d_norm_a : nullptr, rr, c_n, h_n, La, true, true, d_inv_a,
-                                         ahead);
-                  hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_p1 + 1, nullptr,
-                                         d_w_p1 + 1, 1.f, 1e-6f, with_norm ? (d_norm_p1 + 1) : nullptr, rr, c_n, h_n,
-                                         Lb, true, true, d_inv_b, ahead);
-                  const Q8Rows qa = q8_rows_of(sc_a, 0, rr, w_n, true);
-                  const Q8Rows qb = q8_rows_of(sc_b_buf, 0, rr, w_n, true);
-                  vec4_vs_scalar = vec4_vs_scalar && (qa == qb) &&
-                                   (copy_bytes(d_wide_a, nw_b) == copy_bytes(d_wide_p1 + 1, nw_b)) &&
-                                   (copy_bytes(d_inv_a, inv_b) == copy_bytes(d_inv_b, inv_b));
-                  if (with_norm) {
-                    vec4_vs_scalar =
-                        vec4_vs_scalar && (copy_bytes(d_norm_a, nw_b) == copy_bytes(d_norm_p1 + 1, nw_b));
-                  } else if (rr == 16 && r16_q8.q.empty()) {
-                    r16_q8 = qa;
-                  } else if (!r16_q8.q.empty()) {
-                    gate4_ok = gate4_ok && std::equal(qa.q.begin(), qa.q.end(), r16_q8.q.begin()) &&
-                               std::memcmp(qa.d.data(), r16_q8.d.data(), qa.d.size() * sizeof(float)) == 0 &&
-                               std::memcmp(qa.sums.data(), r16_q8.sums.data(), qa.sums.size() * sizeof(float)) == 0;
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        // Gate 1 float64 reference on R = 4.
-        {
-          const int rr = 4;
-          const size_t nw = size_t(rr) * w_n;
-          CK(cuda_copy(d_wide_a, f_wide.data(), nw * sizeof(float), cudaMemcpyHostToDevice));
-          hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_a, nullptr, d_w, 1.f, 1e-6f,
-                                 d_norm_a, rr, c_n, h_n, TL, false, false, nullptr, false);
-          Vec ref_wide(v_wide.begin(), v_wide.begin() + std::ptrdiff_t(nw)), ref_norm(nw, 0.0);
-          for (int r = 0; r < rr; ++r) {
-            double dot = 0.0;
-            for (int i = 0; i < h_n; ++i) dot += v_in[size_t(r) * h_n + i] * v_srot[i];
-            const double gate = ops::sigmoid(dot);
-            Vec x_moe(size_t(h_n), 0.0);
-            for (int i = 0; i < h_n; ++i) {
-              double sum = 0.0;
-              for (int k = 0; k < k_n; ++k)
-                sum += v_ew[size_t(r) * k_n + k] * v_sl[(size_t(r) * k_n + k) * h_n + i];
-              x_moe[i] = sum + gate * v_sexp[size_t(r) * h_n + i];
-            }
-            for (int c = 0; c < c_n; ++c) {
-              const double g = 2.0 * ops::sigmoid(v_inj[size_t(r) * c_n + c] / c_n);
-              for (int i = 0; i < h_n; ++i)
-                ref_wide[(size_t(r) * c_n + c) * h_n + i] += g * x_moe[i];
-              ops::rmsnorm(&ref_wide[(size_t(r) * c_n + c) * h_n], &v_w[size_t(c) * h_n], h_n, 1e-6, 1.0,
-                           &ref_norm[(size_t(r) * c_n + c) * h_n]);
-            }
-          }
-          const std::string mtag = "hc_moe_scatter_rmsnorm vec4(H=" + std::to_string(h_n) + ",K=" +
-                                   std::to_string(k_n) + (mc.zero_shared ? ",zero_sh" : "") + ")";
-          expect(mtag + " wide vs float64", down(d_wide_a, nw), ref_wide, 1e-5);
-          expect(mtag + " norm vs float64", down(d_norm_a, nw), ref_norm, 1e-5);
-          check_flag(vec4_vs_scalar, mtag + " == 512-thread scalar (0-ULP)");
-          check_flag(gate4_ok, mtag + " Gate 4 R=1,4,8 == R=16 (0-ULP)");
-        }
-
-        // PDL Rule 5 write_late verification on Qwen4 shape (H=2048, K=8, non-zero shared):
-        // AHEAD=false poisons all 6 producer buffers; AHEAD=true poisons down_buf + shared_expert.
-        if (h_n == 2048 && k_n == 8 && !mc.zero_shared) {
-          const int pr = 4;
-          const size_t nw = size_t(pr) * w_n, nw_b = nw * sizeof(float);
-          const size_t nsl_b = size_t(pr) * k_n * h_n * sizeof(float);
-          const size_t new_b = size_t(pr) * k_n * sizeof(float);
-          const size_t nin_b = size_t(pr) * h_n * sizeof(float);
-          const size_t ninj_b = size_t(pr) * c_n * sizeof(float);
-          auto* d_wide_src = up(Vec(v_wide.begin(), v_wide.begin() + std::ptrdiff_t(nw)));
-          auto* d_sl_l = dev<float>(size_t(pr) * k_n * h_n);
-          auto* d_ew_l = dev<float>(size_t(pr) * k_n);
-          auto* d_in_l = dev<float>(size_t(pr) * h_n);
-          auto* d_sexp_l = dev<float>(size_t(pr) * h_n);
-          auto* d_inj_l = dev<float>(size_t(pr) * c_n);
-          auto* d_wide_l = dev<float>(nw);
-
-          Launch Lref{0, &sc_a};
-          CK(cuda_copy(d_wide_a, f_wide.data(), nw_b, cudaMemcpyHostToDevice));
-          CK(cudaMemset(d_copy_a, 0x5a, nw_b));
-          CK(cudaMemset(d_norm_a, 0xff, nw_b));
-          poison_q8(sc_a, nw);
-          hc_moe_scatter_rmsnorm(d_sl, d_ew, k_n, d_in, d_srot, d_sexp, d_inj, d_wide_a, d_copy_a, d_w, 1.f, 1e-6f,
-                                 d_norm_a, pr, c_n, h_n, Lref, true, true, d_inv_a, false);
-          const Q8Rows q_ref = q8_rows_of(sc_a, 0, pr, w_n, true);
-          const auto w_ref_b = copy_bytes(d_wide_a, nw_b), c_ref_b = copy_bytes(d_copy_a, nw_b),
-                     n_ref_b = copy_bytes(d_norm_a, nw_b), i_ref_b = copy_bytes(d_inv_a, ninj_b);
-
-          cudaStream_t lst = late_stream();
-          Launch Llate{lst, &sc_b_buf};
-          Llate.opt = &ko_pdl;
-          bool pdl_moe_ok = true;
-          for (const bool ahead : {false, true}) {
-            poison_q8(sc_b_buf, nw);
-            CK(cudaMemset(d_copy_a, 0x5a, nw_b));
-            CK(cudaMemset(d_norm_a, 0xff, nw_b));
-            CK(cudaMemset(d_inv_b, 0xff, ninj_b));
-            if (!ahead) {
-              const LateSpan spans[6] = {{d_sl_l, d_sl, nsl_b},     {d_ew_l, d_ew, new_b},
-                                         {d_in_l, d_in, nin_b},     {d_sexp_l, d_sexp, nin_b},
-                                         {d_inj_l, d_inj, ninj_b},  {d_wide_l, d_wide_src, nw_b}};
-              write_late(spans, 6, lst);
-            } else {
-              CK(cuda_copy(d_ew_l, d_ew, new_b, cudaMemcpyDeviceToDevice));
-              CK(cuda_copy(d_in_l, d_in, nin_b, cudaMemcpyDeviceToDevice));
-              CK(cuda_copy(d_inj_l, d_inj, ninj_b, cudaMemcpyDeviceToDevice));
-              CK(cuda_copy(d_wide_l, d_wide_src, nw_b, cudaMemcpyDeviceToDevice));
-              const LateSpan spans[2] = {{d_sl_l, d_sl, nsl_b}, {d_sexp_l, d_sexp, nin_b}};
-              write_late(spans, 2, lst);
-            }
-            hc_moe_scatter_rmsnorm(d_sl_l, d_ew_l, k_n, d_in_l, d_srot, d_sexp_l, d_inj_l, d_wide_l, d_copy_a, d_w, 1.f,
-                                   1e-6f, d_norm_a, pr, c_n, h_n, Llate, true, true, d_inv_b, ahead);
-            pdl_moe_ok = pdl_moe_ok && (copy_bytes(d_wide_l, nw_b) == w_ref_b) &&
-                         (copy_bytes(d_copy_a, nw_b) == c_ref_b) && (copy_bytes(d_norm_a, nw_b) == n_ref_b) &&
-                         (copy_bytes(d_inv_b, ninj_b) == i_ref_b) && (q8_rows_of(sc_b_buf, 0, pr, w_n, true) == q_ref);
-          }
-          check_flag(pdl_moe_ok, "hc_moe_scatter_rmsnorm vec4 PDL write_late (ahead=0,1) 0-ULP");
-          for (void* p : std::initializer_list<void*>{d_wide_src, d_sl_l, d_ew_l, d_in_l, d_sexp_l, d_inj_l, d_wide_l})
-            CK(cudaFree(p));
-        }
-
-        for (void* p : std::initializer_list<void*>{d_sl, d_ew, d_in, d_srot, d_sexp, d_inj, d_w, d_wide_a, d_copy_a,
-                                                    d_norm_a, d_inv_a, d_w_p1, d_wide_p1, d_copy_p1, d_norm_p1, d_inv_b,
-                                                    sc_ma, sc_mb})
-          CK(cudaFree(p));
-      }
-    }
-
     // moe_sum_slots_shared with binary16 pairs (prefill down16 path): Gate 1 float64, Gate 2 bit-exact vs
     // moe_sum_slots(fast=true/false, pairs16) + shared_expert_add (in-place and out-of-place/SPREAD), Gate 4 R=1 == R=37,
     // and 8-byte alignment acceptance/rejection in moe_sum_slots_shared_takes.
@@ -6115,9 +5739,9 @@ void test_hc() {
       auto* d_r1 = up(Vec(sx.begin(), sx.begin() + ms_h));
       moe_sum_slots(nullptr, d_ew, ms_r, ms_k, ms_h, d_base_fast, false, 0, true, d_sl16);
       moe_sum_slots(nullptr, d_ew, ms_r, ms_k, ms_h, d_base_slow, false, 0, false, d_sl16);
-      shared_expert_add(d_unfused_fast, d_unfused_fast, d_srot, d_sexp, ms_r, ms_h, 0, d_base_fast, &TL);
-      shared_expert_add(d_unfused_slow, d_unfused_slow, d_srot, d_sexp, ms_r, ms_h, 0, d_base_slow, &TL);
-      shared_expert_add(d_unfused_oop, d_sx, d_srot, d_sexp, ms_r, ms_h, 0, d_base_fast, &TL);
+      shared_expert_add(d_unfused_fast, d_unfused_fast, d_srot, d_sexp, ms_r, ms_h, TL, d_base_fast);
+      shared_expert_add(d_unfused_slow, d_unfused_slow, d_srot, d_sexp, ms_r, ms_h, TL, d_base_slow);
+      shared_expert_add(d_unfused_oop, d_sx, d_srot, d_sexp, ms_r, ms_h, TL, d_base_fast);
       moe_sum_slots_shared(nullptr, d_ew, ms_r, ms_k, ms_h, d_fused_ip, d_fused_ip, d_srot, d_sexp, TL, d_sl16);
       moe_sum_slots_shared(nullptr, d_ew, ms_r, ms_k, ms_h, d_fused_oop, d_sx, d_srot, d_sexp, TL, d_sl16);
       moe_sum_slots_shared(nullptr, d_ew, 1, ms_k, ms_h, d_r1, d_r1, d_srot, d_sexp, TL, d_sl16);
@@ -7454,9 +7078,9 @@ void test_hc_prefill_tma_mix() {
   constexpr int kMaxRows = 128;
   const double eps = 1e-6, offset = 1.0;
   for (int streams : {2, 4})
-    for (int H : {128, 192, 99, 2048})
+    for (int H : {128, 192, 100, 2048})
       for (int rank : {256, 512}) {
-        if (H == 99 && rank == 512) continue;
+        if (H == 100 && rank == 512) continue;
         seed("hc prefill tma mix", streams, H, rank);
         const int W = streams * H, windows = rank / 256;
         const std::string shape =
@@ -7606,7 +7230,7 @@ void test_hc_prefill_tma_mix() {
           CK(cudaFree(p));
       }
 
-  // Targeted edge cases: streams=1/3, even non-64-multiple H=66 (mixed fast/slow tiles), odd H=65, odd half_kt=3
+  // Targeted edge cases: streams=1/3, H no multiple of 64 (mixed fast/slow tiles) and under it, odd half_kt=3
   // (rank=768, runs=1..3 covering 512-thread and 256-thread variants), and 4-byte-aligned (non-8-byte) pointers on a
   // full 64x64 interior tile.
   struct EdgeCase {
@@ -7615,9 +7239,9 @@ void test_hc_prefill_tma_mix() {
     bool unaligned_ptrs;
   };
   const EdgeCase edges[] = {
-      {1, 66, 256, 0.f, false},
-      {3, 65, 256, 1.f, false},
-      {3, 65, 768, 0.f, false},
+      {1, 68, 256, 0.f, false},
+      {3, 60, 256, 1.f, false},
+      {3, 68, 768, 0.f, false},
       {2, 128, 256, 0.f, true},
   };
   for (const EdgeCase& ec : edges) {
@@ -7649,14 +7273,16 @@ void test_hc_prefill_tma_mix() {
     float* d_act = up(act);
     auto* d_inv = dev<float>(size_t(max_r) * ec.streams);
     auto* d_proj = dev<float>(size_t(max_r) * W);
+    float *wide_16 = up(wide0), *nw_16 = up(nw), *norm_16 = dev<float>(wide0.size());  // on 16 bytes, for the norm
     CK(cuda_copy(d_nw, nw_f.data(), nw_f.size() * sizeof(float), cudaMemcpyHostToDevice));
     const std::vector<int> row_list = ec.unaligned_ptrs ? std::vector<int>{64} : std::vector<int>{17, 65};
     for (int runs = 1; runs <= windows; ++runs) {
       bool takes = true, by_norm = true, by_inv = true;
       for (int rows : row_list) {
         CK(cuda_copy(d_wide, wide0_f.data(), wide0_f.size() * sizeof(float), cudaMemcpyHostToDevice));
-        hc_scatter_rmsnorm(nullptr, nullptr, d_wide, nullptr, d_nw, ec.norm_off, float(eps), d_norm, rows, ec.streams,
-                           ec.H, L, false, false, d_inv);
+        hc_scatter_rmsnorm(nullptr, nullptr, wide_16, nullptr, nw_16, ec.norm_off, float(eps), norm_16, rows,
+                           ec.streams, ec.H, L, false, false, d_inv);
+        CK(cuda_copy(d_norm, norm_16, size_t(rows) * W * sizeof(float), cudaMemcpyDeviceToDevice));
         blocks_stage(d_act, ec.rank, ec.rank, rows, L, true);
         takes = gemm_q8_0_tma(sc.q8, sc.q8_scale, d_pay, d_usc, W, ec.rank, d_proj, W, rows, false, runs, 0) && takes;
         hc_rows(FLYX_HC_MIX, d_x, d_wide, d_norm, nullptr, d_proj, rows, ec.streams, ec.H, 0);
@@ -7682,11 +7308,12 @@ void test_hc_prefill_tma_mix() {
     for (void* p : {static_cast<void*>(sc_mem), static_cast<void*>(d_upb), static_cast<void*>(d_pay),
                     static_cast<void*>(d_usc), static_cast<void*>(d_wide_raw), static_cast<void*>(d_norm_raw),
                     static_cast<void*>(d_nw_raw), static_cast<void*>(d_x_raw), static_cast<void*>(d_act),
-                    static_cast<void*>(d_inv), static_cast<void*>(d_proj)})
+                    static_cast<void*>(d_inv), static_cast<void*>(d_proj), static_cast<void*>(wide_16),
+                    static_cast<void*>(nw_16), static_cast<void*>(norm_16)})
       CK(cudaFree(p));
   }
 
-  // bf16 streams (hc_rows_bf16, hc_scatter_rmsnorm_bf16 vectorized k_hc_row16v + wide_copy,
+  // bf16 streams (hc_rows_bf16, hc_scatter_rmsnorm_bf16 + wide_copy,
   // hc_widen_bf16, gemm_q8_0_tma_hc_mix_wide16 with STAGE_Q8 both writing x and skipping dead x) vs float64.
   for (const auto& [H, rank] : {std::pair{128, 256}, {128, 512}, {2048, 256}, {2048, 512}}) {
     const int streams = 4, W = streams * H, rows = 65;
@@ -7723,7 +7350,7 @@ void test_hc_prefill_tma_mix() {
     const std::vector<float> wcopy_f = raw(d_wcopy, size_t(rows) * W);
     const std::vector<float> widen_f = raw(d_widen, size_t(rows) * W);
     check_flag(same(wcopy_f, widen_f, size_t(rows) * W),
-               tag + " k_hc_row16v wide_copy == hc_widen_bf16 (bit-identical)");
+               tag + " wide_copy == hc_widen_bf16 (bit-identical)");
 
     blocks_stage(d_act, rank, rank, rows, L, true);
     const bool took1 = gemm_q8_0_tma_hc_mix_wide16(sc.q8, sc.q8_scale, d_pay, d_usc, d_w16, d_nw, float(offset), d_inv,

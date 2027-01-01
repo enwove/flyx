@@ -861,12 +861,7 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
       if (pr >= staged_rows) continue;
       *reinterpret_cast<uint4*>(&sm.a[pr][q8_row_at<QK>(pr, pc)]) = piece[i];
       if (!(pc & 1)) sm.da[pr][pc >> 1] = pd[i];
-      if constexpr (MINS) {  // d times the sum of the piece's 16 values
-        const uint4 v = piece[i];
-        const int sum = __dp4a(int(v.x), 0x01010101, __dp4a(int(v.y), 0x01010101,
-                               __dp4a(int(v.z), 0x01010101, __dp4a(int(v.w), 0x01010101, 0))));
-        sm.ds[pr][pc] = pd[i] * float(sum);
-      }
+      if constexpr (MINS) sm.ds[pr][pc] = pd[i] * float(sum16(piece[i]));
     }
   };
 

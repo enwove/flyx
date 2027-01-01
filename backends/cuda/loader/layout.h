@@ -108,18 +108,4 @@ inline ExpertLayout expert_layout(const flyx_weight& w, bool packed) {
   return {ExpertLayout::bf16_rows, rows, quant_row_bytes(k, v.name), 0, w.scale2 ? e : 0};
 }
 
-struct VisionQuantLayout {
-  size_t width, payload, scales, row_scales;  // padded columns, then bytes in each plane
-  size_t bytes() const { return payload + scales + row_scales; }
-
-  static VisionQuantLayout q8(size_t rows, size_t cols) {
-    const size_t width = (cols + 31) / 32 * 32;
-    return {width, rows * width, rows * (width / 32) * sizeof(uint16_t), 0};
-  }
-  static VisionQuantLayout nvfp4(size_t rows, size_t cols) {
-    const size_t width = (cols + 63) / 64 * 64;
-    return {width, rows * (width / 2), rows * (width / 16), rows * sizeof(float)};
-  }
-};
-
 }  // namespace flyx::cuda

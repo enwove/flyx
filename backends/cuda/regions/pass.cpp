@@ -476,7 +476,7 @@ class NodeRun {
     else if (rows_.rows_active() && !(sp && begin_ + sp->begin == i)) cur_.v.b.x = state_.x_cur;
     if (lasts) {
       last_.v = cur_.v;
-      last_.v.b = layer_major_slot(s_->m, layer_major_of(p_), cur_.v.b, 0, last_first_);
+      last_.v.b = layer_major_slot(s_->m, cur_.v.b, last_first_);
       last_state_.x_cur = last_.v.b.x;
     }
     if (!op.leave)
@@ -622,7 +622,7 @@ SubPasses split_pass(const Pass& ps, const LayerMajor& lm) {
     out.rows[j] = rows;
     Pass& q = out.pass[j];
     q.rows = rows;
-    q.v.b = layer_major_slot(ps.s->m, lm, ps.v.b, int(j), first);
+    q.v.b = layer_major_slot(ps.s->m, ps.v.b, first);
     q.sample_last = ps.sample_last && j + 1 == subs;
     q.sub = int(j);
     q.subs = int(subs);

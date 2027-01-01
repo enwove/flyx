@@ -141,7 +141,7 @@ WeightRoom weight_room(const DecodeTask& t, const DecodeDraft& d, const WalkResu
     if (d.resident(o.id) && o.bytes > 0 && is_weight_object_kind(o.kind)) held = align_pool_slot(held) + o.bytes;
   const uint64_t arena = before.stream_arena_bytes;
   const uint64_t device = before.held_peak_bytes;
-  const uint64_t pool = ceil_granules(arena + held, g) * g;
+  const uint64_t pool = whole_granules(arena + held, g);
   const uint64_t beside = device >= pool ? device - pool : 0;
   const uint64_t most_pool = t.budgets.device_bytes > beside ? (t.budgets.device_bytes - beside) / g * g : 0;
   const uint64_t most_weights = most_pool > arena ? most_pool - arena : 0;
