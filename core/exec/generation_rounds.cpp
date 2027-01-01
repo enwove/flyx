@@ -460,7 +460,13 @@ bool Generation::learn_cost(const ReadRound& read) {
   const RoundChoice& was = read.was.round;
   if (read.took_ms <= 0 || read.ran < 0 || !was.measures_fixed_cost(e_->model(), read.r.n_drafts)) return false;
   RoundCosts& costs = was.lookup ? e_->lookup_costs() : e_->round_costs();
-  return costs.observe(size_t(read.ran), read.was.at, read.took_ms);
+  const size_t i = size_t(read.ran);
+  if (!costs.observe(i, read.was.at, read.took_ms)) return false;
+  if (read.device_ms && e_->unified_manifest_load() && !was.lookup && was.drafter >= 0 &&
+      !e_->round_trees()[i] && !e_->lookup_widths().empty() &&
+      e_->widths()[i] == e_->lookup_widths().front())
+    e_->lookup_costs().observe_verifier(costs.load_ms(i), *read.device_ms);
+  return true;
 }
 
 void Generation::count_round(const ReadRound& read) {
