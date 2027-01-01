@@ -16,6 +16,7 @@
 // response), the oldest dropped past a byte budget.
 #include <algorithm>
 #include <functional>
+#include <iterator>
 #include <optional>
 #include <unordered_map>
 
@@ -316,91 +317,159 @@ ojson stored_input(ojson input) {
   return input;
 }
 
+// What a request says past the job it makes.
+struct ResponsesAsk {
+  bool stream = false, keep = true, parallel_tool_calls = true;
+  bool encrypted = false;  // the reasoning items carry their text in encrypted_content too
+  std::string previous, instructions;
+  ojson effort = nullptr;  // reasoning.effort
+  ResponsesNamespaces namespaces;
+};
+
+// The fields that stand alone.  Returns false with an error message, as the readers below do.
+bool read_ask(const ojson& body, ResponsesAsk* ask, std::string* err) {
+  bool background = false;
+  if (!read_optional_bool(body, "background", &background, err) ||
+      !read_optional_bool(body, "store", &ask->keep, err) ||
+      !read_optional_bool(body, "parallel_tool_calls", &ask->parallel_tool_calls, err) ||
+      !read_optional_bool(body, "stream", &ask->stream, err))
+    return false;
+  if (background) return *err = "background responses are not supported", false;
+  for (const char* key : {"conversation", "prompt"})
+    if (body.contains(key) && !body[key].is_null()) return *err = std::string(key) + " is not supported", false;
+  return read_optional_string(body, "previous_response_id", &ask->previous, err) &&
+         read_optional_string(body, "instructions", &ask->instructions, err);
+}
+
+// An input that is a string: a user's message.
+ojson text_item(ojson text) { return {{"type", "message"}, {"role", "user"}, {"content", std::move(text)}}; }
+
+// The conversation's messages: of the responses this one continues, then of its input.
+bool read_conversation(ResponseStore* store, const ResponsesAsk& ask, const document::Options& documents, ojson* body,
+                       std::vector<ChatMessage>* messages, std::string* err) {
+  ojson items = ojson::array();
+  std::string missing;
+  if (!ask.previous.empty() && !store->conversation(ask.previous, &items, &missing))
+    return *err = "previous response '" + missing + "' not found (not stored, or dropped)", false;
+  const auto input = body->find("input");
+  if (input == body->end() || (!input->is_string() && !input->is_array()))
+    return *err = "input must be a string or a list of items", false;
+  // Its items are lent to the list and given back, not copied: the request log and the store read them after this.
+  auto& all = items.get_ref<ojson::array_t&>();
+  const size_t before = all.size();
+  if (input->is_string()) all.push_back(text_item(*input));
+  else std::move(input->begin(), input->end(), std::back_inserter(all));
+  const bool ok = messages_from_responses(ask.instructions, items, messages, err, documents);
+  if (input->is_array()) std::move(all.begin() + before, all.end(), input->begin());
+  return ok;
+}
+
+// Thinking: reasoning.effort "none" turns it off; chat_template_kwargs as in chat completions.
+bool read_reasoning(const ojson& body, const ojson& chat_defaults, ResponsesAsk* ask, Request* in, std::string* err) {
+  ojson request_kwargs = ojson::object();
+  if (const auto r = body.find("reasoning"); r != body.end() && !r->is_null()) {
+    if (!r->is_object()) return *err = "reasoning must be an object", false;
+    if (const auto e = r->find("effort"); e != r->end() && !e->is_null())
+      if (!read_reasoning_effort(*e, "reasoning.effort", &ask->effort, &request_kwargs, err)) return false;
+  }
+  return read_chat_options(body, chat_defaults, request_kwargs, &in->chat_options, err);
+}
+
+bool read_include(const ojson& body, ResponsesAsk* ask, std::string* err) {
+  const auto include = body.find("include");
+  if (include == body.end() || include->is_null()) return true;
+  if (!include->is_array()) return *err = "include must be a list of strings", false;
+  for (const auto& i : *include) {
+    if (!i.is_string()) return *err = "include must be a list of strings", false;
+    ask->encrypted |= i == "reasoning.encrypted_content";
+  }
+  return true;
+}
+
+bool read_responses_request(Server* s, ResponseStore* store, ojson* body, ResponsesAsk* ask, Request* in,
+                            std::string* err) {
+  if (!read_ask(*body, ask, err) ||
+      !read_conversation(store, *ask, document_options(s), body, &in->messages, err))
+    return false;
+  if (body->contains("tools") && !tools_from_responses((*body)["tools"], &in->tools, err, &ask->namespaces))
+    return false;
+  if (!rules_from_responses(*body, in->tools, &in->rules, err, ask->namespaces)) return false;
+  if (in->rules.tools == ReplyRules::kNone) in->tools.clear();  // as if none were offered
+  if (!read_reasoning(*body, s->cfg.chat_defaults, ask, in, err) ||
+      !read_optional_token_limit(*body, "max_output_tokens", false, nullptr, &in->gen.max_new_tokens, err))
+    return false;
+  if (body->contains("stop") && !read_stop((*body)["stop"], &in->gen.stop, err)) return false;
+  if (!read_ignore_eos(*body, in, err) || !read_include(*body, ask, err)) return false;
+  if (const auto md = body->find("metadata"); md != body->end() && !md->is_null() && !md->is_object())
+    return *err = "metadata must be an object", false;
+  return true;
+}
+
+// The response as it begins.
+ojson response_json(const ojson& body, const ResponsesAsk& ask, const AdmittedJob& ad) {
+  const auto given = [&](const char* key, ojson otherwise) {
+    const auto it = body.find(key);
+    return it == body.end() || it->is_null() ? std::move(otherwise) : ojson(*it);
+  };
+  const ojson text = given("text", ojson::object()), tools = given("tools", ojson::array());
+  const bool formatted = text.is_object() && text.contains("format") && !text["format"].is_null();
+  return {{"id", ad.id},
+          {"object", "response"},
+          {"created_at", unix_now()},
+          {"status", "in_progress"},
+          {"background", false},
+          {"error", nullptr},
+          {"incomplete_details", nullptr},
+          {"instructions", str_or_null(ask.instructions)},
+          {"max_output_tokens", given("max_output_tokens", nullptr)},
+          {"max_tool_calls", nullptr},
+          {"model", ad.served.name},
+          {"output", ojson::array()},
+          {"parallel_tool_calls", ask.parallel_tool_calls},
+          {"previous_response_id", str_or_null(ask.previous)},
+          {"reasoning", {{"effort", ask.effort}, {"summary", nullptr}}},
+          {"store", ask.keep},
+          {"temperature", ad.sampling.temperature},
+          {"text", {{"format", formatted ? text["format"] : ojson{{"type", "text"}}}}},
+          {"tool_choice", given("tool_choice", "auto")},
+          {"tools", tools.is_array() ? tools : ojson::array()},
+          {"top_p", ad.sampling.top_p},
+          {"truncation", "disabled"},
+          {"usage", nullptr},
+          {"user", nullptr},
+          {"metadata", given("metadata", ojson::object())}};
+}
+
+// A stream of a job that ended before it started: its end is the only event it has to tell.
+template <class Write>
+void stream_end(httplib::Response& res, JobEvent end, Write write) {
+  res.set_header("Cache-Control", "no-cache");
+  res.set_chunked_content_provider(
+      "text/event-stream", [write = std::move(write), end = std::move(end)](size_t, httplib::DataSink& sink) mutable {
+        bool told = false;
+        auto next = [&](JobEvent* ev) {
+          if (told) return false;
+          *ev = end;
+          return told = true;
+        };
+        if (!write(sink, next)) return false;
+        sink.done();
+        return true;
+      });
+}
+
 void handle_responses(Server* s, ResponseStore* store, const httplib::Request& req, httplib::Response& res) {
   const RequestLog::Arrival arrival;
   ojson body;
   if (!read_body(*s, req, res, &body)) return;
-  std::string err, missing;
-  bool background = false, keep = true, parallel_tool_calls = true, stream = false;
-  if (!read_optional_bool(body, "background", &background, &err) ||
-      !read_optional_bool(body, "store", &keep, &err) ||
-      !read_optional_bool(body, "parallel_tool_calls", &parallel_tool_calls, &err) ||
-      !read_optional_bool(body, "stream", &stream, &err))
-    return send_openai_error(res, 400, err);
-  if (background) return send_openai_error(res, 400, "background responses are not supported");
-  for (const char* key : {"conversation", "prompt"})
-    if (body.contains(key) && !body[key].is_null())
-      return send_openai_error(res, 400, std::string(key) + " is not supported");
-
-  // The conversation: the responses this one continues, then its input.
-  std::string previous, instructions;
-  if (!read_optional_string(body, "previous_response_id", &previous, &err) ||
-      !read_optional_string(body, "instructions", &instructions, &err))
-    return send_openai_error(res, 400, err);
-  ojson items = ojson::array();
-  if (!previous.empty() && !store->conversation(previous, &items, &missing))
-    return send_openai_error(res, 400, "previous response '" + missing + "' not found (not stored, or dropped)");
-  auto supplied = body.find("input");
-  if (supplied == body.end() || (!supplied->is_string() && !supplied->is_array()))
-    return send_openai_error(res, 400, "input must be a string or a list of items");
-  ojson wrapped;
-  if (supplied->is_string()) wrapped = ojson::array({{{"type", "message"}, {"role", "user"}, {"content", *supplied}}});
-  ojson& input = supplied->is_array() ? *supplied : wrapped;
-  // Borrow input items into the combined array without deep-copying, then move them back so body stays intact for
-  // the request log and ResponseStore persistence.
-  const size_t history_size = items.size();
-  if (!previous.empty()) {
-    auto& combined = items.get_ref<ojson::array_t&>();
-    combined.reserve(history_size + input.size());
-    for (auto& i : input) combined.push_back(std::move(i));
-  }
-
   Request in;
   in.label = "responses";
   in.session_key = session_key(req, &body);
   in.conversation_id = conversation_id(req, in.session_key, ConversationScope::kResponses);
   in.join_leading_system = true;
-  ResponsesNamespaces namespaces;
-  if (!messages_from_responses(instructions, previous.empty() ? input : items, &in.messages, &err,
-                               document_options(s)))
-    return send_openai_error(res, 400, err);
-  if (!previous.empty()) {
-    auto& combined = items.get_ref<ojson::array_t&>();
-    for (size_t k = 0; k < input.size(); ++k) input[k] = std::move(combined[history_size + k]);
-    items = ojson();  // release copied history items before admission wait
-  }
-  if (body.contains("tools") && !tools_from_responses(body["tools"], &in.tools, &err, &namespaces))
-    return send_openai_error(res, 400, err);
-  if (!rules_from_responses(body, in.tools, &in.rules, &err, namespaces)) return send_openai_error(res, 400, err);
-  if (in.rules.tools == ReplyRules::kNone) in.tools.clear();  // as if none were offered
-
-  // Thinking: reasoning.effort "none" turns it off; chat_template_kwargs as in chat completions.
-  ojson request_kwargs = ojson::object();
-  ojson effort = nullptr;
-  if (const auto r_it = body.find("reasoning"); r_it != body.end() && !r_it->is_null()) {
-    if (!r_it->is_object()) return send_openai_error(res, 400, "reasoning must be an object");
-    if (const auto e_it = r_it->find("effort"); e_it != r_it->end() && !e_it->is_null()) {
-      if (!read_reasoning_effort(*e_it, "reasoning.effort", &effort, &request_kwargs, &err))
-        return send_openai_error(res, 400, err);
-    }
-  }
-  if (!read_chat_options(body, s->cfg.chat_defaults, request_kwargs, &in.chat_options, &err))
-    return send_openai_error(res, 400, err);
-  if (!read_optional_token_limit(body, "max_output_tokens", false, nullptr, &in.gen.max_new_tokens, &err))
-    return send_openai_error(res, 400, err);
-  if (body.contains("stop") && !read_stop(body["stop"], &in.gen.stop, &err)) return send_openai_error(res, 400, err);
-  if (!read_ignore_eos(body, &in, &err)) return send_openai_error(res, 400, err);
-
-  bool encrypted = false;
-  if (const auto inc = body.find("include"); inc != body.end() && !inc->is_null()) {
-    if (!inc->is_array()) return send_openai_error(res, 400, "include must be a list of strings");
-    for (const auto& i : *inc) {
-      if (!i.is_string()) return send_openai_error(res, 400, "include must be a list of strings");
-      encrypted |= i == "reasoning.encrypted_content";
-    }
-  }
-  if (const auto md = body.find("metadata"); md != body.end() && !md->is_null() && !md->is_object())
-    return send_openai_error(res, 400, "metadata must be an object");
+  ResponsesAsk ask;
+  std::string err;
+  if (!read_responses_request(s, store, &body, &ask, &in, &err)) return send_openai_error(res, 400, err);
 
   AdmittedJob ad;
   std::optional<JobEvent> replaced;  // its end, when a newer request replaced it before it started
@@ -409,53 +478,25 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
     if (superseded_as_cancelled(&end)) replaced = std::move(end);
     else send_job_error(out, ev);
   };
-  if (!admit_job(s, res, std::move(in), "responses", "resp_", stream, body, arrival, false, false, refused, &ad) &&
+  if (!admit_job(s, res, std::move(in), "responses", "resp_", ask.stream, body, arrival, false, false, refused, &ad) &&
       !replaced)
     return;
 
-  const ojson format =
-      body.contains("text") && body["text"].is_object() && body["text"].contains("format") &&
-              !body["text"]["format"].is_null()
-          ? body["text"]["format"]
-          : ojson{{"type", "text"}};
-  ojson r = {{"id", ad.id},
-             {"object", "response"},
-             {"created_at", unix_now()},
-             {"status", "in_progress"},
-             {"background", false},
-             {"error", nullptr},
-             {"incomplete_details", nullptr},
-             {"instructions", str_or_null(instructions)},
-             {"max_output_tokens", body.contains("max_output_tokens") ? body["max_output_tokens"] : ojson(nullptr)},
-             {"max_tool_calls", nullptr},
-             {"model", ad.served.name},
-             {"output", ojson::array()},
-             {"parallel_tool_calls", parallel_tool_calls},
-             {"previous_response_id", str_or_null(previous)},
-             {"reasoning", {{"effort", effort}, {"summary", nullptr}}},
-             {"store", keep},
-             {"temperature", ad.sampling.temperature},
-             {"text", {{"format", format}}},
-             {"tool_choice",
-              body.contains("tool_choice") && !body["tool_choice"].is_null() ? body["tool_choice"] : ojson("auto")},
-             {"tools", body.contains("tools") && body["tools"].is_array() ? body["tools"] : ojson::array()},
-             {"top_p", ad.sampling.top_p},
-             {"truncation", "disabled"},
-             {"usage", nullptr},
-             {"user", nullptr},
-             {"metadata", body.contains("metadata") && body["metadata"].is_object() ? body["metadata"]
-                                                                                       : ojson::object()}};
-
+  ojson r = response_json(body, ask, ad);
   std::shared_ptr<Scheduler> sched = ad.served.sched;
   // The request log has read the original body. Only a persisted response still needs its own input.
   ResponseWriter::Store store_response;
-  if (keep)
-    store_response = [store, previous, input = std::move(input)](ojson done) mutable {
+  if (ask.keep) {
+    ojson& input = body["input"];
+    store_response = [store, previous = ask.previous,
+                      input = input.is_array() ? std::move(input)
+                                               : ojson::array({text_item(std::move(input))})](ojson done) mutable {
       store->put({std::move(done), stored_input(std::move(input)), previous});
     };
+  }
 
-  if (!stream) {
-    ResponseWriter out(nullptr, std::move(r), encrypted, namespaces, *sched, nullptr);
+  if (!ask.stream) {
+    ResponseWriter out(nullptr, std::move(r), ask.encrypted, ask.namespaces, *sched, nullptr);
     JobEvent end = replaced ? std::move(*replaced) : collect_events(ad.job, req, ad.rec.get(), [&](JobEvent& ev) {
       if (ev.kind == JobEvent::kReasoning) out.reasoning(ev.text);
       else if (ev.kind == JobEvent::kContent) out.content(ev);
@@ -471,27 +512,13 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
     return;
   }
 
-  auto write_stream = [r = std::move(r), encrypted, sched, store_response = std::move(store_response),
-                       namespaces = std::move(namespaces)](httplib::DataSink& sink, auto& next) mutable {
-    ResponseWriter out(&sink, std::move(r), encrypted, namespaces, *sched, std::move(store_response));
+  auto write_stream = [r = std::move(r), ask = std::move(ask), sched,
+                       store_response = std::move(store_response)](httplib::DataSink& sink, auto& next) mutable {
+    ResponseWriter out(&sink, std::move(r), ask.encrypted, ask.namespaces, *sched, std::move(store_response));
     return out.begin() && write_reply(next, out);
   };
-  if (!replaced) return stream_events(res, ad.job, sched, ad.rec, kKeepAlive, std::move(write_stream));
-  // Replaced before it started: the job has ended, its end the only event the stream has to tell.
-  res.set_header("Cache-Control", "no-cache");
-  res.set_chunked_content_provider(
-      "text/event-stream",
-      [write_stream = std::move(write_stream), end = std::move(*replaced)](size_t, httplib::DataSink& sink) mutable {
-        bool told = false;
-        auto next = [&](JobEvent* ev) {
-          if (told) return false;
-          *ev = end;
-          return told = true;
-        };
-        if (!write_stream(sink, next)) return false;
-        sink.done();
-        return true;
-      });
+  if (replaced) return stream_end(res, std::move(*replaced), std::move(write_stream));
+  stream_events(res, ad.job, sched, ad.rec, kKeepAlive, std::move(write_stream));
 }
 
 }  // namespace
