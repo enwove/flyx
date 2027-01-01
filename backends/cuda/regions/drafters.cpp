@@ -566,7 +566,7 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
       pick(i, sd.mg);
     });
   }
-  settle_experts(mp);  // its last transfers finish before the verification pass uses the shared cache
+  mres.experts_moving.finish(s->experts_out, st);  // before the verification pass uses the shared cache
 }
 
 // EAGLE-4: one layer a draft step from (h, the token before), see python/reference/flyx_ref/eagle4.py.  One step of

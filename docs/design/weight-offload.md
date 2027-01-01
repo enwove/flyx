@@ -858,15 +858,21 @@ routes move about so holds more experts than one whose routes keep to a few, and
 
 An empty slot can receive the incoming bytes directly. These moves come first, so only later moves need a place
 in the cache's room, a few experts' bytes beside the slots. The layer's address table points at the incoming
-bytes while each outgoing expert remains readable in its slot until the round ends. Three copy steps follow:
+bytes while each outgoing expert remains readable in its slot until the move settles. Three copy steps follow:
 
 1. `expert_cache_in` brings the missing experts to the vacancies or the room, on a stream of its own, the gate and
    up planes of all of them first (an expert's object holds them ahead of its down planes).
 2. `expert_cache_out`, after the layer's down GEMM and on a third stream, takes the experts that leave, where they have
    no host copy, to the host places the new ones came from. If every slot was vacant or had a host copy, the
    kernel still marks the moves complete for settlement but skips the walk over chunks and the host write fence.
-3. `expert_cache_settle`, once at the round's end, copies the room's experts to their slots and changes the tables of
-   every layer that got or gave one.
+3. `expert_cache_settle` copies the room's experts to their slots and changes the tables of every layer that got or
+   gave one.
+
+The pass batches visits separately for each cache. Before a visit, `ExpertMoves` reserves room for at most one
+miss per routed pair, capped by the layer's expert count. This bound holds on every graph replay without reading
+routes back from the GPU. If the next visit would exceed the room or revisit a layer, the pass joins the outstanding
+copies and settles that cache first. This lets later layers reuse the room even when earlier ones missed often.
+A visit wider than the room runs alone. The pass settles all remaining moves at its end.
 
 The layer's GEMMs wait for none of them. They start on the experts that are there, and a block that comes to one still
 on its way waits for the part it reads (`expert_group_base` in `kernels/expert_base.cuh`): the copy clears a flag as the

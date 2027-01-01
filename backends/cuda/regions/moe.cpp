@@ -323,7 +323,7 @@ struct MoeRun {
   const bool latent = f.latent > 0;
   const int Hx = f.expert_in();
   // The plan follows the router. The down GEMM precedes eviction on both the direct and split paths.
-  // With side streams the GEMMs wait for individual experts and the pass settles copies at its end.
+  // With side streams the GEMMs wait for individual experts and the pass settles copies in batches.
   const bool cache_runs = ps.round && f.paged_cache && R * K <= kExpertCachePairs;
   const bool cache_beside = cache_runs && experts_move_beside(ps);
   // Whether the plan leaves some of the experts it misses to the CPU (expert_cache_plan_split), which computes them
@@ -819,11 +819,7 @@ void MoeRun::route_experts(const float* r_rows) {
 }
 
 void MoeRun::experts_in() {
-  if (cache_beside) {
-    // (a layer the pass has visited before: a loop's, or an MTP's at its last step)
-    const auto& moving = ps.res->experts_moving;
-    if (std::find(moving.begin(), moving.end(), f.paged_cache) != moving.end()) settle_experts(ps);
-  }
+  if (cache_beside) ps.res->experts_moving.reserve(*f.paged_cache, R * K, s->experts_out, st);
   if (splits_misses()) {
     const int share = s->m->opt.expert_cache_cpu_share;
     const ExpertCacheSplit split{rv.b.hybrid_box, rv.b.hybrid_visit, f.paged_cache_handed,
@@ -847,7 +843,6 @@ void MoeRun::experts_out() {
   fork_side(s->experts_out, st);
   join_side(s->experts_in, s->experts_out.st);
   expert_cache_out(*f.paged_cache, s->experts_out.st);
-  ps.res->experts_moving.push_back(f.paged_cache);
 }
 
 void MoeRun::place_shared_expert() {

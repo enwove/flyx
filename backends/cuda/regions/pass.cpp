@@ -518,7 +518,7 @@ class NodeRun {
   void finish() {
     if (state_.ple_fetch) s_->ple_prefetch.end_pass(cur_);
     join(&state_.expert_work, s_->expert_side);
-    settle_experts(cur_);
+    state_.experts_moving.finish(s_->experts_out, cur_.v.L.st);
     join(&state_.ahead_work, s_->ahead_side);
     join(&state_.fold_work, s_->fold_side);
     kept_context_join(ps_);
@@ -917,15 +917,34 @@ bool experts_move_beside(const Pass& ps) {
   return ps.round && !ps.batch && ps.res && ps.s->experts_in.st && ps.v.L.st == ps.s->st;
 }
 
-void settle_experts(const Pass& ps) {
-  if (!ps.res || ps.res->experts_moving.empty()) return;
-  const cudaStream_t st = ps.v.L.st;
-  const SideStream& side = ps.s->experts_out;
-  end_side(side);
-  join_side(side, st);
-  std::map<const ExpertCacheHead*, const ExpertCacheTables*> caches;
-  for (const ExpertCacheTables* t : std::exchange(ps.res->experts_moving, {})) caches.emplace(t->head, t);
-  for (const auto& [head, t] : caches) expert_cache_settle(*t, st);
+static void join_expert_copies(const SideStream& out, cudaStream_t st) {
+  end_side(out);
+  join_side(out, st);
+  drop_side_tail(out);  // the next writeback forks from st again
+}
+
+void ExpertMoves::reserve(const ExpertCacheTables& t, int pairs, const SideStream& out, cudaStream_t st) {
+  Batch& batch = pending_[t.head];
+  auto& layers = batch.layers;
+  // Bound distinct misses without reading routes back during capture. A single wider visit can still use
+  // the whole room and read the excess in place. A loop or MTP must settle before reusing a layer's visit.
+  const int most = std::min(pairs, t.experts);
+  if (!layers.empty() && (batch.reserved + most > t.room_experts ||
+                          std::find(layers.begin(), layers.end(), &t) != layers.end())) {
+    join_expert_copies(out, st);
+    expert_cache_settle(t, st);
+    layers.clear();
+    batch.reserved = 0;
+  }
+  layers.push_back(&t);
+  batch.reserved += most;
+}
+
+void ExpertMoves::finish(const SideStream& out, cudaStream_t st) {
+  if (pending_.empty()) return;
+  join_expert_copies(out, st);
+  for (const auto& [head, batch] : pending_) expert_cache_settle(*batch.layers.front(), st);
+  pending_.clear();
 }
 
 void draft_step_range(const Pass& ps, int start, int end) {
