@@ -302,9 +302,9 @@ static void qsa_round_index_beside(const Pass& ps, const AttnBlock& a, const Lau
   const Scratch side_scr = side_scratch(*L.scratch);
   launch_beside(*L.side, L, &side_scr, [&](const Launch& on) {
     gemm_presplit(a.index_in, width, H, ps.v.b.index_proj, width, R, false, on);
-    qsa_write_index(ix, ps.v.b.index_proj, cache, R, s->P, nullptr, on.st, &on);
-    qsa_score_and_select(ix, ps.v.b.index_proj, cache, 0, R, s->index_scores, tiling.stride, s->index_selected, s->P,
-                         nullptr, on.st, false, s->index_select_scratch, &on);
+    qsa_write_index(ix, ps.v.b.index_proj, cache, R, s->P, nullptr, on);
+    qsa_score_and_select(ix, ps.v.b.index_proj, cache, {0, R, s->P},
+                         {s->index_scores, tiling.stride, s->index_selected, s->index_select_scratch}, on);
   });
 }
 
@@ -319,15 +319,15 @@ bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld
   const float* gate = a.gate ? proj + a.gate_off() : nullptr;
   if (index_beside) {
     join_side(*L.side, L.st);
-    qsa_selected_attention(ix, s->index_selected, q, kb.ref(), nh, nkv, hd, gate, ld_proj, out, 0, R, s->P, nullptr,
-                           L.st, part, kQsaDecodeSplits, false, nullptr, {}, {}, qsa_decode_tc(L), &L, stage_q8, R);
+    qsa_selected_attention(ix, s->index_selected, {q, kb.ref(), nh, nkv, hd, gate, ld_proj, out},
+                           {0, R, s->P, nullptr, R}, {part, kQsaDecodeSplits, false, qsa_decode_tc(L), stage_q8}, L);
     return stage_q8;
   }
   const QsaPassTiling tiling = round_tiling(ps, ix);
-  indexed_attention(ix, index_proj, s->index_bufs.at(a.index_state).ref(), s->index_scores, tiling.stride,
-                    s->index_selected, q, kb.ref(), nh, nkv, hd, gate, ld_proj, out, R, s->P, nullptr, L.st,
-                    tiling.score_tile, part, kQsaDecodeSplits, false, s->index_select_scratch, nullptr,
-                    qsa_decode_tc(L), tiling.attend_tile, &L, stage_q8);
+  indexed_attention(ix, index_proj, s->index_bufs.at(a.index_state).ref(),
+                    {s->index_scores, tiling.stride, s->index_selected, s->index_select_scratch, tiling.score_tile},
+                    {q, kb.ref(), nh, nkv, hd, gate, ld_proj, out}, R, s->P, nullptr,
+                    {part, kQsaDecodeSplits, false, qsa_decode_tc(L), stage_q8}, L, tiling.attend_tile);
   return stage_q8;
 }
 
@@ -626,7 +626,7 @@ struct Attn {
     const bool staged = dense == 0 && groups_stage_q8(ix, tensor_cores, max_splits);
     // A round's launches are programmatic dependents; a prompt pass's tensor-core kernels take L for its options
     // and its 8-bit rows only (launched in order on st).
-    const Launch* const on = ps.round || tensor_cores ? &L : nullptr;
+    const Launch on = ps.round || tensor_cores ? L : Launch{st};
     // A prompt pass's selections are in its workspace, every row's (its attention one launch); a round's are the
     // session's.
     int* const selected = ps.round ? s->index_selected : rv.b.index_selected;
@@ -647,23 +647,25 @@ struct Attn {
         ew.window = qsa->exact_window;
         ew.host_store = qsa->host_store;
       }
-      qsa_write_index(ix, rv.b.index_proj, cache, R, P, nullptr, st);
+      qsa_write_index(ix, rv.b.index_proj, cache, R, P, nullptr, Launch{st});
       qsa_stage_map(s->m->qsa_stage_map, qsa->sink, stage_hi, a.group, st);
-      qsa_score_and_select(ix, rv.b.index_proj, cache, 0, R, s->index_scores, tiling.stride, selected, P, nullptr, st,
-                           tensor_cores, s->index_select_scratch, on, tiling.score_tile);
+      qsa_score_and_select(ix, rv.b.index_proj, cache, {0, R, P},
+                           {s->index_scores, tiling.stride, selected, s->index_select_scratch, tiling.score_tile}, on,
+                           tensor_cores);
       s->qsa_stage_wait(st);
       if (stage_hi > s->position) qsa_stage_round(*qsa, s->m->qsa_stage_kv[slot], kv, s->position, stage_hi, st);
-      qsa_selected_attention(ix, selected, rv.b.qbuf, kv, nh, nkv, hd, gate, rv.ld_proj, rv.b.act, 0, R, P, nullptr, st,
-                             rv.b.part, max_splits, tensor_cores, s->m->qsa_stage_map, s->m->qsa_stage_kv[slot], ew,
-                             decode_tc, on, staged, R);
+      qsa_selected_attention(ix, selected, {rv.b.qbuf, kv, nh, nkv, hd, gate, rv.ld_proj, rv.b.act},
+                             {0, R, P, nullptr, R}, {rv.b.part, max_splits, tensor_cores, decode_tc, staged}, on,
+                             {s->m->qsa_stage_map, s->m->qsa_stage_kv[slot], ew});
       s->qsa_stage_after(st);
     } else {
       const size_t at = size_t(dense);
-      indexed_attention(ix, rv.b.index_proj + at * index_width, cache, s->index_scores, tiling.stride, selected,
-                        rv.b.qbuf + at * q_dim, kv, nh, nkv, hd, gate ? gate + at * rv.ld_proj : nullptr, rv.ld_proj,
-                        rv.b.act + at * q_dim, R - dense, P, tree, st, tiling.score_tile, rv.b.part, max_splits,
-                        tensor_cores, s->index_select_scratch, qsa, decode_tc, tiling.attend_tile, on, staged,
-                        s->position + dense);
+      indexed_attention(ix, rv.b.index_proj + at * index_width, cache,
+                        {s->index_scores, tiling.stride, selected, s->index_select_scratch, tiling.score_tile},
+                        {rv.b.qbuf + at * q_dim, kv, nh, nkv, hd, gate ? gate + at * rv.ld_proj : nullptr, rv.ld_proj,
+                         rv.b.act + at * q_dim},
+                        R - dense, P, tree, {rv.b.part, max_splits, tensor_cores, decode_tc, staged}, on,
+                        tiling.attend_tile, qsa, s->position + dense);
     }
     return staged;
   }
@@ -683,7 +685,7 @@ struct Attn {
     return causal ? std::clamp((a.budget / a.group + 1) * a.group - 1 - s->position, 0, R) : 0;
   }
   void attend_dense(const SparseIndex& ix, const IndexCache& cache, int rows) {
-    index_keys(ix, rv.b.index_proj, cache, rows, s->P, st);
+    qsa_write_index(ix, rv.b.index_proj, cache, rows, s->P, nullptr, Launch{st});
     const float scale = 1.f / std::sqrt(float(hd));
     const bool tensor_cores = !L.round_rows && opts(L).attention != kAttnSplit;
     if (!tensor_cores || !attention_flash(rv.b.qbuf, kb.ref(), nh, nkv, hd, rows, scale, s->P, gate, rv.ld_proj,

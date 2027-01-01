@@ -38,7 +38,7 @@ std::string refusal(const flyx_bmodel* m, const AttnBlock& a) {
   if (!a.kv_shared && a.q_norm.w && (a.q_norm.offset != a.k_norm.offset || a.q_norm.eps != a.k_norm.eps))
     return "the attention prep takes one offset and eps for the q and k norms";
   // attn_layer's indexed path (a QSA layer's) attends over the block's own cache at 1 / sqrt(hd), its index keys
-  // turned by rope_table's factors, and adds o straight to x; its kernels (indexed_attention.cu) have the instances
+  // turned by rope_table's factors, and adds o straight to x; its kernels (launchers/qsa.cuh) have the instances
   // of qsa_attention_fits alone, and run another head dim on the strides of 256
   if (a.index_state >= 0 && !qsa_attention_fits(a.hd))
     return "a sparse attention block of head dim " + std::to_string(a.hd) + ", which its kernels do not take" +

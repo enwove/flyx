@@ -3,6 +3,8 @@
 // under 4 query heads (NemoChonk's; 8 too in a build with the tuning candidates), and the positions each row keeps,
 // selected without storing its scores.
 #include <algorithm>
+#include <climits>
+#include <cstdint>
 #include <cmath>
 #include <stdexcept>
 #include <type_traits>
@@ -626,45 +628,43 @@ void launch_select(const SparseIndex& ix, const float* proj, const IndexCache& c
 }  // namespace
 
 bool dsa_fp8_takes(const SparseIndex& ix, const float* proj, const IndexCache& cache, const TreeRows* tree,
-                   bool prefill_tc, const Launch* L) {
-  return L && opts(*L).flash_fp8 && prefill_tc && !tree && ix.mode == FLYX_INDEX_DSA && ix.group == 1 &&
-         ix.dim == kDims && heads_compiled(ix.heads) && cache.prec == kIndexFp16 &&
-         reinterpret_cast<uintptr_t>(proj) % 16 == 0;
+                   bool tensor_cores, const Launch& L) {
+  return opts(L).flash_fp8 && tensor_cores && !tree && ix.mode == FLYX_INDEX_DSA && ix.group == 1 && ix.dim == kDims &&
+         heads_compiled(ix.heads) && cache.prec == kIndexFp16 && reinterpret_cast<uintptr_t>(proj) % 16 == 0;
 }
 
-void dsa_fp8_scores(const SparseIndex& ix, const float* proj, const IndexCache& cache, int first, int n, float* scores,
-                    int stride, const DevParams* p, cudaStream_t st) {
+void dsa_fp8_scores(const SparseIndex& ix, const float* proj, const IndexCache& cache, const QsaRows& rows,
+                    float* scores, int stride, cudaStream_t st) {
   with_heads(ix.heads, [&](auto h) {
-    launch_scores<decltype(h)::value, kDense>(ix, proj, cache.groups, first, n, scores, stride, stride, nullptr, p, st);
+    launch_scores<decltype(h)::value, kDense>(ix, proj, cache.groups, rows.first, rows.n, scores, stride, stride,
+                                              nullptr, rows.p, st);
   });
 }
 
-bool dsa_fp8_select(const SparseIndex& ix, const float* proj, const IndexCache& cache, int first, int n, float* work,
-                    size_t floats, int stride, int* selected, const DevParams* p, cudaStream_t st, void* key_scratch,
-                    size_t key_bytes) {
-  if (ix.keep > kMaxKeep || stride > int(kLastIndex)) return false;
+bool dsa_fp8_select(const SparseIndex& ix, const float* proj, const IndexCache& cache, const QsaRows& rows,
+                    const QsaPicks& to, size_t floats, cudaStream_t st) {
+  if (ix.keep > kMaxKeep || to.stride > int(kLastIndex)) return false;
+  const int n = rows.n;
   const int fit =
       int(std::min({floats / (kRowFloats + sizeof(RowList) / sizeof(float)), size_t(n), size_t(kLaunchRows)}));
   if (fit < 1) return false;
   const int block = kWarps * 16 / ix.heads;  // launches of whole blocks' rows, about as many each
-  const int tiles = ceil_div(stride, kKeys);
-  const bool pack = n > block && key_scratch && reinterpret_cast<uintptr_t>(key_scratch) % 16 == 0 &&
-                    key_bytes >= size_t(tiles) * kTileBytes;
+  const int tiles = ceil_div(to.stride, kKeys);
+  const bool pack = n > block && to.keys && reinterpret_cast<uintptr_t>(to.keys) % 16 == 0 &&
+                    to.key_bytes >= size_t(tiles) * kTileBytes;
   if (pack)
-    k_dsa_fp8_pack<<<tiles, 256, 0, st>>>(static_cast<const kv16*>(cache.groups),
-                                          static_cast<unsigned char*>(key_scratch), first + n, p);
+    k_dsa_fp8_pack<<<tiles, 256, 0, st>>>(static_cast<const kv16*>(cache.groups), static_cast<unsigned char*>(to.keys),
+                                          rows.first + n, rows.p);
   const int most = fit >= n ? n : fit >= block ? fit / block * block : fit;
   const int launches = ceil_div(n, most), even = ceil_div(n, launches);
   const int tile = most >= block ? std::min(most, ceil_div(even, block) * block) : even;
-  RowList* const lists = reinterpret_cast<RowList*>(work + size_t(tile) * kRowFloats);
-  for (int at = 0; at < n; at += tile) {
-    const int m = std::min(tile, n - at);
-    int* const to = selected + size_t(at) * ix.keep;
+  RowList* const lists = reinterpret_cast<RowList*>(to.scores + size_t(tile) * kRowFloats);
+  for (int at = 0; at < n; at += tile)
     with_heads(ix.heads, [&](auto h) {
-      launch_select<decltype(h)::value>(ix, proj, cache, first + at, m, work, stride, lists, to, p, st,
-                                        pack ? key_scratch : nullptr);
+      launch_select<decltype(h)::value>(ix, proj, cache, rows.first + at, std::min(tile, n - at), to.scores, to.stride,
+                                        lists, to.selected + size_t(at) * ix.keep, rows.p, st,
+                                        pack ? to.keys : nullptr);
     });
-  }
   return true;
 }
 
