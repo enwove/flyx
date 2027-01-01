@@ -769,6 +769,9 @@ void test_expert_cache() {
               kExpertCacheSlots - 500, 48, 4, 16, 4, kBeside, true);
   cache_trace("fewer slots than a round's experts", 3, 128, 12, 6, 4096, 8, 8, 40, kBeside, false);
   cache_trace("33 experts, one slot", 1, 33, 1, 0, 48, 1, 4, 40, kInLine, false);
+  // All four slots tie and belong to one thread. It consumes both candidates and must find the next two.
+  cache_trace("four vacancies in one plan", 1, 8, 4, 0, 48, 1, 4, 1, kInLine, true,
+              /*share=*/-1, {}, false, /*vacant=*/4);
   cache_trace("split with the CPU: a round of one row", 1, 512, 200, 200, 4096, 1, 10, 120, kInLine, false, 500);
   cache_trace("... from a captured graph, 16 rows", 1, 512, 260, 260, 2064, 16, 10, 60, kBeside, true, 400);
   cache_trace("... every miss, multiple layers", 3, 128, 42, 21, 1040, 4, 10, 60, kBeside, false, 1000);

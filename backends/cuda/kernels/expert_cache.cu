@@ -210,7 +210,9 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
       for (int b = 0; b < w; ++b) at += __popc(s_miss[b]);
       s_list[at] = uint16_t(w * 32 + lane);
     }
-    // Each thread's oldest slot; then, a victim at a time, the oldest of theirs, whose thread looks for its next.
+    // Keep a runner-up per thread. The whole block otherwise waits for the winner to rescan its slots
+    // after every fill, even when that thread never wins again.
+    uint64_t second = kNoSlot;
     const auto oldest_of_mine = [&] {
       uint64_t o = kNoSlot;
       for (int s = 4 * tid; s < slots; s += 4 * kPlanThreads) {
@@ -219,7 +221,9 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
           if (a == kTaken) return;
           // At age UINT32_MAX an occupied slot also has turn zero. Rank it after every vacant slot.
           const uint32_t rank = !a && t.slot_expert[s + i].vacant() ? 0u : a + 1;
-          o = min(o, uint64_t(rank) << 32 | uint32_t(s + i));
+          const uint64_t key = uint64_t(rank) << 32 | uint32_t(s + i);
+          second = min(second, max(o, key));
+          o = min(o, key);
         };
         take(0, turn.x), take(1, turn.y), take(2, turn.z), take(3, turn.w);
       }
@@ -227,9 +231,9 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
     };
     uint64_t own = oldest_of_mine();
     for (; fills < most; ++fills) {
-      uint64_t oldest = own;
-#pragma unroll
-      for (int o = 16; o > 0; o >>= 1) oldest = min(oldest, uint64_t(__shfl_xor_sync(~0u, oldest, o)));
+      const uint32_t rank = __reduce_min_sync(~0u, uint32_t(own >> 32));
+      const uint32_t slot = __reduce_min_sync(~0u, uint32_t(own >> 32) == rank ? uint32_t(own) : UINT32_MAX);
+      uint64_t oldest = uint64_t(rank) << 32 | slot;
       if (lane == 0) s_oldest[warp] = oldest;
       __syncthreads();
 #pragma unroll
@@ -238,8 +242,12 @@ __device__ __forceinline__ void plan_experts(const ExpertCacheTables& t, const E
       if (oldest == kNoSlot) break;
       if (own == oldest) {
         s_victim[fills] = uint16_t(oldest);
-        s_turn[uint32_t(oldest)] = kTaken;
-        own = oldest_of_mine();
+        if (fills + 1 < most) {
+          s_turn[uint32_t(oldest)] = kTaken;
+          own = second;
+          second = kNoSlot;
+          if (own == kNoSlot) own = oldest_of_mine();
+        }
       }
     }
     __syncthreads();
