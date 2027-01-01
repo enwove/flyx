@@ -868,12 +868,10 @@ struct RetiredRound {
 };
 
 auto store_round_graph(flyx_seq* s, const std::pair<const flyx_plan*, int>& key, flyx_seq::RoundGraph rg,
-                       int prefix, const GraphSize& size, uint64_t ggen, uint64_t direct_expert_epoch,
-                       const char* what, int rows) {
+                       int prefix, const GraphSize& size, uint64_t ggen, const char* what, int rows) {
   rg.copy_prefix = prefix;
   rg.bytes = size.bytes;
   rg.gather_gen = ggen;
-  rg.expert_base_epoch = direct_expert_epoch;
   rg.restart_gen = s->restart_gen;
   rg.layout_gen = s->m->layout_gen.load(std::memory_order_relaxed);
   // Allocate the map node before handing over the executable (updated or new).
@@ -922,8 +920,6 @@ bool prewarm_round_graph(flyx_seq* s) {
       if (s->graph.count(r.key)) continue;
       const uint64_t ggen = m->paged ? m->opened_epoch.load(std::memory_order_relaxed) : 0;
       const uint64_t flips = m->gather_flips.load(std::memory_order_acquire);  // ahead of the capture: plan_counted
-      uint64_t direct_expert_epoch = 0;
-      r.ps.direct_expert_epoch = &direct_expert_epoch;
       Captured c;
       GraphSize size{};
       const bool use_cond = r.device_stops;
@@ -935,7 +931,7 @@ bool prewarm_round_graph(flyx_seq* s) {
       flyx_seq::RoundGraph rg{};
       if (!instantiate(c, &rg.exec, m)) continue;
       if (cudaGraphUpload(rg.exec, s->st) != cudaSuccess) cudaGetLastError();
-      store_round_graph(s, r.key, std::move(rg), r.prefix, size, ggen, direct_expert_epoch,
+      store_round_graph(s, r.key, std::move(rg), r.prefix, size, ggen,
                         use_cond ? "prewarmed adaptive round" : "prewarmed round", r.ps.rows);
       return true;
     }
@@ -1080,8 +1076,6 @@ int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     if (it != s->graph.end() &&
         (prefix < it->second.copy_prefix || prefix - it->second.copy_prefix >= kCopyPrefixSpan ||
          it->second.gather_gen != ggen || graph_restarted(s, it->second.restart_gen, it->second.layout_gen) ||
-         (it->second.expert_base_epoch &&
-          it->second.expert_base_epoch != s->m->expert_base_epoch.load(std::memory_order_relaxed)) ||
          (!it->second.segs.empty() != segmented))) {
       if (it->second.used > s->read_no) sync_stream(s);
       flyx_seq::RoundGraph old = std::move(it->second);
@@ -1098,11 +1092,9 @@ int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       forward(ps, prefix);
       copy_ring(s);
     };
-    uint64_t direct_expert_epoch = 0;
     // A capture that found no room waits until the graphs it needs to replace could age out.
     if (it == s->graph.end() && !page_exact && s->graphs && s->seq_no >= s->graph_retry) {
       const uint64_t flips = s->m->gather_flips.load(std::memory_order_acquire);  // ahead of the capture: plan_counted
-      r.ps.direct_expert_epoch = &direct_expert_epoch;
       bool failed = false;
       // CUDA forbids host nodes (cudaLaunchHostFunc, used by pageable K/V gathers) inside conditional IF graph
       // bodies: an adaptive round that cannot stop on the device (launched as that changed) runs whole, captured as
@@ -1129,7 +1121,7 @@ int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
             flyx_seq::RoundGraph rg{};
             if (segmented ? instantiate_segmented_round(captured_segs, &rg.segs, s->m)
                           : retired.install(c, size.bytes, &rg.exec, s->m)) {
-              it = store_round_graph(s, key, std::move(rg), prefix, size, ggen, direct_expert_epoch,
+              it = store_round_graph(s, key, std::move(rg), prefix, size, ggen,
                                      segmented ? "segmented round" : (use_cond ? "adaptive round" : "round"), ps.rows);
             } else {
               failed = true;

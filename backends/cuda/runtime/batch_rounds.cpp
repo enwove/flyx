@@ -311,12 +311,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
     if (it != B.graphs.end()) {
       // A member restarted since its capture with a publish since (graph_restarted), or paged weights or K/V moved
-      // (gather_gen / expert_base_epoch):
-      // drop and capture again, as submit_round does for solo rounds.  (A graph of rows alone: one made of other
-      // kernels than these rows' too, BatchRounds::seq_kernels; its members are its holders.)
+      // (gather_gen): drop and capture again, as submit_round does for solo rounds.  (A graph of rows alone: one made
+      // of other kernels than these rows' too, BatchRounds::seq_kernels; its members are its holders.)
       bool stale = it->second.gather_gen != ggen ||
-                   (it->second.expert_base_epoch &&
-                    it->second.expert_base_epoch != m->expert_base_epoch.load(std::memory_order_relaxed)) ||
                    (rows_only && it->second.kernels != B.seq_kernels);
       for (int i = 0; i < holders && !stale; ++i)
         stale = graph_restarted(seqs[ord[i]], it->second.restart_gen[i], it->second.layout_gen);
@@ -339,11 +336,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         std::vector<flyx_seq*> members;
         for (int i = 0; i < holders; ++i) members.push_back(seqs[ord[i]]);
         bp.rows_graph = rows_only;  // (BatchPass::own_launch)
-        uint64_t direct_expert_epoch = 0;
-        bp.direct_expert_epoch = &direct_expert_epoch;
         for (flyx_seq* s : members) ++s->graph_capture_attempts;
         const bool ok = capture_graph(B.st, record, &c.graph);
-        bp.direct_expert_epoch = nullptr;
         const GraphSize size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};
         bp.rows_graph = false;
         if (own_launch_error) std::rethrow_exception(own_launch_error);
@@ -366,7 +360,6 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
           for (int i = 0; i < holders; ++i) cg.restart_gen[i] = seqs[ord[i]]->restart_gen;
           cg.layout_gen = m->layout_gen.load(std::memory_order_relaxed);
           cg.gather_gen = ggen;
-          cg.expert_base_epoch = direct_expert_epoch;
           cg.drafted = drafted;
           if (rows_only) cg.kernels = B.seq_kernels;
           it = B.graphs.emplace(key, cg).first;

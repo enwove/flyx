@@ -512,7 +512,6 @@ DraftGroups run_batch(const BatchPass& bp, BatchPart part) {
       Pass all = bp.seq[0];  // every row at once, and the block after this one, whose norm it may write
       all.rows = bp.rows;
       all.v = bp.v;
-      all.direct_expert_epoch = bp.direct_expert_epoch;
       all.res = &res_state;
       if (k + 1 < p0->nodes.size() && p0->run_block(k + 1)) {
         all.next_block = p0->run_block(k + 1);
@@ -602,8 +601,8 @@ static bool round_weights_on_device(const flyx_bmodel* m) {
   const auto placed = [m](size_t i) { return paged::is_paged_block_dense_resident(m, int(i)); };
   const auto experts_on_device = [](const Block& b) {
     const auto* f = std::get_if<MoeBlock>(&b);
-    const bool paged_experts = f && (f->described_experts || !f->paged_groups.empty());
-    return !paged_experts || (!f->paged_groups.empty() && f->paged_all_resident);
+    const bool paged_experts = f && (f->described_experts || f->in_groups());
+    return !paged_experts || (f->in_groups() && f->paged_all_resident);
   };
   for (size_t i = 0; i < m->blocks.size(); ++i)
     if (!placed(i) || !experts_on_device(m->blocks[i])) return false;
@@ -675,7 +674,6 @@ SharedRows::SharedRows(const BatchPass& round)
     : bp(round), stack(round.seq[0].s->m->batch->stack), all(round.seq[0]) {
   all.rows = bp.rows;
   all.v = bp.v;
-  all.direct_expert_epoch = bp.direct_expert_epoch;
   all.strata = kStrataNone;
   all.batch = &bp;
   res.x_cur = bp.v.b.x;

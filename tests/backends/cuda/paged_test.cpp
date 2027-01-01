@@ -3234,7 +3234,7 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
 // Streaming arena Case A6 (B1): end-to-end PagedPassScope::begin_step -> rebind_step_kv_pointers +
 // rebind_step_weight_pointers -> ~PagedPassScope restore across embed, 2 physical layers, 3 visits (including a
 // looped physical layer's 2nd visit at a DIFFERENT arena offset), a drafter context that reads the head's weights (its
-// norm), and head. Asserts kb.k/v/ks/vs, sc.win (zeroed on allocate), dense/embed/head fixups, moe.paged_groups, GPU
+// norm), and head. Asserts kb.k/v/ks/vs, sc.win (zeroed on allocate), dense/embed/head fixups, the experts' bases, GPU
 // dev_bases contents, and pass-exit restore.
 void test_stream_arena_rebind_kv_and_weights_end_to_end() {
   flyx_bmodel bm;
@@ -3489,16 +3489,13 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
     EXPECT(got_b0[0] == base_eg0[0]);  // resident group 0 stays on fixed VA
     EXPECT(got_b0[1] == rt.objects().current_device_ptr(tid_of(eg0_1)));  // streamed group 1 in arena
     EXPECT(got_b0[1] >= arena_lo && got_b0[1] < arena_hi);
-    EXPECT(moe0.paged_groups[0].gate_up.q == got_b0[0]);
-    EXPECT(moe0.paged_groups[1].gate_up.q == got_b0[1]);
+    EXPECT(moe0.gate_up.q == got_b0[0] && moe0.gate_up.n_experts == 16);
     EXPECT(read_u32(got_b0[0]) == 0xC0200000u);
     EXPECT(read_u32(got_b0[1]) == 0xC0300000u);
     // The separately stored up: its own plane in each group's object, moved with the streamed group
-    EXPECT(moe0.paged_groups[0].up.q == got_b0[0] + up_off);
-    EXPECT(moe0.paged_groups[1].up.q == got_b0[1] + up_off);
-    EXPECT(moe0.paged_groups[1].down.q == got_b0[1] + w_bytes / 2);
-    EXPECT(moe0.up.q == moe0.paged_groups[0].up.q && moe0.up.n_experts == 16);
-    EXPECT(read_u32(moe0.paged_groups[1].up.q) == 0xC0300000u + uint32_t(up_off / 4));
+    EXPECT(moe0.up.q == got_b0[0] + up_off && moe0.up.n_experts == 16);
+    EXPECT(moe0.down.q == got_b0[0] + w_bytes / 2);
+    EXPECT(read_u32(got_b0[1] + up_off) == 0xC0300000u + uint32_t(up_off / 4));
     eg0_1_ptr_v0 = got_b0[1];
     scope.end_step();
 
@@ -3517,7 +3514,7 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
     read_bases(moe1, got_b1);
     EXPECT(got_b1[0] == rt.objects().current_device_ptr(tid_of(eg1_0)));
     EXPECT(got_b1[1] == rt.objects().current_device_ptr(tid_of(eg1_1)));
-    EXPECT(moe1.paged_groups[0].up.q == nullptr && moe1.paged_groups[1].up.q == nullptr && moe1.up.q == nullptr);
+    EXPECT(moe1.gate_up.q == got_b1[0] && moe1.up.q == nullptr);
     EXPECT(read_u32(got_b1[0]) == 0xC0500000u);
     EXPECT(read_u32(got_b1[1]) == 0xC0600000u);
     scope.end_step();
@@ -3540,8 +3537,7 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
     EXPECT(p_d0 != d0_ptr_v0 || got_b0_loop[1] != eg0_1_ptr_v0);  // looped visit placed at a different arena offset!
     EXPECT(read_u32(got_b0_loop[0]) == 0xC0200000u);
     EXPECT(read_u32(got_b0_loop[1]) == 0xC0300000u);
-    EXPECT(moe0.paged_groups[1].up.q == got_b0_loop[1] + up_off);
-    EXPECT(read_u32(moe0.paged_groups[1].up.q) == 0xC0300000u + uint32_t(up_off / 4));
+    EXPECT(read_u32(got_b0_loop[1] + up_off) == 0xC0300000u + uint32_t(up_off / 4));
     scope.end_step();
 
     // Step 4: DRAFTER CONTEXT, which reads the streamed head (a target head's norm)
@@ -3578,7 +3574,7 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
   read_bases(std::get<MoeBlock>(bm.blocks[1]), rest_b1);
   EXPECT(rest_b0[0] == base_eg0[0] && rest_b0[1] == base_eg0[1]);
   EXPECT(rest_b1[0] == base_eg1[0] && rest_b1[1] == base_eg1[1]);
-  EXPECT(std::get<MoeBlock>(bm.blocks[0]).paged_groups[1].up.q == base_eg0[1] + up_off);
+  EXPECT(std::get<MoeBlock>(bm.blocks[0]).up.q == base_eg0[0] + up_off);
 }
 
 // A drafter's context that takes the target head's norm (kv_shared_mtp_context): the context step binds the head where
@@ -7380,7 +7376,7 @@ void test_paged_skeleton_materialize_and_parity() {
   EXPECT(ms->cpu_execution != nullptr);
   EXPECT(ms->cpu_execution && ms->cpu_execution->max_k() == H && ms->cpu_execution->max_n() == 2 * I);
   EXPECT(ms->paged_weights != nullptr);
-  EXPECT(std::get<MoeBlock>(ms->blocks[1]).paged_groups.size() == static_cast<size_t>(E));
+  EXPECT(std::get<MoeBlock>(ms->blocks[1]).paged_group_experts == 1);
   for (size_t i = 0; i < man.objects.size(); ++i) EXPECT(post_sk[i] == probed_sk[i]);
   {
     flyx_plan_facts pf{};
@@ -7780,7 +7776,7 @@ void test_paged_separate_gate_up(bool swap_groups) {
   };
 
   if (swap_groups) {
-    // Two sessions see the same swap. Exercise the direct bank loop in one and the device tables in the other.
+    // The round's graph reads the experts through the layer's table: a swap moves them under it.
     auto& moe = std::get<MoeBlock>(ms->blocks[1]);
     auto place = [&](int first) {
       wp.compute_target.assign(man.objects.size(), FLYX_RES_COMPUTE_GPU);
@@ -7796,36 +7792,24 @@ void test_paged_separate_gate_up(bool swap_groups) {
       ok(api->enter_decode(ms, plan.c_pass()));
       EXPECT(!moe.paged_any_pageable_cold);
     };
-    auto bank_round = [&] {
-      const int group = std::exchange(moe.paged_group_experts, 0);
-      auto logits = run1(s_cpu.get(), 0, 0);
-      moe.paged_group_experts = group;
-      return logits;
-    };
     place(0);
     const auto table_first = run1(s_gpu.get(), 0, 0);  // at position 0
-    bank_round();
     const auto table_logits = run1(s_gpu.get(), 0, 0);  // at position 1, the same graph
-    const auto bank_logits = bank_round();
-    EXPECT(s_gpu->graph_stats.captured == 1 && s_cpu->graph_stats.captured == 1);
+    EXPECT(s_gpu->graph_stats.captured == 1);
     // A recapture can update the old executable or replace it. Either way the session
     // must own and charge exactly the current graph, even after repeated restarts.
     auto one_graph = [](const flyx_seq& seq) {
       return seq.graph.size() == 1 && seq.graph.begin()->second.exec &&
              seq.graph_held == seq.graph.begin()->second.bytes;
     };
-    EXPECT(one_graph(*s_gpu) && one_graph(*s_cpu));
-    const auto* previous = moe.paged_groups.front().gate_up.q;
+    EXPECT(one_graph(*s_gpu));
+    const auto* previous = moe.gate_up.q;
     place(2);
-    EXPECT(previous != moe.paged_groups.front().gate_up.q);
-    // Within a conversation (a rewind inside the rollback window) the table readers' graph outlives the swap; the bank
-    // loop's is captured again (expert_base_epoch).
+    EXPECT(previous != moe.gate_up.q);
+    // Within a conversation (a rewind inside the rollback window) the graph outlives the swap.
     EXPECT(api->rewind(s_gpu.get(), 1, 0) == 1);
-    EXPECT(api->rewind(s_cpu.get(), 1, 0) == 1);
     EXPECT(run1(s_gpu.get(), 0, 0) == table_logits);
-    EXPECT(bank_round() == bank_logits);
-    EXPECT(s_gpu->graph_stats.captured == 1 && s_cpu->graph_stats.captured == 2);
-    EXPECT(one_graph(*s_cpu));
+    EXPECT(s_gpu->graph_stats.captured == 1);
     // A restart with a publish since the capture captures every graph again, though no epoch moved (graph_restarted,
     // #431), the one captured at position 0 included: a rewind to 0, the swap's publish since.
     EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);

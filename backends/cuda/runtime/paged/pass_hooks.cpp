@@ -429,9 +429,9 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
         pass_peak_ws_bytes_ = std::max(pass_peak_ws_bytes_, st_entry.workspace_bytes);
         pass_peak_lent_bytes_ = std::max(pass_peak_lent_bytes_, m_->paged->device_pool().lent_bytes());
       }
-      // Refresh this step's paged K/V, ShortConv, and streamed weight pointers (expert_group dev_bases +
-      // paged_groups, dense_weights, embed_weights, head_weights) from ObjectTable so kernels read the
-      // active streaming-arena addresses (or fixed VA when resident).
+      // Refresh this step's paged K/V, ShortConv, and streamed weight pointers (expert_group dev_bases,
+      // dense_weights, embed_weights, head_weights) from ObjectTable so kernels read the active streaming-arena
+      // addresses (or fixed VA when resident).
       if (seq_ && kind == FLYX_RES_STEP_LAYER && visit >= 0) {
         rebind_step_kv_pointers(m_, seq_, visit);
       }

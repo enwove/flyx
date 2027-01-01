@@ -939,7 +939,6 @@ struct BatchRounds {
     uint64_t restart_gen[FLYX_MAX_ROWS]{};    // each sequence's restart_gen at capture (BatchKey::seqs' order)
     uint64_t layout_gen = 0;                  // m->layout_gen at capture
     uint64_t gather_gen = 0;                  // m->opened_epoch at capture (paged weights or K/V relayout)
-    uint64_t expert_base_epoch = 0;           // non-zero when a direct paged group loop baked host group bases
     DraftGroups drafted{};  // run_batch's of the round it holds (a graph of a whole round: its drafting too)
     std::vector<signed char> kernels{};  // a graph of rows alone: BatchRounds::seq_kernels of the round it was made of
   };
@@ -1235,10 +1234,6 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::SlabSink* slab_sink = nullptr;
   std::unique_ptr<flyx::cuda::SkeletonData, flyx::cuda::SkeletonDataDeleter> skeleton;
   bool paged_any_pageable_decode = false;  // true when active decode plan has >= 1 PageablePool cold expert_group
-  // True when such a group, or the decode expert cache, is in a layer whose prompt GEMMs do not all read the group
-  // tables (paged_pass_reads_tables): a pass on that layout could not find its experts, and seq_limits takes no prompt
-  // there.
-  bool paged_pass_unread = false;
   bool paged_any_cpu_decode = false;       // true when active decode plan binds >= 1 CPU-computed cold expert layer
   // True when the active decode plan's rounds may split a cached layer's misses with the CPU
   // (MoeBlock::paged_cache_handed): the plan leaves the CPU nothing, and rounds of several sequences run as ever.
@@ -1401,7 +1396,6 @@ struct flyx_bmodel : ModelAllocations {
   // close_model's report.
   std::atomic<uint64_t> bound_passes{0}, bound_ws_bytes{0}, bound_bufs_bytes{0};
   std::atomic<int32_t> bound_pass_rows{0};
-  std::atomic<uint64_t> expert_base_epoch{1};  // group addresses; zero denotes a graph using only device tables
   std::atomic<uint64_t> opened_epoch{0};  // ABI 90: backend-owned monotonic epoch assigned on open / residency change
   // Moves at every call that may change what is bound (reserve_resources, place_weights, enter_prefill, enter_decode),
   // failed ones included, with residency_mu held exclusively: a session's graphs captured before its restart are
@@ -1908,7 +1902,6 @@ struct flyx_seq {
     size_t bytes = 0;             // what it takes at most (graph_size), in graph_held
     unsigned long long used = 0;  // its last launch's seq_no
     uint64_t gather_gen = 0;      // opened_epoch when this graph was captured
-    uint64_t expert_base_epoch = 0;
     uint64_t restart_gen = 0;     // the session's restart_gen when this graph was captured
     uint64_t layout_gen = 0;      // the model's layout_gen when this graph was captured
 
@@ -2685,7 +2678,6 @@ struct Pass {
   // A prefill pass the plan returns to the decode layout after (flyx_prefill_input::return_to_decode, ABI 112): only
   // it starts the tail-of-pass decode preload.  False for every other pass, probes and calibration included.
   bool return_to_decode = false;
-  uint64_t* direct_expert_epoch = nullptr;  // shared by every branch of a round graph during capture
   const CaptureRun* capture = nullptr;      // prefill activation capture (null: disabled, zero overhead)
   const ScoreRun* score = nullptr;          // prefill teacher-forcing scoring (null: disabled, zero overhead)
   bool want_logprobs = false;               // compute logprobs_rows + gather_accepted_logprobs (ABI 145)
@@ -2713,11 +2705,6 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs);
 // in one gate|up matrix without biases or adapters, and GEMMs the prompt MMQ kernel runs for every bank with float32
 // down pairs (moe_pass_mmq_weights, moe_blocks_pairs16).
 bool paged_pass_gather_layer(const flyx_bmodel* m, const MoeBlock& f);
-// Whether MoE block f's prompt passes read every expert through the group tables, as far as the model and the options
-// decide it: paged experts without adapters, whose GEMMs are the prompt MMQ kernel's (moe_pass_mmq_weights) or
-// NVFP4's without biases, the MXFP4 pass kernel's, or bf16 rows'.  A pass on a decode layout finds the experts its
-// rounds moved, and stages the pageable groups its rows route to, in those tables alone (MoeRun::stage_pageable).
-bool paged_pass_reads_tables(const flyx_bmodel* m, const MoeBlock& f);
 // Whether a prompt pass of `rows` rows on MoE block f copies its experts off the device into its sequence's ring
 // (regions/paged_pass_gather.h), as far as the model, the options and the bound layout decide it:
 // paged_pass_gather_layer, more than FLYX_MAX_ROWS rows, and experts the layout leaves off the device that the GPU
@@ -2799,7 +2786,6 @@ struct BatchPass {
   std::vector<int> first;  // each sequence's first row in the batch
   RowView v;               // all the rows
   int rows = 0;
-  uint64_t* direct_expert_epoch = nullptr;  // set during graph capture if any MoE layer baked direct group bases
   // A stack of relative-position attention: this round's tables (seq_tables), the host's copy and the device's,
   // FLYX_MAX_ROWS entries a ShortConv state.
   const RelSeq *seqs = nullptr, *seqs_dev = nullptr;

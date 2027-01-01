@@ -115,24 +115,24 @@ void pack_expert_nvfp4(const uint8_t* in, size_t blocks, uint8_t* qo, uint8_t* s
   pack_expert_nvfp4_scalar(in, blocks, qo, so);
 }
 
-void PagedGroupLayout::bind(PagedExpertGroup& pg, uint8_t* base, int count) const {
-  if (count <= 0 || !base)
-    throw std::invalid_argument("PagedGroupLayout::bind: a group needs its object and its experts");
+void PagedGroupLayout::bind(MoeBlock& moe, uint8_t* base, int experts) const {
+  if (experts <= 0 || !base)
+    throw std::invalid_argument("PagedGroupLayout::bind: a layer needs its first group's object and its experts");
   const auto place = [&](const Projection& p) {
     ExpertMat mat = p.format.mat;
     const ExpertMatPlanes& has = p.format.planes;
-    mat.n_experts = count;
+    mat.n_experts = experts;
     if (has.w) mat.w = reinterpret_cast<bf16*>(base + p.at.data_off);
     if (has.q) mat.q = base + p.at.data_off;
     if (has.s) mat.s = base + p.at.scales_off;
-    if (has.blk_data) mat.blk.data = base + p.at.data_off, mat.blk.rows = count * mat.N;
+    if (has.blk_data) mat.blk.data = base + p.at.data_off, mat.blk.rows = experts * mat.N;
     if (has.blk_scales) mat.blk.scales = reinterpret_cast<const uint16_t*>(base + p.at.scales_off);
     if (has.rs) mat.rs = reinterpret_cast<float*>(base + p.at.rs_off);
     return mat;
   };
-  pg.gate_up = place(gate_up);
-  pg.up = separate ? place(up) : ExpertMat{};
-  pg.down = place(down);
+  moe.gate_up = place(gate_up);
+  moe.up = separate ? place(up) : ExpertMat{};
+  moe.down = place(down);
 }
 
 }  // namespace flyx::cuda

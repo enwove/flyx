@@ -105,22 +105,6 @@ bool upload_layer_dev_hosts(TransferLanes& lanes, ExpertLayer& el) {
   return true;
 }
 
-// The layer's whole-layer matrices (every expert, group 0's pointers): the shape and dtype the predicates and the
-// grouped kernels' tables read (ExpertGroupTable resolves each expert's group).  A separately stored up's too, so
-// moe.up never keeps the migrated MappedExpertPair's pages.
-void bind_paged_layer_mats(MoeBlock& moe, int n_experts) {
-  if (moe.paged_groups.empty()) return;
-  const auto& g0 = moe.paged_groups[0];
-  auto whole = [n_experts](ExpertMat& mat, const ExpertMat& group) {
-    mat = group;
-    mat.n_experts = n_experts;
-    if (mat.blk.data) mat.blk.rows = n_experts * mat.N;
-  };
-  whole(moe.gate_up, g0.gate_up);
-  whole(moe.down, g0.down);
-  if (moe.separate_gate_up) whole(moe.up, g0.up);
-}
-
 bool is_object_resident(const PagedRuntime& rt, int tid) {
   return rt.is_resident_object(tid);
 }

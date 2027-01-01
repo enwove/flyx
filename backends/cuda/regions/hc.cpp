@@ -57,7 +57,7 @@ bool next_reads_pass_q8(const Pass& ps, int H, int R, const Launch& L) {
     return ps.s->m->need.rel_q <= 0 && nm->body_only && !nm->post_conv && !nm->res_query && !nm->lora &&
            nm->mlp < 0 && nm->loop_rank == 0 && !nm->router_in && !nm->expert_scale && nm->hidden == H &&
            nm->shared_inter > 0 && nm->shared_gu.q8_inputs() && !lin_i8_row_f32_takes(nm->shared_gu, H, R, L) &&
-           !nm->paged_groups.empty() &&
+           nm->in_groups() &&
            moe_route_pass256_takes(ps.v.b.x, H, nm->router.round, R, nm->n_experts, H, nm->top_k, L);
   return false;
 }

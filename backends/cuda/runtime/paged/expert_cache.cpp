@@ -68,34 +68,12 @@ bool swappable(const ExpertLayer& el) {
   return true;
 }
 
-// Whether decode rounds read this matrix's experts (inputs of K) through the layer's group tables (moe_layer): the
-// blocks' rounds on 8-bit inputs, MXFP4's on bf16 ones, NVFP4's, and bf16 rows' rounds.  Any other round reads each
-// group at its own address (paged_groups), where a cached layer's experts are not.
-bool rounds_read_tables(const ExpertMatFormat& w, int K, bool biased, const Launch& round) {
-  if (w.planes.blk_data) {
-    if (w.mat.blk.mxfp8) return false;
-    return w.mat.blk.bf16 ? w.mat.blk.dtype == FLYX_DT_GGML_MXFP4 : w.mat.blk.q8;
-  }
-  if (w.planes.w) return true;
-  if (!w.planes.q) return false;
-  return moe_nvfp4_rounds_kind(round, 1) == kNvfp4RoundsQ8 ? K % 32 == 0 : !biased && K % 64 == 0;
-}
-
-bool rounds_read_tables(const flyx_bmodel* m, const MoeBlock& moe) {
-  Launch round{};
-  round.opt = &m->opt.kernels;
-  round.round_rows = true;
-  const bool biased = moe.act.bias || moe.down_b;
-  const std::vector<ExpertMatFormat> mats = expert_formats(moe);  // gate|up (or the gate), down, the up stored apart
-  for (size_t i = 0; i < mats.size(); ++i)
-    if (!rounds_read_tables(mats[i], i == 1 ? moe.inter : moe.expert_in(), biased, round)) return false;
-  return !moe.lora && round.opt->moe_tables;
-}
-
+// Whether rounds may move the layer's experts, which every GEMM finds through its table: one with adapters keeps them
+// where the plan put them.
 bool layer_takes_cache(const flyx_bmodel* m, const ExpertLayer& el) {
   return std::all_of(el.moe_blocks.begin(), el.moe_blocks.end(), [&](int b) {
     const auto& moe = std::get<MoeBlock>(m->blocks[size_t(b)]);
-    return moe.paged_group_bases_dev && moe.paged_group_experts == 1 && rounds_read_tables(m, moe);
+    return moe.paged_group_bases_dev && moe.paged_group_experts == 1 && !moe.lora;
   });
 }
 
@@ -456,7 +434,7 @@ void read_expert_cache_stats(const flyx_bmodel* m, flyx_expert_cache_stats* out)
   out->enabled = m->opt.expert_cache &&
                  std::any_of(m->blocks.begin(), m->blocks.end(), [&](const auto& b) {
                    const auto* moe = std::get_if<MoeBlock>(&b);
-                   return moe && moe->n_experts > 1 && rounds_read_tables(m, *moe);
+                   return moe && moe->n_experts > 1 && !moe->lora;
                  });
   if (!m->paged_weights) return;
   const ExpertCacheState& c = m->paged_weights->expert_cache;

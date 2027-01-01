@@ -642,22 +642,6 @@ enum RelLora { kRelLoraQ = 0, kRelLoraGate, kRelLoraRel, kRelLoraK, kRelLoraV, k
 // Sparse MoE block (Inkling-2's with AttnRes, optional cross-pass loop control, SiTU activation and post ShortConv;
 // gpt-oss's with biases and its own activation).
 struct PagedExpertLayer;
-// One paged expert_group object (Class 4) bound to a MoeBlock: fixed-VA device views (or host_read pointers)
-// for a contiguous slice of physical expert slots [first_expert, first_expert + count).
-struct PagedExpertGroup {
-  // gate_up: the stacked gate|up, or the gate where the layer stores its up apart (MoeBlock::separate_gate_up: up
-  // then holds the group's up, bound to planes of its own in the group's object).
-  ExpertMat gate_up, down, up;
-  int first_expert = 0;
-  int count = 0;
-  bool resident = false;
-  bool host_read = false;
-};
-// A separate gate or up whose rounds require the packed 8-bit table kernels (moe_grouped_blocks_takes).
-inline bool paged_separate_table_type(const ExpertMat& w) {
-  return w.packed() && w.blk.q8 && !w.blk.mxfp8 && !w.blk.mxfp8_q8 && !w.blk.bf16 &&
-         w.blk.dtype != FLYX_DT_GGML_MXFP4;
-}
 // gateless(): experts of up and down alone (FLYX_MOE_RELU2), gate_up their up [E][I] and shared_gu the shared one's.
 struct MoeBlock {
   bool gateless() const { return act.kind == FLYX_MOE_RELU2; }
@@ -713,9 +697,10 @@ struct MoeBlock {
   // (RowBufs::lora_ids, never a mapped layer's slots).  Its experts run unfused (its sublayer boundaries fused:
   // moe_layer) and on the GPU (resident or read from their mapped pages), never on the CPU.
   Adapters lora;
-  // Paged Class 4 (expert_group) state, populated by paged::bind_paged_weights:
-  // When non-empty, moe_layer executes exclusively through paged_groups.
-  std::vector<PagedExpertGroup> paged_groups;
+  // Experts in paged groups (Class 4, expert_group), populated by paged::bind_paged_weights: each group an object of
+  // paged_group_experts experts (0: none), which the kernels find through the layer's table of their addresses.
+  // gate_up, up and down then say the layer's shapes and formats, their addresses the first group's.
+  bool in_groups() const { return paged_group_experts > 0; }
   const uint8_t* const* paged_group_bases_dev = nullptr;  // device [n_groups] base ptrs (dev or host_read)
   const uint8_t* const* paged_group_hosts_dev = nullptr;  // device [n_groups] GPU-mapped host ptrs (for gather)
   const uint8_t* paged_resident_dev = nullptr;            // device [n_experts] 0/1 resident flags (for gather)

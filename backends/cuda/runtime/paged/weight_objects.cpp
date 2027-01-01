@@ -41,23 +41,24 @@ std::vector<double> normalized(std::vector<double> scores) {
   return scores;
 }
 
-// The experts each of the layer's groups holds; 0 where they differ.  Refuses groups that do not cover the layer.
+// The experts each of the layer's groups holds.  Refuses groups that differ or do not cover the layer.
 int group_experts(const ObjectTable& tbl, const std::vector<int>& tids, int layer, int n_experts) {
-  int covered = 0, each = -1;
-  bool uniform = true;
+  int covered = 0;
+  const int each = int(tbl.get(tids.front()).expert_count);
   for (int tid : tids) {
     const auto& rec = tbl.get(tid);
     const int count = int(rec.expert_count);
     if (count <= 0) throw std::logic_error("paged bind_weights: non-positive expert_count in " + rec.name);
-    if (each < 0) each = count;
-    else if (count != each) uniform = false;
+    if (count != each)
+      throw std::logic_error("paged bind_weights: " + rec.name + " holds " + std::to_string(count) +
+                             " experts, its layer's first group " + std::to_string(each));
     covered += count;
   }
   if (covered != n_experts) {
     throw std::logic_error("paged bind_weights: layer " + std::to_string(layer) + " expert_group objects cover " +
                            std::to_string(covered) + " of " + std::to_string(n_experts) + " experts");
   }
-  return uniform ? each : 0;
+  return each;
 }
 
 ExpertItem expert_item(const flyx_bmodel* m, int p, const std::vector<int>& tids,
@@ -89,7 +90,7 @@ ExpertItem expert_item(const flyx_bmodel* m, int p, const std::vector<int>& tids
   check_deferred_layer_packs(*described, "layer " + std::to_string(p));
   el.groups.resize(tids.size());
   el.group_experts = group_experts(m->paged->objects(), tids, p, el.n_experts);
-  if (el.group_experts > 0) el.layout = paged_group_layout(*described, el.group_experts);
+  el.layout = paged_group_layout(*described, el.group_experts);
   return it;
 }
 

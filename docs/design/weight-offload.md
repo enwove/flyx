@@ -702,11 +702,9 @@ rows every session keeps room for (`WorkBatch::bound_pass_rows`, the width the l
 `Engine::keep_bound_pass_rows`, so every decode layout from the load's on is priced for such a pass), and the stage a
 bound pass grows to stays inside what the plan was admitted with. That stage is device memory the decode layout's
 resident experts, and the decode expert cache's slots, do not get: a stage for `bound_rows × top_k` pairs in place of
-`round_rows × top_k`, charged in the plan's device need (`walk_device_need`) like the rounds' own. A layer whose
-prompt GEMMs do not all read the group tables (`paged_pass_reads_tables`: with adapters, expert biases, NVFP4 inputs
-that are no multiple of 64, or where MXFP4 passes take 16-bit inputs) has no table to stage into: `seq_limits` reports
-a `bound_rows` of 0 under a layout keeping pageable experts there, and a pass that reaches pageable experts any other
-way fails rather than read the placeholders.
+`round_rows × top_k`, charged in the plan's device need (`walk_device_need`) like the rounds' own. Every expert GEMM
+reads the group tables, so a staged expert is found whatever kernel the pass runs; a pass that reaches pageable experts
+it has no stage for fails rather than read the placeholders.
 
 The room is the session's own: every sequence keeps it in its memory, counted in its bytes
 (`flyx_seq_layout::bound_pass_rows`), and `seq_limits` reports its rows as `bound_rows`. It is the workspace of
@@ -838,13 +836,11 @@ bytes conservatively, since later routes may fill every slot. At the next cache 
 the slot's bytes to the physical residents, including a fill with no name change.
 
 **Which layers.** A layer takes the cache when each of its experts is an object of its own and all are of one size, when
-the GPU reads every expert it keeps off the device in place in pinned memory, when its rounds read the experts through
-the layer's address table (GGML blocks on 8-bit inputs, MXFP4, NVFP4, `BF16` rows; not with
-`moe_tables=0`), and when no adapter is on its experts. The layers whose experts take the same bytes share one cache, of
-up to 22,528 experts (`kExpertCacheSlots`: the plan holds an age for each slot in one block's shared memory, of which
-every GPU gives 96 KB); past that, the layers start another. Every GEMM of such a layer reads that table, a wide lookup
-round's too (`GroupedMoe::wide`), since no address an expert had when the layout was bound is still its own. Other
-layers run as [routed experts](#routed-experts) do.
+the GPU reads every expert it keeps off the device in place in pinned memory, and when no adapter is on its experts. The
+layers whose experts take the same bytes share one cache, of up to 22,528 experts (`kExpertCacheSlots`: the plan holds
+an age for each slot in one block's shared memory, of which every GPU gives 96 KB); past that, the layers start another.
+Every GEMM of such a layer reads that table, a wide lookup round's too (`GroupedMoe::wide`), since no address an expert
+had when the layout was bound is still its own. Other layers run as [routed experts](#routed-experts) do.
 
 **A round.** After the router, `expert_cache_plan` (one block) looks the round's distinct experts up in the cache's
 slots and fills vacancies first. It protects every slot used within the last round (this plan and those of fewer

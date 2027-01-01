@@ -482,7 +482,6 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
   mp.round = true;
   mp.v = rows_of(s);
   mp.v.L = L;
-  mp.direct_expert_epoch = ps.direct_expert_epoch;  // a round graph's experts read at their groups' addresses
   const auto gather = [&](int i, int streams) {
     draft_pairs(s, E, sd.mtok + i, i == 0 ? nullptr : sd.mg, b.norm_emb, b.norm_hidden, H, 1, streams, own.h, own.mcat,
                 st);

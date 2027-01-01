@@ -106,7 +106,6 @@ struct ColdExperts {
   bool any_cpu = false;           // a layer's cold experts are the CPU's
   bool cache_split = false;       // a layer can hand cache misses to the CPU
   bool any_pageable = false;      // a group lies in pageable memory
-  bool pass_unread = false;       // a pageable group, or the expert cache, where a layer's passes read no tables
   int pageable = 0, pinned = 0;   // experts, by tier
   int stage_rows = 1;             // the rows of the widest round, for which stage_bytes holds
   size_t stage_bytes = 0;         // the device stage the pageable ones are copied to (pageable_stage.h)

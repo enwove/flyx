@@ -26,17 +26,8 @@ void upload_expert_bases_async(ExpertLayer& el, const std::vector<const uint8_t*
 
 void apply_expert_bases(flyx_bmodel* m, ExpertLayer& el, const std::vector<const uint8_t*>& bases,
                         cudaStream_t stream) {
-  const int n_groups = int(el.groups.size());
-  for (int blk : el.moe_blocks) {
-    auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
-    for (int gi = 0; gi < n_groups && gi < int(moe.paged_groups.size()); ++gi) {
-      const auto& ge = el.groups[size_t(gi)];
-      auto& pg = moe.paged_groups[size_t(gi)];
-      uint8_t* base = const_cast<uint8_t*>(bases[size_t(gi)]);
-      ge.layout.bind(pg, base, ge.count);
-    }
-    bind_paged_layer_mats(moe, el.n_experts);
-  }
+  for (int blk : el.moe_blocks)
+    el.layout.bind(std::get<MoeBlock>(m->blocks[size_t(blk)]), const_cast<uint8_t*>(bases.front()), el.n_experts);
   upload_expert_bases_async(el, bases, stream);
   el.last_bases = bases;
 }
@@ -223,14 +214,16 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
       ge.count = ed.group_counts[size_t(gi)];
       ge.packed_bytes = ed.group_packed_bytes[size_t(gi)];
       ge.slab_bytes = ge.packed_bytes;
-      ge.layout.gate_up.format.planes.q = ge.layout.down.format.planes.q = true;
-      ge.layout.down.at.data_off = ge.packed_bytes / 2;
-      ge.layout.separate = ge.layout.up.format.planes.q = ed.separate_up;
-      if (ed.separate_up) ge.layout.up.at.data_off = ge.packed_bytes / 4;
       total_e += ge.count;
     }
     el.n_experts = total_e;
     el.group_experts = n_groups > 0 ? el.groups[0].count : 0;
+    PagedGroupLayout& lo = el.layout;
+    lo.bytes = n_groups > 0 ? el.groups[0].packed_bytes : 0;
+    lo.gate_up.format.planes.q = lo.down.format.planes.q = true;
+    lo.down.at.data_off = lo.bytes / 2;
+    lo.separate = lo.up.format.planes.q = ed.separate_up;
+    if (ed.separate_up) lo.up.at.data_off = lo.bytes / 4;
 
     el.dev_bases = device_table<const uint8_t*>(size_t(n_groups));
     el.baseline_bases.resize(size_t(n_groups), nullptr);
@@ -240,11 +233,7 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
     if (ed.moe_block_index >= 0) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(ed.moe_block_index)]);
       moe.paged_group_bases_dev = el.dev_bases.get();
-      moe.paged_groups.resize(size_t(n_groups));
-      for (int gi = 0; gi < n_groups; ++gi) {
-        moe.paged_groups[size_t(gi)].first_expert = el.groups[size_t(gi)].first_expert;
-        moe.paged_groups[size_t(gi)].count = el.groups[size_t(gi)].count;
-      }
+      moe.paged_group_experts = el.group_experts;
     }
     (void)lanes.h2d([&](cudaStream_t lane) { apply_expert_bases(m, el, el.baseline_bases, lane); });
     lanes.sync(FenceStream::kH2DCritical);

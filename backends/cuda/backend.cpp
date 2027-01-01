@@ -587,7 +587,7 @@ int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t*
   std::shared_lock lock(m->residency_mu);
   const MoeBlock* moe = target_moe(m, layer);
   if (!moe || moe->n_experts <= 0) return -1;
-  if (!moe->paged_groups.empty() && moe->route_histogram != nullptr) {
+  if (moe->in_groups() && moe->route_histogram != nullptr) {
     const int rc = paged::read_paged_router_hits(m, moe, out_distinct, out_rows, per_expert, n_per_expert);
     if (rc == 0) return 0;
   }

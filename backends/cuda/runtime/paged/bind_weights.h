@@ -92,8 +92,8 @@ bool paged_layer_profile_weights(const flyx_bmodel* m, int block_index, std::pai
 void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stream, bool begin) noexcept;
 
 // A migrated paged MoE block (stacked gate|up or gate and up stored apart), as paged_gather.h's functions take it (its
-// bound group tables, its projections' planes; the whole-layer matrices bind_paged_layer_mats left on it).  The layer
-// (moe_layer), the probe and the flags build it here alone.
+// bound group tables, its projections' planes, its whole-layer matrices).  The layer (moe_layer), the probe and the
+// flags build it here alone.
 PagedGatherLayer paged_gather_layer(const MoeBlock& moe);
 
 // Read-only getter for the one-time paged gather micro-probe results (returns false until measured): the rates of the
@@ -150,8 +150,8 @@ void take_pageable_stage(flyx_bmodel* m);
 void report_dense_parts(const flyx_bmodel* m, const flyx_res_object* objects, uint32_t n, uint64_t* cpu_mlp,
                         uint64_t* lead);
 
-// Refresh streamed weight pointers (expert_group dev_bases + paged_groups, dense_weights, embed_weights,
-// head_weights) from ObjectTable for the active step on compute stream `st`. Called from PagedPassScope::begin_step
+// Refresh streamed weight pointers (expert_group dev_bases, dense_weights, embed_weights, head_weights)
+// from ObjectTable for the active step on compute stream `st`. Called from PagedPassScope::begin_step
 // after StepExecutor::begin_step has bound the step's streaming-arena offsets and ordered `st` after pull_done_.
 void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_layer, cudaStream_t st);
 

@@ -37,7 +37,7 @@ struct PagedExpertLayer {
   bool biased = false;    // its experts have biases (MappedExpertPair::biased)
   PagedExpertProjection gate_up, up, down;  // up: `separate` only
 
-  // The expert_group object of `group_experts` experts (a layer's last group may hold fewer).
+  // The expert_group object of `group_experts` experts.
   PagedGroupGeometry group(int group_experts) const {
     return paged_group_geometry(group_experts, gate_up.shape, separate, separate ? &up.shape : nullptr, down.shape,
                                 biased);

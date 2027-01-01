@@ -28,8 +28,8 @@
 namespace flyx::cuda {
 
 // A MoE layer as its paged groups hold it (paged::paged_gather_layer).  gate, up, down: the whole-layer matrices (every
-// expert, bind_paged_layer_mats: shape, dtype and which planes exist; the GEMMs read the groups through the tables);
-// where gate and up are one matrix (a gateless layer's: its up), gate is it and up is empty.
+// expert: shape, dtype and which planes exist; the GEMMs read the groups through the tables); where gate and up are one
+// matrix (a gateless layer's: its up), gate is it and up is empty.
 struct PagedGatherLayer {
   ExpertMat gate, up, down;
   PagedProjectionPlanes gate_planes, up_planes, down_planes;
@@ -81,10 +81,9 @@ inline void check(cudaError_t e, const char* what) {
 inline ExpertMat in_groups(const PagedGatherLayer& l, const ExpertMat& w, const PagedProjectionPlanes& p) {
   return with_table(w, expert_group_table(l.group_bases, l.group_experts, l.has_rs, w, p));
 }
-// moe_layer's sep_table: a separately stored projection whose rounds read their groups through the table on the
-// packed 8-bit block kernels (and NVFP4 planes under moe_nvfp4_rounds=q8; bind_weights keeps such a layer's captured
-// rounds across base swaps).
-inline bool table_type(const ExpertMat& w, bool nvfp4_q8 = false) {
+// A separately stored projection whose rounds run on the 8-bit block kernels (moe_separate_pairs), NVFP4 planes under
+// moe_nvfp4_rounds=q8 among them.
+inline bool blocks_type(const ExpertMat& w, bool nvfp4_q8 = false) {
   if (nvfp4_q8 && !w.packed() && w.q && w.s) return true;
   return w.packed() && w.blk.q8 && !w.blk.mxfp8 && !w.blk.mxfp8_q8 && !w.blk.bf16 &&
          w.blk.dtype != FLYX_DT_GGML_MXFP4;
@@ -165,9 +164,9 @@ inline const char* paged_gather_shape_refusal(const PagedGatherLayer& l, const K
   if (l.lora) return "expert adapters";
   if (!l.separate()) return nullptr;
   const bool nvfp4_q8 = opt && opt->moe_nvfp4_rounds == kNvfp4RoundsQ8;
-  if (!table_type(l.gate, nvfp4_q8) || !table_type(l.up, nvfp4_q8))
-    return "a gate or up type whose rounds read no group table (NVFP4 without q8 rounds, MXFP4, MXFP8 or bf16)";
-  if (!table_type(l.down, nvfp4_q8))
+  if (!blocks_type(l.gate, nvfp4_q8) || !blocks_type(l.up, nvfp4_q8))
+    return "a gate or up type off the 8-bit block kernels (NVFP4 without q8 rounds, MXFP4, MXFP8 or bf16)";
+  if (!blocks_type(l.down, nvfp4_q8))
     return "a down type without the grouped dp4a kernels";
   if (l.gate.N != l.inter || l.up.N != l.inter || l.down.N != l.hidden) return "projection widths";
   if (l.gate.n_experts != l.n_experts || l.up.n_experts != l.n_experts || l.down.n_experts != l.n_experts)
@@ -182,7 +181,7 @@ inline const char* paged_gather_shape_refusal(const PagedGatherLayer& l, const K
 }
 
 // Whether a round of `rows` rows gathers (null) or why not.  The same conditions as the direct round's kernels
-// (moe_layer: GroupedMoe::dp4a for gate|up and down, sep_table for a gate and up stored apart), and the banks'
+// (moe_layer: GroupedMoe::dp4a for gate|up and down, moe_separate_pairs for a gate and up stored apart), and the banks'
 // (check_bank): a shape this refuses keeps the direct round, and is neither probed nor priced.
 inline const char* paged_gather_refusal(const PagedGatherLayer& l, int rows, const MoeScratch* sc, const Launch& L) {
   if (const char* why = paged_gather_shape_refusal(l, L.opt)) return why;
@@ -209,8 +208,8 @@ inline const char* paged_gather_refusal(const PagedGatherLayer& l, int rows, con
   const size_t capacity = sc->q8_capacity();
   if (size_t(rows) > capacity / size_t(H)) return "8-bit staging capacity";
   if (size_t(rows) > capacity / size_t(I) / size_t(K)) return "8-bit staging capacity for the down activations";
-  if (!moe_separate_table_takes(l.gate, rows, K, H, sc, L) || !moe_separate_table_takes(l.up, rows, K, H, sc, L))
-    return "gate or up without the table-read block kernels";
+  if (!moe_separate_pairs(l.gate, rows, K, H, sc, L) || !moe_separate_pairs(l.up, rows, K, H, sc, L))
+    return "gate or up without the 8-bit block kernels";
   if (!moe_grouped_dp4a_takes(l.gate, rows, K, H, sc, L) || !moe_grouped_dp4a_takes(l.up, rows, K, H, sc, L))
     return "gate or up without a staged 8-bit round";
   if (!moe_grouped_dp4a_takes(l.down, rows, K, I, sc, L)) return "down without a staged 8-bit round";

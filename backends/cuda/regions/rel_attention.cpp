@@ -336,7 +336,7 @@ class ExpertGuess {
     const MoeBlock& f = *ps_.next_moe;
     const float* scores = ps_.v.b.moe_guess;
     launch_beside(ps_.s->expert_side, ps_.v.L, nullptr, [&](const Launch& on) {
-      const bool paged = !f.paged_groups.empty();
+      const bool paged = f.in_groups();
       const auto experts = [&](const ExpertMat& w, const PagedProjectionPlanes& p) {
         return paged ? with_table(w, group_table(f, w, p)) : w;
       };
@@ -365,7 +365,7 @@ class ExpertGuess {
     const auto planes = [](const ExpertMat& w) { return w.q && w.s && !w.packed(); };
     return (router16(f) || f.router.round.f32) && f.n_experts >= 1 && f.n_experts <= 256 && f.top_k >= 1 &&
            f.top_k <= std::min(f.n_experts, kMoeRouteMaxTopK) && !f.separate_gate_up && planes(f.gate_up) &&
-           planes(f.down) && (f.paged_groups.empty() || (f.paged_group_bases_dev && f.paged_group_experts > 0));
+           planes(f.down) && (!f.in_groups() || f.paged_group_bases_dev);
   }
 
   const Pass& ps_;

@@ -367,7 +367,8 @@ void test_expert_grouping_synthetic(const std::string& plans_dir) {
   check(wr_a8.valid && wr_a1.valid, "ring2 walks valid for Mode A g8 and g1");
   check(wr_a8.peak_bytes == wr_a1.peak_bytes, "Mode A g1 logical byte peak equals Mode A g8");
 
-  // Verify ResourceObject::expert_first and expert_count for group sizes 1, 8, and non-divisor 6 (16 experts/layer).
+  // Verify ResourceObject::expert_first and expert_count for group sizes 1 and 8, and for 6, which 16 experts a layer
+  // do not divide into: the next smaller size that does, 4.
   auto check_expert_ranges = [&](const ResourceManifest& m, uint32_t g, const std::string& label) {
     std::map<int, std::vector<std::pair<uint32_t, uint32_t>>> by_layer;
     bool non_experts_zero = true;
@@ -383,8 +384,7 @@ void test_expert_grouping_synthetic(const std::string& plans_dir) {
     for (const auto& [layer, spans] : by_layer) {
       uint32_t expected_first = 0;
       for (const auto& [first, count] : spans) {
-        const uint32_t want_count = std::min<uint32_t>(g, 16u - expected_first);
-        if (first != expected_first || count != want_count) ranges_ok = false;
+        if (first != expected_first || count != g) ranges_ok = false;
         expected_first += count;
       }
       if (expected_first != 16u) ranges_ok = false;
@@ -394,7 +394,7 @@ void test_expert_grouping_synthetic(const std::string& plans_dir) {
   check_expert_ranges(ga8.manifest, 8u, "Mode A g=8");
   check_expert_ranges(ga1.manifest, 1u, "Mode A g=1");
   ManifestGenOptions opt_a6{6};
-  check_expert_ranges(inkling2::generate_manifest(tree, ring_req, opt_a6).manifest, 6u, "Mode A g=6 (partial tail)");
+  check_expert_ranges(inkling2::generate_manifest(tree, ring_req, opt_a6).manifest, 4u, "Mode A g=6");
 }
 
 void test_kv_slot_size_matches_backend_layout() {

@@ -34,8 +34,9 @@ void gather_copy_grouped(GroupedGatherPlanes planes, const int* ids, const int* 
 void pass_gather_copy(const GroupedGatherPlanes& planes, const int* order, const int* count, int first, int slots,
                       cudaStream_t st);
 
-// ---- Experts in groups (ExpertMat::table): which kernels read a call's -------------------------------------------
-// Each takes the experts of every group in one launch, bit for bit those on the device.  The dp4a tile, in rounds.
+// ---- Experts in groups (ExpertMat::table): which kernels run a call ----------------------------------------------
+// Every kernel takes the experts of all the groups in one launch, bit for bit those on the device; these tell the
+// layer which one a projection runs on.  The dp4a tile, in rounds.
 bool moe_grouped_dp4a_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 
 // NVFP4 experts on the tensor cores (moe_w4a4 on sm_120a with moe_nvfp4=2, else with bf16 inputs).
@@ -75,10 +76,10 @@ inline GroupedMoe moe_grouped_kernel(const ExpertMat& w, int rows, int top_k, in
   return moe_wide_round_takes(w, rows, top_k, sc, L) ? GroupedMoe::wide : GroupedMoe::none;
 }
 
-// Whether a gate or up stored apart reads its groups through their table: on the packed 8-bit block kernels alone, an
-// NVFP4 matrix as their view in rounds of 8-bit inputs, and MXFP4 blocks in wide ones.
-inline bool moe_separate_table_takes(const ExpertMat& w, int rows, int top_k, int K, const MoeScratch* sc,
-                                     const Launch& L) {
+// Whether a gate or up stored apart runs on the 8-bit block kernels, which take the two in one launch
+// (MoeGateUp::W_up): packed blocks, an NVFP4 matrix as their view in rounds of 8-bit inputs, and MXFP4 blocks in wide
+// ones.
+inline bool moe_separate_pairs(const ExpertMat& w, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L) {
   return (!w.packed() && w.q ? moe_grouped_dp4a_takes(w, rows, top_k, K, sc, L)
                              : moe_grouped_blocks_takes(w, rows, top_k, sc)) ||
          moe_wide_round_takes(w, rows, top_k, sc, L);

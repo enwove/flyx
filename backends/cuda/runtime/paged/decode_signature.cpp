@@ -43,21 +43,6 @@ bool moved_on(T& last, T now) {
   return true;
 }
 
-// The graph binds the device tables.  Only bank loops capture the addresses stored in them, so these have an epoch of
-// their own (a cached layer runs none).
-bool expert_addresses_changed(PagedWeightsState& st) {
-  std::vector<const uint8_t*> bases;
-  size_t groups = 0;
-  for (const ExpertLayer& el : st.expert_layers) groups += el.last_bases.size();
-  bases.reserve(groups);
-  for (size_t li = 0; li < st.expert_layers.size(); ++li) {
-    const ExpertLayer& el = st.expert_layers[li];
-    if (expert_cache_live(st, li)) bases.resize(bases.size() + el.last_bases.size());
-    else bases.insert(bases.end(), el.last_bases.begin(), el.last_bases.end());
-  }
-  return moved_on(st.last_decode_expert_bases, std::move(bases));
-}
-
 bool expert_modes_changed(const flyx_bmodel* m, PagedWeightsState& st) {
   std::vector<uint8_t> modes;
   modes.reserve(st.expert_layers.size());
@@ -108,7 +93,6 @@ void report(const flyx_bmodel* m, const PagedWeightsState& st) {
 void publish_decode_signature(WeightPublish& pub) {
   flyx_bmodel* const m = pub.m;
   PagedWeightsState& st = pub.st;
-  if (expert_addresses_changed(st)) m->expert_base_epoch.fetch_add(1, std::memory_order_relaxed);
   bool changed = pub.splits_changed || !st.has_decode_sig;
   changed |= dense_changed(st);
   changed |= expert_modes_changed(m, st);
