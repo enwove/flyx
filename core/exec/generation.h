@@ -384,7 +384,8 @@ class Generation {
     // When it began on the device (0: unknown): at launch, or, launched behind another, as that one ended,
     // by its price until read and then by the time between publications. A launch may have held back the read itself.
     double began_ms = 0;
-    bool held = false;  // a launch behind found this round done before the host could read it
+    bool held = false;  // a launch or host turn may have delayed the read
+    double done_ms = 0;  // already complete when first visible, before any intervening host work
     uint64_t previous_ns = 0;  // publication of the round this one queued behind, on the backend clock
   };
   void record_launch(const LaunchedRound& went);

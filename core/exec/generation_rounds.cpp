@@ -248,7 +248,11 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
     flyx_seq* const seq = s_->seq();
     // A host turn can outlast the preceding round. Its publication would then
     // include an idle gap in this round's price, even if both reads are late.
-    if (in_flight_ && alone_ && !batched_ && e_->generations() == 1) went.idle = device_ready();
+    if (in_flight_ && alone_ && !batched_ && e_->generations() == 1) {
+      LaunchedRound& ahead = launched_[0];
+      went.idle = ahead.done_ms > 0 || device_ready();
+      if (went.idle && ahead.job.launched_ms >= turn_from_ms_) ahead.done_ms = launching;
+    }
     call = launch_round_of(*e_, &seq, 1, [&] { return api_->launch(plan, seq, &params); });
   }
   if (call.rc != 0) return refused("launch", call.rc);
@@ -441,12 +445,12 @@ bool Generation::read_round(ReadRound* out) {
   if (alone_ && !batched_ && unshared) {
     double ms = 0.0;
     if (!was.job.captured) {
-      const double since_launch = read_at - was.job.launched_ms;
+      const double since_launch = (was.done_ms > 0 ? was.done_ms : read_at) - was.job.launched_ms;
       if (was.previous_ns && out->r.completed_ns > was.previous_ns) {
         // The predecessor may already have finished when the host came back to launch this one.
         const double between = double(out->r.completed_ns - was.previous_ns) * 1e-6;
         ms = std::min(between, since_launch);
-      } else if (was.idle && !was.held) {
+      } else if (was.idle && (!was.held || was.done_ms > 0)) {
         ms = since_launch;
       }
       // Keep DeviceClock's exclusions for the layout, including other work on the device.
@@ -465,6 +469,13 @@ bool Generation::read_round(ReadRound* out) {
   }
   std::copy(launched_ + 1, launched_ + in_flight_, launched_);
   --in_flight_;
+  // A synchronous launch behind an already finished round is first observable
+  // as the previous result leaves the queue. Observe it before delivering tokens.
+  if (in_flight_ && launched_[0].idle && alone_ && !batched_ && unshared) {
+    LaunchedRound& next = launched_[0];
+    if (device_ready()) next.done_ms = read_at;
+    else next.held = true;  // the turn can delay its read unless a later look finds it still running
+  }
   out->interval_ms = read_at - (trace_read_ms_ > 0 ? trace_read_ms_ : decoding_ms_);
   can_time_round_ = true;
   decide_anew();

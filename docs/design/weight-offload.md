@@ -257,9 +257,10 @@ Both verification and the comparison against a model round stop learning about t
 
 A launch can hold the host past the end of the round ahead. The reader can then see a long interval followed by
 a short one. For a queued round the clock uses the time between the two results' publication on the backend,
-at most the wall time since launch. An idle launch uses the wall time to a timely read. If that read was held
-up by the next launch there is no start on the backend clock to measure from, so it gives no price. The trace
-still reports each actual read interval.
+at most the wall time since launch. A launch on an idle device uses the wall time to a timely read. If already
+done when first observable, as on a synchronous backend, it uses that observation before the host takes its
+turn or launches more work. A delayed read without a known start on the backend clock or a timely observation
+gives no price. The trace still reports each actual read interval.
 
 A repeated passage can help the model drafter too. When a model round runs where lookup had a new match, the
 planner observes what that plan gave at the same position. An adaptive stop counts what it gave, up to the width

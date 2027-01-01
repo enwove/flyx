@@ -2104,7 +2104,7 @@ void check_round_costs_beside_launches(const char* model, EngineOptions eo) {
   };
   for (const auto [launch, rounds, samples, mixed, pause, capture] :
        {Case{1.0, 2, 2}, Case{3.0, 2, 1}, Case{3.0, 3, 2}, Case{3.0, 5, 4}, Case{3.0, 2, 1, true},
-        Case{3.75, 4, 2, false, 1.5}, Case{3.0, 3, 1, false, 0.25, true}}) {
+        Case{4.0, 4, 4}, Case{3.75, 4, 1, false, 1.5}, Case{3.0, 3, 1, false, 0.25, true}}) {
     const auto mock = on_timed_device(cpu);
     timed_device.launch_ms = launch;
     flyx_test_delegate(&mock);
@@ -2142,6 +2142,10 @@ void check_round_costs_beside_launches(const char* model, EngineOptions eo) {
       check(reads.size() == 3 && reads[1].took_ms == 0 && reads[2].took_ms == TimedDevice::kRoundMs,
             "only the queued round has two known endpoints");
     }
+    if (pause > 0.25)
+      check(reads.size() == 5 && reads[2].took_ms == TimedDevice::kRoundMs &&
+                !reads[3].took_ms && !reads[4].took_ms,
+            "a gap before launch and a late read leave only the continuous pair priced");
     if (capture)
       check(timed_device.captured == 1 && reads.size() == 4 && reads[2].took_ms == TimedDevice::kRoundMs &&
                 reads[3].took_ms == 0,
