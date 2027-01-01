@@ -24,6 +24,7 @@
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/expert_base.cuh"
+#include "backends/cuda/kernels/fp4_lane.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_internal.h"
 #include "backends/cuda/kernels/launchers/gemm_blocks.cuh"
@@ -1896,30 +1897,17 @@ inline void launch_weighted_sum(const float* down_buf, const float* ew, int rows
   }
 }
 
-// The 8 values of an e2m1 word times their block's scale (e4m3_bf16x2), laid out as fp4x8_to_bf16 does.
-__device__ __forceinline__ void fp4x8_scaled(uint32_t w, const __nv_bfloat162& scale, uint32_t out[4]) {
-  fp4x8_to_bf16(w, out);
-#pragma unroll
-  for (int e = 0; e < 4; ++e) out[e] = bf16x2_mul(out[e], scale);
-}
-
-// A lane's codes and block scales of NT weight rows from value k on (qp, sp: the lane's place in each row's planes; a
-// row that is not `live`: zeros): 32 values, two scales a row at SPAN 128, else 16 and one.  Scale b in byte b of sc.
-template <int SPAN, int NT, int WORDS>
-__device__ __forceinline__ void fp4_load_span(uint32_t (&wq)[NT][WORDS], uint32_t (&sc)[NT], const uint8_t* const* qp,
-                                              const uint8_t* const* sp, const bool* live, const int& k) {
-#pragma unroll
-  for (int i = 0; i < NT; ++i) {
-    if constexpr (SPAN == 128) {
-      const uint4 v = live[i] ? ldg_stream(qp[i] + (k >> 1)) : make_uint4(0, 0, 0, 0);
-      wq[i][0] = v.x, wq[i][1] = v.y, wq[i][2] = v.z, wq[i][3] = v.w;
-      sc[i] = live[i] ? *reinterpret_cast<const uint16_t*>(sp[i] + (k >> 4)) : 0u;
-    } else {
-      const uint2 v = live[i] ? ldg_stream2(qp[i] + (k >> 1)) : make_uint2(0, 0);
-      wq[i][0] = v.x, wq[i][1] = v.y;
-      sc[i] = live[i] ? sp[i][k >> 4] : 0u;
-    }
-  }
+// A warp's lanes on 8 NT outputs from n_base on (zeros from N_work on) of an expert's projection, its rows from row0
+// on.
+template <int SPAN, int NT>
+__device__ __forceinline__ Fp4Lane<SPAN, NT> expert_lane(const ExpertPlanes<uint8_t>& p, int row0, int n_base,
+                                                         int N_work, int N_exp, int K, int lane) {
+  const size_t first = size_t(p.at) * N_exp;
+  return {p.codes + first * (K >> 1), p.scales + first * (K >> 4), K, lane & 3, [&](int i, bool& held) {
+            const int col = n_base + i * 8 + (lane >> 2);
+            held = col < N_work;
+            return row0 + col;
+          }};
 }
 
 // ---- Tensor Core NVFP4 MoE (mma_bf16 m16n8k16, exact e2m1 * e4m3 in bf16) -----------------
@@ -1937,7 +1925,7 @@ __global__ void __launch_bounds__(32 * NW)
                     int accumulate = 0, MoeAct mact = {}, ExpertGroupTable gt = {}, ExpertGroupTable gt_up = {}) {
   pdl_trigger();
   pdl_wait();  // x or bf16_a, the experts and the tasks: the kernels before
-  static constexpr int VPL = SPAN / 4, WORDS = VPL / 8, BW = VPL / 2;
+  static constexpr int VPL = SPAN / 4, BW = VPL / 2;
   static constexpr int THREADS = 32 * NW;
   static constexpr int SM_ROWS = DIRECT_R1 ? 1 : 16;
   static_assert(!DIRECT_R1 || !IS_DOWN || NW * 8 * NT == 32, "DIRECT_R1 fused down combine expects 32 cols/CTA");
@@ -1948,13 +1936,7 @@ __global__ void __launch_bounds__(32 * NW)
   __shared__ alignas(16) bf16 sm_x[2][SM_ROWS][SPAN];
   __shared__ int s_pids[SM_ROWS];
   __shared__ int s_rids[SM_ROWS];
-  __shared__ const uint8_t* s_gq;
-  __shared__ const uint8_t* s_gs;
-  __shared__ const float* s_grs;
-  __shared__ const uint8_t* s_gq1;
-  __shared__ const uint8_t* s_gs1;
-  __shared__ const float* s_grs1;
-  __shared__ int s_ge;
+  __shared__ ExpertPlanes<uint8_t> s_gate, s_up;  // (GROUPED)
 
   if constexpr (DIRECT_R1) {
     e = eidx[blockIdx.y];
@@ -1974,70 +1956,35 @@ __global__ void __launch_bounds__(32 * NW)
       s_rids[threadIdx.x] = IS_DOWN ? pid : (pid / top_k);
     }
   }
+  ExpertPlanes<uint8_t> gate{Q, S, RS, e}, up{};  // up.codes null: the up rows follow the gate's
   if constexpr (GROUPED) {
     if (threadIdx.x == 0) {
-      const int grp = e / gt.group_experts;
-      const int local_e = e - grp * gt.group_experts;
-      const uint8_t* base = expert_group_base(gt, grp);
-      s_gq = base + gt.data_off;
-      s_gs = base + gt.scales_off;
-      s_grs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
-      s_ge = local_e;
-      if constexpr (FUSE_ACT) {
-        if (gt_up.group_base) {
-          const uint8_t* base1 = (gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts)
-                                     ? base
-                                     : expert_group_base(gt_up, e / gt_up.group_experts);
-          s_gq1 = base1 + gt_up.data_off;
-          s_gs1 = base1 + gt_up.scales_off;
-          s_grs1 = gt_up.has_rs ? reinterpret_cast<const float*>(base1 + gt_up.rs_off) : nullptr;
-        } else {
-          s_gq1 = nullptr;
-          s_gs1 = nullptr;
-          s_grs1 = nullptr;
-        }
-      }
+      s_gate = expert_planes(gt, e, Q, S, RS);
+      if constexpr (FUSE_ACT) s_up = expert_up_planes(gt, gt_up, e, s_gate);
     }
   }
   if constexpr (GROUPED || !DIRECT_R1) __syncthreads();
 
   if constexpr (GROUPED) {
-    Q = s_gq;
-    S = s_gs;
-    RS = s_grs;
+    gate = s_gate;
+    if constexpr (FUSE_ACT) up = s_up;
   }
-  const int we = GROUPED ? s_ge : e;
 
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
   const int N_work = FUSE_ACT ? I_or_H : N_exp;
   const int n_base = (int(blockIdx.x) * NW + warp) * 8 * NT;
   const int spans = K / SPAN;
-  const float rs = RS ? RS[we] : 1.f;
-  const float rs_u = (FUSE_ACT && GROUPED && s_gq1) ? (s_grs1 ? s_grs1[we] : 1.f) : rs;
+  const float rs = gate.gain(), rs_u = up.codes ? up.gain() : rs;
 
-  const uint8_t *qp0[NT], *sp0[NT];
-  const uint8_t *qp1[FUSE_ACT ? NT : 1], *sp1[FUSE_ACT ? NT : 1];
-  bool wv0[NT];
+  using Lane = Fp4Lane<SPAN, NT>;
+  const Lane gate_rows = expert_lane<SPAN, NT>(gate, 0, n_base, N_work, N_exp, K, lane);
+  [[maybe_unused]] const Lane up_rows = up.codes ? expert_lane<SPAN, NT>(up, 0, n_base, N_work, N_exp, K, lane)
+                                                 : expert_lane<SPAN, NT>(gate, I_or_H, n_base, N_work, N_exp, K, lane);
   float acc0[NT][4], acc1[FUSE_ACT ? NT : 1][4];
 #pragma unroll
   for (int i = 0; i < NT; ++i) {
-    const int col = n_base + i * 8 + g;
-    wv0[i] = col < N_work;
-    const size_t r0 = size_t(we) * N_exp + min(col, N_exp - 1);
-    qp0[i] = Q + r0 * (K >> 1) + (VPL / 2) * t4;
-    sp0[i] = S + r0 * (K >> 4) + (VPL / 16) * t4;
     acc0[i][0] = acc0[i][1] = acc0[i][2] = acc0[i][3] = 0.f;
-    if constexpr (FUSE_ACT) {
-      if (GROUPED && s_gq1) {
-        qp1[i] = s_gq1 + r0 * (K >> 1) + (VPL / 2) * t4;
-        sp1[i] = s_gs1 + r0 * (K >> 4) + (VPL / 16) * t4;
-      } else {
-        const size_t r1 = size_t(we) * N_exp + min(col + I_or_H, N_exp - 1);
-        qp1[i] = Q + r1 * (K >> 1) + (VPL / 2) * t4;
-        sp1[i] = S + r1 * (K >> 4) + (VPL / 16) * t4;
-      }
-      acc1[i][0] = acc1[i][1] = acc1[i][2] = acc1[i][3] = 0.f;
-    }
+    if constexpr (FUSE_ACT) acc1[i][0] = acc1[i][1] = acc1[i][2] = acc1[i][3] = 0.f;
   }
 
   const bool x_aligned4 = !bf16_a && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
@@ -2074,36 +2021,28 @@ __global__ void __launch_bounds__(32 * NW)
 
   // Decode one fp4x8 word (4 bf16x2 regs) at a time and feed two mma_bf16 steps immediately:
   // keeps exact K-accumulation order (0.00e+00 vs R=1/R=256/serial) while slashing registers from ~89 to ~56.
+  // The scale before its two words: Lane::decode, which reads the codes first, was up to 19% slower on the same
+  // registers at 2-16 rows (RTX 5070 Ti, cuda_bench moe NVFP4).
   // A span's weights and scales, loaded one span ahead of their products (the next span's loads are in flight while
   // this span's mma run: twice the bytes in flight a warp, the same products in the same order).
-  struct Wspan {
-    uint32_t wq[NT][WORDS];
-    uint32_t sc[NT];
-  };
-  auto load_w = [&](const uint8_t* const* qp, const uint8_t* const* sp, int k, Wspan& w) {
-    fp4_load_span<SPAN>(w.wq, w.sc, qp, sp, wv0, k);
-  };
-  auto mma_half = [&](const Wspan& w, const uint32_t* av, const uint32_t* bv, float (*acc)[4]) {
-    const auto& wq = w.wq;
-    const auto& sc = w.sc;
+  auto mma_half = [&](const typename Lane::Span& w, const uint32_t* av, const uint32_t* bv, float (*acc)[4]) {
 #pragma unroll
     for (int i = 0; i < NT; ++i) {
 #pragma unroll
       for (int b = 0; b < VPL / 16; ++b) {
-        const __nv_bfloat162 s2 = e4m3_bf16x2((sc[i] >> (8 * b)) & 0xFFu);
+        const __nv_bfloat162 scale = Lane::scale(w, i, b);
 #pragma unroll
-        for (int q_in_b = 0; q_in_b < 2; ++q_in_b) {
-          const int q = 2 * b + q_in_b;
+        for (int q = 2 * b; q < 2 * b + 2; ++q) {
           uint32_t bw[4];
-          fp4x8_scaled(wq[i][q], s2, bw);
-          const uint32_t a0[4] = {av[4 * q], DIRECT_R1 ? 0u : bv[4 * q], av[4 * q + 1],
-                                  DIRECT_R1 ? 0u : bv[4 * q + 1]};
-          const uint32_t bf0[2] = {bw[0], bw[1]};
-          mma_bf16(acc[i], a0, bf0);
-          const uint32_t a1[4] = {av[4 * q + 2], DIRECT_R1 ? 0u : bv[4 * q + 2], av[4 * q + 3],
-                                  DIRECT_R1 ? 0u : bv[4 * q + 3]};
-          const uint32_t bf1[2] = {bw[2], bw[3]};
-          mma_bf16(acc[i], a1, bf1);
+          fp4x8_to_bf16(w.codes[i][q], bw);
+#pragma unroll
+          for (int e = 0; e < 4; ++e) bw[e] = bf16x2_mul(bw[e], scale);
+#pragma unroll
+          for (int j = 0; j < 4; j += 2) {
+            const int at = 4 * q + j;
+            const uint32_t a[4] = {av[at], DIRECT_R1 ? 0u : bv[at], av[at + 1], DIRECT_R1 ? 0u : bv[at + 1]};
+            mma_bf16(acc[i], a, bw + j);
+          }
         }
       }
     }
@@ -2117,15 +2056,15 @@ __global__ void __launch_bounds__(32 * NW)
   // One row loads two spans ahead (a0/a1 hold span s + 1 while span s + 2 loads): one row's 4-5 warps an SM keep too
   // few bytes in flight with one (RTX 5090 Inkling-2-Mini decode +1.1% over one ahead).
   constexpr bool kAhead2 = DIRECT_R1;
-  Wspan w0, w1;  // w1 unused (and dead) unless FUSE_ACT
-  Wspan a0, a1;  // span s + 1 (kAhead2)
+  typename Lane::Span w0, w1;  // w1 unused (and dead) unless FUSE_ACT
+  typename Lane::Span a0, a1;  // span s + 1 (kAhead2)
   if (kAhead && works) {
-    load_w(qp0, sp0, 0, w0);
-    if constexpr (FUSE_ACT) load_w(qp1, sp1, 0, w1);
+    gate_rows.load(0, w0);
+    if constexpr (FUSE_ACT) up_rows.load(0, w1);
     if constexpr (kAhead2) {
       if (spans > 1) {
-        load_w(qp0, sp0, SPAN, a0);
-        if constexpr (FUSE_ACT) load_w(qp1, sp1, SPAN, a1);
+        gate_rows.load(SPAN, a0);
+        if constexpr (FUSE_ACT) up_rows.load(SPAN, a1);
       }
     }
   }
@@ -2183,17 +2122,17 @@ __global__ void __launch_bounds__(32 * NW)
           bv[4 * q] = vb.x, bv[4 * q + 1] = vb.y, bv[4 * q + 2] = vb.z, bv[4 * q + 3] = vb.w;
         }
       }
-      Wspan n0, n1;
+      typename Lane::Span n0, n1;
       const int ahead = kAhead2 ? 2 : 1;
       const bool more = kAhead && s_idx + ahead < spans;
       if (!kAhead) {
-        load_w(qp0, sp0, s_idx * SPAN, w0);
-        if constexpr (FUSE_ACT) load_w(qp1, sp1, s_idx * SPAN, w1);
+        gate_rows.load(s_idx * SPAN, w0);
+        if constexpr (FUSE_ACT) up_rows.load(s_idx * SPAN, w1);
       }
       if (more) {
         const int kn = (s_idx + ahead) * SPAN;
-        load_w(qp0, sp0, kn, n0);
-        if constexpr (FUSE_ACT) load_w(qp1, sp1, kn, n1);
+        gate_rows.load(kn, n0);
+        if constexpr (FUSE_ACT) up_rows.load(kn, n1);
       }
       mma_half(w0, av, bv, acc0);
       if constexpr (FUSE_ACT) mma_half(w1, av, bv, acc1);
@@ -2293,13 +2232,7 @@ __global__ void __launch_bounds__(32 * NW)
   __shared__ alignas(16) bf16 sm_x[2][ROWS][PITCH];
   __shared__ int s_pids[ROWS];
   __shared__ int s_rids[ROWS];
-  __shared__ const uint8_t* s_gq;
-  __shared__ const uint8_t* s_gs;
-  __shared__ const float* s_grs;
-  __shared__ const uint8_t* s_gq1;
-  __shared__ const uint8_t* s_gs1;
-  __shared__ const float* s_grs1;
-  __shared__ int s_ge;
+  __shared__ ExpertPlanes<uint8_t> s_gate, s_up;  // (GROUPED)
 
   if (int(blockIdx.y) >= *n_tasks) return;
   const MoeTask tk = tasks[blockIdx.y];
@@ -2309,68 +2242,31 @@ __global__ void __launch_bounds__(32 * NW)
     s_pids[threadIdx.x] = pid;
     s_rids[threadIdx.x] = IS_DOWN ? pid : (pid / top_k);
   }
+  ExpertPlanes<uint8_t> gate{Q, S, RS, e}, up{};  // up.codes null: the up rows follow the gate's
   if constexpr (GROUPED) {
     if (threadIdx.x == 0) {
-      const int grp = e / gt.group_experts;
-      const uint8_t* base = expert_group_base(gt, grp);
-      s_gq = base + gt.data_off;
-      s_gs = base + gt.scales_off;
-      s_grs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
-      s_ge = e - grp * gt.group_experts;
-      if constexpr (FUSE_ACT) {
-        if (gt_up.group_base) {
-          const uint8_t* base1 = (gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts)
-                                     ? base
-                                     : expert_group_base(gt_up, e / gt_up.group_experts);
-          s_gq1 = base1 + gt_up.data_off;
-          s_gs1 = base1 + gt_up.scales_off;
-          s_grs1 = gt_up.has_rs ? reinterpret_cast<const float*>(base1 + gt_up.rs_off) : nullptr;
-        } else {
-          s_gq1 = nullptr;
-          s_gs1 = nullptr;
-          s_grs1 = nullptr;
-        }
-      }
+      s_gate = expert_planes(gt, e, Q, S, RS);
+      if constexpr (FUSE_ACT) s_up = expert_up_planes(gt, gt_up, e, s_gate);
     }
   }
   __syncthreads();
   if constexpr (GROUPED) {
-    Q = s_gq;
-    S = s_gs;
-    RS = s_grs;
+    gate = s_gate;
+    if constexpr (FUSE_ACT) up = s_up;
   }
-  const int we = GROUPED ? s_ge : e;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
   const int N_work = FUSE_ACT ? I_or_H : N_exp;
   const int n_base = (int(blockIdx.x) * NW + warp) * 8 * NT;
   const int spans = K / SPAN;
-  const float rs = RS ? RS[we] : 1.f;
-  const float rs_u = (FUSE_ACT && GROUPED && s_gq1) ? (s_grs1 ? s_grs1[we] : 1.f) : rs;
+  const float rs = gate.gain(), rs_u = up.codes ? up.gain() : rs;
   const bool works = n_base < N_work;
   const int tiles = (nb + 15) >> 4;  // row tiles holding rows (uniform)
 
-  const uint8_t *qp0[NT], *sp0[NT];
-  const uint8_t *qp1[FUSE_ACT ? NT : 1], *sp1[FUSE_ACT ? NT : 1];
-  bool wv0[NT];
+  using Lane = Fp4Lane<SPAN, NT>;
+  const Lane gate_rows = expert_lane<SPAN, NT>(gate, 0, n_base, N_work, N_exp, K, lane);
+  [[maybe_unused]] const Lane up_rows = up.codes ? expert_lane<SPAN, NT>(up, 0, n_base, N_work, N_exp, K, lane)
+                                                 : expert_lane<SPAN, NT>(gate, I_or_H, n_base, N_work, N_exp, K, lane);
   float acc0[MT][NT][4], acc1[MT][FUSE_ACT ? NT : 1][4];
-#pragma unroll
-  for (int i = 0; i < NT; ++i) {
-    const int col = n_base + i * 8 + g;
-    wv0[i] = col < N_work;
-    const size_t r0 = size_t(we) * N_exp + min(col, N_exp - 1);
-    qp0[i] = Q + r0 * (K >> 1) + (VPL / 2) * t4;
-    sp0[i] = S + r0 * (K >> 4) + (VPL / 16) * t4;
-    if constexpr (FUSE_ACT) {
-      if (GROUPED && s_gq1) {
-        qp1[i] = s_gq1 + r0 * (K >> 1) + (VPL / 2) * t4;
-        sp1[i] = s_gs1 + r0 * (K >> 4) + (VPL / 16) * t4;
-      } else {
-        const size_t r1 = size_t(we) * N_exp + min(col + I_or_H, N_exp - 1);
-        qp1[i] = Q + r1 * (K >> 1) + (VPL / 2) * t4;
-        sp1[i] = S + r1 * (K >> 4) + (VPL / 16) * t4;
-      }
-    }
-  }
 #pragma unroll
   for (int m = 0; m < MT; ++m)
 #pragma unroll
@@ -2388,26 +2284,15 @@ __global__ void __launch_bounds__(32 * NW)
     }
     cp_async_commit();
   };
-  struct Wspan {
-    uint32_t wq[NT][WORDS];
-    uint32_t sc[NT];
-  };
-  auto load_w = [&](const uint8_t* const* qp, const uint8_t* const* sp, int k, Wspan& w) {
-    fp4_load_span<SPAN>(w.wq, w.sc, qp, sp, wv0, k);
-  };
   // Word q of the span: its decoded weights (k_moe_nvfp4_mma's), then every row tile's two k16 steps on them.
-  auto mma_span = [&](const Wspan& w, const Wspan& w1, int buf) {
+  auto mma_span = [&](const typename Lane::Span& w, const typename Lane::Span& w1, int buf) {
 #pragma unroll
     for (int q = 0; q < WORDS; ++q) {
       uint32_t bw[NT][4], bu[FUSE_ACT ? NT : 1][4];
 #pragma unroll
       for (int i = 0; i < NT; ++i) {
-        const __nv_bfloat162 s2 = e4m3_bf16x2((w.sc[i] >> (8 * (q >> 1))) & 0xFFu);
-        fp4x8_scaled(w.wq[i][q], s2, bw[i]);
-        if constexpr (FUSE_ACT) {
-          const __nv_bfloat162 u2 = e4m3_bf16x2((w1.sc[i] >> (8 * (q >> 1))) & 0xFFu);
-          fp4x8_scaled(w1.wq[i][q], u2, bu[i]);
-        }
+        Lane::template decode<1>(w, i, q, bw[i]);
+        if constexpr (FUSE_ACT) Lane::template decode<1>(w1, i, q, bu[i]);
       }
 #pragma unroll
       for (int m = 0; m < MT; ++m) {
@@ -2432,10 +2317,10 @@ __global__ void __launch_bounds__(32 * NW)
     }
   };
 
-  Wspan w0, w1;  // span s (w1: FUSE_ACT's up rows)
+  typename Lane::Span w0, w1;  // span s (w1: FUSE_ACT's up rows)
   if (works) {
-    load_w(qp0, sp0, 0, w0);
-    if constexpr (FUSE_ACT) load_w(qp1, sp1, 0, w1);
+    gate_rows.load(0, w0);
+    if constexpr (FUSE_ACT) up_rows.load(0, w1);
   }
   stage(0, 0);
   for (int s_idx = 0; s_idx < spans; ++s_idx) {
@@ -2443,11 +2328,11 @@ __global__ void __launch_bounds__(32 * NW)
     __syncthreads();  // span s's rows landed; buffer (s + 1) & 1 free (read at s - 1)
     if (s_idx + 1 < spans) stage((s_idx + 1) & 1, (s_idx + 1) * SPAN);
     if (works) {
-      Wspan n0, n1;
+      typename Lane::Span n0, n1;
       const bool more = s_idx + 1 < spans;
       if (more) {
-        load_w(qp0, sp0, (s_idx + 1) * SPAN, n0);
-        if constexpr (FUSE_ACT) load_w(qp1, sp1, (s_idx + 1) * SPAN, n1);
+        gate_rows.load((s_idx + 1) * SPAN, n0);
+        if constexpr (FUSE_ACT) up_rows.load((s_idx + 1) * SPAN, n1);
       }
       mma_span(w0, w1, s_idx & 1);
       if (more) {

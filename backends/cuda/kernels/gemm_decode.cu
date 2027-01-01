@@ -9,6 +9,7 @@
 #include <type_traits>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/fp4_lane.cuh"
 #include "backends/cuda/kernels/launchers/gemm.cuh"
 #include "backends/cuda/kernels/launchers/options.cuh"
 #include "backends/cuda/kernels/launchers/scratch.cuh"
@@ -480,70 +481,6 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(const float* xf, int
 // An e2m1 value has at most 2 significant bits and an e4m3 scale at most 4,
 // so their product is exact in bf16; the per-tensor scale is applied to the
 // output columns after accumulation (a per-row factor of the weight matrix).
-
-// A block's 8 NT NVFP4 weight rows as its lanes read them: lane (g, t) the row row_of(i, held) of column tile i, VPL
-// values of each span of SPAN from VPL t on (zeros past W's rows).  STREAM: the scales loaded as ldg_stream loads the
-// codes, by an asm volatile load, so a load issued before pdl_wait stays there.
-template <int SPAN, int NT, bool STREAM = false>
-struct Fp4Lane {
-  static constexpr int VPL = SPAN / 4, WORDS = VPL / 8;  // eight codes a word
-  struct Span {
-    uint32_t codes[NT][WORDS], scales[NT];  // an e4m3 scale (a byte) for 16 values
-  };
-  const uint8_t *codes[NT], *scales[NT];
-  bool held[NT];
-
-  template <class RowOf>
-  __device__ __forceinline__ Fp4Lane(const uint8_t* Q, const uint8_t* S, int K, int t, RowOf row_of) {
-#pragma unroll
-    for (int i = 0; i < NT; ++i) {
-      const int n = row_of(i, held[i]);
-      const size_t row = size_t(held[i] ? n : 0);
-      codes[i] = Q + row * (K >> 1) + (VPL / 2) * t;
-      scales[i] = S + row * (K >> 4) + (VPL / 16) * t;
-    }
-  }
-  __device__ __forceinline__ static uint32_t load_scales(const uint8_t* p) {
-    if constexpr (!STREAM) {
-      if constexpr (SPAN == 128) return *reinterpret_cast<const uint16_t*>(p);
-      else return *p;
-    } else if constexpr (SPAN == 128) {
-      uint16_t v;
-      asm volatile("ld.global.nc.L1::no_allocate.u16 %0, [%1];" : "=h"(v) : "l"(p));
-      return v;
-    } else {
-      uint32_t v;
-      asm volatile("ld.global.nc.L1::no_allocate.u8 %0, [%1];" : "=r"(v) : "l"(p));
-      return v;
-    }
-  }
-  // The span at k.
-  __device__ __forceinline__ void load(int k, Span& w) const {
-#pragma unroll
-    for (int i = 0; i < NT; ++i) {
-      if constexpr (SPAN == 128) {
-        const uint4 v = held[i] ? ldg_stream(codes[i] + (k >> 1)) : make_uint4(0, 0, 0, 0);
-        w.codes[i][0] = v.x, w.codes[i][1] = v.y, w.codes[i][2] = v.z, w.codes[i][3] = v.w;
-      } else {
-        const uint2 v = held[i] ? ldg_stream2(codes[i] + (k >> 1)) : make_uint2(0, 0);
-        w.codes[i][0] = v.x, w.codes[i][1] = v.y;
-      }
-      w.scales[i] = held[i] ? load_scales(scales[i] + (k >> 4)) : 0u;
-    }
-  }
-  // Tile i's weights of N words from q on (one, or even in number), times their scales, in bf16 (exact), two a word.
-  template <int N>
-  __device__ __forceinline__ static void decode(const Span& w, int i, int q, uint32_t (&out)[4 * N]) {
-#pragma unroll
-    for (int j = 0; j < N; ++j) fp4x8_to_bf16(w.codes[i][q + j], out + 4 * j);
-#pragma unroll
-    for (int j = 0; j < N; j += 2) {
-      const __nv_bfloat162 s = e4m3_bf16x2((w.scales[i] >> (8 * ((q + j) >> 1))) & 0xFF);
-#pragma unroll
-      for (int e = 4 * j; e < 4 * min(j + 2, N); ++e) out[e] = bf16x2_mul(out[e], s);
-    }
-  }
-};
 
 // Skinny NVFP4 GEMM, 1..16 rows.  Like k_gemm_skinny, but:
 //  * activations are plain bf16: their rounding is far below the 4-bit

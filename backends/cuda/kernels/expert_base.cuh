@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Where a kernel finds an expert group of its layer (ExpertGroupTable), which may still be on its way.
+// Where a kernel finds an expert's weights: in its layer's own planes, or in its group's object (ExpertGroupTable),
+// which may still be on its way.
 #pragma once
 
 #include "backends/cuda/kernels/common/device.cuh"
@@ -28,6 +29,42 @@ __device__ __forceinline__ const uint8_t* expert_group_base(const ExpertGroupTab
   }
   __threadfence();  // (the part's bytes were written before its bit was cleared)
   return base;
+}
+
+// An expert's weights: the planes that hold it (its codes, its blocks' scales, a scale an expert: null, 1) and its
+// place among their experts.
+template <class Scale>
+struct ExpertPlanes {
+  const uint8_t* codes;
+  const Scale* scales;
+  const float* gains;
+  int at;
+  __device__ __forceinline__ float gain() const { return gains ? gains[at] : 1.f; }
+};
+template <class Scale>
+__device__ __forceinline__ ExpertPlanes<Scale> group_planes(const ExpertGroupTable& gt, const uint8_t* base, int at) {
+  return {base + gt.data_off, reinterpret_cast<const Scale*>(base + gt.scales_off),
+          gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr, at};
+}
+// Expert e of the layer: in its group where gt has a table, else in the layer's own planes.
+template <class Scale>
+__device__ __forceinline__ ExpertPlanes<Scale> expert_planes(const ExpertGroupTable& gt, int e, const uint8_t* codes,
+                                                             const Scale* scales, const float* gains) {
+  if (!gt.group_base) return {codes, scales, gains, e};
+  const int g = e / gt.group_experts;
+  return group_planes<Scale>(gt, expert_group_base(gt, g), e - g * gt.group_experts);
+}
+// Its up projection where gt_up has a table (codes null where not): in the same object as `gate`, the planes gt gave,
+// where both tables name one, so that it is waited for once.
+template <class Scale>
+__device__ __forceinline__ ExpertPlanes<Scale> expert_up_planes(const ExpertGroupTable& gt,
+                                                                const ExpertGroupTable& gt_up, int e,
+                                                                const ExpertPlanes<Scale>& gate) {
+  if (!gt_up.group_base) return {};
+  const bool same = gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts;
+  const int g = e / gt_up.group_experts;
+  return group_planes<Scale>(gt_up, same ? gate.codes - gt.data_off : expert_group_base(gt_up, g),
+                             e - g * gt_up.group_experts);
 }
 
 }  // namespace flyx::cuda

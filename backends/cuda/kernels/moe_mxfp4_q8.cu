@@ -92,7 +92,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
   const int e_global = tk.expert, nb = tk.nb;
-  const Mxfp4Expert expert = mxfp4_expert(e_global, gt, W, D, RS);
+  const ExpertPlanes<uint16_t> expert = expert_planes(gt, e_global, W, D, RS);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x, lane = tid & 31, wm = tid >> 5, g = lane >> 2, t4 = lane & 3;
@@ -126,7 +126,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
     xssrc[q] = i < XSC && r < nb ? uint32_t(rid(sm.pids[r])) * uint32_t(units) + uint32_t(xsu[q]) : ~0u;
     xsdst[q] = uint32_t(xsu[q] * BN + xs_pos(opaque(r)));
   }
-  const Mxfp4PassWeights<GLU, BM, SU, NTH, WR, SR> weights(expert.local, N_exp, units, c0, N_work);
+  const Mxfp4PassWeights<GLU, BM, SU, NTH, WR, SR> weights(expert.at, N_exp, units, c0, N_work);
   // stage j's copies in two parts (the rows; their scales, the weights and theirs, then the group's commit), issued
   // between the units of the stage before it: no burst of copies ahead of a unit's ldmatrix
   auto stage = [&](int j, int part) {
