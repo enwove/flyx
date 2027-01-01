@@ -21,8 +21,6 @@ using interfaces::Probabilities;
 using interfaces::RecurrentState;
 using interfaces::TokenIds;
 using interfaces::WeightBlock;
-using interfaces::WorkspaceOp;
-namespace op_sizing = interfaces::op_sizing;
 
 using sizing::u;
 
@@ -39,36 +37,23 @@ ModuleNode ModelTreeBuilder::make_node(std::string name, ModuleKind kind, int ph
   return n;
 }
 
-ModuleNode ModelTreeBuilder::make_embed(int hidden, int vocab_padded, uint64_t bytes, flyx_dtype dtype,
-                                        interfaces::ScratchSizingFn scratch_fn) {
+ModuleNode ModelTreeBuilder::make_embed(int hidden, int vocab_padded, uint64_t bytes) {
   ModuleNode emb = make_node("embed", ModuleKind::embed);
-  emb.dims.hidden = hidden;
-  emb.dims.inter = vocab_padded;
+  emb.dims.vocab = vocab_padded;
   WeightBlock w;
   w.name = "embed";
   w.kind = ObjectKind::embed_weights;
   w.bytes = bytes;
-  w.dtype = dtype;
   w.vocab_rows = vocab_padded;
   emb.weights.push_back(std::move(w));
   emb.inputs.push_back({"tokens", TokenIds{0, FLYX_DT_I32}, ObjectKind::row_result, false, 0});
   emb.outputs.push_back({"hidden", HiddenVector{hidden, FLYX_DT_F32}, ObjectKind::row_result, false, 0});
-  if (scratch_fn) {
-    emb.scratch_fn = std::move(scratch_fn);
-  } else {
-    emb.scratch_fn = [hidden](int rows, bool) -> std::vector<WorkspaceOp> {
-      const uint64_t b = op_sizing::align_up(u(rows) * u(hidden) * sizeof(float), op_sizing::kBufferAlignBytes);
-      return {{"embed norm", b, {{"embed norm", b}}}};
-    };
-  }
   return emb;
 }
 
-ModuleNode ModelTreeBuilder::make_head(int hidden, int vocab_unpadded, uint64_t bytes, bool tied, bool has_q8_gemm,
-                                       flyx_dtype dtype, interfaces::ScratchSizingFn scratch_fn) {
+ModuleNode ModelTreeBuilder::make_head(int hidden, int vocab_unpadded, uint64_t bytes, bool tied) {
   ModuleNode head = make_node("head", ModuleKind::head);
-  head.dims.hidden = hidden;
-  head.dims.inter = vocab_unpadded;
+  head.dims.vocab = vocab_unpadded;
   WeightBlock hw;
   hw.name = "head";
   hw.kind = ObjectKind::head_weights;
@@ -76,24 +61,10 @@ ModuleNode ModelTreeBuilder::make_head(int hidden, int vocab_unpadded, uint64_t 
   // A tied head's GEMM reads the embedding's table, every row: its step names the one embed object (whose bytes hold
   // the table), and `bytes` is the head's own (its norm, an adapter), never a copy of the table.
   hw.embed_read = tied ? interfaces::EmbedRead::whole_table : interfaces::EmbedRead::none;
-  hw.dtype = dtype;
   head.weights.push_back(std::move(hw));
   head.inputs.push_back({"hidden_in", HiddenVector{hidden, FLYX_DT_F32}, ObjectKind::row_result, false, 0});
   head.outputs.push_back(
       {"probabilities", Probabilities{vocab_unpadded, FLYX_DT_F32}, ObjectKind::row_result, false, 0});
-  if (scratch_fn) {
-    head.scratch_fn = std::move(scratch_fn);
-  } else {
-    head.scratch_fn = [hidden, has_q8_gemm](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-      const uint64_t mix_b = op_sizing::align_up(u(rows) * u(hidden) * sizeof(float), op_sizing::kBufferAlignBytes);
-      const int head_rows = prefill ? 1 : rows;
-      const uint64_t gemm_sc = op_sizing::gemm_scratch_bytes(head_rows, hidden, has_q8_gemm);
-      const uint64_t norm_h =
-          op_sizing::align_up(u(head_rows) * u(hidden) * sizeof(float), op_sizing::kBufferAlignBytes);
-      return {{"bank mix", mix_b, {{"bank mix", mix_b}}},
-              {"head", gemm_sc + norm_h, {{"GEMM staging", gemm_sc}, {"normed input", norm_h}}}};
-    };
-  }
   return head;
 }
 
@@ -158,13 +129,11 @@ void ModelTreeBuilder::add_recurrent_state(ModuleNode& attn, std::string name, c
   attn.states.push_back({std::move(name), state, ObjectKind::recurrent_state, true, 0});
 }
 
-void ModelTreeBuilder::add_dense_weights(ModuleNode& node, std::string name, uint64_t bytes, flyx_dtype dtype,
-                                         int part) {
+void ModelTreeBuilder::add_dense_weights(ModuleNode& node, std::string name, uint64_t bytes, int part) {
   WeightBlock w;
   w.name = std::move(name);
   w.kind = ObjectKind::dense_weights;
   w.bytes = bytes;
-  w.dtype = dtype;
   w.part = part;
   node.weights.push_back(std::move(w));
 }

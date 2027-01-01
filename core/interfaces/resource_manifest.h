@@ -148,18 +148,6 @@ struct StepUse {
 enum class StepKind { layer, embed, head, drafter_context, drafter_round };
 enum class ManifestPhase { prefill, decode };
 
-// One op inside a step's workspace, for the per-op detail the audit shows; its items name the buffers the op needs.
-struct WorkspaceItem {
-  std::string name;
-  uint64_t bytes = 0;
-};
-
-struct WorkspaceOp {
-  std::string name;
-  uint64_t bytes = 0;
-  std::vector<WorkspaceItem> items;  // what the op's bytes are made of (they sum to `bytes`)
-};
-
 struct ResourceStep {
   StepKind kind = StepKind::layer;
   std::string name;
@@ -169,18 +157,13 @@ struct ResourceStep {
   int slice = 0;            // sub-batch inside the chunk
   int rows = 0;
   std::vector<StepUse> uses;
-  // What lives through the whole layer step beside the ops (loop messages the attention writes and the MoE reads).
-  uint64_t workspace_carry_bytes = 0;
+  // The temporary device memory the step runs in, which the backend alone states (exec::StepWorkspaces):
+  // a prefill step's; a decode round's steps run in the session's own row buffers.
+  uint64_t workspace_bytes = 0;
   // StepKind::drafter_round: what each draft step of a drafter that drafts a step at a time reads of the K/V it attends
   // over that the backend keeps in the sequence (ModuleNode::draft_step_kv: an MTP layer's own, over the context), from
   // device memory: the step's first draft step once, each further one by WorkBatch::draft_steps.
   uint64_t draft_step_kv_bytes = 0;
-  std::vector<WorkspaceOp> workspace_ops;  // run in turn: the workspace holds the largest
-  uint64_t workspace_bytes() const {
-    uint64_t most = 0;
-    for (const auto& op : workspace_ops) most = op.bytes > most ? op.bytes : most;
-    return workspace_carry_bytes + most;
-  }
   // Absolute KV position of the step's first row: the session's tokens before the request plus the rows before this
   // slice, from the same StepContext the step's KV spans come from, so every visit of one slice carries the same
   // value.  -1: not stated (a hand-built or synthetic manifest), and pricing keeps its own estimate; 0 is a real start

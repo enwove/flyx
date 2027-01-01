@@ -112,7 +112,7 @@ ManifestRequest PrefillPricer::pass_request(const PrefillPass& p, const HandPlan
 
 void PrefillPricer::build_pass_manifests(const PrefillPassSplit& split, const HandPlanShape& shape,
                           const ManifestRequest* own_req) const {
-  if (!req_.build_manifest_ahead || req_.quote_threads <= 1) return;
+  if (req_.quote_threads <= 1) return;
   std::vector<ManifestRequest> missing;
   PrefillPassCursor at = split.start();
   PrefillPass p;
@@ -124,8 +124,7 @@ void PrefillPricer::build_pass_manifests(const PrefillPassSplit& split, const Ha
   std::vector<std::shared_ptr<const ResourceManifest>> built(missing.size());
   run_tasks(missing.size(), req_.quote_threads, [&](size_t i) {
     try {
-      if (auto m = req_.build_manifest_ahead(missing[i]))
-        built[i] = std::make_shared<const ResourceManifest>(std::move(*m));
+      built[i] = std::make_shared<const ResourceManifest>(req_.build_manifest(missing[i]));
     } catch (...) {
     }
   });

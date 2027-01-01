@@ -19,26 +19,14 @@ namespace {
 
 using namespace interfaces;
 namespace as = interfaces::adapter_sizing;
-using op_sizing::GenericWorkspaceDims;
 
 using sizing::align256;
-
-bool is_float(int32_t dt) { return dt == FLYX_DT_BF16 || dt == FLYX_DT_F16 || dt == FLYX_DT_F32; }
-bool is_nvfp4(int32_t dt) { return dt == FLYX_DT_NVFP4 || dt == FLYX_DT_GGML_NVFP4; }
 
 uint64_t numel(const flyx_tensor_view* t) {
   if (!t) return 0;
   uint64_t n = 1;
   for (int i = 0; i < t->ndim; ++i) n *= uint64_t(t->shape[i]);
   return n;
-}
-
-const flyx_tensor_view* tensor(const flyx_model_desc& d, int wi) {
-  return wi >= 0 && wi < d.n_weights ? d.weights[wi].t : nullptr;
-}
-int32_t dtype(const flyx_model_desc& d, int wi) {
-  const flyx_tensor_view* t = tensor(d, wi);
-  return t ? t->dtype : -1;
 }
 
 // Whether an attention block's indexer is DeepSeek's lightning indexer (FLYX_INDEX_DSA: NemoChonk's).
@@ -52,187 +40,6 @@ uint64_t node_bytes(const flyx_model_desc& d, std::initializer_list<int> weights
   for (int wi : weights) b += packed_weight_bytes(d, wi);
   return b + as::block_bytes(d, block);
 }
-
-// A block's adapters multiply the block's input by the stacked a's of the linears that read it, and the last linear's
-// input by its own.  `ws.lora` aligns `ldu` to 4 floats (16 bytes) matching CUDA state.cpp row_needs without padding
-// packed weights.  A sparse MoE's last product takes a scratch of its own (ws.moe_lora).
-void add_lora_part(GenericWorkspaceDims& ws, const as::UploadedRanks& r, int in, int last_in) {
-  if (r.max <= 0) return;
-  ws.lora = as::align4(std::max({ws.lora, r.in, r.out}));
-  if (r.in > 0) ws.lora_part = std::max(ws.lora_part, op_sizing::lora_down_part_floats(r.in, in, 1));
-  if (r.out > 0 && last_in > 0)
-    ws.lora_part = std::max(ws.lora_part, op_sizing::lora_down_part_floats(r.out, last_in, 1));
-  ws.k_max = std::max(ws.k_max, r.max);
-}
-void add_lora_part(GenericWorkspaceDims& ws, const flyx_model_desc& d, const as::BlockLinears& l) {
-  add_lora_part(ws, as::uploaded_ranks(d, l), l.in[0], l.in[l.n - 1]);
-}
-
-}  // namespace
-
-GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
-  GenericWorkspaceDims ws{};
-  ws.hidden = d.hidden;
-  ws.k_max = d.hidden;
-  ws.q8_parts = force_q8;
-  bool moe_mxfp4 = true, gated_mxfp4 = false;
-  for (int w = 0; w < d.n_weights; ++w) {
-    const flyx_weight& wt = d.weights[w];
-    if (!wt.t) continue;
-    // 8-bit inputs, as the backend sizes its GEMM staging for them (settle_rows): GGML blocks', and whatever else takes
-    // them, MXFP4 experts beside float linears among them.
-    if (is_q8_block_dtype(wt.t->dtype) || wt.activations == FLYX_ACT_Q8 || wt.activations == FLYX_ACT_MXFP8_Q8)
-      ws.q8_parts = true;
-    if ((wt.t->dtype == FLYX_DT_NVFP4 || wt.t->dtype == FLYX_DT_GGML_NVFP4) && wt.activations == FLYX_ACT_NVFP4_BF16)
-      ws.f32_rows = true;
-  }
-  for (int b = 0; b < d.n_blocks; ++b) {
-    const flyx_block& blk = d.blocks[b];
-    if (blk.kind == FLYX_BLOCK_ATTN) {
-      const auto& a = blk.attn;
-      const int q_dim = a.n_heads * a.head_dim;
-      const int kv_dim = a.n_kv * a.head_dim;
-      const bool dsa = has_dsa_indexer(a);
-      // The backend stacks the linears that read the block's input as one (loader/bind.cpp attention()): q, k, v, a
-      // gate of its own (FLYX_GATE_SEPARATE), and a DSA indexer's key projection, index_dim rows after them.
-      ws.proj = std::max(ws.proj, (a.gate ? 2 * q_dim : q_dim) + 2 * kv_dim + (dsa ? a.index_dim : 0));
-      ws.act = std::max(ws.act, q_dim);
-      ws.q = std::max(ws.q, q_dim);
-      ws.n_heads = std::max(ws.n_heads, a.n_heads);
-      ws.head_dim = std::max(ws.head_dim, a.head_dim);
-      ws.k_max = std::max({ws.k_max, a.hidden, q_dim});
-      // Even the dense prefix of a DSA layer skips the wide global split-KV pass.
-      if (a.window == 0 && !dsa) ws.has_global_attn = true;
-      add_lora_part(ws, d, as::linears(a));
-      if (dsa) {
-        // DSA: the indexer's query heads and head weights (op_sizing's index rows) and its query input's
-        // LayerNorm rows, each a linear apart; the scores are the sequence's, not a pass's, and a prompt pass's
-        // selections its own (index_keep positions a row).
-        ws.dsa_heads = std::max(ws.dsa_heads, a.index_heads);
-        ws.dsa_dim = std::max(ws.dsa_dim, a.index_dim);
-        ws.index_keep = std::max(ws.index_keep, a.token_budget / std::max(1, a.group_size));
-        ws.act = std::max(ws.act, a.hidden);
-        ws.k_max = std::max(ws.k_max, a.index_heads * a.index_dim);
-      } else if (a.has_indexer) {  // QSA: q's heads and the key beside them, a selection of whole groups a row
-        ws.index_proj = std::max(ws.index_proj, (1 + a.index_heads) * a.index_dim);
-        ws.index_keep = std::max(ws.index_keep, a.token_budget / std::max(1, a.group_size));
-        ws.qsa_n_heads = std::max(ws.qsa_n_heads, a.n_heads);
-        ws.qsa_head_dim = std::max(ws.qsa_head_dim, a.head_dim);
-      }
-    } else if (blk.kind == FLYX_BLOCK_REL_ATTN) {
-      // Its rows are its own architecture's to size (Inkling-2's tree); here its widest GEMM input and its adapters.
-      const auto& r = blk.rel_attn;
-      const int q_dim = r.n_heads * r.head_dim;
-      ws.k_max = std::max({ws.k_max, r.hidden, q_dim, r.loop_rank > 0 ? 2 * r.hidden : 0, r.loop_rank});
-      // q, gate and rel read one input together, k and v one of their own each.
-      as::UploadedRanks ranks = as::uploaded_ranks(d, as::linears(r));
-      const auto rank = [&](int lin) { return as::uploaded_rank(d, r.lora[lin]); };
-      ranks.in = std::max({rank(FLYX_REL_LIN_Q) + rank(FLYX_REL_LIN_GATE) + rank(FLYX_REL_LIN_REL),
-                           rank(FLYX_REL_LIN_K), rank(FLYX_REL_LIN_V)});
-      add_lora_part(ws, ranks, r.hidden, q_dim);
-    } else if (blk.kind == FLYX_BLOCK_GDN) {
-      const auto& g = blk.gdn;
-      const int vw = g.nv * g.dv;
-      const int u = std::max(g.updates, 1);  // delta steps a token (a gated delta product's)
-      // The projections' rows: the convolved channels, z's, then b's u and a's one a value head.
-      ws.proj = std::max(ws.proj, flyx_gdn_channels(&g) + vw + (u + 1) * g.nv);
-      ws.act = std::max(ws.act, vw);
-      ws.gdn_o = std::max(ws.gdn_o, vw);
-      ws.gdn_nk = std::max(ws.gdn_nk, g.nk);
-      ws.gdn_nv = std::max(ws.gdn_nv, g.nv);
-      ws.gdn_dk = std::max(ws.gdn_dk, g.dk);
-      ws.gdn_dv = std::max(ws.gdn_dv, g.dv);
-      ws.gdn_updates = std::max(ws.gdn_updates, u);
-      ws.k_max = std::max({ws.k_max, g.hidden, vw});
-      add_lora_part(ws, d, as::linears(g));
-    } else if (blk.kind == FLYX_BLOCK_MLP) {
-      const auto& f = blk.mlp;
-      // FLYX_MOE_RELU2 has no gate: up's rows alone, no gate half.
-      ws.proj = std::max(ws.proj, f.act == FLYX_MOE_RELU2 ? f.inter : 2 * f.inter);
-      ws.act = std::max(ws.act, f.inter);
-      ws.k_max = std::max({ws.k_max, f.hidden, f.inter});
-      const flyx_tensor_view* gate = tensor(d, f.gate);
-      const flyx_tensor_view* down = tensor(d, f.down);
-      if (!(gate && is_q8_block_dtype(gate->dtype)) && !(down && is_q8_block_dtype(down->dtype))) ws.need_glu = true;
-      if (f.has_per_layer) {  // its stage's gate and projection (Gemma 4's E2B and E4B)
-        const flyx_tensor_view* pl_gate = tensor(d, f.per_layer_gate);
-        if (pl_gate && pl_gate->ndim == 2) ws.k_max = std::max(ws.k_max, int(pl_gate->shape[0]));
-      }
-      add_lora_part(ws, d, as::linears(f));
-    } else if (blk.kind == FLYX_BLOCK_PER_LAYER_INPUT) {
-      // Every layer's input of a row at once: the embedded rows' projection into them, in the projection slot.
-      const auto& q = blk.per_layer_input;
-      ws.proj = std::max(ws.proj, q.layers * q.dim);
-      ws.k_max = std::max(ws.k_max, q.layers * q.dim);
-    } else if (blk.kind == FLYX_BLOCK_HC && (blk.hc.phase == FLYX_HC_MIX || blk.hc.phase == FLYX_HC_COLLAPSE)) {
-      // Hyper-connections mix the streams through a low rank; EXPAND, READ and WRITE run no projection.
-      const auto& h = blk.hc;
-      ws.hc_streams = std::max(ws.hc_streams, h.streams);
-      ws.proj = std::max({ws.proj, h.streams * h.hidden, h.rank + h.streams});
-      ws.act = std::max(ws.act, h.rank + h.streams);
-      ws.k_max = std::max({ws.k_max, h.streams * h.hidden, h.rank});
-    } else if (blk.kind == FLYX_BLOCK_PLE) {
-      const auto& p = blk.ple;
-      const int wide = p.streams * p.hidden, embedded = (p.ngram - 1) * p.heads_per_order * p.row_width;
-      ws.ple_embed = std::max(ws.ple_embed, embedded);
-      ws.ple_input = std::max(ws.ple_input, wide + 1);
-      ws.proj = std::max(ws.proj, wide);
-      ws.act = std::max(ws.act, wide);
-      ws.k_max = std::max(ws.k_max, embedded);
-    } else if (blk.kind == FLYX_BLOCK_MOE) {
-      // Routed experts (gpt-oss's): the router's logits, the routed pairs' scratch (moe_stage_bytes) and a
-      // shared expert's dense linears where there is one.
-      const auto& e = blk.moe;
-      ws.proj = std::max({ws.proj, e.n_experts, 2 * e.shared_inter});
-      ws.act = std::max(ws.act, e.shared_inter);
-      ws.moe_experts = std::max(ws.moe_experts, e.n_experts);
-      ws.moe_topk = std::max(ws.moe_topk, e.top_k);
-      ws.moe_inter = std::max(ws.moe_inter, e.inter);
-      ws.k_max = std::max({ws.k_max, e.hidden, e.inter, 2 * e.hidden, e.loop_rank, e.shared_inter, e.latent});
-      // Latent experts: the routed rows projected to the latent width, the experts' sum back to hidden.
-      ws.moe_latent = std::max(ws.moe_latent, e.latent);
-      const int gu = e.gate_up >= 0 ? e.gate_up : e.gate;
-      const int32_t gu_dt = dtype(d, gu), up_dt = dtype(d, e.up), dn_dt = dtype(d, e.down);
-      // The MXFP4 pass experts are gpt-oss's gated ones (CUDA's mxfp4_pass_block): others, squared-ReLU experts among
-      // them, run as GGML blocks, whose scratch keeps a bf16 view of up to kMoeDefaultChunkRows rows.
-      const bool mxfp4 = e.act == FLYX_MOE_SWIGLU_OAI && gu_dt == FLYX_DT_GGML_MXFP4 && dn_dt == FLYX_DT_GGML_MXFP4;
-      moe_mxfp4 = moe_mxfp4 && mxfp4;
-      if (e.act != FLYX_MOE_RELU2)
-        gated_mxfp4 |= gu_dt == FLYX_DT_GGML_MXFP4 || up_dt == FLYX_DT_GGML_MXFP4 || dn_dt == FLYX_DT_GGML_MXFP4;
-      ws.moe_stage.nvfp4 |= is_nvfp4(gu_dt) || is_nvfp4(up_dt) || is_nvfp4(dn_dt);
-      ws.moe_stage.q8_blocks |= is_q8_block_dtype(gu_dt) || is_q8_block_dtype(up_dt) || is_q8_block_dtype(dn_dt);
-      ws.moe_stage.pass_view |= mxfp4 || is_float(gu_dt) || is_float(up_dt) || is_float(dn_dt);
-      for (int wi : {gu, e.up, e.down})
-        if (wi >= 0 && d.weights[wi].activations == FLYX_ACT_BF16) ws.moe_stage.bf16_inputs = true;
-      const as::UploadedRanks lora = as::uploaded_ranks(d, as::linears(e));
-      add_lora_part(ws, lora, e.hidden, 0);
-      ws.moe_lora |= lora.max > 0;
-    } else if (blk.kind == FLYX_BLOCK_HEAD) {
-      const auto& h = blk.head;
-      if (const int rank = as::uploaded_rank(d, h.lora); rank > 0) {
-        ws.lora = as::align4(std::max(ws.lora, rank));
-        ws.k_max = std::max(ws.k_max, rank);
-      }
-    }
-  }
-  ws.moe_stage.mxfp4_only = ws.moe_experts > 0 && moe_mxfp4;
-  // Gateless MXFP4 experts with 8-bit inputs, in a model without gated MXFP4 ones: the backend's passes stage their
-  // activations in 8 bits.  Where its options keep it from that, it names the wider carve itself
-  // (prefill_workspace_minimum).
-  for (int b = 0; b < d.n_blocks; ++b) {
-    if (d.blocks[b].kind != FLYX_BLOCK_MOE) continue;
-    const auto& e = d.blocks[b].moe;
-    const bool gateless = e.act == FLYX_MOE_RELU2;
-    const auto mxfp4_q8 = [&](int w) {
-      return dtype(d, w) == FLYX_DT_GGML_MXFP4 && d.weights[w].activations == FLYX_ACT_Q8;
-    };
-    ws.moe_pair.take(e.hidden, e.latent, e.inter, gateless,
-                     gateless && !gated_mxfp4 && mxfp4_q8(e.gate_up) && mxfp4_q8(e.down));
-  }
-  return ws;
-}
-
-namespace {
 
 // MLP block `block`'s node bytes: its linears, its norm and, where it has them, the norm after it, the layer's
 // scalar and its per-layer input stage (the gate, the projection and the norm after it).
@@ -303,33 +110,10 @@ interfaces::LayerBlocks mixer_and_ffn(const flyx_model_desc& d, std::span<const 
 }
 
 ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& spec) {
-  GenericWorkspaceDims ws = target_workspace(d, spec.force_q8);
-  drafters::widen_workspace(d, &ws);
-  auto layer_ws = [ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-    const uint64_t b = op_sizing::generic_workspace_bytes(rows, ws, prefill);
-    return {{"layer workspace", b, {{"layer workspace", b}}}};
-  };
-  // Hyper-connections' EXPAND runs in the embedding's step, their COLLAPSE in the head's, each in a layer's workspace.
-  const bool streams = ws.hc_streams > 0;
-  auto embed_ws = [layer_ws, streams](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-    return streams ? layer_ws(rows, prefill) : std::vector<WorkspaceOp>{};
-  };
-  // The head runs on the pass's last row, a round's every row.
-  auto head_ws = [H = d.hidden, ws, embed_ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-    std::vector<WorkspaceOp> ops = embed_ws(rows, prefill);
-    const uint64_t b = op_sizing::head_workspace_bytes(rows, H, ws, prefill);
-    ops.push_back({"head", b, {{"head", b}}});
-    return ops;
-  };
-
   const int embed = spec.pass.embed_block, head = spec.pass.head_block;
   const bool has_embed = embed >= 0 && embed < d.n_blocks, has_head = head >= 0 && head < d.n_blocks;
   const int vocab_pad = has_embed ? d.blocks[embed].embed.vocab : d.vocab;
   const int vocab_out = has_head ? d.blocks[head].head.vocab_out : d.vocab;
-  const flyx_tensor_view* embed_t = has_embed ? tensor(d, d.blocks[embed].embed.table) : nullptr;
-  const flyx_tensor_view* head_t = has_head ? tensor(d, d.blocks[head].head.w) : nullptr;
-  const flyx_dtype embed_dt = embed_t ? static_cast<flyx_dtype>(embed_t->dtype) : FLYX_DT_GGML_Q8_0;
-  const flyx_dtype head_dt = head_t ? static_cast<flyx_dtype>(head_t->dtype) : embed_dt;
   uint64_t head_norm_bytes = 0;
   if (has_head && d.blocks[head].head.norm.w >= 0) {
     head_norm_bytes = norm_vector_bytes(d.weights[d.blocks[head].head.norm.w].t);
@@ -338,17 +122,15 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   ModelTreeBuilder tb;
   ModuleNode root = tb.make_node(spec.name, ModuleKind::model);
   root.dims.hidden = d.hidden;
-  root.children.push_back(tb.make_embed(d.hidden, vocab_pad, align256(spec.pass.embed_bytes), embed_dt, embed_ws));
+  root.children.push_back(tb.make_embed(d.hidden, vocab_pad, align256(spec.pass.embed_bytes)));
 
   ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
-  body.dims.hidden = d.hidden;
   std::map<int, int> kv_layer;  // a K/V state -> the layer whose attention holds it
   for (size_t i = 0; i < spec.layers.size(); ++i) {
     const int p = int(i);
     const std::string lp = "L" + std::to_string(p);
     const auto [mixer, ffn] = mixer_and_ffn(d, spec.layers[i]);
     ModuleNode layer = tb.make_node(lp, ModuleKind::layer, p);
-    layer.dims.hidden = d.hidden;
 
     // The blocks around the layer's mixer and FFN, stated with its mixer: a layer's dense weights are one object, as
     // the backends pack a layer's blocks.
@@ -363,7 +145,6 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
     if (mb.kind == FLYX_BLOCK_GDN) {
       const auto& g = mb.gdn;
       ModuleNode gn = tb.make_node(lp + ".gdn", ModuleKind::gdn, p);
-      gn.dims.hidden = g.hidden;
       const bool split = g.qkv < 0;  // q, k and v apart (read only then)
       ModelTreeBuilder::add_dense_weights(gn, lp + " gdn dense",
                         node_bytes(d, {g.norm.w, g.qkv, g.z, g.b, g.a, g.out, g.conv_w, g.A_log, g.dt_bias,
@@ -372,17 +153,11 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
                                        split ? g.v : -1},
                                    mixer));
       add_beside(gn);
-      gn.scratch_fn = layer_ws;
       layer.children.push_back(std::move(gn));
     } else {
       const auto& a = mb.attn;
       const bool dsa = has_dsa_indexer(a), qsa = a.has_indexer && !dsa;
       ModuleNode an = tb.make_node(lp + ".attn", ModuleKind::attention, p);
-      an.dims.hidden = a.hidden;
-      an.dims.n_heads = a.n_heads;
-      an.dims.n_kv = a.n_kv;
-      an.dims.head_dim = a.head_dim;
-      an.dims.sliding_window = a.window;
       if (a.has_indexer) {  // the layer's token_budget in whole groups: QSA's of group_size tokens, DSA's of one
         an.dims.qsa_group = dsa ? 1 : a.group_size;
         an.dims.qsa_keep = KvIndexerSpec::grouped_indexer_of_budget(an.dims.qsa_group, a.token_budget).keep_blocks;
@@ -415,7 +190,6 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
                                       " is listed before an earlier layer's");
         kv_layer[a.kv] = p;
       }
-      an.scratch_fn = layer_ws;
       layer.children.push_back(std::move(an));
     }
 
@@ -427,17 +201,14 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
     if (fb.kind == FLYX_BLOCK_MLP) {
       const auto& f = fb.mlp;
       ModuleNode mn = tb.make_node(lp + ".mlp", ModuleKind::mlp, p);
-      mn.dims.hidden = f.hidden;
-      mn.dims.inter = f.inter;
       ModelTreeBuilder::add_dense_weights(mn, lp + " mlp dense", mlp_bytes(d, f, ffn));
-      mn.scratch_fn = layer_ws;
       layer.children.push_back(std::move(mn));
     } else {
       const auto& e = fb.moe;
       // A routed layer (gpt-oss's), or one with a dense MLP beside its experts and norms around both, the router's
-      // own norm and input scale and a scale per expert (Gemma 4's 26B-A4B): those are dense weights of the layer,
-      // the MLP's scratch the shared workspace's (target_workspace visits its block).  The parts of a looped or
-      // convolved one (Inkling-2's) are weights and scratch this tree does not size; such models build their own.
+      // own norm and input scale and a scale per expert (Gemma 4's 26B-A4B): those are dense weights of the layer.
+      // The parts of a looped or convolved one (Inkling-2's) are weights this tree does not size; such models build
+      // their own.
       if (e.loop_rank > 0 || e.post_conv >= 0 || e.res_query >= 0 || e.sconv >= 0)
         throw std::invalid_argument("decoder tree: layer " + lp + "'s routed experts have parts it does not size");
       const flyx_mlp_block* beside = nullptr;
@@ -448,12 +219,8 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
         beside = &d.blocks[e.mlp].mlp;
       }
       ModuleNode mn = tb.make_node(lp + ".moe", ModuleKind::moe, p);
-      mn.dims.hidden = e.hidden;
       mn.dims.n_experts = e.n_experts;
       mn.dims.top_k = e.top_k;
-      mn.dims.expert_inter = e.inter;
-      // The dense MLP beside the experts runs on every row, as a shared expert does: both are the shared stage.
-      mn.dims.shared_inter = (e.has_shared ? e.shared_inter : 0) + (beside ? beside->inter : 0);
       // The layer's own weights: norms, router, the experts' biases and scales, latent experts' projections, the shared
       // expert and the MLP beside; then the experts', which the backend packs expert by expert and reports exactly
       // (ABI 109) where its layout is larger.
@@ -469,7 +236,6 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       if (beside) own += mlp_bytes(d, *beside, e.mlp);
       ModelTreeBuilder::add_dense_weights(mn, lp + " moe dense", own);
       tb.add_packed_experts(mn, p, lp, d, e);
-      mn.scratch_fn = layer_ws;
       layer.children.push_back(std::move(mn));
     }
 
@@ -478,7 +244,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   root.children.push_back(std::move(body));
 
   ModuleNode drafter;
-  if (drafters::paged_drafter_node(d, ws, vocab_out, embed_dt, tb, &drafter)) {
+  if (drafters::paged_drafter_node(d, tb, &drafter)) {
     ModelTreeBuilder::add_feature_taps(drafter, d.hidden, spec.taps);
     root.children.push_back(std::move(drafter));
   }
@@ -494,7 +260,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   root.children.push_back(tb.make_head(d.hidden, vocab_out,
                                        (tied ? 0 : align256(spec.pass.head_bytes)) + head_norm_bytes +
                                            head_adapter_bytes + head_extra_bytes,
-                                       tied, ws.q8_parts, head_dt, head_ws));
+                                       tied));
   return root;
 }
 
@@ -514,18 +280,7 @@ GeneratedManifest DecoderTree::manifest(const flyx_model_desc& d, const DecoderT
   }
   ManifestGenOptions o = opts;
   o.drafter_context_before_head = !spec.contexts_after_head;
-  const ModuleNode* t = nullptr;
-  if (o.force_q8_workspace) {
-    std::call_once(q8_once_, [&] {
-      DecoderTreeSpec q8 = spec;
-      q8.force_q8 = true;
-      q8_tree_ = build_decoder_tree(d, q8);
-    });
-    t = &q8_tree_;
-  } else {
-    t = tree(d, spec);
-  }
-  return generate_tree_manifest(*t, request, o, /*hooks=*/nullptr);
+  return generate_tree_manifest(*tree(d, spec), request, o, /*hooks=*/nullptr);
 }
 
 }  // namespace flyx::models::common

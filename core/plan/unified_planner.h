@@ -385,10 +385,8 @@ struct PlanRequest {
   // What the CPU can run of each physical layer's dense MLP (core/plan/dense_offload.h DenseCpuFit; empty or a layer
   // absent: no CPU path).  The backend's evidence: an automatic choice needs its bit_exact (Gate 4).
   std::vector<DenseCpuFit> dense_cpu_fits;
+  // Any thread, several at once: a prompt's passes build their manifests on quote_threads.
   BuildManifestForRequestFn build_manifest;
-  // build_manifest's manifest where building it calls no backend, on any thread and several at once; nullopt where it
-  // would.  A prompt's passes build theirs on quote_threads with it (unset: one after another, by build_manifest).
-  std::function<std::optional<interfaces::ResourceManifest>(const interfaces::ManifestRequest&)> build_manifest_ahead;
   EstimateWorkForStepFn estimate_step_work;
   // Set: every shape's budgets come from it, and nullopt means that shape is unavailable (an automatic candidate is
   // dropped, a hand plan is refused, a cached plan of it is not served), never state.budgets in its place.  Unset:

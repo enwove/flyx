@@ -501,9 +501,6 @@ void Inkling2::ensure_model_tree() const {
     spec.n_passes = n_passes_;
     spec.layers.resize(size_t(n_phys_));
     std::vector<bool> seen(size_t(n_phys_), false);
-    const bool has_q8 = std::any_of(d.weights, d.weights + d.n_weights, [](const flyx_weight& w) {
-      return w.t && common::is_q8_block_dtype(w.t->dtype);
-    });
     const int core_len = core_end_ - core_start_;
     std::vector<bool> counted(size_t(d.n_weights), false);  // (a core layer's visits share its weights)
     auto first = [&](int w) { return w >= 0 && !counted[size_t(w)] && (counted[size_t(w)] = true); };
@@ -540,13 +537,10 @@ void Inkling2::ensure_model_tree() const {
       ls.n_heads = a.n_heads;
       ls.n_kv = a.n_kv;
       ls.head_dim = a.head_dim;
-      ls.d_rel = a.d_rel;
       ls.conv = a.conv;
       ls.n_experts = m.n_experts;
       ls.top_k = m.top_k;
-      ls.inter = m.inter;
       ls.expert_dtype = static_cast<flyx_dtype>(d.weights[m.gate_up].t->dtype);
-      ls.has_q8_dense = has_q8;
       // The physical layer's adapters (every visit reads the same ones; the carve holds them once) as the backend carves
       // them: each active linear padded to a multiple of 8, rank-0 linears omitted (adapter_sizing).  The carve pins
       // their blocks.

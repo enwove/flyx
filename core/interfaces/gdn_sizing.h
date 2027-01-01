@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Gated delta prefill geometry shared by the workspace quote and the kernels.
+// Gated delta prefill geometry, shared by the kernels and the carve of the scratch they run in.
 #pragma once
 
 #include <algorithm>
@@ -34,15 +34,6 @@ inline GdpPackedLayout gdp_packed_layout(uint64_t tokens, int nk, int nv, int dk
   p.g = p.beta + rows * uint64_t(nv);
   p.floats = p.g + tokens * uint64_t(nv);
   return p;
-}
-
-// A pass's GDN scratch in slot a, at least two chunks of tokens. Multi-update blocks use the packed scan.
-// The backend raises the floor where it needs the float32 token set or the unfused pass's full pseudo-rows.
-inline uint64_t gdn_prefill_floats(int rows, int nk, int nv, int dk, int dv, int updates = 1) {
-  if (rows <= 0 || nk <= 0 || nv <= 0 || dk <= 0 || dv <= 0) return 0;
-  const uint64_t rg = uint64_t(std::max(rows, 2 * kGdnChunkSize));
-  if (updates > 1) return gdp_packed_layout(rg, nk, nv, dk, dv, updates).floats;
-  return detail::gdn_chunk_floats(rg, nv) + rg * (uint64_t(nv) * dv + 2ull * uint64_t(nk) * dk + 2ull * nv);
 }
 
 }  // namespace flyx::interfaces::op_sizing

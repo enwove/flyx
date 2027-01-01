@@ -471,7 +471,7 @@ ResourceManifest pass_manifest(int64_t pos, int rows, bool native, Ids* ids_out 
                uint64_t(rows) * kKvRow};
     kv.write_offset = uint64_t(pos) * kKvRow;
     s.uses.push_back(kv);
-    s.workspace_carry_bytes = uint64_t(rows) * kWsPerRow;
+    s.workspace_bytes = uint64_t(rows) * kWsPerRow;
     m.steps.push_back(std::move(s));
   }
   ResourceStep h = step(StepKind::head, -1, 1);

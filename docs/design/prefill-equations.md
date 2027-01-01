@@ -195,11 +195,10 @@ chunk starts at multiples of 32. 3p is one exactly when p is, since 3 and 32 are
 coprime. A snapshot at token s is the one at row 3s under the same condition. So
 the prefill alignment and the checkpoints stay at 32 tokens.
 
-For Rg = max(R, 64), `op_sizing::gdn_prefill_floats` reserves scratch for 3 Rg
-update rows plus 3 Rg nv dv output floats. The fused `gdp_conv_prep` writes one
+For Rg = max(R, 64), the scan holds 3 Rg key and value rows and Rg query rows
+(`op_sizing::gdp_packed_layout`). The fused `gdp_conv_prep` writes one
 q and g row per token and `gdp_chunk` produces one output per token.
 
 With `fusion=0`, `gdp_spread` expands the rows from `gdn_conv` and `gdn_prep`
-for `gdn_chunk`, with identical results. CUDA's `prefill_workspace_minimum`
-includes the extra token buffers. Unsupported devices or shapes run the three
+for `gdn_chunk`, with identical results, in scratch of its own. Unsupported devices or shapes run the three
 updates one token at a time.

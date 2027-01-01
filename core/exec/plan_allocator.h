@@ -79,10 +79,7 @@ struct AllocateRequest {
   bool include_lent_in_arena = true;
   // The MLPs the CPU can run (PlanRequest::dense_cpu_fits; null: none): a decode plan's dense ring is sized by them.
   const std::vector<plan::DenseCpuFit>* dense_cpu_fits = nullptr;
-  plan::BuildManifestForRequestFn build_manifest;
-  // build_manifest's manifest where it needs no backend call, which compile_ahead's thread never makes; nullopt where
-  // it would.  Unset: nothing is compiled ahead.
-  std::function<std::optional<interfaces::ResourceManifest>(const interfaces::ManifestRequest&)> build_manifest_ahead;
+  plan::BuildManifestForRequestFn build_manifest;  // compile_ahead calls it on its thread
   // Live budgets of a pass shape (device / pinned / RAM, each counting what the bound plan holds as reclaimable, so a
   // walk's whole peak is compared once: compute_prefill_budgets). Every prefill bind and every decode bind whose walk
   // is not the planner's own is checked against them before the backend is touched. A callback that returns nullopt
@@ -186,8 +183,8 @@ class PlanAllocator {
   // Starts compiling, on a thread of its own, the binds prepare(req) would compile now (a prefill pass's, while the
   // pass before it runs: file comment), and returns that thread's CompilingAhead.  While it lives the caller changes
   // nothing that thread reads: it calls nothing else here, and keeps what serializes prepares.  Nothing is compiled
-  // for a request that is not a prefill pass with a resource plan and build_manifest_ahead, or that the fast path or
-  // the cache serves, nor where no thread starts: the pass's prepare compiles its bind then.
+  // for a request that is not a prefill pass with a resource plan, or that the fast path or the cache serves, nor
+  // where no thread starts: the pass's prepare compiles its bind then.
   CompilingAhead compile_ahead(const AllocateRequest& req);
   // No compile_ahead thread is left to join: none was started, or its CompilingAhead, a prepare or clear joined it.
   bool ahead_joined() const noexcept { return !ahead_thread_.joinable(); }
@@ -415,12 +412,10 @@ class PlanAllocator {
     entry,            // `compiled`
     refused,          // rejected before the backend: out.failure and out.error
     nothing_to_bind,  // an empty manifest: out.ok and out.already_active
-    needs_backend,    // ahead: the manifest needs a backend call (build_manifest_ahead gave none)
   };
-  // Compiles `ask`; `ahead`: on compile_ahead's thread, building the manifest with build_manifest_ahead.  Reads this
-  // allocator, changes nothing.
+  // Compiles `ask`.  Reads this allocator, changes nothing.
   class Compiler;
-  Compile compile(const AllocateRequest& req, const BindAsk& ask, bool ahead, CompiledEntry& compiled,
+  Compile compile(const AllocateRequest& req, const BindAsk& ask, CompiledEntry& compiled,
                   PreparedExecution& out) const;
   // The compiled bind of `ask`: the cached one, else compiled here (or taken from compile_ahead) and cached.  Null:
   // nothing to publish, and `out` says why.

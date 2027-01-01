@@ -543,11 +543,6 @@ struct PortDecl {
   ObjectScope scope = ObjectScope::pass;
 };
 
-// ---- scratch sizing hooks per leaf ----------------------------------------------------------
-
-using ScratchSizingFn = std::function<std::vector<WorkspaceOp>(int rows, bool prefill)>;
-using CarrySizingFn = std::function<uint64_t(int rows, bool prefill)>;
-
 // ---- module tree nodes ----------------------------------------------------------------------
 
 enum class ModuleKind : uint8_t {
@@ -590,13 +585,8 @@ struct ModuleNode {
   // Typed I/O ports declared on this module.
   std::vector<PortDecl> inputs;
   std::vector<PortDecl> outputs;
-  // Internal scratch (workspace ops) and intra-layer carry, computed from shared op-sizing functions.
-  ScratchSizingFn scratch_fn;
-  CarrySizingFn carry_fn;
   // Optional geometry metadata.
   LayerDims dims;
-  // model only: what the workspace its steps share is sized from, for a generator that sizes steps from the tree alone.
-  std::shared_ptr<const op_sizing::GenericWorkspaceDims> workspace;
 
   // Nested children in execution order.
   std::vector<ModuleNode> children;
@@ -624,8 +614,6 @@ struct ManifestGenOptions {
   // Emit prefill drafter_context steps before head steps (matches architectures whose prefill_program runs
   // add_contexts before HeadBlock, e.g. Qwen3.5/3.8; false = head before drafter_context for post-norm taps).
   bool drafter_context_before_head = false;
-  // Backend quantized a drafter's float weights to Q8_0 (e.g. draft_weights=q8), enabling Q8 GEMM scratch buffers.
-  bool force_q8_workspace = false;
   // What a drafter's pick through a head reads of it (flyx_backend_abilities::draft_pick_rows): > 0, the backend scans
   // a 1-bit copy of the head that the drafter's parts' bound bytes hold and scores this many of its rows for each row
   // drafted; 0, the whole head, once a pass.

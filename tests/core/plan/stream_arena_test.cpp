@@ -275,7 +275,7 @@ void test_walk_masked_arena_parity() {
   s0.kind = StepKind::layer;
   s0.visit = 0;
   s0.physical_layer = 0;
-  s0.workspace_carry_bytes = 4096;
+  s0.workspace_bytes = 4096;
   s0.uses = {{w0, 0, 16384, Access::read, 0, 0, 0, 0},
              {kv0, 0, 8192, Access::write, 0, 0, 0, 0},
              {rr0, 0, 65536, Access::write, 0, 0, 0, 0}};
@@ -344,7 +344,7 @@ void test_workspace_in_arena_reclaims_temporal_slack() {
     st.kind = StepKind::layer;
     st.visit = layer;
     st.physical_layer = layer;
-    st.workspace_carry_bytes = ws;
+    st.workspace_bytes = ws;
     st.uses = {{obj, 0, bytes, Access::read, 0, 0, 0, 0}};
     return st;
   };
@@ -399,12 +399,12 @@ void test_lent_rows_packed_in_prefill_arena() {
   s0.kind = StepKind::layer;
   s0.visit = 0;
   s0.physical_layer = 0;
-  s0.workspace_carry_bytes = 2 * MiB;
+  s0.workspace_bytes = 2 * MiB;
   s0.uses = {{w0, 0, 4 * MiB, Access::read, 0, 0, 0, 0}, {r0, 0, 12 * MiB, Access::write, 12 * MiB, 0, 0, 0}};
   s1.kind = StepKind::layer;
   s1.visit = 1;
   s1.physical_layer = 1;
-  s1.workspace_carry_bytes = 2 * MiB;
+  s1.workspace_bytes = 2 * MiB;
   s1.uses = {{w1, 0, 4 * MiB, Access::read, 0, 0, 0, 0},
              {r0, 0, 12 * MiB, Access::read, 0, 0, 0, 0},
              {r1, 0, 12 * MiB, Access::write, 12 * MiB, 0, 0, 0}};
@@ -479,13 +479,13 @@ void test_write_back_zero_growth_anti_overlap() {
   s0.kind = StepKind::layer;
   s0.visit = 0;
   s0.physical_layer = 0;
-  s0.workspace_carry_bytes = 16 * MiB;
+  s0.workspace_bytes = 16 * MiB;
   s0.uses = {{w0, 0, 8 * MiB, Access::read, 0, 0, 0, 0}, {kv0, 0, 4 * MiB, Access::write, 4 * MiB, 0, 0, 0}};
 
   s1.kind = StepKind::layer;
   s1.visit = 1;
   s1.physical_layer = 1;
-  s1.workspace_carry_bytes = 16 * MiB;
+  s1.workspace_bytes = 16 * MiB;
   s1.uses = {{w1, 0, 8 * MiB, Access::read, 0, 0, 0, 0}};
 
   // Peak step s2 sets arena_bytes = 24 (w2) + 24 (ws2) = 48 MiB, leaving plenty of slack at s1 (ws1=16, w1=8, w2=24
@@ -493,7 +493,7 @@ void test_write_back_zero_growth_anti_overlap() {
   s2.kind = StepKind::layer;
   s2.visit = 2;
   s2.physical_layer = 2;
-  s2.workspace_carry_bytes = 28 * MiB;
+  s2.workspace_bytes = 28 * MiB;
   s2.uses = {{w2, 0, 24 * MiB, Access::read, 0, 0, 0, 0}};
   m.steps = {s0, s1, s2};
 
@@ -782,7 +782,7 @@ MoeScaleCase build_moe_scale_case(int steps_per_layer, int edge_steps) {
     s.visit = layer;
     s.physical_layer = layer;
     s.rows = 4096;
-    s.workspace_carry_bytes = workspace;
+    s.workspace_bytes = workspace;
     return s;
   };
   auto read = [&](int obj) { return interfaces::StepUse{obj, 0, m.objects[size_t(obj)].bytes, Access::read, 0, 0, 0, 0}; };
@@ -1191,7 +1191,7 @@ MoeScaleCase build_scattered_moe_scale_case(int n_passes, int steps_per_layer, i
     s.visit = visit;
     s.physical_layer = layer;
     s.rows = 4096;
-    s.workspace_carry_bytes = workspace;
+    s.workspace_bytes = workspace;
     return s;
   };
   auto read = [&](int obj) {

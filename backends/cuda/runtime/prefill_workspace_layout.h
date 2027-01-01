@@ -1,15 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// CUDA prefill workspace layout: single source of truth for buffer offsets, aliasing, sizing, and step floors.
+// CUDA prefill workspace layout: single source of truth for buffer offsets, aliasing and sizing.
 //
 // Plain C++ (no CUDA headers) so both the CUDA runtime (state.cpp / pass_hooks.cpp) and pure-CPU unit tests
 // exercise the exact same layout engine. Every prefill sizing query (carve_prefill_workspace dry mode,
-// prefill_max_workspace_bytes, prefill_workspace_minimum, step_preflight) and every live pointer bind
+// prefill_max_workspace_bytes, prefill_step_workspaces, step_preflight) and every live pointer bind
 // (carve_prefill_workspace with base != nullptr) compute through layout_prefill_workspace(), guaranteeing
 // byte-for-byte identity between measured budgets and carved pointers.
 #pragma once
 
 #include <algorithm>
-#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -814,51 +813,6 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     out.hc_norm = WorkspaceCursor::at_offset(base_b, h_span * sizeof(float), hc_norm_floats * sizeof(float));
   out.total_bytes = cur.at;
   return out;
-}
-
-// ---- Unified step-floor policy (prefill_workspace_minimum) --------------------------------------
-
-struct PrefillStepFloorPolicy {
-  bool split_attention = false;
-  bool load_q8 = false;
-  int decode_once_from = INT_MAX;
-  bool nvfp4_pass_bf16 = false;
-  bool has_hc_expand_step = false;
-  bool has_hc_collapse_step = false;
-  bool has_paged_drafter_context = false;
-  bool has_generic_drafter_context = false;
-  // A gated delta product outside the packed scan needs its float32 token set and, if spread, all outputs.
-  bool gdp_token_set = false;
-  // Gateless MXFP4 experts whose passes the options make write raw up rows (RowNeeds::moe_raw_up), where the models'
-  // sizing quotes passes that stage the activations in 8 bits.
-  bool moe_raw_up = false;
-};
-
-// Computes ABI 113 prefill_workspace_minimum bytes using caller-provided layout queries (each delegating to
-// layout_prefill_workspace), guaranteeing exact byte-for-byte identity between step floors and carved layouts.
-template <class LayerMaxFn, class GenericFn, class Head1Fn, class DrafterCtxFn>
-inline uint64_t compute_prefill_workspace_minimum(int32_t rows, int32_t step_kind,
-                                                  const PrefillStepFloorPolicy& policy, LayerMaxFn&& layer_max,
-                                                  GenericFn&& generic_bytes, Head1Fn&& head1_bytes,
-                                                  DrafterCtxFn&& drafter_ctx_bytes) {
-  const bool decode_once = rows > FLYX_MAX_ROWS && rows >= policy.decode_once_from;
-  const bool staging = policy.load_q8 || decode_once || policy.nvfp4_pass_bf16;
-  const bool raw_up = rows > FLYX_MAX_ROWS && policy.moe_raw_up;
-  if (!policy.split_attention && !staging && !policy.gdp_token_set && !raw_up) return 0;
-  uint64_t floor_bytes = 0;
-  const bool any = step_kind == -1;
-  if (any || step_kind == FLYX_RES_STEP_LAYER) floor_bytes = layer_max();
-  if ((any || step_kind == FLYX_RES_STEP_EMBED) && policy.has_hc_expand_step)
-    floor_bytes = std::max<uint64_t>(floor_bytes, generic_bytes());
-  if (any || step_kind == FLYX_RES_STEP_HEAD) {
-    if (policy.has_hc_collapse_step) floor_bytes = std::max<uint64_t>(floor_bytes, generic_bytes());
-    if (policy.load_q8) floor_bytes = std::max<uint64_t>(floor_bytes, head1_bytes());
-  }
-  if (staging && (any || step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT) && policy.has_paged_drafter_context)
-    floor_bytes = std::max<uint64_t>(floor_bytes, drafter_ctx_bytes());
-  if ((any || step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT) && policy.has_generic_drafter_context)
-    floor_bytes = std::max<uint64_t>(floor_bytes, generic_bytes());
-  return floor_bytes;
 }
 
 }  // namespace flyx::cuda

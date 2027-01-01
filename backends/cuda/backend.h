@@ -707,9 +707,6 @@ struct RowNeeds {
   size_t pending_post_conv_weights = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
   flyx::interfaces::op_sizing::MoePairWidths moe_pair{};  // what a routed pair writes to RowBufs::moe_gu
-  // The options make passes on gateless MXFP4 experts write raw up rows (gateless_passes_stage_up), wider than the
-  // models' sizing quotes, which counts those the formats alone make
-  bool moe_raw_up = false;
   int shared_proj = 0;  // a shared expert's gate|up rows beside the router (RowBufs::shared_proj; side_ahead)
   // The sliding-window caches a pass ring takes (window_pass_ring_caches), in the state table's order.
   std::vector<PassRingCache> pass_rings;
@@ -740,18 +737,6 @@ struct RowNeeds {
   // gather_side copies into own.gathered, so fp4_parts must not share the transient pool with own.gathered
   bool moe_shared_fp4 = false;
   bool dspark = false;
-  // Where q8's 8-bit staging comes from, for the prefill workspace floor (prefill_workspace_minimum): a target
-  // block's linears or expert banks (q8_target: what the file's own activations, and so a model's generic sizing,
-  // declare), and a drafter's own blocks (q8_drafter: draft_weights=q8, auto beside GGML blocks, or packed blocks
-  // kept as stored, which the target's activations say nothing of).
-  bool q8_target = false, q8_drafter = false;
-  // 8-bit staging the load made that a model's generic sizing does not see: hyper-connection projections made Q8_0
-  // (hc_quant), or a drafter's 8-bit inputs beside a target without any.  Settled once at load (row_needs).
-  bool load_q8 = false;
-  // The fewest rows at which decode-once weight staging (decode_once_stage_need) steps into the prefill scratch:
-  // the least gemm_blocks_decode_once_min_rows of any candidate matrix under the tuning table; INT_MAX where none
-  // (no rule for this GPU, tuning=defaults, or no matrix of a decode-once block type).  Settled once at load.
-  int decode_once_from = INT_MAX;
   // NemoChonk's blocks', false and 0 in a model without the blocks that use them: RowBufs::side (an HC READ with
   // has_side, or an MTP with has_side), RowBufs::latent_in and latent_out (the widest latent MoE's latent), and
   // RowBufs::gdp_pseudo and gdp_out (a GDN state with updates > 1).
@@ -2969,16 +2954,9 @@ size_t prefill_pass_workspace_bytes(const flyx_bmodel* m, int R);
 // (flyx_seq_layout::bound_pass_rows), no more than one pass of the sequence takes (`max_pass_rows`); 0 where the
 // layout asks none or the model has no paged runtime (its passes carve their plan's own workspace).
 int bound_pass_rows(const flyx_bmodel* m, int asked, int max_pass_rows);
-// The ABI's prefill_workspace_minimum (113): pure host. A floor only where a choice of the backend's own outgrows
-// the generic sizing the models quote: the forced split attention (partials over every row of the pass), 8-bit
-// staging the load made (RowNeeds::load_q8: hyper-connection projections made Q8_0, or a drafter's 8-bit inputs
-// beside a target without any), decode-once weight staging from the width the tuning table first takes it
-// (RowNeeds::decode_once_from), NVFP4 experts' inputs staged as bf16 rows of the whole pass where moe_w4a4 does not
-// take them (nvfp4_pass_stage_bf16), a gated delta product's fusion=0 token set, and gateless MXFP4 experts' raw up rows
-// where the options keep a pass from staging their activations in 8 bits (RowNeeds::moe_raw_up). Each step kind then
-// names the carve of the ops it runs (runtime/state.cpp); otherwise 0, the manifest stands.
-int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
-                              uint64_t* out_bytes);
+// The ABI's prefill_step_workspaces (regions/pass_steps.cpp).
+int prefill_step_workspaces(flyx_bmodel* m, const flyx_node* nodes, int32_t n_nodes, int32_t rows,
+                            int32_t pass_rows, flyx_step_workspace* out, int32_t* n_out);
 void zero_workspace_counters(const Scratch& sc, cudaStream_t st);
 // The MoE stage buffer of a set of R rows (runtime/state.cpp): its layout, and the scratch's views of it at base.
 MoeStageLayout moe_stage_size(const flyx_bmodel* m, int R, bool prefill);

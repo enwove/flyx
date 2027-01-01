@@ -174,7 +174,7 @@ struct Engine::LoadResources {
       auto& slot = max_obj_bytes[key];
       slot = std::max(slot, o.bytes);
     }
-    for (const auto& step : m.steps) max_ws_bytes = std::max(max_ws_bytes, step.workspace_bytes());
+    for (const auto& step : m.steps) max_ws_bytes = std::max(max_ws_bytes, step.workspace_bytes);
   }
 };
 
@@ -297,6 +297,8 @@ bool Engine::open_load_backend(const LoadAsk& ask, const plan::PromptPrecision& 
     return false;
   }
   if (!bm_) return *err = "unified backend open returned no model", false;
+  prefill_nodes_ = model_->prefill_program();
+  step_workspaces_.open(exec::StepWorkspaces::of_backend(api_, bm_, prefill_nodes_));
   if (flyx_backend_abilities ab{}; flyx_backend_query_abilities(api_, bm_, &ab) == 0) {
     context_read_rows_ = ab.context_read_rows;
     // The manifests the planner keeps from before the open price a pick as a read of the whole head.

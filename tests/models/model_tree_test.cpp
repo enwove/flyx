@@ -2,7 +2,6 @@
 // Tests for the nested ModelTree (core/interfaces/model_tree.h), shared op sizing (core/interfaces/op_sizing.h),
 // Inkling-2 tree builder & Mode A/Mode B manifest generator (models/inkling2/model_tree.{h,cpp}):
 //   * typed ports and per-object valid_bytes(request, step) (including KV ring sink/ring_pad & wrap);
-//   * shared op_sizing formulas against backend kernel formulas;
 //   * loop-node weight sharing, per-expert packed leaves (group size 1 vs 8), and compute-time hook stub;
 //   * node-scoped placement with subtree inheritance and host_compute MoE GPU/CPU splitting;
 //   * Mode A: its manifests walk, at all four required shapes;
@@ -63,19 +62,16 @@ namespace {
 test::InklingLayout small_layout(bool drafter) { return test::small_inkling_layout(drafter); }
 
 ModuleNode make_mlp_layers(flyx::models::common::ModelTreeBuilder& tb, int hidden, int count) {
-  const auto no_ws = [](int, bool) -> std::vector<interfaces::WorkspaceOp> { return {}; };
   ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
   for (int p = 0; p < count; ++p) {
     ModuleNode layer = tb.make_node("L" + std::to_string(p), ModuleKind::layer, p);
     ModuleNode mlp = tb.make_node("L" + std::to_string(p) + ".mlp", ModuleKind::mlp, p);
     mlp.dims.hidden = hidden;
-    mlp.dims.inter = 128;
     WeightBlock w;
     w.name = "L" + std::to_string(p) + " mlp dense";
     w.kind = ObjectKind::dense_weights;
     w.bytes = 4096;
     mlp.weights.push_back(std::move(w));
-    mlp.scratch_fn = no_ws;
     layer.children.push_back(std::move(mlp));
     body.children.push_back(std::move(layer));
   }
@@ -263,109 +259,6 @@ void test_typed_ports_and_valid_bytes() {
   wide.rows = op_sizing::kMoePrefillSliceRows;
   check(ew.read_in_place_bytes(wide) == uint64_t(std::ceil(100000.0 * touched(wide.rows))),
         "a pass of one slice reads its experts once");
-}
-
-void test_op_sizing_formulas() {
-  // GEMM scratch: prefill (>16 rows) includes 24 MiB Q8 parts or 2.25 B/elem bf16 + counters;
-  // decode (<=16 rows) has NO 24 MiB Q8 parts and NO abuf (uses round_parts + side_parts ~10 MiB).
-  const uint64_t prefill_sc = op_sizing::gemm_scratch_bytes(4096, 2304, true);
-  const uint64_t decode_sc = op_sizing::gemm_scratch_bytes(8, 2304, true);
-  check(prefill_sc > (24ull << 20), "Prefill Q8 GEMM scratch includes 24 MiB kQ8PartsFloats");
-  check(decode_sc > (9ull << 20) && decode_sc < (16ull << 20),
-        "Decode GEMM scratch uses round staging (~10-11 MiB), not prefill's 24 MiB q8_parts");
-
-  // Attention split-K partials: 8 splits in prefill (flash capped at 16 rows), 64 splits in decode
-  const uint64_t pre_part = op_sizing::rel_attention_partial_bytes(32768, 24, 128, 16, true);
-  const uint64_t dec_part = op_sizing::rel_attention_partial_bytes(8, 24, 128, 16, false);
-  check(pre_part == 16ull * 24 * 8 * (128 + 2) * 4, "Prefill flash partials cap at 16 rows x 8 splits");
-  check(dec_part == 8ull * 24 * 64 * (128 + 2) * 4, "Decode partials use 64 splits (kRoundSplits)");
-
-  // MoE pairs & tasks: sizeof(MoeTask) == 12 (not 16) + 3 class counts, each aligned to 256 B (state.cpp:780,936-939)
-  check(op_sizing::moe_pairs_and_tasks_bytes(32768, 8, 128) == 32768ull * 8 * (4 + 12) + 256,
-        "MoE pairs & tasks uses sizeof(MoeTask) = 12 + kMoeTaskClasses * 4 (256-byte take() alignment)");
-
-  // MoE NVFP4 W4A4 vs Q8 MMQ staging at 32768 rows (Inkling-2-Mini dims)
-  const uint64_t nvfp4_stage = op_sizing::moe_stage_bytes(32768, 2304, 8, 1152, {.nvfp4 = true});
-  const uint64_t q8_stage = op_sizing::moe_stage_bytes(32768, 2304, 8, 1152, {.q8_blocks = true});
-  check(nvfp4_stage == op_sizing::moe_a4_stage_bytes(32768 * 8, 1152),
-        "NVFP4 MoE stage matches moe_a4_fast_bytes (325 MiB)");
-  check(q8_stage > nvfp4_stage && q8_stage == op_sizing::moe_q8_stage_bytes(32768ull * 8 * 1152),
-        "Q8_0 MoE stage matches moe_q8_stage_bytes (396 MiB)");
-  check(op_sizing::moe_stage_bytes(32768, 2304, 8, 1152, {.nvfp4 = true, .q8_blocks = true}) == q8_stage,
-        "NVFP4 experts beside Q8_0 ones: the pass's 8-bit rows too");
-
-  // Beside an HC MTP the backend stages GEMM inputs for max(rows, streams) (state.cpp scratch_rows): a 3-row prefix
-  // extension of a 4-stream trunk carves 4 rows' GEMM staging in its layers and in a block drafter's context.
-  op_sizing::GenericWorkspaceDims hc{};
-  hc.hidden = 64;
-  hc.k_max = 256;
-  hc.proj = 512;
-  hc.has_mtp = true;
-  hc.hc_streams = 4;
-  op_sizing::GenericWorkspaceDims flat = hc;
-  flat.hc_streams = 0;
-  op_sizing::GenericWorkspaceDims no_mtp = hc;
-  no_mtp.has_mtp = false;
-  check(op_sizing::scratch_rows(3, hc) == 4 && op_sizing::scratch_rows(5, hc) == 5 &&
-            op_sizing::scratch_rows(3, flat) == 3 && op_sizing::scratch_rows(3, no_mtp) == 3,
-        "GEMM staging rows: max(rows, HC streams) only beside an MTP");
-  const auto staged = [&](int rows) {
-    return op_sizing::align_up(op_sizing::gemm_scratch_bytes(rows, hc.k_max, false), op_sizing::kBufferAlignBytes);
-  };
-  const uint64_t gemm_gap = staged(4) - staged(3);
-  check(gemm_gap > 0 && op_sizing::drafter_context_workspace_bytes(3, hc, 0) ==
-                            op_sizing::drafter_context_workspace_bytes(3, flat, 0) + gemm_gap,
-        "a drafter context beside an HC MTP stages 4 rows' GEMM inputs for a 3-row pass");
-  // A prefill pass also holds the HC norm (rows x streams x hidden) in slot b past h's rows (no MoE overlay here: h
-  // inside slot b, which ple_gates and an MTP context's gather read beside the norm); a round keeps it in its arena.
-  const auto hc_norm_gap = [&](int rows) {
-    const uint64_t r = uint64_t(rows), H = uint64_t(hc.hidden), C = uint64_t(hc.hc_streams);
-    return op_sizing::align_up((op_sizing::align_up(r * H, 64) + r * C * H) * sizeof(float), 256) -
-           op_sizing::align_up(r * H * sizeof(float), 256);
-  };
-  const auto no_mtp_flat = [&] { auto d = no_mtp; d.hc_streams = 0; return d; }();
-  check(hc_norm_gap(3) == 3072 && hc_norm_gap(4) == 4096, "the HC norm past h's rows in slot b: 3 and 4 rows");
-  check(op_sizing::generic_workspace_bytes(3, hc, true) ==
-                op_sizing::generic_workspace_bytes(3, flat, true) + gemm_gap + hc_norm_gap(3) &&
-            op_sizing::generic_workspace_bytes(4, hc, true) ==
-                op_sizing::generic_workspace_bytes(4, flat, true) + hc_norm_gap(4) &&
-            op_sizing::generic_workspace_bytes(3, no_mtp, true) ==
-                op_sizing::generic_workspace_bytes(3, no_mtp_flat, true) + hc_norm_gap(3),
-        "a layer's workspace widens for a pass narrower than the HC streams beside an MTP, and by the HC norm");
-  check(op_sizing::generic_workspace_bytes(3, hc, false) ==
-                op_sizing::generic_workspace_bytes(3, flat, false) + gemm_gap &&
-            op_sizing::generic_workspace_bytes(4, hc, false) == op_sizing::generic_workspace_bytes(4, flat, false) &&
-            op_sizing::generic_workspace_bytes(3, no_mtp, false) ==
-                op_sizing::generic_workspace_bytes(3, no_mtp_flat, false),
-        "a round's workspace widens only for a pass narrower than the HC streams beside an MTP (its HC norm is the "
-        "arena's)");
-
-  // LoRA down-projection partial buffer caps at kLoraEarlyRows (128, matching CUDA kLoraEarlyRows), and
-  // head_workspace_bytes scores 1 row in prefill and all rows in decode.
-  {
-    op_sizing::GenericWorkspaceDims ld{};
-    ld.hidden = 1024;
-    ld.k_max = 1024;
-    ld.proj = 2048;
-    ld.act = 1024;
-    ld.q = 1024;
-    ld.n_heads = 8;
-    ld.head_dim = 128;
-    ld.lora = 24;
-    ld.lora_part = op_sizing::lora_down_part_floats(24, 1024, 1);
-    op_sizing::GenericWorkspaceDims no_lp = ld;
-    no_lp.lora_part = 0;
-    const uint64_t lp_128 = op_sizing::align_up(uint64_t(op_sizing::kLoraEarlyRows) * uint64_t(ld.lora_part) * 4, 256);
-    check(op_sizing::kLoraEarlyRows == 128 &&
-              op_sizing::generic_workspace_bytes(512, ld, true) ==
-                  op_sizing::generic_workspace_bytes(512, no_lp, true) + lp_128,
-          "generic_workspace_bytes caps LoRA down partials at kLoraEarlyRows (128)");
-    check(op_sizing::head_workspace_bytes(4096, 1024, ld, true) ==
-                  op_sizing::head_workspace_bytes(1, 1024, ld, true) &&
-              op_sizing::head_workspace_bytes(8, 1024, ld, false) >
-                  op_sizing::head_workspace_bytes(1, 1024, ld, false),
-          "head_workspace_bytes uses 1 row in prefill and all rows in decode");
-  }
 }
 
 void test_tree_structure_and_time_hook() {
@@ -575,35 +468,13 @@ void test_kv_slot_size_matches_backend_layout() {
         "Inkling-2-Mini SWA-1024 BF16 plane is 1280 * 2048 = 2621440 B");
 }
 
-void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
+void test_generic_hybrid_gdn_attn_tree() {
   // Verify ModelTreeBuilder + generate_tree_manifest(hooks=nullptr) on a Qwen3.5/Qwen3.8-style hybrid
   // 3xGDN + 1xGlobalAttn linear-residual architecture.
-  op_sizing::GenericWorkspaceDims ws{};
-  ws.hidden = 5120;
-  ws.k_max = 17408;
-  ws.proj = 2 * 17408;
-  ws.act = 17408;
-  ws.q = 24 * 256;
-  ws.gdn_o = 48 * 128;
-  ws.n_heads = 24;
-  ws.head_dim = 256;
-  ws.gdn_nk = 16;
-  ws.gdn_nv = 48;
-  ws.gdn_dk = 128;
-  ws.gdn_dv = 128;
-  ws.q8_parts = true;
-  ws.has_global_attn = true;
-
-  auto layer_ws_fn = [ws](int rows, bool prefill) -> std::vector<interfaces::WorkspaceOp> {
-    const uint64_t b = op_sizing::generic_workspace_bytes(rows, ws, prefill);
-    return {{"layer workspace", b, {{"layer workspace", b}}}};
-  };
-
   flyx::models::common::ModelTreeBuilder tb;
   ModuleNode root = tb.make_node("qwen35_synth", ModuleKind::model);
   root.dims.hidden = 5120;
-  root.children.push_back(tb.make_embed(5120, 248320, 300ull << 20, FLYX_DT_GGML_Q4_K,
-                                        [](int, bool) -> std::vector<interfaces::WorkspaceOp> { return {}; }));
+  root.children.push_back(tb.make_embed(5120, 248320, 300ull << 20));
   ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
   body.dims.hidden = 5120;
   for (int p = 0; p < 4; ++p) {
@@ -618,14 +489,10 @@ void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
       wb.kind = ObjectKind::dense_weights;
       wb.bytes = 50ull << 20;
       g.weights.push_back(std::move(wb));
-      g.scratch_fn = layer_ws_fn;
       layer.children.push_back(std::move(g));
     } else {
       ModuleNode a = tb.make_node(lp + ".attn", ModuleKind::attention, p);
       a.dims.hidden = 5120;
-      a.dims.n_heads = 24;
-      a.dims.n_kv = 4;
-      a.dims.head_dim = 256;
       WeightBlock wb;
       wb.name = lp + " attn dense";
       wb.kind = ObjectKind::dense_weights;
@@ -636,23 +503,20 @@ void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
       kv.head_dim = 256;
       kv.window = 0;
       flyx::models::common::ModelTreeBuilder::add_kv_states(a, kv, /*attach_rebuildable_draft_2bit=*/true);
-      a.scratch_fn = layer_ws_fn;
       layer.children.push_back(std::move(a));
     }
     ModuleNode mlp = tb.make_node(lp + ".mlp", ModuleKind::mlp, p);
     mlp.dims.hidden = 5120;
-    mlp.dims.inter = 17408;
     WeightBlock mwb;
     mwb.name = lp + " mlp dense";
     mwb.kind = ObjectKind::dense_weights;
     mwb.bytes = 90ull << 20;
     mlp.weights.push_back(std::move(mwb));
-    mlp.scratch_fn = layer_ws_fn;
     layer.children.push_back(std::move(mlp));
     body.children.push_back(std::move(layer));
   }
   root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(5120, 248320, 350ull << 20, /*tied=*/false, true, FLYX_DT_GGML_Q6_K));
+  root.children.push_back(tb.make_head(5120, 248320, 350ull << 20, /*tied=*/false));
 
   // 1) Prefill pass-by-pass with zero custom hooks
   ManifestRequest pbp;
@@ -716,7 +580,6 @@ void test_shared_embed_reads() {
   using interfaces::EmbedRead;
   constexpr int kH = 64, kVocab = 1000, kBlock = 4;
   constexpr uint64_t kRow = 128, kEmbed = kRow * kVocab;  // the table's vocab_rows rows
-  const auto no_ws = [](int, bool) -> std::vector<interfaces::WorkspaceOp> { return {}; };
   struct Reads {
     EmbedRead head = EmbedRead::none, round = EmbedRead::none, context = EmbedRead::none;
   };
@@ -724,11 +587,11 @@ void test_shared_embed_reads() {
     flyx::models::common::ModelTreeBuilder tb;
     ModuleNode root = tb.make_node("embed_reads", ModuleKind::model);
     root.dims.hidden = kH;
-    root.children.push_back(tb.make_embed(kH, kVocab, kEmbed, FLYX_DT_BF16, no_ws));
+    root.children.push_back(tb.make_embed(kH, kVocab, kEmbed));
     root.children.push_back(make_mlp_layers(tb, kH, 2));
     ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
-    dr.dims.hidden = kH, dr.dims.n_heads = 2, dr.dims.n_kv = 1, dr.dims.head_dim = 32, dr.dims.inter = 128;
-    dr.dims.top_k = kBlock, dr.dims.shared_inter = kVocab;
+    dr.dims.hidden = kH;
+    dr.dims.top_k = kBlock;
     for (int k = 0; k < 2; ++k) {
       WeightBlock w;
       w.name = "drafter part " + std::to_string(k);
@@ -740,9 +603,8 @@ void test_shared_embed_reads() {
       w.context_embed_read = k == 0 ? r.context : EmbedRead::whole_table;  // part 1 no context part: never counts
       dr.weights.push_back(std::move(w));
     }
-    dr.scratch_fn = no_ws;
     root.children.push_back(std::move(dr));
-    root.children.push_back(tb.make_head(kH, kVocab, 256, /*tied=*/false, false, FLYX_DT_BF16, no_ws));
+    root.children.push_back(tb.make_head(kH, kVocab, 256, /*tied=*/false));
     root.children.back().weights[0].embed_read = r.head;
     return root;
   };
@@ -887,15 +749,14 @@ void test_shared_embed_reads() {
 void test_window_drafter_tail_taps() {
   constexpr int kH = 64, kVocab = 1000, kBlock = 16, kWindow = 2048, kRows = 32768, kSub = 8192;
   const uint64_t row_bytes = uint64_t(kH) * sizeof(float);
-  const auto no_ws = [](int, bool) -> std::vector<interfaces::WorkspaceOp> { return {}; };
   const auto build = [&](int sliding_window) {
     flyx::models::common::ModelTreeBuilder tb;
     ModuleNode root = tb.make_node("window_taps", ModuleKind::model);
     root.dims.hidden = kH;
-    root.children.push_back(tb.make_embed(kH, kVocab, uint64_t(kVocab) * kH * 2, FLYX_DT_BF16, no_ws));
+    root.children.push_back(tb.make_embed(kH, kVocab, uint64_t(kVocab) * kH * 2));
     root.children.push_back(make_mlp_layers(tb, kH, 2));
     ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
-    dr.dims.hidden = kH, dr.dims.n_heads = 2, dr.dims.n_kv = 1, dr.dims.head_dim = 32, dr.dims.inter = 128;
+    dr.dims.hidden = kH;
     dr.dims.top_k = kBlock, dr.dims.sliding_window = sliding_window;
     WeightBlock w;
     w.name = "drafter part 0";
@@ -910,11 +771,8 @@ void test_window_drafter_tail_taps() {
     for (int t = 1; t <= 2; ++t)  // after the first layer and after the last
       dr.inputs.push_back({"tap_" + std::to_string(t), HiddenVector{kH, FLYX_DT_F32}, ObjectKind::feature_tap, false,
                            t * 2});
-    dr.scratch_fn = [](int rows, bool) -> std::vector<interfaces::WorkspaceOp> {
-      return {{"context", uint64_t(rows) * 1024, {}}};
-    };
     root.children.push_back(std::move(dr));
-    root.children.push_back(tb.make_head(kH, kVocab, 256, /*tied=*/false, false, FLYX_DT_BF16, no_ws));
+    root.children.push_back(tb.make_head(kH, kVocab, 256, /*tied=*/false));
     return root;
   };
   auto geometry = std::make_shared<interfaces::SessionKvGeometry>();
@@ -981,7 +839,6 @@ void test_window_drafter_tail_taps() {
   if (ctx_ok) {
     const ResourceStep& st = *w.contexts[0];
     ctx_ok = st.slice == 3 && st.rows == ring && st.pos_begin == kRows - ring;
-    for (const auto& op : st.workspace_ops) ctx_ok = ctx_ok && op.bytes == uint64_t(ring) * 1024;
   }
   check(ctx_ok, "window taps: one context step, sub-pass 3's last 2304 rows from position 30464, carved for them");
 
@@ -1040,7 +897,6 @@ void test_window_drafter_tail_taps() {
       for (size_t i = 0; ok && i < want.size(); ++i) {
         const ResourceStep& st = *v.contexts[i];
         ok = st.slice == want[i].slice && st.rows == want[i].rows && st.pos_begin == want[i].pos;
-        for (const auto& op : st.workspace_ops) ok = ok && op.bytes == uint64_t(want[i].rows) * 1024;
       }
       return ok;
     };
@@ -1093,287 +949,6 @@ void test_window_drafter_tail_taps() {
   check(dec_same, "window taps: a round's manifest is the same with or without the window");
 }
 
-// Routed MoE blocks in the generic workspace (gpt-oss-20b's shapes: hidden 2880, 32 experts of 2880, top 4): the parts
-// backends/cuda/runtime/state.cpp's generic carve takes for them, each 256-aligned.
-void test_generic_moe_workspace() {
-  constexpr int H = 2880, E = 32, K = 4, I = 2880;
-  // The compacted tasks' room: a task a pair, or the two bf16 classes' caps where they exceed it (many experts, few
-  // pairs: 200 pairs over 256 experts, 206 tasks of 32 rows and 2 of 128).
-  check(op_sizing::moe_task_room_bound(4096, E) == 4096, "MoE task room: a task a pair");
-  check(op_sizing::moe_task_room_bound(200, 256) == 208, "MoE task room: the bf16 passes' two classes past the pairs");
-
-  // The stage: MXFP4 experts take a whole pass's rows; with 8-bit or MXFP8 inputs no bf16 view, with bf16 inputs one.
-  const int R = 4096;
-  const uint64_t row_elems = uint64_t(K) * I;
-  op_sizing::MoeStageFormats mxfp4{};
-  mxfp4.mxfp4_only = mxfp4.pass_view = true;
-  check(op_sizing::moe_stage_bytes(R, H, K, I, mxfp4) == op_sizing::moe_q8_stage_bytes(R * row_elems),
-        "MXFP4 experts' stage: a pass's 8-bit rows");
-  op_sizing::MoeStageFormats mxfp4_bf16 = mxfp4;
-  mxfp4_bf16.bf16_inputs = true;
-  check(op_sizing::moe_stage_bytes(R, H, K, I, mxfp4_bf16) == R * row_elems * 2,
-        "MXFP4 experts with bf16 inputs: a pass's bf16 rows, larger than its 8-bit ones");
-  op_sizing::MoeStageFormats blocks{};  // GGML block experts: the bf16 view keeps chunks of 256 rows
-  check(op_sizing::moe_stage_bytes(R, H, K, I, blocks) ==
-            std::max(256 * row_elems * 2, op_sizing::moe_q8_stage_bytes(R * row_elems)),
-        "GGML block experts' stage: 256 bf16 rows, a pass's 8-bit rows");
-
-  op_sizing::GenericWorkspaceDims dense{};
-  dense.hidden = H;
-  dense.k_max = 2 * H;
-  dense.proj = 64 * 64 + 2 * 8 * 64;
-  dense.act = dense.q = 64 * 64;
-  dense.n_heads = 64;
-  dense.head_dim = 64;
-  dense.q8_parts = true;
-  dense.has_global_attn = true;
-  op_sizing::GenericWorkspaceDims moe = dense;
-  moe.moe_experts = E;
-  moe.moe_topk = K;
-  moe.moe_inter = I;
-  moe.moe_pair.take(H, /*latent=*/0, I, /*gateless=*/false, /*stages_up=*/false);
-  moe.moe_stage = mxfp4;
-  const auto a = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
-  const uint64_t pairs = uint64_t(R) * K;
-  const uint64_t kept = a(R * uint64_t(H) * 4) + a(pairs * 4) + a(pairs * 4);  // post_raw, ids, weights
-  const uint64_t exec = a(pairs * std::max(2 * I, H) * 4) + a(pairs * I * 4) + a(pairs * 4) +
-                        a(op_sizing::moe_task_room_bound(int(pairs), E) * 12) + a(op_sizing::kMoeTaskClasses * 4) +
-                        a(op_sizing::moe_stage_bytes(R, H, K, I, mxfp4));
-  check(op_sizing::generic_moe_exec_bytes(R, moe, true) == exec,
-        "MoE execution buffers: gate|up rows, activations, pairs, tasks, task classes and stage, each 256-aligned");
-
-  // A round (and a decode row): every piece in sequence, the experts' on top of the layer's.
-  for (const int rows : {1, 16, R}) {
-    const uint64_t p = uint64_t(rows) * K;
-    const uint64_t seq = a(rows * uint64_t(H) * 4) + a(p * 4) + a(p * 4) +
-                         op_sizing::generic_moe_exec_bytes(rows, moe, false);
-    check(op_sizing::generic_workspace_bytes(rows, moe, false) ==
-              op_sizing::generic_workspace_bytes(rows, dense, false) + seq,
-          "generic round workspace: a MoE model's experts' rows, ids, weights, pairs, tasks and stage on top of the "
-          "layer's (no overlay at " + std::to_string(rows) + " rows)");
-  }
-
-  // A prefill pass: the experts' execution buffers overlay slots p, a and b, h taken apart from slot b.
-  const op_sizing::GenericWorkspaceParts dp = op_sizing::generic_workspace_parts(R, dense, true);
-  const op_sizing::GenericWorkspaceParts mp = op_sizing::generic_workspace_parts(R, moe, true);
-  check(!dp.overlay && dp.h == 0 && dp.moe_kept == 0 && dp.moe_exec == 0 &&
-            dp.total() == op_sizing::generic_workspace_bytes(R, dense, true),
-        "a dense prefill pass: no experts, no overlay, h inside slot b");
-  check(mp.overlay && mp.prefix == dp.prefix && mp.moe_kept == kept && mp.moe_exec == exec &&
-            mp.h == a(uint64_t(R) * H * 4),
-        "a MoE prefill pass: post_raw, ids and weights kept, h apart, the experts' buffers overlaid");
-  // This layer's slot b is its queries and attention partials (wider than h): slot b without h is all of it.
-  check(mp.slots == dp.slots, "slot b without h: the layer's queries and partials, as wide as slot b here");
-  check(exec > mp.slots && op_sizing::generic_workspace_bytes(R, moe, true) == dp.prefix + kept + mp.h + exec,
-        "experts wider than the slots (gpt-oss's shapes): the overlay takes the experts' bytes");
-  const uint64_t sequential = op_sizing::generic_workspace_bytes(R, dense, true) + kept + exec;
-  check(op_sizing::generic_workspace_bytes(R, moe, true) == sequential - mp.slots + mp.h &&
-            op_sizing::generic_workspace_bytes(R, moe, true) < sequential,
-        "the overlay saves the slots' bytes less h's against the sequential layout");
-
-  // Narrow experts (8 of 64 columns, top 1): the slots wider than the experts' buffers, the overlay takes theirs.
-  op_sizing::GenericWorkspaceDims narrow = dense;
-  narrow.moe_experts = 8;
-  narrow.moe_topk = 1;
-  narrow.moe_inter = 64;
-  narrow.moe_pair.take(H, /*latent=*/0, 64, /*gateless=*/false, /*stages_up=*/false);
-  narrow.moe_stage = blocks;
-  const op_sizing::GenericWorkspaceParts np = op_sizing::generic_workspace_parts(R, narrow, true);
-  const uint64_t narrow_exec = op_sizing::generic_moe_exec_bytes(R, narrow, true);
-  check(np.overlay && narrow_exec < np.slots &&
-            op_sizing::generic_workspace_bytes(R, narrow, true) ==
-                dp.prefix + a(uint64_t(R) * H * 4) + a(uint64_t(R) * 4) + a(uint64_t(R) * 4) + np.h + np.slots,
-        "slots wider than the experts' buffers: the overlay takes the slots' bytes, the experts add none");
-  check(op_sizing::generic_workspace_bytes(R, narrow, false) ==
-            op_sizing::generic_workspace_bytes(R, dense, false) + a(uint64_t(R) * H * 4) + a(uint64_t(R) * 4) +
-                a(uint64_t(R) * 4) + narrow_exec,
-        "a round of narrow experts keeps them in sequence");
-
-  // A layer without attention partials wider than h (GDN outputs narrower than the hidden rows, no queries): slot b
-  // was h, so h apart leaves slot b with the GDN output alone.
-  op_sizing::GenericWorkspaceDims gdn = dense;
-  gdn.q = gdn.n_heads = gdn.head_dim = 0;
-  gdn.has_global_attn = false;
-  gdn.gdn_o = 1024;
-  op_sizing::GenericWorkspaceDims gdn_moe = gdn;
-  gdn_moe.moe_experts = E;
-  gdn_moe.moe_topk = K;
-  gdn_moe.moe_inter = I;
-  gdn_moe.moe_pair = moe.moe_pair;
-  gdn_moe.moe_stage = mxfp4;
-  const op_sizing::GenericWorkspaceParts gp = op_sizing::generic_workspace_parts(R, gdn, true);
-  const op_sizing::GenericWorkspaceParts gmp = op_sizing::generic_workspace_parts(R, gdn_moe, true);
-  check(gp.slots - gmp.slots == a(uint64_t(R) * H * 4) - a(uint64_t(R) * 1024 * 4) && gmp.h == a(uint64_t(R) * H * 4),
-        "slot b without h: the GDN output's rows alone");
-
-  moe.moe_lora = true;
-  check(op_sizing::generic_workspace_bytes(R, moe, true) ==
-                dp.prefix + kept + a(pairs * 4) + mp.h + std::max(exec, mp.slots) &&
-            op_sizing::generic_workspace_bytes(R, moe, false) ==
-                op_sizing::generic_workspace_bytes(R, dense, false) + kept + a(pairs * 4) +
-                    op_sizing::generic_moe_exec_bytes(R, moe, false),
-        "generic workspace: expert adapters' ids, kept outside the overlay");
-}
-
-// A prefill pass's HC norm and PLE rows in the generic carve (state.cpp's carve_prefill_workspace) at Qwen4-35B-A3B's
-// shapes: hidden 2048 over 4 streams (W 8192), proj 12288, act 8192, GDN 16/32 x 128, attention 16 heads (2 K/V) of
-// 256, PLE 16 heads x 128 (input W + 1), 256 experts (top 8, inter 512).  Before, the pass carried hc_norm
-// (rows x W floats) in its carried buffers and took the PLE embedded and input rows apart from slots p, a and b; now
-// the PLE rows share slot a with the activations (and GDN's chunk scratch) and hc_norm sits in slot b, apart from h,
-// beside the queries and partials.  At these shapes both fit inside what the slots already held: the step's workspace
-// is the bytes it would be without HC or PLE, and the pass saves the carry's hc_norm and both PLE takes outright.
-void test_generic_hc_ple_workspace() {
-  constexpr int H = 2048, C = 4, W = C * H, Z = 16 * 128;
-  op_sizing::GenericWorkspaceDims base{};
-  base.hidden = H;
-  base.k_max = W;
-  base.proj = 12288;
-  base.act = W;
-  base.q = 16 * 256;
-  base.gdn_o = 32 * 128;
-  base.n_heads = 16;
-  base.head_dim = 256;
-  base.gdn_nk = 16;
-  base.gdn_nv = 32;
-  base.gdn_dk = base.gdn_dv = 128;
-  base.q8_parts = true;
-  base.has_global_attn = true;
-  base.moe_experts = 256;
-  base.moe_topk = 8;
-  base.moe_inter = 512;
-  base.moe_pair.take(H, /*latent=*/0, 512, /*gateless=*/false, /*stages_up=*/false);
-  op_sizing::GenericWorkspaceDims full = base;
-  full.hc_streams = C;
-  full.ple_embed = Z;
-  full.ple_input = W + 1;
-  const auto a = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
-  const auto mib = [](uint64_t b) { return double(b) / double(1 << 20); };
-  for (const int R : {8192, 16384}) {
-    const uint64_t r = uint64_t(R);
-    const op_sizing::GenericWorkspaceParts bp = op_sizing::generic_workspace_parts(R, base, true);
-    const op_sizing::GenericWorkspaceParts fp = op_sizing::generic_workspace_parts(R, full, true);
-    const std::string at = std::to_string(R) + " rows";
-    // Slot a already holds GDN's chunk scratch (wider than W + 1 per row), slot b the queries and split partials
-    // (wider than W per row): the PLE rows and the HC norm add nothing.
-    check(op_sizing::gdn_prefill_floats(R, 16, 32, 128, 128) >= r * uint64_t(W + 1),
-          at + ": GDN's chunk scratch is wider than PLE's input rows (slot a)");
-    check(fp.prefix == bp.prefix && fp.moe_kept == bp.moe_kept && fp.moe_exec == bp.moe_exec && fp.h == bp.h &&
-              fp.slots == bp.slots && fp.overlay && fp.total() == bp.total(),
-          at + ": the HC norm in slot b and the PLE rows in slot a fit what the slots held: no workspace bytes added");
-    const uint64_t hc_norm = a(r * uint64_t(W) * sizeof(float));                    // the old carry's hc_norm
-    const uint64_t ple = a(r * uint64_t(Z) * sizeof(float)) + a(r * uint64_t(W + 1) * sizeof(float));  // old takes
-    const uint64_t before = bp.total() + ple + hc_norm, after = fp.total();
-    check(before - after == hc_norm + ple, at + ": the pass saves the carried hc_norm and both PLE takes");
-    check(hc_norm == (r * 32768) && ple == r * 8192 + a(r * 32772),
-          at + ": hc_norm is 32 KiB a row, the PLE rows 8 KiB + 32 KiB + 4 B a row");
-    std::printf("  qwen4-35b-a3b shape, %d rows: generic workspace %.1f MiB (unchanged), saved %.1f MiB "
-                "(hc_norm %.1f + PLE rows %.1f)\n",
-                R, mib(after), mib(before - after), mib(hc_norm), mib(ple));
-    // A round: the PLE rows after the GEMM staging, in sequence, and no HC norm (the round's arena holds it).
-    for (const int rows : {1, 16}) {
-      const uint64_t rr = uint64_t(rows);
-      check(op_sizing::generic_workspace_bytes(rows, full, false) ==
-                op_sizing::generic_workspace_bytes(rows, base, false) + a(rr * uint64_t(Z) * sizeof(float)) +
-                    a(rr * uint64_t(W + 1) * sizeof(float)),
-            std::to_string(rows) + "-row round: the PLE rows in sequence, no HC norm in the workspace");
-    }
-  }
-  // Without the MoE overlay (a dense HC model): h stays in slot b, so the HC norm goes past h's rows.  At these shapes
-  // slot b's queries and split partials (a global layer's) are wider than h plus the norm: still no bytes added.  (A
-  // slot b narrower than that widens to it: test_op_sizing_formulas' HC MTP case.)
-  op_sizing::GenericWorkspaceDims dense = full, dense_base = base;
-  dense.moe_experts = dense_base.moe_experts = 0;
-  const int R = 8192;
-  const uint64_t r = uint64_t(R);
-  const op_sizing::GenericWorkspaceParts dp = op_sizing::generic_workspace_parts(R, dense, true);
-  const op_sizing::GenericWorkspaceParts dbp = op_sizing::generic_workspace_parts(R, dense_base, true);
-  const uint64_t slot_b = dbp.slots - a(r * 12288 * 4) - a(op_sizing::gdn_prefill_floats(R, 16, 32, 128, 128) * 4);
-  const uint64_t h_and_norm = a((op_sizing::align_up(r * H, 64) + r * uint64_t(W)) * 4);
-  check(!dp.overlay && dp.h == 0 && slot_b >= h_and_norm && dp.slots == dbp.slots && dp.total() == dbp.total(),
-        "a dense HC pass: h's rows plus the HC norm fit slot b's queries and partials, no bytes added");
-
-  // Part 2 + Part 3: BF16 T/A GDN prefill sizing, index_proj in slot a after R * act, and hc_norm overlaid after
-  // non-GDN slot a inside the MoE overlay.
-  for (const int rows : {8192, 16384}) {
-    const uint64_t rr = uint64_t(rows);
-    const uint64_t rg = std::max<uint64_t>(rr, 2 * op_sizing::kGdnChunkSize);
-    const uint64_t max_chunks = (rg + 2ull * op_sizing::kGdnChunkSize - 2ull) / op_sizing::kGdnChunkSize;
-    const uint64_t gdn_old_o_v = max_chunks * 32ull * (2ull * 32 * 32 + 2ull * 32);
-    const uint64_t gdn_new_o_v = max_chunks * 32ull * (32ull * 32 + 2ull * 32);
-    const uint64_t gdn_body = rg * (32ull * 128 + 2ull * 16 * 128 + 2ull * 32);
-    check(op_sizing::gdn_prefill_floats(rows, 16, 32, 128, 128) == gdn_new_o_v + gdn_body,
-          "gdn_prefill_floats sizes BF16 T/A intermediates (1088 floats per chunk-head)");
-    check((gdn_old_o_v - gdn_new_o_v) * sizeof(float) == max_chunks * 32ull * 1024ull * sizeof(float),
-          "gdn_prefill_floats saves one 32x32 bf16-halved chunk-head matrix (32.1 MiB @ 8K, 64.1 MiB @ 16K)");
-
-    // QSA index_proj = (1 + 4) * 128 = 640 fits inside slot a after R * act (256 + 20 = 276 <= 292.1 MiB @ 8K):
-    // prefix shrinks by 20 MiB (40 MiB @ 16K) and total adds 0 bytes beside the MoE overlay.
-    op_sizing::GenericWorkspaceDims qsa = full;
-    qsa.index_proj = 5 * 128;
-    const op_sizing::GenericWorkspaceParts fp = op_sizing::generic_workspace_parts(rows, full, true);
-    const op_sizing::GenericWorkspaceParts qp = op_sizing::generic_workspace_parts(rows, qsa, true);
-    check(qp.overlay && qp.prefix == fp.prefix && qp.slots == fp.slots && qp.total() == fp.total(),
-          "QSA index_proj = 640 fits in slot a after R * act beside MoE overlay: 0 bytes added");
-    // Larger index_proj that overflows GDN widens slot a to a(R*act*4) + a(R*index_proj*4), still outside prefix.
-    op_sizing::GenericWorkspaceDims wide_ix = full;
-    wide_ix.index_proj = 33 * 128;  // 4224 -> 132 MiB @ 8K; 256 + 132 = 388 > 292.1 MiB
-    const op_sizing::GenericWorkspaceParts wp = op_sizing::generic_workspace_parts(rows, wide_ix, true);
-    const uint64_t gdn_a = a(op_sizing::gdn_prefill_floats(rows, 16, 32, 128, 128) * sizeof(float));
-    const uint64_t ix_a = a(rr * uint64_t(W) * sizeof(float)) + a(rr * uint64_t(wide_ix.index_proj) * sizeof(float));
-    check(wp.prefix == fp.prefix && wp.slots == fp.slots + (ix_a - gdn_a),
-          "wide index_proj widens slot a by (act + index_proj - gdn) while staying out of prefix");
-    // Decode rounds and dense prefill keep index_proj in the prefix.
-    for (const int dec_r : {1, 16}) {
-      check(op_sizing::generic_workspace_bytes(dec_r, qsa, false) ==
-                op_sizing::generic_workspace_bytes(dec_r, full, false) +
-                    a(uint64_t(dec_r) * uint64_t(qsa.index_proj) * sizeof(float)),
-            "decode rounds keep index_proj in prefix");
-    }
-    op_sizing::GenericWorkspaceDims dense_qsa = qsa;
-    dense_qsa.moe_experts = 0;
-    const op_sizing::GenericWorkspaceParts dqp = op_sizing::generic_workspace_parts(rows, dense_qsa, true);
-    const op_sizing::GenericWorkspaceParts dfp = op_sizing::generic_workspace_parts(rows, dense, true);
-    check(!dqp.overlay && dqp.prefix == dfp.prefix + a(rr * uint64_t(qsa.index_proj) * sizeof(float)) &&
-              dqp.slots == dfp.slots,
-          "dense prefill (no MoE overlay) keeps index_proj in prefix");
-  }
-
-  // hc_norm overlaid after non-GDN slot a: when slot b (GDN/attention) is narrower than hc_norm, hc_norm no longer
-  // inflates slot b on top of GDN's chunk scratch.
-  {
-    op_sizing::GenericWorkspaceDims narrow_b = full;
-    narrow_b.has_global_attn = false;
-    narrow_b.n_heads = 16;
-    narrow_b.head_dim = 128;
-    narrow_b.q = 16 * 128;  // q (64 MiB) + state (68 MiB) = 132 MiB < hc_norm (256 MiB) @ 8K
-    narrow_b.gdn_o = 16 * 128;
-    op_sizing::GenericWorkspaceDims narrow_b_no_hc = narrow_b;
-    narrow_b_no_hc.hc_streams = 0;
-    const int R8 = 8192;
-    const uint64_t r8 = uint64_t(R8);
-    const op_sizing::GenericWorkspaceParts with_hc = op_sizing::generic_workspace_parts(R8, narrow_b, true);
-    const op_sizing::GenericWorkspaceParts no_hc = op_sizing::generic_workspace_parts(R8, narrow_b_no_hc, true);
-    const uint64_t p_b = a(r8 * uint64_t(narrow_b.proj) * sizeof(float));
-    const uint64_t gdn_a = a(op_sizing::gdn_prefill_floats(R8, 16, 32, 128, 128) * sizeof(float));
-    const uint64_t hc_a = a(r8 * uint64_t(narrow_b.ple_input) * sizeof(float));
-    const uint64_t hc_n = a(r8 * uint64_t(W) * sizeof(float));
-    // With PLE (hc_a = 256.03 MiB), hc_a + hc_norm = 512.03 > a + b (292.13 + 132 = 424.13), saving GDN - hc_a = 36.1 MiB
-    // vs putting hc_norm in slot b (292.13 + 256 = 548.13).
-    check(with_hc.slots == p_b + hc_a + hc_n && with_hc.slots < p_b + gdn_a + hc_n,
-          "hc_norm after non-GDN slot a saves GDN overhang over placing hc_norm in slot b");
-    // Without PLE and with act = 4096 (hc_a = 128 MiB): hc_a + hc_norm = 384 <= a + b (424.13), so hc_norm adds 0 bytes!
-    op_sizing::GenericWorkspaceDims slim = narrow_b;
-    slim.act = 4096;
-    slim.ple_embed = slim.ple_input = 0;
-    op_sizing::GenericWorkspaceDims slim_no_hc = slim;
-    slim_no_hc.hc_streams = 0;
-    const op_sizing::GenericWorkspaceParts sp = op_sizing::generic_workspace_parts(R8, slim, true);
-    const op_sizing::GenericWorkspaceParts snp = op_sizing::generic_workspace_parts(R8, slim_no_hc, true);
-    check(sp.slots == snp.slots && sp.total() == snp.total(),
-          "hc_norm after non-GDN slot a adds 0 bytes when hc_a + hc_norm <= GDN + slot_b");
-  }
-}
-
 void test_inkling2_drafter_tree_delegation() {
   struct MiniDesc {
     int hidden = 64, vocab = 100;
@@ -1418,13 +993,10 @@ void test_inkling2_drafter_tree_delegation() {
   };
 
   auto base_spec = test::inkling_tree_spec(small_layout(false));
-  for (auto& ls : base_spec.layers) {
-    ls.has_q8_dense = false;
-    ls.expert_dtype = FLYX_DT_BF16;
-  }
+  for (auto& ls : base_spec.layers) ls.expert_dtype = FLYX_DT_BF16;
   base_spec.taps = {{3, false}, {9, true}};
 
-  // 1) Plain description (no drafter blocks): no drafter node, zero extra workspace dims.
+  // 1) Plain description (no drafter blocks): no drafter node.
   MiniDesc plain_d;
   {
     flyx_block eb{};
@@ -1439,11 +1011,10 @@ void test_inkling2_drafter_tree_delegation() {
   }
   const flyx_model_desc plain_view = plain_d.view();
   const ModuleNode plain_tree = inkling2::build_inkling_model_tree(base_spec, plain_view);
-  check(find_kind_node(plain_tree, ModuleKind::drafter) == nullptr && plain_tree.workspace->k_max == 64 &&
-            plain_tree.workspace->cx == 0 && plain_tree.workspace->ckv == 0 && !plain_tree.workspace->q8_parts,
-        "Inkling-2 tree with plain desc has no drafter node and zero drafter workspace widening");
+  check(find_kind_node(plain_tree, ModuleKind::drafter) == nullptr,
+        "Inkling-2 tree with plain desc has no drafter node");
 
-  // 2) DSpark description: paged_drafter_node + widen_workspace populate dims, parts, KV states, taps, and the workspace.
+  // 2) DSpark description: paged_drafter_node gives its dims, parts, K/V states and taps.
   MiniDesc dspark_d = plain_d;
   {
     const flyx_norm no_norm{-1, 0, 0.0, 0.0};
@@ -1479,15 +1050,13 @@ void test_inkling2_drafter_tree_delegation() {
   const ModuleNode* ds_head = find_kind_node(dspark_tree, ModuleKind::head);
   check(ds_dr != nullptr && plain_head != nullptr && ds_head != nullptr && plain_head->id == ds_head->id,
         "Inkling-2 tree via paged_drafter_node keeps head id invariant with and without a drafter");
-  check(ds_dr && ds_dr->dims.hidden == 64 && ds_dr->dims.n_experts == 2 && ds_dr->dims.top_k == 8 &&
-            ds_dr->dims.shared_inter == 100 && ds_dr->dims.loop_rank == 32 && ds_dr->dims.sliding_window == 0 &&
+  check(ds_dr && ds_dr->dims.top_k == 8 &&
+            ds_dr->dims.sliding_window == 0 &&
             ds_dr->weights.size() == 3 && ds_dr->states.size() == 2 && ds_dr->inputs.size() == 2 &&
             ds_dr->outputs.size() == 1,
         "Inkling-2 DSpark drafter node carries exact dims, 1+2 weight parts, 2 KV states, 2 taps, and draft_tokens");
-  check(dspark_tree.workspace->k_max == 192 && dspark_tree.workspace->cx == 64 && dspark_tree.workspace->ckv == 64,
-        "Inkling-2 DSpark's workspace widens via drafters::widen_workspace");
 
-  // 3) Sliding-window Q8 DFlash2 description: sets sliding_window, shared_inter, q8_parts, and stacked ckv.
+  // 3) Sliding-window Q8 DFlash2 description: sets sliding_window and stacks its layers' K/V in one state.
   MiniDesc df_d = plain_d;
   {
     const flyx_norm no_norm{-1, 0, 0.0, 0.0};
@@ -1516,49 +1085,16 @@ void test_inkling2_drafter_tree_delegation() {
   const flyx_model_desc df_view = df_d.view();
   const ModuleNode df_tree = inkling2::build_inkling_model_tree(base_spec, df_view);
   const ModuleNode* df_dr = find_kind_node(df_tree, ModuleKind::drafter);
-  check(df_dr != nullptr && df_dr->dims.sliding_window == 16 && df_dr->dims.shared_inter == 100 &&
+  check(df_dr != nullptr && df_dr->dims.sliding_window == 16 &&
             df_dr->weights.size() == 3 && df_dr->states.size() == 1 &&
             std::get<KvCache>(df_dr->states[0].data).layers == 2,
-        "Inkling-2 sliding-window DFlash2 drafter node sets sliding_window and shared_inter");
-  check(df_tree.workspace->q8_parts && df_tree.workspace->k_max == 256 && df_tree.workspace->cx == 64 &&
-            df_tree.workspace->ckv == 128,
-        "Inkling-2 DFlash2 widens q8_parts, k_max (n_taps*H), cx, and stacked ckv via widen_workspace");
+        "Inkling-2 sliding-window DFlash2 drafter node sets sliding_window");
   ManifestRequest dec;
   dec.phase = ManifestPhase::decode, dec.round_rows = 8, dec.context = 256, dec.speculation = true;
   const GeneratedManifest gm = inkling2::generate_manifest(df_tree, dec);
   check(gm.manifest.refusal.empty() && plan::walk(gm.manifest, plan::floor_plan(gm.manifest)).valid,
         "Inkling-2 DFlash2 manifest via paged_drafter_node walks validly");
 
-  // 4) An NVFP4 matrix that takes NVFP4 inputs in prompt passes, and an adapter on the attention: every step's staging
-  // holds the float32 rows those inputs are rounded from, and its rows the adapter's projections.
-  MiniDesc fp4_d = plain_d;
-  {
-    flyx_block rb{};
-    rb.kind = FLYX_BLOCK_REL_ATTN;
-    auto& r = rb.rel_attn;
-    r.hidden = 64, r.n_heads = 4, r.n_kv = 2, r.head_dim = 16;
-    r.q = fp4_d.w({64, 64}, FLYX_DT_NVFP4);
-    fp4_d.weights[size_t(r.q)].activations = FLYX_ACT_NVFP4_BF16;
-    r.lora[FLYX_REL_LIN_Q].rank = r.lora[FLYX_REL_LIN_GATE].rank = 8, r.lora[FLYX_REL_LIN_K].rank = 12;
-    r.lora[FLYX_REL_LIN_O].rank = 8;
-    fp4_d.add(rb);
-  }
-  const flyx_model_desc fp4_view = fp4_d.view();
-  const ModuleNode fp4_tree = inkling2::build_inkling_model_tree(base_spec, fp4_view);
-  check(fp4_tree.workspace->f32_rows && !plain_tree.workspace->f32_rows && fp4_tree.workspace->lora == 16,
-        "Inkling-2's workspace: float32 rows for NVFP4 inputs, the widest of an adapter's stacked and lone ranks");
-  ManifestRequest wide;
-  wide.phase = ManifestPhase::prefill, wide.rows = wide.pass_rows = 2048, wide.context = 4096;
-  const auto least = [&](const ModuleNode& t) {
-    uint64_t b = UINT64_MAX;
-    for (const auto& st : inkling2::generate_manifest(t, wide).manifest.steps)
-      if (st.kind == interfaces::StepKind::layer) b = std::min(b, st.workspace_bytes());
-    return b;
-  };
-  const uint64_t staged = op_sizing::gemm_scratch_bytes(2048, 64, false, true, false, true) -
-                          op_sizing::gemm_scratch_bytes(2048, 64, false);
-  check(staged > 0 && least(fp4_tree) >= least(plain_tree) + staged,
-        "Inkling-2's prompt steps reserve the staging of NVFP4 inputs");
 }
 
 }  // namespace
@@ -1567,15 +1103,12 @@ int main(int argc, char** argv) {
   const std::string plans_dir = argc > 1 ? argv[1] : "tools/plans";
   test_typed_ports_and_valid_bytes();
   test_kv_slot_size_matches_backend_layout();
-  test_op_sizing_formulas();
   test_tree_structure_and_time_hook();
   test_mode_a_synthetic();
   test_expert_grouping_synthetic(plans_dir);
-  test_generic_hybrid_gdn_attn_tree_and_op_sizing();
+  test_generic_hybrid_gdn_attn_tree();
   test_shared_embed_reads();
   test_window_drafter_tail_taps();
-  test_generic_moe_workspace();
-  test_generic_hc_ple_workspace();
   test_inkling2_drafter_tree_delegation();
   return flyx::test::finish("model_tree_test");
 }

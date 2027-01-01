@@ -155,8 +155,7 @@ class Flattener {
       f.chunk = st.chunk;
       f.slice = st.slice;
       f.rows = st.rows;
-      f.workspace_bytes = st.workspace_bytes();
-      f.workspace_carry_bytes = st.workspace_carry_bytes;
+      f.workspace_bytes = st.workspace_bytes;
       f.workspace_arena_offset = i < arena_.step_workspace_offsets.size() ? arena_.step_workspace_offsets[i]
                                                                           : FLYX_RES_NO_ARENA_OFFSET;
       if (i < walk_.steps.size()) add_lists(int(i), walk_.steps[i], f);

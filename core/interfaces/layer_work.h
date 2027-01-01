@@ -27,24 +27,17 @@ enum class PrefillOrder { pass_by_pass = 0, layer_by_layer = 1 };
 
 // What a manifest's generator and its hooks read of a tree's node: each kind of node sets its own.
 struct LayerDims {
-  int hidden = 0;
-  int inter = 0;  // a head's: the vocabulary it scores; a drafter's: its blocks' widest MLP
-  int n_heads = 0;
-  int n_kv = 0;
-  int head_dim = 0;
-  int sliding_window = 0;  // 0: full causal context
+  int hidden = 0;          // the model's own
+  int vocab = 0;           // the embedding's rows, or the tokens the head scores
+  int sliding_window = 0;  // a drafter's: the rows its context keeps (0: every one)
   // Attention that reads the positions its indexer selects (both zero: every position).
   int qsa_keep = 0;   // groups kept a row
   int qsa_group = 0;  // positions a group
   // Routed experts (n_experts == 0: none).
   int n_experts = 0;
   int top_k = 0;  // a drafter's: the tokens of its block
-  int expert_inter = 0;  // one expert's intermediate width
-  int shared_inter = 0;  // the width of what runs on every row beside them (0: nothing); a drafter's: its vocabulary
-  // Inkling-2's: its relative positions' width, its causal convolutions' taps, whether an attention adds a residual to
-  // the bank, and the rank of the gates a loop's passes go through (a drafter's: DSpark's Markov rank).
-  int rel_dim = 0;
-  int conv_taps = 0;
+  // Inkling-2's: whether a layer's attention adds a residual to the bank, and the rank of the gates a loop's passes go
+  // through.
   bool pushes_residual = false;
   int loop_rank = 0;
   bool operator==(const LayerDims&) const = default;

@@ -55,6 +55,7 @@
 #include "core/plan/walk_projection.h"
 #include "models/common/model_tree_builder.h"
 #include "tests/common/check.h"
+#include "tests/common/layer_workspaces.h"
 
 using namespace flyx;
 using namespace flyx::plan;
@@ -68,7 +69,6 @@ using interfaces::ObjectKind;
 using interfaces::RecurrentState;
 using interfaces::ResourceManifest;
 using interfaces::WeightBlock;
-using interfaces::WorkspaceOp;
 namespace op_sizing = interfaces::op_sizing;
 
 namespace {
@@ -89,32 +89,15 @@ struct MoeShape {
 };
 
 // A generic hybrid MoE: embed, `layers` x (mixer + MoE of `experts` packed experts), head.
+constexpr uint64_t kDenseBlockBytes = 24 * kMiB;  // a mixer's dense weights
+
 ModuleNode build_moe_tree(const MoeShape& sh, uint32_t seed) {
   models::common::ModelTreeBuilder tb;
   constexpr int H = 2048;
-  op_sizing::GenericWorkspaceDims ws{};
-  ws.hidden = H;
-  ws.k_max = 4096;
-  ws.proj = 8192;
-  ws.act = 4096;
-  ws.q = 16 * 256;
-  ws.gdn_o = 32 * 128;
-  ws.n_heads = 16;
-  ws.head_dim = 256;
-  ws.gdn_nk = 16;
-  ws.gdn_nv = 32;
-  ws.gdn_dk = 128;
-  ws.gdn_dv = 128;
-  ws.q8_parts = true;
-  ws.has_global_attn = true;
-  auto layer_ws = [ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-    const uint64_t b = op_sizing::generic_workspace_bytes(rows, ws, prefill);
-    return {{"layer workspace", b, {{"layer workspace", b}}}};
-  };
   std::mt19937 rng(seed);
   ModuleNode root = tb.make_node("moe_synth", ModuleKind::model);
   root.dims.hidden = H;
-  root.children.push_back(tb.make_embed(H, 248320, 500 * kMiB, FLYX_DT_GGML_Q4_K, nullptr));
+  root.children.push_back(tb.make_embed(H, 248320, 500 * kMiB));
   ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
   body.dims.hidden = H;
   for (int p = 0; p < sh.layers; ++p) {
@@ -125,9 +108,6 @@ ModuleNode build_moe_tree(const MoeShape& sh, uint32_t seed) {
     ModuleNode mixer = tb.make_node(lp + (attn ? ".attn" : ".gdn"), attn ? ModuleKind::attention : ModuleKind::gdn, p);
     mixer.dims.hidden = H;
     if (attn) {
-      mixer.dims.n_heads = 16;
-      mixer.dims.n_kv = 2;
-      mixer.dims.head_dim = 256;
       KvCache kv{};
       kv.n_kv = 2;
       kv.head_dim = 256;
@@ -136,16 +116,12 @@ ModuleNode build_moe_tree(const MoeShape& sh, uint32_t seed) {
     WeightBlock mw;
     mw.name = lp + " mixer dense";
     mw.kind = ObjectKind::dense_weights;
-    mw.bytes = 24 * kMiB;
+    mw.bytes = kDenseBlockBytes;
     mixer.weights.push_back(std::move(mw));
-    mixer.scratch_fn = layer_ws;
     ModuleNode moe = tb.make_node(lp + ".moe", ModuleKind::moe, p);
     moe.dims.hidden = H;
-    moe.dims.inter = 512;
     moe.dims.n_experts = sh.experts;
     moe.dims.top_k = sh.top_k;
-    moe.dims.expert_inter = 512;
-    moe.dims.shared_inter = 512;
     WeightBlock fw;
     fw.name = lp + " FFN dense";
     fw.kind = ObjectKind::dense_weights;
@@ -155,13 +131,12 @@ ModuleNode build_moe_tree(const MoeShape& sh, uint32_t seed) {
     for (auto& v : prior) v = uint16_t(rng() % 4096);
     tb.add_packed_experts(moe, p, lp, sh.experts, sh.top_k, sh.expert_bytes_per_layer, FLYX_DT_GGML_Q4_K,
                           std::span<const uint16_t>(prior));
-    moe.scratch_fn = layer_ws;
     layer.children.push_back(std::move(mixer));
     layer.children.push_back(std::move(moe));
     body.children.push_back(std::move(layer));
   }
   root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(H, 248320, 500 * kMiB, /*tied=*/false, true, FLYX_DT_GGML_Q6_K));
+  root.children.push_back(tb.make_head(H, 248320, 500 * kMiB, /*tied=*/false));
   return root;
 }
 
@@ -190,7 +165,9 @@ struct MoeRig {
   ResourceManifest manifest(const ManifestRequest& mr) const {
     interfaces::ManifestGenOptions opts;
     opts.draft_pick_rows = draft_pick_rows;
-    return models::common::generate_tree_manifest(tree, mr, opts).manifest;
+    ResourceManifest m = models::common::generate_tree_manifest(tree, mr, opts).manifest;
+    test::state_layer_workspaces(&m, 24 * kMiB, 128 * 1024);
+    return m;
   }
 
   explicit MoeRig(const MoeShape& sh, uint32_t seed = 7) : shape(sh), tree(build_moe_tree(sh, seed)) {
@@ -590,7 +567,7 @@ RandomCase random_case(Rng& rng) {
   for (int s = 0; s < n_steps; ++s) {
     interfaces::ResourceStep st;
     st.rows = 1 + int(rng.below(512));
-    if (rng.pct(70)) st.workspace_ops.push_back({"ws", rng.below(8) * 65536, {}});
+    if (rng.pct(70)) st.workspace_bytes = rng.below(8) * 65536;
     const int n_uses = int(rng.below(uint64_t(std::min(n_obj, 12)) + 1));
     for (int k = 0; k < n_uses; ++k) {
       const int id = int(rng.below(uint64_t(n_obj)));
@@ -855,43 +832,36 @@ void test_moe_scale(FILE* dump, const std::map<std::string, uint64_t>* expect) {
   }
 }
 
-// A prompt of eight passes: its pass manifests built on four threads (build_manifest_ahead, which leaves every third
-// to build_manifest as one that needs a backend call) and its quotes on them give the plan one thread gives.
+// A prompt of eight passes: its pass manifests built on four threads and its quotes on them give the plan one thread
+// gives.
 void test_pass_manifests_on_threads() {
   MoeShape sh;
   sh.layers = 8;
   sh.experts = 32;
   MoeRig rig(sh);
   rig.req.work.max_ctx = 8 * 16384 + 4096;
-  const auto solve = [&](bool ahead, int* serial, int* threaded) {
+  const auto solve = [&](int threads, int* builds) {
     UnifiedPlanner planner;
     PlanRequest req = rig.req;
     req.work.rows = 8 * 16384;
     req.work.pos_begin = 0;
     req.work.is_decode_round = false;
-    std::atomic<int> asked{0}, built{0};
-    if (ahead) {
-      req.quote_threads = 4;
-      req.build_manifest_ahead = [&](const ManifestRequest& mr) -> std::optional<ResourceManifest> {
-        if (asked.fetch_add(1) % 3 == 2) return std::nullopt;
-        ++built;
-        return rig.manifest(mr);
-      };
-    }
-    rig.builds = 0;
+    std::atomic<int> built{0};
+    req.quote_threads = threads;
+    req.build_manifest = [&](const ManifestRequest& mr) {
+      ++built;
+      return rig.manifest(mr);
+    };
     const UnifiedPlan p = planner.plan(req);
     check(p.ok, "eight passes: plan ok: " + p.error);
-    *serial = rig.builds;
-    *threaded = built;
+    *builds = built;
     return plan_hash(p);
   };
-  int serial = 0, none = 0, rest = 0, threaded = 0;
-  const uint64_t one = solve(false, &serial, &none);
-  const uint64_t four = solve(true, &rest, &threaded);
+  int serial = 0, threaded = 0;
+  const uint64_t one = solve(1, &serial), four = solve(4, &threaded);
   check(one == four, "eight passes: manifests built on threads give the same plan to the bit");
-  check(none == 0 && threaded >= 5 && rest + threaded == serial,
-        "eight passes: every manifest built once, on the threads where it may be: " + std::to_string(threaded) + " + " +
-            std::to_string(rest) + " of " + std::to_string(serial));
+  check(threaded == serial, "eight passes: every manifest built once: " + std::to_string(threaded) + " of " +
+                                std::to_string(serial));
 }
 
 // A 128K prompt on the MoE rig, whose 20 GiB of experts stream through a 12 GiB device, over a link a tenth as fast
@@ -1884,7 +1854,6 @@ void test_drafter_experts_in_the_fallback() {
   moe.dims.hidden = 2048;
   moe.dims.n_experts = 32;
   moe.dims.top_k = 8;
-  moe.dims.expert_inter = 512;
   tb.add_packed_experts(moe, own, "drafter 0 MTP", 32, 8, 256 * kMiB, FLYX_DT_GGML_Q4_K);
   drafter.children.push_back(std::move(moe));
   auto& kids = rig.tree.children;
@@ -2930,9 +2899,14 @@ void test_stay_home_streams_cold_experts_for_multi_row() {
         else ++pf_single_res;
       }
     }
-    check(pf_dual_res == dec_dual_res && pf_single_res == 0,
-          "stay-home dual-copy preserve: prefill retains decode dual-copy ownership (dual=" +
-              std::to_string(pf_dual_res) + ", single=" + std::to_string(pf_single_res) + ")");
+    // The decode layout fills the pool, so the prompt gives up the dense blocks its workspace takes the place of.
+    uint64_t workspace = 0;
+    for (const auto& st : kpf.manifest->steps) workspace = std::max(workspace, st.workspace_bytes);
+    const int displaced = int((workspace + kDenseBlockBytes - 1) / kDenseBlockBytes);
+    check(pf_dual_res >= dec_dual_res - displaced && pf_single_res == 0,
+          "stay-home dual-copy preserve: what the prefill keeps retains decode dual-copy ownership (dual=" +
+              std::to_string(pf_dual_res) + " of " + std::to_string(dec_dual_res) + ", single=" +
+              std::to_string(pf_single_res) + ")");
 
     // 5. Under tight prefill ram_bytes (pinned_bytes generous, but ram_bytes fits single_copy and NOT dual-copy),
     //    StayHome must keep the feasible single_copy plan rather than flipping to dual-copy and failing RAM.
@@ -2970,7 +2944,7 @@ void test_stay_home_streams_cold_experts_for_multi_row() {
     fpr.state.budgets.pinned_bytes = 0;
     const UnifiedPlan fpf = keep_planner.plan(fpr);
     check(fpf.ok && fpf.manifest, "pinned budget 0: prefill plan ok: " + fpf.error);
-    check(fpf.ok && dense_resident(fpf, OwnershipPolicy::keep_host_for_streaming) == dec_dual_res &&
+    check(fpf.ok && dense_resident(fpf, OwnershipPolicy::keep_host_for_streaming) == pf_dual_res &&
               dense_resident(fpf, OwnershipPolicy::single_copy) == 0,
           "pinned budget 0: a stay-home prompt keeps decode's dual copies (dual=" +
               std::to_string(fpf.ok ? dense_resident(fpf, OwnershipPolicy::keep_host_for_streaming) : -1) +

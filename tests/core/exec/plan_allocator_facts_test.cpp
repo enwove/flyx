@@ -529,7 +529,6 @@ void test_shared_bind_promotions() {
     return r;
   };
   auto first = req(0, 1152);
-  first.build_manifest_ahead = first.build_manifest;
   (void)f.alloc.compile_ahead(first);  // join before preparing
   CHECK(f.alloc.prepare(first).ok && f.alloc.ahead_hits() == 1);
   CHECK(f.mock.clobbers == 2 && f.mock.promotions == 0 && f.mock.pull_groups == 1);

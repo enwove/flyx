@@ -27,13 +27,13 @@ struct InklingVisit {
   bool res_push = false;  // the visit's input rows join the AttnRes bank
   int window = 0;         // sliding-window layer: its window; 0: global
   int loop_rank = 0;      // > 0: a looped visit (loop messages, loop control)
-  int n_heads = 0, n_kv = 0, head_dim = 0, d_rel = 0, conv = 0;
-  int n_experts = 0, top_k = 0, inter = 0;
+  int n_heads = 0, n_kv = 0, head_dim = 0, conv = 0;
+  int n_experts = 0, top_k = 0;
 };
 
 struct InklingDrafter {
   bool present = false;
-  int hidden = 0, n_heads = 0, n_kv = 0, head_dim = 0, inter = 0, layers = 0, block = 0, vocab_out = 0;
+  int n_kv = 0, head_dim = 0, block = 0;
   std::vector<int> window;  // per layer, 0: full
   std::vector<models::drafters::DrafterWeightPart> parts;
 };
@@ -67,8 +67,8 @@ inline InklingLayout small_inkling_layout(bool drafter, bool push_every_pass = t
     v.res_push = push;
     v.window = window;
     v.loop_rank = loop;
-    v.n_heads = 4, v.n_kv = 2, v.head_dim = 16, v.d_rel = 4, v.conv = 4;
-    v.n_experts = 16, v.top_k = 2, v.inter = 32;
+    v.n_heads = 4, v.n_kv = 2, v.head_dim = 16, v.conv = 4;
+    v.n_experts = 16, v.top_k = 2;
     L.visits.push_back(v);
   };
   visit(0, true, 8, 0);
@@ -81,8 +81,7 @@ inline InklingLayout small_inkling_layout(bool drafter, bool push_every_pass = t
   if (drafter) {
     L.taps = {{3, false}, {9, true}};
     L.drafter.present = true;
-    L.drafter.hidden = 64, L.drafter.n_heads = 4, L.drafter.n_kv = 2, L.drafter.head_dim = 16, L.drafter.inter = 64;
-    L.drafter.layers = 2, L.drafter.block = 8, L.drafter.vocab_out = 100;
+    L.drafter.n_kv = 2, L.drafter.head_dim = 16, L.drafter.block = 8;
     L.drafter.window = {0, 16};
     auto part = [&](const char* name, uint64_t bytes, bool read_by_context) {
       models::drafters::DrafterWeightPart p;
@@ -135,11 +134,9 @@ inline models::inkling2::InklingTreeSpec inkling_tree_spec(const InklingLayout& 
     ls.n_heads = v.n_heads;
     ls.n_kv = v.n_kv;
     ls.head_dim = v.head_dim;
-    ls.d_rel = v.d_rel;
     ls.conv = v.conv;
     ls.n_experts = v.n_experts;
     ls.top_k = v.top_k;
-    ls.inter = v.inter;
     ls.attn_dense_bytes = L.dense_bytes[p];
     ls.expert_bytes = L.expert_bytes[p];
   }
@@ -153,15 +150,8 @@ inline interfaces::ModuleNode inkling_tree(const InklingLayout& L) {
   if (!d.present) return root;
   interfaces::ModuleNode dr = Builder().make_node("drafter", interfaces::ModuleKind::drafter);
   dr.id = root.children.back().id - 1;  // the id the builder leaves for a drafter, before the head's
-  dr.dims.hidden = d.hidden;
-  dr.dims.n_heads = d.n_heads;
-  dr.dims.n_kv = d.n_kv;
-  dr.dims.head_dim = d.head_dim;
-  dr.dims.inter = d.inter;
-  dr.dims.n_experts = d.layers;
   dr.dims.top_k = d.block;
-  dr.dims.shared_inter = d.vocab_out;
-  Builder::add_drafter_weight_blocks(dr, d.parts, FLYX_DT_GGML_Q8_0);
+  Builder::add_drafter_weight_blocks(dr, d.parts);
   int ordinal = 0;  // a DSpark-like drafter: a cache a layer, each the description's next drafter cache
   for (const int window : d.window) Builder::add_drafter_kv_state(dr, d.n_kv, d.head_dim, window, 1, ordinal++);
   Builder::add_feature_taps(dr, L.hidden, L.taps);

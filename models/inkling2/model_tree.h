@@ -4,8 +4,8 @@
 // Builds the nested object tree from an InklingTreeSpec, the sizes and shapes Inkling2 reads from its own description
 // (models/inkling2/inkling2.cpp):
 //   Model -> Embed, Prelude (L0..L5), CoreLoop (3x L6..L17), Coda (L18..L23), [Drafter], Head
-//   Layer -> Attention (KV + ShortConv states, attn dense weights, scratch)
-//         -> MoE (MoE dense weights, scratch)
+//   Layer -> Attention (KV + ShortConv states, attn dense weights)
+//         -> MoE (MoE dense weights)
 //              -> Expert[0..127] (packed back-to-back in the layer's expert VA range)
 //
 // Traversing the tree produces a layer-visit ResourceManifest (one step per layer visit per sub-batch).
@@ -20,8 +20,7 @@
 //     in): the visit.  Nothing is copied: the AttnRes bank entries, the prelude copy, the loop bank and the loop
 //     output are the hidden rows of the visits that produced them, and the visits that read them name those
 //     objects.  A pushing visit's entry is its own input rows.
-//   * feature taps (a drafter's input): the visit that writes them; read by the drafter's steps only;
-//   * the step's workspace: the largest of its ops, beside the loop messages that live through the whole layer.
+//   * feature taps (a drafter's input): the visit that writes them; read by the drafter's steps only.
 #pragma once
 
 #include <cstdint>
@@ -40,16 +39,13 @@ struct PhysicalLayerSpec {
   int n_heads = 0;
   int n_kv = 0;
   int head_dim = 0;
-  int d_rel = 0;
   int conv = 0;
   int n_experts = 0;
   int top_k = 0;
-  int inter = 0;
   uint64_t attn_dense_bytes = 0;
   uint64_t moe_dense_bytes = 0;
   uint64_t expert_bytes = 0;  // all routed experts + per-expert scales combined
   flyx_dtype expert_dtype = FLYX_DT_GGML_Q8_0;
-  bool has_q8_dense = true;
   std::vector<uint16_t> expert_prior;  // optional trained routing prior counts [n_experts]
 };
 
@@ -68,8 +64,8 @@ struct InklingTreeSpec {
   std::vector<common::FeatureTap> taps;  // the drafters', in the program's order (ProgramModel::feature_taps)
 };
 
-// Build the nested ModuleNode tree for Inkling-2-Mini.  The workspace widening and the ModuleKind::drafter node of
-// `desc`'s drafters are models/drafters/drafter_tree.h's.
+// Build the nested ModuleNode tree for Inkling-2-Mini.  The ModuleKind::drafter node of `desc`'s drafters is
+// models/drafters/drafter_tree.h's.
 interfaces::ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_model_desc& desc);
 
 // Traverse a model tree for `request` and emit a ResourceManifest.

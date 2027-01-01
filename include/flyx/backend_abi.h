@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 158u
+#define FLYX_BACKEND_ABI_VERSION 159u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1836,7 +1836,6 @@ typedef struct {
   int32_t slice;
   int32_t rows;
   uint64_t workspace_bytes;
-  uint64_t workspace_carry_bytes;
   uint32_t pull_offset, pull_count;
   uint32_t alloc_offset, alloc_count;
   uint32_t write_back_offset, write_back_count;
@@ -1845,6 +1844,13 @@ typedef struct {
   uint32_t stage_offset, stage_count;  /* pageable pieces to copy into the pinned staging ring at this step */
   uint64_t workspace_arena_offset;     /* offset of this step's workspace inside the streaming arena (FLYX_RES_NO_ARENA_OFFSET if outside) */
 } flyx_res_step;
+
+/* A step of a prefill pass and the temporary device memory it runs in (prefill_step_workspaces). */
+typedef struct {
+  int32_t kind;  /* flyx_res_step_kind */
+  int32_t visit; /* a layer's, as flyx_res_step::visit; -1: another kind of step */
+  uint64_t bytes;
+} flyx_step_workspace;
 
 /* Per-granule VMM costs the backend measured while it published a resource plan. */
 typedef struct {
@@ -2246,16 +2252,16 @@ typedef struct flyx_backend_api {
    * or out, n < 0, or homes NULL with n > 0; else seq_size's errors. */
   int (*seq_kv_geometry)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, int32_t* homes,
                          int32_t n);
-  /* optional, pure host only (no device work, allocation,
-   * stream or synchronization; safe at load and while planning). The fewest total workspace bytes (the step's
-   * carry plus its largest op, as a manifest step declares it) the backend's prefill ops carve for one step of
-   * `rows` rows inside a pass of `enclosing_rows` rows (`rows` itself for pass-by-pass, where a caller passes 0)
-   * and `step_kind` (a flyx_res_step_kind, or -1 for any step; the backend answers for the kind it is given, and
-   * for -1 the largest floor any prefill step can need). *out_bytes = 0: no step of this shape needs more than
-   * its manifest declares, and the manifest stands as written. Returns 0 with *out_bytes set; negative on error
-   * (a NULL m or out_bytes, rows <= 0, enclosing_rows < 0, or a step_kind past the enum: *out_bytes unchanged). */
-  int (*prefill_workspace_minimum)(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
-                                   uint64_t* out_bytes);
+  /* optional (NULL: no step takes any), read-only, pure host (no device work, allocation, stream or synchronization;
+   * read from what the open settled alone, so callable from any thread while the model is open).  The steps a prefill
+   * pass over `nodes` opens, in order, each with the temporary memory its blocks carve at their widest when it runs
+   * `rows` rows of a pass of pass_rows.  This is the one statement of a step's workspace: a plan's steps reserve it
+   * (flyx_res_step::workspace_bytes), and the pass carves no more.  A decode round's steps have none: a round runs in
+   * its sequence's own row buffers (seq_size).  `out` has room for a step a node (n_nodes); *n_out: the steps.
+   * Returns 0; negative on error (a NULL argument, n_nodes <= 0, rows <= 0, pass_rows < rows, or a program the backend
+   * does not run as steps). */
+  int (*prefill_step_workspaces)(flyx_bmodel* m, const flyx_node* nodes, int32_t n_nodes, int32_t rows,
+                                 int32_t pass_rows, flyx_step_workspace* out, int32_t* n_out);
   /* optional, read-only, pure host (no device work, allocation,
    * stream or synchronization; the backend read its file at open).  For target layer `layer` (router_hits'
    * addressing), out[0..n) = a probability over its n logical experts: the routes this machine's earlier user
@@ -2341,8 +2347,8 @@ static inline int flyx_backend_has_resource_plan(const flyx_backend_api* api) {
   return flyx_backend_abi_compatible(api) && api->reserve_resources != 0 && api->place_weights != 0 &&
          api->enter_prefill != 0 && api->enter_decode != 0;
 }
-static inline int flyx_backend_has_prefill_workspace_minimum(const flyx_backend_api* api) {
-  return flyx_backend_abi_compatible(api) && api->prefill_workspace_minimum != 0;
+static inline int flyx_backend_has_prefill_step_workspaces(const flyx_backend_api* api) {
+  return flyx_backend_abi_compatible(api) && api->prefill_step_workspaces != 0;
 }
 static inline int flyx_backend_has_expert_prior_scores(const flyx_backend_api* api) {
   return flyx_backend_abi_compatible(api) && api->expert_prior_scores != 0;

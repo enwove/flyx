@@ -45,25 +45,6 @@ bool has_block(const flyx_model_desc& d, int kind) {
   return false;
 }
 
-// The steps the hyper-connections run in hold a layer's workspace, where the model has them.
-void check_streams(const std::string& what, const interfaces::Model& m) {
-  const bool streams = has_block(m.desc(), FLYX_BLOCK_HC);
-  const size_t caches = target_attention(m.desc(), m.prefill_program()).size();
-  for (const ManifestPhase phase : {ManifestPhase::prefill, ManifestPhase::decode}) {
-    uint64_t layer = 0;
-    bool held = true;
-    const ResourceManifest man = m.generate_tree_manifest(request(phase, 1, false, caches)).manifest;
-    for (const auto& s : man.steps)
-      if (s.kind == StepKind::layer && s.rows == man.steps.front().rows) layer = s.workspace_bytes();
-    for (const auto& s : man.steps)
-      if (s.kind == StepKind::embed && s.rows == man.steps.front().rows) held = held && s.workspace_bytes() == layer;
-    for (const auto& s : man.steps)
-      if (s.kind == StepKind::head && s.rows == man.steps.front().rows) held = held && s.workspace_bytes() >= layer;
-    check(layer > 0 && held == streams, what + "the embedding's step and the head's hold a layer's workspace exactly "
-                                               "where hyper-connections run in them");
-  }
-}
-
 // Every target cache hosted: as on the session's slots but for the K and V objects.
 void check_hosted(const std::string& what, const interfaces::Model& m) {
   const auto attention = target_attention(m.desc(), m.prefill_program());
@@ -113,7 +94,6 @@ Totals check_model(const std::string& what, const Opened& o) {
   check(o.model != nullptr, what + "opens: " + o.error);
   if (!o.model) return {};
   const Totals t = check_tree(what, *o.model, std::string(o.model->drafter()) == "mtp");
-  check_streams(what, *o.model);
   const auto attention = target_attention(o.model->desc(), o.model->prefill_program());
   if (std::all_of(attention.begin(), attention.end(), [](const flyx_attn_block* a) { return a->has_indexer != 0; }))
     check_hosted(what, *o.model);

@@ -109,8 +109,8 @@ uint64_t ManifestInput::pick_read_bytes(uint64_t bytes, int vocab, int rows) con
 }
 
 int ManifestInput::head_rows() const {
-  if (unfolded.head_node && unfolded.head_node->dims.inter > 0) return unfolded.head_node->dims.inter;
-  return unfolded.embed_node ? unfolded.embed_node->dims.inter : 0;
+  if (unfolded.head_node && unfolded.head_node->dims.vocab > 0) return unfolded.head_node->dims.vocab;
+  return unfolded.embed_node ? unfolded.embed_node->dims.vocab : 0;
 }
 
 GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestRequest& req,

@@ -135,7 +135,7 @@ ResourceManifest model_manifest(const ManifestRequest& mr) {
                 uint64_t(rows) * kKvRow};
     kvu.write_offset = uint64_t(pos) * kKvRow;
     s.uses.push_back(kvu);
-    s.workspace_carry_bytes = uint64_t(rows) * kWsPerRow;
+    s.workspace_bytes = uint64_t(rows) * kWsPerRow;
     m.steps.push_back(std::move(s));
   }
   ResourceStep h = step(StepKind::head, -1, 1);
@@ -1197,7 +1197,7 @@ void test_prefill_policy_depth_domains() {
       s.visit = s.physical_layer = i;
       s.rows = 16;
       s.uses = std::move(uses);
-      if (ws > 0) s.workspace_ops = {{"ws", ws}};
+      if (ws > 0) s.workspace_bytes = ws;
       m.steps.push_back(std::move(s));
     };
     add_step("s0", 0, 0, {{a, 0, 2 * kMiB, Access::read}});
@@ -1233,7 +1233,7 @@ void test_prefill_policy_depth_domains() {
       s.visit = s.physical_layer = i;
       s.rows = 16;
       s.uses = std::move(uses);
-      if (ws > 0) s.workspace_ops = {{"ws", ws}};
+      if (ws > 0) s.workspace_bytes = ws;
       m.steps.push_back(std::move(s));
     };
     add_step("s0", 0, 6 * kMiB, {});
@@ -1512,7 +1512,7 @@ void test_prefill_policy_depth_domains() {
             s.visit = s.physical_layer = i;
             s.rows = 16;
             s.uses = std::move(uses);
-            if (ws > 0) s.workspace_ops = {{"ws", ws}};
+            if (ws > 0) s.workspace_bytes = ws;
             m.steps.push_back(std::move(s));
           };
           if (mr.phase == ManifestPhase::prefill && mr.pass_rows == tail_rows) {
@@ -1669,7 +1669,7 @@ void test_pass_manifest_reuse_across_probe() {
             s.phase = mr.phase;
             s.pos_begin = mr.pos_begin;
             s.uses = std::move(uses);
-            if (ws > 0) s.workspace_ops = {{"ws", ws}};
+            if (ws > 0) s.workspace_bytes = ws;
             m.steps.push_back(std::move(s));
           };
           if (mr.phase == ManifestPhase::prefill && mr.pass_rows == tail_rows) {

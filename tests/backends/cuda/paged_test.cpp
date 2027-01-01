@@ -836,7 +836,7 @@ void test_paged_runtime_walk_integration_and_stats_parity() {
     s.physical_layer = layer;
     s.slice = slice;
     s.uses = std::move(uses);
-    s.workspace_ops = {{"op", ws}};
+    s.workspace_bytes = ws;
     return s;
   };
   // Visit 0 slice 0 (writes rows[0], writes KV[0..2g))
@@ -4127,7 +4127,7 @@ void test_unified_transient_arena_workspace_and_vmm_zero() {
     st.visit = v;
     st.physical_layer = v;
     st.rows = 16;
-    st.workspace_carry_bytes = ws;
+    st.workspace_bytes = ws;
     st.uses = {{obj, 0, bytes, Access::read, 0, 0, 0, 0}};
     return st;
   };
@@ -4232,7 +4232,7 @@ void test_bind_op_zeroes_only_its_own_counters() {
     st.visit = v;
     st.physical_layer = v;
     st.rows = R;
-    st.workspace_carry_bytes = ws;
+    st.workspace_bytes = ws;
     st.uses = {{obj, 0, g, Access::read, 0, 0, 0, 0}};
     return st;
   };
@@ -4492,7 +4492,7 @@ void test_workspace_in_arena_flag_and_shape_match() {
   s0.kind = StepKind::layer;
   s0.visit = 0;
   s0.rows = 16384;
-  s0.workspace_carry_bytes = g;
+  s0.workspace_bytes = g;
   s0.uses.push_back({w_id, 0, g, Access::read, 0, 0, 0, 0});
   m.steps = {s0};
 
@@ -9285,7 +9285,7 @@ static void test_decode_publish_keeps_the_prompts_arena() {
       st.name = "L" + std::to_string(i);
       st.visit = st.physical_layer = i;
       st.rows = 16;
-      st.workspace_carry_bytes = rows_bytes;
+      st.workspace_bytes = rows_bytes;
       st.uses.push_back({i, 0, w_b, Access::read, 0, 0, 0, 0});
       m.steps.push_back(st);
     }
@@ -11384,7 +11384,7 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
       s.physical_layer = l;
       s.rows = 8;
       // `moved`: layer 2's workspace takes arena bytes the steps before it leave alone.
-      s.workspace_ops.push_back({"ws", moved && l == 2 ? 2 * w_bytes : ws_bytes, {}});
+      s.workspace_bytes = moved && l == 2 ? 2 * w_bytes : ws_bytes;
       s.uses.push_back({o_l0 + l, 0, w_bytes, Access::read, 0, 0, 0, 0});
       m.steps.push_back(std::move(s));
     }
@@ -11392,7 +11392,7 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
       ResourceStep sh;
       sh.kind = StepKind::head;
       sh.rows = 8;
-      sh.workspace_ops.push_back({"ws", ws_bytes, {}});
+      sh.workspace_bytes = ws_bytes;
       sh.uses.push_back({o_head, 0, w_bytes, Access::read, 0, 0, 0, 0});
       m.steps.push_back(std::move(sh));
     }
@@ -11674,7 +11674,7 @@ void test_final_pass_inplace_promotion() {
       st.visit = l;
       st.physical_layer = l;
       st.rows = 8;
-      if (l < 2) st.workspace_ops.push_back({"ws", w_bytes / 2, {}});
+      if (l < 2) st.workspace_bytes = w_bytes / 2;
       st.uses.push_back({o_l0 + l, 0, w_bytes, Access::read, 0, 0, 0, 0});
       m.steps.push_back(std::move(st));
     }

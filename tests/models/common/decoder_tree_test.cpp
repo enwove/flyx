@@ -7,16 +7,15 @@
 //    exact (DFlash2's layers stacked in one state, honoring req.kv_format) at its window; none of the paged runtime's drafts where
 //    the model's sessions keep their own copy (DecoderTreeSpec::paged_copy false: the Llama family's, gpt-oss's);
 //  * routed experts (gpt-oss's: separate gate and up, biases): the layer's own weights and one expert group a
-//    expert, their bytes the banks'; the workspace widened by the routed pairs;
+//    expert, their bytes the banks';
 //  * Gemma 4's layers: attention with a norm after o and v from k's projection, an MLP with a norm after down and the
 //    layer's scalar, and experts beside such an MLP (26B-A4B's) with the router's input scale, a scale per expert and
 //    norms after the experts and after their sum: every one of those weights in its layer's dense bytes (the MLP's
 //    beside the experts in the experts' node); E2B's and E4B's: a layer on another's K/V holds q and o alone and no
 //    cache, its steps reading the planes of the layer that writes them (never writing them), an MLP's per-layer stage
-//    in its bytes, every layer's inputs of a row in the shared workspace; a per-layer MLP beside experts refused;
+//    in its bytes; a per-layer MLP beside experts refused;
 //  * an adapter of rank 4 sized as the backend pads it, to 8;
-//  * one workspace every layer shares, widened by an adapter, a drafter and force_q8; the head's on a prompt's last
-//    row, a round's every row;
+//  * no step states a workspace: the backend's to say (flyx_backend_api::prefill_step_workspaces);
 //  * through the manifest generator: a prompt's tail chunk after 64K positions and a drafted round keep the tree's
 //    bytes and order (drafter context before the head);
 //  * a drafter's weights one object per part (a DFlash2 / DSpark block's shared weights, then each layer's), each
@@ -33,12 +32,10 @@
 //  * NemoChonk's blocks: a layer without an FFN; a wide residual's READ and WRITE blocks among each layer's
 //    dense bytes (a side read's where it has one, never the weight 0 the zeroed fields name) and the READ before the
 //    head in the head object, any other block in their place refused; a gated delta product's q, k and v apart, its
-//    updates, and its workspace at 1 and 3 updates beside an ungated MLP's (no gate half); DSA attention's indexer
-//    weights and budget, its workspace (its key projection stacked with q, k and v as the backend stacks them), and
-//    its selection on each step that reads its K/V through DecoderTree::manifest (each distinct selection once, the
-//    target cache read), none in the load's weight view; latent squared-ReLU experts (gate -1,
-//    MXFP4 banks) beside an ungated MLP; an MTP layer of those blocks (DSA attention, its side norm, latent experts and
-//    the MLP beside them) as two drafter parts.
+//    updates; DSA attention's indexer weights and budget, and its selection on each step that reads its K/V through
+//    DecoderTree::manifest (each distinct selection once, the target cache read), none in the load's weight view;
+//    latent squared-ReLU experts (gate -1, MXFP4 banks) beside an ungated MLP; an MTP layer of those blocks (DSA
+//    attention, its side norm, latent experts and the MLP beside them) as two drafter parts.
 //  * QSA attention: its indexer's weights and norms, its selection in groups of several tokens and what a round reads
 //    in place by it; its cache hosted by the session: no K/V object, the same selection, a pass wider than the ring
 //    refused;
@@ -492,20 +489,17 @@ std::vector<std::vector<int>> layers_of(const Model& m) {
   return out;
 }
 
-models::common::DecoderTreeSpec spec_of(const Model& m, bool force_q8 = false, bool paged_copy = true) {
+models::common::DecoderTreeSpec spec_of(const Model& m, bool paged_copy = true) {
   return {.name = "decoder",
           .layers = layers_of(m),
           .head_extras = m.head_extras,
           .pass = m.pass,
-          .force_q8 = force_q8,
           .paged_copy = paged_copy};
 }
 
-ModuleNode tree(const Model& m, bool force_q8 = false, bool paged_copy = true) {
-  return models::common::build_decoder_tree(m.d.view(), spec_of(m, force_q8, paged_copy));
+ModuleNode tree(const Model& m, bool paged_copy = true) {
+  return models::common::build_decoder_tree(m.d.view(), spec_of(m, paged_copy));
 }
-
-uint64_t ws(const ModuleNode& n, int rows, bool prefill) { return n.scratch_fn(rows, prefill).at(0).bytes; }
 
 // The drafter K/V a session keeps in its own memory is no piece of a prompt's plan, streamed or lent: the walk pulls,
 // writes back and packs in the arena nothing of it, so the plan is the one of its manifest without those uses.
@@ -725,7 +719,7 @@ int main() {
   make(&plain, 0, false);
   make(&lora, 8, false);
   make(&drafted, 0, true);
-  const ModuleNode t = tree(plain), tl = tree(lora), td = tree(drafted), tq = tree(plain, /*force_q8=*/true);
+  const ModuleNode t = tree(plain), tl = tree(lora), td = tree(drafted);
   const flyx_model_desc d = plain.d.view();
 
   // Layout and ids.
@@ -787,52 +781,6 @@ int main() {
             std::get<KvCache>(dstates[0].data).layers == 2 && std::get<KvCache>(dstates[0].data).allow_scaled &&
             std::get<KvCache>(dstates[0].data).window == 64,
         "the drafter's one K/V state, its two layers stacked, honoring req.kv_format at the drafter's window");
-
-  // Workspaces.
-  const ModuleNode& leaf = layers[0].children[0];
-  bool shared = true;
-  for (int rows : {1, 64, 4096})
-    for (bool prefill : {false, true})
-      for (const auto& layer : layers)
-        for (const auto& c : layer.children) shared = shared && ws(c, rows, prefill) == ws(leaf, rows, prefill);
-  check(shared, "every layer's leaves share one workspace");
-  check(ws(tl.children[1].children[0].children[0], 64, true) > ws(leaf, 64, true), "an adapter widens it");
-  // Asymmetric output-only blocks (o-only attention, down-only MLP): workspace lora/lora_part match out_rank alone,
-  // not 3*out_rank or 2*out_rank.
-  {
-    Model o_only, down_only, all_qkv;
-    make(&o_only, 0, false);
-    make(&down_only, 0, false);
-    make(&all_qkv, 0, false);
-    const int r = 16;
-    const int o_a = o_only.d.w({r, kHeads * kHd}), o_b = o_only.d.w({H, r});
-    o_only.d.blocks[size_t(o_only.global_attn)].attn.lora[FLYX_LIN_O] = {o_a, o_b, r, 1.0f, -1, -1, 0, 0};
-    const int dn_a = down_only.d.w({r, I}), dn_b = down_only.d.w({H, r});
-    down_only.d.blocks[size_t(down_only.ffns[1])].mlp.lora[2] = {dn_a, dn_b, r, 1.0f, -1, -1, 0, 0};
-    for (int j = 0; j < 3; ++j) {
-      const int out_dim = j == 0 ? 2 * kHeads * kHd : kKv * kHd;
-      all_qkv.d.blocks[size_t(all_qkv.global_attn)].attn.lora[j] = {all_qkv.d.w({r, H}), all_qkv.d.w({out_dim, r}), r,
-                                                                    1.0f, -1, -1, 0, 0};
-    }
-    const ModuleNode to = tree(o_only), td_only = tree(down_only), tqkv = tree(all_qkv);
-    const uint64_t ws_o = ws(to.children[1].children[0].children[0], 64, true);
-    const uint64_t ws_dn = ws(td_only.children[1].children[0].children[0], 64, true);
-    const uint64_t ws_qkv = ws(tqkv.children[1].children[0].children[0], 64, true);
-    const uint64_t ws_plain = ws(leaf, 64, true);
-    check(ws_o > ws_plain && ws_o < ws_qkv,
-          "o-only attention widens workspace by out_rank, strictly less than 3*rank");
-    check(ws_dn > ws_plain && ws_dn < ws_qkv,
-          "down-only MLP widens workspace by out_rank, strictly less than 3*rank");
-    // down-only MLP's lora_part is over I (> H), so its workspace >= o-only's (same out_rank over kHeads*kHd <= I).
-    check(ws_dn >= ws_o, "down-only MLP sizes lora_part over inter");
-  }
-  check(ws(td.children[1].children[0].children[0], 4096, true) > ws(leaf, 4096, true), "so does a drafter's block");
-  check(ws(tq.children[1].children[0].children[0], 4096, true) > ws(leaf, 4096, true) &&
-            ws(tq.children[2], 4096, false) > ws(t.children[2], 4096, false),
-        "force_q8: 8-bit inputs' workspace in the layers and the head");
-  const ModuleNode& head = t.children[2];
-  check(ws(head, 4096, true) == ws(head, 1, true) && ws(head, 8, false) > ws(head, 1, false),
-        "the head runs a prompt's last row, a round's every row");
 
   // Through the manifest generator.
   ManifestGenOptions opts;
@@ -1191,7 +1139,7 @@ int main() {
     const ModuleNode tdm = tree(dense);
     check(tdm.children.size() == 4 && tdm.children[2].kind == ModuleKind::drafter &&
               tdm.children[2].weights.size() == 2 && tdm.children[2].states.empty() &&
-              tdm.children[2].dims.top_k == 1 && tdm.children[2].dims.n_experts == 1,
+              tdm.children[2].dims.top_k == 1,
           "the drafter node: the MTP layer's two parts, no state (its K/V and ring the session's), a row a step");
 
     // An MoE body of BF16 experts: part 1 holds its two HC blocks and the whole MoE FFN, its routed experts with it.
@@ -1612,10 +1560,10 @@ int main() {
               count_kind_owner(owner_m, ObjectKind::kv_exact, OwnerKind::model) == 2 &&
               off_m.steps.size() == owner_m.steps.size(),
           "OFF builder: weights, the drafter's own K/V and the steps stand");
-    bool same_workspace = off_m.steps.size() == owner_m.steps.size();
-    for (size_t i = 0; same_workspace && i < off_m.steps.size(); ++i)
-      same_workspace = off_m.steps[i].workspace_bytes() == owner_m.steps[i].workspace_bytes();
-    check(same_workspace, "OFF builder: every step's workspace is the owner's");
+    bool none = true;
+    for (const ResourceManifest* m : {&off_m, &owner_m})
+      for (const ResourceStep& st : m->steps) none = none && st.workspace_bytes == 0;
+    check(none, "no step states a workspace");
     std::set<uint64_t> want_keys = keys_of(owner_m);
     for (const auto& o : owner_m.objects)
       if (is_visit_state(o)) want_keys.erase(o.key);
@@ -1883,25 +1831,12 @@ int main() {
     }
   }
 
-  // An adapter of rank 4 (the Hub has ranks 1 to 4) takes the workspace of the rank 8 the backend pads it to.
+  // FLYX_GATE_SEPARATE with an adapter on the gate alone: its carve in the layer's dense bytes.
   {
-    Model lora4;
-    make(&lora4, 4, false);
-    const ModuleNode t4 = tree(lora4);
-    for (int rows : {1, 64, 4096})
-      check(ws(t4.children[1].children[0].children[0], rows, true) ==
-                ws(tl.children[1].children[0].children[0], rows, true),
-            "a rank-4 adapter's workspace: a rank-8 one's, at " + std::to_string(rows) + " rows");
-  }
-
-  // FLYX_GATE_SEPARATE with gate_lora-only vs full 4-input adapters: active-only adapter_sizing carve in dense
-  // weights and exact padded in_rank workspace sizing (gate_lora-only bills 1 active input linear; q+k+v+gate bills 4).
-  {
-    Model sep_plain, sep_gate, sep_all_in;
+    Model sep_plain, sep_gate;
     make(&sep_plain, 0, false);
     make(&sep_gate, 0, false);
-    make(&sep_all_in, 0, false);
-    for (Model* m : {&sep_plain, &sep_gate, &sep_all_in}) {
+    for (Model* m : {&sep_plain, &sep_gate}) {
       auto& a = m->d.blocks[size_t(m->global_attn)].attn;
       a.gate = FLYX_GATE_SEPARATE;
       a.q = m->d.w({kHeads * kHd, H});
@@ -1909,30 +1844,19 @@ int main() {
     }
     auto& ga = sep_gate.d.blocks[size_t(sep_gate.global_attn)].attn;
     ga.gate_lora = {sep_gate.d.w({4, H}), sep_gate.d.w({kHeads * kHd, 4}), 4, 2.0f, -1, -1, 0, 0};
-    auto& fa = sep_all_in.d.blocks[size_t(sep_all_in.global_attn)].attn;
-    fa.lora[FLYX_LIN_Q] = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kHeads * kHd, 4}), 4, 2.0f, -1, -1, 0, 0};
-    fa.gate_lora = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kHeads * kHd, 4}), 4, 2.0f, -1, -1, 0, 0};
-    fa.lora[FLYX_LIN_K] = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kKv * kHd, 4}), 4, 2.0f, -1, -1, 0, 0};
-    fa.lora[FLYX_LIN_V] = {sep_all_in.d.w({4, H}), sep_all_in.d.w({kKv * kHd, 4}), 4, 2.0f, -1, -1, 0, 0};
-    const ModuleNode tp = tree(sep_plain), tg = tree(sep_gate), tf = tree(sep_all_in);
+    const ModuleNode tp = tree(sep_plain), tg = tree(sep_gate);
     const uint64_t plain_bytes = tp.children[1].children[1].children[0].weights.at(0).bytes;
     const uint64_t gate_bytes = tg.children[1].children[1].children[0].weights.at(0).bytes;
     const uint64_t expected_adapter = interfaces::adapter_sizing::block_bytes(sep_gate.d.view(), sep_gate.global_attn);
     check(expected_adapter > 0 && gate_bytes == plain_bytes + expected_adapter,
           "FLYX_GATE_SEPARATE gate_lora-only: dense weights bill active gate_lora adapter carve");
-    const uint64_t ws_plain = ws(tp.children[1].children[1].children[0], 64, true);
-    const uint64_t ws_gate = ws(tg.children[1].children[1].children[0], 64, true);
-    const uint64_t ws_all = ws(tf.children[1].children[1].children[0], 64, true);
-    check(ws_gate > ws_plain && ws_all > ws_gate,
-          "FLYX_GATE_SEPARATE: gate_lora-only widens workspace, and 4 active input linears widen it further");
   }
 
   // gpt-oss's layers: sinks, a window, routed experts with biases.
   {
-    Model oss, oss_dense;
+    Model oss;
     make_oss(&oss, false);
-    make_oss(&oss_dense, true);
-    const ModuleNode to = tree(oss, false, /*paged_copy=*/false), tod = tree(oss_dense, false, false);
+    const ModuleNode to = tree(oss, /*paged_copy=*/false);
     const flyx_model_desc od = oss.d.view();
     const auto& ol = to.children[1].children;
     check(ol.size() == 2 && ol[0].children.size() == 2 && ol[1].children[1].kind == ModuleKind::moe,
@@ -1963,9 +1887,6 @@ int main() {
       groups += e.weights.empty() ? 0 : e.weights[0].bytes;
     }
     check(one_each && groups == banks, "an expert group an expert, their bytes the gate, up and down banks'");
-    check(ws(ol[1].children[1], 4096, true) == ws(ol[0].children[0], 4096, true) &&
-              ws(ol[1].children[1], 4096, true) > ws(tod.children[1].children[1].children[1], 4096, true),
-          "the routed pairs widen the workspace every layer shares");
   }
   {
     Model looped;
@@ -2014,7 +1935,7 @@ int main() {
       for (int wi : ws) b += models::common::packed_weight_bytes(gd, wi);
       return b;
     };
-    const ModuleNode t = tree(g, false, /*paged_copy=*/false);
+    const ModuleNode t = tree(g, /*paged_copy=*/false);
     const auto& gl = t.children[1].children;
     const flyx_attn_block& ga = gd.blocks[size_t(g.global_attn)].attn;
     const flyx_mlp_block& gm = gd.blocks[size_t(beside)].mlp;
@@ -2031,7 +1952,7 @@ int main() {
     const uint64_t router_part = bytes({e.norm.w, e.router, e.router_in, e.expert_scale, e.post_norm.w,
                                         e.out_norm.w, e.out_scale}),
                    beside_part = bytes({gm.norm.w, gm.gate, gm.up, gm.down, gm.post_norm.w});
-    check(gx.kind == ModuleKind::moe && gx.dims.shared_inter == I &&
+    check(gx.kind == ModuleKind::moe &&
               gx.weights.at(0).bytes == router_part + beside_part,
           "Gemma 4's experts: the MLP beside them, the router's scale, the experts' scales and the norms around both "
           "in the layer's dense bytes, the MLP an every-row FFN beside them");
@@ -2091,7 +2012,7 @@ int main() {
       for (int wi : ws) b += models::common::packed_weight_bytes(ed, wi);
       return b;
     };
-    const ModuleNode t = tree(e, false, /*paged_copy=*/false);
+    const ModuleNode t = tree(e, /*paged_copy=*/false);
     const auto& el = t.children[1].children;
     check(el.size() == size_t(kLayers), "E2B's and E4B's layers: a layer for each, the per-layer input block none");
     for (int i = 2; i < kLayers; ++i) {
@@ -2111,13 +2032,6 @@ int main() {
               bytes({f0.norm.w, f0.gate, f0.up, f0.down, f0.post_norm.w, f0.per_layer_gate, f0.per_layer_proj,
                      f0.per_layer_norm.w}),
           "a per-layer stage: its gate, projection and norm in its MLP's dense bytes");
-    {
-      Model narrow = e;
-      narrow.d.blocks[size_t(inputs)].per_layer_input.layers = 1;
-      narrow.d.blocks[size_t(inputs)].per_layer_input.dim = 8;
-      check(ws(el[0].children[0], 64, true) > ws(tree(narrow, false, false).children[1].children[0].children[0], 64, true),
-            "every layer's inputs of a row widen the shared workspace");
-    }
     // Through the manifest generator: planes for the two layers that write them; a reading visit's steps name its
     // source's planes over the same positions, read alone.
     for (const bool prefill : {true, false}) {
@@ -2200,7 +2114,7 @@ int main() {
       return sum({h.weights, h.norm.w}) + (h.has_side ? sum({h.side_weights, h.side_norm.w}) : 0);
     };
     // As NemoChonk builds it: no strata copy of K/V (a DSA layer selects its own positions).
-    const ModuleNode ct = tree(nc, /*force_q8=*/false, /*paged_copy=*/false);
+    const ModuleNode ct = tree(nc, /*paged_copy=*/false);
     const auto& cl = ct.children[1].children;
     check(cl.size() == 4 && cl[0].children.size() == 1 && cl[0].children[0].kind == ModuleKind::gdn &&
               cl[1].children.size() == 2 && cl[1].children[1].kind == ModuleKind::moe &&
@@ -2239,7 +2153,7 @@ int main() {
     const ModuleNode& mx = cl[1].children[1];
     const uint64_t router_part = sum({e.norm.w, e.router, e.router_bias, e.latent_down, e.latent_up, e.latent_norm.w});
     const uint64_t beside_part = sum({bm.norm.w, bm.up, bm.down});
-    check(mx.weights.at(0).bytes == router_part + beside_part && mx.dims.shared_inter == I,
+    check(mx.weights.at(0).bytes == router_part + beside_part,
           "latent experts: the latent projections and the routed sum's norm with the router, and the ungated MLP "
           "beside them, in the layer's dense bytes");
     bool mxfp4 = mx.children.size() == size_t(kExperts);
@@ -2276,24 +2190,20 @@ int main() {
     auto geo = std::make_shared<SessionKvGeometry>();
     geo->kv_cap = 8192, geo->rows_cap = INT32_MAX, geo->wide_rows = 16;
     geo->cache_home = {KvHome::paged, KvHome::paged, KvHome::paged};
-    const models::common::DecoderTreeSpec cs = spec_of(nc, /*force_q8=*/false, /*paged_copy=*/false);
+    const models::common::DecoderTreeSpec cs = spec_of(nc, /*paged_copy=*/false);
     models::common::DecoderTree dt;
     ManifestRequest cp;
     cp.phase = ManifestPhase::prefill, cp.rows = 16, cp.pass_rows = 16, cp.context = 64, cp.kv_geometry = geo;
     ManifestRequest cr;
     cr.phase = ManifestPhase::decode, cr.round_rows = 8, cr.context = 64, cr.kv_geometry = geo;
-    ManifestGenOptions q8;
-    q8.force_q8_workspace = true;
     const int want_id[4] = {-1, 0, 1, 0}, want_cache[4] = {-1, 0, 1, 2};
     struct Case {
       const char* what;
       ManifestRequest req;
-      ManifestGenOptions opts;
     };
-    for (const Case& k : {Case{"a prompt pass", cp, {}}, Case{"a round", cr, {}},
-                          Case{"a round with 8-bit inputs", cr, q8}}) {
+    for (const Case& k : {Case{"a prompt pass", cp}, Case{"a round", cr}}) {
       const std::string what = k.what;
-      const ResourceManifest m = dt.manifest(cd, cs, k.req, k.opts).manifest;
+      const ResourceManifest m = dt.manifest(cd, cs, k.req, {}).manifest;
       bool stamped = m.refusal.empty() && m.kv_indexers.size() == 2;
       for (size_t k = 0; stamped && k < m.kv_indexers.size(); ++k) {
         const KvIndexerSpec& s = m.kv_indexers[k];
@@ -2350,151 +2260,6 @@ int main() {
           "an unbound request refused: nothing stated");
   }
 
-  // The workspace of a gated delta product at 1 and 3 delta steps a token beside an ungated MLP, one layer: the
-  // projections' slot the larger of the product's (the convolved channels, z's, then b's u and a's one row a value
-  // head) and the MLP's (up's rows alone, no gate half).
-  for (int u : {1, 3}) {
-    Model gm;
-    add_pass(&gm);
-    gm.mixers = {gdp(gm.d, u)};
-    gm.ffns = {relu2_mlp(gm.d, 4 * H)};
-    const ModuleNode tg = tree(gm);
-    const int vw = kGdpHeads * kGdpDim, channels = kGdpHeads * kGdpDim + u * 2 * kGdpHeads * kGdpDim;
-    op_sizing::GenericWorkspaceDims want{};
-    want.hidden = H, want.k_max = 4 * H, want.proj = std::max(channels + vw + (u + 1) * kGdpHeads, 4 * H);
-    want.act = 4 * H, want.gdn_o = vw;
-    want.gdn_nk = want.gdn_nv = kGdpHeads, want.gdn_dk = want.gdn_dv = kGdpDim, want.gdn_updates = u;
-    want.need_glu = true;  // bf16 weights: no 8-bit GEMM folds the activation
-    bool same = tg.children[1].children.size() == 1;
-    for (int rows : {1, 64, 4096})
-      for (bool prefill : {false, true})
-        same = same && ws(tg.children[1].children[0].children[0], rows, prefill) ==
-                           op_sizing::generic_workspace_bytes(rows, want, prefill);
-    check(same, "a gated delta product of " + std::to_string(u) + " updates and an ungated MLP: the workspace of " +
-                    std::to_string(want.proj) + " projected floats a row");
-  }
-
-  // The workspace of a DSA attention layer alone, its projections in Q3_K (8-bit inputs): the backend stacks q, k, v
-  // and the indexer's key projection as one linear over the layer's input (loader/bind.cpp attention()), so the
-  // projections' slot is their rows together; the indexer's query projection is a linear of its own, narrower here.
-  // Its query input's LayerNorm rows are hidden wide (state.cpp's act), wider than q with two heads.
-  for (const int heads : {kHeads, 2}) {
-    Model am;
-    add_pass(&am);
-    const int attn = dsa_attention(am.d, 64, -1);
-    const uint64_t q3k_block = uint64_t(flyx_block_bytes(FLYX_DT_GGML_Q3_K));
-    const auto q3k = [&](int rows) {
-      return am.d.w_of(FLYX_DT_GGML_Q3_K, {rows, H}, uint64_t(rows) * H / 256 * q3k_block);
-    };
-    flyx_attn_block& a = am.d.blocks[size_t(attn)].attn;
-    a.n_heads = heads;
-    a.q = q3k(heads * kHd), a.k = q3k(kKv * kHd), a.v = q3k(kKv * kHd);
-    a.o = am.d.w({H, heads * kHd});
-    a.index_q = q3k(kIndexHeads * kIndexDim), a.index_k = q3k(kIndexDim);
-    am.mixers = {attn};
-    am.ffns = {-1};
-    const ModuleNode ta = tree(am);
-    const int q_dim = heads * kHd, stacked = q_dim + 2 * kKv * kHd + kIndexDim;
-    op_sizing::GenericWorkspaceDims want{};
-    want.hidden = H, want.k_max = H, want.proj = stacked, want.act = H, want.q = q_dim;
-    want.n_heads = heads, want.head_dim = kHd, want.q8_parts = true;
-    want.dsa_heads = kIndexHeads, want.dsa_dim = kIndexDim, want.index_keep = 64;  // a prompt pass's selections
-    bool same = ta.children[1].children.size() == 1;
-    for (int rows : {1, 64, 4096})
-      for (bool prefill : {false, true})
-        same = same && ws(ta.children[1].children[0].children[0], rows, prefill) ==
-                           op_sizing::generic_workspace_bytes(rows, want, prefill);
-    check(same, "DSA attention of " + std::to_string(heads) +
-                    " heads: q, k, v and the indexer's key projection stacked, the workspace of " +
-                    std::to_string(stacked) + " projected floats a row");
-    // Its index rows (the query heads and the head weights, one more head at the key width) and its indexed
-    // attention's partials, beside what a dense attention of the same linears takes.
-    op_sizing::GenericWorkspaceDims dense = want;
-    dense.has_global_attn = true;
-    dense.dsa_heads = dense.dsa_dim = dense.index_keep = 0;
-    const uint64_t index = uint64_t(64) * (1 + kIndexHeads) * kIndexDim * sizeof(float);
-    check(op_sizing::index_rows(want) == (1 + kIndexHeads) * kIndexDim &&
-              op_sizing::generic_workspace_bytes(64, want, false) >=
-                  op_sizing::generic_workspace_bytes(64, dense, false) + index,
-          "DSA attention: a round's workspace holds its index rows too");
-  }
-
-  // A dense layer beside DSA still needs global split-KV partials if it reads the whole prefix.
-  for (int window : {0, 128}) {
-    Desc mixed;
-    attention(mixed, window);
-    dsa_attention(mixed, 64, -1);
-    const auto dims = models::common::target_workspace(mixed.view());
-    check(dims.has_global_attn == (window == 0) && dims.dsa_heads == kIndexHeads,
-          "DSA beside dense attention: only the dense layer without a window needs global split-KV partials");
-  }
-
-  // 8-bit inputs size the shared GEMM staging whatever format their weights are stored in: a layer of float linears
-  // beside an expert bank with 8-bit inputs (MXFP4 experts', --activations q8) takes the staging of a Q8_0 layer.
-  {
-    Model fm, qm;
-    for (Model* m : {&fm, &qm}) {
-      add_pass(m);
-      m->mixers = {attention(m->d, 0)};
-      m->ffns = {-1};
-    }
-    const int o = qm.d.blocks[size_t(qm.mixers[0])].attn.o;
-    qm.d.weights[size_t(o)].activations = FLYX_ACT_Q8;
-    const ModuleNode tf = tree(fm), tq = tree(qm);
-    const uint64_t f64 = ws(tf.children[1].children[0].children[0], 64, true);
-    const uint64_t q64 = ws(tq.children[1].children[0].children[0], 64, true);
-    const uint64_t more = op_sizing::gemm_scratch_bytes(64, H, true) - op_sizing::gemm_scratch_bytes(64, H, false);
-    check(q64 == f64 + more && more > 0, "8-bit inputs on a float weight: the 8-bit GEMM staging, " +
-                                             std::to_string(more) + " bytes at 64 rows");
-  }
-
-  // The experts' input stage (op_sizing::MoeStageFormats) as the CUDA backend keeps it: gpt-oss's gated MXFP4 experts
-  // are its MXFP4 pass experts (state.cpp mxfp4_pass_block), a pass staged in 8 bits without a bf16 view; MXFP4
-  // experts of another activation, NemoChonk's latent squared-ReLU ones, run as GGML blocks, whose stage keeps a bf16
-  // view of up to 256 rows, an MTP layer's among them where the target's layers have no experts.
-  {
-    const auto stage = [](const Desc& d) { return models::common::target_workspace(d.view()).moe_stage; };
-    Model oss;
-    make_oss(&oss, false);
-    for (int b : oss.ffns) {
-      flyx_moe_block& e = oss.d.blocks[size_t(b)].moe;
-      e.act = FLYX_MOE_SWIGLU_OAI;
-      for (int wi : {e.gate, e.up, e.down}) {
-        flyx_tensor_view& t = oss.d.tensors[size_t(wi)];
-        t.dtype = FLYX_DT_GGML_MXFP4;
-        t.nbytes = t.nbytes / 2 / 32 * 17;
-      }
-    }
-    const op_sizing::MoeStageFormats o = stage(oss.d);
-    check(o.mxfp4_only && o.pass_view, "gpt-oss's MXFP4 experts: the MXFP4 pass experts' stage, no bf16 view");
-    Model chonk;
-    make_chonk(&chonk);
-    const op_sizing::MoeStageFormats c = stage(chonk.d);
-    check(!c.mxfp4_only && !c.pass_view,
-          "NemoChonk's squared-ReLU MXFP4 experts: a GGML blocks' stage, a bf16 view of up to 256 rows");
-    Model mtp;
-    make(&mtp, 0, false);
-    latent_moe(mtp.d, relu2_mlp(mtp.d, I));  // an MTP layer's FFN: in the description, in no layer of the target
-    const op_sizing::MoeStageFormats t = stage(mtp.d);
-    // The pairs' rows: gateless experts' up alone, none in a wide pass where both projections are MXFP4 with 8-bit
-    // inputs and no gated block has MXFP4 experts; output rows as wide as the latent.
-    const auto widths = [](const Desc& desc) { return models::common::target_workspace(desc.view()).moe_pair; };
-    const auto is = [](const op_sizing::MoePairWidths& w, int out, int up, int pass_up) {
-      return w.out == out && w.up == up && w.pass_up == pass_up;
-    };
-    check(is(widths(oss.d), H, 2 * oss.d.blocks[size_t(oss.ffns[0])].moe.inter,
-             2 * oss.d.blocks[size_t(oss.ffns[0])].moe.inter),
-          "gated experts: gate and up at every width");
-    check(is(widths(chonk.d), kLatent, kExpertInter, kExpertInter),
-          "gateless MXFP4 experts without 8-bit inputs: their raw up rows at every width");
-    Model q8 = mtp;
-    for (flyx_weight& w : q8.d.weights)
-      if (q8.d.tensors[size_t(&w - q8.d.weights.data())].dtype == FLYX_DT_GGML_MXFP4) w.activations = FLYX_ACT_Q8;
-    check(is(widths(q8.d), kLatent, kExpertInter, 0), "gateless MXFP4 experts with 8-bit inputs: staged past a round");
-    check(!t.mxfp4_only && !t.pass_view && models::common::target_workspace(mtp.d.view()).moe_experts == kExperts,
-          "an MTP layer's squared-ReLU MXFP4 experts alone: their stage keeps the bf16 view too");
-  }
-
   // What the tree refuses of those blocks: a layer of two FFNs, a block of a kind it does not size in a layer or before
   // the head.
   for (const char* what : {"a second FFN", "an embedding in a layer", "an embedding before the head"}) {
@@ -2519,7 +2284,7 @@ int main() {
     Model qsa;
     make(&qsa, 0, false);
     const auto bytes_of = [](const Model& m) {
-      return tree(m, false, /*paged_copy=*/false).children[1].children[1].children[0].weights.at(0).bytes;
+      return tree(m, /*paged_copy=*/false).children[1].children[1].children[0].weights.at(0).bytes;
     };
     const uint64_t plain_bytes = bytes_of(qsa);
     {
@@ -2537,11 +2302,11 @@ int main() {
     uint64_t indexer = 0;
     for (const int w : {a.index_q, a.index_k, a.index_q_norm.w, a.index_k_norm.w})
       indexer += models::common::packed_weight_bytes(qd, w);
-    const LayerDims dims = tree(qsa, false, false).children[1].children[1].children[0].dims;
+    const LayerDims dims = tree(qsa).children[1].children[1].children[0].dims;
     check(bytes_of(qsa) == plain_bytes + indexer && dims.qsa_group == kGroup && dims.qsa_keep == kBudget / kGroup,
           "QSA attention: its indexer's projections and norms in its dense bytes; its budget in whole groups");
 
-    const models::common::DecoderTreeSpec spec = spec_of(qsa, /*force_q8=*/false, /*paged_copy=*/false);
+    const models::common::DecoderTreeSpec spec = spec_of(qsa, /*paged_copy=*/false);
     models::common::DecoderTree dt;
     const auto manifest = [&](KvHome global, KvHome window, ManifestPhase phase, int rows) {
       auto geo = std::make_shared<SessionKvGeometry>();

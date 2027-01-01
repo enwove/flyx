@@ -80,7 +80,7 @@ ResourceStep make_step(const char* name, StepKind kind, int visit, int layer, in
   s.physical_layer = layer;
   s.rows = rows;
   s.uses = std::move(uses);
-  if (ws > 0) s.workspace_ops = {{"op", ws}};
+  if (ws > 0) s.workspace_bytes = ws;
   return s;
 }
 
@@ -719,7 +719,7 @@ void test_joint_shape_and_residency_tradeoff() {
         em.slice = s;
         em.rows = sr;
         em.uses.push_back({0, 0, 256ull << 10, Access::read, 0, 0, 0, 0});
-        em.workspace_ops = {{"ws", uint64_t(sr) * 128ull, {{"ws", uint64_t(sr) * 128ull}}}};
+        em.workspace_bytes = uint64_t(sr) * 128ull;
         m.steps.push_back(std::move(em));
       }
       for (int l = 0; l < 2; ++l) {
@@ -733,7 +733,7 @@ void test_joint_shape_and_residency_tradeoff() {
           st.slice = s;
           st.rows = sr;
           st.uses.push_back({1 + l, 0, 256ull << 10, Access::read, 0, 0, 0, 0});
-          st.workspace_ops = {{"ws", uint64_t(sr) * 256ull, {{"ws", uint64_t(sr) * 256ull}}}};
+          st.workspace_bytes = uint64_t(sr) * 256ull;
           m.steps.push_back(std::move(st));
         }
       }
@@ -839,7 +839,7 @@ void test_row_result_hold_decision() {
     if (w_rr >= 0)
       st.uses.push_back({w_rr, slice, 256ull << 10, Access::write, 256ull << 10, 0, uint64_t(slice) * (256ull << 10),
                          uint64_t(slice) * (256ull << 10)});
-    st.workspace_ops = {{"ws", 128ull << 10, {{"ws", 128ull << 10}}}};
+    st.workspace_bytes = 128ull << 10;
     m.steps.push_back(std::move(st));
   };
   // Embed writes h0 (slices 0, 1); L0 reads h0 and writes h1 (slices 0, 1); L1 reads h0 and h1 (slices 0, 1).
@@ -917,7 +917,7 @@ void test_row_result_hold_decision() {
     if (w_rr >= 0)
       st.uses.push_back({w_rr, slice, 256ull << 10, Access::write, 256ull << 10, 0, uint64_t(slice) * (256ull << 10),
                          uint64_t(slice) * (256ull << 10)});
-    st.workspace_ops = {{"ws", 128ull << 10, {{"ws", 128ull << 10}}}};
+    st.workspace_bytes = 128ull << 10;
     m3.steps.push_back(std::move(st));
   };
   for (int s = 0; s < 3; ++s) add_s3(StepKind::embed, "embed", -1, -1, s, 0, -1, 3);

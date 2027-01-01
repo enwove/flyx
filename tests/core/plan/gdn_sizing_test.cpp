@@ -1,11 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Pure-CPU tests: core's sizing of a gated delta product (u = updates delta steps a token).  A prefill pass's
-// GDN scratch (gdn_prefill_floats) at one update (0 or 1) is the gated delta net's: the chunked prefill's scratch, then
-// a token's value, q, key, beta and g.  At multiple updates it covers the packed scan. The generic workspace's slot a
-// grows by exactly that difference, and ExactStepWorkModel prices a block with q, k and v projected apart (qkv -1) by
-// their bytes, its convolution's channels at u and its round's launches: the fused round's at one update, the split
-// ones' at more, or with the gate before the norm or a norm per head (which the fused round declines).
-#include "core/interfaces/op_sizing.h"
+// Pure-CPU tests: core's sizing of a gated delta product (u = updates delta steps a token).  The packed scan of a
+// prefill pass holds one query and u keys a token, and ExactStepWorkModel prices a block with q, k and v projected
+// apart (qkv -1) by their bytes, its convolution's channels at u and its round's launches: the fused round's at one
+// update, the split ones' at more, or with the gate before the norm or a norm per head (which the fused round
+// declines).
+#include "core/interfaces/gdn_sizing.h"
 #include "core/plan/step_work.h"
 #include "tests/common/check.h"
 
@@ -20,69 +19,12 @@ namespace {
 namespace op_sizing = flyx::interfaces::op_sizing;
 using flyx::plan::ExactStepWorkModel;
 
-// The scratch a gated delta net's (one update) prefill pass holds, written out: the chunked prefill's T and A, then a
-// token's value, q, key, beta and g.
-uint64_t gdn_net_prefill_floats(int rows, int nk, int nv, int dk, int dv) {
-  const uint64_t c = uint64_t(op_sizing::kGdnChunkSize);
-  const uint64_t rg = uint64_t(std::max(rows, 2 * op_sizing::kGdnChunkSize));
-  const uint64_t chunks = (rg + 2 * c - 2) / c;
-  const uint64_t o_v = chunks * uint64_t(nv) * (c * c + 2 * c);
-  return o_v + rg * (uint64_t(nv) * dv + 2ull * uint64_t(nk) * dk + 2ull * uint64_t(nv));
-}
-
-void test_prefill_floats() {
-  const int rows_set[] = {1, 16, 63, 64, 65, 512, 4096};
-  for (int rows : rows_set) {
-    const int nk = 4, nv = 4, dk = 128, dv = 64;
-    const uint64_t one = op_sizing::gdn_prefill_floats(rows, nk, nv, dk, dv, 1);
-    check(one == gdn_net_prefill_floats(rows, nk, nv, dk, dv), "one update: the gated delta net's scratch");
-    check(op_sizing::gdn_prefill_floats(rows, nk, nv, dk, dv) == one, "updates defaults to one");
-    check(op_sizing::gdn_prefill_floats(rows, nk, nv, dk, dv, 0) == one, "updates 0 is one update");
-    // The fused pass writes a single output per token to slot b at either update count.
-    const int rg = std::max(rows, 2 * op_sizing::kGdnChunkSize);
-    const uint64_t three = op_sizing::gdn_prefill_floats(rows, nk, nv, dk, dv, 3);
-    const uint64_t kd = nk * dk;
-    const uint64_t full = gdn_net_prefill_floats(3 * rg, nk, nv, dk, dv);
-    const uint64_t packed = full - rg * (4 * kd + 2 * nv);
-    const auto p = op_sizing::gdp_packed_layout(rg, nk, nv, dk, dv, 3);
-    check(p.k - p.q == rg * kd / 2 && p.beta - p.k == 3 * rg * kd / 2 && p.floats == packed,
-          "one bf16 query and three bf16 keys per token");
-    check(three == packed && three < full, "cover the scan without full float pseudo-rows");
-  }
-  check(op_sizing::gdn_prefill_floats(0, 4, 4, 128, 64, 3) == 0, "no rows, no scratch");
-  check(op_sizing::gdn_prefill_floats(16, 0, 4, 128, 64, 3) == 0, "no GDN layer, no scratch");
-}
-
-// GDN layers alone (no MoE, no attention): slot a is the GDN scratch wherever it is wider than the activations.
-void test_workspace_slots() {
-  op_sizing::GenericWorkspaceDims d;
-  d.hidden = 256;
-  d.k_max = 256;
-  d.act = 64;
-  d.gdn_nk = 4;
-  d.gdn_nv = 4;
-  d.gdn_dk = 128;
-  d.gdn_dv = 64;
-  d.gdn_o = 256;
-  d.proj = 4 * 128 + 3 * (4 * 128 + 4 * 64) + 4 * 64 + 4 * 4;
-  const auto a = [](uint64_t floats) {
-    return op_sizing::align_up(floats * sizeof(float), op_sizing::kBufferAlignBytes);
-  };
-  const int rows_set[] = {1, 16, 17, 64, 1024};
-  for (bool prefill : {false, true}) {
-    for (int rows : rows_set) {
-      op_sizing::GenericWorkspaceDims d1 = d, d3 = d;
-      d1.gdn_updates = 1;
-      d3.gdn_updates = 3;
-      const auto p1 = op_sizing::generic_workspace_parts(rows, d1, prefill);
-      const auto p3 = op_sizing::generic_workspace_parts(rows, d3, prefill);
-      const uint64_t pre1 = op_sizing::gdn_prefill_floats(rows, 4, 4, 128, 64, 1);
-      const uint64_t pre3 = op_sizing::gdn_prefill_floats(rows, 4, 4, 128, 64, 3);
-      check(uint64_t(rows) * d.act < pre1, "the GDN scratch is slot a's widest part");
-      check(p3.prefix == p1.prefix, "the GEMM staging does not depend on updates");
-      check(p3.slots - p1.slots == a(pre3) - a(pre1), "slot a grows by the scratch's growth");
-      check(p3.total() - p1.total() == a(pre3) - a(pre1), "the workspace grows by slot a's growth");
-    }
+// The packed scan of a fused prefill pass at several updates a token: one bf16 query and as many bf16 keys a token.
+void test_packed_layout() {
+  for (const int rows : {64, 65, 512, 4096}) {
+    const uint64_t kd = 4 * 128;
+    const auto p = op_sizing::gdp_packed_layout(rows, 4, 4, 128, 64, 3);
+    check(p.k - p.q == rows * kd / 2 && p.beta - p.k == 3 * rows * kd / 2, "one bf16 query, three bf16 keys a token");
   }
 }
 
@@ -191,8 +133,7 @@ void test_step_work() {
 }  // namespace
 
 int main() {
-  test_prefill_floats();
-  test_workspace_slots();
+  test_packed_layout();
   test_step_work();
   return flyx::test::finish("gdn_sizing_test");
 }

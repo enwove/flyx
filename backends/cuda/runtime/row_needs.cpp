@@ -8,7 +8,6 @@
 #include "flyx/kv_storage.h"
 
 #include <algorithm>
-#include <climits>
 #include <utility>
 #include <vector>
 
@@ -55,96 +54,51 @@ bool stage_pass_block(const MoeBlock& f) {
          std::any_of(mats.begin(), mats.end(), [](const ExpertMatFormat& w) { return w.planes.w; });
 }
 
-namespace {
-// Calls fn(matrix, K) for every GGML block matrix of the model that takes its inputs in 8 bits, where decode-once's
-// staging could be asked for: the one place that lists them, so the workspace of a width and the first crossover width
-// (decode_once_first_width) are of the same matrices.
-template <class Fn>
-void for_each_decode_once_candidate(const flyx_bmodel* m, Fn&& fn) {
-  auto consider_mat = [&](const BlockMat& w, int K) {
-    if (w.q8 && w.rows > 0 && K > 0) fn(w, K);
-  };
-  auto consider_lin = [&](const Lin& l, int K) {
-    for (const BlockMat& w : l.blk) consider_mat(w, K);
-  };
-  for (const Block& blk : m->blocks) {
-    if (const auto* f = std::get_if<MlpBlock>(&blk)) {
-      consider_lin(f->w_gu, f->hidden);
-      consider_lin(f->w_down, f->inter);
-    } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
-      consider_lin(g->w_in, g->hidden);
-      consider_lin(g->w_out, g->v_width());
-    } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
-      consider_lin(a->w_in, a->hidden);
-      consider_lin(a->w_out, a->nh * a->hd);
-    } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
-      if (e->shared_inter > 0) {
-        consider_lin(e->shared_gu, e->hidden);
-        consider_lin(e->shared_down, e->shared_inter);
-      }
-      if (e->latent > 0) {  // latent experts' projections in and out (MoeRun's route and latent_tail)
-        consider_lin(e->latent_down, e->hidden);
-        consider_lin(e->latent_up, e->latent);
-      }
-    } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
-      consider_mat(h->wb, h->hidden);
-    }
-  }
-}
-
-}  // namespace
-
 void decode_once_stage_need(const flyx_bmodel* m, int rows, size_t* codes_bytes, size_t* scales_bytes) {
   *codes_bytes = 0;
   *scales_bytes = 0;
   if (!m || rows <= FLYX_MAX_ROWS) return;
   const int tuning = m->opt.kernels.tuning;
-  for_each_decode_once_candidate(m, [&](const BlockMat& w, int K) {
-    if (rows < gemm_blocks_decode_once_min_rows(tuning, w.dtype, w.rows, K)) return;
+  const auto take_mat = [&](const BlockMat& w, int K) {
+    if (!w.q8 || w.rows <= 0 || K <= 0 || rows < gemm_blocks_decode_once_min_rows(tuning, w.dtype, w.rows, K)) return;
     *codes_bytes = std::max(*codes_bytes, gemm_blocks_decode_once_codes_bytes(w.dtype, w.rows, K));
     *scales_bytes = std::max(*scales_bytes, gemm_blocks_decode_once_scales_bytes(w.dtype, w.rows, K));
-  });
+  };
+  const auto take = [&](const Lin& l, int K) {
+    for (const BlockMat& w : l.blk) take_mat(w, K);
+  };
+  for (const Block& blk : m->blocks) {
+    if (const auto* f = std::get_if<MlpBlock>(&blk)) {
+      take(f->w_gu, f->hidden);
+      take(f->w_down, f->inter);
+    } else if (const auto* g = std::get_if<GdnBlock>(&blk)) {
+      take(g->w_in, g->hidden);
+      take(g->w_out, g->v_width());
+    } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
+      take(a->w_in, a->hidden);
+      take(a->w_out, a->nh * a->hd);
+    } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
+      if (e->shared_inter > 0) {
+        take(e->shared_gu, e->hidden);
+        take(e->shared_down, e->shared_inter);
+      }
+      if (e->latent > 0) {  // latent experts' projections in and out (MoeRun's route and latent_tail)
+        take(e->latent_down, e->hidden);
+        take(e->latent_up, e->latent);
+      }
+    } else if (const auto* h = std::get_if<HeadBlock>(&blk)) {
+      take_mat(h->wb, h->hidden);
+    }
+  }
 }
 
 namespace {
-// The fewest rows at which decode_once_stage_need names staging (RowNeeds::decode_once_from): a candidate's
-// min_rows is INT_MAX exactly where its scales would be 0, so past FLYX_MAX_ROWS the staging is nonzero from the
-// least min_rows on.
-int decode_once_first_width(const flyx_bmodel* m) {
-  const int tuning = m->opt.kernels.tuning;
-  int from = INT_MAX;
-  for_each_decode_once_candidate(m, [&](const BlockMat& w, int K) {
-    from = std::min(from, gemm_blocks_decode_once_min_rows(tuning, w.dtype, w.rows, K));
-  });
-  return from == INT_MAX ? INT_MAX : std::max(from, FLYX_MAX_ROWS + 1);
-}
-
 // Whether a linear of the block, or the head it is, takes its inputs in 8 bits.
 bool takes_q8(const Block& blk) {
   const auto* h = std::get_if<HeadBlock>(&blk);
   return (h && h->wb.q8) || any_lin(blk, [](const Lin& l) { return l.q8_inputs(); });
 }
 
-// Hyper-connection projections the load made Q8_0 (BackendOptions::hc_quant: 1, or auto on a quantized model;
-// loader/bind_drafters.cpp resolve_hc_quant). Their 8-bit inputs set RowNeeds::q8 for the whole model, so every op's
-// carve stages 8-bit rows (scratch_bytes' q8 parts: past 16 rows the prefill GEMMs' 24 MiB of partial sums). A model's
-// generic sizing takes q8 from its file's weight activations (FLYX_ACT_Q8), which say nothing of a conversion the
-// backend chose. The test is the effective quantization, not the option: auto keeping a float file's projections,
-// or a model without hyper-connections, made none.
-bool hc_made_q8(const flyx_bmodel* m, const RowNeeds& n) {
-  if (m->opt.hc_quant == 0 || !n.q8 || n.hc_streams == 0) return false;
-  return std::any_of(m->blocks.begin(), m->blocks.end(), [](const Block& blk) {
-    return std::holds_alternative<HcBlock>(blk) && takes_q8(blk);
-  });
-}
-
-// A MoE block's expert banks with 8-bit inputs, on the device or cold: RowNeeds::q8 takes them from the file's
-// activations (settle_rows), and so does a model's generic sizing.
-bool experts_take_q8(const Block& blk) {
-  const auto* e = std::get_if<MoeBlock>(&blk);
-  if (!e) return false;
-  return e->gate_up.blk.q8 || e->up.blk.q8 || e->down.blk.q8;
-}
 }  // namespace
 
 std::vector<PassRingCache> window_pass_ring_caches(const flyx_bmodel* m) {
@@ -368,9 +322,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       ks({ds->hidden, ds->inter, ds->nh * ds->hd, 2 * ds->hidden + 2 * ds->markov_rank, ds->markov_rank});
     }
     // By the weights as the load made them: a drafter's linears made Q8_0 declare no 8-bit inputs in the file.
-    const bool q8 = takes_q8(blk);
-    n.q8 |= q8;
-    (cur_drafter ? n.q8_drafter : n.q8_target) |= q8 || experts_take_q8(blk);
+    n.q8 |= takes_q8(blk);
   }
   if (n.lora > 0) n.lora = (n.lora + 3) / 4 * 4;
   if (has_rel_attn) n.max_bank = std::max(pass0_pushes + 2, 4);
@@ -380,17 +332,10 @@ RowNeeds row_needs(const flyx_bmodel* m) {
   n.moe_mxfp4_q8_passes = n.moe_mxfp4 || (gateless_mxfp4 && !gated_mxfp4);
   n.moe_mxfp4_mxfp8_passes = gateless_mxfp4 && gateless_mxfp8;
   n.moe_pass = (mxfp4_moe || other_moe) && !nvfp4_moe;
-  ws_sizing::MoePairWidths quoted{};  // the models' sizing, which sees no option
   for (const Block& b : m->blocks)
-    if (const auto* e = std::get_if<MoeBlock>(&b)) {
+    if (const auto* e = std::get_if<MoeBlock>(&b))
       n.moe_pair.take(e->hidden, e->latent, e->inter, e->gateless(),
                       gateless_passes_stage_up(m, *e, n.moe_mxfp4_q8_passes));
-      // blocks=bf16 leaves no trace of the file's format in the bound matrices: such experts count as quoted staged,
-      // so that the floor names their carve.
-      quoted.take(e->hidden, e->latent, e->inter, e->gateless(),
-                  !m->opt.packed_blocks || (n.moe_mxfp4_q8_passes && gateless_q8_mxfp4(*e)));
-    }
-  n.moe_raw_up = n.moe_pair.pass_up > quoted.pass_up;
   const auto planes = [](const Lin& l) { return l.q != nullptr; };
   n.fp4 = true;
   for (size_t i = 0; i < m->blocks.size(); ++i) {
@@ -404,9 +349,6 @@ RowNeeds row_needs(const flyx_bmodel* m) {
     else if (const auto* f = std::get_if<MlpBlock>(&b)) n.fp4 = n.fp4 && planes(f->w_gu) && planes(f->w_down);
     else if (is_a<RelAttnBlock, MoeBlock>(&b)) n.fp4 = false;
   }
-  // Settled here once, so a prefill workspace quote reads them without a look over the blocks.
-  n.load_q8 = hc_made_q8(m, n) || (n.q8_drafter && !n.q8_target);
-  n.decode_once_from = decode_once_first_width(m);
   n.pass_rings = window_pass_ring_caches(m);
   return n;
 }

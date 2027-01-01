@@ -301,6 +301,7 @@ add_library(flyx_core STATIC
   core/exec/execution_loop.cpp
   core/exec/budget.cpp
   core/exec/plans.cpp
+  core/exec/step_workspaces.cpp
   core/exec/bound_weights.cpp
   core/exec/plan_allocator.cpp
   core/exec/plan_compile.cpp

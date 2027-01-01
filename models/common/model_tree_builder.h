@@ -20,8 +20,8 @@
 
 namespace flyx::models::common {
 
-// The sizing arithmetic every tree's workspace and state formulas share: a count as bytes (a negative one as 0), and
-// a buffer rounded up to the backend's buffer alignment (op_sizing::kBufferAlignBytes).
+// The sizing arithmetic every tree's formulas share: a count as bytes (a negative one as 0), and a buffer rounded up
+// to the backend's buffer alignment (op_sizing::kBufferAlignBytes).
 namespace sizing {
 inline uint64_t u(int64_t v) { return v > 0 ? uint64_t(v) : 0; }
 inline uint64_t align256(uint64_t b) {
@@ -96,21 +96,6 @@ struct ManifestHooks {
   // Populate non-linear residual/loop edges and recurrent/pending flags.
   std::function<void(const UnfoldedTree&, const interfaces::ManifestRequest&, ManifestDataflowEdges*)> compute_edges;
 
-  // Optional workspace sizing overrides (default: call node->scratch_fn(rows, prefill)).
-  std::function<std::vector<interfaces::WorkspaceOp>(const UnfoldedVisit&, int rows, bool prefill,
-                                                     const interfaces::ManifestGenOptions&)>
-      attn_workspace_ops;
-  std::function<std::vector<interfaces::WorkspaceOp>(const UnfoldedVisit&, int rows, bool prefill,
-                                                     const interfaces::ManifestGenOptions&)>
-      ffn_workspace_ops;
-
-  // Optional intra-layer carry bytes for Mode A (layer_visit) steps (default: layer_node->carry_fn or 0).
-  std::function<uint64_t(const UnfoldedVisit&, int rows, bool prefill)> mode_a_carry_bytes;
-
-  // Optional adjustment to head step workspace ops (e.g., adapter projections on the last slice).
-  std::function<void(int rows, bool prefill, bool is_last_slice, std::vector<interfaces::WorkspaceOp>& ops)>
-      adjust_head_workspace_ops;
-
   // Display label for recurrent state objects (e.g. "ShortConv" or "GDN state").
   std::string recurrent_state_label = "State";
 };
@@ -123,15 +108,11 @@ class ModelTreeBuilder {
   // One past the highest physical layer of the nodes made so far (0: none).
   int layers() const { return layers_; }
 
-  interfaces::ModuleNode make_embed(int hidden, int vocab_padded, uint64_t bytes,
-                                    flyx_dtype dtype = FLYX_DT_GGML_Q8_0,
-                                    interfaces::ScratchSizingFn scratch_fn = {});
+  interfaces::ModuleNode make_embed(int hidden, int vocab_padded, uint64_t bytes);
 
   // bytes: the head object's own (a tied head's leave the embedding's table out); tied: its step reads that table
   // whole, through the one embed object.
-  interfaces::ModuleNode make_head(int hidden, int vocab_unpadded, uint64_t bytes, bool tied, bool has_q8_gemm,
-                                   flyx_dtype dtype = FLYX_DT_GGML_Q8_0,
-                                   interfaces::ScratchSizingFn scratch_fn = {});
+  interfaces::ModuleNode make_head(int hidden, int vocab_unpadded, uint64_t bytes, bool tied);
 
   // Append E packed ModuleKind::expert leaf children to `moe`, sharing packed_group_id = physical_layer.
   // Optional `expert_prior` (length E) seeds each expert leaf's `prior_heat` from the model's trained routing prior.
@@ -155,8 +136,7 @@ class ModelTreeBuilder {
                                   const interfaces::RecurrentState& state);
 
   // Attach a dense_weights block (a module's projections, norms and adapters, one object of its layer).
-  static void add_dense_weights(interfaces::ModuleNode& node, std::string name, uint64_t bytes,
-                                flyx_dtype dtype = FLYX_DT_BF16, int part = 0);
+  static void add_dense_weights(interfaces::ModuleNode& node, std::string name, uint64_t bytes, int part = 0);
 
   // Attach a drafter K/V cache ("drafter K/V i", part i its drafter ordinal: core/interfaces/drafter_kv.h):
   // `layers` caches stacked in one plane (a DFlash2's or DSpine's layers, following req.kv_format when `allow_scaled`
@@ -167,19 +147,17 @@ class ModelTreeBuilder {
   // Declare the feature taps the drafter reads (encode_feature_tap in each port's part).
   static void add_feature_taps(interfaces::ModuleNode& drafter, int hidden, std::span<const FeatureTap> taps);
 
-  // Attach one drafter_weights block per drafter weight part (part = its index), in `dtype`.  Part: any type with
+  // Attach one drafter_weights block per drafter weight part (part = its index).  Part: any type with
   // the fields of drafters::DrafterWeightPart the manifest reads (name, bytes, read_by_context, context_may_wait,
   // context_reads_target_head, draft_reads_target_head, draft_embed_read, context_embed_read,
   // sparse_read_bytes_per_step, draft_step_bytes, draft_head_bytes, draft_head_rows).
   template <class Part>
-  static void add_drafter_weight_blocks(interfaces::ModuleNode& drafter, const std::vector<Part>& parts,
-                                        flyx_dtype dtype) {
+  static void add_drafter_weight_blocks(interfaces::ModuleNode& drafter, const std::vector<Part>& parts) {
     for (size_t k = 0; k < parts.size(); ++k) {
       interfaces::WeightBlock w;
       w.name = parts[k].name;
       w.kind = interfaces::ObjectKind::drafter_weights;
       w.bytes = parts[k].bytes;
-      w.dtype = dtype;
       w.part = int(k);
       w.read_by_context = parts[k].read_by_context;
       w.context_may_wait = parts[k].context_may_wait;

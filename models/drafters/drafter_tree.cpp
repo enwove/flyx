@@ -13,59 +13,6 @@
 namespace flyx::models::drafters {
 
 using namespace interfaces;
-using op_sizing::GenericWorkspaceDims;
-
-void widen_workspace(const flyx_model_desc& d, GenericWorkspaceDims* out) {
-  GenericWorkspaceDims& ws = *out;
-  for (int b = 0; b < d.n_blocks; ++b) {
-    const flyx_block& blk = d.blocks[b];
-    if (blk.kind == FLYX_BLOCK_MTP) {
-      ws.has_mtp = true;
-      ws.k_max = std::max(ws.k_max, 2 * d.hidden);
-    } else if (blk.kind == FLYX_BLOCK_KV_SHARED_MTP) {
-      const auto& g = blk.kv_shared_mtp;
-      ws.has_mtp = true;
-      ws.k_max = std::max({ws.k_max, 2 * g.target_hidden, g.hidden});
-      if (g.float_weights == FLYX_DRAFT_WEIGHTS_Q8) ws.q8_parts = true;
-    } else if (blk.kind == FLYX_BLOCK_EAGLE4) {
-      const auto& e = blk.eagle4;
-      const int eq = e.n_heads * e.head_dim;
-      const int ekv = e.n_kv * e.head_dim;
-      const int en_in = eq + 2 * ekv;
-      ws.has_mtp = true;
-      ws.has_feats = true;
-      ws.proj = std::max({ws.proj, en_in, 2 * e.inter});
-      ws.act = std::max({ws.act, en_in, eq, e.inter});
-      ws.q = std::max(ws.q, eq);
-      ws.n_heads = std::max(ws.n_heads, e.n_heads);
-      ws.head_dim = std::max(ws.head_dim, e.head_dim);
-      ws.k_max = std::max({ws.k_max, 2 * e.hidden, eq, e.inter, e.n_taps * e.target_hidden, e.cand_rank});
-      if (e.float_weights == FLYX_DRAFT_WEIGHTS_Q8) ws.q8_parts = true;
-    } else if (blk.kind == FLYX_BLOCK_DFLASH2) {
-      const auto& df = blk.dflash2;
-      ws.has_feats = true;
-      ws.cx = std::max(ws.cx, df.hidden);
-      ws.ckv = std::max(ws.ckv, df.layers * 2 * df.n_kv * df.head_dim);
-      ws.k_max = std::max({ws.k_max, df.hidden, df.inter, df.n_heads * df.head_dim, df.n_taps * d.hidden});
-      if (df.q8_weights || df.sel_rank == 0 || df.draft_from == 0) ws.q8_parts = true;
-    } else if (blk.kind == FLYX_BLOCK_DSPINE) {
-      const auto& sp = blk.dspine;
-      ws.has_feats = true;
-      ws.cx = std::max(ws.cx, sp.hidden);
-      ws.ckv = std::max(ws.ckv, sp.layers * 2 * sp.n_kv * sp.head_dim);
-      ws.k_max =
-          std::max({ws.k_max, sp.hidden, sp.inter, sp.n_heads * sp.head_dim, sp.n_taps * d.hidden, sp.code, sp.rank});
-      if (sp.float_weights == FLYX_DRAFT_WEIGHTS_Q8) ws.q8_parts = true;
-    } else if (blk.kind == FLYX_BLOCK_DSPARK) {
-      const auto& sp = blk.dspark;
-      ws.has_feats = true;
-      ws.cx = std::max(ws.cx, sp.hidden);
-      ws.ckv = std::max(ws.ckv, 2 * sp.n_kv * sp.head_dim);
-      ws.k_max = std::max({ws.k_max, sp.hidden, sp.inter, sp.n_heads * sp.head_dim,
-                           2 * sp.hidden + 2 * sp.markov_rank, sp.markov_rank});
-    }
-  }
-}
 
 std::string mtp_weight_parts_refusal(const flyx_model_desc& d, int b) {
   if (b < 0 || b >= d.n_blocks || d.blocks[b].kind != FLYX_BLOCK_MTP) return "not an MTP block";
@@ -434,17 +381,13 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
   return std::move(parts.out);
 }
 
-// The node's dims as the manifest generator reads a drafter's (models/common/tree_steps.cpp): the widest
-// layer's shape, n_experts its layers, top_k the rows of its block, shared_inter the vocabulary it scores, loop_rank
-// DSpark's Markov rank and sliding_window, where every drafter block is a DFlash2 with a window, that window (its
-// row-independent context keeps only a prefill pass's last ring of rows), else 0.
-bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws, int vocab_out,
-                        flyx_dtype embed_dtype, common::ModelTreeBuilder& tb, ModuleNode* node) {
+// The node's dims as the manifest generator reads a drafter's (models/common/tree_steps.cpp): top_k the rows of its
+// block, sliding_window, where every drafter block is a DFlash2 with a window, that window (its row-independent context
+// keeps only a prefill pass's last ring of rows), else 0.
+bool paged_drafter_node(const flyx_model_desc& d, common::ModelTreeBuilder& tb, ModuleNode* node) {
   const int expert_layer = tb.layers();  // the drafter's routed experts' physical layer: one past the target's
   ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
   bool any = false;
-  bool generic_ctx = false;
-  int stage_taps = 0;
   // Every drafter block a row-independent sliding-window context drafter (DFlash2 with a window): its context step
   // keeps only the last ring of a prefill pass's rows, so the manifest may size the pass's taps by that ring.
   bool window_ctx_only = true;
@@ -456,78 +399,51 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
     common::ModelTreeBuilder::add_drafter_kv_state(dr, n_kv, head_dim, window, layers,
                                                    interfaces::drafter_kv_ordinal(d, state), allow_scaled);
   };
-  auto merge_dims = [&](int hidden, int n_heads, int n_kv, int head_dim, int inter, int layers, int top_k, int vocab) {
+  // A drafter of `tokens` tokens a draft step: its block, or one.
+  const auto drafts = [&](int tokens) {
     any = true;
-    dr.dims.hidden = std::max(dr.dims.hidden, hidden);
-    dr.dims.n_heads = std::max(dr.dims.n_heads, n_heads);
-    dr.dims.n_kv = std::max(dr.dims.n_kv, n_kv);
-    dr.dims.head_dim = std::max(dr.dims.head_dim, head_dim);
-    dr.dims.inter = std::max(dr.dims.inter, inter);
-    dr.dims.n_experts += layers;
-    dr.dims.top_k = std::max(dr.dims.top_k, top_k);
-    dr.dims.shared_inter = std::max(dr.dims.shared_inter, vocab);
+    dr.dims.top_k = std::max(dr.dims.top_k, tokens);
   };
   for (int b = 0; b < d.n_blocks; ++b) {
     const flyx_block& blk = d.blocks[b];
     if (blk.kind == FLYX_BLOCK_DFLASH2) {
       const auto& df = blk.dflash2;
-      merge_dims(df.hidden, df.n_heads, df.n_kv, df.head_dim, df.inter, df.layers, df.block, vocab_out);
-      stage_taps = std::max(stage_taps, df.n_taps);
+      drafts(df.block);
       add_kv(df.kv, df.n_kv, df.head_dim, df.window, df.layers, /*allow_scaled=*/true);
       if (df.window > 0 && df.layers > 0) window_ctx = std::max(window_ctx, df.window);
       else window_ctx_only = false;
     } else if (blk.kind == FLYX_BLOCK_DSPINE) {
       const auto& sp = blk.dspine;
       window_ctx_only = false;
-      merge_dims(sp.hidden, sp.n_heads, sp.n_kv, sp.head_dim, sp.inter, sp.layers, sp.block, vocab_out);
-      stage_taps = std::max(stage_taps, sp.n_taps);
+      drafts(sp.block);
       add_kv(sp.kv, sp.n_kv, sp.head_dim, sp.window, sp.layers, /*allow_scaled=*/true);
     } else if (blk.kind == FLYX_BLOCK_EAGLE4) {
-      const auto& e = blk.eagle4;
       window_ctx_only = false;
-      generic_ctx = true;
-      merge_dims(e.hidden, e.n_heads, e.n_kv, e.head_dim, e.inter, 1, 1, e.vocab > 0 ? e.vocab : vocab_out);
-      stage_taps = std::max(stage_taps, e.n_taps);
+      drafts(1);
     } else if (blk.kind == FLYX_BLOCK_MTP) {
       window_ctx_only = false;  // its context reads its rows' tokens and hidden states, every row (even a refused one's)
       if (!mtp_weight_parts_refusal(d, b).empty()) continue;
       const flyx_attn_block& a = d.blocks[blk.mtp.attn].attn;
       const flyx_block& f = d.blocks[blk.mtp.mlp];
-      generic_ctx = true;
       // Each draft step attends over the layer's own K/V, which the backend keeps in the sequence.
       dr.draft_step_kv.push_back(KvCache::of_attention(a.n_kv, a.head_dim, a.window));
-      merge_dims(a.hidden, a.n_heads, a.n_kv, a.head_dim, f.kind == FLYX_BLOCK_MLP ? f.mlp.inter : f.moe.inter, 1, 1,
-                 vocab_out);
+      drafts(1);
       if (mtp_routed_experts(d, b)) {
         const flyx_moe_block& e = f.moe;
         const std::string at = "drafter " + std::to_string(b) + " MTP";
         ModuleNode mn = tb.make_node(at + ".moe", ModuleKind::moe, expert_layer);
-        mn.dims.hidden = e.hidden;
         mn.dims.n_experts = e.n_experts;
         mn.dims.top_k = e.top_k;
-        mn.dims.expert_inter = e.inter;
         tb.add_packed_experts(mn, expert_layer, at, d, e);
         dr.children.push_back(std::move(mn));
       }
     } else if (blk.kind == FLYX_BLOCK_KV_SHARED_MTP) {
-      const auto& g = blk.kv_shared_mtp;
       window_ctx_only = false;
-      generic_ctx = true;
-      merge_dims(g.hidden, 0, 0, 0, 0, g.layers, 1, g.vocab > 0 ? g.vocab : vocab_out);
-      for (int i = 0; i < g.layers; ++i) {
-        const auto& a = d.blocks[g.first_layer + 2 * i].attn;
-        const auto& f = d.blocks[g.first_layer + 2 * i + 1].mlp;
-        dr.dims.n_heads = std::max(dr.dims.n_heads, a.n_heads);
-        dr.dims.n_kv = std::max(dr.dims.n_kv, a.n_kv);
-        dr.dims.head_dim = std::max(dr.dims.head_dim, a.head_dim);
-        dr.dims.inter = std::max(dr.dims.inter, f.inter);
-      }
+      drafts(1);
     } else if (blk.kind == FLYX_BLOCK_DSPARK) {
       const auto& sp = blk.dspark;
       window_ctx_only = false;
-      merge_dims(sp.hidden, sp.n_heads, sp.n_kv, sp.head_dim, sp.inter, sp.layers, sp.block,
-                 sp.vocab_out > 0 ? sp.vocab_out : vocab_out);
-      dr.dims.loop_rank = std::max(dr.dims.loop_rank, sp.markov_rank);
+      drafts(sp.block);
       for (int i = 0; i < sp.layers; ++i) {
         const flyx_dspark_layer_block& y = d.blocks[sp.first_layer + i].dspark_layer;
         add_kv(y.kv, sp.n_kv, sp.head_dim, y.window, 1, /*allow_scaled=*/false);
@@ -536,14 +452,8 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
   }
   if (!any) return false;
   dr.dims.sliding_window = window_ctx_only ? window_ctx : 0;
-  const flyx_dtype dtype = ws.q8_parts ? FLYX_DT_GGML_Q8_0 : embed_dtype;
   common::ModelTreeBuilder::add_drafter_weight_blocks(
-      dr, drafter_weight_parts(d, [&d](int w) { return common::packed_weight_bytes(d, w); }), dtype);
-  dr.scratch_fn = [ws, stage_taps, generic_ctx](int rows, bool) -> std::vector<WorkspaceOp> {
-    uint64_t b = op_sizing::drafter_context_workspace_bytes(rows, ws, stage_taps);
-    if (generic_ctx) b = std::max(b, op_sizing::generic_workspace_bytes(rows, ws, /*prefill=*/true));
-    return {{"context", b, {{"context", b}}}};
-  };
+      dr, drafter_weight_parts(d, [&d](int w) { return common::packed_weight_bytes(d, w); }));
   *node = std::move(dr);
   return true;
 }

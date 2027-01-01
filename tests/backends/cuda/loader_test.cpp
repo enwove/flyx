@@ -48,8 +48,10 @@
 #include "backends/cuda/variants/moe_down.h"
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "backends/common/abi_checks.h"
+#include "core/exec/step_workspaces.h"
 #include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/atomic_file.h"
+#include "core/interfaces/gdn_sizing.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
@@ -2556,9 +2558,9 @@ void drafters_beside_scaled_embedding() {
 }
 
 // The MLP beside an MTP layer's MoE (has_mlp) runs in the MTP's draft step with the experts: a block of the drafter's,
-// as the layer's attention and MoE are.  Its 8-bit inputs are the drafter's (RowNeeds::q8_drafter), the target's NVFP4
-// stack (RowNeeds::fp4) leaves it out, and a load binds it paged at the MTP's precision in the MTP's layer part, the
-// part models/drafters/drafter_tree.h (drafter_weight_parts) names it in.
+// as the layer's attention and MoE are.  The target's NVFP4 stack (RowNeeds::fp4) leaves it out, and a load binds it
+// paged at the MTP's precision in the MTP's layer part, the part models/drafters/drafter_tree.h (drafter_weight_parts)
+// names it in.
 void mtp_moe_beside_mlp_is_drafter() {
   {  // row_needs, from the blocks as bind leaves them: the target's attention NVFP4, the beside MLP's inputs 8 bits
     enum { kEmbed, kAttn, kHead, kMtpAttn, kMtpMoe, kBeside, kMtp };
@@ -2594,9 +2596,7 @@ void mtp_moe_beside_mlp_is_drafter() {
     m.blocks = {e, target, h, a, x, f, t};
     m.drafter_blocks = {0, 0, 0, 1, 1, 1, 1};
     const RowNeeds n = row_needs(&m);
-    require(n.q8_drafter && !n.q8_target && n.load_q8,
-            "the 8-bit inputs of the MLP beside an MTP layer's experts are the drafter's, not the target's");
-    require(n.fp4, "the target's NVFP4 stack leaves out the MLP beside an MTP layer's experts");
+    require(n.q8 && n.fp4, "the NVFP4 stack leaves out the MLP beside an MTP layer's experts");
   }
   // A load: the skeleton holds the MLP with the MTP layer's blocks, in the part the model names it in.  The MTP's
   // routed experts as Q5_K blocks are the part's too; as MXFP4 blocks they are the drafter's expert layer, the
@@ -4468,13 +4468,10 @@ void expert_format_without_address() {
       }
 }
 
-// NemoChonk's MoE layer, Nano's and Flash's shapes (512 latent squared-ReLU experts in MXFP4, top 10), each mapping
-// from its own description: the manifest's workspace of a prompt pass (models' target_workspace, op_sizing's sizing)
-// bounds what the backend carves for it (row_needs, prefill_max_workspace_bytes).  Its experts are no
-// whole-pass MXFP4 experts (mxfp4_pass_block takes gpt-oss's gated ones alone; gateless ones run the 8-bit pass kernel
-// in the GGML blocks' workspace): their stage keeps a bf16 view of up to 256 rows, which
-// the manifest counts too.
-void latent_mxfp4_stage_bounded() {
+// NemoChonk's MoE layer, Nano's and Flash's shapes (512 latent squared-ReLU experts in MXFP4, top 10).  The 8-bit pass
+// kernel stages their activations, so a pass past a round's rows writes no raw up row; under the options, formats and
+// neighbours whose passes write them the carve holds them at every width.
+void latent_mxfp4_pairs() {
   static const uint8_t payload[16] = {};
   struct Shape {
     const char* name;
@@ -4504,75 +4501,9 @@ void latent_mxfp4_stage_bounded() {
     m.hidden = s.hidden;
     m.blocks = {f};
     m.need = row_needs(&m);
-
-    std::deque<flyx_tensor_view> tensors;
-    std::vector<flyx_weight> weights;
-    auto weight = [&](int32_t dtype, std::initializer_list<int64_t> shape, uint64_t bytes) {
-      flyx_tensor_view t{};
-      t.dtype = dtype;
-      for (int64_t n : shape) t.shape[t.ndim++] = n;
-      t.nbytes = bytes;
-      tensors.push_back(t);
-      weights.push_back({&tensors.back(), nullptr, nullptr,
-                         dtype == FLYX_DT_GGML_MXFP4 ? FLYX_ACT_Q8 : FLYX_ACT_FORMAT, 0});
-      return int(weights.size()) - 1;
-    };
-    const uint64_t bank = uint64_t(kExperts) * s.inter * s.latent / 32 * 17;
-    flyx_block b{};
-    b.kind = FLYX_BLOCK_MOE;
-    flyx_moe_block& e = b.moe;
-    e.hidden = s.hidden, e.inter = s.inter, e.n_experts = kExperts, e.top_k = kTopK;
-    e.act = FLYX_MOE_RELU2, e.act_limit = 8.f;
-    e.norm = {weight(FLYX_DT_BF16, {s.hidden}, 2 * uint64_t(s.hidden)), 0, 0.0, 1e-6};
-    e.router = weight(FLYX_DT_BF16, {kExperts, s.hidden}, 2 * uint64_t(kExperts) * s.hidden);
-    e.router_bias = weight(FLYX_DT_F32, {kExperts}, 4 * uint64_t(kExperts));
-    e.gate = e.up = -1;  // up alone in gate_up: squared-ReLU experts have no gate
-    e.gate_up = weight(FLYX_DT_GGML_MXFP4, {kExperts, s.inter, s.latent}, bank);
-    e.down = weight(FLYX_DT_GGML_MXFP4, {kExperts, s.latent, s.inter}, bank);
-    e.post_conv = e.res_query = e.sconv = e.gate_b = e.up_b = e.down_b = e.router_logit_b = -1;
-    e.loop_ctrl_down = e.loop_ctrl_gain = e.loop_ctrl_forget = -1;
-    e.shared_gate = e.shared_up = e.shared_down = e.shared_router = -1;
-    e.router_in = e.expert_scale = e.out_scale = e.mlp = -1;
-    e.latent = s.latent;
-    e.latent_down = weight(FLYX_DT_BF16, {s.latent, s.hidden}, 2 * uint64_t(s.latent) * s.hidden);
-    e.latent_up = weight(FLYX_DT_BF16, {s.hidden, s.latent}, 2 * uint64_t(s.hidden) * s.latent);
-    e.latent_norm = {weight(FLYX_DT_BF16, {s.latent}, 2 * uint64_t(s.latent)), 0, 0.0, 1e-6};
-    flyx_model_desc d{};
-    d.hidden = s.hidden;
-    d.n_weights = int(weights.size());
-    d.weights = weights.data();
-    d.n_blocks = 1;
-    d.blocks = &b;
-    const interfaces::op_sizing::GenericWorkspaceDims dims = models::common::target_workspace(d);
-
-    for (const int rows : {40, 195, 256, 372}) {
-      const uint64_t manifest = interfaces::op_sizing::generic_workspace_bytes(rows, dims, /*prefill=*/true);
-      const size_t carve = prefill_max_workspace_bytes(&m, rows, 0);
-      if (manifest < carve)
-        std::fprintf(stderr, "%s, %d rows: the manifest's %llu B, the carve's %zu B\n", s.name, rows,
-                     static_cast<unsigned long long>(manifest), carve);
-      require(manifest >= carve, (std::string(s.name) + "'s MoE layer, a pass of " + std::to_string(rows) +
-                                  " rows: the manifest's workspace bounds the carve")
-                                     .c_str());
-    }
-
-    // The pairs' buffer: the 8-bit pass kernel stages the activations, so a pass past a round's rows writes no raw up
-    // row; under options, formats and neighbours whose passes write them the carve holds them.  The manifest quotes
-    // them for the formats and the neighbours, and prefill_workspace_minimum names the carve for the options alone.
-    require(m.need.moe_pair.pass_up == 0 && !m.need.moe_raw_up && m.need.moe_pair.up == s.inter &&
+    require(m.need.moe_pair.pass_up == 0 && m.need.moe_pair.up == s.inter &&
                 m.need.moe_pair.out == s.latent,
             "gateless MXFP4 experts: staged passes, up alone, latent output rows");
-    const auto pair_floats = [&](const flyx_bmodel& bm, int rows) {
-      RowBufs b{};
-      carve_prefill_workspace(&bm, rows, 0, WorkspaceOpKind::generic, true, false, kExperts, nullptr, &b);
-      return b.moe_gu_floats;
-    };
-    const auto floor_of = [](flyx_bmodel& bm, int rows) {
-      uint64_t bytes = 12345;
-      require(prefill_workspace_minimum(&bm, rows, 0, FLYX_RES_STEP_LAYER, &bytes) == 0, "the floor is quoted");
-      return bytes;
-    };
-    require(floor_of(m, 372) == 0, "staged passes: the manifest stands");
     BackendOptions unfused, no_mmq, no_tables, decoded;
     unfused.fusion = false;
     no_mmq.kernels.moe_mmq = 0;
@@ -4585,48 +4516,24 @@ void latent_mxfp4_stage_bounded() {
     gated.act.kind = FLYX_MOE_SITU;
     gated.gate_up.N = 2 * s.inter;
     bf16_rows.gate_up.blk = bf16_rows.down.blk = {};
-    const auto raw_case = [&](const char* what, const BackendOptions& o, std::vector<Block> blocks, int cols,
-                              const flyx_model_desc* quoted) {
-      const interfaces::op_sizing::GenericWorkspaceDims raw_dims =
-          quoted ? models::common::target_workspace(*quoted) : dims;
+    const auto raw_case = [&](const char* what, const BackendOptions& o, std::vector<Block> blocks, int cols) {
       flyx_bmodel r(o);
       r.hidden = s.hidden;
       r.blocks = std::move(blocks);
       r.need = row_needs(&r);
       for (const int rows : {16, 40, 372}) {
-        const size_t carve = prefill_max_workspace_bytes(&r, rows, 0);
-        const uint64_t manifest = interfaces::op_sizing::generic_workspace_bytes(rows, raw_dims, /*prefill=*/true);
-        require(pair_floats(r, rows) >= size_t(rows) * kTopK * size_t(cols),
+        RowBufs b{};
+        carve_prefill_workspace(&r, rows, 0, WorkspaceOpKind::generic, true, false, kExperts, nullptr, &b);
+        require(b.moe_gu_floats >= size_t(rows) * kTopK * size_t(cols),
                 (std::string(s.name) + ", " + what + ": the carve holds the raw up rows").c_str());
-        const bool floored = !quoted && rows > FLYX_MAX_ROWS;
-        require(floor_of(r, rows) == (floored ? carve : 0),
-                (std::string(s.name) + ", " + what + ": a floor past a round's rows for an option alone").c_str());
-        require(floored || manifest >= carve,
-                (std::string(s.name) + ", " + what + ": the manifest holds the raw rows").c_str());
       }
     };
-    raw_case("fusion=0", unfused, {f}, s.inter, nullptr);
-    raw_case("moe_mmq=0", no_mmq, {f}, s.inter, nullptr);
-    raw_case("blocks=bf16", decoded, {bf16_rows}, s.inter, nullptr);
-    const flyx_block two[] = {b, [&] {
-                                flyx_block g = b;
-                                g.moe.act = FLYX_MOE_SITU;
-                                g.moe.gate_up =
-                                    weight(FLYX_DT_GGML_MXFP4, {kExperts, 2 * s.inter, s.latent}, 2 * bank);
-                                return g;
-                              }()};
-    d.n_weights = int(weights.size());
-    d.weights = weights.data();
-    d.n_blocks = 2;
-    d.blocks = two;
-    raw_case("beside gated MXFP4 experts", BackendOptions{}, {f, gated}, 2 * s.inter, &d);
-    d.n_blocks = 1;
-    weights[size_t(e.gate_up)].activations = weights[size_t(e.down)].activations = FLYX_ACT_BF16;
-    raw_case("bf16 inputs", BackendOptions{}, {bf16_in}, s.inter, &d);
-    weights[size_t(e.gate_up)].activations = FLYX_ACT_Q8;
-    weights[size_t(e.down)].activations = FLYX_ACT_FORMAT;
-    tensors[size_t(e.down)].dtype = FLYX_DT_GGML_Q8_0;
-    raw_case("a Q8_0 down", BackendOptions{}, {q8_down}, s.inter, &d);
+    raw_case("fusion=0", unfused, {f}, s.inter);
+    raw_case("moe_mmq=0", no_mmq, {f}, s.inter);
+    raw_case("blocks=bf16", decoded, {bf16_rows}, s.inter);
+    raw_case("beside gated MXFP4 experts", BackendOptions{}, {f, gated}, 2 * s.inter);
+    raw_case("bf16 inputs", BackendOptions{}, {bf16_in}, s.inter);
+    raw_case("a Q8_0 down", BackendOptions{}, {q8_down}, s.inter);
     flyx_bmodel banks(no_tables);
     banks.hidden = s.hidden;
     banks.blocks = {paged};
@@ -5033,7 +4940,7 @@ void layer_major_carried_enclosing_rows() {
     require(refused, "layer-major MoE cannot reuse a previous step's HC side rows");
   }
 
-  // GdnBufs::o_v() BF16 T/A sizing matches gdn_chunk.cu and op_sizing::gdn_prefill_floats.
+  // GdnBufs::o_v() is the BF16 T/A scratch gdn_chunk.cu writes.
   const GdnDims gd{16, 32, 128, 128, 4};
   for (const int rows : {1, 64, 8192, 16384}) {
     const int rg = std::max(rows, gdn_chunk_rows());
@@ -5043,9 +4950,8 @@ void layer_major_carried_enclosing_rows() {
                 (pre.o_v() & 3u) == 0 &&
                 pre.o_v() * sizeof(float) ==
                     max_chunks * size_t(gd.nv) *
-                        (2 * kGdnChunkSize * kGdnChunkSize * sizeof(bf16) + 2 * kGdnChunkSize * sizeof(float)) &&
-                pre.floats() == interfaces::op_sizing::gdn_prefill_floats(rows, gd.nk, gd.nv, gd.dk, gd.dv),
-            "GdnBufs::o_v() matches BF16 T/A chunk scratch and op_sizing::gdn_prefill_floats");
+                        (2 * kGdnChunkSize * kGdnChunkSize * sizeof(bf16) + 2 * kGdnChunkSize * sizeof(float)),
+            "GdnBufs::o_v() matches BF16 T/A chunk scratch");
   }
   // A gated delta product's prefill (3 updates per token) uses the pseudo set in slot a and gdn_o in slot b.
   GdnDims gd3{24, 24, 128, 64, 4};
@@ -5054,10 +4960,8 @@ void layer_major_carried_enclosing_rows() {
     const GdnBufs ps = GdnBufs::pseudo(std::max(rows, gdn_chunk_rows()), gd3);
     const int rg = std::max(rows, gdn_chunk_rows());
     const auto packed = interfaces::op_sizing::gdp_packed_layout(rg, gd3.nk, gd3.nv, gd3.dk, gd3.dv, gd3.updates);
-    require(ps.d.updates == 1 && ps.rows_cap == 3 * rg && ps.o_v() == packed.v && packed.floats < ps.floats() &&
-                packed.floats ==
-                    interfaces::op_sizing::gdn_prefill_floats(rows, gd3.nk, gd3.nv, gd3.dk, gd3.dv, 3),
-            "the quote matches the packed scan at three updates");
+    require(ps.d.updates == 1 && ps.rows_cap == 3 * rg && ps.o_v() == packed.v && packed.floats < ps.floats(),
+            "the packed scan at three updates takes less than its float32 pseudo-rows");
   }
 }
 
@@ -5254,180 +5158,153 @@ void pass_count_wait_rule() {
   m.paged_weights->expert_cache.live_layers = 0;
 }
 
-// prefill_workspace_minimum's floors for the staging the backend adds past what the file's activations declare, on
-// models described on the host (no device memory, no kernel): decode-once weight staging from the width the
-// tuning table first takes it, and 8-bit inputs a drafter's linears were given at load beside a target without any.
-// Each floor is the real carve at the step's rows (prefill_max_workspace_bytes, carve_prefill_workspace), and
-// every case the generic sizing already covers names 0: another GPU's table, tuning=defaults, a width below the
-// crossover, a target with 8-bit inputs of its own, a drafter kept in float.
-void prefill_floor_staging() {
+// The steps a prompt pass opens and the workspace each carves (prefill_step_workspaces), on models described on the
+// host (no device memory, no kernel): a step for the embedding, each layer, a drafter's context and the head, in the
+// program's order, each at the carve of its own blocks on its rows of its pass.  What the backend stages there by its
+// own choice is in it: weights decoded once from the width the tuning table first takes them, a drafter's 8-bit inputs
+// made at load, a delta product's token set outside the chunked scan, NVFP4 experts' inputs over the whole pass.
+void prefill_steps_state_their_carves() {
   const int target = gemm_tuning_named("rtx5070ti");
   require(target >= 0, "the tuning tables name the RTX 5070 Ti");
-  auto floor_of = [](flyx_bmodel& m, int rows, int kind, int enclosing = 0) {
-    uint64_t bytes = 12345;
-    require(prefill_workspace_minimum(&m, rows, enclosing, kind, &bytes) == 0, "the floor is quoted");
-    return bytes;
+  DSparkBlock ds;
+  ds.hidden = 1024;
+  ds.nh = 8;
+  ds.nkv = 2;
+  ds.hd = 128;
+  ds.inter = 3072;
+  ds.block = 8;
+  ds.n_taps = 3;
+  ds.first_layer = 3;
+  ds.n_layers = 1;
+  enum { kEmbed, kMlp, kDrafter, kDrafterLayer, kHead };
+  const flyx_node nodes[] = {{FLYX_NODE_RUN, kEmbed, 0, 0},
+                             {FLYX_NODE_RUN, kMlp, 0, 0},
+                             {FLYX_NODE_CONTEXT, kDrafter, 0, 0},
+                             {FLYX_NODE_RUN, kHead, 1, 0}};
+  const auto stated = [&](flyx_bmodel& m, int rows, int pass_rows) {
+    std::array<flyx_step_workspace, std::size(nodes)> steps{};
+    int32_t n = 0;
+    require(prefill_step_workspaces(&m, nodes, int32_t(std::size(nodes)), rows, pass_rows, steps.data(), &n) == 0 &&
+                n == int32_t(steps.size()),
+            "a step for the embedding, the layer, the drafter's context and the head");
+    return steps;
   };
-  const int non_layer[] = {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_HEAD, FLYX_RES_STEP_DRAFTER_CONTEXT};
-
-  // A multi-update layer outside the chunked scan takes float32 token rows even with fusion enabled.
-  // The smaller ordinary GDN layer uses the same slot independently.
+  const auto carve = [](const flyx_bmodel& m, WorkspaceOpKind kind, int rows, int pass_rows) {
+    return carve_prefill_workspace(&m, rows, pass_rows, kind, true, false, 0, nullptr, nullptr);
+  };
   {
-    BackendOptions opt;
-    opt.fusion = true;
-    flyx_bmodel m(opt);
+    BackendOptions tuned;
+    tuned.kernels.tuning = target;  // gate|up decoded once from 385 rows, down from 513
+    flyx_bmodel m(tuned);
+    describe_decode_once_mlp(m);
+    EmbedBlock embed;
+    embed.hidden = m.hidden;
+    HeadBlock head;
+    head.hidden = m.hidden;
+    m.blocks = {embed, m.blocks[0], ds, DSparkLayer{}, head};
+    m.drafter_blocks = {0, 0, 1, 1, 0};
+    m.need = row_needs(&m);
+    const int32_t kinds[] = {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_LAYER, FLYX_RES_STEP_DRAFTER_CONTEXT,
+                             FLYX_RES_STEP_HEAD};
+    for (const auto& [rows, pass_rows] : {std::pair(1, 1), std::pair(17, 17), std::pair(384, 384), std::pair(385, 385),
+                                          std::pair(1024, 1024), std::pair(1024, 4096)}) {
+      const auto steps = stated(m, rows, pass_rows);
+      for (size_t i = 0; i < steps.size(); ++i)
+        require(steps[i].kind == kinds[i] && steps[i].visit == (kinds[i] == FLYX_RES_STEP_LAYER ? 0 : -1),
+                "the steps in the program's order, a layer's with its visit");
+      require(steps[0].bytes == carve(m, WorkspaceOpKind::embed, rows, pass_rows) &&
+                  steps[1].bytes == carve(m, WorkspaceOpKind::generic, rows, pass_rows) &&
+                  steps[2].bytes == carve(m, WorkspaceOpKind::drafter_context, rows, pass_rows) &&
+                  steps[3].bytes == carve(m, WorkspaceOpKind::head, 1, pass_rows),
+              "each step at its own blocks' carve, the head's on the last row");
+    }
+    const size_t stage = gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120) +
+                         gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
+    const auto below = stated(m, 384, 384), from = stated(m, 385, 385);
+    require(below[1].bytes < stage && from[1].bytes >= stage && from[3].bytes == below[3].bytes,
+            "the staging of weights decoded once is the layer's from its crossover on, never the one-row head's");
+
+    std::array<flyx_step_workspace, std::size(nodes)> out{};
+    int32_t n = -1;
+    const int count = int(std::size(nodes));
+    const flyx_node unknown{FLYX_NODE_RUN, 99, 0, 0};
+    require(prefill_step_workspaces(nullptr, nodes, count, 1, 1, out.data(), &n) < 0 &&
+                prefill_step_workspaces(&m, nullptr, count, 1, 1, out.data(), &n) < 0 &&
+                prefill_step_workspaces(&m, nodes, 0, 1, 1, out.data(), &n) < 0 &&
+                prefill_step_workspaces(&m, nodes, count, 0, 1, out.data(), &n) < 0 &&
+                prefill_step_workspaces(&m, nodes, count, 2, 1, out.data(), &n) < 0 &&
+                prefill_step_workspaces(&m, nodes, count, 1, 1, nullptr, &n) < 0 &&
+                prefill_step_workspaces(&m, nodes, count, 1, 1, out.data(), nullptr) < 0 &&
+                prefill_step_workspaces(&m, &unknown, 1, 1, 1, out.data(), &n) < 0 && n == -1,
+            "missing arguments, no rows, a pass narrower than its step and an unknown block are refused");
+  }
+  {  // A float target MLP beside a drafter whose linears are Q8_0 blocks with 8-bit inputs.
+    const auto q8_lin = [](int rows) {
+      Lin l;
+      l.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_Q8_0, rows, true});
+      return l;
+    };
+    const auto describe = [&](flyx_bmodel& m, bool q8) {
+      m.hidden = 1024;
+      MlpBlock mlp;
+      mlp.hidden = 1024;
+      mlp.inter = 4096;
+      DSparkLayer layer;
+      if (q8) {
+        layer.w_qkv = q8_lin(1024 + 2 * 256);
+        layer.w_o = q8_lin(1024);
+        layer.w_gu = q8_lin(2 * 3072);
+        layer.w_down = q8_lin(1024);
+      }
+      m.blocks = {mlp, ds, layer};
+      m.drafter_blocks = {0, 1, 1};
+      m.need = row_needs(&m);
+    };
+    flyx_bmodel staged, kept;
+    describe(staged, true);
+    describe(kept, false);
+    require(staged.need.q8 && !kept.need.q8, "the 8-bit inputs are the drafter's");
+    for (const int rows : {17, 65, 512})
+      require(prefill_max_workspace_bytes(&staged, rows, 0) > prefill_max_workspace_bytes(&kept, rows, 0),
+              "the carve holds the 8-bit staging of a drafter beside a float target");
+  }
+  {  // A delta product of several updates outside the chunked scan takes float32 token rows.
+    flyx_bmodel m;
     m.hidden = 256;
     m.need.gdp = true;
     m.need.gdn_o = 256;
     GdnDims gd{4, 4, 64, 64, 4};
     gd.updates = 3;
     m.states.gdn = {GdnDims{1, 1, 128, 64, 4}, gd};
-    for (int rows : {17, 256, 1024}) {
-      const auto token = GdnBufs::prefill(std::max(rows, gdn_chunk_rows()), gd);
-      const uint64_t layer = floor_of(m, rows, FLYX_RES_STEP_LAYER);
-      require(layer >= token.floats() * sizeof(float) && layer == prefill_max_workspace_bytes(&m, rows, 0),
-              "a non-chunked delta product's layer floor includes its float32 token set");
-    }
+    for (const int rows : {17, 256, 1024})
+      require(prefill_max_workspace_bytes(&m, rows, 0) >=
+                  GdnBufs::prefill(std::max(rows, gdn_chunk_rows()), gd).floats() * sizeof(float),
+              "a non-chunked delta product's carve holds its float32 token set");
   }
-
-  // Decode-once: the IQ3_XXS MLP layer of decode_once_quote_dry_sizing (5070 Ti crossovers: gate|up 385, down 513).
-  // Its 8-bit inputs are the file's (FLYX_ACT_Q8), so the generic sizing has q8 and load_q8 stays off; the staging
-  // is the backend's alone.
-  {
-    BackendOptions tuned, untuned, other;
-    tuned.kernels.tuning = target;
-    untuned.kernels.tuning = -1;
-    other.kernels.tuning = gemm_tuning_named("rtx5090");
-    require(other.kernels.tuning >= 0, "the tuning tables name the RTX 5090");
-    flyx_bmodel m(tuned), defaults(untuned), no_rule(other);
-    describe_decode_once_mlp(m);
-    describe_decode_once_mlp(defaults);
-    describe_decode_once_mlp(no_rule);
-    require(m.need.decode_once_from == 385 && defaults.need.decode_once_from == INT_MAX &&
-                no_rule.need.decode_once_from == INT_MAX,
-            "decode_once_from: the least crossover of the model's matrices, none without a rule for them");
-    require(m.need.q8_target && !m.need.q8_drafter && !m.need.load_q8,
-            "a target's own 8-bit inputs: q8 the file declares, no load-made staging");
-    const size_t stage_gu = gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120) +
-                            gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
-    for (const int w : {1, 16, 17, 256, 384}) {
-      require(floor_of(m, w, FLYX_RES_STEP_LAYER) == 0 && floor_of(m, w, -1) == 0,
-              "below gate|up's crossover the generic sizing stands: no floor");
-    }
-    for (const int w : {385, 512, 513, 1024, 4096}) {
-      const uint64_t layer = floor_of(m, w, FLYX_RES_STEP_LAYER);
-      require(layer == prefill_max_workspace_bytes(&m, w, 0) &&
-                  layer >= prefill_max_workspace_bytes(&defaults, w, 0) + stage_gu,
-              "from the crossover a layer step's floor is the real carve, its decode-once staging in it");
-      require(floor_of(m, w, -1) == layer, "any-kind names the layer floor");
-      require(floor_of(m, w, FLYX_RES_STEP_LAYER, 2 * w) == prefill_max_workspace_bytes(&m, w, 2 * w),
-              "a layer-major slice's floor is carved at its own rows inside its pass");
-      for (const int kind : non_layer)
-        require(floor_of(m, w, kind) == 0,
-                "no hyper-connections, no drafter context: the other step kinds name no floor");
-      require(floor_of(defaults, w, FLYX_RES_STEP_LAYER) == 0 && floor_of(no_rule, w, FLYX_RES_STEP_LAYER) == 0,
-              "tuning=defaults and a GPU without the rule name no floor");
-    }
-    // A DSpark drafter's paged context carves the same scratch (carve_scratch_k): its step names its context carve
-    // from the crossover, nothing below it.
-    flyx_bmodel with_context(tuned);
-    describe_decode_once_mlp(with_context);
-    DSparkBlock ds;
-    ds.hidden = 1024;
-    ds.nh = 8;
-    ds.nkv = 2;
-    ds.hd = 128;
-    ds.inter = 3072;
-    ds.block = 8;
-    ds.n_taps = 3;
-    with_context.blocks.push_back(ds);
-    with_context.need = row_needs(&with_context);
-    require(with_context.need.q8 && with_context.need.decode_once_from == 385 && !with_context.need.load_q8,
-            "the drafter block adds no 8-bit inputs of its own");
-    require(floor_of(with_context, 384, FLYX_RES_STEP_DRAFTER_CONTEXT) == 0,
-            "a drafter context below the crossover names no floor");
-    require(floor_of(with_context, 385, FLYX_RES_STEP_DRAFTER_CONTEXT) ==
-                carve_prefill_workspace(&with_context, 385, 0, WorkspaceOpKind::drafter_context, false, false, 0,
-                                        nullptr, nullptr),
-            "a drafter context from the crossover names its own carve");
-    require(floor_of(with_context, 385, FLYX_RES_STEP_HEAD) == 0,
-            "the head's one-row GEMM never takes decode-once: no head floor");
-  }
-
-  // Load-made 8-bit inputs of a drafter: a float target MLP beside a DSpark drafter whose layer's linears are Q8_0
-  // blocks with 8-bit inputs (draft_weights=q8, auto beside GGML blocks, or packed blocks kept as stored).
-  auto q8_lin = [](int rows) {
-    Lin l;
-    l.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_Q8_0, rows, true});
-    return l;
-  };
-  auto describe = [&](flyx_bmodel& m, bool drafter_q8, bool target_q8, bool file_q8_only = false) {
-    m.hidden = 1024;
-    m.max_ctx = 4096;
-    MlpBlock mlp;
-    mlp.hidden = 1024;
-    mlp.inter = 4096;
-    if (target_q8) {
-      mlp.w_gu = q8_lin(2 * 4096);
-      mlp.w_down = q8_lin(1024);
-    }
-    DSparkBlock ds;
-    ds.hidden = 1024;
-    ds.nh = 8;
-    ds.nkv = 2;
-    ds.hd = 128;
-    ds.inter = 3072;
-    ds.block = 8;
-    ds.n_taps = 3;
-    ds.first_layer = 2;
-    ds.n_layers = 1;
-    DSparkLayer layer;
-    if (drafter_q8) {
-      layer.w_qkv = q8_lin(1024 + 2 * 256);
-      layer.w_o = q8_lin(1024);
-      layer.w_gu = q8_lin(2 * 3072);
-      layer.w_down = q8_lin(1024);
-    }
-    m.blocks = {mlp, ds, layer};
-    m.drafter_blocks = {0, 1, 1};
+  {  // NVFP4 experts under moe_nvfp4=1: a pass past a round's rows stages all its inputs as bf16 rows.
+    static const uint8_t planes[16] = {};
+    const auto experts = [](int N) {
+      ExpertMat w;
+      w.n_experts = 8;
+      w.N = N;
+      w.q = planes;
+      return w;
+    };
+    MoeBlock f;
+    f.hidden = 64;
+    f.inter = 256;
+    f.n_experts = f.top_k = 8;
+    f.gate_up = experts(2 * f.inter);
+    f.down = experts(f.hidden);
+    BackendOptions whole;
+    whole.kernels.moe_nvfp4 = 1;
+    flyx_bmodel m(whole);
+    m.hidden = 64;
+    m.blocks = {f};
     m.need = row_needs(&m);
-    if (file_q8_only) m.need.q8 = false;  // what the generic sizing of a float target sees
-  };
-  {
-    flyx_bmodel m, blind, kept, both;
-    describe(m, true, false);
-    describe(blind, true, false, true);
-    describe(kept, false, false);
-    describe(both, true, true);
-    require(m.need.q8 && m.need.q8_drafter && !m.need.q8_target && m.need.load_q8,
-            "a drafter's 8-bit inputs beside a float target: load-made staging");
-    require(!kept.need.q8 && !kept.need.load_q8 && both.need.q8_target && both.need.q8_drafter &&
-                !both.need.load_q8,
-            "a float drafter, or a target with 8-bit inputs of its own: none the generic sizing misses");
-    for (const int w : {1, 16, 17, 65, 512, 4096}) {
-      const uint64_t layer = floor_of(m, w, FLYX_RES_STEP_LAYER);
-      require(layer == prefill_max_workspace_bytes(&m, w, 0) && layer > 0,
-              "load-made 8-bit staging: a layer step's floor is the real carve");
-      // The scratch's 8-bit branch (q8 rows, 24 MiB of partial sums) against its bf16 one (rows x K twice beside a
-      // float target's GLU): past 16 rows and up to some hundreds of rows the 8-bit one is the wider; at 4,096 rows
-      // the bf16 branch covers it (launch.cu lay_out), so the floor is then the carve the generic sizing gives.
-      if (w > 16 && w <= 512)
-        require(layer > prefill_max_workspace_bytes(&blind, w, 0),
-                "past 16 rows the 8-bit parts outgrow what a float target's sizing carves");
-      require(floor_of(m, w, FLYX_RES_STEP_HEAD) ==
-                  carve_prefill_workspace(&m, 1, 0, WorkspaceOpKind::head, true, false, 0, nullptr, nullptr),
-              "the head step names its one-row GEMM's carve with the 8-bit staging");
-      require(floor_of(m, w, FLYX_RES_STEP_DRAFTER_CONTEXT) ==
-                  carve_prefill_workspace(&m, w, 0, WorkspaceOpKind::drafter_context, false, false, 0, nullptr,
-                                          nullptr),
-              "the drafter's paged context names its context carve");
-      require(floor_of(m, w, FLYX_RES_STEP_EMBED) == 0, "no hyper-connections: the embedding step names none");
-      for (flyx_bmodel* none : {&kept, &both})
-        for (const int kind : {-1, int(FLYX_RES_STEP_LAYER), int(FLYX_RES_STEP_EMBED), int(FLYX_RES_STEP_HEAD),
-                               int(FLYX_RES_STEP_DRAFTER_CONTEXT)})
-          require(floor_of(*none, w, kind) == 0,
-                  "a float drafter or a target's own 8-bit inputs name no floor");
-    }
+    for (const int rows : {17, 256, 1024, 4096})
+      require(prefill_max_workspace_bytes(&m, rows, 0) >= size_t(rows) * f.top_k * f.inter * sizeof(bf16),
+              "the carve holds the pass's top-k inputs in bf16");
   }
 }
 
@@ -5484,66 +5361,6 @@ void bound_pass_workspace() {
   require(bound_pass_rows(&sized, 1024, 4096) == 1024 && bound_pass_rows(&sized, 1024, 300) == 300 &&
               bound_pass_rows(&sized, 0, 4096) == 0,
           "the layout's rows, no wider than a pass of the sequence, none where it asks none");
-}
-
-// prefill_workspace_minimum's floor for NVFP4 experts whose inputs a prompt pass stages as bf16 rows of the whole pass
-// (moe_nvfp4=1, or the default 2 where moe_w4a4 does not run: every GPU but sm_120a), which the models' sizing does
-// not see: it quotes sm_120a's FP4 planes beside 256-row chunks (op_sizing::moe_stage_bytes).  Without it Inkling-2-Mini
-// prompts of 6K tokens and more were refused at the pass on an RTX 3090, 4090 and 4070 Ti ("carves ... of workspace,
-// past the ... its plan packed in the arena"), 5,760 bytes a row short.  A host-described layer of NVFP4 experts (no
-// device memory, no kernel) names its real carve past 16 rows under mode 1, none under mode 0, and under mode 2 none
-// exactly where moe_w4a4 runs.
-void prefill_floor_nvfp4_pass_stage() {
-  static const uint8_t planes[16] = {};
-  auto describe = [](flyx_bmodel& m) {
-    auto experts = [](int N) {
-      ExpertMat w;
-      w.n_experts = 8;
-      w.N = N;
-      w.q = planes;  // NVFP4 planes (row_needs: moe_nvfp4)
-      return w;
-    };
-    MoeBlock f;
-    f.hidden = 64;
-    f.inter = 256;
-    f.n_experts = 8;
-    f.top_k = 8;
-    f.gate_up = experts(2 * f.inter);
-    f.down = experts(f.hidden);
-    m.hidden = 64;
-    m.blocks = {f};
-    m.need = row_needs(&m);
-  };
-  auto floor_of = [](flyx_bmodel& m, int rows, int kind) {
-    uint64_t bytes = 12345;
-    require(prefill_workspace_minimum(&m, rows, 0, kind, &bytes) == 0, "the floor is quoted");
-    return bytes;
-  };
-  BackendOptions o0, o1, o2;
-  o0.kernels.moe_nvfp4 = 0;
-  o1.kernels.moe_nvfp4 = 1;
-  o2.kernels.moe_nvfp4 = 2;
-  flyx_bmodel chunks(o0), whole(o1), fp4(o2);
-  describe(chunks);
-  describe(whole);
-  describe(fp4);
-  require(whole.need.moe_nvfp4 && !whole.need.load_q8, "NVFP4 experts, no load-made staging");
-  for (const int w : {1, 16}) {
-    for (flyx_bmodel* m : {&chunks, &whole, &fp4})
-      require(floor_of(*m, w, FLYX_RES_STEP_LAYER) == 0, "16 rows or fewer are a round's: no floor");
-  }
-  for (const int w : {17, 256, 1024, 4096}) {
-    const uint64_t layer = floor_of(whole, w, FLYX_RES_STEP_LAYER);
-    require(layer == prefill_max_workspace_bytes(&whole, w, 0) && floor_of(whole, w, -1) == layer,
-            "moe_nvfp4=1: a layer step's floor is the real carve, any-kind the same");
-    require(layer >= uint64_t(w) * 8 * 256 * sizeof(bf16), "the carve holds the pass's top-k inputs in bf16");
-    for (const int kind : {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_HEAD, FLYX_RES_STEP_DRAFTER_CONTEXT})
-      require(floor_of(whole, w, kind) == 0, "no hyper-connections, no drafter: the other step kinds name none");
-    require(floor_of(chunks, w, FLYX_RES_STEP_LAYER) == 0, "moe_nvfp4=0 keeps 256-row chunks: no floor");
-    require(floor_of(fp4, w, FLYX_RES_STEP_LAYER) ==
-                (moe_w4a4_supported() ? 0 : prefill_max_workspace_bytes(&fp4, w, 0)),
-            "moe_nvfp4=2: FP4 planes where moe_w4a4 runs (no floor), else mode 1's whole-pass bf16 (its carve)");
-  }
 }
 
 // stack_run_end: the matrices lin_stack packs from a stack's members.
@@ -6840,6 +6657,10 @@ void host_arena_hosted(const char* path) {
       const auto gm = model->generate_tree_manifest(mreq);
       auto man = gm.manifest;
       require(!man.objects.empty(), (label + ": non-empty manifest").c_str());
+      flyx::exec::StepWorkspaces workspaces;
+      workspaces.open(flyx::exec::StepWorkspaces::of_backend(api, m, model->prefill_program()));
+      std::string why;
+      require(workspaces.state(&man, &why), (label + ": " + why).c_str());
       auto wp = flyx::plan::floor_plan(man);
       wp.keep.assign(man.objects.size(), flyx::plan::Keep::resident);
       const auto wr = flyx::plan::walk(man, wp);
@@ -8624,9 +8445,8 @@ int main(int argc, char** argv) {
       decode_once_quote_dry_sizing();
       pass_gather_layer_rule();
       pass_count_wait_rule();
-      prefill_floor_staging();
+      prefill_steps_state_their_carves();
       bound_pass_workspace();
-      prefill_floor_nvfp4_pass_stage();
       stack_runs();
       generic_prefill_moe_overlay();
       generic_prefill_hc_ple_slots();
@@ -8666,7 +8486,7 @@ int main(int argc, char** argv) {
     mxfp4_pass_needs();
     expert_format_without_address();
     moe_stage_views();
-    latent_mxfp4_stage_bounded();
+    latent_mxfp4_pairs();
     generic_prefill_moe_overlay();
     generic_prefill_hc_ple_slots();
     layer_major_carried_enclosing_rows();
@@ -8710,9 +8530,8 @@ int main(int argc, char** argv) {
     decode_once_quote_dry_sizing();
     pass_gather_layer_rule();
     pass_count_wait_rule();
-    prefill_floor_staging();
+    prefill_steps_state_their_carves();
     bound_pass_workspace();
-    prefill_floor_nvfp4_pass_stage();
     stack_runs();
     memory_granularity();
     strata_scratch_rows();
