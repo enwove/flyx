@@ -64,6 +64,7 @@
 #include "models/model.h"
 #include "models/qwen4exp/qwen4exp.h"
 #include "tests/backends/cuda/expert_destinations.h"
+#include "tests/backends/cuda/moe_calls.h"
 #include "tests/common/latent_experts.h"
 #include "tests/common/one_block.h"
 
@@ -488,7 +489,7 @@ void arena_packing() {
   require(!counted || held_now() <= before + int64_t(2 * kMiB), "arena: the memory back when the model closes");
 }
 
-// Single-row banked moe_bank_gate_up and moe_bank_down across packed GGML Q8_0, BF16, and NVFP4 (both fused stacked
+// Single-row banks of moe_gate_up and moe_down across packed GGML Q8_0, BF16, and NVFP4 (both fused stacked
 // gate|up and unfused separate projections): splitting routed experts across two banks reproduces the unbanked R==1
 // output bit-for-bit (Gate 4).
 void single_row_bank_and_gather() {
@@ -543,18 +544,20 @@ void single_row_bank_and_gather() {
     CK(cudaMemset(ref_gu, 0xcd, size_t(top_k) * ld * sizeof(float)));
     CK(cudaMemset(bank_gu, 0xcd, size_t(top_k) * ld * sizeof(float)));
     moe_gate_up(x_d, K, full, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, ref_gu, ld, &sc, L);
-    moe_bank_gate_up(x_d, K, lo_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L, false, nullptr, lo);
-    moe_bank_gate_up(x_d, K, hi_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L, false, nullptr, hi);
+    moe_gate_up(x_d, K, lo_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L,
+                [&](MoeGateUp& p) { p.bank = lo; });
+    moe_gate_up(x_d, K, hi_m, ids_d, 1, top_k, I, K, MoeAct{}, fuse_act, bank_gu, ld, &sc, L,
+                [&](MoeGateUp& p) { p.bank = hi; });
     check_equal(ref_gu, bank_gu, size_t(top_k) * ld, label);
 
     CK(cudaMemset(ref_down, 0, K * sizeof(float)));
     CK(cudaMemset(bank_down, 0, K * sizeof(float)));
     moe_down(act_in_d, I, down_full, ids_d, w_d, 1, top_k, K, I, ref_down, K, false, &sc, L);
     CK(cudaMemset(sc.down_buf, 0xcd, size_t(top_k) * K * sizeof(float)));
-    moe_bank_down(act_in_d, I, down_lo, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L, nullptr, 0,
-                  {lo, true});
-    moe_bank_down(act_in_d, I, down_hi, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L, nullptr, 0,
-                  {hi, true});
+    moe_down(act_in_d, I, down_lo, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L,
+             [&](MoeDown& p) { p.bank = lo; p.defer_reduce = true; });
+    moe_down(act_in_d, I, down_hi, ids_d, w_d, 1, top_k, K, I, bank_down, K, false, &sc, L,
+             [&](MoeDown& p) { p.bank = hi; p.defer_reduce = true; });
     moe_sum_slots(sc.down_buf, w_d, 1, top_k, K, bank_down, false, L.st);
     check_equal(ref_down, bank_down, K, label);
   };

@@ -23,6 +23,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "tests/backends/cuda/op_test.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 #include "flyx/gemm_tables.inc"
 
@@ -3302,8 +3303,7 @@ void test_moe_dp4a_variants() {
     check("BF16 SiTU", true, false, I, [&](int r, int rows, const Launch& L, float* out) {
       moe_stage_q8(x + r * ldx, ldx, K, rows, sc, moe_q8_mins(gu), L.st);
       moe_gate_up(x + r * ldx, ldx, gu, eidx + r * top_k, rows, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true,
-                  nullptr, I, &sc, L,
-                  true, reinterpret_cast<bf16*>(out));
+                  nullptr, I, &sc, L, [&](MoeGateUp& p) { p.out16 = reinterpret_cast<bf16*>(out); p.q8_ready = true; });
     });
     // Inspect individual projections as well: rounding in the weighted sum can hide a difference in a single expert.
     for (bool per_expert : {true, false}) {
@@ -3476,11 +3476,11 @@ void test_moe_down_half_warp() {
           const size_t p0 = size_t(r0) * top_k;
           if (grouped) {
             if (!moe_grouped_dp4a_takes(dn, rows, top_k, K, &s, l)) return Vec{};
-            moe_bank_down_grouped(act + p0 * ld_act, ld_act, dn, gt, eidx + p0, ew + p0, rows, top_k, H, K, sum_out, H,
-                                  false, &s, l, nullptr, grouped_in);
+            moe_down(act + p0 * ld_act, ld_act, with_table(dn, gt), eidx + p0, ew + p0, rows, top_k, H, K, sum_out, H,
+                     false, &s, l, [&](MoeDown& p) { p.grouped = grouped_in; });
           } else {
             moe_down(act + p0 * ld_act, ld_act, dn, eidx + p0, ew + p0, rows, top_k, H, K, sum_out, H, false, &s, l,
-                     nullptr, grouped_in);
+                     [&](MoeDown& p) { p.grouped = grouped_in; });
           }
           return down(pairs_out, n + kPad);
         };
@@ -3769,20 +3769,20 @@ void test_nvfp4_moe_q8_mma_and_gather() {
 
     // Row-by-row R=1 references (pure dp4a, 0-ULP Gate 4 ground truth).
     for (int r = 0; r < Rmax; ++r) {
-      moe_bank_gate_up(x + size_t(r) * H, H, w_g, eidx + r * top_k, 1, top_k, I, H, mact, true,
-                       ref_act_sep + size_t(r) * top_k * I, I, &sc, Lq, false, nullptr, BankRange{}, nullptr, &w_u);
+      moe_gate_up(x + size_t(r) * H, H, w_g, eidx + r * top_k, 1, top_k, I, H, mact, true,
+                  ref_act_sep + size_t(r) * top_k * I, I, &sc, Lq, [&](MoeGateUp& p) { p.W_up = w_u; });
       moe_down(ref_act_sep + size_t(r) * top_k * I, I, w_dn, eidx + r * top_k, ew + r * top_k, 1, top_k, H, I,
                ref_out_sep + size_t(r) * H, H, false, &sc, Lq);
       moe_gate_up(x + size_t(r) * H, H, w_gu, eidx + r * top_k, 1, top_k, I, H, mact, true,
                   ref_act_stk + size_t(r) * top_k * I, I, &sc, Lq);
       moe_down(ref_act_stk + size_t(r) * top_k * I, I, w_dn, eidx + r * top_k, ew + r * top_k, 1, top_k, H, I,
                ref_out_stk + size_t(r) * H, H, false, &sc, Lq);
-      moe_gate_up(x + size_t(r) * H, H, w_gu, eidx + r * top_k, 1, top_k, I, H, mact, true, nullptr, I, &sc, Lq, false,
-                  ref_bf16 + size_t(r) * top_k * I);
+      moe_gate_up(x + size_t(r) * H, H, w_gu, eidx + r * top_k, 1, top_k, I, H, mact, true, nullptr, I, &sc, Lq,
+                  [&](MoeGateUp& p) { p.out16 = ref_bf16 + size_t(r) * top_k * I; });
       // R=1 q8out reference packed into contiguous per-pair layout of ref_q8_buf (and mins layout when checked).
       const MoeQ8Out one_q = moe_q8_out_in(got_q8_buf, top_k, I, sh.check_mins);
-      moe_bank_gate_up_q8out(x + size_t(r) * H, H, w_g, eidx + r * top_k, 1, top_k, I, H, mact, one_q, &sc, Lq, false,
-                             BankRange{}, &w_u);
+      moe_gate_up(x + size_t(r) * H, H, w_g, eidx + r * top_k, 1, top_k, I, H, mact, true, nullptr, I, &sc, Lq,
+                  [&](MoeGateUp& p) { p.out_q8 = one_q; p.W_up = w_u; });
       const MoeQ8Out full_q = moe_q8_out_in(ref_q8_buf, Mmax, I, sh.check_mins);
       CK(cuda_copy(full_q.q8_a + size_t(r) * top_k * I, one_q.q8_a, size_t(top_k) * I, cudaMemcpyDeviceToDevice));
       CK(cuda_copy(full_q.q8_d + size_t(r) * top_k * (I / 32), one_q.q8_d, size_t(top_k) * (I / 32) * sizeof(float),
@@ -3800,15 +3800,15 @@ void test_nvfp4_moe_q8_mma_and_gather() {
       CK(cudaMemset(got_q8_buf, 0xee, size_t(Mmax) * I * sizeof(float)));
       CK(cudaMemset(got_out, 0x7f, size_t(Rmax) * H * sizeof(float)));
       const MoeQ8Out q8_out = moe_q8_out_in(got_q8_buf, M, I, sh.check_mins);
-      const int grp_sep = moe_bank_gate_up_q8out(x, H, w_g, eidx, rows, top_k, I, H, mact, q8_out, &sc, Lq, false,
-                                                 BankRange{}, &w_u, &gt_g, &gt_u);
+      const int grp_sep = moe_gate_up(x, H, with_table(w_g, gt_g), eidx, rows, top_k, I, H, mact, true, nullptr, I, &sc,
+                                      Lq, [&](MoeGateUp& p) { p.out_q8 = q8_out; p.W_up = with_table(w_u, gt_u); });
       MoeScratch dn_sc = sc;
       dn_sc.q8_a = q8_out.q8_a;
       dn_sc.q8_d = q8_out.q8_d;
       dn_sc.q8_s = q8_out.q8_s;
       dn_sc.stage_elems = size_t(M) * I;
-      moe_bank_down_grouped(got_act, I, w_dn, gt_dn, eidx, ew, rows, top_k, H, I, got_out, H, false, &dn_sc, Lq,
-                            nullptr, grp_sep, {BankRange{}, false}, /*q8_ready=*/true);
+      moe_down(got_act, I, with_table(w_dn, gt_dn), eidx, ew, rows, top_k, H, I, got_out, H, false, &dn_sc, Lq,
+               [&](MoeDown& p) { p.q8_ready = true; p.grouped = grp_sep; });
       const MoeQ8Out ref_q = moe_q8_out_in(ref_q8_buf, Mmax, I, sh.check_mins);
       expect_dev_bytes(rtag + " sep q8out q8_a == R=1", q8_out.q8_a, ref_q.q8_a, size_t(M) * I);
       expect_dev_bytes(rtag + " sep q8out q8_d == R=1", q8_out.q8_d, ref_q.q8_d, size_t(M) * (I / 32) * sizeof(float));
@@ -3821,39 +3821,38 @@ void test_nvfp4_moe_q8_mma_and_gather() {
       CK(cudaMemset(got_q8_sbuf, 0xee, size_t(Mmax) * I * sizeof(float)));
       CK(cudaMemset(got_out, 0x7f, size_t(Rmax) * H * sizeof(float)));
       const MoeQ8Out q8_stk = moe_q8_out_in(got_q8_sbuf, M, I, false);
-      const int grp_stk = moe_bank_gate_up_q8out(x, H, w_gu, eidx, rows, top_k, I, H, mact, q8_stk, &sc, Lq, false,
-                                                 BankRange{}, nullptr, &gt_gu);
+      const int grp_stk = moe_gate_up(x, H, with_table(w_gu, gt_gu), eidx, rows, top_k, I, H, mact, true, nullptr, I,
+                                      &sc, Lq, [&](MoeGateUp& p) { p.out_q8 = q8_stk; });
       dn_sc = sc;
       dn_sc.q8_a = q8_stk.q8_a;
       dn_sc.q8_d = q8_stk.q8_d;
       dn_sc.q8_s = nullptr;
       dn_sc.stage_elems = size_t(M) * I;
-      moe_bank_down_grouped(got_act, I, w_dn, gt_dn, eidx, ew, rows, top_k, H, I, got_out, H, false, &dn_sc, Lq,
-                            nullptr, grp_stk, {BankRange{}, false}, /*q8_ready=*/true);
+      moe_down(got_act, I, with_table(w_dn, gt_dn), eidx, ew, rows, top_k, H, I, got_out, H, false, &dn_sc, Lq,
+               [&](MoeDown& p) { p.q8_ready = true; p.grouped = grp_stk; });
       expect_device_bits(rtag + " stk q8out+down == R=1", got_out, ref_out_stk, size_t(rows) * H);
 
       // 3. Separate gate/up fused float32 + down, and stacked act_bf16.
       CK(cudaMemset(got_act, 0x7f, size_t(Mmax) * I * sizeof(float)));
       CK(cudaMemset(got_out, 0x7f, size_t(Rmax) * H * sizeof(float)));
-      const int grp_f = moe_bank_gate_up(x, H, w_g, eidx, rows, top_k, I, H, mact, true, got_act, I, &sc, Lq, false,
-                                         nullptr, BankRange{}, nullptr, &w_u, &gt_g, &gt_u);
-      moe_bank_down_grouped(got_act, I, w_dn, gt_dn, eidx, ew, rows, top_k, H, I, got_out, H, false, &sc, Lq, nullptr,
-                            grp_f, {BankRange{}, false}, false);
+      const int grp_f = moe_gate_up(x, H, with_table(w_g, gt_g), eidx, rows, top_k, I, H, mact, true, got_act, I, &sc,
+                                    Lq, [&](MoeGateUp& p) { p.W_up = with_table(w_u, gt_u); });
+      moe_down(got_act, I, with_table(w_dn, gt_dn), eidx, ew, rows, top_k, H, I, got_out, H, false, &sc, Lq,
+               [&](MoeDown& p) { p.grouped = grp_f; });
       expect_device_bits(rtag + " sep f32 act == R=1", got_act, ref_act_sep, size_t(M) * I);
       expect_device_bits(rtag + " sep f32 down == R=1", got_out, ref_out_sep, size_t(rows) * H);
 
       CK(cudaMemset(got_bf16, 0x7f, size_t(Mmax) * I * sizeof(bf16)));
-      moe_bank_gate_up_grouped(x, H, w_gu, gt_gu, eidx, rows, top_k, I, H, mact, true, nullptr, I, &sc, Lq, false,
-                               got_bf16);
+      moe_gate_up(x, H, with_table(w_gu, gt_gu), eidx, rows, top_k, I, H, mact, true, nullptr, I, &sc, Lq,
+                  [&](MoeGateUp& p) { p.out16 = got_bf16; });
       expect_dev_bytes(rtag + " stk act_bf16 == R=1", got_bf16, ref_bf16, size_t(M) * I * sizeof(bf16));
 
       // 4. Forced dp4a-only (moe_dp4a=0) at R=16 must match default q8out+down bit-for-bit.
       if (rows == Rmax) {
         CK(cudaMemset(got_out, 0x7f, size_t(Rmax) * H * sizeof(float)));
-        moe_bank_gate_up(x, H, w_g, eidx, rows, top_k, I, H, mact, true, got_act, I, &sc, Ldp, false, nullptr,
-                         BankRange{}, nullptr, &w_u, &gt_g, &gt_u);
-        moe_bank_down_grouped(got_act, I, w_dn, gt_dn, eidx, ew, rows, top_k, H, I, got_out, H, false, &sc, Ldp,
-                              nullptr, 0, {BankRange{}, false}, false);
+        moe_gate_up(x, H, with_table(w_g, gt_g), eidx, rows, top_k, I, H, mact, true, got_act, I, &sc, Ldp,
+                    [&](MoeGateUp& p) { p.W_up = with_table(w_u, gt_u); });
+        moe_down(got_act, I, with_table(w_dn, gt_dn), eidx, ew, rows, top_k, H, I, got_out, H, false, &sc, Ldp);
         expect_device_bits(rtag + " default q8out == forced dp4a (bm=4)", ref_out_sep, got_out, size_t(rows) * H);
       }
     }
@@ -3868,20 +3867,23 @@ void test_nvfp4_moe_q8_mma_and_gather() {
       const bool pre = moe_route_counted(d_logits, nullptr, Rmax, E, top_k, false, true, 1e-20f, 1.f, r_ids, r_w,
                                          r_hist, Lq, &sc, 4);
       const MoeQ8Out q8_r = moe_q8_out_in(got_q8_buf, Mmax, I, false);
-      const int g_r = moe_bank_gate_up_q8out(x, H, w_g, r_ids, Rmax, top_k, I, H, mact, q8_r, &sc, Lq, false,
-                                             BankRange{}, &w_u, &gt_g, &gt_u, pre ? 4 : 0);
+      const int g_r = moe_gate_up(x, H, with_table(w_g, gt_g), r_ids, Rmax, top_k, I, H, mact, true, nullptr, I, &sc,
+                                  Lq,
+                                  [&](MoeGateUp& p) {
+                                    p.out_q8 = q8_r; p.W_up = with_table(w_u, gt_u); p.grouped = pre ? 4 : 0;
+                                  });
       MoeScratch dn_sc = sc;
       dn_sc.q8_a = q8_r.q8_a;
       dn_sc.q8_d = q8_r.q8_d;
       dn_sc.q8_s = nullptr;
       dn_sc.stage_elems = size_t(Mmax) * I;
-      moe_bank_down_grouped(got_act, I, w_dn, gt_dn, r_ids, r_w, Rmax, top_k, H, I, got_out, H, false, &dn_sc, Lq,
-                            nullptr, g_r, {BankRange{}, false}, true);
+      moe_down(got_act, I, with_table(w_dn, gt_dn), r_ids, r_w, Rmax, top_k, H, I, got_out, H, false, &dn_sc, Lq,
+               [&](MoeDown& p) { p.q8_ready = true; p.grouped = g_r; });
       // Compare against R=1 row-by-row on the same routed ids/weights (using got_act so ref_act_sep stays intact).
       float* r1_out = dev<float>(size_t(Rmax) * H);
       for (int r = 0; r < Rmax; ++r) {
-        moe_bank_gate_up(x + size_t(r) * H, H, w_g, r_ids + r * top_k, 1, top_k, I, H, mact, true,
-                         got_act + size_t(r) * top_k * I, I, &sc, Lq, false, nullptr, BankRange{}, nullptr, &w_u);
+        moe_gate_up(x + size_t(r) * H, H, w_g, r_ids + r * top_k, 1, top_k, I, H, mact, true,
+                    got_act + size_t(r) * top_k * I, I, &sc, Lq, [&](MoeGateUp& p) { p.W_up = w_u; });
         moe_down(got_act + size_t(r) * top_k * I, I, w_dn, r_ids + r * top_k, r_w + r * top_k, 1, top_k, H, I,
                  r1_out + size_t(r) * H, H, false, &sc, Lq);
       }
@@ -4158,13 +4160,12 @@ void test_nvfp4_moe_q8_mma_and_gather() {
       // R=1 row-by-row unified reference.
       std::vector<float> r1_ref(size_t(R) * H);
       for (int row = 0; row < R; ++row) {
-        moe_bank_gate_up(x + size_t(row) * H, H, gate, ids + row * top_k, 1, top_k, I, H, l.act, false, gu, 2 * I, &sc,
-                         RL, false, nullptr, BankRange{});
-        moe_bank_gate_up(x + size_t(row) * H, H, upm, ids + row * top_k, 1, top_k, I, H, l.act, false, gu + I, 2 * I,
-                         &sc, RL, false, nullptr, BankRange{});
+        moe_gate_up(x + size_t(row) * H, H, gate, ids + row * top_k, 1, top_k, I, H, l.act, false, gu, 2 * I, &sc, RL);
+        moe_gate_up(x + size_t(row) * H, H, upm, ids + row * top_k, 1, top_k, I, H, l.act, false, gu + I, 2 * I, &sc,
+                    RL);
         moe_act_rows(gu, 2 * I, I, l.act, ids + row * top_k, act, I, top_k, RL.st, false);
-        moe_bank_down(act, I, downm, ids + row * top_k, w + row * top_k, 1, top_k, H, I, out + size_t(row) * H, H,
-                      false, &sc, RL, nullptr, 0, {BankRange{}, false});
+        moe_down(act, I, downm, ids + row * top_k, w + row * top_k, 1, top_k, H, I, out + size_t(row) * H, H, false,
+                 &sc, RL);
       }
       r1_ref = snap_out(R);
       poison();
@@ -4328,7 +4329,8 @@ void test_moe_bf16_unaligned() {
     const ptrdiff_t na = ptrdiff_t(R) * top_k * I, ny = ptrdiff_t(R) * H;
     const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_act, I, &msc, TL);
     const Vec act_r = down(d_act, size_t(na));
-    moe_down(d_act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL, nullptr, grouped);
+    moe_down(d_act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL,
+             [&](MoeDown& p) { p.grouped = grouped; });
     const Vec y_r = down(d_y, size_t(ny));
     expect("moe_gate_up bf16 unaligned" + tag, act_r, Vec(want_act.begin(), want_act.begin() + na), 3e-5);
     expect("moe_down bf16 unaligned" + tag, y_r, Vec(want_y.begin(), want_y.begin() + ny), 3e-5);
@@ -4364,7 +4366,8 @@ static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool n
   auto clamp_f16 = [](float x) { return std::isfinite(x) ? std::fmin(std::fmax(x, -65504.f), 65504.f) : x; };
   const size_t n_pairs = size_t(R) * top_k;
   CK(cudaMemset(sc.down_buf, 0, n_pairs * H * sizeof(float)));
-  moe_bank_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &sc, L, nullptr, 0, {{0, E}, true});
+  moe_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &sc, L,
+           [&](MoeDown& p) { p.bank = {0, E}; p.defer_reduce = true; });
   const Vec pairs = down(sc.down_buf, n_pairs * H), ew = down(d_ew, n_pairs);
   Vec want(size_t(R) * H);
   for (int r = 0; r < R; ++r)
@@ -4385,7 +4388,8 @@ static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool n
   bool slots = true;
   for (bool fast : {false, true}) {
     CK(cudaMemset(sc.down_buf, 0, n_pairs * H * sizeof(float)));
-    moe_bank_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &s16, L, nullptr, 0, {{0, E}, true});
+    moe_down(act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, y, H, false, &s16, L,
+             [&](MoeDown& p) { p.bank = {0, E}; p.defer_reduce = true; });
     CK(cudaMemset(y, 0xFF, size_t(R) * H * sizeof(float)));
     moe_sum_slots(sc.down_buf, d_ew, R, top_k, H, y, false, L.st, fast, s16.down16);
     CK(cudaGetLastError());
@@ -4406,7 +4410,8 @@ static void check_pairs16(const std::string& what, const ExpertMat& w_dn, bool n
   for (int r = 0; r < R; ++r) zero_ew[size_t(r) * top_k] = 0.0;
   float* d_zero_ew = up(zero_ew);
   CK(cudaMemset(sc.down_buf, 0, n_pairs * H * sizeof(float)));
-  moe_bank_down(d_big_act, I, w_dn, d_eidx, d_zero_ew, R, top_k, H, I, y, H, false, &sc, L, nullptr, 0, {{0, E}, true});
+  moe_down(d_big_act, I, w_dn, d_eidx, d_zero_ew, R, top_k, H, I, y, H, false, &sc, L,
+           [&](MoeDown& p) { p.bank = {0, E}; p.defer_reduce = true; });
   const Vec big_pairs = down(sc.down_buf, n_pairs * H);
   bool saw_overflow = false;
   Vec big_want(size_t(R) * H);
@@ -4564,17 +4569,13 @@ void test_moe_gu_units2() {
 
     struct Weights {
       const char* name;
-      const ExpertMat* w;
-      const ExpertMat* w_up;
-      const ExpertGroupTable* gt;
-      const ExpertGroupTable* gt_up;
+      ExpertMat w, w_up;  // w_up: of a gate and an up apart (none: w is both, or a gateless expert's up)
     };
-    const Weights gated[] = {{"stacked", &w_gu, nullptr, nullptr, nullptr},
-                             {"stacked paged", &w_gu, nullptr, &gt_gu, nullptr},
-                             {"separate", &w_g, &w_u, nullptr, nullptr},
-                             {"separate paged", &w_g, &w_u, &gt_g, &gt_u}};
-    const Weights gateless[] = {{"gateless", &w_g, nullptr, nullptr, nullptr},
-                                {"gateless paged", &w_g, nullptr, &gt_g, nullptr}};
+    const Weights gated[] = {{"stacked", w_gu, {}},
+                             {"stacked paged", with_table(w_gu, gt_gu), {}},
+                             {"separate", w_g, w_u},
+                             {"separate paged", with_table(w_g, gt_g), with_table(w_u, gt_u)}};
+    const Weights gateless[] = {{"gateless", w_g, {}}, {"gateless paged", with_table(w_g, gt_g), {}}};
     const MoeAct swiglu{FLYX_MOE_SWIGLU}, situ{FLYX_MOE_SITU, 6.f, 8.f}, relu2{FLYX_MOE_RELU2};
     struct Case {
       const Weights* wt;
@@ -4595,13 +4596,13 @@ void test_moe_gu_units2() {
       ko.moe_gu_units2 = false;
       CK(cudaMemset(q8_one, 0xee, size_t(Mmax) * I * sizeof(float)));
       const MoeQ8Out a = moe_q8_out_in(q8_one, M, I, sums);
-      moe_bank_gate_up_q8out(x, H, *wt.w, d_ids, rows, top_k, I, H, mact, a, &sc, L, false, BankRange{}, wt.w_up, wt.gt,
-                             wt.gt_up, grouped_in);
+      moe_gate_up(x, H, wt.w, d_ids, rows, top_k, I, H, mact, true, nullptr, I, &sc, L,
+                  [&](MoeGateUp& p) { p.out_q8 = a; p.W_up = wt.w_up; p.grouped = grouped_in; });
       ko.moe_gu_units2 = true;
       CK(cudaMemset(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float)));
       const MoeQ8Out b = moe_q8_out_in(q8_two, M, I, sums);
-      moe_bank_gate_up_q8out(x, H, *wt.w, d_ids, rows, top_k, I, H, mact, b, &sc, L, false, BankRange{}, wt.w_up, wt.gt,
-                             wt.gt_up, grouped_in);
+      moe_gate_up(x, H, wt.w, d_ids, rows, top_k, I, H, mact, true, nullptr, I, &sc, L,
+                  [&](MoeGateUp& p) { p.out_q8 = b; p.W_up = wt.w_up; p.grouped = grouped_in; });
       CK(cudaDeviceSynchronize());
       return same_bytes(a.q8_a, b.q8_a, size_t(M) * I) &&
              same_bytes(a.q8_d, b.q8_d, size_t(M) * (I / 32) * sizeof(float)) &&
@@ -4695,8 +4696,8 @@ void test_moe_gu_units2() {
           const MoeQ8Out ref_q = moe_q8_out_in(q8_one, Mmax, I, true);
           const MoeQ8Out one_q = moe_q8_out_in(q8_r1, top_k, I, true);
           for (int r = 0; r < Rmax; ++r) {
-            moe_bank_gate_up_q8out(x + size_t(r) * H, H, *c.wt->w, d_ids + r * top_k, 1, top_k, I, H, c.mact, one_q,
-                                   &sc, L, false, BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up);
+            moe_gate_up(x + size_t(r) * H, H, c.wt->w, d_ids + r * top_k, 1, top_k, I, H, c.mact, true, nullptr, I, &sc,
+                        L, [&](MoeGateUp& p) { p.out_q8 = one_q; p.W_up = c.wt->w_up; });
             CK(cuda_copy(ref_q.q8_a + size_t(r) * top_k * I, one_q.q8_a, size_t(top_k) * I, cudaMemcpyDeviceToDevice));
             CK(cuda_copy(ref_q.q8_d + size_t(r) * top_k * (I / 32), one_q.q8_d,
                          size_t(top_k) * (I / 32) * sizeof(float), cudaMemcpyDeviceToDevice));
@@ -4709,8 +4710,8 @@ void test_moe_gu_units2() {
               const int M = rows * top_k;
               CK(cudaMemset(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float)));
               const MoeQ8Out got_q = moe_q8_out_in(q8_two, M, I, true);
-              moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, rows, top_k, I, H, c.mact, got_q, &sc, L, false,
-                                     BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up);
+              moe_gate_up(x, H, c.wt->w, d_ids, rows, top_k, I, H, c.mact, true, nullptr, I, &sc, L,
+                          [&](MoeGateUp& p) { p.out_q8 = got_q; p.W_up = c.wt->w_up; });
               CK(cudaDeviceSynchronize());
               const bool same = same_bytes(got_q.q8_a, ref_q.q8_a, size_t(M) * I) &&
                                 same_bytes(got_q.q8_d, ref_q.q8_d, size_t(M) * (I / 32) * sizeof(float)) &&
@@ -4753,7 +4754,8 @@ void test_moe_gu_units2() {
       ko.moe_situ = kSituFast;
       ko.moe_gu_units2 = false;
       const MoeQ8Out tmp_q = moe_q8_out_in(q8_one, Mmax, I, false);
-      moe_bank_gate_up_q8out(x, H, *gated[0].w, d_ids_src, Rmax, top_k, I, H, swiglu, tmp_q, &sc, L, true);
+      moe_gate_up(x, H, gated[0].w, d_ids_src, Rmax, top_k, I, H, swiglu, true, nullptr, I, &sc, L,
+                  [&](MoeGateUp& p) { p.out_q8 = tmp_q; p.q8_ready = true; });
       CK(cudaDeviceSynchronize());
       CK(cuda_copy(d_tasks_src, sc.tasks, size_t(Mmax + E) * sizeof(MoeTask), cudaMemcpyDeviceToDevice));
       CK(cuda_copy(d_ntasks_src, sc.n_tasks, sizeof(int), cudaMemcpyDeviceToDevice));
@@ -4791,8 +4793,8 @@ void test_moe_gu_units2() {
           CK(cuda_copy(d_ids, d_ids_src, size_t(top_k) * sizeof(int), cudaMemcpyDeviceToDevice));
           CK(cudaMemset(q8_one, 0xee, size_t(Mmax) * I * sizeof(float)));
           const MoeQ8Out ref1 = moe_q8_out_in(q8_one, top_k, I, sums);
-          moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, 1, top_k, I, H, c.mact, ref1, &sc, L, true, BankRange{},
-                                 c.wt->w_up, c.wt->gt, c.wt->gt_up, 0);
+          moe_gate_up(x, H, c.wt->w, d_ids, 1, top_k, I, H, c.mact, true, nullptr, I, &sc, L,
+                      [&](MoeGateUp& p) { p.out_q8 = ref1; p.W_up = c.wt->w_up; p.q8_ready = true; });
           CK(cudaDeviceSynchronize());
 
           // Test A: DIRECT_R1 with q8_a, q8_d, eidx all written late.
@@ -4803,8 +4805,8 @@ void test_moe_gu_units2() {
                                     {sc.q8_d, d_q8d_src, size_t(H / 32) * sizeof(float)},
                                     {d_ids, d_ids_src, size_t(top_k) * sizeof(int)}};
             write_late(sp, 3, late_stream());
-            moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, 1, top_k, I, H, c.mact, got, &sc, L_late, true, BankRange{},
-                                   c.wt->w_up, c.wt->gt, c.wt->gt_up, 0);
+            moe_gate_up(x, H, c.wt->w, d_ids, 1, top_k, I, H, c.mact, true, nullptr, I, &sc, L_late,
+                        [&](MoeGateUp& p) { p.out_q8 = got; p.W_up = c.wt->w_up; p.q8_ready = true; });
             CK(cudaStreamSynchronize(late_stream()));
             if (!check_q8(ref1, got, top_k, sums)) {
               pdl_ok = false;
@@ -4821,8 +4823,8 @@ void test_moe_gu_units2() {
             CK(cuda_copy(sc.pairs, d_pairs_src, size_t(Mmax) * sizeof(int), cudaMemcpyDeviceToDevice));
             CK(cudaMemset(q8_one, 0xee, size_t(Mmax) * I * sizeof(float)));
             const MoeQ8Out ref16 = moe_q8_out_in(q8_one, Mmax, I, sums);
-            moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, ref16, &sc, L, true,
-                                   BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up, 4);
+            moe_gate_up(x, H, c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, true, nullptr, I, &sc, L,
+                        [&](MoeGateUp& p) { p.out_q8 = ref16; p.W_up = c.wt->w_up; p.q8_ready = true; p.grouped = 4; });
             CK(cudaDeviceSynchronize());
 
             CK(cudaMemsetAsync(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float), late_stream()));
@@ -4833,8 +4835,8 @@ void test_moe_gu_units2() {
                                     {sc.n_tasks, d_ntasks_src, sizeof(int)},
                                     {sc.pairs, d_pairs_src, size_t(Mmax) * sizeof(int)}};
             write_late(sp, 5, late_stream());
-            moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, got, &sc, L_late, true,
-                                   BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up, 4);
+            moe_gate_up(x, H, c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, true, nullptr, I, &sc, L_late,
+                        [&](MoeGateUp& p) { p.out_q8 = got; p.W_up = c.wt->w_up; p.q8_ready = true; p.grouped = 4; });
             CK(cudaStreamSynchronize(late_stream()));
             if (!check_q8(ref16, got, Mmax, sums)) {
               pdl_ok = false;
@@ -4881,8 +4883,8 @@ void test_moe_gu_units2() {
         ko.moe_gu_units2 = fc.u2;
         CK(cudaMemset(q8_two, 0x5a, size_t(Mmax) * I * sizeof(float)));
         const MoeQ8Out b = moe_q8_out_in(q8_two, M, I, false);
-        moe_bank_gate_up_q8out(x, H, *fc.wt->w, d_ids, fc.rows, top_k, I, H, fc.mact, b, &sc, L, false, BankRange{},
-                               fc.wt->w_up, fc.wt->gt, fc.wt->gt_up);
+        moe_gate_up(x, H, fc.wt->w, d_ids, fc.rows, top_k, I, H, fc.mact, true, nullptr, I, &sc, L,
+                    [&](MoeGateUp& p) { p.out_q8 = b; p.W_up = fc.wt->w_up; });
         CK(cudaDeviceSynchronize());
         std::vector<int8_t> qa(size_t(M) * I);
         std::vector<float> qd(size_t(M) * (I / 32));
@@ -4895,7 +4897,7 @@ void test_moe_gu_units2() {
           ops::linear_expert_f64(&x_q8[size_t(r) * H], H, g_f64.data(), e, I, gv.data());
           if (fc.mact.kind != FLYX_MOE_RELU2)
             ops::linear_expert_f64(&x_q8[size_t(r) * H], H, u_f64.data(), e, I, uv.data());
-          const double rs_u = fc.wt->w_up ? rsu_h[e] : rsg_h[e];
+          const double rs_u = fc.wt->w_up.n_experts ? rsu_h[e] : rsg_h[e];
           for (int i = 0; i < I; ++i) {
             const double gval = gv[i] * rsg_h[e];
             if (fc.mact.kind == FLYX_MOE_RELU2) {
@@ -4932,7 +4934,7 @@ void test_moe_gu_units2() {
 // ReLU2 plain & capped, with and without half-group sums), Gate 4 row-count invariance across every R = 1..16
 // (explicitly including w7 and w15) on tied and half-tied routes, Gate 1 against float64 across K = 256, 512, 2048,
 // 2560 and I = 64, 512, and active PDL Rule 5 verification via write_late (including end-to-end gu_q8out ->
-// pdl_preload moe_bank_down_grouped).
+// pdl_preload moe_down).
 void test_moe_q8out_unitlocal() {
   std::printf("moe q8out UnitLocal (IQ3_XXS, IQ3_S, IQ2_S, IQ2_XS, IQ2_XXS)\n");
   expect_dependents_start_early();
@@ -5131,16 +5133,13 @@ void test_moe_q8out_unitlocal() {
 
       struct Weights {
         const char* name;
-        const ExpertMat* w;
-        const ExpertMat* w_up;
-        const ExpertGroupTable* gt;
-        const ExpertGroupTable* gt_up;
+        ExpertMat w, w_up;  // w_up: of a gate and an up apart (none: w is both, or a gateless expert's up)
       };
-      const Weights w_stk{"stacked", &w_gu, nullptr, nullptr, nullptr};
-      const Weights w_stk_p{"stacked paged", &w_gu, nullptr, &gt_gu, nullptr};
-      const Weights w_sep_p{"separate paged", &w_g, &w_u, &gt_g, &gt_u};
-      const Weights w_gl{"gateless", &w_g, nullptr, nullptr, nullptr};
-      const Weights w_gl_p{"gateless paged", &w_g, nullptr, &gt_g, nullptr};
+      const Weights w_stk{"stacked", w_gu, {}};
+      const Weights w_stk_p{"stacked paged", with_table(w_gu, gt_gu), {}};
+      const Weights w_sep_p{"separate paged", with_table(w_g, gt_g), with_table(w_u, gt_u)};
+      const Weights w_gl{"gateless", w_g, {}};
+      const Weights w_gl_p{"gateless paged", with_table(w_g, gt_g), {}};
 
       const MoeAct swiglu{FLYX_MOE_SWIGLU};
       const MoeAct situ{FLYX_MOE_SITU, 6.f, 8.f};
@@ -5175,11 +5174,12 @@ void test_moe_q8out_unitlocal() {
           for (const int rows : {1, 2, 3, 4, 7, 8, 15, 16}) {
             const int M = rows * top_k;
             if (gl) {
-              moe_gate_up(x, H, *c.wt->w, d_ids, rows, top_k, I, H, c.mact, false, ref_raw, I, &sc, L_ref, false);
+              moe_gate_up(x, H, with_table(c.wt->w, {}), d_ids, rows, top_k, I, H, c.mact, false, ref_raw, I, &sc,
+                          L_ref);
               moe_act_rows(ref_raw, I, I, c.mact, d_ids, ref_act, I, M, TL.st);
             } else {
-              moe_gate_up(x, H, *c.wt->w, d_ids, rows, top_k, I, H, c.mact, true, ref_act, I, &sc, L_ref, false, nullptr,
-                          nullptr, c.wt->w_up);
+              moe_gate_up(x, H, with_table(c.wt->w, {}), d_ids, rows, top_k, I, H, c.mact, true, ref_act, I, &sc, L_ref,
+                          [&](MoeGateUp& p) { p.W_up = with_table(c.wt->w_up, {}); });
             }
             for (const bool sums : sum_modes) {
               CK(cudaMemset(q8_ref, 0xee, size_t(Mmax) * I * sizeof(float)));
@@ -5189,8 +5189,8 @@ void test_moe_q8out_unitlocal() {
 
               CK(cudaMemset(q8_got, 0x5a, size_t(Mmax) * I * sizeof(float)));
               const MoeQ8Out gq = moe_q8_out_in(q8_got, M, I, sums);
-              moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, rows, top_k, I, H, c.mact, gq, &sc, L, false, BankRange{},
-                                     c.wt->w_up, c.wt->gt, c.wt->gt_up);
+              moe_gate_up(x, H, c.wt->w, d_ids, rows, top_k, I, H, c.mact, true, nullptr, I, &sc, L,
+                          [&](MoeGateUp& p) { p.out_q8 = gq; p.W_up = c.wt->w_up; });
               CK(cudaDeviceSynchronize());
               if (!check_q8(gq, rq, M, I, sums)) {
                 ok = false;
@@ -5222,8 +5222,8 @@ void test_moe_q8out_unitlocal() {
             const MoeQ8Out ref_q = moe_q8_out_in(q8_ref, Mmax, I, true);
             const MoeQ8Out one_q = moe_q8_out_in(q8_r1, top_k, I, true);
             for (int r = 0; r < Rmax; ++r) {
-              moe_bank_gate_up_q8out(x + size_t(r) * H, H, *c.wt->w, d_ids + r * top_k, 1, top_k, I, H, c.mact, one_q,
-                                     &sc, L, false, BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up);
+              moe_gate_up(x + size_t(r) * H, H, c.wt->w, d_ids + r * top_k, 1, top_k, I, H, c.mact, true, nullptr, I,
+                          &sc, L, [&](MoeGateUp& p) { p.out_q8 = one_q; p.W_up = c.wt->w_up; });
               CK(cuda_copy(ref_q.q8_a + size_t(r) * top_k * I, one_q.q8_a, size_t(top_k) * I,
                            cudaMemcpyDeviceToDevice));
               CK(cuda_copy(ref_q.q8_d + size_t(r) * top_k * (I / 32), one_q.q8_d,
@@ -5235,8 +5235,8 @@ void test_moe_q8out_unitlocal() {
               const int M = rows * top_k;
               CK(cudaMemset(q8_got, 0x5a, size_t(Mmax) * I * sizeof(float)));
               const MoeQ8Out got_q = moe_q8_out_in(q8_got, M, I, true);
-              moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, rows, top_k, I, H, c.mact, got_q, &sc, L, false,
-                                     BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up);
+              moe_gate_up(x, H, c.wt->w, d_ids, rows, top_k, I, H, c.mact, true, nullptr, I, &sc, L,
+                          [&](MoeGateUp& p) { p.out_q8 = got_q; p.W_up = c.wt->w_up; });
               CK(cudaDeviceSynchronize());
               if (!check_q8(got_q, ref_q, M, I, true)) {
                 ok = false;
@@ -5275,8 +5275,8 @@ void test_moe_q8out_unitlocal() {
           ko.moe_situ = kSituExact;
           CK(cudaMemset(q8_got, 0x5a, size_t(Mmax) * I * sizeof(float)));
           const MoeQ8Out gq = moe_q8_out_in(q8_got, M, I, false);
-          moe_bank_gate_up_q8out(x, H, *fc.wt->w, d_ids, fc.rows, top_k, I, H, fc.mact, gq, &sc, L, false, BankRange{},
-                                 fc.wt->w_up, fc.wt->gt, fc.wt->gt_up);
+          moe_gate_up(x, H, fc.wt->w, d_ids, fc.rows, top_k, I, H, fc.mact, true, nullptr, I, &sc, L,
+                      [&](MoeGateUp& p) { p.out_q8 = gq; p.W_up = fc.wt->w_up; });
           CK(cudaDeviceSynchronize());
           std::vector<int8_t> qa(size_t(M) * I);
           std::vector<float> qd(size_t(M) * (I / 32));
@@ -5289,7 +5289,7 @@ void test_moe_q8out_unitlocal() {
             ops::linear_expert_f64(&x_q8[size_t(r) * H], H, g_f64.data(), e, I, gv.data());
             if (fc.mact.kind != FLYX_MOE_RELU2)
               ops::linear_expert_f64(&x_q8[size_t(r) * H], H, u_f64.data(), e, I, uv.data());
-            const double rs_u = fc.wt->w_up ? rsu_h[e] : rsg_h[e];
+            const double rs_u = fc.wt->w_up.n_experts ? rsu_h[e] : rsg_h[e];
             for (int i = 0; i < I; ++i) {
               const double gval = gv[i] * rsg_h[e];
               if (fc.mact.kind == FLYX_MOE_RELU2) {
@@ -5309,7 +5309,7 @@ void test_moe_q8out_unitlocal() {
       }
 
       // 4. Active PDL Rule 5 verification (write_late poisoning all producer-written buffers) for s_local prefill
-      //    before pdl_wait(), plus end-to-end gu_q8out -> pdl_preload moe_bank_down_grouped when has_dn (I=512).
+      //    before pdl_wait(), plus end-to-end gu_q8out -> pdl_preload moe_down when has_dn (I=512).
       if (H == 2048 || H == 256) {
         int8_t* d_q8a_src = dev<int8_t>(size_t(Rmax) * H);
         float* d_q8d_src = dev<float>(size_t(Rmax) * (H / 32));
@@ -5327,7 +5327,8 @@ void test_moe_q8out_unitlocal() {
         // Populate valid bm=4 grouped tasks for half-tied routes (ids_h[2]) so Tests B/C can write them late.
         ko.moe_situ = kSituFast;
         const MoeQ8Out tmp_q = moe_q8_out_in(q8_ref, Mmax, I, false);
-        moe_bank_gate_up_q8out(x, H, *w_stk.w, d_ids_src, Rmax, top_k, I, H, swiglu, tmp_q, &sc, L, true);
+        moe_gate_up(x, H, w_stk.w, d_ids_src, Rmax, top_k, I, H, swiglu, true, nullptr, I, &sc, L,
+                    [&](MoeGateUp& p) { p.out_q8 = tmp_q; p.q8_ready = true; });
         CK(cudaDeviceSynchronize());
         CK(cuda_copy(d_tasks_src, sc.tasks, size_t(Mmax + E) * sizeof(MoeTask), cudaMemcpyDeviceToDevice));
         CK(cuda_copy(d_ntasks_src, sc.n_tasks, sizeof(int), cudaMemcpyDeviceToDevice));
@@ -5356,8 +5357,8 @@ void test_moe_q8out_unitlocal() {
           CK(cuda_copy(d_ids, d_ids_src, size_t(top_k) * sizeof(int), cudaMemcpyDeviceToDevice));
           CK(cudaMemset(q8_ref, 0xee, size_t(Mmax) * I * sizeof(float)));
           const MoeQ8Out ref1 = moe_q8_out_in(q8_ref, top_k, I, sums);
-          moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, 1, top_k, I, H, c.mact, ref1, &sc, L, true, BankRange{},
-                                 c.wt->w_up, c.wt->gt, c.wt->gt_up, 0);
+          moe_gate_up(x, H, c.wt->w, d_ids, 1, top_k, I, H, c.mact, true, nullptr, I, &sc, L,
+                      [&](MoeGateUp& p) { p.out_q8 = ref1; p.W_up = c.wt->w_up; p.q8_ready = true; });
           CK(cudaDeviceSynchronize());
 
           CK(cudaMemsetAsync(q8_got, 0x5a, size_t(Mmax) * I * sizeof(float), late_stream()));
@@ -5366,8 +5367,8 @@ void test_moe_q8out_unitlocal() {
                                    {sc.q8_d, d_q8d_src, size_t(H / 32) * sizeof(float)},
                                    {d_ids, d_ids_src, size_t(top_k) * sizeof(int)}};
           write_late(sp1, 3, late_stream());
-          moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids, 1, top_k, I, H, c.mact, got1, &sc, L_late, true, BankRange{},
-                                 c.wt->w_up, c.wt->gt, c.wt->gt_up, 0);
+          moe_gate_up(x, H, c.wt->w, d_ids, 1, top_k, I, H, c.mact, true, nullptr, I, &sc, L_late,
+                      [&](MoeGateUp& p) { p.out_q8 = got1; p.W_up = c.wt->w_up; p.q8_ready = true; });
           CK(cudaStreamSynchronize(late_stream()));
           if (!check_q8(ref1, got1, top_k, I, sums)) {
             pdl_ok = false;
@@ -5382,8 +5383,8 @@ void test_moe_q8out_unitlocal() {
           CK(cuda_copy(sc.pairs, d_pairs_src, size_t(Mmax) * sizeof(int), cudaMemcpyDeviceToDevice));
           CK(cudaMemset(q8_ref, 0xee, size_t(Mmax) * I * sizeof(float)));
           const MoeQ8Out ref16 = moe_q8_out_in(q8_ref, Mmax, I, sums);
-          moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, ref16, &sc, L, true, BankRange{},
-                                 c.wt->w_up, c.wt->gt, c.wt->gt_up, 4);
+          moe_gate_up(x, H, c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, true, nullptr, I, &sc, L,
+                      [&](MoeGateUp& p) { p.out_q8 = ref16; p.W_up = c.wt->w_up; p.q8_ready = true; p.grouped = 4; });
           CK(cudaDeviceSynchronize());
 
           CK(cudaMemsetAsync(q8_got, 0x5a, size_t(Mmax) * I * sizeof(float), late_stream()));
@@ -5394,8 +5395,8 @@ void test_moe_q8out_unitlocal() {
                                     {sc.n_tasks, d_ntasks_src, sizeof(int)},
                                     {sc.pairs, d_pairs_src, size_t(Mmax) * sizeof(int)}};
           write_late(sp16, 5, late_stream());
-          moe_bank_gate_up_q8out(x, H, *c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, got16, &sc, L_late, true,
-                                 BankRange{}, c.wt->w_up, c.wt->gt, c.wt->gt_up, 4);
+          moe_gate_up(x, H, c.wt->w, d_ids_src, Rmax, top_k, I, H, c.mact, true, nullptr, I, &sc, L_late,
+                      [&](MoeGateUp& p) { p.out_q8 = got16; p.W_up = c.wt->w_up; p.q8_ready = true; p.grouped = 4; });
           CK(cudaStreamSynchronize(late_stream()));
           if (!check_q8(ref16, got16, Mmax, I, sums)) {
             pdl_ok = false;
@@ -5403,7 +5404,7 @@ void test_moe_q8out_unitlocal() {
           }
         }
 
-        // Test C: end-to-end write_late -> gu_q8out -> pdl_preload moe_bank_down_grouped (default & half=2).
+        // Test C: end-to-end write_late -> gu_q8out -> pdl_preload moe_down (default & half=2).
         if (has_dn) {
           ko.moe_situ = kSituFast;
           ko_ref.moe_situ = kSituFast;
@@ -5413,14 +5414,14 @@ void test_moe_q8out_unitlocal() {
             const int* ids_use = (rows == 1) ? d_ids : d_ids_src;
             if (rows == 1) CK(cuda_copy(d_ids, d_ids_src, size_t(top_k) * sizeof(int), cudaMemcpyDeviceToDevice));
             // Non-PDL reference: k_moe_blocks_q8_dp4a + moe_stage_q8 + moe_down.
-            moe_gate_up(x, H, w_g, ids_use, rows, top_k, I, H, swiglu, true, ref_act, I, &sc, L_ref, false, nullptr,
-                        nullptr, &w_u);
+            moe_gate_up(x, H, w_g, ids_use, rows, top_k, I, H, swiglu, true, ref_act, I, &sc, L_ref,
+                        [&](MoeGateUp& p) { p.W_up = w_u; });
             const MoeQ8Out ref_q = moe_q8_out_in(q8_ref, M, I, false);
             const MoeScratch ref_dn_sc = moe_down_scratch(sc, ref_q, M, I);
             moe_stage_q8(ref_act, I, I, M, ref_dn_sc, false, TL.st);
             CK(cudaMemset(ref_down, 0xee, size_t(rows) * H * sizeof(float)));
-            moe_down(ref_act, I, w_dn, ids_use, d_ew, rows, top_k, H, I, ref_down, H, false, &ref_dn_sc, L_ref, nullptr,
-                     0, nullptr, nullptr, {}, /*q8_ready=*/true);
+            moe_down(ref_act, I, w_dn, ids_use, d_ew, rows, top_k, H, I, ref_down, H, false, &ref_dn_sc, L_ref,
+                     [&](MoeDown& p) { p.q8_ready = true; });
             CK(cudaDeviceSynchronize());
 
             for (const int half_c : {-1, 2}) {
@@ -5443,11 +5444,15 @@ void test_moe_q8out_unitlocal() {
                                         {sc.pairs, d_pairs_src, size_t(Mmax) * sizeof(int)}};
                 write_late(sp, 5, late_stream());
               }
-              const int grp = moe_bank_gate_up_q8out(x, H, w_g, ids_use, rows, top_k, I, H, swiglu, got_q, &sc, L_late,
-                                                     true, BankRange{}, &w_u, &gt_g, &gt_u, rows > 1 ? 4 : 0);
+              const int grp = moe_gate_up(x, H, with_table(w_g, gt_g), ids_use, rows, top_k, I, H, swiglu, true,
+                                          nullptr, I, &sc, L_late,
+                                          [&](MoeGateUp& p) {
+                                            p.out_q8 = got_q; p.W_up = with_table(w_u, gt_u); p.q8_ready = true;
+                                            p.grouped = rows > 1 ? 4 : 0;
+                                          });
               const MoeScratch dn_sc = moe_down_scratch(sc, got_q, M, I);
-              moe_bank_down_grouped(ref_act, I, w_dn, gt_dn, ids_use, d_ew, rows, top_k, H, I, got_down, H, false,
-                                    &dn_sc, L_late, nullptr, grp, {BankRange{}, false}, /*q8_ready=*/true);
+              moe_down(ref_act, I, with_table(w_dn, gt_dn), ids_use, d_ew, rows, top_k, H, I, got_down, H, false,
+                       &dn_sc, L_late, [&](MoeDown& p) { p.q8_ready = true; p.grouped = grp; });
               CK(cudaStreamSynchronize(late_stream()));
               if (!same_bytes(got_down, ref_down, size_t(rows) * H * sizeof(float))) {
                 pdl_ok = false;
@@ -6043,15 +6048,15 @@ void test_inkling2_moe() {
       float* y_grp = dev<float>(size_t(rows) * H);
       moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair0, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
                   false, raw_ref, 2 * I, &msc, L);
-      moe_bank_gate_up_grouped(d_x + size_t(r0) * H, H, w_gu, gu_gt, d_eidx + pair0, rows, top_k, I, H,
-                               MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw_grp, 2 * I, &msc, L);
+      moe_gate_up(d_x + size_t(r0) * H, H, with_table(w_gu, gu_gt), d_eidx + pair0, rows, top_k, I, H,
+                  MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw_grp, 2 * I, &msc, L);
       moe_gate_up(d_x + size_t(r0) * H, H, w_gu, d_eidx + pair0, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
                   true, act_ref, I, &msc, L);
-      const int g_tok = moe_bank_gate_up_grouped(d_x + size_t(r0) * H, H, w_gu, gu_gt, d_eidx + pair0, rows, top_k, I,
-                                                 H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_grp, I, &msc, L);
+      const int g_tok = moe_gate_up(d_x + size_t(r0) * H, H, with_table(w_gu, gu_gt), d_eidx + pair0, rows, top_k, I, H,
+                                    MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_grp, I, &msc, L);
       moe_down(act_ref, I, w_dn, d_eidx + pair0, d_ew + pair0, rows, top_k, H, I, y_ref, H, false, &msc, L);
-      moe_bank_down_grouped(act_grp, I, w_dn, dn_gt, d_eidx + pair0, d_ew + pair0, rows, top_k, H, I, y_grp, H, false,
-                            &msc, L, nullptr, g_tok);
+      moe_down(act_grp, I, with_table(w_dn, dn_gt), d_eidx + pair0, d_ew + pair0, rows, top_k, H, I, y_grp, H, false,
+               &msc, L, [&](MoeDown& p) { p.grouped = g_tok; });
       const std::string rtag = gtag + " R=" + std::to_string(rows);
       expect_bits("grouped gate|up raw == unified " + rtag, down(raw_grp, M * 2 * I), down(raw_ref, M * 2 * I));
       expect_bits("grouped gate|up SiTU == unified " + rtag, down(act_grp, M * I), down(act_ref, M * I));
@@ -6356,7 +6361,8 @@ void test_inkling2_moe() {
         const int grouped = moe_gate_up(d_xs, H, w_gu, d_ids, RR, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true,
                                         acts, I, &big, TL);
         if (big.group_rows && grouped != kMoeMmqRows) throw std::runtime_error("whole-pass MMQ grouping was split");
-        moe_down(acts, I, w_dn, d_ids, d_ws, RR, top_k, H, I, ys, H, false, &big, TL, nullptr, grouped);
+        moe_down(acts, I, w_dn, d_ids, d_ws, RR, top_k, H, I, ys, H, false, &big, TL,
+                 [&](MoeDown& p) { p.grouped = grouped; });
         const Vec got_acts = down(acts, size_t(RR) * top_k * I), got_ys = down(ys, size_t(RR) * H);
         const Vec y37 = down(y_full, size_t(R) * H);
         bool same = true;
@@ -6403,10 +6409,10 @@ void test_inkling2_moe() {
           const ExpertGroupTable dn_gt{d_bases, dn_d_off, dn_s_off, dn_rs_off, G, w_dn.rs ? 1 : 0};
           float* acts_g = dev<float>(size_t(RR) * top_k * I);
           float* ys_g = dev<float>(size_t(RR) * H);
-          const int gtok = moe_bank_gate_up_grouped_nvfp4(d_xs, H, w_gu, gu_gt, d_ids, RR, top_k, I, H,
-                                                          MoeAct{FLYX_MOE_SITU, beta, lb}, true, acts_g, I, &big, TL);
-          moe_bank_down_grouped_nvfp4(acts_g, I, w_dn, dn_gt, d_ids, d_ws, RR, top_k, H, I, ys_g, H, false, &big, TL,
-                                      gtok);
+          const int gtok = moe_gate_up(d_xs, H, with_table(w_gu, gu_gt), d_ids, RR, top_k, I, H,
+                                       MoeAct{FLYX_MOE_SITU, beta, lb}, true, acts_g, I, &big, TL);
+          moe_down(acts_g, I, with_table(w_dn, dn_gt), d_ids, d_ws, RR, top_k, H, I, ys_g, H, false, &big, TL,
+                   [&](MoeDown& p) { p.grouped = gtok; });
           const std::string gtag = pk + how + std::to_string(RR) + " rows, experts in groups of " +
                                    std::to_string(G) + " == the pass " + label;
           expect_bits(gtag + " (gate|up)", down(acts_g, size_t(RR) * top_k * I), got_acts);
@@ -6467,11 +6473,12 @@ void test_inkling2_moe() {
         moe_stage_q8(d_x, H, H, rows, msc, moe_q8_mins(scaled_gu), TL.st);
         CK(cudaMemset(d_y_direct, 0, size_t(rows) * H * sizeof(float)));  // an accidental restage sees zeros
         CK(cudaMemset(d_act_unfused, 0xFF, elems * sizeof(float)));
-        moe_gate_up(d_y_direct, H, scaled_gu, d_eidx, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true,
-                    nullptr, I, &msc, TL, true, packed_act);
+        moe_gate_up(d_y_direct, H, scaled_gu, d_eidx, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, nullptr,
+                    I, &msc, TL, [&](MoeGateUp& p) { p.out16 = packed_act; p.q8_ready = true; });
         const Vec got = down_bf16(packed_act, elems);
         expect_bits("mixed MoE fused SiTU == generic " + tag, got, staged);
-        moe_down(nullptr, I, nvfp4_down, d_eidx, d_ew, rows, top_k, H, I, d_y_direct, H, false, &msc, TL, packed_act);
+        moe_down(nullptr, I, nvfp4_down, d_eidx, d_ew, rows, top_k, H, I, d_y_direct, H, false, &msc, TL,
+                 [&](MoeDown& p) { p.act16 = packed_act; });
         expect_bits("mixed MoE NVFP4 down fused == generic " + tag, down(d_y_direct, size_t(rows) * H), y);
         if (rows == 1) solo = got;
         else expect_bits("mixed SiTU row alone == grouped " + tag, solo, Vec(got.begin(), got.begin() + solo.size()));
@@ -6533,11 +6540,10 @@ void test_inkling2_moe() {
       auto* untouched = up(Vec(size_t(2) * top_k * std::max(I, H), -17.));
       auto scratch = msc;
       scratch.down_buf = untouched;
-      moe_bank_gate_up(d_x, H, gu, zero_ids, 2, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, untouched, I,
-                       &scratch, TL, false, nullptr,
-                       {E - 1, 1});
-      moe_bank_down(d_act_fused, I, dn, zero_ids, d_ew, 2, top_k, H, I, d_y_direct, H, false, &scratch, TL, nullptr, 0,
-                    {{E - 1, 1}, true});
+      moe_gate_up(d_x, H, gu, zero_ids, 2, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, untouched, I, &scratch,
+                  TL, [&](MoeGateUp& p) { p.bank = {E - 1, 1}; });
+      moe_down(d_act_fused, I, dn, zero_ids, d_ew, 2, top_k, H, I, d_y_direct, H, false, &scratch, TL,
+               [&](MoeDown& p) { p.bank = {E - 1, 1}; p.defer_reduce = true; });
       expect_bits("zero-hit bank leaves slots untouched " + label, down(untouched, size_t(2) * top_k * std::max(I, H)),
                   Vec(size_t(2) * top_k * std::max(I, H), -17.));
       cudaFree(untouched);
@@ -6569,12 +6575,12 @@ void test_inkling2_moe() {
         for (int at = first; at < std::min(first + 7, E); at += 4) {
           const int count = std::min({4, E - at, first + 7 - at});
           auto gu = slice_bank(w_gu, at, count, H);
-          moe_bank_gate_up(d_x + size_t(base) * H, H, gu, d_eidx + pair, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU,
-                                                                                                   beta, lb}, true,
-                           d_act_unfused + pair * I, I, &scratch, TL, false, nullptr, {at, count});
+          moe_gate_up(d_x + size_t(base) * H, H, gu, d_eidx + pair, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
+                      true, d_act_unfused + pair * I, I, &scratch, TL, [&](MoeGateUp& p) { p.bank = {at, count}; });
           auto dn = slice_bank(w_dn, at, count, I);
-          moe_bank_down(d_act_fused + pair * I, I, dn, d_eidx + pair, d_ew + pair, rows, top_k, H, I,
-                        d_y_direct + size_t(base) * H, H, false, &scratch, TL, nullptr, 0, {{at, count}, true});
+          moe_down(d_act_fused + pair * I, I, dn, d_eidx + pair, d_ew + pair, rows, top_k, H, I,
+                   d_y_direct + size_t(base) * H, H, false, &scratch, TL,
+                   [&](MoeDown& p) { p.bank = {at, count}; p.defer_reduce = true; });
         }
       }
       base += rows;
@@ -6597,11 +6603,10 @@ void test_inkling2_moe() {
       CK(cudaMemset(whole.down_buf, 0, size_t(R) * top_k * H * sizeof(float)));
       for (int at = 0; at < E; at += 3) {
         const int count = std::min(3, E - at);
-        moe_bank_gate_up(d_x, H, slice_bank(w_gu, at, count, H), d_eidx, R, top_k, I, H,
-                         MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_unfused, I, &whole, whole_pass, false, nullptr,
-                         {at, count});
-        moe_bank_down(d_act_fused, I, slice_bank(w_dn, at, count, I), d_eidx, d_ew, R, top_k, H, I, d_y_direct, H,
-                      false, &whole, whole_pass, nullptr, 0, {{at, count}, true});
+        moe_gate_up(d_x, H, slice_bank(w_gu, at, count, H), d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
+                    true, d_act_unfused, I, &whole, whole_pass, [&](MoeGateUp& p) { p.bank = {at, count}; });
+        moe_down(d_act_fused, I, slice_bank(w_dn, at, count, I), d_eidx, d_ew, R, top_k, H, I, d_y_direct, H, false,
+                 &whole, whole_pass, [&](MoeDown& p) { p.bank = {at, count}; p.defer_reduce = true; });
       }
       moe_sum_slots(whole.down_buf, d_ew, R, top_k, H, d_y_direct, false, TL.st);
       expect_bits("expert banks over a whole 37-row pass, chunked by the dispatcher: gate/up " + label,
@@ -6626,15 +6631,15 @@ void test_inkling2_moe() {
       MoeStaged gu_staged = MoeStaged::none, dn_staged = MoeStaged::none;
       for (int at = 0; at < E; at += 3) {
         const int count = std::min(3, E - at);
-        moe_bank_gate_up(x_in, H, slice_bank(w_gu, at, count, H), d_eidx, R, top_k, I, H,
-                         MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_unfused, I, &once, whole_pass, false, nullptr,
-                         {at, count, &gu_staged});
+        moe_gate_up(x_in, H, slice_bank(w_gu, at, count, H), d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
+                    true, d_act_unfused, I, &once, whole_pass,
+                    [&](MoeGateUp& p) { p.staged = &gu_staged; p.bank = {at, count}; });
         if (at == 0 && gu_staged != MoeStaged::none) CK(cudaMemset(x_in, 0xFF, size_t(R) * H * sizeof(float)));
       }
       for (int at = 0; at < E; at += 3) {
         const int count = std::min(3, E - at);
-        moe_bank_down(act_in, I, slice_bank(w_dn, at, count, I), d_eidx, d_ew, R, top_k, H, I, d_y_direct, H, false,
-                      &once, whole_pass, nullptr, 0, {{at, count, &dn_staged}, true});
+        moe_down(act_in, I, slice_bank(w_dn, at, count, I), d_eidx, d_ew, R, top_k, H, I, d_y_direct, H, false, &once,
+                 whole_pass, [&](MoeDown& p) { p.staged = &dn_staged; p.bank = {at, count}; p.defer_reduce = true; });
         if (at == 0 && dn_staged != MoeStaged::none)
           CK(cudaMemset(act_in, 0xFF, size_t(R) * top_k * I * sizeof(float)));
       }
@@ -6679,7 +6684,7 @@ void test_inkling2_moe() {
       const int gp = moe_gate_up(d_x + size_t(p0) * H, H, w_gu, d_eidx + size_t(p0) * top_k, pr, top_k, I, H,
                                  MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_p, I, &msc, TL);
       moe_down(d_act_p, I, w_dn, d_eidx + size_t(p0) * top_k, d_ew + size_t(p0) * top_k, pr, top_k, H, I, d_y_p, H,
-               false, &msc, TL, nullptr, gp);
+               false, &msc, TL, [&](MoeDown& p) { p.grouped = gp; });
       const Vec yp = down(d_y_p, size_t(pr) * H);
       expect_bits("moe R=19 pass == R=37 pass " + label, yp,
                   Vec(got_y_grp.begin() + ptrdiff_t(p0) * H, got_y_grp.begin() + ptrdiff_t(p0 + pr) * H));
@@ -6695,7 +6700,8 @@ void test_inkling2_moe() {
         Lc.opt = &oc;
         const int gc = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_c,
                                    I, &msc, Lc);
-        moe_down(d_act_c, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y_c, H, false, &msc, Lc, nullptr, gc);
+        moe_down(d_act_c, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y_c, H, false, &msc, Lc,
+                 [&](MoeDown& p) { p.grouped = gc; });
         expect_bits("moe R=37 pass, experts' configuration " + std::to_string(c) + " " + label,
                     down(d_y_c, size_t(R) * H), got_y_grp);
       }
@@ -6716,7 +6722,8 @@ void test_inkling2_moe() {
         Lc.opt = &oc;
         const int gc = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_c,
                                    I, &msc, Lc);
-        moe_down(d_act_c, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y_c, H, false, &msc, Lc, nullptr, gc);
+        moe_down(d_act_c, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y_c, H, false, &msc, Lc,
+                 [&](MoeDown& p) { p.grouped = gc; });
         expect_bits(std::string("moe R=37 pass, the experts' default of table ") + (*table ? table : "none") + " " +
                         label,
                     down(d_y_c, size_t(R) * H), got_y_grp);
@@ -6731,7 +6738,8 @@ void test_inkling2_moe() {
       float* d_wy = dev<float>(size_t(R) * H);
       const int gw = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_wa, I,
                                  &msc, wide);
-      moe_down(d_wa, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_wy, H, false, &msc, wide, nullptr, gw);
+      moe_down(d_wa, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_wy, H, false, &msc, wide,
+               [&](MoeDown& p) { p.grouped = gw; });
       Vec act1(size_t(R) * top_k * I), y1(size_t(R) * H);
       for (int r = 0; r < R; ++r) {
         moe_gate_up(d_x + size_t(r) * H, H, w_gu, d_eidx + size_t(r) * top_k, 1, top_k, I, H,
@@ -6780,7 +6788,8 @@ void test_inkling2_moe() {
       const std::string tag = label + " R=" + std::to_string(rows);
       const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true,
                                       d_act_8, I, &msc, TL);
-      moe_down(d_act_8, I, w_dn, d_eidx, d_ew, rows, top_k, H, I, d_y_8, H, false, &msc, TL, nullptr, grouped);
+      moe_down(d_act_8, I, w_dn, d_eidx, d_ew, rows, top_k, H, I, d_y_8, H, false, &msc, TL,
+               [&](MoeDown& p) { p.grouped = grouped; });
       const Vec taken = down(d_y_8, size_t(rows) * H);
       moe_down(d_act_8, I, w_dn, d_eidx, d_ew, rows, top_k, H, I, d_y_8, H, false, &msc, TL);
       expect_bits("moe down on gate|up's grouping == its own " + tag, taken, down(d_y_8, size_t(rows) * H));
@@ -6856,16 +6865,14 @@ void test_inkling2_moe() {
       moe_gate_up(d_x, H, w_gu, d_eidx, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_one, I, &msc, TL);
       moe_down(act_one, I, w_dn, d_eidx, d_ew, rows, top_k, H, I, y_one, H, false, &msc, TL);
       const BankRange in_place{0, E}, copied{E, copies};
-      moe_bank_gate_up(d_x, H, w_gu, d_ids, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_banks, I,
-                       &msc, TL, false,
-                       nullptr, in_place);
-      moe_bank_gate_up(d_x, H, gu_copies, d_ids, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_banks,
-                       I, &msc, TL, false,
-                       nullptr, copied);
-      moe_bank_down(act_banks, I, w_dn, d_ids, d_ew, rows, top_k, H, I, y_banks, H, false, &msc, TL, nullptr, 0,
-                    {in_place, true});
-      moe_bank_down(act_banks, I, dn_copies, d_ids, d_ew, rows, top_k, H, I, y_banks, H, false, &msc, TL, nullptr, 0,
-                    {copied, true});
+      moe_gate_up(d_x, H, w_gu, d_ids, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_banks, I, &msc, TL,
+                  [&](MoeGateUp& p) { p.bank = in_place; });
+      moe_gate_up(d_x, H, gu_copies, d_ids, rows, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_banks, I,
+                  &msc, TL, [&](MoeGateUp& p) { p.bank = copied; });
+      moe_down(act_banks, I, w_dn, d_ids, d_ew, rows, top_k, H, I, y_banks, H, false, &msc, TL,
+               [&](MoeDown& p) { p.bank = in_place; p.defer_reduce = true; });
+      moe_down(act_banks, I, dn_copies, d_ids, d_ew, rows, top_k, H, I, y_banks, H, false, &msc, TL,
+               [&](MoeDown& p) { p.bank = copied; p.defer_reduce = true; });
       moe_sum_slots(msc.down_buf, d_ew, rows, top_k, H, y_banks, false, TL.st);
       const std::vector<int> planned = down_i(d_ids, pairs);
       if (std::none_of(planned.begin(), planned.end(), [&](int id) { return id >= E; }))
@@ -6884,7 +6891,7 @@ void test_inkling2_moe() {
     if (label == "Q8_0") {
       // B2: group size 1 (per-expert objects) on Q8_0 decode & gather.
       check_grouped_experts(label, w_gu, w_dn, TL, /*force_G=*/1);
-      // M2: prefill per-group fallback loop (moe_bank_gate_up + moe_bank_down + moe_sum_slots fast=true & fast=false)
+      // M2: prefill per-group fallback loop (moe_gate_up + moe_down a bank + moe_sum_slots fast=true & fast=false)
       // against unified moe_gate_up / moe_down at R=37, including a non-uniform group split.
       const size_t M_all = size_t(R) * top_k;
       float* act_u = dev<float>(M_all * I);
@@ -6908,8 +6915,8 @@ void test_inkling2_moe() {
         gg.blk.rows = cnt * gg.N;
         gg.blk.data = w_gu.blk.data + size_t(first_e) * gu_d_s;
         gg.blk.scales = w_gu.blk.scales + size_t(first_e) * gu_s_s;
-        moe_bank_gate_up(d_x, H, gg, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_loop, I, &msc,
-                         TL, false, nullptr, BankRange{first_e, cnt, &gu_st});
+        moe_gate_up(d_x, H, gg, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_loop, I, &msc, TL,
+                    [&](MoeGateUp& p) { p.staged = &gu_st; p.bank = {first_e, cnt}; });
       }
       for (const auto& [first_e, cnt] : splits) {
         ExpertMat gd = w_dn;
@@ -6917,8 +6924,8 @@ void test_inkling2_moe() {
         gd.blk.rows = cnt * gd.N;
         gd.blk.data = w_dn.blk.data + size_t(first_e) * dn_d_s;
         gd.blk.scales = w_dn.blk.scales + size_t(first_e) * dn_s_s;
-        moe_bank_down(act_loop, I, gd, d_eidx, d_ew, R, top_k, H, I, y_fast, H, false, &msc, TL, nullptr, 0,
-                      {BankRange{first_e, cnt, &dn_st}, true});
+        moe_down(act_loop, I, gd, d_eidx, d_ew, R, top_k, H, I, y_fast, H, false, &msc, TL,
+                 [&](MoeDown& p) { p.staged = &dn_st; p.bank = {first_e, cnt}; p.defer_reduce = true; });
       }
       moe_sum_slots(msc.down_buf, d_ew, R, top_k, H, y_fast, false, TL.st, /*fast=*/true);
       moe_sum_slots(msc.down_buf, d_ew, R, top_k, H, y_slow, false, TL.st, /*fast=*/false);
@@ -7259,13 +7266,12 @@ void test_inkling2_moe() {
             float* raw_g = dev<float>(M_all * 2 * I);
             float* act_g = dev<float>(M_all * I);
             float* y_g = dev<float>(size_t(R) * H);
-            moe_bank_gate_up_grouped_nvfp4(d_x, H, w_gu, gu_gt, d_eidx, R, top_k, I, H,
-                                           MoeAct{FLYX_MOE_SITU, beta, lb}, false, raw_g, 2 * I, &sc_local, lm);
-            const int gtok = moe_bank_gate_up_grouped_nvfp4(d_x, H, w_gu, gu_gt, d_eidx, R, top_k, I, H,
-                                                            MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_g, I, &sc_local,
-                                                            lm);
-            moe_bank_down_grouped_nvfp4(act_g, I, nvfp4_down, dn_gt, d_eidx, d_ew, R, top_k, H, I, y_g, H, false,
-                                        &sc_local, lm, gtok);
+            moe_gate_up(d_x, H, with_table(w_gu, gu_gt), d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, false,
+                        raw_g, 2 * I, &sc_local, lm);
+            const int gtok = moe_gate_up(d_x, H, with_table(w_gu, gu_gt), d_eidx, R, top_k, I, H,
+                                         MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_g, I, &sc_local, lm);
+            moe_down(act_g, I, with_table(nvfp4_down, dn_gt), d_eidx, d_ew, R, top_k, H, I, y_g, H, false, &sc_local,
+                     lm, [&](MoeDown& p) { p.grouped = gtok; });
             const std::string gt_tag = std::string(kind_tag) + " R=37 G=" + std::to_string(G);
             expect_bits("grouped gate|up raw == unified " + gt_tag, down(raw_g, M_all * 2 * I),
                         down(raw_u, M_all * 2 * I));
@@ -7273,7 +7279,7 @@ void test_inkling2_moe() {
             expect_bits("grouped down == unified " + gt_tag, down(y_g, size_t(R) * H), down(y_u, size_t(R) * H));
             if (use_down16) {
               // Fused binary16 prefill routed sum + scalar-gated shared expert add through actual
-              // moe_bank_down_grouped_nvfp4 dispatch: in-place (x == input), out-of-place, internal multi-chunk
+              // moe_down dispatch: in-place (x == input), out-of-place, internal multi-chunk
               // (reusing down16 at offset 0), and multi-slice (matching moe.cpp slice loop).
               const std::mt19937 saved_rng = rng;
               seed("grouped_nvfp4_down16_shared", R, H, G);
@@ -7286,21 +7292,28 @@ void test_inkling2_moe() {
               shared_expert_add(x_ref, x_ref, d_srot, d_sexp, R, H, lm.st, y_g, &lm);
               const Vec want_sh = down(x_ref, size_t(R) * H);
               float* x_fused = up(s_in);
-              moe_bank_down_grouped_nvfp4(act_g, I, nvfp4_down, dn_gt, d_eidx, d_ew, R, top_k, H, I, nullptr, H, false,
-                                          &sc_local, lm, gtok, SharedExpertSum{x_fused, x_fused, d_srot, d_sexp});
+              moe_down(act_g, I, with_table(nvfp4_down, dn_gt), d_eidx, d_ew, R, top_k, H, I, nullptr, H, false,
+                       &sc_local, lm,
+                       [&](MoeDown& p) {
+                         p.grouped = gtok; p.shared = SharedExpertSum{x_fused, x_fused, d_srot, d_sexp};
+                       });
               expect_bits("grouped down16 shared fused in-place == unfused " + gt_tag, down(x_fused, size_t(R) * H),
                           want_sh);
               float* x_oop = dev<float>(size_t(R) * H);
-              moe_bank_down_grouped_nvfp4(act_g, I, nvfp4_down, dn_gt, d_eidx, d_ew, R, top_k, H, I, nullptr, H, false,
-                                          &sc_local, lm, gtok, SharedExpertSum{x_oop, d_sin, d_srot, d_sexp});
+              moe_down(act_g, I, with_table(nvfp4_down, dn_gt), d_eidx, d_ew, R, top_k, H, I, nullptr, H, false,
+                       &sc_local, lm,
+                       [&](MoeDown& p) { p.grouped = gtok; p.shared = SharedExpertSum{x_oop, d_sin, d_srot, d_sexp}; });
               expect_bits("grouped down16 shared fused out-of-place == unfused " + gt_tag, down(x_oop, size_t(R) * H),
                           want_sh);
               MoeScratch sc_chunk = sc_local;
               sc_chunk.group_rows = 19;
               sc_chunk.chunk_rows = 19;
               float* x_chunk = up(s_in);
-              moe_bank_down_grouped_nvfp4(act_g, I, nvfp4_down, dn_gt, d_eidx, d_ew, R, top_k, H, I, nullptr, H, false,
-                                          &sc_chunk, lm, gtok, SharedExpertSum{x_chunk, x_chunk, d_srot, d_sexp});
+              moe_down(act_g, I, with_table(nvfp4_down, dn_gt), d_eidx, d_ew, R, top_k, H, I, nullptr, H, false,
+                       &sc_chunk, lm,
+                       [&](MoeDown& p) {
+                         p.grouped = gtok; p.shared = SharedExpertSum{x_chunk, x_chunk, d_srot, d_sexp};
+                       });
               expect_bits("grouped down16 shared fused chunked == unfused " + gt_tag, down(x_chunk, size_t(R) * H),
                           want_sh);
               float* x_slice = up(s_in);
@@ -7309,9 +7322,11 @@ void test_inkling2_moe() {
               for (const auto& [r0, rc] : {std::pair{0, 19}, std::pair{19, R - 19}}) {
                 const size_t off = size_t(r0) * H;
                 const size_t pair0 = size_t(r0) * top_k;
-                moe_bank_down_grouped_nvfp4(act_g + pair0 * I, I, nvfp4_down, dn_gt, d_eidx + pair0, d_ew + pair0, rc,
-                                            top_k, H, I, nullptr, H, false, &sc_local, lm_slice, 0,
-                                            SharedExpertSum{x_slice + off, x_slice + off, d_srot, d_sexp + off});
+                moe_down(act_g + pair0 * I, I, with_table(nvfp4_down, dn_gt), d_eidx + pair0, d_ew + pair0, rc, top_k,
+                         H, I, nullptr, H, false, &sc_local, lm_slice,
+                         [&](MoeDown& p) {
+                           p.shared = SharedExpertSum{x_slice + off, x_slice + off, d_srot, d_sexp + off};
+                         });
               }
               expect_bits("grouped down16 shared fused sliced == unfused " + gt_tag, down(x_slice, size_t(R) * H),
                           want_sh);
@@ -7336,8 +7351,8 @@ void test_inkling2_moe() {
               gg.q = w_gu.q + size_t(first_e) * gu_q_s;
               gg.s = w_gu.s + size_t(first_e) * gu_s_s;
               if (gg.rs) gg.rs = w_gu.rs + first_e;
-              moe_bank_gate_up(d_x, H, gg, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_loop, I,
-                               &sc_local, lm, false, nullptr, BankRange{first_e, cnt, &gu_st});
+              moe_gate_up(d_x, H, gg, d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act_loop, I,
+                          &sc_local, lm, [&](MoeGateUp& p) { p.staged = &gu_st; p.bank = {first_e, cnt}; });
             }
             for (const auto& [first_e, cnt] : splits) {
               ExpertMat gd = nvfp4_down;
@@ -7345,8 +7360,8 @@ void test_inkling2_moe() {
               gd.q = nvfp4_down.q + size_t(first_e) * dn_q_s;
               gd.s = nvfp4_down.s + size_t(first_e) * dn_s_s;
               if (gd.rs) gd.rs = nvfp4_down.rs + first_e;
-              moe_bank_down(act_loop, I, gd, d_eidx, d_ew, R, top_k, H, I, y_fast, H, false, &sc_local, lm, nullptr, 0,
-                            {BankRange{first_e, cnt, &dn_st}, true});
+              moe_down(act_loop, I, gd, d_eidx, d_ew, R, top_k, H, I, y_fast, H, false, &sc_local, lm,
+                       [&](MoeDown& p) { p.staged = &dn_st; p.bank = {first_e, cnt}; p.defer_reduce = true; });
             }
             moe_sum_slots(sc_local.down_buf, d_ew, R, top_k, H, y_fast, false, lm.st, /*fast=*/true);
             moe_sum_slots(sc_local.down_buf, d_ew, R, top_k, H, y_slow, false, lm.st, /*fast=*/false);
@@ -7531,11 +7546,10 @@ void test_inkling2_moe() {
                   // Apart: gate and up raw into one [M, 2n] (shared staging and tasks, as moe.cpp runs them).
                   float* raw_s = dev<float>(M * 2 * n);
                   MoeStaged staged = MoeStaged::none;
-                  const int g_gu = moe_bank_gate_up_grouped_nvfp4(ps.x, H, wg, gt_g, ps.eidx, ps.rows, top_k, n, H,
-                                                                  acts[0], false, raw_s, 2 * n, &sc, lm, nullptr,
-                                                                  &staged, 0);
-                  moe_bank_gate_up_grouped_nvfp4(ps.x, H, wu, gt_u, ps.eidx, ps.rows, top_k, n, H, acts[0], false,
-                                                 raw_s + n, 2 * n, &sc, lm, nullptr, &staged, g_gu);
+                  const int g_gu = moe_gate_up(ps.x, H, with_table(wg, gt_g), ps.eidx, ps.rows, top_k, n, H, acts[0],
+                                               false, raw_s, 2 * n, &sc, lm, [&](MoeGateUp& p) { p.staged = &staged; });
+                  moe_gate_up(ps.x, H, with_table(wu, gt_u), ps.eidx, ps.rows, top_k, n, H, acts[0], false, raw_s + n,
+                              2 * n, &sc, lm, [&](MoeGateUp& p) { p.grouped = g_gu; p.staged = &staged; });
                   const Vec raw_apart = down(raw_s, M * 2 * n);
                   if (!own_rs) expect_bits("raw apart == stacked " + tag, raw_apart, down(raw_p, M * 2 * n));
                   for (size_t ai = 0; ai < kActs; ++ai) {
@@ -7549,8 +7563,9 @@ void test_inkling2_moe() {
                     if (down_check)
                       moe_down(act_apart, I, nvfp4_down, ps.eidx, ps.ew, ps.rows, top_k, H, I, y_u, H, false, &sc,
                                lm);
-                    const int gtok = moe_bank_gate_up_grouped_nvfp4(ps.x, H, wg, gt_g, ps.eidx, ps.rows, top_k, n, H,
-                                                                    a, true, act_fused, n, &sc, lm, &gt_u);
+                    const int gtok = moe_gate_up(ps.x, H, with_table(wg, gt_g), ps.eidx, ps.rows, top_k, n, H, a, true,
+                                                 act_fused, n, &sc, lm,
+                                                 [&](MoeGateUp& p) { p.W_up = with_table(wu, gt_u); });
                     const Vec fused = down(act_fused, M * n);
                     const std::string at = tag + " " + act_names[ai];
                     expect_bits("fused == apart + moe_act_rows " + at, fused, down(act_apart, M * n));
@@ -7575,8 +7590,8 @@ void test_inkling2_moe() {
                       const uint8_t** tb_d = dev<const uint8_t*>(size_t(E));
                       CK(cuda_copy(tb_d, hb_d.data(), size_t(E) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
                       const ExpertGroupTable gt_d{tb_d, 0, d_s_off, d_rs_off, 1, nvfp4_down.rs ? 1 : 0};
-                      moe_bank_down_grouped_nvfp4(act_fused, I, nvfp4_down, gt_d, ps.eidx, ps.ew, ps.rows, top_k, H,
-                                                  I, y_f, H, false, &sc, lm, gtok);
+                      moe_down(act_fused, I, with_table(nvfp4_down, gt_d), ps.eidx, ps.ew, ps.rows, top_k, H, I, y_f, H,
+                               false, &sc, lm, [&](MoeDown& p) { p.grouped = gtok; });
                       expect_bits("down after fused == unified " + at, down(y_f, size_t(ps.rows) * H),
                                   down(y_u, size_t(ps.rows) * H));
                       for (uint8_t* o : d_objs) cudaFree(o);
@@ -7938,14 +7953,14 @@ void test_inkling2_moe() {
         MoeStaged gu_staged = MoeStaged::none, dn_staged = MoeStaged::none;
         for (int at = 0; at < E; at += 3) {
           const int count = std::min(3, E - at);
-          moe_bank_gate_up(x_in, H, slice(w_gu, at, count, H), d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb},
-                           true, act_s, I, &banks, LB, false, nullptr, {at, count, &gu_staged});
+          moe_gate_up(x_in, H, slice(w_gu, at, count, H), d_eidx, R, top_k, I, H, MoeAct{FLYX_MOE_SITU, beta, lb}, true,
+                      act_s, I, &banks, LB, [&](MoeGateUp& p) { p.staged = &gu_staged; p.bank = {at, count}; });
           if (at == 0) CK(cudaMemset(x_in, 0xFF, size_t(R) * H * sizeof(float)));
         }
         for (int at = 0; at < E; at += 3) {
           const int count = std::min(3, E - at);
-          moe_bank_down(act_in, I, slice(nvfp4_down, at, count, I), d_eidx, d_ew, R, top_k, H, I, y_s, H, false,
-                        &banks, LB, nullptr, 0, {{at, count, &dn_staged}, true});
+          moe_down(act_in, I, slice(nvfp4_down, at, count, I), d_eidx, d_ew, R, top_k, H, I, y_s, H, false, &banks, LB,
+                   [&](MoeDown& p) { p.staged = &dn_staged; p.bank = {at, count}; p.defer_reduce = true; });
           if (at == 0) CK(cudaMemset(act_in, 0xFF, size_t(R) * top_k * I * sizeof(float)));
         }
         moe_sum_slots(banks.down_buf, d_ew, R, top_k, H, y_s, false, TL.st);
@@ -8484,7 +8499,8 @@ void test_inkling2_moe() {
       // rounds' bits (moe_mmq=0), which the rows alone are held to.
       const int mmq_grouped = moe_gate_up(dxg, HG, wgu, deig, RG, KG, IG, HG, MoeAct{FLYX_MOE_SITU, beta, lb}, true,
                                           d_act_g, IG, &sg, TL);
-      moe_down(d_act_g, IG, wdn, deig, dewg, RG, KG, HG, IG, d_y_g, HG, false, &sg, TL, nullptr, mmq_grouped);
+      moe_down(d_act_g, IG, wdn, deig, dewg, RG, KG, HG, IG, d_y_g, HG, false, &sg, TL,
+               [&](MoeDown& p) { p.grouped = mmq_grouped; });
       const Vec yg_mmq = down(d_y_g, size_t(RG) * HG);
       const KernelOptions* entry_opts = TL.opt;
       KernelOptions legacy_opts = opts(TL);
@@ -8492,7 +8508,8 @@ void test_inkling2_moe() {
       TL.opt = &legacy_opts;
       const int grouped = moe_gate_up(dxg, HG, wgu, deig, RG, KG, IG, HG, MoeAct{FLYX_MOE_SITU, beta, lb}, true,
                                       d_act_g, IG, &sg, TL);
-      moe_down(d_act_g, IG, wdn, deig, dewg, RG, KG, HG, IG, d_y_g, HG, false, &sg, TL, nullptr, grouped);
+      moe_down(d_act_g, IG, wdn, deig, dewg, RG, KG, HG, IG, d_y_g, HG, false, &sg, TL,
+               [&](MoeDown& p) { p.grouped = grouped; });
       TL.opt = entry_opts;
       const Vec yg = down(d_y_g, size_t(RG) * HG);
       expect(std::string("moe grouping of 300 experts moe_mmq vs moe_mmq=0 ") + name, yg_mmq, yg, 5e-5);
@@ -8511,7 +8528,7 @@ void test_inkling2_moe() {
           const int gp = moe_gate_up(dxg + size_t(p0) * HG, HG, wgu, deig + size_t(p0) * KG, 35, KG, IG, HG,
                                      MoeAct{FLYX_MOE_SITU, beta, lb}, true, d_act_g, IG, &sg, TL);
           moe_down(d_act_g, IG, wdn, deig + size_t(p0) * KG, dewg + size_t(p0) * KG, 35, KG, HG, IG, d_y_g, HG, false,
-                   &sg, TL, nullptr, gp);
+                   &sg, TL, [&](MoeDown& p) { p.grouped = gp; });
           const Vec yp = down(d_y_g, size_t(35) * HG);
           same &= std::memcmp(yp.data(), yg.data() + size_t(p0) * HG, size_t(35) * HG * sizeof(double)) == 0;
         }
@@ -9141,17 +9158,11 @@ void test_moe_prompt_fast() {
             CK(cudaMemset(d_ref, 0x55, size_t(M4) * cs.ld_out * sizeof(float)));
             CK(cudaMemset(d_o16, 0xAA, h16_elems * sizeof(uint16_t)));
             float* o16_ptr = reinterpret_cast<float*>(d_o16 + cs.half_off);
-            if (grouped) {
-              moe_w4a4_fast_grouped(false, true, d_a4, M4, w, gt, cs.N, K4, 1, MoeAct{}, false, d_ref, cs.ld_out, &sc4,
-                                    nt, LF, kMoeA4Terms, false, false, tile_rows);
-              moe_w4a4_fast_grouped(false, true, d_a4, M4, w, gt, cs.N, K4, 1, MoeAct{}, false, o16_ptr, cs.ld_out,
-                                    &sc4, nt, LF, kMoeA4Terms, false, true, tile_rows);
-            } else {
-              moe_w4a4(false, true, d_a4, M4, w, cs.N, K4, 1, MoeAct{}, false, d_ref, cs.ld_out, &sc4, nt, LF, false,
-                       tile_rows);
-              moe_w4a4(false, true, d_a4, M4, w, cs.N, K4, 1, MoeAct{}, false, o16_ptr, cs.ld_out, &sc4, nt, LF, true,
-                       tile_rows);
-            }
+            const ExpertMat w4 = grouped ? with_table(w, gt) : w;
+            moe_w4a4(false, true, d_a4, M4, w4, cs.N, K4, 1, MoeAct{}, false, d_ref, cs.ld_out, &sc4, nt, LF, false,
+                     tile_rows);
+            moe_w4a4(false, true, d_a4, M4, w4, cs.N, K4, 1, MoeAct{}, false, o16_ptr, cs.ld_out, &sc4, nt, LF, true,
+                     tile_rows);
             CK(cudaDeviceSynchronize());
             std::vector<float> href(size_t(M4) * cs.ld_out);
             std::vector<uint16_t> ho16(h16_elems);
@@ -9351,12 +9362,12 @@ void test_moe_prompt_fast() {
       got.push_back(down(y2, size_t(R2) * H));
       CK(cudaMemset(act2, 0, size_t(M2) * I * sizeof(float)));
       for (size_t b = 0; b < gu_banks.size(); ++b)
-        moe_bank_gate_up(d_x2, H, gu_banks[b], d_e2, R2, k2, I, H, MoeAct{FLYX_MOE_SITU, 0.6f, 0.1f}, true, act2, I,
-                         &s2, L, false, nullptr, {int(b) * 4, gu_banks[b].n_experts, nullptr});
+        moe_gate_up(d_x2, H, gu_banks[b], d_e2, R2, k2, I, H, MoeAct{FLYX_MOE_SITU, 0.6f, 0.1f}, true, act2, I, &s2, L,
+                    [&](MoeGateUp& p) { p.bank = {int(b) * 4, gu_banks[b].n_experts}; });
       got.push_back(down(act2, size_t(M2) * I));
       for (size_t b = 0; b < dn_banks.size(); ++b)
-        moe_bank_down(act2, I, dn_banks[b], d_e2, d_w2, R2, k2, H, I, y2, H, false, &s2, L, nullptr, 0,
-                      {{int(b) * 4, dn_banks[b].n_experts, nullptr}, true});
+        moe_down(act2, I, dn_banks[b], d_e2, d_w2, R2, k2, H, I, y2, H, false, &s2, L,
+                 [&](MoeDown& p) { p.bank = {int(b) * 4, dn_banks[b].n_experts}; p.defer_reduce = true; });
       moe_sum_slots(s2.down_buf, d_w2, R2, k2, H, y2, false, TL.st);
       got.push_back(down(y2, size_t(R2) * H));
       return got;
@@ -9538,9 +9549,13 @@ void test_moe_prompt_fast() {
         std::printf("  FAIL moe_nvfp4_act16_takes refused valid shape\n");
         ++g_fail;
       }
-      const int grp = moe_bank_gate_up_grouped_nvfp4_act16(
-          dx4, H4, mg, gt_g, de4, R4, tk4, I4, H4, MoeAct{ac.gateless ? FLYX_MOE_RELU2 : FLYX_MOE_SWIGLU}, d_act16, I4,
-          &s4, L4, ac.gateless ? nullptr : &gt_u, nullptr, 0, 1);
+      const int grp = moe_gate_up(dx4, H4, with_table(mg, gt_g), de4, R4, tk4, I4, H4,
+                                  MoeAct{ac.gateless ? FLYX_MOE_RELU2 : FLYX_MOE_SWIGLU}, true, nullptr, I4, &s4, L4,
+                                  [&](MoeGateUp& p) {
+                                    p.out16 = d_act16;
+                                    if (!ac.gateless) p.W_up = with_table(mu, gt_u);
+                                    p.terms = 1;
+                                  });
       // Gate 1 float64 reference on exact 1-term 4over6 quantized inputs for gate|up.
       std::vector<uint8_t> h_a4_gu(moe_a4_fast_bytes(R4, H4, 1));
       CK(cuda_copy(h_a4_gu.data(), s4.a4, h_a4_gu.size(), cudaMemcpyDeviceToHost));
@@ -9560,11 +9575,11 @@ void test_moe_prompt_fast() {
             want_act[size_t(p) * I4 + n] = ac.gateless ? ops::relu2(g) : ops::silu(g) * u;
           }
         }
-      expect("moe_w4a4_fast_grouped " + kind + " 4over6 act16 vs float64", got_act16, want_act, 1e-2);
+      expect("moe_w4a4 in groups " + kind + " 4over6 act16 vs float64", got_act16, want_act, 1e-2);
 
       for (const int terms : {1, 2}) {
-        moe_bank_down_grouped_nvfp4_act16(d_act16, I4, md, gt_d, de4, dew4, R4, tk4, H4, I4, dy4, H4, false, &s4, L4,
-                                          grp, {}, terms);
+        moe_down(nullptr, I4, with_table(md, gt_d), de4, dew4, R4, tk4, H4, I4, dy4, H4, false, &s4, L4,
+                 [&](MoeDown& p) { p.act16 = d_act16; p.grouped = grp; p.terms = terms; });
         std::vector<uint8_t> h_a4_dn(moe_a4_fast_bytes(M4, I4, terms));
         CK(cuda_copy(h_a4_dn.data(), s4.a4, h_a4_dn.size(), cudaMemcpyDeviceToHost));
         const Vec aq_dn = a4_values(h_a4_dn, M4, I4, terms);
@@ -9579,7 +9594,7 @@ void test_moe_prompt_fast() {
               want_y[size_t(r) * H4 + n] += w_e * acc;
             }
           }
-        expect("moe_w4a4_fast_grouped down after " + kind + " " + std::to_string(terms) + "-term act16 vs float64",
+        expect("moe_w4a4 in groups down after " + kind + " " + std::to_string(terms) + "-term act16 vs float64",
                down(dy4, size_t(R4) * H4), want_y, 2e-4);
         if (ac.gateless) {
           // fusion=0 where moe_act16 applies (regions/moe.cpp): the raw up rows, relu^2 by moe_act_rows,
@@ -9587,12 +9602,12 @@ void test_moe_prompt_fast() {
           float *d_raw = dev<float>(size_t(M4) * 2 * I4), *d_actf = dev<float>(size_t(M4) * I4),
                 *dyu = dev<float>(size_t(R4) * H4);
           const MoeAct relu2_act{FLYX_MOE_RELU2};
-          const int grp_u = moe_bank_gate_up_grouped_nvfp4(dx4, H4, mg, gt_g, de4, R4, tk4, I4, H4, relu2_act, false,
-                                                           d_raw, 2 * I4, &s4, L4, nullptr, nullptr, 0, 1);
+          const int grp_u = moe_gate_up(dx4, H4, with_table(mg, gt_g), de4, R4, tk4, I4, H4, relu2_act, false, d_raw,
+                                        2 * I4, &s4, L4, [&](MoeGateUp& p) { p.terms = 1; });
           moe_act_rows(d_raw, 2 * I4, I4, relu2_act, de4, d_actf, I4, M4, L4.st, false);
           round_rows_bf16(d_actf, I4, I4, M4, L4.st);
-          moe_bank_down_grouped_nvfp4(d_actf, I4, md, gt_d, de4, dew4, R4, tk4, H4, I4, dyu, H4, false, &s4, L4, grp_u,
-                                      {}, terms);
+          moe_down(d_actf, I4, with_table(md, gt_d), de4, dew4, R4, tk4, H4, I4, dyu, H4, false, &s4, L4,
+                   [&](MoeDown& p) { p.grouped = grp_u; p.terms = terms; });
           CK(cudaDeviceSynchronize());
           const bool same_act = down(d_actf, size_t(M4) * I4) == got_act16;
           const bool same_y = down(dyu, size_t(R4) * H4) == down(dy4, size_t(R4) * H4);

@@ -23,6 +23,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "bench/microbench/bench.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 using namespace flyx::cuda;
 using namespace flyx::bench;
@@ -419,11 +420,11 @@ std::vector<Op> ops() {
                 if (R > FLYX_MAX_ROWS) sc.down16 = reinterpret_cast<__half*>(sc.down_buf);
                 const BankRange bank{0, E};
                 if (down)
-                  moe_bank_down(x->act, I, W, x->eidx, x->ew, R, K, H, I, y, H, false, &sc, L, nullptr, 0,
-                                {bank, true});
+                  moe_down(x->act, I, W, x->eidx, x->ew, R, K, H, I, y, H, false, &sc, L,
+                           [&](MoeDown& p) { p.bank = bank; p.defer_reduce = true; });
                 else
-                  moe_bank_gate_up(in, H, W, x->eidx, R, K, I, H, MoeAct{FLYX_MOE_SITU, 4.f, 25.f}, true, x->act, I,
-                                   &sc, L, false, nullptr, bank);
+                  moe_gate_up(in, H, W, x->eidx, R, K, I, H, MoeAct{FLYX_MOE_SITU, 4.f, 25.f}, true, x->act, I, &sc, L,
+                              [&](MoeGateUp& p) { p.bank = bank; });
               };
             },
             ram ? 4096 : 32768);

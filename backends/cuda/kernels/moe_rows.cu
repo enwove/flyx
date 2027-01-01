@@ -350,14 +350,6 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-bool stage_inputs(MoeStaged* staged, MoeStaged kind, int rc, int rows) {
-  if (!staged) return true;
-  const bool whole = rc == rows;
-  if (whole && *staged == kind) return false;
-  *staged = whole ? kind : MoeStaged::none;
-  return true;
-}
-
 void moe_stage_q8(const float* x, int ldx, int K, int rows, const MoeScratch& sc, bool mins, cudaStream_t st) {
   if (mins) k_moe_stage_q8<true><<<rows, 256, 0, st>>>(x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
   else k_moe_stage_q8<false><<<rows, 256, 0, st>>>(x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
@@ -437,38 +429,30 @@ void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act
   kernel<<<pairs, 256, 0, st>>>(visit, act, ld_act, K, sc.q8_a, sc.q8_d, sums ? sc.q8_s : nullptr, act_limit);
 }
 
-// The weighted sum of a chunk's down pairs: k_moe_weighted_sum, or (option moe_q8_fast, prompt passes) its float4
-// form, the same FMAs in the same order four columns a thread; pdl: as a programmatic dependent (packed_pdl).
-// down16 (option moe_pairs_f16): the pairs in binary16 there instead of down_buf's float32.  bias [E, H] (null: none):
-// the experts' down biases, eidx the chunk's pairs' experts; k_moe_weighted_sum's BIAS instance alone adds them, on
-// float32 pairs (a layer with down biases keeps those: moe_layer).
-void launch_weighted_sum(const float* down_buf, const float* ew, int rows, int top_k, int H, float* out,
-                         int ld_out, bool accumulate, const Launch& L, bool pdl,
-                         const __half* down16, const int* eidx, const float* bias) {
-  if (bias && down16) throw std::logic_error("moe_down: down biases on binary16 pairs");
-  const float* src = down16 ? reinterpret_cast<const float*>(down16) : down_buf;
-  const bool vec4 = !bias && opts(L).moe_q8_fast && !L.round_rows && top_k <= kMoeRouteMaxTopK && (H & 3) == 0 &&
-                    (ld_out & 3) == 0 && (reinterpret_cast<uintptr_t>(src) & (down16 ? 7u : 15u)) == 0 &&
-                    (reinterpret_cast<uintptr_t>(out) & 15u) == 0;
-  const int acc = int(accumulate);
-  if (vec4) {
-    const int H4 = H >> 2;
-    const dim3 grid(ceil_div(H4, 256), rows);
-    auto kernel = down16 ? k_moe_weighted_sum_vec4<true> : k_moe_weighted_sum_vec4<false>;
-    if (pdl) launch_dependent(kernel, grid, dim3(256), L, src, ew, top_k, H4, out, ld_out >> 2, acc);
-    else kernel<<<grid, 256, 0, L.st>>>(src, ew, top_k, H4, out, ld_out >> 2, acc);
-  } else {
-    const dim3 grid(ceil_div(H, 256), rows);
-    auto kernel = bias ? weighted_sum_kernel(bias) : down16 ? k_moe_weighted_sum<true> : k_moe_weighted_sum<false>;
-    if (pdl) launch_dependent(kernel, grid, dim3(256), L, src, ew, top_k, H, out, ld_out, acc, eidx, bias);
-    else kernel<<<grid, 256, 0, L.st>>>(src, ew, top_k, H, out, ld_out, acc, eidx, bias);
-  }
-}
-
-void weighted_sum(const float* down_buf, const float* ew, int rows, int top_k, int H, float* out, int ld_out,
-                  bool accumulate, const int* eidx, const float* bias, cudaStream_t st) {
-  weighted_sum_kernel(bias)<<<dim3(ceil_div(H, 256), rows), 256, 0, st>>>(down_buf, ew, top_k, H, out, ld_out,
-                                                                         int(accumulate), eidx, bias);
+// k_moe_weighted_sum, or (option moe_q8_fast, prompt passes) its float4 form, the same FMAs in the same order four
+// columns a thread.  down16 (option moe_pairs_f16): the pairs in binary16 there instead of down_buf's float32.  Down
+// biases: k_moe_weighted_sum's BIAS instance alone adds them, on float32 pairs (a layer with them keeps those:
+// moe_layer).
+void sum_pairs(const MoeDown& p, const MoeScratch& sc, const Launch& L, bool dependent) {
+  const __half* down16 = sc.down16;
+  if (const SharedExpertSum& s = p.shared)
+    return moe_sum_slots_shared(sc.down_buf, p.ew, p.rows, p.top_k, p.H, s.x, s.input, s.router, s.expert, L, down16);
+  if (p.bias && down16) throw std::logic_error("moe_down: down biases on binary16 pairs");
+  const float* src = down16 ? reinterpret_cast<const float*>(down16) : sc.down_buf;
+  const bool vec4 = !p.bias && opts(L).moe_q8_fast && !L.round_rows && p.top_k <= kMoeRouteMaxTopK && p.H % 4 == 0 &&
+                    p.ld_out % 4 == 0 && (reinterpret_cast<uintptr_t>(src) & (down16 ? 7u : 15u)) == 0 &&
+                    (reinterpret_cast<uintptr_t>(p.out) & 15u) == 0;
+  const int acc = int(p.accumulate);
+  const auto launch = [&](auto kernel, int width, auto... args) {
+    const dim3 grid(ceil_div(width, 256), p.rows);
+    if (dependent) launch_dependent(kernel, grid, dim3(256), L, src, p.ew, p.top_k, width, p.out, args...);
+    else kernel<<<grid, 256, 0, L.st>>>(src, p.ew, p.top_k, width, p.out, args...);
+  };
+  if (vec4)
+    launch(down16 ? k_moe_weighted_sum_vec4<true> : k_moe_weighted_sum_vec4<false>, p.H / 4, p.ld_out / 4, acc);
+  else
+    launch(p.bias ? weighted_sum_kernel(p.bias) : down16 ? k_moe_weighted_sum<true> : k_moe_weighted_sum<false>, p.H,
+           p.ld_out, acc, p.eidx, p.bias);
 }
 
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,

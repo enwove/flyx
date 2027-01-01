@@ -531,7 +531,7 @@ void launch_moe_bf16_pass(const bf16* xa, const bf16* W, int N, int K, float* ou
 bool moe_bf16_pass_takes(int K) { return K > 0 && K % 32 == 0; }
 
 void moe_bf16_pass(bool is_down, const bf16* xa, const ExpertMat& W, int N, int K, const MoeScratch& sc, int max_tiles,
-                   int top_k, float* out, int ld_out, const Launch& L, const ExpertGroupTable* gt) {
+                   int top_k, float* out, int ld_out, const Launch& L) {
   // By default 64 x 128 tiles in k-tiles of 64 (7) where the GPU's table says moe_bf16_k64, else in 2 stages of 32
   // (0).  26B-A4B's experts in passes of 100 to 8192 rows (cuda_bench moe_prefill bf16, gate|up and down), 7 in 0's
   // time: 0.65-0.83 on the RTX PRO 6000 and 0.74-0.81 on the L40S, whose tables say it; on the H100 SXM 0.92-0.97 up
@@ -545,7 +545,7 @@ void moe_bf16_pass(bool is_down, const bf16* xa, const ExpertMat& W, int N, int 
   grp.n_tasks = sc.n_tasks;
   grp.pairs = sc.pairs;
   grp.rs = W.rs;
-  if (gt) grp.gt = *gt;
+  grp.gt = W.table;
   grp.top_k = top_k;
   grp.down = is_down ? 1 : 0;
   tc_dispatch<false>(cfg, K, [&](auto c) {

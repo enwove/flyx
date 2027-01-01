@@ -4,6 +4,7 @@
 // GPU's own bits where visits stay on it (other block types, refused, late or busy); the mailbox's
 // slot-reuse, timeout and preemption-safety behavior unchanged.  Gateless MXFP4 experts: the GPU's bits on either side.
 #include "tests/backends/cuda/op_test.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/kernels/expert_groups.h"
@@ -658,7 +659,8 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
   KernelOptions rounds;
   const Launch paired = paired_rounds(dtype, &rounds);
   moe_stage_q8(x, ldx, K, R, sc, moe_q8_mins(w), TL.st);
-  moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, fused, want_d, ld, &sc, paired, true);
+  moe_gate_up(x, ldx, w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, fused, want_d, ld, &sc, paired,
+              [&](MoeGateUp& p) { p.q8_ready = true; });
   CK(cudaDeviceSynchronize());
   const auto want = fetch(want_d, size_t(M) * ld);
   const bool mode_answered =
@@ -762,8 +764,8 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     a.visit = b.visit;
     a.ids_out = b.ids;
     hybrid_publish(a, L.st);
-    moe_bank_gate_up(x, ldx, w, b.ids, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, fused, b.out, ld, &b.sc, L,
-                     true, nullptr, R > 1 ? BankRange{0, E} : BankRange{});
+    moe_gate_up(x, ldx, w, b.ids, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, fused, b.out, ld, &b.sc, L,
+                [&](MoeGateUp& p) { p.q8_ready = true; p.bank = R > 1 ? BankRange{0, E} : BankRange{}; });
     hybrid_wait(b.box, b.visit, wait_us, L.st);
     const ExpertMat blocks = nvfp4_q8_view(w);  // NVFP4's planes as the q8 rounds' blocks; GGML ones as they are
     HybridFinish f;
@@ -1046,7 +1048,8 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   CK(cudaDeviceSynchronize());
   const auto x_q8_a = fetch(sc.q8_a, size_t(R) * K);
   const auto x_q8_d = fetch(sc.q8_d, size_t(R) * (K / 32));
-  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc, paired, true);
+  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc, paired,
+              [&](MoeGateUp& p) { p.q8_ready = true; });
   moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
   CK(cudaDeviceSynchronize());
   const auto want_slots = fetch(sc.down_buf, size_t(M) * H);
@@ -1120,10 +1123,10 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
 
     const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
     const int grouped =
-        moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc,
-                         paired, true, nullptr, every);
-    moe_bank_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired, nullptr, grouped,
-                  {every, true});
+        moe_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc, paired,
+                    [&](MoeGateUp& p) { p.q8_ready = true; p.bank = every; });
+    moe_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired,
+             [&](MoeDown& p) { p.grouped = grouped; p.bank = every; p.defer_reduce = true; });
     hybrid_wait(box, visit, late ? 10 : 500000, TL.st);
     const int pairs = std::min(M, kHybridMaxJobs * R);
     {
@@ -1186,8 +1189,8 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
         auto start = std::chrono::steady_clock::now();
         moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
         if (k == 0) {
-          moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc,
-                      paired, true);
+          moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc, paired,
+                      [&](MoeGateUp& p) { p.q8_ready = true; });
           moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired);
         } else {
           run();
@@ -1355,11 +1358,13 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
   const Launch paired = paired_rounds(gate_dtype, &rounds);
   moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w) || moe_q8_mins(up_e.w), TL.st);
   if (can_fuse) {
-    moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, true, want_d, ld, &sc, paired, true, nullptr, nullptr,
-                &up_e.w);
+    moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, true, want_d, ld, &sc, paired,
+                [&](MoeGateUp& p) { p.W_up = up_e.w; p.q8_ready = true; });
   } else {
-    moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, false, want_d, ld, &sc, paired, true);
-    moe_gate_up(x, K, up_e.w, eidx, R, top_k, I, K, MoeAct{}, false, want_d + I, ld, &sc, paired, true);
+    moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, false, want_d, ld, &sc, paired,
+                [&](MoeGateUp& p) { p.q8_ready = true; });
+    moe_gate_up(x, K, up_e.w, eidx, R, top_k, I, K, MoeAct{}, false, want_d + I, ld, &sc, paired,
+                [&](MoeGateUp& p) { p.q8_ready = true; });
   }
   CK(cudaDeviceSynchronize());
   const auto want = fetch(want_d, size_t(M) * ld);
@@ -1423,13 +1428,13 @@ void hybrid_separate_round_case(int gate_dtype, int up_dtype, int R, bool fused,
 
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
   if (can_fuse) {
-    moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{}, true, got_d, ld, &sc, paired, true, nullptr,
-                     every, nullptr, &up_e.w);
+    moe_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{}, true, got_d, ld, &sc, paired,
+                [&](MoeGateUp& p) { p.W_up = up_e.w; p.q8_ready = true; p.bank = every; });
   } else {
-    moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{}, false, got_d, ld, &sc, paired, true, nullptr,
-                     every);
-    moe_bank_gate_up(x, K, up_e.w, ids_out, R, top_k, I, K, MoeAct{}, false, got_d + I, ld, &sc, paired, true, nullptr,
-                     every);
+    moe_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{}, false, got_d, ld, &sc, paired,
+                [&](MoeGateUp& p) { p.q8_ready = true; p.bank = every; });
+    moe_gate_up(x, K, up_e.w, ids_out, R, top_k, I, K, MoeAct{}, false, got_d + I, ld, &sc, paired,
+                [&](MoeGateUp& p) { p.q8_ready = true; p.bank = every; });
   }
   hybrid_wait(box, visit, late ? 10 : 500000, TL.st);
   if (can_fuse) {
@@ -1585,8 +1590,8 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   CK(cudaDeviceSynchronize());
   const auto x_q8_a = fetch(sc.q8_a, size_t(R) * K);
   const auto x_q8_d = fetch(sc.q8_d, size_t(R) * (K / 32));
-  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, true, act, I, &sc, paired, true, nullptr, nullptr,
-              &up_e.w);
+  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{}, true, act, I, &sc, paired,
+              [&](MoeGateUp& p) { p.W_up = up_e.w; p.q8_ready = true; });
   moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
   CK(cudaDeviceSynchronize());
   const auto want_slots = fetch(sc.down_buf, size_t(M) * H);
@@ -1666,10 +1671,10 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
   hybrid_publish(pub, TL.st);
 
   const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
-  const int grouped = moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{}, true, act, I, &sc, paired,
-                                       true, nullptr, every, nullptr, &up_e.w);
-  moe_bank_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired, nullptr, grouped,
-                {every, true});
+  const int grouped = moe_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{}, true, act, I, &sc, paired,
+                                  [&](MoeGateUp& p) { p.W_up = up_e.w; p.q8_ready = true; p.bank = every; });
+  moe_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired,
+           [&](MoeDown& p) { p.grouped = grouped; p.bank = every; p.defer_reduce = true; });
   hybrid_wait(box, visit, late ? 10 : 500000, TL.st);
   const int pairs = std::min(M, kHybridMaxJobs * R);
   {
@@ -1848,7 +1853,8 @@ void hybrid_mode_switch_case(int dtype, int R) {
   CK(cudaDeviceSynchronize());
   const auto x_q8_a = fetch(sc.q8_a, size_t(R) * K);
   const auto x_q8_d = fetch(sc.q8_d, size_t(R) * (K / 32));
-  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc, paired, true);
+  moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc, paired,
+              [&](MoeGateUp& p) { p.q8_ready = true; });
   moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, want_out_d, H, false, &sc, paired);
   CK(cudaDeviceSynchronize());
   const auto want_out = fetch(want_out_d, size_t(R) * H);
@@ -1943,8 +1949,8 @@ void hybrid_mode_switch_case(int dtype, int R) {
     pub.ids_out = ids_out;
     hybrid_publish(pub, TL.st);
 
-    const int grouped = moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true,
-                                         act, I, &sc, paired, true, nullptr, every);
+    const int grouped = moe_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act,
+                                    I, &sc, paired, [&](MoeGateUp& p) { p.q8_ready = true; p.bank = every; });
     if (!use_down) {
       hybrid_wait(box, visit, 500000, TL.st);
       const ExpertMat blocks = nvfp4_q8_view(gate.w);
@@ -1969,8 +1975,8 @@ void hybrid_mode_switch_case(int dtype, int R) {
       hybrid_finish(fin, dtype, true, pairs, TL.st);
       moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired);
     } else {
-      moe_bank_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired, nullptr, grouped,
-                    {every, true});
+      moe_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired,
+               [&](MoeDown& p) { p.grouped = grouped; p.bank = every; p.defer_reduce = true; });
       hybrid_wait(box, visit, 500000, TL.st);
       {
         const ExpertMat blocks = nvfp4_q8_view(gate.w);
@@ -2245,14 +2251,16 @@ void hybrid_gateless_case(int R, float limit) {
     int grouped;
     if (defer) {
       const auto q8 = moe_q8_out_in(act, M, I, false);
-      grouped = moe_bank_gate_up_q8out(x, K, ups.w, ids_in, R, top_k, I, K, relu2, q8, &sc, L, true, bank);
+      grouped = moe_gate_up(x, K, ups.w, ids_in, R, top_k, I, K, relu2, true, nullptr, I, &sc, L,
+                            [&](MoeGateUp& p) { p.out_q8 = q8; p.q8_ready = true; p.bank = bank; });
       staged = moe_down_scratch(sc, q8, M, I);
     } else {
-      grouped = moe_bank_gate_up(x, K, ups.w, ids_in, R, top_k, I, K, relu2, false, act, I, &sc, L, true, nullptr, bank);
+      grouped = moe_gate_up(x, K, ups.w, ids_in, R, top_k, I, K, relu2, false, act, I, &sc, L,
+                            [&](MoeGateUp& p) { p.q8_ready = true; p.bank = bank; });
       swiglu_moe_q8(act, I, I, M, sc, false, TL.st, FLYX_MOE_RELU2, limit);
     }
-    moe_bank_down(act, I, down.w, ids_in, ew, R, top_k, H, I, out, H, false, &staged, L, nullptr, grouped, {bank, defer},
-                  nullptr, true);
+    moe_down(act, I, down.w, ids_in, ew, R, top_k, H, I, out, H, false, &staged, L,
+             [&](MoeDown& p) { p.q8_ready = true; p.grouped = grouped; p.bank = bank; p.defer_reduce = defer; });
   };
   moe_stage_q8(x, K, K, R, sc, false, TL.st);
   CK(cudaDeviceSynchronize());
@@ -2597,7 +2605,8 @@ void test_hybrid_gate_up() {
     KernelOptions rounds;
     const Launch paired = paired_rounds(FLYX_DT_GGML_Q8_0, &rounds);
     moe_stage_q8(x, K, K, R, sc, moe_q8_mins(w), TL.st);
-    moe_gate_up(x, K, w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, want_d, I, &sc, paired, true);
+    moe_gate_up(x, K, w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, want_d, I, &sc, paired,
+                [&](MoeGateUp& p) { p.q8_ready = true; });
     CK(cudaDeviceSynchronize());
     const auto want = fetch(want_d, size_t(M) * I);
     const auto x_f64 = q8_inputs_f64(fetch(sc.q8_a, size_t(R) * K), fetch(sc.q8_d, size_t(R) * (K / 32)), R, K);
@@ -2692,8 +2701,8 @@ void test_hybrid_gate_up() {
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
     moe_stage_q8(x, K, K, R, sc, moe_q8_mins(w), st);
     hybrid_publish(pub, st);
-    moe_bank_gate_up(x, K, w, pub_ids, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, out_d, I, &sc, L,
-                     true, nullptr, BankRange{0, E});
+    moe_gate_up(x, K, w, pub_ids, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, out_d, I, &sc, L,
+                [&](MoeGateUp& p) { p.q8_ready = true; p.bank = {0, E}; });
     hybrid_wait(box, visit, kWakeStallMs * 1000, st);
     hybrid_finish(fin, FLYX_DT_GGML_Q8_0, true, M, st);
     CK(cudaStreamEndCapture(st, &graph));
