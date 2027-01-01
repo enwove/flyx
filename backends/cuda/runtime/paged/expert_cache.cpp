@@ -52,7 +52,7 @@ Image image_of(uint8_t* base, const ExpertCache& c) {
 size_t due_at(int experts) { return aligned(size_t(experts) * sizeof(int32_t)); }
 size_t layer_image_bytes(int experts) { return due_at(experts) + aligned(size_t(experts) * sizeof(uint32_t)); }
 
-// Room for evictions in one pass. Fills into vacant slots need no staging.
+// Room for evictions in one batch of layer visits. Fills into vacant slots need no staging.
 // Three for every two layers: docs/design/weight-offload.md, "Why these defaults".
 int room_experts(const ExpertCache& c) { return std::max(8, int(c.layers.size()) * 3 / 2); }
 

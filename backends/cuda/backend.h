@@ -2488,6 +2488,20 @@ struct StagedX {
   bool i8_row = false;
 };
 
+// One batch of outstanding moves per shared expert cache. Only the device knows which routes miss on replay.
+class ExpertMoves {
+ public:
+  void reserve(const ExpertCacheTables& t, int pairs, const SideStream& out, cudaStream_t st);
+  void finish(const SideStream& out, cudaStream_t st);
+
+ private:
+  struct Batch {
+    std::vector<const ExpertCacheTables*> layers;
+    int reserved = 0;
+  };
+  std::map<const ExpertCacheHead*, Batch> pending_;
+};
+
 // Pass-local host counters for Inkling-2 Block Attention Residuals / loop passes (compile-time constants per node,
 // safe during CUDA graph capture).
 struct ResState {
@@ -2497,8 +2511,7 @@ struct ResState {
   PendingPostConv pending{};         // deferred post_conv to fuse into next sublayer
   bool expert_work = false;          // this pass forked onto expert_side and must rejoin before leaving capture
   bool ahead_work = false;           // ... onto ahead_side, likewise
-  // The layers whose expert cache copies this pass forked onto experts_in and experts_out, likewise (settle_experts).
-  std::vector<const flyx::cuda::ExpertCacheTables*> experts_moving;
+  ExpertMoves experts_moving;         // copies forked onto experts_in and experts_out
   bool fold_work = false;            // ... onto fold_side (a commit's ShortConv windows), likewise
   // forward_nodes' round on a session with PLE rows off the device: its embedding begins their reads (begin_round),
   // and the pass's end joins any it did not use (end_pass), so that a capture ends joined.
@@ -2752,10 +2765,8 @@ void forward_target(const Pass& ps, int copy_prefix = 0);
 // only {x_cur, res_n, prelude_n, loop_n} across segments in *carry (resume = false on the first segment, true after).
 void forward_segment(const Pass& ps, size_t begin, size_t end, int copy_prefix, ResState* carry, bool resume);
 void draft_step_range(const Pass& ps, int start, int end);
-// Whether the pass's layers move the experts their caches miss and give up on streams beside its own, until
-// settle_experts: the pass's stream follows those copies, then the experts take their slots (ResState::experts_moving).
+// Whether the pass moves experts on streams beside its own (ResState::experts_moving).
 bool experts_move_beside(const Pass& ps);
-void settle_experts(const Pass& ps);
 // The context step on the rows a round of ps.s's own kept the taps of (flyx_seq::KeptTaps; Pass::kept_chunks,
 // Pass::kept_rows), but the last `leave` positions, in the pass's row buffers before its own rows fill them;
 // settle_kept: every such row but the last `leave`, out of a round.  beside: a round's on its side stream

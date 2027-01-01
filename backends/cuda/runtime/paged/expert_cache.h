@@ -129,8 +129,8 @@ class ExpertCacheTurn {
 // The launches a round of `mtp_steps` draft steps makes of the MoE blocks whose decode rounds may run the cache: the
 // blocks of every layer that takes it, whatever the bound plan leaves its cold experts to, or only those of the layers
 // the bound plan gives one.  A block launches once a round, an MTP's (drafter_expert_layer's) once a draft step.  Each
-// launch adds at most kExpertCacheKernels kernels (the plan, the copies in and out, the two that settle them, and the
-// grouping that a routing ahead of its layer's mixer leaves to a launch of its own) and kExpertCacheForks branches.
+// launch needs at most kExpertCacheKernels kernels (plan, copies in and out, two to settle and a grouping after
+// routing ahead) and kExpertCacheForks branches. graph_keep also counts splits of previously captured batches.
 // A split can also stage the CPU rows, publish and wait, separate the activation and pair grouping,
 // and finish late experts on the GPU. A latent block can fork the handoff and GPU products onto the eviction
 // stream after projecting the side rows, then rejoin the main stream before finishing late pairs.

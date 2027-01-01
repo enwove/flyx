@@ -26,6 +26,7 @@
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "backends/cuda/runtime/paged/vmm.h"
+#include "backends/cuda/runtime/side_stream.h"
 #include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/drafter_kv.h"
 #include "core/plan/dense_offload.h"
@@ -10706,60 +10707,76 @@ void test_expert_cache_beside_forks() {
   prepare_expert_cache();
   uint8_t* scratch = nullptr;
   CK(cudaMalloc(&scratch, 4096));
-  ExpertCacheTables t;
-  t.head = reinterpret_cast<ExpertCacheHead*>(scratch);
-  t.moves = reinterpret_cast<ExpertCacheMove*>(scratch + 1024);
-  t.room = scratch;
-  t.experts = t.most_slots = 8;
-  t.bytes = size_t(1) << 20;
-  t.ahead = t.bytes / 2;
+  ExpertCacheTables layers[kBlocks];
+  for (int i = 0; i < kBlocks; ++i) {
+    auto& t = layers[i];
+    t.head = reinterpret_cast<ExpertCacheHead*>(scratch);
+    t.moves = reinterpret_cast<ExpertCacheMove*>(scratch + 1024);
+    t.room = scratch;
+    t.layer = i;
+    t.experts = 4;
+    t.most_slots = 8;
+    t.bytes = size_t(1) << 20;
+    t.ahead = t.bytes / 2;
+  }
   const int* ids = reinterpret_cast<const int*>(scratch + 3072);
   cudaStream_t st = nullptr;
   SideStream in, out;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   for (SideStream* side : {&in, &out}) create_side(side);
-  const auto follow = [](cudaStream_t after, cudaEvent_t e, cudaStream_t before) {
-    CK(cudaEventRecord(e, before));
-    CK(cudaStreamWaitEvent(after, e, 0));
+  struct Visit {
+    int layer, pairs;
   };
-  size_t inline_forks = 0;
-  for (bool early : {false, true}) {
+  const auto capture = [&](int room, bool early, std::initializer_list<Visit> visits, int batches) {
+    for (auto& t : layers) t.room_experts = room;
+    ExpertMoves moves;
     cudaGraph_t graph = nullptr;
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-    for (int b = 0; b < kBlocks; ++b) {
-      expert_cache_plan(t, ids, 2, {st});
-      follow(in.st, in.fork, st);
+    for (const auto& [layer, pairs] : visits) {
+      const auto& t = layers[layer];
+      moves.reserve(t, pairs, out, st);
+      expert_cache_plan(t, ids, pairs, {st});
+      fork_side(in, st);
       expert_cache_in(t, in.st);
+      end_side(in);
       if (early) {
         CK(cudaMemsetAsync(scratch + 3584, 0, 16, st));  // side projection
-        follow(out.st, out.fork, st);
+        fork_side(out, st);
         CK(cudaMemsetAsync(scratch + 3632, 0, 16, st));  // mixer
       }
       const cudaStream_t products = early ? out.st : st;
       CK(cudaMemsetAsync(scratch + 3600, 0, 16, products));
       CK(cudaMemsetAsync(scratch + 3616, 0, 16, products));
       if (early) {
-        follow(st, out.join, out.st);
+        end_side(out);
+        join_side(out, st);
         CK(cudaMemsetAsync(scratch + 3648, 0, 16, st));  // late pairs
       }
-      follow(out.st, out.fork, st);
-      follow(out.st, in.join, in.st);
+      fork_side(out, st);
+      join_side(in, out.st);
       expert_cache_out(t, out.st);
+      CK(cudaMemsetAsync(scratch + 3664, 0, 16, st));  // sum beside the writeback
     }
-    follow(st, out.join, out.st);
-    expert_cache_settle(t, st);
+    moves.finish(out, st);
     CK(cudaStreamEndCapture(st, &graph));
-    const size_t forks = graph_size(graph, graph_prices(120)).forks;
+    const GraphSize size = graph_size(graph, graph_prices(120));
+    EXPECT(size.kernels == 3 * visits.size() + 2 * batches);  // plan, in, out and two launches per settlement
     const size_t budget = kExpertCacheForks + (early ? kExpertCacheSplitForks : 0);
-    EXPECT(forks <= budget * kBlocks);
-    if (early) {
-      EXPECT(forks > inline_forks);
-    } else {
-      EXPECT(forks >= (kExpertCacheForks - 1) * kBlocks);
-      inline_forks = forks;
-    }
+    EXPECT(size.forks <= budget * visits.size());
     (void)cudaGraphDestroy(graph);
+    return size.forks;
+  };
+  const std::initializer_list<Visit> visits = {{0, 2}, {1, 2}, {2, 2}, {3, 2}, {4, 2}, {5, 2}};
+  for (int room : {1, 4, 12}) {
+    const int batches = kBlocks / std::max(1, room / 2);
+    const size_t inline_forks = capture(room, false, visits, batches);
+    EXPECT(inline_forks >= (kExpertCacheForks - 1) * kBlocks);
+    EXPECT(capture(room, true, visits, batches) > inline_forks);
   }
+  // Cache A fits layers 0 and 1 exactly (five pairs can name only four experts). Layer 2 starts a new batch
+  // in A alone. Cache B fits layers 3 and 4 together but must settle before the second visit to 4.
+  layers[3].head = layers[4].head = layers[0].head + 1;
+  capture(8, false, {{0, 5}, {3, 2}, {1, 4}, {2, 1}, {4, 2}, {5, 4}, {4, 2}}, 4);
   for (SideStream* side : {&in, &out}) destroy_side(*side);
   (void)cudaStreamDestroy(st);
   (void)cudaFree(scratch);

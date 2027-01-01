@@ -6,7 +6,7 @@
 // its routes keep warm.  An expert that leaves the device without a host copy takes the host place of the one that
 // comes in: every expert has one home, and the host places hold the experts the slots do not.
 //
-// A visit of a layer launches four steps, and a pass's end a fifth:
+// A visit of a layer launches four steps, and the end of a batch of visits a fifth:
 //   plan     after the router: a missing expert gets a place in the cache's room, where its base points from now on,
 //            and a slot to move to; no other table changes, so the expert that will leave is still read in its slot.
 //   in       the missing experts' bytes, host place to room, beside the GEMMs. A vacant slot serves as its
@@ -14,7 +14,7 @@
 //   (the layer's expert GEMMs)
 //   out      the leaving experts' bytes, slot to the host place of the one that takes it: after `in` and the GEMMs,
 //            which read a stalled expert in that place.
-//   settle   the room's experts to their slots, and both layers' tables of every move: after every `out`.
+//   settle   the room's experts to their slots, and both layers' tables of every move: after the batch's last `out`.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -33,7 +33,7 @@ constexpr int kExpertCachePairs = 1024;    // the most (row, expert) pairs one p
 // The most slots of one cache: a plan holds their ages in shared memory, of which every GPU gives a block 96 KB.
 constexpr int kExpertCacheSlots = 22528;
 
-// expert_slot of an expert that no slot holds: in host memory, or in the cache's room until the pass settles.
+// expert_slot of an expert that no slot holds: in host memory, or in the cache's room until its batch settles.
 constexpr int32_t kExpertCacheHost = -1, kExpertCacheRoom = -2;
 constexpr int32_t kExpertCacheDeferred = -3;  // still on the host after skipping the last fill, minus one per repeat
 
@@ -44,7 +44,7 @@ struct ExpertCacheHead {
   uint32_t layers = 1;  // the layers that plan on it, once a round each
   uint32_t tick = 0;    // plans made, every layer's: the clock of slot_used
   int32_t moves = 0;    // pending moves, each holding a distinct slot
-  int32_t vacant = 0;   // vacant at the start of the pass: that many moves go directly to their slots
+  int32_t vacant = 0;   // vacant at the start of the batch: that many moves go directly to their slots
   uint64_t hits = 0, fills = 0, mapped = 0;
 };
 
