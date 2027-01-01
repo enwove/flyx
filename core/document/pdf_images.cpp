@@ -44,7 +44,8 @@ std::shared_ptr<const interfaces::ImageInput> finish_bmp(std::vector<uint8_t> fi
 }
 
 // An image of w x h pixels, pixel(x, y, rgb) giving each, as a 24-bit BMP scaled down by a whole factor (a box
-// average) to at most kMaxSide a side; the samples are read a band of rows at a time.
+// average) to at most kMaxSide a side; the samples are read a band of rows at a time.  A side shorter than the factor
+// gives one pixel, averaged over what it has.
 template <class Pixel>
 std::shared_ptr<const interfaces::ImageInput> bmp(int w, int h, Pixel pixel) {
   const int factor = std::max(1, (std::max(w, h) + kMaxSide - 1) / kMaxSide);
@@ -64,15 +65,16 @@ std::shared_ptr<const interfaces::ImageInput> bmp(int w, int h, Pixel pixel) {
     }
   } else {
     std::vector<uint32_t> sum(size_t(ow) * 3);
-    const uint32_t area = uint32_t(factor) * uint32_t(factor);
+    const int bw = std::min(factor, w), bh = std::min(factor, h);  // the box
+    const uint32_t area = uint32_t(bw) * uint32_t(bh);
     for (int y = 0; y < oh; ++y) {
       std::fill(sum.begin(), sum.end(), 0u);
-      for (int dy = 0; dy < factor; ++dy) {
+      for (int dy = 0; dy < bh; ++dy) {
         const int sy = y * factor + dy;
         for (int ox = 0; ox < ow; ++ox) {
           uint32_t* acc = sum.data() + size_t(ox) * 3;
           const int x0 = ox * factor;
-          for (int dx = 0; dx < factor; ++dx) {
+          for (int dx = 0; dx < bw; ++dx) {
             uint8_t rgb[3];
             pixel(x0 + dx, sy, rgb);
             acc[0] += rgb[0];
