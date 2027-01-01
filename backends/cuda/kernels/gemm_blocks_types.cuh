@@ -175,6 +175,17 @@ __device__ __forceinline__ void mma_s8_k16(int* c, uint32_t a0, uint32_t a1, uin
                : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                : "r"(a0), "r"(a1), "r"(b));
 }
+// mma_s8_k32_sums of one m16n8k16 product.
+__device__ __forceinline__ void mma_s8_k16_sums(int* d, const uint32_t* a, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+  asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
+               : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+               : "r"(a[0]), "r"(a[1]), "r"(b), "r"(0));
+#else
+  d[0] = d[1] = d[2] = d[3] = kMagicBits;
+  mma_s8_k16(d, a[0], a[1], b);
+#endif
+}
 
 // Empty placeholder for block types whose Q8 decode (codes / unit_codes) needs no shared-memory table.
 struct Q8EmptyLocal {};

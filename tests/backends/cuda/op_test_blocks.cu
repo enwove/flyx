@@ -2460,7 +2460,7 @@ void test_blocks_decode_once_glu() {
 
 // Two decode-once matrices of different types one after the other on one stream with PDL on, sharing one Scratch's
 // staging buffers and no synchronization between them: stage 1 of the second (k_decode_once) writes the codes and
-// scales that stage 2 of the first (k_gemm_q8_f32_pass) reads, which the first's pdl_trigger lets it overlap, so
+// scales that stage 2 of the first (k_int8_pass) reads, which the first's pdl_trigger lets it overlap, so
 // stage 1 must pdl_wait before its first store.  (Qwen3.8's attention projections in a pass: IQ3_XXS N = 6,144 and
 // IQ3_S N = 10,240 over K = 5,120 at 512 rows, the shapes of the review's repro.)  Both outputs must keep the
 // bits of blocks_q8, in every repeat and in either order.
