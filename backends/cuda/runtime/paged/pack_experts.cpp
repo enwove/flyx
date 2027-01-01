@@ -133,7 +133,6 @@ void wire_moe(MoeBlock& moe, const ExpertItem& it) {
   moe.paged_gather_multi = false;
   moe.paged_cpu_ok_dev = el.dev_cpu_ok.get();
   moe.paged_hybrid_ready = false;
-  moe.paged_groups.resize(el.groups.size());
 }
 
 void keep_layer(WeightLoad& load, ExpertItem& it) {

@@ -431,7 +431,6 @@ const std::vector<OptionSpec>& option_specs() {
       names_opt("moe_nvfp4_tile", &K::moe_nvfp4_tile, {{"16", 16}, {"64", 64}}),
       flag_opt("moe_q8_fast", &K::moe_q8_fast),
       flag_opt("moe_group_wide", &K::moe_group_wide),
-      flag_opt("moe_tables", &K::moe_tables),
       flag_opt("norm_a4", &K::norm_a4),
       flag_opt("prefill_proj_fuse", &K::prefill_proj_fuse),
       flag_opt("attn_rb_stage", &K::attn_rb_stage),

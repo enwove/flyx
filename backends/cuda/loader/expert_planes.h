@@ -50,8 +50,8 @@ struct PagedGroupLayout {
   bool separate = false;
   bool has_rs = false;
   size_t bytes = 0;
-  // A group's matrices of `count` experts bound to its object at `base`.
-  void bind(PagedExpertGroup& pg, uint8_t* base, int count) const;
+  // A layer's matrices of `experts` experts, their planes those of the group at `base`.
+  void bind(MoeBlock& moe, uint8_t* base, int experts) const;
 };
 
 }  // namespace flyx::cuda

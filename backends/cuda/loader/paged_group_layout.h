@@ -108,11 +108,11 @@ inline void check_group_projection(const PagedExpertProjection& p, const char* w
 
 }  // namespace detail
 
-// How `group_experts` of a layer's experts (a layer's last group may hold fewer) lie in an expert_group object, from
-// its description alone: paged_group_geometry's strides and offsets (layer.group) and expert_mat's matrices
-// (expert_mat_at) on no address.  The groups' biases are the layer's (MoeBlock's act.bias and down_b, beside its
-// experts, not in their objects).  Refused, as WeightLoader::expert_into refuses to pack them: E8M0 exponent planes, a
-// group of no experts or of more than the layer has.
+// How `group_experts` of a layer's experts lie in an expert_group object, from its description alone:
+// paged_group_geometry's strides and offsets (layer.group) and expert_mat's matrices (expert_mat_at) on no address.
+// The groups' biases are the layer's (MoeBlock's act.bias and down_b, beside its experts, not in their objects).
+// Refused, as WeightLoader::expert_into refuses to pack them: E8M0 exponent planes, a group of no experts or of more
+// than the layer has.
 inline PagedGroupLayout paged_group_layout(const PagedExpertLayer& layer, int group_experts) {
   if (group_experts <= 0 || group_experts > layer.gate_up.experts)
     throw std::invalid_argument("paged expert group of " + std::to_string(group_experts) + " experts of a layer of " +

@@ -241,7 +241,7 @@ int reserve_separate_gather_rows_for(const flyx_bmodel* m, const PagedWeightsSta
   if (el.moe_blocks.empty() || el.biased || el.top_k <= 0 || !layer_separate(m, el)) return 0;
   if (st.from_test || !m->opt.expert_overlap || !m->opt.expert_gather) return 0;
   const MoeBlock& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
-  if (moe.paged_groups.empty()) return 0;
+  if (!moe.in_groups()) return 0;
   const PagedGatherLayer sl = paged_gather_layer(moe);
   if (paged_gather_shape_refusal(sl, &m->opt.kernels)) return 0;
   const int K = std::max(el.top_k, 1);
@@ -267,7 +267,7 @@ int max_paged_gather_rows(const flyx_bmodel* m, int planned_rows) {
   int best = 0;
   for (const auto& blk : m->blocks) {
     const auto* moe = std::get_if<MoeBlock>(&blk);
-    if (!moe || moe->paged_groups.empty()) continue;
+    if (!moe || !moe->in_groups()) continue;
     if (moe->separate_gate_up) {
       // Flags already published (a later session): they stay authoritative, whatever the prefill plan now says
       // about residency.  Before the first decode publish they are all false and the reserve below decides.

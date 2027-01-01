@@ -53,21 +53,16 @@ const DenseObject* loaded_object(const flyx_bmodel* m, const flyx_res_object& fo
   }
 }
 
-const ExpertGroupEntry* loaded_group(const flyx_bmodel* m, const flyx_res_object& fo) {
-  const PagedWeightsState& st = *m->paged_weights;
-  const auto it = st.phys_to_expert.find(fo.owner_index);
-  if (it == st.phys_to_expert.end()) return nullptr;
-  for (const ExpertGroupEntry& g : st.expert_layers[it->second].groups) {
-    if (g.first_expert == int(fo.expert_first) && g.count == int(fo.expert_count)) return &g;
-  }
-  return nullptr;
-}
-
 void probe_loaded(const flyx_bmodel* m, std::vector<flyx_res_object>& objects) {
+  const PagedWeightsState& st = *m->paged_weights;
   for (flyx_res_object& fo : objects) {
     if (static_cast<ObjectClass>(fo.kind) == ObjectClass::expert_group) {
-      const ExpertGroupEntry* const g = of_layer(fo) ? loaded_group(m, fo) : nullptr;
-      if (g) set_group_bytes(fo, g->layout, g->packed_bytes);
+      const auto it = of_layer(fo) ? st.phys_to_expert.find(fo.owner_index) : st.phys_to_expert.end();
+      if (it == st.phys_to_expert.end()) continue;
+      const ExpertLayer& layer = st.expert_layers[it->second];
+      for (const ExpertGroupEntry& g : layer.groups)
+        if (g.first_expert == int(fo.expert_first) && g.count == int(fo.expert_count))
+          set_group_bytes(fo, layer.layout, g.packed_bytes);
     } else if (const DenseObject* const obj = loaded_object(m, fo)) {
       // Report slab_bytes (falling back to packed_bytes for synthetic fixtures) rather than packed_bytes:
       // WeightLoader::round_weight over-bounds measure_only to float32 while materialization may pack bf16

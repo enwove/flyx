@@ -277,14 +277,18 @@ class ObjectWriter {
     return out;
   }
 
-  size_t group_size() const {
+  // The experts each object of a layer of `experts` holds: as many as the request asks for, or the next fewer that
+  // divide the layer evenly (the backend finds an expert's object by dividing its index by them).
+  size_t group_size(size_t experts) const {
     if (in_.opts.target_weights_only) return 1;
-    return size_t(std::max(in_.opts.expert_group_size > 0 ? in_.opts.expert_group_size : in_.req.expert_group, 1));
+    size_t n = size_t(std::max(in_.opts.expert_group_size > 0 ? in_.opts.expert_group_size : in_.req.expert_group, 1));
+    while (experts % n) --n;
+    return n;
   }
 
   // Room for the layers' objects and the visits' after them.
   void reserve_layers() {
-    const auto groups = [&](const ModuleNode& moe) { return (moe.children.size() + group_size() - 1) / group_size(); };
+    const auto groups = [&](const ModuleNode& moe) { return moe.children.size() / group_size(moe.children.size()); };
     size_t n = m_.objects.size() + in_.unfolded.phys_layer_nodes.size() * 2 + in_.unfolded.visits.size() * 4;
     for (const auto& [p, layer] : in_.unfolded.phys_layer_nodes) {
       if (const ModuleNode* moe = find_child(*layer, ModuleKind::moe)) n += groups(*moe);
@@ -303,12 +307,11 @@ class ObjectWriter {
       if (c.kind == ModuleKind::expert && !c.weights.empty()) leaves.push_back(&c);
     }
     std::vector<ExpertUse>& uses = t.experts[p];
-    const size_t group = group_size();
-    uses.reserve((leaves.size() + group - 1) / group);
+    const size_t group = group_size(leaves.size());
+    uses.reserve(leaves.size() / group);
     const std::string prefix = "L" + std::to_string(p) + (group == 1 ? " expert " : " experts ");
     for (size_t at = 0; at < leaves.size(); at += group) {
-      const std::span<const ModuleNode* const> members =
-          std::span(leaves).subspan(at, std::min(group, leaves.size() - at));
+      const std::span<const ModuleNode* const> members = std::span(leaves).subspan(at, group);
       const int first = members[0]->expert_index >= 0 ? members[0]->expert_index : int(at);
       const int count = int(members.size());
       uint64_t bytes = 0;

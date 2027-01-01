@@ -1923,7 +1923,7 @@ __global__ void __launch_bounds__(128)
     k_moe_blocks_gu_nostage(Tables T, const float* __restrict__ x, int ldx, const uint8_t* __restrict__ W,
                             const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I, int K,
                             const int* __restrict__ eidx, int top_k, float situ_beta, float situ_linear_beta,
-                            float* __restrict__ out, int ld_out, MoeAct mact) {
+                            float* __restrict__ out, int ld_out, MoeAct mact, ExpertGroupTable gt) {
   static_assert(!MACT || FUSE_ACT);
   pdl_trigger();
   __shared__ typename F::Local local;
@@ -1936,14 +1936,15 @@ __global__ void __launch_bounds__(128)
   const int N_work = FUSE_ACT ? I : N_exp;
   const int k_slot = blockIdx.y, r = blockIdx.z;
   const int e = eidx[r * top_k + k_slot];
-  const float rs = RS ? RS[e] : 1.f;
+  const auto p = expert_planes<uint16_t>(gt, e, W, D, RS);
+  const float rs = p.gain();
   const size_t bpr = size_t(K / F::kValues);
-  const size_t r0_idx = size_t(e) * N_exp + min(col, N_exp - 1);
-  const size_t r1_idx = FUSE_ACT ? (size_t(e) * N_exp + min(col + I, N_exp - 1)) : 0;
-  const uint8_t* w0 = W + r0_idx * bpr * F::kStride;
-  const uint16_t* d0 = D + r0_idx * bpr * F::kScales;
-  const uint8_t* w1 = FUSE_ACT ? (W + r1_idx * bpr * F::kStride) : nullptr;
-  const uint16_t* d1 = FUSE_ACT ? (D + r1_idx * bpr * F::kScales) : nullptr;
+  const size_t r0_idx = size_t(p.at) * N_exp + min(col, N_exp - 1);
+  const size_t r1_idx = FUSE_ACT ? (size_t(p.at) * N_exp + min(col + I, N_exp - 1)) : 0;
+  const uint8_t* w0 = p.codes + r0_idx * bpr * F::kStride;
+  const uint16_t* d0 = p.scales + r0_idx * bpr * F::kScales;
+  const uint8_t* w1 = FUSE_ACT ? (p.codes + r1_idx * bpr * F::kStride) : nullptr;
+  const uint16_t* d1 = FUSE_ACT ? (p.scales + r1_idx * bpr * F::kScales) : nullptr;
 
   float rm = 0.f;
   for (int k = threadIdx.x; k < K; k += blockDim.x)
@@ -1981,7 +1982,8 @@ __global__ void __launch_bounds__(128)
     k_moe_blocks_down_nostage(Tables T, const float* __restrict__ act, int ld_act, const uint8_t* __restrict__ W,
                               const uint16_t* __restrict__ D, const float* __restrict__ RS, int H, int K,
                               const int* __restrict__ eidx, const float* __restrict__ ew, int top_k,
-                              float* __restrict__ out, int ld_out, int accumulate, const float* __restrict__ bias) {
+                              float* __restrict__ out, int ld_out, int accumulate, const float* __restrict__ bias,
+                              ExpertGroupTable gt) {
   pdl_trigger();
   __shared__ typename F::Local local;
   F::tables(T, local);
@@ -1995,10 +1997,11 @@ __global__ void __launch_bounds__(128)
   float total = 0.f;
   for (int k_slot = 0; k_slot < top_k; ++k_slot) {
     const int e = eidx[r * top_k + k_slot];
-    const float rs = RS ? RS[e] : 1.f;
-    const size_t r0_idx = size_t(e) * H + min(col, H - 1);
-    const uint8_t* w0 = W + r0_idx * bpr * F::kStride;
-    const uint16_t* d0 = D + r0_idx * bpr * F::kScales;
+    const auto p = expert_planes<uint16_t>(gt, e, W, D, RS);
+    const float rs = p.gain();
+    const size_t r0_idx = size_t(p.at) * H + min(col, H - 1);
+    const uint8_t* w0 = p.codes + r0_idx * bpr * F::kStride;
+    const uint16_t* d0 = p.scales + r0_idx * bpr * F::kScales;
     const int rids[1] = {r * top_k + k_slot};
     float rm = 0.f;
     for (int k = threadIdx.x; k < K; k += blockDim.x)
@@ -2031,7 +2034,7 @@ __global__ void __launch_bounds__(128)
                               const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I_or_H,
                               int K, const MoeTask* __restrict__ tasks, const int* __restrict__ n_tasks,
                               const int* __restrict__ pairs, int row_div, float situ_beta, float situ_linear_beta,
-                              float* __restrict__ out, int ld_out, MoeAct mact) {
+                              float* __restrict__ out, int ld_out, MoeAct mact, ExpertGroupTable gt) {
   static_assert(!MACT || FUSE_ACT);
   constexpr int BT = 4;
   const int tid_y = int(blockIdx.y);
@@ -2047,14 +2050,15 @@ __global__ void __launch_bounds__(128)
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int col = int(blockIdx.x) * 4 + warp;
   const int N_work = FUSE_ACT ? I_or_H : N_exp;
-  const float rs = RS ? RS[e] : 1.f;
+  const auto p = expert_planes<uint16_t>(gt, e, W, D, RS);
+  const float rs = p.gain();
   const size_t bpr = size_t(K / F::kValues);
-  const size_t r0_idx = size_t(e) * N_exp + min(col, N_exp - 1);
-  const size_t r1_idx = FUSE_ACT ? (size_t(e) * N_exp + min(col + I_or_H, N_exp - 1)) : 0;
-  const uint8_t* w0 = W + r0_idx * bpr * F::kStride;
-  const uint16_t* d0 = D + r0_idx * bpr * F::kScales;
-  const uint8_t* w1 = FUSE_ACT ? (W + r1_idx * bpr * F::kStride) : nullptr;
-  const uint16_t* d1 = FUSE_ACT ? (D + r1_idx * bpr * F::kScales) : nullptr;
+  const size_t r0_idx = size_t(p.at) * N_exp + min(col, N_exp - 1);
+  const size_t r1_idx = FUSE_ACT ? (size_t(p.at) * N_exp + min(col + I_or_H, N_exp - 1)) : 0;
+  const uint8_t* w0 = p.codes + r0_idx * bpr * F::kStride;
+  const uint16_t* d0 = p.scales + r0_idx * bpr * F::kScales;
+  const uint8_t* w1 = FUSE_ACT ? (p.codes + r1_idx * bpr * F::kStride) : nullptr;
+  const uint16_t* d1 = FUSE_ACT ? (p.scales + r1_idx * bpr * F::kScales) : nullptr;
 
   for (int off = 0; off < nb_tot; off += BT) {
     const int nb = min(BT, nb_tot - off);
@@ -3255,8 +3259,7 @@ void moe_blocks_gu(const MoeGateUp& p, const MoeScratch* sc, const MoeBlockRun& 
     return;
   }
   if (W.blk.q8) throw std::logic_error("moe_gate_up: Q8 block experts require Q8 staging scratch");
-  if (W_up || W.in_groups())
-    throw std::logic_error("moe_gate_up: a separate up, or experts in groups, on blocks that take 16-bit inputs");
+  if (W_up) throw std::logic_error("moe_gate_up: a separate up on blocks that take 16-bit inputs");
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
   if ((rows > 1 || p.bank.first >= 0) && sc && sc->tasks && max_tiles > 0) {
     const dim3 grid(ceil_div(N_work, 4), max_tiles);
@@ -3264,19 +3267,19 @@ void moe_blocks_gu(const MoeGateUp& p, const MoeScratch* sc, const MoeBlockRun& 
       moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) {
         k_moe_blocks_a16h_grouped<F, true, o.value><<<grid, 128, 0, st>>>(
             T, p.x, p.ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta,
-            lbeta, out, ld_out, mact);
+            lbeta, out, ld_out, mact, W.table);
       });
     else
       k_moe_blocks_a16h_grouped<F, false><<<grid, 128, 0, st>>>(
           T, p.x, p.ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta,
-          lbeta, out, ld_out, mact);
+          lbeta, out, ld_out, mact, W.table);
     return;
   }
   const dim3 grid(ceil_div(N_work, 4), top_k, rows);
   auto nostage = [&](auto fuse, auto o) {
     k_moe_blocks_gu_nostage<F, fuse.value, o.value><<<grid, 128, 0, st>>>(
         T, p.x, p.ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, p.eidx, top_k, beta, lbeta, out, ld_out,
-        mact);
+        mact, W.table);
   };
   if (fuse_act) moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) { nostage(std::true_type{}, o); });
   else nostage(std::false_type{}, std::false_type{});
@@ -3321,11 +3324,10 @@ bool moe_blocks_down(const MoeDown& p, const MoeScratch* sc, const MoeBlockRun& 
     return true;
   }
   if (W.blk.q8) throw std::logic_error("moe_down: Q8 block experts require Q8 staging scratch");
-  if (W.in_groups()) throw std::logic_error("moe_down: experts in groups on blocks that take 16-bit inputs");
   if ((rows > 1 || p.bank.first >= 0) && sc && sc->tasks && sc->down_buf && max_tiles > 0) {
     k_moe_blocks_a16h_grouped<F, false><<<dim3(ceil_div(H, 4), max_tiles), 128, 0, st>>>(
         T, p.act, p.ld_act, W.blk.data, W.blk.scales, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, 1, 0.f, 0.f,
-        sc->down_buf, H, MoeAct{});
+        sc->down_buf, H, MoeAct{}, W.table);
     return true;
   }
   // Exact a16h fallback (rows == 1 or no tasks/down_buf): writes directly to out with weighted sum (the down biases
@@ -3334,7 +3336,7 @@ bool moe_blocks_down(const MoeDown& p, const MoeScratch* sc, const MoeBlockRun& 
   moe_blocks_own<F>(p.bias != nullptr, "moe_down", [&](auto b) {
     k_moe_blocks_down_nostage<F, b.value><<<grid, 128, 0, st>>>(
         T, p.act, p.ld_act, W.blk.data, W.blk.scales, W.rs, H, K, p.eidx, p.ew, top_k, p.out, p.ld_out,
-        int(p.accumulate), p.bias);
+        int(p.accumulate), p.bias, W.table);
   });
   return false;
 }

@@ -587,25 +587,8 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
   return most;
 }
 
-bool paged_pass_reads_tables(const flyx_bmodel* m, const MoeBlock& f) {
-  // Adapters are a load's (bind's moe_lora): their layer's GEMMs run without the tables (MoeRun).
-  if (!m || !f.described_experts || f.lora || !m->opt.kernels.moe_tables) return false;
-  const KernelOptions& o = m->opt.kernels;
-  const bool biased = f.act.bias || f.down_b;
-  // moe_grouped_kernel's choices past the dp4a rounds' (sep_table's where gate and up lie apart).
-  const auto reads = [&](const ExpertMat& w, int K) {
-    if (w.bf16_rows()) return true;
-    if (!w.packed()) return w.q && !biased && K % 64 == 0;
-    if (!moe_pass_mmq_weights(w, o)) return false;
-    if (w.blk.dtype != FLYX_DT_GGML_MXFP4 || f.gateless()) return !biased;
-    return m->need.moe_mxfp4_q8_passes && !f.separate_gate_up && K % 32 == 0;
-  };
-  return reads(f.gate_up, f.expert_in()) && reads(f.down, f.inter) &&
-         (!f.separate_gate_up || reads(f.up, f.expert_in()));
-}
-
 bool paged_pass_gather_layer(const flyx_bmodel* m, const MoeBlock& f) {
-  if (!m || !m->opt.pass_gather || !paged::has_paged_weights(m) || !paged_pass_reads_tables(m, f)) return false;
+  if (!m || !m->opt.pass_gather || !paged::has_paged_weights(m) || !f.described_experts || f.lora) return false;
   if (f.n_experts <= 0 || f.n_experts > kPassGatherExperts) return false;
   // One gate|up matrix without biases, and not gpt-oss's passes (GroupedMoe::mxfp4), which no gather takes.
   if (f.separate_gate_up || f.act.bias || f.down_b || m->need.moe_mxfp4) return false;
@@ -624,7 +607,7 @@ bool paged_pass_gathers(const flyx_bmodel* m, const MoeBlock& f, int rows, bool 
   if (sizing) return true;
   // Experts off the device that the GPU reads through the group tables: in place, or (pageable groups) from the stage a
   // pass on the decode layout copies its routed ones into first.
-  return !f.paged_groups.empty() && f.paged_group_experts > 0 && f.paged_cold_pass_readable && f.paged_cold_experts > 0;
+  return f.in_groups() && f.paged_cold_pass_readable && f.paged_cold_experts > 0;
 }
 
 size_t paged_pass_gather_bytes(const flyx_bmodel* m, int rows) {

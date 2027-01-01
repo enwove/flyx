@@ -121,7 +121,6 @@ struct ExpertGroupEntry {
   int part = 0;
   int first_expert = 0;
   int count = 0;
-  PagedGroupLayout layout;
   uint8_t* host_ptr = nullptr;  // cached mirror of ObjectTable::get(tid).host_ptr() (unified host_pool_/pageable_pool_)
   size_t packed_bytes = 0;
   size_t slab_bytes = 0;
@@ -136,7 +135,7 @@ struct ExpertLayer {
   int top_k = 0;
   int group_experts = 0;
   bool biased = false;
-  PagedGroupLayout layout;
+  PagedGroupLayout layout;  // each group's
   std::vector<ExpertGroupEntry> groups;
   DeviceTable<const uint8_t*> dev_bases;  // [n_groups]
   DeviceTable<const uint8_t*> dev_hosts;  // [n_groups]
@@ -152,7 +151,6 @@ struct ExpertLayer {
   int resident_experts = 0;
 };
 
-void bind_paged_layer_mats(MoeBlock& moe, int n_experts);
 bool is_object_resident(const PagedRuntime& rt, int tid);
 
 struct TailPreloadItem {
@@ -317,7 +315,6 @@ struct PagedWeightsState {
   bool initial_high_zone_populated = false;
   std::vector<uint8_t*> last_decode_dense_bases;
   std::vector<uint8_t> last_decode_dense_cpu;
-  std::vector<const uint8_t*> last_decode_expert_bases;
   std::vector<uint8_t> last_decode_expert_gather;
   uint8_t* last_decode_ring_base = nullptr;
   std::array<size_t, 2> last_decode_ring_slots{};

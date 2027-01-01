@@ -48,7 +48,7 @@ void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) 
   std::vector<HybridPool::Q4KPanelDesc> descs;
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {
     const ExpertLayer& el = st.expert_layers[li];
-    if (el.moe_blocks.empty() || el.group_experts <= 0) continue;
+    if (el.moe_blocks.empty()) continue;
     const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
     const PagedGroupLayout& lo = el.layout;
     const int gu_dt = cold_cpu_mat_dtype(lo.gate_up.format, rounds);
@@ -193,7 +193,7 @@ ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState
     return fit;
   }
   const auto& el = st.expert_layers[li];
-  if (el.moe_blocks.empty() || el.group_experts <= 0) {
+  if (el.moe_blocks.empty()) {
     fit.why = "no paged expert groups";
     return fit;
   }
@@ -202,7 +202,7 @@ ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState
 }
 
 static bool cache_split_enabled(const flyx_bmodel* m) {
-  return m && m->opt.expert_cache && m->opt.expert_overlap && m->opt.kernels.moe_tables;
+  return m && m->opt.expert_cache && m->opt.expert_overlap;
 }
 
 bool cache_split_auto(const flyx_bmodel* m) {
@@ -383,7 +383,7 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
     }
     uint32_t bits = 0;
     // The binder gives every paged expert layer in-place host reads.
-    if (m->cpu_execution && el.group_experts > 0 && !el.groups.empty()) bits |= FLYX_COLD_CAP_GPU_MAPPED;
+    if (m->cpu_execution && !el.groups.empty()) bits |= FLYX_COLD_CAP_GPU_MAPPED;
     // Workers already attached decide what they serve; before any, the rule they will be built by.
     const ColdCpuLayerFit fit = cold_cpu_layer_fit(m, *st, li);
     const bool gate_up = fit.gate_up && (!st->workers() || ready);

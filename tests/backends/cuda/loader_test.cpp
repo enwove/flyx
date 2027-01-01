@@ -2809,7 +2809,7 @@ void batched_attention() {
 
     // Paged experts: batched wherever the GPU reads them.
     MoeBlock paged_moe = e;
-    paged_moe.paged_groups.resize(1);
+    paged_moe.paged_group_experts = 1;
     paged_moe.paged_all_resident = true;
     blk = paged_moe;
     require(batch_takes(&p), "an all-resident paged MoeBlock is batched");
@@ -4446,13 +4446,11 @@ void latent_mxfp4_pairs() {
     require(m.need.moe_pair.pass_up == 0 && m.need.moe_pair.up == s.inter &&
                 m.need.moe_pair.out == s.latent,
             "gateless MXFP4 experts: staged passes, up alone, latent output rows");
-    BackendOptions unfused, no_mmq, no_tables, decoded;
+    BackendOptions unfused, no_mmq, decoded;
     unfused.fusion = false;
     no_mmq.kernels.moe_mmq = 0;
-    no_tables.kernels.moe_tables = 0;
     decoded.packed_blocks = false;
-    MoeBlock paged = f, bf16_in = f, q8_down = f, gated = f, bf16_rows = f;
-    paged.paged_groups.resize(1);
+    MoeBlock bf16_in = f, q8_down = f, gated = f, bf16_rows = f;
     bf16_in.gate_up.blk.bf16 = bf16_in.down.blk.bf16 = true;
     q8_down.down.blk.dtype = FLYX_DT_GGML_Q8_0;
     gated.act.kind = FLYX_MOE_SITU;
@@ -4476,10 +4474,6 @@ void latent_mxfp4_pairs() {
     raw_case("beside gated MXFP4 experts", BackendOptions{}, {f, gated}, 2 * s.inter);
     raw_case("bf16 inputs", BackendOptions{}, {bf16_in}, s.inter);
     raw_case("a Q8_0 down", BackendOptions{}, {q8_down}, s.inter);
-    flyx_bmodel banks(no_tables);
-    banks.hidden = s.hidden;
-    banks.blocks = {paged};
-    require(row_needs(&banks).moe_pair.pass_up == 0, "paged groups without their tables stage their passes");
   }
 }
 
@@ -5022,8 +5016,7 @@ void decode_once_quote_dry_sizing() {
 
 // The layers whose prompt passes copy their experts (paged_pass_gather_layer) are the ones the planner prices as copies
 // (cold_layer_caps' FLYX_COLD_CAP_PASS_GATHER), a sequence reserves the ring for whatever layout is bound as it is
-// built (paged_pass_gathers' sizing), and moe_layer gathers: not a layer with adapters, whose GEMMs run without the
-// group tables.
+// built (paged_pass_gathers' sizing), and moe_layer gathers: not a layer with adapters.
 void pass_gather_layer_rule() {
   flyx_bmodel m;
   m.paged_weights.reset(new paged::PagedWeightsState());
@@ -5048,17 +5041,14 @@ void pass_gather_layer_rule() {
   require(!paged_pass_gather_layer(&m, f), "with adapters its passes read the experts in place, and are priced so");
   require(!paged_pass_gathers(&m, f, FLYX_MAX_ROWS + 1, /*sizing=*/true), "and no ring is reserved for them");
   f.lora = {};
-  // Rows of bf16, in one projection or both: read through the tables, which is all a pass with experts in pageable
-  // memory asks, and never copied (a bank of copies would run the rounds' kernels).
+  // Rows of bf16, in one projection or both (a bank of copies would run the rounds' kernels), a gate and an up matrix
+  // of their own, and NVFP4 experts: read where they are.
   static const bf16 rows[1] = {};
   for (ExpertMat* w : {&f.down, &f.gate_up}) {
     w->blk = {};
     w->w = rows;
-    require(paged_pass_reads_tables(&m, f) && !paged_pass_gather_layer(&m, f),
-            "a paged layer with bf16 experts: its prompt passes read the tables and copy none");
+    require(!paged_pass_gather_layer(&m, f), "a paged layer with bf16 experts: its prompt passes copy none");
   }
-  // What else reads the tables and copies nothing: a gate and an up matrix of their own, and NVFP4 experts.
-  const MoeBlock rows_bf16 = f;
   for (ExpertMat* w : {&f.gate_up, &f.up, &f.down}) {
     *w = {};
     w->blk.data = payload;
@@ -5066,29 +5056,15 @@ void pass_gather_layer_rule() {
     w->blk.q8 = true;
   }
   f.separate_gate_up = true;
-  require(paged_pass_reads_tables(&m, f) && !paged_pass_gather_layer(&m, f),
-          "a paged layer with separate gate and up matrices: its prompt passes read the tables and copy none");
-  static const float bias[1] = {};
-  f.act.bias = bias;
-  require(!paged_pass_reads_tables(&m, f), "not with biased activations, whose GEMMs run an expert at a time");
-  f.act.bias = nullptr;
+  require(!paged_pass_gather_layer(&m, f),
+          "a paged layer with separate gate and up matrices: its prompt passes copy none");
   f.separate_gate_up = false;
   f.up = {};
   for (ExpertMat* w : {&f.gate_up, &f.down}) {
     *w = {};
     w->q = payload;
   }
-  require(paged_pass_reads_tables(&m, f) && !paged_pass_gather_layer(&m, f),
-          "a paged layer of NVFP4 experts: its prompt passes read the tables and copy none");
-  f.inter = 200;
-  require(!paged_pass_reads_tables(&m, f), "not where a matrix's inputs are no multiple of the grouped kernel's 64");
-  f = rows_bf16;
-  BackendOptions no_tables;
-  no_tables.kernels.moe_tables = 0;
-  flyx_bmodel apart(no_tables);
-  apart.paged_weights.reset(new paged::PagedWeightsState());
-  apart.paged_weights->migrated = true;
-  require(!paged_pass_reads_tables(&apart, f), "without the tables no pass reads them");
+  require(!paged_pass_gather_layer(&m, f), "a paged layer of NVFP4 experts: its prompt passes copy none");
 }
 
 // A gathered slice's host waits for its count of copies (paged_pass_gather.h) only where no other stream waits for
@@ -5732,7 +5708,7 @@ void env_aliases() {
   for (const auto& [text, want] : {std::pair{"expert_path=auto", true}, std::pair{"expert_path=mapped", false},
                                    std::pair{"expert_path=hybrid", false}, std::pair{"expert_cache_cpu_share=0", false},
                                    std::pair{"expert_cache_cpu_share=500", false},
-                                   std::pair{"expert_cache=0", false}, std::pair{"moe_tables=0", false}}) {
+                                   std::pair{"expert_cache=0", false}}) {
     BackendOptions o;
     std::string err;
     require(parse_options(text, &o, &err), text);

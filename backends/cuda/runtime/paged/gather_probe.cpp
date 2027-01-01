@@ -416,7 +416,7 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
     for (const auto& el : st.expert_layers) {
       if (el.moe_blocks.empty() || layer_separate(m, el) != separate) continue;
       ++class_layers;
-      if (el.biased || el.group_experts <= 0 || !el.dev_bases || !el.dev_hosts || !el.dev_resident ||
+      if (el.biased || !el.dev_bases || !el.dev_hosts || !el.dev_resident ||
           int(el.last_resident.size()) != el.n_experts) {
         continue;
       }

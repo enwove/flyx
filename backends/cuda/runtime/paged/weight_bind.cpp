@@ -75,7 +75,6 @@ static void bind_stayed_weights(flyx_bmodel* m, PagedWeightsState& st) {
   if (st.from_test) return;
   m->pinned_weight_bytes.store(rt.objects().weight_pinned_host_bytes(), std::memory_order_relaxed);
   m->paged_any_pageable_decode = false;
-  m->paged_pass_unread = false;
   plan_decode_dense_ring(m, st);
   st.pageable_stage_planned = 0;
   hold_pageable_stage(m, st, 0);
@@ -329,7 +328,6 @@ void publish_facts(WeightPublish& pub, const ColdExperts& cold) {
   if (st.from_test) return;
   m->pinned_weight_bytes.store(pub.tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   m->paged_any_pageable_decode = pub.decode() && cold.any_pageable;
-  m->paged_pass_unread = pub.decode() && cold.pass_unread;
   plan_decode_dense_ring(m, st);
   st.pageable_stage_planned = pub.decode() ? cold.stage_bytes : 0;
   if (st.pageable_stage_planned == 0) hold_pageable_stage(m, st, 0);
@@ -685,7 +683,6 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   release_pageable_stage(m);
   cancel_tail_decode_preload(m);
   m->paged_any_pageable_decode = false;
-  m->paged_pass_unread = false;
   m->paged_any_cpu_decode = false;
   m->paged_cache_split_decode = false;
   m->paged_streamed_dense_decode = false;
@@ -710,7 +707,6 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   m->paged_weights->hist_cached_for_gather = false;
   m->paged_weights->last_decode_dense_bases.clear();
   m->paged_weights->last_decode_dense_cpu.clear();
-  m->paged_weights->last_decode_expert_bases.clear();
   m->paged_weights->last_decode_expert_gather.clear();
   m->paged_weights->last_decode_ring_base = nullptr;
   m->paged_weights->last_decode_ring_slots = {};
@@ -727,7 +723,6 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
   const size_t found_idx = find_expert_layer_for_moe(m, wst, moe);
   if (found_idx >= wst.expert_layers.size()) return;
   ExpertLayer* found = &wst.expert_layers[found_idx];
-  if (found->group_experts <= 0) return;
 
   // Read routed expert IDs (32-512 bytes) after router completes on `st`.
   std::vector<int> ids(size_t(n_pairs), -1);

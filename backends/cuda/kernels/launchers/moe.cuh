@@ -547,14 +547,14 @@ struct HybridPublish {
 void hybrid_publish(const HybridPublish& a, cudaStream_t st);
 void hybrid_wait(HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st);
 // One projection's planes inside each group's object (PagedGroupLayout's offsets and strides), and the table of `w`'s
-// groups with them: none where the groups do not all hold group_experts experts (0: a layer's last group is smaller).
+// groups with them (none: a layer whose experts are not in groups).
 struct PagedProjectionPlanes {
   size_t data_off = 0, scales_off = 0, rs_off = 0;
   size_t data_stride = 0, scales_stride = 0;
 };
 inline ExpertGroupTable expert_group_table(const uint8_t* const* group_base, int group_experts, bool has_rs,
                                            const ExpertMat& w, const PagedProjectionPlanes& p) {
-  if (!group_base || group_experts <= 0) return {};
+  if (!group_base) return {};
   return {group_base, p.data_off, p.scales_off, p.rs_off, group_experts, int(has_rs && w.rs != nullptr)};
 }
 struct HybridFinish {

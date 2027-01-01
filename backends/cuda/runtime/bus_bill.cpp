@@ -200,7 +200,7 @@ void BusBill::committed(int position, int tokens) {
 std::vector<BusBill::Visit> BusBill::visits(const Pass& ps, size_t begin, size_t end) const {
   auto classify = [&](size_t i) {
     const Block* block = ps.p->run_block(i);
-    if (const auto* m = std::get_if<MoeBlock>(block); m && !m->paged_groups.empty())
+    if (const auto* m = std::get_if<MoeBlock>(block); m && m->in_groups())
       return FLYX_BUS_COLD_EXPERTS;
     if (const int cache = attention_kv(block); cache >= 0) {
       const auto& kv = ps.s->kv.at(size_t(cache));

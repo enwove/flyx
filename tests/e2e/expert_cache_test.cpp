@@ -46,7 +46,6 @@ struct Model {
   bool mtp;     // it has an MTP layer
   std::string sidecar;  // the file of its MTP layer (none: the model's own)
   bool shares_rounds = false;  // its rounds of several sequences run their rows together (one launch, BatchRounds)
-  bool loop_bits = true;  // its rounds through the per-group loop (moe_tables=0) give the table kernels' bits
   // Its MoE blocks run on latent rows. With expert_path=hybrid the CPU takes a share of the cache's misses
   // (expert_cache_cpu_share) alongside the cache's copies and the block's projections.
   bool latent = false;
@@ -547,8 +546,6 @@ void model_cases(const Model& m, const char* only) {
                                    {"pdl=1", Case::kCache},
                                    {"pdl=0", Case::kCache},
                                    {"expert_cache=0", Case::kNone},
-                                   // Rounds that read each expert at an address of its own: no layer has a cache.
-                                   {"moe_tables=0", Case::kNone},
                                    // The copies in line, before the experts.
                                    {"expert_overlap=0", Case::kCache}};
   if (only) cases = {{only, Case::kEither}};
@@ -588,7 +585,6 @@ void model_cases(const Model& m, const char* only) {
     wide_rounds(m, *whole, m.name + ", " + std::to_string(m.experts) + " experts a layer, wide rounds");
   }
   for (const Case& c : cases) {
-    if (c.options == "moe_tables=0" && !m.loop_bits) continue;
     const std::string what =
         m.name + ", " + std::to_string(m.experts) + " experts a layer" + (c.options.empty() ? "" : ", " + c.options);
     RoundsLog log(m, c.options, "case");
@@ -689,20 +685,20 @@ int main(int argc, char** argv) {
   try {
     const std::vector<Model> models = {
         {qwen + "/qwen4_35b_q8.gguf", "qwen4_35b_q8", 24, true, {}},  // 256 experts, 8 a token, blocks of 8 bits
-        {qwen + "/qwen4exp_nvfp4.gguf", "qwen4exp_nvfp4", 8, false, {}, false, false},  // 64, 4 a token, mma
+        {qwen + "/qwen4exp_nvfp4.gguf", "qwen4exp_nvfp4", 8, false, {}},  // 64, 4 a token, mma
         {gguf + "/tiny_gemma4_moe_nvfp4.gguf", "tiny_gemma4_moe_nvfp4", 3, false, {}, true},
         {gguf + "/tiny_gpt_oss.gguf", "tiny_gpt_oss", 3, false, {}, true},
         // Experts held as rows of bf16: GELU ones, and biased ones, which the CPU leaves to the GPU.
-        {gguf + "/tiny_gemma4_moe_f32.gguf", "tiny_gemma4_moe_f32", 3, false, {}, true, false},
-        {gguf + "/tiny_gpt_oss_f32.gguf", "tiny_gpt_oss_f32", 3, false, {}, true, false},
+        {gguf + "/tiny_gemma4_moe_f32.gguf", "tiny_gemma4_moe_f32", 3, false, {}, true},
+        {gguf + "/tiny_gpt_oss_f32.gguf", "tiny_gpt_oss_f32", 3, false, {}, true},
         // Squared-ReLU experts on latent rows, in MXFP4.
         {nemo + "/nemochonk-nano-MXFP4.gguf", "nemochonk_nano", 6, true, nemo + "/mtp-nemochonk-nano-MXFP4.gguf",
-         false, true, true},
+         false, true},
         {nemo + "/nemochonk-flash-MXFP4.gguf", "nemochonk_flash", 8, true, nemo + "/mtp-nemochonk-flash-MXFP4.gguf",
-         false, true, true},
+         false, true},
         // A router of 512 experts, as the real models': its rounds route ahead of the mixer.
         {nemo + "/nemochonk-wide-MXFP4.gguf", "nemochonk_wide", 6, true, nemo + "/mtp-nemochonk-wide-MXFP4.gguf",
-         false, true, true, true},
+         false, true, true},
     };
     for (const Model& m : models)
       if (argc < 5 || m.name == argv[4]) model_cases(m, argc > 5 ? argv[5] : nullptr);
