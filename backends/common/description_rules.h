@@ -5,9 +5,11 @@
 // backend's own to refuse.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -25,6 +27,12 @@ class DescriptionRules {
 
   // The first rule block i breaks, null where it keeps them.
   const char* broken(int i) const {
+    const char* const why = parts(i);
+    return why ? why : adapters(d_.blocks[i]);
+  }
+
+ private:
+  const char* parts(int i) const {
     const flyx_block& b = d_.blocks[i];
     switch (b.kind) {
       case FLYX_BLOCK_ATTN: return attention(b.attn);
@@ -39,7 +47,6 @@ class DescriptionRules {
     }
   }
 
- private:
   const flyx_block* block(int i, int kind) const {
     return i >= 0 && i < d_.n_blocks && d_.blocks[i].kind == kind ? &d_.blocks[i] : nullptr;
   }
@@ -53,6 +60,71 @@ class DescriptionRules {
   template <class Block>
   static bool adapted(const Block& b) {
     return interfaces::adapter_sizing::linears(b).adapted();
+  }
+
+  const flyx_tensor_view* tensor(int w) const { return w >= 0 && w < d_.n_weights ? d_.weights[w].t : nullptr; }
+
+  // A block's adapters, each of its linear's widths: all dense or all packed.
+  const char* adapters(const flyx_block& b) const {
+    const interfaces::adapter_sizing::BlockLinears x = interfaces::adapter_sizing::linears(b);
+    bool dense = false, packed = false;
+    for (int i = 0; i < x.n; ++i) {
+      const flyx_lora& l = x.lora[i];
+      if (l.rank < 0 || l.rank8 < 0) return "an adapter of a negative rank";
+      if (l.rank == 0 && l.rank8 > 0)
+        return "an adapter's rank8 without a, b and rank (8-bit directions alone go there)";
+      if (l.rank == 0) continue;
+      if (!std::isfinite(l.scale)) return "an adapter's scale is not finite";
+      if (!tensor(l.a) || !tensor(l.b)) return "an adapter without its weights";
+      const bool is_packed = flyx_dtype_is_lora_packed(tensor(l.a)->dtype);
+      (is_packed ? packed : dense) = true;
+      const int experts = b.kind == FLYX_BLOCK_MOE ? b.moe.n_experts : 0;
+      const char* const why = is_packed ? packed_adapter(l, x.in[i], x.out[i], experts)
+                                        : dense_adapter(l, x.in[i], x.out[i], experts, i + 1 == x.n);
+      if (why) return why;
+    }
+    return dense && packed ? "dense adapters beside packed ones" : nullptr;
+  }
+
+  // a [rank, in] and b [out, rank].  Of a stack of experts, which share what lies on the hidden rows' side, gate's and
+  // up's b and down's a (the last linear's) are one an expert.
+  const char* dense_adapter(const flyx_lora& l, int64_t in, int64_t out, int64_t experts, bool last) const {
+    const auto is = [&](int w, std::initializer_list<int64_t> dims) {
+      const flyx_tensor_view& t = *tensor(w);
+      return (t.dtype == FLYX_DT_BF16 || t.dtype == FLYX_DT_F16 || t.dtype == FLYX_DT_F32) &&
+             t.ndim == int(dims.size()) && std::equal(dims.begin(), dims.end(), t.shape);
+    };
+    const int64_t rank = l.rank;
+    if (l.rank8 > 0) return "an adapter's rank8 beside dense weights";
+    if (!experts)
+      return is(l.a, {rank, in}) && is(l.b, {out, rank})
+                 ? nullptr
+                 : "an adapter that is not bf16, f16 or f32 [rank, in] and [out, rank] of its linear";
+    if (!last)
+      return is(l.a, {rank, in}) && is(l.b, {experts, out, rank})
+                 ? nullptr
+                 : "an expert stack's adapter that is not bf16, f16 or f32 [rank, in] and [experts, out, rank]";
+    return is(l.a, {experts, rank, in}) && is(l.b, {out, rank})
+               ? nullptr
+               : "an expert stack's adapter that is not bf16, f16 or f32 [experts, rank, in] and [out, rank]";
+  }
+
+  // a [rank, in] and b [rank, out] of one type; beside 4-bit directions, 8-bit ones of their own (a8, b8, rank8).
+  const char* packed_adapter(const flyx_lora& l, int in, int out, int experts) const {
+    const auto is = [&](int w, int32_t dtype, int rank, int cols) {
+      const flyx_tensor_view* t = tensor(w);
+      return t && t->dtype == dtype && t->ndim == 2 && t->shape[0] == rank && t->shape[1] == cols &&
+             t->nbytes == uint64_t(rank) * uint64_t(flyx_lora_packed_row_bytes(dtype, cols));
+    };
+    const int32_t dtype = tensor(l.a)->dtype;
+    if (experts) return "a packed adapter on a stack of experts";
+    if (!is(l.a, dtype, l.rank, in) || !is(l.b, dtype, l.rank, out))
+      return "a packed adapter that is not [rank, in] and [rank, out] of its linear, of one type";
+    if (l.rank8 == 0) return nullptr;
+    if (dtype != FLYX_DT_LORA_Q4_64) return "an adapter's rank8 beside 8-bit directions in a, b and rank";
+    return is(l.a8, FLYX_DT_LORA_Q8_64, l.rank8, in) && is(l.b8, FLYX_DT_LORA_Q8_64, l.rank8, out)
+               ? nullptr
+               : "an adapter's 8-bit directions that are not [rank8, in] and [rank8, out] of its linear";
   }
 
   static const char* attention(const flyx_attn_block& b) {

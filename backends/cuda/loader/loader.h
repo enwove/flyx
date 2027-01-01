@@ -95,7 +95,7 @@ struct StateMap {
 using flyx::backends::StackForm;  // the form a stack of several formats is held in
 
 StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d);
-Adapters shape_adapters(const flyx_lora* l, int n);
+// A block's adapters without their weights: each linear's rank as uploaded, its columns and its scale.
 Adapters shape_adapters(const flyx_model_desc& d, const flyx_lora* l, int n);
 
 // WeightLoader binds into `sink` while this lives (null: into allocations of its own).
@@ -189,6 +189,7 @@ class WeightLoader {
   WeightLoader& operator=(const WeightLoader&) = delete;
 
   flyx_bmodel* model() const { return m_; }
+  const flyx_model_desc& desc() const { return desc_; }
   // Whether the weights bound go to a sink that only counts: no bytes to read, convert or copy for them.
   bool measuring() const { return m_->slab_sink && m_->slab_sink->measure_only; }
   const LoadTimes& times() const { return times_; }
@@ -374,8 +375,7 @@ class WeightLoader {
   void quantize_vision_rows(int w, const VisionLin& l, size_t first);
 
   flyx_bmodel* m_ = nullptr;
-  const flyx_weight* weights_ = nullptr;
-  int n_weights_ = 0;
+  flyx_model_desc desc_;
   mutable std::vector<bool> asked_;          // t(w) was called
   mutable std::vector<int> read_;            // t(w) since trim_read, each once
   mutable std::vector<bool> noted_;          // in read_

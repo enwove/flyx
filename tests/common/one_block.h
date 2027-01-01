@@ -2,9 +2,11 @@
 // Small float32 model descriptions of a block or a few, at test sizes, opened and run by both backends' tests.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "backends/common/abi_checks.h"
@@ -46,6 +48,18 @@ struct OneBlock {
     return int(views.size()) - 1;
   }
 
+  int packed_tensor(int rows, int cols, int32_t dtype) {  // a packed adapter's [rows, cols]
+    const int w = tensor(rows, cols);
+    views[size_t(w)].dtype = dtype;
+    return w;
+  }
+  int stack_tensor(int experts, int rows, int cols) {  // [experts, rows, cols]
+    const int w = tensor(experts * rows, cols);
+    flyx_tensor_view& v = views[size_t(w)];
+    v.ndim = 3, v.shape[0] = experts, v.shape[1] = rows, v.shape[2] = cols;
+    return w;
+  }
+
   flyx_norm norm() { return flyx_norm{tensor(kHidden), 0, 0.0, 1e-6}; }
   flyx_lora adapter(int in, int out) { return flyx_lora{tensor(kRank, in), tensor(out, kRank), kRank, 0.5f, -1, -1, 0, 0}; }
 
@@ -84,7 +98,10 @@ struct OneBlock {
   void done() {
     for (size_t i = 0; i < views.size(); ++i) {
       views[i].data = data[i].data();
-      views[i].nbytes = data[i].size() * sizeof(float);
+      const flyx_tensor_view& v = views[i];
+      views[i].nbytes = flyx_dtype_is_lora_packed(v.dtype)
+                            ? uint64_t(v.shape[0]) * uint64_t(flyx_lora_packed_row_bytes(v.dtype, v.shape[1]))
+                            : data[i].size() * sizeof(float);
     }
     for (size_t i = 0; i < weights.size(); ++i) weights[i].t = &views[i];
     for (size_t i = weights.size(); i < views.size(); ++i)
@@ -107,12 +124,27 @@ struct OneBlock {
 // A zeroed block of each kind NemoChonk's fields extend (HC, GDN, attention, MLP, MoE, MTP), in one description with
 // what they need (an embedding and a head, the MTP layer's attention and MLP, the K/V, GDN and ring states): what
 // both backends open (tests/backends/cpu_ref/open_test.cpp; CUDA's rules in tests/backends/cuda/loader_test.cpp).
-// Opened, never run.
+// Opened, never run.  Beside them adapters for gate, up and down that no block takes until a case gives them: an MLP's
+// dense and packed ones, each linear's of its own rank and scale, and an expert stack's.
 struct ExtendedKinds : OneBlock {
   enum { kEmbed, kHc, kGdn, kAttn, kMlp, kMoe, kMtpAttn, kMtpMlp, kHead, kMtp, kBlocks };
   enum { kKv, kGdnState, kMtpKv, kRing, kStates };
   static constexpr int kVocab = 16, kExperts = 4, kNk = 1, kNv = 2, kDk = 32, kDv = 32, kConv = 4;
   std::vector<flyx_block> blocks = std::vector<flyx_block>(kBlocks);
+  flyx_lora dense[3], packed[3], stacked[3];
+
+  void make_adapters() {
+    constexpr int32_t k4 = FLYX_DT_LORA_Q4_64, k8 = FLYX_DT_LORA_Q8_64;
+    dense[0] = {tensor(3, kHidden), tensor(kInter, 3), 3, 2.0f, -1, -1, 0, 0};
+    dense[1] = {tensor(8, kHidden), tensor(kInter, 8), 8, 0.5f, -1, -1, 0, 0};
+    dense[2] = {tensor(5, kInter), tensor(kHidden, 5), 5, 1.5f, -1, -1, 0, 0};
+    packed[0] = {packed_tensor(3, kHidden, k4), packed_tensor(3, kInter, k4), 3, 1.5f,  // 4-bit directions and an
+                 packed_tensor(1, kHidden, k8), packed_tensor(1, kInter, k8), 1, 0};    // 8-bit one
+    packed[1] = {packed_tensor(2, kHidden, k8), packed_tensor(2, kInter, k8), 2, 0.5f, -1, -1, 0, 0};
+    packed[2] = {packed_tensor(5, kInter, k4), packed_tensor(5, kHidden, k4), 5, 1.0f, -1, -1, 0, 0};
+    for (int i : {0, 1}) stacked[i] = {tensor(4, kHidden), stack_tensor(kExperts, kInter, 4), 4, 1.0f, -1, -1, 0, 0};
+    stacked[2] = {stack_tensor(kExperts, 4, kInter), tensor(kHidden, 4), 4, 1.0f, -1, -1, 0, 0};
+  }
 
   flyx_block mlp_block() {
     flyx_block b{};
@@ -184,6 +216,7 @@ struct ExtendedKinds : OneBlock {
     states[kMtpKv] = kv_state(/*draft=*/true);
     states[kRing].kind = FLYX_STATE_RING;
     states[kRing].width = kHidden;
+    make_adapters();
     done();
     desc.vocab = kVocab;
     desc.n_blocks = kBlocks;
@@ -279,9 +312,15 @@ inline const std::vector<RuleCase<ExtendedKinds>>& parts_cases() {
   const auto eagle = [](const char* reason) {
     return flyx::backends::abi_checks::block_refusal(FLYX_BLOCK_EAGLE4, M::kMtp, reason);
   };
-  static constexpr auto adapt = [](M& m, flyx_lora& l) {
-    l = flyx_lora{m.blocks[M::kAttn].attn.q, 0, 4, 1.f, -1, -1, 0, 0};
+  // the MLP's adapters, or its experts'
+  static constexpr auto adapt = [](M& m, const flyx_lora (&of)[3]) -> flyx_lora* {
+    flyx_lora* const lora = &of == &m.stacked ? m.blocks[M::kMoe].moe.lora : m.blocks[M::kMlp].mlp.lora;
+    std::copy_n(of, 3, lora);
+    return lora;
   };
+  const char* const dense_shape = "an adapter that is not bf16, f16 or f32 [rank, in] and [out, rank] of its linear";
+  const char* const packed_shape =
+      "a packed adapter that is not [rank, in] and [rank, out] of its linear, of one type";
   // the MTP layer's place taken by another drafter's block
   static constexpr auto drafter = [](M& m, int kind) -> flyx_block& {
     flyx_block& b = m.blocks[M::kMtp];
@@ -322,7 +361,7 @@ inline const std::vector<RuleCase<ExtendedKinds>>& parts_cases() {
        [](M& m) {
          flyx_attn_block& a = m.blocks[M::kAttn].attn;
          a.gate = FLYX_GATE_AFTER_Q;
-         adapt(m, a.lora[FLYX_LIN_Q]);
+         a.lora[FLYX_LIN_Q] = m.dense[0];
        },
        at(M::kAttn, "an adapter on a gated attention's q whose gate rows' layout it does not say")},
       {"a rotary of no kind", [](M& m) { m.blocks[M::kAttn].attn.rope_kind = 9; },
@@ -387,10 +426,67 @@ inline const std::vector<RuleCase<ExtendedKinds>>& parts_cases() {
       {"Mamba-2 with a gated delta net's parts",
        [](M& m) { m.blocks[M::kGdn].gdn.rule = m.states[M::kGdnState].gdn_rule = FLYX_GDN_RULE_SSM; },
        at(M::kGdn, "a Mamba-2 block with a gated delta net's parts, or without its own")},
+      // adapters
+      {"dense adapters, each of its own rank and scale", [](M& m) { adapt(m, m.dense); }, ""},
+      {"an adapter on up alone", [](M& m) { m.blocks[M::kMlp].mlp.lora[1] = m.dense[1]; }, ""},
+      {"packed adapters of 4 bits, of 8 and of both", [](M& m) { adapt(m, m.packed); }, ""},
+      {"an expert stack's adapters", [](M& m) { adapt(m, m.stacked); }, ""},
+      {"an adapter of rank -1", [](M& m) { adapt(m, m.dense)[2].rank = -1; },
+       at(M::kMlp, "an adapter of a negative rank")},
+      {"an adapter of rank8 -1", [](M& m) { adapt(m, m.packed)[2].rank8 = -1; },
+       at(M::kMlp, "an adapter of a negative rank")},
+      {"8-bit directions beside none", [](M& m) { adapt(m, m.packed)[0].rank = 0; },
+       at(M::kMlp, "an adapter's rank8 without a, b and rank (8-bit directions alone go there)")},
+      {"an adapter of scale NaN",
+       [](M& m) { adapt(m, m.dense)[1].scale = std::numeric_limits<float>::quiet_NaN(); },
+       at(M::kMlp, "an adapter's scale is not finite")},
+      {"a packed adapter of an infinite scale",
+       [](M& m) { adapt(m, m.packed)[1].scale = std::numeric_limits<float>::infinity(); },
+       at(M::kMlp, "an adapter's scale is not finite")},
+      {"an adapter without its b", [](M& m) { adapt(m, m.dense)[0].b = -1; },
+       at(M::kMlp, "an adapter without its weights")},
+      {"an adapter past the weights", [](M& m) { adapt(m, m.dense)[0].a = m.desc.n_weights; },
+       at(M::kMlp, "an adapter without its weights")},
+      {"a dense adapter beside packed ones", [](M& m) { adapt(m, m.packed)[1] = m.dense[1]; },
+       at(M::kMlp, "dense adapters beside packed ones")},
+      {"a dense adapter with a rank8", [](M& m) { adapt(m, m.dense)[0].rank8 = 1; },
+       at(M::kMlp, "an adapter's rank8 beside dense weights")},
+      {"an adapter of integers", [](M& m) { m.views[size_t(adapt(m, m.dense)[0].b)].dtype = FLYX_DT_I32; },
+       at(M::kMlp, dense_shape)},
+      {"an adapter of another rank than its weights'", [](M& m) { adapt(m, m.dense)[1].rank = 4; },
+       at(M::kMlp, dense_shape)},
+      {"down's adapter on up", [](M& m) { adapt(m, m.dense)[1] = m.dense[2]; }, at(M::kMlp, dense_shape)},
+      {"a packed adapter's b as a dense one's",
+       [](M& m) {
+         flyx_tensor_view& b = m.views[size_t(adapt(m, m.packed)[2].b)];
+         std::swap(b.shape[0], b.shape[1]);
+       },
+       at(M::kMlp, packed_shape)},
+      {"a packed adapter of fewer bytes", [](M& m) { m.views[size_t(adapt(m, m.packed)[2].a)].nbytes -= 1; },
+       at(M::kMlp, packed_shape)},
+      {"a packed adapter of two types", [](M& m) { adapt(m, m.packed)[1].a = m.packed[0].a; },
+       at(M::kMlp, packed_shape)},
+      {"8-bit directions beside 8-bit ones",
+       [](M& m) {
+         flyx_lora& up = adapt(m, m.packed)[1];
+         up.a8 = m.packed[0].a8, up.b8 = m.packed[0].b8, up.rank8 = 1;
+       },
+       at(M::kMlp, "an adapter's rank8 beside 8-bit directions in a, b and rank")},
+      {"8-bit directions of another rank", [](M& m) { adapt(m, m.packed)[0].rank8 = 2; },
+       at(M::kMlp, "an adapter's 8-bit directions that are not [rank8, in] and [rank8, out] of its linear")},
+      {"8-bit directions without weights", [](M& m) { adapt(m, m.packed)[0].b8 = -1; },
+       at(M::kMlp, "an adapter's 8-bit directions that are not [rank8, in] and [rank8, out] of its linear")},
+      {"an expert stack's gate adapter of one b", [](M& m) { adapt(m, m.stacked)[0].b = m.dense[0].b; },
+       at(M::kMoe, "an expert stack's adapter that is not bf16, f16 or f32 [rank, in] and [experts, out, rank]")},
+      {"an expert stack's down adapter of one a", [](M& m) { adapt(m, m.stacked)[2].a = m.dense[2].a; },
+       at(M::kMoe, "an expert stack's adapter that is not bf16, f16 or f32 [experts, rank, in] and [out, rank]")},
+      {"packed adapters on an expert stack",
+       [](M& m) { std::copy_n(m.packed, 3, m.blocks[M::kMoe].moe.lora); },
+       at(M::kMoe, "a packed adapter on a stack of experts")},
       // drafters
       {"an MTP layer without a head", [](M& m) { m.blocks[M::kMtp].mtp.head = M::kEmbed; },
        at(M::kMtp, "no embedding, head, attention, or MLP or MoE block where it names one")},
-      {"an MTP layer with an adapter", [](M& m) { adapt(m, m.blocks[M::kMtpMlp].mlp.lora[0]); },
+      {"an MTP layer with an adapter", [](M& m) { m.blocks[M::kMtpMlp].mlp.lora[0] = m.dense[0]; },
        at(M::kMtp, "adapters on a drafter's blocks")},
       {"an MTP layer with hyper-connections of no blocks", [](M& m) { m.blocks[M::kMtp].mtp.has_hc = 1; },
        at(M::kMtp, "hyper-connections without their HC blocks")},

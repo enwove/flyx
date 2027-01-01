@@ -119,7 +119,7 @@ VisionVec WeightLoader::vision_put(const std::vector<float>& values) {
 
 VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, bool exact) {
   if (ws.empty()) return {};
-  VisionLin l = vision_lin_form(weights_, ws, m_->opt, exact);
+  VisionLin l = vision_lin_form(desc_.weights, ws, m_->opt, exact);
   if (!l.offloaded() && !l.quantized) {  // the file's own values, straight to the device
     if (l.form == VisionLin::Form::bf16) l.w.w = stack(ws);
     else l.w = lin_stack(ws);

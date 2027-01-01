@@ -1,13 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A target's own adapters as cpu_ref adds them (a block's linears, a routed expert stack's, the head's): checked
-// against their linears, rounded as the CUDA backend uploads them (loader/adapters.cpp), and where their rows are in
-// another order than their weight's, put in that order.
+// A target's own adapters as cpu_ref adds them (a block's linears, a routed expert stack's, the head's): rounded as the
+// CUDA backend uploads them (loader/adapters.cpp), and where their rows are in another order than their weight's, put
+// in that order.
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <functional>
-#include <stdexcept>
-#include <string>
 #include <vector>
 
 #include "backends/cpu_ref/model.h"
@@ -24,68 +21,22 @@ using Source = std::function<size_t(size_t)>;
 class AdapterReader {
  public:
   AdapterReader(const flyx_model_desc& desc, int block, RefModel* m)
-      : desc_(desc), block_(desc.blocks[block]), index_(block), m_(*m) {}
+      : desc_(desc), block_(desc.blocks[block]), m_(*m) {}
 
   void read() {
     const BlockLinears x = interfaces::adapter_sizing::linears(block_);
-    bool dense = false, packed = false;
-    for (int j = 0; j < x.n; ++j) {
-      const flyx_lora& l = x.lora[j];
-      if (l.rank < 0 || l.rank8 < 0) refuse("an adapter of a negative rank");
-      if (l.rank == 0 && l.rank8 > 0) refuse("a packed adapter must bind 8-bit-only directions in (a, b, rank)");
-      if (l.rank == 0) continue;  // none on this linear
-      if (!std::isfinite(l.scale)) refuse("an adapter's scale is not finite");
-      const flyx_tensor_view *a = tensor(l.a), *b = tensor(l.b);
-      const bool is_packed = a && flyx_dtype_is_lora_packed(a->dtype);
-      (is_packed ? packed : dense) = true;
-      if (is_packed)
-        check_packed(l, *a, b, x.in[j], x.out[j]);
-      else
-        read_dense(l, a, b, x.in[j], x.out[j]);
-    }
-    if (dense && packed) refuse("cannot mix dense and packed LoRA adapters in the same block");
+    for (int i = 0; i < x.n; ++i)
+      if (x.lora[i].rank > 0) round(x.lora[i]);
     if (block_.kind == FLYX_BLOCK_ATTN) order_attention(block_.attn);
-    if (block_.kind == FLYX_BLOCK_GDN && (dense || packed)) order_gdn(block_.gdn);
+    if (block_.kind == FLYX_BLOCK_GDN) order_gdn(block_.gdn);
   }
 
  private:
-  [[noreturn]] void refuse(const char* why) const {
-    throw std::runtime_error("block " + std::to_string(index_) + ": " + why);
-  }
-  const flyx_tensor_view* tensor(int w, const char* out_of_range = "an adapter names a weight out of range") const {
-    if (w < 0 || w >= desc_.n_weights) refuse(out_of_range);
-    return desc_.weights[w].t;
-  }
-  static bool is_matrix(const flyx_tensor_view& t, int rows, int cols) {
-    return t.ndim == 2 && t.shape[0] == rows && t.shape[1] == cols;
-  }
-
-  // Its values stay those it was packed from, exact (b transposed: [rank, out]).
-  void check_packed(const flyx_lora& l, const flyx_tensor_view& a, const flyx_tensor_view* b, int in, int out) const {
-    if (block_.kind == FLYX_BLOCK_MOE) refuse("routed expert stack adapters do not support packed dtypes");
-    if (!b || b->dtype != a.dtype) refuse("packed adapter a and b must share the same packed dtype");
-    if (!is_matrix(a, l.rank, in) || !is_matrix(*b, l.rank, out))
-      refuse("a packed adapter whose shape does not match its linear");
-    if (l.rank8 == 0) return;
-    if (a.dtype != FLYX_DT_LORA_Q4_64) refuse("rank8 anchor requires 4-bit primary adapter");
-    const char* out_of_range = "an adapter's rank8 anchor names a weight out of range";
-    const flyx_tensor_view *a8 = tensor(l.a8, out_of_range), *b8 = tensor(l.b8, out_of_range);
-    if (!a8 || !b8 || a8->dtype != FLYX_DT_LORA_Q8_64 || b8->dtype != FLYX_DT_LORA_Q8_64 ||
-        !is_matrix(*a8, l.rank8, in) || !is_matrix(*b8, l.rank8, out))
-      refuse("invalid rank8 anchor adapter dtype or shape");
-  }
-
-  // The CUDA backend uploads an f16 or f32 adapter as bf16: the same rounding.
-  void read_dense(const flyx_lora& l, const flyx_tensor_view* a, const flyx_tensor_view* b, int in, int out) {
-    if (l.rank8 > 0) refuse("rank8 requires packed LoRA dtypes");
-    const auto is_float = [](const flyx_tensor_view* t) {
-      return t && (t->dtype == FLYX_DT_BF16 || t->dtype == FLYX_DT_F16 || t->dtype == FLYX_DT_F32);
-    };
-    if (!is_float(a) || !is_float(b)) refuse("an adapter that is not bf16, f16 or f32");
-    if (block_.kind == FLYX_BLOCK_ATTN && (!is_matrix(*a, l.rank, in) || !is_matrix(*b, out, l.rank)))
-      refuse("an attention adapter whose shape does not match its linear");
+  // The CUDA backend uploads an f16 or f32 adapter as bf16.  A packed one's values stay those it was packed from.
+  void round(const flyx_lora& l) {
     for (const int w : {l.a, l.b}) {
-      if (desc_.weights[w].t->dtype == FLYX_DT_BF16) continue;
+      const int32_t dtype = desc_.weights[w].t->dtype;
+      if (dtype != FLYX_DT_F16 && dtype != FLYX_DT_F32) continue;
       const size_t n = m_.W[size_t(w)]->nbytes / sizeof(double);
       std::for_each(values(w), values(w) + n, [](double& v) { v = ops::round_bf16(v); });
     }
@@ -163,7 +114,6 @@ class AdapterReader {
 
   const flyx_model_desc& desc_;
   const flyx_block& block_;
-  const int index_;
   RefModel& m_;
 };
 

@@ -170,7 +170,7 @@ class WeightReader {
     if (lookup_tables_.count(i)) {
       read_lookup_table(i, w);
     } else if (flyx_dtype_is_lora_packed(dtype)) {
-      keep(i, packed_adapter(*w.t));
+      keep(i, ops::dequant_lora_packed(w.t));
       m_.packed_lora.insert(i);
     } else if (is_float(dtype) || is_nvfp4(dtype) || flyx_block_values(dtype)) {
       keep(i, values_of(i, w));
@@ -187,14 +187,6 @@ class WeightReader {
                                                 options_.ple_host_room, rows);
     if (w.t->dtype == FLYX_DT_F8E4M3 && w.scale2) m_.packed_scale[i] = ops::load(w.scale2, 0);
     m_.W[size_t(i)] = w.t;
-  }
-
-  static Values packed_adapter(const flyx_tensor_view& t) {
-    if (t.ndim != 2 || t.shape[0] <= 0 || t.shape[1] <= 0 ||
-        t.nbytes != uint64_t(t.shape[0]) * uint64_t(flyx_lora_packed_row_bytes(t.dtype, t.shape[1])))
-      throw std::runtime_error(std::string(t.name ? t.name : "packed lora") +
-                               ": invalid packed LoRA shape or byte size");
-    return ops::dequant_lora_packed(&t);
   }
 
   Values values_of(int i, const flyx_weight& w) {

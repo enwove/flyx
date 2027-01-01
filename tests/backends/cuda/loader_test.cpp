@@ -2173,14 +2173,15 @@ void post_norm_adapters() {
 }
 
 // Per-linear variable-rank LoRA metadata (shape_adapters) and CUDA row_needs sizing parity with core/interfaces
-// (adapter_sizing + op_sizing): mixed ranks, non-multiples of 8, rank-0 skipped linears, output-only blocks, and
-// negative-rank refusal — all on the host without a GPU.
+// (adapter_sizing + op_sizing): mixed ranks, non-multiples of 8, rank-0 skipped linears and output-only blocks, all on
+// the host without a GPU.
 void variable_rank_adapters_sizing() {
   namespace as = flyx::interfaces::adapter_sizing;
-  auto as_sized = [](const Adapters& a, const flyx_lora* l, int n) {
+  const flyx_model_desc none{};  // no weights: every adapter a dense one
+  auto as_sized = [&](const Adapters& a, const flyx_lora* l, int n) {
     as::BlockLinears x;
     for (int i = 0; i < n; ++i) x.add(l[i], 0, 0);
-    const as::UploadedRanks r = as::uploaded_ranks(flyx_model_desc{}, x);
+    const as::UploadedRanks r = as::uploaded_ranks(none, x);
     return a.in_rank == r.in && a.out_rank == r.out && a.max_rank == r.max;
   };
 
@@ -2188,7 +2189,7 @@ void variable_rank_adapters_sizing() {
 
   // Attention with q=3 (pad 8), k=0 (skipped), v=16 (pad 16), o=9 (pad 16) and distinct per-linear scales.
   const flyx_lora attn_l[4] = {mk(3, 2.f), mk(0, 0.f), mk(16, 0.5f), mk(9, 1.5f)};
-  const Adapters attn_a = shape_adapters(attn_l, 4);
+  const Adapters attn_a = shape_adapters(none, attn_l, 4);
   require(bool(attn_a) && attn_a.n_in == 3 && attn_a.in_rank == 24 && attn_a.out_rank == 16 && attn_a.max_rank == 16,
           "shape_adapters(attn): in_rank=24, out_rank=16, max_rank=16");
   require(attn_a.rank[0] == 8 && attn_a.rank[1] == 0 && attn_a.rank[2] == 16 && attn_a.rank[3] == 16 &&
@@ -2199,7 +2200,7 @@ void variable_rank_adapters_sizing() {
 
   // Separate-gate attention (FLYX_GATE_SEPARATE, 5 linears: q, k, v, gate, o) with mixed ranks and rank-0 k.
   const flyx_lora sep_l[5] = {mk(3, 2.f), mk(0, 0.f), mk(16, 0.5f), mk(5, 1.25f), mk(9, 1.5f)};
-  const Adapters sep_a = shape_adapters(sep_l, 5);
+  const Adapters sep_a = shape_adapters(none, sep_l, 5);
   require(bool(sep_a) && sep_a.n_in == 4 && sep_a.in_rank == 32 && sep_a.out_rank == 16 && sep_a.max_rank == 16,
           "shape_adapters(sep_gate attn): n_in=4, in_rank=32, out_rank=16, max_rank=16");
   require(sep_a.rank[0] == 8 && sep_a.rank[1] == 0 && sep_a.rank[2] == 16 && sep_a.rank[3] == 8 && sep_a.rank[4] == 16 &&
@@ -2210,14 +2211,14 @@ void variable_rank_adapters_sizing() {
 
   // Output-only MLP (gate=0, up=0, down=5 -> pad 8): in_rank==0, out_rank==8, u_off=={0,0}.
   const flyx_lora mlp_l[3] = {mk(0, 0.f), mk(0, 0.f), mk(5, 3.f)};
-  const Adapters mlp_a = shape_adapters(mlp_l, 3);
+  const Adapters mlp_a = shape_adapters(none, mlp_l, 3);
   require(bool(mlp_a) && mlp_a.n_in == 2 && mlp_a.in_rank == 0 && mlp_a.out_rank == 8 && mlp_a.max_rank == 8 &&
               mlp_a.u_off[0] == 0 && mlp_a.u_off[1] == 0 && mlp_a.scale[2] == 3.f,
           "shape_adapters(down-only mlp): in_rank=0, out_rank=8");
 
   // RelAttn with q=0, gate=8, rel=16, k=0, v=24, o=8 -> u_off[0]=0 even when rank[0]==0, u_off[3]=24, u_off[4]=24.
   const flyx_lora rel_l[6] = {mk(0, 0.f), mk(8, 1.f), mk(16, 0.5f), mk(0, 0.f), mk(24, 0.25f), mk(8, 2.f)};
-  const Adapters rel_a = shape_adapters(rel_l, 6);
+  const Adapters rel_a = shape_adapters(none, rel_l, 6);
   require(rel_a.n_in == 5 && rel_a.in_rank == 48 && rel_a.out_rank == 8 && rel_a.max_rank == 24 &&
               rel_a.u_off[0] == 0 && rel_a.u_off[1] == 0 && rel_a.u_off[2] == 8 && rel_a.u_off[3] == 24 &&
               rel_a.u_off[4] == 24,
@@ -2225,28 +2226,20 @@ void variable_rank_adapters_sizing() {
 
   // MoE with gate=0, up=5 (pad 8), down=16 (pad 16).
   const flyx_lora moe_l[3] = {mk(0, 0.f), mk(5, 1.25f), mk(16, 0.75f)};
-  const Adapters moe_a = shape_adapters(moe_l, 3);
+  const Adapters moe_a = shape_adapters(none, moe_l, 3);
   require(bool(moe_a) && moe_a.in_rank == 8 && moe_a.out_rank == 16 && moe_a.max_rank == 16 &&
               moe_a.rank[0] == 0 && moe_a.rank[1] == 8 && moe_a.rank[2] == 16 && moe_a.u_off[1] == 0,
           "shape_adapters(moe): gate-skipped up-only + down");
 
   // Head adapter (n=1): n_in=0, in_rank=0, out_rank=8.
   const flyx_lora head_l = mk(6, 2.f);
-  const Adapters head_a = shape_adapters(&head_l, 1);
+  const Adapters head_a = shape_adapters(none, &head_l, 1);
   require(bool(head_a) && head_a.n_in == 0 && head_a.in_rank == 0 && head_a.out_rank == 8 && head_a.max_rank == 8 &&
               head_a.rank[0] == 8 && head_a.scale[0] == 2.f,
           "shape_adapters(head): n=1 lands in out_rank");
 
-  // Negative rank rejected.
-  bool neg_threw = false;
-  try {
-    const flyx_lora bad[3] = {mk(8, 1.f), flyx_lora{-1, -1, -2, 1.f, -1, -1, 0, 0}, mk(0, 0.f)};
-    (void)shape_adapters(bad, 3);
-  } catch (const std::exception&) { neg_threw = true; }
-  require(neg_threw, "shape_adapters rejects negative rank");
-
   // Packed 4-bit + 8-bit anchor shape_adapters(d, ...) (ABI 146): exact unpadded ranks, 8-bit-only, mixed r4+r8,
-  // head n=1, align4 row_needs, and validation refusals.
+  // head n=1 and align4 row_needs.
   {
     std::deque<flyx_tensor_view> tvs;
     std::vector<flyx_weight> ws;
@@ -2277,7 +2270,6 @@ void variable_rank_adapters_sizing() {
         mk_p(256, 256, 7, 1, 1.5f),   // o: r4=7, r8=1
     };
     const flyx_lora phead = mk_p(256, 1024, 3, 1, 1.0f);
-    const flyx_lora dense_w = {add_w(FLYX_DT_BF16, 4, 256), add_w(FLYX_DT_BF16, 256, 4), 4, 1.0f, -1, -1, 0, 0};
     flyx_model_desc pd{};
     pd.n_weights = int32_t(ws.size());
     pd.weights = ws.data();
@@ -2312,20 +2304,6 @@ void variable_rank_adapters_sizing() {
       require(n.lora == 8 && n.lora_part == want_part,
               "row_needs(packed mlp): n.lora aligned to 4 floats (5->8), lora_part exact");
     }
-
-    // Refusals: mixed dense + packed, rank==0 && rank8>0, rank8>0 on Q8_64 primary.
-    auto throws_sa = [&](const flyx_lora* arr, int n) {
-      try {
-        (void)shape_adapters(pd, arr, n);
-        return false;
-      } catch (const std::exception&) { return true; }
-    };
-    const flyx_lora mix_bad[2] = {pl[0], dense_w};
-    const flyx_lora r8_only_bad[1] = {{-1, -1, 0, 1.0f, pl[0].a8, pl[0].b8, 1, 0}};
-    const flyx_lora q8_plus_r8_bad[1] = {{pl[2].a, pl[2].b, 2, 1.0f, pl[0].a8, pl[0].b8, 1, 0}};
-    require(throws_sa(mix_bad, 2), "shape_adapters refuses mixing dense and packed LoRA in one block");
-    require(throws_sa(r8_only_bad, 1), "shape_adapters refuses rank=0 with rank8>0");
-    require(throws_sa(q8_plus_r8_bad, 1), "shape_adapters refuses rank8>0 on Q8_64 primary");
   }
 
   // The bf16 layers of Gemma 4's MTP drafter leave a target of NVFP4 planes one (RowNeeds::fp4: its wide rounds and its

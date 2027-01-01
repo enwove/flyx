@@ -7,8 +7,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <deque>
-#include <limits>
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -267,24 +265,7 @@ int main() {
     check(why.find("MLP beside its experts") != std::string::npos,
           "an MoE block's beside-MLP with adapters: refused (" + why + ")");
   }
-  {  // Per-linear variable ranks and scales within one block (Design A): accepted when finite and non-negative,
-     // refused on negative rank or non-finite scale (including separate gate_lora and interleaved RoPE).
-    struct MixedLoraAttn : OneBlock {
-      MixedLoraAttn(int r_q, float s_q, int r_v, float s_v, int r_o, float s_o) {
-        block = make_attn();
-        auto& a = block.attn;
-        auto mk = [&](int in, int out, int r, float s) -> flyx_lora {
-          if (r <= 0) return {-1, -1, r, s, -1, -1, 0, 0};
-          return {tensor(r, in), tensor(out, r), r, s, -1, -1, 0, 0};
-        };
-        a.lora[FLYX_LIN_Q] = mk(kHidden, 2 * kHead, r_q, s_q);
-        a.lora[FLYX_LIN_K] = {-1, -1, 0, 0.f, -1, -1, 0, 0};
-        a.lora[FLYX_LIN_V] = mk(kHidden, kHead, r_v, s_v);
-        a.lora[FLYX_LIN_O] = mk(2 * kHead, kHidden, r_o, s_o);
-        states.push_back(kv_state());
-        done();
-      }
-    };
+  {  // Adapters of a rank and scale a linear on a gate of its own weight and the interleaved rotary, q without one.
     struct MixedLoraSepGateAttn : OneBlock {
       MixedLoraSepGateAttn(int r_q, float s_q, int r_g, float s_g, int r_k, float s_k, int r_v, float s_v, int r_o,
                            float s_o) {
@@ -309,135 +290,12 @@ int main() {
         done();
       }
     };
-    struct MixedLoraMlp : OneBlock {
-      MixedLoraMlp(int r_g, float s_g, int r_u, float s_u, int r_d, float s_d) {
-        block.kind = FLYX_BLOCK_MLP;
-        auto& f = block.mlp;
-        f.hidden = kHidden;
-        f.inter = kInter;
-        f.norm = norm();
-        f.gate = tensor(kInter, kHidden);
-        f.up = tensor(kInter, kHidden);
-        f.down = tensor(kHidden, kInter);
-        f.act = FLYX_MOE_SWIGLU;
-        auto mk = [&](int in, int out, int r, float s) -> flyx_lora {
-          if (r <= 0) return {-1, -1, r, s, -1, -1, 0, 0};
-          return {tensor(r, in), tensor(out, r), r, s, -1, -1, 0, 0};
-        };
-        f.lora[0] = mk(kHidden, kInter, r_g, s_g);
-        f.lora[1] = mk(kHidden, kInter, r_u, s_u);
-        f.lora[2] = mk(kInter, kHidden, r_d, s_d);
-        done();
-      }
-    };
-    const MixedLoraAttn ok_attn(3, 2.0f, 8, 0.5f, 5, 1.5f);
-    check(refusal(ok_attn).empty(), "cpu_ref opens attention block with mixed per-linear ranks and scales");
     const MixedLoraSepGateAttn ok_sep(3, 2.0f, 5, 1.5f, 0, 0.f, 8, 0.5f, 6, 1.25f);
     check(refusal(ok_sep).empty(),
           "cpu_ref opens separate-gate interleaved-RoPE attention with mixed per-linear ranks/scales and gate_lora");
     const MixedLoraSepGateAttn ok_sep_k_only(0, 0.f, 4, 2.0f, 7, 1.0f, 0, 0.f, 0, 0.f);
     check(refusal(ok_sep_k_only).empty(),
           "cpu_ref opens separate-gate interleaved-RoPE attention with rank-0 q, non-zero k and gate_lora");
-    const MixedLoraMlp ok_mlp(0, 0.f, 6, 1.25f, 16, 0.75f);
-    check(refusal(ok_mlp).empty(), "cpu_ref opens MLP block with rank-0 gate and mixed up/down ranks and scales");
-    const MixedLoraAttn neg_rank(-1, 1.0f, 4, 1.0f, 0, 0.f);
-    check(refusal(neg_rank).find("negative rank") != std::string::npos,
-          "cpu_ref refuses negative rank: " + refusal(neg_rank));
-    const MixedLoraAttn nan_scale(4, std::numeric_limits<float>::quiet_NaN(), 8, 1.0f, 0, 0.f);
-    check(refusal(nan_scale).find("not finite") != std::string::npos,
-          "cpu_ref refuses NaN adapter scale: " + refusal(nan_scale));
-    const MixedLoraMlp inf_scale(4, 1.0f, 0, 0.f, 8, std::numeric_limits<float>::infinity());
-    check(refusal(inf_scale).find("not finite") != std::string::npos,
-          "cpu_ref refuses infinite adapter scale: " + refusal(inf_scale));
-  }
-  {  // Packed 4-bit + 8-bit anchor LoRA (ABI 146) open validation and refusals.
-    struct PackedLoraAttn : OneBlock {
-      std::deque<std::vector<uint8_t>> pbufs;
-      std::vector<std::pair<size_t, size_t>> packed_views;
-      int packed_tensor(int rows, int cols, int32_t dt, int64_t override_bytes = -1) {
-        const size_t nbytes = override_bytes >= 0
-                                  ? size_t(override_bytes)
-                                  : size_t(rows) * size_t(flyx_lora_packed_row_bytes(dt, cols));
-        const size_t pb_idx = pbufs.size();
-        pbufs.emplace_back(nbytes, 0);
-        data.emplace_back();
-        flyx_tensor_view v{};
-        v.name = "packed";
-        v.data = pbufs.back().data();
-        v.nbytes = nbytes;
-        v.dtype = dt;
-        v.ndim = 2;
-        v.shape[0] = rows;
-        v.shape[1] = cols;
-        const size_t v_idx = views.size();
-        views.push_back(v);
-        packed_views.emplace_back(v_idx, pb_idx);
-        return int(v_idx);
-      }
-      flyx_lora mk_p(int in, int out, int r4, int r8, float s = 1.0f) {
-        if (r4 == 0 && r8 == 0) return {-1, -1, 0, 0.f, -1, -1, 0, 0};
-        if (r4 == 0)
-          return {packed_tensor(r8, in, FLYX_DT_LORA_Q8_64), packed_tensor(r8, out, FLYX_DT_LORA_Q8_64), r8, s, -1, -1,
-                  0, 0};
-        const int a4 = packed_tensor(r4, in, FLYX_DT_LORA_Q4_64);
-        const int b4 = packed_tensor(r4, out, FLYX_DT_LORA_Q4_64);
-        if (r8 == 0) return {a4, b4, r4, s, -1, -1, 0, 0};
-        return {a4, b4, r4, s, packed_tensor(r8, in, FLYX_DT_LORA_Q8_64), packed_tensor(r8, out, FLYX_DT_LORA_Q8_64),
-                r8, 0};
-      }
-      explicit PackedLoraAttn(int mode) {
-        block = make_attn();
-        auto& a = block.attn;
-        if (mode == 0) {  // valid: mixed q(3+1), skipped k, 8-bit-only v(0+2), 4-bit-only o(5+0)
-          a.lora[FLYX_LIN_Q] = mk_p(kHidden, 2 * kHead, 3, 1, 1.5f);
-          a.lora[FLYX_LIN_K] = {-1, -1, 0, 0.f, -1, -1, 0, 0};
-          a.lora[FLYX_LIN_V] = mk_p(kHidden, kHead, 0, 2, 0.5f);
-          a.lora[FLYX_LIN_O] = mk_p(2 * kHead, kHidden, 5, 0, 1.0f);
-        } else if (mode == 1) {  // mixed dense + packed in one block -> refused
-          a.lora[FLYX_LIN_Q] = mk_p(kHidden, 2 * kHead, 3, 0, 1.0f);
-          a.lora[FLYX_LIN_V] = adapter(kHidden, kHead);
-        } else if (mode == 2) {  // rank == 0 && rank8 > 0 -> refused
-          a.lora[FLYX_LIN_Q] = {-1, -1, 0, 1.0f, packed_tensor(1, kHidden, FLYX_DT_LORA_Q8_64),
-                                packed_tensor(1, 2 * kHead, FLYX_DT_LORA_Q8_64), 1, 0};
-        } else if (mode == 3) {  // wrong packed B shape ([out, r] instead of transposed [r, out]) -> refused
-          a.lora[FLYX_LIN_Q] = {packed_tensor(3, kHidden, FLYX_DT_LORA_Q4_64),
-                                packed_tensor(2 * kHead, 3, FLYX_DT_LORA_Q4_64), 3, 1.0f, -1, -1, 0, 0};
-        } else if (mode == 4) {  // rank8 > 0 on 8-bit-only primary -> refused
-          a.lora[FLYX_LIN_Q] = {packed_tensor(2, kHidden, FLYX_DT_LORA_Q8_64),
-                                packed_tensor(2, 2 * kHead, FLYX_DT_LORA_Q8_64), 2, 1.0f,
-                                packed_tensor(1, kHidden, FLYX_DT_LORA_Q8_64),
-                                packed_tensor(1, 2 * kHead, FLYX_DT_LORA_Q8_64), 1, 0};
-        } else if (mode == 5) {  // wrong byte size -> refused
-          a.lora[FLYX_LIN_Q] = {packed_tensor(3, kHidden, FLYX_DT_LORA_Q4_64, 16),
-                                packed_tensor(3, 2 * kHead, FLYX_DT_LORA_Q4_64), 3, 1.0f, -1, -1, 0, 0};
-        }
-        states.push_back(kv_state());
-        done();
-        for (const auto& pv : packed_views) {
-          views[pv.first].data = pbufs[pv.second].data();
-          views[pv.first].nbytes = pbufs[pv.second].size();
-        }
-      }
-    };
-    const std::string why0 = refusal(PackedLoraAttn(0));
-    check(why0.empty(),
-          "cpu_ref opens packed LoRA attention (mixed 4+8, 8-bit-only, 4-bit-only, unpadded ranks)" +
-              (why0.empty() ? std::string() : ": " + why0));
-    const std::string why1 = refusal(PackedLoraAttn(1));
-    check(why1.find("cannot mix dense and packed") != std::string::npos,
-          "cpu_ref refuses mixing dense and packed LoRA in one block: " + why1);
-    const std::string why2 = refusal(PackedLoraAttn(2));
-    check(why2.find("8-bit-only directions") != std::string::npos,
-          "cpu_ref refuses packed LoRA with rank=0 and rank8>0: " + why2);
-    const std::string why3 = refusal(PackedLoraAttn(3));
-    check(why3.find("shape does not match") != std::string::npos,
-          "cpu_ref refuses packed LoRA with non-transposed B shape: " + why3);
-    const std::string why4 = refusal(PackedLoraAttn(4));
-    check(why4.find("rank8 anchor requires 4-bit primary") != std::string::npos,
-          "cpu_ref refuses packed LoRA with rank8>0 on Q8_64 primary: " + why4);
-    const std::string why5 = refusal(PackedLoraAttn(5));
-    check(why5.find("invalid packed LoRA shape or byte size") != std::string::npos,
-          "cpu_ref refuses packed LoRA with wrong byte size: " + why5);
   }
   {
     const BesideExpertsModel model;

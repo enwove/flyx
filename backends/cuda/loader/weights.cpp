@@ -267,8 +267,7 @@ void ggml_nvfp4_planes_with(
 // ---- WeightLoader --------------------------------------------------------------------------
 WeightLoader::WeightLoader(flyx_bmodel* model, const flyx_model_desc& desc)
     : m_(model),
-      weights_(desc.weights),
-      n_weights_(desc.n_weights),
+      desc_(desc),
       asked_(size_t(std::max(desc.n_weights, 0))),
       noted_(size_t(std::max(desc.n_weights, 0))) {
   reads_.reset(model->file_reads);
@@ -305,8 +304,8 @@ void WeightLoader::copy_to_dst(void* dst, const void* src, size_t bytes) {
 }
 
 void WeightLoader::tensor_ahead(int w, bool to_host) {
-  if (!reads_.active() || w < 0 || w >= n_weights_) return;
-  const flyx_tensor_view* v = weights_[w].t;
+  if (!reads_.active() || w < 0 || w >= desc_.n_weights) return;
+  const flyx_tensor_view* v = desc_.weights[w].t;
   if (!v || !v->data || v->nbytes == 0) return;
   if (v->ndim == 2 && m_->opt.packed_blocks && blocks_supported(v->dtype, int(v->shape[1]))) {
     const BlockLayout l = blocks_layout(v->dtype);
@@ -329,7 +328,7 @@ void WeightLoader::tensor_ahead(int w, bool to_host) {
   }
   if (v->dtype == FLYX_DT_NVFP4 && v->nbytes >= (size_t(1) << 20)) {
     pieces_ahead(v->data, v->nbytes);
-    if (const auto* sc = weights_[w].scale; sc && sc->data && sc->nbytes >= (size_t(1) << 20))
+    if (const auto* sc = desc_.weights[w].scale; sc && sc->data && sc->nbytes >= (size_t(1) << 20))
       pieces_ahead(sc->data, sc->nbytes);
   }
 }
@@ -359,7 +358,7 @@ void WeightLoader::finish() {
 void WeightLoader::trim_read() {
   for (const int w : read_) {
     noted_[size_t(w)] = false;
-    const flyx_weight& fw = weights_[w];
+    const flyx_weight& fw = desc_.weights[w];
     for (const flyx_tensor_view* v : {fw.t, fw.scale, fw.scale2})
       if (v && v->data) trimmer_.trim(v->data, size_t(v->nbytes));
   }
@@ -367,14 +366,15 @@ void WeightLoader::trim_read() {
 }
 
 const flyx_tensor_view* WeightLoader::t(int w) const {
-  if (w < 0 || w >= n_weights_ || !weights_[w].t) throw std::runtime_error("weight " + std::to_string(w) + " missing");
+  if (w < 0 || w >= desc_.n_weights || !desc_.weights[w].t)
+    throw std::runtime_error("weight " + std::to_string(w) + " missing");
   asked_[size_t(w)] = true;
-  if (audit::on()) audit::weight(weights_[w].t->name);  // the allocations that follow are this weight's
+  if (audit::on()) audit::weight(desc_.weights[w].t->name);  // the allocations that follow are this weight's
   if (!noted_[size_t(w)]) {
     noted_[size_t(w)] = true;
     read_.push_back(w);
   }
-  return weights_[w].t;
+  return desc_.weights[w].t;
 }
 
 size_t WeightLoader::numel(const flyx_tensor_view* v) {
@@ -389,7 +389,7 @@ bool WeightLoader::numbers(const flyx_tensor_view* v) {
 }
 
 double WeightLoader::scale_of(int w) const {
-  const flyx_weight& fw = weights_[w];
+  const flyx_weight& fw = desc_.weights[w];
   const auto* s2 = fw.scale2;
   if (!s2 || fw.t->dtype == FLYX_DT_NVFP4 || fw.t->ndim != 2 || numel(s2) != 1) return 1;
   return flyx::ops::load(s2, 0);
@@ -526,8 +526,8 @@ void WeightLoader::upload_nvfp4_planes(int w, const RowOrder& order, uint8_t* ds
     return;
   }
   if (order) throw std::runtime_error(std::string(v->name) + ": NVFP4 rows are uploaded as stored");
-  const auto* sc = weights_[w].scale;
-  const auto* s2 = weights_[w].scale2;
+  const auto* sc = desc_.weights[w].scale;
+  const auto* s2 = desc_.weights[w].scale2;
   if (!sc || !s2 || sc->dtype != FLYX_DT_F8E4M3 || s2->dtype != FLYX_DT_F32)
     throw std::runtime_error(std::string(v->name) + ": bad NVFP4 scales");
   const float gain = static_cast<const float*>(s2->data)[0];
@@ -658,7 +658,7 @@ bool WeightLoader::can_stack(const std::vector<int>& ws) const {
   t(w0);
   for (int w : ws) {
     t(w);
-    if (!linear_stack_compatible(weights_[w0], weights_[w], m_->opt.packed_blocks)) return false;
+    if (!linear_stack_compatible(desc_.weights[w0], desc_.weights[w], m_->opt.packed_blocks)) return false;
   }
   return true;
 }
@@ -686,10 +686,10 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   // NVFP4 ones (a bf16 copy of the whole would hold the large ones at 2 bytes a weight).
   const int64_t K0 = t(ws[0])->shape[1];
   auto form = [&](int w) {
-    const StackForm f = flyx::backends::weight_form(weights_[w]);
+    const StackForm f = flyx::backends::weight_form(desc_.weights[w]);
     return f == StackForm::blocks && !(packable(w) && t(w)->shape[1] == K0) ? StackForm::dense : f;
   };
-  const StackForm major = flyx::backends::stack_form(weights_, n_weights_, ws, form);
+  const StackForm major = flyx::backends::stack_form(desc_.weights, desc_.n_weights, ws, form);
   const bool mixed = std::any_of(ws.begin(), ws.end(), [&](int w) { return form(w) != major; });
   for (int w : ws)  // what is quantized into the stack's form: matrices of its width whose values this reads, their
     if (mixed && major != StackForm::dense && form(w) != major) {  // rows within the staging slots (before allocating)
@@ -708,10 +708,10 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     for (int w : ws)
       if (form(w) == StackForm::blocks) {
         if (first < 0) first = w;
-        if (weights_[w].activations != weights_[first].activations)
+        if (desc_.weights[w].activations != desc_.weights[first].activations)
           throw std::runtime_error(std::string(t(w)->name) + ": a stack of tensors that round their inputs apart");
       }
-    const bool q8 = weights_[first].activations == FLYX_ACT_Q8;
+    const bool q8 = desc_.weights[first].activations == FLYX_ACT_Q8;
     for (size_t i = 0; i < ws.size();) {
       const bool kept = form(ws[i]) == StackForm::blocks;
       const size_t end = stack_run_end(
@@ -788,8 +788,8 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
 
 WeightLoader::ExpertCopy WeightLoader::expert_copy(const std::vector<int>& ws, int hot, bool mapped) const {
   const int w = ws.front();
-  const flyx_tensor_view* v = weights_[w].t;  // not t(): bind's trims follow what the block reads
-  const auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
+  const flyx_tensor_view* v = desc_.weights[w].t;  // not t(): bind's trims follow what the block reads
+  const auto layout = expert_layout(desc_.weights[w], m_->opt.packed_blocks);
   ExpertCopy c;
   c.all = size_t(v->shape[0]);
   c.direct = mapped;
@@ -801,7 +801,7 @@ WeightLoader::ExpertCopy WeightLoader::expert_copy(const std::vector<int>& ws, i
   if (ws.size() > 1) {  // a stack (expert_mat checks that its parts agree): an expert's rows are every part's
     c.N = 0;
     for (const int x : ws) {
-      c.parts.push_back({static_cast<const uint8_t*>(weights_[x].t->data), size_t(weights_[x].t->shape[1])});
+      c.parts.push_back({static_cast<const uint8_t*>(desc_.weights[x].t->data), size_t(desc_.weights[x].t->shape[1])});
       c.N += c.parts.back().rows;
     }
     c.rows = c.E * c.N;
@@ -854,7 +854,7 @@ void WeightLoader::expert_ahead(const std::vector<int>& ws, int hot, bool mapped
   // one queued here and not taken is given back when it takes a later one).
   if (!reads_.active() || ws.empty() || experts_.count(ws)) return;
   for (const int w : ws)
-    if (w < 0 || w >= n_weights_ || !weights_[w].t) return;
+    if (w < 0 || w >= desc_.n_weights || !desc_.weights[w].t) return;
   queue_expert_reads(expert_copy(ws, hot, mapped));
 }
 
@@ -862,7 +862,7 @@ void WeightLoader::expert_ahead(const std::vector<int>& ws, int hot, bool mapped
 std::vector<float> WeightLoader::expert_scales(int w) const {
   const size_t E = size_t(t(w)->shape[0]);
   std::vector<float> s(E, 1.f);
-  if (const auto* s2 = weights_[w].scale2) {
+  if (const auto* s2 = desc_.weights[w].scale2) {
     const size_t n = numel(s2);
     if (n != E && n != 1) throw std::runtime_error(std::string(t(w)->name) + ": unexpected per-expert scale length");
     for (size_t e = 0; e < E; ++e) s[e] = static_cast<float>(flyx::ops::load(s2, n == 1 ? 0 : e));
@@ -907,7 +907,8 @@ void WeightLoader::expert_parts(const std::vector<int>& ws, bool first_scales, s
   for (int x : ws) {
     const auto* u = t(x);
     if (u->ndim != 3 || u->dtype != v->dtype || size_t(u->shape[0]) != all || size_t(u->shape[2]) != K ||
-        bool(weights_[x].scale2) != bool(weights_[w].scale2) || (ws.size() > 1 && weights_[x].scale2 && !first_scales))
+        bool(desc_.weights[x].scale2) != bool(desc_.weights[w].scale2) ||
+        (ws.size() > 1 && desc_.weights[x].scale2 && !first_scales))
       throw std::runtime_error(std::string(u->name) + ": experts stacked with another dtype, shape or scale");
     part_rows.push_back(size_t(u->shape[1]));
     part_views.push_back(u);
@@ -1092,7 +1093,7 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, bool first_scales
   const int w = ws.front();
   if (auto it = experts_.find(ws); it != experts_.end()) return it->second;
   const auto* v = t(w);
-  auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
+  auto layout = expert_layout(desc_.weights[w], m_->opt.packed_blocks);
   const size_t all = size_t(v->shape[0]), K = size_t(v->shape[2]);
   std::vector<size_t> part_rows;                    // N_i
   std::vector<const flyx_tensor_view*> part_views;  // each part's view
@@ -1139,7 +1140,7 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, bool first_scales
                        });
   }
   auto* gains = upload_expert_scales();
-  em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N), {data, scales, e8, gains});
+  em = expert_mat_at(layout, v->dtype, desc_.weights[w].activations, int(E), int(N), {data, scales, e8, gains});
   if (measure_only) return em;
   return experts_[ws] = em;
 }
@@ -1161,7 +1162,7 @@ void WeightLoader::expert_into(const std::vector<int>& ws, const ExpertDestinati
     throw std::runtime_error(std::string(v->name) + ": experts laid in group objects " + why);
   };
   if (experts_.count(ws)) refuse("after planes of their own were uploaded (expert_mat)");
-  auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
+  auto layout = expert_layout(desc_.weights[w], m_->opt.packed_blocks);
   if (layout.e8_row) refuse("cannot carry E8M0 exponent planes (MXFP4 with MXFP8 inputs)");
   std::vector<size_t> part_rows;
   std::vector<const flyx_tensor_view*> part_views;
@@ -1552,7 +1553,7 @@ Lin WeightLoader::lin_f32(int w) {
   Lin l = lin(w);
   const auto* v = t(w);
   // FLYX_ACT_F32 (open refuses it on other dtypes): the file's values in passes of every length (Lin::f32_inputs)
-  const bool act_f32 = weights_[w].activations == FLYX_ACT_F32;
+  const bool act_f32 = desc_.weights[w].activations == FLYX_ACT_F32;
   if (v->ndim == 2 && (act_f32 || v->dtype == FLYX_DT_F32 || v->dtype == FLYX_DT_F16 || v->dtype == FLYX_DT_F64)) {
     l.round = round_weight(w, l.w);
     l.f32_inputs = act_f32;
@@ -1633,7 +1634,7 @@ BlockMat WeightLoader::pack_run(const std::vector<int>& ws, const std::vector<Ro
     total += size_t(t(w)->shape[0]);
   }
   for (int w : ws)
-    if (weights_[w].activations != weights_[ws[0]].activations)
+    if (desc_.weights[w].activations != desc_.weights[ws[0]].activations)
       throw std::runtime_error(std::string(t(w)->name) + ": a run of packed tensors differs in how it rounds inputs");
   const bool use_slab = (m_->slab_sink != nullptr);
   const bool to_host = host || (use_slab && !m_->slab_sink->device);
@@ -1648,7 +1649,7 @@ BlockMat WeightLoader::pack_run(const std::vector<int>& ws, const std::vector<Ro
               scales + r_first * row_scales, to_host, planes_finite);
     r_first += size_t(t(ws[i])->shape[0]);
   }
-  BlockMat b = block_mat(data, scales, first->dtype, int(total), weights_[ws[0]].activations);
+  BlockMat b = block_mat(data, scales, first->dtype, int(total), desc_.weights[ws[0]].activations);
   b.planes = planes_finite != nullptr;
   return b;
 }

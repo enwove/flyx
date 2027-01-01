@@ -53,9 +53,6 @@ struct PackedBlockPieces {
   PackedCarvePiece b4[6], b8[6];
 };
 
-// Whether any of a block's `n` linears carries an adapter (refusing negative ranks or rank8 without primary rank).
-bool any_lora(const flyx_lora* l, int n);
-
 // A target block's own adapters as uploaded (n linears, the last one's input its own): the active a's of the
 // n - 1 linears that read the block's input stacked, the last one's a, then each active b, each active linear padded
 // individually to a multiple of 8; rank-0 linears are omitted (empty AdapterPiece, 0 bytes).  None on any linear:

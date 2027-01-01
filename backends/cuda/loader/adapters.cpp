@@ -4,76 +4,15 @@
 #include "ops/dtype/ref.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
-#include <initializer_list>
 
 namespace flyx::cuda {
 
+namespace sizing = interfaces::adapter_sizing;
+
 namespace {
 
-// An adapter's rank as uploaded: its stored rank's up to a multiple of 8 (the second GEMM's K: gemm() takes those),
-// the a's rows past it and the b's columns zeros, so that B(Ax) is the same (r 1, 3 and 4 are on the Hub).
-int padded_rank(int rank) { return interfaces::adapter_sizing::padded_rank(rank); }
-
-template <class ViewFn>
-Adapters shape_adapters_impl(ViewFn view_of, const flyx_lora* l, int n) {
-  Adapters a;
-  if (!any_lora(l, n)) return a;
-  bool has_packed = false, has_dense = false;
-  for (int i = 0; i < n; ++i) {
-    if (l[i].rank <= 0) continue;
-    const flyx_tensor_view* ta = view_of(l[i].a);
-    expect(ta != nullptr, "an adapter weight is missing");
-    if (flyx_dtype_is_lora_packed(ta->dtype)) has_packed = true;
-    else has_dense = true;
-  }
-  expect(!(has_packed && has_dense), "a block cannot mix dense and packed LoRA adapters");
-  if (!has_packed) {
-    for (int i = 0; i < n; ++i) expect(l[i].rank8 == 0, "a dense LoRA adapter cannot specify rank8");
-    return shape_adapters(l, n);
-  }
-  a.packed = true;
-  a.n_in = n - 1;
-  int off4 = 0, off8 = 0;
-  for (int i = 0; i < n; ++i) {
-    if (i < a.n_in) {
-      a.u_off4[i] = off4;
-      a.u_off8[i] = off8;
-    }
-    if (l[i].rank <= 0) continue;
-    const flyx_tensor_view* ta = view_of(l[i].a);
-    int r4 = 0, r8 = 0;
-    if (ta->dtype == FLYX_DT_LORA_Q8_64) {
-      expect(l[i].rank8 == 0, "an 8-bit-only packed LoRA adapter cannot also set rank8");
-      r8 = l[i].rank;
-    } else {
-      expect(ta->dtype == FLYX_DT_LORA_Q4_64, "unsupported packed LoRA dtype");
-      r4 = l[i].rank;
-      r8 = l[i].rank8;
-    }
-    const int rk = r4 + r8;
-    a.rank4[i] = r4;
-    a.rank8[i] = r8;
-    a.rank[i] = rk;
-    a.scale[i] = l[i].scale;
-    a.max_rank = std::max(a.max_rank, rk);
-    if (i < a.n_in) {
-      off4 += r4;
-      off8 += r8;
-    } else {
-      a.out_rank4 = r4;
-      a.out_rank8 = r8;
-      a.out_rank = rk;
-    }
-  }
-  a.in_rank4 = off4;
-  a.in_rank8 = off8;
-  a.in_rank = off4 + off8;
-  return a;
-}
-
-size_t aligned(uint64_t bytes) { return size_t(interfaces::adapter_sizing::align256(bytes)); }
+size_t aligned(uint64_t bytes) { return size_t(sizing::align256(bytes)); }
 
 size_t piece_bytes(const AdapterPiece& parts) {
   size_t elems = 0;
@@ -81,7 +20,7 @@ size_t piece_bytes(const AdapterPiece& parts) {
   return aligned(uint64_t(elems) * sizeof(bf16));
 }
 
-// A packed piece's two planes, each carved to whole 256 bytes.
+// A packed piece's two planes, each carved to whole 256 bytes: of one type and width, a part after the other.
 struct PackedPlaneBytes {
   size_t codes = 0, scales = 0;
   size_t carved() const { return aligned(codes) + aligned(scales); }
@@ -91,13 +30,7 @@ PackedPlaneBytes packed_plane_bytes(const WeightLoader& L, const PackedCarvePiec
   size_t rows = 0;
   const int32_t dt = parts[0].dtype;
   const int cols = parts[0].cols;
-  for (const PackedCarvePart& p : parts) {
-    const flyx_tensor_view* t = L.t(p.w);
-    expect(t->dtype == dt && p.dtype == dt && p.cols == cols && t->ndim == 2 && t->shape[0] > 0 &&
-               t->shape[1] == cols,
-           std::string(t->name) + ": packed LoRA tensor shape or dtype mismatch");
-    rows += size_t(t->shape[0]);
-  }
+  for (const PackedCarvePart& p : parts) rows += size_t(L.t(p.w)->shape[0]);
   return {rows * size_t(flyx_lora_packed_code_bytes(dt, cols)),
           rows * 2 * size_t(flyx_lora_packed_scale_blocks(cols))};
 }
@@ -181,53 +114,37 @@ void split_packed_row(const uint8_t* row, int32_t dtype, int cols, const std::ve
 
 }  // namespace
 
-bool any_lora(const flyx_lora* l, int n) {
-  bool any = false;
-  for (int i = 0; i < n; ++i) {
-    expect(l[i].rank >= 0 && l[i].rank8 >= 0, "an adapter of a negative rank");
-    expect(l[i].rank > 0 || l[i].rank8 == 0,
-           "an adapter with rank8 > 0 must bind its primary weights in (a, b, rank)");
-    any = any || l[i].rank > 0;
-  }
-  return any;
-}
-
-// A block's adapters' metadata (per-linear padded rank, scale, u_off, in_rank, out_rank, max_rank) without uploading
-// weights (block_lora, moe_lora).
-Adapters shape_adapters(const flyx_lora* l, int n) {
-  Adapters a;
-  if (!any_lora(l, n)) return a;
-  a.n_in = n - 1;
-  int off = 0;
-  for (int i = 0; i < n; ++i) {
-    if (i < a.n_in) a.u_off[i] = off;
-    if (l[i].rank <= 0) continue;
-    expect(l[i].rank8 == 0, "dense shape_adapters cannot take rank8 > 0");
-    const int rk = padded_rank(l[i].rank);
-    a.rank[i] = rk;
-    a.scale[i] = l[i].scale;
-    a.max_rank = std::max(a.max_rank, rk);
-    if (i < a.n_in) off += rk;
-    else a.out_rank = rk;
-  }
-  a.in_rank = off;
-  return a;
-}
-
+// Every rank as uploaded: a dense adapter's up to a multiple of 8 (the second GEMM's K: gemm() takes those), the a's
+// rows past the stored ones and the b's columns zeros, so that B(Ax) is the same (r 1, 3 and 4 are on the Hub); a
+// packed one's 4-bit and 8-bit directions as they are.
 Adapters shape_adapters(const flyx_model_desc& d, const flyx_lora* l, int n) {
-  return shape_adapters_impl([&](int w) -> const flyx_tensor_view* {
-    return w >= 0 && w < d.n_weights ? d.weights[w].t : nullptr;
-  }, l, n);
+  Adapters a;
+  if (!sizing::has_adapters(l, n)) return a;
+  a.packed = sizing::block_is_packed(d, l, n);
+  a.n_in = n - 1;
+  for (int i = 0; i < n; ++i) {
+    const bool is_out = i == a.n_in;
+    if (!is_out) a.u_off[i] = a.in_rank, a.u_off4[i] = a.in_rank4, a.u_off8[i] = a.in_rank8;
+    if (l[i].rank <= 0) continue;
+    a.rank[i] = sizing::uploaded_rank(d, l[i]);
+    sizing::packed_ranks(d, l[i], &a.rank4[i], &a.rank8[i]);
+    a.scale[i] = l[i].scale;
+    a.max_rank = std::max(a.max_rank, a.rank[i]);
+    (is_out ? a.out_rank : a.in_rank) += a.rank[i];
+    (is_out ? a.out_rank4 : a.in_rank4) += a.rank4[i];
+    (is_out ? a.out_rank8 : a.in_rank8) += a.rank8[i];
+  }
+  return a;
 }
 
 std::vector<AdapterPiece> block_adapters(const WeightLoader& L, const BlockLinears& x, const AdapterOrder& order) {
   const auto& [n, l, in, out] = x;
-  if (!any_lora(l, n)) return {};
+  if (!sizing::has_adapters(l, n)) return {};
   auto part = [&](int i, bool a) {
     AdapterPiece p;
     if (l[i].rank <= 0) return p;
     const size_t stored = size_t(l[i].rank);
-    const size_t rank = size_t(padded_rank(l[i].rank)), more = rank - stored;
+    const size_t rank = size_t(sizing::padded_rank(l[i].rank)), more = rank - stored;
     const int w = a ? l[i].a : l[i].b;
     if (a) {
       p.push_back(AdapterPart{w, WeightLoader::numel(L.t(w))});
@@ -251,7 +168,7 @@ std::vector<AdapterPiece> block_adapters(const WeightLoader& L, const BlockLinea
 PackedBlockPieces block_adapters_packed(const WeightLoader& L, const BlockLinears& x, const AdapterOrder& order) {
   const auto& [n, l, in, out] = x;
   PackedBlockPieces p;
-  if (!any_lora(l, n)) return p;
+  if (!sizing::has_adapters(l, n)) return p;
   for (int i = 0; i < n; ++i) {
     if (l[i].rank <= 0) continue;
     const bool is_out = i == n - 1;
@@ -357,7 +274,6 @@ std::pair<uint8_t*, uint16_t*> AdapterCarve::take_packed(WeightLoader& L, const 
   for (const PackedCarvePart& part : parts) {
     const flyx_tensor_view& t = *L.t(part.w);
     const size_t rows = size_t(t.shape[0]);
-    expect(t.nbytes == uint64_t(rows) * uint64_t(stored_row), std::string(t.name) + ": packed LoRA byte size mismatch");
     std::vector<uint8_t> buf;
     const uint8_t* stored = packed_rows(t, &buf);
     const std::vector<size_t> from = packed_columns(t, part.col_perm, cols);
@@ -370,73 +286,40 @@ std::pair<uint8_t*, uint16_t*> AdapterCarve::take_packed(WeightLoader& L, const 
   return {codes, scales};
 }
 
-Adapters block_lora(WeightLoader& L, const BlockLinears& x, AdapterCarve& carve, const AdapterOrder& order) {
-  const auto& [n, l, in, out] = x;
-  Adapters a = shape_adapters_impl([&](int w) { return L.t(w); }, l, n);
-  if (!a) return a;
-  if (a.packed) {
-    auto packed_pair_ok = [](const flyx_tensor_view* ta, const flyx_tensor_view* tb, int32_t dt, int rank, int k_in,
-                             int k_out) {
-      return ta->dtype == dt && tb->dtype == dt && ta->ndim == 2 && tb->ndim == 2 && ta->shape[0] == rank &&
-             ta->shape[1] == k_in && tb->shape[0] == rank && tb->shape[1] == k_out &&
-             ta->nbytes == uint64_t(rank) * uint64_t(flyx_lora_packed_row_bytes(dt, k_in)) &&
-             tb->nbytes == uint64_t(rank) * uint64_t(flyx_lora_packed_row_bytes(dt, k_out));
-    };
-    for (int i = 0; i < n; ++i) {
-      if (l[i].rank <= 0) continue;
-      expect(std::isfinite(l[i].scale), "an adapter's scale is not finite");
-      expect((in[i] % 8) == 0, "packed LoRA input dimension must be a multiple of 8");
-      const flyx_tensor_view *ta = L.t(l[i].a), *tb = L.t(l[i].b);
-      const int32_t dt = ta->dtype;
-      expect(flyx_dtype_is_lora_packed(dt) && packed_pair_ok(ta, tb, dt, l[i].rank, in[i], out[i]),
-             std::string(ta->name) + ": packed LoRA primary weights mismatch [rank, in] / [rank, out] or byte width");
-      if (l[i].rank8 > 0) {
-        expect(dt == FLYX_DT_LORA_Q4_64, "packed LoRA rank8 > 0 requires 4-bit primary weights");
-        const flyx_tensor_view *ta8 = L.t(l[i].a8), *tb8 = L.t(l[i].b8);
-        expect(packed_pair_ok(ta8, tb8, FLYX_DT_LORA_Q8_64, l[i].rank8, in[i], out[i]),
-               std::string(ta8->name) +
-                   ": packed LoRA 8-bit anchor weights mismatch [rank8, in] / [rank8, out] or byte width");
-      }
-    }
-    const PackedBlockPieces pieces = block_adapters_packed(L, x, order);
-    auto take_plane = [&](const PackedCarvePiece& p4, const PackedCarvePiece& p8) -> PackedPlane {
-      const auto [q4, s4] = carve.take_packed(L, p4);
-      const auto [q8, s8] = carve.take_packed(L, p8);
-      return {q4, s4, reinterpret_cast<const int8_t*>(q8), s8};
-    };
-    a.a_in_p = take_plane(pieces.a_in4, pieces.a_in8);
-    a.a_out_p = take_plane(pieces.a_out4, pieces.a_out8);
-    for (int i = 0; i < n; ++i) a.b_p[i] = take_plane(pieces.b4[i], pieces.b8[i]);
-    return a;
-  }
-  for (int i = 0; i < n; ++i) {
-    if (l[i].rank <= 0) continue;
-    expect(std::isfinite(l[i].scale), "an adapter's scale is not finite");
-    const int stored = l[i].rank;
-    const flyx_tensor_view *ta = L.t(l[i].a), *tb = L.t(l[i].b);
-    auto floats = [](const flyx_tensor_view* t) {
-      return t->dtype == FLYX_DT_BF16 || t->dtype == FLYX_DT_F16 || t->dtype == FLYX_DT_F32;
-    };
-    expect(floats(ta) && floats(tb) && ta->ndim == 2 && tb->ndim == 2 && ta->shape[0] == stored &&
-               ta->shape[1] == in[i] && tb->shape[0] == out[i] && tb->shape[1] == stored,
-           std::string(ta->name) +
-               ": an adapter that is not bf16, f16 or f32 [rank, in] and [out, rank] of its linear");
-  }
-  const auto pieces = block_adapters(L, x, order);
+// An adapter's pieces uploaded: what its linears' a's and b's are on the device.
+static Adapters with_pieces(Adapters a, WeightLoader& L, const std::vector<AdapterPiece>& pieces, AdapterCarve& carve) {
   a.a_in = carve.take(L, pieces[0]);
   a.a_out = carve.take(L, pieces[1]);
-  for (int i = 0; i < n; ++i) a.b[i] = carve.take(L, pieces[size_t(2 + i)]);
+  for (size_t i = 2; i < pieces.size(); ++i) a.b[i - 2] = carve.take(L, pieces[i]);
+  return a;
+}
+
+Adapters block_lora(WeightLoader& L, const BlockLinears& x, AdapterCarve& carve, const AdapterOrder& order) {
+  Adapters a = shape_adapters(L.desc(), x.lora, x.n);
+  if (!a) return a;
+  if (!a.packed) return with_pieces(a, L, block_adapters(L, x, order), carve);
+  for (int i = 0; i < x.n; ++i)
+    expect(x.lora[i].rank <= 0 || x.in[i] % 8 == 0, "a packed adapter on a linear whose inputs are no multiple of 8");
+  const PackedBlockPieces pieces = block_adapters_packed(L, x, order);
+  auto take_plane = [&](const PackedCarvePiece& p4, const PackedCarvePiece& p8) -> PackedPlane {
+    const auto [q4, s4] = carve.take_packed(L, p4);
+    const auto [q8, s8] = carve.take_packed(L, p8);
+    return {q4, s4, reinterpret_cast<const int8_t*>(q8), s8};
+  };
+  a.a_in_p = take_plane(pieces.a_in4, pieces.a_in8);
+  a.a_out_p = take_plane(pieces.a_out4, pieces.a_out8);
+  for (int i = 0; i < x.n; ++i) a.b_p[i] = take_plane(pieces.b4[i], pieces.b8[i]);
   return a;
 }
 
 std::vector<AdapterPiece> moe_adapters(const flyx_moe_block& b) {
   const flyx_lora* l = b.lora;
-  if (!any_lora(l, 3)) return {};
+  if (!sizing::has_adapters(l, 3)) return {};
   const size_t E = size_t(b.n_experts), I = size_t(b.inter), H = size_t(b.hidden);
   auto b_piece = [&](int i, size_t rows) {
     if (l[i].rank <= 0) return AdapterPiece{};
     const size_t stored = size_t(l[i].rank);
-    const size_t rank = size_t(padded_rank(l[i].rank)), more = rank - stored;
+    const size_t rank = size_t(sizing::padded_rank(l[i].rank)), more = rank - stored;
     AdapterPart p{l[i].b, rank * rows};
     if (more) p.width = rank;
     return AdapterPiece{p};
@@ -445,13 +328,13 @@ std::vector<AdapterPiece> moe_adapters(const flyx_moe_block& b) {
   for (int i : {0, 1}) {
     if (l[i].rank <= 0) continue;
     const size_t stored = size_t(l[i].rank);
-    const size_t rank = size_t(padded_rank(l[i].rank)), more = rank - stored;
+    const size_t rank = size_t(sizing::padded_rank(l[i].rank)), more = rank - stored;
     pieces[0].push_back(AdapterPart{l[i].a, stored * H});
     if (more) pieces[0].push_back(AdapterPart{-1, more * H});
   }
   if (l[2].rank > 0) {
     const size_t stored = size_t(l[2].rank);
-    const size_t rank = size_t(padded_rank(l[2].rank)), more = rank - stored;
+    const size_t rank = size_t(sizing::padded_rank(l[2].rank)), more = rank - stored;
     AdapterPart down_a{l[2].a, E * rank * I};
     if (more) down_a.depth = rank;
     pieces[1] = {down_a};
@@ -463,28 +346,8 @@ std::vector<AdapterPiece> moe_adapters(const flyx_moe_block& b) {
 }
 
 Adapters moe_lora(WeightLoader& L, const flyx_moe_block& b, AdapterCarve& carve) {
-  Adapters a = shape_adapters_impl([&](int w) { return L.t(w); }, b.lora, 3);
-  if (!a) return a;
-  expect(!a.packed, "packed LoRA adapters are not supported on sparse MoE expert blocks");
-  const int64_t E = b.n_experts, I = b.inter, H = b.hidden;
-  auto is = [&](const flyx_tensor_view* t, std::initializer_list<int64_t> dims) {
-    const bool floats = t->dtype == FLYX_DT_BF16 || t->dtype == FLYX_DT_F16 || t->dtype == FLYX_DT_F32;
-    return floats && t->ndim == int(dims.size()) && std::equal(dims.begin(), dims.end(), t->shape);
-  };
-  for (int i = 0; i < 3; ++i) {
-    if (b.lora[i].rank <= 0) continue;
-    expect(std::isfinite(b.lora[i].scale), "an adapter's scale is not finite");
-    const int64_t r = b.lora[i].rank;
-    const flyx_tensor_view *ta = L.t(b.lora[i].a), *tb = L.t(b.lora[i].b);
-    expect(i < 2 ? is(ta, {r, H}) && is(tb, {E, I, r}) : is(ta, {E, r, I}) && is(tb, {H, r}),
-           std::string(ta->name) + ": a routed expert stack's adapter that is not bf16, f16 or f32 " +
-               (i < 2 ? "[rank, hidden] and [experts, inter, rank]" : "[experts, rank, inter] and [hidden, rank]"));
-  }
-  const auto pieces = moe_adapters(b);
-  a.a_in = carve.take(L, pieces[0]);
-  a.a_out = carve.take(L, pieces[1]);
-  for (int i = 0; i < 3; ++i) a.b[i] = carve.take(L, pieces[size_t(2 + i)]);
-  return a;
+  const Adapters a = shape_adapters(L.desc(), b.lora, 3);
+  return a ? with_pieces(a, L, moe_adapters(b), carve) : a;
 }
 
 }  // namespace flyx::cuda

@@ -259,10 +259,9 @@ std::shared_ptr<AdapterCarve> carve_adapters(WeightLoader& L, flyx_bmodel* m, co
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
     const BlockLinears x = linears(b);
-    if (!any_lora(x.lora, x.n)) continue;
+    if (!x.adapted()) continue;
     const bool packed = interfaces::adapter_sizing::block_is_packed(d, x.lora, x.n);
     if (b.kind == FLYX_BLOCK_MOE) {
-      expect(!packed, "packed LoRA adapters are not supported on sparse MoE expert blocks");
       for (const auto& p : moe_adapters(b.moe)) carve->size(p);
       continue;
     }
