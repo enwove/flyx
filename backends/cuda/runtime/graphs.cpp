@@ -592,8 +592,7 @@ namespace {
 // launch was read (finished: what the graph holds is the driver's pool's again at once, for the next graph) and it ran
 // the graph in none of its last kGraphRecent rounds (0: made ahead, launched by none yet: at once).  B: the model's,
 // its lock held.  False: no room.
-bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
-  const size_t room = active_graph_keep(*s);
+bool make_room(flyx_seq* s, size_t bytes, size_t room, BatchRounds* B) {
   const uint64_t ggen = s->m->paged ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
   const uint64_t bepoch = s->m->expert_base_epoch.load(std::memory_order_relaxed);
   auto stale_own = [&](const flyx_seq::RoundGraph& g) {
@@ -662,14 +661,13 @@ bool make_room(flyx_seq* s, size_t bytes, BatchRounds* B) {
 
 // A failed capture can try again when enough of the protected graphs could have aged out.
 // This only schedules an attempt. make_room rechecks the last use and completion of every launch.
-unsigned long long retry_round(const flyx_seq& s, size_t bytes, const BatchRounds* batches) {
-  const size_t room = active_graph_keep(s);
+unsigned long long retry_round(const flyx_seq& s, size_t bytes, size_t room, const BatchRounds* batches) {
   if (bytes > room) return s.seq_no + kGraphRecent;
-  std::array<size_t, kGraphRecent + 1> released{};
+  std::array<size_t, kGraphRecent> released{};
   const auto count = [&](unsigned long long used, size_t held) {
     const auto expires = used + kGraphRecent;
     const auto wait = expires > s.seq_no ? expires - s.seq_no : 1;
-    released[std::min(wait, kGraphRecent)] += held;
+    if (wait < kGraphRecent) released[wait] += held;
   };
   for (const auto& [key, graph] : s.graph) count(graph.used, graph.bytes);
   if (batches)
@@ -692,8 +690,9 @@ bool make_graph_room(flyx_seq* s, size_t bytes) {
   BatchRounds* B = s->m->batch.get();
   std::unique_lock<std::mutex> lock;
   if (B) lock = std::unique_lock<std::mutex>(B->mu);
-  if (make_room(s, bytes, B)) return true;
-  s->graph_retry = retry_round(*s, bytes, B);
+  const size_t room = active_graph_keep(*s);
+  if (make_room(s, bytes, room, B)) return true;
+  s->graph_retry = retry_round(*s, bytes, room, B);
   return false;
 }
 
@@ -740,7 +739,7 @@ BatchGraphs::iterator drop_batch_graph(BatchRounds& B, BatchGraphs::iterator it,
 
 bool make_batch_room(BatchRounds& B, flyx_seq* const* seqs, int n, size_t share) {
   for (int i = 0; i < n; ++i)
-    if (!make_room(seqs[i], share, &B)) return false;
+    if (!make_room(seqs[i], share, active_graph_keep(*seqs[i]), &B)) return false;
   return true;
 }
 
