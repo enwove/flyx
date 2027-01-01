@@ -412,6 +412,7 @@ class RoundChooser {
   int confirmed_copy_ = 0;  // consecutive drafts verified in this reply, including by the shadow
   bool copied_round_ = false;  // a lookup round accepted whole in this reply, timed or not
   int checked_width_ = 0;   // widest lookup tried on a verified copy in this reply, even if untimed
+  bool await_clock_ = false;  // pause probes after an untimed copy until a solo round teaches a price
   size_t copy_index_ = 0;
   double copy_ms_ = 0;  // last fully accepted lookup, for the next choice on this copy only
   bool wide_ready() const { return wide_ok_ && full_runs_ >= wide_need_; }

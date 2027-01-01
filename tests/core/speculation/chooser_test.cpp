@@ -421,7 +421,7 @@ void test_lookup_prices() {
   const std::vector<int> widths = {0, 3}, drafters = {-1, 0}, lookup = {3, 7}, narrower = {-1, 0};
   const std::vector<double> costs = {8., 10.};
   const auto source = range(1000, 512);
-  enum class Trial { cheap, expensive, untimed, fixed, shared, offload, stale, losing };
+  enum class Trial { cheap, expensive, untimed, fixed, shared, offload, stale, losing, capture };
   for (Trial trial : {Trial::cheap, Trial::expensive, Trial::untimed, Trial::fixed, Trial::shared, Trial::offload,
                       Trial::stale, Trial::losing}) {
     const std::vector<double> prices = {4., trial == Trial::offload ? 80. : trial == Trial::losing ? 14. : 7.85};
@@ -453,6 +453,40 @@ void test_lookup_prices() {
                        trial == Trial::stale;
     check(step() == (probe ? 7 : 3), "lookup pricing: try a stale or unseen width only at an affordable solo price");
     check(step() == (trial == Trial::cheap ? 7 : 3), "lookup pricing: keep a saving, no repeated costly or untimed probe");
+  }
+
+  // The middle width loses even on a perfect copy. Its price says nothing about the next width.
+  for (Trial trial : {Trial::cheap, Trial::expensive, Trial::untimed, Trial::offload, Trial::capture}) {
+    const std::vector<int> choices = {3, 7, 15}, parent = {-1, 0, 1};
+    const std::vector<double> prices = {4., 8.2, trial == Trial::offload ? 100. : 16.2};
+    RoundCosts clock;
+    clock.reset(prices, 0, &parent);
+    RoundChooser c;
+    c.configure(&widths, &drafters, &costs, &choices, nullptr, &prices, nullptr, nullptr, nullptr, &clock);
+    c.begin(true);
+    auto seq = source;
+    append(&seq, source, 0, 64);
+    int middle = 0, broad = 0;
+    bool recovered = false;
+    for (int i = 0; i < 20; ++i) {
+      const RoundChoice r = c.next(seq, 0);
+      if (!r.lookup) break;
+      middle += r.width == 7;
+      broad += r.width == 15;
+      if (trial == Trial::capture && r.width == 15 && broad == 1)
+        check(recovered, "lookup pricing: wait for a valid reading after a capture");
+      const bool timed = !(trial == Trial::untimed && middle) && !(trial == Trial::capture && r.width == 7);
+      if (timed && middle && r.width == 3) recovered = true;
+      const double ms = r.width == 3 ? 4. : r.width == 15 && trial == Trial::expensive ? 32. : 10.;
+      if (timed) clock.observe(r.index, int(seq.size()), ms);
+      append(&seq, source, seq.size() - source.size(), size_t(r.width + 1));
+      c.result(r, true, r.width, seq, 0, true, 0, -1, nullptr, nullptr, timed ? ms : 0., timed);
+    }
+    check(middle == 1, "lookup pricing: a losing intermediate width gets one probe");
+    if (trial == Trial::cheap || trial == Trial::capture)
+      check(broad > 1, "lookup pricing: discover and keep the cheaper wide round with a working clock");
+    else
+      check(broad == (trial == Trial::expensive ? 1 : 0), "lookup pricing: respect the clock and transfer budget");
   }
 
   // No lookup round pays at the load prices. A model drafter's rounds can still verify a copy by the shadow.
