@@ -103,172 +103,213 @@ std::optional<double> bound_pass_saving_ms(const UnifiedPlan& d, const PlanReque
          kLayoutGraphRecaptureMs;
 }
 
-BoundPassRoom UnifiedPlanner::bound_pass_room(const UnifiedPlan& decode, int64_t post_ctx, const LayoutRounds& rounds,
-                                              const BoundPassFacts& facts, const BoundPassBuilders& build) {
-  BoundPassRoom room;
-  if (!decode.ok) return room;
-  const std::optional<SessionBytes> none = build.session_bytes(0);
-  if (!none) return room;
-  room.priced = true;
-  // Every session keeps the room, and it never takes what the full-context sessions the load holds without it need:
-  // priced for those sessions or the ones that may decode together, the more.
+namespace {
+
+BoundPassSessionPromise session_promise(const UnifiedPlan& decode, const BoundPassFacts& facts,
+                                        const SessionBytes& none) {
   BoundPassSessionPromise promise;
   promise.decode_budget = facts.decode_budgets.device_bytes;
   promise.held_bytes = decode.held_peak_bytes;
   promise.holds_every_weight = holds_every_weight(decode);
-  promise.session_bytes = none->device;
-  promise.bill_bytes = none->bill;
+  promise.session_bytes = none.device;
+  promise.bill_bytes = none.bill;
   promise.committed_sessions = std::max(1, facts.committed_sessions);
   promise.decode_sessions = facts.session_limit == 0 ? kAutomaticDecodeSessions : std::max(1, facts.session_limit);
   promise.ceiling = facts.session_limit > 0 ? facts.session_limit : facts.default_sessions;
-  room.full_sessions = promise.full_sessions();
-  room.sessions = uint64_t(std::max(room.full_sessions, promise.decode_sessions));
+  return promise;
+}
+
+// A device budget with `bytes` taken off it (0: unbounded, and stays so).
+PrefillBudgets less(PrefillBudgets b, uint64_t bytes) {
+  if (b.device_bytes > 0) b.device_bytes = b.device_bytes > bytes ? b.device_bytes - bytes : 1;
+  return b;
+}
+
+// Prices each width a session could keep room for, then checks the one chosen at the end of the served context.
+class RoomSearch {
+ public:
+  RoomSearch(UnifiedPlanner& planner, const UnifiedPlan& decode, int64_t post_ctx, const LayoutRounds& rounds,
+             const BoundPassFacts& facts, const BoundPassBuilders& build, const SessionBytes& none)
+      : planner_(planner), post_ctx_(post_ctx), rounds_(rounds), facts_(facts), build_(build), none_(none),
+        promise_(session_promise(decode, facts, none)), decode_need_(walk_device_need(decode.walk_result)) {
+    room_.priced = true;
+    // Every session keeps the room, and it never takes what the full-context sessions the load holds without it need:
+    // priced for those sessions or the ones that may decode together, the more.
+    room_.full_sessions = promise_.full_sessions();
+    room_.sessions = uint64_t(std::max(room_.full_sessions, promise_.decode_sessions));
+    room_.round_tokens = layout_round_tokens(rounds);
+    room_.base = layout_token_price(rounds, room_.round_tokens, decode, kLayoutPriceContext);
+    if (!facts.publish_observed) own_planner_.emplace();
+  }
+
+  BoundPassRoom run(double first_output_weight) {
+    for (int rows = 2 * FLYX_MAX_ROWS; rows <= facts_.widest_rows && quote(rows); rows *= 2) {
+    }
+    room_.tokens = kPriorPassTokens;
+    room_.first_output_weight = first_output_weight;
+    room_.rows = settle_bound_pass_rows(
+        room_.quotes, room_.base.ms, room_.tokens, first_output_weight,
+        [&](size_t i) { return full_token_extra_ms(i); }, [&](size_t i) { return narrows_full_prompt(i); });
+    return std::move(room_);
+  }
+
+ private:
+  // One width's price; false where neither it nor a wider one has a room.
+  bool quote(int rows) {
+    const std::optional<SessionBytes> size = build_.session_bytes(rows);
+    if (!size) return false;
+    const uint64_t each = size->bill - std::min(size->bill, none_.bill);
+    if (each == 0) return false;  // the backend keeps no room for such passes (no paged runtime, or none at all)
+    const std::optional<uint64_t> budget = promise_.budget_with_room(each);
+    if (!budget) return false;
+    // The rounds' pageable expert stage covers such a pass's routed groups (WorkBatch::bound_pass_rows).
+    WorkBatch round = build_.work(1, 0, /*decode=*/true);
+    round.bound_pass_rows = rows;
+    PlanRequest kept = build_.request(round);
+    kept.state.budgets = facts_.decode_budgets;
+    kept.state.budgets.device_bytes = *budget;
+    kept.state.decode_budgets = kept.state.budgets;
+    const UnifiedPlan layout = planner_.solve_decode_layout(kept, post_ctx_, /*use_cache=*/false);
+    if (!layout.ok) return false;
+
+    BoundPassWidthQuote q;
+    q.rows = rows;
+    q.device_bytes = each * room_.sessions;
+    q.token_ms = layout_token_price(rounds_, room_.round_tokens, layout, kLayoutPriceContext).ms;
+    PlanRequest pass = kept;
+    pass.work = build_.work(rows, 0, /*decode=*/false);
+    pass.work.bound_pass_rows = rows;
+    if (own_planner_) price_own_layout(&pass, &q);
+    q.publish_ms = pass.publish_overhead_ms;
+    if (const auto saved = bound_pass_saving_ms(layout, pass, rows)) q.saved_ms = *saved + q.extras.ms();
+    kept_rounds_.push_back(std::move(kept));
+    room_.quotes.push_back(q);
+    return true;
+  }
+
   // Before any publish has run, what one costs past its copies is timed here: solving a prompt's own layout, with the
   // decode layout it returns to, is what the two publishes solve.  On a planner of its own, its manifests built first
   // by a narrower pass; the prompt's own layout solved as without the room (the whole budget, no bound layout
   // borrowed).  A publish timed so leaves out its mapping: what the prompt's own layout maps past the decode layout is
   // priced beside it (own_layout_vmm_ms).  Its move back to the decode layout is the planner's price of that layout.
-  std::optional<UnifiedPlanner> own_planner;
-  if (!facts.publish_observed) own_planner.emplace();
-  const uint64_t decode_need = walk_device_need(decode.walk_result);
-  room.round_tokens = layout_round_tokens(rounds);
-  room.base = layout_token_price(rounds, room.round_tokens, decode, kLayoutPriceContext);
-  std::vector<PlanRequest> kept_rounds;
-  // Widths from two rounds' rows, doubling.
-  for (int rows = 2 * FLYX_MAX_ROWS; rows <= facts.widest_rows; rows *= 2) {
-    const std::optional<SessionBytes> size = build.session_bytes(rows);
-    if (!size) break;
-    const uint64_t each = size->bill - std::min(size->bill, none->bill);
-    if (each == 0) break;  // the backend keeps no room for such passes (no paged runtime, or no such passes at all)
-    BoundPassWidthQuote q;
-    q.rows = rows;
-    q.device_bytes = each * room.sessions;
-    PrefillBudgets budgets = facts.decode_budgets;
-    const std::optional<uint64_t> room_budget = promise.budget_with_room(each);
-    if (!room_budget) break;
-    budgets.device_bytes = *room_budget;
-    // The rounds' pageable expert stage covers such a pass's routed groups (WorkBatch::bound_pass_rows).
-    WorkBatch round = build.work(1, 0, /*decode=*/true);
-    round.bound_pass_rows = rows;
-    PlanRequest req = build.request(round);
-    req.state.budgets = budgets;
-    req.state.decode_budgets = budgets;
-    const UnifiedPlan kept_layout = solve_decode_layout(req, post_ctx, /*use_cache=*/false);
-    if (!kept_layout.ok) break;
-    q.token_ms = layout_token_price(rounds, room.round_tokens, kept_layout, kLayoutPriceContext).ms;
-    PlanRequest pass = req;
-    pass.work = build.work(rows, 0, /*decode=*/false);
-    pass.work.bound_pass_rows = rows;
-    if (own_planner) {
-      PlanRequest own = pass;
-      own.work.bound_pass_rows = 0;
-      own.state.active_phase = 0;
-      own.state.budgets = facts.decode_budgets;
-      own.state.decode_budgets = own.state.budgets;
-      if (room.quotes.empty()) {
-        PlanRequest first = own;
-        first.work = build.work(FLYX_MAX_ROWS, 0, /*decode=*/false);
-        (void)own_planner->plan(first);
-      }
-      // Solved from nothing each time (the solved layouts dropped, the manifests kept), as a prompt's two publishes
-      // solve the two layouts.
-      std::vector<double> solves_ms;
-      UnifiedPlan own_layout;
-      for (int i = 0; i < kPublishSolves; ++i) {
-        own_planner->clear_cache();
-        const double ms = build.time_ms([&] { own_layout = own_planner->plan(own); });
-        if (!own_layout.ok) break;
-        solves_ms.push_back(ms);
-      }
-      if (own_layout.ok) {
-        pass.publish_overhead_ms = publish_from_solves_ms(std::move(solves_ms));
-        if (facts.vmm) {
-          const VmmCostModel& vmm = *facts.vmm;
-          const uint64_t need = walk_device_need(own_layout.walk_result);
-          q.extras.maps_ms =
-              own_layout_vmm_ms(need, decode_need, vmm.granule_bytes,
-                                vmm.map_ms_per_granule + vmm.access_ms_per_granule + vmm.unmap_ms_per_granule);
-          q.extras.unmaps_ms = own_layout_vmm_ms(need, decode_need, vmm.granule_bytes, vmm.unmap_ms_per_granule);
-        }
-        q.extras.move_back_ms = own_layout.move_to_decode_ms;
-      }
+  void price_own_layout(PlanRequest* pass, BoundPassWidthQuote* q) {
+    PlanRequest own = *pass;
+    own.work.bound_pass_rows = 0;
+    own.state.active_phase = 0;
+    own.state.budgets = facts_.decode_budgets;
+    own.state.decode_budgets = own.state.budgets;
+    if (room_.quotes.empty()) {
+      PlanRequest first = own;
+      first.work = build_.work(FLYX_MAX_ROWS, 0, /*decode=*/false);
+      (void)own_planner_->plan(first);
     }
-    q.publish_ms = pass.publish_overhead_ms;
-    kept_rounds.push_back(std::move(req));
-    if (const auto saved = bound_pass_saving_ms(kept_layout, pass, rows)) q.saved_ms = *saved + q.extras.ms();
-    room.quotes.push_back(q);
+    // Solved from nothing each time (the solved layouts dropped, the manifests kept), as a prompt's two publishes
+    // solve the two layouts.
+    std::vector<double> solves_ms;
+    UnifiedPlan layout;
+    for (int i = 0; i < kPublishSolves; ++i) {
+      own_planner_->clear_cache();
+      const double ms = build_.time_ms([&] { layout = own_planner_->plan(own); });
+      if (!layout.ok) return;
+      solves_ms.push_back(ms);
+    }
+    pass->publish_overhead_ms = publish_from_solves_ms(std::move(solves_ms));
+    if (facts_.vmm) {
+      const VmmCostModel& vmm = *facts_.vmm;
+      const auto past_decode_ms = [&](double ms_per_granule) {
+        return own_layout_vmm_ms(walk_device_need(layout.walk_result), decode_need_, vmm.granule_bytes, ms_per_granule);
+      };
+      q->extras.maps_ms =
+          past_decode_ms(vmm.map_ms_per_granule + vmm.access_ms_per_granule + vmm.unmap_ms_per_granule);
+      q->extras.unmaps_ms = past_decode_ms(vmm.unmap_ms_per_granule);
+    }
+    q->extras.move_back_ms = layout.move_to_decode_ms;
   }
-  room.tokens = kPriorPassTokens;
-  room.first_output_weight = choices_.workload.first_output_weight;
+
   // The end of the served context, with a width's room and without any: a decoded token on the decode layout there, and
-  // the passes of a prompt that fills it.  That prompt is solved as the loop solves one, on a planner of its own (the
-  // caches keep only what the load's rounds solve), the room of the sessions its budgets bill taken off them.  Its last
-  // kFullPromptRows rows are solved, where the K/V is largest, and each solve is bounded: a longer prompt has a manifest
-  // and a walk more for every pass, and where the host's RAM holds it at no width, the search goes on to ever narrower
-  // passes.  A prompt unsolved within the bound counts as one that fits at no width.
-  // The K/V a session maps outside the manifest as it grows (the MTP layer's) comes off them too: at the start of a
-  // session it is empty, and no session is open here to report it.
-  const int full_ctx = std::max(facts.max_ctx, 1);
-  const int full_rows = std::min(full_ctx, kFullPromptRows);
-  const auto less = [](PrefillBudgets b, uint64_t bytes) {
-    if (b.device_bytes > 0) b.device_bytes = b.device_bytes > bytes ? b.device_bytes - bytes : 1;  // 0: unbounded
-    return b;
-  };
-  const auto full_token_ms = [&](PlanRequest round) {
-    round.state.budgets = less(round.state.budgets, none->demand);
+  // the passes of a prompt that fills it.  The K/V a session maps outside the manifest as it grows (the MTP layer's)
+  // comes off both budgets: at the start of a session it is empty, and no session is open here to report it.
+  double full_token_ms(PlanRequest round) {
+    round.state.budgets = less(round.state.budgets, none_.demand);
     round.state.decode_budgets = round.state.budgets;
-    const UnifiedPlan layout = solve_decode_layout(round, full_ctx, /*use_cache=*/false);
-    return layout.ok ? layout_token_price(rounds, room.round_tokens, layout, full_ctx).ms
+    const UnifiedPlan layout = planner_.solve_decode_layout(round, full_ctx_, /*use_cache=*/false);
+    return layout.ok ? layout_token_price(rounds_, room_.round_tokens, layout, full_ctx_).ms
                      : std::numeric_limits<double>::infinity();
-  };
-  UnifiedPlanner full_planner;
-  const auto full_prompt = [&](int rows, uint64_t room_bytes, const PrefillBudgets& decode_budgets) {
-    WorkBatch work = build.work(full_rows, full_ctx - full_rows, /*decode=*/false);
+  }
+  double full_token_extra_ms(size_t i) {
+    if (!bare_token_ms_) {
+      PlanRequest bare = kept_rounds_[i];
+      bare.work.bound_pass_rows = 0;
+      bare.state.budgets = facts_.decode_budgets;
+      bare_token_ms_ = full_token_ms(bare);
+    }
+    return std::isfinite(*bare_token_ms_) ? full_token_ms(kept_rounds_[i]) - *bare_token_ms_ : 0.0;
+  }
+
+  // The passes of that prompt, solved as quote() solves one, on a planner of its own (the caches keep only what the
+  // load's rounds solve), the room of the sessions its budgets bill taken off them.  Its last kFullPromptRows rows are
+  // solved, where the K/V is largest, and each solve is bounded: a longer prompt has a manifest and a walk more for
+  // every pass, and where the host's RAM holds it at no width, the search goes on to ever narrower passes.  A prompt
+  // unsolved within the bound counts as one that fits at no width.
+  std::optional<HandPlanShape> full_prompt(int rows, uint64_t room_bytes, const PrefillBudgets& decode_budgets) {
+    WorkBatch work = build_.work(full_rows_, full_ctx_ - full_rows_, /*decode=*/false);
     work.bound_pass_rows = rows;
-    PlanRequest req = build.request(work);
+    PlanRequest req = build_.request(work);
     req.state.active_phase = 0;
     req.prefill_policy.max_walks = kFullPromptWalks;
     req.prefill_policy.max_stay_passes = kFullPromptStayPasses;
-    // No sub-batch is wider than an explicit prefill_chunk.
-    if (facts.prefill_chunk > 0) req.state.max_prefill_rows = std::min(req.state.max_prefill_rows, facts.prefill_chunk);
-    const uint64_t taken = room_bytes + none->demand;
+    const int chunk = facts_.prefill_chunk;  // no sub-batch is wider than an explicit one
+    if (chunk > 0) req.state.max_prefill_rows = std::min(req.state.max_prefill_rows, chunk);
+    const uint64_t taken = room_bytes + none_.demand;
     req.state.budgets = less(req.state.budgets, taken);
-    req.state.decode_budgets = less(decode_budgets, none->demand);
+    req.state.decode_budgets = less(decode_budgets, none_.demand);
     if (req.budget_for_shape)
-      req.budget_for_shape = [live = req.budget_for_shape, less,
+      req.budget_for_shape = [live = req.budget_for_shape,
                               taken](const HandPlanShape& shape) -> std::optional<PrefillBudgets> {
         const auto b = live(shape);
         return b ? std::optional(less(*b, taken)) : std::nullopt;
       };
-    const UnifiedPlan prompt = full_planner.plan(req);
-    std::optional<HandPlanShape> shape;
-    if (prompt.ok) shape = prompt.shape;
-    if (shape && facts.prefill_chunk > 0)
-      shape->pass_rows = std::min(shape->pass_rows > 0 ? shape->pass_rows : full_rows, facts.prefill_chunk);
+    const UnifiedPlan prompt = full_planner_.plan(req);
+    if (!prompt.ok) return std::nullopt;
+    HandPlanShape shape = prompt.shape;
+    if (chunk > 0) shape.pass_rows = std::min(shape.pass_rows > 0 ? shape.pass_rows : full_rows_, chunk);
     return shape;
-  };
-  std::optional<double> bare_token_ms;
-  const auto full_token_extra_ms = [&](size_t i) {
-    if (!bare_token_ms) {
-      PlanRequest bare = kept_rounds[i];
-      bare.work.bound_pass_rows = 0;
-      bare.state.budgets = facts.decode_budgets;
-      bare_token_ms = full_token_ms(bare);
-    }
-    return std::isfinite(*bare_token_ms) ? full_token_ms(kept_rounds[i]) - *bare_token_ms : 0.0;
-  };
-  std::optional<HandPlanShape> bare_prompt;
-  const auto narrows_full_prompt = [&](size_t i) {
-    if (!bare_prompt) bare_prompt = full_prompt(0, 0, facts.decode_budgets);
-    if (!bare_prompt) return false;
-    const uint64_t each = room.quotes[i].device_bytes / room.sessions;
-    const auto prompt = full_prompt(room.quotes[i].rows, each * uint64_t(promise.committed_sessions),
-                                    kept_rounds[i].state.budgets);
-    return !prompt || narrower_prompt_passes(*prompt, *bare_prompt, full_rows);
-  };
-  room.rows = settle_bound_pass_rows(room.quotes, room.base.ms, room.tokens, room.first_output_weight,
-                                     full_token_extra_ms, narrows_full_prompt);
-  return room;
+  }
+  bool narrows_full_prompt(size_t i) {
+    if (!bare_prompt_) bare_prompt_ = full_prompt(0, 0, facts_.decode_budgets);
+    if (!bare_prompt_) return false;
+    const uint64_t each = room_.quotes[i].device_bytes / room_.sessions;
+    const auto prompt = full_prompt(room_.quotes[i].rows, each * uint64_t(promise_.committed_sessions),
+                                    kept_rounds_[i].state.budgets);
+    return !prompt || narrower_prompt_passes(*prompt, *bare_prompt_, full_rows_);
+  }
+
+  UnifiedPlanner& planner_;
+  const int64_t post_ctx_;
+  const LayoutRounds& rounds_;
+  const BoundPassFacts& facts_;
+  const BoundPassBuilders& build_;
+  const SessionBytes none_;  // a session's that keeps no room
+  const BoundPassSessionPromise promise_;
+  const uint64_t decode_need_;
+  const int full_ctx_ = std::max(facts_.max_ctx, 1);
+  const int full_rows_ = std::min(full_ctx_, kFullPromptRows);
+
+  BoundPassRoom room_;
+  std::vector<PlanRequest> kept_rounds_;  // each quote's decode round
+  std::optional<UnifiedPlanner> own_planner_;  // none once a publish has been measured
+  UnifiedPlanner full_planner_;
+  std::optional<double> bare_token_ms_;  // without any room, at the end of the context
+  std::optional<HandPlanShape> bare_prompt_;
+};
+
+}  // namespace
+
+BoundPassRoom UnifiedPlanner::bound_pass_room(const UnifiedPlan& decode, int64_t post_ctx, const LayoutRounds& rounds,
+                                              const BoundPassFacts& facts, const BoundPassBuilders& build) {
+  const std::optional<SessionBytes> none = decode.ok ? build.session_bytes(0) : std::nullopt;
+  if (!none) return {};
+  return RoomSearch(*this, decode, post_ctx, rounds, facts, build, *none).run(choices_.workload.first_output_weight);
 }
 
 }  // namespace flyx::plan
