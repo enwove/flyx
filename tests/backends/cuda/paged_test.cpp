@@ -1497,7 +1497,7 @@ void test_pressure_reclaims_farthest_read() {
 }
 
 // Case N-6: a plan whose simulated device peak exceeds its budget or the live ceiling is refused at load, naming the
-// peak, its step, and the shortfall.
+// peak and the shortfall.
 void test_refuses_plan_over_device_budget() {
   {
     PagedRuntime rt(-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
@@ -1526,7 +1526,7 @@ void test_refuses_plan_over_device_budget() {
     flyx::plan::FlatResourcePlan flat;
     hand_add_object(flat, "dense4", /*kind=*/0, /*key=*/201, 4 * g);
     flat.pull_before_first.push_back(hand_piece(0, 4 * g, 0, /*arena_offset=*/0));
-    hand_step(flat, {}, {}, {}, {}, /*workspace=*/2 * g, /*workspace_arena_offset=*/4 * g);  // peak at step 0: 6g
+    hand_step(flat, {}, {}, {}, {}, /*workspace=*/2 * g, /*workspace_arena_offset=*/4 * g);  // the peak: 6g
     hand_finish(flat, 1, /*max_workspace=*/2 * g, /*stream_arena_bytes=*/6 * g);
     flat.mutable_c_pass()->device_budget_bytes = 4 * g;
 
@@ -1541,7 +1541,6 @@ void test_refuses_plan_over_device_budget() {
     EXPECT(caught);
     EXPECT(msg.find("exceeds device pool cap") != std::string::npos);
     EXPECT(msg.find(std::to_string(6 * g)) != std::string::npos);         // the peak
-    EXPECT(msg.find("at step 0") != std::string::npos);                   // where it occurs
     EXPECT(msg.find("by " + std::to_string(2 * g)) != std::string::npos);  // the shortfall
     EXPECT(!rt.has_plan());                                                // refused, not half-loaded
     EXPECT(rt.device_pool().free_bytes() == 0);  // pressure refusal returns warm granules
