@@ -75,7 +75,7 @@ std::string price_decode_return(const ResourceManifest& manifest, const WalkPlan
       to.decode_held_peak_bytes > walk.held_peak_bytes ? to.decode_held_peak_bytes - walk.held_peak_bytes : 0;
   uint64_t tail = headroom;
   for (const DecodeOnlyWeight& w : weights) {
-    const uint64_t mapped = ceil_granules(w.bytes, granule) * granule;
+    const uint64_t mapped = whole_granules(w.bytes, granule);
     if (w.read_by_pass && mapped <= tail) {
       tail -= mapped;
       out->tail_overlapped_decode_bytes += w.bytes;

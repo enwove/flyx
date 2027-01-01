@@ -187,7 +187,7 @@ uint64_t granule_union_bytes(std::span<const ByteSpan> spans, uint64_t granule_b
   uint64_t counted_to = 0;  // the end of the granules counted so far
   for (const ByteSpan& s : spans) {
     const uint64_t begin = std::max(counted_to, s.first / gran * gran);
-    const uint64_t end = (s.second + gran - 1) / gran * gran;
+    const uint64_t end = whole_granules(s.second, gran);
     if (end > begin) sum += end - begin;
     counted_to = std::max(counted_to, end);
   }

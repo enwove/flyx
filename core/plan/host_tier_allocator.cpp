@@ -1,17 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/host_tier_allocator.h"
 
+#include "core/plan/manifest_objects.h"
 #include "core/plan/sort_value.h"
 
 #include <algorithm>
 #include <unordered_map>
 
 namespace flyx::plan {
-
-uint64_t HostTierAllocator::round_up_granule(uint64_t bytes, uint64_t granule) noexcept {
-  if (bytes == 0 || granule <= 1ull) return bytes;
-  return ((bytes + granule - 1ull) / granule) * granule;
-}
 
 DecodeTierResult HostTierAllocator::solve_decode(const DecodeTierRequest& req) {
   DecodeTierResult out;
@@ -24,7 +20,7 @@ DecodeTierResult HostTierAllocator::solve_decode(const DecodeTierRequest& req) {
   uint64_t total_cand_logical = 0;
   for (HostTierCandidate c : req.candidates) {
     if (c.id < 0 || size_t(c.id) >= req.num_objects || c.logical_bytes == 0) continue;
-    if (c.aligned_granule_bytes == 0) c.aligned_granule_bytes = round_up_granule(c.logical_bytes, gran);
+    if (c.aligned_granule_bytes == 0) c.aligned_granule_bytes = whole_granules(c.logical_bytes, gran);
     list.push_back(c);
     total_cand_logical += c.logical_bytes;
   }
@@ -60,7 +56,7 @@ DecodeTierResult HostTierAllocator::solve_decode(const DecodeTierRequest& req) {
   for (const auto& [g, max_b] : req.arena_group_max_bytes) {
     if (g < 0) continue;
     const int slot = slot_of(g, false);
-    if (slot >= 0) slot_max[size_t(slot)] = round_up_granule(max_b, gran);
+    if (slot >= 0) slot_max[size_t(slot)] = whole_granules(max_b, gran);
   }
 
   // Fast path: when budget is unlimited or even conservative worst-case granule accounting fits completely in Pinned.
@@ -107,7 +103,7 @@ DecodeTierResult HostTierAllocator::solve_decode(const DecodeTierRequest& req) {
     uint64_t all_cand_phys = all_non_group;
     for (size_t slot = 0; slot < all_groups.size(); ++slot) {
       // When every candidate of a layer/group is pinned, contiguous packing uses round_up(logical, gran).
-      const uint64_t packed = round_up_granule(all_groups[slot].logical, gran);
+      const uint64_t packed = whole_granules(all_groups[slot].logical, gran);
       all_cand_phys += slot_max[slot] > 0 ? std::min(packed, slot_max[slot]) : packed;
     }
     if (req.pinned_budget.holds(req.non_candidate_pinned_bytes + all_cand_phys)) {

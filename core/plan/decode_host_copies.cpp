@@ -64,7 +64,7 @@ class KvPins {
     const double read_bytes = selected * bytes_per_token * double(t_.problem.rows);
     pin.save_ms = read_bytes / t_.problem.stage_bytes_per_ms + kKvHostGatherCallbackMs;
     if (priced()) {
-      const double granules = double(HostTierAllocator::round_up_granule(pin.active_bytes, granule_) / granule_);
+      const double granules = double(ceil_granules(pin.active_bytes, granule_));
       pin.map_ms = (granules * map_ms_per_granule_) / double(t_.problem.req.amortization.kv_pin_rounds);
     }
     return pin;
@@ -116,7 +116,7 @@ std::unordered_set<int> layers_kept_pinned(const DecodeTask& t, const DecodeDraf
   uint64_t spillable = 0;
   for (const ResourceObject& o : t.manifest().objects) {
     if (o.kind != ObjectKind::expert_group || !d.host_read(o.id) || !d.pinned(o.id)) continue;
-    const uint64_t bytes = HostTierAllocator::round_up_granule(o.bytes, granule);
+    const uint64_t bytes = whole_granules(o.bytes, granule);
     cold[o.owner.index] += bytes;
     spillable += bytes;
   }
@@ -172,7 +172,7 @@ void spill_past_pinned_budget(const DecodeTask& t, const KvPins& pins, const std
     HostTierCandidate c;
     c.id = o.id;
     c.logical_bytes = bytes;
-    c.aligned_granule_bytes = HostTierAllocator::round_up_granule(bytes, req.granule_bytes);
+    c.aligned_granule_bytes = whole_granules(bytes, req.granule_bytes);
     c.pinned_benefit_ms = save_ms;
     c.arena_group = arena;
     c.tie_key = tie;

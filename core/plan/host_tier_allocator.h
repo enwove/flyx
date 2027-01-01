@@ -46,8 +46,6 @@ struct DecodeTierResult {
 
 class HostTierAllocator {
  public:
-  static uint64_t round_up_granule(uint64_t bytes, uint64_t granule) noexcept;
-
   // Assign cold decode objects between Pinned and Pageable using exact granule ledger accounting (including packed
   // arena boundary granules capped per arena group), keeping highest pinned_benefit_ms/byte objects in Pinned.
   static DecodeTierResult solve_decode(const DecodeTierRequest& req);

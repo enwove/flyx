@@ -112,11 +112,9 @@ bool holds_weights_and_kv(const UnifiedPlan& plan) {
 }
 
 uint64_t exchange_vmm_granules(uint64_t added, uint64_t evicted, const HardwareSpeeds& speeds) {
-  const uint64_t gran = granule_of(speeds.vmm);
   const uint64_t paired = std::min(added, evicted);
   const uint64_t net = added > evicted ? added - evicted : evicted - added;
-  const uint64_t bytes = std::min<uint64_t>(paired, 64ull << 20) + net;
-  return (bytes + gran - 1) / gran;
+  return ceil_granules(std::min<uint64_t>(paired, 64ull << 20) + net, granule_of(speeds.vmm));
 }
 
 double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const HardwareSpeeds& speeds,
