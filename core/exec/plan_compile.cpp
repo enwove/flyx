@@ -78,7 +78,7 @@ class PlanAllocator::Compiler {
     made_ = Compile::refused;
     return false;
   }
-  uint64_t round_up(uint64_t bytes) const { return plan::ceil_granules(bytes, granule_) * granule_; }
+  uint64_t round_up(uint64_t bytes) const { return plan::whole_granules(bytes, granule_); }
 
   bool take_manifest() {
     if (!req_.build_manifest) return refuse("missing build_manifest callback");
