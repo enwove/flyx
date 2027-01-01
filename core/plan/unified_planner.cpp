@@ -8,7 +8,6 @@
 #include <utility>
 
 #include "core/plan/decode_layout.h"
-#include "core/plan/host_tier_allocator.h"
 #include "core/plan/manifest_objects.h"
 #include "core/plan/move_in_source.h"
 #include "core/plan/plan_contents.h"

@@ -2002,9 +2002,8 @@ class PageReader {
     have_last_ = true;
   }
 
-  void show(State& st, const std::string& bytes) {
-    if (!st.font || bytes.empty()) return;
-    show_with_height(st, bytes, glyph_height(st));
+  void show(State& st, const Obj& string) {
+    if (string.t == Obj::kStr && st.font && !string.s.empty()) show_with_height(st, string.s, glyph_height(st));
   }
 
   void line(State& st, double tx, double ty) {
@@ -2039,165 +2038,175 @@ class PageReader {
     L.scanned(from);
   }
 
+  // A content stream as it runs: its page's or its form's resources, and the graphics state.
+  struct Content {
+    const Obj& resources;
+    State st;
+    int depth = 0;
+    std::vector<State> saved;  // by q, for Q
+  };
+
+  // The operands before an operator: the first kKept of them.
+  class Operands {
+   public:
+    static constexpr size_t kKept = 64;
+    Operands() { v_.reserve(16); }
+    Obj* next() { return n_ == kKept ? &past_ : n_ == v_.size() ? &v_.emplace_back() : &v_[n_]; }
+    void keep() { n_ += n_ < kKept; }
+    void clear() { n_ = 0; }
+    bool has(size_t n) const { return n_ >= n; }
+    const Obj& last(size_t back = 0) const { return v_[n_ - 1 - back]; }
+    double number(size_t back = 0, double other = 0) const { return num(last(back), other); }
+    M last_matrix() const { return matrix(&v_[n_ - 6]); }
+
+   private:
+    std::vector<Obj> v_;
+    size_t n_ = 0;
+    Obj past_;
+  };
+
+  // An operator of one or two letters as a number (0 for any other: none that matters here is longer).
+  static constexpr uint32_t op_code(std::string_view op) {
+    if (op.size() == 1) return uint8_t(op[0]);
+    return op.size() == 2 ? uint32_t(uint8_t(op[0])) << 8 | uint8_t(op[1]) : 0;
+  }
+
   // A content stream's operators.  Its operands are steps of work and, until their operator has run, an allowance
   // of transient objects (an operand of more objects than that stops the document).
-  void interpret(std::string_view content, const Obj& resources, State st, int depth) {
+  void interpret(std::string_view content, const Obj& resources, const State& st, int depth) {
     uint64_t allowance = kMaxTransient;
     Lexer L{reinterpret_cast<const uint8_t*>(content.data()), content.size(), 0, b_, &allowance, false, false, false};
-    std::vector<Obj> ops;
-    ops.reserve(16);
-    size_t nops = 0;
-    std::vector<State> saved;
-    Obj overflow;
-    auto nums = [&](size_t k) { return nops >= k; };
+    Content c{resources, st, depth, {}};
+    Operands args;
     for (;;) {
-      Obj* dst = nops < 64 ? (nops == ops.size() ? &ops.emplace_back() : &ops[nops]) : &overflow;
-      if (L.value(dst)) {
-        if (nops < 64) ++nops;
+      if (L.value(args.next())) {
+        args.keep();
         continue;
       }
       if (L.stopped() || L.end() || !b_->ok() || ++operators_ > kMaxOperators) break;
       const std::string_view op = L.word();
-      if (op.empty()) {
-        ++L.i;
-        nops = 0;
-        allowance = kMaxTransient;
-        continue;
-      }
-      if (op.size() <= 2) {
-        switch (op[0]) {
-          case 'T':
-            if (op.size() == 2) {
-              switch (op[1]) {
-                case 'j':
-                  if (nums(1) && ops[nops - 1].t == Obj::kStr) show(st, ops[nops - 1].s);
-                  break;
-                case 'J':
-                  if (nums(1)) {
-                    const double h = st.font ? glyph_height(st) : 0;
-                    for (const auto& item : ops[nops - 1].a) {
-                      if (item.t == Obj::kStr) {
-                        show_with_height(st, item.s, h);
-                      } else if (item.t == Obj::kNum) {
-                        const double tx = -item.n / 1000 * st.size * st.th;
-                        st.tm.e += tx * st.tm.a;
-                        st.tm.f += tx * st.tm.b;
-                      }
-                    }
-                  }
-                  break;
-                case 'd':
-                  if (nums(2)) line(st, num(ops[nops - 2]), num(ops[nops - 1]));
-                  break;
-                case 'D':
-                  if (nums(2)) {
-                    st.tl = -num(ops[nops - 1]);
-                    line(st, num(ops[nops - 2]), num(ops[nops - 1]));
-                  }
-                  break;
-                case 'm':
-                  if (nums(6)) st.tm = st.tlm = matrix(&ops[nops - 6]);
-                  break;
-                case '*':
-                  line(st, 0, -st.tl);
-                  break;
-                case 'f':
-                  if (nums(2)) {
-                    const Obj& name = ops[nops - 2];
-                    if (name.t == Obj::kName) st.font = doc_.font(resources, name.s);
-                    st.size = num(ops[nops - 1]);
-                  }
-                  break;
-                case 'c':
-                  if (nums(1)) st.tc = num(ops[nops - 1]);
-                  break;
-                case 'w':
-                  if (nums(1)) st.tw = num(ops[nops - 1]);
-                  break;
-                case 'z':
-                  if (nums(1)) st.th = num(ops[nops - 1], 100) / 100;
-                  break;
-                case 'L':
-                  if (nums(1)) st.tl = num(ops[nops - 1]);
-                  break;
-                case 's':
-                  if (nums(1)) st.ts = num(ops[nops - 1]);
-                  break;
-                default: break;
-              }
-            }
-            break;
-          case 'q':
-            if (op.size() == 1 && saved.size() < 64) saved.push_back(st);
-            break;
-          case 'Q':
-            if (op.size() == 1 && !saved.empty()) {
-              const State back = saved.back();
-              saved.pop_back();
-              st.ctm = back.ctm;
-              st.font = back.font;
-              st.size = back.size;
-              st.tc = back.tc;
-              st.tw = back.tw;
-              st.th = back.th;
-              st.tl = back.tl;
-              st.ts = back.ts;
-            }
-            break;
-          case 'B':
-            if (op.size() == 2) {
-              if (op[1] == 'T') st.tm = st.tlm = M{};
-              else if (op[1] == 'I') inline_image(L);
-            }
-            break;
-          case 'c':
-            if (op.size() == 2 && op[1] == 'm' && nums(6)) st.ctm = mul(matrix(&ops[nops - 6]), st.ctm);
-            break;
-          case '\'':
-            if (op.size() == 1 && nums(1)) {
-              line(st, 0, -st.tl);
-              if (ops[nops - 1].t == Obj::kStr) show(st, ops[nops - 1].s);
-            }
-            break;
-          case '"':
-            if (op.size() == 1 && nums(3)) {
-              st.tw = num(ops[nops - 3]);
-              st.tc = num(ops[nops - 2]);
-              line(st, 0, -st.tl);
-              if (ops[nops - 1].t == Obj::kStr) show(st, ops[nops - 1].s);
-            }
-            break;
-          case 'D':
-            if (op.size() == 2 && op[1] == 'o' && nums(1) && ops[nops - 1].t == Obj::kName && b_->step()) {
-              const Obj& x = doc_.at(doc_.at(resources, "XObject"), ops[nops - 1].s);
-              const Obj& subtype = doc_.at(x, "Subtype");
-              if (subtype.s == "Image") {
-                const int w = int(whole(doc_.at(x, "Width"), 0, 0, 1000000));
-                const int h = int(whole(doc_.at(x, "Height"), 0, 0, 1000000));
-                if (int64_t(w) * h > int64_t(largest.w) * largest.h) largest = {&x, w, h};
-              } else if (subtype.s == "Form" && depth < 8 && active_.insert(&x).second) {
-                if (const std::string* form = doc_.form(x);
-                    form && b_->take(&b_->content, form->size(), Budget::kContent)) {
-                  const std::string& data = *form;
-                  State inner = st;
-                  const Obj& fm = doc_.at(x, "Matrix");
-                  if (fm.a.size() >= 6) {
-                    Obj m6[6];
-                    for (int k = 0; k < 6; ++k) m6[k] = doc_.get(fm.a[size_t(k)]);
-                    inner.ctm = mul(matrix(m6), st.ctm);
-                  }
-                  const Obj& own = doc_.at(x, "Resources");
-                  interpret(data, own.dict() ? own : resources, inner, depth + 1);
-                }
-                active_.erase(&x);
-              }
-            }
-            break;
-          default: break;
-        }
-      }
-      nops = 0;
+      if (op.empty()) ++L.i;
+      else if (op == "BI") inline_image(L);
+      else operate(op_code(op), args, c);
+      args.clear();
       allowance = kMaxTransient;
+    }
+  }
+
+  void operate(uint32_t op, const Operands& a, Content& c) {
+    State& st = c.st;
+    switch (op) {
+      case op_code("q"):
+        if (c.saved.size() < 64) c.saved.push_back(st);
+        break;
+      case op_code("Q"):
+        if (!c.saved.empty()) {  // all but where the text stands
+          const M tm = st.tm, tlm = st.tlm;
+          st = c.saved.back();
+          st.tm = tm;
+          st.tlm = tlm;
+          c.saved.pop_back();
+        }
+        break;
+      case op_code("cm"):
+        if (a.has(6)) st.ctm = mul(a.last_matrix(), st.ctm);
+        break;
+      case op_code("BT"): st.tm = st.tlm = M{}; break;
+      case op_code("Tc"):
+        if (a.has(1)) st.tc = a.number();
+        break;
+      case op_code("Tw"):
+        if (a.has(1)) st.tw = a.number();
+        break;
+      case op_code("Tz"):
+        if (a.has(1)) st.th = a.number(0, 100) / 100;
+        break;
+      case op_code("TL"):
+        if (a.has(1)) st.tl = a.number();
+        break;
+      case op_code("Ts"):
+        if (a.has(1)) st.ts = a.number();
+        break;
+      case op_code("Tf"):
+        if (a.has(2)) {
+          if (a.last(1).t == Obj::kName) st.font = doc_.font(c.resources, a.last(1).s);
+          st.size = a.number();
+        }
+        break;
+      case op_code("Tm"):
+        if (a.has(6)) st.tm = st.tlm = a.last_matrix();
+        break;
+      case op_code("Td"):
+        if (a.has(2)) line(st, a.number(1), a.number());
+        break;
+      case op_code("TD"):
+        if (a.has(2)) {
+          st.tl = -a.number();
+          line(st, a.number(1), a.number());
+        }
+        break;
+      case op_code("T*"): line(st, 0, -st.tl); break;
+      case op_code("Tj"):
+        if (a.has(1)) show(st, a.last());
+        break;
+      case op_code("TJ"):
+        if (a.has(1)) show_spaced(st, a.last().a);
+        break;
+      case op_code("'"):
+        if (a.has(1)) {
+          line(st, 0, -st.tl);
+          show(st, a.last());
+        }
+        break;
+      case op_code("\""):
+        if (a.has(3)) {
+          st.tw = a.number(2);
+          st.tc = a.number(1);
+          line(st, 0, -st.tl);
+          show(st, a.last());
+        }
+        break;
+      case op_code("Do"):
+        if (a.has(1) && a.last().t == Obj::kName && b_->step())
+          draw(doc_.at(doc_.at(c.resources, "XObject"), a.last().s), c);
+        break;
+      default: break;
+    }
+  }
+
+  // Strings with the space between them, in thousandths of the font's size.
+  void show_spaced(State& st, const std::vector<Obj>& items) {
+    const double height = st.font ? glyph_height(st) : 0;
+    for (const Obj& item : items) {
+      if (item.t == Obj::kStr) {
+        show_with_height(st, item.s, height);
+      } else if (item.t == Obj::kNum) {
+        const double tx = -item.n / 1000 * st.size * st.th;
+        st.tm.e += tx * st.tm.a;
+        st.tm.f += tx * st.tm.b;
+      }
+    }
+  }
+
+  // An image, of which the page's largest is kept, or a form: a content stream of its own, run once at a time.
+  void draw(const Obj& x, const Content& c) {
+    const Obj& subtype = doc_.at(x, "Subtype");
+    if (subtype.s == "Image") {
+      const int w = int(whole(doc_.at(x, "Width"), 0, 0, 1000000));
+      const int h = int(whole(doc_.at(x, "Height"), 0, 0, 1000000));
+      if (int64_t(w) * h > int64_t(largest.w) * largest.h) largest = {&x, w, h};
+    } else if (subtype.s == "Form" && c.depth < 8 && active_.insert(&x).second) {
+      if (const std::string* form = doc_.form(x); form && b_->take(&b_->content, form->size(), Budget::kContent)) {
+        State inner = c.st;
+        if (const Obj& own = doc_.at(x, "Matrix"); own.a.size() >= 6) {
+          Obj m[6];
+          for (size_t k = 0; k < 6; ++k) m[k] = doc_.get(own.a[k]);
+          inner.ctm = mul(matrix(m), c.st.ctm);
+        }
+        const Obj& own = doc_.at(x, "Resources");
+        interpret(*form, own.dict() ? own : c.resources, inner, c.depth + 1);
+      }
+      active_.erase(&x);
     }
   }
 

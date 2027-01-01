@@ -206,8 +206,7 @@ class ShapeEstimator {
     tr.h2d_pinned_bytes = back - tr.h2d_pageable_bytes;
     const uint64_t held = rounded(std::max(0.0, m.arena + std::min(double(g_.weight_bytes), m.kept)));
     const uint64_t grows = t_.home.held_peak_bytes > held ? t_.home.held_peak_bytes - held : 0;
-    const uint64_t granule = granule_of(speeds_.vmm);
-    tr.vmm_granules = grows > 0 ? (grows + granule - 1) / granule : 0;
+    tr.vmm_granules = ceil_granules(grows, granule_of(speeds_.vmm));
     return speeds_.price_transition_ms(tr);
   }
 

@@ -144,11 +144,8 @@ uint64_t pinned_weight_bytes(const ResourceManifest& manifest, const WalkPlan& p
     if (host_copy_pageable(plan, id)) continue;  // private copies are already in the walk's RAM peak
     (o.kind == ObjectKind::expert_group ? expert_layers[o.owner.index] : others) += (o.bytes + 255) & ~uint64_t(255);
   }
-  const auto granules = [granule](uint64_t bytes) {
-    return granule > 1 ? ceil_granules(bytes, granule) * granule : bytes;
-  };
-  uint64_t sum = granules(others);
-  for (const auto& [_, bytes] : expert_layers) sum += granules(bytes);
+  uint64_t sum = whole_granules(others, granule);
+  for (const auto& [_, bytes] : expert_layers) sum += whole_granules(bytes, granule);
   return sum;
 }
 
@@ -442,7 +439,7 @@ class LoadPlacer {
     uint64_t pool = 0;
     for (int id : candidates) {
       const uint64_t with = pool + align_pool_slot(packed_bytes(m_.objects[size_t(id)]));
-      if ((granule > 1 ? ceil_granules(with, granule) * granule : with) > room) continue;
+      if (whole_granules(with, granule) > room) continue;
       pool = with;
       out_.plan.keep[size_t(id)] = Keep::resident;
       out_.plan.ownership[size_t(id)] = OwnershipPolicy::single_copy;
