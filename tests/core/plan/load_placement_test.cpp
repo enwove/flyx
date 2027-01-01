@@ -488,9 +488,9 @@ void test_host_tiers_and_caps() {
 
   // Without a decode plan, spill the coldest host-only experts to fit pin_cap, preserving the protected pin.
   auto r = f.solve(nullptr);
-  check(r.error.empty() && r.spilled >= 4 && r.walk.host_peak_bytes <= 32 * MiB && r.pageable.count(last) &&
+  check(r.error.empty() && r.spilled >= 4 && r.walk.host_peak_bytes <= 32 * MiB && !r.pageable.count(last) &&
             !r.pageable.count(first) && r.pinned.count(first),
-        "fallback spill fits exact pin_cap while preserving protected host-read keys: " + r.error);
+        "the spill fits pin_cap, the expert read in place and the hottest of the others still pinned: " + r.error);
 
   // Phase-2 unmapped max-width VA workspace does not reject valid physical GPU placement.
   plan::UnifiedPlan dec;
