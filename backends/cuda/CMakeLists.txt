@@ -56,7 +56,8 @@ set(FLYX_CUDA_KERNEL_SOURCES
     kernels/shortconv.cu kernels/attn_res.cu kernels/loop_ctrl.cu kernels/linear_f32.cu
     kernels/gdn_chunk.cu kernels/rows.cu kernels/sampling.cu kernels/draft.cu kernels/draft_head.cu kernels/eagle4.cu
     kernels/stop_decide.cu kernels/vision.cu kernels/hyper_connection.cu kernels/hc_prefill.cu kernels/hc_static.cu
-    kernels/indexed_attention.cu kernels/indexer_fp8.cu kernels/qsa_cache.cu kernels/ple.cu
+    kernels/indexed_attention.cu kernels/qsa_index.cu kernels/qsa_score.cu kernels/qsa_select.cu kernels/indexer_fp8.cu
+    kernels/qsa_attend_pass.cu kernels/qsa_cache.cu kernels/ple.cu
     kernels/moe.cu kernels/moe_route.cu kernels/moe_tasks.cu kernels/moe_rows.cu kernels/moe_ahead.cu
     kernels/moe_nvfp4.cu kernels/moe_bf16.cu
     kernels/moe_lora.cu kernels/moe_sum_norm.cu kernels/moe_mxfp4_bf16.cu kernels/moe_mxfp4_q8.cu kernels/hybrid.cu

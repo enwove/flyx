@@ -69,7 +69,7 @@ static void upload_index_prefix(const SparseIndex& ix, const IndexCache& cache, 
                  cudaMemcpyHostToDevice));
     SparseIndex part = ix;
     part.rope.pos_3d = coords ? coords + size_t(off) * 3 : nullptr;
-    index_keys(part, d_packed, cache, take, params(off), 0);
+    qsa_write_index(part, d_packed, cache, take, params(off), nullptr, {});
   }
   CK(cudaDeviceSynchronize());
 }
@@ -253,8 +253,9 @@ static void narrow_sparse_index() {
   float* out = dev<float>(R * D);
   IndexCache cache = make_index_cache(8, 16, D, kIndexFp32);
   auto* p = params(0);
-  indexed_attention(ix, up(packed), cache, dev<float>(kIndexTile * 5), 5, dev<int>(kIndexTile * 2), up(q), kv, 1, 1, D,
-                    nullptr, 0, out, R, p, nullptr, 0);
+  indexed_attention(ix, up(packed), cache,
+                    {dev<float>(kIndexTile * 5), 5, dev<int>(kIndexTile * 2), nullptr, kIndexTile},
+                    {up(q), kv, 1, 1, D, nullptr, 0, out}, R, p, nullptr, {}, {});
   for (int r = 0; r < R; ++r) {
     const int groups = (r + 1) / G;
     Vec nq(Q * D), pooled(D), scores(groups), weights(D, 1);
@@ -277,7 +278,7 @@ static void narrow_sparse_index() {
   // taken = {0, 2, 3} -> committed positions become 2, 3, 4, completing group 0 (0, 1, 2, 3) and materializing it.
   IndexCache c2 = make_index_cache(8, 16, D, kIndexFp32);
   Vec pre = randv(2 * (Q + 1) * D), trows = randv(4 * (Q + 1) * D);
-  index_keys(ix, up(pre), c2, 2, params(0), 0);
+  qsa_write_index(ix, up(pre), c2, 2, params(0), nullptr, {});
   TreeRows tree{};
   tree.n = 4;
   tree.n_taken = 2;
@@ -293,7 +294,7 @@ static void narrow_sparse_index() {
   hp2.position = 2;
   hp2.start = 2;
   DevParams* p2 = upload_values(&hp2, 1);
-  qsa_write_index(ix, up(trows), c2, 4, p2, dtree, 0);
+  qsa_write_index(ix, up(trows), c2, 4, p2, dtree, {});
   const auto before = down(c2.raw, size_t(c2.raw_ring) * (D + 3));
   compact_index(ix, c2, p2, dtree, 0);
   const auto after = down(c2.raw, size_t(c2.raw_ring) * (D + 3));
@@ -341,7 +342,7 @@ void test_sparse_index() {
     IndexCache c_pre = make_index_cache(wMaxG, wRing, wD, kIndexFp8);
     for (int r = 0; r < wBase; ++r) {
       DevParams* pr = params(r);
-      qsa_write_index(wix, d_pre_in + size_t(r) * row_elems, c_pre, 1, pr, nullptr, 0);
+      qsa_write_index(wix, d_pre_in + size_t(r) * row_elems, c_pre, 1, pr, nullptr, {});
       CK(cudaFree(pr));
     }
 
@@ -358,7 +359,7 @@ void test_sparse_index() {
     std::vector<std::vector<uint32_t>> raw_snaps(5);
     for (int r = 0; r < wMaxR; ++r) {
       DevParams* pr = params(wBase + r);
-      qsa_write_index(wix, d_proj_ref + size_t(r) * row_elems, c_ref, 1, pr, nullptr, 0);
+      qsa_write_index(wix, d_proj_ref + size_t(r) * row_elems, c_ref, 1, pr, nullptr, {});
       CK(cudaFree(pr));
       for (int wi = 0; wi < 5; ++wi) {
         if (r + 1 == widths[wi]) {
@@ -395,7 +396,7 @@ void test_sparse_index() {
         CK(cuda_copy(c_got.group_scales, c_pre.group_scales, size_t(wMaxG) * sizeof(float), cudaMemcpyDeviceToDevice));
         CK(cuda_copy(c_got.raw, c_pre.raw, raw_floats * sizeof(float), cudaMemcpyDeviceToDevice));
         CK(cuda_copy(d_proj_got, d_test_in, size_t(nr) * row_elems * sizeof(float), cudaMemcpyDeviceToDevice));
-        qsa_write_index(wix, d_proj_got, c_got, nr, p_base, nullptr, 0, use_pdl ? &L_pdl : nullptr);
+        qsa_write_index(wix, d_proj_got, c_got, nr, p_base, nullptr, use_pdl ? L_pdl : Launch{});
         CK(cudaDeviceSynchronize());
         std::vector<uint32_t> h_proj_got(size_t(nr) * row_elems), h_raw_got(raw_floats), h_sc_got(wMaxG);
         std::vector<uint8_t> h_grp_got(grp_bytes);
@@ -415,10 +416,8 @@ void test_sparse_index() {
         if (!ok) ++g_fail;
       }
       if (nr <= 16) {
-        qsa_score_and_select(wix, d_proj_got, c_got, 0, nr, d_scores_a, sc_stride, d_sel_a, p_base, nullptr, 0, false,
-                             nullptr, nullptr);
-        qsa_score_and_select(wix, d_proj_got, c_got, 0, nr, d_scores_b, sc_stride, d_sel_b, p_base, nullptr, 0, false,
-                             nullptr, &L_pdl);
+        qsa_score_and_select(wix, d_proj_got, c_got, {0, nr, p_base}, {d_scores_a, sc_stride, d_sel_a}, {});
+        qsa_score_and_select(wix, d_proj_got, c_got, {0, nr, p_base}, {d_scores_b, sc_stride, d_sel_b}, L_pdl);
         CK(cudaDeviceSynchronize());
         std::vector<uint32_t> sa(size_t(nr) * sc_stride), sb(size_t(nr) * sc_stride);
         CK(cuda_copy(sa.data(), d_scores_a, sa.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -527,8 +526,9 @@ void test_sparse_index_wide(kv_storage::KvFormat fmt, bool rotary, bool yarn) {
   float* part = dev<float>(size_t(kIndexTile) * nh * kQsaDecodeSplits * (hd + 2));
   void* sel_scratch = dev<uint8_t>(qsa_select_scratch_bytes(kIndexTile, keep));
   float *dq = up(q), *dg = up(gate);
-  indexed_attention(ix, up(packed), cache, scores, groups + 1, selected, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out, R,
-                    params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false, sel_scratch);
+  indexed_attention(ix, up(packed), cache, {scores, groups + 1, selected, sel_scratch, kIndexTile},
+                    {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out}, R, params(base), nullptr, {part, kQsaDecodeSplits},
+                    {});
   const auto got_groups = down_i(selected, R * keep);
   const auto got_scores = down(scores, size_t(R) * (groups + 1));
   const auto got_out = down(out, R * nh * hd);
@@ -600,12 +600,12 @@ void test_sparse_index_wide(kv_storage::KvFormat fmt, bool rotary, bool yarn) {
     const size_t n = size_t(R) * nh * hd;
     float *out_cells = dev<float>(n), *out_tc = dev<float>(n), *out_tc_cells = dev<float>(n);
     DevParams* p = params(base);
-    qsa_selected_attention(ix, selected, dq, cells.kv, nh, nkv, hd, dg, nh * hd, out_cells, 0, R, p, nullptr, 0, part,
-                           kQsaDecodeSplits, false, cells.map, cells.far);
-    qsa_selected_attention(ix, selected, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_tc, 0, R, p, nullptr, 0, nullptr, 0,
-                           true);
-    qsa_selected_attention(ix, selected, dq, cells.kv, nh, nkv, hd, dg, nh * hd, out_tc_cells, 0, R, p, nullptr, 0,
-                           nullptr, 0, true, cells.map, cells.far);
+    qsa_selected_attention(ix, selected, {dq, cells.kv, nh, nkv, hd, dg, nh * hd, out_cells}, {0, R, p},
+                           {part, kQsaDecodeSplits}, {}, {cells.map, cells.far});
+    qsa_selected_attention(ix, selected, {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_tc}, {0, R, p}, {nullptr, 0, true},
+                           {});
+    qsa_selected_attention(ix, selected, {dq, cells.kv, nh, nkv, hd, dg, nh * hd, out_tc_cells}, {0, R, p},
+                           {nullptr, 0, true}, {}, {cells.map, cells.far});
     const std::string f = std::string(kv_fmt_tag(fmt)) + ", " + std::to_string(cells.slotted) + " slots " +
                           std::to_string(cells.spilled) + " spill " + std::to_string(cells.ringed) + " ring";
     expect("QSA cache cells, 16500 groups, split-K (" + f + ")", down(out_cells, n), got_out, 0);
@@ -645,10 +645,10 @@ void test_sparse_index_indirection() {
       upload_index_prefix(ix, cache, raw_keys, c.base);
       float* d_proj = up(packed);
       DevParams* p = params(c.base);
-      qsa_write_index(ix, d_proj, cache, c.R, p, nullptr, 0);
+      qsa_write_index(ix, d_proj, cache, c.R, p, nullptr, {});
       float* scores = dev<float>(size_t(c.R) * max_groups);
       int* selected = dev<int>(size_t(c.R) * keep);
-      qsa_score_and_select(ix, d_proj, cache, 0, c.R, scores, max_groups, selected, p, nullptr, 0, c.prefill_tc);
+      qsa_score_and_select(ix, d_proj, cache, {0, c.R, p}, {scores, max_groups, selected}, {}, c.prefill_tc);
       const TestKv tkv = make_test_kv(positions, c.nkv, c.hd, fmt);
       const QsaCells cells =
           qsa_cells(tkv, c.nkv, c.hd, G, sink, window, c.base, c.R, down_i(selected, size_t(c.R) * keep));
@@ -656,10 +656,10 @@ void test_sparse_index_indirection() {
       float *dq = up(randv(n)), *dgate = up(randv(n)), *out_id = dev<float>(n), *out_cells = dev<float>(n);
       float* part = dev<float>(size_t(FLYX_MAX_ROWS) * c.nh * kQsaDecodeSplits * (c.hd + 2));
       const int splits = c.prefill_tc ? 1 : kQsaDecodeSplits;
-      qsa_selected_attention(ix, selected, dq, tkv.ref, c.nh, c.nkv, c.hd, dgate, c.nh * c.hd, out_id, 0, c.R, p,
-                             nullptr, 0, part, splits, c.prefill_tc);
-      qsa_selected_attention(ix, selected, dq, cells.kv, c.nh, c.nkv, c.hd, dgate, c.nh * c.hd, out_cells, 0, c.R, p,
-                             nullptr, 0, part, splits, c.prefill_tc, cells.map, cells.far);
+      qsa_selected_attention(ix, selected, {dq, tkv.ref, c.nh, c.nkv, c.hd, dgate, c.nh * c.hd, out_id}, {0, c.R, p},
+                             {part, splits, c.prefill_tc}, {});
+      qsa_selected_attention(ix, selected, {dq, cells.kv, c.nh, c.nkv, c.hd, dgate, c.nh * c.hd, out_cells},
+                             {0, c.R, p}, {part, splits, c.prefill_tc}, {}, {cells.map, cells.far});
       const std::string tag = std::to_string(c.nh) + "/" + std::to_string(c.nkv) + " R=" + std::to_string(c.R) + " " +
                               kv_fmt_tag(fmt) + (c.prefill_tc ? " TC" : " split-K") + ": " +
                               std::to_string(cells.slotted) + " slots " + std::to_string(cells.spilled) + " spill " +
@@ -748,9 +748,9 @@ void test_sparse_index_prefill_tc() {
     float* scores = dev<float>(size_t(kIndexTile) * max_groups);
     int* selected = dev<int>(size_t(kIndexTile) * keep);
     float* part = dev<float>(size_t(kIndexTile) * s.nh * kQsaDecodeSplits * (s.hd + 2));
-    indexed_attention(ix, up(packed), cache, scores, max_groups, selected, up(q), tkv.ref, s.nh, s.nkv, s.hd, up_gate(),
-                      ld, out_tc, R, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr,
-                      nullptr, 0, 0, &per_row);
+    indexed_attention(ix, up(packed), cache, {scores, max_groups, selected, nullptr, kIndexTile},
+                      {up(q), tkv.ref, s.nh, s.nkv, s.hd, up_gate(), ld, out_tc}, R, params(base), nullptr,
+                      {part, kQsaDecodeSplits, true}, per_row);
     const Vec got_tc = down(out_tc, size_t(R) * s.nh * s.hd);
 
     // Contract K: split R=48 into 16 + 32 on a fresh cache -> bit-identical output.
@@ -759,13 +759,14 @@ void test_sparse_index_prefill_tc() {
     float* out_split = dev<float>(size_t(R) * s.nh * s.hd);
     float* d_packed2 = up(packed);
     float *dq2 = up(q), *dg2 = up_gate();
-    indexed_attention(ix, d_packed2, cache_split, scores, max_groups, selected, dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2,
-                      ld, out_split, 16, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr,
-                      nullptr, 0, 0, &per_row);
-    indexed_attention(ix, d_packed2 + size_t(16) * (Q + 1) * D, cache_split, scores, max_groups, selected,
-                      dq2 + size_t(16) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, gate_rows(dg2, 16), ld,
-                      out_split + size_t(16) * s.nh * s.hd, R - 16, params(base + 16), nullptr, 0, kIndexTile, part,
-                      kQsaDecodeSplits, true, nullptr, nullptr, 0, 0, &per_row);
+    indexed_attention(ix, d_packed2, cache_split, {scores, max_groups, selected, nullptr, kIndexTile},
+                      {dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2, ld, out_split}, 16, params(base), nullptr,
+                      {part, kQsaDecodeSplits, true}, per_row);
+    indexed_attention(ix, d_packed2 + size_t(16) * (Q + 1) * D, cache_split,
+                      {scores, max_groups, selected, nullptr, kIndexTile},
+                      {dq2 + size_t(16) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, gate_rows(dg2, 16), ld,
+                       out_split + size_t(16) * s.nh * s.hd},
+                      R - 16, params(base + 16), nullptr, {part, kQsaDecodeSplits, true}, per_row);
     const std::string tag = std::to_string(s.nh) + "/" + std::to_string(s.nkv) + " hd=" + std::to_string(s.hd) + " " +
                             kv_fmt_tag(s.fmt) + (s.gated ? "" : " no gate") +
                             (s.ld_pad ? " ld=" + std::to_string(ld) : "");
@@ -777,8 +778,9 @@ void test_sparse_index_prefill_tc() {
       IndexCache cache_f32 = make_index_cache(max_groups, 512, D);
       upload_index_prefix(ix, cache_f32, raw_keys, base);
       float* out_f32 = dev<float>(size_t(R) * s.nh * s.hd);
-      indexed_attention(ix, up(packed), cache_f32, scores, max_groups, selected, up(q), tkv.ref, s.nh, s.nkv, s.hd,
-                        up_gate(), ld, out_f32, R, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+      indexed_attention(ix, up(packed), cache_f32, {scores, max_groups, selected, nullptr, kIndexTile},
+                        {up(q), tkv.ref, s.nh, s.nkv, s.hd, up_gate(), ld, out_f32}, R, params(base), nullptr,
+                        {part, kQsaDecodeSplits}, {});
       expect("prefill TC vs exact FP32 (" + tag + ")", got_tc, down(out_f32, size_t(R) * s.nh * s.hd), 3e-3);
     }
 
@@ -789,14 +791,15 @@ void test_sparse_index_prefill_tc() {
     upload_index_prefix(ix, c_batch, raw_keys, base);
     upload_index_prefix(ix, c_one, raw_keys, base);
     float *out_b = dev<float>(size_t(RD) * s.nh * s.hd), *out_1 = dev<float>(size_t(RD) * s.nh * s.hd);
-    indexed_attention(ix, up(packed), c_batch, scores, max_groups, selected, dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2, ld,
-                      out_b, RD, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+    indexed_attention(ix, up(packed), c_batch, {scores, max_groups, selected, nullptr, kIndexTile},
+                      {dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2, ld, out_b}, RD, params(base), nullptr,
+                      {part, kQsaDecodeSplits}, {});
     float* dp1 = up(packed);
     for (int r = 0; r < RD; ++r) {
-      indexed_attention(ix, dp1 + size_t(r) * (Q + 1) * D, c_one, scores, max_groups, selected,
-                        dq2 + size_t(r) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, gate_rows(dg2, r), ld,
-                        out_1 + size_t(r) * s.nh * s.hd, 1, params(base + r), nullptr, 0, kIndexTile, part,
-                        kQsaDecodeSplits, false);
+      indexed_attention(ix, dp1 + size_t(r) * (Q + 1) * D, c_one, {scores, max_groups, selected, nullptr, kIndexTile},
+                        {dq2 + size_t(r) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, gate_rows(dg2, r), ld,
+                         out_1 + size_t(r) * s.nh * s.hd},
+                        1, params(base + r), nullptr, {part, kQsaDecodeSplits}, {});
     }
     expect("Gate 4 decode R=8 vs R=1 (" + tag + ")", down(out_b, size_t(RD) * s.nh * s.hd),
            down(out_1, size_t(RD) * s.nh * s.hd), 0);
@@ -826,14 +829,16 @@ void test_sparse_index_prefill_tc() {
     int* selected = dev<int>(size_t(RU) * keep_u);
     float* part = dev<float>(size_t(kIndexTile) * nh * kQsaDecodeSplits * (hd + 2));
     float *dp_u = up(packed), *dp_f = up(packed), *dq = up(q), *dg = gated ? up(gate) : nullptr;
-    indexed_attention(ixu, dp_u, c_union, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out_u, RU,
-                      params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr, nullptr, -1, RU);
+    indexed_attention(ixu, dp_u, c_union, {scores, max_groups, selected, nullptr, kIndexTile},
+                      {dq, tkv.ref, nh, nkv, hd, dg, ld, out_u}, RU, params(base), nullptr,
+                      {part, kQsaDecodeSplits, true, -1}, {}, RU);
     if (kTestKeys == kIndexFp32)
-      indexed_attention(ixu, dp_f, c_f32, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out_f, RU,
-                        params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false, nullptr, nullptr, -1, RU);
+      indexed_attention(ixu, dp_f, c_f32, {scores, max_groups, selected, nullptr, kIndexTile},
+                        {dq, tkv.ref, nh, nkv, hd, dg, ld, out_f}, RU, params(base), nullptr,
+                        {part, kQsaDecodeSplits, false, -1}, {}, RU);
     else  // over the groups the pass kept (above)
-      qsa_selected_attention(ixu, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out_f, 0, RU, params(base), nullptr, 0,
-                             part, kQsaDecodeSplits, false);
+      qsa_selected_attention(ixu, selected, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_f}, {0, RU, params(base)},
+                             {part, kQsaDecodeSplits}, {});
     const Vec got_u = down(out_u, size_t(RU) * nh * hd), want_u = down(out_f, size_t(RU) * nh * hd);
     expect(std::string("qsa prefill BlockUnion FP8 MMA R=140 vs FP32 (") + (gated ? "gated" : "no gate") + ")",
            got_u, want_u, 1e-1);
@@ -865,9 +870,9 @@ void test_sparse_index_prefill_tc() {
       upload_index_prefix(ixu, c_form, raw_keys, base);
       float* out_x = dev<float>(size_t(RU) * nh * hd);
       float* dp_x = up(packed);
-      indexed_attention(ixu, dp_x, c_form, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out_x, RU,
-                        params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr, nullptr, -1, RU,
-                        &RL);
+      indexed_attention(ixu, dp_x, c_form, {scores, max_groups, selected, nullptr, kIndexTile},
+                        {dq, tkv.ref, nh, nkv, hd, dg, ld, out_x}, RU, params(base), nullptr,
+                        {part, kQsaDecodeSplits, true, -1}, RL, RU);
       const Vec got_x = down(out_x, size_t(RU) * nh * hd);
       if (form == kQsaUnionE4m3) expect("qsa union=e4m3 is the default pass (" + gtag + ")", got_x, got_u, 0);
       expect("qsa prefill union=" + ftag + " R=140 vs FP32 (" + gtag + ")", got_x, want_u,
@@ -882,9 +887,9 @@ void test_sparse_index_prefill_tc() {
       upload_index_prefix(ixu, c_q8, raw_keys, base);
       float* out_q = dev<float>(size_t(RU) * nh * hd);
       float* dp_q = up(packed);
-      indexed_attention(ixu, dp_q, c_q8, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out_q, RU,
-                        params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr, nullptr, -1, RU,
-                        &RL, true);
+      indexed_attention(ixu, dp_q, c_q8, {scores, max_groups, selected, nullptr, kIndexTile},
+                        {dq, tkv.ref, nh, nkv, hd, dg, ld, out_q}, RU, params(base), nullptr,
+                        {part, kQsaDecodeSplits, true, -1, true}, RL, RU);
       const bool same8 = q8_rows(RU, nh * hd) == staged;
       std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL",
                   ("qsa prefill union=" + ftag + " in 8 bits: blocks_stage's rows (" + gtag + ")").c_str());
@@ -933,9 +938,9 @@ void test_sparse_index_prefill_tc() {
         upload_index_prefix(ixu, c, raw_keys, base);
         float* out = dev<float>(size_t(RW) * nh * hd);
         float* dp = up(packed);
-        indexed_attention(ixu, dp, c, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out, RW, pb,
-                          nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr, nullptr, -1, launches[l],
-                          &RL);
+        indexed_attention(ixu, dp, c, {scores, max_groups, selected, nullptr, kIndexTile},
+                          {dq, tkv.ref, nh, nkv, hd, dg, ld, out}, RW, pb, nullptr, {part, kQsaDecodeSplits, true, -1},
+                          RL, launches[l]);
         got[l] = down(out, size_t(RW) * nh * hd);
         if (l == 0) sel = down_i(selected, size_t(RW) * keep_u);
         for (void* p : {(void*)out, (void*)dp}) cudaFree(p);
@@ -947,9 +952,9 @@ void test_sparse_index_prefill_tc() {
       int* dsel = up_plane(sel);
       float* out_h = dev<float>(size_t(RW) * nh * hd);
       for (int at = 0; at < RW; at += kQsaCacheTile)
-        qsa_selected_attention(ixu, dsel + size_t(at) * keep_u, dq, cells.kv, nh, nkv, hd, dg, ld, out_h, at,
-                               std::min(kQsaCacheTile, RW - at), pb, nullptr, 0, part, kQsaDecodeSplits, true,
-                               cells.map, cells.far, {}, 0, &RL, false, RW);
+        qsa_selected_attention(ixu, dsel + size_t(at) * keep_u, {dq, cells.kv, nh, nkv, hd, dg, ld, out_h},
+                               {at, std::min(kQsaCacheTile, RW - at), pb, nullptr, RW}, {part, kQsaDecodeSplits, true},
+                               RL, {cells.map, cells.far});
       expect(tag + ": one launch against hosted ones of " + std::to_string(kQsaCacheTile) + " rows (" +
                  std::to_string(cells.slotted) + " slots " + std::to_string(cells.spilled) + " spill " +
                  std::to_string(cells.ringed) + " ring)",
@@ -965,9 +970,10 @@ void test_sparse_index_prefill_tc() {
         const size_t whole_to = to == RW ? size_t(RW) : size_t(to) / 8 * 8;
         DevParams* pp = params(base + from);
         CK(cudaMemset(out_h, 0xff, size_t(RW) * row * sizeof(float)));
-        qsa_selected_attention(ixu, dsel + size_t(from) * keep_u, dq + size_t(from) * row, tkv.ref, nh, nkv, hd,
-                               dg + size_t(from) * ld, ld, out_h + size_t(from) * row, 0, to - from, pp, nullptr, 0,
-                               part, kQsaDecodeSplits, true, nullptr, {}, {}, 0, &RL);
+        qsa_selected_attention(ixu, dsel + size_t(from) * keep_u,
+                               {dq + size_t(from) * row, tkv.ref, nh, nkv, hd, dg + size_t(from) * ld, ld,
+                                out_h + size_t(from) * row},
+                               {0, to - from, pp}, {part, kQsaDecodeSplits, true}, RL);
         const Vec own = down(out_h, size_t(RW) * row);
         expect(tag + ": rows " + std::to_string(from) + ".." + std::to_string(to) + " as their own pass",
                Vec(own.begin() + ptrdiff_t(whole_from * row), own.begin() + ptrdiff_t(whole_to * row)),
@@ -1052,9 +1058,9 @@ void test_qsa_dynamic_tiling() {
       IndexCache c_ref = make_index_cache(max_groups, 512, D, kIndexFp8);
       upload_index_prefix(ix, c_ref, raw_keys, base);
       float* out_ref = dev<float>(size_t(R) * nh * hd);
-      indexed_attention(ix, up(packed), c_ref, scores, cap_stride, selected, up(q), tkv.ref, nh, nkv, hd, up(gate), ld,
-                        out_ref, R, params(base), nullptr, 0, static_tile, part, prefill_tc ? 1 : kQsaDecodeSplits,
-                        prefill_tc, nullptr, nullptr, 0, static_tile);
+      indexed_attention(ix, up(packed), c_ref, {scores, cap_stride, selected, nullptr, static_tile},
+                        {up(q), tkv.ref, nh, nkv, hd, up(gate), ld, out_ref}, R, params(base), nullptr,
+                        {part, prefill_tc ? 1 : kQsaDecodeSplits, prefill_tc}, {}, static_tile);
       const Vec got_ref = down(out_ref, size_t(R) * nh * hd);
 
       // Dynamic stride + wide score_tile == attend_tile == 512.
@@ -1065,9 +1071,9 @@ void test_qsa_dynamic_tiling() {
       IndexCache c_dyn = make_index_cache(max_groups, 512, D, kIndexFp8);
       upload_index_prefix(ix, c_dyn, raw_keys, base);
       float* out_dyn = dev<float>(size_t(R) * nh * hd);
-      indexed_attention(ix, up(packed), c_dyn, scores, dyn.stride, selected, up(q), tkv.ref, nh, nkv, hd, up(gate), ld,
-                        out_dyn, R, params(base), nullptr, 0, dyn.score_tile, part, prefill_tc ? 1 : kQsaDecodeSplits,
-                        prefill_tc, nullptr, nullptr, 0, dyn.attend_tile);
+      indexed_attention(ix, up(packed), c_dyn, {scores, dyn.stride, selected, nullptr, dyn.score_tile},
+                        {up(q), tkv.ref, nh, nkv, hd, up(gate), ld, out_dyn}, R, params(base), nullptr,
+                        {part, prefill_tc ? 1 : kQsaDecodeSplits, prefill_tc}, {}, dyn.attend_tile);
       const std::string tag = std::string(fp8 ? "FP8 " : "FP16 ") + (prefill_tc ? "prefill_tc" : "decode");
       expect("dynamic stride + wide tile (" + tag + ")", down(out_dyn, size_t(R) * nh * hd), got_ref, 0);
 
@@ -1075,9 +1081,9 @@ void test_qsa_dynamic_tiling() {
       IndexCache c_bat = make_index_cache(max_groups, 512, D, kIndexFp8);
       upload_index_prefix(ix, c_bat, raw_keys, base);
       float* out_bat = dev<float>(size_t(R) * nh * hd);
-      indexed_attention(ix, up(packed), c_bat, scores, dyn.stride, selected, up(q), tkv.ref, nh, nkv, hd, up(gate), ld,
-                        out_bat, R, params(base), nullptr, 0, 19, part, prefill_tc ? 1 : kQsaDecodeSplits, prefill_tc,
-                        nullptr, nullptr, 0, 64);
+      indexed_attention(ix, up(packed), c_bat, {scores, dyn.stride, selected, nullptr, 19},
+                        {up(q), tkv.ref, nh, nkv, hd, up(gate), ld, out_bat}, R, params(base), nullptr,
+                        {part, prefill_tc ? 1 : kQsaDecodeSplits, prefill_tc}, {}, 64);
       expect("odd score_tile=19 batched attend_tile=64 (" + tag + ")", down(out_bat, size_t(R) * nh * hd), got_ref, 0);
     }
   }
@@ -1235,11 +1241,11 @@ static void test_qsa_prefill_tc_cols_bits() {
 
       CK(cudaMemset(out_tc, 0xff, n * sizeof(float)));
       CK(cudaMemset(out_ref, 0xff, n * sizeof(float)));
-      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_tc, 0, c.R, p, nullptr, 0, nullptr, 1,
-                             true, nullptr, {}, {}, 0, &per_row);
+      qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_tc}, {0, c.R, p}, {nullptr, 1, true},
+                             per_row);
       // A round's rows in one part and one split: the same tiles, in the same order.
-      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_ref, 0, c.R, p, nullptr, 0, nullptr, 1,
-                             false, nullptr, {}, {}, 1);
+      qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_ref}, {0, c.R, p}, {nullptr, 1, false, 1},
+                             {});
       const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + "x" + std::to_string(hd) + " " +
                               kv_fmt_tag(s.fmt) + (s.gated ? "" : " nogate") +
                               (s.ld_pad ? " pad" : "") + " base=" + std::to_string(c.base) +
@@ -1312,31 +1318,31 @@ static void test_qsa_prefill_tc_cols_bits() {
 
     CK(cudaMemset(out_full, 0xff, n * sizeof(float)));
     CK(cudaMemset(out_ref, 0xff, n * sizeof(float)));
-    qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_full, 0, R, p, nullptr, 0, nullptr, 1, true,
-                           nullptr, {}, {}, 0, &per_row);
-    qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_ref, 0, R, p, nullptr, 0, nullptr, 1, false,
-                           nullptr, {}, {}, 1);
+    qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_full}, {0, R, p}, {nullptr, 1, true},
+                           per_row);
+    qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_ref}, {0, R, p}, {nullptr, 1, false, 1},
+                           {});
     if (kEveryKernel) expect_bits("prefill TC cols keep=512 == 1-part ref (" + tag + ")", out_full, out_ref, n);
 
     size_t slice_bad = 0;
     for (int r : {0, 1, 2, 3, 15, 16, 33, R - 1}) {
       CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
-      qsa_selected_attention(ix, dsel + size_t(r) * keep, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, r, 1, p, nullptr,
-                             0, nullptr, 1, true, nullptr, {}, {}, 0, &per_row);
+      qsa_selected_attention(ix, dsel + size_t(r) * keep, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_other}, {r, 1, p},
+                             {nullptr, 1, true}, per_row);
       slice_bad += differing_bits(out_other + size_t(r) * row, out_full + size_t(r) * row, row);
     }
     const int slices[][2] = {{0, 17}, {3, 19}, {17, 29}, {46, 21}};
     for (const auto& sl : slices) {
       CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
-      qsa_selected_attention(ix, dsel + size_t(sl[0]) * keep, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, sl[0], sl[1],
-                             p, nullptr, 0, nullptr, 1, true, nullptr, {}, {}, 0, &per_row);
+      qsa_selected_attention(ix, dsel + size_t(sl[0]) * keep, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_other},
+                             {sl[0], sl[1], p}, {nullptr, 1, true}, per_row);
       slice_bad += differing_bits(out_other + size_t(sl[0]) * row, out_full + size_t(sl[0]) * row, size_t(sl[1]) * row);
     }
     CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
-    qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, 0, 32, p, nullptr, 0, nullptr, 1,
-                           true, nullptr, {}, {}, 0, &per_row);
-    qsa_selected_attention(ix, dsel + size_t(32) * keep, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, 32, R - 32, p,
-                           nullptr, 0, nullptr, 1, true, nullptr, {}, {}, 0, &per_row);
+    qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_other}, {0, 32, p}, {nullptr, 1, true},
+                           per_row);
+    qsa_selected_attention(ix, dsel + size_t(32) * keep, {dq, tkv.ref, nh, nkv, hd, dg, ld, out_other}, {32, R - 32, p},
+                           {nullptr, 1, true}, per_row);
     slice_bad += differing_bits(out_other, out_full, n);
     std::printf("  %-4s %-64s %zu differ\n", slice_bad ? "FAIL" : "ok",
                 ("prefill TC cols slices/splits 1..67 (" + tag + ")").c_str(), slice_bad);
@@ -1344,8 +1350,8 @@ static void test_qsa_prefill_tc_cols_bits() {
 
     QsaCells cells = qsa_cells(tkv, nkv, hd, group, (keep + 1) * group, 2 * group, base, R, sel);
     CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
-    qsa_selected_attention(ix, dsel, dq, cells.kv, nh, nkv, hd, dg, ld, out_other, 0, R, p, nullptr, 0, nullptr, 1,
-                           true, cells.map, cells.far, {}, 0, &per_row);
+    qsa_selected_attention(ix, dsel, {dq, cells.kv, nh, nkv, hd, dg, ld, out_other}, {0, R, p}, {nullptr, 1, true},
+                           per_row, {cells.map, cells.far});
     expect_bits("prefill TC cols cache cells (" + tag + ": " + std::to_string(cells.slotted) + " slots " +
                     std::to_string(cells.spilled) + " spill " + std::to_string(cells.ringed) + " ring)",
                 out_other, out_full, n);
@@ -1422,8 +1428,8 @@ void test_qsa_decode_tc() {
             const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + " x " + std::to_string(hd) + " " +
                                     kv_fmt_tag(fmt) + ", " + std::to_string(keys[0].size()) + "+ keys";
             auto run = [&](const KvRef& kv, const int* map, const KvRef& far, bool split, bool gated, int np) {
-              qsa_selected_attention(ix, dsel, dq, kv, nh, nkv, hd, gated ? dg : nullptr, nh * hd, out, 0, R, p,
-                                     nullptr, 0, split ? part : nullptr, kQsaDecodeSplits, false, map, far, {}, np);
+              qsa_selected_attention(ix, dsel, {dq, kv, nh, nkv, hd, gated ? dg : nullptr, nh * hd, out}, {0, R, p},
+                                     {split ? part : nullptr, kQsaDecodeSplits, false, np}, {}, {map, far});
               return down(out, n);
             };
             for (int np : {1, 2, 3}) {
@@ -1497,14 +1503,14 @@ void test_qsa_decode_tc() {
         float *out16 = dev<float>(n), *out8 = dev<float>(n), *out1 = dev<float>(n);
         int* dsel = upload_values(sel.data(), sel.size());
         float* part = dev<float>(size_t(FLYX_MAX_ROWS) * nh * kQsaDecodeSplits * (hd + 2));
-        qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out16, 0, RR, params(base), nullptr, 0,
-                               part, kQsaDecodeSplits, false, nullptr, {}, {}, np);
-        qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out8, 0, 8, params(base), nullptr, 0,
-                               part, kQsaDecodeSplits, false, nullptr, {}, {}, np);
+        qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out16}, {0, RR, params(base)},
+                               {part, kQsaDecodeSplits, false, np}, {});
+        qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out8}, {0, 8, params(base)},
+                               {part, kQsaDecodeSplits, false, np}, {});
         for (int r = 0; r < RR; ++r)
-          qsa_selected_attention(ix, dsel + size_t(r) * keep, dq + r * row, tkv.ref, nh, nkv, hd, dg + r * row,
-                                 nh * hd, out1 + r * row, 0, 1, params(base + r), nullptr, 0, part, kQsaDecodeSplits,
-                                 false, nullptr, {}, {}, np);
+          qsa_selected_attention(ix, dsel + size_t(r) * keep,
+                                 {dq + r * row, tkv.ref, nh, nkv, hd, dg + r * row, nh * hd, out1 + r * row},
+                                 {0, 1, params(base + r)}, {part, kQsaDecodeSplits, false, np}, {});
         const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + " x " + std::to_string(hd) + " " +
                                 kv_fmt_tag(s.fmt) + ", " + std::to_string(np) + " part" + (np > 1 ? "s" : "");
         const Vec all = down(out16, n);
@@ -1572,8 +1578,8 @@ void test_qsa_decode_tc() {
           for (bool split : {false, true}) {
             if (np != 3 && !kEveryKernel) continue;
             float* pt = split ? part : nullptr;
-            qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_tree, 0, N, params(base),
-                                   dtree, 0, pt, kQsaDecodeSplits, false, nullptr, {}, {}, np);
+            qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_tree},
+                                   {0, N, params(base), dtree}, {pt, kQsaDecodeSplits, false, np}, {});
             for (int r = 0; r < N; ++r) {
               for (int d = 0; d <= tr.depth[r]; ++d) {
                 const size_t to = size_t(base + d), from = size_t(base + tr.path[r][d]);
@@ -1588,9 +1594,9 @@ void test_qsa_decode_tc() {
                   CK(cuda_copy(chain.vs + to * nkv, tkv.ref.vs + from * nkv, nkv * 4, cudaMemcpyDeviceToDevice));
                 }
               }
-              qsa_selected_attention(ix, dsel + size_t(r) * keep, dq + r * row, chain, nh, nkv, hd, dg + r * row,
-                                     nh * hd, out_chain + r * row, 0, 1, params(base + tr.depth[r]), nullptr, 0, pt,
-                                     kQsaDecodeSplits, false, nullptr, {}, {}, np);
+              qsa_selected_attention(ix, dsel + size_t(r) * keep,
+                                     {dq + r * row, chain, nh, nkv, hd, dg + r * row, nh * hd, out_chain + r * row},
+                                     {0, 1, params(base + tr.depth[r])}, {pt, kQsaDecodeSplits, false, np}, {});
             }
             const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + " x " + std::to_string(hd) + " " +
                                     kv_fmt_tag(fmt) + ", " + std::to_string(np) + " part" +
@@ -1644,11 +1650,11 @@ void test_qsa_decode_tc() {
       Launch L_ref{0, &sc_ref, &ko};
       L_ref.round_rows = true;
 
-      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, out_f32, 0, RR, params(base), nullptr, 0, part,
-                             kQsaDecodeSplits, false, nullptr, {}, {}, c.tc, &L_ref, false);
+      qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, K, out_f32}, {0, RR, params(base)},
+                             {part, kQsaDecodeSplits, false, c.tc}, L_ref);
       blocks_stage(out_f32, K, K, RR, L_ref, true);
-      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, nullptr, 0, RR, params(base), nullptr, 0, part,
-                             kQsaDecodeSplits, false, nullptr, {}, {}, c.tc, &L_fused, true);
+      qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, K, nullptr}, {0, RR, params(base)},
+                             {part, kQsaDecodeSplits, false, c.tc, true}, L_fused);
       CK(cudaDeviceSynchronize());
 
       std::vector<int8_t> q_f(n), q_r(n);
@@ -1666,8 +1672,8 @@ void test_qsa_decode_tc() {
       if (!ok) ++g_fail;
 
       // Gate 4: R=1 alone matches row 0 of R=16 bit-exact.
-      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, nullptr, 0, 1, params(base), nullptr, 0, part,
-                             kQsaDecodeSplits, false, nullptr, {}, {}, c.tc, &L_ref, true);
+      qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, K, nullptr}, {0, 1, params(base)},
+                             {part, kQsaDecodeSplits, false, c.tc, true}, L_ref);
       CK(cudaDeviceSynchronize());
       std::vector<int8_t> q1(K);
       std::vector<float> d1(K / 32), s1(K / 16);
@@ -1726,8 +1732,8 @@ void test_qsa_decode_tc() {
 
         bool threw_missing_total = false;
         try {
-          qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, out_scratch, 0, kQsaCacheTile, p, nullptr,
-                                 0, nullptr, 1, /*prefill_tc=*/true, nullptr, {}, {}, 0, &L_fused, /*stage_q8=*/true);
+          qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, K, out_scratch}, {0, kQsaCacheTile, p},
+                                 {nullptr, 1, /*prefill_tc=*/true, 0, /*stage_q8=*/true}, L_fused);
         } catch (const std::invalid_argument&) {
           threw_missing_total = true;
         }
@@ -1735,17 +1741,17 @@ void test_qsa_decode_tc() {
                     threw_missing_total ? "ok" : "FAIL", R, kv_fmt_tag(fmt));
         if (!threw_missing_total) ++g_fail;
 
-        qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, out_f32, 0, R, p, nullptr, 0, nullptr, 1,
-                               /*prefill_tc=*/true, nullptr, {}, {}, 0, &L_ref, /*stage_q8=*/false);
+        qsa_selected_attention(ix, dsel, {dq, tkv.ref, nh, nkv, hd, dg, K, out_f32}, {0, R, p},
+                               {nullptr, 1, /*prefill_tc=*/true, 0, /*stage_q8=*/false}, L_ref);
         blocks_stage(out_f32, K, K, R, L_ref, /*q8=*/true);
 
         CK(cudaMemset(sc_fused.q8, 0xa5, n));
         CK(cudaMemset(sc_fused.q8_scale, 0xa5, (n / 32) * sizeof(float)));
         for (int at = 0; at < R; at += kQsaCacheTile) {
           const int m = std::min(kQsaCacheTile, R - at);
-          qsa_selected_attention(ix, dsel + size_t(at) * keep, dq, tkv.ref, nh, nkv, hd, dg, K, out_scratch, at, m, p,
-                                 nullptr, 0, nullptr, 1, /*prefill_tc=*/true, nullptr, {}, {}, 0, &L_fused,
-                                 /*stage_q8=*/true, /*total_rows=*/R);
+          qsa_selected_attention(ix, dsel + size_t(at) * keep, {dq, tkv.ref, nh, nkv, hd, dg, K, out_scratch},
+                                 {at, m, p, nullptr, /*total_rows=*/R},
+                                 {nullptr, 1, /*prefill_tc=*/true, 0, /*stage_q8=*/true}, L_fused);
         }
         CK(cudaDeviceSynchronize());
 
@@ -1799,13 +1805,15 @@ void test_sparse_index_rollback_and_prec() {
     float *dq = up(q), *dg = up(gate);
 
     // Clean run: 0..total
-    indexed_attention(ix, up(packed), c_clean, scores, max_groups, sel_clean, dq, tkv.ref, nh, nkv, hd, dg, nh * hd,
-                      out_clean, total, params(0), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+    indexed_attention(ix, up(packed), c_clean, {scores, max_groups, sel_clean, nullptr, kIndexTile},
+                      {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_clean}, total, params(0), nullptr,
+                      {part, kQsaDecodeSplits}, {});
 
     // Rollback run: 0..ckp (34 = 8 full groups + 2 tail tokens), save tail raw rows [32, 33], overwrite 34..51 with
     // junk (corrupting materialized groups 8..12), restore tail raw rows [32, 33], replay 34..51.
-    indexed_attention(ix, up(packed), c_rb, scores, max_groups, sel_rb, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_rb,
-                      ckp, params(0), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+    indexed_attention(ix, up(packed), c_rb, {scores, max_groups, sel_rb, nullptr, kIndexTile},
+                      {dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_rb}, ckp, params(0), nullptr,
+                      {part, kQsaDecodeSplits}, {});
     const int rem = ckp % G, gstart = ckp - rem;
     std::vector<float> saved_tail(size_t(rem) * (D + 3));
     CK(cudaDeviceSynchronize());
@@ -1814,7 +1822,7 @@ void test_sparse_index_rollback_and_prec() {
       CK(cuda_copy(&saved_tail[size_t(t) * (D + 3)], c_rb.raw + size_t(slot) * (D + 3), (D + 3) * sizeof(float),
                    cudaMemcpyDeviceToHost));
     }
-    index_keys(ix, up(junk), c_rb, total - ckp, params(ckp), 0);
+    qsa_write_index(ix, up(junk), c_rb, total - ckp, params(ckp), nullptr, {});
     CK(cudaDeviceSynchronize());
     for (int t = 0; t < rem; ++t) {
       const int slot = (gstart + t) % raw_ring;
@@ -1822,9 +1830,10 @@ void test_sparse_index_rollback_and_prec() {
                    cudaMemcpyHostToDevice));
     }
     float* d_replay = up(Vec(packed.begin() + size_t(ckp) * (Q + 1) * D, packed.end()));
-    indexed_attention(ix, d_replay, c_rb, scores, max_groups, sel_rb, dq + size_t(ckp) * nh * hd, tkv.ref, nh, nkv, hd,
-                      dg + size_t(ckp) * nh * hd, nh * hd, out_rb + size_t(ckp) * nh * hd, total - ckp, params(ckp),
-                      nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+    indexed_attention(ix, d_replay, c_rb, {scores, max_groups, sel_rb, nullptr, kIndexTile},
+                      {dq + size_t(ckp) * nh * hd, tkv.ref, nh, nkv, hd, dg + size_t(ckp) * nh * hd, nh * hd,
+                       out_rb + size_t(ckp) * nh * hd},
+                      total - ckp, params(ckp), nullptr, {part, kQsaDecodeSplits}, {});
     expect(std::string("rollback exact (") + pnames[prec] + ")", down(out_rb, size_t(total) * nh * hd),
            down(out_clean, size_t(total) * nh * hd), 0);
   }
@@ -1856,12 +1865,12 @@ void test_sparse_index_rollback_and_prec() {
     }
     Vec p2(size_t(R2) * (Q + 1) * D, 1.f);
     float* dp2 = up(p2);
-    qsa_write_index(ix2, dp2, c2, R2, params(ng * G), nullptr, 0);
+    qsa_write_index(ix2, dp2, c2, R2, params(ng * G), nullptr, {});
     float* scores = dev<float>(size_t(R2) * (ng + 1));
     int *sel1 = dev<int>(size_t(R2) * k2), *sel2 = dev<int>(size_t(R2) * k2);
     void* scratch = dev<uint8_t>(qsa_select_scratch_bytes(R2, k2));
-    qsa_score_and_select(ix2, dp2, c2, 0, R2, scores, ng + 1, sel1, params(ng * G), nullptr, 0, false, nullptr);
-    qsa_score_and_select(ix2, dp2, c2, 0, R2, scores, ng + 1, sel2, params(ng * G), nullptr, 0, false, scratch);
+    qsa_score_and_select(ix2, dp2, c2, {0, R2, params(ng * G)}, {scores, ng + 1, sel1}, {});
+    qsa_score_and_select(ix2, dp2, c2, {0, R2, params(ng * G)}, {scores, ng + 1, sel2, scratch}, {});
     const bool exact = down_i(sel1, size_t(R2) * k2) == down_i(sel2, size_t(R2) * k2);
     std::printf("  %-4s 2-stage chunked select == k_select_long (20000 groups, cutoff ties)\n", exact ? "ok" : "FAIL");
     if (!exact) ++g_fail;
@@ -1931,9 +1940,9 @@ void test_qsa_select() {
     ix.group = 1;
     ix.keep = c.keep;
     const DevParams* p = params(position);
-    auto run_select = [&](void* with_scratch, const Launch* L) {
+    auto run_select = [&](void* with_scratch, const Launch& L = {}) {
       CK(cudaMemset(d_selected, 0xff, size_t(c.rows) * c.keep * sizeof(int)));
-      qsa_select_groups(ix, d_scores, stride, d_selected, 0, c.rows, p, nullptr, 0, with_scratch, L);
+      qsa_select_groups(ix, d_scores, stride, d_selected, {0, c.rows, p}, L, with_scratch);
       return down_i(d_selected, size_t(c.rows) * c.keep);
     };
     for (int pattern = 0; pattern < kPatterns; ++pattern) {
@@ -2013,8 +2022,8 @@ void test_qsa_select() {
         }
         std::copy(order.begin(), order.end(), want.begin() + size_t(r) * c.keep);
       }
-      bool ok = run_select(scratch, nullptr) == want && run_select(scratch, &L_pdl) == want;
-      if (c.scratch) ok = ok && run_select(nullptr, nullptr) == want && run_select(nullptr, &L_pdl) == want;
+      bool ok = run_select(scratch) == want && run_select(scratch, L_pdl) == want;
+      if (c.scratch) ok = ok && run_select(nullptr) == want && run_select(nullptr, L_pdl) == want;
       const std::string how = (c.stride ? " at stride " + std::to_string(stride) : std::string()) +
                               (c.scratch ? " (2-stage, k_select_long)" : stride > 16385 ? " (k_select_long)" : "");
       std::printf("  %-4s select %6d groups keep %4d%s: %s\n", ok ? "ok" : "FAIL", c.n_max, c.keep, how.c_str(),
@@ -2066,7 +2075,7 @@ void test_qsa_score_tc_fp8() {
     ix.keep = keep;
     const int position = ng * G - R, stride = ng + 1;
     float* scores = dev<float>(size_t(R) * stride);
-    qsa_score_groups(ix, up(proj), cache, 0, R, scores, stride, params(position), nullptr, 0, true);
+    qsa_score_groups(ix, up(proj), cache, {0, R, params(position)}, scores, stride, {}, true);
     const Vec got = down(scores, size_t(R) * stride);
     Vec want(got.size(), 0.0), got_seen(got.size(), 0.0);
     bool periodic = true;
@@ -2289,7 +2298,7 @@ void test_qsa_score_vec() {
         fill_sentinel(got, cells);
         fill_sentinel(want, cells);
         DevParams* p = params(position);
-        qsa_score_groups(ix, proj, cache, 0, R, got, stride, p, nullptr, 0, false);
+        qsa_score_groups(ix, proj, cache, {0, R, p}, got, stride, {});
         if (D <= 32) ref_score_vec<1>(prec, ix, proj, cache, R, want, stride, position, ng);
         else if (D <= 64) ref_score_vec<2>(prec, ix, proj, cache, R, want, stride, position, ng);
         else if (D <= 128) ref_score_vec<4>(prec, ix, proj, cache, R, want, stride, position, ng);
@@ -2299,7 +2308,7 @@ void test_qsa_score_vec() {
         checked += cells;
         if (R > 1 && R <= 8) {
           fill_sentinel(got, cells);
-          qsa_score_groups(ix, proj, cache, 0, R, got, stride, p, d_chain, 0, false);
+          qsa_score_groups(ix, proj, cache, {0, R, p, d_chain}, got, stride, {});
           bad += count_bit_diffs(down_bits(got, cells), want_bits, &first_bad, std::to_string(R) + " rows, chain");
           checked += cells;
         }
@@ -2341,14 +2350,14 @@ void test_qsa_score_vec() {
         fill_sentinel(got, cells);
         fill_sentinel(want, cells);
         DevParams* p = params(position);
-        qsa_score_groups(ix, proj, cache, 0, R, got, stride, p, nullptr, 0, false);
+        qsa_score_groups(ix, proj, cache, {0, R, p}, got, stride, {});
         ref_score_vec<4>(prec, ix, proj, cache, R, want, stride, position, ng);
         const auto want_bits = down_bits(want, cells);
         bad += count_bit_diffs(down_bits(got, cells), want_bits, &first_bad, std::to_string(R) + " rows");
         checked += cells;
         if (R == 3 || R == 8) {
           fill_sentinel(got, cells);
-          qsa_score_groups(ix, proj, cache, 0, R, got, stride, p, d_chain, 0, false);
+          qsa_score_groups(ix, proj, cache, {0, R, p, d_chain}, got, stride, {});
           bad += count_bit_diffs(down_bits(got, cells), want_bits, &first_bad, std::to_string(R) + " rows, chain");
           checked += cells;
         }
@@ -2396,10 +2405,10 @@ void test_qsa_score_vec() {
       upload_index_prefix(ix, tcache, raw_keys, base);
       float* tproj = up(rows);
       DevParams* p = params(base);
-      qsa_write_index(ix, tproj, tcache, R, p, d_tree, 0);
+      qsa_write_index(ix, tproj, tcache, R, p, d_tree, {});
       float* tscores = dev<float>(size_t(R) * stride);
       fill_sentinel(tscores, size_t(R) * stride);
-      qsa_score_groups(ix, tproj, tcache, 0, R, tscores, stride, p, d_tree, 0, false);
+      qsa_score_groups(ix, tproj, tcache, {0, R, p, d_tree}, tscores, stride, {});
       const auto tree_bits = down_bits(tscores, size_t(R) * stride);
       size_t bad = 0, checked = 0;
       int deepest = 0;
@@ -2412,10 +2421,10 @@ void test_qsa_score_vec() {
         for (int d = 0; d <= depth; ++d)
           std::copy_n(&rows[size_t(tree.path[r][d]) * (Q + 1) * D], (Q + 1) * D, &path_rows[size_t(d) * (Q + 1) * D]);
         float* lproj = up(path_rows);
-        qsa_write_index(ix, lproj, lcache, depth + 1, p, nullptr, 0);
+        qsa_write_index(ix, lproj, lcache, depth + 1, p, nullptr, {});
         float* lscores = dev<float>(stride);
         fill_sentinel(lscores, stride);
-        qsa_score_groups(ix, lproj, lcache, depth, 1, lscores, stride, p, nullptr, 0, false);
+        qsa_score_groups(ix, lproj, lcache, {depth, 1, p}, lscores, stride, {});
         const auto chain_bits = down_bits(lscores, stride);
         for (int g = 0; g < stride; ++g, ++checked)
           if (tree_bits[size_t(r) * stride + g] != chain_bits[size_t(g)]) ++bad;
@@ -2496,7 +2505,7 @@ void test_qsa_rope_table() {
         upload_index_prefix(ix, c, raw_keys, base);
         float* proj = up(Vec(rows.begin(), rows.begin() + ptrdiff_t(R) * (Q + 1) * D));
         DevParams* p = params(base);
-        qsa_write_index(ix, proj, c, R, p, nullptr, 0);
+        qsa_write_index(ix, proj, c, R, p, nullptr, {});
         keep_bits(proj, size_t(R) * (Q + 1) * D);
         keep_bits(c.raw, size_t(ring) * (D + 3));
         keep_groups(c);
@@ -2513,8 +2522,8 @@ void test_qsa_rope_table() {
       DevParams* p = upload_values(&hp, 1);
       float* scores = dev<float>(size_t(wide) * stride);
       fill_sentinel(scores, size_t(wide) * stride);
-      qsa_write_index(ix, proj, c, wide, p, dtree, 0);
-      qsa_score_groups(ix, proj, c, 0, wide, scores, stride, p, dtree, 0, false);
+      qsa_write_index(ix, proj, c, wide, p, dtree, {});
+      qsa_score_groups(ix, proj, c, {0, wide, p, dtree}, scores, stride, {});
       compact_index(ix, c, p, dtree, 0);
       keep_bits(proj, size_t(wide) * (Q + 1) * D);
       keep_bits(scores, size_t(wide) * stride);
@@ -2723,15 +2732,15 @@ void test_qsa_score_tc_bits() {
           fill_sentinel(want, cells);
           DevParams* p = params(run.base);
           const float* proj = proj_mem + run.proj_offset;
-          qsa_score_groups(ix, proj, cache, 0, run.rows, got, run.stride, p, nullptr, 0, true);
+          qsa_score_groups(ix, proj, cache, {0, run.rows, p}, got, run.stride, {}, true);
           ref(proj, run.rows, want, run.stride, run.base);
           compare(got, want, cells, run.what);
           if (run.rows == R && run.proj_offset) {
             // The same rows as passes of `chunk` rows (each pass's scores from its first row's).
             fill_sentinel(got, cells);
             for (int f = 0; f < run.rows; f += chunk)
-              qsa_score_groups(ix, proj, cache, f, std::min(chunk, run.rows - f), got + size_t(f) * run.stride,
-                               run.stride, p, nullptr, 0, true);
+              qsa_score_groups(ix, proj, cache, {f, std::min(chunk, run.rows - f), p}, got + size_t(f) * run.stride,
+                               run.stride, {}, true);
             compare(got, want, cells, std::to_string(chunk) + "-row passes");
           }
           CK(cudaFree(got));
@@ -2883,9 +2892,9 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
     for (int k = 0; k < 2; ++k) {
       float* proj = dev<float>(packed.size());
       CK(cuda_copy(proj, packed_up, packed.size() * 4, cudaMemcpyDeviceToDevice));
-      indexed_attention(ix, proj, keys[k], scores, groups + 1, selected[k], q_up, k ? cached : full, nh, nkv, hd,
-                        gate_up, nh * hd, out[k], R, P, nullptr, 0, kIndexTile, part, tc ? 1 : kQsaDecodeSplits, tc,
-                        nullptr, k ? &c : nullptr, 0, 0, nullptr, false, base);
+      indexed_attention(ix, proj, keys[k], {scores, groups + 1, selected[k], nullptr, kIndexTile},
+                        {q_up, k ? cached : full, nh, nkv, hd, gate_up, nh * hd, out[k]}, R, P, nullptr,
+                        {part, tc ? 1 : kQsaDecodeSplits, tc}, {}, 0, k ? &c : nullptr, base);
     }
     const auto a = down(out[0], R * nh * hd), b = down(out[1], R * nh * hd);
     same = same && std::memcmp(a.data(), b.data(), a.size() * sizeof(double)) == 0;
@@ -2946,8 +2955,8 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
         must_throw([&] { qsa_encode(bad, cached, nullptr, nullptr, c.sink, c.sink + 4, 0); }) &&
         must_throw([&] { qsa_stage_decode(bad, cached, nullptr, nullptr, 0, 4, false, 0); }) &&
         must_throw([&] {
-          qsa_selected_attention(ix, selected[0], out[0], cached, nh, nkv, hd, nullptr, nh * hd, out[1], 0, 1,
-                                 params(at), nullptr, 0, part, kQsaDecodeSplits, false, c.map, c.spill, bad_ew);
+          qsa_selected_attention(ix, selected[0], {out[0], cached, nh, nkv, hd, nullptr, nh * hd, out[1]},
+                                 {0, 1, params(at)}, {part, kQsaDecodeSplits}, {}, {c.map, c.spill, bad_ew});
         });
     const std::string f = std::string(kv_fmt_tag(fmt)) + (overflow ? ", tiles past the slots" : "");
     std::printf("  %-4s qsa cache, %s: non-exact host_store refused explicitly\n", refused ? "ok" : "FAIL", f.c_str());
@@ -3274,24 +3283,24 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
       for (bool tc : {false, true}) {
         const int sp = tc ? 1 : kQsaDecodeSplits;
         // Oracle on hybrid linear KvRef (host_store=0), on the per-row kernel a rounded store's passes take
-        qsa_selected_attention(ix, d_sel_b, d_q1, hyb, nh, nkv, hd, d_g1, nh * hd, out_a, 0, 1, params(q_pos), nullptr,
-                               0, part, sp, tc, nullptr, {}, {}, 0, tc ? &per_row : nullptr);
+        qsa_selected_attention(ix, d_sel_b, {d_q1, hyb, nh, nkv, hd, d_g1, nh * hd, out_a}, {0, 1, params(q_pos)},
+                               {part, sp, tc}, tc ? per_row : Launch{});
         // Cached (slots or spill) with exact window
-        qsa_selected_attention(ix, d_sel_b, d_q1, cached, nh, nkv, hd, d_g1, nh * hd, out_b, 0, 1, params(q_pos),
-                               nullptr, 0, part, sp, tc, c.map, c.spill, ew_fast);
+        qsa_selected_attention(ix, d_sel_b, {d_q1, cached, nh, nkv, hd, d_g1, nh * hd, out_b}, {0, 1, params(q_pos)},
+                               {part, sp, tc}, {}, {c.map, c.spill, ew_fast});
         const auto va = down(out_a, nh * hd), vb = down(out_b, nh * hd);
         boundary_ok = boundary_ok && std::memcmp(va.data(), vb.data(), va.size() * sizeof(double)) == 0;
         if (!tc) {
           // Uncached on-the-fly fallback (group_to_slot == nullptr)
-          qsa_selected_attention(ix, d_sel_b, d_q1, full, nh, nkv, hd, d_g1, nh * hd, out_c, 0, 1, params(q_pos),
-                                 nullptr, 0, part, sp, false, nullptr, KvRef{}, ew_fb);
+          qsa_selected_attention(ix, d_sel_b, {d_q1, full, nh, nkv, hd, d_g1, nh * hd, out_c}, {0, 1, params(q_pos)},
+                                 {part, sp}, {}, {nullptr, KvRef{}, ew_fb});
           const auto vc = down(out_c, nh * hd);
           boundary_ok = boundary_ok && std::memcmp(va.data(), vc.data(), va.size() * sizeof(double)) == 0;
           // Distinct from all-exact (host_store=0) and all-rounded (W=0)
-          qsa_selected_attention(ix, d_sel_b, d_q1, full, nh, nkv, hd, d_g1, nh * hd, out_c, 0, 1, params(q_pos),
-                                 nullptr, 0, part, sp, false);
-          qsa_selected_attention(ix, d_sel_b, d_q1, full_rounded, nh, nkv, hd, d_g1, nh * hd, out_d, 0, 1,
-                                 params(q_pos), nullptr, 0, part, sp, false);
+          qsa_selected_attention(ix, d_sel_b, {d_q1, full, nh, nkv, hd, d_g1, nh * hd, out_c}, {0, 1, params(q_pos)},
+                                 {part, sp}, {});
+          qsa_selected_attention(ix, d_sel_b, {d_q1, full_rounded, nh, nkv, hd, d_g1, nh * hd, out_d},
+                                 {0, 1, params(q_pos)}, {part, sp}, {});
           const auto vex = down(out_c, nh * hd), vrnd = down(out_d, nh * hd);
           distinct_from_exact = distinct_from_exact && std::memcmp(va.data(), vex.data(), va.size() * sizeof(double)) != 0;
           distinct_from_all_round =
@@ -3329,8 +3338,8 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
       for (int at_t = 0; at_t < R_win; at_t += kQsaCacheTile) {
         const int m = std::min(kQsaCacheTile, R_win - at_t);
         qsa_prepare(c, d_sel_m + size_t(at_t) * keep, at_t, m, R_win, cached, params(base_w), nullptr, 0);
-        qsa_selected_attention(ix, d_sel_m + size_t(at_t) * keep, d_qm, cached, nh, nkv, hd, d_gm, nh * hd, out_a,
-                               at_t, m, params(base_w), nullptr, 0, part, sp, tc, c.map, c.spill, ew_pass);
+        qsa_selected_attention(ix, d_sel_m + size_t(at_t) * keep, {d_qm, cached, nh, nkv, hd, d_gm, nh * hd, out_a},
+                               {at_t, m, params(base_w)}, {part, sp, tc}, {}, {c.map, c.spill, ew_pass});
       }
       // 20 separate 1-row passes (round_fallback = false, fast GQA / TC)
       qsa_init(c, groups + 1, 0);
@@ -3339,9 +3348,10 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
         const int q_pos = base_w + r;
         CK(cuda_copy(&c.ctl->host_hi, &q_pos, sizeof q_pos, cudaMemcpyHostToDevice));
         qsa_prepare(c, d_sel_m + size_t(r) * keep, 0, 1, 1, cached, params(q_pos), nullptr, 0);
-        qsa_selected_attention(ix, d_sel_m + size_t(r) * keep, d_qm + size_t(r) * nh * hd, cached, nh, nkv, hd,
-                               d_gm + size_t(r) * nh * hd, nh * hd, out_b + size_t(r) * nh * hd, 0, 1, params(q_pos),
-                               nullptr, 0, part, sp, tc, c.map, c.spill, ew_one);
+        qsa_selected_attention(ix, d_sel_m + size_t(r) * keep,
+                               {d_qm + size_t(r) * nh * hd, cached, nh, nkv, hd, d_gm + size_t(r) * nh * hd, nh * hd,
+                                out_b + size_t(r) * nh * hd},
+                               {0, 1, params(q_pos)}, {part, sp, tc}, {}, {c.map, c.spill, ew_one});
       }
       const auto va = down(out_a, size_t(R_win) * nh * hd), vb = down(out_b, size_t(R_win) * nh * hd);
       r_gt_w_ok = r_gt_w_ok && std::memcmp(va.data(), vb.data(), va.size() * sizeof(double)) == 0;
@@ -3387,9 +3397,9 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
       for (int at_t = 0; at_t < N_t; at_t += kQsaCacheTile) {
         const int m = std::min(kQsaCacheTile, N_t - at_t);
         qsa_prepare(c, d_sel_t + size_t(at_t) * keep, at_t, m, N_t, cached, params(base_t), d_tr, 0);
-        qsa_selected_attention(ix, d_sel_t + size_t(at_t) * keep, d_qm, cached, nh, nkv, hd, d_gm, nh * hd, out_a,
-                               at_t, m, params(base_t), d_tr, 0, part, kQsaDecodeSplits, false, c.map, c.spill,
-                               ew_tree);
+        qsa_selected_attention(ix, d_sel_t + size_t(at_t) * keep, {d_qm, cached, nh, nkv, hd, d_gm, nh * hd, out_a},
+                               {at_t, m, params(base_t), d_tr}, {part, kQsaDecodeSplits}, {},
+                               {c.map, c.spill, ew_tree});
       }
       // Compare each tree node r against plain 1-row decode along its exact ancestor path!
       const QsaExactWindow ew_plain{c.sink, W_t, mode, false};
@@ -3421,9 +3431,10 @@ void test_qsa_cache(kv_storage::KvFormat fmt, bool overflow) {
         qsa_init(c, groups + 1, 0);
         CK(cuda_copy(&c.ctl->host_hi, &q_pos, sizeof q_pos, cudaMemcpyHostToDevice));
         qsa_prepare(c, d_sel_t + size_t(r) * keep, 0, 1, 1, cached, params(q_pos), nullptr, 0);
-        qsa_selected_attention(ix, d_sel_t + size_t(r) * keep, d_qm + size_t(r) * nh * hd, cached, nh, nkv, hd,
-                               d_gm + size_t(r) * nh * hd, nh * hd, out_b + size_t(r) * nh * hd, 0, 1, params(q_pos),
-                               nullptr, 0, part, kQsaDecodeSplits, false, c.map, c.spill, ew_plain);
+        qsa_selected_attention(ix, d_sel_t + size_t(r) * keep,
+                               {d_qm + size_t(r) * nh * hd, cached, nh, nkv, hd, d_gm + size_t(r) * nh * hd, nh * hd,
+                                out_b + size_t(r) * nh * hd},
+                               {0, 1, params(q_pos)}, {part, kQsaDecodeSplits}, {}, {c.map, c.spill, ew_plain});
       }
       // Restore host_k/v [base_t .. base_t + N_t) from packed originals for subsequent iterations.
       std::memcpy(static_cast<uint8_t*>(c.host_k) + size_t(base_t) * size_t(c.host_k_row),

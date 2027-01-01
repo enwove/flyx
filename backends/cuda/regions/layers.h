@@ -619,7 +619,7 @@ bool gdn_rounds_fit(const BatchPass& bp, const GdnBlock& g);
 void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const Launch& L, bool fused_recur = false);
 // qsa_decode_tc: what a QSA layer's rows on its decode / narrow kernel (a round's, a narrow pass's and, under
 // attention=split, those of a wide prompt pass that attn_layer gives the indexed path) ask of the kernel's
-// tensor-core form under L's kernel options (indexed_attention's and qsa_selected_attention's decode_tc_parts).
+// tensor-core form under L's kernel options (QsaAttend::tc_parts).
 // attn_layer and the hyper-connection stack's attn_seq (regions/batch_hc.cpp) both ask it: a sequence's rows take
 // one kernel in a round of its own and in a round of several sequences.
 int qsa_decode_tc(const Launch& L);
