@@ -571,6 +571,13 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
     }
   }
   const CacheModel& m = rig.model;
+  if (graph && bad.empty()) {  // a captured round always completes all the planned copies
+    const auto chunks = [](size_t bytes) { return (bytes + 4095) / 4096; };
+    const size_t ahead = rig.t[0].ahead;
+    size_t landed = 0;
+    for (const auto& t : rig.t) landed += rig.read(&t.visit->chunks, 1)[0];
+    if (landed != m.fills * (chunks(ahead) + chunks(B - ahead))) bad = "landed chunks";
+  }
   const bool expect_cpu = policy.gpu_read_ns ? expect_auto_cpu : share > 0;
   if (bad.empty() && expect_cpu != (m.taken > 0)) bad = "no expert, or one, for the CPU";
   std::printf("  %-4s %-48s %d rounds: %llu found, %llu copied, %llu left%s%s\n", bad.empty() ? "ok" : "FAIL", what, at,
@@ -755,6 +762,7 @@ void test_expert_cache() {
   cache_trace("one layer, a round of one row", 1, 128, 40, 0, 4096, 1, 8, 200, kInLine, false);
   cache_trace("... experts on the device alone", 1, 128, 40, 40, 4096, 1, 8, 200, kInLine, true);
   cache_trace("... copied beside its reads", 1, 128, 40, 40, 1 << 18, 1, 8, 60, kBeside, true);
+  cache_trace("... five full chunks then five and a tail", 1, 128, 40, 40, 10 * 4096 + 16, 2, 8, 12, kBeside, true);
   cache_trace("... no copy under way", 1, 128, 40, 40, 4096, 1, 8, 40, kStalled, false);
   cache_trace("five layers share the slots", 5, 64, 90, 0, 4096, 1, 8, 120, kBeside, false);
   cache_trace("... from a captured graph, half of them alone", 5, 64, 90, 45, 4096, 1, 8, 120, kBeside, true);

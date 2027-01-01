@@ -291,8 +291,8 @@ __global__ void __launch_bounds__(kPlanThreads)
 
 enum class Step { in, out, settle };
 
-// One step's bytes of its moves (settle: of all, else of the layer's last plan), a chunk at a time, dealt round the
-// blocks across the moves, so that one expert's copy is spread as wide as several.
+// One step's bytes of its moves (settle: of all, else of the layer's last plan), in batches of adjacent chunks.
+// Deal the batches round the blocks, all ahead parts first, then all down parts.
 template <Step kStep>
 __global__ void __launch_bounds__(kCopyThreads) k_expert_cache_copy(ExpertCacheTables t) {
   const int vacant = t.head->vacant;
@@ -311,52 +311,44 @@ __global__ void __launch_bounds__(kCopyThreads) k_expert_cache_copy(ExpertCacheT
     if (!__syncthreads_or(write_back)) return;
   }
   const Parts parts(t);
-  const uint32_t aheads = uint32_t(n) * parts.chunks[0], total = aheads + uint32_t(n) * parts.chunks[1];
-  // Chunk `at` of the step: the parts ahead of the down planes of every move, then their down planes.
-  struct Chunk {
-    uint32_t part, move, at;
-  };
-  const auto chunk = [&](uint32_t at) {
-    const uint32_t part = at >= aheads, i = part ? at - aheads : at;
-    return Chunk{part, i / parts.chunks[part], i % parts.chunks[part]};
-  };
-  for (uint32_t c = blockIdx.x; c < total; c += kCopyAhead * gridDim.x) {
-    uint4 bytes[kCopyAhead];
-    uint4* to[kCopyAhead];
-#pragma unroll
-    for (int a = 0; a < kCopyAhead; ++a) {
-      const uint32_t at = c + a * gridDim.x;
-      to[a] = nullptr;
-      if (at >= total) continue;
-      const Chunk k = chunk(at);
-      const uint32_t of_part = k.at * kCopyThreads + threadIdx.x;
-      if (of_part >= parts.units[k.part]) continue;
-      const uint32_t unit = of_part + (k.part ? parts.units[0] : 0);
-      const int i = first + int(k.move);
-      const ExpertCacheMove& move = t.moves[i];
+  uint32_t block = blockIdx.x;
+  for (uint32_t part = 0; part < 2; ++part) {
+    const uint32_t batches = (parts.chunks[part] + kCopyAhead - 1) / kCopyAhead;
+    const uint32_t total = uint32_t(n) * batches;
+    for (; block < total; block += gridDim.x) {
+      const uint32_t index = block / batches;
+      const uint32_t chunk = (block - index * batches) * kCopyAhead;
+      const uint32_t count = min(uint32_t(kCopyAhead), parts.chunks[part] - chunk);
+      const int i = first + int(index);
+      ExpertCacheMove& move = t.moves[i];
       uint8_t* const room = i < vacant ? t.slot_base[move.slot] : t.room + size_t(i - vacant) * t.bytes;
       const uint8_t* const src = kStep == Step::in ? move.host : kStep == Step::out ? t.slot_base[move.slot] : room;
       uint8_t* const dst = kStep == Step::in ? room : kStep == Step::out ? move.back : t.slot_base[move.slot];
       if (!dst || (kStep == Step::settle && !move.out)) continue;
-      bytes[a] = reinterpret_cast<const uint4*>(src)[unit];
-      to[a] = reinterpret_cast<uint4*>(dst) + unit;
-    }
+      const uint32_t at = chunk * kCopyThreads + threadIdx.x;
+      const uint32_t unit = at + (part ? parts.units[0] : 0);
+      uint4 bytes[kCopyAhead];
 #pragma unroll
-    for (int a = 0; a < kCopyAhead; ++a)
-      if (to[a]) *to[a] = bytes[a];
-    if (kStep != Step::in) continue;
-    // A thread of the block for each chunk it landed: the last of a part tells the kernels that wait for it.
-    __syncthreads();
-    const uint32_t at = c + threadIdx.x * gridDim.x;
-    if (threadIdx.x >= kCopyAhead || at >= total) continue;
-    const Chunk k = chunk(at);
-    ExpertCacheMove& move = t.moves[first + k.move];
-    __threadfence();
-    if (atomicSub(&move.left[k.part], 1u) == 1u) {
-      __threadfence();
-      atomicAnd(&t.due[move.name.expert], ~(k.part ? kExpertDownDue : kExpertAheadDue));
+      for (int a = 0; a < kCopyAhead; ++a)
+        if (at + a * kCopyThreads < parts.units[part])
+          bytes[a] = reinterpret_cast<const uint4*>(src)[unit + a * kCopyThreads];
+#pragma unroll
+      for (int a = 0; a < kCopyAhead; ++a)
+        if (at + a * kCopyThreads < parts.units[part])
+          reinterpret_cast<uint4*>(dst)[unit + a * kCopyThreads] = bytes[a];
+      if (kStep != Step::in) continue;
+      // A batch never straddles parts. Publish its actual chunk count only after every lane has stored.
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        __threadfence();
+        if (atomicSub(&move.left[part], count) == count) {
+          __threadfence();
+          atomicAnd(&t.due[move.name.expert], ~(part ? kExpertDownDue : kExpertAheadDue));
+        }
+        atomicAdd(&t.visit->chunks, count);
+      }
     }
-    atomicAdd(&t.visit->chunks, 1u);
+    block -= total;  // continue dealing batches across the grid, even for parts smaller than a block
   }
   if (kStep == Step::out) host_writes_done();  // host memory a later round's kernels read
 }
