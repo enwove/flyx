@@ -1879,6 +1879,68 @@ void test_drafter_weights_by_draft_share() {
         "draft share: a cached layout of one share or read rows is not served for another");
 }
 
+void add_mtp_experts(MoeRig& rig, int top_k) {
+  const MoeShape& sh = rig.shape;
+  models::common::ModelTreeBuilder tb;
+  ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
+  drafter.dims.hidden = 2048;
+  WeightBlock part;
+  part.name = "drafter 0 layer weights";
+  part.kind = ObjectKind::drafter_weights;
+  part.bytes = 32 * kMiB;
+  drafter.weights.push_back(std::move(part));
+  const int own = sh.layers;
+  ModuleNode moe = tb.make_node("drafter 0 MTP.moe", ModuleKind::moe, own);
+  moe.dims.hidden = 2048;
+  moe.dims.n_experts = sh.experts;
+  moe.dims.top_k = top_k;
+  tb.add_packed_experts(moe, own, "drafter 0 MTP", sh.experts, top_k, sh.expert_bytes_per_layer, FLYX_DT_GGML_Q4_K);
+  drafter.children.push_back(std::move(moe));
+  auto& kids = rig.tree.children;
+  kids.insert(kids.end() - 1, std::move(drafter));
+}
+
+// In a plain round the target can replace a resident of its idle drafter in the same cache.
+void test_idle_drafter_lends_cache_slots() {
+  MoeShape sh = expert_cache_moe();
+  sh.layers = 1;
+  sh.expert_bytes_per_layer = 2 * kGiB;
+  MoeRig rig(sh);
+  add_mtp_experts(rig, sh.top_k);
+  expert_cache_round(rig);
+  rig.req.work.speculation = true;
+  rig.req.work.draft_share = 0.0;
+  rig.req.state.expert_cache = true;
+  rig.req.state.budgets.device_bytes = 2 * kGiB;
+  ExpertHeatTable heat;
+  const auto solve = [&] { return UnifiedPlanner().solve_decode_layout(rig.req, rig.req.work.post_ctx()); };
+  const auto cold = solve();
+  rig.req.expert_heat = &heat;
+  const auto empty = solve();
+  check(cold.ok && empty.ok && cold.resident_keys == empty.resident_keys && cold.exec_ms == empty.exec_ms,
+        "idle drafter: an empty heat table still prices unmeasured target experts as before");
+  heat.set_layer_prior(0, std::vector<double>(size_t(sh.experts), 1.0), /*empirical_decode=*/true);
+  const auto seed = solve();
+  if (!seed.ok || seed.expert_cache_layers != std::vector<int>{0, 1})
+    return check(false, "idle drafter: both banks take the cache: " + seed.error);
+  const interfaces::ResourceObject *target = nullptr, *idle = nullptr;
+  for (const auto& o : seed.manifest->objects) {
+    if (o.kind != ObjectKind::expert_group) continue;
+    if (o.owner.index == 0 && seed.resident_keys.contains(o.key)) target = &o;
+    if (o.owner.index == 1 && !seed.resident_keys.contains(o.key)) idle = &o;
+  }
+  if (!target || !idle || target->bytes != idle->bytes)
+    return check(false, "idle drafter: a target slot can hold a drafter expert");
+  auto& before = rig.req.state.prev_decode_resident_keys;
+  before = seed.resident_keys;
+  before.erase(target->key);
+  before.insert(idle->key);
+  const auto traded = solve();
+  check(traded.ok && traded.expert_cache_layers == seed.expert_cache_layers && traded.resident_keys == before,
+        "idle drafter: the cache kept the exchanged slot");
+  check(std::abs(seed.exec_ms - traded.exec_ms) < 1e-9, "idle drafter: the target still has the same cache capacity");
+}
+
 // An MTP's own routed experts (an expert layer past the target's, which only its draft round reads) in the knapsack
 // fallback (a forced CPU split, which the search leaves to it): valued at the experts a row routes to by its MoE node,
 // as the search values them.  The model's 8 layers route to 2 of 32 experts, the MTP to 8 of 32: a round's rows touch
@@ -1892,23 +1954,7 @@ void test_drafter_experts_in_the_fallback() {
   sh.attention_every = 4;
   sh.expert_bytes_per_layer = 256 * kMiB;
   MoeRig rig(sh, 37);
-  models::common::ModelTreeBuilder tb;
-  ModuleNode drafter = tb.make_node("drafter", ModuleKind::drafter);
-  drafter.dims.hidden = 2048;
-  WeightBlock part;
-  part.name = "drafter 0 layer weights";
-  part.kind = ObjectKind::drafter_weights;
-  part.bytes = 32 * kMiB;
-  drafter.weights.push_back(std::move(part));
-  const int own = sh.layers;
-  ModuleNode moe = tb.make_node("drafter 0 MTP.moe", ModuleKind::moe, own);
-  moe.dims.hidden = 2048;
-  moe.dims.n_experts = 32;
-  moe.dims.top_k = 8;
-  tb.add_packed_experts(moe, own, "drafter 0 MTP", 32, 8, 256 * kMiB, FLYX_DT_GGML_Q4_K);
-  drafter.children.push_back(std::move(moe));
-  auto& kids = rig.tree.children;
-  kids.insert(kids.end() - 1, std::move(drafter));
+  add_mtp_experts(rig, 8);
   // Bound to its tree: the planner reads the MTP's top_k from its MoE node.
   interfaces::BoundModelTree bound{&rig.tree, {}};
   bound.session.session_id = rig.req.work.session_id;
@@ -4865,6 +4911,7 @@ int main(int argc, char** argv) {
   test_holds_all_of();
   test_layout_move_lays_out_cpu_mlps();
   test_drafter_weights_by_draft_share();
+  test_idle_drafter_lends_cache_slots();
   test_drafter_experts_in_the_fallback();
   test_sequential_drafter_steps_priced_a_draft();
   test_drafter_picks_priced_through_the_target_head();

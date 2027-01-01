@@ -808,8 +808,9 @@ prompt displaced, then the decode layout again).
 ### Decode expert cache
 
 Where a decode layout leaves some experts in pinned host memory, the experts it keeps on the device are a cache the
-layers share. When a round routes to a cold expert, the cache can replace a resident of any layer. The layer's
-GEMMs read it from the device. The output is that of full residency bit for bit, since every expert's bytes are its own
+layers share. When a round routes to a cold expert, the cache can replace a resident of any layer in its pool,
+including a drafter the round does not run. The layer's GEMMs read it from the device. The output is that
+of full residency bit for bit, since every expert's bytes are its own
 wherever they lie. The cache needs no separate pool for resident weights. Its slots are the bytes the plan gave the resident
 experts, and an expert that leaves the device with no copy in host memory takes the place there of the one that came in:
 every expert needs one home, on the device or in host memory. So the device budget, the host budget and the prompt

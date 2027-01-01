@@ -142,8 +142,12 @@ void DecodeFacts::read_cache_gains() {
     const auto stats = req.expert_heat->layer_stats(layer);
     if (target && !stats.empirical_prior && !stats.decode_hits) continue;
     const double reads = target ? double(visits_of(layer)) : draft_reads;
-    if (reads <= 0.0) continue;
     const auto& ids = experts.at(layer);
+    // An idle drafter contributes its resident slots to the pool without claiming any hits.
+    if (reads <= 0.0) {
+      cache_gains[layer].resize(ids.size());
+      continue;
+    }
     const int top_k = routed_top_k(layer);
     std::vector<double> touch;
     touch.reserve(ids.size());
