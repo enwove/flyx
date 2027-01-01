@@ -545,7 +545,9 @@ void test_copy_entry() {
   const std::vector<int> widths = {0, 3}, drafters = {-1, 0}, lookup = {3, 7, 15};
   const std::vector<double> costs = {8., 10.};
   const auto source = range(1000, 512);
-  for (const auto& [timed, cheap] : {std::pair{true, true}, std::pair{false, true}, std::pair{true, false}}) {
+  struct Case { bool timed, cheap, ends; };
+  for (const auto& [timed, cheap, ends] : {Case{true, true, false}, Case{false, true, false},
+                                         Case{true, false, false}, Case{true, true, true}}) {
     const std::vector<double> prices = {cheap ? 8. : 11., 12., 20.};
     RoundCosts clock;
     clock.reset(prices, 0);
@@ -553,7 +555,10 @@ void test_copy_entry() {
     seen.resize(widths.size());
     seen.lookup_add(512, 0, 1., 16, 16 * 0.4);
     RoundChooser c;
-    c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, &seen, nullptr, &clock);
+    // The third seven-draft round can reach the end of the source on its verifier token.
+    std::vector<int32_t> stops;
+    if (ends) stops.push_back(source[64 + 3 * 8 - 1]);
+    c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, &seen, nullptr, &clock, nullptr, stops);
     c.begin(true);
     auto seq = source;
     append(&seq, source, 0, 64);
@@ -573,6 +578,9 @@ void test_copy_entry() {
       check(seven != choices.end(), "copy: the scheduler can fit a seven-draft round");
       if (seven == choices.end()) return;
       c.commit(seven->choice, 0);
+      if (ends && i == 2)
+        check(near(behind(c, seven->choice).lookup.ms, prices.front()),
+              "a new match after the source ends cannot inherit a costly width");
       take(seven->choice, seq.size() - source.size(), i == 2);
     }
     const size_t restart = seq.size();

@@ -391,13 +391,16 @@ void RoundChooser::quote_behind(const RoundChoice& ahead, const plan::FirstOutpu
   at->measure_lookup = (measure_due_ || ahead.measure_lookup) && !priced_.shared;
   at->lookup_chance = 0.0;
   if (lookup_on_) {
-    // Even if every draft matches, result() can only confirm the lookup drafts, or the
-    // model's output (including its bonus token) up to the end of the shadow proposal.
+    // A continuing lookup consumes its drafts and the verifier's token. A model round already
+    // in flight consumes at least one token. An unrelated match inherits no verified width.
+    const int left = ahead.lookup ? ahead.source_left - (ahead.width + 1) : source_left_ - 1;
     int matched = 0;
-    if (ahead.lookup)
-      matched = std::min(confirmed_copy_, copied) + ahead.width;
-    else if (shadow_at_)
-      matched = std::min(confirmed_copy_, shadow_copied_) + std::min(static_cast<int>(shadow_.size()), ahead.width + 1);
+    if (left > 0) {
+      if (ahead.lookup)
+        matched = std::min(confirmed_copy_, copied) + ahead.width;
+      else if (shadow_at_)
+        matched = std::min(confirmed_copy_, shadow_copied_) + std::min(int(shadow_.size()), ahead.width + 1);
+    }
     const int widest = lookup_limit(static_cast<int>(lookup_widths_->size()) - 1, matched, at->behind.ms);
     if (widest < 0) return;
     LookupForecast forecast;
@@ -409,9 +412,6 @@ void RoundChooser::quote_behind(const RoundChoice& ahead, const plan::FirstOutpu
       if (!lookup_mode_) {
         at->lookup_chance = share;
       } else {
-        // A continuing lookup used its drafts and the token after them. A model round
-        // already in flight when the copy was found consumes at least its first token.
-        const int left = ahead.lookup ? ahead.source_left - (ahead.width + 1) : source_left_ - 1;
         const double on = left <= 0 ? 0.0 : ahead.lookup ? copy_reach(copied, ahead.width + 1) : 1.0;
         at->lookup_chance = on + (1.0 - on) * share;
         if (on > 0 && left < lookup_widths_->back()) forecast = {left, on / at->lookup_chance};
