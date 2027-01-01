@@ -4348,7 +4348,8 @@ void test_sessions_weighing_with_drafter() {
   rig.hw.host_read_bytes_per_ms = 13.0e6;
   rig.req.state.decode_streamed_weights = true;
   const std::vector<int> lookups = {3, 7, 15}, cache_layers = {0, 1};
-  const PlanRequest base = rig.request(1.0, 0, 2 * kGiB);
+  // Decode scratch lives in the sequence's row buffers, outside the manifest's weight budget.
+  const PlanRequest base = rig.request(1.0, 0, 2 * kGiB - 64 * kMiB);
   const LayoutRounds rounds = rig.rounds(base);
   const int64_t post_ctx = base.work.post_ctx();
   const auto same_prices = [](const LayoutRoundPrices& a, const LayoutRoundPrices& b) {
