@@ -12,6 +12,8 @@
 #define FLYX_VISION_SSE2 1
 #endif
 
+#include "models/vision/patches.h"
+
 namespace flyx::models::vision {
 namespace {
 
@@ -219,60 +221,53 @@ void vert_tile(const float* tmp, size_t row_floats, size_t col_off, const TapSpa
   }
 }
 
+// A row of n RGB pixels in [0, 255], (v / 255 - mean) / std a channel, into its planes.
+inline void norm_rgb_row(const float* src, int n, const float mean[3], const float inv_std[3], float* r, float* g,
+                         float* b) noexcept {
+  constexpr float inv255 = 1.0f / 255.0f;
+  int px = 0;
 #if defined(FLYX_VISION_SSE2)
-inline void norm_rgb_row_sse2(const float* srow, int P, float inv255, const float mean[3], const float inv_std[3],
-                              float* d0, float* d1, float* d2) noexcept {
   const __m128 v_inv255 = _mm_set1_ps(inv255);
   const __m128 vm0 = _mm_set1_ps(mean[0]), vm1 = _mm_set1_ps(mean[1]), vm2 = _mm_set1_ps(mean[2]);
   const __m128 vs0 = _mm_set1_ps(inv_std[0]), vs1 = _mm_set1_ps(inv_std[1]), vs2 = _mm_set1_ps(inv_std[2]);
-  int px = 0;
-  for (; px + 4 <= P; px += 4) {
-    const float* p = srow + size_t(px) * 3;
+  for (; px + 4 <= n; px += 4) {
+    const float* p = src + size_t(px) * 3;
     const __m128 v0 = _mm_loadu_ps(p + 0);  // [r0, g0, b0, r1]
     const __m128 v1 = _mm_loadu_ps(p + 4);  // [g1, b1, r2, g2]
     const __m128 v2 = _mm_loadu_ps(p + 8);  // [b2, r3, g3, b3]
     const __m128 r23 = _mm_shuffle_ps(v1, v2, _MM_SHUFFLE(1, 1, 2, 2));
-    const __m128 r = _mm_shuffle_ps(v0, r23, _MM_SHUFFLE(2, 0, 3, 0));
+    const __m128 vr = _mm_shuffle_ps(v0, r23, _MM_SHUFFLE(2, 0, 3, 0));
     const __m128 g01 = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(0, 0, 1, 1));
     const __m128 g23 = _mm_shuffle_ps(v1, v2, _MM_SHUFFLE(2, 2, 3, 3));
-    const __m128 g = _mm_shuffle_ps(g01, g23, _MM_SHUFFLE(2, 0, 2, 0));
+    const __m128 vg = _mm_shuffle_ps(g01, g23, _MM_SHUFFLE(2, 0, 2, 0));
     const __m128 b01 = _mm_shuffle_ps(v0, v1, _MM_SHUFFLE(1, 1, 2, 2));
-    const __m128 b = _mm_shuffle_ps(b01, v2, _MM_SHUFFLE(3, 0, 2, 0));
-    _mm_storeu_ps(d0 + px, _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(r, v_inv255), vm0), vs0));
-    _mm_storeu_ps(d1 + px, _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(g, v_inv255), vm1), vs1));
-    _mm_storeu_ps(d2 + px, _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(b, v_inv255), vm2), vs2));
+    const __m128 vb = _mm_shuffle_ps(b01, v2, _MM_SHUFFLE(3, 0, 2, 0));
+    _mm_storeu_ps(r + px, _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(vr, v_inv255), vm0), vs0));
+    _mm_storeu_ps(g + px, _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(vg, v_inv255), vm1), vs1));
+    _mm_storeu_ps(b + px, _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(vb, v_inv255), vm2), vs2));
   }
-  for (; px < P; ++px) {
-    const float* p = srow + size_t(px) * 3;
-    d0[px] = (p[0] * inv255 - mean[0]) * inv_std[0];
-    d1[px] = (p[1] * inv255 - mean[1]) * inv_std[1];
-    d2[px] = (p[2] * inv255 - mean[2]) * inv_std[2];
+#endif
+  for (; px < n; ++px) {
+    const float* p = src + size_t(px) * 3;
+    r[px] = (p[0] * inv255 - mean[0]) * inv_std[0];
+    g[px] = (p[1] * inv255 - mean[1]) * inv_std[1];
+    b[px] = (p[2] * inv255 - mean[2]) * inv_std[2];
   }
 }
-#endif
 
-template <class Fn>
-void for_each_merged_patch(int bh_n, int bw_n, int M, int P, float* dst, int patch_dim, Fn&& fn) {
-  for (int bh = 0; bh < bh_n; ++bh) {
-    for (int bw = 0; bw < bw_n; ++bw) {
-      for (int mh = 0; mh < M; ++mh) {
-        for (int mw = 0; mw < M; ++mw) {
-          fn((bh * M + mh) * P, (bw * M + mw) * P, dst);
-          dst += patch_dim;
-        }
-      }
+// The value each of a channel's 256 levels normalizes to.
+struct LevelTable {
+  float at[3][256];
+  // A row of n RGB pixels, bytes or a byte resize's whole floats, into its planes.
+  template <class Px>
+  void row(const Px* src, int n, float* r, float* g, float* b) const noexcept {
+    for (int px = 0; px < n; ++px, src += 3) {
+      r[px] = at[0][int(src[0])];
+      g[px] = at[1][int(src[1])];
+      b[px] = at[2][int(src[2])];
     }
   }
-}
-
-inline void copy_u8_lut_row(const uint8_t* srow, int n, const float lut[3][256], float* d0, float* d1,
-                            float* d2) noexcept {
-  for (int px = 0; px < n; ++px, srow += 3) {
-    d0[px] = lut[0][srow[0]];
-    d1[px] = lut[1][srow[1]];
-    d2[px] = lut[2][srow[2]];
-  }
-}
+};
 
 }  // namespace
 
@@ -396,12 +391,7 @@ int32_t Inkling2VisionAdapter::max_patches() const { return merged_patches(max_t
 
 bool Qwen35VisionAdapter::preprocess(const interfaces::RgbImage& img, int max_tokens_budget,
                                      interfaces::PreparedMedia* out, std::string* err) const {
-  *out = {};
-  if (img.width <= 0 || img.height <= 0 ||
-      img.rgb.size() < size_t(img.width) * size_t(img.height) * 3) {
-    if (err) *err = "invalid RGB image buffer";
-    return false;
-  }
+  if (!begin_image(img, out, err)) return false;
   const int P = p_.patch_size;
   const int M = p_.merge_size;
   const int T_p = p_.temporal_patch_size;
@@ -414,67 +404,25 @@ bool Qwen35VisionAdapter::preprocess(const interfaces::RgbImage& img, int max_to
   int rh = 0, rw = 0;
   if (!smart_resize_dims(img.height, img.width, factor, p_.min_pixels, max_px, &rh, &rw, err)) return false;
 
-  const bool direct_u8 = (img.width == rw && img.height == rh);
-  std::vector<float> resized;
-  if (!direct_u8) resized = resize_bicubic_rgb(img.rgb.data(), img.width, img.height, rw, rh);
-  const int grid_h = rh / P;
-  const int grid_w = rw / P;
-  const int n_patches = grid_h * grid_w;
-  const size_t pp = size_t(P) * size_t(P);
-  const int slice_dim = 3 * P * P;
-  const int patch_dim = T_p * slice_dim;
-
-  // Pack patches in spatial-merge order: (bh, bw, mh, mw).
-  // Inside each patch: temporal slice t=0 [3, P, P], then temporal slice t=1..T_p-1 duplicating t=0
-  // (matching Conv3d with v.patch_embd.weight + v.patch_embd.weight.1 for static images).
-  out->patches.resize(size_t(n_patches) * size_t(patch_dim));
-  const float inv255 = 1.0f / 255.0f;
+  // Each patch its temporal_patch_size frames, the image again (Conv3d of v.patch_embd.weight and .weight.1).
+  const PatchGrid grid{.rows = rh / factor, .cols = rw / factor, .merge = M, .patch = P, .frames = T_p};
   const float mean[3] = {p_.image_mean[0], p_.image_mean[1], p_.image_mean[2]};
   const float inv_std[3] = {1.0f / p_.image_std[0], 1.0f / p_.image_std[1], 1.0f / p_.image_std[2]};
-  const int bh_n = grid_h / M, bw_n = grid_w / M;
-  auto pack_patches = [&](auto&& fill_row) {
-    for_each_merged_patch(bh_n, bw_n, M, P, out->patches.data(), patch_dim, [&](int y0, int x0, float* dst) {
-      for (int py = 0; py < P; ++py) {
-        float* d0 = dst + size_t(py) * size_t(P);
-        fill_row(size_t(y0 + py) * size_t(rw) + size_t(x0), d0, d0 + pp, d0 + 2 * pp);
-      }
-      for (int t = 1; t < T_p; ++t)
-        std::memcpy(dst + size_t(t) * size_t(slice_dim), dst, size_t(slice_dim) * sizeof(float));
-    });
-  };
-  if (direct_u8) {
-    float lut[3][256];
+  if (img.width == rw && img.height == rh) {
+    LevelTable levels;
+    constexpr float inv255 = 1.0f / 255.0f;
     for (int c = 0; c < 3; ++c)
-      for (int v = 0; v < 256; ++v) lut[c][v] = (float(v) * inv255 - mean[c]) * inv_std[c];
-    const uint8_t* rgb = img.rgb.data();
-    pack_patches([&](size_t offset, float* d0, float* d1, float* d2) {
-      copy_u8_lut_row(rgb + offset * 3, P, lut, d0, d1, d2);
+      for (int v = 0; v < 256; ++v) levels.at[c][v] = (float(v) * inv255 - mean[c]) * inv_std[c];
+    write_patches(grid, out, [&](int y, int x, float* r, float* g, float* b) {
+      levels.row(img.rgb.data() + (size_t(y) * size_t(rw) + size_t(x)) * 3, P, r, g, b);
     });
   } else {
-    const float* rdata = resized.data();
-    pack_patches([&](size_t offset, float* d0, float* d1, float* d2) {
-      const float* srow = rdata + offset * 3;
-#if defined(FLYX_VISION_SSE2)
-      norm_rgb_row_sse2(srow, P, inv255, mean, inv_std, d0, d1, d2);
-#else
-      for (int px = 0; px < P; ++px) {
-        const float* p = srow + size_t(px) * 3;
-        d0[px] = (p[0] * inv255 - mean[0]) * inv_std[0];
-        d1[px] = (p[1] * inv255 - mean[1]) * inv_std[1];
-        d2[px] = (p[2] * inv255 - mean[2]) * inv_std[2];
-      }
-#endif
+    const std::vector<float> resized = resize_bicubic_rgb(img.rgb.data(), img.width, img.height, rw, rh);
+    write_patches(grid, out, [&](int y, int x, float* r, float* g, float* b) {
+      norm_rgb_row(resized.data() + (size_t(y) * size_t(rw) + size_t(x)) * 3, P, mean, inv_std, r, g, b);
     });
   }
-
-  const int n_embeds = bh_n * bw_n;
-  out->n_patches = n_patches;
-  out->patch_dim = patch_dim;
-  out->grid_thw = {1, grid_h, grid_w};
-  out->cu_seqlens = {0, n_patches};
-  out->n_embeds = n_embeds;
-  out->tokens.assign(size_t(n_embeds), p_.placeholder_token);
-  out->embed_offsets.clear();  // empty = every token in [0, n_embeds) receives a vision embedding
+  out->tokens.assign(size_t(out->n_embeds), p_.placeholder_token);  // each receives an embedding
   return true;
 }
 
@@ -530,11 +478,7 @@ interfaces::PromptPositions Qwen35VisionAdapter::build_positions(
 
 bool Inkling2VisionAdapter::preprocess(const interfaces::RgbImage& img, int max_tokens_budget,
                                       interfaces::PreparedMedia* out, std::string* err) const {
-  *out = {};
-  if (img.width <= 0 || img.height <= 0 || img.rgb.size() / 3 < size_t(img.width) * img.height) {
-    if (err) *err = "invalid RGB image buffer";
-    return false;
-  }
+  if (!begin_image(img, out, err)) return false;
   const int P = p_.patch_size, M = p_.merge_size, tile = P * M;
   const int budget = max_tokens_budget > 0 ? max_tokens_budget : kMaxTokens;
   int w = img.width, h = img.height;
@@ -563,70 +507,31 @@ bool Inkling2VisionAdapter::preprocess(const interfaces::RgbImage& img, int max_
     if (err) *err = "image patch grid overflows";
     return false;
   }
-  out->n_embeds = int(tokens);
-  out->n_patches = out->n_embeds * M * M;
-  out->patch_dim = 3 * P * P;
-  out->patches.resize(size_t(out->n_patches) * out->patch_dim);
-  const size_t pp = size_t(P) * size_t(P);
-  float lut[3][256];
+  LevelTable levels;
   float pad[3];
   for (int c = 0; c < 3; ++c) {
     const float m255 = 255.f * p_.mean[c];
     const float s255 = 255.f * p_.std[c];
-    for (int v = 0; v < 256; ++v) lut[c][v] = (float(v) - m255) / s255;
+    for (int v = 0; v < 256; ++v) levels.at[c][v] = (float(v) - m255) / s255;
     pad[c] = (-1.f - m255) / s255;
   }
-  if (resized.empty()) {
-    const uint8_t* rgb = img.rgb.data();
-    for_each_merged_patch(rows, cols, M, P, out->patches.data(), out->patch_dim, [&](int y0, int x0, float* dst) {
-      if (x0 + P <= w && y0 + P <= h) {
-        for (int py = 0; py < P; ++py) {
-          float* d0 = dst + size_t(py) * size_t(P);
-          copy_u8_lut_row(rgb + (size_t(y0 + py) * size_t(w) + size_t(x0)) * 3, P, lut, d0, d0 + pp, d0 + 2 * pp);
-        }
-      } else {
-        const int y_valid = std::clamp(h - y0, 0, P);
-        const int x_valid = std::clamp(w - x0, 0, P);
-        for (int py = 0; py < y_valid; ++py) {
-          float* d0 = dst + size_t(py) * size_t(P);
-          float* d1 = d0 + pp;
-          float* d2 = d1 + pp;
-          copy_u8_lut_row(rgb + (size_t(y0 + py) * size_t(w) + size_t(x0)) * 3, x_valid, lut, d0, d1, d2);
-          for (int px = x_valid; px < P; ++px) {
-            d0[px] = pad[0];
-            d1[px] = pad[1];
-            d2[px] = pad[2];
-          }
-        }
-        if (y_valid < P) {
-          const size_t tail = size_t(P - y_valid) * size_t(P);
-          const size_t row_off = size_t(y_valid) * size_t(P);
-          std::fill_n(dst + row_off, tail, pad[0]);
-          std::fill_n(dst + pp + row_off, tail, pad[1]);
-          std::fill_n(dst + 2 * pp + row_off, tail, pad[2]);
-        }
-      }
+  const PatchGrid grid{.rows = rows, .cols = cols, .merge = M, .patch = P};
+  // The w x h image at the grid's top left, `pad` past its edges.
+  auto padded = [&](const auto* rgb) {
+    write_patches(grid, out, [&, rgb](int y, int x, float* r, float* g, float* b) {
+      const int n = y < h ? std::clamp(w - x, 0, P) : 0;
+      if (n) levels.row(rgb + (size_t(y) * size_t(w) + size_t(x)) * 3, n, r, g, b);
+      if (n == P) return;
+      std::fill(r + n, r + P, pad[0]);
+      std::fill(g + n, g + P, pad[1]);
+      std::fill(b + n, b + P, pad[2]);
     });
-  } else {
-    // resize_bicubic_rgb(..., /*byte_output=*/true) produces exact integers in [0, 255] with w == cols*tile, h == rows*tile.
-    const float* rdata = resized.data();
-    for_each_merged_patch(rows, cols, M, P, out->patches.data(), out->patch_dim, [&](int y0, int x0, float* dst) {
-      for (int py = 0; py < P; ++py) {
-        const float* srow = rdata + (size_t(y0 + py) * size_t(w) + size_t(x0)) * 3;
-        float* d0 = dst + size_t(py) * size_t(P);
-        float* d1 = d0 + pp;
-        float* d2 = d1 + pp;
-        for (int px = 0; px < P; ++px, srow += 3) {
-          d0[px] = lut[0][int(srow[0])];
-          d1[px] = lut[1][int(srow[1])];
-          d2[px] = lut[2][int(srow[2])];
-        }
-      }
-    });
-  }
-  out->grid_thw = {1, rows * M, cols * M};
-  out->cu_seqlens = {0, out->n_patches};
-  out->tokens.assign(out->n_embeds, p_.placeholder_token);
+  };
+  if (resized.empty())
+    padded(img.rgb.data());
+  else
+    padded(resized.data());
+  out->tokens.assign(size_t(out->n_embeds), p_.placeholder_token);
   return true;
 }
 
@@ -709,48 +614,26 @@ bool muse_glimmer_grid(int h, int w, int factor, int max_tokens, int* cells_h, i
 
 bool MuseGlimmerVisionAdapter::preprocess(const interfaces::RgbImage& img, int max_tokens_budget,
                                           interfaces::PreparedMedia* out, std::string* err) const {
-  *out = {};
-  if (img.width <= 0 || img.height <= 0 || img.rgb.size() / 3 < size_t(img.width) * size_t(img.height)) {
-    if (err) *err = "invalid RGB image buffer";
-    return false;
-  }
+  if (!begin_image(img, out, err)) return false;
   const int P = p_.patch_size, M = p_.merge_size, cell = P * M;
   const int budget = max_tokens_budget > 0 ? std::min(max_tokens_budget, p_.max_tokens) : p_.max_tokens;
   int cells_h = 0, cells_w = 0;
   if (!muse_glimmer_grid(img.height, img.width, cell, budget, &cells_h, &cells_w, err)) return false;
   const int rh = cells_h * cell, rw = cells_w * cell;
-  std::vector<float> resized;  // exact integers in [0, 255]; none where the image is the grid's size already
-  if (rh != img.height || rw != img.width) resized = resize_lanczos_rgb(img.rgb.data(), img.width, img.height, rw, rh, true);
-  const int grid_h = cells_h * M, grid_w = cells_w * M;
-  const int n_patches = grid_h * grid_w, n_embeds = cells_h * cells_w;
-  const size_t pp = size_t(P) * size_t(P);
-  const int slice_dim = 3 * P * P, patch_dim = 2 * slice_dim;
-  float lut[3][256];
+  LevelTable levels;
   for (int c = 0; c < 3; ++c)
-    for (int v = 0; v < 256; ++v) lut[c][v] = (float(v) / 255.f - p_.mean[size_t(c)]) / p_.std[size_t(c)];
-  out->patches.resize(size_t(n_patches) * size_t(patch_dim));
-  for_each_merged_patch(cells_h, cells_w, M, P, out->patches.data(), patch_dim, [&](int y0, int x0, float* dst) {
-    for (int py = 0; py < P; ++py) {
-      float* d0 = dst + size_t(py) * size_t(P);
-      const size_t at = size_t(y0 + py) * size_t(rw) + size_t(x0);
-      if (resized.empty()) {
-        copy_u8_lut_row(img.rgb.data() + at * 3, P, lut, d0, d0 + pp, d0 + 2 * pp);
-      } else {
-        const float* src = resized.data() + at * 3;
-        for (int px = 0; px < P; ++px, src += 3) {
-          d0[px] = lut[0][int(src[0])];
-          d0[pp + size_t(px)] = lut[1][int(src[1])];
-          d0[2 * pp + size_t(px)] = lut[2][int(src[2])];
-        }
-      }
-    }
-    std::memcpy(dst + slice_dim, dst, size_t(slice_dim) * sizeof(float));  // the second frame: the same image
-  });
-  out->n_patches = n_patches;
-  out->patch_dim = patch_dim;
-  out->grid_thw = {1, grid_h, grid_w};
-  out->cu_seqlens = {0, n_patches};
-  out->n_embeds = n_embeds;
+    for (int v = 0; v < 256; ++v) levels.at[c][v] = (float(v) / 255.f - p_.mean[size_t(c)]) / p_.std[size_t(c)];
+  const PatchGrid grid{.rows = cells_h, .cols = cells_w, .merge = M, .patch = P, .frames = 2};
+  auto pack = [&](const auto* rgb) {
+    write_patches(grid, out, [&, rgb](int y, int x, float* r, float* g, float* b) {
+      levels.row(rgb + (size_t(y) * size_t(rw) + size_t(x)) * 3, P, r, g, b);
+    });
+  };
+  if (rh == img.height && rw == img.width)
+    pack(img.rgb.data());
+  else
+    pack(resize_lanczos_rgb(img.rgb.data(), img.width, img.height, rw, rh, /*byte_output=*/true).data());
+  const int n_embeds = out->n_embeds;
   out->tokens.reserve(size_t(n_embeds) + 2);
   out->tokens.push_back(p_.start_token);
   out->tokens.insert(out->tokens.end(), size_t(n_embeds), p_.patch_token);

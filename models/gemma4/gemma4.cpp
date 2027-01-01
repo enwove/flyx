@@ -181,15 +181,11 @@ Config read_gguf_config(const ModelFile& file) {
 
 // A tensor's GGUF name from the canonical name the Tables builders ask for ("target.L<i>.attn.post_norm").
 std::string gguf_name(const std::string& name) {
-  if (const char* top = gguf_top_name(name)) return top;
   // every layer's input of its own (E2B, E4B)
-  static const std::pair<std::string_view, const char*> kPerLayer[] = {
-      {"target.per_layer.table", "per_layer_token_embd.weight"},
-      {"target.per_layer.proj", "per_layer_model_proj.weight"},
-      {"target.per_layer.norm", "per_layer_proj_norm.weight"},
-  };
-  for (const auto& [c, f] : kPerLayer)
-    if (name == c) return f;
+  static constexpr TensorName kPerLayer[] = {{"target.per_layer.table", "per_layer_token_embd.weight"},
+                                             {"target.per_layer.proj", "per_layer_model_proj.weight"},
+                                             {"target.per_layer.norm", "per_layer_proj_norm.weight"}};
+  if (const char* top = file_name(kPerLayer, name)) return top;
   return gguf_layer_name(name, "target.L");
 }
 
@@ -214,12 +210,9 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
   // assistants, neither of which has scaled K/V kernels on CUDA yet.
   default_kv_format_ = kv_storage::KvFormat::binary16;
   verify_scales_with_width_ = c.n_experts > 0;  // with experts, every row reads its own
-  drafters::TargetSpec target{};
-  target.arch = file.arch();
-  target.hidden = c.hidden;
-  target.vocab = c.vocab;
-  target.layers = int(c.layers.size());
-  target.gguf = c.gguf;
+  drafters::TargetSpec target{
+      .arch = file.arch(), .hidden = c.hidden, .vocab = c.vocab, .layers = int(c.layers.size()), .gguf = c.gguf};
+  target.block_taps = false;  // its programs tap no layer: it drafts with its assistant or by lookup
   // Its assistant is its MTP drafter: a block of its own, built (below) once the layers whose K/V it reads are.
   AssistantTarget at;
   drafters::MtpHooks hooks{};
@@ -227,20 +220,9 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
   hooks.build = [this, &file, &target, &at](int companion) {
     return build_assistant(tables_, file, companion, target, at);
   };
-  std::vector<int> unclaimed;
-  drafters_reg_.scan(file, target, &hooks, &unclaimed);
-  if (!unclaimed.empty())
-    return *err = "companion file " + std::to_string(unclaimed.front() + 1) +
-                  ": holds no drafter a Gemma 4 model takes (its assistant, or none)",
-           false;
+  drafters_reg_.scan(file, target, &hooks, /*unclaimed=*/nullptr);
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err)) return false;
-  for (Drafter d : drafters)
-    if (d != Drafter::kMtp)
-      return *err = std::string("a Gemma 4 model drafts with its assistant (mtp) or prompt lookup, not ") +
-                    models::drafter_name(d),
-             false;
-  if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
+  if (!choose(file, o, target, &drafters, err)) return false;
 
   Tables& T = tables_;
   const int H = c.hidden;
@@ -297,13 +279,7 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     (l.sliding ? at.sliding : at.full) = TargetKv{T.at(attn_of[i]).attn.kv, l.n_kv, l.head_dim, l.rot_dim, l.theta};
   }
   at.window = c.window;
-  target.embed = embed_;
-  target.head = head_;
-  for (Drafter kind : drafters) {
-    DrafterReach reach;
-    const int blk = drafters_reg_.attach(kind, file, T, target, &hooks, &reach);
-    add_drafter(kind, blk, reach);
-  }
+  attach(drafters, file, target, &hooks);
   finish(H, c.vocab);
   init_decoder_tree_pairs("gemma4", layers_, /*paged_copy=*/false, /*require_kv_geometry=*/true);
   return true;
@@ -317,39 +293,24 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
 int Gemma4::moe_block(const std::string& p, const Config& c, int mlp, const Tables::NameFn& n) {
   Tables& T = tables_;
   const int H = c.hidden, E = c.n_experts, I = c.moe_inter;
-  flyx_block mb{};
-  mb.kind = FLYX_BLOCK_MOE;
+  flyx_block mb = Tables::moe_block(H, I, E, c.top_k);
   auto& m = mb.moe;
-  m.hidden = H;
-  m.inter = I;
-  m.n_experts = E;
-  m.top_k = c.top_k;
   m.gating = 0;
-  m.norm_weights = 1;
-  m.norm_eps = 0.f;
-  m.route_scale = 1.f;
   m.act = FLYX_MOE_GELU_TANH;
   m.norm = T.norm(n(p + "moe.norm"), H, 0.0, c.eps);
   m.router = T.weight(n(p + "moe.router"), {E, H});
-  m.router_bias = m.router_logit_b = -1;
   // An expert tensor in GGML's NVFP4 has its own [E] scales (`.scale` beside `.weight`), which Tables::weight binds.
   // Down's is not its own: it is expert_scale, as llama.cpp's converter folds the router's per_expert_scale into it,
   // and the block takes it once, there.
   if (T.has(n(p + "moe.gate_up"))) {
     m.gate_up = T.weight(n(p + "moe.gate_up"), {E, 2 * I, H});
-    m.gate = m.up = -1;
   } else {
-    m.gate_up = -1;
     m.gate = T.weight(n(p + "moe.gate"), {E, I, H});
     m.up = T.weight(n(p + "moe.up"), {E, I, H});
   }
   m.down = T.weight(n(p + "moe.down"), {E, H, I});
   flyx_weight& down = T.weights[size_t(m.down)];
   if (down.scale2 == T.tensor(n(p + "moe.expert_scale"))) down.scale2 = nullptr;
-  m.gate_b = m.up_b = m.down_b = -1;
-  m.post_conv = m.res_query = -1;
-  m.loop_ctrl_down = m.loop_ctrl_gain = m.loop_ctrl_forget = -1;
-  m.sconv = -1;
   m.has_router_norm = 1;
   m.router_norm = flyx_norm{-1, 0, 0.0, c.eps};
   m.router_in = T.weight(n(p + "moe.router_in"), {H});

@@ -283,11 +283,7 @@ class Generation {
   bool round_candidates(std::vector<RoundCandidate>* out);
   void commit_round(const RoundChoice& choice, NextRound* out, int room);
   void launched(const NextRound& r) {
-    launch_ms_[in_flight_] = kUntimed;  // batched: the time between reads is the batch's
-    launch_at_[in_flight_] = 0;
-    launch_idle_[in_flight_] = false;
-    launch_epoch_[in_flight_] = 0;
-    launched_[in_flight_++] = r.round;
+    launched_[in_flight_++] = {r.round, kUntimed, 0, false, 0};  // the time between reads is the batch's
     result_.adaptive_rounds += r.g.stop_policy != nullptr;  // prepare_round gives one with the adaptive plan only
   }
   void launch_failed(const std::string& why, bool oom = false) { fail("launch: " + why, true, oom); }
@@ -296,9 +292,21 @@ class Generation {
   enum class Phase { kStart, kAdmission, kPrefill, kFinishPrefill, kRounds, kDone };
 
   bool start();
+  // Its steps: what the request may not ask, the rounds' parameters (g_, its stops, the thinking budget, the mask).
+  bool check_request();
+  bool set_parameters();
   bool admit(bool wait);
+  // The session's state brought to the prompt's longest reusable prefix, the held images past it encoded again.
+  bool reuse_state(bool allow_replay, bool allow_divergence, int* reused);
+  // The first token chosen from the state at the prompt's end, the whole prompt reused; *replayed false: the backend
+  // keeps none there, and nothing was touched.
+  bool replay_prompt_end(bool* replayed);
+  // Where the prompt's passes from `reused` take checkpoints (ckpts_), and so where they are cut.
+  void place_checkpoints(int reused);
   bool prefill();
   bool finish_prefill();
+  // The routes of the prompt's rows learned, and the decode home for what follows it.
+  bool settle_after_prompt();
   // Takes them of the state at pos_, in their order; false where one the prompt needs was not taken.
   bool take_checkpoints(const std::vector<CheckpointTake>& takes, bool* oom = nullptr);
   bool checkpoint_prompt_end(bool* oom = nullptr);
@@ -322,13 +330,57 @@ class Generation {
   // request's, by position, in held_rows_ and held_embeds_.  false (failed) where one does not encode as the session
   // holds it.
   bool encode_held(int from);
+  // The rounds' phase starts, the prompt's token delivered; more: the reply goes on past it.
+  void begin_rounds(bool more);
   bool round(bool wait, bool* busy);
+  // A round in flight: when it was launched (os::now_ms; kUntimed: never timed, the device not this generation's
+  // alone), the context it was launched at, whether none was in flight then, and Engine::generation_epoch() there.
+  static constexpr double kUntimed = 1e300;
+  struct LaunchedRound {
+    RoundChoice round;
+    double ms = kUntimed;
+    int at = 0;
+    bool idle = false;
+    uint64_t epoch = 0;
+  };
+  // A round read, and what the clock says of it.
+  struct ReadRound {
+    flyx_round_result r{};
+    flyx_token_logprob logprobs[FLYX_MAX_WIDE_ROWS]{};
+    LaunchedRound was;
+    long ran = -1;           // the round plan whose work it did (ran_as), a lookup round's its width's index
+    double took_ms = 0.0;    // 0: the clock tells none.  The fixed rounds' costs learn it, and the chooser holds a
+                             // drafter's adaptive rounds to plain decoding by it (RoundChooser::result)
+    double interval_ms = 0;  // since the round read before it
+  };
+  // round()'s steps.  Before a launch, with none in flight: the reply's state staged for the disk, and the decode home
+  // moved where one is due.
+  void stage_reply();
+  bool settle_next_home();
+  // The oldest round read: its cost learned, the reply's counts, the chooser told, and whether the next round needs
+  // another decode home.
+  bool read_round(ReadRound* out);
+  bool learn_cost(const ReadRound& read);
+  void count_round(const ReadRound& read);
+  void tell_chooser(const ReadRound& read, bool costs_learned);
+  void check_home();
   long ran_as(const RoundChoice& was, const flyx_round_result& r) const;
   bool finish_up();
   // The request is over with an error; reset: the device state is unknown; oom: backend memory exhaustion.
   bool fail(std::string msg, bool reset, bool oom = false);
+  // ... a backend call's, which returned `rc`: what the backend says of it, `otherwise` where it says nothing.
+  bool refused(const char* call, int rc, const char* otherwise = "failed");
+  // The request is over as it should be.  False, as fail().
+  bool ended(int finish_reason);
+  // The prompt and what the client saw of the reply become the session's conversation (Session::publish).
+  void keep_conversation(const std::vector<int32_t>& reply, size_t published, int32_t stop_token);
+  // Whether rounds follow the prompt.
+  bool replies() const { return !req_.prefill_only && !req_.score; }
   bool cancelled() const;
-  bool penalized() const { return g_.presence_penalty != 0.f || g_.frequency_penalty != 0.f; }
+  // The penalties, where the request has any, count these `n` tokens as the reply's.
+  bool penalize(const int32_t* reply, int n);
+  // The lookup rounds' index of the prompt, made while its last pass runs.
+  void warm_lookup();
   // masked: the round's first token is chosen under the mask (fill_mask); again: that token is chosen again, the
   // model's choice there refused.  An adaptive choice the session's device cannot stop now (masked, or the backend's
   // seq_stops_on_device says no) is launched as the fixed round it names, and *round says so (adaptive false, its
@@ -360,6 +412,13 @@ class Generation {
                            std::unique_lock<std::recursive_mutex>* resource_lock, flyx_plan** pass_plan,
                            int* chunk_rows);
   bool run_score();
+  bool score_continuation(size_t k, std::vector<flyx_token_logprob>* lps);
+  // A later continuation's first token: from the state at the prompt's end where the backend holds it, else that end
+  // run again.
+  bool score_first_token(int32_t target, flyx_token_logprob* out);
+  // The log-probability of `target` after the state at the prompt's end; *scored false: the backend holds none.
+  bool score_head(int32_t target, flyx_token_logprob* out, bool* scored);
+  bool rewind_prompt(bool allow_replay, int* pos);
   bool run_score_prompt_tail(int start_pos, int32_t target_id, int top_k, flyx_token_logprob* out_lp);
   bool run_score_continuation(const std::vector<int32_t>& cont, int top_k, flyx_token_logprob* out_lps,
                               bool return_to_decode);
@@ -422,15 +481,8 @@ class Generation {
   bool stage_due_ = false;         // drain outstanding rounds before reading their state
   bool batched_ = false;           // the scheduler launches its rounds (round_candidates, commit_round)
   int in_flight_ = 0;
-  RoundChoice launched_[FLYX_MAX_IN_FLIGHT];  // the rounds in flight, oldest first
-  // ... when each was launched (os::now_ms; kUntimed: never timed, the device not this generation's alone), the
-  // context it was launched at and whether none was in flight then; when the last round was read (0: none since the
-  // rounds began or the device was last shared); alone: set_alone().
-  static constexpr double kUntimed = 1e300;
-  double launch_ms_[FLYX_MAX_IN_FLIGHT] = {};
-  int launch_at_[FLYX_MAX_IN_FLIGHT] = {};
-  bool launch_idle_[FLYX_MAX_IN_FLIGHT] = {};
-  uint64_t launch_epoch_[FLYX_MAX_IN_FLIGHT] = {};  // Engine::generation_epoch() at its launch
+  LaunchedRound launched_[FLYX_MAX_IN_FLIGHT];  // the rounds in flight, oldest first
+  // When the last round was read (0: none since the rounds began or the device was last shared); alone: set_alone().
   double read_ms_ = 0;
   double trace_read_ms_ = 0;  // last read timestamp for on_round_detail interval_ms (not cleared when untiming)
   bool alone_ = true;
@@ -441,15 +493,22 @@ class Generation {
   bool unified_active_ = false;
   plan::UnifiedPlan unified_prefill_plan_{};  // the latest solve for the remaining prompt (replaced on a recompute)
   plan::HandPlanShape unified_prefill_pass_shape_{};  // the shape the current pass was prepared and lowered with
-  double unified_prefill_pass_t0_ = 0.0;
-  int unified_prefill_pass_rows_ = 0;
-  int64_t unified_prefill_pass_pos_ = 0;
-  bool unified_prefill_timing_pending_ = false;
-  // The latest prompt solve's pass where it was one pass (pos -1: none), and that pass's in-place reads (its walk's,
-  // as the bytes the mapped rate moves in their time: plan::mapped_equivalent_host_read_bytes).
-  int64_t unified_prefill_predicted_pos_ = -1;
-  int unified_prefill_predicted_rows_ = 0;
-  double unified_prefill_host_read_bytes_ = 0.0;
+  // The pass in flight, for its sample (end_prefill_timing).
+  struct TimedPass {
+    int64_t pos = 0;
+    int rows = 0;
+    double began_ms = 0.0;
+  };
+  std::optional<TimedPass> timed_pass_;
+  // The latest prompt solve's pass where it was one whole pass, so that the solve priced exactly what it bound: that
+  // pass's in-place reads (its walk's, as the bytes the mapped rate moves in their time:
+  // plan::mapped_equivalent_host_read_bytes) are the pass's when it is timed.
+  struct SolvedPass {
+    int64_t pos = 0;
+    int rows = 0;
+    double host_read_bytes = 0.0;
+  };
+  std::optional<SolvedPass> solved_pass_;
   int64_t unified_decode_replan_at_ = -1;
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;
@@ -474,12 +533,20 @@ class Generation {
   // the allocator refused the pass; without, its passes have the session's own width and run on the load's plan.
   // False: failed.
   bool next_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan);
+  // Without: nothing to solve or publish, the passes split by the rules a solved width is.
+  bool next_load_pass(plan::PrefillPass* out, flyx_plan** pass_plan);
+  // With: the remaining prompt solved and its first pass bound, prefill_schedule_ at that pass.  Refused: why, and in
+  // `again` whether another solve may do better.
+  exec::PreparedExecution solve_prompt(bool* again);
+  // The backend's plan for a pass bound with `shape`, lowered where none is held.  Null: failed (fail()'s `reset`).
+  flyx_plan* lowered_pass(const plan::HandPlanShape& shape, bool reset);
   // The prompt's remainder as one pass on the bound decode layout, nothing solved or published: where the session holds
   // its workspace (seq_limits' bound_rows), the rules every pass is cut by leave it one pass (PrefillPassSplit), the
   // permanent prefill plan runs its rows and the planner keeps that layout for it
   // (UnifiedExecutionLoop::prompt_on_bound_decode).  The schedule then holds that pass.  False: solve as any prompt, or
   // failed (failed_: the pass's plan refused).
   bool unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** pass_plan);
+  void log_bound_pass(int rows) const;
   // The schedule's next pass's bind, compiled while the pass before it runs (PlanAllocator::compile_ahead); the pass
   // holds the CompilingAhead inside resource_plan_mu, so the compile is joined before that lock is let go.
   exec::PlanAllocator::CompilingAhead compile_next_pass_ahead();

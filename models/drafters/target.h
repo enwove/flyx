@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include "flyx/backend_abi.h"
+#include "models/model.h"
 
 namespace flyx::models::drafters {
 
@@ -52,7 +53,7 @@ struct MtpLayerBlocks {
   // Without hyper-connections: the side rows its MoE routes from (routed_from_side), side_norm(x0), x0 the layer's
   // rows after its fc (flyx_mtp_block::has_side, NemoChonk Nano's MTP).
   bool has_side = false;
-  flyx_norm side_norm{-1, 0, 0.0, 0.0};
+  flyx_norm side_norm = kNoNorm;
   // Its MoE's routed experts an expert layer of their own (flyx_mtp_block::expert_layer; the models' choice:
   // drafter_tree.h mtp_experts_apart).
   bool expert_layer = false;

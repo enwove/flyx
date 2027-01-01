@@ -42,7 +42,7 @@ class Reader {
   const std::string& error() const { return err_; }
   bool ok() const { return err_.empty(); }
 
-  uint64_t bytes(int w) const { return common::tensor_bytes(d_, w); }
+  uint64_t bytes(int w) const { return op_sizing::tensor_bytes(d_, w); }
   std::string name(int w) const {
     return w >= 0 && w < d_.n_weights && d_.weights[w].t && d_.weights[w].t->name ? d_.weights[w].t->name
                                                                                    : "#" + std::to_string(w);
@@ -542,12 +542,8 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
     // The layer's PLE weights run in the mixer's half, before its HC mix (the table is the model's, no object).
     if (L.ple >= 0) common::ModelTreeBuilder::add_dense_weights(mixer, at + " PLE dense", L.ple_bytes);
     if (L.attention) {
-      KvCache kv;
-      kv.n_kv = L.n_kv;
-      kv.head_dim = L.head_dim;
-      kv.window = L.window;
-      kv.allow_scaled = L.window == 0;  // a windowed attention block's cache stays binary16 (bind.cpp)
-      common::ModelTreeBuilder::add_kv_states(mixer, kv, /*attach_rebuildable_draft_2bit=*/false);
+      common::ModelTreeBuilder::add_kv_states(mixer, KvCache::of_attention(L.n_kv, L.head_dim, L.window),
+                                              /*attach_rebuildable_draft_2bit=*/false);
     }
 
     ModuleNode ffn = b.make_node(at + (L.moe ? ".moe" : ".mlp"), L.moe ? ModuleKind::moe : ModuleKind::mlp, L.layer);

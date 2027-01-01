@@ -605,48 +605,50 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
       b->scratch.w_stage_scale_cap = lay.w_stage_scale.bytes;
     }
   }
-  if (lay.loop_msg.valid()) b->loop_msg = lay.loop_msg.ptr<float>(base);
-  if (lay.index_proj.valid()) b->index_proj = lay.index_proj.ptr<float>(base);
-  if (lay.index_selected.valid()) b->index_selected = lay.index_selected.ptr<int>(base);
-  if (lay.lora.valid()) b->lora = lay.lora.ptr<float>(base);
-  if (lay.lora_part.valid()) b->lora_part = lay.lora_part.ptr<float>(base);
-  if (lay.h.valid()) b->h = lay.h.ptr<float>(base);
-  if (lay.bind_cx_ckv_clear || lay.proj.valid() || spec.kind == WorkspaceOpKind::generic ||
-      spec.kind == WorkspaceOpKind::moe)
-    b->proj = lay.proj.ptr<float>(base);
-  if (lay.bind_cx_ckv_clear || lay.act.valid() || spec.kind == WorkspaceOpKind::generic)
-    b->act = lay.act.ptr<float>(base);
-  if (lay.post_raw.valid()) b->post_raw = lay.post_raw.ptr<float>(base);
-  if (lay.attn_in.valid()) b->attn_in = lay.attn_in.ptr<float>(base);
-  if (lay.ctrl_cat.valid()) b->ctrl_cat = lay.ctrl_cat.ptr<float>(base);
-  if (lay.ctrl_gf.valid()) b->ctrl_gf = lay.ctrl_gf.ptr<float>(base);
-  if (lay.ctrl_gate.valid()) b->ctrl_gate = lay.ctrl_gate.ptr<float>(base);
-  if (lay.ctrl_scratch.valid()) b->ctrl_scratch = lay.ctrl_scratch.ptr<float>(base);
-  if (lay.rel_q.valid()) b->rel_q = lay.rel_q.ptr<float>(base);
-  if (lay.sink.valid()) b->sink = lay.sink.ptr<float>(base);
-  if (lay.kv_conv.valid()) b->kv_conv = lay.kv_conv.ptr<float>(base);
-  if (lay.bind_kv_dyn_clear || lay.kv_dyn.valid()) b->kv_dyn = lay.kv_dyn.ptr<float>(base);
-  if (lay.bind_cx_ckv_clear || lay.cx.valid()) b->cx = lay.cx.ptr<float>(base);
-  if (lay.bind_cx_ckv_clear || lay.ckv.valid()) b->ckv = lay.ckv.ptr<float>(base);
-  if (lay.bind_tap_stage_clear || lay.tap_stage.valid()) b->tap_stage = lay.tap_stage.ptr<float>(base);
-  if (lay.mcat.valid()) b->mcat = lay.mcat.ptr<float>(base);
-  if (lay.mhn.valid()) b->mhn = lay.mhn.ptr<float>(base);
-  if (lay.mx.valid()) b->mx = lay.mx.ptr<float>(base);
-  if (lay.ple_embed.valid()) b->ple_embed = lay.ple_embed.ptr<float>(base);
-  if (lay.ple_input.valid()) b->ple_input = lay.ple_input.ptr<float>(base);
-  if (lay.hc_norm.valid()) b->hc_norm = lay.hc_norm.ptr<float>(base);
+  // A buffer at its place in the layout; one it has none for stays as it is, or is cleared.
+  const auto at = [base](auto*& buffer, const BufferSpan& place, bool clear = false) {
+    if (clear || place.valid()) buffer = place.ptr<std::remove_reference_t<decltype(*buffer)>>(base);
+  };
+  at(b->loop_msg, lay.loop_msg);
+  at(b->index_proj, lay.index_proj);
+  at(b->index_selected, lay.index_selected);
+  at(b->lora, lay.lora);
+  at(b->lora_part, lay.lora_part);
+  at(b->h, lay.h);
+  const bool generic = spec.kind == WorkspaceOpKind::generic;
+  at(b->proj, lay.proj, lay.bind_cx_ckv_clear || generic || spec.kind == WorkspaceOpKind::moe);
+  at(b->act, lay.act, lay.bind_cx_ckv_clear || generic);
+  at(b->post_raw, lay.post_raw);
+  at(b->attn_in, lay.attn_in);
+  at(b->ctrl_cat, lay.ctrl_cat);
+  at(b->ctrl_gf, lay.ctrl_gf);
+  at(b->ctrl_gate, lay.ctrl_gate);
+  at(b->ctrl_scratch, lay.ctrl_scratch);
+  at(b->rel_q, lay.rel_q);
+  at(b->sink, lay.sink);
+  at(b->kv_conv, lay.kv_conv);
+  at(b->kv_dyn, lay.kv_dyn, lay.bind_kv_dyn_clear);
+  at(b->cx, lay.cx, lay.bind_cx_ckv_clear);
+  at(b->ckv, lay.ckv, lay.bind_cx_ckv_clear);
+  at(b->tap_stage, lay.tap_stage, lay.bind_tap_stage_clear);
+  at(b->mcat, lay.mcat);
+  at(b->mhn, lay.mhn);
+  at(b->mx, lay.mx);
+  at(b->ple_embed, lay.ple_embed);
+  at(b->ple_input, lay.ple_input);
+  at(b->hc_norm, lay.hc_norm);
   if (lay.gdn_qbuf_fallback_h) {
     b->gdn_o = b->h;
     b->qbuf = b->h;
     b->part = nullptr;
   } else {
-    if (lay.gdn_o.valid()) b->gdn_o = lay.gdn_o.ptr<float>(base);
-    if (lay.qbuf.valid()) b->qbuf = lay.qbuf.ptr<float>(base);
-    if (lay.part.valid()) b->part = lay.part.ptr<float>(base);
+    at(b->gdn_o, lay.gdn_o);
+    at(b->qbuf, lay.qbuf);
+    at(b->part, lay.part);
   }
   if (lay.bind_part_cap) b->part_cap_floats = lay.part_cap_floats;
-  if (lay.attn_state.valid()) b->attn_state = lay.attn_state.ptr<float>(base);
-  if (lay.split_state.valid()) b->split_state = lay.split_state.ptr<float>(base);
+  at(b->attn_state, lay.attn_state);
+  at(b->split_state, lay.split_state);
   if (lay.bind_gdn_pre && !m->states.gdn.empty()) {
     const int Rg = std::max(spec.rows, gdn_chunk_rows());
     b->pre = GdnBufs::prefill(Rg, m->states.gdn[0]);
@@ -662,11 +664,11 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
       }
     }
   }
-  if (lay.moe_idx.valid()) b->moe_idx = lay.moe_idx.ptr<int>(base);
-  if (lay.bind_lora_ids_clear || lay.lora_ids.valid()) b->lora_ids = lay.lora_ids.ptr<int>(base);
-  if (lay.moe_w.valid()) b->moe_w = lay.moe_w.ptr<float>(base);
-  if (lay.latent_in.valid()) b->latent_in = lay.latent_in.ptr<float>(base);
-  if (lay.latent_out.valid()) b->latent_out = lay.latent_out.ptr<float>(base);
+  at(b->moe_idx, lay.moe_idx);
+  at(b->lora_ids, lay.lora_ids, lay.bind_lora_ids_clear);
+  at(b->moe_w, lay.moe_w);
+  at(b->latent_in, lay.latent_in);
+  at(b->latent_out, lay.latent_out);
   if (lay.bind_moe_stage) {
     b->moe_gu = lay.moe_gu.ptr<float>(base);
     b->moe_gu_floats = lay.moe_gu.bytes / sizeof(float);

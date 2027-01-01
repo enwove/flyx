@@ -284,9 +284,8 @@ ojson stored_input(ojson input) {
 
 void handle_responses(Server* s, ResponseStore* store, const httplib::Request& req, httplib::Response& res) {
   const RequestLog::Arrival arrival;
-  if (!require_auth(*s, req, res)) return;
   ojson body;
-  if (!parse_json_object(req, res, &body)) return;
+  if (!read_body(*s, req, res, &body)) return;
   std::string err, missing;
   bool background = false, keep = true, parallel_tool_calls = true, stream = false;
   if (!read_optional_bool(body, "background", &background, &err) ||

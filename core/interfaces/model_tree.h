@@ -52,6 +52,13 @@ struct ValidSpan {
   uint64_t write_bytes = 0;
 };
 
+// The span a step's rows take in an object that keeps `row_bytes` a row; written too with `write`.
+inline ValidSpan step_rows_span(const StepContext& step, uint64_t row_bytes, bool write) {
+  const uint64_t bytes = uint64_t(std::max(step.rows, 0)) * row_bytes;
+  const uint64_t off = uint64_t(std::max(step.slice_row_begin, 0)) * row_bytes;
+  return {step.slice, off, bytes, write, write ? off : 0, write ? bytes : 0};
+}
+
 // ---- typed ports and object data classes ----------------------------------------------------
 // Each class derives its full capacity and its step-valid byte ranges directly from type x dims x rows.
 
@@ -69,13 +76,11 @@ class TokenIds {
   }
 
   uint64_t valid_bytes(const ManifestRequest&, const StepContext& step) const {
-    return uint64_t(std::max(step.rows, 0)) * row_bytes();
+    return step_rows_span(step, row_bytes(), false).bytes;
   }
 
-  std::vector<ValidSpan> valid_spans(const ManifestRequest& req, const StepContext& step, bool write) const {
-    const uint64_t b = valid_bytes(req, step);
-    const uint64_t off = uint64_t(std::max(step.slice_row_begin, 0)) * row_bytes();
-    return {{step.slice, off, b, write, write ? off : 0, write ? b : 0}};
+  std::vector<ValidSpan> valid_spans(const ManifestRequest&, const StepContext& step, bool write) const {
+    return {step_rows_span(step, row_bytes(), write)};
   }
 };
 
@@ -97,13 +102,11 @@ class HiddenVector {
   }
 
   uint64_t valid_bytes(const ManifestRequest&, const StepContext& step) const {
-    return uint64_t(std::max(step.rows, 0)) * row_bytes();
+    return step_rows_span(step, row_bytes(), false).bytes;
   }
 
-  std::vector<ValidSpan> valid_spans(const ManifestRequest& req, const StepContext& step, bool write) const {
-    const uint64_t b = valid_bytes(req, step);
-    const uint64_t off = uint64_t(std::max(step.slice_row_begin, 0)) * row_bytes();
-    return {{step.slice, off, b, write, write ? off : 0, write ? b : 0}};
+  std::vector<ValidSpan> valid_spans(const ManifestRequest&, const StepContext& step, bool write) const {
+    return {step_rows_span(step, row_bytes(), write)};
   }
 };
 
@@ -151,6 +154,17 @@ class KvCache {
   bool rebuildable_from_kv = true;
   int indexer_bits = 2;  // quantization width for Strata-family indexers (2..4)
 
+  // A FLYX_BLOCK_ATTN's cache: a sliding window's stays binary16 (its per-head kernel reads that), a global one
+  // follows the request.
+  static KvCache of_attention(int n_kv, int head_dim, int window) {
+    KvCache kv;
+    kv.n_kv = n_kv;
+    kv.head_dim = head_dim;
+    kv.window = window;
+    kv.allow_scaled = window <= 0;
+    return kv;
+  }
+
   bool is_global() const { return window <= 0; }
 
   double sparse_read_ratio(int64_t ctx) const {
@@ -172,14 +186,16 @@ class KvCache {
     return request_context_cap(req);
   }
 
-  kv_storage::KvFormat format(const ManifestRequest& req) const {
-    return (!is_draft_2bit && allow_scaled) ? req.kv_format : kv_storage::KvFormat::binary16;
+  // The format it keeps, and one position's bytes, where the sessions ask for `asked`.
+  kv_storage::KvFormat format(kv_storage::KvFormat asked) const {
+    return (!is_draft_2bit && allow_scaled) ? asked : kv_storage::KvFormat::binary16;
   }
-
-  uint64_t row_bytes(const ManifestRequest& req) const {
+  uint64_t row_bytes(kv_storage::KvFormat asked) const {
     if (is_draft_2bit) return op_sizing::kv_draft_2bit_row_bytes(n_kv, head_dim);
-    return op_sizing::kv_exact_row_bytes(n_kv, head_dim, format(req));
+    return op_sizing::kv_exact_row_bytes(n_kv, head_dim, format(asked));
   }
+  kv_storage::KvFormat format(const ManifestRequest& req) const { return format(req.kv_format); }
+  uint64_t row_bytes(const ManifestRequest& req) const { return row_bytes(req.kv_format); }
 
   int64_t ring_slots(const ManifestRequest& req) const {
     if (is_global() || is_draft_2bit) return 0;

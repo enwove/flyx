@@ -202,11 +202,8 @@ void mtp_draft_rows(const BatchPass& bp, const MtpBlock& b, const std::vector<si
     for (int j = 0; j < A; ++j) {
       flyx_seq* s = bp.seq[active[size_t(j)]].s;
       auto& sd = s->drafter.step;
-      float* hj = v.b.h + size_t(j) * H;
-      if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, hj, 1, st);
-      mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, hj,
-                 b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1,
-                 v.b.mcat + size_t(j) * 2 * H, st);
+      draft_pairs(s, E, sd.mtok + i, i == 0 ? nullptr : sd.mg, b.norm_emb, b.norm_hidden, H, 1, 1,
+                  v.b.h + size_t(j) * H, v.b.mcat + size_t(j) * 2 * H, st);
     }
     gemm(v.b.mcat, 2 * H, b.fc, H, 2 * H, v.b.mx, H, A, false, L);
     norm_project(v.b.mx, v.b.h, v.b.proj, v.ld_proj, A, a.norm, a.w_in, a.n_in(), H, L, fused);
@@ -228,30 +225,17 @@ void mtp_draft_rows(const BatchPass& bp, const MtpBlock& b, const std::vector<si
     step.b.x = v.b.mx;
     mlp(step, f, A, fused);
     rmsnorm(v.b.mx, H, b.norm.w, b.norm.offset, b.norm.eps, v.b.h, H, A, H, st);
-    if (A >= 2) {
-      // Read the 1-bit or full draft head once across all A active sequences while keeping rough scores bit-identical
-      // to 1-row solo mtp_draft() (exact_1row = true).
-      draft_head_pick(head, v.b.h, A, K, v.b.mcand, v.b.mval, pick_scratch(bp.seq[active[0]].s, v.logits), L, true);
-      for (int j = 0; j < A; ++j) {
-        const Pass& ps = bp.seq[active[size_t(j)]];
-        flyx_seq* s = ps.s;
-        auto& sd = s->drafter.step;
-        if (i + 1 < ps.p->nodes[0].arg0)
-          CK(cudaMemcpyAsync(sd.mg, v.b.h + size_t(j) * H, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-        // each sequence's own sampling and position
-        mtp_choose(s->P, s->G, s->reply.count, v.b.mcand + size_t(j) * K, v.b.mval + size_t(j) * K, K, head.vocab, i,
-                   sd.mtok, st);
-        mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
-      }
-    } else {
-      const Pass& ps = bp.seq[active[0]];
+    // Read the 1-bit or full draft head once across all A active sequences while keeping rough scores bit-identical
+    // to 1-row solo mtp_draft() (exact_1row = true).
+    draft_head_pick(head, v.b.h, A, K, v.b.mcand, v.b.mval, pick_scratch(bp.seq[active[0]].s, v.logits), L, true);
+    for (int j = 0; j < A; ++j) {
+      const Pass& ps = bp.seq[active[size_t(j)]];
       flyx_seq* s = ps.s;
-      auto& sd = s->drafter.step;
       if (i + 1 < ps.p->nodes[0].arg0)
-        CK(cudaMemcpyAsync(sd.mg, v.b.h, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-      draft_head_pick(head, v.b.h, 1, K, sd.mcand, sd.mval, s, L);
-      mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, head.vocab, i, sd.mtok, st);
-      mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
+        CK(cudaMemcpyAsync(s->drafter.step.mg, v.b.h + size_t(j) * H, size_t(H) * sizeof(float),
+                           cudaMemcpyDeviceToDevice, st));
+      // each sequence's own sampling and position
+      choose_draft(s, v.b.mcand + size_t(j) * K, v.b.mval + size_t(j) * K, K, head.vocab, i, st);
     }
   }
   for (size_t idx : members) {

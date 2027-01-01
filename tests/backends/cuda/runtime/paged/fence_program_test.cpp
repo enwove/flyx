@@ -1695,8 +1695,8 @@ void background_lane() {
     lane.arm();
     std::atomic<int> copies{0};
     sim.on_copy = [&](size_t) {
-      ++copies;
-      std::this_thread::sleep_for(std::chrono::microseconds(300));
+      if (++copies == 3)
+        while (!lane.low_zone_stopped()) std::this_thread::yield();  // still copying when the cancel comes
     };
     BgJobs jobs(rng, sim, 20, kGranule, 30);
     lane.submit(jobs.jobs);
@@ -1917,8 +1917,10 @@ void single_copies() {
     BackgroundLane& lane = engine.background();
     bg.lane = &lane;
     std::atomic<long> started{0};
+    std::atomic<bool> critical{false};
     bg.on_copy = [&](size_t) {
-      ++started;
+      if (++started == 3)
+        while (!critical.load()) std::this_thread::yield();  // still copying when the critical copy comes
       std::this_thread::sleep_for(std::chrono::microseconds(300));
     };
     lane.arm();
@@ -1928,6 +1930,7 @@ void single_copies() {
     long during = -1;
     const CustomCopy copy = [&](void*) {
       const long at = started.load();
+      critical = true;
       // The copy already running when the hold came finishes first, then the lane's next copy meets the hold, however
       // late a busy machine runs the lane's thread; then ~20 copies' time.
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);

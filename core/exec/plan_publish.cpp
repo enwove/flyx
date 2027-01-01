@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/exec/backend_message.h"
 #include "core/exec/bound_weights.h"
 #include "core/exec/plan_allocator.h"
 #include "core/plan/manifest_keys.h"
@@ -166,9 +167,8 @@ class PlanAllocator::Publish {
     out_.failure = rc == FLYX_ERR_OOM        ? PrepareFailure::backend_oom
                    : rc == FLYX_ERR_HOST_OOM ? PrepareFailure::backend_host_oom
                                              : PrepareFailure::backend_unknown;
-    const char* why = req_.api->last_error ? req_.api->last_error() : "resource publish failed";
     out_.error = std::string("PlanAllocator::prepare ") + (decode_ ? "enter_decode" : "enter_prefill") +
-                 " failed: " + (why ? why : "unknown error");
+                 " failed: " + backend_message(req_.api, "resource publish failed");
     return false;
   }
 

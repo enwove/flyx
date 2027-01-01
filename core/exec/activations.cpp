@@ -7,6 +7,8 @@
 #include <new>
 #include <unordered_map>
 
+#include "core/modelfile/safetensors_write.h"
+
 namespace flyx {
 
 void canonicalize_gdn_tiled_to_grouped(flyx_proj_kind proj, bool is_out, int32_t nk, int32_t nv, int32_t dk,
@@ -249,17 +251,22 @@ ActivationCaptureResult ActivationCapturePlan::to_result(int32_t prompt_tokens, 
   res.prompt_tokens = prompt_tokens;
   res.reused_tokens = reused_tokens;
   res.positions = positions;
-  const int32_t n_pos = static_cast<int32_t>(positions.size());
-  for (const Hook& hk : hooks) {
-    const std::string base = "layers." + std::to_string(hk.layer) + "." + hk.resolved.canonical;
-    if (hk.want_in) {
-      res.tensors.push_back({base + ".in", n_pos, hk.resolved.in_dim, hk.in_data});
-    }
-    if (hk.want_out) {
-      res.tensors.push_back({base + ".out", n_pos, hk.resolved.out_dim, hk.out_data});
-    }
-  }
+  for (const CapturedTensorView& v : views())
+    res.tensors.push_back({v.name, v.rows, v.cols, std::vector<float>(v.data, v.data + v.count)});
   return res;
+}
+
+bool ActivationCapturePlan::to_safetensors(int32_t prompt_tokens, int32_t reused_tokens, const std::string& model,
+                                           const std::string& lora, std::string* out, std::string* err) const {
+  std::vector<modelfile::SafetensorsF32Tensor> tensors;
+  for (const CapturedTensorView& v : views()) tensors.push_back({v.name, {v.rows, v.cols}, v.data, v.count});
+  return modelfile::serialize_safetensors_f32(tensors,
+                                              {{"prompt_tokens", std::to_string(prompt_tokens)},
+                                               {"reused_tokens", std::to_string(reused_tokens)},
+                                               {"positions", nlohmann::ordered_json(positions).dump()},
+                                               {"model", model},
+                                               {"lora", lora}},
+                                              out, err);
 }
 
 }  // namespace flyx

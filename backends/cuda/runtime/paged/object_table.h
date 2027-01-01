@@ -491,6 +491,10 @@ class ObjectTable {
   // Disjoint active [lo, end) spans in stream_arena_va_ (both streaming arena bindings and resident pool bindings)
   // for O(log N) overlap guards instead of O(N) scans over every ObjectRecord.
   std::map<size_t, PoolSpanEntry> pool_spans_;
+  // Throws where [offset, offset + bytes) is not mapped or another binding than `own`'s holds some of it (O(log n));
+  // else the span after it.  `op`, `rec`: whose binding, for the message.
+  std::map<size_t, PoolSpanEntry>::iterator check_pool_range(const char* op, const ObjectRecord& rec, int own,
+                                                             size_t offset, size_t bytes);
   size_t pool_arena_span_count_ = 0;
   size_t pool_resident_span_count_ = 0;
 

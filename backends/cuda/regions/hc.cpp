@@ -173,12 +173,16 @@ void flush_pending_moe_sum(const Pass& ps) {
   }
 }
 
+PleWindow ple_window(const flyx_seq* s, const PleBlock& b) {
+  const auto& sc = s->sconv.at(size_t(b.state));
+  return {sc.win, sc.replay, sc.w_stride, sc.r_stride};
+}
+
 void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   auto* s = ps.s;
   const auto& rv = ps.v;
   const auto& buf = rv.b;
-  const auto& sc = s->sconv.at(b.state);
-  const PleWindow window{sc.win, sc.replay, sc.w_stride, sc.r_stride};
+  const PleWindow window = ple_window(s, b);
   const int R = ps.rows, H = b.dims.hidden, C = b.dims.streams, W = C * H, heads = b.heads(), D = b.dims.row_width,
             Z = heads * D;
   flush_pending_moe_sum(ps);  // (none reaches a PLE block: hc_layer takes it)

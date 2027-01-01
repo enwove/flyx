@@ -2,7 +2,6 @@
 // The backend's options (backend.h lists them): one table says each option's name, the member that holds it and the
 // values it takes, and both the parser and the description read it there.
 #include <algorithm>
-#include <charconv>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +14,7 @@
 
 #include "backends/cuda/backend.h"
 #include "core/interfaces/options.h"
+#include "core/interfaces/read_number.h"
 
 namespace flyx::cuda {
 namespace {
@@ -97,16 +97,15 @@ OptionSpec whole_opt(const char* name, Field<int> field, Whole range = {}, Given
   return value_opt<int>(
       name, field, given,
       [range](const std::string& key, const std::string& val, int* v, std::string* err) {
-        char* end = nullptr;
-        const long long n = std::strtoll(val.c_str(), &end, 10);
-        if (val.empty() || *end || n < 0 || n > INT_MAX)
+        int n = 0;
+        if (!interfaces::read_number(val, &n) || n < 0)
           return *err = key + " takes a whole number, not \"" + val + "\"", false;
         if (n < range.least || n > range.most)
           return *err = key + " takes " + std::to_string(range.least) +
                         (range.most == INT_MAX ? " or more" : " to " + std::to_string(range.most)),
                  false;
-        if (range.takes && !range.takes(key, int(n), err)) return false;
-        *v = int(n);
+        if (range.takes && !range.takes(key, n, err)) return false;
+        *v = n;
         return true;
       },
       [](const int& v) { return std::to_string(v); });

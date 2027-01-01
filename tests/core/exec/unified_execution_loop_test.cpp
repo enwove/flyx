@@ -1960,10 +1960,14 @@ void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
   CHECK(std::fabs(w_full.attn_flops - expected_full_attn) < 1.0);
   CHECK(std::fabs(w_full.kv_read_bytes - 8.0 * w_win.kv_read_bytes) < 1.0);
 
-  // 3. FP8 KV halves KV read bytes while keeping SDPA FLOPs identical.
+  // 3. FP8 KV reads the bytes its cache keeps, half of binary16's and its scales, with identical SDPA FLOPs.
+  const auto kv_row = [](kv_storage::KvFormat f) {
+    return double(interfaces::op_sizing::kv_exact_row_bytes(/*n_kv=*/4, /*head_dim=*/128, f));
+  };
+  const double fp8_share = kv_row(kv_storage::KvFormat::fp8) / kv_row(kv_storage::KvFormat::binary16);
   const StepWorkEstimate w_full_fp8 = m_nvfp4_fp8kv->estimate_step(man, 2, /*rows=*/1, /*ctx_pos=*/16384);
   CHECK(std::fabs(w_full_fp8.attn_flops - w_full.attn_flops) < 1.0);
-  CHECK(std::fabs(w_full_fp8.kv_read_bytes * 2.0 - w_full.kv_read_bytes) < 1.0);
+  CHECK(std::fabs(w_full_fp8.kv_read_bytes - fp8_share * w_full.kv_read_bytes) < 1.0);
 
   // 4. MoE E=8,K=2 vs E=128,K=8 vs E=256,K=8: exact active expert FLOPs & expected_expert_touch_share scaling.
   const StepWorkEstimate e8 = m_e8_k2->estimate_step(man, 2, /*rows=*/8, /*ctx_pos=*/1024);
@@ -1996,7 +2000,7 @@ void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
   CHECK(b_r1 > 0.0 && b_r8 > b_r1 * 2.0);
 
   // 7. A decode round's K/V bytes are estimate_step's decode K/V reads summed over the visits: window-capped on layer
-  //    0, the whole live context on layer 1, half as many with FP8 K/V.
+  //    0, whose cache stays binary16, and the whole live context on layer 1, fewer bytes with FP8 K/V.
   const double kv_16k = round_reads(m_nvfp4, 1, 16384).host_read_bytes;
   const double kv_1k = round_reads(m_nvfp4, 1, 1024).host_read_bytes;
   CHECK(std::fabs(kv_16k - (w_win.kv_read_bytes + w_full.kv_read_bytes)) < 1.0);
@@ -2004,7 +2008,8 @@ void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
   const StepWorkEstimate kv1k_1 = m_nvfp4->estimate_step(man, 2, /*rows=*/1, /*ctx_pos=*/1024);
   CHECK(std::fabs(kv_1k - (kv1k_0.kv_read_bytes + kv1k_1.kv_read_bytes)) < 1.0);
   CHECK(kv_16k > kv_1k);
-  CHECK(std::fabs(round_reads(m_nvfp4_fp8kv, 1, 16384).host_read_bytes * 2.0 - kv_16k) < 1.0);
+  CHECK(std::fabs(round_reads(m_nvfp4_fp8kv, 1, 16384).host_read_bytes -
+                  (w_win.kv_read_bytes + w_full_fp8.kv_read_bytes)) < 1.0);
 
   // 8. A layer-major pass's work, slice by slice at absolute positions (a 64K continuation, 4096 rows in slices of
   //    1536 with a 1024-row tail), equals estimate_step summed over its layer steps; GEMM and attention apart; the

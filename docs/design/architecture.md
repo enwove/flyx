@@ -13,7 +13,8 @@ include/flyx/         Public C API (flyx.h, version 9) and engine <-> backend AB
                       and the part of it device code shares (backend_types.h)
 core/                 Plain C++20 engine, zero CUDA headers
   interfaces/         Shared headers: model.h (open_model), chat.h (open_chat), options.h, vision.h
-  modelfile/          Format-agnostic mmap container: .flyx (flyx_format.cpp) & GGUF container (gguf_format.cpp)
+  modelfile/          Format-agnostic mmap container: .flyx (flyx_format.cpp) & GGUF container (gguf_format.cpp,
+                      its tokenizer's tables: gguf_tokenizer.cpp)
   hub/                Hugging Face Hub client (parallel range download, SHA-256, lock/resume, cache scanner)
   plan/               Unified placement and pass selection (unified_planner.cpp), the stages of the steady decode layout
                       (decode_layout.h) and of a prompt's (prefill_layout.h), residency solver, memory budgets, the

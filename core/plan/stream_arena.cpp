@@ -5,6 +5,7 @@
 #include <optional>
 #include <utility>
 
+#include "core/interfaces/op_sizing.h"
 #include "core/plan/arena_blocks.h"
 #include "core/plan/arena_packer.h"
 #include "core/plan/arena_promotion.h"
@@ -13,10 +14,7 @@ namespace flyx::plan {
 namespace {
 
 using interfaces::ResourceManifest;
-
-constexpr uint64_t align_up(uint64_t value, uint64_t align) {
-  return align > 0 ? (value + align - 1) / align * align : value;
-}
+using interfaces::op_sizing::align_up;
 
 StreamArenaPlan refuse(std::string why) {
   StreamArenaPlan p;

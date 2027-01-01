@@ -98,6 +98,9 @@ struct ActivationCapturePlan {
   uint64_t total_bytes() const;
   std::vector<CapturedTensorView> views() const;
   ActivationCaptureResult to_result(int32_t prompt_tokens, int32_t reused_tokens) const;
+  // The tensors as a safetensors file, what they were read from in its metadata.
+  bool to_safetensors(int32_t prompt_tokens, int32_t reused_tokens, const std::string& model, const std::string& lora,
+                      std::string* out, std::string* err) const;
 };
 
 }  // namespace flyx

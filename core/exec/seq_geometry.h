@@ -43,6 +43,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/exec/backend_message.h"
 #include "core/interfaces/resource_manifest.h"
 #include "flyx/backend_abi.h"
 
@@ -142,11 +143,9 @@ inline bool query_seq_geometry(const flyx_backend_api* api, flyx_bmodel* bm, con
     return fail("the backend reports no session K/V geometry (flyx_backend_api::seq_kv_geometry, ABI 113)");
   if (!bm) return fail("seq_kv_geometry: no backend model");
   const auto refused = [&](int rc) {
-    std::string why = "seq_kv_geometry refused the layout of " + std::to_string(layout.max_ctx) +
-                      " positions (paged_kv " + std::to_string(layout.paged_kv) + ", rc " + std::to_string(rc) + ")";
-    const char* le = api->last_error ? api->last_error() : nullptr;
-    if (le && *le) why += ": " + std::string(le);
-    return fail(why);
+    return fail(exec::with_backend_message(
+        api, "seq_kv_geometry refused the layout of " + std::to_string(layout.max_ctx) + " positions (paged_kv " +
+                 std::to_string(layout.paged_kv) + ", rc " + std::to_string(rc) + ")"));
   };
   // One dry build for any model of up to this many caches (the target's and the drafters'); a larger one is asked again
   // with room for all.

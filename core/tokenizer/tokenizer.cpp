@@ -6,6 +6,7 @@
 #include <cstring>
 #include <functional>
 
+#include "core/prefetch.h"
 #include "core/resources/core_ledger.h"
 #include "core/tokenizer/utf8.h"
 
@@ -77,7 +78,6 @@ void Tokenizer::merge_word(std::vector<int32_t>* sym) const {
 
 void Tokenizer::merge_long(std::vector<int32_t>* sym, MergeScratch& scratch) const {
   constexpr int32_t kGone = -1;  // a symbol merged into the one on its left; no token has this id
-  constexpr int32_t kAhead = 8;  // pairs whose merges are asked of memory before they are looked up
   std::vector<int32_t>& s = *sym;
   const int32_t n = int32_t(s.size());
   scratch.next.resize(size_t(n));
@@ -97,11 +97,13 @@ void Tokenizer::merge_long(std::vector<int32_t>* sym, MergeScratch& scratch) con
     if (m) heap.push_back({m->rank, i, s[size_t(i)], s[size_t(j)], m->merged});
     return m != nullptr;
   };
-  for (int32_t i = 0; i + 1 < n; ++i) {
-    if (i + kAhead + 1 < n)
-      t_.merges.prefetch(size_t(mix_bits(pair_of(s[size_t(i + kAhead)], s[size_t(i + kAhead + 1)]))));
-    pair_at(i);
-  }
+  look_ahead(
+      size_t(n) - 1,
+      [&](size_t i) {
+        t_.merges.prefetch(size_t(mix_bits(pair_of(s[i], s[i + 1]))));
+        return 0;
+      },
+      [&](size_t i, int) { pair_at(int32_t(i)); });
   std::make_heap(heap.begin(), heap.end(), std::greater<Pair>{});
   const auto offer = [&](int32_t i) {
     if (pair_at(i)) std::push_heap(heap.begin(), heap.end(), std::greater<Pair>{});

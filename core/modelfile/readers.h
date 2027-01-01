@@ -158,6 +158,8 @@ struct SafetensorsFile {
   size_t data_start = 0, data_size = 0;
 };
 bool is_config_dir(const std::string& path, const char* config_file, const PathAllowFn& allow_path = {});
+bool read_bounded_text_file(const std::filesystem::path& file, uint64_t max_bytes, const std::string& what,
+                            const std::string& limit_desc, std::string* out, std::string* err);
 bool read_bounded_json_file(const std::filesystem::path& file, uint64_t max_bytes, const std::string& what,
                             const std::string& limit_desc, nlohmann::json* out, std::string* err);
 bool open_safetensors(const std::string& path, SafetensorsFile* out, std::string* err);

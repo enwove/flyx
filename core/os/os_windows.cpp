@@ -3,6 +3,7 @@
 #include "core/ascii.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
+#include "core/os/os_shared.h"
 #include "core/os/path.h"
 #include "core/os/win_utf8.h"
 
@@ -969,21 +970,7 @@ std::string find_executable_in(const std::string& name, const std::string& sibli
     if (std::filesystem::is_regular_file(cand, ec) && !ec) return from_path(cand);
     return {};
   };
-  if (std::string hit = check_dir(sibling_dir); !hit.empty()) return hit;
-  size_t pos = 0;
-  while (pos <= path_env.size()) {
-    const size_t sep = path_env.find(';', pos);
-    const std::string_view seg = sep == std::string::npos ? std::string_view(path_env).substr(pos)
-                                                          : std::string_view(path_env).substr(pos, sep - pos);
-    if (std::string hit = check_dir(seg); !hit.empty()) return hit;
-    if (sep == std::string::npos) break;
-    pos = sep + 1;
-  }
-  return {};
-}
-
-std::string find_executable(const std::string& name) {
-  return find_executable_in(name, executable_dir(), getenv_str(env::kPath));
+  return first_in_dirs(sibling_dir, path_env, ';', check_dir);
 }
 
 bool has_desktop_session() { return check_desktop_session("open a window", nullptr); }
@@ -1240,12 +1227,12 @@ bool open_shell_window(const std::string& dir, const std::string& command,
 
 namespace {
 
-// capture_stderr: the sink, and standard error's handle before (nullptr: no capture).
-// Immortal singleton: capture_stderr()'s detached reader thread runs until process exit, so the mutex and sink must
-// outlive static destructors.
+// capture_stderr: its lines, and standard error's handle before (nullptr: no capture).
+// Immortal singleton: capture_stderr()'s detached reader thread runs until process exit, so the state must outlive
+// static destructors.
 struct CaptureState {
-  std::mutex mu;
-  std::function<void(const std::string&)> sink;
+  std::mutex mu;  // guards original_stderr
+  CapturedLines lines;
   HANDLE original_stderr = nullptr;
 };
 
@@ -1254,23 +1241,13 @@ CaptureState& capture_state() {
   return *state;
 }
 
-void deliver(const std::string& line) {
-  std::function<void(const std::string&)> sink;
-  {
-    CaptureState& state = capture_state();
-    std::lock_guard<std::mutex> lock(state.mu);
-    sink = state.sink;
-  }
-  if (sink) sink(line);
-}
-
 }  // namespace
 
 bool capture_stderr(std::function<void(const std::string& line)> sink) {
   CaptureState& state = capture_state();
   std::lock_guard<std::mutex> lock(state.mu);
   if (state.original_stderr) {
-    state.sink = std::move(sink);
+    state.lines.set_sink(std::move(sink));
     return true;
   }
   HANDLE r = nullptr, w = nullptr;
@@ -1294,22 +1271,13 @@ bool capture_stderr(std::function<void(const std::string& line)> sink) {
   // Libraries loaded after this (the backends, each with a C runtime of its own) take standard error from here.
   SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(2)));
   state.original_stderr = original ? original : INVALID_HANDLE_VALUE;
-  state.sink = std::move(sink);
+  state.lines.set_sink(std::move(sink));
   std::thread([r] {
-    std::string line;
+    CapturedLines& lines = capture_state().lines;
     char buf[4096];
     DWORD n = 0;
-    while (ReadFile(r, buf, sizeof(buf), &n, nullptr) && n > 0) {
-      for (DWORD i = 0; i < n; ++i) {
-        if (buf[i] == '\n') {
-          deliver(line);
-          line.clear();
-        } else if (buf[i] != '\r') {
-          line += buf[i];
-        }
-      }
-    }
-    if (!line.empty()) deliver(line);
+    while (ReadFile(r, buf, sizeof(buf), &n, nullptr) && n > 0) lines.feed(buf, n);
+    lines.finish();
   }).detach();
   return true;
 }

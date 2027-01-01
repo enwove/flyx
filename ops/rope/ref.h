@@ -58,43 +58,27 @@ inline void proportional_inv_freq(double theta, int head_dim, int rot_dim, doubl
   for (int i = 0; i < head_dim / 2; ++i) inv[i] = rope_proportional_inv_freq(i, theta, head_dim, rot_dim);
 }
 
+// Turns a pair of dims by `angle` (scaled by a YaRN's mscale).
+inline void turn(double& x1, double& x2, double angle, double mscale = 1.0) {
+  const double c = std::cos(angle) * mscale, s = std::sin(angle) * mscale;
+  const double first = x1 * c - x2 * s;
+  x2 = x2 * c + x1 * s;
+  x1 = first;
+}
+
 // Rotate-half RoPE on a whole head by proportional rotary's factors: pair i is dims i and i + head_dim / 2, of which
 // the first rot_dim / 2 turn, at the frequencies the whole head would give them.
 inline void rope_proportional(double* x, int pos, double theta, int head_dim, int rot_dim) {
   const int half = head_dim / 2;
-  for (int i = 0; i < half; ++i) {
-    const double inv = rope_proportional_inv_freq(i, theta, head_dim, rot_dim);
-    const double a = pos * inv, c = std::cos(a), s = std::sin(a);
-    const double x1 = x[i], x2 = x[i + half];
-    x[i] = x1 * c - x2 * s;
-    x[i + half] = x2 * c + x1 * s;
-  }
-}
-
-// Rotate-half RoPE on the first rot_dim dims of one head (optional YaRN scaling on the rotary dims only).
-inline void rope(double* x, int pos, double theta, int rot_dim, const flyx_rope_yarn& yarn = {}) {
-  const int half = rot_dim / 2;
-  const double mscale = rope_yarn_mscale(yarn);
-  for (int i = 0; i < half; ++i) {
-    const double inv = rope_inv_freq(i, theta, rot_dim, yarn);
-    const double a = pos * inv, c = std::cos(a) * mscale, s = std::sin(a) * mscale;
-    const double x1 = x[i], x2 = x[i + half];
-    x[i] = x1 * c - x2 * s;
-    x[i + half] = x2 * c + x1 * s;
-  }
+  for (int i = 0; i < half; ++i)
+    turn(x[i], x[i + half], pos * rope_proportional_inv_freq(i, theta, head_dim, rot_dim));
 }
 
 // Interleaved RoPE (FLYX_ROPE_INTERLEAVED) on the first rot_dim dims of one head: adjacent dims 2i and 2i + 1 turn
 // as pair i, at theta^(-2i / rot_dim).  rope() of the same head with its dim 2i at i and 2i + 1 at i + rot_dim / 2
 // gives the same values in that order (rope_halves_source).
 inline void rope_interleaved(double* x, int pos, double theta, int rot_dim) {
-  for (int i = 0; i < rot_dim / 2; ++i) {
-    const double inv = rope_inv_freq(i, theta, rot_dim);
-    const double a = pos * inv, c = std::cos(a), s = std::sin(a);
-    const double x1 = x[2 * i], x2 = x[2 * i + 1];
-    x[2 * i] = x1 * c - x2 * s;
-    x[2 * i + 1] = x2 * c + x1 * s;
-  }
+  for (int i = 0; i < rot_dim / 2; ++i) turn(x[2 * i], x[2 * i + 1], pos * rope_inv_freq(i, theta, rot_dim));
 }
 
 // Of a head whose first rot_dim dims are interleaved, the dim that rope()'s halves order holds at d: what a backend
@@ -128,12 +112,14 @@ inline void rope_3d(double* x, int pt, int ph, int pw, double theta, int rot_dim
   const double mscale = rope_yarn_mscale(yarn);
   for (int i = 0; i < half; ++i) {
     const int pos = p[mrope_axis(i, sec, interleaved)];
-    const double inv = rope_inv_freq(i, theta, rot_dim, yarn);
-    const double a = pos * inv, c = std::cos(a) * mscale, s = std::sin(a) * mscale;
-    const double x1 = x[i], x2 = x[i + half];
-    x[i] = x1 * c - x2 * s;
-    x[i + half] = x2 * c + x1 * s;
+    turn(x[i], x[i + half], pos * rope_inv_freq(i, theta, rot_dim, yarn), mscale);
   }
+}
+
+// Rotate-half RoPE on the first rot_dim dims of one head (optional YaRN scaling on the rotary dims only).
+inline void rope(double* x, int pos, double theta, int rot_dim, const flyx_rope_yarn& yarn = {}) {
+  const int one_axis[3] = {};
+  rope_3d(x, pos, pos, pos, theta, rot_dim, one_axis, false, yarn);
 }
 
 // 2D Vision RoPE of a head at patch (ph, pw), by mode (flyx_vrope_kind); half = head_dim / 2 pairs, the first
@@ -156,12 +142,8 @@ inline void rope_2d_axial(double* x, int ph, int pw, double theta, int head_dim,
     if (mode == FLYX_VROPE_PAIRWISE_WH) coord = (second_axis ? ph : pw) + 1;
     if (mode == FLYX_VROPE_PAIRWISE_HW_INTERLEAVED && second_axis) exponent += 1.0;
     const double inv = 1.0 / std::pow(theta, exponent / half);
-    const double a = coord * inv, c = std::cos(a), s = std::sin(a);
-    const int a0 = pairwise ? 2 * i : i;
-    const int a1 = pairwise ? a0 + 1 : i + half;
-    const double x1 = x[a0], x2 = x[a1];
-    x[a0] = x1 * c - x2 * s;
-    x[a1] = x2 * c + x1 * s;
+    const int first = pairwise ? 2 * i : i;
+    turn(x[first], x[pairwise ? first + 1 : i + half], coord * inv);
   }
 }
 

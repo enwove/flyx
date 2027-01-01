@@ -40,9 +40,7 @@ void repo_files(Server& s, const httplib::Request& q, httplib::Response& r) {
     return send_error(r, 400, "repo: a Hugging Face repository, org/name", "invalid_request_error");
   const auto allow = remote_path_policy(s, q);
   hub::Repo repo;
-  hub::HubOutcome out;
-  std::string err;
-  if (!hub::describe(name.repo, name.revision, &repo, &err, &out, allow)) return hub_error(r, out, err);
+  if (!describe_repo(name, allow, r, &repo)) return;
   const plan::FitRoom room = fit_room(s);
   send_json(r, 200, repo_json(repo, allow, &room));
 }

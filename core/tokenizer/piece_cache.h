@@ -9,7 +9,7 @@
 #include <string_view>
 #include <vector>
 
-#include "core/tokenizer/flat_table.h"
+#include "core/flat_table.h"
 
 namespace flyx {
 

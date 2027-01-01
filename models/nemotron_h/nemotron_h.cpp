@@ -69,13 +69,7 @@ Config read_config(const ModelFile& file) {
 }
 
 // A tensor's GGUF name from the canonical name the Tables builders ask for ("target.L<i>.attn.q").
-std::string gguf_name(const std::string& name) {
-  if (const char* top = gguf_top_name(name)) return top;
-  const size_t dot = name.find('.', 8);  // "target.L<i>."
-  if (const char* mapped = gguf_dense_layer_name(std::string_view(name).substr(dot + 1), "attn_norm.weight"))
-    return "blk." + name.substr(8, dot - 8) + "." + mapped;
-  throw std::out_of_range("unknown Nemotron-H GGUF tensor: " + name);
-}
+std::string gguf_name(const std::string& name) { return gguf_tensor_name(name, "attn_norm.weight"); }
 
 class NemotronH final : public common::DecoderTreeModel {
  public:
@@ -135,48 +129,36 @@ int NemotronH::moe(int layer, const Config& c) {
   Tables& T = tables_;
   const std::string blk = "blk." + std::to_string(layer) + ".";
   const int H = c.hidden, I = c.expert_inter, E = c.n_experts, S = c.shared_inter;
-  flyx_block b{};
-  b.kind = FLYX_BLOCK_MOE;
+  flyx_block b = Tables::moe_block(H, I, E, c.top_k);
   auto& m = b.moe;
-  m.hidden = H;
-  m.inter = I;
-  m.n_experts = E;
-  m.top_k = c.top_k;
   m.gating = 1;
-  m.norm_weights = 1;
   m.norm_eps = 1e-20f;
   m.route_scale = c.route_scale;
   m.act = FLYX_MOE_RELU2;
   m.norm = T.norm(blk + "attn_norm.weight", H, 0.0, c.eps);
   m.router = T.weight(blk + "ffn_gate_inp.weight", {E, H});
   m.router_bias = T.weight(blk + "exp_probs_b.bias", {E});
-  m.router_logit_b = -1;
-  m.gate = m.up = -1;
   m.gate_up = T.weight(blk + "ffn_up_exps.weight", {E, I, H});  // FLYX_MOE_RELU2: up alone
   m.down = T.weight(blk + "ffn_down_exps.weight", {E, H, I});
-  m.gate_b = m.up_b = m.down_b = -1;
   m.has_shared = 1;
   m.shared_inter = S;
-  m.shared_gate = m.shared_router = -1;
   m.shared_up = T.weight(blk + "ffn_up_shexp.weight", {S, H});
   m.shared_down = T.weight(blk + "ffn_down_shexp.weight", {H, S});
-  m.post_conv = m.res_query = -1;
-  m.loop_ctrl_down = m.loop_ctrl_gain = m.loop_ctrl_forget = -1;
-  m.sconv = -1;
   return T.block(b);
 }
 
 bool NemotronH::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
   const Config c = read_config(file);
-  if (file.header().contains("companions") && !file.header().at("companions").empty())
-    return *err = "a Nemotron-H model takes no file beside it (no drafter or projector of its own)", false;
+  drafters::TargetSpec target{
+      .arch = file.arch(), .hidden = c.hidden, .vocab = c.vocab, .layers = c.layers, .gguf = true};
+  target.block_taps = false;  // it drafts by lookup alone: no drafter reads its layers
+  drafters_reg_.scan(file, target, /*mtp=*/nullptr, /*unclaimed=*/nullptr);
   trained_ctx_ = c.trained_ctx;
   // binary16 K/V: 3 KB a position (six attention layers of two K/V heads), and FP8's drop is visible (docs/models.md)
   default_kv_format_ = kv_storage::KvFormat::binary16;
   verify_scales_with_width_ = true;  // every row reads its own experts
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, DrafterSources{}, &drafters, err)) return false;
-  if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
+  if (!choose(file, o, target, &drafters, err)) return false;
 
   Tables& T = tables_;
   embed_ = T.embed_block(c.hidden, c.vocab, gguf_name);

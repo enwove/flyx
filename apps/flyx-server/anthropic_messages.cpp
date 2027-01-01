@@ -157,9 +157,8 @@ bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
 
 void handle_messages(Server* s, const httplib::Request& req, httplib::Response& res) {
   const RequestLog::Arrival arrival;
-  if (!require_auth(*s, req, res, true)) return;
   ojson body;
-  if (!parse_json_object(req, res, &body, true)) return;
+  if (!read_body(*s, req, res, &body, true)) return;
   Request in;
   in.label = "messages";
   in.session_key = session_key(req, &body);
@@ -354,9 +353,8 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
 void add_anthropic_messages_routes(httplib::Server& http, Server* s) {
   http.Post("/v1/messages", [s](const httplib::Request& q, httplib::Response& r) { handle_messages(s, q, r); });
   http.Post("/v1/messages/count_tokens", [s](const httplib::Request& q, httplib::Response& r) {
-    if (!require_auth(*s, q, r, true)) return;
     ojson body;
-    if (!parse_json_object(q, r, &body, true)) return;
+    if (!read_body(*s, q, r, &body, true)) return;
     Request in;
     std::string err;
     if (!read_request(s, body, &in, &err)) return send_anthropic_error(r, 400, err);

@@ -3,12 +3,12 @@
 #pragma once
 
 #include <algorithm>
-#include <charconv>
 #include <iterator>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include "core/interfaces/read_number.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::interfaces {
@@ -76,13 +76,10 @@ inline bool parse_kv_method(std::string_view value, KvMethodSpec* out, std::stri
     return false;
   }
   int bits = 2;
-  if (colon != std::string_view::npos) {
-    const char* end = value.data() + value.size();
-    const auto parsed = std::from_chars(value.data() + colon + 1, end, bits);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || bits < 2 || bits > 4) {
-      if (err) *err = "--kv-method " + std::string(value) + ": 2, 3 or 4 bits";
-      return false;
-    }
+  if (colon != std::string_view::npos &&
+      (!read_number(value.substr(colon + 1), &bits) || bits < 2 || bits > 4)) {
+    if (err) *err = "--kv-method " + std::string(value) + ": 2, 3 or 4 bits";
+    return false;
   }
   *out = {strata ? KvMethodKind::kStrata : KvMethodKind::kAuto, bits};
   return true;

@@ -290,7 +290,7 @@ bool Engine::open_load_backend(const LoadAsk& ask, const plan::PromptPrecision& 
   flyx_open_options asked = oo;
   asked.options = loaded_open_text_.c_str();
   if (const int opened = api_->open(&model_->desc(), &asked, &bm_); opened != 0) {
-    *err = backend_message("unified backend open failed");
+    *err = exec::backend_message(api_, "unified backend open failed");
     // A plain refusal (-1: not device or host memory, nor a failed device) is taken as the K/V format's: another
     // format's open differs in that alone.
     if (opened == -1) setups->refuse(plan::SetupSearch::Refusal::kFormat, *err);
@@ -365,7 +365,7 @@ bool Engine::budget_load(std::string* err) {
   if (!take_context(opt_.max_ctx, err)) return false;
   flyx_memory_info mi{};
   if (api_->memory && api_->memory(bm_, &mi) != 0)
-    return *err = backend_message("memory() failed after unified open"), false;
+    return *err = exec::backend_message(api_, "memory() failed after unified open"), false;
   if (mi.total > 0) {
     budget_.device_reserve =
         session_keep(mi.total, opt_.vram_reserve, mi.reserve_floor, device_.reserve_floor, mi.granularity).session;
@@ -631,7 +631,7 @@ bool Engine::reserve_load_resource_vas(const flyx_seq_layout& layout, std::strin
   LayoutReport report(flat.objects.size(), &res_layout);
   plan_allocator_.invalidate();  // an external publish: whatever the allocator bound no longer holds
   if (api_->reserve_resources(bm_, &res_layout) != 0) {
-    *err = "reserve_resources: " + backend_message("reserve_resources failed");
+    *err = "reserve_resources: " + exec::backend_message(api_, "reserve_resources failed");
     log::warn("flyx: %s", err->c_str());
     return false;
   }
@@ -1121,7 +1121,7 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
   layout.file_reads = pack_reads;
   plan_allocator_.invalidate();
   if (api_->place_weights(bm_, &layout) != 0) {
-    *err = "place_weights: " + backend_message("place_weights failed");
+    *err = "place_weights: " + exec::backend_message(api_, "place_weights failed");
     log::warn("flyx: %s", err->c_str());
     return false;
   }
@@ -1267,7 +1267,8 @@ bool Engine::read_load_room(LoadRoom* out, std::string* err) const {
   *out = {};
   if (!api_->memory) return true;
   out->counts = session_counts();
-  if (api_->memory(bm_, &out->live) != 0) return *err = backend_message("memory() failed after placing the weights"), false;
+  if (api_->memory(bm_, &out->live) != 0)
+    return *err = exec::backend_message(api_, "memory() failed after placing the weights"), false;
   if (out->live.total == 0) return true;
   if (std::string why; !probe_session_bills(full_session_.layout, &out->bills, &why))
     return *err = "the committed sessions' bills after placing the weights: " + why, false;

@@ -597,7 +597,7 @@ int Tables::attn_block(const std::string& prefix, const AttnBlockSpec& s, const 
   a.k = shared ? -1 : weight(n(prefix + "attn.k"), {kv, H});
   a.v = shared || s.v_from_k ? -1 : weight(n(prefix + "attn.v"), {kv, H});
   a.o = weight(n(prefix + "attn.o"), {H, q});
-  a.q_norm = a.k_norm = flyx_norm{-1, 0, 0.0, 0.0};  // none: the heads go to the rotary as projected (backend_abi.h)
+  a.q_norm = a.k_norm = kNoNorm;  // the heads go to the rotary as projected (backend_abi.h)
   if (s.qk_norm) {
     a.q_norm = norm(n(prefix + "attn.q_norm"), s.head_dim, s.norm_offset, s.eps);
     if (!shared) a.k_norm = norm(n(prefix + "attn.k_norm"), s.head_dim, s.norm_offset, s.eps);
@@ -632,6 +632,24 @@ int Tables::mlp_block(const std::string& prefix, int hidden, int inter, double n
   f.up = weight(n(prefix + "mlp.up"), {inter, hidden});
   f.down = weight(n(prefix + "mlp.down"), {hidden, inter});
   return block(b);
+}
+
+flyx_block Tables::moe_block(int hidden, int inter, int n_experts, int top_k) {
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MOE;
+  auto& m = b.moe;
+  m.hidden = hidden;
+  m.inter = inter;
+  m.n_experts = n_experts;
+  m.top_k = top_k;
+  m.norm_weights = 1;
+  m.route_scale = 1.f;
+  m.norm = m.router_norm = m.post_norm = m.out_norm = m.latent_norm = kNoNorm;
+  m.router = m.router_bias = m.router_logit_b = m.router_in = m.expert_scale = m.out_scale = -1;
+  m.gate_up = m.gate = m.up = m.down = m.gate_b = m.up_b = m.down_b = m.latent_down = m.latent_up = -1;
+  m.shared_gate = m.shared_up = m.shared_down = m.shared_router = m.mlp = -1;
+  m.post_conv = m.res_query = m.loop_ctrl_down = m.loop_ctrl_gain = m.loop_ctrl_forget = m.sconv = -1;
+  return b;
 }
 
 void Model::finish(int hidden, int vocab) {
@@ -751,9 +769,9 @@ std::vector<std::string> names_of(const ArchEntry& entry) {
 
 }  // namespace
 
-std::string canonical_architecture(std::string_view name) {
+std::string_view canonical_architecture(std::string_view name) {
   const ArchEntry* entry = find_architecture(name);
-  return entry ? entry->name : std::string(name);
+  return entry ? std::string_view(entry->name) : name;
 }
 
 int32_t find_added_token(const ModelFile& file, std::string_view content) {
@@ -999,6 +1017,6 @@ std::unique_ptr<Model> open_model(const ModelFile& file, const ModelOptions& o, 
 
 std::vector<std::string> model_architectures() { return models::architectures(); }
 std::vector<std::string> vision_architectures() { return models::vision_architectures(); }
-std::string canonical_architecture(std::string_view arch) { return models::canonical_architecture(arch); }
+std::string_view canonical_architecture(std::string_view arch) { return models::canonical_architecture(arch); }
 
 }  // namespace flyx::interfaces

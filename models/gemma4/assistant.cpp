@@ -38,16 +38,15 @@ struct Config {
 };
 
 // The canonical names Tables asks for ("draft.<top>", a layer's "draft.L<i>.<its own>") and a file's for them.
-using NamePair = std::pair<std::string_view, const char*>;
 constexpr std::string_view kLayerPrefix = "draft.L";
-constexpr NamePair kHfTop[] = {
+constexpr TensorName kHfTop[] = {
     {"draft.pre_proj", "pre_projection.weight"},
     {"draft.post_proj", "post_projection.weight"},
     {"draft.norm", "model.norm.weight"},
     {"draft.head", "model.embed_tokens.weight"},
     {"draft.centroids", "masked_embedding.centroids.weight"},
     {"draft.token_order", "masked_embedding.token_ordering"}};
-constexpr NamePair kHfLayer[] = {  // after "model.layers.<i>."
+constexpr TensorName kHfLayer[] = {  // after "model.layers.<i>."
     {"in_norm", "input_layernorm.weight"},
     {"attn.q", "self_attn.q_proj.weight"},
     {"attn.o", "self_attn.o_proj.weight"},
@@ -60,7 +59,7 @@ constexpr NamePair kHfLayer[] = {  // after "model.layers.<i>."
     {"mlp.post_norm", "post_feedforward_layernorm.weight"},
     {"layer_scalar", "layer_scalar"}};
 // a GGUF file's names around the layers (a layer's are the model's GGUF names for it: gguf_layer_name)
-constexpr NamePair kGgufTop[] = {
+constexpr TensorName kGgufTop[] = {
     {"draft.pre_proj", "nextn.pre_projection.weight"},
     {"draft.post_proj", "nextn.post_projection.weight"},
     {"draft.norm", "output_norm.weight"},
@@ -71,15 +70,10 @@ constexpr NamePair kGgufTop[] = {
 // transformers' names (the directory's safetensors).
 Tables::NameFn hf_names(int comp) {
   return [comp](const std::string& canonical) {
-    for (const auto& [c, f] : kHfTop)
-      if (canonical == c) return ModelFile::companion_name(comp, f);
-    const size_t dot = canonical.find('.', kLayerPrefix.size());
-    if (canonical.rfind(kLayerPrefix, 0) == 0 && dot != std::string::npos) {
-      const std::string_view suffix = std::string_view(canonical).substr(dot + 1);
-      const std::string index = canonical.substr(kLayerPrefix.size(), dot - kLayerPrefix.size());
-      for (const auto& [c, f] : kHfLayer)
-        if (suffix == c) return ModelFile::companion_name(comp, "model.layers." + index + "." + f);
-    }
+    if (const char* top = file_name(kHfTop, canonical)) return ModelFile::companion_name(comp, top);
+    const LayerTensor t = layer_tensor(canonical, kLayerPrefix);
+    if (const char* name = file_name(kHfLayer, t.suffix))
+      return ModelFile::companion_name(comp, "model.layers." + t.layer + "." + name);
     throw std::out_of_range("unknown Gemma 4 assistant tensor: " + canonical);
   };
 }
@@ -87,8 +81,7 @@ Tables::NameFn hf_names(int comp) {
 // llama.cpp's names (its GGUF file).
 Tables::NameFn gguf_names(int comp) {
   return [comp](const std::string& canonical) {
-    for (const auto& [c, f] : kGgufTop)
-      if (canonical == c) return ModelFile::companion_name(comp, f);
+    if (const char* top = file_name(kGgufTop, canonical)) return ModelFile::companion_name(comp, top);
     return ModelFile::companion_name(comp, gguf_layer_name(canonical, kLayerPrefix));
   };
 }

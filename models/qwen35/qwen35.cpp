@@ -47,16 +47,12 @@ struct Config {
 // A tensor's name in a GGUF file, from the name python/convert gives it; the
 // MTP layer's in companion `companion` when >= 0.
 std::string gguf_name(const std::string& name, int layers, int companion) {
-  if (const char* top = gguf_top_name(name)) return top;
-  const std::string mtp_block = gguf_mtp_block(layers, companion);
-  if (const char* mtp = gguf_mtp_name(name)) return mtp_block + mtp;
-  const bool in_mtp = name.starts_with("mtp.L0.");
-  const size_t dot = in_mtp ? 6 : name.find('.', 8);  // "target.L<i>."
-  const std::string block = in_mtp ? mtp_block : "blk." + name.substr(8, dot - 8) + ".";
-  const std::string suffix = name.substr(dot + 1);
-  if (const char* mapped = gguf_dense_layer_name(suffix, "post_attention_norm.weight")) return block + mapped;
-  if (const char* mapped = gguf_gdn_layer_name(suffix)) return block + mapped;
-  throw std::out_of_range("no GGUF name for " + name);
+  constexpr std::string_view mtp_layer = "mtp.L0.";
+  constexpr const char* post_norm = "post_attention_norm.weight";
+  if (const char* mtp = gguf_mtp_name(name)) return gguf_mtp_block(layers, companion) + mtp;
+  if (name.starts_with(mtp_layer))
+    return gguf_block_tensor(gguf_mtp_block(layers, companion), name.substr(mtp_layer.size()), post_norm);
+  return gguf_tensor_name(name, post_norm, kGgufGdnLayer);
 }
 
 void validate_config(const Config& f) {
@@ -231,12 +227,8 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
   gguf_ = c.gguf;
   layers_ = c.layers;
 
-  drafters::TargetSpec target{};
-  target.arch = file.arch();
-  target.hidden = c.hidden;
-  target.vocab = c.vocab;
-  target.layers = c.layers;
-  target.gguf = c.gguf;
+  drafters::TargetSpec target{
+      .arch = file.arch(), .hidden = c.hidden, .vocab = c.vocab, .layers = c.layers, .gguf = c.gguf};
 
   drafters::MtpHooks mtp_hooks{};
   mtp_hooks.embedded = c.mtp;
@@ -270,15 +262,11 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
   }
   mtp_companion_ = drafters_reg_.mtp_companion();
   std::vector<Drafter> drafters;
-  if (!choose_drafters(o, drafters_reg_.sources(), &drafters, err)) return false;
-  drafters_reg_.validate_selected(file, drafters, target);
-  if (!tables_.set_activations(o.activations, declared_activations(file), o.fp4_inputs, err)) return false;
+  if (!choose(file, o, target, &drafters, err)) return false;
   Tables& T = tables_;
   const auto nf = name_fn();
   embed_ = T.embed_block(c.hidden, c.vocab, nf);
   head_ = T.head_block(c.hidden, c.vocab, embed_, one(), c.eps, nf);
-  target.embed = embed_;
-  target.head = head_;
   // A PEFT adapter given beside the model (--lora): Hugging Face's rows (each head's gate rows after its q rows, a
   // key head's value heads side by side), which the blocks say for the backend to read as it reads the weights.
   const CompanionLora peft = find_lora(file,
@@ -321,11 +309,7 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
     f.lora[1] = T.lora(peft, p + "mlp.up", c.inter, H);
     f.lora[2] = T.lora(peft, p + "mlp.down", H, c.inter);
   }
-  for (Drafter kind : drafters) {
-    DrafterReach reach;
-    const int blk = drafters_reg_.attach(kind, file, T, target, &mtp_hooks, &reach);
-    add_drafter(kind, blk, reach);
-  }
+  attach(drafters, file, target, &mtp_hooks);
   build_vision(file, c);
   finish(c.hidden, c.vocab);
   init_decoder_tree("qwen35", mixer_, mlp_, /*paged_copy=*/true, /*require_kv_geometry=*/false);

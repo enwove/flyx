@@ -1207,8 +1207,7 @@ bool Scheduler::launch_rounds() {
           },
           [&](size_t i) { gen_at(i)->launched(batch_nr_[i]); },
           [&](size_t i) {
-            gen_at(i)->launch_failed(api->last_error(),
-                                     last_launch_rc == FLYX_ERR_OOM || last_launch_rc == FLYX_ERR_HOST_OOM);
+            gen_at(i)->launch_failed(api->last_error(), flyx_is_oom(last_launch_rc));
           });
       dec_ok = fl.published;
       dec_err = fl.publish_error;

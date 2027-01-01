@@ -98,13 +98,13 @@ Named by_name(const flyx_model_desc& d, int n_layers, bool routed) {
     if (layer < n_layers) {
       Named::Layer& l = n.layers[size_t(layer)];
       const bool bank = has(name, "_exps.");
-      (bank ? l.experts : l.dense) += bank ? models::common::tensor_bytes(d, w) : packed;
+      (bank ? l.experts : l.dense) += bank ? interfaces::op_sizing::tensor_bytes(d, w) : packed;
       l.attention |= has(name, "indexer.");
       l.dense_ffn |= name == "ffn_up.weight";
     } else if (layer == n_layers) {
       n.drafter_names.insert(name);
       if (routed && has(name, "_exps.")) {
-        n.drafter_experts += models::common::tensor_bytes(d, w);
+        n.drafter_experts += interfaces::op_sizing::tensor_bytes(d, w);
         continue;
       }
       const bool of_layer = (name.starts_with("ffn_") && name != "ffn_pre_exp_norm.weight") || has(name, "exp_probs_b");

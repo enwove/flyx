@@ -1,10 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// An open-addressed hash table in one allocation: the tokenizer's tokens by their text, its merges by their pair, the
-// pieces it met before.
+// An open-addressed hash table in one allocation: a vocabulary's tokens by their text, its merges by their pair, the
+// pieces a tokenizer met before.
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <bit>
 #include <cstddef>
 #include <vector>
@@ -60,20 +59,21 @@ class FlatTable {
     }
   }
 
-  // The table of n entries, entry(i) the i-th; of those that are the `same`, the first.  A vocabulary's table is
-  // larger than the caches: each entry's slot is asked of memory some entries before it is written.
+  // The table of n entries, entry(i) the i-th; of those that are the `same`, the first.
   template <class Entry, class Same>
   void build(size_t n, Entry&& entry, Same&& same) {
-    constexpr size_t kAhead = 16;
     clear();
     reserve(n);
-    std::array<Slot, kAhead> next;
-    for (size_t i = 0; i < n + kAhead; ++i) {
-      Slot& turn = next[i % kAhead];
-      if (!turn.empty()) insert(turn, [&](const Slot& s) { return same(s, turn); });
-      turn = i < n ? entry(i) : Slot{};
-      if (i < n) prefetch_write(&slots_[turn.hash() & mask_]);
-    }
+    look_ahead(
+        n,
+        [&](size_t i) {
+          const Slot s = entry(i);
+          prefetch_write(&slots_[s.hash() & mask_]);
+          return s;
+        },
+        [&](size_t, const Slot& s) {
+          if (!s.empty()) insert(s, [&](const Slot& o) { return same(o, s); });
+        });
   }
 
  private:

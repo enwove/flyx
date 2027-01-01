@@ -163,6 +163,9 @@ bool require_auth(const Server& s, const httplib::Request& req, httplib::Respons
 bool require_access(const Server& s, const httplib::Request& req, httplib::Response& res, Access level,
                     const char* what);
 bool parse_json_object(const httplib::Request& req, httplib::Response& res, ojson* out, bool anthropic = false);
+// What every generating endpoint does first: require_auth, then parse_json_object.
+bool read_body(const Server& s, const httplib::Request& req, httplib::Response& res, ojson* body,
+               bool anthropic = false);
 
 // Query parameter parsers backed by apps::parse_whole / apps::parse_seed (falling back to dflt if absent/non-numeric).
 int query_int(const httplib::Request& req, const char* name, int dflt, int lo, int hi);

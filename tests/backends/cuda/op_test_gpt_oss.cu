@@ -811,12 +811,8 @@ void attention_case(int nh, int nkv, int hd, int base, int R, int window, int ri
     for (int h = 0; h < nh; ++h) {
       const int pos = base + r, from = window > 0 ? std::max(0, pos + 1 - window) : 0;
       double* o = &want[(size_t(r) * nh + h) * hd];
-      if (sinks)
-        ops::attend_range_sink(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), from, pos + 1, nkv, hd,
-                               h / (nh / nkv), scale, sink[size_t(h)], o);
-      else
-        ops::attend_range(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), from, pos + 1, nkv, hd, h / (nh / nkv),
-                          scale, o);
+      ops::attend_range(&q[(size_t(r) * nh + h) * hd], K.data(), V.data(), from, pos + 1, nkv, hd, h / (nh / nkv),
+                        scale, o, sinks ? sink[size_t(h)] : -INFINITY);
     }
   const int slots = ring > 0 ? ring : T;
   std::vector<kv16> k16(size_t(slots) * nkv * hd), v16(size_t(slots) * nkv * hd);
@@ -935,11 +931,8 @@ void flash_pipe_case(int base, int R, int window, int ring, bool sinks, bool gat
       for (int h = 0; h < nh; ++h) {
         const double* qr = &q[(size_t(r) * nh + h) * hd];
         double* o = &want[(i * nh + h) * hd];
-        if (sinks)
-          ops::attend_range_sink(qr, K.data(), V.data(), from, pos + 1, nkv, hd, h / (nh / nkv), scale,
-                                 sink[size_t(h)], o);
-        else
-          ops::attend_range(qr, K.data(), V.data(), from, pos + 1, nkv, hd, h / (nh / nkv), scale, o);
+        ops::attend_range(qr, K.data(), V.data(), from, pos + 1, nkv, hd, h / (nh / nkv), scale, o,
+                          sinks ? sink[size_t(h)] : -INFINITY);
         if (gated)
           for (int d = 0; d < hd; ++d) o[d] *= ops::sigmoid(gate[(size_t(r) * nh + h) * hd + d]);
       }

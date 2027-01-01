@@ -239,38 +239,44 @@ class UnifiedExecutionLoop {
   uint64_t metrics_ingested() const { return metrics_ingested_; }
 
  private:
-  struct SteadyDecodeCache {
-    bool valid = false;
-    uint64_t state_epoch = 0;
-    uint64_t allocator_epoch = 0;
-    uint64_t inputs_version = 0;
-    uint64_t session_layout_hash = 0;
-    bool active_kv_indexed = false;
-    uint64_t last_decode_resident_hash = 0;
-    uint64_t speeds_version = 0;
-    uint64_t heat_version = 0;
-    uint64_t session_id = 0;
-    int64_t bucket_end = 0;
-    int64_t max_ctx = 0;
-    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
-    int round_width = 0;
-    int widest_round_rows = 0;
-    kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
-    bool kv_draft = false;
-    std::optional<bool> force_kv_indexed;
-    bool speculation = false;
-    bool allow_host_compute = false;
-    bool force_host_compute = false;
-    int expert_group_size = 8;
-    // Scalar-only slice of RuntimeStateSnapshot read by active_decode() + try_active_decode() (no sets/vectors).
-    plan::RuntimeStateSnapshot light_state;
+  // What the engine's state for a decode round follows from (snapshot_state): its epoch, what the allocator published,
+  // and how far the work's session may grow.  The same as at the last round read: that round's state is still the live
+  // one.  (Which layout serves the round is the planner's to say from the rest: UnifiedPlanner::active_decode.)
+  struct SteadyKey {
+    uint64_t state_epoch = 0, allocator_epoch = 0, inputs_version = 0, session_id = 0;
+    int64_t bucket_end = 0, max_ctx = 0;
+    bool operator==(const SteadyKey&) const = default;
   };
-  bool matches_steady_decode(const plan::WorkBatch& work) const;
-  void record_steady_decode(const plan::WorkBatch& work, const plan::RuntimeStateSnapshot& state);
+  struct SteadyDecode {
+    SteadyKey key;
+    plan::RuntimeStateSnapshot state;  // snapshot_state's, without the allocator's sets (fill_snapshot)
+  };
+  std::optional<SteadyKey> steady_key(const plan::WorkBatch& work) const;
+  void keep_steady_state(const plan::WorkBatch& work, plan::RuntimeStateSnapshot state);
+
+  // The active decode layout as a round of `request.work` finds it; `layout` null: it is not the round's.
+  struct ActiveDecode {
+    plan::PlanRequest request;
+    std::shared_ptr<const plan::UnifiedPlan> layout;
+    bool state_read = false;  // `request.state` is the live one, read for this round
+  };
+  ActiveDecode active_decode(const plan::WorkBatch& work);
+  void read_state(ActiveDecode* a) const;
+  // `layout`, already bound, serves `work`: nothing is published.  False: it is bound no more.
+  bool borrow(const plan::UnifiedPlan& layout, const plan::WorkBatch& work, const plan::RuntimeStateSnapshot& state,
+              PreparedExecution* out);
+  bool launch_active(ActiveDecode* a, PreparedExecution* out);
+
   // What bound_decode reads of `work`: the live state, the bound layout's identity for the work's session.
   plan::PlanRequest bound_request(const plan::WorkBatch& work);
-  PreparedStep prepare(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits,
-                       PrefillPreview* preview, bool launch_only);
+  // The start of every prepare: the binding at the work's position and flags, the queued speeds taken in.
+  void begin_step(const plan::WorkBatch& work);
+  // prepare_step past begin_step.  `live`: the state, where it is read already.
+  PreparedStep solve_step(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits,
+                          PrefillPreview* preview, std::optional<plan::RuntimeStateSnapshot> live);
+  // Its stages past the solve; what a stage refuses (empty: nothing).
+  std::string split_prompt(plan::PlanRequest* req, PreparedStep* step);
+  void publish(const plan::PlanRequest& req, PreparedStep* step);
   // `pass` is one of `split`'s at `work`'s rows and position, of a solved prompt plan, on a bound loop.
   bool pass_matches(const plan::WorkBatch& work, const plan::UnifiedPlan& solved, const plan::PrefillPass& pass,
                     const plan::PrefillPassSplit& split) const;
@@ -280,7 +286,7 @@ class UnifiedExecutionLoop {
                                        const interfaces::BoundModelTree& bound) const;
   LoopContext ctx_;
   interfaces::BoundModelTree bound_model_;
-  SteadyDecodeCache steady_decode_;
+  std::optional<SteadyDecode> steady_decode_;
   DecodeCadenceController decode_cadence_;
   double prompt_join_ms_ = -1.0;
   uint64_t bound_layout_joins_ = 0;

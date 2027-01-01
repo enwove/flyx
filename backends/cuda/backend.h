@@ -2477,51 +2477,22 @@ struct flyx_seq {
   // (runtime/tiers.cpp).
   void* host_arena_alloc(size_t bytes);
   void release_host_pages();  // runtime/tiers.cpp
+  // `bytes` of zeroed page-locked host memory: of the host arena where it has the room, else an allocation of its own
+  // under `flags`, freed with host_allocs.  Dry: counted for the arena.
+  void* host_piece(size_t bytes, unsigned flags);
   // Small pinned host staging, mapped into the device's address space (a kernel writes the result ring there:
   // ring_publish); not counted in dry_host_bytes; freed with host_allocs.
   template <class T>
   T* pinned_alloc(size_t n) {
-    const size_t bytes = flyx::cuda::size_mul(n, sizeof(T));
-    const size_t aligned = flyx::cuda::checkpoint_align(bytes);
-    if (dry) {
-      arena_host_bytes = flyx::cuda::size_add(arena_host_bytes, aligned);
-      return reinterpret_cast<T*>(uintptr_t(256));
-    }
-    if (bytes == 0) return nullptr;
-    if (host_arena && aligned <= host_arena_cap - host_arena_off) {
-      unsigned char* p = host_arena + host_arena_off;
-      host_arena_off += aligned;
-      return reinterpret_cast<T*>(p);  // zeroed once with the arena
-    }
-    void* p = nullptr;
-    host_allocs.reserve(host_allocs.size() + 1);
-    CK(flyx::cuda::cuda_alloc_pinned(&p, bytes, cudaHostAllocMapped));
-    host_allocs.push_back(p);
-    return static_cast<T*>(p);
+    return static_cast<T*>(host_piece(flyx::cuda::size_mul(n, sizeof(T)), cudaHostAllocMapped));
   }
   // Page-locked host memory, zeroed: state the session copies to and from the device now and then and no kernel
   // reads in a round (the checkpoints). Not in dry_bytes (the device's budget).
   template <class T>
   T* host_alloc(size_t n) {
     const size_t bytes = flyx::cuda::size_mul(n, sizeof(T));
-    const size_t aligned = flyx::cuda::checkpoint_align(bytes);
-    if (dry) {
-      dry_host_bytes = flyx::cuda::size_add(dry_host_bytes, aligned);
-      arena_host_bytes = flyx::cuda::size_add(arena_host_bytes, aligned);
-      return reinterpret_cast<T*>(uintptr_t(256));
-    }
-    if (bytes == 0) return nullptr;
-    if (host_arena && aligned <= host_arena_cap - host_arena_off) {
-      unsigned char* p = host_arena + host_arena_off;
-      host_arena_off += aligned;
-      return reinterpret_cast<T*>(p);  // zeroed once with the arena
-    }
-    void* p = nullptr;
-    host_allocs.reserve(host_allocs.size() + 1);
-    CK(flyx::cuda::cuda_alloc_pinned(&p, bytes, cudaHostAllocDefault));
-    std::memset(p, 0, bytes);
-    host_allocs.push_back(p);
-    return static_cast<T*>(p);
+    if (dry) dry_host_bytes = flyx::cuda::size_add(dry_host_bytes, flyx::cuda::checkpoint_align(bytes));
+    return static_cast<T*>(host_piece(bytes, cudaHostAllocDefault));
   }
   template <class T>
   T* alloc(size_t n, const std::source_location& where = std::source_location::current()) {

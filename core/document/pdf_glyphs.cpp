@@ -4,7 +4,12 @@
 #include <algorithm>
 #include <array>
 
+#include "core/interfaces/hex_digit.h"
+
 namespace flyx::document::pdf {
+
+using interfaces::hex_digit;
+
 namespace {
 
 // WinAnsiEncoding's 0x80-0x9F (Windows code page 1252); the rest of it is Latin-1.
@@ -109,13 +114,6 @@ constexpr Named kNames[] = {
     {"lambda", 0x03bb}, {"nu", 0x03bd}, {"xi", 0x03be}, {"omicron", 0x03bf}, {"pi", 0x03c0}, {"rho", 0x03c1},
     {"sigma1", 0x03c2}, {"sigma", 0x03c3}, {"tau", 0x03c4}, {"upsilon", 0x03c5}, {"phi", 0x03c6}, {"chi", 0x03c7},
     {"psi", 0x03c8}, {"omega", 0x03c9}};
-
-int hex_digit(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  return -1;
-}
 
 bool scalar(uint32_t cp) { return cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff); }
 

@@ -4,7 +4,7 @@
 #include <cstring>
 #include <mutex>
 
-#include "core/tokenizer/text_hash.h"
+#include "core/text_hash.h"
 
 namespace flyx {
 

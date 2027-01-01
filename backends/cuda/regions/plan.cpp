@@ -100,104 +100,81 @@ const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err
 // with 8-bit inputs take them from the producers in 8 bits, rounded once from the float32 values, a
 // warp a group of 32: the gated norm's heads must be whole groups.  (The attention's output for them stays float32
 // and is staged: attention.cpp.)
-bool fused_attn(const flyx_bmodel*, const Block& blk) {
-  const auto* a = std::get_if<AttnBlock>(&blk);
-  return a && a->hidden % 64 == 0 && a->nh * a->hd % 64 == 0;
+bool producers_fit(const flyx_bmodel*, const AttnBlock& a) { return a.hidden % 64 == 0 && a.nh * a.hd % 64 == 0; }
+bool producers_fit(const flyx_bmodel*, const GdnBlock& g) {
+  if (g.hidden % 64 != 0 || g.v_width() % 64 != 0) return false;
+  return !g.w_out.q8_inputs() || (g.gd.ssm ? g.v_width() / g.gd.nk : g.gd.dv) % 32 == 0;  // Mamba-2: its norm's
 }
-bool fused_gdn(const flyx_bmodel*, const Block& blk) {
-  const auto* g = std::get_if<GdnBlock>(&blk);
-  if (!g || g->hidden % 64 != 0 || g->v_width() % 64 != 0) return false;
-  return !g->w_out.q8_inputs() || (g->gd.ssm ? g->v_width() / g->gd.nk : g->gd.dv) % 32 == 0;  // Mamba-2: its norm's
+bool producers_fit(const flyx_bmodel*, const MlpBlock& f) { return f.hidden % 64 == 0 && f.inter % 64 == 0; }
+bool producers_fit(const flyx_bmodel*, const RelAttnBlock& r) { return (r.nh * r.hd) % 64 == 0; }
+bool producers_fit(const flyx_bmodel* m, const MtpBlock& t) {
+  const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(t.mlp)]);
+  return block<AttnBlock>(m, t.attn).hidden % 64 == 0 &&
+         (f ? producers_fit(m, *f) : std::holds_alternative<MoeBlock>(m->blocks[size_t(t.mlp)]));
 }
-bool fused_mlp(const flyx_bmodel*, const Block& blk) {
-  const auto* f = std::get_if<MlpBlock>(&blk);
-  return f && f->hidden % 64 == 0 && f->inter % 64 == 0;
-}
-bool fused_mtp_draft(const flyx_bmodel* m, const Block& blk) {
-  const auto* t = std::get_if<MtpBlock>(&blk);
-  if (!t) return false;
-  const auto& a = block<AttnBlock>(m, t->attn);
-  if (const auto* f = std::get_if<MlpBlock>(&m->blocks[size_t(t->mlp)]))
-    return a.hidden % 64 == 0 && f->hidden % 64 == 0 && f->inter % 64 == 0;
-  return std::holds_alternative<MoeBlock>(m->blocks[size_t(t->mlp)]) && a.hidden % 64 == 0;
-}
-bool fused_mtp_context(const flyx_bmodel* m, const Block& blk) {
-  const auto* t = std::get_if<MtpBlock>(&blk);
-  return t && block<AttnBlock>(m, t->attn).hidden % 64 == 0;
-}
-bool fused_dflash_draft(const flyx_bmodel*, const Block& blk) {
-  const auto* d = std::get_if<DFlashBlock>(&blk);
-  return d && d->inter % 64 == 0;
-}
-bool fused_dflash_context(const flyx_bmodel*, const Block& blk) {
-  const auto* d = std::get_if<DFlashBlock>(&blk);
-  return d && d->hidden % 64 == 0;
-}
-bool fused_rel_attn(const flyx_bmodel*, const Block& blk) {
-  const auto* r = std::get_if<RelAttnBlock>(&blk);
-  return r && (r->nh * r->hd) % 64 == 0;
-}
-bool fused_moe(const flyx_bmodel*, const Block& blk) { return std::holds_alternative<MoeBlock>(blk); }
-bool fused_hc(const flyx_bmodel*, const Block& blk) { return std::holds_alternative<HcBlock>(blk); }
-bool fused_ple(const flyx_bmodel*, const Block& blk) { return std::holds_alternative<PleBlock>(blk); }
-bool fused_eagle4_draft(const flyx_bmodel*, const Block& blk) {
-  const auto* e = std::get_if<Eagle4Block>(&blk);
-  return e && e->hidden % 64 == 0 && e->mlp.inter % 64 == 0;
-}
-bool fused_kv_shared_mtp_draft(const flyx_bmodel* m, const Block& blk) {
-  const auto* g = std::get_if<KvSharedMtpBlock>(&blk);
-  if (!g || g->hidden % 64) return false;
-  for (int j = 0; j < g->layers; ++j)
-    if (block<MlpBlock>(m, g->first_layer + 2 * j + 1).inter % 64) return false;
+bool producers_fit(const flyx_bmodel*, const DFlashBlock& d) { return d.inter % 64 == 0; }
+bool producers_fit(const flyx_bmodel*, const Eagle4Block& e) { return e.hidden % 64 == 0 && e.mlp.inter % 64 == 0; }
+bool producers_fit(const flyx_bmodel* m, const KvSharedMtpBlock& g) {
+  if (g.hidden % 64) return false;
+  for (int j = 0; j < g.layers; ++j)
+    if (block<MlpBlock>(m, g.first_layer + 2 * j + 1).inter % 64) return false;
   return true;
 }
-bool fused_dspark_draft(const flyx_bmodel*, const Block& blk) {
-  const auto* d = std::get_if<DSparkBlock>(&blk);
-  return d && d->hidden % 64 == 0 && d->inter % 64 == 0;
-}
+bool producers_fit(const flyx_bmodel*, const DSparkBlock& d) { return d.hidden % 64 == 0 && d.inter % 64 == 0; }
+bool producers_fit(const flyx_bmodel*, const MoeBlock&) { return true; }
+bool producers_fit(const flyx_bmodel*, const HcBlock&) { return true; }
+bool producers_fit(const flyx_bmodel*, const PleBlock&) { return true; }
+// A drafter's context step reads the rows the target staged, whatever its own MLP's width.
+bool context_fits(const flyx_bmodel* m, const MtpBlock& t) { return block<AttnBlock>(m, t.attn).hidden % 64 == 0; }
+bool context_fits(const flyx_bmodel*, const DFlashBlock& d) { return d.hidden % 64 == 0; }
 
 // RegionImpl (backend.h) lists an implementation; the table below is what resolve() picks from.
 const RegionImpl kGeneric = {0, "generic", 1 << 30, nullptr, run_node};
+// The region of a T with its producers fused, where the block's shape lets them: `Run` is the layer's own function,
+// or takes the node too.
+template <int Kind, class T, auto Run>
+constexpr RegionImpl fused(const char* name = "fused producers") {
+  return {Kind, name, 1 << 30,
+          [](const flyx_bmodel* m, const Block& blk) {
+            const T* b = std::get_if<T>(&blk);
+            if constexpr (Kind == FLYX_NODE_CONTEXT) return b && context_fits(m, *b);
+            else return b && producers_fit(m, *b);
+          },
+          [](const Pass& ps, const flyx_node& n, const Block* blk) {
+            const T& b = std::get<T>(*blk);
+            if constexpr (std::is_invocable_v<decltype(Run), const Pass&, const flyx_node&, const T&>) Run(ps, n, b);
+            else Run(ps, b, true);
+          }};
+}
 const RegionImpl kOverrides[] = {
-    {FLYX_NODE_RUN, "fused producers", 1 << 30, fused_gdn,
-     [](const Pass& ps, const flyx_node&, const Block* b) { gdn_layer(ps, std::get<GdnBlock>(*b), true); }},
-    {FLYX_NODE_RUN, "fused producers", 1 << 30, fused_attn,
-     [](const Pass& ps, const flyx_node&, const Block* b) { attn_layer(ps, std::get<AttnBlock>(*b), true); }},
-    {FLYX_NODE_RUN, "fused producers", 1 << 30, fused_rel_attn,
-     [](const Pass& ps, const flyx_node&, const Block* b) { rel_attn_layer(ps, std::get<RelAttnBlock>(*b), true); }},
-    {FLYX_NODE_RUN, "fused producers", 1 << 30, fused_mlp,
-     [](const Pass& ps, const flyx_node&, const Block* b) { mlp_layer(ps, std::get<MlpBlock>(*b), true); }},
-    {FLYX_NODE_RUN, "fused SiTU", 1 << 30, fused_moe,
-     [](const Pass& ps, const flyx_node&, const Block* b) { moe_layer(ps, std::get<MoeBlock>(*b), true); }},
-    {FLYX_NODE_RUN, "fused hc", 1 << 30, fused_hc,
-     [](const Pass& ps, const flyx_node&, const Block* b) { hc_layer(ps, std::get<HcBlock>(*b), true); }},
-    {FLYX_NODE_RUN, "fused ple", 1 << 30, fused_ple,
-     [](const Pass& ps, const flyx_node&, const Block* b) { ple_layer(ps, std::get<PleBlock>(*b), true); }},
-    {FLYX_NODE_DRAFT, "fused producers", 1 << 30, fused_mtp_draft,
-     [](const Pass& ps, const flyx_node& n, const Block* b) {
-       mtp_draft(ps, std::get<MtpBlock>(*b), n.arg0, true);
-     }},
-    {FLYX_NODE_DRAFT, "fused producers", 1 << 30, fused_dflash_draft,
-     [](const Pass& ps, const flyx_node& n, const Block* b) {
-       draft_block(ps.s, std::get<DFlashBlock>(*b), n.arg0, ps.v.L, n.arg1 == FLYX_DRAFT_TREE, true);
-     }},
-    {FLYX_NODE_DRAFT, "fused producers", 1 << 30, fused_eagle4_draft,
-     [](const Pass& ps, const flyx_node& n, const Block* b) {
-       if (n.arg1 == FLYX_DRAFT_TREE) eagle4_draft_tree(ps.s, std::get<Eagle4Block>(*b), n.arg0, ps.v.L, true);
-       else eagle4_draft(ps.s, std::get<Eagle4Block>(*b), n.arg0, ps.v.L, true);
-     }},
-    {FLYX_NODE_DRAFT, "fused producers", 1 << 30, fused_kv_shared_mtp_draft,
-     [](const Pass& ps, const flyx_node& n, const Block* b) {
-       kv_shared_mtp_draft(ps.s, std::get<KvSharedMtpBlock>(*b), n.arg0, ps.v.L, true);
-     }},
-    {FLYX_NODE_DRAFT, "fused producers", 1 << 30, fused_dspark_draft,
-     [](const Pass& ps, const flyx_node& n, const Block* b) {
-       dspark_draft(ps.s, std::get<DSparkBlock>(*b), n.arg0, ps.v.L, true);
-     }},
-    {FLYX_NODE_CONTEXT, "fused producers", 1 << 30, fused_mtp_context,
-     [](const Pass& ps, const flyx_node&, const Block* b) { mtp_context(ps, std::get<MtpBlock>(*b), true); }},
-    {FLYX_NODE_CONTEXT, "fused producers", 1 << 30, fused_dflash_context,
-     [](const Pass& ps, const flyx_node&, const Block* b) { draft_context(ps, std::get<DFlashBlock>(*b), true); }},
+    fused<FLYX_NODE_RUN, GdnBlock, gdn_layer>(),
+    fused<FLYX_NODE_RUN, AttnBlock, attn_layer>(),
+    fused<FLYX_NODE_RUN, RelAttnBlock, rel_attn_layer>(),
+    fused<FLYX_NODE_RUN, MlpBlock, mlp_layer>(),
+    fused<FLYX_NODE_RUN, MoeBlock, moe_layer>("fused SiTU"),
+    fused<FLYX_NODE_RUN, HcBlock, hc_layer>("fused hc"),
+    fused<FLYX_NODE_RUN, PleBlock, ple_layer>("fused ple"),
+    fused<FLYX_NODE_DRAFT, MtpBlock,
+          [](const Pass& ps, const flyx_node& n, const MtpBlock& b) { mtp_draft(ps, b, n.arg0, true); }>(),
+    fused<FLYX_NODE_DRAFT, DFlashBlock,
+          [](const Pass& ps, const flyx_node& n, const DFlashBlock& b) {
+            draft_block(ps.s, b, n.arg0, ps.v.L, n.arg1 == FLYX_DRAFT_TREE, true);
+          }>(),
+    fused<FLYX_NODE_DRAFT, Eagle4Block,
+          [](const Pass& ps, const flyx_node& n, const Eagle4Block& b) {
+            if (n.arg1 == FLYX_DRAFT_TREE) eagle4_draft_tree(ps.s, b, n.arg0, ps.v.L, true);
+            else eagle4_draft(ps.s, b, n.arg0, ps.v.L, true);
+          }>(),
+    fused<FLYX_NODE_DRAFT, KvSharedMtpBlock,
+          [](const Pass& ps, const flyx_node& n, const KvSharedMtpBlock& b) {
+            kv_shared_mtp_draft(ps.s, b, n.arg0, ps.v.L, true);
+          }>(),
+    fused<FLYX_NODE_DRAFT, DSparkBlock,
+          [](const Pass& ps, const flyx_node& n, const DSparkBlock& b) {
+            dspark_draft(ps.s, b, n.arg0, ps.v.L, true);
+          }>(),
+    fused<FLYX_NODE_CONTEXT, MtpBlock, mtp_context>(),
+    fused<FLYX_NODE_CONTEXT, DFlashBlock, draft_context>(),
 };
 
 bool generic_impl(const RegionImpl* r) { return r == &kGeneric; }

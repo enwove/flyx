@@ -52,7 +52,6 @@
 #include "core/exec/telemetry.h"
 #include "core/hub/hub.h"
 #include "core/modelfile/modelfile.h"
-#include "core/modelfile/safetensors_write.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/plan/hand_plan_export.h"
@@ -783,6 +782,23 @@ ExpertCacheUse expert_cache_since(const flyx_expert_cache_stats& a, const flyx_e
   return {b.rounds - a.rounds, b.hits - a.hits, b.fills - a.fills, b.mapped - a.mapped};
 }
 
+// What both kinds of bench record say of one reply.
+nlohmann::json reply_record(const GenerateResult& res) {
+  const flyx_usage& u = res.usage;
+  return {{"prompt_tokens", u.prompt_tokens},
+          {"plan_ms", res.plan_ms},
+          {"prefill_ms", std::max(0.0, u.prefill_ms - res.plan_ms)},
+          {"new_tokens", u.new_tokens},
+          {"decode_ms", u.decode_ms},
+          {"rounds", u.rounds},
+          {"drafted", u.drafted},
+          {"accepted_drafts", u.accepted_drafts},
+          {"drafter_rounds", res.drafter_rounds},
+          {"round_choices", res.round_choices},
+          {"round_accepted", res.round_accepted},
+          {"lookup_rounds", res.lookup_rounds}};
+}
+
 // What both kinds of bench record start with.
 nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
   std::vector<std::string> round_names;
@@ -1016,35 +1032,24 @@ int cmd_bench_prompts(const Args& a) {
       const int at = u.prompt_tokens + u.new_tokens;
       for (size_t k = 0; k < e->widths().size(); ++k) learned.push_back(costs->cost(k, at));
     }
-    lines.push_back(nlohmann::json{{"i", i},
-                                   {"request_started_unix_s", request_started_s},
-                                   {"request_finished_unix_s", request_finished_s},
-                                   {"prompt_tokens", u.prompt_tokens},
-                                   {"plan_ms", res.plan_ms},
-                                   {"prefill_ms", std::max(0.0, u.prefill_ms - res.plan_ms)},
-                                   {"prefill_chunk", gen.prefill_chunk_override > 0 ? gen.prefill_chunk_override
-                                                                                    : e->prefill_chunk()},
-                                   {"prefix_reuse", gen.prefix_reuse},
-                                   {"uniform_decode_experts", gen.uniform_decode_experts},
-                                   {"new_tokens", u.new_tokens},
-                                   {"decode_ms", u.decode_ms},
-                                   {"rounds", u.rounds},
-                                   {"drafted", u.drafted},
-                                   {"accepted_drafts", u.accepted_drafts},
-                                   {"drafter_rounds", res.drafter_rounds},
-                                   {"round_choices", res.round_choices},
-                                   {"round_accepted", res.round_accepted},
-                                   {"lookup_rounds", res.lookup_rounds},
-                                   {"round_ms_learned", learned},
-                                   {"round_detail_rows_accepted_tokens_round_tookms_intervalms", round_detail},
-                                   {"finish", finish_reason},
-                                   {"prompt_ids", gen.prompt},
-                                   {"ids", ids},
-                                   {"trace", steps},
-                                   {"expert_cache", {{"plans", use.plans}, {"on_gpu", use.on_gpu},
-                                                     {"copied", use.copied}, {"in_place", use.in_place}}},
-                                   {"trace_ms", steps_ms}}
-                        .dump());
+    nlohmann::json line = reply_record(res);
+    line.update({{"i", i},
+                 {"request_started_unix_s", request_started_s},
+                 {"request_finished_unix_s", request_finished_s},
+                 {"prefill_chunk",
+                  gen.prefill_chunk_override > 0 ? gen.prefill_chunk_override : e->prefill_chunk()},
+                 {"prefix_reuse", gen.prefix_reuse},
+                 {"uniform_decode_experts", gen.uniform_decode_experts},
+                 {"round_ms_learned", learned},
+                 {"round_detail_rows_accepted_tokens_round_tookms_intervalms", round_detail},
+                 {"finish", finish_reason},
+                 {"prompt_ids", gen.prompt},
+                 {"ids", ids},
+                 {"trace", steps},
+                 {"expert_cache", {{"plans", use.plans}, {"on_gpu", use.on_gpu},
+                                   {"copied", use.copied}, {"in_place", use.in_place}}},
+                 {"trace_ms", steps_ms}});
+    lines.push_back(line.dump());
   }
   return finish("");
 }
@@ -1092,18 +1097,7 @@ int cmd_bench(const Args& a) {
     tok += std::max(0, u.new_tokens - 1);
     ms += u.decode_ms;
     rounds += u.rounds;
-    record["prompts"].push_back({{"prompt_tokens", u.prompt_tokens},
-                                 {"plan_ms", res.plan_ms},
-                                 {"prefill_ms", std::max(0.0, u.prefill_ms - res.plan_ms)},
-                                 {"new_tokens", u.new_tokens},
-                                 {"decode_ms", u.decode_ms},
-                                 {"rounds", u.rounds},
-                                 {"drafted", u.drafted},
-                                 {"accepted_drafts", u.accepted_drafts},
-                                 {"drafter_rounds", res.drafter_rounds},
-                                 {"round_choices", res.round_choices},
-                                 {"round_accepted", res.round_accepted},
-                                 {"lookup_rounds", res.lookup_rounds}});
+    record["prompts"].push_back(reply_record(res));
     record["device_after"] = print_device(*e, "after ");
   }
   // CPU time of the whole run (prefill and the requests' setup included), charged to the rounds.
@@ -1303,29 +1297,16 @@ int cmd_capture(const Args& a) {
   if (!res.capture) return std::fprintf(stderr, "error: activation capture produced no result\n"), 1;
 
   const ActivationCapturePlan& plan = *res.capture;
-  const std::vector<CapturedTensorView> views = plan.views();
-  std::vector<modelfile::SafetensorsF32Tensor> st_tensors;
-  st_tensors.reserve(views.size());
-  for (const CapturedTensorView& v : views) {
-    st_tensors.push_back({v.name, {v.rows, v.cols}, v.data, v.count});
-  }
-  std::map<std::string, std::string> meta;
-  meta["prompt_tokens"] = std::to_string(res.usage.prompt_tokens);
-  meta["reused_tokens"] = std::to_string(res.usage.reused_tokens);
-  meta["positions"] = ojson(plan.positions).dump();
-  meta["model"] = a.model;
-  meta["lora"] = a.engine.lora_file;
   std::string bytes, err;
-  if (!modelfile::serialize_safetensors_f32(st_tensors, meta, &bytes, &err)) {
-    return std::fprintf(stderr, "error: %s\n", err.empty() ? "failed to serialize safetensors" : err.c_str()), 1;
-  }
+  if (!plan.to_safetensors(res.usage.prompt_tokens, res.usage.reused_tokens, a.model, a.engine.lora_file, &bytes, &err))
+    return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
 
   std::ofstream ofs(os::to_path(a.out_file), std::ios::binary);
   ofs.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
   ofs.close();
   if (!ofs) return std::fprintf(stderr, "error: cannot write %s\n", a.out_file.c_str()), 1;
   std::fprintf(stderr, "captured %zu tensors (%zu positions, %d prompt tokens, %d reused) -> %s\n",
-               views.size(), plan.positions.size(), res.usage.prompt_tokens, res.usage.reused_tokens,
+               plan.views().size(), plan.positions.size(), res.usage.prompt_tokens, res.usage.reused_tokens,
                a.out_file.c_str());
   return 0;
 }

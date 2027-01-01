@@ -11,6 +11,7 @@
 #include <string_view>
 #include <tuple>
 
+#include "core/interfaces/hex_digit.h"
 #include "core/modelfile/modelfile.h"
 #include "utf8proc.h"
 
@@ -103,17 +104,11 @@ std::string url_path(const std::string& p) { return url_encode(p, true); }
 std::string url_query(const std::string& s) { return url_encode(s, false); }
 
 std::string url_decode(const std::string& s) {
-  auto hex_val = [](char c) -> int {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-  };
   std::string out;
   out.reserve(s.size());
   for (size_t i = 0; i < s.size(); ++i) {
     if (s[i] == '%' && i + 2 < s.size()) {
-      const int hi = hex_val(s[i + 1]), lo = hex_val(s[i + 2]);
+      const int hi = interfaces::hex_digit(s[i + 1]), lo = interfaces::hex_digit(s[i + 2]);
       if (hi >= 0 && lo >= 0) {
         out += char((hi << 4) | lo);
         i += 2;

@@ -1,13 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Prefill-only intermediate activation readout endpoint: POST /v1/activations.
 #include <cstdint>
-#include <map>
 #include <string>
 #include <vector>
 
 #include "apps/flyx-server/server.h"
 #include "core/exec/activations.h"
-#include "core/modelfile/safetensors_write.h"
 
 namespace flyx::server {
 namespace {
@@ -39,9 +37,8 @@ bool parse_sides(const ojson& v, bool* want_in, bool* want_out, std::string* err
 
 void handle_activations(Server* s, const httplib::Request& req, httplib::Response& res) {
   const RequestLog::Arrival arrival;
-  if (!require_auth(*s, req, res)) return;
   ojson body;
-  if (!parse_json_object(req, res, &body)) return;
+  if (!read_body(*s, req, res, &body)) return;
 
   Request in;
   const char* input_what = "prompt";
@@ -185,22 +182,9 @@ void handle_activations(Server* s, const httplib::Request& req, httplib::Respons
     return send_json(res, 200, out);
   }
 
-  std::vector<modelfile::SafetensorsF32Tensor> st_tensors;
-  st_tensors.reserve(views.size());
-  for (const CapturedTensorView& v : views) {
-    st_tensors.push_back({v.name, {v.rows, v.cols}, v.data, v.count});
-  }
-  std::map<std::string, std::string> meta;
-  meta["prompt_tokens"] = std::to_string(prompt_tokens);
-  meta["reused_tokens"] = std::to_string(reused_tokens);
-  meta["positions"] = ojson(plan.positions).dump();
-  meta["model"] = ad.served.name;
-  meta["lora"] = ad.served.sched->lora_file();
   std::string payload;
-  std::string serr;
-  if (!modelfile::serialize_safetensors_f32(st_tensors, meta, &payload, &serr)) {
-    return send_openai_error(res, 500, serr.empty() ? "failed to serialize safetensors payload" : serr, "server_error");
-  }
+  if (!plan.to_safetensors(prompt_tokens, reused_tokens, ad.served.name, ad.served.sched->lora_file(), &payload, &err))
+    return send_openai_error(res, 500, err, "server_error");
   res.status = 200;
   res.set_content(std::move(payload), "application/octet-stream");
 }

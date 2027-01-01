@@ -18,7 +18,6 @@
 #include "core/interfaces/gdn_sizing.h"
 #include "flyx/backend_abi.h"
 #include "flyx/kv_storage.h"
-#include "flyx/kv_storage.h"
 
 namespace flyx::interfaces::op_sizing {
 
@@ -78,6 +77,19 @@ inline uint64_t dense_tensor_bytes(uint64_t elements, flyx_dtype dtype) {
       return uint64_t(std::ceil(double(elements) * dtype_element_bytes(dtype)));
     }
   }
+}
+
+// The bytes weight `w` of `d` holds as stored: its tensor and scales, unpadded; 0 for none.
+inline uint64_t tensor_bytes(const flyx_model_desc& d, int w) {
+  if (w < 0 || w >= d.n_weights) return 0;
+  const flyx_weight& of = d.weights[w];
+  return (of.t ? of.t->nbytes : 0) + (of.scale ? of.scale->nbytes : 0) + (of.scale2 ? of.scale2->nbytes : 0);
+}
+
+// The same of an MoE block's routed experts: gate and up, in one bank or apart, and down.
+inline uint64_t expert_bank_bytes(const flyx_model_desc& d, const flyx_moe_block& e) {
+  const uint64_t in = e.gate_up >= 0 ? tensor_bytes(d, e.gate_up) : tensor_bytes(d, e.gate) + tensor_bytes(d, e.up);
+  return in + tensor_bytes(d, e.down);
 }
 
 // Expected fraction of an expert group touched by `rows` uniformly routed rows (top_k of n_experts).

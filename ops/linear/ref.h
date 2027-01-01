@@ -34,55 +34,50 @@ inline void linear(const double* x, int rows, int K, const flyx_tensor_view* W, 
   }
 }
 
-// linear() of bf16-rounded inputs.
+// linear() of inputs each of whose rows `round(row, K)` rounds first.
+template <typename Round>
+inline void linear_rounded(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y, Round round) {
+  std::vector<double> xr(x, x + size_t(rows) * K);
+  for (int r = 0; r < rows; ++r) round(&xr[size_t(r) * K], K);
+  linear(xr.data(), rows, K, W, N, y);
+}
+
+// Of bf16-rounded inputs.
 inline void linear_a16(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y) {
-  std::vector<double> xr(x, x + size_t(rows) * K);
-  for (auto& v : xr) v = round_bf16(v);
-  linear(xr.data(), rows, K, W, N, y);
+  linear_rounded(x, rows, K, W, N, y, [](double* row, int n) {
+    for (int k = 0; k < n; ++k) row[k] = round_bf16(row[k]);
+  });
 }
 
-// linear() of inputs rounded to bf16 and held as binary16 over each row's scale (round_a16h): GGML block weights.
+// Of inputs rounded to bf16 and held as binary16 over each row's scale (round_a16h): GGML block weights.
 inline void linear_a16h(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y) {
-  std::vector<double> xr(x, x + size_t(rows) * K);
-  for (int r = 0; r < rows; ++r) round_a16h(&xr[size_t(r) * K], K);
-  linear(xr.data(), rows, K, W, N, y);
+  linear_rounded(x, rows, K, W, N, y, round_a16h<double>);
 }
 
-// linear() of inputs rounded as NVFP4 (round_nvfp4): NVFP4 weights whose GEMM takes more than FLYX_MAX_ROWS rows
-// at once (FLYX_ACT_NVFP4_BF16).  K % 16 == 0.
+// Of inputs rounded as NVFP4 (round_nvfp4): NVFP4 weights whose GEMM takes more than FLYX_MAX_ROWS rows at once
+// (FLYX_ACT_NVFP4_BF16).  K % 16 == 0.
 inline void linear_a4(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y) {
-  std::vector<double> xr(x, x + size_t(rows) * K);
-  for (int r = 0; r < rows; ++r) round_nvfp4(&xr[size_t(r) * K], K);
-  linear(xr.data(), rows, K, W, N, y);
+  linear_rounded(x, rows, K, W, N, y, round_nvfp4);
 }
 
-// linear() of inputs rounded to MXFP8 (round_mxfp8): MXFP4 weights asked for it (FLYX_ACT_MXFP8).  K % 32 == 0.
+// Of inputs rounded to MXFP8 (round_mxfp8): MXFP4 weights asked for it (FLYX_ACT_MXFP8).  K % 32 == 0.
 inline void linear_amxfp8(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y) {
-  std::vector<double> xr(x, x + size_t(rows) * K);
-  for (int r = 0; r < rows; ++r) round_mxfp8(&xr[size_t(r) * K], K);
-  linear(xr.data(), rows, K, W, N, y);
+  linear_rounded(x, rows, K, W, N, y, [](double* row, int n) { round_mxfp8(row, n); });
 }
 
-// linear() of inputs rounded to 8-bit integers with a scale per 32 values (round_q8): GGML block weights in every
-// pass when the weight says so (FLYX_ACT_Q8; since ABI 18 rounds too).  Rows whose K is not a multiple of 32
-// (e.g. quantized vision MLPs with padded weights) are zero-padded to a multiple of 32 before rounding.
+// Of inputs rounded to 8-bit integers with a scale per 32 values (round_q8): GGML block weights in every pass when the
+// weight says so (FLYX_ACT_Q8; since ABI 18 rounds too).  Rows whose K is not a multiple of 32 (e.g. quantized vision
+// MLPs with padded weights) are zero-padded to a multiple of 32 before rounding.
 inline void linear_a8(const double* x, int rows, int K, const flyx_tensor_view* W, int N, double* y) {
   const int K_pad = (K + 31) / 32 * 32;
-  std::vector<double> xr(size_t(rows) * K);
-  std::vector<double> padded;
-  if (K_pad != K) padded.assign(static_cast<size_t>(K_pad), 0.0);
+  std::vector<double> padded(static_cast<size_t>(K_pad), 0.0);
   std::vector<int8_t> p(static_cast<size_t>(K_pad));
   std::vector<float> d(static_cast<size_t>(K_pad / 32));
-  for (int r = 0; r < rows; ++r) {
-    const double* row = x + size_t(r) * K;
-    if (K_pad != K) {
-      std::copy(row, row + K, padded.data());
-      row = padded.data();
-    }
-    round_q8(row, K_pad, p.data(), d.data());
-    for (int k = 0; k < K; ++k) xr[size_t(r) * K + k] = double(d[size_t(k / 32)]) * p[size_t(k)];
-  }
-  linear(xr.data(), rows, K, W, N, y);
+  linear_rounded(x, rows, K, W, N, y, [&](double* row, int n) {
+    std::copy(row, row + n, padded.data());
+    round_q8(padded.data(), K_pad, p.data(), d.data());
+    for (int k = 0; k < n; ++k) row[k] = double(d[size_t(k / 32)]) * p[size_t(k)];
+  });
 }
 
 // A low-rank adapter beside a linear (backend_abi.h flyx_lora): y += scale (x a^T) b^T, a [rank, K], b [N, rank];

@@ -195,6 +195,7 @@ add_library(flyx_core STATIC
   core/modelfile/flyx_format.cpp
   core/modelfile/flyx_pack.cpp
   core/modelfile/gguf_format.cpp
+  core/modelfile/gguf_tokenizer.cpp
   core/modelfile/drafter_dir.cpp
   core/modelfile/peft_dir.cpp
   core/tokenizer/added_tokens.cpp
@@ -220,6 +221,7 @@ add_library(flyx_core STATIC
   core/plan/hardware_speeds.cpp
   core/plan/dense_offload.cpp
   core/plan/host_tier_allocator.cpp
+  core/plan/step_geometry.cpp
   core/plan/step_work.cpp
   core/plan/decode_round_cost.cpp
   core/plan/steady_knapsack_dp.cpp
@@ -245,7 +247,10 @@ add_library(flyx_core STATIC
   core/plan/walk_host.cpp
   core/plan/walk_device.cpp
   core/plan/flat_plan.cpp
+  core/plan/pool_entries.cpp
+  core/plan/pool_gaps.cpp
   core/plan/pool_layout.cpp
+  core/plan/prefill_slots.cpp
   core/plan/walk_projection.cpp
   core/plan/arena_blocks.cpp
   core/plan/arena_packer.cpp
@@ -282,6 +287,7 @@ add_library(flyx_core STATIC
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp
+  core/exec/bound_pass_rows.cpp
   core/exec/engine.cpp
   core/exec/engine_images.cpp
   core/exec/engine_load.cpp
@@ -301,6 +307,11 @@ add_library(flyx_core STATIC
   core/exec/plan_publish.cpp
   core/exec/hardware_probe_registry.cpp
   core/exec/generation.cpp
+  core/exec/generation_admit.cpp
+  core/exec/generation_home.cpp
+  core/exec/generation_prompt.cpp
+  core/exec/generation_rounds.cpp
+  core/exec/generation_score.cpp
   core/exec/activations.cpp
   core/exec/score.cpp
   core/exec/input_prep.cpp
@@ -338,7 +349,8 @@ flyx_for_size(flyx_core FAST
   core/plan/move_in.cpp core/plan/candidate_measure.cpp core/plan/tier_demotion.cpp core/plan/residency_candidate.cpp
   core/plan/row_holds.cpp core/plan/residency_allocation.cpp core/plan/shape_search.cpp
   core/plan/steady_knapsack_dp.cpp core/plan/residency_solver.cpp core/plan/walk_index.cpp core/plan/resource_walk.cpp
-  core/plan/pool_layout.cpp core/plan/walk_projection.cpp core/plan/arena_blocks.cpp core/plan/arena_packer.cpp
+  core/plan/pool_entries.cpp core/plan/pool_gaps.cpp core/plan/pool_layout.cpp core/plan/prefill_slots.cpp
+  core/plan/walk_projection.cpp core/plan/arena_blocks.cpp core/plan/arena_packer.cpp
   core/plan/arena_promotion.cpp core/plan/stream_arena.cpp core/plan/stream_arena_check.cpp core/plan/unified_planner.cpp
   core/plan/request_walk.cpp core/plan/decode_facts.cpp core/plan/decode_residency.cpp
   core/plan/decode_host_copies.cpp core/plan/decode_dense_paths.cpp core/plan/decode_cold_experts.cpp

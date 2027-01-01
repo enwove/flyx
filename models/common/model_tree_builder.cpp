@@ -128,6 +128,18 @@ void ModelTreeBuilder::add_packed_experts(ModuleNode& moe, int physical_layer, c
   }
 }
 
+void ModelTreeBuilder::add_packed_experts(ModuleNode& moe, int physical_layer, const std::string& layer_prefix,
+                                          const flyx_model_desc& d, const flyx_moe_block& e) {
+  const uint64_t bytes = interfaces::op_sizing::expert_bank_bytes(d, e);
+  if (e.n_experts > 0) moe.dims.moe_expert_one_bytes = double(bytes) / double(e.n_experts);
+  const int gate = e.gate_up >= 0 ? e.gate_up : e.gate;
+  const flyx_tensor_view* const t = gate >= 0 && gate < d.n_weights ? d.weights[gate].t : nullptr;
+  add_packed_experts(moe, physical_layer, layer_prefix, e.n_experts, e.top_k, bytes,
+                     t ? static_cast<flyx_dtype>(t->dtype) : FLYX_DT_GGML_Q8_0,
+                     e.expert_prior ? std::span<const uint16_t>(e.expert_prior, size_t(e.n_experts))
+                                    : std::span<const uint16_t>());
+}
+
 void ModelTreeBuilder::add_kv_states(ModuleNode& attn, const KvCache& exact_kv, bool attach_rebuildable_draft_2bit) {
   attn.states.push_back({"kv_exact", exact_kv, ObjectKind::kv_exact, true, 0});
   if (attach_rebuildable_draft_2bit && exact_kv.is_global()) {

@@ -23,11 +23,11 @@ namespace {
 
 constexpr int kFull = 262144;
 constexpr uint64_t kMiB = 1 << 20;
-const ModelShape kModel{"arch", 5120, 64, 24, 4, 256, 0}, kKin{"arch", 2560}, kOther{"other", 5120};
+constexpr ModelShape kModel{"arch", 5120, 64, 24, 4, 256, 0}, kKin{"arch", 2560}, kOther{"other", 5120};
 // The models measured, as model_shape reads them.
-const ModelShape kQwen38{"qwen35", 5120, 64, 24, 4, 256, 0}, kMuse{"muse-glimmer", 6656, 52, 32, 2, 128, 0},
-                 kInkling2Mini{"inkling2_loop", 2304, 48, 24, 8, 128, 128},
-                 kQwen4{"qwen4exp", 2048, 40, 16, 2, 256, 256}, kNano{"nemochonk", 3072, 40, 16, 1, 256, 512};
+constexpr ModelShape kQwen38{"qwen35", 5120, 64, 24, 4, 256, 0}, kMuse{"muse-glimmer", 6656, 52, 32, 2, 128, 0},
+                     kInkling2Mini{"inkling2_loop", 2304, 48, 24, 8, 128, 128},
+                     kQwen4{"qwen4exp", 2048, 40, 16, 2, 256, 256}, kNano{"nemochonk", 3072, 40, 16, 1, 256, 512};
 
 // A model as model_shape reads it: its blocks, and each layer's mixer and FFN among them.
 class Described final : public flyx::interfaces::Model {
@@ -125,10 +125,7 @@ void test_model_shape() {
   const flyx_block gdn = block_of(FLYX_BLOCK_GDN), mlp = block_of(FLYX_BLOCK_MLP);
   // Qwen3.8-27B: gated delta nets, every fourth layer of attention.
   const Described qwen38(5120, {gdn, attention(24, 4, 256), mlp}, every_fourth(64));
-  std::string arch = "qwen35";
-  const ModelShape qwen38_shape = model_shape(arch, qwen38);
-  arch[0] = 'x';
-  check(qwen38_shape.arch == "qwen35", "the shape keeps the canonical name after the caller reuses its buffer");
+  const ModelShape qwen38_shape = model_shape("qwen35", qwen38);
   check(qwen38_shape == kQwen38, "Qwen3.8-27B's shape: its layers, and its attention's heads and head dim");
   check(kv_precision(AutoLevel::kDefault, qwen38_shape, kNvfp4, kFp8, kFull).verified,
         "Qwen3.8-27B's records, verified to its full context");
@@ -1331,11 +1328,13 @@ void test_offered_draft_tokens() {
 void test_record_names() {
   using flyx::interfaces::canonical_architecture;
   for (const PrecisionRecord& r : precision_records())
-    check(canonical_architecture(r.model.arch) == r.model.arch, r.model.arch + ": a loss's record");
+    check(canonical_architecture(r.model.arch) == r.model.arch, std::string(r.model.arch) + ": a loss's record");
   for (const DraftRecord& r : draft_records())
-    check(canonical_architecture(r.model.arch) == r.model.arch, r.model.arch + ": a round's record");
+    check(canonical_architecture(r.model.arch) == r.model.arch, std::string(r.model.arch) + ": a round's record");
   ModelShape file = kQwen4;
-  file.arch = canonical_architecture("qwen4moe");
+  std::string named = "qwen4moe";
+  file.arch = canonical_architecture(named);
+  named.assign("another");  // a shape keeps the name, not the text it was asked by
   check(draft_tokens(file, "mtp+dflash2") > 0 && draft_tokens(file, "dflash2") > 0 && draft_tokens(file, "mtp") > 0,
         "Qwen4-35B-A3B's rounds for a file of qwen4moe");
 }

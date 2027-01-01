@@ -79,30 +79,26 @@ inline std::vector<Layer> gguf_layers(const GgufMeta& m, int layers, const flyx_
 // A layer's tensor's GGUF name from the canonical name the Tables builders ask for: `prefix`, the layer's index and
 // its own ("target.L3.attn.post_norm": "blk.3.post_attention_norm.weight"; the assistant's prefix is "draft.L").
 inline std::string gguf_layer_name(const std::string& name, std::string_view prefix) {
-  const size_t dot = name.find('.', prefix.size());
-  if (name.compare(0, prefix.size(), prefix) != 0 || dot == std::string::npos)
-    throw std::out_of_range("unknown Gemma 4 GGUF tensor: " + name);
-  const std::string layer = "blk." + name.substr(prefix.size(), dot - prefix.size()) + ".";
-  const std::string_view suffix = std::string_view(name).substr(dot + 1);
-  if (suffix == "attn.post_norm") return layer + "post_attention_norm.weight";
-  if (suffix == "mlp.post_norm") return layer + "post_ffw_norm.weight";
-  if (suffix == "layer_scalar") return layer + "layer_output_scale.weight";
-  if (suffix == "per_layer.gate") return layer + "inp_gate.weight";
-  if (suffix == "per_layer.proj") return layer + "proj.weight";
-  if (suffix == "per_layer.post_norm") return layer + "post_norm.weight";
-  // a layer with experts: the dense MLP's norm after it, the experts' and the router's tensors
-  static const std::pair<std::string_view, const char*> kMoe[] = {
-      {"mlp.post_norm_1", "post_ffw_norm_1.weight"},  {"moe.norm", "pre_ffw_norm_2.weight"},
-      {"moe.post_norm", "post_ffw_norm_2.weight"},    {"moe.router", "ffn_gate_inp.weight"},
-      {"moe.router_in", "ffn_gate_inp.scale"},        {"moe.expert_scale", "ffn_down_exps.scale"},
-      {"moe.gate_up", "ffn_gate_up_exps.weight"},     {"moe.gate", "ffn_gate_exps.weight"},
-      {"moe.up", "ffn_up_exps.weight"},               {"moe.down", "ffn_down_exps.weight"},
-  };
-  for (const auto& [c, f] : kMoe)
-    if (suffix == c) return layer + f;
+  static constexpr TensorName kOwn[] = {
+      {"attn.post_norm", "post_attention_norm.weight"},
+      {"mlp.post_norm", "post_ffw_norm.weight"},
+      {"layer_scalar", "layer_output_scale.weight"},
+      {"per_layer.gate", "inp_gate.weight"},
+      {"per_layer.proj", "proj.weight"},
+      {"per_layer.post_norm", "post_norm.weight"},
+      // a layer with experts: the dense MLP's norm after it, the experts' and the router's tensors
+      {"mlp.post_norm_1", "post_ffw_norm_1.weight"},
+      {"moe.norm", "pre_ffw_norm_2.weight"},
+      {"moe.post_norm", "post_ffw_norm_2.weight"},
+      {"moe.router", "ffn_gate_inp.weight"},
+      {"moe.router_in", "ffn_gate_inp.scale"},
+      {"moe.expert_scale", "ffn_down_exps.scale"},
+      {"moe.gate_up", "ffn_gate_up_exps.weight"},
+      {"moe.gate", "ffn_gate_exps.weight"},
+      {"moe.up", "ffn_up_exps.weight"},
+      {"moe.down", "ffn_down_exps.weight"}};
   // "post_norm" is the MLP's own norm before it (Hugging Face's pre_feedforward_layernorm)
-  if (const char* mapped = gguf_dense_layer_name(suffix, "ffn_norm.weight")) return layer + mapped;
-  throw std::out_of_range("unknown Gemma 4 GGUF tensor: " + name);
+  return gguf_tensor_name(name, "ffn_norm.weight", kOwn, prefix);
 }
 
 // Layer p's attention (Hugging Face's Gemma4TextAttention): a sliding layer's over its last `window` positions, a
