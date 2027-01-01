@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// What the binder's files share (bind.cpp: the target's blocks and bind_single_block; bind_drafters.cpp,
-// bind_vision.cpp, bind_skeleton.cpp, adapters.cpp): the checks every block binder makes, and the binders of the kinds
+// What the binder's files share (bind.cpp: bind_single_block; bind_layers.cpp, bind_drafters.cpp, bind_vision.cpp,
+// bind_skeleton.cpp, adapters.cpp): the checks every block binder makes, and the binders of the kinds
 // bind_single_block hands to another file.
 #pragma once
 
@@ -23,6 +23,32 @@ inline int state_of(const std::vector<int>& map, int i, const char* kind) {
 }
 
 inline Norm norm(WeightLoader& L, const flyx_norm& n) { return {L.vec(n.w), float(n.offset), float(n.eps)}; }
+// None (Norm::w null) where the block names no weight for it.
+inline Norm optional_norm(WeightLoader& L, const flyx_norm& n) { return n.w < 0 ? Norm{} : norm(L, n); }
+
+// A vector of `count` floats that the binding works out from the file's, uploaded.  `values()` is not asked where the
+// load only measures.
+template <class Values>
+float* made_vec(WeightLoader& L, size_t count, Values values) {
+  if (L.measuring()) return L.model()->alloc<float>(count);
+  const std::vector<float> made = values();
+  expect(made.size() == count, "a vector of another length than its block's dimensions say");
+  return L.put(made);
+}
+
+// ---- a layer's blocks (bind_layers.cpp) --------------------------------------------------------------------------
+AttnBlock bind_attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& sm, AdapterCarve& carve,
+                         DraftQuant dq);
+GdnBlock bind_gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, AdapterCarve& carve);
+MlpBlock bind_mlp(WeightLoader& L, const flyx_model_desc& d, const flyx_mlp_block& b, AdapterCarve& carve,
+                  DraftQuant dq);
+RelAttnBlock bind_rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const StateMap& sm, AdapterCarve& carve);
+// described: the experts of a paged layer, which a plan gives a place later; null: packed here.
+MoeBlock bind_moe(WeightLoader& L, const flyx_model_desc& d, const flyx_moe_block& b, const StateMap& sm,
+                  AdapterCarve& carve, std::shared_ptr<const PagedExpertLayer> described);
+HcBlock bind_hc(WeightLoader& L, const flyx_hc_block& b, DraftQuant dq);
+// The weights a GDN block's in-projection stacks, in its rows' order.
+std::vector<int> gdn_in_weights(const flyx_gdn_block& b);
 
 AdapterOrder attn_adapter_order(const flyx_attn_block& b);
 AdapterOrder gdn_adapter_order(const flyx_gdn_block& b);
