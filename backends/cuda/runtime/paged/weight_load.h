@@ -7,8 +7,8 @@
 #include "backends/cuda/loader/paged_expert_layout.h"
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 #include "backends/cuda/runtime/paged/pinned_opener.h"
+#include "backends/cuda/runtime/stopwatch.h"
 
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -66,14 +66,6 @@ std::vector<ExpertItem> list_expert_items(const flyx_bmodel* m, const WeightObje
 std::vector<int> layer_blocks(const flyx_bmodel* m, const SkeletonData& sk, int p);
 // Whether block `bi` is a DFlash2 whose selector codebooks are an object of their own.
 bool has_split_codebooks(const flyx_model_desc& sd, int bi);
-
-class Stopwatch {
- public:
-  double seconds() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - start_).count(); }
-
- private:
-  std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
-};
 
 // Whether the GPU reads a bound block's weights where they were packed.
 struct BlockAccess {

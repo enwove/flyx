@@ -601,7 +601,7 @@ e4m3 scale per 16, no scale per tensor) is what
 the other block types (every scale byte, 0x7F read as zero and the sign bit
 ignored as ggml reads them). The CUDA backend repacks it at load into the
 NVFP4 planes below with a row scale of 1, in the model's row order
-(`ggml_nvfp4_planes`, the loader's: the same e2m1 codes and scales exactly; a
+(`nvfp4_rows`, the loader's: the same e2m1 codes and scales exactly; a
 scale byte of 0xFF, no e4m3, refused; checked end to end by `gguf_e2e_test`'s
 quant_NVFP4.gguf and tiny_nvfp4.gguf against cpu_ref), and both backends then
 treat it as an NVFP4 weight: bf16 inputs in rounds, NVFP4 ones in passes of

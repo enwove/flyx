@@ -9,6 +9,7 @@
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/module_loading.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
+#include "backends/cuda/runtime/stopwatch.h"
 #include "core/interfaces/memory_policy.h"
 #include "core/interfaces/options.h"
 
@@ -270,12 +271,12 @@ int hold_draft_experts(Opening& o) try {
     const RoomBeside room = room_beside(*o.desc);
     return room.known && !room.holds(kDraftExpertsRoom);
   }();
-  const double t0 = load_clock();
+  const Stopwatch watch;
   if (!draft_experts(*o.desc, o.opt, sheds_experts, true, held.get())) return 0;
   if (o.ask.verbose)
     std::fprintf(stderr, "flyx-cuda: draft-only experts: %d tensors, %.0f MiB as stored -> %.0f MiB as %s (%.2f s)\n",
                  held->tensors, double(held->file_bytes) / (1 << 20), double(held->held_bytes) / (1 << 20),
-                 held->dtype == FLYX_DT_GGML_Q4_K ? "Q4_K" : "IQ4_XS", load_clock() - t0);
+                 held->dtype == FLYX_DT_GGML_Q4_K ? "Q4_K" : "IQ4_XS", watch.seconds());
   o.desc = &held->desc;
   o.experts = std::move(held);
   return 0;
@@ -386,11 +387,8 @@ struct OpenTimes {
 
 // The GPU's context, the model's blocks and the buffers its rounds share.
 int bind_model(flyx_bmodel* m, const flyx_model_desc& d, const flyx_file_reads* reads, OpenTimes* times) {
-  double last = load_clock();
-  const auto lap = [&last](double* step) {
-    const double now = load_clock();
-    *step = now - std::exchange(last, now);
-  };
+  Stopwatch watch;
+  const auto lap = [&watch](double* step) { *step = std::exchange(watch, Stopwatch()).seconds(); };
   CK(cudaSetDevice(kBackendDevice));
   if (m->opt.strata_copy_timing && !m->opt.strata_copy_chunks) {
     const auto timing = copy_ring_timing(kCopyChunksAuto);

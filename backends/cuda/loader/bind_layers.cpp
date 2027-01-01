@@ -128,7 +128,7 @@ void AttnBinder::rotary() {
     std::vector<double> inv(size_t(b_.head_dim / 2));
     ops::proportional_inv_freq(b_.theta, b_.head_dim, b_.rot_dim, inv.data());
     double* table = L_.model()->alloc<double>(inv.size());
-    L_.copy_to_dst(table, inv.data(), inv.size() * sizeof(double));
+    L_.upload(table, inv.data(), inv.size() * sizeof(double));
     a_.rope = table;
     a_.rot = b_.head_dim;  // attn_prep turns the whole head's pairs, by the table
     return;

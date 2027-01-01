@@ -6,7 +6,8 @@
 //   options.cpp         the table of the options (BackendOptions), its parser and description
 //   blocks.h the model as blocks and the state table
 //   loader/bind*.cpp    the description's tables -> blocks and state, weights laid out for the kernels
-//   loader/weights.cpp  weights onto the device, the NVFP4 copies drafting reads
+//   loader/weights.cpp  the form each matrix and vector is held in; expert_weights.cpp a layer's experts
+//   loader/row_upload.cpp  the file's rows (row_format.h) onto the device or into host memory, or quantized on the way
 //   runtime/state.cpp   building and sizing a sequence, row buffers (sizes, layout), the shared prefill buffers
 //   runtime/session_state.cpp  a sequence's state: its K/V caches (kv_cache_rules.h what each is, kv_tier_plan.h where
 //                       it goes, kv_cache_alloc.h), their pageable layers (kv_spill_buffers.h), recurrent states
@@ -998,15 +999,6 @@ struct BatchRounds {
     if (st) cudaStreamDestroy(st);
   }
 };
-
-// Seconds since an arbitrary start, for the load's report.
-inline double load_clock() {
-  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-
-// fn(a, b) for the rows [a, b) of n, the rows split among up to 16 threads (this one among them): laying out a
-// tensor's blocks at load is the CPU's work, and the threads' reads of the file keep the disk busy.
-void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
 
 // Device memory as one address range mapped from pieces of kPieceBytes (the last one shorter), so Windows places it
 // as it does allocations that small (kPiecesFloor); freed with the object.  alias: one piece of the granularity
@@ -2737,7 +2729,7 @@ int auto_vision_device(const flyx_model_desc& desc, const BackendOptions& opt, u
 // flyx_backend_api::qsa_host_bytes_per_position): pure host, no device.
 int qsa_host_bytes_per_position(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t* out_bytes);
 
-// loader/weights.cpp
+// loader/sign_heads.cpp
 bool want_sign_head(const HeadBlock& h, const BackendOptions& o);
 bool build_sign_head_into(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int N, int K, uint32_t* dst_bits,
                           bf16* dst_scales, bool to_device, const char* what, const Lin* fp4 = nullptr);
