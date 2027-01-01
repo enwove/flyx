@@ -6,9 +6,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <map>
-#include <optional>
 #include <sstream>
 
 #include <nlohmann/json.hpp>
@@ -68,35 +68,6 @@ std::string fmt_bytes(uint64_t bytes) {
 bool fail(std::string* err, const std::string& why) {
   if (err) *err = why;
   return false;
-}
-
-// An integer field of `j[s]`; false (naming the field) when it is not an integer in [lo, hi].
-bool int_field(const nlohmann::json& j, const char* key, int lo, int hi, int* out, std::string* err,
-               const char* where) {
-  const auto it = j.find(key);
-  if (it == j.end()) return true;  // absent: the caller defaults it
-  if (!it->is_number_integer() || it->get<int64_t>() < lo || it->get<int64_t>() > hi)
-    return fail(err, std::string(where) + " '" + key + "' must be an integer between " + std::to_string(lo) +
-                         " and " + std::to_string(hi));
-  *out = int(it->get<int64_t>());
-  return true;
-}
-
-// A selector field: "all" (any) or a non-empty array of non-negative integers.
-bool parse_selector(const nlohmann::json& j, const char* key, const char* rule_where, bool* has,
-                    std::vector<int>* out, std::string* err) {
-  const auto it = j.find(key);
-  if (it == j.end()) return true;
-  if (it->is_string() && it->get<std::string>() == "all") return true;  // has stays false: any
-  if (!it->is_array() || it->empty())
-    return fail(err, std::string(rule_where) + " '" + key + "' must be \"all\" or a non-empty array of integers");
-  for (const auto& v : *it) {
-    if (!v.is_number_integer() || v.get<int64_t>() < 0 || v.get<int64_t>() > 1000000)
-      return fail(err, std::string(rule_where) + " '" + key + "' entries must be non-negative integers");
-    out->push_back(int(v.get<int64_t>()));
-  }
-  *has = true;
-  return true;
 }
 
 // Effective sub-batch rows of a shape: sub_rows 0 (or >= rows) is one sub-batch a visit of `rows` rows.
@@ -176,163 +147,197 @@ const char* hand_plan_ownership_name(OwnershipPolicy ownership) {
   return ownership == OwnershipPolicy::single_copy ? "single_copy" : "keep_host_for_streaming";
 }
 
+namespace {
+
+// Reads a plan file's JSON, one function for each part of it.  What it refuses it throws as a BadPlan.
+struct BadPlan {
+  std::string why;
+};
+[[noreturn]] void refuse(std::string why) { throw BadPlan{std::move(why)}; }
+
+using Json = nlohmann::json;
+
+const Json* field(const Json& j, const char* key) {
+  const auto it = j.find(key);
+  return it == j.end() ? nullptr : &*it;
+}
+
+void check_keys(const Json& j, std::initializer_list<const char*> known, const std::string& unknown) {
+  for (const auto& item : j.items())
+    if (std::none_of(known.begin(), known.end(), [&](const char* key) { return item.key() == key; }))
+      refuse(unknown + " key '" + item.key() + "'");
+}
+
+// The integer field `key`, `absent` where there is none.
+int read_int(const Json& j, const char* key, int lo, int hi, int absent, const std::string& where) {
+  const Json* const v = field(j, key);
+  if (!v) return absent;
+  if (!v->is_number_integer() || v->get<int64_t>() < lo || v->get<int64_t>() > hi)
+    refuse(where + " '" + key + "' must be an integer between " + std::to_string(lo) + " and " + std::to_string(hi));
+  return int(v->get<int64_t>());
+}
+
+std::string read_text(const Json& j, const char* key) {
+  const Json* const v = field(j, key);
+  if (v && !v->is_string()) refuse(std::string("hand plan '") + key + "' must be a string");
+  return v ? v->get<std::string>() : std::string();
+}
+
+// A field that holds one of a few words, which `parse` knows.  False where there is none.
+template <class T>
+bool read_word(const Json& j, const char* key, bool (*parse)(const std::string&, T*), const char* words,
+               const std::string& where, T* out) {
+  const Json* const v = field(j, key);
+  if (v && (!v->is_string() || !parse(v->get<std::string>(), out)))
+    refuse(where + " '" + key + "' must be " + words);
+  return v != nullptr;
+}
+
+constexpr const char* kKeepWords = "resident|streamed|lent|host_read";
+
+HandPlanShape read_shape(const Json& j) {
+  check_keys(j, {"rows", "width", "pass_rows", "order", "sub_rows"}, "hand plan unknown shape");
+  constexpr int kMost = 1 << 30;
+  const std::string where = "hand plan shape";
+  const int rows = read_int(j, "rows", 1, kMost, 0, where), width = read_int(j, "width", 1, kMost, 0, where);
+  if (rows == 0 && width == 0) refuse("hand plan shape.rows must be a positive integer");
+  if (rows != 0 && width != 0 && rows != width)
+    refuse("hand plan shape.rows (" + std::to_string(rows) + ") and shape.width (" + std::to_string(width) +
+           ") disagree");
+  HandPlanShape shape;
+  shape.rows = rows != 0 ? rows : width;
+  const int pass_rows = read_int(j, "pass_rows", 0, kMost, 0, where);
+  shape.pass_rows = pass_rows < shape.rows ? pass_rows : 0;
+  if (const Json* const v = field(j, "order")) {
+    if (!v->is_string()) refuse("hand plan shape.order must be a string");
+    const std::string order = v->get<std::string>();
+    for (const ManifestOrder o : {ManifestOrder::pass_by_pass, ManifestOrder::layer_by_layer})
+      if (order == order_name(o)) shape.order = o;
+    if (order != order_name(shape.order))
+      refuse("hand plan shape.order '" + order + "' must be 'pass_by_pass' or 'layer_by_layer'");
+  }
+  const int sub_rows = read_int(j, "sub_rows", 0, kMost, 0, where);
+  // pass_by_pass: one pass a visit, whatever sub_rows spelled (0 or pass_rows)
+  if (shape.order == ManifestOrder::layer_by_layer) {
+    const int pass = shape.pass_rows > 0 ? shape.pass_rows : shape.rows;
+    shape.sub_rows = sub_rows > 0 ? std::min(sub_rows, pass) : pass;
+  }
+  return shape;
+}
+
+// pull_ahead (canonical), or ring_visits x with pull_ahead = x - 1 ("keep x visits" is a ring of x).  Any depth is
+// fine: the executor waits on a ring of pull_ahead + 1 event slots, indexed by the step that issued each pull.  (The
+// runtime still refuses a depth beyond the step count at load.)
+int read_pull_ahead(const Json& j) {
+  const int pull_ahead = read_int(j, "pull_ahead", 1, 1000000, 0, "hand plan");
+  const int ring_visits = read_int(j, "ring_visits", 2, 1000001, 0, "hand plan");
+  if (pull_ahead != 0 && ring_visits != 0 && pull_ahead != ring_visits - 1)
+    refuse("hand plan pull_ahead (" + std::to_string(pull_ahead) + ") and ring_visits (" +
+           std::to_string(ring_visits) + ") disagree: pull_ahead is ring_visits - 1");
+  return pull_ahead != 0 ? pull_ahead : ring_visits != 0 ? ring_visits - 1 : 1;
+}
+
+// default_keep (canonical), or "default".
+Keep read_default_keep(const Json& j) {
+  Keep named = HandPlan{}.default_keep, other = named;
+  const bool has = read_word(j, "default_keep", parse_keep, kKeepWords, "hand plan", &named);
+  const bool has_other = read_word(j, "default", parse_keep, kKeepWords, "hand plan", &other);
+  if (has && has_other && named != other) refuse("hand plan default_keep and default disagree");
+  return has ? named : other;
+}
+
+bool read_hold(const Json& v, const std::string& where) {
+  if (v.is_boolean()) return v.get<bool>();
+  if (v.is_number_integer() && (v.get<int64_t>() == 0 || v.get<int64_t>() == 1)) return v.get<int64_t>() == 1;
+  refuse(where + " 'hold_between_uses' must be 0, 1, true or false");
+}
+
+// A selector: "all" (any, as where there is none) or a non-empty array of non-negative integers.
+bool read_selector(const Json& j, const char* key, const std::string& where, std::vector<int>* out) {
+  const Json* const v = field(j, key);
+  if (!v || (v->is_string() && v->get<std::string>() == "all")) return false;
+  if (!v->is_array() || v->empty())
+    refuse(where + " '" + key + "' must be \"all\" or a non-empty array of integers");
+  for (const Json& x : *v) {
+    if (!x.is_number_integer() || x.get<int64_t>() < 0 || x.get<int64_t>() > 1000000)
+      refuse(where + " '" + key + "' entries must be non-negative integers");
+    out->push_back(int(x.get<int64_t>()));
+  }
+  return true;
+}
+
+HandPlanRule read_rule(const Json& j, const std::string& where) {
+  if (!j.is_object()) refuse(where + " must be an object");
+  check_keys(j, {"kind", "keep", "hold_between_uses", "host", "ownership", "layers", "visits", "parts"},
+             where + " unknown");
+  HandPlanRule rule;
+  const Json* const kind = field(j, "kind");
+  if (!kind || !kind->is_string()) refuse(where + " 'kind' must be a string naming an object kind");
+  if (!parse_kind(kind->get<std::string>(), &rule.kind))
+    refuse(where + " names unknown object kind '" + kind->get<std::string>() + "'");
+  if (!read_word(j, "keep", parse_keep, kKeepWords, where, &rule.keep))
+    refuse(where + " 'keep' must be " + kKeepWords);
+  rule.has_host = read_word(j, "host", parse_host, "pinned|pageable", where, &rule.host);
+  if (const Json* const hold = field(j, "hold_between_uses")) {
+    rule.has_hold_between_uses = true;
+    rule.hold_between_uses = read_hold(*hold, where);
+  }
+  rule.has_ownership =
+      read_word(j, "ownership", parse_ownership, "single_copy|keep_host_for_streaming", where, &rule.ownership);
+  if (rule.has_ownership && rule.ownership == OwnershipPolicy::single_copy) {
+    if (!single_copy_allowed(rule.keep))
+      refuse(where + " keeps its objects " + hand_plan_keep_name(rule.keep) +
+             " with ownership single_copy, but a single copy lives in one tier for the pass: resident on the device "
+             "or read in place (host_read) from pinned memory");
+    if (rule.keep == Keep::resident && rule.has_host)
+      refuse(where + " sets 'host' on a single-copy resident, which keeps no host copy during the pass (where its "
+                     "copy goes when it leaves is the runtime's)");
+  }
+  rule.has_layers = read_selector(j, "layers", where, &rule.layers);
+  rule.has_visits = read_selector(j, "visits", where, &rule.visits);
+  rule.has_parts = read_selector(j, "parts", where, &rule.parts);
+  return rule;
+}
+
+HandPlan read_plan(const Json& j) {
+  if (!j.is_object()) refuse("hand plan root must be a JSON object");
+  check_keys(j, {"name", "model", "description", "comment", "shape", "pull_ahead", "ring_visits", "stage_ahead",
+                 "default_keep", "default", "expert_group_size", "rules"},
+             "hand plan unknown top-level");
+  HandPlan plan;
+  plan.name = read_text(j, "name");
+  plan.model = read_text(j, "model");
+  (void)read_text(j, "description");
+  (void)read_text(j, "comment");
+  // Required: a plan file names the shape its request runs as.
+  const Json* const shape = field(j, "shape");
+  if (!shape || !shape->is_object()) refuse("hand plan 'shape' must be an object");
+  plan.shape = read_shape(*shape);
+  plan.pull_ahead = read_pull_ahead(j);
+  plan.stage_ahead = read_int(j, "stage_ahead", 0, 1000000, plan.stage_ahead, "hand plan");
+  plan.expert_group_size = read_int(j, "expert_group_size", 1, 1000000, plan.expert_group_size, "hand plan");
+  plan.default_keep = read_default_keep(j);
+  if (const Json* const rules = field(j, "rules")) {
+    if (!rules->is_array()) refuse("hand plan 'rules' must be an array");
+    for (const Json& rule : *rules)
+      plan.rules.push_back(read_rule(rule, "hand plan rule " + std::to_string(plan.rules.size())));
+  }
+  return plan;
+}
+
+}  // namespace
+
 bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* err) {
   if (!out) return fail(err, "hand plan: no output");
   *out = {};
-  nlohmann::json j;
   try {
-    j = nlohmann::json::parse(text);
+    *out = read_plan(Json::parse(text));
+    return true;
+  } catch (const BadPlan& bad) {
+    return fail(err, bad.why);
   } catch (const std::exception& e) {
     return fail(err, std::string("hand plan JSON parse error: ") + e.what());
   }
-  if (!j.is_object()) return fail(err, "hand plan root must be a JSON object");
-
-  static const char* const kTopKeys[] = {"name",         "model",       "description", "comment",
-                                         "shape",        "pull_ahead",  "ring_visits", "stage_ahead",
-                                         "default_keep", "default",     "expert_group_size", "rules"};
-  for (const auto& [k, v] : j.items()) {
-    bool known = false;
-    for (const char* key : kTopKeys) known |= k == key;
-    if (!known) return fail(err, "hand plan unknown top-level key '" + k + "'");
-    (void)v;
-  }
-
-  if (const auto it = j.find("name"); it != j.end()) {
-    if (!it->is_string()) return fail(err, "hand plan 'name' must be a string");
-    out->name = it->get<std::string>();
-  }
-  if (const auto it = j.find("model"); it != j.end()) {
-    if (!it->is_string()) return fail(err, "hand plan 'model' must be a string");
-    out->model = it->get<std::string>();
-  }
-  for (const char* key : {"description", "comment"}) {
-    if (const auto it = j.find(key); it != j.end() && !it->is_string())
-      return fail(err, std::string("hand plan '") + key + "' must be a string");
-  }
-
-  // shape (required: a plan file names the shape its request runs as)
-  const auto shape_it = j.find("shape");
-  if (shape_it == j.end() || !shape_it->is_object()) return fail(err, "hand plan 'shape' must be an object");
-  const nlohmann::json& shape = *shape_it;
-  for (const auto& [k, v] : shape.items()) {
-    if (k != "rows" && k != "width" && k != "pass_rows" && k != "order" && k != "sub_rows")
-      return fail(err, "hand plan unknown shape key '" + k + "'");
-    (void)v;
-  }
-  int rows = 0;
-  if (!int_field(shape, "rows", 1, 1 << 30, &rows, err, "hand plan shape")) return false;
-  int width = 0;
-  if (!int_field(shape, "width", 1, 1 << 30, &width, err, "hand plan shape")) return false;
-  if (rows == 0 && width == 0) return fail(err, "hand plan shape.rows must be a positive integer");
-  if (rows != 0 && width != 0 && rows != width)
-    return fail(err, "hand plan shape.rows (" + std::to_string(rows) + ") and shape.width (" +
-                         std::to_string(width) + ") disagree");
-  out->shape.rows = rows != 0 ? rows : width;
-  int pass_rows = 0;
-  if (!int_field(shape, "pass_rows", 0, 1 << 30, &pass_rows, err, "hand plan shape")) return false;
-  out->shape.pass_rows = (pass_rows > 0 && pass_rows < out->shape.rows) ? pass_rows : 0;
-  const int eff_pass = out->shape.pass_rows > 0 ? out->shape.pass_rows : out->shape.rows;
-  if (const auto it = shape.find("order"); it != shape.end()) {
-    if (!it->is_string()) return fail(err, "hand plan shape.order must be a string");
-    const std::string order = it->get<std::string>();
-    if (order == "layer_by_layer")
-      out->shape.order = ManifestOrder::layer_by_layer;
-    else if (order == "pass_by_pass")
-      out->shape.order = ManifestOrder::pass_by_pass;
-    else
-      return fail(err, "hand plan shape.order '" + order + "' must be 'pass_by_pass' or 'layer_by_layer'");
-  }
-  int sub_rows = 0;
-  if (!int_field(shape, "sub_rows", 0, 1 << 30, &sub_rows, err, "hand plan shape")) return false;
-  if (out->shape.order == ManifestOrder::layer_by_layer)
-    out->shape.sub_rows = sub_rows > 0 ? std::min(sub_rows, eff_pass) : eff_pass;
-  else
-    out->shape.sub_rows = 0;  // pass_by_pass: one pass a visit, whatever sub_rows spelled (0 or pass_rows)
-
-  // pull_ahead (canonical), or ring_visits x with pull_ahead = x - 1 ("keep x visits" is a ring of x)
-  int pull_ahead = 0, ring_visits = 0;
-  if (!int_field(j, "pull_ahead", 1, 1000000, &pull_ahead, err, "hand plan")) return false;
-  if (!int_field(j, "ring_visits", 2, 1000001, &ring_visits, err, "hand plan")) return false;
-  if (pull_ahead != 0 && ring_visits != 0 && pull_ahead != ring_visits - 1)
-    return fail(err, "hand plan pull_ahead (" + std::to_string(pull_ahead) + ") and ring_visits (" +
-                         std::to_string(ring_visits) + ") disagree: pull_ahead is ring_visits - 1");
-  out->pull_ahead = pull_ahead != 0 ? pull_ahead : (ring_visits != 0 ? ring_visits - 1 : 1);
-  if (!int_field(j, "stage_ahead", 0, 1000000, &out->stage_ahead, err, "hand plan")) return false;
-  if (!int_field(j, "expert_group_size", 1, 1000000, &out->expert_group_size, err, "hand plan")) return false;
-  // Deeper pull-ahead is fine: the executor waits on a ring of pull_ahead + 1 event slots, indexed by the step
-  // that issued each pull. (The runtime still refuses a depth beyond the step count at load.)
-
-  // default_keep (canonical), or "default"
-  std::optional<Keep> default_keep;
-  for (const char* key : {"default_keep", "default"}) {
-    const auto it = j.find(key);
-    if (it == j.end()) continue;
-    Keep keep{};
-    if (!it->is_string() || !parse_keep(it->get<std::string>(), &keep))
-      return fail(err, std::string("hand plan '") + key + "' must be resident|streamed|lent|host_read");
-    if (default_keep.has_value() && *default_keep != keep)
-      return fail(err, "hand plan default_keep and default disagree");
-    default_keep = keep;
-  }
-  if (default_keep.has_value()) out->default_keep = *default_keep;
-
-  // rules, in file order
-  if (const auto it = j.find("rules"); it != j.end()) {
-    if (!it->is_array()) return fail(err, "hand plan 'rules' must be an array");
-    int index = 0;
-    for (const auto& rj : *it) {
-      const std::string where = "hand plan rule " + std::to_string(index);
-      ++index;
-      if (!rj.is_object()) return fail(err, where + " must be an object");
-      for (const auto& [k, v] : rj.items()) {
-        if (k != "kind" && k != "keep" && k != "hold_between_uses" && k != "host" && k != "ownership" &&
-            k != "layers" && k != "visits" && k != "parts")
-          return fail(err, where + " unknown key '" + k + "'");
-        (void)v;
-      }
-      HandPlanRule rule;
-      const auto kind_it = rj.find("kind");
-      if (kind_it == rj.end() || !kind_it->is_string())
-        return fail(err, where + " 'kind' must be a string naming an object kind");
-      const std::string kind_word = kind_it->get<std::string>();
-      if (!parse_kind(kind_word, &rule.kind))
-        return fail(err, where + " names unknown object kind '" + kind_word + "'");
-      const auto keep_it = rj.find("keep");
-      if (keep_it == rj.end() || !keep_it->is_string() || !parse_keep(keep_it->get<std::string>(), &rule.keep))
-        return fail(err, where + " 'keep' must be resident|streamed|lent|host_read");
-      if (const auto host_it = rj.find("host"); host_it != rj.end()) {
-        rule.has_host = true;
-        if (!host_it->is_string() || !parse_host(host_it->get<std::string>(), &rule.host))
-          return fail(err, where + " 'host' must be pinned|pageable");
-      }
-      if (const auto hold_it = rj.find("hold_between_uses"); hold_it != rj.end()) {
-        rule.has_hold_between_uses = true;
-        if (hold_it->is_boolean())
-          rule.hold_between_uses = hold_it->get<bool>() ? 1 : 0;
-        else if (hold_it->is_number_integer() && (hold_it->get<int64_t>() == 0 || hold_it->get<int64_t>() == 1))
-          rule.hold_between_uses = uint8_t(hold_it->get<int64_t>());
-        else
-          return fail(err, where + " 'hold_between_uses' must be 0, 1, true or false");
-      }
-      if (const auto own_it = rj.find("ownership"); own_it != rj.end()) {
-        rule.has_ownership = true;
-        if (!own_it->is_string() || !parse_ownership(own_it->get<std::string>(), &rule.ownership))
-          return fail(err, where + " 'ownership' must be single_copy|keep_host_for_streaming");
-        if (rule.ownership == OwnershipPolicy::single_copy && !single_copy_allowed(rule.keep))
-          return fail(err, where + " keeps its objects " + hand_plan_keep_name(rule.keep) +
-                               " with ownership single_copy, but a single copy lives in one tier for the pass: "
-                               "resident on the device or read in place (host_read) from pinned memory");
-        if (rule.ownership == OwnershipPolicy::single_copy && rule.keep == Keep::resident && rule.has_host)
-          return fail(err, where + " sets 'host' on a single-copy resident, which keeps no host copy during the "
-                                   "pass (where its copy goes when it leaves is the runtime's)");
-      }
-      if (!parse_selector(rj, "layers", where.c_str(), &rule.has_layers, &rule.layers, err)) return false;
-      if (!parse_selector(rj, "visits", where.c_str(), &rule.has_visits, &rule.visits, err)) return false;
-      if (!parse_selector(rj, "parts", where.c_str(), &rule.has_parts, &rule.parts, err)) return false;
-      out->rules.push_back(std::move(rule));
-    }
-  }
-  return true;
 }
 
 bool load_hand_plan_file(const std::string& path, HandPlan* out, std::string* err) {

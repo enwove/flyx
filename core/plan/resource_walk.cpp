@@ -341,8 +341,7 @@ class Walker {
     // refused rather than priced as a 0-byte arena that every device budget would accept.
     if (!arena.valid) return false;
     r_.stream_arena_bytes = arena.arena_bytes;
-    r_.carried_prefill_bytes = ceil_granules(options_.carried_prefill_bytes, kStreamArenaAlignBytes) *
-                               kStreamArenaAlignBytes;
+    r_.carried_prefill_bytes = whole_granules(options_.carried_prefill_bytes, kStreamArenaAlignBytes);
     r_.peak_streamed_bytes = arena.peak_streamed_bytes;
     r_.peak_transient_bytes = arena.peak_transient_bytes;
     r_.arena_packing_waste_bytes = arena.arena_bytes - std::min(arena.arena_bytes, arena.peak_transient_bytes);
