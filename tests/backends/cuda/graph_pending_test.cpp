@@ -293,6 +293,11 @@ void cached() {
   m.gather_flips.fetch_add(1);
   plan_counted(&m, &round, first, m.gather_flips.load());
   require(count_of(m, &round) == first && graph_keep(s, false) == first + heads, "cached: every cache counted");
+  // A third eligible layer can split the two counted visits into separate batches.
+  cache.layers[3].tables.head = cache.layers[0].tables.head;
+  require(graph_keep(s, false) == first + heads + cache_room(1) + 2 * m.graph_prices.kernel,
+          "cached: an insertion may need one more settlement for the old visits");
+  cache.layers[3].tables.head = nullptr;
 
   // The size seq_size reports under a decode plan that leaves the second layer's cold experts to other reads (pageable
   // copies, the CPU), its count holding the first layer's cache alone, holds the graphs of a later plan that gives the
@@ -340,9 +345,9 @@ void cached() {
     plan_counted(&m, &round, next, m.gather_flips.load());
     const size_t streamed = graph_keep(s, false);
     const size_t side = kGraphForkBytes + (paged::kExpertCacheSplitForks - 1) * kGraphForkMoreBytes;
-    // Block 2 can start a second segment. Its first fork costs more than another fork in the same segment.
+    // Block 2 can start a second segment. Its first fork costs more and the first segment settles its own moves.
     require(paged::paged_dense_max_extra_segments(&m, &round) == 1 &&
-                streamed == next + heads + side + kGraphBytes + kSegForkSurcharge,
+                streamed == next + heads + side + kGraphBytes + kSegForkSurcharge + 2 * m.graph_prices.kernel,
             "cached: the inline split leaves room for early products after a dense rebind");
     st.dense_objs.back().currently_resident = true;
     m.gather_flips.fetch_add(1);

@@ -506,8 +506,13 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     const size_t uncached = missing(cacheable.blocks, g.cached_at_count);
     const size_t unsplit = missing(cacheable.split, g.split_at_count);
     const size_t inline_splits = missing(cacheable.side, g.side_at_count);
+    // Each added visit already pays for its own settlement. Inserting it between two counted visits can
+    // also split their batch. At most one extra settlement per insertion and one per gap in the old visits.
+    const size_t cache_gaps = g.cached_at_count ? g.cached_at_count - 1 : 0;
+    const size_t extra_settles = std::min(uncached, cache_gaps);
     const size_t plan_kernels = kernels + ungathered * 10 + qsa_split_k + qsa_host_k +
-                                uncached * paged::kExpertCacheKernels + unsplit * paged::kExpertCacheSplitKernels;
+                                uncached * paged::kExpertCacheKernels + 2 * extra_settles +
+                                unsplit * paged::kExpertCacheSplitKernels;
     const size_t plan_forks =
         forks + ungathered * 3 + uncached * kExpertCacheForks + inline_splits * paged::kExpertCacheSplitForks;
     // a graph's first branch kGraphForkBytes (the plan's count may hold none), each other kGraphForkMoreBytes
@@ -542,7 +547,11 @@ GraphRoom graph_keep_parts(const flyx_seq& s, bool count) {
     const size_t max_extra = paged::paged_dense_max_extra_segments(m, plan);
     const size_t total_forks = (g.counted ? g.forks_at_count : (max_extra ? max_extra + 1 : 0)) + plan_forks;
     const size_t max_fork_extra = std::min(max_extra, total_forks > 1 ? total_forks - 1 : 0);
-    const size_t max_seg = max_extra * kGraphBytes + max_fork_extra * kSegForkSurcharge;
+    // A segment boundary ends every cache's pending batch, even when no layer changed placement.
+    // At worst every counted visit settles separately. Some gaps are already covered by insertions.
+    const size_t segment_settles = max_extra ? cache_gaps - extra_settles : 0;
+    const size_t max_seg = max_extra * kGraphBytes + max_fork_extra * kSegForkSurcharge +
+                           2 * segment_settles * m->graph_prices.kernel;
     // The pool fixes each layer's capabilities at attach. Changes in CPU placement invalidate the old graph.
     max_seg_solo = std::max(max_seg_solo, base_round + max_seg);
     if (envelope_subsumed && dblk_subsumed >= 0) {
