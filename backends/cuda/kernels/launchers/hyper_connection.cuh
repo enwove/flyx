@@ -32,21 +32,20 @@ struct PleAsk {
 };
 // ids: rows of them, on the device or in page-locked host memory.  ask: rung once they are all in (host memory).
 void ple_hash(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int rows, const DevParams* p,
-              const TreeRows* tree, cudaStream_t st, const Launch* L = nullptr, PleAsk ask = {});
+              const TreeRows* tree, const Launch& L, PleAsk ask = {});
 // st's later work waits for the answer to its last ask, for `ns` at most: then h->late.  By several kernels in a row,
 // none of which comes near the 2 s after which Windows resets a display's device; a while node of the graph in their
 // place would hold back its next launch (some 250 us of a round's graph on Windows).
 constexpr int kPleWaits = 4;
 void ple_await(PleHandover* h, cudaStream_t st, unsigned long long ns = kPleWaits * 1'000'000'000ull);
 void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out,
-                cudaStream_t st, float scale = 1.f, const Launch* L = nullptr);
+                const Launch& L, float scale = 1.f);
 void ple_gates(const float* key, const float* query, const float* value, int h, int streams, int rows, float* y,
-               cudaStream_t st, const Launch* L = nullptr);
+               const Launch& L);
 void ple_convolve(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, float* wide,
                   const int* tokens, int rows, const DevParams* p, const TreeRows* tree, bool round, int next,
-                  int snap, int snap_rows, cudaStream_t st, const Launch* L = nullptr);
-void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* tree, cudaStream_t st,
-                 const Launch* L = nullptr);
+                  int snap, int snap_rows, const Launch& L);
+void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* tree, const Launch& L);
 // fast_mix: the MIX and COLLAPSE sums take the bf16-stream mix kernels' sigmoid (hc_mix_term_fast), for their bits.
 void hc_rows(int phase, float* x, float* wide, const float* norm, const float* inject, const float* gain,
              int rows, int streams, int hidden, cudaStream_t st, float* wide_copy = nullptr, bool fast_mix = false);
@@ -58,9 +57,8 @@ void hc_down_silu_split(const float* src, int ld_src, float* act, float* inject,
 // Every launcher below whose rows a kernel takes four values at a time (all but hc_rows, hc_down_silu* and hc_rmsnorm)
 // throws std::invalid_argument where hidden % 4 != 0 or a row is off 16 bytes (bf16: 8).
 // Per-stream RMSNorm over [rows, streams, hidden] in one launch (bit-identical to `streams` rmsnorm calls).
-// L: launched as a programmatic dependent under pdl (preloading static norm weights before pdl_wait), else plainly on st.
 void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
-                int streams, int hidden, cudaStream_t st, const Launch* L = nullptr);
+                int streams, int hidden, const Launch& L);
 // Optional HC scatter (wide += (2 / (1 + exp(-inject / streams))) * x_scat; wide_copy if non-null) fused with
 // per-stream RMSNorm -> hc_norm [rows, streams * hidden], optionally staging into L.scratch (stage, q8) beside it.
 // hc_norm may be null where stage is set (the staged rows alone).  inv_rms_out (or null): each (row, stream)'s
@@ -110,7 +108,7 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
 // x (or base) + sigmoid(input . router) expert a row; router null: the expert's rows added as they are.  hidden and the
 // rows as the launchers above.
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
-                       cudaStream_t st, const float* base = nullptr, const Launch* L = nullptr);
+                       const Launch& L, const float* base = nullptr);
 
 // ---- HC READ and WRITE: the wide residual's static read and write (hc_static.cu) ----
 // ops/hc/ref.h's arithmetic in float32 on streams [rows][streams][hidden] (ld streams * hidden).
@@ -138,9 +136,8 @@ void hc_read(const float* wide, int rows, int streams, int hidden, const HcRead&
              const Launch& L);
 // A WRITE in place: X_s = fmaf(w[s], x, r[s] * X_s), the product r[s] X_s rounded first; r the retention's diagonal
 // ([streams] float32: bind takes it from the file's [streams, streams], BF16 widened exactly), x [rows][ldx].
-// L: launched with its options (a programmatic dependent under pdl), else plainly on st.
 void hc_write(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams, int hidden,
-              cudaStream_t st, const Launch* L = nullptr);
+              const Launch& L);
 // hc_write, then hc_read of the written streams, in one launch (a row's sums kept in registers): the bits of the two.
 // x and main.out may be the same rows (a thread reads its values of x before it writes them).
 void hc_write_read(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams,

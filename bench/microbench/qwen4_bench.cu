@@ -750,7 +750,7 @@ void bench_router(const Args& a) {
   const std::vector<Path> paths = {
       {"route_round", true, false,
        [&](const bf16* W, int R) {
-         linear_f32(x, H, RoundWeight{nullptr, W}, kExperts, H, logits, kExperts, R, false, b.st);
+         linear_f32(x, H, RoundWeight{nullptr, W}, kExperts, H, logits, kExperts, R, false, Launch{b.st});
        }},
       {"route_pass", true, true,
        [&](const bf16* W, int R) {

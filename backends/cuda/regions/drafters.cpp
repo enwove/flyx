@@ -820,7 +820,8 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
     const int down_n = stacked_di ? (hc_attn.rank + C) : hc_attn.rank;
     const HcUpMix up_mix = hc_up_mix_of(hc_attn, R, L);
     if (fused) {
-      hc_rmsnorm(rv.b.hc_norm, W, hc_attn.norm.w, hc_attn.norm.offset, hc_attn.norm.eps, rv.b.hc_wide, W, R, C, H, st);
+      hc_rmsnorm(rv.b.hc_norm, W, hc_attn.norm.w, hc_attn.norm.offset, hc_attn.norm.eps, rv.b.hc_wide, W, R, C, H,
+                 Launch{st});
     } else {
       for (int c = 0; c < C; ++c)
         rmsnorm(rv.b.hc_norm + c * H, W, hc_attn.norm.w + c * H, hc_attn.norm.offset, hc_attn.norm.eps,

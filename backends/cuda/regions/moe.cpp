@@ -1596,8 +1596,7 @@ void MoeRun::leave() {
                              msc->down16, moe_sum_adds(f));
       }
     } else {
-      shared_expert_add(rv.b.x, moe_in, f.shared_router, rv.b.post_raw, R, H, st, zero_copy_body ? down_out : nullptr,
-                        &L);
+      shared_expert_add(rv.b.x, moe_in, f.shared_router, rv.b.post_raw, R, H, L, zero_copy_body ? down_out : nullptr);
     }
   }
 }

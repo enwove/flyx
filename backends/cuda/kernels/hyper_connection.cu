@@ -1290,9 +1290,8 @@ void hc_down_silu_split(const float* src, int ld_src, float* act, float* inject,
 }
 
 void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
-                int streams, int hidden, cudaStream_t st, const Launch* L) {
-  launch_dependent_if(L && pdl_on(*L), k_hc_rmsnorm, dim3(streams, rows), dim3(512), 0, -1, st, x, ldx, w, offset, eps,
-                      y, ldy, hidden);
+                int streams, int hidden, const Launch& L) {
+  launch_dependent(k_hc_rmsnorm, dim3(streams, rows), dim3(512), L, x, ldx, w, offset, eps, y, ldy, hidden);
 }
 
 void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy, const float* w,
@@ -1622,7 +1621,7 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
 }
 
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,
-                       cudaStream_t st, const float* base, const Launch* L) {
+                       const Launch& L, const float* base) {
   if (rows <= 0 || hidden <= 0) return;
   need_fours("shared_expert_add", hidden, {x, input, router, expert, base});
   const auto at = [](const float* p) { return reinterpret_cast<uintptr_t>(p); };
@@ -1630,8 +1629,7 @@ void shared_expert_add(float* x, const float* input, const float* router, const 
   const bool disjoint = at(x) + span <= at(input) || at(input) + span <= at(x);
   const auto run = [&](auto kernel, dim3 grid, size_t first) {
     const float *in = input + first, *shared = expert + first, *from = base ? base + first : nullptr;
-    if (L) launch_dependent(kernel, grid, dim3(512), *L, x + first, in, router, shared, from, hidden);
-    else kernel<<<grid, 512, 0, st>>>(x + first, in, router, shared, from, hidden);
+    launch_dependent(kernel, grid, dim3(512), L, x + first, in, router, shared, from, hidden);
   };
   if (!disjoint || hidden <= 2048) return run(k_shared_add<false>, dim3(rows), 0);
   for (int r = 0; r < rows; r += kMaxGridY)  // a wide row's values over several blocks
