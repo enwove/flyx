@@ -157,15 +157,15 @@ bool is_object_resident(const PagedRuntime& rt, int tid);
 
 struct TailPreloadItem {
   int tid = -1;
-  int ready_after_step = -1;
-  int wait_compute_step = -1;
-  int wait_wb_step = -1;
+  int last_touch = -1;       // the pass's last step that touches its slot, -1: none does
+  int last_write_back = -1;  // the last that copies from it to the host
   size_t bytes = 0;
   size_t pool_offset = ObjectRecord::kNoPoolOffset;  // its slot in the shared phase pool
   const uint8_t* host_src = nullptr;
   bool gpu_accessible = false;
-  bool low_zone = false;  // true: overlaps a prefill arena slot released after ready_after_step (needs step event wait)
   bool is_expert = false;
+  bool low_zone() const { return last_touch >= 0; }  // it waits for that step's event
+  int ready_after_step() const { return std::max(last_touch, 0); }
 };
 
 // One copy between pinned host and device memory on `stream`: a lane's inside TransferLanes' work, or the caller's.
@@ -332,13 +332,7 @@ struct PagedWeightsState {
   // update_paged_gather_flags has priced the layers for a decode plan: their paged_gather_r1/multi flags are the
   // decision a later session's reserve takes (max_paged_gather_rows), not the measured rates again.
   bool gather_flags_published = false;
-  // Decode rounds' staging of routed pageable expert groups (pageable_stage.h): backed by PagedRuntime's single
-  // DevicePool (pageable_decode_vmm) when VMM is active so granules recycle with zero driver alloc churn, falling
-  // back to device_malloc (pageable_decode_raw) otherwise.
-  PoolVmmBuf pageable_decode_vmm;
-  void* pageable_decode_raw = nullptr;
-  uint8_t* pageable_decode_buf = nullptr;
-  size_t pageable_decode_buf_bytes = 0;
+  PoolBuf pageable_stage;  // decode rounds' staging of routed pageable expert groups (pageable_stage.h)
   size_t pageable_stage_planned = 0;  // what the bound plan's rounds take: take_pageable_stage holds it
   DecodeDenseRing dense_ring;
   std::unique_ptr<DenseCpuMlpRuntime> dense_cpu_mlp;
@@ -370,6 +364,14 @@ struct PagedWeightsState {
   cudaStream_t hist_stream = nullptr;
   PinnedU32Buf host_hist_pinned;
   std::vector<size_t> hist_offsets;
+  // Layer i's route counters as fetch_route_histograms last read them: a prompt's [0, experts), its rounds' after; null
+  // where it has none.
+  const uint32_t* route_counts(size_t i) const {
+    if (!host_hist_pinned.data || i >= hist_offsets.size() || hist_offsets.size() != expert_layers.size() ||
+        !expert_layers[i].route_histogram)
+      return nullptr;
+    return host_hist_pinned.data + hist_offsets[i];
+  }
   std::vector<uint8_t> hist_valid;
   bool hist_cached_for_gather = false;
 
@@ -389,11 +391,7 @@ struct PagedWeightsState {
     }
     dense_cpu_mlp.reset();
     dense_ring.destroy();
-    pageable_decode_vmm.release();
-    free_device_ptr(pageable_decode_raw);
-    pageable_decode_raw = nullptr;
-    pageable_decode_buf = nullptr;
-    pageable_decode_buf_bytes = 0;
+    pageable_stage.release();
     if (hist_stream) {
       (void)cudaStreamSynchronize(hist_stream);
       (void)cudaStreamDestroy(hist_stream);
@@ -517,6 +515,11 @@ bool fetch_route_histograms(PagedWeightsState& st);
 // gather_probe.cpp
 void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
                           const std::unordered_map<int, uint8_t*>* high_zone_dev_ptrs = nullptr);
+
+// gather_choice.cpp
+// The layout class of a paged expert layer (paged_gather.h): gate|up one matrix or stored apart.  Each class is probed,
+// priced and enabled on its own rates.
+bool layer_separate(const flyx_bmodel* m, const ExpertLayer& el);
 void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_ptr_changed);
 
 // weight_pack.cpp

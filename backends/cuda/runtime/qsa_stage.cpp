@@ -92,16 +92,9 @@ void init_qsa_stage_shape(flyx_bmodel* m) {
 
 void release_qsa_stage(flyx_bmodel* m) {
   if (!m) return;
-  if (m->qsa_stage_held.load(std::memory_order_acquire) == 0 && !m->qsa_stage_raw &&
-      (!m->qsa_stage_vmm || m->qsa_stage_vmm->empty()))
-    return;
+  if (m->qsa_stage_mem.empty()) return;
   if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
-  if (m->qsa_stage_vmm) m->qsa_stage_vmm->release();
-  m->qsa_stage_vmm_bytes.store(0, std::memory_order_relaxed);
-  if (m->qsa_stage_raw) {
-    cudaFree(m->qsa_stage_raw);
-    m->qsa_stage_raw = nullptr;
-  }
+  m->qsa_stage_mem.release();
   m->qsa_stage_kv[0] = {};
   m->qsa_stage_kv[1] = {};
   m->qsa_stage_enc_k[0] = m->qsa_stage_enc_k[1] = nullptr;
@@ -116,22 +109,9 @@ bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom) {
   try {
     // qsa_stage_layout_bytes' layout, the parts placed where it counted them.
     const paged::QsaStageLayout lay = qsa_stage_parts(m);
-    const size_t raw = lay.bytes;
-    size_t actual = 0;
-    void* base = nullptr;
-    if (vmm_supported()) {
-      paged::ensure_runtime(m);
-      if (!m->qsa_stage_vmm) m->qsa_stage_vmm.reset(new paged::PoolVmmBuf());
-      m->qsa_stage_vmm->allocate(&m->paged->device_pool(), m->qsa_stage_cap_bytes);
-      base = m->qsa_stage_vmm->data();
-      actual = m->qsa_stage_vmm->mapped_bytes();
-      m->qsa_stage_vmm_bytes.store(actual, std::memory_order_relaxed);
-    } else {
-      base = device_malloc(raw);
-      m->qsa_stage_raw = base;
-      actual = raw;
-    }
-    unsigned char* const at0 = static_cast<unsigned char*>(base);
+    if (vmm_supported()) paged::ensure_runtime(m);
+    m->qsa_stage_mem.hold(paged::pool_of(m), lay.bytes);
+    unsigned char* const at0 = m->qsa_stage_mem.bytes_ptr();
     auto at = [&](size_t off) -> void* { return off == paged::QsaStageLayout::kNoPart ? nullptr : at0 + off; };
     m->qsa_stage_kv[0] = {};
     m->qsa_stage_kv[1] = {};
@@ -147,7 +127,7 @@ bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom) {
       m->qsa_stage_enc_v[i] = at(lay.enc_v[i]);
     }
     m->qsa_stage_map = static_cast<int*>(at(lay.map));
-    m->qsa_stage_held.store(actual, std::memory_order_release);
+    m->qsa_stage_held.store(m->qsa_stage_mem.bytes(), std::memory_order_release);
     return true;
   } catch (const OutOfDeviceMemory&) {
     release_qsa_stage(m);

@@ -242,24 +242,14 @@ class EncodeMemory {
 
   unsigned char* alloc(size_t bytes) {
     release();
-    if (!pool_) return static_cast<unsigned char*>(block_ = device_malloc(bytes));
-    const size_t page = pool_->granule(), need = (bytes + page - 1) / page * page, idle = pool_->free_bytes();
-    if (need > idle) device_room(need - idle, pieces_floor());
-    idle_before_ = idle;
-    void* base = pages_.reserve(-1, need, nullptr, "vision_scratch", pool_);
-    try {
-      pages_.ensure(need);
-    } catch (...) {
-      release();
-      throw;
-    }
-    return static_cast<unsigned char*>(base);
+    if (pool_) idle_before_ = pool_->free_bytes();
+    memory_.hold(pool_, bytes);
+    return memory_.bytes_ptr();
   }
 
  private:
   void release() noexcept {
-    if (block_) cudaFree(std::exchange(block_, nullptr));
-    pages_.release();
+    memory_.release();
     if (!idle_before_) return;
     try {
       pool_->trim(*idle_before_);
@@ -268,8 +258,7 @@ class EncodeMemory {
     idle_before_.reset();
   }
   paged::PagePool* pool_;
-  void* block_ = nullptr;
-  VmmDemandBuf pages_;
+  paged::PoolBuf memory_;
   std::optional<size_t> idle_before_;
 };
 
@@ -464,7 +453,7 @@ struct VisionPass {
   VisionPass(flyx_plan* plan, const flyx_vision_input& input)
       : p(plan), m(plan->m), in(input), stem(std::get<VisionStemBlock>(*plan->block.front())),
         rows(input, stem.cls_token.present()), sizes(plan, rows.N, input.n_patches),
-        arena_memory(pool()), slot_memory(pool()) {}
+        arena_memory(paged::pool_of(m)), slot_memory(paged::pool_of(m)) {}
   ~VisionPass() {
     if (st) cudaStreamSynchronize(st);
   }
@@ -493,8 +482,6 @@ struct VisionPass {
   }
 
  private:
-  paged::PagePool* pool() const { return m->paged && vmm_supported() ? &m->paged->device_pool() : nullptr; }
-
   void check() const {
     for (const Block* blk : p->block)
       if (const auto* s = std::get_if<VisionStemBlock>(blk); s && in.patch_dim != s->in_dim)
@@ -519,15 +506,14 @@ struct VisionPass {
         alloc(n_slots = 1);
       }
     };
-    void* shared = m->prefill_vmm_ptr ? m->prefill_vmm_ptr : m->prefill_allocs.empty() ? nullptr : m->prefill_allocs[0];
-    if (shared && m->prefill_bytes >= base) {
+    if (const paged::PoolBuf& shared = m->prefill_mem; !shared.empty() && shared.bytes() >= base) {
       if (m->prefill_ev) CK(cudaStreamWaitEvent(st, m->prefill_ev, 0));
       m->prefill_dirty = true;
       borrowed = true;
-      arena = static_cast<unsigned char*>(shared);
-      if (stages) n_slots = int(std::min<size_t>(2, (m->prefill_bytes - base) / slot));
+      arena = shared.bytes_ptr();
+      if (stages) n_slots = int(std::min<size_t>(2, (shared.bytes() - base) / slot));
       slots = arena + base;
-    } else if (stages && pool()) {
+    } else if (stages && paged::pool_of(m)) {
       two_or_one([&](int n) { arena = arena_memory.alloc(base + size_t(n) * slot); });
       slots = arena + base;
     } else {
@@ -832,19 +818,18 @@ int vision_room(flyx_plan* p, int32_t* out_patches) {
     size_t workspace = 0;
     {
       std::lock_guard lock(m->prefill_mu);
-      if (m->prefill_vmm_ptr || !m->prefill_allocs.empty()) workspace = m->prefill_bytes;
+      workspace = m->prefill_mem.bytes();
     }
-    const bool use_paged_vmm = m->paged != nullptr && vmm_supported();
-    const size_t gran = use_paged_vmm ? m->paged->device_pool().granule() : vmm_granularity();
-    const size_t pooled = use_paged_vmm ? m->paged->device_pool().free_bytes() : 0;
-    const size_t spare = device_spare(use_paged_vmm ? pieces_floor() : kPagedFloor) + pooled;
+    const paged::PagePool* const pool = paged::pool_of(m);
+    const size_t gran = pool ? pool->granule() : vmm_granularity();
+    const size_t spare = pool ? device_spare(pieces_floor()) + pool->free_bytes() : device_spare(kPagedFloor);
     auto pages = [&](size_t bytes) { return (bytes + gran - 1) / gran * gran; };
     auto fits = [&](int patches) {
       const int N = patches + class_rows;
       const VisionArena arena(p, N, patches);
       const size_t base = arena.base_bytes(N, 1), slot = arena.host_lins.empty() ? 0 : arena.slot_stride();
       if (workspace >= base) return workspace - base >= slot || pages(slot) <= spare;
-      return (use_paged_vmm ? pages(base + slot) : pages(base) + pages(slot)) <= spare;
+      return (pool ? pages(base + slot) : pages(base) + pages(slot)) <= spare;
     };
     // fits(lo); 0: none.  An arena's kernel rows do not follow its rows (VisionArena's max_k: its blocks' widths).
     int lo = 0, hi = std::max(0, std::min(p->max_rows, VisionArena(p, 1, 1).kernel_rows() - class_rows));

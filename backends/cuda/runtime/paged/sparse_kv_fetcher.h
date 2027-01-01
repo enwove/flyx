@@ -11,15 +11,14 @@
 // qsa_prepare) and the packed QSA stores stay each indexer's own.
 #pragma once
 
+#include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/sparse_kv_plan.h"
 #include "core/interfaces/kv_indexer.h"
 
 #include <cuda_runtime_api.h>
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 struct flyx_bmodel;
@@ -34,8 +33,8 @@ struct QsaCache;
 
 namespace flyx::cuda::paged {
 
+class ObjectTable;
 class PagedRuntime;
-class PoolVmmBuf;
 struct TransferLanes;
 
 // The paged runtime's transfer lanes (nullptr: no paged runtime), for a mover outside the paged layer.
@@ -115,50 +114,32 @@ class SparseKvFetcher {
   // Release all GPU and mapped-pinned allocations owned by this fetcher.
   void release() noexcept;
 
-  size_t device_bytes() const noexcept { return dev_bytes_; }
+  size_t device_bytes() const noexcept { return fetcher_mem_.bytes() + mat_mem_.bytes(); }
   size_t pinned_bytes() const noexcept { return pinned_bytes_; }
 
  private:
-  struct TailRing {
-    void* k = nullptr;
-    void* v = nullptr;
-    float* ks = nullptr;
-    float* vs = nullptr;
-    size_t bytes = 0;
-    size_t row = 0;
-    int nkv = 0;
-    int ring_slots = 0;
-    bool fp8 = false;
-  };
-
-  void set_session_ext_bytes(std::atomic<size_t>* counter, size_t& slot, size_t next) noexcept;
+  // Whether `layers` are the layers bound, each to the host memory the table has its K/V in now.
+  bool bound_to(const ObjectTable& objects, const flyx_seq& s, const std::vector<int>& layers) const;
+  // Takes the device memory of the layers' tail rings and, behind them, of what grows with a round: the drains' table
+  // and the miss map.  Returns where in fetcher_mem_ each ring begins.  `keep_rings`: they hold rows not drained yet,
+  // so only what lies behind them is cleared.
+  std::vector<size_t> take_device(const flyx_bmodel* m, const flyx_seq& s, const std::vector<int>& layers,
+                                  bool keep_rings);
+  // Binds s->page_layers[nth]: its newest rows in the tail ring at `ring`, every row in its pageable host memory.
+  void bind_layer(const flyx_bmodel* m, flyx_seq* s, size_t nth, uint8_t* ring);
   // Lays the gather out as `block` in mapped memory, a larger one where the last does not hold it.
   void ensure_gather_pinned(PageGatherBlock block);
 
-  struct PoolBufDeleter {
-    void operator()(PoolVmmBuf* p) const noexcept;
-  };
-  std::atomic<size_t>* session_ext_bytes_ = nullptr;
-  // Unified DevicePool backing for miss_map_dev_ + drain_dev_ + all active layer tail rings (one VMM granule rounding).
-  std::unique_ptr<PoolVmmBuf, PoolBufDeleter> fetcher_vmm_;
-  void* fetcher_raw_ = nullptr;
-  size_t fetcher_bytes_ = 0;
-  size_t fetcher_ext_bytes_ = 0;
+  PoolBuf fetcher_mem_;  // the bound layers' tail rings, then drain_dev_ and miss_map_dev_
   size_t rings_total_bytes_ = 0;
-  std::vector<TailRing> rings_;  // indexed by s->kv index (carved from fetcher_vmm_ / fetcher_raw_)
   int32_t* miss_map_dev_ = nullptr;
   PageDrainLayer* drain_dev_ = nullptr;
 
-  std::unique_ptr<PoolVmmBuf, PoolBufDeleter> mat_vmm_;
-  void* mat_raw_ = nullptr;
-  void* mat_buf_ = nullptr;  // materialize_from_pageable's staging (materialize_staging_bytes at the capacity)
-  size_t mat_bytes_ = 0;
-  size_t mat_ext_bytes_ = 0;
+  PoolBuf mat_mem_;  // materialize_from_pageable's staging (materialize_staging_bytes at the capacity)
 
   void* pinned_host_ = nullptr;
   void* pinned_dev_ = nullptr;
   size_t pinned_bytes_ = 0;
-  size_t dev_bytes_ = 0;
 
   PageGatherBlock gather_;  // in the pinned block, for bound_layers_
 
