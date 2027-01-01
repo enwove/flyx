@@ -1393,16 +1393,21 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     for (float* p : {du, r2, da, wide}) CK(cudaFree(p));
   }
   // rounds: relu2 into the down GEMM's 8-bit rows (swiglu_moe_q8, q8_ready) where moe_round_q8_down takes them, the
-  // bits of moe_act_rows' path
-  for (const int rows : {1, 4, 16}) {
+  // bits of moe_act_rows' path even when the next launch can start before its producer finishes
+  KernelOptions dependent = opts(TL);
+  dependent.pdl = true;
+  Launch round = TL;
+  round.opt = &dependent;
+  round.round_rows = true;
+  for (const int rows : {1, 2, 4, 16}) {
     const std::string rt = tag + " rows " + std::to_string(rows);
-    const bool takes = moe_round_q8_down(wd.w, rows, top_k, I, &msc, TL);
+    const bool takes = moe_round_q8_down(wd.w, rows, top_k, I, &msc, round);
     expect_true("moe_round_q8_down takes the RELU2 experts' down" + rt, takes);
     if (!takes) continue;
     poison_all();
-    const int g = moe_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, TL);
+    const int g = moe_gate_up(d_x, H, wu.w, d_eidx, rows, top_k, I, H, act, false, raw, I, &msc, round);
     swiglu_moe_q8(raw, I, I, rows * top_k, msc, moe_q8_mins(wd.w), 0, FLYX_MOE_RELU2, kLimit);
-    moe_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, TL, nullptr, g, nullptr, nullptr,
+    moe_down(nan_act, I, wd.w, d_eidx, d_ew, rows, top_k, H, I, y, H, false, &msc, round, nullptr, g, nullptr, nullptr,
              NextNorm{}, true);
     expect_bits("RELU2 experts' swiglu_moe_q8 into the down GEMM = moe_act_rows" + rt, down(y, size_t(rows) * H),
                 res[size_t(rows)].y);

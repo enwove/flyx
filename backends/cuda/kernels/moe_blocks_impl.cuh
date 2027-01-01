@@ -101,8 +101,8 @@ constexpr bool kNoExternalScale<F, std::void_t<decltype(F::kNoExternalScale)>> =
 template <class F, bool FUSE_ACT, int C, int U, int BT, bool SWAP_GRID = false, int WARPS = kMoeDp4aWarps,
           bool MACT = false, bool CACHE_ROWS = false, class Local = typename F::Local>
 __device__ __forceinline__ void moe_dp4a_tile(
-    const Tables& T, const Local& local, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
-    const float* __restrict__ q8_s, const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
+    const Tables& T, const Local& local, const int8_t* q8_a, const float* q8_d, const float* q8_s,
+    const uint8_t* __restrict__ W, const uint16_t* __restrict__ D,
     const float* __restrict__ RS, const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up,
     const float* __restrict__ RS_up, int N_exp, int I_or_H, int K, int e, int nb, const int* s_pids, const int* s_rids,
     float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16,
@@ -317,16 +317,18 @@ __device__ __forceinline__ void resolve_expert_group_gu(const ExpertGroupTable& 
 struct EmptyLocal {};
 
 // MACT: gpt-oss's fused activation (moe_dp4a_tile), mact at the end where the other instances read no MoeAct.
+// The preceding launch can still be writing the staged rows and routing tables. As in q8out,
+// neither __ldg nor const __restrict__ may move their loads ahead of pdl_wait().
 template <class F, bool FUSE_ACT, bool IS_DOWN, bool DIRECT_R1, int CFG, int C, int U, bool EXPLICIT_CONFIG,
           bool MACT = false>
 __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoeDp4aWarps))
-    k_moe_blocks_q8_dp4a(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
-                         const float* __restrict__ q8_s, const uint8_t* __restrict__ W,
+    k_moe_blocks_q8_dp4a(Tables T, const int8_t* q8_a, const float* q8_d, const float* q8_s,
+                         const uint8_t* __restrict__ W,
                          const uint16_t* __restrict__ D, const float* __restrict__ RS,
                          const uint8_t* __restrict__ W_up, const uint16_t* __restrict__ D_up,
                          const float* __restrict__ RS_up, int N_exp, int I_or_H, int K,
-                         const int* __restrict__ eidx, const MoeTask* __restrict__ tasks,
-                         const int* __restrict__ n_tasks, const int* __restrict__ pairs, int top_k, float situ_beta,
+                         const int* eidx, const MoeTask* tasks, const int* n_tasks, const int* pairs,
+                         int top_k, float situ_beta,
                          float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16,
                          int exact_situ, int bank_first, int bank_count, MoeAct mact, ExpertGroupTable gt,
                          ExpertGroupTable gt_up) {
@@ -370,7 +372,7 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
       resolve_expert_group_gu<MACT, FUSE_ACT>(gt, gt_up, e, W, D, RS, W_up, D_up, RS_up, mact, I_or_H);
 #pragma unroll
       for (int b = 0; b < BT; ++b) {
-        const int pid = b < nb ? __ldg(pairs + tk.p0 + b) : 0;
+        const int pid = b < nb ? pairs[tk.p0 + b] : 0;
         pids[b] = pid;
         rids[b] = IS_DOWN ? pid : (pid / top_k);
       }
