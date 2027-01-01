@@ -1024,7 +1024,7 @@ void poison_moe_q8(const MoeScratch& sc, int rows, int K) {
 }
 
 // The fused 8-bit outputs of gateless experts (Q8_0 in rounds and passes, MXFP4 in rounds),
-// relu2 of the limit in their epilogues: the dp4a GEMM's in rounds of 1, 4 and 16 rows (moe_bank_gate_up_q8out,
+// relu2 of the limit in their epilogues: the dp4a GEMM's in rounds of 1–4 and 16 rows (moe_bank_gate_up_q8out,
 // moe_dp4a_q8out_takes) and the prompt kernel's in a pass of 40 (moe_bank_gate_up_mmq_q8out, moe_mmq_fast_q8out_takes,
 // moe_q8_fast) give the bits of the raw up GEMM, then swiglu_moe_q8 of the same limit, with and without minima; limit
 // 0 (the plain square) gives other rows, so the limit is not dropped.
@@ -1038,7 +1038,7 @@ void q8out_limit_case(const ExpertSet& wu, const float* d_x, const int* d_eidx, 
   Launch Lfast = TL;
   Lfast.opt = &opt_fast;
   const MoeAct act{FLYX_MOE_RELU2, 0.f, kLimit, nullptr}, square{FLYX_MOE_RELU2, 0.f, 0.f, nullptr};
-  for (const int rows : {1, 4, 16, 40}) {
+  for (const int rows : {1, 2, 3, 4, 16, 40}) {
     const bool pass = rows > FLYX_MAX_ROWS;
     const Launch& L = pass ? Lfast : TL;
     const bool takes = pass ? moe_mmq_fast_q8out_takes(wu.w, rows, top_k, I, H, &msc, L, FLYX_MOE_RELU2)
@@ -1226,6 +1226,9 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
   std::vector<int> eidx;
   Vec ew;
   route_rows(kRows, E, top_k, &eidx, &ew);
+  // The same MXFP4 down rows must agree in a singleton, a full two-row tile and a four-row tile.
+  if (dn_dtype == FLYX_DT_GGML_MXFP4)
+    for (int r = 1; r < 4; ++r) std::copy_n(eidx.begin(), top_k, eidx.begin() + r * top_k);
   float* d_x = up(x);
   float* d_ew = up(ew);
   int* d_eidx = up_i(eidx);
@@ -1255,7 +1258,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     return result(rows);
   };
   std::vector<ExpertRun> res(size_t(kRows) + 1);
-  for (const int rows : {1, 4, 8, 16, kRows}) res[size_t(rows)] = unified(wu.w, wd.w, rows, 0);
+  for (const int rows : {1, 2, 4, 8, 16, kRows}) res[size_t(rows)] = unified(wu.w, wd.w, rows, 0);
 
   // float64, each GEMM on the 8-bit rows it takes of its input
   auto against_f64 = [&](const ExpertRun& run, int rows, const std::string& how, bool mxfp8 = false) {
@@ -1346,7 +1349,7 @@ void relu2_experts_case(int up_dtype, int dn_dtype, int H, int I) {
     float* r2 = poisoned(size_t(M) * I);
     swiglu(du, I, I, r2, I, M, 0, FLYX_MOE_RELU2, false, kLimit);
     expect_bits("RELU2 experts' moe_act_rows = relu2" + tag, down(r2, size_t(M) * I), res[16].a);
-    for (const int rows : {1, 4, 8}) {
+    for (const int rows : {1, 2, 4, 8}) {
       const size_t m = size_t(rows) * top_k;
       const std::string rt = tag + ": rows " + std::to_string(rows) + " = among 16";
       expect_bits("RELU2 experts' up" + rt, res[size_t(rows)].u, slice(res[16].u, 0, m * I));
