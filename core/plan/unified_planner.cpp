@@ -2157,10 +2157,10 @@ size_t timing_reference(const std::vector<TimedPrices>& off) {
 // The tokens a millisecond each layout decodes `mix` at. Compare like rounds with the reference, then put the
 // rates on the entered layout's clock so the time saved can be compared with the time a move costs.
 std::vector<double> rates_by_times(const std::vector<PreparedLayout>& layouts, int here, const LayoutRounds& rounds,
-                                   const MixByKind& mix, const LayoutTimes& times) {
+                                   const MixByKind& mix, const std::vector<LayoutTimes::Known>& known) {
   std::vector<TimedPrices> off(layouts.size());
   for (size_t i = 0; i < layouts.size(); ++i)
-    for (const auto& [key, t] : times.known(int(i)).times)
+    for (const auto& [key, t] : known[i].times)
       off[i][key] = {.took_ms = t.ms, .priced_ms = layout_rounds_ms(layouts[i], rounds, t)};
   const size_t ref = timing_reference(off);
   std::array<Off, kRoundKinds> own;
@@ -2224,7 +2224,7 @@ LayoutRates note_layout_times(const std::vector<PreparedLayout>& layouts, int he
   const bool told = times->note(w.timed);
   const DecodedMix recent = whole_mix(w.recent);
   LayoutRates result{.priced = prepared_rates(layouts, rounds, recent),
-                     .timed = rates_by_times(layouts, here, rounds, w.recent, *times)};
+                     .timed = rates_by_times(layouts, here, rounds, w.recent, times->known())};
   const auto& rates = result.timed;
   const double current = reply_rate(w, size_t(here), rates[size_t(here)]);
   if (told) {
@@ -2384,7 +2384,8 @@ LayoutsTaken UnifiedPlanner::take_decode_layouts(std::vector<PreparedLayout> lay
 }
 
 LayoutsTaken UnifiedPlanner::take_known_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds,
-                                                double solve_ms, std::optional<ReplyClass> previous) {
+                                                double solve_ms, std::optional<ReplyClass> previous,
+                                                const MixByKind* decoded) {
   choices_.prepared = std::move(layouts);
   choices_.prompts = {};
   choices_.rentals.assign(choices_.prepared.size(), {});
@@ -2393,6 +2394,10 @@ LayoutsTaken UnifiedPlanner::take_known_layouts(std::vector<PreparedLayout> layo
   std::vector<LayoutTimes::Known> known;
   for (const PreparedLayout& l : choices_.prepared) known.push_back(choices_.known[size_t(l.round.cls)]);
   LayoutsTaken taken = start_layout(choices_.prepared, rounds, previous);
+  if (decoded && taken.rates.size() > 1) {
+    taken.rates = rates_by_times(choices_.prepared, taken.entered, rounds, *decoded, known);
+    taken.entered = fastest_layout(taken.rates);
+  }
   enter_layout(taken.entered);
   set_times(LayoutTimes(std::move(known), choices_.entered));
   return taken;
@@ -2659,7 +2664,7 @@ MoveTiming UnifiedPlanner::weigh_sessions(const DecodeHome& home, PlanRequest he
   }
   for (size_t i = 0; i < choices_.prepared.size(); ++i)
     choices_.known[size_t(choices_.prepared[i].round.cls)] = times.known(int(i));
-  choice->taken = take_known_layouts(std::move(prepared), r, decode_solve_ms_);
+  choice->taken = take_known_layouts(std::move(prepared), r, decode_solve_ms_, {}, &choice->weighing.recent);
   // Priced on the layers the published expert cache serves, no plan is read again.
   for (PreparedLayout& layout : choices_.prepared) layout.plan = {};
   choice->install = choices_.prepared[size_t(choices_.entered)].prices;

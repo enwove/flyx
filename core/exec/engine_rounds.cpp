@@ -240,9 +240,8 @@ void Engine::log_layouts_taken(const plan::LayoutsTaken& taken) const {
       }
       text += ")";
     }
-    log::info("flyx: decode layouts by the acceptance a session starts from: %s: decoding starts in the one for %s "
-              "rounds",
-              text.c_str(), rounds_name(taken.layouts[size_t(taken.entered)].round.cls));
+    log::info("flyx: decode layouts: %s: decoding starts in the one for %s rounds", text.c_str(),
+              rounds_name(taken.layouts[size_t(taken.entered)].round.cls));
   }
 }
 

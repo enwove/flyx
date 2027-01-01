@@ -928,6 +928,7 @@ class LayoutTimes {
   // `weighed`, a copy of this one, was weighed and nothing of it is entered (LayoutRental::keep_wait).
   void keep_wait(const LayoutTimes& weighed);
   const Known& known(int i) const { return layouts_[size_t(i)]; }
+  const std::vector<Known>& known() const { return layouts_; }
 
  private:
   bool told() const { return visit_rounds_ >= kFirstTimesRounds; }
@@ -1229,7 +1230,9 @@ struct LayoutsTaken {
     std::vector<double> move_ms;  // PreparedLayout::move_ms
   };
   int entered = 0;
-  std::vector<double> rates;  // tokens a millisecond by the acceptance a session starts from (one layout: none)
+  // Tokens a millisecond, by the acceptance a session starts from, or for other sessions by what was decoded and timed
+  // (one layout: none).
+  std::vector<double> rates;
   std::vector<Layout> layouts;
   std::optional<SolvedRound> solved;  // of a load's layouts (none: that solve failed)
 };
@@ -2243,8 +2246,8 @@ class UnifiedPlanner {
   //    differ from the workload's, the layout decoding is in against the one solved for the count measured, both priced
   //    for the sessions measured (weigh_session_layouts).  A move makes them the workload's and prepares the layouts
   //    again for them, priced in the terms of the prices installed (in_terms_of), each knowing what was known of its
-  //    class's (LayoutTimes::Known), decoding in the one start_layout names.  Where they do not differ, that rental
-  //    forgets its loss; while a trial holds moves they are not weighed.
+  //    class's (LayoutTimes::Known), decoding in the fastest by that.  Where they do not differ, that rental forgets
+  //    its loss; while a trial holds moves they are not weighed.
   //  - Then, with two layouts or more, the entered one against each other (weigh_prepared_layouts): the
   //    drafters' weights held on the device, or in host memory, read by the rounds that draft; the layers the CPU runs,
   //    cheap for a row and dear for many.  A layout whose trial is paid is entered before any other move, whatever it
@@ -2455,9 +2458,10 @@ class UnifiedPlanner {
   void enter_layout(int i);  // decoding enters choices_.prepared[i]
   void set_times(LayoutTimes times);
   void weigh_trial_after(int rounds);  // rounds from now on; 0: no trial is under way
-  // take_decode_layouts, each layout at what `choices_.known` has of its class.
+  // take_decode_layouts, each layout at what `choices_.known` has of its class.  `decoded`: what was decoded lately,
+  // which decoding enters the fastest layout for by what its rounds took (rates_by_times), not by the prices alone.
   LayoutsTaken take_known_layouts(std::vector<PreparedLayout> layouts, const LayoutRounds& rounds, double solve_ms,
-                                 std::optional<ReplyClass> previous = {});
+                                  std::optional<ReplyClass> previous = {}, const MixByKind* decoded = nullptr);
   // weigh_decode_layouts' weighing of the sessions measured (choice->weighing.together) on their rental; now: moved,
   // what `times` has of each class's layout known of the new one. A refused solve leaves the rentals as they are.
   MoveTiming weigh_sessions(const DecodeHome& home, PlanRequest here, const std::function<const LayoutRounds&()>& rounds,

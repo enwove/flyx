@@ -4600,7 +4600,7 @@ void test_sessions_weighing_with_drafter() {
   UnifiedPlanner turns;
   loaded(turns);
   const ReplyClass dear = turns.decode_round().cls;
-  int session_moves = 0, found = -1, back = 0;
+  int session_moves = 0, found = -1, back = 0, moved_back = 0;
   constexpr int kTurns = 400;
   for (int n = 0; n < kTurns; ++n) {
     const PreparedLayout& at = turns.prepared_layouts()[size_t(turns.entered_layout())];
@@ -4610,12 +4610,15 @@ void test_sessions_weighing_with_drafter() {
     const DecodedMix mix = timed(at, two_together ? enough : 5.0 * enough, in_dear ? 3.0 : 1.0);
     const DecodeHomeChoice c = weigh_on(turns, mix, two_together ? 2 : 1);
     session_moves += found < 0 && c.taken;
+    moved_back += found >= 0 && c.taken && turns.decode_round().cls == dear;
   }
   check(session_moves >= 3 && found > 0 && found < 40,
         "sessions in turn: after " + std::to_string(session_moves) +
             " moves between their layouts, the class that runs as priced is tried at turn " + std::to_string(found));
   check(back < kTurns / 10, "  and kept, whatever sessions decode: " + std::to_string(back) + " of " +
                                 std::to_string(kTurns) + " turns in the slower one after that");
+  check(moved_back == 0, "  nor does a change of sessions ever go back to it by its prices: " +
+                             std::to_string(moved_back) + " moves did");
 
   // The same move where the layout to move to is refused.
   UnifiedPlanner refuses;
