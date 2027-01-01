@@ -355,6 +355,8 @@ void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step) {
         rt.wait_evict_for_object(item.tid, nullptr, /*host_cpu_read=*/true);
       }
     }
+    // A slot touching a final-step release cannot be issued until after end_step has tracked that source.
+    rt.executor().tail_writes(item.pool_offset, item.bytes);
     RestoreJob job = make_tail_restore_job(item, arena_base, st.tail_seq);
     job.after = std::move(after);
     st.tail_preloaded_bytes += item.bytes;

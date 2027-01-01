@@ -201,6 +201,11 @@ class StepExecutor {
   // never released: on the success path that list is non-empty only when the walk forgot a release (M-2).
   void finish_pass(bool return_to_decode = false);
 
+  // A whole pull still live in the final step can supply a relocation on the next switch. A tail preload may
+  // overwrite it after the step, even if the preload is cancelled before it can publish the destination.
+  void tail_writes(size_t offset, size_t bytes);
+  std::vector<PromotedArenaSlot> take_return_sources() { return std::exchange(return_sources_, {}); }
+
   // Deterministically abort a pass from any state without throwing (drains streams and unmaps workspace).
   void abort_pass() noexcept;
 
@@ -358,6 +363,7 @@ class StepExecutor {
   // loudly if anything remains (M-2).
   std::vector<PassAcquisition> pass_acquisitions_;
   std::vector<PromotedArenaSlot> pass_promoted_;
+  std::vector<PromotedArenaSlot> return_sources_;  // never treated as resident or as an object's only copy
   int tracking_step_ = -1;  // issuing step stamped onto acquisitions made right now (begin_step/start_pass set it)
 
   struct StageScheduleItem {

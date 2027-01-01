@@ -567,6 +567,7 @@ void preserve_and_release_direct_holds(PagedRuntime& rt, bool preserve_resident_
 }
 
 void clear_active_plan(PagedRuntime& rt) {
+  rt.executor_.take_return_sources();
   rt.retire_resident_holds();
   rt.last_decode_resident_holds_.clear();
   rt.host_read_tids_.clear();
@@ -1135,6 +1136,26 @@ void PhaseSwitch::plan_and_save_relocations(ReservePlan& rp) {
   for (const auto& slot : tp_.pool_slots) {
     if (size_t(slot.tid) >= next_pool_by_tid.size()) next_pool_by_tid.resize(size_t(slot.tid) + 1u);
     next_pool_by_tid[size_t(slot.tid)] = slot;
+  }
+
+  // A final streamed weight has no previous pool slot. Reuse the released bytes once, just like a
+  // moving dual-copy resident. Its host mirror remains available if a relocation cycle drops the move.
+  const auto sources = rt_.executor_.take_return_sources();
+  if (rp.can_use_arena_inplace && rt_.has_plan() && rt_.plan_phase() == 0u && plan_.phase == 1u && !tp_.weights_stay) {
+    for (const auto& src : sources) {
+      if (size_t(src.object) >= next_pool_by_tid.size() || tp_.prev_pool_by_tid.count(src.object)) continue;
+      auto& dst = next_pool_by_tid[size_t(src.object)];
+      if (dst.tid < 0 || dst.bytes != src.bytes || dst.offset == src.offset ||
+          src.offset > tp_.prev_arena_mapped || src.bytes > tp_.prev_arena_mapped - src.offset ||
+          has_valid_pool_slot(src.object, dst.offset, dst.bytes))
+        continue;
+      const auto& rec = rt_.table_.get(src.object);
+      if (!is_weight_object_kind(rec.kind) || rec.release_host_on_move || rec.logical_bytes != src.bytes ||
+          !rec.host_range_valid(0, src.bytes))
+        continue;
+      rp.d2d_reloc.push_back({src.object, src.offset, dst.offset, src.bytes, false, true});
+      dst.tid = -1;  // two live copies can be released on the same step, but only one can supply the slot
+    }
   }
 
   // Every slot that moves within the pool is copied there on the device.  A weight held twice is copied only where all

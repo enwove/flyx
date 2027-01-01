@@ -281,6 +281,57 @@ void test_pull_without_host_copy_throws() {
   EXPECT(table.stream_arena_live_bytes() == 0 && table.get(id).mapped_bytes == 0);
 }
 
+// A final pull can change address on the way back to decode. Only the actual surviving binding is a source.
+void test_final_pull_sources() {
+  PagePool dev_pool(/*host=*/false), host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  table.ensure_stream_arena(2 * g);
+  ObjectDesc d;
+  d.name = "streamed";
+  d.kind = ObjectClass::dense_weights;
+  d.va_bytes = d.bytes = g;
+  const int id = table.add_object(d);
+  table.ensure_host_backing(id, g, HostTier::pinned);
+  table.add_host_valid_range(id, 0, g);
+  StepLists lists;
+  const StepPiece a{id, 0, g, 0, 0}, b{id, 0, g, 0, g};
+  lists.pull_before_first = {a, b};
+  lists.steps.resize(2);
+  lists.steps[0].release = {a};
+  lists.steps[1].release = {b};
+  CudaStream compute;
+  compute.create();
+  StepExecutor exec(table);
+  const auto pass = [&] {
+    exec.start_pass(lists, compute);
+    for (size_t i = 0; i < lists.steps.size(); ++i) {
+      exec.begin_step(i);
+      exec.end_step(i);
+    }
+  };
+  pass();
+  exec.finish_pass(true);
+  const auto sources = exec.take_return_sources();
+  EXPECT(sources.size() == 1 && sources.front().offset == g && sources.front().bytes == g);
+  EXPECT(exec.take_return_sources().empty());
+  pass();
+  exec.tail_writes(2 * g - 1, 1);
+  exec.finish_pass(true);
+  EXPECT(exec.take_return_sources().empty());
+  pass();
+  exec.finish_pass(true);
+  exec.issue_pull({b}, nullptr);
+  table.unbind_arena_range(id, 0, g, g);
+  EXPECT(exec.take_return_sources().empty());
+  pass();
+  exec.finish_pass(false);
+  EXPECT(exec.take_return_sources().empty());
+  pass();
+  exec.abort_pass();
+  EXPECT(exec.take_return_sources().empty());
+}
+
 // The stream arena past what the plans use stays mapped, held for the device pool: counted idle, taken back by the next
 // publish without a mapping call, and given back (unmapped) only when the pool runs short of free handles or trims
 // past them.
@@ -3136,8 +3187,11 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
   rt.executor().end_step(1);
 
   rt.executor().begin_step(2);
+  const int tid_head = rt.find_object_by_key(flat_pre.objects[size_t(head)].key);
+  const auto* arena = rt.objects().stream_arena_ptr();
+  const size_t head_offset = size_t(rt.objects().current_device_ptr(tid_head) - arena);
   rt.executor().end_step(2);
-  rt.executor().finish_pass();
+  rt.executor().finish_pass(/*return_to_decode=*/true);
   EXPECT(rt.executor().stats().vmm.map_calls == 0 && rt.executor().stats().vmm.unmap_calls == 0);
 
   // Transition to decode (phase 1): eg0 stays on its fixed VA (session-resident across both phases), while the 4
@@ -3145,6 +3199,7 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
   // subsequent prefill <-> decode transitions perform zero VMM calls).
   flyx::plan::WalkPlan wp_dec = flyx::plan::floor_plan(m);
   for (size_t i = 0; i < m.objects.size(); ++i) wp_dec.keep[i] = flyx::plan::Keep::resident;
+  wp_dec.ownership.assign(m.objects.size(), flyx::plan::OwnershipPolicy::keep_host_for_streaming);
   const auto wr_dec = flyx::plan::walk(m, wp_dec);
   EXPECT(wr_dec.valid);
   ManifestRequest req_dec;
@@ -3154,7 +3209,15 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
   for (int i = 0; i < int(m.objects.size()); ++i) dec_lreq.objects.push_back(i);
   dec_lreq.fixed_va.assign(m.objects.size(), 0);
   dec_lreq.fixed_va[size_t(eg0)] = 1;
-  const auto dec_layout = flyx::plan::build_pool_layout(m, dec_lreq);
+  auto dec_layout = flyx::plan::build_pool_layout(m, dec_lreq);
+  // Force a different home for the last weight without moving any boundaries (all slots have the same size).
+  for (auto& slot : dec_layout.slots) {
+    if (slot.object_id == head && slot.offset == head_offset) {
+      auto& other = slot.offset ? dec_layout.slots.front() : dec_layout.slots.back();
+      std::swap(slot.object_id, other.object_id);
+      break;
+    }
+  }
   const auto flat_dec = flyx::plan::flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec, nullptr, &dec_layout);
   publish_flat(rt, flat_dec);
   EXPECT(rt.stream_arena_mapped_bytes() == 4 * g);
@@ -3162,6 +3225,12 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
   EXPECT(rt.resident_device_ptr(tid_eg0) == rt.objects().get(tid_eg0).fixed_device_ptr());
   EXPECT(rt.objects().get(tid_eg1).is_pool_resident());
   EXPECT(rt.objects().get(tid_d0).is_pool_resident());
+
+  EXPECT(rt.last_load_diag().reloc_bytes == g);
+  EXPECT(rt.is_pool_contents_valid(tid_head, g));
+  std::vector<uint8_t> check(g);
+  CK(cudaMemcpy(check.data(), rt.resident_device_ptr(tid_head), g, cudaMemcpyDeviceToHost));
+  EXPECT(std::memcmp(check.data(), rt.objects().get(tid_head).host_ptr(), g) == 0);
 
   // Round-trip decode -> prefill -> decode performs zero VMM calls.
   rt.reset_load_vmm_stats();
@@ -14098,6 +14167,7 @@ int main() {
   run("test_page_pool_edge_cases", test_page_pool_edge_cases);
   run("test_delta_remap_and_shrink_preservation", test_delta_remap_and_shrink_preservation);
   run("test_pull_without_host_copy_throws", test_pull_without_host_copy_throws);
+  run("test_final_pull_sources", test_final_pull_sources);
   run("test_stream_arena_holds_its_tail", test_stream_arena_holds_its_tail);
   run("test_nonzero_offsets_slices_and_partial_writeback", test_nonzero_offsets_slices_and_partial_writeback);
   run("test_async_overlap_untimed_and_deferred_timing", test_async_overlap_untimed_and_deferred_timing);

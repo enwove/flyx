@@ -105,6 +105,7 @@ class StepExecutor::Pull {
 
 void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t done_event) {
   if (lists_) throw std::logic_error("paged: direct pull during a scheduled pass");
+  return_sources_.clear();  // a direct pull between passes may reuse any released arena address
   issue_pull_timed(pieces, done_event, nullptr);
 }
 

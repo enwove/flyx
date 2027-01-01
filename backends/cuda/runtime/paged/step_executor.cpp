@@ -610,6 +610,21 @@ void StepExecutor::release_pass_acquisitions() noexcept {
 
 void StepExecutor::forget_acquisition(const StepPiece& piece) {
   if (piece.bytes == 0) return;
+  // Match ObjectTable::unbind_arena_range. Two uses of the same weight can occupy different slots.
+  if (piece.arena_offset != kNoArenaOffset) {
+    for (auto it = pass_acquisitions_.rbegin(); it != pass_acquisitions_.rend(); ++it) {
+      const auto& p = it->piece;
+      if (p.object != piece.object || p.arena_offset != piece.arena_offset || p.offset != piece.offset ||
+          p.bytes != piece.bytes)
+        continue;
+      // Only pulls are issued ahead of use. A full pull released at the last step is still intact here.
+      if (size_t(tracking_step_ + 1) == lists_->steps.size() && it->step < it->target_step && !p.promote_in_place &&
+          p.offset == 0 && p.bytes == table_.get(p.object).logical_bytes)
+        return_sources_.push_back({p.object, p.arena_offset, p.bytes});
+      pass_acquisitions_.erase(std::next(it).base());
+      return;
+    }
+  }
   // The release cancels one layer of tracked references over its range, newest contributions first (M-2): walk
   // entries backwards, carving the still-unconsumed part of the release interval out of each entry (splitting
   // entries on partial overlaps) so what remains tracked matches active bindings/refcounts exactly.
@@ -954,6 +969,7 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   for (auto& pending : pending_wb_) pending.clear();
   for (auto& pending : pending_pull_clears_) pending.clear();
   next_pull_pending_ = false;
+  return_sources_.clear();
   pass_acquisitions_.clear();  // tracking starts fresh; ranges from between passes are the caller's to release
   pass_promoted_.clear();
   tracking_step_ = -1;
@@ -1610,8 +1626,15 @@ void StepExecutor::write_step_trace() {
   ++trace_pass_index_;
 }
 
+void StepExecutor::tail_writes(size_t offset, size_t bytes) {
+  std::erase_if(return_sources_, [&](const PromotedArenaSlot& s) {
+    return s.offset < offset + bytes && offset < s.offset + s.bytes;
+  });
+}
+
 void StepExecutor::finish_pass(bool return_to_decode) {
   if (state_ == PassState::Idle) return;
+  auto sources = take_return_sources();
   if (state_ == PassState::InStep) {
     throw std::logic_error("paged StepExecutor::finish_pass: cannot finish inside a step (call end_step or abort_pass)");
   }
@@ -1737,6 +1760,7 @@ void StepExecutor::finish_pass(bool return_to_decode) {
   if (return_to_decode && !promoted.empty() && evict_bridge_) {
     evict_bridge_->record_promoted_slots(promoted);
   }
+  if (return_to_decode) return_sources_ = std::move(sources);
 }
 
 void StepExecutor::reset_pass_state() noexcept {
@@ -1763,6 +1787,7 @@ void StepExecutor::reset_pass_state() noexcept {
 }
 
 void StepExecutor::abort_pass() noexcept {
+  return_sources_.clear();
   if (state_ == PassState::Idle) return;
   transfer_engine_->set_async_concurrency_limit(0);
   drain();
