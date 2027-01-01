@@ -347,6 +347,13 @@ target_include_directories(flyx_core PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_D
                            ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(flyx_core PUBLIC flyx_utf8proc ${CMAKE_DL_LIBS} Threads::Threads)
 target_link_libraries(flyx_core PRIVATE flyx_jinja flyx_xgrammar)
+# The planner's arithmetic rounds as written on every toolchain (GCC and Clang fuse a multiply and an add where their
+# default is x86-64-v3, here and there by what they inline): a price has the same bits whichever function works it out.
+if(NOT MSVC)
+  get_target_property(plan_sources flyx_core SOURCES)
+  list(FILTER plan_sources INCLUDE REGEX "^core/plan/")
+  set_property(SOURCE ${plan_sources} APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+endif()
 flyx_for_size(flyx_core FAST
   core/hub/sha256.cpp core/grammar/grammar.cpp core/document/inflate.cpp
   core/tokenizer/added_tokens.cpp core/tokenizer/piece_cache.cpp core/tokenizer/pretokenize.cpp
