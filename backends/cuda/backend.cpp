@@ -688,7 +688,7 @@ const flyx_backend_api kApi = {
     last_pass_telemetry,
     cold_layer_caps,
     seq_kv_geometry,           // ABI 113: runtime/state.cpp, seq_size's dry build
-    prefill_workspace_minimum,  // ABI 113: runtime/state.cpp, forced-split, load-made 8-bit and decode-once floors
+    prefill_step_workspaces,  // ABI 159: regions/pass_steps.cpp
     expert_prior_scores,
     kv_pool_usage,
     seq_stops_on_device,  // ABI 122: runtime/runner.cpp

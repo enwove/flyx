@@ -80,7 +80,7 @@ ResourceManifest build_manifest(const std::vector<ObjSpec>& objs, const std::arr
     st.kind = StepKind::layer;
     st.visit = st.physical_layer = s;
     st.rows = 512;
-    if (ws[size_t(s)] > 0) st.workspace_ops = {{"ws", ws[size_t(s)]}};
+    if (ws[size_t(s)] > 0) st.workspace_bytes = ws[size_t(s)];
     for (size_t i = 0; i < objs.size(); ++i)
       for (int u : objs[i].uses)
         if (u == s) st.uses.push_back({int(i), 0, objs[i].bytes, Access::read});

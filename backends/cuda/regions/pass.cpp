@@ -470,9 +470,9 @@ class NodeRun {
     const flyx_node& nd = p_->nodes[i];
     const Block* blk = p_->block[i];
     const int enclosing = lasts ? ps_.rows : ps_.enclosing_rows;
-    const NodeOp op = node_op(s_->m, nd, blk, lasts ? kSampledRows : node_rows(taps_, nd, blk, 0, ps_.rows), enclosing);
+    const NodeOp op = node_op(s_->m, nd, blk, lasts ? kSampledRows : node_rows(taps_, nd, blk, 0, ps_.rows));
     // In its step, which mapped what its widest node carves, a later node reads the rows the step bound.
-    if (!sp && !op.leave) pass_.map_workspace_only(op.bytes);
+    if (!sp && !op.leave) pass_.map_workspace_only(op_bytes(s_->m, op, enclosing));
     else if (rows_.rows_active() && !(sp && begin_ + sp->begin == i)) cur_.v.b.x = state_.x_cur;
     if (lasts) {
       last_.v = cur_.v;
@@ -741,9 +741,9 @@ class LayerMajorRun {
     for (int j = 0; j < subs_.count(); ++j) {
       if (!runs(i, j)) continue;
       Pass& cur = enter(j);
-      const NodeOp op = node_op(s_->m, nd, blk, cur.rows, ps_.rows);
+      const NodeOp op = node_op(s_->m, nd, blk, cur.rows);
       if (!op.leave) {
-        pass_.map_workspace_only(op.bytes);
+        pass_.map_workspace_only(op_bytes(s_->m, op, ps_.rows));
         bind_op(op, cur);
       } else if (rows_.rows_active()) {
         cur.v.b.x = cur.res->x_cur;
@@ -785,8 +785,7 @@ class LayerMajorRun {
       const flyx_node& nd = p_->nodes[i];
       const Block* blk = p_->block[i];
       if (i != sp.begin && rows_.rows_active()) cur.v.b.x = cur.res->x_cur;
-      const NodeOp op =
-          node_op(s_->m, nd, blk, node_rows(taps_, nd, blk, subs_.first[size_t(j)], cur.rows), ps_.rows);
+      const NodeOp op = node_op(s_->m, nd, blk, node_rows(taps_, nd, blk, subs_.first[size_t(j)], cur.rows));
       if (!op.leave) bind_op(op, cur);
       before(cur, i, j, /*allow_same_span=*/true);
       if (nd.kind == FLYX_NODE_TAP && audit::on()) audit::step("tap", nd.block, cur.rows);

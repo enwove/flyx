@@ -37,20 +37,6 @@ plan::BuildManifestForRequestFn manifest_builder(const LoopContext& ctx,
       std::move(geometry));
 }
 
-// manifest_builder's manifests where they need no backend call (LoopContext::build_manifest_ahead); a context that
-// builds through the model alone builds them all so.
-std::function<std::optional<interfaces::ResourceManifest>(const interfaces::ManifestRequest&)> manifest_builder_ahead(
-    const LoopContext& ctx, std::shared_ptr<const interfaces::SessionKvGeometry> geometry) {
-  if (!ctx.build_manifest_ahead && (ctx.build_manifest || !ctx.model)) return {};
-  return on_session_geometry(
-      [fn = ctx.build_manifest_ahead, model = ctx.model](
-          const interfaces::ManifestRequest& r) -> std::optional<interfaces::ResourceManifest> {
-        if (fn) return fn(r);
-        return model->resource_manifest(r);
-      },
-      std::move(geometry));
-}
-
 // The work's position and flags; never the binding's K/V geometry, which only bind() (or the caller, through
 // mutable_session_binding) replaces.
 void sync_session(const plan::WorkBatch& work, interfaces::SessionBinding* session) {
@@ -183,7 +169,6 @@ plan::PlanRequest make_plan_request(const LoopContext& ctx, const interfaces::Bo
   plan::PlanRequest req = active_decode_request(ctx, bound_model, work);
   const auto geometry = bound_model ? bound_model->session.kv_geometry : nullptr;
   req.build_manifest = manifest_builder(ctx, geometry);
-  req.build_manifest_ahead = manifest_builder_ahead(ctx, geometry);
   req.reusable_tree_manifest = ctx.reusable_tree_manifest;
   req.manifest_revision = ctx.prompt_touch->version();
   req.estimate_step_work = ctx.estimate_step_work;
@@ -569,9 +554,7 @@ PlanAllocator::CompilingAhead UnifiedExecutionLoop::compile_prefill_pass_ahead(c
   // The binding prepare_prefill_pass syncs to `work`, synced here on a copy: the pass now running keeps its own.
   interfaces::BoundModelTree bound = bound_model_;
   sync_session(work, &bound.session);
-  AllocateRequest req = prefill_pass_request(work, solved, pass, split, bound);
-  req.build_manifest_ahead = manifest_builder_ahead(ctx_, bound.session.kv_geometry);
-  return ctx_.allocator->compile_ahead(req);
+  return ctx_.allocator->compile_ahead(prefill_pass_request(work, solved, pass, split, bound));
 }
 
 AllocateRequest UnifiedExecutionLoop::prefill_pass_request(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,

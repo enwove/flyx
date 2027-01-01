@@ -86,120 +86,46 @@ int main(int argc, char** argv) {
               scores[0] == 7 && scores[3] == 7,
           "expert_prior_scores: refused arguments and a layer without a profile give no signal, out untouched");
   }
-  // ABI 113's prefill workspace minimum on the same open model: the default (auto/flash) attention names no
-  // floor at any width, and only a layer step under the forced split attention names one (the widest carve); the
-  // embedding's and head's steps name the generic carve only for a model whose HC EXPAND / COLLAPSE runs in them
-  // (regions/step_spans.h), which the tiny model has not.
-  check(api->prefill_workspace_minimum != nullptr, "the CUDA backend offers prefill_workspace_minimum");
-  if (api->prefill_workspace_minimum) {
-    for (const int32_t rows : {64, 65, 74, 8192}) {
-      uint64_t floor_bytes = 12345;
-      check(api->prefill_workspace_minimum(m, rows, 0, FLYX_RES_STEP_LAYER, &floor_bytes) == 0 && floor_bytes == 0,
-            "default attention: no floor at " + std::to_string(rows) + " rows");
-    }
-    flyx_open_options split_opts{};
-    split_opts.max_ctx = 1024;
-    split_opts.options = "attention=split";
-    flyx_bmodel* split_m = nullptr;
-    check(api->open(&d, &split_opts, &split_m) == 0 && split_m, "a split-attention model opens");
-    if (split_m) {
-      uint64_t at65 = 0;
-      for (const int32_t rows : {64, 65, 74, 8192}) {
-        uint64_t floor_bytes = 0;
-        check(api->prefill_workspace_minimum(split_m, rows, 0, FLYX_RES_STEP_LAYER, &floor_bytes) == 0 &&
-                  floor_bytes == prefill_max_workspace_bytes(split_m, rows, 0) && floor_bytes > 0,
-              "split: a layer step's floor is the widest carve at " + std::to_string(rows) + " rows");
-        if (rows == 65) at65 = floor_bytes;
-        if (rows == 8192)
-          check(floor_bytes > at65, "split: the floor grows past a round's rows (8192 over 65)");
+  // The steps of the model's own prefill program: the embedding, each layer in turn, the head, each at a workspace no
+  // wider than a pass of those rows carves, whatever the open chose to stage (a split attention, a drafter's 8-bit
+  // inputs made at load).
+  check(flyx_backend_has_prefill_step_workspaces(api), "the CUDA backend states its prefill steps' workspaces");
+  flyx::interfaces::ModelOptions with_dflash;
+  with_dflash.drafter = "dflash2";
+  const auto draft_model = flyx::models::open(file, with_dflash, &err);
+  if (!draft_model) return std::fprintf(stderr, "open DFlash2: %s\n", err.c_str()), 2;
+  for (const char* options : {"", "attention=split", "draft_weights=q8", "draft_weights=nvfp4"}) {
+    flyx_open_options step_opts{};
+    step_opts.max_ctx = 1024;
+    step_opts.options = options;
+    flyx_bmodel* step_m = nullptr;
+    check(api->open(&draft_model->desc(), &step_opts, &step_m) == 0 && step_m,
+          std::string("a model opens with options '") + options + "'");
+    if (!step_m) continue;
+    const std::vector<flyx_node> nodes = draft_model->prefill_program();
+    uint64_t last = 0;
+    for (const int32_t rows : {1, 16, 17, 65, 1024, 8192}) {
+      std::vector<flyx_step_workspace> steps(nodes.size());
+      int32_t n = 0;
+      check(api->prefill_step_workspaces(step_m, nodes.data(), int32_t(nodes.size()), rows, rows, steps.data(), &n) ==
+                    0 &&
+                n > 0,
+            std::string(options) + ": the steps of " + std::to_string(rows) + " rows");
+      int32_t visits = 0, contexts = 0;
+      uint64_t widest = 0;
+      bool ordered = steps.front().kind == FLYX_RES_STEP_EMBED;
+      for (int32_t i = 0; i < n; ++i) {
+        const flyx_step_workspace& st = steps[size_t(i)];
+        ordered = ordered && st.visit == (st.kind == FLYX_RES_STEP_LAYER ? visits++ : -1);
+        contexts += st.kind == FLYX_RES_STEP_DRAFTER_CONTEXT;
+        widest = std::max(widest, st.bytes);
       }
-      uint64_t floor_bytes = 12345;
-      check(api->prefill_workspace_minimum(split_m, 8192, 8192, FLYX_RES_STEP_LAYER, &floor_bytes) == 0 &&
-                floor_bytes == prefill_max_workspace_bytes(split_m, 8192, 8192),
-            "split: enclosing rows are the layer-major pass's width");
-      floor_bytes = 12345;
-      check(api->prefill_workspace_minimum(split_m, 8192, 0, -1, &floor_bytes) == 0 &&
-                floor_bytes == prefill_max_workspace_bytes(split_m, 8192, 0),
-            "split: any-kind names the layer floor");
-      for (const int32_t kind : {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_HEAD, FLYX_RES_STEP_DRAFTER_ROUND}) {
-        floor_bytes = 12345;
-        check(api->prefill_workspace_minimum(split_m, 8192, 0, kind, &floor_bytes) == 0 && floor_bytes == 0,
-              "split: without hyper-connections (the tiny model) non-context non-layer steps name no floor");
-      }
-      {
-        floor_bytes = 0;
-        check(api->prefill_workspace_minimum(split_m, 8192, 0, FLYX_RES_STEP_DRAFTER_CONTEXT, &floor_bytes) == 0 &&
-                  floor_bytes > 0,
-              "split: tiny model's paged non-HC MTP context names its generic split-attention floor");
-      }
-      check(api->prefill_workspace_minimum(split_m, 0, 0, FLYX_RES_STEP_LAYER, &floor_bytes) != 0 &&
-                api->prefill_workspace_minimum(split_m, 65, -1, FLYX_RES_STEP_LAYER, &floor_bytes) != 0 &&
-                api->prefill_workspace_minimum(split_m, 65, 0, 99, &floor_bytes) != 0 &&
-                api->prefill_workspace_minimum(split_m, 65, 0, FLYX_RES_STEP_LAYER, nullptr) != 0 &&
-                api->prefill_workspace_minimum(nullptr, 65, 0, FLYX_RES_STEP_LAYER, &floor_bytes) != 0,
-            "split: rows 0, negative enclosing, a kind past the enum and NULL arguments refused");
-      api->close(split_m);
+      check(ordered && visits > 0 && contexts == 1, std::string(options) + ": the embedding first, the layers in turn");
+      check(widest > last && widest <= prefill_pass_workspace_bytes(step_m, rows),
+            std::string(options) + ": a wider pass's steps carve more, never past the pass's own bound");
+      last = widest;
     }
-    // hc_quant=1 floors the projections it made Q8_0, not the option: the tiny model has no hyper-connections, so
-    // the load converts nothing and no step kind names a floor at any width, the 8-bit prefill parts' (past 16
-    // rows) included (tests/e2e/qwen4exp_test.cpp asks the floor of a model that has them).
-    flyx_open_options hcq_opts{};
-    hcq_opts.max_ctx = 1024;
-    hcq_opts.options = "hc_quant=1";
-    flyx_bmodel* hcq_m = nullptr;
-    check(api->open(&d, &hcq_opts, &hcq_m) == 0 && hcq_m, "an hc_quant=1 model opens");
-    if (hcq_m) {
-      for (const int32_t rows : {16, 24, 8192})
-        for (const int32_t kind : {-1, int32_t(FLYX_RES_STEP_LAYER), int32_t(FLYX_RES_STEP_EMBED),
-                                   int32_t(FLYX_RES_STEP_HEAD), int32_t(FLYX_RES_STEP_DRAFTER_CONTEXT)}) {
-          uint64_t floor_bytes = 12345;
-          check(api->prefill_workspace_minimum(hcq_m, rows, 0, kind, &floor_bytes) == 0 && floor_bytes == 0,
-                "hc_quant=1 without hyper-connections: no floor for step kind " + std::to_string(kind) + " at " +
-                    std::to_string(rows) + " rows");
-        }
-      api->close(hcq_m);
-    }
-    // draft_weights=q8 makes the tiny model's drafter linears Q8_0 at load beside its bf16 target: 8-bit staging the
-    // file's activations (the model's generic sizing) do not declare, so every op's carve holds it from the first
-    // row.  A layer step names the widest carve, the head step its one-row GEMM's, the DFlash2 context its context
-    // carve.  draft_weights=nvfp4 makes none, and names no floor (loader_test prefill_floor_staging has the host
-    // cases: decode-once's crossover, a target with 8-bit inputs of its own).
-    flyx::interfaces::ModelOptions with_dflash;
-    with_dflash.drafter = "dflash2";
-    const auto draft_model = flyx::models::open(file, with_dflash, &err);
-    if (!draft_model) return std::fprintf(stderr, "open DFlash2: %s\n", err.c_str()), 2;
-    for (const char* dw : {"draft_weights=q8", "draft_weights=nvfp4"}) {
-      const bool q8 = std::string_view(dw).find("draft_weights=q8") != std::string_view::npos;
-      flyx_open_options dw_opts{};
-      dw_opts.max_ctx = 1024;
-      dw_opts.options = dw;
-      flyx_bmodel* dw_m = nullptr;
-      check(api->open(&draft_model->desc(), &dw_opts, &dw_m) == 0 && dw_m, std::string("a ") + dw + " model opens");
-      if (!dw_m) continue;
-      check(dw_m->need.load_q8 == q8 && dw_m->need.q8_drafter == q8 && !dw_m->need.q8_target,
-            std::string(dw) + ": the drafter's 8-bit inputs are the load's, the bf16 target has none");
-      for (const int32_t rows : {1, 16, 17, 65, 1024}) {
-        uint64_t layer = 12345, head = 12345, context = 12345, embed = 12345;
-        check(api->prefill_workspace_minimum(dw_m, rows, 0, FLYX_RES_STEP_LAYER, &layer) == 0 &&
-                  api->prefill_workspace_minimum(dw_m, rows, 0, FLYX_RES_STEP_HEAD, &head) == 0 &&
-                  api->prefill_workspace_minimum(dw_m, rows, 0, FLYX_RES_STEP_DRAFTER_CONTEXT, &context) == 0 &&
-                  api->prefill_workspace_minimum(dw_m, rows, 0, FLYX_RES_STEP_EMBED, &embed) == 0,
-              std::string(dw) + ": quoted at " + std::to_string(rows) + " rows");
-        if (q8)
-          check(layer == prefill_max_workspace_bytes(dw_m, rows, 0) && layer > 0 &&
-                    head == carve_prefill_workspace(dw_m, 1, 0, WorkspaceOpKind::head, true,
-                                                    dw_m->need.max_loop_rank > 0, dw_m->need.moe_experts, nullptr,
-                                                    nullptr) &&
-                    context == carve_prefill_workspace(dw_m, rows, 0, WorkspaceOpKind::drafter_context, false,
-                                                       false, 0, nullptr, nullptr) &&
-                    context > 0 && embed == 0,
-                std::string(dw) + ": the real carves at " + std::to_string(rows) + " rows, none for the embedding");
-        else
-          check(layer == 0 && head == 0 && context == 0 && embed == 0,
-                std::string(dw) + ": no floor at " + std::to_string(rows) + " rows");
-      }
-      api->close(dw_m);
-    }
+    api->close(step_m);
   }
   check(m->paged == nullptr, "no resource plan yet: no paged runtime");
 

@@ -45,6 +45,7 @@
 #include "flyx/backend_types.h"
 #include "models/common/model_tree_builder.h"
 #include "tests/common/check.h"
+#include "tests/common/layer_workspaces.h"
 
 using namespace flyx;
 using namespace flyx::plan;
@@ -55,7 +56,6 @@ using interfaces::ModuleKind;
 using interfaces::ModuleNode;
 using interfaces::ObjectKind;
 using interfaces::ResourceManifest;
-using interfaces::WorkspaceOp;
 namespace op_sizing = interfaces::op_sizing;
 
 namespace {
@@ -445,24 +445,10 @@ struct DenseModel {
 
 ModuleNode build_dense_tree(const DenseModel& dm) {
   models::common::ModelTreeBuilder tb;
-  const int H = dm.hidden, F = dm.inter;
-  op_sizing::GenericWorkspaceDims ws{};
-  ws.hidden = H;
-  ws.k_max = F;
-  ws.proj = 2 * F;
-  ws.act = F;
-  ws.q = dm.n_heads * dm.head_dim;
-  ws.n_heads = dm.n_heads;
-  ws.head_dim = dm.head_dim;
-  ws.q8_parts = true;
-  ws.has_global_attn = true;
-  auto layer_ws = [ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-    const uint64_t b = op_sizing::generic_workspace_bytes(rows, ws, prefill);
-    return {{"layer workspace", b, {{"layer workspace", b}}}};
-  };
+  const int H = dm.hidden;
   ModuleNode root = tb.make_node("dense30b", ModuleKind::model);
   root.dims.hidden = H;
-  root.children.push_back(tb.make_embed(H, dm.vocab, dm.embed_bytes, FLYX_DT_GGML_Q4_K, nullptr));
+  root.children.push_back(tb.make_embed(H, dm.vocab, dm.embed_bytes));
   ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
   body.dims.hidden = H;
   const uint64_t mlp = dm.layer_bytes * dm.mlp_num / dm.mlp_den, attn = dm.layer_bytes - mlp;
@@ -472,26 +458,20 @@ ModuleNode build_dense_tree(const DenseModel& dm) {
     layer.dims.hidden = H;
     ModuleNode a = tb.make_node(lp + ".attn", ModuleKind::attention, p);
     a.dims.hidden = H;
-    a.dims.n_heads = dm.n_heads;
-    a.dims.n_kv = dm.n_kv;
-    a.dims.head_dim = dm.head_dim;
     KvCache kv{};
     kv.n_kv = dm.n_kv;
     kv.head_dim = dm.head_dim;
     models::common::ModelTreeBuilder::add_kv_states(a, kv, /*attach_rebuildable_draft_2bit=*/false);
-    models::common::ModelTreeBuilder::add_dense_weights(a, lp + " attn", attn, FLYX_DT_GGML_Q4_K);
-    a.scratch_fn = layer_ws;
+    models::common::ModelTreeBuilder::add_dense_weights(a, lp + " attn", attn);
     ModuleNode f = tb.make_node(lp + ".mlp", ModuleKind::mlp, p);
     f.dims.hidden = H;
-    f.dims.inter = F;
-    models::common::ModelTreeBuilder::add_dense_weights(f, lp + " mlp", mlp, FLYX_DT_GGML_Q4_K);
-    f.scratch_fn = layer_ws;
+    models::common::ModelTreeBuilder::add_dense_weights(f, lp + " mlp", mlp);
     layer.children.push_back(std::move(a));
     layer.children.push_back(std::move(f));
     body.children.push_back(std::move(layer));
   }
   root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(H, dm.vocab, dm.head_bytes, /*tied=*/false, true, FLYX_DT_GGML_Q6_K));
+  root.children.push_back(tb.make_head(H, dm.vocab, dm.head_bytes, /*tied=*/false));
   return root;
 }
 
@@ -501,9 +481,12 @@ struct DenseRig {
   PlanRequest req;
   DenseRig(const DenseModel& dm, const HardwareSpeeds& speeds) : tree(build_dense_tree(dm)), hw(speeds) {
     req.speeds = &hw;
-    req.build_manifest = [this](const ManifestRequest& mr) {
-      interfaces::ManifestGenOptions opts;
-      return models::common::generate_tree_manifest(tree, mr, opts).manifest;
+    // The MLP's rows (gate, up, their product), the attention's and the 8-bit split sums.
+    const uint64_t row = 4 * (3 * uint64_t(dm.inter) + 3 * uint64_t(dm.n_heads) * dm.head_dim);
+    req.build_manifest = [this, row](const ManifestRequest& mr) {
+      ResourceManifest m = models::common::generate_tree_manifest(tree, mr, {}).manifest;
+      test::state_layer_workspaces(&m, 24 * kMiB, row);
+      return m;
     };
     req.estimate_step_work = [](const ResourceManifest& m, int s, int rows, int64_t ctx) {
       StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);

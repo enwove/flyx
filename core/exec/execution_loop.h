@@ -78,11 +78,9 @@ struct LoopContext {
   // Optional per-solve budget scope toggle for prefill prepare_step(): called with true before snapshot_state +
   // UnifiedPlanner::plan() and false on exit so Engine captures shape-independent OS/driver memory queries once.
   std::function<void(bool)> set_prefill_budget_scope;
-  // Optional manifest builder override (e.g. applies backend-probed packed weight sizes from ABI 109).
+  // Optional manifest builder override (e.g. applies backend-probed packed weight sizes from ABI 109); called from any
+  // thread, several at once (PlanRequest::build_manifest).
   std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)> build_manifest;
-  // build_manifest's manifest where it needs no backend call (AllocateRequest::build_manifest_ahead); unset beside a
-  // build_manifest: nothing is compiled ahead.
-  std::function<std::optional<interfaces::ResourceManifest>(const interfaces::ManifestRequest&)> build_manifest_ahead;
   // Exact per-step work model callback (derived from ExactStepWorkModel) injected into UnifiedPlanner.
   plan::EstimateWorkForStepFn estimate_step_work;
   const plan::HandPlan* hand_plan_override = nullptr;

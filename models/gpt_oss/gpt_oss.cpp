@@ -83,9 +83,6 @@ class GptOss final : public common::DecoderTreeModel {
  public:
   explicit GptOss(const ModelFile& file) : common::DecoderTreeModel(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
-
- private:
-  std::vector<int> layers_;  // per layer: attention block, MoE block
 };
 
 bool GptOss::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
@@ -104,14 +101,15 @@ bool GptOss::build(const ModelFile& file, const ModelOptions& o, std::string* er
   const int H = c.hidden, I = c.inter, E = c.n_experts;
   embed_ = T.embed_block(H, c.vocab, gguf_name);
   head_ = T.head_block(H, c.vocab, embed_, 0.0, c.eps, gguf_name);
+  common::DecoderTreeSpec tree{.name = "gpt-oss"};
   for (int i = 0; i < c.layers; ++i) {
     const std::string p = "target.L" + std::to_string(i) + ".";
     AttnBlockSpec a{H, c.n_heads, c.n_kv, c.head_dim, c.head_dim, FLYX_GATE_NONE, c.theta, 0.0, c.eps};
     a.qk_norm = false;
     a.bias = a.sinks = true;
     a.window = i % 2 == 0 ? c.window : 0;
-    layers_.push_back(T.attn_block(p, a, gguf_name));
-    T.at(layers_.back()).attn.yarn = c.yarn;
+    const int attn = T.attn_block(p, a, gguf_name);
+    T.at(attn).attn.yarn = c.yarn;
 
     const std::string blk = "blk." + std::to_string(i) + ".";
     flyx_block mb = Tables::moe_block(H, I, E, c.top_k);
@@ -129,10 +127,10 @@ bool GptOss::build(const ModelFile& file, const ModelOptions& o, std::string* er
     m.gate_b = T.weight(blk + "ffn_gate_exps.bias", {E, I});
     m.up_b = T.weight(blk + "ffn_up_exps.bias", {E, I});
     m.down_b = T.weight(blk + "ffn_down_exps.bias", {E, H});
-    layers_.push_back(T.block(mb));
+    tree.layers.push_back({attn, T.block(mb)});
   }
   finish(H, c.vocab);
-  init_decoder_tree_pairs("gpt-oss", layers_);
+  init_decoder_tree(std::move(tree));
   return true;
 }
 

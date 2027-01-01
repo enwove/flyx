@@ -478,7 +478,6 @@ void Engine::begin_load(const EngineOptions& opt, int session_limit) {
   resource_vmm_cost_.reset();
   hand_plan_.reset();
   grammar_.reset();  // a new tokenizer also invalidates every compiled tag and mask
-  prefill_nodes_.clear();  // the next model's prefill program
   opt_ = opt;
   // The sessions this load commits to (N = max(1, the limit)): every budget from here prices them (prefill_budgets, the
   // end of the unified load); a closed model's bills go with it.

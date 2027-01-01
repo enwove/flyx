@@ -46,7 +46,7 @@ ResourceStep step(const char* name, uint64_t workspace, std::vector<StepUse> use
   ResourceStep s;
   s.name = name;
   s.uses = std::move(uses);
-  s.workspace_ops = {{"op", workspace}};
+  s.workspace_bytes = workspace;
   return s;
 }
 
@@ -267,13 +267,6 @@ void peak_detail_names_owners() {
   bool owned = false;
   for (const auto& l : live) owned |= l.object == 1 && l.owner.kind == OwnerKind::layer && l.owner.index == 1;
   check(owned, "each item names its object and owner");
-}
-
-void workspace_is_the_largest_op_not_the_sum() {
-  ResourceStep s;
-  s.workspace_carry_bytes = 5;
-  s.workspace_ops = {{"attention", 70}, {"moe", 100}, {"bank mix", 20}};
-  check(s.workspace_bytes() == 105, "carry plus the largest op");
 }
 
 // Read-after-write pieces (F-01 residue): a run pulls only what was host-valid before it started and
@@ -1162,7 +1155,6 @@ int main() {
   host_read_never_lives_on_the_card();
   slices_are_separate_pieces();
   peak_detail_names_owners();
-  workspace_is_the_largest_op_not_the_sum();
   read_after_write_kv_layer_by_layer_slices();
   read_after_write_kv_single_step_32768();
   read_after_write_kv_existing_context();

@@ -290,9 +290,9 @@ flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 # The room the end of a unified load leaves its committed sessions, and the device ledger set from it (no model).
 flyx_add_unit_test(session_room_test core/plan/session_room_test.cpp)
 flyx_register_test(session_room session_room_test)
-# A gated delta product's prefill scratch, workspace and round work at three updates a token (no model, no GPU).
-flyx_add_unit_test(gdn_sizing_test core/plan/gdn_sizing_test.cpp)
-flyx_register_test(gdn_sizing gdn_sizing_test)
+# A gated delta product's round work at one and three updates a token (no model, no GPU).
+flyx_add_unit_test(gdn_step_work_test core/plan/gdn_step_work_test.cpp)
+flyx_register_test(gdn_step_work gdn_step_work_test)
 flyx_add_unit_test(prefill_passes_test core/plan/prefill_passes_test.cpp)
 flyx_add_unit_test(prefill_checkpoints_test core/exec/prefill_checkpoints_test.cpp)
 flyx_add_unit_test(prefill_pricing_test core/plan/prefill_pricing_test.cpp)
@@ -335,6 +335,7 @@ flyx_add_unit_test(plan_allocator_facts_test core/exec/plan_allocator_facts_test
 flyx_add_unit_test(load_bind_budget_test core/exec/load_bind_budget_test.cpp)
 flyx_add_unit_test(prefill_pass_bind_test core/exec/prefill_pass_bind_test.cpp)
 flyx_add_unit_test(load_manifests_test core/exec/load_manifests_test.cpp)
+flyx_add_unit_test(step_workspaces_test core/exec/step_workspaces_test.cpp)
 flyx_add_unit_test(load_placement_test core/plan/load_placement_test.cpp)
 flyx_add_unit_test(unified_load_test core/exec/unified_load_test.cpp)
 add_dependencies(unified_load_test flyx-cpu_ref)
@@ -456,7 +457,7 @@ set_tests_properties(nemochonk_open PROPERTIES FIXTURES_REQUIRED nemochonk_model
 flyx_add_unit_test(nemochonk_tree_test models/nemochonk_tree_test.cpp)
 add_test(NAME nemochonk_tree COMMAND nemochonk_tree_test ${nemochonk_assets})
 set_tests_properties(nemochonk_tree PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
-# Qwen4's model-private tree and prefill manifest on the tiny fixtures, no speculation (pure CPU, no CUDA).
+# Qwen4's tree and manifests on the tiny files, by the tensors' names, and what the shared tree takes from it alone.
 flyx_add_unit_test(qwen4exp_tree_test models/qwen4exp_tree_test.cpp)
 add_test(NAME qwen4exp_tree COMMAND qwen4exp_tree_test ${qwen4exp_assets})
 set_tests_properties(qwen4exp_tree PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
@@ -989,6 +990,7 @@ add_test(NAME prefill_pass_bind COMMAND prefill_pass_bind_test)
 # The load's manifests: a tree's required prefill/decode refused or empty fails with its reason, layer-by-layer is
 # optional, a one-row round without a drafter, the wide round kept (pure CPU, no CUDA).
 add_test(NAME load_manifests COMMAND load_manifests_test)
+add_test(NAME step_workspaces COMMAND step_workspaces_test)
 add_test(NAME load_placement COMMAND load_placement_test)
 add_test(NAME unified_load COMMAND unified_load_test ${ASSETS}/tiny.flyx ${ASSETS}/tiny_qwen3.flyx)
 set_tests_properties(unified_load PROPERTIES FIXTURES_REQUIRED assets)
@@ -1284,16 +1286,9 @@ add_test(NAME online_calibration COMMAND online_calibration_test)
 flyx_add_unit_test(hosted_fetch_test core/plan/hosted_fetch_test.cpp)
 add_test(NAME hosted_fetch COMMAND hosted_fetch_test)
 
-# Qwen4's tree route as open_model gives it on the tiny qwen4exp fixtures.
-flyx_add_unit_test(qwen4exp_route_test models/qwen4exp_route_test.cpp)
-add_test(NAME qwen4exp_route COMMAND qwen4exp_route_test ${qwen4exp_assets})
-set_tests_properties(qwen4exp_route PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
-
-# A session's K/V geometry from ABI 113's seq_kv_geometry, fixed objects, and adapter carve sizing (pure CPU).
+# A session's K/V geometry from ABI 113's seq_kv_geometry, and adapter carve sizing (pure CPU).
 flyx_add_unit_test(seq_geometry_test core/exec/seq_geometry_test.cpp)
 add_test(NAME seq_geometry COMMAND seq_geometry_test)
-flyx_add_unit_test(fixed_objects_test core/interfaces/fixed_objects_test.cpp)
-add_test(NAME fixed_objects COMMAND fixed_objects_test)
 flyx_add_unit_test(adapter_sizing_test core/interfaces/adapter_sizing_test.cpp)
 add_test(NAME adapter_sizing COMMAND adapter_sizing_test)
 flyx_add_unit_test(byte_scan_test core/interfaces/byte_scan_test.cpp)

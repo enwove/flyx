@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The drafters' part of a target's ModelTree (models/common/decoder_tree.h), read from the drafter blocks alone: what
-// they add to the workspace the target's layers share, and the node of the paged block drafters (DFlash2, DSpark) with
-// their weights, one K/V per drafter layer and the workspace of their context step, and an MTP layer's weight parts.
+// The drafters' part of a target's ModelTree (models/common/decoder_tree.h), read from the drafter blocks alone: the
+// node of the paged block drafters (DFlash2, DSpark) with their weights and one K/V per drafter layer, and an MTP
+// layer's weight parts.
 #pragma once
 
 #include <cstdint>
@@ -16,9 +16,6 @@
 #include "models/common/model_tree_builder.h"
 
 namespace flyx::models::drafters {
-
-// Widens `ws` to what the drafter blocks of `d` (MTP, EAGLE-4, DFlash2, DSpine, DSpark) run in it.
-void widen_workspace(const flyx_model_desc& d, interfaces::op_sizing::GenericWorkspaceDims* ws);
 
 // One weight object of the paged drafters (DFlash2, DSpine, DSpark, EAGLE-4, MTP, KV-shared MTP): a drafter
 // block's own weights (its header: tapped-feature projection, stacked context K/V, bridge/Markov/codebook,
@@ -102,11 +99,9 @@ bool mtp_routed_experts(const flyx_model_desc& d, int b);
 std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d, const std::function<uint64_t(int)>& bytes);
 
 // The node of all drafters of `d` in *node, one weight block per drafter_weight_parts part (part = its index); false
-// where `d` has none.  vocab_out: the target head's rows; embed_dtype: the drafter weights' format unless `ws` takes
-// 8-bit inputs.  The node's id is taken from `tb` either way, so the nodes after it keep their ids.  An MTP's routed
-// experts (mtp_routed_experts) are a ModuleKind::moe child of the node whose expert leaves sit at physical layer
+// where `d` has none.  The node's id is taken from `tb` either way, so the nodes after it keep their ids.  An MTP's
+// routed experts (mtp_routed_experts) are a ModuleKind::moe child of the node whose expert leaves sit at physical layer
 // tb.layers() (taken before the node: one past the target's layers, which `tb` has made by then), as a target layer's.
-bool paged_drafter_node(const flyx_model_desc& d, const interfaces::op_sizing::GenericWorkspaceDims& ws, int vocab_out,
-                        flyx_dtype embed_dtype, common::ModelTreeBuilder& tb, interfaces::ModuleNode* node);
+bool paged_drafter_node(const flyx_model_desc& d, common::ModelTreeBuilder& tb, interfaces::ModuleNode* node);
 
 }  // namespace flyx::models::drafters

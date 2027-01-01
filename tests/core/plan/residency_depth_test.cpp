@@ -70,7 +70,7 @@ void add_step(ResourceManifest& m, const char* name, int i, uint64_t ws, std::ve
   s.visit = s.physical_layer = i;
   s.rows = 16;
   s.uses = std::move(uses);
-  if (ws > 0) s.workspace_ops = {{"ws", ws}};
+  if (ws > 0) s.workspace_bytes = ws;
   m.steps.push_back(std::move(s));
 }
 

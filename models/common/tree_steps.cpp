@@ -14,6 +14,7 @@ using interfaces::Access;
 using interfaces::EmbedRead;
 using interfaces::HiddenVector;
 using interfaces::KvCache;
+using interfaces::KvIndexerSpec;
 using interfaces::ModuleNode;
 using interfaces::ResourceManifest;
 using interfaces::ResourceStep;
@@ -21,19 +22,8 @@ using interfaces::StepContext;
 using interfaces::StepKind;
 using interfaces::ValidSpan;
 using interfaces::WeightBlock;
-using interfaces::WorkspaceOp;
 
 using sizing::u;
-
-// A drafter block's forward over its B rows, and their logits.
-std::vector<WorkspaceOp> drafter_round_workspace_ops(const ModuleNode& drafter) {
-  const auto& d = drafter.dims;
-  const uint64_t rows = u(d.top_k), heads = u(d.n_heads) * u(d.head_dim), inter = u(d.inter);
-  const uint64_t projected = std::max(u(d.n_heads + 2 * d.n_kv) * u(d.head_dim), 2 * inter);
-  const uint64_t row = 2 * u(d.hidden) + projected + std::max(heads, inter) + heads + u(d.hidden);
-  const uint64_t bytes = rows * row * sizeof(float) + rows * u(d.shared_inter) * sizeof(float);
-  return {{"drafter block", bytes, {{"drafter block", bytes}}}};
-}
 
 // The steps of one chunk.
 class StepWriter {
@@ -99,7 +89,6 @@ class StepWriter {
                 in_.pick_read_bytes(bytes_of(objects_.head), in_.head_rows(), block));
     }
     for (const int t : chunk_.taps) use_rows(st, t, ctx, Access::read);
-    st.workspace_ops = drafter_round_workspace_ops(node);
     m_.steps.push_back(std::move(st));
   }
 
@@ -109,7 +98,6 @@ class StepWriter {
     use_whole(st, objects_.embed, Access::read, tree_.embed_node->weights[0].read_in_place_bytes(ctx));
     use_rows(st, chunk_.hidden[0], ctx, Access::write);
     write_taps(st, 0, false, ctx);
-    if (tree_.embed_node->scratch_fn) st.workspace_ops = tree_.embed_node->scratch_fn(ctx.rows, in_.prefill);
     m_.steps.push_back(std::move(st));
   }
 
@@ -124,7 +112,12 @@ class StepWriter {
     st.physical_layer = uv.physical_layer;
     use_whole(st, objects_.dense.at(uv.physical_layer));
     use_experts(st, uv.physical_layer, ctx);
-    use_state(st, uv, ctx);
+    const KvIndexerSpec selection = native_selection(uv);
+    if (selection.valid()) {
+      st.kv_indexer = indexer_id(selection);
+      st.indexed_cache = uv.kv_cache;
+    }
+    use_state(st, uv, selection, ctx);
 
     use_rows(st, chunk_.hidden[size_t(edges_.input_of[v])], ctx, Access::read);
     if (v > 0 && !uv.is_loop_prelude && !uv.is_loop_next) use_pending(st, v - 1, ctx, Access::read);
@@ -134,17 +127,6 @@ class StepWriter {
     write_taps(st, uv.visit + 1, false, ctx);
     if (objects_.gather >= 0) use_whole(st, objects_.gather, Access::read_write);
     if (objects_.ring >= 0) use_whole(st, objects_.ring, Access::read_write);
-
-    const ManifestHooks& hooks = in_.hooks;
-    st.workspace_ops = module_workspace(hooks.attn_workspace_ops, uv, uv.attn_node, ctx.rows);
-    for (WorkspaceOp& op : module_workspace(hooks.ffn_workspace_ops, uv, uv.ffn_node, ctx.rows)) {
-      st.workspace_ops.push_back(std::move(op));
-    }
-    if (hooks.mode_a_carry_bytes) {
-      st.workspace_carry_bytes = hooks.mode_a_carry_bytes(uv, ctx.rows, in_.prefill);
-    } else if (uv.layer_node && uv.layer_node->carry_fn) {
-      st.workspace_carry_bytes = uv.layer_node->carry_fn(ctx.rows, in_.prefill);
-    }
     m_.steps.push_back(std::move(st));
   }
 
@@ -167,14 +149,6 @@ class StepWriter {
       if ((ctx.is_last_slice || normed_tap) && objects_.head >= 0) use_whole(st, objects_.head);
       if (ctx.is_last_slice && objects_.head >= 0) {
         use_embed_table(st, tree_.head_node->weights[0].embed_read, ctx.rows);  // a tied head's table
-      }
-      if (tree_.head_node->scratch_fn) st.workspace_ops = tree_.head_node->scratch_fn(ctx.rows, in_.prefill);
-      if (!ctx.is_last_slice && st.workspace_ops.size() > 1) {
-        st.workspace_ops[1].bytes = 0;
-        st.workspace_ops[1].items.clear();
-      }
-      if (in_.hooks.adjust_head_workspace_ops) {
-        in_.hooks.adjust_head_workspace_ops(ctx.rows, in_.prefill, ctx.is_last_slice, st.workspace_ops);
       }
       m_.steps.push_back(std::move(st));
     }
@@ -202,7 +176,6 @@ class StepWriter {
       use_embed_table(st, d.context_embed_read, ctx.rows);  // an MTP context gathers its rows' tokens
       for (const DrafterKv& c : d.caches) use_drafter_kv(st, c, ctx.pos_begin, ctx.pos_end);
       for (const int t : chunk_.taps) use_tap(st, t, slice, Access::read);
-      if (in_.drafter->scratch_fn) st.workspace_ops = in_.drafter->scratch_fn(ctx.rows, in_.prefill);
       m_.steps.push_back(std::move(st));
     }
   }
@@ -244,11 +217,20 @@ class StepWriter {
     return st;
   }
 
-  template <class Hook>
-  std::vector<WorkspaceOp> module_workspace(const Hook& hook, const UnfoldedVisit& uv, const ModuleNode* node,
-                                            int rows) const {
-    if (hook) return hook(uv, rows, in_.prefill, in_.opts);
-    return node && node->scratch_fn ? node->scratch_fn(rows, in_.prefill) : std::vector<WorkspaceOp>{};
+  // The selection a visit's attention reads its exact K/V by, the model's own (a QSA or DSA indexer's, from its node's
+  // dims); without one, or with a budget that keeps nothing (the backends refuse it), an invalid spec, which claims no
+  // saving.
+  static KvIndexerSpec native_selection(const UnfoldedVisit& uv) {
+    if (!uv.attn_node) return KvIndexerSpec::grouped_indexer(0, 0);
+    return KvIndexerSpec::grouped_indexer(uv.attn_node->dims.qsa_group, uv.attn_node->dims.qsa_keep);
+  }
+  // Its place in the manifest's list, which states each distinct selection once.
+  int indexer_id(const KvIndexerSpec& s) {
+    std::vector<KvIndexerSpec>& stated = m_.kv_indexers;
+    const auto at = std::find_if(stated.begin(), stated.end(), [&](const auto& o) { return o.same_selection(s); });
+    if (at != stated.end()) return int(at - stated.begin());
+    stated.push_back(s);
+    return int(stated.size()) - 1;
   }
 
   // ---- uses
@@ -350,14 +332,15 @@ class StepWriter {
     }
   }
 
-  void use_state(ResourceStep& st, const UnfoldedVisit& uv, const StepContext& ctx) const {
+  void use_state(ResourceStep& st, const UnfoldedVisit& uv, const KvIndexerSpec& selection,
+                 const StepContext& ctx) const {
     const VisitObjects& own = objects_.visits[size_t(uv.visit)];
     // A round of indexed attention reads its low-bit copy, and of the exact K/V only a share.
     const bool indexed = !in_.prefill && req_.kv_indexed && uv.has_kv && uv.kv_spec.is_global() && own.kv_draft >= 0;
     std::optional<double> share;
     if (indexed) share = uv.kv_draft_spec.sparse_read_ratio(std::max<int64_t>(ctx.pos_end, 1));
-    use_kv_planes(st, uv.visit, /*writes=*/true, share, ctx);
-    if (uv.kv_source_visit >= 0) use_kv_planes(st, uv.kv_source_visit, /*writes=*/false, share, ctx);
+    use_kv_planes(st, uv.visit, /*writes=*/true, share, selection, ctx);
+    if (uv.kv_source_visit >= 0) use_kv_planes(st, uv.kv_source_visit, /*writes=*/false, share, selection, ctx);
     if (own.kv_draft >= 0 && (indexed || !uv.kv_draft_spec.rebuildable_from_kv)) {
       for (const ValidSpan& sp : uv.kv_draft_spec.valid_spans(req_, ctx)) {
         use_span(st, own.kv_draft, sp, sp.has_write ? Access::read_write : Access::read);
@@ -372,9 +355,10 @@ class StepWriter {
 
   // The planes of visit `owner`'s cache over the positions this step's rows attend: read and written by the visit that
   // holds them, read alone (what its owner wrote this pass among them) by one whose attention reads another layer's
-  // (UnfoldedVisit::kv_source_visit).  With a `share`, only that much of them is read where they are read in place.
+  // (UnfoldedVisit::kv_source_visit).  Read in place, only a `share` of them is where the low-bit copy selects, and of
+  // a full-context cache the positions the rows' native selections take (their union), at least what the step writes.
   void use_kv_planes(ResourceStep& st, int owner, bool writes, std::optional<double> share,
-                     const StepContext& ctx) const {
+                     const KvIndexerSpec& selection, const StepContext& ctx) const {
     const VisitObjects& planes = objects_.visits[size_t(owner)];
     const KvCache& kv = tree_.visits[size_t(owner)].kv_spec;
     if (planes.kv_k < 0) return;
@@ -387,10 +371,13 @@ class StepWriter {
       const uint64_t begin = sp.offset / slot_bytes, slots = sp.bytes / slot_bytes;
       const uint64_t write_begin = write ? sp.write_offset / slot_bytes : begin;
       const uint64_t write_slots = write ? sp.write_bytes / slot_bytes : 0;
+      const bool selects = selection.valid() && kv.is_global();
+      const uint64_t read_slots =
+          selects ? std::max(write_slots, u(selection.rows_read_tokens(int64_t(slots), ctx.rows))) : slots;
       const auto use = [&](int id, uint64_t base, uint64_t r) {
         const uint64_t bytes = slots * r, write_bytes = write_slots * r;
-        const uint64_t in_place =
-            share ? std::max({r, write_bytes, uint64_t(std::ceil(double(bytes) * *share))}) : 0;
+        uint64_t in_place = read_slots < slots ? read_slots * r : 0;  // 0: all of them
+        if (share) in_place = std::max({r, write_bytes, uint64_t(std::ceil(double(bytes) * *share))});
         st.uses.push_back({id, 0, bytes, write ? Access::read_write : Access::read, write_bytes, in_place,
                            base + begin * r, base + write_begin * r});
       };

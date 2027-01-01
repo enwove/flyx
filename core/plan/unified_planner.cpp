@@ -63,16 +63,12 @@ bool same_shape(const HandPlanShape& a, const HandPlanShape& b) {
 
 bool rebind_session_objects(ResourceManifest* m, uint64_t session_id) {
   bool session_weight = false;
-  auto rebind = [&](std::vector<ResourceObject>& objects) {
-    for (ResourceObject& o : objects) {
-      if (o.scope != interfaces::ObjectScope::session) continue;
-      session_weight = session_weight || is_weight_object_kind(o.kind);
-      o.session_id = session_id;
-      o.key = interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, session_id);
-    }
-  };
-  rebind(m->objects);
-  rebind(m->fixed_objects);
+  for (ResourceObject& o : m->objects) {
+    if (o.scope != interfaces::ObjectScope::session) continue;
+    session_weight = session_weight || is_weight_object_kind(o.kind);
+    o.session_id = session_id;
+    o.key = interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, session_id);
+  }
   return session_weight;
 }
 
@@ -935,8 +931,7 @@ std::shared_ptr<const ResourceManifest> UnifiedPlanner::session_manifest(const P
       return !is_weight_object_kind(o.kind) && o.session_id == mr.session_id &&
              object_key_of(o) == interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, mr.session_id);
     };
-    *canonical = std::all_of(m->objects.begin(), m->objects.end(), is_canonical) &&
-                 std::all_of(m->fixed_objects.begin(), m->fixed_objects.end(), is_canonical);
+    *canonical = std::all_of(m->objects.begin(), m->objects.end(), is_canonical);
   }
   return m;
 }

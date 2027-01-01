@@ -46,11 +46,9 @@ class DrafterRegistry {
   // Emit FLYX_NODE_TAP nodes for drafters that tap the pre-layer input (0-based visit index, e.g., DSpark).
   void emit_pre_visit_taps(std::vector<flyx_node>* p, int visit_0based) const;
 
-  // Emit FLYX_NODE_TAP nodes for drafters that tap after 1-based layer `layer_1based` (DFlash2).
-  // When `target.has_post_norm_tap` is false, `layer_1based == target.layers` emits post-output_norm taps (FLYX_TAP_NORMED);
-  // architectures with a final residual mix set `has_post_norm_tap = true` and call emit_post_norm_taps() after it.
-  // On a target with hyper-connections (`target.hc_taps`) the tapped drafter's taps of the layers before the last
-  // are emit_block_input_taps()'s instead.
+  // Emit FLYX_NODE_TAP nodes for drafters that tap after 1-based layer `layer_1based` (DFlash2), the last layer's
+  // emit_post_norm_taps()'s.  On a target with hyper-connections (`target.hc_taps`) they are emit_block_input_taps()'s
+  // instead.
   void emit_taps(std::vector<flyx_node>* p, int layer_1based) const;
 
   // Hyper-connections (`target.hc_taps`): after 0-based layer `layer_0based`'s read (its attention's MIX phase), emit
@@ -58,8 +56,9 @@ class DrafterRegistry {
   // (the tap after layer layer_0based - 1, as SGLang's Qwen4 capture gives a DFlash2 drafter it trains).
   void emit_block_input_taps(std::vector<flyx_node>* p, int layer_0based) const;
 
-  // Emit FLYX_NODE_TAP nodes (FLYX_TAP_NORMED: post output_norm) for taps equal to `n_layers` (DFlash2 and DSpark).
-  void emit_post_norm_taps(std::vector<flyx_node>* p, int n_layers) const;
+  // Emit FLYX_NODE_TAP nodes (FLYX_TAP_NORMED: post output_norm) for taps after the last layer (DFlash2 and DSpark),
+  // before the head's step, past whatever the target mixes its last rows with.
+  void emit_post_norm_taps(std::vector<flyx_node>* p) const;
 
   // Emit FLYX_NODE_CONTEXT nodes for all attached drafters managed by this registry (MTP, the block drafter).
   void emit_contexts(std::vector<flyx_node>* p) const;
@@ -84,7 +83,6 @@ class DrafterRegistry {
   std::optional<DSparkSpec> dspark_spec_;
 
   int target_layers_ = 0;
-  bool explicit_post_norm_ = false;
   bool hc_taps_ = false;
   struct BlockTaps {
     int block = -1;

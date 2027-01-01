@@ -63,7 +63,7 @@ ResourceStep step(const char* name, uint64_t workspace, std::vector<StepUse> use
   ResourceStep s;
   s.name = name;
   s.uses = std::move(uses);
-  s.workspace_ops = {{"op", workspace}};
+  s.workspace_bytes = workspace;
   return s;
 }
 
@@ -844,7 +844,7 @@ ResourceStep toy_step(const char* name, interfaces::StepKind kind, int visit, in
   s.physical_layer = layer;
   s.rows = 16;
   s.uses = std::move(uses);
-  s.workspace_ops = {{"op", 16}};
+  s.workspace_bytes = 16;
   return s;
 }
 
@@ -1118,7 +1118,7 @@ void a_plan_no_file_can_state_is_refused() {
   m.steps.push_back(toy_step("a", StepKind::layer, 0, -1, {{a, 0, 100, Access::read}}));
   m.steps.push_back(toy_step("b", StepKind::layer, 1, -1, {{b, 0, 100, Access::read}}));
   m.steps.push_back(toy_step("tail", StepKind::head, -1, -1, {}));
-  m.steps.back().workspace_ops = {{"op", 300}};
+  m.steps.back().workspace_bytes = 300;
   test::OnePassPrompt in = toy_input(m);
   in.speeds.step_compute_ms = {10.0, 10.0, 10.0};
   plan::ResidencySolverResult r;

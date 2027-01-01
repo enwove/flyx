@@ -153,7 +153,6 @@ class Qwen35 final : public common::DecoderTreeModel {
  public:
   explicit Qwen35(const ModelFile& file) : common::DecoderTreeModel(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
-  interfaces::ModelPassLayers pass_layers() const override { return tree_pass(); }
 
  private:
   int attention(const std::string& p, const Config& c, bool draft);
@@ -169,7 +168,6 @@ class Qwen35 final : public common::DecoderTreeModel {
   bool gguf_ = false;
   int mtp_companion_ = -1;
   int layers_ = 0;
-  std::vector<int> mixer_, mlp_;
 };
 
 // "<p>attn.*" (p = "target.L3." or "mtp.L0."): q carries the output gate.
@@ -276,11 +274,12 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
   // The output projection alone takes the adapter, even when it reads the embedding table.
   if (peft) T.at(head_).head.lora = T.lora(peft, "target.head", c.vocab, c.hidden);
   const int H = c.hidden, qw = c.n_heads * c.head_dim, kvw = c.n_kv * c.head_dim, vw = c.nv * c.dv;
+  common::DecoderTreeSpec tree{.name = "qwen35", .paged_copy = true, .require_kv_geometry = false};
   for (int i = 0; i < c.layers; ++i) {
     const std::string p = "target.L" + std::to_string(i) + ".";
     const bool attn = c.is_attn[size_t(i)];
-    mixer_.push_back(attn ? attention(p, c, false) : gdn(p, c));
-    mlp_.push_back(mlp(p, c));
+    const int mixer = attn ? attention(p, c, false) : gdn(p, c), ffn = mlp(p, c);
+    tree.layers.push_back({mixer, ffn});
     if (!peft) continue;
     // An adapter on a linear this layer does not have (a GDN's on an attention layer): refused, never left unread.
     for (const char* l : {"attn.q", "attn.k", "attn.v", "attn.o", "gdn.qkv", "gdn.z", "gdn.b", "gdn.a", "gdn.out"})
@@ -289,14 +288,14 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
         throw std::runtime_error("lora: an adapter on " + p + l + ", which this layer (" + (attn ? "attention" : "GDN") +
                                  ") does not have");
     if (attn) {
-      flyx_attn_block& a = T.at(mixer_.back()).attn;
+      flyx_attn_block& a = T.at(mixer).attn;
       a.lora[FLYX_LIN_Q] = T.lora(peft, p + "attn.q", 2 * qw, H);  // q and the gate's rows
       a.lora[FLYX_LIN_K] = T.lora(peft, p + "attn.k", kvw, H);
       a.lora[FLYX_LIN_V] = T.lora(peft, p + "attn.v", kvw, H);
       a.lora[FLYX_LIN_O] = T.lora(peft, p + "attn.o", H, qw);
       a.lora_gate = FLYX_GATE_PER_HEAD;
     } else {
-      flyx_gdn_block& g = T.at(mixer_.back()).gdn;
+      flyx_gdn_block& g = T.at(mixer).gdn;
       g.lora[FLYX_GDN_LIN_QKV] = T.lora(peft, p + "gdn.qkv", 2 * c.nk * c.dk + vw, H);
       g.lora[FLYX_GDN_LIN_Z] = T.lora(peft, p + "gdn.z", vw, H);
       g.lora[FLYX_GDN_LIN_B] = T.lora(peft, p + "gdn.b", c.nv, H);
@@ -304,7 +303,7 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
       g.lora[FLYX_GDN_LIN_OUT] = T.lora(peft, p + "gdn.out", H, vw);
       g.lora_head_order = FLYX_GDN_HEADS_GROUPED;
     }
-    flyx_mlp_block& f = T.at(mlp_.back()).mlp;
+    flyx_mlp_block& f = T.at(ffn).mlp;
     f.lora[0] = T.lora(peft, p + "mlp.gate", c.inter, H);
     f.lora[1] = T.lora(peft, p + "mlp.up", c.inter, H);
     f.lora[2] = T.lora(peft, p + "mlp.down", H, c.inter);
@@ -312,7 +311,7 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
   attach(drafters, file, target, &mtp_hooks);
   build_vision(file, c);
   finish(c.hidden, c.vocab);
-  init_decoder_tree("qwen35", mixer_, mlp_, /*paged_copy=*/true, /*require_kv_geometry=*/false);
+  init_decoder_tree(std::move(tree));
   return true;
 }
 

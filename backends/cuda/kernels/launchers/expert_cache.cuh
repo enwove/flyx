@@ -35,7 +35,7 @@ constexpr int kExpertCacheSlots = 22528;
 
 // expert_slot of an expert that no slot holds: in host memory, or in the cache's room until the pass settles.
 constexpr int32_t kExpertCacheHost = -1, kExpertCacheRoom = -2;
-constexpr int32_t kExpertCacheDeferred = -3;  // still on the host after a lone CPU handoff, due for promotion
+constexpr int32_t kExpertCacheDeferred = -3;  // still on the host after skipping the last fill, minus one per repeat
 
 // A cache's counts since its tables were written, in distinct routed experts of a plan: found on the device, brought
 // there, and left in host memory for the CPU or because the cache had no free place for them.

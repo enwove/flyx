@@ -86,7 +86,7 @@ ResourceManifest build_manifest(const ManifestRequest& req) {
     s.visit = p;
     s.physical_layer = p;
     s.rows = rows;
-    s.workspace_carry_bytes = uint64_t(rows) * 8192ull;
+    s.workspace_bytes = uint64_t(rows) * 8192ull;
     s.uses.push_back(StepUse{row, 0, row_bytes, Access::read_write, row_bytes});
     s.uses.push_back(StepUse{dense, 0, 32ull << 20, Access::read, 0, 0});
     const uint64_t kv_use = (req.phase == ManifestPhase::decode) ? active_kv : kv_bytes;

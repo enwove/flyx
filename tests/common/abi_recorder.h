@@ -252,7 +252,7 @@ inline std::string steps(const flyx_res_step* s, uint32_t n) {
   for (uint32_t i = 0; s && i < n; ++i) {
     const flyx_res_step& t = s[i];
     h.add(t.kind), h.add(t.visit), h.add(t.physical_layer), h.add(t.chunk), h.add(t.slice), h.add(t.rows);
-    h.add(t.workspace_bytes), h.add(t.workspace_carry_bytes), h.add(t.pull_offset), h.add(t.pull_count);
+    h.add(t.workspace_bytes), h.add(t.pull_offset), h.add(t.pull_count);
     h.add(t.alloc_offset), h.add(t.alloc_count), h.add(t.write_back_offset), h.add(t.write_back_count);
     h.add(t.release_offset), h.add(t.release_count), h.add(t.host_release_offset), h.add(t.host_release_count);
     h.add(t.stage_offset), h.add(t.stage_count), h.add(t.workspace_arena_offset);
@@ -672,11 +672,14 @@ inline int seq_kv_geometry(flyx_bmodel* m, const flyx_seq_layout* l, flyx_seq_si
   push("seq_kv_geometry", a + rc(r) + res);
   return r;
 }
-inline int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing, int32_t kind, uint64_t* out) {
-  const std::string a = handle("bm", m) + " rows=" + std::to_string(rows) + " enclosing=" + std::to_string(enclosing) +
-                        " kind=" + std::to_string(kind);
-  const int r = real().prefill_workspace_minimum(m, rows, enclosing, kind, out);
-  push("prefill_workspace_minimum", a + rc(r) + (r == 0 && out ? " bytes=" + std::to_string(*out) : std::string()));
+inline int prefill_step_workspaces(flyx_bmodel* m, const flyx_node* nodes, int32_t n_nodes, int32_t rows,
+                                   int32_t enclosing, flyx_step_workspace* out, int32_t* n_out) {
+  const std::string a = handle("bm", m) + " nodes=" + std::to_string(n_nodes) + " rows=" + std::to_string(rows) +
+                        " enclosing=" + std::to_string(enclosing);
+  const int r = real().prefill_step_workspaces(m, nodes, n_nodes, rows, enclosing, out, n_out);
+  Hash h;
+  for (int32_t i = 0; r == 0 && i < *n_out; ++i) h.add(out[i].kind), h.add(out[i].visit), h.add(out[i].bytes);
+  push("prefill_step_workspaces", a + rc(r) + (r == 0 ? " " + std::to_string(*n_out) + ":" + h.hex() : std::string()));
   return r;
 }
 inline int expert_prior_scores(flyx_bmodel* m, int32_t layer, double* out, int32_t n) {
@@ -811,7 +814,7 @@ class AbiRecorder {
     FLYX_ABI_RECORD(last_pass_telemetry);
     FLYX_ABI_RECORD(cold_layer_caps);
     FLYX_ABI_RECORD(seq_kv_geometry);
-    FLYX_ABI_RECORD(prefill_workspace_minimum);
+    FLYX_ABI_RECORD(prefill_step_workspaces);
     FLYX_ABI_RECORD(expert_prior_scores);
     FLYX_ABI_RECORD(kv_pool_usage);
     FLYX_ABI_RECORD(seq_stops_on_device);

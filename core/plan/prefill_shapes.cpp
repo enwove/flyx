@@ -25,7 +25,7 @@ namespace {
 
 double workspace_peak(const ResourceManifest& m) {
   uint64_t peak = 0;
-  for (const ResourceStep& s : m.steps) peak = std::max(peak, s.workspace_bytes());
+  for (const ResourceStep& s : m.steps) peak = std::max(peak, s.workspace_bytes);
   return double(peak);
 }
 

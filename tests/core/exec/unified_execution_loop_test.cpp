@@ -137,7 +137,7 @@ ResourceManifest build_synthetic_moe_manifest(const ManifestRequest& req, int n_
       s.physical_layer = p;
       s.slice = c;
       s.rows = c_rows;
-      s.workspace_carry_bytes = uint64_t(c_rows) * 8192ull;
+      s.workspace_bytes = uint64_t(c_rows) * 8192ull;
       s.uses.push_back(StepUse{row_id, c, cb, Access::read_write, cb, 0, off, off});
       s.uses.push_back(StepUse{dense_id[p], 0, m.objects[size_t(dense_id[p])].bytes, Access::read, 0, 0});
       const bool visit_indexed = (req.phase == ManifestPhase::decode) && req.kv_indexed && kv_draft_id[v] >= 0;
@@ -1248,7 +1248,7 @@ void test_m0_tight_pinned_fast_fallback() {
           st.visit = l;
           st.physical_layer = l;
           st.rows = std::min(sub_r, pass_r - sb * sub_r);
-          st.workspace_carry_bytes = ws;
+          st.workspace_bytes = ws;
           st.uses.push_back(StepUse{dense_ids[size_t(l)], 0, m.objects[size_t(dense_ids[size_t(l)])].bytes, Access::read, 0, 0});
           st.uses.push_back(StepUse{kv_ids[size_t(l)], 0, m.objects[size_t(kv_ids[size_t(l)])].bytes, Access::read_write,
                                     m.objects[size_t(kv_ids[size_t(l)])].bytes, 0});
@@ -1265,7 +1265,7 @@ void test_m0_tight_pinned_fast_fallback() {
         st.visit = l;
         st.physical_layer = l;
         st.rows = pass_r;
-        st.workspace_carry_bytes = ws;
+        st.workspace_bytes = ws;
         st.uses.push_back(StepUse{dense_ids[size_t(l)], 0, m.objects[size_t(dense_ids[size_t(l)])].bytes, Access::read, 0, 0});
         st.uses.push_back(StepUse{kv_ids[size_t(l)], 0, m.objects[size_t(kv_ids[size_t(l)])].bytes, Access::read_write,
                                   m.objects[size_t(kv_ids[size_t(l)])].bytes, 0});
@@ -3393,12 +3393,7 @@ void test_r4_move_in_flips_solver_optimum() {
     s.physical_layer = layer;
     s.rows = 512;
     s.uses = std::move(uses);
-    if (ws > 0) {
-      WorkspaceOp op;
-      op.name = "op";
-      op.bytes = ws;
-      s.workspace_ops.push_back(std::move(op));
-    }
+    s.workspace_bytes = ws;
     m.steps.push_back(std::move(s));
   };
   add_step("L0", 0, 0, {{0, 0, 8 * MiB, Access::read}, {1, 0, 8 * MiB, Access::read}});
@@ -3635,7 +3630,7 @@ ResourceManifest build_pin_cliff_manifest(const ManifestRequest& mr) {
       st.physical_layer = l;
       st.slice = 0;
       st.rows = std::min(sub_r, pass_r - sb * sub_r);
-      st.workspace_carry_bytes = ws;
+      st.workspace_bytes = ws;
       st.uses.push_back(StepUse{dense_ids[size_t(l)], 0, 32 * MiB, Access::read, 0, 0});
       st.uses.push_back(StepUse{kv_ids[size_t(l)], 0, 16 * MiB, Access::read_write, 16 * MiB, 0});
       for (int eid : exp_ids[size_t(l)]) st.uses.push_back(StepUse{eid, 0, 32 * MiB, Access::read, 0, 0});

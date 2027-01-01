@@ -319,7 +319,7 @@ class Walker {
       w.lent_bytes = uint64_t(lent += lent_.change[s]);
       w.streamed_bytes = uint64_t(streamed += streamed_.change[s]);
       w.prefetch_bytes = uint64_t(prefetched += prefetched_.change[s]);
-      w.workspace_bytes = m_.steps[s].workspace_bytes();
+      w.workspace_bytes = m_.steps[s].workspace_bytes;
       if (options_.detail && w.workspace_bytes > 0) {
         LiveItem workspace;
         workspace.how = Keep::lent;

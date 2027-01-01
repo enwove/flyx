@@ -195,12 +195,7 @@ class Gemma4 final : public common::DecoderTreeModel {
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
 
  private:
-  void add_layers(std::vector<flyx_node>* p, bool prefill) const override;
   int moe_block(const std::string& p, const Config& c, int mlp, const Tables::NameFn& n);
-
-  int per_layer_ = -1;       // every layer's input of its own (E2B, E4B)
-  std::vector<int> layers_;  // per layer: attention block, MLP block
-  std::vector<char> shared_;  // per block of layers_: its layer reads another's K/V
 };
 
 bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
@@ -233,6 +228,7 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
   T.blocks[size_t(embed_)].embed.scale = round_bf16(std::sqrt(float(H)));
   head_ = T.head_block(H, c.vocab, embed_, 0.0, c.eps, n);
   T.blocks[size_t(head_)].head.softcap = c.softcap;
+  common::DecoderTreeSpec tree{.name = "gemma4"};
   const int L = int(c.layers.size()), P = c.per_layer_dim;
   if (P) {  // Hugging Face's get_per_layer_inputs and project_per_layer_inputs
     flyx_block b{};
@@ -248,7 +244,7 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     q.table_scale = round_bf16(std::sqrt(float(P)));  // as the checkpoints' bf16 forward rounds it
     q.proj_scale = float(1.0 / std::sqrt(double(H)));
     q.mix = float(1.0 / std::sqrt(2.0));
-    per_layer_ = T.block(b);
+    tree.stem = {T.block(b)};
   }
   std::vector<int> attn_of(c.layers.size(), -1);  // each layer's attention block
   for (size_t i = 0; i < c.layers.size(); ++i) {
@@ -256,12 +252,11 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     const std::string p = "target.L" + std::to_string(i) + ".";
     const int kv_from = l.kv_source < 0 ? -1 : T.at(attn_of[size_t(l.kv_source)]).attn.kv;
     attn_of[i] = attention_block(T, p, l, H, c.n_heads, c.window, c.eps, kv_from, n);
-    layers_.push_back(attn_of[i]);
     const int mlp = mlp_block(T, p, H, l.inter, c.eps, n);
     flyx_mlp_block& f = T.at(mlp).mlp;
     if (P) {  // Hugging Face's per_layer_input_gate, per_layer_projection and post_per_layer_input_norm
       f.has_per_layer = 1;
-      f.per_layer_input = per_layer_;
+      f.per_layer_input = tree.stem[0];
       f.per_layer_index = int(i);
       f.per_layer_gate = T.weight(n(p + "per_layer.gate"), {P, H});
       f.per_layer_proj = T.weight(n(p + "per_layer.proj"), {H, P});
@@ -269,19 +264,18 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     }
     if (!l.moe) {
       end_dense_layer(T, mlp, p, H, c.eps, n);
-      layers_.push_back(mlp);
+      tree.layers.push_back({attn_of[i], mlp});
     } else {
       f.post_norm = T.norm(n(p + "mlp.post_norm_1"), H, 0.0, c.eps);
-      layers_.push_back(moe_block(p, c, mlp, n));
+      tree.layers.push_back({attn_of[i], moe_block(p, c, mlp, n)});
     }
-    shared_.resize(layers_.size(), l.kv_source >= 0);
     // its last layer of each kind's, by the end, is what its assistant reads
     (l.sliding ? at.sliding : at.full) = TargetKv{T.at(attn_of[i]).attn.kv, l.n_kv, l.head_dim, l.rot_dim, l.theta};
   }
   at.window = c.window;
   attach(drafters, file, target, &hooks);
   finish(H, c.vocab);
-  init_decoder_tree_pairs("gemma4", layers_, /*paged_copy=*/false, /*require_kv_geometry=*/true);
+  init_decoder_tree(std::move(tree));
   return true;
 }
 
@@ -325,14 +319,6 @@ int Gemma4::moe_block(const std::string& p, const Config& c, int mlp, const Tabl
   m.out_norm = T.norm(n(p + "mlp.post_norm"), H, 0.0, c.eps);
   m.out_scale = T.weight(n(p + "layer_scalar"), {1});
   return T.block(mb);
-}
-
-// A prefill pass's layers on another's K/V (E2B, E4B: transformers' kv_shared_layers, the cross decoder of YOCO) only
-// where the pass samples: nothing but the head reads their rows, as no cache holds them.
-void Gemma4::add_layers(std::vector<flyx_node>* p, bool prefill) const {
-  if (per_layer_ >= 0) p->push_back({FLYX_NODE_RUN, per_layer_, 0, 0});
-  for (size_t i = 0; i < layers_.size(); ++i)
-    p->push_back({FLYX_NODE_RUN, layers_[i], 0, prefill && shared_[i] ? FLYX_RUN_SAMPLED : 0});
 }
 
 }  // namespace
