@@ -399,7 +399,8 @@ void RoundChooser::quote_behind(const RoundChoice& ahead, const plan::FirstOutpu
       if (ahead.lookup)
         matched = std::min(confirmed_copy_, copied) + ahead.width;
       else if (shadow_at_)
-        matched = std::min(confirmed_copy_, shadow_copied_) + std::min(int(shadow_.size()), ahead.width + 1);
+        matched = std::min(confirmed_copy_, shadow_copied_) +
+                  std::min({int(shadow_.size()), ahead.width + 1, left});
     }
     const int widest = lookup_limit(static_cast<int>(lookup_widths_->size()) - 1, matched, at->behind.ms);
     if (widest < 0) return;

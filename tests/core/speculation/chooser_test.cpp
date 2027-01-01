@@ -547,7 +547,7 @@ void test_copy_entry() {
   const auto source = range(1000, 512);
   struct Case { bool timed, cheap, ends; };
   for (const auto& [timed, cheap, ends] : {Case{true, true, false}, Case{false, true, false},
-                                         Case{true, false, false}, Case{true, true, true}}) {
+                                         Case{true, false, false}, Case{true, true, true}, Case{true, false, true}}) {
     const std::vector<double> prices = {cheap ? 8. : 11., 12., 20.};
     RoundCosts clock;
     clock.reset(prices, 0);
@@ -555,9 +555,12 @@ void test_copy_entry() {
     seen.resize(widths.size());
     seen.lookup_add(512, 0, 1., 16, 16 * 0.4);
     RoundChooser c;
-    // The third seven-draft round can reach the end of the source on its verifier token.
+    // End on the last verifier token, or two tokens into the new match after two model rounds.
     std::vector<int32_t> stops;
-    if (ends) stops.push_back(source[64 + 3 * 8 - 1]);
+    if (ends) {
+      stops.push_back(source[cheap ? 64 + 3 * 8 - 1 : 384 + 8 + 2]);
+      if (!cheap) seen.lookup_entry_add(false, 1., 1., 1., 1.);  // allow a new match on the next read
+    }
     c.configure(&widths, &drafters, &costs, &lookup, nullptr, &prices, nullptr, &seen, nullptr, &clock, nullptr, stops);
     c.begin(true);
     auto seq = source;
@@ -578,7 +581,7 @@ void test_copy_entry() {
       check(seven != choices.end(), "copy: the scheduler can fit a seven-draft round");
       if (seven == choices.end()) return;
       c.commit(seven->choice, 0);
-      if (ends && i == 2)
+      if (ends && cheap && i == 2)
         check(near(behind(c, seven->choice).lookup.ms, prices.front()),
               "a new match after the source ends cannot inherit a costly width");
       take(seven->choice, seq.size() - source.size(), i == 2);
@@ -592,7 +595,10 @@ void test_copy_entry() {
         for (const auto& cand : choices)
           if (cand.choice.lookup) check(cheap && cand.choice.width <= 3, "copy: no costly scheduler alternative");
         if (!cheap) {
-          check(!c.next(seq, 0).lookup, "copy: no eligible width leaves the model round");
+          const RoundChoice model = c.next(seq, 0);
+          check(!model.lookup, "copy: no eligible width leaves the model round");
+          if (ends)
+            check(behind(c, model).lookup_chance == 0, "a short shadow cannot verify an expensive width");
           c.cut(source.size());
           c.begin(true);
           seq = source;
