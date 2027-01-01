@@ -2,83 +2,52 @@
 #include "core/document/pdf_filters.h"
 
 #include <algorithm>
-#include <cmath>
+#include <array>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <utility>
+#include <vector>
 
 namespace flyx::document::pdf {
 
 void ascii_hex(std::string_view in, std::string* out) {
-  const auto* p = reinterpret_cast<const uint8_t*>(in.data());
-  const auto* end_ptr = static_cast<const uint8_t*>(std::memchr(p, '>', in.size()));
-  const size_t end = end_ptr ? size_t(end_ptr - p) : in.size();
-  decode_hex_bytes(p, end, out);
+  decode_hex_bytes(reinterpret_cast<const uint8_t*>(in.data()), std::min(in.find('>'), in.size()), out);
 }
 
 bool ascii85(std::string_view in, std::string* out) {
+  in = in.substr(0, in.find('~'));
   const auto* p = reinterpret_cast<const uint8_t*>(in.data());
-  const auto* end_ptr = static_cast<const uint8_t*>(std::memchr(p, '~', in.size()));
-  const size_t n = end_ptr ? size_t(end_ptr - p) : in.size();
-  if (n >= 32) out->reserve(out->size() + std::min<size_t>((n / 5) * 4 + 4, 65536));
-  constexpr size_t kBuf = 1024;
-  char buf[kBuf];
-  size_t bn = 0;
-  auto flush = [&]() {
-    if (bn) {
-      out->append(buf, bn);
-      bn = 0;
-    }
-  };
-  auto put4 = [&](uint32_t v) {
-    if (bn + 4 > kBuf) flush();
-    buf[bn] = char(v >> 24);
-    buf[bn + 1] = char((v >> 16) & 0xff);
-    buf[bn + 2] = char((v >> 8) & 0xff);
-    buf[bn + 3] = char(v & 0xff);
-    bn += 4;
+  const size_t n = in.size(), start = out->size();
+  // Five characters give four bytes, a z alone as many.
+  out->resize(start + (n / 5 + 1 + size_t(std::count(in.begin(), in.end(), 'z'))) * 4);
+  char* to = out->data() + start;
+  auto put = [&](uint32_t v, int bytes) {
+    for (int b = 0; b < bytes; ++b) *to++ = char((v >> (24 - 8 * b)) & 0xff);
   };
   uint32_t group = 0;
   int k = 0;
-  size_t i = 0;
-  while (i < n) {
-    if (k == 0) {
-      while (i + 5 <= n) {
-        const uint32_t c0 = uint32_t(p[i]) - '!';
-        const uint32_t c1 = uint32_t(p[i + 1]) - '!';
-        const uint32_t c2 = uint32_t(p[i + 2]) - '!';
-        const uint32_t c3 = uint32_t(p[i + 3]) - '!';
-        const uint32_t c4 = uint32_t(p[i + 4]) - '!';
-        if (c0 >= 85u || c1 >= 85u || c2 >= 85u || c3 >= 85u || c4 >= 85u) break;
-        put4((((c0 * 85u + c1) * 85u + c2) * 85u + c3) * 85u + c4);
-        i += 5;
-      }
-      if (i >= n) break;
-    }
-    const uint8_t c = p[i++];
-    if (ws(c)) continue;
-    if (c == 'z' && k == 0) {
-      put4(0);
-      continue;
-    }
-    if (c < '!' || c > 'u') {
-      flush();
-      return false;
-    }
-    group = group * 85u + uint32_t(c - '!');
-    if (++k == 5) {
-      put4(group);
+  bool ok = true;
+  for (size_t i = 0; ok && i < n; ++i) {
+    const uint8_t c = p[i];
+    if (c >= '!' && c <= 'u') {
+      group = group * 85u + uint32_t(c - '!');
+      if (++k < 5) continue;
+      put(group, 4);
       group = 0;
       k = 0;
+    } else if (c == 'z' && k == 0) {
+      put(0, 4);
+    } else {
+      ok = ws(c);
     }
   }
-  if (k > 1) {
+  if (ok && k > 1) {
     for (int pad = k; pad < 5; ++pad) group = group * 85u + 84u;
-    if (bn + 4 > kBuf) flush();
-    for (int b = 0; b < k - 1; ++b) buf[bn++] = char((group >> (24 - 8 * b)) & 0xff);
+    put(group, k - 1);
   }
-  flush();
-  return true;
+  out->resize(size_t(to - out->data()));
+  return ok;
 }
 
 bool run_length(std::string_view in, std::string* out, size_t limit) {
@@ -100,112 +69,48 @@ bool run_length(std::string_view in, std::string* out, size_t limit) {
 }
 
 bool lzw(std::string_view in, bool early, std::string* out, size_t limit) {
-  int16_t prefix[4096];
-  uint8_t suffix[4096];
-  char rev[4098];
-  for (int c = 0; c < 258; ++c) {
-    prefix[c] = -1;
-    suffix[c] = uint8_t(c);
-  }
-  int tbl_size = 258;
-  const auto* p = reinterpret_cast<const uint8_t*>(in.data());
-  const size_t n = in.size();
-  const size_t cap_left = limit - std::min(out->size(), limit);
-  out->reserve(out->size() + std::min<size_t>(n * 2, std::min<size_t>(cap_left, 65536)));
-  char obuf[1024];
-  size_t obn = 0;
-  size_t total = out->size();
-  auto flush = [&]() {
-    if (obn) {
-      out->append(obuf, obn);
-      obn = 0;
-    }
+  // A code above 257 stands for a string that is in the output already: what an earlier code gave and the byte after
+  // it.  That byte can be the first this very code gives, so a string is copied from its front.
+  struct Text {
+    size_t at = 0, len = 0;
   };
-  uint64_t buf = 0;
-  int bits = 0, width = 9, last = -1;
-  size_t i = 0;
+  std::array<Text, 4096> table{};
+  int codes = 258, width = 9;
+  Text last;  // what the code before gave; none after a clear
+  const auto* p = reinterpret_cast<const uint8_t*>(in.data());
+  size_t at = out->size(), i = 0;
+  uint64_t window = 0;
+  int bits = 0;
+  auto finish = [&](bool ok) {
+    out->resize(at);
+    return ok;
+  };
   for (;;) {
-    if (bits < width) {
-      if (i + 4 <= n && bits <= 32) {
-        const uint32_t w = (uint32_t(p[i]) << 24) | (uint32_t(p[i + 1]) << 16) | (uint32_t(p[i + 2]) << 8) | p[i + 3];
-        buf = (buf << 32) | w;
-        bits += 32;
-        i += 4;
-      } else {
-        while (bits < width && i < n) {
-          buf = (buf << 8) | p[i++];
-          bits += 8;
-        }
-      }
-      if (bits < width) break;
-    }
-    const int code = int((buf >> (bits - width)) & ((uint64_t(1) << width) - 1));
+    for (; bits < width && i < in.size(); bits += 8) window = (window << 8) | p[i++];
+    if (bits < width) return finish(true);
     bits -= width;
+    const int code = int((window >> bits) & ((1u << width) - 1));
+    if (code == 257) return finish(true);
     if (code == 256) {
-      tbl_size = 258;
+      codes = 258;
       width = 9;
-      last = -1;
+      last = {};
       continue;
     }
-    if (code == 257) break;
-    if (code < 256) {
-      if (total + 1 > limit) {
-        flush();
-        return false;
-      }
-      if (obn == sizeof(obuf)) flush();
-      obuf[obn++] = char(code);
-      ++total;
-      if (last >= 0 && tbl_size < 4096) {
-        prefix[tbl_size] = int16_t(last);
-        suffix[tbl_size] = uint8_t(code);
-        ++tbl_size;
-      }
-    } else {
-      const bool kw = (code == tbl_size && last >= 0);
-      if (code > tbl_size || (code == tbl_size && last < 0)) {
-        flush();
-        return total > 0;
-      }
-      char* end_r = rev + 4097;
-      char* cur = end_r;
-      int c = kw ? last : code;
-      while (c >= 0 && cur > rev) {
-        *--cur = char(suffix[c]);
-        c = prefix[c];
-      }
-      const uint8_t first_ch = uint8_t(*cur);
-      if (kw) *end_r++ = char(first_ch);
-      const size_t elen = size_t(end_r - cur);
-      if (last >= 0 && tbl_size < 4096) {
-        prefix[tbl_size] = int16_t(last);
-        suffix[tbl_size] = first_ch;
-        ++tbl_size;
-      }
-      if (total + elen > limit) {
-        flush();
-        return false;
-      }
-      total += elen;
-      if (elen <= sizeof(obuf) - obn) {
-        std::memcpy(obuf + obn, cur, elen);
-        obn += elen;
-      } else {
-        flush();
-        if (elen <= sizeof(obuf)) {
-          std::memcpy(obuf, cur, elen);
-          obn = elen;
-        } else {
-          out->append(cur, elen);
-        }
-      }
-    }
-    last = code;
-    const int next = tbl_size + (early ? 1 : 0);
+    if (last.len && codes < 4096) table[size_t(codes++)] = {last.at, last.len + 1};
+    if (code >= codes) return finish(at > 0);  // a code not given yet: what was read so far
+    const size_t len = code < 256 ? 1 : table[size_t(code)].len;
+    if (at + len > limit) return finish(false);
+    if (at + len > out->size()) out->resize(std::min(limit, std::max(at + len, out->size() * 2 + in.size())));
+    char* const to = out->data() + at;
+    const char* const from = out->data() + table[size_t(code)].at;
+    if (code < 256) *to = char(code);
+    else for (size_t k = 0; k < len; ++k) to[k] = from[k];
+    last = {at, len};
+    at += len;
+    const int next = codes + (early ? 1 : 0);
     width = next >= 2048 ? 12 : next >= 1024 ? 11 : next >= 512 ? 10 : 9;
   }
-  flush();
-  return true;
 }
 
 void unpredict(const Obj* parms, std::string* data) {
@@ -230,56 +135,30 @@ void unpredict(const Obj* parms, std::string* data) {
     return;
   }
   const size_t head = std::min(bpp, row);
-  const size_t nrows = data->size() / (1 + row);
-  std::string out(nrows * row, '\0');
-  const auto* raw_bytes = reinterpret_cast<const uint8_t*>(data->data());
-  auto* out_bytes = reinterpret_cast<uint8_t*>(out.data());
-  for (size_t r = 0; r < nrows; ++r) {
-    const uint8_t type = raw_bytes[r * (1 + row)];
-    const uint8_t* src = raw_bytes + r * (1 + row) + 1;
-    uint8_t* dst = out_bytes + r * row;
-    if (r == 0) {
-      // Prior row is all zeros: Up(2) is identity, Paeth(4) always selects left (pa=0 <= pb,pc).
-      switch (type) {
-        case 1:
-        case 4:
-          std::memcpy(dst, src, head);
-          for (size_t x = head; x < row; ++x) dst[x] = uint8_t(src[x] + dst[x - bpp]);
-          break;
-        case 3:
-          std::memcpy(dst, src, head);
-          for (size_t x = head; x < row; ++x) dst[x] = uint8_t(src[x] + (dst[x - bpp] >> 1));
-          break;
-        default:
-          std::memcpy(dst, src, row);
-          break;
-      }
-      continue;
-    }
-    const uint8_t* up_row = dst - row;
+  const size_t rows = data->size() / (1 + row);
+  std::string out(rows * row, '\0');
+  const std::vector<uint8_t> none(row);  // what is above the first row
+  const auto* src = reinterpret_cast<const uint8_t*>(data->data());
+  auto* dst = reinterpret_cast<uint8_t*>(out.data());
+  const uint8_t* above = none.data();
+  for (size_t r = 0; r < rows; ++r, above = dst, dst += row, src += row) {
+    const uint8_t type = *src++;
+    // Each byte and what `guess` makes of the one before it, the one above and the one above that; 0 left of the row.
+    auto add = [=](auto guess) {
+      for (size_t x = 0; x < head; ++x) dst[x] = uint8_t(src[x] + guess(0, above[x], 0));
+      for (size_t x = head; x < row; ++x) dst[x] = uint8_t(src[x] + guess(dst[x - bpp], above[x], above[x - bpp]));
+    };
     switch (type) {
-      case 1:
-        std::memcpy(dst, src, head);
-        for (size_t x = head; x < row; ++x) dst[x] = uint8_t(src[x] + dst[x - bpp]);
-        break;
-      case 2:
-        for (size_t x = 0; x < row; ++x) dst[x] = uint8_t(src[x] + up_row[x]);
-        break;
-      case 3:
-        for (size_t x = 0; x < head; ++x) dst[x] = uint8_t(src[x] + (up_row[x] >> 1));
-        for (size_t x = head; x < row; ++x) dst[x] = uint8_t(src[x] + ((int(dst[x - bpp]) + int(up_row[x])) >> 1));
-        break;
+      case 1: add([](int left, int, int) { return left; }); break;
+      case 2: add([](int, int up, int) { return up; }); break;
+      case 3: add([](int left, int up, int) { return (left + up) >> 1; }); break;
       case 4:
-        for (size_t x = 0; x < head; ++x) dst[x] = uint8_t(src[x] + up_row[x]);
-        for (size_t x = head; x < row; ++x) {
-          const int left = dst[x - bpp], up = up_row[x], corner = up_row[x - bpp];
+        add([](int left, int up, int corner) {
           const int pa = std::abs(up - corner), pb = std::abs(left - corner), pc = std::abs(left + up - 2 * corner);
-          dst[x] = uint8_t(src[x] + (pa <= pb && pa <= pc ? left : pb <= pc ? up : corner));
-        }
+          return pa <= pb && pa <= pc ? left : pb <= pc ? up : corner;
+        });
         break;
-      default:
-        std::memcpy(dst, src, row);
-        break;
+      default: std::memcpy(dst, src, row);
     }
   }
   *data = std::move(out);
