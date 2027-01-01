@@ -11,57 +11,25 @@ namespace flyx::document::pdf {
 using interfaces::hex_digit;
 
 void decode_hex_bytes(const uint8_t* p, size_t end, std::string* out) {
-  constexpr size_t kBuf = 1024;
-  char buf[kBuf];
-  size_t bn = 0;
-  auto flush = [&]() {
-    if (bn) {
-      out->append(buf, bn);
-      bn = 0;
+  const size_t start = out->size();
+  out->resize(start + (end + 1) / 2);
+  char* to = out->data() + start;
+  int high = -1;
+  for (size_t i = 0; i < end;) {
+    while (high < 0 && i + 2 <= end) {  // two digits together, as nearly all are
+      const int both = (hex_digit(p[i]) << 4) | hex_digit(p[i + 1]);
+      if (both < 0) break;
+      *to++ = char(both);
+      i += 2;
     }
-  };
-  if (end >= 32) out->reserve(out->size() + std::min<size_t>((end + 1) / 2, 65536));
-  int hi = -1;
-  size_t i = 0;
-  while (i < end) {
-    if (hi < 0) {
-      while (i + 8 <= end && bn + 4 <= kBuf) {
-        const int d0 = hex_digit(p[i]), d1 = hex_digit(p[i + 1]);
-        const int d2 = hex_digit(p[i + 2]), d3 = hex_digit(p[i + 3]);
-        const int d4 = hex_digit(p[i + 4]), d5 = hex_digit(p[i + 5]);
-        const int d6 = hex_digit(p[i + 6]), d7 = hex_digit(p[i + 7]);
-        if ((d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7) < 0) break;
-        buf[bn] = char((d0 << 4) | d1);
-        buf[bn + 1] = char((d2 << 4) | d3);
-        buf[bn + 2] = char((d4 << 4) | d5);
-        buf[bn + 3] = char((d6 << 4) | d7);
-        bn += 4;
-        i += 8;
-      }
-      while (i + 2 <= end && bn < kBuf) {
-        const int d0 = hex_digit(p[i]), d1 = hex_digit(p[i + 1]);
-        if ((d0 | d1) < 0) break;
-        buf[bn++] = char((d0 << 4) | d1);
-        i += 2;
-      }
-      if (bn >= kBuf - 4) flush();
-      if (i >= end) break;
-    }
+    if (i >= end) break;
     const int d = hex_digit(p[i++]);
     if (d < 0) continue;
-    if (hi < 0) {
-      hi = d;
-    } else {
-      if (bn == kBuf) flush();
-      buf[bn++] = char((hi << 4) | d);
-      hi = -1;
-    }
+    if (high >= 0) *to++ = char((high << 4) | d);
+    high = high < 0 ? d : -1;
   }
-  if (hi >= 0) {
-    if (bn == kBuf) flush();
-    buf[bn++] = char(hi << 4);
-  }
-  flush();
+  if (high >= 0) *to++ = char(high << 4);
+  out->resize(size_t(to - out->data()));
 }
 
 namespace {
