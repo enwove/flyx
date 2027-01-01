@@ -38,7 +38,7 @@ uint64_t packed_pool_ceiling(const ResourceManifest& m, const WalkPlan& wp, cons
   uint64_t pool = wr.stream_arena_bytes;
   for (const ResourceObject& o : m.objects)
     if (in_packed_pool(wp, o, kind_mask)) pool += align_pool_slot(o.bytes);
-  return ceil_granules(pool, granule) * granule + (left / granule) * granule;
+  return whole_granules(pool, granule) + (left / granule) * granule;
 }
 
 HomePool::HomePool(const PrefillTask& t) : t_(t), manifest_(t.home.manifest.get()) {
@@ -114,7 +114,7 @@ uint64_t HomePool::roomy_end(const Residents& r, uint64_t arena_bytes, uint64_t 
     }
   }
   uint64_t roomy = std::max(end, floor + r.bytes);
-  if (displaced > freed) roomy = std::max(roomy, ceil_granules(end + (displaced - freed), granule) * granule);
+  if (displaced > freed) roomy = std::max(roomy, whole_granules(end + (displaced - freed), granule));
   return ceiling > 0 ? std::min(roomy, ceiling) : roomy;
 }
 
