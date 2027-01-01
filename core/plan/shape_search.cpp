@@ -268,7 +268,6 @@ class ShapeSearch {
     decode.decode_resident_in_other_phase = in_.decode_resident_in_other_phase;
     decode.decode_held_peak_bytes = in_.decode_held_peak_bytes;
     decode.held_granule_bytes = pricer_.options.held_granule_bytes;
-    decode.pack_resident_weights_in_pool = pricer_.options.pack_resident_weights_in_pool;
     return price_walk_pass(m_, floor.plan, floor.walk, in_.speeds,
                            in_.decode_resident_in_other_phase.empty() ? nullptr : &decode);
   }
@@ -359,7 +358,6 @@ class ShapeSearch {
     t.pass_ms = q.pass_ms;
     t.compute_total_ms = q.compute_ms;
     t.exposed_transfer_total_ms = q.exposed_transfer_ms;
-    t.vmm_pass_total_ms = q.vmm_pass_ms;
     t.decode_copy_back_ms = q.decode_copy_back_ms;
     t.kv_reload_ms = q.kv_reload_ms;
     t.transition_vmm_ms = q.transition_vmm_ms;

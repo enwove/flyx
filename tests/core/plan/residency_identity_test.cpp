@@ -31,7 +31,6 @@ using interfaces::StepKind;
 using plan::DecodeTransitionContext;
 using plan::Keep;
 using plan::OwnershipPolicy;
-using plan::PassWalkContract;
 using plan::PrefillBudgets;
 using plan::PrefillStepSpeeds;
 using plan::WalkOptions;
@@ -105,7 +104,7 @@ struct Eval {
 };
 
 uint64_t held_of(const plan::WalkResult& wr) {
-  return wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
+  return wr.held_peak_bytes;
 }
 
 // Production lexicographic order (better_plan): ms (1e-9), traffic, private RAM, held, host.
@@ -131,14 +130,12 @@ Eval oracle_best(const ResourceManifest& m, uint64_t budget, const std::vector<u
   budgets.device_bytes = budget;
   budgets.pinned_bytes = kPinnedLoose;
   budgets.ram_bytes = kRamLoose;
-  PassWalkContract contract;
-  contract.held_granule_bytes = kGranule;
-  const WalkOptions wo = plan::pass_walk_options(contract);
+  WalkOptions wo;
+  wo.held_granule_bytes = kGranule;
   DecodeTransitionContext ctx;
   ctx.decode_resident_in_other_phase = decode;
   ctx.decode_held_peak_bytes = 0;
   ctx.held_granule_bytes = kGranule;
-  ctx.pack_resident_weights_in_pool = wo.pack_resident_weights_in_pool;
   Eval best;
   for (int mask = 0; mask < (1 << int(n)); ++mask) {
     plan::WalkPlan wp = plan::floor_plan(m);
@@ -201,7 +198,7 @@ void run_case(const Case& c) {
     in.speeds = sp;
     in.candidate_pull_ahead = {1};
     in.candidate_stage_ahead = {1};
-    in.contract.held_granule_bytes = kGranule;
+    in.walk.held_granule_bytes = kGranule;
     const auto res = test::solve_one_pass(in);
     const std::string at = std::string(c.name) + " parts " + std::to_string(parts[0]) + std::to_string(parts[1]) +
                            std::to_string(parts[2]) + ": ";

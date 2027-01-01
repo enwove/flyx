@@ -61,11 +61,11 @@ void print_candidates(const std::vector<plan::ShapeCandidateSummary>& shapes) {
       continue;
     }
     std::fprintf(stderr,
-                 "pull=%d stage=%d | ttft=%.1f pass=%.1f comp=%.1f exp=%.1f vmm=%.1f dec_cb=%.1f kv_rel=%.1f "
+                 "pull=%d stage=%d | ttft=%.1f pass=%.1f comp=%.1f exp=%.1f dec_cb=%.1f kv_rel=%.1f "
                  "tr_vmm=%.1f | held=%.1f res=%.1f pin=%.1f pg=%.1f priv=%.1f h2d=%.1f d2h=%.1f stg=%.1f MiB | "
                  "FEASIBLE\n",
                  c.pull_ahead, c.stage_ahead, c.total_ms, c.pass_ms, c.compute_ms, c.exposed_transfer_ms,
-                 c.vmm_pass_ms, c.decode_copy_back_ms, c.kv_reload_ms, c.transition_vmm_ms,
+                 c.decode_copy_back_ms, c.kv_reload_ms, c.transition_vmm_ms,
                  double(c.held_vram_bytes) / kMiB, double(c.resident_weight_bytes) / kMiB,
                  double(c.pinned_peak_bytes) / kMiB, double(c.pageable_bytes) / kMiB,
                  double(c.private_host_ram_bytes) / kMiB, double(c.h2d_total_bytes) / kMiB,

@@ -20,7 +20,7 @@ namespace flyx::plan {
 // per plan() call, never on the steady decode fast path; each manifest then costs one pass over its objects.
 class MoveInSource {
  public:
-  MoveInSource(const RuntimeStateSnapshot& st, uint64_t granule_bytes);
+  explicit MoveInSource(const RuntimeStateSnapshot& st);
 
   std::vector<uint8_t> codes(const interfaces::ResourceManifest& m) const;
 
@@ -28,8 +28,7 @@ class MoveInSource {
   // a resident outside the next plan when its class is migrated).
   MoveInCost outside(const interfaces::ResourceManifest& m) const;
 
-  MoveInCost price(const interfaces::ResourceManifest& m, const WalkPlan& wp, const HardwareSpeeds& speeds,
-                   bool packed) const;
+  MoveInCost price(const interfaces::ResourceManifest& m, const WalkPlan& wp, const HardwareSpeeds& speeds) const;
 
   uint64_t bound_retirable_bytes() const { return all_.leave_bytes; }
   uint64_t bound_single_copy_bytes() const { return all_.d2h_bytes; }
@@ -38,7 +37,6 @@ class MoveInSource {
   // Whether a resident of the bound layout leaves when the next plan does not keep it. The class comes from the key's
   // top byte (default_object_key); a byte that names no class is taken as migrated (the conservative side).
   bool retires(uint64_t key) const;
-  uint64_t granules(uint64_t bytes) const { return (bytes > 0 && gran_ > 0) ? (bytes + gran_ - 1) / gran_ : 0; }
 
   const ActiveWeightLayout* src_ = nullptr;  // nullptr: unknown
   uint32_t active_mask_ = ~0u;

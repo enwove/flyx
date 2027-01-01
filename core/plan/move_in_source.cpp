@@ -11,16 +11,15 @@ namespace flyx::plan {
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 
-MoveInSource::MoveInSource(const RuntimeStateSnapshot& st, uint64_t granule_bytes)
+MoveInSource::MoveInSource(const RuntimeStateSnapshot& st)
     : src_(st.active_weights.get()),
       active_mask_(st.active_classes_mask),
-      gran_(granule_bytes),
+      gran_(st.held_granule_bytes),
       weights_on_disk_(st.weights_on_disk) {
   if (!src_ || weights_on_disk_) return;
   for (const auto& [k, e] : src_->resident) {
     if (!retires(k)) continue;
     all_.leave_bytes += e.bytes;
-    all_.unmap_granules += granules(e.bytes);
     if (e.single_copy) {
       all_.d2h_bytes += e.bytes;
       ++all_single_;
@@ -61,7 +60,6 @@ MoveInCost MoveInSource::outside(const ResourceManifest& m) const {
     const auto it = src_->resident.find_next(k, &next);
     if (it == src_->resident.end()) continue;
     named.leave_bytes += it->second.bytes;
-    named.unmap_granules += granules(it->second.bytes);
     if (it->second.single_copy) {
       named.d2h_bytes += it->second.bytes;
       ++named_single;
@@ -70,16 +68,14 @@ MoveInCost MoveInSource::outside(const ResourceManifest& m) const {
   }
   auto rest = [](uint64_t all, uint64_t part) -> uint64_t { return all > part ? all - part : uint64_t{0}; };
   c.leave_bytes = rest(all_.leave_bytes, named.leave_bytes);
-  c.unmap_granules = rest(all_.unmap_granules, named.unmap_granules);
   c.d2h_bytes = rest(all_.d2h_bytes, named.d2h_bytes);
   c.left_objects = std::max(0, all_.left_objects - named.left_objects);
   c.estimated = all_single_ > named_single;  // a single-copy resident leaves whole: an estimate
   return c;
 }
 
-MoveInCost MoveInSource::price(const ResourceManifest& m, const WalkPlan& wp, const HardwareSpeeds& speeds,
-                               bool packed) const {
-  MoveInCost c = count_move_in(m, wp, codes(m), outside(m), gran_, packed);
+MoveInCost MoveInSource::price(const ResourceManifest& m, const WalkPlan& wp, const HardwareSpeeds& speeds) const {
+  MoveInCost c = count_move_in(m, wp, codes(m), outside(m), gran_);
   c.ms = price_move_in_ms(c, speeds);
   return c;
 }

@@ -46,7 +46,9 @@ plan::ContextFit decode_layout_fit(const plan::UnifiedPlan& layout, const plan::
   const auto& walk = layout.walk_result;
   if (!layout.manifest || !walk.valid)
     return ContextFit::unsized(layout.error.empty() ? "cannot size the full decode layout" : layout.error);
-  const uint64_t device = plan::walk_device_need(walk);
+  // At least 2: a budget of 1 is one the sessions used up (debit_extra_arenas), where no layout runs, not even one that
+  // keeps nothing in the pool.
+  const uint64_t device = std::max<uint64_t>(plan::walk_device_need(walk), 2);
   // With the sessions' graph room the solve lent it: its rounds capture no graphs of it.
   const uint64_t device_budget = budget.device_bytes ? budget.device_bytes + layout.lent_graph_bytes : 0;
   if (device_budget && device > device_budget)

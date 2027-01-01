@@ -179,9 +179,7 @@ void test_ring_overlap_pricing_by_hand() {
     auto wp = plan::floor_plan(m);
     wp.host_pageable.assign(m.objects.size(), 1);
     wp.stage_ahead = 1;
-    plan::WalkOptions wo;
-    wo.stage_bw_bytes_per_ms = sp.stage_bytes_per_ms;
-    const auto wr = plan::walk(m, wp, wo);
+    const auto wr = plan::walk(m, wp);
     const auto t = plan::price_walk_pass(m, wp, wr, sp);
     check(t.valid && near(t.total_ms, 100.0) && near(t.startup_stall_ms, 30.0) && near(t.stage_total_ms, 80.0),
           "streamed pageable pull_ahead=1 stage_ahead=1 matches exact hand timeline (100 ms)");
@@ -221,7 +219,7 @@ void test_exact_solver_and_json_roundtrip() {
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
   in.plan_name = "exact-toy";
-  in.contract.held_granule_bytes = 1;
+  in.walk.held_granule_bytes = 1;
 
   const auto res = test::solve_one_pass(in);
   check(res.ok && res.search_method == "exact_subsets", "exact subsets used on small manifest (" + res.error + ")");
@@ -274,7 +272,7 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
     in.speeds.stage_bytes_per_ms = double(MiB);
     in.candidate_pull_ahead = {1};
     in.candidate_stage_ahead = {1};
-    in.contract.held_granule_bytes = 2 * MiB;
+    in.walk.held_granule_bytes = 2 * MiB;
 
     OracleBest best;
     bool table_ok = true;
@@ -292,12 +290,11 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
       wp.ownership.assign(m.objects.size(), plan::OwnershipPolicy::keep_host_for_streaming);
       wp.pull_ahead = 1;
       wp.stage_ahead = any_streamed_pageable ? 1 : 0;
-      const auto wr = plan::walk(m, wp, plan::pass_walk_options(in.contract));
+      const auto wr = plan::walk(m, wp, in.walk);
       plan::DecodeTransitionContext ctx;
       ctx.decode_resident_in_other_phase = in.decode_resident_in_other_phase;
       ctx.decode_held_peak_bytes = in.decode_held_peak_bytes;
-      ctx.held_granule_bytes = in.contract.held_granule_bytes;
-      ctx.pack_resident_weights_in_pool = true;
+      ctx.held_granule_bytes = in.walk.held_granule_bytes;
       const auto timing = plan::price_walk_pass(m, wp, wr, in.speeds, &ctx);
       const bool fit = wr.valid && timing.valid && plan::check_hand_plan_fit(wr, m, in.budgets, nullptr);
       if (check_base_table) {
@@ -372,7 +369,7 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
     in.speeds.stage_bytes_per_ms = double(MiB);
     in.candidate_pull_ahead = {1};
     in.candidate_stage_ahead = {1};
-    in.contract.held_granule_bytes = 2 * MiB;
+    in.walk.held_granule_bytes = 2 * MiB;
     in.move_in_source = {plan::kMoveInNoDeviceCopy, plan::kMoveInDeviceCopy};
     const auto sourced = test::solve_one_pass(in);
     check(sourced.ok && sourced.exact && sourced.walk_plan.keep.size() == m.objects.size() &&
@@ -443,9 +440,9 @@ void test_kv_spills_before_weights() {
   in.speeds.stage_bytes_per_ms = 25.0;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.contract.held_granule_bytes = 1;
+  in.walk.held_granule_bytes = 1;
   // Nothing stays on the device.
-  in.budgets.device_bytes = plan::walk(m, plan::floor_plan(m), plan::pass_walk_options(in.contract)).held_peak_bytes;
+  in.budgets.device_bytes = plan::walk(m, plan::floor_plan(m), in.walk).held_peak_bytes;
 
   const auto count_pageable = [](const ResidencySolverResult& r, const std::vector<int>& ids) {
     return std::count_if(ids.begin(), ids.end(), [&](int id) { return r.ok && r.walk_plan.host_pageable[size_t(id)]; });
@@ -476,11 +473,11 @@ void test_held_stage_ring_is_kept() {
   for (int i = 0; i < 4; ++i)
     m.steps.push_back(make_step("layer", StepKind::layer, i, i, 16, 10, {{w[i], 0, 256, Access::read}}));
 
-  const auto floor_wr = plan::walk(m, plan::floor_plan(m));
   OnePassPrompt in;
+  in.walk.held_granule_bytes = 1;
   in.manifest = &m;
   in.shape = {16, ManifestOrder::layer_by_layer, 16};
-  in.budgets.device_bytes = floor_wr.arena_peak_bytes;
+  in.budgets.device_bytes = plan::walk(m, plan::floor_plan(m), in.walk).held_peak_bytes;
   in.budgets.pinned_bytes = 1600;
   in.budgets.ram_bytes = 4096;
   in.fixed_host_pageable = {0, 1, 1, 1, 1};
@@ -491,13 +488,12 @@ void test_held_stage_ring_is_kept() {
   in.speeds.host_pin_alloc_bytes_per_ms = 1.0;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.contract.held_granule_bytes = 1;
 
   const auto fresh = test::solve_one_pass(in);
   check(fresh.ok && fresh.walk_result.stage_ring_bytes == 512 && fresh.timing.move_in.stage_ring_alloc_bytes == 512,
         "with no ring held the layers' 512 B ring is page-locked: " + fresh.error);
 
-  in.contract.stage_ring_floor_bytes = 1024;
+  in.walk.stage_ring_floor_bytes = 1024;
   const auto kept = test::solve_one_pass(in);
   check(kept.ok, "a held ring leaves a plan: " + kept.error);
   check(kept.walk_result.stage_ring_bytes == 1024 && kept.walk_result.stage_ring_floor_bytes == 1024,
@@ -524,7 +520,7 @@ void test_tight_ram_solved_by_gpu_residency() {
   in.budgets.device_bytes = 2000;
   in.budgets.pinned_bytes = 500;
   in.budgets.ram_bytes = 500;
-  in.contract.held_granule_bytes = 1;
+  in.walk.held_granule_bytes = 1;
   in.speeds.step_compute_ms = {10.0, 10.0, 10.0, 10.0};
   in.speeds.pcie_h2d_bytes_per_ms = 50.0;
   in.speeds.pcie_d2h_bytes_per_ms = 50.0;
@@ -553,10 +549,11 @@ void test_monotonic_device_budget_sweep_synthetic() {
   // 2 expert groups of 8 a layer: 32768 B each.
   const ResourceManifest m =
       test::inkling_manifest(test::paged_inkling_layout(/*layer_expert_bytes=*/65536, /*push_every_pass=*/false), req);
-  const auto floor_wr = plan::walk(m, plan::floor_plan(m));
+  OnePassPrompt in;
+  in.walk.held_granule_bytes = 1;
+  const auto floor_wr = plan::walk(m, plan::floor_plan(m), in.walk);
   check(floor_wr.valid, "synthetic inkling floor walk valid");
 
-  OnePassPrompt in;
   in.manifest = &m;
   in.shape = {1024, ManifestOrder::layer_by_layer, 1024};
   in.budgets.pinned_bytes = floor_wr.host_peak_bytes + 1024 * 1024;
@@ -569,11 +566,10 @@ void test_monotonic_device_budget_sweep_synthetic() {
   in.speeds.stage_bytes_per_ms = 10000.0;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.contract.held_granule_bytes = 1;
 
   // Sweep device budget from generous down to below floor.
-  const uint64_t hi = floor_wr.arena_peak_bytes + 512 * 1024;
-  const uint64_t lo = floor_wr.arena_peak_bytes;
+  const uint64_t hi = floor_wr.held_peak_bytes + 512 * 1024;
+  const uint64_t lo = floor_wr.held_peak_bytes;
   uint64_t prev_res_bytes = UINT64_MAX;
   double prev_ms = 0.0;
   const int steps = 10;
@@ -592,7 +588,7 @@ void test_monotonic_device_budget_sweep_synthetic() {
   }
 
   // Strictly below floor: must refuse, never return an overflowing plan.
-  in.budgets.device_bytes = floor_wr.arena_peak_bytes > 4096 ? (floor_wr.arena_peak_bytes - 4096) : 1;
+  in.budgets.device_bytes = floor_wr.held_peak_bytes > 4096 ? (floor_wr.held_peak_bytes - 4096) : 1;
   const auto refused = test::solve_one_pass(in);
   check(!refused.ok, "device budget below floor is refused cleanly (never yields a plan that does not fit)");
 }
@@ -763,7 +759,7 @@ void test_joint_shape_and_residency_tradeoff() {
   in.budgets.ram_bytes = 8192ull << 10;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.contract.held_granule_bytes = 1;
+  in.walk.held_granule_bytes = 1;
   const auto wide_res = test::solve_one_pass(in);
   check(wide_res.ok, "joint wide solve succeeded (" + wide_res.error + ")");
   check(wide_res.evaluated_shapes.size() >= 4, "joint solve evaluated multiple candidate shapes");
@@ -865,7 +861,7 @@ void test_row_result_hold_decision() {
   in.speeds.stage_bytes_per_ms = in.speeds.pcie_h2d_bytes_per_ms;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
-  in.contract.held_granule_bytes = 1;
+  in.walk.held_granule_bytes = 1;
 
   // Fixed spill baseline (optimize_row_result_hold = false).
   in.optimize_row_result_hold = false;
@@ -933,8 +929,8 @@ void test_row_result_hold_decision() {
   wp_both.hold_between_uses[4] = 1;
   plan::WalkOptions wo1;
   wo1.held_granule_bytes = 1;
-  const uint64_t held_h0 = plan::walk(m3, wp_h0, wo1).arena_peak_bytes;
-  const uint64_t held_both = plan::walk(m3, wp_both, wo1).arena_peak_bytes;
+  const uint64_t held_h0 = plan::walk(m3, wp_h0, wo1).held_peak_bytes;
+  const uint64_t held_both = plan::walk(m3, wp_both, wo1).held_peak_bytes;
   check(held_both > held_h0, "3-slice holding both row_results requires strictly more held VRAM than holding one");
 
   OnePassPrompt in3 = in;
@@ -974,7 +970,7 @@ void test_unread_weight_counts_its_host_copy() {
   in.speeds.pcie_h2d_bytes_per_ms = 256.0;
   in.speeds.pcie_d2h_bytes_per_ms = 256.0;
   in.speeds.stage_bytes_per_ms = 128.0;
-  in.contract.held_granule_bytes = 1;
+  in.walk.held_granule_bytes = 1;
   in.candidate_pull_ahead = {1};
   in.candidate_stage_ahead = {1};
   in.fixed_host_pageable = {0, 0, 0};  // every host copy pinned
@@ -1037,7 +1033,7 @@ void test_pinned_in_other_phase_constraint() {
   in.budgets.device_bytes = floor_wr.held_peak_bytes;  // exact floor: no weight fits resident
   in.budgets.pinned_bytes = 900;   // all-pinned=1024>900; w0 pinned(256) + stage_ring(512) = 768 <= 900
   in.speeds = sp;
-  in.contract.held_granule_bytes = 1;
+  in.walk.held_granule_bytes = 1;
   in.fixed_host_pageable = {0, 0, 0, 0};
   in.pinned_in_other_phase = {1, 0, 0, 0};  // w0 must stay pinned, remaining weights must go pageable
   in.candidate_pull_ahead = {1};
@@ -1108,10 +1104,8 @@ void test_real_inkling_model(const std::string& plans_dir) {
   // Report owner's ring-2-pageable plan with N physical layers (0..N-1) resident, both single-phase and with decode layout.
   plan::WalkPlan owner_wp;
   check(plan::build_hand_plan_walk(owner_plan, m, &owner_wp, &err), "owner plan builds walk");
-  plan::WalkOptions wo;
-  wo.stage_bw_bytes_per_ms = 27700000.0;  // 27.7 GB/s measured on home
-  // Arena = arena_peak_bytes (unrounded: residents + mapped stream arena); Held = held_peak_bytes (the
-  // granule-rounded VRAM the pool holds, what check_hand_plan_fit compares with the device budget).
+  const plan::WalkOptions wo;
+  // Held = held_peak_bytes: the granules the pool holds, what check_hand_plan_fit compares with the device budget.
   std::printf("  N_res | Res(MiB) | Arena(MiB) | Held(MiB) | Single:HostEver(MiB) Pinned(MiB) Pageable(MiB) | "
               "WithDecode:OtherPhase(MiB) Pinned(MiB) Pageable(MiB) TotalHost(MiB)\n");
   for (int n_res : {0, 1, 2, 4, 8, 12, 16, 20, 24}) {
@@ -1129,7 +1123,7 @@ void test_real_inkling_model(const std::string& plans_dir) {
     check(wr_single.valid && wr_dec.valid, "N_res=" + std::to_string(n_res) + " walks valid");
     std::printf("  %5d | %8.1f | %10.1f | %9.1f | %20.1f %11.1f %13.1f | %26.1f %11.1f %13.1f %14.1f\n", n_res,
                 double(wr_single.resident_bytes) / double(1ull << 20),
-                double(wr_single.arena_peak_bytes) / double(1ull << 20),
+                double(wr_single.stream_arena_bytes) / double(1ull << 20),
                 double(wr_single.held_peak_bytes) / double(1ull << 20),
                 double(wr_single.host_bytes_ever_needed) / double(1ull << 20),
                 double(wr_single.host_peak_bytes) / double(1ull << 20),
@@ -1232,7 +1226,8 @@ void test_decode_transition_ttft_formula(bool tier_only) {
   check(std::abs(with_trans.decode_copy_back_ms - (1.0 + 0.2)) < 1e-6,
         "pageable 20/20=1.0 ms + pinned 10/50=0.2 ms");
   check(std::abs(with_trans.kv_reload_ms - (8.0 / 50.0)) < 1e-6, "kv reload 8/50 ms");
-  const uint64_t expect_gran = (20 * MiB + 10 * MiB + 8 * MiB + wr.stream_arena_bytes + 2 * MiB - 1) / (2 * MiB);
+  // The pool stays mapped between the phases: only the K/V reload and what the pool grows by map granules.
+  const uint64_t expect_gran = (8 * MiB + 20 * MiB + 2 * MiB - 1) / (2 * MiB);
   check(std::abs(with_trans.transition_vmm_ms - double(expect_gran) * 1.0) < 1e-6, "transition VMM granules");
   check(std::abs(with_trans.pass_ms - no_trans.pass_ms) < 1e-6, "pass_ms unchanged");
   check(std::abs(with_trans.ttft_ms - (with_trans.pass_ms + with_trans.decode_copy_back_ms + with_trans.kv_reload_ms +
@@ -1240,25 +1235,9 @@ void test_decode_transition_ttft_formula(bool tier_only) {
         "ttft = pass + decode_copy_back + kv_reload + trans_vmm");
   check(std::abs(with_trans.total_ms - with_trans.ttft_ms) < 1e-6, "total_ms tracks ttft_ms");
 
-  // Under the shared pre-mapped phase pool (pack_resident_weights_in_pool = true), pool VA granules stay mapped
-  // across phase=0 <-> phase=1: returning to decode charges VMM only for fixed-VA KV reload + net pool growth
-  // (decode_held_peak - prefill_held_peak), NOT for unmapping stream_arena or remapping non-overlapped weights;
-  // similarly count_move_in(..., packed=true) charges 0 unmap granules and maps only net enter - leave growth.
-  plan::DecodeTransitionContext packed_ctx = ctx;
-  packed_ctx.pack_resident_weights_in_pool = true;
-  const plan::PassTiming with_packed = plan::price_walk_pass(m, wp, wr, sp, &packed_ctx);
-  check(with_packed.valid, "packed ttft timing valid");
-  const uint64_t expect_packed_gran = (8 * MiB + 20 * MiB + 2 * MiB - 1) / (2 * MiB);  // kv_reload (8M) + pool_grow (20M)
-  check(std::abs(with_packed.transition_vmm_ms - double(expect_packed_gran) * 1.0) < 1e-6,
-        "packed transition VMM charges only kv_reload + net pool growth");
-  check(with_packed.transition_vmm_ms < with_trans.transition_vmm_ms,
-        "packed transition VMM is strictly smaller than unpacked per-object VMM");
   const std::vector<uint8_t> all_dev_copy(m.objects.size(), plan::kMoveInDeviceCopy);
-  const plan::MoveInCost mi_packed = plan::count_move_in(m, wp, all_dev_copy, {}, 2 * MiB, /*packed=*/true);
-  const plan::MoveInCost mi_unpacked = plan::count_move_in(m, wp, all_dev_copy, {}, 2 * MiB, /*packed=*/false);
-  check(mi_packed.leave_bytes == 50 * MiB && mi_packed.unmap_granules == 0 && mi_packed.map_granules == 0,
-        "packed move_in leaving weights into shared arena pays 0 VMM unmap/map granules");
-  check(mi_unpacked.unmap_granules > 0, "unpacked move_in still charges unmap granules");
+  const plan::MoveInCost leaving = plan::count_move_in(m, wp, all_dev_copy, {}, 2 * MiB);
+  check(leaving.leave_bytes == 50 * MiB && leaving.map_granules == 0, "weights leaving into the pool map nothing");
 }
 
 // ---- R2: host DDR shared by the staging thread and the PCIe copy stream (OFFLOAD_REFACTOR.md section 6) ----
@@ -1302,9 +1281,7 @@ R2Pass r2_pass(const std::vector<R2Use>& uses, double compute_ms, int pull_ahead
   p.wp.host_pageable = pageable;
   p.wp.pull_ahead = pull_ahead;
   p.wp.stage_ahead = stage_ahead;
-  plan::WalkOptions wo;
-  wo.stage_bw_bytes_per_ms = 3.0 * kR2MiB;
-  p.wr = plan::walk(p.m, p.wp, wo);
+  p.wr = plan::walk(p.m, p.wp);
   p.sp.step_compute_ms.assign(uses.size(), compute_ms);
   p.sp.pcie_h2d_bytes_per_ms = 6.0 * kR2MiB;
   p.sp.pcie_d2h_bytes_per_ms = 6.0 * kR2MiB;
@@ -1371,7 +1348,7 @@ void r2_check_bounds(const R2Pass& p, const plan::PassTiming& t, double ddr, con
   const double r_copy_max = r_h2d > r_d2h ? r_h2d : r_d2h;
   check(t.pass_ms + eps >= stage / lo(r_s, ddr / 2.0) && t.pass_ms + eps >= copy / lo(r_copy_max, ddr),
         tag + ": pass >= each lane alone at its capped rate");
-  const double serial = t.compute_total_ms + t.vmm_pass_total_ms + stage / lo(r_s, ddr / 4.0) +
+  const double serial = t.compute_total_ms + stage / lo(r_s, ddr / 4.0) +
                         copy / lo(lo(r_h2d, r_d2h), ddr / 2.0);
   check(t.pass_ms <= serial + eps, tag + ": pass <= compute + every transfer at its max-min floor");
   bool windows_ok = true;
@@ -1500,7 +1477,7 @@ void test_fixed_tiers_under_tight_budgets() {
   in.budgets.device_bytes = 140 * MiB;
   in.budgets.pinned_bytes = 100 * MiB;
   in.budgets.ram_bytes = 300 * MiB;
-  in.contract.held_granule_bytes = 2 * MiB;
+  in.walk.held_granule_bytes = 2 * MiB;
   in.decode_held_peak_bytes = 140 * MiB;
   in.moves_off_device_in_other_phase.assign(16, 0);
   in.decode_resident_in_other_phase.assign(16, 0);
@@ -1574,7 +1551,7 @@ void test_fixed_tiers_under_tight_budgets() {
     ml.budgets.device_bytes = 160 * MiB;    // fits ~3 layers + streaming ring + 16 MiB ws (forces streaming)
     ml.budgets.pinned_bytes = 360 * MiB;    // total weights = 640 MiB -> ~184+ MiB pinned shortfall
     ml.budgets.ram_bytes = 1024 * MiB;
-    ml.contract.held_granule_bytes = 2 * MiB;
+    ml.walk.held_granule_bytes = 2 * MiB;
     ml.fixed_host_pageable.assign(kTotalObjs, 0);
     ml.speeds.step_compute_ms.assign(kLayers, 50.0);
     ml.speeds.pcie_h2d_bytes_per_ms = double(50 * MiB);

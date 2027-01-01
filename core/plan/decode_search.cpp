@@ -180,7 +180,7 @@ bool DecodeLayoutSolver::prefers(const DecodeCandidate& base, const DecodeCandid
   TransitionBytes moved{};
   moved.h2d_pinned_bytes = live_kv_bytes;
   moved.d2h_bytes = live_kv_bytes;
-  moved.vmm_granules = ceil_granules(live_kv_bytes, vmm && vmm->granule_bytes > 0 ? vmm->granule_bytes : 2ull << 20);
+  moved.vmm_granules = ceil_granules(live_kv_bytes, granule_of(vmm));
   const double saved_ms = std::fabs(base_ms - alt_ms) * double(req.amortization.kv_switch_rounds);
   return saved_ms <= req.speeds->price_transition_ms(moved) ? was_alt : faster;
 }

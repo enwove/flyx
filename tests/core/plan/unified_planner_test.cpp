@@ -236,14 +236,10 @@ uint64_t walk_hash(const WalkResult& r) {
                      r.host_bytes_ever_needed, r.host_peak_bytes, r.host_pageable_peak_bytes, r.pageable_bytes,
                      r.private_pageable_bytes, r.other_phase_host_bytes, r.stage_ring_bytes, r.stream_arena_bytes,
                      r.carried_prefill_bytes, r.peak_streamed_bytes, r.peak_transient_bytes,
-                     r.arena_packing_waste_bytes, r.arena_peak_bytes, r.held_peak_bytes, r.pageable_stage_bytes,
-                     r.vmm_map_calls_total, r.vmm_unmap_calls_total, r.vmm_access_calls_total,
-                     r.vmm_mapped_granules_total, r.vmm_unmapped_granules_total, r.vmm_access_granules_total})
+                     r.arena_packing_waste_bytes, r.held_peak_bytes, r.pageable_stage_bytes})
     h = mix(h, v);
-  h = mix(mix(mix(mix(h, uint64_t(r.peak_step)), uint64_t(r.host_peak_step)), uint64_t(r.arena_peak_step)),
-          uint64_t(r.held_peak_step));
+  h = mix(mix(h, uint64_t(r.peak_step)), uint64_t(r.host_peak_step));
   for (uint64_t v : r.host_peak_by_kind) h = mix(h, v);
-  h = mixd(mixd(h, r.stage_ms_total), r.vmm_overhead_total_ms);
   h = pieces_hash(pieces_hash(h, r.stage_before_first), r.pull_before_first);
   h = mix(h, r.resident_spans.size());
   for (const Piece& p : r.resident_spans) h = mix(mix(mix(h, uint64_t(p.object)), p.bytes), p.offset);
@@ -254,12 +250,8 @@ uint64_t walk_hash(const WalkResult& r) {
             g.repull_d2h);
   for (const StepWalk& w : r.steps) {
     for (uint64_t v : {w.resident_bytes, w.lent_bytes, w.streamed_bytes, w.prefetch_bytes, w.workspace_bytes,
-                       w.live_bytes, w.arena_live_bytes, w.held_bytes, w.h2d_before, w.d2h_after, w.host_read_bytes,
-                       w.streamed_padding_bytes, uint64_t(w.vmm_map_calls), uint64_t(w.vmm_unmap_calls),
-                       uint64_t(w.vmm_access_calls), uint64_t(w.vmm_mapped_granules),
-                       uint64_t(w.vmm_unmapped_granules), uint64_t(w.vmm_access_granules)})
+                       w.live_bytes, w.h2d_before, w.d2h_after, w.host_read_bytes, w.streamed_padding_bytes})
       h = mix(h, v);
-    h = mixd(mixd(h, w.stage_ms), w.vmm_overhead_ms);
     h = pieces_hash(h, w.stage);
     h = pieces_hash(h, w.pull_for_next);
     h = pieces_hash(h, w.allocate);
@@ -435,7 +427,7 @@ void test_active_state_bytes_match_reference() {
 // staged-piece chains) leave it as it is, and any change to what they return changes it.  Among those results, a
 // detailed walk of a manifest broken in two ways names a missing object before a bad range, and a weight kept off the
 // device counts its host copy whether a step pulls it or none does.
-constexpr uint64_t kWalkDigest = 0x71fa7fc2fa1a516full;
+constexpr uint64_t kWalkDigest = 0x8f6b739e4f9a0d01ull;
 
 uint64_t mix_float(uint64_t h, double d) {
   const float f = float(d);  // a platform's last bit of a double never reaches the digest
@@ -452,14 +444,10 @@ uint64_t walk_int_hash(const WalkResult& r) {
                      r.host_bytes_ever_needed, r.host_peak_bytes, r.host_pageable_peak_bytes, r.pageable_bytes,
                      r.private_pageable_bytes, r.other_phase_host_bytes, r.stage_ring_bytes, r.stream_arena_bytes,
                      r.carried_prefill_bytes, r.peak_streamed_bytes, r.peak_transient_bytes,
-                     r.arena_packing_waste_bytes, r.arena_peak_bytes, r.held_peak_bytes, r.pageable_stage_bytes,
-                     r.vmm_map_calls_total, r.vmm_unmap_calls_total, r.vmm_access_calls_total,
-                     r.vmm_mapped_granules_total, r.vmm_unmapped_granules_total, r.vmm_access_granules_total})
+                     r.arena_packing_waste_bytes, r.held_peak_bytes, r.pageable_stage_bytes})
     h = mix(h, v);
-  h = mix(mix(mix(mix(h, uint64_t(r.peak_step)), uint64_t(r.host_peak_step)), uint64_t(r.arena_peak_step)),
-          uint64_t(r.held_peak_step));
+  h = mix(mix(h, uint64_t(r.peak_step)), uint64_t(r.host_peak_step));
   for (uint64_t v : r.host_peak_by_kind) h = mix(h, v);
-  h = mix_float(mix_float(h, r.stage_ms_total), r.vmm_overhead_total_ms);
   h = pieces_hash(pieces_hash(h, r.stage_before_first), r.pull_before_first);
   h = mix(h, r.resident_spans.size());
   for (const Piece& p : r.resident_spans) h = mix(mix(mix(h, uint64_t(p.object)), p.bytes), p.offset);
@@ -471,12 +459,9 @@ uint64_t walk_int_hash(const WalkResult& r) {
             g.repull_d2h);
   for (const StepWalk& w : r.steps) {
     for (uint64_t v : {w.resident_bytes, w.lent_bytes, w.streamed_bytes, w.prefetch_bytes, w.workspace_bytes,
-                       w.live_bytes, w.arena_live_bytes, w.held_bytes, w.h2d_before, w.d2h_after, w.host_read_bytes,
-                       w.streamed_padding_bytes, uint64_t(w.vmm_map_calls), uint64_t(w.vmm_unmap_calls),
-                       uint64_t(w.vmm_access_calls), uint64_t(w.vmm_mapped_granules),
-                       uint64_t(w.vmm_unmapped_granules), uint64_t(w.vmm_access_granules), uint64_t(w.live.size())})
+                       w.live_bytes, w.h2d_before, w.d2h_after, w.host_read_bytes, w.streamed_padding_bytes,
+                       uint64_t(w.live.size())})
       h = mix(h, v);
-    h = mix_float(mix_float(h, w.stage_ms), w.vmm_overhead_ms);
     for (const auto* list : {&w.stage, &w.pull_for_next, &w.allocate, &w.release, &w.write_back, &w.release_host})
       h = pieces_hash(h, *list);
   }
@@ -487,8 +472,8 @@ uint64_t timing_hash(const PassTiming& t) {
   uint64_t h = mix(t.valid, str_hash(t.error.c_str()));
   if (!t.valid) return h;
   for (double v : {t.total_ms, t.compute_total_ms, t.exposed_transfer_total_ms, t.startup_stall_ms, t.h2d_total_ms,
-                   t.d2h_total_ms, t.stage_total_ms, t.vmm_pass_total_ms, t.vmm_publish_ms, t.pass_ms,
-                   t.decode_copy_back_ms, t.kv_reload_ms, t.transition_vmm_ms, t.ttft_ms, t.hosted_read_total_ms})
+                   t.d2h_total_ms, t.stage_total_ms, t.pass_ms, t.decode_copy_back_ms, t.kv_reload_ms,
+                   t.transition_vmm_ms, t.ttft_ms, t.hosted_read_total_ms})
     h = mix_float(h, v);
   for (uint64_t v : {t.decode_only_weight_bytes, t.tail_overlapped_decode_bytes, t.non_overlappable_pinned_bytes,
                      t.non_overlappable_pageable_bytes, t.kv_reload_bytes, t.stage_bytes_total,
@@ -496,7 +481,7 @@ uint64_t timing_hash(const PassTiming& t) {
     h = mix(h, v);
   for (const StepTiming& st : t.steps) {
     h = mix(h, uint64_t(st.step_index));
-    for (double v : {st.compute_ms, st.h2d_ms, st.d2h_ms, st.stage_ms, st.vmm_ms, st.exposed_transfer_ms, st.step_ms,
+    for (double v : {st.compute_ms, st.h2d_ms, st.d2h_ms, st.stage_ms, st.exposed_transfer_ms, st.step_ms,
                      st.comp_start_ms, st.comp_end_ms, st.pull_start_ms, st.pull_end_ms, st.stage_start_ms,
                      st.stage_end_ms, st.wb_end_ms, st.hosted_read_ms})
       h = mix_float(h, v);
@@ -667,11 +652,16 @@ RandomCase random_case(Rng& rng) {
   WalkOptions& opt = c.opt;
   opt.detail = rng.pct(15);
   opt.held_granule_bytes = rng.pct(50) ? 65536 : 2 * kMiB;
-  if (rng.pct(40)) opt.vmm = VmmCostModel{opt.held_granule_bytes, 0.01, 0.02, 0.003};
-  opt.stage_bw_bytes_per_ms = rng.pct(50) ? 12.0e6 : 0.0;
-  opt.include_lent_in_arena = rng.pct(30);
-  opt.include_workspace_in_arena = rng.pct(80);
-  opt.carried_prefill_bytes = rng.pct(20) ? rng.below(4 * kMiB) : 0;
+  opt.decode = rng.pct(30);
+  if (opt.decode) {  // as a round's plan is: no workspace, and nothing lent that the pool holds
+    for (auto& s : c.m.steps) s.workspace_bytes = 0;
+    for (const auto& o : c.m.objects) {
+      if (wp.keep[size_t(o.id)] == Keep::lent && !interfaces::lives_in_decode_seq_allocation(o.kind, o.owner.kind))
+        wp.keep[size_t(o.id)] = Keep::streamed;
+    }
+  } else if (rng.pct(20)) {
+    opt.carried_prefill_bytes = rng.below(4 * kMiB);
+  }
   return c;
 }
 
@@ -2710,7 +2700,6 @@ void test_shared_pool_repack_beats_stay_home() {
   dr.state.budgets.device_bytes = 2200 * kMiB;
   dr.state.budgets.pinned_bytes = 4 * kGiB;
   dr.state.budgets.ram_bytes = 12 * kGiB;
-  dr.state.vmm_cost = rig.hw.vmm;
   dr.work.is_decode_round = true;
   dr.work.rows = 1;
   dr.work.pos_begin = 1;
@@ -3164,7 +3153,6 @@ void test_stay_home_places_the_arena_in_the_bound_pool() {
   dr.state.budgets.device_bytes = 2200 * kMiB;
   dr.state.budgets.pinned_bytes = 4 * kGiB;
   dr.state.budgets.ram_bytes = 12 * kGiB;
-  dr.state.vmm_cost = rig.hw.vmm;
   dr.work.is_decode_round = true;
   dr.work.rows = 1;
   dr.work.pos_begin = 1;

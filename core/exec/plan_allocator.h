@@ -10,7 +10,7 @@
 //
 // The bound walk plan is plan::project_pass_walk_plan's (core/plan/walk_projection.h) over the pass's own manifest:
 // the plan's decisions by stable key (never by position or count), completed with the session's host-tier facts, and
-// walked under plan::pass_walk_options. Every prefill bind (a fresh publish, a cache hit, a reused planner walk, a
+// walked with one option set (walk_options). Every prefill bind (a fresh publish, a cache hit, a reused planner walk, a
 // projection, a re-tier, and the fast path of a prefill pass) is checked against the live budgets of its actual shape
 // before the backend is touched; the planner's own verdict never excuses a walk over them. A decode round is checked
 // only when its walk is not the planner's own, and never on the steady fast path (no per-token query).
@@ -74,9 +74,7 @@ struct AllocateRequest {
   const plan::UnifiedPlan* plan = nullptr;
   plan::WorkBatch work;
   uint32_t active_classes_mask = ~0u;
-  std::optional<plan::VmmCostModel> vmm_cost;
-  uint64_t held_granule_bytes = 2ull << 20;
-  bool include_lent_in_arena = true;
+  uint64_t held_granule_bytes = plan::kPoolGranuleBytes;  // the pool's
   // The MLPs the CPU can run (PlanRequest::dense_cpu_fits; null: none): a decode plan's dense ring is sized by them.
   const std::vector<plan::DenseCpuFit>* dense_cpu_fits = nullptr;
   plan::BuildManifestForRequestFn build_manifest;  // compile_ahead calls it on its thread
@@ -331,12 +329,7 @@ class PlanAllocator {
     kv_storage::KvFormat kv_format = kv_storage::KvFormat::fp8;
     int expert_group = 8;
     uint32_t active_classes_mask = 0;
-    bool include_lent = false;
     uint64_t granule_bytes = 0;
-    bool has_vmm = false;
-    uint64_t vmm_map_bits = 0;
-    uint64_t vmm_unmap_bits = 0;
-    uint64_t vmm_access_bits = 0;
     uint64_t carried_prefill_bytes = 0;
     uint64_t prefill_arena_floor = 0;
     uint64_t stage_ring_floor_bytes = 0;

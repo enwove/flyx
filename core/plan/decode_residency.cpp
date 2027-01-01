@@ -22,7 +22,7 @@ using interfaces::StepKind;
 namespace {
 
 bool fits_device(const DecodeTask& t, const WalkResult& walked) {
-  return walked.valid && (t.budgets.device_bytes == 0 || walk_held_vram(walked) <= t.budgets.device_bytes);
+  return walked.valid && (t.budgets.device_bytes == 0 || walked.held_peak_bytes <= t.budgets.device_bytes);
 }
 
 bool of_visit(const ResourceObject& o, ObjectKind kind) {
@@ -147,7 +147,7 @@ WeightRoom weight_room(const DecodeTask& t, const DecodeDraft& d, const WalkResu
   for (const ResourceObject& o : t.manifest().objects)
     if (d.resident(o.id) && o.bytes > 0 && is_weight_object_kind(o.kind)) held = align_pool_slot(held) + o.bytes;
   const uint64_t arena = before.stream_arena_bytes;
-  const uint64_t device = walk_held_vram(before);
+  const uint64_t device = before.held_peak_bytes;
   const uint64_t pool = ceil_granules(arena + held, g) * g;
   const uint64_t beside = device >= pool ? device - pool : 0;
   const uint64_t most_pool = t.budgets.device_bytes > beside ? (t.budgets.device_bytes - beside) / g * g : 0;
@@ -378,7 +378,7 @@ void hold_within_budget(const DecodeTask& t, std::vector<HeldWeight> chosen, Dec
     std::stable_sort(chosen.begin(), chosen.end(),
                      [](const HeldWeight& a, const HeldWeight& b) { return worth_less(b, a); });
     while (walked.valid && !chosen.empty() && !fits_device(t, walked)) {
-      uint64_t over = walk_held_vram(walked) - t.budgets.device_bytes;
+      uint64_t over = walked.held_peak_bytes - t.budgets.device_bytes;
       while (over && !chosen.empty()) {
         const int id = chosen.back().id;
         chosen.pop_back();
@@ -511,7 +511,7 @@ WalkResult demote_kv_to_fit(const DecodeTask& t, DecodeDraft* d) {
   }
   WalkResult walked = t.walk(d->walk);
   while (walked.valid && !fits_device(t, walked) && !planes.empty()) {
-    uint64_t over = walk_held_vram(walked) - t.budgets.device_bytes;
+    uint64_t over = walked.held_peak_bytes - t.budgets.device_bytes;
     while (over && !planes.empty()) {
       for (int id : planes.back()) {
         d->walk.keep[size_t(id)] = Keep::host_read;

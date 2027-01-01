@@ -15,9 +15,8 @@
 
 namespace flyx::plan {
 
-// Whether the arena holds objects placed so (`include_lent`: lent ones too), and objects of that kind.
-bool keep_in_arena(Keep keep, bool include_lent);
-bool kind_in_mask(interfaces::ObjectKind kind, uint32_t mask);
+// Whether the arena of such a plan holds objects placed so.
+bool keep_in_arena(Keep keep, bool decode);
 
 // Every streamed piece's lifetime, in the order the walk acquires them (its id is its index).
 struct PassLifetimes {
@@ -54,8 +53,8 @@ struct ArenaBlocks {
   std::vector<int> members;  // lifetime ids; a block's are a range of these, in ascending model order
 };
 // Groups the lifetimes into blocks: experts pulled and released together that one copy can bring; every piece of one
-// object that leaves together; and, with `workspace`, each step's workspace.
+// object that leaves together; and each step's workspace.
 ArenaBlocks group_into_blocks(const interfaces::ResourceManifest& m, const WalkPlan& wp, const WalkResult& walk,
-                              const StreamArenaOptions& options, const PassLifetimes& pass, bool workspace);
+                              const StreamArenaOptions& options, const PassLifetimes& pass);
 
 }  // namespace flyx::plan

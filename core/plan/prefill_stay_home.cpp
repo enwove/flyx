@@ -106,14 +106,14 @@ struct StayPass {
         index(m),
         options(state_walk_options(t.req.state, 0, shape_budgets.carried_prefill_bytes)),
         budgets(shape_budgets),
-        granule(options.held_granule_bytes ? options.held_granule_bytes : kLegacyVmmGranuleBytes),
+        granule(options.held_granule_bytes),
         home(t.home),
         shares(m, t.req.expert_heat) {
     budgets.device_bytes = min_device_budget(budgets.device_bytes, t.req.state.decode_budgets);
   }
 
   bool fits_device(const WalkResult& r) const {
-    return r.valid && (budgets.device_bytes == 0 || walk_held_vram(r) <= budgets.device_bytes);
+    return r.valid && (budgets.device_bytes == 0 || r.held_peak_bytes <= budgets.device_bytes);
   }
   bool fits(const WalkResult& r) const { return fits_device(r) && budgets.pinned_cap().holds(r.host_peak_bytes); }
 

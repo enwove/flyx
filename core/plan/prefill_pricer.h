@@ -18,7 +18,7 @@
 namespace flyx::plan {
 
 // The one pricing of every prefill entry of a plan() call (prefill_pricing.h): a manual plan, a stay-at-home plan and
-// each shape the solver searches are quoted over the passes the work really runs, with the bind's walk contract and
+// each shape the solver searches are quoted over the passes the work really runs, with the bind's walk options and
 // host-tier facts (the snapshot's copies of the allocator's), the move from the bound layout (MoveInSource) and the
 // decode layout resumed after the last pass.  Holds references into the call: never outlives it.  Actual pass
 // manifests this pricer builds itself are built once per distinct request in this call (cached_pass_manifest): the
@@ -111,7 +111,7 @@ class PrefillPricer {
   const BudgetForShapeQueryFn budget_for_shape_;
   int64_t begin_ = 0;
   int64_t end_ = 0;
-  PassWalkContract contract_;
+  WalkOptions walk_;
   HostTierFacts facts_;
 };
 

@@ -51,9 +51,7 @@ std::string price_decode_return(const ResourceManifest& manifest, const WalkPlan
   if (decode_resident.size() != manifest.objects.size()) {
     return "decode_resident_in_other_phase does not match manifest objects";
   }
-  const uint64_t granule = speeds.vmm && speeds.vmm->granule_bytes > 0 ? speeds.vmm->granule_bytes
-                           : to.held_granule_bytes > 0                 ? to.held_granule_bytes
-                                                                       : (2ull << 20);
+  const uint64_t granule = granule_of(speeds.vmm, to.held_granule_bytes);
   const std::vector<int> last_use = last_uses(manifest);
   std::vector<DecodeOnlyWeight> weights;
   for (const ResourceObject& o : manifest.objects) {
@@ -101,13 +99,9 @@ std::string price_decode_return(const ResourceManifest& manifest, const WalkPlan
   moved.h2d_pageable_bytes = out->non_overlappable_pageable_bytes;
   moved.kv_reload_bytes = out->kv_reload_bytes;
   if (speeds.vmm && speeds.vmm->valid()) {
-    // The shared pre-mapped phase pool stays mapped across phase=0 <-> phase=1: returning to decode touches VMM only
-    // for fixed-VA persistent K/V reloads and any net growth back up to decode_held_peak_bytes.
-    const uint64_t weights_mapped =
-        to.pack_resident_weights_in_pool
-            ? headroom
-            : moved.h2d_pinned_bytes + moved.h2d_pageable_bytes + walk.stream_arena_bytes;
-    moved.vmm_granules = ceil_granules(weights_mapped + out->kv_reload_bytes, speeds.vmm->granule_bytes);
+    // The phases' shared pool stays mapped: returning to decode maps only the K/V reloaded at addresses of its own and
+    // the pool's growth back up to decode_held_peak_bytes.
+    moved.vmm_granules = ceil_granules(headroom + out->kv_reload_bytes, speeds.vmm->granule_bytes);
   }
   const TransitionTiming t = hs.price_transition_components(moved);
   out->decode_copy_back_ms = t.decode_copy_back_ms;

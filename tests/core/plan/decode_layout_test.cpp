@@ -53,7 +53,7 @@ struct Solve {
     facts = std::make_unique<plan::DecodeFacts>(*problem, x.m, variant.kv_indexed);
   }
   DecodeTask task() const { return {*problem, *facts, variant, problem->budgets}; }
-  uint64_t held(const DecodeDraft& d) const { return walk_held_vram(task().walk(d.walk)); }
+  uint64_t held(const DecodeDraft& d) const { return task().walk(d.walk).held_peak_bytes; }
   DecodeDraft with_weights() {
     DecodeDraft d = base_layout(task());
     place_weights(task(), demote_kv_to_fit(task(), &d), index, &d);
@@ -106,7 +106,7 @@ void kv_gives_way_from_the_last_visit() {
   const Solve s(40 * kMiB);  // room for two of the four visits' K/V
   DecodeDraft d = base_layout(s.task());
   const plan::WalkResult walked = demote_kv_to_fit(s.task(), &d);
-  check(walked.valid && walk_held_vram(walked) <= 40 * kMiB, "what is left fits the device");
+  check(walked.valid && walked.held_peak_bytes <= 40 * kMiB, "what is left fits the device");
   check(d.kv_demoted && !d.draft_demoted, "it says the exact K/V gave way");
   check(d.host_read(s.x.kv[3]) && d.resident(s.x.kv[0]), "the last visit's K/V goes first");
   const Solve roomy(1024 * kMiB);

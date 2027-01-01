@@ -41,21 +41,6 @@
 
 namespace flyx::plan {
 
-// The walk-option contract of one bound pass: what plan::walk is given for a pass of `phase` that is packed into the
-// shared phase pool. Planner walks that a binding may reuse must be walked under the same contract.
-struct PassWalkContract {
-  int phase = 0;  // 0 = prefill pass, 1 = decode round
-  uint32_t active_classes_mask = ~0u;
-  std::optional<VmmCostModel> vmm;
-  uint64_t held_granule_bytes = 2ull << 20;  // the granule when `vmm` names none
-  bool include_lent_in_arena = true;         // prefill passes only (a decode round never packs lent rows)
-  uint64_t carried_prefill_bytes = 0;        // prefill passes only (reserved [0, carried) arena prefix)
-  uint64_t stage_ring_floor_bytes = 0;       // prefill passes only (WalkOptions::stage_ring_floor_bytes)
-};
-
-uint64_t contract_granule_bytes(const PassWalkContract& c);
-WalkOptions pass_walk_options(const PassWalkContract& c);
-
 // Every decision field of the two walk plans is equal (the walk and the flat plan of one would be the other's).
 bool same_walk_plan(const WalkPlan& a, const WalkPlan& b);
 

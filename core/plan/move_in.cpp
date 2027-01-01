@@ -10,13 +10,8 @@ namespace flyx::plan {
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 
-uint64_t move_in_granule_bytes(const std::optional<VmmCostModel>& vmm, uint64_t held_granule_bytes) {
-  if (vmm && vmm->valid()) return vmm->granule_bytes;
-  return held_granule_bytes > 0 ? held_granule_bytes : (2ull << 20);
-}
-
 MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const std::vector<uint8_t>& source,
-                         const MoveInCost& outside, uint64_t granule_bytes, bool packed) {
+                         const MoveInCost& outside, uint64_t granule_bytes) {
   MoveInCost c = outside;  // residents outside the manifest leave under every candidate
   c.ms = 0.0;
   const bool source_known = source.size() == m.objects.size();
@@ -33,11 +28,9 @@ MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const st
     const bool on_device = src == kMoveInDeviceCopy || src == kMoveInDeviceOnly;
     if (resident && !on_device) {
       (host_copy_pageable(wp, id) ? c.h2d_pageable_bytes : c.h2d_pinned_bytes) += o.bytes;
-      if (!packed) c.map_granules += ceil_granules(o.bytes, granule_bytes);
       ++c.entered_objects;
     } else if (!resident && on_device) {
       c.leave_bytes += o.bytes;
-      if (!packed) c.unmap_granules += ceil_granules(o.bytes, granule_bytes);
       if (src == kMoveInDeviceOnly) {
         // paged_runtime saves a single-copy retiree whole to its host tier; it may move less (estimate)
         (host_copy_pageable(wp, id) ? c.d2h_pageable_bytes : c.d2h_bytes) += o.bytes;
@@ -46,14 +39,10 @@ MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const st
       ++c.left_objects;
     }
   }
-  if (packed) {
-    // Shared pre-mapped phase pool: entering weights reuse granules already mapped for leaving weights, and
-    // leaving weights do not unmap pool granules across phases (plan_translate.cpp keeps the pool mapped at
-    // max(cur_mapped_pool, this_phase_need, other_phase_need)). Only net growth maps granules.
-    const uint64_t enter_bytes = c.h2d_pinned_bytes + c.h2d_pageable_bytes;
-    c.map_granules = enter_bytes > c.leave_bytes ? ceil_granules(enter_bytes - c.leave_bytes, granule_bytes) : 0;
-    c.unmap_granules = 0;
-  }
+  // The phases share one pool, which stays mapped as far as either needs it (plan_translate.cpp): what enters takes the
+  // granules of what leaves, and only the growth maps any.
+  const uint64_t enter_bytes = c.h2d_pinned_bytes + c.h2d_pageable_bytes;
+  c.map_granules = enter_bytes > c.leave_bytes ? ceil_granules(enter_bytes - c.leave_bytes, granule_bytes) : 0;
   return c;
 }
 
@@ -61,13 +50,12 @@ double price_move_in_ms(const MoveInCost& cost, const HardwareSpeeds& speeds) {
   TransitionBytes tr{};
   tr.h2d_pinned_bytes = cost.h2d_pinned_bytes;
   tr.h2d_pageable_bytes = cost.h2d_pageable_bytes;
-  tr.d2h_bytes = cost.d2h_bytes;  // vmm_granules stays 0: map and unmap are priced apart below
+  tr.d2h_bytes = cost.d2h_bytes;  // vmm_granules stays 0: a move maps and never unmaps, priced below
   tr.d2h_pageable_bytes = cost.d2h_pageable_bytes;
   tr.stage_ring_alloc_bytes = cost.stage_ring_alloc_bytes;
   double ms = speeds.price_transition_components(tr).total_ms;
   if (speeds.vmm && speeds.vmm->valid()) {
-    ms += double(cost.map_granules) * (speeds.vmm->map_ms_per_granule + speeds.vmm->access_ms_per_granule) +
-          double(cost.unmap_granules) * speeds.vmm->unmap_ms_per_granule;
+    ms += double(cost.map_granules) * (speeds.vmm->map_ms_per_granule + speeds.vmm->access_ms_per_granule);
   }
   return ms;
 }

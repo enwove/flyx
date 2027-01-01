@@ -161,15 +161,7 @@ PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, co
   k.kv_format = mr.kv_format;
   k.expert_group = mr.expert_group;
   k.active_classes_mask = req.active_classes_mask;
-  k.include_lent = (p.phase == 0) && req.include_lent_in_arena;
-  k.granule_bytes =
-      (req.vmm_cost && req.vmm_cost->granule_bytes > 0) ? req.vmm_cost->granule_bytes : req.held_granule_bytes;
-  k.has_vmm = req.vmm_cost.has_value();
-  if (req.vmm_cost) {
-    k.vmm_map_bits = std::bit_cast<uint64_t>(req.vmm_cost->map_ms_per_granule);
-    k.vmm_unmap_bits = std::bit_cast<uint64_t>(req.vmm_cost->unmap_ms_per_granule);
-    k.vmm_access_bits = std::bit_cast<uint64_t>(req.vmm_cost->access_ms_per_granule);
-  }
+  k.granule_bytes = req.held_granule_bytes;
   k.carried_prefill_bytes = carried_prefill_bytes;
   if (p.phase == 0 && p.shape.rows > mr.rows && p.walk_result.valid)
     k.prefill_arena_floor =
@@ -190,9 +182,7 @@ bool PlanAllocator::CompileKey::same_decode_base(const CompileKey& o) const noex
   return bm == o.bm && phase == interfaces::ManifestPhase::decode && o.phase == interfaces::ManifestPhase::decode &&
          order == o.order && speculation == o.speculation && kv_draft == o.kv_draft && kv_indexed == o.kv_indexed &&
          kv_format == o.kv_format && expert_group == o.expert_group && active_classes_mask == o.active_classes_mask &&
-         granule_bytes == o.granule_bytes && has_vmm == o.has_vmm && vmm_map_bits == o.vmm_map_bits &&
-         vmm_unmap_bits == o.vmm_unmap_bits && vmm_access_bits == o.vmm_access_bits &&
-         inputs_version == o.inputs_version;
+         granule_bytes == o.granule_bytes && inputs_version == o.inputs_version;
 }
 
 uint64_t PlanAllocator::device_limit(const AllocateRequest& req, uint64_t live, uint64_t room) {

@@ -453,7 +453,6 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
                         budget_for](const plan::WorkBatch& work) -> plan::RuntimeStateSnapshot {
     plan::RuntimeStateSnapshot st;
     st.active_classes_mask = resource_active_classes_mask_;
-    st.vmm_cost = resource_vmm_cost_;
     st.max_prefill_rows = snapshot_max_prefill_rows;
     st.pageable_weights_only = pageable_weights_only;
     st.decode_streamed_weights = opt_.decode_stream;
@@ -465,11 +464,8 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.graph_room = graph_room_state(ledger_.reservations("session"));
     st.min_shape_rows = 512;
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
-    st.include_lent_in_arena = true;
     st.stage_ring_floor_bytes = plan_allocator_.stage_ring_bytes();
-    if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
-      st.held_granule_bytes = resource_vmm_cost_->granule_bytes;
-    }
+    st.held_granule_bytes = pool_granule_bytes();
     if (steady_decode_budgets_) {
       // Always provide the load-time steady decode budget for decode layout so wide prefill solves decode layout against the exact
       // decode budget (instant decode_layout_cache hit + exact transition cost) and steady decode never flaps on WDDM jitter.

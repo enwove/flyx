@@ -1006,6 +1006,7 @@ class Engine {
   exec::HostKeepMonitor host_keep_{host_ledger_};
   // Backend-measured per-granule VMM costs and active ObjectClass bitmask, as the load's phases 3 and 2 reported them.
   std::optional<plan::VmmCostModel> resource_vmm_cost_;
+  uint64_t pool_granule_bytes() const { return plan::granule_of(resource_vmm_cost_); }
   uint32_t resource_active_classes_mask_ = ~0u;
   std::optional<plan::HandPlan> hand_plan_;
   plan::KeySet session_pinned_keys_;

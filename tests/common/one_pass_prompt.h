@@ -28,7 +28,7 @@ namespace flyx::test {
 // (fixed_host_pageable empty), and no weight moving in or out before the pass (move_in_source empty).
 struct OnePassPrompt : plan::ResidencySolverInput {
   plan::PrefillBudgets budgets;
-  plan::PassWalkContract contract;  // how the pass is bound: its granule, its arena, its VMM costs
+  plan::WalkOptions walk;  // how the pass is bound: its granule, its arena
   plan::MoveInCost move_in_outside;
 };
 
@@ -135,11 +135,10 @@ inline std::shared_ptr<const plan::PrefillPricing> price_as_one_pass(const OnePa
   in.estimate_step_work = [&](const interfaces::ResourceManifest&, int step, int, int64_t) {
     return work_of(speeds, step);
   };
-  in.contract = prompt.contract;
-  if (!in.contract.vmm) in.contract.vmm = speeds.vmm;
+  in.walk = prompt.walk;
   in.budgets = prompt.budgets;
   if (prompt.budget_for_shape) in.budgets = prompt.budget_for_shape(shape).value_or(prompt.budgets);
-  in.contract.carried_prefill_bytes = in.budgets.carried_prefill_bytes;
+  in.walk.carried_prefill_bytes = in.budgets.carried_prefill_bytes;
   in.facts.fixed = true;
   in.facts.fixed_pageable_keys = &held->pageable;
   in.facts.session_pinned_keys = &held->pinned;

@@ -19,10 +19,9 @@ namespace flyx::test {
 // PagedRuntime does.
 inline uint64_t simulate_flat_plan_held_peak(const flyx_res_pass_plan& plan, bool is_decode,
                                              uint32_t active_classes_mask, uint64_t granule_bytes,
-                                             uint64_t existing_arena_mapped_bytes = 0, int* peak_step_out = nullptr) {
-  if (peak_step_out) *peak_step_out = 0;
+                                             uint64_t existing_arena_mapped_bytes = 0) {
   if (active_classes_mask == 0) return 0;
-  const uint64_t gran = granule_bytes > 0 ? granule_bytes : plan::kLegacyVmmGranuleBytes;
+  const uint64_t gran = granule_bytes > 0 ? granule_bytes : plan::kPoolGranuleBytes;
   auto round_up_g = [&](uint64_t b) { return plan::ceil_granules(b, gran) * gran; };
   auto obj_active = [&](int32_t obj_idx) -> bool {
     if (obj_idx < 0 || uint32_t(obj_idx) >= plan.n_objects) return false;
@@ -58,7 +57,6 @@ inline uint64_t simulate_flat_plan_held_peak(const flyx_res_pass_plan& plan, boo
 
   uint64_t cur_dev_bytes = 0;
   uint64_t peak_dev_bytes = 0;
-  int peak_step = 0;
   std::unordered_map<int32_t, std::vector<uint32_t>> sim_refs;
   // PagedRuntime skips these for every piece of a decode plan, resident pins included.
   auto skip_decode_seq_object = [&](int32_t obj_idx) {
@@ -87,12 +85,8 @@ inline uint64_t simulate_flat_plan_held_peak(const flyx_res_pass_plan& plan, boo
       if (refs[size_t(g)] > 0 && --refs[size_t(g)] == 0) cur_dev_bytes -= gran;
     }
   };
-  auto consider_peak = [&](int step, uint64_t ws_bytes) {
-    const uint64_t total = cur_dev_bytes + arena_mapped_target + ws_bytes;
-    if (total > peak_dev_bytes) {
-      peak_dev_bytes = total;
-      peak_step = step;
-    }
+  auto consider_peak = [&](uint64_t ws_bytes) {
+    peak_dev_bytes = std::max(peak_dev_bytes, cur_dev_bytes + arena_mapped_target + ws_bytes);
   };
 
   std::unordered_map<int32_t, std::vector<flyx_res_piece>> res_spans_by_obj;
@@ -117,7 +111,7 @@ inline uint64_t simulate_flat_plan_held_peak(const flyx_res_pass_plan& plan, boo
     const auto& p = plan.pull_before_first[i];
     sim_add(p.object, p.offset, p.bytes, p.arena_offset);
   }
-  consider_peak(0, 0);
+  consider_peak(0);
   for (uint32_t si = 0; si < plan.n_steps; ++si) {
     const auto& st = plan.steps[si];
     const uint64_t cur_ws_bytes =
@@ -132,13 +126,12 @@ inline uint64_t simulate_flat_plan_held_peak(const flyx_res_pass_plan& plan, boo
       const auto& p = plan.pieces[st.pull_offset + k];
       sim_add(p.object, p.offset, p.bytes, p.arena_offset);
     }
-    consider_peak(int(si), cur_ws_bytes);
+    consider_peak(cur_ws_bytes);
     for (uint32_t k = 0; k < st.release_count; ++k) {
       const auto& p = plan.pieces[st.release_offset + k];
       sim_sub(p.object, p.offset, p.bytes, p.arena_offset);
     }
   }
-  if (peak_step_out) *peak_step_out = peak_step;
   return peak_dev_bytes;
 }
 

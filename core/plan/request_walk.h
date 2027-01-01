@@ -26,10 +26,7 @@ interfaces::ManifestRequest make_manifest_request(const PlanRequest& req, int ro
 interfaces::ManifestRequest decode_request(const PlanRequest& req, int width, int64_t capacity, int64_t bucket,
                                            bool indexed);
 
-// The walk's held granule for this state (the solver's ResidencySolverInput::held_granule_bytes too).
-uint64_t held_granule_of(const RuntimeStateSnapshot& st);
-
-PassWalkContract walk_contract_of(const RuntimeStateSnapshot& st, int phase, uint64_t carried_prefill_bytes = 0);
+// What walk() is given for a pass of `phase` in this state; a bind that reuses a planner's walk was walked alike.
 WalkOptions state_walk_options(const RuntimeStateSnapshot& st, int phase, uint64_t carried_prefill_bytes = 0);
 void stamp_walk_contract(UnifiedPlan* out, const WalkOptions& wopt, uint64_t carried_prefill_bytes);
 // A plan's decisions as every bind of it reads them, and so every quote: its manifest's ids when it carries one, else

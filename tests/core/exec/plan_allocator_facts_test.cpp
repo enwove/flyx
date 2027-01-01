@@ -467,15 +467,12 @@ void test_fast_path_and_compile_key() {
 
   const uint64_t misses = f.alloc.compile_cache_misses();
   AllocateRequest r = f.req(&pf);
-  r.include_lent_in_arena = false;
-  CHECK(f.alloc.prepare(r).cache_hit == false);
-  r = f.req(&pf);
   r.held_granule_bytes = 4ull << 20;
   CHECK(f.alloc.prepare(r).cache_hit == false);
   r = f.req(&pf);
   r.active_classes_mask = ~bit(ObjectKind::graph);
   CHECK(f.alloc.prepare(r).cache_hit == false);
-  CHECK(f.alloc.compile_cache_misses() == misses + 3);
+  CHECK(f.alloc.compile_cache_misses() == misses + 2);
 
   // Decode: the round width shapes the manifest request.
   const UnifiedPlan d = make_plan(1, 1, {0}, true, 0xC1);
@@ -698,7 +695,7 @@ void test_prefill_facts_snapshot() {
 constexpr size_t kNpos = std::string::npos;
 
 uint64_t need_device(const WalkResult& w) {
-  return w.held_peak_bytes > 0 ? w.held_peak_bytes : (w.arena_peak_bytes > 0 ? w.arena_peak_bytes : w.peak_bytes);
+  return w.held_peak_bytes > 0 ? w.held_peak_bytes : w.peak_bytes;
 }
 
 // The WalkSource PlanAllocator builds for a plan.

@@ -116,7 +116,6 @@ ShapeCandidateSummary summarize(const HandPlanShape& shape, const ResidencySolve
   s.move_in_ms = r.timing.move_in.ms;
   s.compute_ms = r.timing.compute_total_ms;
   s.exposed_transfer_ms = r.timing.exposed_transfer_total_ms;
-  s.vmm_pass_ms = r.timing.vmm_pass_total_ms;
   s.held_vram_bytes = r.held_vram_bytes;
   s.resident_weight_bytes = r.resident_weight_bytes;
   s.resident_weight_objects = r.resident_weight_objects;

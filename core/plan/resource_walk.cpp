@@ -9,7 +9,6 @@
 #include "core/plan/piece_runs.h"
 #include "core/plan/stage_ring.h"
 #include "core/plan/stream_arena.h"
-#include "core/plan/walk_device.h"
 #include "core/plan/walk_host.h"
 #include "core/plan/walk_index.h"
 
@@ -41,17 +40,12 @@ const char* refusal(const WalkIndex& index, const WalkPlan& plan, const WalkOpti
   if (misfit(plan.moves_off_device_in_other_phase)) return "moves_off_device_in_other_phase does not match the objects";
   if (misfit(plan.ownership)) return "ownership does not match the objects";
   if (misfit(plan.host_tier)) return "host_tier does not match the objects";
-  if (options.stage_bw_bytes_per_ms < 0.0) {
-    return "stage bandwidth must be positive when given (measured, never hard-coded)";
-  }
-  if (options.vmm.has_value() && !options.vmm->valid()) {
-    return "VMM cost model requires positive granule_bytes and per-granule timings";
-  }
+  if (options.held_granule_bytes == 0) return "the pool's granule must be positive";
   return index.error();
 }
 
 // Places every object's pieces on the steps, then measures what the steps hold: on the host (HostCopies), in the
-// arena (measure_stream_arena) and in the pool (core/plan/walk_device.h).
+// arena (measure_stream_arena) and in the pool.
 class Walker {
  public:
   Walker(const WalkIndex& index, const WalkPlan& plan, const WalkOptions& options)
@@ -71,6 +65,7 @@ class Walker {
     };
     each_planned([&](const ResourceObject& o) { place_for_the_pass(o); });
     each_planned([&](const ResourceObject& o) { place_uses(o); });
+    if (lends_pooled_) return invalid("a decode plan lends an object of the pool, which its graphs read in place");
 
     r_.stage_ring_floor_bytes = options_.stage_ring_floor_bytes;
     r_.stage_ring_bytes = kept_stage_ring_bytes(
@@ -78,9 +73,7 @@ class Walker {
     host_.measure(r_);
     sum_steps();
     if (!size_arena()) return invalid("the walk's streamed pieces do not pair into a transient arena");
-    measure_arena_live(options_, r_);
-    measure_held(index_, plan_, options_, r_);
-    price_mapping(index_, plan_, options_, r_);
+    r_.held_peak_bytes = pool_bytes();
     return std::move(r_);
   }
 
@@ -249,6 +242,9 @@ class Walker {
   }
 
   void lend(const Piece& p, int first, int last) {
+    const ResourceObject& o = m_.objects[size_t(p.object)];
+    lends_pooled_ |= options_.decode && kind_in_mask(o.kind, options_.stream_arena_kind_mask) &&
+                     !lives_in_decode_seq_allocation(o.kind, o.owner.kind);
     hold(lent_, p, first, last);
     r_.steps[size_t(first)].allocate.push_back(p);
     r_.steps[size_t(last)].release.push_back(p);
@@ -299,9 +295,6 @@ class Walker {
     int64_t at = int64_t(issue) - (plan_.stage_ahead > 0 ? plan_.stage_ahead : plan_.pull_ahead);
     if (written_back >= 0) at = std::max(at, int64_t(written_back) + 1);
     (at < 0 ? r_.stage_before_first : r_.steps[size_t(at)].stage).push_back(p);
-    const double ms = options_.stage_bw_bytes_per_ms > 0.0 ? double(p.bytes) / options_.stage_bw_bytes_per_ms : 0.0;
-    r_.steps[size_t(std::max<int64_t>(at, 0))].stage_ms += ms;
-    r_.stage_ms_total += ms;
     largest_staged_ = std::max(largest_staged_, p.bytes);
   }
 
@@ -334,14 +327,12 @@ class Walker {
     }
   }
 
-  // Sizes the single pre-mapped transient arena holding active Keep::streamed lifetimes plus (when enabled) per-step
-  // workspace [s, s] lifetimes (DESIGN_paged-inkling.md §12.2). Packing workspace into the same arena prevents
-  // holding max_s(streamed_s) + max_s(workspace_s) when their peaks occur on different steps.
+  // Sizes the one arena that holds what the steps use in passing: one, so that steps whose streamed peak and workspace
+  // peak differ do not take the sum of the two.
   bool size_arena() {
     StreamArenaOptions arena_options;
     arena_options.object_kind_mask = options_.stream_arena_kind_mask;
-    arena_options.include_workspace = options_.include_workspace_in_arena;
-    arena_options.include_lent = options_.include_lent_in_arena;
+    arena_options.decode = options_.decode;
     arena_options.optimize_wb_overlap = false;
     arena_options.carried_prefill_bytes = options_.carried_prefill_bytes;
     const StreamArenaSize arena = measure_stream_arena(m_, plan_, r_, arena_options);
@@ -358,6 +349,26 @@ class Walker {
     return true;
   }
 
+  // What the pool holds from the first step to the last: the arena with the resident weights packed beside it, and the
+  // other residents at their own addresses, a sparse one's touched granules.
+  uint64_t pool_bytes() const {
+    const uint64_t granule = options_.held_granule_bytes;
+    uint64_t weights = 0, granules = 0;
+    for (const ResourceObject& o : m_.objects) {
+      if (plan_.keep[size_t(o.id)] != Keep::resident || o.bytes == 0 || held_by_session(o.kind, o.owner.kind) ||
+          !kind_in_mask(o.kind, options_.stream_arena_kind_mask) ||
+          (options_.decode && lives_in_decode_seq_allocation(o.kind, o.owner.kind))) {
+        continue;
+      }
+      if (is_weight_object_kind(o.kind)) {
+        weights = align_pool_slot(weights) + o.bytes;
+      } else {
+        granules += ceil_granules(index_.committed_bytes(size_t(o.id), granule), granule);
+      }
+    }
+    return (granules + ceil_granules(r_.stream_arena_bytes + weights, granule)) * granule;
+  }
+
   const WalkIndex& index_;
   const ResourceManifest& m_;
   const WalkPlan& plan_;
@@ -366,6 +377,7 @@ class Walker {
   HostCopies host_;
   Held lent_{Keep::lent, false, {}}, streamed_{Keep::streamed, false, {}}, prefetched_{Keep::streamed, true, {}};
   uint64_t largest_staged_ = 0;
+  bool lends_pooled_ = false;
   PieceRun whole_run_;  // place_whole_weight's, kept for its lists' memory
 };
 

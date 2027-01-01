@@ -333,11 +333,8 @@ Reference reference_quote(const PlanRequest& req0, const UnifiedPlan& p) {
   in.pass_manifest = [&](const PrefillPass& pp) { return r.manifests[size_t(pp.index)]; };
   in.speeds = req.speeds;
   in.estimate_step_work = work;
-  in.contract.phase = 0;
-  in.contract.active_classes_mask = req.state.active_classes_mask;
-  in.contract.vmm = req.state.vmm_cost;
-  in.contract.held_granule_bytes = req.state.held_granule_bytes;
-  in.contract.include_lent_in_arena = req.state.include_lent_in_arena;
+  in.walk.stream_arena_kind_mask = req.state.active_classes_mask;
+  in.walk.held_granule_bytes = req.state.held_granule_bytes;
   if (req.budget_for_shape) {
     in.budget_for_shape = req.budget_for_shape;
   } else {
@@ -394,12 +391,12 @@ void check_fenced(const Reference& r, const char* what) {
   uint64_t pinned = 0;
   for (const PrefillPassPrice& pp : r.quote.passes) {
     sum += pp.pass_ms;
-    dev = std::max(dev, pp.device_need_bytes);
+    dev = std::max(dev, pp.held_vram_bytes);
     pinned = std::max(pinned, pp.pinned_peak_bytes);
   }
   check(r.quote.passes.size() == r.passes.size(), w + ": one price a pass");
   check(near(r.quote.pass_ms, sum), w + ": pass times add up");
-  check(r.quote.device_need_bytes == dev && r.quote.pinned_peak_bytes == pinned, w + ": peaks are the largest pass's");
+  check(r.quote.held_vram_bytes == dev && r.quote.pinned_peak_bytes == pinned, w + ": peaks are the largest pass's");
 }
 
 // A continuation (4096 rows done) of 5000 rows with a checkpoint cut after 1500: every pass at its absolute position,
@@ -933,8 +930,7 @@ void test_stay_carries_manifest() {
   check(s.manifest != nullptr && s.manifest_req.pos_begin == 512 && s.manifest_req.rows == s.shape.pass_rows,
         "the stay plan carries its manifest and request");
   check(s.walk_arena_mask == rig.req.state.active_classes_mask &&
-            s.walk_granule_bytes == rig.req.state.held_granule_bytes &&
-            s.walk_include_lent == rig.req.state.include_lent_in_arena,
+            s.walk_granule_bytes == rig.req.state.held_granule_bytes,
         "and the walk contract its walk was made under");
   check(s.manifest && s.walk_result.steps.size() == s.manifest->steps.size(), "its walk is over its manifest");
   check(!s.manual_origin, "the stay-at-home plan is automatic");

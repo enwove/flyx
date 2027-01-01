@@ -74,11 +74,10 @@ inline uint64_t decode_pageable_stage_bytes(const interfaces::ResourceManifest& 
   return most;
 }
 
-// The device bytes a plan's walk is admitted with: the pool's held peak (or the arena or logical peak a walk without
-// one states) and the decode stage beside it, saturating.
+// The device bytes a plan's walk is admitted with: the pool's held peak and the decode stage beside it, saturating.
 inline uint64_t walk_device_need(const WalkResult& w) {
-  const uint64_t pool = walk_pool_need(w);
-  return w.pageable_stage_bytes > UINT64_MAX - pool ? UINT64_MAX : pool + w.pageable_stage_bytes;
+  return w.pageable_stage_bytes > UINT64_MAX - w.held_peak_bytes ? UINT64_MAX
+                                                                 : w.held_peak_bytes + w.pageable_stage_bytes;
 }
 
 }  // namespace flyx::plan

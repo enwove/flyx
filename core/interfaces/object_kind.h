@@ -56,6 +56,9 @@ inline const char* object_kind_name(ObjectKind kind) {
   return "?";
 }
 
+// Whether `mask` (a bit a kind, 1u << kind) has this one.
+inline bool kind_in_mask(ObjectKind k, uint32_t mask) { return uint32_t(k) < 32u && (mask >> uint32_t(k) & 1u) != 0; }
+
 // The objects whose residency and host tier the planner decides, packed in the weight zones of a pool.
 inline bool is_weight_object_kind(ObjectKind k) {
   return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||

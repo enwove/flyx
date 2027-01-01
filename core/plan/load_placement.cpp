@@ -154,8 +154,7 @@ uint64_t pinned_weight_bytes(const ResourceManifest& manifest, const WalkPlan& p
 
 bool host_fits(const LoadPlacementInput& in, const WalkPlan& plan, const WalkResult& result, HostStateNeed state,
                uint64_t lbl_headroom = 0, uint64_t reserve = 0) {
-  const auto& opts = in.options;
-  const uint64_t granule = opts.vmm ? opts.vmm->granule_bytes : opts.held_granule_bytes;
+  const uint64_t granule = in.options.held_granule_bytes;
   state.take(result);
   state.pinned = std::max(state.pinned, lbl_headroom);
   return state.holds(in.budgets, pinned_weight_bytes(in.manifest, plan, granule), reserve);
@@ -344,9 +343,6 @@ class LoadPlacer {
  private:
   static LoadPlacementInput settled(LoadPlacementInput in) {
     in.budgets.pinned_bytes = pinned_budget_limit(in.budgets.pinned_bytes, in.explicit_pinned_mb);
-    in.options.pack_resident_weights_in_pool = true;
-    if (in.options.stream_arena_kind_mask == 0) in.options.stream_arena_kind_mask = ~0u;
-    if (!in.options.vmm && in.options.held_granule_bytes == 0) in.options.held_granule_bytes = 2ull << 20;
     return in;
   }
 
@@ -443,7 +439,7 @@ class LoadPlacer {
       if (rx == kByHeat) return order.hotter(a, b);
       return std::tie(x.owner.index, a) < std::tie(y.owner.index, b);
     });
-    const uint64_t granule = in_.options.vmm ? in_.options.vmm->granule_bytes : in_.options.held_granule_bytes;
+    const uint64_t granule = in_.options.held_granule_bytes;
     const uint64_t room = weight_room();
     uint64_t pool = 0;
     for (int id : candidates) {

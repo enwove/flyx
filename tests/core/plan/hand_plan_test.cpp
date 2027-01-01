@@ -330,7 +330,7 @@ void fit_refusals_name_the_peak() {
   check(wr.valid && wr.peak_bytes == 220 && wr.host_bytes_ever_needed == 300 && wr.host_peak_bytes == 300,
         "the toy walk's peak and host bytes for the fit checks (weights live whole-pass, so peak == ever)");
   // Default held_granule_bytes is 2 MiB: the pre-mapped transient arena rounds up to 1 granule (2 MiB).
-  const uint64_t gran = plan::kLegacyVmmGranuleBytes;
+  const uint64_t gran = plan::kPoolGranuleBytes;
   check(wr.held_peak_bytes == gran, "held_peak_bytes rounds the unified transient arena to 2 MiB granules");
 
   std::string err;
@@ -483,14 +483,11 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
         weights_pageable &= !w || (pwp.host_pageable.size() == m.objects.size() && pwp.host_pageable[i] == 1);
       }
       check(weights_pageable, "pageable ring-2: every weight object's host tier is pageable");
-      plan::WalkOptions popt;
-      popt.stage_bw_bytes_per_ms = 27700000.0;
-      const auto pwr = plan::walk(m, pwp, popt);
-      check(pwr.valid && pwr.pageable_bytes > 0 && pwr.stage_ring_bytes > 0 && pwr.stage_ms_total > 0.0,
-            "pageable ring-2 walk stages and prices its pulls");
+      const auto pwr = plan::walk(m, pwp);
+      check(pwr.valid && pwr.pageable_bytes > 0 && pwr.stage_ring_bytes > 0, "pageable ring-2 walk stages its pulls");
       const auto pflat = plan::flatten_resource_plan(m, pwr, ring_req, 0, nullptr, &pwp);
       const uint64_t sim_peak =
-          test::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
+          test::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kPoolGranuleBytes);
       check(pwr.held_peak_bytes == sim_peak,
             "synthetic ring-2-pageable walk held_peak_bytes equals backend publish sim byte-for-byte");
       std::string fit_err;
@@ -499,11 +496,10 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
       check(!plan::check_hand_plan_fit(pwr, m, plan::PrefillBudgets{pwr.held_peak_bytes - 1, 0, 0}, &fit_err),
             "synthetic ring-2-pageable refuses 1 byte under held_peak_bytes");
       std::printf("hand_plan_test inkling2(synthetic) ring-2-pageable: logical peak %llu B, held peak %llu B "
-                  "(sim %llu B), pinned host peak %llu B (step %d, ring %llu B), pageable %llu B, stage %.3f ms\n",
+                  "(sim %llu B), pinned host peak %llu B (step %d, ring %llu B), pageable %llu B\n",
                   (unsigned long long)pwr.peak_bytes, (unsigned long long)pwr.held_peak_bytes,
                   (unsigned long long)sim_peak, (unsigned long long)pwr.host_peak_bytes, pwr.host_peak_step,
-                  (unsigned long long)pwr.stage_ring_bytes, (unsigned long long)pwr.pageable_bytes,
-                  pwr.stage_ms_total);
+                  (unsigned long long)pwr.stage_ring_bytes, (unsigned long long)pwr.pageable_bytes);
     }
   }
 
@@ -534,23 +530,21 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
         check(plan::build_hand_plan_walk(pageable, m, &pwp, &err), "pageable ring-2 builds on the real manifest (" + err + ")");
         plan::WalkOptions popt;
         popt.detail = true;
-        popt.stage_bw_bytes_per_ms = 27700000.0;  // measured one-thread pageable->pinned bandwidth (home)
         const auto pwr = plan::walk(m, pwp, popt);
         check(pwr.valid, "pageable ring-2 walk is valid on the real manifest");
         const auto pflat = plan::flatten_resource_plan(m, pwr, ring_req, 0, nullptr, &pwp);
         const uint64_t sim_peak =
-            test::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
+            test::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kPoolGranuleBytes);
         check(pwr.held_peak_bytes == sim_peak,
               "real ring-2-pageable walk held_peak_bytes equals backend publish sim byte-for-byte");
         std::printf("hand_plan_test inkling2(real model) ring-2-pageable (all pageable): logical peak %llu B (step %d), "
-                    "held peak %llu B (step %d, sim %llu B, arena %llu B, waste %llu B), pinned host peak %llu B "
-                    "(step %d, ring %llu B), pageable %llu B, private_pageable %llu B, stage %.1f ms\n",
+                    "held peak %llu B (sim %llu B, arena %llu B, waste %llu B), pinned host peak %llu B "
+                    "(step %d, ring %llu B), pageable %llu B, private_pageable %llu B\n",
                     (unsigned long long)pwr.peak_bytes, pwr.peak_step, (unsigned long long)pwr.held_peak_bytes,
-                    pwr.held_peak_step, (unsigned long long)sim_peak, (unsigned long long)pwr.stream_arena_bytes,
+                    (unsigned long long)sim_peak, (unsigned long long)pwr.stream_arena_bytes,
                     (unsigned long long)pwr.arena_packing_waste_bytes, (unsigned long long)pwr.host_peak_bytes,
                     pwr.host_peak_step, (unsigned long long)pwr.stage_ring_bytes,
-                    (unsigned long long)pwr.pageable_bytes, (unsigned long long)pwr.private_pageable_bytes,
-                    pwr.stage_ms_total);
+                    (unsigned long long)pwr.pageable_bytes, (unsigned long long)pwr.private_pageable_bytes);
         // Also simulate default decode host_read union (embed + L20-23 parts 3..15 pinned) to show session pinned peak.
         flyx::plan::KeySet dec_pinned;
         for (const auto& o : m.objects) {
@@ -564,12 +558,10 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
         const auto uwr = plan::walk(m, uwp, popt);
         check(uwr.valid, "pageable ring-2 session-union walk is valid on the real manifest");
         std::printf("hand_plan_test inkling2(real model) ring-2-pageable (session pinned union): device peak %llu B (step %d), "
-                    "pinned host peak %llu B (step %d, ring %llu B), pageable %llu B, private_pageable %llu B, "
-                    "stage %.1f ms\n",
+                    "pinned host peak %llu B (step %d, ring %llu B), pageable %llu B, private_pageable %llu B\n",
                     (unsigned long long)uwr.peak_bytes, uwr.peak_step, (unsigned long long)uwr.host_peak_bytes,
                     uwr.host_peak_step, (unsigned long long)uwr.stage_ring_bytes,
-                    (unsigned long long)uwr.pageable_bytes, (unsigned long long)uwr.private_pageable_bytes,
-                    uwr.stage_ms_total);
+                    (unsigned long long)uwr.pageable_bytes, (unsigned long long)uwr.private_pageable_bytes);
         std::printf("hand_plan_test inkling2(real model) ring-2-pageable: pinned peak by kind dense=%llu experts=%llu "
                     "embed=%llu head=%llu kv=%llu rows=%llu staging=%llu\n",
                     (unsigned long long)pwr.host_peak_by_kind[size_t(ObjectKind::dense_weights)],
@@ -895,7 +887,7 @@ test::OnePassPrompt toy_input(const ResourceManifest& m) {
   in.budgets.device_bytes = 100000;
   in.budgets.pinned_bytes = 100000;
   in.budgets.ram_bytes = 100000;
-  in.contract.held_granule_bytes = 1;
+  in.walk.held_granule_bytes = 1;
   in.speeds.step_compute_ms = {1.0, 10.0, 10.0, 1.0};
   in.speeds.pcie_h2d_bytes_per_ms = 10.0;
   in.speeds.pcie_d2h_bytes_per_ms = 10.0;
@@ -947,7 +939,7 @@ plan::WalkPlan check_solve_round_trip(const ResourceManifest& m, const test::One
   check(same, label + ": the file reads back as the solve's plan (" + err + ")");
   plan::WalkPlan at_runtime = rebuilt;
   at_runtime.moves_off_device_in_other_phase = in.moves_off_device_in_other_phase;
-  const plan::WalkOptions wo = plan::pass_walk_options(in.contract);
+  const plan::WalkOptions wo = in.walk;
   const plan::WalkResult wr_s = plan::walk(m, res.walk_plan, wo);
   const plan::WalkResult wr_r = plan::walk(m, at_runtime, wo);
   check(wr_s.valid && wr_r.valid && wr_r.held_peak_bytes == wr_s.held_peak_bytes &&
@@ -1044,7 +1036,7 @@ void solve_round_trip_keeps_kv_and_ownership() {
     const plan::WalkPlan back = check_solve_round_trip(m, in, res, "mixed single-copy and keep-host residents");
     if (back.keep.size() == n) {
       check(back.moves_off_device_in_other_phase.empty(), "mixed: the plan file carries no moves_off");
-      const plan::WalkOptions wo = plan::pass_walk_options(in.contract);
+      const plan::WalkOptions wo = in.walk;
       const auto without = plan::walk(m, back, wo);
       const auto solved = plan::walk(m, wp, wo);
       check(without.valid && solved.valid && without.host_peak_bytes + 100 == solved.host_peak_bytes,

@@ -245,7 +245,6 @@ add_library(flyx_core STATIC
   core/plan/piece_runs.cpp
   core/plan/stage_ring.cpp
   core/plan/walk_host.cpp
-  core/plan/walk_device.cpp
   core/plan/flat_plan.cpp
   core/plan/pool_entries.cpp
   core/plan/pool_gaps.cpp
@@ -345,7 +344,7 @@ flyx_for_size(flyx_core FAST
   core/tokenizer/tokenizer.cpp core/tokenizer/tokenizer_load.cpp
   core/vision/image.cpp core/speculation/lookup.cpp
   core/plan/byte_spans.cpp core/plan/piece_runs.cpp core/plan/stage_ring.cpp core/plan/walk_host.cpp
-  core/plan/walk_device.cpp core/plan/flat_plan.cpp
+  core/plan/flat_plan.cpp
   core/plan/transfer_lanes.cpp core/plan/pass_timing.cpp core/plan/decode_return.cpp core/plan/deeper_depth.cpp
   core/plan/move_in.cpp core/plan/candidate_measure.cpp core/plan/tier_demotion.cpp core/plan/residency_candidate.cpp
   core/plan/row_holds.cpp core/plan/residency_allocation.cpp core/plan/shape_search.cpp

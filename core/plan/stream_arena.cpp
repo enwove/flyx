@@ -13,6 +13,7 @@
 namespace flyx::plan {
 namespace {
 
+using interfaces::ObjectKind;
 using interfaces::ResourceManifest;
 using interfaces::op_sizing::align_up;
 
@@ -47,7 +48,7 @@ uint64_t read_peaks(const WalkResult& walk, const StreamArenaOptions& options, c
   for (size_t s = 0; s < n_steps; ++s) {
     const StepWalk& sw = walk.steps[s];
     live += change[s];
-    const uint64_t workspace = plan.include_workspace ? sw.workspace_bytes : 0;
+    const uint64_t workspace = kind_in_mask(ObjectKind::workspace, options.object_kind_mask) ? sw.workspace_bytes : 0;
     least = std::max(least, uint64_t(live) + workspace);
     // The unfiltered walk also prices untouched gaps reserved for linear addressing.
     // A filtered walk can omit the object containing a gap, so use its lifetimes alone.
@@ -71,7 +72,7 @@ uint64_t read_peaks(const WalkResult& walk, const StreamArenaOptions& options, c
 void choose_packing(PackedPass& p, const StreamArenaOptions& options, uint64_t least, bool want_offsets,
                     ArenaPacker& packer) {
   const std::vector<ArenaBlock>& blocks = p.arena.blocks;
-  const uint64_t align = options.alignment_bytes;
+  constexpr uint64_t align = kStreamArenaAlignBytes;
   PackOptions o;
   o.offsets = want_offsets;
   o.count_write_back_overlaps = options.optimize_wb_overlap;
@@ -115,22 +116,18 @@ PackedPass pack_pass(const ResourceManifest& m, const WalkPlan& wp, const WalkRe
   if (!walk.valid) return refused(std::string("walk is invalid: ") + (walk.error ? walk.error : "unknown"));
   if (wp.keep.size() != m.objects.size()) return refused("WalkPlan::keep size does not match manifest objects");
   if (walk.steps.size() != m.steps.size()) return refused("WalkResult::steps size does not match manifest steps");
-  const uint64_t align = options.alignment_bytes;
-  if (align == 0 || (align & (align - 1)) != 0) return refused("alignment_bytes must be a positive power of two");
+  constexpr uint64_t align = kStreamArenaAlignBytes;
 
   StreamArenaPlan& plan = p.plan;
-  plan.alignment_bytes = align;
-  plan.strategy = options.strategy;
   plan.object_kind_mask = options.object_kind_mask;
-  plan.include_workspace = options.include_workspace && (options.object_kind_mask & kWorkspaceClassBit) != 0u;
-  plan.include_lent = options.include_lent;
+  plan.decode = options.decode;
   plan.carried_prefill_bytes = align_up(options.carried_prefill_bytes, align);
   plan.peak_transient_bytes = plan.carried_prefill_bytes;
 
   p.pass = read_lifetimes(m, wp, walk, options);
   if (!p.pass.error.empty()) return refused(std::move(p.pass.error));
   const uint64_t least = read_peaks(walk, options, p.pass, plan);
-  p.arena = group_into_blocks(m, wp, walk, options, p.pass, plan.include_workspace);
+  p.arena = group_into_blocks(m, wp, walk, options, p.pass);
 
   const int n_steps = int(walk.steps.size());
   ArenaPacker packer(n_steps, align);

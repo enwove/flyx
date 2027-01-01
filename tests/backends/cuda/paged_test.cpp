@@ -859,15 +859,9 @@ void test_paged_runtime_walk_integration_and_stats_parity() {
                              {rows, 1, 2 * g, Access::read, 0, 0, 2 * g, 0}}));
 
   flyx::plan::WalkOptions wopt;
-  flyx::plan::VmmCostModel vm;
-  vm.granule_bytes = rt.vmm_cost().granule_bytes;
-  vm.map_ms_per_granule = rt.vmm_cost().map_ms_per_granule;
-  vm.unmap_ms_per_granule = rt.vmm_cost().unmap_ms_per_granule;
-  vm.access_ms_per_granule = rt.vmm_cost().access_ms_per_granule;
-  wopt.vmm = vm;
+  wopt.held_granule_bytes = g;
   const auto wr = flyx::plan::walk(m, flyx::plan::floor_plan(m), wopt);
   EXPECT(wr.valid);
-  EXPECT(wr.vmm_overhead_total_ms > 0.0);
 
   ManifestRequest req;
   req.rows = 16;
@@ -900,7 +894,7 @@ void test_paged_runtime_walk_integration_and_stats_parity() {
   rt.objects().add_host_valid_range(tid_w1, 0, 4 * g);
   rt.objects().add_host_valid_range(tid_kv, 0, 4 * g);
 
-  // Execute the full flattened plan and assert at EVERY step: mapped_bytes == walk live_bytes!
+  // Execute the full flattened plan and compare every step's bytes with the walk's.
   CudaStream compute;
   compute.create();
   rt.executor().reset_stats();
@@ -911,9 +905,8 @@ void test_paged_runtime_walk_integration_and_stats_parity() {
 
   for (size_t s = 0; s < rt.lists().steps.size(); ++s) {
     rt.executor().begin_step(s);
-    // All sizes in this manifest are exact multiples of g: total mapped bytes equal the unified transient arena
-    // (arena_live_bytes == held_bytes), and live bytes inside the arena equal streamed + prefetch + workspace!
-    EXPECT(rt.objects().total_mapped_device_bytes() == wr.steps[s].arena_live_bytes);
+    // The arena alone is mapped, all pass long; what lives in it follows the step.
+    EXPECT(rt.objects().total_mapped_device_bytes() == wr.held_peak_bytes);
     EXPECT(rt.objects().stream_arena_live_bytes() ==
            wr.steps[s].streamed_bytes + wr.steps[s].prefetch_bytes + wr.steps[s].workspace_bytes);
     rt.executor().end_step(s);
@@ -926,16 +919,11 @@ void test_paged_runtime_walk_integration_and_stats_parity() {
   EXPECT(rt.objects().stream_arena_live_bytes() == 0);
   EXPECT(rt.device_pool().lent_bytes() == vmm::round_up(wr.stream_arena_bytes, g));
 
-  // EXACT walk-vs-executor VMM stats parity under the streaming arena: load maps the arena once; pass unmaps
-  // workspace only (ZERO streamed unmaps)!
+  // Publishing maps what the walk says the pool holds; the pass itself maps and unmaps nothing.
   const auto& vmm = rt.executor().stats().vmm;
   const auto& lvmm = rt.load_vmm_stats();
-  EXPECT(lvmm.map_calls + vmm.map_calls == wr.vmm_map_calls_total);
-  EXPECT(vmm.unmap_calls == wr.vmm_unmap_calls_total);
-  EXPECT(lvmm.access_calls + vmm.access_calls == wr.vmm_access_calls_total);
-  EXPECT(lvmm.map_granules + vmm.map_granules == wr.vmm_mapped_granules_total);
-  EXPECT(vmm.unmap_granules == wr.vmm_unmapped_granules_total);
-  EXPECT(lvmm.access_granules + vmm.access_granules == wr.vmm_access_granules_total);
+  EXPECT(lvmm.map_granules == wr.held_peak_bytes / g);
+  EXPECT(vmm.map_calls == 0 && vmm.unmap_calls == 0 && vmm.access_calls == 0);
 
   // Re-publish validation checks (F-07, F-13, F-15):
   {
@@ -970,15 +958,6 @@ void test_paged_runtime_walk_integration_and_stats_parity() {
     bad_off.pull_before_first[0].bytes = 2 * g;  // 5g > 4g VA
     EXPECT(throws_type<std::out_of_range>([&] { publish_flat(rt, bad_off); }));
   }
-
-  std::printf(
-      "paged_test walk-vs-exec: maps=%llu/%llu unmaps=%llu/%llu access=%llu/%llu granules=%llu/%llu "
-      "walk_vmm=%.3f ms exec_vmm=%.3f ms\n",
-      (unsigned long long)vmm.map_calls, (unsigned long long)wr.vmm_map_calls_total,
-      (unsigned long long)vmm.unmap_calls, (unsigned long long)wr.vmm_unmap_calls_total,
-      (unsigned long long)vmm.access_calls, (unsigned long long)wr.vmm_access_calls_total,
-      (unsigned long long)vmm.map_granules, (unsigned long long)wr.vmm_mapped_granules_total, wr.vmm_overhead_total_ms,
-      vmm.total_ms());
 }
 
 // Case 9: Audit-enabled ObjectTable lifecycle & duplicate zero-VA guard (F-15).
@@ -4457,8 +4436,7 @@ void test_decode_sim_skips_phantom_lent_row_granules() {
   flyx::plan::WalkPlan wp = flyx::test::keep_everything(m, flyx::plan::Keep::resident);
   for (int rid : rids) wp.keep[size_t(rid)] = flyx::plan::Keep::lent;
   flyx::plan::WalkOptions wo;
-  wo.include_workspace_in_arena = false;
-  wo.exclude_decode_lent_rows = true;
+  wo.decode = true;
   wo.held_granule_bytes = g;
   const auto wr = flyx::plan::walk(m, wp, wo);
   EXPECT(wr.valid && wr.held_peak_bytes == g);
@@ -4467,7 +4445,7 @@ void test_decode_sim_skips_phantom_lent_row_granules() {
   req.phase = ManifestPhase::decode;
   req.round_rows = 1;
   flyx::plan::StreamArenaOptions aopt;
-  aopt.include_workspace = false;
+  aopt.decode = true;
   const auto ap = flyx::plan::plan_stream_arena(m, wp, wr, aopt);
   const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp, &ap);
   publish_flat(rt, flat);
@@ -4499,7 +4477,6 @@ void test_workspace_in_arena_flag_and_shape_match() {
   flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
 
   flyx::plan::WalkOptions wo_uni;
-  wo_uni.include_workspace_in_arena = true;
   wo_uni.held_granule_bytes = g;
   const auto wr_uni = flyx::plan::walk(m, wp, wo_uni);
   EXPECT(wr_uni.valid);
@@ -4511,7 +4488,6 @@ void test_workspace_in_arena_flag_and_shape_match() {
   req.sub_rows = 16384;
 
   flyx::plan::StreamArenaOptions ao_uni;
-  ao_uni.include_workspace = true;
   const auto ap_uni = flyx::plan::plan_stream_arena(m, wp, wr_uni, ao_uni);
   const auto flat_uni = flyx::plan::flatten_resource_plan(m, wr_uni, req, 0, nullptr, &wp, &ap_uni);
   publish_flat(rt, flat_uni);
@@ -4520,14 +4496,14 @@ void test_workspace_in_arena_flag_and_shape_match() {
   EXPECT(!rt.owns_prefill_workspace_in_arena(32768, 8192));
   EXPECT(!rt.owns_prefill_workspace_in_arena(16384, 16384));
 
-  // Separate fixed-VA workspace (include_workspace_in_arena=false) must NOT claim workspace_in_arena.
+  // A plan that leaves the workspace to the backend's own address must NOT claim workspace_in_arena.
   flyx::plan::WalkOptions wo_sep;
-  wo_sep.include_workspace_in_arena = false;
+  wo_sep.stream_arena_kind_mask = ~flyx::plan::kWorkspaceClassBit;
   wo_sep.held_granule_bytes = g;
   const auto wr_sep = flyx::plan::walk(m, wp, wo_sep);
   EXPECT(wr_sep.valid);
   flyx::plan::StreamArenaOptions ao_sep;
-  ao_sep.include_workspace = false;
+  ao_sep.object_kind_mask = wo_sep.stream_arena_kind_mask;
   const auto ap_sep = flyx::plan::plan_stream_arena(m, wp, wr_sep, ao_sep);
   const auto flat_sep = flyx::plan::flatten_resource_plan(m, wr_sep, req, 0, nullptr, &wp, &ap_sep);
   publish_flat(rt, flat_sep);
@@ -4580,7 +4556,7 @@ void run_tail_decode_preload(TailCase tail_case) {
   const ResourceManifest dec_m = make_manifest(ManifestPhase::decode);
   const auto dec_wp = flyx::test::keep_everything(dec_m, flyx::plan::Keep::resident);
   flyx::plan::WalkOptions dec_wo;
-  dec_wo.include_workspace_in_arena = false;
+  dec_wo.decode = true;
   dec_wo.held_granule_bytes = g;
   const auto dec_wr = flyx::plan::walk(dec_m, dec_wp, dec_wo);
   EXPECT(dec_wr.valid);
@@ -4588,7 +4564,7 @@ void run_tail_decode_preload(TailCase tail_case) {
   dec_req.phase = ManifestPhase::decode;
   dec_req.round_rows = 1;
   flyx::plan::StreamArenaOptions dec_ao;
-  dec_ao.include_workspace = false;
+  dec_ao.decode = true;
   const auto dec_ap = flyx::plan::plan_stream_arena(dec_m, dec_wp, dec_wr, dec_ao);
   const auto dec_flat = flyx::plan::flatten_resource_plan(dec_m, dec_wr, dec_req, 0, nullptr, &dec_wp, &dec_ap);
   publish_flat(rt, dec_flat);
@@ -4623,7 +4599,6 @@ void run_tail_decode_preload(TailCase tail_case) {
   pre_wp.stage_ahead = 1;
   pre_wp.host_pageable.assign(3, 1);
   flyx::plan::WalkOptions pre_wo;
-  pre_wo.include_workspace_in_arena = true;
   pre_wo.held_granule_bytes = g;
   const auto pre_wr = flyx::plan::walk(pre_m, pre_wp, pre_wo);
   EXPECT(pre_wr.valid);
@@ -4632,7 +4607,6 @@ void run_tail_decode_preload(TailCase tail_case) {
   pre_req.rows = 16;
   pre_req.pass_rows = 16;
   flyx::plan::StreamArenaOptions pre_ao;
-  pre_ao.include_workspace = true;
   const auto pre_ap = flyx::plan::plan_stream_arena(pre_m, pre_wp, pre_wr, pre_ao);
   const auto pre_flat = flyx::plan::flatten_resource_plan(pre_m, pre_wr, pre_req, 0, nullptr, &pre_wp, &pre_ap);
   publish_flat(rt, pre_flat);
@@ -4870,12 +4844,10 @@ void test_shared_phase_pool_zero_vmm_and_high_zone_preserve() {
   wp_pre.keep[size_t(w_pre)] = flyx::plan::Keep::resident;
   wp_pre.pull_ahead = 1;
   flyx::plan::WalkOptions wo_pre;
-  wo_pre.include_workspace_in_arena = true;
   wo_pre.held_granule_bytes = g;
   const auto wr_pre = flyx::plan::walk(m, wp_pre, wo_pre);
   EXPECT(wr_pre.valid);
   flyx::plan::StreamArenaOptions ao_pre;
-  ao_pre.include_workspace = true;
   const auto ap_pre = flyx::plan::plan_stream_arena(m, wp_pre, wr_pre, ao_pre);
   flyx::plan::PoolLayoutRequest pre_lreq;
   pre_lreq.objects = {w_sess, kv_dec, w_pre};
@@ -8363,8 +8335,6 @@ static void test_fixed_va_retire_clears_runtime_populated() {
     WalkOptions wopt;
     wopt.held_granule_bytes = rt.device_pool().granule();
     wopt.stream_arena_kind_mask = 0;
-    wopt.include_workspace_in_arena = false;
-    wopt.pack_resident_weights_in_pool = false;
     const WalkResult wr = walk(m, wp, wopt);
     EXPECT(wr.valid);
     ManifestRequest req;
@@ -8726,12 +8696,10 @@ void test_abi120_device_budget_and_live_host_tier_feedback() {
   wp_pf.host_pageable[5] = 1;
   flyx::plan::WalkOptions wopt;
   wopt.held_granule_bytes = g;
-  wopt.pack_resident_weights_in_pool = true;
   const auto wr_pf = flyx::plan::walk(m_pf, wp_pf, wopt);
   EXPECT(wr_pf.valid);
   flyx::plan::StreamArenaOptions aopt;
   aopt.object_kind_mask = kAllObjectClasses;
-  aopt.include_workspace = true;
   const auto arena_pf = flyx::plan::plan_stream_arena(m_pf, wp_pf, wr_pf, aopt);
   EXPECT(arena_pf.valid);
   auto flat_pf = flyx::plan::flatten_resource_plan(m_pf, wr_pf, req_load, 0, nullptr, &wp_pf, &arena_pf);
@@ -11432,14 +11400,15 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     wp_dec.ownership[size_t(o_head)] = OwnershipPolicy::keep_host_for_streaming;
     wp_dec.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_NONE));
     wp_dec.host_tier[size_t(o_head)] = int8_t(FLYX_RES_HOST_PINNED);
-    const WalkResult wr_dec = walk(m, wp_dec);
+    const ResourceManifest round = flyx::test::without_workspaces(m);
+    const WalkResult wr_dec = walk(round, wp_dec);
     EXPECT(wr_dec.valid);
 
     ManifestRequest req_dec;
     req_dec.phase = ManifestPhase::decode;
     req_dec.rows = 1;
     req_dec.pass_rows = 1;
-    auto flat_dec = flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec, nullptr, &dlay);
+    auto flat_dec = flatten_resource_plan(round, wr_dec, req_dec, 0, nullptr, &wp_dec, nullptr, &dlay);
     flat_dec.rebind_pointers();
     place_flat(rt, flat_dec);
     publish_flat(rt, flat_dec);
@@ -11484,8 +11453,6 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
     const WalkResult wr_pre = walk(m, wp_pre);
     EXPECT(wr_pre.valid);
     StreamArenaOptions aopt;
-    aopt.alignment_bytes = 256;
-    aopt.include_workspace = true;
     const StreamArenaPlan aplan = plan_stream_arena(m, wp_pre, wr_pre, aopt);
     EXPECT(aplan.valid && aplan.arena_bytes < dlay.end_bytes);
 
@@ -11701,13 +11668,14 @@ void test_final_pass_inplace_promotion() {
     wp_dec.keep.assign(m.objects.size(), Keep::resident);
     wp_dec.ownership.assign(m.objects.size(), OwnershipPolicy::single_copy);
     wp_dec.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_NONE));
-    const WalkResult wr_dec = walk(m, wp_dec);
+    const ResourceManifest round = flyx::test::without_workspaces(m);
+    const WalkResult wr_dec = walk(round, wp_dec);
     EXPECT(wr_dec.valid);
     ManifestRequest req_dec;
     req_dec.phase = ManifestPhase::decode;
     req_dec.rows = 1;
     req_dec.pass_rows = 1;
-    auto flat_dec = flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec, nullptr, &dlay);
+    auto flat_dec = flatten_resource_plan(round, wr_dec, req_dec, 0, nullptr, &wp_dec, nullptr, &dlay);
     publish_flat(rt, flat_dec);
 
     std::vector<int> tids(5, -1);
@@ -11734,8 +11702,6 @@ void test_final_pass_inplace_promotion() {
     const WalkResult wr_pre = walk(m, wp_pre);
     EXPECT(wr_pre.valid);
     StreamArenaOptions aopt;
-    aopt.alignment_bytes = 256;
-    aopt.include_workspace = true;
     aopt.decode_layout = &dlay;
     const StreamArenaPlan aplan = plan_stream_arena(m, wp_pre, wr_pre, aopt);
     EXPECT(aplan.valid && aplan.arena_bytes < dlay.end_bytes);

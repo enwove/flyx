@@ -151,12 +151,10 @@ struct RuntimeStateSnapshot {
   bool active_kv_indexed = false;  // current active decode KV indexing mode (used for switch hysteresis)
   std::vector<LayerResidency2D> current_layers;
   uint32_t active_classes_mask = ~0u;
-  std::optional<VmmCostModel> vmm_cost;
   int max_prefill_rows = 16384;
   int min_shape_rows = 512;
   bool allow_layer_by_layer = true;
-  bool include_lent_in_arena = true;
-  uint64_t held_granule_bytes = 2ull << 20;
+  uint64_t held_granule_bytes = kPoolGranuleBytes;
   // The pinned stage ring of the last prompt pass bound (0: none).  Every prompt-pass walk sizes its ring with it
   // (WalkOptions::stage_ring_floor_bytes), and the plan carries it to its bind (UnifiedPlan::stage_ring_floor_bytes).
   uint64_t stage_ring_floor_bytes = 0;
@@ -242,7 +240,6 @@ struct UnifiedPlan {
   std::shared_ptr<const interfaces::ResourceManifest> manifest;
   interfaces::ManifestRequest manifest_req;
   uint32_t walk_arena_mask = 0;
-  bool walk_include_lent = false;
   uint64_t walk_granule_bytes = 0;
   uint64_t walk_carried_prefill_bytes = 0;
   // A prompt pass's RuntimeStateSnapshot::stage_ring_floor_bytes, which its walks were sized with: its bind walks with
@@ -613,7 +610,7 @@ class UnifiedPlanner {
     // never re-solves decode layout.  rates: one log-scale bucket per rate (filled in solve_decode_layout), each its own
     // slot, the calibrated ones read at their value at the last version bump.  Tables (GEMM anchors, DDR contention
     // curve, cold layer caps, dense CPU widths) are not hashed per round: they change only with a version bump.
-    static constexpr size_t kRateCount = 20;
+    static constexpr size_t kRateCount = 17;
     bool has_speeds = false;
     bool speeds_valid = false;
     bool cpu_backend = false;
@@ -744,7 +741,7 @@ class UnifiedPlanner {
   struct WidePassFit {
     HandPlanShape shape;
     PrefillBudgets solved;
-    uint64_t device_need_bytes = 0;
+    uint64_t held_vram_bytes = 0;
     uint64_t pinned_peak_bytes = 0;
     uint64_t private_ram_bytes = 0;
   };

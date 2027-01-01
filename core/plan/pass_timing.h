@@ -103,7 +103,6 @@ struct StepTiming {
   double h2d_ms = 0.0;               // H2D time of pull_for_next issued at this step
   double d2h_ms = 0.0;               // D2H time of write_back issued at end of this step
   double stage_ms = 0.0;             // CPU staging time of stage issued at this step
-  double vmm_ms = 0.0;               // per-step workspace delta + Keep::lent VMM time
   double exposed_transfer_ms = 0.0;  // stall before compute starts waiting on this step's pull/stage
   double step_ms = 0.0;              // wall-clock contribution of this step (comp_end - prev_comp_end)
   double comp_start_ms = 0.0;
@@ -128,8 +127,6 @@ struct PassTiming {
   double h2d_total_ms = 0.0;               // total H2D busy time (pull_before_first + all pull_for_next)
   double d2h_total_ms = 0.0;               // total D2H busy time (all write_backs)
   double stage_total_ms = 0.0;             // total CPU staging busy time (stage_before_first + all stage)
-  double vmm_pass_total_ms = 0.0;          // workspace delta + Keep::lent VMM inside the pass
-  double vmm_publish_ms = 0.0;             // one-time resident + streaming-arena map at plan publish (informational)
   double pass_ms = 0.0;                    // prefill pass makespan alone (max(t_gpu, t_copy, t_stage))
   double decode_copy_back_ms = 0.0;        // non-overlappable decode-only weight copy-back before decode step 0
   double kv_reload_ms = 0.0;               // reload of decode-resident kv_exact / recurrent_state after prefill
@@ -156,10 +153,7 @@ struct PassTiming {
 struct DecodeTransitionContext {
   std::span<const uint8_t> decode_resident_in_other_phase;
   uint64_t decode_held_peak_bytes = 0;
-  uint64_t held_granule_bytes = 2ull << 20;
-  // Shared pre-mapped phase pool (WalkOptions::pack_resident_weights_in_pool): pool VA granules stay mapped across
-  // phase=0 <-> phase=1, so returning to decode touches VMM only for fixed-VA KV reloads and net pool growth.
-  bool pack_resident_weights_in_pool = false;
+  uint64_t held_granule_bytes = kPoolGranuleBytes;
 };
 
 // Prices a WalkResult under a priced three-timeline model of StepExecutor's ring (nominal issue points;
@@ -168,7 +162,7 @@ struct DecodeTransitionContext {
 //   - PCIe copy stream executes pull_before_first, step[s].pull_for_next (H2D) and step[s].write_back (D2H) in FIFO
 //     order, step s's write-back once its compute has ended (the fence of a step that only releases arena ranges has
 //     no bytes and moves nothing: it is not modeled);
-//   - GPU compute stream starts step s at max(prev_comp_end + step_vmm_ms, pull_end[issuer(s)]) where
+//   - GPU compute stream starts step s at max(prev_comp_end, pull_end[issuer(s)]) where
 //     issuer(s) = (s < pull_ahead) ? -1 : (s - pull_ahead), reads step s's Keep::host_read bytes in place first
 //     (host_read_bytes_per_ms alone), then its hosted caches' fetch (speeds.hosted_read_bytes, at
 //     hosted_read_bytes_per_ms), then runs its compute; the in-place reads share the host-to-device link with the H2D
@@ -183,13 +177,6 @@ struct DecodeTransitionContext {
 PassTiming price_walk_pass(const interfaces::ResourceManifest& manifest, const WalkPlan& plan,
                            const WalkResult& walk_result, const PrefillStepSpeeds& speeds,
                            const DecodeTransitionContext* transition = nullptr);
-
-// The one-time publish map priced out of step 0: the streaming arena plus each resident object rounded to granules on
-// its own (never the resident total rounded once).  price_walk_pass publishes exactly this and
-// propose_deeper_prefill_depth subtracts exactly this, so the two never disagree about how much of step 0's VMM is
-// publish rather than pass time.  0 without a VMM model.
-double publish_vmm_ms(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkResult& walk,
-                      const PrefillStepSpeeds& speeds);
 
 // The rate step `step`'s in-place reads run at alone: `mapped_rate`, or where the step reads its expert groups at a
 // pass rate (PrefillStepSpeeds::pass_expert_read_bytes_per_ms), the one that moves all its bytes in the time they take

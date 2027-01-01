@@ -186,9 +186,9 @@ inline interfaces::ManifestRequest solved_manifest_request(int phase, int rows, 
 }
 
 inline plan::WalkOptions contract_options(int phase) {
-  plan::PassWalkContract c;
-  c.phase = phase;
-  return plan::pass_walk_options(c);
+  plan::WalkOptions o;
+  o.decode = phase == 1;
+  return o;
 }
 
 // Attaches a solved manifest, request, contract walk result, and key sets to `p` (mirrors UnifiedPlanner output).
@@ -199,7 +199,6 @@ inline void attach_solved_plan(plan::UnifiedPlan* p, const interfaces::ResourceM
   const plan::WalkOptions o = contract_options(p->phase);
   p->walk_result = plan::walk(m, p->walk_plan, o);
   p->walk_arena_mask = o.stream_arena_kind_mask;
-  p->walk_include_lent = o.include_lent_in_arena;
   p->walk_granule_bytes = o.held_granule_bytes;
   p->resident_keys.clear();
   p->host_read_keys.clear();

@@ -262,24 +262,6 @@ bool apply_host_tier_facts(const ResourceManifest& target, const std::vector<uin
 
 }  // namespace
 
-uint64_t contract_granule_bytes(const PassWalkContract& c) {
-  return (c.vmm && c.vmm->granule_bytes > 0) ? c.vmm->granule_bytes : c.held_granule_bytes;
-}
-
-WalkOptions pass_walk_options(const PassWalkContract& c) {
-  WalkOptions o;
-  o.vmm = c.vmm;
-  o.held_granule_bytes = contract_granule_bytes(c);
-  o.stream_arena_kind_mask = c.active_classes_mask;
-  o.include_workspace_in_arena = c.phase == 0;
-  o.include_lent_in_arena = c.phase == 0 && c.include_lent_in_arena;
-  o.exclude_decode_lent_rows = c.phase == 1;
-  o.pack_resident_weights_in_pool = true;
-  o.carried_prefill_bytes = c.phase == 0 ? c.carried_prefill_bytes : 0;
-  o.stage_ring_floor_bytes = c.phase == 0 ? c.stage_ring_floor_bytes : 0;
-  return o;
-}
-
 bool same_walk_plan(const WalkPlan& a, const WalkPlan& b) {
   if (a.cold_splits.size() != b.cold_splits.size()) return false;
   if (!a.cold_splits.empty() && std::memcmp(a.cold_splits.data(), b.cold_splits.data(),

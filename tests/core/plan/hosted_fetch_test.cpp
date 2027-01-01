@@ -530,7 +530,6 @@ struct Harness {
     };
     in.speeds = &hw;
     in.estimate_step_work = work;
-    in.contract.phase = 0;
     in.kv_geometry = std::move(g);
     // Decode resumes with every weight and K/V resident; every weight starts with no device copy.
     const ResourceManifest m = pass_manifest(0, 1, native);
@@ -679,8 +678,7 @@ void test_streaming_against_independent_passes() {
     else last_total = t.total_ms;
     if (k == 0) {
       MoveInCost mi = count_move_in(pm, wp, std::vector<uint8_t>(pm.objects.size(), kMoveInNoDeviceCopy), {},
-                                    move_in_granule_bytes(sp.vmm, pricing.walk_options().held_granule_bytes),
-                                    pricing.walk_options().pack_resident_weights_in_pool);
+                                    granule_of(sp.vmm, pricing.walk_options().held_granule_bytes));
       move_in = price_move_in_ms(mi, sp);
     }
   }

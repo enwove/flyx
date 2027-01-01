@@ -149,7 +149,6 @@ class PassPricer {
 
   // False: out->error says why a lane could not run.
   bool run() {
-    out_.vmm_publish_ms = publish_vmm_ms(manifest_, plan_, walk_, speeds_);
     first_stage_ = issue_stage(walk_.stage_before_first, 0.0);
     first_pull_ = issue_pull(walk_.pull_before_first, 0.0);
     for (size_t s = 0; s < jobs_.size(); ++s) {
@@ -231,16 +230,10 @@ class PassPricer {
     const StepWalk& walked = walk_.steps[s];
     StepTiming& st = out_.steps[s];
     st.step_index = int(s);
-    // The walk's step 0 also maps what a plan maps once, when it is published.
-    st.vmm_ms = walked.vmm_overhead_ms;
-    if (s == 0 && out_.vmm_publish_ms > 0.0) st.vmm_ms = std::max(0.0, st.vmm_ms - out_.vmm_publish_ms);
-    out_.vmm_pass_total_ms += st.vmm_ms;
-
-    const double mapped_at = gpu_free_at_ + st.vmm_ms;
     double pulled = 0.0;
     if (!pulled_at(s, &pulled)) return false;
-    st.comp_start_ms = std::max(mapped_at, pulled);
-    st.exposed_transfer_ms = std::max(0.0, st.comp_start_ms - mapped_at);
+    st.comp_start_ms = std::max(gpu_free_at_, pulled);
+    st.exposed_transfer_ms = st.comp_start_ms - gpu_free_at_;
     if (s == 0) out_.startup_stall_ms = st.exposed_transfer_ms;
     out_.exposed_transfer_total_ms += st.exposed_transfer_ms;
 
@@ -371,19 +364,6 @@ class PassPricer {
 };
 
 }  // namespace
-
-double publish_vmm_ms(const ResourceManifest& manifest, const WalkPlan& plan, const WalkResult& walk,
-                      const PrefillStepSpeeds& speeds) {
-  if (!speeds.vmm.has_value() || !speeds.vmm->valid()) return 0.0;
-  const uint64_t granule = speeds.vmm->granule_bytes;
-  uint64_t granules = ceil_granules(walk.stream_arena_bytes, granule);
-  for (const auto& o : manifest.objects) {
-    if (size_t(o.id) < plan.keep.size() && plan.keep[size_t(o.id)] == Keep::resident) {
-      granules += ceil_granules(o.bytes, granule);
-    }
-  }
-  return double(granules) * (speeds.vmm->map_ms_per_granule + speeds.vmm->access_ms_per_granule);
-}
 
 double in_place_read_rate(const StepWalk& walked, const PrefillStepSpeeds& speeds, size_t step, double mapped_rate) {
   const double pass = speeds.pass_expert_read_bytes_per_ms.empty() ? 0.0 : speeds.pass_expert_read_bytes_per_ms[step];

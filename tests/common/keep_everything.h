@@ -13,4 +13,10 @@ inline plan::WalkPlan keep_everything(const interfaces::ResourceManifest& m,
   return p;
 }
 
+// A prompt's manifest as a round states it: its steps run in the session's own buffers.
+inline interfaces::ResourceManifest without_workspaces(interfaces::ResourceManifest m) {
+  for (auto& s : m.steps) s.workspace_bytes = 0;
+  return m;
+}
+
 }  // namespace flyx::test

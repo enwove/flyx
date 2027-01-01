@@ -259,7 +259,6 @@ struct PricingFactory {
     pi.estimate_step_work = [fx](const ResourceManifest& pm, int s, int rows, int64_t) {
       return work_of(fx, pm, s, rows);
     };
-    pi.contract.phase = 0;  // every class, no VMM, 2 MiB granule, lent rows in the arena: the solve's options
     pi.budget_for_shape = budget_for_shape;
     pi.budgets = budgets;
     pi.move_in_source = [](const ResourceManifest& pm) { return from_nothing(pm); };

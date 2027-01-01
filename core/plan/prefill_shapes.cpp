@@ -51,7 +51,7 @@ void fit_line(double lo, double hi, int rows, double* base, double* per_row) {
 
 void read_objects(const PrefillTask& t, const ResourceManifest& m, ShapeGeometry* g) {
   const RuntimeStateSnapshot& st = t.req.state;
-  const uint64_t granule = held_granule_of(st);
+  const uint64_t granule = st.held_granule_bytes;
   const WalkIndex index(m);
   for (const ResourceObject& o : m.objects) {
     const uint64_t key = object_key_of(o);
@@ -115,10 +115,7 @@ struct ShapeEstimate {
 
 class ShapeEstimator {
  public:
-  ShapeEstimator(const PrefillTask& t, const ShapeGeometry& g) : t_(t), g_(g), speeds_(*t.req.speeds) {
-    const std::optional<VmmCostModel>& vmm = t.req.state.vmm_cost;
-    if ((!speeds_.vmm || !speeds_.vmm->valid()) && vmm && vmm->valid()) speeds_.vmm = vmm;
-  }
+  ShapeEstimator(const PrefillTask& t, const ShapeGeometry& g) : t_(t), g_(g), speeds_(*t.req.speeds) {}
 
   ShapeEstimate estimate(const HandPlanShape& shape, const PrefillBudgets& budgets) const {
     const ShapeWidths w(shape, t_.rows);
@@ -209,8 +206,7 @@ class ShapeEstimator {
     tr.h2d_pinned_bytes = back - tr.h2d_pageable_bytes;
     const uint64_t held = rounded(std::max(0.0, m.arena + std::min(double(g_.weight_bytes), m.kept)));
     const uint64_t grows = t_.home.held_peak_bytes > held ? t_.home.held_peak_bytes - held : 0;
-    const uint64_t granule =
-        speeds_.vmm && speeds_.vmm->granule_bytes > 0 ? speeds_.vmm->granule_bytes : (2ull << 20);
+    const uint64_t granule = granule_of(speeds_.vmm);
     tr.vmm_granules = grows > 0 ? (grows + granule - 1) / granule : 0;
     return speeds_.price_transition_ms(tr);
   }
@@ -237,7 +233,7 @@ class ShapeEstimator {
 
   const PrefillTask& t_;
   const ShapeGeometry& g_;
-  HardwareSpeeds speeds_;  // the request's, with the state's mapping prices where they have none
+  const HardwareSpeeds& speeds_;
 };
 
 }  // namespace

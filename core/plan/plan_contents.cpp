@@ -201,7 +201,7 @@ UnifiedPlan finalize_prefill_plan(const HandPlanShape& shape, std::shared_ptr<co
   }
   plan.layers = summarize_layers(m, plan.walk_plan, plan.object_locations, heat);
   populate_key_sets(m, plan.walk_plan, &plan);
-  plan.held_peak_bytes = walk_held_vram(plan.walk_result);
+  plan.held_peak_bytes = plan.walk_result.held_peak_bytes;
   plan.layout_hash =
       compute_plan_layout_hash(m, plan.walk_plan, plan.shape, plan.phase, active_classes_mask);
   return plan;

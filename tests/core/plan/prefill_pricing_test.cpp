@@ -219,7 +219,6 @@ struct Harness {
     };
     in.speeds = &hw;
     in.estimate_step_work = work;
-    in.contract.phase = 0;
   }
   // Decode resumes with every weight and K/V resident (decode layout), with no headroom to overlap.
   void resume_decode() {
@@ -381,7 +380,6 @@ void test_fence_against_hand_and_independent_passes() {
     DecodeTransitionContext home;
     home.decode_resident_in_other_phase = dec;
     home.held_granule_bytes = pricing.walk_options().held_granule_bytes;
-    home.pack_resident_weights_in_pool = pricing.walk_options().pack_resident_weights_in_pool;
     const PassTiming t = price_walk_pass(pm, wp, wr, sp, k == 2 ? &home : nullptr);
     check(t.valid, "the pass prices alone");
     check(near(q.passes[size_t(k)].pass_ms, t.pass_ms), "the quote's pass is that pass alone");
@@ -389,10 +387,10 @@ void test_fence_against_hand_and_independent_passes() {
     else last_total = t.total_ms;
     if (k == 0) {
       mi = count_move_in(pm, wp, std::vector<uint8_t>(pm.objects.size(), kMoveInNoDeviceCopy), {},
-                         move_in_granule_bytes(sp.vmm, pricing.walk_options().held_granule_bytes), true);
+                         granule_of(sp.vmm, pricing.walk_options().held_granule_bytes));
       mi.ms = price_move_in_ms(mi, sp);
     }
-    held = std::max(held, wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes);
+    held = std::max(held, wr.held_peak_bytes);
     pinned = std::max(pinned, wr.host_peak_bytes);
     ram = std::max(ram, wr.host_peak_bytes + wr.private_pageable_bytes);
   }
@@ -433,10 +431,9 @@ void test_single_pass_equals_one_walk() {
   DecodeTransitionContext home;
   home.decode_resident_in_other_phase = dec;
   home.held_granule_bytes = opt.held_granule_bytes;
-  home.pack_resident_weights_in_pool = opt.pack_resident_weights_in_pool;
   PassTiming t = price_walk_pass(m, wp, wr, sp, &home);
   t.move_in = count_move_in(m, wp, std::vector<uint8_t>(m.objects.size(), kMoveInNoDeviceCopy), {},
-                            move_in_granule_bytes(sp.vmm, opt.held_granule_bytes), opt.pack_resident_weights_in_pool);
+                            granule_of(sp.vmm, opt.held_granule_bytes));
   t.move_in.ms = price_move_in_ms(t.move_in, sp);
   t.total_ms += t.move_in.ms;
   const bool fits = check_hand_plan_fit(wr, m, PrefillBudgets{}, nullptr);
@@ -445,12 +442,12 @@ void test_single_pass_equals_one_walk() {
   old.traffic_bytes = wr.h2d_total + wr.d2h_total + t.stage_bytes_total + t.move_in.h2d_pinned_bytes +
                       t.move_in.h2d_pageable_bytes + t.move_in.d2h_bytes + t.move_in.d2h_pageable_bytes;
   old.private_ram_bytes = wr.host_peak_bytes + wr.private_pageable_bytes;
-  old.held_vram_bytes = walk_held_vram(wr);
+  old.held_vram_bytes = wr.held_peak_bytes;
   old.pinned_peak_bytes = wr.host_peak_bytes;
 
   for (int reuse = 0; reuse < 3; ++reuse) {
     WalkOptions other = opt;
-    other.stage_bw_bytes_per_ms = 5.0 * double(kMiB);  // the solver's own walk options set it
+    other.held_granule_bytes *= 2;
     const PrefillQuote q = reuse == 0   ? pricing.quote(source_of(m, wp))
                            : reuse == 1 ? pricing.quote(source_of(m, wp), &wr, &opt)
                                         : pricing.quote(source_of(m, wp), &wr, &other);
@@ -569,8 +566,8 @@ void test_budgets_and_refusals() {
     PrefillPricing pricing(h.in);
     check(pricing.passes() == 3 && h.budget_calls == 2, "two distinct pass shapes, two questions");
   }
-  const uint64_t need1 = loose.passes[1].device_need_bytes;
-  check(need1 > loose.passes[0].device_need_bytes && need1 > loose.passes[2].device_need_bytes,
+  const uint64_t need1 = loose.passes[1].held_vram_bytes;
+  check(need1 > loose.passes[0].held_vram_bytes && need1 > loose.passes[2].held_vram_bytes,
         "the 4096-row pass needs the most device memory");
 
   // Each pass against its own shape's budget: only the 4096-row shape is one byte short.
@@ -590,7 +587,7 @@ void test_budgets_and_refusals() {
     check(!q.device_fits && q.pinned_fits && q.ram_fits, "only the device budget fails");
     check(q.passes.size() == 3 && q.passes[0].fits && !q.passes[1].fits && q.passes[2].fits && !q.passes[2].priced,
           "every pass walked for its peaks; none priced past the refusal");
-    check(q.device_need_bytes == need1 && q.keys.total_ms == 0.0 && q.move_in.ms == 0.0,
+    check(q.held_vram_bytes == need1 && q.keys.total_ms == 0.0 && q.move_in.ms == 0.0,
           "the peaks are whole, no price is published");
     check(q.error.find("pass 1") != std::string::npos, "the error names the pass");
   }
@@ -908,7 +905,7 @@ bool same_quote_bits(const PrefillQuote& a, const PrefillQuote& b) {
     return x.h2d_pinned_bytes == y.h2d_pinned_bytes && x.h2d_pageable_bytes == y.h2d_pageable_bytes &&
            x.d2h_bytes == y.d2h_bytes && x.d2h_pageable_bytes == y.d2h_pageable_bytes &&
            x.stage_ring_alloc_bytes == y.stage_ring_alloc_bytes && x.leave_bytes == y.leave_bytes &&
-           x.map_granules == y.map_granules && x.unmap_granules == y.unmap_granules &&
+           x.map_granules == y.map_granules &&
            x.unknown_bytes == y.unknown_bytes && x.entered_objects == y.entered_objects &&
            x.left_objects == y.left_objects && x.estimated == y.estimated && x.ms == y.ms;
   };
@@ -916,7 +913,7 @@ bool same_quote_bits(const PrefillQuote& a, const PrefillQuote& b) {
     return x.pass.index == y.pass.index && x.pass.pos == y.pass.pos && x.pass.rows == y.pass.rows &&
            x.fits == y.fits && x.priced == y.priced && x.pass_ms == y.pass_ms && x.hosted_kv_ms == y.hosted_kv_ms &&
            x.hosted_bytes == y.hosted_bytes && x.hosted_placement == y.hosted_placement &&
-           x.device_need_bytes == y.device_need_bytes && x.held_vram_bytes == y.held_vram_bytes &&
+           x.held_vram_bytes == y.held_vram_bytes &&
            x.pinned_peak_bytes == y.pinned_peak_bytes && x.private_ram_bytes == y.private_ram_bytes &&
            x.traffic_bytes == y.traffic_bytes;
   };
@@ -934,7 +931,7 @@ bool same_quote_bits(const PrefillQuote& a, const PrefillQuote& b) {
       fa.projection.same_as_source == fb.projection.same_as_source && fa.projection.wp.keep == fb.projection.wp.keep &&
       fa.projection.wp.pull_ahead == fb.projection.wp.pull_ahead &&
       fa.projection.wp.stage_ahead == fb.projection.wp.stage_ahead && fa.walk.valid == fb.walk.valid &&
-      fa.walk.held_peak_bytes == fb.walk.held_peak_bytes && fa.walk.arena_peak_bytes == fb.walk.arena_peak_bytes &&
+      fa.walk.held_peak_bytes == fb.walk.held_peak_bytes && fa.walk.stream_arena_bytes == fb.walk.stream_arena_bytes &&
       fa.walk.h2d_total == fb.walk.h2d_total && fa.walk.d2h_total == fb.walk.d2h_total &&
       fa.walk.steps.size() == fb.walk.steps.size();
   return same_first && a.valid == b.valid && a.feasible == b.feasible && a.error == b.error &&
@@ -942,14 +939,14 @@ bool same_quote_bits(const PrefillQuote& a, const PrefillQuote& b) {
          a.budget_exhausted == b.budget_exhausted && a.fail_pass == b.fail_pass &&
          a.fail_need_bytes == b.fail_need_bytes && a.fail_budget_bytes == b.fail_budget_bytes &&
          a.device_fits == b.device_fits && a.pinned_fits == b.pinned_fits && a.ram_fits == b.ram_fits &&
-         a.device_need_bytes == b.device_need_bytes && a.held_vram_bytes == b.held_vram_bytes &&
+         a.held_vram_bytes == b.held_vram_bytes &&
          a.pinned_peak_bytes == b.pinned_peak_bytes && a.private_ram_bytes == b.private_ram_bytes &&
          a.pageable_bytes == b.pageable_bytes && a.stage_ring_bytes == b.stage_ring_bytes &&
          a.h2d_bytes == b.h2d_bytes && a.d2h_bytes == b.d2h_bytes && a.stage_bytes == b.stage_bytes &&
          a.host_read_bytes == b.host_read_bytes && a.pass_ms == b.pass_ms && a.hosted_kv_ms == b.hosted_kv_ms &&
          a.hosted_bytes == b.hosted_bytes && a.hosted_serial_ms == b.hosted_serial_ms &&
          a.compute_ms == b.compute_ms && a.exposed_transfer_ms == b.exposed_transfer_ms &&
-         a.vmm_pass_ms == b.vmm_pass_ms && same_move_in(a.move_in, b.move_in) &&
+         same_move_in(a.move_in, b.move_in) &&
          a.decode_copy_back_ms == b.decode_copy_back_ms && a.kv_reload_ms == b.kv_reload_ms &&
          a.transition_vmm_ms == b.transition_vmm_ms && a.keys.total_ms == b.keys.total_ms &&
          a.keys.traffic_bytes == b.keys.traffic_bytes && a.keys.private_ram_bytes == b.keys.private_ram_bytes &&
@@ -980,7 +977,7 @@ void test_threads_quote_alike() {
   {
     Harness h(three);
     const PrefillQuote q = PrefillPricing(h.in).quote(source_of(src_m, plans[2]));
-    need_4096 = q.passes.size() == 3 ? q.passes[1].device_need_bytes : 0;
+    need_4096 = q.passes.size() == 3 ? q.passes[1].held_vram_bytes : 0;
   }
   check(need_4096 > 0, "threads: the 4096-row pass's need is known");
 

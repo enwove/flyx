@@ -49,7 +49,10 @@ class ArenaCheck {
   }
   static std::string at_step(int s) { return "step " + std::to_string(s); }
   const std::string& name(const StreamLifetime& lt) const { return m_.objects[size_t(lt.object)].name; }
-  bool aligned(uint64_t offset) const { return offset % plan_.alignment_bytes == 0; }
+  bool aligned(uint64_t offset) const { return offset % kStreamArenaAlignBytes == 0; }
+  uint64_t workspace_bytes(int s) const {
+    return kind_in_mask(ObjectKind::workspace, plan_.object_kind_mask) ? walk_.steps[size_t(s)].workspace_bytes : 0;
+  }
   // Whether [offset, offset + bytes) ends inside the arena.
   bool inside(uint64_t offset, uint64_t bytes) const {
     return offset <= plan_.arena_bytes && bytes <= plan_.arena_bytes - offset;
@@ -82,10 +85,8 @@ bool ArenaCheck::sizes() {
   if (!plan_.valid) return fail("plan marked invalid: " + plan_.error);
   if (!walk_.valid) return fail("walk marked invalid");
   if (wp_.keep.size() != m_.objects.size()) return fail("WalkPlan::keep mismatch");
-  if (plan_.alignment_bytes == 0 || (plan_.alignment_bytes & (plan_.alignment_bytes - 1)) != 0)
-    return fail("alignment_bytes is not a power of two");
   if (!aligned(plan_.carried_prefill_bytes))
-    return fail("carried_prefill_bytes is not aligned to alignment_bytes");
+    return fail("carried_prefill_bytes is not aligned");
   const std::pair<const char*, uint64_t> least[] = {{"carried_prefill_bytes", plan_.carried_prefill_bytes},
                                                     {"peak_streamed_bytes", plan_.peak_streamed_bytes},
                                                     {"peak_transient_bytes", plan_.peak_transient_bytes}};
@@ -106,7 +107,7 @@ bool ArenaCheck::lifetimes() {
   first_piece.reserve(plan_.lifetimes.size());
   for (const StreamLifetime& lt : plan_.lifetimes) {
     if (lt.object < 0 || size_t(lt.object) >= m_.objects.size()) return fail("lifetime has invalid object id");
-    if (!keep_in_arena(wp_.keep[size_t(lt.object)], plan_.include_lent))
+    if (!keep_in_arena(wp_.keep[size_t(lt.object)], plan_.decode))
       return fail("non-streamed object placed in streaming arena");
     if (!kind_in_mask(m_.objects[size_t(lt.object)].kind, plan_.object_kind_mask))
       return fail("filtered-out object kind placed in streaming arena");
@@ -129,9 +130,9 @@ bool ArenaCheck::lifetimes() {
 
 bool ArenaCheck::workspaces() {
   for (int s = 0; s < n_steps_; ++s) {
-    const uint64_t bytes = walk_.steps[size_t(s)].workspace_bytes;
+    const uint64_t bytes = workspace_bytes(s);
     const uint64_t offset = plan_.step_workspace_offsets[size_t(s)];
-    if (!plan_.include_workspace || bytes == 0) {
+    if (bytes == 0) {
       if (offset != ~uint64_t(0)) return fail(at_step(s) + " has unexpected workspace arena offset");
       continue;
     }
@@ -159,8 +160,8 @@ bool ArenaCheck::live_sums() {
   if (plan_.object_kind_mask != ~0u) return true;
   for (int s = 0; s < n_steps_; ++s) {
     const StepWalk& sw = walk_.steps[size_t(s)];
-    const uint64_t want = sw.streamed_bytes + sw.prefetch_bytes + (plan_.include_lent ? sw.lent_bytes : 0) +
-                          (plan_.include_workspace ? sw.workspace_bytes : 0);
+    const uint64_t lent = plan_.decode ? 0 : sw.lent_bytes;
+    const uint64_t want = sw.streamed_bytes + sw.prefetch_bytes + lent + workspace_bytes(s);
     // Gaps between planes reserve address space but have no pull or allocate lifetime.
     const uint64_t have = step_sum_[size_t(s)] + sw.streamed_padding_bytes;
     if (have != want) {
@@ -224,7 +225,7 @@ bool ArenaCheck::copy(const CoalescedCopy& c, int expected_acquire) {
   return true;
 }
 
-// Every pull lifetime covered once; every standalone allocate lifetime starts on alignment_bytes.
+// Every pull lifetime covered once; every standalone allocate lifetime starts aligned.
 bool ArenaCheck::coverage() {
   for (const StreamLifetime& lt : plan_.lifetimes) {
     if (lt.from_pull) {
@@ -247,7 +248,7 @@ bool ArenaCheck::no_overlap() {
   }
   for (int s = 0; s < n_steps_; ++s) {
     auto& ranges = live[size_t(s)];
-    const uint64_t workspace = plan_.include_workspace ? walk_.steps[size_t(s)].workspace_bytes : 0;
+    const uint64_t workspace = workspace_bytes(s);
     if (workspace > 0) {
       const uint64_t offset = plan_.step_workspace_offsets[size_t(s)];
       ranges.push_back({offset, offset + workspace});

@@ -51,7 +51,7 @@ void state_plan(const DecodeTask& t, const DecodeDraft& d, WalkResult* walked, U
   plan->manifest = t.facts.manifest;
   plan->manifest_req = decode_request(p.req, p.rows, p.capacity, p.bucket_end, t.variant.kv_indexed);
   stamp_walk_contract(plan, p.walk, 0);
-  plan->held_peak_bytes = walk_held_vram(*walked);
+  plan->held_peak_bytes = walked->held_peak_bytes;
   if (!t.variant.dense_offload) return;
   plan->decode_ring_bytes = decode_ring_bytes(t.manifest(), d.walk, p.req.dense_cpu_fits);
   if (plan->decode_ring_bytes == 0) return;

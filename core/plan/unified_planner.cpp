@@ -89,20 +89,14 @@ double versioned_rate(double live, double anchor) { return anchor > 0.0 ? anchor
 uint64_t wide_constraints_hash(const PlanRequest& req) {
   const RuntimeStateSnapshot& st = req.state;
   uint64_t h = 14695981039346656037ull;
-  h = fnv1a_mix(h, uint64_t(st.host_tiers_fixed) | (uint64_t(st.include_lent_in_arena) << 1) |
+  h = fnv1a_mix(h, uint64_t(st.host_tiers_fixed) |
                        (uint64_t(st.allow_layer_by_layer) << 2) | (uint64_t(req.work.allow_host_compute) << 3) |
                        (uint64_t(req.work.force_host_compute) << 4) | (uint64_t(st.decode_budgets.has_value()) << 5) |
-                       (uint64_t(st.vmm_cost.has_value()) << 6) | (uint64_t(st.single_copy_experts) << 7) |
+                       (uint64_t(st.single_copy_experts) << 7) |
                        (uint64_t(st.weights_on_disk) << 8) | (uint64_t(st.pageable_weights_only) << 9));
   h = fnv1a_mix(h, uint64_t(int64_t(st.max_prefill_rows)));
   h = fnv1a_mix(h, uint64_t(int64_t(st.min_shape_rows)));
   h = fnv1a_mix(h, st.held_granule_bytes);
-  if (st.vmm_cost) {
-    h = fnv1a_mix(h, st.vmm_cost->granule_bytes);
-    h = fnv1a_mix(h, std::bit_cast<uint64_t>(st.vmm_cost->map_ms_per_granule));
-    h = fnv1a_mix(h, std::bit_cast<uint64_t>(st.vmm_cost->unmap_ms_per_granule));
-    h = fnv1a_mix(h, std::bit_cast<uint64_t>(st.vmm_cost->access_ms_per_granule));
-  }
   if (st.decode_budgets) {
     h = fnv1a_mix(h, st.decode_budgets->device_bytes);
     h = fnv1a_mix(h, st.decode_budgets->pinned_bytes);
@@ -368,7 +362,6 @@ UnifiedPlan decode_layout_for_session(const UnifiedPlan& from, std::shared_ptr<c
   WalkOptions wopt = state_walk_options(state, 1);
   wopt.held_granule_bytes = from.walk_granule_bytes;
   wopt.stream_arena_kind_mask = from.walk_arena_mask;
-  wopt.include_lent_in_arena = from.walk_include_lent;
   WalkResult wr = walk(m, wp, wopt);
   if (!wr.valid) return refused(wr.error ? wr.error : "decode walk invalid");
   if (from.pageable_stage_rounds.round_rows > 0)
@@ -378,7 +371,7 @@ UnifiedPlan decode_layout_for_session(const UnifiedPlan& from, std::shared_ptr<c
   out.cache_hit = false;
   out.manifest = std::move(target);
   out.manifest_req = target_req;
-  out.held_peak_bytes = walk_held_vram(wr);
+  out.held_peak_bytes = wr.held_peak_bytes;
   // Each object where the object of its key is (every target object has one: none missing).
   out.object_locations.assign(m.objects.size(), interfaces::ObjectLocation::streamed);
   for (size_t t = 0; t < m.objects.size(); ++t) {
@@ -521,7 +514,6 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
     static const HardwareSpeeds kNoSpeeds{};
     const HardwareSpeeds& sp = req.speeds ? *req.speeds : kNoSpeeds;
     const VmmCostModel sp_vmm = sp.vmm.value_or(VmmCostModel{});
-    const VmmCostModel st_vmm = req.state.vmm_cost.value_or(VmmCostModel{});
     const double rates[] = {
         versioned_rate(sp.pcie_h2d_bytes_per_ms, sp.version_anchor_h2d),
         versioned_rate(sp.pcie_d2h_bytes_per_ms, sp.version_anchor_d2h),
@@ -540,9 +532,6 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
         sp_vmm.map_ms_per_granule,
         sp_vmm.unmap_ms_per_granule,
         sp_vmm.access_ms_per_granule,
-        st_vmm.map_ms_per_granule,
-        st_vmm.unmap_ms_per_granule,
-        st_vmm.access_ms_per_granule,
     };
     static_assert(std::size(rates) == DecodeLayoutCacheKey::kRateCount);
     for (size_t i = 0; i < DecodeLayoutCacheKey::kRateCount; ++i) ckey.rates[i] = decode_rate_bucket(rates[i]);
@@ -554,7 +543,7 @@ UnifiedPlanner::DecodeLayoutCacheKey UnifiedPlanner::decode_key(const PlanReques
     ckey.cold_worker_threads = sp.cold_worker_threads;
     ckey.speeds_version = req.speeds ? sp.version : 0;
     ckey.speeds_vmm_granule = sp_vmm.granule_bytes;
-    ckey.held_granule = held_granule_of(req.state);
+    ckey.held_granule = req.state.held_granule_bytes;
   }
   ckey.amortization = amort;
   ckey.active_classes_mask = req.state.active_classes_mask;
@@ -1031,7 +1020,7 @@ std::optional<UnifiedPlan> UnifiedPlanner::serve_wide(const WideCacheKey& key, c
       same_weight_layout(it->second.source, req.state.active_weights) &&
       same_bound_pool(it->second.pool, req.state.decode_pool)) {
     const WideCacheEntry& entry = it->second;
-    const uint64_t band = held_granule_of(req.state);
+    const uint64_t band = req.state.held_granule_bytes;
     const std::optional<PrefillBudgets> live = budgets_of(req, entry.plan.shape);
     bool available = live.has_value();
     bool serves =
@@ -1041,7 +1030,7 @@ std::optional<UnifiedPlan> UnifiedPlanner::serve_wide(const WideCacheKey& key, c
       const std::optional<PrefillBudgets> pass_live = budgets_of(req, f.shape);
       available = pass_live.has_value();
       serves = available &&
-               peaks_serve(f.device_need_bytes, f.pinned_peak_bytes, f.private_ram_bytes, f.solved, *pass_live, band);
+               peaks_serve(f.held_vram_bytes, f.pinned_peak_bytes, f.private_ram_bytes, f.solved, *pass_live, band);
     }
     if (!available) {
       wide_cache_.erase(it);  // its shape, or a pass shape of it, is unavailable now: never served
@@ -1078,7 +1067,7 @@ void UnifiedPlanner::store_wide(const WideCacheKey& key, const PlanRequest& req,
       fits.push_back(WidePassFit{shape, *pass_budgets});
       f = fits.end() - 1;
     }
-    f->device_need_bytes = std::max(f->device_need_bytes, pass.device_need_bytes);
+    f->held_vram_bytes = std::max(f->held_vram_bytes, pass.held_vram_bytes);
     f->pinned_peak_bytes = std::max(f->pinned_peak_bytes, pass.pinned_peak_bytes);
     f->private_ram_bytes = std::max(f->private_ram_bytes, pass.private_ram_bytes);
   }
@@ -1114,8 +1103,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     // object key over decode layout's own manifest and walk plan (packed into the resident pool, as solve_decode_layout walks).
     solved_home.cache_hit = false;
     if (req.speeds && solved_home.manifest) {
-      solved_home.move_in = MoveInSource(req.state, move_in_granule_bytes(req.speeds->vmm, held_granule_of(req.state)))
-                           .price(*solved_home.manifest, solved_home.walk_plan, *req.speeds, /*packed=*/true);
+      solved_home.move_in = MoveInSource(req.state).price(*solved_home.manifest, solved_home.walk_plan, *req.speeds);
       solved_home.move_in_ms = solved_home.move_in.ms;
       solved_home.total_cost_ms = solved_home.move_in_ms + solved_home.exec_ms;
     }
@@ -1123,9 +1111,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   }
   const UnifiedPlan& decode_plan = home ? *home : solved_home;
   // The rest is made once a wide or hand-planned request, never on the steady decode path above.
-  const MoveInSource moves(req.state,
-                           move_in_granule_bytes(req.speeds ? req.speeds->vmm : std::optional<VmmCostModel>{},
-                                                 held_granule_of(req.state)));
+  const MoveInSource moves(req.state);
   const PrefillPricer pricer(req, rows, decode_plan, moves, budget_callback(req));
   const PrefillTask task{
       .req = req,
@@ -1152,7 +1138,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
 // frees across waves (zero VMM in steady state), so it maps only the bounded wave-slack buffer (64 MiB at most) and
 // what the bytes added and evicted do not pair.
 static uint64_t exchange_vmm_granules(uint64_t added, uint64_t evicted, const HardwareSpeeds& speeds) {
-  const uint64_t gran = (speeds.vmm && speeds.vmm->granule_bytes > 0) ? speeds.vmm->granule_bytes : (2ull << 20);
+  const uint64_t gran = granule_of(speeds.vmm);
   const uint64_t paired = std::min(added, evicted);
   const uint64_t net = added > evicted ? added - evicted : evicted - added;
   const uint64_t bytes = std::min<uint64_t>(paired, 64ull << 20) + net;

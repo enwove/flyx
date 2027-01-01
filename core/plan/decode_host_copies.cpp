@@ -49,12 +49,10 @@ struct KvPin {
 class KvPins {
  public:
   explicit KvPins(const DecodeTask& t) : t_(t), granule_(host_granule(t)) {
-    const auto cycle_ms = [](const auto& vmm) {
-      return vmm.map_ms_per_granule + vmm.unmap_ms_per_granule + vmm.access_ms_per_granule;
-    };
     const HardwareSpeeds* sp = t.problem.req.speeds;
-    if (sp && sp->vmm && sp->vmm->valid()) map_ms_per_granule_ = cycle_ms(*sp->vmm);
-    else if (t.problem.walk.vmm && t.problem.walk.vmm->valid()) map_ms_per_granule_ = cycle_ms(*t.problem.walk.vmm);
+    if (!sp || !sp->vmm || !sp->vmm->valid()) return;
+    const VmmCostModel& vmm = *sp->vmm;
+    map_ms_per_granule_ = vmm.map_ms_per_granule + vmm.unmap_ms_per_granule + vmm.access_ms_per_granule;
   }
 
   bool priced() const { return map_ms_per_granule_ > 0.0; }

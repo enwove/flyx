@@ -17,7 +17,7 @@ PrefillPricer::PrefillPricer(const PlanRequest& req, int rows, const UnifiedPlan
     : req_(req), decode_plan_(decode_plan), move_src_(move_src), budget_for_shape_(std::move(budget_for_shape)) {
   begin_ = std::max<int64_t>(req.work.pos_begin, 0);
   end_ = begin_ + rows;
-  contract_ = walk_contract_of(req.state, 0);
+  walk_ = state_walk_options(req.state, 0);
   facts_ = host_tier_facts_of(req.state);
 }
 
@@ -55,7 +55,7 @@ std::shared_ptr<const PrefillPricing> PrefillPricer::make(const HandPlanShape& s
   };
   in.speeds = req_.speeds;
   in.estimate_step_work = req_.estimate_step_work;
-  in.contract = contract_;
+  in.walk = walk_;
   // A pass shape's budgets as every other shape's (budgets_of): the callback's nullopt refuses, never replaced.
   if (budget_for_shape_) {
     in.budget_for_shape = budget_for_shape_;

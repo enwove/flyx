@@ -3413,7 +3413,7 @@ void test_r4_move_in_flips_solver_optimum() {
   base.speeds.stage_bytes_per_ms = double(MiB);
   base.candidate_pull_ahead = {1};
   base.candidate_stage_ahead = {1};
-  base.contract.held_granule_bytes = 2 * MiB;
+  base.walk.held_granule_bytes = 2 * MiB;
 
   auto mask_plan = [&](int mask) {
     WalkPlan wp = floor_plan(m);
@@ -3432,13 +3432,13 @@ void test_r4_move_in_flips_solver_optimum() {
     Best best;
     for (int mask = 0; mask < 4; ++mask) {
       const WalkPlan wp = mask_plan(mask);
-      const WalkResult wr = walk(m, wp, pass_walk_options(in.contract));
+      const WalkResult wr = walk(m, wp, in.walk);
       PassTiming t = price_walk_pass(m, wp, wr, in.speeds, nullptr);
       if (!wr.valid || !t.valid || !check_hand_plan_fit(wr, m, in.budgets, nullptr)) continue;
       uint64_t traffic = wr.h2d_total + wr.d2h_total + t.stage_bytes_total;
       if (!in.move_in_source.empty()) {
         const MoveInCost mv = count_move_in(m, wp, in.move_in_source, in.move_in_outside,
-                                            in.contract.held_granule_bytes, /*packed=*/true);
+                                            in.walk.held_granule_bytes);
         t.total_ms += price_move_in_ms(mv, in.speeds);
         traffic += mv.h2d_pinned_bytes + mv.h2d_pageable_bytes + mv.d2h_bytes;
       }
@@ -3475,7 +3475,7 @@ void test_r4_move_in_flips_solver_optimum() {
   // The pass winner priced from B's layout costs its pass plus A's entry (8 ms), more than keeping B.
   {
     const WalkPlan a_wp = mask_plan(1);
-    const MoveInCost a_mv = count_move_in(m, a_wp, b_home.move_in_source, {}, 2 * MiB, false);
+    const MoveInCost a_mv = count_move_in(m, a_wp, b_home.move_in_source, {}, 2 * MiB);
     CHECK(a_mv.entered_objects == 1 && a_mv.left_objects == 1 && a_mv.h2d_pinned_bytes == 8 * MiB &&
           a_mv.leave_bytes == 8 * MiB && a_mv.d2h_bytes == 0 && !a_mv.estimated);
     CHECK(r4_near(price_move_in_ms(a_mv, base.speeds), 8.0));
@@ -3504,29 +3504,23 @@ void test_r4_move_in_flips_solver_optimum() {
   // estimate). Residents outside the manifest leave under every candidate and add to each alike.
   {
     const WalkPlan a_wp = mask_plan(1);
-    const MoveInCost clean = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {}, 2 * MiB, false);
-    const MoveInCost single = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceOnly}, {}, 2 * MiB, false);
+    const MoveInCost clean = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {}, 2 * MiB);
+    const MoveInCost single = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceOnly}, {}, 2 * MiB);
     CHECK(clean.d2h_bytes == 0 && !clean.estimated);
     CHECK(single.d2h_bytes == 8 * MiB && single.leave_bytes == 8 * MiB && single.estimated);
     MoveInCost outside;
     outside.leave_bytes = 4 * MiB;
     outside.d2h_bytes = 4 * MiB;
-    outside.unmap_granules = 2;
     outside.left_objects = 1;
     outside.estimated = true;
-    // Shared pre-mapped phase pool (`packed=true`): leaving weights keep their pool granules mapped for entering
-    // weights to reuse, so unmap_granules is 0 and map_granules charges only net pool growth (enter > leave).
+    // Entering weights reuse the pool's granules of the leaving ones: only the pool's growth maps any.
     const MoveInCost with_outside =
-        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, outside, 2 * MiB, /*packed=*/true);
+        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, outside, 2 * MiB);
     CHECK(with_outside.left_objects == 2 && with_outside.leave_bytes == 12 * MiB && with_outside.d2h_bytes == 4 * MiB);
-    CHECK(with_outside.map_granules == 0 && with_outside.unmap_granules == 0);  // enter 8 MiB <= leave 12 MiB
+    CHECK(with_outside.map_granules == 0);  // enter 8 MiB <= leave 12 MiB
     const MoveInCost with_outside_grow =
-        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInNoDeviceCopy}, outside, 2 * MiB, /*packed=*/true);
-    CHECK(with_outside_grow.map_granules == 2 && with_outside_grow.unmap_granules == 0);  // net growth 8 - 4 = 4 MiB
-    // Unpacked per-object VMM (`packed=false`): each entering and leaving object rounds up on its own.
-    const MoveInCost with_outside_unpacked =
-        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, outside, 2 * MiB, /*packed=*/false);
-    CHECK(with_outside_unpacked.map_granules == 4 && with_outside_unpacked.unmap_granules == 6);
+        count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInNoDeviceCopy}, outside, 2 * MiB);
+    CHECK(with_outside_grow.map_granules == 2);  // net growth 8 - 4 = 4 MiB
   }
 
   // A single-copy retiree is saved to its own host tier: a pageable one (named by host_pageable or by host_tier alone)
@@ -3534,18 +3528,18 @@ void test_r4_move_in_flips_solver_optimum() {
   {
     const WalkPlan a_wp = mask_plan(1);
     const std::vector<uint8_t> src = {kMoveInNoDeviceCopy, kMoveInDeviceOnly};
-    const MoveInCost to_pinned = count_move_in(m, a_wp, src, {}, 2 * MiB, false);
+    const MoveInCost to_pinned = count_move_in(m, a_wp, src, {}, 2 * MiB);
     CHECK(to_pinned.d2h_bytes == 8 * MiB && to_pinned.d2h_pageable_bytes == 0 && to_pinned.estimated);
     WalkPlan by_flag = a_wp;
     by_flag.host_pageable.assign(m.objects.size(), 0);
     by_flag.host_pageable[1] = 1;
-    const MoveInCost flag_pg = count_move_in(m, by_flag, src, {}, 2 * MiB, false);
+    const MoveInCost flag_pg = count_move_in(m, by_flag, src, {}, 2 * MiB);
     CHECK(flag_pg.d2h_bytes == 0 && flag_pg.d2h_pageable_bytes == 8 * MiB && flag_pg.estimated);
     WalkPlan by_tier = a_wp;
     by_tier.host_pageable.clear();
     by_tier.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
     by_tier.host_tier[1] = int8_t(FLYX_RES_HOST_PAGEABLE);
-    const MoveInCost tier_pg = count_move_in(m, by_tier, src, {}, 2 * MiB, false);
+    const MoveInCost tier_pg = count_move_in(m, by_tier, src, {}, 2 * MiB);
     CHECK(tier_pg.d2h_bytes == 0 && tier_pg.d2h_pageable_bytes == 8 * MiB && tier_pg.h2d_pinned_bytes == 8 * MiB);
     // A enters pinned (8 MiB at 1 MiB/ms) beside B's exit: pinned D2H at 1 MiB/ms is 8 ms, full duplex; pageable at the
     // 0.5 MiB/ms copy is 16 ms, the bounce alone.
@@ -4375,10 +4369,6 @@ void test_r6_home_key_reads_rates_through_version_band() {
   CHECK(solved());
   speeds.vmm.reset();
   CHECK(!solved() && r6_same_plan(last, h0));
-  dec.state.vmm_cost = VmmCostModel{2ull << 20, 0.05, 0.05, 0.05};
-  CHECK(solved());
-  dec.state.vmm_cost.reset();
-  CHECK(!solved() && r6_same_plan(last, h0));
 
   // Calibration: a +5% H2D sample is a price revision only; the key keeps the versioned rate, not the live one.
   auto h2d_sample = [](double bytes_per_ms) {
@@ -4502,7 +4492,6 @@ void test_expert_moves_learnt_before_a_solve() {
     st.decode_budgets = st.budgets;
     st.active_classes_mask = ~0u;
     st.allow_layer_by_layer = true;
-    st.include_lent_in_arena = true;
     st.expert_cache = true;
     st.decode_sessions = 2;  // (a server's: its layouts leave a second session room)
     return st;
@@ -4667,7 +4656,6 @@ struct BoundDecodeRig {
       st.decode_budgets = st.budgets;
       st.active_classes_mask = ~0u;
       st.allow_layer_by_layer = true;
-      st.include_lent_in_arena = true;
       st.min_shape_rows = 512;
       if (state) state(&st);
       return st;
@@ -5104,7 +5092,6 @@ void test_solo_and_batched_steady_decode_skips_snapshot_state() {
       st.decode_budgets = st.budgets;
       st.active_classes_mask = ~0u;
       st.allow_layer_by_layer = true;
-      st.include_lent_in_arena = true;
       return st;
     };
     return lctx;

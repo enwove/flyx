@@ -97,8 +97,6 @@ struct LiveItem {
 
 struct StepWalk {
   uint64_t live_bytes = 0;        // logical bytes live during the step (resident + lent + streamed + prefetch + ws)
-  uint64_t arena_live_bytes = 0;  // physical VRAM need with the transient arena mapped once (resident + lent + arena [+ ws if outside])
-  uint64_t held_bytes = 0;        // exact granule-rounded VRAM held by PagePool at this step (matches PagedRuntime::load_plan sim)
   uint64_t resident_bytes = 0, lent_bytes = 0, streamed_bytes = 0, prefetch_bytes = 0, workspace_bytes = 0;
   uint64_t streamed_padding_bytes = 0;  // part of streamed_bytes kept for linear addressing, never transferred
   uint64_t h2d_before = 0;       // pulled before the step (copied during the step before)
@@ -111,16 +109,7 @@ struct StepWalk {
   std::vector<Piece> write_back;     // pieces of host-resident objects this step changed (D2H before release)
   std::vector<Piece> release_host;   // whole objects whose host backing is freed after this step (non-persistent, last use)
   std::vector<Piece> stage;          // pageable pieces to copy into the pinned staging ring at this step (CPU thread)
-  double stage_ms = 0.0;             // priced stage time at this step (WalkOptions::stage_bw_bytes_per_ms)
   std::vector<LiveItem> live;        // when WalkOptions::detail
-  // VMM mapping counts and priced time under uniform 1-granule pool handles (populated when WalkOptions::vmm is set).
-  uint32_t vmm_map_calls = 0;
-  uint32_t vmm_unmap_calls = 0;
-  uint32_t vmm_access_calls = 0;
-  uint32_t vmm_mapped_granules = 0;
-  uint32_t vmm_unmapped_granules = 0;
-  uint32_t vmm_access_granules = 0;
-  double vmm_overhead_ms = 0.0;
 };
 
 // A streamed piece used at steps `from` and `to` with none between: hold it (live_steps steps of its bytes held)
@@ -146,39 +135,33 @@ struct VmmCostModel {
   }
 };
 
+// The pool's granule where the backend has measured none (CUDA's).
+inline constexpr uint64_t kPoolGranuleBytes = 2ull << 20;
+inline uint64_t granule_of(const std::optional<VmmCostModel>& vmm, uint64_t unmeasured = kPoolGranuleBytes) {
+  return vmm && vmm->granule_bytes > 0 ? vmm->granule_bytes : unmeasured;
+}
+
 struct WalkOptions {
   bool detail = false;  // fill StepWalk::live
-  std::optional<VmmCostModel> vmm;  // nullopt: VMM overhead unpriced; when set, must be valid()
-  // Bitmask of interfaces::ObjectKind included in the streaming arena (bit k = 1u << uint32_t(kind)).
-  // Bit 12 (kWorkspaceClassBit) gates per-step workspace. Defaults to ~0u (all kinds); pass the backend's
-  // active_classes_mask so walk() sizes the exact arena the backend maps.
+  // A decode round's plan.  What its steps lend (rows, taps) lies in the sequence's own allocation, at the addresses
+  // its graphs hold and paid by seq_size: no part of the pool.  In any other plan all that the steps use in passing
+  // (streamed pieces, lent ones, workspaces) shares one arena, mapped once.
+  bool decode = false;
+  // The interfaces::ObjectKind the backend pages (bit k = 1u << uint32_t(kind)): only these take room in the pool.
   uint32_t stream_arena_kind_mask = ~0u;
-  // Pack per-step workspace [s, s] into the same pre-mapped transient arena (false for decode plans).
-  bool include_workspace_in_arena = true;
-  // Pack prefill Keep::lent lifetimes (e.g. run c's non-evicting row_result slices) into the same pre-mapped
-  // transient arena so allocate/release issue zero per-step cuMemMap/cuMemUnmap calls (false for decode plans).
-  bool include_lent_in_arena = false;
-  // Granule size for computing granule-rounded held_peak_bytes when `vmm` is nullopt (default 2 MiB CUDA VMM granule).
-  uint64_t held_granule_bytes = 2ull << 20;
-  // A decode plan: the rows and taps lives_in_decode_seq_allocation() names sit in the sequence's unpaged allocation
-  // (already deducted via seq_size.unpaged_device; fixed addresses for CUDA graphs, never mapped through ObjectTable),
-  // so held_peak_bytes leaves them out whatever their Keep (resident spans and lent pieces alike), as
-  // PagedRuntime::load_plan does.  The state the session holds (held_by_session) is no piece of any plan, in any phase.
-  bool exclude_decode_lent_rows = false;
-  // Pack Keep::resident weight objects 256B-aligned inside the shared phase pool alongside stream_arena_bytes (rounded
-  // once to held_granule_bytes, matching PagedRuntime::build_decode_pool_layout) instead of charging one 2 MiB VMM
-  // granule per small per-expert object.
-  bool pack_resident_weights_in_pool = false;
-  // Measured pageable->pinned staging bandwidth in bytes/ms (one CPU copy thread saturates DRAM bandwidth:
-  // 27,700,000 B/ms = 27.7 GB/s measured on the home DDR5-6000 box). 0 = stage time unpriced; < 0 refused.
-  // Callers pass a load-time measurement or per-machine table entry, never a hard-coded constant in core.
-  double stage_bw_bytes_per_ms = 0.0;
-  // Carried prefill row buffers packed at [0, align_up(carried_prefill_bytes, 256)) inside the pre-mapped streaming
-  // arena (0 for decode plans or backends that keep carried prefill outside DevicePool).
+  uint64_t held_granule_bytes = kPoolGranuleBytes;  // the pool's, in which held_peak_bytes is counted
+  // Row buffers a prompt's passes carry from step to step, at the arena's base (0: none).
   uint64_t carried_prefill_bytes = 0;
   // The pinned stage ring the passes before this one used (0: none).  The walk sizes its ring with
   // kept_stage_ring_bytes, so a pass whose need that ring holds keeps it instead of page-locking a new one.
   uint64_t stage_ring_floor_bytes = 0;
+
+  // Both walk every plan alike (`detail` only adds the live lists).
+  bool same_walk(const WalkOptions& o) const {
+    return decode == o.decode && stream_arena_kind_mask == o.stream_arena_kind_mask &&
+           held_granule_bytes == o.held_granule_bytes && carried_prefill_bytes == o.carried_prefill_bytes &&
+           stage_ring_floor_bytes == o.stage_ring_floor_bytes;
+  }
 };
 
 // The pinned stage ring a pass takes, given its own need and the ring the passes before it used (`held`, 0: none).
@@ -195,7 +178,6 @@ struct WalkResult {
   // Sparse active byte spans for Keep::resident and Keep::host_read persistent state objects (kv_exact, kv_draft,
   // recurrent_state) whose step uses cover a strict subset of [0, o.bytes). Empty for whole-object pins.
   std::vector<Piece> resident_spans;
-  double stage_ms_total = 0.0;
   uint64_t stage_ring_bytes = 0;  // pinned staging ring capacity covering peak live staged pieces and wrap; in pinned peak
   uint64_t stage_ring_floor_bytes = 0;  // WalkOptions::stage_ring_floor_bytes the ring was sized with
   uint64_t pageable_bytes = 0;          // whole-object bytes whose host copies live in pageable RAM (total logical bytes)
@@ -204,15 +186,14 @@ struct WalkResult {
   std::vector<ReuseGap> gaps;
   int peak_step = -1;
   uint64_t peak_bytes = 0;
-  uint64_t stream_arena_bytes = 0;         // pre-mapped transient arena size (carried + streamed + workspace when packed)
+  uint64_t stream_arena_bytes = 0;         // the arena: carried buffers, then what the steps use in passing
   uint64_t carried_prefill_bytes = 0;      // reserved [0, carried_prefill_bytes) prefix in stream_arena_bytes
   uint64_t peak_streamed_bytes = 0;        // streamed-only lower bound: max_s (streamed_bytes + prefetch_bytes)
-  uint64_t peak_transient_bytes = 0;       // combined transient lower bound: max_s (streamed + prefetch + workspace_in_arena)
+  uint64_t peak_transient_bytes = 0;       // combined transient lower bound: max_s of all it packs
   uint64_t arena_packing_waste_bytes = 0;  // stream_arena_bytes - peak_transient_bytes
-  uint64_t arena_peak_bytes = 0;           // unrounded peak VRAM need with the transient arena mapped once
-  int arena_peak_step = -1;
-  uint64_t held_peak_bytes = 0;            // granule-rounded held VRAM peak matching PagedRuntime::load_plan Phase 4a
-  int held_peak_step = -1;
+  // What the pool holds of the plan, in whole granules, from its first step to its last (PagedRuntime::load_plan maps
+  // as much); a decode plan's with its dense ring in place of the arena (decode_ring_held_bytes).
+  uint64_t held_peak_bytes = 0;
   // A decode plan's pageable expert stage, beside the pool above: never computed by walk() (0), set by the planner
   // that placed the plan (core/plan/pageable_stage.h decode_pageable_stage_bytes); admitted with walk_device_need.
   uint64_t pageable_stage_bytes = 0;
@@ -223,31 +204,13 @@ struct WalkResult {
   std::array<uint64_t, 12> host_peak_by_kind{};  // host_peak_bytes at host_peak_step, indexed by ObjectKind
   uint64_t resident_bytes = 0;  // objects resident for the whole walk
   uint64_t h2d_total = 0, d2h_total = 0, host_read_total = 0;
-  uint64_t vmm_map_calls_total = 0;
-  uint64_t vmm_unmap_calls_total = 0;
-  uint64_t vmm_access_calls_total = 0;
-  uint64_t vmm_mapped_granules_total = 0;
-  uint64_t vmm_unmapped_granules_total = 0;
-  uint64_t vmm_access_granules_total = 0;
-  double vmm_overhead_total_ms = 0.0;
   bool valid = true;
   const char* error = nullptr;
 };
 
-// The device pool a walk holds at its peak: the granule-rounded held peak, else the arena peak (a walk without held
-// accounting), else the logical peak.  walk_device_need (core/plan/pageable_stage.h) adds the decode stage beside it.
-inline uint64_t walk_pool_need(const WalkResult& w) {
-  return w.held_peak_bytes > 0 ? w.held_peak_bytes : (w.arena_peak_bytes > 0 ? w.arena_peak_bytes : w.peak_bytes);
-}
-
 // The pinned stage ring a walk page-locks: none when it keeps the ring the passes before it used.
 inline uint64_t walk_stage_ring_alloc_bytes(const WalkResult& w) {
   return w.stage_ring_bytes == w.stage_ring_floor_bytes ? 0 : w.stage_ring_bytes;
-}
-
-// The VRAM a walk holds: its held peak, else its arena peak.
-inline uint64_t walk_held_vram(const WalkResult& w) {
-  return w.held_peak_bytes > 0 ? w.held_peak_bytes : w.arena_peak_bytes;
 }
 
 // Walks one placement of the indexed manifest.  The manifest overload indexes it for this walk only: a caller with
