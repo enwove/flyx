@@ -45,6 +45,9 @@ namespace flyx::plan {
 inline constexpr double kKvHostGatherCallbackMs = 0.005;
 inline constexpr double kExpertPageableLaunchMs = 0.015;
 
+// One expert's share of routes. A row picks top_k distinct experts, consecutive rows may repeat them.
+double expert_touch_probability(double share, int top_k, int rows);
+
 // A manifest's routed-expert groups' shares of their layers' routes (the rounds' prices here, a prompt pass's on a
 // bound decode layout in the planner): measured heat where the layer has a signal, else the model's prior over the
 // layer's groups, else each group's count of the layer's experts.

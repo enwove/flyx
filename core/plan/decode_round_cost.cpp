@@ -12,6 +12,11 @@
 
 namespace flyx::plan {
 
+double expert_touch_probability(double share, int top_k, int rows) {
+  const double p = std::clamp(double(top_k) * share, 0.0, 1.0);
+  return 1.0 - std::pow(1.0 - p, double(rows));
+}
+
 namespace {
 
 using interfaces::ObjectKind;
@@ -70,8 +75,7 @@ double add_routed_group(RoutedReads& rr, const DecodeRoundModel& model, const Ro
       model.locations && id < model.locations->size() && (*model.locations)[id] == ObjectLocation::host_compute;
   const int ec = std::max<int>(int(o.expert_count), 1);
   const double sh = std::clamp(shares.share(o), 0.0, 1.0);
-  const double p_row = std::clamp(double(top_k) * sh / double(ec), 0.0, 1.0);
-  const double q = 1.0 - std::pow(1.0 - p_row, double(rows));
+  const double q = expert_touch_probability(sh / double(ec), top_k, rows);
   const double distinct = full_b * q;
   rr.share_sum += sh;
   *cold = false;

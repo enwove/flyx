@@ -6,7 +6,6 @@
 #include "core/plan/decode_layout.h"
 #include "core/plan/decode_round_cost.h"
 #include "core/plan/manifest_objects.h"
-#include "core/plan/pageable_stage.h"
 #include "core/plan/request_walk.h"
 #include "core/plan/sort_value.h"
 
@@ -149,7 +148,7 @@ void DecodeFacts::read_cache_gains() {
     std::vector<double> touch;
     touch.reserve(ids.size());
     for (int id : ids)
-      touch.push_back(group_touch_probability(share[size_t(id)], top_k, target ? problem_.rows : 1));
+      touch.push_back(expert_touch_probability(share[size_t(id)], top_k, target ? problem_.rows : 1));
     auto& gains = cache_gains[layer];
     gains = cache_slot_gains(touch);
     for (double& gain : gains) gain *= reads;

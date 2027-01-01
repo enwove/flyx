@@ -258,7 +258,11 @@ quoted for that launch plus one token. The planner uses the mean for that plan a
 the model's ordinary estimate once when comparing the two rounds there. Before a later read could reveal a new
 match it counts one full model round instead. Waiting for every possible match could otherwise leave the model
 with no observations there. Each lookup or shadow observation ages the samples even if the model did not draft. Verified
-continuations keep their own probes and use the controller's ordinary estimate.
+continuations keep their own probes and use the controller's ordinary estimate. A losing probe can
+give way to a wider one as the verified copy grows. A missing time pauses these probes until a solo
+round gives a reading. Where the load used equations, a chain verifying as many rows as the narrowest
+lookup can lower the unmeasured lookup prices in proportion. Only a device time counts, and each
+width keeps its prior from its first actual measurement until the layout changes.
 
 Before the first output the round launched with none in flight is chosen by the objective too
 (`plan::first_output_round`): the expected time until a round shows that output, at its weight, against what the round
@@ -949,10 +953,15 @@ order. Later replies reuse resident experts unless prefill overwrote them. Mid-d
 cached layers, whose rounds replace experts directly.
 
 Without route history or priors, `plan::price_decode_round` initially prices cached experts as device
-reads so wider draft rounds get a chance to run and supply timings. When comparing host and device
-placement of exact K/V for a native indexer or a 2-bit copy, the planner charges half the predicted
-cache miss cost (`kExpertCacheMissShare`) to allow for reuse across rounds. Only cached expert bytes
-receive this discount, including those read by MTP steps. Dense reads retain their full cost.
+reads so wider draft rounds get a chance to run and supply timings. For a layout with measured slot
+gains, the planner estimates steady misses from the capacity shared by layers with equal-sized experts.
+The slots cover the largest gains first. The remaining gains estimate misses over independent visits.
+This keeps a change in the experts left by the last reply from moving K/V by itself.
+
+When comparing host and device placement of exact K/V for a native indexer or a 2-bit copy, the planner
+charges half the predicted cache miss cost (`kExpertCacheMissShare`) to allow for correlations between
+successive routes. Only cached expert bytes receive this discount, including those read by MTP steps.
+Dense reads retain their full cost.
 
 `expert_cache=0` ([server options](../server.md#execution-fusion-and-profiling)) turns the cache off.
 `FLYX_DECODE_EXPERTS` bounds the experts a layer keeps, to measure a smaller device. `flyx bench --prompts` prints the

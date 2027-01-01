@@ -3,6 +3,8 @@
 // reads it, the CPU's part, and the decode dense ring's stalls and graph cuts.
 #include <algorithm>
 #include <cmath>
+#include <map>
+#include <optional>
 
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/decode_layout.h"
@@ -19,6 +21,44 @@ using interfaces::OwnerKind;
 using interfaces::ResourceObject;
 
 namespace {
+
+// A shared cache can replace its initial experts on every round. Price its capacity by the
+// same marginal hits as the placement, independently of the names retained at the last switch.
+// Equal-size slots trade between layers. The unfilled part of each curve is the expected
+// number of misses per round, including repeated visits and the sequential drafter steps.
+std::vector<std::optional<uint64_t>> cache_reads(const DecodeTask& t, const DecodeDraft& d) {
+  if (d.caches.empty() || t.facts.cache_gains.empty()) return {};
+  struct Slot {
+    double gain;
+    int id;
+  };
+  struct Pool {
+    std::vector<Slot> slots;
+    size_t held = 0;
+  };
+  std::map<uint64_t, Pool> pools;
+  std::vector<std::optional<uint64_t>> reads(t.objects());
+  for (const auto& [layer, gains] : t.facts.cache_gains) {
+    if (!d.caches.contains(layer)) continue;
+    const auto& ids = t.facts.experts.at(layer);
+    Pool& pool = pools[t.object(ids.front()).bytes];
+    for (size_t i = 0; i < ids.size(); ++i) {
+      pool.held += d.resident(ids[i]);
+      pool.slots.push_back({gains[i], ids[i]});
+      reads[size_t(ids[i])] = 0;
+    }
+  }
+  for (auto& [bytes, pool] : pools) {
+    const auto first = pool.slots.begin() + pool.held;
+    std::nth_element(pool.slots.begin(), first, pool.slots.end(),
+                     [](const Slot& a, const Slot& b) { return a.gain > b.gain; });
+    for (auto it = first; it != pool.slots.end(); ++it) {
+      const int layer = t.object(it->id).owner.index;
+      reads[size_t(it->id)] = uint64_t(std::llround(double(bytes) * it->gain / t.facts.visits_of(layer)));
+    }
+  }
+  return reads;
+}
 
 class RoundPrice {
  public:
@@ -103,6 +143,12 @@ class RoundPrice {
       w.weight_read_bytes += double(further);
       const double share = t_.facts.route_share(o);
       reads.routed_share += share;
+      if (!cache_reads_.empty() && cache_reads_[size_t(o.id)]) {
+        const uint64_t bytes = *cache_reads_[size_t(o.id)];
+        reads.weights += bytes;
+        reads.cached_experts += bytes;
+        continue;
+      }
       if (!d_.host_read(o.id)) continue;
       const bool on_cpu = d_.on_cpu(o.id);
       if (on_cpu && d_.cpu_dense.count(o.id) != 0) {
@@ -242,6 +288,7 @@ class RoundPrice {
   const WalkResult& walked_;
   const HardwareSpeeds& speeds_;
   const DenseRates rates_;
+  const std::vector<std::optional<uint64_t>> cache_reads_ = cache_reads(t_, d_);
 };
 
 }  // namespace

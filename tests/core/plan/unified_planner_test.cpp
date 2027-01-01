@@ -2636,6 +2636,47 @@ void test_native_kv_place_beside_expert_cache() {
   check(kept > 0, "native K/V beside an expert cache: a hosted layout priced lower by its misses alone is not taken");
 }
 
+// After a prompt the cache may still hold either half of every layer. Its capacity and the measured
+// routes are the same: which experts need filling first must not decide where steady rounds read K/V.
+void test_native_kv_place_after_cache_exchanges() {
+  check(expert_touch_probability(0.5, 2, 1) == 1.0 && expert_touch_probability(0.5, 1, 2) == 0.75,
+        "routing can repeat experts across rows but not within a row");
+  MoeRig rig(expert_cache_moe());
+  expert_cache_round(rig);
+  rig.req.build_manifest = [&](const ManifestRequest& mr) { return native_indexed(rig.manifest(mr), 32); };
+  rig.req.state.budgets.device_bytes = 5 * kGiB / 2;
+  rig.req.state.active_phase = 0;
+  rig.req.state.expert_cache = true;
+  ExpertHeatTable heat;
+  const int half = rig.shape.experts / 2;
+  std::vector<double> routes(size_t(rig.shape.experts), 1.0);
+  std::fill_n(routes.begin(), half, 100.0);
+  for (int l = 0; l < rig.shape.layers; ++l) heat.set_layer_prior(l, routes, /*empirical_decode=*/true);
+  rig.req.expert_heat = &heat;
+  const auto solve = [&] { return UnifiedPlanner().solve_decode_layout(rig.req, rig.req.work.post_ctx()); };
+  const auto seed = solve();
+  if (!seed.ok) return check(false, "native K/V: initial cache layout: " + seed.error);
+  KeySet hot, cold;
+  for (const auto& o : seed.manifest->objects)
+    if (o.kind == ObjectKind::expert_group) (int(o.expert_first) < half ? hot : cold).insert(o.key);
+  rig.req.state.prev_decode_resident_keys = hot;
+  const auto warm = solve();
+  rig.req.state.prev_decode_resident_keys = cold;
+  const auto stale = solve();
+  check(warm.ok && stale.ok && warm.expert_cache_layers.size() == size_t(rig.shape.layers) &&
+            warm.expert_cache_layers == stale.expert_cache_layers && hot.size() == cold.size() && !hot.empty(),
+        "native K/V: equal-sized hot and cold seeds of the shared expert cache");
+  if (!warm.ok || !stale.ok) return;
+  check(kv_on_device(warm) == kv_on_device(stale), "native K/V: cache contents alone do not move K/V");
+  check(warm.resident_keys != stale.resident_keys && warm.resident_keys.size() == stale.resident_keys.size() &&
+            std::abs(warm.exec_ms - stale.exec_ms) < 1e-9,
+        "different seeds with the same capacity price the same steady round");
+  rig.req.state.budgets.device_bytes -= kGiB / 2;
+  const auto smaller = solve();
+  check(smaller.ok && smaller.resident_keys.size() < stale.resident_keys.size() && smaller.exec_ms > stale.exec_ms,
+        "losing cache slots makes a round more expensive");
+}
+
 void test_settled_decode_layout_guards() {
   using Kv = SettledCase::Kv;
   {
@@ -4832,6 +4873,7 @@ int main(int argc, char** argv) {
   test_heat_gap_skips_expert_cache_layers();
   test_settled_decode_layout_guards();
   test_native_kv_place_beside_expert_cache();
+  test_native_kv_place_after_cache_exchanges();
   test_decode_layout_for_session();
   test_shared_pool_repack_beats_stay_home();
   test_stay_home_streams_cold_experts_for_multi_row();
