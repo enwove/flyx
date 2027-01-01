@@ -26,5 +26,9 @@ inline uint64_t ceil_granules(uint64_t bytes, uint64_t gran) {
   if (bytes == 0 || gran == 0) return 0;
   return (bytes + gran - 1) / gran;
 }
+// The bytes of those granules: what `bytes` takes once mapped (as they are with no granule size).
+inline uint64_t whole_granules(uint64_t bytes, uint64_t gran) {
+  return gran > 1 ? ceil_granules(bytes, gran) * gran : bytes;
+}
 
 }  // namespace flyx::plan
