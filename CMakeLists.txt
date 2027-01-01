@@ -213,7 +213,13 @@ add_library(flyx_core STATIC
   core/document/inflate.cpp
   core/document/ooxml.cpp
   core/document/pdf.cpp
+  core/document/pdf_file.cpp
+  core/document/pdf_filters.cpp
+  core/document/pdf_fonts.cpp
   core/document/pdf_glyphs.cpp
+  core/document/pdf_images.cpp
+  core/document/pdf_object.cpp
+  core/document/pdf_page.cpp
   core/document/xml.cpp
   core/document/zip.cpp
   core/vision/image.cpp
