@@ -2716,7 +2716,7 @@ bool paged_pass_gather_layer(const flyx_bmodel* m, const MoeBlock& f);
 // Whether MoE block f's prompt passes read every expert through the group tables, as far as the model and the options
 // decide it: paged experts without adapters, whose GEMMs are the prompt MMQ kernel's (moe_pass_mmq_weights) or
 // NVFP4's without biases, the MXFP4 pass kernel's, or bf16 rows'.  A pass on a decode layout finds the experts its
-// rounds moved, and stages the pageable groups its rows route to, in those tables alone (MoeRun::paged_experts).
+// rounds moved, and stages the pageable groups its rows route to, in those tables alone (MoeRun::stage_pageable).
 bool paged_pass_reads_tables(const flyx_bmodel* m, const MoeBlock& f);
 // Whether a prompt pass of `rows` rows on MoE block f copies its experts off the device into its sequence's ring
 // (regions/paged_pass_gather.h), as far as the model, the options and the bound layout decide it:

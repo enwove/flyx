@@ -1774,7 +1774,7 @@ void prefill_passes(const std::string& path, const std::string& name, const std:
 // whose activation rows lie wider apart than its width), the tiny Qwen3.5 quantized (gated delta nets, gated
 // attention), Gemma 4 dense and with experts, gpt-oss (Q8_0 attention with biases; its experts on MXFP8 inputs, which
 // no group holds, so that they stay resident: their weighted sum's norm for that attention's in-projection,
-// MoeRun::resident_down's then_norm; and float32 experts, as rows of bf16 in groups), Nemotron-H and Muse Glimmer.
+// MoeRun::norm_after_sum; and float32 experts, as rows of bf16 in groups), Nemotron-H and Muse Glimmer.
 void q8_fusion(const std::string& dir, const std::string& backend) {
   std::vector<int32_t> prompt(700);
   for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t(32 + (i * 37 + i / 7) % 200);  // byte tokens
