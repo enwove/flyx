@@ -839,9 +839,7 @@ PrefillBudgets compute_prefill_budgets(const PrefillBudgetInputs& in) {
         in.device_reserve_floor_bytes, in.device_granularity_bytes);
     const uint64_t usable_base = saturating_add(
         saturating_add(in.device_free_bytes, in.live_paged_pool_device_bytes), in.reclaimable_device_bytes);
-    const uint64_t non_pool_need = saturating_add(
-        saturating_add(reserve, in.pending_unpaged_session_device_bytes),
-        in.pending_prefill_carried_device_bytes);
+    const uint64_t non_pool_need = saturating_add(reserve, in.pending_unpaged_session_device_bytes);
     out.device_bytes = usable_base > non_pool_need ? std::max<uint64_t>(1, usable_base - non_pool_need) : 1;
   }
   if (in.pinned_cap_bytes > 0) {
@@ -868,17 +866,14 @@ bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, const 
     if (err) *err = std::string("hand plan walk failed: ") + (wr.error ? wr.error : "invalid manifest");
     return false;
   }
-  // Fit against what the physical VRAM pool actually holds (granule-rounded resident + lent + pre-mapped
-  // transient arena), not the unrounded logical sum: the pool maps 2 MiB granules and holds the transient arena
-  // for the whole pass.  A decode plan's pageable expert stage sits beside the pool (pageable_stage.h).
+  // Against what the pool holds for the whole pass, not the logical sum of its fullest step.  A decode plan's pageable
+  // expert stage sits beside the pool (pageable_stage.h).
   const uint64_t device_need = walk_device_need(wr);
-  const int need_step =
-      wr.held_peak_bytes > 0 && wr.held_peak_step >= 0 ? wr.held_peak_step : wr.peak_step;
   if (budgets.device_bytes > 0 && device_need > budgets.device_bytes) {
     if (!err) return false;
     const std::string stage =
         wr.pageable_stage_bytes > 0 ? " with a pageable expert stage of " + fmt_bytes(wr.pageable_stage_bytes) : "";
-    return fail(err, "hand plan does not fit the device budget at " + live_at_step(wr, m, need_step) +
+    return fail(err, "hand plan does not fit the device budget at " + live_at_step(wr, m, wr.peak_step) +
                          ": peak held " + fmt_bytes(device_need) + stage + " (logical peak " +
                          fmt_bytes(wr.peak_bytes) + ") exceeds budget " + fmt_bytes(budgets.device_bytes) +
                          " by shortfall " + fmt_bytes(device_need - budgets.device_bytes));

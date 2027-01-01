@@ -94,8 +94,7 @@ void whole_weight_runs_match_intervals() {
     wp.hold_between_uses[5] = depth == 2;
     wp.host_pageable = {0, 0, 0, 1, 1, 1, 0, 0};
     plan::WalkOptions opt;
-    opt.vmm = plan::VmmCostModel{128, 0.01, 0.02, 0.03};
-    opt.stage_bw_bytes_per_ms = 512.0;
+    opt.held_granule_bytes = 128;
     const auto a = plan::walk(m, wp, opt);
     opt.detail = true;
     const auto b = plan::walk(m, wp, opt);
@@ -110,9 +109,7 @@ void whole_weight_runs_match_intervals() {
     for (size_t i = 0; i < a.steps.size(); ++i) {
       const auto& x = a.steps[i];
       const auto& y = b.steps[i];
-      check(x.live_bytes == y.live_bytes && x.held_bytes == y.held_bytes &&
-                x.host_read_bytes == y.host_read_bytes && x.stage_ms == y.stage_ms &&
-                x.vmm_overhead_ms == y.vmm_overhead_ms && same(x.stage, y.stage) &&
+      check(x.live_bytes == y.live_bytes && x.host_read_bytes == y.host_read_bytes && same(x.stage, y.stage) &&
                 same(x.pull_for_next, y.pull_for_next) && same(x.allocate, y.allocate) &&
                 same(x.release, y.release) && same(x.write_back, y.write_back),
             "whole weight events match interval accounting in object order");
@@ -425,15 +422,15 @@ void arena_failures_refuse_the_walk() {
     check(r.valid && r.stream_arena_bytes == 0 && r.held_peak_bytes == 0, "an empty manifest walks with a 0-byte arena");
   }
   {
-    const auto m = three_layers();
+    auto m = three_layers();
+    for (auto& s : m.steps) s.workspace_bytes = 0;
     plan::WalkOptions o;
-    o.include_workspace_in_arena = false;
     const auto r = plan::walk(m, test::keep_everything(m, plan::Keep::resident), o);
     check(r.valid && r.stream_arena_bytes == 0 && r.resident_bytes == 300,
-          "an all-resident walk without workspace packing has a 0-byte arena");
+          "an all-resident walk without a workspace has a 0-byte arena");
     o.stream_arena_kind_mask = 0;
     const auto f = plan::walk(m, test::keep_everything(m, plan::Keep::streamed), o);
-    check(f.valid && f.stream_arena_bytes == 0 && f.peak_streamed_bytes == 0 && f.peak_bytes == 220,
+    check(f.valid && f.stream_arena_bytes == 0 && f.peak_streamed_bytes == 0 && f.peak_bytes == 200,
           "streamed kinds filtered out of the arena leave a 0-byte arena and the logical peak");
   }
   {
@@ -449,10 +446,11 @@ void arena_failures_refuse_the_walk() {
     m.steps.push_back(step("s0", 0, {{rows, 0, 40, Access::write}}));
     m.steps.push_back(step("s1", 0, {{rows, 0, 40, Access::read}}));
     plan::WalkOptions o;
-    o.include_workspace_in_arena = false;
-    const auto outside = plan::walk(m, test::keep_everything(m, plan::Keep::lent), o);
-    check(outside.valid && outside.stream_arena_bytes == 0, "lent rows outside the arena leave it 0 bytes");
-    o.include_lent_in_arena = true;
+    o.decode = true;
+    const auto round = plan::walk(m, test::keep_everything(m, plan::Keep::lent), o);
+    check(round.valid && round.stream_arena_bytes == 0 && round.held_peak_bytes == 0,
+          "a round's lent rows lie in the sequence's own allocation");
+    o.decode = false;
     const auto packed = plan::walk(m, test::keep_everything(m, plan::Keep::lent), o);
     check(packed.valid && packed.stream_arena_bytes >= 40,
           "lent rows packed into the arena pair their allocate and release");
@@ -503,7 +501,7 @@ void arena_failures_refuse_the_walk() {
     b.pinned_bytes = huge;
     check(plan::check_hand_plan_fit(r, m, b, &err), "the valid walk fits generous budgets (" + err + ")");
     const auto bad = plan::walk(m, plan::WalkPlan{});
-    check(!bad.valid && bad.error != nullptr && bad.held_peak_bytes == 0 && bad.arena_peak_bytes == 0 &&
+    check(!bad.valid && bad.error != nullptr && bad.held_peak_bytes == 0 && bad.stream_arena_bytes == 0 &&
               bad.peak_bytes == 0 && bad.host_peak_bytes == 0,
           "an invalid walk carries a reason and no bytes");
     err.clear();
@@ -1169,24 +1167,12 @@ int main() {
   {
     ResourceManifest m = three_layers();
     plan::WalkOptions o;
-    plan::VmmCostModel vm;
-    vm.granule_bytes = 20;
-    vm.map_ms_per_granule = 0.001;
-    vm.unmap_ms_per_granule = 0.10;
-    vm.access_ms_per_granule = 0.12;
-    o.vmm = vm;
-    o.held_granule_bytes = vm.granule_bytes;
+    o.held_granule_bytes = 20;
     const auto r = plan::walk(m, plan::floor_plan(m), o);
     check(r.valid, "floor_plan walk is valid");
-    check(r.stream_arena_bytes > 0 && r.arena_peak_bytes >= r.peak_bytes &&
-              r.arena_peak_bytes == r.stream_arena_bytes,
-          "unified transient arena packs workspace inside the arena so arena_peak_bytes == stream_arena_bytes");
-    // Under the unified transient arena, streamed objects AND per-step workspace map once at step 0 (as one arena)
-    // and emit ZERO map/unmap VMM calls during or after the pass.
-    const uint64_t arena_g = (r.stream_arena_bytes + vm.granule_bytes - 1) / vm.granule_bytes;
-    check(r.vmm_map_calls_total == arena_g && r.vmm_unmap_calls_total == 0 &&
-              r.vmm_unmapped_granules_total == 0 && r.vmm_overhead_total_ms > 0.0,
-          "unified transient arena maps once at step 0 with zero workspace or streamed unmaps");
+    check(r.stream_arena_bytes >= r.peak_bytes &&
+              r.held_peak_bytes == plan::ceil_granules(r.stream_arena_bytes, 20) * 20,
+          "all a fully streamed pass holds is its arena, the workspaces in it");
     interfaces::ManifestRequest req;
     req.rows = 128;
     req.pass_rows = 128;
@@ -1205,22 +1191,11 @@ int main() {
               cp->steps[1].workspace_arena_offset != FLYX_RES_NO_ARENA_OFFSET &&
               cp->steps[2].workspace_arena_offset != FLYX_RES_NO_ARENA_OFFSET,
           "flat resource plan stamps workspace_arena_offset onto every workspace step");
-    check(r.held_peak_bytes == test::simulate_flat_plan_held_peak(*cp, flat.is_decode, ~0u, vm.granule_bytes),
+    check(r.held_peak_bytes == test::simulate_flat_plan_held_peak(*cp, flat.is_decode, ~0u, 20),
           "walk held_peak_bytes matches backend publish sim byte-for-byte");
 
-    // Decode / non-arena workspace mode: workspace stays outside the arena and delta-resizes (10->20->30->0 = 2g).
-    plan::WalkOptions o_sep = o;
-    o_sep.include_workspace_in_arena = false;
-    const auto r_sep = plan::walk(m, plan::floor_plan(m), o_sep);
-    const uint64_t sep_arena_g = (r_sep.stream_arena_bytes + vm.granule_bytes - 1) / vm.granule_bytes;
-    check(r_sep.valid && r_sep.vmm_map_calls_total == sep_arena_g + 2 && r_sep.vmm_unmap_calls_total == 1 &&
-              r_sep.vmm_unmapped_granules_total == 2,
-          "include_workspace_in_arena=false preserves fixed-VA workspace delta-resize accounting");
-
-    // Zero-timed VMM cost model is rejected (no silent 0.0 production pricing, F-08).
-    plan::WalkOptions bad_vmm;
-    bad_vmm.vmm = plan::VmmCostModel{20, 0.0, 0.1, 0.1};
-    check(!plan::walk(m, plan::floor_plan(m), bad_vmm).valid, "zero VMM cost is refused");
+    o.held_granule_bytes = 0;
+    check(!plan::walk(m, plan::floor_plan(m), o).valid, "a pool without a granule is refused");
   }
   {
     // Offsets and separate write offsets survive walk -> flatten (F-01), and floor_plan keeps graph/staging off PCIe.
@@ -1296,8 +1271,7 @@ int main() {
   }
   {
     // flatten carries placements (M-1): Keep::resident -> fo.resident, WalkPlan::pull_ahead -> the header (the
-    // backend pins residents at load and sizes its event ring from pull_ahead). The walk prices each resident
-    // object's map once at step 0 and never unmaps it.
+    // backend pins residents at load and sizes its event ring from pull_ahead).
     ResourceManifest m;
     const int resident_obj = add(m, "res", ObjectKind::dense_weights, OwnerKind::layer, 0, 100);
     const int streamed_obj = add(m, "str", ObjectKind::dense_weights, OwnerKind::layer, 1, 200);
@@ -1309,17 +1283,10 @@ int main() {
     wp.keep[size_t(resident_obj)] = plan::Keep::resident;
     wp.pull_ahead = 2;
     plan::WalkOptions o;
-    plan::VmmCostModel vm;
-    vm.granule_bytes = 20;
-    vm.map_ms_per_granule = 0.001;
-    vm.unmap_ms_per_granule = 0.10;
-    vm.access_ms_per_granule = 0.12;
-    o.vmm = vm;
+    o.held_granule_bytes = 20;
     const auto wr = plan::walk(m, wp, o);
-    check(wr.valid, "resident+streamed walk is valid");
-    const uint64_t arena_g = (wr.stream_arena_bytes + vm.granule_bytes - 1) / vm.granule_bytes;
-    check(wr.vmm_mapped_granules_total == 5 + arena_g && wr.vmm_unmapped_granules_total == 0,
-          "resident 100B (5 granules) and streaming arena map once at step 0 with zero unmaps");
+    check(wr.valid && wr.held_peak_bytes == plan::ceil_granules(wr.stream_arena_bytes + 100, 20) * 20,
+          "the resident weight lies beside the arena, one rounding for both");
     interfaces::ManifestRequest req;
     req.rows = 8;
     req.pass_rows = 8;
@@ -1386,9 +1353,7 @@ int main() {
     wp.host_pageable[size_t(w)] = 1;
     wp.pull_ahead = 2;
     wp.stage_ahead = 3;
-    plan::WalkOptions o;
-    o.stage_bw_bytes_per_ms = 1000.0;  // 200 B pieces price at 0.2 ms
-    const auto r = plan::walk(m, wp, o);
+    const auto r = plan::walk(m, wp);
     check(r.valid, "pageable walk is valid");
     // w used at steps 2 and 5: pulls issue at steps 0 and 3; stages issue 3 steps earlier: before-first and step 0.
     check(r.stage_before_first.size() == 1 && r.stage_before_first[0].object == w &&
@@ -1396,7 +1361,6 @@ int main() {
           "first pageable pull is staged before the pass");
     check(r.steps[0].stage.size() == 1 && r.steps[0].stage[0].object == w,
           "second pageable pull is staged at step 0 (pull_step 3 - stage_ahead 3)");
-    check(r.stage_ms_total > 0.39 && r.stage_ms_total < 0.41, "stage time priced at the measured bandwidth");
     check(r.pageable_bytes == 200, "pageable whole-object bytes counted against RAM");
     check(r.private_pageable_bytes == 200, "private pageable bytes match pageable_bytes by default");
     check(r.stage_ring_bytes == 3 * 200, "staging ring is 3 batches (2 unpulled + 1 in-flight = 600)");
@@ -1406,7 +1370,7 @@ int main() {
           "pinned peak by kind: ring under staging, pageable weights excluded");
     wp.host_file_backed.assign(m.objects.size(), 0);
     wp.host_file_backed[size_t(w)] = 1;
-    const auto r_fb = plan::walk(m, wp, o);
+    const auto r_fb = plan::walk(m, wp);
     check(r_fb.valid && r_fb.pageable_bytes == 200 && r_fb.private_pageable_bytes == 0,
           "file-backed pageable object counts 0 private pageable bytes while retaining logical pageable_bytes");
   }
@@ -1676,7 +1640,7 @@ int main() {
   }
   {
     // S2: decode Keep::lent row_result pieces live in the seq round arena (never ObjectTable), so decode walk +
-    // publish sim must add 0 phantom row granules when exclude_decode_lent_rows is enabled.
+    // publish sim must add 0 phantom row granules.
     ResourceManifest m;
     const int res_w = add(m, "L0 dense", ObjectKind::dense_weights, OwnerKind::layer, 0, 100000);
     const int r0 = add(m, "h0", ObjectKind::row_result, OwnerKind::model, 0, 9216);
@@ -1694,20 +1658,19 @@ int main() {
     wp.keep[size_t(r1)] = plan::Keep::lent;
     wp.keep[size_t(r2)] = plan::Keep::lent;
     plan::WalkOptions wo;
-    wo.include_workspace_in_arena = false;
-    wo.exclude_decode_lent_rows = true;
-    wo.held_granule_bytes = plan::kLegacyVmmGranuleBytes;
+    wo.decode = true;
+    wo.held_granule_bytes = plan::kPoolGranuleBytes;
     const auto wr = plan::walk(m, wp, wo);
     interfaces::ManifestRequest dreq;
     dreq.phase = interfaces::ManifestPhase::decode;
     dreq.round_rows = 1;
     plan::StreamArenaOptions aopt;
-    aopt.include_workspace = false;
+    aopt.decode = true;
     const auto ap = plan::plan_stream_arena(m, wp, wr, aopt);
     const auto flat = plan::flatten_resource_plan(m, wr, dreq, 0, nullptr, &wp, &ap);
     const uint64_t sim_peak =
-        test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
-    check(wr.valid && wr.held_peak_bytes == plan::kLegacyVmmGranuleBytes && sim_peak == wr.held_peak_bytes,
+        test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kPoolGranuleBytes);
+    check(wr.valid && wr.held_peak_bytes == plan::kPoolGranuleBytes && sim_peak == wr.held_peak_bytes,
           "S2: decode held_peak_bytes and publish sim count only resident weights (0 phantom lent row granules)");
   }
   {
@@ -1895,7 +1858,7 @@ int main() {
     // Multi-plane FP8 KV sparse write-back + non-visit drafter K/V decode exclusion:
     // 1) A 1M-capacity FP8 KV plane writing 16 MiB data + 0.5 MiB scales emits two sparse write_back pieces
     //    and bills only the touched sparse host granules (20 MiB), not full 1,058 MiB capacity.
-    // 2) In decode (exclude_decode_lent_rows=true), non-visit Keep::lent drafter K/V (OwnerKind::model) is
+    // 2) In decode, non-visit Keep::lent drafter K/V (OwnerKind::model) is
     //    excluded from held_peak_bytes (already allocated unpaged in flyx_seq).
     ResourceManifest m;
     const uint64_t g = 2ull << 20;
@@ -1927,7 +1890,7 @@ int main() {
     plan::WalkPlan dwp = test::keep_everything(dm, plan::Keep::lent);
     plan::WalkOptions dopt;
     dopt.held_granule_bytes = g;
-    dopt.exclude_decode_lent_rows = true;
+    dopt.decode = true;
     const auto dwr = plan::walk(dm, dwp, dopt);
     check(dwr.valid && dwr.held_peak_bytes == 0,
           "decode walk excludes non-visit Keep::lent drafter K/V from held_peak_bytes");
@@ -2007,7 +1970,7 @@ int main() {
     // Decode held-peak parity: a decode plan's row_result, feature_tap and non-visit kv_exact / recurrent_state sit in
     // the sequence's unpaged allocation whatever their Keep, so walk() and simulate_flat_plan_held_peak leave out the
     // resident drafter K/V and feature tap as well as the lent model-owned state and rows, and agree byte for byte.
-    // Visit-owned (session) K/V and state stay in the paged pool.
+    // Visit-owned (session) K/V and state stay in the paged pool, and a round may not lend them.
     ResourceManifest m;
     const uint64_t g = 2ull << 20;
     const int w0 = add(m, "w0", ObjectKind::dense_weights, OwnerKind::layer, 0, 3ull << 20);
@@ -2025,32 +1988,31 @@ int main() {
                            {{w0, 0, 3ull << 20, Access::read}, rw(kv, 5ull << 20), rw(mst, 1ull << 20),
                             {row, 0, 1ull << 20, Access::write, 1ull << 20}, {tap, 0, 1ull << 20, Access::read}}));
     plan::WalkPlan wp = test::keep_everything(m, plan::Keep::resident);
-    wp.keep[size_t(vst)] = plan::Keep::lent;
     wp.keep[size_t(mst)] = plan::Keep::lent;
     wp.keep[size_t(row)] = plan::Keep::lent;
     plan::WalkOptions opt;
     opt.held_granule_bytes = g;
-    opt.include_workspace_in_arena = false;
-    opt.exclude_decode_lent_rows = true;
-    const auto wr = plan::walk(m, wp, opt);
-    // w0 2 granules + kv 3 + the visit state 1 (step 0 only) + workspace 1 outside the arena.
-    check(wr.valid && wr.held_peak_bytes == 7 * g && wr.held_peak_step == 0 && wr.steps[1].held_bytes == 6 * g,
+    opt.decode = true;
+    const ResourceManifest round = test::without_workspaces(m);
+    const auto wr = plan::walk(round, wp, opt);
+    // w0 2 granules + kv 3 + the visit state 1.
+    check(wr.valid && wr.held_peak_bytes == 6 * g,
           "decode walk holds only the paged objects: weights, visit K/V and visit state");
+    plan::WalkPlan lends = wp;
+    lends.keep[size_t(vst)] = plan::Keep::lent;
+    check(!plan::walk(round, lends, opt).valid, "a round that lends what the pool holds is refused");
     interfaces::ManifestRequest req;
     req.rows = 1;
     req.phase = interfaces::ManifestPhase::decode;
-    const auto flat = plan::flatten_resource_plan(m, wr, req, 1ull << 20, nullptr, &wp);
-    int sim_step = -1;
-    const uint64_t sim = test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, g, 0, &sim_step);
-    check(sim == wr.held_peak_bytes && sim_step == wr.held_peak_step,
+    const auto flat = plan::flatten_resource_plan(round, wr, req, 0, nullptr, &wp);
+    check(test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, g) == wr.held_peak_bytes,
           "decode publish sim leaves out resident drafter K/V and taps too, matching walk byte for byte");
 
     // The same manifest as a prefill: the rows and the tap are paged, in both the walk and the sim; the state the
     // session holds (the model's drafter K/V and state) is no piece of it whatever its Keep, and its flat plan lends it
     // with nothing to lend.
     plan::WalkOptions popt = opt;
-    popt.exclude_decode_lent_rows = false;
-    popt.include_workspace_in_arena = true;  // as flatten packs a prefill's workspace
+    popt.decode = false;
     const auto pwr = plan::walk(m, wp, popt);
     req.phase = interfaces::ManifestPhase::prefill;
     const auto pflat = plan::flatten_resource_plan(m, pwr, req, 1ull << 20, nullptr, &wp);

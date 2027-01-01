@@ -511,7 +511,6 @@ void check_session_drafter_kv_unplanned(const ResourceManifest& m, int planes, c
   ResourceManifest bare = m;
   for (auto& st : bare.steps) std::erase_if(st.uses, [&](const StepUse& u) { return held(u.object); });
   plan::WalkOptions wo;
-  wo.include_lent_in_arena = true;  // a prompt's plan packs its lent pieces in the arena
   const plan::WalkResult rb = plan::walk(bare, plan::floor_plan(bare), wo);
   for (const plan::Keep keep : {plan::Keep::streamed, plan::Keep::lent}) {
     plan::WalkPlan wp = plan::floor_plan(m);

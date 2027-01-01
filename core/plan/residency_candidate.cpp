@@ -102,7 +102,7 @@ class Candidate {
 
   uint64_t committed_bytes(const ResourceObject& o) const {
     const WalkOptions& options = pricer_.options;
-    return index_.committed_bytes(size_t(o.id), options.vmm ? options.vmm->granule_bytes : options.held_granule_bytes);
+    return index_.committed_bytes(size_t(o.id), options.held_granule_bytes);
   }
 
   // A resident weight keeps its host copy under the shared phase pool (decode_held_peak_bytes), so a change of width

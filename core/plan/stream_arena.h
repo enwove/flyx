@@ -27,37 +27,18 @@ namespace flyx::plan {
 
 // Device pointer alignment for streaming-arena allocations (matches weights.cpp:1573, bind.cpp:284, state.cpp:775).
 inline constexpr uint64_t kStreamArenaAlignBytes = 256;
-// Windows/CUDA WDDM VMM granule size used when reporting legacy map/unmap granule counts avoided by the arena.
-inline constexpr uint64_t kLegacyVmmGranuleBytes = 2ull << 20;
 // The steps' workspace in active_classes_mask.
 inline constexpr uint32_t kWorkspaceClassBit = 1u << int(interfaces::ObjectKind::workspace);
 
-enum class StreamArenaStrategy : uint8_t {
-  // Offline static interval packing: sort all lifetime blocks by (bytes desc, duration desc, first_live_step asc) and
-  // place each at the lowest aligned offset that does not overlap any already-placed block with an overlapping step
-  // range. Prevents long-lived row_result blocks from fragmenting large short-lived expert weight holes.
-  largest_first = 1,
-};
-
 struct StreamArenaOptions {
-  uint64_t alignment_bytes = kStreamArenaAlignBytes;
-  bool coalesce_adjacent_experts = true;
-  StreamArenaStrategy strategy = StreamArenaStrategy::largest_first;
   // Bitmask of interfaces::ObjectKind values to pack into the streaming arena (bit i = 1u << uint32_t(kind)).
-  // Bit 12 (kWorkspaceClassBit) gates packing per-step workspace [s, s] lifetimes into the same arena.
-  // Defaults to all kinds; callers with incremental backend class activation pass the backend's active class mask so
-  // unmigrated classes do not inflate the mapped arena.
+  // Bit 12 (kWorkspaceClassBit) gates the steps' workspaces.
   uint32_t object_kind_mask = ~0u;
-  // Pack each step's workspace as a transient [s, s] lifetime in the same pre-mapped arena (gated also by
-  // object_kind_mask & kWorkspaceClassBit). Set false for decode plans, which do not use the streaming arena.
-  bool include_workspace = true;
-  // Pack Keep::lent prefill lifetimes (e.g. run c's non-evicting row_result slices) into the same pre-mapped
-  // transient arena so allocate/release emit zero per-step cuMemMap/cuMemUnmap calls. Set false for decode plans.
-  bool include_lent = false;
+  bool decode = false;  // WalkOptions::decode: what the plan lends has a place of its own
   // When false (used by walk() during residency search), skip offset-only write-back anti-overlap refinement that
   // never changes arena_bytes or peak_*_bytes.
   bool optimize_wb_overlap = true;
-  // Optional carried prefill row-buffer prefix [0, align_up(carried_prefill_bytes, alignment_bytes)) reserved at the
+  // Optional carried prefill row-buffer prefix [0, align_up(carried_prefill_bytes, 256)) reserved at the
   // base of the streaming arena so wide prefills allocate 0 bytes outside DevicePool.
   uint64_t carried_prefill_bytes = 0;
   // Optional decode PoolLayout: when emit is true (plan_stream_arena), performs zero-growth in-place promotion
@@ -95,20 +76,17 @@ struct CoalescedCopy {
 };
 
 struct StreamArenaPlan {
-  uint64_t arena_bytes = 0;           // total pre-mapped transient arena size (aligned up to alignment_bytes)
+  uint64_t arena_bytes = 0;           // the arena's size, a multiple of kStreamArenaAlignBytes
   uint64_t carried_prefill_bytes = 0; // reserved [0, carried_prefill_bytes) prefix for carried prefill buffers
   uint64_t peak_streamed_bytes = 0;   // streamed-only lower bound: max_s (streamed_bytes + prefetch_bytes)
   int peak_streamed_step = -1;
-  uint64_t peak_transient_bytes = 0;  // combined lower bound: max_s (streamed + prefetch + workspace_in_arena)
+  uint64_t peak_transient_bytes = 0;  // what it packs at its fullest step, which no packing is smaller than
   int peak_transient_step = -1;
-  uint64_t alignment_bytes = kStreamArenaAlignBytes;
-  StreamArenaStrategy strategy = StreamArenaStrategy::largest_first;
   uint32_t object_kind_mask = ~0u;
-  bool include_workspace = false;
-  bool include_lent = false;
+  bool decode = false;
 
   std::vector<StreamLifetime> lifetimes;
-  std::vector<uint64_t> step_workspace_offsets;  // per step: aligned offset in arena, or ~0ull when outside arena / 0 B
+  std::vector<uint64_t> step_workspace_offsets;  // per step: aligned offset in arena, or ~0ull where it has none
   std::vector<CoalescedCopy> pull_before_first_copies;
   std::vector<std::vector<CoalescedCopy>> step_pull_copies;  // indexed by acquire_step (0..steps.size()-1)
 
@@ -117,7 +95,7 @@ struct StreamArenaPlan {
 
   // Where the arena begins in the phase pool.  Every offset above counts from the pool's base, so it includes this.
   uint64_t pool_offset = 0;
-  // Places the arena at `offset` (alignment_bytes-aligned) of the pool.
+  // Places the arena at `offset` (kStreamArenaAlignBytes-aligned) of the pool.
   void move_to(uint64_t offset);
 
   bool valid = true;

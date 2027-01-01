@@ -7976,7 +7976,7 @@ void explicit_program_order_overrides_option() {
   layered.order = FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
   layered.sub_rows = 48;
   uint64_t workspace = 0, carried = 0;
-  require(api->prefill_workspace(m, &layered, &workspace, &carried) == 0 &&
+  require(api->prefill_carried_workspace(m, &layered, &workspace, &carried) == 0 &&
               carried == sizeof(int) + H * sizeof(float),
           "the exact quote includes all carried row fields");
   for (int temporary : {0, 1}) {
@@ -7984,14 +7984,13 @@ void explicit_program_order_overrides_option() {
     flyx_plan* other = nullptr;
     require(api->lower(m, &layered, &other) == 0 && other != nullptr,
             "lower the requested layer-major layout on an all-resident model");
-    // Class 1 split: owned layer-major buffers hold only the carried rows (granule-rounded); per-step
-    // temporaries map on demand from the PagedRuntime workspace pool, so owned < the full workspace quote.
+    // The plan's own buffers are the carried rows (granule-rounded), as quoted; its steps' temporaries map on demand.
     const size_t carried_owned = prefill_carried_bytes(m, 128, other->owned_layer_major, nullptr);
     const size_t held_expected =
         (carried_owned + vmm_granularity() - 1) / vmm_granularity() * vmm_granularity();
     require(other->owned_layer_major.sub_rows == 48 && other->owned_layer_major.params &&
-                other->owned_prefill_bytes == held_expected && held_expected < workspace,
-            "both owned and temporary layer-major buffers match their exact quote (owned = carried only)");
+                other->owned_prefill_bytes == held_expected && held_expected == workspace,
+            "both owned and temporary layer-major buffers are the quoted carried bytes");
     require(!m->prefill_lm_active, "lowering an independent plan leaves the shared pass-by-pass layout alone");
     api->plan_free(other);
   }

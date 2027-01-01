@@ -161,6 +161,7 @@ int main(int argc, char** argv) {
   }
   plan::WalkOptions wo;
   wo.detail = true;
+  wo.decode = req.phase == interfaces::ManifestPhase::decode;
   const auto r = plan::walk(manifest, wp, wo);
   if (!r.valid) {
     std::fprintf(stderr, "error: walk: %s\n", r.error ? r.error : "invalid");
@@ -180,9 +181,6 @@ int main(int argc, char** argv) {
   j["stream_arena_bytes"] = r.stream_arena_bytes;
   j["peak_transient_bytes"] = r.peak_transient_bytes;
   j["arena_packing_waste_bytes"] = r.arena_packing_waste_bytes;
-  j["arena_peak_step"] = r.arena_peak_step;
-  j["arena_peak_bytes"] = r.arena_peak_bytes;
-  j["held_peak_step"] = r.held_peak_step;
   j["held_peak_bytes"] = r.held_peak_bytes;
   j["host_peak_step"] = r.host_peak_step;
   j["host_peak_bytes"] = r.host_peak_bytes;
@@ -215,7 +213,7 @@ int main(int argc, char** argv) {
     const auto& w = r.steps[s];
     json js = {{"index", s}, {"name", st.name}, {"kind", step_kind_name(st.kind)}, {"visit", st.visit},
                {"layer", st.physical_layer}, {"chunk", st.chunk}, {"slice", st.slice}, {"rows", st.rows},
-               {"live_bytes", w.live_bytes}, {"arena_live_bytes", w.arena_live_bytes}, {"held_bytes", w.held_bytes},
+               {"live_bytes", w.live_bytes},
                {"resident", w.resident_bytes},
                {"lent", w.lent_bytes}, {"streamed", w.streamed_bytes}, {"prefetch", w.prefetch_bytes},
                {"workspace", w.workspace_bytes},

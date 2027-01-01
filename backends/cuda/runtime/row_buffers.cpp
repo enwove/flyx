@@ -413,8 +413,8 @@ void carve_prefill(const flyx_bmodel* m, int rows, LayerMajor* lm, RowBufs* buff
              carried_bytes, lm->sub_rows ? rows : 0);
   if (lm->sub_rows) lm->params = static_cast<DevParams*>(take(size_t(lm->slots) * sizeof(DevParams)));
   // A vision encoder's pass inputs (RowBufs::in_embeds) for every row of the pass, sub-passes or not: in the set, so
-  // every quote of it (prefill_carried_bytes: the shared buffers' and a temporary plan's own, prefill_workspace, the
-  // load estimate's rows) holds them and a pass with an image's rows allocates nothing.  None without an encoder.
+  // every quote of it (prefill_carried_bytes: the shared buffers', a temporary plan's own, prefill_carried_workspace)
+  // holds them and a pass with an image's rows allocates nothing.  None without an encoder.
   if (has_vision_stem(m)) {
     // One trailing allocation. The two index arrays only require int32 alignment.
     auto* inputs = static_cast<uint8_t*>(take(pass_input_bytes(m, rows)));
@@ -1069,11 +1069,10 @@ int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows) {
       carve_pool_prefill(m, p, rows);
       return 0;
     }
-    // Allocate ONLY carried buffers in owned_prefill_alloc; per-step temporaries map on demand in PagedRuntime
-    // (or live in stream_arena when workspace_in_arena is active).
-    const bool ws_in_arena = m->paged && m->paged->owns_prefill_workspace_in_arena(rows, p->owned_layer_major.sub_rows);
+    // No plan runs this pass: the carried buffers are allocated here, its steps' temporaries map on demand
+    // (map_prefill_workspace), and both must find room.
     total = prefill_carried_bytes(m, rows, p->owned_layer_major, nullptr);
-    const size_t need_all = ws_in_arena ? total : prefill_layout_bytes(m, rows, p->owned_layer_major, nullptr);
+    const size_t need_all = prefill_layout_bytes(m, rows, p->owned_layer_major, nullptr);
     const size_t gran = vmm_granularity();
     device_room((need_all + gran - 1) / gran * gran, pieces_floor());
     base = device_pieces(total, pieces.get());

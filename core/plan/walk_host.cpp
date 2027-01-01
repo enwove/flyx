@@ -53,7 +53,7 @@ HostCopies::Steps HostCopies::life_of(size_t id, int n_steps) const {
 void HostCopies::measure(WalkResult& r) const {
   const size_t n = r.steps.size();
   if (n == 0) return;
-  const uint64_t granule = options_.vmm.has_value() ? options_.vmm->granule_bytes : options_.held_granule_bytes;
+  const uint64_t granule = options_.held_granule_bytes;
   // What starts and ends at each step, pinned by kind.
   std::vector<std::array<int64_t, 12>> pinned(n + 1);
   std::vector<int64_t> pageable_change(n + 1, 0);

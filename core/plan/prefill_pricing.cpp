@@ -24,22 +24,6 @@ bool same_shape(const HandPlanShape& a, const HandPlanShape& b) {
   return a.rows == b.rows && a.order == b.order && a.sub_rows == b.sub_rows && a.pass_rows == b.pass_rows;
 }
 
-// Two option sets walk every plan alike (`detail` only adds the live lists).
-bool same_walk_options(const WalkOptions& a, const WalkOptions& b) {
-  const bool same_vmm =
-      a.vmm.has_value() == b.vmm.has_value() &&
-      (!a.vmm || (a.vmm->granule_bytes == b.vmm->granule_bytes && a.vmm->map_ms_per_granule == b.vmm->map_ms_per_granule &&
-                  a.vmm->unmap_ms_per_granule == b.vmm->unmap_ms_per_granule &&
-                  a.vmm->access_ms_per_granule == b.vmm->access_ms_per_granule));
-  return same_vmm && a.stream_arena_kind_mask == b.stream_arena_kind_mask &&
-         a.include_workspace_in_arena == b.include_workspace_in_arena &&
-         a.include_lent_in_arena == b.include_lent_in_arena && a.held_granule_bytes == b.held_granule_bytes &&
-         a.exclude_decode_lent_rows == b.exclude_decode_lent_rows &&
-         a.pack_resident_weights_in_pool == b.pack_resident_weights_in_pool &&
-         a.stage_bw_bytes_per_ms == b.stage_bw_bytes_per_ms &&
-         a.carried_prefill_bytes == b.carried_prefill_bytes && a.stage_ring_floor_bytes == b.stage_ring_floor_bytes;
-}
-
 std::string pass_name(const PrefillPass& p) {
   return "pass " + std::to_string(p.index) + " [" + std::to_string(p.pos) + ", " + std::to_string(p.end()) + ")";
 }
@@ -65,7 +49,7 @@ PrefillQuote refused(PrefillQuote q, int pass, std::string why) {
 // The sums a feasible quote publishes, gathered aside so a refused one publishes none.
 struct Sums {
   uint64_t h2d = 0, d2h = 0, stage = 0, host_read = 0, hosted_bytes = 0;
-  double pass_ms = 0.0, compute_ms = 0.0, exposed_ms = 0.0, vmm_ms = 0.0;
+  double pass_ms = 0.0, compute_ms = 0.0, exposed_ms = 0.0;
   double before_last_ms = 0.0;  // the pass_ms of every pass but the last
   double hosted_ms = 0.0;       // every pass's hosted_kv_ms (inside pass_ms)
   double hosted_serial_ms = 0.0;     // every pass's serially placed fetch (inside hosted_ms)
@@ -230,8 +214,8 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
   if (!in.split || in.split->passes() <= 0) return (void)refuse("no pass split");
   if (!in.pass_manifest) return (void)refuse("no pass manifest builder");
   if (!in.speeds || !in.speeds->valid()) return (void)refuse("HardwareSpeeds not measured");
-  if (in.contract.phase != 0) return (void)refuse("prices prefill passes only (walk contract phase 0)");
-  wopt_ = pass_walk_options(in.contract);
+  if (in.walk.decode) return (void)refuse("prices prefill passes only");
+  wopt_ = in.walk;
   facts_ = in.facts;
   decode_held_peak_bytes_ = in.decode_held_peak_bytes;
   threads_ = std::max(in.threads, 1);
@@ -336,7 +320,6 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
     if (in.move_in_outside) move_in_outside_ = in.move_in_outside(first);
     price_move_in_ = true;
   }
-  move_in_granule_bytes_ = move_in_granule_bytes(passes_.front().basis->speeds.vmm, wopt_.held_granule_bytes);
   ok_ = true;
 }
 
@@ -404,7 +387,7 @@ PrefillPricing::PassQuote PrefillPricing::quote_pass(size_t k, const WalkSource&
     WalkOptions pass_wopt = wopt_;
     pass_wopt.carried_prefill_bytes = pf.budgets.carried_prefill_bytes;
     r.reuse = passes_.size() == 1 && walked && walked_with && walked->valid && src.manifest == &m &&
-              r.proj.same_as_source && same_walk_options(*walked_with, pass_wopt);
+              r.proj.same_as_source && walked_with->same_walk(pass_wopt);
     if (!r.reuse) {
       if (!may_walk) return r;  // quote() stops at this pass's charge, which the walk budget refuses
       stage = PassQuote::Stage::walk;
@@ -421,13 +404,12 @@ PrefillPricing::PassQuote PrefillPricing::quote_pass(size_t k, const WalkSource&
     stage = PassQuote::Stage::fit;
     PrefillPassPrice& pp = r.pp;
     pp.pass = pf.pass;
-    pp.device_need_bytes = walk_pool_need(wr);  // what check_hand_plan_fit compares with the device budget
-    pp.held_vram_bytes = walk_held_vram(wr);
+    pp.held_vram_bytes = wr.held_peak_bytes;
     pp.pinned_peak_bytes = wr.host_peak_bytes;
     pp.private_ram_bytes = private_ram_of(wr);
     pp.fits = check_hand_plan_fit(wr, m, pf.budgets, nullptr);
     const PrefillBudgets& b = pf.budgets;
-    r.dev_ok = b.device_bytes == 0 || pp.device_need_bytes <= b.device_bytes;
+    r.dev_ok = b.device_bytes == 0 || pp.held_vram_bytes <= b.device_bytes;
     r.pin_ok = b.pinned_cap().holds(pp.pinned_peak_bytes);
     r.ram_ok = b.ram_bytes == 0 || pp.private_ram_bytes <= b.ram_bytes;
     if (!pp.fits) {
@@ -444,13 +426,11 @@ PrefillPricing::PassQuote PrefillPricing::quote_pass(size_t k, const WalkSource&
     home.decode_resident_in_other_phase = decode_resident_;
     home.decode_held_peak_bytes = decode_held_peak_bytes_;
     home.held_granule_bytes = wopt_.held_granule_bytes;
-    home.pack_resident_weights_in_pool = wopt_.pack_resident_weights_in_pool;
     r.timing =
         price_walk_pass(m, r.proj.wp, wr, pf.basis->speeds, last && !decode_resident_.empty() ? &home : nullptr);
     if (r.timing.valid && k == 0 && price_move_in_) {
       stage = PassQuote::Stage::move_in;
-      r.move_in = count_move_in(m, r.proj.wp, move_in_source_, move_in_outside_, move_in_granule_bytes_,
-                                wopt_.pack_resident_weights_in_pool);
+      r.move_in = count_move_in(m, r.proj.wp, move_in_source_, move_in_outside_, wopt_.held_granule_bytes);
       r.move_in.stage_ring_alloc_bytes = walk_stage_ring_alloc_bytes(wr);
       r.move_in.ms = price_move_in_ms(r.move_in, pf.basis->speeds);
     }
@@ -536,7 +516,6 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
       q.device_fits = q.device_fits && r.dev_ok;
       q.pinned_fits = q.pinned_fits && r.pin_ok;
       q.ram_fits = q.ram_fits && r.ram_ok;
-      q.device_need_bytes = std::max(q.device_need_bytes, pp.device_need_bytes);
       q.held_vram_bytes = std::max(q.held_vram_bytes, pp.held_vram_bytes);
       q.pinned_peak_bytes = std::max(q.pinned_peak_bytes, pp.pinned_peak_bytes);
       q.private_ram_bytes = std::max(q.private_ram_bytes, pp.private_ram_bytes);
@@ -548,7 +527,7 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         q.fail_pass = int(k);
         if (!r.dev_ok) {
           q.fail_kind = ResidencyFailKind::vram;
-          q.fail_need_bytes = pp.device_need_bytes;
+          q.fail_need_bytes = pp.held_vram_bytes;
           q.fail_budget_bytes = b.device_bytes;
         } else if (!r.pin_ok) {
           q.fail_kind = ResidencyFailKind::pinned;
@@ -595,7 +574,6 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
           sum.hosted_bytes += basis.hosted.bytes;
           sum.compute_ms += t.compute_total_ms;
           sum.exposed_ms += t.exposed_transfer_total_ms;
-          sum.vmm_ms += t.vmm_pass_total_ms;
           if (!last) sum.before_last_ms += pp.pass_ms;
           if (last) sum.last_hosted_serial_ms = basis.hosted_serial_ms;
           if (k == 0 && price_move_in_) {
@@ -632,7 +610,6 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
   q.hosted_serial_ms = sum.hosted_serial_ms;
   q.compute_ms = sum.compute_ms;
   q.exposed_transfer_ms = sum.exposed_ms;
-  q.vmm_pass_ms = sum.vmm_ms;
   q.decode_copy_back_ms = last_timing.decode_copy_back_ms;
   q.kv_reload_ms = last_timing.kv_reload_ms;
   q.transition_vmm_ms = last_timing.transition_vmm_ms;

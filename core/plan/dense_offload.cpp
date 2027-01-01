@@ -338,9 +338,7 @@ uint64_t decode_ring_carried_bytes(const interfaces::ResourceObject& o, const Wa
   const size_t id = size_t(o.id);
   if (o.kind != interfaces::ObjectKind::dense_weights || id >= wp.keep.size()) return 0;
   if (wp.keep[id] == Keep::streamed) return o.bytes;
-  if (wp.keep[id] != Keep::host_read || id >= wp.compute_target.size() ||
-      wp.compute_target[id] != FLYX_RES_COMPUTE_CPU || o.owner.kind != interfaces::OwnerKind::layer)
-    return 0;
+  if (!cpu_computes(wp, id) || o.owner.kind != interfaces::OwnerKind::layer) return 0;
   for (const DenseCpuFit& f : fits)
     if (f.physical_layer == o.owner.index) return o.bytes - std::min(o.bytes, f.mlp_bytes);
   return 0;
@@ -366,7 +364,7 @@ uint64_t decode_ring_bytes(const interfaces::ResourceManifest& m, const WalkPlan
 uint64_t decode_ring_held_bytes(const interfaces::ResourceManifest& m, const WalkPlan& wp, const WalkResult& r,
                                 const std::vector<DenseCpuFit>& fits, uint64_t granule) {
   const uint64_t g = std::max<uint64_t>(granule, 1);
-  const uint64_t held = r.held_peak_bytes > 0 ? r.held_peak_bytes : r.arena_peak_bytes;
+  const uint64_t held = r.held_peak_bytes;
   const uint64_t ring = (decode_ring_bytes(m, wp, fits) + g - 1) / g * g;
   if (ring == 0) return held;
   const uint64_t arena = r.carried_prefill_bytes == 0 ? r.stream_arena_bytes : 0;

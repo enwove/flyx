@@ -185,7 +185,7 @@ class Flattener {
     h.stage_ring_bytes = walk_.stage_ring_bytes;
     h.stream_arena_bytes = arena_.arena_bytes;
     h.stream_arena_offset = arena_.pool_offset;
-    h.stream_arena_align = arena_.alignment_bytes;
+    h.stream_arena_align = kStreamArenaAlignBytes;
     h.carried_prefill_bytes = arena_.valid ? arena_.carried_prefill_bytes : walk_.carried_prefill_bytes;
     for (const Piece& p : walk_.resident_spans) out_.resident_spans.push_back(flat_piece(p));
     out_.cold_splits = plan_.cold_splits;
@@ -419,7 +419,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   StreamArenaPlan own_arena;
   if (!arena_plan) {
     StreamArenaOptions options;
-    options.include_workspace = req.phase != ManifestPhase::decode;
+    options.decode = req.phase == ManifestPhase::decode;
     own_arena = plan_stream_arena(manifest, plan, walk_result, options);
     arena_plan = &own_arena;
   }

@@ -616,7 +616,7 @@ bool Engine::reserve_load_resource_vas(const flyx_seq_layout& layout, std::strin
   const auto& manifest = resources.shapes.prefill;
 
   plan::WalkOptions wopt;
-  wopt.vmm = resource_vmm_cost_;
+  wopt.held_granule_bytes = pool_granule_bytes();
   const plan::WalkPlan floor_wp = plan::floor_plan(manifest);
   const plan::WalkResult wr = plan::walk(manifest, floor_wp, wopt);
   if (!wr.valid) {
@@ -792,14 +792,8 @@ bool Engine::check_hand_plan(LoadResources* resources, HandLoad* out, std::strin
   if (!prefill_budgets(hand_plan_->shape, &hand_budgets, err)) return false;
   plan::WalkOptions detail;
   detail.detail = true;
-  detail.vmm = resource_vmm_cost_;
-  if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
-    detail.held_granule_bytes = resource_vmm_cost_->granule_bytes;
-  }
+  detail.held_granule_bytes = pool_granule_bytes();
   detail.stream_arena_kind_mask = resource_active_classes_mask_;
-  detail.include_workspace_in_arena = true;
-  detail.include_lent_in_arena = true;
-  detail.pack_resident_weights_in_pool = true;
   detail.carried_prefill_bytes = hand_budgets.carried_prefill_bytes;
   const plan::WalkResult check_wr = plan::walk(check_m, wp, detail);
   if (!check_wr.valid)
@@ -808,12 +802,12 @@ bool Engine::check_hand_plan(LoadResources* resources, HandLoad* out, std::strin
   out->reservation = {check_wr.host_peak_bytes, check_wr.stream_arena_bytes, check_wr.held_peak_bytes};
   if (opt_.verbose) {
     log::info(
-        "flyx: hand plan '%s' validated: held peak %.1f MiB (step %d, arena %.1f MiB, waste %.1f MiB), "
+        "flyx: hand plan '%s' validated: held peak %.1f MiB (arena %.1f MiB, waste %.1f MiB), "
         "logical peak %.1f MiB (step %d), pinned peak %.1f MiB (step %d, stage_ring %.1f MiB), "
         "private pageable %.1f MiB, other-phase host %.1f MiB, pull_ahead=%d, stage_ahead=%d "
         "[budgets: dev %.1f MiB, pin %.1f MiB, ram %.1f MiB]",
         opt_.resource_plan_file.c_str(), double(check_wr.held_peak_bytes) / double(1ull << 20),
-        check_wr.held_peak_step, double(check_wr.stream_arena_bytes) / double(1ull << 20),
+        double(check_wr.stream_arena_bytes) / double(1ull << 20),
         double(check_wr.arena_packing_waste_bytes) / double(1ull << 20),
         double(check_wr.peak_bytes) / double(1ull << 20), check_wr.peak_step,
         double(check_wr.host_peak_bytes) / double(1ull << 20), check_wr.host_peak_step,
@@ -835,14 +829,11 @@ exec::AllocateRequest Engine::load_allocate_request(const plan::UnifiedPlan& pla
   request.bound_model = binding;
   request.plan = &plan;
   request.work = work;
-  request.include_lent_in_arena = plan.phase == 0;
   request.dense_cpu_fits = &dense_cpu_fits_;
   if (steady_decode_budgets_) request.device_budget_ceiling_bytes = steady_decode_budgets_->device_bytes;
   if (plan.phase == 1 && steady_decode_budgets_) request.decode_budgets = *steady_decode_budgets_;
   request.active_classes_mask = resource_active_classes_mask_;
-  request.vmm_cost = resource_vmm_cost_;
-  if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0)
-    request.held_granule_bytes = resource_vmm_cost_->granule_bytes;
+  request.held_granule_bytes = pool_granule_bytes();
   request.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
   return request;
 }
@@ -1033,7 +1024,7 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
 
   plan::LoadPlacementInput load{manifest, resources.max_obj_bytes, decode_off_gpu_keys_, session_pinned_keys_,
                                 expert_heat_, phys_expert_count_};
-  load.options.vmm = resource_vmm_cost_;
+  load.options.held_granule_bytes = pool_granule_bytes();
   load.full_device_kv = budget_.layout.device_positions >= budget_.layout.max_ctx;
   load.explicit_pinned_mb = placement_.pinned_host_mb;
   // shapes.lbl reserves VA up to full max_ctx; walking a full-context LBL manifest for load-time pinned headroom

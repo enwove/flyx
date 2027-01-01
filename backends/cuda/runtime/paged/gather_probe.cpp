@@ -7,6 +7,7 @@
 #include "backends/cuda/runtime/paged/gather_reserve.h"
 #include "backends/cuda/runtime/working_set.h"
 #include "backends/cuda/runtime/cuda_alloc.h"
+#include "core/interfaces/op_sizing.h"
 
 #include <algorithm>
 #include <cmath>
@@ -583,8 +584,7 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
       for (int e = 0; e < E && e < int(el.last_resident.size()); ++e) {
         if (el.last_resident[size_t(e)]) continue;
         p_cold += p[size_t(e)];
-        const double hit1 = std::min(1.0, double(K) * p[size_t(e)]);
-        exp_distinct_multi += 1.0 - std::pow(1.0 - hit1, double(r_multi));
+        exp_distinct_multi += interfaces::op_sizing::expert_touch(p[size_t(e)], 1, K, r_multi);
       }
       const double exp_cold_r1 = double(K) * p_cold;
       want_r1 = r1_fits && rates.r1_save > 0.0 && exp_cold_r1 * rates.r1_save >= rates.r1_overhead;

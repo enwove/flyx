@@ -86,7 +86,7 @@ namespace flyx {
 class RoundCosts;
 
 namespace plan {
-struct BatchOption;  // core/plan/unified_planner.h
+struct BatchOption;  // core/plan/batch_schedule.h
 struct FirstOutputWait;
 struct LaunchState;
 }

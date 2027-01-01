@@ -198,7 +198,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
   }
   for (int si = 0; si < n_steps; ++si) {
     const auto& step = active_lists.steps[size_t(si)];
-    if (step.workspace_bytes > 0 && step.workspace_arena_offset != kNoArenaOffset) {
+    if (step.has_workspace()) {
       touches.push_back({step.workspace_arena_offset, step.workspace_arena_offset + step.workspace_bytes, si});
     }
     for (const auto& p : step.allocate) note_acquire(p);

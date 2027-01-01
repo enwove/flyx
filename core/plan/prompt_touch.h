@@ -2,7 +2,7 @@
 // The share of a layer's routed experts a prompt pass touches, as measured (core/plan/).
 //
 // A pass of N rows routes each row to top_k of a layer's experts, and a pass that reads the cold experts from host
-// memory moves the ones it touches at all.  The model's share (op_sizing::expected_expert_touch_share) takes the rows
+// memory moves the ones it touches at all.  The model's share (op_sizing::expert_touch) takes the rows
 // as independent uniform draws; a prompt's rows route alike, so its passes touch fewer: about two thirds of a large
 // model's cold experts at 1K rows, where the uniform share is 1.  This table keeps, per layer and per power of two of
 // a pass's rows, how often each expert was touched by the passes of that size (the router's hit counts the backend

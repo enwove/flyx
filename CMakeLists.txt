@@ -224,7 +224,6 @@ add_library(flyx_core STATIC
   core/plan/step_geometry.cpp
   core/plan/step_work.cpp
   core/plan/decode_round_cost.cpp
-  core/plan/steady_knapsack_dp.cpp
   core/plan/candidate_shapes.cpp
   core/plan/hand_plan_export.cpp
   core/plan/transfer_lanes.cpp
@@ -245,7 +244,6 @@ add_library(flyx_core STATIC
   core/plan/piece_runs.cpp
   core/plan/stage_ring.cpp
   core/plan/walk_host.cpp
-  core/plan/walk_device.cpp
   core/plan/flat_plan.cpp
   core/plan/pool_entries.cpp
   core/plan/pool_gaps.cpp
@@ -259,6 +257,18 @@ add_library(flyx_core STATIC
   core/plan/stream_arena_check.cpp
   core/plan/expert_heat.cpp
   core/plan/prompt_touch.cpp
+  core/plan/batch_schedule.cpp
+  core/plan/bound_pass.cpp
+  core/plan/heat_check.cpp
+  core/plan/idle_states.cpp
+  core/plan/in_flight.cpp
+  core/plan/layout_choice.cpp
+  core/plan/layout_prices.cpp
+  core/plan/layout_times.cpp
+  core/plan/plan_request.cpp
+  core/plan/planner_layouts.cpp
+  core/plan/reply_objective.cpp
+  core/plan/round_choice.cpp
   core/plan/unified_planner.cpp
   core/plan/load_placement.cpp
   core/plan/prefill_passes.cpp
@@ -271,7 +281,6 @@ add_library(flyx_core STATIC
   core/plan/decode_host_copies.cpp
   core/plan/decode_dense_paths.cpp
   core/plan/decode_cold_experts.cpp
-  core/plan/decode_round_price.cpp
   core/plan/decode_layout.cpp
   core/plan/decode_search.cpp
   core/plan/move_in_source.cpp
@@ -338,23 +347,33 @@ target_include_directories(flyx_core PUBLIC ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_D
                            ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(flyx_core PUBLIC flyx_utf8proc ${CMAKE_DL_LIBS} Threads::Threads)
 target_link_libraries(flyx_core PRIVATE flyx_jinja flyx_xgrammar)
+# The planner's arithmetic rounds as written on every toolchain (GCC and Clang fuse a multiply and an add where their
+# default is x86-64-v3, here and there by what they inline): a price has the same bits whichever function works it out.
+if(NOT MSVC)
+  get_target_property(plan_sources flyx_core SOURCES)
+  list(FILTER plan_sources INCLUDE REGEX "^core/plan/")
+  set_property(SOURCE ${plan_sources} APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
+endif()
 flyx_for_size(flyx_core FAST
   core/hub/sha256.cpp core/grammar/grammar.cpp core/document/inflate.cpp
   core/tokenizer/added_tokens.cpp core/tokenizer/piece_cache.cpp core/tokenizer/pretokenize.cpp
   core/tokenizer/tokenizer.cpp core/tokenizer/tokenizer_load.cpp
   core/vision/image.cpp core/speculation/lookup.cpp
   core/plan/byte_spans.cpp core/plan/piece_runs.cpp core/plan/stage_ring.cpp core/plan/walk_host.cpp
-  core/plan/walk_device.cpp core/plan/flat_plan.cpp
+  core/plan/flat_plan.cpp
   core/plan/transfer_lanes.cpp core/plan/pass_timing.cpp core/plan/decode_return.cpp core/plan/deeper_depth.cpp
   core/plan/move_in.cpp core/plan/candidate_measure.cpp core/plan/tier_demotion.cpp core/plan/residency_candidate.cpp
   core/plan/row_holds.cpp core/plan/residency_allocation.cpp core/plan/shape_search.cpp
-  core/plan/steady_knapsack_dp.cpp core/plan/residency_solver.cpp core/plan/walk_index.cpp core/plan/resource_walk.cpp
+  core/plan/residency_solver.cpp core/plan/walk_index.cpp core/plan/resource_walk.cpp
   core/plan/pool_entries.cpp core/plan/pool_gaps.cpp core/plan/pool_layout.cpp core/plan/prefill_slots.cpp
   core/plan/walk_projection.cpp core/plan/arena_blocks.cpp core/plan/arena_packer.cpp
   core/plan/arena_promotion.cpp core/plan/stream_arena.cpp core/plan/stream_arena_check.cpp core/plan/unified_planner.cpp
+  core/plan/batch_schedule.cpp core/plan/bound_pass.cpp core/plan/heat_check.cpp core/plan/idle_states.cpp
+  core/plan/in_flight.cpp core/plan/layout_choice.cpp core/plan/layout_prices.cpp core/plan/layout_times.cpp
+  core/plan/plan_request.cpp core/plan/planner_layouts.cpp core/plan/reply_objective.cpp core/plan/round_choice.cpp
   core/plan/request_walk.cpp core/plan/decode_facts.cpp core/plan/decode_residency.cpp
   core/plan/decode_host_copies.cpp core/plan/decode_dense_paths.cpp core/plan/decode_cold_experts.cpp
-  core/plan/decode_round_price.cpp core/plan/decode_layout.cpp core/plan/decode_search.cpp
+  core/plan/decode_layout.cpp core/plan/decode_search.cpp
   core/plan/move_in_source.cpp core/plan/plan_contents.cpp core/plan/prefill_pricer.cpp
   core/plan/prefill_by_hand.cpp core/plan/prefill_home_pool.cpp core/plan/prefill_stay_home.cpp
   core/plan/prefill_shapes.cpp core/plan/prefill_search.cpp core/plan/prefill_layout.cpp

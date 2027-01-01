@@ -77,6 +77,7 @@
 #include "models/common/model_tree_builder.h"
 #include "tests/common/check.h"
 #include "tests/common/layer_workspaces.h"
+#include "tests/common/routed_step_work.h"
 
 using namespace flyx;
 using namespace flyx::plan;
@@ -200,10 +201,7 @@ struct MoeRig {
       ++builds;
       return m;
     };
-    req.estimate_step_work = [](const ResourceManifest& m, int s, int rows, int64_t ctx) {
-      (void)rows;
-      return estimate_manifest_step_work(m, s, ctx);
-    };
+    req.estimate_step_work = test::routed_step_work(sh.top_k);
     req.state.budgets.device_bytes = 12 * kGiB;
     req.state.budgets.pinned_bytes = 10 * kGiB;
     req.state.budgets.ram_bytes = 28 * kGiB;
@@ -257,14 +255,10 @@ uint64_t walk_hash(const WalkResult& r) {
                      r.host_bytes_ever_needed, r.host_peak_bytes, r.host_pageable_peak_bytes, r.pageable_bytes,
                      r.private_pageable_bytes, r.other_phase_host_bytes, r.stage_ring_bytes, r.stream_arena_bytes,
                      r.carried_prefill_bytes, r.peak_streamed_bytes, r.peak_transient_bytes,
-                     r.arena_packing_waste_bytes, r.arena_peak_bytes, r.held_peak_bytes, r.pageable_stage_bytes,
-                     r.vmm_map_calls_total, r.vmm_unmap_calls_total, r.vmm_access_calls_total,
-                     r.vmm_mapped_granules_total, r.vmm_unmapped_granules_total, r.vmm_access_granules_total})
+                     r.arena_packing_waste_bytes, r.held_peak_bytes, r.pageable_stage_bytes})
     h = mix(h, v);
-  h = mix(mix(mix(mix(h, uint64_t(r.peak_step)), uint64_t(r.host_peak_step)), uint64_t(r.arena_peak_step)),
-          uint64_t(r.held_peak_step));
+  h = mix(mix(h, uint64_t(r.peak_step)), uint64_t(r.host_peak_step));
   for (uint64_t v : r.host_peak_by_kind) h = mix(h, v);
-  h = mixd(mixd(h, r.stage_ms_total), r.vmm_overhead_total_ms);
   h = pieces_hash(pieces_hash(h, r.stage_before_first), r.pull_before_first);
   h = mix(h, r.resident_spans.size());
   for (const Piece& p : r.resident_spans) h = mix(mix(mix(h, uint64_t(p.object)), p.bytes), p.offset);
@@ -275,12 +269,8 @@ uint64_t walk_hash(const WalkResult& r) {
             g.repull_d2h);
   for (const StepWalk& w : r.steps) {
     for (uint64_t v : {w.resident_bytes, w.lent_bytes, w.streamed_bytes, w.prefetch_bytes, w.workspace_bytes,
-                       w.live_bytes, w.arena_live_bytes, w.held_bytes, w.h2d_before, w.d2h_after, w.host_read_bytes,
-                       w.streamed_padding_bytes, uint64_t(w.vmm_map_calls), uint64_t(w.vmm_unmap_calls),
-                       uint64_t(w.vmm_access_calls), uint64_t(w.vmm_mapped_granules),
-                       uint64_t(w.vmm_unmapped_granules), uint64_t(w.vmm_access_granules)})
+                       w.live_bytes, w.h2d_before, w.d2h_after, w.host_read_bytes, w.streamed_padding_bytes})
       h = mix(h, v);
-    h = mixd(mixd(h, w.stage_ms), w.vmm_overhead_ms);
     h = pieces_hash(h, w.stage);
     h = pieces_hash(h, w.pull_for_next);
     h = pieces_hash(h, w.allocate);
@@ -456,7 +446,7 @@ void test_active_state_bytes_match_reference() {
 // staged-piece chains) leave it as it is, and any change to what they return changes it.  Among those results, a
 // detailed walk of a manifest broken in two ways names a missing object before a bad range, and a weight kept off the
 // device counts its host copy whether a step pulls it or none does.
-constexpr uint64_t kWalkDigest = 0x71fa7fc2fa1a516full;
+constexpr uint64_t kWalkDigest = 0x8f6b739e4f9a0d01ull;
 
 uint64_t mix_float(uint64_t h, double d) {
   const float f = float(d);  // a platform's last bit of a double never reaches the digest
@@ -473,14 +463,10 @@ uint64_t walk_int_hash(const WalkResult& r) {
                      r.host_bytes_ever_needed, r.host_peak_bytes, r.host_pageable_peak_bytes, r.pageable_bytes,
                      r.private_pageable_bytes, r.other_phase_host_bytes, r.stage_ring_bytes, r.stream_arena_bytes,
                      r.carried_prefill_bytes, r.peak_streamed_bytes, r.peak_transient_bytes,
-                     r.arena_packing_waste_bytes, r.arena_peak_bytes, r.held_peak_bytes, r.pageable_stage_bytes,
-                     r.vmm_map_calls_total, r.vmm_unmap_calls_total, r.vmm_access_calls_total,
-                     r.vmm_mapped_granules_total, r.vmm_unmapped_granules_total, r.vmm_access_granules_total})
+                     r.arena_packing_waste_bytes, r.held_peak_bytes, r.pageable_stage_bytes})
     h = mix(h, v);
-  h = mix(mix(mix(mix(h, uint64_t(r.peak_step)), uint64_t(r.host_peak_step)), uint64_t(r.arena_peak_step)),
-          uint64_t(r.held_peak_step));
+  h = mix(mix(h, uint64_t(r.peak_step)), uint64_t(r.host_peak_step));
   for (uint64_t v : r.host_peak_by_kind) h = mix(h, v);
-  h = mix_float(mix_float(h, r.stage_ms_total), r.vmm_overhead_total_ms);
   h = pieces_hash(pieces_hash(h, r.stage_before_first), r.pull_before_first);
   h = mix(h, r.resident_spans.size());
   for (const Piece& p : r.resident_spans) h = mix(mix(mix(h, uint64_t(p.object)), p.bytes), p.offset);
@@ -492,12 +478,9 @@ uint64_t walk_int_hash(const WalkResult& r) {
             g.repull_d2h);
   for (const StepWalk& w : r.steps) {
     for (uint64_t v : {w.resident_bytes, w.lent_bytes, w.streamed_bytes, w.prefetch_bytes, w.workspace_bytes,
-                       w.live_bytes, w.arena_live_bytes, w.held_bytes, w.h2d_before, w.d2h_after, w.host_read_bytes,
-                       w.streamed_padding_bytes, uint64_t(w.vmm_map_calls), uint64_t(w.vmm_unmap_calls),
-                       uint64_t(w.vmm_access_calls), uint64_t(w.vmm_mapped_granules),
-                       uint64_t(w.vmm_unmapped_granules), uint64_t(w.vmm_access_granules), uint64_t(w.live.size())})
+                       w.live_bytes, w.h2d_before, w.d2h_after, w.host_read_bytes, w.streamed_padding_bytes,
+                       uint64_t(w.live.size())})
       h = mix(h, v);
-    h = mix_float(mix_float(h, w.stage_ms), w.vmm_overhead_ms);
     for (const auto* list : {&w.stage, &w.pull_for_next, &w.allocate, &w.release, &w.write_back, &w.release_host})
       h = pieces_hash(h, *list);
   }
@@ -508,8 +491,8 @@ uint64_t timing_hash(const PassTiming& t) {
   uint64_t h = mix(t.valid, str_hash(t.error.c_str()));
   if (!t.valid) return h;
   for (double v : {t.total_ms, t.compute_total_ms, t.exposed_transfer_total_ms, t.startup_stall_ms, t.h2d_total_ms,
-                   t.d2h_total_ms, t.stage_total_ms, t.vmm_pass_total_ms, t.vmm_publish_ms, t.pass_ms,
-                   t.decode_copy_back_ms, t.kv_reload_ms, t.transition_vmm_ms, t.ttft_ms, t.hosted_read_total_ms})
+                   t.d2h_total_ms, t.stage_total_ms, t.pass_ms, t.decode_copy_back_ms, t.kv_reload_ms,
+                   t.transition_vmm_ms, t.ttft_ms, t.hosted_read_total_ms})
     h = mix_float(h, v);
   for (uint64_t v : {t.decode_only_weight_bytes, t.tail_overlapped_decode_bytes, t.non_overlappable_pinned_bytes,
                      t.non_overlappable_pageable_bytes, t.kv_reload_bytes, t.stage_bytes_total,
@@ -517,7 +500,7 @@ uint64_t timing_hash(const PassTiming& t) {
     h = mix(h, v);
   for (const StepTiming& st : t.steps) {
     h = mix(h, uint64_t(st.step_index));
-    for (double v : {st.compute_ms, st.h2d_ms, st.d2h_ms, st.stage_ms, st.vmm_ms, st.exposed_transfer_ms, st.step_ms,
+    for (double v : {st.compute_ms, st.h2d_ms, st.d2h_ms, st.stage_ms, st.exposed_transfer_ms, st.step_ms,
                      st.comp_start_ms, st.comp_end_ms, st.pull_start_ms, st.pull_end_ms, st.stage_start_ms,
                      st.stage_end_ms, st.wb_end_ms, st.hosted_read_ms})
       h = mix_float(h, v);
@@ -688,11 +671,16 @@ RandomCase random_case(Rng& rng) {
   WalkOptions& opt = c.opt;
   opt.detail = rng.pct(15);
   opt.held_granule_bytes = rng.pct(50) ? 65536 : 2 * kMiB;
-  if (rng.pct(40)) opt.vmm = VmmCostModel{opt.held_granule_bytes, 0.01, 0.02, 0.003};
-  opt.stage_bw_bytes_per_ms = rng.pct(50) ? 12.0e6 : 0.0;
-  opt.include_lent_in_arena = rng.pct(30);
-  opt.include_workspace_in_arena = rng.pct(80);
-  opt.carried_prefill_bytes = rng.pct(20) ? rng.below(4 * kMiB) : 0;
+  opt.decode = rng.pct(30);
+  if (opt.decode) {  // as a round's plan is: no workspace, and nothing lent that the pool holds
+    for (auto& s : c.m.steps) s.workspace_bytes = 0;
+    for (const auto& o : c.m.objects) {
+      if (wp.keep[size_t(o.id)] == Keep::lent && !interfaces::lives_in_decode_seq_allocation(o.kind, o.owner.kind))
+        wp.keep[size_t(o.id)] = Keep::streamed;
+    }
+  } else if (rng.pct(20)) {
+    opt.carried_prefill_bytes = rng.below(4 * kMiB);
+  }
   return c;
 }
 
@@ -1541,7 +1529,7 @@ void test_dflash2_host_codebooks_placement() {
           "tight VRAM: offloading DFlash2 selector codebooks reclaims >= 200 MiB for hot target experts");
   }
 
-  // 2. Tight VRAM with knapsack DP fallback (force_host_compute): same host_read placement for selector codebooks.
+  // 2. Tight VRAM, the cold experts asked onto the CPU: same host_read placement for selector codebooks.
   {
     UnifiedPlanner planner;
     PlanRequest sr = sparse_rig->req;
@@ -1551,12 +1539,12 @@ void test_dflash2_host_codebooks_placement() {
     sr.work.rows = 8;
     sr.work.pos_begin = 2048;
     const UnifiedPlan sp = planner.solve_decode_layout(sr, sr.work.post_ctx(), /*use_cache=*/false);
-    check(sp.ok && sp.manifest, "tight VRAM DP-fallback DFlash2 decode plan ok: " + sp.error);
+    check(sp.ok && sp.manifest, "tight VRAM, CPU experts: DFlash2 decode plan ok: " + sp.error);
     const int p0 = find_part(*sp.manifest, 0), p3 = find_part(*sp.manifest, 3);
     check(p0 >= 0 && p3 >= 0 && sp.walk_plan.keep[size_t(p3)] == Keep::host_read &&
               sp.walk_plan.host_tier[size_t(p3)] == FLYX_RES_HOST_PINNED &&
               sp.walk_plan.keep[size_t(p0)] == Keep::resident,
-          "tight VRAM DP-fallback: selector codebooks in pinned Keep::host_read, dense shared part resident");
+          "tight VRAM, CPU experts: selector codebooks in pinned Keep::host_read, dense shared part resident");
   }
 
   // 3. Ample VRAM budget: selector codebooks stay GPU-resident automatically (no hardcoded host placement).
@@ -1941,12 +1929,11 @@ void test_idle_drafter_lends_cache_slots() {
   check(std::abs(seed.exec_ms - traded.exec_ms) < 1e-9, "idle drafter: the target still has the same cache capacity");
 }
 
-// An MTP's own routed experts (an expert layer past the target's, which only its draft round reads) in the knapsack
-// fallback (a forced CPU split, which the search leaves to it): valued at the experts a row routes to by its MoE node,
-// as the search values them.  The model's 8 layers route to 2 of 32 experts, the MTP to 8 of 32: a round's rows touch
-// more of the MTP's than of a layer's, so on a device that holds part of the experts the MTP's come first, and at
-// draft share 0 none of them is held.
-void test_drafter_experts_in_the_fallback() {
+// An MTP's own routed experts (an expert layer past the target's, which only its draft round reads) where the user asks
+// the cold experts onto the CPU: valued at the experts a row routes to by its MoE node.  The model's 8 layers route to
+// 2 of 32 experts, the MTP to 8 of 32: a round's rows touch more of the MTP's than of a layer's, so on a device that
+// holds part of the experts the MTP's come first, and at draft share 0 none of them is held.
+void test_drafter_experts_by_their_own_routes() {
   MoeShape sh;
   sh.layers = 8;
   sh.experts = 32;
@@ -1995,14 +1982,15 @@ void test_drafter_experts_in_the_fallback() {
   const PlanRequest drafting = request(1.0), plain = request(0.0);
   const UnifiedPlan one = planner.solve_decode_layout(drafting, drafting.work.post_ctx(), /*use_cache=*/false);
   const UnifiedPlan zero = planner.solve_decode_layout(plain, plain.work.post_ctx(), /*use_cache=*/false);
-  check(one.ok && one.manifest && zero.ok && zero.manifest, "fallback: both shares solved: " + one.error + zero.error);
+  check(one.ok && one.manifest && zero.ok && zero.manifest,
+        "CPU experts: both shares solved: " + one.error + zero.error);
   if (!one.manifest || !zero.manifest) return;
   const double mtp = held_share(one, true), layers = held_share(one, false);
   check(mtp == 1.0 && layers > 0.0 && layers < 1.0,
-        "fallback, share 1: the MTP's experts, top-8, held before the layers' top-2 (" + std::to_string(mtp) +
+        "CPU experts, share 1: the MTP's experts, top-8, held before the layers' top-2 (" + std::to_string(mtp) +
             " of the MTP's, " + std::to_string(layers) + " of the layers')");
   check(held_share(zero, true) == 0.0 && held_share(zero, false) > layers,
-        "fallback, share 0: none of the MTP's held, their room to the layers' (" +
+        "CPU experts, share 0: none of the MTP's held, their room to the layers' (" +
             std::to_string(held_share(zero, false)) + ")");
 }
 
@@ -2267,7 +2255,7 @@ uint64_t settled_digest(UnifiedPlan p) {
   for (LayerResidency2D& l : p.layers) std::sort(l.resident_expert_ids.begin(), l.resident_expert_ids.end());
   return plan_hash(p);
 }
-// Less the price too, which a settled layout keeps from the position that solved it.
+// Less the price too, which a settled layout keeps from the heat that solved it.
 uint64_t settled_layout_digest(UnifiedPlan p) {
   p.exec_ms = p.total_cost_ms = 0.0;
   return settled_digest(std::move(p));
@@ -2320,7 +2308,8 @@ void test_settled_decode_layout() {
           "settled decode layout: another session's request is answered from it");
     UnifiedPlanner fresh;
     const UnifiedPlan solved = solve(fresh, session, 8 * kGiB, last.resident_keys);
-    check(fresh.decode_layout_reuses() == 0 && solved.ok && settled_digest(again) == settled_digest(solved),
+    check(fresh.decode_layout_reuses() == 0 && solved.ok &&
+              settled_layout_digest(again) == settled_layout_digest(solved),
           "settled decode layout: the plan a planner without it solves");
     check(again.manifest_req.session_id == session && again.layout_hash != last.layout_hash &&
               !(again.resident_keys == last.resident_keys),
@@ -2339,7 +2328,8 @@ void test_settled_decode_layout() {
     const UnifiedPlan again = solve(planner, session, 8 * kGiB, last.resident_keys, pos);
     UnifiedPlanner fresh;
     check(planner.decode_layout_reuses() == reuses + (session - 20) &&
-              settled_digest(again) == settled_digest(solve(fresh, session, 8 * kGiB, last.resident_keys, pos)),
+              settled_layout_digest(again) ==
+                  settled_layout_digest(solve(fresh, session, 8 * kGiB, last.resident_keys, pos)),
           "settled decode layout: each context bucket keeps its own");
   }
 
@@ -2358,7 +2348,8 @@ void test_settled_decode_layout() {
   const UnifiedPlan larger = solve(planner, 12, 9 * kGiB, last.resident_keys);
   UnifiedPlanner fresh;
   check(planner.decode_layout_reuses() == reuses + 2 &&
-            settled_digest(larger) == settled_digest(solve(fresh, 12, 9 * kGiB, last.resident_keys)),
+            settled_layout_digest(larger) ==
+                settled_layout_digest(solve(fresh, 12, 9 * kGiB, last.resident_keys)),
         "settled decode layout: a larger budget is answered from it as a planner without it solves");
   planner.clear_cache();
   check(solve(planner, 11, 7 * kGiB, {}).ok && planner.decode_layout_reuses() == reuses + 2,
@@ -2644,9 +2635,8 @@ void test_heat_gap_skips_expert_cache_layers() {
                                              std::to_string(free.saving_per_round_ms) + " ms)");
 }
 
-// Where a native indexer's K/V lives beside an expert cache.  Hosting it leaves the device more experts, whose misses the
-// price draws anew each round while the cache keeps the last rounds' experts: the K/V goes to host memory where its
-// reads there are cheap, and stays on the device where hosting would win by those priced misses alone.
+// Where a native indexer's K/V lives beside an expert cache: where a round is priced lower, its reads of the K/V in
+// host memory against the experts the device holds in its stead.
 void test_native_kv_place_beside_expert_cache() {
   struct Solved {
     int share;
@@ -2662,6 +2652,11 @@ void test_native_kv_place_beside_expert_cache() {
     rig.req.state.expert_cache = true;
     const auto solve = [&] { return UnifiedPlanner().solve_decode_layout(rig.req, rig.req.work.post_ctx()); };
     const UnifiedPlan p = solve();
+    rig.req.work.pos_begin += 2000;
+    const UnifiedPlan later = solve();
+    check(later.exec_ms == p.exec_ms && kv_on_device(later) == kv_on_device(p),
+          "native K/V beside an expert cache: one answer for every position a layout serves");
+    rig.req.work.pos_begin -= 2000;
     rig.req.work.force_kv_indexed = false;
     const UnifiedPlan device = solve();
     check(p.ok && device.ok && kv_on_device(device) && !p.expert_cache_layers.empty(),
@@ -2676,17 +2671,14 @@ void test_native_kv_place_beside_expert_cache() {
   // A hosted round is a constant and its K/V's read, the part 1 / share of one time.
   const double read_ms = (before.ms - last.ms) / (1.0 / before.share - 1.0 / last.share);
   const double rest_ms = last.ms - read_ms / last.share;
-  const int kept = int(std::count_if(all.begin(), all.end(), [&](const Solved& s) {
-    return !s.hosted && rest_ms + read_ms / s.share < s.device_ms;
-  }));
-  check(kept > 0, "native K/V beside an expert cache: a hosted layout priced lower by its misses alone is not taken");
+  for (const Solved& s : all)
+    check(s.hosted == (rest_ms + read_ms / s.share < s.device_ms) && s.ms <= s.device_ms,
+          "native K/V beside an expert cache: hosted where that is cheaper, one read in " + std::to_string(s.share));
 }
 
 // After a prompt the cache may still hold either half of every layer. Its capacity and the measured
 // routes are the same: which experts need filling first must not decide where steady rounds read K/V.
 void test_native_kv_place_after_cache_exchanges() {
-  check(expert_touch_probability(0.5, 2, 1) == 1.0 && expert_touch_probability(0.5, 1, 2) == 0.75,
-        "routing can repeat experts across rows but not within a row");
   MoeRig rig(expert_cache_moe());
   expert_cache_round(rig);
   rig.req.build_manifest = [&](const ManifestRequest& mr) { return native_indexed(rig.manifest(mr), 32); };
@@ -2732,9 +2724,8 @@ void test_settled_decode_layout_guards() {
     const UnifiedPlan later = c.solve(planner, 4, 3900);
     const UnifiedPlan solved = c.solve_fresh(4, 3900);
     check(first.ok && planner.decode_layout_reuses() == 1 &&
-              settled_layout_digest(later) == settled_layout_digest(solved) && later.exec_ms == first.exec_ms &&
-              later.total_cost_ms == first.total_cost_ms && solved.exec_ms != first.exec_ms,
-          "settled decode layout: another position of its context bucket, at the price of the one that solved it");
+              settled_digest(later) == settled_digest(solved) && later.exec_ms == first.exec_ms,
+          "settled decode layout: another position of its context bucket, at the same price");
   }
   {
     // A fixed tier's pageable host copy changes the host copies decode keeps.
@@ -2792,11 +2783,10 @@ void test_settled_decode_layout_guards() {
           "settled decode layout: a layout with a native indexer's K/V in host memory is not settled");
   }
   {
-    // Over a link faster than device memory the K/V read whole in place costs less late in a bucket, where the
-    // device's reads have grown: a layout whose K/V stays on the device by one position's prices is solved at another.
-    // The device reads the K/V the position sees (as the engine's step work model prices it), the previous layout
-    // hosted the K/V, and every weight's host copy is pageable (over such a link one read in place saves a round
-    // nothing).
+    // Over a link faster than device memory the K/V read whole in place costs less than on the device, and more so the
+    // more of it a round reads: early in a bucket and late in it, the layout is the one for the bucket's end.  The
+    // device reads the K/V the position sees (as the engine's step work model prices it), the previous layout hosted
+    // the K/V, and no weight's host copy is pinned (over such a link one read in place costs a round nothing).
     SettledCase c(Kv::native_indexer, /*native_read_share=*/1);
     c.rig.hw.host_read_bytes_per_ms = 5.0 * c.rig.hw.gpu_hbm_bytes_per_ms;
     c.rig.req.estimate_step_work = [](const ResourceManifest& m, int s, int, int64_t ctx) {
@@ -2810,17 +2800,16 @@ void test_settled_decode_layout_guards() {
     for (const interfaces::ResourceObject& o : plain.manifest->objects)
       if (is_weight_object_kind(o.kind)) weights.insert(o.key);
     const auto held = [&](PlanRequest& r) {
-      r.state.host_tiers_fixed = true;
-      r.state.fixed_host_pageable_keys = weights;
+      r.state.pageable_weights_only = true;
       r.state.prev_decode_resident_keys = weights;
     };
     UnifiedPlanner planner;
     const UnifiedPlan early = c.solve(planner, 3, 1, held);
     const UnifiedPlan late = c.solve(planner, 4, 3900, held);
     const UnifiedPlan late_solved = c.solve_fresh(4, 3900, held);
-    check(holds_every_weight(early) && kv_on_device(early) && !kv_on_device(late_solved) &&
+    check(holds_every_weight(early) && !kv_on_device(early) && early.exec_ms == late.exec_ms &&
               settled_digest(late) == settled_digest(late_solved),
-          "settled decode layout: a native indexer's K/V placed by one position's prices is solved at another");
+          "settled decode layout: a native indexer's K/V is placed alike at every position of a bucket");
   }
 }
 
@@ -2849,7 +2838,6 @@ void test_shared_pool_repack_beats_stay_home() {
   dr.state.budgets.device_bytes = 2200 * kMiB;
   dr.state.budgets.pinned_bytes = 4 * kGiB;
   dr.state.budgets.ram_bytes = 12 * kGiB;
-  dr.state.vmm_cost = rig.hw.vmm;
   dr.work.is_decode_round = true;
   dr.work.rows = 1;
   dr.work.pos_begin = 1;
@@ -3303,7 +3291,6 @@ void test_stay_home_places_the_arena_in_the_bound_pool() {
   dr.state.budgets.device_bytes = 2200 * kMiB;
   dr.state.budgets.pinned_bytes = 4 * kGiB;
   dr.state.budgets.ram_bytes = 12 * kGiB;
-  dr.state.vmm_cost = rig.hw.vmm;
   dr.work.is_decode_round = true;
   dr.work.rows = 1;
   dr.work.pos_begin = 1;
@@ -3380,12 +3367,6 @@ void test_bound_pass_width_quotes() {
   sh.top_k = 10;
   sh.expert_bytes_per_layer = 128 * 12 * kMiB;  // 12 MiB an expert
   MoeRig rig(sh);
-  // The routed experts a row, which the pageable stage's price reads (price_bound_pass_stage).
-  rig.req.estimate_step_work = [k = sh.top_k](const ResourceManifest& m, int s, int, int64_t ctx) {
-    StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);
-    w.moe_top_k = k;
-    return w;
-  };
   rig.req.state.budgets.device_bytes = 12 * kGiB;
   rig.req.work.rows = 1;
   rig.req.work.pos_begin = 4096;
@@ -3471,11 +3452,6 @@ void test_bound_pass_room_keeps_full_context_sessions() {
   sh.top_k = 10;
   sh.expert_bytes_per_layer = 128 * 12 * kMiB;
   MoeRig rig(sh);
-  rig.req.estimate_step_work = [k = sh.top_k](const ResourceManifest& m, int s, int, int64_t ctx) {
-    StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);
-    w.moe_top_k = k;
-    return w;
-  };
   rig.req.state.budgets.device_bytes = 64 * kGiB;
   rig.req.state.decode_budgets = rig.req.state.budgets;
   rig.req.work.rows = 1;
@@ -3642,16 +3618,16 @@ void test_layout_round_prices() {
   // The target's share of a round of `rows` rows on `p`, by the rounds' heat and CPU MLP fits and the cache layers
   // `cache`.
   const auto target = [&](const UnifiedPlan& p, const LayoutRounds& r, int rows, const std::vector<int>& cache = {}) {
+    const ExpertGroupShares shares(*p.manifest, r.heat);
     DecodeRoundModel model;
     model.manifest = p.manifest.get();
     model.walk = &p.walk_plan;
-    model.locations = &p.object_locations;
     model.estimate = r.estimate;
-    model.heat = r.heat;
+    model.shares = &shares;
     model.speeds = r.speeds;
     model.dense_cpu = r.dense_cpu;
     model.cache_layers = &cache;
-    return price_decode_round(model, rows, kContext).ms;
+    return price_decode_round(model, rows, kContext);
   };
   const auto close_to = [](double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); };
   const auto price = [&](const LayoutRounds& r, const UnifiedPlan& p, int sessions = 1) {
@@ -3725,11 +3701,11 @@ void test_layout_round_prices() {
   // routes the rows to the first group, fewer distinct experts read; a cache on the layer, with no heat, reads its
   // experts from device memory.  Each changes the price of a lookup round's 16 rows.
   UnifiedPlan on_host = layout_of({16, 32, 512}, Experts::target);
-  on_host.object_locations.assign(on_host.manifest->objects.size(), ObjectLocation::resident);
+  on_host.walk_plan.compute_target.assign(on_host.manifest->objects.size(), FLYX_RES_COMPUTE_GPU);
   for (const ResourceObject& o : on_host.manifest->objects) {
     if (o.kind != ObjectKind::expert_group && o.kind != ObjectKind::dense_weights) continue;
     on_host.walk_plan.keep[size_t(o.id)] = Keep::host_read;
-    if (o.kind == ObjectKind::dense_weights) on_host.object_locations[size_t(o.id)] = ObjectLocation::host_compute;
+    if (o.kind == ObjectKind::dense_weights) on_host.walk_plan.compute_target[size_t(o.id)] = FLYX_RES_COMPUTE_CPU;
   }
   std::vector<DenseCpuFit> fits(1);
   fits[0].physical_layer = 0;
@@ -3758,7 +3734,7 @@ void test_layout_round_prices() {
   check(heat.has_signal(0) && lookups_read(hot, {}) && target(on_host, hot, 16) < run_on_cpu,
         "round prices: the expert heat, fewer distinct experts read where the routes are skewed");
   check(lookups_read(on_cpu, cached) && target(on_host, on_cpu, 16, cached) < run_on_cpu,
-        "round prices: the cache layers, a cached layer's experts read from device memory");
+        "round prices: the cache layers, most of a cached layer's experts read from device memory");
 
   // The least a draft step reads (8 MiB, 1/64 ms) for a drafter of 1 MiB, and the bytes the model's description
   // states (256 MiB, 0.5 ms) for a manifest with no drafter's weights.
@@ -4699,7 +4675,7 @@ void test_sessions_weighing_with_drafter() {
   UnifiedPlanner turns;
   loaded(turns);
   const ReplyClass dear = turns.decode_round().cls;
-  int session_moves = 0, found = -1, back = 0;
+  int session_moves = 0, found = -1, back = 0, moved_back = 0;
   constexpr int kTurns = 400;
   for (int n = 0; n < kTurns; ++n) {
     const PreparedLayout& at = turns.prepared_layouts()[size_t(turns.entered_layout())];
@@ -4709,12 +4685,15 @@ void test_sessions_weighing_with_drafter() {
     const DecodedMix mix = timed(at, two_together ? enough : 5.0 * enough, in_dear ? 3.0 : 1.0);
     const DecodeHomeChoice c = weigh_on(turns, mix, two_together ? 2 : 1);
     session_moves += found < 0 && c.taken;
+    moved_back += found >= 0 && c.taken && turns.decode_round().cls == dear;
   }
   check(session_moves >= 3 && found > 0 && found < 40,
         "sessions in turn: after " + std::to_string(session_moves) +
             " moves between their layouts, the class that runs as priced is tried at turn " + std::to_string(found));
   check(back < kTurns / 10, "  and kept, whatever sessions decode: " + std::to_string(back) + " of " +
                                 std::to_string(kTurns) + " turns in the slower one after that");
+  check(moved_back == 0, "  nor does a change of sessions ever go back to it by its prices: " +
+                             std::to_string(moved_back) + " moves did");
 
   // The same move where the layout to move to is refused.
   UnifiedPlanner refuses;
@@ -4912,7 +4891,7 @@ int main(int argc, char** argv) {
   test_layout_move_lays_out_cpu_mlps();
   test_drafter_weights_by_draft_share();
   test_idle_drafter_lends_cache_slots();
-  test_drafter_experts_in_the_fallback();
+  test_drafter_experts_by_their_own_routes();
   test_sequential_drafter_steps_priced_a_draft();
   test_drafter_picks_priced_through_the_target_head();
   test_what_a_layout_holds();

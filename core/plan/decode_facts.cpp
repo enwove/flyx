@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/interfaces/op_sizing.h"
 #include "core/plan/decode_layout.h"
 #include "core/plan/decode_round_cost.h"
 #include "core/plan/manifest_objects.h"
@@ -85,17 +86,11 @@ DecodeProblem::DecodeProblem(const PlanRequest& request, int64_t post_ctx)
       budgets(req.state.decode_budgets.value_or(req.state.budgets)),
       walk(state_walk_options(req.state, /*phase=*/1)),
       indexer(req.work.kv_indexer.value_or(interfaces::KvIndexerSpec{})),
-      selected_tokens(indexer.expected_selected_tokens(context)),
       rates(req.speeds && req.speeds->valid() ? *req.speeds : default_rates()),
+      index_scan_ms(kv_index_scan_ms(indexer, rates)),
       stage_bytes_per_ms((req.speeds ? *req.speeds : default_rates()).staging_bytes_per_ms()),
       cpu_backend(req.speeds && req.speeds->is_cpu_backend),
       unlimited_device(budgets.device_bytes == 0 || cpu_backend) {}
-
-double DecodeProblem::index_scan_ms() const {
-  if (indexer.fixed_scan_overhead_ms > 0.0) return indexer.fixed_scan_overhead_ms;
-  if (req.speeds && req.speeds->kv_index_scan_overhead_ms > 0.0) return req.speeds->kv_index_scan_overhead_ms;
-  return std::max(0.05, rates.gpu_launch_overhead_ms * 4.0);
-}
 
 DecodeFacts::DecodeFacts(const DecodeProblem& p, std::shared_ptr<const ResourceManifest> m, bool kv_indexed)
     : manifest(std::move(m)), problem_(p) {
@@ -152,7 +147,7 @@ void DecodeFacts::read_cache_gains() {
     std::vector<double> touch;
     touch.reserve(ids.size());
     for (int id : ids)
-      touch.push_back(expert_touch_probability(share[size_t(id)], top_k, target ? problem_.rows : 1));
+      touch.push_back(interfaces::op_sizing::expert_touch(share[size_t(id)], 1, top_k, target ? problem_.rows : 1));
     auto& gains = cache_gains[layer];
     gains = cache_slot_gains(touch);
     for (double& gain : gains) gain *= reads;
@@ -221,7 +216,7 @@ void DecodeFacts::read_weights() {
   for (const ResourceObject& o : m.objects)
     if (o.kind == ObjectKind::expert_group) share[size_t(o.id)] = shares->share(o);
   has_heat = (heat && heat->has_any_signal()) ||
-             std::any_of(experts.begin(), experts.end(), [&](const auto& kv) { return shares->has_prior(kv.first); });
+             std::any_of(experts.begin(), experts.end(), [&](const auto& kv) { return shares->known(kv.first); });
   for (const auto& [layer, ids] : experts)
     if (takes_expert_cache(problem_, m, layer, ids)) cacheable_layers.insert(layer);
 }
@@ -295,32 +290,21 @@ void DecodeFacts::read_step_costs() {
             gemm_row * double(m.objects[size_t(u.object)].bytes) / double(dense_bytes);
     }
   }
-  const HardwareSpeeds* sp = problem_.req.speeds;
-  const double launch_ms = !sp || sp->is_cpu_backend ? 0.0 : std::max(sp->gpu_launch_overhead_ms, 0.004);
-  graph_segment_ms = 2.0 * launch_ms;
-  if (launch_ms <= 0.0) return;
+  if (!problem_.req.speeds) return;
   int64_t launches = 0;
-  for (const StepWorkEstimate& w : step_work) launches += 2ll * std::max(w.launch_count, 1);
-  if (problem_.rows > 1) launches += int64_t(problem_.rows) * 12ll;
-  graph_loss_ms = double(launches) * launch_ms;
+  for (const StepWorkEstimate& w : step_work) launches += std::max(w.launch_count, 1);
+  launch = round_launch_costs(*problem_.req.speeds, launches, problem_.rows);
 }
 
 StepWorkEstimate DecodeFacts::work_at(size_t step, int rows) const {
   const PlanRequest& req = problem_.req;
-  return req.estimate_step_work ? req.estimate_step_work(*manifest, int(step), rows, problem_.context)
-                                : estimate_manifest_step_work(*manifest, int(step), problem_.context);
+  return req.estimate_step_work ? req.estimate_step_work(*manifest, int(step), rows, problem_.bucket_end)
+                                : estimate_manifest_step_work(*manifest, int(step), problem_.bucket_end);
 }
 
 int DecodeFacts::visits_of(int layer) const {
   const auto it = layer_visits.find(layer);
   return it == layer_visits.end() ? 1 : std::max(1, it->second);
-}
-
-double DecodeFacts::route_share(const ResourceObject& o) const {
-  if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer) return 0.0;
-  const int total = shares->total(o.owner.index);
-  if (total <= 0) return 0.0;
-  return has_heat ? share[size_t(o.id)] : double(std::max<uint32_t>(o.expert_count, 1)) / double(total);
 }
 
 // The model's top_k: its layer step's work states it, else the model tree's MoE node (a drafter's own routed layer's),

@@ -4556,7 +4556,6 @@ const flyx_backend_api kApi = {
     vision_room,
     nullptr,  // host_pinned: it pins no memory for a device
     router_hits,
-    nullptr,  // prefill_workspace: CPU reference does not quote a GPU workspace
     nullptr,  // startup_measure_event_overhead
     nullptr,  // startup_measure_pcie
     nullptr,  // backend_abilities

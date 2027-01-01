@@ -1191,7 +1191,7 @@ struct Refused {
 // budget refused on the way counted in `refused`.
 exec::PreparedStep home_within(Session& s, int at, uint64_t* device_bytes, Refused* refused) {
   Engine& e = *s.engine();
-  if (e.generations() <= 1) e.release_unified_prefill_plans();
+  if (e.generations() <= 1) e.release_unified_prefill_plan();
   exec::LoopContext ctx = e.make_unified_loop_context(s.plan_session_id());
   ctx.snapshot_state = [live = ctx.snapshot_state, device_bytes](const plan::WorkBatch& work) {
     plan::RuntimeStateSnapshot state = live(work);

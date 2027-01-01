@@ -9,7 +9,7 @@
 // unless a pinned budget it cannot meet otherwise moves some to pageable memory.
 //
 // Constraints (walk formulas), in every pass:
-//   held_vram_bytes        = walk.arena_peak_bytes <= budgets.device_bytes
+//   held_vram_bytes        = walk.held_peak_bytes <= budgets.device_bytes
 //   pinned_peak_bytes      = walk.host_peak_bytes  <= budgets.pinned_bytes
 //   private_host_ram_bytes = walk.host_peak_bytes + walk.pageable_bytes <= budgets.ram_bytes
 //
@@ -59,7 +59,6 @@ struct ShapeCandidateSummary {
   double move_in_ms = 0.0;  // the winner's move from the bound layout (included in total_ms)
   double compute_ms = 0.0;
   double exposed_transfer_ms = 0.0;
-  double vmm_pass_ms = 0.0;
   uint64_t held_vram_bytes = 0;
   uint64_t resident_weight_bytes = 0;
   int resident_weight_objects = 0;

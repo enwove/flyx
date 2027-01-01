@@ -14,7 +14,7 @@
 #include "core/plan/key_set.h"
 #include "core/plan/prefill_pricing.h"
 #include "core/plan/resource_walk.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/plan_request.h"
 
 namespace flyx::plan {
 

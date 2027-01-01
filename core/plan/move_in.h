@@ -34,9 +34,8 @@ struct MoveInCost {
   uint64_t d2h_pageable_bytes = 0;  // the same, saved to a pageable host copy (wp.host_pageable / host_tier)
   uint64_t stage_ring_alloc_bytes = 0;  // the pinned stage ring the candidate page-locks before its first pull
                                         // (walk_stage_ring_alloc_bytes); set by the caller, never by count_move_in
-  uint64_t leave_bytes = 0;         // every leaving resident (clean ones only unmap)
-  uint64_t map_granules = 0;        // entering residents' granules (rounding: count_move_in)
-  uint64_t unmap_granules = 0;      // leaving residents' granules
+  uint64_t leave_bytes = 0;         // every leaving resident
+  uint64_t map_granules = 0;        // what the pool grows by: entering bytes past the leaving ones
   uint64_t unknown_bytes = 0;       // weight bytes whose source the snapshot does not cover (kMoveInUnknown)
   int entered_objects = 0;
   int left_objects = 0;
@@ -46,23 +45,20 @@ struct MoveInCost {
   bool estimated = false;
   double ms = 0.0;                  // price_move_in_ms
 };
-// Granule a move-in rounds to: the priced VMM model's, else the walk's held granule.
-uint64_t move_in_granule_bytes(const std::optional<VmmCostModel>& vmm, uint64_t held_granule_bytes);
 
 // Counts the move from `source` (one kMoveIn* code per manifest object; empty: every object unknown) into `wp`, plus
 // `outside` (residents the source holds that the manifest does not name, which every candidate of it retires). Only
 // weight objects move. A resident entering from an absent or unknown source pays a
-// whole H2D from its host tier (wp.host_pageable); one leaving unmaps, and under single_copy also saves itself whole.
-// Granules: with `packed` (shared pre-mapped phase pool), leaving weights do not unmap pool granules and entering
-// weights reuse them, so only net pool growth (`enter > leave`) maps granules; otherwise every object rounds up alone.
+// whole H2D from its host tier (wp.host_pageable); one leaving under single_copy saves itself whole.
+// What enters reuses the pool granules of what leaves, so only the growth maps any.
 // Prices nothing (ms stays 0).
 MoveInCost count_move_in(const interfaces::ResourceManifest& m, const WalkPlan& wp, const std::vector<uint8_t>& source,
-                         const MoveInCost& outside, uint64_t granule_bytes, bool packed);
+                         const MoveInCost& outside, uint64_t granule_bytes);
 
 // Prices a counted move with the HardwareSpeeds transition pricer: entering H2D (pageable through the copy rate) runs
 // beside the leaving D2H (full duplex; pageable D2H through the copy rate, and both pageable directions share the one
-// CPU copy), then the stage ring's pinned allocation, then VMM maps entering granules (map + access) and unmaps
-// leaving ones. Both overloads give the same price for speeds built by build_step_speeds_from_hardware.
+// CPU copy), then the stage ring's pinned allocation, then the pool's growth is mapped (map + access).  Both overloads
+// give the same price for speeds built by build_step_speeds_from_hardware.
 double price_move_in_ms(const MoveInCost& cost, const HardwareSpeeds& speeds);
 double price_move_in_ms(const MoveInCost& cost, const PrefillStepSpeeds& speeds);
 

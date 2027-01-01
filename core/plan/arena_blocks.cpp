@@ -15,13 +15,8 @@ using interfaces::OwnerKind;
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 
-bool keep_in_arena(Keep keep, bool include_lent) {
-  return keep == Keep::streamed || (include_lent && keep == Keep::lent);
-}
-
-bool kind_in_mask(ObjectKind kind, uint32_t mask) {
-  const uint32_t bit = uint32_t(kind);
-  return bit < 32u && (mask & (1u << bit)) != 0u;
+bool keep_in_arena(Keep keep, bool decode) {
+  return keep == Keep::streamed || (keep == Keep::lent && !decode);
 }
 
 // ---- Lifetimes
@@ -68,9 +63,9 @@ class LifetimeReader {
 
  private:
   bool valid(const Piece& p) const { return p.object >= 0 && size_t(p.object) < m_.objects.size(); }
-  // Resident, host-read and (outside a prefill) lent objects have a place of their own.
+  // Resident, host-read and a round's lent objects have a place of their own.
   bool in_arena(const Piece& p) const {
-    return p.bytes > 0 && keep_in_arena(wp_.keep[size_t(p.object)], options_.include_lent) &&
+    return p.bytes > 0 && keep_in_arena(wp_.keep[size_t(p.object)], options_.decode) &&
            kind_in_mask(m_.objects[size_t(p.object)].kind, options_.object_kind_mask);
   }
   const std::string& name(int object) const { return m_.objects[size_t(object)].name; }
@@ -262,8 +257,8 @@ class BlockBuilder {
   BlockBuilder(const ResourceManifest& m, const WalkPlan& wp, const PassLifetimes& pass)
       : m_(m), wp_(wp), pass_(pass) {}
 
-  ArenaBlocks build(bool coalesce_experts, const WalkResult& walk, bool workspace) {
-    sort_into_kinds(coalesce_experts);
+  ArenaBlocks build(const WalkResult& walk, bool workspace) {
+    sort_into_kinds();
     out_.members.reserve(pass_.all.size());
     out_.blocks.reserve(expert_pulls_.size() * 5 / 8 + object_pieces_.size() + (workspace ? walk.steps.size() : 0));
     add_expert_runs();
@@ -275,14 +270,13 @@ class BlockBuilder {
  private:
   const StreamLifetime& lifetime(int id) const { return pass_.all[size_t(id)]; }
 
-  void sort_into_kinds(bool coalesce_experts) {
-    if (coalesce_experts) expert_pulls_.reserve(pass_.all.size());
-    else object_pieces_.reserve(pass_.all.size());
+  void sort_into_kinds() {
+    expert_pulls_.reserve(pass_.all.size());
     for (const StreamLifetime& lt : pass_.all) {
       const ResourceObject& obj = m_.objects[size_t(lt.object)];
       const bool whole_expert_pull = obj.kind == ObjectKind::expert_group && obj.owner.kind == OwnerKind::layer &&
                                      lt.from_pull && lt.slice == 0 && lt.piece_offset == 0;
-      if (coalesce_experts && whole_expert_pull) {
+      if (whole_expert_pull) {
         if (slabs_.rank.empty()) slabs_ = read_expert_slabs(m_, wp_);
         expert_pulls_.push_back({lt.acquire_step, lt.release_step, obj.owner.index, expert_host_tier(wp_, lt.object),
                                  slabs_.rank[size_t(lt.object)], lt.id});
@@ -382,8 +376,8 @@ class BlockBuilder {
 }  // namespace
 
 ArenaBlocks group_into_blocks(const ResourceManifest& m, const WalkPlan& wp, const WalkResult& walk,
-                              const StreamArenaOptions& options, const PassLifetimes& pass, bool workspace) {
-  return BlockBuilder(m, wp, pass).build(options.coalesce_adjacent_experts, walk, workspace);
+                              const StreamArenaOptions& options, const PassLifetimes& pass) {
+  return BlockBuilder(m, wp, pass).build(walk, kind_in_mask(ObjectKind::workspace, options.object_kind_mask));
 }
 
 }  // namespace flyx::plan

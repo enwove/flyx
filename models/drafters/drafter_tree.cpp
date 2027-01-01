@@ -228,7 +228,7 @@ class WeightParts {
       // The routed experts are an expert layer of their own (mtp_routed_experts, paged_drafter_node), else the part's.
       if (!mtp_routed_experts(d, b)) {
         const uint64_t routed = sum({f.gate_up, f.gate, f.up, f.down});
-        unread = routed - rows_of(routed, op_sizing::expected_expert_touch_share(1, f.top_k, f.n_experts));
+        unread = routed - rows_of(routed, op_sizing::expert_touch(1.0, f.n_experts, f.top_k, 1));
         l.bytes += routed;
       }
       // The MLP beside the experts (has_mlp), which the MoE runs on the same rows: a block of this part.

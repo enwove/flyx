@@ -69,7 +69,6 @@ void test_looped_lifetimes_and_alignment() {
 
     {
       plan::StreamArenaOptions aopt;
-      aopt.strategy = plan::StreamArenaStrategy::largest_first;
       const plan::StreamArenaPlan ap = plan::plan_stream_arena(gen.manifest, wp, wr, aopt);
       auto pricing = aopt;
       pricing.optimize_wb_overlap = false;
@@ -298,8 +297,6 @@ void test_walk_masked_arena_parity() {
         "masked walk excludes row_result and includes workspace in stream_arena_bytes");
   check(wr_masked.stream_arena_bytes < wr_unmasked.stream_arena_bytes,
         "masked walk stream_arena_bytes strictly smaller than unmasked");
-  check(wr_masked.arena_peak_bytes == wr_masked.stream_arena_bytes,
-        "masked walk arena_peak_bytes equals unified arena size (no double-counted workspace)");
 
   plan::StreamArenaOptions aopt;
   aopt.object_kind_mask = mask;
@@ -314,7 +311,7 @@ void test_walk_masked_arena_parity() {
   check(wr_masked.stream_arena_bytes == flat.header.stream_arena_bytes,
         "walk stream_arena_bytes equals flattened plan header stream_arena_bytes under restrictive mask");
   check(wr_masked.held_peak_bytes ==
-            test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, mask, plan::kLegacyVmmGranuleBytes),
+            test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, mask, plan::kPoolGranuleBytes),
         "walk held_peak_bytes equals backend publish sim under restrictive mask");
 }
 
@@ -352,18 +349,9 @@ void test_workspace_in_arena_reclaims_temporal_slack() {
              mk("s2", 2, w2, 20 * KiB, 160 * KiB), mk("s3", 3, w3, 20 * KiB, 4 * KiB)};
   const auto wp = plan::floor_plan(m);
 
-  plan::WalkOptions wo_sep;
-  wo_sep.include_workspace_in_arena = false;
-  const auto wr_sep = plan::walk(m, wp, wo_sep);
-
-  plan::WalkOptions wo_uni;
-  wo_uni.include_workspace_in_arena = true;
-  const auto wr_uni = plan::walk(m, wp, wo_uni);
-  check(wr_sep.valid && wr_uni.valid, "temporal-slack walks valid");
-  check(wr_uni.arena_peak_bytes < wr_sep.arena_peak_bytes,
-        "unified transient arena strictly beats separate streaming-arena + workspace peak");
-  check(wr_uni.arena_peak_bytes == wr_uni.stream_arena_bytes,
-        "unified arena_peak_bytes equals stream_arena_bytes (all objects streamed + workspace inside arena)");
+  const auto wr_uni = plan::walk(m, wp);
+  check(wr_uni.valid && wr_uni.stream_arena_bytes == 404 * KiB,
+        "one arena holds the fullest step, not the largest pieces beside the largest workspace");
   const auto ap_uni = plan::plan_stream_arena(m, wp, wr_uni);
   std::string verr;
   check(ap_uni.valid && plan::validate_stream_arena(m, wp, wr_uni, ap_uni, &verr),
@@ -373,12 +361,11 @@ void test_workspace_in_arena_reclaims_temporal_slack() {
   req.pass_rows = 16;
   const auto flat = plan::flatten_resource_plan(m, wr_uni, req, 0, nullptr, &wp, &ap_uni);
   check(wr_uni.held_peak_bytes ==
-            test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes),
+            test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kPoolGranuleBytes),
         "unified temporal-slack held_peak_bytes matches backend publish sim byte-for-byte");
 }
 
-// Prefill Keep::lent row_result slices pack into the unified transient arena (zero per-step VMM map/unmap,
-// walk held_peak_bytes matches backend publish sim byte-for-byte).
+// A prompt's lent row_result slices pack into the arena too (the walk's held_peak_bytes is the backend's).
 void test_lent_rows_packed_in_prefill_arena() {
   ResourceManifest m;
   const uint64_t MiB = 1ull << 20;
@@ -418,30 +405,10 @@ void test_lent_rows_packed_in_prefill_arena() {
   wp.keep[size_t(r0)] = plan::Keep::lent;
   wp.keep[size_t(r1)] = plan::Keep::lent;
 
-  plan::VmmCostModel vm;
-  vm.granule_bytes = 2 * MiB;
-  vm.map_ms_per_granule = 0.05;
-  vm.unmap_ms_per_granule = 0.05;
-  vm.access_ms_per_granule = 0.01;
-
-  plan::WalkOptions wo_sep;
-  wo_sep.vmm = vm;
-  wo_sep.include_workspace_in_arena = true;
-  wo_sep.include_lent_in_arena = false;
-  const auto wr_sep = plan::walk(m, wp, wo_sep);
-
-  plan::WalkOptions wo_lent;
-  wo_lent.vmm = vm;
-  wo_lent.include_workspace_in_arena = true;
-  wo_lent.include_lent_in_arena = true;
-  const auto wr_lent = plan::walk(m, wp, wo_lent);
-  check(wr_sep.valid && wr_lent.valid, "lent-in-arena walks valid");
-  check(wr_sep.vmm_unmap_calls_total > 0, "unarena'd lent rows issue per-step unmaps");
-  check(wr_lent.vmm_unmap_calls_total == 0, "arena-packed lent rows issue zero per-step unmaps");
+  const auto wr_lent = plan::walk(m, wp);
+  check(wr_lent.valid, "lent-in-arena walk valid");
 
   plan::StreamArenaOptions ao;
-  ao.include_workspace = true;
-  ao.include_lent = true;
   const auto ap = plan::plan_stream_arena(m, wp, wr_lent, ao);
   std::string verr;
   check(ap.valid && plan::validate_stream_arena(m, wp, wr_lent, ap, &verr),
@@ -451,7 +418,7 @@ void test_lent_rows_packed_in_prefill_arena() {
   req.pass_rows = 16;
   const auto flat = plan::flatten_resource_plan(m, wr_lent, req, 0, nullptr, &wp, &ap);
   check(wr_lent.held_peak_bytes ==
-            test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes),
+            test::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kPoolGranuleBytes),
         "lent-in-arena held_peak_bytes matches backend publish sim byte-for-byte");
 }
 
@@ -500,12 +467,10 @@ void test_write_back_zero_growth_anti_overlap() {
   plan::WalkPlan wp = plan::floor_plan(m);
   wp.pull_ahead = 1;
   plan::WalkOptions wo;
-  wo.include_workspace_in_arena = true;
   const auto wr = plan::walk(m, wp, wo);
   check(wr.valid, "wb anti-overlap walk valid");
 
   plan::StreamArenaOptions ao;
-  ao.include_workspace = true;
   const auto ap = plan::plan_stream_arena(m, wp, wr, ao);
   std::string verr;
   check(ap.valid && plan::validate_stream_arena(m, wp, wr, ap, &verr), "wb anti-overlap validates: " + verr);
@@ -823,7 +788,7 @@ MoeScaleCase build_moe_scale_case(int steps_per_layer, int edge_steps) {
 // The most promotions the arena's bytes allow: candidates in the planner's order (latest first live step first, then
 // lowest slot, then lifetime id), each holding its bytes from its release through the last step, until some step
 // holds more than the arena.  No packing promotes more.
-int promotion_volume_limit(const MoeScaleCase& c, const plan::StreamArenaPlan& base, uint64_t align) {
+int promotion_volume_limit(const MoeScaleCase& c, const plan::StreamArenaPlan& base) {
   const int n_steps = int(c.wr.steps.size());
   std::vector<uint64_t> live(size_t(n_steps), 0);
   std::vector<int> last_release(c.m.objects.size(), -1);
@@ -840,7 +805,7 @@ int promotion_volume_limit(const MoeScaleCase& c, const plan::StreamArenaPlan& b
   for (const auto& lt : base.lifetimes) {
     const plan::PoolSlotLayout* slot = test::slot_of(c.dec, lt.object);
     if (slot != nullptr && lt.from_pull && lt.piece_offset == 0 && lt.bytes == slot->bytes &&
-        lt.release_step == last_release[size_t(lt.object)] && slot->offset % align == 0 &&
+        lt.release_step == last_release[size_t(lt.object)] && slot->offset % plan::kStreamArenaAlignBytes == 0 &&
         slot->offset + slot->bytes <= base.arena_bytes) {
       cands.push_back({lt.first_live_step, lt.release_step, lt.id, slot->offset, lt.bytes});
     }
@@ -867,47 +832,44 @@ void test_promotion_at_moe_scale() {
     const MoeScaleCase c = build_moe_scale_case(shape.steps_per_layer, shape.edge_steps);
     const std::string tag = std::to_string(shape.steps) + " steps";
     check(int(c.m.steps.size()) == shape.steps && c.wr.valid && c.dec.valid, "MoE-scale case builds (" + tag + ")");
-    for (const uint64_t align : {uint64_t(256), uint64_t(4096)}) {
-      for (const bool wb : {true, false}) {
-        plan::StreamArenaOptions base;  // as PlanAllocator::prepare plans a prefill
-        base.alignment_bytes = align;
-        base.optimize_wb_overlap = wb;
-        plan::StreamArenaOptions prom = base;
-        prom.decode_layout = &c.dec;
-        const plan::StreamArenaPlan ap_base = plan::plan_stream_arena(c.m, c.wp, c.wr, base);
-        double best_ms = 1e30;
-        plan::StreamArenaPlan ap;
-        for (int rep = 0; rep < 3; ++rep) {
-          const auto t0 = std::chrono::steady_clock::now();
-          ap = plan::plan_stream_arena(c.m, c.wp, c.wr, prom);
-          best_ms = std::min(best_ms, ms_since(t0));
+    for (const bool wb : {true, false}) {
+      plan::StreamArenaOptions base;  // as PlanAllocator::prepare plans a prefill
+      base.optimize_wb_overlap = wb;
+      plan::StreamArenaOptions prom = base;
+      prom.decode_layout = &c.dec;
+      const plan::StreamArenaPlan ap_base = plan::plan_stream_arena(c.m, c.wp, c.wr, base);
+      double best_ms = 1e30;
+      plan::StreamArenaPlan ap;
+      for (int rep = 0; rep < 3; ++rep) {
+        const auto t0 = std::chrono::steady_clock::now();
+        ap = plan::plan_stream_arena(c.m, c.wp, c.wr, prom);
+        best_ms = std::min(best_ms, ms_since(t0));
+      }
+      const auto tv = std::chrono::steady_clock::now();
+      std::string verr;
+      const bool valid = ap.valid && plan::validate_stream_arena(c.m, c.wp, c.wr, ap, &verr);
+      const double validate_ms = ms_since(tv);
+      const std::string label = tag + (wb ? ", wb on" : ", wb off");
+      check(valid, "MoE-scale promoted arena validates (" + label + "): " + verr);
+      check(ap.arena_bytes == ap_base.arena_bytes, "MoE-scale promotion grows the arena by zero bytes (" + label + ")");
+      int candidates = 0;
+      for (const auto& slot : c.dec.slots) {
+        if (slot.offset + slot.bytes <= ap_base.arena_bytes &&
+            c.m.objects[size_t(slot.object_id)].kind == ObjectKind::expert_group) {
+          ++candidates;
         }
-        const auto tv = std::chrono::steady_clock::now();
-        std::string verr;
-        const bool valid = ap.valid && plan::validate_stream_arena(c.m, c.wp, c.wr, ap, &verr);
-        const double validate_ms = ms_since(tv);
-        const std::string label = tag + ", align " + std::to_string(align) + (wb ? ", wb on" : ", wb off");
-        check(valid, "MoE-scale promoted arena validates (" + label + "): " + verr);
-        check(ap.arena_bytes == ap_base.arena_bytes, "MoE-scale promotion grows the arena by zero bytes (" + label + ")");
-        int candidates = 0;
-        for (const auto& slot : c.dec.slots) {
-          if (slot.offset + slot.bytes <= ap_base.arena_bytes &&
-              c.m.objects[size_t(slot.object_id)].kind == ObjectKind::expert_group) {
-            ++candidates;
-          }
-        }
-        const int promoted = count_at_decode_slot(c.m, ap, c.dec);
-        const int limit = promotion_volume_limit(c, ap_base, align);
-        std::printf("  MoE scale %-28s | arena=%8.2f MiB | expert slots in arena=%5d | promoted=%5d (bytes allow "
-                    "%5d) | plan=%6.2f ms | validate=%5.2f ms\n",
-                    label.c_str(), double(ap.arena_bytes) / double(1ull << 20), candidates, promoted, limit, best_ms,
-                    validate_ms);
-        check(candidates > 2000 && promoted > 2000 && promoted <= limit,
-              "MoE-scale case promotes in place, within what the arena's bytes allow (" + label + ")");
-        // Unless keeping write-backs apart costs a few pins on two steps a layer, the search reaches that limit.
-        if (shape.steps == 166 || !wb) {
-          check(promoted == limit, "MoE-scale promotion reaches the arena's byte limit (" + label + ")");
-        }
+      }
+      const int promoted = count_at_decode_slot(c.m, ap, c.dec);
+      const int limit = promotion_volume_limit(c, ap_base);
+      std::printf("  MoE scale %-28s | arena=%8.2f MiB | expert slots in arena=%5d | promoted=%5d (bytes allow "
+                  "%5d) | plan=%6.2f ms | validate=%5.2f ms\n",
+                  label.c_str(), double(ap.arena_bytes) / double(1ull << 20), candidates, promoted, limit, best_ms,
+                  validate_ms);
+      check(candidates > 2000 && promoted > 2000 && promoted <= limit,
+            "MoE-scale case promotes in place, within what the arena's bytes allow (" + label + ")");
+      // Unless keeping write-backs apart costs a few pins on two steps a layer, the search reaches that limit.
+      if (shape.steps == 166 || !wb) {
+        check(promoted == limit, "MoE-scale promotion reaches the arena's byte limit (" + label + ")");
       }
     }
   }
@@ -1086,11 +1048,6 @@ void test_refusals() {
     auto bad = wr;
     bad.steps.pop_back();
     expect_refused("steps size mismatch", m, wp, bad, opt);
-  }
-  for (uint64_t bad_align : {uint64_t(0), uint64_t(3), uint64_t(12)}) {
-    auto bad_opt = opt;
-    bad_opt.alignment_bytes = bad_align;
-    expect_refused("non-pow2 align", m, wp, wr, bad_opt);
   }
   {
     auto bad = wr;

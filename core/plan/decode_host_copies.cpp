@@ -49,12 +49,10 @@ struct KvPin {
 class KvPins {
  public:
   explicit KvPins(const DecodeTask& t) : t_(t), granule_(host_granule(t)) {
-    const auto cycle_ms = [](const auto& vmm) {
-      return vmm.map_ms_per_granule + vmm.unmap_ms_per_granule + vmm.access_ms_per_granule;
-    };
     const HardwareSpeeds* sp = t.problem.req.speeds;
-    if (sp && sp->vmm && sp->vmm->valid()) map_ms_per_granule_ = cycle_ms(*sp->vmm);
-    else if (t.problem.walk.vmm && t.problem.walk.vmm->valid()) map_ms_per_granule_ = cycle_ms(*t.problem.walk.vmm);
+    if (!sp || !sp->vmm || !sp->vmm->valid()) return;
+    const VmmCostModel& vmm = *sp->vmm;
+    map_ms_per_granule_ = vmm.map_ms_per_granule + vmm.unmap_ms_per_granule + vmm.access_ms_per_granule;
   }
 
   bool priced() const { return map_ms_per_granule_ > 0.0; }
@@ -62,7 +60,8 @@ class KvPins {
     KvPin pin;
     pin.active_bytes = t_.facts.index->committed_bytes(size_t(o.id), granule_);
     const double bytes_per_token = double(o.bytes) / double(std::max<int64_t>(t_.problem.capacity, 1));
-    const double read_bytes = double(t_.problem.selected_tokens) * bytes_per_token * double(t_.problem.rows);
+    const double selected = double(t_.problem.indexer.expected_selected_tokens(t_.problem.context));
+    const double read_bytes = selected * bytes_per_token * double(t_.problem.rows);
     pin.save_ms = read_bytes / t_.problem.stage_bytes_per_ms + kKvHostGatherCallbackMs;
     if (priced()) {
       const double granules = double(HostTierAllocator::round_up_granule(pin.active_bytes, granule_) / granule_);

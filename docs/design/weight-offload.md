@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 160. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 161. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -102,7 +102,7 @@ same chances, and it counts for parking now. `-v` prints a line for each admissi
 
 What a reply's time is worth depends on who reads it. A person reading a stream waits for its first output, and
 after that it arrives faster than they read. A program that takes the reply whole waits for all of it. One number says
-which: `plan::ReplyObjective` (`core/plan/unified_planner.h`) prices a reply at its whole time, and the time until its
+which: `plan::ReplyObjective` (`core/plan/reply_objective.h`) prices a reply at its whole time, and the time until its
 first output once more for each unit of `first_output_weight`:
 
 ```
@@ -301,10 +301,10 @@ sequential drafter, one pass of a block drafter (`WorkBatch::draft_steps`), in t
 (`WorkBatch::draft_share`). A sparse part (DFlash2's selector codebooks) is worth what its uses say a round of drafts
 reads of it. An MTP's own routed experts (`drafters::mtp_routed_experts`: an expert layer past the target's, which
 only its draft round reads) are held as a layer's are, hottest per byte first, and save what a layer's would in the
-rounds that draft alone (`DecodeStep::draft_share`), at the top_k its MoE node names (`plan::tree_routed_top_k`) in
-the search and its knapsack fallback alike. Each draft step is a MoE call of its own: the round priors price what one
-step touches of them where they are held, as a layer's groups are priced (pinned ones read in place, a pageable group
-copied whole in a step that hits it), once for each draft of the round (`DrafterReadPrice::experts_ms`).
+rounds that draft alone (`DecodeStep::draft_share`), at the top_k its MoE node names (`plan::tree_routed_top_k`). Each
+draft step is a MoE call of its own: the round priors price what one step touches of them where they are held, as a
+layer's groups are priced (pinned ones read in place, a pageable group copied whole in a step that hits it), once for
+each draft of the round (`DrafterReadPrice::experts_ms`).
 
 A block drafter's context step (DFlash2's, DSpine's) reads a row's taps alone (`WeightBlock::context_may_wait`). Where
 the backend keeps a sequence's taps (`flyx_backend_abilities::context_kept_rows`; CUDA: four of the widest rounds,
@@ -953,16 +953,15 @@ The first layout selects hot experts from prompt routes, the learned `expert_pro
 order. Later replies reuse resident experts unless prefill overwrote them. Mid-decode rebalancing skips
 cached layers, whose rounds replace experts directly.
 
-Without route history or priors, `plan::price_decode_round` initially prices cached experts as device
-reads so wider draft rounds get a chance to run and supply timings. For a layout with measured slot
-gains, the planner estimates steady misses from the capacity shared by layers with equal-sized experts.
-The slots cover the largest gains first. The remaining gains estimate misses over independent visits.
-This keeps a change in the experts left by the last reply from moving K/V by itself.
+When comparing layouts, the planner uses the measured gain per slot for the round's rows and draft share.
+Equal-sized slots cover the largest gains first, wherever the last reply left the experts. The uncovered
+fraction of a layer's demand predicts its misses. Without a curve for that round shape, the price uses
+the experts' shares at their assigned locations.
 
-When comparing host and device placement of exact K/V for a native indexer or a 2-bit copy, the planner
-charges half the predicted cache miss cost (`kExpertCacheMissShare`) to allow for correlations between
-successive routes. Only cached expert bytes receive this discount, including those read by MTP steps.
-Dense reads retain their full cost.
+`plan::price_decode_round` discounts predicted cache misses because consecutive rounds often revisit
+experts. It charges half of them with route history or a prior and a fifth without (`kCacheMissKnown`,
+`kCacheMissUniform`). Only cached expert reads receive the discount. A sequential MTP routes to its
+own experts once per draft step. Dense reads retain their full cost.
 
 `expert_cache=0` ([server options](../server.md#execution-fusion-and-profiling)) turns the cache off.
 `FLYX_DECODE_EXPERTS` bounds the experts a layer keeps, to measure a smaller device. `flyx bench --prompts` prints the

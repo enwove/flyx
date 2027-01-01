@@ -462,7 +462,7 @@ uint64_t measure_weights_bytes(const char* name, const TinyVlm& vlm, int32_t vis
   flyx_bmodel* bm = nullptr;
   CHECK(api->open(&vlm.desc, &oo, &bm) == 0, std::string(name) + " open: " + api->last_error());
   test::ResidentPlans plans;
-  if (std::string(name) == "cuda") plans = test::materialize_tiny_vlm(api, bm, vlm.has_gdn, name);
+  if (std::string(name) == "cuda") plans = test::materialize_tiny_vlm(api, bm, vlm, name);
   flyx_memory_info mem{};
   if (api->memory) api->memory(bm, &mem);
   api->close(bm);
@@ -490,7 +490,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
   flyx_bmodel* bm = nullptr;
   CHECK(api->open(&vlm.desc, &oo, &bm) == 0, std::string(name) + " open: " + api->last_error());
   test::ResidentPlans plans;
-  if (std::string(name) == "cuda") plans = test::materialize_tiny_vlm(api, bm, vlm.has_gdn, name);
+  if (std::string(name) == "cuda") plans = test::materialize_tiny_vlm(api, bm, vlm, name);
   flyx_memory_info mem{};
   if (api->memory) api->memory(bm, &mem);
 
@@ -515,12 +515,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
   flyx_plan* vplan = nullptr;
   CHECK(api->lower(bm, &vp, &vplan) == 0, std::string(name) + " lower vision: " + api->last_error());
 
-  std::vector<flyx_node> pre_nodes = {{FLYX_NODE_RUN, 0, 0, 0}};
-  if (vlm.has_gdn) pre_nodes.push_back({FLYX_NODE_RUN, 11, 0, 0});
-  pre_nodes.push_back({FLYX_NODE_RUN, 1, 0, 0});
-  pre_nodes.push_back({FLYX_NODE_RUN, 2, 0, 0});
-  pre_nodes.push_back({FLYX_NODE_CONTEXT, 6, 0, 0});
-  pre_nodes.push_back({FLYX_NODE_RUN, 3, 1, 0});
+  const std::vector<flyx_node> pre_nodes = vlm.prefill_program();
   flyx_program pp{FLYX_PHASE_PREFILL, 0, 128, int32_t(pre_nodes.size()), pre_nodes.data()};
   flyx_plan* pplan = nullptr;
   CHECK(api->lower(bm, &pp, &pplan) == 0, std::string(name) + " lower prefill: " + api->last_error());

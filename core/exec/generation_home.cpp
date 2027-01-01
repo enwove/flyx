@@ -122,7 +122,7 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom, std::optional<p
       return true;
     }
   }
-  if (e_->generations() <= 1) e_->release_unified_prefill_plans();
+  if (e_->generations() <= 1) e_->release_unified_prefill_plan();
   // A home already active is the allocator's fast path (no publish).
   const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
   if (!prep.ok) {

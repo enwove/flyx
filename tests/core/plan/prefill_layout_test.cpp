@@ -12,6 +12,7 @@
 #include "core/plan/manifest_objects.h"
 #include "core/plan/prefill_layout.h"
 #include "core/plan/request_walk.h"
+#include "core/plan/unified_planner.h"
 #include "tests/common/check.h"
 #include "tests/core/plan/small_model.h"
 
@@ -56,7 +57,7 @@ struct Prompt {
     if (set) set(*this);
     home = planner.solve_decode_layout(req, req.work.post_ctx());
     check(home.ok, "the decode layout has a plan: " + home.error);
-    moves.emplace(req.state, uint64_t{2} << 20);
+    moves.emplace(req.state);
     pricer.emplace(req, rows, home, *moves, req.budget_for_shape);
     const auto budgets = [this](const HandPlanShape& shape) {
       return req.budget_for_shape ? req.budget_for_shape(shape) : std::optional(req.state.budgets);
@@ -125,7 +126,7 @@ void staying_home_gives_up_the_coldest_experts() {
   check(!stay.try_width(500, false) && !stay.ok(), "without giving up a weight the pass does not fit");
   check(stay.try_width(500, true), "it fits once it may");
   const plan::UnifiedPlan& a = stay.answer.plan;
-  check(a.held_peak_bytes <= device && plan::walk_held_vram(a.walk_result) <= device, "within the device");
+  check(a.held_peak_bytes <= device && a.walk_result.held_peak_bytes <= device, "within the device");
   const int experts = p.resident(ObjectKind::expert_group, a);
   check(experts < p.resident(ObjectKind::expert_group, p.home), "it gave up experts");
   check(p.resident(ObjectKind::dense_weights, a) == p.resident(ObjectKind::dense_weights, p.home) || experts == 0,
@@ -179,7 +180,7 @@ void staying_home_compares_a_pinned_embedding_at_the_same_width() {
     plan::StayHome stay(*p.task, pool);
     check(stay.try_width(rows, true) && stay.answer.plan.walk_plan.keep.front() == Keep::resident,
           "no reason to give up the table while the pass fits");
-    p.req.state.budgets.device_bytes = plan::walk_held_vram(stay.answer.plan.walk_result) - 2 * kMiB;
+    p.req.state.budgets.device_bytes = stay.answer.plan.walk_result.held_peak_bytes - 2 * kMiB;
     check(!stay.try_width(rows, false), "a short pass still cannot trim when the caller forbids it");
     check(stay.try_width(rows, true), "the original width fits after trimming");
     const auto& a = stay.answer;
@@ -262,7 +263,7 @@ void an_arena_costs_the_pool_what_it_moves() {
   none.stream_arena_bytes = 0;
   // A device as large as the decode layout with this pass's arena.
   plan::PrefillBudgets tight;
-  tight.device_bytes = plan::walk_held_vram(a.walk_result);
+  tight.device_bytes = a.walk_result.held_peak_bytes;
   check(pool.repack_ms(*a.manifest, a.walk_plan, none, tight) == 0.0, "no arena moves nothing");
   check(pool.repack_ms(*a.manifest, a.walk_plan, a.walk_result, tight) == 0.0, "this one still lies past them");
   // Half the experts streamed, every other one: the arena grows by them, and no hole they leave is as large.

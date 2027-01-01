@@ -154,8 +154,7 @@ uint64_t pinned_weight_bytes(const ResourceManifest& manifest, const WalkPlan& p
 
 bool host_fits(const LoadPlacementInput& in, const WalkPlan& plan, const WalkResult& result, HostStateNeed state,
                uint64_t lbl_headroom = 0, uint64_t reserve = 0) {
-  const auto& opts = in.options;
-  const uint64_t granule = opts.vmm ? opts.vmm->granule_bytes : opts.held_granule_bytes;
+  const uint64_t granule = in.options.held_granule_bytes;
   state.take(result);
   state.pinned = std::max(state.pinned, lbl_headroom);
   return state.holds(in.budgets, pinned_weight_bytes(in.manifest, plan, granule), reserve);
@@ -229,26 +228,24 @@ class ExpertOrder {
 bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& index, const ExpertOrder& order,
                              uint64_t lbl_headroom, LoadPlacement& out) {
   const auto& m = index.manifest();
-  std::vector<int> priority, protected_ids;
+  // Pinned first: what decode reads in place, then the others; of each, the dense weights and then the experts, the
+  // hottest first.  The last of the list spill.
+  std::vector<int> priority;
+  size_t read_in_place = 0;
   for (const auto& o : m.objects) {
     if (!is_weight_object_kind(o.kind) || !o.bytes || out.plan.keep[size_t(o.id)] == Keep::resident) continue;
-    (in.pinned.count(unscoped_object_key_of(o)) ? protected_ids : priority).push_back(o.id);
+    priority.push_back(o.id);
+    read_in_place += in.pinned.count(unscoped_object_key_of(o));
   }
-  // Keep dense weights pinned ahead of streamed experts.
+  const auto place = [&](int id) {
+    const ResourceObject& o = m.objects[size_t(id)];
+    return std::pair(in.pinned.count(unscoped_object_key_of(o)) == 0, o.kind == ObjectKind::expert_group);
+  };
   std::sort(priority.begin(), priority.end(), [&](int a, int b) {
-    const bool x = m.objects[size_t(a)].kind == ObjectKind::expert_group;
-    const bool y = m.objects[size_t(b)].kind == ObjectKind::expert_group;
-    if (x != y) return !x;
-    return x ? order.hotter(b, a) : a < b;
+    const auto x = place(a), y = place(b);
+    if (x != y) return x < y;
+    return x.second ? order.hotter(a, b) : a < b;
   });
-  // Among decode host_read weights, keep hotter experts pinned and spill the coldest ones first.
-  std::sort(protected_ids.begin(), protected_ids.end(), [&](int a, int b) {
-    const bool x = m.objects[size_t(a)].kind == ObjectKind::expert_group;
-    const bool y = m.objects[size_t(b)].kind == ObjectKind::expert_group;
-    if (x != y) return !x;
-    return x ? order.hotter(a, b) : a < b;
-  });
-  priority.insert(priority.begin(), protected_ids.begin(), protected_ids.end());
   WalkPlan best;
   WalkResult best_walk;
   auto fits = [&](size_t keep) {
@@ -260,7 +257,7 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& inde
     best_walk = std::move(result);
     return true;
   };
-  size_t lo = protected_ids.size(), hi = priority.size();
+  size_t lo = read_in_place, hi = priority.size();
   // Spilling a large weight can cost more in ring space than it saves. Before giving up on a tier, try the
   // prefixes that keep the widest remaining weights out of the ring.
   auto find_start = [&] {
@@ -279,7 +276,7 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const WalkIndex& inde
   };
   if (!find_start()) {
     lo = 0;
-    if (protected_ids.empty() || !find_start()) {
+    if (read_in_place == 0 || !find_start()) {
       if (!lbl_headroom) return false;
       lbl_headroom = 0;
       if (fits(hi)) lo = hi;
@@ -344,9 +341,6 @@ class LoadPlacer {
  private:
   static LoadPlacementInput settled(LoadPlacementInput in) {
     in.budgets.pinned_bytes = pinned_budget_limit(in.budgets.pinned_bytes, in.explicit_pinned_mb);
-    in.options.pack_resident_weights_in_pool = true;
-    if (in.options.stream_arena_kind_mask == 0) in.options.stream_arena_kind_mask = ~0u;
-    if (!in.options.vmm && in.options.held_granule_bytes == 0) in.options.held_granule_bytes = 2ull << 20;
     return in;
   }
 
@@ -443,7 +437,7 @@ class LoadPlacer {
       if (rx == kByHeat) return order.hotter(a, b);
       return std::tie(x.owner.index, a) < std::tie(y.owner.index, b);
     });
-    const uint64_t granule = in_.options.vmm ? in_.options.vmm->granule_bytes : in_.options.held_granule_bytes;
+    const uint64_t granule = in_.options.held_granule_bytes;
     const uint64_t room = weight_room();
     uint64_t pool = 0;
     for (int id : candidates) {

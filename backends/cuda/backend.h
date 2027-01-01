@@ -2962,7 +2962,6 @@ void bind_moe_stage(MoeScratch& sc, const MoeStageLayout& stage, uint8_t* base, 
 // Delta-maps the fixed-VA prefill workspace in m->paged to at least `bytes` (0 = unmap). Returns the fixed device VA.
 uint8_t* map_prefill_workspace(flyx_bmodel* m, size_t bytes, cudaStream_t wait_stream_on_shrink = nullptr);
 void unmap_prefill_workspace(flyx_bmodel* m, cudaStream_t wait_stream = nullptr, bool release_to_driver = false);
-int prefill_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes, uint64_t* carried_bytes_per_row);
 int prefill_carried_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes,
                               uint64_t* carried_bytes_per_row);
 int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows);

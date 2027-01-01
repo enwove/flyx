@@ -258,15 +258,8 @@ class PagedRuntime {
   int plan_rows() const { return plan_rows_; }
   int plan_sub_rows() const { return plan_sub_rows_; }
   int plan_order() const { return plan_order_; }
-  bool workspace_in_arena() const { return workspace_in_arena_; }
   size_t carried_prefill_bytes() const { return carried_prefill_bytes_; }
   size_t carried_prefill_offset() const { return prefill_arena_begin_; }  // where they begin in the pool
-  bool owns_prefill_workspace_in_arena(int rows, int sub_rows) const {
-    if (!has_plan_ || plan_phase_ != 0u || !workspace_in_arena_ || rows != plan_rows_) return false;
-    const int eff_sub = (sub_rows > 0 && sub_rows < rows) ? sub_rows : rows;
-    const int plan_eff_sub = (plan_sub_rows_ > 0 && plan_sub_rows_ < plan_rows_) ? plan_sub_rows_ : plan_rows_;
-    return eff_sub == plan_eff_sub;
-  }
   bool owns_carried_prefill_in_arena(int rows, int sub_rows) const {
     if (!has_plan_ || plan_phase_ != 0u || carried_prefill_bytes_ == 0 || rows != plan_rows_) return false;
     const int eff_sub = (sub_rows > 0 && sub_rows < rows) ? sub_rows : rows;
@@ -433,7 +426,6 @@ class PagedRuntime {
   bool has_plan_ = false;
   // Read by launches under residency_mu shared while seq_free's drain gives direct holds back without it: atomic.
   std::atomic<uint64_t> backing_epoch_{1};
-  bool workspace_in_arena_ = false;
   uint32_t plan_phase_ = 2u;
   int pull_ahead_ = 1;
   // What the plan holds resident: ranges backed by per-object fixed VAs, and shared-pool slots (or objects of classes

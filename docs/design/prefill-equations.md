@@ -157,27 +157,6 @@ a fresh solve. Within a solve, the price of a shape uses one budget reading.
 Each published pass still checks live limits. Pricing and execution run the same
 lifetime packer. Only execution needs copy commands and write-back overlap tuning.
 
-## Uniform decode experts
-
-For group g, let G[g,m] be the reduction in cold-access time in milliseconds
-after keeping its first m experts. The existing per-layer cost model includes
-the routed rows, bandwidth, host compute and gather overhead. Let V be available
-device bytes after fixed charges, b the aligned bytes of one expert, and E the
-number of eligible experts.
-
-    delta[g,m] = G[g,m] - G[g,m-1]
-    N          = min(E, floor(V / b))
-    saved(V)   = sum of the N largest positive deltas
-    KV cost(d) = saved(V) - saved(V - d)        for 0 <= d <= V
-
-The [allocator](../../core/plan/steady_knapsack_dp.cpp) uses this rule only for
-a full prefix curve with equal aligned sizes and decreasing or equal positive
-marginal gains. Each prefix and the final capacity must round consistently on
-the KV pricing grid. Stable order gives an exact tie to the earlier layer.
-The curve is accumulated in layer order to preserve floating-point results.
-A discontinuous gain, an ambiguous near tie, a sampled curve or a mixed cost
-retains the grouped dynamic program and residual placement.
-
 ## Gated delta product rows
 
 A gated delta product takes u = 3 delta steps a token. Its prefill pass

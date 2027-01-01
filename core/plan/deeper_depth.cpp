@@ -51,8 +51,6 @@ class RingReplay {
       use.pulls = true;
       add_pieces(plan, walk.steps[s].pull_for_next, &use);
     }
-    // Step 0's VMM holds the one-time publish map; price_walk_pass takes exactly this out of it.
-    steps_[0].vmm_ms = std::max(0.0, steps_[0].vmm_ms - publish_vmm_ms(manifest, plan, walk, speeds));
     compute_before_.assign(n + 1, 0.0);
     for (size_t s = 0; s < n; ++s) compute_before_[s + 1] = compute_before_[s] + steps_[s].compute_ms;
     return true;
@@ -80,7 +78,7 @@ class RingReplay {
     start_pass(P, std::min(n, P + S), &cpu, &link);
     double gpu = 0.0;
     for (size_t s = 0; s < n; ++s) {
-      const double start = std::max(gpu + steps_[s].vmm_ms, pull_end_[s]);
+      const double start = std::max(gpu, pull_end_[s]);
       if (const size_t u = s + P + S; u < n && uses_[u].stage_ms > 0.0) {
         stage_end_[u] = cpu = std::max(cpu, start) + uses_[u].stage_ms;
       }
@@ -105,8 +103,6 @@ class RingReplay {
       if (uses_[u].pulls) {
         const double ms = uses_[u].pull_ms;
         need = std::max(need, int64_t(prefill::cover(compute_before_, u, ms)));
-        // Only a pull before the pass can overlap step 0's mapping.
-        if (steps_[0].vmm_ms > 0.0 && ms > compute_before_[u]) need = std::max(need, int64_t(u + 1));
         if (write >= 0 && write_end > compute_before_[u] - ms) need = std::max(need, int64_t(u) - write);
       }
       if (steps_[u].writes_back) {
@@ -133,7 +129,6 @@ class RingReplay {
  private:
   struct Step {
     double compute_ms = 0.0;  // its in-place reads included, as if nothing shared the link
-    double vmm_ms = 0.0;
     double write_back_ms = 0.0;
     bool writes_back = false;
   };
@@ -156,7 +151,6 @@ class RingReplay {
     if (!speeds.hosted_read_bytes.empty() && speeds.hosted_read_bytes[s] > 0) {
       step.compute_ms += double(speeds.hosted_read_bytes[s]) / rate_or(speeds.hosted_read_bytes_per_ms, h2d_rate_);
     }
-    step.vmm_ms = std::isfinite(walked.vmm_overhead_ms) ? std::max(0.0, walked.vmm_overhead_ms) : 0.0;
     if (!walked.write_back.empty()) {
       step.writes_back = true;
       step.write_back_ms = double(walked.d2h_after) / rate_or(speeds.pcie_d2h_bytes_per_ms, h2d_rate_);

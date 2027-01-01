@@ -30,21 +30,23 @@ bool near(double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, 
 std::vector<PageableGroupRoute> cold_layers(int cold, double cold_share, int top_k = 10) {
   std::vector<PageableGroupRoute> g;
   for (int layer = 0; layer < 36; ++layer)
-    for (int e = 0; e < cold; ++e) g.push_back({layer, uint64_t(12) << 20, cold_share / cold, top_k});
+    for (int e = 0; e < cold; ++e) g.push_back({layer, uint64_t(12) << 20, 1, cold_share / cold, top_k});
   return g;
 }
 
 }  // namespace
 
 int main() {
-  // A call's rows x top_k routed pairs each reach a group with its share, independently; none without rows, every
-  // group where top_k is unknown.
-  check(near(group_touch_probability(0.01, 10, 1), 1.0 - std::pow(0.99, 10)), "one row: top_k draws of the share");
-  check(near(group_touch_probability(0.01, 10, 3), 1.0 - std::pow(0.99, 30)), "rows independently");
-  check(near(group_touch_probability(1.0, 10, 1), 1.0) && near(group_touch_probability(2.0, 1, 1), 1.0),
-        "a group taking every pair is hit");
-  check(group_touch_probability(0.01, 10, 0) == 0.0, "no rows, no route");
-  check(group_touch_probability(0.0001, 0, 5) == 1.0, "unknown top_k: routed");
+  // A row routes to top_k different experts, so to one with top_k times its share; rows are independent.  None without
+  // rows, every group where top_k is unknown.
+  check(near(group_touch_probability(0.01, 1, 10, 1), 0.1), "one row: top_k times the share");
+  check(near(group_touch_probability(0.01, 1, 10, 3), 1.0 - std::pow(0.9, 3)), "rows independently");
+  check(near(group_touch_probability(0.02, 2, 10, 3), 1.0 - std::pow(90.0 * 89.0 / (100.0 * 99.0), 3)),
+        "two experts of a hundred: a row's ten are of the other 98");
+  check(near(group_touch_probability(0.1, 1, 10, 1), 1.0) && near(group_touch_probability(2.0, 1, 1, 1), 1.0),
+        "an expert every row routes to is hit");
+  check(group_touch_probability(0.01, 1, 10, 0) == 0.0, "no rows, no route");
+  check(group_touch_probability(0.0001, 1, 0, 5) == 1.0, "unknown top_k: routed");
 
   // Flash-like (RTX PRO 6000): 100 pageable experts a layer taking 5% of its pairs, copies at 36.7 GB/s, a 30 us wait a
   // layer, a publish 1.5 s past its copies.  A 40-row prompt routes to about a third of them: staging those wins.
@@ -52,7 +54,7 @@ int main() {
   const auto flash = cold_layers(100, 0.05);
   const BoundPassStagePrice chat = price_bound_pass_stage(flash, 40, rate, wait, publish);
   check(chat.layers == 36 && chat.all_bytes == uint64_t(36) * 100 * (uint64_t(12) << 20), "every group, every layer");
-  const double p40 = 1.0 - std::pow(1.0 - 0.0005, 40 * 10);
+  const double p40 = 1.0 - std::pow(1.0 - 10 * 0.0005, 40);
   check(near(chat.routed_bytes, p40 * double(chat.all_bytes)), "the expected routed bytes");
   check(near(chat.routed_ms, 36 * wait + chat.routed_bytes / rate), "the routed side: a wait a layer and its copies");
   check(near(chat.own_layout_ms, double(chat.all_bytes) / rate + 2 * publish), "the other: every copy, two publishes");

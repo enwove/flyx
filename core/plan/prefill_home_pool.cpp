@@ -25,26 +25,20 @@ uint64_t min_device_budget(uint64_t prefill_device_bytes, const std::optional<Pr
                                    : std::min(prefill_device_bytes, decode_budgets->device_bytes);
 }
 
-uint64_t effective_pool_granule(const RuntimeStateSnapshot& st) {
-  const uint64_t g = held_granule_of(st);
-  return g > 0 ? g : kLegacyVmmGranuleBytes;
-}
-
 bool in_packed_pool(const WalkPlan& wp, const ResourceObject& o, uint32_t kind_mask) {
   return o.id >= 0 && size_t(o.id) < wp.keep.size() && wp.keep[size_t(o.id)] == Keep::resident && o.bytes &&
-         is_weight_object_kind(o.kind) && uint32_t(o.kind) < 32 && (kind_mask & (1u << uint32_t(o.kind)));
+         is_weight_object_kind(o.kind) && kind_in_mask(o.kind, kind_mask);
 }
 
 uint64_t packed_pool_ceiling(const ResourceManifest& m, const WalkPlan& wp, const WalkResult& wr, uint64_t dev_budget,
                              uint32_t kind_mask, uint64_t granule) {
   if (dev_budget == 0) return 0;
-  const uint64_t g = granule > 0 ? granule : kLegacyVmmGranuleBytes;
-  const uint64_t need = walk_held_vram(wr);
+  const uint64_t need = wr.held_peak_bytes;
   const uint64_t left = need < dev_budget ? dev_budget - need : 0;
   uint64_t pool = wr.stream_arena_bytes;
   for (const ResourceObject& o : m.objects)
     if (in_packed_pool(wp, o, kind_mask)) pool += align_pool_slot(o.bytes);
-  return ceil_granules(pool, g) * g + (left / g) * g;
+  return ceil_granules(pool, granule) * granule + (left / granule) * granule;
 }
 
 HomePool::HomePool(const PrefillTask& t) : t_(t), manifest_(t.home.manifest.get()) {
@@ -130,7 +124,7 @@ double HomePool::repack_ms(const ResourceManifest& m, const WalkPlan& wp, const 
   if (st.weights_on_disk || !holds_any() || !wr.valid || wr.stream_arena_bytes == 0) return 0.0;
   const Residents r = residents_of(m, wp);
   if (r.pool.objects.empty()) return 0.0;
-  const uint64_t g = effective_pool_granule(st);
+  const uint64_t g = st.held_granule_bytes;
   const uint64_t ceiling = packed_pool_ceiling(m, wp, wr, min_device_budget(budgets.device_bytes, st.decode_budgets),
                                                st.active_classes_mask, g);
   // With a resident added, the publish places no arena beside the slots at all.
@@ -222,7 +216,7 @@ void HomePool::spare_repack(const std::shared_ptr<const ResourceManifest>& manif
   const double now_ms = repack_ms(m, solved->walk_plan, solved->walk_result, budgets);
   constexpr double kWorthSparingMs = 8.0;  // less is not worth the walks and the quote below
   if (now_ms <= kWorthSparingMs) return;
-  const uint64_t g = effective_pool_granule(st);
+  const uint64_t g = st.held_granule_bytes;
   const uint64_t device = min_device_budget(budgets.device_bytes, st.decode_budgets);
   const uint64_t ceiling = device > 0 ? packed_pool_ceiling(m, solved->walk_plan, solved->walk_result, device,
                                                             st.active_classes_mask, g)

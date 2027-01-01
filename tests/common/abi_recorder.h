@@ -594,15 +594,6 @@ inline int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* distinct, uint64
   push("router_hits", a + rc(r));
   return r;
 }
-inline int prefill_workspace(flyx_bmodel* m, const flyx_program* p, uint64_t* dev, uint64_t* carried) {
-  const std::string a = handle("bm", m) + " " + program(p);
-  const int r = real().prefill_workspace(m, p, dev, carried);
-  push("prefill_workspace", a + rc(r) +
-                                (r == 0 && dev && carried
-                                     ? " dev=" + std::to_string(*dev) + " carried=" + std::to_string(*carried)
-                                     : std::string()));
-  return r;
-}
 inline int startup_measure_event_overhead(int32_t repeats, flyx_startup_point_result* out) {
   count_volatile("startup_measure_event_overhead");
   return real().startup_measure_event_overhead(repeats, out);
@@ -807,7 +798,6 @@ class AbiRecorder {
     FLYX_ABI_RECORD(vision_room);
     FLYX_ABI_RECORD(host_pinned);
     FLYX_ABI_RECORD(router_hits);
-    FLYX_ABI_RECORD(prefill_workspace);
     FLYX_ABI_RECORD(startup_measure_event_overhead);
     FLYX_ABI_RECORD(startup_measure_pcie);
     FLYX_ABI_RECORD(backend_abilities);

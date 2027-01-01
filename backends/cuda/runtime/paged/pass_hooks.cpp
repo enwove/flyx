@@ -214,21 +214,15 @@ PassAdmission PagedPassScope::admit(flyx_bmodel* m, int pass_rows, int sub_rows,
     if (a.active_ && m && m->paged) refuse_unbacked_direct_weights(m, pass_rows, needs, opens);
     return a;
   }
-  const int ws_id = m->paged->workspace_object();
-  std::vector<DeclaredStep> declared;
+  std::vector<StepNeed> declared;
   declared.reserve(a.lists_.steps.size());
-  for (const StepEntry& e : a.lists_.steps) {
-    // begin_step's own reading of a step's workspace: packed in the arena, else on the fixed-VA object.
-    const bool in_arena = ws_id >= 0 && e.workspace_bytes > 0 && e.workspace_arena_offset != kNoArenaOffset;
-    declared.push_back({e.kind, e.visit, e.slice, e.workspace_bytes, in_arena});
-  }
-  const size_t va_bytes = ws_id >= 0 ? m->paged->objects().get(ws_id).va_bytes : 0;
+  for (const StepEntry& e : a.lists_.steps) declared.push_back({e.kind, e.visit, e.slice, e.workspace_bytes});
   // Strict where begin_step will be: paged weights, or the row results the pass's PagedRowPassScope binds by the plan's
   // step -- attach sets strict_steps on this condition, for the plan's chunk (plan_chunk(): its first step's).
   std::vector<int> hidden_ids;
   const bool rows_bind = has_paged_row_results(m) &&
                          resolve_attn_res_hidden_objects(m, a.lists_.steps.front().chunk, &hidden_ids);
-  a.preflight_ = preflight_steps(declared, needs, ws_id >= 0, va_bytes, has_paged_weights(m) || rows_bind);
+  a.preflight_ = preflight_steps(declared, needs, has_paged_weights(m) || rows_bind);
   throw_if_refused(a.preflight_);
   return a;
 }
@@ -318,7 +312,6 @@ PagedPassScope::~PagedPassScope() {
       }
       if (seq_) restore_fixed_kv_pointers(m_, seq_);
       if (has_paged_weights(m_)) restore_fixed_weight_pointers(m_, st_);
-      if (direct_grows_ > 0) unmap_prefill_workspace(m_, st_, false);
       // When Class 5 (row_result) is paged (or on linear-residual models with max_bank == 0 where workspace is paged),
       // keep decode's pre-created device granules warm across temporary prefill passes so the next decode publish
       // does not re-run cuMemCreate on thousands of granules every request.
@@ -351,7 +344,7 @@ PagedPassScope::~PagedPassScope() {
         std::fprintf(stderr,
                      "flyx-cuda: paged pass (%s): steps=%zu maps=%llu (%llu g, %.3f ms) unmaps=%llu (%llu g, %.3f ms) "
                      "access=%llu (%.3f ms) creates=%llu (%.3f ms) total_vmm=%.3f ms pass_peak_ws=%.1f MiB "
-                     "arena=%.1f MiB pass_peak_lent=%.1f MiB direct_grows=%llu pool_peak_lent=%.1f MiB "
+                     "arena=%.1f MiB pass_peak_lent=%.1f MiB pool_peak_lent=%.1f MiB "
                      "stage_ops=%llu stage=%.2f MiB stage_ms=%.3f ms stage_bw=%.2f GB/s stage_wait_ms=%.3f ms "
                      "pinned=%.1f MiB pinned_weights=%.1f MiB pageable_weights=%.1f MiB\n",
                      plan_active_ ? "manifest" : "direct", cursor_, (unsigned long long)maps, (unsigned long long)m_g,
@@ -359,7 +352,7 @@ PagedPassScope::~PagedPassScope() {
                      acc_ms, (unsigned long long)creates, create_ms, map_ms + unmap_ms + acc_ms + create_ms,
                      double(pass_peak_ws_bytes_) / double(1 << 20),
                      double(m_->paged->stream_arena_mapped_bytes()) / double(1 << 20),
-                     double(pass_peak_lent_bytes_) / double(1 << 20), (unsigned long long)direct_grows_,
+                     double(pass_peak_lent_bytes_) / double(1 << 20),
                      double(m_->paged->device_pool().peak_lent_bytes()) / double(1 << 20),
                      (unsigned long long)es.stage_ops, double(es.stage_bytes) / double(1 << 20), es.stage_ms,
                      es.stage_ms > 0.0 ? (double(es.stage_bytes) / (es.stage_ms * 1e6)) : 0.0, es.stage_wait_ms,
@@ -390,24 +383,24 @@ PagedPassScope::~PagedPassScope() {
   }
 }
 
-void PagedPassScope::refresh_ws_base(size_t prev_mapped) {
-  if (!m_ || !m_->paged || m_->paged->workspace_object() < 0) return;
-  const auto& rec = m_->paged->objects().get(m_->paged->workspace_object());
-  if (rec.mapped_bytes != prev_mapped) {
-    last_zeroed_sc_ = nullptr;  // newly mapped pages may hold non-zero contents
-  }
-  if (rec.mapped_bytes > pass_peak_ws_bytes_) pass_peak_ws_bytes_ = rec.mapped_bytes;
-  const size_t lent = m_->paged->device_pool().lent_bytes();
-  if (lent > pass_peak_lent_bytes_) pass_peak_lent_bytes_ = lent;
-  base_ = rec.device_ptr();
-  active_ws_bytes_ = rec.mapped_bytes;
+uint8_t* PagedPassScope::workspace_at_own_address(size_t bytes) {
+  if (own_ws_) return own_workspace(bytes);
+  const size_t prev_mapped = mapped_workspace_bytes();
+  base_ = map_prefill_workspace(m_, bytes, st_);
+  active_ws_bytes_ = mapped_workspace_bytes();
+  if (active_ws_bytes_ != prev_mapped) last_zeroed_sc_ = nullptr;  // newly mapped pages may hold non-zero contents
+  pass_peak_ws_bytes_ = std::max(pass_peak_ws_bytes_, active_ws_bytes_);
+  pass_peak_lent_bytes_ = std::max(pass_peak_lent_bytes_, m_->paged->device_pool().lent_bytes());
+  return base_;
+}
+
+size_t PagedPassScope::mapped_workspace_bytes() const {
+  const int ws_id = m_->paged ? m_->paged->workspace_object() : -1;
+  return ws_id >= 0 ? m_->paged->objects().get(ws_id).mapped_bytes : 0;
 }
 
 uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_ws_bytes) {
   if (!active_) return nullptr;
-  const size_t prev_mapped = (m_->paged && m_->paged->workspace_object() >= 0)
-                                 ? m_->paged->objects().get(m_->paged->workspace_object()).mapped_bytes
-                                 : 0;
   if (plan_active_) {
     const auto& steps = active_lists_.steps;
     if (cursor_ < steps.size() && steps[cursor_].kind == kind && steps[cursor_].visit == visit &&
@@ -421,29 +414,20 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
                            : std::chrono::steady_clock::time_point{};
       const int ws_id = m_->paged->workspace_object();
       const auto& st_entry = steps[step_idx];
-      const bool ws_in_arena =
-          (ws_id >= 0 && st_entry.workspace_bytes > 0 && st_entry.workspace_arena_offset != kNoArenaOffset);
-      if (ws_in_arena) {
-        if (min_ws_bytes > st_entry.workspace_bytes) {
-          throw std::out_of_range("PagedPassScope::begin_step: op workspace need (" + std::to_string(min_ws_bytes) +
-                                  " B) exceeds manifest step " + std::to_string(step_idx) +
-                                  " arena workspace (" + std::to_string(st_entry.workspace_bytes) +
-                                  " B); prefill workspace layout exceeds step budget");
-        }
+      if (min_ws_bytes > st_entry.workspace_bytes) {
+        throw std::out_of_range("PagedPassScope::begin_step: step " + std::to_string(step_idx) + " needs " +
+                                std::to_string(min_ws_bytes) + " B of workspace, past the plan's " +
+                                std::to_string(st_entry.workspace_bytes) + " B");
+      }
+      base_ = nullptr;
+      active_ws_bytes_ = 0;
+      if (ws_id >= 0 && st_entry.has_workspace()) {
         base_ = m_->paged->objects().current_device_ptr(ws_id, 0, st_entry.workspace_bytes);
         active_ws_bytes_ = st_entry.workspace_bytes;
         // Workspace moved into a freshly bound arena slice that may contain prior step bytes: re-zero tile counters.
         last_zeroed_sc_ = nullptr;
-        if (st_entry.workspace_bytes > pass_peak_ws_bytes_) pass_peak_ws_bytes_ = st_entry.workspace_bytes;
-        const size_t lent = m_->paged->device_pool().lent_bytes();
-        if (lent > pass_peak_lent_bytes_) pass_peak_lent_bytes_ = lent;
-      } else {
-        const size_t mapped = ws_id >= 0 ? m_->paged->objects().get(ws_id).mapped_bytes : 0;
-        if (min_ws_bytes > mapped) {
-          ++direct_grows_;
-          m_->paged->objects().map_device(ws_id, min_ws_bytes, &direct_vmm_);
-        }
-        refresh_ws_base(prev_mapped);
+        pass_peak_ws_bytes_ = std::max(pass_peak_ws_bytes_, st_entry.workspace_bytes);
+        pass_peak_lent_bytes_ = std::max(pass_peak_lent_bytes_, m_->paged->device_pool().lent_bytes());
       }
       // Refresh this step's paged K/V, ShortConv, and streamed weight pointers (expert_group dev_bases +
       // paged_groups, dense_weights, embed_weights, head_weights) from ObjectTable so kernels read the
@@ -500,10 +484,7 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
                              " slice=" + std::to_string(slice) + ")");
     }
   }
-  if (own_ws_) return own_workspace(min_ws_bytes);
-  base_ = map_prefill_workspace(m_, min_ws_bytes, st_);
-  refresh_ws_base(prev_mapped);
-  return base_;
+  return workspace_at_own_address(min_ws_bytes);
 }
 
 uint8_t* PagedPassScope::own_workspace(size_t bytes) {
@@ -538,7 +519,7 @@ void PagedPassScope::end_step() {
   active_step_ = -1;
   if (idx < active_lists_.steps.size()) {
     const auto& st_entry = active_lists_.steps[idx];
-    if (st_entry.workspace_bytes > 0 && st_entry.workspace_arena_offset != kNoArenaOffset) {
+    if (st_entry.has_workspace()) {
       base_ = nullptr;
       active_ws_bytes_ = 0;
     }
@@ -557,42 +538,11 @@ void PagedPassScope::end_step() {
 
 uint8_t* PagedPassScope::map_workspace_only(size_t bytes) {
   if (!active_) return nullptr;
-  const size_t prev_mapped = (m_->paged && m_->paged->workspace_object() >= 0)
-                                 ? m_->paged->objects().get(m_->paged->workspace_object()).mapped_bytes
-                                 : 0;
-  if (plan_active_ && m_->paged && m_->paged->workspace_object() >= 0) {
-    const int ws_id = m_->paged->workspace_object();
-    if (active_step_ >= 0 && size_t(active_step_) < active_lists_.steps.size()) {
-      const auto& st_entry = active_lists_.steps[size_t(active_step_)];
-      if (st_entry.workspace_bytes > 0 && st_entry.workspace_arena_offset != kNoArenaOffset) {
-        if (bytes > st_entry.workspace_bytes) {
-          throw std::out_of_range("PagedPassScope::map_workspace_only: op workspace need (" +
-                                  std::to_string(bytes) + " B) exceeds active step " + std::to_string(active_step_) +
-                                  " arena workspace (" + std::to_string(st_entry.workspace_bytes) + " B)");
-        }
-        return base_;
-      }
-    }
-    // Grow-only: this helper backs carve extents inside an open fixed-VA step, so it must never shrink the mapping
-    // under buffers the step already carved (the next begin_step resizes to the manifest size anyway).
-    const size_t target = std::max(vmm::round_up(bytes, m_->paged->objects().granule()), prev_mapped);
-    if (target > m_->paged->objects().get(ws_id).va_bytes) {
-      if (prev_mapped > 0) {
-        if (st_) CK(cudaStreamSynchronize(st_));
-        m_->paged->objects().unmap_device(ws_id, &direct_vmm_);
-      }
-      m_->paged->ensure_workspace_va(target);
-    } else if (target < prev_mapped && st_) {
-      CK(cudaStreamSynchronize(st_));
-    }
-    m_->paged->objects().map_device(ws_id, target, &direct_vmm_);
-    refresh_ws_base(prev_mapped);
-    return base_;
-  }
-  if (own_ws_) return own_workspace(bytes);
-  base_ = map_prefill_workspace(m_, bytes, st_);
-  refresh_ws_base(prev_mapped);
-  return base_;
+  if (active_step_ >= 0)
+    throw std::logic_error("PagedPassScope::map_workspace_only: inside the plan's step " +
+                           std::to_string(active_step_) + ", whose workspace lies in the arena");
+  // Never fewer pages than are mapped: a smaller need waits for no stream to give some back.
+  return workspace_at_own_address(own_ws_ ? bytes : std::max(bytes, mapped_workspace_bytes()));
 }
 
 void PagedPassScope::bind_op(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind, bool is_global,

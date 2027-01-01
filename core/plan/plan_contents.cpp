@@ -134,7 +134,6 @@ void populate_key_sets(const ResourceManifest& m, const WalkPlan& wp, UnifiedPla
     const size_t id = size_t(o.id);
     const uint64_t k = object_key_of(o);
     const Keep keep = wp.keep[id];
-    const bool is_cpu_compute = (id < wp.compute_target.size() && wp.compute_target[id] == FLYX_RES_COMPUTE_CPU);
     if (keep == Keep::resident) {
       out->resident_keys.insert(k);
       if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer && partial.contains(o.owner.index) &&
@@ -143,7 +142,7 @@ void populate_key_sets(const ResourceManifest& m, const WalkPlan& wp, UnifiedPla
         out->demand_fill_keys.insert(k);
     } else if (keep == Keep::host_read) {
       out->host_read_keys.insert(k);
-      if (is_cpu_compute) out->host_compute_keys.insert(k);
+      if (cpu_computes(wp, id)) out->host_compute_keys.insert(k);
       out->off_gpu_keys.insert(k);
     } else if (keep == Keep::streamed) {
       out->off_gpu_keys.insert(k);
@@ -202,7 +201,7 @@ UnifiedPlan finalize_prefill_plan(const HandPlanShape& shape, std::shared_ptr<co
   }
   plan.layers = summarize_layers(m, plan.walk_plan, plan.object_locations, heat);
   populate_key_sets(m, plan.walk_plan, &plan);
-  plan.held_peak_bytes = walk_held_vram(plan.walk_result);
+  plan.held_peak_bytes = plan.walk_result.held_peak_bytes;
   plan.layout_hash =
       compute_plan_layout_hash(m, plan.walk_plan, plan.shape, plan.phase, active_classes_mask);
   return plan;

@@ -14,7 +14,7 @@
 namespace flyx {
 
 namespace plan {
-struct RoundQuote;  // core/plan/unified_planner.h
+struct RoundQuote;  // core/plan/round_choice.h
 }
 
 // What an engine's sessions' trees gave a round, by round (the counts kept kKeep a round): what a tree's branches added

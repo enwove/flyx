@@ -246,7 +246,7 @@ void test_typed_ports_and_valid_bytes() {
   StepContext wide;
   wide.phase = ManifestPhase::prefill;
   wide.rows = 2 * op_sizing::kMoePrefillSliceRows + 1000;
-  auto touched = [&](int rows) { return op_sizing::expected_expert_touch_share(rows, 1, 16384); };
+  auto touched = [&](int rows) { return op_sizing::expert_touch(1.0, 16384, 1, rows); };
   const double sliced = 2 * touched(op_sizing::kMoePrefillSliceRows) + touched(1000);
   check(op_sizing::moe_prefill_slices(wide.rows, true, false) == 3 && sliced > 1.0,
         "a wide pass's slices touch more than the whole group between them");

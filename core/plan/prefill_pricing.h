@@ -4,7 +4,7 @@
 //
 // A candidate is its decisions (WalkSource: a walk plan over its manifest, a manual plan's rules, or key sets).  Each
 // pass of the work's split (prefill_passes.h) gets what PlanAllocator::prepare gives that pass: project_pass_walk_plan
-// onto the pass's own manifest with the session's host-tier facts, walk() under pass_walk_options, check_hand_plan_fit
+// onto the pass's own manifest with the session's host-tier facts, walk() as the bind walks it, check_hand_plan_fit
 // against the budgets of that pass's own shape (device, pinned, private RAM); then price_walk_pass over
 // build_step_speeds_from_hardware's speeds, which price every step at the absolute position its manifest states.
 //
@@ -79,7 +79,7 @@ struct PrefillPricingInputs {
   // PlanRequest::estimate_step_work (unset: estimate_manifest_step_work).
   std::function<StepWorkEstimate(const interfaces::ResourceManifest&, int step, int rows, int64_t ctx_pos)>
       estimate_step_work;
-  PassWalkContract contract;  // the bind's walk contract; phase 0 (a prefill pass)
+  WalkOptions walk;  // as the bind walks the passes, each with its own carried buffers
   // A pass shape's budgets (prefill_pass_shape), asked once a distinct shape: nullopt or a throw refuses the shape.
   // Unset: `budgets` serve every pass.
   BudgetForShapeFn budget_for_shape;
@@ -243,7 +243,7 @@ struct PrefillQuoteKeys {
   double total_ms = 0.0;           // move-in + every pass + the return home
   uint64_t traffic_bytes = 0;      // H2D + D2H + staged bytes, the move-in's H2D and D2H included (a sum)
   uint64_t private_ram_bytes = 0;  // host_peak + private_pageable (the largest pass's)
-  uint64_t held_vram_bytes = 0;    // held peak, else arena peak (the largest pass's)
+  uint64_t held_vram_bytes = 0;    // held peak (the largest pass's)
   uint64_t pinned_peak_bytes = 0;  // host_peak (the largest pass's)
 };
 
@@ -262,8 +262,7 @@ struct PrefillPassPrice {
   double hosted_kv_ms = 0.0;
   uint64_t hosted_bytes = 0;
   HostedFetchPlacement hosted_placement = HostedFetchPlacement::none;
-  uint64_t device_need_bytes = 0;  // what check_hand_plan_fit compares with the device budget
-  uint64_t held_vram_bytes = 0;    // the key's held VRAM
+  uint64_t held_vram_bytes = 0;    // what check_hand_plan_fit compares with the device budget
   uint64_t pinned_peak_bytes = 0;
   uint64_t private_ram_bytes = 0;
   uint64_t traffic_bytes = 0;      // its H2D + D2H + staged bytes (0 when not priced)
@@ -302,7 +301,6 @@ struct PrefillQuote {
   bool ram_fits = true;
 
   // Peaks: the largest pass's (max over passes), on every valid quote.
-  uint64_t device_need_bytes = 0;
   uint64_t held_vram_bytes = 0;
   uint64_t pinned_peak_bytes = 0;
   uint64_t private_ram_bytes = 0;  // max over passes of that pass's host_peak + private_pageable
@@ -320,7 +318,6 @@ struct PrefillQuote {
   double hosted_serial_ms = 0.0;     // of hosted_kv_ms: the passes that placed it serially (no reader step)
   double compute_ms = 0.0;           // parts of pass_ms, summed for telemetry
   double exposed_transfer_ms = 0.0;
-  double vmm_pass_ms = 0.0;
   // Once.  Set on feasible quotes only.
   MoveInCost move_in;                // into the first pass (move_in.ms is part of total_ms); zero when unpriced
   double decode_copy_back_ms = 0.0;  // after the last pass, when decode resumes
@@ -364,7 +361,7 @@ class PrefillPricing {
   // takes the minimum of this and its own source manifest's max(1, steps) and searches no deeper.
   int max_pull_ahead() const;
 
-  const WalkOptions& walk_options() const { return wopt_; }  // pass_walk_options(contract)
+  const WalkOptions& walk_options() const { return wopt_; }
   int passes() const { return int(passes_.size()); }
   const PrefillPass& pass(int k) const { return passes_[size_t(k)].pass; }
   const std::shared_ptr<const interfaces::ResourceManifest>& manifest(int k) const {
@@ -401,7 +398,6 @@ class PrefillPricing {
   bool price_move_in_ = false;
   std::vector<uint8_t> move_in_source_;  // per object of the first pass's manifest
   MoveInCost move_in_outside_;
-  uint64_t move_in_granule_bytes_ = 0;
 };
 
 }  // namespace flyx::plan

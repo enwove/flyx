@@ -23,7 +23,6 @@ plan::WalkResult peak_fields(const plan::WalkResult& wr) {
   plan::WalkResult p;
   p.valid = wr.valid;
   p.peak_bytes = wr.peak_bytes;
-  p.arena_peak_bytes = wr.arena_peak_bytes;
   p.held_peak_bytes = wr.held_peak_bytes;
   p.pageable_stage_bytes = wr.pageable_stage_bytes;
   p.host_peak_bytes = wr.host_peak_bytes;
@@ -122,22 +121,20 @@ class PlanAllocator::Compiler {
   }
 
   plan::WalkOptions walk_options() const {
-    plan::PassWalkContract contract;
-    contract.phase = p_.phase;
-    contract.active_classes_mask = req_.active_classes_mask;
-    contract.vmm = req_.vmm_cost;
-    contract.held_granule_bytes = req_.held_granule_bytes;
-    contract.include_lent_in_arena = req_.include_lent_in_arena;
-    contract.carried_prefill_bytes = ask_.carried_bytes;
-    contract.stage_ring_floor_bytes = p_.stage_ring_floor_bytes;
-    return plan::pass_walk_options(contract);
+    plan::WalkOptions o;
+    o.decode = p_.phase == 1;
+    o.stream_arena_kind_mask = req_.active_classes_mask;
+    o.held_granule_bytes = req_.held_granule_bytes;
+    if (o.decode) return o;
+    o.carried_prefill_bytes = ask_.carried_bytes;
+    o.stage_ring_floor_bytes = p_.stage_ring_floor_bytes;
+    return o;
   }
 
   bool walk_pass() {
     const plan::WalkOptions options = walk_options();
     const bool planned = planners_manifest_ && planners_walk_ && p_.walk_result.valid &&
                          p_.walk_arena_mask == options.stream_arena_kind_mask &&
-                         p_.walk_include_lent == options.include_lent_in_arena &&
                          p_.walk_granule_bytes == options.held_granule_bytes &&
                          p_.walk_carried_prefill_bytes == options.carried_prefill_bytes &&
                          p_.walk_result.stage_ring_floor_bytes == options.stage_ring_floor_bytes;
@@ -169,8 +166,6 @@ class PlanAllocator::Compiler {
     }
     plan::StreamArenaOptions options;
     options.object_kind_mask = req_.active_classes_mask;
-    options.include_workspace = true;
-    options.include_lent = ask_.key.include_lent;
     options.carried_prefill_bytes = ask_.carried_bytes;
     if (ask_.key.promote_to_decode) options.decode_layout = &slots_;
     arena_ = plan::plan_stream_arena(*manifest_, proj_.wp, *walk_, options);
@@ -334,7 +329,7 @@ class PlanAllocator::Compiler {
   CompiledEntry& entry_;
   PreparedExecution& out_;
   Compile made_ = Compile::entry;
-  const uint64_t granule_ = ask_.key.granule_bytes > 0 ? ask_.key.granule_bytes : (2ull << 20);
+  const uint64_t granule_ = ask_.key.granule_bytes;
 
   interfaces::ResourceManifest built_;
   const interfaces::ResourceManifest* manifest_ = nullptr;  // the planner's or built_

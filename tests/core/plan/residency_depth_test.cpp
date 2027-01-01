@@ -88,9 +88,9 @@ PrefillStepSpeeds speeds(const std::vector<double>& compute_ms, double link_mib_
 
 // How a pass is bound, with the 2 MiB held granule every case here uses.
 plan::WalkOptions bound_pass() {
-  plan::PassWalkContract contract;
-  contract.held_granule_bytes = 2 * kMiB;
-  return plan::pass_walk_options(contract);
+  plan::WalkOptions walk;
+  walk.held_granule_bytes = 2 * kMiB;
+  return walk;
 }
 
 struct Row {
@@ -119,7 +119,7 @@ Row eval(const ResourceManifest& m, const std::vector<double>& compute_ms, doubl
   r.depth = depth;
   r.mask = mask;
   r.valid = wr.valid && t.valid;
-  r.held = wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
+  r.held = wr.held_peak_bytes;
   r.pass_ms = t.pass_ms;
   PrefillBudgets b;
   b.device_bytes = budget_mib * kMiB;  // pinned/RAM unchecked: the pinned tier is fixed by construction
@@ -266,7 +266,7 @@ void test_c_depth_must_be_searched_jointly_with_residency() {
   in.speeds = speeds(compute, 1.0);
   in.candidate_pull_ahead = {1, 2, 3, 4};
   in.candidate_stage_ahead = {1};  // pinned-only: the stage depth prices nothing
-  in.contract.held_granule_bytes = 2 * kMiB;
+  in.walk.held_granule_bytes = 2 * kMiB;
   const plan::ResidencySolverResult res = test::solve_one_pass(in);
   check(res.ok, "C solver succeeds with explicit candidate depths (" + res.error + ")");
   if (!res.ok) return;
@@ -291,11 +291,10 @@ void test_production_walk_held_is_not_monotone_in_depth() {
     base.pull_ahead = depth;
     plan::WalkOptions wo;
     wo.held_granule_bytes = kMiB / 4;
-    wo.pack_resident_weights_in_pool = true;
     return plan::walk(m, base, wo);
   };
   auto held_of = [](const plan::WalkResult& wr) {
-    return wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
+    return wr.held_peak_bytes;
   };
 
   ResourceManifest m47;
@@ -392,7 +391,7 @@ void test_stage_depths_not_skipped_by_a_zero_pageable_winner() {
     r.mask = mask;
     r.valid = wr.valid && t.valid;
     r.pass_ms = t.pass_ms;
-    r.held = wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
+    r.held = wr.held_peak_bytes;
     r.pageable = wr.pageable_bytes;
     PrefillBudgets b;
     b.device_bytes = 8 * kMiB;
@@ -435,7 +434,7 @@ void test_stage_depths_not_skipped_by_a_zero_pageable_winner() {
     in.speeds = speeds(compute, link);
     in.candidate_pull_ahead = std::move(pulls);
     in.candidate_stage_ahead = std::move(stages);
-    in.contract.held_granule_bytes = 2 * kMiB;
+    in.walk.held_granule_bytes = 2 * kMiB;
     in.max_walks = max_walks;
     return test::solve_one_pass(in);
   };
@@ -517,7 +516,7 @@ void test_walk_budget_single_shape() {
     in.speeds = speeds(compute, 1.0);
     in.candidate_pull_ahead = {1, 2, 3, 4};
     in.candidate_stage_ahead = {1};
-    in.contract.held_granule_bytes = 2 * kMiB;
+    in.walk.held_granule_bytes = 2 * kMiB;
     in.max_walks = max_walks;
     return test::solve_one_pass(in);
   };
@@ -581,7 +580,7 @@ void test_walk_budget_unsolvable_boundary() {
     in.speeds = speeds(compute, 1.0);
     in.candidate_pull_ahead = {1, 2, 3};
     in.candidate_stage_ahead = {1};
-    in.contract.held_granule_bytes = 2 * kMiB;
+    in.walk.held_granule_bytes = 2 * kMiB;
     in.max_walks = max_walks;
     return test::solve_one_pass(in);
   };
@@ -624,7 +623,7 @@ void test_walk_budget_shared_across_shapes() {
     };
     in.candidate_pull_ahead = {1, 2, 3, 4};
     in.candidate_stage_ahead = {1};
-    in.contract.held_granule_bytes = 2 * kMiB;
+    in.walk.held_granule_bytes = 2 * kMiB;
     in.max_walks = max_walks;
     return test::solve_one_pass(in);
   };
@@ -837,9 +836,8 @@ void test_deeper_depth_empty_pull_behind_write_back() {
 }
 
 // The startup is one merged pull: every step below pull_ahead waits for all of pull_before_first, as the pricer's
-// reads_first_pull does. A (1 ms, step 0) and B (3 ms, step 1) behind 2 ms of step-0 VMM: depth 1 overlaps B with step
-// 0 (7 ms); depth 2 starts step 0 only once A and B are both in (4 ms), also 7 ms. A per-use chained startup would let
-// step 0 start at 2 ms at depth 2 and replay it at 6 ms: a gain that does not exist.
+// reads_first_pull does. A (1 ms, step 0) and B (3 ms, step 1): depth 1 overlaps B with step 0 (6 ms); depth 2 starts
+// step 0 only once A and B are both in (4 ms): 7 ms.
 void test_deeper_depth_merged_startup() {
   const ResourceManifest m = synth_manifest(3, {1 * kMiB, 3 * kMiB});
   const std::vector<double> compute = {1.0, 1.0, 1.0};
@@ -847,12 +845,11 @@ void test_deeper_depth_merged_startup() {
   const std::vector<SynthPull> pulls = {{0, 1 * kMiB, 0}, {1, 3 * kMiB, 1}};
   plan::WalkResult w1 = synth_walk(3, 1, 0, pulls, {});
   plan::WalkResult w2 = synth_walk(3, 2, 0, pulls, {});
-  w1.steps[0].vmm_overhead_ms = w2.steps[0].vmm_overhead_ms = 2.0;  // no speeds.vmm: the pricer keeps all of it
   double start0 = -1.0;
   const double real1 = synth_price(m, 1, 0, 0, false, w1, sp);
   const double real2 = synth_price(m, 2, 0, 0, false, w2, sp, &start0);
-  check(near(real1, 7.0) && near(real2, 7.0) && near(start0, 4.0),
-        "merged startup: the real pricer gives 7 ms at depths 1 and 2, step 0 at depth 2 behind both pulls (4 ms)");
+  check(near(real1, 6.0) && near(real2, 7.0) && near(start0, 4.0),
+        "merged startup: the real pricer gives 6 and 7 ms at depths 1 and 2, step 0 at depth 2 behind both pulls");
   check(!plan::propose_deeper_prefill_depth(m, masked_plan(m, 1, 0, 0, false), w1, sp, 3),
         "merged startup: no deeper depth replays faster, nothing proposed");
 }
@@ -883,80 +880,6 @@ void test_deeper_depth_stage_only() {
     check(near(p->source_replay_ms, t11.pass_ms) && near(p->replay_ms, t12.pass_ms),
           "stage only: the replay matches price_walk_pass at both stage depths");
   }
-}
-
-// Step 0's publish map (residents + streaming arena) is not pass time: price_walk_pass subtracts it, and so does the
-// replay.
-// R (4 MiB, resident) costs 2 granules x 1 ms to publish, all of step 0's 2 ms VMM. With that model B's pull overlaps
-// step 0 at depth 1 (3 ms) and moving it before the pass only exposes it (3.5 ms): nothing proposed. Without a VMM
-// model the pricer keeps the 2 ms on step 0, which hides a startup pull: there depth 2 is a real gain (5 -> 4.5 ms).
-void test_deeper_depth_publish_vmm() {
-  const ResourceManifest m = synth_manifest(3, {4 * kMiB, 1 * kMiB});
-  const std::vector<double> compute = {0.5, 1.0, 1.0};
-  const std::vector<SynthPull> pulls = {{1, 1 * kMiB, 1}};
-  plan::WalkResult w1 = synth_walk(3, 1, 0, pulls, {});
-  plan::WalkResult w2 = synth_walk(3, 2, 0, pulls, {});
-  for (plan::WalkResult* w : {&w1, &w2}) {
-    w->resident_bytes = 4 * kMiB;
-    w->steps[0].vmm_overhead_ms = 2.0;
-  }
-  PrefillStepSpeeds with_vmm = speeds(compute, 1.0);
-  plan::VmmCostModel vm;
-  vm.granule_bytes = 2 * kMiB;
-  vm.map_ms_per_granule = vm.unmap_ms_per_granule = vm.access_ms_per_granule = 0.5;
-  with_vmm.vmm = vm;
-  const PrefillStepSpeeds no_vmm = speeds(compute, 1.0);
-  const double v1 = synth_price(m, 1, 0, 1, false, w1, with_vmm);
-  const double v2 = synth_price(m, 2, 0, 1, false, w2, with_vmm);
-  const double r1 = synth_price(m, 1, 0, 1, false, w1, no_vmm);
-  const double r2 = synth_price(m, 2, 0, 1, false, w2, no_vmm);
-  check(near(v1, 3.0) && near(v2, 3.5) && near(r1, 5.0) && near(r2, 4.5),
-        "publish fixture: the real pricer gives 3 / 3.5 ms with the publish subtracted, 5 / 4.5 ms without a model");
-  const plan::WalkPlan wp = masked_plan(m, 1, 0, 1, false);
-  check(!plan::propose_deeper_prefill_depth(m, wp, w1, with_vmm, 3),
-        "publish fixture: with the publish out of step 0, nothing deeper is proposed");
-  const std::optional<plan::DeeperDepthProposal> p = plan::propose_deeper_prefill_depth(m, wp, w1, no_vmm, 3);
-  check(p.has_value() && p->pull_ahead == 2 && near(p->source_replay_ms, r1) && near(p->replay_ms, r2),
-        "publish fixture: without a VMM model step 0's VMM stays and depth 2 is proposed at the real 5 -> 4.5 ms");
-}
-
-// The publish deduction rounds each resident object on its own (price_walk_pass), not the resident total once. Two
-// 1 MiB residents under a 2 MiB granule publish as 2 granules (2 ms at 1 ms per granule), all of step 0's 2 ms VMM;
-// rounding their 2 MiB total once would deduct only 1 ms and leave 1 ms on step 0 to hide the startup pull. With
-// the per-object deduction B's pull overlaps step 0 at depth 1 (3 ms) and moving it before the pass exposes it
-// (3.5 ms): nothing proposed. Without a VMM model the 2 ms stays on step 0 and depth 2 is a real gain (5 ->
-// 4.5 ms), as above.
-void test_deeper_depth_publish_vmm_per_object_rounding() {
-  const ResourceManifest m = synth_manifest(3, {1 * kMiB, 1 * kMiB, 1 * kMiB});
-  const std::vector<double> compute = {0.5, 1.0, 1.0};
-  const std::vector<SynthPull> pulls = {{2, 1 * kMiB, 1}};
-  plan::WalkResult w1 = synth_walk(3, 1, 0, pulls, {});
-  plan::WalkResult w2 = synth_walk(3, 2, 0, pulls, {});
-  for (plan::WalkResult* w : {&w1, &w2}) {
-    w->resident_bytes = 2 * kMiB;
-    w->steps[0].vmm_overhead_ms = 2.0;
-  }
-  PrefillStepSpeeds with_vmm = speeds(compute, 1.0);
-  plan::VmmCostModel vm;
-  vm.granule_bytes = 2 * kMiB;
-  vm.map_ms_per_granule = vm.unmap_ms_per_granule = vm.access_ms_per_granule = 0.5;
-  with_vmm.vmm = vm;
-  const PrefillStepSpeeds no_vmm = speeds(compute, 1.0);
-  const double v1 = synth_price(m, 1, 0, 3, false, w1, with_vmm);
-  const double v2 = synth_price(m, 2, 0, 3, false, w2, with_vmm);
-  const double r1 = synth_price(m, 1, 0, 3, false, w1, no_vmm);
-  const double r2 = synth_price(m, 2, 0, 3, false, w2, no_vmm);
-  check(near(v1, 3.0) && near(v2, 3.5) && near(r1, 5.0) && near(r2, 4.5),
-        "per-object publish fixture: the real pricer gives 3 / 3.5 ms with each resident rounded alone, 5 / 4.5 ms "
-        "without a model");
-  const plan::WalkPlan wp = masked_plan(m, 1, 0, 3, false);
-  check(!plan::propose_deeper_prefill_depth(m, wp, w1, with_vmm, 3),
-        "per-object publish fixture: deducting both residents' granules leaves nothing deeper to propose (rounding "
-        "the 2 MiB total once would propose pull 2)");
-  const std::optional<plan::DeeperDepthProposal> p = plan::propose_deeper_prefill_depth(m, wp, w1, no_vmm, 3);
-  check(p.has_value() && p->pull_ahead == 2 && near(p->source_replay_ms, r1) && near(p->replay_ms, r2),
-        "per-object publish fixture: without a VMM model step 0's VMM stays and depth 2 is proposed at the real "
-        "5 -> 4.5 ms");
 }
 
 // Bounds and cost. INT_MAX source depths (pull and stage, pageable) stay defined and propose nothing deeper; a pull
@@ -1037,7 +960,7 @@ void test_int_max_stage_depth_in_the_solver() {
     in.speeds = speeds(compute, 1.0);
     in.candidate_pull_ahead = {pull};
     in.candidate_stage_ahead = {stage};
-    in.contract.held_granule_bytes = 2 * kMiB;
+    in.walk.held_granule_bytes = 2 * kMiB;
     return test::solve_one_pass(in);
   };
   const auto count_in = [](const std::vector<plan::Piece>& ps, int obj) {
@@ -1091,8 +1014,6 @@ int main() {
   test_deeper_depth_empty_pull_behind_write_back();
   test_deeper_depth_merged_startup();
   test_deeper_depth_stage_only();
-  test_deeper_depth_publish_vmm();
-  test_deeper_depth_publish_vmm_per_object_rounding();
   test_deeper_depth_bounds_and_long_walk();
   test_int_max_stage_depth_in_the_solver();
   return test::finish("residency_depth_test");

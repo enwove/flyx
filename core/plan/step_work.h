@@ -12,7 +12,7 @@
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/step_geometry.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/plan_request.h"
 #include "flyx/backend_abi.h"
 #include "flyx/kv_storage.h"
 

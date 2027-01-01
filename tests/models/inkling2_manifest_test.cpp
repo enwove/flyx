@@ -3,6 +3,7 @@
 // layer: 9 visits): the steps in execution order, one owner for every object, the bank and loop-state reads, sizes as
 // functions of the plan's variables, and the walk over it.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -552,6 +553,19 @@ int main() {
         if (indexed_owner.objects[size_t(u.object)].kind == ObjectKind::kv_draft) ++draft_uses;
     check(indexed_owner.refusal.empty() && draft_uses > 0,
           "OFF Inkling, owner indexed: the draft plane is published and read as before");
+    const auto refined = [&](int rows) {
+      ManifestRequest round = indexed;
+      round.round_rows = rows, round.context = 8000, round.pos_begin = 7000;
+      const ResourceManifest m = build(round, owner_geo);
+      double bytes = 0.0;
+      for (const auto& st : m.steps)
+        for (const auto& u : st.uses)
+          if (m.objects[size_t(u.object)].kind == ObjectKind::kv_exact) bytes += double(u.read_in_place_bytes);
+      return bytes;
+    };
+    check(refined(1) > 0.0 && std::fabs(refined(3) / refined(1) - 3.0) < 1e-3,
+          "Inkling, indexed: each row of a round reads the exact K/V it selects (" +
+              std::to_string(refined(3) / refined(1)) + " times a row's for 3)");
     const ResourceManifest indexed_off = build(indexed, off_geo);
     check(indexed_off.refusal.find("indexed") != std::string::npos &&
               indexed_off.refusal.find("FLYX_PAGED_KV_OFF") != std::string::npos && indexed_off.objects.empty(),

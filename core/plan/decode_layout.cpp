@@ -3,6 +3,9 @@
 #include "core/plan/decode_layout.h"
 
 #include <algorithm>
+#include <map>
+#include <numeric>
+#include <unordered_map>
 
 #include "core/plan/pageable_stage.h"
 #include "core/plan/request_walk.h"
@@ -15,6 +18,46 @@ using interfaces::OwnerKind;
 using interfaces::ResourceObject;
 
 namespace {
+
+// The solve has gain curves for its rows and draft share. Each slot covers the next
+// largest gain in its pool, irrespective of the expert left there by the last prompt.
+// Express the uncovered demand as a fraction so the round charges each visit once.
+std::unordered_map<int, double> cache_misses(const DecodeTask& t, const DecodeDraft& d,
+                                             const std::vector<int>& layers) {
+  struct Slot {
+    double gain;
+    int layer;
+  };
+  struct Pool {
+    std::vector<Slot> slots;
+    size_t held = 0;
+  };
+  std::map<uint64_t, Pool> pools;
+  std::unordered_map<int, double> missed;
+  for (int layer : layers) {
+    const auto it = t.facts.cache_gains.find(layer);
+    if (it == t.facts.cache_gains.end()) continue;
+    const auto& ids = t.facts.experts.at(layer);
+    auto& pool = pools[t.object(ids.front()).bytes];
+    missed[layer] = 0.0;
+    for (size_t i = 0; i < ids.size(); ++i) {
+      pool.held += d.resident(ids[i]);
+      pool.slots.push_back({it->second[i], layer});
+    }
+  }
+  for (auto& [bytes, pool] : pools) {
+    const auto first = pool.slots.begin() + pool.held;
+    std::nth_element(pool.slots.begin(), first, pool.slots.end(),
+                     [](const Slot& a, const Slot& b) { return a.gain > b.gain; });
+    for (auto it = first; it != pool.slots.end(); ++it) missed.at(it->layer) += it->gain;
+  }
+  for (auto& [layer, misses] : missed) {
+    const auto& gains = t.facts.cache_gains.at(layer);
+    const double total = std::accumulate(gains.begin(), gains.end(), 0.0);
+    if (total > 0.0) misses = std::min(1.0, misses / total);
+  }
+  return missed;
+}
 
 // The rounds the plan's pageable expert stage covers: the widest a lowered round plan may run (never below the plan's
 // own), and the experts a row routes to in each layer that leaves a group pageable (0: the model does not say, and the
@@ -51,7 +94,7 @@ void state_plan(const DecodeTask& t, const DecodeDraft& d, WalkResult* walked, U
   plan->manifest = t.facts.manifest;
   plan->manifest_req = decode_request(p.req, p.rows, p.capacity, p.bucket_end, t.variant.kv_indexed);
   stamp_walk_contract(plan, p.walk, 0);
-  plan->held_peak_bytes = walk_held_vram(*walked);
+  plan->held_peak_bytes = walked->held_peak_bytes;
   if (!t.variant.dense_offload) return;
   plan->decode_ring_bytes = decode_ring_bytes(t.manifest(), d.walk, p.req.dense_cpu_fits);
   if (plan->decode_ring_bytes == 0) return;
@@ -66,6 +109,31 @@ void state_plan(const DecodeTask& t, const DecodeDraft& d, WalkResult* walked, U
 }
 
 }  // namespace
+
+DecodeRoundModel round_model(const DecodeTask& t, const DecodeDraft& d, const std::vector<int>& cache_layers) {
+  const PlanRequest& req = t.problem.req;
+  DecodeRoundModel m;
+  m.manifest = &t.manifest();
+  m.walk = &d.walk;
+  m.estimate = [&t](const interfaces::ResourceManifest&, int step, int rows, int64_t) {
+    return rows == t.problem.rows ? t.facts.step_work[size_t(step)] : t.facts.work_at(size_t(step), rows);
+  };
+  m.shares = &*t.facts.shares;
+  m.speeds = req.speeds;
+  m.dense_cpu = &req.dense_cpu_fits;
+  m.cache_layers = &cache_layers;
+  m.tree = req.bound_model ? req.bound_model->tree : nullptr;
+  m.kv_geometry = request_kv_geometry(req).get();
+  m.index_scan_ms = t.problem.index_scan_ms;
+  if (t.drafts()) m.draft_steps = t.work().draft_share * double(t.work().draft_steps);
+  return m;
+}
+
+double price_layout_round(const DecodeTask& t, const DecodeDraft& d, const std::vector<int>& cache_layers) {
+  auto model = round_model(t, d, cache_layers);
+  model.cache_misses = cache_misses(t, d, cache_layers);
+  return price_decode_round(model, t.problem.rows, t.problem.bucket_end);
+}
 
 DecodeCandidate solve_decode_candidate(const DecodeTask& t, PlacementIndexCache& index) {
   DecodeCandidate c;
@@ -95,11 +163,7 @@ DecodeCandidate solve_decode_candidate(const DecodeTask& t, PlacementIndexCache&
   }
   state_plan(t, d, &walked, &c.plan);
   if (!c.plan.ok) return c;
-  if (t.problem.req.speeds && t.problem.req.speeds->valid()) {
-    const auto price = price_layout_round(t, d, walked);
-    c.plan.exec_ms = c.plan.total_cost_ms = price.total_ms;
-    c.cached_miss_ms = price.cached_miss_ms;
-  }
+  c.plan.exec_ms = c.plan.total_cost_ms = price_layout_round(t, d, c.plan.expert_cache_layers);
   c.plan.object_locations.reserve(t.objects());
   for (size_t id = 0; id < t.objects(); ++id) c.plan.object_locations.push_back(d.location(int(id)));
   c.plan.walk_plan = std::move(d.walk);
