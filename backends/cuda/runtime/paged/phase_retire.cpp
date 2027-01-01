@@ -23,9 +23,9 @@ const uint8_t* live_device_src(const ObjectTable& table, const TranslatedPlan& t
   if (table.device_range_resident_or_bound(tid, off, len)) return table.current_device_ptr(tid, off, len);
   const auto hz_it = tp.prev_high_zone_single_copy.find(tid);
   if (hz_it != tp.prev_high_zone_single_copy.end() && off <= hz_it->second.bytes &&
-      len <= hz_it->second.bytes - off && table.stream_arena_ptr() &&
+      len <= hz_it->second.bytes - off && table.arena().ptr() &&
       hz_it->second.offset + off + len <= tp.prev_arena_mapped) {
-    return table.stream_arena_ptr() + hz_it->second.offset + off;
+    return table.arena().ptr() + hz_it->second.offset + off;
   }
   return nullptr;
 }
@@ -183,7 +183,7 @@ PhaseSwitch::Retirement::Evictions PhaseSwitch::Retirement::evictable_during_pas
 size_t PhaseSwitch::Retirement::flexible_pinned_room(size_t pinned_bytes) const {
   const size_t cap = sw_.host_pool_live_cap();  // the pass's stage ring and today's transfer buffers are out of it
   if (cap == kNoCap) return kNoCap;
-  const size_t lent = rt_.active_host_lent_bytes(), idle = table_.pinned_span_free_bytes();
+  const size_t lent = rt_.active_host_lent_bytes(), idle = table_.host_arena(HostTier::pinned).free_bytes();
   const size_t ring_need =
       std::min(size_t(D2hRing::kSlots) * D2hRing::kSlotBytes - rt_.transfer_engine_.d2h_ring().bytes(),
                rt_.transfer_engine_.transient_headroom());

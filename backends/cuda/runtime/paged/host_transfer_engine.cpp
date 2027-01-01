@@ -275,7 +275,7 @@ void HostTransferEngine::worker_loop() {
         for (;;) {
           const size_t idx = st->next_span.fetch_add(1, std::memory_order_relaxed);
           if (idx >= st->span_count) break;
-          const CopySpan& sp = st->spans[idx];
+          const HostCopySpan& sp = st->spans[idx];
           if (sp.bytes > 0 && sp.dst && sp.src) std::memcpy(sp.dst, sp.src, sp.bytes);
         }
       } else {
@@ -377,7 +377,7 @@ void HostTransferEngine::parallel_memcpy(uint8_t* dst, const uint8_t* src, size_
   }
 }
 
-void HostTransferEngine::parallel_memcpy_batch(const CopySpan* spans, size_t count, size_t max_stripes) {
+void HostTransferEngine::parallel_memcpy_batch(const HostCopySpan* spans, size_t count, size_t max_stripes) {
   if (!spans || count == 0) return;
   size_t total_bytes = 0;
   for (size_t i = 0; i < count; ++i) total_bytes += spans[i].bytes;
@@ -412,7 +412,7 @@ void HostTransferEngine::parallel_memcpy_batch(const CopySpan* spans, size_t cou
   for (;;) {
     const size_t idx = st.next_span.fetch_add(1, std::memory_order_relaxed);
     if (idx >= count) break;
-    const CopySpan& sp = spans[idx];
+    const HostCopySpan& sp = spans[idx];
     if (sp.bytes > 0 && sp.dst && sp.src) std::memcpy(sp.dst, sp.src, sp.bytes);
   }
   {

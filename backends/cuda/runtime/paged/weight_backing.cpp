@@ -140,9 +140,9 @@ void place_first_pack(WeightLoad& load) {
     }
   }
   if (!first.empty()) {
-    const uint8_t* const arena = static_cast<const uint8_t*>(load.tbl.stream_arena_ptr());
+    const uint8_t* const arena = static_cast<const uint8_t*>(load.tbl.arena().ptr());
     load.rt.place_first_pack_in_pool(first);
-    if (arena && load.tbl.stream_arena_ptr() != arena) load.m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (arena && load.tbl.arena().ptr() != arena) load.m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
   }
   load.rt.adopt_first_pack_candidates();
   load.pool_s = watch.seconds();

@@ -38,7 +38,7 @@ uint8_t* resolve_step_weight_base(const PagedRuntime& rt, const ObjectTable& tbl
   if (rec.is_arena_bound()) {
     return tbl.current_device_ptr(tid, 0, packed_bytes);
   }
-  if (is_object_resident(rt, tid) || rec.mapped_bytes > 0) {
+  if (is_object_resident(rt, tid) || rec.mapped_bytes() > 0) {
     return tbl.current_device_base_ptr(tid);
   }
   return host_gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr();
@@ -61,7 +61,7 @@ void bind_for_reader(DenseObject& obj, const PagedRuntime& rt, const ObjectTable
   const auto& rec = tbl.get(obj.tid);
   const bool gpu_acc = dense_gpu_accessible(obj, rec, from_test);
   const bool readable = rec.is_arena_bound() || is_object_resident(rt, obj.tid) ||
-                        rec.mapped_bytes >= obj.packed_bytes || (gpu_acc && rec.host_ptr() != nullptr);
+                        rec.mapped_bytes() >= obj.packed_bytes || (gpu_acc && rec.host_ptr() != nullptr);
   if (!readable) {
     throw std::logic_error("paged weights: " + std::string(reader) + " reads " + what + " '" + rec.name +
                            "' at a step where the plan neither holds it on the device nor in GPU-readable pinned "
@@ -241,7 +241,6 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
     st.expert_layers.push_back(std::move(el));
   }
   st.migrated = true;
-  m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
 }
 
 }  // namespace flyx::cuda::paged

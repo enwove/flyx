@@ -152,7 +152,7 @@ class LayerPromotion {
 
   // The new pinned memory the group takes past the free part of the spans already pinned.
   size_t needed(const ExpertGroupEntry& ge) const {
-    const size_t free = pub_.tbl.pinned_span_free_bytes();
+    const size_t free = pub_.tbl.host_arena(HostTier::pinned).free_bytes();
     return vmm::round_up(ge.slab_bytes > free ? ge.slab_bytes - free : 0, pub_.st.host_granule);
   }
 
@@ -227,7 +227,6 @@ void retier_weights(WeightPublish& pub) {
   promote_dense(pub);
   for (ExpertLayer& el : st.expert_layers) LayerPromotion(pub, el).run();
   if (st.last_retier_moves == 0) return;
-  pub.m->pinned_weight_bytes.store(pub.tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   sync_hybrid_planes(st, pub.tbl);
   st.last_retier_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
   if (pub.m->verbose) {

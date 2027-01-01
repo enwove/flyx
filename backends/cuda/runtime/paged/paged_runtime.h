@@ -138,8 +138,8 @@ class PagedRuntime {
   void record_promoted_slots(const std::vector<PromotedArenaSlot>& slots);
 
   // Shared pre-mapped phase pool (prefill <-> decode zero-VMM transitions): phase-switching resident objects live
-  // inside ObjectTable::stream_arena_va_ sized to max(prefill_pool_end, decode_pool_end). Decode-resident weights
-  // outside the prefill's arena survive it untouched and need zero re-copy on warm requests.
+  // in the streaming arena (ObjectTable::arena), sized to max(prefill_pool_end, decode_pool_end). Decode-resident
+  // weights outside the prefill's part survive it untouched and need zero re-copy on warm requests.
   struct PoolSlot {
     int tid = -1;
     size_t offset = 0;
@@ -168,7 +168,7 @@ class PagedRuntime {
   };
   PoolSpan decode_ring_span() const {
     if (decode_ring_end_ <= decode_ring_begin_) return {};
-    return {table_.stream_arena_ptr() + decode_ring_begin_, decode_ring_end_ - decode_ring_begin_};
+    return {table_.arena().ptr() + decode_ring_begin_, decode_ring_end_ - decode_ring_begin_};
   }
 
   // Reserve (or verify) the single fixed-VA step workspace object of at least `va_bytes`.
@@ -201,8 +201,8 @@ class PagedRuntime {
   // decode-resident weights asynchronously during the tail of subsequent prefill passes within VRAM headroom.
   const std::vector<StepPiece>& last_decode_resident_holds() const { return last_decode_resident_holds_; }
   int workspace_object() const { return workspace_id_; }
-  size_t stream_arena_mapped_bytes() const { return table_.stream_arena_mapped_bytes(); }
-  size_t stream_arena_live_bytes() const { return table_.stream_arena_live_bytes(); }
+  size_t stream_arena_mapped_bytes() const { return table_.arena().mapped_bytes(); }
+  size_t stream_arena_live_bytes() const { return table_.arena().live_bytes(); }
   struct LoadDiag {
     DeviceBudget device;
     double layout_ms = 0.0;
@@ -454,7 +454,7 @@ class PagedRuntime {
   std::unordered_set<int> first_pack_pool_tids_;          // weights place_first_pack_in_pool put in the shared pool
   std::unordered_set<int> dual_copy_host_tids_;           // low-prefix pool weights keeping a pinned host mirror
   bool shared_phase_pool_enabled_ = false;
-  std::unordered_map<int, PoolSlot> decode_pool_layout_;    // deterministic offsets inside stream_arena_va_ for decode
+  std::unordered_map<int, PoolSlot> decode_pool_layout_;    // deterministic arena offsets for decode
   size_t decode_pool_end_bytes_ = 0;
   size_t prefill_pool_end_bytes_ = 0;                       // end of what the last prefill touched
   // The farthest end any prefill since the plan was cleared touched: a decode publish keeps the arena mapped that far

@@ -296,7 +296,7 @@ void plan_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st) {
                  "flyx-cuda: decode dense ring %zu streamed layers and %zu CPU layers' rests, %.1f + %.1f MiB at pool "
                  "offset %zu\n",
                  r.objs.size() - rests, rests, double(r.slot_bytes[0]) / double(1 << 20),
-                 double(r.slot_bytes[1]) / double(1 << 20), size_t(span.ptr - m->paged->objects().stream_arena_ptr()));
+                 double(r.slot_bytes[1]) / double(1 << 20), size_t(span.ptr - m->paged->objects().arena().ptr()));
   }
 }
 

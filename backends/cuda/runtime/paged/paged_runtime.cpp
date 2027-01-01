@@ -58,7 +58,7 @@ PagedRuntime::PagedRuntime(int device, uint32_t active_classes_mask, PagePool::B
   evict_bridge_.owner = this;
   executor_.set_evict_fence_bridge(&evict_bridge_);
   host_pool_.set_reclaim_callback([this](size_t need_bytes, VmmStats* stats) {
-    table_.reclaim_host_span_pool(HostTier::pinned, need_bytes, stats);
+    table_.host_arena(HostTier::pinned).reclaim(need_bytes, stats);
   });
   probe_vmm_cost();
 }
@@ -92,19 +92,19 @@ void PagedRuntime::release_transition_resources() noexcept {
 
 size_t PagedRuntime::active_host_lent_bytes() const noexcept {
   const size_t lent = host_pool_.lent_bytes();
-  const size_t idle = table_.pinned_span_idle_bytes();
+  const size_t idle = table_.host_arena(HostTier::pinned).idle_bytes();
   return lent > idle ? (lent - idle) : 0;
 }
 
 size_t PagedRuntime::active_pageable_lent_bytes() const noexcept {
   const size_t lent = pageable_pool_.lent_bytes();
-  const size_t idle = table_.pageable_span_idle_bytes();
+  const size_t idle = table_.host_arena(HostTier::pageable).idle_bytes();
   return lent > idle ? (lent - idle) : 0;
 }
 
 void PagedRuntime::trim_host_pool_reclaiming(size_t keep_idle_bytes, VmmStats* stats) noexcept {
   if (keep_idle_bytes == 0) {
-    (void)table_.trim_host_span_pool(HostTier::pageable, 0);
+    (void)table_.host_arena(HostTier::pageable).trim(0);
   }
   const size_t created = host_pool_.created_bytes();
   const size_t active_lent = active_host_lent_bytes();
@@ -118,7 +118,7 @@ void PagedRuntime::trim_host_pool_reclaiming(size_t keep_idle_bytes, VmmStats* s
                                  ? (host_pool_.created_bytes() - host_pool_.lent_bytes())
                                  : 0;
     if (need_free > pool_free) {
-      (void)table_.reclaim_host_span_pool(HostTier::pinned, need_free - pool_free, stats);
+      (void)table_.host_arena(HostTier::pinned).reclaim(need_free - pool_free, stats);
     }
   }
   host_pool_.trim(keep_idle_bytes, stats);
@@ -217,10 +217,8 @@ bool PagedRuntime::reclaim_pinned_weights(size_t target, const TranslatedPlan* i
     };
     return key(a) < key(b);
   });
-  auto copy = [this](const ObjectTable::HostCopySpan* spans, size_t count) {
-    std::vector<HostTransferEngine::CopySpan> tmp(count);
-    for (size_t i = 0; i < count; ++i) tmp[i] = {spans[i].dst, spans[i].src, spans[i].bytes};
-    transfer_engine_.parallel_memcpy_batch(tmp.data(), tmp.size());
+  const auto copy = [this](const HostCopySpan* spans, size_t count) {
+    transfer_engine_.parallel_memcpy_batch(spans, count);
   };
   const size_t goal = before - std::min(before, target);
   size_t cursor = 0;
@@ -377,7 +375,6 @@ int PagedRuntime::ensure_workspace_va(size_t va_bytes) {
   d.owner_index = 0;
   d.part = 0;
   d.va_bytes = rounded;
-  d.bytes = 0;
   d.persistent = false;
   workspace_id_ = table_.add_object(d);
   workspace_va_bytes_ = rounded;
@@ -533,7 +530,7 @@ void PagedRuntime::place_first_pack_in_pool(const std::vector<std::pair<int, siz
     }
     const ObjectRecord& rec = table_.get(tid);
     if (!is_weight_object_kind(rec.kind) || bytes == 0 || bytes > rec.va_bytes || rec.has_host_backing() ||
-        rec.mapped_bytes > 0 || rec.is_pool_resident() || !rec.arena_bindings.empty()) {
+        rec.mapped_bytes() > 0 || rec.is_pool_resident() || !rec.arena_bindings.empty()) {
       throw std::logic_error("paged PagedRuntime::place_first_pack_in_pool: object '" + rec.name +
                              "' is not an unplaced weight of " + std::to_string(bytes) + " B");
     }
@@ -554,7 +551,7 @@ void PagedRuntime::place_first_pack_in_pool(const std::vector<std::pair<int, siz
   }
   const size_t gran = dev_pool_.granule();
   const size_t target = vmm::round_up(end, gran);
-  table_.ensure_stream_arena(target, &load_vmm_stats_);
+  table_.arena().ensure(target, &load_vmm_stats_);
   note_backing_change();
   std::vector<int> bound;
   try {
@@ -600,7 +597,7 @@ const uint8_t* PagedRuntime::resident_device_ptr(int tid) const {
 }
 
 bool PagedRuntime::is_pool_contents_valid(int tid, size_t bytes) const {
-  if (!table_.stream_arena_ptr() || uintptr_t(table_.stream_arena_ptr()) != pool_valid_va_base_) return false;
+  if (!table_.arena().ptr() || uintptr_t(table_.arena().ptr()) != pool_valid_va_base_) return false;
   const auto it = pool_valid_contents_.find(tid);
   if (it == pool_valid_contents_.end() || it->second.bytes != bytes) return false;
   const auto& rec = table_.get(tid);
@@ -614,7 +611,7 @@ bool PagedRuntime::is_pool_contents_valid(int tid, size_t bytes) const {
 bool PagedRuntime::is_high_zone_vram_valid(int tid, size_t bytes) const {
   const auto* hz = executor_.find_high_zone_source(tid);
   if (!hz || hz->bytes < bytes) return false;
-  if (!table_.stream_arena_ptr() || uintptr_t(table_.stream_arena_ptr()) != pool_valid_va_base_) return false;
+  if (!table_.arena().ptr() || uintptr_t(table_.arena().ptr()) != pool_valid_va_base_) return false;
   const auto it = pool_valid_contents_.find(tid);
   return it != pool_valid_contents_.end() && it->second.offset == hz->offset && it->second.bytes >= bytes;
 }
@@ -641,7 +638,7 @@ void PagedRuntime::erase_pool_valid_tid(int tid) noexcept {
 }
 
 void PagedRuntime::mark_pool_contents_valid(int tid, size_t offset, size_t bytes) {
-  const uintptr_t cur_va = uintptr_t(table_.stream_arena_ptr());
+  const uintptr_t cur_va = uintptr_t(table_.arena().ptr());
   if (!cur_va || bytes == 0) return;
   if (cur_va != pool_valid_va_base_) {
     clear_pool_valid_contents();
@@ -671,7 +668,7 @@ bool PagedRuntime::is_runtime_populated(int tid, size_t bytes) const {
   const auto& rec = table_.get(tid);
   if (rec.is_pool_resident()) return is_pool_contents_valid(tid, bytes);
   const auto it = runtime_populated_.find(tid);
-  return it != runtime_populated_.end() && it->second == bytes && rec.mapped_bytes >= bytes;
+  return it != runtime_populated_.end() && it->second == bytes && rec.mapped_bytes() >= bytes;
 }
 
 void PagedRuntime::mark_runtime_populated(int tid, size_t bytes) {
@@ -692,8 +689,8 @@ void PagedRuntime::forget_contents(int tid) noexcept {
 
 std::vector<PagedRuntime::PoolSlot> PagedRuntime::high_zone_decode_pool_weights() const {
   std::vector<PoolSlot> out;
-  if (!shared_phase_pool_enabled_ || !table_.stream_arena_ptr()) return out;
-  const size_t mapped = table_.stream_arena_mapped_bytes();
+  if (!shared_phase_pool_enabled_ || !table_.arena().ptr()) return out;
+  const size_t mapped = table_.arena().mapped_bytes();
   // Collect currently bound phase-0 pool-resident slots so we include every decode weight clear of the prefill arena
   // that does not collide with any *other* active pool-resident object.
   std::vector<KeyedSpanOverlapExcept::Item> active_other;
@@ -720,8 +717,8 @@ std::vector<PagedRuntime::PoolSlot> PagedRuntime::high_zone_decode_pool_weights(
 
 std::vector<PagedRuntime::PoolSlot> PagedRuntime::decode_pool_weights() const {
   std::vector<PoolSlot> out;
-  if (!shared_phase_pool_enabled_ || !table_.stream_arena_ptr()) return out;
-  const size_t mapped = table_.stream_arena_mapped_bytes();
+  if (!shared_phase_pool_enabled_ || !table_.arena().ptr()) return out;
+  const size_t mapped = table_.arena().mapped_bytes();
   out.reserve(decode_pool_layout_.size());
   for (const auto& [tid, slot] : decode_pool_layout_) {
     if (!is_weight_object_kind(table_.get(tid).kind)) continue;
@@ -732,11 +729,11 @@ std::vector<PagedRuntime::PoolSlot> PagedRuntime::decode_pool_weights() const {
 }
 
 uint8_t* PagedRuntime::decode_pool_ptr(int tid) const {
-  if (!table_.stream_arena_ptr()) return nullptr;
+  if (!table_.arena().ptr()) return nullptr;
   const auto it = decode_pool_layout_.find(tid);
   if (it == decode_pool_layout_.end()) return nullptr;
-  if (it->second.offset + it->second.bytes > table_.stream_arena_mapped_bytes()) return nullptr;
-  return table_.stream_arena_ptr() + it->second.offset;
+  if (it->second.offset + it->second.bytes > table_.arena().mapped_bytes()) return nullptr;
+  return table_.arena().ptr() + it->second.offset;
 }
 
 uint8_t* PagedRuntime::resident_load_target(int tid, const uint8_t* host_src, size_t bytes) const {
@@ -782,17 +779,13 @@ void PagedRuntime::attach_session(uint64_t id) {
         table_.set_key(tid, key);
         table_.set_logical_bytes(tid, base.logical_bytes);
       } else {
-        ObjectDesc d;
-        d.name = base.name;
-        d.kind = base.kind;
-        d.owner_kind = base.owner_kind;
-        d.owner_index = base.owner_index;
-        d.part = base.part;
+        ObjectDesc d = base;
+        d.id = -1;
         d.key = key;
-        d.slices = base.slices;
-        d.persistent = base.persistent;
-        d.bytes = base.logical_bytes;
-        d.va_bytes = base.va_bytes;
+        // The session's first plan says these of it.
+        d.release_host_on_move = false;
+        d.planned_host_tier = HostTier::none;
+        d.compute_target = 0;
         tid = table_.add_object(d);
         objects.emplace(i, tid);
       }
@@ -814,8 +807,9 @@ void PagedRuntime::other_session_bytes(uint64_t id, uint64_t& device, uint64_t& 
     if (other == id) continue;
     for (const auto& [base, tid] : objects) {
       const auto& rec = table_.get(tid);
-      device += rec.mapped_bytes;
-      (rec.host_tier == HostTier::pageable ? pageable : pinned) += rec.host_mapped_bytes;
+      device += rec.mapped_bytes();
+      pinned += rec.pinned.backed_bytes();
+      pageable += rec.pageable.backed_bytes();
     }
   }
 }
@@ -926,7 +920,7 @@ bool PagedRuntime::apply_plan_around_weights(const PlanInput& plan, bool preserv
 
 bool PagedRuntime::weights_settled() const noexcept {
   return settled_ && settled_changes_ == table_.weight_changes() &&
-         table_.stream_arena_mapped_bytes() >= decode_pool_end_bytes_;
+         table_.arena().mapped_bytes() >= decode_pool_end_bytes_;
 }
 
 bool PagedRuntime::plan_keeps_weights(const flyx_res_pass_plan& plan, uint32_t phase) const {
@@ -937,8 +931,8 @@ bool PagedRuntime::plan_keeps_weights(const flyx_res_pass_plan& plan, uint32_t p
 void PagedRuntime::settle_weights(const flyx_res_pass_plan& plan) {
   if (weights_settled()) return;
   unsettle();
-  if (!has_plan_ || plan_phase_ != 1u || !shared_phase_pool_enabled_ || !table_.stream_arena_ptr() ||
-      uintptr_t(table_.stream_arena_ptr()) != pool_valid_va_base_ || has_pending_evictions() ||
+  if (!has_plan_ || plan_phase_ != 1u || !shared_phase_pool_enabled_ || !table_.arena().ptr() ||
+      uintptr_t(table_.arena().ptr()) != pool_valid_va_base_ || has_pending_evictions() ||
       !evict_pending_tids_.empty() || !first_pack_candidates_.empty() || !last_promoted_tids_.empty() ||
       !decode_streamed_tids_.empty() || !plan.objects || plan.n_objects != manifest_to_table_.size()) {
     return;
@@ -963,7 +957,7 @@ void PagedRuntime::settle_weights(const flyx_res_pass_plan& plan) {
     // Resident at its slot of the decode layout, every byte valid there; no host copy still to release or to demote.
     if (int32_t(rec.kind) != fo.kind || fo.resident == 0 || fo.keep != FLYX_RES_KEEP_RESIDENT || fo.bytes == 0 ||
         (active_classes_mask_ & object_class_bit(rec.kind)) == 0 || !rec.is_pool_resident() ||
-        rec.mapped_bytes != 0 || rec.is_arena_bound() || rec.logical_bytes != fo.bytes ||
+        rec.mapped_bytes() != 0 || rec.is_arena_bound() || rec.logical_bytes != fo.bytes ||
         rec.resident_pool_bytes != fo.bytes || slot == decode_pool_layout_.end() ||
         slot->second.offset != rec.resident_pool_offset || slot->second.bytes != fo.bytes ||
         !is_pool_contents_valid(tid, size_t(fo.bytes)) || (rec.release_host_on_move && rec.has_host_backing()) ||
@@ -1015,7 +1009,7 @@ void PagedRuntime::wait_segment_d2h_recorded(ActiveEvictSegment* seg) {
 
 void PagedRuntime::arm_async_evictions(std::vector<EvictSegment> segments) {
   if (segments.empty()) return;
-  uint8_t* const arena_base = table_.stream_arena_ptr();
+  uint8_t* const arena_base = table_.arena().ptr();
   if (!arena_base) {
     throw std::logic_error("paged PagedRuntime::arm_async_evictions: null stream_arena_ptr");
   }
@@ -1253,8 +1247,8 @@ void PagedRuntime::drain_evictions() {
 }
 
 void PagedRuntime::record_promoted_slots(const std::vector<PromotedArenaSlot>& slots) {
-  if (slots.empty() || !table_.stream_arena_ptr()) return;
-  const size_t mapped = table_.stream_arena_mapped_bytes();
+  if (slots.empty() || !table_.arena().ptr()) return;
+  const size_t mapped = table_.arena().mapped_bytes();
   for (const PromotedArenaSlot& s : slots) {
     if (s.object < 0 || size_t(s.object) >= table_.size() || s.bytes == 0) continue;
     if (s.offset > mapped || s.bytes > mapped - s.offset) continue;

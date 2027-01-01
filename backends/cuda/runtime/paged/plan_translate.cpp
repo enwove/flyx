@@ -170,7 +170,7 @@ class PlanTranslator {
     const PlanSteps steps = read_steps(objects);
     read_residents(objects);
     lay_out_pool();
-    tp_.prev_arena_mapped = rt_.table_.stream_arena_mapped_bytes();
+    tp_.prev_arena_mapped = rt_.table_.arena().mapped_bytes();
     tp_.arena_mapped_target = tp_.prev_arena_mapped;
     if (tp_.simulate_pools) {
       fit_device(objects, steps);
@@ -258,7 +258,7 @@ class PlanTranslator {
   // The decode layout after this plan, and how far each phase's part of the pool reaches.
   void lay_out_pool() {
     tp_.next_shared_pool_enabled = rt_.shared_phase_pool_enabled_ || !tp_.pool_slots.empty() || tp_.arena_end > 0 ||
-                                   rt_.table_.stream_arena_mapped_bytes() > 0;
+                                   rt_.table_.arena().mapped_bytes() > 0;
     tp_.next_decode_pool_end = rt_.decode_pool_end_bytes_;
     tp_.next_prefill_pool_end = rt_.prefill_pool_end_bytes_;
     tp_.next_prefill_pool_reach = rt_.prefill_pool_reach_bytes_;
@@ -375,7 +375,7 @@ class PlanTranslator {
   }
 
   bool pool_bytes_valid() const {
-    const uintptr_t base = uintptr_t(rt_.table_.stream_arena_ptr());
+    const uintptr_t base = uintptr_t(rt_.table_.arena().ptr());
     return base != 0 && base == rt_.pool_valid_va_base_;
   }
 

@@ -4,6 +4,8 @@
 // piece in the order the weights are packed, and the packing waits for the pieces an object lies on alone.
 #pragma once
 
+#include "backends/cuda/runtime/paged/granule_runs.h"
+
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -17,11 +19,6 @@
 #include <vector>
 
 namespace flyx::cuda::paged {
-
-struct GranuleRange {
-  size_t first_g = 0;
-  size_t end_g = 0;
-};
 
 // Appends `run` to `pieces`, cut into pieces of at most `most` granules.
 inline void cut_pieces(const GranuleRange& run, size_t most, std::vector<GranuleRange>* pieces) {
