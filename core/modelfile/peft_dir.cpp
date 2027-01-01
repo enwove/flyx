@@ -14,24 +14,22 @@
 // file (DoRA magnitudes, embedding adapters, modules saved whole, a vision tower's adapters) is refused by name, never
 // left out: a model without it would decode another model.
 #include <algorithm>
-#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <limits>
 #include <map>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "core/interfaces/json_depth.h"
+#include "core/modelfile/module_pattern.h"
 #include "core/modelfile/readers.h"
 #include "core/os/path.h"
 
@@ -90,664 +88,30 @@ bool read_bounded_int(const ojson& v, int64_t lo, int64_t hi, int64_t* out) {
   return true;
 }
 
-// ---- Bounded linear-time pattern matcher (HF PEFT get_pattern_key semantics) ------------------------------------
-// Implements Python's `re.match(rf"(.*\.)?({pattern})$", module_key)` without std::regex (zero recursion, O(S*N)
-// worst-case Thompson NFA, refusing lookarounds and backreferences at config parse time).  Literal keys use an O(1)
-// hash table over dot-suffixes; unescaped-dot keys (e.g. "model.layers.0.self_attn.q_proj") use a fixed-length fast
-// path; general regexes compile to a bounded Thompson NFA.
+// What an adapter's product is multiplied by (LoRA's alpha / r, rank-stabilized LoRA's alpha / sqrt(r)), and whether a
+// float32 holds it: a scale of 0 adds nothing.
+double lora_scale(double alpha, int rank, bool rslora) {
+  return rslora ? alpha / std::sqrt(double(rank)) : alpha / double(rank);
+}
+bool usable_scale(double s) { return std::isfinite(float(s)) && float(s) != 0.f; }
 
-struct CharSet {
-  uint64_t bits[4] = {};
-  void set(unsigned char c) { bits[c >> 6] |= uint64_t(1) << (c & 63); }
-  bool test(unsigned char c) const { return (bits[c >> 6] & (uint64_t(1) << (c & 63))) != 0; }
-  void invert() {
-    for (uint64_t& b : bits) b = ~b;
+// A module's rank and alpha: its first pattern's in the config's tables, else the adapter's.
+class ModuleRanks {
+ public:
+  explicit ModuleRanks(const PeftConfig& c) : all_(c), ranks_(c.rank_pattern), alphas_(c.alpha_pattern) {}
+  int rank(std::string_view module) const {
+    const int* r = ranks_.find(module);
+    return r ? *r : all_.rank;
   }
-  void add_range(unsigned char lo, unsigned char hi) {
-    for (unsigned c = lo; c <= hi; ++c) set(static_cast<unsigned char>(c));
-  }
-  void add_digit() { add_range('0', '9'); }
-  void add_word() {
-    add_range('A', 'Z');
-    add_range('a', 'z');
-    add_range('0', '9');
-    set('_');
-  }
-  void add_space() {
-    for (unsigned char c : {' ', '\t', '\r', '\n', '\f', '\v'}) set(c);
-  }
-  void add_dot() {
-    invert();
-    bits[static_cast<unsigned char>('\n') >> 6] &= ~(uint64_t(1) << (static_cast<unsigned char>('\n') & 63));
-  }
-  void merge(const CharSet& o) {
-    for (int i = 0; i < 4; ++i) bits[i] |= o.bits[i];
-  }
-};
-
-struct PatternNfa {
-  enum class Op : uint8_t { kCharSet, kSplit, kAnchorStart, kAnchorEnd, kAccept };
-  struct State {
-    Op op = Op::kSplit;
-    int out1 = -1;
-    int out2 = -1;
-    int cs = -1;
-  };
-  std::vector<State> states;
-  std::vector<CharSet> charsets;
-  int start = 0;
-
-  static constexpr size_t kMaxDepth = 64;
-  static constexpr size_t kMaxAstNodes = 2048;
-  static constexpr size_t kMaxStates = 2048;
-  static constexpr int kMaxRepeatCount = 64;
-
-  bool compile(std::string_view pat, std::string* err) {
-    enum class NodeKind : uint8_t { kEmpty, kCharSet, kAnchorStart, kAnchorEnd, kConcat, kAlt, kRepeat };
-    struct AstNode {
-      NodeKind kind = NodeKind::kEmpty;
-      int cs = -1;
-      int sub = -1;
-      int rep_min = 0, rep_max = 0;
-      std::vector<int> children;
-    };
-    std::vector<AstNode> nodes;
-    charsets.clear();
-    states.clear();
-
-    auto add_node = [&](AstNode n) -> int {
-      if (nodes.size() >= kMaxAstNodes) return *err = "pattern is too complex", -1;
-      nodes.push_back(std::move(n));
-      return int(nodes.size()) - 1;
-    };
-    auto add_cs_node = [&](const CharSet& cs) -> int {
-      const int idx = int(charsets.size());
-      charsets.push_back(cs);
-      AstNode n;
-      n.kind = NodeKind::kCharSet;
-      n.cs = idx;
-      return add_node(std::move(n));
-    };
-
-    auto parse_shorthand = [](char e, CharSet* out) -> bool {
-      *out = {};
-      switch (e) {
-        case 'd': out->add_digit(); return true;
-        case 'D': out->add_digit(); out->invert(); return true;
-        case 'w': out->add_word(); return true;
-        case 'W': out->add_word(); out->invert(); return true;
-        case 's': out->add_space(); return true;
-        case 'S': out->add_space(); out->invert(); return true;
-        default: return false;
-      }
-    };
-
-    struct Frame {
-      std::vector<int> alts;
-      std::vector<int> seq;
-      bool last_quantified = false;
-    };
-    std::vector<Frame> stack(1);
-
-    auto push_atom = [&](int id) {
-      stack.back().seq.push_back(id);
-      stack.back().last_quantified = false;
-    };
-
-    auto flush_seq = [&](Frame& f) -> bool {
-      if (f.seq.empty()) {
-        const int id = add_node(AstNode{NodeKind::kEmpty});
-        if (id < 0) return false;
-        f.alts.push_back(id);
-      } else if (f.seq.size() == 1) {
-        f.alts.push_back(f.seq[0]);
-      } else {
-        AstNode n;
-        n.kind = NodeKind::kConcat;
-        n.children = std::move(f.seq);
-        const int id = add_node(std::move(n));
-        if (id < 0) return false;
-        f.alts.push_back(id);
-      }
-      f.seq.clear();
-      f.last_quantified = false;
-      return true;
-    };
-
-    auto close_frame = [&](Frame& f) -> int {
-      if (!flush_seq(f)) return -1;
-      if (f.alts.size() == 1) return f.alts[0];
-      AstNode n;
-      n.kind = NodeKind::kAlt;
-      n.children = std::move(f.alts);
-      return add_node(std::move(n));
-    };
-
-    size_t i = 0;
-    while (i < pat.size()) {
-      const char c = pat[i];
-      if (c == '(') {
-        if (stack.size() >= kMaxDepth) return *err = "pattern nesting too deep", false;
-        if (i + 1 < pat.size() && pat[i + 1] == '?') {
-          if (i + 2 < pat.size() && pat[i + 2] == ':') {
-            i += 3;
-            stack.emplace_back();
-          } else if (pat.substr(i).starts_with("(?=") || pat.substr(i).starts_with("(?!") ||
-                     pat.substr(i).starts_with("(?<=") || pat.substr(i).starts_with("(?<!")) {
-            return *err = "lookaround assertions (?= / (?! / (?<= / (?<! are not supported in pattern", false;
-          } else {
-            return *err = "unsupported group syntax '(?' in pattern", false;
-          }
-        } else {
-          ++i;
-          stack.emplace_back();
-        }
-      } else if (c == ')') {
-        if (stack.size() <= 1) return *err = "unmatched ')' in pattern", false;
-        const int grp = close_frame(stack.back());
-        if (grp < 0) return false;
-        stack.pop_back();
-        push_atom(grp);
-        ++i;
-      } else if (c == '|') {
-        if (!flush_seq(stack.back())) return false;
-        ++i;
-      } else if (c == '^') {
-        const int id = add_node(AstNode{NodeKind::kAnchorStart});
-        if (id < 0) return false;
-        push_atom(id);
-        ++i;
-      } else if (c == '$') {
-        const int id = add_node(AstNode{NodeKind::kAnchorEnd});
-        if (id < 0) return false;
-        push_atom(id);
-        ++i;
-      } else if (c == '.') {
-        CharSet cs;
-        cs.add_dot();
-        const int id = add_cs_node(cs);
-        if (id < 0) return false;
-        push_atom(id);
-        ++i;
-      } else if (c == '[') {
-        ++i;
-        bool neg = false;
-        if (i < pat.size() && pat[i] == '^') {
-          neg = true;
-          ++i;
-        }
-        CharSet cs;
-        auto parse_class_atom = [&](bool* is_single, unsigned char* ch, CharSet* sub_cs) -> bool {
-          if (i >= pat.size()) return *err = "unterminated character class '[' in pattern", false;
-          if (pat[i] == '\\') {
-            if (i + 1 >= pat.size()) return *err = "unterminated escape in character class", false;
-            const char e = pat[++i];
-            ++i;
-            if (e >= '0' && e <= '9') return *err = "backreferences are not supported in pattern", false;
-            if (parse_shorthand(e, sub_cs)) {
-              *is_single = false;
-              return true;
-            }
-            *is_single = true;
-            if (e == 't') *ch = '\t';
-            else if (e == 'n') *ch = '\n';
-            else if (e == 'r') *ch = '\r';
-            else if (!std::isalnum(static_cast<unsigned char>(e))) *ch = static_cast<unsigned char>(e);
-            else return *err = std::string("unsupported escape '\\") + e + "' in character class", false;
-            return true;
-          }
-          *is_single = true;
-          *ch = static_cast<unsigned char>(pat[i++]);
-          return true;
-        };
-        bool first = true;
-        bool closed = false;
-        while (i < pat.size()) {
-          if (!first && pat[i] == ']') {
-            ++i;
-            closed = true;
-            break;
-          }
-          first = false;
-          bool s1 = false;
-          unsigned char c1 = 0;
-          CharSet cs1;
-          if (!parse_class_atom(&s1, &c1, &cs1)) return false;
-          if (i + 1 < pat.size() && pat[i] == '-' && pat[i + 1] != ']') {
-            if (!s1) return *err = "bad character range in pattern", false;
-            ++i;  // consume '-'
-            bool s2 = false;
-            unsigned char c2 = 0;
-            CharSet cs2;
-            if (!parse_class_atom(&s2, &c2, &cs2)) return false;
-            if (!s2) return *err = "bad character range in pattern", false;
-            if (c1 > c2) return *err = "reversed character range in pattern", false;
-            cs.add_range(c1, c2);
-          } else {
-            if (s1) cs.set(c1);
-            else cs.merge(cs1);
-          }
-        }
-        if (!closed) return *err = "unterminated character class '[' in pattern", false;
-        if (neg) cs.invert();
-        const int id = add_cs_node(cs);
-        if (id < 0) return false;
-        push_atom(id);
-      } else if (c == '*' || c == '+' || c == '?') {
-        auto& seq = stack.back().seq;
-        if (seq.empty()) return *err = "nothing to repeat before quantifier in pattern", false;
-        if (stack.back().last_quantified)
-          return *err = "multiple repeat in pattern", false;
-        AstNode rep;
-        rep.kind = NodeKind::kRepeat;
-        rep.sub = seq.back();
-        rep.rep_min = (c == '+') ? 1 : 0;
-        rep.rep_max = (c == '?') ? 1 : -1;
-        ++i;
-        if (i < pat.size() && pat[i] == '?') ++i;  // non-greedy modifier: same full-match boolean result
-        const int id = add_node(std::move(rep));
-        if (id < 0) return false;
-        seq.back() = id;
-        stack.back().last_quantified = true;
-      } else if (c == '{') {
-        size_t j = i + 1;
-        int m = 0, n = 0;
-        bool has_m = false, has_comma = false, has_n = false;
-        while (j < pat.size() && pat[j] >= '0' && pat[j] <= '9') {
-          has_m = true;
-          if (m <= kMaxRepeatCount) m = m * 10 + (pat[j] - '0');
-          ++j;
-        }
-        if (j < pat.size() && pat[j] == ',') {
-          has_comma = true;
-          ++j;
-          while (j < pat.size() && pat[j] >= '0' && pat[j] <= '9') {
-            has_n = true;
-            if (n <= kMaxRepeatCount) n = n * 10 + (pat[j] - '0');
-            ++j;
-          }
-        }
-        if (j < pat.size() && pat[j] == '}' && (has_m || (has_comma && has_n))) {
-          auto& seq = stack.back().seq;
-          if (seq.empty()) return *err = "nothing to repeat before '{...}' in pattern", false;
-          if (stack.back().last_quantified)
-            return *err = "multiple repeat in pattern", false;
-          if (m > kMaxRepeatCount || (has_n && n > kMaxRepeatCount))
-            return *err = "repeat count exceeds limit (64) in pattern", false;
-          if (has_comma && has_n && m > n) return *err = "min repeat greater than max repeat in pattern", false;
-          AstNode rep;
-          rep.kind = NodeKind::kRepeat;
-          rep.sub = seq.back();
-          rep.rep_min = m;
-          rep.rep_max = has_comma ? (has_n ? n : -1) : m;
-          i = j + 1;
-          if (i < pat.size() && pat[i] == '?') ++i;
-          const int id = add_node(std::move(rep));
-          if (id < 0) return false;
-          seq.back() = id;
-          stack.back().last_quantified = true;
-        } else {
-          CharSet cs;
-          cs.set('{');
-          const int id = add_cs_node(cs);
-          if (id < 0) return false;
-          push_atom(id);
-          ++i;
-        }
-      } else if (c == '\\') {
-        if (i + 1 >= pat.size()) return *err = "dangling trailing backslash in pattern", false;
-        const char e = pat[++i];
-        ++i;
-        if (e >= '0' && e <= '9') return *err = "backreferences are not supported in pattern", false;
-        CharSet cs;
-        if (parse_shorthand(e, &cs)) {
-          const int id = add_cs_node(cs);
-          if (id < 0) return false;
-          push_atom(id);
-        } else if (e == 'A' || e == 'Z') {
-          const int id = add_node(AstNode{e == 'A' ? NodeKind::kAnchorStart : NodeKind::kAnchorEnd});
-          if (id < 0) return false;
-          push_atom(id);
-        } else if (e == 't' || e == 'n' || e == 'r' || !std::isalnum(static_cast<unsigned char>(e))) {
-          const unsigned char lit = e == 't' ? '\t' : e == 'n' ? '\n' : e == 'r' ? '\r' : static_cast<unsigned char>(e);
-          cs.set(lit);
-          const int id = add_cs_node(cs);
-          if (id < 0) return false;
-          push_atom(id);
-        } else {
-          return *err = std::string("unsupported escape '\\") + e + "' in pattern", false;
-        }
-      } else {
-        CharSet cs;
-        cs.set(static_cast<unsigned char>(c));
-        const int id = add_cs_node(cs);
-        if (id < 0) return false;
-        push_atom(id);
-        ++i;
-      }
-    }
-    if (stack.size() != 1) return *err = "unclosed '(' in pattern", false;
-    const int root = close_frame(stack.back());
-    if (root < 0) return false;
-
-    // Iterative AST -> Thompson NFA compilation (zero recursion).
-    auto new_state = [&]() -> int {
-      if (states.size() >= kMaxStates) return *err = "pattern is too complex", -1;
-      states.emplace_back();
-      return int(states.size()) - 1;
-    };
-    start = new_state();
-    const int accept = new_state();
-    if (start < 0 || accept < 0) return false;
-    states[size_t(accept)] = {Op::kAccept, -1, -1, -1};
-
-    struct CompileTask {
-      int node, entry, exit;
-    };
-    std::vector<CompileTask> work;
-    work.push_back({root, start, accept});
-    while (!work.empty()) {
-      const CompileTask task = work.back();
-      work.pop_back();
-      const AstNode& n = nodes[size_t(task.node)];
-      switch (n.kind) {
-        case NodeKind::kEmpty:
-          states[size_t(task.entry)] = {Op::kSplit, task.exit, -1, -1};
-          break;
-        case NodeKind::kCharSet:
-          states[size_t(task.entry)] = {Op::kCharSet, task.exit, -1, n.cs};
-          break;
-        case NodeKind::kAnchorStart:
-          states[size_t(task.entry)] = {Op::kAnchorStart, task.exit, -1, -1};
-          break;
-        case NodeKind::kAnchorEnd:
-          states[size_t(task.entry)] = {Op::kAnchorEnd, task.exit, -1, -1};
-          break;
-        case NodeKind::kConcat: {
-          int cur = task.entry;
-          for (size_t k = 0; k < n.children.size(); ++k) {
-            const int nxt = (k + 1 == n.children.size()) ? task.exit : new_state();
-            if (nxt < 0) return false;
-            work.push_back({n.children[k], cur, nxt});
-            cur = nxt;
-          }
-          break;
-        }
-        case NodeKind::kAlt: {
-          int cur = task.entry;
-          for (size_t k = 0; k + 1 < n.children.size(); ++k) {
-            const int b1 = new_state();
-            const int b2 = new_state();
-            if (b1 < 0 || b2 < 0) return false;
-            states[size_t(cur)] = {Op::kSplit, b1, b2, -1};
-            work.push_back({n.children[k], b1, task.exit});
-            if (k + 2 == n.children.size()) work.push_back({n.children[k + 1], b2, task.exit});
-            else cur = b2;
-          }
-          break;
-        }
-        case NodeKind::kRepeat: {
-          if (n.rep_min == 0 && n.rep_max == 0) {
-            states[size_t(task.entry)] = {Op::kSplit, task.exit, -1, -1};
-          } else if (n.rep_max < 0) {
-            if (n.rep_min == 0) {
-              const int body = new_state();
-              if (body < 0) return false;
-              states[size_t(task.entry)] = {Op::kSplit, body, task.exit, -1};
-              work.push_back({n.sub, body, task.entry});
-            } else {
-              int cur = task.entry;
-              for (int k = 0; k + 1 < n.rep_min; ++k) {
-                const int nxt = new_state();
-                if (nxt < 0) return false;
-                work.push_back({n.sub, cur, nxt});
-                cur = nxt;
-              }
-              const int loop = new_state();
-              if (loop < 0) return false;
-              work.push_back({n.sub, cur, loop});
-              states[size_t(loop)] = {Op::kSplit, cur, task.exit, -1};
-            }
-          } else {
-            int cur = task.entry;
-            for (int k = 0; k < n.rep_min; ++k) {
-              const int nxt = (k + 1 == n.rep_min && n.rep_min == n.rep_max) ? task.exit : new_state();
-              if (nxt < 0) return false;
-              work.push_back({n.sub, cur, nxt});
-              cur = nxt;
-            }
-            const int opt = n.rep_max - n.rep_min;
-            for (int k = 0; k < opt; ++k) {
-              const int body = new_state();
-              const int nxt = (k + 1 == opt) ? task.exit : new_state();
-              if (body < 0 || nxt < 0) return false;
-              states[size_t(cur)] = {Op::kSplit, body, nxt, -1};
-              work.push_back({n.sub, body, nxt});
-              cur = nxt;
-            }
-          }
-          break;
-        }
-      }
-    }
-    return true;
+  double scale(std::string_view module, int rank) const {
+    const double* a = alphas_.find(module);
+    return lora_scale(a ? *a : all_.alpha, rank, all_.rslora);
   }
 
-  // Matches `re.match(rf"(.*\.)?({pattern})$", text)` in O(states.size() * text.size()).
-  bool match(std::string_view text) const {
-    const size_t S = states.size();
-    std::vector<int> cur, next, work;
-    std::vector<int> seen_eps(S, -1), seen_next(S, -1);
-    cur.reserve(S);
-    next.reserve(S);
-    work.reserve(S);
-    bool prefix_alive = true;
-    for (size_t pos = 0; pos <= text.size(); ++pos) {
-      const int gen = int(pos);
-      auto add_eps = [&](int st) {
-        if (st >= 0 && seen_eps[size_t(st)] != gen) {
-          seen_eps[size_t(st)] = gen;
-          work.push_back(st);
-        }
-      };
-      work.clear();
-      if (pos == 0 || (prefix_alive && text[pos - 1] == '.')) add_eps(start);
-      for (int st : cur) add_eps(st);
-      cur.clear();
-      while (!work.empty()) {
-        const int st = work.back();
-        work.pop_back();
-        const State& ns = states[size_t(st)];
-        switch (ns.op) {
-          case Op::kSplit:
-            add_eps(ns.out1);
-            add_eps(ns.out2);
-            break;
-          case Op::kAnchorStart:
-            if (pos == 0) add_eps(ns.out1);
-            break;
-          case Op::kAnchorEnd:
-            if (pos == text.size()) add_eps(ns.out1);
-            break;
-          case Op::kAccept:
-            if (pos == text.size()) return true;
-            break;
-          case Op::kCharSet:
-            cur.push_back(st);
-            break;
-        }
-      }
-      if (pos == text.size()) return false;
-      const unsigned char c = static_cast<unsigned char>(text[pos]);
-      if (c == '\n') prefix_alive = false;
-      next.clear();
-      for (int st : cur) {
-        const State& ns = states[size_t(st)];
-        if (charsets[size_t(ns.cs)].test(c) && ns.out1 >= 0 && seen_next[size_t(ns.out1)] != gen) {
-          seen_next[size_t(ns.out1)] = gen;
-          next.push_back(ns.out1);
-        }
-      }
-      cur.swap(next);
-    }
-    return false;
-  }
-};
-
-// Fast classification of a pattern: pure literal (including escaped punctuation like `\.`), fixed-length sequence of
-// literals and `.` wildcards (common in per-layer rank_pattern configs), or general Thompson NFA.
-enum class PatternKind : uint8_t { kLiteral, kFixedDot, kNfa };
-struct CompiledPattern {
-  PatternKind kind = PatternKind::kLiteral;
-  std::string chars;
-  std::vector<uint8_t> is_dot;
-  PatternNfa nfa;
-
-  bool compile(std::string_view pat, std::string* err) {
-    chars.clear();
-    is_dot.clear();
-    bool has_dot = false;
-    bool simple = true;
-    for (size_t i = 0; i < pat.size(); ++i) {
-      const char c = pat[i];
-      if (c == '^' || c == '$' || c == '|' || c == '?' || c == '*' || c == '+' || c == '(' || c == ')' || c == '[' ||
-          c == ']' || c == '{' || c == '}') {
-        simple = false;
-        break;
-      }
-      if (c == '.') {
-        chars.push_back('.');
-        is_dot.push_back(1);
-        has_dot = true;
-      } else if (c == '\\') {
-        if (i + 1 >= pat.size()) {
-          simple = false;
-          break;
-        }
-        const char nx = pat[++i];
-        if (std::isalnum(static_cast<unsigned char>(nx))) {
-          simple = false;
-          break;
-        }
-        chars.push_back(nx);
-        is_dot.push_back(0);
-      } else {
-        chars.push_back(c);
-        is_dot.push_back(0);
-      }
-    }
-    if (simple) {
-      kind = has_dot ? PatternKind::kFixedDot : PatternKind::kLiteral;
-      return true;
-    }
-    kind = PatternKind::kNfa;
-    return nfa.compile(pat, err);
-  }
-
-  bool match_non_literal(std::string_view text) const {
-    if (kind == PatternKind::kFixedDot) {
-      const size_t L = chars.size();
-      if (text.size() < L) return false;
-      const size_t start = text.size() - L;
-      if (start > 0) {
-        if (text[start - 1] != '.') return false;
-        if (text.substr(0, start).find('\n') != std::string_view::npos) return false;
-      }
-      for (size_t k = L; k-- > 0;) {
-        const char tc = text[start + k];
-        if (is_dot[k]) {
-          if (tc == '\n') return false;
-        } else if (tc != chars[k]) {
-          return false;
-        }
-      }
-      return true;
-    }
-    return nfa.match(text);
-  }
-};
-
-template <class T>
-struct PatternMap {
-  struct NonLiteral {
-    size_t idx = 0;
-    CompiledPattern pat;
-  };
-  std::vector<T> values;
-  std::unordered_map<std::string, size_t> literal_first_idx;
-  std::vector<NonLiteral> non_literal;
-
-  bool build(const std::vector<std::pair<std::string, T>>& entries, const char* what, std::string* err) {
-    values.clear();
-    literal_first_idx.clear();
-    non_literal.clear();
-    values.reserve(entries.size());
-    for (size_t i = 0; i < entries.size(); ++i) {
-      const std::string& key = entries[i].first;
-      if (key.empty() || key.size() > kMaxPatternKeyBytes)
-        return *err = std::string(what) + " key must be 1 to 256 bytes", false;
-      CompiledPattern cp;
-      std::string why;
-      if (!cp.compile(key, &why))
-        return *err = std::string(what) + "[\"" + shown(key) + "\"]: " + why, false;
-      values.push_back(entries[i].second);
-      if (cp.kind == PatternKind::kLiteral) literal_first_idx.try_emplace(std::move(cp.chars), i);
-      else non_literal.push_back({i, std::move(cp)});
-    }
-    return true;
-  }
-
-  const T* find(std::string_view module_key) const {
-    if (values.empty()) return nullptr;
-    size_t best_idx = values.size();
-    if (!literal_first_idx.empty()) {
-      bool prefix_ok = true;
-      for (size_t start = 0; start <= module_key.size(); ++start) {
-        if (start == 0 || (prefix_ok && module_key[start - 1] == '.')) {
-          const auto it = literal_first_idx.find(std::string(module_key.substr(start)));
-          if (it != literal_first_idx.end() && it->second < best_idx) best_idx = it->second;
-        }
-        if (start < module_key.size() && module_key[start] == '\n') prefix_ok = false;
-      }
-    }
-    for (const NonLiteral& entry : non_literal) {
-      if (entry.idx >= best_idx) break;
-      if (entry.pat.match_non_literal(module_key)) {
-        best_idx = entry.idx;
-        break;
-      }
-    }
-    return best_idx < values.size() ? &values[best_idx] : nullptr;
-  }
-};
-
-struct PatternMatcher {
-  int global_rank = 0;
-  double global_alpha = 8.0;
-  bool rslora = false;
-  PatternMap<int> ranks;
-  PatternMap<double> alphas;
-
-  bool build(const PeftConfig& cfg, std::string* err) {
-    global_rank = cfg.rank;
-    global_alpha = cfg.alpha;
-    rslora = cfg.rslora;
-    if (global_rank < 0 || global_rank > kMaxRank)
-      return *err = "r " + std::to_string(global_rank) + ": a rank of 1 to 4096", false;
-    if (!std::isfinite(global_alpha)) return *err = "lora_alpha must be a finite number", false;
-    return ranks.build(cfg.rank_pattern, "rank_pattern", err) &&
-           alphas.build(cfg.alpha_pattern, "alpha_pattern", err);
-  }
-
-  int rank_for(std::string_view module_key) const {
-    if (const int* r = ranks.find(module_key)) return *r;
-    return global_rank;
-  }
-
-  double alpha_for(std::string_view module_key) const {
-    if (const double* a = alphas.find(module_key)) return *a;
-    return global_alpha;
-  }
+ private:
+  const PeftConfig& all_;
+  const PatternTable<int> ranks_;
+  const PatternTable<double> alphas_;
 };
 
 // Reads one of the config's pattern tables, in the file's order: read(pattern, value, at) for each entry, `at` what a
@@ -765,9 +129,11 @@ void read_patterns(const ojson& c, const std::string& name, Read read) {
       throw std::runtime_error(name + " key must be 1 to 256 bytes");
     const std::string at = name + "[\"" + shown(k) + "\"]: ";
     read(k, it.value(), at);
-    CompiledPattern compiled;
-    std::string why;
-    if (!compiled.compile(k, &why)) throw std::runtime_error(at + why);
+    try {
+      ModulePattern{k};
+    } catch (const std::runtime_error& e) {
+      throw std::runtime_error(at + e.what());
+    }
   }
 }
 
@@ -845,22 +211,16 @@ void parse_peft_config(const ojson& c, PeftConfig* out) {
 
   const int min_rank = r > 0 ? (pat_min_rank > 0 ? std::min(int(r), pat_min_rank) : int(r)) : pat_min_rank;
   const int max_rank = std::max(int(r), pat_max_rank);
-  const double scale = r > 0 ? (rslora ? alpha / std::sqrt(double(r)) : alpha / double(r)) : 0.0;
-  auto scale_ok = [&](double a, int rk) {
-    const double s = rslora ? a / std::sqrt(double(rk)) : a / double(rk);
-    return std::isfinite(float(s)) && float(s) != 0.f;
-  };
-  if (rank_pattern.empty() && alpha_pattern.empty()) {
-    if (!scale_ok(alpha, int(r))) throw std::runtime_error("lora_alpha must give a finite nonzero float scale");
-  } else if (alpha_pattern.empty()) {
-    if (!scale_ok(alpha, min_rank) && !scale_ok(alpha, max_rank))
+  // (the least and the most rank: the adapter's own where no pattern gives another)
+  if (alpha_pattern.empty()) {
+    if (!usable_scale(lora_scale(alpha, min_rank, rslora)) && !usable_scale(lora_scale(alpha, max_rank, rslora)))
       throw std::runtime_error("lora_alpha must give a finite nonzero float scale");
   } else if (alpha == 0.0 && !any_nonzero_pat_alpha) {
     throw std::runtime_error("lora_alpha / alpha_pattern must give a finite nonzero float scale");
   }
 
   out->rank = int(r);
-  out->scale = scale;
+  out->scale = r > 0 ? lora_scale(alpha, int(r), rslora) : 0.0;
   out->alpha = alpha;
   out->rslora = rslora;
   out->rank_pattern = std::move(rank_pattern);
@@ -1017,7 +377,7 @@ struct Tensor {
   std::vector<int64_t> shape;  // as read: the shared side of an expert stack without its leading 1
 };
 
-bool check_tensor(const std::string& key, const json& r, const PatternMatcher& matcher, Tensor* t, std::string* why) {
+bool check_tensor(const std::string& key, const json& r, const ModuleRanks& ranks, Tensor* t, std::string* why) {
   const std::string name = shown(key);
   std::string no;
   if (!parse_name(key, &t->layer, &t->linear, &t->side, &t->module_key, &no)) return *why = name + ": " + no, false;
@@ -1042,15 +402,14 @@ bool check_tensor(const std::string& key, const json& r, const PatternMatcher& m
   } else if (t->shape.size() != 2) {
     return *why = name + ": shape " + dims(t->shape) + ", not a matrix", false;
   }
-  const int r_m = matcher.rank_for(t->module_key);
+  const int r_m = ranks.rank(t->module_key);
   if (r_m == 0)
     return *why = name + ": resolved rank is 0 (module \"" + shown(t->module_key) + "\" is disabled by rank_pattern)",
            false;
   if (r_m < 1 || r_m > kMaxRank)
     return *why = name + ": resolved rank " + std::to_string(r_m) + " is not in 1 to 4096", false;
-  const double alpha_m = matcher.alpha_for(t->module_key);
-  const double scale_m = matcher.rslora ? alpha_m / std::sqrt(double(r_m)) : alpha_m / double(r_m);
-  if (!std::isfinite(float(scale_m)) || float(scale_m) == 0.f)
+  const double scale_m = ranks.scale(t->module_key, r_m);
+  if (!usable_scale(scale_m))
     return *why = name + ": resolved lora_alpha gives a non-finite or zero float scale", false;
   if ((t->side == 'A' ? t->shape[t->shape.size() - 2] : t->shape.back()) != r_m)
     return *why = name + ": shape " + dims(raw_shape) + " is not of rank r = " + std::to_string(r_m) +
@@ -1083,7 +442,7 @@ std::string place(const Tensor& t) {
   return t.layer < 0 ? t.linear : "L" + std::to_string(t.layer) + "." + t.linear;
 }
 
-bool pair_tensors(const json& h, const PatternMatcher& matcher, Paired* out, std::string* why) {
+bool pair_tensors(const json& h, const ModuleRanks& ranks, Paired* out, std::string* why) {
   if (!h.is_object()) return *why = "not a JSON object", false;
   struct SideState {
     bool a = false;
@@ -1095,7 +454,7 @@ bool pair_tensors(const json& h, const PatternMatcher& matcher, Paired* out, std
   for (auto it = h.begin(); it != h.end(); ++it) {
     if (it.key() == "__metadata__") continue;
     Tensor t;
-    if (!check_tensor(it.key(), it.value(), matcher, &t, why)) return false;
+    if (!check_tensor(it.key(), it.value(), ranks, &t, why)) return false;
     const std::string key = place(t);
     auto [sit, inserted] = sides.try_emplace(key);
     SideState& st = sit->second;
@@ -1141,10 +500,8 @@ bool peft_header_ok(const std::string& header, const PeftConfig& cfg, std::strin
   try {
     if (header.size() > kSafetensorsHeaderMaxBytes) throw std::runtime_error("a header of more than 16 MiB");
     if (!interfaces::json_depth_within(header)) throw std::runtime_error("nested too deeply");
-    PatternMatcher matcher;
-    if (!matcher.build(cfg, why)) return false;
     Paired p;
-    if (!pair_tensors(json::parse(header), matcher, &p, why)) return false;
+    if (!pair_tensors(json::parse(header), ModuleRanks(cfg), &p, why)) return false;
     if (linears) linears->assign(p.linears.begin(), p.linears.end());
     if (layers) *layers = p.layers;
     return true;
@@ -1184,13 +541,11 @@ bool read_peft_dir(const std::string& dir, std::vector<std::unique_ptr<os::Mappe
     const ojson cfg_json = ojson::parse(cfg_text);
     PeftConfig cfg;
     parse_peft_config(cfg_json, &cfg);
-    PatternMatcher matcher;
-    if (!matcher.build(cfg, &why)) return *err = dir + ": " + why, false;
 
     SafetensorsFile sf;
     if (!open_safetensors(from_path(weights), &sf, err)) return false;
     Paired paired;
-    if (!pair_tensors(sf.header, matcher, &paired, &why)) return *err = dir + ": " + why, false;
+    if (!pair_tensors(sf.header, ModuleRanks(cfg), &paired, &why)) return *err = dir + ": " + why, false;
 
     *out = {};
     for (const auto& [key, t] : paired.tensors) {
@@ -1485,7 +840,7 @@ bool read_packed_lora(const std::string& path, std::vector<std::unique_ptr<os::M
         if (!it.value().is_number())
           return *err = fpath + ": scales[\"" + shown(it.key()) + "\"] must be a finite nonzero number", false;
         const double sc = it.value().get<double>();
-        if (!std::isfinite(float(sc)) || float(sc) == 0.f)
+        if (!usable_scale(sc))
           return *err = fpath + ": scales[\"" + shown(it.key()) + "\"] must give a finite nonzero float scale", false;
         mit2->second.scale = sc;
       }

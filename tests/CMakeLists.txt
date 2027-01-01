@@ -248,6 +248,7 @@ flyx_add_unit_test(flyx_format_test core/modelfile/flyx_test.cpp)
 flyx_add_unit_test(flyx_pack_test core/modelfile/flyx_pack_test.cpp)
 flyx_add_unit_test(drafter_dir_test core/modelfile/drafter_dir_test.cpp)
 add_dependencies(drafter_dir_test flyx-cpu_ref)
+flyx_add_unit_test(module_pattern_test core/modelfile/module_pattern_test.cpp)
 flyx_add_unit_test(peft_dir_test core/modelfile/peft_dir_test.cpp)
 flyx_add_unit_test(hub_test core/hub/hub_test.cpp Threads::Threads)
 flyx_add_unit_test(chat_test core/render/chat_test.cpp)
@@ -851,6 +852,7 @@ flyx_add_py_test(hub_concurrent ${CMAKE_CURRENT_SOURCE_DIR}/core/hub/check_concu
 # as the engine describes it: one drafter.
 add_test(NAME drafter_dir COMMAND drafter_dir_test ${ASSETS})
 set_tests_properties(drafter_dir PROPERTIES FIXTURES_REQUIRED gguf_assets)
+add_test(NAME module_pattern COMMAND module_pattern_test)
 add_test(NAME peft_dir COMMAND peft_dir_test)
 
 # Numbers on the command line: all of the text a number, inside what the option takes.
