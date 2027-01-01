@@ -848,9 +848,8 @@ bool prepare_all_rows() {
 template <int TERMS, int M_ROWS>
 void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s, const float* inv, int a_rows,
                   const ExpertMat& W, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse, float* out,
-                  int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16,
-                  const ExpertGroupTable* gt = nullptr, const ExpertGroupTable* gt_up = nullptr,
-                  bool act16 = false) {
+                  int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16, bool act16,
+                  const ExpertMat* W_up) {
   const int N_work = paired ? I_or_H : W.N;
   // Persistent: one block an SM (their shared memory fits one), never more than the column tiles of max_tiles tasks;
   // the blocks walk the live tiles of *n_tasks (the kernel's count, which the host does not know) on the device.
@@ -861,8 +860,7 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
   // The tile queue (k_moe_w4a4_tiles): the launch's scratch's zero-between-launches counters, a side launch's its own.
   int* queue = L.scratch && L.scratch->round_count && L.scratch->round_count_cap >= 2 ? L.scratch->round_count : nullptr;
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
-  const ExpertGroupTable tbl = gt ? *gt : ExpertGroupTable{};
-  const ExpertGroupTable tbl_up = gt_up ? *gt_up : ExpertGroupTable{};
+  const ExpertGroupTable up_table = W_up ? W_up->table : ExpertGroupTable{};
   const bool half_k = K % 128 != 0;  // the last stage holds 64 values
   if (K <= 0 || K % 64 != 0 || (half_k && paired))
     throw std::logic_error(
@@ -880,15 +878,15 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
     constexpr bool R2 = decltype(r2_tag)::value;
     launch_dependent_smem(k_moe_w4a4_tiles<TERMS, P, O16, MA, G, M_ROWS, SU, F, AB, HK, R2>, grid, dim3(kThreads),
                           smem, L, q, s, inv, a_rows, W.q, W.s, W.rs, W.N, I_or_H, K, sc->tasks, sc->n_tasks, max_tasks,
-                          sc->pairs, is_down ? 1 : top_k, beta, lbeta, out, ld_out, opt_arg<MA>(mact), opt_arg<G>(tbl),
-                          opt_arg<SU>(tbl_up), queue);
+                          sc->pairs, is_down ? 1 : top_k, beta, lbeta, out, ld_out, opt_arg<MA>(mact),
+                          opt_arg<G>(W.table), opt_arg<SU>(up_table), queue);
   };
   auto dispatch = [&](auto grp, auto ab_tag) {
     constexpr bool G = decltype(grp)::value;
     constexpr std::false_type F0{};
     constexpr std::true_type T1{};
     if constexpr (G) {
-      if (tbl_up.group_base) {  // separately stored up (moe_w4a4_fast_grouped checked: paired && fuse)
+      if (W_up) {  // (paired && fuse: moe_w4a4 checked)
         if (!moe_act_base(mact)) go(T1, F0, T1, T1, T1, T1, ab_tag, F0, F0);
         else go(T1, F0, F0, T1, T1, T1, ab_tag, F0, F0);
         return;
@@ -902,15 +900,15 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
     else if (half_k) go(F0, F0, F0, grp, F0, F0, F0, T1, F0);
     else go(F0, F0, F0, grp, F0, F0, F0, F0, F0);
   };
-  if (act16 && !paired) {  // gateless experts' up, its relu^2 in bf16 (moe_w4a4_fast_grouped checked)
+  if (act16 && !paired) {  // gateless experts' up, its relu^2 in bf16 (moe_w4a4 checked)
     constexpr std::false_type F0{};
     constexpr std::true_type T1{};
     go(F0, T1, F0, T1, F0, F0, F0, F0, T1);
   } else if (act16) {
-    if (tbl.group_base) dispatch(std::true_type{}, std::true_type{});
+    if (W.in_groups()) dispatch(std::true_type{}, std::true_type{});
     else dispatch(std::false_type{}, std::true_type{});
   } else {
-    if (tbl.group_base) dispatch(std::true_type{}, std::false_type{});
+    if (W.in_groups()) dispatch(std::true_type{}, std::false_type{});
     else dispatch(std::false_type{}, std::false_type{});
   }
 }
@@ -987,59 +985,35 @@ void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, con
 
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
               int top_k, const MoeAct& mact, bool fuse, float* out, int ld_out, const MoeScratch* sc, int max_tiles,
-              const Launch& L, bool out16, int tile_rows) {
-  if (K <= 0 || K % 64 != 0)
-    throw std::logic_error("moe_w4a4: K must be positive and a multiple of 64");
-  const size_t codes = size_t(kMoeA4Terms) * a_rows * (K / 2), scales = size_t(kMoeA4Terms) * a_rows * (K / 16);
-  const uint8_t* s = planes + (codes + 255) / 256 * 256;
-  const float* inv = reinterpret_cast<const float*>(s + (scales + 255) / 256 * 256);
+              const Launch& L, bool out16, int tile_rows, int terms, bool act16, const ExpertMat* W_up) {
+  if (K <= 0 || K % 64 != 0) throw std::logic_error("moe_w4a4: K must be positive and a multiple of 64");
+  if (terms != 1 && terms != 2) throw std::logic_error("moe_w4a4: terms must be 1 or 2");
+  if (tile_rows != kMoeA4Rows && tile_rows != kMoeA4RowsWide)
+    throw std::logic_error("moe_w4a4: tile_rows must be 64 or 128");
+  const bool relu2 = mact.kind == FLYX_MOE_RELU2 && W.N == I_or_H && K % 128 == 0;  // gateless: up alone
+  if (act16 && (is_down || !fuse || paired == relu2 || (relu2 && !W.in_groups())))
+    throw std::logic_error("moe_w4a4: bf16 activations need a fused paired gate|up GEMM, or gateless experts' up of "
+                           "K % 128 == 0 in groups");
+  if (W_up && (!paired || !fuse || is_down || W.N != I_or_H || !W_up->in_groups() ||
+               W_up->table.group_experts != W.table.group_experts))
+    throw std::logic_error("moe_w4a4: a separate up needs fused paired gate|up rows, N == I and groups as the gate's");
+  out16 = out16 && is_down && !paired;
   if (out16 && ((ld_out & 1) || (reinterpret_cast<uintptr_t>(out) & 3)))
     throw std::logic_error("moe_w4a4: binary16 pairs need an even row stride and 4-byte aligned rows");
-  if (tile_rows == kMoeA4RowsWide)
-    launch_terms<kMoeA4Terms, kMoeA4RowsWide>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, mact, fuse,
-                                              out, ld_out, sc, max_tiles, L, out16 && is_down && !paired);
-  else
-    launch_terms<kMoeA4Terms, kMoeA4Rows>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, mact, fuse, out,
-                                          ld_out, sc, max_tiles, L, out16 && is_down && !paired);
-}
-
-void moe_w4a4_fast_grouped(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W,
-                           const ExpertGroupTable& gt, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse,
-                           float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, int terms,
-                           bool act16, bool out16, int tile_rows, const ExpertGroupTable* gt_up) {
-  if (!gt.group_base || gt.group_experts <= 0)
-    throw std::logic_error("moe_w4a4_fast_grouped: missing ExpertGroupTable");
-  if (terms != 1 && terms != 2)
-    throw std::logic_error("moe_w4a4_fast_grouped: terms must be 1 or 2");
-  if (tile_rows != kMoeA4Rows && tile_rows != kMoeA4RowsWide)
-    throw std::logic_error("moe_w4a4_fast_grouped: tile_rows must be 64 or 128");
-  const bool relu2 = mact.kind == FLYX_MOE_RELU2 && W.N == I_or_H && K % 128 == 0;  // gateless: up alone
-  if (act16 && (is_down || !fuse || paired == relu2))
-    throw std::logic_error("moe_w4a4_fast_grouped: bf16 activations need a fused paired gate|up GEMM, or gateless "
-                           "experts' up of K % 128 == 0");
-  const bool o16 = out16 && is_down && !paired;
-  if (gt_up && (!paired || !fuse || is_down || !gt_up->group_base || gt_up->group_experts != gt.group_experts ||
-                W.N != I_or_H))
-    throw std::logic_error("moe_w4a4_fast_grouped: gt_up requires fused paired gate|up rows, a matching "
-                           "ExpertGroupTable and N == I");
-  if (K <= 0 || K % 64 != 0)
-    throw std::logic_error("moe_w4a4_fast_grouped: K must be positive and a multiple of 64");
   const size_t codes = size_t(terms) * a_rows * (K / 2), scales = size_t(terms) * a_rows * (K / 16);
   const uint8_t* s = planes + (codes + 255) / 256 * 256;
   const float* inv = reinterpret_cast<const float*>(s + (scales + 255) / 256 * 256);
-  if (o16 && ((ld_out & 1) || (reinterpret_cast<uintptr_t>(out) & 3)))
-    throw std::logic_error("moe_w4a4_fast_grouped: binary16 pairs need an even row stride and 4-byte aligned rows");
-  auto dispatch = [&](auto terms_tag) {
-    constexpr int T = decltype(terms_tag)::value;
-    if (tile_rows == kMoeA4RowsWide)
-      launch_terms<T, kMoeA4RowsWide>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, mact, fuse, out,
-                                      ld_out, sc, max_tiles, L, o16, &gt, gt_up, act16);
-    else
-      launch_terms<T, kMoeA4Rows>(paired, is_down, planes, s, inv, a_rows, W, I_or_H, K, top_k, mact, fuse, out,
-                                  ld_out, sc, max_tiles, L, o16, &gt, gt_up, act16);
+  auto launch = [&](auto terms_tag, auto rows_tag) {
+    launch_terms<decltype(terms_tag)::value, decltype(rows_tag)::value>(paired, is_down, planes, s, inv, a_rows, W,
+                                                                        I_or_H, K, top_k, mact, fuse, out, ld_out, sc,
+                                                                        max_tiles, L, out16, act16, W_up);
   };
-  if (terms == 1) dispatch(std::integral_constant<int, 1>{});
-  else dispatch(std::integral_constant<int, 2>{});
+  auto with_rows = [&](auto terms_tag) {
+    if (tile_rows == kMoeA4RowsWide) launch(terms_tag, Int<kMoeA4RowsWide>{});
+    else launch(terms_tag, Int<kMoeA4Rows>{});
+  };
+  if (terms == 1) with_rows(Int<1>{});
+  else with_rows(Int<2>{});
 }
 
 void moe_quant_a4_bf16(const bf16* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L) {

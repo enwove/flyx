@@ -578,407 +578,194 @@ int nvfp4_chunk_rows(const Launch& L, int rows, int n_experts, int top_k, int K,
   return std::max(chunk, std::min(mma_group, int(std::min<size_t>(staged, size_t(INT_MAX)))));
 }
 
-template <int SPAN>
-int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
-                    const MoeAct& mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
-                    int first, MoeStaged* staged, ExpertGroupTable gt, ExpertGroupTable gt_up, int grouped_in,
-                        int terms, bool act16) {
-  cudaStream_t st = L.st;
-  const int N_work = fuse_act ? I : W.N;
-  // A fused activation its two betas do not say (moe.cuh moe_act_base: gpt-oss's clamped SwiGLU and biases): the
-  // kernels' instances of their own (MACT); the others read the betas.
-  // fused(run): run(std::bool_constant<MACT>).
-  const bool own = fuse_act && !moe_act_base(mact);
-  // Gateless experts' up alone, relu^2 fused: on the W4A4 path with bf16 activations (act16) and nowhere else
-  const bool relu2 = fuse_act && mact.kind == FLYX_MOE_RELU2;
-  if (relu2 && (!act16 || W.N != I)) throw std::logic_error("launch_nvfp4_gu: gateless experts fused off act16");
-  const float situ_beta = moe_situ_beta(mact), situ_linear_beta = moe_situ_linear_beta(mact);
-  auto fused = [&](auto&& run) {
-    if (own) run(std::true_type{});
-    else run(std::false_type{});
-  };
-  const bool has_sc = sc && sc->tasks && sc->n_tasks && sc->pairs && W.n_experts <= sc->max_experts &&
-                      top_k <= sc->max_top_k;
-  bool a4 = false;
-  const bool a4_ok = K % kA4GateSpan == 0 ? !fuse_act || relu2 || W.N == 2 * I || (gt_up.group_base && W.N == I)
-                                          : !fuse_act && mact.kind == FLYX_MOE_RELU2;
-  const int capacity =
-      has_sc ? nvfp4_chunk_rows(L, rows, W.n_experts, top_k, K, size_t(K), sc, a4_ok, &a4, terms) : rows;
-  if (a4) {
-    // A prompt pass's groups on NVFP4 inputs: 128-row tasks when routed rows exceed 64/expert (higher arithmetic
-    // intensity, 2x4 consumer warps), else 64-row tasks (one group: its tiles serve the down GEMM).
-    int grouped = 0;
-    for (int r0 = 0; r0 < rows; r0 += capacity) {
-      const int rc = std::min(capacity, rows - r0), M = rc * top_k;
-      const int a4_rows = (M > W.n_experts * kMoeA4Rows) ? kMoeA4RowsWide : kMoeA4Rows;
-      const int mt = max_work_tiles(M, W.n_experts, a4_rows);
-      if (rc != rows || !tiles_serve(grouped_in, a4_rows, rc))
-        group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, a4_rows, sc, st, first, opts(L).moe_group_wide);
-      grouped = rc == rows ? a4_rows : 0;
-      if (stage_inputs(staged, terms == 1 ? MoeStaged::a4_one : MoeStaged::a4, rc, rows)) {
-        const float* xc = x + size_t(r0) * ldx;
-        if (terms == 1) moe_quant_a4_4over6(xc, ldx, rc, K, sc->a4, L);
-        else moe_quant_a4(xc, ldx, rc, K, sc->a4, L);
-      }
-      float* oc = act16 ? reinterpret_cast<float*>(reinterpret_cast<bf16*>(out) + size_t(r0) * top_k * ld_out)
-                        : out + size_t(r0) * top_k * ld_out;
-      if (gt.group_base)
-        moe_w4a4_fast_grouped(fuse_act && !relu2, false, sc->a4, rc, W, gt, N_work, K, top_k, mact, fuse_act, oc,
-                              ld_out, sc, mt, L, terms, act16, false, a4_rows,
-                              fuse_act && gt_up.group_base ? &gt_up : nullptr);
-      else {
-        if (act16 || terms != kMoeA4Terms)
-          throw std::logic_error("launch_nvfp4_gu: one-term planes or bf16 activations need an ExpertGroupTable");
-        moe_w4a4(fuse_act, false, sc->a4, rc, W, fuse_act ? I : W.N, K, top_k, mact, fuse_act, oc, ld_out, sc, mt, L,
-                 false, a4_rows);
-      }
-    }
-    return grouped;
-  }
-  if (act16 || terms != kMoeA4Terms)
-    throw std::logic_error("launch_nvfp4_gu: one-term planes or bf16 activations require the W4A4 prompt path");
-  int grouped = 0;
-  for (int r0 = 0; r0 < rows; r0 += capacity) {
-    const int rc = std::min(capacity, rows - r0);
-    const float* xc = x + size_t(r0) * ldx;
-    const int* ec = eidx + size_t(r0) * top_k;
-    float* oc = out + size_t(r0) * top_k * ld_out;
-    const bf16* bf_a = nullptr;
-    if (rc > FLYX_MAX_ROWS && sc && sc->bf16_a && sc->stage_elems >= size_t(rc) * size_t(K)) {
-      if (stage_inputs(staged, MoeStaged::bf16, rc, rows))
-        stage_bf16(xc, ldx, K, rc, sc->bf16_a, L);
-      bf_a = sc->bf16_a;
-    }
-    auto with_grp = [&](auto&& run) {
-      if (gt.group_base) run(std::true_type{});
-      else run(std::false_type{});
-    };
-    auto fused_grp = [&](auto&& run) {
-      if (own) {
-        if (gt.group_base) run(std::true_type{}, std::true_type{});
-        else run(std::true_type{}, std::false_type{});
-      } else {
-        if (gt.group_base) run(std::false_type{}, std::true_type{});
-        else run(std::false_type{}, std::false_type{});
-      }
-    };
-    if (rc == 1 && first < 0) {
-      if (fuse_act)
-        fused_grp([&](auto o, auto gflag) {
-          constexpr bool M = decltype(o)::value;
-          constexpr bool G = decltype(gflag)::value;
-          launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, true, 2, 1, M, G>, dim3(ceil_div(N_work, 16), top_k),
-                           dim3(64), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, nullptr, nullptr, nullptr, top_k,
-                           situ_beta, situ_linear_beta, oc, ld_out, (const float*)nullptr, (int*)nullptr,
-                           (float*)nullptr, 0, mact, gt, gt_up);
-        });
-      else
-        with_grp([&](auto gflag) {
-          constexpr bool G = decltype(gflag)::value;
-          launch_dependent(k_moe_nvfp4_mma<SPAN, false, false, true, 4, 2, false, G>,
-                           dim3(ceil_div(N_work, 64), top_k), dim3(128), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K,
-                           ec, nullptr, nullptr, nullptr, top_k, situ_beta, situ_linear_beta, oc, ld_out,
-                           (const float*)nullptr, (int*)nullptr, (float*)nullptr, 0, mact, gt, ExpertGroupTable{});
-        });
-    } else if (has_sc && nvfp4_wide_takes(L, rows, rc, top_k, W.n_experts, bf_a)) {
-      constexpr int BM = kMoeNvfp4WideRows, MT = BM / 16;
-      const int M = rc * top_k;
-      const int mt = max_work_tiles(M, W.n_experts, BM);
-      if (rc != rows || !tiles_serve(grouped_in, BM, rc))
-        group_tasks(ec, M, W.n_experts, BM, sc, st, first, opts(L).moe_group_wide);
-      grouped = rc == rows ? BM : 0;
-      if (fuse_act)
-        fused_grp([&](auto o, auto gflag) {
-          constexpr bool M = decltype(o)::value;
-          constexpr bool G = decltype(gflag)::value;
-          launch_dependent(k_moe_nvfp4_mma_wide<SPAN, true, false, 4, kWideNtAct, MT, M, G>,
-                           dim3(ceil_div(N_work, 32 * kWideNtAct), mt),
-                           dim3(128), L, bf_a, W.q, W.s, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k,
-                           situ_beta, situ_linear_beta, oc, ld_out, mact, gt, gt_up);
-        });
-      else
-        with_grp([&](auto gflag) {
-          constexpr bool G = decltype(gflag)::value;
-          launch_dependent(k_moe_nvfp4_mma_wide<SPAN, false, false, 4, kWideNt, MT, false, G>,
-                           dim3(ceil_div(N_work, 32 * kWideNt), mt), dim3(128), L, bf_a, W.q, W.s, W.rs, W.N, I, K,
-                           sc->tasks, sc->n_tasks, sc->pairs, top_k, situ_beta, situ_linear_beta, oc, ld_out, mact,
-                           gt, ExpertGroupTable{});
-        });
-    } else if (has_sc) {
-      const int M = rc * top_k;
-      const int mt = max_work_tiles(M, W.n_experts, 16);
-      if (rc != rows || !tiles_serve(grouped_in, 16, rc))
-        group_tasks(ec, M, W.n_experts, 16, sc, st, first, opts(L).moe_group_wide);
-      grouped = rc == rows ? 16 : 0;
-      if (fuse_act)
-        fused_grp([&](auto o, auto gflag) {
-          constexpr bool M = decltype(o)::value;
-          constexpr bool G = decltype(gflag)::value;
-          launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, false, 4, 1, M, G>, dim3(ceil_div(N_work, 32), mt),
-                           dim3(128), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, sc->tasks, sc->n_tasks,
-                           sc->pairs, top_k, situ_beta, situ_linear_beta, oc, ld_out, (const float*)nullptr,
-                           (int*)nullptr, (float*)nullptr, 0, mact, gt, gt_up);
-        });
-      else
-        with_grp([&](auto gflag) {
-          constexpr bool G = decltype(gflag)::value;
-          launch_dependent(k_moe_nvfp4_mma<SPAN, false, false, false, 4, 2, false, G>,
-                           dim3(ceil_div(N_work, 64), mt), dim3(128), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec,
-                           sc->tasks, sc->n_tasks, sc->pairs, top_k, situ_beta, situ_linear_beta, oc, ld_out,
-                           (const float*)nullptr, (int*)nullptr, (float*)nullptr, 0, mact, gt, ExpertGroupTable{});
-        });
-    } else {
-      // No-scratch multi-row fallback: 1 row at a time via DIRECT_R1 (exact same bits).
-      for (int rr = 0; rr < rc; ++rr) {
-        if (fuse_act)
-          fused_grp([&](auto o, auto gflag) {
-            constexpr bool M = decltype(o)::value;
-            constexpr bool G = decltype(gflag)::value;
-            launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, true, 2, 1, M, G>, dim3(ceil_div(N_work, 16), top_k),
-                             dim3(64), L, xc + size_t(rr) * ldx, ldx, (const bf16*)nullptr, W.q, W.s, W.rs, W.N, I, K,
-                             ec + size_t(rr) * top_k, (const MoeTask*)nullptr, (const int*)nullptr,
-                             (const int*)nullptr, top_k, situ_beta, situ_linear_beta,
-                             oc + size_t(rr) * top_k * ld_out, ld_out, (const float*)nullptr, (int*)nullptr,
-                             (float*)nullptr, 0, mact, gt, gt_up);
-          });
-        else
-          with_grp([&](auto gflag) {
-            constexpr bool G = decltype(gflag)::value;
-            launch_dependent(k_moe_nvfp4_mma<SPAN, false, false, true, 4, 2, false, G>,
-                             dim3(ceil_div(N_work, 64), top_k), dim3(128), L, xc + size_t(rr) * ldx, ldx,
-                             (const bf16*)nullptr, W.q, W.s, W.rs, W.N, I, K, ec + size_t(rr) * top_k,
-                             (const MoeTask*)nullptr, (const int*)nullptr, (const int*)nullptr, top_k, situ_beta,
-                             situ_linear_beta, oc + size_t(rr) * top_k * ld_out, ld_out, (const float*)nullptr,
-                             (int*)nullptr, (float*)nullptr, 0, mact, gt, ExpertGroupTable{});
-          });
-      }
-    }
-  }
-  return grouped;
+// A part's rows in bf16 in the scratch, n of them, where its tasks read them so: more rows than a round's (null: the
+// kernels round the float32 rows as they read them, the same values).
+const bf16* nvfp4_bf16_rows(const float* x, int ldx, int K, int n, int rows, MoeStaged* staged, const MoeScratch* sc,
+                            const Launch& L) {
+  if (rows <= FLYX_MAX_ROWS || !sc || !sc->bf16_a || sc->stage_elems < size_t(n) * size_t(K)) return nullptr;
+  if (stage_inputs(staged, MoeStaged::bf16)) stage_bf16(x, ldx, K, n, sc->bf16_a, L);
+  return sc->bf16_a;
 }
 
-// bias: the experts' down biases (gpt-oss's, [E, H]; null: none), in the weighted sums' instances of their own.
-template <int SPAN>
-void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
-                       int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
-                       const Launch& L, const bf16* act_bf16, int grouped, int first, bool defer_reduce,
-                       MoeStaged* staged, const float* bias, ExpertGroupTable gt, SharedExpertSum shared,
-                           bool* kept_pairs, int terms, const bf16* act16) {
-  cudaStream_t st = L.st;
-  const bool is16 = act16 != nullptr;
-  if (is16 && act_bf16) throw std::logic_error("launch_nvfp4_down: both bf16 activation pointers given");
-  const bool has_down = sc && sc->down_buf && sc->tasks && sc->n_tasks && sc->pairs &&
-                        W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
-  const bool out16 = sc && sc->down16;  // option moe_pairs_f16: only the W4A4 path below writes binary16 pairs
-  if (shared) {
-    if (defer_reduce || first >= 0 || accumulate || bias || !out16 ||
-        !moe_sum_slots_shared_takes(sc->down_buf, shared.x, shared.input, shared.router, shared.expert, top_k, H,
-                                    sc->down16))
-      throw std::logic_error("launch_nvfp4_down: shared expert sum requires full binary16 prefill pass without "
-                             "defer, accumulation, or down bias");
+// A part's products on the tensor cores with bf16 inputs.
+struct MmaPart {
+  const float* x;
+  int ldx;
+  const bf16* x16;  // x in bf16 (null: not staged)
+  const ExpertMat& W;
+  const ExpertGroupTable& up;
+  int N, N_work, I_or_H, K, top_k;
+  const int* eidx;
+  MoeAct act;
+  float* out;
+  int ld_out;
+  // One row's products summed by the last block of each column to end (counts null: not)
+  const float* ew = nullptr;
+  int* counts = nullptr;
+  float* sum = nullptr;
+  int accumulate = 0;
+};
+
+// task_rows: those of the scratch's tasks, at most `tiles` of them (16, or kMoeNvfp4WideRows in k_moe_nvfp4_mma_wide);
+// 0 none grouped: one row's experts by their ids.  A block has NW warps of 8 NT columns.
+template <int SPAN, bool FUSE_ACT, bool IS_DOWN, bool MACT, bool GROUPED>
+void launch_mma_at(const MmaPart& a, int task_rows, int tiles, const MoeScratch* sc, const Launch& L) {
+  const ExpertMat& W = a.W;
+  const float beta = moe_situ_beta(a.act), linear_beta = moe_situ_linear_beta(a.act);
+  const auto grid = [&](int warps, int nt, int y) { return dim3(ceil_div(a.N_work, 8 * nt * warps), y); };
+  constexpr int NT = FUSE_ACT ? 1 : 2, WIDE_NT = FUSE_ACT ? kWideNtAct : kWideNt;
+  if (task_rows == 0) {
+    constexpr int NW1 = FUSE_ACT ? 2 : 4, NT1 = FUSE_ACT || IS_DOWN ? 1 : 2;
+    launch_dependent(k_moe_nvfp4_mma<SPAN, FUSE_ACT, IS_DOWN, true, NW1, NT1, MACT, GROUPED>, grid(NW1, NT1, a.top_k),
+                     dim3(32 * NW1), L, a.x, a.ldx, a.x16, W.q, W.s, W.rs, a.N, a.I_or_H, a.K, a.eidx, nullptr, nullptr,
+                     nullptr, a.top_k, beta, linear_beta, a.out, a.ld_out, a.ew, a.counts, a.sum, a.accumulate, a.act,
+                     W.table, a.up);
+  } else if (task_rows == 16) {
+    launch_dependent(k_moe_nvfp4_mma<SPAN, FUSE_ACT, IS_DOWN, false, 4, NT, MACT, GROUPED>, grid(4, NT, tiles),
+                     dim3(128), L, a.x, a.ldx, a.x16, W.q, W.s, W.rs, a.N, a.I_or_H, a.K, a.eidx, sc->tasks,
+                     sc->n_tasks, sc->pairs, a.top_k, beta, linear_beta, a.out, a.ld_out, nullptr, nullptr, nullptr, 0,
+                     a.act, W.table, a.up);
+  } else {
+    launch_dependent(k_moe_nvfp4_mma_wide<SPAN, FUSE_ACT, IS_DOWN, 4, WIDE_NT, kMoeNvfp4WideRows / 16, MACT, GROUPED>,
+                     grid(4, WIDE_NT, tiles), dim3(128), L, a.x16, W.q, W.s, W.rs, a.N, a.I_or_H, a.K, sc->tasks,
+                     sc->n_tasks, sc->pairs, a.top_k, beta, linear_beta, a.out, a.ld_out, a.act, W.table, a.up);
   }
-  if (!has_down)
-    throw std::logic_error("launch_nvfp4_down: the tensor cores need a MoeScratch with tasks, pairs and down_buf that "
-                           "holds the experts and top_k");
-  bool a4 = false;
-  const int capacity =
-      act_bf16 ? std::max(1, sc->chunk_rows)
-               : nvfp4_chunk_rows(L, rows, W.n_experts, top_k, K, size_t(top_k) * size_t(K), sc, true, &a4, terms);
-  // A deferred reduction (a bank of a staged pass) reads every pair of the call's rows from down_buf: each chunk's
-  // pairs at their own place.
-  auto pairs_out = [&](int r0) { return defer_reduce ? sc->down_buf + size_t(r0) * top_k * H : sc->down_buf; };
-  auto pairs16_out = [&](int r0) { return defer_reduce ? sc->down16 + size_t(r0) * top_k * H : sc->down16; };
-  // kept_pairs (moe_bank_down_grouped_nvfp4_keep): one chunk holds every row, so its binary16 pairs stay in down16 for
-  // the caller's consumer, and the shared sum is left to it.
-  const bool keep = kept_pairs && shared && a4 && capacity >= rows;
-  if (kept_pairs) *kept_pairs = keep;
-  if (a4) {  // a prompt pass's groups on NVFP4 inputs, as moe_gate_up's
-    for (int r0 = 0; r0 < rows; r0 += capacity) {
-      const int rc = std::min(capacity, rows - r0), M = rc * top_k;
-      const int* ec = eidx + size_t(r0) * top_k;
-      const int a4_rows = (M > W.n_experts * kMoeA4Rows) ? kMoeA4RowsWide : kMoeA4Rows;
-      const int mt = max_work_tiles(M, W.n_experts, a4_rows);
-      if (rc != rows || !tiles_serve(grouped, a4_rows, rc))
-        group_tasks(ec, M, W.n_experts, a4_rows, sc, st, first, opts(L).moe_group_wide);
-      if (stage_inputs(staged, terms == 1 ? MoeStaged::a4_one : MoeStaged::a4, rc, rows)) {
-        if (is16) {
-          const bf16* a16 = act16 + size_t(r0) * top_k * ld_act;
-          if (terms == 1) moe_quant_a4_4over6(a16, ld_act, M, K, sc->a4, L);
-          else moe_quant_a4_bf16(a16, ld_act, M, K, sc->a4, L);
-        } else {
-          const float* af = act + size_t(r0) * top_k * ld_act;
-          if (terms == 1) moe_quant_a4_4over6(af, ld_act, M, K, sc->a4, L);
-          else moe_quant_a4(af, ld_act, M, K, sc->a4, L);
-        }
-      }
-      if (gt.group_base)
-        moe_w4a4_fast_grouped(false, true, sc->a4, M, W, gt, H, K, top_k, MoeAct{}, false,
-                              out16 ? reinterpret_cast<float*>(pairs16_out(r0)) : pairs_out(r0), H, sc, mt, L, terms,
-                              false, out16, a4_rows);
-      else {
-        if (terms != kMoeA4Terms)
-          throw std::logic_error("launch_nvfp4_down: one-term planes need an ExpertGroupTable");
-        moe_w4a4(false, true, sc->a4, M, W, H, K, top_k, MoeAct{}, false,
-                 out16 ? reinterpret_cast<float*>(pairs16_out(r0)) : pairs_out(r0), H, sc, mt, L, out16, a4_rows);
-      }
-      if (!defer_reduce) {
-        if (keep) {
-          // the pairs stay in down16: the caller sums them (moe_sum_slots_shared, or hc_moe_scatter)
-        } else if (shared) {
-          const auto dst = shared.offset(size_t(r0) * H);
-          moe_sum_slots_shared(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, dst.x, dst.input, dst.router,
-                               dst.expert, L, sc->down16);
-        } else {
-          launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
-                              accumulate, L, true, out16 ? sc->down16 : nullptr, ec, bias);
-        }
-      }
-    }
-    return;
-  }
-  if (out16) throw std::logic_error("moe_pairs_f16: NVFP4 down pairs off the W4A4 kernel");
-  if (is16) throw std::logic_error("launch_nvfp4_down: bf16 activations require the W4A4 prompt path");
-  for (int r0 = 0; r0 < rows; r0 += capacity) {
-    const int rc = std::min(capacity, rows - r0);
-    const float* ac = act_bf16 ? nullptr : act + size_t(r0) * top_k * ld_act;
-    const int* ec = eidx + size_t(r0) * top_k;
-    const int M = rc * top_k;
-    const bf16* bf_a = act_bf16;
-    if (!bf_a && rc > FLYX_MAX_ROWS && sc->bf16_a && sc->stage_elems >= size_t(M) * size_t(K)) {
-      if (stage_inputs(staged, MoeStaged::bf16, rc, rows))
-        stage_bf16(ac, ld_act, K, M, sc->bf16_a, L);
-      bf_a = sc->bf16_a;
-    }
-    bool fused_sum = false;
-    auto with_grp = [&](auto&& run) {
-      if (gt.group_base) run(std::true_type{});
-      else run(std::false_type{});
-    };
-    if (rc == 1 && first < 0) {
-      const int tiles = ceil_div(H, 32);
-      const bool on_side = L.side && L.st == L.side->st;
-      // The last block's combine adds no down biases: a layer with them (gpt-oss) sums in k_moe_weighted_sum
-      int* counts = (!defer_reduce && !on_side && !bias && L.scratch && L.scratch->round_count_cap >= size_t(tiles))
-                        ? L.scratch->round_count
-                        : nullptr;
-      fused_sum = counts != nullptr;
-      with_grp([&](auto gflag) {
-        constexpr bool G = decltype(gflag)::value;
-        launch_dependent(k_moe_nvfp4_mma<SPAN, false, true, true, 4, 1, false, G>, dim3(tiles, top_k), dim3(128), L,
-                         ac, ld_act, bf_a, W.q, W.s, W.rs, H, H, K, ec, (const MoeTask*)nullptr, (const int*)nullptr,
-                         (const int*)nullptr, top_k, 0.f, 0.f, pairs_out(r0), H,
-                         fused_sum ? (ew + size_t(r0) * top_k) : (const float*)nullptr, counts,
-                         fused_sum ? (out + size_t(r0) * ld_out) : (float*)nullptr, int(accumulate), MoeAct{}, gt,
-                         ExpertGroupTable{});
-      });
-    } else if (nvfp4_wide_takes(L, rows, rc, top_k, W.n_experts, bf_a)) {
-      constexpr int BM = kMoeNvfp4WideRows;
-      const int mt = max_work_tiles(M, W.n_experts, BM);
-      if (rc != rows || !tiles_serve(grouped, BM, rc))
-        group_tasks(ec, M, W.n_experts, BM, sc, st, first, opts(L).moe_group_wide);
-      with_grp([&](auto gflag) {
-        constexpr bool G = decltype(gflag)::value;
-        launch_dependent(k_moe_nvfp4_mma_wide<SPAN, false, true, 4, kWideNt, BM / 16, false, G>,
-                         dim3(ceil_div(H, 32 * kWideNt), mt),
-                         dim3(128), L, bf_a, W.q, W.s, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f,
-                         0.f, pairs_out(r0), H, MoeAct{}, gt, ExpertGroupTable{});
-      });
-    } else {
-      const int mt = max_work_tiles(M, W.n_experts, 16);
-      if (rc != rows || !tiles_serve(grouped, 16, rc))
-        group_tasks(ec, M, W.n_experts, 16, sc, st, first, opts(L).moe_group_wide);
-      with_grp([&](auto gflag) {
-        constexpr bool G = decltype(gflag)::value;
-        launch_dependent(k_moe_nvfp4_mma<SPAN, false, true, false, 4, 2, false, G>, dim3(ceil_div(H, 64), mt),
-                         dim3(128), L, ac, ld_act, bf_a, W.q, W.s, W.rs, H, H, K, ec, sc->tasks, sc->n_tasks,
-                         sc->pairs, top_k, 0.f, 0.f, pairs_out(r0), H, (const float*)nullptr, (int*)nullptr,
-                         (float*)nullptr, 0, MoeAct{}, gt, ExpertGroupTable{});
-      });
-    }
-    if (!defer_reduce && !fused_sum)
-      launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
-                          accumulate, L, true, nullptr, ec, bias);
-  }
+}
+template <bool FUSE_ACT, bool IS_DOWN, bool MACT>
+void launch_mma(const MmaPart& a, int task_rows, int tiles, const MoeScratch* sc, const Launch& L) {
+  const auto span = [&](auto s) {
+    if (a.W.in_groups()) launch_mma_at<s.value, FUSE_ACT, IS_DOWN, MACT, true>(a, task_rows, tiles, sc, L);
+    else launch_mma_at<s.value, FUSE_ACT, IS_DOWN, MACT, false>(a, task_rows, tiles, sc, L);
+  };
+  if (a.K % 128) span(std::integral_constant<int, 64>{});
+  else span(std::integral_constant<int, 128>{});
+}
+
+// A prompt pass's part on NVFP4 inputs: tasks of 128 rows where the routed rows are more than 64 an expert (more
+// products a weight read, 2x4 consumer warps), else of 64.
+template <class Call>
+MoeTaskPlan a4_tasks(const Call& c) {
+  return tasks_of(c, c.rows * c.top_k > c.W.n_experts * kMoeA4Rows ? kMoeA4RowsWide : kMoeA4Rows);
+}
+MoeStaged a4_staged(int terms) { return terms == 1 ? MoeStaged::a4_one : MoeStaged::a4; }
+
+void check_nvfp4(const char* what, int K, int terms) {
+  if (K % 64)
+    throw std::logic_error(std::string(what) + ": NVFP4 requires K multiple of 64 (got " + std::to_string(K) + ")");
+  if (terms != 1 && terms != kMoeA4Terms) throw std::logic_error(std::string(what) + ": inputs of 1 or 2 FP4 terms");
 }
 
 }  // namespace
 
-int nvfp4_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
-                  const MoeAct& mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
-                  int first, MoeStaged* staged, const ExpertGroupTable& gt, const ExpertGroupTable& gt_up,
-                  int grouped_in, int terms, bool act16) {
-  if (K % 64) throw std::runtime_error("moe_gate_up: NVFP4 requires K multiple of 64 (got " + std::to_string(K) + ")");
-  const auto launch = K % 128 ? launch_nvfp4_gu<64> : launch_nvfp4_gu<128>;
-  return launch(x, ldx, W, eidx, rows, top_k, I, K, mact, fuse_act, out, ld_out, sc, L, first, staged, gt, gt_up,
-                grouped_in, terms, act16);
+int nvfp4_gate_up(const MoeGateUp& p, const MoeScratch* sc, const Launch& L) {
+  check_nvfp4("moe_gate_up", p.K, p.terms);
+  // Gateless experts' up alone, relu^2 fused: on NVFP4 inputs with bf16 activations and nowhere else.  The kernel's
+  // relu^2 has no limit (moe_relu2_limit).
+  const bool relu2 = p.act.kind == FLYX_MOE_RELU2, fused_relu2 = p.fuse_act && relu2;
+  if (fused_relu2 ? !p.out16 || p.up() || p.W.N != p.I || moe_relu2_limit(p.act) != 0.f
+                  : p.fuse_act && !p.up() && p.W.N != 2 * p.I)
+    throw std::logic_error("moe_gate_up: a fused activation of NVFP4 experts needs a gate and an up, or a gateless "
+                           "expert's up and bf16 activations");
+  if (p.up() && !p.W.in_groups())
+    throw std::logic_error("moe_gate_up: an up apart from its gate on the tensor cores, its experts not in groups");
+  bool a4 = false;
+  const int chunk = !tiles_fit(sc, p.W, p.top_k)
+                        ? 1
+                        : nvfp4_chunk_rows(L, p.rows, p.W.n_experts, p.top_k, p.K, size_t(p.K), sc,
+                                           p.K % kA4GateSpan == 0 || (relu2 && !p.fuse_act), &a4, p.terms);
+  const int N_work = p.fuse_act ? p.I : p.W.N;
+  if (a4)
+    return each_part(p, chunk, [&](const MoeGateUp& c, int) {
+      const MoeTaskPlan plan = a4_tasks(c);
+      group_rows(c, plan, *sc, L);
+      if (stage_inputs(c.staged, a4_staged(c.terms))) {
+        if (c.terms == 1) moe_quant_a4_4over6(c.x, c.ldx, c.rows, c.K, sc->a4, L);
+        else moe_quant_a4(c.x, c.ldx, c.rows, c.K, sc->a4, L);
+      }
+      moe_w4a4(c.fuse_act && !relu2, false, sc->a4, c.rows, c.W, N_work, c.K, c.top_k, c.act, c.fuse_act,
+               c.out16 ? reinterpret_cast<float*>(c.out16) : c.out, c.ld_out, sc, plan.cap[0], L, false, plan.tok[0],
+               c.terms, c.out16 != nullptr, c.up());
+      return plan.tok[0];
+    });
+  if (p.out16 || p.terms != kMoeA4Terms)
+    throw std::logic_error("moe_gate_up: bf16 activations or one-term inputs off the NVFP4 inputs' prompt path");
+  return each_part(p, chunk, [&](const MoeGateUp& c, int) {
+    const MmaPart part{c.x, c.ldx, nvfp4_bf16_rows(c.x, c.ldx, c.K, c.rows, c.rows, c.staged, sc, L), c.W,
+                       c.W_up.table, c.W.N, N_work, c.I, c.K, c.top_k, c.eidx, c.act, c.out, c.ld_out};
+    MoeTaskPlan plan{};
+    if (c.rows > 1 || c.bank.first >= 0) {
+      plan = tasks_of(c, nvfp4_wide_takes(L, p.rows, c.rows, c.top_k, c.W.n_experts, part.x16) ? kMoeNvfp4WideRows
+                                                                                               : 16);
+      group_rows(c, plan, *sc, L);
+    }
+    gate_up_instance(c, [&](auto fused, auto own) {
+      launch_mma<fused.value, false, own.value>(part, plan.tok[0], plan.cap[0], sc, L);
+    });
+    return plan.tok[0];
+  });
 }
 
-void nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
-                int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
-                const bf16* act_bf16, int grouped, int first, bool defer_reduce, MoeStaged* staged, const float* bias,
-                const ExpertGroupTable& gt, const SharedExpertSum& shared, bool* kept_pairs, int terms,
-                const bf16* act16) {
-  if (K % 64) throw std::runtime_error("moe_down: NVFP4 requires K multiple of 64 (got " + std::to_string(K) + ")");
-  const auto launch = K % 128 ? launch_nvfp4_down<64> : launch_nvfp4_down<128>;
-  launch(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, act_bf16, grouped, first,
-         defer_reduce, staged, bias, gt, shared, kept_pairs, terms, act16);
+bool nvfp4_down(const MoeDown& p, const MoeScratch* sc, const Launch& L) {
+  check_nvfp4("moe_down", p.K, p.terms);
+  if (!tiles_fit(sc, p.W, p.top_k) || !sc->down_buf)
+    throw std::logic_error("moe_down: the tensor cores need a MoeScratch with tasks, pairs and down_buf that holds the "
+                           "experts and top_k");
+  const bool pairs16 = sc->down16 != nullptr;  // option moe_pairs_f16: on NVFP4 inputs alone
+  if (p.shared ? p.accumulate || !pairs16 ||
+                     !moe_sum_slots_shared_takes(sc->down_buf, p.shared.x, p.shared.input, p.shared.router,
+                                                 p.shared.expert, p.top_k, p.H, sc->down16)
+               : p.keep_pairs)
+    throw std::logic_error("moe_down: a shared expert's sum needs a prefill pass's binary16 pairs and no accumulation, "
+                           "pairs kept a shared expert to sum them with");
+  bool a4 = false;
+  const int chunk = nvfp4_chunk_rows(L, p.rows, p.W.n_experts, p.top_k, p.K, size_t(p.top_k) * size_t(p.K), sc, true,
+                                     &a4, p.terms);
+  if (!a4 && (pairs16 || p.terms != kMoeA4Terms))
+    throw std::logic_error("moe_down: binary16 pairs (moe_pairs_f16) or one-term inputs off the NVFP4 inputs' prompt "
+                           "path");
+  const bool keep = p.keep_pairs && a4 && chunk >= p.rows;
+  each_part(p, chunk, [&](const MoeDown& c, int r0) {
+    const int M = c.rows * c.top_k;
+    const MoeScratch part = part_scratch(p, *sc, r0);
+    if (a4) {
+      const MoeTaskPlan plan = a4_tasks(c);
+      group_rows(c, plan, *sc, L);
+      if (stage_inputs(c.staged, a4_staged(c.terms))) {
+        if (c.act16 && c.terms == 1) moe_quant_a4_4over6(c.act16, c.ld_act, M, c.K, sc->a4, L);
+        else if (c.act16) moe_quant_a4_bf16(c.act16, c.ld_act, M, c.K, sc->a4, L);
+        else if (c.terms == 1) moe_quant_a4_4over6(c.act, c.ld_act, M, c.K, sc->a4, L);
+        else moe_quant_a4(c.act, c.ld_act, M, c.K, sc->a4, L);
+      }
+      moe_w4a4(false, true, sc->a4, M, c.W, c.H, c.K, c.top_k, MoeAct{}, false,
+               pairs16 ? reinterpret_cast<float*>(part.down16) : part.down_buf, c.H, sc, plan.cap[0], L, pairs16,
+               plan.tok[0], c.terms);
+      if (!p.defer_reduce && !keep) sum_pairs(c, part, L);
+      return 0;
+    }
+    MmaPart a{c.act, c.ld_act, c.act16, c.W, c.W.table, c.H, c.H, c.H, c.K, c.top_k, c.eidx, MoeAct{}, part.down_buf,
+              c.H};
+    if (!a.x16) a.x16 = nvfp4_bf16_rows(c.act, c.ld_act, c.K, M, c.rows, c.staged, sc, L);
+    MoeTaskPlan plan{};
+    if (c.rows > 1 || c.bank.first >= 0) {
+      plan = tasks_of(c, nvfp4_wide_takes(L, p.rows, c.rows, c.top_k, c.W.n_experts, a.x16) ? kMoeNvfp4WideRows : 16);
+      group_rows(c, plan, *sc, L);
+    } else if (!p.defer_reduce && !c.bias && !(L.side && L.st == L.side->st) && L.scratch &&
+               L.scratch->round_count_cap >= size_t(ceil_div(c.H, 32))) {
+      // (the last block's combine adds no down biases: a layer with them, gpt-oss's, sums in sum_pairs)
+      a.ew = c.ew, a.counts = L.scratch->round_count, a.sum = c.out, a.accumulate = int(c.accumulate);
+    }
+    launch_mma<false, true, false>(a, plan.tok[0], plan.cap[0], sc, L);
+    if (!p.defer_reduce && !a.counts) sum_pairs(c, part, L);
+    return 0;
+  });
+  return keep;
 }
 
 bool moe_grouped_nvfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
                              const Launch& L) {
   if (rows <= 0 || W_meta.packed() || !W_meta.q || (K % 64 != 0)) return false;
   if (moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8) return false;
-  if (!sc || !sc->tasks || !sc->n_tasks || !sc->pairs || !sc->down_buf || W_meta.n_experts > sc->max_experts ||
-      top_k > sc->max_top_k)
-    return false;
-  return true;
-}
-
-int moe_bank_gate_up_grouped_nvfp4(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
-                                   const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
-                                   bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
-                                   const ExpertGroupTable* gt_up, MoeStaged* staged, int grouped_in, int terms) {
-  if (!gt.group_base || gt.group_experts <= 0)
-    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: missing ExpertGroupTable");
-  if (gt_up && (!gt_up->group_base || gt_up->group_experts != gt.group_experts))
-    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: gt_up requires matching gt ExpertGroupTable");
-  if (terms != 1 && terms != 2)
-    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: terms must be 1 or 2");
-  if (fuse_act) {
-    if (W_meta.N != 2 * I && !(gt_up && W_meta.N == I))
-      throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: fused requires packed gate|up (N == 2*I) or separate "
-                             "gt_up (N == I)");
-  } else if (W_meta.N != 2 * I && W_meta.N != I) {
-    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: unfused requires N == 2*I or N == I");
-  }
-  const ExpertGroupTable gt_up_val = gt_up ? *gt_up : ExpertGroupTable{};
-  return nvfp4_gate_up(x, ldx, W_meta, eidx, rows, top_k, I, K, mact, fuse_act, out, ld_out, sc, L, -1, staged, gt,
-                       gt_up_val, grouped_in, terms);
-}
-
-void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
-                                 const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out,
-                                 int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped,
-                                 SharedExpertSum shared, int terms) {
-  if (!gt.group_base || gt.group_experts <= 0)
-    throw std::logic_error("moe_bank_down_grouped_nvfp4: missing ExpertGroupTable");
-  if (terms != 1 && terms != 2)
-    throw std::logic_error("moe_bank_down_grouped_nvfp4: terms must be 1 or 2");
-  nvfp4_down(act, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, nullptr, grouped, -1,
-             false, nullptr, nullptr, gt, shared, nullptr, terms);
-}
-
-bool moe_bank_down_grouped_nvfp4_keep(const float* act, int ld_act, const ExpertMat& W_meta,
-                                      const ExpertGroupTable& gt, const int* eidx, const float* ew, int rows, int top_k,
-                                      int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
-                                      const Launch& L, int grouped, SharedExpertSum shared) {
-  if (!gt.group_base || gt.group_experts <= 0)
-    throw std::logic_error("moe_bank_down_grouped_nvfp4_keep: missing ExpertGroupTable");
-  if (!shared) throw std::logic_error("moe_bank_down_grouped_nvfp4_keep: no shared expert sum to leave");
-  bool kept = false;
-  nvfp4_down(act, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, nullptr, grouped, -1,
-             false, nullptr, nullptr, gt, shared, &kept);
-  return kept;
+  return tiles_fit(sc, W_meta, top_k) && sc->down_buf;
 }
 
 bool moe_nvfp4_act16_takes(const Launch& L, int rows, int n_experts, int top_k, int H, int I, const MoeScratch* sc,
@@ -1001,59 +788,6 @@ bool moe_nvfp4_gu_planes_whole(const Launch& L, int rows, int n_experts, int top
     return false;
   bool a4 = false;
   return nvfp4_chunk_rows(L, rows, n_experts, top_k, H, size_t(H), sc, true, &a4, terms) >= rows && a4;
-}
-
-int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
-                                         const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
-                                         bf16* out, int ld_out, const MoeScratch* sc, const Launch& L,
-                                         const ExpertGroupTable* gt_up, MoeStaged* staged, int grouped_in,
-                                         int terms) {
-  if (!gt.group_base || gt.group_experts <= 0)
-    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: missing ExpertGroupTable");
-  if (gt_up && (!gt_up->group_base || gt_up->group_experts != gt.group_experts))
-    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: gt_up requires matching gt ExpertGroupTable");
-  // The kernel's relu^2 has no limit (moe_relu2_limit): a limited gateless expert's up runs unfused (act16_pass).
-  const bool relu2 = mact.kind == FLYX_MOE_RELU2;
-  if (relu2 ? (gt_up || W_meta.N != I) : (W_meta.N != 2 * I && !(gt_up && W_meta.N == I)))
-    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: fused requires packed gate|up (N == 2*I), separate "
-                           "gt_up (N == I) or gateless experts (N == I)");
-  if (terms != 1 && terms != 2)
-    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: terms must be 1 or 2");
-  if (!out) throw std::logic_error("moe_bank_gate_up_grouped_nvfp4_act16: missing bf16 activation output");
-  const ExpertGroupTable gt_up_val = gt_up ? *gt_up : ExpertGroupTable{};
-  return nvfp4_gate_up(x, ldx, W_meta, eidx, rows, top_k, I, K, mact, true, reinterpret_cast<float*>(out), ld_out, sc,
-                       L, -1, staged, gt, gt_up_val, grouped_in, terms, true);
-}
-
-void moe_bank_down_grouped_nvfp4_act16(const bf16* act, int ld_act, const ExpertMat& W_meta,
-                                       const ExpertGroupTable& gt, const int* eidx, const float* ew, int rows,
-                                       int top_k, int H, int K, float* out, int ld_out, bool accumulate,
-                                       const MoeScratch* sc, const Launch& L, int grouped, SharedExpertSum shared,
-                                       int terms) {
-  if (!gt.group_base || gt.group_experts <= 0)
-    throw std::logic_error("moe_bank_down_grouped_nvfp4_act16: missing ExpertGroupTable");
-  if (terms != 1 && terms != 2)
-    throw std::logic_error("moe_bank_down_grouped_nvfp4_act16: terms must be 1 or 2");
-  if (!act) throw std::logic_error("moe_bank_down_grouped_nvfp4_act16: missing bf16 activations");
-  nvfp4_down(nullptr, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, nullptr, grouped,
-             -1, false, nullptr, nullptr, gt, shared, nullptr, terms, act);
-}
-
-bool moe_bank_down_grouped_nvfp4_act16_keep(const bf16* act, int ld_act, const ExpertMat& W_meta,
-                                            const ExpertGroupTable& gt, const int* eidx, const float* ew, int rows,
-                                            int top_k, int H, int K, float* out, int ld_out, bool accumulate,
-                                            const MoeScratch* sc, const Launch& L, int grouped, SharedExpertSum shared,
-                                            int terms) {
-  if (!gt.group_base || gt.group_experts <= 0)
-    throw std::logic_error("moe_bank_down_grouped_nvfp4_act16_keep: missing ExpertGroupTable");
-  if (!shared) throw std::logic_error("moe_bank_down_grouped_nvfp4_act16_keep: no shared expert sum to leave");
-  if (terms != 1 && terms != 2)
-    throw std::logic_error("moe_bank_down_grouped_nvfp4_act16_keep: terms must be 1 or 2");
-  if (!act) throw std::logic_error("moe_bank_down_grouped_nvfp4_act16_keep: missing bf16 activations");
-  bool kept = false;
-  nvfp4_down(nullptr, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, nullptr, grouped,
-             -1, false, nullptr, nullptr, gt, shared, &kept, terms, act);
-  return kept;
 }
 
 }  // namespace flyx::cuda

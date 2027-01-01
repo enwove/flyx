@@ -15,6 +15,7 @@
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "bench/microbench/bench.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 namespace flyx::bench {
 namespace {
@@ -194,15 +195,15 @@ int bench_moe_projection(int dtype, bool down, const MoeShape& shape, const std:
       auto invoke_one = [&](const int* eidx) {
         if (nvfp4 && down)
           moe_down(rounds_kind == kNvfp4RoundsMma ? x : act_f32, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc,
-                   launch, rounds_kind == kNvfp4RoundsMma ? act : nullptr);
+                   launch, [&](MoeDown& p) { p.act16 = rounds_kind == kNvfp4RoundsMma ? act : nullptr; });
         else if (nvfp4)
           moe_gate_up(act_f32, K, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, gu_out, I, &sc,
-                      launch, q8, nullptr);
+                      launch, [&](MoeGateUp& p) { p.q8_ready = q8; });
         else if (down)
-          moe_down(x, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc, launch, nullptr);
+          moe_down(x, K, W, eidx, ew, rows, top, H, K, y, H, false, &sc, launch);
         else
           moe_gate_up(x, K, W, eidx, rows, top, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true, nullptr, I, &sc, launch,
-                      true, act);
+                      [&](MoeGateUp& p) { p.out16 = act; p.q8_ready = true; });
       };
       if (down)
         CK(cudaMemsetAsync(y, 0xFF, size_t(rows) * size_t(H) * sizeof(float), st));
@@ -655,13 +656,13 @@ int bench_moe_nano(int argc, char** argv) {
     CK(cudaDeviceSynchronize());  // the input and weights were filled on the default stream
     auto stage = [&](Call& c) { moe_stage_q8(x, H, H, R, c.sc, false, st); };
     auto project = [&](Call& c) {
-      c.grouped = moe_bank_gate_up_grouped(x, H, up, gu, c.ids, R, K, I, H, kNanoAct, false, c.raw, I, &c.sc, L,
-                                           true, nullptr, every);
+      c.grouped = moe_gate_up(x, H, with_table(up, gu), c.ids, R, K, I, H, kNanoAct, false, c.raw, I, &c.sc, L,
+                              [&](MoeGateUp& p) { p.q8_ready = true; p.bank = every; });
     };
     auto activate = [&](Call& c) { swiglu_moe_q8(c.raw, I, I, M, c.sc, false, st, kNanoAct.kind, kNanoAct.b); };
     auto finish = [&](Call& c) {
-      moe_bank_down_grouped(nullptr, I, down, dn, c.ids, nullptr, R, K, H, I, nullptr, H, false, &c.sc, L, nullptr,
-                            c.grouped, {every, true}, true);
+      moe_down(nullptr, I, with_table(down, dn), c.ids, nullptr, R, K, H, I, nullptr, H, false, &c.sc, L,
+               [&](MoeDown& p) { p.q8_ready = true; p.grouped = c.grouped; p.bank = every; p.defer_reduce = true; });
     };
     for (Call& c : calls) {
       stage(c);
@@ -698,8 +699,8 @@ int bench_moe_nano(int argc, char** argv) {
       const double us = chain([&](Call c) {  // only this chain's down reads Q8 from the up output
         stage(c);
         const MoeQ8Out q8 = moe_q8_out_in(c.raw, M, I, false);
-        c.grouped = moe_bank_gate_up_q8out(x, H, up, c.ids, R, K, I, H, kNanoAct, q8, &c.sc, L, true, every,
-                                           nullptr, &gu);
+        c.grouped = moe_gate_up(x, H, with_table(up, gu), c.ids, R, K, I, H, kNanoAct, true, nullptr, I, &c.sc, L,
+                                [&](MoeGateUp& p) { p.out_q8 = q8; p.q8_ready = true; p.bank = every; });
         c.sc = moe_down_scratch(c.sc, q8, M, I);
         finish(c);
       });
@@ -810,7 +811,8 @@ void bench_moe_pass(int argc, char** argv) {
     // the rows staged where the passes read them (and a pass as the engine runs it)
     uint8_t* a8 = q8 || mx ? staged : nullptr;
     bf16* a16 = b16 ? reinterpret_cast<bf16*>(staged) : nullptr;
-    moe_gate_up(x, H, w_gu, eidx, R, top_k, I, H, act, true, nullptr, I, &sc, L, false, a16, a8);
+    moe_gate_up(x, H, w_gu, eidx, R, top_k, I, H, act, true, nullptr, I, &sc, L,
+                [&](MoeGateUp& p) { p.out16 = a16; p.out_q8 = moe_act8_in(a8, M, I); });
     const int rule = mx ? moe_mxfp4_mxfp8_pass_rows(M, E) : q8 ? moe_mxfp4_q8_pass_rows(M, E, false) : 0;
     std::vector<int> cnt(static_cast<size_t>(E), 0);
     for (int e : route) ++cnt[size_t(e)];

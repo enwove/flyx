@@ -142,45 +142,26 @@ void moe_guess_scores(const float* x, const float* norm_w, float norm_offset, co
                                                            int(gating_sigmoid), E, H, scores);
 }
 
-// Of the n best-scored experts (0 or less: all top_k), the planes of `all` (gate|up codes, their scales, down codes,
-// their scales) that the bits of `planes` name.  The planes asked for, first in the grid: no block for one left out.
-static void prefetch_planes(const float* scores, int E, int top_k, const uint8_t* resident, int planes, int n,
-                            const PrefetchPlane (&all)[4], cudaStream_t st) {
-  PrefetchPlane p[4] = {};
+void moe_prefetch(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gate_up, const ExpertMat& down,
+                  const uint8_t* resident, int planes, int n, cudaStream_t st) {
+  if (!sm90_or_newer() || !(planes & 15) || !scores || E < 1 || E > 256 || top_k < 1 ||
+      top_k > std::min(E, kMoeRouteMaxTopK) || gate_up.packed() || down.packed())
+    return;
+  const auto plane = [](const ExpertMat& w, const uint8_t* base, size_t group_off, size_t per_expert) -> PrefetchPlane {
+    if (w.in_groups()) return {nullptr, w.table.group_base, group_off, per_expert, w.table.group_experts};
+    return {base, nullptr, 0, per_expert, 0};
+  };
+  const size_t gu = size_t(gate_up.N) * size_t(H), dn = size_t(down.N) * size_t(I);  // an expert's values
+  const PrefetchPlane all[4] = {plane(gate_up, gate_up.q, gate_up.table.data_off, gu / 2),
+                                plane(gate_up, gate_up.s, gate_up.table.scales_off, gu / 16),
+                                plane(down, down.q, down.table.data_off, dn / 2),
+                                plane(down, down.s, down.table.scales_off, dn / 16)};
+  PrefetchPlane p[4] = {};  // those asked for, first in the grid: no block for one left out
   int np = 0;
   for (int q = 0; q < 4; ++q)
     if (planes & (1 << q)) p[np++] = all[q];
   const int k = n > 0 ? std::min(n, top_k) : top_k;
   k_moe_prefetch_wide<<<dim3(k, np), 256, 0, st>>>(scores, E, resident, p[0], p[1], p[2], p[3]);
-}
-
-void moe_prefetch(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gate_up, const ExpertMat& down,
-                  int planes, int n, cudaStream_t st) {
-  if (!sm90_or_newer() || !(planes & 15) || !scores || E < 1 || E > 256 || top_k < 1 ||
-      top_k > std::min(E, kMoeRouteMaxTopK) || gate_up.packed() || down.packed())
-    return;
-  const size_t gu_n = size_t(gate_up.N), dn_n = size_t(down.N);
-  const PrefetchPlane all[4] = {{gate_up.q, nullptr, 0, gu_n * size_t(H) / 2, 0},
-                                {gate_up.s, nullptr, 0, gu_n * size_t(H) / 16, 0},
-                                {down.q, nullptr, 0, dn_n * size_t(I) / 2, 0},
-                                {down.s, nullptr, 0, dn_n * size_t(I) / 16, 0}};
-  prefetch_planes(scores, E, top_k, nullptr, planes, n, all, st);
-}
-
-void moe_prefetch_grouped(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gate_up,
-                          const ExpertMat& down, const ExpertGroupTable& gt_gu, const ExpertGroupTable& gt_dn,
-                          const uint8_t* resident, int planes, int n, cudaStream_t st) {
-  if (!sm90_or_newer() || !(planes & 15) || !scores || E < 1 || E > 256 || top_k < 1 ||
-      top_k > std::min(E, kMoeRouteMaxTopK) || gate_up.packed() || down.packed() || !gt_gu.group_base ||
-      gt_gu.group_experts <= 0 || !gt_dn.group_base || gt_dn.group_experts <= 0)
-    return;
-  const size_t gu_n = size_t(gate_up.N), dn_n = size_t(down.N);
-  const PrefetchPlane all[4] = {
-      {nullptr, gt_gu.group_base, gt_gu.data_off, gu_n * size_t(H) / 2, gt_gu.group_experts},
-      {nullptr, gt_gu.group_base, gt_gu.scales_off, gu_n * size_t(H) / 16, gt_gu.group_experts},
-      {nullptr, gt_dn.group_base, gt_dn.data_off, dn_n * size_t(I) / 2, gt_dn.group_experts},
-      {nullptr, gt_dn.group_base, gt_dn.scales_off, dn_n * size_t(I) / 16, gt_dn.group_experts}};
-  prefetch_planes(scores, E, top_k, resident, planes, n, all, st);
 }
 
 bool l2_warm(const L2Ranges& r, cudaStream_t st, int blocks) {

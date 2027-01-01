@@ -188,15 +188,14 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
 // 91 rows 172 / 181, 131 rows 199 / 188, 512 rows 526 / 435.
 template <bool FUSE_ACT, bool IS_DOWN, int BM>
 void launch(const bf16* xa, const ExpertMat& W, int N_work, int I_or_H, int K, const MoeScratch& sc, int max_tiles,
-            int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, const ExpertGroupTable* gt) {
+            int top_k, MoeAct mact, float* out, int ld_out, const Launch& L) {
   constexpr int SETS = BM == 32 ? 6 : 8;
   auto* kernel = k_moe_mxfp4_bf16_mma<FUSE_ACT, IS_DOWN, BM, SETS>;
   static const bool ready = set_dynamic_smem(kernel, sizeof(Smem<BM, SETS>));
   if (!ready) throw std::runtime_error("moe_mxfp4_bf16_mma: the device refused its shared memory");
-  const ExpertGroupTable gt_val = gt ? *gt : ExpertGroupTable{};
   launch_dependent_smem(kernel, dim3(ceil_div(N_work, 8 * SETS), max_tiles), dim3(32 * kSetWarps * SETS),
                         sizeof(Smem<BM, SETS>), L, xa, W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc.tasks,
-                        sc.n_tasks, sc.pairs, top_k, mact, out, ld_out, gt_val);
+                        sc.n_tasks, sc.pairs, top_k, mact, out, ld_out, W.table);
 }
 
 // ---- Prefill passes (more than FLYX_MAX_ROWS rows): swap-AB tiles ----------------------------------------------
@@ -399,8 +398,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
 // faster on the L4 at 1,536 to 2,560 tokens, within 1.7% on the L40S, 1.8-4.3% slower on the RTX PRO 6000 from 1,536.
 template <bool FUSE_ACT, bool IS_DOWN, int MT, int NT, int WM, int NS, int SU, int MINB>
 void launch_pass_cfg(const bf16* xa, const ExpertMat& W, int N_work, int I_or_H, int K, const MoeScratch& sc,
-                     int max_tiles, int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, bf16* out16,
-                     const ExpertGroupTable* gt) {
+                     int max_tiles, int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, bf16* out16) {
   constexpr int BM = 16 * MT * WM, COLS = FUSE_ACT ? BM / 2 : BM;
   using S_t = PassSmem<BM, 8 * NT, NS, SU>;
   auto* kernel = k_moe_mxfp4_bf16_pass<FUSE_ACT, IS_DOWN, MT, NT, WM, NS, SU, MINB>;
@@ -408,27 +406,25 @@ void launch_pass_cfg(const bf16* xa, const ExpertMat& W, int N_work, int I_or_H,
   if (!ready) throw std::runtime_error("moe_mxfp4_bf16_pass: the device refused its shared memory");
   // the copies' offsets in 32 bits: the experts' units, the staged rows' values (and a row past nb, ~0u), which a
   // load holds the model to (kernel_limits)
-  if (!moe_mxfp4_pass_offsets_fit(gt ? gt->group_experts : W.n_experts, W.N, K, sc.chunk_rows, sc.max_top_k))
+  if (!moe_mxfp4_pass_offsets_fit(W.experts_a_base(), W.N, K, sc.chunk_rows, sc.max_top_k))
     throw std::logic_error("moe_mxfp4_bf16_pass: offsets past 32 bits, which a load refuses (kernel_limits)");
-  const ExpertGroupTable gt_val = gt ? *gt : ExpertGroupTable{};
   launch_dependent_smem(kernel, dim3(ceil_div(N_work, COLS), max_tiles), dim3(32 * WM), sizeof(S_t), L, xa,
                         W.blk.data, W.blk.scales, W.rs, W.N, I_or_H, K, sc.tasks, sc.n_tasks, sc.pairs, top_k, mact,
-                        out, ld_out, out16, gt_val);
+                        out, ld_out, out16, W.table);
 }
 
 template <bool FUSE_ACT, bool IS_DOWN, int TOK>
 void launch_pass(const bf16* xa, const ExpertMat& W, int N_work, int I_or_H, int K, const MoeScratch& sc,
-                 int max_tiles, int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, bf16* out16,
-                 const ExpertGroupTable* gt) {
+                 int max_tiles, int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, bf16* out16) {
   if constexpr (TOK == 32)
     launch_pass_cfg<FUSE_ACT, IS_DOWN, 1, 4, 8, 2, 8, 1>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out,
-                                                        ld_out, L, out16, gt);
+                                                        ld_out, L, out16);
   else if constexpr (TOK == 64)
     launch_pass_cfg<FUSE_ACT, IS_DOWN, 2, 8, 4, 2, 2, 3>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out,
-                                                        ld_out, L, out16, gt);
+                                                        ld_out, L, out16);
   else
     launch_pass_cfg<FUSE_ACT, IS_DOWN, 2, 16, 4, 2, 2, 2>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out,
-                                                         ld_out, L, out16, gt);
+                                                         ld_out, L, out16);
 }
 
 }  // namespace
@@ -510,15 +506,13 @@ int moe_mxfp4_mxfp8_pass_rows(int pairs, int n_experts) {
 
 void moe_mxfp4_bf16_mma(bool fuse_act, bool is_down, int bm, const bf16* xa, const ExpertMat& W, int N_work, int I_or_H,
                     int K, const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact, float* out, int ld_out,
-                    const Launch& L, const ExpertGroupTable* gt) {
+                    const Launch& L) {
   if (bm != 16 && bm != 32) throw std::runtime_error("moe_mxfp4_bf16_mma: tasks of 16 or 32 rows");
-  if (gt && (!gt->group_base || gt->group_experts <= 0))
-    throw std::logic_error("moe_mxfp4_bf16_mma: invalid ExpertGroupTable");
   auto go = [&](auto bmc) {
     constexpr int B = decltype(bmc)::value;
-    if (is_down) launch<false, true, B>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L, gt);
-    else if (fuse_act) launch<true, false, B>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L, gt);
-    else launch<false, false, B>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L, gt);
+    if (is_down) launch<false, true, B>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L);
+    else if (fuse_act) launch<true, false, B>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L);
+    else launch<false, false, B>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L);
   };
   if (bm == 32) go(std::integral_constant<int, 32>{});
   else go(std::integral_constant<int, 16>{});
@@ -526,19 +520,17 @@ void moe_mxfp4_bf16_mma(bool fuse_act, bool is_down, int bm, const bf16* xa, con
 
 void moe_mxfp4_bf16_pass(bool fuse_act, bool is_down, int tok, const bf16* xa, const ExpertMat& W, int N_work,
                          int I_or_H, int K, const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact, float* out,
-                         int ld_out, const Launch& L, bf16* out16, const ExpertGroupTable* gt) {
+                         int ld_out, const Launch& L, bf16* out16) {
   if (out16 && (!fuse_act || is_down)) throw std::runtime_error("moe_mxfp4_bf16_pass: bf16 output from gate|up alone");
   if (tok != 32 && tok != 64 && tok != 128)
     throw std::runtime_error("moe_mxfp4_bf16_pass: tasks of 32, 64 or 128 rows");
-  if (gt && (!gt->group_base || gt->group_experts <= 0))
-    throw std::logic_error("moe_mxfp4_bf16_pass: invalid ExpertGroupTable");
   auto go = [&](auto tc) {
     constexpr int T = decltype(tc)::value;
     if (is_down)
-      launch_pass<false, true, T>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L, nullptr, gt);
+      launch_pass<false, true, T>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L, nullptr);
     else if (fuse_act)
-      launch_pass<true, false, T>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L, out16, gt);
-    else launch_pass<false, false, T>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L, nullptr, gt);
+      launch_pass<true, false, T>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L, out16);
+    else launch_pass<false, false, T>(xa, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L, nullptr);
   };
   if (tok == 128) go(std::integral_constant<int, 128>{});
   else if (tok == 64) go(std::integral_constant<int, 64>{});

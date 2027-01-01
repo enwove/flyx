@@ -8,6 +8,7 @@
 // routed weights times each expert's scale (moe_route, moe_route_counted) and GELU (tanh) of the gate times up, on
 // bf16, Q8_0 and NVFP4 experts, gate and up of the last over scales of their own as GGML's NVFP4 stores them.
 #include "tests/backends/cuda/op_test.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 #include "backends/cuda/kernels/expert_groups.h"
 #include "ops/activation/ref.h"
@@ -1267,7 +1268,8 @@ void moe_case(Experts kind, int R) {
   moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, false, d_gu, 2 * I, &msc, TL);
   moe_act_rows(d_gu, 2 * I, I, act, d_eidx, d_act_u, I, R * top_k, 0);
   const int grouped = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_act, I, &msc, TL);
-  moe_down(d_act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL, nullptr, grouped);
+  moe_down(d_act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL,
+           [&](MoeDown& p) { p.grouped = grouped; });
   const double tol = kind == Experts::q8_0 ? 5e-5 : 3e-5;
   const Vec got_act = down(d_act, want_act.size()), got_y = down(d_y, size_t(R) * H);
   expect("experts' gate|up " + tag, down(d_gu, want_gu.size()), want_gu, tol);
@@ -1298,7 +1300,7 @@ void moe_case(Experts kind, int R) {
       const int g1 = moe_gate_up(d_x + size_t(r) * H, H, w_gu, d_eidx + size_t(r) * top_k, 1, top_k, I, H, act, true,
                                  d_a1, I, &msc, TL);
       moe_down(d_a1, I, w_dn, d_eidx + size_t(r) * top_k, d_ew + size_t(r) * top_k, 1, top_k, H, I, d_y1, H, false,
-               &msc, TL, nullptr, g1);
+               &msc, TL, [&](MoeDown& p) { p.grouped = g1; });
       const Vec a1 = down(d_a1, size_t(top_k) * I), o1 = down(d_y1, size_t(H));
       std::copy(a1.begin(), a1.end(), act1.begin() + ptrdiff_t(r) * top_k * I);
       std::copy(o1.begin(), o1.end(), y1.begin() + ptrdiff_t(r) * H);
@@ -1318,7 +1320,8 @@ void moe_case(Experts kind, int R) {
       round_bits.moe_mmq = false;
       TL.opt = &round_bits;
       const int gw = moe_gate_up(d_x, H, w_gu, d_eidx, R, top_k, I, H, act, true, d_act, I, &msc, TL);
-      moe_down(d_act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL, nullptr, gw);
+      moe_down(d_act, I, w_dn, d_eidx, d_ew, R, top_k, H, I, d_y, H, false, &msc, TL,
+               [&](MoeDown& p) { p.grouped = gw; });
       TL.opt = entry_opts;
       expect("experts' activation, each row alone, moe_mmq=0 " + tag, down(d_act, want_act.size()), act1, 0);
       expect("experts' output, each row alone, moe_mmq=0 " + tag, down(d_y, size_t(R) * H), y1, 0);

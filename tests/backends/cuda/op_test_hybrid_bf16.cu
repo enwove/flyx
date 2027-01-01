@@ -8,6 +8,7 @@
 // That round itself is held to float64 by op_test_inkling2.cu and op_test_nemochonk_moe.cu, whose fused activation this
 // file holds to it with moe_situ=exact as well.
 #include "tests/backends/cuda/op_test.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 #include <chrono>
 #include <numeric>
@@ -225,13 +226,13 @@ void hybrid_bf16_case(const Shape& s, const Kind& kind, int R, bool fused, Part 
     const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
     int grouped = 0;
     if (kind.apart) {
-      const int first = moe_bank_gate_up(x, K, m_gate, take, R, top_k, I, K, mact, false, gu, 2 * I, &sc, L, false,
-                                         nullptr, every, nullptr, nullptr, &gt_gate);
-      grouped = moe_bank_gate_up(x, K, m_up, take, R, top_k, I, K, mact, false, gu + I, 2 * I, &sc, L, false, nullptr,
-                                 every, nullptr, nullptr, &gt_up, nullptr, first);
+      const int first = moe_gate_up(x, K, with_table(m_gate, gt_gate), take, R, top_k, I, K, mact, false, gu, 2 * I,
+                                    &sc, L, [&](MoeGateUp& p) { p.bank = every; });
+      grouped = moe_gate_up(x, K, with_table(m_up, gt_up), take, R, top_k, I, K, mact, false, gu + I, 2 * I, &sc, L,
+                            [&](MoeGateUp& p) { p.grouped = first; p.bank = every; });
     } else {
-      grouped = moe_bank_gate_up(x, K, m_gate, take, R, top_k, I, K, mact, fuse, fuse ? act : gu, fuse ? I : 2 * I,
-                                 &sc, L, false, nullptr, every, nullptr, nullptr, &gt_gate);
+      grouped = moe_gate_up(x, K, with_table(m_gate, gt_gate), take, R, top_k, I, K, mact, fuse, fuse ? act : gu,
+                            fuse ? I : 2 * I, &sc, L, [&](MoeGateUp& p) { p.bank = every; });
     }
     const auto activate = [&] {
       if (!fuse) moe_act_rows(gu, 2 * I, I, mact, eidx, act, I, M, L.st, true);
@@ -260,9 +261,11 @@ void hybrid_bf16_case(const Shape& s, const Kind& kind, int R, bool fused, Part 
     }
     activate();
     // (every pair's row left, as the workers' whole pairs need: the sum after them)
-    const BankDispatch deferred{BankRange{0, E}, true};
-    moe_bank_down(act, I, m_down, whole ? take : eidx, ew, R, top_k, K, I, y, K, true, &sc, L, nullptr,
-                  whole && R > 1 ? grouped : 0, deferred, nullptr, false, &gt_down);
+    moe_down(act, I, with_table(m_down, gt_down), whole ? take : eidx, ew, R, top_k, K, I, y, K, true, &sc, L,
+             [&](MoeDown& p) {
+               p.grouped = whole && R > 1 ? grouped : 0;
+               p.bank = {0, E}; p.defer_reduce = true;
+             });
     if (hybrid && whole) {
       hybrid_wait(box, visit, wait_us, L.st);
       HybridFinish f = finish(gate, gt_gate);
@@ -336,8 +339,7 @@ void exact_activation_case(const Kind& kind, int R) {
   const ExpertGroupTable gt = groups.table(groups.planes[0]);
   const ExpertMat m = groups.mat(groups.planes[0]);
   for (const bool fuse : {false, true})
-    moe_bank_gate_up(x, K, m, eidx, R, top_k, I, K, mact, fuse, fuse ? act : gu, fuse ? I : 2 * I, &sc, L, false,
-                     nullptr, BankRange{}, nullptr, nullptr, &gt);
+    moe_gate_up(x, K, with_table(m, gt), eidx, R, top_k, I, K, mact, fuse, fuse ? act : gu, fuse ? I : 2 * I, &sc, L);
   CK(cudaDeviceSynchronize());
   const auto raw = fetch<float>(gu, size_t(M) * 2 * I), got = fetch<float>(act, size_t(M) * I);
   bool same = true;

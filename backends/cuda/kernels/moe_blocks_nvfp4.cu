@@ -77,58 +77,44 @@ struct FNvfp4Planes {
 
 using F = FNvfp4Planes;
 
-// The staged rounds' kernels only: every caller stages the rows in 8 bits (moe_bank_gate_up, rmsnorm_moe_q8) and
+// The staged rounds' kernels only: every caller stages the rows in 8 bits (moe_gate_up, rmsnorm_moe_q8) and
 // groups two or more rows into the dp4a tile's tasks, never into the tensor cores' (MoeBlockOps::rounds_only).
-void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
-                 MoeAct mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, int max_tiles, int mma,
-                 int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank, const ExpertMat* W_up,
-                 const ExpertGroupTable* gt, const ExpertGroupTable* gt_up) {
-  if (mma || !W.blk.q8 || !sc || !sc->q8_a || sc->q8_capacity() < size_t(rows) * size_t(K) ||
-      (rows > 1 && (!sc->tasks || max_tiles <= 0)))
+void nvfp4_q8_gu(const MoeGateUp& p, const MoeScratch* sc, const MoeBlockRun& run, const Launch& L) {
+  const ExpertMat& W = p.W;
+  if (run.mma || !W.blk.q8 || !sc || !sc->q8_a || sc->q8_capacity() < size_t(p.rows) * size_t(p.K) ||
+      (p.rows > 1 && (!sc->tasks || run.max_tiles <= 0)))
     throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits take staged rows on the dp4a tile");
   // The tile's instances here apply SiTU's two betas alone (moe.cuh moe_act_base): bind.cpp refuses the clamped
   // SwiGLU and gate|up biases on NVFP4 planes in q8 rounds
-  if (fuse_act && !moe_act_base(mact))
+  if (p.fuse_act && !moe_act_base(p.act))
     throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits with the clamped SwiGLU or gate|up biases");
   const Tables T = block_tables();
-  if (fuse_act)
-    launch_dp4a_q8<F, true, false>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L, act_bf16,
-                                   exact_situ, bank, W_up, gt, gt_up);
+  if (p.fuse_act)
+    launch_dp4a_q8<F, true, false>(run.dp4a, T, W, p.I, p.K, p.eidx, p.rows, p.top_k, p.act, p.out, p.ld_out, sc,
+                                   run.max_tiles, L, p.out16, run.exact_situ, p.bank, p.up());
   else
-    launch_dp4a_q8<F, false, false>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L, nullptr,
-                                    false, bank, nullptr, gt);
+    launch_dp4a_q8<F, false, false>(run.dp4a, T, W, p.I, p.K, p.eidx, p.rows, p.top_k, p.act, p.out, p.ld_out, sc,
+                                    run.max_tiles, L, nullptr, false, p.bank);
 }
 
-void nvfp4_q8_gu_q8out(const float*, int, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
-                       MoeAct mact, MoeQ8Out q8_out, const MoeScratch* sc, int max_tiles, const Launch& L,
-                       bool exact_situ, BankRange bank, const ExpertMat* W_up, const ExpertGroupTable* gt,
-                       const ExpertGroupTable* gt_up) {
-  if (!W.blk.q8 || !sc || !sc->q8_a || !q8_out.q8_a || !q8_out.q8_d || (I % 32 != 0) ||
-      sc->q8_capacity() < size_t(rows) * size_t(K) || (rows > 1 && (!sc->tasks || max_tiles <= 0)))
-    throw std::logic_error("moe_gate_up_q8out: NVFP4 rounds in 8 bits take staged rows with I % 32 == 0");
-  if (!moe_act_base(mact) && mact.kind != FLYX_MOE_RELU2)
-    throw std::logic_error("moe_gate_up_q8out: NVFP4 rounds in 8 bits with the clamped SwiGLU or gate|up biases");
+void nvfp4_q8_gu_q8out(const MoeGateUp& p, const MoeScratch* sc, const MoeBlockRun& run, const Launch& L) {
   // A lane's units in flight: two at one row (BT == 1 runs 2-pass C = 1 with cached activations and pure-register U = 2
   // prefetch hiding K = 2048 DRAM/PCIe latency); at 2 to 16 rows two where the GPU's own table says
   // (KernelOptions::moe_gu_units2, 128-reg cap), else one (<= 64 regs/thread, 2 CTAs/SM, 0 spills across BT = 1/2/4).
   // A lane sums the same units in the same order either way: the same bits.
-  if (opts(L).moe_gu_units2)
-    launch_dp4a_q8_q8out<F, 2, 2>(block_tables(), W, I, K, eidx, rows, top_k, mact, q8_out, sc, max_tiles, L,
-                                  exact_situ, bank, W_up, gt, gt_up);
-  else
-    launch_dp4a_q8_q8out<F, 2, 1>(block_tables(), W, I, K, eidx, rows, top_k, mact, q8_out, sc, max_tiles, L,
-                                  exact_situ, bank, W_up, gt, gt_up);
+  if (opts(L).moe_gu_units2) launch_dp4a_q8_q8out<F, 2, 2>(p, sc, run, L);
+  else launch_dp4a_q8_q8out<F, 2, 1>(p, sc, run, L);
 }
 
 // down_buf's pairs: the weighted sum after it adds the down biases.
-bool nvfp4_q8_down(const float*, int, const ExpertMat& W, const int* eidx, const float*, int rows, int top_k, int H,
-                   int K, float*, int, bool, const MoeScratch* sc, int max_tiles, int mma, int dp4a, const Launch& L,
-                   BankRange bank, const float*, const ExpertGroupTable* gt, bool pdl_preload) {
-  if (mma || !W.blk.q8 || !sc || !sc->q8_a || !sc->down_buf ||
-      sc->q8_capacity() < size_t(rows) * size_t(top_k) * size_t(K) || (rows > 1 && (!sc->tasks || max_tiles <= 0)))
+bool nvfp4_q8_down(const MoeDown& p, const MoeScratch* sc, const MoeBlockRun& run, const Launch& L) {
+  if (run.mma || !p.W.blk.q8 || !sc || !sc->q8_a || !sc->down_buf ||
+      sc->q8_capacity() < size_t(p.rows) * size_t(p.top_k) * size_t(p.K) ||
+      (p.rows > 1 && (!sc->tasks || run.max_tiles <= 0)))
     throw std::logic_error("moe_down: NVFP4 rounds in 8 bits take staged rows on the dp4a tile");
-  launch_dp4a_q8<F, false, true>(dp4a, block_tables(), W, H, K, eidx, rows, top_k, MoeAct{}, sc->down_buf, H, sc,
-                                 max_tiles, L, nullptr, false, bank, nullptr, gt, nullptr, pdl_preload);
+  launch_dp4a_q8<F, false, true>(run.dp4a, block_tables(), p.W, p.H, p.K, p.eidx, p.rows, p.top_k, MoeAct{},
+                                 sc->down_buf, p.H, sc, run.max_tiles, L, nullptr, false, p.bank, nullptr,
+                                 run.preload);
   return true;
 }
 

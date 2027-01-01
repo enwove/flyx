@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/hybrid_mailbox.h"
@@ -33,16 +34,77 @@ inline int moe_grid_rows(int n_experts, int top_k, int bm) {
   return std::max(1, int(std::min<size_t>(max_pairs / size_t(tk), size_t(kMaxGridY))));
 }
 
-// M pairs of E experts into tasks of bm rows, or a plan's (sc's pairs, tasks and n_tasks).  first >= 0: a bank's pairs
-// alone, its experts from id first.  wide: a prompt pass's pairs by the kernels for many.  L: as a programmatic
-// dependent of it; due: the experts still arriving, last.
-void group_tasks(const int* eidx, int M, int E, int bm, const MoeScratch* sc, cudaStream_t st, int first,
-                 bool wide = false, const Launch* L = nullptr, const uint32_t* due = nullptr);
-void group_tasks(const int* eidx, int M, int E, const MoeTaskPlan& plan, const MoeScratch* sc, cudaStream_t st,
-                 int first);
-bool tiles_serve(int grouped, int bm, int rows);
-MoeTaskPlan mxfp4_bf16_plan(bool pass, int tuning, int M, int E, int rows);
+// M pairs of E experts (first >= 0: a bank's alone, its experts from id first) into the tasks of `plan`, in sc's pairs,
+// tasks and n_tasks.  dependent: launched as a programmatic dependent of L; due: then the experts still arriving last.
+void group_tasks(const int* eidx, int M, int E, const MoeTaskPlan& plan, const MoeScratch& sc, const Launch& L,
+                 int first, bool dependent = false, const uint32_t* due = nullptr);
+bool tiles_serve(int grouped, int code, int rows);
 MoeScratch class_view(const MoeScratch& sc, const MoeTaskPlan& plan, int k);
+
+// ---- A call, p a MoeGateUp or a MoeDown ----------------------------------------------------
+// Whether a call of `rows` rows is a prefill pass's of more than FLYX_MAX_ROWS rows (the pass's, Launch::pass_rows,
+// where a caller splits one).  A round of any width (Launch::round_rows: a wide lookup round's 17..64 rows too) takes a
+// round's kernels and inputs, every row a 1..16-row round's bits.
+inline bool prompt_pass(const Launch& L, int rows) {
+  return !L.round_rows && (L.pass_rows > 0 ? L.pass_rows : rows) > FLYX_MAX_ROWS;
+}
+
+// Whether sc groups W's experts' pairs.
+inline bool tiles_fit(const MoeScratch* sc, const ExpertMat& W, int top_k) {
+  return sc && sc->tasks && sc->n_tasks && sc->pairs && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
+}
+
+// run(part, its first row) for the call in parts of at most `chunk` rows, and the code of the tasks it leaves for every
+// row at once: run's where one part holds them, else 0.
+template <class Call, class Run>
+int each_part(const Call& p, int chunk, Run&& run) {
+  if (p.rows <= chunk) return p.rows > 0 ? run(p, 0) : 0;
+  if (p.staged) *p.staged = MoeStaged::none;
+  for (int r0 = 0; r0 < p.rows; r0 += chunk) run(p.part(r0, std::min(chunk, p.rows - r0)), r0);
+  return 0;
+}
+
+// The scratch of a down call's part from row r0: a sum after the last bank reads every pair of the call's rows from
+// down_buf, each part's at their own place.
+inline MoeScratch part_scratch(const MoeDown& p, const MoeScratch& sc, int r0) {
+  MoeScratch part = sc;
+  const size_t at = p.defer_reduce ? size_t(r0) * p.top_k * p.H : 0;
+  part.down_buf += at;
+  if (part.down16) part.down16 += at;
+  return part;
+}
+
+// Tasks of bm rows for a part's pairs, and the part's pairs in them unless those it was given serve (true: launched).
+template <class Call>
+MoeTaskPlan tasks_of(const Call& p, int bm) {
+  return moe_task_plan(bm, max_work_tiles(p.rows * p.top_k, p.W.n_experts, bm));
+}
+template <class Call>
+bool group_rows(const Call& p, const MoeTaskPlan& plan, const MoeScratch& sc, const Launch& L,
+                bool dependent = false) {
+  if (tiles_serve(p.grouped, moe_task_plan_code(plan), p.rows)) return false;
+  const ExpertGroupTable& table = p.W.table;
+  group_tasks(p.eidx, p.rows * p.top_k, p.W.n_experts, plan, sc, L, p.bank.first, dependent,
+              table.group_experts == 1 ? table.arrivals.due : nullptr);
+  return true;
+}
+
+// run(fused, own) with the constants a gate|up kernel's instances are told apart by: whether it applies the activation,
+// and whether by its MoeAct and not SiTU's two betas (moe_act_base).
+template <class Run>
+void gate_up_instance(const MoeGateUp& p, Run&& run) {
+  if (!p.fuse_act) run(std::false_type{}, std::false_type{});
+  else if (moe_act_base(p.act)) run(std::true_type{}, std::false_type{});
+  else run(std::true_type{}, std::true_type{});
+}
+
+// Whether a part stages its rows in form `kind`, the caller's record of the stage buffer updated.  The buffer's views
+// alias, so a staging in any form leaves the record saying only that.
+inline bool stage_inputs(MoeStaged* staged, MoeStaged kind) {
+  if (staged && *staged == kind) return false;
+  if (staged) *staged = kind;
+  return true;
+}
 
 // ---- The rows apart from the products (moe_rows.cu) ----------------------------------------
 // Whether the GGML block (packed) path launches its 8-bit staging and its weighted sum as programmatic dependents
@@ -51,48 +113,23 @@ MoeScratch class_view(const MoeScratch& sc, const MoeTaskPlan& plan, int k);
 // UD-Q2_K_XL's plain decoding lost 0.9% (IQ2_S's one-row gate|up +2.6%), so those launches stay plain there.  Either
 // way the same bits.
 inline bool packed_pdl(const Launch& L) { return opts(L).moe_nvfp4_rounds == kNvfp4RoundsQ8; }
-
-// Whether a call stages its chunk of rc of its `rows` rows in form `kind`, updating the caller's record (BankRange::
-// staged; null: always).  A call that takes its rows in one chunk skips the staging when an
-// earlier bank call of the same projection left them whole in that form.  The stage buffer's views alias, so a
-// staging in any form, or of a part of the rows, leaves the record saying only that.
-bool stage_inputs(MoeStaged* staged, MoeStaged kind, int rc, int rows);
 void stage_q8_dependent(const float* x, int ldx, int K, int rows, const MoeScratch& sc, bool mins, const Launch& L);
 void stage_mxfp8(const float* x, int ldx, int K, int rows, const MoeScratch& sc, const Launch& L);
 void stage_bf16(const float* x, int ldx, int K, int rows, bf16* out, const Launch& L);
 
-// Chunks of down pairs to rows: launch_weighted_sum chooses the kernel (moe_rows.cu), weighted_sum is the plain one.
-void launch_weighted_sum(const float* down_buf, const float* ew, int rows, int top_k, int H, float* out, int ld_out,
-                         bool accumulate, const Launch& L, bool pdl = true, const __half* down16 = nullptr,
-                         const int* eidx = nullptr, const float* bias = nullptr);
-void weighted_sum(const float* down_buf, const float* ew, int rows, int top_k, int H, float* out, int ld_out,
-                  bool accumulate, const int* eidx, const float* bias, cudaStream_t st);
+// A part's down pairs in sc (down_buf, or down16) summed to its rows, with the shared expert's product where the call
+// has one.
+void sum_pairs(const MoeDown& p, const MoeScratch& sc, const Launch& L, bool dependent = true);
 
-// ---- NVFP4 experts on the tensor cores (moe_nvfp4.cu) ---------------------------------------
+// ---- A format's kernels, the call checked (moe.cu) -------------------------------------------
+int nvfp4_gate_up(const MoeGateUp& p, const MoeScratch* sc, const Launch& L);  // moe_nvfp4.cu: tensor cores
+bool nvfp4_down(const MoeDown& p, const MoeScratch* sc, const Launch& L);      // moe_down's return
+int bf16_gate_up(const MoeGateUp& p, const MoeScratch* sc, const Launch& L);   // moe_bf16.cu
+void bf16_down(const MoeDown& p, const MoeScratch* sc, const Launch& L);
+
 bool nvfp4_prompt(const Launch& L, int rows);
 int nvfp4_group_rows(const MoeScratch* sc, int top_k);
 bool nvfp4_a4_take(const Launch& L, int a_rows, int K, const MoeScratch* sc, int terms = kMoeA4Terms);
-// moe_bank_gate_up's and moe_bank_down's calls on NVFP4 planes, or on the groups of gt (group_base set).  act16: the
-// activations in bf16 (out points at them).  terms: the FP4 terms an input is quantized to.  first: BankRange::first.
-int nvfp4_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
-                  const MoeAct& mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
-                  int first, MoeStaged* staged = nullptr, const ExpertGroupTable& gt = {},
-                  const ExpertGroupTable& gt_up = {}, int grouped_in = 0, int terms = kMoeA4Terms,
-                  bool act16 = false);
-// act_bf16: a round's activations already in bf16; act16: a pass's.  kept_pairs: moe_bank_down_grouped_nvfp4_keep.
-void nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
-                int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
-                const bf16* act_bf16, int grouped, int first, bool defer_reduce, MoeStaged* staged = nullptr,
-                const float* bias = nullptr, const ExpertGroupTable& gt = {}, const SharedExpertSum& shared = {},
-                bool* kept_pairs = nullptr, int terms = kMoeA4Terms, const bf16* act16 = nullptr);
-
-// ---- bf16 experts (moe_bf16.cu) -------------------------------------------------------------
-int bf16_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
-                 const MoeAct& mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
-                 BankRange bank, const ExpertGroupTable* gt);
-void bf16_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
-               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
-               int grouped, BankDispatch dispatch, const float* bias, const ExpertGroupTable* gt);
 void hybrid_finish_bf16(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st);
 
 }  // namespace flyx::cuda

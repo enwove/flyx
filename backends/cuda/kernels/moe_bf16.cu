@@ -335,6 +335,23 @@ __global__ void __launch_bounds__(32 * kMoeWarps) k_hybrid_finish_bf16(HybridFin
   }
 }
 
+// A prefill pass's parts (not a round: a wide round's rows keep a round's kernels and float32 inputs) on the bf16
+// tensor cores, as a dense bf16 weight's: the rows rounded once to bf16, `inputs` values of them for each of the call's
+// (RTX PRO 6000, 26B-A4B's BF16 experts, a 200K-token prompt: 129 -> 23 s in all).  Not a bank's call: its pairs are a
+// part of the rows', and the activation after the products takes every row's.
+template <class Call>
+bool bf16_pass(const Call& p, size_t inputs, const MoeScratch& sc, const Launch& L) {
+  return prompt_pass(L, p.rows) && p.bank.first < 0 && moe_bf16_pass_takes(p.K) && sc.bf16_a &&
+         sc.stage_elems >= size_t(std::min(p.rows, std::max(1, sc.chunk_rows))) * inputs;
+}
+
+// The rows of a part, its tasks of 8 rows (k_moe_bf16_grouped's) within grid.y where the scratch's chunk is a whole
+// pass: one of kMaxPrefillRows whole up to a top_k of 30, a row's bits the same in any part.
+int bf16_rows(const ExpertMat& W, int top_k, const MoeScratch& sc, bool pass) {
+  const int chunk = std::max(1, sc.chunk_rows);
+  return pass ? chunk : std::min(chunk, moe_grid_rows(W.n_experts, top_k, 8));
+}
+
 }  // namespace
 
 void hybrid_finish_bf16(const HybridFinish& a, bool fuse_act, int pairs, cudaStream_t st) {
@@ -346,137 +363,70 @@ void hybrid_finish_bf16(const HybridFinish& a, bool fuse_act, int pairs, cudaStr
   else k_hybrid_finish_bf16<false><<<grid, 32 * kMoeWarps, 0, st>>>(a);
 }
 
-int bf16_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
-                 const MoeAct& mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
-                 BankRange bank, const ExpertGroupTable* gt) {
-  cudaStream_t st = L.st;
-  const int first = bank.first, N_work = fuse_act ? I : W.N;
-  // A fused activation its two betas do not say (moe.cuh moe_act_base: gpt-oss's clamped SwiGLU and biases): the
-  // bf16 kernels' instances of its own; the others read the betas
-  const bool own = fuse_act && !moe_act_base(mact);
-  const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
-  const int exact = moe_situ_exact(L, rows, W);
-  const ExpertGroupTable table = gt ? *gt : ExpertGroupTable{};
-  const bool tiled = (rows > 1 || first >= 0) && sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts &&
-                     top_k <= sc->max_top_k;
-  if (!tiled) {
-    const dim3 grid(ceil_div(N_work, kMoeWarps * kBf16RowCols), top_k, rows);
-    if (own)
-      k_moe_bf16_gu_decode<true, true><<<grid, 32 * kMoeWarps, 0, st>>>(x, ldx, W.w, W.rs, W.N, I, K, eidx, top_k,
-                                                                        beta, lbeta, 0, out, ld_out, mact, table);
-    else if (fuse_act)
-      k_moe_bf16_gu_decode<true><<<grid, 32 * kMoeWarps, 0, st>>>(x, ldx, W.w, W.rs, W.N, I, K, eidx, top_k, beta,
-                                                                  lbeta, exact, out, ld_out, mact, table);
-    else
-      k_moe_bf16_gu_decode<false><<<grid, 32 * kMoeWarps, 0, st>>>(x, ldx, W.w, W.rs, W.N, I, K, eidx, top_k, beta,
-                                                                   lbeta, 0, out, ld_out, mact, table);
+int bf16_gate_up(const MoeGateUp& p, const MoeScratch* sc, const Launch& L) {
+  const ExpertMat& W = p.W;
+  const int N_work = p.fuse_act ? p.I : W.N;
+  const float beta = moe_situ_beta(p.act), lbeta = moe_situ_linear_beta(p.act);
+  const int exact = p.fuse_act && moe_act_base(p.act) && moe_situ_exact(L, p.rows, W);
+  if (p.up() || p.out16 || p.out_q8) throw std::logic_error("moe_gate_up: bf16 experts side by side, float32 out");
+  if ((p.rows == 1 && p.bank.first < 0) || !tiles_fit(sc, W, p.top_k)) {
+    const dim3 grid(ceil_div(N_work, kMoeWarps * kBf16RowCols), p.top_k, p.rows);
+    gate_up_instance(p, [&](auto fused, auto own) {
+      k_moe_bf16_gu_decode<fused.value, own.value><<<grid, 32 * kMoeWarps, 0, L.st>>>(
+          p.x, p.ldx, W.w, W.rs, W.N, p.I, p.K, p.eidx, p.top_k, beta, lbeta, exact, p.out, p.ld_out, p.act, W.table);
+    });
     return 0;
   }
-  const int chunk = std::max(1, sc->chunk_rows), pass_rows = L.pass_rows ? L.pass_rows : rows;
-  const bool pass = pass_rows > FLYX_MAX_ROWS && !L.round_rows;  // as moe_gate_up
-  // A prefill pass (not a round: a wide round's rows keep a round's kernels and float32 inputs) on bf16 tensor cores,
-  // as a dense bf16 weight's: the rows rounded once to bf16, gate | up from them (into the down buffer, free until
-  // moe_down, where the activation is fused), then the activation (RTX PRO 6000, 26B-A4B's BF16 experts, a
-  // 200K-token prompt: 129 -> 23 s in all).  Not a bank's call (first >= 0): its pairs are a part of the rows', and
-  // the activation here takes every row's.
-  if (pass && first < 0 && moe_bf16_pass_takes(K) && sc->bf16_a &&
-      sc->stage_elems >= size_t(std::min(rows, chunk)) * size_t(K) && (!fuse_act || sc->down_buf)) {
-    int grouped = 0;
-    for (int r0 = 0; r0 < rows; r0 += chunk) {
-      const int rc = std::min(chunk, rows - r0), M = rc * top_k;
-      const int* ec = eidx + size_t(r0) * top_k;
-      float* oc = out + size_t(r0) * top_k * ld_out;
-      float* raw = fuse_act ? sc->down_buf : oc;
-      if (stage_inputs(bank.staged, MoeStaged::bf16, rc, rows))
-        rows_to_bf16(x + size_t(r0) * ldx, ldx, rc, K, sc->bf16_a, st);
-      group_tasks(ec, M, W.n_experts, kMoeBf16PassRows, sc, st, first, opts(L).moe_group_wide);
-      grouped = rc == rows ? kMoeBf16PassRows : 0;
-      moe_bf16_pass(false, sc->bf16_a, W, W.N, K, *sc, max_work_tiles(M, W.n_experts, kMoeBf16PassRows), top_k, raw,
-                    fuse_act ? W.N : ld_out, L, gt);
-      if (fuse_act) moe_act_rows(raw, W.N, I, mact, ec, oc, ld_out, M, st);
+  // gate | up into the down buffer, free until moe_down, where the activation is fused
+  const bool pass = bf16_pass(p, size_t(p.K), *sc, L) && (!p.fuse_act || sc->down_buf);
+  return each_part(p, bf16_rows(W, p.top_k, *sc, pass), [&](const MoeGateUp& c, int) {
+    const MoeTaskPlan plan = tasks_of(c, pass ? kMoeBf16PassRows : 8);
+    if (pass && stage_inputs(c.staged, MoeStaged::bf16)) rows_to_bf16(c.x, c.ldx, c.rows, c.K, sc->bf16_a, L.st);
+    group_rows(c, plan, *sc, L);
+    if (pass) {
+      float* raw = c.fuse_act ? sc->down_buf : c.out;
+      moe_bf16_pass(false, sc->bf16_a, W, W.N, c.K, *sc, plan.cap[0], c.top_k, raw, c.fuse_act ? W.N : c.ld_out, L);
+      if (c.fuse_act) moe_act_rows(raw, W.N, c.I, c.act, c.eidx, c.out, c.ld_out, c.rows * c.top_k, L.st);
+    } else {
+      const dim3 grid(ceil_div(N_work, kMoeWarps * kBf16GuCols), plan.cap[0]);
+      gate_up_instance(c, [&](auto fused, auto own) {
+        k_moe_bf16_grouped<fused.value, false, own.value><<<grid, 32 * kMoeWarps, 0, L.st>>>(
+            c.x, c.ldx, W.w, W.rs, W.N, c.I, c.K, sc->tasks, sc->n_tasks, sc->pairs, c.top_k, beta, lbeta, exact,
+            c.out, c.ld_out, c.act, W.table);
+      });
     }
-    return grouped;
-  }
-  // k_moe_bf16_grouped's tasks of 8 rows within grid.y (moe_grid_rows), where the chunk is a whole pass: a pass of
-  // kMaxPrefillRows whole up to a top_k of 30, a row's bits the same in any chunk
-  const int chunk8 = std::min(chunk, moe_grid_rows(W.n_experts, top_k, 8));
-  for (int r0 = 0; r0 < rows; r0 += chunk8) {
-    const int rc = std::min(chunk8, rows - r0);
-    const int M = rc * top_k;
-    const int mt = max_work_tiles(M, W.n_experts, 8);
-    group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, 8, sc, st, first, opts(L).moe_group_wide);
-    const dim3 grid(ceil_div(N_work, kMoeWarps * kBf16GuCols), mt);
-    const float* xc = x + size_t(r0) * ldx;
-    float* oc = out + size_t(r0) * top_k * ld_out;
-    if (own)
-      k_moe_bf16_grouped<true, false, true><<<grid, 32 * kMoeWarps, 0, st>>>(
-          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, 0, oc, ld_out, mact,
-          table);
-    else if (fuse_act)
-      k_moe_bf16_grouped<true, false><<<grid, 32 * kMoeWarps, 0, st>>>(
-          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, exact, oc, ld_out,
-          mact, table);
-    else
-      k_moe_bf16_grouped<false, false><<<grid, 32 * kMoeWarps, 0, st>>>(
-          xc, ldx, W.w, W.rs, W.N, I, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, beta, lbeta, 0, oc, ld_out, mact,
-          table);
-  }
-  return rows <= chunk8 ? 8 : 0;
+    return plan.tok[0];
+  });
 }
 
-void bf16_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows, int top_k,
-               int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L,
-               int grouped, BankDispatch dispatch, const float* bias, const ExpertGroupTable* gt) {
-  cudaStream_t st = L.st;
-  const int first = dispatch.range.first;
+void bf16_down(const MoeDown& p, const MoeScratch* sc, const Launch& L) {
+  const ExpertMat& W = p.W;
   if (sc && sc->down16) throw std::logic_error("moe_pairs_f16: bf16 experts write float32 pairs");
-  const bool tiled = (rows > 1 || first >= 0) && sc && sc->tasks && sc->pairs && sc->down_buf &&
-                     W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
-  const ExpertGroupTable table = gt ? *gt : ExpertGroupTable{};
-  if (!tiled) {
-    const dim3 grid(ceil_div(H, kMoeWarps * kBf16RowCols), rows);
-    if (bias)
-      k_moe_bf16_down_decode<true><<<grid, 32 * kMoeWarps, 0, st>>>(act, ld_act, W.w, W.rs, H, K, eidx, ew, top_k, out,
-                                                                   ld_out, int(accumulate), bias, table);
+  if (p.act16 || p.act_q8) throw std::logic_error("moe_down: bf16 experts take float32 activations");
+  if ((p.rows == 1 && p.bank.first < 0) || !tiles_fit(sc, W, p.top_k) || !sc->down_buf) {
+    const dim3 grid(ceil_div(p.H, kMoeWarps * kBf16RowCols), p.rows);
+    auto* kernel = p.bias ? k_moe_bf16_down_decode<true> : k_moe_bf16_down_decode<false>;
+    kernel<<<grid, 32 * kMoeWarps, 0, L.st>>>(p.act, p.ld_act, W.w, W.rs, p.H, p.K, p.eidx, p.ew, p.top_k, p.out,
+                                              p.ld_out, int(p.accumulate), p.bias, W.table);
+    return;
+  }
+  const bool pass = !p.defer_reduce && bf16_pass(p, size_t(p.top_k) * size_t(p.K), *sc, L);
+  each_part(p, bf16_rows(W, p.top_k, *sc, pass), [&](const MoeDown& c, int r0) {
+    const MoeTaskPlan plan = tasks_of(c, pass ? kMoeBf16PassRows : 8);
+    const MoeScratch part = part_scratch(p, *sc, r0);
+    if (pass && stage_inputs(c.staged, MoeStaged::bf16))
+      rows_to_bf16(c.act, c.ld_act, c.rows * c.top_k, c.K, sc->bf16_a, L.st);
+    group_rows(c, plan, *sc, L);
+    if (pass)
+      moe_bf16_pass(true, sc->bf16_a, W, c.H, c.K, *sc, plan.cap[0], c.top_k, part.down_buf, c.H, L);
     else
-      k_moe_bf16_down_decode<false><<<grid, 32 * kMoeWarps, 0, st>>>(act, ld_act, W.w, W.rs, H, K, eidx, ew, top_k, out,
-                                                                    ld_out, int(accumulate), bias, table);
-    return;
-  }
-  const int chunk = std::max(1, sc->chunk_rows), pass_rows = L.pass_rows ? L.pass_rows : rows;
-  const bool pass = pass_rows > FLYX_MAX_ROWS && !L.round_rows;  // as moe_gate_up
-  // as moe_gate_up's pass: not a bank's call, whose reduction may be deferred to the last bank's
-  if (pass && first < 0 && !dispatch.defer_reduce && moe_bf16_pass_takes(K) && sc->bf16_a &&
-      sc->stage_elems >= size_t(std::min(rows, chunk)) * size_t(top_k) * size_t(K)) {
-    for (int r0 = 0; r0 < rows; r0 += chunk) {
-      const int rc = std::min(chunk, rows - r0), M = rc * top_k;
-      const int* ec = eidx + size_t(r0) * top_k;
-      if (stage_inputs(dispatch.range.staged, MoeStaged::bf16, rc, rows))
-        rows_to_bf16(act + size_t(r0) * top_k * ld_act, ld_act, M, K, sc->bf16_a, st);
-      if (rc != rows || !tiles_serve(grouped, kMoeBf16PassRows, rc))
-        group_tasks(ec, M, W.n_experts, kMoeBf16PassRows, sc, st, first, opts(L).moe_group_wide);
-      moe_bf16_pass(true, sc->bf16_a, W, H, K, *sc, max_work_tiles(M, W.n_experts, kMoeBf16PassRows), top_k,
-                    sc->down_buf, H, L, gt);
-      launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
-                          accumulate, L, true, nullptr, ec, bias);
-    }
-    return;
-  }
-  const int chunk8 = std::min(chunk, moe_grid_rows(W.n_experts, top_k, 8));  // as moe_gate_up's grouped loop
-  for (int r0 = 0; r0 < rows; r0 += chunk8) {
-    const int rc = std::min(chunk8, rows - r0);
-    const int M = rc * top_k;
-    const int mt = max_work_tiles(M, W.n_experts, 8);
-    if (rc != rows || !tiles_serve(grouped, 8, rc))
-      group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, 8, sc, st, first, opts(L).moe_group_wide);
-    const dim3 grid(ceil_div(H, kMoeWarps * kBf16DownCols), mt);
-    k_moe_bf16_grouped<false, true><<<grid, 32 * kMoeWarps, 0, st>>>(
-        act + size_t(r0) * top_k * ld_act, ld_act, W.w, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f,
-        0.f, 0, dispatch.defer_reduce ? sc->down_buf + size_t(r0) * top_k * H : sc->down_buf, H, MoeAct{}, table);
-    if (!dispatch.defer_reduce)
-      launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
-                          accumulate, L, true, nullptr, eidx + size_t(r0) * top_k, bias);
-  }
+      k_moe_bf16_grouped<false, true>
+          <<<dim3(ceil_div(c.H, kMoeWarps * kBf16DownCols), plan.cap[0]), 32 * kMoeWarps, 0, L.st>>>(
+              c.act, c.ld_act, W.w, W.rs, c.H, c.H, c.K, sc->tasks, sc->n_tasks, sc->pairs, c.top_k, 0.f, 0.f, 0,
+              part.down_buf, c.H, MoeAct{}, W.table);
+    if (!p.defer_reduce) sum_pairs(c, part, L);
+    return 0;
+  });
 }
 
 }  // namespace flyx::cuda

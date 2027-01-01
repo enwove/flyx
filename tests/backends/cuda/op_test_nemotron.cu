@@ -5,6 +5,7 @@
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "tests/backends/cuda/op_test.cuh"
+#include "tests/backends/cuda/moe_calls.h"
 
 namespace flyx::optest {
 
@@ -238,7 +239,7 @@ void test_relu2_experts(int dtype, int R, int H, int I) {
     CK(cudaMemset(raw, 0xff, size_t(rows) * top_k * 2 * I * sizeof(float)));  // NaN: up's rows alone are written
     const int grouped = moe_gate_up(xr, H, w_up, e, rows, top_k, I, H, act, false, raw, 2 * I, &msc, TL);
     moe_act_rows(raw, 2 * I, I, act, e, a, I, rows * top_k, 0);
-    moe_down(a, I, w_dn, e, ewr, rows, top_k, H, I, yr, H, false, &msc, TL, nullptr, grouped);
+    moe_down(a, I, w_dn, e, ewr, rows, top_k, H, I, yr, H, false, &msc, TL, [&](MoeDown& p) { p.grouped = grouped; });
   };
   run(d_x, d_e, d_ew, R, d_raw, d_act, d_y);
   const Vec raw = down(d_raw, size_t(M) * 2 * I), got_act = down(d_act, size_t(M) * I),
@@ -314,7 +315,8 @@ void test_relu2_experts(int dtype, int R, int H, int I) {
     for (const bool mins : {false, true}) {
       CK(cudaMemset(q8_buf, 0, n8 * sizeof(float)));
       const MoeQ8Out qo = moe_q8_out_in(q8_buf, M, I, mins);
-      const int grp_q = moe_bank_gate_up_q8out(d_x, H, w_up, d_e, R, top_k, I, H, act, qo, &msc, TL, false);
+      const int grp_q = moe_gate_up(d_x, H, w_up, d_e, R, top_k, I, H, act, true, nullptr, I, &msc, TL,
+                                    [&](MoeGateUp& p) { p.out_q8 = qo; });
       std::vector<int8_t> ga(n8);
       std::vector<uint32_t> gd(n8 / 32), gs(mins ? n8 / 16 : 0);
       CK(cuda_copy(ga.data(), qo.q8_a, n8, cudaMemcpyDeviceToHost));
@@ -327,8 +329,8 @@ void test_relu2_experts(int dtype, int R, int H, int I) {
         std::vector<int8_t> a1(size_t(top_k) * I);
         std::vector<uint32_t> d1(size_t(top_k) * iu), m1(mins ? size_t(top_k) * iu * 2 : 0);
         for (int r = 0; r < R; ++r) {
-          moe_bank_gate_up_q8out(d_x + size_t(r) * H, H, w_up, d_e + size_t(r) * top_k, 1, top_k, I, H, act, qo1, &msc,
-                                 TL, false);
+          moe_gate_up(d_x + size_t(r) * H, H, w_up, d_e + size_t(r) * top_k, 1, top_k, I, H, act, true, nullptr, I,
+                      &msc, TL, [&](MoeGateUp& p) { p.out_q8 = qo1; });
           CK(cuda_copy(a1.data(), qo1.q8_a, a1.size(), cudaMemcpyDeviceToHost));
           CK(cuda_copy(d1.data(), qo1.q8_d, d1.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
           if (mins) CK(cuda_copy(m1.data(), qo1.q8_s, m1.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -348,8 +350,8 @@ void test_relu2_experts(int dtype, int R, int H, int I) {
         dn_sc.stage_elems = n8;
         dn_sc.prompt_q8_elems = 0;
         float* d_y_q = dev<float>(size_t(R) * H);
-        moe_down(q8_buf, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y_q, H, false, &dn_sc, TL, nullptr, grp_q, nullptr,
-                 nullptr, NextNorm{}, /*q8_ready=*/true);
+        moe_down(q8_buf, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y_q, H, false, &dn_sc, TL,
+                 [&](MoeDown& p) { p.q8_ready = true; p.grouped = grp_q; });
         expect("gateless dp4a_q8out -> down " + tag, down(d_y_q, size_t(R) * H), got_y, 0);
         CK(cudaFree(d_y_q));
       }
@@ -376,7 +378,8 @@ void test_relu2_experts(int dtype, int R, int H, int I) {
       CK(cudaMemset(d_raw_f, 0xff, size_t(M) * 2 * I * sizeof(float)));
       const int grp_f = moe_gate_up(d_x, H, w_up, d_e, R, top_k, I, H, act, false, d_raw_f, 2 * I, &msc, Lfast);
       moe_act_rows(d_raw_f, 2 * I, I, act, d_e, d_act_f, I, M, 0);
-      moe_down(d_act_f, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y_f, H, false, &msc, Lfast, nullptr, grp_f);
+      moe_down(d_act_f, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y_f, H, false, &msc, Lfast,
+               [&](MoeDown& p) { p.grouped = grp_f; });
       const Vec got_y_f = down(d_y_f, size_t(R) * H);
       expect("gateless mmq_fast unfused output vs float64 " + tag, got_y_f, want_y, 5e-5);
       std::vector<int8_t> qf(n8);
@@ -407,7 +410,8 @@ void test_relu2_experts(int dtype, int R, int H, int I) {
       for (const bool mins : {false, true}) {
         CK(cudaMemset(q8_buf, 0, n8 * sizeof(float)));
         const MoeQ8Out qo = moe_q8_out_in(q8_buf, M, I, mins);
-        const int grp_m = moe_bank_gate_up_mmq_q8out(d_x, H, w_up, d_e, R, top_k, I, H, qo, &msc, Lfast);
+        const int grp_m = moe_gate_up(d_x, H, w_up, d_e, R, top_k, I, H, MoeAct{FLYX_MOE_RELU2}, true, nullptr, I, &msc,
+                                      Lfast, [&](MoeGateUp& p) { p.out_q8 = qo; });
         std::vector<int8_t> ga(n8);
         std::vector<uint32_t> gd(n8 / 32), gs(mins ? n8 / 16 : 0);
         CK(cuda_copy(ga.data(), qo.q8_a, n8, cudaMemcpyDeviceToHost));
@@ -423,8 +427,8 @@ void test_relu2_experts(int dtype, int R, int H, int I) {
           dn_sc.stage_elems = n8;
           dn_sc.prompt_q8_elems = 0;
           float* d_y_m = dev<float>(size_t(R) * H);
-          moe_down(q8_buf, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y_m, H, false, &dn_sc, Lfast, nullptr, grp_m, nullptr,
-                   nullptr, NextNorm{}, /*q8_ready=*/true);
+          moe_down(q8_buf, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y_m, H, false, &dn_sc, Lfast,
+                   [&](MoeDown& p) { p.q8_ready = true; p.grouped = grp_m; });
           expect("gateless mmq_q8out -> down " + tag, down(d_y_m, size_t(R) * H), got_y_f, 0);
           CK(cudaFree(d_y_m));
         }
@@ -443,8 +447,8 @@ void test_relu2_experts(int dtype, int R, int H, int I) {
       if (is_fast) {
         auto clamp_f16 = [](float x) { return std::isfinite(x) ? std::fmin(std::fmax(x, -65504.f), 65504.f) : x; };
         CK(cudaMemset(msc.down_buf, 0, size_t(M) * H * sizeof(float)));
-        moe_bank_down(d_act, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y, H, false, &msc, L16, nullptr, 0,
-                      {BankRange{0, E}, true});
+        moe_down(d_act, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y, H, false, &msc, L16,
+                 [&](MoeDown& p) { p.bank = {0, E}; p.defer_reduce = true; });
         const Vec pairs = down(msc.down_buf, size_t(M) * H);
         Vec want16(size_t(R) * H);
         for (int r = 0; r < R; ++r) {
@@ -525,7 +529,8 @@ void test_relu2_nvfp4(int R, int H, int I) {
     CK(cudaMemset(d_raw, 0xff, size_t(M) * 2 * I * sizeof(float)));  // NaN: up's rows alone are written
     const int grouped = moe_gate_up(d_x, H, w_up, d_e, R, top_k, I, H, act, false, d_raw, 2 * I, &msc, L);
     moe_act_rows(d_raw, 2 * I, I, act, d_e, d_act, I, M, 0);
-    moe_down(d_act, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y, H, false, &msc, L, nullptr, grouped);
+    moe_down(d_act, I, w_dn, d_e, d_ew, R, top_k, H, I, d_y, H, false, &msc, L,
+             [&](MoeDown& p) { p.grouped = grouped; });
     const Vec raw = down(d_raw, size_t(M) * 2 * I), got_act = down(d_act, size_t(M) * I),
               got_y = down(d_y, size_t(R) * H);
     Vec got_up(size_t(M) * I), want_up(size_t(M) * I), want_act(size_t(M) * I), want_y(size_t(R) * H, 0.0);
@@ -556,7 +561,7 @@ void test_relu2_nvfp4(int R, int H, int I) {
     CK(cudaFree(const_cast<void*>(p)));
 }
 
-// Gateless NVFP4 experts under moe_nvfp4_rounds=q8: moe_bank_gate_up_q8out matches unfused moe_gate_up +
+// Gateless NVFP4 experts under moe_nvfp4_rounds=q8: moe_gate_up with out_q8 matches unfused moe_gate_up +
 // moe_act_rows(FLYX_MOE_RELU2) + moe_stage_q8 bit-for-bit across R=1, 4, 16 with and without minima, and
 // moe_act_rows' relu2 matches float64's (ops::relu2) of the up rows; at limit 0 (Nemotron-H's) and at an act_limit
 // (NemoChonk's 16: MoeAct::b, up's values about 24, under the limit and past it).
@@ -640,7 +645,8 @@ void test_relu2_nvfp4_q8out(int R, int H, int I, float limit) {
   for (const bool mins : {false, true}) {
     CK(cudaMemset(q8_buf, 0, n8 * sizeof(float)));
     const MoeQ8Out qo = moe_q8_out_in(q8_buf, M, I, mins);
-    moe_bank_gate_up_q8out(d_x, H, w_up, d_e, R, top_k, I, H, act, qo, &msc, Lq, false);
+    moe_gate_up(d_x, H, w_up, d_e, R, top_k, I, H, act, true, nullptr, I, &msc, Lq,
+                [&](MoeGateUp& p) { p.out_q8 = qo; });
     std::vector<int8_t> ga(n8);
     std::vector<uint32_t> gd(n8 / 32), gs(mins ? n8 / 16 : 0);
     CK(cuda_copy(ga.data(), qo.q8_a, n8, cudaMemcpyDeviceToHost));
@@ -653,8 +659,8 @@ void test_relu2_nvfp4_q8out(int R, int H, int I, float limit) {
       std::vector<int8_t> a1(size_t(top_k) * I);
       std::vector<uint32_t> d1(size_t(top_k) * iu), m1(mins ? size_t(top_k) * iu * 2 : 0);
       for (int r = 0; r < R; ++r) {
-        moe_bank_gate_up_q8out(d_x + size_t(r) * H, H, w_up, d_e + size_t(r) * top_k, 1, top_k, I, H, act, qo1, &msc,
-                               Lq, false);
+        moe_gate_up(d_x + size_t(r) * H, H, w_up, d_e + size_t(r) * top_k, 1, top_k, I, H, act, true, nullptr, I, &msc,
+                    Lq, [&](MoeGateUp& p) { p.out_q8 = qo1; });
         CK(cuda_copy(a1.data(), qo1.q8_a, a1.size(), cudaMemcpyDeviceToHost));
         CK(cuda_copy(d1.data(), qo1.q8_d, d1.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
         if (mins) CK(cuda_copy(m1.data(), qo1.q8_s, m1.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));

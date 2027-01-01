@@ -562,7 +562,7 @@ __global__ void __launch_bounds__(32 * WMW * WT)
 template <PassAct ACT, bool IS_DOWN, int TOK, bool ACT8, PassExps EXPS>
 void launch_pass(const uint8_t* xa, const uint8_t* xs, const ExpertMat& W, int N_work, int I_or_H, int K,
                  const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact, float* out, int ld_out, const Launch& L,
-                 uint8_t* oq, uint8_t* os, const ExpertGroupTable& gt) {
+                 uint8_t* oq, uint8_t* os) {
   constexpr bool W288 = TOK == 128 && ACT == PassAct::none && EXPS == PassExps::e8m0;
   constexpr int MT = TOK == 16 ? 1 : TOK == 64 ? 2 : W288 ? 6 : 4, NT = TOK == 16 ? 2 : 4;
   constexpr int WMW = TOK == 16 ? 8 : W288 ? 3 : 4, WT = TOK / (8 * NT);
@@ -577,7 +577,7 @@ void launch_pass(const uint8_t* xa, const uint8_t* xs, const ExpertMat& W, int N
   if (!ready) throw std::runtime_error("moe_mxfp4_mxfp8_pass: the device refused its shared memory");
   launch_dependent_smem(kernel, dim3(ceil_div(N_work, COLS), max_tiles), dim3(32 * WMW * WT), sizeof(S_t), L, xa, xs,
                         W.blk.data, W.blk.e8, mxfp4_e8_pitch(K), W.blk.scales, W.rs, W.N, I_or_H, K, sc.tasks,
-                        sc.n_tasks, sc.pairs, top_k, mact, out, ld_out, oq, os, gt);
+                        sc.n_tasks, sc.pairs, top_k, mact, out, ld_out, oq, os, W.table);
 }
 
 }  // namespace
@@ -625,8 +625,7 @@ void moe_mxfp4_mxfp8_mma(bool fuse_act, bool is_down, int bm, const uint8_t* xa,
 
 void moe_mxfp4_mxfp8_pass(bool fuse_act, bool is_down, int tok, const uint8_t* xa, const uint8_t* xs,
                           const ExpertMat& W, int N_work, int I_or_H, int K, const MoeScratch& sc, int max_tiles,
-                          int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, uint8_t* oq, uint8_t* os,
-                          const ExpertGroupTable* gt) {
+                          int top_k, MoeAct mact, float* out, int ld_out, const Launch& L, uint8_t* oq, uint8_t* os) {
   if (!moe_mxfp4_mxfp8_supported())
     throw std::runtime_error("moe_mxfp4_mxfp8_pass: MXFP8 inputs need sm_120's tensor cores");
   if (tok != 16 && tok != 64 && tok != 128)
@@ -637,21 +636,18 @@ void moe_mxfp4_mxfp8_pass(bool fuse_act, bool is_down, int tok, const uint8_t* x
   if (gateless && (is_down || !oq || W.N != I_or_H || mact.bias))
     throw std::runtime_error("moe_mxfp4_mxfp8_pass: a gateless expert's activation staged for the down GEMM alone, of "
                              "its up rows without biases");
-  if (gt && (!gt->group_base || gt->group_experts <= 0))
-    throw std::logic_error("moe_mxfp4_mxfp8_pass: invalid ExpertGroupTable");
   const bool plane = W.blk.e8 != nullptr;
   if (!plane && !W.blk.scales)
     throw std::runtime_error("moe_mxfp4_mxfp8_pass: the experts' E8M0 exponents (BlockMat::e8) missing");
-  if (plane ? gt || gateless
-            : (fuse_act && !gateless) || !moe_mxfp4_mxfp8_scales_fit(gt ? gt->group_experts : W.n_experts, W.N, K))
+  if (plane ? W.in_groups() || gateless
+            : (fuse_act && !gateless) || !moe_mxfp4_mxfp8_scales_fit(W.experts_a_base(), W.N, K))
     throw std::runtime_error("moe_mxfp4_mxfp8_pass: a plane of exponents gives gated experts in one matrix alone, their "
                              "blocks' scales gateless ones alone, of shapes moe_mxfp4_mxfp8_scales_fit takes");
-  const ExpertGroupTable groups = gt ? *gt : ExpertGroupTable{};
   auto go = [&](auto tc) {
     const auto run = [&](auto act, auto down, auto act8, auto exps) {
       launch_pass<decltype(act)::value, decltype(down)::value, decltype(tc)::value, decltype(act8)::value,
                   decltype(exps)::value>(xa, xs, W, N_work, I_or_H, K, sc, max_tiles, top_k, mact, out, ld_out, L, oq,
-                                         os, groups);
+                                         os);
     };
     constexpr std::integral_constant<PassAct, PassAct::none> no_act{};
     constexpr std::integral_constant<PassAct, PassAct::glu> glu{};

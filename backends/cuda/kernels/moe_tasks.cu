@@ -272,56 +272,32 @@ void group_wide(const int* eidx, int M, int E, int bm, int first, const MoeScrat
 
 }  // namespace
 
-void group_tasks(const int* eidx, int M, int E, int bm, const MoeScratch* sc, cudaStream_t st, int first,
-                 bool wide, const Launch* L, const uint32_t* due) {
-  if (wide && M > kGroupThreads * 4)  // a prompt pass's pairs; a round's few keep the 256 threads
-    return group_wide(eidx, M, E, bm, first, sc, st, moe_group_cluster_takes(E));
+void group_tasks(const int* eidx, int M, int E, const MoeTaskPlan& plan, const MoeScratch& sc, const Launch& L,
+                 int first, bool dependent, const uint32_t* due) {
+  cudaStream_t st = L.st;
   const size_t bytes = size_t(2) * E * sizeof(int);
-  if (L) {
-    if (first < 0)
-      launch_dependent_smem(k_moe_group_tasks<false>, dim3(1), dim3(kGroupThreads), bytes, *L, eidx, M, E, bm, 0,
-                            sc->pairs, sc->tasks, sc->n_tasks, nullptr);
-    else if (due)
-      launch_dependent_smem(k_moe_group_tasks<true, true>, dim3(1), dim3(kGroupThreads), bytes, *L, eidx, M, E, bm,
-                            first, sc->pairs, sc->tasks, sc->n_tasks, due);
-    else
-      launch_dependent_smem(k_moe_group_tasks<true>, dim3(1), dim3(kGroupThreads), bytes, *L, eidx, M, E, bm, first,
-                            sc->pairs, sc->tasks, sc->n_tasks, nullptr);
+  const int from = std::max(first, 0), bm = plan.tok[0];
+  if (plan.n > 1) {
+    auto kernel = first < 0 ? k_moe_group_task_classes<false> : k_moe_group_task_classes<true>;
+    kernel<<<1, kGroupThreads, bytes, st>>>(eidx, M, E, plan, from, sc.pairs, sc.tasks, sc.n_tasks);
     return;
   }
-  if (first < 0)
-    k_moe_group_tasks<false><<<1, kGroupThreads, bytes, st>>>(eidx, M, E, bm, 0, sc->pairs, sc->tasks, sc->n_tasks);
+  if (opts(L).moe_group_wide && M > kGroupThreads * 4)  // a prompt pass's pairs; a round's few keep the 256 threads
+    return group_wide(eidx, M, E, bm, first, &sc, st, moe_group_cluster_takes(E));
+  const bool late = dependent && due && first >= 0;
+  auto kernel = late ? k_moe_group_tasks<true, true> : first < 0 ? k_moe_group_tasks<false> : k_moe_group_tasks<true>;
+  if (dependent)
+    launch_dependent_smem(kernel, dim3(1), dim3(kGroupThreads), bytes, L, eidx, M, E, bm, from, sc.pairs, sc.tasks,
+                          sc.n_tasks, late ? due : nullptr);
   else
-    k_moe_group_tasks<true><<<1, kGroupThreads, bytes, st>>>(eidx, M, E, bm, first, sc->pairs, sc->tasks, sc->n_tasks);
-}
-
-// A plan of one class (moe_task_plan's: its tasks from tasks[0], its count at n_tasks[0]) is the grouping above by its
-// rows a task.
-void group_tasks(const int* eidx, int M, int E, const MoeTaskPlan& plan, const MoeScratch* sc, cudaStream_t st,
-                 int first) {
-  if (plan.n == 1 && plan.off[0] == 0) return group_tasks(eidx, M, E, plan.tok[0], sc, st, first);
-  const size_t bytes = size_t(2) * E * sizeof(int);
-  if (first < 0)
-    k_moe_group_task_classes<false><<<1, kGroupThreads, bytes, st>>>(eidx, M, E, plan, 0, sc->pairs, sc->tasks,
-                                                                     sc->n_tasks);
-  else
-    k_moe_group_task_classes<true><<<1, kGroupThreads, bytes, st>>>(eidx, M, E, plan, first, sc->pairs, sc->tasks,
-                                                                    sc->n_tasks);
+    kernel<<<1, kGroupThreads, bytes, st>>>(eidx, M, E, bm, from, sc.pairs, sc.tasks, sc.n_tasks, nullptr);
 }
 
 // Whether the tiles moe_gate_up left (`grouped` the code of its plan, moe_task_plan_code, every one of `rows` rows in
-// one chunk) serve a kernel whose plan has code `bm` over the same rows: they are its tiles where both hold all the
+// one chunk) serve a kernel whose plan has `code` over the same rows: they are its tiles where both hold all the
 // rows an expert can have, as a row picks an expert once (one task an expert, the plans' tasks the same).
-bool tiles_serve(int grouped, int bm, int rows) {
-  return grouped != 0 && (grouped == bm || (grouped > 0 && bm > 0 && grouped >= rows && bm >= rows));
-}
-
-// The tasks of MXFP4 experts with bf16 inputs: a pass's by their experts' rows and the GPU's table `tuning`
-// (moe_mxfp4_bf16_pass_plan), a round's (the K-split kernels) bm rows a task (moe_mxfp4_bm).
-MoeTaskPlan mxfp4_bf16_plan(bool pass, int tuning, int M, int E, int rows) {
-  if (pass) return moe_mxfp4_bf16_pass_plan(tuning, M, E, rows);
-  const int bm = moe_mxfp4_bm(M, E);
-  return moe_task_plan(bm, max_work_tiles(M, E, bm));
+bool tiles_serve(int grouped, int code, int rows) {
+  return grouped != 0 && (grouped == code || (grouped > 0 && code > 0 && grouped >= rows && code >= rows));
 }
 
 // Class k's tasks of a plan: sc with its tasks and count.

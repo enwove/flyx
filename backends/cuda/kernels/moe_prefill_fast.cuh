@@ -40,19 +40,6 @@ void moe_quant_a4_4over6(const bf16* x, int ldx, int rows, int K, uint8_t* plane
 void moe_quant_a4_4over6_i8(const float* x, int ldx, int rows, int K, uint8_t* planes, int8_t* q8, float* q8_scale,
                             const Launch& L);
 
-// Grouped W4A4 prefill GEMM on `terms`-term planes (1 or 2; sm_120a, moe_nvfp4=2): one launch over every expert in gt,
-// bit-identical to unified moe_w4a4 on two-term planes.  act16 (paired && fuse): write the activated columns as bf16
-// [pairs][ld_out] into `out` (the float* points at the bf16 buffer; ld_out counts bf16 columns), each rounded once from
-// the float32 activation; the paired && fuse staging buffer then takes half the bytes.  gt_up (paired && fuse,
-// W.N == I_or_H): separately stored up experts, read beside W's gate ones in one launch (bit-identical to the gate and
-// up GEMMs run apart, then moe_act_rows).  Gateless experts (FLYX_MOE_RELU2: W.N == I_or_H, K % 128 == 0) pass fuse
-// and act16 without paired: up's relu^2 likewise.
-void moe_w4a4_fast_grouped(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W,
-                           const ExpertGroupTable& gt, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse,
-                           float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, int terms,
-                           bool act16 = false, bool out16 = false, int tile_rows = kMoeA4Rows,
-                           const ExpertGroupTable* gt_up = nullptr);
-
 // A prefill pass's router of 129 to 512 experts with bf16 weights (W.b16, no W.f32): rows >= 256, not a round's rows
 // (Launch::round_rows false), top_k 1 .. min(n_experts, 32), K % 32 == 0, ldx % 4 == 0, x and W 16-byte aligned.
 // k_moe_route_pass (and, up to 256 experts, k_moe_route_pass256_x64) computes the logits (the bits of rows_to_bf16 and
@@ -72,37 +59,13 @@ inline bool moe_route_pass256(const float* x, int ldx, RoundWeight W, int rows, 
                            route_scale, idx_out, w_out, L, logit_bias);
 }
 
-// Whether a grouped NVFP4 prefill call will take the W4A4 prompt path on both gate|up (K = H) and down (K = I), so
-// the caller can safely pass bf16 activations between moe_bank_gate_up_grouped_nvfp4_act16 and
-// moe_bank_down_grouped_nvfp4_act16[_keep].
+// Whether a pass on NVFP4 experts takes NVFP4 inputs in both gate|up (K = H) and down (K = I), so that bf16 activations
+// may pass between them (MoeGateUp::out16, MoeDown::act16).
 bool moe_nvfp4_act16_takes(const Launch& L, int rows, int n_experts, int top_k, int H, int I, const MoeScratch* sc,
                            int gu_terms, int dn_terms);
-// Whether such a pass's grouped gate|up of `rows` rows stages them as `terms`-term planes of all of them in one chunk
+// Whether such a pass's gate|up of `rows` rows stages them as `terms`-term planes of all of them in one chunk
 // (MoeStaged::a4_one for one term), which a caller that staged those planes itself passes it as staged.
 bool moe_nvfp4_gu_planes_whole(const Launch& L, int rows, int n_experts, int top_k, int H, const MoeScratch* sc,
                                int terms);
-
-// A fused gate|up (or gateless experts' up) grouped NVFP4 prefill pass writing its I activation columns in bf16 into
-// `out` [pairs][ld_out], and the down pass on those bf16 activation rows: terms == 1 quantizes with
-// moe_quant_a4_4over6, terms == 2 with moe_quant_a4 (gate|up) or moe_quant_a4_bf16 (down).  Both keep
-// moe_bank_*_grouped_nvfp4's float32 activations as the default: a caller takes these two together, as moe.cpp does
-// its fused gate|up and down calls.
-int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
-                                         const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
-                                         bf16* out, int ld_out, const MoeScratch* sc, const Launch& L,
-                                         const ExpertGroupTable* gt_up = nullptr, MoeStaged* staged = nullptr,
-                                         int grouped_in = 0, int terms = 1);
-
-void moe_bank_down_grouped_nvfp4_act16(const bf16* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
-                                       const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out,
-                                       int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped,
-                                       SharedExpertSum shared = {}, int terms = 1);
-
-// moe_bank_down_grouped_nvfp4_keep's bf16-activation counterpart.
-bool moe_bank_down_grouped_nvfp4_act16_keep(const bf16* act, int ld_act, const ExpertMat& W_meta,
-                                            const ExpertGroupTable& gt, const int* eidx, const float* ew, int rows,
-                                            int top_k, int H, int K, float* out, int ld_out, bool accumulate,
-                                            const MoeScratch* sc, const Launch& L, int grouped, SharedExpertSum shared,
-                                            int terms = 1);
 
 }  // namespace flyx::cuda
