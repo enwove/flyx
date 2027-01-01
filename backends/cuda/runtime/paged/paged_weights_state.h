@@ -157,15 +157,15 @@ bool is_object_resident(const PagedRuntime& rt, int tid);
 
 struct TailPreloadItem {
   int tid = -1;
-  int ready_after_step = -1;
-  int wait_compute_step = -1;
-  int wait_wb_step = -1;
+  int last_touch = -1;       // the pass's last step that touches its slot, -1: none does
+  int last_write_back = -1;  // the last that copies from it to the host
   size_t bytes = 0;
   size_t pool_offset = ObjectRecord::kNoPoolOffset;  // its slot in the shared phase pool
   const uint8_t* host_src = nullptr;
   bool gpu_accessible = false;
-  bool low_zone = false;  // true: overlaps a prefill arena slot released after ready_after_step (needs step event wait)
   bool is_expert = false;
+  bool low_zone() const { return last_touch >= 0; }  // it waits for that step's event
+  int ready_after_step() const { return std::max(last_touch, 0); }
 };
 
 // One copy between pinned host and device memory on `stream`: a lane's inside TransferLanes' work, or the caller's.

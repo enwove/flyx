@@ -161,6 +161,7 @@ add_library(flyx_cuda_host STATIC ${FLYX_CUDA_HOST_SOURCES} ${FLYX_CUDA_BIND_SOU
 target_link_libraries(flyx_cuda_host PUBLIC flyx_cuda_kernels flyx_cuda_cold_cpu CUDA::cudart_static ${CMAKE_DL_LIBS})
 # The paged runtime's transfer engine and its CUDA streams and events.
 target_sources(flyx_cuda_host PRIVATE runtime/paged/fence_program.cpp runtime/paged/step_fences.cpp
+               runtime/paged/arena_touches.cpp
                runtime/paged/transfer_engine.cpp runtime/paged/cuda_transfer_backend.cpp)
 # (fast: what goes over the weights' and the K/V rows' own bytes on the CPU)
 flyx_for_size(flyx_cuda_host FAST loader/weights.cpp loader/expert_planes.cpp loader/draft_experts.cpp
