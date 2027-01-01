@@ -194,7 +194,7 @@ size_t missing_carried_bytes(const flyx_bmodel* m, const flyx_res_pass_plan& pla
   const size_t granule = vmm_granularity();
   const size_t wanted = (prefill_carried_bytes(m, rows, lm, nullptr) + granule - 1) / granule * granule;
   size_t held = m->owned_prefill_bytes.load(std::memory_order_relaxed);
-  if (held == 0 && rows <= m->prefill_rows && (lm.sub_rows > 0) == m->prefill_lm_active) held = m->prefill_bytes;
+  if (held == 0 && rows <= m->prefill_rows && (lm.sub_rows > 0) == m->prefill_lm_active) held = m->prefill_mem.bytes();
   return wanted > held ? wanted - held : 0;
 }
 
@@ -207,7 +207,8 @@ size_t prompt_pool_ceiling(const flyx_bmodel* m, const flyx_res_pass_plan& plan)
   size_t outside = wddm_budget_reserve(free, device_reserve_floor());
   if (plan.carried_prefill_bytes == 0) outside += missing_carried_bytes(m, plan) + (size_t(256) << 20);
   const size_t created = m->paged->device_pool().created_bytes();
-  const size_t others = m->external_pool_bytes() + m->paged->other_session_device_bytes(plan.session_id);
+  const size_t others = m->external_pool_bytes.load(std::memory_order_relaxed) +
+                        m->paged->other_session_device_bytes(plan.session_id);
   const size_t room = free + (created > others ? created - others : 0);
   return room > outside ? room - outside : 0;
 }

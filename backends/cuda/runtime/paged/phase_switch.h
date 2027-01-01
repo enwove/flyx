@@ -37,11 +37,17 @@ class PhaseSwitch {
   void execute();
 
  private:
+  // phase_switch_parts.h, phase_retire.cpp, phase_swaps.cpp.
   struct ReservePlan;
-  struct SwapState;
+  class Retirement;
+  class PoolSwaps;
 
   bool is_active(int tid) const;
   size_t host_pool_live_cap() const noexcept;
+  // Whether `bytes` more of pinned host memory put what the host pool lends past `cap`.
+  bool over_pinned_cap(size_t bytes, size_t cap) const;
+  // A copy of this switch writes these bytes of the pool.
+  void wrote(size_t offset, size_t bytes) { pool_written_.push_back({offset, offset + bytes}); }
   bool reclaim_pinned_for_prefill(size_t need_bytes, bool post_commit, const std::vector<int>& extra_keep_tids = {},
                                   bool record_oom = true);
   // The retry reclaims of host_tier_spill.h: a prefill phase's reclaim keeping one object (false outside prefill: a
@@ -58,15 +64,15 @@ class PhaseSwitch {
   void budget_transfers();
   void reserve_and_evict();
   void prepare_reserve_plan(ReservePlan& rp);
-  void plan_async_evictions(ReservePlan& rp);
-  void retire_and_save_residents(ReservePlan& rp);
-  void plan_and_save_relocations(ReservePlan& rp);
-  void restore_relocated_persistent(const std::vector<StepPiece>& relocated_persistent);
-  void run_inplace_pool_swaps(ReservePlan& rp);
-  void drain_ready_d2d(SwapState& st);
-  bool issue_next_swap_wave(SwapState& st);
-  bool stage_d2d_to_vram_scratch(SwapState& st);
-  void break_d2d_cycle_via_host(SwapState& st);
+  // Saves what leaves the device (Retirement); a weight that leaves the pool under the in-place swaps is left to them.
+  void retire(ReservePlan& rp);
+  // The residents whose pool slot changes: moved on the device by the in-place swaps, or saved to host memory before
+  // the pool is bound anew and brought back after.
+  void plan_relocations(ReservePlan& rp);
+  void save_relocated(const ReservePlan& rp);
+  void restore_relocated(const ReservePlan& rp);
+  // The promotions, evictions and moves within the mapped pool (PoolSwaps), then its shrink.
+  void swap_in_place(ReservePlan& rp);
   bool rollback_failed_reserve(bool swaps_begun, const std::vector<StepPiece>& retired_before,
                                const std::vector<StepPiece>& rollback_acquired);
   // The rollback's fixed-VA `ranges`, mapped again with whichever pages the pool hands out.  Every host_valid byte of

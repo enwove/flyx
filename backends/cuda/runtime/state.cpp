@@ -30,12 +30,6 @@
 #include <exception>
 #include <utility>
 
-void flyx_seq::DemandBufDeleter::operator()(flyx::cuda::VmmDemandBuf* p) const noexcept { delete p; }
-
-namespace flyx::cuda::paged {
-void PoolVmmBufDeleter::operator()(PoolVmmBuf* p) const noexcept { delete p; }
-}  // namespace flyx::cuda::paged
-
 namespace flyx::cuda {
 
 namespace {
@@ -499,7 +493,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->weights = m->bytes;
   {
     std::lock_guard lock(m->prefill_mu);
-    out->workspace = m->prefill_bytes + m->owned_prefill_bytes.load(std::memory_order_relaxed) +
+    out->workspace = m->prefill_mem.bytes() + m->owned_prefill_bytes.load(std::memory_order_relaxed) +
                      m->qsa_stage_held.load(std::memory_order_acquire) +
                      m->prefill_embeds_cap * sizeof(float) +
                      m->prefill_embed_rows_cap * sizeof(int32_t) +
@@ -515,13 +509,10 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   // share the exact same live DXGI limit.
   out->reserve_floor = wddm_budget_reserve(fr, out->reserve_floor);
   out->granularity = vmm_piece_bytes();
-  // Exclude live external PoolVmmBuf allocations (session Strata scratch / SparseKvFetcher + persistent
-  // workspace prefill_vmm / qsa_stage_vmm, already accounted in session / workspace) from reclaimable paged_device.
-  // Non-VMM fallback pageable_stage_bytes (0 when backed by DevicePool) is added alongside.
+  // What the pool lent to buffers billed elsewhere is not the plan's to reclaim.
   const size_t paged_dev = m->paged_dev_bytes.load(std::memory_order_relaxed);
-  const size_t ext_dev = m->external_pool_bytes();
-  out->paged_device = (paged_dev > ext_dev ? (paged_dev - ext_dev) : 0) +
-                      m->pageable_stage_bytes.load(std::memory_order_relaxed);
+  const size_t ext_dev = m->external_pool_bytes.load(std::memory_order_relaxed);
+  out->paged_device = paged_dev > ext_dev ? paged_dev - ext_dev : 0;
   out->paged_pinned = m->paged ? (uint64_t(m->paged->host_pool().created_bytes()) +
                                   uint64_t(m->paged->transfer_engine().total_accounted_pinned_bytes()))
                                : m->pinned_weight_bytes.load(std::memory_order_relaxed);
@@ -602,25 +593,6 @@ StrataScratchLayout paged_strata_layout(const flyx_bmodel* m, const flyx_seq* s,
   return lay_out_strata(m, s->cap, s->paged_strata, rows, st);
 }
 
-void allocate_paged_strata(const flyx_bmodel* m, flyx_seq* s, size_t total) {
-  if (m->paged && vmm_supported()) {
-    if (!s->paged_strata_vmm) s->paged_strata_vmm.reset(new paged::PoolVmmBuf());
-    const size_t prev_mapped = s->paged_strata_vmm_bytes;
-    s->paged_strata_vmm->allocate(&m->paged->device_pool(), total);
-    const size_t now_mapped = s->paged_strata_vmm->mapped_bytes();
-    if (now_mapped >= prev_mapped) {
-      m->paged_session_ext_dev_bytes.fetch_add(now_mapped - prev_mapped, std::memory_order_relaxed);
-    } else {
-      m->paged_session_ext_dev_bytes.fetch_sub(prev_mapped - now_mapped, std::memory_order_relaxed);
-    }
-    s->paged_strata_vmm_bytes = now_mapped;
-    s->paged_strata_buf = s->paged_strata_vmm->bytes_ptr();
-  } else {
-    CK(cuda_alloc_device(&s->paged_strata_buf, total));
-  }
-  s->paged_strata_buf_bytes = total;
-}
-
 // Count separately from the arena. Adding this to the arena probe would allocate it twice.
 size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s) {
   if (s->paged_strata.nh <= 0) return 0;
@@ -644,8 +616,8 @@ size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s) {
   const size_t scratch = round_vmm(paged_strata_layout(m, s, rows, st).bytes);
   const int nkv = s->paged_strata.nkv;
   // The fetcher's rings and gather, and the one staging its materializations reuse (at the session's capacity): the
-  // device buffers sync_bindings and materialize_from_pageable allocate past the arena (each one PoolVmmBuf when VMM
-  // is active, rounded up to a VMM granule).
+  // device buffers sync_bindings and materialize_from_pageable allocate past the arena (each one PoolBuf, whole
+  // granules where the driver maps memory).
   const size_t fetcher = size_add(
       round_vmm(paged::SparseKvFetcher::estimate_vram_bytes_row(layers, nkv, row_most, scaled, rows, st.sel_stride)),
       round_vmm(paged::SparseKvFetcher::estimate_materialize_bytes_row(s->cap, nkv, row_most, scaled)));
@@ -660,23 +632,16 @@ bool ensure_paged_strata_scratch(const flyx_bmodel* m, flyx_seq* s, int want_row
   if (!m || !s || s->dry || s->paged_strata.nh <= 0 || s->paged_strata.nkv <= 0 || s->paged_strata.hd <= 0)
     return false;
   const int rows = std::clamp(std::max({want_rows, m->round_rows, 1}), 1, FLYX_MAX_ROWS);
-  if (s->paged_strata_buf && s->strata_rows >= rows) return false;
-  if (s->paged_strata_buf) {
+  if (!s->paged_strata_mem.empty()) {
+    if (s->strata_rows >= rows) return false;
     CK(cudaStreamSynchronize(s->st));
-    if (s->paged_strata_vmm) {
-      m->paged_session_ext_dev_bytes.fetch_sub(s->paged_strata_vmm_bytes, std::memory_order_relaxed);
-      s->paged_strata_vmm->release();
-      s->paged_strata_vmm_bytes = 0;
-    } else {
-      cudaFree(s->paged_strata_buf);
-    }
-    s->paged_strata_buf = nullptr;
-    s->paged_strata_buf_bytes = 0;
+    s->paged_strata_mem.release();
   }
   s->strata = {};
   const StrataScratchLayout l = paged_strata_layout(m, s, rows, s->strata);
-  allocate_paged_strata(m, s, l.bytes);
-  place_strata(l, s->paged_strata_buf, s->strata);
+  s->paged_strata_mem.count_in(&m->external_pool_bytes);
+  s->paged_strata_mem.hold(paged::pool_of(m), l.bytes);
+  place_strata(l, s->paged_strata_mem.bytes_ptr(), s->strata);
   s->strata_rows = rows;
   s->strata_lse_bytes = l.lse_bytes;
   if (m->verbose)
