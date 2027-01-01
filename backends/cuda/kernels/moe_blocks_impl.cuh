@@ -273,14 +273,9 @@ __device__ __forceinline__ void moe_dp4a_tile(
 
 __device__ __forceinline__ void resolve_expert_group(const ExpertGroupTable& gt, int& e, const uint8_t* __restrict__& W,
                                                      const uint16_t* __restrict__& D, const float* __restrict__& RS) {
-  if (gt.group_base) {
-    const int g = e / gt.group_experts;
-    const uint8_t* gb = expert_group_base(gt, g);
-    W = gb + gt.data_off;
-    D = reinterpret_cast<const uint16_t*>(gb + gt.scales_off);
-    RS = gt.has_rs ? reinterpret_cast<const float*>(gb + gt.rs_off) : nullptr;
-    e -= g * gt.group_experts;
-  }
+  if (!gt.group_base) return;
+  const auto p = expert_planes<uint16_t>(gt, e, W, D, RS);
+  W = p.codes, D = p.scales, RS = p.gains, e = p.at;
 }
 // ... and of the activation's expert biases (MoeAct::bias [E, 2 I], gpt-oss's gate|up biases): their rows are the
 // layer's experts', so where the table makes e its group's own index they are read from the group's first expert on.
@@ -301,27 +296,18 @@ __device__ __forceinline__ void resolve_expert_group_gu(const ExpertGroupTable& 
                                                         const uint8_t* __restrict__& W_up,
                                                         const uint16_t* __restrict__& D_up,
                                                         const float* __restrict__& RS_up, MoeAct& mact, int I) {
-  if (gt.group_base) {
-    const int layer_e = e;
-    const int g = e / gt.group_experts;
-    const uint8_t* gb = expert_group_base(gt, g);
-    W = gb + gt.data_off;
-    D = reinterpret_cast<const uint16_t*>(gb + gt.scales_off);
-    RS = gt.has_rs ? reinterpret_cast<const float*>(gb + gt.rs_off) : nullptr;
-    if constexpr (FUSE_ACT) {
-      if (gt_up.group_base) {
-        const uint8_t* gb_up = (gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts)
-                                   ? gb
-                                   : expert_group_base(gt_up, e / gt_up.group_experts);
-        W_up = gb_up + gt_up.data_off;
-        D_up = reinterpret_cast<const uint16_t*>(gb_up + gt_up.scales_off);
-        RS_up = gt_up.has_rs ? reinterpret_cast<const float*>(gb_up + gt_up.rs_off) : nullptr;
-      }
+  if (!gt.group_base) return;
+  const int layer_e = e;
+  const auto gate = expert_planes<uint16_t>(gt, e, W, D, RS);
+  W = gate.codes, D = gate.scales, RS = gate.gains, e = gate.at;
+  if constexpr (FUSE_ACT) {
+    if (gt_up.group_base) {
+      const auto up = expert_up_planes(gt, gt_up, layer_e, gate);
+      W_up = up.codes, D_up = up.scales, RS_up = up.gains;
     }
-    e -= g * gt.group_experts;
-    if constexpr (MACT) {
-      if (mact.bias) mact.bias += size_t(layer_e - e) * 2 * I;
-    }
+  }
+  if constexpr (MACT) {
+    if (mact.bias) mact.bias += size_t(layer_e - e) * 2 * I;
   }
 }
 

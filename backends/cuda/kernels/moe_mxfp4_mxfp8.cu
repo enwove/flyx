@@ -282,8 +282,10 @@ __global__ void __launch_bounds__(32 * WMW * WT)
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
   const int nb = tk.nb;
-  const auto expert_of = [&](int e) { return SCALES ? mxfp4_expert(e, gt, W, D, RS) : Mxfp4Expert{e, W, nullptr, RS}; };
-  const Mxfp4Expert expert = expert_of(tk.expert);
+  const auto expert_of = [&](int e) {
+    return SCALES ? expert_planes(gt, e, W, D, RS) : ExpertPlanes<uint16_t>{W, nullptr, RS, e};
+  };
+  const ExpertPlanes<uint16_t> expert = expert_of(tk.expert);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x;
@@ -307,7 +309,7 @@ __global__ void __launch_bounds__(32 * WMW * WT)
   // made once: the thread's chunks of a span, the rows' (row (tid + q NTH) / (2 SU), 16 bytes xc of the span's) and the
   // weights' (row (tid + q NTH) / SU, unit wu).  The destinations' rows are taken again where they are written, opaque
   // (device.cuh: opaque), not held over the spans.
-  const uint32_t e_row = uint32_t(expert.local) * uint32_t(N_exp);  // the expert's first row of its codes and exponents
+  const uint32_t e_row = uint32_t(expert.at) * uint32_t(N_exp);  // the expert's first row of its codes and exponents
   uint32_t xsrc[XPT], wsrc[WPT];
 #pragma unroll
   for (int q = 0; q < XPT; ++q) {

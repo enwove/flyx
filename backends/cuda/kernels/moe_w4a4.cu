@@ -308,29 +308,17 @@ __global__ void __launch_bounds__(kThreads, 1)
           mt.e = tk.expert;
           mt.nb = tk.nb;
           mt.n0 = (tile - task * n_tiles) * kTileN;
-          const uint8_t* pQ = Q;
-          const uint8_t* pS = S;
-          int we = tk.expert;  // the expert's index in the planes read (GROUPED: within its group)
-          if constexpr (GROUPED) {
-            const int grp = tk.expert / gt.group_experts;
-            we = tk.expert - grp * gt.group_experts;
-            const uint8_t* base = expert_group_base(gt, grp);
-            pQ = base + gt.data_off;
-            pS = base + gt.scales_off;
-            mt.rs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off)[we] : 1.f;
-          } else {
-            mt.rs = RS ? RS[tk.expert] : 1.f;
-          }
-          const size_t eq = size_t(we) * size_t(N_exp) * RB, es = size_t(we) * size_t(N_exp) * KS;
-          mt.q_exp = pQ + eq;
-          mt.s_exp = pS + es;
-          mt.q_up = pQ + eq;
-          mt.s_up = pS + es;
+          ExpertPlanes<uint8_t> gate{Q, S, RS, tk.expert};
+          if constexpr (GROUPED) gate = expert_planes(gt, tk.expert, Q, S, RS);
+          const size_t row = size_t(gate.at) * size_t(N_exp);
+          mt.rs = gate.gain();
+          mt.q_up = mt.q_exp = gate.codes + row * RB;
+          mt.s_up = mt.s_exp = gate.scales + row * KS;
           if constexpr (SEP_UP) {
-            const uint8_t* base_up = expert_group_base(gt_up, tk.expert / gt.group_experts);
-            mt.q_up = base_up + gt_up.data_off + eq;
-            mt.s_up = base_up + gt_up.scales_off + es;
-            mt.rs_up = gt_up.has_rs ? reinterpret_cast<const float*>(base_up + gt_up.rs_off)[we] : 1.f;
+            const ExpertPlanes<uint8_t> up = expert_up_planes(gt, gt_up, tk.expert, gate);
+            mt.rs_up = up.gain();
+            mt.q_up = up.codes + row * RB;
+            mt.s_up = up.scales + row * KS;
           }
         }
       }

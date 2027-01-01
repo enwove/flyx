@@ -8,25 +8,6 @@
 
 namespace flyx::cuda {
 
-// The weight pointers use the local expert index. Activation parameters still use the global one.
-struct Mxfp4Expert {
-  int local;
-  const uint8_t* codes;
-  const uint16_t* scales;
-  const float* gains;
-
-  __device__ __forceinline__ float gain() const { return gains ? gains[local] : 1.f; }
-};
-
-__device__ __forceinline__ Mxfp4Expert mxfp4_expert(int e, const ExpertGroupTable& gt, const uint8_t* W,
-                                                    const uint16_t* D, const float* RS) {
-  if (!gt.group_base) return {e, W, D, RS};
-  const int g = e / gt.group_experts;
-  const uint8_t* base = expert_group_base(gt, g);
-  return {e - g * gt.group_experts, base + gt.data_off, reinterpret_cast<const uint16_t*>(base + gt.scales_off),
-          gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr};
-}
-
 // What a pass kernel does with its sums: nothing (the down GEMM, a gate|up GEMM's raw rows), the activation of a gate
 // and an up row (MoeAct), or a gateless expert's, relu2 of an up row (FLYX_MOE_RELU2; staged for the down pass alone).
 enum class PassAct { none, glu, relu2 };

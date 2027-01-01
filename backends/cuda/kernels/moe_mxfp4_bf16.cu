@@ -100,7 +100,7 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
   const int e_global = tk.expert, nb = tk.nb;
-  const Mxfp4Expert expert = mxfp4_expert(e_global, gt, W, D, RS);
+  const ExpertPlanes<uint16_t> expert = expert_planes(gt, e_global, W, D, RS);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<Smem<BM, SETS>*>(smem_raw);
   const int tid = threadIdx.x;
@@ -132,21 +132,21 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
     }
     for (int i = tid; i < NC * kSpan; i += NT) {  // a unit's 16 bytes a thread
       const int c = i / kSpan, u = i % kSpan;
-      const size_t r = size_t(expert.local) * N_exp + min(row0 + c0 + c, N_exp - 1);
+      const size_t r = size_t(expert.at) * N_exp + min(row0 + c0 + c, N_exp - 1);
       const bool ok = u < n_s;
       cp_async16(&S.w[c][16 * u], expert.codes + (r * size_t(units) + size_t(kSpan) * j + (ok ? u : 0)) * 16, ok);
     }
     if ((units & 1) == 0) {  // their scales two at a time (4 bytes, aligned where a row's units are even)
       for (int i = tid; i < NC * (kSpan / 2); i += NT) {
         const int c = i / (kSpan / 2), u = 2 * (i % (kSpan / 2));
-        const size_t r = size_t(expert.local) * N_exp + min(row0 + c0 + c, N_exp - 1);
+        const size_t r = size_t(expert.at) * N_exp + min(row0 + c0 + c, N_exp - 1);
         const bool ok = u < n_s;
         cp_async4(&S.s[c][u], expert.scales + r * size_t(units) + size_t(kSpan) * j + (ok ? u : 0), ok);
       }
     } else {
       for (int i = tid; i < NC * n_s; i += NT) {
         const int c = i / n_s, u = i - c * n_s;
-        const size_t r = size_t(expert.local) * N_exp + min(row0 + c0 + c, N_exp - 1);
+        const size_t r = size_t(expert.at) * N_exp + min(row0 + c0 + c, N_exp - 1);
         S.s[c][u] = expert.scales[r * size_t(units) + size_t(kSpan) * j + u];
       }
     }
@@ -239,7 +239,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
   const int e_global = tk.expert, nb = tk.nb;
-  const Mxfp4Expert expert = mxfp4_expert(e_global, gt, W, D, RS);
+  const ExpertPlanes<uint16_t> expert = expert_planes(gt, e_global, W, D, RS);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x, lane = tid & 31, wm = tid >> 5, g = lane >> 2, t4 = lane & 3;
@@ -262,7 +262,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   }
   const int xro = opaque(xr);  // xdst shares no intermediate with &sm.pids[xr + q XRP] (device.cuh: opaque)
   const uint32_t xdst = uint32_t(xro * XR + 16 * (xc ^ (4 * (xro & 1))));
-  const Mxfp4PassWeights<FUSE_ACT, BM, SU, NTH, WR, SR> weights(expert.local, N_exp, units, c0, N_work);
+  const Mxfp4PassWeights<FUSE_ACT, BM, SU, NTH, WR, SR> weights(expert.at, N_exp, units, c0, N_work);
   auto stage = [&](int j) {
     if (j >= stages) {
       cp_async_commit();
