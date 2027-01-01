@@ -273,6 +273,7 @@ add_library(flyx_core STATIC
   core/plan/load_placement.cpp
   core/plan/prefill_passes.cpp
   core/plan/prefill_pricing.cpp
+  core/plan/quote_workers.cpp
   core/plan/file_fit.cpp
   core/plan/decode_placement.cpp
   core/plan/request_walk.cpp

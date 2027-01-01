@@ -42,6 +42,7 @@
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/prefill_passes.h"
 #include "core/plan/prefill_pricing.h"
+#include "core/plan/quote_workers.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/walk_projection.h"
@@ -819,6 +820,39 @@ void test_manifest_refusals() {
   }
 }
 
+void test_quote_tasks() {
+  QuoteWorkers workers;
+  check(QuoteTasks{}.threads() == 1, "a quote without workers is serial");
+  struct Batch { int threads; size_t count; };
+  for (const Batch b : {Batch{2, 9}, Batch{4, 31}, Batch{2, 97}, Batch{2, 0}, Batch{1, 5}, Batch{4, 1}, Batch{3, 9}}) {
+    const QuoteTasks tasks(workers, b.threads);
+    std::vector<std::atomic<int>> visits(b.count);
+    std::atomic<bool> valid{true};
+    std::atomic<int> active{0};
+    tasks.run(b.count, [&](size_t i) {
+      if (++active > b.threads) valid = false;
+      std::this_thread::yield();
+      if (i < visits.size()) ++visits[i];
+      else valid = false;
+      --active;
+    });
+    check(valid && std::all_of(visits.begin(), visits.end(), [](const auto& n) { return n == 1; }),
+          "reused workers respect each batch's thread limit and finish each task exactly once");
+  }
+
+  const QuoteTasks tasks(workers, 3);
+  std::atomic<int> inner{0};
+  std::atomic<bool> local{true};
+  tasks.run(7, [&](size_t) {
+    const auto caller = std::this_thread::get_id();
+    tasks.run(4, [&](size_t) {
+      if (std::this_thread::get_id() != caller) local = false;
+      ++inner;
+    });
+  });
+  check(local && inner == 28, "nested quotes run on their caller while the workers serve the outer quote");
+}
+
 // Concurrent quote() calls on the same const PrefillPricing (and copies made before the first quote) lazily build each
 // pass's WalkIndex under std::call_once and produce identical feasible quotes.
 void test_concurrent_quote() {
@@ -857,9 +891,11 @@ void test_concurrent_quote() {
 
   constexpr int kThreads = 4;
   constexpr int kRounds = 16;
+  QuoteWorkers pool;
   bool all_ok = true;
   for (int round = 0; round < kRounds; ++round) {
     Harness h(split);
+    h.in.tasks = {pool, 3};
     h.resume_decode();
     h.move_in_from_nothing();
     const PrefillPricing pricing(h.in);
@@ -890,6 +926,7 @@ void test_concurrent_quote() {
   // Copying a PrefillPricing before its first quote shares the lazy-init cell safely across both instances.
   {
     Harness h(split);
+    h.in.tasks = {pool, 3};
     h.resume_decode();
     h.move_in_from_nothing();
     const PrefillPricing orig(h.in);
@@ -957,6 +994,7 @@ bool same_quote_bits(const PrefillQuote& a, const PrefillQuote& b) {
 // The passes computed on several threads are read in pass order as one thread reads them: every candidate's quote,
 // and the walk budget it leaves, are the same to the bit whatever the thread count.
 void test_threads_quote_alike() {
+  QuoteWorkers workers;
   // Three passes (3000/4096/2904), ten passes (4096 x 9 + 3136), and three whose tail has 2 steps (a depth refusal).
   const PrefillPassSplit three = split_of(0, 10000, {3000}, plan_4096(10000));
   const PrefillPassSplit ten = split_of(0, 40000, {}, plan_4096(40000));
@@ -1005,7 +1043,7 @@ void test_threads_quote_alike() {
           return std::optional<PrefillBudgets>(b);
         };
       }
-      h->in.threads = threads;
+      h->in.tasks = {workers, threads};
       pricing.push_back(std::make_unique<PrefillPricing>(h->in));
       harness.push_back(std::move(h));
     }
@@ -1043,7 +1081,7 @@ void test_threads_quote_alike() {
   // budget stopping it.
   {
     Harness h(three);
-    h.in.threads = 3;
+    h.in.tasks = {workers, 3};
     h.in.pass_manifest = short_tail;
     const PrefillPricing pricing(h.in);
     const PrefillQuote q = pricing.quote(source_of(src_m, deep));
@@ -1057,7 +1095,7 @@ void test_threads_quote_alike() {
   }
   {
     Harness h(three);
-    h.in.threads = 3;
+    h.in.tasks = {workers, 3};
     h.in.budget_for_shape = [need_4096](const HandPlanShape& s) {
       PrefillBudgets b;
       if (s.rows == 4096) b.device_bytes = need_4096 - 1;
@@ -1082,6 +1120,7 @@ int main() {
   test_budgets_and_refusals();
   test_pull_ahead_limits();
   test_manifest_refusals();
+  test_quote_tasks();
   test_concurrent_quote();
   test_threads_quote_alike();
   return flyx::test::finish("prefill_pricing_test");
