@@ -253,6 +253,12 @@ a probe and a continuing copy still use the yield of a long copy. Once the propo
 sets the expectation. A match that runs into an end token of the source turn counts only the drafts before it and
 the verifier's own token. A wider round can still win on the value of that prefix.
 
+The clock for choosing a round measures from launch on an idle device, otherwise from the preceding read.
+If the host returns from a launch to find the round ahead already done, that read can be late by part of the
+next round. Only the elapsed time across the two is known. Through consecutive late reads the clock carries
+the start forward until a timely read. For one fixed plan this gives a single sample of the mean cost.
+Different plans or adaptive stops leave no individual price. The trace still gives each actual read interval.
+
 A repeated passage can help the model drafter too. When a model round runs where lookup had a new match, the
 planner observes what that plan gave at the same position. An adaptive stop counts what it gave, up to the width
 quoted for that launch plus one token. The planner uses the mean for that plan across replies, counting

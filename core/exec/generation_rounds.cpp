@@ -226,6 +226,9 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
   prepare_round(&round, masked, again, &params, &plan);
   const double launching = os::now_ms();
   LaunchedRound went{round, {}, static_cast<int>(s_->tokens().size()), in_flight_ == 0};
+  // After an untimed run (e.g. a capture) a finished predecessor gives us a fresh start at launch.
+  if (in_flight_ > 0 && alone_ && !batched_ && (launched_[0].job.captured || launched_[0].span == 0))
+    went.idle = device_ready();
   RoundLaunch call;
   {
     std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
@@ -253,7 +256,7 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
   if (call.job.captured && in_flight_ > 0) read_ms_ = 0;
   if (!call.job.captured && alone_ && !batched_ && e_->generations() == 1) {
     // With the device this generation's alone, the round begins now or as the round ahead ends by its price.
-    if (in_flight_ == 0)
+    if (went.idle)
       went.began_ms = launching;
     else if (launched_[0].began_ms > 0) {
       const LaunchedRound& ahead = launched_[0];
@@ -263,8 +266,9 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
     if (turn_from_ms_ > 0) planner.note_host_turn(launching - turn_from_ms_);
     // The read of the round ahead waits for this launch only where that round has ended by the time it returns, and
     // only from its end on.
+    if (in_flight_ > 0) launched_[0].held = went.idle || device_ready();
     if (in_flight_ > 0 && went.began_ms > 0) {
-      const double held_ms = device_ready() ? std::max(0.0, os::now_ms() - went.began_ms) : 0.0;
+      const double held_ms = launched_[0].held ? std::max(0.0, os::now_ms() - went.began_ms) : 0.0;
       planner.note_read_late(e_->plan_allocator().decode_ring(), round.drafter >= 0,
                              held_ms / s_->rounds().price(round, went.at));
     }
@@ -435,19 +439,31 @@ bool Generation::read_round(ReadRound* out) {
   const double read_at = os::now_ms();
   out->device_ms = e_->device_clock().found_done(was.job, asked_at, read_at);
   if (memory_moved_) out->device_ms.reset();  // time waiting on displaced pages is not the layout's
-  // The round behind began as this one ended: by now, and, this one launched behind another itself, about as long after
-  // it began as the two reads lie apart, however late a launch held both.
-  if (in_flight_ > 1 && launched_[1].began_ms > 0) {
+  out->ran = ran_as(was.round, out->r);
+  const bool unshared = e_->generations() == 1 && e_->generation_epoch() == was.epoch;
+  const bool known = timed && unshared && out->r.n_tokens > 0 && was.span > 0;
+  const double from = was.span > 1 ? was.span_start_ms : (was.idle ? was.job.launched_ms : read_ms_);
+  if (known && !was.held) out->took_ms = (read_at - from) / was.span;
+  if (in_flight_ > 1 && alone_ && !batched_ && !launched_[1].job.captured) {
     LaunchedRound& next = launched_[1];
-    const double ended = behind && was.began_ms > 0 ? was.began_ms + (read_at - read_ms_) : next.began_ms;
-    next.began_ms = std::max(next.job.launched_ms, std::min(ended, read_at));
+    if (!unshared) {
+      next.span = 0;
+    } else if (!was.held) {
+      next.began_ms = read_at;
+    } else if (!next.idle) {
+      // A launch that holds a read can shift time between the two rounds. Only their sum is known.
+      // Carry it to the next timely read, where it gives one mean cost if every round ran the same plan.
+      const bool same = !was.round.adaptive && !next.round.adaptive && was.round.lookup == next.round.lookup &&
+                        was.round.index == next.round.index;
+      next.span = known && same ? was.span + 1 : 0;
+      next.span_start_ms = from;
+      // Only for estimating how long the next launch holds its read, use the cadence between reads.
+      const double ended = behind && was.began_ms > 0 ? was.began_ms + (read_at - read_ms_) : next.began_ms;
+      next.began_ms = std::max(next.job.launched_ms, std::min(ended, read_at));
+    }
   }
   std::copy(launched_ + 1, launched_ + in_flight_, launched_);
   --in_flight_;
-  out->ran = ran_as(was.round, out->r);
-  const bool unshared = e_->generations() == 1 && e_->generation_epoch() == was.epoch;
-  if (timed && unshared && out->r.n_tokens > 0)
-    out->took_ms = read_at - (behind ? read_ms_ : was.job.launched_ms);
   out->interval_ms = read_at - (trace_read_ms_ > 0 ? trace_read_ms_ : decoding_ms_);
   read_ms_ = read_at;
   decide_anew();

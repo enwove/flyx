@@ -374,7 +374,7 @@ class Generation {
   bool round(bool wait, bool* busy);
   // The round plan of drafter `drafter`'s chain of `drafts` drafts (-1: none).
   long chain_plan(int drafter, int drafts) const;
-  // A round in flight, as the device's clock knows it: the context at launch, whether none was in flight then,
+  // A round in flight, as the device's clock knows it: the context at launch, whether the device was idle then,
   // and Engine::generation_epoch() there.
   struct LaunchedRound {
     RoundChoice round;
@@ -385,6 +385,10 @@ class Generation {
     // When it began on the device (0: unknown): at launch, or, launched behind another, as that one ended,
     // by its price until read and then by the time between reads. A launch may have held back the read itself.
     double began_ms = 0;
+    bool held = false;  // a launch behind found this round done before the host could read it
+    // A run of like rounds joined by held reads, including this one. Zero when no cost can be assigned.
+    int span = 1;
+    double span_start_ms = 0;
   };
   void record_launch(const LaunchedRound& went);
   // A round read, and what the clock says of it.

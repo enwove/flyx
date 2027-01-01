@@ -2081,6 +2081,61 @@ flyx_backend_api on_timed_device(const flyx_backend_api* reference) {
   return mock;
 }
 
+// The host spends part of each round launching it. With a 3 ms launch it reads the first of two
+// 4 ms rounds at 6 ms and the second at 8 ms. Neither 6 nor 2 is the cost of a round.
+void check_round_costs_beside_launches(const char* model, EngineOptions eo) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  eo.backend = "test-host-kv";
+  eo.lookup = false;
+  struct Case { double launch; int rounds; int samples; bool mixed = false; };
+  for (const auto [launch, rounds, samples, mixed] :
+       {Case{1.0, 2, 2}, Case{3.0, 2, 1}, Case{3.0, 3, 1}, Case{3.0, 5, 2}, Case{3.0, 2, 0, true}}) {
+    const auto mock = on_timed_device(cpu);
+    timed_device.launch_ms = launch;
+    flyx_test_delegate(&mock);
+    Engine engine;
+    EngineOptions options = eo;
+    options.speculative = mixed;
+    if (mixed) {
+      options.drafter = "mtp";
+      options.cycle = {0, 0, 1};
+    }
+    if (!engine.load(model, options, &err)) return check(false, err);
+    const os::ScopedNowMsForTest clock(TimedDevice::device_time);
+    Session session(&engine);
+    if (!session.init(&err)) return check(false, err);
+    GenerateRequest rq;
+    rq.prompt = engine.tokenizer().encode("one two three");
+    rq.max_new_tokens = 2 + rounds;
+    rq.ignore_eos = true;
+    std::vector<GenerateRequest::RoundDetail> reads;
+    rq.on_round_detail = [&](const auto& r) {
+      reads.push_back(r);
+      TimedDevice::passes(0.25);  // a host turn for the planner to hide
+    };
+    GenerateResult result;
+    if (generate(session, rq, {}, &result, &err)) return check(false, err);
+    check(result.rounds_behind == rounds - 1 && int(reads.size()) == rounds + 1,
+          "a first round alone, then successive launches behind it");
+    if (mixed)
+      check(!reads.empty() && reads.front().round != reads.back().round, "the last launch runs a different plan");
+    if (launch == 3.0 && rounds == 2)
+      check(reads.size() == 3 && reads[1].interval_ms == 6.25 && reads[2].interval_ms == 2.0,
+            "the trace still reports when each read returned");
+    int timed = 0;
+    for (const auto& r : reads) {
+      if (r.took_ms > 0) ++timed;
+      check(r.took_ms == 0 || r.took_ms == TimedDevice::kRoundMs,
+            "a launch must not shift cost between rounds: " + std::to_string(r.took_ms));
+    }
+    check(timed == samples, "only like rounds can share a cost across late reads");
+  }
+  flyx_test_delegate(nullptr);
+}
+
 // The rounds the planner was told of, and those of them it was told a time of.
 struct RoundsTold {
   double read = 0.0, timed = 0.0;
@@ -2662,6 +2717,7 @@ int main(int argc, char** argv) {
   if (mode.empty()) check_reply_objective(argv[1], eo, so);
   if (mode.empty() && eo.backend == "cpu_ref") check_requests_told(argv[1], eo, so);
   if (mode.empty() && eo.backend == "cpu_ref") check_rounds_in_step(argv[1], eo, so);
+  if (mode.empty() && eo.backend == "cpu_ref") check_round_costs_beside_launches(argv[1], eo);
   if (mode.empty() && eo.backend == "cpu_ref") check_rounds_timed_beside_launches(argv[1], eo, so);
   if (mode.empty() && eo.backend == "cpu_ref") check_held_up_rounds_are_not_timed(argv[1], eo, so);
   Scheduler sched(argv[1], eo, so);
