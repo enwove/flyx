@@ -327,6 +327,7 @@ add_library(flyx_core STATIC
   core/exec/input_prep.cpp
   core/exec/prefill_checkpoints.cpp
   core/exec/request_plans.cpp
+  core/exec/image_prompt.cpp
   core/exec/request.cpp
   core/exec/reply_text.cpp
   core/exec/thinking_budget.cpp
