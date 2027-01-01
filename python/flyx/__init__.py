@@ -85,7 +85,7 @@ class _Req(C.Structure):
                 ("workload", C.c_char_p), ("first_output_weight", C.POINTER(C.c_double)), ("whole_reply", C.c_int32)]
 
 
-def _workload_choice(target, workload, first_output_weight, keep):
+def _workload_choice(target, workload, first_output_weight):
     """A load's or a request's choice of what a reply's time is worth, on its struct; None leaves a field unset.  The
     library checks both. Refuse values ctypes would silently turn into valid ones before the library sees them."""
     if workload is not None:
@@ -95,9 +95,7 @@ def _workload_choice(target, workload, first_output_weight, keep):
     if first_output_weight is not None:
         if isinstance(first_output_weight, bool):
             raise FlyxError("first_output_weight must be a number from 0 to 1e6")
-        weight = C.c_double(first_output_weight)
-        keep.append(weight)
-        target.first_output_weight = C.pointer(weight)
+        target.first_output_weight = C.pointer(C.c_double(first_output_weight))
 
 
 class _TokenLogprob(C.Structure):
@@ -302,8 +300,7 @@ class Engine:
                          shard_file.encode() if shard_file else None,
                          os.path.expanduser(os.fspath(resource_plan_file)).encode() if resource_plan_file else None,
                          auto_levels[auto])
-        keep = []
-        _workload_choice(opts, workload, first_output_weight, keep)
+        _workload_choice(opts, workload, first_output_weight)
         err = _Err()
         self._h = self._lib.flyx_load(os.path.expanduser(model).encode(), C.byref(opts), C.byref(err))
         if not self._h:
@@ -486,7 +483,7 @@ class Session:
             raise ValueError("generate() requires either tokens or text")
         req.max_new_tokens, req.ignore_eos = max_new_tokens, int(ignore_eos)
         self._sampling(req, temperature, top_p, top_k, seed, stop, keep, presence_penalty, frequency_penalty)
-        _workload_choice(req, workload, first_output_weight, keep)
+        _workload_choice(req, workload, first_output_weight)
         return self._run(req, on_text)[0]
 
     @classmethod
@@ -507,7 +504,7 @@ class Session:
             req.single_tool_call = int(not parallel_tool_calls)
         req.enable_thinking, req.max_new_tokens = int(enable_thinking), max_new_tokens
         cls._sampling(req, temperature, top_p, top_k, seed, stop, keep, presence_penalty, frequency_penalty)
-        _workload_choice(req, workload, first_output_weight, keep)
+        _workload_choice(req, workload, first_output_weight)
         return req, keep
 
     def chat_full(self, messages, tools=None, max_new_tokens=1024, enable_thinking=True, temperature=0.0,
@@ -570,7 +567,7 @@ class Session:
             keep.append(mj)
             req.messages_json = mj
             req.enable_thinking = int(enable_thinking)
-        _workload_choice(req, workload, first_output_weight, keep)
+        _workload_choice(req, workload, first_output_weight)
         sreq = _ScoreReq()
         sreq.top_logprobs = int(top_logprobs)
         sreq.no_prefix_reuse = int(no_prefix_reuse)
