@@ -335,214 +335,194 @@ ojson want_json(const ModelHost::Want& w) {
           {"name", w.name}};
 }
 
-bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* w, std::string* err) {
-  if (!j.is_object() || !j.contains("model") || !j["model"].is_string() || j["model"].get<std::string>().empty())
-    return *err = "\"model\": a path or a Hugging Face name (org/name:QUANT) is needed", false;
-  ModelHost::Want out;
-  out.model = j["model"].get<std::string>();
-  out.eo = base;
-  out.eo.drafter_files.clear();
-  out.eo.mmproj_file.clear();
-  out.eo.lora_file.clear();
-  out.eo.shards.clear();
-  auto parse_str_list = [&](const char* key, const char* desc, std::vector<std::string>* dst) {
-    const auto it = j.find(key);
-    if (it == j.end() || it->is_null()) return true;
-    if (!it->is_array()) return *err = std::string("\"") + key + "\": " + desc, false;
-    for (const auto& item : *it) {
-      if (!item.is_string()) return *err = std::string("\"") + key + "\": " + desc, false;
-      const auto& s = item.get_ref<const std::string&>();
-      if (!s.empty()) dst->push_back(s);
-    }
+namespace {
+
+// Reads a load request's fields into what it wants.  A field that is absent or null leaves the server's own setting,
+// but where its reader says what else null asks for.
+class WantReader {
+ public:
+  WantReader(const ojson& j, const EngineOptions& base, std::string* err) : j_(j), err_(err) {
+    out_.eo = base;
+    eo_.drafter_files.clear();
+    eo_.mmproj_file.clear();
+    eo_.lora_file.clear();
+    eo_.shards.clear();
+  }
+
+  bool read(ModelHost::Want* w) {
+    if (!files() || !context() || !precision() || !memory() || !vision() || !drafting()) return false;
+    *w = std::move(out_);
     return true;
-  };
-  auto parse_opt_bool = [&](const char* key, bool* dst, bool* given = nullptr) {
-    const auto it = j.find(key);
-    if (it == j.end() || it->is_null()) return true;
-    if (!it->is_boolean()) return *err = std::string("\"") + key + "\": true or false", false;
-    *dst = it->get<bool>();
-    if (given) *given = true;
-    return true;
-  };
-  auto parse_opt_str = [&](const char* key, const char* desc, std::string* dst) {
-    const auto it = j.find(key);
-    if (it == j.end() || it->is_null()) return true;
-    if (!it->is_string()) return *err = std::string("\"") + key + "\": " + desc, false;
-    *dst = it->get<std::string>();
-    return true;
-  };
-  // More files of the model (--shard): paths on the server's machine; absent or null: none.
-  if (!parse_str_list("shards", "a list of paths of the model's other files", &out.eo.shards)) return false;
-  if (!parse_str_list("drafters", "a list of paths or Hub names", &out.drafters)) return false;
-  if (j.contains("ctx")) {
-    if (j["ctx"].is_null()) {
-      out.eo.ctx_max = true;
-      out.eo.ctx_given = false;
-    } else if (j["ctx"] == "max") {  // the model's own, or the longest the GPU and host memory hold
-      out.eo.ctx_max = out.eo.ctx_given = true;
-    } else if (!j["ctx"].is_number_integer() || j["ctx"].get<int64_t>() < 0 ||
-               j["ctx"].get<int64_t>() > apps::kMaxCtx) {
-      return *err = "\"ctx\": tokens, a whole number, or \"max\"", false;
-    } else if (j["ctx"].get<int>() > 0) {
-      out.eo.ctx_max = false;
-      out.eo.max_ctx = j["ctx"].get<int>();
-      out.eo.ctx_given = true;
-    } else {
-      out.eo.ctx_max = true;
-      out.eo.ctx_given = false;
-    }
   }
-  if (j.contains("drafter") && !j["drafter"].is_null()) {
-    interfaces::DrafterMode mode = interfaces::DrafterMode::kAuto;
-    if (!j["drafter"].is_string() || !interfaces::parse_drafter_mode(j["drafter"].get<std::string>(), &mode))
-      return *err = "\"drafter\": " + interfaces::drafter_mode_words(), false;
-    out.eo.drafter = j["drafter"].get<std::string>();
-  }
-  if (!parse_opt_bool("speculative", &out.eo.speculative)) return false;
-  // --prefer: the tier a repository's flyx-tiers.json picks; absent or null: the server's own (a settings file older
-  // than it, too)
-  if (j.contains("prefer") && !j["prefer"].is_null()) {
-    if (j["prefer"] != "context" && j["prefer"] != "quality") return *err = "\"prefer\": context or quality", false;
-    out.eo.prefer_quality = j["prefer"] == "quality";
-  }
-  // --auto: how much precision the load may give for speed or context; absent or null: the server's own
-  if (j.contains("auto") && !j["auto"].is_null()) {
-    if (!j["auto"].is_string() || !plan::parse_auto_level(j["auto"].get_ref<const std::string&>(), &out.eo.auto_level))
-      return *err = "\"auto\": default or aggressive", false;
-  }
-  if (j.contains("kv") && !j["kv"].is_null()) {
-    if (!j["kv"].is_string()) return *err = "\"kv\": fp8, nvfp4, 16 or auto", false;
-    const std::string kv = j["kv"].get<std::string>();
-    if (!kv.empty()) {  // "auto": the engine's default (Engine::load), whatever the server's --kv
-      if (kv != "fp8" && kv != "nvfp4" && kv != "16" && kv != "auto")
-        return *err = "\"kv\": fp8, nvfp4, 16 or auto", false;
-      out.eo.kv = kv == "fp8" ? FLYX_KV_FP8
-                  : kv == "nvfp4" ? FLYX_KV_NVFP4
-                  : kv == "16" ? FLYX_KV_16
-                               : FLYX_KV_DEFAULT;
-    }
-  }
-  auto parse_gb_field = [&](const char* key, const char* desc, int64_t* dst) {
-    if (!j.contains(key) || j[key].is_null()) return true;
-    if (j[key].is_string() && j[key].get<std::string>() == "auto") {
-      *dst = -1;
-      return true;
-    }
-    if (!j[key].is_number() || !apps::gb_to_bytes(j[key].get<double>(), dst))
-      return *err = std::string("\"") + key + "\": " + desc + ", or \"auto\"", false;
-    return true;
-  };
-  // Host memory for the K/V past the GPU's part: GB, or "auto"; absent: the server's own setting.
-  if (!parse_gb_field("kv_ram", "GB of host memory", &out.eo.kv_ram)) return false;
-  // The K/V positions on the GPU at most: a whole number, or "auto" (as many as fit, whatever the server's --kv-gpu);
-  // absent or null: the server's own setting.
-  if (j.contains("kv_gpu") && !j["kv_gpu"].is_null()) {
-    const bool automatic = j["kv_gpu"].is_string() && j["kv_gpu"].get<std::string>() == "auto";
-    if (!automatic && (!j["kv_gpu"].is_number_integer() || j["kv_gpu"].get<int64_t>() < 0 ||
-                       j["kv_gpu"].get<int64_t>() > INT32_MAX))
-      return *err = "\"kv_gpu\": positions, a whole number, or \"auto\"", false;
-    out.eo.kv_gpu = automatic ? -1 : j["kv_gpu"].get<int>();
-  }
-  if (!parse_gb_field("vram_reserve", "GB to keep free", &out.eo.vram_reserve)) return false;
-  if (!parse_gb_field("ram_reserve", "GB to keep free", &out.eo.ram_reserve)) return false;
-  if (!parse_opt_str("name", "model id string", &out.name)) return false;
-  // A LoRA adapter (--lora): a PEFT directory, a patch-packed-1 .safetensors file (or directory holding one), or a Hub
-  // name; absent or null: none.
-  if (!parse_opt_str("lora", "a LoRA adapter's path (PEFT directory or patch-packed-1 .safetensors file) or Hugging "
-                             "Face name, or null",
-                     &out.eo.lora_file))
+
+ private:
+  // A field's value taken by `take`, which is false where it is not `what`.
+  template <class Take>
+  bool field(const char* key, const std::string& what, Take take) {
+    const auto it = j_.find(key);
+    if (it == j_.end() || it->is_null() || take(*it)) return true;
+    *err_ = std::string("\"") + key + "\": " + what;
     return false;
-  bool mmproj_given = false;
-  if (j.contains("mmproj")) {
-    if (j["mmproj"].is_null()) {
-      out.eo.mmproj_file.clear();
-    } else {
-      if (!j["mmproj"].is_string()) return *err = "\"mmproj\": path to vision projector GGUF", false;
-      out.eo.mmproj_file = j["mmproj"].get<std::string>();
-      mmproj_given = !out.eo.mmproj_file.empty();
-    }
   }
-  const bool vision_given = j.contains("vision") && !j["vision"].is_null();
-  if (vision_given) {
-    if (!j["vision"].is_boolean()) return *err = "\"vision\": true or false", false;
-    out.eo.vision = j["vision"].get<bool>();
-  } else if (mmproj_given) {
-    out.eo.vision = true;
+  bool null(const char* key) const { return j_.contains(key) && j_[key].is_null(); }
+
+  // The kinds of values.
+  static auto text(std::string* dst) {
+    return [dst](const ojson& v) { return v.is_string() && (*dst = v.get<std::string>(), true); };
   }
-  if (!out.eo.vision) out.eo.mmproj_file.clear();
-  auto parse_vision_enum = [&](const char* key, const char* desc, auto parse_fn, std::string* dst) {
-    const auto it = j.find(key);
-    if (it == j.end() || it->is_null()) return true;
-    if (!it->is_string() || !parse_fn(it->get_ref<const std::string&>(), nullptr, dst, err)) {
-      *err = std::string("\"") + key + "\": " + desc;
+  static auto texts(std::vector<std::string>* dst) {  // empty ones left out
+    return [dst](const ojson& v) {
+      if (!v.is_array()) return false;
+      for (const auto& item : v) {
+        if (!item.is_string()) return false;
+        if (const auto& s = item.get_ref<const std::string&>(); !s.empty()) dst->push_back(s);
+      }
+      return true;
+    };
+  }
+  static auto flag(bool* dst, bool* given = nullptr) {
+    return [dst, given](const ojson& v) {
+      if (!v.is_boolean()) return false;
+      *dst = v.get<bool>();
+      if (given) *given = true;
+      return true;
+    };
+  }
+  static bool whole(const ojson& v, int64_t least, int64_t most, int* dst) {
+    if (!v.is_number_integer() || v.get<int64_t>() < least || v.get<int64_t>() > most) return false;
+    *dst = v.get<int>();
+    return true;
+  }
+  static auto gigabytes(int64_t* dst) {  // -1: "auto"
+    return [dst](const ojson& v) {
+      if (v == "auto") return *dst = -1, true;
+      return v.is_number() && apps::gb_to_bytes(v.get<double>(), dst);
+    };
+  }
+
+  bool files() {
+    if (!j_.is_object() || !j_.contains("model") || !text(&out_.model)(j_["model"]) || out_.model.empty())
+      return *err_ = "\"model\": a path or a Hugging Face name (org/name:QUANT) is needed", false;
+    return field("shards", "a list of paths of the model's other files", texts(&eo_.shards)) &&  // on this machine
+           field("drafters", "a list of paths or Hub names", texts(&out_.drafters)) &&
+           field("name", "model id string", text(&out_.name)) &&
+           field("lora", "a LoRA adapter's path (PEFT directory or patch-packed-1 .safetensors file) or Hugging "
+                         "Face name, or null", text(&eo_.lora_file));
+  }
+
+  // "max", null or 0: the model's own, or the longest the GPU and host memory hold; "max" says so itself.
+  bool context() {
+    if (!j_.contains("ctx")) return true;
+    int tokens = 0;
+    bool most = false;
+    if (!field("ctx", "tokens, a whole number, or \"max\"",
+               [&](const ojson& v) { return (most = v == "max") || whole(v, 0, apps::kMaxCtx, &tokens); }))
       return false;
-    }
+    eo_.ctx_max = tokens == 0;
+    eo_.ctx_given = most || tokens > 0;
+    if (tokens > 0) eo_.max_ctx = tokens;
     return true;
-  };
-  if (!parse_vision_enum("vision_device", "disk, host, gpu or auto", interfaces::parse_vision_device,
-                         &out.eo.vision_device))
-    return false;
-  if (!parse_vision_enum("vision_quant", "q8, exact or nvfp4", interfaces::parse_vision_quant, &out.eo.vision_quant))
-    return false;
-  if (j.contains("vision_max_tokens")) {
-    if (j["vision_max_tokens"].is_null()) {
-      out.eo.vision_max_tokens = 0;
-    } else if (!j["vision_max_tokens"].is_number_integer()) {
-      return *err = "\"vision_max_tokens\": whole number >= 16, or null for auto", false;
-    } else {
-      const int64_t n = j["vision_max_tokens"].get<int64_t>();
-      if (n != 0 && (n < 16 || n > apps::kMaxCtx))
-        return *err = "\"vision_max_tokens\": 16 to " + std::to_string(apps::kMaxCtx) + ", or null for auto", false;
-      out.eo.vision_max_tokens = int(n);
-    }
   }
-  // Drafting, as --width, --draft-trees and --no-lookup set it; absent or null: the server's own setting.
-  if (j.contains("width") && !j["width"].is_null()) {
-    if (!j["width"].is_number_integer() || j["width"].get<int64_t>() < 0 ||
-        j["width"].get<int64_t>() > apps::kMaxDraftWidth)
-      return *err = "\"width\": drafts verified a round, 0 to 64, or null to choose each round", false;
-    out.eo.width = j["width"].get<int>();
+
+  bool precision() {
+    return field("prefer", "context or quality",
+                 [&](const ojson& v) {
+                   eo_.prefer_quality = v == "quality";
+                   return v == "context" || v == "quality";
+                 }) &&
+           field("auto", "default or aggressive",
+                 [&](const ojson& v) {
+                   return v.is_string() && plan::parse_auto_level(v.get_ref<const std::string&>(), &eo_.auto_level);
+                 }) &&
+           field("kv", "fp8, nvfp4, 16 or auto", [&](const ojson& v) {
+             if (v == "") return true;
+             for (const auto& [word, kv] : {std::pair{"fp8", FLYX_KV_FP8}, {"nvfp4", FLYX_KV_NVFP4},
+                                            {"16", FLYX_KV_16}, {"auto", FLYX_KV_DEFAULT}})
+               if (v == word) return eo_.kv = kv, true;  // "auto": the engine's default, whatever the server's --kv
+             return false;
+           });
   }
-  if (!parse_opt_bool("draft_trees", &out.eo.draft_trees, &out.eo.draft_trees_given)) return false;
-  if (!parse_opt_bool("lookup", &out.eo.lookup, &out.eo.lookup_given)) return false;
-  // The drafters' CUDA backend options (--backend-opt draft_head=..., draft_weights=...), overriding any value from
-  // the server's command line. Explicit null/default resets to the default so the dashboard can clear CLI overrides.
-  // Skip appending CUDA-only options when running on cpu_ref, which rejects unknown backend options.
-  auto drafting_option = [&](const char* key, const char* a, const char* b, std::string* to) {
-    if (!j.contains(key)) return true;
-    if (j[key].is_null()) {
-      out.eo.backend_options = interfaces::backend_opt_strip(out.eo.backend_options, key);
-      to->clear();
-      return true;
-    }
-    const std::string v = j[key].is_string() ? j[key].get<std::string>() : "";
-    if (v != a && v != b) return *err = std::string("\"") + key + "\": " + a + " or " + b, false;
-    *to = v == a ? "" : v;
-    if (out.eo.backend != "cpu_ref")
-      out.eo.backend_options = interfaces::backend_opt_set(out.eo.backend_options, key, v);
-    else
-      out.eo.backend_options = interfaces::backend_opt_strip(out.eo.backend_options, key);
+
+  bool memory() {
+    return field("kv_ram", "GB of host memory, or \"auto\"", gigabytes(&eo_.kv_ram)) &&
+           field("kv_gpu", "positions, a whole number, or \"auto\"",
+                 [&](const ojson& v) {
+                   if (v == "auto") return eo_.kv_gpu = -1, true;  // as many as fit, whatever the server's --kv-gpu
+                   return whole(v, 0, INT32_MAX, &eo_.kv_gpu);
+                 }) &&
+           field("vram_reserve", "GB to keep free, or \"auto\"", gigabytes(&eo_.vram_reserve)) &&
+           field("ram_reserve", "GB to keep free, or \"auto\"", gigabytes(&eo_.ram_reserve));
+  }
+
+  // A projector named turns vision on where the request does not say.
+  bool vision() {
+    if (!field("mmproj", "path to vision projector GGUF", text(&eo_.mmproj_file))) return false;
+    eo_.vision = eo_.vision || !eo_.mmproj_file.empty();
+    if (!field("vision", "true or false", flag(&eo_.vision))) return false;
+    if (!eo_.vision) eo_.mmproj_file.clear();
+    const auto word = [&](auto parse, std::string* dst) {
+      return [this, parse, dst](const ojson& v) {
+        return v.is_string() && parse(v.get_ref<const std::string&>(), nullptr, dst, err_);
+      };
+    };
+    if (null("vision_max_tokens")) eo_.vision_max_tokens = 0;  // as many as the image asks for
+    return field("vision_device", "disk, host, gpu or auto",
+                 word(interfaces::parse_vision_device, &eo_.vision_device)) &&
+           field("vision_quant", "q8, exact or nvfp4", word(interfaces::parse_vision_quant, &eo_.vision_quant)) &&
+           field("vision_max_tokens", "16 to " + std::to_string(apps::kMaxCtx) + ", or null for auto",
+                 [&](const ojson& v) {
+                   return whole(v, v == 0 ? 0 : 16, apps::kMaxCtx, &eo_.vision_max_tokens);
+                 });
+  }
+
+  bool drafting() {
+    return field("drafter", interfaces::drafter_mode_words(),
+                 [&](const ojson& v) {
+                   interfaces::DrafterMode mode = interfaces::DrafterMode::kAuto;
+                   return text(&eo_.drafter)(v) && interfaces::parse_drafter_mode(eo_.drafter, &mode);
+                 }) &&
+           field("speculative", "true or false", flag(&eo_.speculative)) &&
+           field("width", "drafts verified a round, 0 to 64, or null to choose each round",
+                 [&](const ojson& v) { return whole(v, 0, apps::kMaxDraftWidth, &eo_.width); }) &&
+           field("draft_trees", "true or false", flag(&eo_.draft_trees, &eo_.draft_trees_given)) &&
+           field("lookup", "true or false", flag(&eo_.lookup, &eo_.lookup_given)) &&
+           backend_option("draft_head", "pick or full", &out_.draft_head,
+                          [](const std::string& v, std::string* to) {
+                            *to = v == "full" ? v : "";
+                            return v == "full" || v == "pick";
+                          }) &&
+           backend_option("draft_weights", "auto, nvfp4, q8 or exact", &out_.draft_weights,
+                          [](const std::string& v, std::string* to) {
+                            if (!interfaces::parse_draft_weights(v, nullptr, to, nullptr)) return false;
+                            if (*to == "auto") to->clear();
+                            return true;
+                          });
+  }
+
+  // A drafter's option of the CUDA backend (--backend-opt KEY=VALUE), over the server's command line.  Null or the
+  // default, which `parse` gives as empty: the option is taken away, as it is from cpu_ref, which knows none of them.
+  template <class Parse>
+  bool backend_option(const char* key, const char* what, std::string* to, Parse parse) {
+    if (!j_.contains(key)) return true;
+    to->clear();
+    if (!field(key, what, [&](const ojson& v) { return v.is_string() && parse(v.get<std::string>(), to); }))
+      return false;
+    eo_.backend_options = to->empty() || eo_.backend == "cpu_ref"
+                              ? interfaces::backend_opt_strip(eo_.backend_options, key)
+                              : interfaces::backend_opt_set(eo_.backend_options, key, *to);
     return true;
-  };
-  if (!drafting_option("draft_head", "pick", "full", &out.draft_head)) return false;
-  if (j.contains("draft_weights")) {
-    if (j["draft_weights"].is_null()) {
-      out.draft_weights.clear();
-      out.eo.backend_options = interfaces::backend_opt_strip(out.eo.backend_options, "draft_weights");
-    } else {
-      if (!j["draft_weights"].is_string()) return *err = "\"draft_weights\": auto, nvfp4, q8 or exact", false;
-      std::string canon;
-      if (!interfaces::parse_draft_weights(j["draft_weights"].get<std::string>(), nullptr, &canon, nullptr))
-        return *err = "\"draft_weights\": auto, nvfp4, q8 or exact", false;
-      out.draft_weights = canon == "auto" ? "" : canon;
-      if (canon != "auto")
-        out.eo.backend_options = interfaces::backend_opt_set(out.eo.backend_options, "draft_weights", canon);
-      else
-        out.eo.backend_options = interfaces::backend_opt_strip(out.eo.backend_options, "draft_weights");
-    }
   }
-  *w = std::move(out);
-  return true;
+
+  const ojson& j_;
+  std::string* err_;
+  ModelHost::Want out_;
+  EngineOptions& eo_ = out_.eo;
+};
+
+}  // namespace
+
+bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* w, std::string* err) {
+  return WantReader(j, base, err).read(w);
 }
 
 std::string ModelHost::settings_path() {
