@@ -361,11 +361,7 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req) {
   stamp(plan::SpeedParam::gpu_compute, false);
 
   out.version = 1;
-  out.version_anchor_h2d = out.pcie_h2d_bytes_per_ms;
-  out.version_anchor_d2h = out.pcie_d2h_bytes_per_ms;
-  out.version_anchor_stage = out.stage_bytes_per_ms;
-  out.version_anchor_hbm = out.gpu_hbm_bytes_per_ms;
-  out.version_anchor_compute = out.gpu_compute_flops_per_ms;
+  out.anchor_version();
 
   const double elapsed_ms = os::now_ms() - t_start;
   log::info("flyx: hardware registry %.1f ms [%s] (PCIe H2D %.1f / D2H %.1f GB/s, "

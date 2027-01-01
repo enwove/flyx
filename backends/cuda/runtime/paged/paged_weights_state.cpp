@@ -359,30 +359,12 @@ int paged_mtp_part_block(const flyx_bmodel* m) { return mtp_part_block(m); }
 void PagedWeightsDeleter::operator()(PagedWeightsState* p) const noexcept { delete p; }
 
 // Holds exactly `bytes` of pageable expert stage (none: 0).  The caller holds residency_mu exclusive (a publish) or,
-// for a round's growth, its sequence's stream is synchronized: cudaFree waits for any kernel still reading the old one.
-// The old buffer goes first, so a refused allocation leaves none (a round then grows it again or fails as before).
+// for a round's growth, its sequence's stream is synchronized: no kernel reads the old one.  That goes first, so a
+// refused allocation leaves none (a round then grows it again or fails as before).
 void hold_pageable_stage(flyx_bmodel* m, PagedWeightsState& st, size_t bytes) {
-  if (st.pageable_decode_buf_bytes == bytes && (bytes == 0 || st.pageable_decode_buf)) return;
-  st.pageable_decode_vmm.release();
-  if (st.pageable_decode_raw) {
-    CK(cudaFree(st.pageable_decode_raw));
-    st.pageable_decode_raw = nullptr;
-  }
-  st.pageable_decode_buf = nullptr;
-  st.pageable_decode_buf_bytes = 0;
-  m->pageable_stage_bytes.store(0, std::memory_order_relaxed);
-  if (bytes == 0) return;
-  if (m->paged && vmm_supported()) {
-    st.pageable_decode_vmm.allocate(&m->paged->device_pool(), bytes);
-    st.pageable_decode_buf = st.pageable_decode_vmm.bytes_ptr();
-    st.pageable_decode_buf_bytes = bytes;
-    // Accounted inside m->paged_dev_bytes via PagePool; keep pageable_stage_bytes at 0 to avoid double-counting.
-  } else {
-    st.pageable_decode_raw = device_malloc(bytes);
-    st.pageable_decode_buf = static_cast<uint8_t*>(st.pageable_decode_raw);
-    st.pageable_decode_buf_bytes = bytes;
-    m->pageable_stage_bytes.store(bytes, std::memory_order_relaxed);
-  }
+  if (st.pageable_stage.asked_bytes() == bytes) return;
+  st.pageable_stage.release();
+  st.pageable_stage.hold(pool_of(m), bytes);
 }
 
 }  // namespace flyx::cuda::paged

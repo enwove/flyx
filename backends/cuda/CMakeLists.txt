@@ -127,7 +127,7 @@ endif()
 # Host code only: built by the C++ compiler, kernels come from the static library.
 set(FLYX_CUDA_HOST_SOURCES
   options.cpp
-  runtime/paged/page_pool.cpp runtime/paged/pageable_pool.cpp runtime/paged/host_span_pool.cpp runtime/paged/object_table.cpp runtime/paged/host_transfer_engine.cpp runtime/paged/d2h_ring.cpp runtime/paged/sparse_kv_fetcher.cpp runtime/paged/step_executor.cpp runtime/paged/step_pull.cpp runtime/paged/step_end.cpp runtime/paged/plan_translate.cpp runtime/paged/plan_objects.cpp runtime/paged/plan_steps.cpp runtime/paged/plan_residents.cpp runtime/paged/settled_weights.cpp runtime/paged/phase_switch.cpp runtime/paged/paged_runtime.cpp runtime/paged/pass_hooks.cpp runtime/paged/bind_kv.cpp runtime/paged/bind_rows.cpp
+  runtime/paged/page_pool.cpp runtime/paged/pool_buf.cpp runtime/paged/pageable_pool.cpp runtime/paged/host_span_pool.cpp runtime/paged/object_table.cpp runtime/paged/host_transfer_engine.cpp runtime/paged/d2h_ring.cpp runtime/paged/sparse_kv_fetcher.cpp runtime/paged/step_executor.cpp runtime/paged/step_pull.cpp runtime/paged/step_end.cpp runtime/paged/plan_translate.cpp runtime/paged/plan_objects.cpp runtime/paged/plan_steps.cpp runtime/paged/plan_residents.cpp runtime/paged/settled_weights.cpp runtime/paged/phase_switch.cpp runtime/paged/phase_retire.cpp runtime/paged/phase_swaps.cpp runtime/paged/paged_runtime.cpp runtime/paged/pass_hooks.cpp runtime/paged/bind_kv.cpp runtime/paged/bind_rows.cpp
   loader/weight_layout.cpp loader/expert_planes.cpp
   loader/draft_experts.cpp loader/weights.cpp
   runtime/offload/expert_path_rates.cpp
@@ -151,6 +151,7 @@ set(FLYX_CUDA_BIND_SOURCES
   runtime/state.cpp runtime/row_needs.cpp runtime/row_buffers.cpp runtime/qsa_stage.cpp
   runtime/pass_rings.cpp runtime/startup_probe.cpp
   runtime/paged/paged_weights_state.cpp runtime/paged/cold_cpu_experts.cpp runtime/paged/gather_probe.cpp
+  runtime/paged/gather_choice.cpp
   runtime/paged/weight_pack.cpp runtime/paged/weight_objects.cpp runtime/paged/weight_backing.cpp
   runtime/paged/pack_dense.cpp runtime/paged/pack_experts.cpp runtime/paged/pack_sign_heads.cpp
   runtime/paged/packed_bytes.cpp runtime/paged/weight_bind.cpp runtime/paged/weight_retier.cpp
@@ -161,6 +162,7 @@ add_library(flyx_cuda_host STATIC ${FLYX_CUDA_HOST_SOURCES} ${FLYX_CUDA_BIND_SOU
 target_link_libraries(flyx_cuda_host PUBLIC flyx_cuda_kernels flyx_cuda_cold_cpu CUDA::cudart_static ${CMAKE_DL_LIBS})
 # The paged runtime's transfer engine and its CUDA streams and events.
 target_sources(flyx_cuda_host PRIVATE runtime/paged/fence_program.cpp runtime/paged/step_fences.cpp
+               runtime/paged/arena_touches.cpp
                runtime/paged/transfer_engine.cpp runtime/paged/cuda_transfer_backend.cpp)
 # (fast: what goes over the weights' and the K/V rows' own bytes on the CPU)
 flyx_for_size(flyx_cuda_host FAST loader/weights.cpp loader/expert_planes.cpp loader/draft_experts.cpp

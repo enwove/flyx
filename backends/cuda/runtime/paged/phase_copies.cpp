@@ -1,4 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "backends/cuda/runtime/paged/arena_touches.h"
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 #include "backends/cuda/runtime/paged/span_overlap.h"
 
@@ -6,8 +7,7 @@
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
-#include <unordered_map>
-#include <unordered_set>
+#include <tuple>
 #include <vector>
 
 namespace flyx::cuda::paged {
@@ -21,15 +21,6 @@ void clear_tail_schedule(PagedWeightsState& st) noexcept {
   st.tail_wb_needs_event.clear();
 }
 
-void arm_tail_schedule(PagedWeightsState& st, PagedRuntime& rt, size_t sched_bytes, size_t headroom) {
-  st.tail_cursor = 0;
-  st.tail_scheduled_bytes = sched_bytes;
-  st.tail_headroom_bytes = headroom;
-  st.tail_preloaded_bytes = 0;
-  st.tail_engine = &rt.transfers();
-  rt.transfers().background().arm();
-}
-
 RestoreJob make_tail_restore_job(const TailPreloadItem& item, uint8_t* pool, uint64_t& seq) {
   RestoreJob job;
   job.tid = item.tid;
@@ -38,8 +29,8 @@ RestoreJob make_tail_restore_job(const TailPreloadItem& item, uint8_t* pool, uin
   job.bytes = item.bytes;
   job.pool_offset = item.pool_offset;
   job.pinned = item.gpu_accessible;
-  job.low_zone = item.low_zone;
-  job.ticket = TransferTicket{false, item.ready_after_step, ++seq};
+  job.low_zone = item.low_zone();
+  job.ticket = TransferTicket{false, item.ready_after_step(), ++seq};
   return job;
 }
 
@@ -104,6 +95,77 @@ void cancel_tail_decode_preload(flyx_bmodel* m) noexcept {
   clear_tail_stats(st);
 }
 
+namespace {
+
+// The decode plan's slots in the shared phase pool that the pass leaves alone from some step on, with the host memory
+// each is filled from.  A slot the pass never touches (the high zone) is filled from step 0 on.  One it does (the low
+// zone) waits for its last touch and then streams back beside the pass's remaining steps, its head, the router's heat
+// and the decode plan; only from pinned memory, whose copies take nothing from the threads that stage the pass's pulls.
+std::vector<TailPreloadItem> slots_to_fill(const PagedRuntime& rt, const PagedWeightsState& st,
+                                           const StepLists& lists) {
+  const ObjectTable& tbl = rt.objects();
+  const auto hosts = build_weight_host_map(st, tbl);
+  std::vector<TailPreloadItem> slots;
+  std::vector<TailSlotSpan> spans;
+  for (const PagedRuntime::PoolSlot& slot : rt.decode_pool_weights()) {
+    if (rt.is_pool_contents_valid(slot.tid, slot.bytes)) continue;
+    const auto host = hosts.find(slot.tid);
+    if (host == hosts.end() || !host->second.ptr) continue;
+    // The arena's first bytes are the rows a prompt's passes carry, which prefill_done() still reads after the pass.
+    if (slot.offset < lists.arena_begin + lists.carried_prefill_bytes && lists.arena_begin < slot.offset + slot.bytes)
+      continue;
+    TailPreloadItem item;
+    item.tid = slot.tid;
+    item.bytes = slot.bytes;
+    item.pool_offset = slot.offset;
+    item.host_src = host->second.ptr;
+    item.gpu_accessible = host->second.gpu_accessible;
+    item.is_expert = tbl.get(slot.tid).kind == ObjectClass::expert_group;
+    slots.push_back(item);
+    spans.push_back({slot.tid, slot.offset, slot.bytes});
+  }
+
+  std::vector<TailSlotSpan> residents;  // what the pass itself keeps in the pool
+  for (int i = 0; i < int(tbl.size()); ++i)
+    if (const ObjectRecord& rec = tbl.get(i); rec.is_pool_resident() && rec.resident_pool_bytes > 0)
+      residents.push_back({i, rec.resident_pool_offset, rec.resident_pool_bytes});
+  const ArenaTouches pass = arena_touches(lists);
+  const std::vector<TailSlotOverlap> overlaps =
+      tail_slot_overlaps(spans, pass.promoted, residents, pass.touches, pass.write_backs);
+  size_t kept = 0;
+  for (size_t i = 0; i < slots.size(); ++i) {
+    const TailSlotOverlap& over = overlaps[i];
+    if (over.promoted || over.collides_other_res) continue;
+    TailPreloadItem item = slots[i];
+    item.last_touch = over.last_touch;
+    item.last_write_back = over.last_wb;
+    if (!item.low_zone() || item.gpu_accessible) slots[kept++] = item;
+  }
+  slots.resize(kept);
+  // The high zone first, then by when a slot is free; of those, the weights every round reads before the experts, which
+  // the prompt's heat may yet send away.
+  const auto order = [](const TailPreloadItem& t) {
+    return std::tuple(t.low_zone(), t.last_touch, t.is_expert, t.pool_offset);
+  };
+  std::sort(slots.begin(), slots.end(), [&](const auto& a, const auto& b) { return order(a) < order(b); });
+  return slots;
+}
+
+void report_tail_schedule(const PagedWeightsState& st, int n_steps) {
+  double early = 0, before_last = 0, last = 0;
+  for (const TailPreloadItem& t : st.tail_schedule)
+    (t.ready_after_step() == n_steps - 1 && t.low_zone() ? last
+     : t.ready_after_step() == n_steps - 2 && t.low_zone() ? before_last : early) += double(t.bytes);
+  const double mib = double(1 << 20);
+  std::fprintf(stderr,
+               "flyx-cuda: tail preload schedule (%zu objs, %.1f MiB): early(<%d)=%.1f MiB, step%d=%.1f MiB, "
+               "step%d=%.1f MiB\n",
+               st.tail_schedule.size(), double(st.tail_scheduled_bytes) / mib, n_steps - 2, early / mib, n_steps - 2,
+               before_last / mib, n_steps - 1, last / mib);
+}
+
+}  // namespace
+
 void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) {
   if (!has_paged_weights(m) || !m->paged) return;
   PagedRuntime& rt = *m->paged;
@@ -114,199 +176,25 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
   if (rt.plan_phase() != 0u || active_lists.steps.empty() || rt.last_decode_resident_holds().empty()) return;
   rt.transfers().background().reset_telemetry();  // the lane is idle here (cancel_tail_decode_preload waited, or none ran)
   if (rt.weights_settled()) return;  // every decode weight is in its slot, and the pass writes over none
+  if (!rt.has_shared_phase_pool() || !rt.objects().stream_arena_ptr()) return;
 
-  if (!rt.has_shared_phase_pool()) return;
-  // Two kinds of decode slots in the shared phase pool are copied ahead of the decode plan:
-  //   1) High-zone ones (disjoint from the prefill arena and the pass's other residents) from step 0, waiting for
-  //      nothing (none left where the load filled them).
-  //   2) Low-zone ones of pinned weights, whose slot no step after `last_s` touches: they wait for step `last_s`'s
-  //      event and stream back beside the pass's remaining steps, its head, the router's heat and the decode plan.
-  const auto all_decode = rt.decode_pool_weights();
-  if (all_decode.empty() || !rt.objects().stream_arena_ptr()) return;
-  const ObjectTable& tbl = rt.objects();
-  const auto host_by_tid = build_weight_host_map(st, tbl);
-
-  // Build exact per-interval last-touch step over the active prefill pass's stream_arena uses.
-  const int n_steps = int(active_lists.steps.size());
-  std::vector<StepSpan> touches;
-  std::vector<StepSpan> wb_touches;
-  touches.reserve(active_lists.steps.size() * 8);
-  wb_touches.reserve(active_lists.steps.size() * 2);
-  // Track live arena pieces by (object, offset, bytes, arena_offset) -> release step (default n_steps - 1).
-  struct LiveKey {
-    int obj;
-    size_t off;
-    size_t bytes;
-    size_t arena_off;
-    bool operator==(const LiveKey& o) const noexcept {
-      return obj == o.obj && off == o.off && bytes == o.bytes && arena_off == o.arena_off;
-    }
-  };
-  struct LiveHash {
-    size_t operator()(const LiveKey& k) const noexcept {
-      size_t h = std::hash<int>{}(k.obj);
-      h ^= std::hash<size_t>{}(k.arena_off) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-      h ^= std::hash<size_t>{}(k.bytes) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
-      return h;
-    }
-  };
-  std::unordered_map<LiveKey, int, LiveHash> live_arena;
-  auto note_acquire = [&](const StepPiece& p) {
-    if (p.bytes == 0 || p.arena_offset == kNoArenaOffset) return;
-    live_arena[LiveKey{p.object, p.offset, p.bytes, p.arena_offset}] = n_steps - 1;
-  };
-  auto note_wb = [&](const StepPiece& p, int step_idx) {
-    if (p.bytes == 0) return;
-    if (p.arena_offset != kNoArenaOffset) {
-      wb_touches.push_back({p.arena_offset, p.arena_offset + p.bytes, step_idx});
-      touches.push_back({p.arena_offset, p.arena_offset + p.bytes, step_idx});
-      return;
-    }
-    const size_t plo = p.offset;
-    const size_t phi = p.offset + p.bytes;
-    for (const auto& [lk, last_s] : live_arena) {
-      (void)last_s;
-      if (lk.obj != p.object) continue;
-      const size_t llo = lk.off;
-      const size_t lhi = lk.off + lk.bytes;
-      const size_t ov_lo = std::max(plo, llo);
-      const size_t ov_hi = std::min(phi, lhi);
-      if (ov_hi <= ov_lo) continue;
-      const size_t alo = lk.arena_off + (ov_lo - llo);
-      const size_t ahi = lk.arena_off + (ov_hi - llo);
-      wb_touches.push_back({alo, ahi, step_idx});
-      touches.push_back({alo, ahi, step_idx});
-    }
-  };
-  auto note_release = [&](const StepPiece& p, int step_idx) {
-    if (p.bytes == 0 || p.arena_offset == kNoArenaOffset) return;
-    const LiveKey lk{p.object, p.offset, p.bytes, p.arena_offset};
-    touches.push_back({p.arena_offset, p.arena_offset + p.bytes, step_idx});
-    live_arena.erase(lk);
-  };
-  // Any piece tagged FLYX_RES_PIECE_PROMOTE lands directly in its decode slot during this pass and is never
-  // overwritten later in the pass, so tail_preload must skip it (and never overwrite its span).
-  std::vector<SpanRange> promoted_ranges;
-  auto note_promoted = [&](const StepPiece& p) {
-    if (p.promote_in_place && p.offset == 0 && p.bytes > 0 && p.arena_offset != kNoArenaOffset) {
-      promoted_ranges.push_back({p.arena_offset, p.arena_offset + p.bytes});
-    }
-  };
-  for (const auto& p : active_lists.pull_before_first) {
-    note_acquire(p);
-    note_promoted(p);
-  }
-  for (int si = 0; si < n_steps; ++si) {
-    const auto& step = active_lists.steps[size_t(si)];
-    if (step.has_workspace()) {
-      touches.push_back({step.workspace_arena_offset, step.workspace_arena_offset + step.workspace_bytes, si});
-    }
-    for (const auto& p : step.allocate) note_acquire(p);
-    for (const auto& p : step.pull_for_next) {
-      note_acquire(p);
-      note_promoted(p);
-    }
-    for (const auto& p : step.write_back) note_wb(p, si);
-    for (const auto& p : step.release) note_release(p, si);
-  }
-  for (const auto& [lk, last_s] : live_arena) {
-    touches.push_back({lk.arena_off, lk.arena_off + lk.bytes, last_s});
-  }
-
-  // Active phase-0 pool-resident objects (must never be overwritten by another tid).
-  std::vector<TailSlotSpan> phase0_res;
-  for (size_t i = 0; i < tbl.size(); ++i) {
-    const auto& rec = tbl.get(int(i));
-    if (rec.is_pool_resident() && rec.resident_pool_bytes > 0) {
-      phase0_res.push_back({int(i), rec.resident_pool_offset, rec.resident_pool_bytes});
-    }
-  }
-
-  // The slots that pass the cheap per-slot filters, in all_decode order; their overlap questions are answered for
-  // all of them at once by indexes over the pass's touches (span_overlap.h), not by a scan per slot.
-  struct TailCandidate {
-    const PagedRuntime::PoolSlot* slot = nullptr;
-    const WeightHostRef* host = nullptr;
-  };
-  std::vector<TailCandidate> candidates;
-  std::vector<TailSlotSpan> candidate_spans;
-  candidates.reserve(all_decode.size());
-  candidate_spans.reserve(all_decode.size());
-  for (const auto& slot : all_decode) {
-    if (rt.is_pool_contents_valid(slot.tid, slot.bytes)) continue;
-    auto hit = host_by_tid.find(slot.tid);
-    if (hit == host_by_tid.end() || !hit->second.ptr) continue;
-    // The arena's first carried_prefill_bytes hold live carried prefill buffers (tokens, x, taps, choice) for the
-    // entire pass and are still read by prefill_done() right after ~PagedPassScope(), so tail_preload must never
-    // overwrite them.
-    if (slot.offset < active_lists.arena_begin + active_lists.carried_prefill_bytes &&
-        active_lists.arena_begin < slot.offset + slot.bytes)
-      continue;
-    candidates.push_back({&slot, &hit->second});
-    candidate_spans.push_back({slot.tid, slot.offset, slot.bytes});
-  }
-  const std::vector<TailSlotOverlap> overlaps =
-      tail_slot_overlaps(candidate_spans, promoted_ranges, phase0_res, touches, wb_touches);
-
-  size_t sched_bytes = 0;
-  st.tail_schedule.clear();
-  st.tail_step_needs_event.assign(size_t(n_steps), 0);
-  st.tail_wb_needs_event.assign(size_t(n_steps), 0);
-  for (size_t ci = 0; ci < candidates.size(); ++ci) {
-    const PagedRuntime::PoolSlot& slot = *candidates[ci].slot;
-    const WeightHostRef& host = *candidates[ci].host;
-    const TailSlotOverlap& ov = overlaps[ci];
-    // A promote-in-place piece lands in this slot during the pass; another active pool resident sits on it.
-    if (ov.promoted || ov.collides_other_res) continue;
-    const int last_touch = ov.last_touch;
-    const int last_wb = ov.last_wb;
-    const bool is_low = (last_touch >= 0 || last_wb >= 0);
-    // Only overlap pinned low-zone slots (full PCIe DMA, zero CPU memcpy contention with prefill staging).
-    if (is_low && !host.gpu_accessible) continue;
-
-    TailPreloadItem item;
-    item.tid = slot.tid;
-    item.ready_after_step = is_low ? std::max(last_touch, last_wb) : 0;
-    item.wait_compute_step = last_touch;
-    item.wait_wb_step = last_wb;
-    item.bytes = slot.bytes;
-    item.pool_offset = slot.offset;
-    item.host_src = host.ptr;
-    item.gpu_accessible = host.gpu_accessible;
-    item.low_zone = is_low;
-    item.is_expert = (tbl.get(slot.tid).kind == ObjectClass::expert_group);
-    if (last_touch >= 0 && last_touch < n_steps) st.tail_step_needs_event[size_t(last_touch)] = 1;
-    if (last_wb >= 0 && last_wb < n_steps) st.tail_wb_needs_event[size_t(last_wb)] = 1;
-    st.tail_schedule.push_back(item);
-    sched_bytes += slot.bytes;
-  }
+  clear_tail_schedule(st);
+  st.tail_schedule = slots_to_fill(rt, st, active_lists);
   if (st.tail_schedule.empty()) return;
   st.hist_cached_for_gather = false;
-  std::sort(st.tail_schedule.begin(), st.tail_schedule.end(),
-            [](const TailPreloadItem& a, const TailPreloadItem& b) {
-              if (a.low_zone != b.low_zone) return !a.low_zone;
-              if (a.ready_after_step != b.ready_after_step) return a.ready_after_step < b.ready_after_step;
-              // Copy always-resident non-expert weights (dense/head/embed/drafter) before experts so speculative
-              // low-zone overlap never spends early step48 bandwidth on experts that prompt heat might evict.
-              if (a.is_expert != b.is_expert) return !a.is_expert;
-              return a.pool_offset < b.pool_offset;
-            });
-  const size_t mapped = rt.objects().stream_arena_mapped_bytes(), arena = rt.shared_pool_prefill_arena_bytes();
-  arm_tail_schedule(st, rt, sched_bytes, mapped > arena ? mapped - arena : 0);
-  if (m->verbose) {
-    size_t early_b = 0, s_penult_b = 0, s_last_b = 0;
-    for (const auto& it : st.tail_schedule) {
-      if (!it.low_zone || it.ready_after_step < n_steps - 2) early_b += it.bytes;
-      else if (it.ready_after_step == n_steps - 2) s_penult_b += it.bytes;
-      else s_last_b += it.bytes;
-    }
-    std::fprintf(stderr,
-                 "flyx-cuda: tail preload schedule (%zu objs, %.1f MiB): early(<%d)=%.1f MiB, step%d=%.1f MiB, "
-                 "step%d=%.1f MiB\n",
-                 st.tail_schedule.size(), double(sched_bytes) / double(1 << 20), n_steps - 2,
-                 double(early_b) / double(1 << 20), n_steps - 2, double(s_penult_b) / double(1 << 20), n_steps - 1,
-                 double(s_last_b) / double(1 << 20));
+  st.tail_scheduled_bytes = st.tail_preloaded_bytes = 0;
+  st.tail_step_needs_event.assign(active_lists.steps.size(), 0);
+  st.tail_wb_needs_event.assign(active_lists.steps.size(), 0);
+  for (const TailPreloadItem& t : st.tail_schedule) {
+    st.tail_scheduled_bytes += t.bytes;
+    if (t.last_touch >= 0) st.tail_step_needs_event[size_t(t.last_touch)] = 1;
+    if (t.last_write_back >= 0) st.tail_wb_needs_event[size_t(t.last_write_back)] = 1;
   }
+  const size_t mapped = rt.objects().stream_arena_mapped_bytes(), arena = rt.shared_pool_prefill_arena_bytes();
+  st.tail_headroom_bytes = mapped > arena ? mapped - arena : 0;
+  st.tail_engine = &rt.transfers();
+  rt.transfers().background().arm();
+  if (m->verbose) report_tail_schedule(st, int(active_lists.steps.size()));
 }
 
 void record_tail_step_event(flyx_bmodel* m, size_t step_idx, cudaStream_t compute_stream,
@@ -333,16 +221,16 @@ void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step) {
   std::vector<RestoreJob> batch;
   while (st.tail_cursor < st.tail_schedule.size()) {
     const auto& item = st.tail_schedule[st.tail_cursor];
-    if (item.ready_after_step > int(completed_step)) break;
+    if (item.ready_after_step() > int(completed_step)) break;
     ++st.tail_cursor;
     uint8_t* arena_base = tbl.stream_arena_ptr();
     if (!arena_base || item.pool_offset + item.bytes > tbl.stream_arena_mapped_bytes()) continue;
     const cudaEvent_t wait_ev =
-        item.wait_compute_step >= 0 ? lanes.mark_event(PassMark::kCompute, size_t(item.wait_compute_step)) : nullptr;
+        item.last_touch >= 0 ? lanes.mark_event(PassMark::kCompute, size_t(item.last_touch)) : nullptr;
     const cudaEvent_t wait_wb_ev =
-        item.wait_wb_step >= 0 ? lanes.mark_event(PassMark::kWriteBack, size_t(item.wait_wb_step)) : nullptr;
-    if (item.wait_compute_step >= 0 && !wait_ev) continue;  // never write low-zone without its compute-step fence
-    if (item.wait_wb_step >= 0 && !wait_wb_ev) continue;    // never overwrite an in-flight write-back D2H span
+        item.last_write_back >= 0 ? lanes.mark_event(PassMark::kWriteBack, size_t(item.last_write_back)) : nullptr;
+    if (item.last_touch >= 0 && !wait_ev) continue;          // never write low-zone without its compute-step fence
+    if (item.last_write_back >= 0 && !wait_wb_ev) continue;  // never overwrite an in-flight write-back D2H span
     std::vector<void*> after;
     if (wait_ev) after.push_back(wait_ev);
     if (wait_wb_ev) after.push_back(wait_wb_ev);

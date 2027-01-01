@@ -56,6 +56,8 @@ struct HandPlanRule {
   // Last, so positional initializers written before the field existed keep their meaning.
   bool has_ownership = false;
   OwnershipPolicy ownership = OwnershipPolicy::keep_host_for_streaming;
+
+  bool matches(const interfaces::ResourceObject& o) const;  // by kind and selectors
 };
 
 struct HandPlan {
@@ -70,8 +72,12 @@ struct HandPlan {
   std::vector<HandPlanRule> rules;
 };
 
-// The word a plan file spells an ownership policy with ("single_copy", "keep_host_for_streaming").
+// The words a plan file spells a placement and an ownership policy with.
+const char* hand_plan_keep_name(Keep keep);
 const char* hand_plan_ownership_name(OwnershipPolicy ownership);
+// A single copy lives in one tier for the pass: on the device (resident) or in pinned host memory read in place
+// (host_read).  A streamed object is pulled from its host copy, and a lent one has no host copy to give up.
+inline bool single_copy_allowed(Keep k) { return k == Keep::resident || k == Keep::host_read; }
 
 bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* err);
 bool load_hand_plan_file(const std::string& path, HandPlan* out, std::string* err);
@@ -84,28 +90,6 @@ bool load_hand_plan_file(const std::string& path, HandPlan* out, std::string* er
 // but streamed or lent.
 bool build_hand_plan_walk(const HandPlan& plan, const interfaces::ResourceManifest& manifest, WalkPlan* out,
                           std::string* err);
-
-// What a plan file states of a walk plan, per object: keep, ownership, hold_between_uses (streamed objects only: no
-// other placement reads it) and the host tier (every object but a single-copy resident, which keeps no host copy in
-// the pass), plus pull_ahead and stage_ahead.  The runtime's facts are not plan-file decisions and are neither
-// written nor compared: moves_off_device_in_other_phase (another phase's layout), host_file_backed (how the host
-// copy is mapped), and the host tiers the session fixes at load or pins for another phase.
-//
-// Whether `got` (built from a plan file) carries every such decision of `want`; false (*why naming the first object
-// that differs, or the decision of `want` no file can state) otherwise.
-bool same_hand_plan_decisions(const interfaces::ResourceManifest& manifest, const WalkPlan& want, const WalkPlan& got,
-                              std::string* why);
-
-// The rules, pull_ahead, stage_ahead and default_keep of a plan file whose build_hand_plan_walk over `manifest`
-// reproduces every decision of `wp` a file states (same_hand_plan_decisions), exact by kind, layer, visit and part:
-// per kind its most common decision, then the exceptions of objects no layer or visit owns (by part), then those of
-// each visit and each layer (whole, or by part), with only the fields a rule changes.  name, model and shape are the
-// caller's.  Refuses (false, *err naming the object) a decision no file can state: an explicit host_tier, a
-// compute_target other than the keep's own, single_copy on a streamed or lent object, a pageable host_read object, a
-// graph not resident, and two objects of one kind no selector tells apart (neither layer- nor visit-owned, same part)
-// with different decisions.
-bool hand_plan_rules_from_walk(const interfaces::ResourceManifest& manifest, const WalkPlan& wp, HandPlan* out,
-                               std::string* err);
 
 // Force objects whose stable identity keys appear in `pinned_keys` onto pinned host memory (`host_pageable[id] = 0`)
 // because another phase the session publishes reads them in place (Keep::host_read needs pinned, GPU-accessible RAM).

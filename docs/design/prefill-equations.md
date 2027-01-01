@@ -16,7 +16,7 @@
 | Resident objects, ownership, host tiers and three budgets | Current layout, decode layout and runtime snapshot |
 
 Context length is known at each pass. Put it directly into the attention work and KV byte counts.
-[Online measurements](../../core/plan/hardware_speeds.cpp) update the effective rates from completed work.
+[Online measurements](../../core/plan/speed_learning.cpp) update the effective rates from completed work.
 Isolated copies update link and staging bandwidth. Decode samples update HBM bandwidth.
 Eligible prefill samples update the GEMM curve after subtracting modeled attention, held HBM time and the time of what
 their kernels read in place from host memory, where those reads have the link to themselves (no copy or staging in the

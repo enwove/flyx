@@ -222,6 +222,8 @@ add_library(flyx_core STATIC
   core/plan/host_keep.cpp
   core/plan/hand_plan.cpp
   core/plan/hardware_speeds.cpp
+  core/plan/speed_learning.cpp
+  core/plan/step_speeds.cpp
   core/plan/dense_offload.cpp
   core/plan/host_tier_allocator.cpp
   core/plan/step_geometry.cpp
