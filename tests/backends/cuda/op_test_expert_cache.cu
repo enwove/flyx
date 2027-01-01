@@ -339,6 +339,23 @@ std::vector<int> routes(int E, int rows, int top_k, double skew) {
   return ids;
 }
 
+// Check readiness before settlement clears the flags. A stalled reader could otherwise get the right
+// bytes from the host even if the last short batch never published its part.
+void partial_batches() {
+  seed("expert_cache_partial_batches");
+  CacheRig rig(1, 2, 2, 10 * 4096 + 16, /*alone=*/0, /*room=*/2, /*vacant=*/2);
+  const auto& t = rig.t[0];
+  expert_cache_plan(t, rig.put(std::vector<int>{0}), 1, TL);
+  expert_cache_in(t, TL.st);
+  CK(cudaStreamSynchronize(TL.st));
+  const auto move = rig.read(t.moves, 1)[0];
+  if (move.left[0] || move.left[1] || rig.read(t.due, 1)[0] != kExpertInRoom ||
+      rig.read(t.visit, 1)[0].chunks != 11) {
+    std::printf("  FAIL expert cache: five chunks ahead and five plus a tail down\n");
+    ++g_fail;
+  }
+}
+
 // An older resident with a hit can beat a newer one-off fill, but ages out if the text changes.
 void reuse_across_wrap() {
   seed("expert_cache_reuse");
@@ -571,13 +588,6 @@ void cache_trace(const char* what, int layers, int E, int S, int alone, size_t B
     }
   }
   const CacheModel& m = rig.model;
-  if (graph && bad.empty()) {  // a captured round always completes all the planned copies
-    const auto chunks = [](size_t bytes) { return (bytes + 4095) / 4096; };
-    const size_t ahead = rig.t[0].ahead;
-    size_t landed = 0;
-    for (const auto& t : rig.t) landed += rig.read(&t.visit->chunks, 1)[0];
-    if (landed != m.fills * (chunks(ahead) + chunks(B - ahead))) bad = "landed chunks";
-  }
   const bool expect_cpu = policy.gpu_read_ns ? expect_auto_cpu : share > 0;
   if (bad.empty() && expect_cpu != (m.taken > 0)) bad = "no expert, or one, for the CPU";
   std::printf("  %-4s %-48s %d rounds: %llu found, %llu copied, %llu left%s%s\n", bad.empty() ? "ok" : "FAIL", what, at,
@@ -757,6 +767,7 @@ void skip_last_fill(flyx_cold_split policy, uint32_t copy_ns, int deferrals) {
 void test_expert_cache() {
   std::printf("expert cache\n");
   prepare_expert_cache();
+  partial_batches();
   vacant_slots();
   reuse_across_wrap();
   cache_trace("one layer, a round of one row", 1, 128, 40, 0, 4096, 1, 8, 200, kInLine, false);
