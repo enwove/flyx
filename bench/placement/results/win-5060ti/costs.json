@@ -1,0 +1,141 @@
+{
+ "device": "NVIDIA GeForce RTX 5060 Ti, 8151 MiB, 610.88, 5, 8 (a desktop on it)",
+ "platform": "win32",
+ "model": "Inkling-2-Mini-UD-IQ2_XXS.gguf",
+ "ctx": 32768,
+ "budget_gb": null,
+ "r0": {
+  "experts": 46,
+  "n_experts": 128,
+  "width": 512,
+  "moves": [
+   {
+    "from": 45,
+    "to": 46,
+    "pages": 24,
+    "ms": 24.5
+   },
+   {
+    "from": 46,
+    "to": 34,
+    "pages": 289,
+    "ms": 484.8
+   },
+   {
+    "from": 34,
+    "to": 46,
+    "pages": 289,
+    "ms": 302.9
+   },
+   {
+    "from": 46,
+    "to": 34,
+    "pages": 289,
+    "ms": 469.5
+   },
+   {
+    "from": 34,
+    "to": 46,
+    "pages": 289,
+    "ms": 308.1
+   }
+  ],
+  "down_ms_per_expert": 39.762499999999996,
+  "up_ms_per_expert": 25.42
+ },
+ "states": [
+  {
+   "experts": 46,
+   "width": 512,
+   "refused": false,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 10930.49530005455,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 291.45640003681183,
+   "dec_long_ms": 21.397656274309345,
+   "dec_short_ms": 18.627426275085
+  },
+  {
+   "experts": 32,
+   "width": 512,
+   "refused": false,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 12665.23934996128,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 356.282350063324,
+   "dec_long_ms": 25.48749764666838,
+   "dec_short_ms": 22.453207058532566
+  },
+  {
+   "experts": 32,
+   "width": 1024,
+   "refused": false,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 9217.023750066757,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 357.9264999628067,
+   "dec_long_ms": 25.405088823449375,
+   "dec_short_ms": 28.923466470194796
+  },
+  {
+   "experts": 24,
+   "width": 1024,
+   "refused": false,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 8396.69345009327,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 404.2091499567032,
+   "dec_long_ms": 27.821315882252712,
+   "dec_short_ms": 25.328684510436712
+  },
+  {
+   "experts": 16,
+   "width": 1024,
+   "refused": false,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 9088.253400087357,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 450.7201501131058,
+   "dec_long_ms": 33.246643921908216,
+   "dec_short_ms": 31.41093137217503
+  },
+  {
+   "experts": 16,
+   "width": 2048,
+   "refused": false,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 7705.017799973488,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 450.76380002498627,
+   "dec_long_ms": 33.54307235315734,
+   "dec_short_ms": 30.23375725512411
+  },
+  {
+   "experts": 8,
+   "width": 2048,
+   "refused": false,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 7050.088649988174,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 492.90750002861023,
+   "dec_long_ms": 37.72721078395844,
+   "dec_short_ms": 35.94950823596879
+  },
+  {
+   "experts": 8,
+   "width": 4096,
+   "refused": true
+  },
+  {
+   "experts": 0,
+   "width": 4096,
+   "refused": false,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 7337.1917501688,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 554.4642498493195,
+   "dec_long_ms": 51.00257823560752,
+   "dec_short_ms": 50.162371176364374
+  }
+ ]
+}
