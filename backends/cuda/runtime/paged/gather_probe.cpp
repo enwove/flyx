@@ -110,295 +110,304 @@ void upload_probe_tables(TransferLanes& lanes, const ExpertLayer& el, const std:
   lanes.sync(FenceStream::kH2DCritical);
 }
 
-void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& moe,
-                        const std::vector<int>& dev_ids, const std::vector<int>& host_ids, bool separate,
-                        PagedGatherRates* out) {
-  *out = {};
-  out->probed = true;
-  const char* cls = separate ? "separate" : "gate|up";
-  // H: the experts' width, their gate|up GEMM's K and their down GEMM's rows (MoeBlock::expert_in: the latent's where
-  // they run in it)
-  const int E = el.n_experts, K = std::max(el.top_k, 1), H = moe.expert_in(), I = moe.inter;
-  const bool fused = m->opt.fusion && moe_act_base(moe.act);
-  int R_multi = std::min(8, std::min(FLYX_MAX_ROWS, std::min(E, kGatherPlanPairs) / K));
-  if (R_multi < 2) R_multi = 1;
-  const PagedGatherLayer layer = probe_layer(el, moe);
+double median(std::vector<double> v) {
+  std::sort(v.begin(), v.end());
+  return v[v.size() / 2];
+}
 
-  auto gathered_bytes_for = [&](int pairs) { return paged_layer_gather_bytes(layer, pairs, separate && fused); };
+// Times a layer class's decode rounds on one of its layers, its cold experts read in place (direct) and copied to the
+// device first (gathered): what gathering costs a round, and what it saves for each cold expert.
+class GatherProbe {
+ public:
+  // `dev_ids`, `host_ids`: the layer's experts on the device (top_k and more) and in host memory (two and more).
+  GatherProbe(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& moe, const std::vector<int>& dev_ids,
+              const std::vector<int>& host_ids, bool separate)
+      : m_(m), el_(el), moe_(moe), dev_ids_(dev_ids), host_ids_(host_ids), separate_(separate),
+        layer_(probe_layer(el, moe)), K_(std::max(el.top_k, 1)), H_(moe.expert_in()), I_(moe.inter) {}
 
-  size_t free_vram = 0, total_vram = 0;
-  if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
-    while (R_multi > 1) {
-      const size_t need = gathered_bytes_for(R_multi * K) + (32ull << 20);
-      if (free_vram >= need + (128ull << 20)) break;
-      R_multi = (R_multi > 4) ? 4 : 1;
+  PagedGatherRates run() {
+    PagedGatherRates out;
+    out.probed = true;
+    out.refusal = choose_rows();
+    if (out.refusal) {
+      say_skipped(out.refusal);
+      return out;
     }
-    if (free_vram < gathered_bytes_for(R_multi * K) + (96ull << 20)) {
-      out->refusal = "free VRAM below the probe's scratch";
-      if (m->verbose)
-        std::fprintf(stderr, "flyx-cuda: paged gather probe skipped (class=%s L%d: %s)\n", cls, el.physical_layer,
-                     out->refusal);
-      return;
+    try {
+      allocate();
+      // The shapes the class's rounds gather (the same predicate as the layer's round): a refused shape is not timed
+      // and keeps a zero rate, so no layer of it is ever priced as gathering.
+      if (const char* why = paged_gather_refusal(layer_, 1, &sc_, launch_)) throw std::runtime_error(why);
+      fill_inputs();
+      const int cold = int(host_ids_.size());
+      const Measured one = measure(1, std::min({2, K_, cold}), 0.002);
+      out.r1_overhead = one.overhead;
+      out.r1_save = one.save;
+      Measured several;
+      const char* const why = rows_ <= 1 ? "one row fits" : paged_gather_refusal(layer_, rows_, &sc_, launch_);
+      if (!why) {
+        several = measure(rows_, std::min(cold, std::max(2, std::min(K_, 8))), 0.003);
+        out.multi_overhead = several.overhead;
+        out.multi_save = several.save;
+        out.multi_rows = rows_;
+      }
+      if (m_->verbose) report(one, several, why);
+    } catch (const std::exception& e) {
+      out.r1_save = out.multi_save = 0.0;
+      out.refusal = "refused or failed";
+      say_skipped(e.what());
     }
+    return out;
   }
 
-  const int max_R = std::max(1, R_multi);
-  const int max_M = max_R * K;
-  // Destruction order: events -> side stream -> pst -> slab -> clear sticky CUDA error.
-  ClearCudaError clear_err;
-  ProbeResources pr;
-  CudaEvent gather_gate, ev0, ev1;
+ private:
+  // A round of R rows, its two graphs captured once (prepare) where the model decodes through graphs: the probe then
+  // times what its decode runs, without WDDM's launches of every kernel by itself.
+  struct Round {
+    int R = 0;
+    bool prepared = false, graphed = false;
+    ProbeGraphExec direct, gathered;
+  };
+  // Medians, in ms: the round both ways, and the difference of the two timed one after the other.
+  struct Times {
+    double direct = 0.0, gathered = 0.0, saved = 0.0;
+  };
+  struct Measured {
+    Times warm, cold;  // no cold expert; n_cold of them
+    int n_cold = 0;
+    bool graphed = false;
+    double overhead = 0.0, save = 0.0;  // of gathering at all; for each cold expert
+  };
 
-  try {
-    MoeScratch sc{};
-    sc.chunk_rows = max_R;
-    sc.max_experts = E;
-    sc.max_top_k = K;
-    const size_t gu_or_down = std::max(size_t(2) * size_t(I), size_t(H));
-    sc.stage_elems = size_t(max_M) * size_t(std::max(H, I));
-    // Pack all 15 probe buffers into one single 256B-aligned cudaMalloc to avoid ~25 ms WDDM alloc/free churn.
-    const size_t sz_gath = align_up_256(std::max<size_t>(gathered_bytes_for(max_M), 16));
+  const char* class_name() const { return separate_ ? "separate" : "gate|up"; }
+  void say_skipped(const char* why) const {
+    if (m_->verbose)
+      std::fprintf(stderr, "flyx-cuda: paged gather probe skipped (class=%s L%d: %s)\n", class_name(),
+                   el_.physical_layer, why);
+  }
+
+  size_t gathered_bytes(int rows) const {
+    return paged_layer_gather_bytes(layer_, rows * K_, separate_ && m_->opt.fusion && moe_act_base(moe_.act));
+  }
+
+  // The widest round to time (rows_; 1: single rows alone): up to 8 rows, as many as the free VRAM holds the scratch
+  // of.  Returns why none fits.
+  const char* choose_rows() {
+    rows_ = std::min({8, FLYX_MAX_ROWS, std::min(el_.n_experts, kGatherPlanPairs) / K_});
+    if (rows_ < 2) rows_ = 1;
+    size_t free = 0, total = 0;
+    if (cudaMemGetInfo(&free, &total) != cudaSuccess) return nullptr;
+    while (rows_ > 1 && free < gathered_bytes(rows_) + (160ull << 20)) rows_ = rows_ > 4 ? 4 : 1;
+    return free < gathered_bytes(rows_) + (96ull << 20) ? "free VRAM below the probe's scratch" : nullptr;
+  }
+
+  // Every buffer in one allocation, 256 bytes apart (15 by themselves cost about 25 ms under WDDM), then the streams
+  // and events.
+  void allocate() {
+    const int M = rows_ * K_;
+    sc_.chunk_rows = rows_;
+    sc_.max_experts = el_.n_experts;
+    sc_.max_top_k = K_;
+    sc_.stage_elems = size_t(M) * size_t(std::max(H_, I_));
+    gathered_bytes_ = align_up_256(std::max<size_t>(gathered_bytes(rows_), 16));
     uint8_t* staged = nullptr;
-    float *x = nullptr, *act = nullptr, *y = nullptr, *weights = nullptr;
-    int *ids = nullptr, *gather_ids = nullptr, *gather_slot = nullptr;
-    uint8_t* gathered = nullptr;
-    size_t total_slab = 0;
-    auto carve = [&](bool assign) {
+    const auto carve = [&]() -> size_t {  // on no slab yet: the size alone
       size_t off = 0;
-      auto take = [&](auto*& dst, size_t bytes) {
+      const auto take = [&](auto*& dst, size_t bytes) {
         using T = std::remove_pointer_t<std::remove_reference_t<decltype(dst)>>;
-        if (assign) dst = reinterpret_cast<T*>(pr.slab + off);
+        if (pr_.slab) dst = reinterpret_cast<T*>(pr_.slab + off);
         off += align_up_256(std::max<size_t>(bytes, 16));
       };
-      take(sc.pairs, size_t(max_M) * sizeof(int));
-      take(sc.tasks, size_t(std::max(max_M, 256)) * sizeof(MoeTask));
-      take(sc.down_buf, size_t(max_M) * gu_or_down * sizeof(float));
-      take(sc.n_tasks, sizeof(int));
-      take(staged, sc.stage_elems * sizeof(bf16));
-      take(sc.q8_d, ((sc.stage_elems + 31) / 32) * sizeof(float));
-      take(sc.q8_s, ((sc.stage_elems + 15) / 16) * sizeof(float));
-      take(x, size_t(max_R) * size_t(H) * sizeof(float));
-      take(act, size_t(max_M) * size_t(I) * sizeof(float));
-      take(y, size_t(max_R) * size_t(H) * sizeof(float));
-      take(ids, size_t(max_M) * sizeof(int));
-      take(weights, size_t(max_M) * sizeof(float));
-      take(gather_ids, size_t(max_M) * sizeof(int));
-      take(gather_slot, size_t(max_M) * sizeof(int));
-      take(gathered, sz_gath);
-      total_slab = off;
+      take(sc_.pairs, size_t(M) * sizeof(int));
+      take(sc_.tasks, size_t(std::max(M, 256)) * sizeof(MoeTask));
+      take(sc_.down_buf, size_t(M) * std::max(size_t(2) * size_t(I_), size_t(H_)) * sizeof(float));
+      take(sc_.n_tasks, sizeof(int));
+      take(staged, sc_.stage_elems * sizeof(bf16));
+      take(sc_.q8_d, ((sc_.stage_elems + 31) / 32) * sizeof(float));
+      take(sc_.q8_s, ((sc_.stage_elems + 15) / 16) * sizeof(float));
+      take(x_, size_t(rows_) * size_t(H_) * sizeof(float));
+      take(act_, size_t(M) * size_t(I_) * sizeof(float));
+      take(y_, size_t(rows_) * size_t(H_) * sizeof(float));
+      take(ids_, size_t(M) * sizeof(int));
+      take(weights_, size_t(M) * sizeof(float));
+      take(gather_ids_, size_t(M) * sizeof(int));
+      take(gather_slot_, size_t(M) * sizeof(int));
+      take(gathered_, gathered_bytes_);
+      return off;
     };
-    carve(/*assign=*/false);
-    CK(cuda_alloc_device(&pr.slab, total_slab));
-    carve(/*assign=*/true);
-    sc.q8_a = reinterpret_cast<int8_t*>(staged);
-    sc.bf16_a = reinterpret_cast<bf16*>(staged);
+    CK(cuda_alloc_device(&pr_.slab, carve()));
+    carve();
+    sc_.q8_a = reinterpret_cast<int8_t*>(staged);
+    sc_.bf16_a = reinterpret_cast<bf16*>(staged);
 
-    CK(cudaStreamCreateWithFlags(&pr.pst, cudaStreamNonBlocking));
-    create_side(&pr.gs);
-    gather_gate.create(cudaEventDisableTiming);
-    ev0.create(cudaEventDefault);
-    ev1.create(cudaEventDefault);
-    Launch L{pr.pst, nullptr, &m->opt.kernels, nullptr, nullptr};
-    L.round_rows = true;
+    CK(cudaStreamCreateWithFlags(&pr_.pst, cudaStreamNonBlocking));
+    create_side(&pr_.gs);
+    copied_.create(cudaEventDisableTiming);
+    began_.create(cudaEventDefault);
+    ended_.create(cudaEventDefault);
+    launch_ = Launch{pr_.pst, nullptr, &m_->opt.kernels, nullptr, nullptr};
+    launch_.round_rows = true;
+  }
 
-    // The shapes the class's rounds gather (the same predicate as the layer's round): a refused shape is not timed
-    // and keeps a zero rate, so no layer of it is ever priced as gathering.
-    if (const char* why = paged_gather_refusal(layer, 1, &sc, L)) throw std::runtime_error(why);
-
-    std::vector<float> xh(size_t(max_R) * size_t(H));
+  void fill_inputs() {
+    std::vector<float> x(size_t(rows_) * size_t(H_));
     std::mt19937 rng(17);
     std::normal_distribution<float> dist(0.f, 1.f);
-    for (float& v : xh) v = dist(rng);
-    const std::vector<float> wh(size_t(max_M), 1.f / float(K));
-    copy_on_stream(x, xh.data(), xh.size() * sizeof(float), cudaMemcpyHostToDevice, pr.pst);
-    copy_on_stream(weights, wh.data(), wh.size() * sizeof(float), cudaMemcpyHostToDevice, pr.pst);
+    for (float& v : x) v = dist(rng);
+    const std::vector<float> w(size_t(rows_ * K_), 1.f / float(K_));
+    copy_on_stream(x_, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice, pr_.pst);
+    copy_on_stream(weights_, w.data(), w.size() * sizeof(float), cudaMemcpyHostToDevice, pr_.pst);
+  }
 
-    // The class's rounds, direct and gathered, exactly as the layer runs them (paged_gather.h).
-    auto enqueue_round = [&](int R, bool use_gather) {
-      PagedGatherRound r;
-      r.x = x;
-      r.ids = ids;
-      r.weights = weights;
-      r.rows = R;
-      r.gu = sc.down_buf;
-      r.act = act;
-      r.out = y;
-      r.accumulate = false;
-      r.sc = &sc;
-      r.L = L;
-      r.exact_situ = moe_situ_exact(L, R, moe.gate_up);
-      r.gather_ids = gather_ids;
-      r.gather_slot = gather_slot;
-      r.gathered = gathered;
-      r.gathered_bytes = sz_gath;
-      r.side = pr.gs;
-      r.copied = gather_gate;
-      if (use_gather) run_paged_gather(layer, r, paged_gather_detail::NoopDownWait{}, m->opt.fusion);
-      else run_paged_direct(layer, r, m->opt.fusion);
-    };
+  // The class's round exactly as the layer runs it (paged_gather.h).
+  void enqueue(int R, bool gather) {
+    PagedGatherRound r;
+    r.x = x_;
+    r.ids = ids_;
+    r.weights = weights_;
+    r.rows = R;
+    r.gu = sc_.down_buf;
+    r.act = act_;
+    r.out = y_;
+    r.accumulate = false;
+    r.sc = &sc_;
+    r.L = launch_;
+    r.exact_situ = moe_situ_exact(launch_, R, moe_.gate_up);
+    r.gather_ids = gather_ids_;
+    r.gather_slot = gather_slot_;
+    r.gathered = gathered_;
+    r.gathered_bytes = gathered_bytes_;
+    r.side = pr_.gs;
+    r.copied = copied_;
+    if (gather) run_paged_gather(layer_, r, paged_gather_detail::NoopDownWait{}, m_->opt.fusion);
+    else run_paged_direct(layer_, r, m_->opt.fusion);
+  }
 
-    // Per-width runner: captures direct and gathered rounds into CUDA graphs once per R when m->opt.graphs is on so
-    // the probe times actual graphed decode execution (eliminating ungraphed WDDM per-kernel launch distortion while
-    // keeping ungraphed timing when graphs are disabled).
-    struct ProbeWidth {
-      int R = 0;
-      int M = 0;
-      ProbeGraphExec direct_exec, gather_exec;
-      bool prepared = false;
-      bool graphed = false;
-    };
-    auto time_pair = [&](ProbeWidth& w, int n_cold, double* d_med, double* g_med, double* diff_med) {
-      const int R = w.R, M = w.M;
-      auto run_once = [&](bool use_gather) -> double {
-        CK(cudaEventRecord(ev0, pr.pst));
-        if (w.graphed) {
-          CK(cudaGraphLaunch(use_gather ? w.gather_exec.exec : w.direct_exec.exec, pr.pst));
-        } else {
-          enqueue_round(R, use_gather);
-        }
-        CK(cudaEventRecord(ev1, pr.pst));
-        CK(cudaEventSynchronize(ev1));
-        float ms = 0.f;
-        CK(cudaEventElapsedTime(&ms, ev0, ev1));
-        return double(ms);
-      };
-      constexpr int kWarmup = 1;
-      constexpr int kReps = 5;
-      std::vector<double> d_samples, g_samples, diff_samples;
-      d_samples.reserve(kReps);
-      g_samples.reserve(kReps);
-      diff_samples.reserve(kReps);
-      std::vector<int> h_ids(size_t(M), 0);
-      for (int rep = 0; rep < kWarmup + kReps; ++rep) {
-        // Rotate cold & resident expert IDs per rep and alternate direct/gather order on identical routing vectors
-        // so transient PCIe/WDDM jitter and L2 cache warmth cancel out symmetrically.
-        for (int r = 0; r < R; ++r) {
-          for (int k = 0; k < K; ++k) {
-            const size_t idx = (size_t(rep) * size_t(K) + size_t(r) * 3u + size_t(k)) % dev_ids.size();
-            h_ids[size_t(r * K + k)] = dev_ids[idx];
-          }
-        }
-        if (n_cold > 0) {
-          for (int c = 0; c < n_cold; ++c) {
-            const int cid = host_ids[(size_t(rep) * size_t(n_cold) + size_t(c)) % host_ids.size()];
-            const int row = c % R;
-            const int slot = (c / R) % K;
-            h_ids[size_t(row * K + slot)] = cid;
-            if (R > 1 && c < R) {
-              const int row2 = (row + 1) % R;
-              const int slot2 = (slot + 1) % K;
-              h_ids[size_t(row2 * K + slot2)] = cid;
-            }
-          }
-        }
-        copy_on_stream(ids, h_ids.data(), size_t(M) * sizeof(int), cudaMemcpyHostToDevice, pr.pst);
-        if (!w.prepared) {
-          // Warm up outside capture so lazy kernel module/table initialization finishes before cudaStreamBeginCapture.
-          enqueue_round(R, false);
-          enqueue_round(R, true);
-          CK(cudaEventRecord(ev1, pr.pst));
-          CK(cudaEventSynchronize(ev1));
-          w.prepared = true;
-          if (m->opt.graphs) {
-            const bool ok_d = w.direct_exec.capture(pr.pst, [&]() { enqueue_round(R, false); });
-            const bool ok_g = ok_d && w.gather_exec.capture(pr.pst, [&]() { enqueue_round(R, true); });
-            if (ok_g) {
-              w.graphed = true;
-              // One graphed replay outside timed reps so first-launch graph upload completes during warmup.
-              CK(cudaGraphLaunch(w.direct_exec.exec, pr.pst));
-              CK(cudaGraphLaunch(w.gather_exec.exec, pr.pst));
-              CK(cudaEventRecord(ev1, pr.pst));
-              CK(cudaEventSynchronize(ev1));
-            } else {
-              w.direct_exec.reset();
-              w.gather_exec.reset();
-              w.graphed = false;
-            }
-          }
-          continue;
-        }
-        double d_ms = 0.0, g_ms = 0.0;
-        if ((rep & 1) == 0) {
-          d_ms = run_once(false);
-          g_ms = run_once(true);
-        } else {
-          g_ms = run_once(true);
-          d_ms = run_once(false);
-        }
-        if (rep >= kWarmup) {
-          d_samples.push_back(d_ms);
-          g_samples.push_back(g_ms);
-          diff_samples.push_back(d_ms - g_ms);
-        }
-      }
-      auto median = [](std::vector<double>& v) {
-        std::sort(v.begin(), v.end());
-        return v[v.size() / 2];
-      };
-      *d_med = median(d_samples);
-      *g_med = median(g_samples);
-      *diff_med = median(diff_samples);
-    };
-
-    struct WidthResult {
-      double d0 = 0.0, g0 = 0.0, dc = 0.0, gc = 0.0, overhead = 0.0, save = 0.0;
-      bool graphed = false;
-    };
-    auto measure_width = [&](int R, int n_cold, double min_floor) -> WidthResult {
-      WidthResult wr{};
-      ProbeWidth w;
-      w.R = R;
-      w.M = R * K;
-      double diff0 = 0.0, diffc = 0.0;
-      time_pair(w, 0, &wr.d0, &wr.g0, &diff0);
-      time_pair(w, n_cold, &wr.dc, &wr.gc, &diffc);
-      wr.graphed = w.graphed;
-      const double floor_ms = std::max(min_floor, 0.015 * wr.d0);
-      wr.overhead = std::max(floor_ms, -diff0);
-      const double slope = (diffc - diff0) / double(n_cold);
-      wr.save = (slope > floor_ms) ? slope : 0.0;
-      return wr;
-    };
-
-    const int n1 = std::min<int>(2, std::min<int>(K, int(host_ids.size())));
-    const WidthResult r1 = measure_width(1, n1, 0.002);
-    out->r1_overhead = r1.overhead;
-    out->r1_save = r1.save;
-
-    WidthResult rM{};
-    int cM = 0;
-    const char* multi_refusal = (R_multi <= 1) ? "one row fits" : paged_gather_refusal(layer, R_multi, &sc, L);
-    if (!multi_refusal) {
-      cM = std::min<int>(int(host_ids.size()), std::max(2, std::min(K, 8)));
-      rM = measure_width(R_multi, cM, 0.003);
-      out->multi_overhead = rM.overhead;
-      out->multi_save = rM.save;
-      out->multi_rows = R_multi;
+  // The experts of repetition `rep`'s round: other resident and cold ones each time, a cold one in two rows where there
+  // are several.
+  void route(int rep, int R, int n_cold) {
+    std::vector<int> ids(size_t(R * K_), 0);
+    for (int r = 0; r < R; ++r)
+      for (int k = 0; k < K_; ++k)
+        ids[size_t(r * K_ + k)] =
+            dev_ids_[(size_t(rep) * size_t(K_) + size_t(r) * 3u + size_t(k)) % dev_ids_.size()];
+    for (int c = 0; c < n_cold; ++c) {
+      const int cold = host_ids_[(size_t(rep) * size_t(n_cold) + size_t(c)) % host_ids_.size()];
+      const int row = c % R, slot = (c / R) % K_;
+      ids[size_t(row * K_ + slot)] = cold;
+      if (R > 1 && c < R) ids[size_t((row + 1) % R * K_ + (slot + 1) % K_)] = cold;
     }
+    copy_on_stream(ids_, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice, pr_.pst);
+  }
 
-    if (m->verbose) {
-      std::fprintf(stderr,
-                   "flyx-cuda: paged gather probe (class=%s L%d, R=1/%d, c=%d/%d, graphed=%d/%d): r1 direct=%.1f/%.1f "
-                   "us gather=%.1f/%.1f us (ovh=%.1f save=%.1f us/cold -> %s); multi direct=%.1f/%.1f us "
-                   "gather=%.1f/%.1f us (ovh=%.1f save=%.1f us/cold -> %s%s)\n",
-                   cls, el.physical_layer, R_multi, n1, cM, int(r1.graphed), int(rM.graphed), r1.d0 * 1e3,
-                   r1.dc * 1e3, r1.g0 * 1e3, r1.gc * 1e3, out->r1_overhead * 1e3, out->r1_save * 1e3,
-                   out->r1_save > 0.0 ? "saves; priced per layer" : "no saving", rM.d0 * 1e3, rM.dc * 1e3,
-                   rM.g0 * 1e3, rM.gc * 1e3, out->multi_overhead * 1e3, out->multi_save * 1e3,
-                   multi_refusal ? "not probed: "
-                                 : (out->multi_save > 0.0 ? "saves; priced per layer" : "no saving"),
-                   multi_refusal ? multi_refusal : "");
-    }
-  } catch (const std::exception& e) {
-    out->r1_save = 0.0;
-    out->multi_save = 0.0;
-    out->refusal = "refused or failed";
-    if (m->verbose) {
-      std::fprintf(stderr, "flyx-cuda: paged gather probe skipped (class=%s L%d: %s)\n", cls, el.physical_layer,
-                   e.what());
+  void finish() {
+    CK(cudaEventRecord(ended_, pr_.pst));
+    CK(cudaEventSynchronize(ended_));
+  }
+
+  // Both ways once by themselves, so that lazily loaded kernels and tables are there before a capture begins; then
+  // their graphs, launched once to have them uploaded.
+  void prepare(Round* w) {
+    enqueue(w->R, false);
+    enqueue(w->R, true);
+    finish();
+    w->prepared = true;
+    if (!m_->opt.graphs) return;
+    w->graphed = w->direct.capture(pr_.pst, [&] { enqueue(w->R, false); }) &&
+                 w->gathered.capture(pr_.pst, [&] { enqueue(w->R, true); });
+    if (w->graphed) {
+      CK(cudaGraphLaunch(w->direct.exec, pr_.pst));
+      CK(cudaGraphLaunch(w->gathered.exec, pr_.pst));
+      finish();
+    } else {
+      w->direct.reset();
+      w->gathered.reset();
     }
   }
-}
+
+  double time_once(const Round& w, bool gather) {
+    CK(cudaEventRecord(began_, pr_.pst));
+    if (w.graphed) CK(cudaGraphLaunch(gather ? w.gathered.exec : w.direct.exec, pr_.pst));
+    else enqueue(w.R, gather);
+    finish();
+    float ms = 0.f;
+    CK(cudaEventElapsedTime(&ms, began_, ended_));
+    return double(ms);
+  }
+
+  // Both ways on the same routes, turn about which goes first, so that the link's and WDDM's jitter and a warm L2 favor
+  // neither.  A round's first repetition warms it up.
+  Times time_both(Round* w, int n_cold) {
+    constexpr int kWarmup = 1, kReps = 5;
+    std::vector<double> direct, gathered, saved;
+    for (int rep = 0; rep < kWarmup + kReps; ++rep) {
+      route(rep, w->R, n_cold);
+      if (!w->prepared) {
+        prepare(w);
+        continue;
+      }
+      const bool gather_first = (rep & 1) != 0;
+      const double first = time_once(*w, gather_first), second = time_once(*w, !gather_first);
+      if (rep < kWarmup) continue;
+      direct.push_back(gather_first ? second : first);
+      gathered.push_back(gather_first ? first : second);
+      saved.push_back(direct.back() - gathered.back());
+    }
+    return {median(std::move(direct)), median(std::move(gathered)), median(std::move(saved))};
+  }
+
+  // A difference under `least_ms`, or under 1.5% of the round, is the clock's noise.
+  Measured measure(int R, int n_cold, double least_ms) {
+    Measured out;
+    Round w;
+    w.R = R;
+    out.n_cold = n_cold;
+    out.warm = time_both(&w, 0);
+    out.cold = time_both(&w, n_cold);
+    out.graphed = w.graphed;
+    const double noise = std::max(least_ms, 0.015 * out.warm.direct);
+    out.overhead = std::max(noise, -out.warm.saved);
+    const double each = (out.cold.saved - out.warm.saved) / double(n_cold);
+    out.save = each > noise ? each : 0.0;
+    return out;
+  }
+
+  // `not_several`: why rounds of several rows were not timed, or null.
+  void report(const Measured& one, const Measured& several, const char* not_several) const {
+    const auto verdict = [](double save) { return save > 0.0 ? "saves; priced per layer" : "no saving"; };
+    std::fprintf(stderr,
+                 "flyx-cuda: paged gather probe (class=%s L%d, R=1/%d, c=%d/%d, graphed=%d/%d): r1 direct=%.1f/%.1f "
+                 "us gather=%.1f/%.1f us (ovh=%.1f save=%.1f us/cold -> %s); multi direct=%.1f/%.1f us "
+                 "gather=%.1f/%.1f us (ovh=%.1f save=%.1f us/cold -> %s%s)\n",
+                 class_name(), el_.physical_layer, rows_, one.n_cold, several.n_cold, int(one.graphed),
+                 int(several.graphed), one.warm.direct * 1e3, one.cold.direct * 1e3, one.warm.gathered * 1e3,
+                 one.cold.gathered * 1e3, one.overhead * 1e3, one.save * 1e3, verdict(one.save),
+                 several.warm.direct * 1e3, several.cold.direct * 1e3, several.warm.gathered * 1e3,
+                 several.cold.gathered * 1e3, several.overhead * 1e3, several.save * 1e3,
+                 not_several ? "not probed: " : verdict(several.save), not_several ? not_several : "");
+  }
+
+  flyx_bmodel* const m_;
+  const ExpertLayer& el_;
+  const MoeBlock& moe_;
+  const std::vector<int>&dev_ids_, &host_ids_;
+  const bool separate_;
+  const PagedGatherLayer layer_;
+  // The experts' width, their gate|up GEMM's K and their down GEMM's rows, is MoeBlock::expert_in: the latent's where
+  // they run in it.
+  const int K_, H_, I_;
+  int rows_ = 1;
+  // Destroyed last to first: the events, the streams and the slab, then a sticky CUDA error cleared.
+  ClearCudaError clear_error_;
+  ProbeResources pr_;
+  CudaEvent copied_, began_, ended_;
+  Launch launch_{};
+  MoeScratch sc_{};
+  size_t gathered_bytes_ = 0;
+  float *x_ = nullptr, *act_ = nullptr, *y_ = nullptr, *weights_ = nullptr;
+  int *ids_ = nullptr, *gather_ids_ = nullptr, *gather_slot_ = nullptr;
+  uint8_t* gathered_ = nullptr;
+};
 }  // namespace
 
 void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
@@ -481,9 +490,8 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
       upload_probe_tables(m->paged->lanes(), el, tmp_bases, tmp_res);
       restore_probe_tables = true;
     }
-    PagedGatherRates rates;
-    probe_gather_class(m, el, *probe_moe, dev_ids, host_ids, separate, &rates);
-    (separate ? st.sep_gather : st.fused_gather) = rates;
+    (separate ? st.sep_gather : st.fused_gather) =
+        GatherProbe(m, el, *probe_moe, dev_ids, host_ids, separate).run();
     if (restore_probe_tables) {
       // Best effort, as before: a failed restore leaves the probe's tables, which the next bind rewrites.
       try {
