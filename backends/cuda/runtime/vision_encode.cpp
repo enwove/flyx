@@ -586,7 +586,7 @@ struct VisionPass {
       rmsnorm(src, ld_src, on_device(vn.w), vn.offset, vn.eps, dst, ld_dst, n, cols, st);
       if (vn.b.present()) add_bias(dst, ld_dst, on_device(vn.b), n, cols, st);
     } else {
-      layernorm(src, ld_src, on_device(vn.w), on_device(vn.b), vn.eps, dst, ld_dst, n, cols, st);
+      layernorm(src, ld_src, on_device(vn.w), on_device(vn.b), vn.eps, dst, ld_dst, n, cols, Launch{st});
     }
   }
   // The rows x normed where they are (through h).

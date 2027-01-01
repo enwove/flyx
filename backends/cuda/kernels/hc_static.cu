@@ -358,13 +358,13 @@ bool hc_read_i8_row_takes(const float* wide, const float* x, int ldx, int hidden
 }
 
 void hc_write(float* wide, const float* x, int ldx, const float* w, const float* r, int rows, int streams, int hidden,
-              cudaStream_t st, const Launch* L) {
+              const Launch& L) {
   if (rows <= 0 || hidden <= 0 || streams <= 0) return;
   need_fours("hc_write", hidden | ldx, {wide, x});
   for (int at = 0; at < rows;) {
     const int count = std::min(rows - at, kMaxGridY);
-    launch_dependent_if(L && opts(*L).pdl, k_hc_write, dim3(ceil_div(hidden, 1024), count), dim3(256), 0, -1, st,
-                        wide + size_t(at) * streams * hidden, x + size_t(at) * ldx, ldx, w, r, streams, hidden);
+    launch_dependent(k_hc_write, dim3(ceil_div(hidden, 1024), count), dim3(256), L,
+                     wide + size_t(at) * streams * hidden, x + size_t(at) * ldx, ldx, w, r, streams, hidden);
     at += count;
   }
 }

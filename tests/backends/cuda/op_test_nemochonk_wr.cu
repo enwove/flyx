@@ -107,7 +107,7 @@ void hc_read_write_case(int D, int rows, int S) {
   const auto side_bits = bytes_of(side2, n_x);
   expect(at("hc_read (the side read's weights)", D, rows, S), down(side2, n_x), want_side, 1e-5);
   copy_on_device(wide, dX, n_wide);
-  hc_write(wide, dx, D, dww, drt, rows, S, D, 0);
+  hc_write(wide, dx, D, dww, drt, rows, S, D, {});
   expect(at("hc_write", D, rows, S), down(wide, n_wide), wide_written, 1e-6);
   const auto written_bits = bytes_of(wide, n_wide);
 
@@ -123,7 +123,7 @@ void hc_read_write_case(int D, int rows, int S) {
     copy_on_device(wide, dX, n_wide);
     poison(y2, n_x);
     poison(side2, n_x);
-    hc_write(wide, dx, D, dww, drt, rows, S, D, 0);
+    hc_write(wide, dx, D, dww, drt, rows, S, D, {});
     const HcRead side2_read{dws, dsnw, 0.f, e, side2, D};
     hc_read(wide, rows, S, D, HcRead{dwr, dnw, off, e, y2, D}, with_side ? &side2_read : nullptr, TL);
     copy_on_device(wide2, dX, n_wide);
@@ -185,7 +185,7 @@ void hc_read_write_case(int D, int rows, int S) {
     const bool staged_same = staged_bytes(rows, D, q8) == staged && bytes_of(y2, n_x) == read_bits;
     // hc_write_read's staging: hc_write + hc_read's
     copy_on_device(wide, dX, n_wide);
-    hc_write(wide, dx, D, dww, drt, rows, S, D, 0);
+    hc_write(wide, dx, D, dww, drt, rows, S, D, {});
     poison_staged(rows, D, q8);
     hc_read(wide, rows, S, D, HcRead{dwr, dnw, off, e, y2, D, true, q8}, &side_read, TL);
     const auto staged_wr = staged_bytes(rows, D, q8);
@@ -226,7 +226,7 @@ void hc_read_write_case(int D, int rows, int S) {
     bool same = true;
     for (const bool write : {false, true}) {
       copy_on_device(wide, zeroed, n_wide);
-      if (write) hc_write(wide, dx, D, dww, drt, rows, S, D, 0);
+      if (write) hc_write(wide, dx, D, dww, drt, rows, S, D, {});
       const HcRead side2_read{dws, dsnw, 0.f, e, side2, D};
       hc_read(wide, rows, S, D, HcRead{dwr, dnw, off, e, y2, D}, &side2_read, TL);
       const auto rows_f32 = bytes_of(y2, n_x);
@@ -284,7 +284,7 @@ void hc_read_write_case(int D, int rows, int S) {
     auto chain = [&](const Launch& L) {
       copy_on_device(wide, dX, n_wide);
       hc_read(wide, rows, S, D, HcRead{dwr, dnw, off, e, xo, D}, nullptr, L);
-      hc_write(wide, xo, D, dww, drt, rows, S, D, L.st, &L);
+      hc_write(wide, xo, D, dww, drt, rows, S, D, L);
       hc_read(wide, rows, S, D, HcRead{dws, nullptr, 0.f, 0.f, xo, D}, nullptr, L);
       hc_write_read(wide, xo, D, dww, drt, rows, S, D, HcRead{dwr, dnw, off, e, xo, D}, &side_read, L);
       hc_write_read(wide, xo, D, dww, drt, rows, S, D, HcRead{dwr, nullptr, 0.f, 0.f, xo, D}, nullptr, L);
@@ -333,8 +333,8 @@ void hc_read_write_refusals() {
   check_that(refused([&] { read(rows, rows, 777); }), "hc_read refuses hidden % 4");
   check_that(refused([&] { read(rows + 1, rows, 64); }), "hc_read refuses streams off 16 bytes");
   check_that(refused([&] { read(rows, rows + 1, 64); }), "hc_read refuses out off 16 bytes");
-  check_that(refused([&] { hc_write(rows, rows, 777, rows, rows, 1, 1, 777, 0); }), "hc_write refuses hidden % 4");
-  check_that(refused([&] { hc_write(rows, rows + 1, 64, rows, rows, 1, 1, 64, 0); }),
+  check_that(refused([&] { hc_write(rows, rows, 777, rows, rows, 1, 1, 777, {}); }), "hc_write refuses hidden % 4");
+  check_that(refused([&] { hc_write(rows, rows + 1, 64, rows, rows, 1, 1, 64, {}); }),
              "hc_write refuses x off 16 bytes");
   const HcRead plain{rows, nullptr, 0.f, 0.f, rows, 64};
   check_that(refused([&] { hc_write_read(rows, rows + 1, 64, rows, rows, 1, 1, 64, plain, nullptr, TL); }),

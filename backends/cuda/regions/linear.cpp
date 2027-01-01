@@ -107,7 +107,7 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
   // chooses between them: router_f32_pass runs the shortest passes too, where linear_f32_pass is faster (numerics.md).
   if ((W.round.f32 || W.round.b16) && (rows <= 16 || L.round_rows || W.f32_inputs)) {
     log_shape(L.opt, "f32", N, K, rows);
-    if (rows <= 16 || L.round_rows) linear_f32(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st, &L);
+    if (rows <= 16 || L.round_rows) linear_f32(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L);
     else if (!accumulate && router_f32_pass_takes(x, ldx, W.round, N, K))
       router_f32_pass(x, ldx, W.round, N, K, y, ldy, rows, L);
     else linear_f32_pass(x, ldx, W.round, N, K, y, ldy, rows, accumulate, L.st);

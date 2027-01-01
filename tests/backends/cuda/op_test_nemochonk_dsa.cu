@@ -135,9 +135,9 @@ static void dsa_query_layernorm() {
     for (int r = 0; r < rows; ++r)
       ops::layernorm(x.data() + size_t(r) * n, w.data(), b.data(), n, eps, want.data() + size_t(r) * n);
     float *dx = up(x), *dw = up(w), *db = up(b), *dy = dev<float>(x.size()), *dy1 = dev<float>(n);
-    layernorm(dx, n, dw, db, float(eps), dy, n, rows, n, 0);
+    layernorm(dx, n, dw, db, float(eps), dy, n, rows, n, {});
     expect("query input layernorm n=" + std::to_string(n), down(dy, x.size()), want, 1e-5);
-    layernorm(dx + size_t(alone) * n, n, dw, db, float(eps), dy1, n, 1, n, 0);
+    layernorm(dx + size_t(alone) * n, n, dw, db, float(eps), dy1, n, 1, n, {});
     dsa_check(dsa_bytes(dy1, size_t(n) * 4) == dsa_bytes(dy + size_t(alone) * n, size_t(n) * 4),
               "query input layernorm n=" + std::to_string(n) + ": a row alone == among 37, bit for bit");
     for (float* ptr : {dx, dw, db, dy, dy1}) CK(cudaFree(ptr));
@@ -152,10 +152,10 @@ static void dsa_query_layernorm() {
       ops::layernorm(x.data() + size_t(r) * n, w.data(), b.data(), n, 1e-5, want.data() + size_t(r) * n);
     float *dx = up(x), *dw = up(w), *db = up(b), *dy = dev<float>(x.size() + 1), *off = dev<float>(x.size() + 1);
     CK(cuda_copy(off + 1, dx, x.size() * sizeof(float), cudaMemcpyDeviceToDevice));
-    layernorm(dx, n, dw, db, 1e-5f, dy, n, rows, n, 0, &TL);
+    layernorm(dx, n, dw, db, 1e-5f, dy, n, rows, n, TL);
     expect("layernorm in fours n=" + std::to_string(n), down(dy, x.size()), want, 1e-5);
     const auto fours = dsa_bytes(dy, x.size() * 4);
-    layernorm(off + 1, n, dw, db, 1e-5f, dy + 1, n, rows, n, 0, &TL);
+    layernorm(off + 1, n, dw, db, 1e-5f, dy + 1, n, rows, n, TL);
     dsa_check(dsa_bytes(dy + 1, x.size() * 4) == fours,
               "layernorm n=" + std::to_string(n) + ": rows off 16 bytes, the same bits");
     for (float* ptr : {dx, dw, db, dy, off}) CK(cudaFree(ptr));

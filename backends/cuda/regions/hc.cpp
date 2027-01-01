@@ -209,8 +209,8 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   if (ple_side) {
     launch_beside(*rv.L.side, rv.L, rv.L.scratch, [&](const Launch& on) {
       if (ps.batch) ple_hash_seqs(ps, b, &on);
-      else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, on.st, &on);
-      ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, on.st, b.scale, &on);
+      else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, on);
+      ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, on, b.scale);
     });
     drop_side_tail(*rv.L.side);  // no edge out of ple_decode into the side stream's next branch
     run_query_norm();
@@ -219,8 +219,8 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
     if (b.table) {
       // (A round of several sequences: each one's rows through its own token window, regions/batch_hc.cpp.)
       if (ps.batch) ple_hash_seqs(ps, b, &rv.L);
-      else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st, &rv.L);
-      ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st, b.scale, &rv.L);
+      else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, rv.L);
+      ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, rv.L, b.scale);
     } else if (ps.round) {
       s->ple_prefetch.materialize_round(ps, b);
     } else {
@@ -229,10 +229,10 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   }
   gemm(buf.ple_embed, Z, b.key, W, Z, buf.proj, W, R, false, rv.L);
   gemm(buf.ple_embed, Z, b.value, H, Z, buf.h, H, R, false, rv.L);
-  hc_rmsnorm(buf.proj, W, b.nk.w, b.nk.offset, b.nk.eps, buf.act, W, R, C, H, st, &rv.L);
+  hc_rmsnorm(buf.proj, W, b.nk.w, b.nk.offset, b.nk.eps, buf.act, W, R, C, H, rv.L);
   if (!ple_side) run_query_norm();
-  ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, st, &rv.L);
-  hc_rmsnorm(buf.proj, W, b.nc.w, b.nc.offset, b.nc.eps, buf.ple_input, W + 1, R, C, H, st, &rv.L);
+  ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, rv.L);
+  hc_rmsnorm(buf.proj, W, b.nc.w, b.nc.offset, b.nc.eps, buf.ple_input, W + 1, R, C, H, rv.L);
   if (ps.batch) return ple_convolve_seqs(ps, b);  // (each sequence's rows through its own token window)
   const int snap = !ps.round && s->pass_snap >= 0 ? kSlotExplicit + s->snap_slot : -1;
   // As every state's: a plain round writes the next window in the pass, a round with drafts at commit (an adaptive
@@ -240,10 +240,10 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   const int next = !ps.round ? kSlotCur : ps.p->width == 0 ? kSlotNext : -1;
   if (w16)
     ple_convolve_bf16(b.dims, window, b.conv, buf.proj, buf.ple_input, wide16_of(buf), buf.tokens, R, s->P, tree,
-                      ps.round, next, snap, s->pass_snap - s->position, st, &rv.L);
+                      ps.round, next, snap, s->pass_snap - s->position, rv.L);
   else
     ple_convolve(b.dims, window, b.conv, buf.proj, buf.ple_input, buf.hc_wide, buf.tokens, R, s->P, tree, ps.round,
-                 next, snap, s->pass_snap - s->position, st, &rv.L);
+                 next, snap, s->pass_snap - s->position, rv.L);
 }
 
 void flush_pending_hc_scatter(const Pass& ps) {
@@ -262,7 +262,7 @@ void flush_pending_hc_write(const Pass& ps) {
   if (!ps.res || !ps.res->pending_hc_write) return;
   const auto pw = ps.res->pending_hc_write;
   ps.res->pending_hc_write = {};
-  hc_write(ps.v.b.hc_wide, ps.v.b.x, pw.hidden, pw.w, pw.r, ps.rows, pw.streams, pw.hidden, ps.v.L.st, &ps.v.L);
+  hc_write(ps.v.b.hc_wide, ps.v.b.x, pw.hidden, pw.w, pw.r, ps.rows, pw.streams, pw.hidden, ps.v.L);
 }
 
 namespace {
@@ -283,7 +283,7 @@ void hc_static_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       ps.res->pending_hc_write = {hc.w_write, hc.r_diag, C, H};
       return;
     }
-    hc_write(b.hc_wide, b.x, H, hc.w_write, hc.r_diag, R, C, H, L.st, &L);
+    hc_write(b.hc_wide, b.x, H, hc.w_write, hc.r_diag, R, C, H, L);
     return;
   }
   bool q8 = false;

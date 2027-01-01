@@ -716,12 +716,12 @@ void test_relu2_shared() {
     const size_t n = size_t(R) * h;
     const Vec xh = part(x, 0, n), eh = part(e, 0, n), bh = part(b, 0, n);
     float *dx = up(xh), *de = up(eh), *db = up(bh), *d1 = up(part(xh, 0, size_t(h)));
-    shared_expert_add(d1, d1, nullptr, de, 1, h, 0);
-    shared_expert_add(dx, dx, nullptr, de, R, h, 0);
+    shared_expert_add(d1, d1, nullptr, de, 1, h, {});
+    shared_expert_add(dx, dx, nullptr, de, R, h, {});
     const Vec all = down(dx, n);
     expect("a shared expert added as it is (H=" + std::to_string(h) + ")", all, part(sum, 0, n), 1e-6);
     expect("... the first row alone, the same bits", down(d1, size_t(h)), part(all, 0, size_t(h)), 0);
-    shared_expert_add(dx, dx, nullptr, de, R, h, 0, db);
+    shared_expert_add(dx, dx, nullptr, de, R, h, {}, db);
     expect("... onto rows of their own", down(dx, n), part(from, 0, n), 1e-6);
     for (void* q : {dx, de, db, d1}) CK(cudaFree(q));
   }
@@ -757,10 +757,10 @@ void test_relu2_shared() {
           float *d_ref = up(x0), *d_routed = dev<float>(n), *d_fused = up(x0), *d_r1 = up(part(x0, 0, size_t(h)));
           if (acc) {
             moe_sum_slots(d_sl, d_ew, rows, top_k, h, d_ref, true, 0, true, h16 ? d_sl16 : nullptr);
-            shared_expert_add(d_ref, nullptr, nullptr, d_exp, rows, h, 0);
+            shared_expert_add(d_ref, nullptr, nullptr, d_exp, rows, h, {});
           } else {
             moe_sum_slots(d_sl, d_ew, rows, top_k, h, d_routed, false, 0, true, h16 ? d_sl16 : nullptr);
-            shared_expert_add(d_ref, nullptr, nullptr, d_exp, rows, h, 0, d_routed);
+            shared_expert_add(d_ref, nullptr, nullptr, d_exp, rows, h, {}, d_routed);
           }
           moe_sum_slots_shared(h16 ? nullptr : d_sl, d_ew, rows, top_k, h, d_fused, nullptr, nullptr, d_exp, TL,
                                h16 ? d_sl16 : nullptr, acc);

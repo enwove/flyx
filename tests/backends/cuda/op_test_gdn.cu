@@ -3617,7 +3617,7 @@ void test_ple() {
   auto* tokens = upload_values(ids, R);
   auto* keys = dev<int>(R * 2);
   auto* p = params(0);
-  ple_hash(b, w, tokens, keys, R, p, nullptr, 0);
+  ple_hash(b, w, tokens, keys, R, p, nullptr, {});
   int hits[R * 2];
   CK(cuda_copy(hits, keys, sizeof hits, cudaMemcpyDeviceToHost));
   {  // The ids straight into page-locked memory, and the ring for them: the host finds every id once it sees the word.
@@ -3631,7 +3631,7 @@ void test_ple() {
       std::fill_n(host->ids, R * 2, -1);
       asked = 0;
       answered = 1;  // an earlier round's
-      ple_hash(b, w, tokens, host->ids, R, p, nullptr, 0, nullptr, {&host->words, last});
+      ple_hash(b, w, tokens, host->ids, R, p, nullptr, {}, {&host->words, last});
       (void)cudaStreamQuery(0);  // Windows keeps a launch back until something asks for it
       uint32_t word = 0;
       for (const auto since = std::chrono::steady_clock::now();
@@ -3702,8 +3702,8 @@ void test_ple() {
     CK(cuda_copy(w.win, win_h.data(), win_h.size() * sizeof(float), cudaMemcpyHostToDevice));
     auto* k_tok = dev<int>(2);
     auto* k_anc = dev<int>(2);
-    ple_hash(b, w, tokens, k_tok, 1, dp_dev, nullptr, 0);
-    ple_hash(b, w, nullptr, k_anc, 1, dp_dev, nullptr, 0);
+    ple_hash(b, w, tokens, k_tok, 1, dp_dev, nullptr, {});
+    ple_hash(b, w, nullptr, k_anc, 1, dp_dev, nullptr, {});
     int ht[2], ha[2];
     CK(cuda_copy(ht, k_tok, sizeof ht, cudaMemcpyDeviceToHost));
     CK(cuda_copy(ha, k_anc, sizeof ha, cudaMemcpyDeviceToHost));
@@ -3723,7 +3723,7 @@ void test_ple() {
     }
   }
   auto* emb = dev<float>(gather.size());
-  ple_decode(reinterpret_cast<uint8_t*>(up(embed)), H * sizeof(float), FLYX_DT_F32, H, keys, R * 2, emb, 0);
+  ple_decode(reinterpret_cast<uint8_t*>(up(embed)), H * sizeof(float), FLYX_DT_F32, H, keys, R * 2, emb, {});
   expect("packed PLE gather", down(emb, gather.size()), gather, 1e-7);
   constexpr int width = 160;
   Vec expected(R * 2 * width);
@@ -3761,11 +3761,9 @@ void test_ple() {
       for (int j = 0; j < width; ++j)
         expected[i * width + j] = float(ops::load(&source, hits[i] * width + j)) * scale;
     }
-    ple_decode(upload_values(payload.data(), payload.size()), stride, dtype, width,
-               keys, 2 * R, decoded, 0, scale);
+    ple_decode(upload_values(payload.data(), payload.size()), stride, dtype, width, keys, 2 * R, decoded, {}, scale);
     const auto resident = down(decoded, expected.size());
-    ple_decode(upload_values(staged.data(), staged.size()), stride, dtype, width,
-               nullptr, 2 * R, decoded, 0, scale);
+    ple_decode(upload_values(staged.data(), staged.size()), stride, dtype, width, nullptr, 2 * R, decoded, {}, scale);
     if (resident != down(decoded, expected.size()) || resident != expected) {
       std::printf("FAIL PLE row decode dtype %d, width %d\n", dtype, width);
       ++g_fail;
@@ -3774,7 +3772,7 @@ void test_ple() {
   Vec k = randv(R * W), q = randv(R * W), v = randv(R * H), branch(R * W), u = randv(R * S), cw = randv(W * 4),
       wide(R * W);
   auto* y = dev<float>(R * W);
-  ple_gates(up(k), up(q), up(v), H, C, R, y, 0);
+  ple_gates(up(k), up(q), up(v), H, C, R, y, {});
   for (int r = 0; r < R; ++r)
     for (int c = 0; c < C; ++c) {
       const int at = (r * C + c) * H;
@@ -3783,7 +3781,7 @@ void test_ple() {
     }
   expect("PLE gate", down(y, branch.size()), branch, 2e-6);
   auto* output = dev<float>(wide.size());
-  ple_convolve(b, w, up(cw), y, up(u), output, tokens, R, p, nullptr, true, -1, -1, -1, 0);
+  ple_convolve(b, w, up(cw), y, up(u), output, tokens, R, p, nullptr, true, -1, -1, -1, {});
   for (int r = 0; r < R; ++r)
     for (int d = 0; d < W; ++d) {
       double a = 0;
@@ -3797,7 +3795,7 @@ void test_ple() {
   tree.n_taken = 2;
   tree.taken[1] = 2;
   tree.taken[2] = 3;
-  ple_compact(w, S, p, upload_values(&tree, 1), 0);
+  ple_compact(w, S, p, upload_values(&tree, 1), {});
   const auto compacted = down(w.replay, 3 * S);
   for (int r = 0; r < 3; ++r)
     for (int d = 0; d < W; ++d)
@@ -3869,9 +3867,9 @@ void test_ple() {
       CK(cudaMemset(d_out_res, 0xff, ref.size() * sizeof(float)));
       CK(cudaMemset(d_out_stg, 0xff, ref.size() * sizeof(float)));
       CK(cudaMemset(d_out_pdl, 0xff, ref.size() * sizeof(float)));
-      ple_decode(d_pay_raw + byte_off, stride, dtype, w_cols, keys, 2 * R, d_out_res, 0, scale);
-      ple_decode(d_stg_raw + byte_off, stride, dtype, w_cols, nullptr, 2 * R, d_out_stg, 0, scale);
-      ple_decode(d_pay_raw + byte_off, stride, dtype, w_cols, keys, 2 * R, d_out_pdl, 0, scale, &L_pdl);
+      ple_decode(d_pay_raw + byte_off, stride, dtype, w_cols, keys, 2 * R, d_out_res, {}, scale);
+      ple_decode(d_stg_raw + byte_off, stride, dtype, w_cols, nullptr, 2 * R, d_out_stg, {}, scale);
+      ple_decode(d_pay_raw + byte_off, stride, dtype, w_cols, keys, 2 * R, d_out_pdl, L_pdl, scale);
       std::vector<float> got(ref.size());
       CK(cudaDeviceSynchronize());
       CK(cuda_copy(got.data(), d_out_res, ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -3936,17 +3934,16 @@ void test_ple() {
     auto* d_o0 = up(wide);
     auto* d_o1 = up(wide);
     auto* d_tr = upload_values(&tree, 1);
-    ple_hash(b_dev, w0, tokens, d_k0, R, p, nullptr, 0);
-    ple_decode(reinterpret_cast<const uint8_t*>(d_tbl), H * sizeof(float), FLYX_DT_F32, H, d_k0, 2 * R, d_e0, 0);
-    ple_gates(d_pk, d_pq, d_pv, H, C, R, d_y0, 0);
-    ple_convolve(b_dev, w0, d_cw, d_y0, d_u0, d_o0, tokens, R, p, nullptr, true, kSlotNext, -1, -1, 0);
-    ple_compact(w0, S, p, d_tr, 0);
-    ple_hash(b_dev, w1, tokens, d_k1, R, p, nullptr, 0, &L_pdl);
-    ple_decode(reinterpret_cast<const uint8_t*>(d_tbl), H * sizeof(float), FLYX_DT_F32, H, d_k1, 2 * R, d_e1, 0, 1.f,
-               &L_pdl);
-    ple_gates(d_pk, d_pq, d_pv, H, C, R, d_y1, 0, &L_pdl);
-    ple_convolve(b_dev, w1, d_cw, d_y1, d_u1, d_o1, tokens, R, p, nullptr, true, kSlotNext, -1, -1, 0, &L_pdl);
-    ple_compact(w1, S, p, d_tr, 0, &L_pdl);
+    ple_hash(b_dev, w0, tokens, d_k0, R, p, nullptr, {});
+    ple_decode(reinterpret_cast<const uint8_t*>(d_tbl), H * sizeof(float), FLYX_DT_F32, H, d_k0, 2 * R, d_e0, {});
+    ple_gates(d_pk, d_pq, d_pv, H, C, R, d_y0, {});
+    ple_convolve(b_dev, w0, d_cw, d_y0, d_u0, d_o0, tokens, R, p, nullptr, true, kSlotNext, -1, -1, {});
+    ple_compact(w0, S, p, d_tr, {});
+    ple_hash(b_dev, w1, tokens, d_k1, R, p, nullptr, L_pdl);
+    ple_decode(reinterpret_cast<const uint8_t*>(d_tbl), H * sizeof(float), FLYX_DT_F32, H, d_k1, 2 * R, d_e1, L_pdl);
+    ple_gates(d_pk, d_pq, d_pv, H, C, R, d_y1, L_pdl);
+    ple_convolve(b_dev, w1, d_cw, d_y1, d_u1, d_o1, tokens, R, p, nullptr, true, kSlotNext, -1, -1, L_pdl);
+    ple_compact(w1, S, p, d_tr, L_pdl);
     int k0_h[2 * R], k1_h[2 * R];
     CK(cudaDeviceSynchronize());
     CK(cuda_copy(k0_h, d_k0, sizeof k0_h, cudaMemcpyDeviceToHost));
@@ -4237,9 +4234,9 @@ void hc_refusals() {
   refused("hc_scatter_rmsnorm refuses streams off 16 bytes", [&] { norm(rows, rows + 1, rows, rows, 64); });
   refused("hc_scatter_rmsnorm refuses norm weights off 16 bytes", [&] { norm(rows, rows, rows + 1, rows, 64); });
   refused("hc_scatter_rmsnorm refuses hc_norm off 16 bytes", [&] { norm(rows, rows, rows, rows + 1, 64); });
-  refused("shared_expert_add refuses hidden % 4", [&] { shared_expert_add(rows, rows, rows, rows, 1, 139, 0); });
+  refused("shared_expert_add refuses hidden % 4", [&] { shared_expert_add(rows, rows, rows, rows, 1, 139, {}); });
   refused("shared_expert_add refuses rows off 16 bytes",
-          [&] { shared_expert_add(rows + 1, rows, rows, rows, 1, 64, 0); });
+          [&] { shared_expert_add(rows + 1, rows, rows, rows, 1, 64, {}); });
   const auto half = [&](int at) { return reinterpret_cast<bf16*>(rows) + at; };
   refused("hc_rows_bf16 refuses hidden % 4",
           [&] { hc_rows_bf16(FLYX_HC_EXPAND, rows, half(0), nullptr, 1, 2, 50, 0); });
@@ -4289,7 +4286,7 @@ void test_hc() {
   hc_down_silu(du, u.size(), C, 0);
   for (auto& v : u) v = ops::silu(v / C);
   expect("scaled SiLU", down(du, u.size()), u, 1e-6);
-  shared_expert_add(dx, up(x), up(router), da, R, H, 0);
+  shared_expert_add(dx, up(x), up(router), da, R, H, {});
   for (int r = 0; r < R; ++r) {
     double v = 0;
     for (int i = 0; i < H; ++i) v += x[r * H + i] * router[i];
@@ -4440,7 +4437,7 @@ void test_hc() {
       auto* d_inj_in = up(inj);
       auto* d_rms = dev<float>(size_t(r_rows) * wide);
       auto* d_rms_u = dev<float>(size_t(r_rows) * wide);
-      hc_rmsnorm(d_win, wide, d_rmsw, float(offset), float(eps), d_rms, wide, r_rows, streams, hidden, 0);
+      hc_rmsnorm(d_win, wide, d_rmsw, float(offset), float(eps), d_rms, wide, r_rows, streams, hidden, {});
       for (int c = 0; c < streams; ++c)
         rmsnorm(d_win + size_t(c) * hidden, wide, d_rmsw + size_t(c) * hidden, float(offset), float(eps),
                 d_rms_u + size_t(c) * hidden, wide, r_rows, hidden, 0);
@@ -5008,8 +5005,8 @@ void test_hc() {
         auto* d_y1 = dev<float>(size_t(rr) * rw);
         Launch Lp{0, nullptr};
         Lp.opt = &ko_pdl;
-        hc_rmsnorm(d_w, rw, d_rw, 1.f, 1e-6f, d_y0, rw, rr, rc, rh, 0);
-        hc_rmsnorm(d_w, rw, d_rw, 1.f, 1e-6f, d_y1, rw, rr, rc, rh, 0, &Lp);
+        hc_rmsnorm(d_w, rw, d_rw, 1.f, 1e-6f, d_y0, rw, rr, rc, rh, {});
+        hc_rmsnorm(d_w, rw, d_rw, 1.f, 1e-6f, d_y1, rw, rr, rc, rh, Lp);
         check_flag(same_f32_bits(d_y0, d_y1, size_t(rr) * rw),
                    "hc_rmsnorm(H=" + std::to_string(rh) + ") PDL == non-PDL bit-exact");
         CK(cudaFree(d_w));
@@ -5217,7 +5214,7 @@ void test_hc() {
         hc_scatter_rmsnorm(d_pbody, d_pinj, d_pw_f, nullptr, d_prmsw, 1.f, 1e-6f, d_pn_f, pr, pc, ph, TL, false, false,
                            nullptr);
         hc_rows(FLYX_HC_SCATTER, d_pbody, d_pw_u, nullptr, d_pinj, nullptr, pr, pc, ph, 0);
-        hc_rmsnorm(d_pw_u, pw, d_prmsw, 1.f, 1e-6f, d_pn_u, pw, pr, pc, ph, 0);
+        hc_rmsnorm(d_pw_u, pw, d_prmsw, 1.f, 1e-6f, d_pn_u, pw, pr, pc, ph, {});
         check_flag(same_f32_bits(d_pw_f, d_pw_u, size_t(pr) * pw) && same_f32_bits(d_pn_f, d_pn_u, size_t(pr) * pw),
                    "hc_scatter_rmsnorm(stage=false, H=" + std::to_string(ph) + ", R=" + std::to_string(pr) +
                        ") == hc_rows(SCATTER) + hc_rmsnorm, bit for bit");
@@ -5335,7 +5332,7 @@ void test_hc() {
     // shared_expert_add with separate base and dst == input (MoE body_only zero-copy path).
     Vec base_v = randv(size_t(R) * H), se_v = randv(size_t(R) * H);
     auto* d_inout = up(x);
-    shared_expert_add(d_inout, d_inout, up(router), up(se_v), R, H, 0, up(base_v));
+    shared_expert_add(d_inout, d_inout, up(router), up(se_v), R, H, {}, up(base_v));
     Vec base_ref(size_t(R) * H);
     for (int r = 0; r < R; ++r) {
       double g = 0.0;
@@ -5369,9 +5366,9 @@ void test_hc() {
       auto* d_disj = dev<float>(size_t(sh_r) * sh_h);
       auto* d_inpl = up(sx);
       auto* d_r1 = dev<float>(size_t(sh_h));
-      shared_expert_add(d_disj, d_sx, d_srot, d_sexp, sh_r, sh_h, 0, d_sbase, &TL);
-      shared_expert_add(d_inpl, d_inpl, d_srot, d_sexp, sh_r, sh_h, 0, d_sbase, &TL);
-      shared_expert_add(d_r1, d_sx, d_srot, d_sexp, 1, sh_h, 0, d_sbase, &TL);
+      shared_expert_add(d_disj, d_sx, d_srot, d_sexp, sh_r, sh_h, TL, d_sbase);
+      shared_expert_add(d_inpl, d_inpl, d_srot, d_sexp, sh_r, sh_h, TL, d_sbase);
+      shared_expert_add(d_r1, d_sx, d_srot, d_sexp, 1, sh_h, TL, d_sbase);
       const std::string tag = "shared_expert_add(H=" + std::to_string(sh_h) + ")";
       expect(tag + " disjoint vs float64", down(d_disj, sref.size()), sref, 1e-5);
       check_flag(same_f32_bits(d_disj, d_inpl, size_t(sh_r) * sh_h), tag + " disjoint == in-place bit-exact");
@@ -5380,9 +5377,9 @@ void test_hc() {
         auto* d_nb_disj = up(sx);
         auto* d_nb_inpl = up(sx);
         auto* d_nb_r1 = up(Vec(sx.begin(), sx.begin() + sh_h));
-        shared_expert_add(d_nb_disj, d_sx, d_srot, d_sexp, sh_r, sh_h, 0, nullptr, &TL);
-        shared_expert_add(d_nb_inpl, d_nb_inpl, d_srot, d_sexp, sh_r, sh_h, 0, nullptr, &TL);
-        shared_expert_add(d_nb_r1, d_sx, d_srot, d_sexp, 1, sh_h, 0, nullptr, &TL);
+        shared_expert_add(d_nb_disj, d_sx, d_srot, d_sexp, sh_r, sh_h, TL);
+        shared_expert_add(d_nb_inpl, d_nb_inpl, d_srot, d_sexp, sh_r, sh_h, TL);
+        shared_expert_add(d_nb_r1, d_sx, d_srot, d_sexp, 1, sh_h, TL);
         expect(tag + " base==null spread vs float64", down(d_nb_disj, sref_nb.size()), sref_nb, 1e-5);
         check_flag(same_f32_bits(d_nb_disj, d_nb_inpl, size_t(sh_r) * sh_h),
                    tag + " base==null disjoint == in-place bit-exact");
@@ -5429,7 +5426,7 @@ void test_hc() {
       auto* d_fused = up(sx);
       auto* d_r1 = up(Vec(sx.begin(), sx.begin() + ms_h));
       moe_sum_slots(d_sl, d_ew, ms_r, ms_k, ms_h, d_base, false, 0, true);
-      shared_expert_add(d_unfused, d_unfused, d_srot, d_sexp, ms_r, ms_h, 0, d_base, &TL);
+      shared_expert_add(d_unfused, d_unfused, d_srot, d_sexp, ms_r, ms_h, TL, d_base);
       moe_sum_slots_shared(d_sl, d_ew, ms_r, ms_k, ms_h, d_fused, d_fused, d_srot, d_sexp, TL);
       moe_sum_slots_shared(d_sl, d_ew, 1, ms_k, ms_h, d_r1, d_r1, d_srot, d_sexp, TL);
       const std::string mtag = "moe_sum_slots_shared(H=" + std::to_string(ms_h) + ")";
@@ -5742,9 +5739,9 @@ void test_hc() {
       auto* d_r1 = up(Vec(sx.begin(), sx.begin() + ms_h));
       moe_sum_slots(nullptr, d_ew, ms_r, ms_k, ms_h, d_base_fast, false, 0, true, d_sl16);
       moe_sum_slots(nullptr, d_ew, ms_r, ms_k, ms_h, d_base_slow, false, 0, false, d_sl16);
-      shared_expert_add(d_unfused_fast, d_unfused_fast, d_srot, d_sexp, ms_r, ms_h, 0, d_base_fast, &TL);
-      shared_expert_add(d_unfused_slow, d_unfused_slow, d_srot, d_sexp, ms_r, ms_h, 0, d_base_slow, &TL);
-      shared_expert_add(d_unfused_oop, d_sx, d_srot, d_sexp, ms_r, ms_h, 0, d_base_fast, &TL);
+      shared_expert_add(d_unfused_fast, d_unfused_fast, d_srot, d_sexp, ms_r, ms_h, TL, d_base_fast);
+      shared_expert_add(d_unfused_slow, d_unfused_slow, d_srot, d_sexp, ms_r, ms_h, TL, d_base_slow);
+      shared_expert_add(d_unfused_oop, d_sx, d_srot, d_sexp, ms_r, ms_h, TL, d_base_fast);
       moe_sum_slots_shared(nullptr, d_ew, ms_r, ms_k, ms_h, d_fused_ip, d_fused_ip, d_srot, d_sexp, TL, d_sl16);
       moe_sum_slots_shared(nullptr, d_ew, ms_r, ms_k, ms_h, d_fused_oop, d_sx, d_srot, d_sexp, TL, d_sl16);
       moe_sum_slots_shared(nullptr, d_ew, 1, ms_k, ms_h, d_r1, d_r1, d_srot, d_sexp, TL, d_sl16);

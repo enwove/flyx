@@ -845,17 +845,17 @@ void test_compact_linear_f32() {
   float* full = dev<float>(want.size());
   float* compact = dev<float>(want.size());
   float* batch = dev<float>(want.size());
-  linear_f32(dx, K, {nullptr, w.compact}, N, K, batch, N, rows, false, 0);
+  linear_f32(dx, K, {nullptr, w.compact}, N, K, batch, N, rows, false, {});
   for (int R : {1, 2, 3, 4, 5, 8, 16}) {
     const std::string at = " R=" + std::to_string(R);
     const size_t count = size_t(R) * N;
-    linear_f32(dx, K, {w.full}, N, K, full, N, R, false, 0);
-    linear_f32(dx, K, {nullptr, w.compact}, N, K, compact, N, R, false, 0);
+    linear_f32(dx, K, {w.full}, N, K, full, N, R, false, {});
+    linear_f32(dx, K, {nullptr, w.compact}, N, K, compact, N, R, false, {});
     expect_device_bits("compact linear_f32 = f32" + at, compact, full, count);
     expect_device_bits("compact linear_f32 = 16-row prefix" + at, compact, batch, count);
     expect("compact linear_f32" + at, down(compact, count), Vec(want.begin(), want.begin() + R * N), 2e-5);
-    linear_f32(dx, K, {w.full}, N, K, full, N, R, true, 0);
-    linear_f32(dx, K, {nullptr, w.compact}, N, K, compact, N, R, true, 0);
+    linear_f32(dx, K, {w.full}, N, K, full, N, R, true, {});
+    linear_f32(dx, K, {nullptr, w.compact}, N, K, compact, N, R, true, {});
     expect_device_bits("compact linear_f32 accumulate = f32" + at, compact, full, count);
   }
   cudaFree(dx);
@@ -890,7 +890,7 @@ void test_one_inexact_weight() {
   bf16* db = up_bf16(Vec(w.begin(), w.end()));
   float* out = dev<float>(1);
   const RoundWeight selected = compact ? RoundWeight{nullptr, db} : RoundWeight{dw};
-  linear_f32(dx, K, selected, 1, K, out, 1, 1, false, 0);
+  linear_f32(dx, K, selected, 1, K, out, 1, 1, false, {});
   expect_device_bits("linear_f32 keeps the single non-bf16 weight", out, dw + K - 1, 1);
   cudaFree(dx);
   cudaFree(dw);
@@ -1207,13 +1207,13 @@ void test_inkling2_linear_f32() {
     float* dw = up_plane(w);
     const int ldy = N + 3;  // rows apart by more than their length
     float* dy = dev<float>(size_t(R) * ldy);
-    linear_f32(dx, K, {dw}, N, K, dy, ldy, R, false, 0);
+    linear_f32(dx, K, {dw}, N, K, dy, ldy, R, false, {});
     const Vec all = down(dy, size_t(R) * ldy);
     Vec got(size_t(R) * N);
     for (int r = 0; r < R; ++r) std::copy_n(all.begin() + ptrdiff_t(r) * ldy, N, got.begin() + ptrdiff_t(r) * N);
     expect("linear_f32" + at, got, want, 2e-5);
 
-    linear_f32(dx, K, {dw}, N, K, dy, ldy, R, true, 0);  // y = y + y
+    linear_f32(dx, K, {dw}, N, K, dy, ldy, R, true, {});  // y = y + y
     const Vec twice = down(dy, size_t(R) * ldy);
     Vec got2(size_t(R) * N), want2(size_t(R) * N);
     for (int r = 0; r < R; ++r)
@@ -1225,7 +1225,7 @@ void test_inkling2_linear_f32() {
 
     const int rr = R / 2;
     float* d1 = dev<float>(size_t(N));
-    linear_f32(dx + size_t(rr) * K, K, {dw}, N, K, d1, N, 1, false, 0);
+    linear_f32(dx + size_t(rr) * K, K, {dw}, N, K, d1, N, 1, false, {});
     expect_bits("linear_f32 a row alone = among " + std::to_string(R) + at, down(d1, size_t(N)),
                 Vec(got.begin() + ptrdiff_t(rr) * N, got.begin() + ptrdiff_t(rr + 1) * N));
     cudaFree(dx);
@@ -1282,7 +1282,7 @@ void test_inkling2_router_f32() {
     for (const Matrix& m : matrices) {
       const std::string of = std::string(", ") + m.name + at;
       CK(cudaMemset(ref, 0xff, ny * sizeof(float)));
-      linear_f32(dx, K, m.linear, N, K, ref, ldy, R, false, 0);
+      linear_f32(dx, K, m.linear, N, K, ref, ldy, R, false, {});
       for (bool pdl : {false, true}) {
         KernelOptions o = opts(TL);
         o.pdl = pdl;
@@ -7289,7 +7289,7 @@ void test_inkling2_moe() {
               float* d_srot = up(s_rot);
               float* d_sexp = up(s_exp);
               float* x_ref = up(s_in);
-              shared_expert_add(x_ref, x_ref, d_srot, d_sexp, R, H, lm.st, y_g, &lm);
+              shared_expert_add(x_ref, x_ref, d_srot, d_sexp, R, H, lm, y_g);
               const Vec want_sh = down(x_ref, size_t(R) * H);
               float* x_fused = up(s_in);
               moe_down(act_g, I, with_table(nvfp4_down, dn_gt), d_eidx, d_ew, R, top_k, H, I, nullptr, H, false,
