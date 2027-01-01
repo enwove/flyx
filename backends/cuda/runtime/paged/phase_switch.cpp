@@ -902,9 +902,9 @@ void PhaseSwitch::plan_async_evictions(ReservePlan& rp) {
     if (eff_host_cap < kNoCap) {
       const size_t active_lent = rt_.active_host_lent_bytes();
       const size_t free_backed = rt_.table_.pinned_span_free_bytes();
-      const size_t d2h_ring_full = size_t(HostTransferEngine::kD2hRingSlots) * HostTransferEngine::kD2hRingChunkBytes;
-      const size_t d2h_ring_need =
-          std::min(d2h_ring_full - rt_.transfer_engine_.d2h_ring_bytes(), rt_.transfer_engine_.transient_headroom());
+      const size_t d2h_ring_full = size_t(D2hRing::kSlots) * D2hRing::kSlotBytes;
+      const size_t d2h_ring_need = std::min(d2h_ring_full - rt_.transfer_engine_.d2h_ring().bytes(),
+                                            rt_.transfer_engine_.transient_headroom());
       // host_pool_live_cap() already deducted sim_stage_ring_bytes and current transfer_engine_ rings.
       const size_t reserve_for_pass = tp_.sim_host_peak + d2h_ring_need;
       const size_t gross_room = eff_host_cap > (active_lent + reserve_for_pass)

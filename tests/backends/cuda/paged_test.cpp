@@ -5885,32 +5885,28 @@ void test_host_transfer_low_pin_fallback() {
       CK(cudaGetDevice(&device));
       std::vector<uint8_t> evicted(20 * kMiB + 77u, 0);
       std::atomic<int> host_done{0};
-      HostTransferEngine::PageableD2hJob job;
+      D2hRing::Job job;
       CudaEvent done;
       done.create();
       std::atomic<int> recorded{0};
-      job.seg_last = true;
-      job.seg_d2h_event = done;
-      job.on_seg_d2h_recorded = [&](size_t) { ++recorded; };
-      job.object_id = 7;
-      job.dev_src = dev;
-      job.pageable_dst = evicted.data();
+      job.read = done;
+      job.on_recorded = [&] { ++recorded; };
+      job.src = dev;
+      job.dst = evicted.data();
       job.bytes = evicted.size();
-      job.on_job_host_done = [&](int id, size_t bytes) {
-        if (id == 7 && bytes == evicted.size()) host_done.fetch_add(1, std::memory_order_relaxed);
-      };
-      std::vector<HostTransferEngine::PageableD2hJob> jobs;
+      job.on_done = [&] { host_done.fetch_add(1, std::memory_order_relaxed); };
+      std::vector<D2hRing::Job> jobs;
       jobs.push_back(std::move(job));
-      eng.submit_pageable_d2h_batch(device, stream, std::move(jobs));
-      eng.drain_d2h_ring();
+      eng.d2h_ring().submit(device, stream, std::move(jobs));
+      eng.d2h_ring().drain();
       EXPECT(host_done.load() == 1);
       EXPECT(std::memcmp(evicted.data(), src.data(), evicted.size()) == 0);
       EXPECT(recorded.load() == 1);
       CK(cudaEventSynchronize(done));
-      EXPECT(eng.d2h_ring_bytes() == 0);
+      EXPECT(eng.d2h_ring().bytes() == 0);
       EXPECT(eng.transient_pinned_bytes() == eng.transient_pin_limit());
       EXPECT(eng.staging_stats().unstaged(StagingFallback::pin_limit) == kBytes + evicted.size());
-      eng.release_d2h_ring();
+      eng.d2h_ring().release();
       EXPECT(eng.transient_pinned_bytes() == HostTransferEngine::kWcRingChunkBytes);
 
       // 4. A raised limit lets the ring grow to all its slots on the next copy.
@@ -11580,8 +11576,7 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
       EXPECT(first_write(o_l3) < first_write(o_l1) && first_write(o_l1) < rt.lists().steps.size());
     } else if (force_pageable) {
       EXPECT(diag.async_evict_pageable_count == diag.async_evict_count);
-      EXPECT(rt.transfer_engine().d2h_ring_bytes() ==
-             size_t(HostTransferEngine::kD2hRingSlots) * HostTransferEngine::kD2hRingChunkBytes);
+      EXPECT(rt.transfer_engine().d2h_ring().bytes() == size_t(D2hRing::kSlots) * D2hRing::kSlotBytes);
     } else {
       EXPECT(diag.async_evict_pinned_count == diag.async_evict_count);
     }
@@ -12646,6 +12641,82 @@ void test_object_table_weight_changes_and_totals() {
   EXPECT(table.total_mapped_device_bytes() == 0);
 }
 
+// Jobs of every size through the ring's slots: nothing, a few bytes, several side by side on the device or in host
+// memory, more than all slots hold.  Each one's bytes arrive, its event and its calls come once and in order; an error
+// reaches on_error and drain(), and the ring goes on with the next batch.
+void test_d2h_ring_packs_jobs_in_order() {
+  using namespace flyx::cuda::paged;
+  constexpr size_t kPage = 4096;
+  const size_t sizes[] = {kPage,   3 * kPage, 0,        77,    D2hRing::kSlotBytes - 5 * kPage, 2 * kPage,
+                          D2hRing::kSlotBytes, 0, (D2hRing::kSlots + 1) * D2hRing::kSlotBytes + 13, kPage};
+  constexpr size_t kJobs = std::size(sizes);
+  size_t total = 0;
+  for (size_t n : sizes) total += n + kPage;
+  uint8_t* dev = nullptr;
+  CK(cudaMalloc(&dev, total));
+  std::vector<uint8_t> src(total), dst(total);
+  for (size_t i = 0; i < total; ++i) src[i] = uint8_t((i * 2654435761u) >> 13);
+  CK(cudaMemcpy(dev, src.data(), total, cudaMemcpyHostToDevice));
+  {
+    CudaStream stream;
+    stream.create();
+    HostTransferEngine engine;
+    D2hRing& ring = engine.d2h_ring();
+    for (const bool apart : {false, true}) {  // side by side, or a page between them on the device
+      std::fill(dst.begin(), dst.end(), uint8_t(0));
+      std::vector<CudaEvent> read(kJobs);
+      std::vector<size_t> recorded, done, from(kJobs), to(kJobs);
+      std::vector<D2hRing::Job> jobs(kJobs);
+      for (size_t i = 0, in = 0, out = 0; i < kJobs; ++i) {
+        from[i] = in, to[i] = out;
+        jobs[i].src = dev + in;
+        jobs[i].dst = dst.data() + out;
+        jobs[i].bytes = sizes[i];
+        if (i % 2) {
+          read[i].create();
+          jobs[i].read = read[i];
+          jobs[i].on_recorded = [&recorded, i] { recorded.push_back(i); };
+        }
+        jobs[i].on_done = [&done, i] { done.push_back(i); };
+        in += sizes[i] + (apart ? kPage : 0);
+        out += sizes[i] + (apart && i % 3 == 0 ? 1 : 0);
+      }
+      ring.submit(0, stream, std::move(jobs));
+      ring.drain();
+      EXPECT(ring.bytes() == size_t(D2hRing::kSlots) * D2hRing::kSlotBytes);
+      EXPECT(recorded.size() == kJobs / 2 && done.size() == kJobs);
+      EXPECT(std::is_sorted(recorded.begin(), recorded.end()) && std::is_sorted(done.begin(), done.end()));
+      for (size_t i = 0; i < kJobs; ++i) {
+        EXPECT(std::memcmp(dst.data() + to[i], src.data() + from[i], sizes[i]) == 0);
+        if (i % 2) EXPECT(cudaEventQuery(read[i]) == cudaSuccess);
+      }
+    }
+    // A job that fails: those after it are dropped, the next batch is copied.
+    int told = 0, after = 0;
+    std::vector<D2hRing::Job> failing(2);
+    for (D2hRing::Job& job : failing) job = {dev, dst.data(), kPage, nullptr, {}, [&] { ++after; }};
+    failing[0].on_done = [] { throw std::runtime_error("refused here"); };
+    ring.submit(0, stream, std::move(failing), [&](std::exception_ptr) { ++told; });
+    bool thrown = false;
+    try {
+      ring.drain();
+    } catch (const std::runtime_error&) {
+      thrown = true;
+    }
+    EXPECT(thrown && after == 0);
+    std::fill(dst.begin(), dst.end(), uint8_t(0));
+    std::vector<D2hRing::Job> next(1);
+    next[0] = {dev, dst.data(), 2 * kPage, nullptr, {}, [&] { ++after; }};
+    ring.submit(0, stream, std::move(next));
+    ring.drain();
+    EXPECT(told == 1 && after == 1);
+    EXPECT(std::memcmp(dst.data(), src.data(), 2 * kPage) == 0);
+    ring.release();
+    EXPECT(ring.bytes() == 0 && engine.transient_pinned_bytes() == 0);
+  }
+  CK(cudaFree(dev));
+}
+
 // Destroying PagedRuntime while the pageable D2H eviction ring is warm (holding non-owning lanes_.stream(kD2H))
 // must tear down the ring before ~TransferLanes() destroys the CUDA streams; otherwise ~HostTransferEngine()
 // calls cudaStreamSynchronize on a freed CUstream handle (SIGSEGV on Linux libcuda).
@@ -12660,17 +12731,16 @@ void test_paged_runtime_destructor_releases_warm_d2h_ring() {
   std::vector<uint8_t> dst_host(bytes, 0u);
   {
     PagedRuntime rt(0);
-    HostTransferEngine::PageableD2hJob job;
-    job.object_id = 0;
-    job.seg_idx = 0;
-    job.dev_src = dev_src;
-    job.pageable_dst = dst_host.data();
+    D2hRing::Job job;
+    job.src = dev_src;
+    job.dst = dst_host.data();
     job.bytes = bytes;
-    std::vector<HostTransferEngine::PageableD2hJob> jobs;
+    std::vector<D2hRing::Job> jobs;
     jobs.push_back(std::move(job));
-    rt.transfer_engine().submit_pageable_d2h_batch(0, rt.lanes().stream(FenceStream::kD2H), std::move(jobs));
-    rt.transfer_engine().drain_d2h_ring();
-    EXPECT(rt.transfer_engine().d2h_ring_bytes() > 0);
+    D2hRing& ring = rt.transfer_engine().d2h_ring();
+    ring.submit(0, rt.lanes().stream(FenceStream::kD2H), std::move(jobs));
+    ring.drain();
+    EXPECT(ring.bytes() > 0);
     EXPECT(std::memcmp(dst_host.data(), src_host.data(), bytes) == 0);
     // Intentionally leave the D2H ring warm across ~PagedRuntime().
   }
@@ -14281,6 +14351,7 @@ int main() {
   run("test_r2_object_table_indexes_arena_resolve_and_sparse_host_release",
       test_r2_object_table_indexes_arena_resolve_and_sparse_host_release);
   run("test_object_table_weight_changes_and_totals", test_object_table_weight_changes_and_totals);
+  run("test_d2h_ring_packs_jobs_in_order", test_d2h_ring_packs_jobs_in_order);
   run("test_paged_runtime_destructor_releases_warm_d2h_ring",
       test_paged_runtime_destructor_releases_warm_d2h_ring);
   run("test_paged_kv_sync_tracks_decode_bindings_across_prefill_rebind",
