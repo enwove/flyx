@@ -40,9 +40,7 @@ plan::FreshPasses Generation::fresh_passes() const {
 
 int Generation::explicit_chunk() const {
   // The bench override belongs to this generation: lowering the engine's row buffers does not change its load options.
-  const int asked = req_.prefill_chunk_override > 0 ? req_.prefill_chunk_override : e_->options().prefill_chunk;
-  const int align = e_->prefill_align();
-  return asked > 0 ? std::max(align, asked / align * align) : 0;
+  return e_->explicit_chunk(req_.prefill_chunk_override);
 }
 
 void Generation::read_ahead(int pos) {
@@ -89,6 +87,13 @@ flyx_prefill_input Generation::prefill_input(const plan::PrefillPass& pass, int 
   in.set_rope_delta = delta_at(end, &in.rope_delta) ? 1 : 0;
   in.has_snap_rope_delta = delta_at(kept_at, &in.snap_rope_delta) ? 1 : 0;
   return in;
+}
+
+int Generation::launch_pass(flyx_plan* plan, const flyx_prefill_input& in, const flyx_gen_params* sample) {
+  e_->device_clock().begin_pass(&pass_, os::now_ms());
+  const int rc = api_->prefill_ex(plan, s_->seq(), &in, sample);
+  if (rc == 0) pass_.watched_ms = os::now_ms();
+  return rc;
 }
 
 bool Generation::prefill() {
@@ -148,7 +153,7 @@ bool Generation::prefill() {
     score_spec = {score_targets.data(), req_.score->top_logprobs, score_out.data()};
     in.score = &score_spec;
   }
-  const bool sample = pass.last && replies();
+  const bool sample = pass.last && req_.shows_output();
   int rc = 0;
   {
     // The next pass's bind compiles while this pass runs, reading this generation's plan and the allocator that
@@ -156,7 +161,7 @@ bool Generation::prefill() {
     // before the lock is let go.
     const exec::PlanAllocator::CompilingAhead compiling =
         unified_active_ && !pass.last ? compile_next_pass_ahead() : exec::PlanAllocator::CompilingAhead{};
-    rc = api_->prefill_ex(pass_plan, s_->seq(), &in, sample ? &g_ : nullptr);
+    rc = launch_pass(pass_plan, in, sample ? &g_ : nullptr);
   }
   if (resource_lock.owns_lock()) resource_lock.unlock();
   if (rc != 0) return refused("prefill_ex", rc);
@@ -179,8 +184,8 @@ bool Generation::prefill() {
 }
 
 void Generation::warm_lookup() {
-  if (replies() && e_->options().lookup && !e_->lookup_widths().empty() && !(req_.grammar && req_.grammar_reference) &&
-      e_->options().cycle.empty())
+  if (req_.shows_output() && e_->options().lookup && !e_->lookup_widths().empty() &&
+      !(req_.grammar && req_.grammar_reference) && e_->options().cycle.empty())
     s_->rounds().warm_lookup(s_->tokens());
 }
 
@@ -204,9 +209,19 @@ bool Generation::checkpoint_prompt_end(bool* oom) {
 bool Generation::settle_after_prompt() {
   // The touch table keeps what one pass of a size touched: a prompt that ran in several passes is no observation.
   const int new_rows = n_ - result_.usage.reused_tokens;
+  const bool whole = unified_active_ && new_rows > 0 && ran_ && ran_->rows == new_rows;
   if (unified_active_ && new_rows > 0)
-    e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, ran_ && ran_->rows == new_rows ? new_rows : 0);
-  return require_decode_home();
+    e_->ingest_router_hits(/*is_decode=*/false, /*mid_decode=*/false, whole ? new_rows : 0);
+  if (!req_.shows_output()) return require_decode_home();
+  // Only an uncut pass has the quoted transfers. Other replies still count in the workload.
+  plan::PromptTransfers prompt;
+  if (whole) {
+    const auto& p = unified_prefill_plan_;
+    if (bound_prompt_) prompt = *bound_prompt_;
+    else if (solved_pass_ && new_rows == solved_pass_->rows && p.ok && !p.manual_origin)
+      prompt = {new_rows, p.move_in_ms + p.exposed_transfer_ms, p.move_to_decode_ms};
+  }
+  return require_decode_home(nullptr, prompt);
 }
 
 bool Generation::finish_prefill() {
@@ -229,7 +244,9 @@ bool Generation::finish_prefill() {
     return ended(finish);
   }
   flyx_round_result r{};
+  const double asked_at = os::now_ms();
   if (const int rc = api_->read(s_->seq(), &r); rc != 0) return refused("read", rc);
+  e_->device_clock().found_done(pass_, asked_at, os::now_ms());
   flyx_token_logprob lps[FLYX_MAX_WIDE_ROWS]{};
   if (!read_round_logprobs(r, lps)) return false;
   end_prefill_timing();
@@ -239,6 +256,7 @@ bool Generation::finish_prefill() {
   // both find the same state after it, and their copies (the weights the prefill displaced; a slot's first use pins its
   // host memory, ~30 ms on the 27B) stay off the time to the first token.
   const bool more = deliver(r, req_.logprobs ? lps : nullptr);
+  note_shown();
   // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
   // them again. Transition to the canonical steady decode layout(n_) via the unified loop so its cost rides in
   // prefill_ms (off the unified loop there is no resource plan to publish).
@@ -485,14 +503,14 @@ bool Generation::unified_bound_prefill_pass(plan::PrefillPass* out, flyx_plan** 
   sched.next(out);  // its one pass
   unified_prefill_pass_shape_ = shape;
   solved_pass_.reset();  // no solve priced it: no sample (the bound layout's in-place reads are in its kernels)
-  unified_prefill_on_bound_ = true;
+  bound_prompt_ = plan::PromptTransfers{int(rows), e_->unified_planner().last_bound_pass_stage().routed_ms, 0.0};
   if (e_->options().verbose) log_bound_pass(int(rows));
   *pass_plan = handle;
   return true;
 }
 
 void Generation::log_bound_pass(int rows) const {
-  // Its pageable expert groups (bound_pass_stage.h): the routed ones staged layer by layer, as priced.
+  // Its pageable expert groups (price_bound_pass_stage): the routed ones staged layer by layer, as priced.
   const plan::BoundPassStagePrice& st = e_->unified_planner().last_bound_pass_stage();
   char staged[256] = "";
   if (st.layers > 0)
@@ -510,7 +528,7 @@ void Generation::log_bound_pass(int rows) const {
 }
 
 void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms) {
-  if (!unified_active_ || unified_prefill_on_bound_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
+  if (!unified_active_ || bound_prompt_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
   // A sample is this pass's alone: another generation's kernels and copies would run inside its windows (and could
   // replace the backend's last-pass telemetry), so a shared device gives none.  The host clock (elapsed_ms) is never
   // taken for device time: without the backend's separated event windows nothing here is identifiable.
@@ -542,7 +560,7 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
                       places(interfaces::ObjectLocation::host_read);
   // The one pass a one-pass solve priced: its walk's in-place reads are this pass's own, taken once.
   if (solved_pass_ && pos_begin == solved_pass_->pos && rows == solved_pass_->rows)
-    m.host_read_bytes = std::exchange(solved_pass_, std::nullopt)->host_read_bytes;
+    m.host_read_bytes = solved_pass_->host_read_bytes;
   // Every window as the backend separated it; HardwareSpeeds::ingest decides which ran their resource alone.
   m.h2d_bytes = pt.h2d_bytes;
   m.h2d_ms = pt.h2d_ms;

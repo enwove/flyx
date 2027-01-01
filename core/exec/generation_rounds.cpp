@@ -125,12 +125,10 @@ bool single_allowed_token(const std::vector<uint32_t>& mask, int32_t vocab) {
 
 void Generation::begin_rounds(bool more) {
   decoding_ms_ = os::now_ms();
-  decode_alone_ = e_->generations() == 1 && !memory_moved_;
-  decode_generation_epoch_ = e_->generation_epoch();
-  decode_prices_epoch_ = e_->round_prices_epoch();
 
-  // Rounds.  Which one to launch, and how many may be in flight, is the
-  // session's RoundChooser's to say (core/speculation/chooser.h).
+  // Rounds.  Which one to launch is the session's RoundChooser's to say
+  // (core/speculation/chooser.h); whether one goes out behind another, the
+  // planner's (in_flight_limit).
   RoundChooser& rounds = s_->rounds();
   // Bit-exact output hides a chooser running on stand-in costs (all widths 1.0 ms: every round the widest), so fail
   // loudly in debug builds where the load did not time the rounds it may choose (Engine::time_load_rounds).
@@ -140,8 +138,8 @@ void Generation::begin_rounds(bool more) {
     std::vector<int> trained_chains(size_t(std::max(e_->model().drafters(), 0)));
     for (size_t d = 0; d < trained_chains.size(); ++d) trained_chains[d] = e_->model().block_drafts(int(d));
     rounds.configure(&e_->widths(), &e_->round_drafters(), &e_->round_ms(), &e_->lookup_widths(), &e_->round_trunks(),
-                     &e_->lookup_ms(), &e_->adaptive_checkpoints(), e_->round_tokens(), e_->round_costs(),
-                     e_->lookup_costs(), &trained_chains);
+                     &e_->lookup_ms(), &e_->adaptive_checkpoints(), e_->round_tokens(), &e_->round_costs(),
+                     &e_->lookup_costs(), &trained_chains);
   }
   // The reference for grammar tests masks every round's first token, one round at a time.
   every_ = req_.grammar && req_.grammar_reference;
@@ -155,6 +153,8 @@ void Generation::begin_rounds(bool more) {
   sync_device_stops();
   in_flight_ = 0;
   read_ms_ = 0;
+  decide_anew();
+  tokens_until_shown_ = e_->unified_planner().reply_estimates().tokens_until_shown;
   trace_read_ms_ = 0;
   launching_ = more;
   if (s_->disk_cache()) next_disk_stage_ = (int64_t(n_) / kAnchorTokens + 1) * kAnchorTokens;
@@ -224,15 +224,9 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
   flyx_gen_params params{};
   flyx_plan* plan = nullptr;
   prepare_round(&round, masked, again, &params, &plan);
-  auto graph_captures = [&]() -> uint64_t {
-    if (!api_->graph_stats || !s_->seq()) return 0;
-    flyx_graph_stats gs{};
-    return api_->graph_stats(s_->seq(), &gs) == 0 ? gs.captured : 0;
-  };
-  const uint64_t captures_before = graph_captures();
-  const double launching = os::now_ms();  // the launch's own time is the round's (a backend may run it there)
-  LaunchedRound went{round, kUntimed, static_cast<int>(s_->tokens().size()), in_flight_ == 0, 0};
-  int launch_rc = 0;
+  const double launching = os::now_ms();
+  LaunchedRound went{round, {}, static_cast<int>(s_->tokens().size()), in_flight_ == 0};
+  RoundLaunch call;
   {
     std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
     if (unified_active_) {
@@ -251,17 +245,50 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
       e_->note_resource_phase(prep.phase);
     }
     went.epoch = e_->generation_epoch();
-    launch_rc = api_->launch(plan, s_->seq(), &params);
+    flyx_seq* const seq = s_->seq();
+    call = launch_round_of(*e_, &seq, 1, [&] { return api_->launch(plan, seq, &params); });
   }
-  if (launch_rc != 0) return refused("launch", launch_rc);
-  // A launch that captured its round's graph held the host while the round in flight ran out (that one is not timed);
-  // its own round starts on the device as the launch returns, the capture done.
-  const bool captured_graph = graph_captures() != captures_before;
-  if (captured_graph && in_flight_ > 0) read_ms_ = 0;
-  if (alone_ && !batched_) went.ms = captured_graph ? os::now_ms() : launching;
-  launched_[in_flight_++] = went;
-  result_.adaptive_rounds += params.stop_policy != nullptr;  // as launched(): the adaptive plan's rounds
+  if (call.rc != 0) return refused("launch", call.rc);
+  // A capture can also hold the host past the end of the round ahead.
+  if (call.job.captured && in_flight_ > 0) read_ms_ = 0;
+  if (!call.job.captured && alone_ && !batched_ && e_->generations() == 1) {
+    // With the device this generation's alone, the round begins now or as the round ahead ends by its price.
+    if (in_flight_ == 0)
+      went.began_ms = launching;
+    else if (launched_[0].began_ms > 0) {
+      const LaunchedRound& ahead = launched_[0];
+      went.began_ms = std::max(launching, ahead.began_ms + s_->rounds().price(ahead.round, ahead.at));
+    }
+    const plan::UnifiedPlanner& planner = e_->unified_planner();
+    if (turn_from_ms_ > 0) planner.note_host_turn(launching - turn_from_ms_);
+    // The read of the round ahead waits for this launch only where that round has ended by the time it returns, and
+    // only from its end on.
+    if (in_flight_ > 0 && went.began_ms > 0) {
+      const double held_ms = device_ready() ? std::max(0.0, os::now_ms() - went.began_ms) : 0.0;
+      planner.note_read_late(e_->plan_allocator().decode_ring(), round.drafter >= 0,
+                             held_ms / s_->rounds().price(round, went.at));
+    }
+  }
+  went.job = call.job;
+  record_launch(went);
   return true;
+}
+
+void Generation::record_launch(const LaunchedRound& went) {
+  if (in_flight_ > 0) e_->device_clock().kept_pace(&launched_[0].job, went.job);
+  result_.rounds_behind += in_flight_ > 0;
+  result_.adaptive_rounds += went.round.adaptive;
+  launched_[in_flight_++] = went;
+  decide_anew();
+}
+
+long Generation::chain_plan(int drafter, int drafts) const {
+  const auto& ws = e_->widths();
+  const auto& ds = e_->round_drafters();
+  const auto& tr = e_->round_trees();
+  for (size_t i = 0; i < ws.size(); ++i)
+    if (ds[i] == drafter && ws[i] == drafts && !tr[i]) return long(i);
+  return -1;
 }
 
 // The plan whose work a round's result is: its own; an adaptive round's, its drafter's chain of the drafts it verified
@@ -269,23 +296,58 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
 // round, so it teaches neither plan's cost).
 long Generation::ran_as(const RoundChoice& was, const flyx_round_result& r) const {
   if (!was.adaptive) return long(was.index);
-  const auto& ws = e_->widths();
-  const auto& ds = e_->round_drafters();
-  const auto& tr = e_->round_trees();
-  for (size_t i = 0; r.n_drafts > 0 && i < ws.size(); ++i)
-    if (ds[i] == was.drafter && ws[i] == r.n_drafts && !tr[i]) return long(i);
-  return -1;
+  return r.n_drafts > 0 ? chain_plan(was.drafter, r.n_drafts) : -1;
 }
 
-// The chooser's (RoundChooser::in_flight_limit), and one where every round's first token is masked
-// (GenerateRequest::grammar_reference), and one before the client has been shown the reply's first output where the
-// decode layout carries a dense ring (PlanAllocator::decode_ring).  A round's launch there keeps pace with the device's
-// progress through the round ahead, so the round ahead is read only once the one behind it has been issued, a round
-// late: until the reply's first output, that read is what the client waits for.  Past it the second round in flight
-// keeps the device busy through the host's turn between two rounds.
+void Generation::note_shown() {
+  if (!shown_noted_ && shown()) {
+    shown_noted_ = true;
+    e_->unified_planner().note_first_shown(emitted_);
+  }
+  if (unified_active_ && e_->unified_planner().weighing_due({.ended = ended(),
+                                                             .replan_due = unified_replan_due_,
+                                                             .move_waits = move_waits_,
+                                                             .first_output_shown = shown_noted_}))
+    unified_replan_due_ = rehome_for_move_ = true;
+}
+
+bool Generation::ended() const {
+  return finish_ || emitted_ >= max_new_ || (phase_ == Phase::kRounds && !launching_);
+}
+
 int Generation::in_flight_limit() const {
-  if (every_ || (!shown() && e_->plan_allocator().decode_ring())) return 1;
-  return s_->rounds().in_flight_limit();
+  if (in_flight_ == 0) return 1;
+  if (in_flight_ >= FLYX_MAX_IN_FLIGHT) return FLYX_MAX_IN_FLIGHT;
+  if (behind_limit_ == 0) behind_limit_ = decide_behind();
+  return behind_limit_;
+}
+
+// The planner's choice on this reply's facts.
+int Generation::decide_behind() const {
+  plan::LaunchState at{.masks_every_round = every_,
+                       .first_output_shown = shown(),
+                       .decode_ring = e_->plan_allocator().decode_ring(),
+                       .objective = objective_,
+                       .host_turn_ms = batched_ ? host_turn_ms_ : 0.0,
+                       .in_step_weight = batched_ ? in_step_weight_ : 0.0};
+  s_->rounds().quote_behind(launched_[0].round, first_output_wait(), &at);
+  return e_->unified_planner().in_flight_limit(at).limit;
+}
+
+void weigh_in_step(const std::vector<Generation*>& in_step, const plan::HostTurn& turn) {
+  double weight = 0;
+  for (const Generation* g : in_step) weight += g->ms_weight();
+  for (Generation* g : in_step) g->set_in_step(turn.timed() ? turn.ms() : 0.0, weight - g->ms_weight());
+}
+
+plan::FirstOutputWait Generation::first_output_wait() const {
+  plan::FirstOutputWait wait{.left = std::max(1, max_new_ - emitted_)};
+  if (shown()) return wait;
+  wait.weight = objective_.first_output_weight;
+  wait.tokens = plan::tokens_to_show(tokens_until_shown_, emitted_);
+  const plan::InFlightTimes times = e_->unified_planner().in_flight_times(false, false);  // the turn alone: one for all
+  wait.turn_ms = times.turn_among(batched_ ? host_turn_ms_ : 0.0);
+  return wait;
 }
 
 bool Generation::round_ready() const {
@@ -296,7 +358,7 @@ bool Generation::round_ready() const {
 bool Generation::round_candidates(std::vector<RoundCandidate>* out) {
   if (!round_ready()) return false;
   sync_device_stops();
-  s_->rounds().candidates(s_->tokens(), in_flight_, out);
+  s_->rounds().candidates(s_->tokens(), in_flight_, out, first_output_wait());
   if (g_.accept_min_p > 0.f || g_.accept_typical > 0.f)
     for (auto& c : *out) c.batchable = false;  // relaxed acceptance runs alone (launch_batch)
   return !out->empty();
@@ -317,7 +379,7 @@ bool Generation::round(bool wait, bool* busy) {
   bool launched = false;
   if (!batched_ && round_ready()) sync_device_stops();
   while (!batched_ && round_ready()) {
-    if (!launch(s_->rounds().next(s_->tokens(), in_flight_), every_, false)) return false;
+    if (!launch(s_->rounds().next(s_->tokens(), in_flight_, first_output_wait()), every_, false)) return false;
     launched = true;
   }
   if (in_flight_ == 0 && batched_ && launching_) {
@@ -341,6 +403,7 @@ bool Generation::round(bool wait, bool* busy) {
   const int bad = rejected(read.r, again);
   if (bad >= 0) return choose_again(read.r, bad, lps);
   if (!deliver(read.r, lps) || read.r.stopped) launching_ = false;
+  note_shown();
   if (launching_ && next_disk_stage_ && s_->state_pos() >= next_disk_stage_) stage_due_ = true;
   if (launching_ && unified_active_) check_home();
   return true;
@@ -349,6 +412,7 @@ bool Generation::round(bool wait, bool* busy) {
 // All the device's rows have now been read and checked against the grammar. Only published tokens
 // enter the staged prefix, excluding output held for a stop string and rounds after the reply ended.
 void Generation::stage_reply() {
+  decide_anew();
   const int pos = s_->state_pos();
   if (launching_ && !cancelled() && pos >= next_disk_stage_ && size_t(pos) <= size_t(n_) + reply_.published())
     s_->take_checkpoint(s_->tokens(), pos, false, Session::Anchor::Staging, false, media());
@@ -356,29 +420,38 @@ void Generation::stage_reply() {
   stage_due_ = false;
 }
 
-// The oldest round in flight, read, and what it cost where the clock tells it (RoundCosts::observe), the device this
-// generation's alone from its launch on: launched behind the round read last (two in flight), the time since that read,
-// its share of the reply's time with the host's part; launched with none in flight (one in flight: a lookup round,
-// every round while lookup drafts, and a layout with a dense ring's rounds before the reply's first output), the time
-// from its launch.  Not the first round read since the rounds began or the device was shared (read_ms_ 0): what ran
-// before may still have been on the device; nor where another generation of the engine's began or ended since its
-// launch, or runs now (sessions generating at once through the C API).
+// A round launched behind another takes the time between their reads, including the host's part. A round launched
+// alone takes the time from its launch. Skip the first read since the rounds began or the device was shared: earlier
+// work can still be running. The generation epoch also excludes a session that began or ended while this round ran.
 bool Generation::read_round(ReadRound* out) {
   out->was = launched_[0];
   const LaunchedRound& was = out->was;
-  const bool behind = read_ms_ > 0 && was.ms < read_ms_;
-  const bool idle = read_ms_ > 0 && was.idle && was.ms < kUntimed;
-  const bool timed = alone_ && !batched_ && (behind || idle);
+  const bool behind = read_ms_ > 0 && was.job.launched_ms < read_ms_;
+  const bool idle = read_ms_ > 0 && was.idle;
+  const bool timed = alone_ && !batched_ && !was.job.captured && (behind || idle);
+  const double asked_at = os::now_ms();
   if (const int rc = api_->read(s_->seq(), &out->r); rc != 0) return refused("read", rc);
   if (!read_round_logprobs(out->r, out->logprobs)) return false;
   const double read_at = os::now_ms();
+  out->device_ms = e_->device_clock().found_done(was.job, asked_at, read_at);
+  if (memory_moved_) out->device_ms.reset();  // time waiting on displaced pages is not the layout's
+  // The round behind began as this one ended: by now, and, this one launched behind another itself, about as long after
+  // it began as the two reads lie apart, however late a launch held both.
+  if (in_flight_ > 1 && launched_[1].began_ms > 0) {
+    LaunchedRound& next = launched_[1];
+    const double ended = behind && was.began_ms > 0 ? was.began_ms + (read_at - read_ms_) : next.began_ms;
+    next.began_ms = std::max(next.job.launched_ms, std::min(ended, read_at));
+  }
   std::copy(launched_ + 1, launched_ + in_flight_, launched_);
   --in_flight_;
-  out->ran = was.round.lookup ? long(was.round.index) : ran_as(was.round, out->r);
+  out->ran = ran_as(was.round, out->r);
   const bool unshared = e_->generations() == 1 && e_->generation_epoch() == was.epoch;
-  if (timed && unshared && out->r.n_tokens > 0) out->took_ms = read_at - (behind ? read_ms_ : was.ms);
+  if (timed && unshared && out->r.n_tokens > 0)
+    out->took_ms = read_at - (behind ? read_ms_ : was.job.launched_ms);
   out->interval_ms = read_at - (trace_read_ms_ > 0 ? trace_read_ms_ : decoding_ms_);
   read_ms_ = read_at;
+  decide_anew();
+  turn_from_ms_ = read_at;
   trace_read_ms_ = read_at;
   return true;
 }
@@ -386,10 +459,8 @@ bool Generation::read_round(ReadRound* out) {
 bool Generation::learn_cost(const ReadRound& read) {
   const RoundChoice& was = read.was.round;
   if (read.took_ms <= 0 || read.ran < 0 || !was.measures_fixed_cost(e_->model(), read.r.n_drafts)) return false;
-  RoundCosts* const costs = was.lookup ? e_->lookup_costs() : e_->round_costs();
-  if (!costs) return false;
-  costs->observe(size_t(read.ran), read.was.at, read.took_ms);
-  return true;
+  RoundCosts& costs = was.lookup ? e_->lookup_costs() : e_->round_costs();
+  return costs.observe(size_t(read.ran), read.was.at, read.took_ms);
 }
 
 void Generation::count_round(const ReadRound& read) {
@@ -402,8 +473,7 @@ void Generation::count_round(const ReadRound& read) {
   ++u.rounds;
   u.accepted_drafts += r.n_accepted;
   u.drafted += drafted;
-  if (unified_active_ && read.took_ms > 0.0)
-    unified_record_decode_metrics(1 + std::max(0, drafted), read.was.at, read.took_ms);
+  unified_record_decode_metrics(1 + drafted, read.was.at, read.took_ms);
   if (req_.on_round) req_.on_round(drafted, r.n_accepted);
   if (req_.on_round_detail)
     req_.on_round_detail({drafted + 1, drafted, r.n_accepted, r.n_tokens, plan, read.took_ms, read.interval_ms});
@@ -411,19 +481,27 @@ void Generation::count_round(const ReadRound& read) {
     if (of->size() <= i) of->resize(i + 1);
     (*of)[i] += n;
   };
+  read_.keep(0.0);
+  read_.tokens = r.n_tokens;
+  read_.ms = read.device_ms.value_or(0.0);
   if (was.lookup) {
     ++result_.lookup_rounds;
     result_.lookup_accepted += r.n_accepted;
-    count(&decoded_.lookup_rounds, was.index, 1.0);
-    decoded_.lookup_tokens += r.n_tokens;
-    return;
+    count(&read_.lookup_rounds, was.index, 1.0);
+    read_.lookup_tokens = r.n_tokens;
+  } else {
+    if (was.drafter >= 0) count(&result_.drafter_rounds, size_t(was.drafter), 1);
+    const size_t ran = read.ran >= 0 ? size_t(read.ran) : was.index;
+    count(&result_.round_choices, ran, 1);
+    count(&result_.round_accepted, ran, r.n_accepted);
+    // A round that verified none of its block is counted by the chain it drafted (its widest checkpoint).
+    if (was.adaptive && r.n_drafts <= 0)
+      count(&read_.stopped, size_t(chain_plan(was.drafter, was.width)), 1.0);
+    else
+      count(&read_.rounds, ran, 1.0);
+    read_.round_tokens = r.n_tokens;
   }
-  if (was.drafter >= 0) count(&result_.drafter_rounds, size_t(was.drafter), 1);
-  const size_t ran = read.ran >= 0 ? size_t(read.ran) : was.index;
-  count(&result_.round_choices, ran, 1);
-  count(&result_.round_accepted, ran, r.n_accepted);
-  count(&decoded_.rounds, ran, 1.0);
-  decoded_.round_tokens += r.n_tokens;
+  e_->unified_planner().round_read(read_, emitted_, read.device_ms.has_value());
 }
 
 void Generation::tell_chooser(const ReadRound& read, bool costs_learned) {
@@ -455,12 +533,16 @@ bool Generation::choose_again(const flyx_round_result& r, int bad, const flyx_to
   head.n_tokens = bad;
   head.stopped = 0;
   const bool more = deliver(head, lps);
+  note_shown();
   for (int k = 0; k < in_flight_; ++k) {  // the rounds behind it ran on what is now undone
     flyx_round_result behind{};
+    const double asked_at = os::now_ms();
     if (const int rc = api_->read(s_->seq(), &behind); rc != 0) return refused("read", rc);
+    e_->device_clock().found_done(launched_[k].job, asked_at, os::now_ms());
     s_->record(behind, launched_[k].round.lookup ? -1 : static_cast<int>(launched_[k].round.index));
   }
   in_flight_ = 0;
+  decide_anew();
   if (const int rc = api_->rewind(s_->seq(), at, s_->tokens()[size_t(at)]); rc != 1)
     return refused("grammar rollback", rc, "outside the window");
   s_->rolled_back(at);
@@ -491,11 +573,6 @@ bool Generation::finish_up() {
   result_.stop_string = reply_.stop_string();
   flyx_usage& u = result_.usage;
   u.decode_ms = os::now_ms() - decoding_ms_;
-  // The rounds' wall time where this generation decoded them alone (no other began or ended meanwhile) in the layout it
-  // began them in: what they took there, all of them, the clock's untimed rounds too.
-  if (decode_alone_ && u.rounds > 0 && e_->generation_epoch() == decode_generation_epoch_ &&
-      e_->round_prices_epoch() == decode_prices_epoch_)
-    decoded_.ms = u.decode_ms;
   if (memory_moved_) {  // rounds that waited for the pages Windows moved
     forget_round_times();
     s_->rounds().forget_ratios();
@@ -514,7 +591,7 @@ bool Generation::finish_up() {
 }
 
 void Generation::unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms) {
-  if (!unified_active_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
+  if (!unified_active_ || !(elapsed_ms > 0.0)) return;
   // Sampling is decided first, once per round: the rounds not sampled (>= 99%) pay nothing below.
   if (!unified_loop_.sample_decode_round(elapsed_ms)) return;
   plan::ExecutionMetrics m;

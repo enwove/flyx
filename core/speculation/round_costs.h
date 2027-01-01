@@ -54,13 +54,17 @@ class RoundCosts final : public RoundCostModel {
 
   // Start from base_ms[i] at a context of `at` tokens. narrower[i] is the same drafter's next narrower
   // chain, or for a tree its widest chain no wider than the trunk (-1, or null: none).
-  void reset(const std::vector<double>& base_ms, int at, const std::vector<int>* narrower = nullptr);
+  // With learns disabled, observations never change the load prices.
+  void reset(const std::vector<double>& base_ms, int at, const std::vector<int>* narrower = nullptr, bool learns = true);
   size_t size() const;
+  double load_ms(size_t round) const override;
   double cost(size_t round, int context) const override;
-  // Whether a round has been read (its observations weigh at least one round's).
+  // Whether a round has been read (its observations weigh at least one round's).  Costs that learn nothing have
+  // nothing to probe (RoundCostModel::learned): true.
   bool learned(size_t round) const override;
-  // Round `round`, launched at a context of `context` tokens, took `ms` (the clock between two reads).
-  void observe(size_t round, int context, double ms);
+  bool learns() const;
+  // True if the reading for this round at its launch context entered the fit.
+  bool observe(size_t round, int context, double ms);
   // A mid-decode layout change (an expert rebalance, a decode bucket's publish) moved what every round costs: the
   // observations are forgotten (learned() false: the controller reads the rounds again, a stale sample locks out no
   // width). Keep the measured growth unless a shorter fit still owes most of its slope to the prior.
@@ -90,6 +94,7 @@ class RoundCosts final : public RoundCostModel {
   std::vector<Line> lines_;
   double untimed_ = 1.0;  // an untimed round's price until it is read (reset())
   int at_ = 0;
+  bool learns_ = true;
 };
 
 }  // namespace flyx

@@ -83,9 +83,7 @@ inline SmallModel small_model(int prompt_rows = 0) {
     read(st, x.kv[l]);
     if (prompt_rows == 0) continue;
     read(st, x.row_values);
-    WorkspaceOp op;
-    op.bytes = kWorkspaceBytes + uint64_t(prompt_rows) * kWorkspaceRowBytes;
-    st.workspace_ops.push_back(op);
+    st.workspace_bytes = kWorkspaceBytes + uint64_t(prompt_rows) * kWorkspaceRowBytes;
   }
   read(step(StepKind::head, -1), x.head);
   return x;

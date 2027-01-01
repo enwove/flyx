@@ -3014,7 +3014,7 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
     k_gdp_conv_prep(const float* __restrict__ mixed, int ld_mixed, const float* __restrict__ b,
                     const float* __restrict__ a, int ld_ba, const float* __restrict__ conv_w, float* __restrict__ win,
                     size_t win_stride, int win_sel, int win_out_sel, GdnDims d, float* __restrict__ B,
-                    interfaces::op_sizing::GdpPackedLayout packed,
+                    GdpPackedLayout packed,
                     const float* __restrict__ A_log, const float* __restrict__ dt_bias, const DevParams* P, int rows,
                     int r_step, int snap_sel, int snap_row) {
   pdl_trigger();

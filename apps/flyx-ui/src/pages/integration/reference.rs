@@ -550,6 +550,7 @@ const LOAD_FIELDS: Rows = &[
     ("drafter, speculative", "<code>mtp</code> | <code>dflash2</code> | <code>dflash</code> | <code>dspark</code> | <code>dspine</code> | <code>eagle4</code> | <code>all</code> | <code>none</code>; <code>false</code> for plain decoding"),
     ("kv, kv_ram, kv_gpu", "as <code>--kv</code>, <code>--kv-ram</code> (GB or <code>\"auto\"</code>), <code>--kv-gpu</code> (positions, or <code>\"auto\"</code>: as many as fit, whatever the server's flag; left out or <code>null</code>: the server's own)"),
     ("vram_reserve, ram_reserve", "as <code>--vram-reserve</code>, <code>--ram-reserve</code> (GB to leave free, <code>0</code> for minimum/all, or <code>\"auto\"</code>)"),
+    ("workload, first_output_weight", "as <code>--workload</code>, <code>--first-output-weight</code> (a number, or <code>\"auto\"</code>: the workload's own, whatever the server's flag); left out or <code>null</code>: the server's own"),
     ("name", "the model id the API reports"),
     ("lora", "a LoRA adapter beside the model, as <code>--lora</code>: a PEFT folder or a Hub name (<code>org/name</code>, <code>org/name:FOLDER</code>); <code>null</code> for none"),
 ];
@@ -562,6 +563,7 @@ const FIELDS: &[(&str, &str, &str)] = &[
     ("tool_choice", "all", "calls are held to the tools' JSON schemas whenever tools are offered"),
     ("response_format, text.format, output_config.format", "all", "a JSON object, or JSON that matches a schema; with a tool call required (<code>tool_choice</code> <code>required</code>, <code>any</code>, <code>tool</code> or a named function), a 400"),
     ("accept_min_p, accept_typical", "chat", "FLYX's own, 0 to 1: relaxed acceptance of drafts. Lossy, off by default."),
+    ("workload, first_output_weight", "all", "who reads this reply, and what the wait for its first output weighs, as <code>--workload</code> and <code>--first-output-weight</code> say it for the load"),
     ("seed", "all", "one seed, the same tokens, with a drafter or without"),
 ];
 
@@ -599,6 +601,8 @@ const FLAGS: &[(&str, Rows)] = &[
     ("Engine", &[
         ("--ctx N|max", "context per session (default: <code>max</code> — the model's own, or the longest the GPU and host memory hold)"),
         ("--auto default|aggressive", "the precision flyx may give for speed or context where no setting below is named: only what was verified on this model at this context, or any small measured loss"),
+        ("--workload auto|chat|agent|batch", "who reads the replies: <code>chat</code>, a person reading the stream (the wait for the first output weighs 10 beside the whole reply's time); <code>agent</code>, a program that takes the whole reply; <code>batch</code>, work run for its throughput (the wait in the queue not counted); <code>auto</code> (default), a streamed reply as <code>chat</code>, one returned whole as <code>agent</code>"),
+        ("--first-output-weight X", "what the wait for the first output weighs beside the whole reply's time, 0 to 1e6 (default: the workload's own)"),
         ("--kv fp8|nvfp4|16", "the K/V cache: fp8 holds twice the context of 16, llama.cpp's binary16; nvfp4 is 4-bit K/V (about 0.58x fp8, CUDA standard attention only); --auto's choice where it is not named"),
         ("--kv-ram GB|auto", "host memory for the K/V past the GPU's part (auto; 0: the context shrinks to fit the GPU)"),
         ("--kv-gpu N", "at most N tokens' K/V on the GPU, the rest in host memory"),

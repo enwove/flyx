@@ -61,6 +61,14 @@ class PrefixCache {
     bool refused_memory = false;
     // With pressure: the session's bill (device, host) and what could be had for it (free, and the sessions at rest).
     uint64_t need_device = 0, need_host = 0, room_device = 0, room_host = 0;
+    // The conversation the request comes for, by how recently a request came for each of `ranked` (1: the last one's;
+    // 0: it begins a new one), also where its state has left its slot: what plan::ConversationReturns counts.
+    int came_for = 0, ranked = 0;
+    uint64_t last_used = 0;  // that conversation's last use (0: a new one)
+    // Set before acquire: the request gives no reply (GenerateRequest::shows_output), it prepares its prompt.
+    bool prepares = false;
+    // The request goes on with a prompt that the last request of all only prepared: one arrival, the two of them.
+    bool goes_on = false;
     bool park = false;  // save the displaced conversation once the incoming prompt is known
     std::string key;    // the request's session key (empty: none), as history() was given it
     // Where a request with a key went: a slot its key last ran (continued, grown or reused), another key's slot
@@ -121,6 +129,9 @@ class PrefixCache {
   // The conversations at rest beside `keep`, the least recently used first; before them the reserved session, where the
   // request does not take it itself (it has a `keep`).
   std::vector<Session*> at_rest(const Session* keep) const;
+  // The rank of the conversation at rest in `s` once the request `choice` is of (history()) is admitted, whose own is
+  // 1: past every rank for the reserved session, which holds none.
+  int rank_beside(const Session* s, const Choice& choice) const;
   // Parks the first `n` of at_rest(keep): the device memory they hold goes to the weights.  A new conversation (no
   // `keep`) of `capacity` positions takes the slot of one of them over (choice->place, taken_over's), so that its
   // session is not made, and what the two share is not run, again.  `restore` as release_idle_prefix.
@@ -135,8 +146,23 @@ class PrefixCache {
     std::unique_ptr<Session> s;
     uint64_t used = 0;
     int id = 0;
-    std::string owner;  // the session key of the request it last ran (empty: none)
+    std::string owner;      // the session key of the request it last ran (empty: none)
+    bool prepared = false;  // that request only prepared its prompt (Choice::prepares)
   };
+  // A conversation whose state has left its slot, as history() knows it again.  Followed until as many conversations as
+  // there are slots were come for since: by then its slot would have gone to another anyway.
+  struct Left {
+    uint64_t used = 0;  // its slot's, as the next two
+    std::string owner;
+    bool prepared = false;
+    std::string text;
+    std::vector<interfaces::RenderedImage> images;  // their hashes, without the bytes
+  };
+  // How recently a request came for the conversation of a use, among those in the slots and those that left.
+  int rank(uint64_t used) const;
+  void forget_oldest();        // of those that left, the ones past the last rank
+  void leaves(const Slot& s);  // the conversation in `s` leaves it
+  std::vector<Slot>::iterator free_slot(std::vector<Slot>::const_iterator s);  // the next slot
   // The memory sessions can still take.
   struct Room {
     uint64_t device = 0, host = 0, pageable = 0;
@@ -155,6 +181,7 @@ class PrefixCache {
   SnapshotStore* store_ = nullptr;
   uint64_t cache_limit_, cache_credit_;
   std::vector<Slot> slots_;
+  std::vector<Left> left_;
   DivergenceTable divergence_;
   CkptValueStats ckpt_stats_;
   uint64_t clock_ = 0;

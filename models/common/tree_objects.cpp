@@ -158,13 +158,14 @@ class ObjectWriter {
     object(id).prior_host_valid.push_back({begin, begin + bytes});
   }
 
-  // The session keeps a cache in tiers (KvHome::tiered) and its low-bit copy in its own memory: they never take the
-  // slots.  An arena home alone says nothing (the session's caches may still move to the slots).  A caller that wraps
-  // this builder and filters by home itself afterwards (Qwen4) keeps its own filtering.
+  // The session keeps a cache in tiers (KvHome::tiered) and its low-bit copy, or a cache's positions in host memory
+  // beside cells on the device (KvHome::hosted_qsa), in its own memory: they never take the slots.  An arena home alone
+  // says nothing (the session's caches may still move to the slots).
   bool in_slots(const UnfoldedVisit& uv) const {
-    const auto& g = in_.req.kv_geometry;
-    const bool tiered = g && uv.kv_cache >= 0 && g->cache_home[size_t(uv.kv_cache)] == interfaces::KvHome::tiered;
-    return !in_.paged_off && !tiered;
+    if (in_.paged_off) return false;
+    if (!in_.req.kv_geometry || uv.kv_cache < 0) return true;
+    const interfaces::KvHome home = in_.req.kv_geometry->cache_home[size_t(uv.kv_cache)];
+    return home != interfaces::KvHome::tiered && home != interfaces::KvHome::hosted_qsa;
   }
 
   void add_drafter_parts(TreeObjects& t) {

@@ -555,8 +555,6 @@ void test_hosted_prefill_cap() {
 constexpr int kHidden = 256;
 constexpr int kNkv = 2, kHeadDim = 64;
 
-std::vector<interfaces::WorkspaceOp> no_ws(int, bool) { return {}; }
-
 WeightBlock weight(const std::string& name, ObjectKind kind, uint64_t bytes) {
   WeightBlock wb;
   wb.name = name;
@@ -570,7 +568,7 @@ ModuleNode build_tree() {
   models::common::ModelTreeBuilder tb;
   ModuleNode root = tb.make_node("seq_geometry_synth", ModuleKind::model);
   root.dims.hidden = kHidden;
-  root.children.push_back(tb.make_embed(kHidden, 1024, 1ull << 20, FLYX_DT_GGML_Q8_0, no_ws));
+  root.children.push_back(tb.make_embed(kHidden, 1024, 1ull << 20));
   ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
   body.dims.hidden = kHidden;
   for (int p = 0; p < 2; ++p) {
@@ -579,34 +577,23 @@ ModuleNode build_tree() {
     layer.dims.hidden = kHidden;
     ModuleNode a = tb.make_node(lp + ".attn", ModuleKind::attention, p);
     a.dims.hidden = kHidden;
-    a.dims.n_heads = 4;
-    a.dims.n_kv = kNkv;
-    a.dims.head_dim = kHeadDim;
     a.weights.push_back(weight(lp + " attn dense", ObjectKind::dense_weights, 2ull << 20));
     interfaces::KvCache kv{};
     kv.n_kv = kNkv;
     kv.head_dim = kHeadDim;
     models::common::ModelTreeBuilder::add_kv_states(a, kv, /*attach_rebuildable_draft_2bit=*/false);
-    a.scratch_fn = no_ws;
     layer.children.push_back(std::move(a));
     ModuleNode mlp = tb.make_node(lp + ".mlp", ModuleKind::mlp, p);
     mlp.dims.hidden = kHidden;
-    mlp.dims.inter = 512;
     mlp.weights.push_back(weight(lp + " mlp dense", ObjectKind::dense_weights, 3ull << 20));
-    mlp.scratch_fn = no_ws;
     layer.children.push_back(std::move(mlp));
     body.children.push_back(std::move(layer));
   }
   root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(kHidden, 1024, 1ull << 20, /*tied=*/false, true, FLYX_DT_GGML_Q8_0, no_ws));
+  root.children.push_back(tb.make_head(kHidden, 1024, 1ull << 20, /*tied=*/false));
   ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
   dr.dims.hidden = kHidden;
-  dr.dims.n_heads = 4;
-  dr.dims.n_kv = kNkv;
-  dr.dims.head_dim = kHeadDim;
-  dr.dims.inter = 512;
   dr.dims.top_k = 4;
-  dr.dims.shared_inter = 1024;
   dr.weights.push_back(weight("drafter", ObjectKind::drafter_weights, 1ull << 20));
   root.children.push_back(std::move(dr));
   return root;

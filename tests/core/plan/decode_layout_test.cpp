@@ -201,6 +201,7 @@ void cache_misses_follow_the_experts() {
       w.speeds.dense_host_read_bytes_per_ms = 0;
       w.speeds.gather_overhead_ms = 0;
       if (drafter) {
+        w.req.work.speculation = true;
         auto& step = w.x.m->steps[1];
         step.kind = interfaces::StepKind::drafter_round;
         step.physical_layer = step.visit = -1;
@@ -220,6 +221,10 @@ void cache_misses_follow_the_experts() {
     const auto mixed = price();
     check(mixed.total_ms > expert.total_ms && std::abs(mixed.cached_miss_ms - expert.cached_miss_ms) < 1e-10,
           "dense and uncached reads add to the round, never to the cache misses");
+    if (drafter) {
+      s.req.work.draft_share = 0.0;
+      check(price().cached_miss_ms == 0.0, "a round that skips the drafter misses none of its experts");
+    }
   }
 }
 

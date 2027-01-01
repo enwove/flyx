@@ -4,7 +4,9 @@
 
 #include "backends/cuda/block_weights.h"
 #include "backends/cuda/kernels/attention_prefill.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
+#include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/regions/paged_pass_gather.h"
 #include "backends/cuda/runtime/checked_size.h"
@@ -70,8 +72,9 @@ MoeStageSpec moe_stage_spec(const flyx_bmodel* m, int R, bool prefill) {
   for (const Block& blk : m->blocks)
     if (const auto* e = std::get_if<MoeBlock>(&blk)) s.stage_whole_pass = s.stage_whole_pass || stage_pass_block(*e);
   s.nvfp4_pass_bf16 = nvfp4_pass_stage_bf16(m, R);
-  const int mode = m->opt.kernels.moe_nvfp4;
-  s.nvfp4_pass_a4 = prefill && n.moe_nvfp4 && R > FLYX_MAX_ROWS && mode >= 1 && !s.nvfp4_pass_bf16;
+  if (prefill && n.moe_nvfp4 && R > FLYX_MAX_ROWS && m->opt.kernels.moe_nvfp4 >= 1 && !s.nvfp4_pass_bf16)
+    s.a4_bytes = std::max(moe_a4_fast_bytes(R, m->hidden, /*terms=*/2),
+                          moe_a4_fast_bytes(R * n.moe_topk, n.moe_inter, /*terms=*/2));
   s.moe_mmq_inputs = n.moe_mmq_inputs;
   return s;
 }
@@ -233,7 +236,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, const Tak
     }
     // The experts' scores moe_prefetch guesses from, then the mixed rows moe_guess_scores reads the first of.
     b->moe_guess = f(size_t(n.moe_experts) + size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(H));
-    b->moe_gu_floats = size_t(ws_sizing::moe_pair_floats(R, n.moe_topk, n.moe_pair, /*prefill=*/false));
+    b->moe_gu_floats = moe_pair_floats(R, n.moe_topk, n.moe_pair, /*prefill=*/false);
     b->moe_gu = f(b->moe_gu_floats);
     b->moe_act = f(size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter));
     b->moe_sc.pairs = static_cast<int*>(alloc(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
@@ -474,17 +477,6 @@ bool gdp_packs(const flyx_bmodel* m, const GdnDims& gd) {
   return gd.updates > 1 && m->opt.fusion && gdn_chunk_takes(gd.one_update());
 }
 
-static_assert(sizeof(MoeTask) == ws_sizing::kMoeTaskBytes, "MoeTask size must match op_sizing::kMoeTaskBytes");
-static_assert(kMoeTaskClasses == ws_sizing::kMoeTaskClasses, "kMoeTaskClasses must match op_sizing");
-static_assert(kLoopGates == ws_sizing::kLoopControlGates, "kLoopGates must match op_sizing");
-static_assert(kLoraEarlyRows == ws_sizing::kLoraEarlyRows, "kLoraEarlyRows must match op_sizing");
-static_assert(kQ8Tiles == ws_sizing::detail::kQ8PrefillTiles, "kQ8Tiles must match op_sizing");
-static_assert(8 * kRoundCounts == ws_sizing::detail::kRoundPartsColumns, "kRoundCounts must match op_sizing");
-static_assert(kSideColumns == ws_sizing::detail::kSideStreamColumns, "kSideColumns must match op_sizing");
-static_assert(kPrefillSplits == ws_sizing::detail::kPrefillAttentionSplits, "kPrefillSplits must match op_sizing");
-static_assert(kRoundSplits == ws_sizing::detail::kRoundAttentionSplits, "kRoundSplits must match op_sizing");
-static_assert(kQsaDecodeSplits == ws_sizing::detail::kQsaDecodeSplits, "kQsaDecodeSplits must match op_sizing");
-
 PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind,
                                                  bool is_global, bool has_loop, int moe_experts) {
   const RowNeeds& n = m->need;
@@ -532,6 +524,10 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   spec.is_global = is_global;
   spec.has_loop = has_loop;
   spec.op_moe_experts = moe_experts;
+  spec.gemm_scratch = [](const PrefillWorkspaceSpec& s, int rows, int k_max) {
+    return scratch_bytes(rows, k_max, s.q8, s.f32_rows, s.glu, s.f32_rows, kPlanesStaged);
+  };
+  if (n.max_loop_rank > 0) spec.loop_scratch_row_floats = kLoopGates * loop_row_floats(n.max_loop_rank);
 
   const int s_rows = prefill_scratch_rows(kind, R, n.mtp, n.hc_streams);
   decode_once_stage_need(m, s_rows, &spec.decode_once_codes_bytes, &spec.decode_once_scales_bytes);
@@ -539,7 +535,9 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   if (kind == WorkspaceOpKind::moe || (kind == WorkspaceOpKind::generic && n.moe_experts > 0)) {
     const int mr = prefill_moe_rows(kind, R, n.moe_mxfp4);
     spec.moe_stage = moe_stage_spec(m, mr, /*prefill=*/true);
-    spec.moe_task_room = size_t(moe_task_room(m->opt.kernels.tuning, mr * n.moe_topk, n.moe_experts, mr));
+    spec.moe_tasks_bytes =
+        size_t(moe_task_room(m->opt.kernels.tuning, mr * n.moe_topk, n.moe_experts, mr)) * sizeof(MoeTask);
+    spec.moe_n_tasks_bytes = kMoeTaskClasses * sizeof(int);
   }
   if (kind == WorkspaceOpKind::rel_attn || kind == WorkspaceOpKind::generic) {
     spec.part_floats = prefill_part_floats(m, R, enclosing_rows);
@@ -548,8 +546,7 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
     const int Rg = std::max(R, gdn_chunk_rows());
     for (const GdnDims& gd : m->states.gdn) {
       if (gdp_packs(m, gd)) {
-        const size_t packed = ws_sizing::gdp_packed_layout(Rg, gd.nk, gd.nv, gd.dk, gd.dv, gd.updates).floats;
-        spec.gdp_pseudo_floats = std::max(spec.gdp_pseudo_floats, packed);
+        spec.gdp_pseudo_floats = std::max(spec.gdp_pseudo_floats, gdp_packed_rows(GdnBufs::pseudo(Rg, gd)).floats);
         continue;
       }
       const size_t set = GdnBufs::prefill(Rg, gd).floats();
@@ -583,7 +580,7 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
     // inflates which kernels target blocks pick.
     if (spec.kind != WorkspaceOpKind::drafter_context && lay.scratch_rows > FLYX_MAX_ROWS && spec.target_k_max > 0) {
       const int target_km =
-          std::min(lay.scratch_k_max, std::max(64, int(ws_sizing::round_up_64(spec.target_k_max))));
+          std::min(lay.scratch_k_max, std::max(64, round_up_64(spec.target_k_max)));
       const size_t t_bytes = scratch_bytes(lay.scratch_rows, target_km, spec.q8, spec.f32_rows, spec.target_glu,
                                            spec.f32_rows, kPlanesStaged);
       const Scratch ts = scratch_carve(reinterpret_cast<void*>(256), t_bytes, lay.scratch_rows, target_km, spec.q8,
@@ -731,15 +728,6 @@ size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_ro
 
 namespace {
 
-// Whether the target's HC block of `phase` runs in a prefill step of its own (regions/step_spans.h): the embedding's
-// step runs the HC EXPAND, the head's output_hc's COLLAPSE (an MTP drafter's COLLAPSE runs in its draft, not in a
-// step).
-bool hc_phase_in_step(const flyx_bmodel* m, int phase) {
-  for (size_t i = 0; i < m->blocks.size(); ++i)
-    if (const auto* h = std::get_if<HcBlock>(&m->blocks[i]); h && h->phase == phase && !m->of_drafter(i)) return true;
-  return false;
-}
-
 // A drafter whose context runs as a paged prefill step (regions/pass_steps.cpp is_paged_drafter_context).
 bool has_paged_drafter_context(const flyx_bmodel* m) {
   for (const Block& blk : m->blocks) {
@@ -763,78 +751,6 @@ size_t prefill_pass_workspace_bytes(const flyx_bmodel* m, int R) {
 int bound_pass_rows(const flyx_bmodel* m, int asked, int max_pass_rows) {
   if (!m->paged || asked <= 0 || max_pass_rows <= 0) return 0;
   return std::min(asked, max_pass_rows);
-}
-
-int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
-                              uint64_t* out_bytes) try {
-  if (!m || !out_bytes) return fail("prefill_workspace_minimum: null argument");
-  if (rows <= 0) return fail("prefill_workspace_minimum: rows must be positive");
-  if (enclosing_rows < 0) return fail("prefill_workspace_minimum: enclosing rows must not be negative");
-  if (step_kind < -1 || step_kind > FLYX_RES_STEP_DRAFTER_ROUND)
-    return fail("prefill_workspace_minimum: unknown step kind");
-  // Six of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
-  // other mode, model and width names 0 (the manifest stands).  Whether one applies is read from what the load
-  // settled (RowNeeds::load_q8, decode_once_from) in O(1); how much is the real carve of the step's ops at its rows
-  // (carve_prefill_workspace, the function the pass carves by), never an estimate.
-  // * The forced split attention: its partials span every row, where flash caps them at a round's rows plus its
-  //   split-KV bound (prefill_part_floats). A layer step names the widest carve at these rows over every op kind
-  //   (prefill_max_workspace_bytes): a manifest step does not say which of its ops is the attention's, so the
-  //   maximum is the one floor that covers the step holding it, at the price of also raising a layer step whose
-  //   widest op is another's. The embedding's and the head's steps name the generic carve of the HC EXPAND /
-  //   COLLAPSE they run (none without hyper-connections); a drafter's context carves the same under either
-  //   attention and names none.
-  // * 8-bit staging the load made (load_q8: hyper-connection projections made Q8_0, or a drafter's linears with
-  //   8-bit inputs beside a target without any: draft_weights=q8, auto beside GGML blocks, packed blocks kept as
-  //   stored): RowNeeds::q8 lands in every op's carve, so each step kind names the real carve of the ops it runs: a
-  //   layer step's widest as above, the embedding's and the head's their HC generic carve, the head's also its own
-  //   GEMM on the pass's last row (classify_node_workspace: a prefill head is arg0's one row), a drafter's paged
-  //   context its context carve.  A target with 8-bit inputs of its own names none for a drafter's: the generic
-  //   sizing has q8 from the target's activations already.
-  // * Decode-once weight staging (decode_once_stage_need), which no model's sizing knows, from the width the GPU's
-  //   tuning table first takes it for one of the model's matrices: every op's scratch at these rows holds it, so the
-  //   same kinds as load_q8 name their carve, the head's own one-row GEMM aside (decode-once never takes a round's
-  //   rows).  Below that width, on a GPU without such a rule, or under tuning=defaults, nothing.
-  // * NVFP4 experts' inputs staged as bf16 rows of the whole pass (nvfp4_pass_stage_bf16: moe_nvfp4=1, or 2 on a GPU
-  //   without sm_120a's FP4 tensor cores), where the models' sizing, which cannot see the GPU, quotes the FP4
-  //   planes and 256-row chunks of sm_120a (op_sizing::moe_stage_bytes): the stage lands in the carve of every op
-  //   that takes the MoE's scratch, so the same kinds as decode-once name their carve.
-  // * A gated delta product without the packed scan needs its float32 token set. An unfused scan also
-  //   holds every pseudo-row and its output. The layer and any HC generic steps need their actual carve.
-  // * Gateless MXFP4 experts' raw up rows (RowNeeds::moe_raw_up) in a pass past a round's rows: the models' sizing
-  //   quotes passes that stage the activations in 8 bits, which fusion=0, moe_mmq=0 and blocks=bf16
-  //   passes do not (gateless_passes_stage_up).  The rows land in the same carves as the token set, so the same kinds name theirs.
-  // -1 (any step) names the largest of its kinds' floors.
-  PrefillStepFloorPolicy policy;
-  policy.split_attention = m->opt.kernels.attention == kAttnSplit;
-  policy.load_q8 = m->need.load_q8;
-  policy.decode_once_from = m->need.decode_once_from;
-  policy.nvfp4_pass_bf16 = nvfp4_pass_stage_bf16(m, rows);
-  policy.has_hc_expand_step = !m->hc_static && hc_phase_in_step(m, FLYX_HC_EXPAND);  // a static one carves nothing
-  policy.has_hc_collapse_step = hc_phase_in_step(m, FLYX_HC_COLLAPSE);
-  policy.has_paged_drafter_context = has_paged_drafter_context(m);
-  policy.has_generic_drafter_context =
-      paged::paged_mtp_part_block(m) >= 0 || m->drafters.has(DrafterKind::kEagle4);
-  policy.gdp_token_set = m->need.gdp && std::any_of(m->states.gdn.begin(), m->states.gdn.end(), [&](const GdnDims& gd) {
-    return gd.updates > 1 && !gdp_packs(m, gd);
-  });
-  policy.moe_raw_up = m->need.moe_raw_up;
-  *out_bytes = compute_prefill_workspace_minimum(
-      rows, step_kind, policy, [&] { return uint64_t(prefill_max_workspace_bytes(m, rows, enclosing_rows)); },
-      [&] {
-        return uint64_t(carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::generic, true,
-                                                m->need.max_loop_rank > 0, m->need.moe_experts, nullptr, nullptr));
-      },
-      [&] {
-        return uint64_t(carve_prefill_workspace(m, 1, enclosing_rows, WorkspaceOpKind::head, true,
-                                                m->need.max_loop_rank > 0, m->need.moe_experts, nullptr, nullptr));
-      },
-      [&] {
-        return uint64_t(carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::drafter_context, false,
-                                                false, 0, nullptr, nullptr));
-      });
-  return 0;
-} catch (const std::exception& e) {
-  return fail_exception(e, "prefill_workspace_minimum: ");
 }
 
 void zero_workspace_counters(const Scratch& sc, cudaStream_t st) {

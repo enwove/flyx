@@ -364,7 +364,8 @@ class KvCache {
 // unbound tree keeps the static sizing).  `target_caches`: the target K/V caches the manifest declares objects for;
 // cache_home may name more (a model may keep some of its session's caches out of its manifest), never fewer, and
 // names none unknown.  The geometry holds at least the positions the request's own sizing asks (its context, a
-// round's headroom and a prefill's last row), and no round wider than its wide_rows.
+// round's headroom and a prefill's last row), no round wider than its wide_rows, and with a hosted cache no prefill
+// step of more rows than rows_cap (its ring of device cells: the backend runs a wider pass in pieces).
 inline std::string kv_geometry_refusal(const ManifestRequest& req, size_t target_caches) {
   if (!req.kv_geometry) return "";
   const SessionKvGeometry& g = *req.kv_geometry;
@@ -375,6 +376,14 @@ inline std::string kv_geometry_refusal(const ManifestRequest& req, size_t target
   if (req.phase == ManifestPhase::decode && req.round_rows > g.wide_rows) {
     return at + "a round of " + std::to_string(req.round_rows) + " rows is wider than its wide_rows " +
            std::to_string(g.wide_rows);
+  }
+  if (req.phase == ManifestPhase::prefill && g.has_hosted_cache()) {
+    int rows = req.pass_rows > 0 ? std::min(req.rows, req.pass_rows) : req.rows;
+    if (req.order == ManifestOrder::layer_by_layer && req.sub_rows > 0) rows = std::min(rows, req.sub_rows);
+    if (rows > g.rows_cap) {
+      return at + "a pass of " + std::to_string(rows) + " rows is wider than a hosted cache's ring (rows_cap " +
+             std::to_string(g.rows_cap) + ")";
+    }
   }
   int64_t need = KvCache::request_context_cap(req);
   if (req.phase == ManifestPhase::prefill) need = std::max<int64_t>(need, req.pos_begin + int64_t(req.rows));
@@ -534,11 +543,6 @@ struct PortDecl {
   ObjectScope scope = ObjectScope::pass;
 };
 
-// ---- scratch sizing hooks per leaf ----------------------------------------------------------
-
-using ScratchSizingFn = std::function<std::vector<WorkspaceOp>(int rows, bool prefill)>;
-using CarrySizingFn = std::function<uint64_t(int rows, bool prefill)>;
-
 // ---- module tree nodes ----------------------------------------------------------------------
 
 enum class ModuleKind : uint8_t {
@@ -581,13 +585,8 @@ struct ModuleNode {
   // Typed I/O ports declared on this module.
   std::vector<PortDecl> inputs;
   std::vector<PortDecl> outputs;
-  // Internal scratch (workspace ops) and intra-layer carry, computed from shared op-sizing functions.
-  ScratchSizingFn scratch_fn;
-  CarrySizingFn carry_fn;
   // Optional geometry metadata.
   LayerDims dims;
-  // model only: what the workspace its steps share is sized from, for a generator that sizes steps from the tree alone.
-  std::shared_ptr<const op_sizing::GenericWorkspaceDims> workspace;
 
   // Nested children in execution order.
   std::vector<ModuleNode> children;
@@ -615,8 +614,6 @@ struct ManifestGenOptions {
   // Emit prefill drafter_context steps before head steps (matches architectures whose prefill_program runs
   // add_contexts before HeadBlock, e.g. Qwen3.5/3.8; false = head before drafter_context for post-norm taps).
   bool drafter_context_before_head = false;
-  // Backend quantized a drafter's float weights to Q8_0 (e.g. draft_weights=q8), enabling Q8 GEMM scratch buffers.
-  bool force_q8_workspace = false;
   // What a drafter's pick through a head reads of it (flyx_backend_abilities::draft_pick_rows): > 0, the backend scans
   // a 1-bit copy of the head that the drafter's parts' bound bytes hold and scores this many of its rows for each row
   // drafted; 0, the whole head, once a pass.

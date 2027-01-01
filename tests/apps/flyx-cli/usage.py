@@ -85,17 +85,29 @@ for args, says in [(("run", model, "-p", "hello", "--frobnicate"), "unknown opti
                    (("serve", model, "--ui", "bogus"), "--ui expects auto, native, or none"),
                    (("serve", model, "--ui", "web"), "--ui expects auto, native, or none"),
                    (("serve", model, "--host", "0.0.0.0:3456"), "(--host 0.0.0.0 --port 3456)"),
-                   (("serve", model, "--host", "[::]:3456"), "(--host :: --port 3456)")]:
+                   (("serve", model, "--host", "[::]:3456"), "(--host :: --port 3456)"),
+                   (("run", model, "-p", "hello", "--workload", "bogus"),
+                    "--workload takes auto, chat, agent or batch, not 'bogus'"),
+                   (("serve", model, "--workload", "Chat"), "--workload takes auto, chat, agent or batch, not 'Chat'"),
+                   (("bench", model, "--workload"), "--workload needs a value"),
+                   (("run", model, "-p", "hello", "--first-output-weight", "-1"),
+                    "--first-output-weight -1: takes a number from 0 to 1e6"),
+                   (("serve", model, "--first-output-weight", "2000000"),
+                    "--first-output-weight 2000000: takes a number from 0 to 1e6"),
+                   (("bench", model, "--first-output-weight", "heavy"),
+                    "--first-output-weight heavy: takes a number from 0 to 1e6")]:
     rc, out, err = run(*args)
     assert rc == 2 and says in err and not out, (args, rc, out[:80], err[:300])
     assert err.count("\n") <= 2, (args, err)  # what is wrong, not the usage it would be lost in
 
 rc, out, err = run("--help")
 assert rc == 0 and "--resource-plan-file" in out and not err, (rc, out[:200], err[:200])
+assert "--workload W" in out and "--first-output-weight X" in out, out
 rc, out, err = run("run", "--help")
 assert rc == 0 and "--resource-plan-file" in out and not err, (rc, out[:200], err[:200])
 rc, out, err = run("serve", "--help")
 assert rc == 0 and "--ui MODE" in out and not err, (rc, out[:300], err[:200])
+assert "--workload W" in out and "--first-output-weight X" in out, out
 rc, out, err = run("bench", "--help")
 assert rc == 0 and not err, (rc, out[:200], err[:200])
 assert "--resource-plan-file" in out

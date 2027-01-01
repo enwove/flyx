@@ -22,19 +22,8 @@ using interfaces::StepContext;
 using interfaces::StepKind;
 using interfaces::ValidSpan;
 using interfaces::WeightBlock;
-using interfaces::WorkspaceOp;
 
 using sizing::u;
-
-// A drafter block's forward over its B rows, and their logits.
-std::vector<WorkspaceOp> drafter_round_workspace_ops(const ModuleNode& drafter) {
-  const auto& d = drafter.dims;
-  const uint64_t rows = u(d.top_k), heads = u(d.n_heads) * u(d.head_dim), inter = u(d.inter);
-  const uint64_t projected = std::max(u(d.n_heads + 2 * d.n_kv) * u(d.head_dim), 2 * inter);
-  const uint64_t row = 2 * u(d.hidden) + projected + std::max(heads, inter) + heads + u(d.hidden);
-  const uint64_t bytes = rows * row * sizeof(float) + rows * u(d.shared_inter) * sizeof(float);
-  return {{"drafter block", bytes, {{"drafter block", bytes}}}};
-}
 
 // The steps of one chunk.
 class StepWriter {
@@ -100,7 +89,6 @@ class StepWriter {
                 in_.pick_read_bytes(bytes_of(objects_.head), in_.head_rows(), block));
     }
     for (const int t : chunk_.taps) use_rows(st, t, ctx, Access::read);
-    st.workspace_ops = drafter_round_workspace_ops(node);
     m_.steps.push_back(std::move(st));
   }
 
@@ -110,7 +98,6 @@ class StepWriter {
     use_whole(st, objects_.embed, Access::read, tree_.embed_node->weights[0].read_in_place_bytes(ctx));
     use_rows(st, chunk_.hidden[0], ctx, Access::write);
     write_taps(st, 0, false, ctx);
-    if (tree_.embed_node->scratch_fn) st.workspace_ops = tree_.embed_node->scratch_fn(ctx.rows, in_.prefill);
     m_.steps.push_back(std::move(st));
   }
 
@@ -140,17 +127,6 @@ class StepWriter {
     write_taps(st, uv.visit + 1, false, ctx);
     if (objects_.gather >= 0) use_whole(st, objects_.gather, Access::read_write);
     if (objects_.ring >= 0) use_whole(st, objects_.ring, Access::read_write);
-
-    const ManifestHooks& hooks = in_.hooks;
-    st.workspace_ops = module_workspace(hooks.attn_workspace_ops, uv, uv.attn_node, ctx.rows);
-    for (WorkspaceOp& op : module_workspace(hooks.ffn_workspace_ops, uv, uv.ffn_node, ctx.rows)) {
-      st.workspace_ops.push_back(std::move(op));
-    }
-    if (hooks.mode_a_carry_bytes) {
-      st.workspace_carry_bytes = hooks.mode_a_carry_bytes(uv, ctx.rows, in_.prefill);
-    } else if (uv.layer_node && uv.layer_node->carry_fn) {
-      st.workspace_carry_bytes = uv.layer_node->carry_fn(ctx.rows, in_.prefill);
-    }
     m_.steps.push_back(std::move(st));
   }
 
@@ -173,14 +149,6 @@ class StepWriter {
       if ((ctx.is_last_slice || normed_tap) && objects_.head >= 0) use_whole(st, objects_.head);
       if (ctx.is_last_slice && objects_.head >= 0) {
         use_embed_table(st, tree_.head_node->weights[0].embed_read, ctx.rows);  // a tied head's table
-      }
-      if (tree_.head_node->scratch_fn) st.workspace_ops = tree_.head_node->scratch_fn(ctx.rows, in_.prefill);
-      if (!ctx.is_last_slice && st.workspace_ops.size() > 1) {
-        st.workspace_ops[1].bytes = 0;
-        st.workspace_ops[1].items.clear();
-      }
-      if (in_.hooks.adjust_head_workspace_ops) {
-        in_.hooks.adjust_head_workspace_ops(ctx.rows, in_.prefill, ctx.is_last_slice, st.workspace_ops);
       }
       m_.steps.push_back(std::move(st));
     }
@@ -208,7 +176,6 @@ class StepWriter {
       use_embed_table(st, d.context_embed_read, ctx.rows);  // an MTP context gathers its rows' tokens
       for (const DrafterKv& c : d.caches) use_drafter_kv(st, c, ctx.pos_begin, ctx.pos_end);
       for (const int t : chunk_.taps) use_tap(st, t, slice, Access::read);
-      if (in_.drafter->scratch_fn) st.workspace_ops = in_.drafter->scratch_fn(ctx.rows, in_.prefill);
       m_.steps.push_back(std::move(st));
     }
   }
@@ -248,13 +215,6 @@ class StepWriter {
     st.pos_begin = ctx.pos_begin;
     st.phase = ctx.phase;
     return st;
-  }
-
-  template <class Hook>
-  std::vector<WorkspaceOp> module_workspace(const Hook& hook, const UnfoldedVisit& uv, const ModuleNode* node,
-                                            int rows) const {
-    if (hook) return hook(uv, rows, in_.prefill, in_.opts);
-    return node && node->scratch_fn ? node->scratch_fn(rows, in_.prefill) : std::vector<WorkspaceOp>{};
   }
 
   // The selection a visit's attention reads its exact K/V by, the model's own (a QSA or DSA indexer's, from its node's

@@ -73,7 +73,7 @@ SessionKeep session_keep(uint64_t total, int64_t user_reserve, uint64_t live_flo
 
 plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
                                              KvForecast* incoming, const plan::SessionPlan* requested,
-                                             const SessionChange& change) {
+                                             const SessionChange& change, int chunk) {
   using plan::ContextFit;
   using plan::CtxLimit;
   *incoming = {};
@@ -169,7 +169,7 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
 
   incoming->round_ms = candidate.exec_ms;
   incoming->holds_layers = plan::holds_every_layer(candidate);
-  if (!incoming->holds_layers) {
+  if (!incoming->holds_layers || !change.leaving.empty()) {
     // No CPU MLPs: a prompt pass streams the dense layers off the device, whose further rows cost the GPU's work alone.
     plan::DecodeRoundModel rows;
     rows.manifest = candidate.manifest.get();
@@ -180,7 +180,11 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
     rows.speeds = &hardware_speeds_;
     const int wide = std::max(2, prefill_base());
     const auto one = plan::price_decode_round(rows, 1, end), pass = plan::price_decode_round(rows, wide, end);
-    if (one.ok && pass.ok) incoming->prompt_row_ms = std::max(0.0, pass.ms - one.ms) / (wide - 1);
+    if (one.ok && pass.ok)
+      incoming->prompt = {
+          .pass_ms = one.ms,
+          .row_ms = std::max(0.0, pass.ms - one.ms) / (wide - 1),
+          .pass_rows = widest_pass_rows(int(work.max_ctx), bound.session.kv_geometry.get(), explicit_chunk(chunk))};
   }
   const auto& layout = candidate.walk_plan;
   const uint64_t gran = std::max<uint64_t>(1, candidate.walk_granule_bytes);
@@ -203,8 +207,13 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
 
 bool Engine::fits_shared_kv(int end, const Session* reuse, const std::vector<KvForecast>& running,
                             KvForecast* incoming, const plan::SessionPlan* requested,
-                            const SessionChange& change) {
-  return check_shared_kv_fit(end, reuse, running, incoming, requested, change).fits();
+                            const SessionChange& change, int chunk) {
+  return check_shared_kv_fit(end, reuse, running, incoming, requested, change, chunk).fits();
+}
+
+int Engine::widest_pass_rows(int context, const interfaces::SessionKvGeometry* g, int chunk) const {
+  const int widest = std::max(1, prefill_pass_rows_cap(std::min(backend_max_prefill_rows(), std::max(context, 1)), g));
+  return chunk > 0 ? std::min(chunk, widest) : widest;
 }
 
 plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
@@ -532,24 +541,16 @@ plan::ContextFit Engine::context_fits_after_weights() {
 bool Engine::split_load_kv(std::string* err) {
   if (!kv_config_.split_open) return true;
   const int ctx = opt_.max_ctx;
-  const auto split = [&](int positions) -> std::optional<bool> {
+  const auto quote = [&](int positions) -> std::optional<plan::ContextQuote> {
     kv_config_.split_at(positions);
     if (!take_context(ctx, err)) return std::nullopt;
     plan::ContextFit fit = context_fits_before_weights();
     if (fit.state == plan::ContextFit::State::unknown) return *err = std::move(fit.why), std::nullopt;
-    return fit.fits();
+    return plan::ContextQuote{.fits = fit.fits(), .end_ms = load_quote_.end_ms};
   };
-  int kept = std::min(kLeastExactKv, ctx);
-  const auto least = split(kept);
-  if (!least) return false;
-  const double least_ms = load_quote_.end_ms;
-  for (int over = ctx; *least && over - kept > kLeastExactKv / 4;) {
-    const int mid = kept + (over - kept) / 2;
-    const auto ok = split(mid);
-    if (!ok) return false;
-    (*ok && load_quote_.end_ms <= least_ms * 1.001 ? kept : over) = mid;
-  }
-  kv_config_.split_at(kept);
+  const std::optional<int> kept = unified_planner_.exact_kv_positions(ctx, quote);
+  if (!kept) return false;
+  kv_config_.split_at(*kept);
   return take_context(ctx, err);
 }
 

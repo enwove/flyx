@@ -144,6 +144,11 @@ struct DecodeTask {
   const interfaces::ResourceManifest& manifest() const { return *facts.manifest; }
   const RuntimeStateSnapshot& state() const { return problem.req.state; }
   const WorkBatch& work() const { return problem.req.work; }
+  // The manifest keeps the drafter available on every layout. Plain and lookup rounds can run its context
+  // step, but neither pay for a draft nor hide a ring copy behind one.
+  bool runs_step(size_t s) const {
+    return manifest().steps[s].kind != interfaces::StepKind::drafter_round || reply_class(work()) == ReplyClass::drafted;
+  }
   size_t objects() const { return facts.manifest->objects.size(); }
   const interfaces::ResourceObject& object(int id) const { return facts.manifest->objects[size_t(id)]; }
   WalkResult walk(const WalkPlan& wp) const { return plan::walk(*facts.index, wp, problem.walk); }

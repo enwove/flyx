@@ -497,11 +497,11 @@ void test_host_tiers_and_caps() {
   dec.ok = true;
   dec.phase = 1;
   dec.resident_keys = {last};
-  f.manifest.steps[0].workspace_carry_bytes = f.input.budgets.device_bytes;
+  f.manifest.steps[0].workspace_bytes = f.input.budgets.device_bytes;
   r = f.solve(&dec);
   check(r.error.empty() && r.direct_weights == 1 && r.plan.keep.back() == plan::Keep::resident,
         "phase-2 unmapped VA workspace does not reject valid physical load placement: " + r.error);
-  f.manifest.steps[0].workspace_carry_bytes = 0;
+  f.manifest.steps[0].workspace_bytes = 0;
 
   // Explicit pinned_host_mb tightens even protected decode keys.
   for (const auto& o : f.manifest.objects) f.pinned.insert(o.key);

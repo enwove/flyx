@@ -29,8 +29,10 @@ extern "C" {
  * the structs (python/flyx/__init__.py) carries the number it was written
  * for and refuses a library that answers another, rather than reading a
  * struct laid out differently from the one it writes. */
-#define FLYX_API_VERSION 9u  /* 9: added auto_level (8: logprobs/top_logprobs and flyx_score / flyx_score_result_free;
-                                 7: flyx_capture_activations; 6: FLYX_KV_NVFP4; 5: resource_plan_file) */
+#define FLYX_API_VERSION 10u  /* 10: added workload and first_output_weight to flyx_load_options and flyx_request,
+                                  whole_reply to flyx_request (9: auto_level; 8: logprobs/top_logprobs and flyx_score /
+                                  flyx_score_result_free; 7: flyx_capture_activations; 6: FLYX_KV_NVFP4;
+                                  5: resource_plan_file) */
 FLYX_API uint32_t flyx_api_version(void);
 
 typedef struct flyx_engine flyx_engine;
@@ -97,6 +99,12 @@ typedef struct {
                                 beside its PLE-less one; NULL = none */
   const char* resource_plan_file; /* optional hand-written JSON resource plan (--resource-plan-file); NULL = auto */
   int32_t auto_level;        /* FLYX_AUTO_DEFAULT (0) or FLYX_AUTO_AGGRESSIVE */
+  /* The load's choice of what a reply's time is worth (--workload, --first-output-weight; docs/server.md, "The
+   * reply's objective"), which a request's own (flyx_request) overrides. workload: "auto" | "chat" | "agent" |
+   * "batch". first_output_weight: what the time until a reply's first output weighs beside its whole time, from 0 to
+   * 1e6, read during the call. NULL: not given. Any other value fails the load. */
+  const char* workload;
+  const double* first_output_weight;
 } flyx_load_options;
 
 typedef struct {
@@ -148,6 +156,14 @@ typedef struct {
    * 0..FLYX_MAX_TOP_LOGPROBS top alternatives) on FLYX_EVENT_TEXT events. */
   int32_t logprobs;
   int32_t top_logprobs;
+  /* This reply's own choice: workload and first_output_weight as flyx_load_options takes them (NULL: not given; any
+   * other value fails the call). The first given of this request's weight, its workload, the load's weight and the
+   * load's workload holds. whole_reply != 0: the caller reads the reply only once it is whole, so auto weighs it as
+   * an agent's, not a chat's; on_event gets its events all the same. flyx_score and flyx_capture_activations show
+   * no output: a first output weighs 0 there whatever these say. */
+  const char* workload;
+  const double* first_output_weight;
+  int32_t whole_reply;
 } flyx_request;
 
 #ifndef FLYX_TOKEN_LOGPROB_DEFINED

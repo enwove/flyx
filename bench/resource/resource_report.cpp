@@ -219,15 +219,8 @@ int main(int argc, char** argv) {
                {"resident", w.resident_bytes},
                {"lent", w.lent_bytes}, {"streamed", w.streamed_bytes}, {"prefetch", w.prefetch_bytes},
                {"workspace", w.workspace_bytes},
-               {"workspace_carry", st.workspace_carry_bytes}, {"h2d_before", w.h2d_before}, {"d2h_after", w.d2h_after},
+               {"h2d_before", w.h2d_before}, {"d2h_after", w.d2h_after},
                {"host_read", w.host_read_bytes}};
-    json ops = json::array();
-    for (const auto& op : st.workspace_ops) {
-      json items = json::array();
-      for (const auto& it : op.items) items.push_back({{"name", it.name}, {"bytes", it.bytes}});
-      ops.push_back({{"name", op.name}, {"bytes", op.bytes}, {"items", items}});
-    }
-    js["workspace_ops"] = ops;
     // live bytes by kind of object (the workspace apart): what the audit compares an allocation class against
     json by_kind = json::object();
     for (const auto& item : w.live) {

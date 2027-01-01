@@ -116,13 +116,6 @@ int main() {
     bool copies = false;
     for (const auto& o : m.objects) copies = copies || o.name.find("bank") != std::string::npos || o.name.find("copy") != std::string::npos;
     check(!copies, "the bank, prelude copy and loop output are other visits' rows, not objects");
-    // the loop messages live through a looped visit's step
-    check(m.steps[3].workspace_carry_bytes == 0 && m.steps[5].workspace_carry_bytes == 4ull * 1000 * 64 * 4,
-          "a looped visit carries four loop messages through its step; others none");
-    check(m.steps[5].workspace_bytes() ==
-              m.steps[5].workspace_carry_bytes + std::max({m.steps[5].workspace_ops[0].bytes, m.steps[5].workspace_ops[1].bytes,
-                                                           m.steps[5].workspace_ops[2].bytes}),
-          "the workspace is the carry and the largest op");
   }
 
   {  // sizes follow the plan's variables
@@ -132,7 +125,6 @@ int main() {
       return inkling_manifest(L, r);
     };
     const ResourceManifest a = rows_of(500), b = rows_of(1000);
-    check(a.steps[3].workspace_bytes() < b.steps[3].workspace_bytes(), "the workspace grows with the rows");
     const auto* out_a = find_object(a, "output of visit 0");
     const auto* out_b = find_object(b, "output of visit 0");
     check(out_a && out_b && out_b->bytes == 2 * out_a->bytes && out_b->bytes == 1000ull * 64 * 4, "a row result is rows x hidden x 4 B");

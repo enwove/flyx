@@ -63,9 +63,9 @@ bool keeps_state_on_device(const interfaces::ResourceManifest& manifest, const p
 // One compile, step by step.  A step returns false with its outcome in made_ and out_.
 class PlanAllocator::Compiler {
  public:
-  Compiler(const PlanAllocator& allocator, const AllocateRequest& req, const BindAsk& ask, bool ahead,
-           CompiledEntry& entry, PreparedExecution& out)
-      : a_(allocator), req_(req), p_(*req.plan), ask_(ask), ahead_(ahead), entry_(entry), out_(out) {}
+  Compiler(const PlanAllocator& allocator, const AllocateRequest& req, const BindAsk& ask, CompiledEntry& entry,
+           PreparedExecution& out)
+      : a_(allocator), req_(req), p_(*req.plan), ask_(ask), entry_(entry), out_(out) {}
 
   Compile run() {
     if (take_manifest() && project() && walk_pass() && place_arena() && place_residents()) store();
@@ -86,13 +86,7 @@ class PlanAllocator::Compiler {
     const interfaces::ManifestRequest& mr = ask_.mr;
     planners_manifest_ = p_.manifest && plan::same_manifest_request(mr, p_.manifest_req);
     if (!planners_manifest_) {
-      std::optional<interfaces::ResourceManifest> built =
-          ahead_ ? req_.build_manifest_ahead(mr) : std::optional(req_.build_manifest(mr));
-      if (!built) {
-        made_ = Compile::needs_backend;
-        return false;
-      }
-      built_ = std::move(*built);
+      built_ = req_.build_manifest(mr);
     }
     manifest_ = planners_manifest_ ? p_.manifest.get() : &built_;
     // A refused manifest (a session geometry too small for the pass, a cache with no home, ...) binds nothing: it is
@@ -337,7 +331,6 @@ class PlanAllocator::Compiler {
   const AllocateRequest& req_;
   const plan::UnifiedPlan& p_;
   const BindAsk& ask_;
-  const bool ahead_;  // on compile_ahead's thread: no backend call
   CompiledEntry& entry_;
   PreparedExecution& out_;
   Compile made_ = Compile::entry;
@@ -367,16 +360,16 @@ class PlanAllocator::Compiler {
   plan::PoolLayout layout_;
 };
 
-PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const BindAsk& ask, bool ahead,
-                                              CompiledEntry& compiled, PreparedExecution& out) const {
-  return Compiler(*this, req, ask, ahead, compiled, out).run();
+PlanAllocator::Compile PlanAllocator::compile(const AllocateRequest& req, const BindAsk& ask, CompiledEntry& compiled,
+                                              PreparedExecution& out) const {
+  return Compiler(*this, req, ask, compiled, out).run();
 }
 
 PlanAllocator::CompilingAhead PlanAllocator::compile_ahead(const AllocateRequest& req) {
   join_ahead();
   ahead_.clear();
   if (!req.plan || !req.plan->ok || req.plan->phase != 0 || !req.api || !req.bmodel ||
-      !flyx_backend_has_resource_plan(req.api) || !req.build_manifest || !req.build_manifest_ahead)
+      !flyx_backend_has_resource_plan(req.api) || !req.build_manifest)
     return {};
   // The binds prepare(req) would ask for now; it asks again.
   const std::optional<plan::PrefillBudgets> live =
@@ -415,7 +408,7 @@ void PlanAllocator::run_ahead(const AheadWork& work) {
       done.limit = ask.limit;
       done.epoch = work.epoch;
       PreparedExecution out;
-      const Compile made = compile(work.req, ask, /*ahead=*/true, done.entry, out);
+      const Compile made = compile(work.req, ask, done.entry, out);
       if (made != Compile::entry && made != Compile::refused) return;  // compiled at its prepare
       done.refused = made == Compile::refused;
       done.failure = out.failure;

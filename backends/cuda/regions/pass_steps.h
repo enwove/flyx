@@ -9,6 +9,7 @@
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 
 #include <cstddef>
+#include <span>
 #include <vector>
 
 namespace flyx::cuda {
@@ -29,15 +30,17 @@ inline constexpr int kSampledRows = FLYX_MAX_ROWS + 1;
 // attention (the pass stages them for all its rows), and a row a drafter's ring keeps.
 std::vector<char> last_rows_nodes(const Pass& ps, size_t begin, size_t end);
 
-// A node's workspace op (classify_node_workspace) and the bytes it carves for `rows` of a pass of `enclosing` rows.
+// A node's workspace op on `rows` rows (leave: none, the node runs on what is bound).
 struct NodeOp {
   WorkspaceOpKind kind = WorkspaceOpKind::generic;
   bool is_global = true, has_loop = false, leave = false;
   int moe_experts = 0, op_rows = 0;
-  size_t bytes = 0;
+  bool operator==(const NodeOp&) const = default;
 };
 
-NodeOp node_op(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int rows, int enclosing);
+NodeOp node_op(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int rows);
+// What it carves, of a pass of `enclosing` rows (0: its own).
+size_t op_bytes(const flyx_bmodel* m, const NodeOp& op, int enclosing);
 
 // The rows a node runs on in a (sub-)pass of `rows` from pass row `first`: a DFlash2/DSpine context, the rows of its
 // pass's tap window (draft_context; paged taps or not, the last op_sizing::ring_context_rows of the pass beside a
@@ -47,9 +50,9 @@ int node_rows(const PagedTapWindow& taps, const flyx_node& nd, const Block* blk,
 bool hc_side_read(const Block* b);
 
 // A prefill pass's steps: its spans (node indices relative to the pass's first node) and, in the order the traversal
-// opens them, every step's identity and the workspace its nodes carve at their widest (carve_prefill_workspace, as
-// classify_node_workspace sorts them).  PagedPassScope::admit checks the list against the plan before any of the pass's
-// work; the traversal opens each step with its entry, in turn.
+// opens them, every step's identity and the workspace its nodes carve at their widest (op_bytes).
+// PagedPassScope::admit checks the list against the plan before any of the pass's work; the traversal opens each step
+// with its entry, in turn.
 struct PrefillSteps {
   StepPlan plan;
   std::vector<paged::StepNeed> needs;
@@ -62,6 +65,12 @@ struct PrefillSteps {
 // runs on its last rows alone, last_rows_nodes, those rows').
 PrefillSteps pass_prefill_steps(const Pass& ps, size_t begin, size_t end, const std::vector<char>& skipped,
                                 const std::vector<char>& last_rows, const PagedTapWindow& taps);
+
+// The steps a prefill pass over `nodes` opens, each at the widest carve of its nodes on `rows` rows of a pass of
+// `pass_rows`: what a plan reserves for the pass's steps before there is a pass.  No list above needs more: a pass
+// skips nodes or runs them on fewer rows.  Throws where the backend runs no such program.
+std::vector<flyx_step_workspace> step_workspaces(const flyx_bmodel* m, std::span<const flyx_node> nodes, int rows,
+                                                 int pass_rows);
 
 // The head of the pass's last row runs in a layer-major pass's last sub-pass alone.
 bool last_row_head(const flyx_node& nd, const Block* blk);

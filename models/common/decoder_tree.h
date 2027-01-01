@@ -1,11 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The ModelTree (core/interfaces/model_tree.h) of a decoder whose layers are a mixer (attention or a gated delta net)
 // then, where the layer has one, an FFN (a dense MLP or routed experts), read from the blocks the model built: each
-// layer's weights as a backend packs them, its K/V, one workspace every layer shares, the head's own, and the paged
-// block drafters' node (models/drafters/drafter_tree.h).  The architecture says only which blocks run in which order;
-// the tree follows from the blocks themselves.  Qwen3.5, the Llama family, gpt-oss, Gemma 4 (its dense and 26B-A4B's
-// layers) and NemoChonk (FFN-less layers, a wide residual's READ and WRITE blocks, DSA attention, latent experts)
-// build theirs here.
+// layer's weights as a backend packs them, its K/V, and the paged block drafters' node
+// (models/drafters/drafter_tree.h).  The architecture says only which blocks run in which order;
+// the tree follows from the blocks themselves.  Every architecture's is built here but Inkling-2's, whose layers run
+// more than once and read the rows of layers far before them.
 #pragma once
 
 #include <cstdint>
@@ -18,13 +17,9 @@
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
 #include "flyx/backend_abi.h"
+#include "models/common/model_tree_builder.h"
 
 namespace flyx::models::common {
-
-// Whether a tensor dtype is a GGML block-quantized weight requiring 8-bit quantized GEMM inputs.
-inline bool is_q8_block_dtype(int32_t dt) {
-  return dt >= FLYX_DT_GGML_Q4_0 && dt <= FLYX_DT_GGML_Q2_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_MXFP4;
-}
 
 // The bytes weight `wi` of `d` takes on the device: each of its tensors 256-byte aligned (a 1-D one as float32), and
 // the allocator's two alignment pads; 0 for none.
@@ -36,14 +31,19 @@ uint64_t norm_vector_bytes(const flyx_tensor_view* t);
 struct DecoderTreeSpec {
   std::string name;  // the root node's
   // Layer i's blocks as they run: its mixer (attention or a gated delta net), its FFN (an MLP or routed experts) where
-  // it has one (Nemotron-H's mixer before an attention and NemoChonk's M blocks have none), and the wide residual's
-  // blocks around them (FLYX_BLOCK_HC), whose weights are the layer's dense bytes, stated with its mixer.
+  // it has one (Nemotron-H's mixer before an attention and NemoChonk's M blocks have none), and the blocks around them
+  // (a wide residual's, FLYX_BLOCK_HC, and an n-gram memory's, FLYX_BLOCK_PLE), whose weights are the layer's dense
+  // bytes, stated with its mixer.
   std::vector<std::vector<int>> layers;
-  // Blocks run after the embedding (their weights the backend's to pay for: Gemma 4's per-layer input), and before the
-  // head, whose weights join the head object (the READ before NemoChonk's head).
+  // Blocks run after the embedding (without weights, as the EXPAND into Qwen4's streams, or theirs the backend's to pay
+  // for: Gemma 4's per-layer input), and before the head, whose weights join the head object (the READ before
+  // NemoChonk's head, the COLLAPSE before Qwen4's).
   std::vector<int> stem, head_extras;
   interfaces::ModelPassLayers pass;  // the embedding and head blocks and their bytes (make_pass_layers)
-  bool force_q8 = false;             // workspaces sized for 8-bit inputs whatever the weights' formats
+  // The drafters' taps where the manifests state them as objects, and whether a prompt pass runs the drafters' contexts
+  // after the head (ProgramModel::tap_objects_, which gives both).
+  std::vector<FeatureTap> taps;
+  bool contexts_after_head = false;
   // Whether a global attention layer states the paged runtime's low-bit copy (ObjectClass::kv_draft, which strata
   // reads past FLYX_KV_AUTO's switch, rebuilt from the stored K/V).  false: each session keeps its own, which each
   // round writes from the K/V before rounding (k_attn_prep), as the legacy load does.  A copy rebuilt from the stored
@@ -59,21 +59,15 @@ struct DecoderTreeSpec {
 // of either.
 interfaces::LayerBlocks mixer_and_ffn(const flyx_model_desc& d, std::span<const int> layer);
 
-// The workspace every layer of the target (and the drafters' attention, MLP and MoE blocks) shares, `force_q8` with
-// 8-bit inputs on every linear: the dims build_decoder_tree sizes each step's workspace from.
-interfaces::op_sizing::GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8 = false);
-
 // Throws std::invalid_argument where a layer has no mixer, a block is of a kind this tree does not size, or the K/V
 // states are not listed in the order of their layers.
 interfaces::ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& spec);
 
-// A model's tree, built once (and once more with 8-bit inputs when a manifest asks for force_q8_workspace), and its
-// manifests, whose prefill runs the drafters' contexts before the head as these models' prefill programs do.  `spec`
-// names the model's own blocks, the same at every call.  A manifest is stated for a request bound to a session's K/V
-// geometry only: each session owns the paged slots its own layout lays out, a sliding window's ring or an FP8 cache's
-// scale plane among them, which no static sizing matches.  An unbound request (the legacy loader's, before its fit
-// settles a session) is refused, as qwen4exp's tree refuses one; the load's weight view (target_weights_only), which
-// states no K/V, is not.
+// A model's tree, built once, and its manifests.  `spec` names the model's own blocks, the same at every call.  A
+// manifest is stated for a request bound to a session's K/V geometry only: each session owns the paged slots its own
+// layout lays out, a sliding window's ring or an FP8 cache's scale plane among them, which no static sizing matches.
+// An unbound request (the legacy loader's, before its fit settles a session) is refused; the load's weight view
+// (target_weights_only), which states no K/V, is not.
 class DecoderTree {
  public:
   const interfaces::ModuleNode* tree(const flyx_model_desc& d, const DecoderTreeSpec& spec) const;
@@ -82,8 +76,8 @@ class DecoderTree {
                                          const interfaces::ManifestGenOptions& opts) const;
 
  private:
-  mutable std::once_flag once_, q8_once_;
-  mutable interfaces::ModuleNode tree_, q8_tree_;
+  mutable std::once_flag once_;
+  mutable interfaces::ModuleNode tree_;
 };
 
 // Shared ModelPassLayers readout for architectures backed by DecoderTree.

@@ -12,7 +12,9 @@
 namespace flyx::exec {
 
 // Index i is round plan i of plan::Plans (lookup_ms: given plan i).  A load fills it in three steps: begin(), then
-// ms/timed/lookup_ms priced by a timing or by the planner's equations, then finish().
+// ms/timed/lookup_ms priced by a timing or by the planner's equations, then finish().  A move to another decode layout
+// prices ms and lookup_ms again and finishes them, beside generations on any thread: those read the costs in
+// round_costs and lookup_costs, never the vectors.
 struct RoundPrices {
   std::vector<double> ms;            // a round's cost at a context of `at` tokens
   std::vector<bool> timed;           // whether it was priced (not begin()'s 1.0 stand-in)
@@ -37,7 +39,8 @@ struct RoundPrices {
   // than its next narrower one, its narrowest no less than plain decoding, a tree no less than its drafter's widest
   // chain no wider than its trunk, a lookup round of more drafts no less than one of fewer.  strict: they cost more
   // (equations can price two of them alike).
-  void finish(const plan::Plans& plans, bool strict);
+  // learns: the costs learn from the rounds read (RoundCosts::reset); they do only where they choose among rounds.
+  void finish(const plan::Plans& plans, bool strict, bool learns);
   // No round priced.
   void clear();
   // Whether every round of `plans` the chooser may pick has a price; one round and no lookup needs none.

@@ -1175,8 +1175,9 @@ bool cold_layers_asked(const Json& rules) {
   return false;
 }
 
-constexpr uint64_t kGranule = 2u << 20;   // the pages the device's pool maps
-constexpr uint64_t kRoomy = 1u << 30;     // holds the tiny model whole, whatever else is on the device
+constexpr uint64_t kGranule = 2u << 20;  // the pages the device's pool maps
+constexpr uint64_t kBudgetStep = kGranule / 8;  // less than a page: the pool's pages and the stage beside it both count
+constexpr uint64_t kRoomy = 1u << 30;  // holds the tiny model whole, whatever else is on the device
 
 // The budgets home_within raised past: those the planner fit no decode layout in, and those whose layout it fit but
 // the backend's enter_decode refused (the planner's peak below the device pool's).
@@ -1186,7 +1187,7 @@ struct Refused {
 
 // publish_session_decode_home for rounds of session s up to position `at`, as a request's decode home is published
 // (Generation::ensure_decode_home: the prompt's prefill plans released first), the decode layout solved for
-// `*device_bytes` of device memory: raised, a granule at a time, to the least above it that a layout fits in, each
+// `*device_bytes` of device memory: raised, kBudgetStep at a time, to the least above it that a layout fits in, each
 // budget refused on the way counted in `refused`.
 exec::PreparedStep home_within(Session& s, int at, uint64_t* device_bytes, Refused* refused) {
   Engine& e = *s.engine();
@@ -1206,7 +1207,7 @@ exec::PreparedStep home_within(Session& s, int at, uint64_t* device_bytes, Refus
   exec::PreparedStep step = loop.prepare_step(work);
   for (; !step.ok && *device_bytes < kRoomy; step = loop.prepare_step(work)) {
     ++(step.failure == exec::PrepareFailure::rejected ? refused->planner : refused->backend);
-    *device_bytes += kGranule;
+    *device_bytes += kBudgetStep;
   }
   if (step.ok) e.note_resource_phase(step.allocated.phase);
   return step;
@@ -1347,22 +1348,24 @@ std::string placement_refusal(const Json& rules, const plan::UnifiedPlan& p, boo
 // paged groups that the prompt's passes stream, and with the dense and head weights streamed beside resident experts,
 // the tokens and one chunking's logits (each pass's last row, every round's rows) are the resident experts' bit for
 // bit, in passes and in rounds, and so are the MTP's rounds.  Each first pass runs under its hand plan, placed as its
-// rules ask (placement_refusal).  Pass by pass and layer by layer, beside the MTP; the rounds under the decode layouts found from budgets that hold every expert (whose rounds then keep every
-// expert on the device), from about half of the device memory those take (the bits alone), and from as little as a
-// layout can (experts off the device where the passes put them off).  Experts in pageable memory (the plan's host tier
-// for the passes, as pinned_host_mb=0 does not change a plan file's; pinned_host_mb=0 for the rounds' layouts) leave a
-// layout little to save beside the stage its rounds copy them through: their rounds find experts off the device in
-// some of the set's layouts, not in each.  The budgets each layout was raised past are printed: those the planner
-// found no layout in, and those whose layout the backend's enter_decode refused.  With the experts mapped an expert an
-// object (groups of 1) and rounds that keep a few of a layer's experts on the device (decode_experts: 6 of Nano's 16,
-// 8 of Flash's 24, as expert_cache_test's; the budgets' layouts alone may leave a layer fewer than a round routes to),
-// every layout's rounds leave experts off the device, and every set's layers (MXFP4 experts, or the F32 sets' as rows
-// of bf16, which rounds read through the layer's group tables) take the decode expert cache: its rounds copy the cold
-// experts they route to over resident ones, and give the same bits, and so do the same placements with the cache off
+// rules ask (placement_refusal).  Pass by pass and layer by layer, beside the MTP; the rounds under the decode layouts
+// found from budgets that hold every expert (whose rounds then keep every expert on the device), from about half of the
+// device memory those take (the bits alone), and from as little as a layout can (experts off the device where the
+// passes put them off).  Experts in pageable memory (the plan's host tier for the passes, as pinned_host_mb=0 does not
+// change a plan file's; pinned_host_mb=0 for the rounds' layouts) leave a layout little to save beside the stage its
+// rounds copy them through: their rounds find experts off the device in some of a storage type's layouts, not in each
+// (none where the experts fit in what the pool's last page leaves, as Nano's MXFP4 ones), which are counted in
+// `pageable_cold`.  The budgets each layout was raised past are printed: those the planner found no layout in, and
+// those whose layout the backend's enter_decode refused.  With the experts mapped an expert an object (groups of 1) and
+// rounds that keep a few of a layer's experts on the device (decode_experts: 6 of Nano's 16, 8 of Flash's 24, as
+// expert_cache_test's; the budgets' layouts alone may leave a layer fewer than a round routes to), every layout's
+// rounds leave experts off the device, and every set's layers (MXFP4 experts, or the F32 sets' as rows of bf16, which
+// rounds read through the layer's group tables) take the decode expert cache: its rounds copy the cold experts they
+// route to over resident ones, and give the same bits, and so do the same placements with the cache off
 // (expert_cache=0), whose rounds copy none.
-// On the MXFP4 experts the CPU also computes part of the cache's misses (expert_path=hybrid), in time or late,
-// as checked in the backend's verbose report. The F32 sets refuse this option (test_hybrid_options).
-void test_offload(const FileSet& set) {
+// On the MXFP4 experts the CPU also computes part of the cache's misses (expert_path=hybrid), in time or late, as
+// checked in the backend's verbose report.  The F32 sets refuse this option (test_hybrid_options).
+void test_offload(const FileSet& set, int* pageable_cold) {
   const Json host = {{"kind", "expert_group"}, {"keep", "host_read"}};
   const Json streamed = {{"kind", "expert_group"}, {"keep", "streamed"}};
   const Json pageable = {{"kind", "expert_group"}, {"keep", "streamed"}, {"host", "pageable"}};
@@ -1397,7 +1400,6 @@ void test_offload(const FileSet& set) {
   sampling.temperature = 0.8f;
   sampling.top_p = 0.95f;
   sampling.seed = 11;
-  int pageable_cold = 0;  // the layouts with pageable experts off the device in rounds
   for (const Passes& passes : {Passes{64, 32}, Passes{320, 320, 160}}) {
     std::vector<int32_t> prompt;
     for (size_t i = 0; i < size_t(passes.prompt); ++i) prompt.push_back(start[i % start.size()]);
@@ -1459,7 +1461,7 @@ void test_offload(const FileSet& set) {
             differ += std::memcmp(&got.logits[i], &want.logits[i], sizeof(float)) != 0;
           for (size_t i = 0; i < got.drafted.size() && i < want.drafted.size(); ++i)
             rounds += same_round(got.drafted[i], want.drafted[i]);
-          pageable_cold += from_pageable && got.cold_in_rounds > 0;
+          *pageable_cold += from_pageable && got.cold_in_rounds > 0;
           // Its rounds: every expert on the device given room for them (with a few kept, some off it from any room);
           // from a granule, some off it (but where they are pageable: see above); from half the room, wherever the
           // layout found puts them.
@@ -1516,8 +1518,6 @@ void test_offload(const FileSet& set) {
       }
     }
   }
-  check(pageable_cold > 0, set.label() + ": experts in pageable memory off the device in rounds (" +
-                               std::to_string(pageable_cold) + " layouts)");
 }
 
 // The prompt passes' experts on MXFP8 inputs (moe_pass_mxfp8=1), the rounds' on 8-bit ones: taken where the GPU has the
@@ -1934,10 +1934,14 @@ int main(int argc, char** argv) {
       require(!sets.empty(), "no matching NemoChonk storage type");
     }
     if (variant == "offload") {
+      std::map<std::string, int> pageable_cold;  // by storage type: see test_offload
       for (const FileSet& set : sets) {
         test_layer_major_mtp(set);
-        test_offload(set);
+        test_offload(set, &pageable_cold[set.name]);
       }
+      for (const auto& [name, layouts] : pageable_cold)
+        check(layouts > 0, name + ": experts in pageable memory off the device in rounds (" + std::to_string(layouts) +
+                               " layouts)");
       return flyx::test::finish("nemochonk");
     }
     for (const FileSet& set : sets) {

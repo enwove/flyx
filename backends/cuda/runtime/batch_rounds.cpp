@@ -341,6 +341,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         bp.rows_graph = rows_only;  // (BatchPass::own_launch)
         uint64_t direct_expert_epoch = 0;
         bp.direct_expert_epoch = &direct_expert_epoch;
+        for (flyx_seq* s : members) ++s->graph_capture_attempts;
         const bool ok = capture_graph(B.st, record, &c.graph);
         bp.direct_expert_epoch = nullptr;
         const GraphSize size = ok ? graph_size(c.graph, m->graph_prices) : GraphSize{};

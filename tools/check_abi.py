@@ -23,6 +23,7 @@ HEADER = "include/flyx/backend_abi.h"
 ALLOWED = {
     "set_oracle": "the golden and replay tests force a backend's draft through it (tests/, bench/)",
     "logits": "tests and benchmarks read a sequence's raw logits through it (tests/, bench/)",
+    "graph_stats": "CUDA tests check graph coverage and memory leases (tests/e2e/), launches read only graph_capture_attempts",
 }
 CALLER_DIRS = ("core", "apps")
 NO_WINDOW_DIRS = ("core", "models", "backends", "apps")

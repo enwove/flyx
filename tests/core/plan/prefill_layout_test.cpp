@@ -137,6 +137,69 @@ void staying_home_gives_up_the_coldest_experts() {
             "the hotter of two experts of a layer never leaves first");
 }
 
+void staying_home_compares_a_pinned_embedding_at_the_same_width() {
+  constexpr int rows = FLYX_MAX_ROWS + 1;
+  enum class Table { pinned, pageable, device_only, unknown, tied, expensive_return };
+  const auto run = [](Table table) {
+    // The small model's embedding, four dense layers and head. Streaming even one layer needs an arena.
+    Prompt p(rows, 0, [=](Prompt& q) {
+      q.req.build_manifest = [=](const ManifestRequest& r) {
+        const auto model = small_model(r.phase == interfaces::ManifestPhase::prefill ? r.rows : 0);
+        ResourceManifest m;
+        m.steps = model.m->steps;
+        for (auto& step : m.steps) {
+          step.uses.resize(1);
+          auto& use = step.uses.front();
+          ResourceObject o = model.m->objects[size_t(use.object)];
+          if (o.kind == ObjectKind::embed_weights && table == Table::expensive_return) o.bytes = 256 * kMiB;
+          use.object = m.add_object(o);
+          use.bytes = o.bytes;
+        }
+        if (table == Table::tied) {
+          auto read = m.steps.front().uses.front();
+          read.read_in_place_bytes = read.bytes;
+          m.steps.back().uses.push_back(read);
+        }
+        return m;
+      };
+      auto live = std::make_shared<plan::ActiveWeightLayout>();
+      live->known_classes_mask = q.req.state.active_classes_mask;
+      q.req.state.host_tiers_fixed = true;
+      for (const ResourceObject& o : q.req.build_manifest({}).objects) {
+        const bool embed = o.kind == ObjectKind::embed_weights;
+        live->resident[o.key] = {o.bytes, embed && table == Table::device_only};
+        if (embed && table == Table::pageable) q.req.state.fixed_host_pageable_keys.insert(o.key);
+        if (embed && table == Table::unknown) live->known_classes_mask &= ~(1u << uint32_t(o.kind));
+      }
+      q.req.state.active_weights = live;
+      // Even a whole-table read could beat a pull at this rate. The tied head must still stay.
+      q.speeds.host_read_bytes_per_ms = 2 * q.speeds.pcie_h2d_bytes_per_ms;
+    });
+    const plan::HomePool pool(*p.task);
+    plan::StayHome stay(*p.task, pool);
+    check(stay.try_width(rows, true) && stay.answer.plan.walk_plan.keep.front() == Keep::resident,
+          "no reason to give up the table while the pass fits");
+    p.req.state.budgets.device_bytes = plan::walk_held_vram(stay.answer.plan.walk_result) - 2 * kMiB;
+    check(!stay.try_width(rows, false), "a short pass still cannot trim when the caller forbids it");
+    check(stay.try_width(rows, true), "the original width fits after trimming");
+    const auto& a = stay.answer;
+    check(a.plan.shape.pass_rows == rows && a.quote.feasible, "the quoted pass keeps its width");
+    check(a.plan.exposed_transfer_ms == a.quote.exposed_transfer_ms,
+          "the published plan carries the pass's exposed copies separately from the return");
+    if (table == Table::pinned) {
+      check(a.plan.walk_plan.keep.front() == Keep::host_read && a.quote.host_read_bytes == 4096 &&
+                p.resident(ObjectKind::dense_weights, a.plan) == kLayers,
+            "read just the looked-up rows of the pinned mirror and keep every layer");
+    } else {
+      check(a.plan.walk_plan.keep.front() == Keep::resident && p.resident(ObjectKind::dense_weights, a.plan) < kLayers,
+            "keep a table without a known pinned mirror, read by the head, or too expensive to restore");
+    }
+  };
+  for (Table table : {Table::pinned, Table::pageable, Table::device_only, Table::unknown, Table::tied,
+                      Table::expensive_return})
+    run(table);
+}
+
 void a_width_needs_a_budget() {
   Prompt p(1024, 0, [](Prompt& q) {
     q.req.budget_for_shape = [](const HandPlanShape& s) -> std::optional<plan::PrefillBudgets> {
@@ -270,6 +333,7 @@ int main() {
   a_pass_reads_weights_where_the_decode_does();
   staying_home_moves_nothing_where_it_fits();
   staying_home_gives_up_the_coldest_experts();
+  staying_home_compares_a_pinned_embedding_at_the_same_width();
   a_width_needs_a_budget();
   two_manifests_give_every_width();
   a_shape_that_cannot_fit_comes_last();

@@ -37,20 +37,6 @@ plan::BuildManifestForRequestFn manifest_builder(const LoopContext& ctx,
       std::move(geometry));
 }
 
-// manifest_builder's manifests where they need no backend call (LoopContext::build_manifest_ahead); a context that
-// builds through the model alone builds them all so.
-std::function<std::optional<interfaces::ResourceManifest>(const interfaces::ManifestRequest&)> manifest_builder_ahead(
-    const LoopContext& ctx, std::shared_ptr<const interfaces::SessionKvGeometry> geometry) {
-  if (!ctx.build_manifest_ahead && (ctx.build_manifest || !ctx.model)) return {};
-  return on_session_geometry(
-      [fn = ctx.build_manifest_ahead, model = ctx.model](
-          const interfaces::ManifestRequest& r) -> std::optional<interfaces::ResourceManifest> {
-        if (fn) return fn(r);
-        return model->resource_manifest(r);
-      },
-      std::move(geometry));
-}
-
 // The work's position and flags; never the binding's K/V geometry, which only bind() (or the caller, through
 // mutable_session_binding) replaces.
 void sync_session(const plan::WorkBatch& work, interfaces::SessionBinding* session) {
@@ -183,7 +169,6 @@ plan::PlanRequest make_plan_request(const LoopContext& ctx, const interfaces::Bo
   plan::PlanRequest req = active_decode_request(ctx, bound_model, work);
   const auto geometry = bound_model ? bound_model->session.kv_geometry : nullptr;
   req.build_manifest = manifest_builder(ctx, geometry);
-  req.build_manifest_ahead = manifest_builder_ahead(ctx, geometry);
   req.reusable_tree_manifest = ctx.reusable_tree_manifest;
   req.manifest_revision = ctx.prompt_touch->version();
   req.estimate_step_work = ctx.estimate_step_work;
@@ -569,9 +554,7 @@ PlanAllocator::CompilingAhead UnifiedExecutionLoop::compile_prefill_pass_ahead(c
   // The binding prepare_prefill_pass syncs to `work`, synced here on a copy: the pass now running keeps its own.
   interfaces::BoundModelTree bound = bound_model_;
   sync_session(work, &bound.session);
-  AllocateRequest req = prefill_pass_request(work, solved, pass, split, bound);
-  req.build_manifest_ahead = manifest_builder_ahead(ctx_, bound.session.kv_geometry);
-  return ctx_.allocator->compile_ahead(req);
+  return ctx_.allocator->compile_ahead(prefill_pass_request(work, solved, pass, split, bound));
 }
 
 AllocateRequest UnifiedExecutionLoop::prefill_pass_request(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
@@ -596,62 +579,25 @@ void UnifiedExecutionLoop::observe_rebalance(double transfer_ms, const PreparedS
   po.ms += (extra - po.ms) / ++po.observed_swaps;
 }
 
-plan::RouterHits DecodeRoutes::since(const DecodeRoutes& prefix) const {
-  if (prefix.rounds <= 0 || rounds <= prefix.rounds || generation_epoch != prefix.generation_epoch ||
-      layout_epoch != prefix.layout_epoch || hits.size() != prefix.hits.size()) return {};
-  plan::RouterHits tail;
-  for (const auto& [layer, counts] : hits) {
-    const auto old = prefix.hits.find(layer);
-    if (old == prefix.hits.end() || old->second.size() != counts.size()) return {};
-    auto& delta = tail[layer];
-    delta.reserve(counts.size());
-    for (size_t i = 0; i < counts.size(); ++i) {
-      if (counts[i] < old->second[i]) return {};  // counter reset
-      delta.push_back(counts[i] - old->second[i]);
-    }
-  }
-  return tail;
-}
-
 plan::PlanRequest UnifiedExecutionLoop::plan_request(const plan::WorkBatch& work) const {
   plan::PlanRequest r = make_plan_request(ctx_, &bound_model_, work);
   r.state = snapshot_runtime_state(ctx_, work);
   return r;
 }
 
-plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
-    const plan::WorkBatch& work, const DecodeRoutes& prefix, const DecodeRoutes& current,
-    double remaining_rounds_cap) const {
-  if (!bound() || !ctx_.speeds || !ctx_.expert_heat || ctx_.allocator->active_phase() != 1 ||
-      ctx_.allocator->active_layers().empty()) return {};
-  const auto held_out = current.since(prefix);
-  // A layer with a live expert cache: its rounds bring in the experts they route to.
-  const std::vector<int>& cache_layers = ctx_.allocator->expert_cache_live_layers();
-  if (std::all_of(held_out.begin(), held_out.end(), [&](const auto& hits) {
-        return std::find(cache_layers.begin(), cache_layers.end(), hits.first) != cache_layers.end();
-      }))
-    return {};
-  plan::ExpertHeatTable preview_heat = *ctx_.expert_heat;
-  const auto version = preview_heat.version();
-  for (const auto& [layer, counts] : prefix.hits) preview_heat.observe_active_decode(layer, counts);
-  if (preview_heat.version() == version) return {};
-
-  plan::PlanRequest preq = make_plan_request(ctx_, &bound_model_, work);
-  preq.state = snapshot_runtime_state(ctx_, work);
-  const plan::RuntimeStateSnapshot& state = preq.state;
-  preq.expert_heat = &preview_heat;
-
-  const int64_t post_ctx = work.post_ctx();
-  const plan::UnifiedPlan cand = ctx_.planner->solve_decode_layout(preq, post_ctx, /*use_cache=*/false);
-  if (!cand.ok || cand.layout_hash == state.active_layout_hash) return {};
-
-  // The solved layout owns its manifest, including the actual index mode and session binding.
-  const int64_t active_ctx = std::max<int64_t>(post_ctx, 1);
-  return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, held_out, *ctx_.speeds,
-                                             state.fixed_host_pageable_keys, active_ctx,
-                                             ctx_.estimate_step_work, current.rounds - prefix.rounds,
-                                             remaining_rounds_cap, publish_overhead().ms, prefix.validated_ms,
-                                             cache_layers);
+plan::HeatCheckSource UnifiedExecutionLoop::heat_check_source(const plan::WorkBatch& work) const {
+  plan::HeatCheckSource s;
+  s.cache_takes_every_miss = expert_cache_takes_every_miss();
+  s.decode_bound = bound() && ctx_.allocator->active_phase() == 1 && !ctx_.allocator->active_layers().empty();
+  if (!s.decode_bound) return s;
+  s.speeds = ctx_.speeds;
+  s.heat = ctx_.expert_heat;
+  s.cache_layers = ctx_.allocator->expert_cache_live_layers();
+  s.publish_overhead_ms = publish_overhead().ms;
+  s.estimate_step_work = ctx_.estimate_step_work;
+  s.post_ctx = work.post_ctx();
+  s.request = [this, work] { return plan_request(work); };
+  return s;
 }
 
 bool UnifiedExecutionLoop::expert_cache_takes_every_miss() const {

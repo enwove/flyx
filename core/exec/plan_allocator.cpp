@@ -635,7 +635,7 @@ const PlanAllocator::CompiledEntry* PlanAllocator::compiled(const AllocateReques
     ++compile_misses_;
     CompiledEntry fresh;
     std::optional<Compile> made = take_ahead(ask, fresh, out);
-    if (!made) made = compile(req, ask, /*ahead=*/false, fresh, out);
+    if (!made) made = compile(req, ask, fresh, out);
     if (*made != Compile::entry) return nullptr;
     // Cap cache size with LRU eviction (preferring non-active entries) to keep memory bounded across prompt lengths.
     evict_lru_if_full();

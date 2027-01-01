@@ -29,7 +29,7 @@ __all__ = [
 
 # The version of the C API the structures below mirror (FLYX_API_VERSION in include/flyx/flyx.h): they
 # change together.  A library of another version lays its structs out differently, so it is refused when loaded.
-_API_VERSION = 9
+_API_VERSION = 10
 FLYX_MAX_TOP_LOGPROBS = 20
 
 FLYX_EVENT_TEXT = 1
@@ -64,7 +64,8 @@ class _LoadOpts(C.Structure):
                 ("backend_options", C.c_char_p), ("activations", C.c_char_p), ("chat_template", C.c_char_p),
                 ("drafter_file", C.c_char_p), ("mmproj_file", C.c_char_p), ("no_vision", C.c_int32),
                 ("vision_device", C.c_char_p), ("vision_quant", C.c_char_p), ("vision_max_tokens", C.c_int32),
-                ("shard_file", C.c_char_p), ("resource_plan_file", C.c_char_p), ("auto_level", C.c_int32)]
+                ("shard_file", C.c_char_p), ("resource_plan_file", C.c_char_p), ("auto_level", C.c_int32),
+                ("workload", C.c_char_p), ("first_output_weight", C.POINTER(C.c_double))]
 
 
 class _Msg(C.Structure):
@@ -80,7 +81,21 @@ class _Req(C.Structure):
                 ("tools_json", C.c_char_p), ("split_output", C.c_int32), ("tool_choice_json", C.c_char_p),
                 ("response_format_json", C.c_char_p), ("single_tool_call", C.c_int32),
                 ("presence_penalty", C.c_float), ("frequency_penalty", C.c_float),
-                ("logprobs", C.c_int32), ("top_logprobs", C.c_int32)]
+                ("logprobs", C.c_int32), ("top_logprobs", C.c_int32),
+                ("workload", C.c_char_p), ("first_output_weight", C.POINTER(C.c_double)), ("whole_reply", C.c_int32)]
+
+
+def _workload_choice(target, workload, first_output_weight):
+    """A load's or a request's choice of what a reply's time is worth, on its struct; None leaves a field unset.  The
+    library checks both. Refuse values ctypes would silently turn into valid ones before the library sees them."""
+    if workload is not None:
+        if not isinstance(workload, str) or "\x00" in workload:
+            raise FlyxError("workload must be auto, chat, agent or batch")
+        target.workload = workload.encode()
+    if first_output_weight is not None:
+        if isinstance(first_output_weight, bool):
+            raise FlyxError("first_output_weight must be a number from 0 to 1e6")
+        target.first_output_weight = C.pointer(C.c_double(first_output_weight))
 
 
 class _TokenLogprob(C.Structure):
@@ -211,7 +226,8 @@ class Engine:
                  vision_device: str | None = None, vision_quant: str | None = None,
                  vision_max_tokens: int = 0, ple: str | None = None, ple_hot_mb: int | None = None,
                  shard_file: str | list[str] | None = None, resource_plan_file: str | None = None,
-                 auto: str = "default"):
+                 auto: str = "default", *,
+                 workload: str | None = None, first_output_weight: float | None = None):
         """max_ctx: tokens, or "max": the model's own context, or the longest the GPU and host memory hold.
         width: drafts per round (0: chosen each round by the speculation controller).
         activations: PREFILL[/DECODE] (docs/models.md, Precision), None as the file has it: "q8", "bf16", "mxfp8",
@@ -236,7 +252,10 @@ class Engine:
         ple: placement of packed n-gram rows ("auto", "gpu", "host" or "disk").
         ple_hot_mb: row cache budget in MiB of a table read from disk (0: none), including row directory overhead.
         shard_file: more files of a GGUF model, one path or a list (--shard): one of its split's files from another
-        directory, or an extra shard such as llama.cpp's PLE-only GGUF beside its PLE-less one."""
+        directory, or an extra shard such as llama.cpp's PLE-only GGUF beside its PLE-less one.
+        workload, first_output_weight: the load's choice of what a reply's time is worth (--workload,
+        --first-output-weight): "auto", "chat", "agent" or "batch", and a weight from 0 to 1e6 in place of the
+        workload's; None: not given."""
         if ple is not None:
             if ple not in {"auto", "gpu", "host", "disk"}:
                 raise ValueError(f"unknown PLE placement {ple!r}")
@@ -281,6 +300,7 @@ class Engine:
                          shard_file.encode() if shard_file else None,
                          os.path.expanduser(os.fspath(resource_plan_file)).encode() if resource_plan_file else None,
                          auto_levels[auto])
+        _workload_choice(opts, workload, first_output_weight)
         err = _Err()
         self._h = self._lib.flyx_load(os.path.expanduser(model).encode(), C.byref(opts), C.byref(err))
         if not self._h:
@@ -401,6 +421,8 @@ class Session:
                 callback_error = error
                 return 1
 
+        # A call with neither on_text nor on_event hands its caller the reply only once it is whole.
+        req.whole_reply = int(on_text is None and on_event is None)
         err = _Err()
         with self._lock:
             handle = self._open_handle()
@@ -433,13 +455,16 @@ class Session:
 
     def generate(self, tokens=None, text=None, max_new_tokens=256, ignore_eos=False, on_text=None,
                  temperature=0.0, top_p=1.0, top_k=0, seed=0, stop=None, presence_penalty=0.0,
-                 frequency_penalty=0.0) -> list[int]:
+                 frequency_penalty=0.0, *, workload=None, first_output_weight=None) -> list[int]:
         """Continue a token sequence (or raw text, after its tokenizer's prefix: Engine.tokenize's tokens).  Returns
         the new token ids.
 
         presence_penalty / frequency_penalty (the OpenAI definition): what a
         token already chosen in this reply loses from its logit, once and per
-        time it was chosen."""
+        time it was chosen.
+
+        workload, first_output_weight: as Engine takes them, this reply's own, over the load's; a call with no on_text
+        takes its reply whole, which auto weighs as an agent's."""
         req, keep = _Req(), []
         if tokens is not None and text is not None:
             raise ValueError("pass either tokens or text, not both")
@@ -458,12 +483,13 @@ class Session:
             raise ValueError("generate() requires either tokens or text")
         req.max_new_tokens, req.ignore_eos = max_new_tokens, int(ignore_eos)
         self._sampling(req, temperature, top_p, top_k, seed, stop, keep, presence_penalty, frequency_penalty)
+        _workload_choice(req, workload, first_output_weight)
         return self._run(req, on_text)[0]
 
     @classmethod
     def _chat_req(cls, messages, max_new_tokens, enable_thinking, temperature, top_p, top_k, seed, stop,
                   presence_penalty, frequency_penalty, *, split_output=False, tools=None, tool_choice=None,
-                  parallel_tool_calls=True, response_format=None):
+                  parallel_tool_calls=True, response_format=None, workload=None, first_output_weight=None):
         req, keep = _Req(), []
         mj = json.dumps(messages, ensure_ascii=False).encode()
         keep.append(mj)
@@ -478,35 +504,47 @@ class Session:
             req.single_tool_call = int(not parallel_tool_calls)
         req.enable_thinking, req.max_new_tokens = int(enable_thinking), max_new_tokens
         cls._sampling(req, temperature, top_p, top_k, seed, stop, keep, presence_penalty, frequency_penalty)
+        _workload_choice(req, workload, first_output_weight)
         return req, keep
 
     def chat_full(self, messages, tools=None, max_new_tokens=1024, enable_thinking=True, temperature=0.0,
                   top_p=1.0, top_k=0, seed=0, stop=None, on_text=None, on_event=None, tool_choice=None,
                   parallel_tool_calls=True, response_format=None, presence_penalty=0.0,
-                  frequency_penalty=0.0) -> dict:
+                  frequency_penalty=0.0, *, workload=None, first_output_weight=None) -> dict:
         """One assistant turn.  Returns {"content", "reasoning", "tool_calls": [{"name", "arguments"}]}.
 
         tool_choice and response_format take the OpenAI values ("required",
-        {"type": "function", "function": {"name": ...}}, {"type": "json_object"}, ...)."""
+        {"type": "function", "function": {"name": ...}}, {"type": "json_object"}, ...).
+
+        workload, first_output_weight: as Engine takes them, this reply's own, over the load's; a call with neither
+        on_text nor on_event takes its reply whole, which auto weighs as an agent's."""
         req, _keep = self._chat_req(
             messages, max_new_tokens, enable_thinking, temperature, top_p, top_k, seed, stop,
             presence_penalty, frequency_penalty, split_output=True, tools=tools, tool_choice=tool_choice,
-            parallel_tool_calls=parallel_tool_calls, response_format=response_format)
+            parallel_tool_calls=parallel_tool_calls, response_format=response_format, workload=workload,
+            first_output_weight=first_output_weight)
         _, content, reasoning, calls = self._run(req, on_text, on_event)
         return {"content": content, "reasoning": reasoning, "tool_calls": calls}
 
     def chat(self, messages, max_new_tokens=256, enable_thinking=True, on_text=None, *,
              temperature=0.0, top_p=1.0, top_k=0, seed=0, stop=None, presence_penalty=0.0,
-             frequency_penalty=0.0) -> str:
-        """One assistant turn as raw text (thinking included, if any)."""
+             frequency_penalty=0.0, workload=None, first_output_weight=None) -> str:
+        """One assistant turn as raw text (thinking included, if any).
+
+        workload, first_output_weight: as Engine takes them, this reply's own, over the load's; a call with no on_text
+        takes its reply whole, which auto weighs as an agent's."""
         req, _keep = self._chat_req(
             messages, max_new_tokens, enable_thinking, temperature, top_p, top_k, seed, stop,
-            presence_penalty, frequency_penalty)
+            presence_penalty, frequency_penalty, workload=workload, first_output_weight=first_output_weight)
         return self._run(req, on_text)[1]
 
     def score(self, *, tokens=None, text=None, messages=None, continuation=None, continuation_tokens=None,
-              top_logprobs=0, no_prefix_reuse=False, enable_thinking=True) -> dict:
-        """Teacher-force a continuation after a prompt and return per-token logprobs."""
+              top_logprobs=0, no_prefix_reuse=False, enable_thinking=True, workload=None,
+              first_output_weight=None) -> dict:
+        """Teacher-force a continuation after a prompt and return per-token logprobs.
+
+        workload, first_output_weight: as Engine takes them, this score's own, over the load's; a score shows
+        no output, so its first output weighs 0 whatever they say."""
         n_prompt = int(tokens is not None) + int(text is not None) + int(messages is not None)
         if n_prompt != 1:
             raise ValueError("pass exactly one of tokens, text, or messages")
@@ -529,6 +567,7 @@ class Session:
             keep.append(mj)
             req.messages_json = mj
             req.enable_thinking = int(enable_thinking)
+        _workload_choice(req, workload, first_output_weight)
         sreq = _ScoreReq()
         sreq.top_logprobs = int(top_logprobs)
         sreq.no_prefix_reuse = int(no_prefix_reuse)

@@ -7,7 +7,9 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "apps/common/model_source.h"
@@ -143,6 +145,66 @@ void test_saved_load_settings() {
   const flyx::EngineOptions open = restored({{"model", "m"}}, {});
   check(open.lookup && !open.lookup_given && !open.draft_trees_given,
         "lookup and draft_trees, not chosen, are not taken for a choice (FLYX_LOOKUP and FLYX_DRAFT_TREES still count)");
+  using Kind = flyx::plan::WorkloadKind;
+  next.workload.kind = Kind::chat;
+  next.workload.first_output_weight = 3.0;
+  const auto defaults = restored({{"model", "m"}}, next).workload;
+  check(defaults.kind == Kind::automatic && !defaults.first_output_weight,
+        "a saved automatic workload keeps its own weight on a server with different defaults");
+  const auto given = restored({{"model", "m"}, {"workload", "batch"}, {"first_output_weight", 0.0}}, next).workload;
+  check(given.kind == Kind::batch && given.first_output_weight == 0.0,
+        "a saved workload keeps an explicit zero first-output weight");
+}
+
+// POST /v1/load's workload and first_output_weight over a server started with --workload chat --first-output-weight
+// 3: each one given replaces the server's, absent or null keeps it, a weight "auto" drops the server's, and a value a
+// request could not give is refused in the words a request's is (read_workload).
+void test_load_workload() {
+  using ojson = nlohmann::ordered_json;
+  using Kind = flyx::plan::WorkloadKind;
+  flyx::EngineOptions cli;
+  cli.workload.kind = Kind::chat;
+  cli.workload.first_output_weight = 3.0;
+  std::string err;
+  auto takes = [&](const ojson& j, Kind kind, std::optional<double> weight) {
+    ModelHost::Want w;
+    return want_from_json(j, cli, &w, &err) && w.eo.workload.kind == kind &&
+           w.eo.workload.first_output_weight == weight;
+  };
+  check(takes({{"model", "m"}}, Kind::chat, 3) &&
+            takes({{"model", "m"}, {"workload", nullptr}, {"first_output_weight", nullptr}}, Kind::chat, 3),
+        "workload and first_output_weight absent or null: the server's --workload and --first-output-weight");
+  check(takes({{"model", "m"}, {"workload", "agent"}}, Kind::agent, 3) &&
+            takes({{"model", "m"}, {"workload", "auto"}}, Kind::automatic, 3),
+        "a workload alone replaces the server's, the server's weight kept");
+  check(takes({{"model", "m"}, {"first_output_weight", 0}}, Kind::chat, 0),
+        "a first_output_weight of 0 alone replaces the server's, the server's workload kept");
+  check(takes({{"model", "m"}, {"workload", "batch"}, {"first_output_weight", 2.5}}, Kind::batch, 2.5),
+        "a workload and a first_output_weight: both the load's");
+  check(takes({{"model", "m"}, {"first_output_weight", "auto"}}, Kind::chat, std::nullopt) &&
+            takes({{"model", "m"}, {"workload", "agent"}, {"first_output_weight", "auto"}}, Kind::agent, std::nullopt),
+        "a first_output_weight \"auto\": no weight, the server's dropped (the workload's own holds)");
+  for (const ojson& bad : {ojson("fast"), ojson(""), ojson(1)}) {
+    ModelHost::Want w;
+    err.clear();
+    check(!want_from_json({{"model", "m"}, {"workload", bad}}, cli, &w, &err) &&
+              err == "workload must be auto, chat, agent or batch",
+          "workload " + bad.dump() + " refused in a request's words: " + err);
+  }
+  {
+    ModelHost::Want w;
+    err.clear();
+    check(!want_from_json({{"model", "m"}, {"workload", "fast"}, {"first_output_weight", "auto"}}, cli, &w, &err) &&
+              err == "workload must be auto, chat, agent or batch",
+          "workload \"fast\" beside a first_output_weight \"auto\" refused in a request's words: " + err);
+  }
+  for (const ojson& bad : {ojson(-1), ojson("2"), ojson("Auto"), ojson(1000001)}) {
+    ModelHost::Want w;
+    err.clear();
+    check(!want_from_json({{"model", "m"}, {"first_output_weight", bad}}, cli, &w, &err) &&
+              err == "first_output_weight must be a number from 0 to 1e6",
+          "first_output_weight " + bad.dump() + " refused in a request's words: " + err);
+  }
 }
 
 void test_chat_kwargs() {
@@ -767,6 +829,64 @@ void test_read_ignore_eos() {
   }
 }
 
+// "workload" and "first_output_weight" (every endpoint that runs the model, and count_tokens): the request's own choice
+// of its reply's objective.  Absent and null leave each unset, the load's choice then; a kind that is none of the four,
+// or a weight that is no number from 0 to 1e6, is refused with the field named (HTTP 400) and leaves the choice as it
+// was.
+void test_read_workload() {
+  using flyx::ojson;
+  using flyx::plan::WorkloadChoice;
+  using Kind = flyx::plan::WorkloadKind;
+  std::string err;
+  WorkloadChoice choice;
+  check(read_workload(ojson::object(), &choice, &err) && !choice.kind && !choice.first_output_weight,
+        "absent workload and first_output_weight leave both unset");
+  check(read_workload({{"workload", nullptr}, {"first_output_weight", nullptr}}, &choice, &err) && !choice.kind &&
+            !choice.first_output_weight,
+        "null workload and first_output_weight leave both unset too");
+  const std::pair<const char*, Kind> kinds[] = {
+      {"auto", Kind::automatic}, {"chat", Kind::chat}, {"agent", Kind::agent}, {"batch", Kind::batch}};
+  for (const auto& [name, kind] : kinds) {
+    choice = {};
+    check(read_workload({{"workload", name}}, &choice, &err) && choice.kind == kind && !choice.first_output_weight,
+          std::string("workload ") + name + " is the request's kind, its weight left unset");
+  }
+  for (const ojson& weight : {ojson(0), ojson(2.5), ojson(7), ojson(1e6)}) {
+    choice = {};
+    check(read_workload({{"first_output_weight", weight}}, &choice, &err) && !choice.kind &&
+              choice.first_output_weight == weight.get<double>(),
+          "first_output_weight " + weight.dump() + " is the request's weight, its kind left unset");
+  }
+  choice = {};
+  check(read_workload({{"workload", "batch"}, {"first_output_weight", 4}}, &choice, &err) &&
+            choice.kind == Kind::batch && choice.first_output_weight == 4.0,
+        "a request may give both");
+  const WorkloadChoice before = choice;
+  const auto unchanged = [&] {
+    return choice.kind == before.kind && choice.first_output_weight == before.first_output_weight;
+  };
+  for (const ojson& bad : {ojson("fast"), ojson("Chat"), ojson(""), ojson(1), ojson(true), ojson::array(),
+                           ojson::object()}) {
+    err.clear();
+    check(!read_workload({{"workload", bad}}, &choice, &err) && err == "workload must be auto, chat, agent or batch" &&
+              unchanged(),
+          "a workload that is none of the four kinds is refused: " + bad.dump());
+  }
+  for (const ojson& bad : {ojson(-1), ojson(-0.5), ojson(1000001), ojson(1e300), ojson("2"), ojson("auto"),
+                           ojson(true), ojson::array(), ojson::object()}) {
+    err.clear();
+    check(!read_workload({{"workload", "chat"}, {"first_output_weight", bad}}, &choice, &err) &&
+              err == "first_output_weight must be a number from 0 to 1e6" && unchanged(),
+          "a first_output_weight that is no number from 0 to 1e6 is refused, the kind beside it not taken: " +
+              bad.dump());
+  }
+  const WorkloadChoice defaults{.kind = Kind::chat, .first_output_weight = 3.0};
+  err.clear();
+  check(!read_workload({{"workload", "agent"}, {"first_output_weight", "Auto"}}, &choice, &err, &defaults) &&
+            err == "first_output_weight must be a number from 0 to 1e6" && unchanged(),
+        "a refused load takes neither the server defaults nor the valid field");
+}
+
 void test_read_sampling() {
   using flyx::ojson;
   using Mode = flyx::apps::SamplingMode;
@@ -1083,6 +1203,7 @@ int main() {
   test_load_auto();
   test_load_prefer();
   test_saved_load_settings();
+  test_load_workload();
   test_chat_kwargs();
   test_dns_rebinding_and_lan_hosts();
   test_forwarded_and_management_policy();
@@ -1090,6 +1211,7 @@ int main() {
   test_session_key();
   test_read_sampling();
   test_read_ignore_eos();
+  test_read_workload();
   test_append_json_string();
   test_error_envelopes();
   test_classify_job_error();

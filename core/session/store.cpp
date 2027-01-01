@@ -398,6 +398,28 @@ uint64_t SnapshotStore::ancestor(uint64_t tip, size_t retained) const {
   return 0;
 }
 
+namespace {
+// Whether capture `e` is the start of a checkpoint of `prefix`, and whether it is all of it, as a checkpoint to resume
+// from, with its pre-head vector where one is asked for.
+bool starts(const SnapshotStore::Entry& e, const std::vector<int32_t>& prefix,
+            const std::vector<interfaces::MediaSpan>& media) {
+  return vision::media_prefix_equal(e.prefix, e.media, prefix, media);
+}
+bool holds(const SnapshotStore::Entry& e, const std::vector<int32_t>& prefix,
+           const std::vector<interfaces::MediaSpan>& media, bool staging_only, bool has_head) {
+  return e.prefix.size() == prefix.size() && e.media == media && (staging_only || !e.staging_only) &&
+         (!has_head || e.has_head);
+}
+}  // namespace
+
+SnapshotStore::Captured SnapshotStore::captured(uint64_t tip, const std::vector<int32_t>& prefix,
+                                                const std::vector<interfaces::MediaSpan>& media, bool has_head) const {
+  const Entry* e = by_id(ancestor(tip, prefix.size()));
+  while (e && !starts(*e, prefix, media)) e = by_id(e->parent);
+  if (!e) return {};
+  return {int(e->prefix.size()), holds(*e, prefix, media, /*staging_only=*/false, has_head)};
+}
+
 bool SnapshotStore::available(Entry& entry, std::unordered_map<const Entry*, bool>* cache) {
   std::vector<Entry*> visited;
   Entry* e = &entry;
@@ -594,13 +616,11 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
     const Entry* const furthest = by_id(tip);
     *disk_tip = furthest && furthest->prefix.size() > prefix.size() ? tip : captured;
   };
-  while (parent && (!vision::media_prefix_equal(parent->prefix, parent->media, prefix, media) ||
-                    !available(*parent))) {
+  while (parent && (!starts(*parent, prefix, media) || !available(*parent))) {
     if (!disk_enabled()) return *why = kDiskFailed, false;
     parent = by_id(parent->parent);
   }
-  if (parent && parent->prefix.size() == prefix.size() && parent->media == media &&
-      (staging_only || !parent->staging_only) && (!opts.has_head || parent->has_head)) {
+  if (parent && holds(*parent, prefix, media, staging_only, opts.has_head)) {
     if (history) parent->history = std::move(history);
     if (parent->kind == CkptKind::kOther && opts.kind != CkptKind::kOther) parent->kind = opts.kind;
     parent->in_pass = parent->in_pass || opts.in_pass;

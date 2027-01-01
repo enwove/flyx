@@ -31,6 +31,8 @@ struct ColdCpu {
 };
 const ColdCpu& cold_cpu();
 const float* cold_half_values();  // every binary16 bit pattern's value as float32
+// The sum of a row's 32 streams by the GPU's tree over its warp lanes (warp_tree_sum: xor 1, 2, 4, 8, 16), bit for bit.
+float cold_tree32(const float* lanes);
 
 // The widest SIMD the fast dots use here (cold_dot.cpp picks the kernels; scalar where the CPU has none).
 inline CpuIsa cold_fast_isa() {

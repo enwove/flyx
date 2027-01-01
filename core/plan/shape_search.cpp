@@ -204,7 +204,7 @@ class ShapeSearch {
       if (!budgets.device_bytes) continue;
       const ResourceManifest& pass = *pricing_.manifest(k);
       for (const auto& step : pass.steps) {
-        const uint64_t workspace = step.workspace_bytes() + budgets.carried_prefill_bytes;
+        const uint64_t workspace = step.workspace_bytes + budgets.carried_prefill_bytes;
         const uint64_t room = budgets.device_bytes - std::min(budgets.device_bytes, workspace);
         uint64_t read = 0;
         for (const auto& u : step.uses) {

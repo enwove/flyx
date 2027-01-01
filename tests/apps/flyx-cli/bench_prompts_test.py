@@ -4,7 +4,8 @@ with --suffix the same as its message written out; token ids as given), every pr
 the record (a round whose last token, the end token, was a draft marked so), the drafted run's answers those of plain
 decoding, its rounds read by kind (bench/ab/rounds_by_kind.py), the record on stdout with --json alone, a bad line
 refused by its number before any prompt runs, and an output file that cannot be written before the model loads; the
-built-in prompts' --json; --cycle's rounds past the engine's refused at load.
+built-in prompts' --json; --cycle's rounds past the engine's refused at load; both records name the load's workload and
+the weight its replies' first output had (--workload, --first-output-weight), which -v says as the model loads.
 
     python tests/apps/flyx-cli/bench_prompts_test.py FLYX ASSETS TEMPLATE   (TEMPLATE: tests/core/render/templates/
                                                                             qwen3.5.jinja, the tiny model's has none)
@@ -71,6 +72,9 @@ with tempfile.TemporaryDirectory() as tmp:
     check(ps[1]["prompt_ids"] == rendered, "messages: rendered as written")
     check(ps[2]["prompt_ids"] == [1, 5, 6, 7], "token ids: the prompt as given")
     check(rec["max_new_tokens"] == 64 and rec["kv"] in ("16", "fp8", "nvfp4") and rec["eos_ids"], "what the run used")
+    check((rec.get("workload"), rec.get("first_output_weight")) == ("auto", 10),
+          "the workload in the record: auto, its replies read as a stream's (the first output weighs 10)",
+          (rec.get("workload"), rec.get("first_output_weight")))
     accepted = verified = 0
     for p in ps:
         stopped = p["finish"] == "stop"
@@ -156,6 +160,11 @@ with tempfile.TemporaryDirectory() as tmp:
     alone = flyx("run", MODEL, "--backend", "cpu_ref", "--no-spec", "--no-lookup", "-p", QUESTION, "-n", "12")
     check(cycled.returncode == 0 and cycled.stdout and cycled.stdout == alone.stdout,
           "--cycle 0,1: plain decoding's text", (cycled.returncode, cycled.stdout, alone.stdout, cycled.stderr[-300:]))
+    # run -v states the load's workload: left alone, each reply as it is read.
+    wordy = flyx("run", MODEL, "--backend", "cpu_ref", "--no-spec", "--no-lookup", "-v", "-p", QUESTION, "-n", "12")
+    check(wordy.returncode == 0 and wordy.stdout == alone.stdout and
+          "\nworkload auto: a streamed reply's first output weighs 10, a whole reply's 0\n" in wordy.stderr,
+          "run -v: the load's workload, the text as without it", (wordy.returncode, wordy.stderr[-400:]))
 
     nowhere = os.path.join(tmp, "no_such_dir", "out.json")
     for what, args in (("a prompt set", ["--prompts", prompt_set]), ("the built-in prompts", [])):
@@ -172,6 +181,25 @@ with tempfile.TemporaryDirectory() as tmp:
           "the built-in prompts: --json still the record alone on stdout", r.stdout[:200])
     check(builtin is not None and builtin.get("ctx") == 4096, "the built-in prompts' record: the context it ran at",
           None if builtin is None else builtin.get("ctx"))
+    # The workload a record names: the kind the load was given and the weight its replies' first output had (a
+    # command's replies are read as a stream's); -v says it as the model loads, the weight with the digits given.
+    for flags, named, said in (
+            (["--workload", "batch"], ("batch", 0),
+             "workload batch: a reply's first output weighs 0, the queue's wait not counted"),
+            (["--workload", "agent", "--first-output-weight", "2.5"], ("agent", 2.5),
+             "workload agent: a reply's first output weighs 2.5"),
+            (["--first-output-weight", "2.5"], ("auto", 2.5), "workload auto: a reply's first output weighs 2.5"),
+            (["--first-output-weight", "999999.5"], ("auto", 999999.5),
+             "workload auto: a reply's first output weighs 999999.5")):
+        r = flyx("bench", MODEL, "--backend", "cpu_ref", "-n", "4", "-v", *flags, "--json")
+        try:
+            weighed = json.loads(r.stdout)
+        except ValueError:
+            weighed = None
+        check(weighed is not None and (weighed.get("workload"), weighed.get("first_output_weight")) == named,
+              f"{' '.join(flags)}: the record's workload and the weight its replies ran under",
+              r.stdout[:200] if weighed is None else (weighed.get("workload"), weighed.get("first_output_weight")))
+        check(f"\n{said}\n" in r.stderr, f"{' '.join(flags)}: -v says the load's workload", r.stderr[-400:])
     out = os.path.join(tmp, "builtin.json")
     r = flyx("bench", MODEL, "--backend", "cpu_ref", "-n", "8", "--json", out)
     check(r.returncode == 0 and os.path.exists(out) and "decode:" in r.stdout,

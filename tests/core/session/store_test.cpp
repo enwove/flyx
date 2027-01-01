@@ -7,14 +7,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <optional>
 #include <string>
 #include <vector>
 
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/plan/hardware_speeds.h"
-#include "core/session/snapshot_worth.h"
+#include "core/plan/unified_planner.h"
 #include "core/session/store.h"
 #include "tests/common/check.h"
 
@@ -65,40 +64,12 @@ int load(flyx_seq* seq, const flyx_host_pieces* src, uint64_t bytes, int32_t) {
 
 int host_allocations = 0, host_frees = 0;
 
-// Conversations at rest leave where the request beside them gains more than their way out and back costs.
-void conversations_at_rest_priced() {
-  using flyx::conversations_to_park;
-  // Three of them; each layer whose room comes free takes 10 ms off each of the request's rounds, and the prompt rows
-  // it shares with the one whose session it takes over take `shared` ms.
-  int asked = 0;
-  auto saved = [&asked](int rounds, std::vector<double> layers, double shared = 0.0) {
-    return [&asked, rounds, layers, shared](size_t gone) -> std::optional<double> {
-      return ++asked, rounds * 10.0 * layers[gone] + shared;
-    };
-  };
-  const std::vector<double> small{50.0, 50.0, 50.0};
-  check(conversations_to_park(small, saved(64, {0, 1, 2, 3})) == 3, "each frees a layer: all of them leave");
-  check(conversations_to_park(small, saved(64, {0, 1, 1, 1})) == 1, "one frees all there is: one leaves");
-  check(conversations_to_park(small, saved(64, {0, 0, 1, 1})) == 2, "a layer takes the room of two");
-  check(conversations_to_park(small, saved(4, {0, 1, 1, 1})) == 0, "a short reply does not pay for one");
-  check(conversations_to_park(small, saved(4, {0, 1, 1, 1}, 20.0)) == 1,
-        "a short reply that also shares prompt rows with one pays for that one");
-  check(conversations_to_park({50.0, 2000.0, 50.0}, saved(64, {0, 1, 2, 3})) == 1,
-        "a long history costs more than the layer in its place");
-  asked = 0;
-  check(conversations_to_park(small, saved(64, {0, 0, 0, 0})) == 0 && asked == 1,
-        "no layer comes back with all of them gone: told by one forecast");
-  check(conversations_to_park(small, [](size_t) { return std::optional<double>(); }) == 0 &&
-            conversations_to_park({}, saved(64, {0})) == 0,
-        "no forecast, or none at rest: none leaves");
-}
-
 // A checkpoint's snapshot is kept at the floor (one default prompt pass) on any device, and below it only where the
 // device measured its rates and the copy out and back costs less than recomputing the tokens.
 void snapshot_worth_crossover() {
-  using flyx::kSnapshotFloorTokens;
-  using flyx::SnapshotRates;
-  using flyx::snapshot_worth;
+  using flyx::plan::kSnapshotFloorTokens;
+  using flyx::plan::SnapshotRates;
+  using flyx::plan::snapshot_worth;
   const SnapshotRates unpriced{};
   check(!snapshot_worth(kSnapshotFloorTokens - 1, 1.0e15, 1, unpriced), "below the floor, unmeasured rates keep none");
   check(snapshot_worth(kSnapshotFloorTokens, 0.0, uint64_t(1) << 40, unpriced), "at the floor, kept on any device");
@@ -120,17 +91,17 @@ void snapshot_worth_crossover() {
   hs.pcie_d2h_bytes_per_ms = 48.0e6;
   hs.gpu_compute_flops_per_ms = 1.0e11;
   hs.gemm_anchors = {{1, 1.0e10}, {256, 1.0e11}};
-  check(!flyx::measured_snapshot_rates(hs, 256).priced(), "prior rates price no snapshot");
+  check(!flyx::plan::measured_snapshot_rates(hs, 256).priced(), "prior rates price no snapshot");
   hs.stamp_probe(flyx::plan::SpeedParam::pcie_h2d);
   hs.stamp_probe(flyx::plan::SpeedParam::pcie_d2h);
-  check(!flyx::measured_snapshot_rates(hs, 256).priced(), "a GEMM rate seeded, not yet observed, prices none");
+  check(!flyx::plan::measured_snapshot_rates(hs, 256).priced(), "a GEMM rate seeded, not yet observed, prices none");
   hs.stamp_observed(flyx::plan::SpeedParam::gpu_compute);
-  const SnapshotRates measured = flyx::measured_snapshot_rates(hs, 256);
+  const SnapshotRates measured = flyx::plan::measured_snapshot_rates(hs, 256);
   check(measured.priced() && measured.save_bytes_per_ms == 48.0e6 && measured.load_bytes_per_ms == 52.0e6 &&
             measured.recompute_flops_per_ms == hs.effective_flops_per_ms(256),
         "measured rates: D2H out, H2D back, the pass width's GEMM rate");
   hs.is_cpu_backend = true;
-  check(!flyx::measured_snapshot_rates(hs, 256).priced(), "a backend of fixed rates (cpu_ref) prices none");
+  check(!flyx::plan::measured_snapshot_rates(hs, 256).priced(), "a backend of fixed rates (cpu_ref) prices none");
 }
 }  // namespace
 
@@ -741,6 +712,5 @@ int main() {
   }
   fs::remove(dir);
   snapshot_worth_crossover();
-  conversations_at_rest_priced();
   return flyx::test::finish("snapshot_store_test");
 }

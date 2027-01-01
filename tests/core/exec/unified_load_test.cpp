@@ -735,8 +735,8 @@ int main(int argc, char** argv) {
       check(e->has_drafter(), "has_drafter() true when MTP active");
       const plan::WorkBatch wb_on = e->make_unified_work_batch(1, 0, true, s.plan_session_id());
       const interfaces::SessionBinding sb_on = unified_session_binding(*e, s, 0);
-      check(wb_on.speculation && wb_on.round_width == 3 && sb_on.speculation,
-            "active drafter enables speculation and round_width");
+      check(wb_on.speculation && wb_on.round_width == 3 && wb_on.draft_share == 1.0 && sb_on.speculation,
+            "active drafter enables speculation and round_width, its rounds drafting");
       check(wb_on.allow_host_compute && !wb_on.force_host_compute,
             "default backend_options sets allow_host_compute=true, force_host_compute=false");
 
@@ -747,8 +747,8 @@ int main(int argc, char** argv) {
       check(!e->has_drafter(), "has_drafter() false when drafter==none with model_->drafters() > 0");
       const plan::WorkBatch wb_off = e->make_unified_work_batch(1, 0, true, s.plan_session_id());
       const interfaces::SessionBinding sb_off = unified_session_binding(*e, s, 0);
-      check(!wb_off.speculation && wb_off.round_width == 0 && !sb_off.speculation,
-            "drafter==none yields speculation==false and round_width==0 despite model_->drafters() > 0");
+      check(!wb_off.speculation && wb_off.round_width == 0 && wb_off.draft_share == 0.0 && !sb_off.speculation,
+            "drafter==none yields speculation==false, round_width==0 and draft_share==0 despite drafters() > 0");
     }
 
     // Auto width (-1) uses expected_round_rows - 1 (never hardcoded <= 4): check both Engine auto width and a
@@ -766,8 +766,8 @@ int main(int argc, char** argv) {
       const int exp_w = std::max(
           0, plan::expected_round_rows(e_auto->model(), true, -1, auto_opts.adaptive, auto_opts.draft_trees) - 1);
       const plan::WorkBatch wb_auto = e_auto->make_unified_work_batch(1, 0, true, 0);
-      check(wb_auto.speculation && wb_auto.round_width == exp_w,
-            "auto decode round_width matches expected_round_rows - 1");
+      check(wb_auto.speculation && wb_auto.round_width == exp_w && wb_auto.draft_share == 1.0,
+            "auto decode round_width matches expected_round_rows - 1, its rounds drafting");
 
       struct DFlash2StubModel final : interfaces::Model {
         flyx_model_desc d{};
@@ -834,8 +834,8 @@ int main(int argc, char** argv) {
     mapped_opts.backend_options = "expert_path=mapped";
     check(e->load(argv[1], mapped_opts, &err), "load tiny model with opt.drafter=none, expert_path=mapped: " + err);
     const plan::WorkBatch wb_mapped = e->make_unified_work_batch(1, 0, true, 0);
-    check(!e->has_drafter() && !wb_mapped.speculation && wb_mapped.round_width == 0,
-          "real load with opt.drafter=none yields speculation==false and round_width==0");
+    check(!e->has_drafter() && !wb_mapped.speculation && wb_mapped.round_width == 0 && wb_mapped.draft_share == 0.0,
+          "real load with opt.drafter=none yields speculation==false, round_width==0 and draft_share==0");
     check(!wb_mapped.allow_host_compute && !wb_mapped.force_host_compute,
           "cached expert_path=mapped sets allow_host_compute=false, force_host_compute=false");
 

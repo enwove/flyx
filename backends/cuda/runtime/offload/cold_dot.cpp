@@ -134,6 +134,15 @@ const ColdCpu& cold_cpu() {
   return cpu;
 }
 
+float cold_tree32(const float* l) {
+  float p[16], q[8], r[4], s[2];
+  for (int i = 0; i < 16; ++i) p[i] = l[2 * i] + l[2 * i + 1];
+  for (int i = 0; i < 8; ++i) q[i] = p[2 * i] + p[2 * i + 1];
+  for (int i = 0; i < 4; ++i) r[i] = q[2 * i] + q[2 * i + 1];
+  for (int i = 0; i < 2; ++i) s[i] = r[2 * i] + r[2 * i + 1];
+  return s[0] + s[1];
+}
+
 const float* cold_half_values() {
   static const std::vector<float> table = [] {
     std::vector<float> values(65536);

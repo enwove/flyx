@@ -11,6 +11,15 @@
 #include "core/plan/tier_demotion.h"
 
 namespace flyx::plan {
+
+bool reads_embedding_in_place(const WalkIndex& index, size_t id, bool pageable, double h2d, double host_read) {
+  const interfaces::ResourceObject& o = index.manifest().objects[id];
+  if (o.kind != interfaces::ObjectKind::embed_weights || pageable) return false;
+  const uint64_t rows = index.in_place_bytes(id);
+  const double mapped = host_read > 0 ? host_read : h2d;
+  return rows > 0 && mapped > 0 && h2d > 0 && double(rows) / mapped < double(o.bytes) / h2d;
+}
+
 namespace {
 
 using interfaces::ObjectKind;
@@ -109,23 +118,13 @@ class Candidate {
   }
 
   void place_streamed_weight(size_t id) {
-    if (reads_embedding_in_place(id)) {
+    if (reads_embedding_in_place(index_, id, input_.fixed_host_pageable[id] != 0, input_.speeds.pcie_h2d_bytes_per_ms,
+                                 input_.speeds.host_read_bytes_per_ms)) {
       plan_.keep[id] = Keep::host_read;
     } else {
       plan_.keep[id] = Keep::streamed;
       streamed_.push_back(int(id));
     }
-  }
-
-  // A pinned embedding table whose looked-up rows cross the link in place sooner than the whole table is pulled before
-  // step 0.
-  bool reads_embedding_in_place(size_t id) const {
-    const ResourceObject& o = m_.objects[id];
-    if (o.kind != ObjectKind::embed_weights || input_.fixed_host_pageable[id] != 0) return false;
-    const uint64_t rows = index_.in_place_bytes(id);
-    const double h2d = input_.speeds.pcie_h2d_bytes_per_ms;
-    const double mapped = input_.speeds.host_read_bytes_per_ms > 0 ? input_.speeds.host_read_bytes_per_ms : h2d;
-    return rows > 0 && mapped > 0 && h2d > 0 && double(rows) / mapped < double(o.bytes) / h2d;
   }
 
   // ---- The price of a plan ----

@@ -4568,7 +4568,7 @@ const flyx_backend_api kApi = {
     nullptr,  // last_pass_telemetry
     cold_layer_caps,
     seq_kv_geometry,
-    nullptr,  // prefill_workspace_minimum: the reference carves no device workspace, so no step needs a floor
+    nullptr,  // prefill_step_workspaces: the reference carves no device workspace
     nullptr,  // expert_prior_scores: the reference keeps no decode expert profile
     nullptr,  // kv_pool_usage: no paged K/V pool
     seq_stops_on_device,
@@ -4580,6 +4580,7 @@ const flyx_backend_api kApi = {
     nullptr,  // expert_cache_layers
     read_logprobs,
     score_head,
+    nullptr,  // graph_capture_attempts: no graphs
 };
 
 }  // namespace

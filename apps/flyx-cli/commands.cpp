@@ -60,8 +60,10 @@ std::unique_ptr<Engine> load(const Args& a) {
   auto e = std::make_unique<Engine>();
   std::string err;
   if (!e->load(a.model, o, &err)) std::exit(fail(err));
-  if (a.verbose)
+  if (a.verbose) {
     std::fprintf(stderr, "backend %s, widths %s\n", e->backend_name().c_str(), widths_str(*e).c_str());
+    std::fprintf(stderr, "workload %s\n", e->workload_text().c_str());
+  }
   return e;
 }
 

@@ -163,7 +163,6 @@ bool Engine::prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, co
     const int sub_rows = ord == interfaces::PrefillOrder::layer_by_layer
                              ? (shape.sub_rows > 0 ? std::min(shape.sub_rows, pass_rows) : pass_rows)
                              : 0;
-    if (prefill_nodes_.empty()) prefill_nodes_ = model_->prefill_program();
     flyx_program prog{};
     prog.phase = FLYX_PHASE_PREFILL;
     prog.nodes = prefill_nodes_.data();
@@ -250,27 +249,14 @@ void Engine::clear_unified_runtime() {
   unified_planner_.clear_cache();
   plan_allocator_.clear();
   backend_weight_bytes_by_key_.clear();
-  {
-    std::lock_guard<std::mutex> lock(workspace_floors_mu_);
-    workspace_floors_.clear();
-  }
+  step_workspaces_.open({});
   unified_manifest_ready_ = false;
   invalidate_session_bills();
 }
 
-std::optional<interfaces::ResourceManifest> Engine::build_adjusted_manifest_quoted(
-    const interfaces::ManifestRequest& req) const {
-  bool unquoted = false;
-  interfaces::ResourceManifest m = adjusted_manifest(req, &unquoted);
-  if (unquoted) return std::nullopt;
-  return m;
-}
-
-interfaces::ResourceManifest Engine::adjusted_manifest(const interfaces::ManifestRequest& req, bool* unquoted) const {
+interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::ManifestRequest& req) const {
   if (!model_) return {};
   interfaces::ManifestGenOptions opts{};
-  opts.force_q8_workspace = exec::draft_needs_q8_workspace(
-      active_draft_weights_, interfaces::backend_opt_get(opt_.backend_options, "draft_weights"));
   opts.draft_pick_rows = draft_pick_rows_;
   // Every caller (the load's shapes, the planners, hand plans) builds through here.  A request that names no K/V
   // geometry gets the load's snapshot (the primary session's, refresh_load_kv_geometry); one that names its own, a
@@ -278,45 +264,9 @@ interfaces::ResourceManifest Engine::adjusted_manifest(const interfaces::Manifes
   const interfaces::ManifestRequest bound = with_default_kv_geometry(req, load_kv_geometry_.get());
   interfaces::ResourceManifest m =
       model_->model_tree() ? model_->generate_tree_manifest(bound, opts).manifest : model_->resource_manifest(bound);
-  // The backend's own prefill carve can exceed the model's generic sizing of an op (a backend option the model
-  // does not name); its floor lands here, before the object adjustment below and before every early return, so
-  // the walk and the arena pack the workspace the pass will actually carve. Pure host, asked once per width;
-  // no hook (or no open model to ask) leaves the manifest as generated, and a refusal is the manifest's refusal.
-  if (bm_ && flyx_backend_has_prefill_workspace_minimum(api_)) {
-    const exec::PrefillWorkspaceMinimumFn minimum =
-        [this, unquoted](int32_t rows, int32_t enclosing_rows, int32_t step_kind, uint64_t* out_bytes) {
-          const std::tuple<int32_t, int32_t, int32_t> key{rows, enclosing_rows, step_kind};
-          {
-            std::lock_guard<std::mutex> lock(workspace_floors_mu_);
-            if (const auto it = workspace_floors_.find(key); it != workspace_floors_.end()) {
-              *out_bytes = it->second;
-              return 0;
-            }
-          }
-          if (unquoted) {
-            *unquoted = true;
-            return -1;
-          }
-          const int rc = api_->prefill_workspace_minimum(bm_, rows, enclosing_rows, step_kind, out_bytes);
-          if (rc == 0) {
-            std::lock_guard<std::mutex> lock(workspace_floors_mu_);
-            workspace_floors_.emplace(key, *out_bytes);
-          }
-          return rc;
-        };
-    std::string why;
-    if (!exec::apply_prefill_workspace_minimums(m, bound, minimum, &why)) {
-      // A quoted build calls no backend: it leaves a refusal to the caller's own build, which gives the backend's
-      // message with it.
-      if (unquoted) {
-        *unquoted = true;
-        return {};
-      }
-      // A refusal states no objects or steps (resource_manifest.h): return only the refusal, never the generated
-      // manifest stamped with it, so nothing prices, walks or publishes the refused shape's data.
-      return exec::refused_manifest(exec::with_backend_message(api_, why));
-    }
-  }
+  // A refusal states no objects or steps (resource_manifest.h): the refusal alone, never the generated manifest stamped
+  // with it, so nothing prices, walks or publishes the refused shape's data.
+  if (std::string why; !step_workspaces_.state(&m, &why)) return exec::refused_manifest(std::move(why));
   // The bytes the backend bound for an object where they differ from the model's (larger for padded weight layouts, or
   // smaller when adapters are carved outside paged slabs, weights are natively packed or an F32 file's experts held in
   // bf16), its uses' read and in-place bytes and a draft step's reads of it (draft_step_bytes) scaled with them.
@@ -511,7 +461,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.expert_cache = expert_cache_;
     st.expert_cache_layers = expert_cache_layers_;
     st.decode_experts = opt_.decode_experts;
-    st.decode_sessions = decode_sessions_.load();
+    st.decode_sessions = unified_planner_.decode_round().sessions;
     st.graph_room = graph_room_state(ledger_.reservations("session"));
     st.min_shape_rows = 512;
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
@@ -545,9 +495,6 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     return std::nullopt;
   };
   ctx.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
-  ctx.build_manifest_ahead = [this](const interfaces::ManifestRequest& mr) {
-    return build_adjusted_manifest_quoted(mr);
-  };
   ctx.reusable_tree_manifest = model_ && model_->model_tree();
   return ctx;
 }
@@ -636,11 +583,20 @@ plan::RouterHits Engine::read_router_hits(bool commit) {
   return hits;
 }
 
-exec::DecodeRoutes Engine::sample_decode_routes(int rounds) {
+plan::DecodeRoutes Engine::sample_decode_routes(int rounds) {
   // The caller holds resource_plan_mu_ through the preview solve. Counters are per model.
   const uint64_t epoch = generation_epoch();
   if (generations() != 1) return {};
   return {read_router_hits(/*commit=*/false), rounds, epoch, plan_allocator_.epoch()};
+}
+
+plan::HeatCheckChoice Engine::check_heat_rebalance(plan::HeatCheckLedger* ledger, const plan::HeatCheckAt& at,
+                                                   const exec::UnifiedExecutionLoop& loop,
+                                                   const plan::WorkBatch& work) {
+  plan::HeatCheckSource source = loop.heat_check_source(work);
+  source.keeps_every_expert = plan_allocator_.keeps_every_expert();
+  source.sample_routes = [this](int rounds) { return sample_decode_routes(rounds); };
+  return unified_planner_.check_heat_rebalance(ledger, at, source);
 }
 
 void Engine::clear_active_decode_heat() {
@@ -713,8 +669,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.pos_begin = std::max<int64_t>(pos_begin, 0);
   wb.max_ctx = std::max<int64_t>(opt_.max_ctx, 1);
   wb.session_id = session_id;
-  wb.draft_share = draft_share_.load();
-  wb.round_width = layout_round_width(wb.draft_share);
+  unified_planner_.decode_round().stamp(&wb);
   wb.widest_round_rows = decode_shape_.widest_round_rows;
   wb.bound_pass_rows = bound_pass_rows_;
   wb.is_decode_round = is_decode_round;
@@ -776,7 +731,6 @@ flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape
   unified_prefill_plans_[key] = lowered;
   unified_prefill_plan_ws_bytes_ = 0;
   if ((api_->prefill_carried_workspace || api_->prefill_workspace) && model_) {
-    if (prefill_nodes_.empty()) prefill_nodes_ = model_->prefill_program();
     flyx_program prog{};
     prog.phase = FLYX_PHASE_PREFILL;
     prog.nodes = prefill_nodes_.data();
@@ -809,7 +763,6 @@ bool Engine::lower_temporary_prefill(int width, interfaces::PrefillOrder order, 
   if (lbl && sub_rows < 1) return refuse("layer_by_layer needs an explicit sub_rows");
   if (!lbl && sub_rows != 0 && sub_rows != width)
     return refuse("pass_by_pass takes sub_rows 0 or equal to the width (the same thing)");
-  if (prefill_nodes_.empty()) prefill_nodes_ = model_->prefill_program();
   flyx_program prog{FLYX_PHASE_PREFILL, 0, width, int32_t(prefill_nodes_.size()), prefill_nodes_.data()};
   prog.cold_path = FLYX_PROGRAM_COLD_AUTO;
   prog.order = lbl ? FLYX_PROGRAM_ORDER_LAYER_BY_LAYER : FLYX_PROGRAM_ORDER_PASS_BY_PASS;

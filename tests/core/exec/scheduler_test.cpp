@@ -7,6 +7,9 @@
 // a queued job can be cancelled; a prompt longer than the context is refused
 // when it starts.
 //
+// On a CUDA-shaped device (parking): the conversations at rest priced for each request, the prompt's rows and passes
+// as they run, and which conversation it comes for told the planner.
+//
 //   scheduler_test MODEL.flyx BACKEND [queue | history | raw-clients | session-keys | ...]
 #include <algorithm>
 #include <atomic>
@@ -15,18 +18,23 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "core/exec/fused_batch_launch.h"
 #include "core/exec/scheduler.h"
+#include "core/os/env.h"
 #include "core/os/os.h"
 #include "tests/common/check.h"
+#include "tests/common/stderr_capture.h"
 
 using namespace flyx;
 
@@ -45,16 +53,15 @@ struct Reply {
   bool unavailable = false;
   int finish = 0;
   int new_tokens = 0;
-  double first_ms = 0, last_ms = 0;  // the first piece of text, the last event
+  double first_ms = 0;  // the first piece of text
   std::atomic<bool> started{false};  // text has arrived: the request is running
   std::thread reader;
 
   void read() {
     JobEvent ev;
     while (job->next(&ev, 120000)) {
-      last_ms = os::now_ms();
       if (ev.kind == JobEvent::kContent) {
-        if (first_ms == 0) first_ms = last_ms;
+        if (first_ms == 0) first_ms = os::now_ms();
         text += ev.text;
         started.store(true);
       } else if (ev.kind == JobEvent::kDone) {
@@ -141,9 +148,63 @@ Finished finished_as(const Scheduler& sched, const std::string& label) {
   return {};
 }
 
-void check_queue(Scheduler& sched) {
-  auto busy = send(sched, raw(sched, "busy", "Keep generating.", 1500));
-  busy->wait_started();
+// Stop the scheduler at up to two passes or rounds so the test thread can submit work between them.
+struct PassGate {
+  std::mutex mu;
+  std::condition_variable cv;
+  int seen = 0, released = 0;
+  void pass() {
+    std::unique_lock lock(mu);
+    if (seen >= 2) return;
+    int at = ++seen;
+    cv.notify_all();
+    cv.wait_for(lock, std::chrono::seconds(20), [&] { return released >= at; });
+  }
+  bool wait(int n) {
+    std::unique_lock lock(mu);
+    return cv.wait_for(lock, std::chrono::seconds(10), [&] { return seen >= n; });
+  }
+  void allow(int n) {
+    std::lock_guard lock(mu);
+    released = n;
+    cv.notify_all();
+  }
+};
+
+// Hold the original in its first round. By the time a reader sees its first text the reply may have ended.
+auto send_overlapping(Scheduler& sched, Request first, const Request& next) {
+  PassGate gate;
+  first.gen.on_round_detail = [&gate, hold = true](const auto&) mutable {
+    if (std::exchange(hold, false)) gate.pass();
+  };
+  auto a = send(sched, first);
+  const bool decoding = gate.wait(1);
+  auto b = send(sched, next);
+  check(decoding && !a->job->finished(), "the original request is decoding when the next arrives");
+  gate.allow(1);
+  a->wait();
+  b->wait();
+  return std::pair{std::move(a), std::move(b)};
+}
+
+void check_queue(const char* model, const EngineOptions& eo, SchedulerOptions so) {
+  // A slow start must not time out the request meant to hold the only slot.
+  static std::atomic<double> now{1000.0};
+  const os::ScopedNowMsForTest clock([] { return now.load(); });
+  so.max_sessions = 1;
+  so.queue_timeout_ms = 100;
+  PassGate gate;
+  Scheduler sched(model, eo, so);
+  std::string err;
+  if (!sched.ok(&err)) return check(false, err);
+
+  Request hold = raw(sched, "busy", "Keep generating.", 64);
+  hold.gen.on_round_detail = [&, first = true](const auto&) mutable {
+    // A second round can finish before the scheduler has examined the queue again.
+    if (std::exchange(first, false) || sched.queued() == 1) gate.pass();
+  };
+  auto busy = send(sched, hold);
+  check(gate.wait(1), "the running request holds the only slot");
   Request again = raw(sched, "replaced", "Wait here.", 1);
   again.conversation_id = "queued client";  // a raw prompt is replaced only by its own conversation
   auto replaced = send(sched, again);
@@ -151,11 +212,15 @@ void check_queue(Scheduler& sched) {
   auto head = send(sched, again);
   auto cancelled = send(sched, raw(sched, "cancelled", "Cancel this.", 1));
   cancelled->job->cancel();
+  gate.allow(1);
+  check(gate.wait(2), "only the queue head remains after cancellation");
   cancelled->wait();
   replaced->wait();
   check(replaced->superseded && replaced->error == "cancelled", "a newer request replaced the queued original");
   check(!cancelled->superseded && cancelled->error == "cancelled" && !busy->job->finished() && !head->job->finished(),
         "a cancellation behind the queue head returns while the only slot remains busy");
+  now.store(now.load() + so.queue_timeout_ms + 1);
+  gate.allow(2);
   head->wait();
   busy->wait();
   check(head->error.rfind("timed out waiting in the queue", 0) == 0 && busy->done,
@@ -169,7 +234,7 @@ void check_queue(Scheduler& sched) {
     if (r.session || r.output_tokens) continue;
     if (r.label == "replaced") saw_replaced = r.status == "cancelled" && r.superseded;
     if (r.label == "cancelled") saw_cancel = r.status == "cancelled" && !r.superseded;
-    if (r.label == "front") saw_timeout = r.status == "error" && r.error == head->error && r.queue_ms >= 100;
+    if (r.label == "front") saw_timeout = r.status == "error" && r.error == head->error && r.queue_ms > so.queue_timeout_ms;
   }
   check(saw_replaced && saw_cancel && saw_timeout && t.totals.requests == 4 && t.totals.cancelled == 2 && t.totals.errors == 1,
         "recent requests and totals include a queue cancellation and timeout without a session");
@@ -202,13 +267,8 @@ void check_raw_clients(Scheduler& sched, int long_reply) {
   // The first running when the second arrives.
   {
     const Request cat = raw(sched, "cat", "cat", long_reply), catalog = raw(sched, "catalog", "catalog", 6);
-    auto first = send(sched, cat);
-    first->wait_started();
-    auto second = send(sched, catalog);
-    const bool running = !first->job->finished();
-    first->wait();
-    second->wait();
-    check(running && own_end(*first, cat) && own_end(*second, catalog),
+    auto [first, second] = send_overlapping(sched, cat, catalog);
+    check(own_end(*first, cat) && own_end(*second, catalog),
           "a raw prompt extending another client's running one leaves it running: both reach their own limits (" +
               first->error + second->error + ")");
   }
@@ -241,11 +301,7 @@ void check_raw_clients(Scheduler& sched, int long_reply) {
     mine.conversation_id = "client 1";
     Request theirs = raw(sched, "theirs", "Tell the story.", 6);
     theirs.conversation_id = "client 2";
-    auto first = send(sched, mine);
-    first->wait_started();
-    auto second = send(sched, theirs);
-    first->wait();
-    second->wait();
+    auto [first, second] = send_overlapping(sched, mine, theirs);
     check(own_end(*first, mine) && own_end(*second, theirs),
           "the same raw prompt under two conversation ids: both reach their own limits");
   }
@@ -255,11 +311,7 @@ void check_raw_clients(Scheduler& sched, int long_reply) {
     told.conversation_id = "client 1";
     Request retold = raw(sched, "retold", next, 6);
     retold.conversation_id = told.conversation_id;
-    auto first = send(sched, told);
-    first->wait_started();
-    auto second = send(sched, retold);
-    first->wait();
-    second->wait();
+    auto [first, second] = send_overlapping(sched, told, retold);
     check(superseded(*first) && own_end(*second, retold),
           std::string("a raw prompt with the running one's conversation id replaces it (") + next + ")");
   }
@@ -571,29 +623,6 @@ int mixed_bill(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
   return 0;
 }
 
-// Pause at the first two passes of a marked prompt. Each release gives the scheduler an admission
-// opportunity before the next pass, so the queue assertions do not race token generation.
-struct PassGate {
-  std::mutex mu;
-  std::condition_variable cv;
-  int seen = 0, released = 0;
-  void pass() {
-    std::unique_lock lock(mu);
-    if (seen >= 2) return;
-    int at = ++seen;
-    cv.notify_all();
-    cv.wait_for(lock, std::chrono::seconds(20), [&] { return released >= at; });
-  }
-  bool wait(int n) {
-    std::unique_lock lock(mu);
-    return cv.wait_for(lock, std::chrono::seconds(10), [&] { return seen >= n; });
-  }
-  void allow(int n) {
-    std::lock_guard lock(mu);
-    released = n;
-    cv.notify_all();
-  }
-};
 PassGate eight_gate, short_gate, long_gate, foreground_gate;
 
 void check_byte_queue(const char* model, EngineOptions eo, flyx_backend_api mock) {
@@ -785,7 +814,8 @@ void check_first_unbounded(const char* model, EngineOptions eo, flyx_backend_api
 
 // --idle-unload with only the GPU memory the load held (the context's session has a host part: at most 1,024 of its
 // 4,096 positions on the GPU), no session made: freed after the idle time, as sessions are (it is in no slot, and the
-// idle unload looked at the slots only: it was never freed).  A keep-alive reload holds it again.
+// idle unload looked at the slots only: it was never freed).  A keep-alive reload holds it again, and the load's
+// choice of what a reply's time is worth with it (--workload, --first-output-weight).
 void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock) {
   // This backend always has device figures while loaded. A snapshot must not straddle an unload or reload.
   mock.device_stats = [](flyx_device_stats*) { return 0; };
@@ -793,6 +823,7 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
   eo.max_ctx = 4096;
   eo.kv_gpu = 1024;
   eo.max_new_tokens = 0;
+  eo.workload = {plan::WorkloadKind::batch, 3.0};
   SchedulerOptions so;
   so.idle_unload_ms = 1000;
   so.keep_alive_ms = 3500;
@@ -811,6 +842,9 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
   constexpr uint64_t kModel = kWeights + kWorkspace;
   const auto initial = state();
   const uint64_t loaded = initial.ledger_used;
+  auto chosen = [](const TelemetrySnapshot& t) {
+    return t.loaded && t.model.workload == "batch" && t.model.first_output_weight == 3.0;
+  };
   // The idle unload's tick is the scheduler's second; the keep-alive unload comes 2.5 s after it.
   const double t0 = os::now_ms();
   auto idle = initial;
@@ -846,6 +880,8 @@ void check_idle_hold(const char* model, EngineOptions eo, flyx_backend_api mock)
             reloaded.sessions.empty(),
         "a keep-alive reload holds that memory again: " + r->error);
   check(consistent, "the model and device agree in every snapshot through a keep-alive unload and reload");
+  check(chosen(initial) && unloaded && chosen(reloaded),
+        "a keep-alive reload: the load's workload and first output weight in force again");
   // A session made with host K/V (no max_tokens: the context's, 3,072 of its positions in host memory): what a switch
   // gives back grows by its host lease.  Before, the figure was the load's, taken before any session was made.
   auto whole = send(sched, raw(sched, "host K/V", "Tell me about two birds", 4000));
@@ -1813,6 +1849,729 @@ exec::FusedBatchLaunch run_fused(size_t n, FusedLaunchLog* log, int refuse = -1,
       [&](size_t i) { log->calls.push_back("fail" + std::to_string(i)); });
 }
 
+// What a request's time is worth is resolved in one place, Engine::reply_objective, from the load's choice
+// (EngineOptions::workload, as the scheduler loads it) and the two facts the request carries
+// (GenerateRequest::workload, streams): the request's weight, else its workload's, else the load's weight, else the
+// load's workload's, where the workload is auto a streamed reply read as chat and a whole one as agent; the queue's
+// wait counted unless the workload in force is batch.  A weight of 0 that is given holds as any other does.  The
+// telemetry's model reports each load's objective as `flyx bench --json` records it.
+void check_reply_objective(const char* model, EngineOptions eo, const SchedulerOptions& so) {
+  using Kind = plan::WorkloadKind;
+  using Choice = plan::WorkloadChoice;
+  struct Asked {
+    Choice request;
+    bool streams;
+    plan::ReplyObjective worth;
+    const char* what;
+  };
+  // A load's requests, and the load's objective as the telemetry's model reports it: the workload in force for a
+  // request with no choice of its own, and what that request's first output weighs when it is streamed.
+  const auto resolves = [&](const Choice& load, const std::string& load_name, const std::string& reported_workload,
+                            double reported_weight, const std::vector<Asked>& asked) {
+    eo.workload = load;
+    Scheduler sched(model, eo, so);
+    std::string err;
+    if (!sched.ok(&err)) return check(false, "the objective, " + load_name + ": " + err);
+    TelemetrySnapshot t;
+    flyx_device_stats d{};
+    bool device_ok = false;
+    sched.telemetry(&t, &d, &device_ok);
+    check(t.loaded && t.model.workload == reported_workload && t.model.first_output_weight == reported_weight,
+          "the objective, " + load_name + ": the telemetry's model reports workload " + t.model.workload +
+              ", first output weight " + std::to_string(t.model.first_output_weight));
+    for (const Asked& a : asked) {
+      GenerateRequest request;
+      request.workload = a.request;
+      request.streams = a.streams;
+      const plan::ReplyObjective got = sched.engine()->reply_objective(request);
+      check(got == a.worth,
+            "the objective, " + load_name + ": " + a.what + (a.streams ? ", streamed" : ", whole") + " (weight " +
+                std::to_string(got.first_output_weight) +
+                (got.queue_counts ? ", the queue's wait counted)" : ", the queue's wait not counted)"));
+      // One that shows no output has none to weigh, whatever was asked; its wait in the queue is its kind's.
+      GenerateRequest prepared = request, scored = request;
+      prepared.prefill_only = true;
+      scored.score = std::make_shared<ScoreSpec>();
+      const plan::ReplyObjective silent{0.0, a.worth.queue_counts};
+      check(sched.engine()->reply_objective(prepared) == silent && sched.engine()->reply_objective(scored) == silent,
+            "the objective, " + load_name + ": " + a.what + ", of a prompt only prepared or scored: weight 0");
+    }
+  };
+  const Choice none;
+  const GenerateRequest silent;
+  check(silent.streams && !silent.workload.kind && !silent.workload.first_output_weight,
+        "the objective: a request that says nothing has no choice of its own and is read as a stream");
+  resolves(none, "a load with no choice", "auto", 10,
+           {{none, true, {10.0, true}, "no choice, a stream read as chat"},
+            {none, false, {0.0, true}, "no choice, a whole reply read as agent"},
+            {{Kind::automatic}, true, {10.0, true}, "a request's auto"},
+            {{Kind::automatic}, false, {0.0, true}, "a request's auto"},
+            {{Kind::chat}, false, {10.0, true}, "a request's chat"},
+            {{Kind::agent}, true, {0.0, true}, "a request's agent"},
+            {{Kind::batch}, true, {0.0, false}, "a request's batch"},
+            {{std::nullopt, 2.5}, false, {2.5, true}, "a request's weight"},
+            {{Kind::batch, 4.0}, true, {4.0, false}, "a request's weight over its batch's, whose queue rule holds"},
+            {{Kind::chat, 0.0}, true, {0.0, true}, "a request's weight of 0 over its chat's 10"},
+            {{std::nullopt, 0.0}, true, {0.0, true}, "a request's weight of 0 over a stream's 10"}});
+  resolves({Kind::batch, 3.0}, "a load of batch and weight 3", "batch", 3,
+           {{none, true, {3.0, false}, "the load's weight over its batch's, whose queue rule holds"},
+            {none, false, {3.0, false}, "the load's weight over its batch's, whose queue rule holds"},
+            {{Kind::agent}, true, {0.0, true}, "a request's agent over all the load says"},
+            {{Kind::chat}, false, {10.0, true}, "a request's chat over all the load says"},
+            {{Kind::batch}, true, {0.0, false}, "a request's batch: its own 0, not the load's 3"},
+            {{Kind::automatic}, true, {10.0, true}, "a request's auto, read by its stream"},
+            {{Kind::automatic}, false, {0.0, true}, "a request's auto, read by its stream"},
+            {{std::nullopt, 2.0}, false, {2.0, false}, "a request's weight, the load's batch still in force"},
+            {{std::nullopt, 0.0}, true, {0.0, false}, "a request's weight of 0 over the load's 3"}});
+  resolves({Kind::chat}, "a chat load", "chat", 10,
+           {{none, true, {10.0, true}, "the load's chat"},
+            {none, false, {10.0, true}, "the load's chat"},
+            {{Kind::agent}, true, {0.0, true}, "a request's agent"},
+            {{std::nullopt, 0.0}, false, {0.0, true}, "a request's weight of 0 over the load's chat"}});
+  resolves({std::nullopt, 0.0}, "a load of weight 0 and no workload", "auto", 0,
+           {{none, true, {0.0, true}, "the load's weight of 0, not auto's 10"},
+            {none, false, {0.0, true}, "the load's weight of 0"},
+            {{Kind::chat}, true, {10.0, true}, "a request's chat over the load's weight"}});
+  resolves({Kind::chat, 0.0}, "a load of chat and weight 0", "chat", 0,
+           {{none, true, {0.0, true}, "the load's weight of 0 over its chat's 10"}});
+}
+
+// What the scheduler tells the planner of its requests (UnifiedPlanner::reply_estimates): the weight of those queued,
+// one admitted no longer among them where its decode layouts are weighed, and the mean first output weight of the
+// replies begun.
+std::atomic<const Engine*> replaying{nullptr};  // until its next prompt reused whole
+std::atomic<double> queued_at_replay{-1.0};
+
+void check_requests_told(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  auto mock = *cpu;
+  // A prompt reused whole: its decode home comes first, in the step that admitted it, then this.  A session asks once,
+  // without a generation, whether the head replays at all.
+  mock.replay_head = [](flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+    if (const Engine* e = g ? replaying.exchange(nullptr) : nullptr)
+      queued_at_replay = e->unified_planner().reply_estimates().queued;
+    return cpu->replay_head(p, s, g);
+  };
+  flyx_test_delegate(&mock);
+  eo.backend = "test-host-kv";
+  so.max_sessions = 1;
+  {
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "requests told: " + err);
+    const auto queued = [&] { return sched.engine()->unified_planner().reply_estimates().queued; };
+    Request same = raw(sched, "again", "Keep generating.", 2), batch = raw(sched, "batch", "Sort these.", 2),
+            agent = raw(sched, "agent", "Call a tool.", 2);
+    batch.gen.workload.kind = plan::WorkloadKind::batch;
+    agent.gen.workload.kind = plan::WorkloadKind::agent;
+    Request scored = raw(sched, "score", "Rate this.", 1);  // shows no output: 1, though chat is what is asked
+    scored.gen.workload.kind = plan::WorkloadKind::chat;
+    scored.score.emplace();
+    scored.score_text_continuations = {" one", " two"};
+    auto busy = send(sched, raw(sched, "busy", "Keep generating.", 1500));
+    busy->wait_started();
+    replaying = sched.engine();
+    auto again = send(sched, same), second = send(sched, batch), third = send(sched, agent),
+         rated = send(sched, scored);
+    double waiting = 0.0;  // chat's 11, batch's none, agent's 1, the score's 1
+    while (!busy->job->finished() && (waiting = queued()) != 13.0) std::this_thread::yield();
+    check(waiting == 13.0, "requests told: those queued behind a running one, each at its weight (" +
+                               std::to_string(waiting) + ")");
+    for (const auto* r : {&busy, &again, &second, &third, &rated}) (*r)->wait();
+    check(busy->done && again->done && second->done && third->done && rated->done && again->reused > 0 &&
+              queued_at_replay == 2.0,
+          "requests told: a request admitted is queued no more as its layouts are weighed, those behind it are (" +
+              std::to_string(queued_at_replay.load()) + ")");
+    check(sched.engine()->unified_planner().reply_estimates().first_output_weight == 5.0,
+          "requests told: the mean weight of the four replies, two streams read as chat, the score none");
+    replaying = nullptr;
+  }
+  flyx_test_delegate(nullptr);
+}
+
+// A weighing of what the planner was told since the last.
+plan::DecodeWeighing weighed(const Engine& engine) {
+  return const_cast<plan::UnifiedPlanner&>(engine.unified_planner())
+      .weigh_decode_layouts({.budget = 0, .request = [] { return plan::PlanRequest{}; },
+                             .rounds = [] { return plan::LayoutRounds{}; }, .prices_at = 0, .cache_layers = {}})
+      .weighing;
+}
+
+// The reference as a device of its own: a pass or a round has run a while after its launch, or after the last one's end
+// where that is later, and a read waits for it.  The host's clock (os::now_ms) is this one: it moves only as the
+// scheduler thread works, looks at the device, waits for it or is held up, each by its stated time, so what the planner
+// is told is the same however late the machine wakes a thread.  What the scheduler thread alone drives.
+struct TimedDevice {
+  static constexpr double kRoundMs = 4.0, kPassMs = 40.0, kCaptureMs = 200.0;
+  static constexpr double kLookMs = 0.2;   // the host's time over a look that finds the device at work
+  static constexpr double kStepMs = 0.05;  // and its work from one reading of the clock to the next
+  static inline std::atomic<double> now_ms{0.0};
+  static inline thread_local bool schedules = false;  // this thread is the scheduler's, known by its first prompt pass
+  const flyx_backend_api* cpu = nullptr;
+  double launch_ms = 0.0;    // the host's part of a launch of rounds, beside the device
+  bool synchronous = false;  // a batch runs to completion in the launch
+  int capture_every = 0;     // of these launches one captures a graph (0: none), kCaptureMs before the round begins
+  int launches = 0;
+  uint64_t captured = 0;
+  double free_at = 0.0;
+  std::unordered_map<flyx_seq*, std::deque<double>> over;  // when each entry not yet read is there
+  std::unordered_map<flyx_seq*, double> idle_at;           // when all the sequence launched is over
+  std::shared_future<void> pass_waits;  // the next prompt pass, for the test to have sent its requests
+  static void passes(double ms) { now_ms = now_ms + ms; }
+  static double device_time() { return now_ms; }
+  static double read_clock() {
+    if (schedules) passes(kStepMs);
+    return now_ms;
+  }
+  void launched(flyx_seq* s, double began, double ms, bool entry) {
+    idle_at[s] = free_at = std::max(free_at, began) + ms;
+    if (entry) over[s].push_back(free_at);
+  }
+  double launch_began() {
+    if (capture_every > 0 && ++launches % capture_every == 0) ++captured, passes(kCaptureMs);
+    return now_ms;
+  }
+} timed_device;
+
+flyx_backend_api on_timed_device(const flyx_backend_api* reference) {
+  timed_device = {};
+  timed_device.cpu = reference;
+  TimedDevice::now_ms = 1000.0;
+  auto mock = *reference;
+  mock.prefill_ex = [](flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+    TimedDevice::schedules = true;
+    if (timed_device.pass_waits.valid()) std::exchange(timed_device.pass_waits, {}).wait();
+    const int rc = timed_device.cpu->prefill_ex(p, s, in, g);
+    if (rc == 0) timed_device.launched(s, TimedDevice::now_ms, TimedDevice::kPassMs, g != nullptr);
+    return rc;
+  };
+  mock.launch = [](flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+    const double began = timed_device.launch_began();
+    const int rc = timed_device.cpu->launch(p, s, g);
+    if (rc == 0) timed_device.launched(s, began, TimedDevice::kRoundMs, true);
+    TimedDevice::passes(timed_device.launch_ms);
+    return rc;
+  };
+  mock.launch_batch = [](flyx_plan* const* p, flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n) {
+    const double began = timed_device.launch_began();
+    const int rc = timed_device.cpu->launch_batch(p, s, g, n);
+    for (int32_t i = 0; rc == 0 && i < n; ++i) timed_device.launched(s[i], began, i ? 0.0 : TimedDevice::kRoundMs, true);
+    if (timed_device.synchronous && rc == 0)
+      TimedDevice::now_ms = timed_device.free_at;
+    else
+      TimedDevice::passes(timed_device.launch_ms);
+    return rc;
+  };
+  mock.graph_capture_attempts = [](const flyx_seq*) { return timed_device.captured; };
+  mock.read = [](flyx_seq* s, flyx_round_result* r) {
+    if (std::deque<double>& over = timed_device.over[s]; !over.empty()) {
+      TimedDevice::now_ms = std::max(TimedDevice::now_ms.load(), over.front());
+      over.pop_front();
+    }
+    return timed_device.cpu->read(s, r);
+  };
+  mock.ready = [](flyx_seq* s) {
+    const std::deque<double>& over = timed_device.over[s];
+    if (TimedDevice::now_ms >= (over.empty() ? timed_device.idle_at[s] : over.front())) return 1;
+    TimedDevice::passes(TimedDevice::kLookMs);
+    return 0;
+  };
+  return mock;
+}
+
+// The rounds the planner was told of, and those of them it was told a time of.
+struct RoundsTold {
+  double read = 0.0, timed = 0.0;
+  double on_device = 0.0, ms = 0.0;  // the timed as the device ran them, a pair's launched together, and their time
+  int together = 0;
+
+  double round_ms() const { return ms / std::max(on_device, 1.0); }
+  void add(const RoundsTold& o) {
+    read += o.read, timed += o.timed, on_device += o.on_device, ms += o.ms;
+  }
+  std::string text() const {
+    return std::to_string(int(timed)) + " of " + std::to_string(int(read)) + " rounds timed, " +
+           std::to_string(round_ms()) + " ms each on a device that takes " + std::to_string(TimedDevice::kRoundMs);
+  }
+};
+
+// Since the last weighing, which this is too.
+RoundsTold rounds_told(const Engine& engine) {
+  const plan::DecodeWeighing told = weighed(engine);
+  RoundsTold out{.read = plan::round_count(whole_mix(told.mix)), .together = told.together};
+  for (const auto& [kind, mix] : told.timed) {
+    out.timed += plan::round_count(mix);
+    out.on_device += plan::round_count(mix) / kind.sessions;
+    out.ms += mix.ms;
+  }
+  return out;
+}
+
+// Over many rounds what each one's end was found late by evens out.
+bool as_the_device_ran(const RoundsTold& told) { return std::abs(told.round_ms() - TimedDevice::kRoundMs) < 0.05; }
+
+// Rounds of two sessions go out together behind the ones in flight, by the turn the scheduler timed between their
+// launches (weigh_in_step): both replies begin beside each other, so no lone reply has timed one for the planner.
+std::unordered_map<flyx_seq*, int> unread;  // the rounds launched and not read (the scheduler thread's)
+int batches_behind = 0, batches_of_two = 0;
+
+void check_rounds_in_step(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  static flyx_backend_api device_api;
+  device_api = on_timed_device(cpu);
+  auto mock = device_api;
+  mock.launch = [](flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+    ++unread[s];
+    return device_api.launch(p, s, g);
+  };
+  mock.launch_batch = [](flyx_plan* const* p, flyx_seq* const* s, const flyx_gen_params* const* g, int32_t n) {
+    bool behind = n > 1;
+    for (int32_t i = 0; i < n; ++i) behind = unread[s[i]]++ > 0 && behind;
+    batches_of_two += n > 1;
+    batches_behind += behind;
+    return device_api.launch_batch(p, s, g, n);
+  };
+  mock.read = [](flyx_seq* s, flyx_round_result* r) {
+    if (int& n = unread[s]; n > 0) --n;  // a prompt pass's token is no round's
+    return device_api.read(s, r);
+  };
+  flyx_test_delegate(&mock);
+  const os::ScopedNowMsForTest clock(TimedDevice::read_clock);
+  eo.backend = "test-host-kv";
+  eo.speculative = false;
+  eo.lookup = false;
+  so.max_sessions = 2;
+  {
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "in step: " + err);
+    std::promise<void> sent;
+    timed_device.pass_waits = sent.get_future().share();
+    auto first = send(sched, raw(sched, "first", words("one two three", 20), 200));
+    auto second = send(sched, raw(sched, "second", words("four five six", 20), 200));
+    sent.set_value();
+    first->wait();
+    second->wait();
+    check(first->done && second->done && batches_behind > 0,
+          "in step: rounds of two sessions behind others in flight, by the turn the scheduler timed: " +
+              std::to_string(batches_behind) + " of " + std::to_string(batches_of_two));
+    // What the decode layouts are weighed by: every round of both, and the time of all but the first ones.
+    const RoundsTold told = rounds_told(*sched.engine());
+    check(told.together == 2 && told.read == 398.0 && told.timed >= told.read - plan::kColdRounds - 2 &&
+              told.timed <= told.read - plan::kColdRounds && as_the_device_ran(told),
+          "in step: the planner is told the rounds of both replies, 200 tokens each, and the time they took: " +
+              told.text() + ", " + std::to_string(told.together) + " together");
+  }
+  flyx_test_delegate(nullptr);
+}
+
+// A launch keeps pace with the device: rounds are timed however much of a round it takes, and not where it captured a
+// graph, whether one session launches alone or two together.
+void check_rounds_timed_beside_launches(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  eo.backend = "test-host-kv";
+  eo.speculative = false;
+  eo.lookup = false;
+  so.max_sessions = 2;
+  struct Launches { int sessions; double ms; int capture_every; bool synchronous = false; };
+  for (const Launches& l : {Launches{1, 2.0, 0}, Launches{2, 2.0, 0}, Launches{1, 0.0, 32}, Launches{2, 0.0, 32},
+                            Launches{1, 2.0, 32}, Launches{2, 2.0, 32}, Launches{2, 0.0, 0, true}}) {
+    const auto mock = on_timed_device(cpu);
+    timed_device.launch_ms = l.ms;
+    timed_device.synchronous = l.synchronous;
+    timed_device.capture_every = l.capture_every;
+    flyx_test_delegate(&mock);
+    // With synchronous batches no round hides the host's work between calls. Set that work to zero.
+    const os::ScopedNowMsForTest clock(l.synchronous ? TimedDevice::device_time : TimedDevice::read_clock);
+    {
+      Scheduler sched(model, eo, so);
+      if (!sched.ok(&err)) return check(false, "beside launches: " + err);
+      std::promise<void> sent;
+      timed_device.pass_waits = sent.get_future().share();
+      std::vector<std::unique_ptr<Reply>> replies;
+      for (int i = 0; i < l.sessions; ++i)
+        replies.push_back(send(sched, raw(sched, "reply " + std::to_string(i), words("one two three", 20 + i), 300)));
+      sent.set_value();
+      for (const auto& r : replies) r->wait();
+      const RoundsTold told = rounds_told(*sched.engine());
+      // A capture can hide the end of the preceding round and its own start. If the next launch takes time too,
+      // the host may find the captured batch done late, leaving the next batch's start uncertain as well.
+      const int untimed = l.ms > 0 && l.sessions > 1 ? 3 : 2;
+      const double decoded = 299.0 * l.sessions, warm = decoded - plan::kColdRounds;
+      const double captures = double(timed_device.captured);
+      check(captures == (l.capture_every ? 9.0 : 0.0) && told.read >= decoded - 2 && told.read <= decoded &&
+                told.timed >= warm - 2 - untimed * captures * l.sessions &&
+                told.timed <= warm - std::max(0.0, captures - 1) * l.sessions && as_the_device_ran(told),
+            (l.synchronous ? "synchronous launches, " : "beside launches of " + std::to_string(l.ms) + " ms, ") +
+                std::to_string(timed_device.captured) +
+                " capturing, " + std::to_string(l.sessions) + " decoding: " + told.text());
+    }
+    flyx_test_delegate(nullptr);
+  }
+}
+
+// Whatever holds the scheduler thread beside a reply in its rounds, or runs on the device before one of them, is not
+// their time: the planner is told a round's own, and no time of one the thread found done late.
+struct HeldUp {
+  static constexpr double kHeldMs = 250.0;
+  static constexpr int kFromRound = 100;  // the first reply's, whose read waits for the second request
+  std::promise<void> there, sent;
+  const Engine* engine = nullptr;  // until the second request's last pass
+  int rounds_read = 0;
+  bool admission = false;  // for kHeldMs as the second request's session is made, ...
+  int passes = 0;          // ... and in every other of its prompt passes, from the first on
+  int held = 0;
+  double pass_end = 0.0;  // the mock device knows when this pass ends, the scheduler sees only its readiness
+  int read_before_end = 0;
+  RoundsTold beside_admission, beside_held, beside_passes;  // the first reply's rounds until then, and by the pass
+  void hold() { ++held, TimedDevice::passes(kHeldMs); }
+  // At every look at the device: the reply's way back to its decode home after a pass is a weighing too, and what was
+  // told until then no longer in the next.
+  void take_told() {
+    if (engine)
+      (passes == 0 ? beside_admission : passes % 2 != 0 ? beside_held : beside_passes).add(rounds_told(*engine));
+  }
+} held_up;
+
+void check_held_up_rounds_are_not_timed(const char* model, EngineOptions eo, SchedulerOptions so) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  static flyx_backend_api device_api;
+  device_api = on_timed_device(cpu);
+  auto mock = device_api;
+  mock.seq_new_in = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
+    if (std::exchange(held_up.admission, false)) held_up.hold();
+    return cpu->seq_new_in(m, layout, out);
+  };
+  mock.prefill_ex = [](flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+    held_up.take_told();
+    if (held_up.engine && ++held_up.passes % 2) held_up.hold();
+    if (g) held_up.engine = nullptr;
+    const int rc = device_api.prefill_ex(p, s, in, g);
+    held_up.pass_end = timed_device.idle_at[s];
+    return rc;
+  };
+  mock.read = [](flyx_seq* s, flyx_round_result* r) {
+    if (++held_up.rounds_read == HeldUp::kFromRound) {
+      held_up.there.set_value();
+      held_up.sent.get_future().wait();
+      held_up.admission = true;
+    }
+    held_up.take_told();
+    const int rc = device_api.read(s, r);
+    if (held_up.engine && held_up.passes % 2 == 0 && TimedDevice::now_ms < held_up.pass_end)
+      ++held_up.read_before_end;
+    return rc;
+  };
+  mock.ready = [](flyx_seq* s) {
+    held_up.take_told();
+    return device_api.ready(s);
+  };
+  flyx_test_delegate(&mock);
+  const os::ScopedNowMsForTest clock(TimedDevice::read_clock);
+  eo.backend = "test-host-kv";
+  eo.speculative = false;
+  eo.lookup = false;
+  eo.prefill_chunk = 64;
+  so.max_sessions = 2;
+  {
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "held up: " + err);
+    // Longer than the session made ahead: its own is made as the request is admitted.
+    auto first = send(sched, raw(sched, "first", words("one two three", 20), 900));
+    std::future<void> there = held_up.there.get_future();
+    while (there.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready && !first->job->finished()) {}
+    held_up.engine = sched.engine();
+    auto second = send(sched, raw(sched, "second", words("four five six", 100), 20));
+    held_up.sent.set_value();
+    second->wait();
+    first->wait();
+    const RoundsTold after = rounds_told(*sched.engine());
+    const RoundsTold &admission = held_up.beside_admission, &held = held_up.beside_held,
+                     &passes = held_up.beside_passes;
+    check(first->done && second->done && held_up.held == 1 + (held_up.passes + 1) / 2,
+          "held up: " + std::to_string(held_up.held) + " times, as the second request was admitted and in its " +
+              std::to_string(held_up.passes) + " passes");
+    check(admission.timed >= 60.0 && admission.timed < admission.read - plan::kColdRounds &&
+              as_the_device_ran(admission),
+          "held up as a request is admitted: " + admission.text());
+    check(held.read >= 5.0 && held.timed == 0.0, "held up in a prompt's passes: " + held.text());
+    // The mock runs these rounds ahead of the next pass, but the scheduler reads every one with that pass already
+    // launched and still pending. Another device could have run them concurrently. Neither can establish a price.
+    check(passes.read >= 5.0 && passes.read == held_up.read_before_end && passes.timed == 0.0,
+          "read before a prompt pass ends: " + std::to_string(held_up.read_before_end) + ", " + passes.text());
+    check(after.read > 700.0 && after.timed >= after.read - 2 && as_the_device_ran(after),
+          "held up no more: " + after.text());
+  }
+  flyx_test_delegate(nullptr);
+}
+
+// A CUDA-shaped device on cpu_ref whose sessions hold `state` bytes of its pools each, beside weights that fill the
+// room it has: a conversation at rest takes layers off it.
+struct ParkingDevice {
+  static constexpr uint64_t kMiB = 1ull << 20;
+  uint64_t room = 0, state = 0, held = 0;
+  std::mutex mu;
+  std::unordered_map<flyx_seq*, uint64_t> sessions;  // by the id each was made with
+} parking;
+
+flyx_backend_api parking_device() {
+  auto mock = *cpu;
+  mock.name = "cuda";
+  mock.open = [](const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+    auto copy = *opts;
+    copy.options = nullptr;
+    return cpu->open(desc, &copy, out);
+  };
+  mock.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+    *out = {};
+    out->total = 4096 * ParkingDevice::kMiB;
+    out->paged_device = parking.held;
+    out->free = parking.room - std::min(parking.room, parking.held);
+    out->granularity = 4096;
+    return 0;
+  };
+  static const auto paged = [](flyx_seq_size* size) {
+    size->paged = 1;
+    size->device = size->unpaged_device = size->host = size->pinned = size->host_mapped = size->demand_device = 0;
+  };
+  mock.seq_size = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+    const int rc = cpu->seq_size(m, layout, out);
+    if (rc == 0) paged(out);
+    return rc;
+  };
+  mock.seq_kv_geometry = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* size, int32_t* homes,
+                            int32_t n) {
+    const int rc = cpu->seq_kv_geometry(m, layout, size, homes, n);
+    if (rc != 0) return rc;
+    size->kv_cap += 2 * FLYX_MAX_ROWS;
+    paged(size);
+    for (int32_t i = 0; i < std::min(n, size->n_kv_home); ++i) homes[i] = FLYX_KV_HOME_PAGED;
+    return 0;
+  };
+  mock.seq_new_in = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
+    const int rc = cpu->seq_new_in(m, layout, out);
+    std::lock_guard<std::mutex> lock(parking.mu);
+    if (rc == 0 && layout->session_id) parking.sessions[*out] = layout->session_id;
+    return rc;
+  };
+  mock.seq_free = [](flyx_seq* s) {
+    {
+      std::lock_guard<std::mutex> lock(parking.mu);
+      parking.sessions.erase(s);
+    }
+    cpu->seq_free(s);
+  };
+  mock.kv_pool_usage = [](flyx_bmodel*, uint64_t session_id, int64_t, flyx_kv_pool_usage* out) {
+    *out = {};
+    std::lock_guard<std::mutex> lock(parking.mu);
+    for (const auto& [seq, id] : parking.sessions) out->other_device += id == session_id ? 0 : parking.state;
+    return 0;
+  };
+  mock.enter_decode = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+    const int rc = cpu->enter_decode(m, plan);
+    if (rc == 0 && plan) parking.held = plan->held_peak_bytes;
+    return rc;
+  };
+  mock.startup_measure_pcie = [](int32_t, int32_t, uint64_t, int32_t, flyx_startup_point_result* out) {
+    *out = {};
+    out->ok = 1;
+    out->min_ms = 2.0;
+    return 0;
+  };
+  return mock;
+}
+
+void check_parking(const char* model, EngineOptions eo) {
+  std::unique_ptr<os::DynLib> lib;
+  flyx_device_info device{};
+  std::string err;
+  if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
+  const flyx_backend_api mock = parking_device();
+  flyx_test_delegate(&mock);
+#ifdef _WIN32  // no other load's rates, and none kept
+  _putenv_s(env::kStrataProfileDir, "off");
+#else
+  setenv(env::kStrataProfileDir, "off", 1);
+#endif
+  eo.backend = "test-host-kv";
+  eo.speculative = eo.lookup = false;
+  eo.max_ctx = 1024;
+  eo.prefill_chunk = 0;
+  eo.vram_reserve = 256 * ParkingDevice::kMiB;
+  const uint64_t kept =
+      256 * ParkingDevice::kMiB + plan::steady_headroom_pad(256 * ParkingDevice::kMiB, os::gpu_memory_paged(), true);
+  parking.room = 2048 * ParkingDevice::kMiB;
+  {
+    Engine engine;
+    if (!engine.load(model, eo, &err)) return check(false, "parking: a load with room for everything: " + err);
+  }
+  // The weights fill the room; a tenth of theirs for each session's state.
+  const uint64_t all = parking.held;
+  parking.room = kept + all;
+  parking.state = all / 10;
+  parking.held = 0;
+  {
+    Engine engine;
+    if (!engine.load(model, eo, &err)) return check(false, "parking: load: " + err);
+    Session peer(&engine);
+    check(peer.init(&err), "parking: a session at rest: " + err);
+    const plan::SessionPlan plan = engine.full_session();
+    const auto forecast = [&](std::vector<uint64_t> leaving, int chunk) {
+      Engine::KvForecast f;
+      check(engine.fits_shared_kv(400, nullptr, {}, &f, &plan, {std::move(leaving), true}, chunk),
+            "parking: a request beside it fits");
+      return f;
+    };
+    const Engine::KvForecast beside = forecast({}, 0), alone = forecast({peer.plan_session_id()}, 0);
+    check(!beside.holds_layers && alone.holds_layers && beside.round_ms > alone.round_ms,
+          "parking: a session at rest takes a layer off the device");
+    check(beside.prompt.priced() && alone.prompt.priced() && beside.prompt.pass_ms > alone.prompt.pass_ms &&
+              alone.prompt.pass_rows == engine.options().max_ctx,
+          "parking: the prompt's passes are priced beside it and with it gone, where no layer is off, " +
+              std::to_string(beside.prompt.pass_ms) + " and " + std::to_string(alone.prompt.pass_ms) + " ms");
+    check(forecast({}, 100).prompt.pass_rows == 100 && forecast({peer.plan_session_id()}, 100).prompt.pass_rows == 100,
+          "parking: no pass is priced wider than the request asks for");
+    EngineOptions narrow = eo;
+    narrow.prefill_chunk = 32;
+    parking.held = 0;
+    Engine by32;
+    if (!by32.load(model, narrow, &err)) return check(false, "parking: passes of 32 rows: " + err);
+    Engine::KvForecast load, asked;
+    check(by32.fits_shared_kv(400, nullptr, {}, &load, &plan, {{peer.plan_session_id()}, true}) &&
+              by32.fits_shared_kv(400, nullptr, {}, &asked, &plan, {{peer.plan_session_id()}, true}, 64) &&
+              load.prompt.pass_rows == 32 && asked.prompt.pass_rows == 64,
+          "parking: nor wider than the load's passes, which the request's own replace");
+  }
+  parking.held = 0;
+  eo.verbose = true;
+  // What an admission's line says: how many leave of how many, and the prompt's rows computed and taken over.
+  struct Line {
+    int leave = 0, of = 0, rows = -1, held = -1;
+    double chance = 0.0;   // that the conversation come for before this one returns
+    double keeping = 0.0;  // what it would cost the later requests on the device, a round each 1 ms slower for it
+    int reused = 0, prompt = 0;
+  };
+  const auto admitted = [&](Scheduler& sched, const Request& rq) {
+    StderrCapture stderr_log(std::filesystem::temp_directory_path() /
+                             ("flyx-parking-" + std::to_string(os::process_id()) + ".log"));
+    auto r = send(sched, rq);
+    r->wait();
+    const std::string log = stderr_log.finish();
+    check(r->done, "parking: " + rq.label + " ends " + r->error);
+    Line l;
+    l.reused = r->reused;
+    l.prompt = finished_as(sched, rq.label).record.prompt_tokens;
+    if (const size_t at = log.find(" conversations at rest leave"); at != std::string::npos) {
+      std::sscanf(log.c_str() + log.rfind("flyx: ", at), "flyx: %d of %d", &l.leave, &l.of);
+      if (const size_t over = log.find("saved over ", at); over != std::string::npos)
+        std::sscanf(log.c_str() + over, "saved over %d prompt rows (%d more", &l.rows, &l.held);
+    }
+    const plan::IdleChoice c = sched.engine()->unified_planner().idle_states_to_park(
+        {.holds_layers = false, .sessions = sched.max_sessions(), .reply_tokens = 64, .round_ms = 2.0},
+        [] { return std::optional(std::vector<plan::StateRoundTrip>{{.save_ms = 100.0, .rank = 2}}); },
+        [](size_t) { return std::optional(plan::IdleStateQuote{.round_ms = 1.0}); });
+    l.chance = c.return_chance;
+    l.keeping = c.parking.later_ms;
+    return l;
+  };
+  const auto said = [](const Line& l) {
+    return std::to_string(l.leave) + " of " + std::to_string(l.of) + " leave, " + std::to_string(l.rows) +
+           " rows and " + std::to_string(l.held) + " held of " + std::to_string(l.prompt) + ", " +
+           std::to_string(l.reused) + " reused, returns " + std::to_string(l.chance);
+  };
+  eo.verbose = 1;
+  SchedulerOptions so;
+  so.max_sessions = 4;
+  {
+    so.host_cache_bytes = 16 * SnapshotStore::kPieceBytes;
+    parking.held = 0;
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "parking: a server: " + err);
+    const auto talk = [&](const std::string& label, std::vector<int32_t> tokens, bool prewarm = false) {
+      Request rq;
+      rq.label = label;
+      rq.chat = false;
+      rq.tokens = std::move(tokens);
+      rq.gen.max_new_tokens = 4;
+      rq.gen.ignore_eos = true;
+      rq.gen.prefill_only = prewarm;
+      return admitted(sched, rq);
+    };
+    const auto tokens = [](int n, int seed) {
+      std::vector<int32_t> t;
+      for (int i = 0; i < n; ++i) t.push_back(5 + (i * 11 + seed * 13) % 90);
+      return t;
+    };
+    std::vector<int32_t> again = tokens(300, 1);
+    again.insert(again.end(), 40, 9);
+    talk("a first conversation", tokens(300, 1));
+    const Line second = talk("a second", tokens(280, 2)), third = talk("a third", tokens(290, 3));
+    check(second.leave == 1 && second.of == 1 && second.rows == 280 && second.held == 0 && third.leave == 1 &&
+              third.rows == 290 && third.chance < second.chance,
+          "parking: a new conversation's whole prompt is run, and each lowers the chance of a return: " + said(second) +
+              "; " + said(third));
+    const Line back = talk("the first again", again);
+    check(back.leave == 1 && back.rows == 40 && back.reused == 300 && back.chance > third.chance,
+          "parking: of one that returns from the store, the rows past its snapshot, and the chance rises: " +
+              said(back));
+    const Line warm = talk("a prewarm", tokens(260, 4), /*prewarm=*/true), real = talk("its request", tokens(260, 4));
+    check(warm.chance < back.chance && real.chance == warm.chance && warm.keeping > 0.0 &&
+              std::abs(real.keeping - warm.keeping) < 1e-6 * warm.keeping,
+          "parking: a prewarm and the request that goes on with it are one arrival: " + said(warm) + "; " + said(real) +
+              "; keeping costs " + std::to_string(warm.keeping) + " and " + std::to_string(real.keeping) + " ms");
+  }
+  {
+    // Without a store: the instructions two conversations share are in the session taken over alone, up to the pass
+    // that ends short of the client's mark.
+    so.host_cache_bytes = 0;
+    eo.prefill_chunk = 16;
+    parking.held = 0;
+    // A reply's text goes on where its prompt ended: a follow-up continues the whole history.
+    eo.chat_template = "{% for m in messages %}{{ m.role }}:{{ m.content }}|{% endfor %}"
+                       "{% if add_generation_prompt %}assistant:{% endif %}";
+    Scheduler sched(model, eo, so);
+    if (!sched.ok(&err)) return check(false, "parking: a server without a store: " + err);
+    const auto chat = [](const std::string& label, const std::string& key, const std::string& user, int n) {
+      Request rq;
+      rq.label = label;
+      rq.session_key = key;
+      rq.messages = {{"system", words("shared agent instructions", 12), std::nullopt, {}, ""},
+                     {"user", user, std::nullopt, {}, ""}};
+      rq.cache_points = {{1, rq.messages[0].content.size()}};
+      rq.gen.max_new_tokens = n;
+      rq.gen.ignore_eos = true;
+      return rq;
+    };
+    const std::string one = words("Sort these numbers.", 4), two = words("Where is the river?", 4);
+    admitted(sched, chat("one", "1", one, 4));
+    const Line taken = admitted(sched, chat("two", "2", two, 4));
+    check(taken.leave == 1 && taken.held > 0 && taken.rows == taken.prompt - taken.held && taken.reused == taken.held,
+          "parking: the rows the session taken over holds are not run: " + said(taken));
+    // Two at once, so that both stay: the one that goes on runs what its own session does not hold.
+    auto busy = send(sched, chat("both, one", "1", one, 200));
+    busy->wait_started();
+    auto beside = send(sched, chat("both, two", "2", two, 200));
+    busy->wait(), beside->wait();
+    Request more = chat("one again", "1", one, 4);
+    more.messages.push_back({"assistant", busy->text, std::nullopt, {}, ""});
+    more.messages.push_back({"user", "Then add them.", std::nullopt, {}, ""});
+    const Line own = admitted(sched, more);
+    check(own.of == 1 && own.held == 0 && own.reused > taken.held && own.rows == own.prompt - own.reused,
+          "parking: of one that goes on in its own session, the rows past its state: " + said(own));
+  }
+  flyx_test_delegate(nullptr);
+}
+
 void check_fused_batch_publisher() {
   using Calls = std::vector<std::string>;
   FusedLaunchLog normal, refused, empty, split, single;
@@ -1857,13 +2616,12 @@ int main(int argc, char** argv) {
   SchedulerOptions so;
   so.max_sessions = 2;
   so.host_cache_bytes = SnapshotStore::kPieceBytes;  // enough for one tiny checkpoint
-  const bool queue_test = argc > 3 && std::string(argv[3]) == "queue";
-  if (queue_test) {
-    so.max_sessions = 1;
-    so.queue_timeout_ms = 100;
-  }
   so.verbose = std::getenv("FLYX_TEST_VERBOSE") ? 1 : 0;  // the scheduler's request log
   const std::string mode = argc > 3 ? argv[3] : "";
+  if (mode == "queue") {
+    check_queue(argv[1], eo, so);
+    return flyx::test::finish("scheduler_test");
+  }
   if (mode == "mixed-capacity") {
     check_mixed_capacity(argv[1], eo);
     return flyx::test::finish("mixed capacity");
@@ -1884,6 +2642,10 @@ int main(int argc, char** argv) {
     check_refused_sessions(argv[1], eo, so);
     return flyx::test::finish("scheduler refused sessions");
   }
+  if (mode == "parking") {
+    check_parking(argv[1], eo);
+    return flyx::test::finish("scheduler parking");
+  }
   if (mode == "oom-recovery") {
     check_oom_recovery(argv[1], eo, so);
     return flyx::test::finish("scheduler oom recovery");
@@ -1897,15 +2659,16 @@ int main(int argc, char** argv) {
     check_interrupted_prewarm(argv[1], eo, so, mode);
     return flyx::test::finish("scheduler_test");
   }
+  if (mode.empty()) check_reply_objective(argv[1], eo, so);
+  if (mode.empty() && eo.backend == "cpu_ref") check_requests_told(argv[1], eo, so);
+  if (mode.empty() && eo.backend == "cpu_ref") check_rounds_in_step(argv[1], eo, so);
+  if (mode.empty() && eo.backend == "cpu_ref") check_rounds_timed_beside_launches(argv[1], eo, so);
+  if (mode.empty() && eo.backend == "cpu_ref") check_held_up_rounds_are_not_timed(argv[1], eo, so);
   Scheduler sched(argv[1], eo, so);
   std::string err;
   if (!sched.ok(&err)) {
     std::printf("load failed: %s\n", err.c_str());
     return 1;
-  }
-  if (queue_test) {
-    check_queue(sched);
-    return flyx::test::finish("scheduler_test");
   }
   if (argc > 3 && std::string(argv[3]) == "history") {
     check_prewarmed_history(sched);
@@ -1989,11 +2752,6 @@ int main(int argc, char** argv) {
     check(concurrent && another->done && working->done,
           "a title matching both resident conversations equally uses the idle slot while the main one runs");
   }
-  // Long enough that two requests sent one after the other run at once (they overlap in time, below): 40 tokens were
-  // 10 ms on cpu_ref, less than the test's thread may wait between the two sends on a loaded machine.  200 were 16 to
-  // 19 ms on CUDA (RTX 5070 Ti, the two batched), which a loaded machine outlasted too (scheduler_cuda in the gpu
-  // preset at -j 8; with every core busy a reader thread read one request's whole text after the other had ended):
-  // 1500 there, 62 to 65 ms alone.
   const int N = eo.backend == "cpu_ref" ? 200 : 1500;
   // A reply a conversation's history is made of: short enough that kLong more tokens still fit the context.
   const int kReply = 200;
@@ -2015,12 +2773,28 @@ int main(int argc, char** argv) {
   }
   // At once: both run, on a session each, and neither changes the other's reply.
   {
-    auto ra = send(sched, raw(sched, "a", a, N)), rb = send(sched, raw(sched, "b", b, N));
+    // Both callbacks run on the scheduler thread. A reader may not get CPU time until both replies have ended.
+    struct Rounds {
+      PassGate gate;
+      std::string order;
+    };
+    auto rounds = std::make_shared<Rounds>();
+    Request left = raw(sched, "a", a, N), right = raw(sched, "b", b, N);
+    left.gen.on_round_detail = [rounds](const auto&) {
+      rounds->order += 'a';
+      if (rounds->order.size() == 1) rounds->gate.pass();
+    };
+    right.gen.on_round_detail = [rounds](const auto&) { rounds->order += 'b'; };
+    auto ra = send(sched, left);
+    check(rounds->gate.wait(1), "first request reached its first round");
+    auto rb = send(sched, right);
+    rounds->gate.allow(1);
     ra->wait();
     rb->wait();
     check(ra->done && rb->done, "two requests at once: both end " + ra->error + rb->error);
     check(ra->text == alone_a && rb->text == alone_b, "two requests at once: each gives what it gives alone");
-    check(ra->first_ms < rb->last_ms && rb->first_ms < ra->last_ms, "two requests at once: they overlap in time");
+    check(ra->done && rb->done && rounds->order.find('b') < rounds->order.rfind('a'),
+          "two requests at once: b decodes between rounds of a");
   }
   // Sampled, with a seed: the same again beside another request.
   {
@@ -2061,13 +2835,9 @@ int main(int argc, char** argv) {
     const std::string story = "Once upon a time " + words("there was", 8);
     Request told = raw(sched, "story", story, kLong);
     told.conversation_id = "storyteller";
-    auto first = send(sched, told);
-    first->wait_started();
     Request retold = raw(sched, "story again", story, 8);
     retold.conversation_id = told.conversation_id;
-    auto again = send(sched, retold);
-    first->wait();
-    again->wait();
+    auto [first, again] = send_overlapping(sched, told, retold);
     check(first->done && first->finish == FLYX_FINISH_CANCEL && first->superseded && !again->superseded,
           "the same conversation again cancels the running request " + first->error);
     check(again->done && again->finish == FLYX_FINISH_LENGTH && !again->text.empty(),
@@ -2075,12 +2845,9 @@ int main(int argc, char** argv) {
   }
   {
     Request rq = raw(sched, "foreground", "The story of a fox " + words("on the hill", 8), kLong);
-    auto foreground = send(sched, rq);
-    foreground->wait_started();
-    rq.gen.prefill_only = true;
-    auto prewarm = send(sched, rq);
-    foreground->wait();
-    prewarm->wait();
+    Request warm = rq;
+    warm.gen.prefill_only = true;
+    auto [foreground, prewarm] = send_overlapping(sched, rq, warm);
     check(foreground->done && foreground->finish == FLYX_FINISH_LENGTH && !foreground->text.empty() &&
               prewarm->done && prewarm->finish == FLYX_FINISH_LENGTH && prewarm->text.empty(),
           "prewarming an active prompt lets the foreground reply finish");
@@ -2096,12 +2863,10 @@ int main(int argc, char** argv) {
       Request next = old;
       next.messages = std::move(messages);
       next.gen.max_new_tokens = 8;
-      auto first = send(sched, old);
-      first->wait_started();
-      auto second = send(sched, next);
-      first->wait();
-      second->wait();
-      check(first->done && first->finish == expected && second->done && second->finish == FLYX_FINISH_LENGTH, label);
+      auto [first, second] = send_overlapping(sched, old, next);
+      check(first->done && first->finish == expected && first->superseded == (expected == FLYX_FINISH_CANCEL) &&
+                second->done && second->finish == FLYX_FINISH_LENGTH && !second->superseded,
+            label);
     };
     check_next({{"user", "Beta", std::nullopt, {}, ""}}, FLYX_FINISH_LENGTH, "a different short chat leaves the first running");
     check_next({{.role = "user", .content = "Alpha", .name = "Bob"}}, FLYX_FINISH_LENGTH,

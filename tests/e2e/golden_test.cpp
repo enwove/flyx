@@ -1634,6 +1634,69 @@ void wide_rounds_of(Engine* plain, Engine* wide, const std::vector<int32_t>& pro
             std::to_string(walk.cut) + " cut at a wrong draft)");
 }
 
+// Rounds behind a lookup round not yet read: a chain of given drafts, plain decoding's own continuation whole or with a
+// wrong draft at another place each time, the first and the last ones among them (the round behind begins wherever the
+// accept leaves the sequence), then a round of `behind` launched before it is read, over and over, give plain
+// decoding's tokens.
+void behind_given_chains(Engine* e, const std::vector<int32_t>& prompt, const std::vector<int32_t>& ref,
+                         const SamplingParams& sp, size_t given, size_t behind, const std::string& what) {
+  const int w = e->lookup_widths()[given];
+  const auto* api = e->api();
+  Session s(e);
+  if (!init_checked(s)) return;
+  GenerateRequest rq;
+  rq.prompt = prompt;
+  rq.max_new_tokens = 1;
+  rq.ignore_eos = true;
+  rq.sampling = sp;
+  GenerateResult first;
+  std::string why;
+  std::vector<int32_t> got;
+  const TextSink collect = [&](std::string_view, const int32_t* t, int n) {
+    got.insert(got.end(), t, t + n);
+    return true;
+  };
+  bool ok = generate(s, rq, collect, &first, &why) == 0;
+  flyx_gen_params g{};
+  g.temperature = sp.temperature;
+  g.top_p = sp.top_p;
+  g.top_k = sp.top_k;
+  g.seed = sp.seed;
+  const auto read = [&](int* accepted) {
+    flyx_round_result r{};
+    if (api->read(s.seq(), &r) != 0) return false;
+    got.insert(got.end(), r.tokens, r.tokens + r.n_tokens);
+    *accepted = r.n_accepted;
+    return true;
+  };
+  std::vector<int> places = {w, 0};  // the drafts before the wrong one (w: none is)
+  if (w < FLYX_MAX_ROWS) {
+    for (int at = 1; at < w; ++at) places.push_back(at);
+  } else {  // few chains fit: both sides of a launch's rows, then the rest
+    places.insert(places.end(), {FLYX_MAX_ROWS - 1, FLYX_MAX_ROWS, 1, w - 1, w / 2});
+  }
+  int pairs = 0, as_given = 0;
+  for (; ok && got.size() + size_t(w) + FLYX_MAX_ROWS + 1 <= ref.size(); ++pairs) {
+    std::vector<int32_t> drafts(ref.begin() + long(got.size()), ref.begin() + long(got.size()) + w);
+    const int right = places[size_t(pairs) % places.size()];
+    if (right < w) drafts[size_t(right)] = (drafts[size_t(right)] + 1) % e->model().desc().vocab;
+    flyx_gen_params chain = g;
+    chain.drafts = drafts.data();
+    chain.n_drafts = w;
+    chain.drafts_at = static_cast<int32_t>(prompt.size() + got.size());
+    int accepted = 0, drafted = 0;
+    ok = launch_on(e, e->lookup_plan(given), s, &chain, &why) && launch_on(e, e->round_plan(behind), s, &g, &why);
+    if (ok && !(read(&accepted) && read(&drafted))) ok = false, why = api->last_error();
+    as_given += ok && accepted == right;
+  }
+  const std::vector<int32_t> want(ref.begin(), ref.begin() + long(std::min(got.size(), ref.size())));
+  const int least = w < FLYX_MAX_ROWS ? int(places.size()) : 3;  // every place; of a wide one the first three
+  check(ok && pairs >= least && as_given == pairs && got == want,
+        what + ": " + std::to_string(pairs) + " rounds of " + std::to_string(w) + " given drafts, a round of " +
+            std::to_string(e->widths()[behind]) + " drafts behind each: plain decoding's tokens, " +
+            std::to_string(as_given) + " accepted as given (" + (ok ? first_difference(got, want) : why) + ")");
+}
+
 // Whether a wide round leaves each of its rows' logits in the session, as the model the engine opened says: CUDA's
 // head scores such a round's rows at once where every head of the model is GGML blocks with inputs in 8 bits
 // (FLYX_ACT_Q8) kept packed (the backend's default, blocks=packed), and 16 rows at a time otherwise, the session's
@@ -4017,6 +4080,8 @@ void graph_memory(const std::string& model, const std::string& backend, const st
               std::string("graph memory, ") + c.what + ": rounds of two sessions batched");
       for (auto& s : kept) {
         const flyx_graph_stats st = graph_stats(e.get(), *s);
+        check(e->api()->graph_capture_attempts && e->api()->graph_capture_attempts(s->seq()) >= st.captured,
+              std::string("graph memory, ") + c.what + ": the clock sees at least every graph kept");
         t.held += int64_t(st.held);
         t.room += int64_t(st.room);
         t.from_graph += int64_t(st.from_graph);
@@ -4116,6 +4181,12 @@ void graph_after_batch(const std::string& model, const std::string& backend, con
     from.push_back(graph_stats(e.get(), a).from_graph);
   }
   const flyx_graph_stats after = graph_stats(e.get(), a);
+  // The first round alone tries to capture its own graph. Even when the recent batch graphs leave it no room,
+  // the capture held up the host. A retry that fits is a separate attempt.
+  const uint64_t attempts = e->api()->graph_capture_attempts ? e->api()->graph_capture_attempts(a.seq()) : 0;
+  check(attempts >= after.captured + (after.without_graph > before.without_graph ? 1u : 0u),
+        "graph after batches: " + std::to_string(attempts) + " capture attempts for " +
+            std::to_string(after.captured) + " graphs kept");
   const uint64_t last = ok ? from.back() - from[size_t(kAlone - 21)] : 0;  // of its last 20 rounds alone
   check(ok && before.from_graph >= 16 && last == 20 && after.held <= after.room,
         "graph after batches: of 48 batched rounds " + std::to_string(before.from_graph) +
@@ -4219,6 +4290,9 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
       ran = false;
       why = std::string("graph_stats: ") + api->last_error();
     }
+    if (ran)
+      check(api->graph_capture_attempts && api->graph_capture_attempts(s.seq()) == st.captured,
+            "round graphs: one capture attempt per graph when every plan fits");
   }
   const uint64_t new_captured = st.captured - st_before.captured;
   flyx_seq_size counted{}, run{};
@@ -4404,11 +4478,10 @@ int main(int argc, char** argv) {
   // Before any session teaches the engine a round's cost, the load's price holds at every context.
   {
     auto longer = make(model, backend, true, "all", KvFormat::binary16, "", false, 2048, -1);
-    const auto* costs = longer->round_costs();
+    const auto& costs = longer->round_costs();
     bool flat = longer->widths().size() > 1 && longer->round_costs_timed();
-    if (costs)
-      for (size_t i = 0; i < longer->widths().size(); ++i)
-        flat = flat && !costs->learned(i) && costs->cost(i, 64) == costs->cost(i, 2048);
+    for (size_t i = 0; i < longer->widths().size(); ++i)
+      flat = flat && !costs.learned(i) && costs.cost(i, 64) == costs.cost(i, 2048);
     check(flat, "every round starts at the same price at 64 and 2048 tokens");
   }
 
@@ -5084,7 +5157,7 @@ int main(int argc, char** argv) {
         for (size_t d = 0; d < chains.size(); ++d) chains[d] = e->model().block_drafts(int(d));
         s.rounds().configure(&e->widths(), &e->round_drafters(), &e->round_ms(), &e->lookup_widths(),
                              &e->round_trunks(), &least, &e->adaptive_checkpoints(), e->round_tokens(),
-                             e->round_costs(), nullptr, &chains);
+                             &e->round_costs(), nullptr, &chains);
       };
       for (auto sp_cfg : {SamplingParams{0.f, 1.f, 0, 0}, SamplingParams{1.0f, 0.9f, 40, 77}}) {
         const std::string mode = sp_cfg.temperature > 0 ? "sampled" : "greedy";
@@ -5121,6 +5194,47 @@ int main(int argc, char** argv) {
           check(em > 0 && es > 0 && ep > 0,
                 "lookup drafts (greedy): every proposal looked up, lookup rounds with MTP, DFlash2 and no drafter (" +
                     counts + ")");
+      }
+      // A plain round and a drafter's behind a lookup round not yet read, the narrowest and the widest (past
+      // FLYX_MAX_ROWS rows on CUDA; the reference backend has no wide rows).
+      for (const std::string& drafter : {std::string("mtp"), g_block}) {
+        auto wide = make(model, backend, true, drafter, KvFormat::binary16, backend == "cuda" ? "wide=1" : "",
+                         true, 512, -1);
+        const std::vector<size_t> givens = {0, wide->lookup_widths().size() - 1};
+        check(wide_lookup_plans(*wide).empty() == (backend != "cuda") && givens[1] > 0,
+              "behind a lookup round, " + drafter + ": lookup rounds of up to " +
+                  std::to_string(wide->lookup_widths().back()) + " drafts lowered");
+        std::vector<size_t> behind;  // the plain round, and the drafter's widest
+        for (const bool drafted : {false, true}) {
+          size_t at = wide->widths().size();
+          for (size_t i = 0; i < wide->widths().size(); ++i) {
+            const bool widest = at == wide->widths().size() || wide->widths()[i] > wide->widths()[at];
+            if ((wide->widths()[i] > 0) == drafted && widest) at = i;
+          }
+          if (at < wide->widths().size()) behind.push_back(at);
+        }
+        check(behind.size() == 2, "behind a lookup round, " + drafter + ": a plain round and a drafter's");
+        for (auto sp_cfg : {SamplingParams{0.f, 1.f, 0, 0}, SamplingParams{1.0f, 0.9f, 40, 77}}) {
+          Session sr(plain.get());
+          init_checked(sr);
+          GenerateRequest rq;
+          rq.prompt = prompt;
+          rq.max_new_tokens = 320;
+          rq.ignore_eos = true;
+          rq.sampling = sp_cfg;
+          std::vector<int32_t> ref;
+          GenerateResult res;
+          if (generate(sr, rq, [&](std::string_view, const int32_t* t, int nt) {
+                ref.insert(ref.end(), t, t + nt);
+                return true;
+              }, &res, &err) != 0)
+            check(false, "behind a lookup round: generate: " + err);
+          for (const size_t given : givens)
+            for (const size_t b : behind)
+              behind_given_chains(wide.get(), prompt, ref, sp_cfg, given, b,
+                                  "behind a lookup round, " + drafter +
+                                      (sp_cfg.temperature > 0 ? ", sampled" : ", greedy"));
+        }
       }
       // The same request again on the same session: its tokens are cut back
       // to the prompt, and the lookup index with them, or the first reply's

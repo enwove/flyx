@@ -95,6 +95,7 @@ bool Generation::start() {
   int reused = 0;
   if (!reuse_state(/*allow_replay=*/!req_.capture, req_.divergence_checkpoints, &reused)) return false;
   result_.plan = e_->plan_facts(s_->plan());
+  if (req_.shows_output()) e_->unified_planner().reply_begun(objective_);
   pos_ = reused;
   phase_ = Phase::kAdmission;
   return true;
@@ -135,13 +136,13 @@ bool Generation::set_parameters() {
   g_.frequency_penalty = finite(req_.sampling.frequency_penalty);
   g_.accept_min_p = std::max(0.f, finite(req_.sampling.accept_min_p));
   g_.accept_typical = std::max(0.f, finite(req_.sampling.accept_typical));
-  const bool logprobs = replies() && req_.logprobs;
+  const bool logprobs = req_.shows_output() && req_.logprobs;
   if (logprobs && (g_.accept_min_p > 0.f || g_.accept_typical > 0.f))
     return fail("logprobs cannot be combined with accept_min_p or accept_typical", false);
   g_.want_logprobs = logprobs ? 1 : 0;
   g_.top_logprobs = logprobs ? req_.top_logprobs : 0;
   if (req_.on_logprobs) reply_.set_logprob_sink(req_.on_logprobs);
-  if (replies() && g_.temperature > 0 && g_.seed == 0)
+  if (req_.shows_output() && g_.temperature > 0 && g_.seed == 0)
     g_.seed = (uint64_t(std::random_device{}()) << 32) ^ std::random_device{}();
   auto add_stop = [&](int32_t id) {
     for (int i = 0; i < g_.n_stop_ids; ++i)
@@ -161,7 +162,7 @@ bool Generation::set_parameters() {
                              req_.thinking_inside, req_.prompt, std::move(stops));
   // A grammar: the first token is chosen under its mask (nothing to undo before it); later tokens are checked after
   // each round.  A thinking budget, at least 1, is not spent before the first token: it has no say in it.
-  if (replies() && constrained()) {
+  if (req_.shows_output() && constrained()) {
     mask_.resize(size_t((e_->model().desc().vocab + 31) / 32));
     if (req_.grammar) {
       fill_mask(false);
@@ -200,14 +201,14 @@ bool Generation::admit(bool wait) {
   }
   request_started_ = api_->request_boundary != nullptr;
   // Penalties count the reply's tokens, and a reply starts here with none.
-  if (replies() && !penalize(nullptr, 0)) return false;
+  if (req_.shows_output() && !penalize(nullptr, 0)) return false;
   int reused = pos_;
   bool replayed = false;
   if (reused == n_) {
     if (!replay_prompt_end(&replayed)) return false;
     // The prompt's end is prefilled again where the backend has no state to replay it from.
     if (!replayed && (!reuse_state(/*allow_replay=*/false, /*allow_divergence=*/false, &reused) ||
-                      (replies() && !penalize(nullptr, 0))))
+                      (req_.shows_output() && !penalize(nullptr, 0))))
       return false;
   }
   s_->set_prompt_boundaries(req_.checkpoints, req_.system_end);
@@ -234,7 +235,7 @@ bool Generation::replay_prompt_end(bool* replayed) {
   // bound state by the binding's geometry and capacity, so the same session's replay again is its fast path (no
   // publish), and finish_prefill's own ensure_decode_home then is too.
   // (No replay_head: the request falls back to a prefill, whose passes bind and publish as any other.)
-  if ((!replies() || api_->replay_head) && e_->unified_loop_available()) {
+  if ((!req_.shows_output() || api_->replay_head) && e_->unified_loop_available()) {
     unified_bind_session(n_);
     if (!require_decode_home("the replayed prompt's decode resource plan failed")) return false;
   }
@@ -272,7 +273,7 @@ void Generation::place_checkpoints(int reused) {
   // A boundary at the prompt's very end: a template that opens the reply with nothing of its own (Inkling-2's), so
   // that the conversation ends where the prompt does.  No pass is cut there.
   ckpts_.keeps_last_start =
-      !replies() || std::find(req_.checkpoints.begin(), req_.checkpoints.end(), n_) != req_.checkpoints.end();
+      !req_.shows_output() || std::find(req_.checkpoints.begin(), req_.checkpoints.end(), n_) != req_.checkpoints.end();
   if (reused == n_) return;  // no pass runs
 
   std::vector<int>& cuts = ckpts_.cuts;

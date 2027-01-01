@@ -1,5 +1,6 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""OpenAI/Anthropic/Responses API compatibility: GET /v1/models/:id, reasoning_effort, output_config.effort, validation."""
+"""OpenAI/Anthropic/Responses API compatibility: GET /v1/models/:id, reasoning_effort, output_config.effort, validation;
+a request's own "workload" and "first_output_weight" beside the server's --workload and --first-output-weight."""
 import os
 from pathlib import Path
 import re
@@ -442,6 +443,52 @@ def check_thinking_budget(url):
     assert st == 400 and "budget_tokens" in r["error"]["message"], (st, r)
 
 
+def check_workload(url):
+    """What a reply's time is worth to its reader: "workload" and "first_output_weight" on every endpoint that runs the
+    model, and on count_tokens, which reads a payload as /v1/messages does.  A kind that is none of the four, or a
+    weight that is no number from 0 to 1e6, is refused with the field named, before the model is asked for anything;
+    the four kinds, a weight, both, and null are taken by the endpoints that generate, by a streamed request too, and
+    by count_tokens.  The load's, the server's --workload batch and --first-output-weight 3, is GET /v1/load's and the
+    telemetry's."""
+    cl = Client(url, None)
+    st, s = cl.get("/v1/load")
+    assert st == 200 and (s["loaded"]["workload"], s["loaded"]["first_output_weight"]) == ("batch", 3), s
+    st, tm = cl.get("/v1/telemetry")
+    assert st == 200 and (tm["model"]["workload"], tm["model"]["first_output_weight"]) == ("batch", 3), tm
+    chat = {"model": MODEL_NAME, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1}
+    endpoints = (("/v1/chat/completions", chat),
+                 ("/v1/completions", {"model": MODEL_NAME, "prompt": "hi", "max_tokens": 1}),
+                 ("/v1/responses", {"model": MODEL_NAME, "input": "hi", "max_output_tokens": 1}),
+                 ("/v1/messages", chat))
+    # Refused values only: what these two answer to a request they take is other tests' (logprobs_score_http,
+    # activations_http), and activations answer with no JSON.
+    unanswered = (("/v1/score", {"model": MODEL_NAME, "prompt": "hi", "continuation": " a"}),
+                  ("/v1/activations", {"model": MODEL_NAME, "prompt": "hi", "layers": [0],
+                                       "projections": ["mlp.down_proj"]}))
+    counted = ("/v1/messages/count_tokens", chat)
+    refused = (("workload", ("fast", "Chat", "", 1, True, ["chat"], {})),
+               ("first_output_weight", (-1, -0.5, 1000001, "2", True, [1], {})))
+    taken = ({"workload": "auto"}, {"workload": "chat"}, {"workload": "agent"}, {"workload": "batch"},
+             {"first_output_weight": 0}, {"first_output_weight": 2.5},
+             {"workload": "chat", "first_output_weight": 1000000}, {"workload": None, "first_output_weight": None})
+    for path, body in endpoints + unanswered + (counted,):
+        for field, values in refused:
+            for bad in values:
+                st, r = cl.post(path, {**body, field: bad})
+                assert st == 400 and r["error"]["type"] == "invalid_request_error" and \
+                    r["error"]["message"].startswith(field + " must be "), (path, field, bad, st, r)
+    for path, body in endpoints + (counted,):
+        for good in taken:
+            st, r = cl.post(path, {**body, **good})
+            assert st == 200 and (path != counted[0] or r["input_tokens"] > 0), (path, good, st, r)
+    for path, body in endpoints:
+        events = list(cl.stream(path, {**body, "stream": True, "workload": "agent", "first_output_weight": 3}))
+        assert events and all(name != "http_error" for name, _ in events), (path, events[:2])
+        events = list(cl.stream(path, {**body, "stream": True, "workload": "stream"}))
+        assert [name for name, _ in events] == ["http_error"] and events[0][1]["status"] == 400 and \
+            "workload must be " in events[0][1]["body"], (path, events)
+
+
 if __name__ == "__main__":
     exe, asset = (Path(arg).resolve() for arg in sys.argv[1:])
     with tempfile.TemporaryDirectory() as tmp:
@@ -465,4 +512,10 @@ if __name__ == "__main__":
         think.write_text(THINK_TEMPLATE, encoding="utf-8")
         serve(exe, tmp, env, [asset], check_thinking_budget, ctx=4096,
               options=["--name", MODEL_NAME, "--no-spec", "--chat-template", think], expect_name=MODEL_NAME)
+        log = serve(exe, tmp, env, [asset], check_workload, ctx=4096,
+                    options=["--name", MODEL_NAME, "--no-spec", "--chat-template", template, "--workload", "batch",
+                             "--first-output-weight", "3"],
+                    expect_name=MODEL_NAME, stderr=True).decode("utf-8", "replace")
+        said = "flyx-server: workload batch: a reply's first output weighs 3, the queue's wait not counted"
+        assert re.search("^" + re.escape(said) + "\\r?$", log, re.M), log
     print("api_compat: ok")

@@ -10,9 +10,6 @@
 
 namespace flyx {
 
-// Where --auto reads K/V in host memory through its low-bit copy: the positions the GPU keeps at least, read exactly.
-constexpr int kLeastExactKv = 4096;
-
 // The frozen decode budget already paid for the configured fixed arenas. Automatic
 // concurrency can open more sessions after load. Live prefill budgets see those in free
 // memory directly and must not charge them again.

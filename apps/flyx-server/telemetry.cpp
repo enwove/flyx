@@ -122,6 +122,8 @@ ojson model_json(const ModelHost::Served& served, const TelemetrySnapshot& t) {
     model["drafter"] = m.drafter;
     model["draft_weights"] = str_or_null(m.draft_weights);
     model["max_width"] = m.width;
+    model["workload"] = m.workload;
+    model["first_output_weight"] = m.first_output_weight;
     model["chat_format"] = m.chat_format;
     model["vision"] = m.vision;
     if (m.vision) {

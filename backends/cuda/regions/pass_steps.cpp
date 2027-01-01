@@ -41,67 +41,27 @@ bool hc_carried_rows_alone(const flyx_bmodel* m, const HcBlock& hc, int block) {
   return hc.phase == FLYX_HC_READ && head_read(m, block);
 }
 
-void classify_node_workspace(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int R, int enclosing_rows,
-                             WorkspaceOpKind* kind, bool* is_global, bool* has_loop, int* moe_experts, int* op_rows,
-                             bool* leave_unchanged) {
-  *kind = WorkspaceOpKind::generic;
-  *is_global = true;
-  *has_loop = m->need.max_loop_rank > 0;
-  *moe_experts = m->need.moe_experts;
-  *op_rows = R;
-  *leave_unchanged = false;
-  if (nd.kind == FLYX_NODE_RES_RESET || nd.kind == FLYX_NODE_LOOP_PRELUDE || nd.kind == FLYX_NODE_LOOP_NEXT) {
-    *leave_unchanged = true;
-    return;
+// op_bytes, each distinct op laid out once: a pass's nodes run a few, and a layout looks over the model's blocks.
+class OpBytes {
+ public:
+  explicit OpBytes(const flyx_bmodel* m) : m_(m) {}
+
+  size_t operator()(const NodeOp& op, int enclosing) {
+    if (op.leave) return 0;
+    for (const Sized& s : sized_)
+      if (s.op == op && s.enclosing == enclosing) return s.bytes;
+    return sized_.emplace_back(op, enclosing, op_bytes(m_, op, enclosing)).bytes;
   }
-  if (nd.kind == FLYX_NODE_RES_MIX) {
-    *kind = WorkspaceOpKind::res_mix;
-    return;
-  }
-  if (nd.kind == FLYX_NODE_TAP) {
-    if (nd.arg1 == FLYX_TAP_NORMED) {
-      *kind = WorkspaceOpKind::tap;
-    } else {
-      *leave_unchanged = true;
-    }
-    return;
-  }
-  if (is_paged_drafter_context(nd, blk)) {
-    *kind = WorkspaceOpKind::drafter_context;
-    return;
-  }
-  if (nd.kind != FLYX_NODE_RUN || !blk) return;
-  if (const auto* hc = std::get_if<HcBlock>(blk); hc && hc_carried_rows_alone(m, *hc, nd.block)) {
-    *leave_unchanged = true;
-    return;
-  }
-  if (const auto* e = std::get_if<EmbedBlock>(blk)) {
-    *kind = e->has_norm ? WorkspaceOpKind::res_mix : WorkspaceOpKind::embed;
-    return;
-  }
-  if (const auto* r = std::get_if<RelAttnBlock>(blk)) {
-    *kind = WorkspaceOpKind::rel_attn;
-    *is_global = (r->window == 0);
-    *has_loop = (r->loop_rank > 0);
-    *moe_experts = 0;
-    return;
-  }
-  if (const auto* f = std::get_if<MoeBlock>(blk)) {
-    if (m->need.rel_q > 0 && is_compact_moe(*f)) {
-      *kind = WorkspaceOpKind::moe;
-      *is_global = false;
-      *has_loop = (f->loop_rank > 0);
-      *moe_experts = f->n_experts;
-    }
-    return;
-  }
-  if (std::holds_alternative<HeadBlock>(*blk)) {
-    *kind = WorkspaceOpKind::head;
-    *op_rows = nd.arg0 ? 1 : R;
-    return;
-  }
-  (void)enclosing_rows;
-}
+
+ private:
+  struct Sized {
+    NodeOp op;
+    int enclosing = 0;
+    size_t bytes = 0;
+  };
+  const flyx_bmodel* m_;
+  std::vector<Sized> sized_;
+};
 
 // The weight layers of the blocks `p` runs: weight_layers() (loader/weight_layout.h) over the target's blocks.  They
 // must be the layers the load built, else a step would bind one layer's weights for another's nodes: checked here, once
@@ -282,14 +242,51 @@ std::vector<char> last_rows_nodes(const Pass& ps, size_t begin, size_t end) {
   return any ? last : std::vector<char>{};
 }
 
-NodeOp node_op(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int rows, int enclosing) {
+NodeOp node_op(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int rows) {
   NodeOp op;
-  classify_node_workspace(m, nd, blk, rows, enclosing, &op.kind, &op.is_global, &op.has_loop, &op.moe_experts,
-                          &op.op_rows, &op.leave);
-  if (!op.leave)
-    op.bytes = carve_prefill_workspace(m, op.op_rows, enclosing, op.kind, op.is_global, op.has_loop, op.moe_experts,
-                                       nullptr, nullptr);
+  op.has_loop = m->need.max_loop_rank > 0;
+  op.moe_experts = m->need.moe_experts;
+  op.op_rows = rows;
+  const auto takes = [&op](WorkspaceOpKind kind) {
+    op.kind = kind;
+    return op;
+  };
+  const auto leaves = [&op] {
+    op.leave = true;
+    return op;
+  };
+  if (nd.kind == FLYX_NODE_RES_RESET || nd.kind == FLYX_NODE_LOOP_PRELUDE || nd.kind == FLYX_NODE_LOOP_NEXT)
+    return leaves();
+  if (nd.kind == FLYX_NODE_RES_MIX) return takes(WorkspaceOpKind::res_mix);
+  if (nd.kind == FLYX_NODE_TAP) return nd.arg1 == FLYX_TAP_NORMED ? takes(WorkspaceOpKind::tap) : leaves();
+  if (is_paged_drafter_context(nd, blk)) return takes(WorkspaceOpKind::drafter_context);
+  if (nd.kind != FLYX_NODE_RUN || !blk) return op;
+  if (const auto* hc = std::get_if<HcBlock>(blk); hc && hc_carried_rows_alone(m, *hc, nd.block)) return leaves();
+  if (const auto* e = std::get_if<EmbedBlock>(blk))
+    return takes(e->has_norm ? WorkspaceOpKind::res_mix : WorkspaceOpKind::embed);
+  if (const auto* r = std::get_if<RelAttnBlock>(blk)) {
+    op.is_global = r->window == 0;
+    op.has_loop = r->loop_rank > 0;
+    op.moe_experts = 0;
+    return takes(WorkspaceOpKind::rel_attn);
+  }
+  if (const auto* f = std::get_if<MoeBlock>(blk); f && m->need.rel_q > 0 && is_compact_moe(*f)) {
+    op.is_global = false;
+    op.has_loop = f->loop_rank > 0;
+    op.moe_experts = f->n_experts;
+    return takes(WorkspaceOpKind::moe);
+  }
+  if (std::holds_alternative<HeadBlock>(*blk)) {
+    op.op_rows = nd.arg0 ? 1 : rows;
+    return takes(WorkspaceOpKind::head);
+  }
   return op;
+}
+
+size_t op_bytes(const flyx_bmodel* m, const NodeOp& op, int enclosing) {
+  if (op.leave) return 0;
+  return carve_prefill_workspace(m, op.op_rows, enclosing, op.kind, op.is_global, op.has_loop, op.moe_experts, nullptr,
+                                 nullptr);
 }
 
 int node_rows(const PagedTapWindow& taps, const flyx_node& nd, const Block* blk, int first, int rows) {
@@ -306,6 +303,7 @@ PrefillSteps pass_prefill_steps(const Pass& ps, size_t begin, size_t end, const 
                                 const std::vector<char>& last_rows, const PagedTapWindow& taps) {
   const flyx_bmodel* m = ps.s->m;
   PrefillSteps out = plan_prefill_steps(m, ps.p, begin, end);
+  OpBytes carved(m);
   for (size_t k = 0; k < out.plan.spans.size(); ++k) {
     const StepSpan& sp = out.plan.spans[k];
     size_t need = 0;
@@ -316,17 +314,37 @@ PrefillSteps pass_prefill_steps(const Pass& ps, size_t begin, size_t end, const 
       const flyx_node& nd = ps.p->nodes[begin + i];
       const Block* blk = ps.p->block[begin + i];
       const bool lasts = !last_rows.empty() && last_rows[i];
-      const NodeOp op = lasts ? node_op(m, nd, blk, kSampledRows, ps.rows)
-                              : node_op(m, nd, blk, node_rows(taps, nd, blk, 0, ps.rows), ps.enclosing_rows);
-      need = std::max(need, op.bytes);
+      const NodeOp op = node_op(m, nd, blk, lasts ? kSampledRows : node_rows(taps, nd, blk, 0, ps.rows));
+      need = std::max(need, carved(op, lasts ? ps.rows : ps.enclosing_rows));
     }
     out.idle[k] = idle;
     out.need_loop[k] = sp.kind == FLYX_RES_STEP_LAYER &&
-                       node_op(m, ps.p->nodes[begin + sp.anchor], ps.p->block[begin + sp.anchor], ps.rows,
-                               ps.enclosing_rows).has_loop;
+                       node_op(m, ps.p->nodes[begin + sp.anchor], ps.p->block[begin + sp.anchor], ps.rows).has_loop;
     out.first_need[k] = out.needs.size();
     out.need_count[k] = 1;
     out.needs.push_back({sp.kind, sp.visit, 0, need});
+  }
+  return out;
+}
+
+std::vector<flyx_step_workspace> step_workspaces(const flyx_bmodel* m, std::span<const flyx_node> nodes, int rows,
+                                                 int pass_rows) {
+  flyx_plan p{};
+  p.nodes.assign(nodes.begin(), nodes.end());
+  for (const flyx_node& nd : p.nodes) {
+    std::string err;
+    p.block.push_back(block_of(m, nd, &err));
+    if (!err.empty()) throw std::invalid_argument(err);
+  }
+  const PrefillSteps steps = plan_prefill_steps(m, &p, 0, p.nodes.size());
+  OpBytes carved(m);
+  std::vector<flyx_step_workspace> out;
+  out.reserve(steps.plan.spans.size());
+  for (const StepSpan& sp : steps.plan.spans) {
+    size_t need = 0;
+    for (size_t i = sp.begin; i < sp.end; ++i)
+      need = std::max(need, carved(node_op(m, p.nodes[i], p.block[i], rows), pass_rows));
+    out.push_back({sp.kind, sp.visit, need});
   }
   return out;
 }
@@ -374,11 +392,12 @@ PrefillSteps layer_major_prefill_steps(const Pass& ps, const std::vector<Pass>& 
                              " requires an HC side READ in the same step");
   }
   const int subs = int(sub.size());
+  OpBytes carved(m);
   for (size_t k = 0; k < out.plan.spans.size(); ++k) {
     const StepSpan& sp = out.plan.spans[k];
     const bool skip_collapse = span_skips_collapse_before_last(ps.p, sp);
     out.need_loop[k] = sp.kind == FLYX_RES_STEP_LAYER &&
-                       node_op(m, ps.p->nodes[sp.anchor], ps.p->block[sp.anchor], ps.rows, ps.rows).has_loop;
+                       node_op(m, ps.p->nodes[sp.anchor], ps.p->block[sp.anchor], ps.rows).has_loop;
     out.first_need[k] = out.needs.size();
     for (int j = 0; j < subs; ++j) {
       size_t need = 0;
@@ -391,7 +410,7 @@ PrefillSteps layer_major_prefill_steps(const Pass& ps, const std::vector<Pass>& 
         const int rows = node_rows(taps, ps.p->nodes[i], ps.p->block[i], first[size_t(j)], sub[size_t(j)].rows);
         if (rows <= 0) continue;  // a context before its tap window's rows
         runs = true;
-        need = std::max(need, node_op(m, ps.p->nodes[i], ps.p->block[i], rows, ps.rows).bytes);
+        need = std::max(need, carved(node_op(m, ps.p->nodes[i], ps.p->block[i], rows), ps.rows));
       }
       if (runs) out.needs.push_back({sp.kind, sp.visit, j, need});
     }
@@ -407,6 +426,18 @@ const paged::StepNeed& take_need(const PrefillSteps& steps, size_t* cursor, cons
   if (need.kind != sp.kind || need.visit != sp.visit || need.slice != slice)
     throw std::logic_error("cuda: prefill steps: the traversal opens a step its list has elsewhere");
   return need;
+}
+
+int prefill_step_workspaces(flyx_bmodel* m, const flyx_node* nodes, int32_t n_nodes, int32_t rows,
+                            int32_t pass_rows, flyx_step_workspace* out, int32_t* n_out) try {
+  if (!m || !nodes || n_nodes <= 0 || !out || !n_out) return fail("prefill_step_workspaces: missing argument");
+  if (rows <= 0 || pass_rows < rows) return fail("prefill_step_workspaces: no such pass");
+  const std::vector<flyx_step_workspace> steps = step_workspaces(m, {nodes, size_t(n_nodes)}, rows, pass_rows);
+  std::copy(steps.begin(), steps.end(), out);
+  *n_out = int32_t(steps.size());
+  return 0;
+} catch (const std::exception& e) {
+  return fail_exception(e, "prefill_step_workspaces: ");
 }
 
 }  // namespace flyx::cuda
