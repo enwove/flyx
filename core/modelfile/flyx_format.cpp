@@ -3,6 +3,8 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <stdexcept>
+#include <tuple>
 
 #include "core/interfaces/json_depth.h"
 #include "core/modelfile/readers.h"
@@ -114,195 +116,203 @@ bool read_header(const uint8_t* p, size_t size, const std::string& path, nlohman
   return true;
 }
 
+// What a file states that no reader takes, without the file's name.
+struct BadFile : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+// A header's numbers of bytes and places are JSON integers (a 2.5 or a "-1" is no place, never rounded to one).
+uint64_t count(const nlohmann::json& j, const std::string& what) {
+  if (!j.is_number_unsigned()) throw std::runtime_error(what + " is not a non-negative integer");
+  return j.get<uint64_t>();
+}
+
+class FlyxReader {
+ public:
+  FlyxReader(const os::MappedFile& file, uint32_t format, uint64_t header_bytes, ModelFile::Contents* out)
+      : file_(file), format_(format), header_(out->header), out_(out) {
+    data_start_ = (24 + size_t(header_bytes) + kAlignData - 1) / kAlignData * kAlignData;
+    data_bytes_ = data_start_ < file.size() ? file.size() - data_start_ : 0;
+  }
+
+  void read(std::vector<Bundled>* bundled) {
+    out_->arch = header_.value("arch", "");
+    take_requires();
+    if (published_) take_config(header_, out_);
+    read_tensors(header_.at("tensors"), out_);
+    if (header_.contains("bundled")) read_bundled(bundled);
+    if (published_ && !described_) throw BadFile("requires \"directory_config\" without a drafter's config.json");
+    if (header_.contains("blobs")) {
+      if (!header_["blobs"].is_object() && !header_["blobs"].empty()) throw BadFile("\"blobs\" does not name blobs");
+      for (const auto& [name, place] : header_["blobs"].items()) {
+        const auto [at, bytes] = place_of(place, "blob " + name);
+        out_->blobs[name] = {reinterpret_cast<const char*>(file_.data() + at), size_t(bytes)};
+      }
+    }
+    check_overlaps();
+  }
+
+ private:
+  void take_requires();
+  void check_gguf_header() const;
+  void take_config(nlohmann::json& from, ModelFile::Contents* c);
+  void read_tensors(const nlohmann::json& tensors, ModelFile::Contents* c);
+  flyx_tensor_view read_tensor(const nlohmann::json& r, const std::string& what);
+  void read_bundled(std::vector<Bundled>* bundled);
+  std::pair<size_t, uint64_t> place_of(const nlohmann::json& r, const std::string& what);
+  void check_overlaps();
+
+  struct Span {
+    uint64_t offset, bytes;
+    std::string what;
+  };
+
+  const os::MappedFile& file_;
+  const uint32_t format_;
+  nlohmann::json& header_;
+  ModelFile::Contents* const out_;
+  size_t data_start_ = 0, data_bytes_ = 0;
+  bool packed_ = false;     // from a GGUF (write_packed): its header is the GGUF reader's, its bundled files companions
+  bool published_ = false;  // with drafters as published: one alone, or a model's, bundled the same way
+  bool described_ = false;  // a config.json said which drafter one of them is
+  std::vector<Span> spans_;  // a packed file's tensors and blobs
+};
+
+// Takes the parts this reader reads itself off "requires"; the others stay for the model to answer for.
+void FlyxReader::take_requires() {
+  const bool named = header_.is_object() && header_.contains("requires");
+  if (named != (format_ == kRequiresFormat))
+    throw BadFile("file format " + std::to_string(format_) +
+                  (named ? " with \"requires\" (format 2's: the parts a reader must not ignore)"
+                         : " without \"requires\" (the parts a reader must not ignore)"));
+  if (!named) return;
+  auto& parts = header_["requires"];
+  if (!parts.is_array() || parts.empty() || !std::all_of(parts.begin(), parts.end(), [](const nlohmann::json& x) {
+        return x.is_string() && !x.get_ref<const std::string&>().empty();
+      }))
+    throw BadFile("\"requires\" is not a list of the parts a reader must not ignore: " + parts.dump());
+  auto take = [&](const char* part) {
+    const auto kept = std::remove(parts.begin(), parts.end(), nlohmann::json(part));
+    const bool had = kept != parts.end();
+    parts.erase(kept, parts.end());
+    return had;
+  };
+  packed_ = take(kGgufPart), published_ = take(kDirectoryConfig);
+  if (parts.empty()) header_.erase("requires");
+  if (packed_) check_gguf_header();
+}
+
+void FlyxReader::check_gguf_header() const {
+  const nlohmann::json& h = header_;
+  if (!h.contains("source") || !h["source"].is_object() || h["source"].value("format", "") != "gguf" ||
+      !h.contains("gguf") || !h["gguf"].is_object())
+    throw BadFile("requires \"gguf\" without a GGUF's header (source.format \"gguf\", \"gguf\")");
+}
+
+// The config.json `from` holds, if any, taken off it: the drafter it says `c` is.
+void FlyxReader::take_config(nlohmann::json& from, ModelFile::Contents* c) {
+  if (!from.contains(kDirectoryConfig)) return;
+  nlohmann::json config = std::move(from[kDirectoryConfig]);
+  from.erase(kDirectoryConfig);
+  std::string why;
+  if (!describe_drafter(std::move(config), c, &why)) throw BadFile(why);
+  described_ = true;
+}
+
+// Where the bytes an entry names are in the file, and how many.
+std::pair<size_t, uint64_t> FlyxReader::place_of(const nlohmann::json& r, const std::string& what) {
+  const uint64_t off = count(r.at("offset"), what + ": offset"), bytes = count(r.at("nbytes"), what + ": nbytes");
+  // write_packed's layout: each at an entry's alignment, no two over one byte (an empty one holds none).  A file
+  // converted from safetensors is read as fileformat.py wrote it.
+  if (packed_) {
+    if (off % kAlignEntry) throw BadFile(what + ": offset " + std::to_string(off) + " not 256-byte aligned");
+    if (bytes) spans_.push_back({off, bytes, what});
+  }
+  // The file's own numbers: compared by what is left of it, never added up first (a sum of two of them can wrap round
+  // and pass for a place inside).
+  if (data_start_ > file_.size() || off > data_bytes_ || bytes > data_bytes_ - off)
+    throw BadFile(what + " lies outside the file (truncated download?)");
+  return {data_start_ + size_t(off), bytes};
+}
+
+void FlyxReader::check_overlaps() {
+  std::sort(spans_.begin(), spans_.end(), [](const Span& a, const Span& b) {
+    return std::tie(a.offset, a.bytes, a.what) < std::tie(b.offset, b.bytes, b.what);
+  });
+  for (size_t i = 1; i < spans_.size(); ++i)
+    if (spans_[i].offset < spans_[i - 1].offset + spans_[i - 1].bytes)  // both inside the file: no wrap
+      throw BadFile(spans_[i].what + " overlaps " + spans_[i - 1].what);
+}
+
+// One of a header's "tensors" as a view into the data: inside the file, its size its shape's and dtype's.
+flyx_tensor_view FlyxReader::read_tensor(const nlohmann::json& r, const std::string& what) {
+  flyx_tensor_view v{};
+  v.dtype = dtype_of(r.at("dtype").get<std::string>());
+  const auto& dims = r.at("shape");
+  if (!dims.is_array() || dims.size() > 4 || v.dtype < 0) throw BadFile(what + ": unsupported dtype or rank");
+  std::vector<int64_t> shape;
+  for (const auto& d : dims) {
+    const uint64_t n = count(d, what + ": a dimension");
+    if (n > uint64_t(std::numeric_limits<int64_t>::max())) throw BadFile(what + ": a dimension too large");
+    shape.push_back(int64_t(n));
+  }
+  v.ndim = int32_t(shape.size());
+  std::copy(shape.begin(), shape.end(), v.shape);
+  const auto [at, bytes] = place_of(r, what);
+  uint64_t want = 0;
+  if (!tensor_nbytes(v.dtype, shape, &want) || bytes != want)
+    throw BadFile(what + ": byte size does not match shape and dtype");
+  v.nbytes = bytes;
+  v.data = file_.data() + at;
+  bind_file_reads(&v, &file_, at);
+  return v;
+}
+
+void FlyxReader::read_tensors(const nlohmann::json& tensors, ModelFile::Contents* c) {
+  if (!tensors.is_object() && !tensors.empty()) throw BadFile("\"tensors\" does not name tensors");
+  c->names.reserve(tensors.size());
+  c->tensors.reserve(tensors.size());
+  for (const auto& [name, r] : tensors.items()) c->add(name, read_tensor(r, "tensor " + name));
+  c->name_tensors();
+}
+
+void FlyxReader::read_bundled(std::vector<Bundled>* bundled) {
+  if (!packed_ && !published_)
+    throw BadFile("\"bundled\" files in a file not packed from a GGUF (\"requires\": [\"gguf\"]), nor converted with a "
+                  "drafter ([\"directory_config\"])");
+  if (!bundled) throw BadFile("it bundles files of its own: give it as the model, not beside one");
+  auto& files = header_["bundled"];
+  if (!files.is_array()) throw BadFile("\"bundled\" is not a list of files");
+  for (auto& b : files) {
+    Bundled one;
+    one.role = role_of(b.at("role").get<std::string>());
+    one.c.header = b.at("header");
+    if (!one.c.header.is_object() || one.c.header.contains("bundled") || one.c.header.contains("companions"))
+      throw BadFile("a bundled file's header is not one file's");
+    one.c.arch = one.c.header.value("arch", "");
+    take_config(b, &one.c);
+    read_tensors(b.at("tensors"), &one.c);
+    bundled->push_back(std::move(one));
+  }
+  header_.erase("bundled");
+}
+
 }  // namespace
 
 bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::Contents* out, std::string* err,
                std::vector<Bundled>* bundled) {
-  const uint8_t* p = file.data();
-  const size_t size = file.size();
-  uint32_t ver;
-  uint64_t hlen;
-  if (!read_header(p, size, path, &out->header, &ver, &hlen, err)) return false;
-  // Offsets and sizes are the file's own numbers: compared by what is left of the file, never added up first
-  // (a sum of two of them can wrap round and pass for a place inside it).
-  const size_t data_start = (24 + size_t(hlen) + kAlignData - 1) / kAlignData * kAlignData;
-  const size_t data_size = data_start < size ? size - data_start : 0;
-  auto inside = [&](uint64_t off, uint64_t n) { return data_start <= size && off <= data_size && n <= data_size - off; };
-  // A header's numbers of bytes and places are JSON integers (a 2.5 or a "-1" is no place, never rounded to one).
-  auto count = [](const nlohmann::json& j, const std::string& what) -> uint64_t {
-    if (!j.is_number_unsigned()) throw std::runtime_error(what + " is not a non-negative integer");
-    return j.get<uint64_t>();
-  };
-  // Where a packed file's tensors and blobs lie (write_packed's own layout): each at an entry's alignment, no two
-  // over one byte. A file converted from safetensors is read as fileformat.py wrote it.
-  bool packed_layout = false;
-  std::vector<std::pair<uint64_t, std::pair<uint64_t, std::string>>> spans;  // offset -> (bytes, what)
-  auto placed = [&](uint64_t off, uint64_t n, const std::string& what) {
-    if (!packed_layout) return true;
-    if (off % kAlignEntry) return *err = what + ": offset " + std::to_string(off) + " not 256-byte aligned", false;
-    if (n) spans.push_back({off, {n, what}});  // an empty one holds no byte another could share
-    return true;
-  };
-  // A header's "tensors" as views into the data: each one inside the file, its size its shape's and dtype's.
-  auto read_tensors = [&](const nlohmann::json& ts, ModelFile::Contents* c) -> bool {
-    c->names.reserve(ts.size());
-    c->tensors.reserve(ts.size());
-    std::vector<int64_t> shape;
-    shape.reserve(4);
-    for (auto it = ts.begin(); it != ts.end(); ++it) {
-      const auto& r = it.value();
-      flyx_tensor_view v{};
-      v.dtype = dtype_of(r.at("dtype").get<std::string>());
-      shape.clear();
-      for (const auto& d : r.at("shape")) {
-        const uint64_t n = count(d, "tensor " + it.key() + ": a dimension");
-        if (n > uint64_t(std::numeric_limits<int64_t>::max()))
-          throw std::runtime_error("tensor " + it.key() + ": a dimension too large");
-        shape.push_back(int64_t(n));
-      }
-      if (!r.at("shape").is_array() || v.dtype < 0 || shape.size() > 4) {
-        *err = "tensor " + it.key() + ": unsupported dtype or rank";
-        return false;
-      }
-      v.ndim = static_cast<int32_t>(shape.size());
-      for (size_t i = 0; i < shape.size(); ++i) {
-        if (shape[i] < 0) {
-          *err = "tensor " + it.key() + ": a negative dimension";
-          return false;
-        }
-        v.shape[i] = shape[i];
-      }
-      uint64_t off = count(r.at("offset"), "tensor " + it.key() + ": offset");
-      v.nbytes = count(r.at("nbytes"), "tensor " + it.key() + ": nbytes");
-      if (!placed(off, v.nbytes, "tensor " + it.key())) return false;
-      if (!inside(off, v.nbytes)) {
-        *err = "tensor " + it.key() + " lies outside the file (truncated download?)";
-        return false;
-      }
-      uint64_t want_bytes = 0;
-      if (!tensor_nbytes(v.dtype, shape, &want_bytes) || v.nbytes != want_bytes) {
-        *err = "tensor " + it.key() + ": byte size does not match shape and dtype";
-        return false;
-      }
-      v.data = p + data_start + off;
-      bind_file_reads(&v, &file, data_start + off);
-      c->add(it.key(), v);
-    }
-    c->name_tensors();
-    return true;
-  };
+  uint32_t format;
+  uint64_t header_bytes;
+  if (!read_header(file.data(), file.size(), path, &out->header, &format, &header_bytes, err)) return false;
   try {
-    out->arch = out->header.value("arch", "");
-    const bool named = out->header.is_object() && out->header.contains("requires");
-    if (named != (ver == kRequiresFormat)) {
-      *err = path + ": file format " + std::to_string(ver) +
-             (named ? " with \"requires\" (format 2's: the parts a reader must not ignore)"
-                    : " without \"requires\" (the parts a reader must not ignore)");
-      return false;
-    }
-    if (named) {
-      const auto& r = out->header.at("requires");
-      bool names = r.is_array() && !r.empty();
-      for (const auto& x : r) names = names && x.is_string() && !x.get<std::string>().empty();
-      if (!names) {
-        *err = path + ": \"requires\" is not a list of the parts a reader must not ignore: " + r.dump();
-        return false;
-      }
-    }
-
-    // A file packed from a GGUF (write_packed): its header is the GGUF reader's, its bundled files companions.  A
-    // file with drafters as published: one alone, or a model's, bundled the same way.
-    bool packed = false, published = false;
-    if (named) {
-      auto& r = out->header["requires"];
-      auto take = [&](const char* part) {
-        const auto kept = std::remove(r.begin(), r.end(), nlohmann::json(part));
-        const bool had = kept != r.end();
-        r.erase(kept, r.end());
-        return had;
-      };
-      packed = take(kGgufPart), published = take(kDirectoryConfig);
-      if (r.empty()) out->header.erase("requires");
-    }
-    if (packed) {
-      const auto& h = out->header;
-      if (!h.contains("source") || !h["source"].is_object() || h["source"].value("format", "") != "gguf" ||
-          !h.contains("gguf") || !h["gguf"].is_object()) {
-        *err = path + ": requires \"gguf\" without a GGUF's header (source.format \"gguf\", \"gguf\")";
-        return false;
-      }
-    }
-    // The config.json `from` holds, if any, taken off it: the drafter it says c is.
-    bool described = false;
-    auto describe = [&](nlohmann::json& from, ModelFile::Contents* c) {
-      if (!from.contains(kDirectoryConfig)) return true;
-      nlohmann::json config = std::move(from[kDirectoryConfig]);
-      from.erase(kDirectoryConfig);
-      std::string why;
-      if (!describe_drafter(std::move(config), c, &why)) return *err = path + ": " + why, false;
-      return described = true;
-    };
-    if (published && !describe(out->header, out)) return false;
-    packed_layout = packed;
-    if (!read_tensors(out->header.at("tensors"), out)) return false;
-    if (out->header.contains("bundled")) {
-      if (!packed && !published) {
-        *err = path + ": \"bundled\" files in a file not packed from a GGUF (\"requires\": [\"gguf\"]), nor converted "
-               "with a drafter ([\"directory_config\"])";
-        return false;
-      }
-      if (!bundled) {
-        *err = path + " bundles files of its own: give it as the model, not beside one";
-        return false;
-      }
-      if (!out->header["bundled"].is_array()) {
-        *err = path + ": \"bundled\" is not a list of files";
-        return false;
-      }
-      for (auto& b : out->header.at("bundled")) {
-        Bundled one;
-        one.role = role_of(b.at("role").get<std::string>());
-        one.c.header = b.at("header");
-        if (!one.c.header.is_object() || one.c.header.contains("bundled") || one.c.header.contains("companions")) {
-          *err = path + ": a bundled file's header is not one file's";
-          return false;
-        }
-        one.c.arch = one.c.header.value("arch", "");
-        if (!describe(b, &one.c)) return false;
-        if (!read_tensors(b.at("tensors"), &one.c)) return false;
-        bundled->push_back(std::move(one));
-      }
-      out->header.erase("bundled");
-    }
-    if (published && !described) {
-      *err = path + ": requires \"directory_config\" without a drafter's config.json";
-      return false;
-    }
-
-    if (out->header.contains("blobs"))
-      for (auto it = out->header["blobs"].begin(); it != out->header["blobs"].end(); ++it) {
-        const uint64_t off = count(it->at("offset"), "blob " + it.key() + ": offset"),
-                       n = count(it->at("nbytes"), "blob " + it.key() + ": nbytes");
-        if (!placed(off, n, "blob " + it.key())) return false;
-        if (!inside(off, n)) {
-          *err = "blob " + it.key() + " lies outside the file (truncated download?)";
-          return false;
-        }
-        out->blobs[it.key()] = {reinterpret_cast<const char*>(p + data_start + off), static_cast<size_t>(n)};
-      }
-    std::sort(spans.begin(), spans.end());
-    for (size_t i = 1; i < spans.size(); ++i) {
-      const auto& [prev_off, prev] = spans[i - 1];
-      if (spans[i].first < prev_off + prev.first) {  // both inside the file: no wrap
-        *err = path + ": " + spans[i].second.second + " overlaps " + prev.second;
-        return false;
-      }
-    }
+    FlyxReader(file, format, header_bytes, out).read(bundled);
+    return true;
+  } catch (const BadFile& e) {
+    *err = path + ": " + e.what();
   } catch (const std::exception& e) {  // not JSON, or a description without what every file has
     *err = path + ": bad header: " + e.what();
-    return false;
   }
-  return true;
+  return false;
 }
 
 bool peek_flyx_header(const std::string& path, nlohmann::json* h) {
