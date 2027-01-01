@@ -87,8 +87,8 @@ RAW_PAGED_OPS = (
 RAW_PAGED_PATTERN = re.compile(r"\b(" + "|".join(sorted(RAW_PAGED_OPS, key=len, reverse=True)) + r")\b")
 RAW_PAGED_ALLOWED: dict[tuple[str, str], int] = {
     ("backends/cuda/runtime/paged/bind_kv.cpp", "cudaMemcpyAsync"): 4,
-    ("backends/cuda/runtime/paged/bind_kv.cpp", "cudaMemsetAsync"): 4,
-    ("backends/cuda/runtime/paged/bind_kv.cpp", "cudaStreamSynchronize"): 3,
+    ("backends/cuda/runtime/paged/bind_kv.cpp", "cudaMemsetAsync"): 3,
+    ("backends/cuda/runtime/paged/bind_kv.cpp", "cudaStreamSynchronize"): 2,
     ("backends/cuda/runtime/paged/cuda_transfer_backend.cpp", "cudaMemcpyAsync"): 1,
     ("backends/cuda/runtime/paged/cuda_transfer_backend.cpp", "cudaStreamSynchronize"): 3,
     ("backends/cuda/runtime/paged/d2h_ring.cpp", "cudaMemcpyAsync"): 1,

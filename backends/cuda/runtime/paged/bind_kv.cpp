@@ -162,54 +162,18 @@ void require_own_draft(const ObjectTable& table, const KvBuf& kb) {
                             " B: a round of this session reads it only after its own manifest is published");
 }
 
-flyx_seq::PagedKvSyncState capture_paged_kv_sync(const flyx_seq* s) {
-  flyx_seq::PagedKvSyncState snap;
-  snap.valid = true;
-  snap.kv.reserve(s->kv.size());
-  for (const KvBuf& kb : s->kv) {
-    flyx_seq::PagedKvSyncState::KvEntry e;
-    e.k = kb.k;
-    e.v = kb.v;
-    e.ks = kb.ks;
-    e.vs = kb.vs;
-    e.paged_kv_host_read = kb.paged_kv_host_read;
-    e.kq = kb.kq;
-    e.vq = kb.vq;
-    e.kqs = kb.kqs;
-    e.vqs = kb.vqs;
-    e.paged_draft_host_read = kb.paged_draft_host_read;
-    e.pageable = kb.pageable;
-    e.device_positions = kb.device_positions;
-    e.page_ring_base = kb.page_ring_base;
-    e.page_ring = kb.page_ring;
-    e.page_safe = kb.page_safe;
-    e.k_page = kb.k_page;
-    e.v_page = kb.v_page;
-    e.ks_page = kb.ks_page;
-    e.vs_page = kb.vs_page;
-    e.page_ctx = kb.page_ctx;
-    if (kb.page_ctx) {
-      e.page_req_host = kb.page_ctx->req_host;
-      e.page_req_dev = kb.page_ctx->req_dev;
-      e.page_miss_count_host = kb.page_ctx->miss_count_host;
-      e.page_miss_count_dev = kb.page_ctx->miss_count_dev;
-      e.page_miss_map = kb.page_ctx->miss_map;
-      e.page_bounce_kv_host = kb.page_ctx->bounce_kv_host;
-      e.page_bounce_kv_dev = kb.page_ctx->bounce_kv_dev;
-      e.page_bounce_scale_host = kb.page_ctx->bounce_scale_host;
-      e.page_bounce_scale_dev = kb.page_ctx->bounce_scale_dev;
-      e.page_max_misses = kb.page_ctx->max_misses;
-    }
-    snap.kv.push_back(e);
-  }
-  snap.sconv_wins.reserve(s->sconv.size());
-  for (const ShortConvBuf& sc : s->sconv) snap.sconv_wins.push_back(sc.win);
-  snap.page_drain_dev = s->page_drain_dev;
-  snap.page_layers = s->page_layers;
-  snap.paged_strata = s->paged_strata_mem.data();
-  snap.paged_strata_bytes = s->paged_strata_mem.asked_bytes();
-  snap.strata_rows = s->strata_rows;
-  return snap;
+flyx_seq::PagedKvSyncState paged_kv_sync_of(const flyx_seq* s) {
+  flyx_seq::PagedKvSyncState now;
+  now.kv.reserve(s->kv.size());
+  for (const KvBuf& kb : s->kv) now.kv.push_back({kb.ref(), kb.page_ctx ? *kb.page_ctx : PageGatherCtx{}});
+  now.windows.reserve(s->sconv.size());
+  for (const ShortConvBuf& sc : s->sconv) now.windows.push_back(sc.win);
+  now.page_drain_dev = s->page_drain_dev;
+  now.page_layers = s->page_layers;
+  now.strata = s->paged_strata_mem.data();
+  now.strata_bytes = s->paged_strata_mem.asked_bytes();
+  now.strata_rows = s->strata_rows;
+  return now;
 }
 
 }  // namespace
@@ -389,14 +353,35 @@ void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
   bind_shortconv_ptrs(rt, s, /*prefer_decode_pool=*/true);
 }
 
-void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_draft, int want_rows) {
-  if (!m || !m->paged || !s || !s->binds_paged_slots()) return;
+namespace {
+
+// Gives `kb`'s packed copy its object's address while the plan keeps one.  A copy that is gone, or came back in other
+// memory (kv_draft_epoch), holds no position.  Whether it is live.
+bool sync_draft(PagedRuntime& rt, KvBuf& kb, bool own) {
+  const bool host = rt.is_host_read_object(kb.paged_draft_id);
+  uint8_t* base = nullptr;
+  if (host || rt.is_resident_object(kb.paged_draft_id)) {
+    if (own) require_own_draft(rt.objects(), kb);
+    base = resolve_object_base(rt, kb.paged_draft_id);
+    const uint64_t epoch = rt.kv_draft_epoch(kb.paged_draft_id);
+    if (base && kb.paged_draft_epoch != epoch) {
+      kb.paged_draft_valid_pos = 0;
+      kb.paged_draft_epoch = epoch;
+    }
+  } else {
+    kb.paged_draft_valid_pos = 0;
+  }
+  bind_kv_draft_ptrs(kb, base, host);
+  return base != nullptr;
+}
+
+// Gives every paged cache its objects' addresses, a cache with its home in pageable memory through the sequence's
+// SparseKvFetcher (its tail ring and views).  Whether any packed copy is live.
+bool sync_caches(const flyx_bmodel* m, flyx_seq* s, int want_rows) {
   PagedRuntime& rt = *m->paged;
   const ObjectTable& table = rt.objects();
-  bool strata_reallocated = false;
-  bool any_draft_active = false;
-  bool any_pageable_staged = false;
   const bool own = own_layout_of(s);
+  bool any_draft = false, any_pageable = false;
   for (size_t ki = 0; ki < s->kv.size(); ++ki) {
     KvBuf& kb = s->kv[ki];
     if (!has_paged_kv_planes(kb)) continue;
@@ -407,144 +392,109 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_
     if (own && !own_planes_live(table, kb) &&
         (is_paged_object_active(rt, kb.paged_k_id) || is_paged_object_active(rt, kb.paged_v_id)))
       require_own_planes(table, kb);
+    if (kb.paged_draft_id >= 0 && sync_draft(rt, kb, own)) any_draft = true;
 
-    if (kb.paged_draft_id >= 0) {
-      const bool d_host = rt.is_host_read_object(kb.paged_draft_id);
-      const bool d_res = rt.is_resident_object(kb.paged_draft_id);
-      uint8_t* dbase = nullptr;
-      if (d_host || d_res) {
-        if (own) require_own_draft(table, kb);
-        dbase = resolve_object_base(rt, kb.paged_draft_id);
-        if (dbase) {
-          any_draft_active = true;
-          const uint64_t ep = rt.kv_draft_epoch(kb.paged_draft_id);
-          if (kb.paged_draft_epoch != ep) {
-            kb.paged_draft_valid_pos = 0;
-            kb.paged_draft_epoch = ep;
-          }
-        }
-      } else {
-        kb.paged_draft_valid_pos = 0;
+    if (SparseKvFetcher::classify(rt, kb) == interfaces::SparseKvTier::pageable_staged) {
+      if (kb.paged_draft_id < 0)
+        throw std::logic_error("paged K/V binding: pageable host_read is not supported for exact/QSA layer " +
+                               std::to_string(ki) + " without a paged kv_draft indexer");
+      if (kb.kq) {
+        any_pageable = true;
+        continue;
       }
-      bind_kv_draft_ptrs(kb, dbase, d_host);
     }
-
-    const bool use_pageable_staged =
-        (kb.paged_draft_id >= 0 && kb.kq != nullptr &&
-         SparseKvFetcher::classify(rt, kb) == flyx::interfaces::SparseKvTier::pageable_staged);
-    if (use_pageable_staged) {
-      any_pageable_staged = true;
-      continue;  // SparseKvFetcher::sync_bindings owns k/v/ks/vs tail ring + k_page/v_page + page_ctx
-    }
-    if (kb.paged_draft_id < 0 &&
-        SparseKvFetcher::classify(rt, kb) == flyx::interfaces::SparseKvTier::pageable_staged) {
-      throw std::logic_error("paged K/V binding: pageable host_read is not supported for exact/QSA layer " +
-                             std::to_string(ki) + " without a paged kv_draft indexer");
-    }
-    if (s->sparse_kv_fetcher) {
-      (void)s->sparse_kv_fetcher->unbind_layer(s, int(ki));
-    }
-
+    if (s->sparse_kv_fetcher) (void)s->sparse_kv_fetcher->unbind_layer(s, int(ki));
     bind_kv_plane_ptrs(rt, kb);
   }
-  if (any_pageable_staged) {
-    if (!s->sparse_kv_fetcher) {
-      s->sparse_kv_fetcher.reset(new SparseKvFetcher());
-    }
+  if (any_pageable) {
+    if (!s->sparse_kv_fetcher) s->sparse_kv_fetcher.reset(new SparseKvFetcher());
     (void)s->sparse_kv_fetcher->sync_bindings(m, s, want_rows);
   } else if (s->sparse_kv_fetcher) {
     (void)s->sparse_kv_fetcher->unbind_all(s);
   }
-  bind_shortconv_ptrs(rt, s);
-  if (s->sconv_layers && !s->sconv.empty()) {
-    bool dirty = (s->sconv_layers_wins.size() != s->sconv.size());
-    if (!dirty) {
-      for (size_t i = 0; i < s->sconv.size(); ++i) {
-        if (s->sconv[i].win != s->sconv_layers_wins[i]) {
-          dirty = true;
-          break;
-        }
-      }
-    }
-    if (dirty) {
-      std::vector<ShortConvLayer> host;
-      host.reserve(s->sconv.size());
-      s->sconv_layers_wins.resize(s->sconv.size());
-      for (size_t i = 0; i < s->sconv.size(); ++i) {
-        host.push_back({s->sconv[i].win, s->sconv[i].replay});
-        s->sconv_layers_wins[i] = s->sconv[i].win;
-      }
-      (void)m->paged->lanes().h2d(
-          [&](cudaStream_t lane) {
-            CK(cudaMemcpyAsync(s->sconv_layers, host.data(), host.size() * sizeof(ShortConvLayer),
-                               cudaMemcpyHostToDevice, lane));
-          },
-          s->st);
-      CK(cudaStreamSynchronize(s->st));  // s->st follows the lane's copy: the table landed
-    }
+  return any_draft;
+}
+
+// Gives the ShortConv windows their objects' addresses, and the device's table of them (the commit's) with them.
+void sync_windows(const flyx_bmodel* m, flyx_seq* s) {
+  bind_shortconv_ptrs(*m->paged, s);
+  if (!s->sconv_layers || !s->note_windows()) return;
+  (void)m->paged->lanes().h2d(
+      [&](cudaStream_t lane) {
+        CK(cudaMemcpyAsync(s->sconv_layers, s->sconv_table.data(), s->sconv_table.size() * sizeof(ShortConvLayer),
+                           cudaMemcpyHostToDevice, lane));
+      },
+      s->st);
+  CK(cudaStreamSynchronize(s->st));  // s->st follows the lane's copy: the table landed
+}
+
+// The bytes of the packed codes of `positions` positions (a multiple of 16: StrataLayout's unit) of one plane.
+size_t draft_code_bytes(const KvBuf& kb, int positions) {
+  return size_t(positions) * size_t(kb.nkv) * size_t(kb.words) * sizeof(uint32_t);
+}
+
+// Packs the positions `kb`'s copy lacks, from the 16 the first of them is in to the sequence's end, from its exact K/V.
+// The position it began at; -1: it lacked none.
+int fill_draft(const flyx_bmodel* m, flyx_seq* s, KvBuf& kb) {
+  if (s->position < kb.paged_draft_valid_pos) kb.paged_draft_valid_pos = s->position & ~15;
+  if (s->position <= kb.paged_draft_valid_pos) return -1;
+  const int from = kb.paged_draft_valid_pos & ~15;
+  const size_t at = draft_code_bytes(kb, from), bytes = draft_code_bytes(kb, strata_span(s->position)) - at;
+  for (uint32_t* codes : {kb.kq, kb.vq})
+    if (bytes > 0) CK(cudaMemsetAsync(reinterpret_cast<uint8_t*>(codes) + at, 0, bytes, s->st));
+  if (kb.pageable && kb.k_page && kb.v_page && s->sparse_kv_fetcher) {
+    s->sparse_kv_fetcher->materialize_from_pageable(m, s, kb, from, s->position);
+  } else {
+    KvRef to = kb.ref();
+    to.host_writes = kb.paged_draft_host_read;  // it writes the copy alone: a fence only where that is in host memory
+    materialize_strata_from_kv(to, kb.nkv, kb.paged_kv_hd, from, s->position, s->st);
   }
-  if (materialize_draft && any_draft_active) {
-    if (ensure_paged_strata_scratch(m, s, want_rows)) {
-      strata_reallocated = true;
+  kb.paged_draft_valid_pos = s->position;
+  return from;
+}
+
+// Brings every live packed copy up to the sequence's end.
+void fill_drafts(const flyx_bmodel* m, flyx_seq* s) {
+  PagedRuntime& rt = *m->paged;
+  const auto t0 = std::chrono::steady_clock::now();
+  int filled = 0, first = INT32_MAX;
+  bool staged = false;
+  for (KvBuf& kb : s->kv) {
+    if (kb.paged_draft_id < 0 || !kb.kq || kb.paged_kv_hd <= 0) continue;
+    if (const int from = fill_draft(m, s, kb); from >= 0) {
+      ++filled;
+      first = std::min(first, from);
+      staged = staged || kb.pageable;
     }
+    const ObjectRecord& copy = rt.objects().get(kb.paged_draft_id);
+    if (copy.is_pool_resident())
+      rt.mark_pool_contents_valid(kb.paged_draft_id, copy.resident_pool_offset, copy.resident_pool_bytes);
   }
-  // Compare against the last decode-synced snapshot (never updated by prefill rebind/restore) so any
-  // residency, pool, pageable-fetcher, draft, ShortConv, or strata-scratch transition invalidates captured graphs
-  // and tree KV tables even when prefill already rewrote the live fields.
-  const flyx_seq::PagedKvSyncState cur_sync = capture_paged_kv_sync(s);
-  const bool any_ptr_changed = strata_reallocated || !s->paged_kv_sync.valid || cur_sync != s->paged_kv_sync;
-  if (any_ptr_changed) {
-    s->paged_kv_sync = cur_sync;
-    const_cast<flyx_bmodel*>(m)->opened_epoch.fetch_add(1, std::memory_order_relaxed);
+  // The fills from pageable K/V reuse one staging in s->st's order: they end here, once for all layers.
+  const bool report = m->verbose && filled > 0;
+  if (staged || report) CK(cudaStreamSynchronize(s->st));
+  if (report) {
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "flyx-cuda: materialized Strata kv_draft for %d layers [%d..%d) in %.2f ms\n", filled, first,
+                 s->position, ms);
+  }
+}
+
+}  // namespace
+
+void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_draft, int want_rows) {
+  if (!m || !m->paged || !s || !s->binds_paged_slots()) return;
+  const bool fill = sync_caches(m, s, want_rows) && materialize_draft;
+  sync_windows(m, s);
+  const bool strata_moved = fill && ensure_paged_strata_scratch(m, s, want_rows);
+  // Against what the last round was given, never what a prompt pass left in the fields: a pass rebinds them.
+  flyx_seq::PagedKvSyncState now = paged_kv_sync_of(s);
+  if (strata_moved || s->paged_kv_sync != now) {
+    s->paged_kv_sync = std::move(now);
+    const_cast<flyx_bmodel*>(m)->opened_epoch.fetch_add(1, std::memory_order_relaxed);  // captured graphs
     s->n_tree_kv = -1;  // a tree round's table holds these pointers (runner.cpp tree_kv_table): built again
   }
-  if (materialize_draft && any_draft_active) {
-    int mat_layers = 0;
-    int mat_from = INT32_MAX;
-    bool mat_from_pageable = false;
-    const auto t0 = std::chrono::steady_clock::now();
-    for (KvBuf& kb : s->kv) {
-      if (kb.paged_draft_id < 0 || !kb.kq || kb.paged_kv_hd <= 0) continue;
-      if (s->position < kb.paged_draft_valid_pos) {
-        kb.paged_draft_valid_pos = s->position & ~15;
-      }
-      if (s->position > kb.paged_draft_valid_pos) {
-        const int start_pos = kb.paged_draft_valid_pos & ~15;
-        const size_t tile_bytes = size_t(16) * size_t(kb.nkv) * size_t(kb.words) * sizeof(uint32_t);
-        const size_t off_bytes = size_t(start_pos / 16) * tile_bytes;
-        const size_t end_bytes = size_t(strata_span(s->position) / 16) * tile_bytes;
-        if (end_bytes > off_bytes) {
-          CK(cudaMemsetAsync(reinterpret_cast<uint8_t*>(kb.kq) + off_bytes, 0, end_bytes - off_bytes, s->st));
-          CK(cudaMemsetAsync(reinterpret_cast<uint8_t*>(kb.vq) + off_bytes, 0, end_bytes - off_bytes, s->st));
-        }
-        mat_from = std::min(mat_from, start_pos);
-        // Materialization only writes kv_draft (kq/vq/kqs/vqs); only fence system memory when kv_draft itself is host_read.
-        if (kb.pageable && kb.k_page && kb.v_page && s->sparse_kv_fetcher) {
-          s->sparse_kv_fetcher->materialize_from_pageable(m, s, kb, start_pos, s->position);
-          mat_from_pageable = true;
-        } else {
-          KvRef mat_ref = kb.ref();
-          mat_ref.host_writes = kb.paged_draft_host_read;
-          materialize_strata_from_kv(mat_ref, kb.nkv, kb.paged_kv_hd, start_pos, s->position, s->st);
-        }
-        kb.paged_draft_valid_pos = s->position;
-        ++mat_layers;
-      }
-      const ObjectRecord& drec = table.get(kb.paged_draft_id);
-      if (drec.is_pool_resident()) {
-        rt.mark_pool_contents_valid(kb.paged_draft_id, drec.resident_pool_offset, drec.resident_pool_bytes);
-      }
-    }
-    // Materializations from pageable K/V ran back to back on s->st (one staging reused in stream order); they finish
-    // here, once, as each layer's own synchronize finished them before.
-    if (mat_from_pageable) CK(cudaStreamSynchronize(s->st));
-    if (m->verbose && mat_layers > 0) {
-      CK(cudaStreamSynchronize(s->st));
-      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-      std::fprintf(stderr, "flyx-cuda: materialized Strata kv_draft for %d layers [%d..%d) in %.2f ms\n", mat_layers,
-                   mat_from, s->position, ms);
-    }
-  }
+  if (fill) fill_drafts(m, s);
 }
 
 namespace {

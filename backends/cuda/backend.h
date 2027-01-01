@@ -1709,7 +1709,15 @@ struct flyx_seq {
   flyx::cuda::GdnLayer* gdn_layers = nullptr;
   // Every ShortConv layer's window and replay buffers on the device, for a round's commit in one launch.
   flyx::cuda::ShortConvLayer* sconv_layers = nullptr;
-  std::vector<float*> sconv_layers_wins;  // last window pointers uploaded to sconv_layers (synced when pool VA moves)
+  std::vector<flyx::cuda::ShortConvLayer> sconv_table;  // what sconv_layers holds
+  // Writes the windows' addresses to sconv_table.  Whether any differs from what it held (the device's needs them).
+  bool note_windows() {
+    if (std::ranges::equal(sconv, sconv_table, {}, &flyx::cuda::ShortConvBuf::win, &flyx::cuda::ShortConvLayer::win))
+      return false;
+    sconv_table.clear();
+    for (const flyx::cuda::ShortConvBuf& b : sconv) sconv_table.push_back({b.win, b.replay});
+    return true;
+  }
   bool sconv_alike = false;
   float* ring = nullptr;               // the hidden ring (MTP/DSpark input), kHring x ring_width
   float* ring_snap = nullptr;          // 1-row hidden snapshot at pass_snap - 1 (preserved past kHring overwrites)
@@ -2124,55 +2132,26 @@ struct flyx_seq {
   flyx::cuda::paged::PoolBuf paged_strata_mem;
   flyx::cuda::StrataShape paged_strata;  // what it is sized for; nh 0: the paged runtime holds no copies
   std::unique_ptr<flyx::cuda::paged::SparseKvFetcher, flyx::cuda::paged::SparseKvFetcherDeleter> sparse_kv_fetcher;
-  // Last decode-synced paged K/V, kv_draft, pageable-fetcher, strata-scratch, and ShortConv bindings on this sequence.
-  // Updated ONLY inside sync_paged_kv_pointers (never by prefill's rebind_step_kv_pointers or
-  // restore_fixed_kv_pointers), mirroring PagedWeightsState::last_decode_dense_bases so prefill pointer rebinds cannot
-  // hide residency or pool transitions from CUDA graph invalidation (m->opened_epoch / s->n_tree_kv).
+  // What the last round's kernels were given of the sequence's paged state (none: no round yet).  Written only by
+  // sync_paged_kv_pointers, never by a prompt pass's rebinding (rebind_step_kv_pointers, restore_fixed_kv_pointers),
+  // as PagedWeightsState::last_decode_dense_bases: a pass between two rounds cannot hide a move from the captured
+  // graphs (m->opened_epoch) and the tree's table (n_tree_kv).
   struct PagedKvSyncState {
-    struct KvEntry {
-      const void* k = nullptr;
-      const void* v = nullptr;
-      const float* ks = nullptr;
-      const float* vs = nullptr;
-      bool paged_kv_host_read = false;
-      const uint32_t* kq = nullptr;
-      const uint32_t* vq = nullptr;
-      const __half2* kqs = nullptr;
-      const __half2* vqs = nullptr;
-      bool paged_draft_host_read = false;
-      bool pageable = false;
-      int device_positions = 0;
-      int page_ring_base = 0;
-      int page_ring = 0;
-      int page_safe = 0;
-      const uint8_t* k_page = nullptr;
-      const uint8_t* v_page = nullptr;
-      const float* ks_page = nullptr;
-      const float* vs_page = nullptr;
-      const flyx::cuda::PageGatherCtx* page_ctx = nullptr;
-      const flyx::cuda::PageGatherReq* page_req_host = nullptr;
-      const flyx::cuda::PageGatherReq* page_req_dev = nullptr;
-      const int32_t* page_miss_count_host = nullptr;
-      const int32_t* page_miss_count_dev = nullptr;
-      const int32_t* page_miss_map = nullptr;
-      const uint8_t* page_bounce_kv_host = nullptr;
-      const uint8_t* page_bounce_kv_dev = nullptr;
-      const float* page_bounce_scale_host = nullptr;
-      const float* page_bounce_scale_dev = nullptr;
-      int page_max_misses = 0;
-      bool operator==(const KvEntry&) const = default;
+    struct Cache {
+      flyx::cuda::KvRef ref;
+      flyx::cuda::PageGatherCtx page;  // what ref.page_ctx points to
+      bool operator==(const Cache&) const = default;
     };
-    bool valid = false;
-    std::vector<KvEntry> kv;
-    std::vector<const float*> sconv_wins;
+    std::vector<Cache> kv;
+    std::vector<const float*> windows;  // ShortConv's
     const flyx::cuda::PageDrainLayer* page_drain_dev = nullptr;
     std::vector<int> page_layers;
-    const void* paged_strata = nullptr;
-    size_t paged_strata_bytes = 0;
+    const void* strata = nullptr;  // paged_strata_mem
+    size_t strata_bytes = 0;
     int strata_rows = 0;
     bool operator==(const PagedKvSyncState&) const = default;
   };
-  PagedKvSyncState paged_kv_sync;
+  std::optional<PagedKvSyncState> paged_kv_sync;
   // Per-sequence demand-paged VMM buffers for kv_cap-scaled unpaged device state (QSA IndexBuf::groups /
   // group_scales, plain-arena linear KvBuf planes > 1 VMM granule): VA reserved once at seq_new, committed on
   // demand as position grows and tail-unmapped on reset/rewind/restore/teardown.
