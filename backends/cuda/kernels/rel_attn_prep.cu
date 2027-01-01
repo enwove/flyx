@@ -16,6 +16,22 @@
 namespace flyx::cuda {
 namespace {
 
+// Value d of head kh as the cache holds it at position `cell` of `rows`, K's or V's, and under its head's scale.
+__device__ __forceinline__ float stored_value(const KvRef& kv, const void* rows, size_t cell, int nkv, int hd, int kh,
+                                              int d, float scale) {
+  const uint8_t* bytes = static_cast<const uint8_t*>(rows);
+  if (kv.nvfp4()) {
+    const uint8_t* row = bytes + cell * size_t(KvRef::nvfp4_row(nkv, hd));
+    const uint8_t pair = row[size_t(kh) * size_t(hd >> 1) + size_t(d >> 1)];
+    const uint8_t block = row[size_t(nkv) * size_t(hd >> 1) + size_t(kh) * size_t(hd >> 4) + size_t(d >> 4)];
+    return __fmul_rn(__fmul_rn(e2m1_to_float((d & 1) ? uint8_t(pair >> 4) : uint8_t(pair & 0xFu)),
+                               e4m3_to_float(block)), scale);
+  }
+  const size_t at = (cell * nkv + kh) * hd + d;
+  if (kv.fp8()) return __half2float(__nv_cvt_fp8_to_halfraw(bytes[at], __NV_E4M3)) * scale;
+  return __half2float(static_cast<const kv16*>(rows)[at]);
+}
+
 // Lazy on-demand Strata materialization: reads exact K/V for [pos_begin, pos_end) from resident GPU or
 // GPU-accessible pinned host memory and packs Strata codes + grids via write_strata_codes.
 // grid: (pos_end - pos_begin, nkv) so arbitrarily long contexts (> 65535 tokens) launch in one call.
@@ -27,32 +43,11 @@ __global__ void __launch_bounds__(256)
   const int kh = int(blockIdx.y);
   const int d = int(threadIdx.x);
   const int cell = kv.slot_of(pos - src_base);
-  const size_t at = (size_t(cell) * nkv + kh) * hd + d;
   float ko = 0.f, vo = 0.f;
   if (d < hd) {
-    if (kv.nvfp4()) {
-      const size_t pr = size_t(KvRef::nvfp4_row(nkv, hd));
-      const size_t code_off = size_t(cell) * pr + size_t(kh) * size_t(hd >> 1) + size_t(d >> 1);
-      const size_t bs_off =
-          size_t(cell) * pr + size_t(nkv) * size_t(hd >> 1) + size_t(kh) * size_t(hd >> 4) + size_t(d >> 4);
-      const uint8_t* kbase = static_cast<const uint8_t*>(kv.k);
-      const uint8_t* vbase = static_cast<const uint8_t*>(kv.v);
-      const uint8_t kb = kbase[code_off], vb = vbase[code_off];
-      const uint8_t kc = (d & 1) ? uint8_t(kb >> 4) : uint8_t(kb & 0xFu);
-      const uint8_t vc = (d & 1) ? uint8_t(vb >> 4) : uint8_t(vb & 0xFu);
-      const float ksc = kv.kscales(cell)[size_t(cell) * nkv + kh];
-      const float vsc = kv.vscales(cell)[size_t(cell) * nkv + kh];
-      ko = __fmul_rn(__fmul_rn(e2m1_to_float(kc), e4m3_to_float(kbase[bs_off])), ksc);
-      vo = __fmul_rn(__fmul_rn(e2m1_to_float(vc), e4m3_to_float(vbase[bs_off])), vsc);
-    } else if (kv.fp8()) {
-      const float ksc = kv.kscales(cell)[size_t(cell) * nkv + kh];
-      const float vsc = kv.vscales(cell)[size_t(cell) * nkv + kh];
-      ko = __half2float(__nv_cvt_fp8_to_halfraw(static_cast<const uint8_t*>(kv.k)[at], __NV_E4M3)) * ksc;
-      vo = __half2float(__nv_cvt_fp8_to_halfraw(static_cast<const uint8_t*>(kv.v)[at], __NV_E4M3)) * vsc;
-    } else {
-      ko = __half2float(static_cast<const kv16*>(kv.k)[at]);
-      vo = __half2float(static_cast<const kv16*>(kv.v)[at]);
-    }
+    const size_t head = size_t(cell) * nkv + kh;
+    ko = stored_value(kv, kv.k, cell, nkv, hd, kh, d, kv.scaled() ? kv.kscales(cell)[head] : 1.f);
+    vo = stored_value(kv, kv.v, cell, nkv, hd, kh, d, kv.scaled() ? kv.vscales(cell)[head] : 1.f);
   }
   write_strata_codes<Compact>(kv, nkv, hd, pos, kh, d, 0, ko, vo, sh);
   if (kv.host_writes) host_writes_done();
@@ -74,8 +69,6 @@ __global__ void __launch_bounds__(256)
   if (tile_len <= 0) return;
 
   const int src_tile = tile_pos - src_base;
-  const bool is_nvfp4 = kv.nvfp4();
-  const bool is_fp8 = kv.fp8();
   const bool is_scaled = kv.scaled();
   const size_t row_bytes = size_t(kv_storage::row_bytes(nkv, hd, kv.format()));
   const size_t row_u4 = row_bytes >> 4;
@@ -111,30 +104,9 @@ __global__ void __launch_bounds__(256)
     for (int dt = 0; dt < cur_p; ++dt) {
       const int pos = tile_pos + t0 + dt;
       for (int kh = 0; kh < nkv; ++kh) {
-        float ko, vo;
-        if (is_nvfp4) {
-          const uint8_t* krow = reinterpret_cast<const uint8_t*>(sh_k) + size_t(dt) * row_bytes;
-          const uint8_t* vrow = reinterpret_cast<const uint8_t*>(sh_v) + size_t(dt) * row_bytes;
-          const size_t code_off = size_t(kh) * size_t(hd >> 1) + size_t(d >> 1);
-          const size_t bs_off = size_t(nkv) * size_t(hd >> 1) + size_t(kh) * size_t(hd >> 4) + size_t(d >> 4);
-          const uint8_t kb = krow[code_off], vb = vrow[code_off];
-          const uint8_t kc = (d & 1) ? uint8_t(kb >> 4) : uint8_t(kb & 0xFu);
-          const uint8_t vc = (d & 1) ? uint8_t(vb >> 4) : uint8_t(vb & 0xFu);
-          const float ksc = sh_ks[(t0 + dt) * nkv + kh];
-          const float vsc = sh_vs[(t0 + dt) * nkv + kh];
-          ko = __fmul_rn(__fmul_rn(e2m1_to_float(kc), e4m3_to_float(krow[bs_off])), ksc);
-          vo = __fmul_rn(__fmul_rn(e2m1_to_float(vc), e4m3_to_float(vrow[bs_off])), vsc);
-        } else if (is_fp8) {
-          const size_t idx = (size_t(dt) * nkv + kh) * hd + d;
-          const float ksc = sh_ks[(t0 + dt) * nkv + kh];
-          const float vsc = sh_vs[(t0 + dt) * nkv + kh];
-          ko = __half2float(__nv_cvt_fp8_to_halfraw(reinterpret_cast<const uint8_t*>(sh_k)[idx], __NV_E4M3)) * ksc;
-          vo = __half2float(__nv_cvt_fp8_to_halfraw(reinterpret_cast<const uint8_t*>(sh_v)[idx], __NV_E4M3)) * vsc;
-        } else {
-          const size_t idx = (size_t(dt) * nkv + kh) * hd + d;
-          ko = __half2float(reinterpret_cast<const kv16*>(sh_k)[idx]);
-          vo = __half2float(reinterpret_cast<const kv16*>(sh_v)[idx]);
-        }
+        const int head = (t0 + dt) * nkv + kh;
+        const float ko = stored_value(kv, sh_k, dt, nkv, hd, kh, d, is_scaled ? sh_ks[head] : 1.f);
+        const float vo = stored_value(kv, sh_v, dt, nkv, hd, kh, d, is_scaled ? sh_vs[head] : 1.f);
         write_strata_codes<Compact>(kv, nkv, hd, pos, kh, d, 0, ko, vo, sh_fwht);
         __syncthreads();
       }
@@ -144,202 +116,171 @@ __global__ void __launch_bounds__(256)
 }
 
 // ---- rel_attn_prep ------------------------------------------------------------------------
+// The rows a launch prepares, and how: their queries, keys, values and relative-position factors (ld floats a row),
+// what clips each, and where the queries and factors go (K and V go into the cache).
+struct RelPrep {
+  const float *q, *k, *v, *r;
+  int ldq, ldk, ldv, ldr;
+  const float *q_clip_w, *r_clip_w;
+  float qk_clip, rel_clip, v_eps;
+  int log_floor;
+  float log_alpha;
+  int nh, nkv, hd, d_rel, is_swa;
+  float *q_out, *r_out;
+};
+// The position of a launch's first row.
+__device__ __forceinline__ int prep_base(const DevParams* P, int pos_sel, int pos_add) {
+  return (pos_sel == kPosStart ? P->start : P->position) + pos_add;
+}
+// What a query and its factors are scaled by at a position: it grows with the log of the position past log_floor.
+__device__ __forceinline__ float prep_tau(const RelPrep& in, int pos) {
+  return (!in.is_swa && in.log_floor > 0 && in.log_alpha > 0.f && pos + 1 > in.log_floor)
+             ? float(1.0 + double(in.log_alpha) * log(double(pos + 1) / double(in.log_floor)))
+             : 1.f;
+}
+// The factor that brings a vector of squared length sq to length `clip` where it is longer.
+__device__ __forceinline__ float prep_clip(float sq, float clip) {
+  return fminf(1.f, fmaxf(0.f, clip / (sqrtf(sq) + 1e-6f)));
+}
+// Value x into a cache's K or V at `at`, as E4M3 times its head's scale (fp8) or in binary16; returns it as stored.
+__device__ __forceinline__ float prep_store(void* to, size_t at, float x, bool fp8, float scale) {
+  if (fp8) {
+    const uint8_t code = scale > 0.f ? __nv_cvt_float_to_fp8(x / scale, __NV_SATFINITE, __NV_E4M3) : 0;
+    static_cast<uint8_t*>(to)[at] = code;
+    return __half2float(__nv_cvt_fp8_to_halfraw(code, __NV_E4M3)) * scale;
+  }
+  const kv16 half = __float2half_rn(x);
+  static_cast<kv16*>(to)[at] = half;
+  return __half2float(half);
+}
+
 // grid (nh + nkv, rows); block size = round_up_32(max(hd, d_rel)).
 // When HasKvSc is true (rounds), KV blocks run exact K & V ShortConv (static + optional dynamic taps)
 // on k_in/v_in, update replay/win_out, and immediately perform K L2 clip, V RMSNorm, and KV cache write.
 // A block's work for head hidx (the q heads, then the k heads) of row r of nrows: k_rel_attn_prep's, and
 // k_rel_attn_prep_seqs' for its sequence (the same code in both kernels).
 template <bool Compact, bool HasKvSc>
-__device__ __forceinline__ void rel_attn_prep_block(
-    const float* __restrict__ q_in, int ldq, const float* __restrict__ k_in, int ldk, const float* __restrict__ v_in,
-    int ldv, const float* __restrict__ r_in, int ldr, const float* __restrict__ q_clip_w,
-    const float* __restrict__ r_clip_w, float qk_clip, float rel_clip, float v_eps, int log_floor, float log_alpha,
-    int nh, int nkv, int hd, int d_rel, const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
-    float* __restrict__ r_out, const KvRef& kv, int pos_add, int strata_base, const KvShortConv& kv_sc, int hidx, int r,
-    int nrows) {
+__device__ __forceinline__ void rel_attn_prep_block(const RelPrep& in, const DevParams* P, int base, const KvRef& kv,
+                                                    int strata_base, const KvShortConv& kv_sc, int hidx, int r,
+                                                    int nrows) {
   pdl_trigger();
   extern __shared__ float sh[];
-  const int d = threadIdx.x;
-  const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add;
+  const int d = threadIdx.x, nkv = in.nkv, hd = in.hd;
   const int pos = base + r;
 
-  if (hidx < nh) {
-    const int hh = hidx;
+  if (hidx < in.nh) {
     __shared__ float sm_tau;
-    if (d == 0) {
-      sm_tau = (!is_swa && log_floor > 0 && log_alpha > 0.f && pos + 1 > log_floor)
-                   ? float(1.0 + double(log_alpha) * log(double(pos + 1) / double(log_floor)))
-                   : 1.f;
-    }
+    if (d == 0) sm_tau = prep_tau(in, pos);
     __syncthreads();
     const float tau = sm_tau;
-    // Q head: L2 clip with q_clip_w, then * tau.
-    const float qv = d < hd ? q_in[size_t(r) * ldq + hh * hd + d] * q_clip_w[size_t(hh) * hd + d] : 0.f;
-    const float qsq = block_sum(qv * qv);
-    const float qfac = fminf(1.f, fmaxf(0.f, qk_clip / (sqrtf(qsq) + 1e-6f))) * tau;
-    if (d < hd) q_out[(size_t(r) * nh + hh) * hd + d] = qv * qfac;
-
-    // R head: L2 clip with r_clip_w, then * tau.
-    const float rv = d < d_rel ? r_in[size_t(r) * ldr + hh * d_rel + d] * r_clip_w[size_t(hh) * d_rel + d] : 0.f;
-    const float rsq = block_sum(rv * rv);
-    const float rfac = fminf(1.f, fmaxf(0.f, rel_clip / (sqrtf(rsq) + 1e-6f))) * tau;
-    if (d < d_rel) r_out[(size_t(r) * nh + hh) * d_rel + d] = rv * rfac;
+    auto head = [&](const float* x, int ld, const float* w, int n, float clip, float* out) {  // clipped, then * tau
+      const float v = d < n ? x[size_t(r) * ld + hidx * n + d] * w[size_t(hidx) * n + d] : 0.f;
+      const float f = prep_clip(block_sum(v * v), clip) * tau;
+      if (d < n) out[(size_t(r) * in.nh + hidx) * n + d] = v * f;
+    };
+    head(in.q, in.ldq, in.q_clip_w, hd, in.qk_clip, in.q_out);
+    head(in.r, in.ldr, in.r_clip_w, in.d_rel, in.rel_clip, in.r_out);
     return;
   }
 
   // KV head: optional fused K/V ShortConv, then K L2 clip (no scale), V no-gamma RMSNorm, write to kv.slot_of(pos).
-  const int kh = hidx - nh;
-  float kv_val = 0.f, vv_val = 0.f;
+  const int kh = hidx - in.nh;
+  float kx = 0.f, vx = 0.f;
   if constexpr (HasKvSc) {
     if (d < hd) {
-      const int c = kh * hd + d;
-      const int kv_dim = nkv * hd;
-      const int hist = kv_sc.conv - 1;
+      const int c = kh * hd + d, hist = kv_sc.conv - 1;
       const bool skip_sc = (kv_sc.skip == kSkipIfStopped && P->stopped) || (kv_sc.skip == kSkipIfNoop && P->noop);
       const float* win_in = kv_sc.win + size_t(slot_of(P, kv_sc.in_sel)) * kv_sc.win_stride;
-      float* rep_base =
-          kv_sc.replay ? (kv_sc.replay + size_t(replay_slot_of(P, kv_sc.replay_sel)) * kv_sc.replay_stride) : nullptr;
+      float* replay =
+          kv_sc.replay && !skip_sc
+              ? kv_sc.replay + size_t(replay_slot_of(P, kv_sc.replay_sel)) * kv_sc.replay_stride +
+                    size_t(r) * kv_sc.ch_total + c
+              : nullptr;
+      // Channel c of K, and of V (the window's channels from nkv hd on), at row t, or before the rows in the window.
+      const int of_v = nkv * hd;
+      auto k_at = [&](int t) {
+        return t < 0 ? win_in[size_t(hist + t) * kv_sc.ch_total + c] : in.k[size_t(t) * in.ldk + c];
+      };
+      auto v_at = [&](int t) {
+        return t < 0 ? win_in[size_t(hist + t) * kv_sc.ch_total + of_v + c] : in.v[size_t(t) * in.ldv + c];
+      };
+      const float* k_w = kv_sc.k_w + size_t(c) * kv_sc.conv;
+      const float* v_w = kv_sc.v_w + size_t(c) * kv_sc.conv;
+      const float* k_dyn = kv_sc.k_dyn ? kv_sc.k_dyn + (size_t(r) * nkv + kh) * kv_sc.conv : nullptr;
+      const float* v_dyn = kv_sc.v_dyn ? kv_sc.v_dyn + (size_t(r) * nkv + kh) * kv_sc.conv : nullptr;
       if (kv_sc.conv == 4) {
         // conv 4 (Inkling-2's): K's and V's loads all go out before any of their sums (one memory latency, where the
-        // loops below wait for each tap in turn); the same products in the same order, the dynamic taps' window
-        // values the static taps' (lag l is tap 3 - l).
-        const float* kd = kv_sc.k_dyn ? kv_sc.k_dyn + (size_t(r) * nkv + kh) * 4 : nullptr;
-        const float* vd = kv_sc.v_dyn ? kv_sc.v_dyn + (size_t(r) * nkv + kh) * 4 : nullptr;
-        float kx[4], vx[4], kw[4], vw[4], kdv[4] = {0.f, 0.f, 0.f, 0.f}, vdv[4] = {0.f, 0.f, 0.f, 0.f};
+        // loops below wait for each tap in turn); the same products in the same order.
+        float ks[4], vs[4], kw[4], vw[4], kd[4] = {0.f, 0.f, 0.f, 0.f}, vd[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-        for (int k = 0; k < 3; ++k) {
-          const int t = r - 3 + k;
-          kx[k] = t < 0 ? win_in[size_t(3 + t) * kv_sc.ch_total + c] : k_in[size_t(t) * ldk + c];
-          vx[k] = t < 0 ? win_in[size_t(3 + t) * kv_sc.ch_total + kv_dim + c] : v_in[size_t(t) * ldv + c];
-        }
-        kx[3] = k_in[size_t(r) * ldk + c];
-        vx[3] = v_in[size_t(r) * ldv + c];
+        for (int k = 0; k < 4; ++k) ks[k] = k_at(r - 3 + k), vs[k] = v_at(r - 3 + k);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-          kw[k] = __ldg(kv_sc.k_w + size_t(c) * 4 + k);
-          vw[k] = __ldg(kv_sc.v_w + size_t(c) * 4 + k);
-          if (kd) kdv[k] = kd[k];
-          if (vd) vdv[k] = vd[k];
+          kw[k] = __ldg(k_w + k), vw[k] = __ldg(v_w + k);
+          if (k_dyn) kd[k] = k_dyn[k];
+          if (v_dyn) vd[k] = v_dyn[k];
         }
-        if (!skip_sc && rep_base) {
-          rep_base[size_t(r) * kv_sc.ch_total + c] = kx[3];
-          rep_base[size_t(r) * kv_sc.ch_total + kv_dim + c] = vx[3];
-        }
-        auto conv4 = [](const float (&x)[4], const float (&w)[4], const float* dyn, const float (&dv)[4]) {
+        if (replay) replay[0] = ks[3], replay[of_v] = vs[3];
+        auto conv4 = [&](const float (&x)[4], const float (&w)[4], bool dynamic, const float (&dyn)[4]) {
           float acc = 0.f;
 #pragma unroll
-          for (int k = 0; k < 3; ++k) acc = __fmaf_rn(x[k], w[k], acc);
-          acc = __fmaf_rn(x[3], w[3], acc);
-          if (dyn) {
-            acc = __fmaf_rn(x[3], dv[0], acc);
+          for (int k = 0; k < 4; ++k) acc = __fmaf_rn(x[k], w[k], acc);
+          if (dynamic) {
 #pragma unroll
-            for (int lag = 1; lag < 4; ++lag) acc = __fmaf_rn(x[3 - lag], dv[lag], acc);
+            for (int lag = 0; lag < 4; ++lag) acc = __fmaf_rn(x[3 - lag], dyn[lag], acc);
           }
-          return (x[3] + acc) * rsqrtf(float((dyn ? 2 : 1) * 4 + 1));
+          return (x[3] + acc) * rsqrtf(float((dynamic ? 2 : 1) * 4 + 1));
         };
-        kv_val = conv4(kx, kw, kd, kdv);
-        vv_val = conv4(vx, vw, vd, vdv);
+        kx = conv4(ks, kw, k_dyn, kd);
+        vx = conv4(vs, vw, v_dyn, vd);
       } else {
-        // K ShortConv (ch_off = 0)
-        {
-          const float xr = k_in[size_t(r) * ldk + c];
-          if (!skip_sc && rep_base) rep_base[size_t(r) * kv_sc.ch_total + c] = xr;
-          const float* wrow = kv_sc.k_w + size_t(c) * kv_sc.conv;
+        auto conv = [&](auto at, const float* w, const float* dyn, float* keep) {
+          const float x = at(r);
+          if (keep) *keep = x;
           float acc = 0.f;
-          for (int k = 0; k < hist; ++k) {
-            const int t = r - hist + k;
-            const float hv = t < 0 ? win_in[size_t(hist + t) * kv_sc.ch_total + c] : k_in[size_t(t) * ldk + c];
-            acc = __fmaf_rn(hv, __ldg(wrow + k), acc);
+          for (int k = 0; k < hist; ++k) acc = __fmaf_rn(at(r - hist + k), __ldg(w + k), acc);
+          acc = __fmaf_rn(x, __ldg(w + hist), acc);
+          if (dyn) {
+            acc = __fmaf_rn(x, dyn[0], acc);
+            for (int lag = 1; lag < kv_sc.conv; ++lag) acc = __fmaf_rn(at(r - lag), dyn[lag], acc);
           }
-          acc = __fmaf_rn(xr, __ldg(wrow + hist), acc);
-          if (kv_sc.k_dyn) {
-            const float* dh = kv_sc.k_dyn + (size_t(r) * nkv + kh) * kv_sc.conv;
-            acc = __fmaf_rn(xr, dh[0], acc);
-            for (int lag = 1; lag < kv_sc.conv; ++lag) {
-              const int t = r - lag;
-              const float hv = t < 0 ? win_in[size_t(hist + t) * kv_sc.ch_total + c] : k_in[size_t(t) * ldk + c];
-              acc = __fmaf_rn(hv, dh[lag], acc);
-            }
-          }
-          kv_val = (xr + acc) * rsqrtf(float((kv_sc.k_dyn ? 2 : 1) * kv_sc.conv + 1));
-        }
-        // V ShortConv (ch_off = kv_dim)
-        {
-          const float xr = v_in[size_t(r) * ldv + c];
-          if (!skip_sc && rep_base) rep_base[size_t(r) * kv_sc.ch_total + kv_dim + c] = xr;
-          const float* wrow = kv_sc.v_w + size_t(c) * kv_sc.conv;
-          float acc = 0.f;
-          for (int k = 0; k < hist; ++k) {
-            const int t = r - hist + k;
-            const float hv = t < 0 ? win_in[size_t(hist + t) * kv_sc.ch_total + kv_dim + c] : v_in[size_t(t) * ldv + c];
-            acc = __fmaf_rn(hv, __ldg(wrow + k), acc);
-          }
-          acc = __fmaf_rn(xr, __ldg(wrow + hist), acc);
-          if (kv_sc.v_dyn) {
-            const float* dh = kv_sc.v_dyn + (size_t(r) * nkv + kh) * kv_sc.conv;
-            acc = __fmaf_rn(xr, dh[0], acc);
-            for (int lag = 1; lag < kv_sc.conv; ++lag) {
-              const int t = r - lag;
-              const float hv =
-                  t < 0 ? win_in[size_t(hist + t) * kv_sc.ch_total + kv_dim + c] : v_in[size_t(t) * ldv + c];
-              acc = __fmaf_rn(hv, dh[lag], acc);
-            }
-          }
-          vv_val = (xr + acc) * rsqrtf(float((kv_sc.v_dyn ? 2 : 1) * kv_sc.conv + 1));
-        }
+          return (x + acc) * rsqrtf(float((dyn ? 2 : 1) * kv_sc.conv + 1));
+        };
+        kx = conv(k_at, k_w, k_dyn, replay);
+        vx = conv(v_at, v_w, v_dyn, replay ? replay + of_v : nullptr);
       }
       // Ascending k guarantees hist + src_r = k + 1 > k when nrows == 1 (race-free even if next_sel == in_sel;
       // launcher rejects next_sel == in_sel when nrows > 1).
       if (!skip_sc && kv_sc.next_sel >= 0 && r == 0) {
         float* win_out = kv_sc.win + size_t(slot_of(P, kv_sc.next_sel)) * kv_sc.win_stride;
         for (int k = 0; k < hist; ++k) {
-          const int src_r = nrows - hist + k;
-          win_out[size_t(k) * kv_sc.ch_total + c] =
-              src_r < 0 ? win_in[size_t(hist + src_r) * kv_sc.ch_total + c] : k_in[size_t(src_r) * ldk + c];
-          win_out[size_t(k) * kv_sc.ch_total + kv_dim + c] =
-              src_r < 0 ? win_in[size_t(hist + src_r) * kv_sc.ch_total + kv_dim + c] : v_in[size_t(src_r) * ldv + c];
+          win_out[size_t(k) * kv_sc.ch_total + c] = k_at(nrows - hist + k);
+          win_out[size_t(k) * kv_sc.ch_total + of_v + c] = v_at(nrows - hist + k);
         }
       }
     }
-    if (pos < 0) return;
-  } else {
-    if (pos < 0) return;
-    kv_val = d < hd ? k_in[size_t(r) * ldk + kh * hd + d] : 0.f;
-    vv_val = d < hd ? v_in[size_t(r) * ldv + kh * hd + d] : 0.f;
+  } else if (d < hd) {
+    kx = in.k[size_t(r) * in.ldk + kh * hd + d];
+    vx = in.v[size_t(r) * in.ldv + kh * hd + d];
   }
-  float sq[2] = {kv_val * kv_val, vv_val * vv_val};
+  if (pos < 0) return;
+  float sq[2] = {kx * kx, vx * vx};
   block_sum_n(sq);
-  const float kfac = fminf(1.f, fmaxf(0.f, qk_clip / (sqrtf(sq[0]) + 1e-6f)));
-  const float vinv = rsqrtf(sq[1] / float(hd) + v_eps);
-  const float ko = kv_val * kfac;
-  const float vo = vv_val * vinv;
+  const float ko = kx * prep_clip(sq[0], in.qk_clip);
+  const float vo = vx * rsqrtf(sq[1] / float(hd) + in.v_eps);
 
   const int cell = kv.slot_of(pos);
-  const size_t at = (size_t(cell) * nkv + kh) * hd + d;
-  float ko_s = ko, vo_s = vo;
+  const size_t head = size_t(cell) * nkv + kh;
+  float ko_s = ko, vo_s = vo, amax[2] = {0.f, 0.f};
   if (kv.fp8()) {
-    float amax[2] = {d < hd ? fabsf(ko) : 0.f, d < hd ? fabsf(vo) : 0.f};
+    if (d < hd) amax[0] = fabsf(ko), amax[1] = fabsf(vo);
     block_max_n(amax);
-    const float ksc = amax[0] / 448.f, vsc = amax[1] / 448.f;
-    if (d < hd) {
-      const uint8_t kc = ksc > 0.f ? __nv_cvt_float_to_fp8(ko / ksc, __NV_SATFINITE, __NV_E4M3) : 0;
-      const uint8_t vc = vsc > 0.f ? __nv_cvt_float_to_fp8(vo / vsc, __NV_SATFINITE, __NV_E4M3) : 0;
-      static_cast<uint8_t*>(kv.k)[at] = kc;
-      static_cast<uint8_t*>(kv.v)[at] = vc;
-      ko_s = __half2float(__nv_cvt_fp8_to_halfraw(kc, __NV_E4M3)) * ksc;
-      vo_s = __half2float(__nv_cvt_fp8_to_halfraw(vc, __NV_E4M3)) * vsc;
-    }
-    if (d == 0) {
-      kv.kscales(cell)[size_t(cell) * nkv + kh] = ksc;
-      kv.vscales(cell)[size_t(cell) * nkv + kh] = vsc;
-    }
-  } else if (d < hd) {
-    const kv16 kh16 = __float2half_rn(ko);
-    const kv16 vh16 = __float2half_rn(vo);
-    static_cast<kv16*>(kv.k)[at] = kh16;
-    static_cast<kv16*>(kv.v)[at] = vh16;
-    ko_s = __half2float(kh16);
-    vo_s = __half2float(vh16);
+    amax[0] /= 448.f, amax[1] /= 448.f;
+    if (d == 0) kv.kscales(cell)[head] = amax[0], kv.vscales(cell)[head] = amax[1];
+  }
+  if (d < hd) {
+    ko_s = prep_store(kv.k, head * hd + d, ko, kv.fp8(), amax[0]);
+    vo_s = prep_store(kv.v, head * hd + d, vo, kv.fp8(), amax[1]);
   }
 
   // Low-bit Strata copy (FWHT + uniform quantization + StrataLayout packing on the exact stored K/V value so eager
@@ -351,28 +292,17 @@ __device__ __forceinline__ void rel_attn_prep_block(
 }
 
 template <bool Compact = false, bool HasKvSc = false>
-__global__ void k_rel_attn_prep(const float* __restrict__ q_in, int ldq, const float* __restrict__ k_in, int ldk,
-                                const float* __restrict__ v_in, int ldv, const float* __restrict__ r_in, int ldr,
-                                const float* __restrict__ q_clip_w, const float* __restrict__ r_clip_w, float qk_clip,
-                                float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd,
-                                int d_rel, const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
-                                float* __restrict__ r_out, KvRef kv, int pos_add, int strata_base, KvShortConv kv_sc) {
-  rel_attn_prep_block<Compact, HasKvSc>(q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip,
-                                        rel_clip, v_eps, log_floor, log_alpha, nh, nkv, hd, d_rel, P, pos_sel, is_swa,
-                                        q_out, r_out, kv, pos_add, strata_base, kv_sc, blockIdx.x, blockIdx.y,
-                                        int(gridDim.y));
+__global__ void k_rel_attn_prep(RelPrep in, const DevParams* P, int pos_sel, KvRef kv, int pos_add, int strata_base,
+                                KvShortConv kv_sc) {
+  rel_attn_prep_block<Compact, HasKvSc>(in, P, prep_base(P, pos_sel, pos_add), kv, strata_base, kv_sc, blockIdx.x,
+                                        blockIdx.y, int(gridDim.y));
 }
 
 // rel_attn_prep_seqs: grid (nh + nkv, the launch's rows); a row's blocks k_rel_attn_prep's of its sequence's own
 // launch: its sequence's rows of the row buffers from the sequence's first, the row's index among them, the
 // sequence's position, cache, K/V ShortConv window and replay (a round's rows: positions from P->position).
 template <bool Compact, bool HasKvSc>
-__global__ void k_rel_attn_prep_seqs(const RelSeq* seqs, const float* __restrict__ q_in, int ldq,
-                                     const float* __restrict__ k_in, int ldk, const float* __restrict__ v_in, int ldv,
-                                     const float* __restrict__ r_in, int ldr, const float* __restrict__ q_clip_w,
-                                     const float* __restrict__ r_clip_w, float qk_clip, float rel_clip, float v_eps,
-                                     int log_floor, float log_alpha, int nh, int nkv, int hd, int d_rel, int is_swa,
-                                     float* __restrict__ q_out, float* __restrict__ r_out, KvShortConv kv_sc) {
+__global__ void k_rel_attn_prep_seqs(const RelSeq* seqs, RelPrep in, KvShortConv kv_sc) {
   const RelSeq s = seqs[blockIdx.y];
   if (s.rows <= 0) {
     pdl_trigger();
@@ -383,13 +313,12 @@ __global__ void k_rel_attn_prep_seqs(const RelSeq* seqs, const float* __restrict
   kv_sc.replay = s.replay;
   kv_sc.next_sel = s.next_sel;
   kv_sc.skip = s.skip;
-  if (kv_sc.k_dyn) kv_sc.k_dyn += first * nkv * kv_sc.conv;
-  if (kv_sc.v_dyn) kv_sc.v_dyn += first * nkv * kv_sc.conv;
-  rel_attn_prep_block<Compact, HasKvSc>(q_in + first * ldq, ldq, k_in + first * ldk, ldk, v_in + first * ldv, ldv,
-                                        r_in + first * ldr, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps,
-                                        log_floor, log_alpha, nh, nkv, hd, d_rel, s.P, kPosPosition, is_swa,
-                                        q_out + first * nh * hd, r_out + first * nh * d_rel, s.kv, 0, 0, kv_sc,
-                                        blockIdx.x, int(blockIdx.y) - s.first, s.rows);
+  if (kv_sc.k_dyn) kv_sc.k_dyn += first * in.nkv * kv_sc.conv;
+  if (kv_sc.v_dyn) kv_sc.v_dyn += first * in.nkv * kv_sc.conv;
+  in.q += first * in.ldq, in.k += first * in.ldk, in.v += first * in.ldv, in.r += first * in.ldr;
+  in.q_out += first * in.nh * in.hd, in.r_out += first * in.nh * in.d_rel;
+  rel_attn_prep_block<Compact, HasKvSc>(in, s.P, s.P->position, s.kv, 0, kv_sc, blockIdx.x, int(blockIdx.y) - s.first,
+                                        s.rows);
 }
 
 // ---- rel_bias_table -----------------------------------------------------------------------
@@ -503,62 +432,89 @@ __device__ __forceinline__ void write_strata_codes_warp128(KvRef kv, int nkv, in
   }
 }
 
+// A query head's row and its factors, each clipped, then * tau: a warp of k_rel_attn_prep_warp's.
+__device__ __forceinline__ void prep_qr_warp(const RelPrep& in, int r, int hh, int lane, float tau) {
+  auto head = [&](const float* x, int ld, const float* w, int n, float clip, float* out) {
+    float v[4], sq[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int d = lane + 32 * j;
+      v[j] = d < n ? x[size_t(r) * ld + hh * n + d] * w[size_t(hh) * n + d] : 0.f;
+      sq[j] = v[j] * v[j];
+    }
+    const float f = prep_clip(prep_quarter_sum(sq), clip) * tau;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+      if (lane + 32 * j < n) out[(size_t(r) * in.nh + hh) * n + lane + 32 * j] = v[j] * f;
+  };
+  head(in.q, in.ldq, in.q_clip_w, in.hd, in.qk_clip, in.q_out);
+  head(in.r, in.ldr, in.r_clip_w, in.d_rel, in.rel_clip, in.r_out);
+}
+// A key/value head's row: K clipped, V normed (no gamma), into the cache at position pos; ko and vo: as stored.  hd:
+// the head dim, a constant where the kernel knows it.
+__device__ __forceinline__ void prep_kv_warp(const RelPrep& in, const KvRef& kv, int r, int pos, int kh, int hd,
+                                             int lane, float (&ko)[4], float (&vo)[4]) {
+  float ks[4], vs[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int d = lane + 32 * j;
+    ko[j] = d < hd ? in.k[size_t(r) * in.ldk + kh * hd + d] : 0.f;
+    vo[j] = d < hd ? in.v[size_t(r) * in.ldv + kh * hd + d] : 0.f;
+    ks[j] = ko[j] * ko[j];
+    vs[j] = vo[j] * vo[j];
+  }
+  const float kfac = prep_clip(prep_quarter_sum(ks), in.qk_clip);
+  const float vinv = rsqrtf(prep_quarter_sum(vs) / float(hd) + in.v_eps);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) ko[j] *= kfac, vo[j] *= vinv;
+  const int cell = kv.slot_of(pos);
+  const size_t head = size_t(cell) * in.nkv + kh;
+  float ksc = 0.f, vsc = 0.f;
+  if (kv.fp8()) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) ksc = fmaxf(ksc, fabsf(ko[j])), vsc = fmaxf(vsc, fabsf(vo[j]));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      ksc = fmaxf(ksc, __shfl_xor_sync(0xffffffffu, ksc, o));
+      vsc = fmaxf(vsc, __shfl_xor_sync(0xffffffffu, vsc, o));
+    }
+    ksc /= 448.f, vsc /= 448.f;
+    if (lane == 0) kv.kscales(cell)[head] = ksc, kv.vscales(cell)[head] = vsc;
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int d = lane + 32 * j;
+    if (d >= hd) continue;
+    ko[j] = prep_store(kv.k, head * hd + d, ko[j], kv.fp8(), ksc);
+    vo[j] = prep_store(kv.v, head * hd + d, vo[j], kv.fp8(), vsc);
+  }
+}
+
 // Q/R-only warp kernel for Strata passes: avoids compiling Strata FWHT register state into the 75% Q/R CTAs.
 __global__ void __launch_bounds__(128)
-    k_rel_attn_prep_qr_warp(const float* __restrict__ q_in, int ldq, const float* __restrict__ r_in, int ldr,
-                            const float* __restrict__ q_clip_w, const float* __restrict__ r_clip_w, float qk_clip,
-                            float rel_clip, int log_floor, float log_alpha, int nh, int hd, int d_rel,
-                            const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
-                            float* __restrict__ r_out, int pos_add) {
+    k_rel_attn_prep_qr_warp(RelPrep in, const DevParams* P, int pos_sel, int pos_add) {
   pdl_trigger();
   __shared__ float sm_tau;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, hh = blockIdx.x * 4 + warp, r = blockIdx.y;
-  if (threadIdx.x == 0) {
-    const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add;
-    const int pos = base + r;
-    sm_tau = (!is_swa && log_floor > 0 && log_alpha > 0.f && pos + 1 > log_floor)
-                 ? float(1.0 + double(log_alpha) * log(double(pos + 1) / double(log_floor)))
-                 : 1.f;
-  }
+  if (threadIdx.x == 0) sm_tau = prep_tau(in, prep_base(P, pos_sel, pos_add) + r);
   __syncthreads();
-  if (hh >= nh) return;
-  const float tau = sm_tau;
-  float x[4], sq[4];
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const int d = lane + 32 * j;
-    x[j] = d < hd ? q_in[size_t(r) * ldq + hh * hd + d] * q_clip_w[size_t(hh) * hd + d] : 0.f;
-    sq[j] = x[j] * x[j];
-  }
-  const float qfac = fminf(1.f, fmaxf(0.f, qk_clip / (sqrtf(prep_quarter_sum(sq)) + 1e-6f))) * tau;
-#pragma unroll
-  for (int j = 0; j < 4; ++j)
-    if (lane + 32 * j < hd) q_out[(size_t(r) * nh + hh) * hd + lane + 32 * j] = x[j] * qfac;
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const int d = lane + 32 * j;
-    x[j] = d < d_rel ? r_in[size_t(r) * ldr + hh * d_rel + d] * r_clip_w[size_t(hh) * d_rel + d] : 0.f;
-    sq[j] = x[j] * x[j];
-  }
-  const float rfac = fminf(1.f, fmaxf(0.f, rel_clip / (sqrtf(prep_quarter_sum(sq)) + 1e-6f))) * tau;
-#pragma unroll
-  for (int j = 0; j < 4; ++j)
-    if (lane + 32 * j < d_rel) r_out[(size_t(r) * nh + hh) * d_rel + lane + 32 * j] = x[j] * rfac;
+  if (hh < in.nh) prep_qr_warp(in, r, hh, lane, sm_tau);
 }
 
 // 16-position Strata-aligned K/V prep kernel: each 4-warp CTA owns one (kh, 16-pos strata block), stages full tiles
 // in 2 KiB SMEM, and flushes kv.kq / kv.vq in contiguous coalesced writes instead of 16-way 64-byte scattered sectors.
 __global__ void __launch_bounds__(128)
-    k_rel_attn_prep_kv_strata16(const float* __restrict__ k_in, int ldk, const float* __restrict__ v_in, int ldv,
-                                float qk_clip, float v_eps, int nkv, int hd, int rows, const DevParams* P, int pos_sel,
-                                KvRef kv, int pos_add, int strata_base) {
+    k_rel_attn_prep_kv_strata16(RelPrep in, int rows, const DevParams* P, int pos_sel, KvRef kv, int pos_add,
+                                int strata_base) {
+  constexpr int HD = 128;
+  const int nkv = in.nkv;
   pdl_trigger();
   __shared__ uint8_t strata_codes[4][2][128];
   __shared__ uint32_t sm_kq[256], sm_vq[256];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int kh = blockIdx.x;
   if (kh >= nkv) return;
-  const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add;
+  const int base = prep_base(P, pos_sel, pos_add);
   const int s0 = base - strata_base;
   const int first_blk = s0 >= 0 ? (s0 >> 4) : -((-s0 + 15) >> 4);
   const int s_tile0 = (first_blk + int(blockIdx.y)) << 4;
@@ -572,57 +528,9 @@ __global__ void __launch_bounds__(128)
     if (r < 0 || r >= rows) continue;
     const int pos = base + r;
     if (pos < 0) continue;
-    float kx[4], vx[4], ks[4], vs[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int d = lane + 32 * j;
-      kx[j] = k_in[size_t(r) * ldk + kh * hd + d];
-      vx[j] = v_in[size_t(r) * ldv + kh * hd + d];
-      ks[j] = kx[j] * kx[j];
-      vs[j] = vx[j] * vx[j];
-    }
-    const float kfac = fminf(1.f, fmaxf(0.f, qk_clip / (sqrtf(prep_quarter_sum(ks)) + 1e-6f)));
-    const float vinv = rsqrtf(prep_quarter_sum(vs) / float(hd) + v_eps);
-    float ko[4], vo[4], ko_s[4], vo_s[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) ko[j] = kx[j] * kfac, vo[j] = vx[j] * vinv;
-    const int cell = kv.slot_of(pos);
-    const size_t at = (size_t(cell) * nkv + kh) * hd + lane;
-    if (kv.fp8()) {
-      float ka = 0.f, va = 0.f;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) ka = fmaxf(ka, fabsf(ko[j])), va = fmaxf(va, fabsf(vo[j]));
-#pragma unroll
-      for (int o = 16; o > 0; o >>= 1) {
-        ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, o));
-        va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, o));
-      }
-      const float ksc = ka / 448.f, vsc = va / 448.f;
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const uint8_t kc = ksc > 0.f ? __nv_cvt_float_to_fp8(ko[j] / ksc, __NV_SATFINITE, __NV_E4M3) : 0;
-        const uint8_t vc = vsc > 0.f ? __nv_cvt_float_to_fp8(vo[j] / vsc, __NV_SATFINITE, __NV_E4M3) : 0;
-        static_cast<uint8_t*>(kv.k)[at + 32 * j] = kc;
-        static_cast<uint8_t*>(kv.v)[at + 32 * j] = vc;
-        ko_s[j] = __half2float(__nv_cvt_fp8_to_halfraw(kc, __NV_E4M3)) * ksc;
-        vo_s[j] = __half2float(__nv_cvt_fp8_to_halfraw(vc, __NV_E4M3)) * vsc;
-      }
-      if (lane == 0) {
-        kv.kscales(cell)[size_t(cell) * nkv + kh] = ksc;
-        kv.vscales(cell)[size_t(cell) * nkv + kh] = vsc;
-      }
-    } else {
-#pragma unroll
-      for (int j = 0; j < 4; ++j) {
-        const kv16 kh16 = __float2half_rn(ko[j]);
-        const kv16 vh16 = __float2half_rn(vo[j]);
-        static_cast<kv16*>(kv.k)[at + 32 * j] = kh16;
-        static_cast<kv16*>(kv.v)[at + 32 * j] = vh16;
-        ko_s[j] = __half2float(kh16);
-        vo_s[j] = __half2float(vh16);
-      }
-    }
-    write_strata_codes_warp128(kv, nkv, pos, kh, lane, strata_base, ko_s, vo_s, strata_codes[warp][0],
+    float ko[4], vo[4];
+    prep_kv_warp(in, kv, r, pos, kh, HD, lane, ko, vo);
+    write_strata_codes_warp128(kv, nkv, pos, kh, lane, strata_base, ko, vo, strata_codes[warp][0],
                                strata_codes[warp][1], full_tile ? sm_kq : nullptr, full_tile ? sm_vq : nullptr);
   }
   if (full_tile) {
@@ -639,123 +547,26 @@ __global__ void __launch_bounds__(128)
 
 template <bool WriteStrata = false>
 __global__ void __launch_bounds__(128)
-    k_rel_attn_prep_warp(const float* __restrict__ q_in, int ldq, const float* __restrict__ k_in, int ldk,
-                         const float* __restrict__ v_in, int ldv, const float* __restrict__ r_in, int ldr,
-                         const float* __restrict__ q_clip_w, const float* __restrict__ r_clip_w, float qk_clip,
-                         float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd,
-                         int d_rel, const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
-                         float* __restrict__ r_out, KvRef kv, int pos_add, int strata_base) {
+    k_rel_attn_prep_warp(RelPrep in, const DevParams* P, int pos_sel, KvRef kv, int pos_add, int strata_base) {
   pdl_trigger();
   __shared__ uint8_t strata_codes[WriteStrata ? 4 : 1][2][WriteStrata ? 128 : 1];
   __shared__ float sm_tau;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, hidx = blockIdx.x * 4 + warp, r = blockIdx.y;
-  const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add;
-  const int pos = base + r;
-  if (threadIdx.x == 0) {
-    sm_tau = (!is_swa && log_floor > 0 && log_alpha > 0.f && pos + 1 > log_floor)
-                 ? float(1.0 + double(log_alpha) * log(double(pos + 1) / double(log_floor)))
-                 : 1.f;
-  }
+  const int pos = prep_base(P, pos_sel, pos_add) + r;
+  if (threadIdx.x == 0) sm_tau = prep_tau(in, pos);
   __syncthreads();
-  if (hidx >= nh + nkv) return;
-
-  if (hidx < nh) {
-    const int hh = hidx;
-    const float tau = sm_tau;
-    float x[4], sq[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {  // Q: L2 clip with q_clip_w, then * tau
-      const int d = lane + 32 * j;
-      x[j] = d < hd ? q_in[size_t(r) * ldq + hh * hd + d] * q_clip_w[size_t(hh) * hd + d] : 0.f;
-      sq[j] = x[j] * x[j];
-    }
-    const float qfac = fminf(1.f, fmaxf(0.f, qk_clip / (sqrtf(prep_quarter_sum(sq)) + 1e-6f))) * tau;
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-      if (lane + 32 * j < hd) q_out[(size_t(r) * nh + hh) * hd + lane + 32 * j] = x[j] * qfac;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {  // R: L2 clip with r_clip_w, then * tau
-      const int d = lane + 32 * j;
-      x[j] = d < d_rel ? r_in[size_t(r) * ldr + hh * d_rel + d] * r_clip_w[size_t(hh) * d_rel + d] : 0.f;
-      sq[j] = x[j] * x[j];
-    }
-    const float rfac = fminf(1.f, fmaxf(0.f, rel_clip / (sqrtf(prep_quarter_sum(sq)) + 1e-6f))) * tau;
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-      if (lane + 32 * j < d_rel) r_out[(size_t(r) * nh + hh) * d_rel + lane + 32 * j] = x[j] * rfac;
+  if (hidx >= in.nh + in.nkv) return;
+  if (hidx < in.nh) {
+    prep_qr_warp(in, r, hidx, lane, sm_tau);
     return;
   }
-
-  // K and V of a key/value head: K L2 clip (no scale), V no-gamma RMSNorm, written to kv.slot_of(pos)
   if (pos < 0) return;
-  const int kh = hidx - nh;
-  float kx[4], vx[4], ks[4], vs[4];
-#pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    const int d = lane + 32 * j;
-    kx[j] = d < hd ? k_in[size_t(r) * ldk + kh * hd + d] : 0.f;
-    vx[j] = d < hd ? v_in[size_t(r) * ldv + kh * hd + d] : 0.f;
-    ks[j] = kx[j] * kx[j];
-    vs[j] = vx[j] * vx[j];
-  }
-  const float kfac = fminf(1.f, fmaxf(0.f, qk_clip / (sqrtf(prep_quarter_sum(ks)) + 1e-6f)));
-  const float vinv = rsqrtf(prep_quarter_sum(vs) / float(hd) + v_eps);
-  float ko[4], vo[4], ko_s[4], vo_s[4];
-#pragma unroll
-  for (int j = 0; j < 4; ++j) ko[j] = kx[j] * kfac, vo[j] = vx[j] * vinv;
-  const int cell = kv.slot_of(pos);
-  const size_t at = (size_t(cell) * nkv + kh) * hd + lane;
-  if (kv.fp8()) {
-    float ka = 0.f, va = 0.f;
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-      if (lane + 32 * j < hd) ka = fmaxf(ka, fabsf(ko[j])), va = fmaxf(va, fabsf(vo[j]));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, o));
-      va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, o));
-    }
-    const float ksc = ka / 448.f, vsc = va / 448.f;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      if (lane + 32 * j >= hd) {
-        ko_s[j] = 0.f, vo_s[j] = 0.f;
-        continue;
-      }
-      const uint8_t kc = ksc > 0.f ? __nv_cvt_float_to_fp8(ko[j] / ksc, __NV_SATFINITE, __NV_E4M3) : 0;
-      const uint8_t vc = vsc > 0.f ? __nv_cvt_float_to_fp8(vo[j] / vsc, __NV_SATFINITE, __NV_E4M3) : 0;
-      static_cast<uint8_t*>(kv.k)[at + 32 * j] = kc;
-      static_cast<uint8_t*>(kv.v)[at + 32 * j] = vc;
-      if constexpr (WriteStrata) {
-        ko_s[j] = __half2float(__nv_cvt_fp8_to_halfraw(kc, __NV_E4M3)) * ksc;
-        vo_s[j] = __half2float(__nv_cvt_fp8_to_halfraw(vc, __NV_E4M3)) * vsc;
-      }
-    }
-    if (lane == 0) {
-      kv.kscales(cell)[size_t(cell) * nkv + kh] = ksc;
-      kv.vscales(cell)[size_t(cell) * nkv + kh] = vsc;
-    }
-  } else {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      if (lane + 32 * j >= hd) {
-        ko_s[j] = 0.f, vo_s[j] = 0.f;
-        continue;
-      }
-      const kv16 kh16 = __float2half_rn(ko[j]);
-      const kv16 vh16 = __float2half_rn(vo[j]);
-      static_cast<kv16*>(kv.k)[at + 32 * j] = kh16;
-      static_cast<kv16*>(kv.v)[at + 32 * j] = vh16;
-      if constexpr (WriteStrata) {
-        ko_s[j] = __half2float(kh16);
-        vo_s[j] = __half2float(vh16);
-      }
-    }
-  }
-  if constexpr (WriteStrata) {
-    write_strata_codes_warp128(kv, nkv, pos, kh, lane, strata_base, ko_s, vo_s, strata_codes[warp][0],
+  const int kh = hidx - in.nh;
+  float ko[4], vo[4];
+  prep_kv_warp(in, kv, r, pos, kh, in.hd, lane, ko, vo);
+  if constexpr (WriteStrata)
+    write_strata_codes_warp128(kv, in.nkv, pos, kh, lane, strata_base, ko, vo, strata_codes[warp][0],
                                strata_codes[warp][1]);
-  }
   if (kv.host_writes) host_writes_done();
 }
 
@@ -779,24 +590,22 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
   if (kv.nvfp4()) throw std::logic_error("flyx-cuda: relative attention does not support NVFP4 K/V caches");
   const int threads = std::max(32, ((std::max(hd, d_rel) + 31) / 32) * 32);
   const bool has_sc = kv_sc && kv_sc->k_w && kv_sc->v_w;
+  const RelPrep in{q_in, k_in, v_in, r_in, ldq, ldk, ldv, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+                   log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out};
   if (warp_heads && threads == 128 && !has_sc) {  // option attn_prep_warp
     if (!kv.kq) {
       k_rel_attn_prep_warp<false><<<dim3(ceil_div(nh + nkv, 4), rows), 128, 0, st>>>(
-          q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
-          log_alpha, nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base);
+          in, P, pos_sel, kv, pos_add, strata_base);
       return;
     }
     if (hd == 128 && kv.words > 0 && kv.words <= 16) {
       if (rows >= 16) {
-        k_rel_attn_prep_qr_warp<<<dim3(ceil_div(nh, 4), rows), 128, 0, st>>>(
-            q_in, ldq, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, log_floor, log_alpha, nh, hd, d_rel, P,
-            pos_sel, int(is_swa), q_out, r_out, pos_add);
+        k_rel_attn_prep_qr_warp<<<dim3(ceil_div(nh, 4), rows), 128, 0, st>>>(in, P, pos_sel, pos_add);
         k_rel_attn_prep_kv_strata16<<<dim3(nkv, ceil_div(rows, 16) + 1), 128, 0, st>>>(
-            k_in, ldk, v_in, ldv, qk_clip, v_eps, nkv, hd, rows, P, pos_sel, kv, pos_add, strata_base);
+            in, rows, P, pos_sel, kv, pos_add, strata_base);
       } else {
         k_rel_attn_prep_warp<true><<<dim3(ceil_div(nh + nkv, 4), rows), 128, 0, st>>>(
-            q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
-            log_alpha, nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base);
+            in, P, pos_sel, kv, pos_add, strata_base);
       }
       return;
     }
@@ -813,8 +622,7 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
   const dim3 grid(nh + nkv, rows);
   rel_prep_kernel(compact, has_sc, [&](auto compact_tag, auto sc_tag) {
     k_rel_attn_prep<decltype(compact_tag)::value, decltype(sc_tag)::value><<<grid, threads, smem, st>>>(
-        q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
-        log_alpha, nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base, sc);
+        in, P, pos_sel, kv, pos_add, strata_base, sc);
   });
 }
 
@@ -889,11 +697,12 @@ bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const f
         throw std::invalid_argument("rel_attn_prep_seqs: next_sel aliases in_sel for a sequence of several rows");
     }
   }
+  const RelPrep in{q_in, k_in, v_in, r_in, ldq, ldk, ldv, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+                   log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out};
   const dim3 grid(nh + nkv, rows);
   rel_prep_kernel(kind.compact, has_sc, [&](auto compact_tag, auto sc_tag) {
     k_rel_attn_prep_seqs<decltype(compact_tag)::value, decltype(sc_tag)::value><<<grid, threads, smem, st>>>(
-        dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
-        log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
+        dev, in, sc);
   });
   return true;
 }
