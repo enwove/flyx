@@ -225,7 +225,6 @@ add_library(flyx_core STATIC
   core/plan/speed_learning.cpp
   core/plan/step_speeds.cpp
   core/plan/dense_offload.cpp
-  core/plan/host_tier_allocator.cpp
   core/plan/step_geometry.cpp
   core/plan/step_work.cpp
   core/plan/decode_round_cost.cpp
@@ -250,6 +249,7 @@ add_library(flyx_core STATIC
   core/plan/stage_ring.cpp
   core/plan/walk_host.cpp
   core/plan/flat_plan.cpp
+  core/plan/pinned_spill.cpp
   core/plan/pool_entries.cpp
   core/plan/pool_gaps.cpp
   core/plan/pool_layout.cpp
