@@ -3,6 +3,7 @@
 #include <type_traits>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/int8_tile.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/launchers/hyper_connection.cuh"
@@ -956,19 +957,9 @@ __global__ void __launch_bounds__(256, 2)
           if (rb < nb) {
 #pragma unroll
             for (int n = 0; n < NC; ++n) {
-              int dp = 0;
-              dp = __dp4a(int(wa[n].x), int(xa[j].x), dp);
-              dp = __dp4a(int(wa[n].y), int(xa[j].y), dp);
-              dp = __dp4a(int(wa[n].z), int(xa[j].z), dp);
-              dp = __dp4a(int(wa[n].w), int(xa[j].w), dp);
-              float a = __fmaf_rn(float(dp), sa[n] * da[j], acc[n * RB + rb]);
+              float a = __fmaf_rn(float(dot16(wa[n], xa[j], 0)), sa[n] * da[j], acc[n * RB + rb]);
               if (has1) {
-                int dq = 0;
-                dq = __dp4a(int(wb[n].x), int(xb[j].x), dq);
-                dq = __dp4a(int(wb[n].y), int(xb[j].y), dq);
-                dq = __dp4a(int(wb[n].z), int(xb[j].z), dq);
-                dq = __dp4a(int(wb[n].w), int(xb[j].w), dq);
-                a = __fmaf_rn(float(dq), sb[n] * db[j], a);
+                a = __fmaf_rn(float(dot16(wb[n], xb[j], 0)), sb[n] * db[j], a);
               }
               acc[n * RB + rb] = a;
             }
@@ -1214,12 +1205,7 @@ __global__ void __launch_bounds__(256)
         if (rb < nb) {
           const uint4 x = s_in[(rb * slots + m) * 32 + lane];
           const float dx = s_d[(rb * slots + m) * 16 + (lane >> 1)];
-          int dp = 0;
-          dp = __dp4a(int(w.x), int(x.x), dp);
-          dp = __dp4a(int(w.y), int(x.y), dp);
-          dp = __dp4a(int(w.z), int(x.z), dp);
-          dp = __dp4a(int(w.w), int(x.w), dp);
-          acc[rb] = __fmaf_rn(float(dp), sw * dx, acc[rb]);
+          acc[rb] = __fmaf_rn(float(dot16(w, x, 0)), sw * dx, acc[rb]);
         }
       }
     }
@@ -1399,12 +1385,7 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
             for (int rb = 0; rb < RB; ++rb) {
               if (rb >= nb) break;
               const uint4 xv = s_q16[size_t(rb) * row_u4 + 2 * g + h];
-              int dp = 0;
-              dp = __dp4a(int(w_cur.x), int(xv.x), dp);
-              dp = __dp4a(int(w_cur.y), int(xv.y), dp);
-              dp = __dp4a(int(w_cur.z), int(xv.z), dp);
-              dp = __dp4a(int(w_cur.w), int(xv.w), dp);
-              acc[rb] = __fmaf_rn(float(dp), ws * s_d[rb * nblk + g], acc[rb]);
+              acc[rb] = __fmaf_rn(float(dot16(w_cur, xv, 0)), ws * s_d[rb * nblk + g], acc[rb]);
             }
           }
           w_cur = w_nxt;
@@ -1480,12 +1461,7 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
           for (int rb = 0; rb < RB; ++rb) {
             if (rb >= nb) break;
             const uint4 xv = s_q16[size_t(rb) * row_u4 + 2 * g + h];
-            int dp = 0;
-            dp = __dp4a(int(wv.x), int(xv.x), dp);
-            dp = __dp4a(int(wv.y), int(xv.y), dp);
-            dp = __dp4a(int(wv.z), int(xv.z), dp);
-            dp = __dp4a(int(wv.w), int(xv.w), dp);
-            acc[rb] = __fmaf_rn(float(dp), ws * s_d[rb * nblk + g], acc[rb]);
+            acc[rb] = __fmaf_rn(float(dot16(wv, xv, 0)), ws * s_d[rb * nblk + g], acc[rb]);
           }
         }
       }

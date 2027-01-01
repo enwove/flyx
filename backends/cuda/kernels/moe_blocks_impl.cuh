@@ -96,6 +96,58 @@ constexpr bool kNoExternalScale = false;
 template <class F>
 constexpr bool kNoExternalScale<F, std::void_t<decltype(F::kNoExternalScale)>> = F::kNoExternalScale;
 
+// Unit u of activation rows in 8 bits: its 32 values, their scale and (types with minimums) their sums by 16.
+struct MoeQ8Act {
+  uint4 lo, hi;
+  float dx;
+  float2 ds;
+};
+template <bool MINS>
+__device__ __forceinline__ MoeQ8Act moe_load_q8_act(const int8_t* values, const float* scales,
+                                                    [[maybe_unused]] const float* sums, uint32_t u) {
+  const int8_t* at = values + size_t(u) * 32;
+  MoeQ8Act x{*reinterpret_cast<const uint4*>(at), *reinterpret_cast<const uint4*>(at + 16), scales[size_t(u)], {}};
+  if constexpr (MINS) x.ds = *reinterpret_cast<const float2*>(sums + size_t(u) * 2);
+  return x;
+}
+
+// A column's unit of 32 weights: its codes as signed bytes, their scales and minimums by sub-group.
+struct MoeDecodedCol {
+  uint32_t w[8];
+  float f[2], m[2];
+};
+// (block_scales: a block's scale words, two a word.)
+template <class F, class Local>
+__device__ __forceinline__ MoeDecodedCol moe_decode_unit(const Tables& T, const Local& local,
+                                                         const typename F::Unit& unit_val,
+                                                         [[maybe_unused]] uint32_t sc_word, int G) {
+  MoeDecodedCol d;
+  F::unit_codes(T, local, unit_val, G, d.w);
+  float sd0 = 0.f, sd1 = 0.f;
+  if constexpr (!kNoExternalScale<F>) {
+    sd0 = scale_bits<F>(sc_word);
+    if constexpr (F::kScales > 1) sd1 = scale_bits<F>(sc_word >> 16);
+  }
+  F::unit_factors(unit_val, G, sd0, sd1, d.f, d.m);
+  return d;
+}
+
+// ac + the unit's product with the activation's: the sub-groups' integer sums times their scales, one after the other.
+template <class F>
+__device__ __forceinline__ void moe_dp4a_dot_one(const MoeDecodedCol& d, const MoeQ8Act& x, float& ac) {
+  constexpr bool MINS = F::kFlatRun != 0;
+  const int s0 = dot16(d.w, x.lo, 0);
+  if constexpr (F::kSub == 32) {
+    ac = fmaf(float(dot16(d.w + 4, x.hi, s0)), x.dx * d.f[0], ac);
+    if constexpr (MINS) ac = fmaf(x.ds.x + x.ds.y, d.m[0], ac);
+  } else {
+    ac = fmaf(float(s0), x.dx * d.f[0], ac);
+    if constexpr (MINS) ac = fmaf(x.ds.x, d.m[0], ac);
+    ac = fmaf(float(dot16(d.w + 4, x.hi, 0)), x.dx * d.f[1], ac);
+    if constexpr (MINS) ac = fmaf(x.ds.y, d.m[1], ac);
+  }
+}
+
 // ---- Fast pre-staged Q8 dp4a MoE kernel (R=1 direct or R>=2 compacted tasks, BT <= 4) ----------
 // MACT: the fused activation mact's (moe_act_of: gpt-oss's instances), else SiTU's of the two betas.
 template <class F, bool FUSE_ACT, int C, int U, int BT, bool SWAP_GRID = false, int WARPS = kMoeDp4aWarps,
@@ -149,35 +201,20 @@ __device__ __forceinline__ void moe_dp4a_tile(
   for (int b = 0; b < BT; ++b) rids[b] = b < nb ? s_rids[b] : 0;
 
   typename F::Unit raw[U][NC];
-  uint32_t d0[EXT_SCALE ? U : 1][EXT_SCALE ? NC : 1];
-  uint32_t d1[EXT_SCALE && F::kScales > 1 ? U : 1][EXT_SCALE && F::kScales > 1 ? NC : 1];
+  uint32_t scales[EXT_SCALE ? U : 1][EXT_SCALE ? NC : 1];
   auto load = [&](int slot, int u) {
     const size_t blk = size_t(u / GROUPS);
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
       raw[slot][c] = block_unit<F>(wn[c], dn[c], blk, G);
-      if constexpr (EXT_SCALE) {
-        d0[slot][c] = block_scales<F>(wn[c], dn[c], blk)[0];
-        if constexpr (F::kScales > 1) d1[slot][c] = block_scales<F>(wn[c], dn[c], blk)[1];
-      }
+      if constexpr (EXT_SCALE) scales[slot][c] = block_scales_word<F>(wn[c], dn[c], blk);
     }
   };
 #pragma unroll
   for (int i = 0; i < U; ++i)
     if (lane + 32 * i < units) load(i, lane + 32 * i);
 
-  struct Activation {
-    uint4 lo, hi;
-    float dx;
-    float2 ds;
-  };
-  auto activation = [&](int rid, int u) {
-    const size_t group = size_t(rid) * units + u;
-    const int8_t* ar = q8_a + size_t(rid) * K + size_t(u) * 32;
-    Activation x{*reinterpret_cast<const uint4*>(ar), *reinterpret_cast<const uint4*>(ar + 16), q8_d[group], {}};
-    if constexpr (MINS) x.ds = *reinterpret_cast<const float2*>(q8_s + group * 2);
-    return x;
-  };
+  auto activation = [&](int rid, int u) { return moe_load_q8_act<MINS>(q8_a, q8_d, q8_s, rid * units + u); };
 
   float acc[BT][NC];
 #pragma unroll
@@ -193,7 +230,7 @@ __device__ __forceinline__ void moe_dp4a_tile(
       // Keep the activation across columns for singletons and the MXFP4 down projection.
       // Other multi-row tiles stream it to bound register use.
       constexpr bool reuse = BT == 1 || CACHE_ROWS;
-      Activation staged[reuse ? BT : 1];
+      MoeQ8Act staged[reuse ? BT : 1];
       if constexpr (reuse) {
 #pragma unroll
         for (int b = 0; b < BT; ++b)
@@ -201,37 +238,11 @@ __device__ __forceinline__ void moe_dp4a_tile(
       }
 #pragma unroll
       for (int c = 0; c < NC; ++c) {
-        uint32_t w[8];
-        float f[2], m[2];
-        F::unit_codes(T, local, raw[i][c], G, w);
-        float sd0 = 0.f, sd1 = 0.f;
-        if constexpr (EXT_SCALE) {
-          sd0 = scale_bits<F>(d0[i][c]);
-          if constexpr (F::kScales > 1) sd1 = scale_bits<F>(d1[i][c]);
-        }
-        F::unit_factors(raw[i][c], G, sd0, sd1, f, m);
+        const MoeDecodedCol d = moe_decode_unit<F>(T, local, raw[i][c], EXT_SCALE ? scales[i][c] : 0u, G);
 #pragma unroll
         for (int b = 0; b < BT; ++b) {
           if (b >= nb) break;
-          const Activation x = reuse ? staged[b] : activation(rids[b], u);
-          int s0 = 0;
-          s0 = __dp4a(int(w[0]), int(x.lo.x), s0);
-          s0 = __dp4a(int(w[1]), int(x.lo.y), s0);
-          s0 = __dp4a(int(w[2]), int(x.lo.z), s0);
-          s0 = __dp4a(int(w[3]), int(x.lo.w), s0);
-          int s1 = (SUB == 32) ? s0 : 0;
-          s1 = __dp4a(int(w[4]), int(x.hi.x), s1);
-          s1 = __dp4a(int(w[5]), int(x.hi.y), s1);
-          s1 = __dp4a(int(w[6]), int(x.hi.z), s1);
-          s1 = __dp4a(int(w[7]), int(x.hi.w), s1);
-          if constexpr (SUB == 32) s0 = s1;
-          float& ac = acc[b][c];
-          ac = fmaf(float(s0), x.dx * f[0], ac);
-          if constexpr (MINS) ac = fmaf(SUB == 16 ? x.ds.x : (x.ds.x + x.ds.y), m[0], ac);
-          if constexpr (SUB == 16) {
-            ac = fmaf(float(s1), x.dx * f[1], ac);
-            if constexpr (MINS) ac = fmaf(x.ds.y, m[1], ac);
-          }
+          moe_dp4a_dot_one<F>(d, reuse ? staged[b] : activation(rids[b], u), acc[b][c]);
         }
       }
       if (u + 32 * U < units) load(i, u + 32 * U);
@@ -468,65 +479,6 @@ constexpr bool kMoeQ8OutType = kNoLocalTable<F> || std::is_same_v<F, FMXFP4> || 
 template <class F, bool DIRECT_R1>
 constexpr int kQ8OutWarps = std::is_same_v<F, FMXFP4> ? (DIRECT_R1 ? 8 : 4) : 16;
 
-struct MoeQ8Act {
-  uint4 lo, hi;
-  float dx;
-  float2 ds;
-};
-
-struct MoeDecodedCol {
-  uint32_t w[8];
-  float f[2], m[2];
-};
-
-template <bool MINS>
-__device__ __forceinline__ MoeQ8Act moe_load_q8_act(const int8_t* qa_row, const float* qd_row,
-                                                    [[maybe_unused]] const float* qs_row, uint32_t u_idx) {
-  const int8_t* ar = qa_row + size_t(u_idx) * 32;
-  MoeQ8Act x{*reinterpret_cast<const uint4*>(ar), *reinterpret_cast<const uint4*>(ar + 16), qd_row[size_t(u_idx)], {}};
-  if constexpr (MINS) x.ds = *reinterpret_cast<const float2*>(qs_row + size_t(u_idx) * 2);
-  return x;
-}
-
-template <class F, class Local>
-__device__ __forceinline__ MoeDecodedCol moe_decode_unit(const Tables& T, const Local& local,
-                                                         const typename F::Unit& unit_val,
-                                                         [[maybe_unused]] uint32_t sc_word, int G) {
-  static constexpr bool EXT_SCALE = !kNoExternalScale<F>;
-  MoeDecodedCol d;
-  F::unit_codes(T, local, unit_val, G, d.w);
-  float sd0 = 0.f, sd1 = 0.f;
-  if constexpr (EXT_SCALE) {
-    sd0 = scale_bits<F>(sc_word);
-    if constexpr (F::kScales > 1) sd1 = scale_bits<F>(sc_word >> 16);
-  }
-  F::unit_factors(unit_val, G, sd0, sd1, d.f, d.m);
-  return d;
-}
-
-template <class F>
-__device__ __forceinline__ void moe_dp4a_dot_one(const MoeDecodedCol& d, const MoeQ8Act& x, float& ac) {
-  static constexpr int SUB = F::kSub;
-  static constexpr bool MINS = F::kFlatRun != 0;
-  int s0 = 0;
-  s0 = __dp4a(int(d.w[0]), int(x.lo.x), s0);
-  s0 = __dp4a(int(d.w[1]), int(x.lo.y), s0);
-  s0 = __dp4a(int(d.w[2]), int(x.lo.z), s0);
-  s0 = __dp4a(int(d.w[3]), int(x.lo.w), s0);
-  int s1 = (SUB == 32) ? s0 : 0;
-  s1 = __dp4a(int(d.w[4]), int(x.hi.x), s1);
-  s1 = __dp4a(int(d.w[5]), int(x.hi.y), s1);
-  s1 = __dp4a(int(d.w[6]), int(x.hi.z), s1);
-  s1 = __dp4a(int(d.w[7]), int(x.hi.w), s1);
-  if constexpr (SUB == 32) s0 = s1;
-  ac = fmaf(float(s0), x.dx * d.f[0], ac);
-  if constexpr (MINS) ac = fmaf(SUB == 16 ? x.ds.x : (x.ds.x + x.ds.y), d.m[0], ac);
-  if constexpr (SUB == 16) {
-    ac = fmaf(float(s1), x.dx * d.f[1], ac);
-    if constexpr (MINS) ac = fmaf(x.ds.y, d.m[1], ac);
-  }
-}
-
 template <class F, int BT, class Local>
 __device__ __forceinline__ void moe_dp4a_accum_col_cached(const Tables& T, const Local& local,
                                                           const typename F::Unit& unit_val,
@@ -559,17 +511,7 @@ __device__ __forceinline__ void moe_dp4a_dot_pair(const MoeDecodedCol& d0, const
     if (b >= nb) break;
     const int8_t* ar = qa_base[b] + size_t(u_idx) * 32;
     const uint4 lo = *reinterpret_cast<const uint4*>(ar);
-    int s0_0 = 0;
-    s0_0 = __dp4a(int(d0.w[0]), int(lo.x), s0_0);
-    s0_0 = __dp4a(int(d0.w[1]), int(lo.y), s0_0);
-    s0_0 = __dp4a(int(d0.w[2]), int(lo.z), s0_0);
-    s0_0 = __dp4a(int(d0.w[3]), int(lo.w), s0_0);
-    int s1_0 = 0;
-    s1_0 = __dp4a(int(d1.w[0]), int(lo.x), s1_0);
-    s1_0 = __dp4a(int(d1.w[1]), int(lo.y), s1_0);
-    s1_0 = __dp4a(int(d1.w[2]), int(lo.z), s1_0);
-    s1_0 = __dp4a(int(d1.w[3]), int(lo.w), s1_0);
-
+    const int s0_0 = dot16(d0.w, lo, 0), s1_0 = dot16(d1.w, lo, 0);
     const float dx = qd_base[b][size_t(u_idx)];
     if constexpr (SUB == 16) {
       ac0[b] = fmaf(float(s0_0), dx * d0.f[0], ac0[b]);
@@ -580,16 +522,7 @@ __device__ __forceinline__ void moe_dp4a_dot_pair(const MoeDecodedCol& d0, const
         ac1[b] = fmaf(ds.x, d1.m[0], ac1[b]);
       }
       const uint4 hi = *reinterpret_cast<const uint4*>(ar + 16);
-      int s0_1 = 0;
-      s0_1 = __dp4a(int(d0.w[4]), int(hi.x), s0_1);
-      s0_1 = __dp4a(int(d0.w[5]), int(hi.y), s0_1);
-      s0_1 = __dp4a(int(d0.w[6]), int(hi.z), s0_1);
-      s0_1 = __dp4a(int(d0.w[7]), int(hi.w), s0_1);
-      int s1_1 = 0;
-      s1_1 = __dp4a(int(d1.w[4]), int(hi.x), s1_1);
-      s1_1 = __dp4a(int(d1.w[5]), int(hi.y), s1_1);
-      s1_1 = __dp4a(int(d1.w[6]), int(hi.z), s1_1);
-      s1_1 = __dp4a(int(d1.w[7]), int(hi.w), s1_1);
+      const int s0_1 = dot16(d0.w + 4, hi, 0), s1_1 = dot16(d1.w + 4, hi, 0);
       ac0[b] = fmaf(float(s0_1), dx * d0.f[1], ac0[b]);
       ac1[b] = fmaf(float(s1_1), dx * d1.f[1], ac1[b]);
       if constexpr (MINS) {
@@ -599,16 +532,8 @@ __device__ __forceinline__ void moe_dp4a_dot_pair(const MoeDecodedCol& d0, const
       }
     } else {
       const uint4 hi = *reinterpret_cast<const uint4*>(ar + 16);
-      s0_0 = __dp4a(int(d0.w[4]), int(hi.x), s0_0);
-      s0_0 = __dp4a(int(d0.w[5]), int(hi.y), s0_0);
-      s0_0 = __dp4a(int(d0.w[6]), int(hi.z), s0_0);
-      s0_0 = __dp4a(int(d0.w[7]), int(hi.w), s0_0);
-      s1_0 = __dp4a(int(d1.w[4]), int(hi.x), s1_0);
-      s1_0 = __dp4a(int(d1.w[5]), int(hi.y), s1_0);
-      s1_0 = __dp4a(int(d1.w[6]), int(hi.z), s1_0);
-      s1_0 = __dp4a(int(d1.w[7]), int(hi.w), s1_0);
-      ac0[b] = fmaf(float(s0_0), dx * d0.f[0], ac0[b]);
-      ac1[b] = fmaf(float(s1_0), dx * d1.f[0], ac1[b]);
+      ac0[b] = fmaf(float(dot16(d0.w + 4, hi, s0_0)), dx * d0.f[0], ac0[b]);
+      ac1[b] = fmaf(float(dot16(d1.w + 4, hi, s1_0)), dx * d1.f[0], ac1[b]);
       if constexpr (MINS) {
         const float2 ds = *reinterpret_cast<const float2*>(qs_base[b] + size_t(u_idx) * 2);
         const float ds_sum = ds.x + ds.y;
@@ -1264,8 +1189,7 @@ __device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const Local&
 
   struct HalfChunk {
     typename F::Unit raw[CS];
-    uint32_t d0[EXT_SCALE ? CS : 1];
-    uint32_t d1[EXT_SCALE && F::kScales > 1 ? CS : 1];
+    uint32_t scales[EXT_SCALE ? CS : 1];
   };
 
   auto load_into = [&](int cg, HalfChunk& dst) {
@@ -1276,10 +1200,7 @@ __device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const Local&
       const uint8_t* wn = W + r0 * blocks * F::kStride;
       const uint16_t* dn = D + r0 * blocks * F::kScales;
       dst.raw[c] = block_unit<F>(wn, dn, blk, G);
-      if constexpr (EXT_SCALE) {
-        dst.d0[c] = block_scales<F>(wn, dn, blk)[0];
-        if constexpr (F::kScales > 1) dst.d1[c] = block_scales<F>(wn, dn, blk)[1];
-      }
+      if constexpr (EXT_SCALE) dst.scales[c] = block_scales_word<F>(wn, dn, blk);
     }
   };
 
@@ -1291,22 +1212,12 @@ __device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const Local&
   }
   if (warp_col0 >= N_exp) return;  // the whole warp: every lane that stays takes the shuffles below
 
-  struct Activation {
-    uint4 lo, hi;
-    float dx;
-    float2 ds;
-  };
-  Activation xs[BT];
+  MoeQ8Act xs[BT];
   if (hlane < units) {
-    const int u = hlane;
 #pragma unroll
     for (int b = 0; b < BT; ++b) {
       if (b >= nb) break;
-      const int rid = pids[b];
-      const size_t group = size_t(rid) * units + u;
-      const int8_t* ar = q8_a + size_t(rid) * K + size_t(u) * 32;
-      xs[b] = {*reinterpret_cast<const uint4*>(ar), *reinterpret_cast<const uint4*>(ar + 16), q8_d[group], {}};
-      if constexpr (MINS) xs[b].ds = *reinterpret_cast<const float2*>(q8_s + group * 2);
+      xs[b] = moe_load_q8_act<MINS>(q8_a, q8_d, q8_s, pids[b] * units + hlane);
     }
   }
 
@@ -1320,37 +1231,11 @@ __device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const Local&
     if (hlane < units) {  // a lane past K's units keeps +0.f sums, as moe_dp4a_tile's lanes past them do
 #pragma unroll
       for (int c = 0; c < CS; ++c) {
-        uint32_t w[8];
-        float f[2], m[2];
-        F::unit_codes(T, local, cur.raw[c], G, w);
-        float sd0 = 0.f, sd1 = 0.f;
-        if constexpr (EXT_SCALE) {
-          sd0 = scale_bits<F>(cur.d0[c]);
-          if constexpr (F::kScales > 1) sd1 = scale_bits<F>(cur.d1[c]);
-        }
-        F::unit_factors(cur.raw[c], G, sd0, sd1, f, m);
+        const MoeDecodedCol d = moe_decode_unit<F>(T, local, cur.raw[c], EXT_SCALE ? cur.scales[c] : 0u, G);
 #pragma unroll
         for (int b = 0; b < BT; ++b) {
           if (b >= nb) break;
-          const Activation& x = xs[b];
-          int s0 = 0;
-          s0 = __dp4a(int(w[0]), int(x.lo.x), s0);
-          s0 = __dp4a(int(w[1]), int(x.lo.y), s0);
-          s0 = __dp4a(int(w[2]), int(x.lo.z), s0);
-          s0 = __dp4a(int(w[3]), int(x.lo.w), s0);
-          int s1 = (SUB == 32) ? s0 : 0;
-          s1 = __dp4a(int(w[4]), int(x.hi.x), s1);
-          s1 = __dp4a(int(w[5]), int(x.hi.y), s1);
-          s1 = __dp4a(int(w[6]), int(x.hi.z), s1);
-          s1 = __dp4a(int(w[7]), int(x.hi.w), s1);
-          if constexpr (SUB == 32) s0 = s1;
-          float& ac = acc[b][c];
-          ac = fmaf(float(s0), x.dx * f[0], ac);
-          if constexpr (MINS) ac = fmaf(SUB == 16 ? x.ds.x : (x.ds.x + x.ds.y), m[0], ac);
-          if constexpr (SUB == 16) {
-            ac = fmaf(float(s1), x.dx * f[1], ac);
-            if constexpr (MINS) ac = fmaf(x.ds.y, m[1], ac);
-          }
+          moe_dp4a_dot_one<F>(d, xs[b], acc[b][c]);
         }
       }
     }

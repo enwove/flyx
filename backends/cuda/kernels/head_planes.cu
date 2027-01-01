@@ -110,16 +110,7 @@ __device__ __forceinline__ void code_words(const High& p, uint2 low, uint32_t* w
 // The bits of 1.5 2^23 plus a group's sum of products of its eight words of codes with its 32 inputs (round_q8_at's
 // two halves, or a pass's 32 bytes in order).
 __device__ __forceinline__ int magic_sum(const uint32_t* w, uint4 x0, uint4 x1) {
-  int s = kMagicBits;
-  s = __dp4a(int(w[0]), int(x0.x), s);
-  s = __dp4a(int(w[1]), int(x0.y), s);
-  s = __dp4a(int(w[2]), int(x0.z), s);
-  s = __dp4a(int(w[3]), int(x0.w), s);
-  s = __dp4a(int(w[4]), int(x1.x), s);
-  s = __dp4a(int(w[5]), int(x1.y), s);
-  s = __dp4a(int(w[6]), int(x1.z), s);
-  s = __dp4a(int(w[7]), int(x1.w), s);
-  return s;
+  return dot16(w + 4, x1, dot16(w, x0, kMagicBits));
 }
 __device__ __forceinline__ float sum_of(int magic) { return __int_as_float(magic) - kMagic; }
 __device__ __forceinline__ float tree_sum(float v) {

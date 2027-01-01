@@ -321,9 +321,7 @@ __global__ void __launch_bounds__(32 * WM * WN, 1)
       for (int x = wn * 32 + lane; x < 16 * MI * SU; x += 32 * WN) {
         const int r = wm * 16 * MI + x / SU, u = x % SU, slot = row_slot<MI>(r);
         auto sum = [&](int c) {  // of the row's chunk c: 16 values
-          const uint4 v = *reinterpret_cast<const uint4*>(&S.a[r][16 * (c ^ (r & 7))]);
-          constexpr int ones = 0x01010101;
-          return __dp4a(int(v.x), ones, __dp4a(int(v.y), ones, __dp4a(int(v.z), ones, __dp4a(int(v.w), ones, 0))));
+          return sum16(*reinterpret_cast<const uint4*>(&S.a[r][16 * (c ^ (r & 7))]));
         };
         const float d = S.da[u][slot];  // products and sum rounded each, as k_gemm_blocks_q8 stores and adds them
         S.da[SU + u][slot] = __fadd_rn(__fmul_rn(d, float(sum(2 * u))), __fmul_rn(d, float(sum(2 * u + 1))));

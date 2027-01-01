@@ -1,11 +1,27 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // What the int8 tile kernels (32-wide steps of K on mma.m16n8k32) share: the order a warp's rows and columns read their
-// scales in, and a gate|up tile's activated rows in 8 bits.
+// scales in, and a gate|up tile's activated rows in 8 bits; and the dot products of the kernels without tensor cores.
 #pragma once
 
 #include "backends/cuda/kernels/common/device.cuh"
 
 namespace flyx::cuda {
+
+// s + the dot product of 16 signed bytes of w with x's; w also as four words.
+__device__ __forceinline__ int dot16(const uint4& w, const uint4& x, int s) {
+  s = __dp4a(int(w.x), int(x.x), s);
+  s = __dp4a(int(w.y), int(x.y), s);
+  s = __dp4a(int(w.z), int(x.z), s);
+  return __dp4a(int(w.w), int(x.w), s);
+}
+__device__ __forceinline__ int dot16(const uint32_t* w, const uint4& x, int s) {
+  return dot16(make_uint4(w[0], w[1], w[2], w[3]), x, s);
+}
+// The sum of 16 signed bytes.
+__device__ __forceinline__ int sum16(const uint4& v) {
+  constexpr uint32_t ones = 0x01010101u;
+  return dot16(v, make_uint4(ones, ones, ones, ones), 0);
+}
 
 // A warp's 16 MI rows in the order of their scales' reads: lane group g's rows (g, g + 8 of each 16) together.
 template <int MI>
