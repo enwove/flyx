@@ -184,19 +184,8 @@ struct RoundColumns {
 #pragma unroll
           for (int c = 0; c < C; ++c) {
             // the first 16 values; the last 16 go on in the same sum, or, sub-groups of 16, in a sum of their own
-            int s0 = kMagicBits;
-            s0 = __dp4a(int(w[c][0]), int(x0.x), s0);
-            s0 = __dp4a(int(w[c][1]), int(x0.y), s0);
-            s0 = __dp4a(int(w[c][2]), int(x0.z), s0);
-            s0 = __dp4a(int(w[c][3]), int(x0.w), s0);
-            int s1 = SUB == 32 ? s0 : kMagicBits;
-            s1 = __dp4a(int(w[c][4]), int(x1.x), s1);
-            s1 = __dp4a(int(w[c][5]), int(x1.y), s1);
-            s1 = __dp4a(int(w[c][6]), int(x1.z), s1);
-            s1 = __dp4a(int(w[c][7]), int(x1.w), s1);
-            if constexpr (SUB == 32) {
-              s0 = s1;
-            }
+            int s0 = dot16(w[c], x0, kMagicBits), s1 = dot16(w[c] + 4, x1, SUB == 32 ? s0 : kMagicBits);
+            if constexpr (SUB == 32) s0 = s1;
             float& ac = acc[r][c];
             ac = fmaf(__int_as_float(s0) - kMagic, dx * f[c][0], ac);
             if constexpr (MINS) {
