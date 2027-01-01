@@ -26,8 +26,8 @@ bool mxfp4_block(const MoeBlock& f) {
   const std::vector<ExpertMatFormat> mats = expert_formats(f);
   return std::any_of(mats.begin(), mats.end(), [](const ExpertMatFormat& w) { return w.blocks(FLYX_DT_GGML_MXFP4); });
 }
-// Whether a MoE block's experts are gateless, both projections MXFP4 blocks with 8-bit inputs: what the models' sizing
-// (GenericWorkspaceDims::moe_pair) sees of gateless_passes_stage_up.
+// Whether a MoE block's experts are gateless, both projections MXFP4 blocks with 8-bit inputs: what the sizing of the
+// routed pairs (RowNeeds::moe_pair) sees of gateless_passes_stage_up.
 bool gateless_q8_mxfp4(const MoeBlock& f) {
   if (!f.gateless()) return false;
   const auto takes = [](const ExpertMat& w) {

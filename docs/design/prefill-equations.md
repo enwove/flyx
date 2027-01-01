@@ -196,7 +196,7 @@ coprime. A snapshot at token s is the one at row 3s under the same condition. So
 the prefill alignment and the checkpoints stay at 32 tokens.
 
 For Rg = max(R, 64), the scan holds 3 Rg key and value rows and Rg query rows
-(`op_sizing::gdp_packed_layout`). The fused `gdp_conv_prep` writes one
+(`gdp_packed_rows`). The fused `gdp_conv_prep` writes one
 q and g row per token and `gdp_chunk` produces one output per token.
 
 With `fusion=0`, `gdp_spread` expands the rows from `gdn_conv` and `gdn_prep`

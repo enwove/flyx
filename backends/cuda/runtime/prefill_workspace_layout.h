@@ -6,12 +6,17 @@
 // prefill_max_workspace_bytes, prefill_step_workspaces, step_preflight) and every live pointer bind
 // (carve_prefill_workspace with base != nullptr) compute through layout_prefill_workspace(), guaranteeing
 // byte-for-byte identity between measured budgets and carved pointers.
+//
+// The sizes of the buffers a kernel lays out itself (the GEMMs' scratch, a pass's FP4 planes, the experts' tasks, the
+// loop controllers' sums, a gated delta pass's set) are the kernel's to say: they come in with the spec, which
+// runtime/row_buffers.cpp fills from the kernels' own functions.
 #pragma once
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 
 #include "backends/cuda/runtime/checked_size.h"
 #include "core/interfaces/op_sizing.h"
@@ -53,7 +58,7 @@ struct WorkspaceCursor {
   }
 
   static constexpr size_t align_f(size_t floats) {
-    return size_t(ws_sizing::align_up(uint64_t(floats), ws_sizing::kFloatAlignElems));
+    return align256(floats * sizeof(float)) / sizeof(float);
   }
 
   BufferSpan take_bytes(size_t bytes) {
@@ -90,7 +95,58 @@ constexpr int prefill_moe_rows(WorkspaceOpKind kind, int R, bool moe_mxfp4) {
   return R;
 }
 
+// RowBufs::lora_part: the slices' sums of lora_down_rows (an adapter's first product) for up to these rows, which it
+// may split over K (more rows: each block every slice, the same bits).
+constexpr int kLoraEarlyRows = 128;
+
+// A width K of the GEMMs' input rows in whole blocks of 64.
+constexpr int round_up_64(int k) { return k > 0 ? (k + 63) / 64 * 64 : 0; }
+
 // ---- MoE stage buffer layout (shared by prefill workspace & decode rounds) ----------------------
+
+// Rows of a chunk of routed inputs where the experts' kernels stage a pass chunk by chunk.
+constexpr int kMoeDefaultChunkRows = 256;
+
+// The float32 rows a routed pair writes to the buffer its experts' gate|up GEMM and their down GEMM take in turn
+// (RowBufs::moe_gu, MoeScratch::down_buf), the widest over a model's MoE blocks.
+struct MoePairWidths {
+  int out = 0;      // the experts' output: hidden, or a latent block's latent
+  int up = 0;       // the raw gate|up rows: gate and up, or gateless experts' up alone
+  int pass_up = 0;  // those of a prefill pass of more than FLYX_MAX_ROWS rows
+
+  // One MoE block's.  stages_up: every such pass of its gate|up GEMM writes the activations in 8 bits to the
+  // activations' buffer (MoeRun::act8_pass), no raw row.
+  void take(int hidden, int latent, int inter, bool gateless, bool stages_up) {
+    const int cols = gateless ? inter : 2 * inter;
+    out = std::max(out, latent > 0 ? latent : hidden);
+    up = std::max(up, cols);
+    if (!stages_up) pass_up = std::max(pass_up, cols);
+  }
+};
+
+// The floats of that buffer for `rows` rows.  A round writes raw gate|up rows at any width; a prefill pass counts them
+// at up to FLYX_MAX_ROWS rows whatever pass_up is, as a pass or a last slice so narrow stages none.
+inline size_t moe_pair_floats(int rows, int top_k, const MoePairWidths& w, bool prefill) {
+  if (rows <= 0 || top_k <= 0) return 0;
+  if (w.out <= 0 || w.up <= 0 || w.pass_up < 0 || w.pass_up > w.up)
+    throw std::logic_error("moe_pair_floats: the widths of no MoE block");
+  const size_t r = size_t(rows), narrow = size_t(std::min(rows, FLYX_MAX_ROWS));
+  const size_t up = prefill ? std::max(r * size_t(w.pass_up), narrow * size_t(w.up)) : r * size_t(w.up);
+  return size_t(top_k) * std::max(r * size_t(w.out), up);
+}
+
+// Where every up projection stages the down input, wide slices write one byte a value and one scale per 32
+// values. Reserve the larger of Q8's float scales and MXFP8's byte scales with the down pass's 20-byte read
+// margin. A final slice of up to FLYX_MAX_ROWS can still write float32 activations into the same buffer.
+inline size_t moe_activation_bytes(int rows, int top_k, int inter, const MoePairWidths& w, bool prefill) {
+  if (rows <= 0 || top_k <= 0 || inter <= 0) return 0;
+  const size_t row = size_t(top_k) * size_t(inter);
+  const size_t values = size_t(rows) * row;
+  if (!prefill || w.pass_up || rows <= FLYX_MAX_ROWS) return values * sizeof(float);
+  const size_t groups = (values + 31) / 32;
+  const size_t staged = values + std::max(groups * sizeof(float), groups + 20);
+  return std::max(staged, FLYX_MAX_ROWS * row * sizeof(float));
+}
 
 struct MoeStageSpec {
   int hidden = 0;
@@ -102,7 +158,7 @@ struct MoeStageSpec {
   bool moe_bf16 = false;
   bool stage_whole_pass = false;  // true if any MoeBlock stages a whole chunk in bf16 (stage_pass_block)
   bool nvfp4_pass_bf16 = false;   // true if prompt pass stages NVFP4 expert inputs as whole-pass bf16
-  bool nvfp4_pass_a4 = false;     // true if prompt pass stages NVFP4 expert inputs as two-term FP4 planes (sm_120a)
+  size_t a4_bytes = 0;            // a prompt pass's NVFP4 expert inputs as two-term FP4 planes (sm_120a; 0: none)
   size_t moe_mmq_inputs = 0;      // largest staged input elements per token among eligible MMQ expert projections
 };
 
@@ -118,7 +174,7 @@ struct MoeStageLayout {
 };
 
 inline int moe_stage_chunk_rows(bool moe_mxfp4, bool moe_pass, int R) {
-  return (moe_mxfp4 || moe_pass) ? R : std::min(R, ws_sizing::kMoeDefaultChunkRows);
+  return (moe_mxfp4 || moe_pass) ? R : std::min(R, kMoeDefaultChunkRows);
 }
 
 inline MoeStageLayout compute_moe_stage_layout(const MoeStageSpec& s, int R, bool prefill) {
@@ -127,17 +183,10 @@ inline MoeStageLayout compute_moe_stage_layout(const MoeStageSpec& s, int R, boo
   const size_t H = size_t(s.hidden), I = size_t(s.moe_inter), K = size_t(s.moe_topk);
   st.chunk_rows = moe_stage_chunk_rows(s.moe_mxfp4, s.moe_pass, R);
   const size_t chunk = size_t(st.chunk_rows);
-  const size_t wide = s.stage_whole_pass ? chunk : std::min(chunk, size_t(ws_sizing::kMoeDefaultChunkRows));
+  const size_t wide = s.stage_whole_pass ? chunk : std::min(chunk, size_t(kMoeDefaultChunkRows));
   st.elems = std::max(wide * H, wide * K * I);
-  size_t a4_bytes = 0;
-  if (prefill && s.moe_nvfp4 && R > FLYX_MAX_ROWS) {
-    if (s.nvfp4_pass_bf16) {
-      st.elems = std::max({st.elems, size_t(R) * H, size_t(R) * K * I});
-    } else if (s.nvfp4_pass_a4) {
-      a4_bytes = size_t(std::max(ws_sizing::moe_a4_stage_bytes(R, int(H)),
-                                 ws_sizing::moe_a4_stage_bytes(R * s.moe_topk, int(I))));
-    }
-  }
+  if (prefill && s.moe_nvfp4 && R > FLYX_MAX_ROWS && s.nvfp4_pass_bf16)
+    st.elems = std::max({st.elems, size_t(R) * H, size_t(R) * K * I});
   st.q8_elems = std::max({st.elems, chunk * H, chunk * K * I,
                           prefill ? size_mul(size_t(R), s.moe_mmq_inputs) : size_t(0)});
   const size_t q8_a = WorkspaceCursor::align256(st.q8_elems);
@@ -146,8 +195,8 @@ inline MoeStageLayout compute_moe_stage_layout(const MoeStageSpec& s, int R, boo
   st.q8_d_at = q8_a;
   st.q8_s_at = q8_a + q8_d;
   st.bf16 = !s.moe_mxfp4 || s.moe_nvfp4 || s.moe_bf16;
-  st.bytes = std::max({st.bf16 ? st.elems * sizeof(uint16_t) : size_t(0), q8_a + q8_d + q8_s, a4_bytes});
-  st.a4 = a4_bytes > 0;
+  st.bytes = std::max({st.bf16 ? st.elems * sizeof(uint16_t) : size_t(0), q8_a + q8_d + q8_s, s.a4_bytes});
+  st.a4 = s.a4_bytes > 0;
   return st;
 }
 
@@ -170,14 +219,16 @@ struct PrefillWorkspaceSpec {
   int max_bank = 0, max_loop_rank = 0;
   int rel_q = 0, max_rel_extent = 0, sink = 0, kv_dim = 0, kv_dyn = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
-  ws_sizing::MoePairWidths moe_pair{};  // RowNeeds::moe_pair
+  MoePairWidths moe_pair{};  // RowNeeds::moe_pair
   int moe_latent = 0;  // the widest latent MoE's latent (RowNeeds::latent; 0: none): its latent_in and latent_out rows
 
-  // MoE stage & task room inputs.
+  // The experts' staging, and their tasks and the classes' counts, for prefill_moe_rows(kind, rows, moe_mxfp4) rows.
   MoeStageSpec moe_stage{};
-  // Exact MoE task room for prefill_moe_rows(kind, rows, moe_stage.moe_mxfp4).
-  // When 0, defaults to op_sizing::moe_task_room_bound(mr * moe_topk, moe_experts).
-  size_t moe_task_room = 0;
+  size_t moe_tasks_bytes = 0, moe_n_tasks_bytes = 0;
+  // The loop controllers' partial sums, floats a row of a round's (FLYX_MAX_ROWS).
+  size_t loop_scratch_row_floats = 0;
+  // The GEMMs' scratch for `rows` input rows of k_max values under this spec's q8, glu and f32_rows.
+  size_t (*gemm_scratch)(const PrefillWorkspaceSpec& spec, int rows, int k_max) = nullptr;
 
   // Per-pass precomputed state & staging inputs.
   size_t part_floats = 0;               // prefill attention partials (prefill_part_floats)
@@ -350,15 +401,14 @@ struct LoopCtrlFloats {
   size_t total() const { return cat + gf + gate + scratch; }
 };
 
-inline LoopCtrlFloats compute_loop_ctrl_floats(int R, int H, int max_loop_rank, bool has_loop) {
+inline LoopCtrlFloats compute_loop_ctrl_floats(const PrefillWorkspaceSpec& spec) {
   LoopCtrlFloats c;
-  if (!has_loop || max_loop_rank <= 0 || R <= 0) return c;
-  c.cat = WorkspaceCursor::align_f(size_t(R) * 2 * size_t(H));
+  const int R = spec.rows;
+  if (!spec.has_loop || spec.max_loop_rank <= 0 || R <= 0) return c;
+  c.cat = WorkspaceCursor::align_f(size_t(R) * 2 * size_t(spec.hidden));
   c.gf = c.cat;
-  c.gate = WorkspaceCursor::align_f(size_t(R) * size_t(max_loop_rank));
-  c.scratch = WorkspaceCursor::align_f(
-      size_t(ws_sizing::kLoopControlGates) * size_t(std::min(R, FLYX_MAX_ROWS)) *
-      size_t(ws_sizing::loop_control_row_floats(max_loop_rank)));
+  c.gate = WorkspaceCursor::align_f(size_t(R) * size_t(spec.max_loop_rank));
+  c.scratch = WorkspaceCursor::align_f(size_t(std::min(R, FLYX_MAX_ROWS)) * spec.loop_scratch_row_floats);
   return c;
 }
 
@@ -376,16 +426,13 @@ struct MoeExecLayout {
 inline MoeExecLayout compute_moe_exec_layout(const PrefillWorkspaceSpec& spec, int mr) {
   MoeExecLayout e;
   const size_t pairs = size_t(mr) * size_t(spec.moe_topk);
-  const size_t task_room = spec.moe_task_room > 0
-                               ? spec.moe_task_room
-                               : size_t(ws_sizing::moe_task_room_bound(int(pairs), spec.moe_experts));
   e.gu_bytes = WorkspaceCursor::align256(
-      size_t(ws_sizing::moe_pair_floats(mr, spec.moe_topk, spec.moe_pair, /*prefill=*/true)) * sizeof(float));
+      moe_pair_floats(mr, spec.moe_topk, spec.moe_pair, /*prefill=*/true) * sizeof(float));
   e.act_bytes = WorkspaceCursor::align256(
-      size_t(ws_sizing::moe_activation_bytes(mr, spec.moe_topk, spec.moe_inter, spec.moe_pair, /*prefill=*/true)));
+      moe_activation_bytes(mr, spec.moe_topk, spec.moe_inter, spec.moe_pair, /*prefill=*/true));
   e.pairs_bytes = WorkspaceCursor::align256(pairs * sizeof(int));
-  e.tasks_bytes = WorkspaceCursor::align256(task_room * size_t(ws_sizing::kMoeTaskBytes));
-  e.ntasks_bytes = WorkspaceCursor::align256(size_t(ws_sizing::kMoeTaskClasses) * sizeof(int));
+  e.tasks_bytes = WorkspaceCursor::align256(spec.moe_tasks_bytes);
+  e.ntasks_bytes = WorkspaceCursor::align256(spec.moe_n_tasks_bytes);
   e.stage = compute_moe_stage_layout(spec.moe_stage, mr, /*prefill=*/true);
   e.stage_bytes = WorkspaceCursor::align256(e.stage.bytes);
   e.total_bytes = e.gu_bytes + e.act_bytes + e.pairs_bytes + e.tasks_bytes + e.ntasks_bytes + e.stage_bytes;
@@ -440,13 +487,10 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
   WorkspaceCursor cur;
 
   auto carve_scratch_k = [&](int s_rows, int k_max_op) {
-    const int k_cap = spec.k_max > 0 ? ws_sizing::round_up_64(spec.k_max) : 0;
-    const int km = std::max(64, std::min(k_cap, ws_sizing::round_up_64(k_max_op)));
-    const size_t bytes = size_t(ws_sizing::gemm_scratch_bytes(
-        s_rows, km, spec.q8, spec.f32_rows, spec.glu, spec.f32_rows, /*planes_staged=*/true));
+    const int km = std::max(64, std::min(round_up_64(spec.k_max), round_up_64(k_max_op)));
     out.scratch_rows = s_rows;
     out.scratch_k_max = km;
-    out.scratch = cur.take_bytes(bytes);
+    out.scratch = cur.take_bytes(spec.gemm_scratch(spec, s_rows, km));
     if (s_rows > FLYX_MAX_ROWS && spec.decode_once_scales_bytes > 0) {  // codes may be none (in the blocks)
       out.w_stage_q8 = cur.take_bytes(spec.decode_once_codes_bytes);
       out.w_stage_scale = cur.take_bytes(spec.decode_once_scales_bytes);
@@ -456,10 +500,10 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
   auto carve_lora = [&]() {
     if (spec.lora > 0) out.lora = cur.take_floats(size_t(R) * size_t(spec.lora));
     if (spec.lora_part > 0)
-      out.lora_part = cur.take_floats(size_t(std::min(R, ws_sizing::kLoraEarlyRows)) * size_t(spec.lora_part));
+      out.lora_part = cur.take_floats(size_t(std::min(R, kLoraEarlyRows)) * size_t(spec.lora_part));
   };
 
-  // A latent MoE's latent_down rows and routed sum, live from latent_down to latent_up (op_sizing's moe_kept)
+  // A latent MoE's latent_down rows and routed sum, live from latent_down to latent_up.
   auto carve_latent = [&]() {
     if (spec.moe_latent <= 0) return;
     out.latent_in = cur.take_floats(size_t(R) * size_t(spec.moe_latent));
@@ -495,7 +539,7 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
         (spec.is_global && spec.kv_dyn > 0) ? WorkspaceCursor::align_f(size_t(R) * 2 * size_t(spec.kv_dyn)) : 0;
     const bool reuse_lm_dead = out.loop_msg.valid() && (act_f + sk_f + kc_f + kd_f <= size_t(3) * size_t(R) * size_t(H));
     out.reuse_lm_dead_used = reuse_lm_dead;
-    const detail::LoopCtrlFloats ctrl = detail::compute_loop_ctrl_floats(R, H, spec.max_loop_rank, spec.has_loop);
+    const detail::LoopCtrlFloats ctrl = detail::compute_loop_ctrl_floats(spec);
     const BufferSpan r1 = cur.take_floats(std::max(reuse_lm_dead ? proj_f : (proj_f + act_f), ctrl.total()));
     if (r1.valid()) {
       out.proj = WorkspaceCursor::at_offset(r1, 0, std::min(r1.bytes, size_t(R) * size_t(spec.proj) * sizeof(float)));
@@ -560,7 +604,7 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     carve_scratch_k(R, op_k);
     // 3. MoE execution buffers overlaid with loop-control scratch.
     const int mr = prefill_moe_rows(WorkspaceOpKind::moe, R, spec.moe_stage.moe_mxfp4);
-    const detail::LoopCtrlFloats ctrl = detail::compute_loop_ctrl_floats(R, H, spec.max_loop_rank, spec.has_loop);
+    const detail::LoopCtrlFloats ctrl = detail::compute_loop_ctrl_floats(spec);
     const detail::MoeExecLayout moe_exec = detail::compute_moe_exec_layout(spec, mr);
     const size_t ctrl_total_bytes = WorkspaceCursor::align256(ctrl.total() * sizeof(float));
     const BufferSpan moe_union = cur.take_bytes(std::max(moe_exec.total_bytes, ctrl_total_bytes));
@@ -630,8 +674,7 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
       if (!(spec.moe_experts > 0)) out.ctrl_cat = cur.take_floats(size_t(R) * 2 * size_t(H));
       out.ctrl_gate = cur.take_floats(size_t(R) * size_t(spec.max_loop_rank));
       if (!(spec.moe_experts > 0)) out.ctrl_gf = cur.take_floats(size_t(R) * 2 * size_t(H));
-      out.ctrl_scratch = cur.take_floats(size_t(ws_sizing::kLoopControlGates) * size_t(std::min(R, FLYX_MAX_ROWS)) *
-                                         size_t(ws_sizing::loop_control_row_floats(spec.max_loop_rank)));
+      out.ctrl_scratch = cur.take_floats(size_t(std::min(R, FLYX_MAX_ROWS)) * spec.loop_scratch_row_floats);
     }
   }
   const bool attn_in_moe_act = spec.moe_experts > 0;
@@ -763,7 +806,7 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     out.moe_w = cur.take_floats(size_t(R) * size_t(spec.moe_topk));
     carve_latent();
 
-    const size_t gu_floats = size_t(ws_sizing::moe_pair_floats(R, spec.moe_topk, spec.moe_pair, /*prefill=*/true));
+    const size_t gu_floats = moe_pair_floats(R, spec.moe_topk, spec.moe_pair, /*prefill=*/true);
     const size_t ctrl_rows = WorkspaceCursor::align_f(size_t(R) * 2 * size_t(H));
     const BufferSpan gu = cur.take_floats(std::max(gu_floats, ctrl_in_gu ? 2 * ctrl_rows : size_t(0)));
     out.moe_gu = gu;
@@ -773,7 +816,7 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
     }
 
     const size_t act_bytes =
-        size_t(ws_sizing::moe_activation_bytes(R, spec.moe_topk, spec.moe_inter, spec.moe_pair, /*prefill=*/true));
+        moe_activation_bytes(R, spec.moe_topk, spec.moe_inter, spec.moe_pair, /*prefill=*/true);
     const size_t rel_q_floats = WorkspaceCursor::align_f(size_t(R) * size_t(spec.rel_q));
     const size_t sink_floats = WorkspaceCursor::align_f(size_t(R) * size_t(spec.sink));
     const size_t kv_conv_floats = WorkspaceCursor::align_f(size_t(R) * 2 * size_t(spec.kv_dim));
@@ -792,13 +835,9 @@ inline PrefillWorkspaceLayout layout_prefill_workspace(const PrefillWorkspaceSpe
             act_buf, (rel_q_floats + sink_floats + kv_conv_floats) * sizeof(float), kv_dyn_floats * sizeof(float));
     }
 
-    const size_t pairs = size_t(R) * size_t(spec.moe_topk);
-    const size_t task_room = spec.moe_task_room > 0
-                                 ? spec.moe_task_room
-                                 : size_t(ws_sizing::moe_task_room_bound(int(pairs), spec.moe_experts));
-    out.moe_pairs = cur.take_bytes(pairs * sizeof(int));
-    out.moe_tasks = cur.take_bytes(task_room * size_t(ws_sizing::kMoeTaskBytes));
-    out.moe_n_tasks = cur.take_bytes(size_t(ws_sizing::kMoeTaskClasses) * sizeof(int));
+    out.moe_pairs = cur.take_bytes(size_t(R) * size_t(spec.moe_topk) * sizeof(int));
+    out.moe_tasks = cur.take_bytes(spec.moe_tasks_bytes);
+    out.moe_n_tasks = cur.take_bytes(spec.moe_n_tasks_bytes);
     out.moe_stage = compute_moe_stage_layout(spec.moe_stage, R, /*prefill=*/true);
     out.moe_stage_buf = cur.take_bytes(out.moe_stage.bytes);
     out.moe_group_rows = R;

@@ -17,15 +17,18 @@
 #include <string>
 #include <vector>
 
-#include "core/interfaces/gdn_sizing.h"
 #include "tests/common/check.h"
 
 namespace {
 
 using flyx::test::check;
 namespace cuda = flyx::cuda;
-namespace os = flyx::interfaces::op_sizing;
+using flyx::interfaces::op_sizing::kBufferAlignBytes;
+using flyx::interfaces::op_sizing::kMoePrefillSliceRows;
 using cuda::BufferSpan;
+using cuda::moe_activation_bytes;
+using cuda::moe_pair_floats;
+using cuda::MoePairWidths;
 using cuda::MoeStageSpec;
 using cuda::PrefillWorkspaceLayout;
 using cuda::PrefillWorkspaceSpec;
@@ -66,7 +69,7 @@ Range to_range(const BufferSpan& s, const char* name) {
 PrefillWorkspaceLayout verify_layout(const PrefillWorkspaceSpec& spec, const std::string& label,
                                      bool require_tight = true) {
   const PrefillWorkspaceLayout lay = cuda::layout_prefill_workspace(spec);
-  check(lay.total_bytes % os::kBufferAlignBytes == 0, label + ": total_bytes is 256-byte aligned");
+  check(lay.total_bytes % kBufferAlignBytes == 0, label + ": total_bytes is 256-byte aligned");
   const size_t hi = lay.max_span_end();
   check(hi <= lay.total_bytes, label + ": max_span_end (" + std::to_string(hi) + ") <= total_bytes (" +
                                    std::to_string(lay.total_bytes) + ")");
@@ -91,12 +94,12 @@ PrefillWorkspaceLayout verify_layout(const PrefillWorkspaceSpec& spec, const std
       return;
     }
     if (require_align256) {
-      check(s.offset % os::kBufferAlignBytes == 0, label + "." + name + ": 256-byte aligned offset");
+      check(s.offset % kBufferAlignBytes == 0, label + "." + name + ": 256-byte aligned offset");
     }
     const uintptr_t p_live = reinterpret_cast<uintptr_t>(s.ptr<uint8_t>(fake_base));
     const uintptr_t p_dry = reinterpret_cast<uintptr_t>(s.ptr<uint8_t>(nullptr));
     check(p_live - live_base == s.offset, label + "." + name + ": live pointer offset exact");
-    check(p_dry - uintptr_t(os::kBufferAlignBytes) == s.offset, label + "." + name + ": dry pointer offset exact");
+    check(p_dry - uintptr_t(kBufferAlignBytes) == s.offset, label + "." + name + ": dry pointer offset exact");
     check(s.end() <= lay.total_bytes, label + "." + name + ": carved end <= total_bytes");
   };
 
@@ -165,38 +168,34 @@ struct ModelDims {
   int dsa_heads = 0, dsa_dim = 0;
   int hc_streams = 0, ple_embed = 0, ple_input = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0, moe_latent = 0;
-  os::MoePairWidths moe_pair{};
+  MoePairWidths moe_pair{};
   bool moe_lora = false;
   bool mxfp4 = false;        // MXFP4 experts
   bool bf16_inputs = false;  // which take bf16 inputs
   bool pass_view = false;    // a whole chunk staged in bf16 (MXFP4 or bf16 experts)
 };
 
-// The floats of the attentions' partial sums in a prompt pass: split K up to a round's rows, and a global attention's
-// pipelined splits past them.
-size_t attention_part_floats(int rows, const ModelDims& d) {
-  const int narrow = std::min(rows, FLYX_MAX_ROWS);
-  uint64_t part = os::attention_partial_floats(narrow, d.n_heads, d.head_dim, os::detail::kPrefillAttentionSplits);
-  part = std::max(part,
-                  os::attention_partial_floats(narrow, d.qsa_n_heads, d.qsa_head_dim, os::detail::kQsaDecodeSplits));
-  if (d.dsa_heads > 0)
-    part = std::max(part, os::attention_partial_floats(narrow, d.n_heads, d.head_dim, os::detail::kQsaDecodeSplits));
-  if (rows > FLYX_MAX_ROWS && d.has_global_attn) {
-    const uint64_t r = uint64_t(rows);
-    part = std::max(part, std::max(7ull * std::min<uint64_t>(r, 736ull), 2ull * r) * uint64_t(d.n_heads) *
-                              uint64_t(d.head_dim + 2));
-  }
-  return size_t(part);
+// The buffers the kernels lay out themselves, whose sizes a spec states: near what the kernels take, and of no multiple
+// of the alignment (the loader test holds the real ones).
+size_t gemm_scratch(const PrefillWorkspaceSpec& s, int rows, int k_max) {
+  return size_t(std::max(rows, FLYX_MAX_ROWS)) * size_t(k_max) * (s.f32_rows ? 9 : 5) + 1000;
 }
+size_t attention_part_floats(int rows, int n_heads, int head_dim) {
+  return size_t(std::max(8 * std::min(rows, FLYX_MAX_ROWS), 2 * rows)) * size_t(n_heads) * size_t(head_dim + 2);
+}
+int lora_part_floats(int rank, int hidden) { return (hidden + 255) / 256 * rank; }
+size_t a4_bytes(int rows, int k) { return size_t(rows) * size_t(k) * 9 / 8 + size_t(rows) * sizeof(float); }
+constexpr size_t kTaskBytes = 12, kTaskCountBytes = 12;  // a task (one a pair at most); the classes' counts
 
-// A gated delta pass's floats in slot a: the chunks' T and A, then the values, queries, keys, betas and g of its rows,
-// at least two chunks of them (one update a token), or the packed set of `updates` a token.
-size_t gdn_floats(int rows, const ModelDims& d, int updates) {
+// A gated delta pass's set, at least two chunks of tokens: the chunks' T and A, a row an update of values, keys and
+// betas, and a token's query and g.
+constexpr int kGdnChunk = 32;
+size_t gdn_floats(int tokens, const ModelDims& d, int updates) {
   if (d.gdn_nk <= 0) return 0;
-  const uint64_t rg = uint64_t(std::max(rows, 2 * os::kGdnChunkSize));
-  if (updates > 1) return size_t(os::gdp_packed_layout(rg, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv, updates).floats);
-  return size_t(os::detail::gdn_chunk_floats(rg, d.gdn_nv) +
-                rg * (uint64_t(d.gdn_nv) * d.gdn_dv + 2ull * uint64_t(d.gdn_nk) * d.gdn_dk + 2ull * d.gdn_nv));
+  const size_t t = size_t(std::max(tokens, 2 * kGdnChunk)), rows = t * size_t(updates), nv = size_t(d.gdn_nv);
+  const size_t kd = size_t(d.gdn_nk) * size_t(d.gdn_dk), chunks = (rows + 2 * kGdnChunk - 2) / kGdnChunk;
+  return chunks * nv * (kGdnChunk * kGdnChunk + 2 * kGdnChunk) + rows * (nv * size_t(d.gdn_dv) + kd + nv) +
+         t * (kd + nv);
 }
 
 int attn_state_floats(int n_heads, int head_dim) { return n_heads * (head_dim + 8); }
@@ -205,7 +204,7 @@ int split_state_floats(int n_heads, int head_dim) { return n_heads * 4 * (head_d
 PrefillWorkspaceSpec spec_of_dims(const ModelDims& d, int rows, WorkspaceOpKind kind, int stage_taps = 0) {
   PrefillWorkspaceSpec s;
   s.hidden = d.hidden;
-  s.k_max = os::round_up_64(d.k_max);
+  s.k_max = cuda::round_up_64(d.k_max);
   s.proj = d.proj;
   s.act = d.act;
   s.gdn_o = d.gdn_o;
@@ -232,8 +231,14 @@ PrefillWorkspaceSpec spec_of_dims(const ModelDims& d, int rows, WorkspaceOpKind 
   s.moe_topk = d.moe_topk;
   s.moe_inter = d.moe_inter;
   s.moe_pair = d.moe_pair;
+  if (d.moe_experts > 0) {
+    s.moe_tasks_bytes = size_t(cuda::prefill_moe_rows(kind, rows, d.mxfp4)) * size_t(d.moe_topk) * kTaskBytes;
+    s.moe_n_tasks_bytes = kTaskCountBytes;
+  }
   s.moe_latent = d.moe_latent;
-  s.part_floats = attention_part_floats(rows, d);
+  s.part_floats = std::max(attention_part_floats(rows, d.n_heads, d.head_dim),
+                           attention_part_floats(rows, d.qsa_n_heads, d.qsa_head_dim));
+  s.gemm_scratch = gemm_scratch;
   (d.gdn_updates > 1 ? s.gdp_pseudo_floats : s.gdn_pre_floats) = gdn_floats(rows, d, d.gdn_updates);
   s.dflash_stage_taps = stage_taps;
   s.dflash_target_hidden = stage_taps > 0 ? d.hidden : 0;
@@ -251,15 +256,6 @@ PrefillWorkspaceSpec spec_of_dims(const ModelDims& d, int rows, WorkspaceOpKind 
   s.moe_stage.moe_mmq_inputs =
       d.moe_experts > 0 ? std::max(size_t(d.hidden), size_t(d.moe_topk) * size_t(d.moe_inter)) : 0;
   return s;
-}
-
-// A gated delta product's token set at u updates, which a fusion=0 pass spreads into the pseudo-rows (CUDA's
-// GdnBufs::prefill, written out): the chunked prefill's scratch, then a token's u values, q, u keys, u betas and g.
-size_t gdp_token_set_floats(int rows, int nk, int nv, int dk, int dv, int u) {
-  const uint64_t rg = uint64_t(std::max(rows, 2 * os::kGdnChunkSize)), kd = uint64_t(nk) * uint64_t(dk);
-  const uint64_t vd = uint64_t(nv) * uint64_t(dv), c = uint64_t(os::kGdnChunkSize), n = uint64_t(nv), x = uint64_t(u);
-  const uint64_t chunks = (rg + 2 * c - 2) / c;
-  return size_t(chunks * n * (c * c + 2 * c) + rg * (x * vd + kd + x * kd + x * n + n));
 }
 
 // ---- Test 1: Dense Qwen3 / Muse-like models -----------------------------------------------------
@@ -286,7 +282,7 @@ void test_dense_qwen3_family() {
           d.need_glu = !q8;
           if (adapters) {
             d.lora = 3 * 16;
-            d.lora_part = os::lora_down_part_floats(3 * 16, d.hidden, 1);
+            d.lora_part = lora_part_floats(3 * 16, d.hidden);
           }
           // Decode-once weight staging: every layout of more than a round's rows holds it.
           const size_t codes = decode_once ? 24576ull * 4096 : 0, scales = codes / 32 * sizeof(float);
@@ -384,9 +380,8 @@ void test_gdn_and_qwen4exp_family() {
       const std::string tag = "gdp_u3[R=" + std::to_string(R) + "]";
       const PrefillWorkspaceSpec spec = spec_of_dims(d, R, WorkspaceOpKind::generic);
       const PrefillWorkspaceLayout lay = verify_layout(spec, tag);
-      const uint64_t rg = uint64_t(std::max(R, 2 * os::kGdnChunkSize)), vd = 24 * 64;
-      check(spec.gdp_pseudo_floats == os::gdp_packed_layout(rg, 24, 24, 128, 64, 3).floats &&
-                lay.gdp_pseudo.offset == lay.act.offset,
+      const size_t rg = size_t(std::max(R, 2 * kGdnChunk)), vd = 24 * 64;
+      check(lay.gdp_pseudo.bytes == spec.gdp_pseudo_floats * sizeof(float) && lay.gdp_pseudo.offset == lay.act.offset,
             tag + ": the packed set fits at the start of slot a");
       check(lay.gdp_out.offset == lay.gdn_o.offset && lay.gdp_out.offset >= lay.gdp_pseudo.end() &&
                 lay.gdp_out.bytes >= size_t(R) * vd * sizeof(float),
@@ -394,11 +389,10 @@ void test_gdn_and_qwen4exp_family() {
       ModelDims one = d;
       one.gdn_updates = 1;
       const auto one_lay = cuda::layout_prefill_workspace(spec_of_dims(one, R, WorkspaceOpKind::generic));
-      check(spec.gdp_pseudo_floats > gdn_floats(R, d, 1) &&
-                lay.total_bytes > one_lay.total_bytes,
+      check(lay.total_bytes > one_lay.total_bytes,
             tag + ": the pseudo-rows are wider than one update's set");
       PrefillWorkspaceSpec spread = spec;
-      spread.gdp_token_floats = gdp_token_set_floats(R, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv, d.gdn_updates);
+      spread.gdp_token_floats = gdn_floats(R, d, d.gdn_updates);
       spread.gdp_pseudo_floats = gdn_floats(int(3 * rg), d, 1);
       spread.gdp_out_floats = 3 * rg * vd;
       const PrefillWorkspaceLayout slay = verify_layout(spread, tag + ".fusion0");
@@ -529,11 +523,12 @@ void test_inkling2_looped_family() {
     s.q8 = true;
     if (adapters) {
       s.lora = 3 * 16;
-      s.lora_part = os::lora_down_part_floats(3 * 16, s.hidden, 1);
+      s.lora_part = lora_part_floats(3 * 16, s.hidden);
       s.lora_moe = true;
     }
-    s.part_floats = size_t(
-        os::attention_partial_floats(std::min(R, FLYX_MAX_ROWS), nh, hd, os::detail::kPrefillAttentionSplits));
+    s.part_floats = attention_part_floats(R, nh, hd);
+    s.gemm_scratch = gemm_scratch;
+    s.loop_scratch_row_floats = 3 * (2 * size_t(s.max_loop_rank) + 2);
     s.rows = R;
     s.kind = kind;
     s.is_global = is_global;
@@ -546,7 +541,11 @@ void test_inkling2_looped_family() {
     s.moe_stage.moe_nvfp4 = !q8_mmq;
     s.moe_stage.moe_pass = q8_mmq;
     s.moe_stage.nvfp4_pass_bf16 = !q8_mmq && nvfp4_bf16;
-    s.moe_stage.nvfp4_pass_a4 = !q8_mmq && !nvfp4_bf16;
+    const int mr = cuda::prefill_moe_rows(kind, R, /*moe_mxfp4=*/false);
+    s.moe_tasks_bytes = size_t(mr) * size_t(s.moe_topk) * kTaskBytes;
+    s.moe_n_tasks_bytes = kTaskCountBytes;
+    if (!q8_mmq && !nvfp4_bf16 && R > FLYX_MAX_ROWS)
+      s.moe_stage.a4_bytes = std::max(a4_bytes(mr, s.hidden), a4_bytes(mr * s.moe_topk, s.moe_inter));
     s.moe_stage.moe_mmq_inputs = q8_mmq ? size_t(s.moe_topk) * size_t(s.moe_inter) : 0;
     return s;
   };
@@ -601,7 +600,7 @@ void test_inkling2_looped_family() {
                 tag + ".moe: MoE execution buffers + loop_msg[3] disjoint (" + ov + ")");
 
           // Verify wide MoE slicing > kMoePrefillSliceRows (16384).
-          check(mlay.moe_group_rows == std::min(R, os::kMoePrefillSliceRows),
+          check(mlay.moe_group_rows == std::min(R, kMoePrefillSliceRows),
                 tag + ".moe: non-MXFP4 compact MoE slices at kMoePrefillSliceRows");
           if (has_loop && !wide_kv) {
             check(alay.reuse_lm_dead_used && mlay.reuse_lm_dead_used,
@@ -632,7 +631,7 @@ void test_inkling2_looped_family() {
       const PrefillWorkspaceLayout a4_lay = verify_layout(
           make_inkling_spec(R, WorkspaceOpKind::moe, false, false, false, false, false, false),
           "inkling2_nvfp4_a4[R=" + std::to_string(R) + "]");
-      if (R > os::kMoeDefaultChunkRows) {
+      if (R > cuda::kMoeDefaultChunkRows) {
         check(bf16_lay.total_bytes > a4_lay.total_bytes,
               "NVFP4 whole-pass bf16 stage exceeds sm_120a FP4 plane stage past 256 rows at R=" + std::to_string(R));
       } else {
@@ -801,7 +800,7 @@ void test_moe_pair_widths() {
                         {"gateless, staged, no latent", 3072, 0, 4096, true, true},
                         {"gateless, latent wider than inter", 3072, 768, 512, true, false}};
   for (const Case& c : cases) {
-    os::MoePairWidths w;
+    MoePairWidths w;
     w.take(c.hidden, c.latent, c.inter, c.gateless, c.stages_up);
     const uint64_t raw = uint64_t(c.gateless ? c.inter : 2 * c.inter), out = uint64_t(c.latent ? c.latent : c.hidden);
     PrefillWorkspaceSpec s;
@@ -810,13 +809,14 @@ void test_moe_pair_widths() {
     s.moe_stage.hidden = c.hidden, s.moe_stage.moe_inter = c.inter, s.moe_stage.moe_topk = K;
     s.moe_stage.moe_pass = true;
     s.op_moe_experts = s.moe_experts;
+    s.gemm_scratch = gemm_scratch;
     for (int R : {1, 15, 16, 17, 40, 56, 57, 256, 257, 8192, 16384, 16400}) {
       const std::string tag = std::string(c.name) + ", " + std::to_string(R) + " rows";
-      check(os::moe_pair_floats(R, K, w, false) == uint64_t(R) * K * std::max(raw, out),
+      check(moe_pair_floats(R, K, w, false) == uint64_t(R) * K * std::max(raw, out),
             tag + ": a round's set holds raw rows at any width");
-      const uint64_t pass = os::moe_pair_floats(R, K, w, true);
-      check(pass <= os::moe_pair_floats(R, K, w, false), tag + ": a pass's set within a round's");
-      check(os::moe_activation_bytes(R, K, c.inter, w, false) == uint64_t(R) * K * c.inter * sizeof(float),
+      const uint64_t pass = moe_pair_floats(R, K, w, true);
+      check(pass <= moe_pair_floats(R, K, w, false), tag + ": a pass's set within a round's");
+      check(moe_activation_bytes(R, K, c.inter, w, false) == uint64_t(R) * K * c.inter * sizeof(float),
             tag + ": a round keeps float32 activations at any width");
       uint64_t most = 0, activations = 0;
       for (int rows = 1; rows <= R; ++rows) {
@@ -831,14 +831,14 @@ void test_moe_pair_widths() {
         }
       }
       check(pass == most, tag + ": a pass's set is the most a slice of it writes");
-      check(os::moe_activation_bytes(R, K, c.inter, w, true) == activations,
+      check(moe_activation_bytes(R, K, c.inter, w, true) == activations,
             tag + ": the larger of staged rows and a narrow float32 tail");
       for (const WorkspaceOpKind kind : {WorkspaceOpKind::generic, WorkspaceOpKind::moe}) {
         s.rows = R, s.kind = kind;
         const PrefillWorkspaceLayout lay = cuda::layout_prefill_workspace(s);
-        check(lay.moe_gu.bytes >= os::moe_pair_floats(lay.moe_group_rows, K, w, true) * sizeof(float),
+        check(lay.moe_gu.bytes >= moe_pair_floats(lay.moe_group_rows, K, w, true) * sizeof(float),
               tag + ": the carve holds its slice's pairs");
-        const uint64_t slice_bytes = os::moe_activation_bytes(lay.moe_group_rows, K, c.inter, w, true);
+        const uint64_t slice_bytes = moe_activation_bytes(lay.moe_group_rows, K, c.inter, w, true);
         check(lay.moe_act.bytes == WorkspaceCursor::align256(slice_bytes),
               tag + ": the carve holds the activations for one slice");
       }
@@ -854,15 +854,15 @@ void test_moe_pair_widths() {
     }
   }
   // Blocks of a model together: the widest of each width, raw rows wherever one block writes them.
-  os::MoePairWidths both;
+  MoePairWidths both;
   both.take(3072, 768, 4096, true, true);
   both.take(3072, 0, 704, false, false);
   check(both.out == 3072 && both.up == 4096 && both.pass_up == 1408, "a staged block beside a gated one");
-  check(os::moe_activation_bytes(256, K, 4096, both, true) == 256 * K * 4096 * sizeof(float),
+  check(moe_activation_bytes(256, K, 4096, both, true) == 256 * K * 4096 * sizeof(float),
         "a mixed set of blocks keeps the full activation width");
   bool refused = false;
   try {
-    os::moe_pair_floats(17, K, os::MoePairWidths{}, true);
+    moe_pair_floats(17, K, MoePairWidths{}, true);
   } catch (const std::logic_error&) {
     refused = true;
   }

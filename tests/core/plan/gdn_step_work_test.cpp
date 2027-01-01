@@ -1,10 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Pure-CPU tests: core's sizing of a gated delta product (u = updates delta steps a token).  The packed scan of a
-// prefill pass holds one query and u keys a token, and ExactStepWorkModel prices a block with q, k and v projected
-// apart (qkv -1) by their bytes, its convolution's channels at u and its round's launches: the fused round's at one
-// update, the split ones' at more, or with the gate before the norm or a norm per head (which the fused round
-// declines).
-#include "core/interfaces/gdn_sizing.h"
+// Pure-CPU tests: ExactStepWorkModel's round of a gated delta product (u = updates delta steps a token).  A block with
+// q, k and v projected apart (qkv -1) is priced by their bytes, its convolution's channels at u and its round's
+// launches: the fused round's at one update, the split ones' at more, or with the gate before the norm or a norm per
+// head (which the fused round declines).
 #include "core/plan/step_work.h"
 #include "tests/common/check.h"
 
@@ -16,17 +14,7 @@
 
 namespace {
 
-namespace op_sizing = flyx::interfaces::op_sizing;
 using flyx::plan::ExactStepWorkModel;
-
-// The packed scan of a fused prefill pass at several updates a token: one bf16 query and as many bf16 keys a token.
-void test_packed_layout() {
-  for (const int rows : {64, 65, 512, 4096}) {
-    const uint64_t kd = 4 * 128;
-    const auto p = op_sizing::gdp_packed_layout(rows, 4, 4, 128, 64, 3);
-    check(p.k - p.q == rows * kd / 2 && p.beta - p.k == 3 * rows * kd / 2, "one bf16 query, three bf16 keys a token");
-  }
-}
 
 // A model of one GDN block, every weight a tensor of the given bytes.
 struct GdnModel {
@@ -133,7 +121,6 @@ void test_step_work() {
 }  // namespace
 
 int main() {
-  test_packed_layout();
   test_step_work();
-  return flyx::test::finish("gdn_sizing_test");
+  return flyx::test::finish("gdn_step_work_test");
 }

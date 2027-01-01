@@ -19,7 +19,7 @@
 #include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/regions/paged_gather.h"
 #include "backends/cuda/regions/paged_pass_gather.h"
-#include "core/interfaces/op_sizing.h"
+#include "backends/cuda/runtime/prefill_workspace_layout.h"
 #include "ops/dtype/ggml.h"
 
 namespace flyx::optest {
@@ -1122,9 +1122,9 @@ void relu2_mxfp8_pass_case(int E, int top_k, int H, int I, int rows, int tile, f
   const ExpertRun run = result();
   // The unfused down GEMM staged all rows in one chunk. Save its codes and exponents before the
   // narrow passes reuse the scratch. The read margin, unused capacity and a guard must stay untouched.
-  interfaces::op_sizing::MoePairWidths widths{};
+  MoePairWidths widths{};
   widths.take(H, 0, I, /*gateless=*/true, /*stages_up=*/true);
-  const size_t capacity = interfaces::op_sizing::moe_activation_bytes(rows, top_k, I, widths, /*prefill=*/true);
+  const size_t capacity = moe_activation_bytes(rows, top_k, I, widths, /*prefill=*/true);
   const size_t codes = size_t(M) * I, scales = codes / 32;
   if (capacity < codes + scales + 20) throw std::logic_error("MXFP8 activation buffer lacks its read margin");
   std::vector<uint8_t> staged(capacity + 32, 0xff), got(staged.size());

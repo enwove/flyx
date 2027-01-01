@@ -644,9 +644,9 @@ struct RowBufs {
                               // the rows' mixed residual, the first of which moe_guess_scores reads (hidden floats
                               // a row, up to FLYX_MAX_ROWS rows)
   // moe_act: float32 activations or staged inputs for down (bf16, Q8 or MXFP8). A pass reserves the space
-  // op_sizing::moe_activation_bytes gives them, including the float32 tail of a staged pass.
+  // moe_activation_bytes gives them, including the float32 tail of a staged pass.
   // moe_gu: the pairs' raw gate|up rows, then the experts' output rows (MoeScratch::down_buf); moe_gu_floats its size
-  // (op_sizing::moe_pair_floats), against which moe_layer checks what it is about to write
+  // (moe_pair_floats), against which moe_layer checks what it is about to write
   float *moe_w = nullptr, *moe_gu = nullptr, *moe_act = nullptr;
   size_t moe_gu_floats = 0;
   // A round's shared expert's gate|up rows where it runs beside the router, whose logits are in proj
@@ -670,9 +670,6 @@ struct RowBufs {
   float* gdp_out = nullptr;
 };
 
-// RowBufs::lora_part: the slices' sums of lora_down_rows (an adapter's first product) for up to these rows, which it
-// may split over K (more rows: each block every slice, the same bits).
-constexpr int kLoraEarlyRows = flyx::interfaces::op_sizing::kLoraEarlyRows;
 // Widths of the row buffers (floats per row), from the blocks (runtime/state.cpp).
 struct RowNeeds {
   int proj = 0, act = 0, gdn_o = 0, q = 0;  // projections, activations, GDN output, attention queries
@@ -706,7 +703,7 @@ struct RowNeeds {
   int rel_q = 0, max_rel_nh = 0, max_rel_extent = 0, sink = 0, kv_dim = 0, kv_dyn = 0;
   size_t pending_post_conv_weights = 0;
   int moe_experts = 0, moe_topk = 0, moe_inter = 0;
-  flyx::interfaces::op_sizing::MoePairWidths moe_pair{};  // what a routed pair writes to RowBufs::moe_gu
+  MoePairWidths moe_pair{};  // what a routed pair writes to RowBufs::moe_gu
   int shared_proj = 0;  // a shared expert's gate|up rows beside the router (RowBufs::shared_proj; side_ahead)
   // The sliding-window caches a pass ring takes (window_pass_ring_caches), in the state table's order.
   std::vector<PassRingCache> pass_rings;

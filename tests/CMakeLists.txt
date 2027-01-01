@@ -290,9 +290,9 @@ flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 # The room the end of a unified load leaves its committed sessions, and the device ledger set from it (no model).
 flyx_add_unit_test(session_room_test core/plan/session_room_test.cpp)
 flyx_register_test(session_room session_room_test)
-# A gated delta product's prefill scratch, workspace and round work at three updates a token (no model, no GPU).
-flyx_add_unit_test(gdn_sizing_test core/plan/gdn_sizing_test.cpp)
-flyx_register_test(gdn_sizing gdn_sizing_test)
+# A gated delta product's round work at one and three updates a token (no model, no GPU).
+flyx_add_unit_test(gdn_step_work_test core/plan/gdn_step_work_test.cpp)
+flyx_register_test(gdn_step_work gdn_step_work_test)
 flyx_add_unit_test(prefill_passes_test core/plan/prefill_passes_test.cpp)
 flyx_add_unit_test(prefill_checkpoints_test core/exec/prefill_checkpoints_test.cpp)
 flyx_add_unit_test(prefill_pricing_test core/plan/prefill_pricing_test.cpp)

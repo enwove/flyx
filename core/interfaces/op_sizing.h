@@ -1,11 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Shared sizing contracts between core/, models/, and backends/ (plain C++, no vendor headers).
-//
-//   1. Architecture and state geometry: alignment, element and dense tensor bytes, MoE expected touch share,
-//      K/V exact & 2..4-bit Strata draft layouts, and sliding-window ring geometry.
-//   2. Sizes of the buffers the CUDA backend's kernels stage their inputs and partial sums in, which its workspaces
-//      are laid out from (backends/cuda/runtime/prefill_workspace_layout.h).  No manifest states them: a step's
-//      workspace is the backend's to say (flyx_backend_api::prefill_step_workspaces).
+// Shared sizing contracts between core/, models/, and backends/ (plain C++, no vendor headers): alignment, element and
+// dense tensor bytes, MoE expected touch share, K/V exact and 2..4-bit Strata draft layouts, sliding-window ring
+// geometry, and the rows a prompt pass's MoE slices and drafter context take.  The buffers a step's kernels run in are
+// not here: a step's workspace is the backend's to say (flyx_backend_api::prefill_step_workspaces).
 #pragma once
 
 #include <algorithm>
@@ -19,18 +16,11 @@
 
 namespace flyx::interfaces::op_sizing {
 
-// =================================================================================================
-// Part 1 — Pure architecture & state geometry
-// =================================================================================================
-
 constexpr uint64_t kBufferAlignBytes = 256;
-constexpr uint64_t kFloatAlignElems = kBufferAlignBytes / sizeof(float);  // 64 floats = 256 bytes
 
 constexpr uint64_t align_up(uint64_t value, uint64_t align) {
   return align > 0 ? (value + align - 1) / align * align : value;
 }
-
-constexpr int round_up_64(int k) { return k > 0 ? (k + 63) / 64 * 64 : 0; }
 
 // ---- Element & dense tensor sizing from flyx_dtype ----------------------------------------------
 
@@ -236,216 +226,14 @@ inline int64_t kv_ring_slot_of(int64_t pos, int64_t ring_slots, int64_t sink = 0
   return base + (pos - sink) % period;
 }
 
-// =================================================================================================
-// Part 2 — Staging buffers of the backend's kernels
-// =================================================================================================
+// ---- Rows of a prompt pass ------------------------------------------------------------------------
 
-// Split-K partial sums for >16-row Q8 prefill GEMMs: 6 Mi floats = 24 MiB.
-constexpr uint64_t kQ8PrefillPartsFloats = uint64_t(6) << 20;
-// MoE staging & task invariants shared with backends/cuda/runtime/prefill_workspace_layout.h.
-constexpr int kMoeA4Terms = 2;
-constexpr uint64_t kMoeTaskBytes = 3 * sizeof(int32_t);  // struct MoeTask { int expert, p0, nb; }
-constexpr int kMoeTaskClasses = 3;
-constexpr int kMoeDefaultChunkRows = 256;
 constexpr int kMoePrefillSliceRows = 16384;
 // The slices a prompt pass of `rows` rows runs its MoE in: kMoePrefillSliceRows rows each, but MXFP4 experts' passes
 // and rounds in one (the backend's prefill_moe_rows).
 constexpr int moe_prefill_slices(int rows, bool prefill, bool mxfp4) {
   return prefill && !mxfp4 && rows > kMoePrefillSliceRows ? (rows + kMoePrefillSliceRows - 1) / kMoePrefillSliceRows
                                                           : 1;
-}
-// Max rows for LoRA split-K down-projection partial sums (matches CUDA kLoraEarlyRows).
-constexpr int kLoraEarlyRows = 128;
-// Loop control Q/K/V controller count.
-constexpr int kLoopControlGates = 3;
-
-namespace detail {
-constexpr uint64_t kQ8PrefillTiles = 4096;
-constexpr uint64_t kRoundPartsColumns = 36864;  // at least: a round's widest layer has its own
-constexpr uint64_t kSideStreamColumns = 2048;
-constexpr int kPrefillAttentionSplits = 8;
-constexpr int kRoundAttentionSplits = 64;
-constexpr int kQsaDecodeSplits = 32;
-constexpr int kLoraSliceK = 256;
-
-// Stride in bf16 elements between the 3 skinny-GEMM planes when placed first in scratch.
-inline uint64_t gemm_plane_gap_elems(int k) {
-  constexpr uint64_t kLeast = uint64_t(512) << 10;
-  constexpr uint64_t kStep = uint64_t(256) << 10;
-  const uint64_t rows16 = uint64_t(FLYX_MAX_ROWS) * uint64_t(std::max(k, 0)) * sizeof(uint16_t);
-  return std::max(kLeast, align_up(rows16, kStep)) / sizeof(uint16_t);
-}
-}  // namespace detail
-
-// ---- GEMM staging scratch -----------------------------------------------------------------------
-
-// Exact 256-aligned size of GEMM staging scratch (handles both >16-row prefill and <=16-row decode).
-// round_columns: a round's widest layer, its head aside (ScratchRoom::columns; 0: a prompt pass's scratch).
-inline uint64_t gemm_scratch_bytes(int rows, int k_max, bool q8_parts = true, bool f32_rows = false,
-                                   bool need_glu = false, bool need_q4 = false, bool planes_staged = true,
-                                   uint64_t planes_at = 0, int round_columns = 0) {
-  if (rows <= 0 || k_max <= 0) return 0;
-  const uint64_t split_columns = std::max(detail::kRoundPartsColumns, align_up(uint64_t(round_columns), 8));
-  const uint64_t km = uint64_t(std::max(64, round_up_64(k_max)));
-  const uint64_t r = uint64_t(rows);
-  const uint64_t planes_rows = std::min<uint64_t>(r, FLYX_MAX_ROWS);
-
-  struct Cursor {
-    uint64_t at = 0;
-    void take(uint64_t count, uint64_t elem_bytes, uint64_t align) {
-      at = align_up(at, align);
-      at += count * elem_bytes;
-    }
-  };
-
-  Cursor c{0};
-  const bool first = !planes_staged;
-  const uint64_t planes_gap = first ? 0 : planes_rows * km;
-  const uint64_t planes_elems = 2 * (first ? detail::gemm_plane_gap_elems(int(km)) : planes_gap) + planes_rows * km;
-  if (first) {
-    c.at += planes_at;
-    c.take(planes_elems, sizeof(uint16_t), kBufferAlignBytes);
-  }
-  c.take(align_up(std::max<uint64_t>(r, FLYX_MAX_ROWS), 4), sizeof(float), 16);
-  c.take(split_columns / 8, sizeof(int32_t), 16);
-  if (rows > FLYX_MAX_ROWS && q8_parts) c.take(detail::kQ8PrefillTiles, sizeof(int32_t), 16);
-  if (q8_parts) c.take(detail::kSideStreamColumns / 8, sizeof(int32_t), 16);
-  const uint64_t work = align_up(c.at, kBufferAlignBytes);
-
-  // Branch 1: 8-bit block-weight staging + either >16-row q8_parts OR <=16-row round staging.
-  Cursor cq{work};
-  const uint64_t q8_elems = std::max<uint64_t>(r, FLYX_MAX_ROWS) * km;
-  cq.take(q8_elems, sizeof(int8_t), kBufferAlignBytes);
-  cq.take(q8_elems / 32, sizeof(float), 16);
-  const uint64_t q_tail = align_up(cq.at, kBufferAlignBytes);
-
-  Cursor cb{q_tail};
-  if (rows > FLYX_MAX_ROWS && q8_parts) cb.take(kQ8PrefillPartsFloats, sizeof(float), kBufferAlignBytes);
-
-  Cursor ca{q_tail};
-  if (!first) ca.take(planes_elems, sizeof(uint16_t), kBufferAlignBytes);
-  const uint64_t pairs_elems = uint64_t(rows < 8 ? 2 * rows : FLYX_MAX_ROWS) * km;
-  ca.take(pairs_elems, sizeof(uint16_t), kBufferAlignBytes);
-  ca.take(km, sizeof(float), 16);                                   // q8_sums
-  ca.take(uint64_t(FLYX_MAX_ROWS) * km / 32, sizeof(float), 256);   // q8_glu_scale
-  ca.take(km, sizeof(float), 256);                                  // q8_glu_sums
-  ca.take(uint64_t(FLYX_MAX_ROWS) * km, sizeof(int8_t), 256);       // q8_glu
-  if (q8_parts) {
-    ca.take(uint64_t(4) * FLYX_MAX_ROWS * split_columns, sizeof(float), kBufferAlignBytes);
-    ca.take(uint64_t(4) * FLYX_MAX_ROWS * detail::kSideStreamColumns, sizeof(float), kBufferAlignBytes);
-  }
-  uint64_t end = std::max(cb.at, ca.at);
-
-  // Branch 2: >16-row bf16 / NVFP4 / non-Q8 block staging.
-  if (rows > FLYX_MAX_ROWS) {
-    const uint64_t abuf_elems = r * km;
-    Cursor cc{work};
-    cc.take(abuf_elems, sizeof(uint16_t), kBufferAlignBytes);
-    const uint64_t c_tail = align_up(cc.at, kBufferAlignBytes);
-    Cursor cblk{c_tail};
-    cblk.take(abuf_elems / 16, sizeof(float), 16);  // run_sums
-    Cursor cfp{c_tail};
-    if (need_q4 || f32_rows) {
-      cfp.take(abuf_elems / 2, sizeof(uint8_t), kBufferAlignBytes);
-      cfp.take(abuf_elems / 16, sizeof(uint8_t), kBufferAlignBytes);
-      cfp.take(r, sizeof(float), kBufferAlignBytes);
-    }
-    if (need_glu || f32_rows) cfp.take(abuf_elems, sizeof(uint16_t), kBufferAlignBytes);
-    if (f32_rows) {
-      cfp.take(abuf_elems, sizeof(float), kBufferAlignBytes);
-      cfp.take(r, sizeof(float), kBufferAlignBytes);
-    }
-    end = std::max(end, std::max(cblk.at, cfp.at));
-  }
-  return align_up(end, kBufferAlignBytes);
-}
-
-// ---- Attention & loop control primitives -------------------------------------------------------
-
-inline uint64_t attention_partial_floats(int rows, int n_heads, int head_dim, int splits) {
-  if (rows <= 0 || n_heads <= 0 || head_dim <= 0 || splits <= 0) return 0;
-  return uint64_t(rows) * uint64_t(n_heads) * uint64_t(splits) * uint64_t(head_dim + 2);
-}
-
-// LoRA down-projection split-K partial buffer floats.
-inline int lora_down_part_floats(int n, int k, int rows = 1) {
-  if (n <= 0 || k <= 0 || rows <= 0) return 0;
-  return ((k + detail::kLoraSliceK - 1) / detail::kLoraSliceK) * n * rows;
-}
-
-inline uint64_t loop_control_row_floats(int loop_rank) {
-  return loop_rank > 0 ? 2ull * uint64_t(loop_rank) + 2ull : 0;
-}
-
-// ---- MoE staging & task primitives --------------------------------------------------------------
-
-// NVFP4 W4A4 two-term input plane staging.
-inline uint64_t moe_a4_stage_bytes(int rows, int k) {
-  if (rows <= 0 || k <= 0) return 0;
-  const uint64_t codes = uint64_t(kMoeA4Terms) * uint64_t(rows) * uint64_t(k / 2);
-  const uint64_t scales = uint64_t(kMoeA4Terms) * uint64_t(rows) * uint64_t(k / 16);
-  return align_up(codes, kBufferAlignBytes) + align_up(scales, kBufferAlignBytes) + uint64_t(rows) * sizeof(float);
-}
-
-// Upper bound for compacted MoE tasks over `pairs` (row, expert) pairs and `n_experts` on any GPU.
-inline uint64_t moe_task_room_bound(int pairs, int n_experts) {
-  if (pairs <= 0) return 0;
-  const int k_max = std::min(n_experts, pairs);
-  const int tasks_of_32 = std::min(4 * k_max, pairs / 32 + k_max);
-  const int tasks_of_128 = pairs / 128 + std::min(n_experts, pairs / 113);
-  return uint64_t(std::max(pairs, tasks_of_32 + tasks_of_128));
-}
-
-// The float32 rows a routed pair writes to the buffer its experts' gate|up GEMM and their down GEMM take in turn
-// (CUDA's RowBufs::moe_gu, MoeScratch::down_buf), the widest over a model's MoE blocks.
-struct MoePairWidths {
-  int out = 0;      // the experts' output: hidden, or a latent block's latent
-  int up = 0;       // the raw gate|up rows: gate and up, or gateless experts' up alone
-  int pass_up = 0;  // those of a prefill pass of more than FLYX_MAX_ROWS rows
-
-  // One MoE block's.  stages_up: every such pass of its gate|up GEMM writes the activations in 8 bits to the
-  // activations' buffer (CUDA's MoeRun::act8_pass), no raw row.
-  void take(int hidden, int latent, int inter, bool gateless, bool stages_up) {
-    const int cols = gateless ? inter : 2 * inter;
-    out = std::max(out, latent > 0 ? latent : hidden);
-    up = std::max(up, cols);
-    if (!stages_up) pass_up = std::max(pass_up, cols);
-  }
-};
-
-// The floats of that buffer for `rows` rows: what the backend carves for it.  A round
-// writes raw gate|up rows at any width; a prefill pass counts them at up to FLYX_MAX_ROWS rows whatever pass_up is, as
-// a pass or a last slice so narrow stages none.
-inline uint64_t moe_pair_floats(int rows, int top_k, const MoePairWidths& w, bool prefill) {
-  if (rows <= 0 || top_k <= 0) return 0;
-  if (w.out <= 0 || w.up <= 0 || w.pass_up < 0 || w.pass_up > w.up)
-    throw std::logic_error("moe_pair_floats: the widths of no MoE block");
-  const uint64_t r = uint64_t(rows), narrow = uint64_t(std::min(rows, FLYX_MAX_ROWS));
-  const uint64_t up = prefill ? std::max(r * uint64_t(w.pass_up), narrow * uint64_t(w.up)) : r * uint64_t(w.up);
-  return uint64_t(top_k) * std::max(r * uint64_t(w.out), up);
-}
-
-// Where every up projection stages the down input, wide slices write one byte a value and one scale per 32
-// values. Reserve the larger of Q8's float scales and MXFP8's byte scales with the down pass's 20-byte read
-// margin. A final slice of up to FLYX_MAX_ROWS can still write float32 activations into the same buffer.
-inline uint64_t moe_activation_bytes(int rows, int top_k, int inter, const MoePairWidths& w, bool prefill) {
-  if (rows <= 0 || top_k <= 0 || inter <= 0) return 0;
-  const uint64_t row = uint64_t(top_k) * uint64_t(inter);
-  const uint64_t values = uint64_t(rows) * row;
-  if (!prefill || w.pass_up || rows <= FLYX_MAX_ROWS) return values * sizeof(float);
-  const uint64_t groups = (values + 31) / 32;
-  const uint64_t staged = values + std::max(groups * sizeof(float), groups + 20);
-  return std::max(staged, FLYX_MAX_ROWS * row * sizeof(float));
-}
-
-// ---- Rows of an indexer and of a drafter's context --------------------------------------------
-
-// The scores an indexer's selection keeps for `tile` rows at once over `positions` positions in groups of `group` (a
-// DSA indexer's: group 1): a float a group and row, every row `positions / group + 1` apart (the CUDA backend's
-// stride, the groups a full cache holds and one).  A 64-row tile at 128K positions and group 1: 32 MiB.
-inline uint64_t index_score_floats(int tile, int positions, int group) {
-  if (tile <= 0 || positions < 0 || group <= 0) return 0;
-  return uint64_t(tile) * (uint64_t(positions) / uint64_t(group) + 1);
 }
 
 // The rows at the end of a prefill pass (a chunk of `pass_rows`) a sliding block drafter's context runs on, beside a

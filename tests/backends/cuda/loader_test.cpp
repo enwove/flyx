@@ -30,6 +30,7 @@
 
 #include "backends/common/packed_rows.h"
 #include "backends/cuda/kernels/block_layout.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/loader/expert_planes.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
@@ -51,7 +52,6 @@
 #include "core/exec/step_workspaces.h"
 #include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/atomic_file.h"
-#include "core/interfaces/gdn_sizing.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
@@ -914,16 +914,13 @@ void scratch_group_room() {
 }
 
 // A round's scratch holds the partial sums and counters of the model's widest layer in one launch
-// (ScratchRoom::columns), and the core sizes it to the byte (op_sizing::gemm_scratch_bytes).
+// (ScratchRoom::columns).
 void scratch_round_columns() {
-  namespace os = flyx::interfaces::op_sizing;
   for (int k_max : {4608, 17408})
     for (int columns : {0, 34816, 39936, 53250}) {
       ScratchRoom room;
       room.columns = columns;
       const size_t bytes = scratch_bytes(16, k_max, true, false, false, false, kPlanesStaged, room);
-      require(bytes == os::gemm_scratch_bytes(16, k_max, true, false, false, false, true, 0, columns),
-              "a round's scratch is what the core sized for its widest layer");
       unsigned char* base = reinterpret_cast<unsigned char*>(uintptr_t(1) << 40);
       const Scratch s = scratch_carve(base, bytes, 16, k_max, true, false, false, false, kPlanesStaged, room);
       require(s.round_count_cap * 8 >= size_t(columns) && s.round_parts_cap == 4 * 16 * 8 * s.round_count_cap,
@@ -2181,7 +2178,6 @@ void variable_rank_adapters_sizing() {
     const as::UploadedRanks r = as::uploaded_ranks(flyx_model_desc{}, x);
     return a.in_rank == r.in && a.out_rank == r.out && a.max_rank == r.max;
   };
-  using flyx::interfaces::op_sizing::lora_down_part_floats;
 
   auto mk = [](int r, float s) { return flyx_lora{r > 0 ? 1 : -1, r > 0 ? 2 : -1, r, s, -1, -1, 0, 0}; };
 
@@ -4846,7 +4842,7 @@ void generic_prefill_hc_ple_slots() {
 }
 
 // Layer-major carried prefill buffers sized by enclosing_rows (not lm.slots * sub_rows) with first_row indexing, plus
-// GdnBufs::o_v() BF16 T/A sizing matching op_sizing::gdn_prefill_floats.  Host-only.
+// GdnBufs::o_v() BF16 T/A sizing and a gated delta product's packed set.  Host-only.
 void layer_major_carried_enclosing_rows() {
   auto align256 = [](size_t x) { return (x + 255) / 256 * 256; };
   constexpr int H = 2048, C = 4, sub_rows = 8192;
@@ -4959,7 +4955,10 @@ void layer_major_carried_enclosing_rows() {
   for (const int rows : {1, 64, 8192, 16384}) {
     const GdnBufs ps = GdnBufs::pseudo(std::max(rows, gdn_chunk_rows()), gd3);
     const int rg = std::max(rows, gdn_chunk_rows());
-    const auto packed = interfaces::op_sizing::gdp_packed_layout(rg, gd3.nk, gd3.nv, gd3.dk, gd3.dv, gd3.updates);
+    const GdpPackedLayout packed = gdp_packed_rows(ps);
+    const size_t kd = size_t(gd3.nk) * gd3.dk;
+    require(packed.k - packed.q == rg * kd / 2 && packed.beta - packed.k == 3 * rg * kd / 2,
+            "the packed scan holds one bf16 query and three bf16 keys a token");
     require(ps.d.updates == 1 && ps.rows_cap == 3 * rg && ps.o_v() == packed.v && packed.floats < ps.floats(),
             "the packed scan at three updates takes less than its float32 pseudo-rows");
   }

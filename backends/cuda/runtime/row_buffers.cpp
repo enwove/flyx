@@ -4,7 +4,9 @@
 
 #include "backends/cuda/block_weights.h"
 #include "backends/cuda/kernels/attention_prefill.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
+#include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/regions/paged_pass_gather.h"
 #include "backends/cuda/runtime/checked_size.h"
@@ -18,7 +20,6 @@
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/variants/attention_rows.h"
-#include "core/interfaces/gdn_sizing.h"
 #include "core/interfaces/op_sizing.h"
 #include "ops/sampling/sampling.h"
 
@@ -71,8 +72,9 @@ MoeStageSpec moe_stage_spec(const flyx_bmodel* m, int R, bool prefill) {
   for (const Block& blk : m->blocks)
     if (const auto* e = std::get_if<MoeBlock>(&blk)) s.stage_whole_pass = s.stage_whole_pass || stage_pass_block(*e);
   s.nvfp4_pass_bf16 = nvfp4_pass_stage_bf16(m, R);
-  const int mode = m->opt.kernels.moe_nvfp4;
-  s.nvfp4_pass_a4 = prefill && n.moe_nvfp4 && R > FLYX_MAX_ROWS && mode >= 1 && !s.nvfp4_pass_bf16;
+  if (prefill && n.moe_nvfp4 && R > FLYX_MAX_ROWS && m->opt.kernels.moe_nvfp4 >= 1 && !s.nvfp4_pass_bf16)
+    s.a4_bytes = std::max(moe_a4_fast_bytes(R, m->hidden, /*terms=*/2),
+                          moe_a4_fast_bytes(R * n.moe_topk, n.moe_inter, /*terms=*/2));
   s.moe_mmq_inputs = n.moe_mmq_inputs;
   return s;
 }
@@ -234,7 +236,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, const Tak
     }
     // The experts' scores moe_prefetch guesses from, then the mixed rows moe_guess_scores reads the first of.
     b->moe_guess = f(size_t(n.moe_experts) + size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(H));
-    b->moe_gu_floats = size_t(ws_sizing::moe_pair_floats(R, n.moe_topk, n.moe_pair, /*prefill=*/false));
+    b->moe_gu_floats = moe_pair_floats(R, n.moe_topk, n.moe_pair, /*prefill=*/false);
     b->moe_gu = f(b->moe_gu_floats);
     b->moe_act = f(size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter));
     b->moe_sc.pairs = static_cast<int*>(alloc(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
@@ -475,17 +477,6 @@ bool gdp_packs(const flyx_bmodel* m, const GdnDims& gd) {
   return gd.updates > 1 && m->opt.fusion && gdn_chunk_takes(gd.one_update());
 }
 
-static_assert(sizeof(MoeTask) == ws_sizing::kMoeTaskBytes, "MoeTask size must match op_sizing::kMoeTaskBytes");
-static_assert(kMoeTaskClasses == ws_sizing::kMoeTaskClasses, "kMoeTaskClasses must match op_sizing");
-static_assert(kLoopGates == ws_sizing::kLoopControlGates, "kLoopGates must match op_sizing");
-static_assert(kLoraEarlyRows == ws_sizing::kLoraEarlyRows, "kLoraEarlyRows must match op_sizing");
-static_assert(kQ8Tiles == ws_sizing::detail::kQ8PrefillTiles, "kQ8Tiles must match op_sizing");
-static_assert(8 * kRoundCounts == ws_sizing::detail::kRoundPartsColumns, "kRoundCounts must match op_sizing");
-static_assert(kSideColumns == ws_sizing::detail::kSideStreamColumns, "kSideColumns must match op_sizing");
-static_assert(kPrefillSplits == ws_sizing::detail::kPrefillAttentionSplits, "kPrefillSplits must match op_sizing");
-static_assert(kRoundSplits == ws_sizing::detail::kRoundAttentionSplits, "kRoundSplits must match op_sizing");
-static_assert(kQsaDecodeSplits == ws_sizing::detail::kQsaDecodeSplits, "kQsaDecodeSplits must match op_sizing");
-
 PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind,
                                                  bool is_global, bool has_loop, int moe_experts) {
   const RowNeeds& n = m->need;
@@ -533,6 +524,10 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   spec.is_global = is_global;
   spec.has_loop = has_loop;
   spec.op_moe_experts = moe_experts;
+  spec.gemm_scratch = [](const PrefillWorkspaceSpec& s, int rows, int k_max) {
+    return scratch_bytes(rows, k_max, s.q8, s.f32_rows, s.glu, s.f32_rows, kPlanesStaged);
+  };
+  if (n.max_loop_rank > 0) spec.loop_scratch_row_floats = kLoopGates * loop_row_floats(n.max_loop_rank);
 
   const int s_rows = prefill_scratch_rows(kind, R, n.mtp, n.hc_streams);
   decode_once_stage_need(m, s_rows, &spec.decode_once_codes_bytes, &spec.decode_once_scales_bytes);
@@ -540,7 +535,9 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
   if (kind == WorkspaceOpKind::moe || (kind == WorkspaceOpKind::generic && n.moe_experts > 0)) {
     const int mr = prefill_moe_rows(kind, R, n.moe_mxfp4);
     spec.moe_stage = moe_stage_spec(m, mr, /*prefill=*/true);
-    spec.moe_task_room = size_t(moe_task_room(m->opt.kernels.tuning, mr * n.moe_topk, n.moe_experts, mr));
+    spec.moe_tasks_bytes =
+        size_t(moe_task_room(m->opt.kernels.tuning, mr * n.moe_topk, n.moe_experts, mr)) * sizeof(MoeTask);
+    spec.moe_n_tasks_bytes = kMoeTaskClasses * sizeof(int);
   }
   if (kind == WorkspaceOpKind::rel_attn || kind == WorkspaceOpKind::generic) {
     spec.part_floats = prefill_part_floats(m, R, enclosing_rows);
@@ -549,8 +546,7 @@ PrefillWorkspaceSpec make_prefill_workspace_spec(const flyx_bmodel* m, int R, in
     const int Rg = std::max(R, gdn_chunk_rows());
     for (const GdnDims& gd : m->states.gdn) {
       if (gdp_packs(m, gd)) {
-        const size_t packed = ws_sizing::gdp_packed_layout(Rg, gd.nk, gd.nv, gd.dk, gd.dv, gd.updates).floats;
-        spec.gdp_pseudo_floats = std::max(spec.gdp_pseudo_floats, packed);
+        spec.gdp_pseudo_floats = std::max(spec.gdp_pseudo_floats, gdp_packed_rows(GdnBufs::pseudo(Rg, gd)).floats);
         continue;
       }
       const size_t set = GdnBufs::prefill(Rg, gd).floats();
@@ -584,7 +580,7 @@ void bind_prefill_workspace_layout(const flyx_bmodel* m, const PrefillWorkspaceS
     // inflates which kernels target blocks pick.
     if (spec.kind != WorkspaceOpKind::drafter_context && lay.scratch_rows > FLYX_MAX_ROWS && spec.target_k_max > 0) {
       const int target_km =
-          std::min(lay.scratch_k_max, std::max(64, int(ws_sizing::round_up_64(spec.target_k_max))));
+          std::min(lay.scratch_k_max, std::max(64, round_up_64(spec.target_k_max)));
       const size_t t_bytes = scratch_bytes(lay.scratch_rows, target_km, spec.q8, spec.f32_rows, spec.target_glu,
                                            spec.f32_rows, kPlanesStaged);
       const Scratch ts = scratch_carve(reinterpret_cast<void*>(256), t_bytes, lay.scratch_rows, target_km, spec.q8,
