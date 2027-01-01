@@ -370,9 +370,14 @@ void RoundChooser::quote_behind(const RoundChoice& ahead, const plan::FirstOutpu
   at->measure_lookup = (measure_due_ || ahead.measure_lookup) && !priced_.shared;
   at->lookup_chance = 0.0;
   if (lookup_on_) {
-    // The proposal is not made yet. Quote the fastest eligible width at the same expected yield used to pick it.
-    int widest = static_cast<int>(lookup_widths_->size()) - 1;
-    if (expects_new_match()) widest = lookup_limit(widest, 0, at->behind.ms);
+    // Even if every draft matches, result() can only confirm the lookup drafts, or the
+    // model's output (including its bonus token) up to the end of the shadow proposal.
+    int matched = 0;
+    if (ahead.lookup)
+      matched = std::min(confirmed_copy_, copied) + ahead.width;
+    else if (shadow_at_)
+      matched = std::min(confirmed_copy_, shadow_copied_) + std::min(static_cast<int>(shadow_.size()), ahead.width + 1);
+    const int widest = lookup_limit(static_cast<int>(lookup_widths_->size()) - 1, matched, at->behind.ms);
     if (widest < 0) return;
     at->lookup = lookup_quote(size_t(lookup_pick(widest, true)), true);
     const double gives = ahead.lookup ? copy_tokens(copied, ahead.width) : spec_.round_tokens(rated_as(ahead));

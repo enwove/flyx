@@ -542,6 +542,7 @@ void test_copy_entry() {
       take(seven->choice, seq.size() - source.size(), i == 2);
     }
     const size_t restart = seq.size();
+    int verified = 0;
     for (int expected : {-1, -1, 3, 3, 3, 7, 15}) {
       if (expected == 3) {
         std::vector<RoundCandidate> choices;
@@ -561,6 +562,11 @@ void test_copy_entry() {
       const RoundChoice r = c.next(seq, 0);
       check((r.lookup ? r.width : -1) == expected,
             "copy: first the cheap round, then only the widths the new continuation confirms");
+      if (r.lookup) {
+        verified += r.width;
+        if (verified < 7)
+          check(near(behind(c, r).lookup.ms, prices.front()), "copy: even a full round cannot yet qualify seven");
+      }
       take(r, 384 + seq.size() - restart);  // outside the local edit window
     }
   }
