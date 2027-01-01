@@ -117,7 +117,7 @@ RAW_PAGED_ALLOWED: dict[tuple[str, str], int] = {
     ("backends/cuda/runtime/paged/sparse_kv_fetcher.cpp", "cudaMemcpy"): 1,
     ("backends/cuda/runtime/paged/sparse_kv_fetcher.cpp", "cudaMemcpyAsync"): 2,
     ("backends/cuda/runtime/paged/sparse_kv_fetcher.cpp", "cudaStreamSynchronize"): 4,
-    ("backends/cuda/runtime/paged/step_executor.cpp", "cudaMemcpyAsync"): 2,
+    ("backends/cuda/runtime/paged/step_end.cpp", "cudaMemcpyAsync"): 2,
     ("backends/cuda/runtime/paged/step_executor.cpp", "cudaStreamSynchronize"): 7,
     ("backends/cuda/runtime/paged/step_pull.cpp", "cudaMemcpyAsync"): 1,
     ("backends/cuda/runtime/paged/step_pull.cpp", "cudaStreamSynchronize"): 3,

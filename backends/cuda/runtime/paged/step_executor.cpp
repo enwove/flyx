@@ -973,11 +973,9 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
     // in walk order as fit in stage_buf_ (greedy ring-capacity lookahead).
     pump_stage_queue(-1);
     if (!lists.pull_before_first.empty()) {
-      const auto tp0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      issue_pull_timed(lists.pull_before_first, pull_done_[pf_slot], record_events ? &timed_h2d_[0] : nullptr);
-      if (trace_enabled_) {
-        trace_before_first_.pull_enqueue_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+      {
+        const TraceTime timed(trace_enabled_ ? &trace_before_first_.pull_enqueue_ms : nullptr);
+        issue_pull_timed(lists.pull_before_first, pull_done_[pf_slot], record_events ? &timed_h2d_[0] : nullptr);
       }
       pull_pending_[pf_slot] = 1;
       pump_stage_queue(-1);
@@ -1013,6 +1011,28 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   current_step_ = 0;
 }
 
+void StepExecutor::bind_workspace(const StepEntry& step) {
+  const int ws_id = lists_->workspace_object;
+  const size_t arena_mapped = table_.stream_arena_mapped_bytes();
+  if (step.workspace_arena_offset > arena_mapped ||
+      step.workspace_bytes > arena_mapped - step.workspace_arena_offset) {
+    throw std::out_of_range("paged StepExecutor::begin_step: workspace arena range [" +
+                            std::to_string(step.workspace_arena_offset) + ", " +
+                            std::to_string(step.workspace_arena_offset + step.workspace_bytes) +
+                            ") exceeds mapped streaming arena (" + std::to_string(arena_mapped) + " B)");
+  }
+  if (table_.get(ws_id).mapped_bytes > 0) {
+    if (compute_stream_) CK(cudaStreamSynchronize(compute_stream_));
+    table_.unmap_device(ws_id, &stats_.vmm);
+  }
+  table_.bind_arena_range(ws_id, 0, step.workspace_bytes, step.workspace_arena_offset);
+  PassAcquisition ws_acq;
+  ws_acq.piece = {ws_id, 0, step.workspace_bytes, 0, step.workspace_arena_offset, -1};
+  ws_acq.step = tracking_step_;
+  ws_acq.target_step = tracking_step_;
+  pass_acquisitions_.push_back(ws_acq);
+}
+
 void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
   if (state_ != PassState::BetweenSteps) {
     throw std::logic_error("paged StepExecutor::begin_step: invalid state (expected BetweenSteps)");
@@ -1025,7 +1045,6 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
                            " (expected " + std::to_string(next_step_) + ")");
   }
 
-  const auto t_step0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   const auto& step = lists_->steps[step_index];
   // Ring slot owned by this step as issuer (its pull_for_next and its write-back/compute events live here).
   const size_t cur = slot_for_issuer(int64_t(step_index));
@@ -1034,15 +1053,12 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
   const bool record_events = time_events_ || trace_enabled_;
 
   try {
+    const TraceTime timed(traced(step_index, &StepTraceRow::begin_wall_ms));
     tracking_step_ = int(step_index);
     // Finalize any older write-back occupying this slot before reusing it (a write-back from ring_size_ steps ago).
     if (wb_pending_[cur]) {
-      const auto twb0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      const TraceTime timed_sync(traced(step_index, &StepTraceRow::wb_sync_ms));
       commit_pending_wb(cur);
-      if (trace_enabled_) {
-        trace_steps_[step_index].wb_sync_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - twb0).count();
-      }
     }
 
     // A ring slot from an older generation was already committed on reuse.
@@ -1061,38 +1077,14 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
           evict_bridge_->wait_evict_fences_for_range(compute_stream_, p.arena_offset, p.arena_offset + p.bytes);
     }
 
-    // 1. The step's workspace, at its place in the streaming arena.
-    const auto tws0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    if (lists_->workspace_object >= 0 && step.has_workspace()) {
-      const int ws_id = lists_->workspace_object;
-      const size_t arena_mapped = table_.stream_arena_mapped_bytes();
-      if (step.workspace_arena_offset > arena_mapped ||
-          step.workspace_bytes > arena_mapped - step.workspace_arena_offset) {
-        throw std::out_of_range("paged StepExecutor::begin_step: workspace arena range [" +
-                                std::to_string(step.workspace_arena_offset) + ", " +
-                                std::to_string(step.workspace_arena_offset + step.workspace_bytes) +
-                                ") exceeds mapped streaming arena (" + std::to_string(arena_mapped) + " B)");
-      }
-      if (table_.get(ws_id).mapped_bytes > 0) {
-        if (compute_stream_) CK(cudaStreamSynchronize(compute_stream_));
-        table_.unmap_device(ws_id, &stats_.vmm);
-      }
-      table_.bind_arena_range(ws_id, 0, step.workspace_bytes, step.workspace_arena_offset);
-      PassAcquisition ws_acq;
-      ws_acq.piece = {ws_id, 0, step.workspace_bytes, 0, step.workspace_arena_offset, -1};
-      ws_acq.step = tracking_step_;
-      ws_acq.target_step = tracking_step_;
-      pass_acquisitions_.push_back(ws_acq);
+    // 1. The step's workspace at its place in the streaming arena, and its write-only and lent pieces (zero H2D).
+    {
+      const TraceTime timed_map(traced(step_index, &StepTraceRow::ws_alloc_ms));
+      if (lists_->workspace_object >= 0 && step.has_workspace()) bind_workspace(step);
+      issue_allocate(step.allocate);
     }
 
-    // 2. Map write-only / lent pieces for this step (zero H2D).
-    issue_allocate(step.allocate);
-    if (trace_enabled_) {
-      trace_steps_[step_index].ws_alloc_ms +=
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tws0).count();
-    }
-
-    // 2b. This step's compute may write its allocate pieces and the ranges its write-back list names: mark both
+    // 2. This step's compute may write its allocate pieces and the ranges its write-back list names: mark both
     // dirty now, before compute runs, so the persistent-release guard in end_step sees real dirtiness even when
     // the write-back piece was omitted from the plan.
     for (const auto& p : step.allocate) {
@@ -1124,12 +1116,8 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
     // 3b. Reclaim staging ring space for any pull that already completed on copy_stream_ and keep staging
     // workers fed up to full ring capacity in walk order.
     {
-      const auto ts0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      const TraceTime timed_stage(traced(step_index, &StepTraceRow::stage_issue_ms));
       pump_stage_queue(int(step_index));
-      if (trace_enabled_) {
-        trace_steps_[step_index].stage_issue_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-      }
     }
 
     current_step_ = step_index;
@@ -1143,10 +1131,6 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
     }
 
     if (record_events) lanes_->backend.record_on(FenceStream::kCompute, timed_comp_[step_index].start);
-    if (trace_enabled_) {
-      trace_steps_[step_index].begin_wall_ms +=
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
-    }
   } catch (...) {
     state_ = PassState::Aborted;
     next_pull_pending_ = false;
@@ -1163,19 +1147,15 @@ void StepExecutor::issue_next_pull() {
   const size_t cur = slot_for_issuer(int64_t(step_index));
   const bool record_events = time_events_ || trace_enabled_;
   try {
-    const auto tpc0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    commit_pending_pull_clears(cur);
-    if (trace_enabled_) {
-      trace_steps_[step_index].pull_clear_sync_ms +=
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tpc0).count();
+    {
+      const TraceTime timed(traced(step_index, &StepTraceRow::pull_clear_sync_ms));
+      commit_pending_pull_clears(cur);
     }
-    const auto tp0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const int producer = fences_[step_index].pull_after_compute;
-    if (producer >= 0) lanes_->backend.wait_on(FenceStream::kH2DCritical, compute_done_step_[size_t(producer)]);
-    issue_pull_timed(step.pull_for_next, pull_done_[cur], record_events ? &timed_h2d_[step_index + 1] : nullptr);
-    if (trace_enabled_) {
-      trace_steps_[step_index].pull_enqueue_ms +=
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+    {
+      const TraceTime timed(traced(step_index, &StepTraceRow::pull_enqueue_ms));
+      const int producer = fences_[step_index].pull_after_compute;
+      if (producer >= 0) lanes_->backend.wait_on(FenceStream::kH2DCritical, compute_done_step_[size_t(producer)]);
+      issue_pull_timed(step.pull_for_next, pull_done_[cur], record_events ? &timed_h2d_[step_index + 1] : nullptr);
     }
     pull_pending_[cur] = 1;
     pump_stage_queue(int(step_index));
@@ -1183,283 +1163,6 @@ void StepExecutor::issue_next_pull() {
     state_ = PassState::Aborted;
     throw;
   }
-}
-
-void StepExecutor::end_step(size_t step_index) {
-  if (state_ != PassState::InStep) {
-    throw std::logic_error("paged StepExecutor::end_step: invalid state (expected InStep)");
-  }
-  if (!lists_ || step_index >= lists_->steps.size() || step_index != current_step_) {
-    throw std::logic_error("paged StepExecutor::end_step: step index does not match active step");
-  }
-
-  // Ensure any deferred pull_for_next is flushed before step exit (e.g. a step that had no compute launch hook).
-  if (next_pull_pending_) issue_next_pull();
-
-  const auto t_end0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  const auto& step = lists_->steps[step_index];
-  const size_t cur = slot_for_issuer(int64_t(step_index));
-  const bool record_events = time_events_ || trace_enabled_;
-
-  try {
-    if (record_events) {
-      lanes_->backend.record_on(FenceStream::kCompute, timed_comp_[step_index].end);
-      timed_comp_[step_index].recorded = true;
-    }
-
-    const bool has_wb = !step.write_back.empty();
-    const bool has_rel = !step.release.empty();
-    const bool has_hrel = !step.release_host.empty();
-    const bool has_ws = lists_->workspace_object >= 0 && step.has_workspace();
-
-    // Two-phase validation for write_back and release BEFORE enqueuing any D2H or mutating any binding/VA.
-    if (has_wb) {
-      for (const auto& p : step.write_back) {
-        if (p.object < 0) throw std::invalid_argument("paged StepExecutor::end_step: negative write_back object id");
-        const auto& rec = table_.get(p.object);
-        if (p.offset > rec.va_bytes || p.bytes > rec.va_bytes - p.offset) {
-          throw std::out_of_range("paged StepExecutor::end_step: write_back range exceeds VA for " + rec.name);
-        }
-        if (p.bytes > 0 && !table_.device_range_resident_or_bound(p.object, p.offset, p.bytes)) {
-          throw std::logic_error("paged StepExecutor::end_step: write_back device range is not mapped/bound for " +
-                                 rec.name);
-        }
-      }
-    }
-    if (has_rel) {
-      for (const auto& p : step.release) {
-        if (p.object < 0) throw std::invalid_argument("paged StepExecutor::end_step: negative release object id");
-        const auto& rec = table_.get(p.object);
-        if (p.offset > rec.va_bytes || p.bytes > rec.va_bytes - p.offset) {
-          throw std::out_of_range("paged StepExecutor::end_step: release range exceeds VA for " + rec.name);
-        }
-      }
-    }
-    if (has_hrel) {
-      for (const auto& p : step.release_host) {
-        if (p.object < 0)
-          throw std::invalid_argument("paged StepExecutor::end_step: negative release_host object id");
-        const auto& rec = table_.get(p.object);
-        if (p.offset > rec.va_bytes || p.bytes > rec.va_bytes - p.offset) {
-          throw std::out_of_range("paged StepExecutor::end_step: release_host range exceeds VA for " + rec.name);
-        }
-      }
-    }
-
-    // Acquire all host backing for write_back pieces BEFORE enqueuing any D2H copy.
-    if (has_wb) {
-      const auto tha0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      for (const auto& p : step.write_back) {
-        if (p.bytes == 0) continue;
-        try {
-          table_.ensure_host_backing_range(p.object, p.offset, p.bytes, &stats_.host_vmm);
-        } catch (const OutOfHostMemory&) {
-          const auto& rec = table_.get(p.object);
-          // Only spill transient write-backs (row_result / feature_tap) on live OS/WDDM pinned OOM;
-          // persistent objects and explicit zero-cap pool tests must still surface OutOfHostMemory.
-          if (rec.persistent || rec.has_host_backing() || rec.is_host_pageable()) throw;
-          (void)cudaGetLastError();
-          table_.ensure_host_backing_range(p.object, p.offset, p.bytes, HostTier::pageable, &stats_.host_vmm);
-        }
-      }
-      if (trace_enabled_) {
-        trace_steps_[step_index].end_host_alloc_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tha0).count();
-      }
-    }
-
-    if (fences_[step_index].record_compute) {
-      lanes_->backend.record_on(FenceStream::kCompute, compute_done_step_[step_index]);
-    }
-
-    if (has_wb) {
-      lanes_->backend.wait_on(FenceStream::kH2DCritical, compute_done_step_[step_index]);
-      if (record_events) lanes_->backend.record_on(FenceStream::kH2DCritical, timed_d2h_[step_index].start);
-      // begin_step retired this slot's previous write-back; never drop one still in its bounce.
-      if (wb_pending_[cur]) commit_pending_wb(cur);
-      pending_wb_[cur].clear();
-      uint64_t step_d2h_bytes = 0;
-      uint64_t step_d2h_ops = 0;
-      constexpr size_t kMaxAsyncWbSlotBytes = size_t(64) << 20;
-      size_t pageable_slot_need = 0;
-      for (const auto& p : step.write_back) {
-        if (p.bytes == 0) continue;
-        const auto& rec = table_.get(p.object);
-        if (rec.host_tier == HostTier::pageable && p.bytes <= kMaxAsyncWbSlotBytes) {
-          pageable_slot_need += (p.bytes + 255u) & ~size_t(255u);
-        }
-      }
-      const bool use_slot_bounce = (pageable_slot_need > 0 && pageable_slot_need <= kMaxAsyncWbSlotBytes);
-      uint8_t* wb_slot_buf = nullptr;
-      if (use_slot_bounce) {
-        try {
-          wb_slot_buf = transfer_engine_->ensure_wb_bounce_slot(cur, pageable_slot_need);
-        } catch (const OutOfHostMemory&) {
-          (void)cudaGetLastError();
-          wb_slot_buf = nullptr;
-        }
-      }
-      size_t wb_bounce_off = 0;
-      for (const auto& p : step.write_back) {
-        if (p.bytes == 0) continue;
-        const auto& rec = table_.get(p.object);
-        const uint8_t* dev_src = table_.current_device_ptr(p.object, p.offset, p.bytes);
-        if (rec.host_tier == HostTier::pageable) {
-          if (wb_slot_buf && p.bytes <= kMaxAsyncWbSlotBytes) {
-            uint8_t* const bptr = wb_slot_buf + wb_bounce_off;
-            wb_bounce_off += (p.bytes + 255u) & ~size_t(255u);
-            CK(cudaMemcpyAsync(bptr, dev_src, p.bytes, cudaMemcpyDeviceToHost, copy_stream_));
-            pending_wb_[cur].push_back({p.object, p.offset, p.bytes, bptr});
-          } else {
-            copy_d2h_host_aware(*transfer_engine_, rec.host_ptr() + p.offset, HostTier::pageable, dev_src, p.bytes, copy_stream_);
-            table_.add_host_valid_range(p.object, p.offset, p.bytes);
-            table_.clear_dirty_range(p.object, p.offset, p.bytes);
-          }
-        } else {
-          CK(cudaMemcpyAsync(rec.host_ptr() + p.offset, dev_src, p.bytes, cudaMemcpyDeviceToHost, copy_stream_));
-          pending_wb_[cur].push_back({p.object, p.offset, p.bytes, nullptr});
-        }
-        stats_.d2h_bytes += p.bytes;
-        step_d2h_bytes += p.bytes;
-        ++step_d2h_ops;
-      }
-      if (record_events) {
-        lanes_->backend.record_on(FenceStream::kH2DCritical, timed_d2h_[step_index].end);
-        timed_d2h_[step_index].recorded = true;
-      }
-      if (trace_enabled_) {
-        trace_steps_[step_index].d2h_bytes += step_d2h_bytes;
-        trace_steps_[step_index].d2h_ops += step_d2h_ops;
-      }
-      if (!pending_wb_[cur].empty()) {
-        for (const auto& wb : pending_wb_[cur]) wb_inflight_bytes_ += wb.bytes;
-        lanes_->backend.record_on(FenceStream::kH2DCritical, wb_done_[cur]);
-        wb_pending_[cur] = 1;
-      }
-    }
-
-    if (has_rel || has_ws) {
-      const bool has_vmm_release = std::any_of(step.release.begin(), step.release.end(), [](const StepPiece& p) {
-        return p.bytes && p.arena_offset == kNoArenaOffset;
-      });
-      const auto tv0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      if (has_vmm_release) {
-        // Keep::lent VMM unmap does not synchronize GPU streams: wait until compute AND any overlapping in-flight
-        // copy-stream work (write-back or prefetched H2Ds) have completed before cuMemUnmap.
-        if (has_wb) {
-          commit_pending_wb(cur);
-          commit_all_pull_clears();
-        } else {
-          CK(cudaEventSynchronize(compute_done_step_[step_index]));
-          // Only sync an in-flight pull slot if its pending pieces overlap a VMM piece being released here.
-          const size_t gran = table_.granule();
-          for (size_t slot = 0; slot < pull_pending_.size(); ++slot) {
-            if (!pull_pending_[slot] && pending_pull_clears_[slot].empty()) continue;
-            bool overlaps = false;
-            for (const auto& p : pending_pull_clears_[slot]) {
-              if (p.bytes == 0 || p.arena_offset != kNoArenaOffset) continue;
-              const size_t p_g0 = p.offset / gran, p_g1 = (p.offset + p.bytes + gran - 1) / gran;
-              for (const auto& r : step.release) {
-                if (r.bytes == 0 || r.arena_offset != kNoArenaOffset || r.object != p.object) continue;
-                const size_t r_g0 = r.offset / gran, r_g1 = (r.offset + r.bytes + gran - 1) / gran;
-                if (r_g0 < p_g1 && p_g0 < r_g1) {
-                  overlaps = true;
-                  break;
-                }
-              }
-              if (overlaps) break;
-            }
-            if (overlaps) commit_pending_pull_clears(slot);
-          }
-        }
-      }
-
-
-      // Two-phase persistent-dirty verification across ALL release pieces BEFORE unbinding or unmapping piece 0.
-      for (const auto& p : step.release) {
-        if (p.bytes == 0) continue;
-        const auto& rec = table_.get(p.object);
-        if (rec.persistent && rec.has_dirty_in(p.offset, p.bytes) &&
-            !dirty_covered_by_pending(p.object, p.offset, p.bytes)) {
-          throw std::logic_error("paged StepExecutor: releasing dirty persistent range without write-back: " +
-                                 rec.name);
-        }
-      }
-
-      // Apply releases: streamed pieces unbind in ObjectTable (0 VMM calls); lent pieces unmap their intervals.
-      for (const auto& p : step.release) {
-        if (p.bytes == 0) continue;
-        if (p.arena_offset != kNoArenaOffset) {
-          table_.unbind_arena_range(p.object, p.offset, p.bytes, p.arena_offset);
-        } else {
-          table_.release_device_range(p.object, p.offset, p.bytes, &stats_.vmm);
-        }
-        ++stats_.release_ops;
-        forget_acquisition(p);  // this pass no longer owns the range; abort/finish must not release it again
-      }
-      if (has_ws) {
-        const int ws_id = lists_->workspace_object;
-        const StepPiece ws_piece{ws_id, 0, step.workspace_bytes, 0, step.workspace_arena_offset, -1};
-        table_.unbind_arena_range(ws_id, 0, step.workspace_bytes, step.workspace_arena_offset);
-        forget_acquisition(ws_piece);
-      }
-      if (trace_enabled_) {
-        trace_steps_[step_index].end_vmm_rel_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
-      }
-    }
-
-    if (has_hrel) {
-      const auto thr0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      // Only host-sync objects that actually invoke cuMemUnmap (non-host-arena-backed objects). Pre-mapped
-      // host-scratch-arena slices keep their pinned pages mapped for the whole pass, and FIFO copy_stream_
-      // orders any prior D2H/H2D strictly ahead of subsequent reuse on the same copy_stream_.
-      std::vector<StepPiece> unmap_hrel;
-      for (const auto& p : step.release_host) {
-        if (p.bytes == 0) continue;
-        const auto& rec = table_.get(p.object);
-        if (!(rec.is_transient_host_span() && rec.host_tier == HostTier::pinned)) {
-          unmap_hrel.push_back(p);
-        }
-      }
-      if (!unmap_hrel.empty()) {
-        sync_and_commit_wb_for(unmap_hrel);
-        sync_and_commit_pulls_for(unmap_hrel);
-      }
-      std::vector<int> freed;
-      for (const auto& p : step.release_host) {
-        if (p.bytes == 0) continue;
-        bool seen = false;
-        for (int id : freed) seen = seen || id == p.object;
-        if (seen) continue;
-        freed.push_back(p.object);
-        table_.release_host_backing(p.object, &stats_.host_vmm);
-      }
-      if (trace_enabled_) {
-        trace_steps_[step_index].end_hrel_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - thr0).count();
-      }
-    }
-
-    // Reclaim any newly completed pulls and evictions, and refill the staging ring ahead of the GPU.
-    if (evict_bridge_) evict_bridge_->poll_evictions();
-    pump_stage_queue(int(step_index));
-
-    if (trace_enabled_) {
-      const double tot =
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_end0).count();
-      auto& r = trace_steps_[step_index];
-      r.end_wall_ms += tot;
-      r.end_other_ms += std::max(0.0, tot - (r.end_host_alloc_ms + r.end_vmm_rel_ms + r.end_hrel_ms));
-    }
-  } catch (...) {
-    state_ = PassState::Aborted;
-    throw;
-  }
-
-  ++stats_.steps_executed;
-  next_step_ = step_index + 1;
-  state_ = PassState::BetweenSteps;
 }
 
 void StepExecutor::write_step_trace() {
@@ -1624,15 +1327,13 @@ void StepExecutor::finish_pass(bool return_to_decode) {
     return;
   }
 
-  const auto td0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  if (trace_enabled_ && compute_stream_) lanes_->backend.record_on(FenceStream::kCompute, trace_pass_end_ev_);
-  if (streams_ready_) CK(cudaStreamSynchronize(copy_stream_));
-  if (compute_stream_) CK(cudaStreamSynchronize(compute_stream_));
-  if (evict_bridge_) evict_bridge_->drain_evictions();
-  transfer_engine_->set_async_concurrency_limit(0);
-  if (trace_enabled_) {
-    trace_finish_drain_ms_ =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+  {
+    const TraceTime timed(trace_enabled_ ? &trace_finish_drain_ms_ : nullptr);
+    if (trace_enabled_ && compute_stream_) lanes_->backend.record_on(FenceStream::kCompute, trace_pass_end_ev_);
+    if (streams_ready_) CK(cudaStreamSynchronize(copy_stream_));
+    if (compute_stream_) CK(cudaStreamSynchronize(compute_stream_));
+    if (evict_bridge_) evict_bridge_->drain_evictions();
+    transfer_engine_->set_async_concurrency_limit(0);
   }
 
   // Commit any trailing async write-backs now that copy_stream_ has drained.

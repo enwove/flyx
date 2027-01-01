@@ -246,6 +246,7 @@ class StepExecutor {
   void drain_stage_workers();
   size_t slot_for_issuer(int64_t issuer) const;
   int find_pull_slot(cudaEvent_t done_event) const;  // ring slot owning done_event, or -1
+  void bind_workspace(const StepEntry& step);
   void issue_allocate(const std::vector<StepPiece>& pieces);
   void commit_pending_wb(size_t slot);
   void sync_and_commit_wb_for(const std::vector<StepPiece>& pieces);
@@ -263,7 +264,8 @@ class StepExecutor {
   void commit_pending_pull_clears(size_t slot);
   void reclaim_completed_pulls();
   void commit_all_pull_clears();  // after the copy stream has drained
-  class Pull;  // step_pull.cpp
+  class Pull;     // step_pull.cpp
+  class StepEnd;  // step_end.cpp
   void issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEvent_t done_event, TimedSpan* h2d_span);
   void write_step_trace();
   // Release every range acquired during this pass, newest first (best effort, never throws). Resident holds are
@@ -402,6 +404,24 @@ class StepExecutor {
     double t1_ms = 0.0;
     double dur_ms = 0.0;
   };
+  // Adds the time until its end to a number of the trace; null: none kept.
+  class TraceTime {
+   public:
+    explicit TraceTime(double* ms) : ms_(ms), start_(ms ? Clock::now() : Clock::time_point{}) {}
+    TraceTime(const TraceTime&) = delete;
+    TraceTime& operator=(const TraceTime&) = delete;
+    ~TraceTime() {
+      if (ms_) *ms_ += std::chrono::duration<double, std::milli>(Clock::now() - start_).count();
+    }
+
+   private:
+    using Clock = std::chrono::steady_clock;
+    double* const ms_;
+    const Clock::time_point start_;
+  };
+  double* traced(size_t step_index, double StepTraceRow::*ms) {
+    return trace_enabled_ ? &(trace_steps_[step_index].*ms) : nullptr;
+  }
   std::string trace_path_;
   size_t trace_pass_index_ = 0;
   bool trace_enabled_ = false;
