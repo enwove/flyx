@@ -183,8 +183,8 @@ size_t attention_part_floats(int rows, const ModelDims& d) {
     part = std::max(part, os::attention_partial_floats(narrow, d.n_heads, d.head_dim, os::detail::kQsaDecodeSplits));
   if (rows > FLYX_MAX_ROWS && d.has_global_attn) {
     const uint64_t r = uint64_t(rows);
-    part = std::max(part, std::max(7ull * std::min<uint64_t>(r, 736ull), 2ull * r) * uint64_t(d.n_heads) *
-                              uint64_t(d.head_dim + 2));
+    const uint64_t rows_and_splits = std::max<uint64_t>(7 * std::min<uint64_t>(r, 736), 2 * r);
+    part = std::max(part, rows_and_splits * uint64_t(d.n_heads) * uint64_t(d.head_dim + 2));
   }
   return size_t(part);
 }
