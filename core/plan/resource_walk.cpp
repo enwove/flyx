@@ -414,10 +414,7 @@ WalkPlan floor_plan(const ResourceManifest& m) {
 bool rounds_share_launch(const WalkPlan& wp, const WalkResult& wr) {
   if (wr.pageable_stage_bytes > 0) return false;
   for (size_t id = 0; id < wp.keep.size(); ++id) {
-    if (wp.keep[id] == Keep::streamed) return false;
-    if (wp.keep[id] == Keep::host_read && id < wp.compute_target.size() &&
-        wp.compute_target[id] == FLYX_RES_COMPUTE_CPU)
-      return false;
+    if (wp.keep[id] == Keep::streamed || cpu_computes(wp, id)) return false;
   }
   return true;
 }

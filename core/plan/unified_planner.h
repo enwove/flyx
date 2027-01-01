@@ -968,6 +968,7 @@ struct LayoutRounds {
   const HardwareSpeeds* speeds = nullptr;
   const std::vector<DenseCpuFit>* dense_cpu = nullptr;
   const interfaces::ModuleNode* model_tree = nullptr;
+  double index_scan_ms = 0.0;
 };
 
 // The priors a drafter's steps are priced by (price_layout_rounds).  The chooser's costs start from the prices they

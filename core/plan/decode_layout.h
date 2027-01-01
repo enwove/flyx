@@ -13,7 +13,7 @@
 //   which layers' expert caches the answers so far left confirm_expert_caches     decode_host_copies.cpp
 //   which cold experts the CPU computes                 place_cold_experts        decode_cold_experts.cpp
 //   which residents keep a host copy too                keep_host_mirrors         decode_host_copies.cpp
-//   what a round then costs                             price_layout_round        decode_round_price.cpp
+//   what a round then costs                             price_layout_round        decode_round_cost.cpp
 //
 // solve_decode_candidate runs them for one variant (K/V mode, dense paths) under one set of budgets.
 // DecodeLayoutSolver (decode_search.cpp) compares the variants.  Nothing here reads live state or keeps anything of its
@@ -54,19 +54,18 @@ struct DecodeProblem {
   const PlanRequest& req;
   int64_t capacity;    // the positions the session's K/V is sized for
   int64_t context;     // the context the rounds run at
-  int64_t bucket_end;  // the end of its K/V bucket: rounds up to here run on the layout without a new solve
+  // The end of its K/V bucket: rounds up to here run on the layout without a new solve.  They are priced here: what
+  // their attention reads of the K/V grows until then, and a layout that looks cheap for the first of them may not be.
+  int64_t bucket_end;
   int rows;            // a round's rows: 1 + its drafts
   PrefillBudgets budgets;
   WalkOptions walk;
   interfaces::KvIndexerSpec indexer;
-  int64_t selected_tokens;      // the positions the indexer selects for a row
   const HardwareSpeeds& rates;  // the request's where they are valid, else the conservative defaults
+  double index_scan_ms;         // kv_index_scan_ms
   double stage_bytes_per_ms;    // pageable memory to the pinned ring
   bool cpu_backend;
   bool unlimited_device;
-
-  // A visit's scan of the low-bit copy, its block selection and refinement: their launches and syncs.
-  double index_scan_ms() const;
 };
 
 // What a manifest says of the model, the same wherever its objects are placed.
@@ -101,8 +100,7 @@ struct DecodeFacts {
   std::unordered_map<int, StepWorkEstimate> layer_work;  // a layer's first step's
   std::vector<int> dense_visits;                         // per object: the steps that read it (dense weights only)
   std::vector<double> dense_flops_per_row;               // per object: its steps' GEMM FLOPs a row
-  double graph_segment_ms = 0.0;  // what one more segment of a round's graph costs: its launch and the ring's handoff
-  double graph_loss_ms = 0.0;     // what a round without graphs costs more: every kernel launched by itself
+  RoundLaunchCosts launch;                               // of a round of all its steps
 
   // The steps of a round that run `layer` (a looped layer has several; at least 1).
   int visits_of(int layer) const;
@@ -110,8 +108,6 @@ struct DecodeFacts {
   bool has_layer_step(int layer) const { return layer_visits.count(layer) != 0; }
   // The experts of `layer` a row routes to.
   int routed_top_k(int layer) const;
-  // Expert group `o`'s part of its layer's routes, uniform without heat; 0 for any other object.
-  double route_share(const interfaces::ResourceObject& o) const;
   StepWorkEstimate work_at(size_t step, int rows) const;
 
   std::unordered_map<int, int> layer_visits;
@@ -144,10 +140,11 @@ struct DecodeTask {
   const interfaces::ResourceManifest& manifest() const { return *facts.manifest; }
   const RuntimeStateSnapshot& state() const { return problem.req.state; }
   const WorkBatch& work() const { return problem.req.work; }
+  bool drafts() const { return reply_class(work()) == ReplyClass::drafted; }
   // The manifest keeps the drafter available on every layout. Plain and lookup rounds can run its context
   // step, but neither pay for a draft nor hide a ring copy behind one.
   bool runs_step(size_t s) const {
-    return manifest().steps[s].kind != interfaces::StepKind::drafter_round || reply_class(work()) == ReplyClass::drafted;
+    return manifest().steps[s].kind != interfaces::StepKind::drafter_round || drafts();
   }
   size_t objects() const { return facts.manifest->objects.size(); }
   const interfaces::ResourceObject& object(int id) const { return facts.manifest->objects[size_t(id)]; }
@@ -177,7 +174,6 @@ struct DecodeDraft {
   bool any_streamed = false;         // a dense weight comes through the decode dense ring
   bool any_dense_cpu = false;        // a dense layer's MLP runs on the CPU
   std::unordered_map<int, DenseOffloadObject> cpu_dense;  // those layers' objects
-  std::unordered_map<int, double> split_ms;  // per step: what its experts split with the CPU add to the GPU's work
 
   bool resident(int id) const { return walk.keep[size_t(id)] == Keep::resident; }
   bool host_read(int id) const { return walk.keep[size_t(id)] == Keep::host_read; }
@@ -199,11 +195,10 @@ void place_dense_paths(const DecodeTask& t, DecodeDraft* d);
 void confirm_expert_caches(const DecodeTask& t, DecodeDraft* d);
 void place_cold_experts(const DecodeTask& t, DecodeDraft* d);
 WalkResult keep_host_mirrors(const DecodeTask& t, DecodeDraft* d);  // the finished layout's walk
-struct LayoutRoundPrice {
-  double total_ms = 0.0;
-  double cached_miss_ms = 0.0;
-};
-LayoutRoundPrice price_layout_round(const DecodeTask& t, const DecodeDraft& d, const WalkResult& walked);
+// Draft `d` as decode_round_cost.h prices it, its rounds filling the expert caches of `cache_layers`; it refers to all
+// three.
+DecodeRoundModel round_model(const DecodeTask& t, const DecodeDraft& d, const std::vector<int>& cache_layers);
+double price_layout_round(const DecodeTask& t, const DecodeDraft& d, const std::vector<int>& cache_layers);
 
 // Object `o` as dense_offload.h prices its paths.
 DenseOffloadObject dense_offload_object(const DecodeTask& t, const DecodeDraft& d,
@@ -220,7 +215,6 @@ struct DecodeCandidate {
   bool kv_demoted = false;
   bool draft_demoted = false;
   double indexed_kv_worth_ms = 0.0;
-  double cached_miss_ms = 0.0;
   bool any_streamed = false;
   bool any_dense_cpu = false;
 };

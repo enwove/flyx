@@ -183,7 +183,7 @@ void price_follows_the_placement() {
   DecodeDraft d = s.with_weights();
   place_host_copies(s.task(), &d);
   const auto price = [&](const DecodeDraft& at) {
-    return price_layout_round(s.task(), at, s.task().walk(at.walk)).total_ms;
+    return price_layout_round(s.task(), at, {});
   };
   const double held = price(d);
   DecodeDraft read = d;
@@ -195,37 +195,39 @@ void price_follows_the_placement() {
   check(price(pinned) > held && price(staged) > held, "so does an expert, read in place or staged");
 }
 
-void cache_misses_follow_the_experts() {
-  for (bool drafter : {false, true}) {
-    Solve s(0, [&](Solve& w) {
-      w.speeds.dense_host_read_bytes_per_ms = 0;
-      w.speeds.gather_overhead_ms = 0;
-      if (drafter) {
-        w.req.work.speculation = true;
-        auto& step = w.x.m->steps[1];
-        step.kind = interfaces::StepKind::drafter_round;
-        step.physical_layer = step.visit = -1;
-        // Include an expert from a second layer, with no cache.
-        step.uses.push_back(w.x.m->steps[2].uses[1]);
-      }
-    });
-    DecodeDraft d = s.with_weights();
-    place_host_copies(s.task(), &d);
-    d.caches.emplace(0, 2);
-    d.place(s.x.experts[0][0], ObjectLocation::host_read, false);
-    const auto price = [&] { return price_layout_round(s.task(), d, s.task().walk(d.walk)); };
-    const auto expert = price();
-    check(expert.cached_miss_ms > 0, drafter ? "a drafter reads a cached layer's expert" : "a cached expert misses");
-    d.place(s.x.dense[0], ObjectLocation::host_read, false);
-    if (drafter) d.place(s.x.experts[1][0], ObjectLocation::host_read, false);
-    const auto mixed = price();
-    check(mixed.total_ms > expert.total_ms && std::abs(mixed.cached_miss_ms - expert.cached_miss_ms) < 1e-10,
-          "dense and uncached reads add to the round, never to the cache misses");
-    if (drafter) {
-      s.req.work.draft_share = 0.0;
-      check(price().cached_miss_ms == 0.0, "a round that skips the drafter misses none of its experts");
-    }
-  }
+void caches_save_their_layers_reads() {
+  Solve s(0);
+  DecodeDraft d = s.with_weights();
+  place_host_copies(s.task(), &d);
+  const auto saved = [&](const std::vector<int>& cached) {
+    return price_layout_round(s.task(), d, {}) - price_layout_round(s.task(), d, cached);
+  };
+  check(saved({0}) == 0.0, "a cache saves nothing where every expert is on the device");
+  d.place(s.x.experts[0][0], ObjectLocation::host_read, false);
+  const double alone = saved({0});
+  check(alone > 0.0 && saved({1}) == 0.0, "it finds its own layer's cold experts there, and no other's");
+  d.place(s.x.dense[1], ObjectLocation::host_read, false);
+  check(std::abs(saved({0}) - alone) < 1e-9, "another layer's dense weights, read over the link, change none of it");
+}
+
+void rounds_without_drafts_price_no_drafter() {
+  Solve s(0, [](Solve& w) {
+    auto& step = w.x.m->steps[1];
+    step.kind = interfaces::StepKind::drafter_round;
+    step.physical_layer = step.visit = -1;
+    w.req.work.speculation = true;
+  });
+  DecodeDraft d = s.with_weights();
+  place_host_copies(s.task(), &d);
+  const auto read_in_place = [&] {  // what the drafter's weights cost a round off the device
+    const double held = price_layout_round(s.task(), d, {});
+    DecodeDraft off = d;
+    off.place(s.x.dense[0], ObjectLocation::host_read, false);
+    return price_layout_round(s.task(), off, {}) - held;
+  };
+  check(read_in_place() > 0.0, "a drafted round reads the drafter's weights where they are");
+  s.req.work.draft_share = 0.0;
+  check(read_in_place() == 0.0, "a plain round does not draft");
 }
 
 }  // namespace
@@ -238,6 +240,7 @@ int main() {
   pinned_budget_spills_the_coldest();
   dense_layers_take_a_path();
   price_follows_the_placement();
-  cache_misses_follow_the_experts();
+  caches_save_their_layers_reads();
+  rounds_without_drafts_price_no_drafter();
   return test::finish("decode_layout_test");
 }

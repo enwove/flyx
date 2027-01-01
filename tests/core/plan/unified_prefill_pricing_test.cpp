@@ -2067,13 +2067,12 @@ void test_native_kv_indexer_qsa_unification_and_demand_paging() {
   PlanRequest req;
   req.speeds = &hw;
   req.build_manifest = qsa_manifest;
-  req.estimate_step_work = [](const ResourceManifest& m, int s, int rows, int64_t) {
+  req.estimate_step_work = [](const ResourceManifest& m, int s, int rows, int64_t ctx) {
     StepWorkEstimate w;
     w.launch_count = 1;
     w.moe_top_k = 2;
     w.compute_flops = double(rows) * 1e4;
-    (void)m;
-    (void)s;
+    w.kv_read_bytes = estimate_manifest_step_work(m, s, ctx).kv_read_bytes;  // the sparse span the manifest states
     return w;
   };
   req.work.rows = 1;

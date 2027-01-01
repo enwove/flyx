@@ -67,6 +67,29 @@ void state_plan(const DecodeTask& t, const DecodeDraft& d, WalkResult* walked, U
 
 }  // namespace
 
+DecodeRoundModel round_model(const DecodeTask& t, const DecodeDraft& d, const std::vector<int>& cache_layers) {
+  const PlanRequest& req = t.problem.req;
+  DecodeRoundModel m;
+  m.manifest = &t.manifest();
+  m.walk = &d.walk;
+  m.estimate = [&t](const interfaces::ResourceManifest&, int step, int rows, int64_t) {
+    return rows == t.problem.rows ? t.facts.step_work[size_t(step)] : t.facts.work_at(size_t(step), rows);
+  };
+  m.shares = &*t.facts.shares;
+  m.speeds = req.speeds;
+  m.dense_cpu = &req.dense_cpu_fits;
+  m.cache_layers = &cache_layers;
+  m.tree = req.bound_model ? req.bound_model->tree : nullptr;
+  m.kv_geometry = request_kv_geometry(req).get();
+  m.index_scan_ms = t.problem.index_scan_ms;
+  if (t.drafts()) m.draft_steps = t.work().draft_share * double(t.work().draft_steps);
+  return m;
+}
+
+double price_layout_round(const DecodeTask& t, const DecodeDraft& d, const std::vector<int>& cache_layers) {
+  return price_decode_round(round_model(t, d, cache_layers), t.problem.rows, t.problem.bucket_end);
+}
+
 DecodeCandidate solve_decode_candidate(const DecodeTask& t, PlacementIndexCache& index) {
   DecodeCandidate c;
   c.variant = t.variant;
@@ -95,11 +118,7 @@ DecodeCandidate solve_decode_candidate(const DecodeTask& t, PlacementIndexCache&
   }
   state_plan(t, d, &walked, &c.plan);
   if (!c.plan.ok) return c;
-  if (t.problem.req.speeds && t.problem.req.speeds->valid()) {
-    const auto price = price_layout_round(t, d, walked);
-    c.plan.exec_ms = c.plan.total_cost_ms = price.total_ms;
-    c.cached_miss_ms = price.cached_miss_ms;
-  }
+  c.plan.exec_ms = c.plan.total_cost_ms = price_layout_round(t, d, c.plan.expert_cache_layers);
   c.plan.object_locations.reserve(t.objects());
   for (size_t id = 0; id < t.objects(); ++id) c.plan.object_locations.push_back(d.location(int(id)));
   c.plan.walk_plan = std::move(d.walk);

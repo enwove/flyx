@@ -335,10 +335,12 @@ class StepWriter {
   void use_state(ResourceStep& st, const UnfoldedVisit& uv, const KvIndexerSpec& selection,
                  const StepContext& ctx) const {
     const VisitObjects& own = objects_.visits[size_t(uv.visit)];
-    // A round of indexed attention reads its low-bit copy, and of the exact K/V only a share.
+    // A round of indexed attention reads its low-bit copy, and of the exact K/V only what each of its rows selects.
     const bool indexed = !in_.prefill && req_.kv_indexed && uv.has_kv && uv.kv_spec.is_global() && own.kv_draft >= 0;
     std::optional<double> share;
-    if (indexed) share = uv.kv_draft_spec.sparse_read_ratio(std::max<int64_t>(ctx.pos_end, 1));
+    if (indexed)
+      share = std::min(1.0, double(std::max(ctx.rows, 1)) *
+                                uv.kv_draft_spec.sparse_read_ratio(std::max<int64_t>(ctx.pos_end, 1)));
     use_kv_planes(st, uv.visit, /*writes=*/true, share, selection, ctx);
     if (uv.kv_source_visit >= 0) use_kv_planes(st, uv.kv_source_visit, /*writes=*/false, share, selection, ctx);
     if (own.kv_draft >= 0 && (indexed || !uv.kv_draft_spec.rebuildable_from_kv)) {

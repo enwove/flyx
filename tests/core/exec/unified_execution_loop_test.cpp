@@ -37,6 +37,7 @@
 #include "tests/common/check.h"
 #include "tests/common/exec_fixtures.h"
 #include "tests/common/one_pass_prompt.h"
+#include "tests/common/routed_step_work.h"
 
 namespace {
 
@@ -319,6 +320,7 @@ void test_2d_decode_layout_prioritizes_high_density_layers() {
   PlanRequest req;
   req.speeds = &speeds;
   req.build_manifest = [&](const ManifestRequest& mr) { return model.resource_manifest(mr); };
+  req.estimate_step_work = test::routed_step_work(1);
   req.state.budgets.device_bytes = 1400ull << 20;
   req.state.budgets.pinned_bytes = 4096ull << 20;
   req.state.budgets.ram_bytes = 8192ull << 20;
@@ -716,6 +718,7 @@ void test_object_level_compute_target_propagation() {
     PlanRequest req;
     req.speeds = sp_out;
     req.build_manifest = build_m;
+    req.estimate_step_work = test::routed_step_work(1);
     req.work.rows = 1;
     req.work.pos_begin = 1024;
     req.work.max_ctx = 4096;

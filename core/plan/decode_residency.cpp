@@ -337,8 +337,7 @@ ObjectLocation DecodeDraft::location(int id) const {
     case Keep::lent: return ObjectLocation::lent;
     case Keep::host_read: break;
   }
-  const bool cpu = size_t(id) < walk.compute_target.size() && walk.compute_target[size_t(id)] == FLYX_RES_COMPUTE_CPU;
-  return cpu ? ObjectLocation::host_compute : ObjectLocation::host_read;
+  return cpu_computes(walk, size_t(id)) ? ObjectLocation::host_compute : ObjectLocation::host_read;
 }
 
 void DecodeDraft::place(int id, ObjectLocation to, std::optional<bool> pageable) {

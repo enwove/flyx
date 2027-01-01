@@ -56,11 +56,7 @@ int read_in_place_by_cpu(const ResourceManifest& manifest, const WalkPlan& plan)
   if (plan.compute_target.empty()) return -1;
   for (const auto& step : manifest.steps) {
     for (const auto& u : step.uses) {
-      const size_t id = size_t(u.object);
-      if (u.object >= 0 && id < plan.keep.size() && id < plan.compute_target.size() &&
-          plan.keep[id] == Keep::host_read && plan.compute_target[id] == FLYX_RES_COMPUTE_CPU) {
-        return u.object;
-      }
+      if (u.object >= 0 && cpu_computes(plan, size_t(u.object))) return u.object;
     }
   }
   return -1;

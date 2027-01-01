@@ -60,7 +60,8 @@ class KvPins {
     KvPin pin;
     pin.active_bytes = t_.facts.index->committed_bytes(size_t(o.id), granule_);
     const double bytes_per_token = double(o.bytes) / double(std::max<int64_t>(t_.problem.capacity, 1));
-    const double read_bytes = double(t_.problem.selected_tokens) * bytes_per_token * double(t_.problem.rows);
+    const double selected = double(t_.problem.indexer.expected_selected_tokens(t_.problem.context));
+    const double read_bytes = selected * bytes_per_token * double(t_.problem.rows);
     pin.save_ms = read_bytes / t_.problem.stage_bytes_per_ms + kKvHostGatherCallbackMs;
     if (priced()) {
       const double granules = double(HostTierAllocator::round_up_granule(pin.active_bytes, granule_) / granule_);

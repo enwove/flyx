@@ -15,6 +15,7 @@
 #include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
+#include "core/plan/decode_round_cost.h"
 #include "core/plan/dense_offload.h"
 #include "core/speculation/calibrate.h"
 
@@ -129,6 +130,7 @@ plan::LayoutRounds Engine::layout_rounds() const {
   rounds.speeds = &hardware_speeds_;
   rounds.dense_cpu = &dense_cpu_fits_;
   rounds.model_tree = model_->model_tree();
+  if (kv_config_.indexer) rounds.index_scan_ms = plan::kv_index_scan_ms(*kv_config_.indexer, hardware_speeds_);
   return rounds;
 }
 

@@ -1,35 +1,28 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The time one decode round of `rows` rows takes through the target model's layers at a context, priced over a
-// solved decode placement with the physics of the decode layout's own price (decode_round_price.cpp):
-//   * each step's work from the step work model (ExactStepWorkModel: a native indexer's sparse K/V read, sliding
+// The time one decode round of `rows` rows takes at a context on a decode placement: what the planner compares layouts
+// by, and where the chooser of a session's rounds starts from (Engine::price_layout_rounds; RoundCosts refines its
+// prices online).  Step by step:
+//   * the step's work from the step work model (ExactStepWorkModel: a native indexer's sparse K/V read, sliding
 //     windows), priced on the GPU by HardwareSpeeds::price_step_compute_ms;
-//   * routed experts by their measured heat (ExpertHeatTable), else the model's prior, else uniform: a group whose
-//     share of the layer's routes is `share` is touched by a row with p = top_k * share / experts and by a round of R
-//     rows with 1 - (1 - p)^R, so only its distinct touched bytes are read (a skewed router reads far fewer distinct
-//     bytes than the uniform touch share a hand-rolled roofline assumes);
-//   * a layer whose rounds bring the experts they route to onto the device (DecodeRoundModel::cache_layers, the
-//     backend's expert cache) without heat or a prior: its routed experts read from device memory.  Uniform shares say
-//     nothing of which experts its slots come to hold, and priced on them its rounds read half their experts over the
-//     bus where the cache finds nine in ten on the device (NemoChonk Nano on an RTX 5090); a round priced above its
-//     cost is not chosen, so the clock never corrects it (RoundCosts), and one priced below is chosen and corrected in
-//     its first rounds;
-//   * cold experts where the placement put them: run on the CPU (ObjectLocation::host_compute) at the CPU/GPU split's
-//     expected time over the hot GPU work (HardwareSpeeds::expected_split_ms over the plan's cold split, the overlap,
-//     not their serial sum), read in place over PCIe from pinned RAM (price_cold_read_ms: the faster of mapped reads
-//     and a gather), or staged from pageable RAM (one copy per hit group);
-//   * dense layers off the device by their path (dense_offload.h): the MLP the CPU runs at T_cpu(rows), which climbs
-//     with the rows past the CPU's memory rate; a streamed layer, or a CPU layer's rest, where its copy outlasts what
-//     runs beside it; read in place at the round GEMV's rate;
-//   * K/V the placement reads in place from host RAM at the mapped read rate.
-// Speculation seeds its round-cost priors from it (Engine::seed_unified_round_costs) where the load timed no round;
-// RoundCosts refines the priors online.  The drafter's own steps are not priced here (StepKind::drafter_*):
-// price_drafter_reads prices what they read.
+//   * routed experts by their shares of the layer's routes (ExpertGroupShares): of a group of `n` experts that takes
+//     `share` of them, a row touches each with p = top_k * share / n and R rows with 1 - (1 - p)^R, so only its
+//     distinct touched bytes are read (a skewed router reads far fewer than the uniform touch share);
+//   * cold experts where the placement put them: computed by the CPU at the CPU/GPU split's expected time over the hot
+//     GPU work (HardwareSpeeds::expected_split_ms: the overlap, not their serial sum), read in place from pinned memory
+//     (price_cold_read_ms: the faster of mapped reads and a gather), or staged from pageable memory (one copy per group
+//     hit, read from the device then).  A layer with an expert cache finds most of them on the device (kCacheMiss*);
+//   * dense layers off the device by their path (dense_offload.h): the MLP the CPU runs at T_cpu(rows), a layer the
+//     ring carries where its copy outlasts what runs beside it, one read in place at the round GEMV's rate;
+//   * K/V in host memory at the mapped read rate, a low-bit copy's scan, and the hosted caches' fetch;
+//   * the launches of a round whose graph is cut, or that runs without graphs.
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
+#include "core/interfaces/kv_indexer.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/dense_offload.h"
@@ -40,10 +33,20 @@
 
 namespace flyx::plan {
 
-// Fixed per-round costs shared with UnifiedPlanner's decode pricing: a pageable K/V gather's host callback and a
-// pageable expert group's staging launch.
+// A pageable K/V gather's host callback and a pageable expert group's staging launch.
 inline constexpr double kKvHostGatherCallbackMs = 0.005;
 inline constexpr double kExpertPageableLaunchMs = 0.015;
+
+// What launching a round costs past its kernels' own work.
+struct RoundLaunchCosts {
+  double segment_ms = 0.0;    // one more segment of its graph: its launch and the ring's handoff
+  double ungraphed_ms = 0.0;  // running it without graphs: every kernel launched by itself
+};
+// `launches`: what the steps count (StepWorkEstimate::launch_count).
+RoundLaunchCosts round_launch_costs(const HardwareSpeeds& speeds, int64_t launches, int rows);
+
+// A visit's scan of its low-bit K/V copy, its block selection and refinement: their launches and syncs.
+double kv_index_scan_ms(const interfaces::KvIndexerSpec& indexer, const HardwareSpeeds& speeds);
 
 // A manifest's routed-expert groups' shares of their layers' routes (the rounds' prices here, a prompt pass's on a
 // bound decode layout in the planner): measured heat where the layer has a signal, else the model's prior over the
@@ -53,8 +56,8 @@ class ExpertGroupShares {
   ExpertGroupShares(const interfaces::ResourceManifest& manifest, const ExpertHeatTable* heat);
   // The routed experts a layer's groups hold; 0 where the manifest has no group of it.
   int total(int layer) const;
-  // Whether the model gives a routing prior over the layer's groups.
-  bool has_prior(int layer) const;
+  // Whether measured heat or the model's prior says which of a layer's experts are routed to.
+  bool known(int layer) const;
   // Group o's share of its layer's routes.
   double share(const interfaces::ResourceObject& o) const;
 
@@ -69,38 +72,34 @@ class ExpertGroupShares {
 
 struct DecodeRoundModel {
   const interfaces::ResourceManifest* manifest = nullptr;
-  // The decode placement (UnifiedPlan::walk_plan / object_locations); null or short: every object on the device.
-  const WalkPlan* walk = nullptr;
-  const std::vector<interfaces::ObjectLocation>* locations = nullptr;
-  EstimateWorkForStepFn estimate;            // the step work model (ExactStepWorkModel::make_planner_callback)
-  const ExpertHeatTable* heat = nullptr;     // null or no signal at a layer: the manifest's prior, else uniform
-  const HardwareSpeeds* speeds = nullptr;    // must be valid()
+  const WalkPlan* walk = nullptr;             // the decode placement; null: every object on the device
+  EstimateWorkForStepFn estimate;             // the step work model (ExactStepWorkModel::make_planner_callback)
+  const ExpertGroupShares* shares = nullptr;  // the manifest's
+  const HardwareSpeeds* speeds = nullptr;     // must be valid()
   const std::vector<DenseCpuFit>* dense_cpu = nullptr;  // the MLPs the CPU can run (PlanRequest::dense_cpu_fits)
   // Physical layers whose rounds replace their resident experts by the ones they route to (a live expert cache,
   // PlanAllocator::expert_cache_live_layers; before a publish, those the solve gave it,
   // UnifiedPlan::expert_cache_layers); null: none.
   const std::vector<int>* cache_layers = nullptr;
-  // The model tree: the experts a row of a drafter's own expert layer routes to (tree_routed_top_k); a layer it
-  // states none for (or null) prices none of those experts.
+  // The model tree: the experts a row of a drafter's own expert layer routes to (tree_routed_top_k).
   const interfaces::ModuleNode* tree = nullptr;
+  const interfaces::SessionKvGeometry* kv_geometry = nullptr;  // the session's: what its hosted caches fetch
+  double index_scan_ms = 0.0;                                  // kv_index_scan_ms, a visit that reads a low-bit copy
+  // The drafters' steps are part of the round, a drafter that drafts a step at a time running so many of them on
+  // average.  Unset: the target's steps alone (price_drafter_reads prices what the drafters read).
+  std::optional<double> draft_steps;
 };
 
 // The experts one row routes to in a physical layer's MoE, as the model tree's MoE node of that layer states it (a
 // drafter's own expert layer's too: an MTP's); 0: no tree, or no such node.
 int tree_routed_top_k(const interfaces::ModuleNode* tree, int physical_layer);
 
-struct DecodeRoundPrice {
-  double ms = 0.0;               // the round's time through the target's layers, embed and head
-  double cold_ms = 0.0;          // of ms: what cold experts, dense layers off the device and host reads add past the
-                                 // GPU's own work
-  double expert_bytes = 0.0;     // distinct routed-expert bytes the round touches (every location)
-  double cold_expert_bytes = 0.0;  // of those, the ones off the device
-  double kv_read_bytes = 0.0;    // K/V the round's attention reads
-  bool ok = false;               // false: no manifest, no estimate or no valid speeds (nothing priced)
-};
+// The price of a decode round of `rows` rows (a fixed round of width w verifies w + 1) at context `ctx`; 0 where there
+// is nothing to price it by: no manifest, estimate or valid speeds.
+double price_decode_round(const DecodeRoundModel& model, int rows, int64_t ctx);
 
-// The price of a decode round of `rows` rows (a fixed round of width w verifies w + 1) at context `ctx`.
-DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int64_t ctx);
+// Of it, what step `step` takes by itself, but for what the ring's copies and the launches add.
+double price_round_step(const DecodeRoundModel& model, size_t step, int rows, int64_t ctx);
 
 // What a round's reads of the drafters' weights take where the decode placement keeps them: from device memory at its
 // rate, in place from pinned host memory at the rate a GEMV reads there (DenseRates::mapped_bytes_per_ms), copied over

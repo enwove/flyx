@@ -25,6 +25,7 @@
 #include "flyx/backend_abi.h"
 #include "flyx/cold_split.h"
 #include "tests/common/check.h"
+#include "tests/common/routed_step_work.h"
 
 using namespace flyx;
 using namespace flyx::interfaces;
@@ -181,6 +182,7 @@ PlanRequest decode_request(const HardwareSpeeds* sp, uint64_t device_bytes, bool
   PlanRequest req;
   req.speeds = sp;
   req.build_manifest = [](const ManifestRequest& mr) { return build_manifest(mr); };
+  req.estimate_step_work = test::routed_step_work(1);
   req.work.rows = 1;
   req.work.pos_begin = 1024;
   req.work.max_ctx = 4096;

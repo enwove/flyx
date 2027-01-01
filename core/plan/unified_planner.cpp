@@ -197,7 +197,7 @@ bool pass_reads_decode_weights(const UnifiedPlan& d, const RuntimeStateSnapshot&
     if (o.id < 0 || id >= wp.keep.size()) return false;
     const Keep home = wp.keep[id];
     if (home != Keep::resident && home != Keep::host_read) return false;
-    if (id < wp.compute_target.size() && wp.compute_target[id] == FLYX_RES_COMPUTE_CPU) return false;
+    if (cpu_computes(wp, id)) return false;
     const bool pageable = decode_weight_pageable(d, st, o);
     if (pageable && stage_pageable_experts && home == Keep::host_read && o.kind == ObjectKind::expert_group &&
         o.owner.kind == OwnerKind::layer)
@@ -1435,10 +1435,7 @@ double layout_move_ms(const UnifiedPlan& from, const UnifiedPlan& to, const Hard
   const auto cpu_mlp_bytes = [&](const UnifiedPlan& p, const ResourceObject& o) -> uint64_t {
     const WalkPlan& wp = p.walk_plan;
     const size_t id = size_t(o.id);
-    if (o.kind != ObjectKind::dense_weights || o.owner.kind != OwnerKind::layer || id >= wp.keep.size() ||
-        wp.keep[id] != Keep::host_read || id >= wp.compute_target.size() ||
-        wp.compute_target[id] != FLYX_RES_COMPUTE_CPU)
-      return 0;
+    if (o.kind != ObjectKind::dense_weights || o.owner.kind != OwnerKind::layer || !cpu_computes(wp, id)) return 0;
     for (const DenseCpuFit& f : fits)
       if (f.physical_layer == o.owner.index) return f.mlp_bytes;
     return 0;
@@ -1514,28 +1511,26 @@ LayoutRoundPrices price_layout_rounds(const LayoutRounds& rounds, const UnifiedP
                                       const std::vector<int>& cache_layers, int sessions) {
   const double hbm_bpms = std::max(rounds.speeds->gpu_hbm_bytes_per_ms, kLeastDeviceReadBytesPerMs);
   const double launch_ms = std::max(rounds.speeds->gpu_launch_overhead_ms, kLeastLaunchMs);
-  // The target's share of a round: the layout's layers as price_decode_round prices them (heat-skewed distinct expert
-  // reads, the CPU/GPU split's overlap, native sparse K/V), at `context`: what a longer context adds, the clock learns
-  // (RoundCosts::observe).
+  // The target's share of a round, as the layouts are solved by (price_decode_round), at `context`: what a longer
+  // context adds, the clock learns (RoundCosts::observe).
   DecodeRoundModel round_model;
   round_model.manifest = decode_plan.manifest ? decode_plan.manifest.get() : &manifest;
   if (decode_plan.ok && decode_plan.manifest) {
     round_model.walk = &decode_plan.walk_plan;
-    round_model.locations = &decode_plan.object_locations;
+    round_model.kv_geometry = decode_plan.manifest_req.kv_geometry.get();
   }
   round_model.estimate = rounds.estimate;
-  round_model.heat = rounds.heat;
+  const ExpertGroupShares shares(*round_model.manifest, rounds.heat);
+  round_model.shares = &shares;
   round_model.speeds = rounds.speeds;
   round_model.dense_cpu = rounds.dense_cpu;
   round_model.cache_layers = &cache_layers;
   round_model.tree = rounds.model_tree;
+  round_model.index_scan_ms = rounds.index_scan_ms;
   std::map<int, double> target_prices;  // by verified rows
   const auto target = [&](int r) -> double {
     if (const auto it = target_prices.find(r); it != target_prices.end()) return it->second;
-    double ms = kLeastRoundMs;
-    const DecodeRoundPrice near = price_decode_round(round_model, r, context);
-    if (near.ok) ms = std::max(kLeastRoundMs, near.ms);
-    return target_prices.emplace(r, ms).first->second;
+    return target_prices.emplace(r, std::max(kLeastRoundMs, price_decode_round(round_model, r, context))).first->second;
   };
   // Every one of `sessions` sessions' rounds of `rows` rows once: those of a launch (rounds_per_launch) go out
   // together, the weights read once for them, the launches one after another.

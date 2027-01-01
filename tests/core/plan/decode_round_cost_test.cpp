@@ -1,15 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// plan::price_decode_round (core/plan/decode_round_cost.h): a decode round's price over a decode placement, the
-// physics the planner's steady decode pricing uses.  Pure CPU, a synthetic manifest of one MoE layer (128 experts in
-// two groups of 64, top-8) beside an embed and a head:
+// plan::price_decode_round (core/plan/decode_round_cost.h): a decode round's price over a decode placement.  Pure CPU,
+// a synthetic manifest of one MoE layer (128 experts in two groups of 64, top-8) beside an embed and a head:
 //   * routed experts by their share: a skewed router (measured heat, or the model's prior) reads fewer distinct
 //     expert bytes in a round of several rows than a uniform one, and the round costs less; a single row reads top_k
 //     experts' bytes either way;
-//   * cold experts on the CPU (ObjectLocation::host_compute) cost what the CPU/GPU split adds past the hot GPU work:
+//   * cold experts on the CPU cost what the CPU/GPU split adds past the hot GPU work:
 //     more than every expert resident, less than the hot work plus the cold experts read serially on the CPU;
-//     pinned host reads cost more than resident ones;
-//   * a layer whose rounds bring in the experts they route to (an expert cache) reads them from the device where
-//     neither heat nor a prior names them, else as the placement keeps them;
+//     pinned host reads cost more than resident ones, a copy of a whole pageable group more again;
+//   * a layer whose rounds bring in the experts they route to (an expert cache) misses part of its cold ones;
 //   * dense layers whose MLP the CPU runs cost what the CPU takes for the round's rows (flat while its memory rate
 //     bounds it, then a step up a row), streamed ones what their copies add past the round's other work;
 //   * the K/V the round reads is the step work model's (a native indexer's sparse read flat past its selection while
@@ -18,6 +16,7 @@
 //     a sparse codebook by what a round reads of it, the context step's parts apart; a drafter's own routed experts
 //     (an expert layer only its draft round reads, an MTP's) by what one draft step, a MoE call of its own, touches of
 //     them, apart from its parts, priced as a layer's groups (pinned ones in place, a pageable group copied whole);
+//   * of a round with its drafter's steps, what each further draft step reads again;
 //   * nothing priced without a manifest, an estimate or valid speeds.
 #include <cmath>
 #include <cstdint>
@@ -37,7 +36,6 @@ using namespace flyx;
 using namespace flyx::plan;
 using flyx::test::check;
 using interfaces::ObjectKind;
-using interfaces::ObjectLocation;
 using interfaces::OwnerKind;
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
@@ -144,84 +142,89 @@ WalkPlan resident(const Model& x) {
   return wp;
 }
 
+// The price of a round of `rows` rows at `ctx` tokens with `m` placed by `wp`, by any measured heat.
+double price(const ResourceManifest& m, const WalkPlan* wp, const EstimateWorkForStepFn& work, const HardwareSpeeds& sp,
+             int rows, int64_t ctx, const ExpertHeatTable* heat = nullptr,
+             const std::vector<DenseCpuFit>* fits = nullptr, const std::vector<int>* cached = nullptr) {
+  const ExpertGroupShares shares(m, heat);
+  return price_decode_round({.manifest = &m, .walk = wp, .estimate = work, .shares = &shares, .speeds = &sp,
+                             .dense_cpu = fits, .cache_layers = cached},
+                            rows, ctx);
+}
+
+// Hands object `id` to the CPU, read where its host copy lies.
+void to_cpu(WalkPlan* wp, int id) {
+  wp->keep[size_t(id)] = Keep::host_read;
+  wp->compute_target.resize(wp->keep.size(), FLYX_RES_COMPUTE_GPU);
+  wp->compute_target[size_t(id)] = FLYX_RES_COMPUTE_CPU;
+}
+
 std::string ms(double v) { return std::to_string(v) + " ms"; }
 std::string mib(double v) { return std::to_string(v / double(kMiB)) + " MiB"; }
 
 void skewed_experts_read_less() {
-  const HardwareSpeeds sp = speeds();
+  HardwareSpeeds sp = speeds();
   const Model uniform = make(), prior = make(95.0, 5.0);
   const WalkPlan wp = resident(uniform);
-  DecodeRoundModel mu{&uniform.m, &wp, nullptr, estimate(), nullptr, &sp};
-  DecodeRoundModel mp{&prior.m, &wp, nullptr, estimate(), nullptr, &sp};
-  const DecodeRoundPrice u1 = price_decode_round(mu, 1, 64), p1 = price_decode_round(mp, 1, 64);
-  check(u1.ok && std::fabs(u1.expert_bytes - kTopK * 8.0 * double(kMiB)) < 1.0 &&
-            std::fabs(p1.expert_bytes - u1.expert_bytes) < 0.05 * u1.expert_bytes,
-        "one row: top_k experts' bytes, uniform or skewed (" + mib(u1.expert_bytes) + ", " + mib(p1.expert_bytes) +
-            ")");
-  const DecodeRoundPrice u16 = price_decode_round(mu, 16, 64), p16 = price_decode_round(mp, 16, 64);
-  check(p16.expert_bytes < 0.8 * u16.expert_bytes && p16.ms < u16.ms,
-        "16 rows: the model's skewed prior reads fewer distinct expert bytes than uniform (" +
-            mib(p16.expert_bytes) + " against " + mib(u16.expert_bytes) + "), the round cheaper (" + ms(p16.ms) +
-            " against " + ms(u16.ms) + ")");
+  const auto at = [&](const Model& x, int rows, const ExpertHeatTable* heat = nullptr) {
+    return price(x.m, &wp, estimate(), sp, rows, 64, heat);
+  };
+  const double u1 = at(uniform, 1), p1 = at(prior, 1), u16 = at(uniform, 16), p16 = at(prior, 16);
+  check(u1 > 0.0 && std::fabs(p1 - u1) < 0.05 * u1,
+        "one row: top_k experts' bytes, uniform or skewed (" + ms(u1) + ", " + ms(p1) + ")");
+  check(p16 < u16, "16 rows: the model's skewed prior reads fewer distinct expert bytes than uniform (" + ms(p16) +
+                       " against " + ms(u16) + ")");
   ExpertHeatTable heat;
   std::vector<uint64_t> counts(kExperts, 1);
   for (int e = 0; e < 64; ++e) counts[size_t(e)] = 200;
   heat.observe_decode(kLayer, counts);
-  DecodeRoundModel mh{&uniform.m, &wp, nullptr, estimate(), &heat, &sp};
-  const DecodeRoundPrice h16 = price_decode_round(mh, 16, 64);
-  check(heat.has_signal(kLayer) && h16.expert_bytes < 0.8 * u16.expert_bytes,
-        "16 rows: measured heat takes the place of uniform (" + mib(h16.expert_bytes) + ")");
+  const double h16 = at(uniform, 16, &heat);
+  check(heat.has_signal(kLayer) && h16 < u16, "16 rows: measured heat takes the place of uniform (" + ms(h16) + ")");
 }
 
 void cold_experts_where_they_live() {
   const HardwareSpeeds sp = speeds();
   const Model x = make();
   const WalkPlan res = resident(x);
-  const DecodeRoundPrice all = price_decode_round({&x.m, &res, nullptr, estimate(), nullptr, &sp}, 4, 64);
-  WalkPlan cold = res;
-  cold.keep[size_t(x.g1)] = Keep::host_read;
-  std::vector<ObjectLocation> cpu(x.m.objects.size(), ObjectLocation::resident);
-  cpu[size_t(x.g1)] = ObjectLocation::host_compute;
-  const DecodeRoundPrice on_cpu = price_decode_round({&x.m, &cold, &cpu, estimate(), nullptr, &sp}, 4, 64);
-  const double serial = all.ms + on_cpu.cold_expert_bytes / sp.cpu_cold_bytes_per_ms;
-  check(on_cpu.ok && on_cpu.cold_expert_bytes > 0 && on_cpu.ms > all.ms && on_cpu.ms < serial,
-        "cold experts on the CPU: dearer than resident (" + ms(on_cpu.ms) + " against " + ms(all.ms) +
-            "), cheaper than read serially beside the GPU's work (" + ms(serial) + ")");
-  const DecodeRoundPrice pinned = price_decode_round({&x.m, &cold, nullptr, estimate(), nullptr, &sp}, 4, 64);
-  check(pinned.ms > all.ms && pinned.cold_ms > 0, "cold experts read in place from pinned memory: dearer than resident (" +
-                                                      ms(pinned.ms) + ")");
+  const auto at = [&](const WalkPlan& wp) { return price(x.m, &wp, estimate(), sp, 4, 64); };
+  WalkPlan cold = res, cpu = res, staged = res;
+  cold.keep[size_t(x.g1)] = staged.keep[size_t(x.g1)] = Keep::host_read;
+  staged.host_tier.assign(x.m.objects.size(), int8_t(FLYX_RES_HOST_PAGEABLE));
+  to_cpu(&cpu, x.g1);
+  const double all = at(res), on_cpu = at(cpu), pinned = at(cold);
+  const double touched = double(kGroupBytes) * interfaces::op_sizing::expected_expert_touch_share(4, kTopK, kExperts);
+  const double serial = all + touched / sp.cpu_cold_bytes_per_ms;
+  check(on_cpu > all && on_cpu < serial, "cold experts on the CPU: dearer than resident (" + ms(on_cpu) + " against " +
+                                             ms(all) + "), cheaper than beside the GPU's work in series (" +
+                                             ms(serial) + ")");
+  check(pinned > all && at(staged) > pinned,
+        "read in place from pinned memory: dearer than resident (" + ms(pinned) +
+            "), and dearer again where the whole group is copied from pageable memory (" + ms(at(staged)) + ")");
 }
 
-// A layer whose rounds bring in the experts they route to (an expert cache): with neither heat nor a prior, its cold
-// experts priced as the device's; with either, as the placement keeps them.
-void cache_layers_read_the_device() {
+// A layer whose rounds bring in the experts they route to (an expert cache) finds part of its cold experts on the
+// device: more of them where neither heat nor a prior says which are routed to.
+void cache_layers_find_experts_on_the_device() {
   const HardwareSpeeds sp = speeds();
   const Model x = make(), prior = make(95.0, 5.0);
-  const WalkPlan res = resident(x);
-  WalkPlan cold = res;
-  cold.keep[size_t(x.g1)] = Keep::host_read;
   const std::vector<int> cached = {kLayer}, other = {kLayer + 1};
-  const auto price = [&](const Model& m, const WalkPlan& wp, const ExpertHeatTable* heat, const std::vector<int>* c) {
-    DecodeRoundModel model{&m.m, &wp, nullptr, estimate(), heat, &sp};
-    model.cache_layers = c;
-    return price_decode_round(model, 4, 64);
-  };
-  const DecodeRoundPrice all = price(x, res, nullptr, nullptr), pinned = price(x, cold, nullptr, nullptr);
-  const DecodeRoundPrice served = price(x, cold, nullptr, &cached);
-  check(served.ok && served.ms == all.ms && served.cold_expert_bytes == 0 && pinned.ms > served.ms,
-        "uniform shares on a cached layer: its experts read from the device (" + ms(served.ms) + ", every expert "
-            "resident " + ms(all.ms) + ", without the cache " + ms(pinned.ms) + ")");
-  check(price(x, cold, nullptr, &other).ms == pinned.ms, "another layer's cache: priced as without it");
   ExpertHeatTable heat;
   heat.observe_decode(kLayer, std::vector<uint64_t>(kExperts, 50));
-  const DecodeRoundPrice hot = price(x, cold, &heat, &cached);
-  check(heat.has_signal(kLayer) && hot.ms == price(x, cold, &heat, nullptr).ms && hot.cold_expert_bytes > 0,
-        "measured heat on a cached layer: priced as the placement keeps its experts (" + ms(hot.ms) + ")");
-  const WalkPlan prior_res = resident(prior);
-  WalkPlan prior_cold = prior_res;
-  prior_cold.keep[size_t(prior.g1)] = Keep::host_read;
-  check(price(prior, prior_cold, nullptr, &cached).ms == price(prior, prior_cold, nullptr, nullptr).ms,
-        "the model's prior on a cached layer: priced as the placement keeps its experts");
+  // What the cold experts add to a round, in parts of what they add without a cache.
+  const auto missed = [&](const Model& m, const ExpertHeatTable* h, const std::vector<int>& layers) {
+    const WalkPlan res = resident(m);
+    WalkPlan cold = res;
+    cold.keep[size_t(m.g1)] = Keep::host_read;
+    const double all = price(m.m, &res, estimate(), sp, 4, 64, h);
+    const double without = price(m.m, &cold, estimate(), sp, 4, 64, h);
+    return (price(m.m, &cold, estimate(), sp, 4, 64, h, nullptr, &layers) - all) / (without - all);
+  };
+  const double uniform = missed(x, nullptr, cached), known = missed(x, &heat, cached);
+  check(uniform > 0.0 && uniform < known && known < 1.0,
+        "a cached layer misses part of its cold experts (" + std::to_string(known) + "), and less than uniform shares "
+            "say (" + std::to_string(uniform) + ")");
+  check(std::fabs(missed(prior, nullptr, cached) - known) < 1e-6, "a prior says which are routed to, as heat does");
+  check(missed(x, nullptr, other) == 1.0, "another layer's cache: priced as without it");
 }
 
 // Eight dense layers of 64 MiB, `off` of them off the device.
@@ -258,16 +261,10 @@ void dense_layers_where_they_run() {
   sp.cpu_cold_flops_per_ms = 4.0 * sp.cpu_cold_bytes_per_ms * 6.0;  // the CPU's FLOPs bound it past 6 rows
   WalkPlan wp;
   wp.keep.assign(m.objects.size(), Keep::resident);
-  std::vector<ObjectLocation> locs(m.objects.size(), ObjectLocation::resident);
-  const auto price = [&](int rows) {
-    return price_decode_round({&m, &wp, &locs, work, nullptr, &sp, &fits}, rows, 64).ms;
-  };
-  const double res4 = price(4), res16 = price(16);
-  for (int i = 0; i < 4; ++i) {
-    wp.keep[size_t(ids[size_t(i)])] = Keep::host_read;
-    locs[size_t(ids[size_t(i)])] = ObjectLocation::host_compute;
-  }
-  const double cpu1 = price(1), cpu4 = price(4), cpu8 = price(8), cpu16 = price(16);
+  const auto at = [&](int rows) { return price(m, &wp, work, sp, rows, 64, nullptr, &fits); };
+  const double res4 = at(4), res16 = at(16);
+  for (int i = 0; i < 4; ++i) to_cpu(&wp, ids[size_t(i)]);
+  const double cpu1 = at(1), cpu4 = at(4), cpu8 = at(8), cpu16 = at(16);
   const double mlp = double(kMlpBytes) / sp.cpu_cold_bytes_per_ms;
   check(cpu4 - res4 > 3.5 * mlp && cpu4 - res4 < 6.0 * mlp,
         "four MLPs on the CPU: the round waits for each (" + ms(cpu4) + " against " + ms(res4) + ", " + ms(mlp) +
@@ -275,11 +272,9 @@ void dense_layers_where_they_run() {
   check(cpu4 - cpu1 < 0.1 * cpu1 && cpu16 - cpu8 > 4.0 * mlp && cpu16 - cpu8 > 4.0 * (cpu8 - cpu4) / 4.0,
         "flat in the rows while the CPU's memory bounds it, then a step up a row (" + ms(cpu1) + ", " + ms(cpu4) +
             ", " + ms(cpu8) + ", " + ms(cpu16) + " at 1, 4, 8, 16 rows)");
-  for (int i = 0; i < 4; ++i) {
-    wp.keep[size_t(ids[size_t(i)])] = Keep::streamed;
-    locs[size_t(ids[size_t(i)])] = ObjectLocation::streamed;
-  }
-  const double st4 = price(4), st16 = price(16);
+  const WalkPlan on_cpu = wp;
+  for (int i = 0; i < 4; ++i) wp.keep[size_t(ids[size_t(i)])] = Keep::streamed;
+  const double st4 = at(4), st16 = at(16);
   check(st4 > res4 && std::fabs((st16 - st4) - (res16 - res4)) < 0.25 * st4,
         "streamed layers: their copies, whatever the rows (" + ms(st4) + ", " + ms(st16) + " at 4, 16 rows)");
 
@@ -294,41 +289,27 @@ void dense_layers_where_they_run() {
     fast.decode_copy_bytes_per_ms = 1e12;
     fast.gpu_launch_overhead_ms = 0.005;
     const double delta = 0.005;
-    auto price_fast = [&](const WalkPlan& p, const std::vector<ObjectLocation>& l, double extra_launch) {
-      HardwareSpeeds s = fast;
-      s.gpu_launch_overhead_ms += extra_launch;
-      return price_decode_round({&m, &p, &l, work, nullptr, &s, &fits}, 4, 64).ms;
+    // What `delta` more a launch adds to a round of `p`.
+    const auto grows = [&](const WalkPlan& p) {
+      HardwareSpeeds slow = fast;
+      slow.gpu_launch_overhead_ms += delta;
+      return price(m, &p, work, slow, 4, 64, nullptr, &fits) - price(m, &p, work, fast, 4, 64, nullptr, &fits);
     };
-    WalkPlan wp_res;
-    wp_res.keep.assign(m.objects.size(), Keep::resident);
-    std::vector<ObjectLocation> loc_res(m.objects.size(), ObjectLocation::resident);
-    const double res_d = price_fast(wp_res, loc_res, delta) - price_fast(wp_res, loc_res, 0.0);
+    WalkPlan all;
+    all.keep.assign(m.objects.size(), Keep::resident);
+    const double res_d = grows(all);
+    check(std::fabs((grows(wp) - res_d) - 3.0 * 2.0 * delta) < 1e-9,
+          "segmented launch cost: 4 streamed layers cut the round 3 times (" + ms(grows(wp) - res_d) + ")");
+    check(std::fabs((grows(on_cpu) - res_d) - 4.0 * 2.0 * delta) < 1e-9,
+          "segmented launch cost: 4 MLPs on the CPU cut the round 4 times (" + ms(grows(on_cpu) - res_d) + ")");
 
-    const double st_d = price_fast(wp, locs, delta) - price_fast(wp, locs, 0.0);
-    check(std::fabs((st_d - res_d) - 3.0 * 2.0 * delta) < 1e-9,
-          "segmented launch cost: 4 streamed layers cut the round 3 times (" + ms(st_d - res_d) + ")");
-
-    for (int i = 0; i < 4; ++i) {
-      wp.keep[size_t(ids[size_t(i)])] = Keep::host_read;
-      locs[size_t(ids[size_t(i)])] = ObjectLocation::host_compute;
+    // Without graphs of its own (the planner lent their room to weights) a round launches every kernel by itself,
+    // whether layers are off the device or not.
+    const double ungraphed = delta * double(2 * kLayers + 12 * 4);
+    for (WalkPlan p : {on_cpu, all}) {
+      p.disable_own_graphs = true;
+      check(std::fabs((grows(p) - res_d) - ungraphed) < 1e-9, "disable_own_graphs: a launch for every kernel");
     }
-    const double cpu_d = price_fast(wp, locs, delta) - price_fast(wp, locs, 0.0);
-    check(std::fabs((cpu_d - res_d) - 4.0 * 2.0 * delta) < 1e-9,
-          "segmented launch cost: 4 MLPs on the CPU cut the round 4 times (" + ms(cpu_d - res_d) + ")");
-
-    // When disable_own_graphs is set (planner lent graph_room.own to weights), launch overhead switches from
-    // per-segment to per-step ungraphed launch cost (kLayers * delta) for both offloaded and all-resident layouts.
-    WalkPlan wp_cpu_dis = wp;
-    wp_cpu_dis.disable_own_graphs = true;
-    const double cpu_dis_d = price_fast(wp_cpu_dis, locs, delta) - price_fast(wp_cpu_dis, locs, 0.0);
-    check(std::fabs((cpu_dis_d - res_d) - double(kLayers) * delta) < 1e-9,
-          "disable_own_graphs: CPU-MLP layout pays per-step ungraphed launch overhead (kLayers * delta)");
-
-    WalkPlan wp_res_dis = wp_res;
-    wp_res_dis.disable_own_graphs = true;
-    const double res_dis_d = price_fast(wp_res_dis, loc_res, delta) - price_fast(wp_res_dis, loc_res, 0.0);
-    check(std::fabs((res_dis_d - res_d) - double(kLayers) * delta) < 1e-9,
-          "disable_own_graphs: all-resident layout still pays per-step ungraphed launch overhead (kLayers * delta)");
   }
 }
 
@@ -336,18 +317,17 @@ void kv_follows_the_step_work() {
   const HardwareSpeeds sp = speeds();
   const Model x = make();
   const WalkPlan wp = resident(x);
-  const DecodeRoundModel dense{&x.m, &wp, nullptr, estimate(), nullptr, &sp};
-  const DecodeRoundModel native{&x.m, &wp, nullptr, estimate(2048), nullptr, &sp};
-  const double d4 = price_decode_round(dense, 1, 4096).ms, d32 = price_decode_round(dense, 1, 32768).ms;
-  const double n4 = price_decode_round(native, 1, 4096).ms, n32 = price_decode_round(native, 1, 32768).ms;
+  const auto at = [&](const WalkPlan& p, int64_t sparse_tokens, int64_t ctx) {
+    return price(x.m, &p, estimate(sparse_tokens), sp, 1, ctx);
+  };
+  const double d4 = at(wp, 0, 4096), d32 = at(wp, 0, 32768), n4 = at(wp, 2048, 4096), n32 = at(wp, 2048, 32768);
   check(d32 > d4 && std::fabs(n32 - n4) < 1e-9 && n32 < d32,
         "a native indexer's sparse K/V read: flat past its selection (" + ms(n4) + ", " + ms(n32) +
             "), a dense read grows (" + ms(d4) + ", " + ms(d32) + ")");
   WalkPlan host = wp;
   host.keep[size_t(x.kv)] = Keep::host_read;
-  const DecodeRoundPrice hosted = price_decode_round({&x.m, &host, nullptr, estimate(), nullptr, &sp}, 1, 32768);
-  check(hosted.ms > d32 && std::fabs(hosted.kv_read_bytes - 32768.0 * kKvPerToken) < 1.0,
-        "K/V read in place from host memory: dearer (" + ms(hosted.ms) + " against " + ms(d32) + ")");
+  check(at(host, 0, 32768) > d32,
+        "K/V read in place from host memory: dearer (" + ms(at(host, 0, 32768)) + " against " + ms(d32) + ")");
 }
 
 // A drafter of a context part (64 MiB, its context step may wait), a draft part (256 MiB) and a sparse codebook
@@ -369,7 +349,10 @@ void drafter_reads_where_they_live() {
   d.uses = {StepUse{ctx, 0, 64 * kMiB}, StepUse{draft, 0, 256 * kMiB}, sparse};
   m.steps.push_back(d);
   WalkPlan wp = resident(x);
-  const auto price = [&] { return price_drafter_reads({&m, &wp, nullptr, estimate(), nullptr, &sp}); };
+  const ExpertGroupShares shares(m, nullptr);
+  const auto price = [&] {
+    return price_drafter_reads({.manifest = &m, .walk = &wp, .shares = &shares, .speeds = &sp});
+  };
   const DrafterReadPrice held = price();
   const double hbm = sp.gpu_hbm_bytes_per_ms;
   check(std::fabs(held.bytes - 448.0 * double(kMiB)) < 1.0 &&
@@ -430,9 +413,8 @@ void drafter_experts_apart() {
   WalkPlan wp = resident(x);
   const interfaces::ModuleNode* node = &tree;
   const auto price = [&] {
-    DecodeRoundModel model{&m, &wp, nullptr, estimate(), nullptr, &sp};
-    model.tree = node;
-    return price_drafter_reads(model);
+    const ExpertGroupShares shares(m, nullptr);
+    return price_drafter_reads({.manifest = &m, .walk = &wp, .shares = &shares, .speeds = &sp, .tree = node});
   };
   const double hbm = sp.gpu_hbm_bytes_per_ms;
   // One step's row touches a given expert with top_k / experts: 2 MiB of each group.
@@ -491,16 +473,43 @@ void drafter_experts_apart() {
 
 void nothing_without_inputs() {
   const HardwareSpeeds sp = speeds();
-  HardwareSpeeds none;
   const Model x = make();
-  check(!price_decode_round({nullptr, nullptr, nullptr, estimate(), nullptr, &sp}, 1, 64).ok &&
-            !price_decode_round({&x.m, nullptr, nullptr, {}, nullptr, &sp}, 1, 64).ok &&
-            !price_decode_round({&x.m, nullptr, nullptr, estimate(), nullptr, &none}, 1, 64).ok,
+  const ExpertGroupShares shares(x.m, nullptr);
+  check(price_decode_round({.estimate = estimate(), .shares = &shares, .speeds = &sp}, 1, 64) == 0.0 &&
+            price(x.m, nullptr, {}, sp, 1, 64) == 0.0 &&
+            price(x.m, nullptr, estimate(), HardwareSpeeds{}, 1, 64) == 0.0,
         "no manifest, estimate or valid speeds: nothing priced");
-  const DecodeRoundPrice no_walk = price_decode_round({&x.m, nullptr, nullptr, estimate(), nullptr, &sp}, 2, 64);
   const WalkPlan wp = resident(x);
-  const DecodeRoundPrice res = price_decode_round({&x.m, &wp, nullptr, estimate(), nullptr, &sp}, 2, 64);
-  check(no_walk.ok && no_walk.ms == res.ms, "no placement: every object on the device");
+  const double held = price(x.m, &wp, estimate(), sp, 2, 64);
+  check(held > 0.0 && price(x.m, nullptr, estimate(), sp, 2, 64) == held, "no placement: every object on the device");
+}
+
+// Of a round with a drafter's steps, what each further draft step reads again.
+void drafters_steps_of_a_round() {
+  const HardwareSpeeds sp = speeds();
+  Model x = make();
+  const int part = add(&x.m, ObjectKind::drafter_weights, OwnerKind::model, 0, 64 * kMiB, 0);
+  x.m.objects[size_t(part)].draft_step_bytes = 32 * kMiB;
+  ResourceStep d;
+  d.kind = StepKind::drafter_round;
+  d.rows = 1;
+  d.uses = {StepUse{part, 0, 64 * kMiB}};
+  x.m.steps.push_back(d);
+  const ExpertGroupShares shares(x.m, nullptr);
+  const auto at = [&](const WalkPlan& wp, std::optional<double> steps) {
+    return price_decode_round({.manifest = &x.m, .walk = &wp, .estimate = estimate(), .shares = &shares, .speeds = &sp,
+                               .draft_steps = steps},
+                              4, 64);
+  };
+  WalkPlan wp = resident(x);
+  const double target = at(wp, std::nullopt), one = at(wp, 1.0), three = at(wp, 3.0);
+  const double again = 2.0 * 32.0 * double(kMiB);  // two further steps read the part's 32 MiB
+  check(at(wp, 0.5) == one && target < one && std::fabs(three - one - again / sp.gpu_hbm_bytes_per_ms) < 1e-9,
+        "the first step beside the target's, each further one what it reads again (" + ms(target) + ", " + ms(one) +
+            ", " + ms(three) + ")");
+  wp.keep[size_t(part)] = Keep::host_read;
+  check(std::fabs(at(wp, 3.0) - at(wp, 1.0) - again / DenseRates::of(sp).mapped_bytes_per_ms) < 1e-9,
+        "over the link where the part is off the device");
 }
 
 }  // namespace
@@ -509,11 +518,12 @@ int main() {
   flyx::test::print_passes = true;
   skewed_experts_read_less();
   cold_experts_where_they_live();
-  cache_layers_read_the_device();
+  cache_layers_find_experts_on_the_device();
   dense_layers_where_they_run();
   kv_follows_the_step_work();
   drafter_reads_where_they_live();
   drafter_experts_apart();
   nothing_without_inputs();
+  drafters_steps_of_a_round();
   return flyx::test::finish("decode_round_cost_test");
 }

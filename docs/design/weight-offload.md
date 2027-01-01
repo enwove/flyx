@@ -948,11 +948,11 @@ The first layout selects hot experts from prompt routes, the learned `expert_pro
 order. Later replies reuse resident experts unless prefill overwrote them. Mid-decode rebalancing skips
 cached layers, whose rounds replace experts directly.
 
-Without route history or priors, `plan::price_decode_round` initially prices cached experts as device
-reads so wider draft rounds get a chance to run and supply timings. When comparing host and device
-placement of exact K/V for a native indexer or a 2-bit copy, the planner charges half the predicted
-cache miss cost (`kExpertCacheMissShare`) to allow for reuse across rounds. Only cached expert bytes
-receive this discount, including those read by MTP steps. Dense reads retain their full cost.
+`plan::price_decode_round` charges a cached layer for part of the misses its experts' shares predict, as the cache
+keeps the experts of the last rounds: half of them with route history or a prior, a fifth of them without
+(`kCacheMissKnown`, `kCacheMissUniform`). The planner compares layouts by this price and the draft chooser starts from
+it. Only cached expert bytes receive the discount, including those read by MTP steps. Dense reads retain their full
+cost.
 
 `expert_cache=0` ([server options](../server.md#execution-fusion-and-profiling)) turns the cache off.
 `FLYX_DECODE_EXPERTS` bounds the experts a layer keeps, to measure a smaller device. `flyx bench --prompts` prints the

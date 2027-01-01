@@ -338,9 +338,7 @@ uint64_t decode_ring_carried_bytes(const interfaces::ResourceObject& o, const Wa
   const size_t id = size_t(o.id);
   if (o.kind != interfaces::ObjectKind::dense_weights || id >= wp.keep.size()) return 0;
   if (wp.keep[id] == Keep::streamed) return o.bytes;
-  if (wp.keep[id] != Keep::host_read || id >= wp.compute_target.size() ||
-      wp.compute_target[id] != FLYX_RES_COMPUTE_CPU || o.owner.kind != interfaces::OwnerKind::layer)
-    return 0;
+  if (!cpu_computes(wp, id) || o.owner.kind != interfaces::OwnerKind::layer) return 0;
   for (const DenseCpuFit& f : fits)
     if (f.physical_layer == o.owner.index) return o.bytes - std::min(o.bytes, f.mlp_bytes);
   return 0;

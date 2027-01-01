@@ -73,6 +73,12 @@ inline bool host_copy_pageable(const WalkPlan& wp, size_t id) {
   return id < wp.host_pageable.size() && wp.host_pageable[id] != 0;
 }
 
+// Whether the CPU computes this object's part where its host copy lies.
+inline bool cpu_computes(const WalkPlan& wp, size_t id) {
+  return id < wp.keep.size() && wp.keep[id] == Keep::host_read && id < wp.compute_target.size() &&
+         wp.compute_target[id] == FLYX_RES_COMPUTE_CPU;
+}
+
 // Floor placement: every host-backed object streamed (pull before use, release after; write-back only changed);
 // device-only kinds (`graph` -> resident, `staging` -> lent) stay on device without host pulls.
 WalkPlan floor_plan(const interfaces::ResourceManifest& m);

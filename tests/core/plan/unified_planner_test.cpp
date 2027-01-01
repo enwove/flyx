@@ -77,6 +77,7 @@
 #include "models/common/model_tree_builder.h"
 #include "tests/common/check.h"
 #include "tests/common/layer_workspaces.h"
+#include "tests/common/routed_step_work.h"
 
 using namespace flyx;
 using namespace flyx::plan;
@@ -200,10 +201,7 @@ struct MoeRig {
       ++builds;
       return m;
     };
-    req.estimate_step_work = [](const ResourceManifest& m, int s, int rows, int64_t ctx) {
-      (void)rows;
-      return estimate_manifest_step_work(m, s, ctx);
-    };
+    req.estimate_step_work = test::routed_step_work(sh.top_k);
     req.state.budgets.device_bytes = 12 * kGiB;
     req.state.budgets.pinned_bytes = 10 * kGiB;
     req.state.budgets.ram_bytes = 28 * kGiB;
@@ -2211,7 +2209,7 @@ uint64_t settled_digest(UnifiedPlan p) {
   for (LayerResidency2D& l : p.layers) std::sort(l.resident_expert_ids.begin(), l.resident_expert_ids.end());
   return plan_hash(p);
 }
-// Less the price too, which a settled layout keeps from the position that solved it.
+// Less the price too, which a settled layout keeps from the heat that solved it.
 uint64_t settled_layout_digest(UnifiedPlan p) {
   p.exec_ms = p.total_cost_ms = 0.0;
   return settled_digest(std::move(p));
@@ -2264,7 +2262,8 @@ void test_settled_decode_layout() {
           "settled decode layout: another session's request is answered from it");
     UnifiedPlanner fresh;
     const UnifiedPlan solved = solve(fresh, session, 8 * kGiB, last.resident_keys);
-    check(fresh.decode_layout_reuses() == 0 && solved.ok && settled_digest(again) == settled_digest(solved),
+    check(fresh.decode_layout_reuses() == 0 && solved.ok &&
+              settled_layout_digest(again) == settled_layout_digest(solved),
           "settled decode layout: the plan a planner without it solves");
     check(again.manifest_req.session_id == session && again.layout_hash != last.layout_hash &&
               !(again.resident_keys == last.resident_keys),
@@ -2283,7 +2282,8 @@ void test_settled_decode_layout() {
     const UnifiedPlan again = solve(planner, session, 8 * kGiB, last.resident_keys, pos);
     UnifiedPlanner fresh;
     check(planner.decode_layout_reuses() == reuses + (session - 20) &&
-              settled_digest(again) == settled_digest(solve(fresh, session, 8 * kGiB, last.resident_keys, pos)),
+              settled_layout_digest(again) ==
+                  settled_layout_digest(solve(fresh, session, 8 * kGiB, last.resident_keys, pos)),
           "settled decode layout: each context bucket keeps its own");
   }
 
@@ -2302,7 +2302,8 @@ void test_settled_decode_layout() {
   const UnifiedPlan larger = solve(planner, 12, 9 * kGiB, last.resident_keys);
   UnifiedPlanner fresh;
   check(planner.decode_layout_reuses() == reuses + 2 &&
-            settled_digest(larger) == settled_digest(solve(fresh, 12, 9 * kGiB, last.resident_keys)),
+            settled_layout_digest(larger) ==
+                settled_layout_digest(solve(fresh, 12, 9 * kGiB, last.resident_keys)),
         "settled decode layout: a larger budget is answered from it as a planner without it solves");
   planner.clear_cache();
   check(solve(planner, 11, 7 * kGiB, {}).ok && planner.decode_layout_reuses() == reuses + 2,
@@ -2588,9 +2589,8 @@ void test_heat_gap_skips_expert_cache_layers() {
                                              std::to_string(free.saving_per_round_ms) + " ms)");
 }
 
-// Where a native indexer's K/V lives beside an expert cache.  Hosting it leaves the device more experts, whose misses the
-// price draws anew each round while the cache keeps the last rounds' experts: the K/V goes to host memory where its
-// reads there are cheap, and stays on the device where hosting would win by those priced misses alone.
+// Where a native indexer's K/V lives beside an expert cache: where a round is priced lower, its reads of the K/V in
+// host memory against the experts the device holds in its stead.
 void test_native_kv_place_beside_expert_cache() {
   struct Solved {
     int share;
@@ -2606,6 +2606,11 @@ void test_native_kv_place_beside_expert_cache() {
     rig.req.state.expert_cache = true;
     const auto solve = [&] { return UnifiedPlanner().solve_decode_layout(rig.req, rig.req.work.post_ctx()); };
     const UnifiedPlan p = solve();
+    rig.req.work.pos_begin += 2000;
+    const UnifiedPlan later = solve();
+    check(later.exec_ms == p.exec_ms && kv_on_device(later) == kv_on_device(p),
+          "native K/V beside an expert cache: one answer for every position a layout serves");
+    rig.req.work.pos_begin -= 2000;
     rig.req.work.force_kv_indexed = false;
     const UnifiedPlan device = solve();
     check(p.ok && device.ok && kv_on_device(device) && !p.expert_cache_layers.empty(),
@@ -2620,10 +2625,9 @@ void test_native_kv_place_beside_expert_cache() {
   // A hosted round is a constant and its K/V's read, the part 1 / share of one time.
   const double read_ms = (before.ms - last.ms) / (1.0 / before.share - 1.0 / last.share);
   const double rest_ms = last.ms - read_ms / last.share;
-  const int kept = int(std::count_if(all.begin(), all.end(), [&](const Solved& s) {
-    return !s.hosted && rest_ms + read_ms / s.share < s.device_ms;
-  }));
-  check(kept > 0, "native K/V beside an expert cache: a hosted layout priced lower by its misses alone is not taken");
+  for (const Solved& s : all)
+    check(s.hosted == (rest_ms + read_ms / s.share < s.device_ms) && s.ms <= s.device_ms,
+          "native K/V beside an expert cache: hosted where that is cheaper, one read in " + std::to_string(s.share));
 }
 
 void test_settled_decode_layout_guards() {
@@ -2635,9 +2639,8 @@ void test_settled_decode_layout_guards() {
     const UnifiedPlan later = c.solve(planner, 4, 3900);
     const UnifiedPlan solved = c.solve_fresh(4, 3900);
     check(first.ok && planner.decode_layout_reuses() == 1 &&
-              settled_layout_digest(later) == settled_layout_digest(solved) && later.exec_ms == first.exec_ms &&
-              later.total_cost_ms == first.total_cost_ms && solved.exec_ms != first.exec_ms,
-          "settled decode layout: another position of its context bucket, at the price of the one that solved it");
+              settled_digest(later) == settled_digest(solved) && later.exec_ms == first.exec_ms,
+          "settled decode layout: another position of its context bucket, at the same price");
   }
   {
     // A fixed tier's pageable host copy changes the host copies decode keeps.
@@ -2695,10 +2698,10 @@ void test_settled_decode_layout_guards() {
           "settled decode layout: a layout with a native indexer's K/V in host memory is not settled");
   }
   {
-    // Over a link faster than device memory the K/V read whole in place costs less late in a bucket, where the
-    // device's reads have grown: a layout whose K/V stays on the device by one position's prices is solved at another.
-    // The device reads the K/V the position sees (as the engine's step work model prices it), the previous layout
-    // hosted the K/V, and no weight's host copy is pinned (over such a link one read in place costs a round nothing).
+    // Over a link faster than device memory the K/V read whole in place costs less than on the device, and more so the
+    // more of it a round reads: early in a bucket and late in it, the layout is the one for the bucket's end.  The
+    // device reads the K/V the position sees (as the engine's step work model prices it), the previous layout hosted
+    // the K/V, and no weight's host copy is pinned (over such a link one read in place costs a round nothing).
     SettledCase c(Kv::native_indexer, /*native_read_share=*/1);
     c.rig.hw.host_read_bytes_per_ms = 5.0 * c.rig.hw.gpu_hbm_bytes_per_ms;
     c.rig.req.estimate_step_work = [](const ResourceManifest& m, int s, int, int64_t ctx) {
@@ -2719,9 +2722,9 @@ void test_settled_decode_layout_guards() {
     const UnifiedPlan early = c.solve(planner, 3, 1, held);
     const UnifiedPlan late = c.solve(planner, 4, 3900, held);
     const UnifiedPlan late_solved = c.solve_fresh(4, 3900, held);
-    check(holds_every_weight(early) && kv_on_device(early) && !kv_on_device(late_solved) &&
+    check(holds_every_weight(early) && !kv_on_device(early) && early.exec_ms == late.exec_ms &&
               settled_digest(late) == settled_digest(late_solved),
-          "settled decode layout: a native indexer's K/V placed by one position's prices is solved at another");
+          "settled decode layout: a native indexer's K/V is placed alike at every position of a bucket");
   }
 }
 
@@ -3279,12 +3282,6 @@ void test_bound_pass_width_quotes() {
   sh.top_k = 10;
   sh.expert_bytes_per_layer = 128 * 12 * kMiB;  // 12 MiB an expert
   MoeRig rig(sh);
-  // The routed experts a row, which the pageable stage's price reads (price_bound_pass_stage).
-  rig.req.estimate_step_work = [k = sh.top_k](const ResourceManifest& m, int s, int, int64_t ctx) {
-    StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);
-    w.moe_top_k = k;
-    return w;
-  };
   rig.req.state.budgets.device_bytes = 12 * kGiB;
   rig.req.work.rows = 1;
   rig.req.work.pos_begin = 4096;
@@ -3370,11 +3367,6 @@ void test_bound_pass_room_keeps_full_context_sessions() {
   sh.top_k = 10;
   sh.expert_bytes_per_layer = 128 * 12 * kMiB;
   MoeRig rig(sh);
-  rig.req.estimate_step_work = [k = sh.top_k](const ResourceManifest& m, int s, int, int64_t ctx) {
-    StepWorkEstimate w = estimate_manifest_step_work(m, s, ctx);
-    w.moe_top_k = k;
-    return w;
-  };
   rig.req.state.budgets.device_bytes = 64 * kGiB;
   rig.req.state.decode_budgets = rig.req.state.budgets;
   rig.req.work.rows = 1;
@@ -3541,16 +3533,16 @@ void test_layout_round_prices() {
   // The target's share of a round of `rows` rows on `p`, by the rounds' heat and CPU MLP fits and the cache layers
   // `cache`.
   const auto target = [&](const UnifiedPlan& p, const LayoutRounds& r, int rows, const std::vector<int>& cache = {}) {
+    const ExpertGroupShares shares(*p.manifest, r.heat);
     DecodeRoundModel model;
     model.manifest = p.manifest.get();
     model.walk = &p.walk_plan;
-    model.locations = &p.object_locations;
     model.estimate = r.estimate;
-    model.heat = r.heat;
+    model.shares = &shares;
     model.speeds = r.speeds;
     model.dense_cpu = r.dense_cpu;
     model.cache_layers = &cache;
-    return price_decode_round(model, rows, kContext).ms;
+    return price_decode_round(model, rows, kContext);
   };
   const auto close_to = [](double a, double b) { return std::fabs(a - b) <= 1e-9 * std::max(1.0, std::fabs(b)); };
   const auto price = [&](const LayoutRounds& r, const UnifiedPlan& p, int sessions = 1) {
@@ -3624,11 +3616,11 @@ void test_layout_round_prices() {
   // routes the rows to the first group, fewer distinct experts read; a cache on the layer, with no heat, reads its
   // experts from device memory.  Each changes the price of a lookup round's 16 rows.
   UnifiedPlan on_host = layout_of({16, 32, 512}, Experts::target);
-  on_host.object_locations.assign(on_host.manifest->objects.size(), ObjectLocation::resident);
+  on_host.walk_plan.compute_target.assign(on_host.manifest->objects.size(), FLYX_RES_COMPUTE_GPU);
   for (const ResourceObject& o : on_host.manifest->objects) {
     if (o.kind != ObjectKind::expert_group && o.kind != ObjectKind::dense_weights) continue;
     on_host.walk_plan.keep[size_t(o.id)] = Keep::host_read;
-    if (o.kind == ObjectKind::dense_weights) on_host.object_locations[size_t(o.id)] = ObjectLocation::host_compute;
+    if (o.kind == ObjectKind::dense_weights) on_host.walk_plan.compute_target[size_t(o.id)] = FLYX_RES_COMPUTE_CPU;
   }
   std::vector<DenseCpuFit> fits(1);
   fits[0].physical_layer = 0;
@@ -3657,7 +3649,7 @@ void test_layout_round_prices() {
   check(heat.has_signal(0) && lookups_read(hot, {}) && target(on_host, hot, 16) < run_on_cpu,
         "round prices: the expert heat, fewer distinct experts read where the routes are skewed");
   check(lookups_read(on_cpu, cached) && target(on_host, on_cpu, 16, cached) < run_on_cpu,
-        "round prices: the cache layers, a cached layer's experts read from device memory");
+        "round prices: the cache layers, most of a cached layer's experts read from device memory");
 
   // The least a draft step reads (8 MiB, 1/64 ms) for a drafter of 1 MiB, and the bytes the model's description
   // states (256 MiB, 0.5 ms) for a manifest with no drafter's weights.

@@ -103,8 +103,8 @@ class DensePaths {
     req.rows = t_.problem.rows;
     req.decode_sessions = std::max(1, t_.state().decode_sessions);
     req.streaming_allowed = t_.state().decode_streamed_weights;
-    req.graph_loss_ms = graphs && stages_experts ? t_.facts.graph_loss_ms : 0.0;
-    req.segment_launch_ms = graphs && !stages_experts ? t_.facts.graph_segment_ms : 0.0;
+    req.graph_loss_ms = graphs && stages_experts ? t_.facts.launch.ungraphed_ms : 0.0;
+    req.segment_launch_ms = graphs && !stages_experts ? t_.facts.launch.segment_ms : 0.0;
     req.allow_auto_cpu = t_.work().allow_host_compute;
     req.force_cpu = t_.work().force_host_compute;
     req.force_streamed = streams_every_dense_layer(t_);

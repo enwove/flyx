@@ -173,19 +173,19 @@ plan::ContextFit Engine::check_shared_kv_fit(int end, const Session* reuse, cons
   incoming->holds_layers = plan::holds_every_layer(candidate);
   if (!incoming->holds_layers || !change.leaving.empty()) {
     // No CPU MLPs: a prompt pass streams the dense layers off the device, whose further rows cost the GPU's work alone.
+    const plan::ExpertGroupShares shares(*candidate.manifest, &expert_heat_);
     plan::DecodeRoundModel rows;
     rows.manifest = candidate.manifest.get();
     rows.walk = &candidate.walk_plan;
-    rows.locations = &candidate.object_locations;
     rows.estimate = loop.estimate_step_work;
-    rows.heat = &expert_heat_;
+    rows.shares = &shares;
     rows.speeds = &hardware_speeds_;
     const int wide = std::max(2, prefill_base());
-    const auto one = plan::price_decode_round(rows, 1, end), pass = plan::price_decode_round(rows, wide, end);
-    if (one.ok && pass.ok)
+    const double one = plan::price_decode_round(rows, 1, end), pass = plan::price_decode_round(rows, wide, end);
+    if (one > 0.0 && pass > 0.0)
       incoming->prompt = {
-          .pass_ms = one.ms,
-          .row_ms = std::max(0.0, pass.ms - one.ms) / (wide - 1),
+          .pass_ms = one,
+          .row_ms = std::max(0.0, pass - one) / (wide - 1),
           .pass_rows = widest_pass_rows(int(work.max_ctx), bound.session.kv_geometry.get(), explicit_chunk(chunk))};
   }
   const auto& layout = candidate.walk_plan;

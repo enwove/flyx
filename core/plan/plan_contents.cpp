@@ -134,7 +134,6 @@ void populate_key_sets(const ResourceManifest& m, const WalkPlan& wp, UnifiedPla
     const size_t id = size_t(o.id);
     const uint64_t k = object_key_of(o);
     const Keep keep = wp.keep[id];
-    const bool is_cpu_compute = (id < wp.compute_target.size() && wp.compute_target[id] == FLYX_RES_COMPUTE_CPU);
     if (keep == Keep::resident) {
       out->resident_keys.insert(k);
       if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer && partial.contains(o.owner.index) &&
@@ -143,7 +142,7 @@ void populate_key_sets(const ResourceManifest& m, const WalkPlan& wp, UnifiedPla
         out->demand_fill_keys.insert(k);
     } else if (keep == Keep::host_read) {
       out->host_read_keys.insert(k);
-      if (is_cpu_compute) out->host_compute_keys.insert(k);
+      if (cpu_computes(wp, id)) out->host_compute_keys.insert(k);
       out->off_gpu_keys.insert(k);
     } else if (keep == Keep::streamed) {
       out->off_gpu_keys.insert(k);
