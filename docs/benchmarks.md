@@ -373,11 +373,13 @@ needs 44.6 GiB for the routed experts alone.
 | GPU | flyx `--auto` | flyx `--auto aggressive` | llama.cpp | SGLang | Basalt |
 |---|---:|---:|---:|---:|---:|
 | RTX 5090 (32 GB) | 24.81 s, 170.90 tok/s | **13.09 s, 186.67 tok/s** | 111.71 s, 104.43 tok/s | - | 12.57 s, 77.36 tok/s |
-| RTX 4090 (24 GB) | 39.37 s, 112.54 tok/s | **24.75 s, 119.06 tok/s** | 189.77 s, 52.93 tok/s | - | - |
+| RTX 4090 (24 GB) | 40.44 s, 115.98 tok/s | **23.83 s, 138.08 tok/s** | 189.77 s, 52.93 tok/s | - | - |
 | RTX 5080 (16 GB) | 47.93 s, 68.34 tok/s | 23.68 s, 72.62 tok/s | 289.77 s, 40.46 tok/s | - | **23.03 s, 154.27 tok/s** |
 
-On the RTX 5090, both flyx modes and Basalt ran on the [EPYC-Genoa host](../bench/prompts/256k.md#hardware-and-builds-behind-the-tables).
-The llama.cpp result comes from the earlier EPYC 9554 host. CPU offload makes Nano sensitive to the host.
+CPU offload makes Nano sensitive to the [host](../bench/prompts/256k.md#hardware-and-builds-behind-the-tables).
+For each GPU we measured both flyx modes and, where supported, Basalt on one host.
+The RTX 5090 and RTX 4090 llama.cpp results come from earlier hosts.
+[Basalt requires a Blackwell primary GPU](https://github.com/jesdga95/basalt/blob/aa496863656d0ba74ea728e7512b834c9cc822a8/docs/platforms.md#L7-L9).
 
 <details>
 <summary>flyx, llama.cpp and Basalt server commands</summary>
