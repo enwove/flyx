@@ -82,14 +82,20 @@ ojson plan_json(bool loaded) {
   return {{"dynamic", false}, {"off", Engine::kPlannerName}, {"epoch", 0}, {"changes", ojson::array()}};
 }
 
-ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
+// What the served model and its requests did, and the GPU's live figures (device_ok: `d` has them).
+struct Readings {
+  ModelHost::Served served;
   TelemetrySnapshot t;
   flyx_device_stats d{};
   bool device_ok = false;
-  const ModelHost::Served served = s.host->served();
-  const std::string health_error = served.sched ? served.sched->device_failure() : std::string();
-  if (served.sched) {
-    served.sched->telemetry(&t, &d, &device_ok);
+};
+
+Readings take_readings(const Server& s) {
+  Readings now;
+  now.served = s.host->served();
+  TelemetrySnapshot& t = now.t;
+  if (now.served.sched) {
+    now.served.sched->telemetry(&t, &now.d, &now.device_ok);
   } else {  // no model: none named yet, or one being fetched or loaded (the "load" object says which)
     s.host->telemetry(&t);  // what the models before counted
     t.loaded = false;
@@ -99,13 +105,15 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
     // found, else the one the models before ran on.
     const std::string hint = s.device_probe.is_object() ? s.device_probe.value("name", t.model.device) : t.model.device;
     std::string name;
-    device_ok = nvml_device_stats(hint, &d, &name);
-    if (device_ok) t.model.device = name;
+    now.device_ok = nvml_device_stats(hint, &now.d, &name);
+    if (now.device_ok) t.model.device = name;
   }
   t.started_at = s.started_at;  // the server's, not the served model's
-  const double now = os::unix_seconds();
-  const auto& m = t.model;
+  return now;
+}
 
+ojson model_json(const ModelHost::Served& served, const TelemetrySnapshot& t) {
+  const auto& m = t.model;
   ojson model = {{"id", served.sched ? ojson(served.name) : ojson(nullptr)}, {"loaded", t.loaded},
                  {"context", served.sched ? ojson(served.sched->max_ctx()) : ojson(nullptr)}};
   if (t.loaded) {
@@ -140,37 +148,99 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
                                 {"runtime", gpu && m.held.runtime_known ? ojson(m.held.runtime) : ojson(nullptr)}};
     }
   }
-  const bool running = t.phase == TelemetrySnapshot::kPrefill || t.phase == TelemetrySnapshot::kDecode;
+  return model;
+}
+
+ojson state_json(const TelemetrySnapshot& t) {
   ojson state = {{"phase", phase_name(t.phase)}, {"queued", t.queued}, {"running", t.running}};
-  if (running) {
-    state["label"] = t.label;
-    if (!t.response_id.empty()) state["id"] = t.response_id;
-    state["session"] = t.session;
-    state["prompt_tokens"] = t.prompt_tokens;
-    state["reused_tokens"] = known(t.reused_tokens);
-    state["prefilled"] = t.prefilled;
-    state["generated"] = t.generated;
-    state["tokens_per_round"] = t.tokens_per_round;
-    state["rounds"] = t.rounds;
-    state["drafted"] = t.drafted;
-    state["accepted"] = t.accepted;
-    state["decode_tok_s"] = known(t.request_decode_tok_s);
-    state["prefill_tok_s"] = known(t.request_prefill_tok_s);
-    state["max_new_tokens"] = t.max_new_tokens;
-    state["elapsed_s"] = t.elapsed_ms / 1000;
-  }
+  if (t.phase != TelemetrySnapshot::kPrefill && t.phase != TelemetrySnapshot::kDecode) return state;
+  state["label"] = t.label;
+  if (!t.response_id.empty()) state["id"] = t.response_id;
+  state["session"] = t.session;
+  state["prompt_tokens"] = t.prompt_tokens;
+  state["reused_tokens"] = known(t.reused_tokens);
+  state["prefilled"] = t.prefilled;
+  state["generated"] = t.generated;
+  state["tokens_per_round"] = t.tokens_per_round;
+  state["rounds"] = t.rounds;
+  state["drafted"] = t.drafted;
+  state["accepted"] = t.accepted;
+  state["decode_tok_s"] = known(t.request_decode_tok_s);
+  state["prefill_tok_s"] = known(t.request_prefill_tok_s);
+  state["max_new_tokens"] = t.max_new_tokens;
+  state["elapsed_s"] = t.elapsed_ms / 1000;
+  return state;
+}
+
+ojson sessions_json(const TelemetrySnapshot& t) {
   ojson sessions = ojson::array();
   for (const auto& sl : t.sessions)
     sessions.push_back({{"id", sl.id}, {"tokens", sl.tokens}, {"capacity", sl.capacity},
                         {"device_bytes", sl.device_bytes}, {"host_bytes", sl.host_bytes},
                         {"session_key", str_or_null(sl.session_key)}});
-  ojson device = served.sched ? ojson(nullptr) : s.device_probe;  // no model: what the start-up probe found
-  if (!served.sched && device.is_object()) {
+  return sessions;
+}
+
+// What the GPU's link carried, a class of transfers at a time.
+ojson bus_bill_json(const flyx_bus_bill& bill) {
+  auto interval = [&](const flyx_bus_interval& v, uint64_t divisor) {
+    auto bytes = [&](uint64_t n) -> ojson {
+      if (!divisor || !bill.counters_valid) return nullptr;
+      return double(n) / double(divisor);
+    };
+    return ojson{{"rx_bytes", bytes(v.rx_bytes)}, {"tx_bytes", bytes(v.tx_bytes)},
+                 {"seconds", divisor ? ojson(v.seconds / double(divisor)) : ojson(nullptr)}};
+  };
+  constexpr const char* names[] = {"cold_experts", "hosted_copies", "exact_host_rows",
+                                   "staging",      "maintenance",   "other"};
+  ojson per_round = ojson::object(), estimated = ojson::object();
+  for (int i = 0; i < FLYX_BUS_CLASSES; ++i) {
+    if (i == FLYX_BUS_MAINTENANCE) continue;
+    auto v = interval(bill.classes[i], bill.samples);
+    v["observed_visits"] = bill.observed_visits[i];
+    v["represented_visits"] = bill.represented_visits[i];
+    v["observed"] = interval(bill.observed[i], 1);
+    per_round[names[i]] = std::move(v);
+    estimated[names[i]] = {{"rx_bytes", known(bill.estimated_rx_per_round[i])},
+                           {"tx_bytes", known(bill.estimated_tx_per_round[i])}};
+  }
+  constexpr const char* paths[] = {"resident", "sm_mapped", "sm_mapped", "cpu"};
+  return {{"rounds", bill.rounds},
+          {"committed_tokens", bill.tokens},
+          {"sampled_rounds", bill.samples},
+          {"decode", interval(bill.decode, 1)},
+          {"reference_rounds", bill.reference_rounds},
+          {"reference", interval(bill.reference, 1)},
+          {"per_sampled_round", per_round},
+          {"estimated_bytes_per_round", estimated},
+          {"hosted_scan_payload_bytes", bill.hosted_scan_payload_bytes},
+          {"exact_scan_payload_bytes", bill.exact_scan_payload_bytes},
+          {"copy_transitions", interval(bill.copy_transitions, 1)},
+          {"copy_transitions_per_round", interval(bill.copy_transitions, bill.rounds)},
+          {"reference_transitions", interval(bill.reference_transitions, 1)},
+          {"maintenance", interval(bill.classes[FLYX_BUS_MAINTENANCE], 1)},
+          {"maintenance_per_round", interval(bill.classes[FLYX_BUS_MAINTENANCE], bill.rounds)},
+          {"overlapping_requests", bool(bill.shared_device)},
+          {"hosted_copy_count", bill.hosted_copies},
+          {"max_scanned_prefix", bill.scanned_prefix},
+          {"cpu_ms_per_token", bill.tokens && bill.process_cpu_seconds >= 0
+                                   ? ojson(1000 * bill.process_cpu_seconds / bill.tokens)
+                                   : ojson(nullptr)},
+          {"owner_paths", ojson::array({paths[std::min(bill.path, 3u)]})},
+          {"hybrid", bill.path == 2},
+          {"epoch", bill.epoch}};
+}
+
+ojson device_json(const Server& s, const Readings& now, bool pcie_wanted) {
+  const flyx_device_stats& d = now.d;
+  const bool served = now.served.sched != nullptr;
+  ojson device = served ? ojson(nullptr) : s.device_probe;  // no model: what the start-up probe found
+  if (!served && device.is_object()) {
     const int64_t fresh = s.probe_mem_used.load(std::memory_order_relaxed);  // -1: no reading (0 is one)
     if (fresh >= 0) device["mem_used"] = fresh;
   }
-  if (device_ok) {
-    device = {{"name", m.device},
+  if (now.device_ok) {
+    device = {{"name", now.t.model.device},
               {"util", known(d.util)},
               {"mem_util", known(d.mem_util)},
               {"mem_used", d.mem_total ? ojson(d.mem_used) : ojson(nullptr)},
@@ -192,121 +262,103 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
     device["pcie_to_gpu_bytes_s"] = pcie_ok ? ojson(pcie.to_gpu) : ojson(nullptr);
     device["pcie_from_gpu_bytes_s"] = pcie_ok ? ojson(pcie.from_gpu) : ojson(nullptr);
   }
-  if (d.bus_bill.present && device.is_object()) {
-    const auto& bill = d.bus_bill;
-    auto interval = [&](const flyx_bus_interval& v, uint64_t divisor) {
-      auto bytes = [&](uint64_t n) -> ojson {
-        if (!divisor || !bill.counters_valid) return nullptr;
-        return double(n) / double(divisor);
-      };
-      return ojson{{"rx_bytes", bytes(v.rx_bytes)}, {"tx_bytes", bytes(v.tx_bytes)},
-                   {"seconds", divisor ? ojson(v.seconds / double(divisor)) : ojson(nullptr)}};
-    };
-    constexpr const char* names[] = {"cold_experts", "hosted_copies", "exact_host_rows", "staging", "maintenance", "other"};
-    ojson per_round = ojson::object(), estimated = ojson::object();
-    for (int i = 0; i < FLYX_BUS_CLASSES; ++i) {
-      if (i == FLYX_BUS_MAINTENANCE) continue;
-      auto v = interval(bill.classes[i], bill.samples);
-      v["observed_visits"] = bill.observed_visits[i];
-      v["represented_visits"] = bill.represented_visits[i];
-      v["observed"] = interval(bill.observed[i], 1);
-      per_round[names[i]] = std::move(v);
-      estimated[names[i]] = {{"rx_bytes", known(bill.estimated_rx_per_round[i])},
-                             {"tx_bytes", known(bill.estimated_tx_per_round[i])}};
-    }
-    constexpr const char* paths[] = {"resident", "sm_mapped", "sm_mapped", "cpu"};
-    device["bus_bill"] = {{"rounds", bill.rounds}, {"committed_tokens", bill.tokens}, {"sampled_rounds", bill.samples},
-      {"decode", interval(bill.decode, 1)}, {"reference_rounds", bill.reference_rounds}, {"reference", interval(bill.reference, 1)}, {"per_sampled_round", per_round}, {"estimated_bytes_per_round", estimated},
-      {"hosted_scan_payload_bytes", bill.hosted_scan_payload_bytes}, {"exact_scan_payload_bytes", bill.exact_scan_payload_bytes},
-      {"copy_transitions", interval(bill.copy_transitions, 1)},
-      {"copy_transitions_per_round", interval(bill.copy_transitions, bill.rounds)},
-      {"reference_transitions", interval(bill.reference_transitions, 1)},
-      {"maintenance", interval(bill.classes[FLYX_BUS_MAINTENANCE], 1)},
-      {"maintenance_per_round", interval(bill.classes[FLYX_BUS_MAINTENANCE], bill.rounds)},
-      {"overlapping_requests", bool(bill.shared_device)},
-      {"hosted_copy_count", bill.hosted_copies}, {"max_scanned_prefix", bill.scanned_prefix},
-      {"cpu_ms_per_token", bill.tokens && bill.process_cpu_seconds >= 0 ?
-         ojson(1000 * bill.process_cpu_seconds / bill.tokens) : ojson(nullptr)},
-      {"owner_paths", ojson::array({paths[std::min(bill.path, 3u)]})}, {"hybrid", bill.path == 2}, {"epoch", bill.epoch}};
+  if (d.bus_bill.present && device.is_object()) device["bus_bill"] = bus_bill_json(d.bus_bill);
+  return device;
+}
+
+// A finished request.
+ojson record_json(const RequestRecord& r) {
+  ojson j = {{"finished_at", r.finished_at},
+             {"label", r.label},
+             {"status", r.status},
+             {"session", r.session},
+             {"prompt_tokens", r.prompt_tokens},
+             {"reused_tokens", r.reused_tokens},
+             {"output_tokens", r.output_tokens},
+             {"queue_ms", r.queue_ms},
+             {"grammar_ms", r.grammar_ms},
+             {"grammar_cached", r.grammar_cached},
+             {"ttft_ms", known(r.ttft_ms)},
+             {"prefill_ms", r.prefill_ms},
+             {"decode_ms", r.decode_ms},
+             {"decode_tok_s", apps::decode_rate(r.output_tokens, r.decode_ms)},
+             {"tokens_per_round", r.tokens_per_round},
+             {"drafted", r.drafted},
+             {"accepted_drafts", r.accepted_drafts},
+             {"tool_calls", r.tool_calls},
+             {"grammar_fixes", r.grammar_fixes}};
+  if (!r.response_id.empty()) j["id"] = r.response_id;
+  if (r.images.images > 0) j["images"] = image_rows_json(r.images);
+  if (!r.error.empty()) j["error"] = r.error;
+  if (r.superseded) j["cancel_reason"] = "superseded";
+  if (!r.session_key.empty()) {
+    static const char* const kKeyed[] = {"", "own", "adopted", "other"};
+    j["session_key"] = r.session_key;
+    j["session_slot"] = kKeyed[int(r.keyed)];
   }
+  j["plan"] = {{"epoch", 0},
+               {"experts", nullptr},
+               {"device_positions", known(r.plan_device_positions)},
+               {"prefill_rows", known(r.plan_prefill_rows)},
+               {"copies_host", known(r.plan_copies_host)},
+               {"note", nullptr}};  // kept for the record's schema: no request runs a forced shape any more
+  return j;
+}
+
+// The device memory the planner leaves free: the served model's, or what a load would leave on `device`.
+ojson device_reserve_json(const Server& s, const TelemetrySnapshot& t, const ojson& device) {
+  if (t.loaded) return t.model.device_reserve;
+  if (!device.is_object() || !device.contains("mem_total") || !device["mem_total"].is_number()) return nullptr;
+  return plan::effective_device_reserve(device["mem_total"].get<uint64_t>(), os::gpu_memory_paged(),
+                                        s.base.vram_reserve, s.device_reserve_floor);
+}
+
+ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
+  const Readings readings = take_readings(s);
+  const ModelHost::Served& served = readings.served;
+  const TelemetrySnapshot& t = readings.t;
+  const auto& m = t.model;
+  const std::string health_error = served.sched ? served.sched->device_failure() : std::string();
+  const double now = os::unix_seconds();
+  const ojson device = device_json(s, readings, pcie_wanted);
   const os::ProcessUsage pu = os::process_usage();
   const os::SystemMemory sm = os::system_memory();
   const os::DiskBytes disk = os::system_disk_bytes();
-  ojson records = ojson::array();
-  for (size_t i = 0; i < t.recent.size() && int(i) < recent; ++i) {
-    const auto& r = t.recent[i];
-    ojson j = {{"finished_at", r.finished_at},
-               {"label", r.label},
-               {"status", r.status},
-               {"session", r.session},
-               {"prompt_tokens", r.prompt_tokens},
-               {"reused_tokens", r.reused_tokens},
-               {"output_tokens", r.output_tokens},
-               {"queue_ms", r.queue_ms},
-               {"grammar_ms", r.grammar_ms},
-               {"grammar_cached", r.grammar_cached},
-               {"ttft_ms", known(r.ttft_ms)},
-               {"prefill_ms", r.prefill_ms},
-               {"decode_ms", r.decode_ms},
-               {"decode_tok_s", apps::decode_rate(r.output_tokens, r.decode_ms)},
-               {"tokens_per_round", r.tokens_per_round},
-               {"drafted", r.drafted},
-               {"accepted_drafts", r.accepted_drafts},
-               {"tool_calls", r.tool_calls},
-               {"grammar_fixes", r.grammar_fixes}};
-    if (!r.response_id.empty()) j["id"] = r.response_id;
-    if (r.images.images > 0) j["images"] = image_rows_json(r.images);
-    if (!r.error.empty()) j["error"] = r.error;
-    if (r.superseded) j["cancel_reason"] = "superseded";
-    if (!r.session_key.empty()) {
-      static const char* const kKeyed[] = {"", "own", "adopted", "other"};
-      j["session_key"] = r.session_key;
-      j["session_slot"] = kKeyed[int(r.keyed)];
-    }
-    j["plan"] = {{"epoch", 0},
-                 {"experts", nullptr},
-                 {"device_positions", known(r.plan_device_positions)},
-                 {"prefill_rows", known(r.plan_prefill_rows)},
-                 {"copies_host", known(r.plan_copies_host)},
-                 {"note", nullptr}};  // kept for the record's schema: no request runs a forced shape any more
-    records.push_back(std::move(j));
-  }
-  const auto& tt = t.totals;
   const document::CacheStats docs = document::cache_stats();
-  ojson device_reserve = nullptr;
-  if (t.loaded) {
-    device_reserve = m.device_reserve;
-  } else if (device.is_object() && device.contains("mem_total") && device["mem_total"].is_number()) {
-    device_reserve = plan::effective_device_reserve(device["mem_total"].get<uint64_t>(), os::gpu_memory_paged(),
-                                                    s.base.vram_reserve, s.device_reserve_floor);
-  }
+  const auto& tt = t.totals;
+  ojson records = ojson::array();
+  for (size_t i = 0; i < t.recent.size() && int(i) < recent; ++i) records.push_back(record_json(t.recent[i]));
   return {{"schema_version", 1},
           {"sampled_at", now},
-          {"server", {{"name", "flyx-server"}, {"version", apps::kVersion}, {"pid", os::process_id()}, {"started_at", t.started_at},
-                      {"uptime_s", now - t.started_at}, {"api_key_required", !s.cfg.api_key.empty()},
+          {"server", {{"name", "flyx-server"}, {"version", apps::kVersion}, {"pid", os::process_id()},
+                      {"started_at", t.started_at}, {"uptime_s", now - t.started_at},
+                      {"api_key_required", !s.cfg.api_key.empty()},
                       {"agent_launch", os::shell_window_supported() ? ojson(launch_agents()) : ojson::array()},
                       {"enable_thinking", thinking_default(s.cfg.chat_defaults)},
-                      {"cors", {{"loopback", s.cfg.cors_loopback}, {"any", s.cfg.cors_any}, {"origins", s.cfg.cors_origins}}}}},
+                      {"cors", {{"loopback", s.cfg.cors_loopback}, {"any", s.cfg.cors_any},
+                                {"origins", s.cfg.cors_origins}}}}},
           {"health", {{"status", health_error.empty() ? "ok" : "error"},
                       {"error", health_error.empty() ? ojson(nullptr) : ojson(health_error)}}},
-          {"model", model},
+          {"model", model_json(served, t)},
           {"plan", plan_json(t.loaded)},
           {"sampling_defaults", served.sampling ? ojson(served.sampling->describe()) : ojson(nullptr)},
-          {"state", state},
+          {"state", state_json(t)},
           {"rates", {{"decode_tok_s", t.decode_tok_s},
                      {"tokens_per_round", known(t.window_tokens_per_round)},
                      {"acceptance", known(t.window_acceptance)},
                      {"output_per_second", t.output_per_second},
                      {"prefill_per_second", t.prefill_per_second}, {"rounds_per_second", t.rounds_per_second},
                      {"drafted_per_second", t.drafted_per_second}, {"accepted_per_second", t.accepted_per_second}}},
-          {"memory", {{"ledger_used", t.ledger_used}, {"ledger_budget", t.loaded ? ojson(m.ledger_budget) : ojson(nullptr)},
-                      {"device_reserve", device_reserve},
+          {"memory", {{"ledger_used", t.ledger_used},
+                      {"ledger_budget", t.loaded ? ojson(m.ledger_budget) : ojson(nullptr)},
+                      {"device_reserve", device_reserve_json(s, t, device)},
                       {"runtime", t.loaded && m.held.runtime_known ? ojson(m.held.runtime) : ojson(nullptr)},
                       {"host_mapped", t.host_mapped},
-                      {"sessions", sessions}}},
+                      {"sessions", sessions_json(t)}}},
           {"device", device},
           {"process", {{"cpu_s", pu.cpu_seconds}, {"rss", pu.rss_bytes},
-                       {"ram", process_ram(pu.rss_bytes, t.host_mapped, device_ok ? d.process_host : 0)}}},
+                       {"ram", process_ram(pu.rss_bytes, t.host_mapped,
+                                           readings.device_ok ? readings.d.process_host : 0)}}},
           {"system", {{"ram_total", sm.total}, {"ram_available", sm.available}, {"cpus", os::cpu_count()},
                       {"cpu_s", os::system_cpu_seconds()},
                       {"disk_read_bytes", disk.known ? ojson(disk.read) : ojson(nullptr)},
