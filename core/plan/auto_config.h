@@ -73,7 +73,7 @@ const char* auto_level_name(AutoLevel level);
 struct ModelShape {
   // The architecture its files open as (interfaces::canonical_architecture of ModelFile::arch): a file naming it
   // otherwise (qwen4moe for qwen4exp) shares the record.
-  std::string_view arch;
+  std::string arch;
   int hidden = 0;         // flyx_model_desc::hidden
   int layers = 0;         // interfaces::Model::target_layers
   // Of its first layer that attends over the whole context (the caches a K/V format is measured on): the query heads,
@@ -83,7 +83,7 @@ struct ModelShape {
   bool operator==(const ModelShape&) const = default;
 };
 // The shape of `model`, from its description and its layers' blocks; `arch` names its architecture.
-ModelShape model_shape(std::string_view arch, const interfaces::Model& model);
+ModelShape model_shape(std::string arch, const interfaces::Model& model);
 
 // How a session's K/V is kept and read.  copy: the positions the GPU does not keep lie in host memory and are read
 // through a 2-bit copy of the caches on the GPU, each row's most attended pairs from the caches themselves

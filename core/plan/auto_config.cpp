@@ -18,14 +18,14 @@ using kv_storage::KvFormat;
 // K/V heads of 128, 128 experts in each layer.  Qwen4-35B-A3B: 40 layers (30 gated delta nets, 10 of attention), 16
 // query heads over 2 K/V heads of 256, 256 routed experts.  Mistral 5 Nano (NemoChonk-Nano-95B-A7B): 40 layers, 8
 // of them attention with a sparse index (16 query heads over one K/V head of 256), 512 experts.
-constexpr ModelShape kQwen38_27B{"qwen35", 5120, 64, 24, 4, 256, 0};
-constexpr ModelShape kMuseGlimmer30B{"muse-glimmer", 6656, 52, 32, 2, 128, 0};
-constexpr ModelShape kInkling2Mini{"inkling2_loop", 2304, 48, 24, 8, 128, 128};
-constexpr ModelShape kQwen4_35B{"qwen4exp", 2048, 40, 16, 2, 256, 256};
-constexpr ModelShape kMistral5Nano{"nemochonk", 3072, 40, 16, 1, 256, 512};
+const ModelShape kQwen38_27B{"qwen35", 5120, 64, 24, 4, 256, 0};
+const ModelShape kMuseGlimmer30B{"muse-glimmer", 6656, 52, 32, 2, 128, 0};
+const ModelShape kInkling2Mini{"inkling2_loop", 2304, 48, 24, 8, 128, 128};
+const ModelShape kQwen4_35B{"qwen4exp", 2048, 40, 16, 2, 256, 256};
+const ModelShape kMistral5Nano{"nemochonk", 3072, 40, 16, 1, 256, 512};
 
 // Qwen3.8-27B: the 256K coding prompt and War and Peace, 8,192 positions from 236,000 tokens on.
-constexpr PrecisionRecord kRecords[] = {
+const PrecisionRecord kRecords[] = {
     {kQwen38_27B, {KvFormat::fp8, false}, 0.01431, 0.00777, 244192, 262144, "code"},
     {kQwen38_27B, {KvFormat::fp8, false}, 0.00245, 0.00201, 244192, 262144, "prose"},
     {kQwen38_27B, {KvFormat::fp8, true}, 0.02476, 0.00777, 244192, 262144, "code"},
@@ -70,7 +70,7 @@ constexpr PrecisionRecord kRecords[] = {
 // on an RTX 5090: the two 3.99 and 4.06, DFlash2 alone 3.84 to 3.99, the MTP layer alone 3.79.  Qwen3.8-27B
 // NVFP4-MTP-N4_0 with its MTP layer and the Q8_0 DFlash2 drafter on an RTX 5090, at both levels: the two 4.60 to 5.62,
 // DFlash2 alone 4.82 to 5.44, the MTP layer alone 4.65 to 5.11.
-constexpr DraftRecord kDraftRecords[] = {
+const DraftRecord kDraftRecords[] = {
     {kMuseGlimmer30B, "dflash2", 3.28, "code"},
     {kQwen4_35B, "mtp+dflash2", 3.99, "code"},
     {kQwen4_35B, "dflash2", 3.84, "code"},
@@ -105,9 +105,9 @@ bool parse_auto_level(std::string_view word, AutoLevel* out) {
 
 const char* auto_level_name(AutoLevel level) { return level == AutoLevel::kAggressive ? "aggressive" : "default"; }
 
-ModelShape model_shape(std::string_view arch, const interfaces::Model& model) {
+ModelShape model_shape(std::string arch, const interfaces::Model& model) {
   const flyx_model_desc& d = model.desc();
-  ModelShape shape{arch, d.hidden, model.target_layers()};
+  ModelShape shape{std::move(arch), d.hidden, model.target_layers()};
   const auto block = [&](int32_t i) -> const flyx_block* { return i >= 0 && i < d.n_blocks ? &d.blocks[i] : nullptr; };
   const auto attention = [&](int heads, int kv_heads, int head_dim, int window) {
     if (window != 0 || shape.heads > 0) return;  // a sliding window, or a layer after the first over the whole context
