@@ -29,7 +29,7 @@ struct PagedExpertProjection {
   PagedProjectionShape shape;
 };
 
-// A mapped MoE layer: gate|up (or the gate where `separate`), a separately run up, and down, as bind.cpp's moe()
+// A mapped MoE layer: gate|up (or the gate where `separate`), a separately run up, and down, as bind_moe
 // chooses them.
 struct PagedExpertLayer {
   bool separate = false;  // gate and up run apart (flyx_moe_block::separate_gate_up)
