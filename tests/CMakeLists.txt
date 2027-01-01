@@ -1292,7 +1292,10 @@ flyx_add_unit_test(paged_admission_test core/session/paged_admission_test.cpp)
 add_test(NAME paged_admission COMMAND paged_admission_test)
 
 # Prefill in-place reads leave device memory: roofline terms and per-object credits (pure CPU).
-flyx_add_unit_test(hbm_dedupe_test core/plan/hbm_dedupe_test.cpp)
+flyx_add_unit_test(hbm_dedupe_test core/plan/hbm_dedupe_test.cpp NO_PCH)
+if(NOT MSVC)  # its reference works a price out again, bit for bit: with the planner's roundings (CMakeLists.txt)
+  target_compile_options(hbm_dedupe_test PRIVATE -ffp-contract=off)
+endif()
 add_test(NAME hbm_dedupe COMMAND hbm_dedupe_test)
 
 # Online speed calibration: provenance and the decode round regression (pure CPU).
