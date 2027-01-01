@@ -300,29 +300,6 @@ void an_unread_wider_round_scales_down() {
             ms(knee.cost(2, 35000)) + " against " + ms(knee.cost(1, 35000)) + ")");
 }
 
-// The short rounds ran only while the cache was cold. The two longer rounds then see warm weights.
-void cold_readings_do_not_flatten_neighbors() {
-  RoundCosts c;
-  const std::vector<int> narrower = {-1, 0, 1, 2};
-  const std::vector<double> load = {15., 26., 46., 66.};
-  c.reset(load, 64, &narrower);
-  for (int i = 0; i < 12; ++i) c.observe(0, 64, 10.);
-  for (int i = 0; i < 19; ++i) c.observe(1, 64, 10.);
-  for (int i = 0; i < 180; ++i) c.observe(2, 64, 7.4);
-  for (int i = 0; i < 140; ++i) c.observe(3, 64, 9.4);
-  check(c.cost(0, 64) <= c.cost(1, 64) && c.cost(1, 64) <= c.cost(2, 64) && c.cost(2, 64) + 0.5 < c.cost(3, 64),
-        "cold narrow rounds cannot set the same price for both warmed widths");
-  for (size_t i = 0; i < load.size(); ++i)
-    check(c.learned(i) && c.load_ms(i) == load[i], "reconciling prices preserves readings and load costs");
-  const std::vector<int> branches = {-1, 0, 0, 2, 3};
-  c.reset({10., 11., 12., 13., 14.}, 64, &branches);
-  for (int i = 0; i < 20; ++i) c.observe(3, 64, 13.);
-  for (int i = 0; i < 100; ++i) c.observe(4, 64, 3.);
-  check(c.cost(0, 64) == 10. && c.cost(0, 64) <= c.cost(2, 64) && c.cost(2, 64) <= c.cost(3, 64) &&
-            c.cost(3, 64) <= c.cost(4, 64),
-        "pooling a side branch respects the trunk's price through an unread width");
-}
-
 // Widths 0 to 7 and 15 of a drafter whose rounds of full width alone teach a price: the load guessed 2 ms a draft, the
 // rounds of 7 and 15 were read at 9.7 and 14.4.  The chain of 6 nobody ran does not hold both at its guess (15 drafts
 // for the price of 7); the chains between plain decoding and 7 are priced between their two readings.
@@ -635,7 +612,6 @@ int main() {
   untimed_rounds();
   the_controller_leaves_a_stopping_drafter();
   heat_convergence_tracks_faster_wider_round();
-  cold_readings_do_not_flatten_neighbors();
   an_unread_wider_round_scales_down();
   an_unread_round_lifts_none_that_was_read();
   a_round_read_elsewhere_is_not_read_here();

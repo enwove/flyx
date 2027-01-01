@@ -8,7 +8,6 @@
 #include <vector>
 
 #include "core/speculation/controller.h"
-#include "core/speculation/monotone_costs.h"
 
 namespace flyx {
 
@@ -36,9 +35,8 @@ namespace flyx {
 // dearer each by a prior where they cost 1, and never chosen to be read).  Where the narrower round grew dearer than
 // its load's line (past the GPU's part of the K/V), the wider one costs at least that much more again: never cheaper
 // than the narrower at a long context. A round no session has read is priced by its (scaled) prior.
-// Conflicting measurements along a chain are pooled in order, weighted by how often each width ran recently.
-// This changes the quote, never the fit. A narrower round nobody ran keeps the load's guess without
-// lifting a wider one read hundreds of times to that guess. A round not read at a context
+// Only a price that was read holds up one that was read: a narrower round nobody ran keeps the load's guess, and a
+// wider one read hundreds of times is not lifted to it. The guess gives way instead: a round not read at a context
 // costs no more there than the next wider one that was, and lies between it and the narrower one where the load's
 // prices place it. (The load guessed 2 ms a draft where one costs 0.7: chains of 7 and 15 drafts, read at 9.7 and
 // 14.4 ms, both stood at the 18.8 guessed for the chain of 6, and 15 drafts were chosen as if they cost no more
@@ -82,7 +80,6 @@ class RoundCosts final : public RoundCostModel {
     double prior_reach = 0, reach = 0;              // farthest recent x in the previous and current layouts
     int narrower = -1, wider = -1;                  // reset()'s, and the cheapest round it is the narrower one of
     double s1 = 0, sx = 0, sxx = 0, sy = 0, sxy = 0;  // the observations' sums, each kept kKeep a later one
-    double recent = 0;  // weight across widths: every reading ages it, including other widths'
   };
   double x_of(int context) const;
   // The line through the observations held to the load's line scaled by `scale` (1: the load's own): its cost at `at`
@@ -95,14 +92,10 @@ class RoundCosts final : public RoundCostModel {
   static double prior(const Line& l, double x) { return l.a0 + prior_growth(l, x); }
   static double fit(const Line& l, double x, double scale = 1.0);
   static bool read_at(const Line& l, double x);  // its readings say more of its cost at x than the load does
-  double measured(size_t round, double x) const;
-  double interpolate(size_t round, double x) const;
-  double priced(size_t round, double x) const;  // shares scratch across this quote's dependencies (mu_ held)
+  double priced(size_t round, double x) const;   // fit(), held between the rounds beside it (mu_ held)
 
   mutable std::mutex mu_;
   std::vector<Line> lines_;
-  mutable std::vector<CostPool> pools_;
-  mutable std::vector<double> quotes_;
   double untimed_ = 1.0;  // an untimed round's price until it is read (reset())
   double verifier_ms_ = 0, verifier_weight_ = 0;
   int at_ = 0;

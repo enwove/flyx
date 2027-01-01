@@ -5,7 +5,6 @@
 #include <cmath>
 
 #include "core/plan/unified_planner.h"
-#include "core/speculation/monotone_costs.h"
 
 namespace flyx {
 
@@ -117,18 +116,29 @@ void ConfidenceStopper::refresh_costs() {
   } else {
     // Weighted Pool-Adjacent-Violators (PAVA): keeps costs monotonically increasing without letting a noisy low-count
     // bucket spike drag high-count wider buckets upward or starve itself.
-    CostPool stk[FLYX_MAX_STOP_BUCKETS];
+    struct Block {
+      double sum, w;
+      int lo, hi;
+    };
+    Block stk[FLYX_MAX_STOP_BUCKETS];
     int top = 0;
     for (int i = start; i < n; ++i) {
       const double prior = cost_ratio_.value() * base_costs_[size_t(i)];
       const double cn = cost_n_[size_t(i)];
       const double raw = cn > 0.0 ? (kCostPriorN * prior + cost_sum_[size_t(i)]) / (kCostPriorN + cn) : prior;
       const double val = (raw > 1e-6 && std::isfinite(raw)) ? raw : plain_ms_;
-      append_cost(stk, top, i, val, kCostPriorN + cn);
+      const double wt = kCostPriorN + cn;
+      stk[top++] = {val * wt, wt, i, i};
+      while (top >= 2 && stk[top - 2].sum * stk[top - 1].w >= stk[top - 1].sum * stk[top - 2].w) {
+        stk[top - 2].sum += stk[top - 1].sum;
+        stk[top - 2].w += stk[top - 1].w;
+        stk[top - 2].hi = stk[top - 1].hi;
+        --top;
+      }
     }
     for (int b = 0; b < top; ++b) {
-      const double mean = stk[b].mean;
-      for (int i = stk[b].first; i <= stk[b].last; ++i) {
+      const double mean = stk[b].sum / stk[b].w;
+      for (int i = stk[b].lo; i <= stk[b].hi; ++i) {
         float c = static_cast<float>(mean);
         if (i > start && c <= policy_.costs[i - 1]) c = policy_.costs[i - 1] + 1e-3f;
         policy_.costs[i] = c;
