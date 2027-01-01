@@ -64,30 +64,32 @@ Range to_range(const BufferSpan& s, const char* name) {
   return {s.offset, s.end(), name};
 }
 
-// Check universal layout invariants: 256-byte alignment, max_span_end <= total_bytes, tight fit, and exact
+// Whether a generic step's experts and the blocks beside them take turns in one place.
+bool experts_in_turn(const PrefillWorkspaceLayout& lay) {
+  return lay.moe_gu.valid() && lay.moe_gu.offset == lay.proj.offset;
+}
+
+// Whether a buffer lies in the three loop messages a step reads no more.
+bool in_dead_messages(const PrefillWorkspaceLayout& lay, const BufferSpan& buffer) {
+  return lay.loop_msg.valid() && buffer.offset < lay.loop_msg.end();
+}
+
+// Check universal layout invariants: 256-byte alignment, a size that ends with the last buffer, and exact
 // live-vs-dry pointer equivalence (live_ptr - base == dry_ptr - 256).
 PrefillWorkspaceLayout verify_layout(const PrefillWorkspaceSpec& spec, const std::string& label,
                                      bool require_tight = true) {
   const PrefillWorkspaceLayout lay = cuda::layout_prefill_workspace(spec);
   check(lay.total_bytes % kBufferAlignBytes == 0, label + ": total_bytes is 256-byte aligned");
-  const size_t hi = lay.max_span_end();
-  check(hi <= lay.total_bytes, label + ": max_span_end (" + std::to_string(hi) + ") <= total_bytes (" +
-                                   std::to_string(lay.total_bytes) + ")");
-  if (spec.rows <= 0 || spec.kind == WorkspaceOpKind::embed) {
-    check(lay.total_bytes == 0 && hi == 0, label + ": zero-sized op carves 0 bytes");
-    return lay;
-  }
-  if (require_tight) {
-    check(WorkspaceCursor::align256(hi) == lay.total_bytes,
-          label + ": tight fit align256(max_span_end)=" + std::to_string(WorkspaceCursor::align256(hi)) +
-              " == total_bytes=" + std::to_string(lay.total_bytes));
-  }
+  if (spec.rows <= 0 || spec.kind == WorkspaceOpKind::embed)
+    check(lay.total_bytes == 0, label + ": zero-sized op carves 0 bytes");
 
   // Verify live vs dry pointer arithmetic across every valid span.
   alignas(256) uint8_t fake_storage[256] = {};
   void* const fake_base = static_cast<void*>(fake_storage);
   const uintptr_t live_base = reinterpret_cast<uintptr_t>(fake_base);
+  size_t last = 0;  // the end of the last buffer
   auto check_span = [&](const BufferSpan& s, const char* name, bool require_align256 = true) {
+    last = std::max(last, s.end());
     if (!s.valid()) {
       check(s.ptr<uint8_t>(fake_base) == nullptr && s.ptr<uint8_t>(nullptr) == nullptr,
             label + "." + name + ": invalid span yields nullptr");
@@ -149,8 +151,13 @@ PrefillWorkspaceLayout verify_layout(const PrefillWorkspaceSpec& spec, const std
   check_span(lay.ple_embed, "ple_embed");
   check_span(lay.ple_input, "ple_input");
   check_span(lay.hc_norm, "hc_norm");
+  check_span(lay.gdn_pre, "gdn_pre");
   check_span(lay.gdp_pseudo, "gdp_pseudo");
   check_span(lay.gdp_out, "gdp_out", false);  // right after the pseudo set: 8-byte aligned, as gdn_chunk's out
+  if (require_tight)
+    check(WorkspaceCursor::align256(last) == lay.total_bytes,
+          label + ": the size " + std::to_string(lay.total_bytes) + " ends with the last buffer, at " +
+              std::to_string(last));
   return lay;
 }
 
@@ -396,7 +403,7 @@ void test_gdn_and_qwen4exp_family() {
       spread.gdp_pseudo_floats = gdn_floats(int(3 * rg), d, 1);
       spread.gdp_out_floats = 3 * rg * vd;
       const PrefillWorkspaceLayout slay = verify_layout(spread, tag + ".fusion0");
-      const size_t tok_bytes = WorkspaceCursor::align_f(spread.gdp_token_floats) * sizeof(float);
+      const size_t tok_bytes = WorkspaceCursor::align256(spread.gdp_token_floats * sizeof(float));
       const size_t extra = spread.gdp_pseudo_floats - spec.gdp_pseudo_floats + spread.gdp_out_floats;
       check(slay.total_bytes == lay.total_bytes + tok_bytes + extra * sizeof(float),
             tag + ": fusion=0 adds the token set and all outputs");
@@ -444,7 +451,7 @@ void test_gdn_and_qwen4exp_family() {
                                 ",R=" + std::to_string(R) + "]";
         const PrefillWorkspaceSpec spec = spec_of_dims(d, R, WorkspaceOpKind::generic);
         const PrefillWorkspaceLayout lay = verify_layout(spec, tag);
-        check(lay.moe_overlay_used == with_moe, tag + ": moe_overlay flag matches");
+        check(experts_in_turn(lay) == with_moe, tag + ": the experts and the blocks beside them take turns");
         check(lay.scratch_rows == std::max(R, 4), tag + ": HC+MTP scratch_rows == max(R, hc_streams)");
         check(lay.ple_embed.offset == lay.act.offset && lay.ple_input.offset == lay.act.offset,
               tag + ": PLE embedded & input rows share slot a");
@@ -484,7 +491,7 @@ void test_gdn_and_qwen4exp_family() {
                       lay.index_selected.end() <= lay.proj.offset,
                   tag + ": dense QSA selections stay in prefix before slot p");
           }
-          const size_t h_span_bytes = WorkspaceCursor::align_f(size_t(R) * size_t(d.hidden)) * sizeof(float);
+          const size_t h_span_bytes = WorkspaceCursor::align256(size_t(R) * size_t(d.hidden) * sizeof(float));
           check(lay.hc_norm.offset == lay.h.offset + h_span_bytes && lay.hc_norm.end() <= lay.total_bytes,
                 tag + ": dense hc_norm sits past h in slot b");
         }
@@ -603,11 +610,13 @@ void test_inkling2_looped_family() {
           check(mlay.moe_group_rows == std::min(R, kMoePrefillSliceRows),
                 tag + ".moe: non-MXFP4 compact MoE slices at kMoePrefillSliceRows");
           if (has_loop && !wide_kv) {
-            check(alay.reuse_lm_dead_used && mlay.reuse_lm_dead_used,
+            check(in_dead_messages(alay, alay.act) && in_dead_messages(alay, alay.kv_conv) &&
+                      in_dead_messages(mlay, mlay.attn_in) && in_dead_messages(mlay, mlay.proj),
                   tag + ": normal Inkling-2 dims reuse dead loop_msg[0..3)");
           }
           if (has_loop && wide_kv) {
-            check(!alay.reuse_lm_dead_used, tag + ": wide act disables dead loop_msg reuse in rel_attn");
+            check(!in_dead_messages(alay, alay.act) && !in_dead_messages(alay, alay.kv_conv),
+                  tag + ": wide act disables dead loop_msg reuse in rel_attn");
           }
         }
       }
@@ -617,7 +626,7 @@ void test_inkling2_looped_family() {
     const PrefillWorkspaceSpec gspec =
         make_inkling_spec(R, WorkspaceOpKind::generic, true, true, false, true, false, true);
     const PrefillWorkspaceLayout glay = verify_layout(gspec, "inkling2_generic_seq[R=" + std::to_string(R) + "]");
-    check(!glay.moe_overlay_used && glay.ctrl_cat.offset == glay.moe_gu.offset &&
+    check(!experts_in_turn(glay) && glay.ctrl_cat.offset == glay.moe_gu.offset &&
               glay.rel_q.offset == glay.moe_act.offset,
           "inkling2 generic sequential keeps ctrl_cat in moe_gu and rel_q in moe_act");
 
@@ -745,7 +754,7 @@ void test_latent_moe_family() {
         const std::string tag = std::string(sh.name) + "[latent=" + std::to_string(d.moe_latent) +
                                 ",R=" + std::to_string(R) + "]";
         const PrefillWorkspaceLayout lay = verify_layout(spec_of_dims(d, R, WorkspaceOpKind::generic), tag);
-        check(lay.moe_overlay_used, tag + ": the MoE overlay");
+        check(experts_in_turn(lay), tag + ": the MoE overlay");
         check(lay.index_proj.valid() == (sh.dsa_heads > 0) &&
                   (!sh.dsa_heads || (lay.index_proj.bytes == size_t(R) * (1 + sh.dsa_heads) * 128 * sizeof(float) &&
                                      lay.index_proj.offset >= lay.act.offset + size_t(R) * d.act * sizeof(float) &&
@@ -839,7 +848,7 @@ void test_moe_pair_widths() {
         check(lay.moe_gu.bytes >= moe_pair_floats(lay.moe_group_rows, K, w, true) * sizeof(float),
               tag + ": the carve holds its slice's pairs");
         const uint64_t slice_bytes = moe_activation_bytes(lay.moe_group_rows, K, c.inter, w, true);
-        check(lay.moe_act.bytes == WorkspaceCursor::align256(slice_bytes),
+        check(lay.moe_act.bytes == slice_bytes,
               tag + ": the carve holds the activations for one slice");
       }
       // The attention rows sharing moe_act in the sequential layout are wider than staged activations, but
@@ -847,8 +856,9 @@ void test_moe_pair_widths() {
       s.kind = WorkspaceOpKind::generic, s.rel_q = K * c.inter / 2;
       const PrefillWorkspaceLayout seq = cuda::layout_prefill_workspace(s);
       const uint64_t attention = uint64_t(R) * s.rel_q * sizeof(float);
-      check(!seq.moe_overlay_used && seq.moe_gu.bytes >= pass * sizeof(float) &&
-                seq.moe_act.bytes == std::max(activations, attention) && seq.rel_q.offset == seq.moe_act.offset,
+      check(!experts_in_turn(seq) && seq.moe_gu.bytes == pass * sizeof(float) && seq.moe_act.bytes == activations &&
+                seq.rel_q.bytes == attention && seq.rel_q.offset == seq.moe_act.offset &&
+                seq.moe_pairs.offset >= std::max(seq.moe_act.end(), seq.rel_q.end()),
             tag + ": the sequential layout holds both activations and attention rows");
       s.rel_q = 0;
     }
