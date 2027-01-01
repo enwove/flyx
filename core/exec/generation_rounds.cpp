@@ -224,7 +224,6 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
   flyx_gen_params params{};
   flyx_plan* plan = nullptr;
   prepare_round(&round, masked, again, &params, &plan);
-  const double launching = os::now_ms();
   LaunchedRound went{round, {}, static_cast<int>(s_->tokens().size()), in_flight_ == 0};
   RoundLaunch call;
   {
@@ -251,7 +250,7 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
     if (in_flight_ && alone_ && !batched_ && e_->generations() == 1) {
       LaunchedRound& ahead = launched_[0];
       went.idle = ahead.done_ms > 0 || device_ready();
-      if (went.idle && ahead.job.launched_ms >= turn_from_ms_) ahead.done_ms = launching;
+      if (went.idle && ahead.done_ms == 0 && ahead.job.launched_ms >= turn_from_ms_) ahead.done_ms = os::now_ms();
     }
     call = launch_round_of(*e_, &seq, 1, [&] { return api_->launch(plan, seq, &params); });
   }
@@ -259,6 +258,7 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
   // A capture hides the preceding round's end from the host, not from the backend clock.
   if (call.job.captured && in_flight_ > 0) launched_[0].held = true;
   if (!call.job.captured && alone_ && !batched_ && e_->generations() == 1) {
+    const double launching = call.job.launched_ms;
     // With the device this generation's alone, the round begins now or as the round ahead ends by its price.
     if (went.idle)
       went.began_ms = launching;
@@ -441,6 +441,8 @@ bool Generation::read_round(ReadRound* out) {
   out->device_ms = e_->device_clock().found_done(was.job, asked_at, read_at);
   if (memory_moved_) out->device_ms.reset();  // time waiting on displaced pages is not the layout's
   out->ran = ran_as(was.round, out->r);
+  std::copy(launched_ + 1, launched_ + in_flight_, launched_);
+  --in_flight_;
   const bool unshared = e_->generations() == 1 && e_->generation_epoch() == was.epoch;
   if (alone_ && !batched_ && unshared) {
     double ms = 0.0;
@@ -458,23 +460,22 @@ bool Generation::read_round(ReadRound* out) {
       else if (was.held) out->device_ms.reset();
       if (can_time_round_ && out->r.n_tokens > 0) out->took_ms = ms;
     }
-    if (in_flight_ > 1 && !launched_[1].job.captured) {
-      LaunchedRound& next = launched_[1];
-      if (!next.idle) next.previous_ns = out->r.completed_ns;
-      if (!was.held)
-        next.began_ms = read_at;
-      else if (was.began_ms > 0 && ms > 0)
-        next.began_ms = std::clamp(was.began_ms + ms, next.job.launched_ms, read_at);
+    if (in_flight_) {
+      LaunchedRound& next = launched_[0];
+      if (!next.job.captured) {
+        if (!next.idle) next.previous_ns = out->r.completed_ns;
+        if (!was.held)
+          next.began_ms = read_at;
+        else if (was.began_ms > 0 && ms > 0)
+          next.began_ms = std::clamp(was.began_ms + ms, next.job.launched_ms, read_at);
+      }
+      // A synchronous launch behind an already finished round is first observable
+      // as the previous result leaves the queue. Observe it before delivering tokens.
+      if (next.idle) {
+        if (device_ready()) next.done_ms = read_at;
+        else next.held = true;
+      }
     }
-  }
-  std::copy(launched_ + 1, launched_ + in_flight_, launched_);
-  --in_flight_;
-  // A synchronous launch behind an already finished round is first observable
-  // as the previous result leaves the queue. Observe it before delivering tokens.
-  if (in_flight_ && launched_[0].idle && alone_ && !batched_ && unshared) {
-    LaunchedRound& next = launched_[0];
-    if (device_ready()) next.done_ms = read_at;
-    else next.held = true;  // the turn can delay its read unless a later look finds it still running
   }
   out->interval_ms = read_at - (trace_read_ms_ > 0 ? trace_read_ms_ : decoding_ms_);
   can_time_round_ = true;
