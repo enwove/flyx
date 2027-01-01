@@ -166,6 +166,7 @@ std::unordered_map<uint64_t, size_t> weight_index_by_key(const ResourceManifest&
 
 void apply_prefill_quote(UnifiedPlan* out, const PrefillQuote& q) {
   out->exec_ms = q.pass_ms;
+  out->exposed_transfer_ms = q.exposed_transfer_ms;
   out->move_in = q.move_in;
   out->move_in_ms = q.move_in.ms;
   out->move_to_decode_ms = q.home_ms();

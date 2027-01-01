@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/plan/unified_planner.h"
+
 namespace flyx {
 
 namespace {
@@ -195,8 +197,10 @@ void ConfidenceStopper::init_rates() {
   pos_trials_.fill(0.f);
   tot_hits_ = tot_trials_ = 0.f;
   refresh_pos_probs();
-  // Scale-invariant initial lambda: best expected tokens/ms under the prior and this GPU's measured costs.
-  double best = 1.0 / plain_ms_;
+  // Scale-invariant initial lambda: the most expected tokens a millisecond of plain decoding and of each checkpoint
+  // under the prior and this GPU's measured costs (plan::FastestRound).
+  plan::FastestRound fastest;
+  fastest.offer(0, {.ms = plain_ms_, .tokens = 1.0});
   for (int b = 0; b < policy_.n_buckets; ++b) {
     const int wb = std::min(policy_.widths[b], FLYX_MAX_ROWS - 1);
     double etok = 1.0, prod = 1.0;
@@ -205,8 +209,9 @@ void ConfidenceStopper::init_rates() {
       etok += prod;
     }
     const double c = double(policy_.costs[b]);
-    if (c > 1e-6) best = std::max(best, etok / c);
+    if (c > 1e-6) fastest.offer(b + 1, {.ms = c, .tokens = etok});
   }
+  const double best = fastest.rate();
   lam_ms_ = kLamPriorRounds * plain_ms_;
   lam_tok_ = best * lam_ms_;
   policy_.lambda = static_cast<float>(best);

@@ -577,62 +577,25 @@ void UnifiedExecutionLoop::observe_rebalance(double transfer_ms, const PreparedS
   po.ms += (extra - po.ms) / ++po.observed_swaps;
 }
 
-plan::RouterHits DecodeRoutes::since(const DecodeRoutes& prefix) const {
-  if (prefix.rounds <= 0 || rounds <= prefix.rounds || generation_epoch != prefix.generation_epoch ||
-      layout_epoch != prefix.layout_epoch || hits.size() != prefix.hits.size()) return {};
-  plan::RouterHits tail;
-  for (const auto& [layer, counts] : hits) {
-    const auto old = prefix.hits.find(layer);
-    if (old == prefix.hits.end() || old->second.size() != counts.size()) return {};
-    auto& delta = tail[layer];
-    delta.reserve(counts.size());
-    for (size_t i = 0; i < counts.size(); ++i) {
-      if (counts[i] < old->second[i]) return {};  // counter reset
-      delta.push_back(counts[i] - old->second[i]);
-    }
-  }
-  return tail;
-}
-
 plan::PlanRequest UnifiedExecutionLoop::plan_request(const plan::WorkBatch& work) const {
   plan::PlanRequest r = make_plan_request(ctx_, &bound_model_, work);
   r.state = snapshot_runtime_state(ctx_, work);
   return r;
 }
 
-plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
-    const plan::WorkBatch& work, const DecodeRoutes& prefix, const DecodeRoutes& current,
-    double remaining_rounds_cap) const {
-  if (!bound() || !ctx_.speeds || !ctx_.expert_heat || ctx_.allocator->active_phase() != 1 ||
-      ctx_.allocator->active_layers().empty()) return {};
-  const auto held_out = current.since(prefix);
-  // A layer with a live expert cache: its rounds bring in the experts they route to.
-  const std::vector<int>& cache_layers = ctx_.allocator->expert_cache_live_layers();
-  if (std::all_of(held_out.begin(), held_out.end(), [&](const auto& hits) {
-        return std::find(cache_layers.begin(), cache_layers.end(), hits.first) != cache_layers.end();
-      }))
-    return {};
-  plan::ExpertHeatTable preview_heat = *ctx_.expert_heat;
-  const auto version = preview_heat.version();
-  for (const auto& [layer, counts] : prefix.hits) preview_heat.observe_active_decode(layer, counts);
-  if (preview_heat.version() == version) return {};
-
-  plan::PlanRequest preq = make_plan_request(ctx_, &bound_model_, work);
-  preq.state = snapshot_runtime_state(ctx_, work);
-  const plan::RuntimeStateSnapshot& state = preq.state;
-  preq.expert_heat = &preview_heat;
-
-  const int64_t post_ctx = work.post_ctx();
-  const plan::UnifiedPlan cand = ctx_.planner->solve_decode_layout(preq, post_ctx, /*use_cache=*/false);
-  if (!cand.ok || cand.layout_hash == state.active_layout_hash) return {};
-
-  // The solved layout owns its manifest, including the actual index mode and session binding.
-  const int64_t active_ctx = std::max<int64_t>(post_ctx, 1);
-  return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, held_out, *ctx_.speeds,
-                                             state.fixed_host_pageable_keys, active_ctx,
-                                             ctx_.estimate_step_work, current.rounds - prefix.rounds,
-                                             remaining_rounds_cap, publish_overhead().ms, prefix.validated_ms,
-                                             cache_layers);
+plan::HeatCheckSource UnifiedExecutionLoop::heat_check_source(const plan::WorkBatch& work) const {
+  plan::HeatCheckSource s;
+  s.cache_takes_every_miss = expert_cache_takes_every_miss();
+  s.decode_bound = bound() && ctx_.allocator->active_phase() == 1 && !ctx_.allocator->active_layers().empty();
+  if (!s.decode_bound) return s;
+  s.speeds = ctx_.speeds;
+  s.heat = ctx_.expert_heat;
+  s.cache_layers = ctx_.allocator->expert_cache_live_layers();
+  s.publish_overhead_ms = publish_overhead().ms;
+  s.estimate_step_work = ctx_.estimate_step_work;
+  s.post_ctx = work.post_ctx();
+  s.request = [this, work] { return plan_request(work); };
+  return s;
 }
 
 bool UnifiedExecutionLoop::expert_cache_takes_every_miss() const {

@@ -338,11 +338,9 @@ bool Engine::lower_load_plans(std::string* err) {
   drafter_ = model_->drafter();
   if (drafter_ == "none") active_draft_weights_.clear();
   decode_shape_.round_width = compute_unified_decode_round_width();
-  decode_shape_.lookup_width = 0;
-  for (const int k : plans_.given_widths)
-    if (k < FLYX_MAX_ROWS) decode_shape_.lookup_width = std::max(decode_shape_.lookup_width, k);
   decode_shape_.sequential_draft_steps = compute_sequential_draft_steps();
   decode_shape_.widest_round_rows = plans_.widest_round_rows();
+  reset_workload();
   // The room for prompt passes on the bound decode layout: a width the options fix, no wider than an explicit
   // prefill_chunk; a priced one is kept once the decode layout is solved (enter_load_layout).
   bound_pass_rows_ = std::min(std::max(opt_.bound_pass_rows, 0), opt_.prefill_chunk > 0 ? prefill_chunk_ : INT_MAX);
@@ -929,13 +927,23 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
   request.state.weights_on_disk = weights_on_disk;
   const double solve_at = os::now_ms();
   plan::UnifiedPlan decode = unified_planner_.solve_decode_layout(request, /*post_ctx=*/1);
-  layout_solve_ms_ = os::now_ms() - solve_at;
-  // The drafters' layouts are weighed where the load decides where the weights go and again once they lie there: the
+  const double solve_ms = os::now_ms() - solve_at;
+  // The decode layouts are prepared where the load decides where the weights go and again once they lie there: the
   // backend says which dense layers the CPU runs only of weights it holds (rebuild_dense_cpu_fits), and a layout
   // leaving such layers off the device rounds cheaper with them on the CPU than read over the link.
-  plan::UnifiedPlan other = choose_draft_layouts(request, /*post_ctx=*/1, &decode, /*cache_layers=*/nullptr);
-  work->draft_share = draft_share_.load();
-  work->round_width = layout_round_width(work->draft_share);
+  // From here on `decode` is the layout entered.
+  const plan::LayoutsTaken taken = unified_planner_.prepare_load_layouts(
+      request, /*post_ctx=*/1, std::move(decode), solve_ms, layout_rounds(), &decode);
+  log_layouts_taken(taken);
+  // What --auto compares its setups by is a round of the replies the load expects, here as where the context ends
+  // (context_fits_before_weights), whichever layout decoding starts in.
+  if (weights_on_disk && taken.solved) {
+    load_quote_.start_ms = taken.solved->ms;
+    load_quote_.start_off_gpu = taken.solved->off_gpu;
+    // Without measurements --auto rates the best round of the layout actually entered.
+    load_quote_.start_rate = quoted_rate(decode, plan::kLayoutPriceContext);
+  }
+  unified_planner_.decode_round().stamp(work);
   if (decode.ok || !weights_on_disk) {
     steady_decode_budgets_ = request.state.budgets;
     follow_at_ms_.store(0.0, std::memory_order_relaxed);
@@ -945,63 +953,26 @@ plan::UnifiedPlan Engine::solve_load_decode(const PlacedWeights& load, bool weig
     if (!decode.layers.empty()) decode_layout_published_ = true;
     decode.update_pinned_reads(session_pinned_keys_);
     decode_off_gpu_keys_.insert(decode.off_gpu_keys.begin(), decode.off_gpu_keys.end());
-    // The other drafters' layout: every weight it leaves off the device keeps its host copy too, and stays pinned where
-    // it reads it in place, so a move to it (weigh_draft_layout) finds it there.
-    if (other.ok) {
+    // The other layouts: every weight one leaves off the device keeps its host copy too, and stays pinned where it
+    // reads it in place, so a move to it (UnifiedPlanner::weigh_decode_layouts) finds it there.
+    for (const plan::PreparedLayout& other : unified_planner_.prepared_layouts()) {
+      if (!other.plan.ok) continue;
       plan::KeySet pinned;
-      other.update_pinned_reads(pinned);
+      other.plan.update_pinned_reads(pinned);
       session_pinned_keys_.insert(pinned.begin(), pinned.end());
-      decode_off_gpu_keys_.insert(other.off_gpu_keys.begin(), other.off_gpu_keys.end());
+      decode_off_gpu_keys_.insert(other.plan.off_gpu_keys.begin(), other.plan.off_gpu_keys.end());
     }
   }
   return decode;
 }
 
-plan::UnifiedPlan Engine::choose_draft_layouts(const plan::PlanRequest& request, int64_t post_ctx,
-                                               plan::UnifiedPlan* decode, const std::vector<int>* cache_layers) {
-  draft_layouts_apart_ = false;
-  draft_layouts_[0].plan = draft_layouts_[1].plan = {};
-  draft_layouts_[0].times = draft_layouts_[1].times = {};  // solved anew: what replies took in the last ones tells none
-  if (!decode->ok || !has_drafter()) return {};
-  const int here = request.work.draft_share > 0.0 ? 1 : 0;
-  plan::PlanRequest there = request;
-  there.work.draft_share = double(1 - here);
-  there.work.round_width = layout_round_width(there.work.draft_share);
-  plan::UnifiedPlan other = unified_planner_.solve_decode_layout(there, post_ctx);
-  if (!other.ok) return {};
-  // Where the held one keeps on the device all the other keeps there, it serves every round as well or better: one.
-  const plan::UnifiedPlan& held_plan = here ? *decode : other;
-  const plan::UnifiedPlan& in_host_plan = here ? other : *decode;
-  int best = 1;
-  if (!plan::holds_all_of(held_plan, in_host_plan)) {
-    draft_layouts_apart_ = true;
-    DraftLayout& held = draft_layouts_[1];
-    DraftLayout& in_host = draft_layouts_[0];
-    // Before a layout is published, each on the layers its solve gave the expert cache.  Priced without them, a fresh
-    // load's rounds read every cold expert they route to over the bus, a cost both layouts share that hides what the
-    // drafter's place makes them differ by.
-    price_draft_layout(held, held_plan, *held_plan.manifest, /*context=*/64,
-                       cache_layers ? *cache_layers : held_plan.expert_cache_layers);
-    price_draft_layout(in_host, in_host_plan, *in_host_plan.manifest, /*context=*/64,
-                       cache_layers ? *cache_layers : in_host_plan.expert_cache_layers);
-    held.move_ms = plan::layout_move_ms(held_plan, in_host_plan, hardware_speeds_, dense_cpu_fits_);
-    in_host.move_ms = plan::layout_move_ms(in_host_plan, held_plan, hardware_speeds_, dense_cpu_fits_);
-    const double held_rate = draft_layout_rate(held, {}), read_rate = draft_layout_rate(in_host, {});
-    best = read_rate > held_rate ? 0 : 1;
-    if (opt_.verbose)
-      log::info("flyx: drafter weights held: %.1f tokens/s, in host memory: %.1f tokens/s (by the acceptance a "
-                "session starts from), a move %.1f / %.1f ms: decoding with them %s",
-                1000.0 * held_rate, 1000.0 * read_rate, held.move_ms, in_host.move_ms,
-                best ? "held" : "in host memory");
-  }
-  if (best != here) {
-    draft_share_ = double(best);
-    std::swap(*decode, other);
-  }
-  if (!draft_layouts_apart_) return {};
-  // Priced on its own solve's layers, it is priced again once a layout is published (seed_unified_round_costs).
-  if (!cache_layers) draft_layouts_[1 - best].plan = other;
-  return other;
+void Engine::reset_workload() {
+  // What the load prepares serves every reply: where neither a workload nor a weight says who reads them, it weighs a
+  // first output as a reply that does not stream does.
+  const plan::ReplyObjective objective =
+      plan::reply_objective(opt_.workload, {}, /*streams=*/false, /*shows_output=*/true);
+  unified_planner_.start_workload(has_drafter(), decode_shape_.round_width, plans_.given_widths,
+                                  objective.first_output_weight);
 }
 
 bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSearch* setups, PlacedWeights* out,
@@ -1044,11 +1015,6 @@ bool Engine::place_load_weights(const flyx_file_reads* pack_reads, plan::SetupSe
     // weights directly into their final monotonic shared-pool slots (dual-copy prefix [0..D_dual) + single-copy suffix).
     plan::WorkBatch work;
     pre_decode_plan = solve_load_decode(*out, /*weights_on_disk=*/true, &work);
-    if (pre_decode_plan.ok && pre_decode_plan.manifest) {
-      load_quote_.start_ms = pre_decode_plan.exec_ms;
-      load_quote_.start_off_gpu = plan::bytes_off_gpu(pre_decode_plan);
-      load_quote_.start_rate = quoted_rate(pre_decode_plan, /*context=*/64);
-    }
   }
   // Nothing was read yet: a setup --auto passes over ends here, and Engine::load opens the next one.
   if (setups && !setups->take(load_quote_)) return *err = "another setup is tried", false;
@@ -1196,9 +1162,7 @@ bool Engine::enter_load_layout(const PlacedWeights& load, bool compact, std::str
     // kept.
     if (!compact) {
       const int was = bound_pass_rows_;
-      const int rows = opt_.bound_pass_rows >= 0 ? was
-                       : decode.ok                ? priced_bound_pass_rows(decode, load.binding(), /*post_ctx=*/1)
-                                                  : 0;
+      const int rows = opt_.bound_pass_rows >= 0 ? was : priced_bound_pass_rows(decode, load.binding(), /*post_ctx=*/1);
       if (std::string why; !keep_bound_pass_rows(rows, &why))
         log::warn("flyx: no room kept for prompt passes of %d rows on the bound decode layout: %s", rows, why.c_str());
       if (bound_pass_rows_ != was) decode = solve_load_decode(load, /*weights_on_disk=*/false, &work);
@@ -1370,10 +1334,14 @@ void Engine::take_device_memory() {
       device_budget_moved_.store(true, std::memory_order_release);
       const exec::LoopContext loop = make_unified_loop_context();
       const interfaces::BoundModelTree bound = full_context_binding();
-      plan::PlanRequest request = exec::make_plan_request(loop, &bound, make_unified_work_batch(1, 0, true));
-      request.state = exec::snapshot_runtime_state(loop, request.work);
-      plan::UnifiedPlan layout = unified_planner_.solve_decode_layout(request, /*post_ctx=*/1);
-      if (layout.ok && layout.manifest) price_decode_layout(request, /*post_ctx=*/1, &layout);
+      plan::DecodeHome home;
+      home.refresh = true;
+      home.request = [&] {
+        plan::PlanRequest req = exec::make_plan_request(loop, &bound, make_unified_work_batch(1, 0, true));
+        req.state = exec::snapshot_runtime_state(loop, req.work);
+        return req;
+      };
+      weigh_decode_layouts(std::move(home));
     } else {
       budget = held;
       bump_decode_state_epoch();

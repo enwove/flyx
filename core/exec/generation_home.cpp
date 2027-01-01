@@ -11,10 +11,10 @@
 
 namespace flyx {
 
-bool Generation::require_decode_home(const char* fallback_err) {
+bool Generation::require_decode_home(const char* fallback_err, std::optional<plan::PromptTransfers> prompt) {
   std::string dec_err;
   bool dec_oom = false;
-  if (ensure_decode_home(&dec_err, &dec_oom)) return true;
+  if (ensure_decode_home(&dec_err, &dec_oom, prompt)) return true;
   if (dec_err.empty() && fallback_err) dec_err = fallback_err;
   return fail(std::move(dec_err), false, dec_oom);
 }
@@ -56,10 +56,10 @@ void Generation::unified_bind_session(int pos_begin) {
   solved_pass_.reset();
   unified_decode_replan_at_ = -1;
   unified_decode_bucket_pos_ = 0;
-  unified_replan_due_ = false;
-  unified_prefill_on_bound_ = false;
-  previous_routes_ = {};
-  pending_rebalance_transfer_ms_.reset();
+  unified_replan_due_ = rehome_for_move_ = false;
+  bound_prompt_.reset();
+  heat_ledger_.routes = {};
+  heat_ledger_.pending_transfer_ms.reset();
 }
 
 bool Generation::ensure_batch_decode_home(std::string* err, bool* oom) {
@@ -68,7 +68,7 @@ bool Generation::ensure_batch_decode_home(std::string* err, bool* oom) {
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  if (unified_decode_bucket_pos_ > 0 && !unified_replan_due_ && !pending_rebalance_transfer_ms_ &&
+  if (unified_decode_bucket_pos_ > 0 && !unified_replan_due_ && !heat_ledger_.pending_transfer_ms &&
       unified_decode_replan_at_ > 0 && live_pos < unified_decode_replan_at_ &&
       e_->plan_allocator().active_phase() == 1 &&
       e_->plan_allocator().has_active_decode_session(s_->plan_session_id())) {
@@ -85,31 +85,40 @@ bool Generation::ensure_batch_decode_home(std::string* err, bool* oom) {
 void Generation::forget_round_times() {
   read_ms_ = 0;
   if (e_->generations() > 1 || result_.usage.rounds == 0) return;
-  if (RoundCosts* costs = e_->round_costs()) costs->layout_changed();
-  if (RoundCosts* lcosts = e_->lookup_costs()) lcosts->layout_changed();
+  e_->round_costs().layout_changed();
+  e_->lookup_costs().layout_changed();
   s_->rounds().layout_changed();
 }
 
-bool Generation::ensure_decode_home(std::string* err, bool* oom) {
+bool Generation::ensure_decode_home(std::string* err, bool* oom, std::optional<plan::PromptTransfers> prompt) {
   if (oom) *oom = false;
   if (!unified_active_) return true;  // no resource plans to publish: rounds run under the load's plan
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  // Alone on the engine, the session may move to another decode layout (Engine::weigh_decode_layouts: the one for the
-  // sessions decoding together, the drafters' weights' other one); the work below is then solved for it, never taken
-  // from the bound layout's, which the bound launch knows by its rounds' width alone.
-  const bool moved =
-      e_->generations() <= 1 &&
-      e_->weigh_decode_layouts([&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },
-                               std::max(0, max_new_ - emitted_));
+  if (prompt && prefill_schedule_.epoch != e_->plan_allocator().epoch()) prompt.emplace();
+  // Decoding may move to another decode layout (UnifiedPlanner::weigh_decode_layouts: the one for the sessions decoding
+  // together, the one another kind of round is fastest in); the work below is then solved for it, never taken from the
+  // bound layout's, which the bound launch knows by its rounds' width alone.
+  const plan::MoveTiming timing = e_->weigh_decode_layouts(
+      {.beside = std::max(0, e_->generations() - 1),
+       .move_waits = move_waits_,
+       .ended = ended(),
+       .budget = req_.shows_output() ? std::max(0, max_new_ - emitted_) : 0,
+       .request = [&] { return unified_loop_.plan_request(unified_work_batch(1, live_pos, true)); },
+       .objective = objective_,
+       .first_output_shown = shown(),
+       .given = emitted_,
+       .prompt = prompt});
+  move_waits_ = timing == plan::MoveTiming::once_shown;
+  const bool moved = timing == plan::MoveTiming::now;
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
-  if (std::exchange(unified_prefill_on_bound_, false) && !moved && !e_->device_budget_moved()) {
+  if (std::exchange(bound_prompt_, std::nullopt) && !moved && !e_->device_budget_moved()) {
     if (const auto kept = unified_loop_.try_bound_decode_launch(dec_work); kept && kept->ok && kept->already_active) {
       e_->note_resource_phase(kept->phase);
       unified_decode_bucket_pos_ = live_pos;
       unified_decode_replan_at_ = dec_work.decode_replan_at();
-      unified_replan_due_ = false;
+      unified_replan_due_ = rehome_for_move_ = false;
       return true;
     }
   }
@@ -125,10 +134,10 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
   e_->decode_home_solved();
   unified_decode_bucket_pos_ = live_pos;
   unified_decode_replan_at_ = dec_work.decode_replan_at();
-  unified_replan_due_ = false;
-  if (pending_rebalance_transfer_ms_) {
-    unified_loop_.observe_rebalance(*pending_rebalance_transfer_ms_, prep);
-    pending_rebalance_transfer_ms_.reset();
+  unified_replan_due_ = rehome_for_move_ = false;
+  if (heat_ledger_.pending_transfer_ms) {
+    unified_loop_.observe_rebalance(*heat_ledger_.pending_transfer_ms, prep);
+    heat_ledger_.pending_transfer_ms.reset();
   }
   if (!prep.allocated.already_active) {
     // A real layout publish (e.g. mid-decode expert rebalance) stalled the stream and invalidated CUDA graphs; never
@@ -163,16 +172,19 @@ bool Generation::ensure_decode_home(std::string* err, bool* oom) {
 }
 
 bool Generation::settle_next_home() {
+  decide_anew();
   std::lock_guard<std::recursive_mutex> lock(e_->resource_plan_mu());
-  if (pending_rebalance_transfer_ms_) {
+  if (heat_ledger_.pending_transfer_ms) {
     // Refit on all completed routes only after the policy has paid for itself out of sample.
-    if (previous_routes_.generation_epoch == e_->generation_epoch() &&
-        previous_routes_.layout_epoch == e_->plan_allocator().epoch())
+    if (heat_ledger_.routes.generation_epoch == e_->generation_epoch() &&
+        heat_ledger_.routes.layout_epoch == e_->plan_allocator().epoch())
       (void)e_->ingest_router_hits(/*is_decode=*/true, /*mid_decode=*/true);
     else
-      pending_rebalance_transfer_ms_.reset();
+      heat_ledger_.pending_transfer_ms.reset();
   }
-  previous_routes_ = {};
+  // A home for a waiting move alone keeps the routes the next heat check compares with: they stay true where the
+  // layout stays, and where it moves its epoch tells them apart (DecodeRoutes::since).
+  if (!rehome_for_move_) heat_ledger_.routes = {};
   return require_decode_home();
 }
 
@@ -180,47 +192,36 @@ void Generation::check_home() {
   const int64_t live_pos = std::max<int64_t>(int64_t(s_->state_pos()), int64_t(s_->tokens().size()));
   if (unified_decode_replan_at_ > 0 && live_pos >= unified_decode_replan_at_) {
     unified_replan_due_ = true;
+    rehome_for_move_ = false;
   } else if (e_->follow_device_memory()) {
     memory_moved_ = unified_replan_due_ = true;
-  } else if (!batched_ && !unified_replan_due_ && emitted_ >= unified_next_heat_check_tok_) {
-    unified_next_heat_check_tok_ = emitted_ + std::clamp((emitted_ * 2) / 5, 64, 256);
-    unified_check_mid_decode_heat_rebalance();
+    rehome_for_move_ = false;
+  } else if (e_->unified_planner().heat_check_due(&heat_ledger_, {.emitted = emitted_,
+                                                                  .max_new = max_new_,
+                                                                  .rounds = result_.usage.rounds,
+                                                                  .batched = batched_,
+                                                                  .replan_due = unified_replan_due_})) {
+    check_heat_rebalance();
+    decide_anew();
   }
 }
 
-void Generation::unified_check_mid_decode_heat_rebalance() {
-  if (!unified_active_ || !launching_ || batched_ || unified_replan_due_) return;
-  const int64_t remaining_tok = (max_new_ > 0) ? std::max<int64_t>(0, max_new_ - int64_t(emitted_)) : 0;
-  if (max_new_ > 0 && remaining_tok < 64) return;
+void Generation::check_heat_rebalance() {
   std::lock_guard<std::recursive_mutex> lock(e_->resource_plan_mu());
-  if (unified_loop_.expert_cache_takes_every_miss()) return;  // (no router reads)
-  // A layout with every expert on the device has none to bring in: no route counts read (a copy and a wait each layer)
-  // and no candidate layout solved (some 20 ms of host time on a 40-layer MoE) between its rounds.
-  if (e_->plan_allocator().keeps_every_expert()) return;
-  const int total_rounds = result_.usage.rounds;
-  const auto prefix = std::exchange(previous_routes_, e_->sample_decode_routes(total_rounds));
-  if (prefix.hits.empty() || previous_routes_.hits.empty()) return;
-  const double elapsed_rounds = double(total_rounds - prefix.rounds);
-  const double tok_per_round = std::max(1.0, double(emitted_) / double(total_rounds));
-  const double rem_rounds_cap = (max_new_ > 0) ? (double(remaining_tok) / tok_per_round) : 0.0;
+  const plan::HeatCheckAt at{.emitted = emitted_, .max_new = max_new_, .rounds = result_.usage.rounds};
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
-  const plan::RebalanceEval ev =
-      unified_loop_.evaluate_mid_decode_rebalance(dec_work, prefix, previous_routes_, rem_rounds_cap);
-  if (ev.worth_swapping) {
-    unified_replan_due_ = true;
-    pending_rebalance_transfer_ms_ = ev.transfer_ms;
-  } else {
-    previous_routes_.validated_ms = ev.validated_ms;
-  }
-  if (e_->options().verbose && ev.added_experts >= 8) {
+  const plan::HeatCheckChoice check =
+      e_->check_heat_rebalance(&heat_ledger_, at, unified_loop_, unified_work_batch(1, live_pos, true));
+  const plan::RebalanceEval& ev = check.eval;
+  if (ev.worth_swapping) unified_replan_due_ = true;
+  if (e_->options().verbose && ev.added_experts >= plan::kRebalanceLeastExperts) {
     log::info("flyx: ski-rental mid-decode %s at tok=%d (round=%d, +%d/-%d experts, %.1f MiB, "
               "hit %.2f%%->%.2f%%, save=%.2f ms/round vs swap=%.1f ms, elapsed=%.0f r, rem<=%.0f r, validated=%.1f ms)",
-              ev.worth_swapping ? "rebalance triggered" : "check skipped", emitted_, total_rounds,
+              ev.worth_swapping ? "rebalance triggered" : "check skipped", at.emitted, at.rounds,
               ev.added_experts, ev.evicted_experts, double(ev.added_bytes) / double(1ull << 20),
               100.0 * ev.cur_hit_rate, 100.0 * ev.new_hit_rate, ev.saving_per_round_ms,
-              ev.swap_cost_ms, elapsed_rounds, rem_rounds_cap, ev.validated_ms);
+              ev.swap_cost_ms, check.elapsed_rounds, check.rounds_left, ev.validated_ms);
   }
 }
 

@@ -78,7 +78,7 @@ bool Generation::run_score_prompt_tail(int start_pos, int32_t target_id, int top
       sc = {targets.data(), top_k, lp_buf.data()};
       in.score = &sc;
     }
-    const int rc = api_->prefill_ex(pass_plan, s_->seq(), &in, nullptr);
+    const int rc = launch_pass(pass_plan, in, nullptr);
     if (resource_lock.owns_lock()) resource_lock.unlock();
     if (rc != 0) return refused("prefill_ex (score prompt tail)", rc);
     s_->prefilled(cur, cur + chunk_rows);
@@ -126,7 +126,7 @@ bool Generation::run_score_continuation(const std::vector<int32_t>& cont, int to
     }
     flyx_score_spec sc{cont.data() + off + 1, top_k, out_lps + off + 1};
     in.score = &sc;
-    const int rc = api_->prefill_ex(pass_plan, s_->seq(), &in, nullptr);
+    const int rc = launch_pass(pass_plan, in, nullptr);
     if (resource_lock.owns_lock()) resource_lock.unlock();
     if (rc != 0) return refused("prefill_ex (score)", rc);
     s_->prefilled(seq_pos, seq_pos + chunk_rows);

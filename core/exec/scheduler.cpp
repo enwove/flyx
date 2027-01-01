@@ -11,7 +11,6 @@
 #include "core/exec/fused_batch_launch.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
-#include "core/session/snapshot_worth.h"
 
 namespace flyx {
 namespace {
@@ -371,6 +370,10 @@ void Scheduler::publish_model() {
   m.backend = engine_->backend_name();
   m.drafter = engine_->drafter();
   m.draft_weights = engine_->draft_weights();
+  m.workload_text = engine_->workload_text();
+  const plan::ReportedObjective objective = plan::reported_objective(engine_->options().workload);
+  m.workload = plan::workload_kind_name(objective.kind);
+  m.first_output_weight = objective.first_output_weight;
   m.chat_format = chat_.format();
   m.chat_ok = chat_.ok();
   m.chat_native = chat_.native();
@@ -549,6 +552,8 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
     job->prompt_.conversation_end = job->prompt_.text.size();
   }
   job->in_ = std::move(in);
+  job->objective_ = plan::reply_objective(eo_.workload, job->in_.gen.workload, job->in_.gen.streams,
+                                          job->in_.shows_output());
   const bool is_capture = job->in_.capture.has_value();
   const bool is_score = job->in_.score.has_value();
   const bool prewarm = job->in_.gen.prefill_only && !is_capture && !is_score;
@@ -625,14 +630,16 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
   return job;
 }
 
+double Scheduler::queued_weight(const Job* but) const {
+  double weight = 0.0;
+  for (const auto& job : queue_)
+    if (job.get() != but) weight += plan::queued_weight(job->objective_);
+  return weight;
+}
+
 void Scheduler::loop() {
   std::unique_lock<std::mutex> lock(mu_);
   while (true) {
-    if (engine_) {  // the sessions decoding together, which the decode layouts are priced for
-      int decoding = 0;
-      for (const auto& r : running_) decoding += !r->gen->done() && r->gen->in_rounds();
-      engine_->note_decoding(os::now_ms(), decoding);
-    }
     if (running_.empty()) rounds_at_ = 0;
     if (running_.empty() && next_due_ && queue_.empty() && !stop_) {
       lock.unlock();
@@ -673,9 +680,15 @@ void Scheduler::loop() {
     // their next step.
     if (!stop_ && (admit_due_ || os::now_ms() - admitted_at_ > 1000)) admit(lock);
     if (running_.empty()) continue;
+    // Those a running request's layout move would hold up: none that admit() just started.
+    engine_->unified_planner().requests_queued(queued_weight());
 
     lock.unlock();
     advance_all();
+    // The sessions decoding together until the next step ends: a request admitted meanwhile is in its prompt.
+    int decoding = 0;
+    for (const auto& r : running_) decoding += r->gen->in_rounds();
+    engine_->unified_planner().sessions_decoding(os::now_ms(), decoding);
     lock.lock();
     std::vector<std::unique_ptr<Running>> over;
     for (size_t i = 0; i < running_.size();) {
@@ -757,9 +770,10 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
       ++i;  // no slot to start this job, but later cancellations do not need one
       continue;
     }
+    const double queued = queued_weight(job.get());
     lock.unlock();
     std::unique_ptr<Running> r;
-    const Start how = start(job, &r);
+    const Start how = start(job, queued, &r);
     lock.lock();
     if (how == Start::kPressure && running_.empty()) {
       // No request runs, so none will free memory: the sessions at rest were counted as its room
@@ -873,36 +887,68 @@ void Scheduler::forward(Job& job, std::vector<OutputEvent> events, ContentLogpro
   }
 }
 
-void Scheduler::make_way(const GenerateRequest& gen, int end, const Session* history,
-                         const std::vector<Engine::KvForecast>& active, const plan::SessionPlan& plan,
-                         Engine::KvForecast* growth, PrefixCache::Choice* choice) {
-  if (growth->holds_layers) return;  // the weights lack no room
+void Scheduler::make_way(const GenerateRequest& gen, const plan::ReplyObjective& objective, double queued, int end,
+                         const Session* history, const std::vector<Engine::KvForecast>& active,
+                         const plan::SessionPlan& plan, Engine::KvForecast* growth, PrefixCache::Choice* choice) {
   std::vector<uint64_t> ids;
-  std::vector<double> round_trip_ms;
-  for (const Session* s : prefix_cache_->at_rest(history)) {
-    const auto ms = s->round_trip_ms(store_.keeps(), growth->prompt_row_ms);
-    if (!ms) break;
-    ids.push_back(s->plan_session_id());
-    round_trip_ms.push_back(*ms);
-  }
-  const Session* const runs_in = history ? history : prefix_cache_->reserved();
-  const int rounds = std::min(end - int(gen.prompt.size()), plan::DecodeLayoutAmortization{}.idle_state_rounds);
-  const SnapshotStore::Entry* const restore = prefix_cache_->stored(gen.prompt, gen.media_spans);
-  const int stored = restore ? int(restore->prefix.size()) : 0;
-  std::vector<Engine::KvForecast> without(ids.size() + 1);
-  const size_t n = conversations_to_park(round_trip_ms, [&](size_t gone) -> std::optional<double> {
-    const SessionChange change{{ids.begin(), ids.begin() + gone}, prefix_cache_->makes_one(history, gone)};
-    if (!engine_->fits_shared_kv(end, runs_in, active, &without[gone], &plan, change)) return std::nullopt;
-    const Session* const place = prefix_cache_->taken_over(gone, history, plan.layout.max_ctx, *choice);
-    const int shared = place ? std::max(0, place->resumes_at(gen.prompt, gen.media_spans) - stored) : 0;
-    return rounds * (growth->round_ms - without[gone].round_ms) + shared * growth->prompt_row_ms;
-  });
+  const Session* runs_in = nullptr;
+  const SnapshotStore::Entry* restore = nullptr;
+  int stored = 0;  // the prompt's rows in the store
+  std::vector<Engine::KvForecast> without;
+  std::vector<plan::IdleStateQuote> quotes;  // with the first so many parked
+  const plan::IdleChoice c = engine_->unified_planner().idle_states_to_park(
+      {.holds_layers = growth->holds_layers,
+       .sessions = max_sessions_,
+       .reply_tokens = end - int(gen.prompt.size()),
+       .round_ms = growth->round_ms,
+       .prompt = growth->prompt,
+       .objective = objective,
+       .queued = queued},
+      [&]() -> std::optional<std::vector<plan::StateRoundTrip>> {
+        std::vector<plan::StateRoundTrip> trips;
+        for (const Session* s : prefix_cache_->at_rest(history)) {
+          auto trip = s->round_trip(store_, growth->prompt.row_ms);
+          if (!trip) {
+            if (trips.empty()) return std::nullopt;
+            break;
+          }
+          trip->rank = prefix_cache_->rank_beside(s, *choice);
+          ids.push_back(s->plan_session_id());
+          trips.push_back(*trip);
+        }
+        runs_in = history ? history : prefix_cache_->reserved();
+        restore = prefix_cache_->stored(gen.prompt, gen.media_spans);
+        stored = restore ? int(restore->prefix.size()) : 0;
+        without.resize(ids.size() + 1);
+        quotes.resize(ids.size() + 1);
+        quotes[0].prompt_rows = int(gen.prompt.size()) -
+                                std::max(stored, history ? history->resumes_at(gen.prompt, gen.media_spans) : 0);
+        return trips;
+      },
+      [&](size_t gone) -> std::optional<plan::IdleStateQuote> {
+        const SessionChange change{{ids.begin(), ids.begin() + gone}, prefix_cache_->makes_one(history, gone)};
+        if (!engine_->fits_shared_kv(end, runs_in, active, &without[gone], &plan, change, gen.prefill_chunk_override))
+          return std::nullopt;
+        const Session* const place = prefix_cache_->taken_over(gone, history, plan.layout.max_ctx, *choice);
+        const int shared = place ? std::max(0, place->resumes_at(gen.prompt, gen.media_spans) - stored) : 0;
+        return quotes[gone] = {.round_ms = without[gone].round_ms,
+                               .prompt = without[gone].prompt,
+                               .prompt_rows = quotes[0].prompt_rows - shared,
+                               .shared_rows = shared};
+      });
+  const size_t n = c.parking.park;
+  if (c.at_rest > 0 && engine_->options().verbose)
+    log::info("flyx: %zu of %zu conversations at rest leave the device: %.1f ms saved over %d prompt rows (%d more "
+              "in the session it takes over) and %.1f rounds and %.1f ms over later requests, against %.1f for their "
+              "way out (x%.4g) and back (x%.4g, by the chance that they return, %.2f for the first)",
+              n, c.at_rest, c.parking.saved_ms, quotes[n].prompt_rows, quotes[n].shared_rows, c.rounds.all,
+              c.parking.later_ms, c.parking.cost_ms, c.weights.now, c.weights.later, c.return_chance);
   if (!n) return;
   *growth = without[n];
   prefix_cache_->make_way(n, history, plan.layout.max_ctx, choice, restore);
 }
 
-Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_ptr<Running>* out) {
+Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, double queued, std::unique_ptr<Running>* out) {
   const Request& in = job->in_;
   auto r = std::make_unique<Running>();
   r->job = job;
@@ -934,6 +980,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     r->prepared.grammar_cached &= job->grammar_warmup_.cached;
   }
   GenerateRequest& gen = r->prepared.gen;
+  choice.prepares = !gen.shows_output();
   // A prompt the context cannot take is the request's error, told before anything runs (the generation would find the
   // same), with the numbers a client needs to shorten it.
   const int max_ctx = engine_->options().max_ctx;
@@ -959,7 +1006,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     const int end = request_kv_end(*engine_, gen);
     // A new conversation takes the session made ahead, whose pages are its own then.
     while (!engine_->fits_shared_kv(end, history ? history : prefix_cache_->reserved(), active, &r->growth, &plan,
-                                    {{}, prefix_cache_->makes_one(history)})) {
+                                    {{}, prefix_cache_->makes_one(history)}, gen.prefill_chunk_override)) {
       if (prefix_cache_->release_idle_prefix(history, prefix_cache_->stored(gen.prompt, gen.media_spans))) continue;
       // Admission holds no pages. Existing requests can finish and wake the queue; admit()
       // refuses immediately when nobody can free space.
@@ -967,7 +1014,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
       job->waits_for_ = "shared KV pages for the requested context";
       return Start::kPressure;
     }
-    make_way(gen, end, history, active, plan, &r->growth, &choice);
+    make_way(gen, job->objective_, queued, end, history, active, plan, &r->growth, &choice);
   }
   Session* s = prefix_cache_->acquire(plan, gen.prompt, gen.media_spans, &choice, &err);
   if (!s) {
@@ -995,6 +1042,7 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     log::warn("flyx: %s refused: %s", in.label.c_str(), ev.text.c_str());
     return failed(*r, std::move(ev)), Start::kOver;
   }
+  engine_->unified_planner().request_admitted(choice.came_for, choice.ranked, queued, choice.goes_on);
   next_due_ |= !history;
   next_fits_.reset();  // the running requests changed
   r->session = s;
@@ -1056,29 +1104,29 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     return !self->job->cancelled_.load();
   };
   gen.shown = [self] { return self->job->ttft_ms_ >= 0; };
-  r->gen = std::make_unique<Generation>(s, gen, std::move(sink));
+  r->gen = std::make_unique<Generation>(s, gen, job->objective_, std::move(sink));
   job->started();
   *out = std::move(r);
   return Start::kRunning;
 }
 
-// Beside the rounds in flight, once every reply has begun: what waits for its first token, or for its next round to be
-// launched, waits for nothing else.  A step of prepare_next, and more while one as long ends before the next round
-// does, by the time since the last ones went out.
+// Beside the rounds in flight: steps of prepare_next as the planner paces them (UnifiedPlanner::
+// host_steps_beside_rounds, host_step_ended), on this thread's clock.
 void Scheduler::prepare_beside_rounds() {
+  const plan::UnifiedPlanner& planner = engine_->unified_planner();
   const double begun = os::now_ms();
-  const double prev = std::exchange(rounds_at_, begun);
-  const double round_ms = prev > 0 ? begun - prev : 0.0;
-  if (!std::all_of(running_.begin(), running_.end(), [](const auto& r) {
-        return r->gen->in_rounds() && r->gen->in_flight() > 0 && r->job->ttft_ms_ >= 0;
-      }))
-    return;
-  int steps = 0;
-  for (double at = begun, step_ms = 0; (steps == 0 || at + step_ms - begun < round_ms) && prepare_next(); ++steps) {
+  const double last = std::exchange(rounds_at_, begun);
+  plan::HostSteps steps = planner.host_steps_beside_rounds(
+      {.begun_ms = begun,
+       .last_turn_ms = last,
+       .every_reply_begun = std::all_of(running_.begin(), running_.end(), [](const auto& r) {
+         return r->gen->in_rounds() && r->gen->in_flight() > 0 && r->job->ttft_ms_ >= 0;
+       })});
+  while (steps.another && prepare_next()) {
     for (const auto& r : running_) r->gen->untime_round();
-    if (std::any_of(running_.begin(), running_.end(), [](const auto& r) { return r->gen->device_ready(); })) return;
-    step_ms = os::now_ms() - at;
-    at += step_ms;
+    const bool ready =
+        std::any_of(running_.begin(), running_.end(), [](const auto& r) { return r->gen->device_ready(); });
+    planner.host_step_ended(&steps, ready, os::now_ms());
   }
 }
 
@@ -1114,14 +1162,21 @@ void Scheduler::advance_all() {
   }
 }
 
+static_assert(plan::ScheduledRound{}.room == RoundChooser::kAnyRoom, "a round alone keeps the chooser's any room");
+
 // Every running generation's next round, jointly scheduled across sessions into batches of at most FLYX_MAX_ROWS
-// rows (core/speculation/batch_schedule.h). In step: they go out when every generation in its round
+// rows (UnifiedPlanner::plan_batches). In step: they go out when every generation in its round
 // phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds rather
-// than each keeping its own two in flight at its own times.
+// than each launching at its own times. A generation that holds its next round back until the one in flight is read
+// holds every other's back too: it weighs their time with its own (weigh_in_step).
 bool Scheduler::launch_rounds() {
+  in_step_.clear();
+  for (const auto& r : running_)
+    if (r->gen->in_rounds()) in_step_.push_back(r->gen.get());
+  weigh_in_step(in_step_, turn_);
   for (auto& r : running_) {
     r->gen->set_batched(true);
-    if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
+    if (r->gen->in_rounds() && !r->gen->round_ready()) return false;
   }
   batch_ready_.clear();
   size_t idx = 0;
@@ -1130,22 +1185,19 @@ bool Scheduler::launch_rounds() {
     if (idx == batch_cands_.size()) batch_cands_.emplace_back();
     batch_cands_[idx].clear();
     if (r->gen->round_candidates(&batch_cands_[idx])) {
-      const Session* session = r->gen->session();
-      const int ctx_pos = session ? static_cast<int>(session->resident_tokens()) : 0;
-      for (auto& cand : batch_cands_[idx]) {
-        cand.context_length = ctx_pos;
-        cand.session = session ? session->plan_session_id() : 0;
-        cand.session_kv_layout = 0;
-      }
       batch_ready_.push_back(r->gen.get());
       ++idx;
     }
   }
   if (idx == 0) return false;
   batch_cands_.resize(idx);
+  batch_options_.resize(idx);
+  for (size_t s = 0; s < idx; ++s) {
+    batch_options_[s].clear();
+    for (const RoundCandidate& c : batch_cands_[s]) batch_options_[s].push_back(batch_option(c));
+  }
   if (batch_cost_epoch_ != engine_->round_prices_epoch()) build_batch_cost();
-  batch_cost_.set_turn(turn_.ms());
-  const auto batches = plan_batches(batch_cost_, batch_cands_);
+  const auto batches = engine_->unified_planner().plan_batches(batch_cost_, turn_.ms(), batch_options_);
   // alone: these go out with none in flight behind them (every session's rounds read), so the device has had no round
   // of these sessions to run since the last ones ended.  A wait longer than a round of one row is no turn.
   bool alone = true;
@@ -1161,8 +1213,9 @@ bool Scheduler::launch_rounds() {
     batch_seqs_.resize(n);
     batch_gens_.resize(n);
     for (size_t i = 0; i < n; ++i) {
-      Generation* g = batch_ready_[b.items[i].session];
-      g->commit_round(b.items[i].choice, &batch_nr_[i], b.items[i].room);
+      const plan::ScheduledRound& item = b.items[i];
+      Generation* g = batch_ready_[item.session];
+      g->commit_round(batch_cands_[item.session][item.option].choice, &batch_nr_[i], item.room);
       batch_plans_[i] = batch_nr_[i].plan;
       batch_seqs_[i] = g->session()->seq();
       batch_gens_[i] = &batch_nr_[i].g;
@@ -1172,12 +1225,19 @@ bool Scheduler::launch_rounds() {
     std::string dec_err;
     bool dec_ok = true;
     bool dec_oom = false;
-    int last_launch_rc = 0;
+    RoundLaunch last_launch;
     // Map all members before submitting any work. Earlier bindings stay live across publications.
     {
       std::lock_guard<std::recursive_mutex> rlock(engine_->resource_plan_mu());
       const auto gen_at = [&](size_t i) { return batch_ready_[b.items[i].session]; };
       const uint64_t epoch_before = engine_->plan_allocator().epoch();
+      const auto launch = [&](size_t first, size_t count) {
+        last_launch = launch_round_of(*engine_, batch_seqs_.data() + first, count, [&] {
+          return api->launch_batch(batch_plans_.data() + first, batch_seqs_.data() + first, batch_gens_.data() + first,
+                                   static_cast<int32_t>(count));
+        });
+        return last_launch.rc == 0;
+      };
       const exec::FusedBatchLaunch fl = exec::launch_fused_batch(
           n,
           [&](size_t i, std::string* err) {
@@ -1196,18 +1256,10 @@ bool Scheduler::launch_rounds() {
             }
             return true;
           },
-          [&] {
-            last_launch_rc = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
-                                               static_cast<int32_t>(n));
-            return last_launch_rc == 0;
-          },
+          [&] { return launch(0, n); }, [&](size_t i) { return launch(i, 1); },
+          [&](size_t i) { gen_at(i)->launched(batch_nr_[i], last_launch); },
           [&](size_t i) {
-            last_launch_rc = api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1);
-            return last_launch_rc == 0;
-          },
-          [&](size_t i) { gen_at(i)->launched(batch_nr_[i]); },
-          [&](size_t i) {
-            gen_at(i)->launch_failed(api->last_error(), flyx_is_oom(last_launch_rc));
+            gen_at(i)->launch_failed(api->last_error(), flyx_is_oom(last_launch.rc));
           });
       dec_ok = fl.published;
       dec_err = fl.publish_error;
@@ -1299,11 +1351,12 @@ void Scheduler::finish(Running& r) {
                                                   : "";
   if (opt_.verbose || u.finish_reason == FLYX_FINISH_CANCEL)
     log::info("flyx: %s | %s | prompt %d, reused %d (%s%s%s) | prefill %.0f ms | %d tokens, %.1f tok/s, %.2f "
-              "tokens/round%s | %s%s%s%s",
+              "tokens/round, %d behind another%s | %s%s%s%s",
               in.label.c_str(), r.why.c_str(), u.prompt_tokens, u.reused_tokens, res.reuse.c_str(),
               r.prepared.tokenized.empty() ? "" : "; ", r.prepared.tokenized.c_str(), u.prefill_ms, res.output_tokens(),
               u.decode_ms > 0 && res.output_tokens() > 1 ? (res.output_tokens() - 1) * 1000.0 / u.decode_ms : 0.0,
-              u.rounds ? double(res.output_tokens() - 1) / u.rounds : 0.0, looked_up.c_str(), finish_name(u.finish_reason),
+              u.rounds ? double(res.output_tokens() - 1) / u.rounds : 0.0, res.rounds_behind, looked_up.c_str(),
+              finish_name(u.finish_reason),
               tool_calls ? (", " + std::to_string(tool_calls) + " tool calls").c_str() : "",
               r.prepared.grammar ? (" | grammar " + std::to_string(int(r.prepared.grammar_ms + 0.5)) + " ms" +
                                     (r.prepared.grammar_cached ? " (cached)" : " (cold)") + ", " +

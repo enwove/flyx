@@ -70,6 +70,7 @@ class DensePaths {
     size_t run = none;
     const auto& steps = t_.manifest().steps;
     for (size_t s = 0; s < steps.size(); ++s) {
+      if (!t_.runs_step(s)) continue;
       size_t at = none;
       for (const auto& u : steps[s].uses) {
         if (const auto it = index_of.find(u.object); it != index_of.end()) {

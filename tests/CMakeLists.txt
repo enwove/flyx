@@ -301,6 +301,8 @@ flyx_add_unit_test(residency_pricing_test core/plan/residency_pricing_test.cpp)
 flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
 flyx_add_unit_test(piece_runs_test core/plan/piece_runs_test.cpp)
 flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
+flyx_add_unit_test(unified_planner_choices_test core/plan/unified_planner_choices_test.cpp)
+flyx_add_unit_test(unified_planner_batches_test core/plan/unified_planner_batches_test.cpp)
 flyx_add_unit_test(decode_placement_test core/plan/decode_placement_test.cpp)
 flyx_add_unit_test(decode_layout_test core/plan/decode_layout_test.cpp)
 flyx_add_unit_test(prefill_layout_test core/plan/prefill_layout_test.cpp)
@@ -315,7 +317,8 @@ flyx_add_unit_test(residency_identity_test core/plan/residency_identity_test.cpp
 flyx_add_unit_test(step_position_pricing_test core/plan/step_position_pricing_test.cpp)
 flyx_add_unit_test(host_tier_allocator_test core/plan/host_tier_allocator_test.cpp)
 # Overflow dense weights (core/plan/dense_offload.h): the three continuous paths' prices, both extreme hardware ratios and
-# the R crossover, Gate 4, and decode layouts of a 30B dense model on 8 GB / 16 GB cards (pure CPU).
+# the R crossover, Gate 4, and decode layouts of a 30B dense model on 8 GB / 16 GB cards, and a weighing of the sessions
+# decoding together between them (pure CPU).
 flyx_add_unit_test(dense_offload_test core/plan/dense_offload_test.cpp)
 flyx_register_test(dense_offload dense_offload_test)
 flyx_register_test(host_tier_allocator host_tier_allocator_test)
@@ -330,6 +333,7 @@ flyx_add_unit_test(cold_layer_caps_test core/plan/cold_layer_caps_test.cpp)
 flyx_add_unit_test(prompt_touch_test core/plan/prompt_touch_test.cpp)
 flyx_add_unit_test(tied_head_decode_test core/plan/tied_head_decode_test.cpp)
 flyx_add_unit_test(decode_cadence_test core/exec/decode_cadence_test.cpp)
+flyx_add_unit_test(device_clock_test core/exec/device_clock_test.cpp)
 flyx_add_unit_test(unified_execution_loop_test core/exec/unified_execution_loop_test.cpp)
 flyx_add_unit_test(plan_allocator_facts_test core/exec/plan_allocator_facts_test.cpp)
 flyx_add_unit_test(load_bind_budget_test core/exec/load_bind_budget_test.cpp)
@@ -924,8 +928,8 @@ add_test(NAME drafter_stop COMMAND drafter_stop_test)
 # A decode round's price over the decode placement, the planner's physics: routed experts by their heat, cold experts
 # on the CPU beside the GPU's, a native indexer's sparse K/V (no model, no GPU).
 add_test(NAME decode_round_cost COMMAND decode_round_cost_test)
-# When decoding leaves its decode layout for another: once the time lost against it pays for the move; the sessions
-# decoding together that layouts are priced for (no model, no GPU).
+# When decoding leaves its decode layout for another: once the time lost against it pays for the move, which may wait
+# for a reply's first output; the sessions decoding together that layouts are priced for (no model, no GPU).
 add_test(NAME layout_rental COMMAND layout_rental_test)
 # A reply's thinking counted, and closed by the format's marker once the budget is spent (no model).
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
@@ -947,6 +951,13 @@ add_test(NAME piece_runs COMMAND piece_runs_test)
 # The planner CPU fast paths: host-tier splits and active-state bytes against the code they replace, walk/price/projection
 # against a recorded digest over random manifests, UnifiedPlanner::plan at MoE scale (40 layers x 256 experts) timed (pure CPU).
 add_test(NAME unified_planner COMMAND unified_planner_test)
+# The planner's run-time choices: layouts weighed at a lone home and when a move is made, rounds in flight and
+# the round before a reply's first output, conversations at rest parked, what the load's replies are taken to be (pure
+# CPU).
+add_test(NAME unified_planner_choices COMMAND unified_planner_choices_test)
+# The batches of several sessions' rounds, the host's turn and the host's steps beside the rounds in flight, against the
+# rules written out (no model).
+add_test(NAME unified_planner_batches COMMAND unified_planner_batches_test)
 # The decode placement search: a manifest's movable weights indexed, the index cache, the chosen sets against every subset
 # of small manifests, pageable weights, timed at MoE scale (40 layers x 256 experts; pure CPU).
 add_test(NAME decode_placement COMMAND decode_placement_test)
@@ -960,7 +971,7 @@ add_test(NAME key_set COMMAND key_set_test)
 add_test(NAME pool_layout COMMAND pool_layout_test)
 add_test(NAME hand_plan COMMAND hand_plan_test ${CMAKE_SOURCE_DIR}/tools/plans)
 # A prompt pass on the bound decode layout over pageable expert groups: the routed ones staged, or the prompt's own
-# layout, priced (core/plan/bound_pass_stage.h).
+# layout, priced (plan::price_bound_pass_stage).
 add_test(NAME bound_pass_stage COMMAND bound_pass_stage_test)
 add_test(NAME residency_solver COMMAND residency_solver_test ${CMAKE_SOURCE_DIR}/tools/plans)
 add_test(NAME transfer_lanes COMMAND transfer_lanes_test)
@@ -995,6 +1006,7 @@ add_test(NAME load_placement COMMAND load_placement_test)
 add_test(NAME unified_load COMMAND unified_load_test ${ASSETS}/tiny.flyx ${ASSETS}/tiny_qwen3.flyx)
 set_tests_properties(unified_load PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME decode_cadence COMMAND decode_cadence_test)
+add_test(NAME device_clock COMMAND device_clock_test)
 # Observe actual backend publications and reject a failed transition without retry.
 add_test(NAME new_planner_replace COMMAND new_planner_replace_test ${ASSETS}/tiny.flyx)
 set_tests_properties(new_planner_replace PROPERTIES FIXTURES_REQUIRED assets)
@@ -1175,11 +1187,14 @@ add_test(NAME scheduler_reassigned_prewarm COMMAND scheduler_test ${ASSETS}/tiny
 add_test(NAME scheduler_repeated_prewarm COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref repeated-prewarm)
 add_test(NAME scheduler_marked_system COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref marked-system)
 add_test(NAME scheduler_session_keys COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref session-keys)
+# Conversations at rest priced off a CUDA-shaped device: what the scheduler and the engine tell the planner.
+add_test(NAME scheduler_parking COMMAND scheduler_test ${ASSETS}/tiny.flyx cpu_ref parking)
 add_test(NAME session_host_budget COMMAND session_budget_test ${ASSETS}/tiny.flyx)
 # A model switch loads the new model once the old one is closed, not once nobody holds it: the last request lets go
 # of it on its own thread while the backend's close is held up there, and the backend holds one model at a time.
 flyx_register_test(model_host model_host_test ${ASSETS}/tiny.flyx)
-add_test(NAME generation_edges COMMAND generation_test ${ASSETS}/tiny.flyx)
+add_test(NAME generation_edges COMMAND generation_test ${ASSETS}/tiny.flyx ${qwen4exp_assets}/qwen4exp_coder.gguf
+                                       ${qwen4exp_assets}/qwen4exp_dflash2.gguf)
 # The calls the core makes of a backend in plain, MTP, DFlash2 and DSpark decoding, two sessions in turns, rollback
 # into checkpoints and edited prompts: the lifecycle each must go through, the same in two runs.  With --dump DIR /
 # --compare DIR, the evidence that a refactor of the core asks a backend for the same calls.
@@ -1256,13 +1271,15 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      scheduler_cpu_ref scheduler_queue scheduler_prewarmed_history scheduler_raw_clients
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
-                     scheduler_device_failure scheduler_seq_refused scheduler_oom_recovery
+                     scheduler_device_failure scheduler_seq_refused scheduler_oom_recovery scheduler_parking
                      session_host_budget generation_edges abi_trace elastic_load speed_copies capi
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
 # chat's document tokens read Gemma 4's tokenizer (gemma4_tok.gguf), chat's Mistral case and reply_grammars' marks the
 # Tekken fixture (tekken_tok.gguf).
 set_property(TEST chat reply_grammars APPEND PROPERTY FIXTURES_REQUIRED gguf_assets)
+# Its rounds that verify no draft are a block drafter's beside a sparse MoE.
+set_property(TEST generation_edges APPEND PROPERTY FIXTURES_REQUIRED qwen4exp_models)
 # Its section 14 packs a file from the GGUF assets.
 set_tests_properties(elastic_load PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
 

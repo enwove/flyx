@@ -312,6 +312,10 @@ ojson want_json(const ModelHost::Want& w) {
           {"speculative", w.eo.speculative},
           {"prefer", w.eo.prefer_quality ? "quality" : "context"},
           {"auto", plan::auto_level_name(w.eo.auto_level)},
+          // "auto": none given, whatever the server's --workload and --first-output-weight
+          {"workload", plan::workload_kind_name(w.eo.workload.kind.value_or(plan::WorkloadKind::automatic))},
+          {"first_output_weight", w.eo.workload.first_output_weight ? ojson(*w.eo.workload.first_output_weight)
+                                                                     : ojson("auto")},
           {"kv", w.eo.kv == FLYX_KV_FP8 ? ojson("fp8")
                  : w.eo.kv == FLYX_KV_NVFP4 ? ojson("nvfp4")
                  : w.eo.kv == FLYX_KV_16 ? ojson("16")
@@ -350,7 +354,7 @@ class WantReader {
   }
 
   bool read(ModelHost::Want* w) {
-    if (!files() || !context() || !precision() || !memory() || !vision() || !drafting()) return false;
+    if (!files() || !context() || !precision() || !workload() || !memory() || !vision() || !drafting()) return false;
     *w = std::move(out_);
     return true;
   }
@@ -441,6 +445,11 @@ class WantReader {
                if (v == word) return eo_.kv = kv, true;  // "auto": the engine's default, whatever the server's --kv
              return false;
            });
+  }
+
+  bool workload() {
+    const auto defaults = eo_.workload;
+    return read_workload(j_, &eo_.workload, err_, &defaults);
   }
 
   bool memory() {
@@ -902,6 +911,7 @@ void log_loaded(const Scheduler& sched, const std::string& name, double load_s) 
                load_s);
   std::fprintf(stderr, "flyx-server: memory: %s; up to %d session%s\n", m.memory.c_str(),
                m.max_sessions, m.max_sessions == 1 ? "" : "s");
+  std::fprintf(stderr, "flyx-server: workload %s\n", m.workload_text.c_str());
   if (m.vision) {
     std::fprintf(stderr, "flyx-server: vision: %s (%s)%s\n", m.vision_device.c_str(), m.vision_quant.c_str(),
                  m.vision_max_tokens > 0 ? (" max " + std::to_string(m.vision_max_tokens) + " tok/img").c_str() : "");

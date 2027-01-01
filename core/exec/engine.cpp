@@ -14,7 +14,6 @@
 
 #include "core/exec/load_ask.h"
 #include "core/exec/plans.h"
-#include "core/exec/session_room.h"
 #include "core/interfaces/options.h"
 #include "core/interfaces/read_number.h"
 #include "core/os/env.h"
@@ -193,23 +192,7 @@ void Engine::close_model() {
   cached_prefill_launch_rows_ = 0;
   context_read_rows_ = 0;
   draft_pick_rows_ = 0;
-  draft_share_ = 1.0;
-  draft_layouts_apart_ = false;
-  draft_layouts_[0] = draft_layouts_[1] = {};
-  layout_solve_ms_ = 0.0;
-  draft_rental_ = {};
-  decode_sessions_ = 1;
-  sessions_rental_ = {};
-  {
-    std::lock_guard<std::mutex> lock(concurrency_mu_);
-    concurrency_ = {};
-  }
-  {
-    std::lock_guard<std::mutex> lock(decoded_mu_);
-    decoded_ = timed_ = {};
-    generation_tokens_ = 0.0;
-    generations_decoded_ = 0;
-  }
+  unified_planner_.clear_choices();
   active_resource_phase_ = -1;
   load_kv_geometry_.clear();
   active_draft_weights_.clear();
@@ -644,7 +627,7 @@ void Engine::set_kv_method(const LoadAsk& ask, bool copy) {
       option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
       option("strata_recent", 0)));
   kv_config_.split_open = copy;
-  if (copy) kv_config_.split_at(std::min(kLeastExactKv, asked_ctx()));
+  if (copy) kv_config_.split_at(std::min(plan::kLeastExactKv, asked_ctx()));
 }
 
 // What ends a reply and bounds it: the file's stop ids and the chat format's own (harmony's <|return|> and <|call|>),

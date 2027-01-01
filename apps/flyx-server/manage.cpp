@@ -4,7 +4,8 @@
 //   GET /v1/load          the load's state (ModelHost::status; also telemetry's "load")
 //   POST /v1/load         {"model": PATH or HUB NAME, "drafters": [...], "lora": DIR or HUB NAME, "ctx": N,
 //                         "drafter": "mtp|dflash2|dflash|dspark|dspine|eagle4|all|none", "speculative": BOOL,
-//                         "prefer": "context|quality", "kv": "fp8|16", "name": ID}
+//                         "prefer": "context|quality", "workload": "auto|chat|agent|batch",
+//                         "first_output_weight": X|"auto", "kv": "fp8|16", "name": ID}
 //                         -> 202 and the state; 409 while one loads
 //   DELETE /v1/load       stops a fetch under way (what came stays for the next try)
 //   GET /v1/settings/startup   {"load_last": BOOL}: whether a start with no model named loads the last one served

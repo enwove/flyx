@@ -163,6 +163,19 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
     if (v != "context" && v != "quality")
       std::fprintf(stderr, "error: --prefer takes context or quality, not '%s'\n", v.c_str()), std::exit(2);
     eo->prefer_quality = v == "quality";
+  } else if (a == "--workload") {
+    const std::string v = value();
+    plan::WorkloadKind kind;
+    if (!plan::parse_workload_kind(v, &kind))
+      std::fprintf(stderr, "error: --workload takes auto, chat, agent or batch, not '%s'\n", v.c_str()), std::exit(2);
+    eo->workload.kind = kind;
+  } else if (a == "--first-output-weight") {
+    // Refused with the range as the help and a request's refusal write it (number_flag's %g writes 1e+06).
+    const std::string v = value();
+    double weight = 0.0;
+    if (!parse_number(v, 0.0, plan::kMaxFirstOutputWeight, &weight))
+      std::fprintf(stderr, "error: --first-output-weight %s: takes a number from 0 to 1e6\n", v.c_str()), std::exit(2);
+    eo->workload.first_output_weight = weight;
   } else if (a == "--no-vision") {
     eo->vision = false;
   } else if (a == "--vision-offload") {
@@ -274,6 +287,15 @@ std::string engine_flags_help() {
          "  --prefer P           context | quality: the tier a Hub repository of .flyx tiers measured for this\n"
          "                       card takes when the name says none (default context: the longest context; quality:\n"
          "                       the finer quantization)\n"
+         "  --workload W         who reads the replies, and so what their time is worth: chat (a person reading the\n"
+         "                       stream: the time to its first output weighs 10 beside the whole reply's), agent (a\n"
+         "                       program taking the whole reply: its whole time), batch (throughput: the whole time,\n"
+         "                       the queue's wait not counted) or auto (the default: a streamed reply as chat, one\n"
+         "                       returned whole as agent); a request's \"workload\" overrides it\n"
+         "  --first-output-weight X\n"
+         "                       what the time to a reply's first output weighs beside its whole time, in place of\n"
+         "                       the workload's (0 to 1e6); a request's \"workload\" or \"first_output_weight\"\n"
+         "                       overrides it\n"
          "  --no-vision          do not load a vision encoder even if a projector is available\n"
          "  --vision-offload     offload vision weights to an auto-deleted temp file on disk (0 VRAM, 0 locked RAM)\n"
          "  --vision-device D    disk | host | gpu | auto (default disk: 0 VRAM & 0 locked RAM, streamed via OS page\n"

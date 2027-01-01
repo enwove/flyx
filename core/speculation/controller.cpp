@@ -6,6 +6,8 @@
 #include <cmath>
 #include <tuple>
 
+#include "core/plan/unified_planner.h"
+
 namespace flyx {
 
 namespace {
@@ -53,6 +55,10 @@ void SpecController::reset(const std::vector<int>* widths, const std::vector<int
 
 double SpecController::cost(size_t i, int context) const {
   return std::max(kLeastMs, costs_ ? costs_->cost(i, context) : (*cost_)[i]);
+}
+
+plan::RoundQuote SpecController::quote(size_t i, int context, bool drafter_estimate) const {
+  return {.ms = cost(i, context), .tokens = round_tokens(i, drafter_estimate)};
 }
 
 void SpecController::posterior_at(int drafter, int i, double prev_m, double* mean, double* var) const {
@@ -103,6 +109,14 @@ double SpecController::expected_tokens(int drafter, int width, bool drafter_esti
     e += p;
   }
   return e;
+}
+
+double SpecController::chain_accepted(int drafter, int drafts) const {
+  if (drafts <= 0) return 1.0;
+  if (drafter < 0 || drafts > kPositions) return 0.0;
+  double p = 1.0;
+  for (int i = 0; i < drafts; ++i) p *= accept_[size_t(drafter)][size_t(i)];
+  return p;
 }
 
 double SpecController::layout_tokens(const SharedTokens& shared, int drafter, int width) {
@@ -180,19 +194,14 @@ double SpecController::tree_tokens(size_t i, bool drafter_estimate) const {
 
 int SpecController::best_round(int drafter, bool with_plain, bool drafter_estimate, int context, int max_width,
                                bool allow_trees) const {
-  int best = -1;
-  double best_rate = 0;
+  plan::FastestRound fastest;
   for (size_t i = 0; i < widths_->size(); ++i) {
     if ((*widths_)[i] > max_width || (!allow_trees && tree(i))) continue;
     const int d = (*drafters_)[i];
     if (drafter != kAnyDrafter && d != drafter && !(with_plain && d < 0)) continue;
-    const double rate = round_tokens(i, drafter_estimate) / cost(i, context);
-    if (best < 0 || rate > best_rate) {
-      best = static_cast<int>(i);
-      best_rate = rate;
-    }
+    fastest.offer(static_cast<int>(i), quote(i, context, drafter_estimate));
   }
-  return best;
+  return fastest.index();
 }
 
 int SpecController::retry_round(size_t plain, int context, int max_width, bool allow_trees) const {
@@ -252,19 +261,13 @@ int SpecController::preview(int context, int max_width, bool allow_trees, bool* 
       // Drafted: by the drafter whose best round the drafter estimate rates highest, at its best width.
       // Do not launch a second UCB probe of a non-preferred drafter while one is already in flight.
       const int ema_drafter = (*drafters_)[size_t(best)];
-      int pick = -1;
-      double pick_rate = 0;
+      plan::FastestRound pick;  // the drafters in order: of equal rates the lower
       for (int d = 0; d < static_cast<int>(idle_.size()); ++d) {
         if (d != ema_drafter && in_flight_[size_t(d)] > 0) continue;
         const int i = best_round(d, false, true, context, max_width, allow_trees);
-        if (i < 0) continue;
-        const double rate = round_tokens(size_t(i), true) / cost(size_t(i), context);
-        if (pick < 0 || rate > pick_rate) {
-          pick = d;
-          pick_rate = rate;
-        }
+        if (i >= 0) pick.offer(d, quote(size_t(i), context, true));
       }
-      if (pick >= 0) best = best_round(pick, false, false, context, max_width, allow_trees);
+      if (pick.index() >= 0) best = best_round(pick.index(), false, false, context, max_width, allow_trees);
     } else if (best >= 0) {
       const int probe = retry_round(size_t(best), context, max_width, allow_trees);
       if (probe >= 0) {

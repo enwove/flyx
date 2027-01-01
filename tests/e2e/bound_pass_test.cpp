@@ -499,7 +499,7 @@ void join_cases(const Model& m) {
 
 // A decode layout with experts in pageable host memory (no pinned room for weights): its rounds stage the experts they
 // route to, and a short prompt on it stages the ones its rows route to the same way (seq_limits' bound_rows; the
-// planner prices it against the prompt's own layout, core/plan/bound_pass_stage.h), its GEMMs reading them through the
+// planner prices it against the prompt's own layout, plan::price_bound_pass_stage), its GEMMs reading them through the
 // group tables the stage points at.  Each short prompt runs on the bound layout and publishes nothing, and the tokens
 // are a fresh session's and those of bound_pass_rows=0, where each prompt publishes its own layout and streams every
 // pageable expert through its arena, greedy and sampled, with the decode expert cache on and off.  (Pinned experts

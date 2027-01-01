@@ -11,7 +11,7 @@ use crate::components::kit;
 use crate::components::markdown_view::open_external_url;
 use crate::format::{ago_iso, base_name, compact_count, gb, gib_of, ktok, now_unix_s};
 use crate::i18n::{Lang, t, t_err};
-use super::{FILE_DRAFTER_KINDS, auto_level, drafter_label};
+use super::{FILE_DRAFTER_KINDS, auto_level, drafter_label, posted_objective};
 use super::library::{
     Columns, Detail, FOOTER_H, FileRow, LIST_NARROW_W, LIST_W, LibraryUi, Role, blank, copy_button,
     hairline, known_drafter_row, list_row, render_detail,
@@ -1187,6 +1187,9 @@ pub fn build_load_want(
         _ => blank_reserve_f64,
     };
 
+    // The server's traffic, not the model's: a switch keeps both.
+    let (workload, first_output_weight) = posted_objective(form, has_loaded);
+
     let (speculative, drafter, drafters) = if let Some((d_spec, d_kind)) = paired_drafter {
         let kind = d_kind
             .map(str::trim)
@@ -1308,6 +1311,8 @@ pub fn build_load_want(
             None
         },
         auto,
+        workload,
+        first_output_weight,
         kv,
         kv_ram,
         kv_gpu,
@@ -1660,6 +1665,34 @@ mod tests {
         assert_eq!(want.mmproj.as_deref(), Some("Qwen/Qwen3-8B:mmproj-f16.gguf"));
         assert_eq!(want.lora, None);
         assert_eq!(want.name, None);
+    }
+
+    #[test]
+    fn build_load_want_carries_workload_and_first_output_weight() {
+        let form = LoadFormState {
+            workload: "batch".into(),
+            first_output_weight: "0.5".into(),
+            ..Default::default()
+        };
+        let current = LoadWant {
+            model: "old/model:Q4_K_M".into(),
+            ..Default::default()
+        };
+        let load = |form: &LoadFormState, loaded: Option<&LoadWant>| {
+            let want = build_load_want("Qwen/Qwen3-8B:Q4_K_M", form, loaded, None, None);
+            (want.workload, want.first_output_weight)
+        };
+
+        // A switch to another model keeps both.
+        let given = (Some("batch".to_owned()), Some(AutoOrF64::Value(0.5)));
+        assert_eq!(load(&form, None), given);
+        assert_eq!(load(&form, Some(&current)), given);
+
+        // Blank: absent before any load, "auto" beside a loaded model.
+        let blank = LoadFormState::default();
+        assert_eq!(load(&blank, None), (None, None));
+        let cleared = (Some("auto".to_owned()), Some(AutoOrF64::Auto));
+        assert_eq!(load(&blank, Some(&current)), cleared);
     }
 
     #[test]

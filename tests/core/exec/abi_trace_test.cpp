@@ -322,6 +322,9 @@ int main(int argc, char** argv) {
     return 2;
   }
   flyx::test::print_passes = true;
+  // Even at a fixed width, the time spent on the host decides whether another launch precedes
+  // the next read. Give every turn the same zero duration in both traces.
+  const os::ScopedNowMsForTest clock([] { return 1.0; });
 
   EngineOptions probe;
   probe.backend = "cpu_ref";

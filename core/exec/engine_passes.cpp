@@ -460,7 +460,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.expert_cache = expert_cache_;
     st.expert_cache_layers = expert_cache_layers_;
     st.decode_experts = opt_.decode_experts;
-    st.decode_sessions = decode_sessions_.load();
+    st.decode_sessions = unified_planner_.decode_round().sessions;
     st.graph_room = graph_room_state(ledger_.reservations("session"));
     st.min_shape_rows = 512;
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
@@ -579,11 +579,20 @@ plan::RouterHits Engine::read_router_hits(bool commit) {
   return hits;
 }
 
-exec::DecodeRoutes Engine::sample_decode_routes(int rounds) {
+plan::DecodeRoutes Engine::sample_decode_routes(int rounds) {
   // The caller holds resource_plan_mu_ through the preview solve. Counters are per model.
   const uint64_t epoch = generation_epoch();
   if (generations() != 1) return {};
   return {read_router_hits(/*commit=*/false), rounds, epoch, plan_allocator_.epoch()};
+}
+
+plan::HeatCheckChoice Engine::check_heat_rebalance(plan::HeatCheckLedger* ledger, const plan::HeatCheckAt& at,
+                                                   const exec::UnifiedExecutionLoop& loop,
+                                                   const plan::WorkBatch& work) {
+  plan::HeatCheckSource source = loop.heat_check_source(work);
+  source.keeps_every_expert = plan_allocator_.keeps_every_expert();
+  source.sample_routes = [this](int rounds) { return sample_decode_routes(rounds); };
+  return unified_planner_.check_heat_rebalance(ledger, at, source);
 }
 
 void Engine::clear_active_decode_heat() {
@@ -656,8 +665,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.pos_begin = std::max<int64_t>(pos_begin, 0);
   wb.max_ctx = std::max<int64_t>(opt_.max_ctx, 1);
   wb.session_id = session_id;
-  wb.draft_share = draft_share_.load();
-  wb.round_width = layout_round_width(wb.draft_share);
+  unified_planner_.decode_round().stamp(&wb);
   wb.widest_round_rows = decode_shape_.widest_round_rows;
   wb.bound_pass_rows = bound_pass_rows_;
   wb.is_decode_round = is_decode_round;

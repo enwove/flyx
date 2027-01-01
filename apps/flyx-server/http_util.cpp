@@ -144,6 +144,27 @@ bool read_ignore_eos(const ojson& body, Request* in, std::string* err) {
   return read_optional_bool(body, "ignore_eos", &in->gen.ignore_eos, err);
 }
 
+bool read_workload(const ojson& body, plan::WorkloadChoice* out, std::string* err,
+                   const plan::WorkloadChoice* load_defaults) {
+  plan::WorkloadChoice read = load_defaults ? *load_defaults : plan::WorkloadChoice{};
+  if (const auto kind = body.find("workload"); kind != body.end() && !kind->is_null()) {
+    plan::WorkloadKind parsed;
+    if (!kind->is_string() || !plan::parse_workload_kind(kind->get<std::string>(), &parsed))
+      return *err = plan::kWorkloadKindRefusal, false;
+    read.kind = parsed;
+  }
+  if (const auto weight = body.find("first_output_weight"); weight != body.end() && !weight->is_null()) {
+    if (load_defaults && *weight == "auto")
+      read.first_output_weight.reset();
+    else if (weight->is_number() && plan::valid_first_output_weight(weight->get<double>()))
+      read.first_output_weight = weight->get<double>();
+    else
+      return *err = plan::kFirstOutputWeightRefusal, false;
+  }
+  *out = read;
+  return true;
+}
+
 bool read_optional_string(const ojson& body, const char* key, std::string* value, std::string* err) {
   const auto field = body.find(key);
   if (field == body.end() || field->is_null()) return true;
@@ -1079,6 +1100,12 @@ bool admit_job(Server* s, httplib::Response& res, Request in, const char* api, c
     else send_openai_error(res, 400, err);
     return false;
   }
+  if (!read_workload(body, &in.gen.workload, &err)) {
+    if (anthropic) send_anthropic_error(res, 400, err);
+    else send_openai_error(res, 400, err);
+    return false;
+  }
+  in.gen.streams = stream;
   if (!serving(s, res, &out->served, anthropic)) return false;
   const bool images = std::any_of(in.messages.begin(), in.messages.end(), [](const ChatMessage& message) {
     return std::any_of(message.parts.begin(), message.parts.end(), [](const auto& part) {

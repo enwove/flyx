@@ -13,11 +13,16 @@
 
 namespace flyx {
 
+namespace plan {
+struct RoundQuote;  // core/plan/unified_planner.h
+}
+
 // What an engine's sessions' trees gave a round, by round (the counts kept kKeep a round): what a tree's branches added
 // past its trunk, and by the trunk's accepted drafts k how far its trunk reached and what its branches added there,
 // the means every reply's estimate of the tree starts from (a session's first reply too); how many of its drafter's
 // rounds the sessions launched since the tree last drafted (its probe's clock: a reply of a few dozen rounds is too
-// short for one of its own); each drafter's acceptance by position; and the lookup rounds' acceptance.  Any thread.
+// short for one of its own); each drafter's acceptance by position; the lookup rounds' acceptance; and how often a
+// lookup round was due where a round that was none was read.  Any thread.
 class SharedTokens {
  public:
   static constexpr double kKeep = 0.998;
@@ -35,6 +40,8 @@ class SharedTokens {
     tested_.clear();
     accepted_.clear();
     look_ = miss_ = -1;
+    entries_ = {};
+    on_match_.assign(rounds, {});
   }
   // A session launched a round of tree round `round`'s drafter: the tree itself (`drafted`), or another of its rounds.
   void tree_launched(size_t round, bool drafted) {
@@ -112,13 +119,52 @@ class SharedTokens {
     *miss = miss_;
     return true;
   }
+  struct ModelAtEntry {
+    size_t round;
+    int tokens;
+  };
   // A round put drafts weighing `tested` to the test and missed `missed`: the counts kept `keep`, from `look0`,
-  // `miss0` before any.
-  void lookup_add(double tested, double missed, double keep, double look0, double miss0) {
+  // `miss0` before any. If a model drafted at a new match, count its tokens on that same observation.
+  void lookup_add(double tested, double missed, double keep, double look0, double miss0, ModelAtEntry model = {}) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!(look_ > 0)) look_ = look0, miss_ = miss0;
     look_ = keep * look_ + tested;
     miss_ = keep * miss_ + missed;
+    // Age the model samples even when lookup wins. Otherwise a poor sample can keep its plan out forever.
+    for (Match& m : on_match_) {
+      m.tokens *= keep;
+      m.rounds *= keep;
+    }
+    if (model.tokens && model.round < on_match_.size()) {
+      Match& m = on_match_[model.round];
+      m.tokens += model.tokens;
+      m.rounds += 1.0;
+    }
+  }
+  // The model's tokens at new matches, counting the prior once.
+  double on_match(size_t round, double guess) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (round >= on_match_.size()) return guess;
+    const Match& m = on_match_[round];
+    return (guess + m.tokens) / (1.0 + m.rounds);
+  }
+  // The reads outside lookup's rounds over the engine's sessions (`start`: replies' first reads, else their others),
+  // and those a lookup round was due at: false before any.
+  bool lookup_entries(bool start, double* reads, double* due) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    const Entries& e = entries_[start];
+    if (!(e.reads > 0)) return false;
+    *reads = e.reads;
+    *due = e.due;
+    return true;
+  }
+  // One such read (due 1: a lookup round was due, else 0): the counts kept `keep`, from `reads0`, `due0` before any.
+  void lookup_entry_add(bool start, double due, double keep, double reads0, double due0) {
+    std::lock_guard<std::mutex> lock(mu_);
+    Entries& e = entries_[start];
+    if (!(e.reads > 0)) e = {reads0, due0};
+    e.reads = keep * e.reads + 1.0;
+    e.due = keep * e.due + due;
   }
 
  private:
@@ -128,6 +174,14 @@ class SharedTokens {
   std::vector<int> idle_;                                                          // per round: tree_idle()
   std::vector<std::array<double, kDepths>> tested_, accepted_;                     // per drafter, by position
   double look_ = -1, miss_ = -1;
+  struct Entries {
+    double reads = 0, due = 0;
+  };
+  std::array<Entries, 2> entries_{};  // lookup_entries(), by `start`
+  struct Match {
+    double tokens = 0, rounds = 0;
+  };
+  std::vector<Match> on_match_;
 };
 
 // What a round costs at a context (RoundCosts: the load's timings, then the rounds the engine's sessions read).
@@ -135,20 +189,23 @@ class RoundCostModel {
  public:
   virtual ~RoundCostModel() = default;
   virtual double cost(size_t round, int context) const = 0;
+  // The initial price of this layout, for diagnostics even after the fit has changed.
+  virtual double load_ms(size_t round) const = 0;
   // Whether round i's cost has been read from rounds the sessions ran (false: still the load's start, which the
   // controller may probe: SpecController::preview).  A model that learns nothing has nothing to probe.
   virtual bool learned(size_t round) const = 0;
 };
 
 // Chooses the next round among plain decoding and every drafter's widths
-// by expected tokens per millisecond at the context the round runs at.
+// by expected tokens per millisecond at the context the round runs at
+// (plan::FastestRound over the quotes, first in round order on ties).
 // A RoundCostModel prices the round there when reset() is given one.
 // Otherwise the controller uses the fixed load price.
 //   * plain decoding or a drafted round, by each drafter's per-position
 //     acceptance as a moving average (with one drafter, the whole choice), which starts from what the engine's
 //     sessions' rounds accepted there (SharedTokens), and no lower than a guess that has a new session draft first;
 //   * drafted, the drafter: the one whose best round its drafter estimate
-//     rates highest, at its best width by the moving average.  Per position,
+//     rates highest (of equal rates the lower drafter), at its best width by the moving average.  Per position,
 //     the drafter estimate's posterior mean m_i = (kPrior * min(prior_i, m_{i-1}) + hits_i) / n_i,
 //     n_i = kPrior + rounds_i (capping the prior at the preceding position's mean so unobserved tails after an early
 //     rejection stay bounded), its counts kept kKeepCounts a round it drafts and forgotten kForget a round it does
@@ -243,7 +300,7 @@ class SpecController {
               bool* untried = nullptr) const;
   // Records that `round` was launched at a context of `context` tokens (the untried drafters, the idle and probe
   // counters, the forgotten counts), whichever round the caller chose (preview()'s, or one of several sessions' rounds
-  // scheduled together: core/speculation/batch_schedule.h).
+  // scheduled together: UnifiedPlanner::plan_batches).
   void commit(size_t round, int context = 0);
   // Round i's result: its drafts accepted, and for a tree those its trunk accepted (the common start of its accepted
   // tokens and its trunk's drafts) and its trunk's drafts (tree_chain_rows: at most trunks[i]; -1: trunks[i]).
@@ -256,17 +313,23 @@ class SpecController {
   // Tokens a round of `width` drafts of `drafter` is expected to give (1 with no drafter): by the moving average,
   // or by the drafter estimate; its drafts from position `hopeful_from` on by whichever of the two says more.
   double expected_tokens(int drafter, int width, bool drafter_estimate = false, int hopeful_from = kPositions) const;
+  // The chance a round of `drafter` keeps its first `drafts` drafts, by the moving average: the products
+  // expected_tokens() sums.  1 for none; 0 past a round's drafts or with no drafter.
+  double chain_accepted(int drafter, int drafts) const;
   // Tokens round i is expected to give (a tree: its trunk's and its branches').
   double round_tokens(size_t round, bool drafter_estimate = false) const;
   // Tokens a chain of `width` drafts of `drafter` gives by the engine's sessions' acceptance (SharedTokens), each
   // position's guess counting as kGuessRounds rounds: what a decode layout's rounds are rated by
-  // (Engine::layout_rate).  Unlike a session's start, not raised to the guess: a layout is chosen by what
+  // (plan::layout_rate).  Unlike a session's start, not raised to the guess: a layout is chosen by what
   // the sessions saw, the probes that keep it honest are each session's own (kRetryShare).
   static double layout_tokens(const SharedTokens& shared, int drafter, int width);
   // Round i's cost at a context of `context` tokens: the cost model's (reset's `costs`), else the load's; kLeastMs at
   // least (the rates divide by it).
   static constexpr double kLeastMs = 1e-3;
   double cost(size_t round, int context) const;
+  // Round i at a context of `context` tokens: its cost (cost()) and the tokens it is expected to give (round_tokens),
+  // what each choice by tokens a millisecond weighs it by (plan::FastestRound).
+  plan::RoundQuote quote(size_t round, int context, bool drafter_estimate = false) const;
   // Round i is a tree round (such a round runs alone: launch_batch).
   bool is_tree(size_t round) const { return tree(round); }
   double retry_credit_ms() const { return retry_ms_; }  // diagnostic trace
@@ -282,7 +345,8 @@ class SpecController {
   // preceding position's posterior mean `prev_m` so unobserved tails after an early rejection stay bounded.
   void posterior_at(int drafter, int i, double prev_m, double* mean, double* var) const;
   // The round with the most expected tokens per ms among drafter's (kAnyDrafter: every drafter's; with_plain: and
-  // plain decoding's), of max_width drafts at most, a tree only when allow_trees.
+  // plain decoding's), of max_width drafts at most, a tree only when allow_trees: plan::FastestRound over their quotes
+  // in the rounds' order, so of equal rates the lower index.
   int best_round(int drafter, bool with_plain, bool drafter_estimate, int context, int max_width = kAnyWidth,
                  bool allow_trees = true) const;
   int retry_round(size_t plain, int context, int max_width, bool allow_trees) const;

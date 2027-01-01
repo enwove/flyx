@@ -161,10 +161,11 @@ pub enum ModelSettingsTab {
     Lora,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum ModelGearMode {
     Library,
-    Again,
+    /// The remembered load or failed attempt whose settings the dialog opened.
+    Again(Box<LoadWant>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -191,6 +192,8 @@ pub struct LoadFormState {
     pub kv_gpu: String,
     pub vram_reserve: String,
     pub ram_reserve: String,
+    pub workload: String,
+    pub first_output_weight: String,
     pub name: String,
     pub prefer: Option<String>,
     pub shards: Vec<String>,
@@ -225,6 +228,8 @@ impl Default for LoadFormState {
             kv_gpu: String::new(),
             vram_reserve: String::new(),
             ram_reserve: String::new(),
+            workload: String::new(),
+            first_output_weight: String::new(),
             name: String::new(),
             prefer: None,
             shards: Vec::new(),

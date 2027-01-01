@@ -16,6 +16,9 @@
 
 namespace flyx::plan {
 
+// Whether reading the looked-up rows of a pinned embedding in place beats pulling the table before step 0.
+bool reads_embedding_in_place(const WalkIndex& index, size_t id, bool pageable, double h2d, double host_read);
+
 // What the search chooses; the rest of a candidate follows from it by policy.
 struct ResidencyChoice {
   std::vector<uint8_t> resident;  // per object: a searched weight kept on the device for the pass

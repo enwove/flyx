@@ -2,33 +2,57 @@
 // A request's life on its session: its phases in turn, its failure and its end.
 #include "core/exec/generation.h"
 
-#include <algorithm>
 #include <utility>
 
 #include "core/os/log.h"
+#include "core/os/os.h"
 
 namespace flyx {
 
+RoundLaunch launch_round_of(const Engine& engine, flyx_seq* const* seqs, size_t n,
+                            const std::function<int()>& launch) {
+  const auto& api = *engine.api();
+  const auto captures = [&] {
+    uint64_t attempts = 0;
+    if (api.graph_capture_attempts)
+      for (size_t i = 0; i < n; ++i) attempts += api.graph_capture_attempts(seqs[i]);
+    return attempts;
+  };
+  RoundLaunch out;
+  const uint64_t before = captures();
+  const double called_at = os::now_ms();
+  out.rc = launch();
+  const double returned_at = os::now_ms();
+  if (out.rc != 0) return out;
+  // A capture attempt holds the host, and the call can already run part of the round before returning.
+  out.job = engine.device_clock().launched(called_at, returned_at);
+  out.job.captured = captures() != before;
+  return out;
+}
+
 Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
-    : s_(s), e_(s->engine()), api_(s->engine()->api()), req_(req),
+    : Generation(s, req, s->engine()->reply_objective(req), std::move(sink)) {}
+
+Generation::Generation(Session* s, const GenerateRequest& req, const plan::ReplyObjective& objective, TextSink sink)
+    : s_(s), e_(s->engine()), api_(s->engine()->api()), req_(req), objective_(objective),
       reply_(s->engine()->tokenizer(), req.stop, std::move(sink), req.stream_token_ids) {
   s_->set_in_use(true);
   e_->generation_began();
 }
 
 Generation::~Generation() {
+  if (pass_.pending) e_->device_clock().abandon(&pass_, os::now_ms());
   restore_forced_width();
   if (request_started_ && s_->seq()) api_->request_boundary(s_->seq(), 0);
-  decoded_.tokens = double(emitted_);
-  decoded_.lookup_tokens = std::min(decoded_.lookup_tokens, decoded_.tokens);
-  decoded_.round_tokens = std::min(decoded_.round_tokens, decoded_.tokens - decoded_.lookup_tokens);
-  e_->note_decoded(decoded_);
+  e_->unified_planner().generation_decoded(emitted_, result_.usage.rounds);
   e_->generation_ended();
   s_->set_in_use(false);
 }
 
-bool Generation::device_ready() const {
-  return api_->ready(s_->seq()) != 0;  // an error counts: the call that follows reports it
+bool Generation::device_ready() {
+  const bool ready = api_->ready(s_->seq()) != 0;  // an error counts: the call that follows reports it
+  if (!ready) (in_flight_ > 0 ? launched_[0].job : pass_).watched_ms = os::now_ms();
+  return ready;
 }
 
 Generation::Progress Generation::advance(bool wait) {
@@ -42,7 +66,11 @@ Generation::Progress Generation::advance(bool wait) {
       break;
     case Phase::kPrefill:  // the pass before must have run: prefill() and checkpoint() wait for it
     case Phase::kFinishPrefill:
-      if (!wait && !device_ready()) return Progress::kBusy;
+      if (!wait) {
+        const double asked_at = os::now_ms();
+        if (!device_ready()) return Progress::kBusy;
+        if (ran_) e_->device_clock().found_done(pass_, asked_at, os::now_ms());
+      }
       if (phase_ == Phase::kPrefill) prefill();
       else finish_prefill();
       break;

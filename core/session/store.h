@@ -195,6 +195,16 @@ class SnapshotStore {
            std::string* why) {
     return put(api, seq, slot, prefix, why, PutOptions{});
   }
+  // What put finds of a checkpoint that holds `prefix` on the disk lineage of `tip`, and does not copy again: its first
+  // `rows` positions, and its state too where `whole`.
+  struct Captured {
+    int rows = 0;
+    bool whole = false;
+  };
+  Captured captured(uint64_t tip, const std::vector<int32_t>& prefix, const std::vector<interfaces::MediaSpan>& media,
+                    bool has_head) const;
+  // RAM snapshots occupy whole pieces, even when their last piece holds only a few bytes.
+  bool fits_in_memory(uint64_t bytes) const { return bytes <= budget_ - budget_ % piece_; }
   // Gets one piece of memory for the next snapshots while nothing waits for it (spare_), where the budget has room and
   // fewer than `pieces` are there.  False: nothing got.
   bool make_ready(const flyx_backend_api* api, size_t pieces);
@@ -243,8 +253,6 @@ class SnapshotStore {
   void recycle_pieces(std::vector<HostBuffer>& pieces);
   static void set_entry_pieces(Entry* e, std::vector<HostBuffer> pieces);
   std::string next_snapshot_path();
-  // RAM snapshots occupy whole pieces, even when their last piece holds only a few bytes.
-  bool fits_in_memory(uint64_t bytes) const { return bytes <= budget_ - budget_ % piece_; }
   Entry* by_id(uint64_t id) const;
   bool ready(const std::shared_ptr<Spill>& job);
   bool finish_range_write(Entry* e);

@@ -927,6 +927,7 @@ bool prewarm_round_graph(flyx_seq* s) {
       Captured c;
       GraphSize size{};
       const bool use_cond = r.device_stops;
+      ++s->graph_capture_attempts;
       if (!capture_whole_round(p, s, r, use_cond, &c.graph, &size)) continue;
       plan_counted(m, p, size.bytes, flips, r.ps.choose != ChooseBy::either,
                    size.extra_graph_segs, size.extra_fork_segs, size.forks);
@@ -1098,8 +1099,7 @@ int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       copy_ring(s);
     };
     uint64_t direct_expert_epoch = 0;
-    // A capture that found no room waits kGraphRecent rounds before the next: the graphs it would take
-    // the place of are by then ones the session ran lately, or not.
+    // A capture that found no room waits until the graphs it needs to replace could age out.
     if (it == s->graph.end() && !page_exact && s->graphs && s->seq_no >= s->graph_retry) {
       const uint64_t flips = s->m->gather_flips.load(std::memory_order_acquire);  // ahead of the capture: plan_counted
       r.ps.direct_expert_epoch = &direct_expert_epoch;
@@ -1112,6 +1112,7 @@ int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         GraphSize size{};
         std::vector<CapturedSegment> captured_segs;
         Captured c;
+        ++s->graph_capture_attempts;
         if (!(segmented ? capture_segmented_round(s, r, plan_segs, &captured_segs, &size)
                         : capture_whole_round(p, s, r, use_cond, &c.graph, &size))) {
           failed = true;
@@ -1119,7 +1120,6 @@ int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
           plan_counted(const_cast<flyx_bmodel*>(s->m), p, size.bytes, flips, ps.choose != ChooseBy::either,
                        size.extra_graph_segs, size.extra_fork_segs, size.forks);
           if (!make_graph_room(s, size.bytes)) {
-            s->graph_retry = s->seq_no + kGraphRecent;
             if (s->m->verbose && !s->graph_short)
               std::fprintf(stderr, "flyx-cuda: a round without its graph: %.2f MiB needed, %.2f of the session's "
                                    "%.2f held by graphs it ran lately\n", size.bytes / 1048576.0,

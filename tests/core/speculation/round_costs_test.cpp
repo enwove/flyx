@@ -4,6 +4,7 @@
 // plain decoding there, and win again at a short one; a tree priced from its chain and kept dear across layout changes
 // where the clock found it so.  No model.
 #include <cmath>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -537,6 +538,23 @@ void a_slow_tree_gives_way(bool longer_history) {
                                     ms(spec.cost(2, 100)) + " against the chain's " + ms(spec.cost(1, 100)) + ")");
 }
 
+void costs_that_do_not_learn() {
+  const std::vector<double> load = {20.0, 30.0, 0.0};
+  RoundCosts costs;
+  costs.reset(load, 64, nullptr, /*learns=*/false);
+  for (int k = 0; k < 50; ++k)
+    for (size_t i = 0; i < load.size(); ++i) costs.observe(i, 1064, 500.0);
+  check(costs.cost(0, 64) == 20.0 && costs.cost(0, 1064) == 20.0 &&
+            costs.cost(1, 1064) == 30.0 && costs.cost(2, 64) == 20.0,
+        "costs that do not learn: the load's at each context whatever is read, an untimed round at the cheapest's");
+  check(costs.learned(0) && costs.learned(2), "  and nothing is left to probe");
+  costs.reset(load, 64);
+  check(!costs.observe(load.size(), 64, 20.0) && !costs.observe(0, 64, 0.0) &&
+            !costs.observe(0, 64, std::numeric_limits<double>::infinity()) && !costs.learned(0),
+        "  a missing round or invalid time teaches nothing");
+  check(costs.observe(0, 64, 20.0) && costs.learned(0), "  reset without that: they learn");
+}
+
 }  // namespace
 
 int main() {
@@ -564,5 +582,6 @@ int main() {
   a_tree_costs_no_less_than_its_chain();
   a_slow_tree_gives_way(false);
   a_slow_tree_gives_way(true);
+  costs_that_do_not_learn();
   return flyx::test::finish("round_costs_test");
 }

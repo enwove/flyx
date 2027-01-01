@@ -73,6 +73,9 @@ struct Request {
   // Optional text continuations to tokenize cleanly against the rendered prompt inside prepare_request().
   // When non-empty, prepare_request() populates score->continuations from these strings (without double-BOS).
   std::vector<std::string> score_text_continuations;
+
+  // GenerateRequest::shows_output of the request prepared (prepare_request).
+  bool shows_output() const { return gen.shows_output() && !capture && !score; }
 };
 
 // The prompt of a request: the chat template's rendering, or the raw text

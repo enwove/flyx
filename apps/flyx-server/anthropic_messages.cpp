@@ -357,6 +357,7 @@ void add_anthropic_messages_routes(httplib::Server& http, Server* s) {
     apps::SamplingOverrides sampling;
     apps::SamplingMode mode;
     if (!read_sampling(body, in.chat_options.enable_thinking, &sampling, &mode, &err)) return send_anthropic_error(r, 400, err);
+    if (!read_workload(body, &in.gen.workload, &err)) return send_anthropic_error(r, 400, err);
     ModelHost::Served m;
     if (!serving(s, r, &m, true)) return;
     int n = m.sched->count_tokens(in, &err);

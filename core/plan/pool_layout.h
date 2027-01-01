@@ -5,7 +5,7 @@
 // The prefill's transient arena lies in the same pool: in a range the slots leave free where one is wide enough
 // (prefill_arena_offset), else from offset 0, so a decode slot low in the pool is the first a prefill overwrites.  The
 // layout is a reverse-layer watermark (offset 0 -> top):
-//   drafter_weights   never used by a prefill: lowest
+//   drafter_weights   a drafter's parts (a prompt pass reads those its context step reads): lowest
 //   head_weights      used only at a prefill's last step (with any dense / expert weights no layer owns)
 //   layer L_{N-1} .. L_0   descending layer: within a layer its expert groups (coldest first when heat is given,
 //                     else descending first expert id) then its dense weights, so L_0, which a prefill needs first,

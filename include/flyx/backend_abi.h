@@ -35,7 +35,7 @@ extern "C" {
 
 /* Raised with every change of this interface; the core opens a backend of this version alone.  What each version changed:
  * docs/design/architecture.md, "Backend ABI history". */
-#define FLYX_BACKEND_ABI_VERSION 159u
+#define FLYX_BACKEND_ABI_VERSION 160u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2329,6 +2329,9 @@ typedef struct flyx_backend_api {
    * no valid saved pre-head vector matches the current position (leaving sequence state untouched), or negative on
    * error. Never advances sequence position or mutates reply penalty counts. */
   int (*score_head)(flyx_plan* p, flyx_seq* s, int32_t target_id, int32_t top_logprobs, flyx_token_logprob* out);
+  /* ABI 160. Attempts to capture a graph for this sequence, including shared graphs and captures that find
+   * no room. Read around a launch without waiting for the device or pricing graph room. NULL without graphs. */
+  uint64_t (*graph_capture_attempts)(const flyx_seq* s);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

@@ -141,8 +141,15 @@ Session* PrefixCache::history(const interfaces::RenderedChat& prompt, Choice* ch
                               const std::string& key) const {
   *choice = {};
   choice->key = key;
+  choice->ranked = int(slots_.size() - (reserved_ != 0) + left_.size());
+  auto comes_for = [&](const auto& conversation) {  // a Slot's, or a Left
+    choice->came_for = rank(conversation.used);
+    choice->last_used = conversation.used;
+    choice->goes_on = conversation.prepared && choice->came_for == 1;
+  };
   auto continuation = [&](int i, std::string reason) -> Session* {
     const Slot& slot = slots_[size_t(i)];
+    comes_for(slot);
     choice->busy = slot.s->in_use();
     choice->id = slot.id;
     choice->reason = std::move(reason);
@@ -191,13 +198,14 @@ Session* PrefixCache::history(const interfaces::RenderedChat& prompt, Choice* ch
   // session's kept checkpoint is where it resumes).  Two conversations that
   // only share a system prompt (an agent and its sub-agent) get separate
   // sessions, so neither evicts the other's state while slots are free.
-  auto continues = [&](const Match& m) {
-    if (m.best < 0) return false;
-    const auto& h = slots_[size_t(m.best)].s->history_text();
-    const bool same_start = prompt.first_user_end > 0 && m.len >= prompt.first_user_end;
+  auto continues_text = [&](size_t len, const std::string& h) {
+    const bool same_start = prompt.first_user_end > 0 && len >= prompt.first_user_end;
     const size_t root = prompt.system_end;
-    const bool shared_turns = m.len > root && m.len - root >= h.size() - m.len;
-    return !h.empty() && (same_start || m.len == h.size() || shared_turns);
+    const bool shared_turns = len > root && len - root >= h.size() - len;
+    return !h.empty() && (same_start || len == h.size() || shared_turns);
+  };
+  auto continues = [&](const Match& m) {
+    return m.best >= 0 && continues_text(m.len, slots_[size_t(m.best)].s->history_text());
   };
   auto said = [&](const Match& m, const char* how) {
     return "session " + std::to_string(slots_[size_t(m.best)].id) + " (" + how + ")";
@@ -223,6 +231,20 @@ Session* PrefixCache::history(const interfaces::RenderedChat& prompt, Choice* ch
                                                     : "continues the whole history of another session key"));
     }
   }
+  // It continues none on the device: one that left, by the same rules?
+  auto left = [&](auto&& eligible) {
+    const Left* best = nullptr;
+    size_t most = 0;
+    for (const Left& gone : left_) {
+      const size_t len = common_rendered(prompt, gone.text, gone.images);
+      if (len > most && eligible(gone, len) && continues_text(len, gone.text)) best = &gone, most = len;
+    }
+    return best;
+  };
+  const Left* gone = key.empty() ? nullptr : left([&](const Left& g, size_t) { return g.owner == key; });
+  if (!gone)
+    gone = left([&](const Left& g, size_t len) { return key.empty() || g.owner.empty() || len == g.text.size(); });
+  if (gone) comes_for(*gone);
   if (all.best >= 0 && prompt.system_end && all.len >= prompt.system_end) choice->share = slots_[size_t(all.best)].id;
   if (key.empty()) {
     if (all.sibling >= 0 && shares_prefix(all.len, *slots_[size_t(all.sibling)].s, e_->prefill_align()))
@@ -340,11 +362,9 @@ const SnapshotStore::Entry* PrefixCache::stored(const std::vector<int32_t>& prom
 bool PrefixCache::release_idle_prefix(const Session* keep, const SnapshotStore::Entry* restore) {
   const auto order = at_rest(keep);
   if (order.empty()) return false;
-  const auto victim = std::find_if(slots_.begin(), slots_.end(),
-                                   [&](const Slot& slot) { return slot.s.get() == order.front(); });
+  const auto victim = slot_of(order.front());
   save_if_resident(*victim->s, &restore);
-  if (victim->id == reserved_) reserved_ = 0;
-  slots_.erase(victim);
+  free_slot(victim);
   cache_room(0, 0, restore);
   return true;
 }
@@ -358,6 +378,47 @@ std::vector<Session*> PrefixCache::at_rest(const Session* keep) const {
   std::vector<Session*> out;
   for (const Slot* slot : order) out.push_back(slot->s.get());
   return out;
+}
+
+int PrefixCache::rank(uint64_t used) const {
+  int newer = 0;
+  for (const Slot& slot : slots_) newer += slot.id != reserved_ && slot.used > used;
+  for (const Left& gone : left_) newer += gone.used > used;
+  return newer + 1;
+}
+
+int PrefixCache::rank_beside(const Session* s, const Choice& choice) const {
+  const auto slot = slot_of(s);
+  if (slot == slots_.end() || slot->id == reserved_) return max_ + 1;
+  const int now = rank(slot->used);
+  // The request's own conversation moves to the first rank, past those before it.
+  return choice.came_for > 0 && choice.came_for < now ? now : now + 1;
+}
+
+void PrefixCache::forget_oldest() {
+  const auto past = [this](const Left& gone) { return rank(gone.used) > max_; };
+  for (auto it = std::find_if(left_.begin(), left_.end(), past); it != left_.end();
+       it = std::find_if(left_.begin(), left_.end(), past))
+    left_.erase(it);
+}
+
+void PrefixCache::leaves(const Slot& s) {
+  if (s.id == reserved_) return;
+  Left gone{s.used, s.owner, s.prepared, s.s->history_text(), s.s->history_images()};
+  for (auto& image : gone.images) {
+    if (!image.image) continue;
+    auto known = std::make_shared<interfaces::ImageInput>();
+    known->sha256 = image.image->sha256;
+    known->detail = image.image->detail;
+    image.image = std::move(known);
+  }
+  left_.push_back(std::move(gone));
+}
+
+std::vector<PrefixCache::Slot>::iterator PrefixCache::free_slot(std::vector<Slot>::const_iterator s) {
+  leaves(*s);
+  if (s->id == reserved_) reserved_ = 0;
+  return slots_.erase(s);
 }
 
 std::vector<PrefixCache::Slot>::const_iterator PrefixCache::slot_of(const Session* s) const {
@@ -383,9 +444,7 @@ void PrefixCache::make_way(size_t n, const Session* keep, int capacity, Choice* 
   for (Session* s : leaving) {
     if (s == place) continue;
     save_if_resident(*s, &restore);
-    const auto slot = slot_of(s);
-    if (slot->id == reserved_) reserved_ = 0;
-    slots_.erase(slot);
+    free_slot(slot_of(s));
   }
   cache_room(0, 0, restore);
 }
@@ -418,8 +477,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     if (!target || store_->mutation_epoch() != epoch) invalidate_restore();
   };
   auto release = [&](auto victim) {
-    if (victim->id == reserved_) reserved_ = 0;
-    slots_.erase(victim);
+    free_slot(victim);  // the request's own conversation too: it is followed until give() has a session for it
     if (!cache_room(0, 0, restore())) invalidate_restore();
   };
   const std::string& key = choice->key;
@@ -431,8 +489,11 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     if (!key.empty() && choice->keyed == Choice::Keyed::kNone)
       choice->keyed = slot.owner == key ? Choice::Keyed::kOwn : Choice::Keyed::kOther;
     slot.owner = key;
+    slot.prepared = choice->prepares;
     choice->id = slot.id;
     choice->assignment = slot.used = ++clock_;
+    std::erase_if(left_, [&](const Left& gone) { return gone.used == choice->last_used; });
+    forget_oldest();
     return slot.s.get();
   };
   // A request with a key reclaims its own key's other slots last: they hold the state it is about to come back to.
@@ -455,6 +516,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       if (!cache_room(0, 0, restore())) invalidate_restore();
       choice->park = store_->keeps();
     }
+    leaves(slot);
     return give(slot);
   };
   // The instructions a new conversation shares with another go to it through the store.
@@ -594,8 +656,10 @@ Session* PrefixCache::reserved() const {
 }
 
 void PrefixCache::clear() {
-  for (auto& slot : slots_)
+  for (auto& slot : slots_) {
     if (!slot.s->in_use()) save_if_resident(*slot.s);
+    leaves(slot);
+  }
   slots_.clear();
   reserved_ = 0;
   held_.reset();
@@ -606,8 +670,7 @@ bool PrefixCache::discard(const Session* s) {
   if (!s) return false;
   const auto it = slot_of(s);
   if (it == slots_.end() || it->s->in_use()) return false;
-  if (it->id == reserved_) reserved_ = 0;
-  slots_.erase(it);
+  free_slot(it);
   return true;
 }
 
@@ -622,8 +685,7 @@ size_t PrefixCache::discard_idle() {
       ++it;
       continue;
     }
-    if (it->id == reserved_) reserved_ = 0;
-    it = slots_.erase(it);
+    it = free_slot(it);
     ++dropped;
   }
   return dropped;

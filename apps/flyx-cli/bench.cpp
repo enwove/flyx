@@ -90,12 +90,15 @@ nlohmann::json reply_record(const GenerateResult& res) {
 nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
   std::vector<std::string> round_names;
   for (size_t i = 0; i < e.widths().size(); ++i) round_names.push_back(e.round_name(i));
+  const plan::ReportedObjective objective = plan::reported_objective(e.options().workload);
   nlohmann::json record = {{"model", a.model},
                            {"backend", e.backend_name()},
                            {"device", std::string(e.device().name)},
                            {"max_new_tokens", max_new},
                            {"ctx", e.options().max_ctx},
                            {"ctx_wanted", e.wanted_ctx()},  // --ctx max: the model's own, of which memory gave "ctx"
+                           {"workload", plan::workload_kind_name(objective.kind)},
+                           {"first_output_weight", objective.first_output_weight},
                            {"drafter", e.drafter()},
                            {"widths", e.widths()},
                            {"rounds", round_names},
@@ -408,10 +411,10 @@ struct TracedReply {
 // What the rounds cost by now at position `at`, learned from the rounds read (null: the load's costs throughout,
 // FLYX_LEARN_COSTS=0, or nothing to choose among: one plan, no lookup).
 nlohmann::json learned_costs(const Engine& e, int at) {
-  const RoundCosts* costs = e.round_costs();
-  if (!costs) return nullptr;
+  const RoundCosts& costs = e.round_costs();
+  if (!costs.learns()) return nullptr;
   nlohmann::json learned = nlohmann::json::array();
-  for (size_t k = 0; k < e.widths().size(); ++k) learned.push_back(costs->cost(k, at));
+  for (size_t k = 0; k < e.widths().size(); ++k) learned.push_back(costs.cost(k, at));
   return learned;
 }
 
