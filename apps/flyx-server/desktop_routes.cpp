@@ -79,8 +79,8 @@ bool ask_project_folder(const std::string& agent, httplib::Response& r, std::str
 }
 
 void launch_agent(Server& s, const httplib::Request& q, httplib::Response& r) {
-  const ojson body = interfaces::parse_json(q.body);
-  if (!body.is_object()) return send_error(r, 400, "request body is not a JSON object", "invalid_request_error");
+  ojson body;
+  if (!parse_json_object(q, r, &body)) return;
   const std::string agent = json_str(body, "agent");
   const auto& agents = launch_agents();
   if (std::find(agents.begin(), agents.end(), agent) == agents.end())
@@ -174,8 +174,8 @@ void list_processes(Server& s, const httplib::Request& q, httplib::Response& r) 
 }
 
 void close_process(Server& s, const httplib::Request& q, httplib::Response& r) {
-  const ojson body = interfaces::parse_json(q.body);
-  if (!body.is_object()) return send_error(r, 400, "request body is not a JSON object", "invalid_request_error");
+  ojson body;
+  if (!parse_json_object(q, r, &body)) return;
   if (!body.contains("id") || !body["id"].is_string() || body["id"].get<std::string>().empty())
     return send_error(r, 400, "id: an application id from GET /v1/device/processes", "invalid_request_error");
   bool force = false;

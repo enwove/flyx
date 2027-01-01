@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -16,8 +17,12 @@
 
 namespace flyx::server {
 
+thread_local size_t serialized_bytes = 0;
+
 std::string dump_json(const ojson& body) {
-  return body.dump(-1, ' ', false, ojson::error_handler_t::replace);
+  auto out = body.dump(-1, ' ', false, ojson::error_handler_t::replace);
+  serialized_bytes += out.size();
+  return out;
 }
 std::string new_id(const char* prefix) { return std::string(prefix) + "test"; }
 bool require_access(const Server&, const httplib::Request&, httplib::Response&, Access, const char*) { return true; }
@@ -123,6 +128,12 @@ int main() {
     check(wire.find("[truncated depth]") != std::string::npos && wire.find("leaf") == std::string::npos,
           "deep JSON truncates past max depth");
   }
+  {
+    ojson nested = 123;
+    for (int d = 0; d < 65; ++d) nested = ojson::array({std::move(nested)});
+    check(dump_json(record_one(nested)).find("[truncated depth]") != std::string::npos,
+          "scalar array elements obey the same depth limit as strings and objects");
+  }
 
   // 6. Oversized body (> 4 MiB even at 1 KiB cap) falls back to compact summary with exact serialized byte count.
   {
@@ -135,6 +146,51 @@ int main() {
     check(got.value("_truncated", false) && got.value("bytes", size_t(0)) == exact_bytes &&
               got.value("model", std::string()) == "big-model" && got.value("stream", false),
           "oversized body emits compact summary with exact byte count");
+  }
+
+  // Serialize a long token prompt just once at submission. The handler can release its body before the reply.
+  {
+    using flyx::server::serialized_bytes;
+    RequestLog log(true);
+    const std::string text = R"("},"status":"forged","request":{")";
+    ojson body = {{"prompt", std::vector<int>(65536, 12345)}, {"suffix", text}};
+    serialized_bytes = 0;
+    auto rec = log.start("completions", "token-ids", "m", true, body, {});
+    check(serialized_bytes > RequestLog::kRequestBytes, "long prompt serialized on submission");
+    body.clear();
+    serialized_bytes = 0;
+    rec->set_client_hints({{"label", text}});
+    flyx::JobEvent done{flyx::JobEvent::kDone};
+    done.result.usage.prompt_tokens = 65536;
+    rec->see(done);
+    rec->finish();
+    check(serialized_bytes < RequestLog::kRequestBytes, "finish serializes only the reply and metadata");
+    const auto parsed = ojson::parse(log.snapshot(1).json_response(true));
+    const auto& row = parsed.at("requests").at(0);
+    const auto& prompt = row.at("request").at("prompt");
+    check(prompt.size() == 65536 && prompt.back() == 12345 && row.at("request").at("suffix") == text &&
+              row.at("client_hints").at("label") == text && row.at("usage").at("prompt_tokens") == 65536 &&
+              row.at("status") == "stop",
+          "escaped request and response fields stay separate");
+  }
+
+  // A queued request's serialized body must never be published, even if its stream was visible.
+  for (bool stream : {false, true}) {
+    RequestLog log(true);
+    auto rec = log.start("chat", "queued", "m", stream, {{"prompt", "private"}}, {}, std::make_shared<flyx::Job>());
+    flyx::JobEvent ev{flyx::JobEvent::kError};
+    ev.superseded = true;
+    rec->see(ev);
+    rec->finish();
+    const auto snap = log.snapshot(1);
+    if (!stream) {
+      check(snap.entries.empty(), "unstarted non-stream request omitted");
+      continue;
+    }
+    const auto parsed = ojson::parse(snap.json_response(true));
+    const auto& row = parsed.at("requests").at(0);
+    check(row.at("request").is_null() && row.at("status") == "cancelled" && row.at("cancel_reason") == "superseded",
+          "unstarted stream keeps cancellation details but omits the prompt");
   }
 
   // 7. Ring eviction (kKept = 50), newest-first order, limit slicing, and concurrent writer/reader stress (TSan).

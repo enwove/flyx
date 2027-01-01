@@ -81,8 +81,8 @@ void hub_config(Server& /*s*/, const httplib::Request& /*q*/, httplib::Response&
 }
 
 void set_hub_config(Server& /*s*/, const httplib::Request& q, httplib::Response& r) {
-  const ojson body = interfaces::parse_json(q.body);
-  if (!body.is_object()) return send_error(r, 400, "request body is not a JSON object", "invalid_request_error");
+  ojson body;
+  if (!parse_json_object(q, r, &body)) return;
   std::string raw;
   if (body.contains("endpoint") && !body["endpoint"].is_null()) {
     if (!body["endpoint"].is_string())

@@ -627,8 +627,8 @@ void split_timing(flyx_cold_split policy) {
   }
   check(t.begin(1, 1, 0, 100) == 0, "switch back when the handoff slows down");
 
-  // Replay the same graph: first a GPU fill, then a handoff without an answer, then a repeat
-  // of that expert. No worker reads the mailbox. Retire the timeout between replays.
+  // Replay a fill, an unanswered handoff, promotion and a hit. No worker reads the mailbox.
+  // Retire the timeout between replays.
   CacheRig rig(1, 2, 2, 64, 0, 2, /*vacant=*/2);
   HybridMailbox layout{}, *box = nullptr;
   const size_t bytes = hybrid_mailbox_layout(32, 2, &layout);
@@ -672,10 +672,15 @@ void split_timing(flyx_cold_split policy) {
   expert_cache_settle(cache, st);
   CK(cudaStreamEndCapture(st, &g));
   CK(cudaGraphInstantiate(&exec, g, 0));
-  for (int i = 0; i < 3; ++i) {
+  uint32_t unanswered = 0;
+  for (int i = 0; i < 4; ++i) {
     if (i == 1) {
       const int one = 1;
       CK(cuda_copy(id, &one, sizeof(one), cudaMemcpyHostToDevice));
+    }
+    if (i == 3) {
+      CK(cudaMemset(split.handed, 1, 2));
+      CK(cudaMemset(a.ids_out, 0xff, sizeof(int)));
     }
     CK(cudaGraphLaunch(exec, st));
     CK(cudaStreamSynchronize(st));
@@ -688,14 +693,56 @@ void split_timing(flyx_cold_split policy) {
           "promote a repeated lone miss");
     if (i == 1) {
       check(v.count == 1 && v.late, "unanswered handoff");
+      unanswered = v.gen;
       box->ticket = v.gen | kHybridRefused;
       CK(cudaMemset(busy, 0, sizeof(*busy)));
+    } else if (i >= 2) {
+      check(v.count == 0 && v.gen == unanswered && rig.read(a.ids_out, 1)[0] == 1 &&
+                rig.read(split.handed, 2) == std::vector<uint8_t>{0, 0} && rig.read(cache.head, 1)[0].fills == 2,
+            "promotion and hits keep the GPU route without reusing a stale handoff");
     }
   }
   cudaGraphExecDestroy(exec);
   cudaGraphDestroy(g);
   cudaStreamDestroy(st);
   cudaFreeHost(box);
+}
+
+// Both experts start on the host. The hotter one comes first in route order but last in CPU order.
+void skip_last_fill(flyx_cold_split policy, uint32_t copy_ns, int deferrals) {
+  seed("expert_cache_last_fill");
+  CacheRig rig(1, 2, 2, 64, /*alone=*/0, /*room=*/2, /*vacant=*/2);
+  auto& t = rig.t[0];
+  t.cpu_busy = rig.put(std::vector<uint32_t>{0});
+  const auto* ids = rig.put(std::vector<int>{0, 1});
+  policy.gpu_read_ns = policy.shared_gpu_ns = copy_ns;
+  HybridVisit v{};
+  v.timing.begin(1, 2, 1, 100);
+  v.timing.finish(200, 1, false);  // The next visit tries one extra job.
+  const ExpertCacheSplit split{rig.put(std::vector<HybridMailbox>(1)), rig.put(std::vector{v}),
+                               rig.put(std::vector<uint8_t>(2)), 0, policy, 1, rig.put(std::vector<uint32_t>{9, 1})};
+  const auto visit = [&] {
+    expert_cache_plan_split(t, split, ids, 2, TL);
+    expert_cache_in(t, TL.st);
+    expert_cache_out(t, TL.st);
+    expert_cache_settle(t, TL.st);
+    CK(cudaStreamSynchronize(TL.st));
+    return rig.read(rig.layer_tables[0].expert_slot, 2);
+  };
+  // Without a wait to finish the probe, each replay offers the same extra job.
+  bool deferred = true;
+  for (int i = 0; i < deferrals; ++i) {
+    const auto slots = visit();
+    deferred &= slots[0] == kExpertCacheDeferred - i && slots[1] == kExpertCacheHost &&
+                rig.read(split.handed, 2) == std::vector<uint8_t>{1, 1} && !rig.read(t.head, 1)[0].fills;
+  }
+  const auto next = visit();
+  if (!deferred || next[0] != 0 || next[1] != kExpertCacheHost ||
+      rig.read(split.handed, 2) != std::vector<uint8_t>{0, 1} || rig.read(t.head, 1)[0].fills != 1 ||
+      std::memcmp(rig.read(rig.pool, rig.bytes).data(), rig.of(0), rig.bytes)) {
+    std::printf("  FAIL expert cache: defer only the last fill and promote it on reuse\n");
+    ++g_fail;
+  }
 }
 
 }  // namespace
@@ -722,6 +769,9 @@ void test_expert_cache() {
               kExpertCacheSlots - 500, 48, 4, 16, 4, kBeside, true);
   cache_trace("fewer slots than a round's experts", 3, 128, 12, 6, 4096, 8, 8, 40, kBeside, false);
   cache_trace("33 experts, one slot", 1, 33, 1, 0, 48, 1, 4, 40, kInLine, false);
+  // All four slots tie and belong to one thread. It consumes both candidates and must find the next two.
+  cache_trace("four vacancies in one plan", 1, 8, 4, 0, 48, 1, 4, 1, kInLine, true,
+              /*share=*/-1, {}, false, /*vacant=*/4);
   cache_trace("split with the CPU: a round of one row", 1, 512, 200, 200, 4096, 1, 10, 120, kInLine, false, 500);
   cache_trace("... from a captured graph, 16 rows", 1, 512, 260, 260, 2064, 16, 10, 60, kBeside, true, 400);
   cache_trace("... every miss, multiple layers", 3, 128, 42, 21, 1040, 4, 10, 60, kBeside, false, 1000);
@@ -730,6 +780,10 @@ void test_expert_cache() {
   cache_trace("... 2 per thousand rounds to one", 1, 256, 1, 1, 1024, 16, 16, 1, kInLine, true, 2);
   flyx_cold_split policy{100, 130, 110, 140, 10, 1, 110, 15, 1, 10};
   split_timing(policy);
+  // One CPU job costs 156 ns including wake, input and return.
+  skip_last_fill(policy, 250, 1);
+  skip_last_fill(policy, 312, 2);
+  skip_last_fill(policy, 500, 3);
   cache_trace("auto, all slots hit and four misses", 1, 8, 4, 4, 1024, 2, 4, 1, kInLine, true, 0, policy);
   cache_trace("fixed share, all slots hit and four misses", 1, 8, 4, 4, 1024, 2, 4, 1, kInLine, true, 500);
   auto one_row = policy;
