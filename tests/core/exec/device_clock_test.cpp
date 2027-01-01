@@ -120,7 +120,7 @@ void test_launch_keeps_pace() {
   for (double now = 4.0; known && now < 40.0; now += 4.0) {
     ahead = behind;
     behind = clock.launched(now, now + 2.0);
-    clock.kept_pace(&ahead, behind, 2.0);
+    clock.kept_pace(&ahead, behind);
     known = took(clock, ahead, now + 2.1, now + 4.0, 4.0);
   }
   check(known, "a launch of half a round behind each: known");
@@ -128,7 +128,7 @@ void test_launch_keeps_pace() {
   ahead = clock.launched(40.0, 40.0);
   behind = clock.launched(41.0, 42.0);
   ahead.watched_ms = 43.0;  // a look after the launch found the device still at work
-  clock.kept_pace(&ahead, behind, 1.0);
+  clock.kept_pace(&ahead, behind);
   check(ahead.watched_ms == 43.0, "the launch cannot move a later observation back");
   clock.found_done(ahead, 43.0, 44.0);
   clock.found_done(behind, 44.0, 48.0);
@@ -136,8 +136,8 @@ void test_launch_keeps_pace() {
   // The host launches a pass between this session's rounds. Its second launch waits for both jobs.
   ahead = clock.launched(50.0, 50.5);
   const Job pass = clock.launched(51.0, 52.0);
-  behind = clock.launched(62.0, 62.0);
-  clock.kept_pace(&ahead, behind, 10.0);
+  behind = clock.launched(52.0, 62.0);
+  clock.kept_pace(&ahead, behind);
   check(untold(clock, ahead, 62.0, 62.0) && untold(clock, pass, 62.1, 62.1),
         "a launch behind a pass cannot credit its wait to the round before the pass");
   behind.watched_ms = 65.9;

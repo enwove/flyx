@@ -4478,11 +4478,10 @@ int main(int argc, char** argv) {
   // Before any session teaches the engine a round's cost, the load's price holds at every context.
   {
     auto longer = make(model, backend, true, "all", KvFormat::binary16, "", false, 2048, -1);
-    const auto* costs = longer->round_costs();
+    const auto& costs = longer->round_costs();
     bool flat = longer->widths().size() > 1 && longer->round_costs_timed();
-    if (costs)
-      for (size_t i = 0; i < longer->widths().size(); ++i)
-        flat = flat && !costs->learned(i) && costs->cost(i, 64) == costs->cost(i, 2048);
+    for (size_t i = 0; i < longer->widths().size(); ++i)
+      flat = flat && !costs.learned(i) && costs.cost(i, 64) == costs.cost(i, 2048);
     check(flat, "every round starts at the same price at 64 and 2048 tokens");
   }
 
@@ -5158,7 +5157,7 @@ int main(int argc, char** argv) {
         for (size_t d = 0; d < chains.size(); ++d) chains[d] = e->model().block_drafts(int(d));
         s.rounds().configure(&e->widths(), &e->round_drafters(), &e->round_ms(), &e->lookup_widths(),
                              &e->round_trunks(), &least, &e->adaptive_checkpoints(), e->round_tokens(),
-                             e->round_costs(), nullptr, &chains);
+                             &e->round_costs(), nullptr, &chains);
       };
       for (auto sp_cfg : {SamplingParams{0.f, 1.f, 0, 0}, SamplingParams{1.0f, 0.9f, 40, 77}}) {
         const std::string mode = sp_cfg.temperature > 0 ? "sampled" : "greedy";

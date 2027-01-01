@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "core/os/log.h"
+#include "core/os/os.h"
 
 namespace flyx {
 
@@ -26,7 +27,6 @@ RoundLaunch launch_round_of(const Engine& engine, flyx_seq* const* seqs, size_t 
   // A capture attempt holds the host, and the call can already run part of the round before returning.
   out.job = engine.device_clock().launched(called_at, returned_at);
   out.job.captured = captures() != before;
-  out.paced_ms = out.job.captured ? 0.0 : returned_at - called_at;
   return out;
 }
 

@@ -45,9 +45,6 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
     if ((*trained_chains)[d] > 0) run_widths_[d] = (*trained_chains)[d];
   priced_.engine = costs;
   priced_.load = cost_ms;
-  priced_.drafters = drafters;
-  priced_.trunks = trunks;
-  priced_.owner = this;
   priced_.scale.assign(size_t(n_drafters), TimeRatio(SpecController::kPrior, SpecController::kAcceptKeep));
   spec_.reset(widths, drafters, cost_ms, trunks, shared, &priced_);
   narrowest_.assign(size_t(n_drafters), -1);
@@ -388,26 +385,19 @@ double RoundChooser::Priced::unscaled(size_t round, int context) const {
 }
 
 double RoundChooser::Priced::cost(size_t round, int context) const {
-  const int d = (*drafters)[round];
-  const bool chain = !shared && d >= 0 && !(trunks && (*trunks)[round] != 0);
-  return unscaled(round, context) * (chain && size_t(d) < scale.size() ? scale[size_t(d)].value() : 1.0);
+  const int d = (*owner.drafters_)[round];
+  const bool chain = !shared && d >= 0 && !owner.spec_.is_tree(round);
+  return unscaled(round, context) * (chain ? scale[size_t(d)].value() : 1.0);
 }
 
 bool RoundChooser::Priced::learned(size_t round) const {
   if (!engine || engine->learned(round)) return true;
-  if (owner && drafters && owner->widths_ && round < drafters->size() && round < owner->widths_->size()) {
-    const int d = (*drafters)[round];
-    const bool chain = d >= 0 && !(trunks && (*trunks)[round] != 0);
-    if (!chain) return false;
-    const int w = (*owner->widths_)[round];
-    if (owner->adaptive_on_ && owner->adaptive_for(d) && w <= owner->stoppers_[size_t(d)].max_width())
-      return true;
-    // A wider chain past the drafter's trained chain that run-widening has already measured as losing is
-    // re-probed on run-widening's exponential backoff schedule rather than via separate wider_probe rounds.
-    if (w > owner->run_width(d) && !owner->runs_pay(d))
-      return true;
-  }
-  return false;
+  const int d = (*owner.drafters_)[round];
+  if (d < 0 || owner.spec_.is_tree(round)) return false;
+  const int w = (*owner.widths_)[round];
+  if (owner.adaptive_on_ && owner.adaptive_for(d) && w <= owner.stoppers_[size_t(d)].max_width()) return true;
+  // A losing wider chain already has run-widening's exponential backoff for its next probe.
+  return w > owner.run_width(d) && !owner.runs_pay(d);
 }
 
 void RoundChooser::release_run_probe(const RoundChoice& round) {

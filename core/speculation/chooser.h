@@ -512,6 +512,7 @@ class RoundChooser {
   // cost a batch what any other session's do: every round is priced at the engine's costs.
   class Priced final : public RoundCostModel {
    public:
+    explicit Priced(const RoundChooser& chooser) : owner(chooser) {}
     double load_ms(size_t round) const override { return engine ? engine->load_ms(round) : (*load)[round]; }
     double cost(size_t round, int context) const override;
     // A drafter's chains within its device-side adaptive stopper's reach run inside the adaptive round graph and
@@ -522,12 +523,10 @@ class RoundChooser {
     bool shared = false;                                // the session's rounds go out among other sessions'
     const RoundCostModel* engine = nullptr;           // null: the load's timings below
     const std::vector<double>* load = nullptr;
-    const std::vector<int>* drafters = nullptr;
-    const std::vector<int>* trunks = nullptr;
-    const RoundChooser* owner = nullptr;
+    const RoundChooser& owner;
     std::vector<TimeRatio> scale;  // per drafter: its adaptive rounds' time over their price
   };
-  Priced priced_;
+  Priced priced_{*this};
   std::vector<int32_t> proposal_;
   std::vector<size_t> cycle_;    // cycle()
   size_t cycled_ = 0;

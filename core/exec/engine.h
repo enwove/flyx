@@ -336,8 +336,8 @@ class Engine {
   // which the sessions' choosers read on any thread, a move to another decode layout installing others meanwhile.
   // Learned from the rounds this engine's sessions read, but where EngineOptions::learn_costs is off, or with one plan
   // and no lookup rounds (no costs choose among them: round_ms() is no timing).
-  RoundCosts* round_costs() const { return &prices_.round_costs; }
-  RoundCosts* lookup_costs() const { return &prices_.lookup_costs; }
+  RoundCosts& round_costs() const { return prices_.round_costs; }
+  RoundCosts& lookup_costs() const { return prices_.lookup_costs; }
   // Whether the chooser has a cost for every round it may pick: one round (nothing to choose), or every round plan
   // timed at load (time_load_rounds) with costs chosen.  A chooser over untimed rounds would compare stand-ins.
   bool round_costs_timed() const { return prices_.complete(plans_); }

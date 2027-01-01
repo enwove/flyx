@@ -398,9 +398,9 @@ void test_round_costs_learned(const char* model, const flyx_backend_api* cpu) {
   rq.max_new_tokens = 160;
   rq.ignore_eos = true;
   const int at = int(rq.prompt.size()) + rq.max_new_tokens;
-  auto costs_of = [&](const RoundCosts* costs) {
+  auto costs_of = [&](const RoundCosts& costs) {
     std::vector<double> c;
-    for (size_t k = 0; costs && k < costs->size(); ++k) c.push_back(costs->cost(k, at));
+    for (size_t k = 0; k < costs.size(); ++k) c.push_back(costs.cost(k, at));
     return c;
   };
   for (const char* name : {"dspark", "dflash2"}) {
@@ -422,8 +422,7 @@ void test_round_costs_learned(const char* model, const flyx_backend_api* cpu) {
   check(sequential.measures_fixed_cost(engine.model()), "stopped MTP rounds teach the verified width's cost");
   // A wide round's calibrated price can stay at its narrower neighbour's floor even after an observation.
   // Start below the duration of a cpu_ref round so every timed sample changes the price deterministically.
-  for (RoundCosts* costs : {engine.lookup_costs(), engine.round_costs()}) {
-    if (!costs) { check(false, "missing learned cost table"); return; }
+  for (RoundCosts* costs : {&engine.lookup_costs(), &engine.round_costs()}) {
     costs->reset(std::vector<double>(costs->size(), 0.001), 0);
   }
   const std::vector<double> lookup_before = costs_of(engine.lookup_costs()), before = costs_of(engine.round_costs());
@@ -2101,8 +2100,8 @@ void configure_rounds(Session& s, Engine& engine, const RecordedReply& asked) {
   s.rounds().configure(&engine.widths(), &engine.round_drafters(), asked.round_ms ? asked.round_ms : &engine.round_ms(),
                        &engine.lookup_widths(), &engine.round_trunks(),
                        asked.lookup_ms ? asked.lookup_ms : &engine.lookup_ms(), &engine.adaptive_checkpoints(),
-                       asked.seen ? asked.seen : engine.round_tokens(), asked.round_ms ? nullptr : engine.round_costs(),
-                       asked.lookup_ms ? nullptr : engine.lookup_costs(), &chains);
+                       asked.seen ? asked.seen : engine.round_tokens(), asked.round_ms ? nullptr : &engine.round_costs(),
+                       asked.lookup_ms ? nullptr : &engine.lookup_costs(), &chains);
 }
 std::vector<int32_t> recorded_reply(Engine& engine, const std::vector<int32_t>& prompt, int max_new,
                                     const RecordedReply& asked, GenerateResult* res) {
@@ -2262,19 +2261,19 @@ void test_capture_timing(const char* model, const flyx_backend_api* cpu) {
     std::string err;
     if (!engine.load(model, recorded_options(false, false), &err))
       return check(false, "capture timing: load: " + err);
-    auto* costs = engine.round_costs();
-    costs->reset({4.0}, 0);
+    auto& costs = engine.round_costs();
+    costs.reset({4.0}, 0);
     const std::vector<int32_t> prompt(20, 7);
     GenerateResult res;
     recorded_reply(engine, prompt, 3, {}, &res);
-    check(launches_text() == "aa" && costs->learns() && !costs->learned(0),
+    check(launches_text() == "aa" && costs.learns() && !costs.learned(0),
           "the time left after capture does not teach the round's cost");
     engine.unified_planner().note_host_turn(1.0);
     recorded_reply(engine, prompt, 3, {}, &res);
-    check(launches_text() == "aB" && !costs->learned(0),
+    check(launches_text() == "aB" && !costs.learned(0),
           "capture behind another round leaves neither with a cost reading");
     recorded_reply(engine, prompt, 4, {}, &res);
-    check(costs->learned(0), "the next ordinary launch teaches its cost");
+    check(costs.learned(0), "the next ordinary launch teaches its cost");
   }
   flyx_test_delegate(nullptr);
 }

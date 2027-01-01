@@ -42,7 +42,6 @@
 #include "core/exec/score.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
-#include "core/os/os.h"
 #include "core/session/session.h"
 #include "core/speculation/chooser.h"
 #include "flyx/backend_abi.h"
@@ -221,7 +220,6 @@ inline constexpr const char* kZeroThinkingBudget = "a thinking budget is at leas
 struct RoundLaunch {
   int rc = 0;
   exec::DeviceClock::Job job;  // shared by every member of a successful launch
-  double paced_ms = 0.0;  // what it took keeping pace with the device: none of a capture
 };
 RoundLaunch launch_round_of(const Engine& engine, flyx_seq* const* seqs, size_t n,
                             const std::function<int()>& launch);
@@ -323,11 +321,7 @@ class Generation {
   bool round_candidates(std::vector<RoundCandidate>* out);
   void commit_round(const RoundChoice& choice, NextRound* out, int room);
   void launched(const NextRound& r, const RoundLaunch& call) {
-    if (in_flight_ > 0) e_->device_clock().kept_pace(&launched_[0].job, call.job, call.paced_ms);
-    result_.rounds_behind += in_flight_ > 0;
-    launched_[in_flight_++] = {r.round, call.job};  // the time between reads is the batch's
-    decide_anew();
-    result_.adaptive_rounds += r.g.stop_policy != nullptr;  // prepare_round gives one with the adaptive plan only
+    record_launch({r.round, call.job});  // the time between reads is the batch's
   }
   void launch_failed(const std::string& why, bool oom = false) { fail("launch: " + why, true, oom); }
 
@@ -392,6 +386,7 @@ class Generation {
     // by its price until read and then by the time between reads. A launch may have held back the read itself.
     double began_ms = 0;
   };
+  void record_launch(const LaunchedRound& went);
   // A round read, and what the clock says of it.
   struct ReadRound {
     flyx_round_result r{};

@@ -138,8 +138,8 @@ void Generation::begin_rounds(bool more) {
     std::vector<int> trained_chains(size_t(std::max(e_->model().drafters(), 0)));
     for (size_t d = 0; d < trained_chains.size(); ++d) trained_chains[d] = e_->model().block_drafts(int(d));
     rounds.configure(&e_->widths(), &e_->round_drafters(), &e_->round_ms(), &e_->lookup_widths(), &e_->round_trunks(),
-                     &e_->lookup_ms(), &e_->adaptive_checkpoints(), e_->round_tokens(), e_->round_costs(),
-                     e_->lookup_costs(), &trained_chains);
+                     &e_->lookup_ms(), &e_->adaptive_checkpoints(), e_->round_tokens(), &e_->round_costs(),
+                     &e_->lookup_costs(), &trained_chains);
   }
   // The reference for grammar tests masks every round's first token, one round at a time.
   every_ = req_.grammar && req_.grammar_reference;
@@ -269,13 +269,17 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
                              held_ms / s_->rounds().price(round, went.at));
     }
   }
-  decide_anew();
-  result_.rounds_behind += in_flight_ > 0;
   went.job = call.job;
-  if (in_flight_ > 0) e_->device_clock().kept_pace(&launched_[0].job, went.job, call.paced_ms);
-  launched_[in_flight_++] = went;
-  result_.adaptive_rounds += params.stop_policy != nullptr;  // as launched(): the adaptive plan's rounds
+  record_launch(went);
   return true;
+}
+
+void Generation::record_launch(const LaunchedRound& went) {
+  if (in_flight_ > 0) e_->device_clock().kept_pace(&launched_[0].job, went.job);
+  result_.rounds_behind += in_flight_ > 0;
+  result_.adaptive_rounds += went.round.adaptive;
+  launched_[in_flight_++] = went;
+  decide_anew();
 }
 
 long Generation::chain_plan(int drafter, int drafts) const {
@@ -440,7 +444,7 @@ bool Generation::read_round(ReadRound* out) {
   }
   std::copy(launched_ + 1, launched_ + in_flight_, launched_);
   --in_flight_;
-  out->ran = was.round.lookup ? long(was.round.index) : ran_as(was.round, out->r);
+  out->ran = ran_as(was.round, out->r);
   const bool unshared = e_->generations() == 1 && e_->generation_epoch() == was.epoch;
   if (timed && unshared && out->r.n_tokens > 0)
     out->took_ms = read_at - (behind ? read_ms_ : was.job.launched_ms);
@@ -455,8 +459,8 @@ bool Generation::read_round(ReadRound* out) {
 bool Generation::learn_cost(const ReadRound& read) {
   const RoundChoice& was = read.was.round;
   if (read.took_ms <= 0 || read.ran < 0 || !was.measures_fixed_cost(e_->model(), read.r.n_drafts)) return false;
-  RoundCosts* const costs = was.lookup ? e_->lookup_costs() : e_->round_costs();
-  return costs->observe(size_t(read.ran), read.was.at, read.took_ms);
+  RoundCosts& costs = was.lookup ? e_->lookup_costs() : e_->round_costs();
+  return costs.observe(size_t(read.ran), read.was.at, read.took_ms);
 }
 
 void Generation::count_round(const ReadRound& read) {
@@ -469,8 +473,7 @@ void Generation::count_round(const ReadRound& read) {
   ++u.rounds;
   u.accepted_drafts += r.n_accepted;
   u.drafted += drafted;
-  if (unified_active_ && read.took_ms > 0.0)
-    unified_record_decode_metrics(1 + std::max(0, drafted), read.was.at, read.took_ms);
+  unified_record_decode_metrics(1 + drafted, read.was.at, read.took_ms);
   if (req_.on_round) req_.on_round(drafted, r.n_accepted);
   if (req_.on_round_detail)
     req_.on_round_detail({drafted + 1, drafted, r.n_accepted, r.n_tokens, plan, read.took_ms, read.interval_ms});
@@ -588,7 +591,7 @@ bool Generation::finish_up() {
 }
 
 void Generation::unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms) {
-  if (!unified_active_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
+  if (!unified_active_ || !(elapsed_ms > 0.0)) return;
   // Sampling is decided first, once per round: the rounds not sampled (>= 99%) pay nothing below.
   if (!unified_loop_.sample_decode_round(elapsed_ms)) return;
   plan::ExecutionMetrics m;

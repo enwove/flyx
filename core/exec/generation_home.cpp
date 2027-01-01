@@ -85,8 +85,8 @@ bool Generation::ensure_batch_decode_home(std::string* err, bool* oom) {
 void Generation::forget_round_times() {
   read_ms_ = 0;
   if (e_->generations() > 1 || result_.usage.rounds == 0) return;
-  e_->round_costs()->layout_changed();
-  e_->lookup_costs()->layout_changed();
+  e_->round_costs().layout_changed();
+  e_->lookup_costs().layout_changed();
   s_->rounds().layout_changed();
 }
 

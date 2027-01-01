@@ -411,10 +411,10 @@ struct TracedReply {
 // What the rounds cost by now at position `at`, learned from the rounds read (null: the load's costs throughout,
 // FLYX_LEARN_COSTS=0, or nothing to choose among: one plan, no lookup).
 nlohmann::json learned_costs(const Engine& e, int at) {
-  const RoundCosts* costs = e.round_costs();
-  if (!costs->learns()) return nullptr;
+  const RoundCosts& costs = e.round_costs();
+  if (!costs.learns()) return nullptr;
   nlohmann::json learned = nlohmann::json::array();
-  for (size_t k = 0; k < e.widths().size(); ++k) learned.push_back(costs->cost(k, at));
+  for (size_t k = 0; k < e.widths().size(); ++k) learned.push_back(costs.cost(k, at));
   return learned;
 }
 
