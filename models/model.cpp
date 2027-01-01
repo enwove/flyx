@@ -275,98 +275,6 @@ std::string declared_activations(const ModelFile& file) {
   return q.contains("activations") && q.at("activations").is_string() ? q.at("activations").get<std::string>() : "";
 }
 
-bool is_lora_companion(const ModelFile& file, int i) {
-  return file.companion_role(i) == ModelFile::CompanionRole::Lora;
-}
-
-CompanionLora find_lora(const ModelFile& file, const std::set<std::string>& linears, int layers) {
-  CompanionLora l;
-  for (int i = 0; i < file.companions(); ++i) {
-    if (!is_lora_companion(file, i)) continue;
-    if (l) throw std::runtime_error("more than one LoRA adapter (--lora): one is run");
-    const nlohmann::json& d = file.header().at("companions").at(size_t(i)).at("lora");
-    l.companion = i;
-    l.rank = d.at("rank").get<int>();
-    l.scale = d.at("scale").get<float>();
-    l.layers = d.at("layers").get<int>();
-    l.packed = d.value("packed", false);
-    if (d.value("layout", "") != "hf") throw std::runtime_error("lora: an adapter in a row order other than hf's");
-    if (d.contains("modules") && !d.at("modules").is_null()) {
-      const nlohmann::json& mods = d.at("modules");
-      if (!mods.is_object()) throw std::runtime_error("lora: modules must be a JSON object");
-      for (auto it = mods.begin(); it != mods.end(); ++it) {
-        if (!it.value().is_object()) throw std::runtime_error("lora: module entry must be a JSON object");
-        const int r = it.value().at("rank").get<int>();
-        const int r8 = it.value().value("rank8", 0);
-        const float sc = it.value().at("scale").get<float>();
-        if (!l.packed && r8 != 0)
-          throw std::runtime_error("lora: module " + it.key() + " has rank8 without packed format");
-        if (r < 1 || r8 < 0 || r + r8 > kMaxHeadDim || !std::isfinite(sc) || sc == 0.f)
-          throw std::runtime_error("lora: module " + it.key() + " has rank " + std::to_string(r) + ", rank8 " +
-                                   std::to_string(r8) + ", scale " + std::to_string(sc) + " (total rank 1 to " +
-                                   std::to_string(kMaxHeadDim) + ", a finite scale other than 0)");
-        l.modules.emplace(it.key(), CompanionLora::Entry{r, r8, sc});
-      }
-    }
-    const bool global_ok = l.rank >= 1 && l.rank <= kMaxHeadDim && std::isfinite(l.scale) && l.scale != 0.f;
-    const bool override_ok = !l.modules.empty() && l.rank >= 0 && l.rank <= kMaxHeadDim && std::isfinite(l.scale);
-    if (!global_ok && !override_ok)
-      throw std::runtime_error("lora: rank " + std::to_string(l.rank) + ", scale " + std::to_string(l.scale) +
-                               " (a rank of 1 to " + std::to_string(kMaxHeadDim) + ", a finite scale other than 0)");
-    if (l.layers > layers)
-      throw std::runtime_error("lora: adapters on " + std::to_string(l.layers) + " layers, the model has " +
-                               std::to_string(layers));
-    for (const auto& n : d.at("linears")) {
-      const std::string s = n.get<std::string>();
-      if (!linears.count(s)) throw std::runtime_error("lora: an adapter on " + s + ", a linear this model does not have");
-    }
-  }
-  return l;
-}
-
-flyx_lora Tables::lora(const CompanionLora& l, const std::string& name, std::vector<int64_t> a_shape,
-                       std::vector<int64_t> b_shape) {
-  if (!l) return flyx_lora{-1, -1, 0, l.scale, -1, -1, 0, 0};
-  const std::string c = ModelFile::companion_name(l.companion, name);
-  if (!has(c + ".lora_a")) return flyx_lora{-1, -1, 0, l.scale, -1, -1, 0, 0};
-  const auto [r, r8, sc] = l.for_linear(name);
-  if (r < 1 || r8 < 0 || r + r8 > kMaxHeadDim || !std::isfinite(sc) || sc == 0.f)
-    throw std::runtime_error(name + ": invalid adapter rank " + std::to_string(r) + " (rank8 " + std::to_string(r8) +
-                             ") or scale " + std::to_string(sc));
-  if (l.packed) {
-    if (a_shape.size() != 2 || b_shape.size() != 2)
-      throw std::runtime_error(name + ": packed LoRA adapters support 2D linears only");
-    const int64_t in_dim = a_shape[1], out_dim = b_shape[1];
-    const int wa = weight(c + ".lora_a", std::move(a_shape));
-    const int wb = weight(c + ".lora_b", std::move(b_shape));
-    const int dta = weights[size_t(wa)].t->dtype, dtb = weights[size_t(wb)].t->dtype;
-    if (!flyx_dtype_is_lora_packed(dta) || dta != dtb)
-      throw std::runtime_error(std::string(weights[size_t(wa)].t->name) +
-                               ": packed adapter must use matching FLYX_DT_LORA_Q4_64 or FLYX_DT_LORA_Q8_64");
-    int wa8 = -1, wb8 = -1;
-    if (r8 > 0) {
-      if (dta != FLYX_DT_LORA_Q4_64)
-        throw std::runtime_error(name + ": rank8 anchor requires 4-bit primary adapter");
-      wa8 = weight(c + ".lora_a8", {r8, in_dim});
-      wb8 = weight(c + ".lora_b8", {r8, out_dim});
-      if (weights[size_t(wa8)].t->dtype != FLYX_DT_LORA_Q8_64 ||
-          weights[size_t(wb8)].t->dtype != FLYX_DT_LORA_Q8_64)
-        throw std::runtime_error(name + ": anchor adapter must use FLYX_DT_LORA_Q8_64");
-    } else if (has(c + ".lora_a8") || has(c + ".lora_b8")) {
-      throw std::runtime_error(name + ": unexpected .lora_a8 / .lora_b8 with rank8 == 0");
-    }
-    return flyx_lora{wa, wb, r, sc, wa8, wb8, r8, 0};
-  }
-  const flyx_lora a{weight(c + ".lora_a", std::move(a_shape)), weight(c + ".lora_b", std::move(b_shape)), r, sc,
-                    -1, -1, 0, 0};
-  for (int w : {a.a, a.b}) {
-    const int dt = weights[size_t(w)].t->dtype;
-    if (dt != FLYX_DT_BF16 && dt != FLYX_DT_F16 && dt != FLYX_DT_F32)
-      throw std::runtime_error(std::string(weights[size_t(w)].t->name) + ": an adapter that is not bf16, f16 or f32");
-  }
-  return a;
-}
-
 void Tables::add_f32(const std::string& name, std::vector<float> values) {
   if (has(name)) throw std::runtime_error(name + ": the model names a tensor of its own that it already has");
   const std::vector<float>& kept = owned_.emplace_back(std::move(values));
@@ -653,6 +561,7 @@ flyx_block Tables::moe_block(int hidden, int inter, int n_experts, int top_k) {
 }
 
 void Model::finish(int hidden, int vocab) {
+  tables_.check_adapters_read();
   // Each description its own instance, never one another model of the process had: the file's bytes its weights
   // point at stay mapped, unchanged, while this model lives, so a backend may keep what it read from them under it.
   static std::atomic<uint64_t> instances{0};
@@ -698,7 +607,7 @@ struct ArchEntry {
   std::unique_ptr<Model> (*open)(const ModelFile&, const ModelOptions&, std::string*);
   bool gguf;    // its GGUF files read too (a Llama's are not: llama.cpp's converter permutes its q and k rows)
   bool vision;  // its build opens a vision projector (--mmproj)
-  bool lora;    // its build runs a PEFT adapter given beside the model (--lora: find_lora)
+  bool lora;    // its build runs a PEFT adapter given beside the model (--lora: Tables::adapt)
   const char* reads;  // a part a file may require (format 2's "requires") that the model reads, or null
   const char* ple_table = nullptr;
 };
@@ -750,7 +659,7 @@ const ArchEntry* find_architecture(std::string_view name) {
 bool lora_runs(const ArchEntry& entry, const ModelFile& file, std::string* err) {
   if (entry.lora) return true;
   for (int i = 0; i < file.companions(); ++i) {
-    if (!is_lora_companion(file, i)) continue;
+    if (!Adapter::is_companion(file, i)) continue;
     std::string run;
     for (const ArchEntry& e : kArchitectures)
       if (e.lora) run += (run.empty() ? "" : ", ") + std::string(e.name);

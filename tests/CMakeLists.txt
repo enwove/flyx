@@ -597,6 +597,7 @@ flyx_add_unit_test(drafter_configs_test models/drafters/directory_test.cpp)
 flyx_register_test(drafter_configs drafter_configs_test)
 flyx_add_unit_test(drafter_stop_test models/drafter_stop_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp NO_PCH)
+flyx_add_unit_test(adapter_test models/adapter_test.cpp)
 flyx_add_unit_test(mistral_image_test models/vision/mistral_image_test.cpp)
 flyx_add_unit_test(pixtral_models_test models/vision/pixtral_test.cpp)
 flyx_add_unit_test(gguf_e2e_test e2e/gguf_test.cpp)
@@ -1064,6 +1065,8 @@ flyx_add_py_test(pixtral_oracle ${CMAKE_CURRENT_SOURCE_DIR}/e2e/pixtral_oracle.p
 # The target's own adapters (a V-LoRA, ABI 43) from the tiny Llama's V-LoRA files (models/llama): on every linear of
 # every layer, their rank and scale; headers and tensors that do not fit refused.
 add_test(NAME llama_models COMMAND llama_models_test ${ASSETS})
+# An adapter given with --lora: what each linear of the model gets of it, and what is refused.
+add_test(NAME model_adapter COMMAND adapter_test ${ASSETS} ${CMAKE_CURRENT_BINARY_DIR}/adapter_test)
 # A V-LoRA alone (scale 0.5): its tensors are export_vlora.py's (its checkpoint's in bf16, byte for byte), the target's
 # the Hugging Face directory's.
 flyx_add_py_test(lora_convert ${CMAKE_SOURCE_DIR}/tests/python/convert/check_lora_convert.py PY_FLAGS -I
@@ -1281,7 +1284,7 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      scheduler_device_failure scheduler_seq_refused scheduler_oom_recovery scheduler_parking
                      session_host_budget generation_edges abi_trace elastic_load speed_copies capi
                      model_host
-                     llama_models PROPERTIES FIXTURES_REQUIRED assets)
+                     llama_models model_adapter PROPERTIES FIXTURES_REQUIRED assets)
 # chat's document tokens read Gemma 4's tokenizer (gemma4_tok.gguf), chat's Mistral case and reply_grammars' marks the
 # Tekken fixture (tekken_tok.gguf).
 set_property(TEST chat reply_grammars APPEND PROPERTY FIXTURES_REQUIRED gguf_assets)

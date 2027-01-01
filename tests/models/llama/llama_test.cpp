@@ -8,6 +8,7 @@
 // without the section.  The files are .flyx format 2, requiring their adapters ("requires": ["lora"]), which a build
 // of format 1 only refuses instead of decoding the plain model; adapters the file does not require, a part this
 // build's model does not read and a Qwen3.5 file requiring adapters are refused.
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -77,7 +78,7 @@ void adapters(const interfaces::Model& m, const interfaces::Model& plain, int r,
         ok = b.attn.lora[j].rank == r && b.attn.lora[j].scale == s &&
              is(d, b.attn.lora[j].a, p + lin[j] + ".lora_a", {r, in[j]}) &&
              is(d, b.attn.lora[j].b, p + lin[j] + ".lora_b", {out[j], r});
-      std::memset(b.attn.lora, 0, sizeof(b.attn.lora));
+      std::copy_n(t.blocks[i].attn.lora, 4, b.attn.lora);
       for (int* w : {&b.attn.norm.w, &b.attn.q_norm.w, &b.attn.k_norm.w, &b.attn.q, &b.attn.k, &b.attn.v, &b.attn.o})
         plain_w(*w);
     } else if (b.kind == FLYX_BLOCK_MLP) {
@@ -88,7 +89,7 @@ void adapters(const interfaces::Model& m, const interfaces::Model& plain, int r,
         ok = b.mlp.lora[j].rank == r && b.mlp.lora[j].scale == s &&
              is(d, b.mlp.lora[j].a, p + lin[j] + ".lora_a", {r, in[j]}) &&
              is(d, b.mlp.lora[j].b, p + lin[j] + ".lora_b", {out[j], r});
-      std::memset(b.mlp.lora, 0, sizeof(b.mlp.lora));
+      std::copy_n(t.blocks[i].mlp.lora, 3, b.mlp.lora);
       for (int* w : {&b.mlp.norm.w, &b.mlp.gate, &b.mlp.up, &b.mlp.down}) plain_w(*w);
     } else if (b.kind == FLYX_BLOCK_EMBED) {
       plain_w(b.embed.table);
@@ -181,8 +182,8 @@ int main(int argc, char** argv) {
   const std::vector<Bad> bad = {
       {"rank", "target.L0.attn.q.lora_a: shape 16x128, the config says 8x128",
        [](json& h) { h["lora"]["rank"] = 8; }},
-      {"rank 0", "a rank of 1 or more", [](json& h) { h["lora"]["rank"] = 0; }},
-      {"rank past the bound", "past any model's (at most 16384)", [](json& h) { h["lora"]["rank"] = 1 << 20; }},
+      {"rank 0", "a rank of 1 to 16384", [](json& h) { h["lora"]["rank"] = 0; }},
+      {"rank past the bound", "a rank of 1 to 16384", [](json& h) { h["lora"]["rank"] = 1 << 20; }},
       {"scale 0", "a finite scale other than 0", [](json& h) { h["lora"]["scale"] = 0.0; }},
       {"scale left out", "'scale' not found", [](json& h) { h["lora"].erase("scale"); }},
       {"missing tensor", "missing tensor target.L3.mlp.down.lora_b",

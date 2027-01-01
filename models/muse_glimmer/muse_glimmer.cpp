@@ -117,11 +117,8 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
   std::vector<Drafter> drafters;
   if (!choose(file, o, target, &drafters, err)) return false;
 
-  const CompanionLora peft = find_lora(
-      file, {"attn.q", "attn.gate", "attn.k", "attn.v", "attn.o", "mlp.gate", "mlp.up", "mlp.down", "head"}, c.layers);
   Tables& T = tables_;
   const int H = c.hidden;
-  const int qw = c.n_heads * c.head_dim, kvw = c.n_kv * c.head_dim;
   const Tables::NameFn n(gguf_name);
   embed_ = T.embed_block(H, c.vocab, n);
   {  // the embedding's weightless RMSNorm, its weights ones
@@ -134,7 +131,7 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
   head_ = T.head_block(H, c.vocab, embed_, 0.0, c.eps, n);
   T.at(head_).head.softcap = float(c.softcap);
   T.at(head_).head.logit_scale = float(c.logit_scale);
-  if (peft) T.at(head_).head.lora = T.lora(peft, "target.head", c.vocab, H);
+  T.adapt(head_, "target.");
   common::DecoderTreeSpec tree{.name = "muse-glimmer", .paged_copy = true};
   for (int i = 0; i < c.layers; ++i) {
     const std::string p = "target.L" + std::to_string(i) + ".";
@@ -148,22 +145,12 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
     const int attn = T.attn_block(p, a, n);
     flyx_attn_block& ab = T.at(attn).attn;
     ab.post_norm.eps = kPostNormEps;
-    if (peft) {
-      ab.lora[FLYX_LIN_Q] = T.lora(peft, p + "attn.q", qw, H);
-      ab.gate_lora = T.lora(peft, p + "attn.gate", qw, H);
-      ab.lora[FLYX_LIN_K] = T.lora(peft, p + "attn.k", kvw, H);
-      ab.lora[FLYX_LIN_V] = T.lora(peft, p + "attn.v", kvw, H);
-      ab.lora[FLYX_LIN_O] = T.lora(peft, p + "attn.o", H, qw);
-    }
+    T.adapt(attn, p);
     const int mlp = T.mlp_block(p, H, c.inter, 0.0, c.eps, n);
     flyx_mlp_block& f = T.at(mlp).mlp;
     f.has_post_norm = 1;
     f.post_norm = T.norm(n(p + "mlp.post_norm"), H, 0.0, kPostNormEps);
-    if (peft) {
-      f.lora[0] = T.lora(peft, p + "mlp.gate", c.inter, H);
-      f.lora[1] = T.lora(peft, p + "mlp.up", c.inter, H);
-      f.lora[2] = T.lora(peft, p + "mlp.down", H, c.inter);
-    }
+    T.adapt(mlp, p);
     tree.layers.push_back({attn, mlp});
   }
   attach(drafters, file, target);

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include <vector>
 
 #include "flyx/backend_abi.h"
@@ -78,8 +79,59 @@ inline bool has_adapters(const flyx_lora* l, int n) {
   return false;
 }
 
-// The linears of a target's block that an adapter may sit on, in the order they are uploaded, each with the widths of
-// its input and output.  All but the last read the block's input, so their a's stack; the last reads its own.
+// Calls linear(name, adapter, in, out) for each linear of a target's block that an adapter may sit on, in the order
+// they are uploaded: what an adapter's tensors call it ("attn.q" of "target.L3.attn.q.lora_a"), the block's own
+// flyx_lora of it, and the widths of its input and output.  All but the last read the block's input, so their a's
+// stack; the last reads its own.  None on a block of another kind.  `Block`: a flyx_block or the struct of one kind.
+template <class Block, class Linear>
+void each_linear(Block& b, Linear&& linear) {
+  using B = std::remove_const_t<Block>;
+  if constexpr (std::is_same_v<B, flyx_block>) {
+    switch (b.kind) {
+      case FLYX_BLOCK_ATTN: return each_linear(b.attn, linear);
+      case FLYX_BLOCK_REL_ATTN: return each_linear(b.rel_attn, linear);
+      case FLYX_BLOCK_GDN: return each_linear(b.gdn, linear);
+      case FLYX_BLOCK_MLP: return each_linear(b.mlp, linear);
+      case FLYX_BLOCK_MOE: return each_linear(b.moe, linear);
+      case FLYX_BLOCK_HEAD: return each_linear(b.head, linear);
+      default: return;
+    }
+  } else if constexpr (std::is_same_v<B, flyx_attn_block>) {
+    // q holds its gate's rows too, except where the gate is a weight of its own
+    const int q = b.n_heads * b.head_dim, kv = b.n_kv * b.head_dim;
+    const bool apart = b.gate == FLYX_GATE_SEPARATE;
+    linear("attn.q", b.lora[FLYX_LIN_Q], b.hidden, b.gate != FLYX_GATE_NONE && !apart ? 2 * q : q);
+    linear("attn.k", b.lora[FLYX_LIN_K], b.hidden, kv);
+    linear("attn.v", b.lora[FLYX_LIN_V], b.hidden, kv);
+    if (apart) linear("attn.gate", b.gate_lora, b.hidden, q);
+    linear("attn.o", b.lora[FLYX_LIN_O], q, b.hidden);
+  } else if constexpr (std::is_same_v<B, flyx_rel_attn_block>) {
+    const int q = b.n_heads * b.head_dim, kv = b.n_kv * b.head_dim;
+    linear("rel.q", b.lora[FLYX_REL_LIN_Q], b.hidden, q);
+    linear("rel.gate", b.lora[FLYX_REL_LIN_GATE], b.hidden, q);
+    linear("rel.rel", b.lora[FLYX_REL_LIN_REL], b.hidden, b.n_heads * b.d_rel);
+    linear("rel.k", b.lora[FLYX_REL_LIN_K], b.hidden, kv);
+    linear("rel.v", b.lora[FLYX_REL_LIN_V], b.hidden, kv);
+    linear("rel.o", b.lora[FLYX_REL_LIN_O], q, b.hidden);
+  } else if constexpr (std::is_same_v<B, flyx_gdn_block>) {
+    const int value = b.nv * b.dv;
+    linear("gdn.qkv", b.lora[FLYX_GDN_LIN_QKV], b.hidden, flyx_gdn_channels(&b));
+    linear("gdn.z", b.lora[FLYX_GDN_LIN_Z], b.hidden, value);
+    linear("gdn.b", b.lora[FLYX_GDN_LIN_B], b.hidden, b.nv);
+    linear("gdn.a", b.lora[FLYX_GDN_LIN_A], b.hidden, b.nv);
+    linear("gdn.out", b.lora[FLYX_GDN_LIN_OUT], value, b.hidden);
+  } else if constexpr (std::is_same_v<B, flyx_head_block>) {
+    linear("head", b.lora, b.hidden, b.vocab);
+  } else {  // a MoE's are a stack of its routed experts', which moe_pieces lays out
+    constexpr bool moe = std::is_same_v<B, flyx_moe_block>;
+    static_assert(moe || std::is_same_v<B, flyx_mlp_block>);
+    linear(moe ? "moe.gate" : "mlp.gate", b.lora[0], b.hidden, b.inter);
+    linear(moe ? "moe.up" : "mlp.up", b.lora[1], b.hidden, b.inter);
+    linear(moe ? "moe.down" : "mlp.down", b.lora[2], b.inter, b.hidden);
+  }
+}
+
+// A block's linears as a list.
 struct BlockLinears {
   int n = 0;
   flyx_lora lora[6] = {};
@@ -92,64 +144,11 @@ struct BlockLinears {
   }
   bool adapted() const { return has_adapters(lora, n); }
 };
-// q (its gate's rows in it but where the gate is a weight of its own), k, v, that gate, o.
-inline BlockLinears linears(const flyx_attn_block& b) {
-  const int q = b.n_heads * b.head_dim, kv = b.n_kv * b.head_dim;
-  const bool apart = b.gate == FLYX_GATE_SEPARATE;
+template <class Block>
+BlockLinears linears(const Block& b) {
   BlockLinears l;
-  l.add(b.lora[FLYX_LIN_Q], b.hidden, b.gate != FLYX_GATE_NONE && !apart ? 2 * q : q);
-  l.add(b.lora[FLYX_LIN_K], b.hidden, kv);
-  l.add(b.lora[FLYX_LIN_V], b.hidden, kv);
-  if (apart) l.add(b.gate_lora, b.hidden, q);
-  l.add(b.lora[FLYX_LIN_O], q, b.hidden);
+  each_linear(b, [&](const char*, const flyx_lora& adapter, int in, int out) { l.add(adapter, in, out); });
   return l;
-}
-// q, gate and rel, which read the q input, then k, v and o.
-inline BlockLinears linears(const flyx_rel_attn_block& b) {
-  const int q = b.n_heads * b.head_dim, kv = b.n_kv * b.head_dim;
-  BlockLinears l;
-  l.add(b.lora[FLYX_REL_LIN_Q], b.hidden, q);
-  l.add(b.lora[FLYX_REL_LIN_GATE], b.hidden, q);
-  l.add(b.lora[FLYX_REL_LIN_REL], b.hidden, b.n_heads * b.d_rel);
-  l.add(b.lora[FLYX_REL_LIN_K], b.hidden, kv);
-  l.add(b.lora[FLYX_REL_LIN_V], b.hidden, kv);
-  l.add(b.lora[FLYX_REL_LIN_O], q, b.hidden);
-  return l;
-}
-// qkv, z, b, a, out.
-inline BlockLinears linears(const flyx_gdn_block& b) {
-  const int out[FLYX_GDN_LINS] = {flyx_gdn_channels(&b), b.nv * b.dv, b.nv, b.nv, b.hidden};
-  BlockLinears l;
-  for (int i = 0; i < FLYX_GDN_LINS; ++i) l.add(b.lora[i], i + 1 < FLYX_GDN_LINS ? b.hidden : b.nv * b.dv, out[i]);
-  return l;
-}
-// gate, up, down: a MoE's are a stack of its routed experts', which moe_pieces lays out.
-template <class Mlp>
-BlockLinears gated_linears(const Mlp& b) {
-  BlockLinears l;
-  l.add(b.lora[0], b.hidden, b.inter);
-  l.add(b.lora[1], b.hidden, b.inter);
-  l.add(b.lora[2], b.inter, b.hidden);
-  return l;
-}
-inline BlockLinears linears(const flyx_mlp_block& b) { return gated_linears(b); }
-inline BlockLinears linears(const flyx_moe_block& b) { return gated_linears(b); }
-inline BlockLinears linears(const flyx_head_block& b) {
-  BlockLinears l;
-  l.add(b.lora, b.hidden, b.vocab);
-  return l;
-}
-// None on a block of another kind.
-inline BlockLinears linears(const flyx_block& b) {
-  switch (b.kind) {
-    case FLYX_BLOCK_ATTN: return linears(b.attn);
-    case FLYX_BLOCK_REL_ATTN: return linears(b.rel_attn);
-    case FLYX_BLOCK_GDN: return linears(b.gdn);
-    case FLYX_BLOCK_MLP: return linears(b.mlp);
-    case FLYX_BLOCK_MOE: return linears(b.moe);
-    case FLYX_BLOCK_HEAD: return linears(b.head);
-    default: return {};
-  }
 }
 
 // The ranks a block's adapters are uploaded with (uploaded_rank): of the linears that read the block's input together,

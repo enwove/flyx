@@ -12,12 +12,12 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
 #include "flyx/backend_abi.h"
+#include "models/adapter.h"
 
 namespace flyx::models {
 
@@ -117,41 +117,13 @@ struct AttnBlockSpec {
   int kv_from = -1;
 };
 
-// A LoRA adapter given beside the model (--lora; core/modelfile/peft_dir.cpp): global rank and scale plus optional
-// per-linear overrides (rank_pattern / alpha_pattern) on the linears its description names ("attn.q", "mlp.down",
-// "gdn.qkv": the target's, layer by layer), its tensors under the companion's names (ModelFile::companion_name),
-// "target.L<i>.<linear>.lora_a" [rank, in] and ".lora_b" [out, rank], stored bf16, f16 or f32, their rows in Hugging
-// Face's order.
-struct CompanionLora {
-  struct Entry {
-    int rank = 0;
-    int rank8 = 0;
-    float scale = 1.f;
-  };
-  int companion = -1;  // -1: none
-  int rank = 0;
-  float scale = 1.f;
-  int layers = 0;  // the layers it adapts: the last one's index + 1
-  bool packed = false;
-  std::unordered_map<std::string, Entry> modules;
-  Entry for_linear(const std::string& name) const {
-    if (const auto it = modules.find(name); it != modules.end()) return it->second;
-    return {rank, 0, scale};
-  }
-  explicit operator bool() const { return companion >= 0; }
-};
-// The file's LoRA companion (none: companion -1).  Throws for more than one, an adapter on a linear not in `linears`
-// (the architecture's that take one) or past `layers`, or a rank or scale out of range.
-CompanionLora find_lora(const ModelFile& file, const std::set<std::string>& linears, int layers);
-// Whether companion i is a LoRA adapter, which the architectures' own companion readers pass by.
-bool is_lora_companion(const ModelFile& file, int i);
-
 // The tables of a description, built from a file's tensors by name.
 class Tables {
  public:
   using NameFn = std::function<std::string(const std::string&)>;
 
-  explicit Tables(const ModelFile& file) : file_(&file) {}
+  // Throws for a file with more than one adapter.
+  explicit Tables(const ModelFile& file) : file_(&file), adapter_(Adapter::find(file)) {}
   void add_view(const std::string& name, flyx_tensor_view view) {
     auto it = views_.emplace(name, view).first;
     it->second.name = it->first.c_str();
@@ -184,16 +156,11 @@ class Tables {
     const int bi = b_name.empty() ? -1 : weight(b_name, {n});
     return {kind, wi, bi, 0, offset, eps};
   }
-  // Linear `name`'s adapter from `l` ("target.L3.attn.q": [out, in]), rank 0 where it has none (CompanionLora).
-  // Packed adapters (patch-packed-1) store b transposed as B^T [rank, out] plus optional (.lora_a8, .lora_b8).
-  flyx_lora lora(const CompanionLora& l, const std::string& name, int64_t out, int64_t in) {
-    const int r = l.for_linear(name).rank;
-    if (l.packed) return lora(l, name, {r, in}, {r, out});
-    return lora(l, name, {r, in}, {out, r});
-  }
-  // The same with its lora_a and lora_b of these shapes: a routed expert stack's ("target.L3.moe.gate": a [rank, H]
-  // the experts share and b [E, I, rank]; "moe.down": a [E, rank, I] and b [H, rank]).
-  flyx_lora lora(const CompanionLora& l, const std::string& name, std::vector<int64_t> a, std::vector<int64_t> b);
+  // Gives each linear of `block` the file's adapter of it (models/adapter.h), none where it has none: its tensors'
+  // names are `prefix` ("target.L3."; the head's: "target.") and the linear's (adapter_sizing.h each_linear).
+  void adapt(int block, const std::string& prefix);
+  // Throws for an adapter that no block has taken: refused, never left unread.
+  void check_adapters_read() const;
   int state(const flyx_state& s);
   int block(const flyx_block& b);
   flyx_block& at(int i) { return blocks[size_t(i)]; }
@@ -224,7 +191,10 @@ class Tables {
   std::vector<flyx_block> blocks;
 
  private:
+  flyx_lora adapter_of(const std::string& linear, std::vector<int64_t> lora_a, std::vector<int64_t> lora_b);
+
   const ModelFile* file_;
+  Adapter adapter_;
   std::map<std::string, flyx_tensor_view> views_;  // model-owned names and slices of mapped directory tensors
   std::deque<std::vector<float>> owned_;            // add_f32's values (a deque: where they are stays)
   std::set<std::string> split_;                     // merged matrices whose parts are views already

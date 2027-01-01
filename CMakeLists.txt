@@ -394,7 +394,7 @@ add_library(flyx_models OBJECT models/model.cpp
             models/common/tree_objects.cpp models/common/tree_steps.cpp
             models/common/decoder_tree.cpp models/drafters/drafter_tree.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp
-            models/drafters/eagle4.cpp
+            models/drafters/eagle4.cpp models/adapter.cpp
             models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp models/inkling2/model_tree.cpp
             models/qwen4exp/qwen4exp.cpp
             models/gpt_oss/gpt_oss.cpp models/nemotron_h/nemotron_h.cpp

@@ -52,7 +52,7 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
   }
 
   for (int i = 0; i < file.companions(); ++i) {
-    if (is_lora_companion(file, i)) continue;
+    if (Adapter::is_companion(file, i)) continue;
     const json& h = hdr.at("companions").at(size_t(i));
     const std::string what = companion_label(i);
     // an architecture's own drafter, claimed by its hooks

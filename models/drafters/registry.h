@@ -27,7 +27,7 @@ class DrafterRegistry {
  public:
   // Inspect embedded drafters in `file` and claim any drafter companions: a companion made for another model is
   // refused here, chosen or not; what a claimed drafter's own config says is read when it is chosen (below).
-  // `unclaimed` gets the companions that are neither a drafter nor a LoRA adapter (find_lora reads it): a vision
+  // `unclaimed` gets the companions that are neither a drafter nor a LoRA adapter (models/adapter.h): a vision
   // projector (vision::find_projector), or a file the model does not take.  Null: the family reads nothing else, and
   // such a file is refused here.
   void scan(const ModelFile& file, const TargetSpec& target, const MtpHooks* mtp, std::vector<int>* unclaimed);
