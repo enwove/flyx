@@ -10,7 +10,6 @@
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -264,9 +263,7 @@ PagedPassScope::PagedPassScope(PassAdmission a, cudaStream_t st, bool release_on
               std::fprintf(stderr, "flyx-cuda: paged pass rows=%d tail preload %s\n", pass_rows_,
                            return_to_decode ? "prepared (returns to decode)" : "skipped (no return to decode)");
           }
-          if (!m_->opt.paged_step_trace.empty() && !m_->paged->executor().trace_enabled()) {
-            m_->paged->executor().set_trace_path(m_->opt.paged_step_trace);
-          }
+          m_->paged->executor().trace().set_path(m_->opt.paged_step_trace);
           // Always record lightweight CUDA stream events on paged prefill passes (~0.1 ms total) so ABI 111
           // last_pass_telemetry returns separated pure H2D/D2H/stage/compute_ms without I/O stall contamination (P4).
           m_->paged->executor().start_pass(active_lists_, st_, /*time_events=*/true);
@@ -301,7 +298,7 @@ PagedPassScope::~PagedPassScope() {
         m_->paged->executor().abort_pass();
       } else {
         try {
-          m_->paged->executor().finish_pass(return_to_decode_);
+          m_->paged->finish_pass(return_to_decode_);
         } catch (const std::exception& e) {
           // finish_pass refuses loudly when the lists left acquisitions unreleased (M-2); a scope-guard
           // destructor cannot propagate that, so surface it on stderr before aborting the remnants.
@@ -357,8 +354,8 @@ PagedPassScope::~PagedPassScope() {
                      (unsigned long long)es.stage_ops, double(es.stage_bytes) / double(1 << 20), es.stage_ms,
                      es.stage_ms > 0.0 ? (double(es.stage_bytes) / (es.stage_ms * 1e6)) : 0.0, es.stage_wait_ms,
                      double(m_->pinned_bytes.load(std::memory_order_relaxed)) / double(1 << 20),
-                     double(m_->paged->objects().weight_pinned_host_bytes()) / double(1 << 20),
-                     double(m_->paged->objects().weight_pageable_host_bytes()) / double(1 << 20));
+                     double(m_->paged->objects().weight_host_bytes(HostTier::pinned)) / double(1 << 20),
+                     double(m_->paged->objects().weight_host_bytes(HostTier::pageable)) / double(1 << 20));
       }
       if (plan_active_) {
         // This pass's fence program (start_pass compiled it inline), and the executor's passes so far.
@@ -396,7 +393,7 @@ uint8_t* PagedPassScope::workspace_at_own_address(size_t bytes) {
 
 size_t PagedPassScope::mapped_workspace_bytes() const {
   const int ws_id = m_->paged ? m_->paged->workspace_object() : -1;
-  return ws_id >= 0 ? m_->paged->objects().get(ws_id).mapped_bytes : 0;
+  return ws_id >= 0 ? m_->paged->objects().get(ws_id).mapped_bytes() : 0;
 }
 
 uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_ws_bytes) {
@@ -409,9 +406,7 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
       m_->paged->executor().begin_step(step_idx, /*defer_pull_for_next=*/true);
       active_step_ = int(step_idx);
       ++cursor_;
-      const auto tr0 = m_->paged->executor().trace_enabled()
-                           ? std::chrono::steady_clock::now()
-                           : std::chrono::steady_clock::time_point{};
+      const StepTrace::Timer timed(m_->paged->executor().trace().ms(active_step_, &StepTrace::Row::rebind_ms));
       const int ws_id = m_->paged->workspace_object();
       const auto& st_entry = steps[step_idx];
       if (min_ws_bytes > st_entry.workspace_bytes) {
@@ -471,10 +466,6 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
             }
           }
         }
-      }
-      if (m_->paged->executor().trace_enabled()) {
-        m_->paged->executor().add_trace_rebind_ms(
-            step_idx, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count());
       }
       return base_;
     }

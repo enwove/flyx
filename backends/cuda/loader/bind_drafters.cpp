@@ -119,7 +119,7 @@ bf16* transposed(WeightLoader& L, int w, int rows, int cols) {
   for (int r = 0; r < rows; ++r)
     for (int c = 0; c < cols; ++c) t[size_t(c) * rows + r] = float_to_bf16(f[size_t(r) * cols + c]);  // exact
   bf16* out = L.model()->alloc<bf16>(t.size());
-  L.copy_to_dst(out, t.data(), t.size() * sizeof(uint16_t));
+  L.upload(out, t.data(), t.size() * sizeof(uint16_t));
   return out;
 }
 

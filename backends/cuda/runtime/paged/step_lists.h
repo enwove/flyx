@@ -51,6 +51,12 @@ struct StepLists {
   std::vector<StepPiece> stage_before_first;
   std::vector<StepEntry> steps;
 
+  // The step's workspace as a piece; one of no bytes where it has none.
+  StepPiece workspace(const StepEntry& step) const {
+    if (workspace_object < 0 || !step.has_workspace()) return {};
+    return {workspace_object, 0, step.workspace_bytes, 0, step.workspace_arena_offset};
+  }
+
   size_t largest_stage() const {
     size_t largest = 0;
     for (const auto& p : stage_before_first) largest = std::max(largest, p.bytes);

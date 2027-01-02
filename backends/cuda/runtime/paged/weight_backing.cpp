@@ -111,19 +111,18 @@ void queue_reads(WeightLoad& load) {
   WeightLoader& loader = load.loader;
   if (!loader.reads_file()) return;
   for (const DenseItem& it : load.dense) {
-    const bool to_host = it.into != PackInto::device;
     for (int bi : it.blocks) {
       if (it.dflash2_codebooks) {
-        queue_dflash2_codebooks_reads(loader, load.sd, bi, to_host);
+        queue_dflash2_codebooks_reads(loader, load.sd, bi);
       } else {
-        queue_block_dense_reads(loader, load.sd, bi, to_host, has_split_codebooks(load.sd, bi));
+        queue_block_dense_reads(loader, load.sd, bi, has_split_codebooks(load.sd, bi));
       }
     }
   }
   for (const ExpertItem& it : load.experts) {
     const PagedExpertLayer& layer = *it.described;
     for (const PagedExpertProjection* pr : {&layer.gate_up, layer.separate ? &layer.up : nullptr, &layer.down}) {
-      if (pr) loader.expert_ahead(pr->weights, pr->experts, /*mapped=*/false);
+      if (pr) loader.expert_ahead(pr->weights);
     }
   }
 }
@@ -140,9 +139,9 @@ void place_first_pack(WeightLoad& load) {
     }
   }
   if (!first.empty()) {
-    const uint8_t* const arena = static_cast<const uint8_t*>(load.tbl.stream_arena_ptr());
+    const uint8_t* const arena = static_cast<const uint8_t*>(load.tbl.arena().ptr());
     load.rt.place_first_pack_in_pool(first);
-    if (arena && load.tbl.stream_arena_ptr() != arena) load.m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
+    if (arena && load.tbl.arena().ptr() != arena) load.m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
   }
   load.rt.adopt_first_pack_candidates();
   load.pool_s = watch.seconds();

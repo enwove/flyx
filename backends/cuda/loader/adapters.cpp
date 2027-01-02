@@ -83,7 +83,7 @@ void split_packed_row(const uint8_t* row, int32_t dtype, int cols, const std::ve
 void upload_dense(WeightLoader& L, const Piece& p, const WeightLoader::RowOrder& order, bf16* at) {
   for (const Piece::Part& part : p.parts) {
     if (const std::vector<uint16_t> h = laid_out(L, p, part, order); !h.empty())
-      L.upload_staged(at, h.data(), h.size() * sizeof(uint16_t));
+      L.upload(at, h.data(), h.size() * sizeof(uint16_t));
     else
       L.put_bf16(at, part.w, order);
     at += part.rows * p.cols;
@@ -107,8 +107,8 @@ void upload_packed(WeightLoader& L, const Piece& p, const WeightLoader::RowOrder
       split_packed_row(stored + r * stored_row, p.dtype, cols, from, scales.data() + to * blocks,
                        codes.data() + to * codes_row);
   }
-  L.upload_staged(at, codes.data(), codes.size());
-  L.upload_staged(at + sizing::align256(p.codes()), scales.data(), size_t(p.scales()));
+  L.upload(at, codes.data(), codes.size());
+  L.upload(at + sizing::align256(p.codes()), scales.data(), size_t(p.scales()));
 }
 
 }  // namespace

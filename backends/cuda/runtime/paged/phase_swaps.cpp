@@ -177,7 +177,7 @@ class PhaseSwitch::PoolSwaps {
  public:
   PoolSwaps(PhaseSwitch& sw, ReservePlan& rp)
       : sw_(sw), rt_(sw.rt_), table_(sw.rt_.table_), rp_(rp), lanes_(sw.rt_.transfers()),
-        arena_(table_.stream_arena_ptr()), mapped_(table_.stream_arena_mapped_bytes()) {}
+        arena_(table_.arena().ptr()), mapped_(table_.arena().mapped_bytes()) {}
 
   void run() {
     find_stationary();
@@ -511,7 +511,7 @@ void PhaseSwitch::swap_in_place(ReservePlan& rp) {
     PoolSwaps(*this, rp).run();
   }
   if (tp_.simulate_pools && tp_.arena_mapped_target < tp_.prev_arena_mapped)
-    rt_.table_.shrink_stream_arena(tp_.arena_mapped_target);
+    rt_.table_.arena().shrink(tp_.arena_mapped_target);
 }
 
 }  // namespace flyx::cuda::paged

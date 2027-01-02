@@ -48,10 +48,8 @@ bool solved_pass_shape(const plan::UnifiedPlan& p, const interfaces::ManifestReq
 // session holds in its own memory (a drafter's ring) stays where it is under any plan, whatever its Keep.
 bool keeps_state_on_device(const interfaces::ResourceManifest& manifest, const plan::WalkPlan& wp) {
   for (const auto& o : manifest.objects) {
-    const bool state = o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::kv_draft ||
-                       o.kind == interfaces::ObjectKind::recurrent_state;
     const size_t id = size_t(o.id);
-    if (!state || held_by_session(o.kind, o.owner.kind)) continue;
+    if (!is_kv_or_state_kind(o.kind) || held_by_session(o.kind, o.owner.kind)) continue;
     if (o.bytes > 0 && id < wp.keep.size() && wp.keep[id] != plan::Keep::resident) return false;
   }
   return true;

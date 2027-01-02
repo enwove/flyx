@@ -1011,9 +1011,9 @@ void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L,
     });
 
     // The drafts' logits are softcap(head(hn) + markov_w2(markov) + bias), a step's Markov vector made from the draft
-    // before it.  With 1-bit copies of both heads (loader/weights.cpp) the rows' rough head scores are made at once and
-    // each step adds its rough Markov scores, picks its candidates from the sum and scores only those exactly on both
-    // heads (draft_head_pick_additive_step); picked from the head's rough scores alone, the drafts the Markov head
+    // before it.  With 1-bit copies of both heads (loader/sign_heads.cpp) the rows' rough head scores are made at once
+    // and each step adds its rough Markov scores, picks its candidates from the sum and scores only those exactly on
+    // both heads (draft_head_pick_additive_step); picked from the head's rough scores alone, the drafts the Markov head
     // moves up were lost.  Otherwise both heads are read whole: the head once for every row, the Markov head a step.
     // The rough head scores of one draft are those the row has among several (gemm_sign_rough_rows): a round of
     // several sequences scores its sequences' rows in one launch (regions/batch_rel.cpp), each what it is here.

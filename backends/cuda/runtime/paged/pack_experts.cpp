@@ -52,9 +52,9 @@ void pack_layer(WeightLoad& load, const ExpertItem& it) {
   const DeferredLayerDestinations dest = deferred_layer_destinations(layer, targets, name);
   zero_gaps(load, layer, targets);
   WeightLoader& loader = load.loader;
-  loader.expert_into(layer.gate_up.weights, dest.gate_up, /*first_scales=*/layer.stacked, /*sync_device=*/false);
-  if (dest.separate) loader.expert_into(layer.up.weights, dest.up, /*first_scales=*/false, /*sync_device=*/false);
-  loader.expert_into(layer.down.weights, dest.down, /*first_scales=*/false, /*sync_device=*/false);
+  loader.expert_into(layer.gate_up.weights, dest.gate_up, /*first_scales=*/layer.stacked);
+  if (dest.separate) loader.expert_into(layer.up.weights, dest.up);
+  loader.expert_into(layer.down.weights, dest.down);
   loader.trim_read();
   for (size_t gi = 0; gi < groups.size(); ++gi) {
     if (targets[gi].device) {

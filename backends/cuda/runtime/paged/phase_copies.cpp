@@ -107,7 +107,7 @@ std::vector<TailPreloadItem> slots_to_fill(const PagedRuntime& rt, const PagedWe
   const auto hosts = build_weight_host_map(st, tbl);
   std::vector<TailPreloadItem> slots;
   std::vector<TailSlotSpan> spans;
-  for (const PagedRuntime::PoolSlot& slot : rt.decode_pool_weights()) {
+  for (const PoolSlot& slot : rt.decode_pool_weights()) {
     if (rt.is_pool_contents_valid(slot.tid, slot.bytes)) continue;
     const auto host = hosts.find(slot.tid);
     if (host == hosts.end() || !host->second.ptr) continue;
@@ -176,7 +176,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
   if (rt.plan_phase() != 0u || active_lists.steps.empty() || rt.last_decode_resident_holds().empty()) return;
   rt.transfers().background().reset_telemetry();  // the lane is idle here (cancel_tail_decode_preload waited, or none ran)
   if (rt.weights_settled()) return;  // every decode weight is in its slot, and the pass writes over none
-  if (!rt.has_shared_phase_pool() || !rt.objects().stream_arena_ptr()) return;
+  if (!rt.has_shared_phase_pool() || !rt.objects().arena().ptr()) return;
 
   clear_tail_schedule(st);
   st.tail_schedule = slots_to_fill(rt, st, active_lists);
@@ -190,7 +190,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
     if (t.last_touch >= 0) st.tail_step_needs_event[size_t(t.last_touch)] = 1;
     if (t.last_write_back >= 0) st.tail_wb_needs_event[size_t(t.last_write_back)] = 1;
   }
-  const size_t mapped = rt.objects().stream_arena_mapped_bytes(), arena = rt.shared_pool_prefill_arena_bytes();
+  const size_t mapped = rt.objects().arena().mapped_bytes(), arena = rt.shared_pool_prefill_arena_bytes();
   st.tail_headroom_bytes = mapped > arena ? mapped - arena : 0;
   st.tail_engine = &rt.transfers();
   rt.transfers().background().arm();
@@ -223,8 +223,8 @@ void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step) {
     const auto& item = st.tail_schedule[st.tail_cursor];
     if (item.ready_after_step() > int(completed_step)) break;
     ++st.tail_cursor;
-    uint8_t* arena_base = tbl.stream_arena_ptr();
-    if (!arena_base || item.pool_offset + item.bytes > tbl.stream_arena_mapped_bytes()) continue;
+    uint8_t* arena_base = tbl.arena().ptr();
+    if (!arena_base || item.pool_offset + item.bytes > tbl.arena().mapped_bytes()) continue;
     const cudaEvent_t wait_ev =
         item.last_touch >= 0 ? lanes.mark_event(PassMark::kCompute, size_t(item.last_touch)) : nullptr;
     const cudaEvent_t wait_wb_ev =
@@ -234,14 +234,12 @@ void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step) {
     std::vector<void*> after;
     if (wait_ev) after.push_back(wait_ev);
     if (wait_wb_ev) after.push_back(wait_wb_ev);
-    for (cudaEvent_t ev : rt.collect_evict_events_for_range(item.pool_offset, item.pool_offset + item.bytes))
+    for (cudaEvent_t ev : rt.evictions().events_before_write(item.pool_offset, item.pool_offset + item.bytes))
       after.push_back(ev);
-    if (rt.has_pending_eviction_for_object(item.tid)) {
-      if (item.gpu_accessible) {
-        for (cudaEvent_t ev : rt.collect_evict_events_for_object(item.tid)) after.push_back(ev);
-      } else {
-        rt.wait_evict_for_object(item.tid, nullptr, /*host_cpu_read=*/true);
-      }
+    if (item.gpu_accessible) {
+      for (cudaEvent_t ev : rt.evictions().events_before_read(item.tid)) after.push_back(ev);
+    } else {
+      rt.evictions().before_cpu_read(item.tid);
     }
     // A slot touching a final-step release cannot be issued until after end_step has tracked that source.
     rt.executor().tail_writes(item.pool_offset, item.bytes);

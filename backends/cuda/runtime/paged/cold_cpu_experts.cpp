@@ -27,9 +27,9 @@ void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) 
   auto* pool = st.workers();
   if (!pool) return;
   pool->clear_planes();
-  tbl.for_each_readable_expert_host_run([&](const uint8_t* base, size_t bytes) {
-    if (base && bytes > 0) pool->register_readable_slab(base, bytes);
-  });
+  for (HostTier tier : {HostTier::pinned, HostTier::pageable})
+    tbl.host_arena(tier).range().for_each_run(
+        [&](const uint8_t* base, size_t bytes) { pool->register_readable_slab(base, bytes); });
   if (st.from_test || !st.owner_model) {
     pool->clear_q4k_panels();
     return;
